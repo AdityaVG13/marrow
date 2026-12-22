@@ -1,0 +1,1529 @@
+namespace chunk
+
+// Sodium-class, zero-allocation 3-version `PalettedContainer` -> `PaddedSection18`
+// unpackers, 26-neighbor halo copiers, prioritized dirty-section `MeshScheduler`,
+// frame-budgeted `UploadBudget`, and reusable `MesherScratchPool`.
+//
+// Built directly on top of `fast_mesher.blood`, `section.blood`, `padded_snapshot.blood`,
+// `ingest.blood`, `cull.blood`, `math.Frustum`, and `prim`. Keeps `caps: []` and zero
+// `Map` pointer churn.
+
+/// Minimum supported `SimpleBitStorage` bits per entry for `unpack_section_mc21`.
+pub const MC21_MIN_BPE: u8 = 4u8
+
+/// Maximum supported `SimpleBitStorage` bits per entry for `unpack_section_mc21`.
+pub const MC21_MAX_BPE: u8 = 15u8
+
+/// Default Chebyshev section radius around the camera routed to the synchronous
+/// immediate-edit lane by `mark_dirty_immediate`.
+pub const IMMEDIATE_CHEBYSHEV_RADIUS: i32 = 2i32
+
+/// Hard upper bound on `MeshScheduler` tracked section capacity (`4,194,304` sections)
+/// so the power-of-two open-addressed slot table never overflows.
+pub const MAX_SCHEDULER_SECTIONS: u64 = 1u64 << 22u64
+
+/// Default per-frame async GPU upload byte cap (`4 MiB`).
+pub const DEFAULT_UPLOAD_BUDGET_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+/// Default per-frame async GPU upload section cap (`32` sections).
+pub const DEFAULT_UPLOAD_BUDGET_SECTIONS: u32 = 32u32
+
+priv const MS_SECTION_SIZE: u64 = 16u64
+priv const MS_SECTION_VOL: u64 = 4096u64
+priv const MS_STRIDE_Z: u64 = 18u64
+priv const MS_STRIDE_Y: u64 = 324u64
+priv const MS_INTERIOR_BASE: u64 = 343u64
+priv const MS_WORD_BITS: u64 = 64u64
+priv const MS_MIN_TABLE_CAP: u64 = 16u64
+priv const MS_SLOT_EMPTY: u8 = 0u8
+priv const MS_SLOT_OCCUPIED: u8 = 1u8
+priv const MS_LANE_NONE: u8 = 0u8
+priv const MS_LANE_IMMEDIATE: u8 = 1u8
+priv const MS_LANE_ASYNC: u8 = 2u8
+priv const MS_SLOT_NONE: u64 = std.u64.MAX
+priv const MS_TOP_K_CHUNK: u64 = 64u64
+priv const MS_HASH_SEED: u64 = 0x9E37_79B9_7F4A_7C15u64
+
+// ---------------------------------------------------------------------------
+// 1. 3-version PalettedContainer -> PaddedSection18 unpackers
+// ---------------------------------------------------------------------------
+
+priv fn ms_effective_flags(block_id: u16, flags: u8) -> u8 {
+    if block_id == 0u16 {
+        0u8
+    } else {
+        flags | VOXEL_FLAG_NON_AIR
+    }
+}
+
+priv fn ms_lookup_flags(flags_lut: [u8], state_id: u16) -> u8 {
+    if state_id == 0u16 {
+        return 0u8
+    }
+    let idx: u64 = state_id.to_u64()
+    let raw: u8 = if idx < flags_lut.len() { flags_lut[idx] } else { 0u8 }
+    raw | VOXEL_FLAG_NON_AIR
+}
+
+priv fn ms_lookup_tint(tint_lut: [u32], state_id: u16) -> u32 {
+    let idx: u64 = state_id.to_u64()
+    if idx < tint_lut.len() { tint_lut[idx] } else { TINT_WHITE }
+}
+
+priv fn ms_read_nibble(buf: [u8], idx: u64) -> u8 {
+    let b: u8 = buf[idx >> 1u64]
+    if (idx & 1u64) == 0u64 {
+        b & 0x0Fu8
+    } else {
+        (b >> 4u8) & 0x0Fu8
+    }
+}
+
+priv fn ms_padded_from_yzx(idx: u64) -> u64 {
+    let y: u64 = idx >> 8u64
+    let z: u64 = (idx >> 4u64) & 15u64
+    let x: u64 = idx & 15u64
+    MS_INTERIOR_BASE + y * MS_STRIDE_Y + z * MS_STRIDE_Z + x
+}
+
+priv fn ms_biome_idx_from_yzx(idx: u64) -> u64 {
+    let by: u64 = (idx >> 10u64) & 3u64
+    let bz: u64 = (idx >> 6u64) & 3u64
+    let bx: u64 = (idx >> 2u64) & 3u64
+    (by << 4u64) | (bz << 2u64) | bx
+}
+
+priv fn ms_mc21_validate_indices(
+    data_u64: [u64],
+    bpe: u64,
+    vpl: u64,
+    mask: u64,
+    limit: u64,
+) -> bool {
+    let full_longs: u64 = MS_SECTION_VOL / vpl
+    let rem: u64 = MS_SECTION_VOL - full_longs * vpl
+    let wi: u64 = 0u64
+    while wi < full_longs {
+        let word: u64 = data_u64[wi]
+        let lane: u64 = 0u64
+        while lane < vpl {
+            if (word & mask) >= limit {
+                return false
+            }
+            word = word >> bpe
+            lane += 1u64
+        }
+        wi += 1u64
+    }
+    if rem > 0u64 {
+        let tail: u64 = data_u64[full_longs]
+        let lane: u64 = 0u64
+        while lane < rem {
+            if (tail & mask) >= limit {
+                return false
+            }
+            tail = tail >> bpe
+            lane += 1u64
+        }
+    }
+    true
+}
+
+/// Fills the entire `16x16x16` interior of `dst` with a single uniform voxel
+/// `(state_id, flags, light, tint)` without allocating, leaving the 1-block halo untouched.
+///
+/// Updates `dst.non_air_count` and `dst.opaque_count` using `PaddedSection18.fill_interior`
+/// semantics (clearing all flags when `state_id == 0` and forcing `VOXEL_FLAG_NON_AIR`
+/// when `state_id != 0`).
+@budget(max_heap_allocs: 0)
+pub fn unpack_section_single_val(
+    mut dst: PaddedSection18,
+    state_id: u16,
+    flags: u8,
+    light: u8,
+    tint: u32,
+) {
+    dst.fill_interior(state_id, flags, light, tint)
+}
+
+/// Unpacks a Minecraft `1.7.10` `ExtendedBlockStorage` section into the `16x16x16` interior
+/// of `dst` without allocating, leaving the 1-block halo untouched.
+///
+/// For each `YZX` voxel `i = (y << 8) | (z << 4) | x` (even `i` in the low nibble, odd `i`
+/// in the high nibble), composes `raw = (add << 12) | (lsb << 4) | meta`. When `add_opt` is
+/// empty, `add` defaults to `0`. When `palette_lut` is empty, `raw` is kept directly as
+/// `state_id`; otherwise indices `>= palette_lut.len()` map to `0` (air). `flags_lut` and
+/// `tint_lut` are indexed by `state_id`, defaulting to `0` (plus `VOXEL_FLAG_NON_AIR` when
+/// non-air) and `TINT_WHITE` when out of range or empty.
+///
+/// Returns `true` on success, or `false` without mutating `dst` when `lsb_4096.len() < 4096`,
+/// `meta_2048.len() < 2048`, `add_opt` is non-empty with length `< 2048`,
+/// `block_light_2048.len() < 2048`, or `sky_light_2048.len() < 2048`.
+@budget(max_heap_allocs: 0)
+pub fn unpack_section_mc17(
+    mut dst: PaddedSection18,
+    lsb_4096: [u8],
+    meta_2048: [u8],
+    add_opt: [u8],
+    block_light_2048: [u8],
+    sky_light_2048: [u8],
+    palette_lut: [u16],
+    flags_lut: [u8],
+    tint_lut: [u32],
+) -> bool {
+    if lsb_4096.len() < INGEST_LEGACY_LSB_BYTES
+        || meta_2048.len() < INGEST_LEGACY_META_BYTES
+        || (add_opt.len() > 0u64 && add_opt.len() < INGEST_LEGACY_MSB_BYTES)
+        || block_light_2048.len() < INGEST_LIGHT_ARRAY_BYTES
+        || sky_light_2048.len() < INGEST_LIGHT_ARRAY_BYTES
+    {
+        return false
+    }
+    let has_add: bool = add_opt.len() >= INGEST_LEGACY_MSB_BYTES
+    let pal_len: u64 = palette_lut.len()
+    let non_air: u16 = 0u16
+    let opaque: u16 = 0u16
+    let pair_i: u64 = 0u64
+    let dst_y: u64 = MS_INTERIOR_BASE
+    let y: u64 = 0u64
+    while y < MS_SECTION_SIZE {
+        let dst_row: u64 = dst_y
+        let z: u64 = 0u64
+        while z < MS_SECTION_SIZE {
+            let bx: u64 = 0u64
+            while bx < 8u64 {
+                let x0: u64 = bx << 1u64
+                let lsb_i: u64 = pair_i << 1u64
+                let lsb0: u16 = lsb_4096[lsb_i].to_u16()
+                let lsb1: u16 = lsb_4096[lsb_i + 1u64].to_u16()
+                let meta_b: u16 = meta_2048[pair_i].to_u16()
+                let add_b: u16 = if has_add { add_opt[pair_i].to_u16() } else { 0u16 }
+
+                let raw0: u16 = ((add_b & 0x0Fu16) << 12u16) | (lsb0 << 4u16) | (meta_b & 0x0Fu16)
+                let raw1: u16 =
+                    (((add_b >> 4u16) & 0x0Fu16) << 12u16) | (lsb1 << 4u16) | ((meta_b >> 4u16) & 0x0Fu16)
+
+                let s0: u16 = if pal_len == 0u64 {
+                    raw0
+                } else if raw0.to_u64() < pal_len {
+                    palette_lut[raw0.to_u64()]
+                } else {
+                    0u16
+                }
+                let s1: u16 = if pal_len == 0u64 {
+                    raw1
+                } else if raw1.to_u64() < pal_len {
+                    palette_lut[raw1.to_u64()]
+                } else {
+                    0u16
+                }
+
+                let f0: u8 = ms_lookup_flags(flags_lut, s0)
+                let f1: u8 = ms_lookup_flags(flags_lut, s1)
+                let bl_b: u8 = block_light_2048[pair_i]
+                let sl_b: u8 = sky_light_2048[pair_i]
+                let l0: u8 = pack_light_nibble(bl_b & 0x0Fu8, sl_b & 0x0Fu8)
+                let l1: u8 = pack_light_nibble((bl_b >> 4u8) & 0x0Fu8, (sl_b >> 4u8) & 0x0Fu8)
+
+                let d0: u64 = dst_row + x0
+                let d1: u64 = d0 + 1u64
+                dst.block_id[d0] = s0
+                dst.flags[d0] = f0
+                dst.light[d0] = l0
+                dst.biome_tint[d0] = ms_lookup_tint(tint_lut, s0)
+                if s0 != 0u16 {
+                    non_air += 1u16
+                }
+                if (f0 & VOXEL_FLAG_OPAQUE_FULL) != 0u8 {
+                    opaque += 1u16
+                }
+
+                dst.block_id[d1] = s1
+                dst.flags[d1] = f1
+                dst.light[d1] = l1
+                dst.biome_tint[d1] = ms_lookup_tint(tint_lut, s1)
+                if s1 != 0u16 {
+                    non_air += 1u16
+                }
+                if (f1 & VOXEL_FLAG_OPAQUE_FULL) != 0u8 {
+                    opaque += 1u16
+                }
+
+                pair_i += 1u64
+                bx += 1u64
+            }
+            dst_row += MS_STRIDE_Z
+            z += 1u64
+        }
+        dst_y += MS_STRIDE_Y
+        y += 1u64
+    }
+    dst.non_air_count = non_air
+    dst.opaque_count = opaque
+    true
+}
+
+/// Unpacks a Minecraft `1.21.1` / `26.1.2` non-spanning `SimpleBitStorage` section
+/// (`values_per_long = 64 / bits_per_entry`, `bits_per_entry` in `4..=15`) into the
+/// `16x16x16` interior of `dst` without allocating, leaving the 1-block halo untouched.
+///
+/// For `bits_per_entry` in `4..=8` (indirect palette), requires `1 <= palette_len <= (1 << bpe)`,
+/// `palette_len <= palette_lut.len()`, and every unpacked entry `< palette_len`.
+/// For `bits_per_entry` in `9..=15` (direct global palette), when `palette_len > 0` it enforces
+/// the same bounds against `palette_lut`; when `palette_len == 0` and `palette_lut` is empty,
+/// unpacked values are stored directly as `u16` state IDs; when `palette_len == 0` and
+/// `palette_lut` is non-empty, every unpacked entry must be `< palette_lut.len()`.
+///
+/// `block_light_2048` and `sky_light_2048` may each be empty (falling back to
+/// `uniform_block_light` / `uniform_sky_light` masked to `0..=15`) or at least `2,048` bytes.
+/// `biome_tint_64` may be empty (falling back to `TINT_WHITE`) or at least `64` entries in
+/// `4x4x4` `YZX` quart order `(y >> 2) * 16 + (z >> 2) * 4 + (x >> 2)`.
+///
+/// Validates all slice lengths and palette indices before mutating `dst`; returns `false`
+/// leaving `dst` untouched on any error.
+@budget(max_heap_allocs: 0)
+pub fn unpack_section_mc21(
+    mut dst: PaddedSection18,
+    bits_per_entry: u8,
+    data_u64: [u64],
+    palette_len: u32,
+    palette_lut: [u16],
+    flags_lut: [u8],
+    block_light_2048: [u8],
+    sky_light_2048: [u8],
+    uniform_block_light: u8,
+    uniform_sky_light: u8,
+    biome_tint_64: [u32],
+) -> bool {
+    if bits_per_entry < MC21_MIN_BPE || bits_per_entry > MC21_MAX_BPE {
+        return false
+    }
+    let needed_longs: u64 = ingest_simple_bit_storage_longs(bits_per_entry).to_u64()
+    if needed_longs == 0u64 || data_u64.len() < needed_longs {
+        return false
+    }
+    if (block_light_2048.len() > 0u64 && block_light_2048.len() < INGEST_LIGHT_ARRAY_BYTES)
+        || (sky_light_2048.len() > 0u64 && sky_light_2048.len() < INGEST_LIGHT_ARRAY_BYTES)
+        || (biome_tint_64.len() > 0u64 && biome_tint_64.len() < INGEST_BIOME_COUNT)
+    {
+        return false
+    }
+
+    let bpe: u64 = bits_per_entry.to_u64()
+    let max_entries: u64 = 1u64 << bpe
+    let use_lut: bool = false
+    let pal_limit: u64 = 0u64
+    if bits_per_entry <= INGEST_MAX_INDIRECT_BPE {
+        let pl: u64 = palette_len.to_u64()
+        if pl == 0u64 || pl > max_entries || pl > palette_lut.len() {
+            return false
+        }
+        use_lut = true
+        pal_limit = pl
+    } else if palette_len > 0u32 {
+        let pl: u64 = palette_len.to_u64()
+        if pl > max_entries || pl > palette_lut.len() {
+            return false
+        }
+        use_lut = true
+        pal_limit = pl
+    } else if palette_lut.len() > 0u64 {
+        use_lut = true
+        pal_limit = palette_lut.len()
+    }
+
+    let vpl: u64 = MS_WORD_BITS / bpe
+    let mask: u64 = max_entries - 1u64
+    if use_lut && !ms_mc21_validate_indices(data_u64, bpe, vpl, mask, pal_limit) {
+        return false
+    }
+
+    let has_bl: bool = block_light_2048.len() >= INGEST_LIGHT_ARRAY_BYTES
+    let has_sl: bool = sky_light_2048.len() >= INGEST_LIGHT_ARRAY_BYTES
+    let has_biomes: bool = biome_tint_64.len() >= INGEST_BIOME_COUNT
+    let uni_bl: u8 = uniform_block_light & 0x0Fu8
+    let uni_sl: u8 = uniform_sky_light & 0x0Fu8
+    let full_longs: u64 = MS_SECTION_VOL / vpl
+    let rem: u64 = MS_SECTION_VOL - full_longs * vpl
+
+    let non_air: u16 = 0u16
+    let opaque: u16 = 0u16
+    let idx: u64 = 0u64
+    let wi: u64 = 0u64
+    while wi <= full_longs {
+        if wi == full_longs && rem == 0u64 {
+            break
+        }
+        let lanes: u64 = if wi < full_longs { vpl } else { rem }
+        let word: u64 = data_u64[wi]
+        let lane: u64 = 0u64
+        while lane < lanes {
+            let raw: u64 = word & mask
+            let st: u16 = if use_lut { palette_lut[raw] } else { raw.to_u16() }
+            let fl: u8 = ms_lookup_flags(flags_lut, st)
+            let bl: u8 = if has_bl { ms_read_nibble(block_light_2048, idx) } else { uni_bl }
+            let sl: u8 = if has_sl { ms_read_nibble(sky_light_2048, idx) } else { uni_sl }
+            let tint: u32 = if has_biomes {
+                biome_tint_64[ms_biome_idx_from_yzx(idx)]
+            } else {
+                TINT_WHITE
+            }
+            let di: u64 = ms_padded_from_yzx(idx)
+            dst.block_id[di] = st
+            dst.flags[di] = fl
+            dst.light[di] = pack_light_nibble(bl, sl)
+            dst.biome_tint[di] = tint
+            if st != 0u16 {
+                non_air += 1u16
+            }
+            if (fl & VOXEL_FLAG_OPAQUE_FULL) != 0u8 {
+                opaque += 1u16
+            }
+            word = word >> bpe
+            idx += 1u64
+            lane += 1u64
+        }
+        wi += 1u64
+    }
+    dst.non_air_count = non_air
+    dst.opaque_count = opaque
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 2. 26-neighbor halo copiers for PaddedSection18
+// ---------------------------------------------------------------------------
+
+priv fn ms_axis_span(d: i32) -> (u64, u64, u64) {
+    if d < 0i32 {
+        (0u64, 16u64, 1u64)
+    } else if d > 0i32 {
+        (17u64, 1u64, 1u64)
+    } else {
+        (1u64, 1u64, MS_SECTION_SIZE)
+    }
+}
+
+priv fn ms_copy_halo_span(
+    mut dst: PaddedSection18,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    src: PaddedSection18,
+) {
+    let sx_span: (u64, u64, u64) = ms_axis_span(dx)
+    let sy_span: (u64, u64, u64) = ms_axis_span(dy)
+    let sz_span: (u64, u64, u64) = ms_axis_span(dz)
+
+    let ty: u64 = 0u64
+    while ty < sy_span.2 {
+        let dst_y: u64 = (sy_span.0 + ty) * MS_STRIDE_Y
+        let src_y: u64 = (sy_span.1 + ty) * MS_STRIDE_Y
+        let tz: u64 = 0u64
+        while tz < sz_span.2 {
+            let dst_z: u64 = dst_y + (sz_span.0 + tz) * MS_STRIDE_Z + sx_span.0
+            let src_z: u64 = src_y + (sz_span.1 + tz) * MS_STRIDE_Z + sx_span.1
+            let tx: u64 = 0u64
+            while tx < sx_span.2 {
+                let di: u64 = dst_z + tx
+                let si: u64 = src_z + tx
+                let bid: u16 = src.block_id[si]
+                dst.block_id[di] = bid
+                dst.flags[di] = ms_effective_flags(bid, src.flags[si])
+                dst.light[di] = src.light[si]
+                dst.biome_tint[di] = src.biome_tint[si]
+                tx += 1u64
+            }
+            tz += 1u64
+        }
+        ty += 1u64
+    }
+}
+
+/// Copies the adjacent halo slice (all 4 voxel arrays: `block_id`, `flags`, `light`, and
+/// `biome_tint`) from neighbor section `src` at offset `(dx, dy, dz)` in `{-1, 0, 1}^3`
+/// (excluding `(0, 0, 0)`) into `dst` without allocating.
+///
+/// Covers all 26 neighbors: 6 faces (1 nonzero axis), 12 edges (2 nonzero axes), and
+/// 8 corners (3 nonzero axes). Leaves the interior and `non_air_count` / `opaque_count`
+/// untouched. Returns `false` when `(dx, dy, dz)` is out of range or `(0, 0, 0)`.
+@budget(max_heap_allocs: 0)
+pub fn copy_neighbor_halo_offset(
+    mut dst: PaddedSection18,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    src: PaddedSection18,
+) -> bool {
+    if dx < -1i32 || dx > 1i32 || dy < -1i32 || dy > 1i32 || dz < -1i32 || dz > 1i32 {
+        return false
+    }
+    if dx == 0i32 && dy == 0i32 && dz == 0i32 {
+        return false
+    }
+    ms_copy_halo_span(mut dst, dx, dy, dz, src)
+    true
+}
+
+/// Copies one `16x16` face halo layer from the neighbor section on side `face`
+/// (`FACE_DOWN..FACE_EAST`, `0..=5`) of `dst` into `dst`'s 1-block halo without allocating.
+///
+/// For example, `FACE_EAST` (`+X`) copies `src`'s `x = 0` interior slice into `dst`'s
+/// `x = 16` (`px = 17`) halo slice. Returns `false` without mutating `dst` when
+/// `face >= FACE_COUNT`.
+@budget(max_heap_allocs: 0)
+pub fn copy_neighbor_face_halo(
+    mut dst: PaddedSection18,
+    face: u8,
+    src: PaddedSection18,
+) -> bool {
+    let .Some(f) = prim.Face6.from_u8(face) else { return false }
+    ms_copy_halo_span(mut dst, prim.Face6.dx(f), prim.Face6.dy(f), prim.Face6.dz(f), src)
+    true
+}
+
+/// Copies one `16`-voxel diagonal edge halo strip shared by orthogonal faces `face_a` and
+/// `face_b` from neighbor section `src` into `dst` without allocating.
+///
+/// Returns `false` without mutating `dst` when either face is `>= FACE_COUNT` or both faces
+/// lie on the same axis.
+@budget(max_heap_allocs: 0)
+pub fn copy_neighbor_edge_halo(
+    mut dst: PaddedSection18,
+    face_a: u8,
+    face_b: u8,
+    src: PaddedSection18,
+) -> bool {
+    if (face_a >> 1u8) == (face_b >> 1u8) {
+        return false
+    }
+    let .Some(fa) = prim.Face6.from_u8(face_a) else { return false }
+    let .Some(fb) = prim.Face6.from_u8(face_b) else { return false }
+    let dx: i32 = prim.Face6.dx(fa) + prim.Face6.dx(fb)
+    let dy: i32 = prim.Face6.dy(fa) + prim.Face6.dy(fb)
+    let dz: i32 = prim.Face6.dz(fa) + prim.Face6.dz(fb)
+    ms_copy_halo_span(mut dst, dx, dy, dz, src)
+    true
+}
+
+/// Copies one diagonal corner halo voxel from neighbor section `src` into `dst` using
+/// `CORNER_POS_X`, `CORNER_POS_Y`, and `CORNER_POS_Z` bit flags (`corner < CORNER_COUNT`).
+///
+/// Returns `false` without mutating `dst` when `corner >= CORNER_COUNT`.
+@budget(max_heap_allocs: 0)
+pub fn copy_neighbor_corner_halo(
+    mut dst: PaddedSection18,
+    corner: u8,
+    src: PaddedSection18,
+) -> bool {
+    if corner >= CORNER_COUNT {
+        return false
+    }
+    let dx: i32 = if (corner & CORNER_POS_X) != 0u8 { 1i32 } else { -1i32 }
+    let dy: i32 = if (corner & CORNER_POS_Y) != 0u8 { 1i32 } else { -1i32 }
+    let dz: i32 = if (corner & CORNER_POS_Z) != 0u8 { 1i32 } else { -1i32 }
+    ms_copy_halo_span(mut dst, dx, dy, dz, src)
+    true
+}
+
+/// Batch-copies all diagonal edge (2 nonzero axes) and corner (3 nonzero axes) neighbor
+/// halos from paired `neighbors` and `offsets` slices into `dst` without allocating.
+///
+/// Skips entries whose offset is out of `{-1, 0, 1}^3`, is `(0, 0, 0)`, or has only one
+/// nonzero axis (cardinal faces are copied via `copy_neighbor_face_halo`). Returns `0`
+/// without mutating `dst` when `neighbors.len() != offsets.len()`; otherwise returns the
+/// number of edge/corner halos copied.
+@budget(max_heap_allocs: 0)
+pub fn copy_neighbor_edge_corner_halos(
+    mut dst: PaddedSection18,
+    neighbors: [PaddedSection18],
+    offsets: [(i32, i32, i32)],
+) -> u32 {
+    if neighbors.len() != offsets.len() {
+        return 0u32
+    }
+    let copied: u32 = 0u32
+    let i: u64 = 0u64
+    while i < offsets.len() {
+        let off: (i32, i32, i32) = offsets[i]
+        let dx: i32 = off.0
+        let dy: i32 = off.1
+        let dz: i32 = off.2
+        if dx >= -1i32 && dx <= 1i32 && dy >= -1i32 && dy <= 1i32 && dz >= -1i32 && dz <= 1i32 {
+            let nz: i32 = (if dx != 0i32 { 1i32 } else { 0i32 })
+                + (if dy != 0i32 { 1i32 } else { 0i32 })
+                + (if dz != 0i32 { 1i32 } else { 0i32 })
+            if nz >= 2i32 {
+                ms_copy_halo_span(mut dst, dx, dy, dz, neighbors[i])
+                copied += 1u32
+            }
+        }
+        i += 1u64
+    }
+    copied
+}
+
+// ---------------------------------------------------------------------------
+// 3. Prioritized dirty-section MeshScheduler
+// ---------------------------------------------------------------------------
+
+/// Dimension-qualified chunk-section coordinate key (`sx = floor(block_x / 16)`).
+@derive(Copy, Eq)
+pub struct SectionKey {
+    /// Dimension identifier (`0` Overworld, `-1` Nether, `1` End, or custom).
+    pub dim: i32,
+    /// Section X coordinate (`floor(block_x / 16)`).
+    pub sx: i32,
+    /// Section Y coordinate (`floor(block_y / 16)`).
+    pub sy: i32,
+    /// Section Z coordinate (`floor(block_z / 16)`).
+    pub sz: i32,
+}
+
+/// Constructs a `SectionKey` from `(dim, sx, sy, sz)`.
+pub fn SectionKey.new(dim: i32, sx: i32, sy: i32, sz: i32) -> SectionKey {
+    SectionKey { dim: dim, sx: sx, sy: sy, sz: sz }
+}
+
+/// Computes a fast deterministic 64-bit mixing hash of `key` via `prim.SplitMix64`.
+@overflow(wrap)
+pub fn SectionKey.hash_u64(key: SectionKey) -> u64 {
+    let lo: u64 = key.dim.to_u32().to_u64() | (key.sy.to_u32().to_u64() << 32u64)
+    let hi: u64 = key.sx.to_u32().to_u64() | (key.sz.to_u32().to_u64() << 32u64)
+    let r0: prim.SplitMix64 = prim.SplitMix64.new(lo ^ MS_HASH_SEED)
+    let r1: prim.SplitMix64 = prim.SplitMix64.new(r0.next_u64() ^ hi)
+    r1.next_u64()
+}
+
+/// One dispatched section-mesh rebuild job written by `pop_next_batch`.
+@derive(Copy, Eq)
+pub struct MeshJob {
+    /// Target section coordinate key.
+    pub key: SectionKey,
+    /// Monotonic generation assigned when dirtied; pass back to `commit_result`.
+    pub generation: u64,
+    /// `true` when popped from the synchronous immediate-edit lane.
+    pub immediate: bool,
+    /// `true` when inside the active frustum (or cached frustum flag) at dispatch.
+    pub in_frustum: bool,
+    /// Saturating squared Euclidean distance in sections from the camera section.
+    pub dist_sq: u64,
+}
+
+/// Returns a zeroed placeholder `MeshJob` for pre-initializing caller output arrays.
+pub fn MeshJob.empty() -> MeshJob {
+    MeshJob {
+        key: SectionKey.new(0i32, 0i32, 0i32, 0i32),
+        generation: 0u64,
+        immediate: false,
+        in_frustum: false,
+        dist_sq: 0u64,
+    }
+}
+
+/// Exact live queue depths and lifetime counters maintained by `MeshScheduler`.
+@derive(Copy, Eq)
+pub struct MeshSchedStats {
+    /// Sections currently queued in the synchronous immediate-edit lane.
+    pub queued_immediate: u64,
+    /// Sections currently queued in the prioritized async lane.
+    pub queued_async: u64,
+    /// Dirty notifications coalesced into an already-queued rebuild.
+    pub deduped: u64,
+    /// Total jobs dispatched by `pop_next_batch`.
+    pub dispatched: u64,
+    /// Total completions accepted by `commit_result`.
+    pub committed: u64,
+    /// Stale, duplicate, invalid, or unloaded completions dropped by `commit_result`.
+    pub stale_dropped: u64,
+    /// Total section entries evicted by unload operations.
+    pub unloaded: u64,
+    /// Total live quads across all currently tracked committed sections.
+    pub total_quads: u64,
+}
+
+/// Returns a zero-initialized `MeshSchedStats`.
+pub fn MeshSchedStats.zero() -> MeshSchedStats {
+    MeshSchedStats {
+        queued_immediate: 0u64,
+        queued_async: 0u64,
+        deduped: 0u64,
+        dispatched: 0u64,
+        committed: 0u64,
+        stale_dropped: 0u64,
+        unloaded: 0u64,
+        total_quads: 0u64,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SchedSlot {
+    priv key: SectionKey,
+    priv generation: u64,
+    priv committed_gen: u64,
+    priv in_flight_gen: u64,
+    priv vis_mask_36: u64,
+    priv committed_quads: u32,
+    priv lane_pos: u32,
+    priv lane: u8,
+    priv in_frustum: bool,
+    priv in_flight: bool,
+}
+
+priv fn ms_empty_slot() -> SchedSlot {
+    SchedSlot {
+        key: SectionKey.new(0i32, 0i32, 0i32, 0i32),
+        generation: 0u64,
+        committed_gen: 0u64,
+        in_flight_gen: 0u64,
+        vis_mask_36: CAVE_VIS_ALL,
+        committed_quads: 0u32,
+        lane_pos: 0u32,
+        lane: MS_LANE_NONE,
+        in_frustum: true,
+        in_flight: false,
+    }
+}
+
+priv fn ms_zero_frustum() -> math.Frustum {
+    let z: math.V4 = math.V4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    math.Frustum { planes: [z; 6] }
+}
+
+priv fn ms_table_cap_for(max_sections: u64) -> u64 {
+    if max_sections == 0u64 {
+        return 0u64
+    }
+    let need: u64 = max_sections * 2u64
+    let cap: u64 = MS_MIN_TABLE_CAP
+    while cap < need {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+/// Bounded-capacity, zero-`Map` two-lane dirty-section mesh scheduler using a flat
+/// open-addressed linear-probing hash table with backward-shift deletion.
+///
+/// After construction via `MeshScheduler.new`, every mark, pop, commit, and unload
+/// operation runs with zero heap allocations.
+pub struct MeshScheduler {
+    /// Live queue depths and lifetime scheduler counters.
+    pub stats: MeshSchedStats,
+    /// Open-addressed slot occupancy tags (`MS_SLOT_EMPTY` or `MS_SLOT_OCCUPIED`).
+    priv states: Vec<u8>,
+    /// Cached 64-bit hashes parallel to `states`.
+    priv hashes: Vec<u64>,
+    /// Flat section metadata records parallel to `states`.
+    priv entries: Vec<SchedSlot>,
+    /// Dense slot-index queue for the synchronous immediate-edit lane.
+    priv imm_queue: Vec<u32>,
+    /// Dense slot-index queue for the prioritized background async lane.
+    priv async_queue: Vec<u32>,
+    /// Maximum tracked section count permitted before new inserts are rejected.
+    priv max_sections: u64,
+    /// Current number of occupied entries in `states`.
+    priv count: u64,
+    /// Scheduler-wide monotonic generation counter (first issued value is `1`).
+    priv next_gen: u64,
+    /// Last known camera section X coordinate (used by `mark_dirty_immediate`).
+    priv cam_sx: i32,
+    /// Last known camera section Y coordinate (used by `mark_dirty_immediate`).
+    priv cam_sy: i32,
+    /// Last known camera section Z coordinate (used by `mark_dirty_immediate`).
+    priv cam_sz: i32,
+    /// `true` when `frustum` and `(cam_x, cam_y, cam_z)` are active for dispatch ordering.
+    priv has_frustum: bool,
+    /// Active camera-relative view frustum evaluated via `section_in_frustum`.
+    priv frustum: math.Frustum,
+    /// Camera world X origin paired with `frustum`.
+    priv cam_x: f64,
+    /// Camera world Y origin paired with `frustum`.
+    priv cam_y: f64,
+    /// Camera world Z origin paired with `frustum`.
+    priv cam_z: f64,
+}
+
+/// Creates a `MeshScheduler` pre-allocated for up to `max_sections` concurrently tracked
+/// sections (clamped to `MAX_SCHEDULER_SECTIONS`) with load factor `<= 0.5`.
+pub fn MeshScheduler.new(max_sections: u64) -> MeshScheduler {
+    let clamped: u64 = std.num.min<u64>(max_sections, MAX_SCHEDULER_SECTIONS)
+    let tcap: u64 = ms_table_cap_for(clamped)
+    MeshScheduler {
+        stats: MeshSchedStats.zero(),
+        states: Vec.filled<u8>(tcap, MS_SLOT_EMPTY),
+        hashes: Vec.filled<u64>(tcap, 0u64),
+        entries: Vec.filled<SchedSlot>(tcap, ms_empty_slot()),
+        imm_queue: Vec.with_capacity<u32>(clamped),
+        async_queue: Vec.with_capacity<u32>(clamped),
+        max_sections: clamped,
+        count: 0u64,
+        next_gen: 0u64,
+        cam_sx: 0i32,
+        cam_sy: 0i32,
+        cam_sz: 0i32,
+        has_frustum: false,
+        frustum: ms_zero_frustum(),
+        cam_x: 0.0f64,
+        cam_y: 0.0f64,
+        cam_z: 0.0f64,
+    }
+}
+
+/// Returns the number of currently tracked sections in `sched`.
+pub fn MeshScheduler.len(sched: MeshScheduler) -> u64 {
+    sched.count
+}
+
+/// Returns the maximum number of tracked sections `sched` can hold.
+pub fn MeshScheduler.capacity(sched: MeshScheduler) -> u64 {
+    sched.max_sections
+}
+
+/// Updates the camera section coordinate used by `mark_dirty_immediate` Chebyshev checks.
+pub fn MeshScheduler.set_camera(
+    mut sched: MeshScheduler,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+) {
+    sched.cam_sx = cam_sx
+    sched.cam_sy = cam_sy
+    sched.cam_sz = cam_sz
+}
+
+/// Installs an active camera-relative frustum for `pop_next_batch` priority ordering.
+pub fn MeshScheduler.set_frustum(
+    mut sched: MeshScheduler,
+    frustum: math.Frustum,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+) {
+    sched.has_frustum = true
+    sched.frustum = frustum
+    sched.cam_x = cam_x
+    sched.cam_y = cam_y
+    sched.cam_z = cam_z
+}
+
+/// Clears the active frustum so `pop_next_batch` falls back to per-section frustum hints.
+pub fn MeshScheduler.clear_frustum(mut sched: MeshScheduler) {
+    sched.has_frustum = false
+}
+
+/// Sets the per-section `in_frustum` hint used when no active `math.Frustum` is installed.
+/// Returns `false` when `key` is not currently tracked.
+pub fn MeshScheduler.set_section_frustum(
+    mut sched: MeshScheduler,
+    key: SectionKey,
+    in_frustum: bool,
+) -> bool {
+    let slot: u64 = ms_find_slot(sched, key, SectionKey.hash_u64(key))
+    if slot == MS_SLOT_NONE {
+        return false
+    }
+    ms_set_slot_frustum(mut sched, slot, in_frustum)
+    true
+}
+
+/// Returns `true` when `key` is currently tracked by `sched`.
+pub fn MeshScheduler.contains(sched: MeshScheduler, key: SectionKey) -> bool {
+    ms_find_slot(sched, key, SectionKey.hash_u64(key)) != MS_SLOT_NONE
+}
+
+/// Returns the latest generation of `key`, or `0` if not tracked.
+pub fn MeshScheduler.generation_of(sched: MeshScheduler, key: SectionKey) -> u64 {
+    let slot: u64 = ms_find_slot(sched, key, SectionKey.hash_u64(key))
+    if slot == MS_SLOT_NONE { 0u64 } else { sched.entries[slot].generation }
+}
+
+/// Returns the committed 36-bit CaveGraph visibility mask of `key`, or `CAVE_VIS_ALL` if absent.
+pub fn MeshScheduler.vis_mask_of(sched: MeshScheduler, key: SectionKey) -> u64 {
+    let slot: u64 = ms_find_slot(sched, key, SectionKey.hash_u64(key))
+    if slot == MS_SLOT_NONE { CAVE_VIS_ALL } else { sched.entries[slot].vis_mask_36 }
+}
+
+/// Returns the committed quad count of `key`, or `0` if absent or uncommitted.
+pub fn MeshScheduler.quad_count_of(sched: MeshScheduler, key: SectionKey) -> u32 {
+    let slot: u64 = ms_find_slot(sched, key, SectionKey.hash_u64(key))
+    if slot == MS_SLOT_NONE { 0u32 } else { sched.entries[slot].committed_quads }
+}
+
+/// Returns `true` when `key` is currently queued in either the immediate or async lane.
+pub fn MeshScheduler.is_queued(sched: MeshScheduler, key: SectionKey) -> bool {
+    let slot: u64 = ms_find_slot(sched, key, SectionKey.hash_u64(key))
+    slot != MS_SLOT_NONE && sched.entries[slot].lane != MS_LANE_NONE
+}
+
+/// Returns `true` when `key` is currently queued in the immediate-edit lane.
+pub fn MeshScheduler.is_immediate_queued(sched: MeshScheduler, key: SectionKey) -> bool {
+    let slot: u64 = ms_find_slot(sched, key, SectionKey.hash_u64(key))
+    slot != MS_SLOT_NONE && sched.entries[slot].lane == MS_LANE_IMMEDIATE
+}
+
+/// Returns `true` when `key` has an in-flight dispatched job awaiting `commit_result`.
+pub fn MeshScheduler.is_in_flight(sched: MeshScheduler, key: SectionKey) -> bool {
+    let slot: u64 = ms_find_slot(sched, key, SectionKey.hash_u64(key))
+    slot != MS_SLOT_NONE && sched.entries[slot].in_flight
+}
+
+priv fn ms_abs_diff_u64(a: i32, b: i32) -> u64 {
+    let d: i64 = a.to_i64() - b.to_i64()
+    if d < 0i64 { (-d).to_u64() } else { d.to_u64() }
+}
+
+priv fn ms_chebyshev_dist(key: SectionKey, cam_sx: i32, cam_sy: i32, cam_sz: i32) -> u64 {
+    let dx: u64 = ms_abs_diff_u64(key.sx, cam_sx)
+    let dy: u64 = ms_abs_diff_u64(key.sy, cam_sy)
+    let dz: u64 = ms_abs_diff_u64(key.sz, cam_sz)
+    std.num.max<u64>(std.num.max<u64>(dx, dy), dz)
+}
+
+priv fn ms_dist_sq(key: SectionKey, cam_sx: i32, cam_sy: i32, cam_sz: i32) -> u64 {
+    let dx: u64 = ms_abs_diff_u64(key.sx, cam_sx)
+    let dy: u64 = ms_abs_diff_u64(key.sy, cam_sy)
+    let dz: u64 = ms_abs_diff_u64(key.sz, cam_sz)
+    prim.sat_add_u64(prim.sat_add_u64(dx * dx, dy * dy), dz * dz)
+}
+
+@overflow(wrap)
+priv fn ms_probe_dist(cur: u64, home: u64, mask: u64) -> u64 {
+    (cur - home) & mask
+}
+
+priv fn ms_find_slot(sched: MeshScheduler, key: SectionKey, hash: u64) -> u64 {
+    let tcap: u64 = sched.states.len()
+    if tcap == 0u64 {
+        return MS_SLOT_NONE
+    }
+    let mask: u64 = tcap - 1u64
+    let idx: u64 = hash & mask
+    while sched.states[idx] == MS_SLOT_OCCUPIED {
+        if sched.hashes[idx] == hash && sched.entries[idx].key == key {
+            return idx
+        }
+        idx = (idx + 1u64) & mask
+    }
+    MS_SLOT_NONE
+}
+
+priv fn ms_insert_slot(mut sched: MeshScheduler, key: SectionKey, hash: u64) -> u64 {
+    if sched.count >= sched.max_sections || sched.states.len() == 0u64 {
+        return MS_SLOT_NONE
+    }
+    let mask: u64 = sched.states.len() - 1u64
+    let idx: u64 = hash & mask
+    while sched.states[idx] == MS_SLOT_OCCUPIED {
+        idx = (idx + 1u64) & mask
+    }
+    let slot: SchedSlot = ms_empty_slot()
+    slot.key = key
+    sched.states[idx] = MS_SLOT_OCCUPIED
+    sched.hashes[idx] = hash
+    sched.entries[idx] = slot
+    sched.count += 1u64
+    idx
+}
+
+priv fn ms_set_slot_frustum(mut sched: MeshScheduler, slot: u64, in_frustum: bool) {
+    sched.entries[slot].in_frustum = in_frustum
+}
+
+priv fn ms_sync_queue_stats(mut sched: MeshScheduler) {
+    sched.stats.queued_immediate = sched.imm_queue.len()
+    sched.stats.queued_async = sched.async_queue.len()
+}
+
+priv fn ms_push_lane(mut sched: MeshScheduler, slot_i: u64, lane: u8) {
+    let slot_u32: u32 = slot_i.to_u32()
+    if lane == MS_LANE_IMMEDIATE {
+        let pos: u32 = sched.imm_queue.len().to_u32()
+        sched.imm_queue.push(slot_u32)
+        sched.entries[slot_i].lane = MS_LANE_IMMEDIATE
+        sched.entries[slot_i].lane_pos = pos
+    } else if lane == MS_LANE_ASYNC {
+        let pos: u32 = sched.async_queue.len().to_u32()
+        sched.async_queue.push(slot_u32)
+        sched.entries[slot_i].lane = MS_LANE_ASYNC
+        sched.entries[slot_i].lane_pos = pos
+    }
+    ms_sync_queue_stats(mut sched)
+}
+
+priv fn ms_remove_from_lane(mut sched: MeshScheduler, slot_i: u64) {
+    let lane: u8 = sched.entries[slot_i].lane
+    if lane == MS_LANE_NONE {
+        return
+    }
+    let pos: u64 = sched.entries[slot_i].lane_pos.to_u64()
+    if lane == MS_LANE_IMMEDIATE && sched.imm_queue.len() > 0u64 {
+        let last_i: u64 = sched.imm_queue.len() - 1u64
+        if pos < last_i {
+            let moved: u32 = sched.imm_queue[last_i]
+            sched.imm_queue[pos] = moved
+            sched.entries[moved.to_u64()].lane_pos = pos.to_u32()
+        }
+        let _: u32 = try { sched.imm_queue.pop()? } catch { std.NotFound { .. } => 0u32 }
+    } else if lane == MS_LANE_ASYNC && sched.async_queue.len() > 0u64 {
+        let last_i: u64 = sched.async_queue.len() - 1u64
+        if pos < last_i {
+            let moved: u32 = sched.async_queue[last_i]
+            sched.async_queue[pos] = moved
+            sched.entries[moved.to_u64()].lane_pos = pos.to_u32()
+        }
+        let _: u32 = try { sched.async_queue.pop()? } catch { std.NotFound { .. } => 0u32 }
+    }
+    sched.entries[slot_i].lane = MS_LANE_NONE
+    sched.entries[slot_i].lane_pos = 0u32
+    ms_sync_queue_stats(mut sched)
+}
+
+priv fn ms_remove_slot(mut sched: MeshScheduler, slot_i: u64) {
+    let mask: u64 = sched.states.len() - 1u64
+    ms_remove_from_lane(mut sched, slot_i)
+    let old_quads: u64 = sched.entries[slot_i].committed_quads.to_u64()
+    sched.stats.total_quads = prim.sat_sub_u64(sched.stats.total_quads, old_quads)
+    if sched.count > 0u64 {
+        sched.count -= 1u64
+    }
+    sched.stats.unloaded += 1u64
+
+    let hole: u64 = slot_i
+    let cur: u64 = (slot_i + 1u64) & mask
+    while sched.states[cur] == MS_SLOT_OCCUPIED {
+        let home: u64 = sched.hashes[cur] & mask
+        if ms_probe_dist(cur, hole, mask) <= ms_probe_dist(cur, home, mask) {
+            let moved: SchedSlot = sched.entries[cur]
+            sched.states[hole] = MS_SLOT_OCCUPIED
+            sched.hashes[hole] = sched.hashes[cur]
+            sched.entries[hole] = moved
+            if moved.lane == MS_LANE_IMMEDIATE {
+                sched.imm_queue[moved.lane_pos.to_u64()] = hole.to_u32()
+            } else if moved.lane == MS_LANE_ASYNC {
+                sched.async_queue[moved.lane_pos.to_u64()] = hole.to_u32()
+            }
+            hole = cur
+        }
+        cur = (cur + 1u64) & mask
+    }
+    sched.states[hole] = MS_SLOT_EMPTY
+    sched.hashes[hole] = 0u64
+    sched.entries[hole] = ms_empty_slot()
+}
+
+priv fn ms_mark_dirty(mut sched: MeshScheduler, key: SectionKey, target_lane: u8) -> u64 {
+    let hash: u64 = SectionKey.hash_u64(key)
+    let slot: u64 = ms_find_slot(sched, key, hash)
+    if slot == MS_SLOT_NONE {
+        slot = ms_insert_slot(mut sched, key, hash)
+        if slot == MS_SLOT_NONE {
+            return 0u64
+        }
+    }
+    sched.next_gen = prim.sat_add_u64(sched.next_gen, 1u64)
+    let gen: u64 = sched.next_gen
+    sched.entries[slot].generation = gen
+
+    let cur_lane: u8 = sched.entries[slot].lane
+    if cur_lane == MS_LANE_NONE {
+        ms_push_lane(mut sched, slot, target_lane)
+    } else if cur_lane == MS_LANE_ASYNC && target_lane == MS_LANE_IMMEDIATE {
+        ms_remove_from_lane(mut sched, slot)
+        ms_push_lane(mut sched, slot, MS_LANE_IMMEDIATE)
+        sched.stats.deduped += 1u64
+    } else {
+        sched.stats.deduped += 1u64
+    }
+    gen
+}
+
+/// Marks `key` dirty for the synchronous immediate-edit lane when its Chebyshev distance
+/// from `sched`'s active camera section is `<= IMMEDIATE_CHEBYSHEV_RADIUS` (`2`).
+///
+/// Sections farther than `2` sections are routed to the async priority lane. Coalesces in
+/// O(1) with an already-queued rebuild (promoting async entries to immediate when within
+/// radius). Returns the new monotonic generation, or `0` if `sched` is at capacity.
+pub fn mark_dirty_immediate(mut sched: MeshScheduler, key: SectionKey) -> u64 {
+    let cheb: u64 = ms_chebyshev_dist(key, sched.cam_sx, sched.cam_sy, sched.cam_sz)
+    let lane: u8 = if cheb <= IMMEDIATE_CHEBYSHEV_RADIUS.to_u64() {
+        MS_LANE_IMMEDIATE
+    } else {
+        MS_LANE_ASYNC
+    }
+    ms_mark_dirty(mut sched, key, lane)
+}
+
+/// Marks `key` dirty for the prioritized async rebuild lane.
+///
+/// Coalesces in O(1) with any already-queued rebuild (preserving immediate-lane priority
+/// when the section already has a pending player edit). Returns the new monotonic
+/// generation, or `0` if `sched` is at capacity.
+pub fn mark_dirty_async(mut sched: MeshScheduler, key: SectionKey) -> u64 {
+    ms_mark_dirty(mut sched, key, MS_LANE_ASYNC)
+}
+
+priv fn ms_checked_add_step(coord: i32, step: i32) -> Option<i32> {
+    if step < 0i32 && coord == std.i32.MIN {
+        return .None
+    }
+    if step > 0i32 && coord == std.i32.MAX {
+        return .None
+    }
+    .Some(coord + step)
+}
+
+/// Marks the section owning block `(bx, by, bz)` in dimension `dim` dirty, plus every face,
+/// edge, and corner neighbor section sharing its 1-block halo when the block lies on a
+/// `0` or `15` local boundary (`1`, `2`, `4`, or `8` total sections).
+///
+/// Uses floored division and modulo (`prim.floor_div_i32` / `prim.floor_mod_i32`) so negative
+/// world coordinates map cleanly. Routes each section through `mark_dirty_immediate` when
+/// `immediate` is `true`, otherwise `mark_dirty_async`. Returns the number of sections marked.
+pub fn mark_block_dirty_with_halos(
+    mut sched: MeshScheduler,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    immediate: bool,
+) -> u32 {
+    let sx: i32 = prim.floor_div_i32(bx, 16i32)
+    let sy: i32 = prim.floor_div_i32(by, 16i32)
+    let sz: i32 = prim.floor_div_i32(bz, 16i32)
+    let lx: i32 = prim.floor_mod_i32(bx, 16i32)
+    let ly: i32 = prim.floor_mod_i32(by, 16i32)
+    let lz: i32 = prim.floor_mod_i32(bz, 16i32)
+
+    let ox: i32 = if lx == 0i32 { -1i32 } else if lx == 15i32 { 1i32 } else { 0i32 }
+    let oy: i32 = if ly == 0i32 { -1i32 } else if ly == 15i32 { 1i32 } else { 0i32 }
+    let oz: i32 = if lz == 0i32 { -1i32 } else if lz == 15i32 { 1i32 } else { 0i32 }
+
+    let marked: u32 = 0u32
+    let ax: i32 = 0i32
+    while ax < 2i32 {
+        if ax == 0i32 || ox != 0i32 {
+            let dx: i32 = if ax == 1i32 { ox } else { 0i32 }
+            if ms_checked_add_step(sx, dx) is .Some(nx) {
+                let ay: i32 = 0i32
+                while ay < 2i32 {
+                    if ay == 0i32 || oy != 0i32 {
+                        let dy: i32 = if ay == 1i32 { oy } else { 0i32 }
+                        if ms_checked_add_step(sy, dy) is .Some(ny) {
+                            let az: i32 = 0i32
+                            while az < 2i32 {
+                                if az == 0i32 || oz != 0i32 {
+                                    let dz: i32 = if az == 1i32 { oz } else { 0i32 }
+                                    if ms_checked_add_step(sz, dz) is .Some(nz) {
+                                        let key: SectionKey = SectionKey.new(dim, nx, ny, nz)
+                                        let g: u64 = if immediate {
+                                            mark_dirty_immediate(mut sched, key)
+                                        } else {
+                                            mark_dirty_async(mut sched, key)
+                                        }
+                                        if g != 0u64 {
+                                            marked += 1u32
+                                        }
+                                    }
+                                }
+                                az += 1i32
+                            }
+                        }
+                    }
+                    ay += 1i32
+                }
+            }
+        }
+        ax += 1i32
+    }
+    marked
+}
+
+priv fn ms_job_better(a: MeshJob, b: MeshJob) -> bool {
+    if a.in_frustum != b.in_frustum {
+        return a.in_frustum
+    }
+    if a.dist_sq != b.dist_sq {
+        return a.dist_sq < b.dist_sq
+    }
+    a.generation < b.generation
+}
+
+priv fn ms_pop_lane(
+    mut sched: MeshScheduler,
+    is_imm: bool,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+    start: u64,
+    want: u64,
+    mut out: [MeshJob],
+) -> u64 {
+    let written: u64 = 0u64
+    let chosen_slots: [u32; 64] = [0u32; 64]
+    while written < want {
+        let qlen: u64 = if is_imm { sched.imm_queue.len() } else { sched.async_queue.len() }
+        if qlen == 0u64 {
+            break
+        }
+        let round_cap: u64 = std.num.min<u64>(want - written, MS_TOP_K_CHUNK)
+        let base: u64 = start + written
+        let found: u64 = 0u64
+        let qi: u64 = 0u64
+        while qi < qlen {
+            let slot_u32: u32 = if is_imm { sched.imm_queue[qi] } else { sched.async_queue[qi] }
+            let entry: SchedSlot = sched.entries[slot_u32.to_u64()]
+            let in_fr: bool = if sched.has_frustum {
+                section_in_frustum(
+                    sched.frustum,
+                    entry.key.sx,
+                    entry.key.sy,
+                    entry.key.sz,
+                    sched.cam_x,
+                    sched.cam_y,
+                    sched.cam_z,
+                )
+            } else {
+                entry.in_frustum
+            }
+            let cand: MeshJob = MeshJob {
+                key: entry.key,
+                generation: entry.generation,
+                immediate: is_imm,
+                in_frustum: in_fr,
+                dist_sq: ms_dist_sq(entry.key, cam_sx, cam_sy, cam_sz),
+            }
+            if found < round_cap || ms_job_better(cand, out[base + found - 1u64]) {
+                let insert_at: u64 = if found < round_cap { found } else { round_cap - 1u64 }
+                if found < round_cap {
+                    found += 1u64
+                }
+                while insert_at > 0u64 && ms_job_better(cand, out[base + insert_at - 1u64]) {
+                    out[base + insert_at] = out[base + insert_at - 1u64]
+                    chosen_slots[insert_at] = chosen_slots[insert_at - 1u64]
+                    insert_at -= 1u64
+                }
+                out[base + insert_at] = cand
+                chosen_slots[insert_at] = slot_u32
+            }
+            qi += 1u64
+        }
+        let c: u64 = 0u64
+        while c < found {
+            let su: u64 = chosen_slots[c].to_u64()
+            ms_remove_from_lane(mut sched, su)
+            sched.entries[su].in_flight = true
+            sched.entries[su].in_flight_gen = sched.entries[su].generation
+            sched.stats.dispatched += 1u64
+            c += 1u64
+        }
+        written += found
+    }
+    written
+}
+
+/// Pops up to `min(max_count, out.len())` highest-priority mesh jobs into `out` without
+/// allocating, returning the exact count written.
+///
+/// Updates `sched`'s stored camera section to `(cam_sx, cam_sy, cam_sz)`. Always drains the
+/// immediate-edit lane completely before taking jobs from the async lane; within each lane,
+/// jobs are ordered by `(in_frustum_first, squared_dist_from_camera, generation)`.
+pub fn pop_next_batch(
+    mut sched: MeshScheduler,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+    max_count: u32,
+    mut out: [MeshJob],
+) -> u32 {
+    sched.cam_sx = cam_sx
+    sched.cam_sy = cam_sy
+    sched.cam_sz = cam_sz
+    let limit: u64 = std.num.min<u64>(max_count.to_u64(), out.len())
+    if limit == 0u64 {
+        return 0u32
+    }
+    let w_imm: u64 = ms_pop_lane(mut sched, true, cam_sx, cam_sy, cam_sz, 0u64, limit, mut out)
+    let w_async: u64 = if w_imm < limit {
+        ms_pop_lane(mut sched, false, cam_sx, cam_sy, cam_sz, w_imm, limit - w_imm, mut out)
+    } else {
+        0u64
+    }
+    (w_imm + w_async).to_u32()
+}
+
+/// Commits a finished mesh build `(gen, vis_mask_36, quad_count)` for `key`.
+///
+/// Rejects unloaded sections, `gen == 0`, stale `gen < current_gen`, duplicate
+/// `gen <= committed_gen`, and out-of-range `gen > current_gen` (incrementing
+/// `stats.stale_dropped` and returning `false` without altering committed geometry).
+/// On acceptance, stores `vis_mask_36 & CAVE_VIS_ALL`, adjusts `stats.total_quads` to reflect
+/// the delta from the previous committed mesh, removes any redundant queued entry for the
+/// same generation, and returns `true`.
+pub fn commit_result(
+    mut sched: MeshScheduler,
+    key: SectionKey,
+    gen: u64,
+    vis_mask_36: u64,
+    quad_count: u32,
+) -> bool {
+    let slot: u64 = ms_find_slot(sched, key, SectionKey.hash_u64(key))
+    if slot == MS_SLOT_NONE {
+        sched.stats.stale_dropped += 1u64
+        return false
+    }
+    let cur_gen: u64 = sched.entries[slot].generation
+    let prev_committed: u64 = sched.entries[slot].committed_gen
+    if gen == 0u64 || gen != cur_gen || gen <= prev_committed {
+        sched.stats.stale_dropped += 1u64
+        return false
+    }
+    if sched.entries[slot].lane != MS_LANE_NONE {
+        ms_remove_from_lane(mut sched, slot)
+    }
+    let old_quads: u64 = sched.entries[slot].committed_quads.to_u64()
+    sched.stats.total_quads =
+        prim.sat_add_u64(prim.sat_sub_u64(sched.stats.total_quads, old_quads), quad_count.to_u64())
+    sched.entries[slot].committed_gen = gen
+    sched.entries[slot].vis_mask_36 = vis_mask_36 & CAVE_VIS_ALL
+    sched.entries[slot].committed_quads = quad_count
+    sched.entries[slot].in_flight = false
+    sched.stats.committed += 1u64
+    true
+}
+
+/// Evicts a single section `key` from `sched` using backward-shift deletion.
+/// Returns `true` when `key` was present and removed.
+pub fn on_section_unload(mut sched: MeshScheduler, key: SectionKey) -> bool {
+    let slot: u64 = ms_find_slot(sched, key, SectionKey.hash_u64(key))
+    if slot == MS_SLOT_NONE {
+        return false
+    }
+    ms_remove_slot(mut sched, slot)
+    true
+}
+
+/// Evicts every tracked section belonging to chunk column `(dim, cx, cz)` without leaving
+/// hash-table tombstones. Returns the number of sections removed.
+pub fn on_chunk_unload(mut sched: MeshScheduler, dim: i32, cx: i32, cz: i32) -> u32 {
+    if sched.count == 0u64 {
+        return 0u32
+    }
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < sched.states.len() {
+        if sched.states[i] == MS_SLOT_OCCUPIED
+            && sched.entries[i].key.dim == dim
+            && sched.entries[i].key.sx == cx
+            && sched.entries[i].key.sz == cz
+        {
+            ms_remove_slot(mut sched, i)
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Evicts every tracked section belonging to dimension `dim` without touching other
+/// dimensions and without leaving hash-table tombstones. Returns the count removed.
+pub fn on_world_unload(mut sched: MeshScheduler, dim: i32) -> u32 {
+    if sched.count == 0u64 {
+        return 0u32
+    }
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < sched.states.len() {
+        if sched.states[i] == MS_SLOT_OCCUPIED && sched.entries[i].key.dim == dim {
+            ms_remove_slot(mut sched, i)
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// 4. Frame-time GPU upload budgeter (UploadBudget)
+// ---------------------------------------------------------------------------
+
+/// Per-frame GPU upload budgeter capping async bytes and section count while allowing
+/// synchronous immediate player edits to pass without limit.
+@derive(Copy, Eq)
+pub struct UploadBudget {
+    /// Maximum async vertex bytes permitted per frame.
+    pub max_async_bytes: u64,
+    /// Maximum async sections permitted per frame.
+    pub max_async_sections: u32,
+    /// Async vertex bytes already consumed this frame.
+    pub used_async_bytes: u64,
+    /// Async sections already consumed this frame.
+    pub used_async_sections: u32,
+    /// Immediate-edit vertex bytes uploaded this frame (uncapped, tracked separately).
+    pub used_immediate_bytes: u64,
+    /// Immediate-edit sections uploaded this frame (uncapped, tracked separately).
+    pub used_immediate_sections: u32,
+}
+
+/// Creates an `UploadBudget` with explicit async byte and section caps per frame.
+pub fn UploadBudget.new(max_async_bytes: u64, max_async_sections: u32) -> UploadBudget {
+    UploadBudget {
+        max_async_bytes: max_async_bytes,
+        max_async_sections: max_async_sections,
+        used_async_bytes: 0u64,
+        used_async_sections: 0u32,
+        used_immediate_bytes: 0u64,
+        used_immediate_sections: 0u32,
+    }
+}
+
+/// Creates an `UploadBudget` with the default `4 MiB` / `32`-section async caps.
+pub fn UploadBudget.default() -> UploadBudget {
+    UploadBudget.new(DEFAULT_UPLOAD_BUDGET_BYTES, DEFAULT_UPLOAD_BUDGET_SECTIONS)
+}
+
+/// Resets per-frame async and immediate usage counters to zero.
+pub fn UploadBudget.begin_frame(mut budget: UploadBudget) {
+    budget.used_async_bytes = 0u64
+    budget.used_async_sections = 0u32
+    budget.used_immediate_bytes = 0u64
+    budget.used_immediate_sections = 0u32
+}
+
+/// Returns `true` when an upload of `bytes` fits the current frame budget.
+/// Immediate edits always return `true`.
+pub fn UploadBudget.can_upload(budget: UploadBudget, bytes: u64, immediate: bool) -> bool {
+    if immediate {
+        return true
+    }
+    budget.used_async_sections < budget.max_async_sections
+        && bytes <= prim.sat_sub_u64(budget.max_async_bytes, budget.used_async_bytes)
+}
+
+/// Attempts to reserve `bytes` (and 1 section) for an upload this frame.
+/// Immediate edits always succeed without consuming async budget; async uploads fail and
+/// return `false` once either `max_async_bytes` or `max_async_sections` would be exceeded.
+pub fn UploadBudget.try_consume(mut budget: UploadBudget, bytes: u64, immediate: bool) -> bool {
+    if immediate {
+        budget.used_immediate_bytes = prim.sat_add_u64(budget.used_immediate_bytes, bytes)
+        if budget.used_immediate_sections < std.u32.MAX {
+            budget.used_immediate_sections += 1u32
+        }
+        return true
+    }
+    if !budget.can_upload(bytes, false) {
+        return false
+    }
+    budget.used_async_bytes += bytes
+    budget.used_async_sections += 1u32
+    true
+}
+
+/// Returns remaining async byte capacity for the current frame.
+pub fn UploadBudget.remaining_async_bytes(budget: UploadBudget) -> u64 {
+    prim.sat_sub_u64(budget.max_async_bytes, budget.used_async_bytes)
+}
+
+/// Returns remaining async section capacity for the current frame.
+pub fn UploadBudget.remaining_async_sections(budget: UploadBudget) -> u32 {
+    if budget.used_async_sections >= budget.max_async_sections {
+        0u32
+    } else {
+        budget.max_async_sections - budget.used_async_sections
+    }
+}
+
+/// Returns total bytes (async plus immediate) consumed in the current frame.
+pub fn UploadBudget.total_bytes_used(budget: UploadBudget) -> u64 {
+    prim.sat_add_u64(budget.used_async_bytes, budget.used_immediate_bytes)
+}
+
+/// Returns total sections (async plus immediate) consumed in the current frame.
+pub fn UploadBudget.total_sections_used(budget: UploadBudget) -> u32 {
+    let a: u64 = budget.used_async_sections.to_u64()
+    let b: u64 = budget.used_immediate_sections.to_u64()
+    let sum: u64 = a + b
+    if sum > std.u32.MAX.to_u64() { std.u32.MAX } else { sum.to_u32() }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Reusable fixed-capacity MesherScratchPool
+// ---------------------------------------------------------------------------
+
+/// Fixed-capacity reusable pool of pre-allocated `MesherScratch` worker buffers.
+///
+/// Workers `acquire` exclusive ownership of a `MesherScratch`, mesh disjoint sections with
+/// `mesh_section_fast`, and `release` it back (cleared, preserving bucket capacities) with
+/// zero heap allocations in warm steady state.
+pub struct MesherScratchPool {
+    /// Available `MesherScratch` buffers currently owned by the pool.
+    priv free: Vec<MesherScratch>,
+    /// Fixed maximum number of buffers retained by the pool.
+    priv max_count: u64,
+    /// Number of buffers currently checked out by workers.
+    priv checked_out: u64,
+}
+
+/// Allocates a `MesherScratchPool` holding `count` warm `MesherScratch` instances, each
+/// reserving `quads_per_bucket` quads across all 24 `(render_pass, facing)` buckets.
+pub fn MesherScratchPool.new(count: u64, quads_per_bucket: u64) -> MesherScratchPool {
+    let free: Vec<MesherScratch> = Vec.with_capacity<MesherScratch>(count)
+    let i: u64 = 0u64
+    while i < count {
+        free.push(MesherScratch.with_quad_capacity(quads_per_bucket))
+        i += 1u64
+    }
+    MesherScratchPool {
+        free: move free,
+        max_count: count,
+        checked_out: 0u64,
+    }
+}
+
+/// Checks out one available `MesherScratch` without allocating, or returns `.None` when
+/// all pooled instances are currently in use.
+pub fn MesherScratchPool.acquire(mut pool: MesherScratchPool) -> Option<MesherScratch> {
+    if pool.free.len() == 0u64 {
+        return .None
+    }
+    let res: Option<MesherScratch> =
+        try { .Some(pool.free.pop()?) } catch { std.NotFound { .. } => .None }
+    if res is .Some(_) {
+        pool.checked_out += 1u64
+    }
+    res
+}
+
+/// Clears `scratch` (preserving its bucket allocations) and returns it to `pool`.
+/// Returns `false` and drops `scratch` without growing the pool if `pool` is already full.
+pub fn MesherScratchPool.release(
+    mut pool: MesherScratchPool,
+    move scratch: MesherScratch,
+) -> bool {
+    scratch.clear()
+    if pool.checked_out > 0u64 {
+        pool.checked_out -= 1u64
+    }
+    if pool.free.len() >= pool.max_count {
+        return false
+    }
+    pool.free.push(move scratch)
+    true
+}
+
+/// Returns the number of idle `MesherScratch` instances currently available to `acquire`.
+pub fn MesherScratchPool.available(pool: MesherScratchPool) -> u64 {
+    pool.free.len()
+}
+
+/// Returns the number of `MesherScratch` instances currently checked out.
+pub fn MesherScratchPool.in_use(pool: MesherScratchPool) -> u64 {
+    pool.checked_out
+}
+
+/// Returns the fixed maximum capacity of `pool`.
+pub fn MesherScratchPool.capacity(pool: MesherScratchPool) -> u64 {
+    pool.max_count
+}

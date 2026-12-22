@@ -1,0 +1,747 @@
+namespace chunk
+
+// Unit, boundary, culling, scheduling, frustum, deduplication, stale-commit, unload,
+// upload-budget, scratch-pool, and `@budget(max_heap_allocs: 0)` tests for
+// `packages/engine/chunk/mesh_scheduler.blood`.
+
+priv const MST_STONE: u16 = 1u16
+priv const MST_WATER: u16 = 2u16
+priv const MST_GRASS: u16 = 3u16
+priv const MST_STONE_FLAGS: u8 = VOXEL_FLAG_OPAQUE_FULL | VOXEL_FLAG_NON_AIR
+priv const MST_WATER_FLAGS: u8 = VOXEL_FLAG_NON_AIR | VOXEL_FLAG_TRANSLUCENT | VOXEL_FLAG_CULL_SELF
+
+priv fn mst_set_nibble(mut buf: [u8], idx: u64, val: u8) {
+    let bi: u64 = idx >> 1u64
+    let nib: u8 = val & 0x0Fu8
+    if (idx & 1u64) == 0u64 {
+        buf[bi] = (buf[bi] & 0xF0u8) | nib
+    } else {
+        buf[bi] = (buf[bi] & 0x0Fu8) | (nib << 4u8)
+    }
+}
+
+priv fn mst_pack_mc21(values: [u16], bpe: u8) -> Vec<u64> {
+    let longs: u64 = ingest_simple_bit_storage_longs(bpe).to_u64()
+    let out: Vec<u64> = Vec.filled<u64>(longs, 0u64)
+    let bpe_u64: u64 = bpe.to_u64()
+    let vpl: u64 = 64u64 / bpe_u64
+    let mask: u64 = (1u64 << bpe_u64) - 1u64
+    let i: u64 = 0u64
+    while i < values.len() {
+        let wi: u64 = i / vpl
+        let lane: u64 = i - wi * vpl
+        out[wi] = out[wi] | ((values[i].to_u64() & mask) << (lane * bpe_u64))
+        i += 1u64
+    }
+    out
+}
+
+priv fn mst_stone_table() -> BlockModelTable {
+    let tbl: BlockModelTable = BlockModelTable.with_capacity(8u64)
+    tbl.set(MST_STONE, block_appearance_solid(sprite_rect_full()))
+    tbl.set(
+        MST_WATER,
+        block_appearance_uniform(sprite_rect_full(), FAST_PASS_TRANSLUCENT, 0u8, 0u8, 0u8, 14u8),
+    )
+    tbl
+}
+
+priv fn mst_pos_x_frustum() -> math.Frustum {
+    // Only sections with max_x >= 0 (in front of camera at x = 0 looking +X) pass.
+    let zero: math.V4 = math.V4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    let near: math.V4 = math.V4 { x: 1.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    math.Frustum { planes: [near, zero, zero, zero, zero, zero] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mst_budget_unpack_mc21(
+    mut dst: PaddedSection18,
+    data: [u64],
+    pal: [u16],
+    flags: [u8],
+    bl: [u8],
+    sl: [u8],
+    biomes: [u32],
+) -> bool {
+    unpack_section_mc21(mut dst, 5u8, data, 4u32, pal, flags, bl, sl, 0u8, 0u8, biomes)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mst_budget_sched_hot_path(
+    mut sched: MeshScheduler,
+    mut out: [MeshJob],
+) -> (u32, u32, bool) {
+    let marked: u32 = mark_block_dirty_with_halos(mut sched, 0i32, 0i32, 0i32, 0i32, true)
+    let popped: u32 = pop_next_batch(mut sched, 0i32, 0i32, 0i32, 8u32, mut out)
+    let ok: bool = if popped > 0u32 {
+        commit_result(mut sched, out[0].key, out[0].generation, CAVE_VIS_ALL, 42u32)
+    } else {
+        false
+    }
+    (marked, popped, ok)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mst_budget_pool_roundtrip(mut pool: MesherScratchPool) -> bool {
+    let .Some(s) = pool.acquire() else { return false }
+    pool.release(move s)
+}
+
+test "unpack_section_single_val fills interior, updates counts, and preserves halo" {
+    let sec: PaddedSection18 = PaddedSection18.new()
+    sec.set(-1i32, 5i32, 7i32, 99u16, MST_STONE_FLAGS, 0x34u8, 0xFF11_2233u32)
+
+    unpack_section_single_val(mut sec, MST_STONE, MST_STONE_FLAGS, 0xF0u8, 0xFFAA_BBCCu32)
+    assert sec.non_air_count == 4096u16
+    assert sec.opaque_count == 4096u16
+    assert sec.get_block_id(0i32, 0i32, 0i32) == MST_STONE
+    assert sec.get_block_id(15i32, 15i32, 15i32) == MST_STONE
+    let mid: u64 = padded18_idx(8i32, 8i32, 8i32)
+    assert sec.light[mid] == 0xF0u8
+    assert sec.biome_tint[mid] == 0xFFAA_BBCCu32
+    // Halo untouched.
+    assert sec.get_block_id(-1i32, 5i32, 7i32) == 99u16
+
+    // Uniform translucent water.
+    unpack_section_single_val(mut sec, MST_WATER, MST_WATER_FLAGS, 0x82u8, TINT_WHITE)
+    assert sec.non_air_count == 4096u16
+    assert sec.opaque_count == 0u16
+
+    // Uniform air clears flags even if caller passed opaque bit.
+    unpack_section_single_val(mut sec, 0u16, MST_STONE_FLAGS, 0xF5u8, TINT_WHITE)
+    assert sec.is_all_air()
+    assert sec.opaque_count == 0u16
+    assert sec.flags[mid] == 0u8
+    assert sec.light[mid] == 0xF5u8
+    assert sec.get_block_id(-1i32, 5i32, 7i32) == 99u16
+}
+
+test "unpack_section_mc17 decodes LSB, meta, optional add, nibble lights, and rejects truncated" {
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let lsb: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let meta: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let add: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let bl: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let sl: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+
+    // Even voxel (2, 3, 4): add = 0x2, lsb = 0x1A, meta = 0x5 -> raw = 0x21A5.
+    let i_even: u64 = section_idx(2u32, 3u32, 4u32).to_u64()
+    lsb[i_even] = 0x1Au8
+    mst_set_nibble(mut meta.view_of_mut(), i_even, 0x5u8)
+    mst_set_nibble(mut add.view_of_mut(), i_even, 0x2u8)
+    mst_set_nibble(mut bl.view_of_mut(), i_even, 11u8)
+    mst_set_nibble(mut sl.view_of_mut(), i_even, 14u8)
+
+    // Odd voxel (3, 3, 4): add = 0x1, lsb = 0x05, meta = 0xC -> raw = 0x105C.
+    let i_odd: u64 = section_idx(3u32, 3u32, 4u32).to_u64()
+    lsb[i_odd] = 0x05u8
+    mst_set_nibble(mut meta.view_of_mut(), i_odd, 0xCu8)
+    mst_set_nibble(mut add.view_of_mut(), i_odd, 0x1u8)
+    mst_set_nibble(mut bl.view_of_mut(), i_odd, 6u8)
+    mst_set_nibble(mut sl.view_of_mut(), i_odd, 9u8)
+
+    let pal: Vec<u16> = Vec.filled<u16>(0x3000u64, 0u16)
+    pal[0x21A5u64] = MST_STONE
+    pal[0x105Cu64] = MST_WATER
+    pal[0x01A5u64] = MST_GRASS
+    let flags: [u8; 4] = [0u8, MST_STONE_FLAGS, MST_WATER_FLAGS, MST_STONE_FLAGS]
+    let tints: [u32; 4] = [TINT_WHITE, 0xFF88_8888u32, 0xFFCC_4422u32, 0xFF22_CC44u32]
+
+    // With add_opt present.
+    assert unpack_section_mc17(
+        mut sec,
+        lsb.view_of(),
+        meta.view_of(),
+        add.view_of(),
+        bl.view_of(),
+        sl.view_of(),
+        pal.view_of(),
+        flags,
+        tints,
+    )
+    assert sec.non_air_count == 2u16
+    assert sec.opaque_count == 1u16
+    let pe: u64 = padded18_idx(2i32, 3i32, 4i32)
+    let po: u64 = padded18_idx(3i32, 3i32, 4i32)
+    assert sec.block_id[pe] == MST_STONE
+    assert sec.flags[pe] == MST_STONE_FLAGS
+    assert sec.light[pe] == pack_light_nibble(11u8, 14u8)
+    assert sec.biome_tint[pe] == 0xFF88_8888u32
+    assert sec.block_id[po] == MST_WATER
+    assert sec.flags[po] == MST_WATER_FLAGS
+    assert sec.light[po] == pack_light_nibble(6u8, 9u8)
+    assert sec.biome_tint[po] == 0xFFCC_4422u32
+
+    // Without add_opt (empty slice): raw even drops to 0x01A5 -> MST_GRASS, odd -> 0x005C -> 0.
+    let empty_u8: [u8; 0] = []
+    assert unpack_section_mc17(
+        mut sec,
+        lsb.view_of(),
+        meta.view_of(),
+        empty_u8,
+        bl.view_of(),
+        sl.view_of(),
+        pal.view_of(),
+        flags,
+        tints,
+    )
+    assert sec.non_air_count == 1u16
+    assert sec.opaque_count == 1u16
+    assert sec.block_id[pe] == MST_GRASS
+    assert sec.block_id[po] == 0u16
+
+    // Truncated inputs are rejected cleanly without mutating dst.
+    assert !unpack_section_mc17(
+        mut sec, lsb.view_of()[0u64..4095u64], meta.view_of(), empty_u8,
+        bl.view_of(), sl.view_of(), pal.view_of(), flags, tints,
+    )
+    assert !unpack_section_mc17(
+        mut sec, lsb.view_of(), meta.view_of()[0u64..2047u64], empty_u8,
+        bl.view_of(), sl.view_of(), pal.view_of(), flags, tints,
+    )
+    assert !unpack_section_mc17(
+        mut sec, lsb.view_of(), meta.view_of(), add.view_of()[0u64..100u64],
+        bl.view_of(), sl.view_of(), pal.view_of(), flags, tints,
+    )
+    assert !unpack_section_mc17(
+        mut sec, lsb.view_of(), meta.view_of(), empty_u8,
+        bl.view_of()[0u64..2047u64], sl.view_of(), pal.view_of(), flags, tints,
+    )
+    assert !unpack_section_mc17(
+        mut sec, lsb.view_of(), meta.view_of(), empty_u8,
+        bl.view_of(), sl.view_of()[0u64..2047u64], pal.view_of(), flags, tints,
+    )
+    assert sec.block_id[pe] == MST_GRASS
+    assert sec.non_air_count == 1u16
+}
+
+test "unpack_section_mc21 handles non-spanning bpe 4..15, index 12 of bpe 5, biome 4x4x4, and OOB" {
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let empty_u8: [u8; 0] = []
+    let empty_u16: [u16; 0] = []
+    let empty_u32: [u32; 0] = []
+
+    // Verify bpe = 5 non-spanning layout directly: 64 / 5 = 12 values per long.
+    // Index 12 MUST live at data[1] bits 0..4, NOT spanning data[0] bits 60..63.
+    let raw5: Vec<u64> = Vec.filled<u64>(ingest_simple_bit_storage_longs(5u8).to_u64(), 0u64)
+    assert raw5.len() == 342u64
+    // Put index 11 = 1 at bit 55..59, and garbage 0xF in unused padding bits 60..63 of long[0].
+    raw5[0] = (1u64 << 55u64) | (0xFu64 << 60u64)
+    // Put index 12 = 2 at long[1] bit 0..4.
+    raw5[1] = 2u64
+    // Put trailing garbage in unused lanes of the last long (index 4096..4103).
+    raw5[341] = 0xFFFF_FFFF_FFFF_FFFFu64 << 20u64
+    let pal: [u16; 4] = [0u16, MST_STONE, MST_WATER, MST_GRASS]
+    let flags: [u8; 4] = [0u8, MST_STONE_FLAGS, MST_WATER_FLAGS, MST_STONE_FLAGS]
+
+    let biomes: Vec<u32> = Vec.filled<u32>(64u64, TINT_WHITE)
+    let bi: u64 = 0u64
+    while bi < 64u64 {
+        biomes[bi] = 0xFF00_0000u32 | (bi.to_u32() * 0x010203u32)
+        bi += 1u64
+    }
+
+    assert unpack_section_mc21(
+        mut sec, 5u8, raw5.view_of(), 4u32, pal, flags,
+        empty_u8, empty_u8, 3u8, 12u8, biomes.view_of(),
+    )
+    assert sec.non_air_count == 2u16
+    assert sec.opaque_count == 1u16
+    assert sec.get_block_id(11i32, 0i32, 0i32) == MST_STONE
+    assert sec.get_block_id(12i32, 0i32, 0i32) == MST_WATER
+    assert sec.light[padded18_idx(12i32, 0i32, 0i32)] == pack_light_nibble(3u8, 12u8)
+    // Check 4x4x4 biome tint upsampling: (x=9, y=13, z=6) -> quart (2, 3, 1) -> (3<<4)|(1<<2)|2 = 54.
+    assert sec.biome_tint[padded18_idx(9i32, 13i32, 6i32)] == biomes[54]
+    assert sec.biome_tint[padded18_idx(8i32, 12i32, 4i32)] == biomes[54]
+    assert sec.biome_tint[padded18_idx(11i32, 15i32, 7i32)] == biomes[54]
+
+    // Round-trip bpe = 4, 5, 6, 8 (indirect) and bpe = 12, 15 (direct).
+    let bpes: [u8; 6] = [4u8, 5u8, 6u8, 8u8, 12u8, 15u8]
+    let vals: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    let bi_idx: u64 = 0u64
+    while bi_idx < 6u64 {
+        let bpe: u8 = bpes[bi_idx]
+        let is_direct: bool = bpe >= 9u8
+        let v: u64 = 0u64
+        while v < 4096u64 {
+            if is_direct {
+                let top: u16 = if bpe == 12u8 { 3000u16 } else { 25000u16 }
+                vals[v] = ((v * 131u64) % top.to_u64()).to_u16()
+            } else {
+                vals[v] = ((v * 7u64 + 1u64) % 4u64).to_u16()
+            }
+            v += 1u64
+        }
+        let packed: Vec<u64> = mst_pack_mc21(vals.view_of(), bpe)
+        if is_direct {
+            assert unpack_section_mc21(
+                mut sec, bpe, packed.view_of(), 0u32, empty_u16, flags,
+                empty_u8, empty_u8, 0u8, 15u8, empty_u32,
+            )
+            assert sec.get_block_id(0i32, 0i32, 0i32) == vals[0]
+            assert sec.get_block_id(15i32, 15i32, 15i32) == vals[4095]
+            let probe: u64 = section_idx(7u32, 9u32, 11u32).to_u64()
+            assert sec.get_block_id(7i32, 9i32, 11i32) == vals[probe]
+        } else {
+            assert unpack_section_mc21(
+                mut sec, bpe, packed.view_of(), 4u32, pal, flags,
+                empty_u8, empty_u8, 0u8, 15u8, empty_u32,
+            )
+            let probe: u64 = section_idx(12u32, 5u32, 3u32).to_u64()
+            assert sec.get_block_id(12i32, 5i32, 3i32) == pal[vals[probe].to_u64()]
+            assert sec.get_block_id(15i32, 15i32, 15i32) == pal[vals[4095].to_u64()]
+        }
+        bi_idx += 1u64
+    }
+
+    // Rejection paths leave dst untouched.
+    unpack_section_single_val(mut sec, MST_STONE, MST_STONE_FLAGS, 0x77u8, TINT_WHITE)
+    // Out-of-range bpe.
+    assert !unpack_section_mc21(
+        mut sec, 3u8, raw5.view_of(), 4u32, pal, flags,
+        empty_u8, empty_u8, 0u8, 0u8, empty_u32,
+    )
+    assert !unpack_section_mc21(
+        mut sec, 16u8, raw5.view_of(), 4u32, pal, flags,
+        empty_u8, empty_u8, 0u8, 0u8, empty_u32,
+    )
+    // Truncated data_u64.
+    assert !unpack_section_mc21(
+        mut sec, 5u8, raw5.view_of()[0u64..341u64], 4u32, pal, flags,
+        empty_u8, empty_u8, 0u8, 0u8, empty_u32,
+    )
+    // Truncated biome_tint_64 and light arrays.
+    assert !unpack_section_mc21(
+        mut sec, 5u8, raw5.view_of(), 4u32, pal, flags,
+        empty_u8, empty_u8, 0u8, 0u8, biomes.view_of()[0u64..63u64],
+    )
+    let short_light: [u8; 10] = [0u8; 10]
+    assert !unpack_section_mc21(
+        mut sec, 5u8, raw5.view_of(), 4u32, pal, flags,
+        short_light, empty_u8, 0u8, 0u8, empty_u32,
+    )
+    // palette_len == 0 in indirect mode or exceeding palette_lut.
+    assert !unpack_section_mc21(
+        mut sec, 5u8, raw5.view_of(), 0u32, pal, flags,
+        empty_u8, empty_u8, 0u8, 0u8, empty_u32,
+    )
+    assert !unpack_section_mc21(
+        mut sec, 5u8, raw5.view_of(), 5u32, pal, flags,
+        empty_u8, empty_u8, 0u8, 0u8, empty_u32,
+    )
+    // Out-of-range palette index inside data_u64 (index 12 has value 2, palette_len = 2 -> valid 0..1).
+    assert !unpack_section_mc21(
+        mut sec, 5u8, raw5.view_of(), 2u32, pal, flags,
+        empty_u8, empty_u8, 0u8, 0u8, empty_u32,
+    )
+    // dst stayed completely untouched.
+    assert sec.non_air_count == 4096u16
+    assert sec.get_block_id(0i32, 0i32, 0i32) == MST_STONE
+}
+
+test "copy_neighbor_face_halo culls internal wall between 2 adjacent stone sections" {
+    let left: PaddedSection18 = PaddedSection18.new()
+    let right: PaddedSection18 = PaddedSection18.new()
+    unpack_section_single_val(mut left, MST_STONE, MST_STONE_FLAGS, 0xF0u8, TINT_WHITE)
+    unpack_section_single_val(mut right, MST_STONE, MST_STONE_FLAGS, 0xF0u8, TINT_WHITE)
+
+    let tbl: BlockModelTable = mst_stone_table()
+    let scratch: MesherScratch = MesherScratch.with_quad_capacity(256u64)
+
+    // Without halo, each solid section exposes all 6 * 256 = 1,536 outer faces.
+    assert mesh_section_fast(left, tbl, 0u16, mut scratch) == 1536u32
+    assert mesh_section_fast(right, tbl, 1u16, mut scratch) == 1536u32
+
+    // Populate shared boundary: right is FACE_EAST of left, left is FACE_WEST of right.
+    assert copy_neighbor_face_halo(mut left, FACE_EAST, right)
+    assert copy_neighbor_face_halo(mut right, FACE_WEST, left)
+    assert !copy_neighbor_face_halo(mut left, FACE_COUNT, right)
+
+    let q_left: u32 = mesh_section_fast(left, tbl, 0u16, mut scratch)
+    let east_bucket: u64 = fast_bucket_index(FAST_PASS_SOLID, FACE_EAST)
+    assert q_left == 1280u32
+    assert scratch.quad_counts[east_bucket] == 0u32
+
+    let q_right: u32 = mesh_section_fast(right, tbl, 1u16, mut scratch)
+    let west_bucket: u64 = fast_bucket_index(FAST_PASS_SOLID, FACE_WEST)
+    assert q_right == 1280u32
+    assert scratch.quad_counts[west_bucket] == 0u32
+}
+
+test "copy_neighbor_edge_corner_halos populates diagonal edges and corners and skips faces" {
+    let dst: PaddedSection18 = PaddedSection18.new()
+    let nbs: Vec<PaddedSection18> = Vec.with_capacity<PaddedSection18>(3u64)
+
+    let edge_nb: PaddedSection18 = PaddedSection18.new()
+    let y: i32 = 0i32
+    while y < 16i32 {
+        edge_nb.set(0i32, y, 0i32, (100i32 + y).to_u16(), MST_STONE_FLAGS, 0xA5u8, 0xFF01_0203u32)
+        y += 1i32
+    }
+    let corner_nb: PaddedSection18 = PaddedSection18.new()
+    corner_nb.set(15i32, 15i32, 15i32, 777u16, MST_STONE_FLAGS, 0x5Au8, 0xFF04_0506u32)
+
+    let face_nb: PaddedSection18 = PaddedSection18.new()
+    face_nb.set(0i32, 0i32, 0i32, 555u16, MST_STONE_FLAGS, 0xFFu8, TINT_WHITE)
+
+    nbs.push(move edge_nb)
+    nbs.push(move corner_nb)
+    nbs.push(move face_nb)
+
+    let offsets: [(i32, i32, i32); 3] = [
+        (1i32, 0i32, 1i32),
+        (-1i32, -1i32, -1i32),
+        (1i32, 0i32, 0i32),
+    ]
+    let copied: u32 = copy_neighbor_edge_corner_halos(mut dst, nbs.view_of(), offsets)
+    assert copied == 2u32
+    assert dst.get_block_id(16i32, 0i32, 16i32) == 100u16
+    assert dst.get_block_id(16i32, 15i32, 16i32) == 115u16
+    assert dst.light[padded18_idx(16i32, 7i32, 16i32)] == 0xA5u8
+    assert dst.get_block_id(-1i32, -1i32, -1i32) == 777u16
+    assert dst.biome_tint[padded18_idx(-1i32, -1i32, -1i32)] == 0xFF04_0506u32
+    // Face-only neighbor (1, 0, 0) was skipped.
+    assert dst.get_block_id(16i32, 0i32, 0i32) == 0u16
+    assert dst.non_air_count == 0u16
+
+    // Single edge and corner helpers reject invalid arguments.
+    assert !copy_neighbor_edge_halo(mut dst, FACE_EAST, FACE_WEST, nbs[0])
+    assert !copy_neighbor_corner_halo(mut dst, CORNER_COUNT, nbs[1])
+    assert copy_neighbor_edge_corner_halos(mut dst, nbs.view_of(), offsets[0u64..2u64]) == 0u32
+}
+
+test "mark_block_dirty_with_halos dirties 1, 2, 4, and 8 sections across boundaries" {
+    let s1: MeshScheduler = MeshScheduler.new(32u64)
+    assert mark_block_dirty_with_halos(mut s1, 0i32, 8i32, 8i32, 8i32, false) == 1u32
+    assert s1.len() == 1u64
+    assert s1.stats.queued_async == 1u64
+
+    let s2: MeshScheduler = MeshScheduler.new(32u64)
+    assert mark_block_dirty_with_halos(mut s2, 0i32, 0i32, 8i32, 8i32, false) == 2u32
+    assert s2.len() == 2u64
+    assert s2.contains(SectionKey.new(0i32, 0i32, 0i32, 0i32))
+    assert s2.contains(SectionKey.new(0i32, -1i32, 0i32, 0i32))
+
+    let s4: MeshScheduler = MeshScheduler.new(32u64)
+    assert mark_block_dirty_with_halos(mut s4, 0i32, 0i32, 0i32, 8i32, false) == 4u32
+    assert s4.len() == 4u64
+    assert s4.contains(SectionKey.new(0i32, -1i32, -1i32, 0i32))
+
+    let s8: MeshScheduler = MeshScheduler.new(32u64)
+    assert mark_block_dirty_with_halos(mut s8, 0i32, 0i32, 0i32, 0i32, true) == 8u32
+    assert s8.len() == 8u64
+    assert s8.stats.queued_immediate == 8u64
+    assert s8.contains(SectionKey.new(0i32, -1i32, -1i32, -1i32))
+    assert s8.contains(SectionKey.new(0i32, 0i32, 0i32, 0i32))
+
+    // Negative corner (-1, -1, -1) belongs to section (-1, -1, -1) local (15, 15, 15) -> 8 sections.
+    let sneg: MeshScheduler = MeshScheduler.new(32u64)
+    assert mark_block_dirty_with_halos(mut sneg, -1i32, -1i32, -1i32, -1i32, false) == 8u32
+    assert sneg.contains(SectionKey.new(-1i32, -1i32, -1i32, -1i32))
+    assert sneg.contains(SectionKey.new(-1i32, 0i32, 0i32, 0i32))
+}
+
+test "MeshScheduler deduplicates, orders immediate before async, frustum before behind, and rejects stale" {
+    let sched: MeshScheduler = MeshScheduler.new(64u64)
+    let k_dup: SectionKey = SectionKey.new(0i32, 5i32, 0i32, 0i32)
+
+    // 16 rapid dirties -> 1 queued rebuild with the newest generation (16).
+    let last_gen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        last_gen = mark_dirty_async(mut sched, k_dup)
+        i += 1u64
+    }
+    assert last_gen == 16u64
+    assert sched.stats.queued_async == 1u64
+    assert sched.stats.deduped == 15u64
+    assert sched.generation_of(k_dup) == 16u64
+
+    // Immediate edit within Chebyshev <= 2 vs farther immediate call (> 2 demoted to async).
+    let k_imm: SectionKey = SectionKey.new(0i32, 2i32, 0i32, 0i32)
+    let k_far_imm: SectionKey = SectionKey.new(0i32, 3i32, 0i32, 0i32)
+    let k_near_behind: SectionKey = SectionKey.new(0i32, -2i32, 0i32, 0i32)
+    let g_imm: u64 = mark_dirty_immediate(mut sched, k_imm)
+    let _: u64 = mark_dirty_immediate(mut sched, k_far_imm)
+    let _: u64 = mark_dirty_async(mut sched, k_near_behind)
+    assert sched.is_immediate_queued(k_imm)
+    assert !sched.is_immediate_queued(k_far_imm)
+
+    // Frustum sees x >= 0 only: k_far_imm (x=3, d2=9) and k_dup (x=5, d2=25) beat k_near_behind (x=-2, d2=4).
+    sched.set_frustum(mst_pos_x_frustum(), 0.0f64, 0.0f64, 0.0f64)
+
+    let out: [MeshJob; 8] = [MeshJob.empty(); 8]
+    let n: u32 = pop_next_batch(mut sched, 0i32, 0i32, 0i32, 8u32, mut out)
+    assert n == 4u32
+    assert out[0].key == k_imm
+    assert out[0].immediate
+    assert out[0].generation == g_imm
+    assert out[1].key == k_far_imm
+    assert !out[1].immediate
+    assert out[1].in_frustum
+    assert out[2].key == k_dup
+    assert out[2].generation == 16u64
+    assert out[3].key == k_near_behind
+    assert !out[3].in_frustum
+    assert sched.stats.dispatched == 4u64
+    assert sched.stats.queued_immediate == 0u64
+    assert sched.stats.queued_async == 0u64
+
+    // Re-dirty k_dup while in flight; stale generation 16 is rejected, new generation accepted.
+    let g_new: u64 = mark_dirty_async(mut sched, k_dup)
+    assert g_new > 16u64
+    assert !commit_result(mut sched, k_dup, 16u64, 0x123u64, 100u32)
+    assert sched.stats.stale_dropped == 1u64
+    assert sched.stats.total_quads == 0u64
+
+    // Bogus future generation rejected.
+    assert !commit_result(mut sched, k_dup, g_new + 99u64, 0x123u64, 100u32)
+    assert sched.stats.stale_dropped == 2u64
+
+    // Pop and commit newest generation; high bits above 36 are masked cleanly.
+    let n2: u32 = pop_next_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out)
+    assert n2 == 1u32
+    assert commit_result(mut sched, k_dup, g_new, std.u64.MAX, 250u32)
+    assert sched.vis_mask_of(k_dup) == CAVE_VIS_ALL
+    assert sched.quad_count_of(k_dup) == 250u32
+    assert sched.stats.total_quads == 250u64
+    assert sched.stats.committed == 1u64
+
+    // Duplicate commit of the same generation rejected.
+    assert !commit_result(mut sched, k_dup, g_new, 0u64, 10u32)
+    assert sched.stats.stale_dropped == 3u64
+    assert sched.stats.total_quads == 250u64
+
+    // Replacing a committed section updates total_quads by exact delta.
+    let g_rep: u64 = mark_dirty_async(mut sched, k_dup)
+    let _ = pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out)
+    assert commit_result(mut sched, k_dup, g_rep, 0x55u64, 180u32)
+    assert sched.stats.total_quads == 180u64
+}
+
+test "MeshScheduler promotion, chunk unload, and world unload isolate dimensions" {
+    let sched: MeshScheduler = MeshScheduler.new(32u64)
+    let ow_a: SectionKey = SectionKey.new(0i32, 1i32, 0i32, 1i32)
+    let ow_b: SectionKey = SectionKey.new(0i32, 1i32, 4i32, 1i32)
+    let ow_c: SectionKey = SectionKey.new(0i32, 2i32, 0i32, 2i32)
+    let neth: SectionKey = SectionKey.new(-1i32, 1i32, 0i32, 1i32)
+
+    // Promote queued async entry to immediate without duplicating.
+    let _: u64 = mark_dirty_async(mut sched, ow_a)
+    let ga: u64 = mark_dirty_immediate(mut sched, ow_a)
+    assert sched.is_immediate_queued(ow_a)
+    assert sched.stats.queued_immediate == 1u64
+    assert sched.stats.queued_async == 0u64
+    assert sched.stats.deduped == 1u64
+
+    // Async mark does NOT demote pending immediate entry.
+    let ga2: u64 = mark_dirty_async(mut sched, ow_a)
+    assert ga2 > ga
+    assert sched.is_immediate_queued(ow_a)
+
+    let _: u64 = mark_dirty_async(mut sched, ow_b)
+    let gc: u64 = mark_dirty_async(mut sched, ow_c)
+    let gn: u64 = mark_dirty_async(mut sched, neth)
+    assert commit_result(mut sched, ow_c, gc, 0x1u64, 90u32)
+    assert commit_result(mut sched, neth, gn, 0x2u64, 60u32)
+    assert sched.stats.total_quads == 150u64
+
+    // Unload chunk column (0, 1, 1) -> removes ow_a and ow_b only.
+    assert on_chunk_unload(mut sched, 0i32, 1i32, 1i32) == 2u32
+    assert !sched.contains(ow_a)
+    assert !sched.contains(ow_b)
+    assert sched.contains(ow_c)
+    assert sched.contains(neth)
+    assert sched.stats.queued_immediate == 0u64
+    assert sched.stats.queued_async == 0u64
+    // In-flight commit for unloaded section rejected.
+    assert !commit_result(mut sched, ow_a, ga2, 0u64, 10u32)
+
+    // Unload Overworld (dim 0) -> leaves Nether (dim -1) intact and subtracts ow_c's 90 quads.
+    assert on_world_unload(mut sched, 0i32) == 1u32
+    assert !sched.contains(ow_c)
+    assert sched.contains(neth)
+    assert sched.stats.total_quads == 60u64
+    assert sched.stats.unloaded == 3u64
+    assert sched.len() == 1u64
+}
+
+test "UploadBudget clamps async bytes and sections while letting immediate edits pass" {
+    let b: UploadBudget = UploadBudget.new(1024u64, 2u32)
+    assert b.try_consume(600u64, false)
+    assert !b.try_consume(600u64, false)
+    assert b.remaining_async_bytes() == 424u64
+    assert b.remaining_async_sections() == 1u32
+
+    // Immediate edits bypass both byte and section caps and never consume async budget.
+    assert b.try_consume(10_000_000u64, true)
+    assert b.try_consume(10_000_000u64, true)
+    assert b.remaining_async_bytes() == 424u64
+    assert b.remaining_async_sections() == 1u32
+
+    assert b.try_consume(400u64, false)
+    // Section cap reached (2/2), even 1 byte is rejected for async.
+    assert !b.try_consume(1u64, false)
+    assert b.try_consume(1u64, true)
+    assert b.used_async_bytes == 1000u64
+    assert b.used_immediate_sections == 3u32
+    assert b.total_sections_used() == 5u32
+
+    b.begin_frame()
+    assert b.used_async_bytes == 0u64
+    assert b.used_immediate_bytes == 0u64
+    assert b.remaining_async_bytes() == 1024u64
+}
+
+test "MesherScratchPool acquire, release, exhaustion, and capacity cap" {
+    let pool: MesherScratchPool = MesherScratchPool.new(2u64, 64u64)
+    assert pool.capacity() == 2u64
+    assert pool.available() == 2u64
+    assert pool.in_use() == 0u64
+
+    let .Some(s1) = pool.acquire() else { assert false; return }
+    let .Some(s2) = pool.acquire() else { assert false; return }
+    assert pool.available() == 0u64
+    assert pool.in_use() == 2u64
+    assert pool.acquire() is .None
+
+    assert pool.release(move s1)
+    assert pool.release(move s2)
+    assert pool.available() == 2u64
+    assert pool.in_use() == 0u64
+
+    // Releasing an extra scratch into a full pool returns false without growing.
+    let extra: MesherScratch = MesherScratch.new()
+    assert !pool.release(move extra)
+    assert pool.available() == 2u64
+}
+
+test "mesh_scheduler zero-allocation @budget probes on warm steady state" {
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let raw5: Vec<u64> = Vec.filled<u64>(ingest_simple_bit_storage_longs(5u8).to_u64(), 0u64)
+    let pal: [u16; 4] = [0u16, MST_STONE, MST_WATER, MST_GRASS]
+    let flags: [u8; 4] = [0u8, MST_STONE_FLAGS, MST_WATER_FLAGS, MST_STONE_FLAGS]
+    let bl: Vec<u8> = Vec.filled<u8>(2048u64, 0x55u8)
+    let sl: Vec<u8> = Vec.filled<u8>(2048u64, 0xFFu8)
+    let biomes: Vec<u32> = Vec.filled<u32>(64u64, TINT_WHITE)
+    assert mst_budget_unpack_mc21(
+        mut sec, raw5.view_of(), pal, flags, bl.view_of(), sl.view_of(), biomes.view_of(),
+    )
+
+    let sched: MeshScheduler = MeshScheduler.new(64u64)
+    let out: [MeshJob; 8] = [MeshJob.empty(); 8]
+    let (marked, popped, committed): (u32, u32, bool) = mst_budget_sched_hot_path(mut sched, mut out)
+    assert marked == 8u32
+    assert popped == 8u32
+    assert committed
+
+    // Run a second warm iteration after slots are already populated and committed.
+    let (m2, p2, c2): (u32, u32, bool) = mst_budget_sched_hot_path(mut sched, mut out)
+    assert m2 == 8u32
+    assert p2 == 8u32
+    assert c2
+
+    let pool: MesherScratchPool = MesherScratchPool.new(2u64, 32u64)
+    assert mst_budget_pool_roundtrip(mut pool)
+}
+test "MeshScheduler capacity bound, backward-shift delete integrity, frustum hints, and >64 pop" {
+    // Bounded capacity rejects new key when full while still coalescing existing key.
+    let tiny: MeshScheduler = MeshScheduler.new(2u64)
+    assert tiny.capacity() == 2u64
+    let ka: SectionKey = SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let kb: SectionKey = SectionKey.new(0i32, 1i32, 0i32, 0i32)
+    let kc: SectionKey = SectionKey.new(0i32, 2i32, 0i32, 0i32)
+    assert mark_dirty_async(mut tiny, ka) > 0u64
+    assert mark_dirty_async(mut tiny, kb) > 0u64
+    assert mark_dirty_async(mut tiny, kc) == 0u64
+    assert mark_dirty_async(mut tiny, ka) > 0u64
+    assert tiny.stats.deduped == 1u64
+    assert on_section_unload(mut tiny, kb)
+    assert !on_section_unload(mut tiny, kb)
+    assert mark_dirty_async(mut tiny, kc) > 0u64
+    assert tiny.len() == 2u64
+
+    // Per-section frustum hint when no math.Frustum is installed.
+    assert tiny.set_section_frustum(ka, false)
+    assert !tiny.set_section_frustum(kb, false)
+    let tout: [MeshJob; 4] = [MeshJob.empty(); 4]
+    assert pop_next_batch(mut tiny, 0i32, 0i32, 0i32, 4u32, mut tout) == 2u32
+    assert tout[0].key == kc
+    assert tout[1].key == ka
+
+    // Backward-shift deletion keeps probe chains and queue lane_pos consistent under churn.
+    let sched: MeshScheduler = MeshScheduler.new(96u64)
+    let x: i32 = 0i32
+    while x < 70i32 {
+        let _: u64 = mark_dirty_async(mut sched, SectionKey.new(0i32, x, 0i32, 0i32))
+        x += 1i32
+    }
+    // Unload every even x in 0..40, leaving 50 queued sections.
+    let ux: i32 = 0i32
+    while ux < 40i32 {
+        assert on_chunk_unload(mut sched, 0i32, ux, 0i32) == 1u32
+        ux += 2i32
+    }
+    assert sched.len() == 50u64
+    assert sched.stats.queued_async == 50u64
+    // Re-insert 20 fresh sections at x = 100..120 -> 70 total (> MS_TOP_K_CHUNK = 64).
+    let nx: i32 = 100i32
+    while nx < 120i32 {
+        assert mark_dirty_async(mut sched, SectionKey.new(0i32, nx, 0i32, 0i32)) > 0u64
+        nx += 1i32
+    }
+    assert sched.len() == 70u64
+    let big_out: [MeshJob; 72] = [MeshJob.empty(); 72]
+    let popped: u32 = pop_next_batch(mut sched, 0i32, 0i32, 0i32, 70u32, mut big_out)
+    assert popped == 70u32
+    assert sched.stats.queued_async == 0u64
+    // Distances must be strictly non-decreasing across all 70 popped jobs.
+    let pi: u64 = 1u64
+    while pi < 70u64 {
+        assert big_out[pi - 1u64].dist_sq <= big_out[pi].dist_sq
+        pi += 1u64
+    }
+}
+
+test "MesherScratchPool clears scratch on release after mesh_section_fast" {
+    let pool: MesherScratchPool = MesherScratchPool.new(1u64, 16u64)
+    let sec: PaddedSection18 = PaddedSection18.new()
+    sec.set(4i32, 4i32, 4i32, MST_STONE, MST_STONE_FLAGS, 0xF0u8, TINT_WHITE)
+    let tbl: BlockModelTable = mst_stone_table()
+
+    let .Some(s) = pool.acquire() else { assert false; return }
+    assert mesh_section_fast(sec, tbl, 0u16, mut s) == 6u32
+    assert s.total_quads == 6u32
+    assert pool.release(move s)
+
+    let .Some(s2) = pool.acquire() else { assert false; return }
+    assert s2.total_quads == 0u32
+    assert s2.total_bytes() == 0u64
+    assert pool.release(move s2)
+}
+
+test "unpack_section_mc21 direct mode with palette_lut remap and OOB rejection" {
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let vals: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+    vals[0] = 3u16
+    vals[4095] = 1u16
+    let packed: Vec<u64> = mst_pack_mc21(vals.view_of(), 12u8)
+    let remap: [u16; 4] = [0u16, MST_STONE, MST_WATER, MST_GRASS]
+    let flags: [u8; 4] = [0u8, MST_STONE_FLAGS, MST_WATER_FLAGS, MST_STONE_FLAGS]
+
+    assert unpack_section_mc21(
+        mut sec, 12u8, packed.view_of(), 0u32, remap, flags,
+        empty_u8, empty_u8, 0u8, 15u8, empty_u32,
+    )
+    assert sec.get_block_id(0i32, 0i32, 0i32) == MST_GRASS
+    assert sec.get_block_id(15i32, 15i32, 15i32) == MST_STONE
+
+    // Value 3 exceeds remap[0..3] length -> rejected cleanly without mutating dst.
+    assert !unpack_section_mc21(
+        mut sec, 12u8, packed.view_of(), 0u32, remap[0u64..3u64], flags,
+        empty_u8, empty_u8, 0u8, 15u8, empty_u32,
+    )
+    assert sec.get_block_id(0i32, 0i32, 0i32) == MST_GRASS
+}
