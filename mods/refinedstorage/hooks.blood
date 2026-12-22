@@ -179,6 +179,12 @@ priv const RHK_RENDER_CAM_MAGIC: u32 = 0x314D_4352u32
 priv const RHK_ATLAS_INITIAL_BUF: u64 = 65_536u64
 priv const RHK_ATLAS_MAX_BYTES: u64 = 4_194_304u64
 priv const RHK_LIVE_BOX_TAG: u64 = 0x5253_4C49_5645_3031u64
+// Framed unindexed prefix placed at the start of `RsLiveState.rlh_player_uuid_vals`
+// (without inserting into `rlh_player_uuid_map`) to carry decoded tag-28 raw PortBus
+// stock across stateful `rs_hooks_world_load` / `rs_hooks_world_save` round-trips.
+priv const RHK_STATE_PB_MAGIC_HI: u64 = 0x5253_5042_5344_4352u64
+priv const RHK_STATE_PB_MAGIC_LO: u64 = 0xA7C3_91E4_0B52_768Du64
+priv const RHK_STATE_PB_HDR_PAIRS: u64 = 3u64
 priv const RHK_EV_FLAG_SNEAK: u32 = 1u32
 priv const RHK_PLAYER_LIST_CAP: u64 = 256u64
 priv const RHK_PLAYER_MAIN_SLOTS: u16 = 27u16
@@ -615,8 +621,14 @@ priv struct RhkLiveBox {
     pub clot_recipe_ids: Vec<u32>
     /// `true` once `.clot` `MTAG` v1 tags have been loaded into `state.world.tags`.
     pub tags_loaded: bool
+    /// `true` after lazy world replacement until the next `DataV2`-capable hook rehydrates `.clot` data.
+    pub clot_rehydrate_pending: bool
     /// Previous frame/tick `KEY_ESCAPE` state for rising-edge screen dismissal.
     pub prev_esc_down: bool
+    /// `true` once a `KEY_ESCAPE` press or tap has been consumed on `esc_tap_consumed_frame`.
+    pub esc_tap_consumed: bool
+    /// `marrow.Core.tick()` frame index on which `esc_tap_consumed` was latched.
+    pub esc_tap_consumed_frame: u64
     /// Player ID holding the currently open `PortableGrid` stack (`0` when none).
     pub active_handheld_pid: u32
     /// Hand ordinal (`0` main hand, `1` offhand) of the open `PortableGrid` stack.
@@ -680,7 +692,10 @@ priv fn rhk_fresh_box(gen: u64) -> RhkLiveBox {
         recipes_loaded: false
         clot_recipe_ids: Vec.new<u32>()
         tags_loaded: false
+        clot_rehydrate_pending: false
         prev_esc_down: false
+        esc_tap_consumed: false
+        esc_tap_consumed_frame: 0u64
         active_handheld_pid: 0u32
         active_handheld_hand: 0u8
         active_handheld_item_hash: 0u64
@@ -830,7 +845,10 @@ priv fn rhk_create_live_box(move next_state: RsLiveState, has_world: bool, dirty
         recipes_loaded: false
         clot_recipe_ids: Vec.new<u32>()
         tags_loaded: false
+        clot_rehydrate_pending: false
         prev_esc_down: false
+        esc_tap_consumed: false
+        esc_tap_consumed_frame: 0u64
         active_handheld_pid: 0u32
         active_handheld_hand: 0u8
         active_handheld_item_hash: 0u64
@@ -889,7 +907,10 @@ priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirt
                     recipes_loaded: false
                     clot_recipe_ids: Vec.new<u32>()
                     tags_loaded: false
+                    clot_rehydrate_pending: false
                     prev_esc_down: false
+                    esc_tap_consumed: false
+                    esc_tap_consumed_frame: 0u64
                     active_handheld_pid: 0u32
                     active_handheld_hand: 0u8
                     active_handheld_item_hash: 0u64
@@ -1904,15 +1925,99 @@ priv fn rhk_save_world_blob_tracked(
     }
 }
 
+priv fn rhk_state_pb_digest_tail(digest: [u8; 32]) -> u64 {
+    wire.get_u64_le(digest, 16u64) ^ wire.get_u64_le(digest, 24u64)
+}
+
+priv fn rhk_stash_state_portbus(mut st: RsLiveState, pb: RsPortBusSync) {
+    if RsPortBusSync.raw_stock_count(pb) == 0u64 || st.rlh_player_uuid_vals.len() != 0u64 {
+        return
+    }
+    let raw: Vec<u8> = match (try rs_encode_portbus_raw_stock(pb)) {
+        .Ok(v) => move v,
+        .Err(_) => return,
+    }
+    let raw_len: u64 = raw.len()
+    if raw_len < 4u64 || raw_len > RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64() {
+        return
+    }
+    let digest: [u8; 32] = std.hash.blake3(raw.view_of())
+    st.rlh_player_uuid_vals.push((RHK_STATE_PB_MAGIC_HI, RHK_STATE_PB_MAGIC_LO))
+    st.rlh_player_uuid_vals.push((raw_len, wire.get_u64_le(digest, 0u64)))
+    st.rlh_player_uuid_vals.push((wire.get_u64_le(digest, 8u64), rhk_state_pb_digest_tail(digest)))
+    let off: u64 = 0u64
+    while off < raw_len {
+        let block: [u8; 16] = [0u8; 16]
+        let bi: u64 = 0u64
+        while bi < 16u64 && off + bi < raw_len {
+            block[bi] = raw[off + bi]
+            bi += 1u64
+        }
+        st.rlh_player_uuid_vals.push((wire.get_u64_le(block, 0u64), wire.get_u64_le(block, 8u64)))
+        off += 16u64
+    }
+}
+
+priv fn rhk_restore_state_portbus(st: RsLiveState) -> RsPortBusSync {
+    let total_pairs: u64 = st.rlh_player_uuid_vals.len()
+    if total_pairs < RHK_STATE_PB_HDR_PAIRS {
+        return RsPortBusSync.new()
+    }
+    let hdr0: (u64, u64) = st.rlh_player_uuid_vals[0u64]
+    if hdr0.0 != RHK_STATE_PB_MAGIC_HI || hdr0.1 != RHK_STATE_PB_MAGIC_LO {
+        return RsPortBusSync.new()
+    }
+    let hdr1: (u64, u64) = st.rlh_player_uuid_vals[1u64]
+    let hdr2: (u64, u64) = st.rlh_player_uuid_vals[2u64]
+    let raw_len: u64 = hdr1.0
+    if raw_len < 4u64 || raw_len > RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64() {
+        return RsPortBusSync.new()
+    }
+    let chunks: u64 = (raw_len + 15u64) / 16u64
+    if total_pairs - RHK_STATE_PB_HDR_PAIRS < chunks {
+        return RsPortBusSync.new()
+    }
+    let raw: Vec<u8> = Vec.with_capacity<u8>(raw_len)
+    let ci: u64 = 0u64
+    while ci < chunks {
+        let pair: (u64, u64) = st.rlh_player_uuid_vals[RHK_STATE_PB_HDR_PAIRS + ci]
+        let block: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut block, 0u64, pair.0)
+        wire.put_u64_le(mut block, 8u64, pair.1)
+        let bi: u64 = 0u64
+        while bi < 16u64 {
+            if raw.len() < raw_len {
+                raw.push(block[bi])
+            } else if block[bi] != 0u8 {
+                return RsPortBusSync.new()
+            }
+            bi += 1u64
+        }
+        ci += 1u64
+    }
+    let digest: [u8; 32] = std.hash.blake3(raw.view_of())
+    if hdr1.1 != wire.get_u64_le(digest, 0u64)
+        || hdr2.0 != wire.get_u64_le(digest, 8u64)
+        || hdr2.1 != rhk_state_pb_digest_tail(digest)
+    {
+        return RsPortBusSync.new()
+    }
+    let pb: RsPortBusSync = RsPortBusSync.new()
+    match (try rs_decode_portbus_raw_stock(raw.view_of(), mut pb)) {
+        .Ok(_) => pb,
+        .Err(_) => RsPortBusSync.new(),
+    }
+}
+
 priv fn rhk_save_world_blob(st: RsLiveState) -> bool needs { marrow.Save } {
     if !rhk_validate_ext_shortfalls(st.world.ext_withdrawal_shortfalls.view_of()) {
         return false
     }
     let zero: [u8; 32] = [0u8; 32]
-    let empty_pb: RsPortBusSync = RsPortBusSync.new()
+    let pb: RsPortBusSync = rhk_restore_state_portbus(st)
     match rhk_probe_legacy_rssf() {
         .Absent => {
-            let blob: Vec<u8> = rhk_encode_world_blob_ex(st, false, zero, [], empty_pb)
+            let blob: Vec<u8> = rhk_encode_world_blob_ex(st, false, zero, [], pb)
             if !rhk_write_world_envelope(blob.view_of()) {
                 return false
             }
@@ -1930,7 +2035,7 @@ priv fn rhk_save_world_blob(st: RsLiveState) -> bool needs { marrow.Save } {
             let has_abs: bool = true
             let abs: [u8; 32] = digest
             let wrote_world: bool = false
-            rhk_commit_absorbed_rssf(st, digest, [], empty_pb, mut has_abs, mut abs, mut wrote_world)
+            rhk_commit_absorbed_rssf(st, digest, [], pb, mut has_abs, mut abs, mut wrote_world)
         },
         .ReadError => false,
         .InvalidNonEmpty => false,
@@ -2054,6 +2159,7 @@ priv fn rhk_ensure_world_hydrated(mut box_val: RhkLiveBox) -> bool needs { marro
             box_val.recipes_loaded = false
             box_val.tags_loaded = false
             box_val.clot_recipe_ids.clear()
+            box_val.clot_rehydrate_pending = true
             true
         },
         .Absent => {
@@ -2072,6 +2178,16 @@ priv fn rhk_ensure_world_hydrated(mut box_val: RhkLiveBox) -> bool needs { marro
             false
         },
     }
+}
+
+priv fn rhk_ensure_world_hydrated_data(mut box_val: RhkLiveBox) -> bool needs { marrow.Save, marrow.DataV2 } {
+    if !rhk_ensure_world_hydrated(mut box_val) {
+        return false
+    }
+    if box_val.clot_rehydrate_pending {
+        rhk_ensure_clot_data_loaded(mut box_val)
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -2097,7 +2213,11 @@ pub fn rs_hooks_world_load(mut st: RsLiveState) -> bool needs { marrow.Save } {
     let has_abs: bool = false
     let abs: [u8; 32] = [0u8; 32]
     let pb: RsPortBusSync = RsPortBusSync.new()
-    rhk_load_world_blob_status(mut st, mut needs_rssf_clear, mut has_abs, mut abs, mut pb) == RhkWorldLoadStatus.Loaded
+    if rhk_load_world_blob_status(mut st, mut needs_rssf_clear, mut has_abs, mut abs, mut pb) != RhkWorldLoadStatus.Loaded {
+        return false
+    }
+    rhk_stash_state_portbus(mut st, pb)
+    true
 }
 
 /// Advances `st` by one server tick, marks persistence dirty, and broadcasts a 24-byte
@@ -4384,6 +4504,94 @@ priv fn rhk_sort_dedup_u32(mut ids: Vec<u32>) {
     }
 }
 
+priv fn rhk_recipes_equal(a: craft.RecipeIndex, ai: u64, b: craft.RecipeIndex, bi: u64) -> bool {
+    if ai >= a.recipes.len() || bi >= b.recipes.len() {
+        return false
+    }
+    let ra: craft.RecipeDef = a.recipes[ai]
+    let rb: craft.RecipeDef = b.recipes[bi]
+    if ra.id != rb.id
+        || ra.kind != rb.kind
+        || ra.machine_type != rb.machine_type
+        || ra.duration_ticks != rb.duration_ticks
+        || ra.energy_cost != rb.energy_cost
+        || ra.priority != rb.priority
+        || ra.in_len != rb.in_len
+        || ra.out_len != rb.out_len
+    {
+        return false
+    }
+    let a_in_off: u64 = ra.in_off.to_u64()
+    let b_in_off: u64 = rb.in_off.to_u64()
+    let in_len: u64 = ra.in_len.to_u64()
+    if a_in_off > a.ingredients.len()
+        || in_len > a.ingredients.len() - a_in_off
+        || b_in_off > b.ingredients.len()
+        || in_len > b.ingredients.len() - b_in_off
+    {
+        return false
+    }
+    let ii: u64 = 0u64
+    while ii < in_len {
+        if a.ingredients[a_in_off + ii] != b.ingredients[b_in_off + ii] {
+            return false
+        }
+        ii += 1u64
+    }
+    let a_out_off: u64 = ra.out_off.to_u64()
+    let b_out_off: u64 = rb.out_off.to_u64()
+    let out_len: u64 = ra.out_len.to_u64()
+    if a_out_off > a.outputs.len()
+        || out_len > a.outputs.len() - a_out_off
+        || b_out_off > b.outputs.len()
+        || out_len > b.outputs.len() - b_out_off
+    {
+        return false
+    }
+    let oi: u64 = 0u64
+    while oi < out_len {
+        if a.outputs[a_out_off + oi] != b.outputs[b_out_off + oi] {
+            return false
+        }
+        oi += 1u64
+    }
+    let an: [u8] = if ai < a.names.len() { a.names[ai] } else { "" }
+    let bn: [u8] = if bi < b.names.len() { b.names[bi] } else { "" }
+    std.bytes.eq(an, bn)
+}
+
+priv fn rhk_existing_recipes_all_match(
+    idx: craft.RecipeIndex,
+    rid: u32,
+    pack_idx: craft.RecipeIndex,
+    pack_ri: u64,
+) -> bool {
+    let n: u64 = idx.id_keys.len()
+    if n == 0u64 || idx.id_indices.len() != n {
+        return false
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if idx.id_keys[mid] < rid {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let found: bool = false
+    let pos: u64 = lo
+    while pos < n && idx.id_keys[pos] == rid {
+        found = true
+        if !rhk_recipes_equal(idx, idx.id_indices[pos].to_u64(), pack_idx, pack_ri) {
+            return false
+        }
+        pos += 1u64
+    }
+    found
+}
+
 priv fn rhk_merge_mrcp_into(raw: [u8], mut idx: craft.RecipeIndex, mut clot_ids: Vec<u32>) -> bool {
     if !rs_mrcp_is_valid(raw) {
         return false
@@ -4406,6 +4614,7 @@ priv fn rhk_merge_mrcp_into(raw: [u8], mut idx: craft.RecipeIndex, mut clot_ids:
         return false
     }
     clot_ids.clear()
+    let conflict_ids: Vec<u32> = Vec.new<u32>()
     let added: u32 = 0u32
     let ri: u64 = 0u64
     while ri < tmp.recipes.len() {
@@ -4432,13 +4641,33 @@ priv fn rhk_merge_mrcp_into(raw: [u8], mut idx: craft.RecipeIndex, mut clot_ids:
                 clot_ids.push(r.id)
                 added += 1u32
             }
-        } else {
-            // Also record static IDs already present in older saves so the next save drops them from tag 3.
+        } else if rhk_existing_recipes_all_match(idx, r.id, tmp, ri) {
+            // Exclude a preexisting ID only when every saved entry matches the full pack definition.
             clot_ids.push(r.id)
+        } else {
+            conflict_ids.push(r.id)
         }
         ri += 1u64
     }
     rhk_sort_dedup_u32(mut clot_ids)
+    if conflict_ids.len() > 0u64 {
+        rhk_sort_dedup_u32(mut conflict_ids)
+        let write: u64 = 0u64
+        let read: u64 = 0u64
+        while read < clot_ids.len() {
+            let cid: u32 = clot_ids[read]
+            if !rrs_u32_sorted_contains(conflict_ids.view_of(), cid) {
+                if write != read {
+                    clot_ids[write] = cid
+                }
+                write += 1u64
+            }
+            read += 1u64
+        }
+        while clot_ids.len() > write {
+            let _: u32 = clot_ids.pop() ?? 0u32
+        }
+    }
     if added > 0u32 {
         craft.RecipeIndex.build(mut idx)
     }
@@ -4493,6 +4722,7 @@ priv fn rhk_load_mtag_into(raw: [u8], mut tags: craft.TagStore) -> bool {
 }
 
 priv fn rhk_ensure_clot_data_loaded(mut box_val: RhkLiveBox) needs { marrow.DataV2 } {
+    box_val.clot_rehydrate_pending = false
     if !box_val.recipes_loaded {
         let probe: [u8; 1] = [0u8; 1]
         let total: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_RECIPES, mut probe[0u64..0u64])
@@ -5048,8 +5278,8 @@ priv fn rhk_find_wireless_slot_for_hashes(
 priv fn rhk_open_handheld_keybind(
     mut box_val: RhkLiveBox,
     kind: u8,
-) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
-    if !rhk_ensure_world_hydrated(mut box_val) {
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.DataV2, marrow.Save } {
+    if !rhk_ensure_world_hydrated_data(mut box_val) {
         return false
     }
     let pid: u32 = rhk_resolve_local_player_id(box_val.state)
@@ -5245,6 +5475,35 @@ priv fn rhk_handle_keybind_clear_grid(
     ok || synced
 }
 
+priv fn rhk_poll_escape_pressed(
+    mut box_val: RhkLiveBox,
+    tick: u64,
+    esc_down: bool,
+    has_open_screen: bool,
+) -> bool needs { marrow.Input } {
+    if box_val.esc_tap_consumed && tick != box_val.esc_tap_consumed_frame {
+        box_val.esc_tap_consumed = false
+    }
+    let prev_down: bool = box_val.prev_esc_down
+    let esc_rising: bool = esc_down && !prev_down
+    let esc_tap: bool = false
+    if !esc_down && !prev_down && (has_open_screen || box_val.esc_tap_consumed) {
+        let esc_just: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+        if !esc_just {
+            box_val.esc_tap_consumed = false
+        } else if has_open_screen && !box_val.esc_tap_consumed {
+            esc_tap = true
+        }
+    }
+    box_val.prev_esc_down = esc_down
+    let esc_pressed: bool = esc_rising || esc_tap
+    if esc_pressed && has_open_screen {
+        box_val.esc_tap_consumed = true
+        box_val.esc_tap_consumed_frame = tick
+    }
+    esc_pressed
+}
+
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_CLIENT_TICK`.
 /// Drains `RS_CHANNEL_SYNC`, dismisses an open RS2 screen on `KEY_ESCAPE` rising edge or tap
 /// (calling `marrow.WorldWrite.close_screen`), polls all 6 Refined Storage keybinds on
@@ -5258,9 +5517,10 @@ pub fn on_client_tick() -> bool needs {
     marrow.Net,
     marrow.WorldRead,
     marrow.WorldWrite,
+    marrow.DataV2,
     marrow.Save,
 } {
-    let _tick: u64 = marrow.Core.tick()
+    let tick: u64 = marrow.Core.tick()
     let mods: u8 = marrow.Input.mods_mask()
     let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
     let keys_mask: u8 = rhk_read_keybinds_mask(mods)
@@ -5297,18 +5557,16 @@ pub fn on_client_tick() -> bool needs {
             let has_open_screen: bool =
                 box_val.state.active_screen != RsActiveScreen.None
                 || box_val.ui_state.overlay != RsGuiSdkOverlay.None
-            let esc_tap: bool = !esc_down && !box_val.prev_esc_down && has_open_screen && marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
-            if !esc_down && !esc_tap && keys_mask == 0u8 && !box_val.prev_esc_down && box_val.state.rlh_prev_keys_mask == 0u8 {
+            let esc_pressed: bool = rhk_poll_escape_pressed(mut box_val, tick, esc_down, has_open_screen)
+            if !esc_pressed && !esc_down && keys_mask == 0u8 && box_val.state.rlh_prev_keys_mask == 0u8 {
                 rhk_release_live_box(handle, persisted, move box_val)
                 return changed
             }
-            let esc_pressed: bool = (esc_down && !box_val.prev_esc_down) || esc_tap
             let prev_mask: u8 = box_val.state.rlh_prev_keys_mask
             let pressed: u8 = keys_mask & (0xFFu8 ^ prev_mask)
             if (prev_mask & RHK_KEY_BIT_X_RAW) != 0u8 {
                 pressed = pressed & (0xFFu8 ^ (RS_KEY_BIT_CLEAR_NET | RS_KEY_BIT_CLEAR_INV))
             }
-            box_val.prev_esc_down = esc_down
             box_val.state.rlh_prev_keys_mask = keys_mask
             if esc_pressed {
                 if rhk_close_active_screen(mut box_val) {
@@ -5352,6 +5610,7 @@ pub fn on_server_tick() -> u64 needs {
     marrow.Net,
     marrow.WorldRead,
     marrow.WorldWrite,
+    marrow.DataV2,
     marrow.Save,
 } {
     let host_tick: u64 = marrow.Core.tick()
@@ -5361,7 +5620,7 @@ pub fn on_server_tick() -> u64 needs {
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
-            if !rhk_ensure_world_hydrated(mut box_val) || !box_val.has_world {
+            if !rhk_ensure_world_hydrated_data(mut box_val) || !box_val.has_world {
                 return host_tick
             }
             let _: bool = rhk_flush_pending_drops(mut box_val.state)
@@ -6417,9 +6676,10 @@ pub fn on_hud_2d() -> bool needs {
     marrow.Input,
     marrow.WorldRead,
     marrow.WorldWrite,
+    marrow.DataV2,
     marrow.Save,
 } {
-    let _tick: u64 = marrow.Core.tick()
+    let tick: u64 = marrow.Core.tick()
     let _mods: u8 = marrow.Input.mods_mask()
     let cfg: str = marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "0")
     if cfg.len() == 0u64 || cfg == "0" {
@@ -6435,7 +6695,7 @@ pub fn on_hud_2d() -> bool needs {
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
-            if !rhk_ensure_world_hydrated(mut box_val) {
+            if !rhk_ensure_world_hydrated_data(mut box_val) {
                 return false
             }
             if !box_val.has_world && box_val.ui_state.overlay == RsGuiSdkOverlay.None {
@@ -6445,9 +6705,7 @@ pub fn on_hud_2d() -> bool needs {
             let has_open_screen: bool =
                 box_val.state.active_screen != RsActiveScreen.None
                 || box_val.ui_state.overlay != RsGuiSdkOverlay.None
-            let esc_tap: bool = !esc_down && !box_val.prev_esc_down && has_open_screen && marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
-            let esc_pressed: bool = (esc_down && !box_val.prev_esc_down) || esc_tap
-            box_val.prev_esc_down = esc_down
+            let esc_pressed: bool = rhk_poll_escape_pressed(mut box_val, tick, esc_down, has_open_screen)
             if esc_pressed && has_open_screen {
                 let _: bool = rhk_close_active_screen(mut box_val)
                 if rs_gui_sdk_active_screen_id(box_val.state, box_val.ui_state) == 0u16 {
@@ -7441,6 +7699,7 @@ pub fn on_net_c2s() -> u32 needs {
     marrow.Net,
     marrow.WorldRead,
     marrow.WorldWrite,
+    marrow.DataV2,
     marrow.Save,
 } {
     let _tick: u64 = marrow.Core.tick()
@@ -7462,7 +7721,7 @@ pub fn on_net_c2s() -> u32 needs {
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
-            if !rhk_ensure_world_hydrated(mut box_val) || !box_val.has_world {
+            if !rhk_ensure_world_hydrated_data(mut box_val) || !box_val.has_world {
                 return 0u32
             }
             let accepted: u32 = 0u32
@@ -7925,7 +8184,7 @@ pub fn on_world_load() -> bool needs {
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_SAVE`.
 /// Flushes the cached `RsLiveState` `MTLV` blob (and handheld state) when dirty or absent, or
 /// marks an already-current blob dirty.
-pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
+pub fn on_world_save() -> bool needs { marrow.Core, marrow.DataV2, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     match rhk_try_claim_existing() {
         .Ready { handle, persisted, slot } => {
@@ -7935,13 +8194,15 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
                 && (box_val.world_status == RhkWorldStatus.Failed
                     || (box_val.world_status == RhkWorldStatus.Unchecked && box_val.dirty))
             {
-                if !rhk_ensure_world_hydrated(mut box_val) {
+                if !rhk_ensure_world_hydrated_data(mut box_val) {
                     return false
                 }
                 if !box_val.dirty {
                     marrow.Save.mark_dirty()
                     return true
                 }
+            } else if box_val.has_world && box_val.clot_rehydrate_pending {
+                rhk_ensure_clot_data_loaded(mut box_val)
             }
             if rlh_flush_ext_storages_tracked(mut box_val.state) {
                 box_val.dirty = true
@@ -8025,7 +8286,7 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
 /// `WirelessCraftingGrid`, `WirelessAutocraftingMonitor`, `PortableGrid`, and cards), falling back
 /// to the staged `HostFrame` mailbox under `RS_SAVE_KEY_ITEM_ACTION` when `hook_id == 0`.
 /// Returns the resulting `RS_ACTION_RES_*` discriminant (`RS_ACTION_RES_PASS` when idle).
-pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.DataV2, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let live: marrow.EventContext = marrow.Core.event_context()
     let wrench_hash: u64 = rs_canonical_item_key(RS_WRENCH).id_hash
@@ -8039,7 +8300,7 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
             .Ready { handle, persisted, slot } => {
                 let box_val: RhkLiveBox = move slot
                 defer rhk_release_live_box(handle, persisted, move box_val)
-                if !rhk_ensure_world_hydrated(mut box_val) {
+                if !rhk_ensure_world_hydrated_data(mut box_val) {
                     return RS_ACTION_RES_PASS
                 }
                 let prev_local_pid: u64 = box_val.state.local_session_player_id
@@ -8184,7 +8445,7 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
-            if !rhk_ensure_world_hydrated(mut box_val) {
+            if !rhk_ensure_world_hydrated_data(mut box_val) {
                 return RS_ACTION_RES_PASS
             }
             let staged_hash: u64 = wire.get_u64_le(frame, wire.HF_COMBAT_LOOT_HASH)
@@ -8288,7 +8549,7 @@ priv fn rhk_chunk_track_has(list: Vec<(i32, i32, i32)>, dim: i32, cx: i32, cz: i
 /// Reads `(dim, cx, cz)` from `marrow.Core.event_context()` when `hook_id != 0` (falling back to
 /// the staged 20-byte `RsChunkEvent` when `hook_id == 0`), records the loaded chunk, and
 /// invalidates stale render-cache entries in that chunk.
-pub fn on_chunk_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+pub fn on_chunk_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.DataV2, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let live: marrow.EventContext = marrow.Core.event_context()
     let (dim, cx, cz): (i32, i32, i32) = if live.hook_id != 0u16 {
@@ -8306,7 +8567,7 @@ pub fn on_chunk_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Sav
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
-            let _: bool = rhk_ensure_world_hydrated(mut box_val)
+            let _: bool = rhk_ensure_world_hydrated_data(mut box_val)
             rhk_chunk_track_add(mut box_val.loaded_chunks, dim, cx, cz)
             box_val.chunk_loads += 1u64
             rhk_invalidate_chunk_render_cache(mut box_val.render_cache, box_val.state.world.nodes, dim, cx, cz)
@@ -8319,7 +8580,7 @@ pub fn on_chunk_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Sav
 /// Reads `(dim, cx, cz)` from `marrow.Core.event_context()` when `hook_id != 0` (falling back to
 /// the staged 20-byte `RsChunkEvent` when `hook_id == 0`), removes the chunk from tracked loaded
 /// chunks, and drops cached render entries for that chunk.
-pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.DataV2, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let live: marrow.EventContext = marrow.Core.event_context()
     let (dim, cx, cz): (i32, i32, i32) = if live.hook_id != 0u16 {
@@ -8337,7 +8598,7 @@ pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.S
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
-            let _: bool = rhk_ensure_world_hydrated(mut box_val)
+            let _: bool = rhk_ensure_world_hydrated_data(mut box_val)
             rhk_chunk_track_remove(mut box_val.loaded_chunks, dim, cx, cz)
             box_val.chunk_unloads += 1u64
             rhk_invalidate_chunk_render_cache(mut box_val.render_cache, box_val.state.world.nodes, dim, cx, cz)
@@ -8376,7 +8637,7 @@ priv fn rhk_ensure_render_atlas(mut box_val: RhkLiveBox) needs { marrow.Assets }
 /// `RS_SAVE_KEY_RENDER_CAM` blob when present or the live `marrow.Core.camera_pose()` when
 /// absent, and submits cached instanced 3D node meshes through `rs_submit_world_render` onto
 /// `marrow.GpuV2`. Returns the number of submitted `marrow.MeshInstance` records.
-pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.Assets, marrow.Save } {
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.Assets, marrow.DataV2, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let live_cam: marrow.CameraPose = marrow.Core.camera_pose()
     match rhk_acquire_live_box() {
@@ -8385,7 +8646,7 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
-            if !rhk_ensure_world_hydrated(mut box_val) || !box_val.has_world || box_val.state.world.nodes.alive.len() == 0u64 {
+            if !rhk_ensure_world_hydrated_data(mut box_val) || !box_val.has_world || box_val.state.world.nodes.alive.len() == 0u64 {
                 RsRenderCache.clear(mut box_val.render_cache)
                 RsRenderCache.release_gpu_handles(mut box_val.render_cache)
                 box_val.last_render_stats = RsRenderStats.zero()
