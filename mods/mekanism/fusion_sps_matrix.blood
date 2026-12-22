@@ -413,6 +413,10 @@ pub fn FusionReactor.step(mut f: FusionReactor) -> i64 {
             f.case_temp_mk = fsm_clamp_fusion_temp(
                 f.case_temp_mk + fsm_max_i64(1i64, (case_target - f.case_temp_mk) / 20i64),
             )
+        } else if f.case_temp_mk > case_target {
+            f.case_temp_mk = fsm_clamp_fusion_temp(
+                f.case_temp_mk - fsm_max_i64(1i64, (f.case_temp_mk - case_target) / 50i64),
+            )
         }
 
         if f.water_cooled {
@@ -651,10 +655,14 @@ pub fn Sps.insert_energy(mut s: Sps, amount: i64) -> i64 {
     moved
 }
 
+/// Returns the per-tick electrical energy processing budget in `E/t` for `s.coils`.
+pub fn Sps.energy_per_tick_cap(s: Sps) -> i64 {
+    thermo.sat_mul_i64(s.coils.to_i64(), SPS_ENERGY_PER_COIL_TICK)
+}
+
 /// Returns the maximum polonium millibuckets `s` can process in one tick given `s.coils`.
 pub fn Sps.max_polonium_mb_per_tick(s: Sps) -> i64 {
-    let budget: i64 = thermo.sat_mul_i64(s.coils.to_i64(), SPS_ENERGY_PER_COIL_TICK)
-    budget / SPS_ENERGY_PER_MB_POLONIUM
+    Sps.energy_per_tick_cap(s) / SPS_ENERGY_PER_MB_POLONIUM
 }
 
 /// Advances the SPS by one tick when formed and unfrozen, returning antimatter droplets produced.
@@ -1228,4 +1236,241 @@ pub fn decode_all_multiblocks(raw: [u8], max_raw_len: u32) -> MultiblockSnapshot
         fail save.SaveError.BadHeader
     }
     snap
+}
+
+// ---------------------------------------------------------------------------
+// LaserAmplifier (charges from lasers and fires ignition pulse into FusionReactor)
+// ---------------------------------------------------------------------------
+
+/// Default Laser Amplifier energy capacity in Joules (`5 GJ` = `2 GFE` at `2.5 J/FE`).
+pub const LASER_AMPLIFIER_CAP_J: i64 = 5_000_000_000i64
+
+/// Trigger policy controlling when a `LaserAmplifier` discharges its stored beam energy.
+@derive(Copy, Eq)
+pub enum LaserAmplifierMode {
+    /// Holds all incoming laser energy without firing.
+    Disabled,
+    /// Fires once `stored_j >= min_threshold_j` and `delay_ticks` have elapsed.
+    Energy,
+    /// Fires once `stored_j >= min_threshold_j`, `delay_ticks` have elapsed, and redstone is high.
+    RedstoneHigh,
+}
+
+/// Mekanism Laser Amplifier that accumulates laser energy (`J`) and fires controlled pulses
+/// into a `FusionReactor` Laser Focus Matrix to ignite a loaded Hohlraum.
+@derive(Copy, Eq)
+pub struct LaserAmplifier {
+    /// Stored laser energy in Joules (`0..=capacity_j`).
+    pub stored_j: i64,
+    /// Maximum storable laser energy in Joules (default `LASER_AMPLIFIER_CAP_J`).
+    pub capacity_j: i64,
+    /// Minimum stored energy required before firing (`0` allows any positive charge).
+    pub min_threshold_j: i64,
+    /// Maximum energy released per pulse (`0` releases all stored energy).
+    pub max_threshold_j: i64,
+    /// Minimum tick delay between consecutive pulses.
+    pub delay_ticks: u32,
+    /// Ticks elapsed since the previous pulse (clamped to `delay_ticks`).
+    pub delay_accum: u32,
+    /// Active firing trigger mode (`Disabled`, `Energy`, `RedstoneHigh`).
+    pub mode: LaserAmplifierMode,
+    /// `true` when the most recent `fire_pulse` call discharged energy.
+    pub last_fired: bool,
+}
+
+/// Constructs an empty `LaserAmplifier` in `Disabled` mode with `LASER_AMPLIFIER_CAP_J` capacity.
+pub fn LaserAmplifier.new() -> LaserAmplifier {
+    LaserAmplifier {
+        stored_j: 0i64,
+        capacity_j: LASER_AMPLIFIER_CAP_J,
+        min_threshold_j: 0i64,
+        max_threshold_j: 0i64,
+        delay_ticks: 0u32,
+        delay_accum: 0u32,
+        mode: .Disabled,
+        last_fired: false,
+    }
+}
+
+/// Adds up to `joules` (`> 0`) of laser energy into `la`, returning Joules accepted.
+pub fn LaserAmplifier.receive_j(mut la: LaserAmplifier, joules: i64) -> i64 {
+    if joules <= 0i64 || la.capacity_j <= 0i64 {
+        return 0i64
+    }
+    let cur: i64 = fsm_max_i64(0i64, la.stored_j)
+    let space: i64 = fsm_max_i64(0i64, la.capacity_j - cur)
+    let take: i64 = fsm_min_i64(joules, space)
+    la.stored_j = cur + take
+    take
+}
+
+/// Configures minimum and maximum per-pulse firing thresholds in Joules (`max_j == 0` is uncapped).
+pub fn LaserAmplifier.set_thresholds(mut la: LaserAmplifier, min_j: i64, max_j: i64) {
+    let cap: i64 = fsm_max_i64(0i64, la.capacity_j)
+    let lo: i64 = fsm_min_i64(cap, fsm_max_i64(0i64, min_j))
+    let hi: i64 = if max_j <= 0i64 {
+        0i64
+    } else {
+        let clamped: i64 = fsm_min_i64(cap, max_j)
+        if clamped < lo { lo } else { clamped }
+    }
+    la.min_threshold_j = lo
+    la.max_threshold_j = hi
+}
+
+/// Returns `true` when `la` currently meets its mode, threshold, and delay conditions to fire.
+pub fn LaserAmplifier.can_fire(la: LaserAmplifier, redstone_high: bool) -> bool {
+    let mode_ok: bool = match la.mode {
+        .Disabled => false,
+        .Energy => true,
+        .RedstoneHigh => redstone_high,
+    }
+    if !mode_ok || la.stored_j <= 0i64 {
+        return false
+    }
+    if la.delay_accum < la.delay_ticks {
+        return false
+    }
+    la.stored_j >= fsm_max_i64(0i64, la.min_threshold_j)
+}
+
+/// Advances the delay timer by one tick and discharges a laser pulse if ready.
+/// Returns the exact Joules discharged (`0` if held).
+pub fn LaserAmplifier.fire_pulse(mut la: LaserAmplifier, redstone_high: bool) -> i64 {
+    la.last_fired = false
+    if la.delay_accum < la.delay_ticks {
+        la.delay_accum = la.delay_accum + 1u32
+    }
+    if !LaserAmplifier.can_fire(la, redstone_high) {
+        return 0i64
+    }
+    let avail: i64 = fsm_max_i64(0i64, la.stored_j)
+    let emit: i64 = if la.max_threshold_j > 0i64 {
+        fsm_min_i64(avail, la.max_threshold_j)
+    } else {
+        avail
+    }
+    la.stored_j = avail - emit
+    la.delay_accum = 0u32
+    la.last_fired = emit > 0i64
+    emit
+}
+
+/// Fires `la` into `fusion`'s Laser Focus Matrix when ready and `fusion` is formed and unfrozen,
+/// then attempts `FusionReactor.try_ignite`. Returns `(joules_emitted, fusion.ignited)`.
+pub fn LaserAmplifier.fire_at_fusion(
+    mut la: LaserAmplifier,
+    mut fusion: FusionReactor,
+    redstone_high: bool,
+) -> (i64, bool) {
+    if !MbRecord.can_tick(fusion.record) {
+        la.last_fired = false
+        return (0i64, fusion.ignited)
+    }
+    let pulse: i64 = LaserAmplifier.fire_pulse(mut la, redstone_high)
+    if pulse > 0i64 {
+        let _tot: i64 = FusionReactor.receive_laser_j(mut fusion, pulse)
+        if !fusion.ignited {
+            let _ok: bool = FusionReactor.try_ignite(mut fusion)
+        }
+    }
+    (pulse, fusion.ignited)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation conservation-exact power & fusion multiblock coupling
+// ---------------------------------------------------------------------------
+
+/// Couples a water-cooled `FusionReactor` with a `TurbineWrap`, moving up to `max_steam`
+/// steam into `t` and returning up to `max_water` condensed water back into `f`.
+/// Returns `(steam_moved, water_moved)` droplets (`(0, 0)` if air-cooled or frozen).
+pub fn couple_fusion_to_turbine(
+    mut f: FusionReactor,
+    mut t: TurbineWrap,
+    max_steam: i64,
+    max_water: i64,
+) -> (i64, i64) {
+    if !f.water_cooled || !MbRecord.can_tick(f.record) || !MbRecord.can_tick(t.record) {
+        return (0i64, 0i64)
+    }
+    let steam_moved: i64 = if max_steam > 0i64 {
+        let space: i64 = fsm_max_i64(0i64, t.inner.steam_cap - t.inner.steam)
+        let got: i64 = FusionReactor.extract_steam(mut f, fsm_min_i64(max_steam, space))
+        let _ins: i64 = TurbineWrap.insert_steam(mut t, got)
+        got
+    } else {
+        0i64
+    }
+    let water_moved: i64 = if max_water > 0i64 {
+        let space: i64 = fsm_max_i64(0i64, f.water_cap - f.water)
+        let got: i64 = TurbineWrap.extract_water(mut t, fsm_min_i64(max_water, space))
+        let _ins: i64 = FusionReactor.insert_water(mut f, got)
+        got
+    } else {
+        0i64
+    }
+    (steam_moved, water_moved)
+}
+
+priv fn fsm_matrix_in_headroom(m: InductionMatrix) -> i64 {
+    let rem_rate: i64 = fsm_max_i64(0i64, m.transfer_cap - m.last_input)
+    let space: i64 = fsm_max_i64(0i64, m.energy_cap - m.energy)
+    fsm_min_i64(rem_rate, space)
+}
+
+priv fn fsm_matrix_out_headroom(m: InductionMatrix) -> i64 {
+    let rem_rate: i64 = fsm_max_i64(0i64, m.transfer_cap - m.last_output)
+    fsm_min_i64(rem_rate, fsm_max_i64(0i64, m.energy))
+}
+
+/// Transfers up to `max_energy` `E` from `TurbineWrap` `t` into `InductionMatrix` `m`
+/// without dropping energy beyond `m`'s remaining transfer rate or storage capacity.
+pub fn couple_turbine_to_matrix(mut t: TurbineWrap, mut m: InductionMatrix, max_energy: i64) -> i64 {
+    if max_energy <= 0i64 || !MbRecord.can_tick(t.record) || !MbRecord.can_tick(m.record) {
+        return 0i64
+    }
+    let want: i64 = fsm_min_i64(max_energy, fsm_matrix_in_headroom(m))
+    let got: i64 = TurbineWrap.extract_energy(mut t, want)
+    let _ins: i64 = InductionMatrix.insert(mut m, got)
+    got
+}
+
+/// Transfers up to `max_energy` `E` from an air-cooled `FusionReactor` `f` into `InductionMatrix` `m`.
+pub fn couple_fusion_to_matrix(mut f: FusionReactor, mut m: InductionMatrix, max_energy: i64) -> i64 {
+    if max_energy <= 0i64 || !MbRecord.can_tick(f.record) || !MbRecord.can_tick(m.record) {
+        return 0i64
+    }
+    let want: i64 = fsm_min_i64(max_energy, fsm_matrix_in_headroom(m))
+    let got: i64 = FusionReactor.extract_energy(mut f, want)
+    let _ins: i64 = InductionMatrix.insert(mut m, got)
+    got
+}
+
+/// Transfers up to `max_energy` `E` from `InductionMatrix` `m` into `Sps` `s`.
+pub fn couple_matrix_to_sps(mut m: InductionMatrix, mut s: Sps, max_energy: i64) -> i64 {
+    if max_energy <= 0i64 || !MbRecord.can_tick(m.record) || !MbRecord.can_tick(s.record) {
+        return 0i64
+    }
+    let sps_space: i64 = fsm_max_i64(0i64, s.energy_cap - s.energy)
+    let want: i64 = fsm_min_i64(max_energy, fsm_min_i64(fsm_matrix_out_headroom(m), sps_space))
+    let got: i64 = InductionMatrix.extract(mut m, want)
+    let _ins: i64 = Sps.insert_energy(mut s, got)
+    got
+}
+
+/// Transfers up to `max_energy` `E` from `InductionMatrix` `m` into machine `machine_idx` of `pool`.
+pub fn couple_matrix_to_machine(
+    mut m: InductionMatrix,
+    mut pool: MekMachinePool,
+    machine_idx: u64,
+    max_energy: i64,
+) -> i64 {
+    if max_energy <= 0i64 || !MbRecord.can_tick(m.record) || machine_idx >= pool.kind.len() {
+        return 0i64
+    }
+    let dst_space: i64 = fsm_max_i64(0i64, pool.energy_cap[machine_idx] - pool.energy[machine_idx])
+    let want: i64 = fsm_min_i64(max_energy, fsm_min_i64(fsm_matrix_out_headroom(m), dst_space))
+    let got: i64 = InductionMatrix.extract(mut m, want)
+    let _ins: i64 = MekMachinePool.insert_energy(mut pool, machine_idx, got)
+    got
 }

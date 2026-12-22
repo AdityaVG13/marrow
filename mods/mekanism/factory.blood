@@ -212,6 +212,220 @@ pub fn machine_base_ticks(kind: MekMachineKind) -> i32 {
     }
 }
 
+/// Fixed-point denominator (`10^9`) for `FACTORY_SPEED_DIV_LUT` and `FACTORY_GAS_DIV_LUT`.
+pub const FACTORY_EXP_SCALE: u64 = 1_000_000_000u64
+
+/// Precomputed `round(10^(s / 8) * 10^9)` for `s in 0..=8` (exact integer powers at `0` and `8`).
+priv const FACTORY_SPEED_DIV_LUT: [u64; 9] = [
+    1_000_000_000u64,
+    1_333_521_432u64,
+    1_778_279_410u64,
+    2_371_373_706u64,
+    3_162_277_660u64,
+    4_216_965_034u64,
+    5_623_413_252u64,
+    7_498_942_093u64,
+    10_000_000_000u64,
+]
+
+/// Precomputed `round(8^(g / 8) * 10^9)` for `g in 0..=8` (three halvings across 8 Gas upgrades,
+/// reaching exact `8x` secondary chemical reduction at `g = 8`).
+priv const FACTORY_GAS_DIV_LUT: [u64; 9] = [
+    1_000_000_000u64,
+    1_296_839_555u64,
+    1_681_792_831u64,
+    2_181_015_465u64,
+    2_828_427_125u64,
+    3_668_016_173u64,
+    4_756_828_460u64,
+    6_168_843_302u64,
+    8_000_000_000u64,
+]
+
+/// Identifier for all 7 Mekanism machine upgrade types.
+@derive(Copy, Eq)
+pub enum UpgradeKind {
+    /// Speed upgrade (`0..=8`): `ticks = max(1, ceil(base / 10^(speed / 8)))`.
+    Speed,
+    /// Energy upgrade (`0..=8`): lowers power draw and raises buffer by `10^(energy / 8)`.
+    Energy,
+    /// Filter upgrade (`0..=1`): enables filtered extraction such as heavy-water pumping.
+    Filter,
+    /// Muffling upgrade (`0..=4`): attenuates machine audio by 25% per upgrade.
+    Muffling,
+    /// Gas/Chemical upgrade (`0..=8`): reduces secondary chemical usage up to `8x`.
+    Gas,
+    /// Anchor upgrade (`0..=1`): keeps the machine's chunk force-loaded.
+    Anchor,
+    /// Stone Generator upgrade (`0..=1`): supplies replacement stone/cobblestone (Digital Miner).
+    StoneGenerator,
+}
+
+/// Compact summary of all 7 active upgrade effects for one machine or factory row.
+@derive(Copy, Eq)
+pub struct MachineUpgradeProfile {
+    /// Upgraded operation duration in ticks (`max(1, ceil(base / 10^(speed / 8)))`).
+    pub ticks: i32,
+    /// Installed gas/chemical efficiency upgrade level (`0..=8`).
+    pub gas_level: u8,
+    /// Audio volume percentage (`100` down to `0`).
+    pub volume_pct: u8,
+    /// `true` when a Filter upgrade is installed.
+    pub filter_enabled: bool,
+    /// `true` when an Anchor upgrade is installed.
+    pub anchor_enabled: bool,
+    /// Upgraded energy draw per tick in FE/t (`base * 10^((2 * speed - energy) / 8)`).
+    pub energy_per_tick: i64,
+    /// Upgraded internal energy buffer capacity in FE.
+    pub max_energy: i64,
+    /// `true` when a Stone Generator upgrade is installed.
+    pub stone_gen_enabled: bool,
+}
+
+priv fn fac_clamp_stack(v: u8) -> u64 {
+    if v > MAX_STACK_UPGRADE { MAX_STACK_UPGRADE.to_u64() } else { v.to_u64() }
+}
+
+priv fn fac_div_ceil_scaled_i64(amount: i64, div_scaled: u64) -> i64 {
+    if amount <= 0i64 || div_scaled == 0u64 {
+        return 0i64
+    }
+    let prod: prim.U128 = prim.U128.mul_u64(amount.to_u64(), FACTORY_EXP_SCALE)
+    match prim.U128.div_rem_u64(prod, div_scaled) {
+        .None => 1i64,
+        .Some((q, r)) => {
+            let max_u: u64 = resource.I64_MAX.to_u64()
+            let base_q: u64 = match prim.U128.to_u64(q) {
+                .Some(v) => v,
+                .None => max_u,
+            }
+            let clamped_q: u64 = if base_q > max_u { max_u } else { base_q }
+            let out_u: u64 = if r > 0u64 && clamped_q < max_u { clamped_q + 1u64 } else { clamped_q }
+            if out_u < 1u64 { 1i64 } else { out_u.to_i64() }
+        },
+    }
+}
+
+/// Returns `true` when `kind` consumes a secondary reagent chemical benefited by Gas upgrades.
+pub fn machine_supports_gas_upgrade(kind: MekMachineKind) -> bool {
+    match kind {
+        .PurificationChamber => true,
+        .ChemicalInjectionChamber => true,
+        .OsmiumCompressor => true,
+        .ChemicalDissolution => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when machine `kind` accepts `upg`.
+pub fn machine_supports_upgrade(kind: MekMachineKind, upg: UpgradeKind) -> bool {
+    match upg {
+        .Speed => !machine_is_generator(kind),
+        .Energy => !machine_is_generator(kind) && kind != .SolarNeutronActivator,
+        .Gas => machine_supports_gas_upgrade(kind),
+        .Muffling => true,
+        .Anchor => true,
+        .Filter => false,
+        .StoneGenerator => false,
+    }
+}
+
+/// Computes exact Mekanism upgraded duration: `max(1, ceil(base_ticks / 10^(speed / 8)))`.
+///
+/// Uses overflow-free 128-bit integer arithmetic with zero floats and zero heap allocations.
+pub fn factory_ticks_for_speed(base_ticks: i32, u: UpgradeCounts) -> i32 {
+    if base_ticks <= 0i32 {
+        return 1i32
+    }
+    let s: u64 = fac_clamp_stack(u.speed)
+    if s == 0u64 {
+        return base_ticks
+    }
+    let scaled: i64 = fac_div_ceil_scaled_i64(base_ticks.to_i64(), FACTORY_SPEED_DIV_LUT[s])
+    if scaled < 1i64 {
+        1i32
+    } else if scaled > 2_147_483_647i64 {
+        2_147_483_647i32
+    } else {
+        scaled.to_i32()
+    }
+}
+
+/// Computes upgraded energy draw per tick: `max(1, round(base_fe * 10^((2 * speed - energy) / 8)))`
+/// when `base_fe > 0` (`0` otherwise).
+pub fn factory_energy_per_tick(base_fe: i64, u: UpgradeCounts) -> i64 {
+    upgrade_energy_per_tick(base_fe, u)
+}
+
+/// Reduces secondary chemical usage via Gas upgrades: `max(1, ceil(base_mb / 8^(gas / 8)))`,
+/// spanning three halvings from `1x` at `gas = 0` to exact `8x` reduction at `gas = 8`.
+pub fn factory_gas_efficiency(base_mb: i64, u: UpgradeCounts) -> i64 {
+    if base_mb <= 0i64 {
+        return 0i64
+    }
+    let g: u64 = fac_clamp_stack(u.gas)
+    if g == 0u64 {
+        return base_mb
+    }
+    fac_div_ceil_scaled_i64(base_mb, FACTORY_GAS_DIV_LUT[g])
+}
+
+/// Returns the combined `MachineUpgradeProfile` across all 7 upgrades for machine `idx`.
+pub fn MekMachinePool.upgrade_profile(
+    pool: MekMachinePool,
+    idx: u64,
+    base_ticks: i32,
+    base_fe_t: i64,
+) -> MachineUpgradeProfile {
+    if idx >= pool.kind.len() {
+        return MachineUpgradeProfile {
+            ticks: 1i32,
+            gas_level: 0u8,
+            volume_pct: 100u8,
+            filter_enabled: false,
+            anchor_enabled: false,
+            energy_per_tick: 0i64,
+            max_energy: 0i64,
+            stone_gen_enabled: false,
+        }
+    }
+    let u: UpgradeCounts = UpgradeCounts.clamped(pool.upgrades[idx])
+    MachineUpgradeProfile {
+        ticks: factory_ticks_for_speed(base_ticks, u),
+        gas_level: u.gas,
+        volume_pct: upgrade_volume_pct(u),
+        filter_enabled: u.filter > 0u8,
+        anchor_enabled: u.anchor > 0u8,
+        energy_per_tick: factory_energy_per_tick(base_fe_t, u),
+        max_energy: pool.energy_cap[idx],
+        stone_gen_enabled: u.stone_gen > 0u8,
+    }
+}
+
+/// Returns `true` when machine `idx` has an Anchor upgrade installed.
+pub fn MekMachinePool.is_chunk_anchored(pool: MekMachinePool, idx: u64) -> bool {
+    idx < pool.upgrades.len() && pool.upgrades[idx].anchor > 0u8
+}
+
+/// Returns `true` when machine `idx` has a Filter upgrade installed.
+pub fn MekMachinePool.has_filter_upgrade(pool: MekMachinePool, idx: u64) -> bool {
+    idx < pool.upgrades.len() && pool.upgrades[idx].filter > 0u8
+}
+
+/// Returns `true` when machine `idx` has a Stone Generator upgrade installed.
+pub fn MekMachinePool.has_stone_generator(pool: MekMachinePool, idx: u64) -> bool {
+    idx < pool.upgrades.len() && pool.upgrades[idx].stone_gen > 0u8
+}
+
+/// Returns the muffled audio volume percentage (`100` down to `0`) for machine `idx`.
+pub fn MekMachinePool.sound_volume_pct(pool: MekMachinePool, idx: u64) -> u8 {
+    if idx >= pool.upgrades.len() {
+        100u8
+    } else {
+        upgrade_volume_pct(pool.upgrades[idx])
+    }
+}
+
 /// Per-face IO configuration mode packed as 4 bits per face into `MekMachinePool.side_cfg`.
 @derive(Copy, Eq)
 pub enum SideMode {
@@ -717,6 +931,82 @@ pub fn transfer_chem_out_to_in(mut pool: MekMachinePool, src: u64, dst: u64, max
     accepted
 }
 
+/// Transfers up to `max_mb` from `src`'s primary chemical output tank into `dst`'s secondary chemical input tank.
+pub fn transfer_chem_out_to_in2(mut pool: MekMachinePool, src: u64, dst: u64, max_mb: i64) -> i64 {
+    let n: u64 = pool.kind.len()
+    if src >= n || dst >= n || src == dst || max_mb <= 0i64 {
+        return 0i64
+    }
+    let sk: u64 = pool.chem_out_key[src]
+    let sa: i64 = pool.chem_out_mb[src]
+    if sk == 0u64 || sa <= 0i64 {
+        return 0i64
+    }
+    let want: i64 = if sa < max_mb { sa } else { max_mb }
+    let accepted: i64 = tank_insert(mut pool.chem_in2_key, mut pool.chem_in2_mb, pool.chem_in2_cap.view_of(), dst, sk, want)
+    if accepted > 0i64 {
+        let _ex: i64 = tank_extract(mut pool.chem_out_key, mut pool.chem_out_mb, src, accepted)
+    }
+    accepted
+}
+
+/// Transfers up to `max_mb` from `src`'s secondary chemical output tank into `dst`'s primary chemical input tank.
+pub fn transfer_chem_out2_to_in(mut pool: MekMachinePool, src: u64, dst: u64, max_mb: i64) -> i64 {
+    let n: u64 = pool.kind.len()
+    if src >= n || dst >= n || src == dst || max_mb <= 0i64 {
+        return 0i64
+    }
+    let sk: u64 = pool.chem_out2_key[src]
+    let sa: i64 = pool.chem_out2_mb[src]
+    if sk == 0u64 || sa <= 0i64 {
+        return 0i64
+    }
+    let want: i64 = if sa < max_mb { sa } else { max_mb }
+    let accepted: i64 = tank_insert(mut pool.chem_in_key, mut pool.chem_in_mb, pool.chem_in_cap.view_of(), dst, sk, want)
+    if accepted > 0i64 {
+        let _ex: i64 = tank_extract(mut pool.chem_out2_key, mut pool.chem_out2_mb, src, accepted)
+    }
+    accepted
+}
+
+/// Transfers up to `max_mb` from `src`'s secondary chemical output tank into `dst`'s secondary chemical input tank.
+pub fn transfer_chem_out2_to_in2(mut pool: MekMachinePool, src: u64, dst: u64, max_mb: i64) -> i64 {
+    let n: u64 = pool.kind.len()
+    if src >= n || dst >= n || src == dst || max_mb <= 0i64 {
+        return 0i64
+    }
+    let sk: u64 = pool.chem_out2_key[src]
+    let sa: i64 = pool.chem_out2_mb[src]
+    if sk == 0u64 || sa <= 0i64 {
+        return 0i64
+    }
+    let want: i64 = if sa < max_mb { sa } else { max_mb }
+    let accepted: i64 = tank_insert(mut pool.chem_in2_key, mut pool.chem_in2_mb, pool.chem_in2_cap.view_of(), dst, sk, want)
+    if accepted > 0i64 {
+        let _ex: i64 = tank_extract(mut pool.chem_out2_key, mut pool.chem_out2_mb, src, accepted)
+    }
+    accepted
+}
+
+/// Transfers up to `max_mb` from `src`'s output fluid tank into `dst`'s input fluid tank.
+pub fn transfer_fluid_out_to_in(mut pool: MekMachinePool, src: u64, dst: u64, max_mb: i64) -> i64 {
+    let n: u64 = pool.kind.len()
+    if src >= n || dst >= n || src == dst || max_mb <= 0i64 {
+        return 0i64
+    }
+    let sk: u64 = pool.fluid_out_key[src]
+    let sa: i64 = pool.fluid_out_mb[src]
+    if sk == 0u64 || sa <= 0i64 {
+        return 0i64
+    }
+    let want: i64 = if sa < max_mb { sa } else { max_mb }
+    let accepted: i64 = tank_insert(mut pool.fluid_in_key, mut pool.fluid_in_mb, pool.fluid_in_cap.view_of(), dst, sk, want)
+    if accepted > 0i64 {
+        let _ex: i64 = tank_extract(mut pool.fluid_out_key, mut pool.fluid_out_mb, src, accepted)
+    }
+    accepted
+}
+
 /// Transfers up to `max_items` from `src`'s output inventory into `dst`'s input inventory.
 pub fn transfer_items_out_to_in(mut pool: MekMachinePool, src: u64, dst: u64, max_items: i64) -> i64 {
     let n: u64 = pool.kind.len()
@@ -1014,6 +1304,16 @@ priv fn step_generator(mut pool: MekMachinePool, m: u64, kind: MekMachineKind, e
     }
 }
 
+priv fn lane_chem_need(pool: MekMachinePool, m: u64, raw_count: i64) -> i64 {
+    let kind: MekMachineKind = pool.kind[m]
+    let u: UpgradeCounts = pool.upgrades[m]
+    if machine_supports_gas_upgrade(kind) && u.gas > 0u8 {
+        factory_gas_efficiency(raw_count, u)
+    } else {
+        raw_count
+    }
+}
+
 priv fn lane_can_satisfy_inputs(
     pool: MekMachinePool,
     m: u64,
@@ -1062,13 +1362,14 @@ priv fn lane_can_satisfy_inputs(
                 rem_fluid -= ing.count
             }
         } else if kind_raw == 2u8 {
-            if pool.chem_in_key[m] == ing.key_or_tag && rem_c1 >= ing.count {
+            let need_c: i64 = lane_chem_need(pool, m, ing.count)
+            if pool.chem_in_key[m] == ing.key_or_tag && rem_c1 >= need_c {
                 if !ing.reusable {
-                    rem_c1 -= ing.count
+                    rem_c1 -= need_c
                 }
-            } else if pool.chem_in2_key[m] == ing.key_or_tag && rem_c2 >= ing.count {
+            } else if pool.chem_in2_key[m] == ing.key_or_tag && rem_c2 >= need_c {
                 if !ing.reusable {
-                    rem_c2 -= ing.count
+                    rem_c2 -= need_c
                 }
             } else {
                 return false
@@ -1220,10 +1521,11 @@ priv fn lane_consume_inputs(
             } else if kind_raw == 1u8 {
                 let _ex: i64 = tank_extract(mut pool.fluid_in_key, mut pool.fluid_in_mb, m, ing.count)
             } else if kind_raw == 2u8 {
-                if pool.chem_in_key[m] == ing.key_or_tag && pool.chem_in_mb[m] >= ing.count {
-                    let _ex: i64 = tank_extract(mut pool.chem_in_key, mut pool.chem_in_mb, m, ing.count)
+                let need_c: i64 = lane_chem_need(pool, m, ing.count)
+                if pool.chem_in_key[m] == ing.key_or_tag && pool.chem_in_mb[m] >= need_c {
+                    let _ex: i64 = tank_extract(mut pool.chem_in_key, mut pool.chem_in_mb, m, need_c)
                 } else {
-                    let _ex: i64 = tank_extract(mut pool.chem_in2_key, mut pool.chem_in2_mb, m, ing.count)
+                    let _ex: i64 = tank_extract(mut pool.chem_in2_key, mut pool.chem_in2_mb, m, need_c)
                 }
             }
         }
@@ -1308,7 +1610,10 @@ priv fn step_processing_machine(
         let cur_r: i32 = pool.lanes[m].active_recipe[l]
         if cur_r >= 0i32 {
             let ru: u64 = cur_r.to_u64()
-            if ru >= recipes.recipes.len() || !lane_can_satisfy_inputs(pool, m, l, recipes, ru) {
+            if ru >= recipes.recipes.len()
+                || recipes.recipes[ru].machine_type != mtype
+                || !lane_can_satisfy_inputs(pool, m, l, recipes, ru)
+            {
                 cur_r = NO_ACTIVE_RECIPE
                 pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
                 pool.lanes[m].progress[l] = 0i32
@@ -1338,7 +1643,8 @@ priv fn step_processing_machine(
                 } else {
                     machine_base_energy_per_tick(kind)
                 }
-                let (fe_t, dur): (i64, i32) = upgrade_energy_ticks(base_fe_t, base_ticks, u)
+                let fe_t: i64 = factory_energy_per_tick(base_fe_t, u)
+                let dur: i32 = factory_ticks_for_speed(base_ticks, u)
                 pool.lanes[m].duration[l] = dur
                 if pool.energy[m] >= fe_t {
                     pool.energy[m] = pool.energy[m] - fe_t
@@ -1469,6 +1775,192 @@ pub fn register_ore_5x_recipes(mut recipes: craft.RecipeIndex, k: OreChainKeys) 
     let in7: [craft.Ingredient; 1] = [craft.Ingredient.item(k.dust, 1i64)]
     let out7: [craft.Output; 1] = [craft.Output.guaranteed(k.ingot, 1i64)]
     let _r7: u32 = craft.RecipeIndex.add_recipe(mut recipes, b + 7u32, .Processing, machine_kind_to_u32(.EnergizedSmelter), 200u32, 4_000i64, 0i16, in7, out7, "ore5x_smelter")
+}
+
+/// Starting recipe ID for `register_chemical_chain_recipes` (`40_000..=40_032`),
+/// disjoint from `recipes_pack.blood` (`1_000..=30_999`).
+pub const MEK_RECIPE_ID_CHEM_CHAIN_BASE: u32 = 40_000u32
+
+/// Exact count of chemical, nuclear, and fusion fuel recipes registered by
+/// `register_chemical_chain_recipes` (`33`).
+pub const MEK_RECIPE_COUNT_CHEM_CHAIN: u32 = 33u32
+
+priv fn fac_add_1_1(
+    mut r: craft.RecipeIndex,
+    id: u32,
+    kind: MekMachineKind,
+    ticks: u32,
+    in0: u64,
+    in0_n: i64,
+    out0: u64,
+    out0_n: i64,
+    name: str,
+) -> u32 {
+    let fe: i64 = machine_base_energy_per_tick(kind) * ticks.to_i64()
+    let ins: [craft.Ingredient; 1] = [craft.Ingredient.item(in0, in0_n)]
+    let outs: [craft.Output; 1] = [craft.Output.guaranteed(out0, out0_n)]
+    let _: u32 = craft.RecipeIndex.add_recipe(mut r, id, .Processing, machine_kind_to_u32(kind), ticks, fe, 0i16, ins, outs, name)
+    id + 1u32
+}
+
+priv fn fac_add_2_1(
+    mut r: craft.RecipeIndex,
+    id: u32,
+    kind: MekMachineKind,
+    ticks: u32,
+    in0: u64,
+    in0_n: i64,
+    in1: u64,
+    in1_n: i64,
+    out0: u64,
+    out0_n: i64,
+    name: str,
+) -> u32 {
+    let fe: i64 = machine_base_energy_per_tick(kind) * ticks.to_i64()
+    let ins: [craft.Ingredient; 2] = [craft.Ingredient.item(in0, in0_n), craft.Ingredient.item(in1, in1_n)]
+    let outs: [craft.Output; 1] = [craft.Output.guaranteed(out0, out0_n)]
+    let _: u32 = craft.RecipeIndex.add_recipe(mut r, id, .Processing, machine_kind_to_u32(kind), ticks, fe, 0i16, ins, outs, name)
+    id + 1u32
+}
+
+priv fn fac_add_1_2(
+    mut r: craft.RecipeIndex,
+    id: u32,
+    kind: MekMachineKind,
+    ticks: u32,
+    in0: u64,
+    in0_n: i64,
+    out0: u64,
+    out0_n: i64,
+    out1: u64,
+    out1_n: i64,
+    name: str,
+) -> u32 {
+    let fe: i64 = machine_base_energy_per_tick(kind) * ticks.to_i64()
+    let ins: [craft.Ingredient; 1] = [craft.Ingredient.item(in0, in0_n)]
+    let outs: [craft.Output; 2] = [craft.Output.guaranteed(out0, out0_n), craft.Output.guaranteed(out1, out1_n)]
+    let _: u32 = craft.RecipeIndex.add_recipe(mut r, id, .Processing, machine_kind_to_u32(kind), ticks, fe, 0i16, ins, outs, name)
+    id + 1u32
+}
+
+priv fn fac_add_3_2(
+    mut r: craft.RecipeIndex,
+    id: u32,
+    kind: MekMachineKind,
+    ticks: u32,
+    in0: u64,
+    in0_n: i64,
+    in1: u64,
+    in1_n: i64,
+    in2: u64,
+    in2_n: i64,
+    out0: u64,
+    out0_n: i64,
+    out1: u64,
+    out1_n: i64,
+    name: str,
+) -> u32 {
+    let fe: i64 = machine_base_energy_per_tick(kind) * ticks.to_i64()
+    let ins: [craft.Ingredient; 3] = [
+        craft.Ingredient.item(in0, in0_n),
+        craft.Ingredient.item(in1, in1_n),
+        craft.Ingredient.item(in2, in2_n),
+    ]
+    let outs: [craft.Output; 2] = [craft.Output.guaranteed(out0, out0_n), craft.Output.guaranteed(out1, out1_n)]
+    let _: u32 = craft.RecipeIndex.add_recipe(mut r, id, .Processing, machine_kind_to_u32(kind), ticks, fe, 0i16, ins, outs, name)
+    id + 1u32
+}
+
+/// Registers Mekanism 10.8.0 chemical, electrolysis, condensentration, fusion fuel,
+/// and nuclear fission/reprocessing recipes (`MEK_RECIPE_COUNT_CHEM_CHAIN = 33`) into
+/// `recipes` starting at `MEK_RECIPE_ID_CHEM_CHAIN_BASE` (`40_000`). Caller invokes `build()`.
+///
+/// Covers Sulfuric Acid (`S -> SO2 -> SO3 -> H2SO4`), Hydrogen Chloride (`Brine -> Na + Cl2`,
+/// `H2 + Cl2 -> HCl`), Lithium/Tritium/Deuterium/D-T fuel, Hydrofluoric Acid -> UF6 ->
+/// Fissile Fuel, Nuclear Waste -> Polonium (SNA) / Plutonium (Isotopic Centrifuge),
+/// Polonium/Plutonium Pellets (PRC -> Spent Nuclear Waste), Antimatter Pellet, and Ethene/HDPE.
+pub fn register_chemical_chain_recipes(mut recipes: craft.RecipeIndex) {
+    let fw: u64 = fluid_key(FLUID_WATER).bits
+    let fhw: u64 = fluid_key(FLUID_HEAVY_WATER).bits
+    let fbr: u64 = fluid_key(FLUID_BRINE).bits
+    let fli: u64 = fluid_key(FLUID_LITHIUM).bits
+    let fna: u64 = fluid_key(FLUID_SODIUM).bits
+    let feth: u64 = fluid_key(FLUID_ETHENE).bits
+
+    let h2: u64 = chemical_key(CHEM_HYDROGEN).bits
+    let o2: u64 = chemical_key(CHEM_OXYGEN).bits
+    let wv: u64 = chemical_key(CHEM_WATER_VAPOR).bits
+    let cl2: u64 = chemical_key(CHEM_CHLORINE).bits
+    let so2: u64 = chemical_key(CHEM_SULFUR_DIOXIDE).bits
+    let so3: u64 = chemical_key(CHEM_SULFUR_TRIOXIDE).bits
+    let h2so4: u64 = chemical_key(CHEM_SULFURIC_ACID).bits
+    let hcl: u64 = chemical_key(CHEM_HYDROGEN_CHLORIDE).bits
+    let hf: u64 = chemical_key(CHEM_HYDROFLUORIC_ACID).bits
+    let uo2: u64 = chemical_key(CHEM_URANIUM_OXIDE).bits
+    let uf6: u64 = chemical_key(CHEM_URANIUM_HEXAFLUORIDE).bits
+    let eth: u64 = chemical_key(CHEM_ETHENE).bits
+    let na: u64 = chemical_key(CHEM_SODIUM).bits
+    let gbr: u64 = chemical_key(CHEM_BRINE).bits
+    let gli: u64 = chemical_key(CHEM_LITHIUM).bits
+    let ff: u64 = chemical_key(CHEM_FISSILE_FUEL).bits
+    let nw: u64 = chemical_key(CHEM_NUCLEAR_WASTE).bits
+    let po: u64 = chemical_key(CHEM_POLONIUM).bits
+    let pu: u64 = chemical_key(CHEM_PLUTONIUM).bits
+    let snw: u64 = chemical_key(CHEM_SPENT_NUCLEAR_WASTE).bits
+    let am: u64 = chemical_key(CHEM_ANTIMATTER).bits
+    let deut: u64 = chemical_key(CHEM_DEUTERIUM).bits
+    let trit: u64 = chemical_key(CHEM_TRITIUM).bits
+    let dt: u64 = chemical_key(CHEM_DT_FUEL).bits
+
+    let id: u32 = MEK_RECIPE_ID_CHEM_CHAIN_BASE
+    // Electrolysis (3).
+    id = fac_add_1_2(mut recipes, id, .ElectrolyticSeparator, 1u32, fw, 2i64, h2, 2i64, o2, 1i64, "separating/water")
+    id = fac_add_1_2(mut recipes, id, .ElectrolyticSeparator, 1u32, fhw, 2i64, deut, 2i64, o2, 1i64, "separating/heavy_water")
+    id = fac_add_1_2(mut recipes, id, .ElectrolyticSeparator, 1u32, fbr, 10i64, na, 1i64, cl2, 1i64, "separating/brine")
+
+    // Sulfuric Acid chain (5).
+    id = fac_add_1_1(mut recipes, id, .ChemicalOxidizer, 100u32, recipe_mek_key("dust_sulfur"), 1i64, so2, 100i64, "oxidizing/sulfur_dioxide")
+    id = fac_add_2_1(mut recipes, id, .ChemicalInfuser, 1u32, so2, 2i64, o2, 1i64, so3, 2i64, "chemical_infusing/sulfur_trioxide")
+    id = fac_add_1_1(mut recipes, id, .RotaryCondensentrator, 1u32, fw, 1i64, wv, 1i64, "rotary/water_to_vapor")
+    id = fac_add_1_1(mut recipes, id, .RotaryCondensentrator, 1u32, wv, 1i64, fw, 1i64, "rotary/vapor_to_water")
+    id = fac_add_2_1(mut recipes, id, .ChemicalInfuser, 1u32, so3, 1i64, wv, 1i64, h2so4, 1i64, "chemical_infusing/sulfuric_acid")
+
+    // Hydrogen Chloride & Salt (3).
+    id = fac_add_2_1(mut recipes, id, .ChemicalInfuser, 1u32, h2, 1i64, cl2, 1i64, hcl, 1i64, "chemical_infusing/hydrogen_chloride")
+    id = fac_add_1_1(mut recipes, id, .ChemicalOxidizer, 100u32, recipe_mek_key("salt"), 1i64, gbr, 15i64, "oxidizing/salt_to_brine")
+    id = fac_add_2_1(mut recipes, id, .ChemicalInjectionChamber, 200u32, recipe_mc_key("gunpowder"), 1i64, hcl, 200i64, recipe_mek_key("dust_sulfur"), 1i64, "injecting/gunpowder_to_sulfur")
+
+    // Rotary Condensentrator bidirectional brine, lithium, sodium, ethene (8).
+    id = fac_add_1_1(mut recipes, id, .RotaryCondensentrator, 1u32, fbr, 1i64, gbr, 1i64, "rotary/brine_decondense")
+    id = fac_add_1_1(mut recipes, id, .RotaryCondensentrator, 1u32, gbr, 1i64, fbr, 1i64, "rotary/brine_condense")
+    id = fac_add_1_1(mut recipes, id, .RotaryCondensentrator, 1u32, fli, 1i64, gli, 1i64, "rotary/lithium_decondense")
+    id = fac_add_1_1(mut recipes, id, .RotaryCondensentrator, 1u32, gli, 1i64, fli, 1i64, "rotary/lithium_condense")
+    id = fac_add_1_1(mut recipes, id, .RotaryCondensentrator, 1u32, fna, 1i64, na, 1i64, "rotary/sodium_decondense")
+    id = fac_add_1_1(mut recipes, id, .RotaryCondensentrator, 1u32, na, 1i64, fna, 1i64, "rotary/sodium_condense")
+    id = fac_add_1_1(mut recipes, id, .RotaryCondensentrator, 1u32, feth, 1i64, eth, 1i64, "rotary/ethene_decondense")
+    id = fac_add_1_1(mut recipes, id, .RotaryCondensentrator, 1u32, eth, 1i64, feth, 1i64, "rotary/ethene_condense")
+
+    // Lithium & Fusion D-T fuel (3).
+    id = fac_add_1_1(mut recipes, id, .ChemicalCrystallizer, 200u32, gli, 100i64, recipe_mek_key("dust_lithium"), 1i64, "crystallizing/lithium")
+    id = fac_add_1_1(mut recipes, id, .SolarNeutronActivator, 1u32, gli, 1i64, trit, 1i64, "activating/tritium")
+    id = fac_add_2_1(mut recipes, id, .ChemicalInfuser, 1u32, deut, 1i64, trit, 1i64, dt, 2i64, "chemical_infusing/fusion_fuel")
+
+    // Fission fuel synthesis: HF + UO2 -> UF6 -> Fissile Fuel (4).
+    id = fac_add_1_1(mut recipes, id, .ChemicalOxidizer, 100u32, recipe_mek_key("yellow_cake_uranium"), 1i64, uo2, 250i64, "oxidizing/uranium_oxide")
+    id = fac_add_2_1(mut recipes, id, .ChemicalDissolution, 100u32, recipe_mek_key("fluorite_gem"), 1i64, h2so4, 100i64, hf, 1000i64, "dissolution/hydrofluoric_acid")
+    id = fac_add_2_1(mut recipes, id, .ChemicalInfuser, 1u32, hf, 1i64, uo2, 1i64, uf6, 2i64, "chemical_infusing/uranium_hexafluoride")
+    id = fac_add_1_1(mut recipes, id, .IsotopicCentrifuge, 1u32, uf6, 1i64, ff, 1i64, "centrifuging/fissile_fuel")
+
+    // Nuclear waste reprocessing & antimatter crystallization (5).
+    id = fac_add_1_1(mut recipes, id, .SolarNeutronActivator, 1u32, nw, 10i64, po, 1i64, "activating/polonium")
+    id = fac_add_1_1(mut recipes, id, .IsotopicCentrifuge, 1u32, nw, 10i64, pu, 1i64, "centrifuging/plutonium")
+    id = fac_add_3_2(mut recipes, id, .PressurizedReaction, 100u32, recipe_mek_key("dust_fluorite"), 1i64, fw, 1000i64, po, 1000i64, recipe_mek_key("polonium_pellet"), 1i64, snw, 1000i64, "reaction/polonium_pellet")
+    id = fac_add_3_2(mut recipes, id, .PressurizedReaction, 100u32, recipe_mek_key("dust_fluorite"), 1i64, fw, 1000i64, pu, 1000i64, recipe_mek_key("plutonium_pellet"), 1i64, snw, 1000i64, "reaction/plutonium_pellet")
+    id = fac_add_1_1(mut recipes, id, .ChemicalCrystallizer, 200u32, am, 1000i64, recipe_mek_key("antimatter_pellet"), 1i64, "crystallizing/antimatter")
+
+    // Ethene & HDPE polymerization (2).
+    id = fac_add_3_2(mut recipes, id, .PressurizedReaction, 100u32, recipe_mek_key("bio_fuel"), 2i64, fw, 10i64, h2, 100i64, recipe_mek_key("substrate"), 1i64, eth, 100i64, "reaction/substrate/water_hydrogen")
+    let _: u32 = fac_add_3_2(mut recipes, id, .PressurizedReaction, 60u32, recipe_mek_key("substrate"), 1i64, feth, 50i64, o2, 10i64, recipe_mek_key("hdpe_pellet"), 1i64, o2, 5i64, "reaction/substrate/ethene_oxygen")
 }
 
 /// Summary produced by `run_ore_5x_chain` for stoichiometric verification.

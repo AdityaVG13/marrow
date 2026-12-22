@@ -128,6 +128,20 @@ pub fn FissionReactor.reset_scram(mut r: FissionReactor) {
     }
 }
 
+/// Returns the maximum fuel burn rate in droplets/tick scaled by `r.fuel_assemblies`.
+pub fn FissionReactor.max_burn_rate(r: FissionReactor) -> i64 {
+    thermo.sat_mul_i64(r.fuel_assemblies.to_i64(), thermo.DROPLETS_PER_BUCKET)
+}
+
+/// Returns structural damage added in one tick (basis points) when `temp_mk > damage_temp_mk`.
+pub fn FissionReactor.damage_per_tick(temp_mk: i64, damage_temp_mk: i64) -> i64 {
+    if temp_mk <= damage_temp_mk {
+        0i64
+    } else {
+        rt_max_i64(1i64, thermo.sat_sub_i64(temp_mk, damage_temp_mk) / 1_000i64)
+    }
+}
+
 /// Advances the fission reactor by one tick with exact 1:1 fuel/waste and coolant conservation.
 pub fn FissionReactor.step(mut r: FissionReactor) {
     r.last_burned = 0i64
@@ -146,13 +160,14 @@ pub fn FissionReactor.step(mut r: FissionReactor) {
     }
     let cap: i64 = rt_max_i64(1i64, r.heat_capacity)
     if r.active && !r.scram {
-        let max_burn: i64 = thermo.sat_mul_i64(r.fuel_assemblies.to_i64(), thermo.DROPLETS_PER_BUCKET)
+        let max_burn: i64 = FissionReactor.max_burn_rate(r)
+        let cur_fuel: i64 = rt_max_i64(0i64, r.fuel)
         let cur_waste: i64 = rt_max_i64(0i64, r.waste)
         let waste_space: i64 = rt_max_i64(0i64, thermo.sat_sub_i64(r.waste_cap, cur_waste))
         let target: i64 = rt_max_i64(0i64, r.burn_rate_target)
-        let burn: i64 = rt_min_i64(target, rt_min_i64(max_burn, rt_min_i64(r.fuel, waste_space)))
+        let burn: i64 = rt_min_i64(target, rt_min_i64(max_burn, rt_min_i64(cur_fuel, waste_space)))
         if burn > 0i64 {
-            r.fuel -= burn
+            r.fuel = cur_fuel - burn
             r.waste = cur_waste + burn
             r.last_burned = burn
             let gen_j: i64 = thermo.sat_mul_i64(burn, HEAT_PER_FUEL_J)
@@ -179,8 +194,8 @@ pub fn FissionReactor.step(mut r: FissionReactor) {
     if r.temp_mk > thermo.TEMP_AMBIENT_MK {
         r.temp_mk -= (r.temp_mk - thermo.TEMP_AMBIENT_MK) / 10_000i64
     }
-    if r.temp_mk > r.damage_temp_mk {
-        let dmg: i64 = rt_max_i64(1i64, thermo.sat_sub_i64(r.temp_mk, r.damage_temp_mk) / 1_000i64)
+    let dmg: i64 = FissionReactor.damage_per_tick(r.temp_mk, r.damage_temp_mk)
+    if dmg > 0i64 {
         r.damage_bps = rt_min_i64(DAMAGE_MAX_BPS, thermo.sat_add_i64(r.damage_bps, dmg))
         if r.damage_bps >= DAMAGE_MAX_BPS {
             r.melted_down = true
@@ -337,6 +352,34 @@ pub fn Turbine.new(blades: u32, dispersers: u32, vents: u32, condensers: u32, co
         last_steam_used: 0i64
         last_condensed: 0i64
         vent_excess: false
+    }
+}
+
+/// Returns the minimum rotor shaft count supporting `t.blades` (`2` blades per rotor).
+pub fn Turbine.rotor_count(t: Turbine) -> u32 {
+    if t.blades == 0u32 {
+        0u32
+    } else {
+        (t.blades - 1u32) / 2u32 + 1u32
+    }
+}
+
+/// Returns the active blade count covered by electromagnetic coils (`min(blades, coils * 4)`).
+pub fn Turbine.effective_blades(t: Turbine) -> u32 {
+    let coil_cap: u64 = t.coils.to_u64() * 4u64
+    let b: u64 = t.blades.to_u64()
+    if b < coil_cap { t.blades } else { coil_cap.to_u32() }
+}
+
+/// Returns the maximum steady-state steam flow rate in droplets/tick for `t`.
+pub fn Turbine.max_steam_flow(t: Turbine) -> i64 {
+    let disp_flow: i64 = thermo.sat_mul_i64(t.dispersers.to_i64(), 100_000i64)
+    let vent_flow: i64 = thermo.sat_mul_i64(t.vents.to_i64(), 100_000i64)
+    let base_flow: i64 = rt_min_i64(disp_flow, vent_flow)
+    if t.vent_excess {
+        base_flow
+    } else {
+        rt_min_i64(base_flow, thermo.sat_mul_i64(t.condensers.to_i64(), 100_000i64))
     }
 }
 

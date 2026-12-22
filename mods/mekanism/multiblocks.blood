@@ -79,7 +79,13 @@ pub const WASTE_BARREL_DECAY_INTERVAL: u32 = 1_200u32
 /// Default droplets decayed per interval inside a radioactive waste barrel (`1 mB = 81`).
 pub const WASTE_BARREL_DECAY_AMOUNT: i64 = 81i64
 
-/// Base radiation burst emitted on fission reactor meltdown in `uSv/hr`.
+/// Micro-Sieverts per Sievert (`1,000,000 uSv/hr = 1.0 Sv/hr`).
+pub const USV_PER_SIEVERT: i64 = 1_000_000i64
+
+/// Minimum non-zero fission reactor burn rate (`0.1 mB/t`, rounded from `8.1` droplets/tick).
+pub const FISSION_MIN_BURN_DROPLETS: i64 = 8i64
+
+/// Base radiation burst emitted on fission reactor meltdown in `uSv/hr` (`1.0 Sv/hr`).
 pub const FISSION_MELTDOWN_BASE_RAD: i64 = 1_000_000i64
 
 /// Default fission reactor temperature alert threshold in milli-Kelvin (`1,000 K`).
@@ -1164,6 +1170,53 @@ pub fn FissionWrap.set_burn_rate(mut f: FissionWrap, rate: i64) {
     f.inner.burn_rate_target = mb_clamp_i64(rate, 0i64, FissionWrap.max_burn_rate(f))
 }
 
+/// Sets the target burn rate in tenths of `mB/t` (`1` = `0.1 mB/t`, `10` = `1.0 mB/t`),
+/// clamped to `[0, max_burn_rate(f)]` droplets/tick without floating-point arithmetic.
+pub fn FissionWrap.set_burn_rate_deci_mb(mut f: FissionWrap, deci_mb: i64) {
+    if deci_mb <= 0i64 {
+        f.inner.burn_rate_target = 0i64
+        return
+    }
+    let scaled: i64 = thermo.sat_add_i64(thermo.mul_div_i64(deci_mb, MB_DROPLETS_PER_MB, 10i64), 0i64)
+    let rem: i64 = (deci_mb % 10i64) * MB_DROPLETS_PER_MB % 10i64
+    let rounded: i64 = if rem >= 5i64 { thermo.sat_add_i64(scaled, 1i64) } else { scaled }
+    let rate: i64 = if rounded < 1i64 { 1i64 } else { rounded }
+    f.inner.burn_rate_target = mb_clamp_i64(rate, 0i64, FissionWrap.max_burn_rate(f))
+}
+
+/// Returns the current target burn rate rounded to tenths of `mB/t` (`1` = `0.1 mB/t`).
+pub fn FissionWrap.burn_rate_deci_mb(f: FissionWrap) -> i64 {
+    if f.inner.burn_rate_target <= 0i64 {
+        return 0i64
+    }
+    let base: i64 = thermo.mul_div_i64(f.inner.burn_rate_target, 10i64, MB_DROPLETS_PER_MB)
+    let rem: i64 = (f.inner.burn_rate_target % MB_DROPLETS_PER_MB) * 10i64 % MB_DROPLETS_PER_MB
+    if rem >= 41i64 { thermo.sat_add_i64(base, 1i64) } else { base }
+}
+
+/// Switches `f` between `COOLANT_WATER` and `COOLANT_SODIUM` when both coolant tanks are empty.
+/// Returns `true` on success and `false` if invalid or non-empty.
+pub fn FissionWrap.set_coolant_kind(mut f: FissionWrap, coolant_kind: u8) -> bool {
+    if coolant_kind != COOLANT_WATER && coolant_kind != COOLANT_SODIUM {
+        return false
+    }
+    if f.inner.coolant_kind == coolant_kind {
+        f.record.flags = mb_set_flag(f.record.flags, MB_FLAG_SODIUM_COOLED, coolant_kind == COOLANT_SODIUM)
+        return true
+    }
+    if f.inner.coolant > 0i64 || f.inner.heated_coolant > 0i64 {
+        return false
+    }
+    f.inner.coolant_kind = coolant_kind
+    f.record.flags = mb_set_flag(f.record.flags, MB_FLAG_SODIUM_COOLED, coolant_kind == COOLANT_SODIUM)
+    true
+}
+
+/// Returns the most recent meltdown radiation release converted to Sieverts/hour (`Sv/hr`).
+pub fn FissionWrap.last_rad_emitted_sv(f: FissionWrap) -> f64 {
+    f.last_rad_emitted_usv_hr.to_f64() / 1_000_000.0f64
+}
+
 /// Enables or disables fission burn (ignored if SCRAMmed, melted down, or lacking control rods).
 pub fn FissionWrap.set_active(mut f: FissionWrap, active: bool) -> bool {
     if !active {
@@ -2040,4 +2093,130 @@ pub fn MekMbPool.on_block_broken(mut p: MekMbPool, dim: i32, x: i32, y: i32, z: 
 /// Returns the number of active registered multiblocks in `p`.
 pub fn MekMbPool.len(p: MekMbPool) -> u32 {
     graph.MbPool.len(p.inner)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation conservation-exact multiblock fluid/chemical coupling
+// ---------------------------------------------------------------------------
+
+/// Couples a sodium-cooled `FissionWrap` with a `BoilerWrap`, moving up to `max_hot_na`
+/// superheated sodium into `b` and up to `max_cold_na` cooled sodium back into `f`.
+/// Returns `(hot_moved, cold_moved)` droplets and performs zero transfers for water-cooled
+/// reactors or frozen/unformed structures.
+pub fn couple_fission_to_boiler(
+    mut f: FissionWrap,
+    mut b: BoilerWrap,
+    max_hot_na: i64,
+    max_cold_na: i64,
+) -> (i64, i64) {
+    if f.inner.coolant_kind != COOLANT_SODIUM || !MbRecord.can_tick(f.record) || !MbRecord.can_tick(b.record) {
+        return (0i64, 0i64)
+    }
+    let hot_moved: i64 = if max_hot_na > 0i64 {
+        let space: i64 = mb_max_i64(0i64, b.inner.heated_sodium_cap - b.inner.superheated_sodium)
+        let got: i64 = FissionWrap.extract_heated_coolant(mut f, mb_min_i64(max_hot_na, space))
+        let _ins: i64 = BoilerWrap.insert_superheated_sodium(mut b, got)
+        got
+    } else {
+        0i64
+    }
+    let cold_moved: i64 = if max_cold_na > 0i64 {
+        let space: i64 = mb_max_i64(0i64, f.inner.coolant_cap - f.inner.coolant)
+        let got: i64 = BoilerWrap.extract_cooled_sodium(mut b, mb_min_i64(max_cold_na, space))
+        let _ins: i64 = FissionWrap.insert_coolant(mut f, got)
+        got
+    } else {
+        0i64
+    }
+    (hot_moved, cold_moved)
+}
+
+/// Couples a `BoilerWrap` with a `TurbineWrap`, moving up to `max_steam` steam into `t`
+/// and returning up to `max_water` condensed water back into `b`.
+/// Returns `(steam_moved, water_moved)` droplets with exact mass conservation.
+pub fn couple_boiler_to_turbine(
+    mut b: BoilerWrap,
+    mut t: TurbineWrap,
+    max_steam: i64,
+    max_water: i64,
+) -> (i64, i64) {
+    if !MbRecord.can_tick(b.record) || !MbRecord.can_tick(t.record) {
+        return (0i64, 0i64)
+    }
+    let steam_moved: i64 = if max_steam > 0i64 {
+        let space: i64 = mb_max_i64(0i64, t.inner.steam_cap - t.inner.steam)
+        let got: i64 = BoilerWrap.extract_steam(mut b, mb_min_i64(max_steam, space))
+        let _ins: i64 = TurbineWrap.insert_steam(mut t, got)
+        got
+    } else {
+        0i64
+    }
+    let water_moved: i64 = if max_water > 0i64 {
+        let space: i64 = mb_max_i64(0i64, b.inner.water_cap - b.inner.water)
+        let got: i64 = TurbineWrap.extract_water(mut t, mb_min_i64(max_water, space))
+        let _ins: i64 = BoilerWrap.insert_water(mut b, got)
+        got
+    } else {
+        0i64
+    }
+    (steam_moved, water_moved)
+}
+
+/// Couples a water-cooled `FissionWrap` directly with a `TurbineWrap`, moving up to
+/// `max_steam` steam into `t` and returning up to `max_water` condensed water into `f`.
+/// Returns `(steam_moved, water_moved)` droplets (`(0, 0)` if sodium-cooled or frozen).
+pub fn couple_fission_water_to_turbine(
+    mut f: FissionWrap,
+    mut t: TurbineWrap,
+    max_steam: i64,
+    max_water: i64,
+) -> (i64, i64) {
+    if f.inner.coolant_kind != COOLANT_WATER || !MbRecord.can_tick(f.record) || !MbRecord.can_tick(t.record) {
+        return (0i64, 0i64)
+    }
+    let steam_moved: i64 = if max_steam > 0i64 {
+        let space: i64 = mb_max_i64(0i64, t.inner.steam_cap - t.inner.steam)
+        let got: i64 = FissionWrap.extract_heated_coolant(mut f, mb_min_i64(max_steam, space))
+        let _ins: i64 = TurbineWrap.insert_steam(mut t, got)
+        got
+    } else {
+        0i64
+    }
+    let water_moved: i64 = if max_water > 0i64 {
+        let space: i64 = mb_max_i64(0i64, f.inner.coolant_cap - f.inner.coolant)
+        let got: i64 = TurbineWrap.extract_water(mut t, mb_min_i64(max_water, space))
+        let _ins: i64 = FissionWrap.insert_coolant(mut f, got)
+        got
+    } else {
+        0i64
+    }
+    (steam_moved, water_moved)
+}
+
+/// Transfers up to `max_brine` droplets from a `WaterToBrine` tower into a `BrineToLithium` tower.
+pub fn couple_evap_brine_to_lithium(mut src: EvapWrap, mut dst: EvapWrap, max_brine: i64) -> i64 {
+    if max_brine <= 0i64 || !MbRecord.can_tick(src.record) || !MbRecord.can_tick(dst.record) {
+        return 0i64
+    }
+    if src.mode != .WaterToBrine || dst.mode != .BrineToLithium {
+        return 0i64
+    }
+    let space: i64 = mb_max_i64(0i64, dst.inner.input_cap - dst.inner.input)
+    let got: i64 = EvapWrap.extract_output(mut src, mb_min_i64(max_brine, space))
+    let _ins: i64 = EvapWrap.insert_input(mut dst, FLUID_BRINE, got)
+    got
+}
+
+/// Transfers up to `max_waste` droplets of `CHEM_NUCLEAR_WASTE` from `f` into `barrel`.
+pub fn couple_fission_waste_to_barrel(mut f: FissionWrap, mut barrel: WasteBarrel, max_waste: i64) -> i64 {
+    if max_waste <= 0i64 || !MbRecord.can_tick(f.record) {
+        return 0i64
+    }
+    if barrel.amount > 0i64 && barrel.chem_id != CHEM_NUCLEAR_WASTE {
+        return 0i64
+    }
+    let space: i64 = mb_max_i64(0i64, barrel.capacity - barrel.amount)
+    let got: i64 = FissionWrap.extract_waste(mut f, mb_min_i64(max_waste, space))
+    let _ins: i64 = WasteBarrel.insert(mut barrel, CHEM_NUCLEAR_WASTE, got)
+    got
 }
