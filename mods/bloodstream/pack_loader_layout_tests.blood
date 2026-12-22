@@ -1426,3 +1426,150 @@ test "multi-branch #if const float sunPathRotation selects active branch in pass
     }
     assert pll_near(g_s4.consts.sun_path_rotation, -40.0f32, 0.0001f32)
 }
+
+priv fn pll_build_composite_rt3_zip(version_line: str, comp_body: str) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let vsh: str = "${version_line}\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let comp_fsh: str = "${version_line}\n${comp_body}\nout vec4 fragColor;\nvoid main() { fragColor = vec4(1.0); }\n"
+    let final_fsh: str = "${version_line}\nuniform sampler2D colortex3;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex3, vec2(0.5)); }\n"
+    pll_add_text(mut w, "shaders/composite.vsh", vsh)
+    pll_add_text(mut w, "shaders/composite.fsh", comp_fsh)
+    pll_add_text(mut w, "shaders/final.vsh", vsh)
+    pll_add_text(mut w, "shaders/final.fsh", final_fsh)
+    w.finish()
+}
+
+priv fn pll_assert_composite_rt3(cp: CompiledZipPack, expect_rt3: bool) {
+    let idx: u64 = match cp.graph.find_exact_pass("composite") {
+        .Some(i) => i.to_u64(),
+        .None => { assert false; return },
+    }
+    assert cp.graph.passes[idx].draw_buffer_count == 1u8
+    if expect_rt3 {
+        assert cp.graph.passes[idx].draw_buffers[0u64] == 3i8
+        assert cp.graph.passes[idx].write_colortex_mask == (1u16 << 3u16)
+        assert cp.graph.colortex_formats[3u64] == glsl.FMT_RGBA16F
+        assert cp.graph.consts.colortex_formats[3u64] == glsl.FMT_RGBA16F
+    } else {
+        assert cp.graph.passes[idx].draw_buffers[0u64] == 0i8
+        assert cp.graph.passes[idx].write_colortex_mask == 1u16
+        assert cp.graph.colortex_formats[3u64] == glsl.FMT_RGBA8
+        assert cp.graph.consts.colortex_formats[3u64] == glsl.FMT_RGBA8
+    }
+}
+
+test "compile_zip_pack_with_env handles bitwise #if, __VERSION__, and comment-prefixed #endif" {
+    let rt3: str = pll_block_comment("RENDERTARGETS: 3")
+    let fmt3: str = pll_block_comment("const int colortex3Format = RGBA16F;")
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cfg_330: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let cfg_410: CoreUpgradeConfig = CoreUpgradeConfig.macos_410()
+
+    // 1. Bitwise AND in GLSL #if preserves RENDERTARGETS: 3 and RGBA16F.
+    let bit_zip: Vec<u8> = pll_build_composite_rt3_zip(
+        "#version 330 core",
+        "#if (3 & 1) != 0\n${rt3}\n${fmt3}\n#endif",
+    )
+    let cp_bit: CompiledZipPack = match compile_zip_pack_with_env("Bit", "Bit.zip", bit_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    pll_assert_composite_rt3(cp_bit, true)
+
+    // 2. __VERSION__ is seeded with the effective GLSL Core version in both scans.
+    let v_env: Map<str, str> = Map.new<str, str>()
+    pl_seed_builtin_pp_macros_with_env(mut v_env, 330u16, 12101u32, .None)
+    assert v_env.get_cloned_str("__VERSION__") == .Some("330")
+    let v_hi: Map<str, str> = Map.new<str, str>()
+    pl_seed_builtin_pp_macros_with_env(mut v_hi, 500u16, 12101u32, .None)
+    assert v_hi.get_cloned_str("__VERSION__") == .Some("410")
+    let v_keep: Map<str, str> = Map.new<str, str>()
+    v_keep.insert("__VERSION__", "420")
+    pl_seed_builtin_pp_macros_with_env(mut v_keep, 330u16, 12101u32, .None)
+    assert v_keep.get_cloned_str("__VERSION__") == .Some("420")
+
+    let v330_zip: Vec<u8> = pll_build_composite_rt3_zip(
+        "#version 330 core",
+        "#if __VERSION__ >= 330\n${rt3}\n${fmt3}\n#endif",
+    )
+    let cp_v330: CompiledZipPack = match compile_zip_pack_with_env("V330", "V330.zip", v330_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    pll_assert_composite_rt3(cp_v330, true)
+
+    let v410_zip: Vec<u8> = pll_build_composite_rt3_zip(
+        "#version 430 core",
+        "#if __VERSION__ >= 410\n${rt3}\n${fmt3}\n#endif",
+    )
+    let cp_down: CompiledZipPack = match compile_zip_pack_with_env("VDown", "VDown.zip", v410_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    pll_assert_composite_rt3(cp_down, false)
+
+    let cp_up: CompiledZipPack = match compile_zip_pack_with_env("VUp", "VUp.zip", v410_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_410, 12101u32, .Mac) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    pll_assert_composite_rt3(cp_up, true)
+
+    // 3. Single-line and multiline block comments before #endif close #if 0 properly.
+    let disabled: str = pll_block_comment("disabled")
+    let cmt_zip: Vec<u8> = pll_build_composite_rt3_zip(
+        "#version 330 core",
+        "#if 0\n${disabled} #endif\n${rt3}\n${fmt3}",
+    )
+    let cp_cmt: CompiledZipPack = match compile_zip_pack_with_env("Cmt", "Cmt.zip", cmt_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    pll_assert_composite_rt3(cp_cmt, true)
+
+    let multi_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    multi_body.push_str("#if 0\n")
+    multi_body.push_byte(47u8)
+    multi_body.push_byte(42u8)
+    multi_body.push_str(" line 1\n line 2 ")
+    multi_body.push_byte(42u8)
+    multi_body.push_byte(47u8)
+    multi_body.push_str(" #endif\n")
+    multi_body.push_str(rt3)
+    multi_body.push_str("\n")
+    multi_body.push_str(fmt3)
+    let mcmt_zip: Vec<u8> = pll_build_composite_rt3_zip("#version 330 core", std.text.from_utf8_lossy(multi_body.view_of()))
+    let cp_mcmt: CompiledZipPack = match compile_zip_pack_with_env("MCmt", "MCmt.zip", mcmt_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    pll_assert_composite_rt3(cp_mcmt, true)
+
+    // 4. Unsupported #if expression fails cleanly with a diagnostic both with and without const.
+    let bad_const_zip: Vec<u8> = pll_build_composite_rt3_zip(
+        "#version 330 core",
+        "#if 1 ? 2 : 3\n${rt3}\n${fmt3}\n#endif",
+    )
+    match compile_zip_pack_with_env("BadC", "BadC.zip", bad_const_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
+        .Ok(_) => assert false,
+        .Err(diag) => {
+            assert diag.file == "shaders/composite.fsh"
+            assert diag.line == 2u32
+            assert diag.message.contains("invalid GLSL preprocessor conditional")
+        },
+    }
+
+    let bad_rt_zip: Vec<u8> = pll_build_composite_rt3_zip(
+        "#version 330 core",
+        "#if 1 ? 2 : 3\n${rt3}\n#endif",
+    )
+    match compile_zip_pack_with_env("BadRT", "BadRT.zip", bad_rt_zip.view_of(), 0i32, "", no_ov.view_of(), cfg_330, 12101u32, .None) {
+        .Ok(_) => assert false,
+        .Err(diag) => {
+            assert diag.stage == "composite"
+            assert diag.shader_kind == "fragment"
+            assert diag.file == "shaders/composite.fsh"
+            assert diag.line == 2u32
+            assert diag.message.contains("invalid GLSL preprocessor conditional")
+        },
+    }
+}

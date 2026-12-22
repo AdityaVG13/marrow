@@ -959,10 +959,16 @@ priv fn parse_u32_at(raw: [u8], start: u64) -> Option<(u32, u64)> {
     .Some((val, p))
 }
 
-priv fn resolve_source_tail_location(src: str, file_table: [str], fallback: str) -> (str, u32) {
+priv fn resolve_source_location_at(
+    src: str,
+    file_table: [str],
+    fallback: str,
+    target_line: u32,
+) -> (str, u32) {
     let raw: [u8] = src
     let n: u64 = raw.len()
     let pos: u64 = 0u64
+    let phys_line: u32 = 1u32
     let cur_file: u32 = 0u32
     let cur_line: u32 = 1u32
     let last_line: u32 = 1u32
@@ -974,6 +980,9 @@ priv fn resolve_source_tail_location(src: str, file_table: [str], fallback: str)
         let line_end: u64 = pos
         if pos < n && raw[pos] == '\n' {
             pos += 1u64
+        }
+        if target_line > 0u32 && phys_line == target_line {
+            return (resolve_line_table(file_table, cur_file, fallback), cur_line)
         }
         let p: u64 = line_start
         while p < line_end && (raw[p] == ' ' || raw[p] == '\t') {
@@ -1011,8 +1020,25 @@ priv fn resolve_source_tail_location(src: str, file_table: [str], fallback: str)
                 cur_line += 1u32
             }
         }
+        if phys_line < 0xFFFF_FFFFu32 {
+            phys_line += 1u32
+        }
     }
     (resolve_line_table(file_table, cur_file, fallback), last_line)
+}
+
+priv fn resolve_source_tail_location(src: str, file_table: [str], fallback: str) -> (str, u32) {
+    resolve_source_location_at(src, file_table, fallback, 0u32)
+}
+
+priv fn resolve_source_line_location(
+    src: str,
+    file_table: [str],
+    fallback: str,
+    target_line: u32,
+) -> (str, u32) {
+    let clamped: u32 = if target_line == 0u32 { 1u32 } else { target_line }
+    resolve_source_location_at(src, file_table, fallback, clamped)
 }
 
 priv fn is_fatal_compat_warning(msg: str) -> bool {
@@ -1090,6 +1116,13 @@ priv fn glsl_err_to_diagnostic(err: glsl.GlslErr, fallback_path: str) -> StageDi
             file: fallback_path.clone(),
             line: 0u32,
             message: "shaderpack total text size exceeds limit",
+        },
+        glsl.GlslErr.BadConditional { file, line, reason } => StageDiagnostic {
+            stage: "",
+            shader_kind: "preprocessor",
+            file: file.clone(),
+            line: line,
+            message: "invalid GLSL preprocessor conditional: ${reason}",
         },
     }
 }
@@ -2228,19 +2261,34 @@ priv fn pl_os_tag_macro_name(os_tag: glsl.BuiltinOsTag) -> str {
     }
 }
 
+/// Resolves `requested` to the effective GLSL Core version emitted to the OpenGL driver
+/// (matching `glsl.upgrade_to_core`: values below `330` clamp to `330`, above `460` clamp to `410`).
+priv fn pl_resolve_glsl_target_version(requested: u16) -> u16 {
+    if requested < CORE_GLSL_DEFAULT_VERSION {
+        CORE_GLSL_DEFAULT_VERSION
+    } else if requested > 460u16 {
+        CORE_GLSL_MACOS_VERSION
+    } else {
+        requested
+    }
+}
+
 priv fn pl_seed_builtin_pp_macros_with_env(
     mut env: Map<str, str>,
     eff_ver: u16,
     mc_version: u32,
     os_tag: glsl.BuiltinOsTag,
 ) {
-    let ver_u: u16 = if eff_ver < CORE_GLSL_DEFAULT_VERSION { CORE_GLSL_DEFAULT_VERSION } else { eff_ver }
+    let ver_u: u16 = pl_resolve_glsl_target_version(eff_ver)
     let cfg: glsl.BuiltinMacroConfig = glsl.BuiltinMacroConfig.defaults(
         pl_normalize_mc_version(mc_version),
         ver_u.to_u32(),
     )
     cfg.os = os_tag
     glsl.seed_builtin_macros(mut env, cfg)
+    if !env.contains_str("__VERSION__") {
+        env.insert("__VERSION__", "${ver_u}")
+    }
 }
 
 priv fn pl_seed_builtin_pp_macros(mut env: Map<str, str>, eff_ver: u16) {
@@ -2434,6 +2482,17 @@ priv fn pl_seed_props_env_from_sources(files: glsl.SourceMap, mut env: Map<str, 
 /// built-in `MC_*` environment for `eff_ver`, `mc_version`, and `os_tag`, tracking
 /// `#define` and `#undef` sequentially. Block comments (`DRAWBUFFERS`, `RENDERTARGETS`,
 /// `const int colortex*Format`) in active branches are preserved untouched.
+priv fn pl_filter_active_glsl_with_env_checked(
+    src: str,
+    eff_ver: u16,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
+) -> Result<str, glsl.GlslCondErr> {
+    let macros: Map<str, str> = Map.with_capacity<str, str>(32u64)
+    pl_seed_builtin_pp_macros_with_env(mut macros, eff_ver, mc_version, os_tag)
+    glsl.filter_active_glsl_with_env_checked(src, macros)
+}
+
 priv fn pl_filter_active_glsl_with_env(
     src: str,
     eff_ver: u16,
@@ -2481,26 +2540,93 @@ priv fn pl_compute_flip_mask_for_pass(
 /// Re-scans `const` directives and `DRAWBUFFERS`/`RENDERTARGETS` on active preprocessor
 /// branches only, refreshing `graph.consts`, `graph.colortex_formats`, per-pass
 /// `draw_buffers`, `write_colortex_mask`, `flip_mask`, `flip_state_*`, and aggregate masks.
+priv fn pl_cond_err_to_diagnostic(
+    stage: str,
+    shader_kind: str,
+    src: str,
+    file_table: [str],
+    fallback_path: str,
+    err: glsl.GlslCondErr,
+) -> StageDiagnostic {
+    let loc: (str, u32) = resolve_source_line_location(src, file_table, fallback_path, err.line)
+    let reason: str = glsl.glsl_cond_err_message(err.kind)
+    StageDiagnostic {
+        stage: stage.clone(),
+        shader_kind: shader_kind.clone(),
+        file: move loc.0,
+        line: loc.1,
+        message: "invalid GLSL preprocessor conditional: ${reason}",
+    }
+}
+
 priv fn pl_refresh_graph_active_directives(
     mut graph: glsl.CompiledPassGraph,
     eff_ver: u16,
     mc_version: u32,
     os_tag: glsl.BuiltinOsTag,
-) {
+) -> Result<(), StageDiagnostic> {
     let new_consts: glsl.ConstDirectives = glsl.ConstDirectives.defaults()
     let used_colortex: u16 = 0u16
     let any_flipped: u16 = 0u16
     let used_shadow: u8 = 0u8
     let flip_state: u16 = 0u16
+    let empty_files: Vec<str> = Vec.new<str>()
 
     let pi: u64 = 0u64
     while pi < graph.passes.len() {
-        let active_v: str = pl_filter_active_glsl_with_env(graph.passes[pi].vertex_src, eff_ver, mc_version, os_tag)
-        let active_f: str = pl_filter_active_glsl_with_env(graph.passes[pi].fragment_src, eff_ver, mc_version, os_tag)
+        let active_v: str = match pl_filter_active_glsl_with_env_checked(
+            graph.passes[pi].vertex_src,
+            eff_ver,
+            mc_version,
+            os_tag,
+        ) {
+            .Ok(s) => move s,
+            .Err(err) => return .Err(pl_cond_err_to_diagnostic(
+                graph.passes[pi].stage,
+                "vertex",
+                graph.passes[pi].vertex_src,
+                graph.passes[pi].vertex_files.view_of(),
+                graph.passes[pi].vertex_path,
+                err,
+            )),
+        }
+        let active_f: str = match pl_filter_active_glsl_with_env_checked(
+            graph.passes[pi].fragment_src,
+            eff_ver,
+            mc_version,
+            os_tag,
+        ) {
+            .Ok(s) => move s,
+            .Err(err) => return .Err(pl_cond_err_to_diagnostic(
+                graph.passes[pi].stage,
+                "fragment",
+                graph.passes[pi].fragment_src,
+                graph.passes[pi].fragment_files.view_of(),
+                graph.passes[pi].fragment_path,
+                err,
+            )),
+        }
         glsl.scan_const_directives(active_v, mut new_consts)
         glsl.scan_const_directives(active_f, mut new_consts)
         if graph.passes[pi].geometry_src is .Some(gs) {
-            let active_g: str = pl_filter_active_glsl_with_env(gs, eff_ver, mc_version, os_tag)
+            let active_g: str = match pl_filter_active_glsl_with_env_checked(gs, eff_ver, mc_version, os_tag) {
+                .Ok(s) => move s,
+                .Err(err) => {
+                    let gp: str = if graph.passes[pi].geometry_path is .Some(p) {
+                        p.clone()
+                    } else {
+                        graph.passes[pi].stage.clone()
+                    }
+                    return .Err(pl_cond_err_to_diagnostic(
+                        graph.passes[pi].stage,
+                        "geometry",
+                        gs,
+                        empty_files.view_of(),
+                        gp,
+                        err,
+                    ))
+                },
+            }
             glsl.scan_const_directives(active_g, mut new_consts)
         }
 
@@ -2583,6 +2709,7 @@ priv fn pl_refresh_graph_active_directives(
     graph.used_colortex_mask = used_colortex
     graph.any_flipped_mask = any_flipped
     graph.used_shadow_mask = used_shadow
+    .Ok(())
 }
 priv fn compile_source_map_pack(
     name: str,
@@ -3060,7 +3187,9 @@ priv fn upgrade_compiled_graph(
         }
     }
 
-    pl_refresh_graph_active_directives(mut graph, eff_cfg.target_version, eff_mc, os_tag)
+    if pl_refresh_graph_active_directives(mut graph, eff_cfg.target_version, eff_mc, os_tag) is .Err(diag) {
+        return .Err(move diag)
+    }
     let resolved_bindings: Vec<gpu.PassBindingPlan> = gpu.resolve_graph_bindings(graph)
     let raw_passes: u64 = graph.passes.len()
     let upgraded_passes: Vec<UpgradedPass> = Vec.with_capacity<UpgradedPass>(raw_passes)
@@ -3309,13 +3438,7 @@ priv fn upgrade_compiled_graph(
     let has_shadow: bool = graph.has_shadow_pass()
     let merged_options: Vec<glsl.ShaderOption> = merge_shader_options(graph.options.view_of(), graph.props)
     let sliders: Vec<str> = clone_str_vec(graph.props.sliders)
-    let resolved_target: u16 = if eff_cfg.target_version < CORE_GLSL_DEFAULT_VERSION {
-        CORE_GLSL_DEFAULT_VERSION
-    } else if eff_cfg.target_version > 460u16 {
-        CORE_GLSL_MACOS_VERSION
-    } else {
-        eff_cfg.target_version
-    }
+    let resolved_target: u16 = pl_resolve_glsl_target_version(eff_cfg.target_version)
 
     let meta: ZipPackMeta = ZipPackMeta {
         id: move id,
@@ -3633,6 +3756,8 @@ pub fn inspect_zip_pack(
         .Err(diag) => {
             if diag.message.contains("no executable") {
                 .Err(.NoShadersFound)
+            } else if diag.message.starts_with("invalid GLSL preprocessor conditional:") {
+                .Err(.BadConditional { file: move diag.file, line: diag.line, reason: move diag.message })
             } else {
                 .Err(.BadInclude { file: move diag.file, line: diag.line })
             }
@@ -3931,6 +4056,7 @@ pub fn format_pack_load_err(err: glsl.GlslErr) -> str {
         glsl.GlslErr.IncludeDepthExceeded { file } => "#include depth limit exceeded at ${file}",
         glsl.GlslErr.OutputTooLarge { file } => "expanded shader source exceeds size limit at ${file}",
         glsl.GlslErr.SourceMapTooLarge => "shaderpack total text size exceeds limit",
+        glsl.GlslErr.BadConditional { file, line, reason } => "invalid GLSL preprocessor conditional in ${file}:${line}: ${reason}",
     }
 }
 

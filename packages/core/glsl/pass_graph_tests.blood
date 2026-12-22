@@ -179,3 +179,250 @@ test "filter_active_glsl_with_env preserves block comments and handles define/un
     assert cd.colortex_formats[0u64] == FMT_RGBA16F
     assert pgt_near(cd.sun_path_rotation, -25.0f32, 0.0001f32)
 }
+
+priv fn pgt_assert_cond_ok(expr: str, env: Map<str, str>, expected: bool) {
+    let src: std.bytes.Bytes = std.bytes.Bytes.new()
+    src.push_str("#if ")
+    src.push_str(expr)
+    src.push_str("\nYES\n#else\nNO\n#endif\n")
+    match filter_active_glsl_with_env_checked(bytes_buf_to_str(src), env) {
+        .Ok(out) => {
+            if expected {
+                assert out.contains("YES") && !out.contains("NO")
+            } else {
+                assert out.contains("NO") && !out.contains("YES")
+            }
+        },
+        .Err(_) => {
+            assert false
+        },
+    }
+}
+
+priv fn pgt_assert_cond_err(expr: str, env: Map<str, str>, expected: GlslCondErrKind) {
+    let src: std.bytes.Bytes = std.bytes.Bytes.new()
+    src.push_str("#if ")
+    src.push_str(expr)
+    src.push_str("\nYES\n#endif\n")
+    match filter_active_glsl_with_env_checked(bytes_buf_to_str(src), env) {
+        .Ok(_) => {
+            assert false
+        },
+        .Err(err) => {
+            assert err.line == 1u32
+            assert err.kind == expected
+            assert !glsl_cond_err_message(err.kind).is_empty()
+        },
+    }
+}
+
+test "filter_active_glsl_with_env_checked evaluates GLSL integer operators and precedence" {
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("x10", "99")
+    env.insert("u", "5")
+    env.insert("MASK", "1|2")
+    env.insert("SUM", "1+2")
+    env.insert("WRAPPED", "(4 | 8)")
+    env.insert("SPLIT_P", "(1)|(2)")
+    env.insert("NEG", "-3")
+    env.insert("INV", "~0")
+    env.insert("DEFINED_ZERO", "0")
+
+    pgt_assert_cond_ok("(3 & 1) != 0", env, true)
+    pgt_assert_cond_ok("(2 & 1) != 0", env, false)
+    // Equality binds tighter than bitwise AND in GLSL preprocessor expressions.
+    pgt_assert_cond_ok("2 & 3 == 2", env, false)
+    pgt_assert_cond_ok("(2 & 3) == 2", env, true)
+    pgt_assert_cond_ok("3 & 1 != 0", env, true)
+    // Bitwise XOR, OR, NOT, and shift operators.
+    pgt_assert_cond_ok("(5 ^ 3) == 6 && (4 | 2) == 6", env, true)
+    pgt_assert_cond_ok("(~0 & 5) == 5 && ~(-1) == 0 && (INV & 7) == 7", env, true)
+    pgt_assert_cond_ok("(1 << 3) == 8 && (16 >> 2) == 4 && (-8 >> 1) == -4", env, true)
+    pgt_assert_cond_ok("((-1) << 2) == -4 && (1 << 31) == 0x80000000u", env, true)
+    // Arithmetic operators and precedence.
+    pgt_assert_cond_ok("2 + 3 * 4 == 14 && (20 - 5) / 3 == 5 && 17 % 5 == 2", env, true)
+    pgt_assert_cond_ok("SUM * 3 == 9 && MASK == 3 && WRAPPED == 12 && (SPLIT_P & 2) == 2", env, true)
+    pgt_assert_cond_ok("-NEG == 3 && +NEG == -3", env, true)
+    // Decimal, octal, hex literals and unsigned suffix must not expand embedded macro names.
+    pgt_assert_cond_ok("010 == 8 && 077 == 63 && 00 == 0 && 0 == 0u", env, true)
+    pgt_assert_cond_ok("0x10 == 16 && 0X10U == 16 && 10u == 10", env, true)
+    // Undefined identifiers evaluate to 0; defined handles both forms.
+    pgt_assert_cond_ok("UNDEF_SYM == 0 && !defined(UNDEF_SYM) && defined(DEFINED_ZERO) && defined DEFINED_ZERO", env, true)
+    // Short-circuit skips division/modulo by zero and out-of-range shifts on unevaluated RHS.
+    pgt_assert_cond_ok("0 && (1 / 0)", env, false)
+    pgt_assert_cond_ok("1 || (1 % 0)", env, true)
+    pgt_assert_cond_ok("0 && (1 << 64)", env, false)
+
+    // Skipped #elif and nested #if inside inactive #if 0 do not fail on unsupported expressions.
+    let skipped: str = "#if 1\nOK\n#elif 1 ? 2 : 3\nBAD\n#endif\n#if 0\n#if 1 ? 2 : 3\nBAD2\n#endif\n#endif\n"
+    match filter_active_glsl_with_env_checked(skipped, env) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+}
+
+test "filter_active_glsl_with_env_checked reports invalid and unsupported GLSL conditionals" {
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("CYCLE_A", "CYCLE_B")
+    env.insert("CYCLE_B", "CYCLE_A")
+
+    pgt_assert_cond_err("", env, .Empty)
+    pgt_assert_cond_err("   ", env, .Empty)
+    pgt_assert_cond_err("1 ? 2 : 3", env, .UnsupportedOperator)
+    pgt_assert_cond_err("1 ^^ 0", env, .UnsupportedOperator)
+    pgt_assert_cond_err("1 = 1", env, .UnsupportedOperator)
+    pgt_assert_cond_err("(1, 2)", env, .UnsupportedOperator)
+    pgt_assert_cond_err("0 && (1 ? 2 : 3)", env, .UnsupportedOperator)
+    pgt_assert_cond_err("1.0", env, .FloatNotAllowed)
+    pgt_assert_cond_err("0.5f", env, .FloatNotAllowed)
+    pgt_assert_cond_err(".5", env, .FloatNotAllowed)
+    pgt_assert_cond_err("1e3", env, .FloatNotAllowed)
+    pgt_assert_cond_err("0 && 1.0", env, .FloatNotAllowed)
+    pgt_assert_cond_err("08", env, .UnexpectedToken)
+    pgt_assert_cond_err("0x", env, .UnexpectedToken)
+    pgt_assert_cond_err("0x1g", env, .UnexpectedToken)
+    pgt_assert_cond_err("123l", env, .UnexpectedToken)
+    pgt_assert_cond_err("1 / 0", env, .DivByZero)
+    pgt_assert_cond_err("1 % 0", env, .DivByZero)
+    pgt_assert_cond_err("1 && (1 / 0)", env, .DivByZero)
+    pgt_assert_cond_err("1 << 64", env, .InvalidShift)
+    pgt_assert_cond_err("1 >> -1", env, .InvalidShift)
+    pgt_assert_cond_err("9223372036854775807 + 1", env, .IntOverflow)
+    pgt_assert_cond_err("99999999999999999999", env, .IntOverflow)
+    pgt_assert_cond_err("(1 + 2", env, .UnclosedParen)
+    pgt_assert_cond_err("defined(1)", env, .InvalidDefined)
+    pgt_assert_cond_err("CYCLE_A", env, .DepthExceeded)
+
+    // Unexpanded function-like macro invocation is rejected instead of returning false.
+    let fn_src: str = "#define PICK(x) (x)\n#if PICK(1)\nYES\n#endif\n"
+    match filter_active_glsl_with_env_checked(fn_src, env) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.line == 2u32 && err.kind == .TrailingTokens,
+    }
+
+    // Active #elif after untaken #if reports its exact line after a backslash continuation.
+    let elif_src: str = "#if 0 && \\\n 1\nA\n#elif 1 ? 2 : 3\nB\n#endif\n"
+    match filter_active_glsl_with_env_checked(elif_src, env) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.line == 4u32 && err.kind == .UnsupportedOperator,
+    }
+
+    // compile_shaderpack_map surfaces BadConditional with resolved included file and line.
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/lib/bad.glsl", "\n#if (1 ? 2 : 3)\nconst float sunPathRotation = -10.0;\n#endif\n")
+    m.insert("shaders/composite.vsh", "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n")
+    m.insert("shaders/composite.fsh", "#version 330 core\n#include \"/lib/bad.glsl\"\nvoid main() {}\n")
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
+        .Ok(_) => assert false,
+        .Err(.BadConditional { file, line, reason }) => {
+            assert file == "shaders/lib/bad.glsl"
+            assert line == 2u32
+            assert !reason.is_empty()
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "filter_active_glsl_with_env resolves __VERSION__ from defaults and MC_GLSL_VERSION" {
+    let m: SourceMap = SourceMap.new()
+    let fsh: std.bytes.Bytes = std.bytes.Bytes.new()
+    fsh.push_str("#version 330 core\n#if __VERSION__ >= 330\n")
+    fsh.push_str(pgt_block_comment(" const int colortex3Format = RGBA16F; "))
+    fsh.push_str("\n#endif\n#if __VERSION__ >= 410\n")
+    fsh.push_str(pgt_block_comment(" const int colortex4Format = RGB16F; "))
+    fsh.push_str("\n#endif\nvoid main() {}\n")
+    m.insert("shaders/composite.vsh", "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n")
+    m.insert("shaders/composite.fsh", bytes_buf_to_str(fsh))
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+
+    let g_def: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
+        .Ok(g) => move g,
+        .Err(_) => { assert false; return },
+    }
+    assert g_def.colortex_formats[3u64] == FMT_RGBA16F
+    assert g_def.colortex_formats[4u64] == FMT_RGBA8
+
+    // seed_builtin_macros supplies MC_GLSL_VERSION=410 without __VERSION__; scanner derives 410.
+    let env_410: Map<str, str> = Map.new<str, str>()
+    seed_builtin_macros(mut env_410, BuiltinMacroConfig.defaults(12101u32, 410u32))
+    let empty_props: Map<str, str> = Map.new<str, str>()
+    let g_410: CompiledPassGraph = match compile_shaderpack_map_with_env(m, 0i32, "", no_ov.view_of(), empty_props, env_410) {
+        .Ok(g) => move g,
+        .Err(_) => { assert false; return },
+    }
+    assert g_410.colortex_formats[3u64] == FMT_RGBA16F
+    assert g_410.colortex_formats[4u64] == FMT_RGB16F
+
+    // Explicit __VERSION__ overrides MC_GLSL_VERSION, and #undef hides it.
+    let env_override: Map<str, str> = Map.new<str, str>()
+    env_override.insert("MC_GLSL_VERSION", "450")
+    env_override.insert("__VERSION__", "330")
+    pgt_assert_cond_ok("__VERSION__ == 330 && defined(__VERSION__)", env_override, true)
+    let undef_src: str = "#undef __VERSION__\n#if defined(__VERSION__) || __VERSION__ != 0\nBAD\n#else\nOK\n#endif\n"
+    match filter_active_glsl_with_env_checked(undef_src, env_410) {
+        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => assert false,
+    }
+}
+
+test "filter_active_glsl_with_env_checked skips leading single and multiline block comments before #" {
+    let env: Map<str, str> = Map.new<str, str>()
+    let open: str = "/\x2A"
+    let close: str = "\x2A/"
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 1. Single-line block comment before #endif.
+    b.push_str("#if 0\n")
+    b.push_str(open)
+    b.push_str(" disabled ")
+    b.push_str(close)
+    b.push_str(" #endif\nAFTER_SINGLE\n")
+    // 2. Multiline block comment closing right before #endif (plus multiple comments and comment after #).
+    b.push_str("#if 0\n")
+    b.push_str(open)
+    b.push_str(" line one\n#endif\n line two ")
+    b.push_str(close)
+    b.push_str(" ")
+    b.push_str(pgt_block_comment("extra"))
+    b.push_str(" #")
+    b.push_str(pgt_block_comment("gap"))
+    b.push_str("endif\nAFTER_MULTI\n")
+    // 3. Block comment opened on #if 0 tail and closed before #endif.
+    b.push_str("#if 0 ")
+    b.push_str(open)
+    b.push_str(" tail open\n tail close ")
+    b.push_str(close)
+    b.push_str(" #endif\nAFTER_TAIL\n")
+    // 4. Active multiline directive comment closed right before #else; inactive inline comment dropped.
+    b.push_str("#if 1\n")
+    b.push_str(open)
+    b.push_str(" RENDERTARGETS: 3\n")
+    b.push_str(close)
+    b.push_str(" #else\n")
+    b.push_str(pgt_block_comment(" RENDERTARGETS: 0 "))
+    b.push_str(" #endif\n")
+    // 5. Code token before #endif and reopened block comment do not trigger directive.
+    b.push_str("#if 0\n")
+    b.push_str(pgt_block_comment("c"))
+    b.push_str(" float x; #endif\n")
+    b.push_str(open)
+    b.push_str(" a\n")
+    b.push_str(close)
+    b.push_str(" float y; ")
+    b.push_str(open)
+    b.push_str(" b\n#endif\n")
+    b.push_str(close)
+    b.push_str("\nSTILL_HIDDEN\n#endif\nAFTER_GUARD\n")
+
+    let out: str = match filter_active_glsl_with_env_checked(bytes_buf_to_str(b), env) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    assert out.contains("AFTER_SINGLE")
+    assert out.contains("AFTER_MULTI")
+    assert out.contains("AFTER_TAIL")
+    assert !out.contains("STILL_HIDDEN")
+    assert out.contains("AFTER_GUARD")
+    let db: DrawBufferDirective = parse_draw_buffers(out)
+    assert db.present && db.count == 1u8 && db.buffers[0u64] == 3i8
+}

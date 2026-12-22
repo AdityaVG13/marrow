@@ -762,11 +762,137 @@ priv const PG_DEFAULT_MC_VERSION: u32 = 12101u32
 priv const PG_DEFAULT_GL_VERSION: u32 = 330u32
 priv const PG_MAX_COND_DEPTH: u64 = 128u64
 
-/// Builds the default built-in GLSL macro environment (`MC_VERSION=12101`, `MC_GL_VERSION=330`).
+/// Classification of a failure while evaluating an active GLSL `#if` or `#elif` expression.
+@derive(Copy, Eq)
+pub enum GlslCondErrKind {
+    /// Expression after `#if` or `#elif` is empty.
+    Empty,
+    /// Encountered an unrecognized character.
+    UnexpectedChar,
+    /// Encountered an unexpected token, malformed integer literal, or premature end of input.
+    UnexpectedToken,
+    /// Opening `(` has no matching `)`.
+    UnclosedParen,
+    /// Extra tokens remain after a complete expression (such as an unexpanded function-like macro call).
+    TrailingTokens,
+    /// `defined(...)` was not followed by a valid identifier.
+    InvalidDefined,
+    /// Parenthesis, unary-operator, or macro-expansion nesting exceeded the supported bound.
+    DepthExceeded,
+    /// Integer literal or arithmetic result overflowed signed 64-bit range.
+    IntOverflow,
+    /// Division or remainder by zero in an evaluated branch.
+    DivByZero,
+    /// Shift count was negative or outside `0..64`.
+    InvalidShift,
+    /// Floating-point literal is not permitted in a GLSL `#if` or `#elif` expression.
+    FloatNotAllowed,
+    /// Unsupported preprocessor operator (such as ternary `?:`, logical XOR `^^`, `,`, or `=`).
+    UnsupportedOperator,
+}
+
+/// Location and reason for a failed GLSL `#if` or `#elif` conditional evaluation.
+@derive(Copy, Eq)
+pub struct GlslCondErr {
+    /// 1-based line number of the failing `#if` or `#elif` directive in the scanned source.
+    pub line: u32,
+    /// 0-based byte offset within the expanded conditional expression (or `0` when unavailable).
+    pub pos: u64,
+    /// Classification of the conditional evaluation failure.
+    pub kind: GlslCondErrKind,
+}
+
+/// Returns a concise human-readable message describing `kind`.
+pub fn glsl_cond_err_message(kind: GlslCondErrKind) -> str {
+    match kind {
+        .Empty => "empty conditional expression",
+        .UnexpectedChar => "unexpected character in conditional expression",
+        .UnexpectedToken => "unexpected token or invalid integer literal in conditional expression",
+        .UnclosedParen => "unclosed '(' in conditional expression",
+        .TrailingTokens => "unsupported or trailing tokens after conditional expression",
+        .InvalidDefined => "invalid defined(...) operand in conditional expression",
+        .DepthExceeded => "conditional expression or macro expansion depth exceeded",
+        .IntOverflow => "integer overflow in conditional expression",
+        .DivByZero => "division or remainder by zero in conditional expression",
+        .InvalidShift => "shift count out of range in conditional expression",
+        .FloatNotAllowed => "floating-point literals are not allowed in GLSL #if expressions",
+        .UnsupportedOperator => "unsupported operator in GLSL #if expression",
+    }
+}
+
+/// Builds the default built-in GLSL macro environment (`MC_VERSION=12101`, `MC_GL_VERSION=330`,
+/// `__VERSION__=330`).
 priv fn default_glsl_macro_env() -> Map<str, str> {
     let env: Map<str, str> = Map.with_capacity<str, str>(32u64)
     seed_builtin_macros(mut env, BuiltinMacroConfig.defaults(PG_DEFAULT_MC_VERSION, PG_DEFAULT_GL_VERSION))
+    seed_macro_if_absent(mut env, "__VERSION__", concat_str_u64("", PG_DEFAULT_GL_VERSION.to_u64()))
     env
+}
+
+/// Looks up `name` in `macros`, falling back from an absent `__VERSION__` entry to
+/// `MC_GLSL_VERSION` so environments seeded via `seed_builtin_macros` expose `__VERSION__`
+/// while explicit `__VERSION__` values (including `#undef`) always take precedence.
+priv fn pg_lookup_macro(macros: Map<str, str>, name: str) -> Option<str> {
+    match macros.get_cloned_str(name) {
+        .Some(v) => .Some(move v),
+        .None => if name == "__VERSION__" {
+            macros.get_cloned_str("MC_GLSL_VERSION")
+        } else {
+            .None
+        },
+    }
+}
+
+/// Returns `true` when `name` is defined under `pg_lookup_macro` rules.
+priv fn pg_macro_is_defined(macros: Map<str, str>, name: str) -> bool {
+    match pg_lookup_macro(macros, name) {
+        .Some(v) => {
+            let tv: [u8] = std.bytes.trim_ascii(v)
+            !std.bytes.eq(tv, PROFILE_OPT_DISABLED)
+        },
+        .None => false,
+    }
+}
+
+/// Advances from `pos` in `raw[0..end]` past any active block-comment remainder (when
+/// `start_in_block` is `true`), horizontal whitespace, and complete inline block comments.
+/// Returns `(next_pos, still_in_block)`.
+priv fn pg_skip_ws_and_block_comments(raw: [u8], pos: u64, end: u64, start_in_block: bool) -> (u64, bool) {
+    let p: u64 = pos
+    if start_in_block {
+        let closed: bool = false
+        while p < end {
+            if is_block_close_at(raw, p, end) {
+                p += 2u64
+                closed = true
+                break
+            }
+            p += 1u64
+        }
+        if !closed {
+            return (end, true)
+        }
+    }
+    loop {
+        p = skip_hspace(raw, p, end)
+        if p < end && is_block_open_at(raw, p, end) {
+            let c: u64 = p + 2u64
+            let closed: bool = false
+            while c < end {
+                if is_block_close_at(raw, c, end) {
+                    p = c + 2u64
+                    closed = true
+                    break
+                }
+                c += 1u64
+            }
+            if !closed {
+                return (end, true)
+            }
+        } else {
+            return (p, false)
+        }
+    }
 }
 
 /// Strips inline line comments and block comments from the tail of a preprocessor directive,
@@ -798,41 +924,84 @@ priv fn pg_strip_directive_comments(raw: [u8]) -> (str, bool) {
     (raw_to_str(std.bytes.trim_ascii(out.view_of())), in_block)
 }
 
-/// Returns `true` when an expanded macro replacement should be wrapped in parentheses.
+/// Returns `true` when an expanded macro replacement should be wrapped in parentheses to
+/// preserve precedence across unary and binary GLSL preprocessor operators.
 priv fn pg_val_needs_parens(val: [u8]) -> bool {
-    if val.len() == 0u64 {
+    let n: u64 = val.len()
+    if n == 0u64 {
         return false
     }
-    if val[0u64] == '-' || val[0u64] == '+' || val[0u64] == '!' {
-        return true
-    }
+    let all_word: bool = true
     let i: u64 = 0u64
-    while i < val.len() {
-        if is_hspace(val[i]) {
-            return true
+    while i < n {
+        if !is_ident_cont(val[i]) {
+            all_word = false
+            break
         }
         i += 1u64
     }
-    false
+    if all_word {
+        return false
+    }
+    if val[0u64] == '(' && val[n - 1u64] == ')' {
+        let depth: u32 = 0u32
+        let wrapped: bool = true
+        let j: u64 = 0u64
+        while j < n {
+            if val[j] == '(' {
+                depth += 1u32
+            } else if val[j] == ')' {
+                if depth == 0u32 {
+                    wrapped = false
+                    break
+                }
+                depth -= 1u32
+                if depth == 0u32 && j + 1u64 < n {
+                    wrapped = false
+                    break
+                }
+            }
+            j += 1u64
+        }
+        if wrapped && depth == 0u32 {
+            return false
+        }
+    }
+    true
 }
 
-/// Iteratively expands object-like macros in `expr` while leaving `defined(...)` operands untouched.
-priv fn pg_expand_pp_expr(expr: str, macros: Map<str, str>) -> str {
+/// Iteratively expands object-like macros in `expr` while leaving `defined(...)` operands and
+/// numeric literals (such as `0x10` and `10u`) untouched.
+priv fn pg_expand_pp_expr(expr: str, macros: Map<str, str>) -> Result<str, (u64, GlslCondErrKind)> {
     let cur: str = expr.clone()
     let round: u32 = 0u32
     while round < 16u32 {
         let raw: [u8] = cur
         let n: u64 = raw.len()
-        if n == 0u64 || n > 8192u64 {
-            break
+        if n == 0u64 {
+            return .Ok(move cur)
+        }
+        if n > 8192u64 {
+            return .Err((0u64, .DepthExceeded))
         }
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 32u64)
         let i: u64 = 0u64
         let changed: bool = false
         let after_defined: bool = false
-        while i < n && out.len() <= 8192u64 {
+        while i < n {
+            if out.len() > 8192u64 {
+                return .Err((0u64, .DepthExceeded))
+            }
             let c: u8 = raw[i]
-            if is_ident_start(c) {
+            if uni_is_digit(c) {
+                let end: u64 = i + 1u64
+                while end < n && (is_ident_cont(raw[end]) || raw[end] == '.') {
+                    end += 1u64
+                }
+                out.push_bytes(raw[i..end])
+                after_defined = false
+                i = end
+            } else if is_ident_start(c) {
                 let end: u64 = scan_ident_end(raw, i, n)
                 let tok: [u8] = raw[i..end]
                 if after_defined {
@@ -845,19 +1014,26 @@ priv fn pg_expand_pp_expr(expr: str, macros: Map<str, str>) -> str {
                     out.push_bytes(tok)
                 } else {
                     let id: str = raw_to_str(tok)
-                    match macros.get_cloned_str(id) {
-                        .Some(val) if val != PROFILE_OPT_DISABLED && !val.is_empty() && val != id => {
-                            let vb: [u8] = val
-                            if pg_val_needs_parens(vb) {
-                                out.push_byte('(')
-                                out.push_bytes(vb)
-                                out.push_byte(')')
+                    match pg_lookup_macro(macros, id) {
+                        .Some(val) => {
+                            let vb: [u8] = std.bytes.trim_ascii(val)
+                            if vb.len() > 0u64
+                                && !std.bytes.eq(vb, PROFILE_OPT_DISABLED)
+                                && !std.bytes.eq(vb, tok)
+                            {
+                                if pg_val_needs_parens(vb) {
+                                    out.push_byte('(')
+                                    out.push_bytes(vb)
+                                    out.push_byte(')')
+                                } else {
+                                    out.push_bytes(vb)
+                                }
+                                changed = true
                             } else {
-                                out.push_bytes(vb)
+                                out.push_bytes(tok)
                             }
-                            changed = true
                         },
-                        _ => {
+                        .None => {
                             out.push_bytes(tok)
                         },
                     }
@@ -871,38 +1047,684 @@ priv fn pg_expand_pp_expr(expr: str, macros: Map<str, str>) -> str {
                 i += 1u64
             }
         }
+        if out.len() > 8192u64 {
+            return .Err((0u64, .DepthExceeded))
+        }
         if !changed {
-            break
+            return .Ok(move cur)
         }
         cur = bytes_buf_to_str(out)
         round += 1u32
     }
-    cur
+    .Err((0u64, .DepthExceeded))
 }
 
-/// Evaluates a GLSL `#if` / `#elif` expression against `macros`, returning `false` on error.
-priv fn pg_eval_pp_cond(expr: str, macros: Map<str, str>) -> bool {
-    let trimmed: str = expr.trim().clone()
-    if trimmed.is_empty() {
+priv fn pg_checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > std.i64.MAX - b {
+        return .None
+    }
+    if b < 0i64 && a < std.i64.MIN - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn pg_checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a < std.i64.MIN + b {
+        return .None
+    }
+    if b < 0i64 && a > std.i64.MAX + b {
+        return .None
+    }
+    .Some(a - b)
+}
+
+priv fn pg_checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    if a == 0i64 || b == 0i64 {
+        return .Some(0i64)
+    }
+    if (a == -1i64 && b == std.i64.MIN) || (b == -1i64 && a == std.i64.MIN) {
+        return .None
+    }
+    if a > 0i64 {
+        if b > 0i64 {
+            if a > std.i64.MAX / b {
+                return .None
+            }
+        } else if b < std.i64.MIN / a {
+            return .None
+        }
+    } else if b > 0i64 {
+        if a < std.i64.MIN / b {
+            return .None
+        }
+    } else if a < std.i64.MAX / b {
+        return .None
+    }
+    .Some(a * b)
+}
+
+/// Parses a `defined(IDENT)` or `defined IDENT` predicate using GLSL preprocessor rules.
+priv fn pg_expr_defined(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    expr_skip_ws(raw, mut cur)
+    let has_paren: bool = false
+    let open_pos: u64 = cur.pos
+    if cur.pos < raw.len() && raw[cur.pos] == '(' {
+        has_paren = true
+        cur.pos += 1u64
+        expr_skip_ws(raw, mut cur)
+    }
+    let ns: u64 = cur.pos
+    let ne: u64 = scan_ident_end(raw, ns, raw.len())
+    if ne <= ns {
+        return .Err((ns, .InvalidDefined))
+    }
+    cur.pos = ne
+    if has_paren {
+        expr_skip_ws(raw, mut cur)
+        if cur.pos >= raw.len() || raw[cur.pos] != ')' {
+            return .Err((open_pos, .UnclosedParen))
+        }
+        cur.pos += 1u64
+    }
+    if !evaluate {
+        return .Ok(0i64)
+    }
+    let ident: str = raw_to_str(raw[ns..ne])
+    if pg_macro_is_defined(macros, ident) {
+        .Ok(1i64)
+    } else {
+        .Ok(0i64)
+    }
+}
+
+/// Parses a GLSL preprocessor primary integer expression: parenthesized expression, `defined`,
+/// decimal/octal/hex integer literal (optional `u`/`U` suffix), `true`/`false`, or identifier.
+priv fn pg_expr_primary(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    expr_skip_ws(raw, mut cur)
+    let n: u64 = raw.len()
+    if cur.pos >= n {
+        return .Err((cur.pos, .UnexpectedToken))
+    }
+    let c: u8 = raw[cur.pos]
+    if c == '(' {
+        if cur.depth >= MAX_EXPR_DEPTH {
+            return .Err((cur.pos, .DepthExceeded))
+        }
+        let open_pos: u64 = cur.pos
+        cur.pos += 1u64
+        cur.depth += 1u32
+        let val: i64 = match pg_expr_log_or(raw, macros, mut cur, evaluate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        cur.depth -= 1u32
+        expr_skip_ws(raw, mut cur)
+        if pg_is_unsupported_op_at(raw, cur.pos) {
+            return .Err((cur.pos, .UnsupportedOperator))
+        }
+        if cur.pos >= n || raw[cur.pos] != ')' {
+            return .Err((open_pos, .UnclosedParen))
+        }
+        cur.pos += 1u64
+        return .Ok(val)
+    }
+    if c == '.' {
+        if cur.pos + 1u64 < n && uni_is_digit(raw[cur.pos + 1u64]) {
+            return .Err((cur.pos, .FloatNotAllowed))
+        }
+        return .Err((cur.pos, .UnexpectedChar))
+    }
+    if uni_is_digit(c) {
+        let start: u64 = cur.pos
+        let max_pos: u64 = 9_223_372_036_854_775_807u64
+        let is_hex: bool = c == '0' && start + 1u64 < n && (raw[start + 1u64] == 'x' || raw[start + 1u64] == 'X')
+        let val_u: u64 = 0u64
+        if is_hex {
+            let p: u64 = start + 2u64
+            let digits_start: u64 = p
+            while p < n {
+                let d: u8 = uni_hex_val(raw[p])
+                if d == 255u8 {
+                    break
+                }
+                let du: u64 = d.to_u64()
+                if val_u > (max_pos - du) / 16u64 {
+                    return .Err((start, .IntOverflow))
+                }
+                val_u = val_u * 16u64 + du
+                p += 1u64
+            }
+            if p == digits_start {
+                return .Err((start, .UnexpectedToken))
+            }
+            cur.pos = p
+        } else {
+            let d_end: u64 = start
+            while d_end < n && uni_is_digit(raw[d_end]) {
+                d_end += 1u64
+            }
+            if d_end < n {
+                let nc: u8 = raw[d_end]
+                if nc == '.' || nc == 'e' || nc == 'E' || nc == 'f' || nc == 'F' {
+                    return .Err((start, .FloatNotAllowed))
+                }
+            }
+            if c == '0' && d_end > start + 1u64 {
+                let p: u64 = start + 1u64
+                while p < d_end {
+                    let b: u8 = raw[p]
+                    if b < '0' || b > '7' {
+                        return .Err((p, .UnexpectedToken))
+                    }
+                    let du: u64 = (b - '0').to_u64()
+                    if val_u > (max_pos - du) / 8u64 {
+                        return .Err((start, .IntOverflow))
+                    }
+                    val_u = val_u * 8u64 + du
+                    p += 1u64
+                }
+            } else {
+                match parse_u64_strict(raw[start..d_end]) {
+                    .Some(mag) => {
+                        if mag > max_pos {
+                            return .Err((start, .IntOverflow))
+                        }
+                        val_u = mag
+                    },
+                    .None => return .Err((start, .IntOverflow)),
+                }
+            }
+            cur.pos = d_end
+        }
+        if cur.pos < n && (raw[cur.pos] == 'u' || raw[cur.pos] == 'U') {
+            cur.pos += 1u64
+        }
+        if cur.pos < n {
+            let tc: u8 = raw[cur.pos]
+            if tc == '.' || tc == 'f' || tc == 'F' {
+                return .Err((start, .FloatNotAllowed))
+            }
+            if is_ident_cont(tc) {
+                return .Err((cur.pos, .UnexpectedToken))
+            }
+        }
+        return .Ok(val_u.to_i64())
+    }
+    if is_ident_start(c) {
+        let start: u64 = cur.pos
+        let end: u64 = scan_ident_end(raw, start, n)
+        cur.pos = end
+        let id_bytes: [u8] = raw[start..end]
+        if std.bytes.eq(id_bytes, "defined") {
+            return pg_expr_defined(raw, macros, mut cur, evaluate)
+        }
+        if std.bytes.eq(id_bytes, "true") {
+            return .Ok(1i64)
+        }
+        if std.bytes.eq(id_bytes, "false") {
+            return .Ok(0i64)
+        }
+        // Remaining identifiers after macro expansion evaluate to 0 in GLSL `#if` expressions.
+        return .Ok(0i64)
+    }
+    if c == '?' || c == ':' || c == ',' {
+        return .Err((cur.pos, .UnsupportedOperator))
+    }
+    .Err((cur.pos, .UnexpectedChar))
+}
+
+/// Parses unary `+`, `-`, `~`, and `!`.
+priv fn pg_expr_unary(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    expr_skip_ws(raw, mut cur)
+    if cur.pos >= raw.len() {
+        return .Err((cur.pos, .UnexpectedToken))
+    }
+    let c: u8 = raw[cur.pos]
+    if c == '+' || c == '-' || c == '~' || c == '!' {
+        if cur.depth >= MAX_EXPR_DEPTH {
+            return .Err((cur.pos, .DepthExceeded))
+        }
+        let op_pos: u64 = cur.pos
+        cur.pos += 1u64
+        cur.depth += 1u32
+        let inner: i64 = match pg_expr_unary(raw, macros, mut cur, evaluate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        cur.depth -= 1u32
+        if !evaluate {
+            return .Ok(0i64)
+        }
+        if c == '!' {
+            return .Ok(if inner == 0i64 { 1i64 } else { 0i64 })
+        }
+        if c == '~' {
+            return .Ok(inner ^ -1i64)
+        }
+        if c == '-' {
+            if inner == std.i64.MIN {
+                return .Err((op_pos, .IntOverflow))
+            }
+            return .Ok(0i64 - inner)
+        }
+        return .Ok(inner)
+    }
+    pg_expr_primary(raw, macros, mut cur, evaluate)
+}
+
+/// Parses multiplicative operators (`*`, `/`, `%`).
+priv fn pg_expr_mul(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    let lhs: i64 = match pg_expr_unary(raw, macros, mut cur, evaluate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        expr_skip_ws(raw, mut cur)
+        if cur.pos >= raw.len() {
+            break
+        }
+        let c: u8 = raw[cur.pos]
+        if c != '*' && c != '/' && c != '%' {
+            break
+        }
+        let op_pos: u64 = cur.pos
+        cur.pos += 1u64
+        let rhs: i64 = match pg_expr_unary(raw, macros, mut cur, evaluate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if evaluate {
+            if c == '*' {
+                lhs = match pg_checked_mul_i64(lhs, rhs) {
+                    .Some(v) => v,
+                    .None => return .Err((op_pos, .IntOverflow)),
+                }
+            } else {
+                if rhs == 0i64 {
+                    return .Err((op_pos, .DivByZero))
+                }
+                if lhs == std.i64.MIN && rhs == -1i64 {
+                    return .Err((op_pos, .IntOverflow))
+                }
+                lhs = if c == '/' { lhs / rhs } else { lhs % rhs }
+            }
+        }
+    }
+    .Ok(lhs)
+}
+
+/// Parses additive operators (`+`, `-`).
+priv fn pg_expr_add(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    let lhs: i64 = match pg_expr_mul(raw, macros, mut cur, evaluate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        expr_skip_ws(raw, mut cur)
+        if cur.pos >= raw.len() {
+            break
+        }
+        let c: u8 = raw[cur.pos]
+        if c != '+' && c != '-' {
+            break
+        }
+        let op_pos: u64 = cur.pos
+        cur.pos += 1u64
+        let rhs: i64 = match pg_expr_mul(raw, macros, mut cur, evaluate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if evaluate {
+            lhs = if c == '+' {
+                match pg_checked_add_i64(lhs, rhs) {
+                    .Some(v) => v,
+                    .None => return .Err((op_pos, .IntOverflow)),
+                }
+            } else {
+                match pg_checked_sub_i64(lhs, rhs) {
+                    .Some(v) => v,
+                    .None => return .Err((op_pos, .IntOverflow)),
+                }
+            }
+        }
+    }
+    .Ok(lhs)
+}
+
+/// Parses bit-shift operators (`<<`, `>>`).
+priv fn pg_expr_shift(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    let lhs: i64 = match pg_expr_add(raw, macros, mut cur, evaluate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        expr_skip_ws(raw, mut cur)
+        let is_left: bool = starts_at(raw, cur.pos, "<<")
+        let is_right: bool = starts_at(raw, cur.pos, ">>")
+        if !is_left && !is_right {
+            break
+        }
+        let op_pos: u64 = cur.pos
+        cur.pos += 2u64
+        let rhs: i64 = match pg_expr_add(raw, macros, mut cur, evaluate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if evaluate {
+            if rhs < 0i64 || rhs >= 64i64 {
+                return .Err((op_pos, .InvalidShift))
+            }
+            lhs = if is_left { lhs << rhs } else { lhs >> rhs }
+        }
+    }
+    .Ok(lhs)
+}
+
+/// Parses relational comparisons (`<`, `<=`, `>`, `>=`).
+priv fn pg_expr_rel(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    let lhs: i64 = match pg_expr_shift(raw, macros, mut cur, evaluate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        expr_skip_ws(raw, mut cur)
+        if cur.pos >= raw.len() {
+            break
+        }
+        let op: u8 = 0u8
+        if starts_at(raw, cur.pos, "<=") {
+            op = 1u8
+            cur.pos += 2u64
+        } else if starts_at(raw, cur.pos, ">=") {
+            op = 2u8
+            cur.pos += 2u64
+        } else if raw[cur.pos] == '<' && !starts_at(raw, cur.pos, "<<") {
+            op = 3u8
+            cur.pos += 1u64
+        } else if raw[cur.pos] == '>' && !starts_at(raw, cur.pos, ">>") {
+            op = 4u8
+            cur.pos += 1u64
+        } else {
+            break
+        }
+        let rhs: i64 = match pg_expr_shift(raw, macros, mut cur, evaluate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if evaluate {
+            let res: bool = if op == 1u8 {
+                lhs <= rhs
+            } else if op == 2u8 {
+                lhs >= rhs
+            } else if op == 3u8 {
+                lhs < rhs
+            } else {
+                lhs > rhs
+            }
+            lhs = if res { 1i64 } else { 0i64 }
+        }
+    }
+    .Ok(lhs)
+}
+
+/// Parses equality comparisons (`==`, `!=`).
+priv fn pg_expr_eq(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    let lhs: i64 = match pg_expr_rel(raw, macros, mut cur, evaluate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        expr_skip_ws(raw, mut cur)
+        let is_eq: bool = starts_at(raw, cur.pos, "==")
+        let is_ne: bool = starts_at(raw, cur.pos, "!=")
+        if !is_eq && !is_ne {
+            break
+        }
+        cur.pos += 2u64
+        let rhs: i64 = match pg_expr_rel(raw, macros, mut cur, evaluate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if evaluate {
+            let res: bool = if is_eq { lhs == rhs } else { lhs != rhs }
+            lhs = if res { 1i64 } else { 0i64 }
+        }
+    }
+    .Ok(lhs)
+}
+
+/// Parses bitwise AND (`&`, excluding `&&`).
+priv fn pg_expr_bit_and(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    let lhs: i64 = match pg_expr_eq(raw, macros, mut cur, evaluate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        expr_skip_ws(raw, mut cur)
+        if cur.pos >= raw.len() || raw[cur.pos] != '&' || starts_at(raw, cur.pos, "&&") {
+            break
+        }
+        cur.pos += 1u64
+        let rhs: i64 = match pg_expr_eq(raw, macros, mut cur, evaluate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if evaluate {
+            lhs = lhs & rhs
+        }
+    }
+    .Ok(lhs)
+}
+
+/// Parses bitwise XOR (`^`, excluding unsupported `^^`).
+priv fn pg_expr_bit_xor(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    let lhs: i64 = match pg_expr_bit_and(raw, macros, mut cur, evaluate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        expr_skip_ws(raw, mut cur)
+        if cur.pos >= raw.len() || raw[cur.pos] != '^' || starts_at(raw, cur.pos, "^^") {
+            break
+        }
+        cur.pos += 1u64
+        let rhs: i64 = match pg_expr_bit_and(raw, macros, mut cur, evaluate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if evaluate {
+            lhs = lhs ^ rhs
+        }
+    }
+    .Ok(lhs)
+}
+
+/// Parses bitwise OR (`|`, excluding `||`).
+priv fn pg_expr_bit_or(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    let lhs: i64 = match pg_expr_bit_xor(raw, macros, mut cur, evaluate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        expr_skip_ws(raw, mut cur)
+        if cur.pos >= raw.len() || raw[cur.pos] != '|' || starts_at(raw, cur.pos, "||") {
+            break
+        }
+        cur.pos += 1u64
+        let rhs: i64 = match pg_expr_bit_xor(raw, macros, mut cur, evaluate) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if evaluate {
+            lhs = lhs | rhs
+        }
+    }
+    .Ok(lhs)
+}
+
+/// Parses short-circuiting logical AND (`&&`).
+priv fn pg_expr_log_and(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    let lhs: i64 = match pg_expr_bit_or(raw, macros, mut cur, evaluate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        expr_skip_ws(raw, mut cur)
+        if !starts_at(raw, cur.pos, "&&") {
+            break
+        }
+        cur.pos += 2u64
+        let rhs_eval: bool = evaluate && lhs != 0i64
+        let rhs: i64 = match pg_expr_bit_or(raw, macros, mut cur, rhs_eval) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if evaluate {
+            lhs = if lhs != 0i64 && rhs != 0i64 { 1i64 } else { 0i64 }
+        }
+    }
+    .Ok(lhs)
+}
+
+/// Parses short-circuiting logical OR (`||`).
+priv fn pg_expr_log_or(
+    raw: [u8],
+    macros: Map<str, str>,
+    mut cur: ExprCursor,
+    evaluate: bool,
+) -> Result<i64, (u64, GlslCondErrKind)> {
+    let lhs: i64 = match pg_expr_log_and(raw, macros, mut cur, evaluate) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        expr_skip_ws(raw, mut cur)
+        if !starts_at(raw, cur.pos, "||") {
+            break
+        }
+        cur.pos += 2u64
+        let rhs_eval: bool = evaluate && lhs == 0i64
+        let rhs: i64 = match pg_expr_log_and(raw, macros, mut cur, rhs_eval) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if evaluate {
+            lhs = if lhs != 0i64 || rhs != 0i64 { 1i64 } else { 0i64 }
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn pg_is_unsupported_op_at(raw: [u8], pos: u64) -> bool {
+    if pos >= raw.len() {
         return false
     }
-    let expanded: str = pg_expand_pp_expr(trimmed, macros)
-    match eval_prop_expr(expanded, macros) {
-        .Ok(b) => b,
-        .Err(_) => false,
-    }
+    let tc: u8 = raw[pos]
+    tc == '?' || tc == ':' || tc == ',' || tc == '=' || starts_at(raw, pos, "^^")
 }
 
-/// Filters `src` to only lines belonging to active GLSL preprocessor branches seeded with
-/// `env`, tracking `#define` and `#undef` sequentially while respecting C-style block
-/// comments and trailing-backslash directive continuations. Block comments inside active
-/// branches (such as `DRAWBUFFERS`, `RENDERTARGETS`, and `colortex*Format`) are preserved
-/// untouched.
-pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
+/// Evaluates a GLSL `#if` or `#elif` integer constant expression against `macros` following
+/// GLSL specification section 3.3 operator precedence and returning a structured error on
+/// invalid or unsupported syntax.
+priv fn pg_eval_pp_cond_checked(expr: str, macros: Map<str, str>) -> Result<bool, (u64, GlslCondErrKind)> {
+    let trimmed: str = expr.trim().clone()
+    if trimmed.is_empty() {
+        return .Err((0u64, .Empty))
+    }
+    let expanded: str = match pg_expand_pp_expr(trimmed, macros) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(e),
+    }
+    let raw: [u8] = expanded
+    let cur: ExprCursor = ExprCursor { pos: 0u64, depth: 0u32 }
+    expr_skip_ws(raw, mut cur)
+    if cur.pos >= raw.len() {
+        return .Err((0u64, .Empty))
+    }
+    let val: i64 = match pg_expr_log_or(raw, macros, mut cur, true) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    expr_skip_ws(raw, mut cur)
+    if cur.pos < raw.len() {
+        if pg_is_unsupported_op_at(raw, cur.pos) {
+            return .Err((cur.pos, .UnsupportedOperator))
+        }
+        return .Err((cur.pos, .TrailingTokens))
+    }
+    .Ok(val != 0i64)
+}
+
+priv fn pg_filter_active_glsl_inner(
+    src: str,
+    env: Map<str, str>,
+    fail_on_err: bool,
+) -> Result<str, GlslCondErr> {
     let raw: [u8] = src
     let n: u64 = raw.len()
     if n == 0u64 {
-        return ""
+        return .Ok("")
     }
     let local_macros: Map<str, str> = Map.new<str, str>()
     let has_local: bool = false
@@ -912,6 +1734,7 @@ pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
     let overflow_depth: u32 = 0u32
     let joined: std.bytes.Bytes = std.bytes.Bytes.new()
     let pos: u64 = 0u64
+    let line_no: u32 = 1u32
     let in_block: bool = false
 
     while pos < n {
@@ -926,23 +1749,21 @@ pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
             stack[stack.len() - 1u64].cur_active
         }
 
-        if in_block {
-            if active && line.len() > 0u64 {
-                out.push_bytes(line)
+        let (ls, after_lead_in_block): (u64, bool) = pg_skip_ws_and_block_comments(
+            line,
+            0u64,
+            line.len(),
+            in_block,
+        )
+        if !after_lead_in_block && ls < line.len() && line[ls] == '#' {
+            // Preserve leading active comments (including the closing delimiter of an active
+            // multiline block comment or an inline RENDERTARGETS comment) before the directive.
+            if active && ls > 0u64 {
+                out.push_bytes(line[0u64..ls])
             }
-            out.push_byte(10u8)
-            in_block = advance_block_comment_state(line, true)
-            if nl >= n {
-                break
-            }
-            pos = nl + 1u64
-            continue
-        }
-
-        let ls: u64 = skip_hspace(line, 0u64, line.len())
-        if ls < line.len() && line[ls] == '#' {
             let dir_slice: [u8] = line[ls..line.len()]
             let cur_nl: u64 = nl
+            let cont_lines: u32 = 0u32
             let has_cont: bool = dir_slice.len() > 0u64 && dir_slice[dir_slice.len() - 1u64] == 92u8
             if has_cont {
                 joined.clear()
@@ -954,6 +1775,9 @@ pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
                         }
                         if cur_nl >= n {
                             break
+                        }
+                        if cont_lines < std.u32.MAX {
+                            cont_lines += 1u32
                         }
                         let np: u64 = cur_nl + 1u64
                         cur_nl = std.bytes.find_byte(raw, np, n, 10u8)
@@ -969,134 +1793,156 @@ pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
             }
             let dbytes: [u8] = if has_cont { joined.view_of() } else { dir_slice }
             let dn: u64 = dbytes.len()
-            let kw_s: u64 = skip_hspace(dbytes, 1u64, dn)
-            let kw_e: u64 = scan_ident_end(dbytes, kw_s, dn)
-            let kw: [u8] = dbytes[kw_s..kw_e]
-            let rest: [u8] = dbytes[kw_e..dn]
-            let (clean_rest, opened_block): (str, bool) = pg_strip_directive_comments(rest)
-            in_block = opened_block
+            let (kw_s, kw_in_block): (u64, bool) = pg_skip_ws_and_block_comments(dbytes, 1u64, dn, false)
+            if kw_in_block {
+                in_block = true
+            } else {
+                let kw_e: u64 = scan_ident_end(dbytes, kw_s, dn)
+                let kw: [u8] = dbytes[kw_s..kw_e]
+                let rest: [u8] = dbytes[kw_e..dn]
+                let (clean_rest, opened_block): (str, bool) = pg_strip_directive_comments(rest)
+                in_block = opened_block
 
-            if std.bytes.eq(kw, "if") {
-                if overflow_depth > 0u32 || stack.len() >= PG_MAX_COND_DEPTH {
-                    if overflow_depth < std.u32.MAX {
-                        overflow_depth += 1u32
-                    }
-                } else {
-                    let take: bool = if active {
-                        if has_local {
-                            pg_eval_pp_cond(clean_rest, local_macros)
-                        } else {
-                            pg_eval_pp_cond(clean_rest, env)
+                if std.bytes.eq(kw, "if") {
+                    if overflow_depth > 0u32 || stack.len() >= PG_MAX_COND_DEPTH {
+                        if overflow_depth < std.u32.MAX {
+                            overflow_depth += 1u32
                         }
                     } else {
-                        false
-                    }
-                    stack.push(CondFrame {
-                        parent_active: active,
-                        branch_taken: take,
-                        cur_active: active && take,
-                        saw_else: false,
-                    })
-                }
-            } else if std.bytes.eq(kw, "ifdef") || std.bytes.eq(kw, "ifndef") {
-                if overflow_depth > 0u32 || stack.len() >= PG_MAX_COND_DEPTH {
-                    if overflow_depth < std.u32.MAX {
-                        overflow_depth += 1u32
-                    }
-                } else {
-                    let invert: bool = std.bytes.eq(kw, "ifndef")
-                    let cb: [u8] = clean_rest
-                    let id_s: u64 = skip_hspace(cb, 0u64, cb.len())
-                    let id_e: u64 = scan_ident_end(cb, id_s, cb.len())
-                    let take: bool = false
-                    if active && id_e > id_s {
-                        let ident: str = raw_to_str(cb[id_s..id_e])
-                        let is_def: bool = if has_local {
-                            env_is_defined(local_macros, ident)
-                        } else {
-                            env_is_defined(env, ident)
-                        }
-                        take = if invert { !is_def } else { is_def }
-                    }
-                    stack.push(CondFrame {
-                        parent_active: active,
-                        branch_taken: take,
-                        cur_active: active && take,
-                        saw_else: false,
-                    })
-                }
-            } else if std.bytes.eq(kw, "elif") {
-                if overflow_depth == 0u32 && stack.len() > 0u64 {
-                    let ti: u64 = stack.len() - 1u64
-                    let top: CondFrame = stack[ti]
-                    if !top.saw_else {
-                        let take: bool = if top.parent_active && !top.branch_taken {
-                            if has_local {
-                                pg_eval_pp_cond(clean_rest, local_macros)
+                        let take: bool = if active {
+                            let eval_res: Result<bool, (u64, GlslCondErrKind)> = if has_local {
+                                pg_eval_pp_cond_checked(clean_rest, local_macros)
                             } else {
-                                pg_eval_pp_cond(clean_rest, env)
+                                pg_eval_pp_cond_checked(clean_rest, env)
+                            }
+                            match eval_res {
+                                .Ok(b) => b,
+                                .Err(ep) => if fail_on_err {
+                                    return .Err(GlslCondErr { line: line_no, pos: ep.0, kind: ep.1 })
+                                } else {
+                                    false
+                                },
                             }
                         } else {
                             false
                         }
-                        stack[ti] = CondFrame {
-                            parent_active: top.parent_active,
-                            branch_taken: top.branch_taken || take,
-                            cur_active: top.parent_active && !top.branch_taken && take,
+                        stack.push(CondFrame {
+                            parent_active: active,
+                            branch_taken: take,
+                            cur_active: active && take,
                             saw_else: false,
-                        }
+                        })
                     }
-                }
-            } else if std.bytes.eq(kw, "else") {
-                if overflow_depth == 0u32 && stack.len() > 0u64 {
-                    let ti: u64 = stack.len() - 1u64
-                    let top: CondFrame = stack[ti]
-                    if !top.saw_else {
-                        stack[ti] = CondFrame {
-                            parent_active: top.parent_active,
-                            branch_taken: true,
-                            cur_active: top.parent_active && !top.branch_taken,
-                            saw_else: true,
+                } else if std.bytes.eq(kw, "ifdef") || std.bytes.eq(kw, "ifndef") {
+                    if overflow_depth > 0u32 || stack.len() >= PG_MAX_COND_DEPTH {
+                        if overflow_depth < std.u32.MAX {
+                            overflow_depth += 1u32
                         }
-                    }
-                }
-            } else if std.bytes.eq(kw, "endif") {
-                if overflow_depth > 0u32 {
-                    overflow_depth -= 1u32
-                } else if stack.len() > 0u64 {
-                    stack.truncate(stack.len() - 1u64)
-                }
-            } else if active && std.bytes.eq(kw, "define") {
-                let ns: u64 = skip_hspace(rest, 0u64, rest.len())
-                let ne: u64 = scan_ident_end(rest, ns, rest.len())
-                if ne > ns {
-                    let mname: str = raw_to_str(rest[ns..ne])
-                    let is_fn_macro: bool = ne < rest.len() && rest[ne] == '('
-                    ensure_local_prop_env(env, mut local_macros, mut has_local)
-                    if is_fn_macro {
-                        // Record function-like macros as defined for `defined(X)` without substituting body.
-                        local_macros.insert(move mname, "")
                     } else {
-                        let (body, _): (str, bool) = pg_strip_directive_comments(rest[ne..rest.len()])
-                        // In GLSL `#define FOO false` is still defined (`0` numerically); avoid
-                        // colliding with `PROFILE_OPT_DISABLED` (`"false"`).
-                        let stored: str = if body == PROFILE_OPT_DISABLED {
-                            "0"
-                        } else if body == "true" {
-                            "1"
-                        } else {
-                            move body
+                        let invert: bool = std.bytes.eq(kw, "ifndef")
+                        let cb: [u8] = clean_rest
+                        let id_s: u64 = skip_hspace(cb, 0u64, cb.len())
+                        let id_e: u64 = scan_ident_end(cb, id_s, cb.len())
+                        let take: bool = false
+                        if active && id_e > id_s {
+                            let ident: str = raw_to_str(cb[id_s..id_e])
+                            let is_def: bool = if has_local {
+                                pg_macro_is_defined(local_macros, ident)
+                            } else {
+                                pg_macro_is_defined(env, ident)
+                            }
+                            take = if invert { !is_def } else { is_def }
                         }
-                        local_macros.insert(move mname, move stored)
+                        stack.push(CondFrame {
+                            parent_active: active,
+                            branch_taken: take,
+                            cur_active: active && take,
+                            saw_else: false,
+                        })
                     }
-                }
-            } else if active && std.bytes.eq(kw, "undef") {
-                let cb: [u8] = clean_rest
-                let ns: u64 = skip_hspace(cb, 0u64, cb.len())
-                let ne: u64 = scan_ident_end(cb, ns, cb.len())
-                if ne > ns {
-                    ensure_local_prop_env(env, mut local_macros, mut has_local)
-                    local_macros.insert(raw_to_str(cb[ns..ne]), PROFILE_OPT_DISABLED.clone())
+                } else if std.bytes.eq(kw, "elif") {
+                    if overflow_depth == 0u32 && stack.len() > 0u64 {
+                        let ti: u64 = stack.len() - 1u64
+                        let top: CondFrame = stack[ti]
+                        if !top.saw_else {
+                            let take: bool = if top.parent_active && !top.branch_taken {
+                                let eval_res: Result<bool, (u64, GlslCondErrKind)> = if has_local {
+                                    pg_eval_pp_cond_checked(clean_rest, local_macros)
+                                } else {
+                                    pg_eval_pp_cond_checked(clean_rest, env)
+                                }
+                                match eval_res {
+                                    .Ok(b) => b,
+                                    .Err(ep) => if fail_on_err {
+                                        return .Err(GlslCondErr { line: line_no, pos: ep.0, kind: ep.1 })
+                                    } else {
+                                        false
+                                    },
+                                }
+                            } else {
+                                false
+                            }
+                            stack[ti] = CondFrame {
+                                parent_active: top.parent_active,
+                                branch_taken: top.branch_taken || take,
+                                cur_active: top.parent_active && !top.branch_taken && take,
+                                saw_else: false,
+                            }
+                        }
+                    }
+                } else if std.bytes.eq(kw, "else") {
+                    if overflow_depth == 0u32 && stack.len() > 0u64 {
+                        let ti: u64 = stack.len() - 1u64
+                        let top: CondFrame = stack[ti]
+                        if !top.saw_else {
+                            stack[ti] = CondFrame {
+                                parent_active: top.parent_active,
+                                branch_taken: true,
+                                cur_active: top.parent_active && !top.branch_taken,
+                                saw_else: true,
+                            }
+                        }
+                    }
+                } else if std.bytes.eq(kw, "endif") {
+                    if overflow_depth > 0u32 {
+                        overflow_depth -= 1u32
+                    } else if stack.len() > 0u64 {
+                        stack.truncate(stack.len() - 1u64)
+                    }
+                } else if active && std.bytes.eq(kw, "define") {
+                    let (ns, ns_in_blk): (u64, bool) = pg_skip_ws_and_block_comments(rest, 0u64, rest.len(), false)
+                    if !ns_in_blk {
+                        let ne: u64 = scan_ident_end(rest, ns, rest.len())
+                        if ne > ns {
+                            let mname: str = raw_to_str(rest[ns..ne])
+                            let is_fn_macro: bool = ne < rest.len() && rest[ne] == '('
+                            ensure_local_prop_env(env, mut local_macros, mut has_local)
+                            if is_fn_macro {
+                                // Record function-like macros as defined for `defined(X)` without substituting body.
+                                local_macros.insert(move mname, "")
+                            } else {
+                                let (body, _): (str, bool) = pg_strip_directive_comments(rest[ne..rest.len()])
+                                // In GLSL `#define FOO false` is still defined (`0` numerically); avoid
+                                // colliding with `PROFILE_OPT_DISABLED` (`"false"`).
+                                let stored: str = if body == PROFILE_OPT_DISABLED {
+                                    "0"
+                                } else if body == "true" {
+                                    "1"
+                                } else {
+                                    move body
+                                }
+                                local_macros.insert(move mname, move stored)
+                            }
+                        }
+                    }
+                } else if active && std.bytes.eq(kw, "undef") {
+                    let cb: [u8] = clean_rest
+                    let ns: u64 = skip_hspace(cb, 0u64, cb.len())
+                    let ne: u64 = scan_ident_end(cb, ns, cb.len())
+                    if ne > ns {
+                        ensure_local_prop_env(env, mut local_macros, mut has_local)
+                        local_macros.insert(raw_to_str(cb[ns..ne]), PROFILE_OPT_DISABLED.clone())
+                    }
                 }
             }
 
@@ -1104,6 +1950,8 @@ pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
             if cur_nl >= n {
                 break
             }
+            let next_ln: u64 = line_no.to_u64() + 1u64 + cont_lines.to_u64()
+            line_no = if next_ln > std.u32.MAX.to_u64() { std.u32.MAX } else { next_ln.to_u32() }
             pos = cur_nl + 1u64
             continue
         }
@@ -1112,23 +1960,146 @@ pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
             out.push_bytes(line)
         }
         out.push_byte(10u8)
-        in_block = advance_block_comment_state(line, false)
+        in_block = if after_lead_in_block {
+            true
+        } else {
+            advance_block_comment_state(line[ls..line.len()], false)
+        }
         if nl >= n {
             break
+        }
+        if line_no < std.u32.MAX {
+            line_no += 1u32
         }
         pos = nl + 1u64
     }
 
-    bytes_buf_to_str(out)
+    .Ok(bytes_buf_to_str(out))
 }
 
-/// Scans `const` directives from active preprocessor branches of `src` using `macro_env`.
-priv fn pg_scan_active_const_directives(src: str, macro_env: Map<str, str>, mut consts: ConstDirectives) {
-    if src.is_empty() || !src.contains("const") {
-        return
+/// Filters `src` to only lines belonging to active GLSL preprocessor branches seeded with
+/// `env`, tracking `#define` and `#undef` sequentially while respecting C-style block
+/// comments (including comments immediately preceding `#`) and trailing-backslash directive
+/// continuations. Returns `Err(GlslCondErr)` when an active `#if` or `#elif` expression is
+/// invalid or uses unsupported syntax instead of silently taking `false`.
+pub fn filter_active_glsl_with_env_checked(
+    src: str,
+    env: Map<str, str>,
+) -> Result<str, GlslCondErr> {
+    pg_filter_active_glsl_inner(src, env, true)
+}
+
+/// Filters `src` to only lines belonging to active GLSL preprocessor branches seeded with
+/// `env`, tracking `#define` and `#undef` sequentially while respecting C-style block
+/// comments and trailing-backslash directive continuations. Block comments inside active
+/// branches (such as `DRAWBUFFERS`, `RENDERTARGETS`, and `colortex*Format`) are preserved
+/// untouched. Prefer `filter_active_glsl_with_env_checked` to receive errors on invalid or
+/// unsupported `#if` and `#elif` expressions.
+pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
+    match pg_filter_active_glsl_inner(src, env, false) {
+        .Ok(s) => move s,
+        .Err(_) => "",
     }
-    let active: str = filter_active_glsl_with_env(src, macro_env)
+}
+
+/// Resolves a 1-based physical line number inside `#include`-expanded `src` back to
+/// `(file_path, line)` using emitted `#line` markers and `file_table`.
+priv fn pg_resolve_line_loc(
+    src: str,
+    file_table: [str],
+    fallback: str,
+    target_line: u32,
+) -> (str, u32) {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let phys_line: u32 = 1u32
+    let cur_file: u32 = 0u32
+    let cur_line: u32 = 1u32
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        if phys_line == target_line {
+            let fi: u64 = cur_file.to_u64()
+            let path: str = if fi < file_table.len() && !file_table[fi].is_empty() {
+                file_table[fi].clone()
+            } else {
+                fallback.clone()
+            }
+            return (move path, cur_line)
+        }
+        let p: u64 = skip_hspace(raw, pos, line_end)
+        let matched_line: bool = false
+        if p < line_end && raw[p] == '#' {
+            let kw_s: u64 = skip_hspace(raw, p + 1u64, line_end)
+            if starts_at(raw, kw_s, "line") {
+                let after_kw: u64 = kw_s + 4u64
+                if after_kw < line_end && is_hspace(raw[after_kw]) {
+                    let n_s: u64 = skip_hspace(raw, after_kw, line_end)
+                    let n_e: u64 = n_s
+                    while n_e < line_end && uni_is_digit(raw[n_e]) {
+                        n_e += 1u64
+                    }
+                    if n_e > n_s {
+                        cur_line = match parse_u64_strict(raw[n_s..n_e]) {
+                            .Some(v) if v <= std.u32.MAX.to_u64() => v.to_u32(),
+                            _ => std.u32.MAX,
+                        }
+                        let f_s: u64 = skip_hspace(raw, n_e, line_end)
+                        let f_e: u64 = f_s
+                        while f_e < line_end && uni_is_digit(raw[f_e]) {
+                            f_e += 1u64
+                        }
+                        if f_e > f_s {
+                            cur_file = match parse_u64_strict(raw[f_s..f_e]) {
+                                .Some(v) if v <= std.u32.MAX.to_u64() => v.to_u32(),
+                                _ => std.u32.MAX,
+                            }
+                        }
+                        matched_line = true
+                    }
+                }
+            }
+        }
+        if !matched_line && cur_line < std.u32.MAX {
+            cur_line += 1u32
+        }
+        if nl >= n {
+            break
+        }
+        if phys_line < std.u32.MAX {
+            phys_line += 1u32
+        }
+        pos = nl + 1u64
+    }
+    (fallback.clone(), cur_line)
+}
+
+/// Scans `const` directives from active preprocessor branches of `src` using `macro_env`,
+/// returning `Err(GlslErr.BadConditional)` when an active `#if` or `#elif` expression fails.
+priv fn pg_scan_active_const_directives(
+    src: str,
+    file_table: [str],
+    fallback_path: str,
+    macro_env: Map<str, str>,
+    mut consts: ConstDirectives,
+) -> Result<(), GlslErr> {
+    if src.is_empty() || !src.contains("const") {
+        return .Ok(())
+    }
+    let active: str = match filter_active_glsl_with_env_checked(src, macro_env) {
+        .Ok(s) => move s,
+        .Err(err) => {
+            let loc: (str, u32) = pg_resolve_line_loc(src, file_table, fallback_path, err.line)
+            return .Err(.BadConditional {
+                file: move loc.0,
+                line: loc.1,
+                reason: glsl_cond_err_message(err.kind),
+            })
+        },
+    }
     scan_const_directives(active, mut consts)
+    .Ok(())
 }
 
 /// Builds a `CompiledPassGraph` from `files`, parsed properties/blocks/options, and merged overrides.
@@ -1189,6 +2160,7 @@ pub fn build_pass_graph_with_env(
 
                 let g_path: Option<str> = .None
                 let g_src: Option<str> = .None
+                let g_files: Vec<str> = Vec.new<str>()
                 if g_opt is .Some(gf) {
                     if gf.from_dim {
                         is_dim = true
@@ -1198,15 +2170,41 @@ pub fn build_pass_graph_with_env(
                         .Err(err) => return .Err(move err),
                     }
                     g_path = .Some(move gf.path)
+                    g_files = move g_pre.file_table
                     g_src = .Some(apply_option_overrides(g_pre.source, overrides))
                 }
 
                 // Extract `const` directives from active preprocessor branches of overridden sources
                 // (so profile/user overrides and `#if`/`#elif`/`#else` guards take effect).
-                pg_scan_active_const_directives(v_src, macro_env, mut consts)
-                pg_scan_active_const_directives(f_src, macro_env, mut consts)
+                if pg_scan_active_const_directives(
+                    v_src,
+                    v_pre.file_table.view_of(),
+                    vf.path,
+                    macro_env,
+                    mut consts,
+                ) is .Err(err) {
+                    return .Err(move err)
+                }
+                if pg_scan_active_const_directives(
+                    f_src,
+                    f_pre.file_table.view_of(),
+                    ff.path,
+                    macro_env,
+                    mut consts,
+                ) is .Err(err) {
+                    return .Err(move err)
+                }
                 if g_src is .Some(gs) {
-                    pg_scan_active_const_directives(gs, macro_env, mut consts)
+                    let gp: str = if g_path is .Some(p) { p.clone() } else { stage.clone() }
+                    if pg_scan_active_const_directives(
+                        gs,
+                        g_files.view_of(),
+                        gp,
+                        macro_env,
+                        mut consts,
+                    ) is .Err(err) {
+                        return .Err(move err)
+                    }
                 }
 
                 // Resolve draw buffers for this pass.
