@@ -383,12 +383,18 @@ pub struct BenchAbPlanOptions {
     pub marrow_dll: Option<str>
     /// Optional explicit `pack.clot` path.
     pub clot_path: Option<str>
+    /// Optional bare `.clot` path override used only for Arm B (`--clot-arm-b`).
+    pub clot_arm_b: Option<str>
     /// Optional explicit `marrow-agent-core.jar` path.
     pub agent_jar: Option<str>
     /// Optional explicit `bench-probe.jar` path.
     pub probe_jar: Option<str>
     /// Allow cloud rendering in `options.txt` instead of locking `renderClouds` off (`--allow-clouds`).
     pub allow_clouds: bool
+    /// Pass `-Dbench.probe.hideHud=true` to `bench-probe.jar` (`--hide-hud`).
+    pub hide_hud: bool
+    /// Pass `-Dbench.probe.hideHand=true` to `bench-probe.jar` (`--hide-hand`).
+    pub hide_hand: bool
 }
 
 /// Complete, inspected launch plan for one trial.
@@ -620,6 +626,8 @@ pub struct BenchAbFrameStats {
     pub p5_low_fps: f64
     /// 95% high FPS (`1e9 / p5_ns`).
     pub p95_low_fps: f64
+    /// Minimum frame time in milliseconds.
+    pub min_ms: f64
     /// 1st percentile frame time in milliseconds.
     pub p1_ms: f64
     /// 5th percentile frame time in milliseconds.
@@ -644,6 +652,8 @@ pub struct BenchAbMedianMetrics {
     pub p5_low_fps: Option<f64>
     /// Median `p95_low_fps`.
     pub p95_low_fps: Option<f64>
+    /// Median `min_ms`.
+    pub min_ms: Option<f64>
     /// Median `p1_ms`.
     pub p1_ms: Option<f64>
     /// Median `p5_ms`.
@@ -694,6 +704,8 @@ pub struct BenchAbTrialRecord {
     pub p5_low_fps: Option<f64>
     /// 95% high FPS.
     pub p95_low_fps: Option<f64>
+    /// Minimum frame time in ms.
+    pub min_ms: Option<f64>
     /// 1st percentile frame time in ms.
     pub p1_ms: Option<f64>
     /// 5th percentile frame time in ms.
@@ -948,6 +960,8 @@ pub struct BenchAbOptions {
     pub marrow_dll: Option<str>
     /// Optional fused `.clot` pack (`--clot`).
     pub clot_path: Option<str>
+    /// Optional bare `.clot` pack override for Arm B (`--clot-arm-b`).
+    pub clot_arm_b: Option<str>
     /// Optional `marrow-agent-core.jar` (`--agent-jar`).
     pub agent_jar: Option<str>
     /// Optional `bench-probe.jar` (`--probe-jar`).
@@ -970,6 +984,10 @@ pub struct BenchAbOptions {
     pub allow_busy: bool
     /// Allow cloud rendering in `options.txt` instead of locking `renderClouds` off (`--allow-clouds`).
     pub allow_clouds: bool
+    /// Hide the HUD in `bench-probe.jar` via `-Dbench.probe.hideHud=true` (`--hide-hud`).
+    pub hide_hud: bool
+    /// Hide the first-person hand in `bench-probe.jar` via `-Dbench.probe.hideHand=true` (`--hide-hand`).
+    pub hide_hand: bool
     /// Delete archived verify PNGs after receipt generation (`--clean-verify`).
     pub clean_verify: bool
     /// Show additional arms (B, E, F, G, H) in `--summarize` (`--all`).
@@ -2339,6 +2357,7 @@ pub fn bench_ab_empty_median() -> BenchAbMedianMetrics {
         p1_low_fps: .None
         p5_low_fps: .None
         p95_low_fps: .None
+        min_ms: .None
         p1_ms: .None
         p5_ms: .None
         p50_ms: .None
@@ -2431,6 +2450,7 @@ pub fn bench_ab_compute_frame_stats(frame_deltas_ns: [f64]) -> Result<BenchAbFra
         p1_low_fps: 1000000000.0f64 / p99_ns
         p5_low_fps: 1000000000.0f64 / p95_ns
         p95_low_fps: 1000000000.0f64 / p5_ns
+        min_ms: sorted[0u64] / 1000000.0f64
         p1_ms: p1_ns / 1000000.0f64
         p5_ms: p5_ns / 1000000.0f64
         p50_ms: p50_ns / 1000000.0f64
@@ -2455,7 +2475,9 @@ priv fn bab_trial_metric_opt(t: BenchAbTrialRecord, idx: u8) -> Option<f64> {
     else if idx == 12u8 { t.cold_startup_ms }
     else if idx == 13u8 { t.world_join_ms }
     else if idx == 14u8 { t.draw_calls_per_frame }
-    else { t.verify_mae_vs_arm_a }
+    else if idx == 15u8 { t.verify_mae_vs_arm_a }
+    else if idx == 16u8 { t.min_ms }
+    else { .None }
 }
 
 priv fn bab_med_field(trials: Vec<BenchAbTrialRecord>, idx: u8) -> Option<f64> {
@@ -2508,6 +2530,7 @@ pub fn bench_ab_aggregate_trials(trials: Vec<BenchAbTrialRecord>, requires_nativ
         p1_low_fps: bab_med_field(trials, 2u8)
         p5_low_fps: bab_med_field(trials, 3u8)
         p95_low_fps: bab_med_field(trials, 4u8)
+        min_ms: bab_med_field(trials, 16u8)
         p1_ms: bab_med_field(trials, 5u8)
         p5_ms: bab_med_field(trials, 6u8)
         p50_ms: bab_med_field(trials, 7u8)
@@ -4082,7 +4105,12 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
     let dll_base: str = if is_same_machine && fs_exists(pjoin(local_repo, dll_rel)) { local_repo.clone() } else { repo_root.clone() }
     let marrow_dll: str = match opts.marrow_dll { .Some(p) => p.clone(), .None => bab_pjoin_plat(plat, dll_base, dll_rel) }
     let clot_base: str = if is_same_machine && fs_exists(pjoin(local_repo, "dist/pack.clot")) { local_repo.clone() } else { repo_root.clone() }
-    let clot_path: str = match opts.clot_path { .Some(p) => p.clone(), .None => bab_pjoin_plat(plat, clot_base, "dist/pack.clot") }
+    let use_arm_b_clot: bool = arm.id == BenchAbArm.B && opts.clot_arm_b is .Some(_)
+    let clot_path: str = if use_arm_b_clot {
+        match opts.clot_arm_b { .Some(p) => p.clone(), .None => bab_pjoin_plat(plat, clot_base, "dist/pack.clot") }
+    } else {
+        match opts.clot_path { .Some(p) => p.clone(), .None => bab_pjoin_plat(plat, clot_base, "dist/pack.clot") }
+    }
 
     let warnings: Vec<str> = Vec.new<str>()
     if logical_width * display_scale != opts.width || logical_height * display_scale != opts.height {
@@ -4152,6 +4180,7 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
     let jvm_args: Vec<str> = [
         "-Xms${opts.heap_mb}M",
         "-Xmx${opts.heap_mb}M",
+        "-Xss8m",
         gc_flag,
         "-Djava.library.path=${natives_dir}",
         "-Dorg.lwjgl.librarypath=${natives_dir}",
@@ -4205,8 +4234,12 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         jvm_args.push("-Dbench.probe.rd=${opts.render_distance}")
         jvm_args.push("-Dbench.probe.warmup=${opts.warmup_frames}")
         jvm_args.push("-Dbench.probe.frames=${opts.measured_frames}")
-        jvm_args.push("-Dbench.probe.hideHud=true")
-        jvm_args.push("-Dbench.probe.hideHand=true")
+        if opts.hide_hud {
+            jvm_args.push("-Dbench.probe.hideHud=true")
+        }
+        if opts.hide_hand {
+            jvm_args.push("-Dbench.probe.hideHand=true")
+        }
         jvm_args.push("-Dbench.probe.width=${opts.width}")
         jvm_args.push("-Dbench.probe.height=${opts.height}")
         jvm_args.push("-Dbench.probe.out=${trial_json_path}")
@@ -4295,7 +4328,13 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
             if !fs_exists(agent_jar) { warnings.push("marrow-agent-core.jar not found: ${agent_jar}") }
             if opts.agent_jar is .None && !fs_exists(bridge_jar) { warnings.push("marrow-bridge-core.jar not found: ${bridge_jar}") }
             if !fs_exists(marrow_dll) { warnings.push("${profile.native_lib_name} not found: ${marrow_dll}") }
-            if !fs_exists(clot_path) { warnings.push("pack.clot not found: ${clot_path}") }
+            if !fs_exists(clot_path) {
+                if use_arm_b_clot {
+                    warnings.push("Arm B .clot not found: ${clot_path}")
+                } else {
+                    warnings.push("pack.clot not found: ${clot_path}")
+                }
+            }
         } else {
             if !fs_exists(probe_jar) { warnings.push("bench-probe.jar not found: ${probe_jar}") }
         }
@@ -4536,17 +4575,35 @@ pub fn bench_ab_find_conflicting_processes(entries: [BenchAbProcEntry], self_pid
     found
 }
 
-priv fn bab_probe_conflicting_processes() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+priv fn bab_cmd_err_snippet(stderr: str, stdout: str) -> str {
+    let raw: str = if stderr.trim().len() > 0u64 { stderr.trim() } else { stdout.trim() }
+    if raw.len() == 0u64 {
+        return ""
+    }
+    let lines: Vec<str> = doc_split_lines(raw)
+    let first: str = if lines.len() > 0u64 { lines[0u64].trim() } else { raw }
+    if first.len() == 0u64 {
+        return ""
+    }
+    if first.len() > 160u64 {
+        ": ${first[0u64..160u64]}"
+    } else {
+        ": ${first}"
+    }
+}
+
+priv fn bab_parse_conflicting_proc_cmd(r: CmdResult, is_windows: bool, self_pid: u64) -> (Vec<str>, Option<str>) {
+    let tool: str = if is_windows { "tasklist" } else { "ps" }
+    if r.code != 0u8 {
+        let snip: str = bab_cmd_err_snippet(r.stderr, r.stdout)
+        return (Vec.new<str>(), .Some("Failed to inspect running processes via ${tool} (exit ${r.code})${snip}."))
+    }
     let entries: Vec<BenchAbProcEntry> = Vec.new<BenchAbProcEntry>()
-    if is_win() {
-        let r: CmdResult = run_cmd_capture("tasklist", ["/FO", "CSV", "/NH"], "")
-        if r.code != 0u8 {
-            return Vec.new<str>()
-        }
-        let lines: Vec<str> = doc_split_lines(r.stdout)
-        let i: u64 = 0u64
+    let lines: Vec<str> = doc_split_lines(r.stdout)
+    let i: u64 = 0u64
+    if is_windows {
         while i < lines.len() {
-            let line: str = lines[i].trim().clone()
+            let line: str = lines[i].trim()
             if line.starts_with("\"") {
                 match bab_find_substr(line, "\",\"", 1u64) {
                     .Some(sep) => {
@@ -4554,7 +4611,7 @@ priv fn bab_probe_conflicting_processes() -> Vec<str> needs { std.sys.Env, std.s
                         let pstart: u64 = sep + 3u64
                         match bab_find_substr(line, "\"", pstart) {
                             .Some(pend) => {
-                                match bab_parse_u64_digits(line[pstart..pend].clone()) {
+                                match bab_parse_u64_digits(line[pstart..pend]) {
                                     .Some(pid) => entries.push(BenchAbProcEntry { name: move name, pid: pid }),
                                     .None => (),
                                 }
@@ -4568,23 +4625,17 @@ priv fn bab_probe_conflicting_processes() -> Vec<str> needs { std.sys.Env, std.s
             i += 1u64
         }
     } else {
-        let r: CmdResult = run_cmd_capture("ps", ["-eo", "pid=,comm="], "")
-        if r.code != 0u8 {
-            return Vec.new<str>()
-        }
-        let lines: Vec<str> = doc_split_lines(r.stdout)
-        let i: u64 = 0u64
         while i < lines.len() {
-            let line: str = lines[i].trim().clone()
+            let line: str = lines[i].trim()
             if line.len() > 0u64 {
                 let sp: u64 = 0u64
                 while sp < line.len() && line.byte(sp) >= '0' && line.byte(sp) <= '9' {
                     sp += 1u64
                 }
                 if sp > 0u64 && sp < line.len() {
-                    match bab_parse_u64_digits(line[0u64..sp].clone()) {
+                    match bab_parse_u64_digits(line[0u64..sp]) {
                         .Some(pid) => {
-                            let rest: str = line[sp..line.len()].trim().clone()
+                            let rest: str = line[sp..line.len()].trim()
                             if rest.len() > 0u64 {
                                 entries.push(BenchAbProcEntry { name: bab_lower(pbase(rest)), pid: pid })
                             }
@@ -4596,7 +4647,21 @@ priv fn bab_probe_conflicting_processes() -> Vec<str> needs { std.sys.Env, std.s
             i += 1u64
         }
     }
-    bench_ab_find_conflicting_processes(entries.view_of(), std.sys.Process.pid().to_u64())
+    if entries.len() == 0u64 && r.stdout.trim().len() > 0u64 {
+        let snip: str = bab_cmd_err_snippet("", r.stdout)
+        return (Vec.new<str>(), .Some("Failed to parse running processes from ${tool} output${snip}."))
+    }
+    (bench_ab_find_conflicting_processes(entries.view_of(), self_pid), .None)
+}
+
+priv fn bab_probe_conflicting_processes() -> (Vec<str>, Option<str>) needs { std.sys.Env, std.sys.Process } {
+    let win: bool = is_win()
+    let r: CmdResult = if win {
+        run_cmd_capture("tasklist", ["/FO", "CSV", "/NH"], "")
+    } else {
+        run_cmd_capture("ps", ["-eo", "pid=,comm="], "")
+    }
+    bab_parse_conflicting_proc_cmd(r, win, std.sys.Process.pid().to_u64())
 }
 
 priv fn bab_sample_win_cpu_ram(sample_ms: u64) -> (f64, f64, f64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -4753,6 +4818,9 @@ priv fn bab_sample_macos_cpu_ram(sample_ms: u64) -> (f64, f64, f64) needs { std.
     }
     let total_mb: f64 = 0.0f64
     let sys_res: CmdResult = run_cmd_capture("sysctl", ["-n", "hw.memsize"], "")
+    if sys_res.code != 0u8 || sys_res.stdout.trim().len() == 0u64 {
+        sys_res = run_cmd_capture("/usr/sbin/sysctl", ["-n", "hw.memsize"], "")
+    }
     if sys_res.code == 0u8 {
         let tb: f64 = parse_f64_opt(sys_res.stdout.trim().clone()) ?? 0.0f64
         total_mb = tb / (1024.0f64 * 1024.0f64)
@@ -4826,19 +4894,29 @@ priv fn bab_probe_nvidia_gpu() -> (Option<f64>, Option<f64>, Option<f64>) needs 
     }
 }
 
-priv fn bab_probe_mac_thermal_pressure() -> Option<str> needs { std.sys.Process } {
-    if !is_macos() {
-        return .None
+priv fn bab_find_byte_in_line(s: str, target: u8, start: u64) -> Option<u64> {
+    let i: u64 = start
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '\n' || c == '\r' {
+            return .None
+        }
+        if c == target {
+            return .Some(i)
+        }
+        i += 1u64
     }
-    let r: CmdResult = run_cmd_capture("pmset", ["-g", "therm"], "")
-    if r.code != 0u8 {
-        return .None
-    }
-    let txt: str = r.stdout.clone()
+    .None
+}
+
+priv fn bab_parse_mac_thermal_pressure(txt: str) -> str {
     let low: str = bab_lower(txt)
+    if low.contains("no thermal warning level has been recorded") {
+        return "Nominal"
+    }
     match bab_find_substr(low, "thermal warning level", 0u64) {
         .Some(pos) => {
-            match bab_find_substr(txt, ":", pos) {
+            match bab_find_byte_in_line(txt, ':', pos) {
                 .Some(col) => {
                     let s: u64 = col + 1u64
                     while s < txt.len() && (txt.byte(s) == ' ' || txt.byte(s) == '\t') {
@@ -4849,7 +4927,7 @@ priv fn bab_probe_mac_thermal_pressure() -> Option<str> needs { std.sys.Process 
                         e += 1u64
                     }
                     if e > s {
-                        return .Some(txt[s..e].clone())
+                        return txt[s..e].clone()
                     }
                 },
                 .None => (),
@@ -4859,10 +4937,10 @@ priv fn bab_probe_mac_thermal_pressure() -> Option<str> needs { std.sys.Process 
     }
     match bab_find_substr(low, "cpu_speed_limit", 0u64) {
         .Some(pos) => {
-            match bab_find_substr(txt, "=", pos) {
+            match bab_find_byte_in_line(txt, '=', pos) {
                 .Some(eq) => {
                     let s: u64 = eq + 1u64
-                    while s < txt.len() && (txt.byte(s) < '0' || txt.byte(s) > '9') {
+                    while s < txt.len() && txt.byte(s) != '\n' && txt.byte(s) != '\r' && (txt.byte(s) < '0' || txt.byte(s) > '9') {
                         s += 1u64
                     }
                     let e: u64 = s
@@ -4870,9 +4948,9 @@ priv fn bab_probe_mac_thermal_pressure() -> Option<str> needs { std.sys.Process 
                         e += 1u64
                     }
                     if e > s {
-                        let digits: str = txt[s..e].clone()
+                        let digits: str = txt[s..e]
                         let n: u64 = bab_parse_u64_digits(digits) ?? 0u64
-                        return .Some(if n >= 100u64 { "Nominal" } else { "Throttled(${digits}%)" })
+                        return if n >= 100u64 { "Nominal" } else { "Throttled(${digits}%)" }
                     }
                 },
                 .None => (),
@@ -4880,11 +4958,18 @@ priv fn bab_probe_mac_thermal_pressure() -> Option<str> needs { std.sys.Process 
         },
         .None => (),
     }
-    if low.contains("no thermal warning level has been recorded") {
-        .Some("Nominal")
-    } else {
-        .Some("Unknown")
+    "Unknown"
+}
+
+priv fn bab_probe_mac_thermal_pressure() -> Option<str> needs { std.sys.Process } {
+    if !is_macos() {
+        return .None
     }
+    let r: CmdResult = run_cmd_capture("pmset", ["-g", "therm"], "")
+    if r.code != 0u8 {
+        return .None
+    }
+    .Some(bab_parse_mac_thermal_pressure(r.stdout))
 }
 
 /// Samples host CPU, RAM, GPU, macOS thermal pressure, and conflicting processes.
@@ -4924,7 +5009,7 @@ pub fn bench_ab_sample_idle_state(
     let used_pct: f64 = if total_mb > 0.0f64 { (used_mb / total_mb) * 100.0f64 } else { 0.0f64 }
     let (gpu_util, gpu_temp, gpu_clock): (Option<f64>, Option<f64>, Option<f64>) = bab_probe_nvidia_gpu()
     let thermal: Option<str> = bab_probe_mac_thermal_pressure()
-    let conflicts: Vec<str> = bab_probe_conflicting_processes()
+    let (conflicts, proc_err): (Vec<str>, Option<str>) = bab_probe_conflicting_processes()
     let warnings: Vec<str> = Vec.new<str>()
     if cpu_busy_pct > max_cpu_pct {
         warnings.push("Host CPU utilization ${fmt_f64_n(cpu_busy_pct, 1u8)}% exceeds ${bab_fmt_f64_trim(max_cpu_pct, 2u8)}% idle threshold.")
@@ -4943,6 +5028,10 @@ pub fn bench_ab_sample_idle_state(
                 warnings.push("macOS thermal pressure is \"${tp}\" (expected \"Nominal\").")
             }
         },
+        .None => (),
+    }
+    match proc_err {
+        .Some(pe) => warnings.push(move pe),
         .None => (),
     }
     if conflicts.len() > 0u64 {
@@ -5652,9 +5741,9 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
                         }
                         bki += 1u64
                     }
-                    let nkeys: [str; 2] = ["verify_rgb_mae_vs_arm_a", "verify_rgba_mae_vs_arm_a"]
+                    let nkeys: [str; 3] = ["verify_rgb_mae_vs_arm_a", "verify_rgba_mae_vs_arm_a", "min_ms"]
                     let nki: u64 = 0u64
-                    while nki < 2u64 {
+                    while nki < 3u64 {
                         let nk: str = nkeys[nki]
                         let ok_n: bool = try {
                             match tr.get_field(nk)? {
@@ -5709,6 +5798,26 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
                 errors.push("${prefix}.median missing required key \"${mk}\".")
             }
             mki += 1u64
+        }
+        let med_min_ok: bool = try {
+            match med.get_field("min_ms")? {
+                .Some(fc) => {
+                    let fk: std.json.Kind = fc.kind()?
+                    if fk == std.json.Kind.Null {
+                        true
+                    } else if fk == std.json.Kind.Number {
+                        std.f64.is_finite(fc.as_f64()?)
+                    } else {
+                        false
+                    }
+                },
+                .None => true,
+            }
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !med_min_ok {
+            errors.push("${prefix}.median.min_ms must be a finite number or null.")
         }
 
         let is_unmeasured: bool = arm_status == "pending" || arm_status == "blocked" || top_status == .Some("pending")
@@ -5843,6 +5952,8 @@ priv fn bab_json_push_median(mut b: std.bytes.Bytes, m: BenchAbMedianMetrics) {
     bab_json_push_opt_f64(mut b, m.p5_low_fps, 4u8)
     b.push_str(",\n        \"p95_low_fps\": ")
     bab_json_push_opt_f64(mut b, m.p95_low_fps, 4u8)
+    b.push_str(",\n        \"min_ms\": ")
+    bab_json_push_opt_f64(mut b, m.min_ms, 4u8)
     b.push_str(",\n        \"p1_ms\": ")
     bab_json_push_opt_f64(mut b, m.p1_ms, 4u8)
     b.push_str(",\n        \"p5_ms\": ")
@@ -5891,6 +6002,8 @@ priv fn bab_json_push_trial(mut b: std.bytes.Bytes, t: BenchAbTrialRecord) {
     bab_json_push_opt_f64(mut b, t.p5_low_fps, 3u8)
     b.push_str(",\n          \"p95_low_fps\": ")
     bab_json_push_opt_f64(mut b, t.p95_low_fps, 3u8)
+    b.push_str(",\n          \"min_ms\": ")
+    bab_json_push_opt_f64(mut b, t.min_ms, 4u8)
     b.push_str(",\n          \"p1_ms\": ")
     bab_json_push_opt_f64(mut b, t.p1_ms, 4u8)
     b.push_str(",\n          \"p5_ms\": ")
@@ -6403,6 +6516,7 @@ priv fn bab_parse_trial_record(tc: std.json.Cursor) -> Result<BenchAbTrialRecord
         p1_low_fps: bab_cur_opt_f64(tc, "p1_low_fps")
         p5_low_fps: bab_cur_opt_f64(tc, "p5_low_fps")
         p95_low_fps: bab_cur_opt_f64(tc, "p95_low_fps")
+        min_ms: bab_cur_opt_f64(tc, "min_ms")
         p1_ms: bab_cur_opt_f64(tc, "p1_ms")
         p5_ms: bab_cur_opt_f64(tc, "p5_ms")
         p50_ms: bab_cur_opt_f64(tc, "p50_ms")
@@ -6581,6 +6695,7 @@ priv fn bab_parse_receipt_for_summary(raw_json: str) -> Result<BenchAbReceipt, s
                                                 med.p1_low_fps = bab_cur_opt_f64(mc, "p1_low_fps")
                                                 med.p5_low_fps = bab_cur_opt_f64(mc, "p5_low_fps")
                                                 med.p95_low_fps = bab_cur_opt_f64(mc, "p95_low_fps")
+                                                med.min_ms = bab_cur_opt_f64(mc, "min_ms")
                                                 med.p1_ms = bab_cur_opt_f64(mc, "p1_ms")
                                                 med.p5_ms = bab_cur_opt_f64(mc, "p5_ms")
                                                 med.p50_ms = bab_cur_opt_f64(mc, "p50_ms")
@@ -6953,6 +7068,7 @@ priv fn bab_make_empty_trial(item: BenchAbScheduleItem, idle: BenchAbIdleSample,
         p1_low_fps: .None
         p5_low_fps: .None
         p95_low_fps: .None
+        min_ms: .None
         p1_ms: .None
         p5_ms: .None
         p50_ms: .None
@@ -7015,6 +7131,7 @@ priv struct BabRunSessionOut {
     pub verify_png_sha256: Option<str>
     pub hud_hidden: Option<bool>
     pub hand_hidden: Option<bool>
+    pub min_ms: Option<f64>
     pub frame_deltas_ns: Vec<f64>
 }
 
@@ -7035,6 +7152,7 @@ priv fn bab_empty_session_out() -> BabRunSessionOut {
         verify_png_sha256: .None
         hud_hidden: .None
         hand_hidden: .None
+        min_ms: .None
         frame_deltas_ns: Vec.new<f64>()
     }
 }
@@ -7311,11 +7429,21 @@ priv fn bab_run_probe_session(
             return out
         },
     }
+    bab_parse_probe_trial_payload(probe_txt, item.resolution, bab_scale_hint(plan), mut out)
+    out
+}
+
+priv fn bab_parse_probe_trial_payload(
+    probe_txt: str,
+    requested_res: str,
+    scale_hint: str,
+    mut out: BabRunSessionOut,
+) {
     let meta: BenchAbProbeMeta = match bench_ab_extract_probe_meta(probe_txt) {
         .Ok(m) => move m,
         .Err(e) => {
             out.err = .Some(e)
-            return out
+            return
         },
     }
     out.gl_vendor = move meta.gl_vendor
@@ -7332,15 +7460,15 @@ priv fn bab_run_probe_session(
         (.Some(gw), .Some(gh)) => { out.actual_gl_res = .Some("${gw}x${gh}") },
         _ => (),
     }
-    if out.actual_gl_res != .Some(item.resolution.clone()) {
+    if out.actual_gl_res != .Some(requested_res.clone()) {
         let act: str = match out.actual_gl_res { .Some(s) => s.clone(), .None => "null" }
-        let hint: str = bab_scale_hint(plan)
-        out.err = .Some("invalid_resolution: actual ${act} != requested ${item.resolution}${hint}")
-        return out
+        out.err = .Some("invalid_resolution: actual ${act} != requested ${requested_res}${scale_hint}")
+        return
     }
     match bab_cur_opt_f64(pc, "cold_startup_ms") { .Some(v) => { out.cold_startup_ms = .Some(v) }, .None => () }
     match bab_cur_opt_f64(pc, "world_join_ms") { .Some(v) => { out.world_join_ms = .Some(v) }, .None => () }
     match bab_cur_opt_f64(pc, "draw_calls_per_frame") { .Some(v) => { out.draw_calls = .Some(v) }, .None => () }
+    match bab_cur_opt_f64(pc, "min_ms") { .Some(v) => if v >= 0.0f64 { out.min_ms = .Some(v) }, .None => () }
     let has_frames: bool = try {
         match pc.get_field("frame_ns")? {
             .Some(fc) => {
@@ -7372,7 +7500,6 @@ priv fn bab_run_probe_session(
     if !has_frames {
         out.err = .Some("trial.json missing numeric frame_ns array")
     }
-    out
 }
 
 priv struct BabTrialOutcome {
@@ -7448,9 +7575,12 @@ priv fn bab_run_single_trial(
         java_exe: bab_clone_opt_str(opts.java_exe)
         marrow_dll: bab_clone_opt_str(opts.marrow_dll)
         clot_path: bab_clone_opt_str(opts.clot_path)
+        clot_arm_b: bab_clone_opt_str(opts.clot_arm_b)
         agent_jar: bab_clone_opt_str(opts.agent_jar)
         probe_jar: bab_clone_opt_str(opts.probe_jar)
         allow_clouds: opts.allow_clouds
+        hide_hud: opts.hide_hud
+        hide_hand: opts.hide_hand
     })
     let plan: BenchAbLaunchPlan = match plan_res {
         .Ok(p) => move p,
@@ -7501,10 +7631,16 @@ priv fn bab_run_single_trial(
         if arm.driver == BenchAbDriver.Marrow {
             let agent_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-javaagent:")
             let dll_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-Dmarrow.dll=")
+            let clot_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-Dmarrow.clot=")
+            let use_arm_b_clot: bool = arm.id == BenchAbArm.B && opts.clot_arm_b is .Some(_)
             if !fs_exists(agent_arg) {
                 fail_err = .Some("marrow-agent-core.jar missing: ${agent_arg}")
             } else if !fs_exists(dll_arg) {
                 fail_err = .Some("${profile.native_lib_name} missing: ${dll_arg}")
+            } else if use_arm_b_clot && !fs_exists(clot_arg) {
+                fail_err = .Some("Arm B .clot missing: ${clot_arg}")
+            } else if !use_arm_b_clot && opts.clot_path is .Some(_) && !fs_exists(clot_arg) {
+                fail_err = .Some("pack.clot missing: ${clot_arg}")
             }
         } else {
             let probe_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-javaagent:")
@@ -7672,6 +7808,10 @@ priv fn bab_run_single_trial(
                                     tr.p1_low_fps = .Some(bab_round_f64(stats.p1_low_fps, 3u8))
                                     tr.p5_low_fps = .Some(bab_round_f64(stats.p5_low_fps, 3u8))
                                     tr.p95_low_fps = .Some(bab_round_f64(stats.p95_low_fps, 3u8))
+                                    tr.min_ms = match sout.min_ms {
+                                        .Some(mm) => .Some(bab_round_f64(mm, 4u8)),
+                                        .None => .Some(bab_round_f64(stats.min_ms, 4u8)),
+                                    }
                                     tr.p1_ms = .Some(bab_round_f64(stats.p1_ms, 4u8))
                                     tr.p5_ms = .Some(bab_round_f64(stats.p5_ms, 4u8))
                                     tr.p50_ms = .Some(bab_round_f64(stats.p50_ms, 4u8))
@@ -7760,6 +7900,7 @@ priv fn bab_run_single_trial(
             tr.p1_low_fps = .None
             tr.p5_low_fps = .None
             tr.p95_low_fps = .None
+            tr.min_ms = .None
             tr.p1_ms = .None
             tr.p5_ms = .None
             tr.p50_ms = .None
@@ -8258,8 +8399,8 @@ priv fn bab_build_run_receipt(
             runs_per_cell: opts.runs
             interleaved: true
             audio_driver: "null"
-            hide_hud: true
-            hide_hand: true
+            hide_hud: opts.hide_hud
+            hide_hand: opts.hide_hand
             heap_mb: opts.heap_mb
             gc: if all_zgc { "zgc" } else { "g1" }
             display_scale: .Some(display_scale)
@@ -8559,9 +8700,21 @@ priv fn bab_execute_run_with(
         if !idle.ok && strict_idle {
             err_line("[bench-ab] Idle gate failed before ${item.tag}:")
             let wi: u64 = 0u64
+            let printed_conflicts: bool = false
             while wi < idle.warnings.len() {
+                if idle.warnings[wi].contains("Conflicting process") {
+                    printed_conflicts = true
+                }
                 err_line("  - ${idle.warnings[wi]}")
                 wi += 1u64
+            }
+            if !printed_conflicts && idle.conflicting_processes.len() > 0u64 {
+                let joined_c: str = bab_join_str(idle.conflicting_processes, ", ")
+                err_line("  - Conflicting process(es) detected: ${joined_c}.")
+                printed_conflicts = true
+            }
+            if idle.warnings.len() == 0u64 && !printed_conflicts {
+                err_line("  - Host idle check failed without details.")
             }
             if wrote_partial {
                 err_line("[bench-ab] Partial checkpoint preserved at: ${partial_abs} (${completed_ok_count}/${schedule.len()} completed). Resume with --resume ${partial_abs}.")
@@ -8810,6 +8963,7 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
         java_exe: .None
         marrow_dll: .None
         clot_path: .None
+        clot_arm_b: .None
         agent_jar: .None
         probe_jar: .None
         sample_ms: BENCH_AB_DEFAULT_SAMPLE_MS
@@ -8821,6 +8975,8 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
         force: false
         allow_busy: false
         allow_clouds: false
+        hide_hud: false
+        hide_hand: false
         clean_verify: false
         show_all: false
         as_json: false
@@ -8991,6 +9147,10 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
             let v: str = match bab_next_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
             if !is_safe_cli_file_path(v) { return .Err("Invalid --clot path: ${v}") }
             opts.clot_path = .Some(move v)
+        } else if a == "--clot-arm-b" {
+            let v: str = match bab_next_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if !is_safe_cli_file_path(v) { return .Err("Invalid --clot-arm-b path: ${v}") }
+            opts.clot_arm_b = .Some(move v)
         } else if a == "--agent-jar" {
             let v: str = match bab_next_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
             if !is_safe_cli_file_path(v) { return .Err("Invalid --agent-jar path: ${v}") }
@@ -9049,6 +9209,10 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
             opts.allow_busy = true
         } else if a == "--allow-clouds" {
             opts.allow_clouds = true
+        } else if a == "--hide-hud" {
+            opts.hide_hud = true
+        } else if a == "--hide-hand" {
+            opts.hide_hand = true
         } else if a == "--clean-verify" {
             opts.clean_verify = true
         } else if a == "--all" {
@@ -9093,11 +9257,11 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
 priv fn bab_print_usage() needs { std.sys.Stdio } {
     out_line("Usage:")
     out_line("  marrow bench-ab --list-arms [--json]")
-    out_line("  marrow bench-ab --dry-run --arm <A..K> --machine <adais|blade|air> [--width 1920 --height 1080] [--res <WxH>] [--display-scale <n>] [--rd 12] [--pack <name>] [--shaderpacks-dir <dir>] [--no-dgpu] [--fullscreen] [--allow-clouds] [--json]")
+    out_line("  marrow bench-ab --dry-run --arm <A..K> --machine <adais|blade|air> [--width 1920 --height 1080] [--res <WxH>] [--display-scale <n>] [--rd 12] [--pack <name>] [--shaderpacks-dir <dir>] [--clot-arm-b <path>] [--hide-hud] [--hide-hand] [--no-dgpu] [--fullscreen] [--allow-clouds] [--json]")
     out_line("  marrow bench-ab --check-idle [--sample-ms 5000] [--max-cpu 10] [--max-gpu 5] [--strict] [--json]")
     out_line("  marrow bench-ab --summarize <receipt.json> [--all]")
     out_line("  marrow bench-ab --init-receipt [--out <receipt.json>] [--force]")
-    out_line("  marrow bench-ab --run --arms A,B,C,D --runs 3 --out <receipt.json> [--resume <partial.json>] [--machine <adais|blade|air>] [--res 1920x1080] [--display-scale <n>] [--warmup 120] [--frames 300] [--rd 12] [--cooldown-sec <n>] [--pack <name>] [--shaderpacks-dir <dir>] [--no-dgpu] [--fullscreen] [--allow-clouds] [--clean-verify] [--force] [--allow-busy] [--json]")
+    out_line("  marrow bench-ab --run --arms A,B,C,D --runs 3 --out <receipt.json> [--resume <partial.json>] [--machine <adais|blade|air>] [--res 1920x1080] [--display-scale <n>] [--warmup 120] [--frames 300] [--rd 12] [--cooldown-sec <n>] [--pack <name>] [--shaderpacks-dir <dir>] [--clot-arm-b <path>] [--hide-hud] [--hide-hand] [--no-dgpu] [--fullscreen] [--allow-clouds] [--clean-verify] [--force] [--allow-busy] [--json]")
 }
 
 priv fn bab_print_list_arms(as_json: bool) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
@@ -9457,9 +9621,16 @@ pub fn cmd_bench_ab(args: [str]) -> i32 needs {
             } else {
                 out_line("  Status:    WARNING")
                 let wi: u64 = 0u64
+                let printed_c: bool = false
                 while wi < sample.warnings.len() {
+                    if sample.warnings[wi].contains("Conflicting process") {
+                        printed_c = true
+                    }
                     out_line("  WARN: ${sample.warnings[wi]}")
                     wi += 1u64
+                }
+                if !printed_c && sample.conflicting_processes.len() > 0u64 {
+                    out_line("  WARN: Conflicting process(es) detected: ${bab_join_str(sample.conflicting_processes, ", ")}.")
                 }
             }
         }
@@ -9548,9 +9719,12 @@ pub fn cmd_bench_ab(args: [str]) -> i32 needs {
                     java_exe: bab_clone_opt_str(opts.java_exe)
                     marrow_dll: bab_clone_opt_str(opts.marrow_dll)
                     clot_path: bab_clone_opt_str(opts.clot_path)
+                    clot_arm_b: bab_clone_opt_str(opts.clot_arm_b)
                     agent_jar: bab_clone_opt_str(opts.agent_jar)
                     probe_jar: bab_clone_opt_str(opts.probe_jar)
                     allow_clouds: opts.allow_clouds
+                    hide_hud: opts.hide_hud
+                    hide_hand: opts.hide_hand
                 })
                 match plan_res {
                     .Ok(plan) => bab_print_dry_run(plan, opts.as_json),

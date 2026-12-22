@@ -35,6 +35,7 @@ public final class BenchProbeSelfTest {
             testBytecodePatchGuards();
             testZeroAllocHotPath();
             testWarmupCountAndJsonFormat(tmp);
+            testMinMsJsonEmission(tmp);
             testNestedSwapGuard(tmp);
             testWorldWaitAndViewport(tmp);
             testEarlyDisplayThreadIgnored(tmp);
@@ -192,7 +193,49 @@ public final class BenchProbeSelfTest {
         check(m.find(), "frame_ns array present");
         String[] parts = m.group(1).split(",");
         check(parts.length == 12, "frame_ns length == 12, got " + parts.length);
-        for (String p : parts) check(Long.parseLong(p) > 0L, "frame_ns entry > 0: " + p);
+        long minNs = Long.MAX_VALUE;
+        for (String p : parts) {
+            long v = Long.parseLong(p);
+            check(v > 0L, "frame_ns entry > 0: " + p);
+            if (v < minNs) minNs = v;
+        }
+        String expMin = String.format(java.util.Locale.ROOT, "%.4f", Double.valueOf(minNs * 1e-6));
+        check(json.contains("\"min_ms\":" + expMin + ","), "min_ms matches min(frame_ns): expected " + expMin + " in " + json);
+    }
+
+    private static void testMinMsJsonEmission(Path tmp) throws Exception {
+        Class<?> hookCls = BenchProbeAgent.Hook.class;
+        java.lang.reflect.Field fSamples = hookCls.getDeclaredField("samples");
+        fSamples.setAccessible(true);
+        Method mFinish = hookCls.getDeclaredMethod("finish");
+        mFinish.setAccessible(true);
+
+        // Deterministic positive samples: min(5_432_100, 1_234_567, 9_999_999) = 1.234567 ms -> 1.2346.
+        Path outDet = tmp.resolve("min-ms-det.json");
+        System.setProperty("bench.probe.warmup", "0");
+        System.setProperty("bench.probe.frames", "3");
+        System.setProperty("bench.probe.out", outDet.toString());
+        System.setProperty("bench.probe.quit", "false");
+        System.setProperty("bench.probe.world", "");
+        BenchProbeAgent.Hook.init();
+        long[] buf = (long[]) fSamples.get(null);
+        buf[0] = 5_432_100L;
+        buf[1] = 1_234_567L;
+        buf[2] = 9_999_999L;
+        BenchProbeAgent.Hook.count = 3;
+        mFinish.invoke(null);
+        String jDet = Files.readString(outDet, StandardCharsets.UTF_8);
+        check(jDet.contains("\"min_ms\":1.2346,"), "deterministic min_ms=1.2346: " + jDet);
+
+        // Zero measured frames: min_ms must emit JSON null.
+        Path outZero = tmp.resolve("min-ms-zero.json");
+        System.setProperty("bench.probe.out", outZero.toString());
+        BenchProbeAgent.Hook.init();
+        BenchProbeAgent.Hook.count = 0;
+        mFinish.invoke(null);
+        String jZero = Files.readString(outZero, StandardCharsets.UTF_8);
+        check(jZero.contains("\"min_ms\":null,"), "zero-frame min_ms=null: " + jZero);
+        clearProbeProps();
     }
 
     private static void testNestedSwapGuard(Path tmp) throws Exception {

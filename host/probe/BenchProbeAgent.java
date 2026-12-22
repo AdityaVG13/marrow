@@ -1032,13 +1032,19 @@ public final class BenchProbeAgent {
             if (verifyPngPath != null && !verifyPngPath.isEmpty()) captureVerifyPng();
             int ec = 0;
             if (outPath != null && !outPath.isEmpty()) try {
-                StringBuilder sb = new StringBuilder(count * 10 + 512).append("{\"gl_width\":").append(glW).append(",\"gl_height\":").append(glH)
+                long minNs = Long.MAX_VALUE;
+                for (int i = 0; i < count; i++) {
+                    if (samples[i] < minNs) minNs = samples[i];
+                }
+                String minMsJson = count > 0 ? fmt(minNs * 1e-6, 4) : "null";
+                StringBuilder sb = new StringBuilder(count * 10 + 544).append("{\"gl_width\":").append(glW).append(",\"gl_height\":").append(glH)
                     .append(",\"gl_vendor\":").append(jsonEscape(glVendor)).append(",\"gl_renderer\":").append(jsonEscape(glRenderer))
                     .append(",\"gl_version\":").append(jsonEscape(glVersion))
                     .append(",\"cold_startup_ms\":").append(fmt(coldMs, 2)).append(",\"world_join_ms\":").append(fmt(joinMs, 2))
                     .append(",\"draw_calls_per_frame\":null,\"rss_mb_steady\":").append(mb(rssSteady)).append(",\"rss_mb_peak\":").append(mb(rssPeak))
                     .append(",\"heap_used_mb\":").append(mb(heapUsed)).append(",\"heap_total_mb\":").append(mb(heapTotal)).append(",\"committed_vm_mb\":").append(mb(commitVm))
                     .append(",\"warmup_frames\":").append(warmCfg).append(",\"measured_frames\":").append(count)
+                    .append(",\"min_ms\":").append(minMsJson)
                     .append(",\"verify_png_written\":").append(verifyPngWritten).append(",\"verify_png_sha256\":").append(jsonEscape(verifyPngSha256))
                     .append(",\"hud_hidden\":").append(hudHidden).append(",\"hand_hidden\":").append(handHidden)
                     .append(",\"camera\":");
