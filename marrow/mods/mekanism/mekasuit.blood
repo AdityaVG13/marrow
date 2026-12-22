@@ -1,0 +1,184 @@
+namespace mekanism
+
+// MekaSuit 4-piece energy-shield damage absorption delegating to `combat.mitigate_damage`.
+// Slot order: 0 = Helmet, 1 = Bodyarmor (Chest), 2 = Pants (Legs), 3 = Boots.
+
+/// Armor array index for the MekaSuit Helmet (`15%` absorption weight).
+pub const MEKASUIT_HELMET: u64 = 0u64
+
+/// Armor array index for the MekaSuit Bodyarmor (`40%` absorption weight).
+pub const MEKASUIT_CHEST: u64 = 1u64
+
+/// Armor array index for the MekaSuit Pants (`30%` absorption weight).
+pub const MEKASUIT_LEGS: u64 = 2u64
+
+/// Armor array index for the MekaSuit Boots (`15%` absorption weight).
+pub const MEKASUIT_BOOTS: u64 = 3u64
+
+/// Default MekaSuit energy capacity per piece in FE without Energy Unit modules (`16M FE`).
+pub const MEKASUIT_BASE_CAP_FE: i64 = 16_000_000i64
+
+/// Default MekaSuit shield energy cost per absorbed damage point in FE (`100,000 J = 40,000 FE`).
+pub const MEKASUIT_FE_PER_DMG: u64 = 40_000u64
+
+/// Integer absorption weights (`15 + 40 + 30 + 15 = 100`) matching Mekanism's MekaSuit piece ratios.
+pub const MEKASUIT_WEIGHTS: [u64; 4] = [15u64, 40u64, 30u64, 15u64]
+
+priv const MEKASUIT_ARMOR_POINTS: [f32; 4] = [3.0f32, 8.0f32, 6.0f32, 3.0f32]
+priv const MEKASUIT_TOUGHNESS_POINTS: [f32; 4] = [3.0f32, 3.0f32, 3.0f32, 3.0f32]
+priv const MEKASUIT_DRAIN_ORDER: [u64; 4] = [1u64, 2u64, 0u64, 3u64]
+
+/// Optional damage-mitigation flags and modifiers passed to `absorb_hit_with`.
+@derive(Copy, Eq)
+pub struct HitOptions {
+    /// When `true`, skips all armor, resistance, EPF, and energy-shield mitigation.
+    pub bypass_invuln: bool,
+    /// When `true`, skips vanilla armor and toughness reduction.
+    pub bypass_armor: bool,
+    /// When `true`, skips Resistance and EPF mitigation.
+    pub bypass_magic: bool,
+    /// Enchantment Protection Factor (`0..=20`).
+    pub epf: u32,
+    /// 1-based Resistance effect level (`0` = absent).
+    pub resistance_lvl: u32,
+}
+
+/// Absorbs an incoming hit with explicit `HitOptions` (bypass flags, EPF, and Resistance).
+///
+/// Delegates armor and energy-shield math to `combat.mitigate_damage`, then draws the consumed FE
+/// across the 4 worn pieces proportionally to `[15%, 40%, 30%, 15%]` with overflow spillover so
+/// no piece ever drops below `0`. Returns `(final_hp_dmg, energy_consumed_fe)`.
+pub fn absorb_hit_with(
+    mut piece_energy: [i64; 4],
+    piece_max: [i64; 4],
+    raw_dmg: f32,
+    opts: HitOptions,
+) -> (f32, i64) {
+    if !std.f32.is_finite(raw_dmg) || raw_dmg <= 0.0f32 {
+        return (0.0f32, 0i64)
+    }
+    if opts.bypass_invuln {
+        let res: combat.MitigationResult = combat.mitigate_damage(
+            raw_dmg,
+            0.0f32,
+            0.0f32,
+            0u32,
+            0u32,
+            0u64,
+            MEKASUIT_FE_PER_DMG,
+            0.0f32,
+            true,
+            true,
+            true,
+        )
+        return (res.final_hp_dmg, 0i64)
+    }
+
+    let armor: f32 = 0.0f32
+    let toughness: f32 = 0.0f32
+    let worn_weight: u64 = 0u64
+    let avail_total: i64 = 0i64
+    let avail: [i64; 4] = [0i64; 4]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let cap: i64 = piece_max[i]
+        if cap > 0i64 {
+            armor = armor + MEKASUIT_ARMOR_POINTS[i]
+            toughness = toughness + MEKASUIT_TOUGHNESS_POINTS[i]
+            worn_weight += MEKASUIT_WEIGHTS[i]
+            let cur: i64 = piece_energy[i]
+            if cur > 0i64 {
+                let usable: i64 = if cur < cap { cur } else { cap }
+                avail[i] = usable
+                avail_total = resource.sat_add_i64(avail_total, usable)
+            }
+        }
+        i += 1u64
+    }
+
+    let shield_ratio: f32 = worn_weight.to_f32() / 100.0f32
+    let res: combat.MitigationResult = combat.mitigate_damage(
+        raw_dmg,
+        armor,
+        toughness,
+        opts.epf,
+        opts.resistance_lvl,
+        avail_total.to_u64(),
+        MEKASUIT_FE_PER_DMG,
+        shield_ratio,
+        opts.bypass_armor,
+        false,
+        opts.bypass_magic,
+    )
+
+    let want_u64: u64 = res.energy_consumed_fe
+    let avail_u64: u64 = avail_total.to_u64()
+    let to_draw: i64 = if want_u64 >= avail_u64 { avail_total } else { want_u64.to_i64() }
+    if to_draw <= 0i64 {
+        return (res.final_hp_dmg, 0i64)
+    }
+
+    // Pass 1: proportional draw across worn pieces (weighted by [15, 40, 30, 15]).
+    let remaining: i64 = to_draw
+    let drawn: i64 = 0i64
+    if worn_weight > 0u64 {
+        i = 0u64
+        while i < 4u64 && remaining > 0i64 {
+            if avail[i] > 0i64 {
+                let w: u64 = MEKASUIT_WEIGHTS[i]
+                let target_u: u64 = to_draw.to_u64()
+                let share_u: u64 = (target_u / worn_weight) * w + ((target_u % worn_weight) * w) / worn_weight
+                let share: i64 = share_u.to_i64()
+                let take: i64 = if share < avail[i] { share } else { avail[i] }
+                let clamped: i64 = if take < remaining { take } else { remaining }
+                if clamped > 0i64 {
+                    piece_energy[i] = piece_energy[i] - clamped
+                    avail[i] = avail[i] - clamped
+                    remaining -= clamped
+                    drawn += clamped
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    // Pass 2: cover integer remainder or depleted pieces from remaining charge (chest -> legs -> helm -> boots).
+    i = 0u64
+    while i < 4u64 && remaining > 0i64 {
+        let slot: u64 = MEKASUIT_DRAIN_ORDER[i]
+        if avail[slot] > 0i64 {
+            let take: i64 = if avail[slot] < remaining { avail[slot] } else { remaining }
+            piece_energy[slot] = piece_energy[slot] - take
+            avail[slot] = avail[slot] - take
+            remaining -= take
+            drawn += take
+        }
+        i += 1u64
+    }
+
+    (res.final_hp_dmg, drawn)
+}
+
+/// Absorbs `raw_dmg` across the 4 MekaSuit pieces (`[helmet, chest, legs, boots]`) without ever
+/// letting any piece's stored energy drop below `0`.
+///
+/// Delegates to `combat.mitigate_damage` via `absorb_hit_with`. Returns `(final_hp_dmg, drawn_fe)`.
+pub fn absorb_hit(
+    mut piece_energy: [i64; 4],
+    piece_max: [i64; 4],
+    raw_dmg: f32,
+    bypass_invuln: bool,
+) -> (f32, i64) {
+    absorb_hit_with(
+        mut piece_energy,
+        piece_max,
+        raw_dmg,
+        HitOptions {
+            bypass_invuln: bypass_invuln,
+            bypass_armor: false,
+            bypass_magic: false,
+            epf: 0u32,
+            resistance_lvl: 0u32,
+        },
+    )
+}

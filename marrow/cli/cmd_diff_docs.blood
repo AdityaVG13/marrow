@@ -1,0 +1,1249 @@
+namespace cli
+
+// Subcommands: `diff-png` and `docs`.
+
+// ---------------------------------------------------------------------------
+// 14. `marrow diff-png <a.png> <b.png> [--out-diff <diff.png>] [--threshold 0.015] [--json]`
+// ---------------------------------------------------------------------------
+
+/// Default MAE percentage threshold for `marrow diff-png`.
+pub const DEFAULT_DIFF_THRESHOLD_PCT: f64 = 0.015f64
+
+/// Pixel-level RGBA8 comparison metrics produced by `compute_png_diff`.
+pub struct PngDiff {
+    /// Image width in pixels.
+    pub width: u32
+    /// Image height in pixels.
+    pub height: u32
+    /// Mean absolute error as a percentage: `sum(|a - b|) / (w * h * 4 * 255) * 100`.
+    pub mae_pct: f64
+    /// Root mean squared channel error on the `0..255` byte scale.
+    pub rmse: f64
+    /// Normalized root mean squared channel error on the `0..1` scale (`rmse / 255`).
+    pub rmse_norm: f64
+    /// Largest single-channel absolute difference (`0..255`).
+    pub max_channel_delta: u32
+    /// Number of pixels with at least one differing RGBA channel.
+    pub changed_pixels: u64
+    /// Total pixel count (`width * height`).
+    pub total_pixels: u64
+    /// Exact integer sum of `|a - b|` across all `w * h * 4` channels.
+    pub sum_abs: u64
+    /// Exact integer sum of `(a - b)^2` across all `w * h * 4` channels.
+    pub sum_sq: u64
+}
+
+priv fn u8_abs_diff(a: u8, b: u8) -> u32 {
+    if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+}
+
+/// Compares two same-sized RGBA8 images, returning `.None` on dimension mismatch.
+/// When `build_diff` is `true`, also emits a 5x amplified crimson overlay over faded grayscale.
+pub fn compute_png_diff(
+    a: image.RgbaImage,
+    b: image.RgbaImage,
+    build_diff: bool,
+) -> Option<(PngDiff, Vec<u8>)> {
+    if a.width != b.width || a.height != b.height {
+        return .None
+    }
+    let total_pixels: u64 = a.width.to_u64() * a.height.to_u64()
+    let expected_bytes: u64 = total_pixels * 4u64
+    if a.pixels.len() < expected_bytes || b.pixels.len() < expected_bytes {
+        return .None
+    }
+    let diff_px: Vec<u8> = if build_diff {
+        Vec.with_capacity<u8>(expected_bytes)
+    } else {
+        Vec.new<u8>()
+    }
+
+    let sum_abs: u64 = 0u64
+    let sum_sq: u64 = 0u64
+    let max_delta: u32 = 0u32
+    let changed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total_pixels {
+        let o: u64 = i * 4u64
+        let ar: u8 = a.pixels[o]
+        let ag: u8 = a.pixels[o + 1u64]
+        let ab: u8 = a.pixels[o + 2u64]
+        let aa: u8 = a.pixels[o + 3u64]
+        let dr: u32 = u8_abs_diff(ar, b.pixels[o])
+        let dg: u32 = u8_abs_diff(ag, b.pixels[o + 1u64])
+        let db: u32 = u8_abs_diff(ab, b.pixels[o + 2u64])
+        let da: u32 = u8_abs_diff(aa, b.pixels[o + 3u64])
+        let peak_rg: u32 = if dr > dg { dr } else { dg }
+        let peak_ba: u32 = if db > da { db } else { da }
+        let peak: u32 = if peak_rg > peak_ba { peak_rg } else { peak_ba }
+
+        if peak > 0u32 {
+            changed += 1u64
+            sum_abs += (dr + dg + db + da).to_u64()
+            sum_sq += (dr * dr + dg * dg + db * db + da * da).to_u64()
+            if peak > max_delta {
+                max_delta = peak
+            }
+        }
+
+        if build_diff {
+            let luma: u32 = (ar.to_u32() * 77u32 + ag.to_u32() * 150u32 + ab.to_u32() * 29u32) >> 8u32
+            let faded: u32 = luma / 3u32
+            if peak == 0u32 {
+                let g: u8 = faded.to_u8()
+                diff_px.push(g)
+                diff_px.push(g)
+                diff_px.push(g)
+                diff_px.push(255u8)
+            } else {
+                let scaled: u32 = peak * 5u32
+                let amp: u32 = if scaled > 255u32 { 255u32 } else { scaled }
+                let inv: u32 = 255u32 - amp
+                let or: u32 = (faded * inv + 255u32 * amp) / 255u32
+                let og: u32 = (faded * inv + 24u32 * amp) / 255u32
+                let ob: u32 = (faded * inv + 60u32 * amp) / 255u32
+                diff_px.push(or.to_u8())
+                diff_px.push(og.to_u8())
+                diff_px.push(ob.to_u8())
+                diff_px.push(255u8)
+            }
+        }
+        i += 1u64
+    }
+
+    let mae_pct: f64 = 0.0f64
+    let rmse: f64 = 0.0f64
+    if expected_bytes > 0u64 {
+        let ch_f: f64 = expected_bytes.to_f64()
+        mae_pct = (sum_abs.to_f64() / (ch_f * 255.0f64)) * 100.0f64
+        rmse = std.f64.sqrt(sum_sq.to_f64() / ch_f)
+    }
+    let rmse_norm: f64 = rmse / 255.0f64
+    let res: PngDiff = PngDiff {
+        width: a.width
+        height: a.height
+        mae_pct: mae_pct
+        rmse: rmse
+        rmse_norm: rmse_norm
+        max_channel_delta: max_delta
+        changed_pixels: changed
+        total_pixels: total_pixels
+        sum_abs: sum_abs
+        sum_sq: sum_sq
+    }
+    .Some((res, move diff_px))
+}
+
+priv fn diff_png_err(as_json: bool, msg: str) needs { std.sys.Stdio } {
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":false,\"error\":")
+        json_push_str(mut jb, msg)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        err_line("error: ${msg}")
+    }
+}
+
+priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let path_a: str = ""
+    let path_b: str = ""
+    let out_diff: str = ""
+    let threshold: f64 = DEFAULT_DIFF_THRESHOLD_PCT
+    let as_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--out-diff" && i + 1u64 < args.len() {
+            i += 1u64
+            out_diff = args[i].clone()
+        } else if a == "--threshold" && i + 1u64 < args.len() {
+            i += 1u64
+            match parse_f64_opt(args[i]) {
+                .Some(v) => {
+                    if v < 0.0f64 {
+                        diff_png_err(has_flag(args, "--json"), "--threshold must be >= 0")
+                        return 2u8
+                    }
+                    threshold = v
+                },
+                .None => {
+                    diff_png_err(has_flag(args, "--json"), "invalid --threshold value: ${args[i]}")
+                    return 2u8
+                },
+            }
+        } else if a == "--json" {
+            as_json = true
+        } else if a.len() > 0u64 && a.byte(0u64) != '-' {
+            if path_a.len() == 0u64 {
+                path_a = a
+            } else if path_b.len() == 0u64 {
+                path_b = a
+            } else {
+                diff_png_err(has_flag(args, "--json"), "unexpected argument: ${a}")
+                return 2u8
+            }
+        } else {
+            diff_png_err(has_flag(args, "--json"), "unknown argument: ${a}")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    if path_a.len() == 0u64 || path_b.len() == 0u64 {
+        diff_png_err(as_json, "usage: marrow diff-png <a.png> <b.png> [--out-diff <diff.png>] [--threshold 0.015] [--json]")
+        return 2u8
+    }
+
+    let raw_a: Vec<u8> = match fs_read_bytes(path_a) {
+        .Some(v) => move v,
+        .None => {
+            diff_png_err(as_json, "cannot read ${path_a}")
+            return 2u8
+        },
+    }
+    let raw_b: Vec<u8> = match fs_read_bytes(path_b) {
+        .Some(v) => move v,
+        .None => {
+            diff_png_err(as_json, "cannot read ${path_b}")
+            return 2u8
+        },
+    }
+
+    let img_a: image.RgbaImage = try {
+        image.decode_png_rgba8(raw_a.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            diff_png_err(as_json, "invalid PNG file: ${path_a}")
+            return 2u8
+        },
+    }
+    let img_b: image.RgbaImage = try {
+        image.decode_png_rgba8(raw_b.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            diff_png_err(as_json, "invalid PNG file: ${path_b}")
+            return 2u8
+        },
+    }
+
+    if img_a.width != img_b.width || img_a.height != img_b.height {
+        if as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":false,\"passed\":false,\"dimension_mismatch\":true,\"error\":\"dimension mismatch\",\"width\":")
+            jb.push_u64(img_a.width.to_u64())
+            jb.push_str(",\"height\":")
+            jb.push_u64(img_a.height.to_u64())
+            jb.push_str(",\"expected_width\":")
+            jb.push_u64(img_b.width.to_u64())
+            jb.push_str(",\"expected_height\":")
+            jb.push_u64(img_b.height.to_u64())
+            jb.push_byte('}')
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            err_line("error: dimension mismatch: ${path_a} is ${img_a.width}x${img_a.height}, ${path_b} is ${img_b.width}x${img_b.height}")
+        }
+        return 2u8
+    }
+
+    let want_diff: bool = out_diff.len() > 0u64
+    let (diff, diff_px): (PngDiff, Vec<u8>) = match compute_png_diff(img_a, img_b, want_diff) {
+        .Some(pair) => move pair,
+        .None => {
+            diff_png_err(as_json, "failed to compare decoded RGBA8 buffers")
+            return 2u8
+        },
+    }
+
+    let wrote_diff: bool = false
+    if want_diff && diff.changed_pixels > 0u64 {
+        let encoded: Vec<u8> = image.encode_png_rgba8(diff.width, diff.height, diff_px.view_of(), false)
+        if !fs_write_bytes(out_diff, encoded.view_of()) {
+            diff_png_err(as_json, "failed to write diff PNG: ${out_diff}")
+            return 2u8
+        }
+        wrote_diff = true
+    }
+
+    let passed: bool = diff.mae_pct <= threshold
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":")
+        jb.push_str(if passed { "true" } else { "false" })
+        jb.push_str(",\"passed\":")
+        jb.push_str(if passed { "true" } else { "false" })
+        jb.push_str(",\"dimension_mismatch\":false,\"width\":")
+        jb.push_u64(diff.width.to_u64())
+        jb.push_str(",\"height\":")
+        jb.push_u64(diff.height.to_u64())
+        jb.push_str(",\"mae_pct\":")
+        json_push_f64(mut jb, diff.mae_pct, 6u8)
+        jb.push_str(",\"rmse\":")
+        json_push_f64(mut jb, diff.rmse, 6u8)
+        jb.push_str(",\"rmse_norm\":")
+        json_push_f64(mut jb, diff.rmse_norm, 6u8)
+        jb.push_str(",\"max_channel_delta\":")
+        jb.push_u64(diff.max_channel_delta.to_u64())
+        jb.push_str(",\"changed_pixels\":")
+        jb.push_u64(diff.changed_pixels)
+        jb.push_str(",\"total_pixels\":")
+        jb.push_u64(diff.total_pixels)
+        jb.push_str(",\"threshold\":")
+        json_push_f64(mut jb, threshold, 6u8)
+        jb.push_str(",\"diff_path\":")
+        if wrote_diff {
+            json_push_str(mut jb, out_diff)
+        } else {
+            jb.push_str("null")
+        }
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        let tag: str = if passed { "PASS" } else { "FAIL" }
+        let cmp_op: str = if passed { "<=" } else { ">" }
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        line.push_str(tag)
+        line.push_str(" | MAE=")
+        line.push_str(fmt_f64_n(diff.mae_pct, 6u8))
+        line.push_str("% (")
+        line.push_str(cmp_op)
+        line.push_str(" ")
+        line.push_str(fmt_f64_n(threshold, 6u8))
+        line.push_str("%) | RMSE=")
+        line.push_str(fmt_f64_n(diff.rmse, 4u8))
+        line.push_str(" | max=")
+        line.push_u64(diff.max_channel_delta.to_u64())
+        line.push_str(" | changed=")
+        line.push_u64(diff.changed_pixels)
+        line.push_byte('/')
+        line.push_u64(diff.total_pixels)
+        if wrote_diff {
+            line.push_str(" | diff=")
+            line.push_str(out_diff)
+        }
+        out_line(bytes_to_str_lossy(line))
+    }
+    if passed { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// 15. `marrow docs [--root <dir>] [--symbol <name>] [--pkg <name>] [--out <file.json>] [--json]`
+// ---------------------------------------------------------------------------
+
+/// Extracted method entry inside a `pub service` declaration.
+pub struct DocMethod {
+    /// Method identifier.
+    pub name: str
+    /// Cleaned method signature without trailing brace.
+    pub signature: str
+    /// Joined `///` doc-comment text directly above the method.
+    pub doc: str
+    /// Services listed inside `needs { ... }`.
+    pub needs: Vec<str>
+    /// Error types listed inside `fails { ... }`.
+    pub fails: Vec<str>
+}
+
+/// Extracted top-level public API item matching the `apiDocs.ts` schema.
+pub struct DocItem {
+    /// Owning package name (from `package.blood` or `namespace`).
+    pub package: str
+    /// Declared Blood namespace in the source file.
+    pub namespace_name: str
+    /// Item kind: `service`, `struct`, `enum`, `fn`, `const`, or `layer`.
+    pub kind: str
+    /// Unqualified symbol name.
+    pub name: str
+    /// Cleaned declaration signature.
+    pub signature: str
+    /// Joined `///` doc-comment text directly above the item.
+    pub doc: str
+    /// Services listed inside `needs { ... }`.
+    pub needs: Vec<str>
+    /// Error types listed inside `fails { ... }`.
+    pub fails: Vec<str>
+    /// Normalized forward-slash path to the source file.
+    pub file: str
+    /// One-based line number of the declaration.
+    pub line: u32
+    /// Member methods for `service` items.
+    pub methods: Vec<DocMethod>
+}
+
+priv fn doc_is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn doc_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn doc_is_ident_char(c: u8) -> bool {
+    doc_is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn doc_split_lines(src: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = src.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if src.byte(i) == 10u8 {
+            let end: u64 = if i > start && src.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(src[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let end: u64 = if src.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+        out.push(src[start..end].clone())
+    }
+    out
+}
+
+priv fn doc_strip_line_comment(s: str) -> str {
+    let n: u64 = s.len()
+    let in_str: bool = false
+    let in_chr: bool = false
+    let esc: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+        } else if in_chr {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == 39u8 { in_chr = false }
+        } else {
+            if c == '"' {
+                in_str = true
+            } else if c == 39u8 {
+                in_chr = true
+            } else if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+                return s[0u64..i].clone()
+            }
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+priv fn doc_brace_delta(s: str) -> i32 {
+    let n: u64 = s.len()
+    let in_str: bool = false
+    let in_chr: bool = false
+    let esc: bool = false
+    let delta: i32 = 0i32
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+        } else if in_chr {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == 39u8 { in_chr = false }
+        } else {
+            if c == '"' {
+                in_str = true
+            } else if c == 39u8 {
+                in_chr = true
+            } else if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+                break
+            } else if c == '{' {
+                delta += 1i32
+            } else if c == '}' {
+                delta -= 1i32
+            }
+        }
+        i += 1u64
+    }
+    delta
+}
+
+priv fn doc_prev_word(s: str, before: u64) -> str {
+    let end: u64 = before
+    while end > 0u64 && doc_is_space(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let start: u64 = end
+    while start > 0u64 && doc_is_ident_char(s.byte(start - 1u64)) {
+        start -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn doc_find_body_brace(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    let in_str: bool = false
+    let in_chr: bool = false
+    let esc: bool = false
+    let depth: i32 = 0i32
+    let paren: i32 = 0i32
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+        } else if in_chr {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == 39u8 { in_chr = false }
+        } else {
+            if c == '"' {
+                in_str = true
+            } else if c == 39u8 {
+                in_chr = true
+            } else if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+                break
+            } else if c == '(' {
+                paren += 1i32
+            } else if c == ')' {
+                if paren > 0i32 { paren -= 1i32 }
+            } else if c == '{' {
+                if depth == 0i32 && paren == 0i32 {
+                    let prev: str = doc_prev_word(s, i)
+                    if prev != "needs" && prev != "fails" {
+                        return .Some(i)
+                    }
+                }
+                depth += 1i32
+            } else if c == '}' {
+                if depth > 0i32 { depth -= 1i32 }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn doc_parse_clause_list(sig: str, keyword: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = sig.len()
+    let klen: u64 = keyword.len()
+    let in_str: bool = false
+    let esc: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = sig.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+            i += 1u64
+        } else if c == '"' {
+            in_str = true
+            i += 1u64
+        } else if i + klen <= n && sig[i..i + klen] == keyword {
+            let before_ok: bool = i == 0u64 || !doc_is_ident_char(sig.byte(i - 1u64))
+            let after_ok: bool = i + klen == n || !doc_is_ident_char(sig.byte(i + klen))
+            if before_ok && after_ok {
+                let p: u64 = i + klen
+                while p < n && doc_is_space(sig.byte(p)) { p += 1u64 }
+                if p < n && sig.byte(p) == '{' {
+                    p += 1u64
+                    let item_start: u64 = p
+                    let depth: i32 = 1i32
+                    while p < n && depth > 0i32 {
+                        let ch: u8 = sig.byte(p)
+                        if ch == '{' {
+                            depth += 1i32
+                        } else if ch == '}' {
+                            depth -= 1i32
+                            if depth == 0i32 {
+                                let part: str = sig[item_start..p].trim().clone()
+                                if part.len() > 0u64 { out.push(move part) }
+                                return out
+                            }
+                        } else if ch == ',' && depth == 1i32 {
+                            let part: str = sig[item_start..p].trim().clone()
+                            if part.len() > 0u64 { out.push(move part) }
+                            item_start = p + 1u64
+                        }
+                        p += 1u64
+                    }
+                    return out
+                }
+            }
+            i += klen
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn doc_strip_attrs(s: str) -> str {
+    let n: u64 = s.len()
+    let pos: u64 = 0u64
+    loop {
+        while pos < n && doc_is_space(s.byte(pos)) { pos += 1u64 }
+        if pos >= n || s.byte(pos) != '@' {
+            break
+        }
+        pos += 1u64
+        while pos < n && doc_is_ident_char(s.byte(pos)) { pos += 1u64 }
+        if pos < n && s.byte(pos) == '(' {
+            let depth: i32 = 1i32
+            let in_str: bool = false
+            let esc: bool = false
+            pos += 1u64
+            while pos < n && depth > 0i32 {
+                let c: u8 = s.byte(pos)
+                if in_str {
+                    if esc { esc = false }
+                    else if c == '\\' { esc = true }
+                    else if c == '"' { in_str = false }
+                } else {
+                    if c == '"' { in_str = true }
+                    else if c == '(' { depth += 1i32 }
+                    else if c == ')' { depth -= 1i32 }
+                }
+                pos += 1u64
+            }
+        }
+    }
+    s[pos..n].trim().clone()
+}
+
+priv fn doc_read_word(s: str, mut pos: u64, allow_dot: bool) -> str {
+    let n: u64 = s.len()
+    while pos < n && doc_is_space(s.byte(pos)) { pos += 1u64 }
+    let start: u64 = pos
+    if pos < n && doc_is_ident_start(s.byte(pos)) {
+        pos += 1u64
+        while pos < n && (doc_is_ident_char(s.byte(pos)) || (allow_dot && s.byte(pos) == '.')) {
+            pos += 1u64
+        }
+    }
+    s[start..pos].clone()
+}
+
+priv fn doc_match_pub_decl(s: str) -> Option<(str, str)> {
+    let pos: u64 = 0u64
+    let vis: str = doc_read_word(s, mut pos, false)
+    if vis != "pub" {
+        return .None
+    }
+    let kw: str = doc_read_word(s, mut pos, false)
+    while kw == "shareable" || kw == "extern" || kw == "linear" {
+        kw = doc_read_word(s, mut pos, false)
+    }
+    let is_kind: bool = kw == "service"
+        || kw == "struct"
+        || kw == "enum"
+        || kw == "fn"
+        || kw == "const"
+        || kw == "layer"
+    if !is_kind {
+        return .None
+    }
+    let name: str = doc_read_word(s, mut pos, kw == "fn")
+    if name.len() == 0u64 {
+        return .None
+    }
+    .Some((move kw, move name))
+}
+
+priv fn doc_join_comments(parts: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p: str = parts[i].trim().clone()
+        if p.len() > 0u64 {
+            if b.len() > 0u64 {
+                b.push_byte(' ')
+            }
+            b.push_str(p)
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn doc_collapse_sig(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space: bool = true
+    let in_str: bool = false
+    let esc: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+            b.push_byte(c)
+            prev_space = false
+        } else if c == '"' {
+            in_str = true
+            b.push_byte(c)
+            prev_space = false
+        } else if doc_is_space(c) {
+            if !prev_space {
+                b.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            b.push_byte(c)
+            prev_space = false
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(b).trim().clone()
+}
+
+priv fn doc_push_item(
+    mut items: Vec<DocItem>,
+    pkg: str,
+    ns: str,
+    file_path: str,
+    line: u32,
+    move kind: str,
+    move name: str,
+    move signature: str,
+    move doc: str,
+    move needs: Vec<str>,
+    move fails: Vec<str>,
+) {
+    items.push(DocItem {
+        package: pkg.clone()
+        namespace_name: ns.clone()
+        kind: move kind
+        name: move name
+        signature: move signature
+        doc: move doc
+        needs: move needs
+        fails: move fails
+        file: file_path.clone()
+        line: line
+        methods: Vec.new<DocMethod>()
+    })
+}
+
+/// Extracts `///` doc comments and top-level `pub service|struct|enum|fn|const|layer` items
+/// from a Blood source string.
+pub fn extract_blood_docs(src: str, pkg_hint: str, file_path: str) -> Vec<DocItem> {
+    let lines: Vec<str> = doc_split_lines(src)
+    let items: Vec<DocItem> = Vec.new<DocItem>()
+    let ns: str = pkg_hint.clone()
+    let pending_docs: Vec<str> = Vec.new<str>()
+    let pending_method_docs: Vec<str> = Vec.new<str>()
+    let depth: i32 = 0i32
+    let in_service: bool = false
+    let svc_idx: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let raw: str = lines[i].clone()
+        let trimmed: str = raw.trim().clone()
+
+        if depth == 0i32 {
+            if trimmed.len() == 0u64 {
+                pending_docs.clear()
+                i += 1u64
+            } else if trimmed.starts_with("///") {
+                pending_docs.push(trimmed[3u64..trimmed.len()].trim().clone())
+                i += 1u64
+            } else if trimmed.starts_with("//") {
+                i += 1u64
+            } else if trimmed.starts_with("namespace ") {
+                let p: u64 = 10u64
+                let found_ns: str = doc_read_word(trimmed, mut p, true)
+                if found_ns.len() > 0u64 {
+                    ns = found_ns
+                }
+                pending_docs.clear()
+                i += 1u64
+            } else {
+                let body: str = doc_strip_attrs(trimmed)
+                if body.len() == 0u64 {
+                    i += 1u64
+                } else {
+                    let start_line: u32 = (i + 1u64).to_u32()
+                    let delta: i32 = doc_brace_delta(raw)
+                    match doc_match_pub_decl(body) {
+                        .Some((kind, name)) => {
+                            let doc_text: str = doc_join_comments(pending_docs)
+                            pending_docs.clear()
+                            let pkg_ref: str = if pkg_hint.len() > 0u64 { pkg_hint } else { ns }
+                            if kind == "fn" || kind == "layer" {
+                                let cur_sig: str = doc_strip_line_comment(body)
+                                let open_brace: Option<u64> = doc_find_body_brace(cur_sig)
+                                while open_brace is .None && i + 1u64 < lines.len() {
+                                    let nxt: str = lines[i + 1u64].trim().clone()
+                                    if nxt.len() == 0u64
+                                        || nxt.starts_with("///")
+                                        || nxt.starts_with("pub ")
+                                        || nxt.starts_with("priv ")
+                                        || nxt.starts_with("test ")
+                                    {
+                                        break
+                                    }
+                                    i += 1u64
+                                    delta += doc_brace_delta(lines[i])
+                                    cur_sig.push(" ")
+                                    cur_sig.push(doc_strip_line_comment(nxt))
+                                    open_brace = doc_find_body_brace(cur_sig)
+                                }
+                                let head: str = match open_brace {
+                                    .Some(bi) => cur_sig[0u64..bi].clone(),
+                                    .None => cur_sig.clone(),
+                                }
+                                let clean_sig: str = doc_collapse_sig(head)
+                                let needs_list: Vec<str> = doc_parse_clause_list(clean_sig, "needs")
+                                let fails_list: Vec<str> = doc_parse_clause_list(clean_sig, "fails")
+                                doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, move needs_list, move fails_list)
+                            } else if kind == "service" {
+                                let stripped: str = doc_strip_line_comment(body)
+                                let head: str = match doc_find_body_brace(stripped) {
+                                    .Some(bi) => stripped[0u64..bi].clone(),
+                                    .None => stripped.clone(),
+                                }
+                                let clean_sig: str = doc_collapse_sig(head)
+                                let needs_list: Vec<str> = doc_parse_clause_list(clean_sig, "needs")
+                                let fails_list: Vec<str> = doc_parse_clause_list(clean_sig, "fails")
+                                svc_idx = items.len()
+                                doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, move needs_list, move fails_list)
+                                if delta > 0i32 {
+                                    in_service = true
+                                    pending_method_docs.clear()
+                                }
+                            } else if kind == "struct" || kind == "enum" {
+                                let stripped: str = doc_strip_line_comment(body)
+                                let head: str = match doc_find_body_brace(stripped) {
+                                    .Some(bi) => stripped[0u64..bi].clone(),
+                                    .None => stripped.clone(),
+                                }
+                                let clean_sig: str = doc_collapse_sig(head)
+                                doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, Vec.new<str>(), Vec.new<str>())
+                            } else {
+                                let clean_sig: str = doc_collapse_sig(doc_strip_line_comment(body))
+                                doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, Vec.new<str>(), Vec.new<str>())
+                            }
+                        },
+                        .None => {
+                            pending_docs.clear()
+                        },
+                    }
+                    depth += delta
+                    if depth < 0i32 { depth = 0i32 }
+                    i += 1u64
+                }
+            }
+        } else {
+            if in_service && depth == 1i32 {
+                if trimmed.len() == 0u64 {
+                    pending_method_docs.clear()
+                } else if trimmed.starts_with("///") {
+                    pending_method_docs.push(trimmed[3u64..trimmed.len()].trim().clone())
+                } else if trimmed.starts_with("//") {
+                    ()
+                } else {
+                    let mbody: str = doc_strip_attrs(trimmed)
+                    if mbody.len() > 0u64 {
+                        let mpos: u64 = 0u64
+                        let first_w: str = doc_read_word(mbody, mut mpos, false)
+                        if first_w == "pub" {
+                            first_w = doc_read_word(mbody, mut mpos, false)
+                        }
+                        if first_w == "fn" {
+                            let mname: str = doc_read_word(mbody, mut mpos, false)
+                            if mname.len() > 0u64 {
+                                let mstrip: str = doc_strip_line_comment(mbody)
+                                let mhead: str = match doc_find_body_brace(mstrip) {
+                                    .Some(bi) => mstrip[0u64..bi].clone(),
+                                    .None => mstrip.clone(),
+                                }
+                                let msig: str = doc_collapse_sig(mhead)
+                                let mneeds: Vec<str> = doc_parse_clause_list(msig, "needs")
+                                let mfails: Vec<str> = doc_parse_clause_list(msig, "fails")
+                                let mdoc: str = doc_join_comments(pending_method_docs)
+                                items[svc_idx].methods.push(DocMethod {
+                                    name: move mname
+                                    signature: move msig
+                                    doc: move mdoc
+                                    needs: move mneeds
+                                    fails: move mfails
+                                })
+                            }
+                        }
+                        pending_method_docs.clear()
+                    }
+                }
+            }
+            depth += doc_brace_delta(raw)
+            if depth <= 0i32 {
+                depth = 0i32
+                in_service = false
+                pending_method_docs.clear()
+                pending_docs.clear()
+            }
+            i += 1u64
+        }
+    }
+    items
+}
+
+priv fn doc_push_str_array(mut b: std.bytes.Bytes, xs: Vec<str>) {
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { b.push_byte(',') }
+        json_push_str(mut b, xs[i])
+        i += 1u64
+    }
+    b.push_byte(']')
+}
+
+/// Serializes extracted `DocItem`s into RFC 8259 JSON matching `apiDocs.ts` fields.
+pub fn format_docs_json(items: Vec<DocItem>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items.len() * 192u64 + 64u64)
+    b.push_str("{\"count\":")
+    b.push_u64(items.len())
+    b.push_str(",\"items\":[")
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("{\"package\":")
+        json_push_str(mut b, items[i].package)
+        b.push_str(",\"namespace\":")
+        json_push_str(mut b, items[i].namespace_name)
+        b.push_str(",\"kind\":")
+        json_push_str(mut b, items[i].kind)
+        b.push_str(",\"name\":")
+        json_push_str(mut b, items[i].name)
+        b.push_str(",\"signature\":")
+        json_push_str(mut b, items[i].signature)
+        b.push_str(",\"doc\":")
+        json_push_str(mut b, items[i].doc)
+        b.push_str(",\"needs\":")
+        doc_push_str_array(mut b, items[i].needs)
+        b.push_str(",\"fails\":")
+        doc_push_str_array(mut b, items[i].fails)
+        b.push_str(",\"file\":")
+        json_push_str(mut b, items[i].file)
+        b.push_str(",\"line\":")
+        b.push_u64(items[i].line.to_u64())
+        if items[i].methods.len() > 0u64 {
+            b.push_str(",\"methods\":[")
+            let mi: u64 = 0u64
+            while mi < items[i].methods.len() {
+                if mi > 0u64 { b.push_byte(',') }
+                b.push_str("{\"name\":")
+                json_push_str(mut b, items[i].methods[mi].name)
+                b.push_str(",\"signature\":")
+                json_push_str(mut b, items[i].methods[mi].signature)
+                b.push_str(",\"doc\":")
+                json_push_str(mut b, items[i].methods[mi].doc)
+                b.push_str(",\"needs\":")
+                doc_push_str_array(mut b, items[i].methods[mi].needs)
+                b.push_str(",\"fails\":")
+                doc_push_str_array(mut b, items[i].methods[mi].fails)
+                b.push_byte('}')
+                mi += 1u64
+            }
+            b.push_byte(']')
+        }
+        b.push_byte('}')
+        i += 1u64
+    }
+    b.push_str("]}")
+    bytes_to_str_lossy(b)
+}
+
+priv fn doc_normalize_path(p: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.len())
+    let i: u64 = 0u64
+    while i < p.len() {
+        let c: u8 = p.byte(i)
+        b.push_byte(if c == '\\' { '/' } else { c })
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn doc_should_skip_file(rel: str) -> bool {
+    let base: str = pbase(rel)
+    if !base.ends_with(".blood") {
+        return true
+    }
+    base == "package.blood"
+        || base == "marrow.blood"
+        || base == "workspace.blood"
+        || base == "tests.blood"
+        || base.ends_with("_test.blood")
+        || base.ends_with("_tests.blood")
+        || base.ends_with("_spec.blood")
+}
+
+priv fn doc_resolve_package(file_path: str, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
+    let dir: str = pparent(file_path)
+    let visited: Vec<str> = Vec.new<str>()
+    let steps: u32 = 0u32
+    let found: str = ""
+    while dir.len() > 0u64 && steps < 16u32 {
+        match cache.lookup(dir) {
+            .Some(cached) => {
+                found = cached.clone()
+                break
+            },
+            .None => (),
+        }
+        visited.push(dir.clone())
+        let pf: str = pjoin(dir, "package.blood")
+        match fs_read_text(pf) {
+            .Some(txt) => {
+                let parsed: ParsedPkg = parse_package_blood(txt)
+                found = parsed.name
+                break
+            },
+            .None => (),
+        }
+        let up: str = pparent(dir)
+        if up == dir {
+            break
+        }
+        dir = up
+        steps += 1u32
+    }
+    let vi: u64 = 0u64
+    while vi < visited.len() {
+        cache.insert(visited[vi].clone(), found.clone())
+        vi += 1u64
+    }
+    found
+}
+
+priv fn doc_item_matches_symbol(item: DocItem, sym: str) -> bool {
+    if item.name == sym {
+        return true
+    }
+    let q_ns: str = "${item.namespace_name}.${item.name}"
+    if q_ns == sym {
+        return true
+    }
+    let q_pkg: str = "${item.package}.${item.name}"
+    q_pkg == sym
+}
+
+priv fn doc_clone_item(it: DocItem) -> DocItem {
+    let ms: Vec<DocMethod> = Vec.with_capacity<DocMethod>(it.methods.len())
+    let mi: u64 = 0u64
+    while mi < it.methods.len() {
+        ms.push(DocMethod {
+            name: it.methods[mi].name.clone()
+            signature: it.methods[mi].signature.clone()
+            doc: it.methods[mi].doc.clone()
+            needs: it.methods[mi].needs.clone()
+            fails: it.methods[mi].fails.clone()
+        })
+        mi += 1u64
+    }
+    DocItem {
+        package: it.package.clone()
+        namespace_name: it.namespace_name.clone()
+        kind: it.kind.clone()
+        name: it.name.clone()
+        signature: it.signature.clone()
+        doc: it.doc.clone()
+        needs: it.needs.clone()
+        fails: it.fails.clone()
+        file: it.file.clone()
+        line: it.line
+        methods: move ms
+    }
+}
+
+priv fn doc_print_item_detail(it: DocItem) needs { std.sys.Stdio } {
+    let qual: str = if it.namespace_name.len() > 0u64 {
+        "${it.namespace_name}.${it.name}"
+    } else {
+        it.name.clone()
+    }
+    out_line("${qual} (${it.kind}) — ${it.file}:${it.line}")
+    if it.doc.len() > 0u64 {
+        out_line(it.doc)
+    }
+    out_line("")
+    out_line("  ${it.signature}")
+    if it.methods.len() > 0u64 {
+        out_line("")
+        out_line("Methods (${it.methods.len()}):")
+        let mi: u64 = 0u64
+        while mi < it.methods.len() {
+            out_line("  ${it.methods[mi].signature}")
+            if it.methods[mi].doc.len() > 0u64 {
+                out_line("    ${it.methods[mi].doc}")
+            }
+            mi += 1u64
+        }
+    }
+}
+
+priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let root: str = "marrow"
+    let symbol: str = ""
+    let pkg_filter: str = ""
+    let out_file: str = ""
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--root" && i + 1u64 < args.len() {
+            i += 1u64
+            root = args[i].clone()
+        } else if a == "--symbol" && i + 1u64 < args.len() {
+            i += 1u64
+            symbol = args[i].clone()
+        } else if a == "--pkg" && i + 1u64 < args.len() {
+            i += 1u64
+            pkg_filter = args[i].clone()
+        } else if a == "--out" && i + 1u64 < args.len() {
+            i += 1u64
+            out_file = args[i].clone()
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            err_line("usage: marrow docs [--root <dir>] [--symbol <name>] [--pkg <name>] [--out <file.json>] [--json]")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    let targets: Vec<str> = Vec.new<str>()
+    if fs_is_dir(root) {
+        let rels: Vec<str> = Vec.new<str>()
+        collect_files_rec(root, "", mut rels)
+        let ri: u64 = 0u64
+        while ri < rels.len() {
+            if !doc_should_skip_file(rels[ri]) {
+                targets.push(pjoin(root, rels[ri]))
+            }
+            ri += 1u64
+        }
+    } else if fs_exists(root) && root.ends_with(".blood") {
+        targets.push(root.clone())
+    } else {
+        err_line("error: docs root not found: ${root}")
+        return 1u8
+    }
+
+    let pkg_cache: Map<str, str> = Map.new<str, str>()
+    let matched: Vec<DocItem> = Vec.new<DocItem>()
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let fp: str = targets[ti].clone()
+        match fs_read_text(fp) {
+            .Some(src) => {
+                let pkg_hint: str = doc_resolve_package(fp, mut pkg_cache)
+                let norm: str = doc_normalize_path(fp)
+                let file_items: Vec<DocItem> = extract_blood_docs(src, pkg_hint, norm)
+                let fi: u64 = 0u64
+                while fi < file_items.len() {
+                    let pkg_ok: bool = pkg_filter.len() == 0u64
+                        || file_items[fi].package == pkg_filter
+                        || file_items[fi].namespace_name == pkg_filter
+                    if pkg_ok {
+                        if symbol.len() == 0u64 || doc_item_matches_symbol(file_items[fi], symbol) {
+                            matched.push(doc_clone_item(file_items[fi]))
+                        } else if file_items[fi].kind == "service" {
+                            // Also match `<ns>.<Service>.<method>` or `<Service>.<method>`.
+                            let mi: u64 = 0u64
+                            while mi < file_items[fi].methods.len() {
+                                let mname: str = file_items[fi].methods[mi].name.clone()
+                                let short_q: str = "${file_items[fi].name}.${mname}"
+                                let full_q: str = "${file_items[fi].namespace_name}.${file_items[fi].name}.${mname}"
+                                if symbol == short_q || symbol == full_q {
+                                    matched.push(DocItem {
+                                        package: file_items[fi].package.clone()
+                                        namespace_name: "${file_items[fi].namespace_name}.${file_items[fi].name}"
+                                        kind: "fn"
+                                        name: move mname
+                                        signature: file_items[fi].methods[mi].signature.clone()
+                                        doc: file_items[fi].methods[mi].doc.clone()
+                                        needs: file_items[fi].methods[mi].needs.clone()
+                                        fails: file_items[fi].methods[mi].fails.clone()
+                                        file: file_items[fi].file.clone()
+                                        line: file_items[fi].line
+                                        methods: Vec.new<DocMethod>()
+                                    })
+                                }
+                                mi += 1u64
+                            }
+                        }
+                    }
+                    fi += 1u64
+                }
+            },
+            .None => (),
+        }
+        ti += 1u64
+    }
+
+    if out_file.len() > 0u64 {
+        let payload: str = format_docs_json(matched)
+        if !fs_write_text(out_file, payload) {
+            err_line("error: failed to write ${out_file}")
+            return 1u8
+        }
+        if as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":true,\"out\":")
+            json_push_str(mut jb, out_file)
+            jb.push_str(",\"count\":")
+            jb.push_u64(matched.len())
+            jb.push_byte('}')
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            out_line("wrote ${matched.len()} API docs items to ${out_file}")
+        }
+        return if symbol.len() > 0u64 && matched.len() == 0u64 { 1u8 } else { 0u8 }
+    }
+
+    if as_json {
+        out_line(format_docs_json(matched))
+        return if symbol.len() > 0u64 && matched.len() == 0u64 { 1u8 } else { 0u8 }
+    }
+
+    if symbol.len() > 0u64 {
+        if matched.len() == 0u64 {
+            err_line("error: symbol '${symbol}' not found under ${root}")
+            return 1u8
+        }
+        let mi: u64 = 0u64
+        while mi < matched.len() {
+            if mi > 0u64 { out_line("") }
+            doc_print_item_detail(matched[mi])
+            mi += 1u64
+        }
+        return 0u8
+    }
+
+    let si: u64 = 0u64
+    while si < matched.len() {
+        let qual: str = if matched[si].namespace_name.len() > 0u64 {
+            "${matched[si].namespace_name}.${matched[si].name}"
+        } else {
+            matched[si].name.clone()
+        }
+        if matched[si].doc.len() > 0u64 {
+            out_line("${qual} (${matched[si].kind}) — ${matched[si].doc}")
+        } else {
+            out_line("${qual} (${matched[si].kind}) — ${matched[si].file}:${matched[si].line}")
+        }
+        si += 1u64
+    }
+    out_line("${matched.len()} items extracted from ${targets.len()} files")
+    0u8
+}

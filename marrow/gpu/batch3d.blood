@@ -1,0 +1,953 @@
+namespace gpu
+
+// Exact Wave 5 3D GPU vertex, instance, beam, and decoupled PBR material
+// layouts (`WAVE5_MASTER_ABI.md` section 4, `WAVE5_RENDER_AUDIO.md` sections 4-5),
+// zero-allocation little-endian serializers, reusable `InstanceBatch` grouping,
+// 256-entry `MaterialLut` (`uMatLut`), and core-safe `WireframeBuilder` helpers.
+//
+// Pure Blood (`caps: []`, no `sys.SysC` dependency) so dedicated servers,
+// headless tests, and render passes share one canonical packing contract.
+
+/// Exact serialized byte stride of `MeshVertex` (`loc 0..4`, divisor `0`).
+pub const MESH_VERTEX_BYTES: u64 = 32u64
+
+/// Exact serialized byte stride of `MeshInstance` (`loc 5..11`, divisor `1`, one cache line).
+pub const MESH_INSTANCE_BYTES: u64 = 64u64
+
+/// Exact serialized byte stride of `BeamSegment` (`loc 0..4`, divisor `1`, 4-vertex strip).
+pub const BEAM_SEGMENT_BYTES: u64 = 48u64
+
+/// Exact serialized byte stride of `MaterialHint` (four contiguous `RGBA8` texels).
+pub const MATERIAL_HINT_BYTES: u64 = 16u64
+
+/// Maximum number of affine `mat3x4` bones stored in `BonePaletteUbo`.
+pub const BONE_PALETTE_MAX_BONES: u64 = 256u64
+
+/// Serialized byte size of one row-major affine `mat3x4` bone (`3 x vec4`).
+pub const BONE_MAT_BYTES: u64 = 48u64
+
+/// Total byte size of a full 256-bone `BonePaletteUbo` (`768 x vec4` = `12,288 B`).
+pub const BONE_PALETTE_BYTES: u64 = 12288u64
+
+/// Required `glBindBufferRange` byte alignment for `BonePaletteUbo` slices.
+pub const BONE_PALETTE_ALIGN: u64 = 256u64
+
+/// Sampler texture unit assigned to `uAtlas` (`SECT_TEX_ATLAS`).
+pub const SAMPLER_ATLAS_UNIT: i32 = 0i32
+
+/// Sampler texture unit assigned to `uMatLut` (`MaterialHint` `RGBA8` LUT).
+pub const SAMPLER_MAT_LUT_UNIT: i32 = 1i32
+
+/// Sampler texture unit assigned to `uLightmap` (host `16x16` lightmap texture).
+pub const SAMPLER_LIGHTMAP_UNIT: i32 = 2i32
+
+/// `MeshInstance.meta[2]` bit `0`: enable 4-bone linear-blend skinning via `BonePaletteUbo`.
+pub const MESH_FLAG_SKINNED: u16 = 1u16 << 0u16
+
+/// `MeshInstance.meta[2]` bit `1`: orient instance as a full spherical camera-facing billboard.
+pub const MESH_FLAG_BILLBOARD: u16 = 1u16 << 1u16
+
+/// `MeshInstance.meta[2]` bit `2`: orient instance as a Y-axis-locked cylindrical billboard.
+pub const MESH_FLAG_BILLBOARD_Y: u16 = 1u16 << 2u16
+
+/// `MeshInstance.meta[2]` bit `3`: discard fragments with `albedo.a < 0.1` in forward pass.
+pub const MESH_FLAG_CUTOUT: u16 = 1u16 << 3u16
+
+/// `MeshInstance.meta[2]` bit `4`: skip Minecraft directional face shading in forward pass.
+pub const MESH_FLAG_UNSHADED: u16 = 1u16 << 4u16
+
+/// `BeamSegment.uv_flags[0]` mode `0`: world-unit thickness beam with HDR core falloff.
+pub const BEAM_WORLD_WIDTH: u16 = 0u16
+
+/// `BeamSegment.uv_flags[0]` bit `0`: screen-space pixel-width analytical-SDF AA line.
+pub const BEAM_PIXEL_WIDTH: u16 = 1u16 << 0u16
+
+/// `BeamSegment.uv_flags[0]` bit `1`: enable dashed stipple using `glow_or_dash` as period.
+pub const BEAM_XRAY_DASH: u16 = 1u16 << 1u16
+
+/// `BeamSegment.uv_flags[0]` bit `2`: boost beam core intensity for additive HDR bloom.
+pub const BEAM_ADDITIVE_HDR: u16 = 1u16 << 2u16
+
+/// Mask selecting the fallback 5-bit shader material ID in `MaterialHint.pbr_params[3]`.
+pub const MAT_ID_MASK: u8 = 0x1Fu8
+
+/// `MaterialHint.pbr_params[3]` bit `5`: refractive translucent surface hint.
+pub const MAT_FLAG_REFRACT: u8 = 1u8 << 5u8
+
+/// `MaterialHint.pbr_params[3]` bit `6`: vertex-waving foliage or fluid hint.
+pub const MAT_FLAG_WAVING: u8 = 1u8 << 6u8
+
+/// `MaterialHint.pbr_params[3]` bit `7`: bypass block/sky lightmap attenuation (fullbright).
+pub const MAT_FLAG_FULLBRIGHT: u8 = 1u8 << 7u8
+
+/// Number of `MaterialHint` entries stored in `MaterialLut`.
+pub const MAT_LUT_ENTRIES: u64 = 256u64
+
+/// Total byte size of a packed `MaterialLut` (`256 * 16 = 4,096 B`).
+pub const MAT_LUT_BYTES: u64 = 4096u64
+
+/// Width in `RGBA8` texels of the packed `256`-entry `uMatLut` texture (`64` hints per row).
+pub const MAT_LUT_TEX_WIDTH: u32 = 256u32
+
+/// Height in `RGBA8` texels of the packed `256`-entry `uMatLut` texture (`4` rows of `64` hints).
+pub const MAT_LUT_TEX_HEIGHT: u32 = 4u32
+
+priv const AXIS_COLOR_X: u32 = 0xE04040FFu32
+priv const AXIS_COLOR_Y: u32 = 0x40D060FFu32
+priv const AXIS_COLOR_Z: u32 = 0x4080F0FFu32
+priv const CHUNK_SIZE_F64: f64 = 16.0f64
+priv const MAX_CHUNK_RINGS: u64 = 4096u64
+
+/// Converts a canonical `0xRRGGBBAA` color into little-endian `0xAABBGGRR` so
+/// serialized bytes hold `[r, g, b, a]` for normalized `GL_UNSIGNED_BYTE` attributes.
+pub fn pack_rgba_le(rgba: u32) -> u32 {
+    let r: u32 = (rgba >> 24u32) & 0xFFu32
+    let g: u32 = (rgba >> 16u32) & 0xFFu32
+    let b: u32 = (rgba >> 8u32) & 0xFFu32
+    let a: u32 = rgba & 0xFFu32
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+/// Encodes a linear HDR emissive multiplier into unsigned `Q3.5` fixed point (`0.0..7.96875`).
+/// Non-positive and `NaN` values map to `0`; values above `7.96875` saturate to `255`.
+pub fn encode_hdr_q3_5(intensity: f32) -> u8 {
+    let max_val: f32 = 255.0f32 / 32.0f32
+    let clamped: f32 = math.clamp_f32(intensity, 0.0f32, max_val)
+    let scaled: f32 = std.f32.floor(clamped * 32.0f32 + 0.5f32)
+    math.clamp_f32(scaled, 0.0f32, 255.0f32).to_u8()
+}
+
+/// Exact 32-byte static or skeletal mesh vertex (`loc 0..4`, divisor `0`).
+@repr(C) @derive(Copy)
+pub struct MeshVertex {
+    /// Model-space position in block units (`loc 0`: `vec3`, offset `0`, `12 B`).
+    pub pos: [f32; 3],
+    /// Octahedral normal `(nx, ny)` and tangent `(tx, ty)` (`loc 1`: norm `i16x4`, offset `12`, `8 B`).
+    pub oct_norm_tan: [i16; 4],
+    /// Normalized `[0..65535]` local UV (`loc 2`: norm `u16x2`, offset `20`, `4 B`).
+    pub uv: [u16; 2],
+    /// Four bone palette indices (`loc 3`: `IPointer` `u8x4`, offset `24`, `4 B`; `0` for rigid).
+    pub joints: [u8; 4],
+    /// Four normalized bone weights summing to `255` (`loc 4`: norm `u8x4`, offset `28`, `4 B`).
+    pub weights: [u8; 4],
+}
+
+/// Exact 64-byte (one cache line) per-instance record (`loc 5..11`, divisor `1`).
+@repr(C) @derive(Copy)
+pub struct MeshInstance {
+    /// Camera-relative `(x, y, z)` in `f32` plus `scale_x` (`loc 5`: `vec4`, offset `0`, `16 B`).
+    pub rel_pos_sx: [f32; 4],
+    /// Unit orientation quaternion `(qx, qy, qz, qw)` (`loc 6`: `vec4`, offset `16`, `16 B`).
+    pub quat: [f32; 4],
+    /// Non-uniform `(scale_y, scale_z)` (`loc 7`: `vec2`, offset `32`, `8 B`).
+    pub scale_yz: [f32; 2],
+    /// Normalized atlas UV sub-rect `(u0, v0, u1, v1)` (`loc 8`: norm `u16x4`, offset `40`, `8 B`).
+    pub uv_rect: [u16; 4],
+    /// Packed little-endian `u8[4]` RGBA tint (`loc 9`: norm `u8x4`, offset `48`, `4 B`).
+    pub rgba_le: u32,
+    /// `(block_light, sky_light, emissive, ao_or_rough)` (`loc 10`: norm `u8x4`, offset `52`, `4 B`).
+    pub light_mat: [u8; 4],
+    /// `(bone_base, mat_hint_id, flags, pad)` (`loc 11`: `IPointer` `u16x4`, offset `56`, `8 B`).
+    pub meta: [u16; 4],
+}
+
+/// Returns an unrotated, unit-scale, full-UV, white `MeshInstance` at the camera origin.
+pub fn MeshInstance.identity() -> MeshInstance {
+    MeshInstance {
+        rel_pos_sx: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        scale_yz: [1.0f32, 1.0f32],
+        uv_rect: [0u16, 0u16, 65535u16, 65535u16],
+        rgba_le: 0xFFFFFFFFu32,
+        light_mat: [240u8, 240u8, 0u8, 255u8],
+        meta: [0u16, 0u16, 0u16, 0u16],
+    }
+}
+
+/// Exact 48-byte camera-facing beam or wireframe line segment (`loc 0..4`, divisor `1`).
+@repr(C) @derive(Copy)
+pub struct BeamSegment {
+    /// Camera-relative segment start position (`loc 0.xyz`, offset `0`, `12 B`).
+    pub rel_start: [f32; 3],
+    /// World-unit thickness (`BEAM_WORLD_WIDTH`) or pixel width (`BEAM_PIXEL_WIDTH`) (`loc 0.w`, offset `12`, `4 B`).
+    pub width: f32,
+    /// Camera-relative segment end position (`loc 1.xyz`, offset `16`, `12 B`).
+    pub rel_end: [f32; 3],
+    /// HDR core glow multiplier or dash period in pixels/blocks (`loc 1.w`, offset `28`, `4 B`).
+    pub glow_or_dash: f32,
+    /// Packed little-endian `u8[4]` RGBA color at start (`loc 2`: norm `u8x4`, offset `32`, `4 B`).
+    pub rgba_start: u32,
+    /// Packed little-endian `u8[4]` RGBA color at end (`loc 3`: norm `u8x4`, offset `36`, `4 B`).
+    pub rgba_end: u32,
+    /// `(flags, u_scroll, v_scale, pad)` (`loc 4`: `IPointer` `u16x4`, offset `40`, `8 B`).
+    pub uv_flags: [u16; 4],
+}
+
+/// Exact 16-byte decoupled PBR and emissive hint stored as 4 contiguous `RGBA8` texels in `uMatLut`.
+@repr(C) @derive(Copy, Eq)
+pub struct MaterialHint {
+    /// Linear emissive RGB tint and `Q3.5` HDR intensity in byte `3` (offset `0`, `4 B`).
+    pub emissive_rgba: [u8; 4],
+    /// `(roughness, metallic, subsurface, flags_mat5)` (offset `4`, `4 B`).
+    pub pbr_params: [u8; 4],
+    /// Signed texel offset `(du, dv)` in `SECT_TEX_ATLAS` to optional `_n` normal sprite (offset `8`, `4 B`).
+    pub normal_uv_delta: [i16; 2],
+    /// Colored block-light RGB tint and dielectric `F0` override (`0` = default `0.04`, offset `12`, `4 B`).
+    pub light_color_f0: [u8; 4],
+}
+
+/// Returns a zeroed neutral `MaterialHint` (no emissive output, zero PBR overrides).
+pub fn MaterialHint.zero() -> MaterialHint {
+    MaterialHint {
+        emissive_rgba: [0u8; 4],
+        pbr_params: [0u8; 4],
+        normal_uv_delta: [0i16; 2],
+        light_color_f0: [0u8; 4],
+    }
+}
+
+priv fn put_i16_le(mut out: [u8], at: u64, v: i16) {
+    wire.put_u16_le(mut out, at, v.to_u16())
+}
+
+priv fn get_i16_le(b: [u8], at: u64) -> i16 {
+    wire.get_u16_le(b, at).to_i16()
+}
+
+/// Serializes one `MeshVertex` (`32 B`) in exact little-endian layout into `out` at `off`.
+/// Performs zero heap allocations. Traps if `off + 32 > out.len()`.
+pub fn write_mesh_vertex_le(mut out: [u8], off: u64, v: MeshVertex) {
+    wire.put_f32_le(mut out, off + 0u64, v.pos[0])
+    wire.put_f32_le(mut out, off + 4u64, v.pos[1])
+    wire.put_f32_le(mut out, off + 8u64, v.pos[2])
+    put_i16_le(mut out, off + 12u64, v.oct_norm_tan[0])
+    put_i16_le(mut out, off + 14u64, v.oct_norm_tan[1])
+    put_i16_le(mut out, off + 16u64, v.oct_norm_tan[2])
+    put_i16_le(mut out, off + 18u64, v.oct_norm_tan[3])
+    wire.put_u16_le(mut out, off + 20u64, v.uv[0])
+    wire.put_u16_le(mut out, off + 22u64, v.uv[1])
+    out[off + 24u64] = v.joints[0]
+    out[off + 25u64] = v.joints[1]
+    out[off + 26u64] = v.joints[2]
+    out[off + 27u64] = v.joints[3]
+    out[off + 28u64] = v.weights[0]
+    out[off + 29u64] = v.weights[1]
+    out[off + 30u64] = v.weights[2]
+    out[off + 31u64] = v.weights[3]
+}
+
+/// Reads one `32 B` little-endian `MeshVertex` from `bytes` at `off`, or `.None` if truncated.
+pub fn read_mesh_vertex_le(bytes: [u8], off: u64) -> Option<MeshVertex> {
+    if off > bytes.len() || bytes.len() - off < MESH_VERTEX_BYTES {
+        return .None
+    }
+    .Some(MeshVertex {
+        pos: [
+            wire.get_f32_le(bytes, off + 0u64),
+            wire.get_f32_le(bytes, off + 4u64),
+            wire.get_f32_le(bytes, off + 8u64),
+        ],
+        oct_norm_tan: [
+            get_i16_le(bytes, off + 12u64),
+            get_i16_le(bytes, off + 14u64),
+            get_i16_le(bytes, off + 16u64),
+            get_i16_le(bytes, off + 18u64),
+        ],
+        uv: [
+            wire.get_u16_le(bytes, off + 20u64),
+            wire.get_u16_le(bytes, off + 22u64),
+        ],
+        joints: [
+            bytes[off + 24u64],
+            bytes[off + 25u64],
+            bytes[off + 26u64],
+            bytes[off + 27u64],
+        ],
+        weights: [
+            bytes[off + 28u64],
+            bytes[off + 29u64],
+            bytes[off + 30u64],
+            bytes[off + 31u64],
+        ],
+    })
+}
+
+/// Serializes an already camera-relative `MeshInstance` (`64 B`) in exact little-endian
+/// layout into `out` at `off`. Performs zero heap allocations. Traps if `off + 64 > out.len()`.
+pub fn write_mesh_instance_rel_le(mut out: [u8], off: u64, inst: MeshInstance) {
+    wire.put_f32_le(mut out, off + 0u64, inst.rel_pos_sx[0])
+    wire.put_f32_le(mut out, off + 4u64, inst.rel_pos_sx[1])
+    wire.put_f32_le(mut out, off + 8u64, inst.rel_pos_sx[2])
+    wire.put_f32_le(mut out, off + 12u64, inst.rel_pos_sx[3])
+    wire.put_f32_le(mut out, off + 16u64, inst.quat[0])
+    wire.put_f32_le(mut out, off + 20u64, inst.quat[1])
+    wire.put_f32_le(mut out, off + 24u64, inst.quat[2])
+    wire.put_f32_le(mut out, off + 28u64, inst.quat[3])
+    wire.put_f32_le(mut out, off + 32u64, inst.scale_yz[0])
+    wire.put_f32_le(mut out, off + 36u64, inst.scale_yz[1])
+    wire.put_u16_le(mut out, off + 40u64, inst.uv_rect[0])
+    wire.put_u16_le(mut out, off + 42u64, inst.uv_rect[1])
+    wire.put_u16_le(mut out, off + 44u64, inst.uv_rect[2])
+    wire.put_u16_le(mut out, off + 46u64, inst.uv_rect[3])
+    wire.put_u32_le(mut out, off + 48u64, inst.rgba_le)
+    out[off + 52u64] = inst.light_mat[0]
+    out[off + 53u64] = inst.light_mat[1]
+    out[off + 54u64] = inst.light_mat[2]
+    out[off + 55u64] = inst.light_mat[3]
+    wire.put_u16_le(mut out, off + 56u64, inst.meta[0])
+    wire.put_u16_le(mut out, off + 58u64, inst.meta[1])
+    wire.put_u16_le(mut out, off + 60u64, inst.meta[2])
+    wire.put_u16_le(mut out, off + 62u64, inst.meta[3])
+}
+
+/// Serializes one `MeshInstance` (`64 B`) into `out` at `off`, computing
+/// `rel_pos = (world_pos - cam_pos)` in `f64` before narrowing to `f32` to avoid
+/// jitter far from the world origin. Preserves `inst.rel_pos_sx[3]` (`scale_x`).
+/// Performs zero heap allocations. Traps if `off + 64 > out.len()`.
+pub fn write_mesh_instance_le(
+    mut out: [u8],
+    off: u64,
+    inst: MeshInstance,
+    world_pos: [f64; 3],
+    cam_pos: [f64; 3],
+) {
+    let rel: MeshInstance = MeshInstance {
+        rel_pos_sx: [
+            (world_pos[0] - cam_pos[0]).to_f32(),
+            (world_pos[1] - cam_pos[1]).to_f32(),
+            (world_pos[2] - cam_pos[2]).to_f32(),
+            inst.rel_pos_sx[3],
+        ],
+        quat: inst.quat,
+        scale_yz: inst.scale_yz,
+        uv_rect: inst.uv_rect,
+        rgba_le: inst.rgba_le,
+        light_mat: inst.light_mat,
+        meta: inst.meta,
+    }
+    write_mesh_instance_rel_le(mut out, off, rel)
+}
+
+/// Reads one `64 B` little-endian `MeshInstance` from `bytes` at `off`, or `.None` if truncated.
+pub fn read_mesh_instance_le(bytes: [u8], off: u64) -> Option<MeshInstance> {
+    if off > bytes.len() || bytes.len() - off < MESH_INSTANCE_BYTES {
+        return .None
+    }
+    .Some(MeshInstance {
+        rel_pos_sx: [
+            wire.get_f32_le(bytes, off + 0u64),
+            wire.get_f32_le(bytes, off + 4u64),
+            wire.get_f32_le(bytes, off + 8u64),
+            wire.get_f32_le(bytes, off + 12u64),
+        ],
+        quat: [
+            wire.get_f32_le(bytes, off + 16u64),
+            wire.get_f32_le(bytes, off + 20u64),
+            wire.get_f32_le(bytes, off + 24u64),
+            wire.get_f32_le(bytes, off + 28u64),
+        ],
+        scale_yz: [
+            wire.get_f32_le(bytes, off + 32u64),
+            wire.get_f32_le(bytes, off + 36u64),
+        ],
+        uv_rect: [
+            wire.get_u16_le(bytes, off + 40u64),
+            wire.get_u16_le(bytes, off + 42u64),
+            wire.get_u16_le(bytes, off + 44u64),
+            wire.get_u16_le(bytes, off + 46u64),
+        ],
+        rgba_le: wire.get_u32_le(bytes, off + 48u64),
+        light_mat: [
+            bytes[off + 52u64],
+            bytes[off + 53u64],
+            bytes[off + 54u64],
+            bytes[off + 55u64],
+        ],
+        meta: [
+            wire.get_u16_le(bytes, off + 56u64),
+            wire.get_u16_le(bytes, off + 58u64),
+            wire.get_u16_le(bytes, off + 60u64),
+            wire.get_u16_le(bytes, off + 62u64),
+        ],
+    })
+}
+
+/// Serializes one camera-relative `BeamSegment` (`48 B`) in exact little-endian layout
+/// into `out` at `off`. Performs zero heap allocations. Traps if `off + 48 > out.len()`.
+pub fn write_beam_segment_le(mut out: [u8], off: u64, seg: BeamSegment) {
+    wire.put_f32_le(mut out, off + 0u64, seg.rel_start[0])
+    wire.put_f32_le(mut out, off + 4u64, seg.rel_start[1])
+    wire.put_f32_le(mut out, off + 8u64, seg.rel_start[2])
+    wire.put_f32_le(mut out, off + 12u64, seg.width)
+    wire.put_f32_le(mut out, off + 16u64, seg.rel_end[0])
+    wire.put_f32_le(mut out, off + 20u64, seg.rel_end[1])
+    wire.put_f32_le(mut out, off + 24u64, seg.rel_end[2])
+    wire.put_f32_le(mut out, off + 28u64, seg.glow_or_dash)
+    wire.put_u32_le(mut out, off + 32u64, seg.rgba_start)
+    wire.put_u32_le(mut out, off + 36u64, seg.rgba_end)
+    wire.put_u16_le(mut out, off + 40u64, seg.uv_flags[0])
+    wire.put_u16_le(mut out, off + 42u64, seg.uv_flags[1])
+    wire.put_u16_le(mut out, off + 44u64, seg.uv_flags[2])
+    wire.put_u16_le(mut out, off + 46u64, seg.uv_flags[3])
+}
+
+/// Reads one `48 B` little-endian `BeamSegment` from `bytes` at `off`, or `.None` if truncated.
+pub fn read_beam_segment_le(bytes: [u8], off: u64) -> Option<BeamSegment> {
+    if off > bytes.len() || bytes.len() - off < BEAM_SEGMENT_BYTES {
+        return .None
+    }
+    .Some(BeamSegment {
+        rel_start: [
+            wire.get_f32_le(bytes, off + 0u64),
+            wire.get_f32_le(bytes, off + 4u64),
+            wire.get_f32_le(bytes, off + 8u64),
+        ],
+        width: wire.get_f32_le(bytes, off + 12u64),
+        rel_end: [
+            wire.get_f32_le(bytes, off + 16u64),
+            wire.get_f32_le(bytes, off + 20u64),
+            wire.get_f32_le(bytes, off + 24u64),
+        ],
+        glow_or_dash: wire.get_f32_le(bytes, off + 28u64),
+        rgba_start: wire.get_u32_le(bytes, off + 32u64),
+        rgba_end: wire.get_u32_le(bytes, off + 36u64),
+        uv_flags: [
+            wire.get_u16_le(bytes, off + 40u64),
+            wire.get_u16_le(bytes, off + 42u64),
+            wire.get_u16_le(bytes, off + 44u64),
+            wire.get_u16_le(bytes, off + 46u64),
+        ],
+    })
+}
+
+/// Serializes one `MaterialHint` (`16 B`) in exact little-endian layout into `out` at `off`.
+/// Performs zero heap allocations. Traps if `off + 16 > out.len()`.
+pub fn write_material_hint_le(mut out: [u8], off: u64, hint: MaterialHint) {
+    out[off + 0u64] = hint.emissive_rgba[0]
+    out[off + 1u64] = hint.emissive_rgba[1]
+    out[off + 2u64] = hint.emissive_rgba[2]
+    out[off + 3u64] = hint.emissive_rgba[3]
+    out[off + 4u64] = hint.pbr_params[0]
+    out[off + 5u64] = hint.pbr_params[1]
+    out[off + 6u64] = hint.pbr_params[2]
+    out[off + 7u64] = hint.pbr_params[3]
+    put_i16_le(mut out, off + 8u64, hint.normal_uv_delta[0])
+    put_i16_le(mut out, off + 10u64, hint.normal_uv_delta[1])
+    out[off + 12u64] = hint.light_color_f0[0]
+    out[off + 13u64] = hint.light_color_f0[1]
+    out[off + 14u64] = hint.light_color_f0[2]
+    out[off + 15u64] = hint.light_color_f0[3]
+}
+
+/// Reads one `16 B` little-endian `MaterialHint` from `bytes` at `off`, or `.None` if truncated.
+pub fn read_material_hint_le(bytes: [u8], off: u64) -> Option<MaterialHint> {
+    if off > bytes.len() || bytes.len() - off < MATERIAL_HINT_BYTES {
+        return .None
+    }
+    .Some(MaterialHint {
+        emissive_rgba: [
+            bytes[off + 0u64],
+            bytes[off + 1u64],
+            bytes[off + 2u64],
+            bytes[off + 3u64],
+        ],
+        pbr_params: [
+            bytes[off + 4u64],
+            bytes[off + 5u64],
+            bytes[off + 6u64],
+            bytes[off + 7u64],
+        ],
+        normal_uv_delta: [
+            get_i16_le(bytes, off + 8u64),
+            get_i16_le(bytes, off + 10u64),
+        ],
+        light_color_f0: [
+            bytes[off + 12u64],
+            bytes[off + 13u64],
+            bytes[off + 14u64],
+            bytes[off + 15u64],
+        ],
+    })
+}
+
+/// 256-entry decoupled PBR material hint table backing `uMatLut` (`4,096 B` packed `RGBA8`).
+pub struct MaterialLut {
+    /// Stored `MaterialHint` records indexed by `mat_hint_id` (`0..255`).
+    pub entries: Vec<MaterialHint>,
+    /// True when at least one entry changed since creation or `mark_clean`.
+    pub dirty: bool,
+}
+
+/// Allocates a `MaterialLut` with all `256` entries initialized to `MaterialHint.zero()`.
+pub fn MaterialLut.new() -> MaterialLut {
+    MaterialLut {
+        entries: Vec.filled<MaterialHint>(MAT_LUT_ENTRIES, MaterialHint.zero()),
+        dirty: true,
+    }
+}
+
+/// Registers a compact PBR hint at slot `id` (`0..255`).
+/// When `emissive > 0`, sets white linear emissive RGB `[255, 255, 255]` with `Q3.5`
+/// HDR intensity `emissive`; when `0`, sets `[0, 0, 0, 0]`. Performs zero heap allocations.
+pub fn MaterialLut.register_hint(
+    mut lut: MaterialLut,
+    id: u8,
+    emissive: u8,
+    roughness: u8,
+    metallic: u8,
+    subsurface: u8,
+    flags: u8,
+) {
+    let em_rgb: u8 = if emissive > 0u8 { 255u8 } else { 0u8 }
+    lut.entries[id.to_u64()] = MaterialHint {
+        emissive_rgba: [em_rgb, em_rgb, em_rgb, emissive],
+        pbr_params: [roughness, metallic, subsurface, flags],
+        normal_uv_delta: [0i16, 0i16],
+        light_color_f0: [0u8, 0u8, 0u8, 0u8],
+    }
+    lut.dirty = true
+}
+
+/// Registers a full 16-byte `MaterialHint` (including colored emissive RGB, normal-map
+/// texel delta, and block-light tint / `F0`) at slot `id` (`0..255`). Zero allocations.
+pub fn MaterialLut.register_hint_full(mut lut: MaterialLut, id: u8, hint: MaterialHint) {
+    lut.entries[id.to_u64()] = hint
+    lut.dirty = true
+}
+
+/// Returns the `MaterialHint` stored at slot `id` (`0..255`).
+pub fn MaterialLut.get(lut: MaterialLut, id: u8) -> MaterialHint {
+    lut.entries[id.to_u64()]
+}
+
+/// Clears `lut.dirty` after uploading `uMatLut` to OpenGL.
+pub fn MaterialLut.mark_clean(mut lut: MaterialLut) {
+    lut.dirty = false
+}
+
+/// Packs up to `256` contiguous `16 B` `MaterialHint` entries into `out` (`RGBA8` row-major,
+/// `MAT_LUT_TEX_WIDTH x MAT_LUT_TEX_HEIGHT` = `256x4`). Returns the number of bytes written.
+/// Performs zero heap allocations.
+pub fn MaterialLut.pack_lut_rgba8_into(lut: MaterialLut, mut out: [u8]) -> u64 {
+    let cap_entries: u64 = out.len() / MATERIAL_HINT_BYTES
+    let n: u64 = std.num.min<u64>(lut.entries.len(), std.num.min<u64>(MAT_LUT_ENTRIES, cap_entries))
+    let i: u64 = 0u64
+    while i < n {
+        write_material_hint_le(mut out, i * MATERIAL_HINT_BYTES, lut.entries[i])
+        i += 1u64
+    }
+    n * MATERIAL_HINT_BYTES
+}
+
+/// Allocates and returns the tightly packed `4,096 B` `RGBA8` buffer for `uMatLut`
+/// (`256` entries x `16 B`, uploadable as `256x4` `GL_RGBA8` with nearest filtering).
+pub fn MaterialLut.pack_lut_rgba8(lut: MaterialLut) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(MAT_LUT_BYTES, 0u8)
+    let _ = lut.pack_lut_rgba8_into(mut out.view_of_mut())
+    out
+}
+
+/// Contiguous run of packed `64 B` `MeshInstance` records sharing one `mesh_id`.
+@derive(Copy, Eq)
+pub struct MeshDrawGroup {
+    /// Dense mesh handle identifying the shared vertex and index buffers.
+    pub mesh_id: u32,
+    /// Starting byte offset inside `InstanceBatch.bytes` (always a multiple of `64`).
+    pub byte_offset: u64,
+    /// Number of contiguous `MeshInstance` records in this draw call.
+    pub instance_count: u32,
+}
+
+/// Reusable instanced-mesh submission buffer that groups `64 B` `MeshInstance`
+/// records by `mesh_id` into contiguous draw runs with zero per-frame allocations
+/// once capacity is reserved.
+pub struct InstanceBatch {
+    /// Grouped, tightly packed `64 B` `MeshInstance` byte stream populated by `group`.
+    pub bytes: Vec<u8>,
+    /// Contiguous draw groups inside `bytes` populated by `group`.
+    pub groups: Vec<MeshDrawGroup>,
+    /// Total number of queued instances since the last `clear`.
+    pub count: u32,
+    /// Unsorted staging buffer filled by `push` / `push_rel`.
+    priv staging: Vec<u8>,
+    /// Packed `(mesh_id << 32) | insertion_index` sort keys preserving insertion stability.
+    priv keys: Vec<u64>,
+    /// True while pushed `mesh_id` values remain monotonically non-decreasing.
+    priv sorted: bool,
+    /// `mesh_id` of the most recently pushed instance.
+    priv last_mesh_id: u32,
+}
+
+/// Creates an empty `InstanceBatch` with zero initial heap capacity.
+pub fn InstanceBatch.new() -> InstanceBatch {
+    InstanceBatch {
+        bytes: Vec.new<u8>(),
+        groups: Vec.new<MeshDrawGroup>(),
+        count: 0u32,
+        staging: Vec.new<u8>(),
+        keys: Vec.new<u64>(),
+        sorted: true,
+        last_mesh_id: 0u32,
+    }
+}
+
+/// Creates an empty `InstanceBatch` pre-sized to hold `inst_cap` instances without
+/// further heap allocations across `push`, `group`, and `clear`.
+pub fn InstanceBatch.with_capacity(inst_cap: u64) -> InstanceBatch {
+    let byte_cap: u64 = inst_cap * MESH_INSTANCE_BYTES
+    InstanceBatch {
+        bytes: Vec.with_capacity<u8>(byte_cap),
+        groups: Vec.with_capacity<MeshDrawGroup>(inst_cap),
+        count: 0u32,
+        staging: Vec.with_capacity<u8>(byte_cap),
+        keys: Vec.with_capacity<u64>(inst_cap),
+        sorted: true,
+        last_mesh_id: 0u32,
+    }
+}
+
+/// Clears all queued instances and draw groups while retaining allocated buffer capacity.
+pub fn InstanceBatch.clear(mut batch: InstanceBatch) {
+    batch.bytes.clear()
+    batch.groups.clear()
+    batch.staging.clear()
+    batch.keys.clear()
+    batch.count = 0u32
+    batch.sorted = true
+    batch.last_mesh_id = 0u32
+}
+
+priv fn extend_zeros(mut buf: Vec<u8>, n: u64) -> u64 {
+    let start: u64 = buf.len()
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(0u8)
+        i += 1u64
+    }
+    start
+}
+
+/// Appends one camera-relative `MeshInstance` tagged with `mesh_id`.
+/// Call `group` before uploading `batch.bytes` and iterating `batch.groups`.
+pub fn InstanceBatch.push_rel(mut batch: InstanceBatch, mesh_id: u32, inst: MeshInstance) {
+    let idx: u64 = batch.count.to_u64()
+    if idx > 0u64 && mesh_id < batch.last_mesh_id {
+        batch.sorted = false
+    }
+    batch.last_mesh_id = mesh_id
+    let off: u64 = extend_zeros(mut batch.staging, MESH_INSTANCE_BYTES)
+    write_mesh_instance_rel_le(mut batch.staging.view_of_mut(), off, inst)
+    batch.keys.push((mesh_id.to_u64() << 32u64) | idx)
+    batch.count += 1u32
+}
+
+/// Appends one `MeshInstance` tagged with `mesh_id`, performing `f64 -> f32`
+/// camera-relative position subtraction `(world_pos - cam_pos)`.
+pub fn InstanceBatch.push(
+    mut batch: InstanceBatch,
+    mesh_id: u32,
+    inst: MeshInstance,
+    world_pos: [f64; 3],
+    cam_pos: [f64; 3],
+) {
+    let rel: MeshInstance = MeshInstance {
+        rel_pos_sx: [
+            (world_pos[0] - cam_pos[0]).to_f32(),
+            (world_pos[1] - cam_pos[1]).to_f32(),
+            (world_pos[2] - cam_pos[2]).to_f32(),
+            inst.rel_pos_sx[3],
+        ],
+        quat: inst.quat,
+        scale_yz: inst.scale_yz,
+        uv_rect: inst.uv_rect,
+        rgba_le: inst.rgba_le,
+        light_mat: inst.light_mat,
+        meta: inst.meta,
+    }
+    batch.push_rel(mesh_id, rel)
+}
+
+priv fn sift_down_u64(mut a: [u64], start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let pick: u64 = root
+        if a[pick] < a[child] {
+            pick = child
+        }
+        if child + 1u64 < end && a[pick] < a[child + 1u64] {
+            pick = child + 1u64
+        }
+        if pick == root {
+            return
+        }
+        let tmp: u64 = a[root]
+        a[root] = a[pick]
+        a[pick] = tmp
+        root = pick
+    }
+}
+
+priv fn heapsort_u64(mut a: [u64]) {
+    let n: u64 = a.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_u64(mut a, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u64 = a[0]
+        a[0] = a[end]
+        a[end] = tmp
+        sift_down_u64(mut a, 0u64, end)
+    }
+}
+
+/// Groups all queued instances by `mesh_id` (stably preserving insertion order within
+/// each mesh), packs them into `batch.bytes`, and populates `batch.groups`.
+/// Returns the number of contiguous draw groups. Performs zero heap allocations when
+/// capacity was pre-reserved via `with_capacity`.
+pub fn InstanceBatch.group(mut batch: InstanceBatch) -> u32 {
+    batch.bytes.clear()
+    batch.groups.clear()
+    let n: u64 = batch.count.to_u64()
+    if n == 0u64 {
+        return 0u32
+    }
+    if !batch.sorted {
+        heapsort_u64(mut batch.keys.view_of_mut())
+        batch.sorted = true
+    }
+    let src: [u8] = batch.staging.view_of()
+    let cur_mesh: u32 = (batch.keys[0] >> 32u64).to_u32()
+    let cur_off: u64 = 0u64
+    let cur_count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let key: u64 = batch.keys[i]
+        let mid: u32 = (key >> 32u64).to_u32()
+        let src_idx: u64 = key & 0xFFFF_FFFFu64
+        let src_off: u64 = src_idx * MESH_INSTANCE_BYTES
+        let b: u64 = 0u64
+        while b < MESH_INSTANCE_BYTES {
+            batch.bytes.push(src[src_off + b])
+            b += 1u64
+        }
+        if mid != cur_mesh {
+            batch.groups.push(MeshDrawGroup {
+                mesh_id: cur_mesh,
+                byte_offset: cur_off,
+                instance_count: cur_count,
+            })
+            cur_mesh = mid
+            cur_off = i * MESH_INSTANCE_BYTES
+            cur_count = 1u32
+        } else {
+            cur_count += 1u32
+        }
+        i += 1u64
+    }
+    batch.groups.push(MeshDrawGroup {
+        mesh_id: cur_mesh,
+        byte_offset: cur_off,
+        instance_count: cur_count,
+    })
+    batch.groups.len().to_u32()
+}
+
+/// Reusable builder for packed `48 B` `BeamSegment` wireframes, selection cages,
+/// chunk borders, axis gizmos, and HDR laser beams (zero `glLineWidth` usage).
+pub struct WireframeBuilder {
+    /// Tightly packed little-endian `48 B` `BeamSegment` records.
+    pub bytes: Vec<u8>,
+    /// Number of segments appended since creation or `clear`.
+    pub segment_count: u32,
+    /// Camera world position subtracted in `f64` from world-space line endpoints.
+    pub cam_pos: [f64; 3],
+}
+
+/// Creates an empty `WireframeBuilder` anchored at camera origin `(0, 0, 0)`.
+pub fn WireframeBuilder.new() -> WireframeBuilder {
+    WireframeBuilder {
+        bytes: Vec.new<u8>(),
+        segment_count: 0u32,
+        cam_pos: [0.0f64, 0.0f64, 0.0f64],
+    }
+}
+
+/// Creates an empty `WireframeBuilder` pre-sized for `seg_cap` segments (`seg_cap * 48 B`).
+pub fn WireframeBuilder.with_capacity(seg_cap: u64) -> WireframeBuilder {
+    WireframeBuilder {
+        bytes: Vec.with_capacity<u8>(seg_cap * BEAM_SEGMENT_BYTES),
+        segment_count: 0u32,
+        cam_pos: [0.0f64, 0.0f64, 0.0f64],
+    }
+}
+
+/// Resets the builder for a new frame anchored at `cam_pos`, retaining buffer capacity.
+pub fn WireframeBuilder.begin(mut b: WireframeBuilder, cam_pos: [f64; 3]) {
+    b.bytes.clear()
+    b.segment_count = 0u32
+    b.cam_pos = cam_pos
+}
+
+/// Clears all emitted segments while keeping `cam_pos` and allocated buffer capacity.
+pub fn WireframeBuilder.clear(mut b: WireframeBuilder) {
+    b.bytes.clear()
+    b.segment_count = 0u32
+}
+
+/// Appends one pre-packed camera-relative `BeamSegment` (`48 B`).
+pub fn WireframeBuilder.push_segment(mut b: WireframeBuilder, seg: BeamSegment) {
+    let off: u64 = extend_zeros(mut b.bytes, BEAM_SEGMENT_BYTES)
+    write_beam_segment_le(mut b.bytes.view_of_mut(), off, seg)
+    b.segment_count += 1u32
+}
+
+/// Appends one world-space pixel-width wireframe line segment in canonical `0xRRGGBBAA` color.
+pub fn WireframeBuilder.push_line(
+    mut b: WireframeBuilder,
+    start_world: [f64; 3],
+    end_world: [f64; 3],
+    rgba: u32,
+    width_px: f32,
+    flags: u16,
+) {
+    let col: u32 = pack_rgba_le(rgba)
+    let seg: BeamSegment = BeamSegment {
+        rel_start: [
+            (start_world[0] - b.cam_pos[0]).to_f32(),
+            (start_world[1] - b.cam_pos[1]).to_f32(),
+            (start_world[2] - b.cam_pos[2]).to_f32(),
+        ],
+        width: width_px,
+        rel_end: [
+            (end_world[0] - b.cam_pos[0]).to_f32(),
+            (end_world[1] - b.cam_pos[1]).to_f32(),
+            (end_world[2] - b.cam_pos[2]).to_f32(),
+        ],
+        glow_or_dash: 0.0f32,
+        rgba_start: col,
+        rgba_end: col,
+        uv_flags: [flags | BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
+    }
+    b.push_segment(seg)
+}
+
+/// Appends one world-space HDR beam segment with `width_world` thickness (in blocks),
+/// `glow` core boost multiplier, and canonical `0xRRGGBBAA` start/end colors.
+pub fn WireframeBuilder.push_beam(
+    mut b: WireframeBuilder,
+    start_world: [f64; 3],
+    end_world: [f64; 3],
+    width_world: f32,
+    glow: f32,
+    rgba_start: u32,
+    rgba_end: u32,
+) {
+    let seg: BeamSegment = BeamSegment {
+        rel_start: [
+            (start_world[0] - b.cam_pos[0]).to_f32(),
+            (start_world[1] - b.cam_pos[1]).to_f32(),
+            (start_world[2] - b.cam_pos[2]).to_f32(),
+        ],
+        width: width_world,
+        rel_end: [
+            (end_world[0] - b.cam_pos[0]).to_f32(),
+            (end_world[1] - b.cam_pos[1]).to_f32(),
+            (end_world[2] - b.cam_pos[2]).to_f32(),
+        ],
+        glow_or_dash: glow,
+        rgba_start: pack_rgba_le(rgba_start),
+        rgba_end: pack_rgba_le(rgba_end),
+        uv_flags: [BEAM_WORLD_WIDTH | BEAM_ADDITIVE_HDR, 0u16, 0u16, 0u16],
+    }
+    b.push_segment(seg)
+}
+
+/// Appends the 12 edges of an axis-aligned wireframe box `[min_x..max_x] x [min_y..max_y]
+/// x [min_z..max_z]` in canonical `0xRRGGBBAA` color (for selection cages and bounds).
+pub fn push_line_box(
+    mut b: WireframeBuilder,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    rgba: u32,
+    width_px: f32,
+) {
+    let f: u16 = BEAM_PIXEL_WIDTH
+    // Bottom ring (4 edges at min_y).
+    b.push_line([min_x, min_y, min_z], [max_x, min_y, min_z], rgba, width_px, f)
+    b.push_line([max_x, min_y, min_z], [max_x, min_y, max_z], rgba, width_px, f)
+    b.push_line([max_x, min_y, max_z], [min_x, min_y, max_z], rgba, width_px, f)
+    b.push_line([min_x, min_y, max_z], [min_x, min_y, min_z], rgba, width_px, f)
+    // Top ring (4 edges at max_y).
+    b.push_line([min_x, max_y, min_z], [max_x, max_y, min_z], rgba, width_px, f)
+    b.push_line([max_x, max_y, min_z], [max_x, max_y, max_z], rgba, width_px, f)
+    b.push_line([max_x, max_y, max_z], [min_x, max_y, max_z], rgba, width_px, f)
+    b.push_line([min_x, max_y, max_z], [min_x, max_y, min_z], rgba, width_px, f)
+    // Vertical corner pillars (4 edges).
+    b.push_line([min_x, min_y, min_z], [min_x, max_y, min_z], rgba, width_px, f)
+    b.push_line([max_x, min_y, min_z], [max_x, max_y, min_z], rgba, width_px, f)
+    b.push_line([max_x, min_y, max_z], [max_x, max_y, max_z], rgba, width_px, f)
+    b.push_line([min_x, min_y, max_z], [min_x, max_y, max_z], rgba, width_px, f)
+}
+
+/// Appends the outer `16x16` chunk boundary cage for `(chunk_x, chunk_z)` across
+/// `[min_y, max_y]` (12 edges) plus horizontal sub-chunk rings every `16` blocks
+/// strictly inside `(min_y, max_y)`. No-op when `min_y` or `max_y` is non-finite
+/// or `max_y <= min_y`.
+pub fn push_chunk_border(
+    mut b: WireframeBuilder,
+    chunk_x: i32,
+    chunk_z: i32,
+    min_y: f64,
+    max_y: f64,
+    rgba: u32,
+    width_px: f32,
+) {
+    if !std.f64.is_finite(min_y) || !std.f64.is_finite(max_y) || max_y <= min_y {
+        return
+    }
+    let x0: f64 = chunk_x.to_i64().to_f64() * CHUNK_SIZE_F64
+    let z0: f64 = chunk_z.to_i64().to_f64() * CHUNK_SIZE_F64
+    let x1: f64 = x0 + CHUNK_SIZE_F64
+    let z1: f64 = z0 + CHUNK_SIZE_F64
+    push_line_box(mut b, x0, min_y, z0, x1, max_y, z1, rgba, width_px)
+    let y: f64 = min_y + CHUNK_SIZE_F64
+    let rings: u64 = 0u64
+    while y < max_y && rings < MAX_CHUNK_RINGS {
+        let f: u16 = BEAM_PIXEL_WIDTH
+        b.push_line([x0, y, z0], [x1, y, z0], rgba, width_px, f)
+        b.push_line([x1, y, z0], [x1, y, z1], rgba, width_px, f)
+        b.push_line([x1, y, z1], [x0, y, z1], rgba, width_px, f)
+        b.push_line([x0, y, z1], [x0, y, z0], rgba, width_px, f)
+        y += CHUNK_SIZE_F64
+        rings += 1u64
+    }
+}
+
+/// Appends a 3-axis RGB orientation gizmo (`+X` red, `+Y` green, `+Z` blue) of `length`
+/// blocks rooted at `(origin_x, origin_y, origin_z)`.
+pub fn push_axis_gizmo(
+    mut b: WireframeBuilder,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    length: f64,
+    width_px: f32,
+) {
+    let o: [f64; 3] = [origin_x, origin_y, origin_z]
+    let f: u16 = BEAM_PIXEL_WIDTH
+    b.push_line(o, [origin_x + length, origin_y, origin_z], AXIS_COLOR_X, width_px, f)
+    b.push_line(o, [origin_x, origin_y + length, origin_z], AXIS_COLOR_Y, width_px, f)
+    b.push_line(o, [origin_x, origin_y, origin_z + length], AXIS_COLOR_Z, width_px, f)
+}

@@ -1,0 +1,359 @@
+namespace gpu
+
+// Pure-Blood `1024x1024` (`256` slots x `64x64` px) LRU cache tracker for
+// `uItemSheet` 3D item/block/fluid icon tiles (`WAVE5_MASTER_ABI.md` section 4.1).
+//
+// Maps `resource_key: u64 -> slot: u8` (`0..255`) in O(1) using a fixed
+// 512-bucket open-addressed hash table (with backward-shift deletion, zero
+// tombstones) and an intrusive 256-slot doubly-linked LRU list. Performs zero
+// heap allocations after `ItemIconAtlas.new()`.
+
+/// Width and height of the square `uItemSheet` atlas texture in pixels.
+pub const ICON_ATLAS_SIZE: u32 = 1024u32
+
+/// Width and height of one `2x` supersampled icon tile in pixels.
+pub const ICON_TILE_SIZE: u32 = 64u32
+
+/// Number of tile columns and rows (`1024 / 64 = 16`).
+pub const ICON_ATLAS_GRID: u32 = 16u32
+
+/// Total number of cached icon slots (`16 * 16 = 256`).
+pub const ICON_ATLAS_SLOTS: u64 = 256u64
+
+/// Normalized UV width and height of one tile (`64 / 1024 = 0.0625`).
+pub const ICON_UV_STEP: f32 = 0.0625f32
+
+priv const ICON_SLOT_MASK: u64 = 255u64
+priv const ICON_HASH_CAP: u64 = 512u64
+priv const ICON_HASH_MASK: u64 = 511u64
+priv const ICON_NONE: u16 = 0xFFFFu16
+
+/// Returns normalized `(u0, v0, u1, v1)` float UV coordinates in `[0.0, 1.0]`
+/// for atlas tile `slot` (`0..255`).
+pub fn icon_slot_uv(slot: u8) -> (f32, f32, f32, f32) {
+    let col: f32 = (slot & 15u8).to_f32()
+    let row: f32 = (slot >> 4u8).to_f32()
+    let u0: f32 = col * ICON_UV_STEP
+    let v0: f32 = row * ICON_UV_STEP
+    (u0, v0, u0 + ICON_UV_STEP, v0 + ICON_UV_STEP)
+}
+
+/// Returns normalized `[0..65535]` `u16` UV coordinates `(u0, v0, u1, v1)` for
+/// `slot` (`0..255`), matching `UiInstance` tile attributes without overflow.
+pub fn icon_slot_uv_u16(slot: u8) -> (u16, u16, u16, u16) {
+    let col: u32 = (slot & 15u8).to_u32()
+    let row: u32 = (slot >> 4u8).to_u32()
+    let u0: u16 = (col * 4096u32).to_u16()
+    let v0: u16 = (row * 4096u32).to_u16()
+    let u1_raw: u32 = (col + 1u32) * 4096u32
+    let v1_raw: u32 = (row + 1u32) * 4096u32
+    let u1: u16 = if u1_raw >= 65535u32 { 65535u16 } else { u1_raw.to_u16() }
+    let v1: u16 = if v1_raw >= 65535u32 { 65535u16 } else { v1_raw.to_u16() }
+    (u0, v0, u1, v1)
+}
+
+/// Returns the `(x, y, w, h)` pixel rectangle inside `1024x1024` `uItemSheet` for `slot`.
+pub fn icon_slot_rect_px(slot: u8) -> (i32, i32, i32, i32) {
+    let col: i32 = (slot & 15u8).to_i32()
+    let row: i32 = (slot >> 4u8).to_i32()
+    let tile: i32 = ICON_TILE_SIZE.to_i32()
+    (col * tile, row * tile, tile, tile)
+}
+
+@overflow(wrap)
+priv fn mix_key(k: u64) -> u64 {
+    let x: u64 = k ^ (k >> 30u64)
+    x = x * 0xBF58_476D_1CE4_E5B9u64
+    x = x ^ (x >> 27u64)
+    x = x * 0x94D0_49BB_1331_11EBu64
+    x ^ (x >> 31u64)
+}
+
+priv fn hash_bucket(key: u64) -> u64 {
+    mix_key(key) & ICON_HASH_MASK
+}
+
+@overflow(wrap)
+priv fn next_generation(gen: u32) -> u32 {
+    gen + 1u32
+}
+
+/// O(1), zero-allocation-after-init 256-slot LRU cache tracker mapping
+/// `resource_key: u64` values to `64x64` tiles in a `1024x1024` icon atlas.
+pub struct ItemIconAtlas {
+    /// Resource key currently stored in each slot `0..255`.
+    priv keys: Vec<u64>,
+    /// True when slot `0..255` currently holds a live key (allows `0` as a valid key).
+    priv occupied: Vec<bool>,
+    /// Intrusive LRU previous-slot links (`ICON_NONE` at MRU head).
+    priv prev: Vec<u16>,
+    /// Intrusive LRU next-slot links (`ICON_NONE` at LRU tail).
+    priv next: Vec<u16>,
+    /// 512-entry open-addressed hash table storing slot indices (`ICON_NONE` when empty).
+    priv buckets: Vec<u16>,
+    /// Fixed 256-entry FIFO ring holding slots queued for host/GPU icon baking.
+    priv bake_slots: Vec<u8>,
+    /// Deduplication flag per slot so each slot appears at most once in `bake_slots`.
+    priv pending_bake: Vec<bool>,
+    /// Read cursor inside `bake_slots` (`0..255`).
+    priv bake_head: u16,
+    /// Number of entries currently stored inside `bake_slots` (`0..256`).
+    priv bake_len: u16,
+    /// Most-recently-used slot index (`ICON_NONE` when empty).
+    priv lru_head: u16,
+    /// Least-recently-used slot index (`ICON_NONE` when empty).
+    priv lru_tail: u16,
+    /// Number of occupied slots (`0..256`).
+    pub used: u16,
+    /// Monotonic generation counter incremented by `invalidate` (e.g. resource-pack reload).
+    pub generation: u32,
+    /// Total cache hits recorded across `touch` and `lookup`.
+    pub hits: u64,
+    /// Total cache misses recorded across `touch` and `lookup`.
+    pub misses: u64,
+    /// Total LRU evictions performed when inserting into a full 256-slot atlas.
+    pub evictions: u64,
+}
+
+/// Allocates an empty `ItemIconAtlas` with all backing tables pre-sized for `256` slots.
+pub fn ItemIconAtlas.new() -> ItemIconAtlas {
+    ItemIconAtlas {
+        keys: Vec.filled<u64>(ICON_ATLAS_SLOTS, 0u64),
+        occupied: Vec.filled<bool>(ICON_ATLAS_SLOTS, false),
+        prev: Vec.filled<u16>(ICON_ATLAS_SLOTS, ICON_NONE),
+        next: Vec.filled<u16>(ICON_ATLAS_SLOTS, ICON_NONE),
+        buckets: Vec.filled<u16>(ICON_HASH_CAP, ICON_NONE),
+        bake_slots: Vec.filled<u8>(ICON_ATLAS_SLOTS, 0u8),
+        pending_bake: Vec.filled<bool>(ICON_ATLAS_SLOTS, false),
+        bake_head: 0u16,
+        bake_len: 0u16,
+        lru_head: ICON_NONE,
+        lru_tail: ICON_NONE,
+        used: 0u16,
+        generation: 0u32,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    }
+}
+
+priv fn table_find(atlas: ItemIconAtlas, key: u64) -> Option<u8> {
+    let idx: u64 = hash_bucket(key)
+    let steps: u64 = 0u64
+    while steps < ICON_HASH_CAP {
+        let entry: u16 = atlas.buckets[idx]
+        if entry == ICON_NONE {
+            return .None
+        }
+        if atlas.keys[entry.to_u64()] == key {
+            return .Some(entry.to_u8())
+        }
+        idx = (idx + 1u64) & ICON_HASH_MASK
+        steps += 1u64
+    }
+    .None
+}
+
+priv fn table_insert(mut atlas: ItemIconAtlas, key: u64, slot: u8) {
+    let idx: u64 = hash_bucket(key)
+    let steps: u64 = 0u64
+    while steps < ICON_HASH_CAP {
+        if atlas.buckets[idx] == ICON_NONE {
+            atlas.buckets[idx] = slot.to_u16()
+            return
+        }
+        idx = (idx + 1u64) & ICON_HASH_MASK
+        steps += 1u64
+    }
+}
+
+priv fn table_remove(mut atlas: ItemIconAtlas, key: u64) {
+    let idx: u64 = hash_bucket(key)
+    let steps: u64 = 0u64
+    let found: bool = false
+    while steps < ICON_HASH_CAP {
+        let entry: u16 = atlas.buckets[idx]
+        if entry == ICON_NONE {
+            break
+        }
+        if atlas.keys[entry.to_u64()] == key {
+            found = true
+            break
+        }
+        idx = (idx + 1u64) & ICON_HASH_MASK
+        steps += 1u64
+    }
+    if !found {
+        return
+    }
+    let hole: u64 = idx
+    let cur: u64 = (hole + 1u64) & ICON_HASH_MASK
+    while atlas.buckets[cur] != ICON_NONE {
+        let entry: u16 = atlas.buckets[cur]
+        let home: u64 = hash_bucket(atlas.keys[entry.to_u64()])
+        let dist_cur: u64 = (cur + ICON_HASH_CAP - home) & ICON_HASH_MASK
+        let dist_hole: u64 = (cur + ICON_HASH_CAP - hole) & ICON_HASH_MASK
+        if dist_cur >= dist_hole {
+            atlas.buckets[hole] = entry
+            hole = cur
+        }
+        cur = (cur + 1u64) & ICON_HASH_MASK
+    }
+    atlas.buckets[hole] = ICON_NONE
+}
+
+priv fn lru_remove(mut atlas: ItemIconAtlas, s: u16) {
+    let su: u64 = s.to_u64()
+    let p: u16 = atlas.prev[su]
+    let n: u16 = atlas.next[su]
+    if p != ICON_NONE {
+        atlas.next[p.to_u64()] = n
+    } else {
+        atlas.lru_head = n
+    }
+    if n != ICON_NONE {
+        atlas.prev[n.to_u64()] = p
+    } else {
+        atlas.lru_tail = p
+    }
+    atlas.prev[su] = ICON_NONE
+    atlas.next[su] = ICON_NONE
+}
+
+priv fn lru_push_front(mut atlas: ItemIconAtlas, s: u16) {
+    let su: u64 = s.to_u64()
+    let old_head: u16 = atlas.lru_head
+    atlas.prev[su] = ICON_NONE
+    atlas.next[su] = old_head
+    if old_head != ICON_NONE {
+        atlas.prev[old_head.to_u64()] = s
+    } else {
+        atlas.lru_tail = s
+    }
+    atlas.lru_head = s
+}
+
+priv fn lru_move_front(mut atlas: ItemIconAtlas, s: u16) {
+    if atlas.lru_head == s {
+        return
+    }
+    lru_remove(mut atlas, s)
+    lru_push_front(mut atlas, s)
+}
+
+priv fn bake_enqueue(mut atlas: ItemIconAtlas, slot: u8) {
+    let su: u64 = slot.to_u64()
+    if atlas.pending_bake[su] {
+        return
+    }
+    atlas.pending_bake[su] = true
+    let tail: u64 = (atlas.bake_head.to_u64() + atlas.bake_len.to_u64()) & ICON_SLOT_MASK
+    atlas.bake_slots[tail] = slot
+    atlas.bake_len += 1u16
+}
+
+/// Returns the cached slot for `resource_key` without updating LRU recency or queueing a bake.
+pub fn ItemIconAtlas.get_slot(atlas: ItemIconAtlas, resource_key: u64) -> Option<u8> {
+    table_find(atlas, resource_key)
+}
+
+/// Returns the number of slots currently queued for icon baking.
+pub fn ItemIconAtlas.pending_bake_count(atlas: ItemIconAtlas) -> u32 {
+    atlas.bake_len.to_u32()
+}
+
+/// Returns `true` when at least one icon bake request awaits `drain_bake_queue`.
+pub fn ItemIconAtlas.has_pending_bakes(atlas: ItemIconAtlas) -> bool {
+    atlas.bake_len > 0u16
+}
+
+/// Looks up `resource_key`, returning `(slot, was_hit)`.
+/// On a hit, promotes `slot` to most-recently-used. On a miss, allocates the next free
+/// slot (or evicts the least-recently-used slot when all `256` slots are occupied),
+/// promotes it to most-recently-used, and queues a deduplicated bake request for `slot`.
+/// Performs zero heap allocations.
+pub fn ItemIconAtlas.touch(mut atlas: ItemIconAtlas, resource_key: u64) -> (u8, bool) {
+    if table_find(atlas, resource_key) is .Some(slot) {
+        lru_move_front(mut atlas, slot.to_u16())
+        atlas.hits += 1u64
+        return (slot, true)
+    }
+    atlas.misses += 1u64
+    if atlas.used.to_u64() < ICON_ATLAS_SLOTS {
+        let slot: u8 = atlas.used.to_u8()
+        let su: u64 = slot.to_u64()
+        atlas.used += 1u16
+        atlas.keys[su] = resource_key
+        atlas.occupied[su] = true
+        table_insert(mut atlas, resource_key, slot)
+        lru_push_front(mut atlas, slot.to_u16())
+        bake_enqueue(mut atlas, slot)
+        return (slot, false)
+    }
+    let victim_u16: u16 = atlas.lru_tail
+    let victim: u8 = victim_u16.to_u8()
+    let vu: u64 = victim_u16.to_u64()
+    let old_key: u64 = atlas.keys[vu]
+    table_remove(mut atlas, old_key)
+    atlas.keys[vu] = resource_key
+    table_insert(mut atlas, resource_key, victim)
+    lru_move_front(mut atlas, victim_u16)
+    atlas.evictions += 1u64
+    bake_enqueue(mut atlas, victim)
+    (victim, false)
+}
+
+/// Looks up `resource_key` in the LRU cache (allocating/evicting and queueing a bake
+/// request on miss) and returns its normalized `(u0, v0, u1, v1)` float UV rectangle
+/// inside the `1024x1024` atlas. Performs zero heap allocations.
+pub fn ItemIconAtlas.lookup(mut atlas: ItemIconAtlas, resource_key: u64) -> (f32, f32, f32, f32) {
+    let res: (u8, bool) = atlas.touch(resource_key)
+    icon_slot_uv(res.0)
+}
+
+/// Drains up to `out.len()` pending `(slot, resource_key)` bake requests in FIFO order
+/// and returns the count written. If a queued slot was evicted and reassigned before
+/// draining, emits only its latest `resource_key`. Performs zero heap allocations.
+pub fn ItemIconAtlas.drain_bake_queue(mut atlas: ItemIconAtlas, mut out: [(u8, u64)]) -> u32 {
+    let cap: u64 = out.len()
+    let written: u64 = 0u64
+    while written < cap && atlas.bake_len > 0u16 {
+        let head: u64 = atlas.bake_head.to_u64()
+        let slot: u8 = atlas.bake_slots[head]
+        atlas.bake_head = ((head + 1u64) & ICON_SLOT_MASK).to_u16()
+        atlas.bake_len -= 1u16
+        let su: u64 = slot.to_u64()
+        if atlas.pending_bake[su] && atlas.occupied[su] {
+            atlas.pending_bake[su] = false
+            out[written] = (slot, atlas.keys[su])
+            written += 1u64
+        }
+    }
+    written.to_u32()
+}
+
+/// Clears all cached slots and pending bake requests and bumps `generation` (for
+/// resource-pack reloads). Preserves cumulative hit/miss/eviction counters and
+/// performs zero heap allocations.
+pub fn ItemIconAtlas.invalidate(mut atlas: ItemIconAtlas) {
+    let i: u64 = 0u64
+    while i < ICON_ATLAS_SLOTS {
+        atlas.keys[i] = 0u64
+        atlas.occupied[i] = false
+        atlas.prev[i] = ICON_NONE
+        atlas.next[i] = ICON_NONE
+        atlas.pending_bake[i] = false
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < ICON_HASH_CAP {
+        atlas.buckets[j] = ICON_NONE
+        j += 1u64
+    }
+    atlas.bake_head = 0u16
+    atlas.bake_len = 0u16
+    atlas.lru_head = ICON_NONE
+    atlas.lru_tail = ICON_NONE
+    atlas.used = 0u16
+    atlas.generation = next_generation(atlas.generation)
+}

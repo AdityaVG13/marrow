@@ -296,3 +296,566 @@ test "bloom_dim scales 1/2..1/64 and clamps at 1" {
     assert bloom_dim(1i32, 0u64) == 1i32
     assert bloom_dim(3i32, 5u64) == 1i32
 }
+
+test "GpuPipeline.offline returns zeroed non-ready pipeline without SysC" {
+    let g: GpuPipeline = GpuPipeline.offline()
+    assert !g.ready
+    assert g.vendor_hash == 0u64
+    assert g.cache_dir.is_empty()
+    assert g.width == 0i32
+    assert g.height == 0i32
+    assert !g.depth_is_rbo
+    assert g.fs_vao == 0u32
+    assert g.ubo_buf == 0u32
+    assert g.wrap_fbo == 0u32
+    assert g.hdr_fbo == 0u32
+    assert g.last_error.is_empty()
+    assert g.last_gpu_ns == 0u64
+    assert g.programs_cached == 0u32
+    assert g.programs_compiled == 0u32
+}
+
+test "3D GPU structs match exact ABI sizes and little-endian byte layouts" {
+    assert std.mem.size_of<MeshVertex>() == 32u64
+    assert std.mem.size_of<MeshInstance>() == 64u64
+    assert std.mem.size_of<BeamSegment>() == 48u64
+    assert std.mem.size_of<MaterialHint>() == 16u64
+    assert MESH_VERTEX_BYTES == 32u64
+    assert MESH_INSTANCE_BYTES == 64u64
+    assert BEAM_SEGMENT_BYTES == 48u64
+    assert MATERIAL_HINT_BYTES == 16u64
+    assert BONE_PALETTE_MAX_BONES * BONE_MAT_BYTES == BONE_PALETTE_BYTES
+    assert BONE_PALETTE_UBO_SLOT == 6u32
+    assert BLOOD_UBO_ALT_SLOT == 7u32
+
+    // Color & Q3.5 HDR helpers.
+    assert pack_rgba_le(0x11223344u32) == 0x44332211u32
+    assert encode_hdr_q3_5(-1.0f32) == 0u8
+    assert encode_hdr_q3_5(0.0f32) == 0u8
+    assert encode_hdr_q3_5(std.f32.NAN) == 0u8
+    assert encode_hdr_q3_5(1.0f32) == 32u8
+    assert encode_hdr_q3_5(2.5f32) == 80u8
+    assert encode_hdr_q3_5(99.0f32) == 255u8
+
+    // MeshVertex (32 B) at non-zero offset with negative i16 values.
+    let vbuf: [u8; 40] = [0xAAu8; 40]
+    let v: MeshVertex = MeshVertex {
+        pos: [1.5f32, -2.25f32, 3.0f32],
+        oct_norm_tan: [32767i16, -32768i16, -1234i16, 567i16],
+        uv: [100u16, 65000u16],
+        joints: [0u8, 12u8, 63u8, 255u8],
+        weights: [128u8, 64u8, 63u8, 0u8],
+    }
+    write_mesh_vertex_le(mut vbuf, 4u64, v)
+    assert vbuf[3] == 0xAAu8
+    assert vbuf[36] == 0xAAu8
+    assert vbuf[4 + 12] == 0xFFu8 && vbuf[4 + 13] == 0x7Fu8
+    assert vbuf[4 + 14] == 0x00u8 && vbuf[4 + 15] == 0x80u8
+    assert vbuf[4 + 24] == 0u8 && vbuf[4 + 27] == 255u8
+    assert vbuf[4 + 28] == 128u8 && vbuf[4 + 31] == 0u8
+    let .Some(vr) = read_mesh_vertex_le(vbuf, 4u64) else { assert false; return }
+    assert vr.pos[0] == 1.5f32 && vr.pos[1] == -2.25f32 && vr.pos[2] == 3.0f32
+    assert vr.oct_norm_tan[0] == 32767i16 && vr.oct_norm_tan[1] == -32768i16
+    assert vr.oct_norm_tan[2] == -1234i16 && vr.oct_norm_tan[3] == 567i16
+    assert vr.uv[0] == 100u16 && vr.uv[1] == 65000u16
+    assert vr.joints[2] == 63u8 && vr.weights[2] == 63u8
+    assert read_mesh_vertex_le(vbuf, 12u64) is .None
+
+    // MeshInstance (64 B) with high-precision f64 -> f32 camera-relative subtraction.
+    let ibuf: [u8; 72] = [0xBBu8; 72]
+    let inst: MeshInstance = MeshInstance {
+        rel_pos_sx: [999.0f32, 999.0f32, 999.0f32, 2.0f32],
+        quat: [0.0f32, 0.70710677f32, 0.0f32, 0.70710677f32],
+        scale_yz: [1.5f32, 0.5f32],
+        uv_rect: [4096u16, 8192u16, 12288u16, 16384u16],
+        rgba_le: pack_rgba_le(0xDC1F3AFFu32),
+        light_mat: [240u8, 160u8, 32u8, 200u8],
+        meta: [12u16, 42u16, MESH_FLAG_SKINNED | MESH_FLAG_CUTOUT, 7u16],
+    }
+    let world_pos: [f64; 3] = [1_000_000.125f64, 64.5f64, -2_500_000.75f64]
+    let cam_pos: [f64; 3] = [1_000_000.0f64, 64.0f64, -2_500_001.0f64]
+    write_mesh_instance_le(mut ibuf, 4u64, inst, world_pos, cam_pos)
+    assert ibuf[3] == 0xBBu8 && ibuf[68] == 0xBBu8
+    // RGBA bytes at offset 48 must be [0xDC, 0x1F, 0x3A, 0xFF].
+    assert ibuf[4 + 48] == 0xDCu8 && ibuf[4 + 49] == 0x1Fu8
+    assert ibuf[4 + 50] == 0x3Au8 && ibuf[4 + 51] == 0xFFu8
+    let .Some(ir) = read_mesh_instance_le(ibuf, 4u64) else { assert false; return }
+    assert ir.rel_pos_sx[0] == 0.125f32
+    assert ir.rel_pos_sx[1] == 0.5f32
+    assert ir.rel_pos_sx[2] == 0.25f32
+    assert ir.rel_pos_sx[3] == 2.0f32
+    assert ir.scale_yz[0] == 1.5f32 && ir.scale_yz[1] == 0.5f32
+    assert ir.uv_rect[0] == 4096u16 && ir.uv_rect[3] == 16384u16
+    assert ir.light_mat[0] == 240u8 && ir.light_mat[3] == 200u8
+    assert ir.meta[0] == 12u16 && ir.meta[1] == 42u16
+    assert ir.meta[2] == (MESH_FLAG_SKINNED | MESH_FLAG_CUTOUT) && ir.meta[3] == 7u16
+    assert read_mesh_instance_le(ibuf, 16u64) is .None
+
+    // BeamSegment (48 B).
+    let bbuf: [u8; 56] = [0xCCu8; 56]
+    let seg: BeamSegment = BeamSegment {
+        rel_start: [-1.0f32, 2.0f32, -3.0f32],
+        width: 1.5f32,
+        rel_end: [4.0f32, -5.0f32, 6.0f32],
+        glow_or_dash: 8.0f32,
+        rgba_start: pack_rgba_le(0xFF0000FFu32),
+        rgba_end: pack_rgba_le(0x0000FF80u32),
+        uv_flags: [BEAM_PIXEL_WIDTH | BEAM_XRAY_DASH, 100u16, 256u16, 3u16],
+    }
+    write_beam_segment_le(mut bbuf, 4u64, seg)
+    assert bbuf[3] == 0xCCu8 && bbuf[52] == 0xCCu8
+    assert bbuf[4 + 32] == 0xFFu8 && bbuf[4 + 35] == 0xFFu8
+    assert bbuf[4 + 36] == 0x00u8 && bbuf[4 + 38] == 0xFFu8 && bbuf[4 + 39] == 0x80u8
+    let .Some(sr) = read_beam_segment_le(bbuf, 4u64) else { assert false; return }
+    assert sr.rel_start[0] == -1.0f32 && sr.width == 1.5f32
+    assert sr.rel_end[2] == 6.0f32 && sr.glow_or_dash == 8.0f32
+    assert sr.uv_flags[0] == (BEAM_PIXEL_WIDTH | BEAM_XRAY_DASH)
+    assert sr.uv_flags[1] == 100u16 && sr.uv_flags[2] == 256u16 && sr.uv_flags[3] == 3u16
+    assert read_beam_segment_le(bbuf, 16u64) is .None
+
+    // MaterialHint (16 B).
+    let mbuf: [u8; 20] = [0xDDu8; 20]
+    let hint: MaterialHint = MaterialHint {
+        emissive_rgba: [10u8, 200u8, 255u8, 96u8],
+        pbr_params: [64u8, 220u8, 12u8, 17u8 | MAT_FLAG_FULLBRIGHT],
+        normal_uv_delta: [-16i16, 32i16],
+        light_color_f0: [255u8, 128u8, 64u8, 20u8],
+    }
+    write_material_hint_le(mut mbuf, 2u64, hint)
+    assert mbuf[1] == 0xDDu8 && mbuf[18] == 0xDDu8
+    let .Some(mr) = read_material_hint_le(mbuf, 2u64) else { assert false; return }
+    assert mr == hint
+    assert read_material_hint_le(mbuf, 8u64) is .None
+}
+
+test "InstanceBatch stably groups interleaved mesh IDs and reuses buffers" {
+    let batch: InstanceBatch = InstanceBatch.with_capacity(8u64)
+    assert batch.group() == 0u32
+    assert batch.bytes.is_empty()
+
+    let base: MeshInstance = MeshInstance.identity()
+    let i0: MeshInstance = MeshInstance {
+        rel_pos_sx: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        quat: base.quat,
+        scale_yz: base.scale_yz,
+        uv_rect: base.uv_rect,
+        rgba_le: 100u32,
+        light_mat: base.light_mat,
+        meta: base.meta,
+    }
+    let i1: MeshInstance = MeshInstance {
+        rel_pos_sx: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        quat: base.quat,
+        scale_yz: base.scale_yz,
+        uv_rect: base.uv_rect,
+        rgba_le: 200u32,
+        light_mat: base.light_mat,
+        meta: base.meta,
+    }
+    let i2: MeshInstance = MeshInstance {
+        rel_pos_sx: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        quat: base.quat,
+        scale_yz: base.scale_yz,
+        uv_rect: base.uv_rect,
+        rgba_le: 300u32,
+        light_mat: base.light_mat,
+        meta: base.meta,
+    }
+    let i3: MeshInstance = MeshInstance {
+        rel_pos_sx: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        quat: base.quat,
+        scale_yz: base.scale_yz,
+        uv_rect: base.uv_rect,
+        rgba_le: 400u32,
+        light_mat: base.light_mat,
+        meta: base.meta,
+    }
+    let i4: MeshInstance = MeshInstance {
+        rel_pos_sx: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        quat: base.quat,
+        scale_yz: base.scale_yz,
+        uv_rect: base.uv_rect,
+        rgba_le: 500u32,
+        light_mat: base.light_mat,
+        meta: base.meta,
+    }
+
+    batch.push_rel(20u32, i0)
+    batch.push_rel(5u32, i1)
+    batch.push_rel(20u32, i2)
+    batch.push_rel(1u32, i3)
+    batch.push_rel(5u32, i4)
+    assert batch.count == 5u32
+
+    let gc: u32 = batch.group()
+    assert gc == 3u32
+    assert batch.bytes.len() == 5u64 * MESH_INSTANCE_BYTES
+    assert batch.groups[0] == MeshDrawGroup { mesh_id: 1u32, byte_offset: 0u64, instance_count: 1u32 }
+    assert batch.groups[1] == MeshDrawGroup { mesh_id: 5u32, byte_offset: 64u64, instance_count: 2u32 }
+    assert batch.groups[2] == MeshDrawGroup { mesh_id: 20u32, byte_offset: 192u64, instance_count: 2u32 }
+
+    let packed: [u8] = batch.bytes.view_of()
+    let .Some(p0) = read_mesh_instance_le(packed, 0u64) else { assert false; return }
+    let .Some(p1) = read_mesh_instance_le(packed, 64u64) else { assert false; return }
+    let .Some(p2) = read_mesh_instance_le(packed, 128u64) else { assert false; return }
+    let .Some(p3) = read_mesh_instance_le(packed, 192u64) else { assert false; return }
+    let .Some(p4) = read_mesh_instance_le(packed, 256u64) else { assert false; return }
+    assert p0.rgba_le == 400u32
+    assert p1.rgba_le == 200u32
+    assert p2.rgba_le == 500u32
+    assert p3.rgba_le == 100u32
+    assert p4.rgba_le == 300u32
+
+    // Clear and verify already-sorted fast path with camera-relative push.
+    batch.clear()
+    assert batch.count == 0u32
+    assert batch.bytes.is_empty()
+    assert batch.groups.is_empty()
+    batch.push(3u32, base, [100.5f64, 10.0f64, 20.0f64], [100.0f64, 10.0f64, 20.0f64])
+    batch.push(7u32, base, [101.0f64, 10.0f64, 20.0f64], [100.0f64, 10.0f64, 20.0f64])
+    assert batch.group() == 2u32
+    let .Some(q0) = read_mesh_instance_le(batch.bytes.view_of(), 0u64) else { assert false; return }
+    assert q0.rel_pos_sx[0] == 0.5f32
+}
+
+test "MaterialLut packs 256 entries into 4096-byte RGBA8 buffer" {
+    let lut: MaterialLut = MaterialLut.new()
+    assert lut.dirty
+    lut.mark_clean()
+    assert !lut.dirty
+
+    lut.register_hint(0u8, 0u8, 128u8, 0u8, 0u8, 0u8)
+    assert lut.dirty
+    let h0: MaterialHint = lut.get(0u8)
+    assert h0.emissive_rgba[0] == 0u8 && h0.emissive_rgba[3] == 0u8
+    assert h0.pbr_params[0] == 128u8
+
+    lut.register_hint(7u8, 64u8, 32u8, 240u8, 16u8, 5u8 | MAT_FLAG_REFRACT)
+    let full: MaterialHint = MaterialHint {
+        emissive_rgba: [12u8, 34u8, 56u8, 200u8],
+        pbr_params: [10u8, 20u8, 30u8, 31u8 | MAT_FLAG_FULLBRIGHT],
+        normal_uv_delta: [-4i16, 8i16],
+        light_color_f0: [200u8, 100u8, 50u8, 12u8],
+    }
+    lut.register_hint_full(255u8, full)
+
+    let packed: Vec<u8> = lut.pack_lut_rgba8()
+    assert packed.len() == MAT_LUT_BYTES
+    assert packed.len() == MAT_LUT_TEX_WIDTH.to_u64() * MAT_LUT_TEX_HEIGHT.to_u64() * 4u64
+    let pv: [u8] = packed.view_of()
+
+    // Entry 7 at offset 112.
+    assert pv[112 + 0] == 255u8 && pv[112 + 1] == 255u8 && pv[112 + 2] == 255u8 && pv[112 + 3] == 64u8
+    assert pv[112 + 4] == 32u8 && pv[112 + 5] == 240u8 && pv[112 + 6] == 16u8
+    assert pv[112 + 7] == (5u8 | MAT_FLAG_REFRACT)
+
+    // Entry 255 at offset 4080.
+    let .Some(r255) = read_material_hint_le(pv, 255u64 * 16u64) else { assert false; return }
+    assert r255 == full
+
+    // Partial pack_lut_rgba8_into writes only complete 16 B entries.
+    let small: [u8; 40] = [0u8; 40]
+    assert lut.pack_lut_rgba8_into(mut small) == 32u64
+}
+
+test "WireframeBuilder emits 12-edge boxes, chunk borders, beams, and axis gizmos" {
+    let wb: WireframeBuilder = WireframeBuilder.with_capacity(128u64)
+    wb.begin([1000.0f64, 60.0f64, 2000.0f64])
+    push_line_box(mut wb, 1001.0f64, 61.0f64, 2002.0f64, 1003.0f64, 64.0f64, 2005.0f64, 0x102030FFu32, 1.5f32)
+    assert wb.segment_count == 12u32
+    assert wb.bytes.len() == 12u64 * BEAM_SEGMENT_BYTES
+
+    let i: u64 = 0u64
+    let expected_col: u32 = pack_rgba_le(0x102030FFu32)
+    while i < 12u64 {
+        let .Some(seg) = read_beam_segment_le(wb.bytes.view_of(), i * BEAM_SEGMENT_BYTES) else {
+            assert false
+            return
+        }
+        assert seg.width == 1.5f32
+        assert seg.rgba_start == expected_col && seg.rgba_end == expected_col
+        assert (seg.uv_flags[0] & BEAM_PIXEL_WIDTH) != 0u16
+        assert seg.rel_start[0] >= 1.0f32 && seg.rel_start[0] <= 3.0f32
+        assert seg.rel_end[2] >= 2.0f32 && seg.rel_end[2] <= 5.0f32
+        i += 1u64
+    }
+
+    // Chunk border: 0..16 -> 12 edges; 0..32 -> 16 edges; -64..320 -> 104 edges.
+    wb.clear()
+    push_chunk_border(mut wb, 0i32, 0i32, 0.0f64, 16.0f64, 0xFFFF00FFu32, 1.5f32)
+    assert wb.segment_count == 12u32
+
+    wb.clear()
+    push_chunk_border(mut wb, -1i32, 2i32, 0.0f64, 32.0f64, 0xFFFF00FFu32, 1.5f32)
+    assert wb.segment_count == 16u32
+
+    wb.clear()
+    push_chunk_border(mut wb, 0i32, 0i32, -64.0f64, 320.0f64, 0xFFFF00FFu32, 1.5f32)
+    assert wb.segment_count == 104u32
+
+    // Invalid bounds produce zero segments.
+    wb.clear()
+    push_chunk_border(mut wb, 0i32, 0i32, 32.0f64, 16.0f64, 0xFFFFFFFFu32, 1.5f32)
+    push_chunk_border(mut wb, 0i32, 0i32, std.f64.NAN, 16.0f64, 0xFFFFFFFFu32, 1.5f32)
+    assert wb.segment_count == 0u32
+
+    // Axis gizmo emits 3 RGB axes (+X, +Y, +Z).
+    wb.begin([0.0f64, 0.0f64, 0.0f64])
+    push_axis_gizmo(mut wb, 1.0f64, 2.0f64, 3.0f64, 2.0f64, 1.5f32)
+    assert wb.segment_count == 3u32
+    let .Some(ax) = read_beam_segment_le(wb.bytes.view_of(), 0u64) else { assert false; return }
+    let .Some(ay) = read_beam_segment_le(wb.bytes.view_of(), 48u64) else { assert false; return }
+    let .Some(az) = read_beam_segment_le(wb.bytes.view_of(), 96u64) else { assert false; return }
+    assert ax.rel_end[0] == 3.0f32 && ay.rel_end[1] == 4.0f32 && az.rel_end[2] == 5.0f32
+    assert ax.rgba_start != ay.rgba_start && ay.rgba_start != az.rgba_start
+
+    // World-width HDR beam.
+    wb.push_beam([0.0f64, 0.0f64, 0.0f64], [0.0f64, 10.0f64, 0.0f64], 0.25f32, 4.0f32, 0xFF2020FFu32, 0xFFFFFF80u32)
+    assert wb.segment_count == 4u32
+    let .Some(bm) = read_beam_segment_le(wb.bytes.view_of(), 144u64) else { assert false; return }
+    assert (bm.uv_flags[0] & BEAM_PIXEL_WIDTH) == 0u16
+    assert (bm.uv_flags[0] & BEAM_ADDITIVE_HDR) != 0u16
+    assert bm.glow_or_dash == 4.0f32
+}
+
+test "ItemIconAtlas tracks 256-slot LRU across 400 keys with deduplicated bake queue" {
+    let uv0: (f32, f32, f32, f32) = icon_slot_uv(0u8)
+    assert uv0.0 == 0.0f32 && uv0.1 == 0.0f32 && uv0.2 == 0.0625f32 && uv0.3 == 0.0625f32
+    let uv255: (f32, f32, f32, f32) = icon_slot_uv(255u8)
+    assert uv255.0 == 0.9375f32 && uv255.1 == 0.9375f32 && uv255.2 == 1.0f32 && uv255.3 == 1.0f32
+    let u16_255: (u16, u16, u16, u16) = icon_slot_uv_u16(255u8)
+    assert u16_255.0 == 61440u16 && u16_255.2 == 65535u16
+    let r255: (i32, i32, i32, i32) = icon_slot_rect_px(255u8)
+    assert r255.0 == 960i32 && r255.1 == 960i32 && r255.2 == 64i32 && r255.3 == 64i32
+
+    let atlas: ItemIconAtlas = ItemIconAtlas.new()
+    assert atlas.used == 0u16
+    assert atlas.generation == 0u32
+    assert !atlas.has_pending_bakes()
+
+    // Insert keys 0..255 (key 0 must work without sentinel collision).
+    let k: u64 = 0u64
+    while k < 256u64 {
+        let t: (u8, bool) = atlas.touch(k)
+        assert !t.1
+        assert t.0.to_u64() == k
+        k += 1u64
+    }
+    assert atlas.used == 256u16
+    assert atlas.misses == 256u64
+    assert atlas.hits == 0u64
+    assert atlas.evictions == 0u64
+    assert atlas.pending_bake_count() == 256u32
+
+    // Drain in two batches (100 then remaining 156).
+    let q: [(u8, u64); 256] = [(0u8, 0u64); 256]
+    let d1: u32 = atlas.drain_bake_queue(mut q[0..100])
+    assert d1 == 100u32
+    assert atlas.pending_bake_count() == 156u32
+    let d2: u32 = atlas.drain_bake_queue(mut q[100..256])
+    assert d2 == 156u32
+    assert !atlas.has_pending_bakes()
+    assert q[0].0 == 0u8 && q[0].1 == 0u64
+    assert q[255].0 == 255u8 && q[255].1 == 255u64
+
+    // Promote key 0 to MRU; key 1 becomes the LRU victim.
+    let hit0: (u8, bool) = atlas.touch(0u64)
+    assert hit0.1 && hit0.0 == 0u8
+    assert !atlas.has_pending_bakes()
+
+    let miss256: (u8, bool) = atlas.touch(256u64)
+    assert !miss256.1
+    assert miss256.0 == 1u8
+    assert atlas.evictions == 1u64
+    assert atlas.get_slot(0u64) is .Some(0u8)
+    assert atlas.get_slot(1u64) is .None
+    assert atlas.get_slot(256u64) is .Some(1u8)
+
+    let single: [(u8, u64); 4] = [(0u8, 0u64); 4]
+    assert atlas.drain_bake_queue(mut single) == 1u32
+    assert single[0].0 == 1u8 && single[0].1 == 256u64
+
+    // Stream remaining keys 257..399 without draining first; verify exact counts.
+    let m: u64 = 257u64
+    while m < 400u64 {
+        let uv: (f32, f32, f32, f32) = atlas.lookup(m)
+        assert uv.2 - uv.0 == ICON_UV_STEP
+        assert uv.3 - uv.1 == ICON_UV_STEP
+        m += 1u64
+    }
+    assert atlas.used == 256u16
+    assert atlas.misses == 400u64
+    assert atlas.hits == 1u64
+    assert atlas.evictions == 144u64
+    assert atlas.pending_bake_count() == 143u32
+
+    // Keys 1..144 were evicted; key 0 and keys 145..399 remain resident.
+    assert atlas.get_slot(0u64) is .Some(0u8)
+    let ev: u64 = 1u64
+    while ev <= 144u64 {
+        assert atlas.get_slot(ev) is .None
+        ev += 1u64
+    }
+    let live: u64 = 145u64
+    while live < 400u64 {
+        assert atlas.get_slot(live) is .Some(_)
+        live += 1u64
+    }
+
+    // Draining emits all 143 pending bakes and leaves queue empty.
+    let drained: u32 = atlas.drain_bake_queue(mut q)
+    assert drained == 143u32
+    assert !atlas.has_pending_bakes()
+
+    // Invalidate resets residency and bumps generation.
+    atlas.invalidate()
+    assert atlas.used == 0u16
+    assert atlas.generation == 1u32
+    assert atlas.get_slot(0u64) is .None
+    assert atlas.get_slot(399u64) is .None
+    let after: (u8, bool) = atlas.touch(399u64)
+    assert !after.1 && after.0 == 0u8
+}
+
+test "ItemIconAtlas deduplicates bake queue when a slot is evicted twice before drain" {
+    let atlas: ItemIconAtlas = ItemIconAtlas.new()
+    let k: u64 = 0u64
+    while k < 300u64 {
+        let _ = atlas.lookup(k)
+        k += 1u64
+    }
+    // Only 256 physical slots exist, so the bake queue is capped at 256.
+    assert atlas.pending_bake_count() == 256u32
+    let out: [(u8, u64); 256] = [(0u8, 0u64); 256]
+    let n: u32 = atlas.drain_bake_queue(mut out)
+    assert n == 256u32
+    let seen: [bool; 256] = [false; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let s: u8 = out[i].0
+        let key: u64 = out[i].1
+        assert !seen[s.to_u64()]
+        seen[s.to_u64()] = true
+        // Every emitted key must be in the surviving window 44..299 (never stale 0..43).
+        assert key >= 44u64 && key < 300u64
+        i += 1u64
+    }
+}
+
+test "3D GLSL shaders enforce GL 3.3 Core contract and match ABI bindings" {
+    let sources: [str; 6] = [
+        VSH_INSTANCED_MESH,
+        FSH_INSTANCED_MESH,
+        VSH_BEAM,
+        FSH_BEAM,
+        VSH_PARTICLE,
+        FSH_PARTICLE,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let src: str = sources[i]
+        assert src.starts_with("#version 330 core")
+        assert !src.contains("layout(binding")
+        assert !src.contains("/*")
+        assert !src.contains("*/")
+        assert !src.contains("buffer ")
+        i += 1u64
+    }
+    assert VSH_INSTANCED_MESH.contains("layout(std140) uniform BloodUbo")
+    assert VSH_INSTANCED_MESH.contains("layout(std140) uniform BonePaletteUbo")
+    assert VSH_INSTANCED_MESH.contains("uBones[768]")
+    assert FSH_INSTANCED_MESH.contains("uniform sampler2D uAtlas;")
+    assert FSH_INSTANCED_MESH.contains("uniform sampler2D uMatLut;")
+    assert FSH_INSTANCED_MESH.contains("uniform sampler2D uLightmap;")
+    assert VSH_BEAM.contains("layout(std140) uniform BloodUbo")
+    assert VSH_BEAM.contains("gl_VertexID")
+    assert FSH_BEAM.contains("smoothstep")
+    assert VSH_PARTICLE.contains("layout(std140) uniform BloodUbo")
+    assert VSH_PARTICLE.contains("aRelPosSize")
+    assert VSH_PARTICLE.contains("uParticleAtlasGrid")
+    assert FSH_PARTICLE.contains("uniform sampler2D uAtlas;")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_batch3d_and_atlas_kernel(
+    mut ibuf: [u8],
+    mut bbuf: [u8],
+    mut batch: InstanceBatch,
+    mut lut: MaterialLut,
+    mut wb: WireframeBuilder,
+    mut atlas: ItemIconAtlas,
+    mut bake_out: [(u8, u64)],
+) -> f32 {
+    let inst: MeshInstance = MeshInstance.identity()
+    let v: MeshVertex = MeshVertex {
+        pos: [1.0f32, 2.0f32, 3.0f32],
+        oct_norm_tan: [0i16; 4],
+        uv: [0u16, 0u16],
+        joints: [0u8; 4],
+        weights: [255u8, 0u8, 0u8, 0u8],
+    }
+    let seg: BeamSegment = BeamSegment {
+        rel_start: [0.0f32, 0.0f32, 0.0f32],
+        width: 1.5f32,
+        rel_end: [1.0f32, 1.0f32, 1.0f32],
+        glow_or_dash: 0.0f32,
+        rgba_start: 0xFFFFFFFFu32,
+        rgba_end: 0xFFFFFFFFu32,
+        uv_flags: [BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
+    }
+    let hint: MaterialHint = MaterialHint.zero()
+    let acc: f32 = 0.0f32
+
+    batch.clear()
+    wb.begin([10.0f64, 20.0f64, 30.0f64])
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let fi: f64 = i.to_f64()
+        write_mesh_vertex_le(mut ibuf, 0u64, v)
+        write_mesh_instance_le(mut ibuf, 0u64, inst, [100000.0f64 + fi, 20.0f64, 30.0f64], [100000.0f64, 20.0f64, 30.0f64])
+        write_beam_segment_le(mut bbuf, 0u64, seg)
+        write_material_hint_le(mut bbuf, 0u64, hint)
+        batch.push((i & 3u64).to_u32(), inst, [fi, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64])
+        lut.register_hint(i.to_u8(), 32u8, 128u8, 0u8, 0u8, 0u8)
+        let uv: (f32, f32, f32, f32) = atlas.lookup(i + 500u64)
+        acc = acc + uv.0 + uv.1 + uv.2 + uv.3
+        i += 1u64
+    }
+    let _ = batch.group()
+    let _ = lut.pack_lut_rgba8_into(mut ibuf)
+    push_line_box(mut wb, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64, 0xFFFFFFFFu32, 1.5f32)
+    push_axis_gizmo(mut wb, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.5f32)
+    let _ = atlas.drain_bake_queue(mut bake_out)
+    acc
+}
+
+test "3D packing, batching, LUT, wireframe, and ItemIconAtlas.lookup perform zero heap allocations" {
+    let ibuf: [u8; 4096] = [0u8; 4096]
+    let bbuf: [u8; 64] = [0u8; 64]
+    let batch: InstanceBatch = InstanceBatch.with_capacity(32u64)
+    let lut: MaterialLut = MaterialLut.new()
+    let wb: WireframeBuilder = WireframeBuilder.with_capacity(32u64)
+    let atlas: ItemIconAtlas = ItemIconAtlas.new()
+    // Pre-fill all 256 slots so the kernel exercises eviction as well as hits/misses.
+    let k: u64 = 0u64
+    while k < 256u64 {
+        let _ = atlas.lookup(k)
+        k += 1u64
+    }
+    let bake_out: [(u8, u64); 256] = [(0u8, 0u64); 256]
+    let _ = atlas.drain_bake_queue(mut bake_out)
+
+    let total: f32 = zero_alloc_batch3d_and_atlas_kernel(
+        mut ibuf,
+        mut bbuf,
+        mut batch,
+        mut lut,
+        mut wb,
+        mut atlas,
+        mut bake_out,
+    )
+    assert total > 0.0f32
+    assert batch.groups.len() == 4u64
+    assert wb.segment_count == 15u32
+    assert atlas.evictions == 16u64
+}

@@ -1,0 +1,1206 @@
+namespace cli
+
+// Subcommands: `gen-pack`, `doctor`, and `tree`.
+
+// ---------------------------------------------------------------------------
+// 16. `marrow gen-pack --count <N> -o <dir> [--seed <N>] [--json]`
+// ---------------------------------------------------------------------------
+
+/// Default deterministic PRNG seed for `marrow gen-pack`.
+pub const DEFAULT_GEN_PACK_SEED: u64 = 20261222u64
+
+/// Metadata describing one generated synthetic mod in a 4-layer acyclic pack.
+pub struct SynthModSpec {
+    /// Zero-based generation index.
+    pub index: u32
+    /// Canonical lowercase mod identifier (e.g. `synth_content_000`).
+    pub id: str
+    /// Human-readable display name.
+    pub name: str
+    /// Semantic version string.
+    pub version: str
+    /// Category: `content_recipe`, `active_tick`, `hud_render`, or `lazy_conditional`.
+    pub category: str
+    /// Acyclic DAG layer (`0..3`); every dependency has strictly smaller layer.
+    pub layer: u32
+    /// Manifest side literal (`.Client`, `.Server`, or `.Both`).
+    pub side: str
+    /// Sorted, deduplicated dependency mod IDs from strictly lower layers.
+    pub deps: Vec<str>
+}
+
+@overflow(wrap)
+priv fn gp_splitmix_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u32)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u32)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u32)
+}
+
+priv fn gp_rand_range(mut state: u64, lo: u32, hi: u32) -> u32 {
+    if hi <= lo {
+        return lo
+    }
+    let span: u64 = (hi - lo + 1u32).to_u64()
+    lo + (gp_splitmix_next(mut state) % span).to_u32()
+}
+
+priv fn gp_contains_u32(xs: Vec<u32>, val: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == val {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Computes the `(content, tick, hud, lazy)` counts for a pack of `total` mods
+/// targeting a 25% / 25% / 20% / 30% heterogeneous mix.
+pub fn gen_pack_category_counts(total: u32) -> (u32, u32, u32, u32) {
+    if total == 200u32 {
+        return (50u32, 50u32, 40u32, 60u32)
+    }
+    let content: u32 = (total * 25u32 + 50u32) / 100u32
+    let tick: u32 = (total * 25u32 + 50u32) / 100u32
+    let hud: u32 = (total * 20u32 + 50u32) / 100u32
+    while content + tick + hud > total {
+        if hud > 0u32 {
+            hud -= 1u32
+        } else if tick > 0u32 {
+            tick -= 1u32
+        } else if content > 0u32 {
+            content -= 1u32
+        }
+    }
+    let lazy: u32 = total - content - tick - hud
+    (content, tick, hud, lazy)
+}
+
+/// Deterministically plans a 4-layer acyclic synthetic pack of `count` mods using `seed`.
+pub fn gen_pack_plan(count: u32, seed: u64) -> Vec<SynthModSpec> {
+    let mods: Vec<SynthModSpec> = Vec.with_capacity<SynthModSpec>(count.to_u64())
+    if count == 0u32 {
+        return mods
+    }
+    let rng: u64 = seed
+    let counts: (u32, u32, u32, u32) = gen_pack_category_counts(count)
+    let c_content: u32 = counts.0
+    let c_tick: u32 = counts.1
+    let c_hud: u32 = counts.2
+
+    let layer0: Vec<u32> = Vec.new<u32>()
+    let layer1: Vec<u32> = Vec.new<u32>()
+    let layer2: Vec<u32> = Vec.new<u32>()
+    let layer3: Vec<u32> = Vec.new<u32>()
+
+    let seq_content: u32 = 0u32
+    let seq_tick: u32 = 0u32
+    let seq_hud: u32 = 0u32
+    let seq_lazy: u32 = 0u32
+
+    let i: u32 = 0u32
+    while i < count {
+        let cat: str = ""
+        let prefix: str = ""
+        let title_pfx: str = ""
+        let side: str = ".Both"
+        let seq: u32 = 0u32
+        if i < c_content {
+            cat = "content_recipe"
+            prefix = "content"
+            title_pfx = "Content"
+            side = ".Both"
+            seq = seq_content
+            seq_content += 1u32
+        } else if i < c_content + c_tick {
+            cat = "active_tick"
+            prefix = "tick"
+            title_pfx = "Tick"
+            side = ".Both"
+            seq = seq_tick
+            seq_tick += 1u32
+        } else if i < c_content + c_tick + c_hud {
+            cat = "hud_render"
+            prefix = "hud"
+            title_pfx = "Hud"
+            side = ".Client"
+            seq = seq_hud
+            seq_hud += 1u32
+        } else {
+            cat = "lazy_conditional"
+            prefix = "lazy"
+            title_pfx = "Lazy"
+            side = ".Both"
+            seq = seq_lazy
+            seq_lazy += 1u32
+        }
+
+        let layer: u32 = 0u32
+        if i < 4u32 {
+            layer = i
+        } else {
+            let pct: u64 = gp_splitmix_next(mut rng) % 100u64
+            if cat == "content_recipe" {
+                layer = if pct < 36u64 { 0u32 } else if pct < 72u64 { 1u32 } else if pct < 92u64 { 2u32 } else { 3u32 }
+            } else if cat == "lazy_conditional" {
+                layer = if pct < 25u64 { 0u32 } else if pct < 55u64 { 1u32 } else if pct < 80u64 { 2u32 } else { 3u32 }
+            } else if cat == "active_tick" {
+                layer = if pct < 12u64 { 0u32 } else if pct < 42u64 { 1u32 } else if pct < 76u64 { 2u32 } else { 3u32 }
+            } else {
+                layer = if pct < 10u64 { 0u32 } else if pct < 35u64 { 1u32 } else if pct < 70u64 { 2u32 } else { 3u32 }
+            }
+        }
+
+        let num: str = pad3(seq)
+        let id: str = "synth_${prefix}_${num}"
+        let name: str = "Synth ${title_pfx} ${num}"
+        let minor: u32 = 1u32 + (seq % 4u32)
+        let patch: u32 = seq % 10u32
+        let version: str = "0.${minor}.${patch}"
+
+        mods.push(SynthModSpec {
+            index: i
+            id: move id
+            name: move name
+            version: move version
+            category: move cat
+            layer: layer
+            side: move side
+            deps: Vec.new<str>()
+        })
+        if layer == 0u32 {
+            layer0.push(i)
+        } else if layer == 1u32 {
+            layer1.push(i)
+        } else if layer == 2u32 {
+            layer2.push(i)
+        } else {
+            layer3.push(i)
+        }
+        i += 1u32
+    }
+
+    let mi: u64 = 0u64
+    while mi < mods.len() {
+        let lay: u32 = mods[mi].layer
+        if lay > 0u32 {
+            let prev_len: u64 = if lay == 1u32 { layer0.len() } else if lay == 2u32 { layer1.len() } else { layer2.len() }
+            let lower: Vec<u32> = Vec.new<u32>()
+            let k: u64 = 0u64
+            while k < layer0.len() { lower.push(layer0[k]); k += 1u64 }
+            if lay >= 2u32 {
+                k = 0u64
+                while k < layer1.len() { lower.push(layer1[k]); k += 1u64 }
+            }
+            if lay >= 3u32 {
+                k = 0u64
+                while k < layer2.len() { lower.push(layer2[k]); k += 1u64 }
+            }
+
+            let chosen: Vec<u32> = Vec.new<u32>()
+            if prev_len > 0u64 && (gp_splitmix_next(mut rng) % 100u64 < 75u64 || mods[mi].index < 4u32) {
+                let pick: u64 = gp_rand_range(mut rng, 0u32, (prev_len - 1u64).to_u32()).to_u64()
+                let dep_idx: u32 = if lay == 1u32 { layer0[pick] } else if lay == 2u32 { layer1[pick] } else { layer2[pick] }
+                chosen.push(dep_idx)
+            }
+
+            let max_extra_cap: u32 = if lay == 1u32 { 1u32 } else if lay == 2u32 { 2u32 } else { 3u32 }
+            let avail: u32 = if lower.len() > chosen.len() { (lower.len() - chosen.len()).to_u32() } else { 0u32 }
+            let max_extra: u32 = if avail < max_extra_cap { avail } else { max_extra_cap }
+            let want: u32 = gp_rand_range(mut rng, 1u32, 1u32 + max_extra)
+            let chosen_u32: u32 = chosen.len().to_u32()
+            let target_u32: u32 = if want > chosen_u32 { want } else { chosen_u32 }
+            let lower_u32: u32 = lower.len().to_u32()
+            let target: u64 = (if target_u32 < lower_u32 { target_u32 } else { lower_u32 }).to_u64()
+
+            let attempts: u64 = 0u64
+            while chosen.len() < target && attempts < lower.len() * 4u64 + 8u64 {
+                let pi: u64 = gp_rand_range(mut rng, 0u32, lower_u32 - 1u32).to_u64()
+                let cand: u32 = lower[pi]
+                if !gp_contains_u32(chosen, cand) {
+                    chosen.push(cand)
+                }
+                attempts += 1u64
+            }
+            // Linear fallback if random picks collided.
+            let li: u64 = 0u64
+            while chosen.len() < target && li < lower.len() {
+                if !gp_contains_u32(chosen, lower[li]) {
+                    chosen.push(lower[li])
+                }
+                li += 1u64
+            }
+
+            let dep_ids: Vec<str> = Vec.with_capacity<str>(chosen.len())
+            let ci: u64 = 0u64
+            while ci < chosen.len() {
+                dep_ids.push(mods[chosen[ci].to_u64()].id.clone())
+                ci += 1u64
+            }
+            dep_ids.sort()
+            mods[mi].deps = move dep_ids
+        }
+        mi += 1u64
+    }
+    mods
+}
+
+/// Renders `marrow.blood` for a synthetic mod spec.
+pub fn gen_pack_manifest(spec: SynthModSpec) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("Mod {\n    id: \"")
+    b.push_str(spec.id)
+    b.push_str("\"\n    name: \"")
+    b.push_str(spec.name)
+    b.push_str("\"\n    version: \"")
+    b.push_str(spec.version)
+    b.push_str("\"\n    side: ")
+    b.push_str(spec.side)
+    b.push_str("\n    mc: [\"1.21.1\", \"26.1.2\"]\n")
+    if spec.category == "content_recipe" {
+        b.push_str("    caps: [.Assets]\n    hooks: []\n")
+    } else if spec.category == "active_tick" {
+        b.push_str("    caps: [.Machine]\n    hooks: [.ClientTick, .ServerTick]\n")
+    } else if spec.category == "hud_render" {
+        b.push_str("    caps: [.Hud]\n    hooks: [.Hud2d]\n")
+    } else {
+        b.push_str("    caps: []\n    hooks: []\n")
+    }
+    if spec.deps.len() == 0u64 {
+        b.push_str("    deps: []\n}\n")
+    } else {
+        b.push_str("    deps: [\n")
+        let di: u64 = 0u64
+        while di < spec.deps.len() {
+            b.push_str("        Dep { id: \"")
+            b.push_str(spec.deps[di])
+            b.push_str("\", req: \"^0.1.0\" },\n")
+            di += 1u64
+        }
+        b.push_str("    ]\n}\n")
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Renders `package.blood` for a synthetic mod spec.
+pub fn gen_pack_package(spec: SynthModSpec) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    b.push_str("Package {\n    name: \"")
+    b.push_str(spec.id)
+    b.push_str("\"\n    caps: []\n}\n")
+    bytes_to_str_lossy(b)
+}
+
+/// Renders `lib.blood` for a synthetic mod spec.
+pub fn gen_pack_lib(spec: SynthModSpec) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(384u64)
+    b.push_str("// Auto-generated synthetic benchmark mod (")
+    b.push_str(spec.category)
+    b.push_str(", layer ")
+    b.push_u64(spec.layer.to_u64())
+    b.push_str(")\nnamespace ")
+    b.push_str(spec.id)
+    b.push_str("\n\n/// Zero-based synthetic mod index.\npub const MOD_INDEX: u32 = ")
+    b.push_u64(spec.index.to_u64())
+    b.push_str("u32\n/// Acyclic dependency layer.\npub const MOD_LAYER: u32 = ")
+    b.push_u64(spec.layer.to_u64())
+    b.push_str("u32\n/// Direct dependency count.\npub const DEP_COUNT: u32 = ")
+    b.push_u64(spec.deps.len())
+    b.push_str("u32\n\n")
+    if spec.category == "active_tick" {
+        let a: u64 = (spec.index + 17u32).to_u64()
+        let c: u64 = (spec.index * 31u32 + 7u32).to_u64()
+        b.push_str("/// Synthetic client tick hook.\npub fn on_client_tick(frame_addr: u64) -> u32 {\n")
+        b.push_str("    let mix: u64 = (frame_addr + ${a}u64) ^ ${c}u64\n")
+        b.push_str("    if mix == 0u64 { 0u32 } else { 0u32 }\n}\n\n")
+        let s1: u64 = (spec.index + 101u32).to_u64()
+        let s2: u64 = ((spec.index % 7u32) + 1u32).to_u64()
+        b.push_str("/// Synthetic server tick hook.\npub fn on_server_tick(frame_addr: u64) -> u32 {\n")
+        b.push_str("    let step: u64 = (frame_addr ^ ${s1}u64) + ${s2}u64\n")
+        b.push_str("    if step == 0u64 { 0u32 } else { 0u32 }\n}\n")
+    } else if spec.category == "hud_render" {
+        b.push_str("/// Synthetic HUD 2D hook.\npub fn on_hud_2d(frame_addr: u64) -> u32 {\n")
+        b.push_str("    let tag: u64 = (frame_addr >> 4u32) + ${spec.index}u64\n")
+        b.push_str("    if tag == 0u64 { 0u32 } else { 0u32 }\n}\n")
+    } else {
+        let tag: u32 = 1000u32 + spec.index
+        b.push_str("/// Synthetic version tag.\npub fn version_tag() -> u32 {\n")
+        b.push_str("    ${tag}u32\n}\n")
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Renders sample `assets/<id>/lang/en_us.json` for a synthetic mod spec.
+pub fn gen_pack_lang(spec: SynthModSpec) -> str {
+    let n_keys: u32 = if spec.category == "content_recipe" { 12u32 } else { 2u32 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\n")
+    let k: u32 = 0u32
+    while k < n_keys {
+        if k > 0u32 { b.push_str(",\n") }
+        let kind: str = if k < 6u32 { "item" } else { "block" }
+        let key: str = "${kind}.${spec.id}.part_${k}"
+        let label: str = "${spec.name} Part ${k + 1u32}"
+        b.push_str("  ")
+        json_push_str(mut b, key)
+        b.push_str(": ")
+        json_push_str(mut b, label)
+        k += 1u32
+    }
+    b.push_str("\n}\n")
+    bytes_to_str_lossy(b)
+}
+
+priv fn gp_material_name(idx: u32) -> str {
+    let m: u32 = idx % 8u32
+    if m == 0u32 { "iron" }
+    else if m == 1u32 { "copper" }
+    else if m == 2u32 { "gold" }
+    else if m == 3u32 { "quartz" }
+    else if m == 4u32 { "redstone" }
+    else if m == 5u32 { "coal" }
+    else if m == 6u32 { "stone" }
+    else { "oak_planks" }
+}
+
+priv fn gp_recipe_json(spec: SynthModSpec, r_idx: u32) -> str {
+    let item_id: str = "${spec.id}:alloy_${r_idx}"
+    let mat: str = gp_material_name(spec.index + r_idx)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if r_idx % 2u32 == 0u32 {
+        let count: u32 = 1u32 + (r_idx % 4u32)
+        b.push_str("{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"pattern\":[\"###\",\"# #\",\"###\"],\"key\":{\"#\":{\"item\":\"minecraft:${mat}\"}},\"result\":{\"id\":\"${item_id}\",\"count\":${count}}}\n")
+    } else {
+        b.push_str("{\"type\":\"minecraft:smelting\",\"category\":\"misc\",\"ingredient\":{\"item\":\"minecraft:${mat}\"},\"result\":{\"id\":\"${item_id}\"},\"experience\":0.7,\"cookingtime\":200}\n")
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn cmd_gen_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let count: u32 = 200u32
+    let out_dir: str = ""
+    let seed: u64 = DEFAULT_GEN_PACK_SEED
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--count" && i + 1u64 < args.len() {
+            i += 1u64
+            if !is_all_digits(args[i].trim()) {
+                err_line("error: invalid --count value: ${args[i]}")
+                return 2u8
+            }
+            count = parse_u32_or(args[i], 0u32)
+        } else if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
+            i += 1u64
+            out_dir = args[i].clone()
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            i += 1u64
+            seed = parse_u64_or(args[i], DEFAULT_GEN_PACK_SEED)
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            err_line("usage: marrow gen-pack --count <N> -o <dir> [--seed <N>] [--json]")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    if out_dir.len() == 0u64 {
+        err_line("error: -o <dir> is required")
+        return 2u8
+    }
+    if count == 0u32 {
+        err_line("error: --count must be >= 1")
+        return 2u8
+    }
+
+    let specs: Vec<SynthModSpec> = gen_pack_plan(count, seed)
+    let man_srcs: Vec<str> = Vec.with_capacity<str>(specs.len())
+    let parsed: Vec<manifest.ModManifest> = Vec.with_capacity<manifest.ModManifest>(specs.len())
+    let total_edges: u64 = 0u64
+    let layer_counts: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+
+    let si: u64 = 0u64
+    while si < specs.len() {
+        let src: str = gen_pack_manifest(specs[si])
+        let m: manifest.ModManifest = try {
+            manifest.parse_manifest(src)?
+        } catch {
+            e => {
+                err_line("error: generated invalid manifest for ${specs[si].id}: ${format_manifest_err(e)}")
+                return 1u8
+            },
+        }
+        total_edges += specs[si].deps.len()
+        let li: u64 = specs[si].layer.to_u64()
+        if li < 4u64 {
+            layer_counts[li] += 1u32
+        }
+        man_srcs.push(move src)
+        parsed.push(move m)
+        si += 1u64
+    }
+
+    // Verify generated DAG is strictly acyclic with `manifest.solve_topo`.
+    let order: Vec<u32> = try {
+        manifest.solve_topo(parsed, false)?
+    } catch {
+        e => {
+            err_line("error: generated pack failed acyclicity verification: ${format_manifest_err(e)}")
+            return 1u8
+        },
+    }
+
+    let mods_root: str = pjoin(out_dir, "mods")
+    if !fs_mkdir_all(mods_root) {
+        err_line("error: failed to create ${mods_root}")
+        return 1u8
+    }
+
+    let files_written: u64 = 0u64
+    let recipes_written: u64 = 0u64
+    let wi: u64 = 0u64
+    while wi < specs.len() {
+        let mdir: str = pjoin(mods_root, specs[wi].id)
+        if !fs_write_text(pjoin(mdir, "marrow.blood"), man_srcs[wi]) {
+            err_line("error: failed to write ${mdir}/marrow.blood")
+            return 1u8
+        }
+        if !fs_write_text(pjoin(mdir, "package.blood"), gen_pack_package(specs[wi])) {
+            err_line("error: failed to write ${mdir}/package.blood")
+            return 1u8
+        }
+        if !fs_write_text(pjoin(mdir, "lib.blood"), gen_pack_lib(specs[wi])) {
+            err_line("error: failed to write ${mdir}/lib.blood")
+            return 1u8
+        }
+        let lang_path: str = pjoin(pjoin(pjoin(mdir, "assets"), specs[wi].id), "lang/en_us.json")
+        if !fs_write_text(lang_path, gen_pack_lang(specs[wi])) {
+            err_line("error: failed to write ${lang_path}")
+            return 1u8
+        }
+        files_written += 4u64
+        if specs[wi].category == "content_recipe" {
+            let rec_dir: str = pjoin(pjoin(pjoin(mdir, "data"), specs[wi].id), "recipe")
+            let ri: u32 = 0u32
+            while ri < 6u32 {
+                let rp: str = pjoin(rec_dir, "alloy_${ri}.json")
+                if !fs_write_text(rp, gp_recipe_json(specs[wi], ri)) {
+                    err_line("error: failed to write ${rp}")
+                    return 1u8
+                }
+                files_written += 1u64
+                recipes_written += 1u64
+                ri += 1u32
+            }
+        }
+        wi += 1u64
+    }
+
+    let list_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        list_buf.push_str(specs[order[oi].to_u64()].id)
+        list_buf.push_byte('\n')
+        oi += 1u64
+    }
+    let _ = fs_write_text(pjoin(out_dir, "mods_list.txt"), bytes_to_str_lossy(list_buf))
+
+    let counts: (u32, u32, u32, u32) = gen_pack_category_counts(count)
+    let idx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    idx_buf.push_str("{\"schema_version\":\"marrow.synth_pack/1\",\"seed\":")
+    idx_buf.push_u64(seed)
+    idx_buf.push_str(",\"mod_count\":")
+    idx_buf.push_u64(specs.len())
+    idx_buf.push_str(",\"category_counts\":{\"content_recipe\":")
+    idx_buf.push_u64(counts.0.to_u64())
+    idx_buf.push_str(",\"active_tick\":")
+    idx_buf.push_u64(counts.1.to_u64())
+    idx_buf.push_str(",\"hud_render\":")
+    idx_buf.push_u64(counts.2.to_u64())
+    idx_buf.push_str(",\"lazy_conditional\":")
+    idx_buf.push_u64(counts.3.to_u64())
+    idx_buf.push_str("},\"layer_counts\":[")
+    idx_buf.push_u64(layer_counts[0u64].to_u64())
+    idx_buf.push_byte(',')
+    idx_buf.push_u64(layer_counts[1u64].to_u64())
+    idx_buf.push_byte(',')
+    idx_buf.push_u64(layer_counts[2u64].to_u64())
+    idx_buf.push_byte(',')
+    idx_buf.push_u64(layer_counts[3u64].to_u64())
+    idx_buf.push_str("],\"total_edges\":")
+    idx_buf.push_u64(total_edges)
+    idx_buf.push_str(",\"acyclic_verified\":true,\"files_written\":")
+    idx_buf.push_u64(files_written)
+    idx_buf.push_str(",\"recipes_written\":")
+    idx_buf.push_u64(recipes_written)
+    idx_buf.push_str(",\"topo_order\":[")
+    let ti: u64 = 0u64
+    while ti < order.len() {
+        if ti > 0u64 { idx_buf.push_byte(',') }
+        json_push_str(mut idx_buf, specs[order[ti].to_u64()].id)
+        ti += 1u64
+    }
+    idx_buf.push_str("]}")
+    let idx_json: str = bytes_to_str_lossy(idx_buf)
+    let _ = fs_write_text(pjoin(out_dir, "pack_index.json"), idx_json)
+
+    if as_json {
+        out_line(idx_json)
+    } else {
+        out_line("generated ${specs.len()} mods in ${mods_root} (seed=${seed}, content=${counts.0}, tick=${counts.1}, hud=${counts.2}, lazy=${counts.3}) | layers=[${layer_counts[0u64]},${layer_counts[1u64]},${layer_counts[2u64]},${layer_counts[3u64]}] | edges=${total_edges} | acyclic=true | files=${files_written}")
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// 17. `marrow doctor [--game-dir <dir>] [--json]`
+// ---------------------------------------------------------------------------
+
+/// Single diagnostic row reported by `marrow doctor`.
+pub struct DoctorCheck {
+    /// Short identifier (e.g. `blood`, `java`, `native_lib`).
+    pub name: str
+    /// Outcome: `ok`, `warn`, or `fail`.
+    pub status: str
+    /// Scrubbed human-readable diagnostic summary.
+    pub detail: str
+    /// Scrubbed remediation hint (empty when `ok`).
+    pub fix: str
+}
+
+priv fn doc_first_nonempty_line(s: str) -> str {
+    let lines: Vec<str> = doc_split_lines(s)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t: str = lines[i].trim().clone()
+        if t.len() > 0u64 {
+            return t
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn parse_java_major(line: str) -> u32 {
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = line.byte(i)
+        if c >= '0' && c <= '9' {
+            let start: u64 = i
+            while i < n && line.byte(i) >= '0' && line.byte(i) <= '9' {
+                i += 1u64
+            }
+            let first: u32 = parse_u32_or(line[start..i], 0u32)
+            if first == 1u32 && i + 1u64 < n && line.byte(i) == '.' {
+                let s2: u64 = i + 1u64
+                let e2: u64 = s2
+                while e2 < n && line.byte(e2) >= '0' && line.byte(e2) <= '9' {
+                    e2 += 1u64
+                }
+                if e2 > s2 {
+                    return parse_u32_or(line[s2..e2], 1u32)
+                }
+            }
+            return first
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+priv fn find_java_exe() -> str needs { std.sys.Env, std.sys.Fs } {
+    let bin_name: str = if is_win() { "java.exe" } else { "java" }
+    match std.sys.Env.var("JAVA_HOME") {
+        .Some(jh) => {
+            if jh.len() > 0u64 {
+                let cand: str = pjoin_os(pjoin_os(jh, "bin"), bin_name)
+                if fs_exists(cand) {
+                    return cand
+                }
+            }
+        },
+        .None => (),
+    }
+    match std.sys.which(bin_name, std.sys.WhichMode.BinaryOnly) {
+        .Some(found) => found,
+        .None => bin_name,
+    }
+}
+
+priv fn fs_file_size(p: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(p)?
+        st.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+}
+
+priv fn find_first_existing(cands: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if fs_exists(cands[i]) && !fs_is_dir(cands[i]) {
+            return .Some(cands[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns a copy of `chk` with both `detail` and `fix` scrubbed via `diag.scrub_secrets`.
+pub fn scrub_doctor_check(chk: DoctorCheck) -> DoctorCheck {
+    DoctorCheck {
+        name: chk.name.clone()
+        status: chk.status.clone()
+        detail: diag.scrub_secrets(chk.detail)
+        fix: diag.scrub_secrets(chk.fix)
+    }
+}
+
+priv fn push_doctor_check(mut checks: Vec<DoctorCheck>, chk: DoctorCheck) {
+    checks.push(scrub_doctor_check(chk))
+}
+
+priv fn pad_right_14(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    b.push_str(s)
+    while b.len() < 14u64 {
+        b.push_byte(' ')
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    sys.SysC,
+} {
+    let game_dir: str = default_game_dir()
+    let as_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--game-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            game_dir = args[i].clone()
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            err_line("usage: marrow doctor [--game-dir <dir>] [--json]")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    let checks: Vec<DoctorCheck> = Vec.new<DoctorCheck>()
+    let ext: str = cdylib_ext()
+    let marrow_sub: str = pjoin(game_dir, ".marrow")
+
+    // 1. blood --version
+    let blood_exe: str = find_blood_exe()
+    let bargs: Vec<str> = ["--version"]
+    let bres: CmdResult = run_cmd_capture(blood_exe, bargs, "")
+    if bres.code == 0u8 {
+        let ver: str = doc_first_nonempty_line(bres.stdout)
+        if ver.len() == 0u64 { ver = doc_first_nonempty_line(bres.stderr) }
+        push_doctor_check(mut checks, DoctorCheck { name: "blood", status: "ok", detail: "${ver} (${blood_exe})", fix: "" })
+    } else {
+        push_doctor_check(mut checks, DoctorCheck {
+            name: "blood"
+            status: "fail"
+            detail: "not runnable (${blood_exe}, exit ${bres.code})"
+            fix: "set MARROW_BLOOD or add blood to PATH"
+        })
+    }
+
+    // 2. java --version (fallback to -version for older JDKs)
+    let java_exe: str = find_java_exe()
+    let jargs1: Vec<str> = ["--version"]
+    let jres: CmdResult = run_cmd_capture(java_exe, jargs1, "")
+    if jres.code != 0u8 {
+        let jargs2: Vec<str> = ["-version"]
+        jres = run_cmd_capture(java_exe, jargs2, "")
+    }
+    if jres.code == 0u8 {
+        let jline: str = doc_first_nonempty_line(jres.stdout)
+        if jline.len() == 0u64 { jline = doc_first_nonempty_line(jres.stderr) }
+        let major: u32 = parse_java_major(jline)
+        if major == 21u32 || major == 25u32 || major == 0u32 {
+            push_doctor_check(mut checks, DoctorCheck { name: "java", status: "ok", detail: "${jline} (${java_exe})", fix: "" })
+        } else {
+            push_doctor_check(mut checks, DoctorCheck {
+                name: "java"
+                status: "warn"
+                detail: "${jline} (major ${major}; ${java_exe})"
+                fix: "use Java 21 for vanilla MC 1.21.1 or Java 25 for MC 26.1.2 (1.7.10 pending standalone host)"
+            })
+        }
+    } else {
+        push_doctor_check(mut checks, DoctorCheck {
+            name: "java"
+            status: "fail"
+            detail: "not runnable (${java_exe}, exit ${jres.code})"
+            fix: "install JDK 21 (MC 1.21.1) or JDK 25 (MC 26.1.2) and set JAVA_HOME"
+        })
+    }
+
+    // 3. marrow.dll / .dylib / .so presence
+    let lib_name: str = "marrow${ext}"
+    let lib_cands: Vec<str> = [
+        pjoin(marrow_sub, lib_name),
+        pjoin(game_dir, lib_name),
+        pjoin("marrow/runtime/build", lib_name),
+        pjoin("marrow/runtime", lib_name),
+        pjoin("marrow/host/build", lib_name),
+        lib_name.clone(),
+    ]
+    if !is_win() {
+        let unix_lib: str = "libmarrow${ext}"
+        lib_cands.push(pjoin(marrow_sub, unix_lib))
+        lib_cands.push(pjoin(game_dir, unix_lib))
+        lib_cands.push(pjoin("marrow/runtime/build", unix_lib))
+        lib_cands.push(unix_lib)
+    }
+    match find_first_existing(lib_cands) {
+        .Some(found) => {
+            let sz: u64 = fs_file_size(found)
+            push_doctor_check(mut checks, DoctorCheck { name: "native_lib", status: "ok", detail: "${found} (${sz} B)", fix: "" })
+        },
+        .None => {
+            push_doctor_check(mut checks, DoctorCheck {
+                name: "native_lib"
+                status: "warn"
+                detail: "${lib_name} not found"
+                fix: "blood build runtime --cdylib --release -o marrow/runtime/build/${lib_name}"
+            })
+        },
+    }
+
+    // 4. marrow-agent.jar presence
+    let jar_cands: Vec<str> = [
+        pjoin(marrow_sub, "marrow-agent.jar"),
+        pjoin(game_dir, "marrow-agent.jar"),
+        "marrow/host/build/marrow-agent.jar",
+        "marrow-agent.jar",
+    ]
+    match find_first_existing(jar_cands) {
+        .Some(found) => {
+            let sz: u64 = fs_file_size(found)
+            push_doctor_check(mut checks, DoctorCheck { name: "agent_jar", status: "ok", detail: "${found} (${sz} B)", fix: "" })
+        },
+        .None => {
+            let build_hint: str = if is_win() { "pwsh marrow/host/build.ps1" } else { "sh marrow/host/build.sh" }
+            push_doctor_check(mut checks, DoctorCheck { name: "agent_jar", status: "warn", detail: "marrow-agent.jar not found", fix: build_hint })
+        },
+    }
+
+    // 5. stale bmod_*.dll shadow copies in <game-dir>/.marrow/dev
+    let dev_dir: str = pjoin(marrow_sub, "dev")
+    let stale_count: u64 = 0u64
+    let stale_bytes: u64 = 0u64
+    if fs_is_dir(dev_dir) {
+        let entries: Vec<std.sys.DirEntry> = fs_list_dir(dev_dir)
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let nm: str = entries[ei].name.clone()
+            if nm.starts_with("bmod_") && nm.ends_with(ext) {
+                stale_count += 1u64
+                stale_bytes += fs_file_size(pjoin(dev_dir, nm))
+            }
+            ei += 1u64
+        }
+    }
+    if stale_count == 0u64 {
+        push_doctor_check(mut checks, DoctorCheck { name: "shadow_copies", status: "ok", detail: "0 stale bmod_*${ext} files in ${dev_dir}", fix: "" })
+    } else {
+        push_doctor_check(mut checks, DoctorCheck {
+            name: "shadow_copies"
+            status: "warn"
+            detail: "${stale_count} stale bmod_*${ext} shadow files (${stale_bytes} B) in ${dev_dir}"
+            fix: "close Minecraft and remove retired bmod_*${ext} files in ${dev_dir}"
+        })
+    }
+
+    // 6. control.json reachability (never echo bearer token)
+    let ctrl_path: str = control_json_path(game_dir)
+    if !fs_exists(ctrl_path) {
+        push_doctor_check(mut checks, DoctorCheck {
+            name: "control_json"
+            status: "warn"
+            detail: "absent (${ctrl_path}); no running --agent instance"
+            fix: "start Minecraft with --agent to enable drive/MCP"
+        })
+    } else {
+        match fs_read_text(ctrl_path) {
+            .Some(raw) => match parse_control_json(raw) {
+                .Some(ci) => match http_local_request(ci.port, ci.token, "GET", "/state", "", 4096u64, 500u32) {
+                    .Ok { value } => {
+                        if value.status == 200u32 {
+                            push_doctor_check(mut checks, DoctorCheck {
+                                name: "control_json"
+                                status: "ok"
+                                detail: "reachable at 127.0.0.1:${ci.port} (HTTP 200)"
+                                fix: ""
+                            })
+                        } else {
+                            push_doctor_check(mut checks, DoctorCheck {
+                                name: "control_json"
+                                status: "fail"
+                                detail: "127.0.0.1:${ci.port} returned HTTP ${value.status}"
+                                fix: "verify the running --agent instance and ${ctrl_path}"
+                            })
+                        }
+                    },
+                    .Err { .. } => {
+                        push_doctor_check(mut checks, DoctorCheck {
+                            name: "control_json"
+                            status: "fail"
+                            detail: "127.0.0.1:${ci.port} unreachable (stale ${ctrl_path})"
+                            fix: "remove stale ${ctrl_path} or restart Minecraft with --agent"
+                        })
+                    },
+                },
+                .None => {
+                    push_doctor_check(mut checks, DoctorCheck {
+                        name: "control_json"
+                        status: "fail"
+                        detail: "malformed JSON in ${ctrl_path}"
+                        fix: "remove ${ctrl_path} and restart Minecraft with --agent"
+                    })
+                },
+            },
+            .None => {
+                push_doctor_check(mut checks, DoctorCheck {
+                    name: "control_json"
+                    status: "fail"
+                    detail: "cannot read ${ctrl_path}"
+                    fix: "check file permissions on ${ctrl_path}"
+                })
+            },
+        }
+    }
+
+    let n_ok: u64 = 0u64
+    let n_warn: u64 = 0u64
+    let n_fail: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < checks.len() {
+        if checks[ci].status == "ok" {
+            n_ok += 1u64
+        } else if checks[ci].status == "warn" {
+            n_warn += 1u64
+        } else {
+            n_fail += 1u64
+        }
+        ci += 1u64
+    }
+
+    let scrubbed_dir: str = diag.scrub_secrets(game_dir)
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":")
+        jb.push_str(if n_fail == 0u64 { "true" } else { "false" })
+        jb.push_str(",\"game_dir\":")
+        json_push_str(mut jb, scrubbed_dir)
+        jb.push_str(",\"counts\":{\"ok\":")
+        jb.push_u64(n_ok)
+        jb.push_str(",\"warn\":")
+        jb.push_u64(n_warn)
+        jb.push_str(",\"fail\":")
+        jb.push_u64(n_fail)
+        jb.push_str("},\"checks\":[")
+        let ki: u64 = 0u64
+        while ki < checks.len() {
+            if ki > 0u64 { jb.push_byte(',') }
+            jb.push_str("{\"name\":")
+            json_push_str(mut jb, checks[ki].name)
+            jb.push_str(",\"status\":")
+            json_push_str(mut jb, checks[ki].status)
+            jb.push_str(",\"detail\":")
+            json_push_str(mut jb, checks[ki].detail)
+            jb.push_str(",\"fix\":")
+            json_push_str(mut jb, checks[ki].fix)
+            jb.push_byte('}')
+            ki += 1u64
+        }
+        jb.push_str("]}")
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        let ki: u64 = 0u64
+        while ki < checks.len() {
+            let tag: str = if checks[ki].status == "ok" { "[ok]  " } else if checks[ki].status == "warn" { "[warn]" } else { "[fail]" }
+            let nm: str = pad_right_14(checks[ki].name)
+            if checks[ki].fix.len() > 0u64 {
+                out_line("${tag} ${nm} ${checks[ki].detail} — fix: ${checks[ki].fix}")
+            } else {
+                out_line("${tag} ${nm} ${checks[ki].detail}")
+            }
+            ki += 1u64
+        }
+        out_line("summary: ${n_ok} ok, ${n_warn} warn, ${n_fail} fail (game_dir=${scrubbed_dir})")
+    }
+    if n_fail == 0u64 { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// 18. `marrow tree [mods-dir] [--json]`
+// ---------------------------------------------------------------------------
+
+priv fn tree_has_host_cap(caps_mask: u64) -> bool {
+    let priv_mask: u64 = manifest.CAP_HOST | manifest.CAP_FS | manifest.CAP_NET_RAW | manifest.CAP_PROCESS
+    (caps_mask & priv_mask) != 0u64
+}
+
+priv fn tree_render_node(
+    mods: Vec<manifest.ModManifest>,
+    names: Vec<str>,
+    idx: u64,
+    prefix: str,
+    connector: str,
+    req_label: str,
+    mut expanded: Vec<bool>,
+) needs { std.sys.Stdio } {
+    let already: bool = expanded[idx]
+    let host_tag: str = if tree_has_host_cap(mods[idx].caps_mask) { " [host]" } else { "" }
+    let req_tag: str = if req_label.len() > 0u64 && req_label != "*" { " (${req_label})" } else { "" }
+    let dup_tag: str = if already && mods[idx].deps.len() > 0u64 { " (*)" } else { "" }
+    out_line("${prefix}${connector}${mods[idx].id} ${mods[idx].version}${req_tag}${host_tag}${dup_tag}")
+    if already {
+        return
+    }
+    expanded[idx] = true
+    let dcount: u64 = mods[idx].deps.len()
+    let di: u64 = 0u64
+    while di < dcount {
+        let is_last: bool = di + 1u64 == dcount
+        let child_conn: str = if is_last { "`-- " } else { "|-- " }
+        let child_pfx: str = if connector.len() == 0u64 {
+            ""
+        } else if connector == "`-- " {
+            "${prefix}    "
+        } else {
+            "${prefix}|   "
+        }
+        match find_name_idx(names, mods[idx].deps[di].id) {
+            .Some(didx) => {
+                tree_render_node(
+                    mods,
+                    names,
+                    didx.to_u64(),
+                    child_pfx,
+                    child_conn,
+                    mods[idx].deps[di].req,
+                    mut expanded,
+                )
+            },
+            .None => (),
+        }
+        di += 1u64
+    }
+}
+
+priv fn cmd_tree(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let mods_dir: str = ""
+    let as_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--json" {
+            as_json = true
+        } else if a.len() > 0u64 && a.byte(0u64) != '-' && mods_dir.len() == 0u64 {
+            mods_dir = a
+        } else {
+            err_line("usage: marrow tree [mods-dir] [--json]")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    if mods_dir.len() == 0u64 {
+        if fs_is_dir("marrow/mods") {
+            mods_dir = "marrow/mods"
+        } else if fs_is_dir("mods") {
+            mods_dir = "mods"
+        } else {
+            mods_dir = "."
+        }
+    }
+
+    if !fs_is_dir(mods_dir) {
+        if as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":false,\"error\":")
+            json_push_str(mut jb, "mods directory not found: ${mods_dir}")
+            jb.push_byte('}')
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            err_line("error: mods directory not found: ${mods_dir}")
+        }
+        return 1u8
+    }
+
+    let subdirs: Vec<str> = fs_list_subdirs_sorted(mods_dir)
+    let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
+    let names: Vec<str> = Vec.new<str>()
+    let si: u64 = 0u64
+    while si < subdirs.len() {
+        let mp: str = pjoin(pjoin(mods_dir, subdirs[si]), "marrow.blood")
+        if fs_exists(mp) {
+            match fs_read_text(mp) {
+                .Some(src) => {
+                    let parsed: manifest.ModManifest = try {
+                        manifest.parse_manifest(src)?
+                    } catch {
+                        e => {
+                            let msg: str = "${mp}: ${format_manifest_err(e)}"
+                            if as_json {
+                                let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                                jb.push_str("{\"ok\":false,\"error\":")
+                                json_push_str(mut jb, msg)
+                                jb.push_byte('}')
+                                out_line(bytes_to_str_lossy(jb))
+                            } else {
+                                err_line("error: ${msg}")
+                            }
+                            return 1u8
+                        },
+                    }
+                    names.push(parsed.id.clone())
+                    mods.push(move parsed)
+                },
+                .None => (),
+            }
+        }
+        si += 1u64
+    }
+
+    if mods.len() == 0u64 {
+        let msg: str = "no subdirectories containing marrow.blood found in ${mods_dir}"
+        if as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":false,\"error\":")
+            json_push_str(mut jb, msg)
+            jb.push_byte('}')
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            err_line("error: ${msg}")
+            if fs_is_dir(pjoin(mods_dir, "mods")) {
+                err_line("hint: try `marrow tree ${pjoin(mods_dir, "mods")}`")
+            }
+        }
+        return 1u8
+    }
+
+    let order: Vec<u32> = try {
+        manifest.solve_topo(mods, true)?
+    } catch {
+        e => {
+            let msg: str = "dependency solve failed: ${format_manifest_err(e)}"
+            if as_json {
+                let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":false,\"error\":")
+                json_push_str(mut jb, msg)
+                jb.push_byte('}')
+                out_line(bytes_to_str_lossy(jb))
+            } else {
+                err_line("error: ${msg}")
+            }
+            return 1u8
+        },
+    }
+
+    let has_parent: Vec<bool> = Vec.filled<bool>(mods.len(), false)
+    let total_edges: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < mods.len() {
+        let di: u64 = 0u64
+        while di < mods[mi].deps.len() {
+            total_edges += 1u64
+            match find_name_idx(names, mods[mi].deps[di].id) {
+                .Some(didx) => { has_parent[didx.to_u64()] = true },
+                .None => (),
+            }
+            di += 1u64
+        }
+        mi += 1u64
+    }
+
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":true,\"mods_dir\":")
+        json_push_str(mut jb, diag.scrub_secrets(mods_dir))
+        jb.push_str(",\"count\":")
+        jb.push_u64(mods.len())
+        jb.push_str(",\"edges\":")
+        jb.push_u64(total_edges)
+        jb.push_str(",\"topo_order\":[")
+        let oi: u64 = 0u64
+        while oi < order.len() {
+            if oi > 0u64 { jb.push_byte(',') }
+            json_push_str(mut jb, mods[order[oi].to_u64()].id)
+            oi += 1u64
+        }
+        jb.push_str("],\"mods\":[")
+        let k: u64 = 0u64
+        while k < mods.len() {
+            if k > 0u64 { jb.push_byte(',') }
+            jb.push_str("{\"id\":")
+            json_push_str(mut jb, mods[k].id)
+            jb.push_str(",\"name\":")
+            json_push_str(mut jb, mods[k].name)
+            jb.push_str(",\"version\":")
+            json_push_str(mut jb, mods[k].version)
+            jb.push_str(",\"side\":")
+            json_push_str(mut jb, manifest.side_name(mods[k].side))
+            jb.push_str(",\"host_cap\":")
+            jb.push_str(if tree_has_host_cap(mods[k].caps_mask) { "true" } else { "false" })
+            jb.push_str(",\"deps\":[")
+            let di: u64 = 0u64
+            while di < mods[k].deps.len() {
+                if di > 0u64 { jb.push_byte(',') }
+                jb.push_str("{\"id\":")
+                json_push_str(mut jb, mods[k].deps[di].id)
+                jb.push_str(",\"req\":")
+                json_push_str(mut jb, mods[k].deps[di].req)
+                jb.push_byte('}')
+                di += 1u64
+            }
+            jb.push_str("]}")
+            k += 1u64
+        }
+        jb.push_str("]}")
+        out_line(bytes_to_str_lossy(jb))
+        return 0u8
+    }
+
+    let expanded: Vec<bool> = Vec.filled<bool>(mods.len(), false)
+    let ri: u64 = 0u64
+    while ri < mods.len() {
+        if !has_parent[ri] {
+            tree_render_node(mods, names, ri, "", "", "", mut expanded)
+        }
+        ri += 1u64
+    }
+    let topo_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    topo_buf.push_str("topo order: ")
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        if oi > 0u64 { topo_buf.push_str(" -> ") }
+        topo_buf.push_str(mods[order[oi].to_u64()].id)
+        oi += 1u64
+    }
+    let mod_word: str = if mods.len() == 1u64 { "mod" } else { "mods" }
+    let edge_word: str = if total_edges == 1u64 { "edge" } else { "edges" }
+    topo_buf.push_str(" (${mods.len()} ${mod_word}, ${total_edges} ${edge_word})")
+    out_line(bytes_to_str_lossy(topo_buf))
+    0u8
+}

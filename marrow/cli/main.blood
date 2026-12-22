@@ -32,12 +32,17 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  fuse <mods-dir> -o <out.clot> [opts]          pack manifests + assets into .clot\n")
     b.push_str("  inspect <file.clot> [--json]                  mmap, verify BLAKE3-256, print sections/mods\n")
     b.push_str("  dev <mod-dir> [--game-dir <d>] [--slot 0]     watch, rebuild, and hot-reload via /act\n")
-    b.push_str("  install --prism <1.7.10|1.21.1|26.1.2>        write PrismLauncher agent patch safely\n")
+    b.push_str("  install --prism <1.21.1|26.1.2>               write PrismLauncher standalone agent patch\n")
     b.push_str("  drive <state|tree|act|wait|shot|bench|logs>   control a running --agent instance\n")
     b.push_str("  mcp [--game-dir <dir>]                        JSON-RPC 2.0 stdio MCP server (7 tools)\n")
     b.push_str("  skill                                         print self-contained SKILL.md for agents\n")
     b.push_str("  bench [--mods 200] [--nodes 10000] [--json]   run native fuse/mmap/SoA/trigram benchmark\n")
-    b.push_str("  audit-legacy <mods-dir> [--json]              pure-Blood ZIP Central Directory JAR audit\n\n")
+    b.push_str("  audit-legacy <mods-dir> [--json]              pure-Blood ZIP Central Directory JAR audit\n")
+    b.push_str("  diff-png <a> <b> [--out-diff <p>] [--json]    compare PNGs (MAE %, RMSE, 5x crimson diff)\n")
+    b.push_str("  docs [--root <d>] [--symbol <s>] [--json]     extract /// API docs as text or JSON\n")
+    b.push_str("  gen-pack --count <N> -o <dir> [--seed <N>]    generate deterministic 4-layer acyclic pack\n")
+    b.push_str("  doctor [--game-dir <dir>] [--json]            check blood, java, artifacts & agent health\n")
+    b.push_str("  tree [mods-dir] [--json]                      print resolved mod dependency tree\n\n")
     b.push_str("flags: -V, --version, -h, --help\n")
     out_bytes(b.view_of())
 }
@@ -92,6 +97,16 @@ priv fn run_cli() -> u8 needs {
         return cmd_bench(args)
     } else if cmd == "audit-legacy" {
         return cmd_audit_legacy(args)
+    } else if cmd == "diff-png" {
+        return cmd_diff_png(args)
+    } else if cmd == "docs" {
+        return cmd_docs(args)
+    } else if cmd == "gen-pack" {
+        return cmd_gen_pack(args)
+    } else if cmd == "doctor" {
+        return cmd_doctor(args)
+    } else if cmd == "tree" {
+        return cmd_tree(args)
     }
     err_line("error: unknown command '${cmd}' (run `marrow --help`)")
     2u8
@@ -208,40 +223,102 @@ test "cli_mcp_protocol_framing" {
 }
 
 test "cli_dag_check_repo_tier_table" {
+    // Removed legacy compiler must no longer have a tier.
+    assert package_tier("bshader_core", false) is .None
+    assert package_tier("unknown_pkg", false) is .None
+    assert package_tier("unknown_mod", true) == .Some(4u32)
+
+    // Spot-check all new standalone packages across Tiers 0..5.
+    assert package_tier("resource", false) == .Some(0u32)
+    assert package_tier("semver", false) == .Some(0u32)
+    assert package_tier("zip", false) == .Some(0u32)
+    assert package_tier("bcfg", false) == .Some(0u32)
+    assert package_tier("diag", false) == .Some(1u32)
+    assert package_tier("launcher", false) == .Some(1u32)
+    assert package_tier("storage", false) == .Some(1u32)
+    assert package_tier("progress", false) == .Some(1u32)
+
     let names: Vec<str> = [
-        "bshader_core", "wire", "pack", "manifest", "math", "image", "sim",
-        "marrow", "sys",
-        "gpu", "ui", "agent",
-        "runtime", "cli",
+        "wire", "pack", "math", "image", "sim", "sys",
+        "marrow", "manifest", "diag",
+        "gpu", "ui",
+        "agent",
+        "cli",
         "bloodstream", "vitals", "optic", "probe", "siphon",
+        "runtime",
     ]
     let tiers: [u32; 19] = [
-        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        1u32, 1u32,
-        2u32, 2u32, 2u32,
-        3u32, 3u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u32, 1u32, 1u32,
+        2u32, 2u32,
+        3u32,
+        4u32,
         4u32, 4u32, 4u32, 4u32, 4u32,
+        5u32,
     ]
-    // Verify canonical tier lookup matches the table.
+    let is_mod: [bool; 19] = [
+        false, false, false, false, false, false,
+        false, false, false,
+        false, false,
+        false,
+        false,
+        true, true, true, true, true,
+        false,
+    ]
     let i: u64 = 0u64
     while i < names.len() {
-        let got: Option<u32> = package_tier(names[i], false)
-        assert got == .Some(tiers[i])
+        assert package_tier(names[i], false) == .Some(tiers[i])
         i += 1u64
     }
-    // Valid strictly-downward edges matching the workspace contract.
-    let edges: Vec<(u32, u32)> = [
-        (7u32, 1u32), (7u32, 6u32),
-        (13u32, 2u32), (13u32, 3u32), (13u32, 6u32), (13u32, 8u32),
-        (12u32, 7u32), (12u32, 8u32), (12u32, 9u32), (12u32, 10u32), (12u32, 11u32),
-        (14u32, 0u32), (14u32, 7u32), (18u32, 6u32), (18u32, 7u32),
-    ]
-    assert manifest.check_package_dag(names, tiers, edges)
 
-    // Injecting an upward edge (wire -> cli) must be rejected with that exact edge.
-    edges.push((1u32, 13u32))
-    assert !manifest.check_package_dag(names, tiers, edges)
-    assert manifest.find_dag_violation(names, tiers, edges) == .Some((1u32, 13u32))
+    // Valid downward edges + acyclic intra-Tier-4 mod dep (bloodstream -> probe).
+    let edges: Vec<(u32, u32)> = [
+        (6u32, 0u32), (6u32, 4u32),
+        (8u32, 0u32),
+        (9u32, 0u32), (9u32, 3u32), (9u32, 5u32),
+        (10u32, 6u32), (10u32, 5u32),
+        (11u32, 9u32), (11u32, 10u32),
+        (12u32, 1u32), (12u32, 7u32), (12u32, 8u32), (12u32, 3u32), (12u32, 5u32),
+        (13u32, 6u32), (13u32, 16u32), (17u32, 4u32), (17u32, 6u32),
+        (18u32, 6u32), (18u32, 11u32), (18u32, 13u32), (18u32, 16u32),
+    ]
+    assert find_workspace_dag_violation(names, tiers, is_mod, edges) is .None
+
+    // Intra-Tier-4 mod cycle (probe -> bloodstream) must be flagged as a cycle.
+    let cyc_edges: Vec<(u32, u32)> = edges.clone()
+    cyc_edges.push((16u32, 13u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, cyc_edges) == .Some(DagViolation {
+        pkg: 16u32
+        dep: 13u32
+        is_cycle: true
+    })
+
+    // Non-mod Tier 4 edge (cli -> probe) must be rejected.
+    let cli_mod_edges: Vec<(u32, u32)> = edges.clone()
+    cli_mod_edges.push((12u32, 16u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, cli_mod_edges) == .Some(DagViolation {
+        pkg: 12u32
+        dep: 16u32
+        is_cycle: false
+    })
+
+    // Upward edge from Tier 4 to Tier 5 (probe -> runtime) must be rejected.
+    let up_edges: Vec<(u32, u32)> = edges.clone()
+    up_edges.push((16u32, 18u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, up_edges) == .Some(DagViolation {
+        pkg: 16u32
+        dep: 18u32
+        is_cycle: false
+    })
+
+    // Same-tier edge in Tier 1 (diag -> marrow) must still be rejected.
+    let t1_edges: Vec<(u32, u32)> = edges.clone()
+    t1_edges.push((8u32, 6u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, t1_edges) == .Some(DagViolation {
+        pkg: 8u32
+        dep: 6u32
+        is_cycle: false
+    })
 
     // Verify package.blood parser extracts name and deps while ignoring nested ffi block.
     let sample_pkg: str = "Package {\n    name: \"cli\"\n    ffi: Ffi { symbols: [\"x\"] }\n    deps: [\n        Dep { name: \"pack\", caps: [] },\n        Dep { name: \"sys\", allow_ffi: true, caps: [] },\n    ]\n}\n"
@@ -370,6 +447,165 @@ test "cli_base64_prism_and_skill" {
     assert sk.contains("marrow.Host")
     assert sk.contains("SimHost")
     assert sk.contains("mc_screenshot")
+    assert sk.contains("1.7.10") && sk.contains("pending standalone host")
+    let sk_bytes: [u8] = sk
+    assert !contains_ci(sk_bytes, "forge")
+    assert !contains_ci(sk_bytes, "fabric")
+    assert !contains_ci(sk_bytes, "lwjgl3ify")
+}
+
+test "cli_diff_png_math_and_5x_overlay" {
+    // 2x2 RGBA8 = 16 bytes (16 channels).
+    let base_px: Vec<u8> = Vec.filled<u8>(16u64, 100u8)
+    let img_a: image.RgbaImage = image.RgbaImage { width: 2u32, height: 2u32, pixels: base_px.clone() }
+    let img_same: image.RgbaImage = image.RgbaImage { width: 2u32, height: 2u32, pixels: base_px.clone() }
+
+    match compute_png_diff(img_a, img_same, false) {
+        .Some((d, px)) => {
+            assert d.mae_pct == 0.0f64
+            assert d.rmse == 0.0f64
+            assert d.max_channel_delta == 0u32
+            assert d.changed_pixels == 0u64
+            assert d.total_pixels == 4u64
+            assert px.len() == 0u64
+        },
+        .None => assert false,
+    }
+
+    // Single pixel +20 on R: sum_abs=20, sum_sq=400, total_channels=16.
+    // MAE % = 20 / (16 * 255) * 100 = 2000 / 4080; RMSE = sqrt(400 / 16) = 5.0.
+    let mod_px: Vec<u8> = base_px.clone()
+    mod_px[0u64] = 120u8
+    let img_b: image.RgbaImage = image.RgbaImage { width: 2u32, height: 2u32, pixels: mod_px }
+    let img_a2: image.RgbaImage = image.RgbaImage { width: 2u32, height: 2u32, pixels: base_px }
+
+    match compute_png_diff(img_a2, img_b, true) {
+        .Some((d, diff_px)) => {
+            let expected_mae: f64 = (20.0f64 / (16.0f64 * 255.0f64)) * 100.0f64
+            assert std.f64.abs(d.mae_pct - expected_mae) < 1.0e-12f64
+            assert std.f64.abs(d.rmse - 5.0f64) < 1.0e-12f64
+            assert d.max_channel_delta == 20u32
+            assert d.changed_pixels == 1u64
+            assert d.sum_abs == 20u64
+            assert d.sum_sq == 400u64
+            assert diff_px.len() == 16u64
+            // Changed pixel 0 must have strong crimson R > G and R > B; unchanged pixel 1 is grayscale.
+            assert diff_px[0u64] > diff_px[1u64] && diff_px[0u64] > diff_px[2u64]
+            assert diff_px[4u64] == diff_px[5u64] && diff_px[5u64] == diff_px[6u64]
+            // Encode and decode the 5x diff PNG through pure-Blood image codec.
+            let encoded: Vec<u8> = image.encode_png_rgba8(2u32, 2u32, diff_px.view_of(), false)
+            assert encoded.len() > 32u64
+            let dec_ok: bool = try {
+                let dec: image.RgbaImage = image.decode_png_rgba8(encoded.view_of())?
+                dec.width == 2u32 && dec.height == 2u32 && dec.pixels[0u64] == diff_px[0u64]
+            } catch {
+                std.Malformed { .. } => false,
+            }
+            assert dec_ok
+        },
+        .None => assert false,
+    }
+
+    // Dimension mismatch must return .None.
+    let small: image.RgbaImage = image.RgbaImage { width: 1u32, height: 1u32, pixels: Vec.filled<u8>(4u64, 0u8) }
+    let img_a3: image.RgbaImage = image.RgbaImage { width: 2u32, height: 2u32, pixels: Vec.filled<u8>(16u64, 0u8) }
+    assert compute_png_diff(img_a3, small, false) is .None
+}
+
+test "cli_docs_extractor_sample" {
+    let sample: str = "namespace demo\n\n/// Detached doc comment must be ignored.\n\n/// Core version.\npub const VER: u32 = 7u32\n\n/// Position vector.\n@derive(Copy)\npub struct Pt {\n    /// X coord.\n    pub x: f32\n}\n\n/// Side choice.\npub enum Dir { Left, Right }\n\n/// Runtime service.\npub service Engine {\n    /// Returns current tick.\n    fn tick() -> u64\n}\n\n/// Runs one step.\npub fn step(\n    n: u32,\n) -> bool needs { demo.Engine } fails { std.Malformed } {\n    true\n}\n\n/// Test layer.\npub layer MockEngine: Engine {}\n"
+    let items: Vec<DocItem> = extract_blood_docs(sample, "demo_pkg", "marrow/demo/lib.blood")
+    assert items.len() == 6u64
+
+    assert items[0u64].kind == "const" && items[0u64].name == "VER" && items[0u64].doc == "Core version."
+    assert items[0u64].package == "demo_pkg" && items[0u64].namespace_name == "demo"
+    assert items[1u64].kind == "struct" && items[1u64].name == "Pt" && items[1u64].doc == "Position vector."
+    assert items[2u64].kind == "enum" && items[2u64].name == "Dir"
+    assert items[3u64].kind == "service" && items[3u64].name == "Engine" && items[3u64].methods.len() == 1u64
+    assert items[3u64].methods[0u64].name == "tick" && items[3u64].methods[0u64].doc == "Returns current tick."
+    assert items[4u64].kind == "fn" && items[4u64].name == "step"
+    assert items[4u64].needs.len() == 1u64 && items[4u64].needs[0u64] == "demo.Engine"
+    assert items[4u64].fails.len() == 1u64 && items[4u64].fails[0u64] == "std.Malformed"
+    assert items[4u64].signature.contains("pub fn step(") && !items[4u64].signature.contains("true")
+    assert items[5u64].kind == "layer" && items[5u64].name == "MockEngine"
+
+    let json: str = format_docs_json(items)
+    assert json.contains("\"package\":\"demo_pkg\"")
+    assert json.contains("\"signature\":")
+    assert json.contains("\"needs\":[\"demo.Engine\"]")
+    assert json.contains("\"fails\":[\"std.Malformed\"]")
+    let jc: std.json.Cursor = std.json.Cursor.new(json)
+    let valid: bool = try {
+        let _r: [u8] = jc.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert valid
+}
+
+test "cli_gen_pack_deterministic_and_acyclic" {
+    let counts: (u32, u32, u32, u32) = gen_pack_category_counts(200u32)
+    assert counts == (50u32, 50u32, 40u32, 60u32)
+
+    let a: Vec<SynthModSpec> = gen_pack_plan(20u32, 42u64)
+    let b: Vec<SynthModSpec> = gen_pack_plan(20u32, 42u64)
+    let c: Vec<SynthModSpec> = gen_pack_plan(20u32, 99u64)
+    assert a.len() == 20u64 && b.len() == 20u64
+
+    let parsed: Vec<manifest.ModManifest> = Vec.with_capacity<manifest.ModManifest>(20u64)
+    let seen_layer: [bool; 4] = [false, false, false, false]
+    let any_diff: bool = false
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ma: str = gen_pack_manifest(a[i])
+        let mb: str = gen_pack_manifest(b[i])
+        let mc: str = gen_pack_manifest(c[i])
+        assert ma == mb
+        if ma != mc { any_diff = true }
+        seen_layer[a[i].layer.to_u64()] = true
+        let pm: manifest.ModManifest = try {
+            manifest.parse_manifest(ma)?
+        } catch {
+            _ => {
+                assert false
+                manifest.ModManifest {
+                    id: "", name: "", version: "", side: manifest.Side.Both,
+                    mc: [], caps_mask: 0u64, hooks_mask: 0u64, deps: [],
+                }
+            },
+        }
+        parsed.push(move pm)
+        i += 1u64
+    }
+    assert any_diff
+    assert seen_layer[0u64] && seen_layer[1u64] && seen_layer[2u64] && seen_layer[3u64]
+    let order_len: u64 = try {
+        let ord: Vec<u32> = manifest.solve_topo(parsed, false)?
+        ord.len()
+    } catch {
+        _ => {
+            assert false
+            0u64
+        },
+    }
+    assert order_len == 20u64
+}
+
+test "cli_doctor_scrubs_home_and_tokens" {
+    let chk: DoctorCheck = scrub_doctor_check(DoctorCheck {
+        name: "blood"
+        status: "ok"
+        detail: "C:\\Users\\alice\\bin\\blood.exe Bearer secret123"
+        fix: "/home/bob/fix"
+    })
+    assert !chk.detail.contains("alice")
+    assert !chk.detail.contains("secret123")
+    assert chk.detail.contains("<user>")
+    assert chk.detail.contains("<redacted>")
+    assert !chk.fix.contains("bob")
+    assert parse_java_major("openjdk 25.0.1 2025-10-21") == 25u32
+    assert parse_java_major("java version \"1.8.0_402\"") == 8u32
 }
 
 @budget(max_heap_allocs: 0)

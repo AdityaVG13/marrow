@@ -1,0 +1,520 @@
+namespace gpu
+
+// Verified OpenGL 3.3 Core (`#version 330 core`) 3D instanced mesh, skeletal,
+// camera-facing HDR beam/wireframe, and batched GPU particle shaders.
+//
+// Safe on macOS OpenGL 4.1 Core, Windows/Linux NVIDIA/AMD/Intel, and Minecraft
+// 1.7.10, 1.21.1, and 26.1.2:
+// - Zero `layout(binding = N)` qualifiers (GL 4.2+)
+// - Zero SSBOs, compute, or indirect draw qualifiers (GL 4.3+)
+// - Zero wide `GL_LINES` (`BeamSegment` expands quads analytically)
+// - UBO bindings assigned via `msys_gl_bind_ubo_block` (`BloodUbo` -> slot 7,
+//   `BonePaletteUbo` -> slot 6); samplers via `msys_gl_uniform1i`
+//   (`uAtlas` -> 0, `uMatLut` -> 1, `uLightmap` -> 2).
+
+/// `#version 330 core` vertex shader for instanced static, skeletal (`256`-bone
+/// affine `mat3x4` `BonePaletteUbo` at slot `6`), and billboarded 3D meshes.
+///
+/// Vertex attributes (divisor `0`, `32 B` `MeshVertex`):
+/// - `loc 0`: `vec3 aPos` (offset `0`)
+/// - `loc 1`: `vec4 aOctNormTan` (norm `i16x4`, offset `12`)
+/// - `loc 2`: `vec2 aUv` (norm `u16x2`, offset `20`)
+/// - `loc 3`: `uvec4 aJoints` (`glVertexAttribIPointer` `u8x4`, offset `24`)
+/// - `loc 4`: `vec4 aWeights` (norm `u8x4`, offset `28`)
+///
+/// Instance attributes (divisor `1`, `64 B` `MeshInstance`):
+/// - `loc 5`: `vec4 aRelPosSx` (offset `0`)
+/// - `loc 6`: `vec4 aQuat` (offset `16`)
+/// - `loc 7`: `vec2 aScaleYz` (offset `32`)
+/// - `loc 8`: `vec4 aUvRect` (norm `u16x4`, offset `40`)
+/// - `loc 9`: `vec4 aColor` (norm `u8x4`, offset `48`)
+/// - `loc 10`: `vec4 aLightMat` (norm `u8x4`, offset `52`)
+/// - `loc 11`: `uvec4 aMeta` (`glVertexAttribIPointer` `u16x4`, offset `56`)
+pub const VSH_INSTANCED_MESH: str = """
+#version 330 core
+layout(location = 0)  in vec3  aPos;
+layout(location = 1)  in vec4  aOctNormTan;
+layout(location = 2)  in vec2  aUv;
+layout(location = 3)  in uvec4 aJoints;
+layout(location = 4)  in vec4  aWeights;
+layout(location = 5)  in vec4  aRelPosSx;
+layout(location = 6)  in vec4  aQuat;
+layout(location = 7)  in vec2  aScaleYz;
+layout(location = 8)  in vec4  aUvRect;
+layout(location = 9)  in vec4  aColor;
+layout(location = 10) in vec4  aLightMat;
+layout(location = 11) in uvec4 aMeta;
+
+layout(std140) uniform BloodUbo {
+    mat4 gbufferModelView;
+    mat4 gbufferModelViewInverse;
+    mat4 gbufferProjection;
+    mat4 gbufferProjectionInverse;
+    mat4 shadowModelView;
+    mat4 shadowProjection;
+    mat4 shadowMatrix;
+    mat4 shadowMatrixInverse;
+    vec4 cameraPos;
+    vec4 prevCameraPos;
+    vec4 screenSize;
+    vec4 clipPlanes;
+    vec4 sunDirWorld;
+    vec4 shadowLightDirWorld;
+    vec4 sunScreen;
+    vec4 worldState;
+    vec4 playerState;
+    vec4 shadowParams;
+    vec4 shadowParams2;
+    vec4 ctrl;
+    vec4 split;
+    vec4 trans;
+    vec4 transRim;
+    vec4 fx;
+    vec4 frame[16];
+    vec4 prevFrame[16];
+    vec4 style[4];
+    vec4 prevStyle[4];
+    vec4 extra[24];
+};
+
+layout(std140) uniform BonePaletteUbo {
+    vec4 uBones[768];
+};
+
+out vec2 vUv;
+out vec3 vWorldNorm;
+out vec4 vColor;
+out vec4 vLightMat;
+flat out uint vMatHint;
+flat out uint vFlags;
+
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
+}
+
+vec3 octDecode(vec2 e) {
+    vec3 v = vec3(e.xy, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return safeNormalize(v, vec3(0.0, 1.0, 0.0));
+}
+
+vec3 qrot(vec4 q, vec3 v) {
+    float lenSq = dot(q, q);
+    vec4 uq = (lenSq > 1e-8) ? (q * inversesqrt(lenSq)) : vec4(0.0, 0.0, 0.0, 1.0);
+    return v + 2.0 * cross(uq.xyz, cross(uq.xyz, v) + uq.w * v);
+}
+
+void skinBone(uint idx, vec4 hp, vec3 nrm, float w, inout vec3 accP, inout vec3 accN) {
+    uint r = min(idx, 255u) * 3u;
+    accP += w * vec3(dot(uBones[r], hp), dot(uBones[r + 1u], hp), dot(uBones[r + 2u], hp));
+    accN += w * vec3(dot(uBones[r].xyz, nrm), dot(uBones[r + 1u].xyz, nrm), dot(uBones[r + 2u].xyz, nrm));
+}
+
+void main() {
+    vec3 localP = aPos;
+    vec3 localN = octDecode(aOctNormTan.xy);
+    if ((aMeta.z & 1u) != 0u) {
+        vec3 sp = vec3(0.0);
+        vec3 sn = vec3(0.0);
+        uint base = aMeta.x;
+        vec4 hp = vec4(localP, 1.0);
+        float wSum = 0.0;
+        if (aWeights.x > 0.0) { skinBone(base + aJoints.x, hp, localN, aWeights.x, sp, sn); wSum += aWeights.x; }
+        if (aWeights.y > 0.0) { skinBone(base + aJoints.y, hp, localN, aWeights.y, sp, sn); wSum += aWeights.y; }
+        if (aWeights.z > 0.0) { skinBone(base + aJoints.z, hp, localN, aWeights.z, sp, sn); wSum += aWeights.z; }
+        if (aWeights.w > 0.0) { skinBone(base + aJoints.w, hp, localN, aWeights.w, sp, sn); wSum += aWeights.w; }
+        if (wSum > 1e-6) {
+            localP = sp;
+            localN = safeNormalize(sn, localN);
+        }
+    }
+
+    vec3 scale = vec3(aRelPosSx.w, aScaleYz);
+    vec3 scaledP = localP * scale;
+    vec3 worldRel;
+    if ((aMeta.z & 6u) != 0u) {
+        vec3 camRight = gbufferModelViewInverse[0].xyz;
+        vec3 camUp = ((aMeta.z & 4u) != 0u) ? vec3(0.0, 1.0, 0.0) : gbufferModelViewInverse[1].xyz;
+        worldRel = aRelPosSx.xyz + camRight * scaledP.x + camUp * scaledP.y;
+        vWorldNorm = safeNormalize(-gbufferModelViewInverse[2].xyz, vec3(0.0, 1.0, 0.0));
+    } else {
+        worldRel = aRelPosSx.xyz + qrot(aQuat, scaledP);
+        vec3 safeScale = vec3(
+            scale.x >= 0.0 ? max(scale.x, 1e-4) : min(scale.x, -1e-4),
+            scale.y >= 0.0 ? max(scale.y, 1e-4) : min(scale.y, -1e-4),
+            scale.z >= 0.0 ? max(scale.z, 1e-4) : min(scale.z, -1e-4)
+        );
+        vWorldNorm = safeNormalize(qrot(aQuat, localN / safeScale), vec3(0.0, 1.0, 0.0));
+    }
+
+    vUv = mix(aUvRect.xy, aUvRect.zw, aUv);
+    vColor = aColor;
+    vLightMat = aLightMat;
+    vMatHint = aMeta.y;
+    vFlags = aMeta.z;
+    gl_Position = gbufferProjection * (gbufferModelView * vec4(worldRel, 1.0));
+}
+"""
+
+/// `#version 330 core` forward fragment shader for `VSH_INSTANCED_MESH`.
+/// Reads `uAtlas` (unit `0`), `uMatLut` (unit `1`, 4 contiguous `RGBA8` texels per
+/// `MaterialHint`), and `uLightmap` (unit `2`, `16x16` block/sky lightmap).
+pub const FSH_INSTANCED_MESH: str = """
+#version 330 core
+uniform sampler2D uAtlas;
+uniform sampler2D uMatLut;
+uniform sampler2D uLightmap;
+
+in vec2 vUv;
+in vec3 vWorldNorm;
+in vec4 vColor;
+in vec4 vLightMat;
+flat in uint vMatHint;
+flat in uint vFlags;
+
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+    vec4 albedo = texture(uAtlas, vUv) * vColor;
+    if ((vFlags & 8u) != 0u && albedo.a < 0.1) {
+        discard;
+    }
+
+    vec4 emTex = vec4(0.0);
+    uint matFlags = 0u;
+    ivec2 lutSz = textureSize(uMatLut, 0);
+    int hintsPerRow = lutSz.x >> 2;
+    if (hintsPerRow > 0 && lutSz.y > 0) {
+        int id = int(vMatHint);
+        int tx = (id % hintsPerRow) * 4;
+        int ty = id / hintsPerRow;
+        if (ty < lutSz.y) {
+            emTex = texelFetch(uMatLut, ivec2(tx, ty), 0);
+            vec4 pbrTex = texelFetch(uMatLut, ivec2(tx + 1, ty), 0);
+            matFlags = uint(pbrTex.a * 255.0 + 0.5);
+        }
+    }
+
+    vec2 lmUv = clamp(vLightMat.xy, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
+    vec3 lm = ((matFlags & 128u) != 0u) ? vec3(1.0) : texture(uLightmap, lmUv).rgb;
+    vec3 irr = max(lm, vec3(vLightMat.z));
+
+    float faceShade = 1.0;
+    if ((vFlags & 16u) == 0u && (matFlags & 128u) == 0u) {
+        float nLenSq = dot(vWorldNorm, vWorldNorm);
+        vec3 n = (nLenSq > 1e-8) ? (vWorldNorm * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
+        float yShade = (n.y >= 0.0) ? 1.0 : 0.6;
+        faceShade = n.x * n.x * 0.6 + n.y * n.y * yShade + n.z * n.z * 0.8;
+    }
+
+    float ao = mix(1.0, vLightMat.w, 0.5);
+    float hdrEmissive = emTex.a * (255.0 / 32.0);
+    vec3 lit = albedo.rgb * irr * faceShade * ao + albedo.rgb * emTex.rgb * hdrEmissive;
+    fragColor = vec4(lit, albedo.a);
+}
+"""
+
+/// `#version 330 core` vertex shader expanding a `48 B` `BeamSegment` into a
+/// 4-vertex camera-facing `GL_TRIANGLE_STRIP` quad (zero `glLineWidth` calls).
+///
+/// Instance attributes (divisor `1`, stride `48 B`):
+/// - `loc 0`: `vec4 aStartWidth` (`rel_start.xyz`, `width`, offset `0`)
+/// - `loc 1`: `vec4 aEndGlow` (`rel_end.xyz`, `glow_or_dash`, offset `16`)
+/// - `loc 2`: `vec4 aColorStart` (norm `u8x4` LE, offset `32`)
+/// - `loc 3`: `vec4 aColorEnd` (norm `u8x4` LE, offset `36`)
+/// - `loc 4`: `uvec4 aUvFlags` (`glVertexAttribIPointer` `u16x4`, offset `40`)
+pub const VSH_BEAM: str = """
+#version 330 core
+layout(location = 0) in vec4  aStartWidth;
+layout(location = 1) in vec4  aEndGlow;
+layout(location = 2) in vec4  aColorStart;
+layout(location = 3) in vec4  aColorEnd;
+layout(location = 4) in uvec4 aUvFlags;
+
+layout(std140) uniform BloodUbo {
+    mat4 gbufferModelView;
+    mat4 gbufferModelViewInverse;
+    mat4 gbufferProjection;
+    mat4 gbufferProjectionInverse;
+    mat4 shadowModelView;
+    mat4 shadowProjection;
+    mat4 shadowMatrix;
+    mat4 shadowMatrixInverse;
+    vec4 cameraPos;
+    vec4 prevCameraPos;
+    vec4 screenSize;
+    vec4 clipPlanes;
+    vec4 sunDirWorld;
+    vec4 shadowLightDirWorld;
+    vec4 sunScreen;
+    vec4 worldState;
+    vec4 playerState;
+    vec4 shadowParams;
+    vec4 shadowParams2;
+    vec4 ctrl;
+    vec4 split;
+    vec4 trans;
+    vec4 transRim;
+    vec4 fx;
+    vec4 frame[16];
+    vec4 prevFrame[16];
+    vec4 style[4];
+    vec4 prevStyle[4];
+    vec4 extra[24];
+};
+
+out vec4 vColor;
+out vec2 vUv;
+out float vAcross;
+out float vAlong;
+flat out float vHalfWidth;
+flat out float vGlowOrDash;
+flat out uint vFlags;
+
+void main() {
+    float along = float(gl_VertexID & 1);
+    float side = float((gl_VertexID >> 1) & 1) * 2.0 - 1.0;
+    uint flags = aUvFlags.x;
+
+    vec4 p0 = gbufferModelView * vec4(aStartWidth.xyz, 1.0);
+    vec4 p1 = gbufferModelView * vec4(aEndGlow.xyz, 1.0);
+
+    float nearZ = -max(clipPlanes.x, 0.01);
+    if ((p0.z > nearZ) != (p1.z > nearZ)) {
+        float denom = p1.z - p0.z;
+        float t = (abs(denom) > 1e-6) ? clamp((nearZ - p0.z) / denom, 0.0, 1.0) : 0.5;
+        vec4 mid = mix(p0, p1, t);
+        if (p0.z > nearZ) {
+            p0 = mid;
+        } else {
+            p1 = mid;
+        }
+    }
+
+    if ((flags & 1u) != 0u) {
+        vec4 c0 = gbufferProjection * p0;
+        vec4 c1 = gbufferProjection * p1;
+        vec2 vp = max(screenSize.xy, vec2(1.0));
+        vec2 ndc0 = c0.xy / max(abs(c0.w), 1e-5);
+        vec2 ndc1 = c1.xy / max(abs(c1.w), 1e-5);
+        vec2 dirPx = (ndc1 - ndc0) * vp * 0.5;
+        float lenPx = length(dirPx);
+        vec2 fwd = (lenPx > 1e-4) ? (dirPx / lenPx) : vec2(1.0, 0.0);
+        vec2 perp = vec2(-fwd.y, fwd.x);
+        float halfPx = max(aStartWidth.w, 0.5) * 0.5;
+        float padPx = 1.0;
+        float offsetPx = side * (halfPx + padPx);
+        vec4 clipPos = mix(c0, c1, along);
+        clipPos.xy += perp * offsetPx * (2.0 / vp) * clipPos.w;
+        gl_Position = clipPos;
+        vAcross = offsetPx;
+        vAlong = along * lenPx;
+        vHalfWidth = halfPx;
+    } else {
+        vec3 seg = p1.xyz - p0.xyz;
+        float segLen = length(seg);
+        vec3 tangent = (segLen > 1e-5) ? (seg / segLen) : vec3(0.0, 1.0, 0.0);
+        vec3 posV = mix(p0.xyz, p1.xyz, along);
+        float vLenSq = dot(posV, posV);
+        vec3 toCam = (vLenSq > 1e-8) ? (-posV * inversesqrt(vLenSq)) : vec3(0.0, 0.0, 1.0);
+        vec3 right = cross(tangent, toCam);
+        float rLenSq = dot(right, right);
+        if (rLenSq < 1e-6) {
+            vec3 refAxis = (abs(tangent.y) < 0.9) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+            right = cross(tangent, refAxis);
+            rLenSq = dot(right, right);
+        }
+        right = (rLenSq > 1e-8) ? (right * inversesqrt(rLenSq)) : vec3(1.0, 0.0, 0.0);
+        float halfW = max(aStartWidth.w, 0.0) * 0.5;
+        posV += right * (side * halfW);
+        gl_Position = gbufferProjection * vec4(posV, 1.0);
+        vAcross = side;
+        vAlong = along * segLen;
+        vHalfWidth = 1.0;
+    }
+
+    float uScroll = float(aUvFlags.y) / 65535.0;
+    float vScale = (aUvFlags.z > 0u) ? (float(aUvFlags.z) / 256.0) : 1.0;
+    vUv = vec2(along * vScale + uScroll, side * 0.5 + 0.5);
+    vColor = mix(aColorStart, aColorEnd, along);
+    vGlowOrDash = aEndGlow.w;
+    vFlags = flags;
+}
+"""
+
+/// `#version 330 core` fragment shader for `VSH_BEAM`, rendering analytical-SDF
+/// anti-aliased wireframes (with optional dash stipple) and HDR laser beams.
+pub const FSH_BEAM: str = """
+#version 330 core
+in vec4 vColor;
+in vec2 vUv;
+in float vAcross;
+in float vAlong;
+flat in float vHalfWidth;
+flat in float vGlowOrDash;
+flat in uint vFlags;
+
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+    if ((vFlags & 1u) != 0u) {
+        float dist = abs(vAcross) - vHalfWidth;
+        float cov = 1.0 - smoothstep(-0.5, 0.75, dist);
+        if ((vFlags & 2u) != 0u) {
+            float period = max(vGlowOrDash, 6.0);
+            float phase = fract(vAlong / period);
+            cov *= 1.0 - smoothstep(0.45, 0.55, phase);
+        }
+        if (cov <= 0.002) {
+            discard;
+        }
+        fragColor = vec4(vColor.rgb, vColor.a * cov);
+        return;
+    }
+
+    float r = clamp(abs(vAcross), 0.0, 1.0);
+    float edge = 1.0 - smoothstep(0.65, 1.0, r);
+    float core = exp(-r * r * 6.0);
+    if ((vFlags & 2u) != 0u) {
+        float period = max(vGlowOrDash, 0.25);
+        edge *= 1.0 - smoothstep(0.45, 0.55, fract(vAlong / period));
+    }
+    float glow = ((vFlags & 4u) != 0u || (vFlags & 2u) == 0u) ? max(vGlowOrDash, 0.0) : 0.0;
+    vec3 rgb = vColor.rgb * (1.0 + core * glow) + vec3(core * core * glow * 0.5);
+    float alpha = vColor.a * edge;
+    if (alpha <= 0.002) {
+        discard;
+    }
+    fragColor = vec4(rgb, alpha);
+}
+"""
+
+/// `#version 330 core` vertex shader expanding `marrow/particle`'s `32 B`
+/// `ParticleInstance` records into camera-facing rolled 4-vertex quads.
+///
+/// Instance attributes (divisor `1`, stride `32 B`, matching `marrow/particle/pack.blood`):
+/// - `loc 0`: `vec4 aRelPosSize` (`rel_x, rel_y, rel_z, size`, offset `0`)
+/// - `loc 1`: `float aRot` (`rot` radians, offset `16`)
+/// - `loc 2`: `uvec2 aSprite` (`glVertexAttribIPointer` `u16x2`: `sprite_id, pad_u16`, offset `20`)
+/// - `loc 3`: `vec4 aColor` (norm `u8x4` LE `rgba_le`, offset `24`)
+/// - `loc 4`: `uvec4 aParams` (`glVertexAttribIPointer` `u8x4`: `emissive, blend, pad0, pad1`, offset `28`)
+pub const VSH_PARTICLE: str = """
+#version 330 core
+layout(location = 0) in vec4  aRelPosSize;
+layout(location = 1) in float aRot;
+layout(location = 2) in uvec2 aSprite;
+layout(location = 3) in vec4  aColor;
+layout(location = 4) in uvec4 aParams;
+
+uniform vec4 uParticleAtlasGrid;
+
+layout(std140) uniform BloodUbo {
+    mat4 gbufferModelView;
+    mat4 gbufferModelViewInverse;
+    mat4 gbufferProjection;
+    mat4 gbufferProjectionInverse;
+    mat4 shadowModelView;
+    mat4 shadowProjection;
+    mat4 shadowMatrix;
+    mat4 shadowMatrixInverse;
+    vec4 cameraPos;
+    vec4 prevCameraPos;
+    vec4 screenSize;
+    vec4 clipPlanes;
+    vec4 sunDirWorld;
+    vec4 shadowLightDirWorld;
+    vec4 sunScreen;
+    vec4 worldState;
+    vec4 playerState;
+    vec4 shadowParams;
+    vec4 shadowParams2;
+    vec4 ctrl;
+    vec4 split;
+    vec4 trans;
+    vec4 transRim;
+    vec4 fx;
+    vec4 frame[16];
+    vec4 prevFrame[16];
+    vec4 style[4];
+    vec4 prevStyle[4];
+    vec4 extra[24];
+};
+
+out vec2 vUv;
+out vec4 vColor;
+out float vEmissive;
+flat out uint vBlend;
+
+void main() {
+    vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+    vec2 centered = corner - vec2(0.5);
+    float c = cos(aRot);
+    float s = sin(aRot);
+    float sz = max(aRelPosSize.w, 0.0);
+    vec2 local = vec2(centered.x * c - centered.y * s, centered.x * s + centered.y * c) * sz;
+
+    vec3 camRight = gbufferModelViewInverse[0].xyz;
+    vec3 camUp = gbufferModelViewInverse[1].xyz;
+    vec3 worldRel = aRelPosSize.xyz + camRight * local.x + camUp * local.y;
+    gl_Position = gbufferProjection * (gbufferModelView * vec4(worldRel, 1.0));
+
+    float cols = max(floor(uParticleAtlasGrid.x + 0.5), 1.0);
+    float rows = max(floor(uParticleAtlasGrid.y + 0.5), 1.0);
+    uint uCols = uint(cols);
+    uint uRows = uint(rows);
+    float sx = float(aSprite.x % uCols);
+    float sy = float((aSprite.x / uCols) % uRows);
+    vUv = (vec2(sx, sy) + corner) / vec2(cols, rows);
+    vColor = aColor;
+    vEmissive = float(aParams.x) / 255.0;
+    vBlend = aParams.y;
+}
+"""
+
+/// `#version 330 core` fragment shader for `VSH_PARTICLE`.
+/// Supports `BlendKind` discriminants `0` (`Cutout`), `1` (`Alpha`), and `2` (`Additive`).
+pub const FSH_PARTICLE: str = """
+#version 330 core
+uniform sampler2D uAtlas;
+
+in vec2 vUv;
+in vec4 vColor;
+in float vEmissive;
+flat in uint vBlend;
+
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+    vec4 col = texture(uAtlas, vUv) * vColor;
+    if (vBlend == 0u && col.a < 0.1) {
+        discard;
+    }
+    if (col.a <= 0.002) {
+        discard;
+    }
+    vec3 rgb = col.rgb * (1.0 + vEmissive * 2.0);
+    if (vBlend == 2u) {
+        fragColor = vec4(rgb * col.a, col.a);
+    } else {
+        fragColor = vec4(rgb, col.a);
+    }
+}
+"""
+
+/// Binds canonical Wave 5 3D uniform block slots (`BloodUbo` -> `7`, `BonePaletteUbo` -> `6`)
+/// and sampler texture units (`uAtlas` -> `0`, `uMatLut` -> `1`, `uLightmap` -> `2`) on a
+/// linked GLSL 3.30 Core program. Safe to call on programs that omit a subset of uniforms.
+pub fn bind_program_3d(prog: u32) needs { sys.SysC } {
+    if prog == 0u32 {
+        return
+    }
+    sys.SysC.msys_gl_bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
+    sys.SysC.msys_gl_bind_ubo_block(prog, "BonePaletteUbo", BONE_PALETTE_UBO_SLOT)
+    sys.SysC.msys_gl_uniform1i(prog, "uAtlas", SAMPLER_ATLAS_UNIT)
+    sys.SysC.msys_gl_uniform1i(prog, "uMatLut", SAMPLER_MAT_LUT_UNIT)
+    sys.SysC.msys_gl_uniform1i(prog, "uLightmap", SAMPLER_LIGHTMAP_UNIT)
+}
