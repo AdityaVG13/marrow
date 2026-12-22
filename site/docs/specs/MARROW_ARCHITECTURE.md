@@ -1,17 +1,17 @@
 # Marrow Architectural Contract
 
-> **Authoritative Snapshot (synced against `e85fb88`; supersedes older inline Wave 1 identifiers below):**
+> **Authoritative Snapshot (synced against `9d7bea3`; supersedes older inline Wave 1 identifiers below):**
 > - **Domain:** `https://marrowmc.com` (Cloudflare Workers Assets, active zone).
-> - **Standalone vanilla only:** Marrow targets unmodified vanilla Minecraft `1.21.1` and `26.1.2` via Java 25 `java.lang.classfile.ClassFile` and FFM (`Linker.Option.critical(false)`), plus pure vanilla `1.7.10` via the standalone Java 8 host `host/agent17` (`4a88ba0`, zero Forge/ASM/LWJGL3ify; macOS `arm64` JNI exports resolved in `BLK-021` at `e85fb88`, live title-screen boot verified in `5.21 s`, remaining GL init gate and parity tracked under `BLK-009`). Zero Forge, NeoForge, Fabric, Quilt, Sodium, Iris, Mixin, ASM, or LWJGL3ify hooks or fallbacks exist in Marrow.
-> - **Canonical ABI & Wave 5-7 lock:** See `site/docs/specs/WAVE5_MASTER_ABI.md` for expanded `.clot` slots `0..15`, `HOOK_*` `0..39`, `CMD_*` `1..25` (including `CMD_SELECT_HOTBAR = 25`), `QUERY_*` `1..12` (including `QUERY_ASSET_LIST = 9`, `QUERY_MODEL_QUADS = 10`), `OUT_SET_ANGLES = 1 << 10`, `MarrowProxyBlock` `stateBits`, `MVID1` recording format, `ALSOFT_DRIVERS=null` / `wave` silent audio policy, and canonical seed `0x6D6172726F77` (`120265299357559`).
-> - **Companion specs:** `site/docs/specs/HOST_1_7_10_STANDALONE.md` (standalone Java 8 `1.7.10` host), `site/docs/specs/MODULARUI2_ANALYSIS.md` (clean-room modular UI core blueprint), and `site/docs/specs/RENDERER_ANGELICA_SODIUM_IRIS.md` (unified `1.7.10`/`1.21.1`/`26.1.2` native renderer spec).
-> - **Current workspace (Proposal A layout):** `75` Blood packages in root `workspace.blood`, `273` dependency edges, `0` cycles, `0` upward deps (legacy `packages/game/sim` deleted and `BLK-012` closed; `cli/cmd_new_check.blood` transitions from legacy Tiers `0..6` to the upgraded `Tier 0..7` layout in Section 1.3 as `packages/core/prim` lands).
-> - **Top-level directories:** `packages/{core,game,engine,agent,sdk,runtime}`, `kits/{vanilla,studio}`, `cli`, `mods/*` (`bloodstream`, `vessel` plus `10` performance modules, and `5` ported mods: `mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio`), `examples/*` (`ember`, `showcase`, `vitals`, `optic`, `probe`, `siphon`), `host` (`agent`, `agent17`, `bridge`, `probe`), `site` (`site/docs/specs/`, `site/docs/ledgers/`), and `tests` (`tests/e2e/`, `tests/bench/receipts/`).
+> - **Standalone vanilla only (unified `host-core`):** Marrow targets unmodified vanilla Minecraft `1.7.10`, `1.21.1`, and `26.1.2` through the unified multi-release `host-core` agent (`host/src/`, building `marrow-bridge-core.jar` `--release 8` and `marrow-agent-core.jar` `Multi-Release: true` with a `--release 8` base for Java 8 JNI + LWJGL 2 and a `META-INF/versions/25` FFM overlay using `Linker.Option.critical(false)` and `Arena.global()` with no Java LOC cap). `host-core` is driven by `1,878` `javap`-verified `MVMAP` entries (`packages/core/mappings`) and `15` `MCPT1` targets (`packages/core/patch`, `8/8` `PatchKind` lowerings, `0` deferred), passing `15/15` suites (`8,400+` checks on JDK 25 and JRE 8, `38bad80`). Legacy standalone hosts `host/agent` and `host/agent17` remain in-tree only while live launch finishes cutting over to `host-core` (`BLK-023`); macOS `arm64` JNI exports resolved in `BLK-021` (`e85fb88`), `1.7.10` passes `10/10` cold-start `200 OK` PNG captures (`fboEnable:true`, `0` traps, clean exit `0` in `6.16 s`) and `marrow install --prism 1.7.10` (`2a8e370`), with remaining live world-join parity tracked under `BLK-009`. Zero Forge, NeoForge, Fabric, Quilt, Sodium, Iris, Mixin, ASM, or LWJGL3ify hooks or fallbacks exist in Marrow.
+> - **Canonical ABI & schema hash:** `packages/core/wire/abi_schema.blood` is the single generated source of truth (via `marrow abi-gen`), locked by deterministic XXH64 hash **`0xDDF946659267068C`** (`wire.ABI_SCHEMA_HASH` and Java `HostAbi.ABI_SCHEMA_HASH`, checked at startup via `QUERY_ABI_SCHEMA_HASH = 13`). Current wire ranges cover `.clot` slots `0..15`, `HOOK_*` `0..44` (`40..44` for Vessel), `CMD_*` `1..31`, `QUERY_*` `1..13`, `OUT_*` `0..11`, `MVID1` recording format, `ALSOFT_DRIVERS=null` / `wave` silent audio policy, and canonical seed `0x6D6172726F77` (`120265299357559`). `site/docs/specs/WAVE5_MASTER_ABI.md` is retained as a historical Wave 5 wave spec superseded by this file and live code.
+> - **Companion specs:** `site/docs/specs/HOST_1_7_10_STANDALONE.md` (legacy `host/agent17` `1.7.10` spec, superseded by unified `host-core`), `site/docs/specs/MODULARUI2_ANALYSIS.md` (clean-room modular UI study; the temporary `mui` package was deleted in `5df8a51` and folded into `layout` and `kit_vanilla`), and `site/docs/specs/RENDERER_ANGELICA_SODIUM_IRIS.md` (unified `1.7.10`/`1.21.1`/`26.1.2` native renderer spec).
+> - **Current workspace (Proposal A layout):** **`84` Blood packages** in root `workspace.blood`, **`Tier 0..7`**, `391` dependency edges, **`0` cycles**, `0` upward deps, **`30` CLI commands**, and **`0` refused tests repo-wide** (`packages/game/sim` deleted in `BLK-012`; temporary `mui` package deleted in `5df8a51`; retired `packages/game/resource/meta.blood` replaced by canonical `packages/game/component` `ComponentInternTable` / `"MCP1"` in `d3eab27`).
+> - **Top-level directories:** `packages/{core,game,engine,agent,sdk,runtime}`, `kits/{vanilla,studio}`, `cli`, `mods/*` (`bloodstream`, `vessel` plus `10` performance modules, and `5` ported mods: `mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio`), `examples/*` (`ember`, `showcase`, `vitals`, `optic`, `probe`, `siphon`), `host` (`src` unified `host-core`, legacy `agent` and `agent17`, `bridge`, `probe`), `site` (`site/docs/specs/`, `site/docs/ledgers/`), and `tests` (`tests/e2e/`, `tests/bench/receipts/`).
 > - **Public vocabulary:** `Marrow` (loader, CLI `marrow`, SDK `namespace marrow`, 10-function C ABI `marrow_*`), `Bloodstream` (first-party shader mod), `.marrow` (single mod), `.clot` (fused `mmap` pack image), `marrow.blood` (manifest), and `marrow.lock` (lockfile).
-> - **5-service SDK (`packages/sdk`, package `marrow`, `namespace marrow`):** `Host`, `Ui`, `Gpu`, `World`, and `Data`, plus `< 10 ms` zero-JVM `SimHost` (see `WAVE5_MASTER_ABI.md` Section 5; legacy Wave-1 `packages/game/sim` is deleted and `BLK-012` is closed).
+> - **SDK (`packages/sdk`, package `marrow`, `namespace marrow`):** Exposes the 11-service capability-split SDK v2 (`Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2` in `services_v2.blood`) alongside the 5-service SDK (`Host`, `Ui`, `Gpu`, `World`, `Data`), plus `< 10 ms` zero-JVM `SimHost`. Canonical item component metadata lives in `packages/game/component` (`ComponentInternTable` / `"MCP1"`); legacy Wave-1 `packages/game/sim` is deleted (`BLK-012`).
 > - **Hard security rule:** Never mention internal model IDs, codenames, or early-access/embargoed model names in any file, comment, doc, or page.
-> - **Media & receipts (`BLK-010`):** Public captures on `marrowmc.com` must come from standalone Marrow on unmodified vanilla Minecraft. All `45/45` live standalone `26.1.2` docs captures are complete (`30` WebP stills + `15` fixed-step VP9 WebM videos, with Opus audio on `first-effects`; `0` pending in `tests/e2e/capture_plan.json`, `f48d81c` / `1920545`). Receipts live in `tests/bench/receipts/`.
-**Marrow** is a bare-metal, zero-pass-the-parcel Minecraft mod loader, capability-safe mod SDK, fused pack compiler, agent-first headless driver, and public documentation site written in **Blood**. One native core (`marrow.dll` / `libmarrow.dylib` / `libmarrow.so`) and one razor-thin Java host adapter (`graft`) run the exact same Blood mods across **Minecraft `1.7.10`, `1.21.1`, and `26.1.2`** on **Windows (`x86_64`), macOS (`arm64`), and Linux (`x86_64`)**.
+> - **Media & receipts (`BLK-010`):** Public captures on `marrowmc.com` must come from standalone Marrow on unmodified vanilla Minecraft. Baseline `45/45` live standalone `26.1.2` docs captures (`30` WebP stills + `15` fixed-step VP9 WebM videos, with Opus audio on `first-effects`) live in `tests/e2e/capture_plan.json`, and hardware receipts live in `tests/bench/receipts/`.
+**Marrow** is a bare-metal, zero-pass-the-parcel Minecraft mod loader, capability-safe mod SDK, fused pack compiler, agent-first headless driver, and public documentation site written in **Blood**. One native core (`marrow.dll` / `libmarrow.dylib` / `libmarrow.so`) and one unified multi-release Java host (`host-core`, historically codenamed `graft`) run the exact same Blood mods across **Minecraft `1.7.10`, `1.21.1`, and `26.1.2`** on **Windows (`x86_64`), macOS (`arm64`), and Linux (`x86_64`)**.
 
 ---
 
@@ -20,7 +20,7 @@
 Every Blood file in this repository MUST compile cleanly without edits on both toolchains:
 
 - **Windows (`x86_64`):** `.toolchain\blood-win\bin\blood.exe` (`blood 0.0.12`, store vintage `#6d46aeab`). Set `BLOOD_STD_STORE=<repo>\.toolchain\blood-win\share\blood\std-store`. Auto-discovers VS2022 `clang 19.1.5` (no `VsDevShell` needed).
-- **macOS (`arm64`):** `/Users/hona/repos/blood-shaders/.toolchain/blood/blood` (`blood 0.0.13`, store vintage `#6d46aeab`).
+- **macOS (`arm64`):** `<repo>/.toolchain/blood/blood` (`blood 0.0.13`, store vintage `#6d46aeab`).
 - **Concurrent builder database isolation (MANDATORY):** Always pass a private `--db` per builder task (`blood --db %TEMP%\opencode\db-<pkg> test` on Windows; `/tmp/opencode-db-<pkg>` on POSIX). Never share `--db` across concurrent processes or checkout roots.
 - **Zero symlinks/junctions:** Never create symlinks or directory junctions inside the workspace; `blood` rejects symlinked workspace members.
 
@@ -48,49 +48,49 @@ Every Blood file in this repository MUST compile cleanly without edits on both t
 
 ### 1.1 Public Names (Three Concepts Only)
 1. **`Marrow`**: The mod loader, native CLI (`marrow`), public Blood SDK (`namespace marrow`), and 10-function C ABI (`marrow_*`).
-2. **`Bloodstream`**: The first-party shader mod (`mods/bloodstream`) running on standalone vanilla Minecraft (`1.21.1` and `26.1.2`; `1.7.10` tracked under `BLK-009`).
+2. **`Bloodstream`**: The first-party shader mod (`mods/bloodstream`) running on standalone vanilla Minecraft (`1.7.10`, `1.21.1`, and `26.1.2`; `1.7.10` world-join parity tracked under `BLK-009`). Built-in presets are `Off` plus `30` post-process grading presets (no built-in shadow-map pass); third-party OptiFine/Iris `.zip` shaderpacks compile through `packages/core/glsl` and `PassGraphRuntime`.
 3. **`.clot`**: Immutable, content-addressed, `mmap`-mounted fused pack image (`pack.clot`). Single-mod source/dev artifact: `.marrow`; mod manifest: `marrow.blood`; deterministic lockfile: `marrow.lock`.
 
 ### 1.2 Compiler-Verified Repository & Workspace Layout
 
-Root `workspace.blood` explicitly enumerates **`75` Blood packages** at `e85fb88` under Proposal A layout (no `../` members and no Windows symlinks; legacy `packages/game/sim` deleted in `96d15ba`, `BLK-012` closed):
+Root `workspace.blood` explicitly enumerates **`84` Blood packages** at `9d7bea3` under Proposal A layout (no `../` members and no Windows symlinks; legacy `packages/game/sim` deleted in `96d15ba` / `BLK-012`; temporary `mui` package deleted in `5df8a51`; retired `packages/game/resource/meta.blood` replaced by `packages/game/component` in `d3eab27`):
 
 | Group | Count | Workspace Members |
 |---|---:|---|
-| `packages/core/*` | `14` | `bcfg`, `diag`, `expr`, `http`, `image`, `manifest`, `math`, `nbt`, `pack`, `save`, `semver`, `text`, `wire`, `zip` |
-| `packages/game/*` | `15` | `ai`, `cmd`, `combat`, `content`, `craft`, `graph`, `net`, `noise`, `portal`, `progress`, `resource`, `schematic`, `storage`, `thermo`, `worldgen` |
-| `packages/engine/*` | `13` | `anim`, `audio`, `chunk`, `font`, `gpu`, `input`, `layout`, `mesh`, `mui`, `particle`, `sys`, `theme`, `ui` |
+| `packages/core/*` | `19` | `abi_vtable`, `bcfg`, `diag`, `expr`, `glsl`, `http`, `image`, `manifest`, `mappings`, `math`, `nbt`, `pack`, `patch`, `prim`, `save`, `semver`, `text`, `wire`, `zip` |
+| `packages/game/*` | `18` | `ai`, `cmd`, `combat`, `component`, `content`, `craft`, `datapack`, `graph`, `net`, `noise`, `portal`, `progress`, `resource`, `schematic`, `storage`, `thermo`, `world_pool`, `worldgen` |
+| `packages/engine/*` | `14` | `anim`, `audio`, `chunk`, `font`, `gl_api`, `gpu`, `input`, `layout`, `mesh`, `particle`, `sys`, `theme`, `ui`, `world_mirror` |
 | `packages/agent/*` | `5` | `agent`, `bot`, `importer`, `launcher`, `video` |
 | `packages/sdk`, `packages/runtime` | `2` | `packages/sdk` (`marrow`), `packages/runtime` (`runtime`) |
 | `kits/*` | `2` | `kits/vanilla` (`kit_vanilla`), `kits/studio` (`kit_studio`) |
 | `cli` | `1` | `cli` (`marrow` / `marrow.exe`) |
 | `mods/*` | `17` | `bloodstream`, `mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio`, `vessel`, `ferrite`, `dynamicfps`, `badopt`, `entitycull`, `hudcache`, `perf_terrain`, `perf_batch`, `perf_startup`, `perf_sim`, `c2me` |
 | `examples/*` | `6` | `ember`, `showcase`, `vitals`, `optic`, `probe`, `siphon` |
-| **Total** | **`75`** | **`273` edges, `0` cycles, `0` upward deps** (at `e85fb88`) |
+| **Total** | **`84`** | **`391` edges, `0` cycles, `0` upward deps** (at `9d7bea3`) |
 
-Non-Blood directories sit alongside the Blood workspace: `host/` (`host/agent` Java 25 standalone vanilla agent, `host/agent17` standalone Java 8 `1.7.10` host, `host/bridge` `--release 8` bootstrap bridge, and `host/probe` benchmark probe agent), `site/` (React + TypeScript + Vite SSR frontend for `marrowmc.com`, plus `site/docs/`), and `tests/` (`tests/e2e/`, `tests/bench/`).
+Non-Blood directories sit alongside the Blood workspace: `host/` (`host/src/` unified multi-release `host-core` agent and bootstrap bridge, plus legacy standalone `host/agent` and `host/agent17`, `host/bridge`, and `host/probe` benchmark probe agent), `site/` (React + TypeScript + Vite SSR frontend for `marrowmc.com`, plus `site/docs/`), and `tests/` (`tests/e2e/`, `tests/bench/`).
 
 ### 1.3 Strict-DAG Package Matrix (`Tier 0..7`, `Tier(dep) < Tier(pkg)`)
 
-Under the original flat Tier `0..6` layout, `20` peer packages sat at Tier `0` and could not import one another, causing duplicated endian, sort, hex, UTF-8, JSON, and PRNG helpers. The upgraded **`Tier 0..7`** architecture extracts a single zero-dependency **`Tier 0: packages/core/prim`** (`caps: []`, `@budget(max_heap_allocs: 0)`) and shifts previous Tiers `0..6` to **`Tier 1..7`**.
+Under the earlier 7-tier layout, `20` peer packages sat at the bottom tier and could not import one another, causing duplicated endian, sort, hex, UTF-8, JSON, and PRNG helpers. The live **`Tier 0..7`** architecture extracts a single zero-dependency **`Tier 0: packages/core/prim`** (`caps: []`, `@budget(max_heap_allocs: 0)`) and places the remaining layers in **`Tier 1..7`** (landed in `5df8a51`).
 
-`cli/cmd_new_check.blood::package_tier` enforces strict `Tier(dep) < Tier(pkg)` across non-mod tiers, forbids upward dependencies out of the mod tier and non-mod intra-mod-tier edges, and runs 3-color DFS over intra-mod-tier edges (currently permitting `bloodstream -> probe`). At `e85fb88`: **`75` packages, `273` edges, `0` cycles, `0` upward deps** (counts in the table reflect the `75` existing packages shifted `0..6 -> 1..7`, with planned additions and consolidations called out inline).
+`cli/cmd_new_check.blood::package_tier` enforces strict `Tier(dep) < Tier(pkg)` across non-mod tiers, forbids upward dependencies out of the mod tier and non-mod intra-mod-tier edges, and runs 3-color DFS over intra-mod-tier edges (currently permitting `bloodstream -> probe`). At `9d7bea3`: **`84` packages, `391` edges, `0` cycles, `0` upward deps, `0` refused tests repo-wide**.
 
-| Tier | Prev | Role | Count | Packages (`package.blood` name; `caps: []` unless noted) |
-|---:|---:|---|---:|---|
-| **0** | new | Universal Bedrock | `0` *(+1 planned)* | *Planned:* `prim` (`packages/core/prim`, `@budget(max_heap_allocs: 0)`: LE/BE/VarInt, Modified UTF-8, ASCII/hex/UTF-8, RFC-8259 `JsonWriter`, path confinement, saturating math, `SplitMix64`, index sort/binary search, `Rect`, `BlockPos`/`ChunkPos`/`Face6`/`ToolMask`/`McRuleset`). |
-| **1** | `0` | OS/FFI Shim, Core Codecs & Domain Algebra | `20` | `wire`, `pack`, `math`, `image`, `sys` (C11 `SysC` `msys_*`), `resource`, `graph`, `thermo`, `nbt`, `text` (`TrigramIndex` + `ascii_lower`), `cmd`, `semver`, `audio`, `font`, `zip`, `input`, `expr`, `theme`, `http`, `bcfg`. *(Target moves `cmd`, `font`, and `input` to Tier 2.)* |
-| **2** | `1` | Engine, Compiler & Game Foundations | `18` *(+7 planned)* | `manifest`, `save`, `craft`, `layout`, `mesh`, `content`, `combat`, `ai`, `net`, `noise`, `anim`, `schematic`, `particle`, `diag`, `portal`, `chunk`, `video`, `launcher`. *Planned:* `gl_api`, `mappings`, `abi_vtable`, `patch`, `glsl`, `datapack`, `component` (plus `cmd`, `font`, `input` from Tier 1 and `progress` from Tier 3). |
-| **3** | `2` | GPU Pipelines, World State, Spatial Engines & SDK | `7` *(+2 planned)* | `marrow` (`packages/sdk`), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`. *Planned:* `world_mirror`, `world_pool`. |
-| **4** | `3` | Immediate-Mode UI Kernel & Agent | `1` | `ui`. *(Target moves `agent` from Tier 5 to Tier 4.)* |
-| **5** | `4` | Native Minecraft Widget Kits & Single CLI | `5` | `agent` (`test_caps`), `kit_vanilla`, `kit_studio`, `mui` *(planned removal: fold into `layout` and `kit_vanilla`)*, `cli` (OS `caps`). |
-| **6** | `5` | Standalone Mods & Examples | `23` | `mods/*`: `bloodstream`, `mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio`, `vessel`, `ferrite`, `dynamicfps`, `badopt`, `entitycull`, `hudcache`, `perf_terrain`, `perf_batch`, `perf_startup`, `perf_sim`, `c2me` *(target folds the 10 Vessel sub-packages into `chunk`/`gpu`/`sys`/`patch` + `vessel`)*; `examples/*`: `ember`, `showcase`, `vitals`, `optic`, `probe`, `siphon`. *(Target: `0` direct `ui`, `gpu`, or `sys` imports.)* |
-| **7** | `6` | Generic Runtime Loader | `1` | `runtime` (`[.Fs, .Clock, .Random]`, `--cdylib` exporting `marrow_*`; target removes all static `mods/*`/`examples/*` deps, `SimState`, and `demo_overlay.blood`, loading fused `.clot` packs and `.marrow` mods via `abi_vtable`). |
-| **JVM / Web** | - | Host Adapters & Website | - | `host/` (`host/agent` Java 25 FFM + `ClassFile`, `host/agent17` Java 8 JNI + `ClassFilePatcher`, `host/bridge`, `host/probe`; target unifies into `--release 8` `host-core` with a `META-INF/versions/25` FFM overlay and `MVMAP` tables); `site/` (Bun + Vite + React + TS SSR). |
+| Tier | Role | Count | Packages (`package.blood` name; `caps: []` unless noted) |
+|---:|---|---:|---|
+| **0** | Universal Bedrock | `1` | `prim` (`packages/core/prim`, `@budget(max_heap_allocs: 0)`: LE/BE/VarInt, Modified UTF-8, ASCII/hex/UTF-8, RFC-8259 `JsonWriter`, path confinement, saturating math, `SplitMix64`, index sort/binary search, `Rect`, `BlockPos`/`ChunkPos`/`Face6`/`ToolMask`/`McRuleset`). |
+| **1** | OS/FFI Shim, Core Codecs & Domain Algebra | `21` | `audio`, `bcfg`, `cmd`, `expr`, `font`, `gl_api` (GL dispatch interface + mock), `graph`, `http`, `image`, `input`, `math`, `nbt`, `pack`, `resource` (`ResourceKey`/`ResourceStack`/`Inventory`/`StorageLedger`), `semver`, `sys` (C11 `SysC` `msys_*`), `text` (`TrigramIndex` + `ascii_lower`), `theme`, `thermo`, `wire` (`abi_schema.blood`, `ABI_SCHEMA_HASH = 0xDDF946659267068C`), `zip`. |
+| **2** | Engine, Compiler & Game Foundations | `24` | `abi_vtable`, `ai`, `anim`, `chunk`, `combat`, `component` (canonical `ComponentInternTable` / `"MCP1"`), `content`, `craft`, `datapack`, `diag`, `glsl` (OptiFine/Iris `.zip` loader + `PassGraph`), `launcher`, `layout`, `manifest`, `mappings` (`MVMAP`, `1,878` `javap`-verified entries), `mesh`, `net`, `noise`, `particle`, `patch` (`MCPT1`, `15` targets), `portal`, `save`, `schematic`, `video`. |
+| **3** | GPU Pipelines, World State, Spatial Engines & SDK | `9` | `bot`, `gpu`, `importer`, `marrow` (`packages/sdk`), `progress`, `storage`, `world_mirror`, `world_pool`, `worldgen`. |
+| **4** | Immediate-Mode UI Kernel | `1` | `ui`. |
+| **5** | Native Minecraft Widget Kits, Agent & Single CLI | `4` | `agent` (`test_caps`), `cli` (OS `caps`), `kit_studio`, `kit_vanilla`. *(The former `mui` package was deleted in `5df8a51` and folded into `layout` and `kit_vanilla`.)* |
+| **6** | Standalone Mods & Examples | `23` | `mods/*`: `bloodstream`, `mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio`, `vessel`, `ferrite`, `dynamicfps`, `badopt`, `entitycull`, `hudcache`, `perf_terrain`, `perf_batch`, `perf_startup`, `perf_sim`, `c2me`; `examples/*`: `ember`, `showcase`, `vitals`, `optic`, `probe`, `siphon`. |
+| **7** | Generic Runtime Loader | `1` | `runtime` (`[.Fs, .Clock, .Random]`, `--cdylib` exporting `marrow_*`; dynamically loading fused `.clot` packs and `.marrow` mods via `abi_vtable` while retiring remaining static `mods/*`/`examples/*` deps and `SimState` under `BLK-023`). |
+| **JVM / Web** | Host Adapters & Website | - | `host/` unified multi-release `host-core` (`host/src/`, `marrow-bridge-core.jar` + `marrow-agent-core.jar` `--release 8` base with `META-INF/versions/25` FFM overlay, `MVMAP` + `MCPT1`), plus legacy `host/agent`, `host/agent17`, `host/bridge`, and `host/probe`; `site/` (Bun + Vite + React + TS SSR). |
 
-> **Note on Blood `package.blood` `caps` vs `marrow.blood` engine `caps`:** Every Tier 6 mod (formerly Tier 5) sets `caps: []` in `package.blood` (with test-only `test_caps: [.Fs]` on `bloodstream`, `vessel`, `ember`, `showcase`, and `siphon`) and declares Minecraft engine capabilities (`[.Hud]`, `[.Machine, .Hud, .Net]`, etc.) in `marrow.blood`, enforced statically by `manifest` when generating `generated_dispatch.blood`.
+> **Note on Blood `package.blood` `caps` vs `marrow.blood` engine `caps`:** Every Tier 6 mod sets `caps: []` in `package.blood` (with test-only `test_caps: [.Fs, .Env]` on `bloodstream` and `test_caps: [.Fs]` on `vessel`, `ember`, `showcase`, and `siphon`) and declares Minecraft engine capabilities (`[.Hud]`, `[.Machine, .Hud, .Net]`, etc.) in `marrow.blood`, enforced statically by `manifest` when generating `generated_dispatch.blood`.
 >
-> **Note on historical Sections 2-4 below:** Sections 2, 3, and 4 retain the original Wave 1 baseline wire/symbol notes (earlier names `plasma`, `clot`, `heme`, `ichor`, `sanguine`, `sinew`, `aorta`, `tissue`, `triage`, `valve`, `graft` map to `wire`, `pack`, `manifest`, `math`/`image`, deleted `sim`, `sys`, `gpu`, `ui`, `agent`, `runtime`, `host`; `TrigramIndex` moved to `packages/core/text` and `MachineWorld` was replaced by `graph`, `resource`, and `noise`). For authoritative current ABI slots `0..15`, `CMD_*` `1..25`, `QUERY_*` `1..12`, `OUT_*` `0..10`, `MarrowProxyBlock` `stateBits`, `MVID1`, and the 5-service SDK, use `site/docs/specs/WAVE5_MASTER_ABI.md`.
+> **Note on historical Sections 2-4 below:** Sections 2, 3, and 4 retain the original Wave 1 baseline wire/symbol notes (earlier names `plasma`, `clot`, `heme`, `ichor`, `sanguine`, `sinew`, `aorta`, `tissue`, `triage`, `valve`, `graft` map to `wire`, `pack`, `manifest`, `math`/`image`, deleted `sim`, `sys`, `gpu`, `ui`, `agent`, `runtime`, `host`; `TrigramIndex` moved to `packages/core/text`, `MachineWorld` was replaced by `graph`, `resource`, and `noise`, and item metadata moved to `packages/game/component` `ComponentInternTable` / `"MCP1"`). For authoritative current ABI constants (`0xDDF946659267068C`), inspect `packages/core/wire/abi_schema.blood` and `host/src/main/java/com/marrow/hostcore/HostAbi.java` (and see archived `site/docs/specs/WAVE5_MASTER_ABI.md` for Wave 5 layout history).
 
 ### 1.4 Parallel Swarm Working Rules
 
@@ -98,7 +98,7 @@ Under the original flat Tier `0..6` layout, `20` peer packages sat at Tier `0` a
 2. **Mechanical zero-orphan and zero-duplication CI gate (`marrow check --strict-wiring`):** Fail `marrow check` in CI when: **(a)** any non-SDK `pub fn` or module in Tiers 4-7 has `0` production callers outside `*_tests.blood`; **(b)** any file outside `packages/core/prim` or `packages/core/wire` defines local endian (`read_u32_le`/`put_u32_le`), hex-nibble, JSON-escape, `SplitMix64`, or manual `CLOTIMG1` header writers; or **(c)** any `.ts`, `.js`, or `.ps1` script is added outside `site/` and `host/build.*`.
 3. **Live vertical-slice definition of done (`SimHost` never counts as wired):** Do not mark a host hook, runtime bridge, UI widget, mod screen, or performance module done or advertise it in docs until an automated headless `marrow e2e` test boots unmodified vanilla Minecraft, drives the feature through real player inputs and world interactions (zero `/config` `demo.*` backdoors), saves and reloads the world when stateful, and verifies both `/state` invariants and a real `/screenshot` PNG.
 4. **Single generated source of truth for ABIs, metadata, docs, and receipts:** Generate `wire`, `manifest/caps`, `diag`, and Java `HostAbi.java` from `wire/abi_schema.blood` (zero manual hex copies). Generate package/tier tables and `site/` counts from `workspace.blood` and `package.blood`. Run `marrow docs --verify` to compile every documented Blood snippet and CLI example on every commit. Import benchmark numbers in `site/` strictly from `receipts.ts` (`null` or `pending` until measured on standalone target hardware).
-5. **No `--no-verify` merges to `main`, no source LOC caps, and zero silent `catch (Throwable)`:** Gate `main` on multi-OS `.github/workflows/ci.yml` (Windows `x86_64`, macOS `arm64`, Linux `x86_64`). Enforce `@budget(max_heap_allocs: 0)`, compiled binary size, and p99 frame time instead of arbitrary source line-count ceilings (such as `< 2750` LOC). Replace silent `catch (Throwable ignored) {}` blocks with startup-verified `MethodHandle` binding and a rate-limited diagnostic ring surfaced in `GET /state`.
+5. **No `--no-verify` merges to `main`, no source LOC caps, and zero silent `catch (Throwable)`:** Gate `main` on multi-OS `.github/workflows/ci.yml` (Windows `x86_64`, macOS `arm64`, Linux `x86_64`). Enforce `@budget(max_heap_allocs: 0)`, compiled binary size, and p99 frame time instead of arbitrary source line-count ceilings (no Java or Blood LOC cap is enforced). Replace silent `catch (Throwable ignored) {}` blocks with startup-verified `MethodHandle` binding and a rate-limited diagnostic ring surfaced in `GET /state`.
 
 ---
 
@@ -601,68 +601,75 @@ pub fn poll_once(mut srv: AgentServer, mut frame: wire.HostFrame, ui: ui.UiConte
 
 ---
 
-## 5. Tier 3 Loader Runtime (`valve`), CLI (`cli`) & Razor-Thin Java Hosts (`graft`)
+## 5. Tier 7 Loader Runtime (`runtime`), CLI (`cli`) & Unified Java Host (`host-core`)
 
-### 5.1 `valve` (`marrow.dll` / `libmarrow.dylib` / `libmarrow.so`)
+### 5.1 `runtime` (formerly `valve`: `marrow.dll` / `libmarrow.dylib` / `libmarrow.so`)
 - Exports the exact 10 `marrow_*` C ABI functions.
 - Mounts `pack.clot` via `msys_mmap_open(0, clot_path)`, loads `<gameDir>/config/marrow.bcfg`, initializes `gpu.GpuPipeline` and `ui.UiContext` lazily on the first GL-thread hook (`HOOK_FRAME_BEGIN` / `HOOK_WORLD_POST`), runs fused static dispatch + 256-slot hot-reload override array, wraps every per-mod step in trap inspection (`blood_cdylib_last_trap` / `msys_dyn_call`), and drains `agent.poll_once` once per frame when `HOST_AGENT` is active.
 
 ### 5.2 `cli` (`marrow.exe` / `marrow`)
 
-Single native Blood binary (`cli/`) exposing `25` subcommands at `9636e59` (added `launch-plan` in `127ded5` and `audit-mods` in `a3a0164`). Global flags: `-V`, `--version`, `-h`, `--help`.
+Single native Blood binary (`cli/`) exposing **`30` subcommands** at `9d7bea3` (`abi-gen`, `build-host`, `parity`, `snapshot`, and `sdk` added; `75be321`). Global flags: `-V`, `--version`, `-h`, `--help`.
 
 | Command | Synopsis & Purpose |
 |---|---|
 | `new` | `new <mod-id> [--dir <p>] [--ui\|--gpu\|--world]` - scaffold a starter Blood mod. |
-| `check` | `check [workspace-root] [--blood] [--json]` - verify strict `Tier(dep) < Tier(pkg)` DAG and mod acyclicity. |
-| `test` | `test [mod-dir] [args...]` - run `blood test` with an isolated `--db`. |
-| `prop` | `prop [--seed <N\|0xHEX>] [--cases <N>] [--json]` - run `6` deterministic SplitMix64 property-based test suites (`pack`, `manifest`, `image`, `video`, `launcher`, `zip`; defaults: seed `0x6D6172726F77`, `100` cases/suite; added in `378ded2`). |
-| `build` | `build <mod-dir> [--dev\|--release] [-o <out>]` - build a hot-reloadable `--cdylib` mod (`--rt-prefix bmod`). |
-| `fuse` | `fuse <mods-dir> -o <out.clot> [opts]` - pack manifests and assets into a `.clot` image. |
+| `check` | `check [workspace-root] [--blood] [--strict-wiring] [--json]` - verify strict `Tier(dep) < Tier(pkg)` DAG (`Tier 0..7`), mod acyclicity, and wiring rules. |
+| `test` | `test [mod-dir] [--sdk <d>] [--db <d>] [args...]` - run `blood test` with an isolated `--db` (auto-stages SDK). |
+| `prop` | `prop [--seed <N\|0xHEX>] [--cases <N>] [--json]` - run deterministic SplitMix64 property-based test suites (`pack`, `manifest`, `image`, `video`, `launcher`, `zip`; defaults: seed `0x6D6172726F77`, `100` cases/suite). |
+| `abi-gen` | `abi-gen [--out-blood <p>] [--out-java <p>] [--out-manifest <p>] [--check]` - emit or verify generated Blood/Java ABI files (locks `ABI_SCHEMA_HASH = 0xDDF946659267068C`). |
+| `build-host` | `build-host [--out-dir <path>]` - build standalone Java host JARs. |
+| `build` | `build <mod-dir> [--dev\|--release] [-o <out>]` - build a hot-reloadable `--cdylib` mod (`.bmod`, `--rt-prefix bmod`). |
+| `fuse` | `fuse <dir> -o <out.clot> [--compile] [opts]` - pack or compile manifests, `MCPT1` patches, and assets into a `.clot` image. |
 | `inspect` | `inspect <file.clot> [--json]` - `mmap`, verify BLAKE3-256, and print mods plus all 16 sections (`0..15`). |
 | `import-assets` | `import-assets <mekanism\|enderio\|refinedstorage\|jei\|laserio> <archive.zip> -o <out.clot> [--inspect] [--json]` - import verified permissive upstream mod assets (ZIP firewall, license/deny-list, additive `lang`/`tags`/`data_maps` merge, DEFLATE-compressed atlas pages, `THIRD_PARTY_LICENSES.md`). |
 | `dev` | `dev <mod-dir> [--game-dir <d>] [--slot 0]` - watch, rebuild, and hot-reload via `/act`. |
-| `install` | `install --prism <1.21.1\|26.1.2>` - write PrismLauncher standalone agent patch (`1.7.10` wiring pending in `cli/cmd_drive_mcp_dev_install.blood`). |
+| `install` | `install --prism <1.7.10\|1.21.1\|26.1.2>` - write PrismLauncher standalone agent patch (`1.7.10` support landed in `2a8e370`). |
 | `drive` | `drive <state\|tree\|act\|wait\|shot\|bench\|logs>` - control a running `--agent` instance. |
 | `mcp` | `mcp [--game-dir <dir>]` - JSON-RPC 2.0 stdio MCP server (`7` tools). |
 | `skill` | `skill` - print self-contained `SKILL.md` for agents. |
 | `bench` | `bench [--mods 200] [--nodes 10000] [--json]` - run native fuse, `mmap`, SoA factory, and trigram benchmark. |
 | `audit-legacy` | `audit-legacy <mods-dir> [--json]` - pure-Blood ZIP Central Directory JAR audit. |
-| `audit-mods` | `audit-mods --dir <label>=<path> [--dir ...] [--out <file>] [--json]` - pure-Blood read-only mod JAR directory audit for loaders, mixins, and JiJ (added in `a3a0164`). |
-| `diff-png` | `diff-png <a> <b> [--out-diff <p>] [--json]` - compare PNGs (MAE %, RMSE, 5x crimson diff). |
-| `docs` | `docs [--root <d>] [--symbol <s>] [--json]` - extract `///` API docs as text or JSON. |
-| `arena-init` | `arena-init --version <1.7.10\|1.21.1\|26.1.2> --game-dir <dir> [--seed <N\|0xHEX>] [--name <world>] [--day-time <T>] [--write-options] [--json]` - create a deterministic superflat arena world (default seed `0x6D6172726F77`, default `marrow_arena`, silent `options.txt`; added in `834d186`, `1.7.10` added in `95e60be`). |
-| `launch-plan` | `launch-plan --version <1.7.10\|1.21.1\|26.1.2> --game-dir <dir> [--prism-root <dir>] [--audio null\|wave] [--out-wav <path>] [--write-options] [--json]` - resolve PrismLauncher, LWJGL, and silent audio launch plan (added in `127ded5`, `1.7.10` added in `95e60be`). |
+| `audit-mods` | `audit-mods --dir <label>=<path> [--dir ...] [--out <file>] [--json]` - pure-Blood read-only mod JAR directory audit for loaders, mixins, and JiJ. |
+| `diff-png` | `diff-png <a> <b> [--crop x,y,w,h] [--diff-out <p>] [--max-mae <f>] [--json]` - compare PNGs (MAE %, RMSE, 5x crimson diff). |
+| `parity` | `parity [--cases <p>] [--mod <m>] [--strict]` - validate executable parity cases and diff PNGs. |
+| `snapshot` | `snapshot --actual <d> --golden <d> [--update]` - compare or update golden PNG snapshots. |
+| `sdk` | `sdk <install\|path> [--dest <d>] [--from <d>]` - install or locate the Marrow SDK. |
+| `docs` | `docs [--root <d>] [--symbol <s>] [--verify] [--json]` - extract `///` API docs or verify documented Blood snippets. |
+| `arena-init` | `arena-init --version <1.7.10\|1.21.1\|26.1.2> --game-dir <dir> [--seed <N\|0xHEX>] [--name <world>] [--day-time <T>] [--write-options] [--json]` - create a deterministic superflat arena world (default seed `0x6D6172726F77`, default `marrow_arena`, silent `options.txt`). |
+| `launch-plan` | `launch-plan --version <1.7.10\|1.21.1\|26.1.2> --game-dir <dir> [--prism-root <dir>] [--audio null\|wave] [--out-wav <path>] [--write-options] [--json]` - resolve PrismLauncher, LWJGL, and silent audio launch plan. |
 | `capture-docs` | `capture-docs [--list] [--slug <name>] [--id <name>] [--requires <tier>] [--plan <path>] [--out <dir>] [--game-dir <dir>] [--encode-webp] [--audio <path.wav>] [--keep-raw] [--json]` - capture docs `DemoStage` media and encode for web. |
-| `encode-web` | `encode-web <in.png\|in.mp4\|in.mvid> -o <out.webp\|out.webm> [--audio <path.wav>] [--frame <idx>] [--json]` - encode stills/clips with Pareto WebP (`q=88`, level `6`) and VP9 (`crf=28`, optional Opus `96k` audio); `.mvid` input added in `834d186`. |
+| `encode-web` | `encode-web <in.png\|in.mp4\|in.mvid> -o <out.webp\|out.webm> [--audio <path.wav>] [--frame <idx>] [--json]` - encode stills/clips with Pareto WebP (`q=88`, level `6`) and VP9 (`crf=28`, optional Opus `96k` audio). |
 | `gen-pack` | `gen-pack --count <N> -o <dir> [--seed <N>]` - generate a deterministic 4-layer acyclic pack (default seed `0x6D6172726F77`). |
 | `doctor` | `doctor [--game-dir <dir>] [--json]` - check `blood`, `java`, artifacts, and agent health. |
 | `tree` | `tree [mods-dir] [--json]` - print resolved mod dependency tree. |
 
-### 5.3 `graft` Razor-Thin Java Host Adapters (`< 1,200` LOC Total, Zero ASM JAR, Zero Mixin)
-1. **`marrow-bridge.jar` (`~80` LOC, `--release 8`, `java.base` only):** Appended to bootstrap classloader search via `inst.appendToBootstrapClassLoaderSearch`. Exposes `com.marrow.bridge.MarrowBridge` (`frameAddr`, `eventRingAddr`, `cmdRingAddr`, `packetArenaAddr`, `onHook(long hookBit)` with inline `0.3 ns` `(activeHooksMask & hookBit) == 0L` skip) and `com.marrow.bridge.MarrowNative` JNI declarations.
-2. **`marrow-agent.jar` (`~450` LOC, Java 25 `java.lang.instrument` + `java.lang.classfile.ClassFile`):**
-   - Binds `marrow.dll`/`.dylib`/`.so` in `Arena.global()` via `Linker.Option.critical(false)` (with `MarrowNative` JNI fallback on Java 8/21), allocates 128B-aligned `HostFrame` (`4,096 B`) + rings (`384 KiB`), and mounts `pack.clot`.
-   - **Zero-transform warm boot:** Queries `marrow_query(QUERY_CLASS_PATCH, xxh64(className), ...)` and `<gameDir>/.marrow/class-cache/`; only runs `java.lang.classfile.ClassFile` 2-instruction `invokestatic` injection on cold cache miss, calling `Instrumentation.redefineModule` for named JPMS modules.
-   - **Headless & cursor ungrab:** Forces `GLFW_VISIBLE = GLFW_FALSE` under `--headless`; disables `pauseOnLostFocus` + unfocused FPS cap under `--agent`; toggles a 12-line `MarrowCursorScreen` on `OUT_UNGRAB_CURSOR` / `OUT_GRAB_CURSOR`.
-3. **Version Hook Targets (`< 650` LOC combined):**
+### 5.3 Unified Multi-Release Java Host (`host-core`, Zero ASM JAR, Zero Mixin, No LOC Cap)
+Built from `host/src/` via `host/src/build-core.ps1` / `host/src/build-core.sh` (with `-Werror` and no source LOC cap). Legacy standalone hosts `host/agent` (Java 25) and `host/agent17` (Java 8) remain in-tree only while live launch finishes cutting over to `host-core` (`BLK-023`):
 
-| Adapter | Target Runtime | Exact Hook Points & Version Quirks |
+1. **`marrow-bridge-core.jar` (`--release 8`, `java.base` only):** Appended to the bootstrap classloader search via `inst.appendToBootstrapClassLoaderSearch`. Exposes `com.marrow.bridge.MarrowBridge` (fast inline `(activeHooksMask & hookBit) == 0L` skip), `com.marrow.bridge.MarrowNative` JNI declarations, and `com.marrow.bridge.VesselRuntime`.
+2. **`marrow-agent-core.jar` (`Multi-Release: true`):** Ships a `--release 8` base (JNI backend `JniNativeBackend`, pure Java 8 `ClassFilePatcherV2`, `McptLowerer`, `SymbolTable`, `TransformCache`, `McComponentSerializers` for `"MCP1"`, `ProxyBlockFactory`/`ProxyItemFactory`, `VirtualPackV2`, `ChunkIngestBridge`, `DualSpscRing`) plus a `META-INF/versions/25` FFM overlay (`FfmNativeBackend` binding `marrow.dll`/`.dylib`/`.so` in `Arena.global()` via `Linker.Option.critical(false)`).
+   - **Startup ABI lock:** `HostCoreRuntime` checks `HostAbi.ABI_SCHEMA_HASH` (`0xDDF946659267068C`) against the native library via `QUERY_ABI_SCHEMA_HASH = 13`.
+   - **Mapping-neutral AOT patching & warm boot:** Reads `1,878` `javap`-verified `MVMAP` entries (`packages/core/mappings`) and lowers all `15` `MCPT1` targets (`packages/core/patch`, key `marrow/mcpt1`, `8/8` `PatchKind`, `0` deferred), caching transformed `.class` bytes under `<gameDir>/.marrow/class-cache/` so warm boots skip rewriting.
+   - **Verification:** `15/15` `host-core` suites (`8,400+` checks) pass on JDK 25 and JRE 8 (`38bad80`).
+3. **Version Adapters (Standalone Vanilla Only):**
+
+| Adapter | Target Runtime | Wiring & Status |
 |---|---|---|
-| **`host-26.1.2`** (`~160` LOC) | MC `26.1.2` Mojmap, Java 25, GL 3.3 Core (`GlCommandEncoder`) | `Minecraft.runTick` (`FRAME_BEGIN`/`FRAME_END`/`CLIENT_TICK`), `LevelRenderer.renderLevel` tail (`WORLD_POST`), `Gui.render` tail (`HUD_2D`), GLFW key/mouse/scroll callbacks (`EventRing`), `IntegratedServer.tickServer` (`SERVER_TICK`) |
-| **`host-1.21.1`** (`~200` LOC) | MC `1.21.1` Vanilla & NeoForge `21.1.x` + optional Sodium `0.6.13` | Same client/server hooks across `AppClassLoader` & NeoForge `ModuleClassLoader`; if `net.caffeinemc.mods.sodium` is present, sets `HOST_SODIUM` and hooks Sodium shadow/opaque/deferred/translucent-water passes (`HOOK_SODIUM_*`) |
-| **`host/agent17`** (standalone Java 8) | Unmodified vanilla MC `1.7.10`, Java 8 (major `52`), LWJGL 2 | Zero Forge, ASM, Mixin, or LWJGL3ify. Uses a zero-dependency `ClassFilePatcher` and `MarrowNative` JNI (`14` exports in `packages/engine/sys/c/jni_bridge.c`) over compatibility-profile OpenGL (`HOST_FLAG_CORE_GL = 0`). Merged at `4a88ba0` (`728/728` verified); see `site/docs/specs/HOST_1_7_10_STANDALONE.md`, `BLK-009`, and `BLK-021`. |
-| **`host-server`** (`~80` LOC) | Dedicated Server / Paper | `HOST_SERVER` mode (zero GL): `HOOK_INIT`, `HOOK_SERVER_TICK`, `HOOK_PLAYER_JOIN`, `HOOK_PLAYER_LEAVE`, and `blood:raw` plugin channel (`HOOK_NET_C2S`/`S2C`) |
+| **`MinecraftAdapter26`** (`host-core`) | Unmodified vanilla MC `26.1.2` (Mojmap), Java 25, GL 3.3 Core | `54` hooks across `18/18` verified classes (`0` `VerifyError`s, `899/899`, `157d4ee`), FFM backend via `META-INF/versions/25`, plus `host-core` proxy/virtual-pack/component bridges. |
+| **`MinecraftAdapter21`** (`host-core`) | Unmodified vanilla MC `1.21.1`, Java 25, GL 3.3 Core | `41` hooks across `22/22` verified classes (`0` `VerifyError`s, `377/377`, `63378a4`), `MVMAP`-resolved obfuscated names, FFM backend. Zero NeoForge/Fabric/Sodium shims. |
+| **`MinecraftAdapter17`** (`host-core`) | Unmodified vanilla MC `1.7.10`, Java 8 (major `52` / target major `50`), LWJGL 2 | Supersedes legacy standalone `host/agent17` (`c94cd57`, `11/11` framed + frameless major=`50` classes verified, `451` `javap`-verified `1.7.10` `MVMAP` entries). Uses `JniNativeBackend` (`14` JNI exports in `packages/engine/sys/c/jni_bridge.c`) over compatibility-profile OpenGL. `10/10` cold-start `200 OK` PNG captures (`fboEnable:true`, `0` traps, exit `0` in `6.16 s`); see `site/docs/specs/HOST_1_7_10_STANDALONE.md` and `BLK-009`. |
+| **`HOST_SERVER` mode** (`host-core`) | Dedicated unmodified vanilla server | Zero-GL mode wiring `HOOK_INIT`, `HOOK_SERVER_TICK`, `HOOK_PLAYER_JOIN`, `HOOK_PLAYER_LEAVE`, and `marrow:raw` networking (`HOOK_NET_C2S`/`S2C`). |
 
 ---
 
-## 6. Tier 5 Mods, Examples, Public Website (`site/`) & Verified Receipts
+## 6. Tier 6 Mods, Examples, Public Website (`site/`) & Verified Receipts
 
 ### 6.1 Mods (`mods/*`) and Examples (`examples/*`)
 
 **`mods/*` (`17` packages: `1` first-party flagship shader mod, `5` unofficial clean-room Blood ports, and `11` `Vessel` performance packages):**
 
-1. **`mods/bloodstream` (`side: .Client`, `caps: [.Render, .WorldRead, .Input, .Hud]`):** First-party flagship shader mod targeting standalone vanilla `1.7.10` (pending `BLK-009`), `1.21.1`, and `26.1.2`. Includes depth-aware HDR composite (`#version 330 core` + `std140 BloodUbo`), 6-level Karis Kawase bloom, presets, hairline sweeps, `B` drawer, and `10` tests (`deps: ["probe"]`).
+1. **`mods/bloodstream` (`side: .Client`, `caps: [.Render, .WorldRead, .Input, .Hud]`):** First-party flagship shader mod targeting standalone vanilla `1.7.10` (world-join parity tracked under `BLK-009`), `1.21.1`, and `26.1.2`. Defaults to `Off` (`0`) with `30` built-in post-process grading presets (no built-in shadow-map pass), 6-level Karis Kawase bloom, hairline sweeps, and the `B` drawer, plus a clean-room OptiFine/Iris `.zip` shaderpack runner (`packages/core/glsl` + `PassGraphRuntime`, `shaderpack.txt` options, `Off` quarantine; `deps: ["probe"]`).
 2. **`mods/mekanism` (`side: .Both`, `caps: [.Machine, .Hud, .Net]`):** Unofficial Marrow port of `mekanism/Mekanism` (MIT). Pure-Blood engine covering chemicals, factories, transmitters, all `8` multiblocks (including fusion, SPS, induction matrix), QIO, digital miner, teleporter, assemblicator, robit, MekaSuit/MekaTool, upgrades, content defs, and Minecraft-native GUIs (`52` tests).
 3. **`mods/enderio` (`side: .Both`, `caps: [.Machine, .Hud, .Net]`):** Unofficial Marrow port of `Team-EnderIO/EnderIO` (Unlicense OR CC0-1.0). Covers conduit bundles and networks, capacitors, capacitor banks, machines, obelisks, dark steel, transceivers, travel anchors/staff, MCNT content defs, and Minecraft-native GUIs (`37` tests).
 4. **`mods/refinedstorage` (`side: .Both`, `caps: [.Machine, .Hud, .Net]`):** Unofficial Marrow port of `refinedmods/refinedstorage2` (MIT). Covers storage nodes, grids, wireless, security, world interactions, extras, MCNT content defs, and Minecraft-native GUIs (`34` tests).
@@ -719,6 +726,8 @@ All `5` pinned upstream ZIP archives (`36,114` entries) compiled with `marrow im
 ---
 
 ## 7. Phased Delivery & Disjoint Parallel Builder Plan
+
+> **Note:** Historical Wave 1-4 rollout plan preserved for provenance; superseded by the Authoritative Snapshot and Sections 1-6 above (see live code for current host, package, and CLI layout).
 
 **Zero-Overlap Law:** No two concurrent builder tracks within the same wave may create or edit the same file. Every function must be real, minimal end-to-end, and covered by `blood test` (zero stubs, zero `todo`, zero fake placeholders).
 

@@ -7,6 +7,33 @@ namespace bloodstream
 priv const UNIT_DEPTHTEX_BASE: u32 = 16u32
 priv const UNIT_SHADOWTEX_BASE: u32 = 19u32
 priv const UNIT_SHADOWCOLOR_BASE: u32 = 21u32
+priv const UNIT_SHADOWTEX_PCF_BASE: u32 = 23u32
+
+/// Cached link-time sampler uniform or UBO binding entry for `CompiledPassGpu`.
+@derive(Eq)
+pub struct CachedPassBinding {
+    /// GLSL uniform identifier or uniform block name.
+    pub name: str
+    /// Assigned OpenGL texture unit or UBO binding slot.
+    pub slot: u32
+    /// `true` when `name` refers to a uniform block rather than a sampler.
+    pub is_ubo: bool
+    /// `true` when `name` is a comparison shadow sampler (`sampler2DShadow`).
+    pub is_shadow_compare: bool
+    /// Cached uniform location (`>= 0`) or UBO block index (`>= 0`), or `-1` when inactive.
+    pub cached_loc: i32
+}
+
+/// Shadow depth texture unit override originating from a stripped `layout(binding = N)` qualifier.
+@derive(Copy, Eq)
+pub struct LayoutShadowUnit {
+    /// Explicit OpenGL texture unit stripped from `layout(binding = N)`.
+    pub unit: u32
+    /// Shadow depth texture index (`0` for `shadowtex0`, `1` for `shadowtex1`).
+    pub shadow_idx: u8
+    /// `true` when hardware-PCF sampler comparison (`sampler2DShadow`) is required.
+    pub is_pcf: bool
+}
 
 /// Compiled OpenGL program, target FBO, and binding metadata for a single pass in `PassGraphRuntime`.
 pub struct CompiledPassGpu {
@@ -32,6 +59,18 @@ pub struct CompiledPassGpu {
     pub blend: Option<glsl.PassBlend>
     /// Stripped `layout(binding = N)` entries applied to `program` after linking.
     pub applied_bindings: Vec<StrippedBinding>
+    /// Cached link-time sampler uniform locations and UBO block indices applied to `program`.
+    pub cached_bindings: Vec<CachedPassBinding>
+    /// Cached link-time standard uniform locations and UBO block indices.
+    pub uniform_locs: gpu.PassUniformCache
+    /// Bitmask of `shadowtex0..1` bound as raw (`GL_NONE`) samplers on units `19..20`.
+    pub shadow_raw_mask: u8
+    /// Bitmask of `shadowtex0..1` bound as hardware-PCF samplers on units `23..24`.
+    pub shadow_pcf_mask: u8
+    /// Shadow sampler bindings that kept an explicit `layout(binding = N)` texture unit.
+    pub layout_shadow_units: Vec<LayoutShadowUnit>
+    /// `true` when the pass's draw-buffer layout exceeded `8` MRT slots.
+    pub truncated_mrt: bool
 }
 
 /// Reusable OpenGL runtime for a compiled and Core-profile-upgraded external `.zip` shaderpack.
@@ -52,9 +91,13 @@ pub struct PassGraphRuntime {
     pub pool: gpu.TargetPool
     /// Empty vertex array object used for fullscreen triangle/quad draws.
     pub fs_vao: u32
+    /// Hardware-PCF shadow sampler object (`GL_COMPARE_REF_TO_TEXTURE`, `0` before init or after destroy).
+    pub shadow_sampler_pcf: u32
+    /// Raw-depth shadow sampler object (`GL_NONE`, `0` before init or after destroy).
+    pub shadow_sampler_raw: u32
     /// Compiled GPU pass descriptors in topological execution order.
     pub passes: Vec<CompiledPassGpu>
-    /// Number of passes whose active write count exceeded `GlDispatch.create_fbo`'s 3 color slots.
+    /// Number of passes whose draw-buffer count exceeded `8` MRT slots.
     pub truncated_mrt_passes: u32
     /// Number of fullscreen passes drawn during the most recent `execute` call.
     pub last_passes_executed: u32
@@ -75,6 +118,8 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         alloc_plan: gpu.TargetAllocPlan.empty(),
         pool: gpu.TargetPool.new(),
         fs_vao: 0u32,
+        shadow_sampler_pcf: 0u32,
+        shadow_sampler_raw: 0u32,
         passes: Vec.new<CompiledPassGpu>(),
         truncated_mrt_passes: 0u32,
         last_passes_executed: 0u32,
@@ -83,7 +128,7 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
     }
 }
 
-/// Releases all OpenGL programs, owned pass FBOs, fullscreen VAO, and `pool` resources.
+/// Releases all OpenGL programs, owned pass FBOs, shadow samplers, fullscreen VAO, and `pool` resources.
 /// Safe to call repeatedly or before `init`. Preserves `rt.last_error`.
 pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispatch } {
     let i: u64 = 0u64
@@ -99,6 +144,7 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
         }
         i += 1u64
     }
+    gpu.destroy_shadow_sampler_pair(mut rt.shadow_sampler_pcf, mut rt.shadow_sampler_raw)
     if rt.fs_vao != 0u32 {
         gl_api.GlDispatch.delete_vao(rt.fs_vao)
     }
@@ -251,51 +297,67 @@ pub fn parse_gl_info_log_diagnostic(up: UpgradedPass, raw_log: str) -> StageDiag
     }
 }
 
-priv fn colortex_sampler_name(idx: u8) -> str {
-    match idx {
-        0u8 => "colortex0",
-        1u8 => "colortex1",
-        2u8 => "colortex2",
-        3u8 => "colortex3",
-        4u8 => "colortex4",
-        5u8 => "colortex5",
-        6u8 => "colortex6",
-        7u8 => "colortex7",
-        8u8 => "colortex8",
-        9u8 => "colortex9",
-        10u8 => "colortex10",
-        11u8 => "colortex11",
-        12u8 => "colortex12",
-        13u8 => "colortex13",
-        14u8 => "colortex14",
-        15u8 => "colortex15",
-        _ => "colortex0",
+priv fn shadowtex_index_for_name(name: str) -> Option<u8> {
+    if name == "shadowtex0" || name == "shadow" || name == "watershadow" {
+        .Some(0u8)
+    } else if name == "shadowtex1" {
+        .Some(1u8)
+    } else {
+        .None
     }
 }
 
-priv fn depthtex_sampler_name(idx: u8) -> str {
-    match idx {
-        0u8 => "depthtex0",
-        1u8 => "depthtex1",
-        2u8 => "depthtex2",
-        _ => "depthtex0",
+priv fn has_cached_binding_name(xs: Vec<CachedPassBinding>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].name == name {
+            return true
+        }
+        i += 1u64
     }
+    false
 }
 
-priv fn shadowtex_sampler_name(idx: u8) -> str {
-    match idx {
-        0u8 => "shadowtex0",
-        1u8 => "shadowtex1",
-        _ => "shadowtex0",
+priv fn find_cached_ubo_loc(xs: Vec<CachedPassBinding>, name: str) -> Option<i32> {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].is_ubo && xs[i].name == name {
+            return .Some(xs[i].cached_loc)
+        }
+        i += 1u64
     }
+    .None
 }
 
-priv fn shadowcolor_sampler_name(idx: u8) -> str {
-    match idx {
-        0u8 => "shadowcolor0",
-        1u8 => "shadowcolor1",
-        _ => "shadowcolor0",
+priv fn has_layout_shadow_idx(xs: Vec<LayoutShadowUnit>, idx: u8) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].shadow_idx == idx {
+            return true
+        }
+        i += 1u64
     }
+    false
+}
+
+priv fn push_cached_sampler(
+    prog: u32,
+    name: str,
+    unit: u32,
+    is_shadow_compare: bool,
+    mut out: Vec<CachedPassBinding>,
+) needs { gl_api.GlDispatch } {
+    if has_cached_binding_name(out, name) {
+        return
+    }
+    let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, name)
+    out.push(CachedPassBinding {
+        name: name.clone(),
+        slot: unit,
+        is_ubo: false,
+        is_shadow_compare: is_shadow_compare,
+        cached_loc: loc,
+    })
 }
 
 priv fn clone_stripped_bindings(xs: Vec<StrippedBinding>) -> Vec<StrippedBinding> {
@@ -312,14 +374,90 @@ priv fn clone_stripped_bindings(xs: Vec<StrippedBinding>) -> Vec<StrippedBinding
     out
 }
 
-priv fn apply_program_bindings(prog: u32, plan: gpu.PassBindingPlan, stripped: Vec<StrippedBinding>) needs { gl_api.GlDispatch } {
-    gl_api.GlDispatch.bind_ubo_block(prog, "IrisUniforms", gpu.IRIS_UBO_SLOT)
+priv fn apply_program_bindings(
+    prog: u32,
+    is_fullscreen: bool,
+    plan: gpu.PassBindingPlan,
+    stripped: Vec<StrippedBinding>,
+    declared: [gpu.DeclaredSampler],
+    default_shadow_pcf: bool,
+    mut cached_out: Vec<CachedPassBinding>,
+    mut layout_shadows: Vec<LayoutShadowUnit>,
+    mut shadow_raw_mask: u8,
+    mut shadow_pcf_mask: u8,
+) -> gpu.PassUniformCache needs { gl_api.GlDispatch } {
+    let bi: u64 = 0u64
+    while bi < stripped.len() {
+        let name: str = stripped[bi].name.clone()
+        let slot: u32 = stripped[bi].slot
+        if stripped[bi].is_ubo {
+            if !has_cached_binding_name(cached_out, name) {
+                let ubo_idx: i32 = gpu.cache_ubo_block(prog, name, slot)
+                cached_out.push(CachedPassBinding {
+                    name: name,
+                    slot: slot,
+                    is_ubo: true,
+                    is_shadow_compare: false,
+                    cached_loc: ubo_idx,
+                })
+            }
+        } else {
+            let is_scmp: bool = gpu.is_declared_shadow_compare(declared, name)
+            if shadowtex_index_for_name(name) is .Some(sidx) {
+                layout_shadows.push(LayoutShadowUnit {
+                    unit: slot,
+                    shadow_idx: sidx,
+                    is_pcf: is_scmp,
+                })
+            }
+            push_cached_sampler(prog, name, slot, is_scmp, mut cached_out)
+        }
+        bi += 1u64
+    }
+
+    let ucache: gpu.PassUniformCache = gpu.PassUniformCache.query_for_program(prog, is_fullscreen)
+    if find_cached_ubo_loc(cached_out, "IrisUniforms") is .Some(iris_idx) {
+        ucache.ubo_iris_uniforms = iris_idx
+    } else {
+        ucache.ubo_iris_uniforms = gpu.cache_ubo_block(prog, "IrisUniforms", gpu.IRIS_UBO_SLOT)
+    }
+    if find_cached_ubo_loc(cached_out, "StdUniforms") is .Some(std_idx) {
+        ucache.ubo_std_uniforms = std_idx
+    } else {
+        ucache.ubo_std_uniforms = gpu.cache_ubo_block(prog, "StdUniforms", gpu.STD_UNIFORM_UBO_SLOT)
+    }
+
+    // Assign separate units for raw `sampler2D` and PCF `sampler2DShadow` shadow samplers.
+    let di_dec: u64 = 0u64
+    while di_dec < declared.len() {
+        let dname: str = declared[di_dec].name.clone()
+        if shadowtex_index_for_name(dname) is .Some(sidx) {
+            if !has_cached_binding_name(cached_out, dname) {
+                let is_pcf: bool = declared[di_dec].is_shadow_compare
+                let unit: u32 = if is_pcf {
+                    shadow_pcf_mask = shadow_pcf_mask | (1u8 << sidx)
+                    UNIT_SHADOWTEX_PCF_BASE + sidx.to_u32()
+                } else {
+                    shadow_raw_mask = shadow_raw_mask | (1u8 << sidx)
+                    UNIT_SHADOWTEX_BASE + sidx.to_u32()
+                }
+                push_cached_sampler(prog, dname, unit, is_pcf, mut cached_out)
+            }
+        }
+        di_dec += 1u64
+    }
 
     let ri: u8 = 0u8
     while ri < plan.read_count && ri < 16u8 {
         let tb: gpu.TargetBinding = plan.read_targets[ri.to_u64()]
         if tb.active && tb.colortex_idx < 16u8 {
-            gl_api.GlDispatch.uniform_1i(prog, colortex_sampler_name(tb.colortex_idx), tb.colortex_idx.to_i32())
+            push_cached_sampler(
+                prog,
+                gpu.colortex_sampler_name(tb.colortex_idx),
+                tb.colortex_idx.to_u32(),
+                false,
+                mut cached_out,
+            )
         }
         ri += 1u8
     }
@@ -327,33 +465,74 @@ priv fn apply_program_bindings(prog: u32, plan: gpu.PassBindingPlan, stripped: V
     let di: u8 = 0u8
     while di < 3u8 {
         if (plan.depth_mask & (1u8 << di)) != 0u8 {
-            gl_api.GlDispatch.uniform_1i(prog, depthtex_sampler_name(di), (UNIT_DEPTHTEX_BASE + di.to_u32()).to_i32())
+            push_cached_sampler(
+                prog,
+                gpu.depthtex_sampler_name(di),
+                UNIT_DEPTHTEX_BASE + di.to_u32(),
+                false,
+                mut cached_out,
+            )
         }
         di += 1u8
     }
 
     let si: u8 = 0u8
     while si < 2u8 {
-        if (plan.shadow_mask & (1u8 << si)) != 0u8 {
-            gl_api.GlDispatch.uniform_1i(prog, shadowtex_sampler_name(si), (UNIT_SHADOWTEX_BASE + si.to_u32()).to_i32())
+        let sbit: u8 = 1u8 << si
+        if (plan.shadow_mask & sbit) != 0u8 {
+            let already_bound: bool = (shadow_raw_mask & sbit) != 0u8
+                || (shadow_pcf_mask & sbit) != 0u8
+                || has_layout_shadow_idx(layout_shadows, si)
+            if !already_bound {
+                let unit: u32 = if default_shadow_pcf {
+                    shadow_pcf_mask = shadow_pcf_mask | sbit
+                    UNIT_SHADOWTEX_PCF_BASE + si.to_u32()
+                } else {
+                    shadow_raw_mask = shadow_raw_mask | sbit
+                    UNIT_SHADOWTEX_BASE + si.to_u32()
+                }
+                push_cached_sampler(prog, gpu.shadowtex_sampler_name(si), unit, default_shadow_pcf, mut cached_out)
+            }
         }
         if (plan.shadow_mask & (1u8 << (2u8 + si))) != 0u8 {
-            gl_api.GlDispatch.uniform_1i(prog, shadowcolor_sampler_name(si), (UNIT_SHADOWCOLOR_BASE + si.to_u32()).to_i32())
+            push_cached_sampler(
+                prog,
+                gpu.shadowcolor_sampler_name(si),
+                UNIT_SHADOWCOLOR_BASE + si.to_u32(),
+                false,
+                mut cached_out,
+            )
         }
         si += 1u8
     }
 
-    let bi: u64 = 0u64
-    while bi < stripped.len() {
-        let name: str = stripped[bi].name.clone()
-        let slot: u32 = stripped[bi].slot
-        if stripped[bi].is_ubo {
-            gl_api.GlDispatch.bind_ubo_block(prog, name, slot)
-        } else {
-            gl_api.GlDispatch.uniform_1i(prog, name, slot.to_i32())
+    let need_bind: bool = is_fullscreen && gpu.PassUniformCache.has_fullscreen_matrices(ucache)
+    if !need_bind {
+        let ci: u64 = 0u64
+        while ci < cached_out.len() {
+            if !cached_out[ci].is_ubo && cached_out[ci].cached_loc >= 0i32 {
+                need_bind = true
+                break
+            }
+            ci += 1u64
         }
-        bi += 1u64
     }
+    if need_bind {
+        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.use_program(prog)
+        let ci: u64 = 0u64
+        while ci < cached_out.len() {
+            if !cached_out[ci].is_ubo && cached_out[ci].cached_loc >= 0i32 {
+                gpu.upload_cached_uniform_1i(cached_out[ci].cached_loc, cached_out[ci].slot.to_i32())
+            }
+            ci += 1u64
+        }
+        if is_fullscreen {
+            gpu.PassUniformCache.upload_fullscreen_matrices(ucache)
+        }
+        gl_api.GlDispatch.restore_state()
+    }
+    ucache
 }
 
 priv fn ensure_feedback_alt_targets(mut plan: gpu.TargetAllocPlan, passes: Vec<UpgradedPass>) {
@@ -456,6 +635,21 @@ pub fn PassGraphRuntime.init(
     }
     rt.fs_vao = vao
 
+    let (spcf, sraw): (u32, u32) = gpu.create_shadow_sampler_pair()
+    if spcf == 0u32 || sraw == 0u32 {
+        return fail_rt_init(mut rt, StageDiagnostic {
+            stage: "",
+            shader_kind: "runtime",
+            file: pack.meta.path.clone(),
+            line: 0u32,
+            message: "failed to allocate shadow sampler objects",
+        })
+    }
+    rt.shadow_sampler_pcf = spcf
+    rt.shadow_sampler_raw = sraw
+
+    let default_shadow_pcf: bool = pack.graph.consts.shadow_hardware_filtering
+    let declared_buf: Vec<gpu.DeclaredSampler> = Vec.new<gpu.DeclaredSampler>()
     let truncated_mrt: u32 = 0u32
     let pi: u64 = 0u64
     while pi < pack.passes.len() {
@@ -481,18 +675,37 @@ pub fn PassGraphRuntime.init(
             return fail_rt_init(mut rt, move diag)
         }
 
+        declared_buf.clear()
+        gpu.scan_declared_samplers(pack.passes[pi].vertex.source, mut declared_buf)
+        gpu.scan_declared_samplers(pack.passes[pi].fragment.source, mut declared_buf)
+
         let bplan: gpu.PassBindingPlan = copy_pass_binding_plan(pack.passes[pi].bindings)
         let stripped: Vec<StrippedBinding> = clone_stripped_bindings(pack.passes[pi].uniform_bindings)
-        apply_program_bindings(prog, bplan, stripped)
+        let cached_bindings: Vec<CachedPassBinding> = Vec.new<CachedPassBinding>()
+        let layout_shadows: Vec<LayoutShadowUnit> = Vec.new<LayoutShadowUnit>()
+        let shadow_raw_mask: u8 = 0u8
+        let shadow_pcf_mask: u8 = 0u8
+        let ucache: gpu.PassUniformCache = apply_program_bindings(
+            prog,
+            pack.passes[pi].is_fullscreen,
+            bplan,
+            stripped,
+            declared_buf.view_of(),
+            default_shadow_pcf,
+            mut cached_bindings,
+            mut layout_shadows,
+            mut shadow_raw_mask,
+            mut shadow_pcf_mask,
+        )
 
         let pass_fbo: u32 = 0u32
         let owns_fbo: bool = false
+        let pass_truncated: bool = false
         let tw: u32 = alloc_plan.view_w
         let th: u32 = alloc_plan.view_h
 
         if !bplan.writes_backbuffer {
-            let is_shadow: bool = pack.passes[pi].kind == .Shadow || bplan.writes_shadow_color
-            if is_shadow {
+            if pack.passes[pi].kind == .Shadow {
                 pass_fbo = rt.pool.shadow_fbo
                 owns_fbo = false
                 if alloc_plan.shadow_res > 0u32 {
@@ -500,48 +713,31 @@ pub fn PassGraphRuntime.init(
                     th = alloc_plan.shadow_res
                 }
             } else {
-                let c0: u32 = 0u32
-                let c1: u32 = 0u32
-                let c2: u32 = 0u32
-                let attached: u32 = 0u32
-                let first_dim_set: bool = false
-                let wi: u8 = 0u8
-                while wi < bplan.write_slot_count && wi < 8u8 {
-                    let wt: gpu.TargetBinding = bplan.write_targets[wi.to_u64()]
-                    if wt.active && wt.colortex_idx < 16u8 {
-                        let tex: u32 = gpu.TargetPool.colortex_tex(rt.pool, wt.colortex_idx, wt.is_alt)
-                        if tex != 0u32 {
-                            if attached == 0u32 {
-                                c0 = tex
-                            } else if attached == 1u32 {
-                                c1 = tex
-                            } else if attached == 2u32 {
-                                c2 = tex
-                            }
-                            attached += 1u32
-                        }
-                        if !first_dim_set {
-                            let cw: u32 = alloc_plan.widths[wt.colortex_idx.to_u64()]
-                            let ch: u32 = alloc_plan.heights[wt.colortex_idx.to_u64()]
-                            if cw > 0u32 && ch > 0u32 {
-                                tw = cw
-                                th = ch
-                                first_dim_set = true
-                            }
-                        }
-                    }
-                    wi += 1u8
+                let def_w: u32 = if bplan.writes_shadow_color && alloc_plan.shadow_res > 0u32 {
+                    alloc_plan.shadow_res
+                } else {
+                    alloc_plan.view_w
                 }
-                if attached > 3u32 {
+                let def_h: u32 = if bplan.writes_shadow_color && alloc_plan.shadow_res > 0u32 {
+                    alloc_plan.shadow_res
+                } else {
+                    alloc_plan.view_h
+                }
+                let layout: gpu.MrtAttachmentLayout = gpu.build_mrt_layout(
+                    rt.pool,
+                    bplan,
+                    pack.passes[pi].kind == .Gbuffers,
+                    def_w,
+                    def_h,
+                )
+                tw = layout.viewport_w
+                th = layout.viewport_h
+                pass_truncated = layout.truncated
+                if layout.truncated {
                     truncated_mrt += 1u32
                 }
-                let depth_tex: u32 = if pack.passes[pi].kind == .Gbuffers {
-                    gpu.TargetPool.depthtex_tex(rt.pool, 0u8)
-                } else {
-                    0u32
-                }
-                if c0 != 0u32 || c1 != 0u32 || c2 != 0u32 || depth_tex != 0u32 {
-                    let fbo: u32 = gl_api.GlDispatch.create_fbo(c0, c1, c2, depth_tex)
+                if layout.has_attachment {
+                    let fbo: u32 = gpu.create_mrt_fbo_from_layout(layout)
                     if fbo == 0u32 {
                         gl_api.GlDispatch.delete_program(prog)
                         return fail_rt_init(mut rt, StageDiagnostic {
@@ -575,6 +771,12 @@ pub fn PassGraphRuntime.init(
             target_h: th,
             blend: move blend_opt,
             applied_bindings: move stripped,
+            cached_bindings: move cached_bindings,
+            uniform_locs: move ucache,
+            shadow_raw_mask: shadow_raw_mask,
+            shadow_pcf_mask: shadow_pcf_mask,
+            layout_shadow_units: move layout_shadows,
+            truncated_mrt: pass_truncated,
         })
         pi += 1u64
     }
@@ -607,7 +809,43 @@ pub fn PassGraphRuntime.find_pass_program(rt: PassGraphRuntime, stage: str) -> u
     0u32
 }
 
-priv fn bind_aux_pass_reads(pool: gpu.TargetPool, plan: gpu.PassBindingPlan) needs { gl_api.GlDispatch } {
+priv fn unbind_active_shadow_samplers(
+    mut active_mask: u8,
+    mut active_layout_units: Vec<u32>,
+) needs { gl_api.GlDispatch } {
+    if active_mask != 0u8 {
+        let si: u8 = 0u8
+        while si < 2u8 {
+            if (active_mask & (1u8 << si)) != 0u8 {
+                gl_api.GlDispatch.bind_sampler_unit(UNIT_SHADOWTEX_BASE + si.to_u32(), 0u32)
+            }
+            if (active_mask & (1u8 << (2u8 + si))) != 0u8 {
+                gl_api.GlDispatch.bind_sampler_unit(UNIT_SHADOWTEX_PCF_BASE + si.to_u32(), 0u32)
+            }
+            si += 1u8
+        }
+        active_mask = 0u8
+    }
+    let li: u64 = 0u64
+    while li < active_layout_units.len() {
+        gl_api.GlDispatch.bind_sampler_unit(active_layout_units[li], 0u32)
+        li += 1u64
+    }
+    active_layout_units.clear()
+}
+
+priv fn bind_aux_pass_reads(
+    pool: gpu.TargetPool,
+    plan: gpu.PassBindingPlan,
+    shadow_raw_mask: u8,
+    shadow_pcf_mask: u8,
+    layout_shadows: [LayoutShadowUnit],
+    sampler_raw: u32,
+    sampler_pcf: u32,
+    mut active_mask: u8,
+    mut active_layout_units: Vec<u32>,
+) needs { gl_api.GlDispatch } {
+    unbind_active_shadow_samplers(mut active_mask, mut active_layout_units)
     let di: u8 = 0u8
     while di < 3u8 {
         if (plan.depth_mask & (1u8 << di)) != 0u8 {
@@ -620,10 +858,22 @@ priv fn bind_aux_pass_reads(pool: gpu.TargetPool, plan: gpu.PassBindingPlan) nee
     }
     let si: u8 = 0u8
     while si < 2u8 {
-        if (plan.shadow_mask & (1u8 << si)) != 0u8 {
-            let tex: u32 = gpu.TargetPool.shadowtex_tex(pool, si)
-            if tex != 0u32 {
-                gl_api.GlDispatch.bind_tex2d(UNIT_SHADOWTEX_BASE + si.to_u32(), tex)
+        let sbit: u8 = 1u8 << si
+        let stex: u32 = gpu.TargetPool.shadowtex_tex(pool, si)
+        if stex != 0u32 && (shadow_raw_mask & sbit) != 0u8 {
+            let unit: u32 = UNIT_SHADOWTEX_BASE + si.to_u32()
+            gl_api.GlDispatch.bind_tex2d(unit, stex)
+            if sampler_raw != 0u32 {
+                gl_api.GlDispatch.bind_sampler_unit(unit, sampler_raw)
+                active_mask = active_mask | sbit
+            }
+        }
+        if stex != 0u32 && (shadow_pcf_mask & sbit) != 0u8 {
+            let unit: u32 = UNIT_SHADOWTEX_PCF_BASE + si.to_u32()
+            gl_api.GlDispatch.bind_tex2d(unit, stex)
+            if sampler_pcf != 0u32 {
+                gl_api.GlDispatch.bind_sampler_unit(unit, sampler_pcf)
+                active_mask = active_mask | (1u8 << (2u8 + si))
             }
         }
         if (plan.shadow_mask & (1u8 << (2u8 + si))) != 0u8 {
@@ -634,10 +884,45 @@ priv fn bind_aux_pass_reads(pool: gpu.TargetPool, plan: gpu.PassBindingPlan) nee
         }
         si += 1u8
     }
+    let li: u64 = 0u64
+    while li < layout_shadows.len() {
+        let lsu: LayoutShadowUnit = layout_shadows[li]
+        let stex: u32 = gpu.TargetPool.shadowtex_tex(pool, lsu.shadow_idx)
+        if stex != 0u32 {
+            gl_api.GlDispatch.bind_tex2d(lsu.unit, stex)
+            let sh: u32 = if lsu.is_pcf { sampler_pcf } else { sampler_raw }
+            if sh != 0u32 {
+                gl_api.GlDispatch.bind_sampler_unit(lsu.unit, sh)
+                active_layout_units.push(lsu.unit)
+            }
+        }
+        li += 1u64
+    }
 }
 
-/// Binds the framebuffer, textures, blend state, and program for geometry stage `stage`
-/// (such as `"shadow"` or `"gbuffers_terrain"`). Returns `false` if `stage` is not compiled.
+/// Unbinds shadow sampler objects from the fixed raw (`19..20`) and PCF (`23..24`)
+/// shadow texture units plus any explicit `layout(binding)` shadow units on `rt`.
+pub fn PassGraphRuntime.unbind_shadow_samplers(rt: PassGraphRuntime) needs { gl_api.GlDispatch } {
+    if !rt.ready || !gl_api.GlDispatch.ready() {
+        return
+    }
+    let full_mask: u8 = 0x0Fu8
+    let extra: Vec<u32> = Vec.new<u32>()
+    unbind_active_shadow_samplers(mut full_mask, mut extra)
+    let pi: u64 = 0u64
+    while pi < rt.passes.len() {
+        let li: u64 = 0u64
+        while li < rt.passes[pi].layout_shadow_units.len() {
+            gl_api.GlDispatch.bind_sampler_unit(rt.passes[pi].layout_shadow_units[li].unit, 0u32)
+            li += 1u64
+        }
+        pi += 1u64
+    }
+}
+
+/// Binds the framebuffer, textures, dual shadow samplers, blend state, and program for
+/// geometry stage `stage` (such as `"shadow"` or `"gbuffers_terrain"`). Returns `false`
+/// if `stage` is not compiled.
 pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> bool needs { gl_api.GlDispatch } {
     if !rt.ready || !gl_api.GlDispatch.ready() {
         return false
@@ -650,7 +935,19 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
                 gl_api.GlDispatch.bind_fbo(rt.passes[i].fbo, rt.passes[i].target_w.to_i32(), rt.passes[i].target_h.to_i32())
             }
             gpu.TargetPool.bind_pass_reads_gpu(rt.pool, plan, 0u32)
-            bind_aux_pass_reads(rt.pool, plan)
+            let active_mask: u8 = if rt.pool.allocated_shadow_mask != 0u8 { 0x0Fu8 } else { 0u8 }
+            let active_layout: Vec<u32> = Vec.new<u32>()
+            bind_aux_pass_reads(
+                rt.pool,
+                plan,
+                rt.passes[i].shadow_raw_mask,
+                rt.passes[i].shadow_pcf_mask,
+                rt.passes[i].layout_shadow_units.view_of(),
+                rt.shadow_sampler_raw,
+                rt.shadow_sampler_pcf,
+                mut active_mask,
+                mut active_layout,
+            )
             gl_api.GlDispatch.use_program(rt.passes[i].program)
             if rt.passes[i].blend is .Some(bl) {
                 if bl.enabled {
@@ -668,7 +965,7 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
 
 /// Uploads `uniforms` into `IrisUniforms` and executes every fullscreen pass
 /// (`.ShadowComp`, `.Prepare`, `.Deferred`, `.Composite`, `.Final`) in topological order,
-/// restoring the caller's OpenGL state on exit.
+/// unbinding temporary shadow sampler objects and restoring OpenGL state on exit.
 ///
 /// Geometry passes (`.Shadow`, `.Gbuffers`) are skipped here and bound by callers via
 /// `bind_stage_pass`. Returns `false` when `rt` or `GlDispatch` is not ready or upload fails.
@@ -688,6 +985,9 @@ pub fn PassGraphRuntime.execute(
         return false
     }
 
+    let std_frame: gpu.StdUniformFrame = gpu.StdUniformFrame.from_iris(uniforms)
+    let active_shadow_mask: u8 = 0u8
+    let active_layout_units: Vec<u32> = Vec.new<u32>()
     let executed: u32 = 0u32
     let i: u64 = 0u64
     while i < rt.passes.len() {
@@ -696,8 +996,19 @@ pub fn PassGraphRuntime.execute(
             let dst_fbo: u32 = if plan.writes_backbuffer { main_fbo } else { rt.passes[i].fbo }
             gl_api.GlDispatch.bind_fbo(dst_fbo, rt.passes[i].target_w.to_i32(), rt.passes[i].target_h.to_i32())
             gpu.TargetPool.bind_pass_reads_gpu(rt.pool, plan, 0u32)
-            bind_aux_pass_reads(rt.pool, plan)
+            bind_aux_pass_reads(
+                rt.pool,
+                plan,
+                rt.passes[i].shadow_raw_mask,
+                rt.passes[i].shadow_pcf_mask,
+                rt.passes[i].layout_shadow_units.view_of(),
+                rt.shadow_sampler_raw,
+                rt.shadow_sampler_pcf,
+                mut active_shadow_mask,
+                mut active_layout_units,
+            )
             gl_api.GlDispatch.use_program(rt.passes[i].program)
+            gpu.PassUniformCache.upload_frame(rt.passes[i].uniform_locs, std_frame)
             let drew_blended: bool = false
             if rt.passes[i].blend is .Some(bl) {
                 if bl.enabled {
@@ -720,6 +1031,7 @@ pub fn PassGraphRuntime.execute(
         i += 1u64
     }
 
+    unbind_active_shadow_samplers(mut active_shadow_mask, mut active_layout_units)
     gl_api.GlDispatch.use_program(0u32)
     rt.last_passes_executed = executed
     rt.frames_executed += 1u64

@@ -1,6 +1,7 @@
 # Wave 5 Spec - Bare-Metal Worldgen, Biomes, Structures & Custom Dimensions
 
-> **Scope:** Feature-complete world generation, 6D multi-noise biomes, conflict-free biome modifiers, 3D density functions, caves/carvers, ores/trees/features, `.nbt` Jigsaw structures, mob spawns, custom dimensions, declarative portals, and `packages/engine/gpu` + `bloodstream` atmosphere hooks across **Minecraft `1.7.10`, `1.21.1`, and `26.1.2`**.
+> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code).
+> **Original scope:** Feature-complete world generation, 6D multi-noise biomes, conflict-free biome modifiers, 3D density functions, caves/carvers, ores/trees/features, `.nbt` Jigsaw structures, mob spawns, custom dimensions, declarative portals, and `packages/engine/gpu` + `bloodstream` atmosphere hooks across **Minecraft `1.7.10`, `1.21.1`, and `26.1.2`**.
 > **Tier-DAG Packages (`Tier(dep) < Tier(pkg)`):**
 > - **Tier 0 (`caps: []`):** `packages/game/noise` (`noise`) and `packages/core/nbt` (`nbt`): pure deterministic math/codecs, zero OS/GL/FFI/JVM.
 > - **Tier 1 (`caps: []`):** `packages/game/content` (`content`, depends on `wire`, `math`, `noise`, `nbt`) and `packages/sdk` (`marrow.Sim` bulk `ChunkView` extensions, gated by `caps: [.Gen]`).

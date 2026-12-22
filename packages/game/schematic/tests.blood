@@ -1714,3 +1714,116 @@ test "block_entities and entities round-trip byte-for-byte across sponge v2, v3,
     let nz_node: u32 = stand_dec.get_field(stand_dec.root, "NegZero") ?? nbt.NO_NODE
     assert (stand_dec.as_f64(nz_node) ?? 1.0f64).to_bits() == (-0.0f64).to_bits()
 }
+
+priv fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || needle.len() > hay.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + needle.len() <= hay.len() {
+        if std.bytes.eq(hay[i..i + needle.len()], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn build_mutf8_nul_compound() -> Vec<u8> {
+    // Raw named compound with key "k\0🔥" (MUTF-8: 6B C0 80 ED A0 BD ED B4 A5, 9 bytes)
+    // and value "§a\0🔥" (MUTF-8: C2 A7 61 C0 80 ED A0 BD ED B4 A5, 11 bytes).
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(nbt.TAG_COMPOUND)
+    b.push_bytes([0u8, 0u8])
+    b.push_byte(nbt.TAG_STRING)
+    b.push_bytes([0u8, 9u8])
+    b.push_bytes([0x6Bu8, 0xC0u8, 0x80u8, 0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB4u8, 0xA5u8])
+    b.push_bytes([0u8, 11u8])
+    b.push_bytes([0xC2u8, 0xA7u8, 0x61u8, 0xC0u8, 0x80u8, 0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB4u8, 0xA5u8])
+    b.push_byte(nbt.TAG_END)
+    b.into_vec()
+}
+
+test "audit_mutf8_nul_symmetry_and_count_mismatch" {
+    let mutf8_raw: Vec<u8> = build_mutf8_nul_compound()
+    let s: Schematic = Schematic.new(5u16, 2u16, 3u16)?
+    s.offset_x = -3i32
+    s.offset_y = 7i32
+    s.offset_z = 11i32
+    let st_a: u16 = s.intern_state("minecraft:stone")?
+    let st_b: u16 = s.intern_state("minecraft:oak_planks")?
+    s.set(0u16, 0u16, 0u16, st_a)
+    s.set(4u16, 1u16, 2u16, st_b)
+    s.set(2u16, 0u16, 1u16, st_b)
+    s.add_block_entity(SavedBlockEntity {
+        x: 4i32, y: 1i32, z: 2i32,
+        id: "minecraft:sign",
+        nbt_bytes: clone_u8_slice(mutf8_raw.view_of()),
+    })
+    s.add_entity(SavedEntity {
+        x: 1.25f64, y: 0.5f64, z: 2.75f64,
+        id: "minecraft:text_display",
+        nbt_bytes: clone_u8_slice(mutf8_raw.view_of()),
+    })
+
+    // Full cross-format round-trip preserves Modified UTF-8 embedded NUL + CESU-8 surrogates verbatim.
+    let v2: Vec<u8> = encode_sponge_v2(s)
+    assert bytes_contains(v2.view_of(), [0xC0u8, 0x80u8])
+    assert bytes_contains(v2.view_of(), [0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB4u8, 0xA5u8])
+    let d1: Schematic = decode_sponge(v2.view_of(), 64u64)?
+    let d2: Schematic = decode_litematic(encode_litematic(d1).view_of(), 64u64)?
+    let d3: Schematic = decode_structure_nbt(encode_structure_nbt(d2).view_of(), 64u64)?
+    let v3: Vec<u8> = encode_sponge_v3(d3)
+    assert bytes_contains(v3.view_of(), [0xC0u8, 0x80u8])
+    let d4: Schematic = decode_sponge(v3.view_of(), 64u64)?
+    assert std.bytes.eq(d4.block_entities[0u64].nbt_bytes.view_of(), mutf8_raw.view_of())
+    assert std.bytes.eq(d4.entities[0u64].nbt_bytes.view_of(), mutf8_raw.view_of())
+
+    // Full 0/90/180/270 rotation and mirror D4 symmetry on asymmetric 5x2x3 schematic.
+    let r0: Schematic = s.rotate_y(0i32)
+    let r1: Schematic = s.rotate_y(1i32)
+    let r2: Schematic = s.rotate_y(2i32)
+    let r3: Schematic = s.rotate_y(3i32)
+    let rm1: Schematic = s.rotate_y(-1i32)
+    assert Schematic.diff_count(s, r0) == 0u64
+    assert r1.width == 3u16 && r1.length == 5u16
+    assert Schematic.diff_count(r1.rotate_y(1i32), r2) == 0u64
+    assert Schematic.diff_count(r2.rotate_y(1i32), r3) == 0u64
+    assert Schematic.diff_count(r3, rm1) == 0u64
+    let pairs: [Schematic; 4] = [
+        r1.rotate_y(3i32),
+        r2.rotate_y(2i32),
+        r3.rotate_y(1i32),
+        r1.mirror_x().rotate_y(1i32).mirror_x(),
+    ]
+    for i in 0..4u64 {
+        let q: Schematic = pairs[i]
+        assert q.width == 5u16 && q.height == 2u16 && q.length == 3u16
+        assert q.offset_x == s.offset_x && q.offset_y == s.offset_y && q.offset_z == s.offset_z
+        assert Schematic.diff_count(s, q) == 0u64
+        assert q.block_entities[0u64].x == 4i32 && q.block_entities[0u64].z == 2i32
+        assert q.entities[0u64].x == 1.25f64 && q.entities[0u64].z == 2.75f64
+    }
+
+    // Count-mismatch rejection on hand-crafted NbtDoc containers.
+    let sp_doc: nbt.NbtDoc = nbt.decode_nbt(v2.view_of(), 64u32, 4096u32)?
+    let sp_pal: u32 = sp_doc.get_field(sp_doc.root, "Palette") ?? nbt.NO_NODE
+    sp_doc.nodes[sp_pal.to_u64()].count = 1u32
+    assert sf_sponge_doc_err(sp_doc, 64u64) == .Some(SchemError.BadPalette)
+
+    let st_raw: Vec<u8> = encode_structure_nbt(s)
+    let st_doc: nbt.NbtDoc = nbt.decode_nbt(st_raw.view_of(), 64u32, 4096u32)?
+    let st_pal: u32 = st_doc.get_field(st_doc.root, "palette") ?? nbt.NO_NODE
+    let orig_pc: u32 = st_doc.nodes[st_pal.to_u64()].count
+    st_doc.nodes[st_pal.to_u64()].count = orig_pc - 1u32
+    assert sf_struct_doc_err(st_doc, 64u64) == .Some(SchemError.BadPalette)
+    st_doc.nodes[st_pal.to_u64()].count = orig_pc
+    let st_blks: u32 = st_doc.get_field(st_doc.root, "blocks") ?? nbt.NO_NODE
+    st_doc.nodes[st_blks.to_u64()].count = 1u32
+    assert sf_struct_doc_err(st_doc, 64u64) == .Some(SchemError.BadBlockData)
+
+    let lit_doc: nbt.NbtDoc = nbt.decode_nbt(encode_litematic(s).view_of(), 64u32, 4096u32)?
+    let lit_reg: u32 = lit_doc.get_field(lit_doc.root, "Regions") ?? nbt.NO_NODE
+    lit_doc.nodes[lit_reg.to_u64()].count = 0u32
+    assert sf_litematic_doc_err(lit_doc, 64u64) == .Some(SchemError.BadDimensions)
+}

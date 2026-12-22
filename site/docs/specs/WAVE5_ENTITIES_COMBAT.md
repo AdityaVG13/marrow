@@ -1,6 +1,7 @@
 # Wave 5 Architecture - Entities, Weapons, Armor, Combat, Loot & Progression
 
-> **Status:** Builder-Ready Principal Architecture Spec (`1.7.10` · `1.21.1` · `26.1.2`)
+> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code).
+> **Original scope:** Builder-Ready Principal Architecture Spec (`1.7.10` · `1.21.1` · `26.1.2`)
 > **Design Mandate:** Fewest orthogonal primitives (`anomaly-design`), zero per-entity/per-item Java subclass explosion, `@budget(max_heap_allocs: 0)` SoA hot paths, strict package DAG (`Tier(dep) < Tier(pkg)`), and locked 10-function `marrow_*` C ABI.
 
 ---
@@ -11,7 +12,7 @@ Legacy mod loaders turn every mob, projectile, modular tool, enchantment, potion
 
 1. **Five fixed Java proxy classes (`MarrowProxyEntity`, `MarrowProxyProjectile`, `MarrowProxyItem`, `MarrowProxyArmor`, `MarrowProxyEffect`):** Zero per-content Java subclasses; `.clot` `SECT_BIN_TABLES` drives cross-version registration at boot.
 2. **100% SoA `EntityWorld` + bytecode `AiBrain` in `packages/game/ai`** *(originally drafted in retired `packages/game/sim`)*: Generational `EntityId(u64)` handles, flat intrusive mount trees, dirty-bit batched `CMD_ENTITY_SYNC`, and zero-allocation utility/behavior-tree ticking.
-3. **Two-plane `MetaStore` item state (`meta_id: u32` + `aux_val: u64`):** Content-addressed immutable part/module archetypes (`O(1)` Tinkers'/MekaSuit stat & trait lookup) separated from high-frequency mutable scalars (FE energy, heat, charge, durability).
+3. **Two-plane `packages/game/component` (`ComponentInternTable` / `"MCP1"`) item state (`meta_id: u32` + `aux_val: u64`):** Content-addressed immutable part/module archetypes (`O(1)` Tinkers'/MekaSuit stat & trait lookup) separated from high-frequency mutable scalars (FE energy, heat, charge, durability).
 4. **Virtual `.clot` datapack synthesis (`1.21.1` / `26.1.2`) + direct registry synthesis (`1.7.10`):** One declarative Blood table compiles AOT during `marrow fuse` into both compact binary runtime tables (`SECT_BIN_TABLES`) and `1.21+` registry JSONs (`SECT_ASSET_VFS`), requiring zero `MappedRegistry` unfreezing reflection.
 
 ---
@@ -110,7 +111,7 @@ pub struct EntityDef {
 
 - **SoA Layout (`EntityWorld`):** Pre-allocated `Vec<T>` columns split by cache temperature:
   - *Hot kinematics:* `pos_x/y/z: Vec<f64>`, `vel_x/y/z: Vec<f32>`, `yaw/pitch/head_yaw: Vec<f32>`, `dim: Vec<i16>`, `state_flags: Vec<u32>`.
-  - *Vitals & attributes:* `hp: Vec<f32>`, `eff_max_hp: Vec<f32>`, `eff_speed: Vec<f32>`, `eff_armor: Vec<f32>`, `eff_toughness: Vec<f32>`, `eff_atk: Vec<f32>`, `eff_kb_resist: Vec<f32>`, `hurt_cd: Vec<u16>`. Effective attributes aggregate base `EntityDef` + equipped `MetaStore` + active `EffectDef` modifiers (`ADD_VALUE`, `ADD_MULT_BASE`, `ADD_MULT_TOTAL`) only when `DIRTY_ATTRS` is set.
+  - *Vitals & attributes:* `hp: Vec<f32>`, `eff_max_hp: Vec<f32>`, `eff_speed: Vec<f32>`, `eff_armor: Vec<f32>`, `eff_toughness: Vec<f32>`, `eff_atk: Vec<f32>`, `eff_kb_resist: Vec<f32>`, `hurt_cd: Vec<u16>`. Effective attributes aggregate base `EntityDef` + equipped `ComponentInternTable` (`"MCP1"` in `packages/game/component`) + active `EffectDef` modifiers (`ADD_VALUE`, `ADD_MULT_BASE`, `ADD_MULT_TOTAL`) only when `DIRTY_ATTRS` is set.
   - *Flat AI Brain (`16 B` `AiNode` VM):* `@repr(C) @derive(Copy) pub struct AiNode { pub op: u8, pub mutex_mask: u8, pub fail_jump: u16, pub arg_u32: u32, pub arg_f0: f32, pub arg_f1: f32 }`. Ops: `AI_SEL`, `AI_SEQ`, `AI_UTILITY`, `AI_COND_TARGET_IN_RANGE`, `AI_COND_HP_RATIO`, `AI_COND_SITTING`, `AI_COND_IN_LOVE`, `AI_ACT_NAV_TO_TARGET`, `AI_ACT_MELEE_STRIKE`, `AI_ACT_SHOOT_PROJ`, `AI_ACT_FLEE`, `AI_ACT_FOLLOW_OWNER`, `AI_ACT_BREED`, `AI_ACT_WANDER`, `AI_ACT_MOD_HOOK` (calls mod's pure-Blood boss/custom behavior handler). Per-entity state uses `20 B` (`ai_pc: u16`, `ai_timer: u16`, `target: EntityId`, `nav_x/y/z: f32`).
   - *Projectiles:* Swept segment-vs-block + spatial-grid AABB raycast in Blood (`owner: Vec<EntityId>`, `pierce_rem: Vec<u8>`, `gravity: Vec<f32>`, `ttl: Vec<u16>`), supporting 4,000+ active projectiles at `0` heap allocations per tick.
   - *Intrusive Mounts & Multi-Seat Vehicles:* `vehicle: Vec<EntityId>`, `first_rider: Vec<u32>`, `next_rider: Vec<u32>`, `seat_off_xyz: Vec<[f32; 3]>`. `EV_ENTITY_INTERACT` mounts riders; rider `yaw/forward/strafe` inputs steer `ENT_RIDEABLE` mounts in Blood before host kinematic commit.
@@ -128,7 +129,7 @@ pub struct EntityDef {
 
 ---
 
-## 2. Weapons, Tools, Armor & `MetaStore` (`Tinkers' Construct` & `MekaSuit` Ready)
+## 2. Weapons, Tools, Armor & `ComponentInternTable` (`"MCP1"`, `Tinkers' Construct` & `MekaSuit` Ready)
 
 ### 2.1 Declarative `ItemDef`, `ToolStats` & `ArmorStats` (`MITM` `0x4D54494D`)
 
@@ -193,10 +194,10 @@ pub struct ArmorStats {
 }
 ```
 
-### 2.2 Two-Plane `MetaStore`: Zero-NBT Modular Part Composition
+### 2.2 Two-Plane `ComponentInternTable` (`"MCP1"`): Zero-NBT Modular Part Composition
 
 Every item stack crosses the boundary as `@repr(C) @derive(Copy, Eq) pub struct StackHandle { pub item_id: u16, pub count: u16, pub meta_id: u32, pub aux_val: u64 }` (`16 B`):
-- **Plane 1 - Interned Structural Archetype (`meta_id: u32`):** When a player assembles a Tinkers' Broadsword (`Manyullyn Blade + Paper Guard + Ardite Handle + Quartz III`) or installs MekaSuit units (`Jetpack + Gravitational Modulating + Radiation Shielding`), `Data.intern_meta(kv_pairs)` hashes the canonical sorted `[MetaKV]` slice (`key: u16, tag: u8, val: u64`), stores it once in CSR, precomputes derived `ToolStats` / `ArmorStats` / `trait_mask: u64` / `bar_rgb: u32`, and returns a permanent `u32` `meta_id`. Every swing, block-break speed check, and tooltip/layer tint resolves in **`O(1)` (`meta_table[meta_id]`) with `0` heap allocations**.
+- **Plane 1 - Interned Structural Archetype (`meta_id: u32`):** When a player assembles a Tinkers' Broadsword (`Manyullyn Blade + Paper Guard + Ardite Handle + Quartz III`) or installs MekaSuit units (`Jetpack + Gravitational Modulating + Radiation Shielding`), `packages/game/component` (`ComponentInternTable` / canonical sorted `"MCP1"` binary patches, replacing the retired `packages/game/resource/meta.blood` TLV store) interns the canonical patch bytes, precomputes derived `ToolStats` / `ArmorStats` / `trait_mask: u64` / `bar_rgb: u32`, and returns a permanent `u32` `meta_id`. Every swing, block-break speed check, and tooltip/layer tint resolves in **`O(1)` (`meta_table[meta_id]`) with `0` heap allocations**.
 - **Plane 2 - Fast Mutable Scalar (`aux_val: u64`):** Energy (`FE`/`µI`), durability wear, bow draw ticks, or fluid `mB` mutate `aux_val` in place without re-interning `meta_id`. Synced to MC via one `long` tag (`stackTagCompound.setLong("mrw_aux", aux)` on `1.7.10`; single registered `DataComponentType<Long>` `marrow:aux` + `DataComponentType<Integer>` `marrow:meta` on `1.21.1` / `26.1.2`).
 - **Zero-FFM Custom Durability & Dual Bars:** `MarrowProxyItem` computes bar width and `0xRRGGBB` directly on the Java render thread from `(aux_val, item_def.max_energy_or_dmg, meta_bar_rgb)` cached in an off-heap LUT, so rendering 108 modded items in a container screen incurs **0 native crossings per frame**.
 
@@ -285,10 +286,10 @@ pub service World {
     fn set_movement(player: ai.EntityId, flags: u32, fly_speed: f32, walk_mult: f32, step_h: f32, thrust_x: f32, thrust_y: f32, thrust_z: f32)
 }
 
-/// Declarative registry queries, `MetaStore` modular item interning, loot evaluation, and progression service.
+/// Declarative registry queries, canonical `ComponentInternTable` (`"MCP1"`, `packages/game/component`) modular item interning, loot evaluation, and progression service.
 pub service Data {
-    /// Interns sorted modular `[MetaKV]` part/upgrade entries in `MetaStore` and returns stable `meta_id`.
-    fn intern_meta(entries: [resource.MetaKV], bar_rgb: u32) -> u32
+    /// Interns a canonical `"MCP1"` component patch via `packages/game/component` (`ComponentInternTable`) and returns stable `meta_id`.
+    fn intern_meta(patch_mcp1: [u8], bar_rgb: u32) -> u32
     /// Looks up `key` inside interned `meta_id` in `O(log K)`, returning `.Some(val)` if present.
     fn meta_get(meta_id: u32, key: u16) -> Option<u64>
     /// Returns `true` if `entry_hash` belongs to `tag_hash` in `.clot` `SECT_BIN_TABLES`.
@@ -337,12 +338,12 @@ pub service Data {
 |---|---|---|
 | **W6-A (`wire` + `pack` + `manifest`)** | `packages/core/wire/lib.blood`, `packages/core/pack/lib.blood`, `packages/core/manifest/caps.blood`, `packages/core/manifest/codegen.blood` | Add `HOOK_*` (`33..37` canonical per `WAVE5_MASTER_ABI.md`; draft `24..28` obsolete), `EV_*`/`CMD_*` (`16..23`), `OUT_*` (`7..8`), `HF_COMBAT_LOOT_MAILBOX`, `QUERY_BIN_TABLE`, and `HOOK_TABLE_COUNT = 64` (draft `32` obsolete). Gate: round-trip codec property tests + `0`-alloc `CmdRing` `CMD_ENTITY_SYNC` batching test. |
 | **W6-B (`ai` Entities & AI VM)** | `packages/game/ai/{world,goals,physics,tests}.blood` *(replaces retired `packages/game/sim/`)* | `EntityDef` (`MENT`), generational `EntityId`, `EntityWorld` SoA, `AiBrain` VM, swept projectiles, intrusive multi-seat mounts, breeding/taming, and 2-level dirty sync packer. Gate: `0`-alloc tick of `2,000` mobs + `4,000` projectiles in `< 500 µs`; generation-wrap ABA fuzz test (`50,000` spawn/despawn ops). |
-| **W6-C (`resource`/`combat`/`content` Gear, `MetaStore`, Combat & Loot)** | `packages/game/resource/meta.blood`, `packages/game/combat/`, `packages/game/content/loot.blood` *(replaces retired `packages/game/sim/`)* | `MITM`/`MENC`/`MEFF`/`MDMG`/`MLOT`/`MADV` codecs, CSR `MetaStore` interner, 5-stage `DamagePipeline`, `LootTableDef` evaluator + topo-ordered `LootDropBuf` modifiers, and advancement DAG validator. Gate: `0`-alloc damage/loot fuzz (`10,000` hits verifying exact energy conservation `pre_fe - post_fe == absorbed * fe_per_dmg` and Fortune/Looting monotonicity). |
+| **W6-C (`resource`/`component`/`combat`/`content` Gear, Combat & Loot)** | `packages/game/component/` *(replacing retired `packages/game/resource/meta.blood`)*, `packages/game/combat/`, `packages/game/content/loot.blood` *(replaces retired `packages/game/sim/`)* | `MITM`/`MENC`/`MEFF`/`MDMG`/`MLOT`/`MADV` codecs, `ComponentInternTable` (`"MCP1"`) interner, 5-stage `DamagePipeline`, `LootTableDef` evaluator + topo-ordered `LootDropBuf` modifiers, and advancement DAG validator. Gate: `0`-alloc damage/loot fuzz (`10,000` hits verifying exact energy conservation `pre_fe - post_fe == absorbed * fe_per_dmg` and Fortune/Looting monotonicity). |
 | **W6-D (`sdk` + `runtime` + `cli` + `agent`)** | `packages/sdk/world_data.blood`, `packages/sdk/sim_host.blood`, `packages/runtime/combat_bridge.blood`, `cli/cmd_fuse_inspect.blood`, `packages/agent/agent/lib.blood` | `World` + `Data` SDK services, deterministic `< 10 ms` `SimHost` implementations, `marrow fuse` `1.21+` `SECT_ASSET_VFS` JSON synthesizer (`enchantment`, `damage_type`, `loot_table`, `advancement`), and 6 `POST /act` combat/entity verbs. Gate: full `SimHost` boss + Tinkers' hammer + MekaSuit shield test + `/act` HTTP parser tests (`401`/`403` preserved). |
 | **W6-E (`host` Cross-Version Java Proxies)** | `host/agent/com/marrow/host/ProxyContentBridge.java`, `ClotPackResources.java`, `Legacy1710ContentAdapter.java`, `AdapterRegistry.java`, `HostAbi.java` | 5 Java proxy classes, zero-FFM inventory dual-bar renderer, `ClotPackResources` (`1.21.1`/`26.1.2`), `1.7.10` `EntityRegistry`/`Potion`/`AchievementPage` bridge, and `HF_COMBAT_LOOT_MAILBOX` wiring (`<= 350` new Java LOC). Gate: `HostSelfTest` + clean `--release` builds. |
 | **W6-F (Showcase Mod & Live 3-Version E2E + Golden Keyframes)** | `mods/arsenal/**`, `tests/e2e/**` | Reference combat/entity mod (`arsenal`: custom ranged+mount sentinel mob, modular 3x3 autosmelt hammer, energy-shield chestplate + jetpack, bleed/radiation effects, custom enchant, loot injector, advancement tree) + automated `marrow e2e` suite across **`1.7.10`**, **`1.21.1`**, and **`26.1.2`**. |
 
 ### Mandatory Headless E2E & Golden Keyframe Gates (`W6-F`, `1.7.10` · `1.21.1` · `26.1.2`)
 1. **Entity + Mount + Projectile Keyframe (`/screenshot?stage=final`):** `POST /act` `spawn_entity` sentinel + mount + fire projectile burst under `ClockMode.Step`; verify `entity_count` via `POST /wait`, capture world keyframe showing rendered rig + boss bar, and inspect `5x` diff PNG against golden snapshot.
-2. **Modular Gear, 3x3 Hammer & Dual Energy Bar Keyframe (`/screenshot?stage=ui`):** `equip_item` modular hammer (`MetaStore` Ardite+Manyullyn+Autosmelt) and charged shield chestplate; mine stone wall (`3x3` smelted fortune drops verified), open inventory, and snapshot dual durability+energy bar (`0` FFM render crossings).
+2. **Modular Gear, 3x3 Hammer & Dual Energy Bar Keyframe (`/screenshot?stage=ui`):** `equip_item` modular hammer (`"MCP1"` Ardite+Manyullyn+Autosmelt via `ComponentInternTable`) and charged shield chestplate; mine stone wall (`3x3` smelted fortune drops verified), open inventory, and snapshot dual durability+energy bar (`0` FFM render crossings).
 3. **5-Stage Shield, Radiation & Trap Quarantine E2E:** Inject `12.0` `arsenal:radiation` (`DMG_BYPASS_ARMOR`) via `damage_entity`; verify `player_hp == 20.0` while `player_shield_energy` drops by exact `12 * energy_per_dmg`, deplete energy to `0`, verify bleed/radiation `EffectDef` ticks + HUD icon, roll modified loot (`roll_loot`), unlock kill advancement (`advancements_granted == 1`), trigger 3 deliberate mod traps in 60 frames to verify clean quarantine without JVM crash, and exit `0`.

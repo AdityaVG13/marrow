@@ -1,5 +1,7 @@
 # Wave 5 Specification: Composable UI Primitives & Shareable UI Kits
 
+> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code).
+
 Marrow separates **mechanism** (deterministic layout, rich text, single-draw-call GPU canvas, input routing, and agent telemetry) from **aesthetic policy** (shareable, SemVer-versioned Blood UI kits). Core runtime code never hardcodes a single visual theme into mod containers: a 10-line HUD mod stays effortless, while storage networks, multi-block tech machines, recipe browsers, and precision developer tools compose game-grade interfaces at zero per-frame heap allocation.
 
 ---

@@ -825,3 +825,58 @@ test "astar3d audit edge cases: airborne, jump height, diagonal clipping, budget
     )
     assert h1 && h2 && l1 == 9u32 && l2 == 9u32
 }
+
+test "audit_goal_cooldown_on_stop_and_astar_admissibility" {
+    // Active goal with cooldown > 0 must not immediately restart when can_continue clears.
+    let runner: GoalRunner = GoalRunner.new()
+    let active_cd: GoalSlot = GoalSlot { id: 1u16, priority: 0u8, mutex_mask: GOAL_MOVE, active: true, cooldown: 2u16 }
+    assert GoalRunner.add(mut runner, active_cd) is .Some(0u8)
+    // Tick 1: can_continue cleared while can_start stays set -> stops and stays stopped (cooldown 2).
+    assert GoalRunner.update(mut runner, 1u16, 0u16) == 0u16
+    assert !runner.slots[0u64].active && runner.slots[0u64].cooldown == 2u16
+    // Tick 2: inactive cooldown 2 -> 1, still blocked.
+    assert GoalRunner.update(mut runner, 1u16, 1u16) == 0u16
+    assert !runner.slots[0u64].active && runner.slots[0u64].cooldown == 1u16
+    // Tick 3: inactive cooldown 1 -> 0, still blocked this tick.
+    assert GoalRunner.update(mut runner, 1u16, 1u16) == 0u16
+    assert !runner.slots[0u64].active && runner.slots[0u64].cooldown == 0u16
+    // Tick 4: starts cleanly.
+    assert GoalRunner.update(mut runner, 1u16, 1u16) == 1u16
+    assert runner.slots[0u64].active
+
+    // Heuristic admissibility: Euclidean distance <= every legal edge cost.
+    assert heuristic(0i32, 0i32, 0i32, 1i64, 0i64, 0i64) <= COST_FLAT.to_f64() + 1.0e-12f64
+    assert heuristic(0i32, 0i32, 0i32, 1i64, 1i64, 0i64) <= COST_STEP_UP.to_f64()
+    for d in 1..6i32 {
+        assert heuristic(0i32, 0i32, 0i32, 0i64, -d.to_i64(), 0i64) <= d.to_f64() + 1.0e-12f64
+        assert heuristic(0i32, 0i32, 0i32, 1i64, -d.to_i64(), 0i64) <= 1.0f64 + d.to_f64()
+    }
+
+    // Walled-off unreachable goal terminates with exhausted == false under generous budget,
+    // while an open corridor with budget 1 terminates with exhausted == true.
+    let solver: AStar3D = AStar3D.new(128u64)
+    let path: Vec<BlockPos> = Vec.with_capacity<BlockPos>(32u64)
+    let grid: Vec<u8> = Vec.filled<u8>(27u64, 0u8)
+    for z in 0..3u32 {
+        for x in 0..3u32 {
+            grid[voxel_index(x, 0u32, z, 3u32, 3u32)] = 1u8
+            grid[voxel_index(x, 2u32, z, 3u32, 3u32)] = 1u8
+        }
+    }
+    for z in 0..3u32 {
+        grid[voxel_index(1u32, 1u32, z, 3u32, 3u32)] = 1u8
+    }
+    let blocked: PathResult = AStar3D.find_path(
+        mut solver, 0i32, 0i32, 0i32, 3u32, 3u32, 3u32, grid.view_of(),
+        block_pos(0i32, 1i32, 1i32), block_pos(2i32, 1i32, 1i32), 2u32, 100u32, mut path,
+    )
+    assert !blocked.reached && !blocked.exhausted && blocked.expansions <= 3u32
+
+    let open: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+    for x in 0..10u32 { open[voxel_index(x, 0u32, 0u32, 10u32, 1u32)] = 1u8 }
+    let exh: PathResult = AStar3D.find_path(
+        mut solver, 0i32, 0i32, 0i32, 10u32, 2u32, 1u32, open.view_of(),
+        block_pos(0i32, 1i32, 0i32), block_pos(9i32, 1i32, 0i32), 1u32, 1u32, mut path,
+    )
+    assert !exh.reached && exh.exhausted && exh.expansions == 1u32
+}

@@ -1,7 +1,7 @@
 # Unified Native Renderer Specification: Angelica, Sodium, and Iris Reference
 
-> **Status:** Architecture & Wiring Spec (standalone vanilla `1.7.10`, `1.21.1`, `26.1.2`)
-> **Scope:** License audit, ranked rendering techniques, clean-room Blood architecture, GL 3.3 Core to 4.6 backend tiers, unified hook surface (`host` and `host/agent17`), and Phase 1 to Phase 3 parity gates.
+> **Status:** Architecture & Wiring Spec (standalone vanilla `1.7.10`, `1.21.1`, `26.1.2`; inventory snapshot predates the `Tier 0..7` `84`-package DAG and unified `host-core` cutover - see `MARROW_ARCHITECTURE.md` and live code for current package tiers, host layout, and `HOOK_*` `40..44` assignments).
+> **Scope:** License audit, ranked rendering techniques, clean-room Blood architecture, GL 3.3 Core to 4.6 backend tiers, unified hook surface (`host-core`, superseding legacy `host/agent` and `host/agent17`), and Phase 1 to Phase 3 parity gates.
 > **Marrow License:** `MIT` (`LICENSE`). Every non-permissive upstream project listed below is reference-only; Marrow implements its public rendering algorithms from scratch in Blood with zero copied source.
 > **Related Blockers:** `BLK-009` (pure vanilla `1.7.10` standalone host), `BLK-010` (standalone media and benchmarks), `BLK-020` (native performance parity suite and `blood_bench` receipts).
 > **Verified Upstream Date:** `2026-12-22` (strictly read-only static inspection via GitHub API and public docs; zero external code executed).
@@ -21,10 +21,9 @@ Marrow runs unmodified vanilla Minecraft with **zero** Forge, NeoForge, Fabric, 
 | `packages/engine/chunk` | Exists (Tier 2) | `section.blood` (`ChunkSection`, `PaddedSection` `18x18x18 = 5,832`), `mesher.blood` (`16 B` `ChunkQuad`, culled + greedy), `cull.blood` (frustum-only `cull_sections`), `ctm.blood` (47-tile LUT). |
 | `packages/engine/gpu` | Exists (Tier 3) | `lib.blood` (`GpuPipeline`, 6-mip Kawase bloom, program binary cache, `ChunkRenderer` per-section VBO/VAO), `batch3d.blood` (`MeshRenderer`, `BeamRenderer`, `ParticleRenderer`), `shaders3d.blood` (`VSH_CHUNK_QUAD`). |
 | `packages/engine/font` | Exists (Tier 3) | Pixel, SDF, and TTF font helpers. |
-| `mods/bloodstream` | Exists (Tier 5) | Universal shader mod (Tier A HDR composite, 31 presets, `B` drawer). Hooks `Init`, `Shutdown`, `Resize`, `FrameBegin`, `WorldPost`, `Hud2d`, `ClientTick`. |
-| `host/bridge` | Exists | `marrow-bridge.jar`, compiled `--release 8` (`java.base` only). `130` LOC. |
-| `host/agent` | Exists | `marrow-agent.jar`, compiled `--release 25` (`java.lang.classfile.ClassFile` + FFM `critical(false)`). Targets vanilla `1.21.1` and `26.1.2`. `2,295` LOC (`2,425` total with bridge; `host/build.ps1` limit is `< 2,450`). |
-| `host/agent17` | Planned (`BLK-009`) | Standalone Java 8 `Instrumentation` agent for pure vanilla `1.7.10`. Uses `QUERY_CLASS_PATCH` + `marrow-bridge.jar` + `jni_bridge.c` + LWJGL 2 (zero Forge, zero LWJGL3ify, zero ASM/Mixin). |
+| `mods/bloodstream` | Exists (Tier 6 in `Tier 0..7`) | First-party shader mod (`Off` plus `30` built-in post-process grading presets with no built-in shadow-map pass, `B` drawer, plus `packages/core/glsl` `.zip` shaderpack runner). |
+| `host/src` (`host-core`) | Exists (canonical) | Unified multi-release host: `marrow-bridge-core.jar` (`--release 8`, `java.base` only) + `marrow-agent-core.jar` (`Multi-Release: true`, `--release 8` base + `META-INF/versions/25` FFM overlay), `1,878` `javap`-verified `MVMAP` entries, `15` `MCPT1` targets, no LOC cap. Supersedes legacy standalone `host/agent` and `host/agent17`. |
+| `host/agent` / `host/agent17` | Legacy (in-tree during cutover) | Earlier standalone Java 25 (`1.21.1`/`26.1.2`) and Java 8 (`1.7.10`) hosts retained while live launch finishes cutting over to `host-core` (`BLK-023`). `host/build.ps1` no longer enforces a Java LOC cap (informational count only). `1.7.10` cold-start `10/10` PNG captures passed (`6.16 s`); remaining world-join parity tracked under `BLK-009`. |
 | `mods/perf_terrain` | Planned | Native terrain renderer mod: section store, async meshing, Tomcc + fog + vertical-clip culling, `8x4x8` region arenas, 7-facing-bucket multi-draw, translucent index sorting. |
 | `mods/perf_batch` | Planned | GL state elision policy, immediate/Tessellator/entity/BE/item batching, and retained font VBO batching (especially `1.7.10`). |
 | `mods/hudcache` | Planned | Dirty-tracked offscreen FBO HUD cache with timer + instant state invalidation and open-screen bypass. |
@@ -38,7 +37,7 @@ Marrow runs unmodified vanilla Minecraft with **zero** Forge, NeoForge, Fabric, 
 4. **Windows `cdylib` safety:** Never call `FreeLibrary` on loaded Blood `--cdylib` modules. Bind with `Arena.global()` (FFM) or process-lifetime JNI load.
 5. **Blood hot-path rules:** Zero-allocation hot paths guarded by `@budget(max_heap_allocs: 0)`. No `let mut`, no `/* */`, no `as` casts, no `@derive(Clone)`, explicit `pub`/`priv`, `.len()`, strict DAG `Tier(dep) < Tier(pkg)`.
 6. **Current `gl_dispatch.c` gaps:** `gl_dispatch.c` already loads `DrawArraysInstanced`, `DrawElementsInstanced`, `VertexAttribIPointer`, `VertexAttribDivisor`, `DrawBuffers`, `BlitFramebuffer`, and `BindBufferRange`. It does **not** yet load `MultiDrawElementsBaseVertex`, `MultiDrawElementsIndirect`, `MultiDrawArraysIndirect`, `BufferStorage`, `MapBufferRange`, `UnmapBuffer`, `FlushMappedBufferRange`, `CopyBufferSubData`, `FenceSync`, `ClientWaitSync`, `DeleteSync`, or `TexBuffer`.
-7. **Current `host` LOC headroom:** `host/bridge` + `host/agent` sits at `2,425` LOC against the `host/build.ps1` guard of `< 2,450` (`25` LOC left). Phase 1 must either keep `host/agent17` in its own `--release 8` module and raise the `host/build.ps1` guard explicitly after trimming boilerplate, or move version hook tables into `.clot` `SECT_CLASS_PATCHES`.
+7. **No Java host LOC cap (updated):** The earlier `host/build.ps1` source LOC guard was removed (replaced by an informational printout). Measure `@budget(max_heap_allocs: 0)`, compiled binary size, and p99 frame time instead, and keep declarative patch targets in `MCPT1` (`packages/core/patch`) executed by unified `host-core`.
 
 ---
 
@@ -355,7 +354,7 @@ Expose one loader-free, mod-agnostic distant-LOD contract (compatible with nativ
 
 | Version | Host JAR | JVM & Native ABI | Bytecode Injection Mechanism |
 |---|---|---|---|
-| **`1.7.10`** (`MC_1_7_10 = 10710`) | `host/agent17` (`marrow-agent17.jar`) + `marrow-bridge.jar` | Java 8 (`--release 8`), LWJGL 2 (`Display`, `Keyboard`, `Mouse`, `GLContext`), JNI via `packages/engine/sys/c/jni_bridge.c` (`MarrowNative`). | `java.lang.instrument.Instrumentation` loads verified pre-patched `.class` bytes from `.clot` `SECT_CLASS_PATCHES` via existing `QUERY_CLASS_PATCH = 4` (built AOT by `marrow fuse` in pure Blood against official `1.7.10` `client.jar` SHA-256). Zero ASM, zero Mixin, zero runtime bytecode library. |
+| **`1.7.10`** (`MC_1_7_10 = 10710`) | `host-core` (`marrow-agent-core.jar` `--release 8` base + `marrow-bridge-core.jar`; supersedes legacy `host/agent17`) | Java 8 (`--release 8`), LWJGL 2 (`Display`, `Keyboard`, `Mouse`, `GLContext`), JNI via `packages/engine/sys/c/jni_bridge.c` (`MarrowNative`). | `MinecraftAdapter17` resolves `451` `javap`-verified `1.7.10` `MVMAP` entries and lowers `MCPT1` patches through pure Java 8 `ClassFilePatcherV2` (plus `.marrow/class-cache/`). Zero ASM, zero Mixin, zero Forge, zero LWJGL3ify. |
 | **`1.21.1`** (`MC_1_21_1 = 12101`) | `host/agent` (`marrow-agent.jar`) + `marrow-bridge.jar` | Java 25 (`--release 25`), LWJGL `3.4.1` (per `BLK-008`), FFM `Linker.Option.critical(false)` + `Arena.global()`. | JDK built-in `java.lang.classfile.ClassFile` + `ClassFile.verify()` + `.marrow/class-cache` AOT disk cache (plus `QUERY_CLASS_PATCH` override). |
 | **`26.1.2`** (`MC_26_1_2 = 260102`) | `host/agent` (`marrow-agent.jar`) + `marrow-bridge.jar` | Java 25 (`--release 25`), LWJGL `3.4.x`, FFM `Linker.Option.critical(false)` + `Arena.global()`. | JDK built-in `java.lang.classfile.ClassFile` + `ClassFile.verify()` + `.marrow/class-cache` AOT disk cache. Unobfuscated Mojang mappings. |
 
@@ -389,7 +388,7 @@ Minimal `HostFrame` field additions (inside existing reserved padding `0x0D8..0x
 
 For `1.21.1` hooks **already in `MarrowAgent.java`**, the exact verified obfuscated symbol is listed. For **new** `1.21.1` and `1.7.10` hooks, canonical Mojang/MCP names are listed; builders must confirm the exact obfuscated notch symbol from the official `1.21.1` `client.txt` / `1.7.10` mapping before emitting the patch (never guess obfuscated names).
 
-| Subsystem | Marrow Hook / Bridge Call | `1.7.10` (`host/agent17`, pure vanilla) | `1.21.1` (`host/agent`, pure vanilla) | `26.1.2` (`host/agent`, pure vanilla) |
+| Subsystem | Marrow Hook / Bridge Call | `1.7.10` (`host-core`, pure vanilla) | `1.21.1` (`host-core`, pure vanilla) | `26.1.2` (`host-core`, pure vanilla) |
 |---|---|---|---|---|
 | **Init / Tick / Shutdown** | `HOOK_INIT` (`0`), `HOOK_CLIENT_TICK` (`2`), `HOOK_SHUTDOWN` (`1`) | `Minecraft.startGame` (`atRet`), `runTick` (`atRet`), `shutdownMinecraftApplet` (`atHead`). *(Resolve notch names.)* | **Wired:** `fgo.<init>(Lfua;)V`, `fgo.t()V`, `fgo.close()V`. | **Wired:** `Minecraft.<init>`, `tick()V`, `close()V`. |
 | **Frame Begin / End** | `HOOK_FRAME_BEGIN` (`4`), `HOOK_FRAME_END` (`7`) | `Minecraft.runGameLoop` (`atHead` / `atRet`). | **Wired:** `fgo.c(Z)V` (`frame121`). | **Wired:** `Minecraft.runTick(Z)V` (`atBoth`). |
@@ -444,7 +443,7 @@ All parity runs follow `tests/bench/receipts/` conventions (`BLK-020`) and write
   - Add internal-pass `MsysGlCache` elision (invalidate once per top-level hook, elide redundant calls inside Marrow passes).
 - [ ] **`mods/perf_terrain`:** Wire section cache, `PaddedSection` snapshot pool, async worker pool, `ChunkBuf` section ingestion, Tomcc BFS prep (`HOOK_WORLD_TERRAIN_PREP`), and solid/cutout/translucent 7-bucket multi-draw (`HOOK_WORLD_TERRAIN_PASS`, returning `OUT_CANCEL_EVENT`). Implement translucent **index-only** camera-sector sorting (`None` / `StaticNormal` / `DynamicSector`).
 - [ ] **`host/agent` & `AdapterRegistry.java`:**
-  - Raise `host/build.ps1` LOC guard only as needed (or refactor reflection boilerplate first) while staying strictly zero-ASM/zero-Mixin.
+  - Keep hooks inside unified `host-core` (`host/src/`, no Java LOC cap) while staying strictly zero-ASM/zero-Mixin.
   - Extend `onChunkEvent` to copy `LevelChunkSection` + light nibbles into `ChunkBuf`; wire `HOOK_CHUNK_DIRTY`, `HOOK_WORLD_TERRAIN_PREP`, `HOOK_WORLD_TERRAIN_PASS`, and fog range extraction on `1.21.1` (verify notch symbols in `1.21.1` `client.txt`) and `26.1.2`.
 - [ ] **Verification:** `blood test` passes; `HostSelfTest` passes; headless `tests/e2e` captures on `1.21.1` and `26.1.2` pass `<= 0.002` full-frame MAE vs vanilla terrain (`0` GL errors, `0` traps, exit `0`); `B-STRESS-TURN` reports `0` translucent re-meshes and `0` re-sorts.
 
@@ -464,7 +463,7 @@ All parity runs follow `tests/bench/receipts/` conventions (`BLK-020`) and write
 
 ### 4.3 Phase 2: Full Parity on `1.21.1`/`26.1.2` + Shader Pipeline + `1.7.10` Standalone Terrain
 
-**Goal:** Match or beat `NeoForge 1.21.1 + Sodium 0.6.13 + Iris 1.8.12` (both shaders off and shaders on), ship `mods/hudcache` and `mods/entitycull`, and bring up pure vanilla `1.7.10` (`host/agent17`, resolving `BLK-009` for rendering).
+**Goal:** Match or beat `NeoForge 1.21.1 + Sodium 0.6.13 + Iris 1.8.12` (both shaders off and shaders on), ship `mods/hudcache` and `mods/entitycull`, and finish pure vanilla `1.7.10` live rendering parity on unified `host-core` (superseding legacy `host/agent17`; `BLK-009`).
 
 #### Checklist
 - [ ] **`mods/hudcache`:** Implement dirty-tracked offscreen `RGBA8` + `DEPTH24_STENCIL8` FBO cache, `20 Hz` default timer, instant dirty invalidation on `HostFrame`/`EventRing` state deltas, `mc_screen_open == 1` bypass, exclusion list, and premultiplied-alpha blit. Wire `HOOK_HUD_PRE` on `1.21.1` and `26.1.2`.
@@ -477,8 +476,8 @@ All parity runs follow `tests/bench/receipts/` conventions (`BLK-020`) and write
   - Wire `HOOK_WORLD_SHADOW` (`15`), `HOOK_WORLD_GBUFFER` (`16`), `HOOK_WORLD_DEFERRED` (`17`), `HOOK_WORLD_TRANSLUCENT` (`18`), and distant-LOD hooks `HOOK_WORLD_LOD_OPAQUE` (`43`) / `HOOK_WORLD_LOD_TRANSLUCENT` (`44`).
 - [ ] **Tier 2 Indirect draw (`gl_dispatch.c` + `gpu`):** Load `glMultiDrawElementsIndirect` and `glMultiDrawArraysIndirect`; auto-select on AMD Mesa (keep `glMultiDrawElementsBaseVertex` default elsewhere, override via `marrow.bcfg`).
 - [ ] **Permissive `BLK-020` ports (`MIT`/`ISC`):** Port `FerriteCore` (`MIT`), `BadOptimizations` (`ISC`), and `Dynamic FPS` (`MIT`, disabled under `HOST_FLAG_HEADLESS`/`HOST_FLAG_AGENT`) with preserved upstream licenses and notices.
-- [ ] **Pure vanilla `1.7.10` (`host/agent17`, `BLK-009`):**
-  - Build `--release 8` `marrow-agent17.jar` loading AOT `.class` patches from `SECT_CLASS_PATCHES` (`QUERY_CLASS_PATCH = 4`) generated in Blood by `marrow fuse` against official `1.7.10` `client.jar`.
+- [ ] **Pure vanilla `1.7.10` (unified `host-core`, `BLK-009`):**
+  - Ship `--release 8` `1.7.10` support via unified `host-core` (`marrow-agent-core.jar` `MinecraftAdapter17`, superseding legacy `host/agent17`), loading `MVMAP` + `MCPT1` patches from `SECT_CLASS_PATCHES`.
   - Bind `marrow-bridge.jar` -> `MarrowNative` JNI (`packages/engine/sys/c/jni_bridge.c`) with LWJGL 2 `GLContext` proc loader and `Display`/`Keyboard`/`Mouse` input polling (zero Forge, zero LWJGL3ify).
   - Wire `HOOK_INIT`, `HOOK_CLIENT_TICK`, `HOOK_FRAME_BEGIN`/`END`, `HOOK_RESIZE`, `HOOK_CHUNK_LOAD`/`UNLOAD`/`DIRTY`, `HOOK_WORLD_TERRAIN_PREP`/`PASS`, `HOOK_WORLD_POST` (before `ldc "hand"`, `depth_is_rbo = 1`), `HOOK_HUD_PRE`, and `HOOK_HUD_2D`.
 - [ ] **Verification:** Capture golden PNG keyframes across all three versions (`1.7.10`, `1.21.1`, `26.1.2`) via `tests/e2e` (`/screenshot`) with shaders off and shaders on; inspect `5x` diffs; verify `<= 0.002` full-frame MAE / `<= 0.001` crop MAE against references (`0` traps, exit `0`). Verify lazy `colortex` allocates `0` unused `alt` buffers in unit test + GL debug log.

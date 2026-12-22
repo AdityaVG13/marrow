@@ -1,6 +1,7 @@
 # Wave 5 Architecture Specification - Package Ecosystem, Multiplayer Networking, Commands, Configs & Diagnostics
 
-> **Scope & Authority:** Canonical Wave 5 design for Marrow's Blood-first package ecosystem (`marrow.blood` v2, `.marrow`, `marrow.lock` v2), `marrow:raw` multiplayer networking (`packages/game/net`), Brigadier commands (`packages/game/cmd`), keybinds, live configs + `Probe` editor (`kits/studio`), crash attribution (`crash-<ts>.json` + `marrow doctor`), and the Wave 6 parallel builder split. All code obeys `site/docs/specs/MARROW_ARCHITECTURE.md` Section 0 (`blood 0.0.12` + `0.0.13` portable subset, `caps: []` deny-by-default, zero JS/Bun).
+> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code).
+> **Original scope:** Wave 5 design for Marrow's Blood-first package ecosystem (`marrow.blood` v2, `.marrow`, `marrow.lock` v2), `marrow:raw` multiplayer networking (`packages/game/net`), Brigadier commands (`packages/game/cmd`), keybinds, live configs + `Probe` editor (`kits/studio`), crash attribution (`crash-<ts>.json` + `marrow doctor`), and the Wave 6 parallel builder split. All code obeys `site/docs/specs/MARROW_ARCHITECTURE.md` Section 0 (`blood 0.0.12` + `0.0.13` portable subset, `caps: []` deny-by-default, zero JS/Bun).
 
 ---
 

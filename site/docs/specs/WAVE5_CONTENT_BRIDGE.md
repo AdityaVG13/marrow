@@ -1,5 +1,6 @@
 # Wave 5 Specification: Content, World, Interop & Rendering Bridge (`BLK-004`)
 
+> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code).
 > **Goal:** Run massive content and tech mods (**Mekanism**, **Ender IO**, **Refined Storage**, **JEI**) natively on Marrow across Minecraft **`1.7.10`**, **`1.21.1`**, and **`26.1.2`** with zero per-tile Java ticking, zero capability boxing, zero runtime JSON/model parsing, zero Mixins, and `< 10 ms` zero-JVM `SimHost` tests.
 
 ---
@@ -91,7 +92,7 @@ Extends the Wave-1 `MRCP` format (originally in retired `packages/game/sim`; now
 | **A. Original draft: extend Tier 0 `packages/game/sim`** (`resource.blood`, `spatial.blood`, `storage.blood`, `persist.blood`) | ✅ | ✅ | ✅ | ✅ | ✅ (`Tier 0`, `caps: []`) | **Superseded (`BLK-012`)** |
 | **B. New Tier 1.5 `packages/game/world` package** | ❌ | ❌ | ❌ | ❌ | ❌ (Violates `Tier(dep) < Tier(sdk)`) | Rejected |
 
-**Historical note & current contract (`BLK-012`):** This early draft proposed extending `packages/game/sim` so `marrow fuse`, `packages/runtime`, and mods shared one Tier-0 package. `packages/game/sim` was since retired and deleted in favor of `packages/core/text` (`text.TrigramIndex`), `packages/game/graph` (`ChunkSpatialIndex` and CSR routing), `packages/game/resource` (`ResourceKey`, `ResourceStack`, `Inventory`, `MetaStore`), `packages/game/craft`, `packages/game/storage`, `packages/game/noise`, and `packages/core/save` (WAL persistence). See `WAVE5_MASTER_ABI.md` Section 6 for the canonical DAG.
+**Historical note & current contract (`BLK-012`):** This early draft proposed extending `packages/game/sim` so `marrow fuse`, `packages/runtime`, and mods shared one Tier-0 package. `packages/game/sim` was since retired and deleted in favor of `packages/core/text` (`text.TrigramIndex`), `packages/game/graph` (`ChunkSpatialIndex` and CSR routing), `packages/game/resource` (`ResourceKey`, `ResourceStack`, `Inventory`) and `packages/game/component` (`ComponentInternTable` / `"MCP1"`, replacing retired `packages/game/resource/meta.blood`), `packages/game/craft`, `packages/game/storage`, `packages/game/noise`, and `packages/core/save` (WAL persistence). See `WAVE5_MASTER_ABI.md` Section 6 for the canonical DAG.
 
 ### 3.2 Unified 8-Byte `ResourceKey` & 16-Byte `ResourceStack`
 

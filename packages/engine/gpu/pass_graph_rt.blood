@@ -1509,7 +1509,8 @@ pub fn TargetPool.allocate_gpu_ex(
                 return false
             }
             pool.depthtex[i] = dtex
-            let dfbo: u32 = gl_api.GlDispatch.create_fbo(0u32, 0u32, 0u32, dtex)
+            let no_colors: [u32; 0] = []
+            let dfbo: u32 = gl_api.GlDispatch.create_mrt_fbo(no_colors, dtex, 0i32)
             if dfbo == 0u32 {
                 TargetPool.destroy_gpu(mut pool)
                 return false
@@ -1544,11 +1545,18 @@ pub fn TargetPool.allocate_gpu_ex(
             i += 1u64
         }
         if pool.shadowtex[0] != 0u32 || pool.shadowcolor[0] != 0u32 || pool.shadowcolor[1] != 0u32 {
-            pool.shadow_fbo = gl_api.GlDispatch.create_fbo(
-                pool.shadowcolor[0],
-                pool.shadowcolor[1],
-                0u32,
+            let sc_colors: [u32; 2] = [pool.shadowcolor[0], pool.shadowcolor[1]]
+            let sc_count: u64 = if pool.shadowcolor[1] != 0u32 {
+                2u64
+            } else if pool.shadowcolor[0] != 0u32 {
+                1u64
+            } else {
+                0u64
+            }
+            pool.shadow_fbo = gl_api.GlDispatch.create_mrt_fbo(
+                sc_colors[0u64..sc_count],
                 pool.shadowtex[0],
+                0i32,
             )
             if pool.shadow_fbo == 0u32 {
                 TargetPool.destroy_gpu(mut pool)
@@ -2611,8 +2619,9 @@ pub enum SamplerSource {
 
 /// Link-time sampler or UBO binding recorded on a `CompiledPass`.
 ///
-/// Applied once during `compile_graph` via `glUniform1i` (or `glUniformBlockBinding` when
-/// `is_ubo` is `true`) so `execute_frame` runs with zero per-frame uniform name lookups.
+/// Queried once during `compile_graph` via `query_uniform_loc` (or `query_ubo_index` when
+/// `is_ubo` is `true`) and applied via `uniform_1iv` (or `bind_ubo_block` when active) so
+/// `execute_frame` runs with zero per-frame uniform name lookups.
 @derive(Eq)
 pub struct SamplerBinding {
     /// GLSL uniform identifier (or interface block name when `is_ubo` is `true`).
@@ -2625,6 +2634,427 @@ pub struct SamplerBinding {
     pub is_ubo: bool,
     /// `true` when `unit` came from a stripped `layout(binding = N)` qualifier in GLSL source.
     pub from_layout: bool,
+    /// `true` when declared with a hardware-comparison shadow type (for example `sampler2DShadow`).
+    pub is_shadow_compare: bool,
+    /// Cached uniform location (`>= 0`) or UBO block index (`>= 0`), or `-1` when inactive.
+    pub cached_loc: i32,
+}
+
+/// Declared sampler uniform discovered by scanning GLSL source.
+@derive(Eq)
+pub struct DeclaredSampler {
+    /// GLSL uniform identifier name.
+    pub name: str,
+    /// `true` when declared with a hardware-comparison shadow type (for example `sampler2DShadow`).
+    pub is_shadow_compare: bool,
+}
+
+/// Resolved 8-slot MRT framebuffer attachment layout built from a `PassBindingPlan`.
+@derive(Copy, Eq)
+pub struct MrtAttachmentLayout {
+    /// Resolved color texture handles in `draw_buffers[0..8]` slot order (`0` denotes a `GL_NONE` gap).
+    pub colors: [u32; 8],
+    /// Number of color slots to pass to `GlDispatch.create_mrt_fbo` (`0..=8`).
+    pub color_count: u8,
+    /// Optional depth texture handle (`0` when absent).
+    pub depth_tex: u32,
+    /// `true` when `depth_tex` uses `GL_DEPTH_STENCIL_ATTACHMENT` instead of `GL_DEPTH_ATTACHMENT`.
+    pub is_depth_stencil: bool,
+    /// Target viewport width in pixels resolved from the first active attachment or default.
+    pub viewport_w: u32,
+    /// Target viewport height in pixels resolved from the first active attachment or default.
+    pub viewport_h: u32,
+    /// `true` when at least one non-zero color or depth attachment is present.
+    pub has_attachment: bool,
+    /// `true` when the binding plan exceeded `PASS_GRAPH_MAX_DRAW_BUFFERS` (`8`) slots.
+    pub truncated: bool,
+}
+
+/// Cached link-time uniform locations and UBO block indices for a single shader program.
+///
+/// Every slot is queried once right after linking via `GlDispatch.query_ubo_index` and
+/// `GlDispatch.query_uniform_loc`. Inactive slots hold `-1` and are skipped during upload.
+@derive(Eq)
+pub struct PassUniformCache {
+    /// Cached UBO block index for `StdUniforms` (`-1` when absent).
+    pub ubo_std_uniforms: i32,
+    /// Cached UBO block index for `IrisUniforms` (`-1` when absent).
+    pub ubo_iris_uniforms: i32,
+    /// Cached uniform location for `marrow_ModelViewMatrix` (`-1` when absent).
+    pub loc_model_view_matrix: i32,
+    /// Cached uniform location for `marrow_ProjectionMatrix` (`-1` when absent).
+    pub loc_projection_matrix: i32,
+    /// Cached uniform location for `marrow_mvp` (`-1` when absent).
+    pub loc_mvp: i32,
+    /// Cached uniform location for `gbufferModelView` (`-1` when absent).
+    pub loc_gbuffer_model_view: i32,
+    /// Cached uniform location for `gbufferModelViewInverse` (`-1` when absent).
+    pub loc_gbuffer_model_view_inv: i32,
+    /// Cached uniform location for `gbufferProjection` (`-1` when absent).
+    pub loc_gbuffer_projection: i32,
+    /// Cached uniform location for `gbufferProjectionInverse` (`-1` when absent).
+    pub loc_gbuffer_projection_inv: i32,
+    /// Cached uniform location for `gbufferPreviousModelView` (`-1` when absent).
+    pub loc_gbuffer_prev_model_view: i32,
+    /// Cached uniform location for `gbufferPreviousProjection` (`-1` when absent).
+    pub loc_gbuffer_prev_projection: i32,
+    /// Cached uniform location for `shadowModelView` (`-1` when absent).
+    pub loc_shadow_model_view: i32,
+    /// Cached uniform location for `shadowProjection` (`-1` when absent).
+    pub loc_shadow_projection: i32,
+    /// Cached uniform location for `shadowModelViewInverse` (`-1` when absent).
+    pub loc_shadow_model_view_inv: i32,
+    /// Cached uniform location for `shadowProjectionInverse` (`-1` when absent).
+    pub loc_shadow_projection_inv: i32,
+    /// Cached uniform location for `sunPosition` (`-1` when absent).
+    pub loc_sun_position: i32,
+    /// Cached uniform location for `moonPosition` (`-1` when absent).
+    pub loc_moon_position: i32,
+    /// Cached uniform location for `shadowLightPosition` (`-1` when absent).
+    pub loc_shadow_light_position: i32,
+    /// Cached uniform location for `upPosition` (`-1` when absent).
+    pub loc_up_position: i32,
+    /// Cached uniform location for `cameraPosition` (`-1` when absent).
+    pub loc_camera_position: i32,
+    /// Cached uniform location for `previousCameraPosition` (`-1` when absent).
+    pub loc_prev_camera_position: i32,
+    /// Cached uniform location for `fogColor` (`-1` when absent).
+    pub loc_fog_color: i32,
+    /// Cached uniform location for `skyColor` (`-1` when absent).
+    pub loc_sky_color: i32,
+    /// Cached uniform location for `entityColor` (`-1` when absent).
+    pub loc_entity_color: i32,
+    /// Cached uniform location for `viewSize` (`vec2`, `-1` when absent).
+    pub loc_view_size: i32,
+    /// Cached uniform location for `frameCounter` (`int`, `-1` when absent).
+    pub loc_frame_counter: i32,
+    /// Cached uniform location for `worldTime` (`int`, `-1` when absent).
+    pub loc_world_time: i32,
+    /// Cached uniform location for `worldDay` (`int`, `-1` when absent).
+    pub loc_world_day: i32,
+    /// Cached uniform location for `isEyeInWater` (`int`, `-1` when absent).
+    pub loc_is_eye_in_water: i32,
+    /// `true` when at least one per-frame standard uniform location is `>= 0`.
+    pub has_frame_uniforms: bool,
+}
+
+/// Returns an empty `PassUniformCache` with every location and UBO index set to `-1`.
+pub fn PassUniformCache.empty() -> PassUniformCache {
+    PassUniformCache {
+        ubo_std_uniforms: -1i32,
+        ubo_iris_uniforms: -1i32,
+        loc_model_view_matrix: -1i32,
+        loc_projection_matrix: -1i32,
+        loc_mvp: -1i32,
+        loc_gbuffer_model_view: -1i32,
+        loc_gbuffer_model_view_inv: -1i32,
+        loc_gbuffer_projection: -1i32,
+        loc_gbuffer_projection_inv: -1i32,
+        loc_gbuffer_prev_model_view: -1i32,
+        loc_gbuffer_prev_projection: -1i32,
+        loc_shadow_model_view: -1i32,
+        loc_shadow_projection: -1i32,
+        loc_shadow_model_view_inv: -1i32,
+        loc_shadow_projection_inv: -1i32,
+        loc_sun_position: -1i32,
+        loc_moon_position: -1i32,
+        loc_shadow_light_position: -1i32,
+        loc_up_position: -1i32,
+        loc_camera_position: -1i32,
+        loc_prev_camera_position: -1i32,
+        loc_fog_color: -1i32,
+        loc_sky_color: -1i32,
+        loc_entity_color: -1i32,
+        loc_view_size: -1i32,
+        loc_frame_counter: -1i32,
+        loc_world_time: -1i32,
+        loc_world_day: -1i32,
+        loc_is_eye_in_water: -1i32,
+        has_frame_uniforms: false,
+    }
+}
+
+/// Queries standard uniform locations on linked program `prog` once at link time.
+/// UBO block indices (`ubo_std_uniforms`, `ubo_iris_uniforms`) stay `-1` until populated
+/// by `cache_ubo_block` or recorded `layout(binding)` entries.
+pub fn PassUniformCache.query_for_program(
+    prog: u32,
+    is_fullscreen: bool,
+) -> PassUniformCache needs { gl_api.GlDispatch } {
+    let c: PassUniformCache = PassUniformCache.empty()
+    if prog == 0u32 {
+        return c
+    }
+    if is_fullscreen {
+        c.loc_model_view_matrix = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_ModelViewMatrix")
+        c.loc_projection_matrix = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_ProjectionMatrix")
+        c.loc_mvp = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_mvp")
+    }
+    c.loc_gbuffer_model_view = gl_api.GlDispatch.query_uniform_loc(prog, "gbufferModelView")
+    c.loc_gbuffer_model_view_inv = gl_api.GlDispatch.query_uniform_loc(prog, "gbufferModelViewInverse")
+    c.loc_gbuffer_projection = gl_api.GlDispatch.query_uniform_loc(prog, "gbufferProjection")
+    c.loc_gbuffer_projection_inv = gl_api.GlDispatch.query_uniform_loc(prog, "gbufferProjectionInverse")
+    c.loc_gbuffer_prev_model_view = gl_api.GlDispatch.query_uniform_loc(prog, "gbufferPreviousModelView")
+    c.loc_gbuffer_prev_projection = gl_api.GlDispatch.query_uniform_loc(prog, "gbufferPreviousProjection")
+    c.loc_shadow_model_view = gl_api.GlDispatch.query_uniform_loc(prog, "shadowModelView")
+    c.loc_shadow_projection = gl_api.GlDispatch.query_uniform_loc(prog, "shadowProjection")
+    c.loc_shadow_model_view_inv = gl_api.GlDispatch.query_uniform_loc(prog, "shadowModelViewInverse")
+    c.loc_shadow_projection_inv = gl_api.GlDispatch.query_uniform_loc(prog, "shadowProjectionInverse")
+    c.loc_sun_position = gl_api.GlDispatch.query_uniform_loc(prog, "sunPosition")
+    c.loc_moon_position = gl_api.GlDispatch.query_uniform_loc(prog, "moonPosition")
+    c.loc_shadow_light_position = gl_api.GlDispatch.query_uniform_loc(prog, "shadowLightPosition")
+    c.loc_up_position = gl_api.GlDispatch.query_uniform_loc(prog, "upPosition")
+    c.loc_camera_position = gl_api.GlDispatch.query_uniform_loc(prog, "cameraPosition")
+    c.loc_prev_camera_position = gl_api.GlDispatch.query_uniform_loc(prog, "previousCameraPosition")
+    c.loc_fog_color = gl_api.GlDispatch.query_uniform_loc(prog, "fogColor")
+    c.loc_sky_color = gl_api.GlDispatch.query_uniform_loc(prog, "skyColor")
+    c.loc_entity_color = gl_api.GlDispatch.query_uniform_loc(prog, "entityColor")
+    c.loc_view_size = gl_api.GlDispatch.query_uniform_loc(prog, "viewSize")
+    c.loc_frame_counter = gl_api.GlDispatch.query_uniform_loc(prog, "frameCounter")
+    c.loc_world_time = gl_api.GlDispatch.query_uniform_loc(prog, "worldTime")
+    c.loc_world_day = gl_api.GlDispatch.query_uniform_loc(prog, "worldDay")
+    c.loc_is_eye_in_water = gl_api.GlDispatch.query_uniform_loc(prog, "isEyeInWater")
+    c.has_frame_uniforms = c.loc_gbuffer_model_view >= 0i32
+        || c.loc_gbuffer_model_view_inv >= 0i32
+        || c.loc_gbuffer_projection >= 0i32
+        || c.loc_gbuffer_projection_inv >= 0i32
+        || c.loc_gbuffer_prev_model_view >= 0i32
+        || c.loc_gbuffer_prev_projection >= 0i32
+        || c.loc_shadow_model_view >= 0i32
+        || c.loc_shadow_projection >= 0i32
+        || c.loc_shadow_model_view_inv >= 0i32
+        || c.loc_shadow_projection_inv >= 0i32
+        || c.loc_sun_position >= 0i32
+        || c.loc_moon_position >= 0i32
+        || c.loc_shadow_light_position >= 0i32
+        || c.loc_up_position >= 0i32
+        || c.loc_camera_position >= 0i32
+        || c.loc_prev_camera_position >= 0i32
+        || c.loc_fog_color >= 0i32
+        || c.loc_sky_color >= 0i32
+        || c.loc_entity_color >= 0i32
+        || c.loc_view_size >= 0i32
+        || c.loc_frame_counter >= 0i32
+        || c.loc_world_time >= 0i32
+        || c.loc_world_day >= 0i32
+        || c.loc_is_eye_in_water >= 0i32
+    c
+}
+
+/// Returns `true` when `c` has at least one active fullscreen compatibility matrix location.
+pub fn PassUniformCache.has_fullscreen_matrices(c: PassUniformCache) -> bool {
+    c.loc_model_view_matrix >= 0i32
+        || c.loc_projection_matrix >= 0i32
+        || c.loc_mvp >= 0i32
+}
+
+/// Uploads constant fullscreen compatibility matrices to cached locations on the
+/// currently bound program via `GlDispatch.uniform_mat4fv`.
+pub fn PassUniformCache.upload_fullscreen_matrices(c: PassUniformCache) needs { gl_api.GlDispatch } {
+    if !PassUniformCache.has_fullscreen_matrices(c) {
+        return
+    }
+    if c.loc_model_view_matrix >= 0i32 {
+        let ident: math.M4 = math.m4_identity()
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_model_view_matrix, ident.m)
+    }
+    if c.loc_projection_matrix >= 0i32 || c.loc_mvp >= 0i32 {
+        let ortho: math.M4 = math.m4_ortho(0.0f32, 1.0f32, 0.0f32, 1.0f32, -1.0f32, 1.0f32)
+        if c.loc_projection_matrix >= 0i32 {
+            gl_api.GlDispatch.uniform_mat4fv(c.loc_projection_matrix, ortho.m)
+        }
+        if c.loc_mvp >= 0i32 {
+            gl_api.GlDispatch.uniform_mat4fv(c.loc_mvp, ortho.m)
+        }
+    }
+}
+
+/// Uploads a single `i32` uniform or sampler unit to cached location `loc` on the
+/// currently bound program via `GlDispatch.uniform_1iv`. No-op when `loc < 0`.
+pub fn upload_cached_uniform_1i(loc: i32, val: i32) needs { gl_api.GlDispatch } {
+    if loc < 0i32 {
+        return
+    }
+    let buf: [i32; 1] = [val]
+    gl_api.GlDispatch.uniform_1iv(loc, buf)
+}
+
+priv fn pgr_upload_vec3(loc: i32, v: math.V3) needs { gl_api.GlDispatch } {
+    if loc < 0i32 {
+        return
+    }
+    let buf: [f32; 3] = [v.x, v.y, v.z]
+    gl_api.GlDispatch.uniform_3fv(loc, buf)
+}
+
+/// Uploads every active cached per-frame standard uniform in `c` to the currently
+/// bound program using `uniform_1iv`, `uniform_2fv`, `uniform_3fv`, `uniform_4fv`,
+/// and `uniform_mat4fv` with zero string lookups.
+pub fn PassUniformCache.upload_frame(
+    c: PassUniformCache,
+    frame: StdUniformFrame,
+) needs { gl_api.GlDispatch } {
+    if !c.has_frame_uniforms {
+        return
+    }
+    if c.loc_gbuffer_model_view >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_gbuffer_model_view, frame.gbuffer_model_view.m)
+    }
+    if c.loc_gbuffer_model_view_inv >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_gbuffer_model_view_inv, frame.gbuffer_model_view_inverse.m)
+    }
+    if c.loc_gbuffer_projection >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_gbuffer_projection, frame.gbuffer_projection.m)
+    }
+    if c.loc_gbuffer_projection_inv >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_gbuffer_projection_inv, frame.gbuffer_projection_inverse.m)
+    }
+    if c.loc_gbuffer_prev_model_view >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_gbuffer_prev_model_view, frame.gbuffer_previous_model_view.m)
+    }
+    if c.loc_gbuffer_prev_projection >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_gbuffer_prev_projection, frame.gbuffer_previous_projection.m)
+    }
+    if c.loc_shadow_model_view >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_shadow_model_view, frame.shadow_model_view.m)
+    }
+    if c.loc_shadow_projection >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_shadow_projection, frame.shadow_projection.m)
+    }
+    if c.loc_shadow_model_view_inv >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_shadow_model_view_inv, frame.shadow_model_view_inverse.m)
+    }
+    if c.loc_shadow_projection_inv >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_shadow_projection_inv, frame.shadow_projection_inverse.m)
+    }
+    pgr_upload_vec3(c.loc_sun_position, frame.sun_position)
+    pgr_upload_vec3(c.loc_moon_position, frame.moon_position)
+    pgr_upload_vec3(c.loc_shadow_light_position, frame.shadow_light_position)
+    pgr_upload_vec3(c.loc_up_position, frame.up_position)
+    pgr_upload_vec3(c.loc_camera_position, frame.camera_position)
+    pgr_upload_vec3(c.loc_prev_camera_position, frame.previous_camera_position)
+    pgr_upload_vec3(c.loc_fog_color, frame.fog_color)
+    pgr_upload_vec3(c.loc_sky_color, frame.sky_color)
+    if c.loc_entity_color >= 0i32 {
+        let ec: [f32; 4] = [frame.entity_color.x, frame.entity_color.y, frame.entity_color.z, frame.entity_color.w]
+        gl_api.GlDispatch.uniform_4fv(c.loc_entity_color, ec)
+    }
+    if c.loc_view_size >= 0i32 {
+        let vs: [f32; 2] = [frame.view_width, frame.view_height]
+        gl_api.GlDispatch.uniform_2fv(c.loc_view_size, vs)
+    }
+    upload_cached_uniform_1i(c.loc_frame_counter, frame.frame_counter)
+    upload_cached_uniform_1i(c.loc_world_time, frame.world_time)
+    upload_cached_uniform_1i(c.loc_world_day, frame.world_day)
+    upload_cached_uniform_1i(c.loc_is_eye_in_water, frame.is_eye_in_water)
+}
+
+/// Queries the uniform block index of `name` on `prog` via `GlDispatch.query_ubo_index`
+/// and binds it to `binding` when active (`>= 0`). Returns the cached index or `-1`.
+pub fn cache_ubo_block(prog: u32, name: [u8], binding: u32) -> i32 needs { gl_api.GlDispatch } {
+    if prog == 0u32 {
+        return -1i32
+    }
+    let idx: i32 = gl_api.GlDispatch.query_ubo_index(prog, name)
+    if idx >= 0i32 {
+        gl_api.GlDispatch.bind_ubo_block(prog, name, binding)
+    }
+    idx
+}
+
+/// Allocates the hardware-PCF (`compare_pcf = 1`) and raw-depth (`compare_pcf = 0`)
+/// shadow sampler pair, returning `(pcf, raw)`. Cleans up and returns `(0, 0)` on failure.
+pub fn create_shadow_sampler_pair() -> (u32, u32) needs { gl_api.GlDispatch } {
+    let pcf: u32 = gl_api.GlDispatch.create_shadow_sampler(1i32)
+    if pcf == 0u32 {
+        return (0u32, 0u32)
+    }
+    let raw: u32 = gl_api.GlDispatch.create_shadow_sampler(0i32)
+    if raw == 0u32 {
+        gl_api.GlDispatch.delete_sampler(pcf)
+        return (0u32, 0u32)
+    }
+    (pcf, raw)
+}
+
+/// Deletes non-zero hardware-PCF and raw-depth shadow sampler handles and resets both to `0`.
+pub fn destroy_shadow_sampler_pair(mut pcf: u32, mut raw: u32) needs { gl_api.GlDispatch } {
+    if pcf != 0u32 {
+        gl_api.GlDispatch.delete_sampler(pcf)
+        pcf = 0u32
+    }
+    if raw != 0u32 {
+        gl_api.GlDispatch.delete_sampler(raw)
+        raw = 0u32
+    }
+}
+
+/// Resolves the up-to-8-slot MRT attachment layout for `bplan` against `pool`
+/// without compacting `GL_NONE` (`0`) gaps in slots `0..7`.
+pub fn build_mrt_layout(
+    pool: TargetPool,
+    bplan: PassBindingPlan,
+    attach_scene_depth: bool,
+    default_w: u32,
+    default_h: u32,
+) -> MrtAttachmentLayout {
+    let colors: [u32; 8] = [0u32; 8]
+    let vw: u32 = default_w
+    let vh: u32 = default_h
+    let found_size: bool = false
+    let truncated: bool = bplan.write_slot_count.to_u32() > PASS_GRAPH_MAX_DRAW_BUFFERS
+    let slot_count: u8 = if truncated { 8u8 } else { bplan.write_slot_count }
+    let color_end: u8 = 0u8
+    let s: u8 = 0u8
+    while s < slot_count {
+        let b: TargetBinding = bplan.write_targets[s.to_u64()]
+        if b.active {
+            let th: u32 = if bplan.writes_shadow_color {
+                TargetPool.shadowcolor_tex(pool, b.colortex_idx)
+            } else {
+                TargetPool.colortex_tex(pool, b.colortex_idx, b.is_alt)
+            }
+            colors[s.to_u64()] = th
+            if th != 0u32 {
+                color_end = s + 1u8
+            }
+            if !found_size && !bplan.writes_shadow_color && b.colortex_idx < 16u8 {
+                let ci: u64 = b.colortex_idx.to_u64()
+                if pool.widths[ci] > 0u32 && pool.heights[ci] > 0u32 {
+                    vw = pool.widths[ci]
+                    vh = pool.heights[ci]
+                    found_size = true
+                }
+            }
+        }
+        s += 1u8
+    }
+    let depth_tex: u32 = if attach_scene_depth && !bplan.writes_shadow_color {
+        TargetPool.depthtex_tex(pool, 0u8)
+    } else {
+        0u32
+    }
+    MrtAttachmentLayout {
+        colors: colors,
+        color_count: color_end,
+        depth_tex: depth_tex,
+        is_depth_stencil: false,
+        viewport_w: vw,
+        viewport_h: vh,
+        has_attachment: color_end > 0u8 || depth_tex != 0u32,
+        truncated: truncated,
+    }
+}
+
+/// Creates an OpenGL MRT framebuffer from `layout` via `GlDispatch.create_mrt_fbo`.
+/// Returns `0` when `layout.has_attachment` is `false` or framebuffer creation fails.
+pub fn create_mrt_fbo_from_layout(layout: MrtAttachmentLayout) -> u32 needs { gl_api.GlDispatch } {
+    if !layout.has_attachment {
+        return 0u32
+    }
+    let count: u64 = if layout.color_count > 8u8 { 8u64 } else { layout.color_count.to_u64() }
+    let ds: i32 = if layout.is_depth_stencil { 1i32 } else { 0i32 }
+    gl_api.GlDispatch.create_mrt_fbo(layout.colors[0u64..count], layout.depth_tex, ds)
 }
 
 /// Registered custom texture handle referenced by `texture.<stage>.<sampler>`.
@@ -2738,7 +3168,7 @@ pub struct CompiledPass {
     pub write_textures: [u32; 8],
     /// Number of write slots declared in `draw_buffers[0..8]`.
     pub write_slot_count: u8,
-    /// `true` when an active write slot at index `>= 3` (or `GL_NONE` gap in `0..2`) awaits `GlDispatch.create_mrt_fbo`.
+    /// `true` when the pass declared more than `PASS_GRAPH_MAX_DRAW_BUFFERS` (`8`) write slots.
     pub truncated_mrt: bool,
     /// `true` when `blend.*` explicitly configures blend state for this pass.
     pub has_blend: bool,
@@ -2774,6 +3204,8 @@ pub struct CompiledPass {
     pub upgraded_fsh: str,
     /// Extracted and link-time-bound sampler and UBO entries for this pass.
     pub sampler_bindings: Vec<SamplerBinding>,
+    /// Cached link-time uniform locations and UBO block indices for standard pass uniforms.
+    pub uniform_locs: PassUniformCache,
 }
 
 /// Host-supplied per-frame texture handles and output framebuffer passed to `execute_frame`.
@@ -2865,6 +3297,10 @@ pub struct PassGraphRuntime {
     pub std_ubo: u32,
     /// Depth-only FBO wrapping `pool.shadowtex[1]` for pre-translucent shadow depth snapshots (`0` if unused).
     pub shadowtex1_fbo: u32,
+    /// Hardware-PCF shadow sampler object (`GL_COMPARE_REF_TO_TEXTURE`, `0` before compile or after destroy).
+    pub shadow_sampler_pcf: u32,
+    /// Raw-depth shadow sampler object (`GL_NONE`, `0` before compile or after destroy).
+    pub shadow_sampler_raw: u32,
     /// Active `noisetex` OpenGL texture handle (`0` when unallocated).
     pub noise_tex: u32,
     /// `true` when `destroy` owns and deletes `noise_tex`.
@@ -2887,7 +3323,7 @@ pub struct PassGraphRuntime {
     pub compiled: bool,
     /// `true` when GPU render targets and pass FBOs are currently allocated for `(view_w, view_h)`.
     pub targets_ready: bool,
-    /// Count of compiled passes whose active write slots exceed the 3-color `GlDispatch.create_fbo` helper.
+    /// Count of compiled passes whose write slots exceed `PASS_GRAPH_MAX_DRAW_BUFFERS` (`8`).
     pub mrt_truncated_passes: u32,
     /// Number of times `resize` rebuilt GPU render targets.
     pub resize_count: u64,
@@ -2912,6 +3348,8 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         fs_vao: 0u32,
         std_ubo: 0u32,
         shadowtex1_fbo: 0u32,
+        shadow_sampler_pcf: 0u32,
+        shadow_sampler_raw: 0u32,
         noise_tex: 0u32,
         owns_noise_tex: false,
         uses_noisetex: false,
@@ -3132,8 +3570,29 @@ priv fn pgr_is_ubo_block_in_src(src: str, name: str) -> bool {
     false
 }
 
-/// Scans `src` for `uniform [qual...] <samplerType> <name>` declarations and appends new names to `out`.
-priv fn pgr_scan_declared_samplers(src: str, mut out: Vec<str>) {
+priv fn pgr_bytes_ends_with(raw: [u8], suffix: str) -> bool {
+    let sb: [u8] = suffix
+    if raw.len() < sb.len() {
+        return false
+    }
+    let off: u64 = raw.len() - sb.len()
+    let i: u64 = 0u64
+    while i < sb.len() {
+        if raw[off + i] != sb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pgr_is_shadow_sampler_type(tok: [u8]) -> bool {
+    pgr_bytes_starts_with(tok, "sampler") && pgr_bytes_ends_with(tok, "Shadow")
+}
+
+/// Scans `src` for `uniform [qual...] <samplerType> <name>[, <name2>...]` declarations,
+/// appending each identifier and whether its type is a shadow comparison sampler.
+pub fn scan_declared_samplers(src: str, mut out: Vec<DeclaredSampler>) {
     let raw: [u8] = src
     let n: u64 = raw.len()
     let p: u64 = 0u64
@@ -3156,13 +3615,36 @@ priv fn pgr_scan_declared_samplers(src: str, mut out: Vec<str>) {
                 }
                 let te: u64 = pgr_scan_ident(raw, q)
                 if te > q && pgr_is_sampler_or_image_type(raw[q..te]) {
-                    let np: u64 = pgr_skip_ws_comments(raw, te)
-                    let ne: u64 = pgr_scan_ident(raw, np)
-                    if ne > np {
-                        let sname: str = std.text.from_utf8_lossy(raw[np..ne])
-                        out.push(move sname)
+                    let is_shadow_cmp: bool = pgr_is_shadow_sampler_type(raw[q..te])
+                    let cur: u64 = te
+                    while cur < n {
+                        let np: u64 = pgr_skip_ws_comments(raw, cur)
+                        let ne: u64 = pgr_scan_ident(raw, np)
+                        if ne > np {
+                            let sname: str = std.text.from_utf8_lossy(raw[np..ne])
+                            out.push(DeclaredSampler {
+                                name: move sname,
+                                is_shadow_compare: is_shadow_cmp,
+                            })
+                        }
+                        let after: u64 = pgr_skip_ws_comments(raw, ne)
+                        if after < n && raw[after] == '[' {
+                            let br: u64 = after + 1u64
+                            while br < n && raw[br] != ']' {
+                                br += 1u64
+                            }
+                            if br < n {
+                                after = pgr_skip_ws_comments(raw, br + 1u64)
+                            }
+                        }
+                        cur = after
+                        if cur < n && raw[cur] == PGR_CH_COMMA {
+                            cur += 1u64
+                        } else {
+                            break
+                        }
                     }
-                    p = ne
+                    p = cur
                 } else {
                     p = e
                 }
@@ -3173,6 +3655,18 @@ priv fn pgr_scan_declared_samplers(src: str, mut out: Vec<str>) {
             p += 1u64
         }
     }
+}
+
+/// Returns `true` when `declared` lists `name` as a shadow comparison sampler (`sampler2DShadow`).
+pub fn is_declared_shadow_compare(declared: [DeclaredSampler], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < declared.len() {
+        if declared[i].name == name {
+            return declared[i].is_shadow_compare
+        }
+        i += 1u64
+    }
+    false
 }
 
 priv fn pgr_parse_u8_digits(raw: [u8]) -> Option<u8> {
@@ -3477,7 +3971,8 @@ priv fn pgr_classify_sampler(
     }
 }
 
-priv fn pgr_colortex_name(idx: u8) -> str {
+/// Returns the canonical OptiFine/Iris sampler name for `colortex` index `0..=15`.
+pub fn colortex_sampler_name(idx: u8) -> str {
     if idx == 0u8 { "colortex0" }
     else if idx == 1u8 { "colortex1" }
     else if idx == 2u8 { "colortex2" }
@@ -3496,17 +3991,20 @@ priv fn pgr_colortex_name(idx: u8) -> str {
     else { "colortex15" }
 }
 
-priv fn pgr_depthtex_name(idx: u8) -> str {
+/// Returns the canonical OptiFine/Iris sampler name for `depthtex` index `0..=2`.
+pub fn depthtex_sampler_name(idx: u8) -> str {
     if idx == 0u8 { "depthtex0" }
     else if idx == 1u8 { "depthtex1" }
     else { "depthtex2" }
 }
 
-priv fn pgr_shadowtex_name(idx: u8) -> str {
+/// Returns the canonical OptiFine/Iris sampler name for `shadowtex` index `0..=1`.
+pub fn shadowtex_sampler_name(idx: u8) -> str {
     if idx == 0u8 { "shadowtex0" } else { "shadowtex1" }
 }
 
-priv fn pgr_shadowcolor_name(idx: u8) -> str {
+/// Returns the canonical OptiFine/Iris sampler name for `shadowcolor` index `0..=1`.
+pub fn shadowcolor_sampler_name(idx: u8) -> str {
     if idx == 0u8 { "shadowcolor0" } else { "shadowcolor1" }
 }
 
@@ -3534,14 +4032,18 @@ priv fn pgr_find_binding_by_name(bindings: Vec<SamplerBinding>, name: str) -> Op
     .None
 }
 
-priv fn pgr_find_sampler_unit_by_source(bindings: Vec<SamplerBinding>, src: SamplerSource) -> Option<u32> {
+priv fn pgr_find_sampler_unit_by_source(
+    bindings: Vec<SamplerBinding>,
+    src: SamplerSource,
+    is_shadow_compare: bool,
+) -> Option<u32> {
     if src == .Unknown {
         return .None
     }
     let i: u64 = 0u64
     while i < bindings.len() {
         if bindings.get_view(i) is .Some(b) {
-            if !b.is_ubo && b.source == src {
+            if !b.is_ubo && b.source == src && b.is_shadow_compare == is_shadow_compare {
                 return .Some(b.unit)
             }
         }
@@ -3550,11 +4052,14 @@ priv fn pgr_find_sampler_unit_by_source(bindings: Vec<SamplerBinding>, src: Samp
     .None
 }
 
-priv fn pgr_has_ubo_binding(bindings: Vec<SamplerBinding>, name: str) -> bool {
+priv fn pgr_has_sampler_for_source(bindings: Vec<SamplerBinding>, src: SamplerSource) -> bool {
+    if src == .Unknown {
+        return false
+    }
     let i: u64 = 0u64
     while i < bindings.len() {
         if bindings.get_view(i) is .Some(b) {
-            if b.is_ubo && b.name == name {
+            if !b.is_ubo && b.source == src {
                 return true
             }
         }
@@ -3563,10 +4068,24 @@ priv fn pgr_has_ubo_binding(bindings: Vec<SamplerBinding>, name: str) -> bool {
     false
 }
 
+priv fn pgr_find_ubo_binding_loc(bindings: Vec<SamplerBinding>, name: str) -> Option<i32> {
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        if bindings.get_view(i) is .Some(b) {
+            if b.is_ubo && b.name == name {
+                return .Some(b.cached_loc)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn pgr_register_sampler_if_missing(
     prog: u32,
     name: str,
     src: SamplerSource,
+    is_shadow_compare: bool,
     mut bindings: Vec<SamplerBinding>,
     mut used_unit_mask: u32,
     mut warnings: Vec<str>,
@@ -3574,27 +4093,31 @@ priv fn pgr_register_sampler_if_missing(
     if pgr_find_binding_by_name(bindings, name) is .Some(_) {
         return
     }
-    if pgr_find_sampler_unit_by_source(bindings, src) is .Some(shared_unit) {
-        gl_api.GlDispatch.uniform_1i(prog, name, shared_unit.to_i32())
+    if pgr_find_sampler_unit_by_source(bindings, src, is_shadow_compare) is .Some(shared_unit) {
+        let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, name)
         bindings.push(SamplerBinding {
             name: name.clone(),
             unit: shared_unit,
             source: src,
             is_ubo: false,
             from_layout: false,
+            is_shadow_compare: is_shadow_compare,
+            cached_loc: loc,
         })
         return
     }
     match pgr_alloc_free_unit(used_unit_mask) {
         .Some(unit) => {
             used_unit_mask = used_unit_mask | (1u32 << unit)
-            gl_api.GlDispatch.uniform_1i(prog, name, unit.to_i32())
+            let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, name)
             bindings.push(SamplerBinding {
                 name: name.clone(),
                 unit: unit,
                 source: src,
                 is_ubo: false,
                 from_layout: false,
+                is_shadow_compare: is_shadow_compare,
+                cached_loc: loc,
             })
         },
         .None => {
@@ -3607,6 +4130,7 @@ priv fn pgr_record_layout_bindings(
     prog: u32,
     stage_src: str,
     extracted: [(str, u32)],
+    declared: [DeclaredSampler],
     pass_stage: str,
     phase: FramePhase,
     custom_textures: Vec<CustomTextureSlot>,
@@ -3621,13 +4145,15 @@ priv fn pgr_record_layout_bindings(
         if pgr_find_binding_by_name(bindings, bname) is .None {
             let is_ubo: bool = pgr_is_ubo_block_in_src(stage_src, bname)
             if is_ubo {
-                gl_api.GlDispatch.bind_ubo_block(prog, bname, bunit)
+                let ubo_idx: i32 = cache_ubo_block(prog, bname, bunit)
                 bindings.push(SamplerBinding {
                     name: bname.clone(),
                     unit: bunit,
                     source: .Unknown,
                     is_ubo: true,
                     from_layout: true,
+                    is_shadow_compare: false,
+                    cached_loc: ubo_idx,
                 })
             } else {
                 let src: SamplerSource = pgr_classify_sampler(bname, pass_stage, phase, custom_textures)
@@ -3638,18 +4164,73 @@ priv fn pgr_record_layout_bindings(
                     bunit % PASS_GRAPH_MAX_SAMPLER_UNITS
                 }
                 used_unit_mask = used_unit_mask | (1u32 << stored_unit)
-                gl_api.GlDispatch.uniform_1i(prog, bname, stored_unit.to_i32())
+                let is_shadow_cmp: bool = is_declared_shadow_compare(declared, bname)
+                let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, bname)
                 bindings.push(SamplerBinding {
                     name: bname.clone(),
                     unit: stored_unit,
                     source: src,
                     is_ubo: false,
                     from_layout: true,
+                    is_shadow_compare: is_shadow_cmp,
+                    cached_loc: loc,
                 })
             }
         }
         i += 1u64
     }
+}
+
+priv fn pgr_apply_cached_link_uniforms(
+    prog: u32,
+    bindings: Vec<SamplerBinding>,
+    ucache: PassUniformCache,
+    is_fs: bool,
+) needs { gl_api.GlDispatch } {
+    if prog == 0u32 {
+        return
+    }
+    let need_bind: bool = is_fs && PassUniformCache.has_fullscreen_matrices(ucache)
+    if !need_bind {
+        let i: u64 = 0u64
+        while i < bindings.len() {
+            if !bindings[i].is_ubo && bindings[i].cached_loc >= 0i32 {
+                need_bind = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    if !need_bind {
+        return
+    }
+    gl_api.GlDispatch.save_state()
+    gl_api.GlDispatch.use_program(prog)
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        if !bindings[i].is_ubo && bindings[i].cached_loc >= 0i32 {
+            upload_cached_uniform_1i(bindings[i].cached_loc, bindings[i].unit.to_i32())
+        }
+        i += 1u64
+    }
+    if is_fs {
+        PassUniformCache.upload_fullscreen_matrices(ucache)
+    }
+    gl_api.GlDispatch.restore_state()
+}
+
+priv fn pgr_unbind_sampler_mask(mut mask: u32) needs { gl_api.GlDispatch } {
+    if mask == 0u32 {
+        return
+    }
+    let u: u32 = 0u32
+    while u < PASS_GRAPH_MAX_SAMPLER_UNITS {
+        if (mask & (1u32 << u)) != 0u32 {
+            gl_api.GlDispatch.bind_sampler_unit(u, 0u32)
+        }
+        u += 1u32
+    }
+    mask = 0u32
 }
 
 priv fn pgr_clamp_noise_res(raw_res: i32) -> u32 {
@@ -3690,7 +4271,8 @@ priv fn pgr_destroy_pass_fbos(mut rt: PassGraphRuntime) needs { gl_api.GlDispatc
 
 priv fn pgr_rebuild_pass_fbos(mut rt: PassGraphRuntime) -> bool needs { gl_api.GlDispatch } {
     if rt.pool.shadowtex[1] != 0u32 {
-        let sfbo1: u32 = gl_api.GlDispatch.create_fbo(0u32, 0u32, 0u32, rt.pool.shadowtex[1])
+        let no_colors: [u32; 0] = []
+        let sfbo1: u32 = gl_api.GlDispatch.create_mrt_fbo(no_colors, rt.pool.shadowtex[1], 0i32)
         if sfbo1 == 0u32 {
             rt.last_error = "failed to create shadowtex1 snapshot FBO"
             return false
@@ -3716,84 +4298,49 @@ priv fn pgr_rebuild_pass_fbos(mut rt: PassGraphRuntime) -> bool needs { gl_api.G
             continue
         }
 
-        let wtex: [u32; 8] = [0u32; 8]
-        let vw: u32 = if phase == .Shadow || phase == .ShadowComp {
+        let def_w: u32 = if phase == .Shadow || phase == .ShadowComp {
             rt.pool.shadow_res
         } else {
             rt.pool.view_w
         }
-        let vh: u32 = if phase == .Shadow || phase == .ShadowComp {
+        let def_h: u32 = if phase == .Shadow || phase == .ShadowComp {
             rt.pool.shadow_res
         } else {
             rt.pool.view_h
         }
-        let found_size: bool = false
-        let truncated: bool = false
-        let saw_gap_before_active: bool = false
-        let slot_count: u8 = bplan.write_slot_count
-        if slot_count > 8u8 {
-            slot_count = 8u8
-        }
-        let s: u8 = 0u8
-        while s < slot_count {
-            let b: TargetBinding = bplan.write_targets[s.to_u64()]
-            if b.active {
-                let th: u32 = if bplan.writes_shadow_color {
-                    TargetPool.shadowcolor_tex(rt.pool, b.colortex_idx)
-                } else {
-                    TargetPool.colortex_tex(rt.pool, b.colortex_idx, b.is_alt)
-                }
-                wtex[s.to_u64()] = th
-                if s >= 3u8 {
-                    truncated = true
-                } else if saw_gap_before_active {
-                    truncated = true
-                }
-                if !found_size && !bplan.writes_shadow_color && b.colortex_idx < 16u8 {
-                    let ci: u64 = b.colortex_idx.to_u64()
-                    if rt.pool.widths[ci] > 0u32 && rt.pool.heights[ci] > 0u32 {
-                        vw = rt.pool.widths[ci]
-                        vh = rt.pool.heights[ci]
-                        found_size = true
-                    }
-                }
-            } else if s < 3u8 {
-                saw_gap_before_active = true
-            }
-            s += 1u8
-        }
+        let layout: MrtAttachmentLayout = build_mrt_layout(
+            rt.pool,
+            bplan,
+            phase == .Gbuffers,
+            def_w,
+            def_h,
+        )
+        let slot_count: u8 = if bplan.write_slot_count > 8u8 { 8u8 } else { bplan.write_slot_count }
 
-        rt.passes[i].write_textures = wtex
+        rt.passes[i].write_textures = layout.colors
         rt.passes[i].write_slot_count = slot_count
-        rt.passes[i].viewport_w = vw
-        rt.passes[i].viewport_h = vh
-        rt.passes[i].truncated_mrt = truncated
-        if truncated {
+        rt.passes[i].viewport_w = layout.viewport_w
+        rt.passes[i].viewport_h = layout.viewport_h
+        rt.passes[i].truncated_mrt = layout.truncated
+        if layout.truncated {
             truncated_count += 1u32
-            rt.warnings.push("pass writes MRT slot >= 3 or GL_NONE gap; requires GlDispatch.create_mrt_fbo")
+            rt.warnings.push("pass writes more than 8 MRT slots; clamped to GL_MAX_DRAW_BUFFERS = 8")
         }
 
         if phase == .Shadow {
             rt.passes[i].fbo = rt.pool.shadow_fbo
             rt.passes[i].owns_fbo = false
+        } else if layout.has_attachment {
+            let pfbo: u32 = create_mrt_fbo_from_layout(layout)
+            if pfbo == 0u32 {
+                rt.last_error = "failed to create pass draw framebuffer"
+                return false
+            }
+            rt.passes[i].fbo = pfbo
+            rt.passes[i].owns_fbo = true
         } else {
-            let depth_att: u32 = if phase == .Gbuffers {
-                TargetPool.depthtex_tex(rt.pool, 0u8)
-            } else {
-                0u32
-            }
-            if wtex[0] != 0u32 || wtex[1] != 0u32 || wtex[2] != 0u32 || depth_att != 0u32 {
-                let pfbo: u32 = gl_api.GlDispatch.create_fbo(wtex[0], wtex[1], wtex[2], depth_att)
-                if pfbo == 0u32 {
-                    rt.last_error = "failed to create pass draw framebuffer"
-                    return false
-                }
-                rt.passes[i].fbo = pfbo
-                rt.passes[i].owns_fbo = true
-            } else {
-                rt.passes[i].fbo = 0u32
-                rt.passes[i].owns_fbo = false
-            }
+            rt.passes[i].fbo = 0u32
+            rt.passes[i].owns_fbo = false
         }
         i += 1u64
     }
@@ -3853,6 +4400,7 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
         gl_api.GlDispatch.delete_buffer(rt.std_ubo)
         rt.std_ubo = 0u32
     }
+    destroy_shadow_sampler_pair(mut rt.shadow_sampler_pcf, mut rt.shadow_sampler_raw)
     if rt.owns_noise_tex && rt.noise_tex != 0u32 {
         gl_api.GlDispatch.delete_tex2d(rt.noise_tex)
     }
@@ -3960,11 +4508,18 @@ pub fn PassGraphRuntime.compile_graph(
     }
     rt.std_ubo = ubo
 
+    let (spcf, sraw): (u32, u32) = create_shadow_sampler_pair()
+    if spcf == 0u32 || sraw == 0u32 {
+        rt.last_error = "failed to create shadow sampler objects"
+        PassGraphRuntime.destroy(mut rt)
+        return false
+    }
+    rt.shadow_sampler_pcf = spcf
+    rt.shadow_sampler_raw = sraw
+
     // Compile each pass after upgrading GLSL sources to Core profile.
-    let fs_ident: math.M4 = math.m4_identity()
-    let fs_ortho: math.M4 = math.m4_ortho(0.0f32, 1.0f32, 0.0f32, 1.0f32, -1.0f32, 1.0f32)
     let np: u64 = graph.passes.len()
-    let declared_buf: Vec<str> = Vec.new<str>()
+    let declared_buf: Vec<DeclaredSampler> = Vec.new<DeclaredSampler>()
     let err_buf: [u8; 2048] = [0u8; 2048]
     let pi: u64 = 0u64
     while pi < np {
@@ -4018,12 +4573,17 @@ pub fn PassGraphRuntime.compile_graph(
                 return false
             }
 
+            declared_buf.clear()
+            scan_declared_samplers(v_res.source, mut declared_buf)
+            scan_declared_samplers(f_res.source, mut declared_buf)
+
             let sbindings: Vec<SamplerBinding> = Vec.new<SamplerBinding>()
             let used_units: u32 = 0u32
             pgr_record_layout_bindings(
                 prog,
                 v_res.source,
                 v_res.bindings.view_of(),
+                declared_buf.view_of(),
                 pass.stage,
                 phase,
                 rt.custom_textures,
@@ -4035,6 +4595,7 @@ pub fn PassGraphRuntime.compile_graph(
                 prog,
                 f_res.source,
                 f_res.bindings.view_of(),
+                declared_buf.view_of(),
                 pass.stage,
                 phase,
                 rt.custom_textures,
@@ -4043,12 +4604,10 @@ pub fn PassGraphRuntime.compile_graph(
                 mut rt.warnings,
             )
 
-            declared_buf.clear()
-            pgr_scan_declared_samplers(v_res.source, mut declared_buf)
-            pgr_scan_declared_samplers(f_res.source, mut declared_buf)
             let di: u64 = 0u64
             while di < declared_buf.len() {
-                let dname: str = declared_buf[di].clone()
+                let dname: str = declared_buf[di].name.clone()
+                let is_scmp: bool = declared_buf[di].is_shadow_compare
                 let src: SamplerSource = pgr_classify_sampler(dname, pass.stage, phase, rt.custom_textures)
                 if src == .Noisetex {
                     rt.uses_noisetex = true
@@ -4057,6 +4616,7 @@ pub fn PassGraphRuntime.compile_graph(
                     prog,
                     dname,
                     src,
+                    is_scmp,
                     mut sbindings,
                     mut used_units,
                     mut rt.warnings,
@@ -4068,13 +4628,14 @@ pub fn PassGraphRuntime.compile_graph(
             let ci: u8 = 0u8
             while ci < 16u8 {
                 if (pass.read_colortex_mask & (1u16 << ci.to_u16())) != 0u16 {
-                    let cname: str = pgr_colortex_name(ci)
+                    let cname: str = colortex_sampler_name(ci)
                     let csrc: SamplerSource = .Colortex { index: ci }
-                    if pgr_find_sampler_unit_by_source(sbindings, csrc) is .None {
+                    if !pgr_has_sampler_for_source(sbindings, csrc) {
                         pgr_register_sampler_if_missing(
                             prog,
                             cname,
                             csrc,
+                            false,
                             mut sbindings,
                             mut used_units,
                             mut rt.warnings,
@@ -4086,13 +4647,14 @@ pub fn PassGraphRuntime.compile_graph(
             let dpi: u8 = 0u8
             while dpi < 3u8 {
                 if (pass.depth_mask & (1u8 << dpi)) != 0u8 {
-                    let dname: str = pgr_depthtex_name(dpi)
+                    let dname: str = depthtex_sampler_name(dpi)
                     let dsrc: SamplerSource = .Depthtex { index: dpi }
-                    if pgr_find_sampler_unit_by_source(sbindings, dsrc) is .None {
+                    if !pgr_has_sampler_for_source(sbindings, dsrc) {
                         pgr_register_sampler_if_missing(
                             prog,
                             dname,
                             dsrc,
+                            false,
                             mut sbindings,
                             mut used_units,
                             mut rt.warnings,
@@ -4104,13 +4666,14 @@ pub fn PassGraphRuntime.compile_graph(
             let sdi: u8 = 0u8
             while sdi < 2u8 {
                 if (pass.shadow_mask & (1u8 << sdi)) != 0u8 {
-                    let sname: str = pgr_shadowtex_name(sdi)
+                    let sname: str = shadowtex_sampler_name(sdi)
                     let ssrc: SamplerSource = .Shadowtex { index: sdi }
-                    if pgr_find_sampler_unit_by_source(sbindings, ssrc) is .None {
+                    if !pgr_has_sampler_for_source(sbindings, ssrc) {
                         pgr_register_sampler_if_missing(
                             prog,
                             sname,
                             ssrc,
+                            graph.consts.shadow_hardware_filtering,
                             mut sbindings,
                             mut used_units,
                             mut rt.warnings,
@@ -4119,13 +4682,14 @@ pub fn PassGraphRuntime.compile_graph(
                 }
                 let sc_bit: u8 = 1u8 << (2u8 + sdi)
                 if (pass.shadow_mask & sc_bit) != 0u8 {
-                    let scname: str = pgr_shadowcolor_name(sdi)
+                    let scname: str = shadowcolor_sampler_name(sdi)
                     let scsrc: SamplerSource = .Shadowcolor { index: sdi }
-                    if pgr_find_sampler_unit_by_source(sbindings, scsrc) is .None {
+                    if !pgr_has_sampler_for_source(sbindings, scsrc) {
                         pgr_register_sampler_if_missing(
                             prog,
                             scname,
                             scsrc,
+                            false,
                             mut sbindings,
                             mut used_units,
                             mut rt.warnings,
@@ -4146,25 +4710,20 @@ pub fn PassGraphRuntime.compile_graph(
                 bi += 1u64
             }
 
-            // Bind standard UBO blocks once at link time unless already bound via `layout(binding)`.
-            if !pgr_has_ubo_binding(sbindings, "StdUniforms") {
-                gl_api.GlDispatch.bind_ubo_block(prog, "StdUniforms", STD_UNIFORM_UBO_SLOT)
+            // Cache UBO block indices and standard uniform locations once at link time.
+            let ucache: PassUniformCache = PassUniformCache.query_for_program(prog, is_fs)
+            if pgr_find_ubo_binding_loc(sbindings, "StdUniforms") is .Some(std_idx) {
+                ucache.ubo_std_uniforms = std_idx
+            } else {
+                ucache.ubo_std_uniforms = cache_ubo_block(prog, "StdUniforms", STD_UNIFORM_UBO_SLOT)
             }
-            if !pgr_has_ubo_binding(sbindings, "IrisUniforms") {
-                gl_api.GlDispatch.bind_ubo_block(prog, "IrisUniforms", IRIS_UBO_SLOT)
+            if pgr_find_ubo_binding_loc(sbindings, "IrisUniforms") is .Some(iris_idx) {
+                ucache.ubo_iris_uniforms = iris_idx
+            } else {
+                ucache.ubo_iris_uniforms = cache_ubo_block(prog, "IrisUniforms", IRIS_UBO_SLOT)
             }
-            // Bind constant fullscreen core-compat matrices once at link time.
-            if is_fs {
-                if v_res.source.contains("marrow_ModelViewMatrix") {
-                    gl_api.GlDispatch.uniform_mat4(prog, "marrow_ModelViewMatrix", false, fs_ident.m)
-                }
-                if v_res.source.contains("marrow_ProjectionMatrix") {
-                    gl_api.GlDispatch.uniform_mat4(prog, "marrow_ProjectionMatrix", false, fs_ortho.m)
-                }
-                if v_res.source.contains("marrow_mvp") {
-                    gl_api.GlDispatch.uniform_mat4(prog, "marrow_mvp", false, fs_ortho.m)
-                }
-            }
+            // Upload cached sampler units and constant fullscreen matrices once via uniform_1iv / uniform_mat4fv.
+            pgr_apply_cached_link_uniforms(prog, sbindings, ucache, is_fs)
 
             let has_blend: bool = false
             let blend_enabled: bool = false
@@ -4219,6 +4778,7 @@ pub fn PassGraphRuntime.compile_graph(
                 upgraded_vsh: move v_res.source,
                 upgraded_fsh: move f_res.source,
                 sampler_bindings: move sbindings,
+                uniform_locs: move ucache,
             })
         }
         pi += 1u64
@@ -4574,6 +5134,7 @@ priv fn pgr_upload_frame_ubos(
 priv fn pgr_dispatch_single_pass(
     rt: PassGraphRuntime,
     pass_idx: u64,
+    frame: StdUniformFrame,
     inputs: FrameInputs,
     base_alpha_ref: f32,
     mut cur_alpha_ref: f32,
@@ -4581,6 +5142,7 @@ priv fn pgr_dispatch_single_pass(
     mut cleared_shadow_color_mask: u8,
     mut cleared_scene_depth: bool,
     mut cleared_shadow_depth: bool,
+    mut active_sampler_mask: u32,
     mut stats: FrameExecStats,
     mut last_rank: u8,
     mut has_last_rank: bool,
@@ -4661,7 +5223,7 @@ priv fn pgr_dispatch_single_pass(
                 let blocked_clear: bool = false
                 let first_spec: BufferClearSpec = BufferClearSpec.default_colortex()
                 let newly_cleared: u16 = 0u16
-                let limit: u8 = if bplan.write_slot_count > 3u8 { 3u8 } else { bplan.write_slot_count }
+                let limit: u8 = if bplan.write_slot_count > 8u8 { 8u8 } else { bplan.write_slot_count }
                 let s: u8 = 0u8
                 while s < limit {
                     let b: TargetBinding = bplan.write_targets[s.to_u64()]
@@ -4703,6 +5265,10 @@ priv fn pgr_dispatch_single_pass(
     }
 
     gl_api.GlDispatch.use_program(prog)
+    PassUniformCache.upload_frame(rt.passes[pass_idx].uniform_locs, frame)
+
+    // Clear sampler objects bound by the previous pass before binding this pass's samplers.
+    pgr_unbind_sampler_mask(mut active_sampler_mask)
 
     // Bind every sampler resolved against `flip_state_before` using cached integer units.
     let flip_before: u16 = bplan.flip_state_before
@@ -4712,10 +5278,21 @@ priv fn pgr_dispatch_single_pass(
         if !is_ubo {
             let unit: u32 = rt.passes[pass_idx].sampler_bindings[bi].unit
             let src: SamplerSource = rt.passes[pass_idx].sampler_bindings[bi].source
+            let is_scmp: bool = rt.passes[pass_idx].sampler_bindings[bi].is_shadow_compare
             let tex: u32 = PassGraphRuntime.resolve_sampler_tex(rt, src, flip_before, inputs)
             if tex != 0u32 && unit < PASS_GRAPH_MAX_SAMPLER_UNITS {
                 gl_api.GlDispatch.bind_tex2d(unit, tex)
                 stats.textures_bound += 1u32
+                if src is .Shadowtex { .. } {
+                    let ubit: u32 = 1u32 << unit
+                    if (active_sampler_mask & ubit) == 0u32 {
+                        let s_obj: u32 = if is_scmp { rt.shadow_sampler_pcf } else { rt.shadow_sampler_raw }
+                        if s_obj != 0u32 {
+                            gl_api.GlDispatch.bind_sampler_unit(unit, s_obj)
+                            active_sampler_mask = active_sampler_mask | ubit
+                        }
+                    }
+                }
             }
         }
         bi += 1u64
@@ -4770,6 +5347,7 @@ pub fn PassGraphRuntime.execute_phase(
     let cleared_sc: u8 = 0u8
     let cleared_sd: bool = false
     let cleared_shd: bool = false
+    let active_samplers: u32 = 0u32
     let last_rank: u8 = 0u8
     let has_last: bool = false
     let oi: u64 = 0u64
@@ -4779,6 +5357,7 @@ pub fn PassGraphRuntime.execute_phase(
             pgr_dispatch_single_pass(
                 rt,
                 idx,
+                frame,
                 inputs,
                 frame.alpha_test_ref,
                 mut cur_alpha,
@@ -4786,6 +5365,7 @@ pub fn PassGraphRuntime.execute_phase(
                 mut cleared_sc,
                 mut cleared_sd,
                 mut cleared_shd,
+                mut active_samplers,
                 mut stats,
                 mut last_rank,
                 mut has_last,
@@ -4793,6 +5373,7 @@ pub fn PassGraphRuntime.execute_phase(
         }
         oi += 1u64
     }
+    pgr_unbind_sampler_mask(mut active_samplers)
     gl_api.GlDispatch.restore_state()
     stats
 }
@@ -4822,6 +5403,7 @@ pub fn PassGraphRuntime.execute_frame(
     let cleared_sc: u8 = 0u8
     let cleared_sd: bool = false
     let cleared_shd: bool = false
+    let active_samplers: u32 = 0u32
     let last_rank: u8 = 0u8
     let has_last: bool = false
 
@@ -4872,6 +5454,7 @@ pub fn PassGraphRuntime.execute_frame(
         pgr_dispatch_single_pass(
             rt,
             idx,
+            frame,
             inputs,
             frame.alpha_test_ref,
             mut cur_alpha,
@@ -4879,6 +5462,7 @@ pub fn PassGraphRuntime.execute_frame(
             mut cleared_sc,
             mut cleared_sd,
             mut cleared_shd,
+            mut active_samplers,
             mut stats,
             mut last_rank,
             mut has_last,
@@ -4895,6 +5479,7 @@ pub fn PassGraphRuntime.execute_frame(
         }
     }
 
+    pgr_unbind_sampler_mask(mut active_samplers)
     gl_api.GlDispatch.restore_state()
     rt.frames_executed += 1u64
     stats

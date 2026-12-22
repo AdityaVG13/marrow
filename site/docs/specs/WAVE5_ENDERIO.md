@@ -1,6 +1,7 @@
 # Wave 5 Mod Architecture & License Audit - Ender IO (`mods/enderio`)
 
-> **Status:** Wave 5 Architecture, License Audit, Bug-Kill & Swarm Builder Spec
+> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code).
+> **Original scope:** Wave 5 Architecture, License Audit, Bug-Kill & Swarm Builder Spec
 > **Upstream Audited:** `Team-EnderIO/EnderIO` (branch `1.21.1`, pinned commit `f13c8fb2a3e1b0fe7208c3cb4ec535b566376429`, `2026-12-21`, series `8.2`) + legacy lineage `CrazyPants/EnderIO` (`397c648f55d0b2e936bf3caff92acace6743dc05`) & `SleepyTrousers/EnderIO-1.5-1.12`
 > **Target Package:** `mods/enderio` (`Tier 4`, `package.blood` `caps: []`, `marrow.blood` `mc: ["1.7.10", "1.21.1", "26.1.2"]`)
 > **Rewrite Policy:** 100% clean-room Blood code (`0` lines of Java/Kotlin copied); verified CC0 1.0 / Unlicense visual & recipe data assets imported via pure-Blood CLI tooling with strict exclusions below.

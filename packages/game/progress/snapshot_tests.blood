@@ -273,3 +273,88 @@ test "hash-keyed TLV snapshot survives AdvTree reordering, removal, and plain de
     let unkeyed: Vec<u8> = encode_progress_tlv(p1, st)
     assert (try decode_progress_tlv_keyed(unkeyed.view_of(), t1)) is .Err(.BadHeader)
 }
+
+test "hash_keyed_tlv_rejections_unknown_tags_and_trigger_dedup" {
+    let t: AdvTree = AdvTree.new()
+    let _: u32 = t.add(AdvNode.task_for_key(1u32, "mod:one", 2u8))
+    let h1: u64 = adv_id_hash("mod:one")
+
+    // Missing node_count -> BadHeader.
+    let w_miss: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    assert (try decode_progress_tlv_keyed(w_miss.finish().view_of(), t)) is .Err(.BadHeader)
+
+    // Duplicate node_count -> DuplicateKey.
+    let w_dc: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    w_dc.put_u32(TLV_TAG_NODE_COUNT, 1u32)
+    w_dc.put_u32(TLV_TAG_NODE_COUNT, 1u32)
+    assert (try decode_progress_tlv_keyed(w_dc.finish().view_of(), t)) is .Err(.DuplicateKey)
+
+    // Duplicate id_hash resolving to same node -> DuplicateKey.
+    let w_dh: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    w_dh.put_u32(TLV_TAG_NODE_COUNT, 1u32)
+    w_dh.begin_nested(TLV_TAG_NODE); w_dh.put_u64(NODE_TAG_ID_HASH, h1); w_dh.end_nested()
+    w_dh.begin_nested(TLV_TAG_NODE); w_dh.put_u64(NODE_TAG_ID_HASH, h1); w_dh.end_nested()
+    assert (try decode_progress_tlv_keyed(w_dh.finish().view_of(), t)) is .Err(.DuplicateKey)
+
+    // Duplicate NODE_TAG_CRITERIA inside a node -> DuplicateKey.
+    let w_crit: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    w_crit.put_u32(TLV_TAG_NODE_COUNT, 1u32)
+    w_crit.begin_nested(TLV_TAG_NODE)
+    w_crit.put_u64(NODE_TAG_ID_HASH, h1)
+    w_crit.put_u64(NODE_TAG_CRITERIA, 1u64)
+    w_crit.put_u64(NODE_TAG_CRITERIA, 2u64)
+    w_crit.end_nested()
+    assert (try decode_progress_tlv_keyed(w_crit.finish().view_of(), t)) is .Err(.DuplicateKey)
+
+    // Wrong wire types on node_count and toast_hash -> BadHeader.
+    let w_wt1: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    w_wt1.put_u64(TLV_TAG_NODE_COUNT, 1u64)
+    assert (try decode_progress_tlv_keyed(w_wt1.finish().view_of(), t)) is .Err(.BadHeader)
+    let w_wt2: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    w_wt2.put_u32(TLV_TAG_NODE_COUNT, 1u32)
+    w_wt2.put_u32(TLV_TAG_TOAST_HASH, 7u32)
+    assert (try decode_progress_tlv_keyed(w_wt2.finish().view_of(), t)) is .Err(.BadHeader)
+
+    // Corrupt frames: bad magic, truncated, bad CRC, trailing byte.
+    let valid: Vec<u8> = encode_progress_tlv_keyed(t, PlayerProgress.new(1u64), StatTable.new())
+    assert (try decode_progress_tlv_keyed([0x00u8, 0x01u8, 0x02u8, 0x03u8], t)) is .Err(.BadMagic)
+    assert (try decode_progress_tlv_keyed(valid.view_of()[0u64..save.TLV_MIN_BYTES - 1u64], t)) is .Err(.Truncated)
+    assert (try decode_progress_tlv_keyed(valid.view_of()[0u64..valid.len() - 1u64], t)) is .Err
+    let bad_crc: Vec<u8> = clone_bytes(valid.view_of())
+    bad_crc[bad_crc.len() - 1u64] = bad_crc[bad_crc.len() - 1u64] ^ 0xFFu8
+    assert (try decode_progress_tlv_keyed(bad_crc.view_of(), t)) is .Err(.BadChecksum)
+    let trail: Vec<u8> = clone_bytes(valid.view_of())
+    trail.push(0xAAu8)
+    assert (try decode_progress_tlv_keyed(trail.view_of(), t)) is .Err
+
+    // Unknown tags at root, node, and stat levels are skipped in keyed mode.
+    let w_unk: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    w_unk.put_str(500u16, "future-root")
+    w_unk.put_u32(TLV_TAG_NODE_COUNT, 1u32)
+    w_unk.begin_nested(TLV_TAG_NODE)
+    w_unk.put_u64(NODE_TAG_ID_HASH, h1)
+    w_unk.put_u64(NODE_TAG_CRITERIA, 3u64)
+    w_unk.put_bool(NODE_TAG_DONE, true)
+    w_unk.put_u64(NODE_TAG_TICK, 77u64)
+    w_unk.put_u32(501u16, 123u32)
+    w_unk.end_nested()
+    w_unk.begin_nested(TLV_TAG_STAT)
+    w_unk.put_u64(STAT_TAG_KEY, 9u64)
+    w_unk.put_i64(STAT_TAG_VALUE, 42i64)
+    w_unk.put_bool(502u16, true)
+    w_unk.end_nested()
+    let (up, us): (PlayerProgress, StatTable) = snap_must_decode_keyed(w_unk.finish().view_of(), t)
+    assert up.is_done(0u32) && up.completed_tick[0u64] == 77u64 && us.get(9u64) == 42i64
+
+    // Criteria deduplication under duplicate TriggerRules.
+    let p: PlayerProgress = PlayerProgress.new(1u64)
+    let rules: [TriggerRule; 4] = [
+        TriggerRule { kind: 1u16, target_hash: 10u64, node_idx: 0u32, crit_bit: 0u8 },
+        TriggerRule { kind: 1u16, target_hash: 10u64, node_idx: 0u32, crit_bit: 0u8 },
+        TriggerRule { kind: 1u16, target_hash: 10u64, node_idx: 0u32, crit_bit: 1u8 },
+        TriggerRule { kind: 1u16, target_hash: 0u64, node_idx: 0u32, crit_bit: 1u8 },
+    ]
+    assert match_triggers(t, rules, mut p, 1u16, 10u64, 120u64) == 1u32
+    assert match_triggers(t, rules, mut p, 1u16, 10u64, 999u64) == 0u32
+    assert p.criteria_mask[0u64] == 3u64 && p.completed_tick[0u64] == 120u64 && p.toasts.len() == 1u64
+}

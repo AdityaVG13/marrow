@@ -1353,3 +1353,126 @@ test "fuzz_worldgen_zero_alloc_budget_probes" {
     let hdr: [u8; 256] = [0u8; 256]
     assert zero_alloc_wg_full_probe(mut work, cfg, giant, pmap, solid, spec, mut hdr)
 }
+
+test "ore_vein_determinism_y_clamp_and_empty_pools" {
+    let imin: i32 = -2147483648i32
+    let imax: i32 = 2147483647i32
+    let seed: u64 = 0x1234_5678_9ABC_DEF0u64
+
+    // Empty pools across density, biomes, surface, noise, ores, trees, and structures.
+    let empty_amps: [f64; 0] = []
+    let empty_cfg: GenConfig = GenConfig {
+        min_y: -64i16,
+        height: 32u16,
+        sea_level: 0i16,
+        stone_state: STATE_STONE,
+        deepslate_state: STATE_AIR,
+        water_state: STATE_AIR,
+        bedrock_state: STATE_AIR,
+        air_state: STATE_AIR,
+        dim_hash: 0u64,
+        density: noise.DensityGraph.new(),
+        biomes: noise.BiomeIndex.new(BIOME_PLAINS),
+        surface: noise.SurfaceRuleSet.new(),
+        ores: Vec.new<OreRule>(),
+        trees: Vec.new<TreeRule>(),
+        structures: Vec.new<StructurePlacement>(),
+        cave_noise: noise.NormalNoise.from_seed(seed, 0i32, empty_amps),
+        cave_thresh: 0.0f64,
+    }
+    let ew: ChunkWork = ChunkWork.new(-64i16, 32u16)
+    let coords: [(i32, i32); 4] = [(0i32, 0i32), (-1i32, -1i32), (imin, imax), (imax, imin)]
+    for i in 0..4u64 {
+        let (cx, cz): (i32, i32) = coords[i]
+        ew.reset(cx, cz, seed)
+        generate_chunk_full(mut ew, empty_cfg)
+        assert ew.overflow.len() == 0u64
+        assert ew.biome_at_block(0i32, -64i32, 0i32) == BIOME_PLAINS
+    }
+
+    // Ore-vein determinism and Y-range clamping on 1.7.10 (0..256) and 1.21.1/26.1.2 (-64..320).
+    let ore_cfg: GenConfig = preset_overworld_demo(seed)
+    ore_cfg.deepslate_state = STATE_AIR
+    ore_cfg.ores.clear()
+    ore_cfg.ores.push(OreRule {
+        block_state: STATE_COAL_ORE,
+        replace_state: STATE_STONE,
+        min_y: .Absolute(-500i16),
+        max_y: .Absolute(-400i16),
+        count_per_chunk: 12u8,
+        vein_size: 8u8,
+        triangle_peak: false,
+        biome_filter: -1i32,
+        salt: 0xAA01u64,
+    })
+    ore_cfg.ores.push(OreRule {
+        block_state: STATE_IRON_ORE,
+        replace_state: STATE_STONE,
+        min_y: .Absolute(1000i16),
+        max_y: .BelowTop(65535u16),
+        count_per_chunk: 12u8,
+        vein_size: 8u8,
+        triangle_peak: true,
+        biome_filter: -1i32,
+        salt: 0xBB02u64,
+    })
+    ore_cfg.ores.push(OreRule {
+        block_state: STATE_COAL_ORE,
+        replace_state: STATE_STONE,
+        min_y: .AboveBottom(65535u16),
+        max_y: .BelowTop(0u16),
+        count_per_chunk: 6u8,
+        vein_size: 6u8,
+        triangle_peak: false,
+        biome_filter: -1i32,
+        salt: 0xCC03u64,
+    })
+
+    // 1.7.10: min_y = 0, height = 256 -> Y in 0..=255.
+    let w17_a: ChunkWork = ChunkWork.new(0i16, 256u16)
+    let w17_b: ChunkWork = ChunkWork.new(0i16, 256u16)
+    w17_a.reset(-7i32, 19i32, seed)
+    w17_b.reset(-7i32, 19i32, seed)
+    for k in 0..w17_a.voxels.len() {
+        w17_a.voxels[k] = STATE_STONE
+        w17_b.voxels[k] = STATE_STONE
+    }
+    decorate_ores(mut w17_a, ore_cfg)
+    decorate_ores(mut w17_b, ore_cfg)
+    assert std.bytes.eq(w17_a.blake3_digest(), w17_b.blake3_digest())
+    assert w17_a.get(0i32, -1i32, 0i32) == 0u32 && w17_a.get(0i32, 256i32, 0i32) == 0u32
+
+    // Different seed produces distinct ore digest.
+    w17_b.reset(-7i32, 19i32, seed ^ 1u64)
+    for k in 0..w17_b.voxels.len() { w17_b.voxels[k] = STATE_STONE }
+    decorate_ores(mut w17_b, ore_cfg)
+    assert !std.bytes.eq(w17_a.blake3_digest(), w17_b.blake3_digest())
+
+    // 1.21.1 / 26.1.2: min_y = -64, height = 384 -> Y in -64..=319.
+    let w21_a: ChunkWork = ChunkWork.new(-64i16, 384u16)
+    let w21_b: ChunkWork = ChunkWork.new(-64i16, 384u16)
+    w21_a.reset(imin, -42i32, seed)
+    w21_b.reset(imin, -42i32, seed)
+    for k in 0..w21_a.voxels.len() {
+        w21_a.voxels[k] = STATE_STONE
+        w21_b.voxels[k] = STATE_STONE
+    }
+    decorate_ores(mut w21_a, ore_cfg)
+    decorate_ores(mut w21_b, ore_cfg)
+    assert std.bytes.eq(w21_a.blake3_digest(), w21_b.blake3_digest())
+    assert w21_a.get(0i32, -65i32, 0i32) == 0u32 && w21_a.get(0i32, 320i32, 0i32) == 0u32
+    let ore_hits: u64 = 0u64
+    for k in 0..w21_a.voxels.len() {
+        if w21_a.voxels[k] == STATE_COAL_ORE || w21_a.voxels[k] == STATE_IRON_ORE {
+            ore_hits += 1u64
+        }
+    }
+    assert ore_hits > 0u64
+
+    // Carving with deepslate_state == air_state skips air and still preserves bedrock.
+    let cw_carve: ChunkWork = ChunkWork.new(-16i16, 32u16)
+    cw_carve.reset(0i32, 0i32, seed)
+    cw_carve.set(0i32, -16i32, 0i32, STATE_BEDROCK)
+    stage_carve(mut cw_carve, ore_cfg)
+    assert cw_carve.get(0i32, -16i32, 0i32) == STATE_BEDROCK
+}

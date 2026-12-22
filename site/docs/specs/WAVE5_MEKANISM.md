@@ -1,6 +1,7 @@
 # Wave 5 Specification - Mekanism (`mods/mekanism`)
 
-> **Status:** Architecture, License Audit & Parallel Builder Contract (`Wave 5`)
+> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code).
+> **Original scope:** Architecture, License Audit & Parallel Builder Contract (`Wave 5`)
 > **Target Package:** `mods/mekanism` (Tier 4 Mod, `caps: []` package, runtime `caps: [.Gen, .Machine, .Hud, .Net]`)
 > **Supported Minecraft Hosts:** `1.7.10` · `1.21.1` · `26.1.2` (`Windows x86_64`, `macOS arm64`, `Linux x86_64`)
 > **Upstream Reference:** [`mekanism/Mekanism`](https://github.com/mekanism/Mekanism) - branch `26.4` (`mod_version=10.8.0`), pinned commit `e5545c9cf056563590287e6e4f6e0ee1d2c10919` (`2026-12-22T01:14:12Z`)

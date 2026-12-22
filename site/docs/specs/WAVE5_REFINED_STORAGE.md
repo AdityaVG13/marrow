@@ -1,6 +1,7 @@
 # Wave 5 Spec: Refined Storage + JEI Companion Slice in Blood
 
-> **Status:** Architecture, License Audit & Disjoint Builder Swarm Plan (`Wave 5B`, layered on `WAVE5_CONTENT_BRIDGE.md` `Wave 5A`)
+> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code).
+> **Original scope:** Architecture, License Audit & Disjoint Builder Swarm Plan (`Wave 5B`, layered on `WAVE5_CONTENT_BRIDGE.md` `Wave 5A`)
 > **Targets:** `mods/refinedstorage` + `mods/jei` (`1.7.10` · `1.21.1` · `26.1.2` across Windows `x86_64`, macOS `arm64`, Linux `x86_64`)
 > **Upstream Asset Baselines (Unofficial Marrow Ports):** `refinedmods/refinedstorage2` (`MIT`) and `mezz/JustEnoughItems` (`MIT`) - **100% clean-room Blood rewrite, zero upstream Java/Gradle copied.**
 
@@ -133,7 +134,7 @@ Mod {
 
 ### 4.2 `StorageLedger`, Priority Buckets & Incremental `DeltaRing` (`ledger.blood`)
 
-Refined Storage reuses `resource.ResourceKey` (`u64`: `kind:4 | def_id:28 | meta_id:32`, where `meta_id == 0` is a single `u64` integer compare and non-zero `meta_id` indexes `resource.MetaStore`) and `resource.ResourceStack` (`16 B`, exact `81,000` units/Bucket for fluids and chemicals):
+Refined Storage reuses `resource.ResourceKey` (`u64`: `kind:4 | def_id:28 | meta_id:32`, where `meta_id == 0` is a single `u64` integer compare and non-zero `meta_id` indexes canonical `packages/game/component` `ComponentInternTable` / `"MCP1"`, replacing retired `packages/game/resource/meta.blood`) and `resource.ResourceStack` (`16 B`, exact `81,000` units/Bucket for fluids and chemicals):
 
 ```blood
 namespace refinedstorage
@@ -257,7 +258,7 @@ pub struct AutocraftSolver {
 - **Atomic `MRSD` Binary Format (`disk_io.blood`):**
   - `64 B` Header: `magic: "MRSD1\0\0\0"`, `version: u32 = 1`, `uuid_lo: u64`, `uuid_hi: u64`, `entry_count: u32`, `remap_count: u32`, `meta_arena_bytes: u32`, `payload_crc32c: u32`, `header_crc32c: u32`, `last_save_tick: u64`, `pad: u64`.
   - Section 0: `DefIdRemap` (`ns_id_hash: u64 -> local_def_id: u32`) so adding/removing mods never scrambles stored disk IDs on `HOOK_WORLD_LOAD`.
-  - Section 1: `entry_count x 16 B` `resource.ResourceStack` records + Section 2 deduplicated `resource.MetaStore` component blobs.
+  - Section 1: `entry_count x 16 B` `resource.ResourceStack` records + Section 2 deduplicated `packages/game/component` (`ComponentInternTable` / `"MCP1"`) component blobs.
   - Committed on `HOOK_WORLD_SAVE` only for `disk.dirty == true` via write-to-`.bin.tmp` -> verify `CRC32C` -> atomic rename over `.bin` (retaining `.bak`).
 
 ### 4.5 Steady-State `@budget(max_heap_allocs: 0)` Tick & Property Invariants

@@ -7,6 +7,8 @@ on:
       - main
     paths:
       - "site/**"
+      - "tests/bench/receipts/**"
+      - ".github/workflows/site.yml"
 
 concurrency:
   group: site-deploy-${{ github.ref }}
@@ -20,6 +22,7 @@ jobs:
     name: Build and deploy marrowmc.com
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     env:
       ALSOFT_DRIVERS: "null"
       TARGET: linux-x86_64
@@ -27,6 +30,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Resolve Blood toolchain config
         id: blood-cfg
@@ -37,13 +42,17 @@ jobs:
           CFG_VER_LINUX: ${{ vars.BLOOD_VERSION_LINUX }}
           CFG_URL_GLOBAL: ${{ vars.BLOOD_URL }}
           CFG_URL_LINUX: ${{ vars.BLOOD_URL_LINUX }}
+          BLOOD_RELEASE_TOKEN: ${{ secrets.BLOOD_RELEASE_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
           $repo = if ($env:CFG_REPO) { $env:CFG_REPO.Trim() } else { 'anomalyco/blood-private' }
           $ver = if ($env:CFG_VER_LINUX) { $env:CFG_VER_LINUX.Trim() } elseif ($env:CFG_VER_GLOBAL) { $env:CFG_VER_GLOBAL.Trim() } else { '0.0.13' }
           $ver = $ver.TrimStart('v')
           $url = if ($env:CFG_URL_LINUX) { $env:CFG_URL_LINUX.Trim() } elseif ($env:CFG_URL_GLOBAL) { $env:CFG_URL_GLOBAL.Trim() } else { '' }
-          if ($url) {
+          $hasUrl = [bool]$url
+          $hasToken = -not [string]::IsNullOrWhiteSpace($env:BLOOD_RELEASE_TOKEN)
+          $available = $hasUrl -or $hasToken
+          if ($hasUrl) {
             $url = $url.Replace('{version}', $ver).Replace('{target}', $env:TARGET).Replace('{ext}', 'tar.gz')
             $sha = [System.BitConverter]::ToString(
               [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($url))
@@ -55,16 +64,22 @@ jobs:
           }
           "repo=$repo" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "available=$(if ($available) { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "cache_key=$cacheKey" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if (-not $available) {
+            Write-Host "::notice::Skipping site build and deploy because neither secrets.BLOOD_RELEASE_TOKEN nor vars.BLOOD_URL* is configured (required to build marrow CLI for site/scripts/gen_docs.ts)."
+          }
 
       - name: Cache Blood toolchain
         id: blood-cache
+        if: steps.blood-cfg.outputs.available == 'true'
         uses: actions/cache@v4
         with:
           path: ${{ env.TOOLCHAIN_DIR }}
           key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood-cfg.outputs.cache_key }}
 
       - name: Install Linux OpenGL link library
+        if: steps.blood-cfg.outputs.available == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -74,7 +89,7 @@ jobs:
           fi
 
       - name: Download Blood toolchain
-        if: steps.blood-cache.outputs.cache-hit != 'true'
+        if: steps.blood-cfg.outputs.available == 'true' && steps.blood-cache.outputs.cache-hit != 'true'
         shell: pwsh
         env:
           BLOOD_REPO: ${{ steps.blood-cfg.outputs.repo }}
@@ -136,7 +151,7 @@ jobs:
               }
             }
           } else {
-            Write-Host "::error::Blood toolchain is not configured (required to build marrow CLI for site/scripts/gen_docs.ts). Set secrets.BLOOD_RELEASE_TOKEN or vars.BLOOD_URL."
+            Write-Host "::error::Blood toolchain download reached without URL or token."
             exit 1
           }
 
@@ -163,6 +178,7 @@ jobs:
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dlDir, $stageDir
 
       - name: Build marrow CLI for API docs generation
+        if: steps.blood-cfg.outputs.available == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -193,35 +209,137 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Set up Bun
+        if: steps.blood-cfg.outputs.available == 'true'
         uses: oven-sh/setup-bun@v2
 
       - name: Install dependencies
+        if: steps.blood-cfg.outputs.available == 'true'
         working-directory: site
         shell: bash
         run: bun install --frozen-lockfile
 
       - name: Generate API docs and receipts
+        if: steps.blood-cfg.outputs.available == 'true'
         working-directory: site
         shell: bash
         run: bun run gen:docs
 
       - name: Type-check site
+        if: steps.blood-cfg.outputs.available == 'true'
         working-directory: site
         shell: bash
         run: ./node_modules/.bin/tsc --noEmit
 
       - name: Build and prerender site
+        if: steps.blood-cfg.outputs.available == 'true'
         working-directory: site
         shell: bash
         run: bun run build
 
+      - name: Strict /media/* link check
+        if: steps.blood-cfg.outputs.available == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun -e '
+            import { lstatSync } from "node:fs";
+            import { basename, join } from "node:path";
+
+            const MAX_BYTES = 25 * 1024 * 1024;
+            const FORBIDDEN_NAMES = new Set(["bloodstream-demo.mp4", "bloodstream-poster.webp"]);
+            const FORBIDDEN_RE = /^rtx-.*\.webp$/i;
+            const MEDIA_RE = /\/media\/[A-Za-z0-9._\/\-]+\.(?:webp|webm|mp4|png|jpe?g|svg|gif|ico|avif|woff2|json)/gi;
+            const SRC_TOKEN_RE = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27|`(?:\\.|[^`\\])*`|url\(\s*(\/media\/[^)\s\x27"]+)\s*\)/g;
+
+            const refs = new Map<string, Set<string>>();
+            const errors: string[] = [];
+            const addRef = (url: string, from: string) => {
+              const clean = url.split(/[?#]/)[0];
+              if (clean.includes("..")) {
+                errors.push(`Traversal in ${clean} (${from})`);
+                return;
+              }
+              if (!refs.has(clean)) refs.set(clean, new Set());
+              refs.get(clean)!.add(from);
+            };
+
+            const srcGlob = new Bun.Glob("**/*.{ts,tsx,css}");
+            for await (const rel of srcGlob.scan({ cwd: "site/src" })) {
+              const norm = rel.replace(/\\/g, "/");
+              if (norm.startsWith("generated/")) continue;
+              const text = await Bun.file(join("site/src", rel)).text();
+              SRC_TOKEN_RE.lastIndex = 0;
+              let m: RegExpExecArray | null;
+              while ((m = SRC_TOKEN_RE.exec(text)) !== null) {
+                const tok = m[0];
+                if (tok.startsWith("/*") || tok.startsWith("//")) continue;
+                const body = m[1] ?? tok.slice(1, -1);
+                if (body.includes("${")) continue;
+                for (const hm of body.matchAll(MEDIA_RE)) {
+                  addRef(hm[0], `site/src/${norm}`);
+                }
+              }
+            }
+
+            const distGlob = new Bun.Glob("**/*.{html,css,js,xml,txt}");
+            for await (const rel of distGlob.scan({ cwd: "site/dist" })) {
+              const norm = rel.replace(/\\/g, "/");
+              const text = await Bun.file(join("site/dist", rel)).text();
+              for (const hm of text.matchAll(MEDIA_RE)) {
+                addRef(hm[0], `site/dist/${norm}`);
+              }
+            }
+
+            for (const dir of ["site/public/media", "site/dist/media"]) {
+              const g = new Bun.Glob("**/*");
+              for await (const rel of g.scan({ cwd: dir, onlyFiles: true })) {
+                const name = basename(rel);
+                if (FORBIDDEN_NAMES.has(name.toLowerCase()) || FORBIDDEN_RE.test(name)) {
+                  errors.push(`Forbidden legacy media file: ${dir}/${rel}`);
+                }
+              }
+            }
+
+            for (const [url, sources] of [...refs.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+              const name = basename(url);
+              if (FORBIDDEN_NAMES.has(name.toLowerCase()) || FORBIDDEN_RE.test(name)) {
+                errors.push(`Forbidden legacy media reference: ${url} (${[...sources].slice(0, 3).join(", ")})`);
+              }
+              const sub = url.slice(1);
+              for (const root of ["site/public", "site/dist"]) {
+                const p = join(root, sub);
+                try {
+                  const st = lstatSync(p);
+                  if (!st.isFile() || st.isSymbolicLink()) {
+                    errors.push(`Not a regular file: ${p}`);
+                  } else if (st.size === 0 || st.size >= MAX_BYTES) {
+                    errors.push(`Invalid size (${st.size} B): ${p}`);
+                  }
+                } catch {
+                  errors.push(`Missing media target ${p} (referenced by ${[...sources].slice(0, 3).join(", ")})`);
+                }
+              }
+            }
+
+            console.log(`Checked ${refs.size} unique /media/* references across site/src and site/dist.`);
+            if (errors.length > 0) {
+              for (const e of errors) console.error(`::error::${e}`);
+              process.exit(1);
+            }
+          '
+
       - name: Validate dist before deploy
+        if: steps.blood-cfg.outputs.available == 'true'
         working-directory: site
         shell: bash
-        run: bun scripts/deploy.ts --dry-run
+        run: |
+          set -euo pipefail
+          bun scripts/deploy.ts --self-test
+          bun scripts/deploy.ts --dry-run
 
       - name: Check Cloudflare deployment credentials
         id: cf-creds
+        if: steps.blood-cfg.outputs.available == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -235,7 +353,7 @@ jobs:
           fi
 
       - name: Deploy site/dist to Cloudflare Workers
-        if: steps.cf-creds.outputs.can_deploy == 'true'
+        if: steps.blood-cfg.outputs.available == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cf-creds.outputs.can_deploy == 'true'
         working-directory: site
         shell: bash
         env:
@@ -244,8 +362,16 @@ jobs:
           CLOUDFLARE_WORKER_NAME: ${{ vars.CLOUDFLARE_WORKER_NAME || 'marrowmc' }}
         run: bun scripts/deploy.ts --deploy --dist dist
 
-      - name: Skip deploy when Cloudflare secrets are unset
-        if: steps.cf-creds.outputs.can_deploy != 'true'
+      - name: Skip deploy notice
+        if: steps.blood-cfg.outputs.available == 'true' && (github.event_name != 'push' || github.ref != 'refs/heads/main' || steps.cf-creds.outputs.can_deploy != 'true')
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
         run: |
-          echo "::notice::Skipping Cloudflare Workers deploy because secrets.CLOUDFLARE_API_TOKEN and/or secrets.CLOUDFLARE_ACCOUNT_ID are not set."
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "push" ] || [ "$GIT_REF" != "refs/heads/main" ]; then
+            echo "::notice::Skipping Cloudflare Workers deploy because event=$EVENT_NAME ref=$GIT_REF (deploys run only on push to refs/heads/main)."
+          else
+            echo "::notice::Skipping Cloudflare Workers deploy because secrets.CLOUDFLARE_API_TOKEN and/or secrets.CLOUDFLARE_ACCOUNT_ID are not set."
+          fi

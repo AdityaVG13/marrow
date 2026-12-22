@@ -1,6 +1,7 @@
 # Wave 5 Rendering, Models, Animation, Particles & 3D Audio Specification
 
-> **Status:** Wave 5 Architecture & Wave 6 Swarm Builder Spec
+> **Status:** historical wave spec (superseded by `MARROW_ARCHITECTURE.md` and live code).
+> **Original scope:** Wave 5 Architecture & Wave 6 Swarm Builder Spec
 > **Scope:** Virtual `.clot` `PackResources`, baked `SECT_TEX_ATLAS` + `SECT_MODELS_PACK`, zero-BER static/CTM/facade chunk models, `HOOK_WORLD_RENDER_INSTANCED` (`#version 330 core` instanced 3D, skeletal rigs, beams/outlines), decoupled `bloodstream` PBR hints, GPU particle pool, `CmdRing` OpenAL 3D audio, and `Ui.item_slot` icon capture.
 > **Targets:** Minecraft `1.7.10` (LWJGL3ify/SDL3 GL 3.3 Compat), `1.21.1` (GL 3.3/4.1 Core + optional Sodium `0.6.13`), `26.1.2` (`GlCommandEncoder` GL 3.3 Core), and macOS Apple Silicon (`GL 4.1 Core`).
 

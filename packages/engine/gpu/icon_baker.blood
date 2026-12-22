@@ -2198,6 +2198,105 @@ pub fn IconBaker.bake_into_array_slot(
     entry
 }
 
+/// Copies the baker's current `64x64` offscreen framebuffer (`b.fbo`) directly into
+/// `atlas.tex_array` at `entry`'s layer and tile via `GlDispatch.copy_fbo_to_tex2d_array_layer`
+/// without calling `read_pixels_sync`.
+///
+/// Requires `b.ready`, `b.fbo != 0`, `atlas.gpu_ready`, `atlas.tex_array != 0`,
+/// `atlas.tile_px == ICON_TILE_SIZE` (`64`), and in-bounds `entry` coordinates.
+/// Copies from OpenGL bottom-up origin `(0, 0)` directly into `(dx, dy)` without a
+/// CPU vertical flip. Returns `true` on success (clearing `b.last_baked_px` because
+/// the CPU readback buffer was not updated), or `false` on error.
+pub fn IconBaker.copy_fbo_into_array_entry(
+    mut b: IconBaker,
+    atlas: ItemIconAtlas,
+    entry: IconAtlasEntry,
+) -> bool needs { gl_api.GlDispatch } {
+    let tp: u32 = icon_sanitize_tile_px(atlas.tile_px)
+    if !b.ready
+        || b.fbo == 0u32
+        || !atlas.gpu_ready
+        || atlas.tex_array == 0u32
+        || tp != ICON_TILE_SIZE
+        || entry.layer >= atlas.layers
+        || entry.tile_x.to_u32() >= atlas.grid
+        || entry.tile_y.to_u32() >= atlas.grid
+    {
+        return false
+    }
+    let rect: (i32, i32, i32, i32) = IconAtlasEntry.rect_px(entry, tp)
+    let rc: i32 = gl_api.GlDispatch.copy_fbo_to_tex2d_array_layer(
+        b.fbo,
+        0i32,
+        0i32,
+        atlas.tex_array,
+        entry.layer.to_i32(),
+        rect.0,
+        rect.1,
+        ICON_BAKE_SIZE,
+        ICON_BAKE_SIZE,
+    )
+    if rc != 0i32 {
+        return false
+    }
+    b.last_baked_px = 0u32
+    b.last_baked_was_missing = false
+    true
+}
+
+/// Touches `canonical_key` in `atlas`, renders `job` into `b`'s `64x64` offscreen
+/// framebuffer, and copies the result directly into `atlas.tex_array` at `entry`'s
+/// layer and tile via `GlDispatch.copy_fbo_to_tex2d_array_layer` (zero CPU readback
+/// stall; `read_pixels_sync` is never called).
+///
+/// Requires `b.ready`, `b.fbo != 0`, `atlas.gpu_ready`, `atlas.tex_array != 0`,
+/// `atlas.tile_px == ICON_TILE_SIZE` (`64`), `src_atlas_tex != 0`, and non-empty
+/// job UVs. Returns `(entry, true)` on success without marking `entry.layer` dirty
+/// (the GPU array slice is already updated). On failure (unready baker or atlas,
+/// non-`64x64` tile size, empty UVs, or copy error), fills the `2x2` magenta/black
+/// missingno tile in `b`'s CPU buffer (`b.last_baked_was_missing = true`), marks
+/// `entry.layer` dirty for fallback upload, and returns `(entry, false)`.
+///
+/// Copies rows directly from OpenGL FBO bottom-up coordinates `(0, 0)` into `(dx, dy)`
+/// without a CPU vertical flip; callers that require a top-down CPU copy should keep
+/// using `bake_into_array_slot`.
+pub fn IconBaker.bake_into_array_slot_gpu_copy(
+    mut b: IconBaker,
+    mut atlas: ItemIconAtlas,
+    canonical_key: u64,
+    job: IconBakeJob,
+    src_atlas_tex: u32,
+) -> (IconAtlasEntry, bool) needs { gl_api.GlDispatch } {
+    let (entry, _): (IconAtlasEntry, bool) = atlas.touch_entry(canonical_key)
+    let tp: u32 = icon_sanitize_tile_px(atlas.tile_px)
+    let can_copy: bool = b.ready
+        && b.fbo != 0u32
+        && atlas.gpu_ready
+        && atlas.tex_array != 0u32
+        && tp == ICON_TILE_SIZE
+        && entry.layer < atlas.layers
+        && entry.tile_x.to_u32() < atlas.grid
+        && entry.tile_y.to_u32() < atlas.grid
+        && src_atlas_tex != 0u32
+        && !IconBakeJob.is_empty_uv(job)
+    let drew: bool = false
+    let copied: bool = false
+    if can_copy {
+        if IconBaker.bake_cube_icon(mut b, job, src_atlas_tex) {
+            drew = true
+            copied = IconBaker.copy_fbo_into_array_entry(mut b, atlas, entry)
+        }
+    }
+    if !copied {
+        ib_write_missing_64(mut b)
+        if !drew {
+            b.baked_count = std.u64.saturating_add(b.baked_count, 1u64)
+        }
+        atlas.mark_layer_dirty(entry.layer)
+    }
+    (entry, copied)
+}
+
 /// Touches `canonical_key` in `atlas`, bakes `quads` (`chunk.BakedModelQuad`) via GPU
 /// + `GlDispatch.read_pixels_sync`, and falls back to `2x2` magenta/black missingno
 /// when `quads` is empty, `src_atlas_tex == 0`, `b` is unready, or readback fails.

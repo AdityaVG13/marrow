@@ -834,6 +834,8 @@ priv fn pgr_t_count_uniform_string_lookups(
         + pgr_t_count_tag(s, gl_api.GlCallTag.Uniform4f)
         + pgr_t_count_tag(s, gl_api.GlCallTag.UniformMat4)
         + pgr_t_count_tag(s, gl_api.GlCallTag.BindUboBlock)
+        + pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc)
+        + pgr_t_count_tag(s, gl_api.GlCallTag.QueryUboIndex)
 }
 
 priv fn pgr_t_live_textures(
@@ -1218,7 +1220,16 @@ test "PassGraphRuntime BSL-like graph compiles GLSL 120->330, executes with 0 pe
         assert rt.alt_colortex_count() == 3u32
         assert rt.plan.main_count() == 7u32 && rt.plan.alt_count() == 3u32
         assert rt.uses_noisetex && rt.noise_tex != 0u32 && rt.owns_noise_tex
-        assert rt.mrt_truncated_passes == 1u32
+        assert rt.mrt_truncated_passes == 0u32
+        assert rt.shadow_sampler_pcf != 0u32 && rt.shadow_sampler_raw != 0u32
+        assert rt.shadow_sampler_pcf != rt.shadow_sampler_raw
+        assert pgr_t_live_samplers(s) == 2u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.CreateFbo) == 0u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.CreateMrtFbo) > 0u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1i) == 0u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.UniformMat4) == 0u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc) > 0u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.QueryUboIndex) > 0u64
         assert !rt.colortex_clear[6].clear
         assert rt.colortex_clear[0].clear && rt.colortex_clear[0].r == 0.1f32 && rt.colortex_clear[0].a == 1.0f32
 
@@ -1239,7 +1250,7 @@ test "PassGraphRuntime BSL-like graph compiles GLSL 120->330, executes with 0 pe
         assert rt.passes[gbuf_idx].upgraded_vsh.starts_with("#version 330 core")
         assert rt.passes[gbuf_idx].upgraded_fsh.starts_with("#version 330 core")
         assert !rt.passes[gbuf_idx].upgraded_fsh.contains("gl_FragData")
-        assert rt.passes[gbuf_idx].truncated_mrt
+        assert !rt.passes[gbuf_idx].truncated_mrt
 
         let comp_idx: u64 = rt.find_pass("composite") ?? 999u64
         assert comp_idx < rt.pass_count()
@@ -1312,6 +1323,7 @@ test "PassGraphRuntime BSL-like graph compiles GLSL 120->330, executes with 0 pe
         assert !rt.targets_ready && rt.view_w == 0u32 && rt.view_h == 0u32
         assert pgr_t_live_textures(s) == 1u64
         assert pgr_t_live_fbos(s) == 0u64
+        assert pgr_t_live_samplers(s) == 2u64
         assert pgr_t_live_programs(s) == 9u64
         let skipped: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, frame, inputs)
         assert skipped.passes_executed == 0u32
@@ -1327,6 +1339,7 @@ test "PassGraphRuntime BSL-like graph compiles GLSL 120->330, executes with 0 pe
         PassGraphRuntime.destroy(mut rt)
         assert !rt.compiled && !rt.targets_ready && rt.pass_count() == 0u64
         // Only the caller-owned external noise texture remains live.
+        assert pgr_t_live_samplers(s) == 0u64
         assert pgr_t_live_textures(s) == 1u64
         gl_api.GlDispatch.delete_tex2d(ext_noise)
     }
@@ -1550,4 +1563,263 @@ test "PassGraphRuntime respects colortexNClear=false and explicit set_pass_clear
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
+}
+
+priv fn pgr_t_live_samplers(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        st.live_samplers.len()
+    })
+}
+
+test "PassGraphRuntime 8-slot MRT with GL_NONE gaps, depth-only shadow, dual shadow samplers, and cached uniforms" {
+    let sh_vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let sh_fsh: str = "#version 330 core\nvoid main() {}\n"
+    let gb_fsh: str = "#version 330 core\nlayout(location = 1) out vec4 o1;\nlayout(location = 3) out vec4 o3;\nlayout(location = 6) out vec4 o6;\nlayout(location = 7) out vec4 o7;\nvoid main() { o1 = vec4(1.0); o3 = vec4(1.0); o6 = vec4(1.0); o7 = vec4(1.0); }\n"
+    let comp_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nuniform sampler2DShadow shadow;\nuniform sampler2D shadowtex0;\nuniform mat4 gbufferModelView;\nuniform vec3 sunPosition;\nuniform vec4 entityColor;\nuniform vec2 viewSize;\nuniform int worldTime;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let fin_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex0, vec2(0.5)); }\n"
+
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    // 0: Depth-only shadow pass (0 color attachments, shadowtex0 depth only).
+    passes.push(pgr_t_make_pass_src(
+        "shadow", .Shadow, sh_vsh, sh_fsh,
+        [-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 0u8,
+        0u16, 0u16, 0u16, glsl.SHADOW_TEX0_BIT, 0u8,
+    ))
+    // 1: Gbuffers pass with 8 MRT slots and GL_NONE gaps at 0, 2, 4, 5.
+    passes.push(pgr_t_make_pass_src(
+        "gbuffers_terrain", .Gbuffers, sh_vsh, gb_fsh,
+        [-1i8, 0i8, -1i8, 3i8, -1i8, -1i8, 6i8, 7i8], 8u8,
+        0u16, 1u16 | (1u16 << 3u16) | (1u16 << 6u16) | (1u16 << 7u16), 0u16, 0u8, glsl.DEPTH_TEX0_BIT,
+    ))
+    // 2: Composite pass with all 8 MRT slots active + dual sampler2DShadow/sampler2D on shadowtex0.
+    passes.push(pgr_t_make_pass_src(
+        "composite", .Composite, sh_vsh, comp_fsh,
+        [0i8, 1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8], 8u8,
+        1u16, 0x00FFu16, 1u16, glsl.SHADOW_TEX0_BIT, 0u8,
+    ))
+    // 3: Final pass (no shadow samplers; validates shadow sampler unbind on pass switch).
+    passes.push(pgr_t_make_pass_src(
+        "final", .Final, sh_vsh, fin_fsh,
+        [-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 0u8,
+        1u16, 0u16, 0u16, 0u8, 0u8,
+    ))
+
+    let consts: glsl.ConstDirectives = glsl.ConstDirectives.defaults()
+    consts.shadow_map_resolution = 1024i32
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.ShaderProps.new(),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: move consts,
+        used_colortex_mask: 0x00FFu16,
+        any_flipped_mask: 1u16,
+        used_shadow_mask: glsl.SHADOW_TEX0_BIT,
+        used_depth_mask: glsl.DEPTH_TEX0_BIT,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    // Deterministic handles: fs_vao=1, std_ubo=2, pcf=3, raw=4, shadow=5, gbuffers=6, composite=7, final=8.
+    gl_api.mock_gl_set_ubo_index(s, 7u32, "StdUniforms", 0i32)
+    gl_api.mock_gl_set_ubo_index(s, 7u32, "IrisUniforms", 1i32)
+    gl_api.mock_gl_set_uniform_loc(s, 7u32, "colortex0", 10i32)
+    gl_api.mock_gl_set_uniform_loc(s, 7u32, "shadow", 11i32)
+    gl_api.mock_gl_set_uniform_loc(s, 7u32, "shadowtex0", 12i32)
+    gl_api.mock_gl_set_uniform_loc(s, 7u32, "marrow_mvp", 13i32)
+    gl_api.mock_gl_set_uniform_loc(s, 7u32, "gbufferModelView", 20i32)
+    gl_api.mock_gl_set_uniform_loc(s, 7u32, "sunPosition", 21i32)
+    gl_api.mock_gl_set_uniform_loc(s, 7u32, "entityColor", 22i32)
+    gl_api.mock_gl_set_uniform_loc(s, 7u32, "viewSize", 23i32)
+    gl_api.mock_gl_set_uniform_loc(s, 7u32, "worldTime", 24i32)
+
+    provide { gl_api.MockGlDispatch(s) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, g, 640u32, 360u32, CompileGraphOpts.core_410())
+        assert rt.mrt_truncated_passes == 0u32
+        assert rt.shadow_sampler_pcf != 0u32 && rt.shadow_sampler_raw != 0u32
+        assert rt.shadow_sampler_pcf != rt.shadow_sampler_raw
+        assert pgr_t_live_samplers(s) == 2u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.CreateFbo) == 0u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1i) == 0u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.UniformMat4) == 0u64
+
+        // Verify shadow samplers were created with compare_pcf = true and false.
+        let (saw_pcf_rec, saw_raw_rec): (bool, bool) = std.sync.Shared.with_mutex<gl_api.MockGlState, (bool, bool)>(s, |mut st: gl_api.MockGlState| -> (bool, bool) {
+            let hp: bool = false
+            let hr: bool = false
+            let i: u64 = 0u64
+            while i < st.created_samplers.len() {
+                if st.created_samplers[i].sampler == rt.shadow_sampler_pcf && st.created_samplers[i].compare_pcf {
+                    hp = true
+                }
+                if st.created_samplers[i].sampler == rt.shadow_sampler_raw && !st.created_samplers[i].compare_pcf {
+                    hr = true
+                }
+                i += 1u64
+            }
+            (hp, hr)
+        })
+        assert saw_pcf_rec && saw_raw_rec
+
+        let gb_idx: u64 = rt.find_pass("gbuffers_terrain") ?? 99u64
+        let cp_idx: u64 = rt.find_pass("composite") ?? 99u64
+        assert gb_idx < 4u64 && cp_idx < 4u64
+        assert !rt.passes[gb_idx].truncated_mrt && !rt.passes[cp_idx].truncated_mrt
+        assert rt.passes[cp_idx].program == 7u32
+
+        // Verify depth-only shadow FBO, gapped 8-slot gbuffers FBO, and dense 8-slot composite FBO.
+        let shadow_fbo: u32 = rt.pool.shadow_fbo
+        let gb_fbo: u32 = rt.passes[gb_idx].fbo
+        let cp_fbo: u32 = rt.passes[cp_idx].fbo
+        let stex0: u32 = rt.pool.shadowtex[0]
+        let dtex0: u32 = rt.pool.depthtex[0]
+        let m0: u32 = rt.pool.main_tex[0]
+        let a0: u32 = rt.pool.alt_tex[0]
+        let m1: u32 = rt.pool.main_tex[1]
+        let m2: u32 = rt.pool.main_tex[2]
+        let m3: u32 = rt.pool.main_tex[3]
+        let m4: u32 = rt.pool.main_tex[4]
+        let m5: u32 = rt.pool.main_tex[5]
+        let m6: u32 = rt.pool.main_tex[6]
+        let m7: u32 = rt.pool.main_tex[7]
+        let mrt_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            let ok_sh: bool = false
+            let ok_gb: bool = false
+            let ok_cp: bool = false
+            let i: u64 = 0u64
+            while i < st.mrt_fbos.len() {
+                let rec: gl_api.MockMrtFboRecord = st.mrt_fbos[i]
+                if rec.fbo == shadow_fbo {
+                    ok_sh = rec.color_count == 0u32 && rec.depth_tex == stex0 && !rec.is_depth_stencil
+                }
+                if rec.fbo == gb_fbo {
+                    ok_gb = rec.color_count == 8u32
+                        && rec.color_tex[0] == 0u32
+                        && rec.color_tex[1] == m0
+                        && rec.color_tex[2] == 0u32
+                        && rec.color_tex[3] == m3
+                        && rec.color_tex[4] == 0u32
+                        && rec.color_tex[5] == 0u32
+                        && rec.color_tex[6] == m6
+                        && rec.color_tex[7] == m7
+                        && rec.depth_tex == dtex0
+                        && !rec.is_depth_stencil
+                }
+                if rec.fbo == cp_fbo {
+                    ok_cp = rec.color_count == 8u32
+                        && rec.color_tex[0] == a0
+                        && rec.color_tex[1] == m1
+                        && rec.color_tex[2] == m2
+                        && rec.color_tex[3] == m3
+                        && rec.color_tex[4] == m4
+                        && rec.color_tex[5] == m5
+                        && rec.color_tex[6] == m6
+                        && rec.color_tex[7] == m7
+                        && rec.depth_tex == 0u32
+                        && !rec.is_depth_stencil
+                }
+                i += 1u64
+            }
+            ok_sh && ok_gb && ok_cp
+        })
+        assert mrt_ok
+
+        // Verify sampler2DShadow `shadow` and sampler2D `shadowtex0` occupy distinct texture units.
+        let u_pcf: u32 = rt.pass_sampler_unit(cp_idx, "shadow") ?? 99u32
+        let u_raw: u32 = rt.pass_sampler_unit(cp_idx, "shadowtex0") ?? 99u32
+        assert u_pcf != u_raw && u_pcf < 16u32 && u_raw < 16u32
+
+        // Verify cached link-time UBO indices, uniform locations, and link-time uploads.
+        assert rt.passes[cp_idx].uniform_locs.ubo_std_uniforms == 0i32
+        assert rt.passes[cp_idx].uniform_locs.ubo_iris_uniforms == 1i32
+        assert rt.passes[cp_idx].uniform_locs.loc_mvp == 13i32
+        assert rt.passes[cp_idx].uniform_locs.has_frame_uniforms
+        assert rt.passes[cp_idx].uniform_locs.loc_gbuffer_model_view == 20i32
+        assert rt.passes[cp_idx].uniform_locs.loc_sun_position == 21i32
+        assert rt.passes[cp_idx].uniform_locs.loc_entity_color == 22i32
+        assert rt.passes[cp_idx].uniform_locs.loc_view_size == 23i32
+        assert rt.passes[cp_idx].uniform_locs.loc_world_time == 24i32
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.BindUboBlock) == 2u64
+        let link_uploads: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+            st.uniform_uploads.len()
+        })
+        assert link_uploads == 4u64
+
+        // Execute frame and check 0 string lookups, dual shadow sampler bind/unbind, and all 5 upload kinds.
+        let lookups_before: u64 = pgr_t_count_uniform_string_lookups(s)
+        let frame: StdUniformFrame = StdUniformFrame.defaults()
+        frame.world_time = 6123i32
+        frame.view_width = 640.0f32
+        frame.view_height = 360.0f32
+        frame.sun_position = math.v3(1.0f32, 2.0f32, 3.0f32)
+        frame.entity_color = math.v4(0.25f32, 0.5f32, 0.75f32, 1.0f32)
+        frame.gbuffer_model_view = pgr_t_make_matrix(3.0f32)
+        let stats: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, frame, FrameInputs.new(0u32))
+        assert stats.passes_executed == 4u32
+        assert pgr_t_count_uniform_string_lookups(s) == lookups_before
+
+        let pcf_h: u32 = rt.shadow_sampler_pcf
+        let raw_h: u32 = rt.shadow_sampler_raw
+        let exec_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            let bound_pcf: bool = false
+            let unbound_pcf: bool = false
+            let bound_raw: bool = false
+            let unbound_raw: bool = false
+            let i: u64 = 0u64
+            while i < st.sampler_binds.len() {
+                let b: gl_api.MockSamplerBind = st.sampler_binds[i]
+                if b.unit == u_pcf && b.sampler == pcf_h { bound_pcf = true }
+                if b.unit == u_pcf && b.sampler == 0u32 && bound_pcf { unbound_pcf = true }
+                if b.unit == u_raw && b.sampler == raw_h { bound_raw = true }
+                if b.unit == u_raw && b.sampler == 0u32 && bound_raw { unbound_raw = true }
+                i += 1u64
+            }
+            let all_cleared: bool = true
+            let u: u64 = 0u64
+            while u < 16u64 {
+                if st.bound_samplers[u] != 0u32 { all_cleared = false }
+                u += 1u64
+            }
+            let saw_i1: bool = false
+            let saw_f2: bool = false
+            let saw_f3: bool = false
+            let saw_f4: bool = false
+            let saw_m4: bool = false
+            let ui: u64 = link_uploads
+            while ui < st.uniform_uploads.len() {
+                let up: gl_api.MockUniformUpload = st.uniform_uploads[ui]
+                if up.kind == .Int1v && up.loc == 24i32 && up.ints.len() == 1u64 && up.ints[0] == 6123i32 { saw_i1 = true }
+                if up.kind == .Float2v && up.loc == 23i32 && up.floats.len() == 2u64 && up.floats[0] == 640.0f32 && up.floats[1] == 360.0f32 { saw_f2 = true }
+                if up.kind == .Float3v && up.loc == 21i32 && up.floats.len() == 3u64 && up.floats[2] == 3.0f32 { saw_f3 = true }
+                if up.kind == .Float4v && up.loc == 22i32 && up.floats.len() == 4u64 && up.floats[3] == 1.0f32 { saw_f4 = true }
+                if up.kind == .Mat4v && up.loc == 20i32 && up.floats.len() == 16u64 { saw_m4 = true }
+                ui += 1u64
+            }
+            bound_pcf && unbound_pcf && bound_raw && unbound_raw && all_cleared
+                && saw_i1 && saw_f2 && saw_f3 && saw_f4 && saw_m4
+        })
+        assert exec_ok
+
+        PassGraphRuntime.destroy(mut rt)
+        PassGraphRuntime.destroy(mut rt)
+        assert rt.shadow_sampler_pcf == 0u32 && rt.shadow_sampler_raw == 0u32
+        assert pgr_t_live_samplers(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+
+    // Partial failure in create_shadow_sampler_pair leaks zero samplers.
+    let sf: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    gl_api.mock_gl_fail_next_alloc(sf)
+    provide { gl_api.MockGlDispatch(sf) } {
+        let pair: (u32, u32) = create_shadow_sampler_pair()
+        assert pair.0 == 0u32 && pair.1 == 0u32
+    }
+    assert gl_api.mock_gl_is_clean(sf)
+    gl_api.mock_gl_close(move sf)
 }

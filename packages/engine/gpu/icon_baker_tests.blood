@@ -1005,3 +1005,107 @@ test "icon baker software paths and array atlas lookup perform zero heap allocat
         mut idxs.view_of_mut(),
     ) == 255u8
 }
+
+test "IconBaker bake_into_array_slot_gpu_copy copies 64x64 tiles via copy_fbo_to_tex2d_array_layer with zero readback" {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let baker: IconBaker = IconBaker.new()
+        let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+        assert baker.init_gpu()
+        assert atlas.init_gpu()
+        let src_tex: u32 = gl_api.GlDispatch.create_tex2d(
+            256i32,
+            256i32,
+            gl_api.GL_RGBA8,
+            gl_api.GL_RGBA,
+            gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST,
+            gl_api.GL_CLAMP_TO_EDGE,
+        )
+        assert src_tex != 0u32
+
+        let uv: [f32; 4] = [0.0f32, 0.0f32, 0.125f32, 0.125f32]
+        let job: IconBakeJob = IconBakeJob.uniform_cube(1u32, uv, 0xFFFF_FFFFu32)
+
+        // Slot 0 -> layer 0, tile (0, 0) -> (dx=0, dy=0).
+        let (e0, ok0): (IconAtlasEntry, bool) = baker.bake_into_array_slot_gpu_copy(mut atlas, 10u64, job, src_tex)
+        assert ok0 && !baker.last_baked_was_missing
+        assert baker.last_baked_tile_px() == 0u32
+        assert e0.slot == 0u16 && e0.layer == 0u8 && e0.tile_x == 0u8 && e0.tile_y == 0u8
+        assert !atlas.is_layer_dirty(0u8)
+        assert ib_test_count_tag(s, gl_api.GlCallTag.ReadPixelsSync) == 0u32
+        assert ib_test_count_tag(s, gl_api.GlCallTag.CopyFboToTex2dArrayLayer) == 1u32
+
+        // Advance to layer 1, slot 256 -> (0, 0), and slot 293 -> col 5, row 2 -> (320, 128).
+        let k: u64 = 1u64
+        while k < 256u64 {
+            let _ = atlas.touch_entry(100u64 + k)
+            k += 1u64
+        }
+        let (e256, ok256): (IconAtlasEntry, bool) = baker.bake_into_array_slot_gpu_copy(mut atlas, 1256u64, job, src_tex)
+        assert ok256 && e256.layer == 1u8 && e256.tile_x == 0u8 && e256.tile_y == 0u8
+        assert !atlas.is_layer_dirty(1u8)
+
+        while k < 292u64 {
+            let _ = atlas.touch_entry(2000u64 + k)
+            k += 1u64
+        }
+        let (e293, ok293): (IconAtlasEntry, bool) = baker.bake_into_array_slot_gpu_copy(mut atlas, 1293u64, job, src_tex)
+        assert ok293 && e293.layer == 1u8 && e293.tile_x == 5u8 && e293.tile_y == 2u8
+        assert !atlas.is_layer_dirty(1u8)
+
+        // Direct copy_fbo_into_array_entry after bake_mmdl_quads_gpu also avoids read_pixels_sync.
+        let cube: [chunk.BakedModelQuad; 6] = ib_test_make_cube_quads()
+        let sprites: [chunk.SpriteRect; 0] = []
+        let (em, _): (IconAtlasEntry, bool) = atlas.touch_entry(1294u64)
+        assert baker.bake_mmdl_quads_gpu(cube, sprites, src_tex, 0xFFFF_FFFFu32)
+        assert baker.copy_fbo_into_array_entry(atlas, em)
+        assert ib_test_count_tag(s, gl_api.GlCallTag.ReadPixelsSync) == 0u32
+        assert ib_test_count_tag(s, gl_api.GlCallTag.CopyFboToTex2dArrayLayer) == 4u32
+
+        let fbo_id: u32 = baker.fbo
+        let arr_id: u32 = atlas.tex_array
+        let copies_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            if st.fbo_copies.len() != 4u64 {
+                return false
+            }
+            let c0: gl_api.MockFboCopyRecord = st.fbo_copies[0]
+            let c1: gl_api.MockFboCopyRecord = st.fbo_copies[1]
+            let c2: gl_api.MockFboCopyRecord = st.fbo_copies[2]
+            c0.src_fbo == fbo_id && c0.sx == 0i32 && c0.sy == 0i32 && c0.dst_tex_array == arr_id
+                && c0.layer == 0i32 && c0.dx == 0i32 && c0.dy == 0i32 && c0.w == 64i32 && c0.h == 64i32
+                && c1.layer == 1i32 && c1.dx == 0i32 && c1.dy == 0i32 && c1.w == 64i32 && c1.h == 64i32
+                && c2.layer == 1i32 && c2.dx == 320i32 && c2.dy == 128i32 && c2.w == 64i32 && c2.h == 64i32
+        })
+        assert copies_ok
+
+        // Failure paths emit zero copy calls, zero readbacks, write missingno, and dirty the layer.
+        let (ef1, okf1): (IconAtlasEntry, bool) = baker.bake_into_array_slot_gpu_copy(mut atlas, 9001u64, IconBakeJob.missing(9u32), src_tex)
+        assert !okf1 && baker.last_baked_was_missing && atlas.is_layer_dirty(ef1.layer)
+        let (_, okf2): (IconAtlasEntry, bool) = baker.bake_into_array_slot_gpu_copy(mut atlas, 9002u64, job, 0u32)
+        assert !okf2 && baker.last_baked_was_missing
+
+        let a_unready: ItemIconAtlas = ItemIconAtlas.new_array()
+        let (_, okf3): (IconAtlasEntry, bool) = baker.bake_into_array_slot_gpu_copy(mut a_unready, 9003u64, job, src_tex)
+        assert !okf3 && a_unready.is_layer_dirty(0u8)
+
+        let a32: ItemIconAtlas = ItemIconAtlas.with_tile_px(32u32)
+        assert a32.init_gpu()
+        let (_, okf4): (IconAtlasEntry, bool) = baker.bake_into_array_slot_gpu_copy(mut a32, 9004u64, job, src_tex)
+        assert !okf4 && a32.is_layer_dirty(0u8)
+        a32.destroy_gpu()
+
+        let b_unready: IconBaker = IconBaker.new()
+        let (_, okf5): (IconAtlasEntry, bool) = b_unready.bake_into_array_slot_gpu_copy(mut atlas, 9005u64, job, src_tex)
+        assert !okf5 && b_unready.last_baked_was_missing
+
+        assert ib_test_count_tag(s, gl_api.GlCallTag.CopyFboToTex2dArrayLayer) == 4u32
+        assert ib_test_count_tag(s, gl_api.GlCallTag.ReadPixelsSync) == 0u32
+
+        gl_api.GlDispatch.delete_tex2d(src_tex)
+        baker.destroy_gpu()
+        atlas.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

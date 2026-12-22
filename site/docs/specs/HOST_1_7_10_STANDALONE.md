@@ -1,6 +1,6 @@
 # Standalone Vanilla Minecraft 1.7.10 Host (`host/agent17`)
 
-> **Status:** Implemented and bytecode-verified on `wt/host-1710-spec` (closes `BLK-009` host side alongside `6eb2683` JNI/launcher support and `5eef7cf` Minecraft font streaming).
+> **Status:** Legacy standalone `host/agent17` design record (superseded by the unified multi-release `host-core` agent in `host/src/`, `MinecraftAdapter17`, merged in `c94cd57` / `38bad80`; see `MARROW_ARCHITECTURE.md`). `host/agent17` was originally merged at `4a88ba0` and remains in-tree only while live launch finishes cutting over to `host-core` (`BLK-023`). Live vanilla `1.7.10` has verified `10/10` cold-start `200 OK` PNG captures (`fboEnable:true`, `0` traps, clean exit `0` in `6.16 s`), `marrow install --prism 1.7.10` (`2a8e370`), and `451` `javap`-verified `1.7.10` `MVMAP` entries (out of `1,878` total); remaining world-join parity is tracked under `BLK-009`.
 > **Mandate:** 100% standalone. Zero Forge, zero NeoForge, zero ASM, zero Mixin, zero LWJGL3ify, and zero third-party JAR dependencies. Runtime targets Java 8 bytecode (major version `52`) using only `java.base` and `java.instrument`.
 
 ## 1. Verified Source Artifacts
