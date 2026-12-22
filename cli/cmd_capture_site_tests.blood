@@ -56,6 +56,10 @@ test "cli_capture_site_args_crop_zoom_and_gates" {
     assert capture_site_parse_args(["--plan"]) is .Err(_)
     assert capture_site_parse_args(["--out-dir", "--dry-run"]) is .Err(_)
     assert capture_site_parse_args(["--record-audio="]) is .Err(_)
+    match capture_site_parse_args(["--no-agent-core"]) {
+        .Err(msg) => assert msg.contains("retired") && msg.contains("marrow-agent-core.jar"),
+        .Ok(_) => assert false,
+    }
 
     // Crop-rect zoom math: 100% full hero vs 150% centered compact gallery (even-aligned).
     match site_media_compute_crop_for_zoom(1280u32, 720u32, SITE_MEDIA_HERO_ZOOM_PCT) {
@@ -161,12 +165,48 @@ test "cli_capture_site_plan_dry_run_and_strict_wiring" {
         assert fs_mkdir_all(tmp)
         defer fs_remove_tree_quiet(tmp)
 
+        // Core agent + bridge JAR resolution (no legacy fallback).
+        let jar_bin: str = pjoin(tmp, "bin")
+        let jar_fb: str = pjoin(tmp, "fb")
+        assert fs_mkdir_all(jar_bin)
+        assert fs_mkdir_all(jar_fb)
+        assert cs_resolve_core_jars(jar_bin, jar_fb) is .Err(_)
+        assert fs_write_text(pjoin(jar_bin, "marrow-agent.jar"), "legacy")
+        assert cs_resolve_core_jars(jar_bin, jar_fb) is .Err(_)
+        assert fs_write_text(pjoin(jar_bin, "marrow-agent-core.jar"), "core")
+        assert cs_resolve_core_jars(jar_bin, jar_fb) is .Err(_)
+        assert fs_write_text(pjoin(jar_fb, "marrow-bridge-core.jar"), "bridge-fb")
+        match cs_resolve_core_jars(jar_bin, jar_fb) {
+            .Ok((aj, bj)) => {
+                assert aj.ends_with("marrow-agent-core.jar")
+                assert bj.ends_with("marrow-bridge-core.jar")
+                assert bj.contains("fb")
+            },
+            .Err(_) => assert false,
+        }
+        assert fs_write_text(pjoin(jar_bin, "marrow-bridge-core.jar"), "bridge-sib")
+        match cs_resolve_core_jars(jar_bin, jar_fb) {
+            .Ok((_, bj)) => assert bj.contains("bin"),
+            .Err(_) => assert false,
+        }
+
+        // Audio env forces ALSOFT_DRIVERS=null by default and wave + ALSOFT_WAVE_OUT when set.
+        let wav_env: Vec<str> = site_media_build_audio_env(pjoin(tmp, "clip.wav"))
+        assert cst_vec_has(wav_env.view_of(), "ALSOFT_DRIVERS=wave")
+        assert !cst_vec_has(wav_env.view_of(), "ALSOFT_DRIVERS=null")
+
         let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
         defer std.sync.Shared.release_mutex(move cap)
 
         provide { E2eCaptureStdio(cap) } {
             assert cmd_capture_site(["capture-site", "--help"]) == 0i32
-            assert cst_read_cap(cap).contains("--dry-run")
+            let help_txt: str = cst_read_cap(cap)
+            assert help_txt.contains("--dry-run")
+            assert help_txt.contains("marrow-agent-core.jar")
+            assert !help_txt.contains("marrow-agent.jar")
+            assert !help_txt.contains("--no-agent-core")
+            assert cmd_capture_site(["capture-site", "--no-agent-core"]) == 2i32
+            let _ = cst_read_cap(cap)
             assert cmd_capture_site(["-h"]) == 0i32
             let _ = cst_read_cap(cap)
             assert cmd_capture_site(["capture-site", "--bogus"]) == 2i32

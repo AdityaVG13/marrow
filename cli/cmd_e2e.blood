@@ -247,7 +247,7 @@ pub struct E2eScenario {
     pub max_mae_crop: f64
     /// Optional scenario-level timeout override in milliseconds (`0` uses CLI default).
     pub timeout_ms: u64
-    /// Optional scenario-wide forbidden log substrings checked on every `Logs` step.
+    /// Optional scenario-wide forbidden log substrings checked on every `Logs` step, before `quit`, and at the end of steps.
     pub forbidden_log_patterns: Vec<str>
 }
 
@@ -6916,6 +6916,27 @@ priv fn e2e_ensure_logs(
     }
 }
 
+priv fn e2e_check_forbidden_logs_before_quit(
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    patterns: [str],
+    mut st: E2eRunState,
+) -> Result<(), str> needs { sys.SysC } {
+    if patterns.len() == 0u64 {
+        return .Ok(())
+    }
+    if st.last_logs_json.len() == 0u64 || st.logs_dirty {
+        match e2e_ensure_logs(ctrl, timeout_ms, true, mut st) {
+            .Ok(_) => (),
+            .Err(msg) => return .Err(move msg),
+        }
+    }
+    match eval_e2e_logs_absent(st.last_logs_json, patterns) {
+        .Ok(_) => .Ok(()),
+        .Err(msg) => .Err(move msg),
+    }
+}
+
 priv fn e2e_ensure_events(
     ctrl: ControlInfo,
     timeout_ms: u32,
@@ -7047,6 +7068,17 @@ priv fn e2e_exec_one_step(
             }
         },
         .Act => {
+            let pre_quit_log_err: str = ""
+            if authed
+                && want_status == 200u32
+                && !st.quit_sent
+                && sc.forbidden_log_patterns.len() > 0u64
+                && e2e_is_quit_action_body(step.body_json)
+            {
+                if e2e_check_forbidden_logs_before_quit(ctrl, timeout_ms, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
+                    pre_quit_log_err = move msg
+                }
+            }
             match e2e_http_send_step(ctrl, tok, step, E2E_TEXT_MAX_RESP, timeout_ms) {
                 .Err(msg) => { detail = msg.clone() },
                 .Ok((resp, ct)) => {
@@ -7071,11 +7103,13 @@ priv fn e2e_exec_one_step(
                         st.events_dirty = true
                         st.bench_dirty = true
                     }
-                    if resp.status == want_status {
+                    if resp.status != want_status {
+                        detail = "expected HTTP ${want_status}, got ${resp.status}"
+                    } else if pre_quit_log_err.len() > 0u64 {
+                        detail = "pre-quit log guard failed: ${pre_quit_log_err}"
+                    } else {
                         ok = true
                         detail = "${resp.status} ok"
-                    } else {
-                        detail = "expected HTTP ${want_status}, got ${resp.status}"
                     }
                 },
             }
@@ -7758,6 +7792,24 @@ priv fn run_e2e_scenario_with_gamedir(
         results.push(move r)
         idx += 1u64
         i += 1u64
+    }
+    if !st.quit_sent && sc.forbidden_log_patterns.len() > 0u64 && (st.last_logs_json.len() == 0u64 || st.logs_dirty) {
+        let lt0: u64 = std.sys.Clock.now()
+        let ltimeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, cli_timeout_ms)
+        if e2e_check_forbidden_logs_before_quit(ctrl, ltimeout, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
+            failed += 1u64
+            total += 1u64
+            results.push(E2eStepResult {
+                index: idx,
+                kind: "logs_absent",
+                label: "forbidden_log_patterns",
+                ok: false,
+                status: 0u32,
+                elapsed_ms: e2e_elapsed_ms(lt0, std.sys.Clock.now()),
+                detail: move msg,
+            })
+            idx += 1u64
+        }
     }
     let j: u64 = 0u64
     while j < sc.assertions.len() {
@@ -8962,6 +9014,29 @@ test "cli_e2e_validate_all_repo_scenarios_and_strict_wiring" {
                 assert out.contains("\"total_steps\":786")
                 assert out.contains("\"failed\":0")
             }
+            let live_slices: [str; 4] = [
+                "tests/e2e/scenarios/enderio_live_slice.json",
+                "tests/e2e/scenarios/laserio_jei_live_slice.json",
+                "tests/e2e/scenarios/mekanism_live_slice.json",
+                "tests/e2e/scenarios/rs2_live_slice.json",
+            ]
+            let li: u64 = 0u64
+            while li < 4u64 {
+                match fs_read_text(live_slices[li]) {
+                    .Some(raw) => match parse_e2e_scenario_json(raw) {
+                        .Ok(sc) => {
+                            assert sc.forbidden_log_patterns.len() == 4u64
+                            assert sc.forbidden_log_patterns[0u64] == "MC_FONT_NOT_LOADED"
+                            assert sc.forbidden_log_patterns[1u64] == "MC_FONT_MISSING"
+                            assert sc.forbidden_log_patterns[2u64] == "VerifyError"
+                            assert sc.forbidden_log_patterns[3u64] == "WrongMethodTypeException"
+                        },
+                        .Err(_) => assert false,
+                    },
+                    .None => assert false,
+                }
+                li += 1u64
+            }
         }
     }
 }
@@ -9012,5 +9087,16 @@ test "cli_e2e_post_quit_guard_uses_cached_and_skips_http" {
         assert e2e_ensure_bench(ctrl, 50u32, mut st) is .Ok
         assert st.last_state_json == "{\"frame\":42}"
         assert st.last_logs_json == "{\"entries\":[]}"
+
+        // Pre-quit forbidden_log_patterns guard checks cached clean logs without HTTP and catches hits.
+        st.quit_sent = false
+        st.logs_dirty = false
+        assert e2e_check_forbidden_logs_before_quit(ctrl, 50u32, [], mut st) is .Ok
+        assert e2e_check_forbidden_logs_before_quit(ctrl, 50u32, ["MC_FONT_NOT_LOADED", "WrongMethodTypeException"], mut st) is .Ok
+        st.last_logs_json = "{\"entries\":[{\"seq\":1,\"msg\":\"java.lang.VerifyError: bad type\"}]}"
+        match e2e_check_forbidden_logs_before_quit(ctrl, 50u32, ["MC_FONT_NOT_LOADED", "VerifyError"], mut st) {
+            .Err(m) => assert m.contains("VerifyError"),
+            .Ok(_) => assert false,
+        }
     }
 }
