@@ -1035,6 +1035,8 @@ priv struct RtGlAux {
     pub icon_baker: gpu.IconBaker
     pub hud_fbo: gpu.HudFbo
     pub batch3d: gpu.Batch3D
+    /// Lazily constructed canonical `VesselTerrainPipeline` for `GpuV2.terrain_host_pass` (`.None` when inactive).
+    pub terrain_pipe: Option<gpu.VesselTerrainPipeline>
     pub icon_atlas_bound: bool
     pub icon_sheet_gen: u32
     pub last_terrain_atlas_tex: u32
@@ -1145,6 +1147,7 @@ priv fn RtGlAux.new() -> RtGlAux {
         icon_baker: gpu.IconBaker.new(),
         hud_fbo: gpu.HudFbo.new(),
         batch3d: gpu.Batch3D.new(),
+        terrain_pipe: .None,
         icon_atlas_bound: false,
         icon_sheet_gen: 0u32,
         last_terrain_atlas_tex: 0u32,
@@ -1385,6 +1388,7 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     rt_gl_aux_clear_mc_jar_cache(mut aux)
     gpu.HudFbo.invalidate(mut aux.hud_fbo)
     gpu.Batch3D.clear(mut aux.batch3d)
+    aux.terrain_pipe = .None
     aux.icon_atlas_bound = false
     aux.icon_sheet_gen = 0u32
     aux.last_terrain_atlas_tex = 0u32
@@ -1433,6 +1437,13 @@ priv fn rt_gl_aux_destroy_gpu() needs { gl_api.GlDispatch, RtC } {
     gpu.ItemIconAtlas.destroy_gpu(mut aux.icon_atlas)
     gpu.HudFbo.destroy_gpu(mut aux.hud_fbo)
     gpu.Batch3D.destroy(mut aux.batch3d)
+    let prev_terrain: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
+    )
+    if prev_terrain is .Some(tp) {
+        gpu.VesselTerrainPipeline.destroy(mut tp)
+    }
     rt_gl_aux_reset_cpu(mut aux)
 }
 
@@ -1849,12 +1860,40 @@ priv fn rt_gl_aux_push_beam_calls(mut b3d: gpu.Batch3D, calls: Vec<marrow.BeamDr
     }
 }
 
+priv fn rt_gl_aux_restore_bridge_3d(
+    bh: u64,
+    move tex_deletes: Vec<u32>,
+    move tex_uploads: Vec<marrow.TexUploadRgba8>,
+    move tex_binds: Vec<marrow.MeshTexBind>,
+    move uploads: Vec<marrow.MeshUploadV32>,
+    move unregs: Vec<u32>,
+    move mesh_draws: Vec<marrow.MeshDrawCall>,
+    move beam_draws: Vec<marrow.BeamDrawCall>,
+    move vol_beams: Vec<marrow.BeamDrawCall>,
+    move particle_draws: Vec<marrow.ParticleDrawBatch>,
+) needs { RtC } {
+    let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+    br.pending_tex_deletes = move tex_deletes
+    br.pending_tex_uploads = move tex_uploads
+    br.pending_mesh_tex_binds = move tex_binds
+    br.pending_mesh_uploads = move uploads
+    br.pending_mesh_unregisters = move unregs
+    br.sim.mesh_draws = move mesh_draws
+    br.sim.beam_draws = move beam_draws
+    br.sim.volumetric_beams = move vol_beams
+    br.sim.particle_draws = move particle_draws
+    std.hot.box_put<HostBridge>(bh, move br)
+}
+
 priv fn rt_gl_aux_drain_bridge_3d(bh: u64, gl_ready: bool) needs { gl_api.GlDispatch, RtC } {
     if !gl_ready || bh == 0u64 {
         return
     }
     let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
-    if b0.pending_mesh_uploads.len() == 0u64
+    if b0.pending_tex_deletes.len() == 0u64
+        && b0.pending_tex_uploads.len() == 0u64
+        && b0.pending_mesh_tex_binds.len() == 0u64
+        && b0.pending_mesh_uploads.len() == 0u64
         && b0.pending_mesh_unregisters.len() == 0u64
         && b0.sim.mesh_draws.len() == 0u64
         && b0.sim.beam_draws.len() == 0u64
@@ -1864,6 +1903,18 @@ priv fn rt_gl_aux_drain_bridge_3d(bh: u64, gl_ready: bool) needs { gl_api.GlDisp
         std.hot.box_put<HostBridge>(bh, move b0)
         return
     }
+    let tex_deletes: Vec<u32> = std.mem.replace<Vec<u32>>(
+        mut b0.pending_tex_deletes,
+        Vec.new<u32>(),
+    )
+    let tex_uploads: Vec<marrow.TexUploadRgba8> = std.mem.replace<Vec<marrow.TexUploadRgba8>>(
+        mut b0.pending_tex_uploads,
+        Vec.new<marrow.TexUploadRgba8>(),
+    )
+    let tex_binds: Vec<marrow.MeshTexBind> = std.mem.replace<Vec<marrow.MeshTexBind>>(
+        mut b0.pending_mesh_tex_binds,
+        Vec.new<marrow.MeshTexBind>(),
+    )
     let uploads: Vec<marrow.MeshUploadV32> = std.mem.replace<Vec<marrow.MeshUploadV32>>(
         mut b0.pending_mesh_uploads,
         Vec.new<marrow.MeshUploadV32>(),
@@ -1890,7 +1941,8 @@ priv fn rt_gl_aux_drain_bridge_3d(bh: u64, gl_ready: bool) needs { gl_api.GlDisp
     )
     std.hot.box_put<HostBridge>(bh, move b0)
 
-    let has_direct_work: bool = uploads.len() > 0u64
+    let has_direct_work: bool = tex_uploads.len() > 0u64
+        || uploads.len() > 0u64
         || beam_draws.len() > 0u64
         || vol_beams.len() > 0u64
         || particle_draws.len() > 0u64
@@ -1904,10 +1956,36 @@ priv fn rt_gl_aux_drain_bridge_3d(bh: u64, gl_ready: bool) needs { gl_api.GlDisp
         return
     }
 
+    if existing_ah == 0u64 && !gl_api.GlDispatch.ready() {
+        rt_gl_aux_restore_bridge_3d(
+            bh,
+            move tex_deletes,
+            move tex_uploads,
+            move tex_binds,
+            move uploads,
+            move unregs,
+            move mesh_draws,
+            move beam_draws,
+            move vol_beams,
+            move particle_draws,
+        )
+        return
+    }
+
     let ah: u64 = if existing_ah != 0u64 { existing_ah } else { rt_gl_aux_ensure_slot() }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
     let has_mapped_work: bool = false
-    if !has_direct_work && aux.batch3d_mesh_map.len() > 0u64 {
+    if !has_direct_work && aux.batch3d_tex_map.len() > 0u64 {
+        let di_chk: u64 = 0u64
+        while di_chk < tex_deletes.len() {
+            if aux.batch3d_tex_map.lookup(tex_deletes[di_chk]).is_some() {
+                has_mapped_work = true
+                break
+            }
+            di_chk += 1u64
+        }
+    }
+    if !has_direct_work && !has_mapped_work && aux.batch3d_mesh_map.len() > 0u64 {
         let ui_chk: u64 = 0u64
         while ui_chk < unregs.len() {
             if aux.batch3d_mesh_map.lookup(unregs[ui_chk]).is_some() {
@@ -1915,6 +1993,19 @@ priv fn rt_gl_aux_drain_bridge_3d(bh: u64, gl_ready: bool) needs { gl_api.GlDisp
                 break
             }
             ui_chk += 1u64
+        }
+        if !has_mapped_work {
+            let bi_chk: u64 = 0u64
+            while bi_chk < tex_binds.len() {
+                let bind_chk: marrow.MeshTexBind = tex_binds[bi_chk]
+                if aux.batch3d_mesh_map.lookup(bind_chk.mesh_id).is_some()
+                    && (bind_chk.tex_id == 0u32 || aux.batch3d_tex_map.lookup(bind_chk.tex_id).is_some())
+                {
+                    has_mapped_work = true
+                    break
+                }
+                bi_chk += 1u64
+            }
         }
         if !has_mapped_work {
             let mi_chk: u64 = 0u64
@@ -1937,17 +2028,43 @@ priv fn rt_gl_aux_drain_bridge_3d(bh: u64, gl_ready: bool) needs { gl_api.GlDisp
         return
     }
 
-    if !rt_gl_aux_ensure_batch3d_ready(mut aux) {
+    if !gl_api.GlDispatch.ready() || !rt_gl_aux_ensure_batch3d_ready(mut aux) {
         std.hot.box_put<RtGlAux>(ah, move aux)
-        let br: HostBridge = std.hot.box_take<HostBridge>(bh)
-        br.pending_mesh_uploads = move uploads
-        br.pending_mesh_unregisters = move unregs
-        br.sim.mesh_draws = move mesh_draws
-        br.sim.beam_draws = move beam_draws
-        br.sim.volumetric_beams = move vol_beams
-        br.sim.particle_draws = move particle_draws
-        std.hot.box_put<HostBridge>(bh, move br)
+        rt_gl_aux_restore_bridge_3d(
+            bh,
+            move tex_deletes,
+            move tex_uploads,
+            move tex_binds,
+            move uploads,
+            move unregs,
+            move mesh_draws,
+            move beam_draws,
+            move vol_beams,
+            move particle_draws,
+        )
         return
+    }
+
+    // Drain in strict order: 1) texture deletes, 2) texture uploads, 3) mesh unregisters/uploads, 4) mesh texture binds.
+    if tex_deletes.len() > 0u64 || tex_uploads.len() > 0u64 {
+        std.hot.box_put<RtGlAux>(ah, move aux)
+        let tdi: u64 = 0u64
+        while tdi < tex_deletes.len() {
+            let _deleted: bool = rt_gl_aux_batch3d_texture_delete(tex_deletes[tdi])
+            tdi += 1u64
+        }
+        let tui: u64 = 0u64
+        while tui < tex_uploads.len() {
+            let _uploaded: bool = rt_gl_aux_batch3d_texture_upload_rgba8(
+                tex_uploads[tui].tex_id,
+                tex_uploads[tui].width,
+                tex_uploads[tui].height,
+                tex_uploads[tui].rgba.view_of(),
+                tex_uploads[tui].flags,
+            )
+            tui += 1u64
+        }
+        aux = std.hot.box_take<RtGlAux>(ah)
     }
 
     let ri: u64 = 0u64
@@ -1991,6 +2108,17 @@ priv fn rt_gl_aux_drain_bridge_3d(bh: u64, gl_ready: bool) needs { gl_api.GlDisp
             aux.batch3d_mesh_map.insert(mod_mid, b3d_mid)
         }
         ui += 1u64
+    }
+
+    if tex_binds.len() > 0u64 {
+        std.hot.box_put<RtGlAux>(ah, move aux)
+        let tbi: u64 = 0u64
+        while tbi < tex_binds.len() {
+            let bind: marrow.MeshTexBind = tex_binds[tbi]
+            let _bound: bool = rt_gl_aux_batch3d_mesh_set_texture(bind.mesh_id, bind.tex_id)
+            tbi += 1u64
+        }
+        aux = std.hot.box_take<RtGlAux>(ah)
     }
 
     let remaining_mesh_draws: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
@@ -2075,6 +2203,185 @@ priv fn rt_gl_aux_flush_batch3d(target: gpu.Batch3DTarget) -> gpu.Batch3DStats n
         return gpu.Batch3DStats.zero()
     }
     gpu.Batch3D.flush(mut aux.batch3d, target)
+}
+
+priv fn rt_terrain_pipe_has_resident(tp: gpu.VesselTerrainPipeline) -> bool {
+    tp.initialized && tp.active_sections > 0u32 && tp.shared_ebo.buf != 0u32
+}
+
+priv fn rt_gl_aux_terrain_pipe_active(gl_ready: bool) -> bool needs { gl_api.GlDispatch, RtC } {
+    if !gl_ready {
+        return false
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.terrain_pipe.is_none() {
+        return false
+    }
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
+    )
+    let has_res: bool = false
+    if opt is .Some(tp) {
+        has_res = rt_terrain_pipe_has_resident(tp)
+        aux.terrain_pipe = .Some(move tp)
+    }
+    has_res && gl_api.GlDispatch.ready()
+}
+
+priv fn rt_gl_aux_render_one_terrain_pass(
+    mut tp: gpu.VesselTerrainPipeline,
+    req_mask: u32,
+    wire_bit: u32,
+    pass: gpu.TerrainRenderPass,
+    dim: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    frustum: math.Frustum,
+    mv_mat: math.M4,
+    proj_mat: math.M4,
+    atlas_tex: u32,
+    lightmap_tex: u32,
+    mut drawn_mask: u32,
+    mut total_draws: u32,
+) needs { gl_api.GlDispatch } {
+    if (req_mask & wire_bit) == 0u32 {
+        return
+    }
+    let stats: gpu.TerrainPipelineStats = gpu.VesselTerrainPipeline.render_pass_with_textures(
+        mut tp,
+        pass,
+        dim,
+        cam_x,
+        cam_y,
+        cam_z,
+        frustum,
+        mv_mat,
+        proj_mat,
+        gpu.TerrainFogParams.none(),
+        atlas_tex,
+        lightmap_tex,
+    )
+    if stats.draw_calls > 0u32 {
+        drawn_mask = drawn_mask | wire_bit
+        total_draws = std.u32.saturating_add(total_draws, stats.draw_calls)
+    }
+}
+
+// Executes requested `wire.TERRAIN_PASS_BIT_*` passes on `RtGlAux.terrain_pipe` in canonical
+// order (Solid, CutoutMipped, Cutout, Translucent) and returns `(drawn_mask, total_draws)`.
+// `TERRAIN_PASS_BIT_TRIPWIRE` has no distinct `TerrainRenderPass` in the 4-pass pipeline and
+// is left unset so vanilla terrain renders tripwire without double-drawing `Cutout`.
+priv fn rt_gl_aux_render_terrain_passes(
+    req_mask: u32,
+    dim: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    frustum: math.Frustum,
+    mv_mat: math.M4,
+    proj_mat: math.M4,
+    atlas_tex: u32,
+    lightmap_tex: u32,
+) -> (u32, u32) needs { gl_api.GlDispatch, RtC } {
+    if req_mask == 0u32 {
+        return (0u32, 0u32)
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return (0u32, 0u32)
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.terrain_pipe.is_none() || !gl_api.GlDispatch.ready() {
+        return (0u32, 0u32)
+    }
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
+    )
+    let drawn_mask: u32 = 0u32
+    let total_draws: u32 = 0u32
+    if opt is .Some(tp) {
+        if rt_terrain_pipe_has_resident(tp) {
+            rt_gl_aux_render_one_terrain_pass(
+                mut tp,
+                req_mask,
+                wire.TERRAIN_PASS_BIT_SOLID,
+                .Solid,
+                dim,
+                cam_x,
+                cam_y,
+                cam_z,
+                frustum,
+                mv_mat,
+                proj_mat,
+                atlas_tex,
+                lightmap_tex,
+                mut drawn_mask,
+                mut total_draws,
+            )
+            rt_gl_aux_render_one_terrain_pass(
+                mut tp,
+                req_mask,
+                wire.TERRAIN_PASS_BIT_CUTOUT_MIPPED,
+                .CutoutMipped,
+                dim,
+                cam_x,
+                cam_y,
+                cam_z,
+                frustum,
+                mv_mat,
+                proj_mat,
+                atlas_tex,
+                lightmap_tex,
+                mut drawn_mask,
+                mut total_draws,
+            )
+            rt_gl_aux_render_one_terrain_pass(
+                mut tp,
+                req_mask,
+                wire.TERRAIN_PASS_BIT_CUTOUT,
+                .Cutout,
+                dim,
+                cam_x,
+                cam_y,
+                cam_z,
+                frustum,
+                mv_mat,
+                proj_mat,
+                atlas_tex,
+                lightmap_tex,
+                mut drawn_mask,
+                mut total_draws,
+            )
+            rt_gl_aux_render_one_terrain_pass(
+                mut tp,
+                req_mask,
+                wire.TERRAIN_PASS_BIT_TRANSLUCENT,
+                .Translucent,
+                dim,
+                cam_x,
+                cam_y,
+                cam_z,
+                frustum,
+                mv_mat,
+                proj_mat,
+                atlas_tex,
+                lightmap_tex,
+                mut drawn_mask,
+                mut total_draws,
+            )
+        }
+        aux.terrain_pipe = .Some(move tp)
+    }
+    (drawn_mask, total_draws)
 }
 
 priv const RT_KEY_F1: u32 = 290u32

@@ -12723,3 +12723,458 @@ test "v78_rt_terrain_draw_pass_mask_zeroed_on_lifecycle_and_frame_begin" {
         }
     }
 }
+
+priv fn v85_small_terrain_cfg() -> gpu.TerrainPipelineConfig {
+    gpu.TerrainPipelineConfig {
+        max_sections: 256u64,
+        max_regions: 1u64,
+        shared_ebo_quads: 16u32,
+        max_cmds: 16u64,
+        max_batches: 4u64,
+        scratch_count: 1u64,
+        scratch_quads_per_bucket: 4u64,
+        region_initial_bytes: 80u32,
+        region_max_bytes: 80u32,
+        max_translucent_quads: 4u64,
+    }
+}
+
+priv fn v85_make_palette_8x1_vec(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let i: u32 = 0u32
+    while i < 8u32 {
+        let v: u8 = seed.wrapping_add(i.to_u8().wrapping_mul(13u8))
+        out.push(v)
+        out.push(v.wrapping_add(31u8))
+        out.push(v.wrapping_add(67u8))
+        out.push(255u8)
+        i += 1u32
+    }
+    out
+}
+
+priv fn v85_stage_all_gpu_v2_queues(mut b: HostBridge) {
+    b.pending_tex_uploads.push(marrow.TexUploadRgba8 {
+        tex_id: 1u32,
+        width: 8u32,
+        height: 1u32,
+        flags: 0u32,
+        rgba: v85_make_palette_8x1_vec(9u8),
+    })
+    b.pending_mesh_tex_binds.push(marrow.MeshTexBind { mesh_id: 1u32, tex_id: 1u32 })
+    b.pending_tex_deletes.push(2u32)
+    b.pending_terrain_regions.push(marrow.TerrainRegionSubmit {
+        pass_id: 0u8,
+        batch_bytes: Vec.filled<u8>(16u64, 0xABu8),
+    })
+    b.pending_terrain_host_pass_mask = 0x1Fu8
+    b.last_terrain_host_pass = 3u8
+    b.terrain_host_pass_active = true
+}
+
+priv fn v85_assert_gpu_v2_queues_cleared(b: HostBridge) {
+    assert b.pending_tex_uploads.len() == 0u64
+    assert b.pending_mesh_tex_binds.len() == 0u64
+    assert b.pending_tex_deletes.len() == 0u64
+    assert b.pending_terrain_regions.len() == 0u64
+    assert b.pending_terrain_host_pass_mask == 0u8
+    assert b.last_terrain_host_pass == 0xFFu8
+    assert !b.terrain_host_pass_active
+}
+
+test "v85_rt_terrain_host_pass_inactive_shutdown_and_tex_draw" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, 0u32)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 640u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 360u32)
+            raw_write_u32(f_addr + wire.HF_TERRAIN_ATLAS_TEX, 11u32)
+            raw_write_u32(f_addr + wire.HF_LIGHTMAP_TEX_ID, 12u32)
+            test_w6_write_identity_mat4(f_addr, wire.HF_GBUFFER_MV)
+            test_w6_write_identity_mat4(f_addr, wire.HF_GBUFFER_PROJ)
+
+            rt_shutdown()
+            ensure_slots()
+            // Offline reset during rt_init clears any stale GpuV2 queues.
+            let bh: u64 = bridge_handle()
+            let b_pre: HostBridge = std.hot.box_take<HostBridge>(bh)
+            v85_stage_all_gpu_v2_queues(mut b_pre)
+            std.hot.box_put<HostBridge>(bh, move b_pre)
+
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            v85_assert_gpu_v2_queues_cleared(b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+
+            // 1. terrain_pipe == .None keeps terrain_host_pass_active false and mask 0, clearing pending requests.
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b1.terrain_host_pass_active = true
+            b1.pending_terrain_host_pass_mask = 0x1Fu8
+            b1.pending_terrain_regions.push(marrow.TerrainRegionSubmit {
+                pass_id: 1u8,
+                batch_bytes: Vec.filled<u8>(8u64, 1u8),
+            })
+            std.hot.box_put<HostBridge>(bh, move b1)
+
+            let calls_none0: u64 = test_w6_mock_call_len(mock)
+            let _td0: u32 = rt_dispatch(f_addr, wire.HOOK_VESSEL_TERRAIN_DRAW)
+            assert test_w6_mock_call_len(mock) == calls_none0
+            assert raw_read_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+
+            let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !b2.terrain_host_pass_active
+            assert b2.pending_terrain_host_pass_mask == 0u8
+            assert b2.pending_terrain_regions.len() == 0u64
+            std.hot.box_put<HostBridge>(bh, move b2)
+
+            // 2. Initialized terrain_pipe with 0 resident sections keeps terrain_host_pass_active false.
+            let tp: gpu.VesselTerrainPipeline = gpu.VesselTerrainPipeline.with_config(v85_small_terrain_cfg())
+            assert gpu.VesselTerrainPipeline.init(mut tp, true)
+            assert tp.active_sections == 0u32
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let a0: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            a0.terrain_pipe = .Some(move tp)
+            std.hot.box_put<RtGlAux>(ah, move a0)
+
+            let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b3.terrain_host_pass_active = true
+            b3.pending_terrain_host_pass_mask = 1u8
+            std.hot.box_put<HostBridge>(bh, move b3)
+
+            let _td1: u32 = rt_dispatch(f_addr, wire.HOOK_VESSEL_TERRAIN_DRAW)
+            assert raw_read_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+            let b4: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !b4.terrain_host_pass_active
+            assert b4.pending_terrain_host_pass_mask == 0u8
+            std.hot.box_put<HostBridge>(bh, move b4)
+
+            // 3. Initialized terrain_pipe with active_sections > 0 activates host pass; 0 draws keeps mask 0.
+            let a1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let tp_opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+                mut a1.terrain_pipe,
+                .None,
+            )
+            if tp_opt is .Some(tp_act) {
+                tp_act.active_sections = 1u32
+                a1.terrain_pipe = .Some(move tp_act)
+            }
+            std.hot.box_put<RtGlAux>(ah, move a1)
+
+            let b5: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b5.pending_terrain_host_pass_mask = 0x1Fu8
+            std.hot.box_put<HostBridge>(bh, move b5)
+
+            let _td2: u32 = rt_dispatch(f_addr, wire.HOOK_VESSEL_TERRAIN_DRAW)
+            assert raw_read_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+            let b6: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b6.terrain_host_pass_active
+            assert b6.pending_terrain_host_pass_mask == 0u8
+            std.hot.box_put<HostBridge>(bh, move b6)
+
+            // 4. End-to-end 8x1 texture upload + mesh upload + bind drains on HOOK_WORLD_RENDER_INSTANCED.
+            let b7: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let m1: u32 = rt_mesh_upload_v32(mut b7, 0x8501u64, w7_make_tri_verts(), w7_make_tri_indices(), 0u32)
+            assert m1 != 0u32
+            b7.pending_tex_uploads.push(marrow.TexUploadRgba8 {
+                tex_id: 4u32,
+                width: 8u32,
+                height: 1u32,
+                flags: marrow.TEX_FLAG_NEAREST,
+                rgba: v85_make_palette_8x1_vec(33u8),
+            })
+            b7.pending_mesh_tex_binds.push(marrow.MeshTexBind { mesh_id: m1, tex_id: 4u32 })
+            std.hot.box_put<HostBridge>(bh, move b7)
+
+            let _wr: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            let a2: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let b3d_t4: u32 = match a2.batch3d_tex_map.lookup(4u32) { .Some(id) => id, .None => 0u32 }
+            let b3d_m1: u32 = match a2.batch3d_mesh_map.lookup(m1) { .Some(id) => id, .None => 0u32 }
+            assert b3d_t4 != 0u32 && b3d_m1 != 0u32
+            assert gpu.Batch3D.mesh_texture(a2.batch3d, b3d_m1) == b3d_t4
+            std.hot.box_put<RtGlAux>(ah, move a2)
+
+            // 5. rt_shutdown clears all 5 pending queues and destroys terrain_pipe without GL leaks.
+            let b8: HostBridge = std.hot.box_take<HostBridge>(bh)
+            v85_stage_all_gpu_v2_queues(mut b8)
+            std.hot.box_put<HostBridge>(bh, move b8)
+
+            rt_shutdown()
+            let b_end: HostBridge = std.hot.box_take<HostBridge>(bh)
+            v85_assert_gpu_v2_queues_cleared(b_end)
+            std.hot.box_put<HostBridge>(bh, move b_end)
+            let a_end: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a_end.terrain_pipe.is_none()
+            std.hot.box_put<RtGlAux>(ah, move a_end)
+            assert gl_api.mock_gl_is_balanced(mock)
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "v85_rt_block_break_committed_flag_and_no_place_leak" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(f_addr)
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            let mask: u64 = wire.HOOK_BLOCK_PLACE | wire.HOOK_BLOCK_BREAK | wire.HOOK_BLOCK_INTERACT
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            c0.loader.slots[slot.to_u64()].active = true
+            c0.loader.slots[slot.to_u64()].enabled = true
+            c0.loader.slots[slot.to_u64()].quarantined = false
+            c0.loader.slots[slot.to_u64()].dyn_slot = slot
+            c0.loader.slots[slot.to_u64()].hooks_mask = mask
+            c0.loader.active_hooks_mask = mask
+            b0.mods[slot.to_u64()].id = "v85_ev_mod"
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new_shared<W8MockEventDynState>(W8MockEventDynState {
+                slot: slot,
+                seen: Vec.new<W8EventRecord>(),
+            })
+            defer {
+                let _drop_sh: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            }
+
+            let (px, pyz): (i32, i32) = w8_pack_pos64_pair(4i32, 70i32, -3i32)
+
+            // 1. Queued HOOK_SERVER_TICK decodes bit 6 (64) to EV_FLAG_COMMITTED (8) strictly on EV_BLOCK_BREAK.
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 12u32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16, a: px, b: pyz, c: 1u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16 | 64u16, a: px, b: pyz, c: 2u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 3u16 | 8u16 | 16u16 | 32u16 | 64u16, a: px, b: pyz, c: 3u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16 | 32u16 | 64u16, a: px, b: pyz, c: 4u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 2u16 | 32u16 | 64u16, a: px, b: pyz, c: 5u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _st: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+            }
+            let s1: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s1.seen.len() == 5u64
+            assert s1.seen[0u64].ev.face == 5u8 && s1.seen[0u64].ev.flags == 0u32
+            assert s1.seen[1u64].ev.face == 5u8 && s1.seen[1u64].ev.flags == 8u32
+            assert s1.seen[2u64].ev.face == 3u8 && s1.seen[2u64].ev.flags == 15u32
+            assert s1.seen[3u64].hook_bit == wire.HOOK_BLOCK_PLACE && s1.seen[3u64].ev.flags == 0u32
+            assert s1.seen[4u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s1.seen[4u64].ev.flags == 0u32
+            s1.seen.clear()
+            std.hot.box_put<W8MockEventDynState>(sh, move s1)
+
+            // 2. Direct HOOK_BLOCK_BREAK ORs HF_INTERACT_FLAGS & 12 without leaking to place/interact.
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 8u32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 2u16 | 16u16, a: px, b: pyz, c: 6u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _d0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
+            }
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 0xFCu32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 2u16 | 8u16, a: px, b: pyz, c: 7u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _d1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
+            }
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 15u32)
+            provide { W8MockEventDyn(sh) } {
+                let _d2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
+            }
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 12u32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 32u16 | 64u16, a: px, b: pyz, c: 8u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 32u16 | 64u16, a: px, b: pyz, c: 9u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _d3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+                let _d4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_INTERACT)
+            }
+            let s2: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s2.seen.len() == 5u64
+            assert s2.seen[0u64].ev.flags == 9u32
+            assert s2.seen[1u64].ev.flags == 14u32
+            assert s2.seen[2u64].ev.flags == 15u32
+            assert s2.seen[3u64].hook_bit == wire.HOOK_BLOCK_PLACE && s2.seen[3u64].ev.flags == 0u32
+            assert s2.seen[4u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s2.seen[4u64].ev.flags == 0u32
+            std.hot.box_put<W8MockEventDynState>(sh, move s2)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct V85ClipLeakDynState {
+    pub slot_a: u32
+    pub slot_b: u32
+    pub seen_b_vis_insts: u32
+    pub seen_b_after_oob_insts: u32
+    pub b_calls: u32
+}
+
+priv layer V85ClipLeakDyn(sh: u64): ReloadDyn needs { RtC } {
+    fn is_loaded(slot: u32) -> i32 {
+        let st: V85ClipLeakDynState = std.hot.box_take<V85ClipLeakDynState>(sh)
+        let ok: bool = slot == st.slot_a || slot == st.slot_b
+        std.hot.box_put<V85ClipLeakDynState>(sh, move st)
+        if ok { 1i32 } else { 0i32 }
+    }
+    fn load_slot_ex(
+        _slot: u32,
+        _dll_bytes: [u8],
+        _shadow_bytes: [u8],
+        _expected_abi: i64,
+        _init_op: u64,
+        _init_a0: u64,
+        _init_a1: u64,
+        mut trap_out: [u8],
+    ) -> i32 {
+        mock_write_trap(mut trap_out, "")
+        -1i32
+    }
+    fn call(slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let st: V85ClipLeakDynState = std.hot.box_take<V85ClipLeakDynState>(sh)
+        let is_a: bool = slot == st.slot_a
+        let is_b: bool = slot == st.slot_b
+        std.hot.box_put<V85ClipLeakDynState>(sh, move st)
+        let uh: u64 = ui_handle()
+        if is_a && uh != 0u64 {
+            let ctx_a: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            // Attempt to pop the caller's outer clip and leak a disjoint root-layer clip.
+            ui.pop_clip(mut ctx_a)
+            let _leaked: u8 = ui.push_clip(mut ctx_a, marrow.rect(200.0f32, 200.0f32, 12.0f32, 12.0f32))
+            std.hot.box_put<ui.UiContext>(uh, move ctx_a)
+        } else if is_b && uh != 0u64 {
+            let ctx_b: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let before_n: u32 = ui.layer_inst_count(ctx_b, ui.LAYER_BASE)
+            ui.rect_fill(mut ctx_b, marrow.rect(10.0f32, 10.0f32, 20.0f32, 20.0f32), 0x00FF00FFu32, 0u8)
+            let mid_n: u32 = ui.layer_inst_count(ctx_b, ui.LAYER_BASE)
+            let _oob: u8 = ui.push_clip(mut ctx_b, marrow.rect(150.0f32, 150.0f32, 20.0f32, 20.0f32))
+            ui.rect_fill(mut ctx_b, marrow.rect(152.0f32, 152.0f32, 10.0f32, 10.0f32), 0xFF0000FFu32, 0u8)
+            let after_n: u32 = ui.layer_inst_count(ctx_b, ui.LAYER_BASE)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_b)
+            let st2: V85ClipLeakDynState = std.hot.box_take<V85ClipLeakDynState>(sh)
+            st2.seen_b_vis_insts = mid_n - before_n
+            st2.seen_b_after_oob_insts = after_n - mid_n
+            st2.b_calls += 1u32
+            std.hot.box_put<V85ClipLeakDynState>(sh, move st2)
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) {}
+}
+
+test "v85_rt_shadowed_bloodstream_log_flush_and_clip_scope" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { LiveGlDispatch } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // 1. Shadowed bloodstream log flush forwards state-change logs into agent logs.
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let bh: u64 = bridge_handle()
+            let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            let logs_before: u64 = core.agent.logs.len()
+            mods.bloodstream.last_pack_error = "v85 test shader error"
+            rt_flush_shadowed_bloodstream_logs(mut core, mut mods, bh)
+            assert core.agent.logs.len() > logs_before
+            let found_log: bool = false
+            let li: u64 = logs_before
+            while li < core.agent.logs.len() {
+                if core.agent.logs[li].mod_id == "bloodstream"
+                    && core.agent.logs[li].msg.contains("v85 test shader error")
+                {
+                    found_log = true
+                }
+                li += 1u64
+            }
+            assert found_log
+
+            // 2. Dynamic mod dispatch isolates root-layer clip leaks and preserves the host clip floor.
+            let slot_a: u32 = BUILTIN_MOD_COUNT
+            let slot_b: u32 = BUILTIN_MOD_COUNT + 1u32
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut core, mut b0, (slot_b + 1u32).to_u64())
+            while core.agent.mod_ids.len() <= slot_b.to_u64() {
+                core.agent.mod_ids.push("mod_${core.agent.mod_ids.len()}")
+            }
+            core.mod_count = slot_b + 1u32
+            core.agent.mod_ids[slot_a.to_u64()] = "clip_a"
+            core.agent.mod_ids[slot_b.to_u64()] = "clip_b"
+            core.dyn_hooks[slot_a.to_u64()] = wire.HOOK_HUD_2D
+            core.dyn_hooks[slot_b.to_u64()] = wire.HOOK_HUD_2D
+            core.agent.mod_enabled[slot_a.to_u64()] = true
+            core.agent.mod_enabled[slot_b.to_u64()] = true
+            sync_mod_tables(mut core, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            let uh: u64 = ui_handle()
+            let ctx0: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            ui.begin_frame_logical(mut ctx0, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            let _host_c: u8 = ui.push_clip(mut ctx0, marrow.rect(0.0f32, 0.0f32, 100.0f32, 100.0f32))
+            std.hot.box_put<ui.UiContext>(uh, move ctx0)
+
+            let sh: u64 = std.hot.box_new_shared<V85ClipLeakDynState>(V85ClipLeakDynState {
+                slot_a: slot_a,
+                slot_b: slot_b,
+                seen_b_vis_insts: 0u32,
+                seen_b_after_oob_insts: 99u32,
+                b_calls: 0u32,
+            })
+            defer {
+                let _drop_sh: V85ClipLeakDynState = std.hot.box_take<V85ClipLeakDynState>(sh)
+            }
+            provide { V85ClipLeakDyn(sh) } {
+                let _of: u32 = dispatch_dynamic_mods_with(mut core, f_addr, wire.HOOK_HUD_2D)
+            }
+            std.hot.box_put<BuiltinMods>(mh, move mods)
+            std.hot.box_put<RuntimeCore>(ch, move core)
+
+            let st_end: V85ClipLeakDynState = std.hot.box_take<V85ClipLeakDynState>(sh)
+            assert st_end.b_calls == 1u32
+            assert st_end.seen_b_vis_insts == 1u32
+            assert st_end.seen_b_after_oob_insts == 0u32
+            std.hot.box_put<V85ClipLeakDynState>(sh, move st_end)
+        }
+    }
+}

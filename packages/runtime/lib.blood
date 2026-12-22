@@ -16,8 +16,14 @@ priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
 // EventContext.flags / HF_INTERACT_FLAGS bit 2 for creative-mode EV_BLOCK_BREAK.
 priv const RT_EV_FLAG_CREATIVE: u32 = 4u32
+// EventContext.flags / HF_INTERACT_FLAGS bit 3 for committed, non-cancellable EV_BLOCK_BREAK.
+priv const RT_EV_FLAG_COMMITTED: u32 = 8u32
+// EventContext.flags / HF_INTERACT_FLAGS bits forwarded strictly on EV_BLOCK_BREAK (creative | committed = 12).
+priv const RT_EV_FLAG_BREAK_EXTRA_MASK: u32 = RT_EV_FLAG_CREATIVE | RT_EV_FLAG_COMMITTED
 // EventRecord.mods bit 5 (after face:3 | hand:1 | sneaking:1) for creative-mode EV_BLOCK_BREAK.
 priv const RT_EV_MOD_CREATIVE: u16 = 32u16
+// EventRecord.mods bit 6 (after creative bit 5) for committed EV_BLOCK_BREAK.
+priv const RT_EV_MOD_COMMITTED: u16 = 64u16
 
 /// Query opcode `14`: alias of `wire.QUERY_SHADER_STATE` returning the packed 124-byte
 /// little-endian active Bloodstream G-buffer and shadow state snapshot (`enabled: u8`,
@@ -110,6 +116,25 @@ priv fn write_terrain_draw_pass_mask(mut core: RuntimeCore, frame_addr: u64, mas
     if frame_addr != 0u64 {
         raw_write_u32(frame_addr + wire.HF_TERRAIN_DRAW_PASS_MASK, safe_mask)
     }
+}
+
+priv fn rt_clear_bridge_gpu_v2_queues(mut b: HostBridge) {
+    b.pending_tex_uploads.clear()
+    b.pending_mesh_tex_binds.clear()
+    b.pending_tex_deletes.clear()
+    b.pending_terrain_regions.clear()
+    b.pending_terrain_host_pass_mask = 0u8
+    b.last_terrain_host_pass = 0xFFu8
+    b.terrain_host_pass_active = false
+}
+
+priv fn rt_set_bridge_terrain_host_pass_active(bh: u64, active: bool) needs { RtC } {
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    b.terrain_host_pass_active = active
+    std.hot.box_put<HostBridge>(bh, move b)
 }
 
 /// Maximum number of `ChunkIngestRecord`s drained from `HF_MAIN_CHUNK_BUF_ADDR` per hook tick.
@@ -1373,12 +1398,14 @@ priv fn rt_decode_server_event(
         let hand: u8 = ((ev.mods >> 3u16) & 1u16).to_u8()
         let sneaking: bool = (ev.mods & 16u16) != 0u16
         let creative: bool = ev.kind == wire.EV_BLOCK_BREAK && (ev.mods & RT_EV_MOD_CREATIVE) != 0u16
+        let committed: bool = ev.kind == wire.EV_BLOCK_BREAK && (ev.mods & RT_EV_MOD_COMMITTED) != 0u16
         ctx.hook_id = rt_hook_bit_to_id(hook_bit)
         ctx.face = if face_raw <= 5u8 { face_raw } else { 0u8 }
         ctx.hand = hand
         ctx.flags = (if sneaking { 1u32 } else { 0u32 })
             | (hand.to_u32() << 1u32)
             | (if creative { RT_EV_FLAG_CREATIVE } else { 0u32 })
+            | (if committed { RT_EV_FLAG_COMMITTED } else { 0u32 })
         ctx.x = x
         ctx.y = y
         ctx.z = z
@@ -2378,7 +2405,18 @@ priv fn prepare_dynamic_mod_context(core: RuntimeCore, slot: u32, hook_bit: u64)
     label
 }
 
-priv fn clear_dynamic_mod_context(hook_bit: u64) needs { RtC } {
+priv fn rt_save_ui_clip_scope() -> ui.ClipScope needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return ui.ClipScope.none()
+    }
+    let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    let scope: ui.ClipScope = ui.save_clip_scope(mut ctx)
+    std.hot.box_put<ui.UiContext>(uh, move ctx)
+    scope
+}
+
+priv fn clear_dynamic_mod_context_with_scope(hook_bit: u64, scope: ui.ClipScope) needs { RtC } {
     set_active_mod_slot_and_id(NO_ACTIVE_MOD_SLOT, "runtime")
     let uh: u64 = ui_handle()
     if uh == 0u64 {
@@ -2390,6 +2428,11 @@ priv fn clear_dynamic_mod_context(hook_bit: u64) needs { RtC } {
         ui.set_owner_mod(mut ctx, "")
     }
     ui.reset_layer(mut ctx)
+    ui.restore_clip_scope(mut ctx, scope)
+}
+
+priv fn clear_dynamic_mod_context(hook_bit: u64) needs { RtC } {
+    clear_dynamic_mod_context_with_scope(hook_bit, ui.ClipScope.none())
 }
 
 priv fn ui_has_focused_input() -> bool needs { RtC } {
@@ -3448,9 +3491,26 @@ priv fn rt_sync_shadowed_bloodstream_tick(
     if bh != 0u64 {
         let b_c: HostBridge = std.hot.box_take<HostBridge>(bh)
         rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b_c)
-        flush_pending_logs_from_bridge(mut core, mut b_c)
         std.hot.box_put<HostBridge>(bh, move b_c)
+        rt_flush_shadowed_bloodstream_logs(mut core, mut mods, bh)
     }
+}
+
+priv fn rt_flush_shadowed_bloodstream_logs(
+    mut core: RuntimeCore,
+    mut mods: BuiltinMods,
+    bh: u64,
+) needs { sys.SysC, RtC } {
+    if bh == 0u64 {
+        return
+    }
+    set_active_mod_id("bloodstream")
+    provide { RuntimeHost(bh) } {
+        bloodstream.bs_flush_host_logs(mut mods.bloodstream)
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    flush_pending_logs_from_bridge(mut core, mut b)
+    std.hot.box_put<HostBridge>(bh, move b)
 }
 
 priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, RtC, ReloadDyn } {
@@ -3487,10 +3547,11 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
             {
                 let slot_u: u32 = li.to_u32()
                 let dslot: u32 = core.loader.slots[li].dyn_slot
+                let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
                 let mid: str = prepare_dynamic_mod_context(core, slot_u, hook_bit)
                 trap_buf[0u64] = 0u8
                 let _rc: i64 = ReloadDyn.call(dslot, wire.BMOD_OP_DISPATCH, frame_addr, hook_bit, mut trap_buf)
-                clear_dynamic_mod_context(hook_bit)
+                clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
                 if trap_buf[0u64] != 0u8 {
                     let msg: str = cbuf_to_str(trap_buf)
                     core.last_error = msg.clone()
@@ -3514,10 +3575,11 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
             && !agent.is_mod_quarantined(core.agent, slot)
             && ReloadDyn.is_loaded(slot) != 0i32
         {
+            let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
             let mid: str = prepare_dynamic_mod_context(core, slot, hook_bit)
             trap_buf[0u64] = 0u8
             let _rc: i64 = ReloadDyn.call(slot, wire.BMOD_OP_DISPATCH, frame_addr, hook_bit, mut trap_buf)
-            clear_dynamic_mod_context(hook_bit)
+            clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
             if trap_buf[0u64] != 0u8 {
                 let msg: str = cbuf_to_str(trap_buf)
                 core.last_error = msg.clone()
@@ -3635,6 +3697,7 @@ priv fn dispatch_dynamic_mods_with(
             {
                 let slot_u: u32 = li.to_u32()
                 let dslot: u32 = core.loader.slots[li].dyn_slot
+                let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
                 let mid: str = prepare_dynamic_mod_context(core, slot_u, hook_bit)
                 trap_buf[0u64] = 0u8
                 let t0: u64 = std.sys.Clock.now()
@@ -3646,7 +3709,7 @@ priv fn dispatch_dynamic_mods_with(
                     mut trap_buf,
                 )
                 let t1: u64 = std.sys.Clock.now()
-                clear_dynamic_mod_context(hook_bit)
+                clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
                 let dur: u64 = elapsed_us(t0, t1)
                 let dur_u32: u32 = if dur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dur.to_u32() }
                 core.loader.slots[li].last_us = dur_u32
@@ -3676,6 +3739,7 @@ priv fn dispatch_dynamic_mods_with(
             && !agent.is_mod_quarantined(core.agent, slot)
             && ReloadDyn.is_loaded(slot) != 0i32
         {
+            let clip_scope: ui.ClipScope = rt_save_ui_clip_scope()
             let mid: str = prepare_dynamic_mod_context(core, slot, hook_bit)
             trap_buf[0u64] = 0u8
             let t0: u64 = std.sys.Clock.now()
@@ -3687,7 +3751,7 @@ priv fn dispatch_dynamic_mods_with(
                 mut trap_buf,
             )
             let t1: u64 = std.sys.Clock.now()
-            clear_dynamic_mod_context(hook_bit)
+            clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
             record_mod_timing(mut core, slot, t0, t1, false)
             if trap_buf[0u64] != 0u8 {
                 let msg: str = cbuf_to_str(trap_buf)
@@ -5830,6 +5894,12 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     clear_particle_queues(mut core)
     core.particles.staging.clear()
     rt_gl_aux_reset_offline()
+    let bh_init: u64 = bridge_handle()
+    if bh_init != 0u64 {
+        let b_init: HostBridge = std.hot.box_take<HostBridge>(bh_init)
+        rt_clear_bridge_gpu_v2_queues(mut b_init)
+        std.hot.box_put<HostBridge>(bh_init, move b_init)
+    }
 
     if core.game_dir.len() > 0u64 {
         let sd: str = default_shadow_dir(core.game_dir)
@@ -6108,6 +6178,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.sim.bone_uploads.clear()
     b.pending_mesh_uploads.clear()
     b.pending_mesh_unregisters.clear()
+    rt_clear_bridge_gpu_v2_queues(mut b)
     b.extra_content_packs.clear()
     b.block_hash_by_def_id.clear()
     b.dyn_paths.clear()
@@ -6206,6 +6277,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         core.frame_begin_ns = t_start
         core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
+        rt_set_bridge_terrain_host_pass_active(bh, rt_gl_aux_terrain_pipe_active(core.gl_ready))
         let dt_frame: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
         if builtin_active(core, 1u32) {
             vitals.record_frame(mut mods.vitals, dt_frame)
@@ -6540,6 +6612,64 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
         }
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
+    } else if hook_bit == wire.HOOK_VESSEL_TERRAIN_DRAW {
+        maybe_init_gl(mut core, false)
+        let tp_active: bool = rt_gl_aux_terrain_pipe_active(core.gl_ready)
+        rt_set_bridge_terrain_host_pass_active(bh, tp_active)
+        let has_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
+        if has_dyn {
+            sync_bridge_from_core(mut core, false, false, frame_addr)
+            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+        }
+        dyn_dispatched = true
+        let b_tp: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let req_mask: u32 = b_tp.pending_terrain_host_pass_mask.to_u32()
+        b_tp.pending_terrain_host_pass_mask = 0u8
+        if b_tp.pending_terrain_regions.len() > 0u64 {
+            b_tp.pending_terrain_regions.clear()
+        }
+        std.hot.box_put<HostBridge>(bh, move b_tp)
+        if req_mask != 0u32 && tp_active {
+            let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
+            let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
+            let dim: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
+            let cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
+            let cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
+            let cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
+            let raw_mv: math.M4 = math.m4_read_le(core.frame.bytes, wire.HF_GBUFFER_MV)
+            let raw_proj: math.M4 = math.m4_read_le(core.frame.bytes, wire.HF_GBUFFER_PROJ)
+            let mv_ok: bool = rt_m4_is_finite(raw_mv) && !rt_is_zero_mat4(raw_mv)
+            let proj_ok: bool = rt_m4_is_finite(raw_proj) && !rt_is_zero_mat4(raw_proj)
+            let mv_mat: math.M4 = if mv_ok { raw_mv } else { math.m4_identity() }
+            let proj_mat: math.M4 = if proj_ok { raw_proj } else { math.m4_identity() }
+            let frustum: math.Frustum = if mv_ok && proj_ok {
+                math.frustum_from_vp(math.m4_mul(proj_mat, mv_mat))
+            } else {
+                gpu.frustum_open_all()
+            }
+            let (drawn_mask, total_draws): (u32, u32) = rt_gl_aux_render_terrain_passes(
+                req_mask,
+                dim,
+                cam_x,
+                cam_y,
+                cam_z,
+                frustum,
+                mv_mat,
+                proj_mat,
+                atlas_tex,
+                lightmap_tex,
+            )
+            if drawn_mask != 0u32 {
+                let prev_mask: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_DRAW_PASS_MASK)
+                write_terrain_draw_pass_mask(mut core, frame_addr, prev_mask | drawn_mask)
+            }
+            if total_draws > 0u32 {
+                agent.record_draw_calls(mut core.agent, total_draws)
+            }
+        }
+        if has_dyn {
+            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        }
     } else if hook_bit == wire.HOOK_WORLD_SHADOW {
         if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {
             if rt_resolve_gbuffer_stage_program(mods.bloodstream.pass_rt, "shadow") != 0u32 {
@@ -6607,6 +6737,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 mcol,
                 mdep,
             )
+            if !builtin_active(core, 0u32) {
+                rt_flush_shadowed_bloodstream_logs(mut core, mut mods, bh)
+            }
             core.agent.last_gpu_ns = gpu_ns
             if gpu_ns > 0u64 {
                 let gus: u64 = gpu_ns / 1000u64
@@ -6916,7 +7049,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 .Some(ev) => {
                     let decoded: marrow.EventContext = rt_decode_server_event(ev, core.frame.bytes, frame_player, core.clot_addrs, core.clot_lens, core.clot_gens).1
                     if want_kind == wire.EV_BLOCK_BREAK {
-                        decoded.flags = decoded.flags | (wire.get_u32_le(core.frame.bytes, wire.HF_INTERACT_FLAGS) & RT_EV_FLAG_CREATIVE)
+                        decoded.flags = decoded.flags | (wire.get_u32_le(core.frame.bytes, wire.HF_INTERACT_FLAGS) & RT_EV_FLAG_BREAK_EXTRA_MASK)
                     }
                     decoded
                 },
