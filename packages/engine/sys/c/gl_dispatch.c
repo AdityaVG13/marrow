@@ -354,6 +354,8 @@ typedef struct MsysGlProcs {
     GLint (MSYS_GLAPI *GetUniformLocation)(GLuint, const GLchar *);
     void (MSYS_GLAPI *Uniform1i)(GLint, GLint);
     void (MSYS_GLAPI *Uniform1iv)(GLint, GLsizei, const GLint *);
+    void (MSYS_GLAPI *Uniform2iv)(GLint, GLsizei, const GLint *);
+    void (MSYS_GLAPI *Uniform1fv)(GLint, GLsizei, const GLfloat *);
     void (MSYS_GLAPI *Uniform2fv)(GLint, GLsizei, const GLfloat *);
     void (MSYS_GLAPI *Uniform3fv)(GLint, GLsizei, const GLfloat *);
     void (MSYS_GLAPI *Uniform4f)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
@@ -2020,6 +2022,8 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(GetUniformLocation);
     LOAD_GL(Uniform1i);
     LOAD_GL(Uniform1iv);
+    LOAD_GL(Uniform2iv);
+    LOAD_GL(Uniform1fv);
     LOAD_GL(Uniform2fv);
     LOAD_GL(Uniform3fv);
     LOAD_GL(Uniform4f);
@@ -2694,6 +2698,12 @@ void msys_gl_set_blend(
     }
 }
 
+void msys_gl_set_depth_state(int32_t test_enabled, int32_t write_mask) {
+    if (!g_gl.ready) return;
+    msys_cache_set_cap(GL_DEPTH_TEST, test_enabled != 0 ? GL_TRUE : GL_FALSE);
+    msys_cache_depth_mask(write_mask != 0 ? GL_TRUE : GL_FALSE);
+}
+
 int32_t msys_gl_set_draw_buffer_blend(
     uint32_t buf_slot,
     int32_t enabled,
@@ -3190,6 +3200,20 @@ void msys_gl_uniform_1iv(int32_t loc, const int32_t *vals, size_t count) {
     GLsizei n = msys_uniform_elem_count(count, 1u, sizeof(int32_t));
     if (n <= 0) return;
     g_gl.Uniform1iv((GLint)loc, n, (const GLint *)vals);
+}
+
+void msys_gl_uniform_2iv(int32_t loc, const int32_t *vals, size_t count) {
+    if (!g_gl.ready || loc < 0 || !vals || !g_gl.Uniform2iv) return;
+    GLsizei n = msys_uniform_elem_count(count, 2u, sizeof(int32_t));
+    if (n <= 0) return;
+    g_gl.Uniform2iv((GLint)loc, n, (const GLint *)vals);
+}
+
+void msys_gl_uniform_1fv(int32_t loc, const float *vals, size_t count) {
+    if (!g_gl.ready || loc < 0 || !vals || !g_gl.Uniform1fv) return;
+    GLsizei n = msys_uniform_elem_count(count, 1u, sizeof(float));
+    if (n <= 0) return;
+    g_gl.Uniform1fv((GLint)loc, n, vals);
 }
 
 void msys_gl_uniform_2fv(int32_t loc, const float *vals, size_t count) {

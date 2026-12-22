@@ -690,21 +690,22 @@ pub fn laserio_handle_block_interact(
     }
 }
 
-/// Streams tightly packed `48`-byte `gpu.BeamSegment` records (`gpu.BEAM_SEGMENT_BYTES`)
+/// Emits tightly packed `48`-byte `gpu.BeamSegment` records (`gpu.BEAM_SEGMENT_BYTES`)
 /// into `out_buf` for all live, loaded local links in `dim`, paired
-/// `LaserConnectorAdv` quantum stubs in `dim`, and active card face sub-beams in `dim`.
+/// `LaserConnectorAdv` quantum stubs in `dim`, and active card face sub-beams in `dim`,
+/// forwarding live `partial_tick` (`[0.0, 1.0]`) and `holding_wrench` alpha boost state.
 ///
-/// Strictly zero heap allocations with no fixed link staging limit (bounded only
-/// by `out_buf.len()`). Leaves `gpu.BEAM_XRAY_DASH` unset so solid world geometry
-/// occludes every beam against the hardware depth buffer, and returns the count
-/// of `gpu.BeamSegment` records written (`returned.to_u64() * gpu.BEAM_SEGMENT_BYTES`
-/// bytes occupied in `out_buf`).
-pub fn laserio_emit_live_world_beams(
+/// Strictly zero heap allocations (bounded only by `out_buf.len()`). Leaves
+/// `gpu.BEAM_XRAY_DASH` unset so solid world geometry occludes every beam against the
+/// hardware depth buffer.
+pub fn laserio_emit_live_world_beams_ex(
     w: LaserWorld,
     dim: i32,
     cam_x: f64,
     cam_y: f64,
     cam_z: f64,
+    partial_tick: f32,
+    holding_wrench: bool,
     mut out_buf: [u8],
 ) -> u32 {
     let max_segs_u64: u64 = out_buf.len() / gpu.BEAM_SEGMENT_BYTES
@@ -716,8 +717,13 @@ pub fn laserio_emit_live_world_beams(
     } else {
         max_segs_u64.to_u32()
     }
+    let safe_pt: f32 = if std.f32.is_finite(partial_tick) {
+        math.clamp01(partial_tick)
+    } else {
+        0.0f32
+    }
     let cam_pos: [f64; 3] = [cam_x, cam_y, cam_z]
-    let world_time: f32 = w.tick_count.to_f32()
+    let world_time: f32 = w.tick_count.to_f32() + safe_pt
     let written: u32 = 0u32
     let node_u8: u8 = BLK_LASER_NODE.to_u8()
     let adv_u8: u8 = BLK_LASER_CONNECTOR_ADV.to_u8()
@@ -739,7 +745,7 @@ pub fn laserio_emit_live_world_beams(
                 if w.grid.node_dim[lu] == dim && w.grid.node_dim[hu] == dim {
                     let link: BeamLink = lbr_build_beam_link(w, lo, hi, node_u8)
                     let off: u64 = written.to_u64() * gpu.BEAM_SEGMENT_BYTES
-                    written += emit_link_beam(mut out_buf, off, link, cam_pos, world_time, false)
+                    written += emit_link_beam(mut out_buf, off, link, cam_pos, world_time, holding_wrench)
                 }
             }
         }
@@ -765,7 +771,7 @@ pub fn laserio_emit_live_world_beams(
                 has_partner: true,
             }
             let off: u64 = written.to_u64() * gpu.BEAM_SEGMENT_BYTES
-            written += emit_adv_quantum_beam(mut out_buf, off, spec, cam_pos, w.tick_count, 0.0f32, false)
+            written += emit_adv_quantum_beam(mut out_buf, off, spec, cam_pos, w.tick_count, safe_pt, holding_wrench)
         }
         ni += 1u64
     }
@@ -814,4 +820,374 @@ pub fn laserio_emit_live_world_beams(
     }
 
     written
+}
+
+/// Streams tightly packed `48`-byte `gpu.BeamSegment` records (`gpu.BEAM_SEGMENT_BYTES`)
+/// into `out_buf` for all live, loaded local links in `dim`, paired
+/// `LaserConnectorAdv` quantum stubs in `dim`, and active card face sub-beams in `dim`.
+///
+/// Backwards-compatible wrapper around `laserio_emit_live_world_beams_ex` using
+/// `partial_tick = 0.0` and `holding_wrench = false`. Strictly zero heap allocations.
+pub fn laserio_emit_live_world_beams(
+    w: LaserWorld,
+    dim: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mut out_buf: [u8],
+) -> u32 {
+    laserio_emit_live_world_beams_ex(w, dim, cam_x, cam_y, cam_z, 0.0f32, false, mut out_buf)
+}
+
+// ---------------------------------------------------------------------------
+// SDK v2 Camera Staging, Player Inventory Bridge & Redstone Override Keys
+// ---------------------------------------------------------------------------
+
+/// `marrow.Save` blob key storing the host-staged render camera pose (`"LIOCAM01"`).
+pub const LASERIO_SAVE_KEY_CAMERA: u64 = 0x4C49_4F43_414D_3031u64
+
+/// `marrow.Save` blob key storing `LaserWorldV2.redstone_set` power overrides (`"LIORST01"`).
+pub const LASERIO_SAVE_KEY_REDSTONE: u64 = 0x4C49_4F52_5354_3031u64
+
+/// Base encoded byte length of a `LaserRenderCamera` blob (`magic + dim + x + y + z = 32 B`).
+pub const LASERIO_CAMERA_BLOB_BYTES: u64 = 32u64
+
+/// Extended encoded byte length of a `LaserRenderCamera` blob including `partial_tick` and
+/// `selected_hotbar` (`40 B`).
+pub const LASERIO_CAMERA_BLOB_EX_BYTES: u64 = 40u64
+
+priv const LBR_MAGIC_CAM: u32 = 0x4D41_434Cu32
+
+/// Number of vanilla player hotbar slots (`0..9`).
+pub const LASERIO_PLAYER_HOTBAR_SLOTS: u16 = 9u16
+
+/// Number of vanilla player main storage slots (`9..36`).
+pub const LASERIO_PLAYER_MAIN_SLOTS: u16 = 27u16
+
+/// Total standard player inventory slots mirrored in container screens (`27 + 9 = 36`).
+pub const LASERIO_PLAYER_INV_SLOTS: u16 = 36u16
+
+/// Vanilla player offhand slot index (`40`).
+pub const LASERIO_PLAYER_OFFHAND_SLOT: u16 = 40u16
+
+/// Total mirrored vanilla player inventory slots (`0..9` hotbar, `9..36` main, `36..40` armor, `40` offhand).
+pub const LASERIO_PLAYER_SLOT_MAX: u16 = 41u16
+
+/// Compact camera pose snapshot staged by the host or client for `on_world_render_instanced`.
+@derive(Copy, Eq)
+pub struct LaserRenderCamera {
+    /// Active dimension identifier.
+    pub dim: i32,
+    /// Camera world-space X coordinate in blocks.
+    pub x: f64,
+    /// Camera world-space Y coordinate in blocks.
+    pub y: f64,
+    /// Camera world-space Z coordinate in blocks.
+    pub z: f64,
+    /// Sub-tick interpolation factor clamped to `[0.0, 1.0]`.
+    pub partial_tick: f32,
+    /// Currently selected hotbar slot (`0..=8`).
+    pub selected_hotbar: u8,
+}
+
+/// Encodes `cam` into a 40-byte little-endian `LaserRenderCamera` blob (`LASERIO_SAVE_KEY_CAMERA`).
+pub fn encode_laserio_camera(cam: LaserRenderCamera) -> [u8; 40] {
+    let out: [u8; 40] = [0u8; 40]
+    let pt: f32 = if std.f32.is_finite(cam.partial_tick) { math.clamp01(cam.partial_tick) } else { 0.0f32 }
+    let hot: u8 = if cam.selected_hotbar < 9u8 { cam.selected_hotbar } else { 0u8 }
+    wire.put_u32_le(mut out, 0u64, LBR_MAGIC_CAM)
+    wire.put_i32_le(mut out, 4u64, cam.dim)
+    wire.put_u64_le(mut out, 8u64, cam.x.to_bits())
+    wire.put_u64_le(mut out, 16u64, cam.y.to_bits())
+    wire.put_u64_le(mut out, 24u64, cam.z.to_bits())
+    wire.put_u32_le(mut out, 32u64, pt.to_bits())
+    out[36u64] = hot
+    out
+}
+
+/// Decodes a 32-byte or 40-byte `LaserRenderCamera` blob, returning `.None` if malformed or non-finite.
+pub fn decode_laserio_camera(raw: [u8]) -> Option<LaserRenderCamera> {
+    if raw.len() < LASERIO_CAMERA_BLOB_BYTES || wire.get_u32_le(raw, 0u64) != LBR_MAGIC_CAM {
+        return .None
+    }
+    let dim: i32 = wire.get_i32_le(raw, 4u64)
+    let x: f64 = wire.get_f64_le(raw, 8u64)
+    let y: f64 = wire.get_f64_le(raw, 16u64)
+    let z: f64 = wire.get_f64_le(raw, 24u64)
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return .None
+    }
+    let pt: f32 = if raw.len() >= LASERIO_CAMERA_BLOB_EX_BYTES {
+        let p_raw: f32 = wire.get_f32_le(raw, 32u64)
+        if std.f32.is_finite(p_raw) { math.clamp01(p_raw) } else { 0.0f32 }
+    } else {
+        0.0f32
+    }
+    let hot: u8 = if raw.len() >= LASERIO_CAMERA_BLOB_EX_BYTES && raw[36u64] < 9u8 {
+        raw[36u64]
+    } else {
+        0u8
+    }
+    .Some(LaserRenderCamera { dim, x, y, z, partial_tick: pt, selected_hotbar: hot })
+}
+
+/// Resolves a `resource.ResourceKey` to its LaserIO `ITEM_*` ID (`1..=17`), ignoring `meta_id`.
+pub fn laserio_item_id_from_resource_key(key: resource.ResourceKey) -> Option<u32> {
+    if resource.key_is_empty(key) {
+        return .None
+    }
+    let id: u32 = 1u32
+    while id <= ITEM_COUNT {
+        let ck: content.CanonicalKey = mod_item_canonical_key(id)
+        if resource_key_matches_canonical(key, ck) || key.bits == ck.id_hash {
+            return .Some(id)
+        }
+        id += 1u32
+    }
+    .None
+}
+
+/// Resolves a `resource.ResourceKey` to its LaserIO `BLK_*` ID (`1..=3`), ignoring `meta_id`.
+pub fn laserio_block_id_from_resource_key(key: resource.ResourceKey) -> Option<u32> {
+    if resource.key_is_empty(key) {
+        return .None
+    }
+    let id: u32 = 1u32
+    while id <= BLOCK_COUNT {
+        let ck_b: content.CanonicalKey = mod_block_canonical_key(id)
+        let reg: str = block_registry_id(id)
+        let ck_i: content.CanonicalKey = content.CanonicalKey.parse(content.RES_KIND_ITEM, reg)
+        if resource_key_matches_canonical(key, ck_b)
+            || resource_key_matches_canonical(key, ck_i)
+            || key.bits == ck_b.id_hash
+        {
+            return .Some(id)
+        }
+        id += 1u32
+    }
+    .None
+}
+
+/// Returns the maximum player-inventory stack size for `key` (`1` for cards/tools/holder, `64` otherwise).
+pub fn laserio_resource_key_max_stack(key: resource.ResourceKey) -> i64 {
+    match laserio_item_id_from_resource_key(key) {
+        .Some(id) => {
+            let m: u8 = item_max_stack(id)
+            if m == 0u8 { 64i64 } else { m.to_i64() }
+        }
+        .None => 64i64,
+    }
+}
+
+/// Returns `true` when `sh` is a non-empty `laserio:laser_wrench` stack (any `meta_id`).
+pub fn laserio_stack_is_wrench(sh: marrow.StackHandle) -> bool {
+    if marrow.stack_handle_is_empty(sh) {
+        return false
+    }
+    match laserio_item_id_from_resource_key(sh.key) {
+        .Some(id) => id == ITEM_LASER_WRENCH,
+        .None => false,
+    }
+}
+
+/// Returns `true` when `sh` is a non-empty `laserio:card_holder` stack (any `meta_id`).
+pub fn laserio_stack_is_card_holder(sh: marrow.StackHandle) -> bool {
+    if marrow.stack_handle_is_empty(sh) {
+        return false
+    }
+    match laserio_item_id_from_resource_key(sh.key) {
+        .Some(id) => id == ITEM_CARD_HOLDER,
+        .None => false,
+    }
+}
+
+/// Returns `true` when `player_id` holds `laserio:laser_wrench` in `selected_hotbar` (`0..=8`)
+/// or the offhand slot (`40`).
+pub fn laserio_player_holding_wrench(player_id: u32, selected_hotbar: u8) -> bool needs { marrow.WorldRead } {
+    let main_slot: u16 = if selected_hotbar < 9u8 { selected_hotbar.to_u16() } else { 0u16 }
+    if laserio_stack_is_wrench(marrow.WorldRead.player_slot_get(player_id, main_slot)) {
+        return true
+    }
+    laserio_stack_is_wrench(marrow.WorldRead.player_slot_get(player_id, LASERIO_PLAYER_OFFHAND_SLOT))
+}
+
+/// Returns `true` when `player_id` carries at least one `laserio:card_holder` in hotbar,
+/// main inventory (`0..36`), or offhand (`40`).
+pub fn laserio_player_has_card_holder(player_id: u32) -> bool needs { marrow.WorldRead } {
+    let slot: u16 = 0u16
+    while slot < LASERIO_PLAYER_INV_SLOTS {
+        if laserio_stack_is_card_holder(marrow.WorldRead.player_slot_get(player_id, slot)) {
+            return true
+        }
+        slot += 1u16
+    }
+    laserio_stack_is_card_holder(marrow.WorldRead.player_slot_get(player_id, LASERIO_PLAYER_OFFHAND_SLOT))
+}
+
+/// Converts a 36-slot container-session player offset (`0..27` main, `27..36` hotbar)
+/// to the vanilla player inventory slot index (`9..36` main, `0..9` hotbar).
+pub fn laserio_session_inv_to_player_slot(offset: u16) -> u16 {
+    if offset < LASERIO_PLAYER_MAIN_SLOTS {
+        LASERIO_PLAYER_HOTBAR_SLOTS + offset
+    } else if offset < LASERIO_PLAYER_INV_SLOTS {
+        offset - LASERIO_PLAYER_MAIN_SLOTS
+    } else {
+        0u16
+    }
+}
+
+/// Converts a vanilla player inventory slot index (`0..9` hotbar, `9..36` main) to the
+/// 36-slot container-session player offset (`27..36` hotbar, `0..27` main).
+pub fn laserio_player_slot_to_session_inv(inv_slot: u16) -> Option<u16> {
+    if inv_slot < LASERIO_PLAYER_HOTBAR_SLOTS {
+        .Some(LASERIO_PLAYER_MAIN_SLOTS + inv_slot)
+    } else if inv_slot < LASERIO_PLAYER_INV_SLOTS {
+        .Some(inv_slot - LASERIO_PLAYER_HOTBAR_SLOTS)
+    } else {
+        .None
+    }
+}
+
+/// Converts a `marrow.StackHandle` into a `storage.SlotStack`, normalizing LaserIO items to
+/// their canonical `mod_item_hash` so `ContainerSession` tag filters match while preserving `meta_id`.
+pub fn laserio_stack_handle_to_slot(sh: marrow.StackHandle) -> storage.SlotStack {
+    if marrow.stack_handle_is_empty(sh) {
+        return storage.SlotStack.empty()
+    }
+    let cnt: i32 = if sh.amount > 2_147_483_647i64 { 2_147_483_647i32 } else { sh.amount.to_i32() }
+    let meta_id: u32 = resource_key_meta_id(sh.key)
+    match laserio_item_id_from_resource_key(sh.key) {
+        .Some(id) => {
+            let ms: i32 = item_max_stack(id).to_i32()
+            return storage.SlotStack.new(mod_item_hash(id), cnt, if ms > 0i32 { ms } else { 64i32 }, meta_id)
+        }
+        .None => {}
+    }
+    match laserio_block_id_from_resource_key(sh.key) {
+        .Some(bid) => {
+            return storage.SlotStack.new(mod_block_hash(bid), cnt, 64i32, meta_id)
+        }
+        .None => {}
+    }
+    let base: u64 = resource.key_base(sh.key).bits
+    let h: u64 = if base != 0u64 { base } else { sh.key.bits }
+    storage.SlotStack.new(h, cnt, 64i32, meta_id)
+}
+
+/// Converts a `storage.SlotStack` back into a `marrow.StackHandle`, preserving LaserIO
+/// canonical keys and `meta_id` losslessly across round-trips.
+pub fn laserio_slot_to_stack_handle(slot: storage.SlotStack) -> marrow.StackHandle {
+    if storage.SlotStack.is_empty(slot) {
+        return marrow.stack_handle_empty()
+    }
+    match mod_item_id_from_hash(slot.item_hash) {
+        .Some(id) => {
+            return marrow.StackHandle {
+                key: mod_item_resource_key(id, slot.meta_id),
+                amount: slot.count.to_i64(),
+                aux_val: slot.meta_id.to_u64(),
+            }
+        }
+        .None => {}
+    }
+    if slot.item_hash == mod_block_hash(BLK_LASER_NODE) {
+        return marrow.StackHandle {
+            key: canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_node"), slot.meta_id),
+            amount: slot.count.to_i64(),
+            aux_val: slot.meta_id.to_u64(),
+        }
+    } else if slot.item_hash == mod_block_hash(BLK_LASER_CONNECTOR) {
+        return marrow.StackHandle {
+            key: canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_connector"), slot.meta_id),
+            amount: slot.count.to_i64(),
+            aux_val: slot.meta_id.to_u64(),
+        }
+    } else if slot.item_hash == mod_block_hash(BLK_LASER_CONNECTOR_ADV) {
+        return marrow.StackHandle {
+            key: canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_connector_advanced"), slot.meta_id),
+            amount: slot.count.to_i64(),
+            aux_val: slot.meta_id.to_u64(),
+        }
+    }
+    let rk: resource.ResourceKey = resource_key_with_meta_id(resource.key_from_bits(slot.item_hash), slot.meta_id)
+    marrow.StackHandle { key: rk, amount: slot.count.to_i64(), aux_val: slot.meta_id.to_u64() }
+}
+
+priv fn lbr_player_exists(player_id: u32) -> bool needs { marrow.WorldRead } {
+    let ids: [u32; 64] = [0u32; 64]
+    let n: u32 = marrow.WorldRead.player_list(mut ids)
+    let lim: u64 = if n.to_u64() < ids.len() { n.to_u64() } else { ids.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        if ids[i] == player_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Inserts (`signed_delta > 0`) or extracts (`signed_delta < 0`) `key` against player
+/// inventory `slot` (`0..41`) via `marrow.WorldRead` and `marrow.WorldWrite`.
+///
+/// Enforces stack limits, exact `ResourceKey` matching (including `meta_id`), `I64_MIN`
+/// safety, and fail-closed rollback when `WorldWrite.set_player_slot` returns `false`,
+/// guaranteeing zero dupes and zero voids.
+pub fn laserio_player_inv_transfer(
+    player_id: u32,
+    slot: u16,
+    key: resource.ResourceKey,
+    signed_delta: i64,
+    simulate: bool,
+) -> marrow.TransferResult needs { marrow.WorldRead, marrow.WorldWrite } {
+    if signed_delta == 0i64 || !resource.key_is_valid(key) || slot >= LASERIO_PLAYER_SLOT_MAX {
+        return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    }
+    if !lbr_player_exists(player_id) {
+        return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    }
+    let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    let empty: bool = marrow.stack_handle_is_empty(cur)
+    let limit: i64 = laserio_resource_key_max_stack(key)
+    let moved: i64 = 0i64
+    let next_amt: i64 = if empty { 0i64 } else { cur.amount }
+
+    if signed_delta > 0i64 {
+        if !empty && cur.key.bits != key.bits {
+            return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+        }
+        let base_amt: i64 = if empty { 0i64 } else { cur.amount }
+        let room: i64 = if limit > base_amt { limit - base_amt } else { 0i64 }
+        let add: i64 = if signed_delta < room { signed_delta } else { room }
+        next_amt = base_amt + add
+        moved = add
+    } else {
+        if empty || cur.key.bits != key.bits {
+            return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+        }
+        let want: i64 = if signed_delta == resource.I64_MIN { cur.amount } else { 0i64 - signed_delta }
+        let take: i64 = if want < cur.amount { want } else { cur.amount }
+        next_amt = cur.amount - take
+        moved = 0i64 - take
+    }
+
+    if !simulate && moved != 0i64 {
+        let next_sh: marrow.StackHandle = if next_amt <= 0i64 {
+            marrow.stack_handle_empty()
+        } else {
+            marrow.StackHandle {
+                key: key,
+                amount: next_amt,
+                aux_val: if empty { resource.key_meta_hash(key).to_u64() } else { cur.aux_val },
+            }
+        }
+        if !marrow.WorldWrite.set_player_slot(player_id, slot, next_sh) {
+            return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: false }
+        }
+    }
+    marrow.TransferResult {
+        moved: moved,
+        remaining: resource.sat_sub_i64(signed_delta, moved),
+        simulated: simulate,
+    }
 }

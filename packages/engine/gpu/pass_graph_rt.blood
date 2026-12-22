@@ -3171,6 +3171,16 @@ pub struct PassUniformCache {
     pub loc_fog_start: i32,
     /// Cached uniform location for `fogEnd` (`float`, `-1` when absent).
     pub loc_fog_end: i32,
+    /// Cached uniform location for `marrow_Fog.color` (`vec4`, rewritten from `gl_Fog.color`, `-1` when absent).
+    pub loc_marrow_fog_color: i32,
+    /// Cached uniform location for `marrow_Fog.density` (`float`, rewritten from `gl_Fog.density`, `-1` when absent).
+    pub loc_marrow_fog_density: i32,
+    /// Cached uniform location for `marrow_Fog.start` (`float`, rewritten from `gl_Fog.start`, `-1` when absent).
+    pub loc_marrow_fog_start: i32,
+    /// Cached uniform location for `marrow_Fog.end` (`float`, rewritten from `gl_Fog.end`, `-1` when absent).
+    pub loc_marrow_fog_end: i32,
+    /// Cached uniform location for `marrow_Fog.scale` (`float`, rewritten from `gl_Fog.scale`, `-1` when absent).
+    pub loc_marrow_fog_scale: i32,
     /// Cached uniform location for `alphaTestRef` (`float`, `-1` when absent).
     pub loc_alpha_test_ref: i32,
     /// Cached uniform location for `eyeBrightness` (`ivec2`, `-1` when absent).
@@ -3234,6 +3244,11 @@ pub fn PassUniformCache.empty() -> PassUniformCache {
         loc_center_depth_smooth: -1i32,
         loc_fog_start: -1i32,
         loc_fog_end: -1i32,
+        loc_marrow_fog_color: -1i32,
+        loc_marrow_fog_density: -1i32,
+        loc_marrow_fog_start: -1i32,
+        loc_marrow_fog_end: -1i32,
+        loc_marrow_fog_scale: -1i32,
         loc_alpha_test_ref: -1i32,
         loc_eye_brightness: -1i32,
         loc_eye_brightness_smooth: -1i32,
@@ -3301,6 +3316,11 @@ pub fn PassUniformCache.query_for_program(
     c.loc_center_depth_smooth = gl_api.GlDispatch.query_uniform_loc(prog, "centerDepthSmooth")
     c.loc_fog_start = gl_api.GlDispatch.query_uniform_loc(prog, "fogStart")
     c.loc_fog_end = gl_api.GlDispatch.query_uniform_loc(prog, "fogEnd")
+    c.loc_marrow_fog_color = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_Fog.color")
+    c.loc_marrow_fog_density = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_Fog.density")
+    c.loc_marrow_fog_start = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_Fog.start")
+    c.loc_marrow_fog_end = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_Fog.end")
+    c.loc_marrow_fog_scale = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_Fog.scale")
     c.loc_alpha_test_ref = gl_api.GlDispatch.query_uniform_loc(prog, "alphaTestRef")
     c.loc_eye_brightness = gl_api.GlDispatch.query_uniform_loc(prog, "eyeBrightness")
     c.loc_eye_brightness_smooth = gl_api.GlDispatch.query_uniform_loc(prog, "eyeBrightnessSmooth")
@@ -3321,6 +3341,7 @@ pub fn PassUniformCache.query_for_program(
         || c.loc_camera_position >= 0i32
         || c.loc_prev_camera_position >= 0i32
         || c.loc_fog_color >= 0i32
+        || c.loc_marrow_fog_color >= 0i32
         || c.loc_sky_color >= 0i32
         || c.loc_entity_color >= 0i32
         || c.loc_view_size >= 0i32
@@ -3347,6 +3368,10 @@ pub fn PassUniformCache.query_for_program(
         || c.loc_center_depth_smooth >= 0i32
         || c.loc_fog_start >= 0i32
         || c.loc_fog_end >= 0i32
+        || c.loc_marrow_fog_density >= 0i32
+        || c.loc_marrow_fog_start >= 0i32
+        || c.loc_marrow_fog_end >= 0i32
+        || c.loc_marrow_fog_scale >= 0i32
         || c.loc_alpha_test_ref >= 0i32
     c
 }
@@ -3444,6 +3469,10 @@ pub fn PassUniformCache.upload_frame(
     pgr_upload_vec3(c.loc_camera_position, frame.camera_position)
     pgr_upload_vec3(c.loc_prev_camera_position, frame.previous_camera_position)
     pgr_upload_vec3(c.loc_fog_color, frame.fog_color)
+    if c.loc_marrow_fog_color >= 0i32 {
+        let fc: [f32; 4] = [frame.fog_color.x, frame.fog_color.y, frame.fog_color.z, 1.0f32]
+        gl_api.GlDispatch.uniform_4fv(c.loc_marrow_fog_color, fc)
+    }
     pgr_upload_vec3(c.loc_sky_color, frame.sky_color)
     if c.loc_entity_color >= 0i32 {
         let ec: [f32; 4] = [frame.entity_color.x, frame.entity_color.y, frame.entity_color.z, frame.entity_color.w]
@@ -3461,9 +3490,35 @@ pub fn PassUniformCache.upload_frame(
     upload_cached_uniform_1i(c.loc_moon_phase, moon_p)
 }
 
+/// Resolves `(start, end, scale, density)` for legacy `marrow_Fog` (`gl_Fog`) uniforms.
+/// Defaults to `end = far` and `start = end * 0.75` when `fog_end` is unset (`<= 0` or
+/// non-finite), sets `density = 0.0`, and clamps `end - start` to at least `1e-4` so
+/// `scale = 1.0 / (end - start)` stays finite.
+pub fn resolve_marrow_fog_params(frame: StdUniformFrame) -> (f32, f32, f32, f32) {
+    let eff_far: f32 = if std.f32.is_finite(frame.far) && frame.far > 0.0f32 {
+        frame.far
+    } else {
+        0.0f32
+    }
+    let has_end: bool = std.f32.is_finite(frame.fog_end) && frame.fog_end > 0.0f32
+    let fog_end: f32 = if has_end { frame.fog_end } else { eff_far }
+    let has_start: bool = std.f32.is_finite(frame.fog_start)
+        && if has_end {
+            frame.fog_start >= 0.0f32
+        } else {
+            frame.fog_start > 0.0f32 && frame.fog_start < fog_end
+        }
+    let fog_start: f32 = if has_start { frame.fog_start } else { fog_end * 0.75f32 }
+    let span: f32 = fog_end - fog_start
+    let denom: f32 = if span > 1.0e-4f32 { span } else { 1.0e-4f32 }
+    let fog_scale: f32 = 1.0f32 / denom
+    (fog_start, fog_end, fog_scale, 0.0f32)
+}
+
 /// Uploads every active cached per-frame uniform in `c` (matrices, vectors, ints, and
-/// active bare `float` uniforms) to `prog`. `float` uniforms are only sent when their
-/// link-time cached location is `>= 0`, issuing zero calls when absent or UBO-backed.
+/// active bare `float` uniforms including `marrow_Fog.*`) to `prog`. `float` uniforms
+/// are only sent when their link-time cached location is `>= 0`, issuing zero calls when
+/// absent or UBO-backed.
 pub fn PassUniformCache.upload_frame_for_program(
     c: PassUniformCache,
     prog: u32,
@@ -3491,6 +3546,17 @@ pub fn PassUniformCache.upload_frame_for_program(
     if c.loc_center_depth_smooth >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "centerDepthSmooth", frame.center_depth_smooth) }
     if c.loc_fog_start >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "fogStart", frame.fog_start) }
     if c.loc_fog_end >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "fogEnd", frame.fog_end) }
+    if c.loc_marrow_fog_density >= 0i32
+        || c.loc_marrow_fog_start >= 0i32
+        || c.loc_marrow_fog_end >= 0i32
+        || c.loc_marrow_fog_scale >= 0i32
+    {
+        let fog: (f32, f32, f32, f32) = resolve_marrow_fog_params(frame)
+        if c.loc_marrow_fog_density >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "marrow_Fog.density", fog.3) }
+        if c.loc_marrow_fog_start >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "marrow_Fog.start", fog.0) }
+        if c.loc_marrow_fog_end >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "marrow_Fog.end", fog.1) }
+        if c.loc_marrow_fog_scale >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "marrow_Fog.scale", fog.2) }
+    }
     if c.loc_alpha_test_ref >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "alphaTestRef", frame.alpha_test_ref) }
 }
 
@@ -3977,10 +4043,11 @@ priv fn pgr_find_subslice(hay: [u8], needle: [u8]) -> u64 {
 /// 1. Injects `#ifndef`-guarded standard OptiFine/Iris macros (`texelFetch2D`, `MC_VERSION`,
 ///    `MC_GL_VERSION`, `MC_GLSL_VERSION`, `MC_RENDER_QUALITY`, `MC_SHADOW_QUALITY`,
 ///    `MC_HAND_DEPTH`, `MC_NORMAL_MAP`, `MC_SPECULAR_MAP`) directly after `#version`.
-/// 2. For fullscreen vertex shaders, replaces `layout(location = 0) in vec2 marrow_QuadPos;`
-///    with a `gl_VertexID`-indexed oversized triangle (`(0,0), (2,0), (0,2)`) so
-///    `GlDispatch.draw_fullscreen` (3 vertices on an empty VAO) covers the full viewport
-///    under `m4_ortho(0, 1, 0, 1, -1, 1)` without a VBO.
+/// 2. For fullscreen vertex shaders, leaves an existing `#define marrow_QuadPos` (emitted
+///    by `glsl.upgrade_to_core`) untouched, and rewrites a legacy
+///    `layout(location = 0) in vec2 marrow_QuadPos;` into a `gl_VertexID`-indexed oversized
+///    triangle (`(0,0), (2,0), (0,2)`) so `GlDispatch.draw_fullscreen` (3 vertices on an
+///    empty VAO) covers the full viewport under `m4_ortho(0, 1, 0, 1, -1, 1)` without a VBO.
 pub fn finalize_upgraded_glsl_core(
     src: str,
     stage: glsl.GlslStage,
@@ -4047,7 +4114,7 @@ pub fn finalize_upgraded_glsl_core(
     }
 
     let rest: [u8] = raw[insert_at..n]
-    if stage == .Vertex && is_fullscreen {
+    if stage == .Vertex && is_fullscreen && pgr_find_subslice(raw, "#define marrow_QuadPos") == n {
         let decl: [u8] = "layout(location = 0) in vec2 marrow_QuadPos;"
         let hit: u64 = pgr_find_subslice(rest, decl)
         if hit < rest.len() {

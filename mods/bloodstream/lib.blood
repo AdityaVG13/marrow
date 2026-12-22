@@ -36,6 +36,16 @@ priv const PAD: f32 = 12.0f32
 priv const DEFAULT_VIEW_W: f32 = 1280.0f32
 priv const DEFAULT_VIEW_H: f32 = 720.0f32
 priv const NO_FRAME: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const BS_AS_SCAN_THROTTLE_NS: u64 = 2_000_000_000u64
+priv const BS_AS_SCAN_THROTTLE_SEC: f32 = 2.0f32
+priv const BS_AS_SCAN_MAX_ENTRIES: u64 = 128u64
+priv const BS_AS_DIR_MAX_DEPTH: u32 = 16u32
+priv const BS_AS_DIR_MAX_FILES: u64 = 4096u64
+priv const BS_AS_ROW_HEADER_BUILTINS: u32 = 0xFFFF_FFFEu32
+priv const BS_AS_MAX_PENDING_LOGS: u64 = 64u64
+priv const BS_AS_LOG_INFO: u8 = 0u8
+priv const BS_AS_LOG_WARN: u8 = 1u8
+priv const BS_AS_LOG_ERROR: u8 = 2u8
 
 /// Active tab displayed inside Bloodstream's right-docked `B` drawer.
 @derive(Copy, Eq)
@@ -148,6 +158,18 @@ pub struct BloodstreamState {
     priv last_trans_h: i32
     priv last_host_zip_cfg: str
     priv last_host_zip_prof_cfg: str
+    priv did_boot_scan: bool
+    priv has_scanned_once: bool
+    priv pending_shaderpacks_scan: bool
+    priv cached_game_dir: str
+    priv last_scan_time_ns: u64
+    priv last_scan_elapsed_sec: f32
+    priv failed_scan_keys: Vec<str>
+    priv pending_logs: Vec<(u8, str)>
+    priv last_logged_pack: u32
+    priv last_logged_zip_id: str
+    priv last_logged_error: str
+    priv last_logged_active_zip_key: str
 }
 
 /// Creates a fresh `BloodstreamState` initialized to preset `0` (`Off`),
@@ -209,6 +231,18 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         last_trans_h: 0i32,
         last_host_zip_cfg: "",
         last_host_zip_prof_cfg: "",
+        did_boot_scan: false,
+        has_scanned_once: false,
+        pending_shaderpacks_scan: false,
+        cached_game_dir: "",
+        last_scan_time_ns: 0u64,
+        last_scan_elapsed_sec: 0.0f32,
+        failed_scan_keys: Vec.new<str>(),
+        pending_logs: Vec.new<(u8, str)>(),
+        last_logged_pack: 0u32,
+        last_logged_zip_id: "",
+        last_logged_error: "",
+        last_logged_active_zip_key: "",
     }
 }
 
@@ -693,10 +727,35 @@ priv fn clear_hover_and_revert(mut st: BloodstreamState) {
 }
 
 priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
+    if st.active_zip_pack.is_none()
+        && st.committed_zip_pack.is_none()
+        && st.pending_zip_pack_id.is_empty()
+        && !st.last_host_zip_cfg.is_empty()
+        && !st.last_pack_error.is_empty()
+    {
+        let kind_after: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
+        marrow.Host.set_cfg("bloodstream.zip_pack", "")
+        marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_after))
+        st.last_host_zip_cfg = ""
+    }
     let cfg_zip: str = marrow.Host.cfg("bloodstream.zip_pack", "").trim().clone()
     if cfg_zip != st.last_host_zip_cfg {
         st.last_host_zip_cfg = cfg_zip.clone()
-        let _: bool = apply_host_zip_config(mut st, cfg_zip)
+        let changed: bool = apply_host_zip_config(mut st, cfg_zip)
+        if changed && cfg_zip.is_empty() {
+            st.dirty_config = true
+            let kind_now: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
+            marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_now))
+        } else if changed && !cfg_zip.is_empty() {
+            marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(.ExternalZipPack))
+        }
+    }
+    if st.active_zip_pack is .Some(zidx) && st.committed_zip_pack == .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        let cur_kind: str = marrow.Host.cfg("bloodstream.source_kind", "")
+        let want_kind: str = pack_source_kind_label(.ExternalZipPack)
+        if cur_kind != want_kind {
+            marrow.Host.set_cfg("bloodstream.source_kind", want_kind)
+        }
     }
     let cfg_prof: str = marrow.Host.cfg("bloodstream.zip_profile", "").trim().clone()
     if cfg_prof != st.last_host_zip_prof_cfg {
@@ -773,6 +832,484 @@ priv fn has_zip_extension(path: str) -> bool {
         && ascii_lower_byte(raw[n - 1u64]) == 'p'
 }
 
+priv fn bs_as_push_log(mut st: BloodstreamState, level: u8, move msg: str) {
+    if st.pending_logs.len() < BS_AS_MAX_PENDING_LOGS {
+        st.pending_logs.push((level, move msg))
+    }
+}
+
+priv fn bs_as_log_level(code: u8) -> marrow.LogLevel {
+    if code == BS_AS_LOG_ERROR {
+        .Error
+    } else if code == BS_AS_LOG_WARN {
+        .Warn
+    } else {
+        .Info
+    }
+}
+
+priv fn bs_as_path_join(base: str, leaf: str) -> str {
+    let tb: str = base.trim().clone()
+    if tb.is_empty() || tb == "." {
+        return leaf.clone()
+    }
+    let last: u8 = tb.byte(tb.len() - 1u64)
+    if last == '/' || last == '\\' {
+        "${tb}${leaf}"
+    } else {
+        "${tb}/${leaf}"
+    }
+}
+
+priv fn bs_as_leaf_name(path: str) -> str {
+    let raw: [u8] = path
+    let end: u64 = raw.len()
+    while end > 0u64 && (raw[end - 1u64] == '/' || raw[end - 1u64] == '\\') {
+        end -= 1u64
+    }
+    let start: u64 = end
+    while start > 0u64 && raw[start - 1u64] != '/' && raw[start - 1u64] != '\\' {
+        start -= 1u64
+    }
+    if start >= end {
+        ""
+    } else {
+        path[start..end].clone()
+    }
+}
+
+priv fn bs_as_is_safe_entry_name(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.len() == 0u64 || raw.len() > 255u64 || raw[0u64] == '.' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == ':' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bs_as_str_lt_ci(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ba.len() < bb.len() { ba.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let la: u8 = ascii_lower_byte(ba[i])
+        let lb: u8 = ascii_lower_byte(bb[i])
+        if la != lb {
+            return la < lb
+        }
+        i += 1u64
+    }
+    if ba.len() != bb.len() {
+        return ba.len() < bb.len()
+    }
+    let j: u64 = 0u64
+    while j < n {
+        if ba[j] != bb[j] {
+            return ba[j] < bb[j]
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn bs_as_sort_strings_ci(mut xs: Vec<str>) {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && bs_as_str_lt_ci(xs[j], xs[j - 1u64]) {
+            let tmp: str = xs[j].clone()
+            xs[j] = xs[j - 1u64].clone()
+            xs[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn bs_as_str_vec_contains(xs: Vec<str>, target: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bs_as_record_failed_key(mut st: BloodstreamState, key: str) {
+    if !bs_as_str_vec_contains(st.failed_scan_keys, key) && st.failed_scan_keys.len() < BS_AS_SCAN_MAX_ENTRIES * 2u64 {
+        st.failed_scan_keys.push(key.clone())
+    }
+}
+
+priv fn bs_as_stat_info(path: str) -> Option<(std.sys.FileKind, u64)> needs { std.sys.Fs } {
+    try {
+        let info: std.sys.Stat = std.sys.Fs.stat(path)?
+        .Some((info.kind, info.len))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn bs_as_dir_has_final_fsh(dir_path: str) -> bool needs { std.sys.Fs } {
+    let final_path: str = bs_as_path_join(bs_as_path_join(dir_path, "shaders"), "final.fsh")
+    match bs_as_stat_info(final_path) {
+        .Some((kind, _)) => kind == std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+priv fn bs_as_pack_dir_to_zip(dir_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !bs_as_dir_has_final_fsh(dir_path) {
+        return .None
+    }
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let stack: Vec<(str, str, u32)> = Vec.new<(str, str, u32)>()
+    stack.push((bs_as_path_join(dir_path, "shaders"), "shaders", 0u32))
+    let files_added: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    while stack.len() > 0u64 {
+        let (cur_fs, cur_rel, cur_depth): (str, str, u32) = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        if cur_depth > BS_AS_DIR_MAX_DEPTH {
+            continue
+        }
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(cur_fs)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let file_names: Vec<str> = Vec.new<str>()
+        let dir_names: Vec<str> = Vec.new<str>()
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let ename: str = entries[ei].name.clone()
+            if bs_as_is_safe_entry_name(ename) {
+                if entries[ei].kind == std.sys.FileKind.File {
+                    file_names.push(move ename)
+                } else if entries[ei].kind == std.sys.FileKind.Dir && cur_depth < BS_AS_DIR_MAX_DEPTH {
+                    dir_names.push(move ename)
+                }
+            }
+            ei += 1u64
+        }
+        bs_as_sort_strings_ci(mut file_names)
+        bs_as_sort_strings_ci(mut dir_names)
+        let fi: u64 = 0u64
+        while fi < file_names.len() {
+            if files_added >= BS_AS_DIR_MAX_FILES || total_bytes >= glsl.MAX_ZIP_TOTAL_BYTES {
+                return .None
+            }
+            let fname: str = file_names[fi].clone()
+            let child_fs: str = bs_as_path_join(cur_fs, fname)
+            let child_rel: str = "${cur_rel}/${fname}"
+            let remaining: u64 = glsl.MAX_ZIP_TOTAL_BYTES - total_bytes
+            let data: std.bytes.Bytes = try {
+                std.sys.Fs.read_regular_bounded(child_fs, remaining)?
+            } catch {
+                std.sys.IoError { .. } => return .None,
+            }
+            total_bytes += data.len()
+            let add_res: Result<(), zip.ZipError> = try {
+                w.add_file(child_rel, data.view_of(), false)?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            if add_res is .Err(_) {
+                return .None
+            }
+            files_added += 1u64
+            fi += 1u64
+        }
+        let di: u64 = dir_names.len()
+        while di > 0u64 {
+            di -= 1u64
+            let dname: str = dir_names[di].clone()
+            stack.push((bs_as_path_join(cur_fs, dname), "${cur_rel}/${dname}", cur_depth + 1u32))
+        }
+    }
+    if files_added == 0u64 {
+        .None
+    } else {
+        .Some(w.finish())
+    }
+}
+
+priv fn bs_as_read_pack_source_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path.is_empty() || path.len() > 4096u64 {
+        return .None
+    }
+    match bs_as_stat_info(path) {
+        .Some((std.sys.FileKind.Dir, _)) => bs_as_pack_dir_to_zip(path),
+        .Some((std.sys.FileKind.File, _)) => read_zip_archive_bounded(path),
+        .Some(_) => .None,
+        .None => read_zip_archive_bounded(path),
+    }
+}
+
+/// Scans `<game_dir>/shaderpacks/` (falling back to `"."` when `game_dir` is blank)
+/// for regular `*.zip` archives and unzipped directories containing `shaders/final.fsh`.
+/// Registers newly discovered packs in sorted alphabetical order, deduplicated by
+/// canonical slug ID, queues diagnostic log lines, and returns the newly added count.
+pub fn bs_autoscan_shaderpacks_dir(mut st: BloodstreamState, game_dir: str) -> u32 needs { std.sys.Fs } {
+    let trimmed_dir: str = game_dir.trim().clone()
+    let root_dir: str = if trimmed_dir.is_empty() { "." } else { trimmed_dir }
+    let packs_dir: str = bs_as_path_join(root_dir, "shaderpacks")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(packs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u32,
+    }
+    let candidates: Vec<str> = Vec.new<str>()
+    let ei: u64 = 0u64
+    while ei < entries.len() && candidates.len() < BS_AS_SCAN_MAX_ENTRIES {
+        let ename: str = entries[ei].name.clone()
+        if bs_as_is_safe_entry_name(ename) {
+            if entries[ei].kind == std.sys.FileKind.File && has_zip_extension(ename) {
+                candidates.push(move ename)
+            } else if entries[ei].kind == std.sys.FileKind.Dir {
+                let full_dir: str = bs_as_path_join(packs_dir, ename)
+                if bs_as_dir_has_final_fsh(full_dir) {
+                    candidates.push(move ename)
+                }
+            }
+        }
+        ei += 1u64
+    }
+    bs_as_sort_strings_ci(mut candidates)
+
+    let prev_err: str = st.last_pack_error.clone()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let added: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let ename: str = candidates[ci].clone()
+        let full_path: str = bs_as_path_join(packs_dir, ename)
+        let canon_id: str = normalize_pack_slug(ename)
+        if find_zip_pack(st, full_path).is_none() && find_zip_pack(st, canon_id).is_none() {
+            let fail_key: str = match bs_as_stat_info(full_path) {
+                .Some((std.sys.FileKind.Dir, _)) => "${full_path}#dir",
+                .Some((_, sz)) => "${full_path}#${sz}",
+                .None => "${full_path}#0",
+            }
+            if !bs_as_str_vec_contains(st.failed_scan_keys, fail_key) {
+                match bs_as_read_pack_source_bounded(full_path) {
+                    .Some(raw_bytes) => {
+                        match register_zip_pack(mut st, ename, full_path, raw_bytes.view_of(), 0i32, "", no_ov.view_of()) {
+                            .Ok(slot) => {
+                                if !st.pending_zip_pack_id.is_empty()
+                                    && st.active_zip_pack.is_none()
+                                    && slot.to_u64() < st.zip_packs.len()
+                                    && normalize_pack_slug(st.pending_zip_pack_id) == st.zip_packs[slot.to_u64()].id
+                                {
+                                    let _: bool = select_zip_pack(mut st, slot, true)
+                                }
+                                added += 1u32
+                            },
+                            .Err(err) => {
+                                bs_as_record_failed_key(mut st, fail_key)
+                                let reason: str = format_pack_load_err(err)
+                                bs_as_push_log(mut st, BS_AS_LOG_WARN, "bloodstream: skipped shaderpack '${ename}': ${reason}")
+                            },
+                        }
+                    },
+                    .None => {
+                        bs_as_record_failed_key(mut st, fail_key)
+                        bs_as_push_log(mut st, BS_AS_LOG_WARN, "bloodstream: skipped unreadable shaderpack '${ename}'")
+                    },
+                }
+            }
+        }
+        ci += 1u64
+    }
+    st.last_pack_error = move prev_err
+    let total_zips: u32 = zip_pack_count(st)
+    if added > 0u32 || !st.has_scanned_once {
+        bs_as_push_log(
+            mut st,
+            BS_AS_LOG_INFO,
+            "bloodstream: shaderpacks scan (${packs_dir}): found ${total_zips} external pack(s) (${added} new)",
+        )
+    }
+    added
+}
+
+priv fn bs_as_can_rescan(st: BloodstreamState, now_ns: u64) -> bool {
+    if !st.has_scanned_once {
+        return true
+    }
+    if now_ns > 0u64 && st.last_scan_time_ns > 0u64 {
+        now_ns >= st.last_scan_time_ns && (now_ns - st.last_scan_time_ns) >= BS_AS_SCAN_THROTTLE_NS
+    } else {
+        st.last_scan_elapsed_sec >= BS_AS_SCAN_THROTTLE_SEC
+    }
+}
+
+/// Reads `game_dir` from `marrow.Host.cfg("game_dir", "")` (falling back to `"."`),
+/// scans `<game_dir>/shaderpacks/`, updates rescan throttle timestamps, flushes logs
+/// via `marrow.Host.log`, and returns the newly registered pack count.
+pub fn bs_autoscan_host_shaderpacks(mut st: BloodstreamState) -> u32 needs { marrow.Host, std.sys.Fs } {
+    let gdir: str = marrow.Host.cfg("game_dir", "").trim().clone()
+    st.cached_game_dir = gdir.clone()
+    st.pending_shaderpacks_scan = false
+    st.did_boot_scan = true
+    let added: u32 = bs_autoscan_shaderpacks_dir(mut st, gdir)
+    st.has_scanned_once = true
+    st.last_scan_time_ns = marrow.Host.time_ns()
+    st.last_scan_elapsed_sec = 0.0f32
+    bs_as_flush_host_logs(mut st)
+    added
+}
+
+priv fn bs_as_schedule_rescan_host(mut st: BloodstreamState, force: bool) needs { marrow.Host } {
+    let now_ns: u64 = marrow.Host.time_ns()
+    if !force && !bs_as_can_rescan(st, now_ns) {
+        return
+    }
+    st.pending_shaderpacks_scan = true
+    st.last_scan_time_ns = now_ns
+    st.last_scan_elapsed_sec = 0.0f32
+}
+
+priv fn bs_as_current_zip_id(st: BloodstreamState) -> str {
+    if st.committed_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        st.zip_packs[zidx.to_u64()].id.clone()
+    } else if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        st.zip_packs[zidx.to_u64()].id.clone()
+    } else if !st.pending_zip_pack_id.is_empty() && st.committed_pack == 0u32 {
+        st.pending_zip_pack_id.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn bs_as_sync_state_logs(mut st: BloodstreamState) {
+    let cur_zip: str = bs_as_current_zip_id(st)
+    if cur_zip != st.last_logged_zip_id {
+        let prev_zip: str = st.last_logged_zip_id.clone()
+        st.last_logged_zip_id = cur_zip.clone()
+        if cur_zip.is_empty() {
+            st.last_logged_active_zip_key = ""
+            if st.last_pack_error.is_empty() {
+                let dst_label: str = if st.committed_pack == 0u32 {
+                    "Off"
+                } else {
+                    "preset ${st.committed_pack} (${pack_name(st.committed_pack)})"
+                }
+                bs_as_push_log(mut st, BS_AS_LOG_INFO, "bloodstream: cleared zip pack '${prev_zip}' -> ${dst_label}")
+                st.last_logged_pack = st.committed_pack
+            }
+        } else {
+            bs_as_push_log(mut st, BS_AS_LOG_INFO, "bloodstream: selected zip pack '${cur_zip}'")
+        }
+    }
+    if cur_zip.is_empty() && st.committed_pack != st.last_logged_pack {
+        let pidx: u32 = st.committed_pack
+        st.last_logged_pack = pidx
+        bs_as_push_log(mut st, BS_AS_LOG_INFO, "bloodstream: preset ${pidx} (${pack_name(pidx)})")
+    }
+    if st.last_pack_error.is_empty() {
+        if !st.last_logged_error.is_empty() {
+            st.last_logged_error = ""
+        }
+    } else if st.last_pack_error != st.last_logged_error {
+        let err_msg: str = st.last_pack_error.clone()
+        st.last_logged_error = err_msg.clone()
+        bs_as_push_log(mut st, BS_AS_LOG_ERROR, "bloodstream: pack error: ${err_msg}")
+    }
+}
+
+priv fn bs_as_flush_host_logs(mut st: BloodstreamState) needs { marrow.Host } {
+    bs_as_sync_state_logs(mut st)
+    if st.pending_logs.len() == 0u64 {
+        return
+    }
+    let drained: Vec<(u8, str)> = std.mem.replace<Vec<(u8, str)>>(mut st.pending_logs, Vec.new<(u8, str)>())
+    let i: u64 = 0u64
+    while i < drained.len() {
+        marrow.Host.log(bs_as_log_level(drained[i].0), drained[i].1)
+        i += 1u64
+    }
+}
+
+priv fn bs_as_flush_core_logs(mut st: BloodstreamState) needs { marrow.Core } {
+    bs_as_sync_state_logs(mut st)
+    if st.pending_logs.len() == 0u64 {
+        return
+    }
+    let drained: Vec<(u8, str)> = std.mem.replace<Vec<(u8, str)>>(mut st.pending_logs, Vec.new<(u8, str)>())
+    let i: u64 = 0u64
+    while i < drained.len() {
+        marrow.Core.log(bs_as_log_level(drained[i].0), drained[i].1)
+        i += 1u64
+    }
+}
+
+priv fn bs_as_log_quarantine(mut st: BloodstreamState, reason: str) needs { gl_api.GlDispatch } {
+    let msg: str = reason.clone()
+    quarantine_to_off_gpu(mut st, msg)
+    st.last_logged_error = st.last_pack_error.clone()
+    st.last_logged_active_zip_key = ""
+    bs_as_push_log(mut st, BS_AS_LOG_ERROR, "bloodstream: zip pack quarantined -> Off: ${msg}")
+}
+
+priv fn bs_as_log_zip_activated(mut st: BloodstreamState, slot: u32) {
+    if slot.to_u64() >= st.zip_packs.len() {
+        return
+    }
+    let zpath: str = st.zip_packs[slot.to_u64()].path.clone()
+    let zname: str = st.zip_packs[slot.to_u64()].name.clone()
+    let zid: str = st.zip_packs[slot.to_u64()].id.clone()
+    let passes: u32 = st.zip_packs[slot.to_u64()].pass_count
+    let sres: i32 = st.zip_packs[slot.to_u64()].shadow_map_resolution
+    let akey: str = "${zid}#${passes}#${sres}"
+    if akey != st.last_logged_active_zip_key {
+        st.last_logged_active_zip_key = move akey
+        st.last_logged_zip_id = zid.clone()
+        bs_as_push_log(
+            mut st,
+            BS_AS_LOG_INFO,
+            "bloodstream: activated zip pack '${zname}' (path=${zpath}, passes=${passes}, shadow_res=${sres})",
+        )
+    }
+}
+
+priv fn bs_as_activate_and_log(
+    mut st: BloodstreamState,
+    name: str,
+    path: str,
+    zip_bytes: [u8],
+    dim_id: i32,
+    opts: ShaderPackOptions,
+    cfg: CoreUpgradeConfig,
+    vw: u32,
+    vh: u32,
+) needs { gl_api.GlDispatch } {
+    match activate_zip_pack_gpu(mut st, name, path, zip_bytes, dim_id, opts, cfg, vw, vh) {
+        .Ok(slot) => bs_as_log_zip_activated(mut st, slot),
+        .Err(diag) => {
+            let reason: str = format_stage_diagnostic(diag)
+            st.last_logged_error = st.last_pack_error.clone()
+            st.last_logged_active_zip_key = ""
+            bs_as_push_log(mut st, BS_AS_LOG_ERROR, "bloodstream: zip pack failed '${path}': ${reason}")
+        },
+    }
+}
+
 priv fn maybe_activate_pending_zip_gpu(
     mut st: BloodstreamState,
     frame_bytes: [u8],
@@ -800,20 +1337,22 @@ priv fn maybe_activate_pending_zip_gpu(
         }
         if !st.pending_zip_recompile && st.active_compiled_pack is .Some(cp) && cp.meta.id == target_id {
             if PassGraphRuntime.init(mut st.pass_rt, cp, vw, vh) is .Err(diag) {
-                quarantine_to_off_gpu(mut st, format_stage_diagnostic(diag))
+                bs_as_log_quarantine(mut st, format_stage_diagnostic(diag))
+            } else {
+                bs_as_log_zip_activated(mut st, zidx)
             }
             return
         }
         if target_path.is_empty() {
-            quarantine_to_off_gpu(mut st, "external shaderpack has no archive path: ${target_id}")
+            bs_as_log_quarantine(mut st, "external shaderpack has no archive path: ${target_id}")
             return
         }
-        match read_zip_archive_bounded(target_path) {
+        match bs_as_read_pack_source_bounded(target_path) {
             .Some(zbytes) => {
-                let _ = activate_zip_pack_gpu(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+                bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
             },
             .None => {
-                quarantine_to_off_gpu(mut st, "failed to read shaderpack archive: ${target_path}")
+                bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
             },
         }
         return
@@ -827,23 +1366,23 @@ priv fn maybe_activate_pending_zip_gpu(
             let target_path: str = st.zip_packs[zidx.to_u64()].path.clone()
             let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { st.zip_packs[zidx.to_u64()].dim_id }
             if !target_path.is_empty() {
-                match read_zip_archive_bounded(target_path) {
+                match bs_as_read_pack_source_bounded(target_path) {
                     .Some(zbytes) => {
-                        let _ = activate_zip_pack_gpu(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+                        bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
                     },
                     .None => {
-                        quarantine_to_off_gpu(mut st, "failed to read shaderpack archive: ${target_path}")
+                        bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
                     },
                 }
             }
-        } else if has_zip_extension(pid) {
+        } else if has_zip_extension(pid) || bs_as_dir_has_final_fsh(pid) {
             let dim_id: i32 = if has_dim { frame_dim } else { 0i32 }
-            match read_zip_archive_bounded(pid) {
+            match bs_as_read_pack_source_bounded(pid) {
                 .Some(zbytes) => {
-                    let _ = activate_zip_pack_gpu(mut st, "", pid, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+                    bs_as_activate_and_log(mut st, "", pid, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
                 },
                 .None => {
-                    quarantine_to_off_gpu(mut st, "failed to read shaderpack archive: ${pid}")
+                    bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${pid}")
                 },
             }
         }
@@ -851,13 +1390,32 @@ priv fn maybe_activate_pending_zip_gpu(
 }
 
 /// Handles `KEY_B` drawer toggle, `KEY_ESCAPE` dismissal, uncommitted hover-preview
-/// reversion on close, cursor grab synchronization, host zip-pack config sync, and
-/// active transition stepping.
+/// reversion on close, cursor grab synchronization, `<gameDir>/shaderpacks/` auto-scan
+/// (on boot and throttled to at most once per 2 s on drawer open), host zip-pack
+/// config sync, active transition stepping, and host diagnostic log flushing.
 pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
+    let dt: f32 = marrow.Host.dt()
+    let step_dt: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 0.0f32 }
+    if st.has_scanned_once && st.last_scan_elapsed_sec < 10.0f32 {
+        st.last_scan_elapsed_sec += step_dt
+    }
+    let host_gdir: str = marrow.Host.cfg("game_dir", "").trim().clone()
+    if !host_gdir.is_empty() && host_gdir != st.cached_game_dir {
+        st.cached_game_dir = host_gdir
+        if st.did_boot_scan {
+            bs_as_schedule_rescan_host(mut st, true)
+        }
+    }
+    if !st.did_boot_scan {
+        st.did_boot_scan = true
+        bs_as_schedule_rescan_host(mut st, true)
+    }
     sync_host_zip_config(mut st)
     if marrow.Host.tapped(marrow.KEY_B) {
         st.drawer_open = !st.drawer_open
-        if !st.drawer_open {
+        if st.drawer_open {
+            bs_as_schedule_rescan_host(mut st, false)
+        } else {
             clear_hover_and_revert(mut st)
         }
         marrow.Host.cursor(!st.drawer_open)
@@ -870,12 +1428,13 @@ pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
     let frame_id: u64 = marrow.Host.frame()
     if st.transition.active {
         if st.last_stepped_frame != frame_id {
-            st.trans_progress = gpu.step_transition(mut st.transition, marrow.Host.dt())
+            st.trans_progress = gpu.step_transition(mut st.transition, dt)
             st.last_stepped_frame = frame_id
         }
     } else {
         st.trans_progress = 1.0f32
     }
+    bs_as_flush_host_logs(mut st)
 }
 
 priv fn upload_capture_ubo(
@@ -929,6 +1488,12 @@ pub fn on_world_post(
         }
     }
 
+    if st.pending_shaderpacks_scan {
+        st.pending_shaderpacks_scan = false
+        let _: u32 = bs_autoscan_shaderpacks_dir(mut st, st.cached_game_dir)
+        st.has_scanned_once = true
+    }
+
     if st.active_zip_pack.is_none() && st.committed_zip_pack.is_none() && st.pass_rt.ready {
         PassGraphRuntime.destroy(mut st.pass_rt)
         st.active_compiled_pack = .None
@@ -965,7 +1530,7 @@ pub fn on_world_post(
                     }
                 }
                 if resize_err is .Some(msg) {
-                    quarantine_to_off_gpu(mut st, msg)
+                    bs_as_log_quarantine(mut st, msg)
                     return g.last_gpu_ns
                 }
             }
@@ -979,7 +1544,7 @@ pub fn on_world_post(
             } else {
                 st.pass_rt.last_error.clone()
             }
-            quarantine_to_off_gpu(mut st, err_msg)
+            bs_as_log_quarantine(mut st, err_msg)
         }
         return g.last_gpu_ns
     }
@@ -1186,6 +1751,96 @@ priv fn preset_status_text(active_pack: u32, zip_count: u32, query_empty: bool, 
     }
 }
 
+priv fn bs_as_zip_display_label(meta: ZipPackMeta) -> str {
+    let leaf: str = bs_as_leaf_name(meta.path)
+    if meta.name.is_empty() {
+        if !leaf.is_empty() { return leaf }
+        return meta.id.clone()
+    }
+    if !leaf.is_empty() && has_zip_extension(leaf) && !has_zip_extension(meta.name) {
+        if meta.name == display_name_from_path(meta.path) {
+            return leaf
+        }
+    }
+    meta.name.clone()
+}
+
+priv fn bs_as_zip_row_lt(st: BloodstreamState, a: u32, b: u32) -> bool {
+    let la: str = bs_as_zip_display_label(st.zip_packs[a.to_u64()])
+    let lb: str = bs_as_zip_display_label(st.zip_packs[b.to_u64()])
+    if la != lb {
+        let lt: bool = bs_as_str_lt_ci(la, lb)
+        let gt: bool = bs_as_str_lt_ci(lb, la)
+        if lt || gt {
+            return lt
+        }
+    }
+    bs_as_str_lt_ci(st.zip_packs[a.to_u64()].id, st.zip_packs[b.to_u64()].id)
+}
+
+priv fn bs_as_collect_ordered_pack_rows(
+    st: BloodstreamState,
+    query: str,
+    show_builtin_header: bool,
+) -> (Vec<u32>, i32) {
+    let rows: Vec<u32> = Vec.with_capacity<u32>(PACK_COUNT.to_u64() + st.zip_packs.len() + 1u64)
+    let match_count: i32 = 0i32
+    if contains_icase(pack_name(0u32), query) || contains_icase(pack_id(0u32), query) || contains_icase(pack_group(0u32), query) {
+        rows.push(0u32)
+        match_count += 1i32
+    }
+    let zip_matches: Vec<u32> = Vec.new<u32>()
+    let zi: u64 = 0u64
+    while zi < st.zip_packs.len() {
+        let m_name: str = st.zip_packs[zi].name.clone()
+        let m_id: str = st.zip_packs[zi].id.clone()
+        let m_leaf: str = bs_as_leaf_name(st.zip_packs[zi].path)
+        if contains_icase(m_name, query)
+            || contains_icase(m_id, query)
+            || contains_icase(m_leaf, query)
+            || contains_icase("zip shaderpack", query)
+        {
+            zip_matches.push(zi.to_u32())
+        }
+        zi += 1u64
+    }
+    let si: u64 = 1u64
+    while si < zip_matches.len() {
+        let sj: u64 = si
+        while sj > 0u64 && bs_as_zip_row_lt(st, zip_matches[sj], zip_matches[sj - 1u64]) {
+            let tmp: u32 = zip_matches[sj]
+            zip_matches[sj] = zip_matches[sj - 1u64]
+            zip_matches[sj - 1u64] = tmp
+            sj -= 1u64
+        }
+        si += 1u64
+    }
+    let zk: u64 = 0u64
+    while zk < zip_matches.len() {
+        rows.push(PACK_COUNT + zip_matches[zk])
+        match_count += 1i32
+        zk += 1u64
+    }
+    let builtin_matches: Vec<u32> = Vec.new<u32>()
+    let bi: u32 = 1u32
+    while bi < PACK_COUNT {
+        if contains_icase(pack_name(bi), query) || contains_icase(pack_id(bi), query) || contains_icase(pack_group(bi), query) {
+            builtin_matches.push(bi)
+        }
+        bi += 1u32
+    }
+    if show_builtin_header && builtin_matches.len() > 0u64 {
+        rows.push(BS_AS_ROW_HEADER_BUILTINS)
+    }
+    let bk: u64 = 0u64
+    while bk < builtin_matches.len() {
+        rows.push(builtin_matches[bk])
+        match_count += 1i32
+        bk += 1u64
+    }
+    (move rows, match_count)
+}
+
 priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
     let x: f32 = area.x
     let y: f32 = area.y
@@ -1200,9 +1855,9 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     let query: str = st.search.trim()
     y += 30.0f32
 
-    let matches: Vec<u32> = collect_matching_packs(st, query)
-    let match_count: i32 = matches.len().to_i32()
     let zip_count: u32 = zip_pack_count(st)
+    let (rows, match_count): (Vec<u32>, i32) = bs_as_collect_ordered_pack_rows(st, query, zip_count > 0u32)
+    let row_count: i32 = rows.len().to_i32()
 
     let scroll: f32 = marrow.Host.scroll()
     if scroll > 0.01f32 {
@@ -1210,7 +1865,7 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     } else if scroll < -0.01f32 {
         st.scroll_offset += 1i32
     }
-    let max_scroll: i32 = if match_count > VISIBLE_PACK_ROWS { match_count - VISIBLE_PACK_ROWS } else { 0i32 }
+    let max_scroll: i32 = if row_count > VISIBLE_PACK_ROWS { row_count - VISIBLE_PACK_ROWS } else { 0i32 }
     if st.scroll_offset < 0i32 {
         st.scroll_offset = 0i32
     } else if st.scroll_offset > max_scroll {
@@ -1223,16 +1878,18 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     let hovered_idx: i32 = -1i32
     let clicked_any: bool = false
 
-    let visible: i32 = if match_count - st.scroll_offset < VISIBLE_PACK_ROWS {
-        match_count - st.scroll_offset
+    let visible: i32 = if row_count - st.scroll_offset < VISIBLE_PACK_ROWS {
+        row_count - st.scroll_offset
     } else {
         VISIBLE_PACK_ROWS
     }
     let r: i32 = 0i32
     while r < visible {
-        let entry_idx: u32 = matches[(st.scroll_offset + r).to_u64()]
+        let entry_idx: u32 = rows[(st.scroll_offset + r).to_u64()]
         let row_rect: marrow.Rect = marrow.rect(x, y, w, ui.ROW_H - 2.0f32)
-        if entry_idx < PACK_COUNT {
+        if entry_idx == BS_AS_ROW_HEADER_BUILTINS {
+            marrow.Ui.text("bloodstream.packs.section.builtins", "Built-in presets (LDR)", x, y + 6.0f32, ui.COLOR_TEXT_MUTED)
+        } else if entry_idx < PACK_COUNT {
             if pt_in_rect(mx, my, row_rect) {
                 hovered_idx = entry_idx.to_i32()
             }
@@ -1255,9 +1912,9 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
             let is_committed: bool = st.committed_zip_pack == .Some(zidx)
             let is_active: bool = st.active_zip_pack == .Some(zidx)
             let prefix: str = if is_committed { "● " } else if is_active { "◐ " } else { "  " }
-            let zname: str = st.zip_packs[zidx.to_u64()].name.clone()
+            let zlabel: str = bs_as_zip_display_label(st.zip_packs[zidx.to_u64()])
             let zslug: str = st.zip_packs[zidx.to_u64()].id.clone()
-            if marrow.Ui.button("bloodstream.pack.zip.${zslug}", "${prefix}${zname} [ZIP]", row_rect) {
+            if marrow.Ui.button("bloodstream.pack.zip.${zslug}", "${prefix}[ZIP] ${zlabel}", row_rect) {
                 let _: bool = select_zip_pack(mut st, zidx, true)
                 persist_zip_cfg(st, zidx)
                 st.last_host_zip_cfg = zslug.clone()
@@ -1283,6 +1940,10 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     let status_y: f32 = y + 4.0f32
     if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx < zip_count {
         marrow.Ui.text("bloodstream.packs.status", zip_pack_status_text(st.zip_packs[zidx.to_u64()]), x, status_y, ui.COLOR_TEXT_SEC)
+    } else if !st.pending_zip_pack_id.is_empty() {
+        let plabel: str = bs_as_leaf_name(st.pending_zip_pack_id)
+        let pshown: str = if plabel.is_empty() { st.pending_zip_pack_id.clone() } else { plabel }
+        marrow.Ui.text("bloodstream.packs.status", "Loading ZIP: ${pshown}", x, status_y, ui.COLOR_TEXT_SEC)
     } else if st.active_pack != st.committed_pack || st.active_zip_pack != st.committed_zip_pack {
         marrow.Ui.text("bloodstream.packs.status", "Preview: ${pack_name(st.active_pack)}", x, status_y, ui.COLOR_CRIMSON)
     } else if !st.last_pack_error.is_empty() {
@@ -1540,6 +2201,7 @@ pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.G
         DrawerTab.Fx => render_fx_tab(mut st, content_area),
         DrawerTab.Mods => probe.render_mods_tab(mut st.probe_state, content_area),
     }
+    bs_as_flush_host_logs(mut st)
 }
 
 priv fn compact_pack_label(pidx: u32, max_w: f32, scale: f32) -> str {
@@ -1649,11 +2311,13 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     let footer_gap: f32 = 4.0f32 * s
 
     let prev_search: str = st.search.clone()
+    let zip_count: u32 = zip_pack_count(st)
+    let placeholder: str = if zip_count == 0u32 { "Search presets..." } else { "Search packs..." }
     let next_search: str = ui.input_placeholder(
         mut ctx,
         "bloodstream.packs.search",
         st.search,
-        "Search presets...",
+        placeholder,
         marrow.rect(x, y, w, search_h),
     )
     st.search = next_search
@@ -1662,9 +2326,9 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     }
     let query: str = st.search.trim()
 
-    let matches: Vec<u32> = collect_matching_packs(st, query)
-    let match_count: i32 = matches.len().to_i32()
-    let zip_count: u32 = zip_pack_count(st)
+    let show_hdr: bool = query.is_empty() || zip_count > 0u32
+    let (rows, match_count): (Vec<u32>, i32) = bs_as_collect_ordered_pack_rows(st, query, show_hdr)
+    let row_count: i32 = rows.len().to_i32()
 
     let well_y: f32 = y + search_h + search_gap
     let chrome_h: f32 = search_h + search_gap + footer_h + footer_gap
@@ -1695,19 +2359,19 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     } else if scroll < -0.01f32 {
         st.scroll_offset += 1i32
     }
-    let max_scroll: i32 = if match_count > visible_cap { match_count - visible_cap } else { 0i32 }
+    let max_scroll: i32 = if row_count > visible_cap { row_count - visible_cap } else { 0i32 }
     if st.scroll_offset < 0i32 {
         st.scroll_offset = 0i32
     } else if st.scroll_offset > max_scroll {
         st.scroll_offset = max_scroll
     }
 
-    ui.scrollbar(mut ctx, marrow.rect(sb_x, well_y + s, sb_w, if well_h > s * 2.0f32 { well_h - s * 2.0f32 } else { 0.0f32 }), st.scroll_offset, visible_cap, match_count)
+    ui.scrollbar(mut ctx, marrow.rect(sb_x, well_y + s, sb_w, if well_h > s * 2.0f32 { well_h - s * 2.0f32 } else { 0.0f32 }), st.scroll_offset, visible_cap, row_count)
 
     let hovered_idx: i32 = -1i32
     let clicked_any: bool = false
-    let visible: i32 = if match_count - st.scroll_offset < visible_cap {
-        match_count - st.scroll_offset
+    let visible: i32 = if row_count - st.scroll_offset < visible_cap {
+        row_count - st.scroll_offset
     } else {
         visible_cap
     }
@@ -1718,9 +2382,22 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     let ry: f32 = inner_y
     let r: i32 = 0i32
     while r < visible {
-        let entry_idx: u32 = matches[(st.scroll_offset + r).to_u64()]
+        let entry_idx: u32 = rows[(st.scroll_offset + r).to_u64()]
         let row_r: marrow.Rect = marrow.rect(row_x, ry, row_w, row_h)
-        if entry_idx < PACK_COUNT {
+        if entry_idx == BS_AS_ROW_HEADER_BUILTINS {
+            let hdr_x: f32 = std.f32.floor(row_x + s * 3.0f32)
+            let hdr_y: f32 = std.f32.floor(ry + std.f32.floor((row_h - ui.FONT_CAP_H * s) * 0.5f32))
+            let hdr_txt: str = ui.truncate_text("Built-in presets (LDR)", max_text_w, s)
+            ui.text(mut ctx, "bloodstream.packs.section.builtins", hdr_txt, hdr_x, hdr_y, 0x8A91A0FFu32)
+            if row_w > s * 4.0f32 {
+                ui.rect_fill(
+                    mut ctx,
+                    marrow.rect(std.f32.floor(row_x + s * 2.0f32), std.f32.floor(ry + row_h - s), std.f32.floor(row_w - s * 4.0f32), s),
+                    0x343844FFu32,
+                    0u8,
+                )
+            }
+        } else if entry_idx < PACK_COUNT {
             let is_committed: bool = st.committed_zip_pack.is_none() && entry_idx == st.committed_pack
             let is_active: bool = st.active_zip_pack.is_none() && entry_idx == st.active_pack
             let selected: bool = is_committed || is_active
@@ -1756,13 +2433,14 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
             let is_active: bool = st.active_zip_pack == .Some(zidx)
             let selected: bool = is_committed || is_active
             let accent: u32 = if is_committed { 0xDC2626FFu32 } else { 0xF2CF76FFu32 }
-            let zname: str = st.zip_packs[zidx.to_u64()].name.clone()
+            let zlabel: str = bs_as_zip_display_label(st.zip_packs[zidx.to_u64()])
+            let ztagged: str = "[ZIP] ${zlabel}"
             let zslug: str = st.zip_packs[zidx.to_u64()].id.clone()
             let (clicked, _hovered): (bool, bool) = draw_pack_row(
                 mut ctx,
                 "bloodstream.pack.zip.${zslug}",
-                "${zname} [ZIP]",
-                zname,
+                ztagged,
+                ztagged,
                 selected,
                 accent,
                 row_r,
@@ -1795,6 +2473,10 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx < zip_count {
         let ztxt: str = zip_pack_status_text(st.zip_packs[zidx.to_u64()])
         ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text(ztxt, status_w, s), x + s, status_y, 0xB4BAC8FFu32)
+    } else if !st.pending_zip_pack_id.is_empty() {
+        let plabel: str = bs_as_leaf_name(st.pending_zip_pack_id)
+        let pshown: str = if plabel.is_empty() { st.pending_zip_pack_id.clone() } else { plabel }
+        ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text("Loading ZIP: ${pshown}", status_w, s), x + s, status_y, 0xB4BAC8FFu32)
     } else if st.active_pack != st.committed_pack || st.active_zip_pack != st.committed_zip_pack {
         let preview_txt: str = ui.truncate_text("Preview: ${pack_name(st.active_pack)}", status_w, s)
         ui.text(mut ctx, "bloodstream.packs.status", preview_txt, x + s, status_y, 0xF2CF76FFu32)
@@ -2114,23 +2796,13 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
     let content_area: marrow.Rect = marrow.rect(inner_x, content_y, inner_w, content_h)
 
     match st.tab {
-        DrawerTab.Packs => {
-            render_packs_tab_ui(mut st, mut ctx, content_area)
-            .None
-        },
-        DrawerTab.Knobs => {
-            render_knobs_tab_ui(mut st, mut ctx, content_area)
-            .None
-        },
-        DrawerTab.Fx => {
-            render_fx_tab_ui(mut st, mut ctx, content_area)
-            .None
-        },
-        DrawerTab.Mods => {
-            probe.render_mods_tab_ui(mut st.probe_state, mut ctx, content_area)
-            .None
-        },
+        DrawerTab.Packs => render_packs_tab_ui(mut st, mut ctx, content_area),
+        DrawerTab.Knobs => render_knobs_tab_ui(mut st, mut ctx, content_area),
+        DrawerTab.Fx => render_fx_tab_ui(mut st, mut ctx, content_area),
+        DrawerTab.Mods => probe.render_mods_tab_ui(mut st.probe_state, mut ctx, content_area),
     }
+    bs_as_flush_host_logs(mut st)
+    .None
 }
 
 /// Deletes all compiled OpenGL shader programs owned by `st` and resets handles to `0`.
@@ -2227,6 +2899,7 @@ pub fn init_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
     st.last_tick = marrow.Core.tick()
     let mc: u32 = marrow.Core.mc_code()
     marrow.Core.log(.Info, "bloodstream: initialized (mc=${mc})")
+    bs_as_flush_core_logs(mut st.bs)
 }
 
 /// Stateful SDK v2 `.Shutdown` handler: closes the drawer, reverts uncommitted hover
@@ -2235,6 +2908,7 @@ pub fn shutdown_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
     st.bs.drawer_open = false
     clear_hover_and_revert(mut st.bs)
     st.initialized = false
+    bs_as_flush_core_logs(mut st.bs)
     marrow.Core.log(.Info, "bloodstream: shutdown")
 }
 
@@ -2296,6 +2970,7 @@ pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, ma
         st.bs.trans_progress = gpu.step_transition(mut st.bs.transition, dt)
         st.bs.last_stepped_frame = tick
     }
+    bs_as_flush_core_logs(mut st.bs)
     st.last_tick = tick
     tick
 }
@@ -2325,6 +3000,7 @@ pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, m
     marrow.UiV2.glyph_run("bloodstream.v2.meta", "${kind_lbl} | ${zcount} zip", px + 8.0f32, py + 40.0f32, 0u8, 1.0f32, V2_COL_TEXT_SEC, marrow.GLYPH_FLAG_SHADOW)
     let _ = marrow.Core.tick()
     marrow.UiV2.r#region("bloodstream.v2.drawer", panel_r, true)
+    bs_as_flush_core_logs(mut st.bs)
 }
 
 /// Read-only diagnostic snapshot of a `std.hot`-boxed `BloodstreamV2State`.

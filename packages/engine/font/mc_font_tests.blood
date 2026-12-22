@@ -85,6 +85,14 @@ priv fn t_check_err(src: [u8], want: McFontError) {
     assert t_mc_parse_err(src) == .Some(want)
 }
 
+priv fn t_set_rgba_alpha(mut buf: [u8], w: u64, x: u64, y: u64, a: u8) {
+    let off: u64 = (y * w + x) * 4u64
+    buf[off] = 255u8
+    buf[off + 1u64] = 255u8
+    buf[off + 2u64] = 255u8
+    buf[off + 3u64] = a
+}
+
 priv fn t_paint_cell_cols(mut rgba: [u8], sheet_w: u64, cell_x: u64, cell_y: u64, cols: [u64], alpha: u8) {
     for i in 0u64..cols.len() {
         t_set_rgba_alpha(mut rgba, sheet_w, cell_x + cols[i], cell_y + 1u64, alpha)
@@ -310,9 +318,11 @@ test "actual_glyph_width and bitmap_glyph_advance match minecraft mojangles" {
     assert w_a == 5i32
     assert bitmap_glyph_advance(w_a, 8i32, 8i32) == 6i32
 
-    // Scaled height != cell_h and exact integer floor (7 * 10 / 70 == 1 -> +1 == 2).
+    // Scaled height != cell_h with exact half-up rounding matching BitmapProvider (0.5 + actual * height / cell_h) + 1.
     assert bitmap_glyph_advance(6i32, 8i32, 16i32) == 4i32
-    assert bitmap_glyph_advance(7i32, 8i32, 16i32) == 4i32
+    assert bitmap_glyph_advance(7i32, 8i32, 16i32) == 5i32
+    assert bitmap_glyph_advance(17i32, 8i32, 32i32) == 5i32
+    assert bitmap_glyph_advance(18i32, 8i32, 32i32) == 6i32
     assert bitmap_glyph_advance(3i32, 16i32, 8i32) == 7i32
     assert bitmap_glyph_advance(7i32, 10i32, 70i32) == 2i32
     assert bitmap_glyph_advance(0i32, 8i32, 8i32) == 1i32
@@ -810,4 +820,90 @@ test "actual_glyph_width overflow guard ingest bounds and negative space advance
     if lookup_glyph(fs.atlas, 0xE001u32) is .Some(g1) { assert g1.advance == 0u16 } else { assert false }
     if lookup_glyph(fs.atlas, 0xE002u32) is .Some(g2) { assert g2.advance == 0u16 } else { assert false }
     if lookup_glyph(fs.atlas, 0xE003u32) is .Some(g3) { assert g3.advance == 4u16 } else { assert false }
+}
+
+test "norm_uv bounds tofu hollow box bitmap hd scaling and standalone space" {
+    // norm_uv edge cases and u64::MAX overflow safety.
+    assert norm_uv(0u64, 0u64) == 0u16
+    assert norm_uv(0u64, 512u64) == 0u16
+    assert norm_uv(256u64, 512u64) == 32768u16
+    assert norm_uv(512u64, 512u64) == 65535u16
+    assert norm_uv(999u64, 512u64) == 65535u16
+    assert norm_uv(1u64, std.u64.MAX) == 0u16
+    assert norm_uv(std.u64.MAX / 2u64, std.u64.MAX) == 32768u16
+
+    // pack_tofu_fallback emits strictly a 5x8 hollow 1px border rectangle (no fake letter pixels).
+    let tofu_atlas: FontAtlasPages = new_font_atlas_pages()
+    let te: GlyphEntry = pack_tofu_fallback(mut tofu_atlas)?
+    assert te.codepoint == TOFU_CODEPOINT
+    assert te.w == 5u16 && te.h == 8u16 && te.ascent == 7i16 && te.advance == 6u16
+    for y in 0u64..8u64 {
+        for x in 0u64..5u64 {
+            let off: u64 = (y * 512u64 + x) * 4u64
+            let is_border: bool = x == 0u64 || x == 4u64 || y == 0u64 || y == 7u64
+            let want_a: u8 = if is_border { 255u8 } else { 0u8 }
+            assert tofu_atlas.pages[0u64][off] == 255u8
+            assert tofu_atlas.pages[0u64][off + 1u64] == 255u8
+            assert tofu_atlas.pages[0u64][off + 2u64] == 255u8
+            assert tofu_atlas.pages[0u64][off + 3u64] == want_a
+        }
+    }
+    // Calling pack_tofu_fallback again keeps the existing U+FFFD glyph intact.
+    let te2: GlyphEntry = pack_tofu_fallback(mut tofu_atlas)?
+    assert te2 == te
+
+    // 256x256 HD ascii.png scaling (cell_w = 16, cell_h = 16, height = 8) via 4x1 strip (64x16).
+    let hd256: Vec<u8> = Vec.filled<u8>(64u64 * 16u64 * 4u64, 0u8)
+    let m256: [u8] = hd256.items.slice_mut(0u64, hd256.len())
+    // Cell 0 (' '): blank -> 4 without a prior space provider (matches 1.7.10 FontRenderer).
+    // Cell 1 ('i'): rightmost col 1 -> actual 2 -> 2 * 8 / 16 = 1 -> adv 2.
+    m256[(16u64 + 1u64) * 4u64 + 3u64] = 255u8
+    // Cell 2 ('A'): rightmost col 9 -> actual 10 -> 10 * 8 / 16 = 5 -> adv 6.
+    m256[(32u64 + 9u64) * 4u64 + 3u64] = 255u8
+    // Cell 3 ('k'): rightmost col 6 -> actual 7 -> 7 * 8 / 16 = 3.5 -> round 4 -> adv 5.
+    m256[(48u64 + 6u64) * 4u64 + 3u64] = 255u8
+    let bp256: BitmapProvider = BitmapProvider {
+        file: "minecraft:font/ascii.png",
+        ascent: 7i32,
+        height: 8i32,
+        rows: 1u32,
+        cols: 4u32,
+        codepoints: [32u32, 105u32, 65u32, 107u32],
+    }
+    let a256: FontAtlasPages = new_font_atlas_pages()
+    assert ingest_bitmap_sheet(mut a256, bp256, hd256.view_of(), 64i32, 16i32)? == 4u32
+    if lookup_glyph(a256, 32u32) is .Some(g) { assert g.advance == 4u16 && g.w == 0u16 } else { assert false }
+    if lookup_glyph(a256, 105u32) is .Some(g) { assert g.advance == 2u16 && g.w == 2u16 && g.h == 16u16 } else { assert false }
+    if lookup_glyph(a256, 65u32) is .Some(g) { assert g.advance == 6u16 && g.w == 10u16 && g.h == 16u16 } else { assert false }
+    if lookup_glyph(a256, 107u32) is .Some(g) { assert g.advance == 5u16 && g.w == 7u16 && g.h == 16u16 } else { assert false }
+
+    // Prior space provider (even custom width 0) still wins over the blank space default.
+    let a_sp: FontAtlasPages = new_font_atlas_pages()
+    let _ = insert_space_glyph(mut a_sp, 32u32, 0u16)?
+    assert ingest_bitmap_sheet(mut a_sp, bp256, hd256.view_of(), 64i32, 16i32)? == 3u32
+    if lookup_glyph(a_sp, 32u32) is .Some(g) { assert g.advance == 0u16 } else { assert false }
+
+    // 512x512 HD ascii.png scaling (cell_w = 32, cell_h = 32, height = 8) via 2x1 strip (64x32).
+    let hd512: Vec<u8> = Vec.filled<u8>(64u64 * 32u64 * 4u64, 0u8)
+    let m512: [u8] = hd512.items.slice_mut(0u64, hd512.len())
+    // Cell 0 ('A'): rightmost col 19 -> actual 20 -> 20 * 8 / 32 = 5 -> adv 6.
+    m512[19u64 * 4u64 + 3u64] = 255u8
+    // Cell 1 ('@'): rightmost col 23 -> actual 24 -> 24 * 8 / 32 = 6 -> adv 7.
+    m512[(32u64 + 23u64) * 4u64 + 3u64] = 255u8
+    let bp512: BitmapProvider = BitmapProvider {
+        file: "minecraft:font/ascii.png",
+        ascent: 7i32,
+        height: 8i32,
+        rows: 1u32,
+        cols: 2u32,
+        codepoints: [65u32, 64u32],
+    }
+    let a512: FontAtlasPages = new_font_atlas_pages()
+    assert ingest_bitmap_sheet(mut a512, bp512, hd512.view_of(), 64i32, 32i32)? == 2u32
+    if lookup_glyph(a512, 65u32) is .Some(g) { assert g.advance == 6u16 && g.w == 20u16 && g.h == 32u16 } else { assert false }
+    if lookup_glyph(a512, 64u32) is .Some(g) { assert g.advance == 7u16 && g.w == 24u16 && g.h == 32u16 } else { assert false }
+
+    // Overflow guard at i32::MAX without panicking.
+    assert bitmap_glyph_advance(2147483647i32, 2147483647i32, 1i32) == 2147483647i32
+    assert bitmap_glyph_advance(2147483647i32, 8i32, 2147483647i32) == 9i32
 }

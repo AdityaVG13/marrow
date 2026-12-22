@@ -2138,7 +2138,9 @@ test "finalize_upgraded_glsl_core, property helpers, and multi-pass prepare+comp
         let c1_idx: u64 = rt.find_pass("composite1") ?? 99u64
         assert c1_idx < rt.pass_count()
         assert rt.passes[c1_idx].viewport_w == 320u32 && rt.passes[c1_idx].viewport_h == 90u32
-        assert rt.passes[c1_idx].upgraded_vsh.contains("marrow_QuadVerts[gl_VertexID]")
+        assert rt.passes[c1_idx].upgraded_vsh.contains("#define marrow_QuadPos vec2(float((gl_VertexID & 1) * 2), float(gl_VertexID & 2))")
+        assert !rt.passes[c1_idx].upgraded_vsh.contains("marrow_QuadVerts")
+        assert !rt.passes[c1_idx].upgraded_vsh.contains("in vec2 marrow_QuadPos;")
         let png: Vec<u8> = image.encode_png_rgba8(2u32, 2u32, Vec.filled<u8>(16u64, 128u8).view_of(), false)
         assert PassGraphRuntime.upload_noise_png(mut rt, png.view_of(), NoiseSampling.linear_repeat())
 
@@ -2167,4 +2169,266 @@ test "finalize_upgraded_glsl_core, property helpers, and multi-pass prepare+comp
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
+}
+
+priv fn pgr_t_count_substr(hay: [u8], needle: [u8]) -> u64 {
+    if needle.len() == 0u64 || needle.len() > hay.len() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let limit: u64 = hay.len() - needle.len()
+    while i <= limit {
+        let ok: bool = true
+        let k: u64 = 0u64
+        while k < needle.len() {
+            if hay[i + k] != needle[k] {
+                ok = false
+                break
+            }
+            k += 1u64
+        }
+        if ok {
+            count += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn pgr_t_has_uniform_query(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    prog: u32,
+    name: str,
+) -> bool {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+        let i: u64 = 0u64
+        while i < st.name_queries.len() {
+            let q: gl_api.MockNameQuery = st.name_queries[i]
+            if q.prog == prog && !q.is_ubo && q.name == name {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+test "marrow_Fog (gl_Fog) uniform query, defaults, upload gating, and finalize #define marrow_QuadPos no-op" {
+    // 1. resolve_marrow_fog_params defaults, explicit ranges, and clamping.
+    let f_def: StdUniformFrame = StdUniformFrame.defaults()
+    f_def.far = 160.0f32
+    f_def.fog_start = 0.0f32
+    f_def.fog_end = 0.0f32
+    let p_def: (f32, f32, f32, f32) = resolve_marrow_fog_params(f_def)
+    assert std.f32.abs(p_def.0 - 120.0f32) < 1.0e-4f32
+    assert std.f32.abs(p_def.1 - 160.0f32) < 1.0e-4f32
+    assert std.f32.abs(p_def.2 - 0.025f32) < 1.0e-6f32
+    assert p_def.3 == 0.0f32
+
+    let f_exp: StdUniformFrame = StdUniformFrame.defaults()
+    f_exp.far = 256.0f32
+    f_exp.fog_start = 0.0f32
+    f_exp.fog_end = 8.0f32
+    let p_exp: (f32, f32, f32, f32) = resolve_marrow_fog_params(f_exp)
+    assert p_exp.0 == 0.0f32
+    assert p_exp.1 == 8.0f32
+    assert std.f32.abs(p_exp.2 - 0.125f32) < 1.0e-6f32
+    assert p_exp.3 == 0.0f32
+
+    let f_eq: StdUniformFrame = StdUniformFrame.defaults()
+    f_eq.far = 256.0f32
+    f_eq.fog_start = 100.0f32
+    f_eq.fog_end = 100.0f32
+    let p_eq: (f32, f32, f32, f32) = resolve_marrow_fog_params(f_eq)
+    assert p_eq.0 == 100.0f32 && p_eq.1 == 100.0f32
+    assert std.f32.abs(p_eq.2 - 10000.0f32) < 1.0e-2f32
+
+    let f_inv: StdUniformFrame = StdUniformFrame.defaults()
+    f_inv.far = 128.0f32
+    f_inv.fog_start = 192.0f32
+    f_inv.fog_end = 0.0f32
+    let p_inv: (f32, f32, f32, f32) = resolve_marrow_fog_params(f_inv)
+    assert std.f32.abs(p_inv.0 - 96.0f32) < 1.0e-4f32
+    assert std.f32.abs(p_inv.1 - 128.0f32) < 1.0e-4f32
+    assert std.f32.abs(p_inv.2 - (1.0f32 / 32.0f32)) < 1.0e-6f32
+
+    let zero_f: f32 = 0.0f32
+    let f_nan: StdUniformFrame = StdUniformFrame.defaults()
+    f_nan.far = 200.0f32
+    f_nan.fog_start = zero_f / zero_f
+    f_nan.fog_end = -1.0f32
+    assert !std.f32.is_finite(f_nan.fog_start)
+    let p_nan: (f32, f32, f32, f32) = resolve_marrow_fog_params(f_nan)
+    assert std.f32.abs(p_nan.0 - 150.0f32) < 1.0e-4f32
+    assert std.f32.abs(p_nan.1 - 200.0f32) < 1.0e-4f32
+    assert std.f32.abs(p_nan.2 - 0.02f32) < 1.0e-6f32
+
+    let f_zero_far: StdUniformFrame = StdUniformFrame.defaults()
+    f_zero_far.far = 0.0f32
+    f_zero_far.fog_start = 0.0f32
+    f_zero_far.fog_end = 0.0f32
+    let p_zf: (f32, f32, f32, f32) = resolve_marrow_fog_params(f_zero_far)
+    assert p_zf.0 == 0.0f32 && p_zf.1 == 0.0f32
+    assert std.f32.is_finite(p_zf.2) && std.f32.abs(p_zf.2 - 10000.0f32) < 1.0e-2f32
+
+    // 2. finalize_upgraded_glsl_core leaves #define marrow_QuadPos untouched without duplicating it.
+    let quad_def: str = "#define marrow_QuadPos vec2(float((gl_VertexID & 1) * 2), float(gl_VertexID & 2))"
+    let def_v: str = "#version 330 core\n#define marrow_QuadPos vec2(float((gl_VertexID & 1) * 2), float(gl_VertexID & 2))\nvoid main() { gl_Position = vec4(marrow_QuadPos, 0.0, 1.0); }\n"
+    let out_def: str = finalize_upgraded_glsl_core(def_v, .Vertex, true, 330u16)
+    assert out_def.starts_with("#version 330 core\n")
+    assert pgr_t_count_substr(out_def, "#define marrow_QuadPos") == 1u64
+    assert pgr_t_count_substr(out_def, quad_def) == 1u64
+    assert !out_def.contains("marrow_QuadVerts")
+    assert !out_def.contains("in vec2 marrow_QuadPos;")
+    // Even if both lines appear together, never inject a second #define marrow_QuadPos.
+    let both_v: str = "#version 330 core\n#define marrow_QuadPos vec2(0.0)\nlayout(location = 0) in vec2 marrow_QuadPos;\nvoid main() {}\n"
+    let out_both: str = finalize_upgraded_glsl_core(both_v, .Vertex, true, 330u16)
+    assert pgr_t_count_substr(out_both, "#define marrow_QuadPos") == 1u64
+    assert !out_both.contains("marrow_QuadVerts")
+
+    // 3. PassUniformCache queries all 5 marrow_Fog.* names and gates uploads on loc >= 0.
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let err_buf: [u8; 128] = [0u8; 128]
+        let prog_absent: u32 = gl_api.GlDispatch.compile_program("vs", "fs", mut err_buf)
+        let prog_start: u32 = gl_api.GlDispatch.compile_program("vs", "fs", mut err_buf)
+        let prog_all: u32 = gl_api.GlDispatch.compile_program("vs", "fs", mut err_buf)
+        assert prog_absent != 0u32 && prog_start != 0u32 && prog_all != 0u32
+
+        gl_api.mock_gl_set_uniform_loc(s, prog_start, "marrow_Fog.start", 41i32)
+
+        gl_api.mock_gl_set_uniform_loc(s, prog_all, "marrow_Fog.color", 50i32)
+        gl_api.mock_gl_set_uniform_loc(s, prog_all, "marrow_Fog.density", 51i32)
+        gl_api.mock_gl_set_uniform_loc(s, prog_all, "marrow_Fog.start", 52i32)
+        gl_api.mock_gl_set_uniform_loc(s, prog_all, "marrow_Fog.end", 53i32)
+        gl_api.mock_gl_set_uniform_loc(s, prog_all, "marrow_Fog.scale", 54i32)
+
+        let c_absent: PassUniformCache = PassUniformCache.query_for_program(prog_absent, true)
+        assert c_absent.loc_marrow_fog_color == -1i32
+        assert c_absent.loc_marrow_fog_density == -1i32
+        assert c_absent.loc_marrow_fog_start == -1i32
+        assert c_absent.loc_marrow_fog_end == -1i32
+        assert c_absent.loc_marrow_fog_scale == -1i32
+        assert !c_absent.has_frame_uniforms
+        assert !c_absent.has_float_uniforms
+        assert pgr_t_has_uniform_query(s, prog_absent, "marrow_Fog.color")
+        assert pgr_t_has_uniform_query(s, prog_absent, "marrow_Fog.density")
+        assert pgr_t_has_uniform_query(s, prog_absent, "marrow_Fog.start")
+        assert pgr_t_has_uniform_query(s, prog_absent, "marrow_Fog.end")
+        assert pgr_t_has_uniform_query(s, prog_absent, "marrow_Fog.scale")
+
+        let c_start: PassUniformCache = PassUniformCache.query_for_program(prog_start, false)
+        assert c_start.loc_marrow_fog_start == 41i32
+        assert !c_start.has_frame_uniforms
+        assert c_start.has_float_uniforms
+
+        let c_all: PassUniformCache = PassUniformCache.query_for_program(prog_all, true)
+        assert c_all.loc_marrow_fog_color == 50i32
+        assert c_all.loc_marrow_fog_density == 51i32
+        assert c_all.loc_marrow_fog_start == 52i32
+        assert c_all.loc_marrow_fog_end == 53i32
+        assert c_all.loc_marrow_fog_scale == 54i32
+        assert c_all.has_frame_uniforms
+        assert c_all.has_float_uniforms
+
+        let frame: StdUniformFrame = StdUniformFrame.defaults()
+        frame.fog_color = math.v3(0.25f32, 0.5f32, 0.75f32)
+        frame.far = 200.0f32
+        frame.fog_start = 0.0f32
+        frame.fog_end = 0.0f32
+
+        let u1f_0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f)
+        let u4f_0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.Uniform4fv)
+        PassUniformCache.upload_frame_for_program(c_absent, prog_absent, frame)
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f) == u1f_0
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform4fv) == u4f_0
+
+        PassUniformCache.upload_frame_for_program(c_start, prog_start, frame)
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f) == u1f_0 + 1u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform4fv) == u4f_0
+
+        PassUniformCache.upload_frame_for_program(c_all, prog_all, frame)
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f) == u1f_0 + 5u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform4fv) == u4f_0 + 1u64
+
+        let color_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            let i: u64 = 0u64
+            while i < st.uniform_uploads.len() {
+                let up: gl_api.MockUniformUpload = st.uniform_uploads[i]
+                if up.kind == .Float4v
+                    && up.loc == 50i32
+                    && up.floats.len() == 4u64
+                    && up.floats[0] == 0.25f32
+                    && up.floats[1] == 0.5f32
+                    && up.floats[2] == 0.75f32
+                    && up.floats[3] == 1.0f32
+                {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        })
+        assert color_ok
+
+        gl_api.GlDispatch.delete_program(prog_absent)
+        gl_api.GlDispatch.delete_program(prog_start)
+        gl_api.GlDispatch.delete_program(prog_all)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+
+    // 4. End-to-end compile of a legacy GLSL 120 deferred pass reading gl_Fog.* rewrites to marrow_Fog with 0 leaks.
+    let v120: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let f120: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(gl_Fog.color.rgb * gl_Fog.scale, gl_Fog.start + gl_Fog.end + gl_Fog.density); }\n"
+    let fin_f: str = "#version 120\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)); }\n"
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src("deferred1", .Deferred, v120, f120, [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8, 0x01u16, 0u16, 0x01u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("final", .Final, v120, fin_f, [-1i8; 8], 0u8, 0u16, 0x01u16, 0u16, 0u8, 0u8))
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.parse_shader_properties(""),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x01u16,
+        any_flipped_mask: 0x01u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+    let s2: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    let pid: u32 = 1u32
+    while pid <= 16u32 {
+        gl_api.mock_gl_set_uniform_loc(s2, pid, "marrow_Fog.start", 61i32)
+        gl_api.mock_gl_set_uniform_loc(s2, pid, "marrow_Fog.color", 62i32)
+        pid += 1u32
+    }
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s2) } {
+        assert PassGraphRuntime.compile_graph(mut rt, g, 320u32, 180u32, CompileGraphOpts.core_330())
+        let d_idx: u64 = rt.find_pass("deferred1") ?? 99u64
+        assert d_idx < rt.pass_count()
+        assert rt.passes[d_idx].upgraded_fsh.contains("uniform MarrowFogParams marrow_Fog;")
+        assert rt.passes[d_idx].upgraded_fsh.contains("marrow_Fog.start")
+        assert !rt.passes[d_idx].upgraded_fsh.contains("gl_Fog")
+        assert pgr_t_count_substr(rt.passes[d_idx].upgraded_vsh, "#define marrow_QuadPos") == 1u64
+        assert !rt.passes[d_idx].upgraded_vsh.contains("marrow_QuadVerts")
+        let u1f_a: u64 = pgr_t_count_tag(s2, gl_api.GlCallTag.Uniform1f)
+        let u4f_a: u64 = pgr_t_count_tag(s2, gl_api.GlCallTag.Uniform4fv)
+        let frame2: StdUniformFrame = StdUniformFrame.defaults()
+        frame2.fog_color = math.v3(0.4f32, 0.6f32, 0.8f32)
+        let stats2: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, frame2, FrameInputs.new(0u32))
+        assert stats2.passes_executed == 2u32
+        assert pgr_t_count_tag(s2, gl_api.GlCallTag.Uniform1f) == u1f_a + 2u64
+        assert pgr_t_count_tag(s2, gl_api.GlCallTag.Uniform4fv) == u4f_a + 2u64
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s2)
+    gl_api.mock_gl_close(move s2)
 }

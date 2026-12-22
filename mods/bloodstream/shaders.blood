@@ -106,23 +106,27 @@ bool hasValidInvView() {
     return (c0 + c1 + c2) > 0.5;
 }
 
-vec3 reconstructViewDir(vec2 uv, float aspect, bool validPersp, bool validInvView) {
+vec3 reconstructViewRay(vec2 uv, float aspect, bool validPersp) {
     if (validPersp) {
         vec4 clip = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
         vec4 view = gbufferProjectionInverse * clip;
         float denom = abs(view.w) > 1e-5 ? view.w : 1.0;
-        vec3 viewDir = normalize(view.xyz / denom);
-        if (validInvView) {
-            vec3 worldDir = (gbufferModelViewInverse * vec4(viewDir, 0.0)).xyz;
-            float wl = length(worldDir);
-            if (wl > 1e-4) {
-                return worldDir / wl;
-            }
-        }
-        return viewDir;
+        return normalize(view.xyz / denom);
     }
     vec2 ndc = uv * 2.0 - 1.0;
     return normalize(vec3(ndc.x * aspect * 0.75, ndc.y * 0.75, -1.0));
+}
+
+vec3 reconstructViewDir(vec2 uv, float aspect, bool validPersp, bool validInvView) {
+    vec3 viewDir = reconstructViewRay(uv, aspect, validPersp);
+    if (validPersp && validInvView) {
+        vec3 worldDir = (gbufferModelViewInverse * vec4(viewDir, 0.0)).xyz;
+        float wl = length(worldDir);
+        if (wl > 1e-4) {
+            return worldDir / wl;
+        }
+    }
+    return viewDir;
 }
 
 vec3 sunDirFromTime01(float time01) {
@@ -232,7 +236,15 @@ void main() {
     bool validPersp = hasValidPerspective();
     bool validInvView = hasValidInvView();
     bool hasValidCamera = validPersp && validInvView;
-    vec3 viewDir = reconstructViewDir(uv, aspect, validPersp, validInvView);
+    vec3 viewRay = reconstructViewRay(uv, aspect, validPersp);
+    vec3 viewDir = viewRay;
+    if (hasValidCamera) {
+        vec3 worldDir = (gbufferModelViewInverse * vec4(viewRay, 0.0)).xyz;
+        float wl = length(worldDir);
+        if (wl > 1e-4) {
+            viewDir = worldDir / wl;
+        }
+    }
     float cosSun = dot(viewDir, sunDir);
 
     // Detect vanilla warm horizon glow so golden-hour warmth survives even without camera matrices.
@@ -306,16 +318,22 @@ void main() {
     vec3 lin = srgbToLinear(raw);
     vec3 outHdr;
 
-    bool isSky = depth >= 0.9999;
+    bool isSky = depth >= 0.99995;
     // In 26.1.2, vanilla 3D clouds write depth with a ~2048-block far plane, so
     // high-elevation clouds land just below 0.9999 (around 0.99985..0.99990).
-    // Blend near-far upward overworld pixels smoothly into the sky pass instead
-    // of hard-cutting them onto the solid-geometry branch (leaving blocks intact).
+    // Blend near-far overworld pixels smoothly into the sky pass instead of
+    // hard-cutting them onto the solid-geometry branch at the depth cutoff.
     float skyBlend = isSky ? 1.0 : 0.0;
-    if (!isSky && isOverworld && eyeWater < 0.5 && depth > 0.99965 && viewDir.y > 0.24) {
-        float farCloud = smoothstep(0.99965, 0.99990, depth);
-        float highSky = smoothstep(0.24, 0.48, viewDir.y);
-        skyBlend = farCloud * highSky;
+    if (!isSky && isOverworld && eyeWater < 0.5) {
+        if (depth > 0.99965 && viewDir.y > 0.24) {
+            float farCloud = smoothstep(0.99965, 0.99990, depth);
+            float highSky = smoothstep(0.24, 0.48, viewDir.y);
+            skyBlend = max(skyBlend, farCloud * highSky);
+        }
+        if (depth > 0.99965) {
+            float cutoffBlend = smoothstep(0.99965, 0.99995, depth);
+            skyBlend = max(skyBlend, cutoffBlend * cutoffBlend);
+        }
     }
     vec3 skyHdr = vec3(0.0);
     if (isOverworld && (isSky || skyBlend > 0.001)) {
@@ -445,27 +463,39 @@ void main() {
 
         // Bright-channel LDR heuristic for bloom headroom (also lifts bright albedo like snow or quartz until PassGraph emissive masks wire in).
         float emissive = smoothstep(0.76, 0.98, max(raw.r, max(raw.g, raw.b)));
-        lit += lin * emissive * 0.50;
 
         if (eyeWater > 0.5) {
+            lit += lin * emissive * 0.50;
             float wFog = 1.0 - exp(-linDepth * 0.085);
             lit = mix(lit * mix(vec3(1.0), waterTint * 1.15, 0.45), waterTint * mix(0.20, 0.55, dayFactor), clamp(wFog, 0.0, 0.88));
         } else if (isOverworld) {
             // Keep terrain fog reach anchored to chunk render distance even when 26.1.2
-            // pushes farP to ~2048 for clouds, then dissolve smoothly into activeHor.
+            // pushes farP to ~2048 for clouds. Use Euclidean ray distance so wide-FOV
+            // screen corners match Minecraft's radial/cylindrical chunk-border fog
+            // instead of leaving a pale vanilla-fogged strip before the sky cutoff.
+            float rayDist = linDepth / max(-viewRay.z, 0.35);
             float terrainFar = min(farP * 0.25, 128.0);
-            float fogEnd = max(terrainFar, min(farP * 0.85, 88.0));
-            float distNorm = clamp((linDepth - 20.0) / max(fogEnd - 20.0, 24.0), 0.0, 1.0);
+            float fogEnd = max(terrainFar, min(farP * 0.5, 64.0));
+            float distNorm = clamp((rayDist - 20.0) / max(fogEnd - 20.0, 24.0), 0.0, 1.0);
             float effFog = clamp(fogDensity * (1.0 + rain * 1.45) + 0.20 * effSunset, 0.0, 3.0);
             float expFog = 1.0 - exp(-distNorm * distNorm * effFog * 2.15);
-            float farEdge = smoothstep(0.56, 1.0, distNorm);
+            // Reach full horizon fog just inside fogEnd (ahead of vanilla's 90..100%
+            // chunk-border fog ramp and off-center chunk boundaries).
+            float farEdge = smoothstep(0.50, 0.88, distNorm);
             farEdge = farEdge * farEdge * (3.0 - 2.0 * farEdge);
-            float farCap = clamp(0.84 + effSunset * 0.16 + fogDensity * 0.25, 0.84, 1.0);
-            float depthEdge = smoothstep(0.99962, 0.99990, depth) * (1.0 - smoothstep(0.06, 0.24, viewDir.y));
-            float fogAmt = clamp(max(expFog, max(farEdge * farCap, depthEdge)), 0.0, 1.0);
-            float fogMie = mix(mieWideShaped, mieShaped, farEdge);
+            // Smooth depth-buffer horizon ramp removes any discontinuity right at the sky cutoff.
+            float depthRamp = smoothstep(0.9990, 0.99995, depth);
+            float depthEdge = depthRamp * depthRamp * depthRamp * (1.0 - smoothstep(0.06, 0.24, viewDir.y));
+            float edgeBlend = max(farEdge, depthEdge);
+            float fogAmt = clamp(max(expFog, edgeBlend), 0.0, 1.0);
+            float fogMie = mix(mieWideShaped, mieShaped, edgeBlend);
             vec3 aerial = activeHor + mieCol * fogMie * sunVis;
+            // Attenuate bright-channel LDR emissive lift inside distant vanilla fog so
+            // pale horizon-fogged water never blooms brighter than the preset sky.
+            lit += lin * emissive * 0.50 * (1.0 - smoothstep(0.25, 0.80, fogAmt));
             lit = mix(lit, aerial, fogAmt);
+        } else {
+            lit += lin * emissive * 0.50;
         }
 
         outHdr = (isOverworld && skyBlend > 0.001) ? mix(lit, skyHdr, skyBlend) : lit;
@@ -480,7 +510,7 @@ void main() {
             sampleUv -= delta;
             float inBounds = step(0.0, sampleUv.x) * step(sampleUv.x, 1.0) * step(0.0, sampleUv.y) * step(sampleUv.y, 1.0);
             float sd = textureLod(uDepth, clamp(sampleUv, vec2(0.0), vec2(1.0)), 0.0).r;
-            illum += step(0.9999, sd) * decay * inBounds;
+            illum += smoothstep(0.99965, 0.99995, sd) * decay * inBounds;
             decay *= 0.86;
         }
         float sunAngleFade = pow(max(cosSun, 0.0), 3.2);
