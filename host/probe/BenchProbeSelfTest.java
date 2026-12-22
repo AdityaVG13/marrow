@@ -38,8 +38,12 @@ public final class BenchProbeSelfTest {
             testMinMsJsonEmission(tmp);
             testNestedSwapGuard(tmp);
             testWorldWaitAndViewport(tmp);
+            testWaitWorldInspectionFailure(tmp);
+            testViewportFailureAndStaleSizeCleared(tmp);
             testEarlyDisplayThreadIgnored(tmp);
             testHideHudAndHand(tmp);
+            testHideHandEnforcement(tmp);
+            testQuitExitCodeOnRejection(jarPath, tmp);
             testCameraTimeRdParsingAndOverrides(tmp);
             testFabricIntermediaryHook(tmp);
             testSyntheticClassfilePatchAndVerify();
@@ -175,8 +179,9 @@ public final class BenchProbeSelfTest {
         check(BenchProbeAgent.Hook.count == 12, "count locked at 12");
 
         String json = Files.readString(out, StandardCharsets.UTF_8);
-        check(json.contains("\"gl_width\":1920"), "gl_width=1920: " + json);
-        check(json.contains("\"gl_height\":1080"), "gl_height=1080: " + json);
+        check(json.contains("\"gl_width\":null"), "gl_width null when viewport query fails: " + json);
+        check(json.contains("\"gl_height\":null"), "gl_height null when viewport query fails: " + json);
+        check(BenchProbeAgent.Hook.state == -1, "unverified viewport sets rejected state=-1");
         check(json.contains("\"gl_vendor\":null"), "gl_vendor null when GL11 absent: " + json);
         check(json.contains("\"gl_renderer\":null"), "gl_renderer null when GL11 absent: " + json);
         check(json.contains("\"gl_version\":null"), "gl_version null when GL11 absent: " + json);
@@ -301,6 +306,276 @@ public final class BenchProbeSelfTest {
         check(Files.isRegularFile(out), "world trial finished after settle+warmup+frames");
         BenchProbeAgent.Hook.setMc(null, null);
         clearProbeProps();
+    }
+
+    public static final class FakeMcMissingLevel {
+        public static FakeMcMissingLevel INST = new FakeMcMissingLevel();
+        public Object screen;
+        public static FakeMcMissingLevel getInstance() { return INST; }
+    }
+
+    public static final class FakeMcMissingGetter {
+        public Object level = new Object();
+        public Object screen;
+    }
+
+    private static void setSwapLoaderRaw(ClassLoader cl) throws Exception {
+        java.lang.reflect.Field f = BenchProbeAgent.Hook.class.getDeclaredField("swapCl");
+        f.setAccessible(true);
+        f.set(null, cl);
+    }
+
+    private static void testWaitWorldInspectionFailure(Path tmp) throws Exception {
+        clearProbeProps();
+        try {
+            // 1. Missing level field fails on first swap when waitWorld=true (never falls back on swap 61).
+            Path outNoLvl = tmp.resolve("wait-no-level.json");
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.settle", "1");
+            System.setProperty("bench.probe.world", "blood_bench");
+            System.setProperty("bench.probe.out", outNoLvl.toString());
+            System.setProperty("bench.probe.quit", "false");
+            String errNoLvl = captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                BenchProbeAgent.Hook.setMc(FakeMcMissingLevel.class.getName(), FakeMcMissingLevel.class.getClassLoader());
+                BenchProbeAgent.Hook.onGlfw(0L);
+                check(BenchProbeAgent.Hook.state == -1, "missing level fails immediately with waitWorld=true");
+                for (int i = 0; i < 100; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            });
+            check(!Files.exists(outNoLvl), "missing level must not write trial.json");
+            check(BenchProbeAgent.Hook.count == 0, "missing level must record zero frames");
+            check(errNoLvl.contains("level field") && errNoLvl.contains("trial failed"), "stderr explains missing level: " + errNoLvl);
+
+            // 2. Missing instance getter fails on first swap when waitWorld=true.
+            Path outNoGet = tmp.resolve("wait-no-getter.json");
+            System.setProperty("bench.probe.out", outNoGet.toString());
+            String errNoGet = captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                BenchProbeAgent.Hook.setMc(FakeMcMissingGetter.class.getName(), FakeMcMissingGetter.class.getClassLoader());
+                BenchProbeAgent.Hook.onGlfw(0L);
+                check(BenchProbeAgent.Hook.state == -1, "missing getter fails immediately with waitWorld=true");
+                for (int i = 0; i < 100; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            });
+            check(!Files.exists(outNoGet), "missing getter must not write trial.json");
+            check(errNoGet.contains("instance getter") && errNoGet.contains("trial failed"), "stderr explains missing getter: " + errNoGet);
+
+            // 3. ClassNotFoundException stays pending for 59 swaps, then fails on retry 60.
+            Path outCnf = tmp.resolve("wait-cnf.json");
+            System.setProperty("bench.probe.out", outCnf.toString());
+            String errCnf = captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                BenchProbeAgent.Hook.setMc("com.marrow.probe.DoesNotExistMc", FakeMc.class.getClassLoader());
+                for (int i = 0; i < 59; i++) {
+                    BenchProbeAgent.Hook.onGlfw(0L);
+                    check(BenchProbeAgent.Hook.state == 0, "CNF remains pending at retry " + (i + 1));
+                }
+                BenchProbeAgent.Hook.onGlfw(0L);
+                check(BenchProbeAgent.Hook.state == -1, "CNF fails terminally at retry 60");
+                for (int i = 0; i < 40; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            });
+            check(!Files.exists(outCnf), "CNF exhaustion must not write trial.json");
+            check(errCnf.contains("trial failed"), "stderr explains CNF failure: " + errCnf);
+
+            // 4. Explicit waitWorld=false keeps delay-only startup even when MC class lacks level field.
+            Path outDelay = tmp.resolve("wait-false-delay.json");
+            System.setProperty("bench.probe.waitWorld", "false");
+            System.setProperty("bench.probe.delayFrames", "3");
+            System.setProperty("bench.probe.warmup", "1");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.out", outDelay.toString());
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setMc(FakeMcMissingLevel.class.getName(), FakeMcMissingLevel.class.getClassLoader());
+            for (int i = 0; i < 3; i++) {
+                BenchProbeAgent.Hook.onGlfw(0L);
+                check(BenchProbeAgent.Hook.state == 0, "waitWorld=false waits during delay swap " + i);
+            }
+            BenchProbeAgent.Hook.onGlfw(0L);
+            check(BenchProbeAgent.Hook.state == 1, "waitWorld=false enters warmup after delay");
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            check(Files.isRegularFile(outDelay), "waitWorld=false completes after delay+warmup+frames");
+            check(BenchProbeAgent.Hook.count == 2, "waitWorld=false records expected frame count");
+        } finally {
+            BenchProbeAgent.Hook.setMc(null, null);
+            clearProbeProps();
+        }
+    }
+
+    private static void testViewportFailureAndStaleSizeCleared(Path tmp) throws Exception {
+        clearProbeProps();
+        Path vpCls = compileSources(tmp.resolve("vp-src"), tmp.resolve("vp-cls"), Map.of(
+            "org/lwjgl/glfw/GLFW.java", """
+                package org.lwjgl.glfw;
+                public final class GLFW {
+                    public static int calls;
+                    public static int[] widths = new int[0];
+                    public static int[] heights = new int[0];
+                    public static boolean[] fail = new boolean[0];
+                    public static void reset() { calls = 0; widths = new int[0]; heights = new int[0]; fail = new boolean[0]; }
+                    public static void glfwGetFramebufferSize(long win, int[] w, int[] h) {
+                        int idx = calls++;
+                        if (idx < fail.length && fail[idx]) throw new RuntimeException("glfw query failed");
+                        if (idx < widths.length && idx < heights.length) { w[0] = widths[idx]; h[0] = heights[idx]; }
+                    }
+                }
+                """,
+            "org/lwjgl/opengl/Display.java", """
+                package org.lwjgl.opengl;
+                public final class Display {
+                    public static int calls;
+                    public static int width = 800;
+                    public static int height = 600;
+                    public static boolean failSecond;
+                    public static void reset() { calls = 0; width = 800; height = 600; failSecond = false; }
+                    public static float getPixelScaleFactor() { return 1.0f; }
+                    public static int getWidth() {
+                        if (++calls >= 2 && failSecond) throw new RuntimeException("display query failed");
+                        return width;
+                    }
+                    public static int getHeight() { return height; }
+                }
+                """,
+            "org/lwjgl/opengl/GL11.java", """
+                package org.lwjgl.opengl;
+                import java.nio.ByteBuffer;
+                public final class GL11 {
+                    public static int vpW;
+                    public static int vpH;
+                    public static boolean failVp;
+                    public static int readCalls;
+                    public static void reset() { vpW = 0; vpH = 0; failVp = false; readCalls = 0; }
+                    public static String glGetString(int n) { return "mock"; }
+                    public static int glGetInteger(int p) { return 0; }
+                    public static void glPixelStorei(int p, int v) {}
+                    public static int glGetError() { return 0; }
+                    public static void glGetIntegerv(int pname, int[] out) {
+                        if (pname == 0x0BA2) {
+                            if (failVp) throw new RuntimeException("gl viewport failed");
+                            out[0] = 0; out[1] = 0; out[2] = vpW; out[3] = vpH;
+                        }
+                    }
+                    public static void glReadPixels(int x, int y, int w, int h, int f, int t, ByteBuffer b) { readCalls++; }
+                }
+                """
+        ));
+        try (var cl = new java.net.URLClassLoader(new java.net.URL[] { vpCls.toUri().toURL() }, null)) {
+            Class<?> cGlfw = cl.loadClass("org.lwjgl.glfw.GLFW");
+            Class<?> cDisp = cl.loadClass("org.lwjgl.opengl.Display");
+            Class<?> cGl = cl.loadClass("org.lwjgl.opengl.GL11");
+            Method rGlfw = cGlfw.getMethod("reset");
+            Method rDisp = cDisp.getMethod("reset");
+            Method rGl = cGl.getMethod("reset");
+            setSwapLoaderRaw(cl);
+            BenchProbeAgent.Hook.setGlLoader(cl);
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.width", "1920");
+            System.setProperty("bench.probe.height", "1080");
+            System.setProperty("bench.probe.world", "");
+            System.setProperty("bench.probe.quit", "false");
+
+            // 1. Both GLFW and GL11 fail: requested 1920x1080 must NOT be echoed; capture skipped.
+            rGlfw.invoke(null); rGl.invoke(null);
+            cGlfw.getField("fail").set(null, new boolean[] { true, true });
+            cGl.getField("failVp").setBoolean(null, true);
+            Path out1 = tmp.resolve("vp-both-fail.json");
+            Path png1 = tmp.resolve("vp-both-fail.png");
+            System.setProperty("bench.probe.out", out1.toString());
+            System.setProperty("bench.probe.verifyPng", png1.toString());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(77L);
+            });
+            String j1 = Files.readString(out1, StandardCharsets.UTF_8);
+            check(j1.contains("\"gl_width\":null") && j1.contains("\"gl_height\":null"), "both-fail emits null dims: " + j1);
+            check(j1.contains("\"verify_png_written\":false"), "both-fail skips verifyPng: " + j1);
+            check(!Files.exists(png1) && cGl.getField("readCalls").getInt(null) == 0, "both-fail skips glReadPixels");
+            check(BenchProbeAgent.Hook.state == -1, "both-fail sets state=-1");
+
+            // 2. Initial query succeeds (1920x1080), final query fails after resize: stale size must be cleared.
+            rGlfw.invoke(null); rGl.invoke(null);
+            cGlfw.getField("widths").set(null, new int[] { 1920, 0 });
+            cGlfw.getField("heights").set(null, new int[] { 1080, 0 });
+            cGlfw.getField("fail").set(null, new boolean[] { false, true });
+            cGl.getField("failVp").setBoolean(null, true);
+            Path out2 = tmp.resolve("vp-stale.json");
+            Path png2 = tmp.resolve("vp-stale.png");
+            System.setProperty("bench.probe.out", out2.toString());
+            System.setProperty("bench.probe.verifyPng", png2.toString());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(77L);
+            });
+            String j2 = Files.readString(out2, StandardCharsets.UTF_8);
+            check(j2.contains("\"gl_width\":null") && j2.contains("\"gl_height\":null"), "failed final query clears stale size: " + j2);
+            check(!Files.exists(png2) && cGl.getField("readCalls").getInt(null) == 0, "failed final query skips glReadPixels");
+            check(BenchProbeAgent.Hook.state == -1, "failed final query sets state=-1");
+
+            // 3. Initial query succeeds (1920x1080), final GLFW query returns 0x0 (minimized) even with stale GL viewport.
+            rGlfw.invoke(null); rGl.invoke(null);
+            cGlfw.getField("widths").set(null, new int[] { 1920, 0 });
+            cGlfw.getField("heights").set(null, new int[] { 1080, 0 });
+            cGl.getField("vpW").setInt(null, 1920);
+            cGl.getField("vpH").setInt(null, 1080);
+            Path out3 = tmp.resolve("vp-zero.json");
+            Path png3 = tmp.resolve("vp-zero.png");
+            System.setProperty("bench.probe.out", out3.toString());
+            System.setProperty("bench.probe.verifyPng", png3.toString());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(77L);
+            });
+            String j3 = Files.readString(out3, StandardCharsets.UTF_8);
+            check(j3.contains("\"gl_width\":null") && j3.contains("\"gl_height\":null"), "0x0 final GLFW query yields null: " + j3);
+            check(!Files.exists(png3) && cGl.getField("readCalls").getInt(null) == 0, "0x0 final GLFW query skips glReadPixels");
+            check(BenchProbeAgent.Hook.state == -1, "0x0 final GLFW query sets state=-1");
+
+            // 4. GLFW succeeds initially (1920x1080) and updates to 1280x720 on final query.
+            rGlfw.invoke(null); rGl.invoke(null);
+            cGlfw.getField("widths").set(null, new int[] { 1920, 1280 });
+            cGlfw.getField("heights").set(null, new int[] { 1080, 720 });
+            Path out4 = tmp.resolve("vp-resized.json");
+            System.setProperty("bench.probe.out", out4.toString());
+            System.clearProperty("bench.probe.verifyPng");
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(77L);
+            String j4 = Files.readString(out4, StandardCharsets.UTF_8);
+            check(j4.contains("\"gl_width\":1280") && j4.contains("\"gl_height\":720"), "resized query reports 1280x720: " + j4);
+            check(BenchProbeAgent.Hook.state == 5, "verified resize sets state=5");
+
+            // 5. GLFW throws, GL11 returns actual 1280x720 instead of requested 1920x1080.
+            rGlfw.invoke(null); rGl.invoke(null);
+            cGlfw.getField("fail").set(null, new boolean[] { true, true });
+            cGl.getField("vpW").setInt(null, 1280);
+            cGl.getField("vpH").setInt(null, 720);
+            Path out5 = tmp.resolve("vp-gl-fallback.json");
+            System.setProperty("bench.probe.out", out5.toString());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(77L);
+            });
+            String j5 = Files.readString(out5, StandardCharsets.UTF_8);
+            check(j5.contains("\"gl_width\":1280") && j5.contains("\"gl_height\":720"), "GL viewport fallback reports 1280x720: " + j5);
+            check(BenchProbeAgent.Hook.state == 5, "GL viewport fallback sets state=5");
+
+            // 6. Display (LWJGL 2) fails on final query after succeeding initially: clears stale 800x600.
+            rDisp.invoke(null); rGl.invoke(null);
+            cDisp.getField("failSecond").setBoolean(null, true);
+            cGl.getField("failVp").setBoolean(null, true);
+            Path out6 = tmp.resolve("vp-disp-stale.json");
+            System.setProperty("bench.probe.out", out6.toString());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onDisplay();
+            });
+            String j6 = Files.readString(out6, StandardCharsets.UTF_8);
+            check(j6.contains("\"gl_width\":null") && j6.contains("\"gl_height\":null"), "Display failed final query clears stale size: " + j6);
+            check(BenchProbeAgent.Hook.state == -1, "Display failed final query sets state=-1");
+        } finally {
+            setSwapLoaderRaw(null);
+            BenchProbeAgent.Hook.setGlLoader(null);
+            clearProbeProps();
+        }
     }
 
     public static final class FakeOptions {
@@ -636,6 +911,204 @@ public final class BenchProbeSelfTest {
             FakeMcNoHandToggle.INST = null;
             clearProbeProps();
         }
+    }
+
+    private static void testHideHandEnforcement(Path tmp) throws Throwable {
+        clearProbeProps();
+        Path obf17Cls = compileSources(tmp.resolve("obf17-src"), tmp.resolve("obf17-cls"), Map.of(
+            "bbj.java", "public final class bbj { public boolean av; }",
+            "bao.java", """
+                public final class bao {
+                    public static bao INST;
+                    public Object f;
+                    public Object n;
+                    public bbj u = new bbj();
+                    public static bao B() { return INST; }
+                }
+                """
+        ));
+        try (var cl = new java.net.URLClassLoader(new java.net.URL[] { obf17Cls.toUri().toURL() }, null)) {
+            Class<?> cBao = cl.loadClass("bao");
+            Object bao = cBao.getDeclaredConstructor().newInstance();
+            cBao.getField("INST").set(null, bao);
+            cBao.getField("f").set(bao, new Object());
+            Object opts = cBao.getField("u").get(bao);
+
+            // 1. Obfuscated 1.7.10 (bao) with hideHand=true and hideHud=false must fail trial without writing trial.json.
+            Path outFail = tmp.resolve("bao-hand-only.json");
+            Path pngFail = tmp.resolve("bao-hand-only.png");
+            System.setProperty("bench.probe.world", "blood_bench");
+            System.setProperty("bench.probe.settle", "1");
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.hideHud", "false");
+            System.setProperty("bench.probe.hideHand", "true");
+            System.setProperty("bench.probe.out", outFail.toString());
+            System.setProperty("bench.probe.verifyPng", pngFail.toString());
+            System.setProperty("bench.probe.quit", "false");
+            String err = captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                BenchProbeAgent.Hook.setMc("bao", cl);
+                for (int i = 0; i < 5; i++) BenchProbeAgent.Hook.onDisplay();
+            });
+            check(BenchProbeAgent.Hook.state == -1, "bao hand-only sets state=-1");
+            check(BenchProbeAgent.Hook.count == 0, "bao hand-only records 0 frames");
+            check(!Files.exists(outFail) && !Files.exists(pngFail), "bao hand-only writes neither trial.json nor verify.png");
+            check(!opts.getClass().getField("av").getBoolean(opts), "bao hand-only leaves hideGUI false");
+            check(err.contains("bao") && err.contains("hideHand"), "bao hand-only warns clearly: " + err);
+
+            // 2. Obfuscated 1.7.10 (bao) with hideHud=true and hideHand=true succeeds (hideGUI hides both).
+            Path outOk = tmp.resolve("bao-both.json");
+            System.setProperty("bench.probe.hideHud", "true");
+            System.setProperty("bench.probe.hideHand", "true");
+            System.setProperty("bench.probe.out", outOk.toString());
+            System.clearProperty("bench.probe.verifyPng");
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setMc("bao", cl);
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onDisplay();
+            check(opts.getClass().getField("av").getBoolean(opts), "bao hideHud+hideHand sets av=true");
+            check(Files.isRegularFile(outOk), "bao hideHud+hideHand writes trial.json");
+            String jOk = Files.readString(outOk, StandardCharsets.UTF_8);
+            check(jOk.contains("\"hud_hidden\":true") && jOk.contains("\"hand_hidden\":true"), "bao hideHud+hideHand records true/true: " + jOk);
+
+            // 3. Client lacking separate hand toggle with hideHud=false and hideHand=true also fails.
+            FakeMcNoHandToggle mc = new FakeMcNoHandToggle();
+            mc.level = new Object();
+            FakeMcNoHandToggle.INST = mc;
+            Path outNoToggle = tmp.resolve("notoggle-hand-only.json");
+            System.setProperty("bench.probe.hideHud", "false");
+            System.setProperty("bench.probe.hideHand", "true");
+            System.setProperty("bench.probe.out", outNoToggle.toString());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                BenchProbeAgent.Hook.setMc(FakeMcNoHandToggle.class.getName(), FakeMcNoHandToggle.class.getClassLoader());
+                for (int i = 0; i < 5; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            });
+            check(BenchProbeAgent.Hook.state == -1 && !Files.exists(outNoToggle), "no-toggle hand-only fails without trial.json");
+
+            // 4. hideHand=true with no MC class loaded (waitWorld=false) fails instead of reporting hand_hidden=false.
+            Path outNoMc = tmp.resolve("nomc-hand-only.json");
+            System.setProperty("bench.probe.waitWorld", "false");
+            System.setProperty("bench.probe.out", outNoMc.toString());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.setMc(null, null);
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 5; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            });
+            check(BenchProbeAgent.Hook.state == -1 && !Files.exists(outNoMc), "no-MC hand-only fails without trial.json");
+        } finally {
+            BenchProbeAgent.Hook.setMc(null, null);
+            FakeMcNoHandToggle.INST = null;
+            clearProbeProps();
+        }
+    }
+
+    private static void testQuitExitCodeOnRejection(Path jarPath, Path tmp) throws Exception {
+        String javaBin = Paths.get(System.getProperty("java.home"), "bin",
+            System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win") ? "java.exe" : "java").toString();
+
+        // A. Missing viewport size -> exit 1, trial.json has null gl_width/gl_height, no verify.png.
+        Path vpCls = compileSources(tmp.resolve("sub-vp-src"), tmp.resolve("sub-vp-cls"), Map.of(
+            "org/lwjgl/glfw/GLFW.java", "package org.lwjgl.glfw; public final class GLFW { public static void glfwSwapBuffers(long w) {} }",
+            "SubVp.java", """
+                public final class SubVp {
+                    public static void main(String[] args) {
+                        for (int i = 0; i < 20; i++) org.lwjgl.glfw.GLFW.glfwSwapBuffers(1L);
+                        System.exit(99);
+                    }
+                }
+                """
+        ));
+        Path vpOut = tmp.resolve("sub-vp.json");
+        Path vpPng = tmp.resolve("sub-vp.png");
+        Process pVp = new ProcessBuilder(javaBin, "-javaagent:" + jarPath,
+            "-Dbench.probe.warmup=0", "-Dbench.probe.frames=2",
+            "-Dbench.probe.width=1920", "-Dbench.probe.height=1080",
+            "-Dbench.probe.out=" + vpOut, "-Dbench.probe.verifyPng=" + vpPng,
+            "-Dbench.probe.quit=true", "-cp", vpCls.toString(), "SubVp")
+            .redirectErrorStream(true).start();
+        String vpLog = new String(pVp.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        int rcVp = pVp.waitFor();
+        check(rcVp == 1, "unverified viewport subprocess exits 1, got " + rcVp + " log=" + vpLog);
+        check(Files.isRegularFile(vpOut), "unverified viewport subprocess writes diagnostic trial.json");
+        String vpJson = Files.readString(vpOut, StandardCharsets.UTF_8);
+        check(vpJson.contains("\"gl_width\":null") && vpJson.contains("\"gl_height\":null"), "subprocess emits null dims: " + vpJson);
+        check(!Files.exists(vpPng), "subprocess skips verify.png without verified size");
+
+        // B. waitWorld=true with broken bao (no level field) -> exit 1, no trial.json.
+        Path brokenCls = compileSources(tmp.resolve("sub-brk-src"), tmp.resolve("sub-brk-cls"), Map.of(
+            "org/lwjgl/opengl/Display.java", """
+                package org.lwjgl.opengl;
+                public final class Display {
+                    public static void swapBuffers() {}
+                    public static int getWidth() { return 1280; }
+                    public static int getHeight() { return 720; }
+                }
+                """,
+            "bao.java", "public final class bao { public static bao B() { return new bao(); } }",
+            "SubBrk.java", """
+                public final class SubBrk {
+                    public static void main(String[] args) {
+                        bao.B();
+                        for (int i = 0; i < 80; i++) org.lwjgl.opengl.Display.swapBuffers();
+                        System.exit(99);
+                    }
+                }
+                """
+        ));
+        Path brkOut = tmp.resolve("sub-brk.json");
+        Process pBrk = new ProcessBuilder(javaBin, "-javaagent:" + jarPath,
+            "-Dbench.probe.world=blood_bench", "-Dbench.probe.warmup=0", "-Dbench.probe.frames=2",
+            "-Dbench.probe.out=" + brkOut, "-Dbench.probe.quit=true",
+            "-cp", brokenCls.toString(), "SubBrk")
+            .redirectErrorStream(true).start();
+        String brkLog = new String(pBrk.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        int rcBrk = pBrk.waitFor();
+        check(rcBrk == 1, "broken bao waitWorld subprocess exits 1, got " + rcBrk + " log=" + brkLog);
+        check(!Files.exists(brkOut), "broken bao waitWorld subprocess writes no trial.json");
+
+        // C. bao with hideHand=true and hideHud=false -> exit 1, no trial.json.
+        Path handCls = compileSources(tmp.resolve("sub-hand-src"), tmp.resolve("sub-hand-cls"), Map.of(
+            "org/lwjgl/opengl/Display.java", """
+                package org.lwjgl.opengl;
+                public final class Display {
+                    public static void swapBuffers() {}
+                    public static int getWidth() { return 1280; }
+                    public static int getHeight() { return 720; }
+                }
+                """,
+            "bbj.java", "public final class bbj { public boolean av; }",
+            "bao.java", """
+                public final class bao {
+                    public static final bao INST = new bao();
+                    public Object f = new Object();
+                    public Object n;
+                    public bbj u = new bbj();
+                    public static bao B() { return INST; }
+                }
+                """,
+            "SubHand.java", """
+                public final class SubHand {
+                    public static void main(String[] args) {
+                        bao.B();
+                        for (int i = 0; i < 20; i++) org.lwjgl.opengl.Display.swapBuffers();
+                        System.exit(99);
+                    }
+                }
+                """
+        ));
+        Path handOut = tmp.resolve("sub-hand.json");
+        Process pHand = new ProcessBuilder(javaBin, "-javaagent:" + jarPath,
+            "-Dbench.probe.world=blood_bench", "-Dbench.probe.settle=1",
+            "-Dbench.probe.warmup=0", "-Dbench.probe.frames=2",
+            "-Dbench.probe.hideHand=true",
+            "-Dbench.probe.out=" + handOut, "-Dbench.probe.quit=true",
+            "-cp", handCls.toString(), "SubHand")
+            .redirectErrorStream(true).start();
+        String handLog = new String(pHand.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        int rcHand = pHand.waitFor();
+        check(rcHand == 1, "bao hand-only subprocess exits 1, got " + rcHand + " log=" + handLog);
+        check(!Files.exists(handOut), "bao hand-only subprocess writes no trial.json");
     }
 
     public static final class FakeOption<T> {
@@ -1465,6 +1938,9 @@ public final class BenchProbeSelfTest {
                 public static int errorAfterRead;
                 public static int currentError;
                 public static byte[] pixels = new byte[0];
+                public static int viewportW = 0;
+                public static int viewportH = 0;
+                public static boolean throwOnViewport = false;
                 public static void reset() {
                     getStringCalls = 0; failGetStringOnce = false;
                     packAlign = 8; packRowLen = 13; packSkipRows = 2; packSkipPix = 3;
@@ -1473,6 +1949,15 @@ public final class BenchProbeSelfTest {
                     readBufQueriedOnFbo = 0; readBufChangedOnFbo = 0; bindFboCalls = 0; bindPboCalls = 0;
                     throwOnUnbindFbo = false; throwOnUnbindPbo = false; throwOnRestorePbo = false;
                     directAtRead = false; readCalls = 0; throwOnRead = false; errorAfterRead = 0; currentError = 0;
+                    throwOnViewport = false;
+                }
+                public static void glGetIntegerv(int pname, int[] out) {
+                    if (pname == 0x0BA2) {
+                        if (throwOnViewport) throw new RuntimeException("simulated viewport failure");
+                        if (out != null && out.length >= 4) {
+                            out[0] = 0; out[1] = 0; out[2] = viewportW; out[3] = viewportH;
+                        }
+                    }
                 }
                 public static String glGetString(int name) {
                     getStringCalls++;
@@ -1571,6 +2056,8 @@ public final class BenchProbeSelfTest {
             Class<?> gl = mockCl.loadClass("org.lwjgl.opengl.GL11");
             Method reset = gl.getMethod("reset");
             gl.getField("pixels").set(null, pattern);
+            gl.getField("viewportW").setInt(null, w);
+            gl.getField("viewportH").setInt(null, h);
             BenchProbeAgent.Hook.setGlLoader(mockCl);
 
             // 1. Happy path: first-frame GL info + final-frame verify.png + state restore
@@ -1770,6 +2257,8 @@ public final class BenchProbeSelfTest {
                 Class<?> glOnly = gl11OnlyCl.loadClass("org.lwjgl.opengl.GL11");
                 Method resetOnly = glOnly.getMethod("reset");
                 glOnly.getField("pixels").set(null, pattern);
+                glOnly.getField("viewportW").setInt(null, w);
+                glOnly.getField("viewportH").setInt(null, h);
                 BenchProbeAgent.Hook.setGlLoader(gl11OnlyCl);
 
                 resetOnly.invoke(null);
@@ -1793,6 +2282,22 @@ public final class BenchProbeSelfTest {
                 check(glOnly.getField("readCalls").getInt(null) == 0 && !Files.exists(bad11Png),
                     "GL11-only capture aborts safely when non-zero FBO is bound");
             }
+            // 11. Viewport query failure skips glReadPixels and emits null dimensions even with width/height set
+            BenchProbeAgent.Hook.setGlLoader(mockCl);
+            reset.invoke(null);
+            gl.getField("throwOnViewport").setBoolean(null, true);
+            Path noVpPng = runDir.resolve("should-not-exist-novp.png");
+            Path noVpOut = runDir.resolve("trial-novp.json");
+            System.setProperty("bench.probe.out", noVpOut.toString());
+            System.setProperty("bench.probe.verifyPng", noVpPng.toString());
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            check(gl.getField("readCalls").getInt(null) == 0 && !Files.exists(noVpPng),
+                "viewport query failure skips glReadPixels and verifyPng");
+            String nvj = Files.readString(noVpOut, StandardCharsets.UTF_8);
+            check(nvj.contains("\"gl_width\":null") && nvj.contains("\"gl_height\":null")
+                && nvj.contains("\"verify_png_written\":false"),
+                "viewport query failure emits null dims: " + nvj);
         } finally {
             BenchProbeAgent.Hook.setGlLoader(null);
             clearProbeProps();

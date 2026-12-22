@@ -338,7 +338,7 @@ public final class BenchProbeAgent {
             if (i < buf.length) { buf[i++] = d > 0L ? d : 1L; count = i; if (i == buf.length) finish(); }
         }
         private static synchronized void slow(int k, long win) {
-            if (finished || state >= 2) return;
+            if (finished || state < 0 || state >= 2) return;
             Thread cur = Thread.currentThread();
             if (isIgnoredThread(cur)) return;
             if (renderThread != null && cur != renderThread) return;
@@ -353,6 +353,10 @@ public final class BenchProbeAgent {
                 long now = System.nanoTime(); if (!splashDone) emitSplash(now);
                 joinMs = (now - splashNs) * 1e-6;
                 applyHideHudAndHand();
+                if (hideHand && !handHidden) {
+                    failTrial("hideHand requested but hand could not be hidden on " + (mcName != null ? mcName : "unknown client"));
+                    return;
+                }
                 applyTrialOverrides();
                 queryViewport(); warmLeft = warmCfg; state = 1;
                 if (warmLeft == 0) { sampleMem(); prevNs = System.nanoTime(); state = 1 + kind; }
@@ -399,7 +403,14 @@ public final class BenchProbeAgent {
                 if (fGameThread != null) {
                     try { fGameThread.setAccessible(true); } catch (Throwable e) { fGameThread = null; warnOnce(8192, "gameThread field inaccessible", e); }
                 }
-                mcState = (mInst != null && fLvl != null) ? 1 : -1;
+                if (mInst != null && fLvl != null) {
+                    mcState = 1;
+                } else {
+                    mcState = -1;
+                    String missing = (mInst == null && fLvl == null) ? "instance getter and level field"
+                        : (mInst == null ? "instance getter" : "level field");
+                    warnOnce(2, "Minecraft class inspection missing " + missing + " on " + name, null);
+                }
             } catch (ClassNotFoundException e) {
                 if (++mcInspectRetries >= 60) {
                     mcState = -1;
@@ -415,7 +426,10 @@ public final class BenchProbeAgent {
             if (mcName == null) return false;
             if (mcState == 0) inspectMcClass();
             if (mcState == 0) return false;
-            if (mcState < 0) return ++boot > Math.max(delay, 60);
+            if (mcState < 0) {
+                failTrial("Minecraft class inspection failed for " + mcName + " with waitWorld=true");
+                return false;
+            }
             try {
                 Object mc = mInst.invoke(null); if (mc == null) return false;
                 if (fGameThread != null && fGameThread.get(mc) != cur) return false;
@@ -515,6 +529,8 @@ public final class BenchProbeAgent {
                         }
                     } else if (hudHidden) {
                         handHidden = true;
+                    } else if (obf17) {
+                        warnOnce(2048, "hideHand without hideHud is unsupported on obfuscated 1.7.10 (bao)", null);
                     } else {
                         warnOnce(2048, "hideHand requested but gameRenderer unavailable on " + name, null);
                     }
@@ -731,16 +747,31 @@ public final class BenchProbeAgent {
             }
         }
         private static void queryViewport() {
+            glW = 0;
+            glH = 0;
             ClassLoader cl = swapCl != null ? swapCl : Thread.currentThread().getContextClassLoader();
             try {
-                if (kind == 1 && lastWin != 0L) { int[] w = new int[1], h = new int[1]; Class.forName("org.lwjgl.glfw.GLFW", false, cl).getMethod("glfwGetFramebufferSize", long.class, int[].class, int[].class).invoke(null, Long.valueOf(lastWin), w, h); glW = w[0]; glH = h[0]; return; }
-                if (kind == 2 && lastWin != 0L) { IntBuffer w = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).asIntBuffer(), h = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).asIntBuffer(); Class.forName("org.lwjgl.sdl.SDLVideo", false, cl).getMethod("SDL_GetWindowSizeInPixels", long.class, IntBuffer.class, IntBuffer.class).invoke(null, Long.valueOf(lastWin), w, h); glW = w.get(0); glH = h.get(0); return; }
+                if (kind == 1 && lastWin != 0L) {
+                    int[] w = new int[1], h = new int[1];
+                    Class.forName("org.lwjgl.glfw.GLFW", false, cl).getMethod("glfwGetFramebufferSize", long.class, int[].class, int[].class).invoke(null, Long.valueOf(lastWin), w, h);
+                    if (w[0] > 0 && h[0] > 0) { glW = w[0]; glH = h[0]; }
+                    return;
+                }
+                if (kind == 2 && lastWin != 0L) {
+                    IntBuffer w = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).asIntBuffer(), h = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()).asIntBuffer();
+                    Class.forName("org.lwjgl.sdl.SDLVideo", false, cl).getMethod("SDL_GetWindowSizeInPixels", long.class, IntBuffer.class, IntBuffer.class).invoke(null, Long.valueOf(lastWin), w, h);
+                    int sw = w.get(0), sh = h.get(0);
+                    if (sw > 0 && sh > 0) { glW = sw; glH = sh; }
+                    return;
+                }
                 if (kind == 3) {
                     Class<?> c = Class.forName("org.lwjgl.opengl.Display", false, cl);
                     Method mScale = optMethod(c, "getPixelScaleFactor");
-                    float s = mScale != null ? ((Number) mScale.invoke(null)).floatValue() : 1f;
-                    glW = Math.round(((Number) c.getMethod("getWidth").invoke(null)).intValue() * (s > 0f ? s : 1f));
-                    glH = Math.round(((Number) c.getMethod("getHeight").invoke(null)).intValue() * (s > 0f ? s : 1f));
+                    float rawScale = mScale != null ? ((Number) mScale.invoke(null)).floatValue() : 1f;
+                    float s = (rawScale > 0f && Float.isFinite(rawScale)) ? rawScale : 1f;
+                    int dw = Math.round(((Number) c.getMethod("getWidth").invoke(null)).intValue() * s);
+                    int dh = Math.round(((Number) c.getMethod("getHeight").invoke(null)).intValue() * s);
+                    if (dw > 0 && dh > 0) { glW = dw; glH = dh; }
                     return;
                 }
             } catch (Throwable t) { warnOnce(8, "window viewport query failed", t); }
@@ -755,7 +786,6 @@ public final class BenchProbeAgent {
                     } catch (Throwable t) { warnOnce(16, "GL viewport query failed", t); }
                 }
             }
-            if (glW <= 0 || glH <= 0) { glW = reqW; glH = reqH; }
         }
         private static void sampleMem() {
             Runtime rt = Runtime.getRuntime(); heapTotal = rt.totalMemory(); heapUsed = heapTotal - rt.freeMemory();
@@ -1024,20 +1054,49 @@ public final class BenchProbeAgent {
             }
             return sb.append('"').toString();
         }
+        private static void failTrial(String reason) {
+            if (finished) return;
+            finished = true;
+            state = -1;
+            warn("trial failed: " + reason, null);
+            System.out.flush();
+            System.err.flush();
+            if (quit) exitProcess(1);
+        }
+        private static void exitProcess(int code) {
+            Thread wd = new Thread(() -> {
+                try { Thread.sleep(5000L); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                Runtime.getRuntime().halt(code);
+            }, "bench-probe-exit");
+            wd.setDaemon(true);
+            wd.start();
+            System.exit(code);
+        }
         private static synchronized void finish() {
             if (finished) return;
-            finished = true; state = 5; queryViewport();
+            finished = true;
+            queryViewport();
+            boolean sizeOk = glW > 0 && glH > 0;
+            state = sizeOk ? 5 : -1;
             if (glInfoState != 2) captureGlInfo(true);
             sampleMem();
-            if (verifyPngPath != null && !verifyPngPath.isEmpty()) captureVerifyPng();
-            int ec = 0;
+            if (verifyPngPath != null && !verifyPngPath.isEmpty()) {
+                if (sizeOk) captureVerifyPng();
+                else warn("verifyPng skipped: framebuffer size unknown", null);
+            }
+            int ec = sizeOk ? 0 : 1;
+            if (!sizeOk) {
+                warn("trial rejected: framebuffer size unknown" + (reqW > 0 && reqH > 0 ? " (requested " + reqW + "x" + reqH + ")" : ""), null);
+            }
             if (outPath != null && !outPath.isEmpty()) try {
                 long minNs = Long.MAX_VALUE;
                 for (int i = 0; i < count; i++) {
                     if (samples[i] < minNs) minNs = samples[i];
                 }
                 String minMsJson = count > 0 ? fmt(minNs * 1e-6, 4) : "null";
-                StringBuilder sb = new StringBuilder(count * 10 + 544).append("{\"gl_width\":").append(glW).append(",\"gl_height\":").append(glH)
+                StringBuilder sb = new StringBuilder(count * 10 + 544)
+                    .append("{\"gl_width\":").append(sizeOk ? Integer.toString(glW) : "null")
+                    .append(",\"gl_height\":").append(sizeOk ? Integer.toString(glH) : "null")
                     .append(",\"gl_vendor\":").append(jsonEscape(glVendor)).append(",\"gl_renderer\":").append(jsonEscape(glRenderer))
                     .append(",\"gl_version\":").append(jsonEscape(glVersion))
                     .append(",\"cold_startup_ms\":").append(fmt(coldMs, 2)).append(",\"world_join_ms\":").append(fmt(joinMs, 2))
@@ -1061,8 +1120,8 @@ public final class BenchProbeAgent {
                 Files.write(tmp, sb.append("]}\n").toString().getBytes(StandardCharsets.UTF_8));
                 moveReplace(tmp, out);
             } catch (Throwable t) { warn("write failed", t); ec = 1; }
-            System.out.println("[BenchProbe] done frames=" + count + " res=" + glW + "x" + glH); System.out.flush(); System.err.flush();
-            if (quit) { final int code = ec; Thread wd = new Thread(() -> { try { Thread.sleep(5000L); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } Runtime.getRuntime().halt(code); }, "bench-probe-exit"); wd.setDaemon(true); wd.start(); System.exit(code); }
+            System.out.println("[BenchProbe] done frames=" + count + " res=" + (sizeOk ? (glW + "x" + glH) : "unknown")); System.out.flush(); System.err.flush();
+            if (quit) exitProcess(ec);
         }
         private static void moveReplace(Path src, Path dst) throws IOException {
             try { Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }

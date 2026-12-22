@@ -10,7 +10,7 @@ cd "$REPO_ROOT"
 is_jdk25_bin() {
     local bin="$1"
     [ -n "$bin" ] && [ -x "$bin/javac" ] && [ -x "$bin/jar" ] && [ -x "$bin/java" ] || return 1
-    "$bin/javac" -version 2>&1 | grep -Eq 'javac[[:space:]]+2[5-9]\.'
+    "$bin/javac" -version 2>&1 | grep -Eq 'javac[[:space:]]+2[5-9]([[:space:].+-]|$)'
 }
 
 find_jdk25_bin() {

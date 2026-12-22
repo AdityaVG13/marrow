@@ -12,7 +12,7 @@ function Test-Jdk25Bin([string]$BinDir) {
     $java = Join-Path $BinDir "java.exe"
     if (-not ((Test-Path $javac) -and (Test-Path $jar) -and (Test-Path $java))) { return $false }
     $ver = (& $javac -version 2>&1 | Out-String)
-    return ($ver -match 'javac\s+2[5-9]\.')
+    return ($ver -match 'javac\s+2[5-9]([.+\s-]|$)')
 }
 
 function Find-Jdk25Bin {
