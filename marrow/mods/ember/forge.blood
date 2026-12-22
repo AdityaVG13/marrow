@@ -1,0 +1,381 @@
+namespace ember
+
+// Ember Forge: domain-neutral, data-driven smelting machine backed by `resource.Inventory`,
+// `craft.RecipeIndex`, and authenticated `save.encode_blob` persistence.
+
+/// Nominal energy draw rate of the Ember Forge (`20 E/t`).
+pub const FORGE_ENERGY_PER_TICK: i64 = 20i64
+
+/// Duration of the default `ember:emberite_ore -> ember:ingot` smelt recipe (ticks).
+pub const FORGE_SMELT_TICKS: u32 = 80u32
+
+/// Total energy cost of the default `ember:emberite_ore -> ember:ingot` smelt recipe (`20 * 80 = 1600 E`).
+pub const FORGE_SMELT_ENERGY: i64 = 1600i64
+
+/// Default internal energy buffer capacity of an Ember Forge (`16,000 E`).
+pub const FORGE_ENERGY_CAP: i64 = 16000i64
+
+/// Maximum item stack size stored in the forge input and output slots.
+pub const FORGE_ITEM_LIMIT: i64 = 64i64
+
+/// Inventory slot index holding the raw input item stack.
+pub const SLOT_INPUT: u64 = 0u64
+
+/// Inventory slot index holding the smelted output item stack.
+pub const SLOT_OUTPUT: u64 = 1u64
+
+/// Inventory slot index holding stored `1 E` energy units.
+pub const SLOT_ENERGY: u64 = 2u64
+
+/// Total number of slots in an Ember Forge inventory.
+pub const FORGE_SLOT_COUNT: u64 = 3u64
+
+/// Recipe identifier for smelting `ember:emberite_ore` into `ember:ingot`.
+pub const RECIPE_SMELT_EMBERITE: u32 = 1u32
+
+/// Canonical `1 E` energy registry ID inside `resource.ResourceKind.Energy`.
+pub const RES_ID_ENERGY: u32 = 1u32
+
+/// Canonical item registry ID for `ember:emberite_ore` inside `resource.ResourceKind.Item`.
+pub const RES_ID_EMBERITE_ORE: u32 = 1u32
+
+/// Canonical item registry ID for `ember:ingot` inside `resource.ResourceKind.Item`.
+pub const RES_ID_INGOT: u32 = 2u32
+
+/// Outer `save.encode_blob` schema hash for persisted Ember Forge frames (`"EMBFRG01"`).
+pub const FORGE_SCHEMA_HASH: u64 = 0x454D_4246_5247_3031u64
+
+/// Outer `save.encode_blob` schema version for persisted Ember Forge frames.
+pub const FORGE_SCHEMA_VERSION: u32 = 1u32
+
+/// Little-endian payload magic prefix inside an encoded Ember Forge blob (`"EFRG"`).
+pub const FORGE_PAYLOAD_MAGIC: u32 = 0x4752_4645u32
+
+/// Maximum accepted uncompressed Ember Forge payload size in bytes.
+pub const MAX_FORGE_BLOB_BYTES: u32 = 65536u32
+
+priv const FORGE_HEADER_BYTES: u64 = 32u64
+priv const NO_RECIPE: i32 = -1i32
+
+/// Returns the data-driven 32-bit machine type identifier derived from `ember:forge`.
+pub fn forge_machine_type() -> u32 {
+    let h: u32 = (forge_id() & 0xFFFF_FFFFu64).to_u32()
+    if h == 0u32 { 1u32 } else { h }
+}
+
+/// Returns the canonical `1 E` `resource.ResourceKey`.
+pub fn energy_key() -> resource.ResourceKey {
+    resource.key_new(resource.ResourceKind.Energy, RES_ID_ENERGY, 0u32)
+}
+
+/// Returns the canonical `resource.ResourceKey` for `ember:emberite_ore`.
+pub fn emberite_ore_key() -> resource.ResourceKey {
+    resource.key_new(resource.ResourceKind.Item, RES_ID_EMBERITE_ORE, 0u32)
+}
+
+/// Returns the canonical `resource.ResourceKey` for `ember:ingot`.
+pub fn ingot_key() -> resource.ResourceKey {
+    resource.key_new(resource.ResourceKind.Item, RES_ID_INGOT, 0u32)
+}
+
+/// Registers the Ember Forge's smelting recipes into `recipes`.
+pub fn register_forge_recipes(mut recipes: craft.RecipeIndex) {
+    let ins: [craft.Ingredient; 1] = [craft.Ingredient.item(emberite_ore_key().bits, 1i64)]
+    let outs: [craft.Output; 1] = [craft.Output.guaranteed(ingot_key().bits, 1i64)]
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes,
+        RECIPE_SMELT_EMBERITE,
+        craft.RecipeKind.Smelting,
+        forge_machine_type(),
+        FORGE_SMELT_TICKS,
+        FORGE_SMELT_ENERGY,
+        0i16,
+        ins,
+        outs,
+        "Emberite Ingot",
+    )
+}
+
+/// Builds and indexes a standalone `craft.RecipeIndex` containing Ember's forge recipes.
+pub fn build_recipe_index() -> craft.RecipeIndex {
+    let recipes: craft.RecipeIndex = craft.RecipeIndex.new()
+    register_forge_recipes(mut recipes)
+    craft.RecipeIndex.build(mut recipes)
+    recipes
+}
+
+/// Outcome of a single `EmberForge.tick` call.
+@derive(Copy, Eq)
+pub enum ForgeTick {
+    /// No matching recipe could start or continue because inputs are absent.
+    Idle
+    /// The active recipe lacked sufficient energy for this tick; state is preserved.
+    NoEnergy
+    /// The active recipe consumed its per-tick energy and advanced by one tick.
+    Working
+    /// The active recipe finished, consumed its input, and placed its output.
+    Completed
+    /// The active recipe is ready to finish, but the output slot cannot hold the result.
+    OutputFull
+}
+
+/// Runtime state of a single data-driven Ember Forge machine.
+pub struct EmberForge {
+    /// Data-driven machine type key matched against `craft.RecipeDef.machine_type`.
+    pub machine_type: u32
+    /// Nominal energy draw rate in `E/t`.
+    pub energy_rate: i64
+    /// Index of the currently active recipe inside `craft.RecipeIndex.recipes`, or `-1` if idle.
+    pub active_recipe: i32
+    /// Completed processing ticks on `active_recipe`.
+    pub progress: u32
+    /// Total ticks required to finish `active_recipe` (`0` when idle).
+    pub total_ticks: u32
+    /// Three-slot resource inventory (`SLOT_INPUT`, `SLOT_OUTPUT`, `SLOT_ENERGY`).
+    pub inv: resource.Inventory
+}
+
+/// Creates a new empty `EmberForge` configured for `forge_machine_type()` at `20 E/t`.
+pub fn EmberForge.new() -> EmberForge {
+    let inv: resource.Inventory = resource.Inventory.new(FORGE_SLOT_COUNT, FORGE_ITEM_LIMIT)
+    resource.Inventory.set_slot_limit(mut inv, SLOT_ENERGY, FORGE_ENERGY_CAP)
+    EmberForge {
+        machine_type: forge_machine_type()
+        energy_rate: FORGE_ENERGY_PER_TICK
+        active_recipe: NO_RECIPE
+        progress: 0u32
+        total_ticks: 0u32
+        inv: move inv
+    }
+}
+
+/// Inserts up to `amount` of `key` into `SLOT_INPUT` and returns the accepted quantity.
+pub fn EmberForge.insert_input(mut forge: EmberForge, key: resource.ResourceKey, amount: i64) -> i64 {
+    resource.Inventory.insert_at(mut forge.inv, SLOT_INPUT, key, amount, false)
+}
+
+/// Extracts up to `amount` from `SLOT_OUTPUT` and returns the extracted stack.
+pub fn EmberForge.extract_output(mut forge: EmberForge, amount: i64) -> resource.ResourceStack {
+    resource.Inventory.extract_at(mut forge.inv, SLOT_OUTPUT, amount, false)
+}
+
+/// Inserts up to `amount` units of `1 E` energy into `SLOT_ENERGY` and returns the accepted quantity.
+pub fn EmberForge.insert_energy(mut forge: EmberForge, amount: i64) -> i64 {
+    resource.Inventory.insert_at(mut forge.inv, SLOT_ENERGY, energy_key(), amount, false)
+}
+
+/// Returns the current stack stored in `SLOT_INPUT`.
+pub fn EmberForge.input_stack(forge: EmberForge) -> resource.ResourceStack {
+    resource.Inventory.get(forge.inv, SLOT_INPUT)
+}
+
+/// Returns the current stack stored in `SLOT_OUTPUT`.
+pub fn EmberForge.output_stack(forge: EmberForge) -> resource.ResourceStack {
+    resource.Inventory.get(forge.inv, SLOT_OUTPUT)
+}
+
+/// Returns the amount of stored energy (`E`) currently held in `SLOT_ENERGY`.
+pub fn EmberForge.energy_stored(forge: EmberForge) -> i64 {
+    resource.Inventory.get(forge.inv, SLOT_ENERGY).amount
+}
+
+/// Returns `true` while the forge is actively processing a recipe (lit state).
+pub fn EmberForge.is_lit(forge: EmberForge) -> bool {
+    forge.active_recipe >= 0i32
+}
+
+priv fn clear_active(mut forge: EmberForge) {
+    forge.active_recipe = NO_RECIPE
+    forge.progress = 0u32
+    forge.total_ticks = 0u32
+}
+
+priv fn can_consume_recipe(inv: resource.Inventory, recipes: craft.RecipeIndex, r: craft.RecipeDef) -> bool {
+    if r.in_len != 1u16 || r.in_off.to_u64() >= recipes.ingredients.len() {
+        return false
+    }
+    let ing: craft.Ingredient = recipes.ingredients[r.in_off.to_u64()]
+    if ing.is_tag || ing.count <= 0i64 {
+        return false
+    }
+    let stack: resource.ResourceStack = resource.Inventory.get(inv, SLOT_INPUT)
+    if stack.amount < ing.count {
+        return false
+    }
+    let target: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+    resource.key_matches(stack.key, target, ing.match_meta)
+}
+
+priv fn can_fit_recipe(mut inv: resource.Inventory, recipes: craft.RecipeIndex, r: craft.RecipeDef) -> bool {
+    if r.out_len != 1u16 || r.out_off.to_u64() >= recipes.outputs.len() {
+        return false
+    }
+    let out: craft.Output = recipes.outputs[r.out_off.to_u64()]
+    if out.count <= 0i64 || out.chance_bps != craft.CHANCE_FULL_BPS {
+        return false
+    }
+    let key: resource.ResourceKey = resource.key_from_bits(out.key)
+    resource.Inventory.insert_at(mut inv, SLOT_OUTPUT, key, out.count, true) == out.count
+}
+
+priv fn find_matching_recipe(mut forge: EmberForge, recipes: craft.RecipeIndex) -> Option<u32> {
+    let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(recipes, forge.machine_type)
+    let best: Option<u32> = .None
+    let best_prio: i16 = -32767i16 - 1i16
+    let i: u32 = lo
+    while i < hi {
+        let r_idx: u32 = recipes.machine_recipes[i.to_u64()]
+        let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
+        if can_consume_recipe(forge.inv, recipes, r) && can_fit_recipe(mut forge.inv, recipes, r) {
+            if best is .None || r.priority > best_prio {
+                best = .Some(r_idx)
+                best_prio = r.priority
+            }
+        }
+        i += 1u32
+    }
+    best
+}
+
+priv fn tick_energy_need(total_energy: i64, progress: u32, total_ticks: u32) -> i64 {
+    if total_energy <= 0i64 || total_ticks == 0u32 {
+        return 0i64
+    }
+    let d: i64 = total_ticks.to_i64()
+    let p0: i64 = progress.to_i64()
+    let p1: i64 = p0 + 1i64
+    let q: i64 = total_energy / d
+    let rem: i64 = total_energy % d
+    let spent0: i64 = q * p0 + (rem * p0) / d
+    let spent1: i64 = q * p1 + (rem * p1) / d
+    spent1 - spent0
+}
+
+priv fn complete_recipe(mut forge: EmberForge, recipes: craft.RecipeIndex, r: craft.RecipeDef) -> ForgeTick {
+    if !can_consume_recipe(forge.inv, recipes, r) {
+        clear_active(mut forge)
+        return ForgeTick.Idle
+    }
+    if !can_fit_recipe(mut forge.inv, recipes, r) {
+        return ForgeTick.OutputFull
+    }
+    let ing: craft.Ingredient = recipes.ingredients[r.in_off.to_u64()]
+    if !ing.reusable {
+        let _: resource.ResourceStack = resource.Inventory.extract_at(mut forge.inv, SLOT_INPUT, ing.count, false)
+    }
+    let out: craft.Output = recipes.outputs[r.out_off.to_u64()]
+    let _: i64 = resource.Inventory.insert_at(
+        mut forge.inv,
+        SLOT_OUTPUT,
+        resource.key_from_bits(out.key),
+        out.count,
+        false,
+    )
+    clear_active(mut forge)
+    ForgeTick.Completed
+}
+
+/// Advances `forge` by one simulation tick using `recipes` with exact mass and energy conservation.
+pub fn EmberForge.tick(mut forge: EmberForge, recipes: craft.RecipeIndex) -> ForgeTick {
+    if forge.active_recipe < 0i32 || forge.active_recipe.to_u64() >= recipes.recipes.len() {
+        clear_active(mut forge)
+        match find_matching_recipe(mut forge, recipes) {
+            .Some(r_idx) => {
+                let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
+                forge.active_recipe = r_idx.to_i32()
+                forge.progress = 0u32
+                forge.total_ticks = if r.duration_ticks == 0u32 { 1u32 } else { r.duration_ticks }
+            }
+            .None => return ForgeTick.Idle
+        }
+    }
+
+    let r: craft.RecipeDef = recipes.recipes[forge.active_recipe.to_u64()]
+    if !can_consume_recipe(forge.inv, recipes, r) {
+        clear_active(mut forge)
+        return ForgeTick.Idle
+    }
+    if forge.progress >= forge.total_ticks {
+        return complete_recipe(mut forge, recipes, r)
+    }
+
+    let need: i64 = tick_energy_need(r.energy_cost, forge.progress, forge.total_ticks)
+    if EmberForge.energy_stored(forge) < need {
+        return ForgeTick.NoEnergy
+    }
+    if need > 0i64 {
+        let _: resource.ResourceStack = resource.Inventory.extract_at(mut forge.inv, SLOT_ENERGY, need, false)
+    }
+    forge.progress += 1u32
+    if forge.progress >= forge.total_ticks {
+        return complete_recipe(mut forge, recipes, r)
+    }
+    ForgeTick.Working
+}
+
+/// Encodes `forge` into an authenticated `save` `MSAV1` blob (CRC-32 + BLAKE3-256 + optional DEFLATE).
+pub fn EmberForge.encode(forge: EmberForge) -> Vec<u8> {
+    let inv_bytes: Vec<u8> = resource.Inventory.serialize_bin(forge.inv)
+    let inv_len: u64 = inv_bytes.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FORGE_HEADER_BYTES + inv_len)
+    buf.push_u32_le(FORGE_PAYLOAD_MAGIC)
+    buf.push_u32_le(forge.machine_type)
+    buf.push_u32_le(forge.active_recipe.to_u32())
+    buf.push_u32_le(forge.progress)
+    buf.push_u32_le(forge.total_ticks)
+    buf.push_u64_le(forge.energy_rate.to_u64())
+    buf.push_u32_le(inv_len.to_u32())
+    buf.push_bytes(inv_bytes.view_of())
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    save.encode_blob(FORGE_SCHEMA_HASH, FORGE_SCHEMA_VERSION, payload.view_of(), true)
+}
+
+/// Decodes and authenticates an `EmberForge` previously encoded with `EmberForge.encode`.
+pub fn EmberForge.decode(raw: [u8]) -> EmberForge fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, MAX_FORGE_BLOB_BYTES)?
+    if blob.schema_hash != FORGE_SCHEMA_HASH {
+        fail save.SaveError.BadHeader
+    }
+    if blob.schema_version != FORGE_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let data: [u8] = blob.payload.view_of()
+    if data.len() < FORGE_HEADER_BYTES {
+        fail save.SaveError.Truncated
+    }
+    if wire.get_u32_le(data, 0u64) != FORGE_PAYLOAD_MAGIC {
+        fail save.SaveError.BadMagic
+    }
+    let machine_type: u32 = wire.get_u32_le(data, 4u64)
+    let active_recipe: i32 = wire.get_i32_le(data, 8u64)
+    let progress: u32 = wire.get_u32_le(data, 12u64)
+    let total_ticks: u32 = wire.get_u32_le(data, 16u64)
+    let energy_rate: i64 = wire.get_i64_le(data, 20u64)
+    let inv_len: u64 = wire.get_u32_le(data, 28u64).to_u64()
+    if data.len() != FORGE_HEADER_BYTES + inv_len {
+        fail save.SaveError.BadHeader
+    }
+    if active_recipe < NO_RECIPE || progress > total_ticks || energy_rate < 0i64 {
+        fail save.SaveError.BadHeader
+    }
+    if active_recipe == NO_RECIPE && (progress != 0u32 || total_ticks != 0u32) {
+        fail save.SaveError.BadHeader
+    }
+    let inv_opt: Option<resource.Inventory> = resource.Inventory.deserialize_bin(
+        data[FORGE_HEADER_BYTES..FORGE_HEADER_BYTES + inv_len],
+    )
+    let .Some(inv) = inv_opt else {
+        fail save.SaveError.CorruptStream
+    }
+    if resource.Inventory.slot_count(inv) != FORGE_SLOT_COUNT {
+        fail save.SaveError.BadHeader
+    }
+    EmberForge {
+        machine_type: machine_type
+        energy_rate: energy_rate
+        active_recipe: active_recipe
+        progress: progress
+        total_ticks: total_ticks
+        inv: move inv
+    }
+}

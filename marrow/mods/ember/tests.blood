@@ -1,0 +1,515 @@
+namespace ember
+
+priv fn decode_forge_err(raw: [u8]) -> Option<save.SaveError> {
+    let res: Result<EmberForge, save.SaveError> = try EmberForge.decode(raw)
+    match res {
+        .Ok { .. } => .None
+        .Err { error } => .Some(error)
+    }
+}
+
+priv fn mat3x4_is_finite(m: anim.Mat3x4) -> bool {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if !std.f32.is_finite(m.r0[i]) || !std.f32.is_finite(m.r1[i]) || !std.f32.is_finite(m.r2[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_on_attack(
+    cfg: BladeConfig,
+    origin: marrow.Vec3d,
+    mut pool: particle.ParticlePool,
+    mut rng: u64,
+) -> AttackOutcome {
+    on_attack(cfg, 1.0f32, true, 12.0f32, 2.0f32, origin, 45.0f32, -10.0f32, mut pool, mut rng)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_wisp_palette(mut wisp: CinderWisp, mut out_mats: [anim.Mat3x4; 3]) -> u32 {
+    eval_wisp_palette(mut wisp, 1.25f32, 0.75f32, mut out_mats)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_step_wisp(mut wisp: CinderWisp, mut world: ai.EntityWorld, owner: marrow.Vec3d) -> bool {
+    step_wisp(mut wisp, mut world, owner, TICK_DT_S)
+}
+
+test "ember_blade_damage_and_24_additive_particles" {
+    let cfg: BladeConfig = BladeConfig.default()
+    assert cfg.slash_rgba == 0xDC1F3AFFu32
+    assert cfg.burn_ticks == 80u16
+    assert cfg.particle_count == 24u16
+    assert approx_f32(cfg.base_dmg, 8.5f32, 0.0001f32)
+
+    let origin: marrow.Vec3d = marrow.Vec3d { x: 10.0f64, y: 65.0f64, z: -4.0f64 }
+    let pool: particle.ParticlePool = particle.ParticlePool.new(64u32)
+    let rng: u64 = 42u64
+
+    // Full cooldown unarmored swing: 8.5 exact raw/final damage, 24 additive particles.
+    let out_full: AttackOutcome = on_attack(
+        cfg, 1.0f32, false, 0.0f32, 0.0f32, origin, 0.0f32, 0.0f32, mut pool, mut rng,
+    )
+    assert approx_f32(out_full.raw_dmg, 8.5f32, 0.0001f32)
+    assert approx_f32(out_full.final_dmg, 8.5f32, 0.0001f32)
+    assert out_full.armor_dmg == 0u32
+    assert out_full.burn_ticks == 80u16
+    assert !out_full.is_crit
+    assert out_full.particles_spawned == 24u16
+    assert pool.alive_count == 24u32
+
+    let min_x: f64 = pool.px[0u64]
+    let max_x: f64 = pool.px[0u64]
+    let i: u64 = 0u64
+    while i < 24u64 {
+        assert pool.blend[i] == particle.BLEND_ADDITIVE
+        assert pool.emissive[i] == 255u8
+        assert pool.col_start[i] == 0xDC1F3AFFu32
+        assert pool.col_end[i] == 0x00000000u32
+        assert pool.sprite_id[i] == SLASH_SPRITE_ID
+        assert std.f64.is_finite(pool.px[i]) && std.f64.is_finite(pool.py[i]) && std.f64.is_finite(pool.pz[i])
+        assert std.f32.is_finite(pool.vx[i]) && std.f32.is_finite(pool.vy[i]) && std.f32.is_finite(pool.vz[i])
+        assert pool.size_start[i] > 0.0f32
+        assert pool.max_age[i] > 0.0f32
+        if pool.px[i] < min_x { min_x = pool.px[i] }
+        if pool.px[i] > max_x { max_x = pool.px[i] }
+        i += 1u64
+    }
+    // Sweeping arc spans across the swing plane (not a single degenerate point).
+    assert (max_x - min_x) > 1.5f64
+
+    // Critical armored swing matches `combat.attack_damage` + `combat.mitigate_damage` bit-for-bit.
+    particle.ParticlePool.clear(mut pool)
+    let out_crit: AttackOutcome = on_attack(
+        cfg, 1.0f32, true, 15.0f32, 4.0f32, origin, 90.0f32, 15.0f32, mut pool, mut rng,
+    )
+    let exp_raw: f32 = combat.attack_damage(8.5f32, 1.0f32, true, 0.0f32, 0u32, 0u32, false)
+    let exp_mit: combat.MitigationResult = combat.mitigate_damage(
+        exp_raw, 15.0f32, 4.0f32, 0u32, 0u32, 0u64, 0u64, 0.0f32, false, false, false,
+    )
+    assert out_crit.raw_dmg.to_bits() == exp_raw.to_bits()
+    assert out_crit.final_dmg.to_bits() == exp_mit.final_hp_dmg.to_bits()
+    assert out_crit.armor_dmg == exp_mit.armor_dmg
+    assert out_crit.is_crit
+    assert approx_f32(out_crit.raw_dmg, 12.75f32, 0.0001f32)
+
+    // Half-charged swing suppresses crit (`0.5 <= 0.9`) and scales by `0.2 + 0.8 * 0.25 = 0.4`.
+    particle.ParticlePool.clear(mut pool)
+    let out_half: AttackOutcome = on_attack(
+        cfg, 0.5f32, true, 0.0f32, 0.0f32, origin, 0.0f32, 0.0f32, mut pool, mut rng,
+    )
+    assert !out_half.is_crit
+    assert approx_f32(out_half.raw_dmg, 3.4f32, 0.0001f32)
+}
+
+test "ember_blade_same_seed_color_swap_and_bcfg_roundtrip" {
+    let crimson: BladeConfig = BladeConfig.default()
+    let encoded_crimson: str = encode_config(crimson)
+    assert std.text.contains(encoded_crimson, "slash_color = #DC1F3A\n")
+    let decoded_crimson: BladeConfig = decode_config(encoded_crimson)
+    assert decoded_crimson.slash_rgba == 0xDC1F3AFFu32
+    assert decoded_crimson.burn_ticks == 80u16
+    assert decoded_crimson.particle_count == 24u16
+    assert decoded_crimson.base_dmg.to_bits() == crimson.base_dmg.to_bits()
+
+    // Editing `slash_color = #38BDF8` swaps crimson to ice blue cleanly while keeping defaults.
+    let ice_blue: BladeConfig = decode_config("slash_color = #38BDF8\n")
+    assert ice_blue.slash_rgba == 0x38BDF8FFu32
+    assert ice_blue.burn_ticks == 80u16
+    assert ice_blue.particle_count == 24u16
+    assert ice_blue.base_dmg.to_bits() == crimson.base_dmg.to_bits()
+
+    // Non-opaque alpha preserves `#RRGGBBAA` formatting across round-trip.
+    let alpha_cfg: BladeConfig = BladeConfig {
+        slash_rgba: 0xDC1F3A80u32
+        burn_ticks: 120u16
+        particle_count: 16u16
+        base_dmg: 9.25f32
+    }
+    let alpha_rt: BladeConfig = decode_config(encode_config(alpha_cfg))
+    assert alpha_rt.slash_rgba == 0xDC1F3A80u32
+    assert alpha_rt.burn_ticks == 120u16
+    assert alpha_rt.particle_count == 16u16
+    assert approx_f32(alpha_rt.base_dmg, 9.25f32, 0.0001f32)
+
+    // Malformed values fall back cleanly and out-of-range particle counts clamp.
+    let clamped: BladeConfig = decode_config("slash_color = nope\nparticle_count = 9999\nburn_ticks = -5\n")
+    assert clamped.slash_rgba == DEFAULT_SLASH_RGBA
+    assert clamped.particle_count == MAX_PARTICLE_COUNT
+    assert clamped.burn_ticks == 0u16
+
+    // Same-seed color swap (`rng = 42`): every particle field except `col_start` is bit-identical.
+    let origin: marrow.Vec3d = marrow.Vec3d { x: -3.5f64, y: 72.25f64, z: 18.0f64 }
+    let pool_a: particle.ParticlePool = particle.ParticlePool.new(32u32)
+    let pool_b: particle.ParticlePool = particle.ParticlePool.new(32u32)
+    let rng_a: u64 = 42u64
+    let rng_b: u64 = 42u64
+    let out_a: AttackOutcome = on_attack(
+        crimson, 1.0f32, true, 8.0f32, 2.0f32, origin, 132.5f32, -18.0f32, mut pool_a, mut rng_a,
+    )
+    let out_b: AttackOutcome = on_attack(
+        ice_blue, 1.0f32, true, 8.0f32, 2.0f32, origin, 132.5f32, -18.0f32, mut pool_b, mut rng_b,
+    )
+    assert out_a.particles_spawned == 24u16 && out_b.particles_spawned == 24u16
+    assert out_a.final_dmg.to_bits() == out_b.final_dmg.to_bits()
+    assert rng_a == rng_b
+
+    let i: u64 = 0u64
+    while i < 24u64 {
+        assert pool_a.px[i].to_bits() == pool_b.px[i].to_bits()
+        assert pool_a.py[i].to_bits() == pool_b.py[i].to_bits()
+        assert pool_a.pz[i].to_bits() == pool_b.pz[i].to_bits()
+        assert pool_a.vx[i].to_bits() == pool_b.vx[i].to_bits()
+        assert pool_a.vy[i].to_bits() == pool_b.vy[i].to_bits()
+        assert pool_a.vz[i].to_bits() == pool_b.vz[i].to_bits()
+        assert pool_a.age[i].to_bits() == pool_b.age[i].to_bits()
+        assert pool_a.max_age[i].to_bits() == pool_b.max_age[i].to_bits()
+        assert pool_a.size_start[i].to_bits() == pool_b.size_start[i].to_bits()
+        assert pool_a.size_end[i].to_bits() == pool_b.size_end[i].to_bits()
+        assert pool_a.gravity[i].to_bits() == pool_b.gravity[i].to_bits()
+        assert pool_a.drag[i].to_bits() == pool_b.drag[i].to_bits()
+        assert pool_a.rot[i].to_bits() == pool_b.rot[i].to_bits()
+        assert pool_a.rot_vel[i].to_bits() == pool_b.rot_vel[i].to_bits()
+        assert pool_a.col_end[i] == pool_b.col_end[i]
+        assert pool_a.sprite_id[i] == pool_b.sprite_id[i]
+        assert pool_a.blend[i] == pool_b.blend[i]
+        assert pool_a.emissive[i] == pool_b.emissive[i]
+        assert pool_a.col_start[i] == 0xDC1F3AFFu32
+        assert pool_b.col_start[i] == 0x38BDF8FFu32
+        i += 1u64
+    }
+}
+
+test "ember_forge_smelt_mass_conservation_and_energy_drain" {
+    let recipes: craft.RecipeIndex = build_recipe_index()
+    let forge: EmberForge = EmberForge.new()
+    assert EmberForge.tick(mut forge, recipes) == ForgeTick.Idle
+    assert !EmberForge.is_lit(forge)
+
+    // Without energy, inputs are never consumed.
+    assert EmberForge.insert_input(mut forge, emberite_ore_key(), 2i64) == 2i64
+    assert EmberForge.tick(mut forge, recipes) == ForgeTick.NoEnergy
+    assert EmberForge.input_stack(forge).amount == 2i64
+    assert EmberForge.output_stack(forge).amount == 0i64
+    assert forge.progress == 0u32
+
+    // Supply exactly 1,600 E (80 ticks * 20 E/t) for one smelt.
+    assert EmberForge.insert_energy(mut forge, 1600i64) == 1600i64
+    let t: u32 = 1u32
+    while t < 80u32 {
+        assert EmberForge.tick(mut forge, recipes) == ForgeTick.Working
+        assert forge.progress == t
+        assert EmberForge.energy_stored(forge) == 1600i64 - t.to_i64() * 20i64
+        assert EmberForge.is_lit(forge)
+        t += 1u32
+    }
+    assert EmberForge.tick(mut forge, recipes) == ForgeTick.Completed
+    assert EmberForge.energy_stored(forge) == 0i64
+    assert forge.progress == 0u32
+    assert !EmberForge.is_lit(forge)
+    assert EmberForge.input_stack(forge).amount == 1i64
+    assert EmberForge.output_stack(forge).key == ingot_key()
+    assert EmberForge.output_stack(forge).amount == 1i64
+
+    // Partial energy pauses at tick 75 without consuming input or duplicating output.
+    assert EmberForge.insert_energy(mut forge, 1500i64) == 1500i64
+    let k: u32 = 0u32
+    while k < 75u32 {
+        assert EmberForge.tick(mut forge, recipes) == ForgeTick.Working
+        k += 1u32
+    }
+    assert forge.progress == 75u32
+    assert EmberForge.energy_stored(forge) == 0i64
+    assert EmberForge.tick(mut forge, recipes) == ForgeTick.NoEnergy
+    assert EmberForge.input_stack(forge).amount == 1i64
+
+    // Fill output slot to capacity right before completion: waits in `OutputFull` without losing ore.
+    assert resource.Inventory.insert_at(mut forge.inv, SLOT_OUTPUT, ingot_key(), 63i64, false) == 63i64
+    assert EmberForge.insert_energy(mut forge, 100i64) == 100i64
+    assert EmberForge.tick(mut forge, recipes) == ForgeTick.Working
+    assert EmberForge.tick(mut forge, recipes) == ForgeTick.Working
+    assert EmberForge.tick(mut forge, recipes) == ForgeTick.Working
+    assert EmberForge.tick(mut forge, recipes) == ForgeTick.Working
+    assert EmberForge.tick(mut forge, recipes) == ForgeTick.OutputFull
+    assert EmberForge.input_stack(forge).amount == 1i64
+    assert EmberForge.output_stack(forge).amount == 64i64
+
+    // Clearing one slot lets the finished smelt commit with exact mass conservation.
+    let pulled: resource.ResourceStack = EmberForge.extract_output(mut forge, 1i64)
+    assert pulled.amount == 1i64
+    assert EmberForge.tick(mut forge, recipes) == ForgeTick.Completed
+    assert EmberForge.input_stack(forge).amount == 0i64
+    assert EmberForge.output_stack(forge).amount == 64i64
+    assert EmberForge.energy_stored(forge) == 0i64
+}
+
+test "ember_forge_save_blob_frame_roundtrip" {
+    let recipes: craft.RecipeIndex = build_recipe_index()
+    let forge: EmberForge = EmberForge.new()
+    let _: i64 = EmberForge.insert_input(mut forge, emberite_ore_key(), 1i64)
+    let _: i64 = EmberForge.insert_energy(mut forge, 1600i64)
+    let t: u32 = 0u32
+    while t < 37u32 {
+        assert EmberForge.tick(mut forge, recipes) == ForgeTick.Working
+        t += 1u32
+    }
+
+    let raw: Vec<u8> = EmberForge.encode(forge)
+    let frame_res: Result<save.BlobFrame, save.SaveError> = try save.inspect_blob(raw.view_of())
+    match frame_res {
+        .Ok { value } => {
+            assert value.schema_hash == FORGE_SCHEMA_HASH
+            assert value.schema_version == FORGE_SCHEMA_VERSION
+            assert save.BlobFrame.frame_len(value) == raw.len()
+        }
+        .Err { .. } => assert false
+    }
+
+    let dec_res: Result<EmberForge, save.SaveError> = try EmberForge.decode(raw.view_of())
+    let restored: EmberForge = match dec_res {
+        .Ok { value } => value
+        .Err { .. } => {
+            assert false
+            EmberForge.new()
+        }
+    }
+    assert restored.machine_type == forge.machine_type
+    assert restored.active_recipe == forge.active_recipe
+    assert restored.progress == 37u32
+    assert restored.total_ticks == 80u32
+    assert restored.energy_rate == FORGE_ENERGY_PER_TICK
+    assert EmberForge.energy_stored(restored) == 860i64
+    assert EmberForge.input_stack(restored).amount == 1i64
+
+    // Complete remaining 43 ticks on the restored machine.
+    let r: u32 = 0u32
+    while r < 42u32 {
+        assert EmberForge.tick(mut restored, recipes) == ForgeTick.Working
+        r += 1u32
+    }
+    assert EmberForge.tick(mut restored, recipes) == ForgeTick.Completed
+    assert EmberForge.input_stack(restored).amount == 0i64
+    assert EmberForge.output_stack(restored).amount == 1i64
+    assert EmberForge.energy_stored(restored) == 0i64
+
+    // Flipping a payload byte triggers BLAKE3 checksum failure.
+    let last_idx: u64 = raw.len() - 1u64
+    raw[last_idx] = raw[last_idx] ^ 0xFFu8
+    assert decode_forge_err(raw.view_of()) == .Some(save.SaveError.BadChecksum)
+}
+
+test "ember_wisp_spawn_follow_orbit_and_palette" {
+    let world: ai.EntityWorld = ai.EntityWorld.new(4u64)
+    let wisp: CinderWisp = spawn_wisp(mut world, 0i32, 10.0f64, 0.0f64, 0.0f64)
+    assert ai.EntityWorld.is_alive(world, wisp.entity)
+    assert anim.skeleton_is_valid(wisp.skeleton)
+    assert wisp.skeleton.bones.len() == WISP_BONE_COUNT
+    let idx: u64 = match ai.EntityWorld.index_of(world, wisp.entity) {
+        .Some(v) => v.to_u64()
+        .None => 0u64
+    }
+    assert approx_f32(world.hp[idx], 16.0f32, 0.0001f32)
+    assert approx_f32(world.half_w[idx], 0.25f32, 0.0001f32)
+    assert approx_f32(world.height[idx], 0.5f32, 0.0001f32)
+
+    // At distance 10.0 (> 2.5), the wisp activates its follow goal and moves closer.
+    let owner: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    assert step_wisp(mut wisp, mut world, owner, TICK_DT_S)
+    assert wisp_is_following(wisp)
+    assert !wisp_is_orbiting(wisp)
+    assert world.px[idx] < 10.0f64
+
+    // After 100 ticks (5 s), it reaches the owner and switches cleanly to orbiting.
+    let t: u32 = 0u32
+    while t < 100u32 {
+        assert step_wisp(mut wisp, mut world, owner, TICK_DT_S)
+        t += 1u32
+    }
+    assert !wisp_is_following(wisp)
+    assert wisp_is_orbiting(wisp)
+    let angle_before: f32 = wisp.orbit_angle
+    let u: u32 = 0u32
+    while u < 20u32 {
+        assert step_wisp(mut wisp, mut world, owner, TICK_DT_S)
+        u += 1u32
+    }
+    assert wisp_is_orbiting(wisp)
+    assert wisp.orbit_angle != angle_before
+    let hdist: f64 = std.f64.sqrt(world.px[idx] * world.px[idx] + world.pz[idx] * world.pz[idx])
+    assert hdist < 2.2f64
+
+    // Evaluate 3-bone `Mat3x4` world palette and verify child bones inherit orb vertical bob.
+    let mats0: [anim.Mat3x4; 3] = [anim.mat3x4_identity(); 3]
+    let mats1: [anim.Mat3x4; 3] = [anim.mat3x4_identity(); 3]
+    assert eval_wisp_palette(mut wisp, 0.0f32, 0.0f32, mut mats0) == 3u32
+    assert eval_wisp_palette(mut wisp, math.HALF_PI, 0.0f32, mut mats1) == 3u32
+    assert mat3x4_is_finite(mats0[0u64]) && mat3x4_is_finite(mats0[1u64]) && mat3x4_is_finite(mats0[2u64])
+    assert mat3x4_is_finite(mats1[0u64]) && mat3x4_is_finite(mats1[1u64]) && mat3x4_is_finite(mats1[2u64])
+
+    let orb_y0: f32 = anim.mat3x4_transform_point(mats0[BONE_ORB], math.v3(0.0f32, 0.25f32, 0.0f32)).y
+    let orb_y1: f32 = anim.mat3x4_transform_point(mats1[BONE_ORB], math.v3(0.0f32, 0.25f32, 0.0f32)).y
+    assert approx_f32(orb_y1 - orb_y0, 0.12f32, 0.001f32)
+    let tail_y0: f32 = anim.mat3x4_transform_point(mats0[BONE_TAIL], math.v3(0.0f32, 0.08f32, -0.14f32)).y
+    let tail_y1: f32 = anim.mat3x4_transform_point(mats1[BONE_TAIL], math.v3(0.0f32, 0.08f32, -0.14f32)).y
+    assert tail_y1 > tail_y0 + 0.05f32
+
+    // Direct `solve_wisp_palette` writes 3 finite matrices without altering the pose.
+    let mats_direct: [anim.Mat3x4; 3] = [anim.mat3x4_identity(); 3]
+    assert solve_wisp_palette(wisp, mut mats_direct) == 3u32
+    assert mats_direct[BONE_HALO].r1[3u64].to_bits() == mats1[BONE_HALO].r1[3u64].to_bits()
+
+    // Despawning the entity causes `step_wisp` to return `false` cleanly.
+    assert ai.EntityWorld.despawn(mut world, wisp.entity)
+    assert !step_wisp(mut wisp, mut world, owner, TICK_DT_S)
+}
+
+test "ember_command_parse_complete_and_permissions" {
+    let tree: cmd.CmdTree = build_command_tree()
+
+    let r_info: cmd.ParseResult = cmd.parse(tree, "/ember info", 0u8)
+    assert r_info.ok && r_info.handler_id == CMD_INFO
+    assert resolve_command(r_info) == .Some(CommandAction.Info)
+
+    let r_color: cmd.ParseResult = cmd.parse(tree, "/ember color #38BDF8", 0u8)
+    assert r_color.ok && r_color.handler_id == CMD_COLOR
+    assert resolve_command(r_color) == .Some(CommandAction.SetColor(0x38BDF8FFu32))
+
+    let r_color_bad: cmd.ParseResult = cmd.parse(tree, "/ember color not_hex", 0u8)
+    assert r_color_bad.ok
+    assert resolve_command(r_color_bad) is .None
+
+    // `/ember give` is gated at permission level 2.
+    let r_deny0: cmd.ParseResult = cmd.parse(tree, "/ember give", 0u8)
+    assert !r_deny0.ok && r_deny0.err_msg == "permission denied"
+    let r_deny1: cmd.ParseResult = cmd.parse(tree, "/ember give ember:blade", 1u8)
+    assert !r_deny1.ok && r_deny1.err_msg == "permission denied"
+
+    let r_give_def: cmd.ParseResult = cmd.parse(tree, "/ember give", 2u8)
+    assert r_give_def.ok && r_give_def.handler_id == CMD_GIVE
+    assert resolve_command(r_give_def) == .Some(CommandAction.Give("ember:blade"))
+
+    let r_give_ingot: cmd.ParseResult = cmd.parse(tree, "/ember give ember:ingot", 2u8)
+    assert r_give_ingot.ok && r_give_ingot.handler_id == CMD_GIVE
+    assert resolve_command(r_give_ingot) == .Some(CommandAction.Give("ember:ingot"))
+
+    // Tab completion reflects caller permission level and partial prefixes.
+    let sug_op: Vec<cmd.Suggestion> = cmd.suggest(tree, "/ember ", 2u8)
+    assert sug_op.len() == 3u64
+    assert sug_op[0u64].text == "color"
+    assert sug_op[1u64].text == "give"
+    assert sug_op[2u64].text == "info"
+
+    let sug_player: Vec<cmd.Suggestion> = cmd.suggest(tree, "/ember ", 0u8)
+    assert sug_player.len() == 2u64
+    assert sug_player[0u64].text == "color"
+    assert sug_player[1u64].text == "info"
+
+    let sug_prefix: Vec<cmd.Suggestion> = cmd.suggest(tree, "/ember c", 0u8)
+    assert sug_prefix.len() == 1u64 && sug_prefix[0u64].text == "color"
+
+    let sug_item: Vec<cmd.Suggestion> = cmd.suggest(tree, "/ember give ember:b", 2u8)
+    assert sug_item.len() == 1u64 && sug_item[0u64].text == "ember:blade"
+}
+
+test "ember_defs_mcnt_pack_and_lookup" {
+    let raw: Vec<u8> = build_content_pack()
+    let raw2: Vec<u8> = build_content_pack()
+    assert std.slice.eq(raw.view_of(), raw2.view_of())
+
+    let bytes: [u8] = raw.view_of()
+    assert wire.get_u32_le(bytes, 0u64) == content.CONTENT_MAGIC
+    assert content.ContentPackView.open(bytes) is .Ok(_)
+    assert content.count_of(bytes, content.TBL_BLOCK) == 3u32
+    assert content.count_of(bytes, content.TBL_ITEM) == 2u32
+    assert content.count_of(bytes, content.TBL_ENTITY) == 1u32
+
+    match content.find_block(bytes, pedestal_id()) {
+        .Some(b) => {
+            assert b.light_level == 12u8
+            let name: [u8] = content.read_str(bytes, b.name_off, b.name_len)
+            assert std.slice.eq(name, "ember:pedestal")
+        }
+        .None => assert false
+    }
+    match content.find_block(bytes, forge_id()) {
+        .Some(b) => assert (b.state_bits & (content.STATE_FACING | content.STATE_LIT)) != 0u16
+        .None => assert false
+    }
+    assert content.find_block(bytes, emberite_ore_id()) is .Some(_)
+    assert content.find_block(bytes, content.id_hash("ember", "missing")) is .None
+
+    match content.find_item(bytes, blade_id()) {
+        .Some(it) => {
+            assert it.category == content.ITEM_WEAPON
+            assert approx_f32(it.attack_dmg, 8.5f32, 0.0001f32)
+            assert approx_f32(it.attack_speed, 1.6f32, 0.0001f32)
+            assert it.durability == 1561u32
+            assert (it.flags & content.ITEM_FIREPROOF) != 0u32
+            let name: [u8] = content.read_str(bytes, it.name_off, it.name_len)
+            assert std.slice.eq(name, "ember:blade")
+        }
+        .None => assert false
+    }
+    match content.find_item(bytes, ingot_id()) {
+        .Some(it) => assert it.max_stack == 64u16
+        .None => assert false
+    }
+
+    match content.find_entity(bytes, cinder_wisp_id()) {
+        .Some(e) => {
+            assert approx_f32(e.width, 0.5f32, 0.0001f32)
+            assert approx_f32(e.height, 0.5f32, 0.0001f32)
+            assert approx_f32(e.max_hp, 16.0f32, 0.0001f32)
+            let name: [u8] = content.read_str(bytes, e.name_off, e.name_len)
+            assert std.slice.eq(name, "ember:cinder_wisp")
+        }
+        .None => assert false
+    }
+}
+
+test "ember_hot_path_zero_heap_allocs" {
+    let cfg: BladeConfig = BladeConfig.default()
+    let origin: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let pool: particle.ParticlePool = particle.ParticlePool.new(64u32)
+    let rng: u64 = 42u64
+    let out: AttackOutcome = budget_on_attack(cfg, origin, mut pool, mut rng)
+    assert out.particles_spawned == 24u16
+
+    let world: ai.EntityWorld = ai.EntityWorld.new(4u64)
+    let wisp: CinderWisp = spawn_wisp(mut world, 0i32, 5.0f64, 0.0f64, 0.0f64)
+    let mats: [anim.Mat3x4; 3] = [anim.mat3x4_identity(); 3]
+    assert budget_wisp_palette(mut wisp, mut mats) == 3u32
+    assert budget_step_wisp(mut wisp, mut world, origin)
+}
+
+test "ember_lifecycle_hooks_simhost" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut hs: marrow.SimState| {
+        let _ = hs.config.insert(HOST_CFG_KEY.clone(), "slash_color = #38BDF8\n")
+        hs.pos = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    })
+    marrow.sim_tap_key(s, HUD_TOGGLE_KEY)
+    let st: EmberState = EmberState.new()
+    provide { marrow.SimHost(s) } {
+        on_init(mut st)
+        assert st.blade_cfg.slash_rgba == 0x38BDF8FFu32
+        on_server_tick(mut st)
+        assert st.server_ticks == 1u64
+        on_client_tick(mut st)
+        assert st.hud_open
+        on_hud(st)
+    }
+    let tree_len: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut hs: marrow.SimState| -> u64 {
+        hs.tree.len()
+    })
+    assert tree_len >= 3u64
+    marrow.sim_close(move s)
+}

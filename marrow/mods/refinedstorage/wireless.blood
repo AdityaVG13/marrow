@@ -1,0 +1,418 @@
+namespace refinedstorage
+
+// Phase 2 wireless access and cross-dimension network link primitives.
+// Inspired by `refinedmods/refinedstorage2` (MIT; unofficial Marrow port).
+
+/// Base reach in blocks of a `WirelessTransmitter` with zero range upgrades.
+pub const WIRELESS_BASE_RANGE: u32 = 16u32
+
+/// Additional reach in blocks granted by each installed range upgrade.
+pub const WIRELESS_RANGE_PER_UPGRADE: u32 = 8u32
+
+/// Maximum number of range upgrades honored by a `WirelessTransmitter`.
+pub const WIRELESS_MAX_RANGE_UPGRADES: u8 = 4u8
+
+/// Sentinel reach returned for a `WirelessTransmitter` equipped with a creative range upgrade.
+pub const WIRELESS_RANGE_UNLIMITED: u32 = 0xFFFF_FFFFu32
+
+/// Base FE/t drain of an active `WirelessTransmitter`.
+pub const WIRELESS_TX_BASE_ENERGY: i64 = 8i64
+
+/// Additional FE/t drain per installed range upgrade on an active `WirelessTransmitter`.
+pub const WIRELESS_RANGE_UPGRADE_ENERGY: i64 = 8i64
+
+/// Base FE/t drain of an active same-dimension `NetworkLink`.
+pub const NETWORK_LINK_BASE_ENERGY: i64 = 10i64
+
+/// Additional FE/t drain per block of Euclidean distance for an active same-dimension `NetworkLink`.
+pub const NETWORK_LINK_ENERGY_PER_BLOCK: i64 = 1i64
+
+/// Flat FE/t drain of an active cross-dimension `NetworkLink`.
+pub const NETWORK_LINK_CROSS_DIM_ENERGY: i64 = 4_000i64
+
+priv const WL_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+priv const WL_I32_ABS_SHIFT_LIMIT: u64 = 0x7FFF_FFFFu64
+
+/// Wireless access point broadcasting a network to players holding a wireless grid.
+@derive(Copy, Eq)
+pub struct WirelessTransmitter {
+    /// Dimension identifier containing this transmitter.
+    pub dim: i32
+    /// Block X coordinate of this transmitter.
+    pub x: i32
+    /// Block Y coordinate of this transmitter.
+    pub y: i32
+    /// Block Z coordinate of this transmitter.
+    pub z: i32
+    /// Installed range upgrade count (clamped to `0..=4`).
+    pub range_upgrades: u8
+    /// When `true`, grants infinite same-dimension and cross-dimension reach.
+    pub creative: bool
+    /// Whether this transmitter is currently powered and enabled.
+    pub active: bool
+}
+
+/// Network Card storing an optional destination `NetworkReceiver` coordinate.
+@derive(Copy, Eq)
+pub struct NetworkCard {
+    /// Dimension identifier of the bound receiver.
+    pub dim: i32
+    /// Block X coordinate of the bound receiver.
+    pub x: i32
+    /// Block Y coordinate of the bound receiver.
+    pub y: i32
+    /// Block Z coordinate of the bound receiver.
+    pub z: i32
+    /// `true` once this card has been bound to a receiver.
+    pub bound: bool
+}
+
+/// Active or inactive bridge between a Network Transmitter and a bound Network Receiver.
+@derive(Copy, Eq)
+pub struct NetworkLink {
+    /// Identifier of the source network hosting the Network Transmitter.
+    pub src_net: u32
+    /// Dimension identifier of the source Network Transmitter.
+    pub src_dim: i32
+    /// Source Network Transmitter block X coordinate.
+    pub sx: i32
+    /// Source Network Transmitter block Y coordinate.
+    pub sy: i32
+    /// Source Network Transmitter block Z coordinate.
+    pub sz: i32
+    /// Dimension identifier of the destination Network Receiver.
+    pub dst_dim: i32
+    /// Destination Network Receiver block X coordinate.
+    pub dx: i32
+    /// Destination Network Receiver block Y coordinate.
+    pub dy: i32
+    /// Destination Network Receiver block Z coordinate.
+    pub dz: i32
+    /// Whether this link is currently active and powered.
+    pub active: bool
+}
+
+priv fn wl_clamp_upgrades(upgrades: u8) -> u8 {
+    if upgrades > WIRELESS_MAX_RANGE_UPGRADES {
+        WIRELESS_MAX_RANGE_UPGRADES
+    } else {
+        upgrades
+    }
+}
+
+priv fn wl_abs_diff_i32(a: i32, b: i32) -> u64 {
+    let ai: i64 = a.to_i64()
+    let bi: i64 = b.to_i64()
+    if ai >= bi {
+        (ai - bi).to_u64()
+    } else {
+        (bi - ai).to_u64()
+    }
+}
+
+/// Computes `floor(sqrt(n))` for any `u64` without floating-point rounding or overflow.
+priv fn wl_isqrt_u64(n: u64) -> u64 {
+    if n < 2u64 {
+        return n
+    }
+    let lo: u64 = 1u64
+    let hi: u64 = WL_U32_MAX_U64
+    if n < hi {
+        hi = n
+    }
+    let ans: u64 = 1u64
+    while lo <= hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let sq: u64 = mid * mid
+        if sq == n {
+            return mid
+        }
+        if sq < n {
+            ans = mid
+            lo = mid + 1u64
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    ans
+}
+
+/// Computes integer ceiling Euclidean distance between `(ax, ay, az)` and `(bx, by, bz)` without
+/// overflowing `u64` even at extreme `i32` bounds.
+priv fn wl_euclid_ceil_u64(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> u64 {
+    let adx: u64 = wl_abs_diff_i32(ax, bx)
+    let ady: u64 = wl_abs_diff_i32(ay, by)
+    let adz: u64 = wl_abs_diff_i32(az, bz)
+    if adx == 0u64 && ady == 0u64 && adz == 0u64 {
+        return 0u64
+    }
+    // `3 * (2^31 - 1)^2 < 2^64`, so any component above `2^31 - 1` is scaled down by 2 (upward).
+    if adx <= WL_I32_ABS_SHIFT_LIMIT
+        && ady <= WL_I32_ABS_SHIFT_LIMIT
+        && adz <= WL_I32_ABS_SHIFT_LIMIT
+    {
+        let sum: u64 = adx * adx + ady * ady + adz * adz
+        let r: u64 = wl_isqrt_u64(sum)
+        if r * r == sum { r } else { r + 1u64 }
+    } else {
+        let sdx: u64 = (adx + 1u64) >> 1u64
+        let sdy: u64 = (ady + 1u64) >> 1u64
+        let sdz: u64 = (adz + 1u64) >> 1u64
+        let sum: u64 = sdx * sdx + sdy * sdy + sdz * sdz
+        let r: u64 = wl_isqrt_u64(sum)
+        let ceil_half: u64 = if r * r == sum { r } else { r + 1u64 }
+        ceil_half << 1u64
+    }
+}
+
+/// Creates a standard (non-creative) `WirelessTransmitter` with `range_upgrades` clamped to `0..=4`.
+pub fn WirelessTransmitter.new(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    range_upgrades: u8,
+    active: bool,
+) -> WirelessTransmitter {
+    WirelessTransmitter {
+        dim: dim
+        x: x
+        y: y
+        z: z
+        range_upgrades: wl_clamp_upgrades(range_upgrades)
+        creative: false
+        active: active
+    }
+}
+
+/// Creates a creative `WirelessTransmitter` with infinite same-dimension and cross-dimension reach.
+pub fn WirelessTransmitter.new_creative(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    active: bool,
+) -> WirelessTransmitter {
+    WirelessTransmitter {
+        dim: dim
+        x: x
+        y: y
+        z: z
+        range_upgrades: 0u8
+        creative: true
+        active: active
+    }
+}
+
+/// Returns the reach of `tx` in blocks (`16 + 8 * clamp(range_upgrades, 0, 4)`), or
+/// `WIRELESS_RANGE_UNLIMITED` when `tx.creative` is `true`.
+pub fn WirelessTransmitter.range(tx: WirelessTransmitter) -> u32 {
+    if tx.creative {
+        return WIRELESS_RANGE_UNLIMITED
+    }
+    let up: u32 = wl_clamp_upgrades(tx.range_upgrades).to_u32()
+    WIRELESS_BASE_RANGE + up * WIRELESS_RANGE_PER_UPGRADE
+}
+
+/// Returns the FE/t drain of `tx` (`0` when inactive).
+pub fn WirelessTransmitter.energy_drain(tx: WirelessTransmitter) -> i64 {
+    if !tx.active {
+        return 0i64
+    }
+    if tx.creative {
+        return WIRELESS_TX_BASE_ENERGY
+    }
+    let up: i64 = wl_clamp_upgrades(tx.range_upgrades).to_i64()
+    WIRELESS_TX_BASE_ENERGY + up * WIRELESS_RANGE_UPGRADE_ENERGY
+}
+
+/// Returns `true` if a single active transmitter `tx` covers `(player_dim, px, py, pz)` with zero
+/// heap allocations and no integer overflow.
+pub fn WirelessTransmitter.covers(
+    tx: WirelessTransmitter,
+    player_dim: i32,
+    px: i32,
+    py: i32,
+    pz: i32,
+) -> bool {
+    if !tx.active {
+        return false
+    }
+    if tx.creative {
+        return true
+    }
+    if tx.dim != player_dim {
+        return false
+    }
+    let r: u64 = WirelessTransmitter.range(tx).to_u64()
+    let adx: u64 = wl_abs_diff_i32(tx.x, px)
+    if adx > r {
+        return false
+    }
+    let ady: u64 = wl_abs_diff_i32(tx.y, py)
+    if ady > r {
+        return false
+    }
+    let adz: u64 = wl_abs_diff_i32(tx.z, pz)
+    if adz > r {
+        return false
+    }
+    // `r <= 48`, so `adx^2 + ady^2 + adz^2 <= 6,912`.
+    adx * adx + ady * ady + adz * adz <= r * r
+}
+
+/// Returns `true` if any active transmitter in `txs` reaches `(player_dim, px, py, pz)`.
+///
+/// Zero heap allocations.
+pub fn in_wireless_range(
+    txs: [WirelessTransmitter],
+    player_dim: i32,
+    px: i32,
+    py: i32,
+    pz: i32,
+) -> bool {
+    let n: u64 = txs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if WirelessTransmitter.covers(txs[i], player_dim, px, py, pz) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the saturated sum of FE/t drain across all transmitters in `txs`.
+pub fn wireless_total_energy(txs: [WirelessTransmitter]) -> i64 {
+    let total: i64 = 0i64
+    let n: u64 = txs.len()
+    let i: u64 = 0u64
+    while i < n {
+        total = resource.sat_add_i64(total, WirelessTransmitter.energy_drain(txs[i]))
+        i += 1u64
+    }
+    total
+}
+
+/// Returns an unbound `NetworkCard`.
+pub fn NetworkCard.unbound() -> NetworkCard {
+    NetworkCard { dim: 0i32, x: 0i32, y: 0i32, z: 0i32, bound: false }
+}
+
+/// Returns a `NetworkCard` bound to the receiver at `(dim, x, y, z)`.
+pub fn NetworkCard.bind(dim: i32, x: i32, y: i32, z: i32) -> NetworkCard {
+    NetworkCard { dim: dim, x: x, y: y, z: z, bound: true }
+}
+
+/// Constructs a `NetworkLink` from a transmitter location and a bound `NetworkCard`, returning
+/// `.None` when the card is unbound.
+pub fn NetworkLink.from_card(
+    src_net: u32,
+    src_dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    card: NetworkCard,
+    active: bool,
+) -> Option<NetworkLink> {
+    if !card.bound {
+        return .None
+    }
+    .Some(NetworkLink {
+        src_net: src_net
+        src_dim: src_dim
+        sx: sx
+        sy: sy
+        sz: sz
+        dst_dim: card.dim
+        dx: card.x
+        dy: card.y
+        dz: card.z
+        active: active
+    })
+}
+
+/// Returns `true` when `link` crosses between two distinct dimensions.
+pub fn NetworkLink.is_cross_dim(link: NetworkLink) -> bool {
+    link.src_dim != link.dst_dim
+}
+
+/// Returns `true` when `link` targets its own transmitter coordinates in the same dimension.
+pub fn NetworkLink.is_self_loop(link: NetworkLink) -> bool {
+    link.src_dim == link.dst_dim
+        && link.sx == link.dx
+        && link.sy == link.dy
+        && link.sz == link.dz
+}
+
+/// Returns `true` when `link` is active and terminates at receiver coordinate `(dim, x, y, z)`.
+pub fn NetworkLink.matches_receiver(
+    link: NetworkLink,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    link.active && link.dst_dim == dim && link.dx == x && link.dy == y && link.dz == z
+}
+
+/// Returns the integer ceiling Euclidean distance in blocks for a same-dimension `link`, or `.None`
+/// when `link` is cross-dimension.
+pub fn NetworkLink.distance(link: NetworkLink) -> Option<u64> {
+    if link.src_dim != link.dst_dim {
+        return .None
+    }
+    .Some(wl_euclid_ceil_u64(link.sx, link.sy, link.sz, link.dx, link.dy, link.dz))
+}
+
+/// Computes the FE/t drain of `link`: `0` when inactive, `NETWORK_LINK_CROSS_DIM_ENERGY` when
+/// cross-dimension, or distance-scaled `NETWORK_LINK_BASE_ENERGY + dist * NETWORK_LINK_ENERGY_PER_BLOCK`
+/// (saturated to `i64::MAX`) when same-dimension.
+pub fn NetworkLink.energy_drain(link: NetworkLink) -> i64 {
+    if !link.active {
+        return 0i64
+    }
+    if link.src_dim != link.dst_dim {
+        return NETWORK_LINK_CROSS_DIM_ENERGY
+    }
+    let dist_u64: u64 = wl_euclid_ceil_u64(link.sx, link.sy, link.sz, link.dx, link.dy, link.dz)
+    let max_i64_u64: u64 = resource.I64_MAX.to_u64()
+    if dist_u64 > max_i64_u64 {
+        return resource.I64_MAX
+    }
+    let dist: i64 = dist_u64.to_i64()
+    let per: i64 = NETWORK_LINK_ENERGY_PER_BLOCK
+    let scaled: i64 = if per > 0i64 && dist > resource.I64_MAX / per {
+        resource.I64_MAX
+    } else {
+        dist * per
+    }
+    resource.sat_add_i64(NETWORK_LINK_BASE_ENERGY, scaled)
+}
+
+/// Returns the source network ID of the first active link targeting `(dim, x, y, z)`, or `.None`.
+///
+/// Zero heap allocations.
+pub fn find_linked_network(links: [NetworkLink], dim: i32, x: i32, y: i32, z: i32) -> Option<u32> {
+    let n: u64 = links.len()
+    let i: u64 = 0u64
+    while i < n {
+        if NetworkLink.matches_receiver(links[i], dim, x, y, z) {
+            return .Some(links[i].src_net)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the saturated sum of FE/t drain across all links in `links`.
+pub fn network_links_total_energy(links: [NetworkLink]) -> i64 {
+    let total: i64 = 0i64
+    let n: u64 = links.len()
+    let i: u64 = 0u64
+    while i < n {
+        total = resource.sat_add_i64(total, NetworkLink.energy_drain(links[i]))
+        i += 1u64
+    }
+    total
+}

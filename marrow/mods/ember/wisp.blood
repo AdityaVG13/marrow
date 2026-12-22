@@ -1,0 +1,294 @@
+namespace ember
+
+// Cinder Wisp: floating companion AI entity backed by `ai.EntityWorld`, `ai.GoalRunner`,
+// and a 3-bone (`orb`, `halo`, `tail`) skeletal bob rig evaluated with `anim.solve_world_palette`.
+
+/// Default numeric entity definition ID passed to `ai.EntityWorld.spawn`.
+pub const WISP_ENTITY_DEF_ID: u32 = 1u32
+
+/// Half-width (blocks) of a Cinder Wisp (`0.5 x 0.5` footprint).
+pub const WISP_HALF_W: f32 = 0.25f32
+
+/// Height (blocks) of a Cinder Wisp.
+pub const WISP_HEIGHT: f32 = 0.5f32
+
+/// Maximum health points of a Cinder Wisp.
+pub const WISP_MAX_HP: f32 = 16.0f32
+
+/// Distance threshold (blocks) beyond which the Cinder Wisp follows its owner.
+pub const WISP_FOLLOW_START_DIST: f64 = 2.5f64
+
+/// Distance threshold (blocks) below which an active follow goal yields to orbiting.
+pub const WISP_FOLLOW_STOP_DIST: f64 = 2.0f64
+
+/// Preferred horizontal orbit radius around the owner (blocks).
+pub const WISP_ORBIT_RADIUS: f64 = 1.6f64
+
+/// Preferred hover height offset above the owner's feet (blocks).
+pub const WISP_ORBIT_HEIGHT: f64 = 1.35f64
+
+/// Angular velocity around the owner during orbit (radians/s).
+pub const WISP_ORBIT_SPEED: f32 = 1.4f32
+
+/// Maximum horizontal/vertical speed while catching up to the owner (blocks/s).
+pub const WISP_FOLLOW_SPEED: f32 = 4.5f32
+
+/// Maximum steering speed while holding a gentle orbit (blocks/s).
+pub const WISP_ORBIT_STEER_SPEED: f32 = 3.0f32
+
+/// Number of bones in the Cinder Wisp skeletal rig.
+pub const WISP_BONE_COUNT: u64 = 3u64
+
+/// Bone index of the central bobbing orb (root).
+pub const BONE_ORB: u64 = 0u64
+
+/// Bone index of the spinning halo (child of `BONE_ORB`).
+pub const BONE_HALO: u64 = 1u64
+
+/// Bone index of the trailing ember tail (child of `BONE_ORB`).
+pub const BONE_TAIL: u64 = 2u64
+
+/// Goal identifier for following the owner when `dist > 2.5` blocks.
+pub const GOAL_FOLLOW_ID: u16 = 1u16
+
+/// Goal identifier for gently orbiting the owner when nearby.
+pub const GOAL_ORBIT_ID: u16 = 2u16
+
+/// Companion controller pairing a live `ai.EntityId` with goals and a 3-bone animation rig.
+pub struct CinderWisp {
+    /// Live entity handle inside `ai.EntityWorld`.
+    pub entity: ai.EntityId
+    /// Prioritized goal selector toggling between follow and orbit.
+    pub goals: ai.GoalRunner
+    /// Slot index of the follow goal inside `goals`.
+    pub follow_slot: u8
+    /// Slot index of the orbit goal inside `goals`.
+    pub orbit_slot: u8
+    /// Current orbit azimuth angle around the owner (radians).
+    pub orbit_angle: f32
+    /// Continuous procedural bob/sway phase (radians).
+    pub phase: f32
+    /// Active goal bitmask returned by the most recent `ai.GoalRunner.update`.
+    pub active_goal_mask: u16
+    /// Three-bone topological skeleton (`orb -> halo`, `orb -> tail`).
+    pub skeleton: anim.Skeleton
+    /// Pre-allocated local pose buffer updated in place without heap allocation.
+    pub pose: anim.Pose
+}
+
+/// Builds the 3-bone `anim.Skeleton` for the Cinder Wisp (`orb`, `halo`, `tail`).
+pub fn build_wisp_skeleton() -> anim.Skeleton {
+    let bones: Vec<anim.BoneDef> = Vec.with_capacity<anim.BoneDef>(WISP_BONE_COUNT)
+    bones.push(anim.BoneDef {
+        name_hash: anim.hash_name("orb")
+        parent: -1i16
+        pivot_x: 0.0f32
+        pivot_y: 0.25f32
+        pivot_z: 0.0f32
+        bind_rot: anim.quat_identity()
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    })
+    bones.push(anim.BoneDef {
+        name_hash: anim.hash_name("halo")
+        parent: 0i16
+        pivot_x: 0.0f32
+        pivot_y: 0.45f32
+        pivot_z: 0.0f32
+        bind_rot: anim.quat_identity()
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    })
+    bones.push(anim.BoneDef {
+        name_hash: anim.hash_name("tail")
+        parent: 0i16
+        pivot_x: 0.0f32
+        pivot_y: 0.08f32
+        pivot_z: -0.14f32
+        bind_rot: anim.quat_identity()
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    })
+    anim.Skeleton { bones: move bones }
+}
+
+/// Spawns a new `CinderWisp` into `world` at `(x, y, z)` in dimension `dim`.
+pub fn spawn_wisp(mut world: ai.EntityWorld, dim: i32, x: f64, y: f64, z: f64) -> CinderWisp {
+    let entity: ai.EntityId = ai.EntityWorld.spawn(
+        mut world,
+        WISP_ENTITY_DEF_ID,
+        dim,
+        x,
+        y,
+        z,
+        WISP_HALF_W,
+        WISP_HEIGHT,
+        WISP_MAX_HP,
+    )
+    let goals: ai.GoalRunner = ai.GoalRunner.new()
+    let follow_slot: u8 = match ai.GoalRunner.add(
+        mut goals,
+        ai.goal_slot(GOAL_FOLLOW_ID, 1u8, ai.GOAL_MOVE | ai.GOAL_LOOK),
+    ) {
+        .Some(s) => s
+        .None => 0u8
+    }
+    let orbit_slot: u8 = match ai.GoalRunner.add(
+        mut goals,
+        ai.goal_slot(GOAL_ORBIT_ID, 2u8, ai.GOAL_MOVE),
+    ) {
+        .Some(s) => s
+        .None => 1u8
+    }
+    let skeleton: anim.Skeleton = build_wisp_skeleton()
+    let pose: anim.Pose = anim.pose_bind(skeleton)
+    CinderWisp {
+        entity: entity
+        goals: move goals
+        follow_slot: follow_slot
+        orbit_slot: orbit_slot
+        orbit_angle: 0.0f32
+        phase: 0.0f32
+        active_goal_mask: 0u16
+        skeleton: move skeleton
+        pose: move pose
+    }
+}
+
+/// Returns `true` when the follow goal is currently active on `wisp`.
+pub fn wisp_is_following(wisp: CinderWisp) -> bool {
+    let bit: u16 = 1u16 << wisp.follow_slot.to_u16()
+    (wisp.active_goal_mask & bit) != 0u16
+}
+
+/// Returns `true` when the orbit goal is currently active on `wisp`.
+pub fn wisp_is_orbiting(wisp: CinderWisp) -> bool {
+    let bit: u16 = 1u16 << wisp.orbit_slot.to_u16()
+    (wisp.active_goal_mask & bit) != 0u16
+}
+
+/// Updates `wisp.pose` in place from `wisp.phase` and `wisp.orbit_angle` with zero allocation.
+pub fn update_wisp_pose(mut wisp: CinderWisp) {
+    anim.pose_reset_bind(wisp.skeleton, mut wisp.pose)
+    let p: f32 = wisp.phase
+    let sp: f32 = std.f32.sin(p)
+    let cp: f32 = std.f32.cos(p)
+
+    wisp.pose.pos[BONE_ORB] = [0.0f32, 0.12f32 * sp, 0.0f32]
+    wisp.pose.rot[BONE_ORB] = anim.quat_from_euler_zyx(0.0f32, 0.15f32 * std.f32.sin(p * 0.5f32), 0.0f32)
+
+    wisp.pose.pos[BONE_HALO] = [0.0f32, 0.04f32 * std.f32.cos(p * 1.5f32), 0.0f32]
+    wisp.pose.rot[BONE_HALO] = anim.quat_from_euler_zyx(
+        0.22f32 * sp,
+        wisp.orbit_angle * 2.0f32,
+        0.14f32 * cp,
+    )
+
+    wisp.pose.rot[BONE_TAIL] = anim.quat_from_euler_zyx(-0.28f32 + 0.18f32 * sp, 0.25f32 * cp, 0.0f32)
+}
+
+/// Advances the Cinder Wisp's AI goals, position, velocity, and local pose for `dt_s` seconds.
+///
+/// Follows `owner` when horizontal/vertical distance exceeds `2.5` blocks and orbits gently
+/// once within `2.0` blocks. Returns `false` if `wisp.entity` is no longer alive.
+/// Strictly zero heap allocation.
+pub fn step_wisp(
+    mut wisp: CinderWisp,
+    mut world: ai.EntityWorld,
+    owner: marrow.Vec3d,
+    dt_s: f32,
+) -> bool {
+    let idx_opt: Option<u32> = ai.EntityWorld.index_of(world, wisp.entity)
+    let .Some(idx_u32) = idx_opt else {
+        return false
+    }
+    let idx: u64 = idx_u32.to_u64()
+    let dt: f32 = if std.f32.is_finite(dt_s) && dt_s > 0.0f32 { dt_s } else { 0.0f32 }
+
+    let wx: f64 = world.px[idx]
+    let wy: f64 = world.py[idx]
+    let wz: f64 = world.pz[idx]
+    let ox: f64 = owner.x - wx
+    let oy: f64 = owner.y - wy
+    let oz: f64 = owner.z - wz
+    let dist: f64 = std.f64.sqrt(ox * ox + oy * oy + oz * oz)
+
+    let follow_bit: u16 = 1u16 << wisp.follow_slot.to_u16()
+    let orbit_bit: u16 = 1u16 << wisp.orbit_slot.to_u16()
+    let can_start: u16 = orbit_bit
+    let can_continue: u16 = orbit_bit
+    if dist > WISP_FOLLOW_START_DIST {
+        can_start = can_start | follow_bit
+    }
+    if dist > WISP_FOLLOW_STOP_DIST {
+        can_continue = can_continue | follow_bit
+    }
+    wisp.active_goal_mask = ai.GoalRunner.update(mut wisp.goals, can_start, can_continue)
+
+    wisp.phase = math.rem_euclid_f32(wisp.phase + dt * 3.2f32, math.TAU)
+    wisp.orbit_angle = math.rem_euclid_f32(wisp.orbit_angle + dt * WISP_ORBIT_SPEED, math.TAU)
+
+    let following: bool = wisp_is_following(wisp)
+    let bob_y: f64 = (0.12f32 * std.f32.sin(wisp.phase)).to_f64()
+    let tx: f64 = if following {
+        owner.x
+    } else {
+        owner.x + std.f32.cos(wisp.orbit_angle).to_f64() * WISP_ORBIT_RADIUS
+    }
+    let ty: f64 = owner.y + WISP_ORBIT_HEIGHT + bob_y
+    let tz: f64 = if following {
+        owner.z
+    } else {
+        owner.z + std.f32.sin(wisp.orbit_angle).to_f64() * WISP_ORBIT_RADIUS
+    }
+
+    let dx: f64 = tx - wx
+    let dy: f64 = ty - wy
+    let dz: f64 = tz - wz
+    let rem: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let max_speed: f64 = if following { WISP_FOLLOW_SPEED.to_f64() } else { WISP_ORBIT_STEER_SPEED.to_f64() }
+    let max_step: f64 = max_speed * dt.to_f64()
+
+    let vx: f32 = 0.0f32
+    let vy: f32 = 0.0f32
+    let vz: f32 = 0.0f32
+    let nx: f64 = wx
+    let ny: f64 = wy
+    let nz: f64 = wz
+    if rem > 0.0001f64 && dt > 0.0f32 {
+        let step_len: f64 = if rem < max_step { rem } else { max_step }
+        let scale: f64 = step_len / rem
+        let mx: f64 = dx * scale
+        let my: f64 = dy * scale
+        let mz: f64 = dz * scale
+        nx = wx + mx
+        ny = wy + my
+        nz = wz + mz
+        let inv_dt: f64 = 1.0f64 / dt.to_f64()
+        vx = (mx * inv_dt).to_f32()
+        vy = (my * inv_dt).to_f32()
+        vz = (mz * inv_dt).to_f32()
+    }
+    let _: bool = ai.EntityWorld.set_vel(mut world, wisp.entity, vx, vy, vz)
+    let _: bool = ai.EntityWorld.set_pos(mut world, wisp.entity, nx, ny, nz)
+
+    update_wisp_pose(mut wisp)
+    true
+}
+
+/// Solves the 3-bone world/model-space `anim.Mat3x4` palette for `wisp` into `out_mats`.
+/// Returns the number of bones written (`3` when `out_mats.len() >= 3`). Strictly zero allocation.
+pub fn solve_wisp_palette(wisp: CinderWisp, mut out_mats: [anim.Mat3x4]) -> u32 {
+    anim.solve_world_palette(wisp.skeleton, wisp.pose, mut out_mats)
+}
+
+/// Updates `wisp`'s bob pose for `(phase, orbit_angle)` and solves its 3-bone `Mat3x4` palette.
+/// Strictly zero heap allocation.
+pub fn eval_wisp_palette(
+    mut wisp: CinderWisp,
+    phase: f32,
+    orbit_angle: f32,
+    mut out_mats: [anim.Mat3x4],
+) -> u32 {
+    wisp.phase = phase
+    wisp.orbit_angle = orbit_angle
+    update_wisp_pose(mut wisp)
+    anim.solve_world_palette(wisp.skeleton, wisp.pose, mut out_mats)
+}

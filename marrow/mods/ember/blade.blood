@@ -1,0 +1,290 @@
+namespace ember
+
+// Ember Blade: configurable melee weapon with deterministic damage via `marrow/combat`,
+// `.bcfg` persistence via `marrow/bcfg`, and a sweeping additive slash particle arc via
+// `marrow/particle`.
+
+/// Default Ember Blade slash arc color (opaque crimson `0xDC1F3AFF`).
+pub const DEFAULT_SLASH_RGBA: u32 = 0xDC1F3AFFu32
+
+/// Default burn duration applied on a damaging Ember Blade hit (ticks).
+pub const DEFAULT_BURN_TICKS: u16 = 80u16
+
+/// Default number of additive particles spawned per Ember Blade slash arc.
+pub const DEFAULT_PARTICLE_COUNT: u16 = 24u16
+
+/// Default base melee attack damage for the Ember Blade.
+pub const DEFAULT_BASE_DMG: f32 = 8.5f32
+
+/// Upper bound on configurable particles spawned per slash arc.
+pub const MAX_PARTICLE_COUNT: u16 = 256u16
+
+/// Atlas sprite ID assigned to Ember Blade slash arc particles.
+pub const SLASH_SPRITE_ID: u16 = 1u16
+
+/// Configuration key storing the slash arc hex color in `.bcfg` text.
+pub const CFG_KEY_SLASH_COLOR: str = "slash_color"
+
+/// Configuration key storing the burn duration (ticks) in `.bcfg` text.
+pub const CFG_KEY_BURN_TICKS: str = "burn_ticks"
+
+/// Configuration key storing the slash particle count in `.bcfg` text.
+pub const CFG_KEY_PARTICLE_COUNT: str = "particle_count"
+
+/// Configuration key storing the base melee damage in `.bcfg` text.
+pub const CFG_KEY_BASE_DMG: str = "base_dmg"
+
+priv const INV_2_POW_24: f32 = 0.000000059604644775390625f32
+priv const ARC_HALF_ANGLE_RAD: f32 = 1.04719755f32
+priv const ARC_RADIUS: f32 = 1.35f32
+priv const MAX_BASE_DMG: f64 = 1024.0f64
+
+/// Tunable configuration for the Ember Blade weapon and slash arc effect.
+@derive(Copy)
+pub struct BladeConfig {
+    /// Canonical `0xRRGGBBAA` color of the sweeping additive slash arc.
+    pub slash_rgba: u32 = DEFAULT_SLASH_RGBA
+    /// Burn ticks applied to a target on a damaging hit.
+    pub burn_ticks: u16 = DEFAULT_BURN_TICKS
+    /// Number of additive particles emitted per swing.
+    pub particle_count: u16 = DEFAULT_PARTICLE_COUNT
+    /// Base melee attack damage passed to `combat.attack_damage`.
+    pub base_dmg: f32 = DEFAULT_BASE_DMG
+}
+
+/// Returns the default `BladeConfig` (`0xDC1F3AFF`, `80` burn ticks, `24` particles, `8.5` dmg).
+pub fn BladeConfig.default() -> BladeConfig {
+    BladeConfig {}
+}
+
+/// Result returned by `on_attack` describing exact damage, burn, and emitted particles.
+@derive(Copy)
+pub struct AttackOutcome {
+    /// Unmitigated attack damage computed by `combat.attack_damage`.
+    pub raw_dmg: f32
+    /// Final health damage after armor and toughness mitigation.
+    pub final_dmg: f32
+    /// Armor durability damage reported by `combat.mitigate_damage`.
+    pub armor_dmg: u32
+    /// Burn ticks inflicted (`0` when `final_dmg <= 0`).
+    pub burn_ticks: u16
+    /// `true` when the swing qualified as a vanilla `1.5x` critical hit (`is_crit && cooldown01 > 0.9`).
+    pub is_crit: bool
+    /// Actual number of additive particles spawned into the pool.
+    pub particles_spawned: u16
+}
+
+priv fn hex_digit_upper(nibble: u32) -> u8 {
+    let n: u8 = (nibble & 0xFu32).to_u8()
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+/// Formats a canonical `0xRRGGBBAA` color as `#RRGGBB` when opaque, or `#RRGGBBAA` otherwise.
+pub fn format_rgba_hex(rgba: u32) -> str {
+    let opaque: bool = (rgba & 0xFFu32) == 0xFFu32
+    let digits: u32 = if opaque { 6u32 } else { 8u32 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + digits.to_u64())
+    out.push_byte('#')
+    let i: u32 = 0u32
+    while i < digits {
+        let shift: u32 = (7u32 - i) * 4u32
+        out.push_byte(hex_digit_upper(rgba >> shift))
+        i += 1u32
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "#DC1F3A",
+    }
+}
+
+/// Encodes `cfg` into canonical `.bcfg` text using `marrow/bcfg`.
+pub fn encode_config(cfg: BladeConfig) -> str {
+    let doc: bcfg.BcfgDoc = bcfg.BcfgDoc.new()
+    bcfg.BcfgDoc.set_header(mut doc, "Ember Blade configuration")
+    bcfg.BcfgDoc.set(mut doc, CFG_KEY_SLASH_COLOR, format_rgba_hex(cfg.slash_rgba))
+    bcfg.BcfgDoc.set_i64(mut doc, CFG_KEY_BURN_TICKS, cfg.burn_ticks.to_i64())
+    bcfg.BcfgDoc.set_i64(mut doc, CFG_KEY_PARTICLE_COUNT, cfg.particle_count.to_i64())
+    let safe_dmg: f64 = if std.f32.is_finite(cfg.base_dmg) && cfg.base_dmg >= 0.0f32 {
+        cfg.base_dmg.to_f64()
+    } else {
+        DEFAULT_BASE_DMG.to_f64()
+    }
+    bcfg.BcfgDoc.set_f64(mut doc, CFG_KEY_BASE_DMG, safe_dmg)
+    bcfg.encode(doc)
+}
+
+/// Decodes a `BladeConfig` from `.bcfg` text, falling back to defaults for missing or invalid keys.
+pub fn decode_config(src: str) -> BladeConfig {
+    let doc: bcfg.BcfgDoc = bcfg.parse(src)
+    let def: BladeConfig = BladeConfig.default()
+    let slash_rgba: u32 = bcfg.BcfgDoc.get_hex_u32_or(doc, CFG_KEY_SLASH_COLOR, def.slash_rgba)
+    let burn_ticks: u16 = bcfg.BcfgDoc.get_i64_clamped(
+        doc,
+        CFG_KEY_BURN_TICKS,
+        def.burn_ticks.to_i64(),
+        0i64,
+        65535i64,
+    ).to_u16()
+    let particle_count: u16 = bcfg.BcfgDoc.get_i64_clamped(
+        doc,
+        CFG_KEY_PARTICLE_COUNT,
+        def.particle_count.to_i64(),
+        0i64,
+        MAX_PARTICLE_COUNT.to_i64(),
+    ).to_u16()
+    let base_dmg: f32 = bcfg.BcfgDoc.get_f64_clamped(
+        doc,
+        CFG_KEY_BASE_DMG,
+        def.base_dmg.to_f64(),
+        0.0f64,
+        MAX_BASE_DMG,
+    ).to_f32()
+    BladeConfig {
+        slash_rgba: slash_rgba
+        burn_ticks: burn_ticks
+        particle_count: particle_count
+        base_dmg: base_dmg
+    }
+}
+
+priv fn finite_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+priv fn rng_unit(mut rng: u64) -> f32 {
+    let word: u64 = particle.splitmix64_next(mut rng)
+    (word >> 40u64).to_f32() * INV_2_POW_24
+}
+
+priv fn rng_signed(mut rng: u64) -> f32 {
+    rng_unit(mut rng) * 2.0f32 - 1.0f32
+}
+
+/// Evaluates an Ember Blade melee strike and spawns a deterministic sweeping arc of additive
+/// particles along the swing plane in `cfg.slash_rgba`.
+///
+/// Strictly zero heap allocation when `particles` is pre-allocated via `particle.ParticlePool.new`.
+/// `cfg.slash_rgba` affects only `col_start` (additive particles fade to `0x00000000`), so
+/// changing slash color with the same seed preserves every particle's position, velocity, age,
+/// size, and PRNG trajectory bit-for-bit.
+pub fn on_attack(
+    cfg: BladeConfig,
+    cooldown01: f32,
+    is_crit: bool,
+    target_armor: f32,
+    target_toughness: f32,
+    origin: marrow.Vec3d,
+    yaw: f32,
+    pitch: f32,
+    mut particles: particle.ParticlePool,
+    mut rng: u64,
+) -> AttackOutcome {
+    let c: f32 = math.clamp01(cooldown01)
+    let raw_dmg: f32 = combat.attack_damage(cfg.base_dmg, c, is_crit, 0.0f32, 0u32, 0u32, false)
+    let mit: combat.MitigationResult = combat.mitigate_damage(
+        raw_dmg,
+        target_armor,
+        target_toughness,
+        0u32,
+        0u32,
+        0u64,
+        0u64,
+        0.0f32,
+        false,
+        false,
+        false,
+    )
+    let actual_crit: bool = is_crit && c > 0.9f32
+    let burn: u16 = if mit.final_hp_dmg > 0.0f32 { cfg.burn_ticks } else { 0u16 }
+
+    // Construct swing basis from Minecraft yaw (0 = +Z south, 90 = -X west) and pitch (degrees).
+    let yaw_rad: f32 = finite_f32(yaw) * math.DEG_TO_RAD
+    let pitch_rad: f32 = math.clamp_f32(finite_f32(pitch), -89.9f32, 89.9f32) * math.DEG_TO_RAD
+    let cp: f32 = std.f32.cos(pitch_rad)
+    let sp: f32 = std.f32.sin(pitch_rad)
+    let sy: f32 = std.f32.sin(yaw_rad)
+    let cy: f32 = std.f32.cos(yaw_rad)
+    let fwd: math.V3 = math.v3_norm(math.v3(-sy * cp, -sp, cy * cp))
+    let right: math.V3 = math.v3_norm(math.v3_cross(fwd, math.v3(0.0f32, 1.0f32, 0.0f32)))
+    let up: math.V3 = math.v3_norm(math.v3_cross(right, fwd))
+
+    let tilt: f32 = if actual_crit { 0.38f32 } else { 0.24f32 }
+    let ct: f32 = std.f32.cos(tilt)
+    let st: f32 = std.f32.sin(tilt)
+    let plane_right: math.V3 = math.v3_add(math.v3_scale(right, ct), math.v3_scale(up, st))
+    let plane_up: math.V3 = math.v3_sub(math.v3_scale(up, ct), math.v3_scale(right, st))
+
+    let count: u32 = cfg.particle_count.to_u32()
+    let spawned: u32 = 0u32
+    let i: u32 = 0u32
+    while i < count {
+        let t: f32 = if count <= 1u32 {
+            0.5f32
+        } else {
+            i.to_f32() / (count - 1u32).to_f32()
+        }
+        let jitter_ang: f32 = rng_signed(mut rng) * 0.025f32
+        let jitter_rad: f32 = rng_signed(mut rng) * 0.06f32
+        let jitter_up: f32 = rng_signed(mut rng) * 0.04f32
+        let speed_scale: f32 = 0.85f32 + rng_unit(mut rng) * 0.35f32
+        let life: f32 = 0.22f32 + rng_unit(mut rng) * 0.14f32
+
+        let ang: f32 = math.lerp(-ARC_HALF_ANGLE_RAD, ARC_HALF_ANGLE_RAD, t) + jitter_ang
+        let ca: f32 = std.f32.cos(ang)
+        let sa: f32 = std.f32.sin(ang)
+
+        let radial: math.V3 = math.v3_add(math.v3_scale(fwd, ca), math.v3_scale(plane_right, sa))
+        let tangent: math.V3 = math.v3_add(math.v3_scale(fwd, -sa), math.v3_scale(plane_right, ca))
+        let radius: f32 = ARC_RADIUS + jitter_rad
+        let offset: math.V3 = math.v3_add(math.v3_scale(radial, radius), math.v3_scale(plane_up, jitter_up))
+
+        let px: f64 = origin.x + offset.x.to_f64()
+        let py: f64 = origin.y + offset.y.to_f64()
+        let pz: f64 = origin.z + offset.z.to_f64()
+
+        let out_speed: f32 = 1.6f32 * speed_scale
+        let tan_speed: f32 = 2.4f32 * speed_scale
+        let vel: math.V3 = math.v3_add(math.v3_scale(radial, out_speed), math.v3_scale(tangent, tan_speed))
+
+        // Peak ribbon thickness near the center of the swing arc, tapering cleanly at the tips.
+        let arc_env: f32 = 1.0f32 - std.f32.abs(t * 2.0f32 - 1.0f32)
+        let crit_boost: f32 = if actual_crit { 1.25f32 } else { 1.0f32 }
+        let size_start: f32 = (0.14f32 + 0.18f32 * arc_env) * crit_boost
+        let size_end: f32 = 0.02f32
+
+        if particle.ParticlePool.spawn(
+            mut particles,
+            px,
+            py,
+            pz,
+            vel.x,
+            vel.y,
+            vel.z,
+            life,
+            size_start,
+            size_end,
+            0.0f32,
+            4.0f32,
+            ang,
+            0.0f32,
+            cfg.slash_rgba,
+            0x00000000u32,
+            SLASH_SPRITE_ID,
+            particle.BlendKind.Additive,
+            255u8,
+        ) {
+            spawned += 1u32
+        }
+        i += 1u32
+    }
+
+    AttackOutcome {
+        raw_dmg: raw_dmg
+        final_dmg: mit.final_hp_dmg
+        armor_dmg: mit.armor_dmg
+        burn_ticks: burn
+        is_crit: actual_crit
+        particles_spawned: spawned.to_u16()
+    }
+}

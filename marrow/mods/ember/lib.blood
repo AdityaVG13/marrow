@@ -1,0 +1,112 @@
+namespace ember
+
+// Ember: flagship tutorial and showcase mod for Marrow (`marrowmc.com`).
+//
+// Wires together declarative content (`defs.blood`), the Ember Blade (`blade.blood`),
+// the data-driven Ember Forge (`forge.blood`), and the Cinder Wisp companion (`wisp.blood`)
+// across `.Init`, `.ServerTick`, `.ClientTick`, and `.Hud2d`.
+
+/// Contract version for the `ember` mod package.
+pub const EMBER_VERSION: u32 = 1u32
+
+/// Fixed simulation tick duration in seconds (`20 Hz`).
+pub const TICK_DT_S: f32 = 0.05f32
+
+/// Default keybind toggling the compact Ember status HUD overlay (`F6`).
+pub const HUD_TOGGLE_KEY: u32 = marrow.KEY_F6
+
+/// Host configuration key storing serialized `BladeConfig` `.bcfg` text.
+pub const HOST_CFG_KEY: str = "ember.blade"
+
+/// Default pre-allocated particle capacity for slash arc bursts.
+pub const DEFAULT_PARTICLE_CAP: u32 = 128u32
+
+/// Mutable runtime state owned by the Ember showcase mod.
+pub struct EmberState {
+    /// Active Ember Blade configuration (loaded via `marrow/bcfg`).
+    pub blade_cfg: BladeConfig
+    /// Indexed forge smelting recipes.
+    pub recipes: craft.RecipeIndex
+    /// Active showcase Ember Forge instance.
+    pub forge: EmberForge
+    /// Most recent forge tick outcome.
+    pub last_forge_tick: ForgeTick
+    /// Entity world hosting the companion Cinder Wisp.
+    pub entities: ai.EntityWorld
+    /// Companion Cinder Wisp entity controller and 3-bone rig.
+    pub wisp: CinderWisp
+    /// Pre-allocated GPU-ready slash arc particle pool.
+    pub particles: particle.ParticlePool
+    /// Registered `/ember` command tree.
+    pub commands: cmd.CmdTree
+    /// Monotonic deterministic PRNG state shared across blade swings.
+    pub rng: u64
+    /// Monotonic server tick counter.
+    pub server_ticks: u64
+    /// Whether the compact Ember HUD overlay is currently visible.
+    pub hud_open: bool
+}
+
+/// Creates a fresh `EmberState` with default blade config, recipes, forge, wisp, and commands.
+pub fn EmberState.new() -> EmberState {
+    let entities: ai.EntityWorld = ai.EntityWorld.new(8u64)
+    let wisp: CinderWisp = spawn_wisp(mut entities, 0i32, 1.6f64, 1.35f64, 0.0f64)
+    EmberState {
+        blade_cfg: BladeConfig.default()
+        recipes: build_recipe_index()
+        forge: EmberForge.new()
+        last_forge_tick: ForgeTick.Idle
+        entities: move entities
+        wisp: move wisp
+        particles: particle.ParticlePool.new(DEFAULT_PARTICLE_CAP)
+        commands: build_command_tree()
+        rng: 42u64
+        server_ticks: 0u64
+        hud_open: false
+    }
+}
+
+/// Initializes Ember by loading any persisted `BladeConfig` from host config (`.Init`).
+pub fn on_init(mut st: EmberState) needs { marrow.Host } {
+    let raw: str = marrow.Host.cfg(HOST_CFG_KEY, "")
+    if raw.len() > 0u64 {
+        st.blade_cfg = decode_config(raw)
+    }
+    marrow.Host.log(marrow.LogLevel.Info, "ember initialized")
+}
+
+/// Advances the Ember Forge and Cinder Wisp companion by one fixed `20 Hz` tick (`.ServerTick`).
+pub fn on_server_tick(mut st: EmberState) needs { marrow.Host } {
+    st.server_ticks += 1u64
+    st.last_forge_tick = EmberForge.tick(mut st.forge, st.recipes)
+    let owner: marrow.Vec3d = marrow.Host.pos()
+    let _: bool = step_wisp(mut st.wisp, mut st.entities, owner, TICK_DT_S)
+}
+
+/// Toggles the HUD overlay on `HUD_TOGGLE_KEY` and steps active slash particles (`.ClientTick`).
+pub fn on_client_tick(mut st: EmberState) needs { marrow.Host } {
+    if marrow.Host.tapped(HUD_TOGGLE_KEY) {
+        st.hud_open = !st.hud_open
+    }
+    particle.ParticlePool.step(mut st.particles, TICK_DT_S)
+}
+
+/// Draws a crisp integer-aligned Ember status plate when `st.hud_open` is `true` (`.Hud2d`).
+pub fn on_hud(st: EmberState) needs { marrow.Ui } {
+    if !st.hud_open {
+        return
+    }
+    if !marrow.Ui.panel("ember:hud", "Ember", marrow.rect(8.0f32, 8.0f32, 184.0f32, 72.0f32)) {
+        return
+    }
+    let hex: str = format_rgba_hex(st.blade_cfg.slash_rgba)
+    let energy: i64 = EmberForge.energy_stored(st.forge)
+    marrow.Ui.text("ember:hud:slash", "Slash ${hex}", 16.0f32, 32.0f32, st.blade_cfg.slash_rgba)
+    marrow.Ui.text(
+        "ember:hud:forge",
+        "Forge ${st.forge.progress}/${st.forge.total_ticks} (${energy} E)",
+        16.0f32,
+        50.0f32,
+        0xE6E6E6FFu32,
+    )
+}

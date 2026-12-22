@@ -1,0 +1,200 @@
+namespace refinedstorage
+
+// Phase 2 per-player `SecurityManager` and `SecurityCard` permission model.
+// Inspired by `refinedmods/refinedstorage2` (MIT; unofficial Marrow port).
+
+/// Empty permission bitmask granting no permissions.
+pub const PERM_NONE: u8 = 0u8
+
+/// Permission bit allowing insertion of resources into the network.
+pub const PERM_INSERT: u8 = 1u8
+
+/// Permission bit allowing extraction of resources from the network.
+pub const PERM_EXTRACT: u8 = 2u8
+
+/// Permission bit allowing starting and canceling autocrafting tasks.
+pub const PERM_AUTOCRAFT: u8 = 4u8
+
+/// Permission bit allowing opening and modifying network block configurations.
+pub const PERM_MODIFY: u8 = 8u8
+
+/// Permission bit allowing placing and breaking network blocks.
+pub const PERM_BUILD: u8 = 16u8
+
+/// Permission bit allowing editing security managers and cards.
+pub const PERM_SECURITY: u8 = 32u8
+
+/// Bitmask combining all six defined permissions (`1 | 2 | 4 | 8 | 16 | 32 = 63`).
+pub const PERM_ALL: u8 = 63u8
+
+/// Per-player permission override stored inside a `SecurityManager`.
+@derive(Copy, Eq)
+pub struct SecurityCard {
+    /// Upper 64 bits of the target player's 128-bit UUID.
+    pub uuid_hi: u64
+    /// Lower 64 bits of the target player's 128-bit UUID.
+    pub uuid_lo: u64
+    /// Explicit permission bitmask (bits `0..5`) overriding `SecurityManager.default_mask`.
+    pub perm_mask: u8
+}
+
+/// Network access controller assigning `PERM_ALL` to its owner, explicit masks to card holders,
+/// and `default_mask` to all other players while active.
+pub struct SecurityManager {
+    /// Upper 64 bits of the network owner's 128-bit UUID.
+    pub owner_hi: u64
+    /// Lower 64 bits of the network owner's 128-bit UUID.
+    pub owner_lo: u64
+    /// Fallback permission bitmask applied to non-owner players without a matching card.
+    pub default_mask: u8
+    /// When `false`, security enforcement is bypassed and every permission check succeeds.
+    pub active: bool
+    /// Per-player override cards.
+    pub cards: Vec<SecurityCard>
+}
+
+/// Creates a `SecurityCard` with `perm_mask` masked to `PERM_ALL`.
+pub fn SecurityCard.new(uuid_hi: u64, uuid_lo: u64, perm_mask: u8) -> SecurityCard {
+    SecurityCard {
+        uuid_hi: uuid_hi
+        uuid_lo: uuid_lo
+        perm_mask: perm_mask & PERM_ALL
+    }
+}
+
+/// Creates a `SecurityManager` pre-sized to hold `card_cap` cards without reallocating.
+pub fn SecurityManager.with_capacity(
+    owner_hi: u64,
+    owner_lo: u64,
+    default_mask: u8,
+    active: bool,
+    card_cap: u64,
+) -> SecurityManager {
+    SecurityManager {
+        owner_hi: owner_hi
+        owner_lo: owner_lo
+        default_mask: default_mask & PERM_ALL
+        active: active
+        cards: Vec.with_capacity<SecurityCard>(card_cap)
+    }
+}
+
+/// Creates an empty `SecurityManager` for `(owner_hi, owner_lo)`.
+pub fn SecurityManager.new(
+    owner_hi: u64,
+    owner_lo: u64,
+    default_mask: u8,
+    active: bool,
+) -> SecurityManager {
+    SecurityManager.with_capacity(owner_hi, owner_lo, default_mask, active, 0u64)
+}
+
+/// Returns `true` when `(uuid_hi, uuid_lo)` matches the owner of `mgr`.
+pub fn SecurityManager.is_owner(mgr: SecurityManager, uuid_hi: u64, uuid_lo: u64) -> bool {
+    mgr.owner_hi == uuid_hi && mgr.owner_lo == uuid_lo
+}
+
+/// Returns the number of installed `SecurityCard`s.
+pub fn SecurityManager.card_count(mgr: SecurityManager) -> u64 {
+    mgr.cards.len()
+}
+
+/// Returns the index of the first card matching `(uuid_hi, uuid_lo)`, or `.None`.
+pub fn SecurityManager.find_card(
+    mgr: SecurityManager,
+    uuid_hi: u64,
+    uuid_lo: u64,
+) -> Option<u64> {
+    let n: u64 = mgr.cards.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: SecurityCard = mgr.cards[i]
+        if c.uuid_hi == uuid_hi && c.uuid_lo == uuid_lo {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Inserts `card` or updates the existing card matching its player UUID in place.
+pub fn SecurityManager.set_card(mut mgr: SecurityManager, card: SecurityCard) {
+    let clean: SecurityCard = SecurityCard {
+        uuid_hi: card.uuid_hi
+        uuid_lo: card.uuid_lo
+        perm_mask: card.perm_mask & PERM_ALL
+    }
+    if SecurityManager.find_card(mgr, clean.uuid_hi, clean.uuid_lo) is .Some(idx) {
+        mgr.cards[idx] = clean
+        return
+    }
+    mgr.cards.push(clean)
+}
+
+/// Removes the card matching `(uuid_hi, uuid_lo)` while preserving the relative order of remaining
+/// cards. Returns `true` if a card was removed.
+pub fn SecurityManager.remove_card(
+    mut mgr: SecurityManager,
+    uuid_hi: u64,
+    uuid_lo: u64,
+) -> bool {
+    let found: u64 = match SecurityManager.find_card(mgr, uuid_hi, uuid_lo) {
+        .Some(idx) => idx,
+        .None => return false,
+    }
+    let last: u64 = mgr.cards.len() - 1u64
+    let i: u64 = found
+    while i < last {
+        mgr.cards[i] = mgr.cards[i + 1u64]
+        i += 1u64
+    }
+    let _: Option<SecurityCard> = try {
+        .Some(mgr.cards.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    true
+}
+
+/// Replaces `mgr.default_mask` (masked to `PERM_ALL`).
+pub fn SecurityManager.set_default_mask(mut mgr: SecurityManager, mask: u8) {
+    mgr.default_mask = mask & PERM_ALL
+}
+
+/// Computes the effective permission bitmask (`0..=63`) for `(uuid_hi, uuid_lo)` with zero heap
+/// allocations.
+///
+/// Inactive managers and the owner always resolve to `PERM_ALL`. Otherwise a matching card
+/// overrides `mgr.default_mask`.
+pub fn effective_perms(mgr: SecurityManager, uuid_hi: u64, uuid_lo: u64) -> u8 {
+    if !mgr.active {
+        return PERM_ALL
+    }
+    if mgr.owner_hi == uuid_hi && mgr.owner_lo == uuid_lo {
+        return PERM_ALL
+    }
+    let n: u64 = mgr.cards.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: SecurityCard = mgr.cards[i]
+        if c.uuid_hi == uuid_hi && c.uuid_lo == uuid_lo {
+            return c.perm_mask & PERM_ALL
+        }
+        i += 1u64
+    }
+    mgr.default_mask & PERM_ALL
+}
+
+/// Returns `true` if `(uuid_hi, uuid_lo)` holds every bit requested in `bit`.
+///
+/// - When `mgr.active` is `false`, always returns `true`.
+/// - The owner always holds `PERM_ALL` (even if an override card exists with fewer bits).
+/// - A matching `SecurityCard` completely overrides `mgr.default_mask` (including `0`).
+/// - Zero heap allocations.
+pub fn has_perm(mgr: SecurityManager, uuid_hi: u64, uuid_lo: u64, bit: u8) -> bool {
+    if !mgr.active {
+        return true
+    }
+    let mask: u8 = effective_perms(mgr, uuid_hi, uuid_lo)
+    (mask & bit) == bit
+}
