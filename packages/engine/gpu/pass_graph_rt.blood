@@ -5134,20 +5134,24 @@ priv fn pgr_find_subslice(hay: [u8], needle: [u8]) -> u64 {
     hay.len()
 }
 
-/// Finalizes upgraded GLSL Core source from `glsl.upgrade_to_core`:
+/// Finalizes upgraded GLSL Core source from `glsl.upgrade_to_core` with opt-in PBR capability macros:
 /// 1. Injects `#ifndef`-guarded standard OptiFine/Iris macros (`texelFetch2D`, `MC_VERSION`,
 ///    `MC_GL_VERSION`, `MC_GLSL_VERSION`, `MC_RENDER_QUALITY`, `MC_SHADOW_QUALITY`,
-///    `MC_HAND_DEPTH`, `MC_NORMAL_MAP`, `MC_SPECULAR_MAP`) directly after `#version`.
-/// 2. For fullscreen vertex shaders, leaves an existing `#define marrow_QuadPos` (emitted
+///    `MC_HAND_DEPTH`) directly after `#version`.
+/// 2. Injects `#ifndef`-guarded `MC_NORMAL_MAP` and `MC_SPECULAR_MAP` only when the
+///    corresponding flag in `pbr` is `true`, the macro is referenced in `src`, and the guard
+///    block is not already present (leaving `normals` and `specular` samplers untouched).
+/// 3. For fullscreen vertex shaders, leaves an existing `#define marrow_QuadPos` (emitted
 ///    by `glsl.upgrade_to_core`) untouched, and rewrites a legacy
 ///    `layout(location = 0) in vec2 marrow_QuadPos;` into a `gl_VertexID`-indexed oversized
 ///    triangle (`(0,0), (2,0), (0,2)`) so `GlDispatch.draw_fullscreen` (3 vertices on an
 ///    empty VAO) covers the full viewport under `m4_ortho(0, 1, 0, 1, -1, 1)` without a VBO.
-pub fn finalize_upgraded_glsl_core(
+pub fn finalize_upgraded_glsl_core_with_pbr(
     src: str,
     stage: glsl.GlslStage,
     is_fullscreen: bool,
     target_version: u16,
+    pbr: glsl.PbrMapMacros,
 ) -> str {
     let raw: [u8] = src
     let n: u64 = raw.len()
@@ -5179,8 +5183,20 @@ pub fn finalize_upgraded_glsl_core(
     out.push_str("#ifndef MC_RENDER_QUALITY\n#define MC_RENDER_QUALITY 1.0\n#endif\n")
     out.push_str("#ifndef MC_SHADOW_QUALITY\n#define MC_SHADOW_QUALITY 1.0\n#endif\n")
     out.push_str("#ifndef MC_HAND_DEPTH\n#define MC_HAND_DEPTH 0.125\n#endif\n")
-    out.push_str("#ifndef MC_NORMAL_MAP\n#define MC_NORMAL_MAP\n#endif\n")
-    out.push_str("#ifndef MC_SPECULAR_MAP\n#define MC_SPECULAR_MAP\n#endif\n")
+    let nm_guard: str = "#ifndef MC_NORMAL_MAP\n#define MC_NORMAL_MAP\n#endif\n"
+    if pbr.normal_map
+        && pgr_find_subslice(raw, "MC_NORMAL_MAP") < n
+        && pgr_find_subslice(raw, nm_guard) == n
+    {
+        out.push_str(nm_guard)
+    }
+    let sm_guard: str = "#ifndef MC_SPECULAR_MAP\n#define MC_SPECULAR_MAP\n#endif\n"
+    if pbr.specular_map
+        && pgr_find_subslice(raw, "MC_SPECULAR_MAP") < n
+        && pgr_find_subslice(raw, sm_guard) == n
+    {
+        out.push_str(sm_guard)
+    }
     if pgr_find_subslice(raw, "MC_RENDER_STAGE_") < n {
         out.push_str("#ifndef MC_RENDER_STAGE_NONE\n#define MC_RENDER_STAGE_NONE 0\n#endif\n")
         out.push_str("#ifndef MC_RENDER_STAGE_SKY\n#define MC_RENDER_STAGE_SKY 1\n#endif\n")
@@ -5223,6 +5239,18 @@ pub fn finalize_upgraded_glsl_core(
     }
     out.push_bytes(rest)
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Finalizes upgraded GLSL Core source from `glsl.upgrade_to_core` with `MC_NORMAL_MAP` and
+/// `MC_SPECULAR_MAP` disabled by default (`glsl.PbrMapMacros.none()`), matching vanilla
+/// rendering when no PBR resource-pack texture map is attached.
+pub fn finalize_upgraded_glsl_core(
+    src: str,
+    stage: glsl.GlslStage,
+    is_fullscreen: bool,
+    target_version: u16,
+) -> str {
+    finalize_upgraded_glsl_core_with_pbr(src, stage, is_fullscreen, target_version, glsl.PbrMapMacros.none())
 }
 
 /// Extracts `(near, far)` clip planes from a standard OpenGL right-handed perspective
@@ -5775,12 +5803,14 @@ pub struct PassGraphRuntime {
     priv aux_cleared_once: bool,
     /// Target dimension ID from `CompiledPassGraph.dim_id` (`0` Overworld, `-1` Nether, `1` End).
     priv dim_id: i32,
-    /// Bitmask of `FramePhase.rank` values (`.Prepare` / `.Begin`) already run before host geometry this frame.
+    /// Bitmask of `FramePhase.rank` values (`.ShadowComp` / `.Prepare` / `.Begin`) already run before host geometry this frame.
     priv pre_geom_phases_done: u8,
     /// Bitmask of `colortex0..15` indices cleared by pre-geometry passes this frame.
     priv pre_geom_cleared_color: u16,
     /// `true` when pre-geometry execution already evaluated `custom_uniforms` for this frame.
     priv pre_geom_custom_evaluated: bool,
+    /// `true` when pre-geometry execution already ran the post-shadow depth snapshot and mipmap refresh this frame.
+    priv pre_geom_shadow_finalized: bool,
 }
 
 /// Creates an empty, uncompiled `PassGraphRuntime` with zero allocated OpenGL handles.
@@ -5823,6 +5853,7 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         pre_geom_phases_done: 0u8,
         pre_geom_cleared_color: 0u16,
         pre_geom_custom_evaluated: false,
+        pre_geom_shadow_finalized: false,
     }
 }
 
@@ -6912,20 +6943,23 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     pgr_reset_pre_geom(mut rt)
 }
 
-/// Compiles `graph` into OpenGL Core shader programs and allocates lazy render targets
-/// for `(view_w, view_h)`.
+/// Compiles `graph` into OpenGL Core shader programs with explicit PBR capability macros
+/// `pbr` and allocates lazy render targets for `(view_w, view_h)`.
 ///
-/// Runs `glsl.upgrade_to_core_for_stage` on every vertex, fragment, and optional geometry stage,
-/// binds extracted `layout(binding = N)` and declared sampler uniforms once at link time
-/// (zero per-frame string lookups), parses `colortexNClear` / `colortexNClearColor`
-/// directives, and optionally generates a deterministic procedural `noisetex`.
-/// Destroys any prior runtime state and rolls back with zero leaked handles on failure.
-pub fn PassGraphRuntime.compile_graph(
+/// Runs `glsl.upgrade_to_core_with_pbr` (using `glsl.gbuffer_vertex_layout_for_stage`) on every
+/// vertex, fragment, and optional geometry stage, binds extracted `layout(binding = N)` and
+/// declared sampler uniforms once at link time (zero per-frame string lookups), parses
+/// `colortexNClear` / `colortexNClearColor` directives, and optionally generates a deterministic
+/// procedural `noisetex`. Leaves `normals` and `specular` sampler declarations intact even when
+/// `pbr` is disabled. Destroys any prior runtime state and rolls back with zero leaked handles
+/// on failure.
+pub fn PassGraphRuntime.compile_graph_with_pbr(
     mut rt: PassGraphRuntime,
     graph: glsl.CompiledPassGraph,
     view_w: u32,
     view_h: u32,
     opts: CompileGraphOpts,
+    pbr: glsl.PbrMapMacros,
 ) -> bool needs { gl_api.GlDispatch } {
     PassGraphRuntime.destroy(mut rt)
     rt.last_error = ""
@@ -7018,13 +7052,14 @@ pub fn PassGraphRuntime.compile_graph(
 
             let phase: FramePhase = FramePhase.from_pass(pass.kind, pass.stage)
             let is_fs: bool = FramePhase.is_fullscreen(phase)
+            let layout: glsl.GbufferVertexLayout = glsl.gbuffer_vertex_layout_for_stage(pass.stage)
             let uopts: glsl.UpgradeOpts = glsl.UpgradeOpts {
                 target_version: opts.target_glsl_version,
                 draw_buffers: pass.draw_buffers,
                 strip_layout_binding: opts.strip_layout_binding,
                 is_fullscreen_pass: is_fs,
             }
-            let v_res: glsl.UpgradeResult = glsl.upgrade_to_core_for_stage(pass.vertex_src, pass.stage, .Vertex, uopts)
+            let v_res: glsl.UpgradeResult = glsl.upgrade_to_core_with_pbr(pass.vertex_src, .Vertex, uopts, layout, pbr)
             v_res.source = finalize_upgraded_glsl_core(v_res.source, .Vertex, is_fs, opts.target_glsl_version)
             let f_uopts: glsl.UpgradeOpts = glsl.UpgradeOpts {
                 target_version: opts.target_glsl_version,
@@ -7032,7 +7067,7 @@ pub fn PassGraphRuntime.compile_graph(
                 strip_layout_binding: opts.strip_layout_binding,
                 is_fullscreen_pass: false,
             }
-            let f_res: glsl.UpgradeResult = glsl.upgrade_to_core_for_stage(pass.fragment_src, pass.stage, .Fragment, f_uopts)
+            let f_res: glsl.UpgradeResult = glsl.upgrade_to_core_with_pbr(pass.fragment_src, .Fragment, f_uopts, layout, pbr)
             f_res.source = finalize_upgraded_glsl_core(f_res.source, .Fragment, false, opts.target_glsl_version)
 
             let wi: u64 = 0u64
@@ -7057,7 +7092,7 @@ pub fn PassGraphRuntime.compile_graph(
                     strip_layout_binding: opts.strip_layout_binding,
                     is_fullscreen_pass: false,
                 }
-                let g_res: glsl.UpgradeResult = glsl.upgrade_to_core_for_stage(gsrc, pass.stage, .Geometry, g_uopts)
+                let g_res: glsl.UpgradeResult = glsl.upgrade_to_core_with_pbr(gsrc, .Geometry, g_uopts, layout, pbr)
                 wi = 0u64
                 while wi < g_res.warnings.len() {
                     rt.warnings.push(g_res.warnings[wi].clone())
@@ -7367,6 +7402,23 @@ pub fn PassGraphRuntime.compile_graph(
         }
     }
     true
+}
+
+/// Compiles `graph` into OpenGL Core shader programs and allocates lazy render targets
+/// for `(view_w, view_h)` with `MC_NORMAL_MAP` and `MC_SPECULAR_MAP` disabled by default
+/// (`glsl.PbrMapMacros.none()`), matching vanilla rendering when no PBR resource-pack texture
+/// map is attached.
+///
+/// Delegates to `PassGraphRuntime.compile_graph_with_pbr`. Destroys any prior runtime state and
+/// rolls back with zero leaked handles on failure.
+pub fn PassGraphRuntime.compile_graph(
+    mut rt: PassGraphRuntime,
+    graph: glsl.CompiledPassGraph,
+    view_w: u32,
+    view_h: u32,
+    opts: CompileGraphOpts,
+) -> bool needs { gl_api.GlDispatch } {
+    PassGraphRuntime.compile_graph_with_pbr(mut rt, graph, view_w, view_h, opts, glsl.PbrMapMacros.none())
 }
 
 /// Allocates or reallocates lazy render targets and pre-baked pass FBOs for `(view_w, view_h)`.
@@ -8050,6 +8102,19 @@ priv fn pgr_reset_pre_geom(mut rt: PassGraphRuntime) {
     rt.pre_geom_phases_done = 0u8
     rt.pre_geom_cleared_color = 0u16
     rt.pre_geom_custom_evaluated = false
+    rt.pre_geom_shadow_finalized = false
+}
+
+priv fn pgr_finalize_shadow_pass(
+    rt: PassGraphRuntime,
+    mut stats: FrameExecStats,
+) needs { gl_api.GlDispatch } {
+    if rt.pool.shadow_fbo != 0u32 && rt.shadowtex1_fbo != 0u32 && rt.pool.shadow_res > 0u32 {
+        let sr: i32 = rt.pool.shadow_res.to_i32()
+        gl_api.GlDispatch.blit_depth(rt.pool.shadow_fbo, rt.shadowtex1_fbo, sr, sr)
+        stats.shadow_depth_blits += 1u32
+    }
+    let _: u32 = generate_shadow_mipmaps(rt.pool, rt.mipmaps)
 }
 
 priv fn pgr_pass_is_live(rt: PassGraphRuntime, idx: u64) -> bool {
@@ -8138,9 +8203,11 @@ priv fn pgr_pass_overlaps_color_masks(
 
 /// Executes all compiled passes belonging to a single `FramePhase` inside one
 /// `save_state` / `restore_state` firewall with zero per-frame uniform name lookups.
-/// Calling this for `.Prepare` or `.Begin` records the completed phase and cleared
-/// `colortex` mask so a following `execute_frame` with `host_geometry_rendered = true`
-/// omits replaying it.
+/// Calling this in canonical order across pre-geometry phases (`.ShadowComp`, `.Prepare`,
+/// `.Begin`) reuses the recorded first-write `colortex` clear mask and custom-uniform
+/// evaluation within the same frame (matching `execute_pre_geometry`), and records completion
+/// so a following `execute_frame` with `host_geometry_rendered = true` omits replaying it.
+/// Repeating an already-completed or earlier pre-geometry phase starts a fresh frame state.
 pub fn PassGraphRuntime.execute_phase(
     mut rt: PassGraphRuntime,
     phase: FramePhase,
@@ -8151,11 +8218,20 @@ pub fn PassGraphRuntime.execute_phase(
     if !rt.compiled || !rt.targets_ready {
         return move stats
     }
+    let phase_rank: u8 = FramePhase.rank(phase)
+    let phase_bit: u8 = 1u8 << phase_rank
+    let is_pre_phase: bool = phase == .ShadowComp || phase == .Prepare || phase == .Begin
+    if phase == .Shadow || (is_pre_phase && (rt.pre_geom_phases_done >> phase_rank) != 0u8) {
+        pgr_reset_pre_geom(mut rt)
+    }
+    let reuse_pre: bool = is_pre_phase && rt.pre_geom_phases_done != 0u8
     gl_api.GlDispatch.save_state()
     pgr_upload_frame_ubos(mut rt, frame)
-    pgr_eval_custom_uniforms(mut rt, frame)
+    if !(reuse_pre && rt.pre_geom_custom_evaluated) {
+        pgr_eval_custom_uniforms(mut rt, frame)
+    }
     let cur_alpha: f32 = frame.alpha_test_ref
-    let cleared_color: u16 = 0u16
+    let cleared_color: u16 = if reuse_pre { rt.pre_geom_cleared_color } else { 0u16 }
     let cleared_sc: u8 = 0u8
     let cleared_sd: bool = false
     let cleared_shd: bool = false
@@ -8185,8 +8261,8 @@ pub fn PassGraphRuntime.execute_phase(
         }
         oi += 1u64
     }
-    if phase == .Prepare || phase == .Begin {
-        rt.pre_geom_phases_done = rt.pre_geom_phases_done | (1u8 << FramePhase.rank(phase))
+    if is_pre_phase {
+        rt.pre_geom_phases_done = rt.pre_geom_phases_done | phase_bit
         rt.pre_geom_cleared_color = rt.pre_geom_cleared_color | cleared_color
         rt.pre_geom_custom_evaluated = true
     }
@@ -8198,13 +8274,16 @@ pub fn PassGraphRuntime.execute_phase(
     stats
 }
 
-/// Executes pre-geometry `.Prepare` and `.Begin` passes in canonical phase order inside one
-/// `save_state` / `restore_state` firewall before the host renders `.Gbuffers` geometry.
+/// Executes post-shadow finalization (`shadowtex0 -> shadowtex1` snapshot and shadow mipmap
+/// refresh) and pre-geometry `.ShadowComp`, `.Prepare`, and `.Begin` passes in canonical
+/// phase order inside one `save_state` / `restore_state` firewall after host shadow rendering
+/// and before the host renders `.Gbuffers` geometry.
 ///
-/// Shares per-frame `colortex` clear tracking across `.Prepare` and `.Begin` and records the
-/// completed phases, cleared `colortex` mask, and custom-uniform evaluation so the following
-/// `execute_frame` call with `inputs.host_geometry_rendered = true` omits replaying them and
-/// preserves their initialized targets.
+/// Shares per-frame `colortex` clear tracking and custom-uniform evaluation across pre-geometry
+/// passes and records completion (reset on `execute_frame`, `destroy`, and `resize`) so the
+/// following `execute_frame` call with `inputs.host_geometry_rendered = true` skips repeating
+/// the shadow snapshot, shadow mipmaps, and completed pre-geometry passes while preserving their
+/// initialized targets.
 pub fn PassGraphRuntime.execute_pre_geometry(
     mut rt: PassGraphRuntime,
     frame: StdUniformFrame,
@@ -8214,58 +8293,109 @@ pub fn PassGraphRuntime.execute_pre_geometry(
     if !rt.compiled || !rt.targets_ready {
         return move stats
     }
-    let has_pre: bool = false
+    let sc_bit: u8 = 1u8 << FramePhase.rank(.ShadowComp)
+    let prep_bit: u8 = 1u8 << FramePhase.rank(.Prepare)
+    let begin_bit: u8 = 1u8 << FramePhase.rank(.Begin)
+    let has_shadow: bool = false
+    let has_any_fs: bool = false
+    let has_pending_fs: bool = false
     let ci: u64 = 0u64
     while ci < rt.phase_order.len() {
         let ph: FramePhase = rt.passes[rt.phase_order[ci]].phase
-        if ph == .Prepare || ph == .Begin {
-            has_pre = true
-            break
+        if ph == .Shadow {
+            has_shadow = true
+        } else if ph == .ShadowComp || ph == .Prepare || ph == .Begin {
+            has_any_fs = true
+            let pbit: u8 = 1u8 << FramePhase.rank(ph)
+            if (rt.pre_geom_phases_done & pbit) == 0u8 {
+                has_pending_fs = true
+            }
         }
         ci += 1u64
     }
-    if !has_pre {
+    if !has_shadow && !has_any_fs {
         pgr_reset_pre_geom(mut rt)
         return move stats
     }
+    let did_shadow_blit: bool = rt.pre_geom_shadow_finalized
+    if (!has_shadow || did_shadow_blit) && !has_pending_fs {
+        rt.pre_geom_phases_done = rt.pre_geom_phases_done | sc_bit | prep_bit | begin_bit
+        return move stats
+    }
     gl_api.GlDispatch.save_state()
-    pgr_upload_frame_ubos(mut rt, frame)
-    pgr_eval_custom_uniforms(mut rt, frame)
+    if has_pending_fs {
+        pgr_upload_frame_ubos(mut rt, frame)
+        if !rt.pre_geom_custom_evaluated {
+            pgr_eval_custom_uniforms(mut rt, frame)
+        }
+    }
     let cur_alpha: f32 = frame.alpha_test_ref
-    let cleared_color: u16 = 0u16
+    let cleared_color: u16 = rt.pre_geom_cleared_color
     let cleared_sc: u8 = 0u8
     let cleared_sd: bool = false
     let cleared_shd: bool = false
     let active_samplers: u32 = 0u32
     let last_rank: u8 = 0u8
     let has_last: bool = false
+    let saw_shadow: bool = false
     let oi: u64 = 0u64
     while oi < rt.phase_order.len() {
         let idx: u64 = rt.phase_order[oi]
         let phase: FramePhase = rt.passes[idx].phase
-        if phase == .Prepare || phase == .Begin {
-            pgr_dispatch_single_pass(
-                mut rt,
-                idx,
-                frame,
-                inputs,
-                frame.alpha_test_ref,
-                mut cur_alpha,
-                mut cleared_color,
-                mut cleared_sc,
-                mut cleared_sd,
-                mut cleared_shd,
-                mut active_samplers,
-                mut stats,
-                mut last_rank,
-                mut has_last,
-            )
+        let rank: u8 = FramePhase.rank(phase)
+        if saw_shadow && !did_shadow_blit && rank > 0u8 {
+            pgr_finalize_shadow_pass(rt, mut stats)
+            did_shadow_blit = true
+        }
+        if phase == .Shadow {
+            saw_shadow = true
+            if pgr_pass_is_live(rt, idx) {
+                if rt.pool.shadowtex[0u64] != 0u32 {
+                    cleared_shd = true
+                }
+                let sc_i: u8 = 0u8
+                while sc_i < 2u8 {
+                    if rt.pool.shadowcolor[sc_i.to_u64()] != 0u32 {
+                        cleared_sc = cleared_sc | (1u8 << sc_i)
+                    }
+                    sc_i += 1u8
+                }
+            }
+        } else if phase == .ShadowComp || phase == .Prepare || phase == .Begin {
+            let pbit: u8 = 1u8 << rank
+            if (rt.pre_geom_phases_done & pbit) == 0u8 {
+                pgr_dispatch_single_pass(
+                    mut rt,
+                    idx,
+                    frame,
+                    inputs,
+                    frame.alpha_test_ref,
+                    mut cur_alpha,
+                    mut cleared_color,
+                    mut cleared_sc,
+                    mut cleared_sd,
+                    mut cleared_shd,
+                    mut active_samplers,
+                    mut stats,
+                    mut last_rank,
+                    mut has_last,
+                )
+            }
         }
         oi += 1u64
     }
-    rt.pre_geom_phases_done = (1u8 << FramePhase.rank(.Prepare)) | (1u8 << FramePhase.rank(.Begin))
+    if saw_shadow && !did_shadow_blit {
+        pgr_finalize_shadow_pass(rt, mut stats)
+        did_shadow_blit = true
+    }
+    if did_shadow_blit {
+        rt.pre_geom_shadow_finalized = true
+    }
+    rt.pre_geom_phases_done = rt.pre_geom_phases_done | sc_bit | prep_bit | begin_bit
     rt.pre_geom_cleared_color = cleared_color
-    rt.pre_geom_custom_evaluated = true
+    if has_pending_fs {
+        rt.pre_geom_custom_evaluated = true
+    }
     pgr_unbind_sampler_mask(mut active_samplers)
     gl_api.GlDispatch.restore_state()
     stats
@@ -8280,8 +8410,10 @@ pub fn PassGraphRuntime.execute_pre_geometry(
 /// between phases when allocated, and wraps execution in a balanced `save_state` /
 /// `restore_state` firewall. When `inputs.host_geometry_rendered` is `true`, skips
 /// `.Shadow` and `.Gbuffers` dispatches and marks their outputs initialized while keeping
-/// phase-boundary depth snapshots and shadow mipmap refreshes; also omits `.Prepare` and
-/// `.Begin` passes that already ran via `execute_pre_geometry` (or `execute_phase`) or that
+/// phase-boundary depth snapshots and shadow mipmap refreshes (skipping the shadow snapshot
+/// and mipmap refresh when `execute_pre_geometry` already completed them this frame); also
+/// omits `.ShadowComp`, `.Prepare`, and `.Begin` passes that already ran via
+/// `execute_pre_geometry` (or `execute_phase`), as well as `.Prepare` / `.Begin` passes that
 /// modify any live `.Gbuffers` `colortex` side, so fullscreen pre-passes cannot overwrite
 /// host geometry.
 pub fn PassGraphRuntime.execute_frame(
@@ -8296,6 +8428,7 @@ pub fn PassGraphRuntime.execute_frame(
     let pre_done: u8 = if inputs.host_geometry_rendered { rt.pre_geom_phases_done } else { 0u8 }
     let cleared_color: u16 = if inputs.host_geometry_rendered { rt.pre_geom_cleared_color } else { 0u16 }
     let skip_cu_eval: bool = inputs.host_geometry_rendered && rt.pre_geom_custom_evaluated
+    let did_shadow_blit: bool = inputs.host_geometry_rendered && rt.pre_geom_shadow_finalized
     pgr_reset_pre_geom(mut rt)
 
     gl_api.GlDispatch.save_state()
@@ -8315,7 +8448,6 @@ pub fn PassGraphRuntime.execute_frame(
 
     rt.last_seeded_color = false
     rt.last_seeded_depth = false
-    let did_shadow_blit: bool = false
     let did_host_seed: bool = false
     let did_depth1_blit: bool = false
     let did_depth2_blit: bool = false
@@ -8338,12 +8470,7 @@ pub fn PassGraphRuntime.execute_frame(
 
         // Snapshot `shadowtex0 -> shadowtex1` and refresh shadow mipmaps after `.Shadow`.
         if saw_shadow && !did_shadow_blit && rank > 0u8 {
-            if rt.pool.shadow_fbo != 0u32 && rt.shadowtex1_fbo != 0u32 && rt.pool.shadow_res > 0u32 {
-                let sr: i32 = rt.pool.shadow_res.to_i32()
-                gl_api.GlDispatch.blit_depth(rt.pool.shadow_fbo, rt.shadowtex1_fbo, sr, sr)
-                stats.shadow_depth_blits += 1u32
-            }
-            let _: u32 = generate_shadow_mipmaps(rt.pool, rt.mipmaps)
+            pgr_finalize_shadow_pass(rt, mut stats)
             did_shadow_blit = true
         }
         // Initialize both sides of allocated `colortex1..15` once per target allocation before
@@ -8427,15 +8554,17 @@ pub fn PassGraphRuntime.execute_frame(
             saw_gbuffers = true
         }
 
-        if inputs.host_geometry_rendered && (phase == .Prepare || phase == .Begin) {
+        if inputs.host_geometry_rendered && (phase == .ShadowComp || phase == .Prepare || phase == .Begin) {
             if (pre_done & (1u8 << rank)) != 0u8 {
                 oi += 1u64
                 continue
             }
-            let bplan_pre: PassBindingPlan = rt.passes[idx].binding_plan
-            if pgr_pass_overlaps_color_masks(rt.pool, bplan_pre, gb_write_main, gb_write_alt) {
-                oi += 1u64
-                continue
+            if phase == .Prepare || phase == .Begin {
+                let bplan_pre: PassBindingPlan = rt.passes[idx].binding_plan
+                if pgr_pass_overlaps_color_masks(rt.pool, bplan_pre, gb_write_main, gb_write_alt) {
+                    oi += 1u64
+                    continue
+                }
             }
         }
 
@@ -8494,12 +8623,7 @@ pub fn PassGraphRuntime.execute_frame(
 
     // Flush trailing depth snapshot and shadow mipmaps if the graph ended right after `.Shadow`.
     if saw_shadow && !did_shadow_blit {
-        if rt.pool.shadow_fbo != 0u32 && rt.shadowtex1_fbo != 0u32 && rt.pool.shadow_res > 0u32 {
-            let sr: i32 = rt.pool.shadow_res.to_i32()
-            gl_api.GlDispatch.blit_depth(rt.pool.shadow_fbo, rt.shadowtex1_fbo, sr, sr)
-            stats.shadow_depth_blits += 1u32
-        }
-        let _: u32 = generate_shadow_mipmaps(rt.pool, rt.mipmaps)
+        pgr_finalize_shadow_pass(rt, mut stats)
     }
 
     pgr_unbind_sampler_mask(mut active_samplers)

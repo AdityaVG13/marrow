@@ -1618,7 +1618,7 @@ pub struct MdiCommandEncoder {
     pub max_batches: u64,
     /// Index stride in bytes (`2` for `u16` or `4` for `u32`, used for `first_index_bytes`).
     pub index_bytes: u32,
-    /// Maximum quads allowed in a single coalesced shared-EBO draw (`SHARED_QUAD_EBO_DEFAULT_QUADS`).
+    /// Maximum quads allowed in a single shared-EBO draw (`SHARED_QUAD_EBO_DEFAULT_QUADS`); larger shared-EBO buckets split into chunks of this size.
     pub max_shared_quads: u32,
     /// Number of valid `20 B` commands in the most recent `encode`.
     pub cmd_count: u32,
@@ -1705,11 +1705,17 @@ priv fn mt_bucket_sort_key(inp: MdiSectionBucketInput, mode: MdiSortMode) -> u64
     }
 }
 
-/// Sorts, coalesces, and encodes `inputs` into tightly packed `20 B`
-/// `DrawElementsIndirectCommand` bytes and parallel `glMultiDrawElementsBaseVertex` slices.
-///
-/// Drops invalid inputs (`quad_count == 0`, `render_pass >= 4`, `facing >= 7`, or count overflow).
-/// Performs strictly zero heap allocations.
+// Returns `true` when `inp` indexes a dedicated EBO rather than `SharedQuadEbo`.
+// Non-zero `first_index` always targets a dedicated EBO. Slot 0 of a region's
+// dedicated sorted translucent EBO also starts at `first_index == 0` under
+// `(FAST_PASS_TRANSLUCENT, NORMAL_UNASSIGNED)`; overflowed unsorted slot-27 draws
+// on `SharedQuadEbo` are pre-split before reaching `MdiCommandEncoder.encode`.
+@budget(max_heap_allocs: 0)
+priv fn mt_uses_dedicated_ebo(inp: MdiSectionBucketInput) -> bool {
+    inp.first_index != 0u32
+        || (inp.render_pass == chunk.FAST_PASS_TRANSLUCENT && inp.facing == NORMAL_UNASSIGNED)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn mt_reset_encoder(mut enc: MdiCommandEncoder) {
     enc.cmd_count = 0u32
@@ -1719,6 +1725,13 @@ priv fn mt_reset_encoder(mut enc: MdiCommandEncoder) {
     enc.stats = MdiFrameStats.new()
 }
 
+/// Sorts, coalesces, and encodes `inputs` into tightly packed `20 B`
+/// `DrawElementsIndirectCommand` bytes and parallel `glMultiDrawElementsBaseVertex` slices.
+///
+/// Splits any single shared-EBO bucket exceeding `enc.max_shared_quads` into chunks of
+/// `max(1, enc.max_shared_quads)` quads advancing `base_vertex` by `chunk * 4`, leaving
+/// dedicated sorted EBO draws intact. Drops invalid inputs (`quad_count == 0`,
+/// `render_pass >= 4`, `facing >= 7`, or count overflow). Performs strictly zero heap allocations.
 @budget(max_heap_allocs: 0)
 pub fn MdiCommandEncoder.encode(
     mut enc: MdiCommandEncoder,
@@ -1788,10 +1801,14 @@ pub fn MdiCommandEncoder.encode(
     let prev_base_v: i32 = 0i32
     let prev_quads: u32 = 0u32
 
+    let shared_limit: u32 = std.num.max<u32>(1u32, enc.max_shared_quads)
+    let max_bv_i64: i64 = MT_INT32_MAX_U32.to_i64()
     let k: u64 = 0u64
     while k < valid {
         let inp: MdiSectionBucketInput = inputs[enc.sort_idxs[k].to_u64()]
+        let is_dedicated: bool = mt_uses_dedicated_ebo(inp)
         let can_merge: bool = have_prev
+            && !is_dedicated
             && inp.region_id == prev_rid
             && inp.render_pass == prev_pass
             && inp.facing == prev_face
@@ -1827,6 +1844,10 @@ pub fn MdiCommandEncoder.encode(
             continue
         }
 
+        if enc.cmd_count.to_u64() >= enc.max_cmds {
+            break
+        }
+
         if have_batch && (inp.region_id != cur_batch_rid || inp.render_pass != cur_batch_pass) {
             let bi: u64 = enc.batch_count.to_u64()
             if bi >= enc.max_batches {
@@ -1855,40 +1876,68 @@ pub fn MdiCommandEncoder.encode(
             cur_batch_quads = 0u64
         }
 
-        let ci: u64 = enc.cmd_count.to_u64()
-        let idx_count: u32 = inp.quad_count * 6u32
-        let cmd: DrawElementsIndirectCommand = DrawElementsIndirectCommand {
-            count: idx_count,
-            instance_count: 1u32,
-            first_index: inp.first_index,
-            base_vertex: inp.base_vertex,
-            base_instance: inp.section_slot.to_u32(),
+        let rem: u32 = inp.quad_count
+        let cur_bv: i32 = inp.base_vertex
+        let cmd_full: bool = false
+        while rem > 0u32 {
+            if enc.cmd_count.to_u64() >= enc.max_cmds {
+                cmd_full = true
+                have_prev = false
+                break
+            }
+            let take: u32 = if is_dedicated {
+                rem
+            } else {
+                std.num.min<u32>(rem, shared_limit)
+            }
+            let ci: u64 = enc.cmd_count.to_u64()
+            let idx_count: u32 = take * 6u32
+            let cmd: DrawElementsIndirectCommand = DrawElementsIndirectCommand {
+                count: idx_count,
+                instance_count: 1u32,
+                first_index: inp.first_index,
+                base_vertex: cur_bv,
+                base_instance: inp.section_slot.to_u32(),
+            }
+            let _ = encode_mdi_elements_cmd_le(
+                cmd,
+                mut enc.commands_bytes.view_of_mut(),
+                ci * MDI_ELEMENTS_COMMAND_BYTES,
+            )
+            enc.counts[ci] = idx_count.to_i32()
+            enc.first_index_bytes[ci] = inp.first_index.to_u64() * idx_stride
+            enc.base_vertices[ci] = cur_bv
+            enc.base_instances[ci] = inp.section_slot.to_u32()
+            enc.cmd_region_ids[ci] = inp.region_id
+            enc.cmd_passes[ci] = inp.render_pass
+            enc.cmd_facings[ci] = inp.facing
+            enc.cmd_count += 1u32
+
+            cur_batch_quads = std.u64.saturating_add(cur_batch_quads, take.to_u64())
+            st.quads_submitted = std.u64.saturating_add(st.quads_submitted, take.to_u64())
+
+            have_prev = !is_dedicated
+            prev_rid = inp.region_id
+            prev_pass = inp.render_pass
+            prev_face = inp.facing
+            prev_slot = inp.section_slot
+            prev_first_idx = inp.first_index
+            prev_base_v = cur_bv
+            prev_quads = take
+
+            rem -= take
+            if rem > 0u32 {
+                let next_bv: i64 = cur_bv.to_i64() + take.to_i64() * 4i64
+                if next_bv > max_bv_i64 {
+                    have_prev = false
+                    break
+                }
+                cur_bv = next_bv.to_i32()
+            }
         }
-        let _ = encode_mdi_elements_cmd_le(
-            cmd,
-            mut enc.commands_bytes.view_of_mut(),
-            ci * MDI_ELEMENTS_COMMAND_BYTES,
-        )
-        enc.counts[ci] = idx_count.to_i32()
-        enc.first_index_bytes[ci] = inp.first_index.to_u64() * idx_stride
-        enc.base_vertices[ci] = inp.base_vertex
-        enc.base_instances[ci] = inp.section_slot.to_u32()
-        enc.cmd_region_ids[ci] = inp.region_id
-        enc.cmd_passes[ci] = inp.render_pass
-        enc.cmd_facings[ci] = inp.facing
-        enc.cmd_count += 1u32
-
-        cur_batch_quads = std.u64.saturating_add(cur_batch_quads, inp.quad_count.to_u64())
-        st.quads_submitted = std.u64.saturating_add(st.quads_submitted, inp.quad_count.to_u64())
-
-        have_prev = true
-        prev_rid = inp.region_id
-        prev_pass = inp.render_pass
-        prev_face = inp.facing
-        prev_slot = inp.section_slot
-        prev_first_idx = inp.first_index
-        prev_base_v = inp.base_vertex
-        prev_quads = inp.quad_count
+        if cmd_full {
+            break
+        }
         k += 1u64
     }
 

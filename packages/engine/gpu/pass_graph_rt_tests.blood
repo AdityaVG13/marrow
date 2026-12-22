@@ -3487,6 +3487,7 @@ priv const PGR_SPY_DRAW_FS: u8 = 5u8
 priv const PGR_SPY_CREATE_TEX: u8 = 6u8
 priv const PGR_SPY_USE_PROG: u8 = 7u8
 priv const PGR_SPY_BLIT_DEPTH: u8 = 8u8
+priv const PGR_SPY_GEN_MIPMAP: u8 = 9u8
 
 @derive(Copy, Eq)
 priv struct PgrTSpyEvent {
@@ -3651,7 +3652,10 @@ priv layer PgrSpyGl(
         id
     }
     fn create_depth_tex2d(w: i32, h: i32, internal_fmt: u32, linear: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_depth_tex2d(w, h, internal_fmt, linear) } }
-    fn generate_mipmap_2d(tex: u32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.generate_mipmap_2d(tex) } }
+    fn generate_mipmap_2d(tex: u32) -> i32 {
+        pgr_t_spy_push(log, PgrTSpyEvent { tag: PGR_SPY_GEN_MIPMAP, a: tex, b: 0i32, c: 0i32, d: 0u32, e: 0u32, f: 0u32, g: 0u32 })
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.generate_mipmap_2d(tex) }
+    }
     fn upload_tex2d(tex: u32, w: i32, h: i32, fmt: u32, ty: u32, pixels: [u8]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.upload_tex2d(tex, w, h, fmt, ty, pixels) } }
     fn sub_tex2d(tex: u32, x: i32, y: i32, w: i32, h: i32, rgba: [u8]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.sub_tex2d(tex, x, y, w, h, rgba) } }
     fn create_tex2d_array(w: i32, h: i32, layers: i32, internal_fmt: u32, fmt: u32, ty: u32, filter: i32, wrap: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_tex2d_array(w, h, layers, internal_fmt, fmt, ty, filter, wrap) } }
@@ -5828,6 +5832,479 @@ test "PassGraphRuntime.execute_frame omits overlapping and pre-executed Prepare 
     }
     std.sync.Shared.release_mutex(move faults)
     std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+priv fn pgr_t_build_shadow_pre_graph() -> glsl.CompiledPassGraph {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let sh_fsh: str = "#version 330 core\nconst bool generateShadowMipmap = true;\nvoid main() {}\n"
+    let sc_fsh: str = "#version 330 core\nuniform sampler2D shadowtex0;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(shadowtex0, vec2(0.5)); }\n"
+    let prep_fsh: str = "#version 330 core\nuniform sampler2D shadowtex1;\nuniform sampler2D shadowcolor0;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(shadowtex1, vec2(0.5)) + texture(shadowcolor0, vec2(0.5)); }\n"
+    let gb_fsh: str = "#version 330 core\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let fin_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex0, vec2(0.5)); }\n"
+
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src(
+        "shadow", .Shadow, vsh, sh_fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0u16, 0u16,
+        glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT | glsl.SHADOW_COLOR0_BIT, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "shadowcomp", .ShadowComp, vsh, sc_fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0u16, 0u16,
+        glsl.SHADOW_TEX0_BIT | glsl.SHADOW_COLOR0_BIT, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "prepare", .Prepare, vsh, prep_fsh,
+        [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0x0002u16, 0u16,
+        glsl.SHADOW_TEX1_BIT | glsl.SHADOW_COLOR0_BIT, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "gbuffers_terrain", .Gbuffers, vsh, gb_fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0x0001u16, 0u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "final", .Final, vsh, fin_fsh,
+        [-1i8; 8], 0u8,
+        0x0001u16, 0u16, 0u16, 0u8, 0u8,
+    ))
+    let consts: glsl.ConstDirectives = glsl.ConstDirectives.defaults()
+    consts.shadow_map_resolution = 256i32
+    consts.generate_shadow_mipmap = true
+    glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.ShaderProps.new(),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: move consts,
+        used_colortex_mask: 0x0003u16,
+        any_flipped_mask: 0u16,
+        used_shadow_mask: glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT | glsl.SHADOW_COLOR0_BIT,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+}
+
+test "PassGraphRuntime.execute_pre_geometry runs shadow snapshot, mipmaps, and ShadowComp once before Prepare" {
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, pgr_t_build_shadow_pre_graph(), 160u32, 90u32, CompileGraphOpts.core_330())
+        let sh_i: u64 = rt.find_pass("shadow") ?? 99u64
+        let sc_i: u64 = rt.find_pass("shadowcomp") ?? 99u64
+        let prep_i: u64 = rt.find_pass("prepare") ?? 99u64
+        let gb_i: u64 = rt.find_pass("gbuffers_terrain") ?? 99u64
+        let sh_prog: u32 = rt.passes[sh_i].program
+        let sc_prog: u32 = rt.passes[sc_i].program
+        let prep_prog: u32 = rt.passes[prep_i].program
+        let gb_prog: u32 = rt.passes[gb_i].program
+        let sh_fbo: u32 = rt.passes[sh_i].fbo
+        let st0: u32 = rt.pool.shadowtex[0u64]
+        let st1: u32 = rt.pool.shadowtex[1u64]
+        assert st0 != 0u32 && st1 != 0u32
+
+        let fin_host: FrameInputs = FrameInputs.new(0u32)
+        fin_host.host_geometry_rendered = true
+
+        // 1. execute_pre_geometry runs shadow snapshot -> mipmaps -> ShadowComp -> Prepare in order.
+        pgr_t_spy_clear(log)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+            ms.generated_mipmaps.clear()
+        })
+        let st_pre: FrameExecStats = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_pre.shadow_depth_blits == 1u32
+        assert st_pre.passes_executed == 2u32
+        assert st_pre.fullscreen_draws == 2u32
+        assert st_pre.geometry_passes_bound == 0u32
+        assert st_pre.phase_monotonic
+
+        let order_ok: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+            let idx_blit: i64 = -1i64
+            let idx_mip0: i64 = -1i64
+            let idx_mip1: i64 = -1i64
+            let idx_sc: i64 = -1i64
+            let idx_prep: i64 = -1i64
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let e: PgrTSpyEvent = xs[i]
+                let ii: i64 = i.to_i64()
+                if e.tag == PGR_SPY_USE_PROG {
+                    if e.a == sh_prog || e.a == gb_prog {
+                        return false
+                    } else if e.a == sc_prog {
+                        idx_sc = ii
+                    } else if e.a == prep_prog {
+                        idx_prep = ii
+                    }
+                } else if e.tag == PGR_SPY_BIND_FBO && e.a == sh_fbo {
+                    return false
+                } else if e.tag == PGR_SPY_BLIT_DEPTH && e.a == rt.pool.shadow_fbo && e.d == rt.shadowtex1_fbo {
+                    idx_blit = ii
+                } else if e.tag == PGR_SPY_GEN_MIPMAP {
+                    if e.a == st0 {
+                        idx_mip0 = ii
+                    } else if e.a == st1 {
+                        idx_mip1 = ii
+                    }
+                }
+                i += 1u64
+            }
+            idx_blit >= 0i64
+                && idx_blit < idx_mip0
+                && idx_blit < idx_mip1
+                && idx_mip0 < idx_sc
+                && idx_mip1 < idx_sc
+                && idx_sc < idx_prep
+        })
+        assert order_ok
+
+        // 2. Repeating execute_pre_geometry in the same frame skips already-completed shadow and pre-geometry work.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+            ms.generated_mipmaps.clear()
+        })
+        let st_dup: FrameExecStats = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_dup.shadow_depth_blits == 0u32 && st_dup.passes_executed == 0u32
+        let dup_mips: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut ms: gl_api.MockGlState| -> u64 {
+            ms.generated_mipmaps.len()
+        })
+        assert dup_mips == 0u64
+
+        // 3. Subsequent execute_frame(host_geometry_rendered = true) skips repeating snapshot, mipmaps, ShadowComp, and Prepare.
+        pgr_t_spy_clear(log)
+        let st_post: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st_post.shadow_depth_blits == 0u32
+        assert st_post.passes_executed == 1u32
+        assert st_post.fullscreen_draws == 1u32
+        let post_mips: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut ms: gl_api.MockGlState| -> u64 {
+            ms.generated_mipmaps.len()
+        })
+        assert post_mips == 0u64
+        let post_no_replay: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let e: PgrTSpyEvent = xs[i]
+                if e.tag == PGR_SPY_USE_PROG && (e.a == sh_prog || e.a == sc_prog || e.a == prep_prog || e.a == gb_prog) {
+                    return false
+                }
+                if e.tag == PGR_SPY_BLIT_DEPTH {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        })
+        assert post_no_replay
+
+        // 4. Next frame without execute_pre_geometry runs snapshot, mipmaps, ShadowComp, Prepare, and Final again.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+            ms.generated_mipmaps.clear()
+        })
+        let st_f2: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st_f2.shadow_depth_blits == 1u32 && st_f2.passes_executed == 3u32
+        let f2_mip_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut ms: gl_api.MockGlState| -> bool {
+            pgr_t_has_u32(ms.generated_mipmaps.view_of(), st0) && pgr_t_has_u32(ms.generated_mipmaps.view_of(), st1)
+        })
+        assert f2_mip_ok
+
+        // 5. resize resets pending shadow finalization and pre-geometry completion flags.
+        let _ = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert PassGraphRuntime.resize(mut rt, 200u32, 100u32)
+        let st_rs: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st_rs.shadow_depth_blits == 1u32 && st_rs.passes_executed == 3u32
+
+        // 6. Non-host-geometry execute_frame ignores pending pre-geometry flags and runs all 5 passes.
+        let _ = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        let st_full: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_full.shadow_depth_blits == 1u32 && st_full.passes_executed == 5u32
+
+        // 7. destroy resets pending pre-geometry flags cleanly before recompiling.
+        let _ = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        PassGraphRuntime.destroy(mut rt)
+        assert !rt.compiled
+        assert PassGraphRuntime.compile_graph(mut rt, pgr_t_build_shadow_pre_graph(), 160u32, 90u32, CompileGraphOpts.core_330())
+        let st_rc: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st_rc.shadow_depth_blits == 1u32 && st_rc.passes_executed == 3u32
+        PassGraphRuntime.destroy(mut rt)
+    }
+    std.sync.Shared.release_mutex(move faults)
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "PassGraphRuntime.execute_phase shares clear mask and custom uniforms across Prepare and Begin" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let out1_fsh: str = "#version 330 core\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let out2_fsh: str = "#version 330 core\nlayout(location = 0) out vec4 o0;\nlayout(location = 1) out vec4 o1;\nvoid main() { o0 = vec4(1.0); o1 = vec4(0.5); }\n"
+    let fin_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex0, vec2(0.5)); }\n"
+
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
+        // 1. Prepare and half-viewport Begin both target unflipped colortex1; Begin must neither clear colortex1 nor advance smooth() twice.
+        let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+        passes.push(pgr_t_make_pass_src(
+            "prepare", .Prepare, vsh, out1_fsh,
+            [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0002u16, 0u16, 0u8, 0u8,
+        ))
+        passes.push(pgr_t_make_pass_src(
+            "begin", .Prepare, vsh, out1_fsh,
+            [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0002u16, 0u16, 0u8, 0u8,
+        ))
+        passes.push(pgr_t_make_pass_src(
+            "gbuffers_terrain", .Gbuffers, vsh, out1_fsh,
+            [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0001u16, 0u16, 0u8, 0u8,
+        ))
+        passes.push(pgr_t_make_pass_src(
+            "final", .Final, vsh, fin_fsh,
+            [-1i8; 8], 0u8,
+            0x0001u16, 0u16, 0u16, 0u8, 0u8,
+        ))
+        let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+            dim_id: 0i32,
+            passes: move passes,
+            stage_bindings: Vec.new<glsl.StageBinding>(),
+            props: glsl.parse_shader_properties("scale.begin = 0.5\n"),
+            blocks: glsl.BlockIdTable.new(),
+            options: Vec.new<glsl.ShaderOption>(),
+            consts: glsl.ConstDirectives.defaults(),
+            used_colortex_mask: 0x0003u16,
+            any_flipped_mask: 0u16,
+            used_shadow_mask: 0u8,
+            used_depth_mask: 0u8,
+            colortex_formats: [glsl.FMT_RGBA8; 16],
+        }
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, g, 160u32, 90u32, CompileGraphOpts.core_330())
+        assert PassGraphRuntime.set_custom_uniform_props(mut rt, "uniform.float.rainSmooth = smooth(1, rainStrength, 0.2, 0.2)\n")
+        let prep_i: u64 = rt.find_pass("prepare") ?? 99u64
+        let begin_i: u64 = rt.find_pass("begin") ?? 99u64
+        assert rt.passes[begin_i].viewport_w == 80u32 && rt.passes[begin_i].viewport_h == 45u32
+        let prep_fbo: u32 = rt.passes[prep_i].fbo
+        let begin_fbo: u32 = rt.passes[begin_i].fbo
+        let c1_fbo: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, false)
+        assert c1_fbo != 0u32
+
+        let frame: StdUniformFrame = StdUniformFrame.defaults()
+        frame.frame_time = 0.05f32
+        frame.rain_strength = 0.0f32
+        let _ = PassGraphRuntime.execute_frame(mut rt, frame, FrameInputs.new(0u32))
+
+        frame.frame_counter = 1i32
+        frame.rain_strength = 1.0f32
+        let alpha: f32 = 1.0f32 - std.f32.exp(-0.05f32 / 0.2f32)
+        let fin_host: FrameInputs = FrameInputs.new(0u32)
+        fin_host.host_geometry_rendered = true
+
+        pgr_t_spy_clear(log)
+        let cc0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.ClearColor)
+        let st_p: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Prepare, frame, FrameInputs.new(0u32))
+        assert st_p.passes_executed == 1u32 && st_p.clears_issued == 1u32
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.ClearColor) == cc0 + 1u64
+        assert pgr_t_spy_find_clear_for_fbo(log, prep_fbo).0 == 1u32
+        let ev1: glsl.EvaluatedUniform = glsl.CustomUniformState.find(rt.custom_state, "rainSmooth") ?? glsl.EvaluatedUniform { name_hash: 0u64, kind: .Float, value: [0.0f32; 4] }
+        assert std.f32.abs(ev1.value[0] - alpha) < 1.0e-6f32
+
+        pgr_t_spy_clear(log)
+        let cc1: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.ClearColor)
+        let st_b: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Begin, frame, FrameInputs.new(0u32))
+        assert st_b.passes_executed == 1u32 && st_b.clears_issued == 0u32
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.ClearColor) == cc1
+        assert pgr_t_spy_find_clear_for_fbo(log, begin_fbo).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_fbo).0 == 0u32
+        let ev1_b: glsl.EvaluatedUniform = glsl.CustomUniformState.find(rt.custom_state, "rainSmooth") ?? glsl.EvaluatedUniform { name_hash: 0u64, kind: .Float, value: [0.0f32; 4] }
+        assert std.f32.abs(ev1_b.value[0] - alpha) < 1.0e-6f32
+
+        let st_post: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, frame, fin_host)
+        assert st_post.passes_executed == 1u32 && st_post.clears_issued == 0u32
+        let ev1_post: glsl.EvaluatedUniform = glsl.CustomUniformState.find(rt.custom_state, "rainSmooth") ?? glsl.EvaluatedUniform { name_hash: 0u64, kind: .Float, value: [0.0f32; 4] }
+        assert std.f32.abs(ev1_post.value[0] - alpha) < 1.0e-6f32
+
+        // 2. Repeating execute_phase(.Prepare) starts a new frame state (clears and advances smooth once), then Begin reuses it.
+        let step2: f32 = alpha + (1.0f32 - alpha) * alpha
+        let step3: f32 = step2 + (1.0f32 - step2) * alpha
+        let st_p2: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Prepare, frame, FrameInputs.new(0u32))
+        assert st_p2.clears_issued == 1u32
+        let ev2: glsl.EvaluatedUniform = glsl.CustomUniformState.find(rt.custom_state, "rainSmooth") ?? glsl.EvaluatedUniform { name_hash: 0u64, kind: .Float, value: [0.0f32; 4] }
+        assert std.f32.abs(ev2.value[0] - step2) < 1.0e-6f32
+        let st_p3: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Prepare, frame, FrameInputs.new(0u32))
+        assert st_p3.clears_issued == 1u32
+        let ev3: glsl.EvaluatedUniform = glsl.CustomUniformState.find(rt.custom_state, "rainSmooth") ?? glsl.EvaluatedUniform { name_hash: 0u64, kind: .Float, value: [0.0f32; 4] }
+        assert std.f32.abs(ev3.value[0] - step3) < 1.0e-6f32
+        let st_b3: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Begin, frame, FrameInputs.new(0u32))
+        assert st_b3.clears_issued == 0u32
+        let ev3_b: glsl.EvaluatedUniform = glsl.CustomUniformState.find(rt.custom_state, "rainSmooth") ?? glsl.EvaluatedUniform { name_hash: 0u64, kind: .Float, value: [0.0f32; 4] }
+        assert std.f32.abs(ev3_b.value[0] - step3) < 1.0e-6f32
+        PassGraphRuntime.destroy(mut rt)
+
+        // 3. When Begin adds an untouched attachment (colortex2), Begin clears only colortex2 and leaves colortex1 intact.
+        let p2: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+        p2.push(pgr_t_make_pass_src(
+            "prepare", .Prepare, vsh, out1_fsh,
+            [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+            0u16, 0x0002u16, 0u16, 0u8, 0u8,
+        ))
+        p2.push(pgr_t_make_pass_src(
+            "begin", .Prepare, vsh, out2_fsh,
+            [1i8, 2i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8,
+            0u16, 0x0006u16, 0u16, 0u8, 0u8,
+        ))
+        p2.push(pgr_t_make_pass_src(
+            "final", .Final, vsh, fin_fsh,
+            [-1i8; 8], 0u8,
+            0x0001u16, 0u16, 0u16, 0u8, 0u8,
+        ))
+        let g2: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+            dim_id: 0i32,
+            passes: move p2,
+            stage_bindings: Vec.new<glsl.StageBinding>(),
+            props: glsl.parse_shader_properties("scale.begin = 0.5\n"),
+            blocks: glsl.BlockIdTable.new(),
+            options: Vec.new<glsl.ShaderOption>(),
+            consts: glsl.ConstDirectives.defaults(),
+            used_colortex_mask: 0x0007u16,
+            any_flipped_mask: 0u16,
+            used_shadow_mask: 0u8,
+            used_depth_mask: 0u8,
+            colortex_formats: [glsl.FMT_RGBA8; 16],
+        }
+        assert PassGraphRuntime.compile_graph(mut rt, g2, 160u32, 90u32, CompileGraphOpts.core_330())
+        let c1_fbo2: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, false)
+        let c2_fbo2: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 2u8, false)
+        let b2_i: u64 = rt.find_pass("begin") ?? 99u64
+        let b2_fbo: u32 = rt.passes[b2_i].fbo
+        let _ = PassGraphRuntime.execute_phase(mut rt, .Prepare, frame, FrameInputs.new(0u32))
+        pgr_t_spy_clear(log)
+        let st_bmrt: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Begin, frame, FrameInputs.new(0u32))
+        assert st_bmrt.clears_issued == 1u32
+        assert pgr_t_spy_find_clear_for_fbo(log, b2_fbo).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c1_fbo2).0 == 0u32
+        assert pgr_t_spy_find_clear_for_fbo(log, c2_fbo2).0 == 1u32
+        PassGraphRuntime.destroy(mut rt)
+    }
+    std.sync.Shared.release_mutex(move faults)
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+priv fn pgr_t_build_pbr_graph() -> glsl.CompiledPassGraph {
+    let vsh: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+    let fsh: str = "#version 120\nuniform sampler2D normals;\nuniform sampler2D specular;\nvarying vec2 uv;\nvoid main() {\n    vec4 s = texture2D(specular, uv);\n#ifdef MC_NORMAL_MAP\n    vec4 n = texture2D(normals, uv);\n    gl_FragData[0] = n + s;\n#else\n    gl_FragData[0] = s;\n#endif\n#ifdef MC_SPECULAR_MAP\n    gl_FragData[0].a = 1.0;\n#endif\n}\n"
+    let fin_fsh: str = "#version 120\nuniform sampler2D colortex0;\nvarying vec2 uv;\nvoid main() { gl_FragData[0] = texture2D(colortex0, uv); }\n"
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src(
+        "gbuffers_terrain", .Gbuffers, vsh, fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0x0001u16, 0u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "final", .Final, vsh, fin_fsh,
+        [-1i8; 8], 0u8,
+        0x0001u16, 0u16, 0u16, 0u8, 0u8,
+    ))
+    glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.ShaderProps.new(),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x0001u16,
+        any_flipped_mask: 0u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+}
+
+test "PassGraphRuntime and finalize_upgraded_glsl_core gate PBR map macros opt-in" {
+    let ref_src: str = "#version 330 core\nuniform sampler2D normals;\nuniform sampler2D specular;\n#ifdef MC_NORMAL_MAP\n#endif\n#ifdef MC_SPECULAR_MAP\n#endif\nvoid main() {}\n"
+    let def_out: str = finalize_upgraded_glsl_core(ref_src, .Fragment, false, 330u16)
+    assert !def_out.contains("#define MC_NORMAL_MAP")
+    assert !def_out.contains("#define MC_SPECULAR_MAP")
+    assert def_out.contains("uniform sampler2D normals;")
+    assert def_out.contains("uniform sampler2D specular;")
+    assert def_out == finalize_upgraded_glsl_core_with_pbr(ref_src, .Fragment, false, 330u16, glsl.PbrMapMacros.none())
+
+    let authored: str = "#version 330 core\n#define MC_NORMAL_MAP 1\nvoid main() {}\n"
+    let auth_out: str = finalize_upgraded_glsl_core(authored, .Fragment, false, 330u16)
+    assert auth_out.contains("#define MC_NORMAL_MAP 1")
+    assert !auth_out.contains("#ifndef MC_NORMAL_MAP")
+    assert !auth_out.contains("#define MC_SPECULAR_MAP")
+
+    let n_only: glsl.PbrMapMacros = glsl.PbrMapMacros { normal_map: true, specular_map: false }
+    let s_only: glsl.PbrMapMacros = glsl.PbrMapMacros { normal_map: false, specular_map: true }
+    let both: glsl.PbrMapMacros = glsl.PbrMapMacros { normal_map: true, specular_map: true }
+    let nm_guard: str = "#ifndef MC_NORMAL_MAP\n#define MC_NORMAL_MAP\n#endif\n"
+    let sm_guard: str = "#ifndef MC_SPECULAR_MAP\n#define MC_SPECULAR_MAP\n#endif\n"
+
+    let n_out: str = finalize_upgraded_glsl_core_with_pbr(ref_src, .Fragment, false, 330u16, n_only)
+    assert pgr_t_count_substr(n_out, nm_guard) == 1u64
+    assert !n_out.contains("#define MC_SPECULAR_MAP")
+
+    let s_out: str = finalize_upgraded_glsl_core_with_pbr(ref_src, .Fragment, false, 330u16, s_only)
+    assert !s_out.contains("#define MC_NORMAL_MAP")
+    assert pgr_t_count_substr(s_out, sm_guard) == 1u64
+
+    let b_out: str = finalize_upgraded_glsl_core_with_pbr(ref_src, .Fragment, false, 330u16, both)
+    assert pgr_t_count_substr(b_out, nm_guard) == 1u64
+    assert pgr_t_count_substr(b_out, sm_guard) == 1u64
+    let b_out2: str = finalize_upgraded_glsl_core_with_pbr(b_out, .Fragment, false, 330u16, both)
+    assert pgr_t_count_substr(b_out2, nm_guard) == 1u64
+    assert pgr_t_count_substr(b_out2, sm_guard) == 1u64
+
+    let plain: str = "#version 330 core\nvoid main() {}\n"
+    let plain_out: str = finalize_upgraded_glsl_core_with_pbr(plain, .Fragment, false, 330u16, both)
+    assert !plain_out.contains("MC_NORMAL_MAP")
+    assert !plain_out.contains("MC_SPECULAR_MAP")
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, pgr_t_build_pbr_graph(), 128u32, 128u32, CompileGraphOpts.core_330())
+        let gb_i: u64 = rt.find_pass("gbuffers_terrain") ?? 99u64
+        let f_def: str = rt.passes[gb_i].upgraded_fsh
+        assert !f_def.contains("#define MC_NORMAL_MAP")
+        assert !f_def.contains("#define MC_SPECULAR_MAP")
+        assert f_def.contains("uniform sampler2D normals;")
+        assert f_def.contains("uniform sampler2D specular;")
+        assert PassGraphRuntime.pass_sampler_unit(rt, gb_i, "normals") is .Some(_)
+        assert PassGraphRuntime.pass_sampler_unit(rt, gb_i, "specular") is .Some(_)
+        let fin: FrameInputs = FrameInputs.new(0u32)
+        fin.normals_tex = 71u32
+        fin.specular_tex = 72u32
+        assert PassGraphRuntime.resolve_sampler_tex(rt, .Normals, 0u16, fin) == 71u32
+        assert PassGraphRuntime.resolve_sampler_tex(rt, .Specular, 0u16, fin) == 72u32
+
+        assert PassGraphRuntime.compile_graph_with_pbr(mut rt, pgr_t_build_pbr_graph(), 128u32, 128u32, CompileGraphOpts.core_330(), n_only)
+        let gb_n: u64 = rt.find_pass("gbuffers_terrain") ?? 99u64
+        assert pgr_t_count_substr(rt.passes[gb_n].upgraded_fsh, nm_guard) == 1u64
+        assert !rt.passes[gb_n].upgraded_fsh.contains("#define MC_SPECULAR_MAP")
+
+        assert PassGraphRuntime.compile_graph_with_pbr(mut rt, pgr_t_build_pbr_graph(), 128u32, 128u32, CompileGraphOpts.core_330(), both)
+        let gb_b: u64 = rt.find_pass("gbuffers_terrain") ?? 99u64
+        let fin_b: u64 = rt.find_pass("final") ?? 99u64
+        assert pgr_t_count_substr(rt.passes[gb_b].upgraded_fsh, nm_guard) == 1u64
+        assert pgr_t_count_substr(rt.passes[gb_b].upgraded_fsh, sm_guard) == 1u64
+        assert !rt.passes[fin_b].upgraded_fsh.contains("MC_NORMAL_MAP")
+        assert !rt.passes[fin_b].upgraded_fsh.contains("MC_SPECULAR_MAP")
+        PassGraphRuntime.destroy(mut rt)
+    }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }

@@ -1041,3 +1041,238 @@ test "4,096-section (RD=12) synthetic world visibility + MDI encode runs in zero
     assert enc.pass_batch_range(.Cutout) == (0u32, 0u32)
     assert enc.pass_batch_range(.Translucent) == (0u32, 0u32)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn mt_v2_single_split_probe(
+    mut culler: CaveGraphCuller,
+    mut enc: MdiCommandEncoder,
+    mut scratch: [MdiSectionBucketInput],
+    grid: CullGridBounds,
+    vis: [u64],
+    flags: [u8],
+    bypass: [u32],
+    rids: [u32],
+    slots: [u8],
+    rdists: [u32],
+    sdists: [u32],
+    bquads: [u32],
+    bbverts: [i32],
+    bfidx: [u32],
+    fr: math.Frustum,
+) -> MdiFrameStats {
+    build_mdi_terrain_frame(
+        mut culler,
+        mut enc,
+        mut scratch,
+        grid,
+        vis,
+        flags,
+        bypass,
+        rids,
+        slots,
+        rdists,
+        sdists,
+        bquads,
+        bbverts,
+        bfidx,
+        fr,
+        8.0f64,
+        8.0f64,
+        8.0f64,
+        0u64,
+        0u64,
+    )
+}
+
+priv fn mt_v2_decode_elem_or_fail(data: [u8], idx: u64) -> DrawElementsIndirectCommand {
+    match decode_mdi_elements_cmd_le(data, idx * MDI_ELEMENTS_COMMAND_BYTES) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            DrawElementsIndirectCommand {
+                count: 0u32,
+                instance_count: 0u32,
+                first_index: 0u32,
+                base_vertex: 0i32,
+                base_instance: 0u32,
+            }
+        },
+    }
+}
+
+test "MdiCommandEncoder and build_mdi_terrain_frame split oversized shared-EBO buckets and exempt dedicated buffers" {
+    let empty_inp: MdiSectionBucketInput = MdiSectionBucketInput {
+        region_id: 0u32, section_slot: 0u8, render_pass: 0u8, facing: 0u8,
+        first_index: 0u32, quad_count: 0u32, base_vertex: 0i32,
+        region_dist_key: 0u32, section_dist_key: 0u32,
+    }
+
+    // 1. One visible 5-quad solid bucket at first_index 0 with max_shared_quads = 4 splits into 4 + 1 quads.
+    let grid: CullGridBounds = CullGridBounds.new(0i32, 0i32, 0i32, 1u32, 1u32, 1u32)
+    let vis: [u64; 1] = [CAVE_VIS_ALL]
+    let flags: [u8; 1] = [SEC_FLAG_OCCUPIED]
+    let bypass: [u32; 0] = []
+    let rids: [u32; 1] = [7u32]
+    let slots: [u8; 1] = [3u8]
+    let rdists: [u32; 1] = [0u32]
+    let sdists: [u32; 1] = [0u32]
+    let bquads: [u32; 28] = [0u32; 28]
+    let bbverts: [i32; 28] = [0i32; 28]
+    let bfidx: [u32; 28] = [0u32; 28]
+    bquads[0u64] = 5u32
+    bbverts[0u64] = 0i32
+    bfidx[0u64] = 0u32
+
+    let culler: CaveGraphCuller = CaveGraphCuller.with_capacity(4u64, 4u64)
+    let enc: MdiCommandEncoder = MdiCommandEncoder.with_capacity(16u64, 8u64)
+    enc.max_shared_quads = 4u32
+    let scratch: [MdiSectionBucketInput; 1] = [empty_inp]
+    let st: MdiFrameStats = mt_v2_single_split_probe(
+        mut culler,
+        mut enc,
+        mut scratch,
+        grid,
+        vis,
+        flags,
+        bypass,
+        rids,
+        slots,
+        rdists,
+        sdists,
+        bquads,
+        bbverts,
+        bfidx,
+        frustum_open_all(),
+    )
+    assert st.commands_emitted == 2u32
+    assert st.commands_coalesced == 0u32
+    assert st.draw_calls_mdi == 1u32
+    assert st.draw_calls_base_vertex == 2u32
+    assert st.quads_submitted == 5u64
+    assert enc.cmd_count == 2u32
+    assert enc.batch_count == 1u32
+    assert enc.batches[0u64].region_id == 7u32 && enc.batches[0u64].render_pass == 0u8
+    assert enc.batches[0u64].cmd_count == 2u32 && enc.batches[0u64].quad_count == 5u64
+    assert enc.counts[0u64] == 24i32 && enc.counts[1u64] == 6i32
+    assert enc.base_vertices[0u64] == 0i32 && enc.base_vertices[1u64] == 16i32
+    assert enc.first_index_bytes[0u64] == 0u64 && enc.first_index_bytes[1u64] == 0u64
+    assert enc.base_instances[0u64] == 3u32 && enc.base_instances[1u64] == 3u32
+    let cmd0: DrawElementsIndirectCommand = mt_v2_decode_elem_or_fail(enc.active_command_bytes(), 0u64)
+    let cmd1: DrawElementsIndirectCommand = mt_v2_decode_elem_or_fail(enc.active_command_bytes(), 1u64)
+    assert cmd0.count == 24u32 && cmd0.first_index == 0u32 && cmd0.base_vertex == 0i32 && cmd0.base_instance == 3u32
+    assert cmd1.count == 6u32 && cmd1.first_index == 0u32 && cmd1.base_vertex == 16i32 && cmd1.base_instance == 3u32
+
+    // 2. Exact multiples and non-solid shared-EBO buckets (cutout_mipped, cutout, cardinal translucent) split cleanly.
+    let exact_in: [MdiSectionBucketInput; 1] = [
+        MdiSectionBucketInput {
+            region_id: 1u32, section_slot: 0u8, render_pass: 0u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 8u32, base_vertex: 12i32,
+            region_dist_key: 0u32, section_dist_key: 0u32,
+        },
+    ]
+    let st_ex: MdiFrameStats = enc.encode(exact_in, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_ex.commands_emitted == 2u32 && st_ex.quads_submitted == 8u64
+    assert enc.counts[0u64] == 24i32 && enc.base_vertices[0u64] == 12i32
+    assert enc.counts[1u64] == 24i32 && enc.base_vertices[1u64] == 28i32
+
+    let pass_cases: [u8; 3] = [1u8, 2u8, 3u8]
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        let p_in: [MdiSectionBucketInput; 1] = [
+            MdiSectionBucketInput {
+                region_id: 2u32, section_slot: 1u8, render_pass: pass_cases[pi], facing: NORMAL_POS_Y,
+                first_index: 0u32, quad_count: 9u32, base_vertex: 4i32,
+                region_dist_key: 0u32, section_dist_key: 0u32,
+            },
+        ]
+        let st_p: MdiFrameStats = enc.encode(p_in, .RegionPassFacing, CullStats.new(), 0u64, 0u64)
+        assert st_p.commands_emitted == 3u32 && st_p.quads_submitted == 9u64
+        assert enc.counts[0u64] == 24i32 && enc.base_vertices[0u64] == 4i32
+        assert enc.counts[1u64] == 24i32 && enc.base_vertices[1u64] == 20i32
+        assert enc.counts[2u64] == 6i32 && enc.base_vertices[2u64] == 36i32
+        pi += 1u64
+    }
+
+    // 3. Split remainder still coalesces with a contiguous shared-EBO bucket within max_shared_quads.
+    let merge_in: [MdiSectionBucketInput; 2] = [
+        MdiSectionBucketInput {
+            region_id: 1u32, section_slot: 0u8, render_pass: 0u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 5u32, base_vertex: 0i32,
+            region_dist_key: 0u32, section_dist_key: 0u32,
+        },
+        MdiSectionBucketInput {
+            region_id: 1u32, section_slot: 0u8, render_pass: 0u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 2u32, base_vertex: 20i32,
+            region_dist_key: 0u32, section_dist_key: 0u32,
+        },
+    ]
+    let st_m: MdiFrameStats = enc.encode(merge_in, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_m.commands_emitted == 2u32 && st_m.commands_coalesced == 1u32 && st_m.quads_submitted == 7u64
+    assert enc.counts[0u64] == 24i32 && enc.base_vertices[0u64] == 0i32
+    assert enc.counts[1u64] == 18i32 && enc.base_vertices[1u64] == 16i32
+
+    // 4. Dedicated sorted translucent slot 0 (first_index = 0) and non-zero first_index draws stay exempt.
+    let ded_tl: [MdiSectionBucketInput; 1] = [
+        MdiSectionBucketInput {
+            region_id: 3u32, section_slot: 0u8, render_pass: chunk.FAST_PASS_TRANSLUCENT, facing: NORMAL_UNASSIGNED,
+            first_index: 0u32, quad_count: 10u32, base_vertex: 100i32,
+            region_dist_key: 0u32, section_dist_key: 0u32,
+        },
+    ]
+    let st_dtl: MdiFrameStats = enc.encode(ded_tl, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_dtl.commands_emitted == 1u32 && st_dtl.quads_submitted == 10u64
+    assert enc.counts[0u64] == 60i32 && enc.first_index_bytes[0u64] == 0u64 && enc.base_vertices[0u64] == 100i32
+
+    let ded_off: [MdiSectionBucketInput; 1] = [
+        MdiSectionBucketInput {
+            region_id: 3u32, section_slot: 1u8, render_pass: 0u8, facing: NORMAL_POS_Y,
+            first_index: 24u32, quad_count: 10u32, base_vertex: 200i32,
+            region_dist_key: 0u32, section_dist_key: 0u32,
+        },
+    ]
+    let st_doff: MdiFrameStats = enc.encode(ded_off, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_doff.commands_emitted == 1u32 && st_doff.quads_submitted == 10u64
+    assert enc.counts[0u64] == 60i32 && enc.first_index_bytes[0u64] == 96u64 && enc.base_vertices[0u64] == 200i32
+
+    // 5. max_shared_quads = 0 clamps to 1 quad per chunk without looping.
+    enc.max_shared_quads = 0u32
+    let zero_in: [MdiSectionBucketInput; 1] = [
+        MdiSectionBucketInput {
+            region_id: 1u32, section_slot: 0u8, render_pass: 0u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 3u32, base_vertex: 8i32,
+            region_dist_key: 0u32, section_dist_key: 0u32,
+        },
+    ]
+    let st_z: MdiFrameStats = enc.encode(zero_in, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_z.commands_emitted == 3u32 && st_z.quads_submitted == 3u64
+    assert enc.counts[0u64] == 6i32 && enc.base_vertices[0u64] == 8i32
+    assert enc.counts[1u64] == 6i32 && enc.base_vertices[1u64] == 12i32
+    assert enc.counts[2u64] == 6i32 && enc.base_vertices[2u64] == 16i32
+
+    // 6. Command buffer capacity truncation and base_vertex i32 overflow stop cleanly with accurate counts.
+    let tiny: MdiCommandEncoder = MdiCommandEncoder.with_capacity(1u64, 4u64)
+    tiny.max_shared_quads = 4u32
+    let big_in: [MdiSectionBucketInput; 1] = [
+        MdiSectionBucketInput {
+            region_id: 4u32, section_slot: 0u8, render_pass: 0u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 5u32, base_vertex: 0i32,
+            region_dist_key: 0u32, section_dist_key: 0u32,
+        },
+    ]
+    let st_t: MdiFrameStats = tiny.encode(big_in, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_t.commands_emitted == 1u32 && st_t.quads_submitted == 4u64
+    assert tiny.cmd_count == 1u32 && tiny.counts[0u64] == 24i32
+    assert tiny.batch_count == 1u32 && tiny.batches[0u64].quad_count == 4u64
+
+    enc.max_shared_quads = 4u32
+    let ovf_in: [MdiSectionBucketInput; 1] = [
+        MdiSectionBucketInput {
+            region_id: 5u32, section_slot: 0u8, render_pass: 0u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 5u32, base_vertex: 0x7FFF_FFF8i32,
+            region_dist_key: 0u32, section_dist_key: 0u32,
+        },
+    ]
+    let st_ovf: MdiFrameStats = enc.encode(ovf_in, .PassDistanceFacing, CullStats.new(), 0u64, 0u64)
+    assert st_ovf.commands_emitted == 1u32 && st_ovf.quads_submitted == 4u64
+    assert enc.counts[0u64] == 24i32 && enc.base_vertices[0u64] == 0x7FFF_FFF8i32
+}
