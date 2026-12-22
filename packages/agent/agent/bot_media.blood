@@ -4,17 +4,19 @@ namespace agent
 // and Chrome Trace / Perfetto endpoints for `marrow/agent`.
 //
 // All HTTP routes and `POST /act` verbs handled here are invoked strictly after
-// `inspect_auth_headers` enforces the `127.0.0.1` `Host`, `Origin` /
-// `Sec-Fetch-Site`, and constant-time `Bearer` token firewall.
+// `inspect_auth_headers_ext` enforces the `127.0.0.1` `Host`, `Origin` /
+// `Sec-Fetch-Site`, framing, and constant-time `Bearer` token firewall.
 
 priv const I32_MIN_I64: i64 = -2147483648i64
 priv const I32_MAX_I64: i64 = 2147483647i64
 priv const U32_MAX_U64: u64 = 4294967295u64
 priv const U16_MAX_U64: u64 = 65535u64
 priv const MAX_HOLD_TICKS: u64 = 1000000u64
+priv const MAX_WEATHER_TICKS: u32 = 4294967276u32
 priv const MAX_FILL_VOXELS: i64 = 65536i64
 priv const MAX_WAYPOINTS: u64 = 4096u64
 priv const MAX_EVENT_DATA_BYTES: u64 = 2048u64
+priv const MAX_SLOT_STR_BYTES: u64 = 255u64
 priv const DEFAULT_GOTO_TIMEOUT_TICKS: u32 = 300u32
 priv const DEFAULT_DIG_TIMEOUT_TICKS: u32 = 100u32
 priv const DEFAULT_DIG_EXPECTED_TICKS: u32 = 20u32
@@ -238,6 +240,22 @@ priv fn finite_f64_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 fails 
     v
 }
 
+priv fn req_finite_f32_field(c: std.json.Cursor, key: str) -> f32 fails { std.json.Bad } {
+    let v: f64 = req_finite_f64_field(c, key)?
+    let .Some(f) = f64_to_finite_f32(v) else {
+        fail bad_json(c.offset())
+    }
+    f
+}
+
+priv fn finite_f32_or(c: std.json.Cursor, key: str, fallback: f64) -> f32 fails { std.json.Bad } {
+    let v: f64 = finite_f64_or(c, key, fallback)?
+    let .Some(f) = f64_to_finite_f32(v) else {
+        fail bad_json(c.offset())
+    }
+    f
+}
+
 priv fn parse_vec3_i32(arr: std.json.Cursor) -> (i32, i32, i32) fails { std.json.Bad } {
     if arr.kind()? != .Array {
         fail bad_json(arr.offset())
@@ -319,16 +337,20 @@ priv fn parse_hit_uv(c: std.json.Cursor) -> (f32, f32) fails { std.json.Bad } {
         if uvc.kind()? != .Array {
             fail bad_json(uvc.offset())
         }
-        let u: f64 = uvc.index(0u64)?.as_f64()?
-        let v: f64 = uvc.index(1u64)?.as_f64()?
-        if !std.f64.is_finite(u) || !std.f64.is_finite(v) {
+        let .Some(uf) = f64_to_finite_f32(uvc.index(0u64)?.as_f64()?) else {
             fail bad_json(uvc.offset())
         }
-        return (u.to_f32(), v.to_f32())
+        let .Some(vf) = f64_to_finite_f32(uvc.index(1u64)?.as_f64()?) else {
+            fail bad_json(uvc.offset())
+        }
+        if (try { let _ = uvc.index(2u64)?; true } catch { std.json.Bad { .. } => false }) {
+            fail bad_json(uvc.offset())
+        }
+        return (uf, vf)
     }
-    let u: f64 = finite_f64_or(c, "u", 0.5f64)?
-    let v: f64 = finite_f64_or(c, "v", 0.5f64)?
-    (u.to_f32(), v.to_f32())
+    let u: f32 = finite_f32_or(c, "u", 0.5f64)?
+    let v: f32 = finite_f32_or(c, "v", 0.5f64)?
+    (u, v)
 }
 
 priv fn parse_timeout_ticks(c: std.json.Cursor, fallback: u32) -> u32 fails { std.json.Bad } {
@@ -457,14 +479,16 @@ priv fn dispatch_look_act(
     let has_at: Option<std.json.Cursor> = c.opt_field("at")?
     if has_at is .Some(ac) {
         let (tx, ty, tz) = parse_vec3_f64(ac)?
-        let max_deg: f32 = finite_f64_or(c, "max_deg", srv.bot_ctrl.turn_rate_deg.to_f64())?.to_f32()
+        let max_deg: f32 = finite_f32_or(c, "max_deg", srv.bot_ctrl.turn_rate_deg.to_f64())?
+        if max_deg < 0.0f32 { fail bad_json(c.offset()) }
         return job_enqueued_resp(bot.enqueue_look(mut srv.bot_ctrl, tx, ty, tz, max_deg, timeout))
     }
     if c.opt_field("x")? is .Some {
         let tx: f64 = req_finite_f64_field(c, "x")?
         let ty: f64 = req_finite_f64_field(c, "y")?
         let tz: f64 = req_finite_f64_field(c, "z")?
-        let max_deg: f32 = finite_f64_or(c, "max_deg", srv.bot_ctrl.turn_rate_deg.to_f64())?.to_f32()
+        let max_deg: f32 = finite_f32_or(c, "max_deg", srv.bot_ctrl.turn_rate_deg.to_f64())?
+        if max_deg < 0.0f32 { fail bad_json(c.offset()) }
         return job_enqueued_resp(bot.enqueue_look(mut srv.bot_ctrl, tx, ty, tz, max_deg, timeout))
     }
     let has_yaw: Option<f64> = c.opt_f64("yaw")?
@@ -480,22 +504,32 @@ priv fn dispatch_look_act(
         .Some(v) => v,
         .None => wire.get_f32_le(frame.bytes, wire.HF_CAM_PITCH).to_f64(),
     }
-    if !std.f64.is_finite(yaw) || !std.f64.is_finite(pitch) {
+    let .Some(yaw_f32) = f64_to_finite_f32(yaw) else {
         fail bad_json(c.offset())
     }
-    let dir: math.V3 = bot.look_direction(yaw.to_f32(), pitch.to_f32())
+    let .Some(pitch_f32) = f64_to_finite_f32(pitch) else {
+        fail bad_json(c.offset())
+    }
+    let dir: math.V3 = bot.look_direction(yaw_f32, pitch_f32)
     let raw_cx: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS)
     let raw_cy: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 8u64)
     let raw_cz: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 16u64)
     let cx: f64 = if std.f64.is_finite(raw_cx) { raw_cx } else { 0.0f64 }
     let cy: f64 = if std.f64.is_finite(raw_cy) { raw_cy } else { 0.0f64 }
     let cz: f64 = if std.f64.is_finite(raw_cz) { raw_cz } else { 0.0f64 }
-    let max_deg: f32 = finite_f64_or(c, "max_deg", 0.0f64)?.to_f32()
+    let tx: f64 = cx + dir.x.to_f64() * LOOK_RAY_DIST
+    let ty: f64 = cy + dir.y.to_f64() * LOOK_RAY_DIST
+    let tz: f64 = cz + dir.z.to_f64() * LOOK_RAY_DIST
+    if !std.f64.is_finite(tx) || !std.f64.is_finite(ty) || !std.f64.is_finite(tz) {
+        fail bad_json(c.offset())
+    }
+    let max_deg: f32 = finite_f32_or(c, "max_deg", 0.0f64)?
+    if max_deg < 0.0f32 { fail bad_json(c.offset()) }
     let jid: u32 = bot.enqueue_look(
         mut srv.bot_ctrl,
-        cx + dir.x.to_f64() * LOOK_RAY_DIST,
-        cy + dir.y.to_f64() * LOOK_RAY_DIST,
-        cz + dir.z.to_f64() * LOOK_RAY_DIST,
+        tx,
+        ty,
+        tz,
         max_deg,
         timeout,
     )
@@ -531,13 +565,13 @@ priv fn dispatch_goto_act(mut srv: AgentServer, c: std.json.Cursor) -> std.bytes
         let z: i32 = req_i32_field(c, "z")?
         wps.push((x, y, z))
     }
-    let radius_f64: f64 = finite_f64_or(c, "radius", DEFAULT_GOTO_RADIUS.to_f64())?
-    if radius_f64 < 0.0f64 {
+    let radius_f32: f32 = finite_f32_or(c, "radius", DEFAULT_GOTO_RADIUS.to_f64())?
+    if radius_f32 < 0.0f32 {
         fail bad_json(c.offset())
     }
     let sprint: bool = c.bool_or("sprint", true)?
     let timeout: u32 = parse_timeout_ticks(c, DEFAULT_GOTO_TIMEOUT_TICKS)?
-    job_enqueued_resp(bot.enqueue_goto(mut srv.bot_ctrl, wps.view_of(), radius_f64.to_f32(), sprint, timeout))
+    job_enqueued_resp(bot.enqueue_goto(mut srv.bot_ctrl, wps.view_of(), radius_f32, sprint, timeout))
 }
 
 priv fn dispatch_stop_act(mut srv: AgentServer, c: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
@@ -650,6 +684,9 @@ priv fn dispatch_fill_blocks_act(mut srv: AgentServer, c: std.json.Cursor) -> st
         fail bad_json(c.offset())
     }
     let block_id: str = parse_nonempty_str_pair(c, "id", "block")?
+    if block_id.len() > MAX_ACT_ID_BYTES || has_ctrl_or_space(block_id) {
+        fail bad_json(c.offset())
+    }
     let state_meta: u16 = parse_u16_or(c, "state_meta", 0u16)?
     srv.pending_world_actions.push(.FillBlocks {
         min_x: min_x,
@@ -673,18 +710,20 @@ priv fn dispatch_world_act(
     if kind == "teleport" {
         let (x, y, z) = parse_pos_f64(c)?
         let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
-        let yaw: f32 = finite_f64_or(c, "yaw", 0.0f64)?.to_f32()
-        let pitch: f32 = finite_f64_or(c, "pitch", 0.0f64)?.to_f32()
+        let yaw: f32 = finite_f32_or(c, "yaw", 0.0f64)?
+        let pitch: f32 = finite_f32_or(c, "pitch", 0.0f64)?
         srv.pending_world_actions.push(.Teleport { x: x, y: y, z: z, yaw: yaw, pitch: pitch, dim: dim })
         return ok_resp()
     }
     if kind == "give" {
         let item_id: str = parse_nonempty_str_pair(c, "id", "item")?
+        if item_id.len() > MAX_ACT_ID_BYTES || has_ctrl_or_space(item_id) { fail bad_json(c.offset()) }
         let count: u32 = parse_u32_or(c, "count", 1u32)?
         if count == 0u32 { fail bad_json(c.offset()) }
         let meta_id: u32 = parse_u32_or(c, "meta_id", 0u32)?
         let aux_val: u64 = c.u64_or("aux_val", 0u64)?
         let snbt: str = c.str_or("snbt", "")?
+        if snbt.len() > MAX_ACT_TEXT_BYTES || has_ctrl_byte(snbt) { fail bad_json(c.offset()) }
         srv.pending_world_actions.push(.Give {
             item_id: move item_id,
             count: count,
@@ -696,11 +735,13 @@ priv fn dispatch_world_act(
     }
     if kind == "spawn_entity" {
         let entity_id: str = parse_nonempty_str_pair(c, "id", "entity")?
+        if entity_id.len() > MAX_ACT_ID_BYTES || has_ctrl_or_space(entity_id) { fail bad_json(c.offset()) }
         let (x, y, z) = parse_pos_f64(c)?
-        let yaw: f32 = finite_f64_or(c, "yaw", 0.0f64)?.to_f32()
+        let yaw: f32 = finite_f32_or(c, "yaw", 0.0f64)?
         let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
         let meta_id: u32 = parse_u32_or(c, "meta_id", 0u32)?
         let snbt: str = c.str_or("snbt", "")?
+        if snbt.len() > MAX_ACT_TEXT_BYTES || has_ctrl_byte(snbt) { fail bad_json(c.offset()) }
         srv.pending_world_actions.push(.SpawnEntity {
             entity_id: move entity_id,
             x: x,
@@ -718,7 +759,14 @@ priv fn dispatch_world_act(
     }
     if kind == "load_schematic" {
         let path: str = c.field("path")?.as_str()?
-        if path.len() == 0u64 { fail bad_json(c.offset()) }
+        let path_raw: [u8] = path
+        if path_raw.len() == 0u64
+            || path_raw.len() > MAX_PATH_STR_BYTES
+            || has_ctrl_byte(path)
+            || has_dotdot_segment(path_raw)
+        {
+            fail bad_json(c.offset())
+        }
         let (x, y, z) = parse_pos_i32(c)?
         let include_air: bool = c.bool_or("include_air", false)?
         srv.pending_world_actions.push(.LoadSchematic {
@@ -769,13 +817,14 @@ priv fn dispatch_world_act(
             fail bad_json(c.offset())
         }
         let ticks: u32 = parse_u32_or(c, "ticks", 0u32)?
+        if ticks > MAX_WEATHER_TICKS { fail bad_json(c.offset()) }
         srv.pending_world_actions.push(.SetWeather { kind: move wkind, ticks: ticks })
         return ok_resp()
     }
     if kind == "chat" {
         let text: str = parse_nonempty_str_pair(c, "text", "message")?
         let raw: [u8] = text
-        if raw.len() == 0u64 || raw[0u64] == '/' {
+        if raw.len() == 0u64 || raw.len() > MAX_ACT_TEXT_BYTES || raw[0u64] == '/' || has_ctrl_byte(text) {
             fail bad_json(c.offset())
         }
         srv.pending_world_actions.push(.Chat { text: move text })
@@ -785,6 +834,7 @@ priv fn dispatch_world_act(
         let screen_id: u16 = parse_u16_or(c, "screen_id", 0u16)?
         let rev: u32 = parse_u32_or(c, "rev", 0u32)?
         let slot_region: str = c.str_or("region", "")?
+        if slot_region.len() > MAX_SLOT_STR_BYTES || has_ctrl_byte(slot_region) { fail bad_json(c.offset()) }
         let idx_u64: u64 = match c.opt_u64("index")? {
             .Some(v) => v,
             .None => c.field("slot")?.as_u64()?,
@@ -794,7 +844,9 @@ priv fn dispatch_world_act(
         if btn_u64 > 255u64 { fail bad_json(c.offset()) }
         let shift: bool = c.bool_or("shift", false)?
         let action: str = c.str_or("action", "pickup_all")?
-        if action.len() == 0u64 { fail bad_json(c.offset()) }
+        if action.len() == 0u64 || action.len() > MAX_SLOT_STR_BYTES || has_ctrl_byte(action) {
+            fail bad_json(c.offset())
+        }
         srv.pending_world_actions.push(.ClickSlot {
             screen_id: screen_id,
             rev: rev,
@@ -817,7 +869,9 @@ priv fn dispatch_world_act(
             .Some(v) => move v,
             .None => c.field("value")?.as_str()?,
         }
+        if text.len() > MAX_ACT_TEXT_BYTES || has_nul_byte(text) { fail bad_json(c.offset()) }
         if c.opt_str("id")? is .Some(nid) {
+            if nid.len() > MAX_ACT_ID_BYTES { fail bad_json(c.offset()) }
             if nid.len() > 0u64 {
                 ui.inject_text(mut ui_ctx, nid, text)
                 return ok_resp()
@@ -836,9 +890,9 @@ priv fn dispatch_world_act(
     }
     if kind == "set_knob" {
         let name: str = c.field("name")?.as_str()?
-        if name.len() == 0u64 { fail bad_json(c.offset()) }
-        let val: f64 = req_finite_f64_field(c, "value")?
-        srv.pending_knobs.push((move name, val.to_f32()))
+        if name.len() == 0u64 || name.len() > MAX_ACT_ID_BYTES { fail bad_json(c.offset()) }
+        let val: f32 = req_finite_f32_field(c, "value")?
+        srv.pending_knobs.push((move name, val))
         return ok_resp()
     }
     bad_action_resp()
@@ -847,7 +901,7 @@ priv fn dispatch_world_act(
 /// Dispatches all Wave 6 bot locomotion, interaction, and world-mutation `POST /act` verbs.
 ///
 /// Called only after the existing 12 core `AgentAction` verbs fail to match and strictly
-/// behind `inspect_auth_headers`. Returns `400 {"error":"bad_action"}` on unknown or
+/// behind `inspect_auth_headers_ext`. Returns `400 {"error":"bad_action"}` on unknown or
 /// malformed payloads, or `503 {"error":"job_queue_full"}` when `srv.bot_ctrl` is full.
 priv fn handle_bot_media_action(
     mut srv: AgentServer,
@@ -1013,7 +1067,7 @@ priv fn handle_record_start(
             .None => c.str_or("path", "")?,
         }
         let path_raw: [u8] = out_path
-        if path_raw.len() > 0u64 && path_raw[0u64] == '-' {
+        if path_raw.len() > 0u64 && (path_raw[0u64] == '-' || !is_safe_path_str(out_path)) {
             fail bad_json(c.offset())
         }
         let flip_y: bool = c.bool_or("flip_y", true)?

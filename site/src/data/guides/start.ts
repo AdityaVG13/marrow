@@ -233,7 +233,7 @@ Package {
       { type: "h2", id: "test", text: "3. Test in memory (< 10 ms)" },
       {
         type: "p",
-        text: "`marrow.SimHost` implements `Host`, `Ui`, `Gpu`, and `Sim` in memory, with no JVM or window needed. Each `marrow.Ui` call appends a node to `st.tree`, so tests inspect real widget output.",
+        text: "`marrow.SimHost` implements `Host`, `Ui`, `Gpu`, `World`, and `Data` in memory, with no JVM or window needed. Each `marrow.Ui` call appends a node to `st.tree`, so tests inspect real widget output.",
       },
       {
         type: "code",

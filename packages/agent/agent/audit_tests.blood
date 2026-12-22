@@ -1,0 +1,775 @@
+namespace agent
+
+// Pure (zero `sys.SysC`) security and boundary regression tests for `agent`.
+// Covers HTTP/1.1 firewall and framing, `/record/start` path traversal,
+// `POST /act` parsing (all 26 Wave 6 verbs + core 12, NaN/inf/f32 overflow,
+// oversized strings, trailing garbage), `POST /wait` timeout bounds and queue
+// cap, `GET /events` and `GET /logs` `since` overflow, and `GET /tree` JSON
+// escaping.
+
+priv fn at_make_raw_req(head_and_body: str) -> Vec<u8> {
+    let raw: [u8] = head_and_body
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn at_dispatch(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    client_id: i32,
+    now_ns: u64,
+    raw: [u8],
+) -> (u16, str) {
+    let .Some(resp) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw) else {
+        return (0u16, "")
+    }
+    let (st, _h, body) = split_resp(resp.view_of())
+    (st, body)
+}
+
+priv fn at_act(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    body: str,
+) -> (u16, str) {
+    send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, body)
+}
+
+priv fn at_wait(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    client_id: i32,
+    now_ns: u64,
+    body: str,
+) -> (u16, str) {
+    let req: Vec<u8> = make_req("POST", "/wait", srv.port, srv.token, "", body)
+    at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, req.view_of())
+}
+
+priv fn at_wrap_str(prefix: str, mid: str, suffix: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + mid.len() + suffix.len())
+    b.push_str(prefix)
+    b.push_str(mid)
+    b.push_str(suffix)
+    finish_utf8(b)
+}
+
+priv fn at_req_with_raw_hdrs(method: str, target: str, hdrs: str, body: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(method.len() + target.len() + hdrs.len() + body.len() + 32u64)
+    b.push_str(method)
+    b.push_byte(' ')
+    b.push_str(target)
+    b.push_str(" HTTP/1.1\r\n")
+    b.push_str(hdrs)
+    b.push_str("\r\n")
+    b.push_str(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn at_req_with_cl(method: str, target: str, port: u32, tok: str, cl_hdr: str, body: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + target.len() + cl_hdr.len() + body.len())
+    b.push_str(method)
+    b.push_byte(' ')
+    b.push_str(target)
+    b.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    push_dec_u64(mut b, port.to_u64())
+    b.push_str("\r\nAuthorization: Bearer ")
+    b.push_str(tok)
+    b.push_str("\r\n")
+    b.push_str(cl_hdr)
+    b.push_str("\r\n")
+    b.push_str(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn at_hot_auth_check(hdrs: str, tok: str, port: u32) -> u16 {
+    check_auth_headers(hdrs, tok, port)
+}
+
+test "audit: HTTP/1.1 firewall blocks Origin, Sec-Fetch-Site, Host, auth, CRLF, and smuggling (pure)" {
+    let port: u32 = 41234u32
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Baseline valid checks + zero-heap-alloc verification.
+    let ok_hdrs: str = "Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert at_hot_auth_check(ok_hdrs, TEST_TOKEN, port) == 200u16
+    assert validate_request_headers(ok_hdrs, TEST_TOKEN, port) == 200u16
+    assert check_auth_headers("Host: LOCALHOST:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 200u16
+    assert check_auth_headers("GET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\nOrigin: https://body.example\r\n", TEST_TOKEN, port) == 200u16
+
+    // Origin & Sec-Fetch-Site (any case, empty, after Authorization) -> 403.
+    let csrf_cases: [str; 6] = [
+        "Origin: https://evil.test\r\n",
+        "oRiGiN: null\r\n",
+        "Origin:\r\n",
+        "Sec-Fetch-Site: cross-site\r\n",
+        "sec-fetch-site: same-origin\r\n",
+        "SEC-FETCH-SITE: none\r\n",
+    ]
+    for hdr in csrf_cases {
+        let req: Vec<u8> = make_req("GET", "/state", port, TEST_TOKEN, hdr, "")
+        let (st, body) = at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, req.view_of())
+        assert st == 403u16
+        assert body == "{\"error\":\"cross_origin_forbidden\"}"
+    }
+
+    // Host variations: duplicate (valid+valid, bad+valid, valid+bad), missing, leading zero port,
+    // trailing dot, userinfo, IPv6, port 0 -> 403.
+    let bad_hosts: [str; 9] = [
+        "Host: 127.0.0.1:41234\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n",
+        "Host: evil.test:41234\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n",
+        "Host: 127.0.0.1:41234\r\nhost: localhost:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n",
+        "Authorization: Bearer ${TEST_TOKEN}\r\n",
+        "Host: 127.0.0.1:041234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n",
+        "Host: localhost.:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n",
+        "Host: user@127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n",
+        "Host: [::1]:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n",
+        "Host: 127.0.0.1:41234:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n",
+    ]
+    for h in bad_hosts {
+        assert check_auth_headers(h, TEST_TOKEN, port) == 403u16
+        let req: Vec<u8> = at_req_with_raw_hdrs("GET", "/state", h, "")
+        let (st, body) = at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, req.view_of())
+        assert st == 403u16
+        assert body == "{\"error\":\"invalid_host\"}"
+    }
+    assert check_auth_headers("Host: 127.0.0.1:0\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, 0u32) == 403u16
+
+    // Constant-time Authorization checks: wrong first/last byte, prefix, suffix, double space,
+    // tab, lowercase scheme, duplicate valid header, empty expected token -> 401.
+    let bad_auths: [str; 8] = [
+        "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee",
+        "0123456789abcdef",
+        "${TEST_TOKEN}0",
+        " ${TEST_TOKEN}",
+        "",
+        "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+    ]
+    for tok in bad_auths {
+        assert check_auth_headers("Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${tok}\r\n", TEST_TOKEN, port) == 401u16
+    }
+    assert check_auth_headers("Host: 127.0.0.1:41234\r\nAuthorization: Bearer\t${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 401u16
+    assert check_auth_headers("Host: 127.0.0.1:41234\r\nAuthorization: bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 401u16
+    assert check_auth_headers("Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 401u16
+    assert check_auth_headers("Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", "", port) == 401u16
+
+    // Trailing space OWS on Authorization header value is trimmed per RFC 9110.
+    assert check_auth_headers("Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}  \r\n", TEST_TOKEN, port) == 200u16
+
+    // Bare LF / bare CR cannot terminate headers early to hide Origin or smuggle headers.
+    let bare_lf_origin: Vec<u8> = at_make_raw_req("GET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\nOrigin: https://evil.test\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bare_lf_origin.view_of()).0 == 400u16
+    let bare_cr_origin: Vec<u8> = at_make_raw_req("GET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\rOrigin: https://evil.test\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bare_cr_origin.view_of()).0 == 400u16
+    let bare_lf_rl: Vec<u8> = at_make_raw_req("GET /state HTTP/1.1\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bare_lf_rl.view_of()).0 == 400u16
+    let bare_cr_rl: Vec<u8> = at_make_raw_req("GET /state HTTP/1.1\rHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bare_cr_rl.view_of()).0 == 400u16
+    assert check_auth_headers("Host: 127.0.0.1:41234\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 400u16
+    assert check_auth_headers("Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r", TEST_TOKEN, port) == 400u16
+
+    // Duplicate/injected request line after the real request line must NOT be skipped.
+    let dup_rl: Vec<u8> = at_make_raw_req("GET /state HTTP/1.1\r\nGET /evil HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, dup_rl.view_of()).0 == 403u16
+    assert check_auth_headers("garbage HTTP/9.9 junk\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 403u16
+
+    // Invalid header names (empty, space before colon, obs-fold, non-tchar) -> 403.
+    assert check_auth_headers(": value\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 403u16
+    assert check_auth_headers("Host : 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 403u16
+    assert check_auth_headers("Host: 127.0.0.1:41234\r\n folded: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 403u16
+    assert check_auth_headers("Host: 127.0.0.1:41234\r\n\tfolded: x\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 403u16
+    assert check_auth_headers("X(bad): 1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 403u16
+    assert check_auth_headers("NoColonLine\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n", TEST_TOKEN, port) == 403u16
+
+    // Control bytes in header values (NUL, VT, DEL) -> 400.
+    let nul_hdr: Vec<u8> = at_make_raw_req("GET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\nX-A: b\u{00}c\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, nul_hdr.view_of()).0 == 400u16
+    let vt_hdr: Vec<u8> = at_make_raw_req("GET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\nX-A: b\u{0b}c\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, vt_hdr.view_of()).0 == 400u16
+    let del_hdr: Vec<u8> = at_make_raw_req("GET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\nX-A: b\u{7f}c\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, del_hdr.view_of()).0 == 400u16
+
+    // Content-Length mismatch, missing Content-Length with body, duplicates, invalid syntax,
+    // and Transfer-Encoding (CL.TE / TE.CL) -> 400.
+    let quit_body: str = "{\"type\":\"quit\"}"
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: 5\r\n", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: 99\r\n", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("GET", "/state", port, TEST_TOKEN, "", "smuggled").view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: 15\r\nContent-Length: 15\r\n", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: 15\r\ncontent-length: 0\r\n", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: -1\r\n", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: +15\r\n", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: 15, 15\r\n", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: 15 15\r\n", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: 15abc\r\n", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: \r\n", "").view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: 18446744073709551616\r\n", "").view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Transfer-Encoding: chunked\r\n", "0\r\n\r\n").view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Transfer-Encoding: chunked\r\nContent-Length: 15\r\n", quit_body).view_of()).0 == 400u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/act", port, TEST_TOKEN, "Content-Length: 15\r\ntransfer-encoding: chunked\r\n", quit_body).view_of()).0 == 400u16
+    assert !srv.quit_requested
+
+    // Valid Content-Length: 0 on empty body and exact Content-Length on HTTP/1.0 -> 200.
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("GET", "/state", port, TEST_TOKEN, "Content-Length: 0\r\n", "").view_of()).0 == 200u16
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, at_req_with_cl("POST", "/trace/start", port, TEST_TOKEN, "Content-Length: 02\r\n", "{}").view_of()).0 == 200u16
+    let h10: Vec<u8> = at_make_raw_req("GET /state HTTP/1.0\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, h10.view_of()).0 == 200u16
+
+    // Malformed request lines -> 400 (and HTTP/1.1 without headers -> 403 invalid_host).
+    let bad_rls: [str; 15] = [
+        "",
+        "GET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\n",
+        "\r\n\r\n",
+        "GET HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        "GET /state\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        " GET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        "GET  /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        "GET /state  HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        "GET /state HTTP/1.1 \r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        "GET\t/state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        "GET /state HTTP/2.0\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        "GET /state http/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        "GET foo HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        "GET http://127.0.0.1:41234/state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+        "GET /state#frag HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n",
+    ]
+    for r in bad_rls {
+        let rv: Vec<u8> = at_make_raw_req(r)
+        assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, rv.view_of()).0 == 400u16
+    }
+    let bad_method_ctl: Vec<u8> = at_make_raw_req("G\u{00}ET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bad_method_ctl.view_of()).0 == 400u16
+    let bad_method_paren: Vec<u8> = at_make_raw_req("G(ET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bad_method_paren.view_of()).0 == 400u16
+    let bad_target_tab: Vec<u8> = at_make_raw_req("GET /state\tHTTP/1.1 HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bad_target_tab.view_of()).0 == 400u16
+    let bad_target_nul: Vec<u8> = at_make_raw_req("GET /state\u{00} HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bad_target_nul.view_of()).0 == 400u16
+    let no_hdrs: Vec<u8> = at_make_raw_req("GET /state HTTP/1.1\r\n\r\n")
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, no_hdrs.view_of()).0 == 403u16
+}
+
+test "audit: POST /record/start and path fields reject traversal, UNC, protocols, and control bytes (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41235u32)
+    let frame: wire.HostFrame = make_frame()
+    wire.put_i32_le(mut frame.bytes, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame.bytes, wire.HF_FB_HEIGHT, 360i32)
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Rejected `/record/start` out_path values (JSON-escaped strings).
+    let bad_paths: [str; 25] = [
+        "..",
+        "../evil.mvid",
+        "..\\\\evil.mvid",
+        "a/../../evil.mp4",
+        "a\\\\..\\\\b.mp4",
+        "a/..",
+        "a\\\\..",
+        "C:\\\\tmp\\\\..\\\\evil.mvid",
+        "/tmp/../etc/passwd",
+        "-evil.mp4",
+        "foo\\u0000bar.mp4",
+        "foo\\nbar.mp4",
+        "foo\\rbar.mp4",
+        "foo\\u001fbar.mp4",
+        "foo\\u007fbar.mp4",
+        "\\\\\\\\server\\\\share\\\\a.mp4",
+        "//server/share/a.mp4",
+        "\\\\\\\\?\\\\C:\\\\a.mp4",
+        "\\\\root.mp4",
+        "file:///etc/passwd",
+        "http://evil.test/a.mp4",
+        "pipe:1",
+        "C:rel.mp4",
+        "clip.mp4:ads",
+        "C:\\\\tmp\\\\a.mp4:ads",
+    ]
+    for bp in bad_paths {
+        let body: str = "{\"out_path\":\"${bp}\"}"
+        assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, body).0 == 400u16
+    }
+    let bad_roots: [str; 4] = ["/", "C:/", "C:\\\\", "."]
+    for br in bad_roots {
+        let body: str = "{\"path\":\"${br}\"}"
+        assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, body).0 == 400u16
+    }
+
+    // Oversized out_path (4097 rejected, 4096 accepted).
+    let p4097: str = at_wrap_str("{\"out_path\":\"", repeat_ascii('a', MAX_PATH_STR_BYTES + 1u64), "\"}")
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, p4097).0 == 400u16
+    let p4096: str = at_wrap_str("{\"out_path\":\"", repeat_ascii('a', MAX_PATH_STR_BYTES), "\"}")
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, p4096).0 == 200u16
+
+    // Valid paths (empty/omitted, relative, dotted non-traversal, dir for png_seq, clean absolute).
+    let good_paths: [str; 7] = [
+        "",
+        "build/test.mvid",
+        "C:\\\\tmp\\\\clip.mvid",
+        "/tmp/clip.mvid",
+        "frames/",
+        "clip..mp4",
+        ".hidden/out.mvid",
+    ]
+    for gp in good_paths {
+        let body: str = "{\"out_path\":\"${gp}\"}"
+        assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, body).0 == 200u16
+    }
+
+    // `/record/stop` and `/trace/stop` accept blank or valid JSON object, reject trailing garbage.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/stop", 0u64, "").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/stop", 0u64, "{}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/stop", 0u64, "{} junk").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/trace/stop", 0u64, "").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/trace/stop", 0u64, "{}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/trace/stop", 0u64, "{} junk").0 == 400u16
+
+    // `mod_reload` and `load_schematic` path traversal and control-byte rejection.
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":0,\"path\":\"../evil.dll\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":0,\"path\":\"\\\\\\\\evil\\\\a.dll\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":0,\"path\":\"a\\u0000b.dll\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":0,\"path\":\"C:\\\\mods\\\\ok.dll\"}").0 == 200u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"load_schematic\",\"path\":\"../evil.schem\",\"pos\":[0,0,0]}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"load_schematic\",\"path\":\"a\\nb.schem\",\"pos\":[0,0,0]}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"load_schematic\",\"path\":\"marrow:arena\",\"pos\":[0,64,0]}").0 == 200u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"load_schematic\",\"path\":\"fixtures/arena.schem\",\"pos\":[0,64,0]}").0 == 200u16
+}
+
+test "audit: POST /act covers all 26 Wave 6 verbs plus core verbs, NaN/inf/f32 overflow, sizes, and trailing garbage (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41236u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // 1. All 26 Wave 6 verbs accept valid payloads.
+    let wave6_ok: [str; 26] = [
+        "{\"type\":\"move\",\"forward\":1.0,\"strafe\":-0.5,\"hold_ticks\":2}",
+        "{\"type\":\"look\",\"at\":[1.0,64.0,2.0],\"max_deg\":45.0}",
+        "{\"type\":\"goto\",\"to\":[3,64,4],\"radius\":1.0}",
+        "{\"type\":\"stop\"}",
+        "{\"type\":\"dig\",\"pos\":[1,2,3],\"face\":1}",
+        "{\"type\":\"place\",\"pos\":[1,2,3],\"face\":\"up\",\"hit_uv\":[0.5,0.5]}",
+        "{\"type\":\"interact\",\"pos\":[1,2,3],\"face\":\"north\",\"hit_uv\":[0.25,0.75]}",
+        "{\"type\":\"use_item\",\"hold_ticks\":1}",
+        "{\"type\":\"attack\",\"target\":[1.0,2.0,3.0]}",
+        "{\"type\":\"teleport\",\"pos\":[0.5,70.0,-0.5],\"yaw\":90.0,\"pitch\":-10.0,\"dim\":0}",
+        "{\"type\":\"give\",\"id\":\"minecraft:stone\",\"count\":4,\"snbt\":\"{CustomModelData:1}\"}",
+        "{\"type\":\"spawn_entity\",\"id\":\"minecraft:pig\",\"x\":1.0,\"y\":64.0,\"z\":2.0,\"yaw\":180.0}",
+        "{\"type\":\"fill_blocks\",\"min\":[0,0,0],\"max\":[63,63,15],\"id\":\"minecraft:air\"}",
+        "{\"type\":\"load_schematic\",\"path\":\"marrow:test\",\"pos\":[0,64,0]}",
+        "{\"type\":\"load_chunk\",\"cx\":1,\"cz\":-1,\"ticket\":true}",
+        "{\"type\":\"unload_chunk\",\"cx\":1,\"cz\":-1}",
+        "{\"type\":\"save_world\",\"flush\":true}",
+        "{\"type\":\"reload_world\"}",
+        "{\"type\":\"set_time\",\"ticks\":6000,\"lock\":false}",
+        "{\"type\":\"set_weather\",\"kind\":\"clear\",\"ticks\":4294967276}",
+        "{\"type\":\"chat\",\"text\":\"hello\"}",
+        "{\"type\":\"click_slot\",\"index\":0,\"region\":\"hotbar\",\"action\":\"pickup_all\"}",
+        "{\"type\":\"select_hotbar\",\"slot\":8}",
+        "{\"type\":\"type_text\",\"text\":\"line1\\nline2\"}",
+        "{\"type\":\"set_pack\",\"index\":1,\"instant\":false}",
+        "{\"type\":\"set_knob\",\"name\":\"exposure\",\"value\":1.25}",
+    ]
+    for w in wave6_ok {
+        assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, w).0 == 200u16
+    }
+
+    // 2. All 12 core verbs accept valid payloads.
+    let core_ok: [str; 12] = [
+        "{\"type\":\"key\",\"code\":65,\"action\":\"tap\"}",
+        "{\"type\":\"click\",\"id\":\"btn\"}",
+        "{\"type\":\"slider\",\"id\":\"sl\",\"value\":0.5}",
+        "{\"type\":\"text\",\"id\":\"tx\",\"value\":\"hi\"}",
+        "{\"type\":\"toggle\",\"id\":\"tg\",\"checked\":true}",
+        "{\"type\":\"pack\",\"index\":0}",
+        "{\"type\":\"knob\",\"name\":\"k\",\"value\":-1.0}",
+        "{\"type\":\"cmd\",\"text\":\"time set day\"}",
+        "{\"type\":\"clock\",\"mode\":\"step\",\"steps\":1}",
+        "{\"type\":\"mod_reload\",\"slot\":0}",
+        "{\"type\":\"mod_toggle\",\"slot\":0,\"enabled\":true}",
+        "{\"type\":\"quit\"}",
+    ]
+    for c in core_ok {
+        assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, c).0 == 200u16
+    }
+
+    // 3. NaN, Infinity, -Infinity, f64 overflow (1e309), and f64->f32 overflow (1e40) -> 400.
+    let bad_floats: [str; 24] = [
+        "{\"type\":\"slider\",\"id\":\"s\",\"value\":NaN}",
+        "{\"type\":\"slider\",\"id\":\"s\",\"value\":Infinity}",
+        "{\"type\":\"slider\",\"id\":\"s\",\"value\":-Infinity}",
+        "{\"type\":\"slider\",\"id\":\"s\",\"value\":1e309}",
+        "{\"type\":\"slider\",\"id\":\"s\",\"value\":1e40}",
+        "{\"type\":\"slider\",\"id\":\"s\",\"value\":-3.5e38}",
+        "{\"type\":\"knob\",\"name\":\"k\",\"value\":1e40}",
+        "{\"type\":\"set_knob\",\"name\":\"k\",\"value\":-1e40}",
+        "{\"type\":\"move\",\"forward\":NaN}",
+        "{\"type\":\"move\",\"forward\":1e309}",
+        "{\"type\":\"move\",\"strafe\":-1e309}",
+        "{\"type\":\"look\",\"at\":[NaN,0,0]}",
+        "{\"type\":\"look\",\"at\":[0,1e309,0]}",
+        "{\"type\":\"look\",\"at\":[0,0,0],\"max_deg\":1e40}",
+        "{\"type\":\"look\",\"at\":[0,0,0],\"max_deg\":-1.0}",
+        "{\"type\":\"look\",\"yaw\":1e40}",
+        "{\"type\":\"look\",\"pitch\":-1e40}",
+        "{\"type\":\"goto\",\"to\":[0,0,0],\"radius\":1e40}",
+        "{\"type\":\"goto\",\"to\":[0,0,0],\"radius\":-0.1}",
+        "{\"type\":\"place\",\"pos\":[0,0,0],\"hit_uv\":[1e40,0.5]}",
+        "{\"type\":\"interact\",\"pos\":[0,0,0],\"v\":-1e40}",
+        "{\"type\":\"attack\",\"target\":[0,0,1e309]}",
+        "{\"type\":\"teleport\",\"pos\":[0,0,0],\"yaw\":1e40}",
+        "{\"type\":\"spawn_entity\",\"id\":\"minecraft:pig\",\"pos\":[0,0,0],\"yaw\":-1e40}",
+    ]
+    for bf in bad_floats {
+        assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, bf).0 == 400u16
+    }
+
+    // 4. Extra array element on hit_uv, set_weather u32+19 overflow, fill_blocks i32 range overflow,
+    // and goto > MAX_WAYPOINTS (4097).
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"place\",\"pos\":[0,0,0],\"hit_uv\":[0.5,0.5,0.1]}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"set_weather\",\"kind\":\"rain\",\"ticks\":4294967277}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"set_weather\",\"kind\":\"rain\",\"ticks\":4294967295}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"fill_blocks\",\"min\":[-2147483648,-2147483648,-2147483648],\"max\":[2147483647,2147483647,2147483647],\"id\":\"minecraft:air\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"fill_blocks\",\"min\":[0,0,0],\"max\":[65536,0,0],\"id\":\"minecraft:air\"}").0 == 400u16
+
+    let wp_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(34000u64)
+    wp_buf.push_str("{\"type\":\"goto\",\"waypoints\":[")
+    let wi: u64 = 0u64
+    while wi < MAX_WAYPOINTS + 1u64 {
+        if wi > 0u64 { wp_buf.push_byte(',') }
+        wp_buf.push_str("[0,0,0]")
+        wi += 1u64
+    }
+    wp_buf.push_str("]}")
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, finish_utf8(wp_buf)).0 == 400u16
+
+    // 5. Oversized string boundaries (MAX+1 -> 400, MAX -> 200).
+    let id_ok: str = repeat_ascii('i', MAX_ACT_ID_BYTES)
+    let id_big: str = repeat_ascii('i', MAX_ACT_ID_BYTES + 1u64)
+    let txt_ok: str = repeat_ascii('t', MAX_ACT_TEXT_BYTES)
+    let txt_big: str = repeat_ascii('t', MAX_ACT_TEXT_BYTES + 1u64)
+    let slot_ok: str = repeat_ascii('s', MAX_SLOT_STR_BYTES)
+    let slot_big: str = repeat_ascii('s', MAX_SLOT_STR_BYTES + 1u64)
+
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"click\",\"id\":\"", id_ok, "\"}")).0 == 200u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"click\",\"id\":\"", id_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"slider\",\"id\":\"", id_big, "\",\"value\":0}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"toggle\",\"id\":\"", id_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"knob\",\"name\":\"", id_big, "\",\"value\":0}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"set_knob\",\"name\":\"", id_big, "\",\"value\":0}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"give\",\"id\":\"", id_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"spawn_entity\",\"id\":\"", id_big, "\",\"pos\":[0,0,0]}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"fill_blocks\",\"min\":[0,0,0],\"max\":[0,0,0],\"id\":\"", id_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"type_text\",\"id\":\"", id_big, "\",\"text\":\"a\"}")).0 == 400u16
+
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"cmd\",\"text\":\"", txt_ok, "\"}")).0 == 200u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"cmd\",\"text\":\"", txt_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"chat\",\"text\":\"", txt_ok, "\"}")).0 == 200u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"chat\",\"text\":\"", txt_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"text\",\"id\":\"a\",\"value\":\"", txt_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"type_text\",\"text\":\"", txt_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"give\",\"id\":\"minecraft:stone\",\"snbt\":\"", txt_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"spawn_entity\",\"id\":\"minecraft:pig\",\"pos\":[0,0,0],\"snbt\":\"", txt_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"load_schematic\",\"path\":\"", repeat_ascii('p', MAX_PATH_STR_BYTES + 1u64), "\",\"pos\":[0,0,0]}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"mod_reload\",\"slot\":0,\"path\":\"", repeat_ascii('p', MAX_PATH_STR_BYTES + 1u64), "\"}")).0 == 400u16
+
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"click_slot\",\"index\":0,\"region\":\"", slot_ok, "\",\"action\":\"")).0 == 400u16
+    let cs_ok: str = at_wrap_str(at_wrap_str("{\"type\":\"click_slot\",\"index\":0,\"region\":\"", slot_ok, "\",\"action\":\""), slot_ok, "\"}")
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, cs_ok).0 == 200u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"click_slot\",\"index\":0,\"region\":\"", slot_big, "\"}")).0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, at_wrap_str("{\"type\":\"click_slot\",\"index\":0,\"action\":\"", slot_big, "\"}")).0 == 400u16
+
+    // 6. Control-byte / argument-injection rejection and per-verb range bounds.
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"say hi\\nop me\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"chat\",\"text\":\"hi\\n/op me\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"chat\",\"text\":\"hi\\u0000there\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"give\",\"id\":\"minecraft:stone 64\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"spawn_entity\",\"id\":\"minecraft:pig ~ ~ ~\",\"pos\":[0,0,0]}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"fill_blocks\",\"min\":[0,0,0],\"max\":[0,0,0],\"id\":\"stone replace\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"text\",\"id\":\"a\",\"value\":\"bad\\u0000nul\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"type_text\",\"text\":\"bad\\u0000nul\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"click_slot\",\"index\":0,\"region\":\"hot\\nbar\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"dig\",\"pos\":[0,0,0],\"face\":6}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"dig\",\"pos\":[0,0,0],\"timeout_ms\":600001}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"place\",\"pos\":[0,0,0],\"hotbar_slot\":9}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"place\",\"pos\":[0,0,0],\"hotbar_slot\":-2}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"give\",\"id\":\"minecraft:stone\",\"count\":0}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"click_slot\",\"index\":65536}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"click_slot\",\"index\":0,\"button\":256}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"load_chunk\",\"cx\":2147483648,\"cz\":0}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"set_pack\",\"index\":2147483648}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"move\",\"hold_ticks\":1000001}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"use_item\",\"hold_ticks\":1000001}").0 == 400u16
+
+    // 7. Trailing garbage, invalid JSON, bad escapes, and raw invalid UTF-8 -> 400; whitespace -> 200.
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "  {\"type\":\"reload_world\"} \t\r\n ").0 == 200u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"reload_world\"} x").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"reload_world\"}{}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"reload_world\"},").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"reload_world\"} // c").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"quit\",}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"pack\",\"index\":01}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"chat\",\"text\":\"\\u12\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"chat\",\"text\":\"\\q\"}").0 == 400u16
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"chat\",\"text\":\"a\u{01}b\"}").0 == 400u16
+
+    // Unpaired surrogate decodes via RFC 8259 U+FFFD replacement without producing invalid UTF-8.
+    let _drained_pre: Vec<WorldAction> = take_pending_world_actions(mut srv)
+    assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"chat\",\"text\":\"\\uD800\"}").0 == 200u16
+    let sur_acts: Vec<WorldAction> = take_pending_world_actions(mut srv)
+    assert sur_acts.len() == 1u64
+    let sur_ok: bool = match sur_acts[0u64] {
+        .Chat { text } => {
+            let tb: [u8] = text
+            std.bytes.is_valid_utf8(tb) && tb.len() == 3u64 && tb[0u64] == 0xEFu8 && tb[1u64] == 0xBFu8 && tb[2u64] == 0xBDu8
+        },
+        _ => false,
+    }
+    assert sur_ok
+
+    // Bot job queue cap: filling MAX_QUEUED_JOBS (32) returns 503 on the next enqueue.
+    bot.cancel_all(mut srv.bot_ctrl)
+    let ji: u64 = 0u64
+    while ji < bot.MAX_QUEUED_JOBS {
+        assert at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"use_item\",\"hold_ticks\":1}").0 == 200u16
+        ji += 1u64
+    }
+    let (sj_full, bj_full) = at_act(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"use_item\",\"hold_ticks\":1}")
+    assert sj_full == 503u16 && bj_full == "{\"error\":\"job_queue_full\"}"
+    bot.cancel_all(mut srv.bot_ctrl)
+
+    let bad_utf8_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_utf8_body.push_str("{\"type\":\"quit\",\"x\":\"")
+    bad_utf8_body.push_byte(0xFFu8)
+    bad_utf8_body.push_str("\"}")
+    let bad_utf8_req: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_utf8_req.push_str("POST /act HTTP/1.1\r\nHost: 127.0.0.1:41236\r\nAuthorization: Bearer ${TEST_TOKEN}\r\nContent-Length: ")
+    push_dec_u64(mut bad_utf8_req, bad_utf8_body.len())
+    bad_utf8_req.push_str("\r\n\r\n")
+    bad_utf8_req.push_bytes(bad_utf8_body.view_of())
+    assert at_dispatch(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bad_utf8_req.view_of()).0 == 400u16
+}
+
+test "audit: POST /wait timeout bounds, saturation, string caps, and queue cap (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41237u32)
+    let frame: wire.HostFrame = make_frame()
+    wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 100u64)
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Invalid timeout_ms, frames, job_done, bool flags, trailing garbage, and oversized strings -> 400.
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"frames\":1,\"timeout_ms\":-1}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"frames\":1,\"timeout_ms\":1.5}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"frames\":1,\"timeout_ms\":\"500\"}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"frames\":1,\"timeout_ms\":18446744073709551616}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"frames\":-1}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"frames\":18446744073709551616}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"job_done\":0}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"job_done\":4294967296}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"idle\":false}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"splash_done\":false}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"tree_has\":\"\"}").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"frames\":0} junk").0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, at_wrap_str("{\"tree_has\":\"", repeat_ascii('n', MAX_ACT_ID_BYTES + 1u64), "\"}")).0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, at_wrap_str("{\"state_eq\":{\"field\":\"", repeat_ascii('f', MAX_ACT_ID_BYTES + 1u64), "\",\"value\":\"1\"}}")).0 == 400u16
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, at_wrap_str("{\"state_eq\":{\"field\":\"mc_version\",\"value\":\"", repeat_ascii('v', MAX_ACT_TEXT_BYTES + 1u64), "\"}}")).0 == 400u16
+    assert srv.waits.len() == 0u64
+
+    // timeout_ms: 0 immediately returns 200 when satisfied, or 408 without consuming a slot when unsatisfied.
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"frames\":0,\"timeout_ms\":0}").0 == 200u16
+    let (st_t0, b_t0) = at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 1000u64, "{\"frames\":5,\"timeout_ms\":0}")
+    assert st_t0 == 408u16 && b_t0 == "{\"timeout\":true}"
+    assert srv.waits.len() == 0u64 && srv.active_wait_count == 0u32
+
+    // now_ns == u64::MAX with unsatisfied wait saturates deadline to now_ns -> immediate 408.
+    let (st_max_now, _) = at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, std.u64.MAX, "{\"frames\":5,\"timeout_ms\":5000}")
+    assert st_max_now == 408u16
+    assert srv.active_wait_count == 0u32
+
+    // Slot 0: default timeout (5000 ms).
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 10i32, 2000u64, "{\"frames\":5}").0 == 0u16
+    assert srv.waits[0u64].deadline_ns == 2000u64 + DEFAULT_WAIT_TIMEOUT_MS * 1000000u64
+    assert srv.waits[0u64].target_frame == 105u64
+
+    // Slot 1: timeout_ms above MAX_WAIT_TIMEOUT_MS (u64::MAX) clamps to 600,000 ms.
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 11i32, 3000u64, "{\"frames\":5,\"timeout_ms\":18446744073709551615}").0 == 0u16
+    assert srv.waits[1u64].deadline_ns == 3000u64 + MAX_WAIT_TIMEOUT_MS * 1000000u64
+
+    // Slot 2: now_ns near u64::MAX saturates deadline_ns without overflow; frames saturates target_frame.
+    wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, std.u64.MAX - 3u64)
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 12i32, std.u64.MAX - 10u64, "{\"frames\":100,\"timeout_ms\":5000}").0 == 0u16
+    assert srv.waits[2u64].deadline_ns == std.u64.MAX
+    assert srv.waits[2u64].target_frame == std.u64.MAX
+    wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 100u64)
+
+    // Fill remaining 5 slots (total MAX_WAITS = 8); 9th returns 503.
+    let k: i32 = 13i32
+    while k < 18i32 {
+        assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, k, 1000u64, "{\"frames\":50,\"timeout_ms\":5000}").0 == 0u16
+        k += 1i32
+    }
+    assert srv.active_wait_count.to_u64() == MAX_WAITS
+    let (st_full, b_full) = at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 18i32, 1000u64, "{\"frames\":50,\"timeout_ms\":5000}")
+    assert st_full == 503u16 && b_full == "{\"error\":\"wait_queue_full\"}"
+
+    // Immediately-satisfied wait still succeeds when queue is full.
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 19i32, 1000u64, "{\"frames\":0}").0 == 200u16
+
+    // Releasing one slot allows reuse without growing `srv.waits` beyond MAX_WAITS.
+    srv.waits[1u64].active = false
+    srv.active_wait_count -= 1u32
+    assert at_wait(mut srv, mut frame, mut ui_ctx, gpu_ctx, 20i32, 1000u64, "{\"frames\":10,\"timeout_ms\":1000}").0 == 0u16
+    assert srv.waits.len() == MAX_WAITS
+    assert srv.waits[1u64].active && srv.waits[1u64].client_id == 20i32
+    assert srv.active_wait_count.to_u64() == MAX_WAITS
+}
+
+test "audit: GET /events and GET /logs since overflow, saturation, and escaping (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41238u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Malformed / overflowing `since` values -> 400 on both /events and /logs.
+    let bad_since: [str; 9] = [
+        "18446744073709551616",
+        "99999999999999999999999999",
+        "-1",
+        "+1",
+        "1.0",
+        "1e5",
+        "0x10",
+        "1%20",
+        "abc",
+    ]
+    for bs in bad_since {
+        assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=${bs}", 0u64, "").0 == 400u16
+        assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs?since=${bs}", 0u64, "").0 == 400u16
+    }
+
+    // u64::MAX and leading zeros are valid and do not overflow.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=", 0u64, "").1 == "{\"next_seq\":0,\"events\":[]}"
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=0000000000000000000000000", 0u64, "").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=18446744073709551615", 0u64, "").1 == "{\"next_seq\":0,\"events\":[]}"
+
+    // Event ring with next_seq == 0 does not underflow.
+    srv.bot_ctrl.next_seq = 0u64
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events", 0u64, "").1 == "{\"next_seq\":0,\"events\":[]}"
+    srv.bot_ctrl.next_seq = 1u64
+    let _e1: u64 = bot.push_event(mut srv.bot_ctrl, 1u64, bot.EV_CHAT, "a\"b\\c\u{00}\u{1f}\n")
+    let (se, be) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=0", 0u64, "")
+    assert se == 200u16
+    let be_raw: [u8] = be
+    assert json_object_is_complete(be_raw)
+    assert (try { std.json.Cursor.new(be_raw).field("events")?.index(0u64)?.field("data")?.as_str()? == "a\"b\\c\u{00}\u{1f}\n" } catch { std.json.Bad { .. } => false })
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=18446744073709551615", 0u64, "").1 == "{\"next_seq\":1,\"events\":[]}"
+
+    // Log next_log_seq saturation at u64::MAX does not trap; inclusive since=u64::MAX matches it.
+    srv.next_log_seq = std.u64.MAX
+    record_log(mut srv, 2u8, "m", "last\"\\\u{00}\u{1f}", "t")
+    assert srv.next_log_seq == std.u64.MAX
+    let (sl, bl) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs?since=18446744073709551615", 0u64, "")
+    assert sl == 200u16
+    let bl_raw: [u8] = bl
+    assert json_object_is_complete(bl_raw)
+    let log_ok: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(bl_raw)
+        c.field("next_seq")?.as_u64()? == std.u64.MAX
+            && c.field("entries")?.index(0u64)?.field("seq")?.as_u64()? == std.u64.MAX
+            && c.field("entries")?.index(0u64)?.field("msg")?.as_str()? == "last\"\\\u{00}\u{1f}"
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert log_ok
+}
+
+test "audit: GET /tree escapes special chars, control bytes, UTF-8 truncation, and non-finite floats (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 41239u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    ui_ctx.width = -2147483647i32 - 1i32
+    ui_ctx.height = 720i32
+    ui_ctx.gui_scale = 0.0f32 / 0.0f32
+    ui_ctx.focused_id = "mod:x\"y\\z/in\u{00}\u{08}\u{0c}\n\r\t\u{1f}"
+
+    let tricky_label: str = "quote\" slash\\ nul\u{00} bs\u{08} ff\u{0c} nl\n cr\r tab\t us\u{1f} del\u{7f} </script> {\"k\":1}"
+    ui_ctx.nodes.push(ui.UiNode {
+        id: "id\"\\\n\u{00}",
+        role: marrow.UiRole.Button,
+        owner_mod: "own\"er\\\u{1f}",
+        label: tricky_label.clone(),
+        value: 1.0f32 / 0.0f32,
+        checked: false,
+        enabled: true,
+        focused: true,
+        visible: true,
+        bounds: marrow.rect(-1.0f32 / 0.0f32, -0.0f32, 0.0f32 / 0.0f32, 1.0e38f32),
+    })
+
+    // Multi-byte UTF-8 straddling MAX_TREE_STR_BYTES (512): 510 ASCII + 4-byte emoji (bytes 510..514).
+    let long_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(520u64)
+    long_b.push_str(repeat_ascii('a', 510u64))
+    long_b.push_bytes([0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+    let long_label: str = finish_utf8(long_b)
+    ui_ctx.nodes.push(ui.UiNode {
+        id: "utf8_cut",
+        role: marrow.UiRole.Text,
+        owner_mod: "core",
+        label: long_label,
+        value: 0.0f32,
+        checked: false,
+        enabled: true,
+        focused: false,
+        visible: true,
+        bounds: marrow.rect(1.0f32, 2.0f32, 3.0f32, 4.0f32),
+    })
+
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/tree", 0u64, "").0 == 405u16
+    let (st, body) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/tree", 0u64, "")
+    assert st == 200u16
+    let raw: [u8] = body
+    assert json_object_is_complete(raw)
+
+    let tree_ok: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(raw)
+        let gs: std.json.Cursor = c.field("gui_size")?
+        let nodes: std.json.Cursor = c.field("nodes")?
+        let n0: std.json.Cursor = nodes.index(0u64)?
+        let n1: std.json.Cursor = nodes.index(1u64)?
+        let b0: std.json.Cursor = n0.field("bounds")?
+        let cut_lbl: str = n1.field("label")?.as_str()?
+        let expected_cut: str = repeat_ascii('a', 510u64)
+        gs.index(0u64)?.as_i64()? == -2147483648i64
+            && gs.index(1u64)?.as_i64()? == 720i64
+            && c.field("gui_scale")?.as_f64()? == 0.0f64
+            && c.field("focused_id")?.as_str()? == ui_ctx.focused_id
+            && n0.field("id")?.as_str()? == "id\"\\\n\u{00}"
+            && n0.field("owner_mod")?.as_str()? == "own\"er\\\u{1f}"
+            && n0.field("label")?.as_str()? == tricky_label
+            && n0.field("value")?.as_f64()? == 0.0f64
+            && b0.field("x")?.as_f64()? == 0.0f64
+            && b0.field("y")?.as_f64()? == 0.0f64
+            && b0.field("w")?.as_f64()? == 0.0f64
+            && b0.field("h")?.as_f64()? == 1000000000000.0f64
+            && cut_lbl == expected_cut
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert tree_ok
+}

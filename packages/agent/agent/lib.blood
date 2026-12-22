@@ -56,6 +56,16 @@ pub const MAX_CONFIG_STR_BYTES: u64 = 256u64
 /// Maximum UTF-8 byte length written for any single escaped log string.
 priv const MAX_LOG_STR_BYTES: u64 = 1024u64
 
+/// Maximum UTF-8 byte length allowed for identifier fields in `/act` and `/wait`
+/// (matches `ui.MAX_TREE_STR_BYTES`).
+priv const MAX_ACT_ID_BYTES: u64 = 512u64
+
+/// Maximum UTF-8 byte length allowed for text, command, chat, SNBT, and wait value fields.
+priv const MAX_ACT_TEXT_BYTES: u64 = 4096u64
+
+/// Maximum UTF-8 byte length allowed for filesystem path fields in `/act` and `/record/start`.
+priv const MAX_PATH_STR_BYTES: u64 = 4096u64
+
 /// Simulation clock progression policy exposed to `runtime` and `GET /state`.
 @derive(Copy, Eq)
 pub enum ClockMode {
@@ -278,6 +288,7 @@ priv const AUTH_OK: u8 = 0u8
 priv const AUTH_UNAUTHORIZED: u8 = 1u8
 priv const AUTH_CROSS_ORIGIN: u8 = 2u8
 priv const AUTH_INVALID_HOST: u8 = 3u8
+priv const AUTH_BAD_REQUEST: u8 = 4u8
 
 priv fn hex_digit_lower(nib: u8) -> u8 {
     let v: u8 = nib & 0x0Fu8
@@ -290,6 +301,129 @@ priv fn ascii_lower(b: u8) -> u8 {
 
 priv fn is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_http_tchar(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+        || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+        || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_http_field_val_byte(b: u8) -> bool {
+    b == 9u8 || (b >= 32u8 && b != 127u8)
+}
+
+priv fn has_ctrl_byte(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_ctrl_or_space(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b <= 32u8 || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_dotdot_segment(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_sep: bool = i == n || raw[i] == '/' || raw[i] == '\\'
+        if at_sep {
+            if i - seg_start == 2u64 && raw[seg_start] == '.' && raw[seg_start + 1u64] == '.' {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a non-empty filesystem path passed over the loopback HTTP API.
+/// Rejects oversized strings, control bytes (including NUL/CR/LF), `..` traversal segments,
+/// UNC/device/drive-relative leading backslashes, leading `//`, colons outside a canonical
+/// Windows drive root (`X:\` or `X:/`), and bare root or `.` paths. Clean absolute paths
+/// without traversal remain permitted for `marrow capture` and `mod_reload`.
+priv fn is_safe_path_str(path: str) -> bool {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_PATH_STR_BYTES {
+        return false
+    }
+    if has_ctrl_byte(path) || has_dotdot_segment(raw) {
+        return false
+    }
+    if raw[0u64] == '\\' {
+        return false
+    }
+    if raw[0u64] == '/' && n >= 2u64 && raw[1u64] == '/' {
+        return false
+    }
+    let has_drive: bool = n >= 3u64
+        && is_ascii_alpha(raw[0u64])
+        && raw[1u64] == ':'
+        && (raw[2u64] == '\\' || raw[2u64] == '/')
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == ':' && !(has_drive && i == 1u64) {
+            return false
+        }
+        i += 1u64
+    }
+    if n == 1u64 && (raw[0u64] == '/' || raw[0u64] == '.') {
+        return false
+    }
+    if has_drive && n == 3u64 {
+        return false
+    }
+    true
+}
+
+priv fn f64_to_finite_f32(v: f64) -> Option<f32> {
+    if !std.f64.is_finite(v) {
+        return .None
+    }
+    let f: f32 = v.to_f32()
+    if !std.f32.is_finite(f) {
+        return .None
+    }
+    .Some(f)
 }
 
 priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
@@ -1009,7 +1143,9 @@ pub fn record_log(mut srv: AgentServer, level: u8, mod_id: str, msg: str, trap_m
         msg: msg.clone(),
         trap_msg: trap_msg.clone(),
     }
-    srv.next_log_seq += 1u64
+    if srv.next_log_seq < 18446744073709551615u64 {
+        srv.next_log_seq += 1u64
+    }
     if srv.logs.len() < MAX_LOGS {
         srv.logs.push(move entry)
     } else {
@@ -1203,28 +1339,56 @@ priv fn host_matches_loopback(val: [u8], port: u32) -> bool {
     false
 }
 
-priv fn line_looks_like_request_line(line: [u8]) -> bool {
-    let needle: [u8] = " HTTP/"
-    if line.len() < needle.len() {
-        return false
-    }
-    let i: u64 = 0u64
-    while i + needle.len() <= line.len() {
-        if eq_bytes(line[i..(i + needle.len())], needle) {
-            return true
+/// Validates `<METHOD> <TARGET> <VERSION>` (RFC 9112 origin-form, HTTP/1.0 or HTTP/1.1)
+/// and returns `.Some((sp1, sp2))` on success, or `.None` when malformed.
+priv fn parse_request_line(req_line: [u8]) -> Option<(u64, u64)> {
+    let n: u64 = req_line.len()
+    let sp1: u64 = 0u64
+    while sp1 < n && req_line[sp1] != 32u8 {
+        if !is_http_tchar(req_line[sp1]) {
+            return .None
         }
-        i += 1u64
+        sp1 += 1u64
     }
-    false
+    if sp1 == 0u64 || sp1 >= n {
+        return .None
+    }
+    let sp2: u64 = sp1 + 1u64
+    if sp2 >= n || req_line[sp2] != '/' {
+        return .None
+    }
+    while sp2 < n && req_line[sp2] != 32u8 {
+        let c: u8 = req_line[sp2]
+        if c < 33u8 || c >= 127u8 || c == '#' {
+            return .None
+        }
+        sp2 += 1u64
+    }
+    if sp2 == sp1 + 1u64 || sp2 >= n {
+        return .None
+    }
+    let version: [u8] = req_line[(sp2 + 1u64)..n]
+    if !eq_str_bytes("HTTP/1.1", version) && !eq_str_bytes("HTTP/1.0", version) {
+        return .None
+    }
+    .Some((sp1, sp2))
 }
 
-priv fn inspect_auth_headers(raw_headers: [u8], expected_token: [u8], port: u32) -> u8 {
+priv fn inspect_auth_headers_ext(
+    raw_headers: [u8],
+    expected_token: [u8],
+    port: u32,
+    allow_request_line: bool,
+) -> (u8, bool, u64) {
     let n: u64 = raw_headers.len()
     let pos: u64 = 0u64
     let host_count: u32 = 0u32
     let host_ok: bool = false
     let auth_count: u32 = 0u32
     let auth_ok: bool = false
+    let cl_count: u32 = 0u32
+    let cl_val: u64 = 0u64
+    let bad_framing: bool = false
     let line_idx: u64 = 0u64
     let bearer_prefix: [u8] = "Bearer "
 
@@ -1234,16 +1398,19 @@ priv fn inspect_auth_headers(raw_headers: [u8], expected_token: [u8], port: u32)
             end += 1u64
         }
         let line: [u8] = raw_headers[pos..end]
-        // Advance past `\r\n`, `\n`, or `\r`.
-        if end < n && raw_headers[end] == 13u8 && end + 1u64 < n && raw_headers[end + 1u64] == 10u8 {
-            pos = end + 2u64
-        } else if end < n {
-            pos = end + 1u64
+        // Require strict CRLF (`\r\n`) between header lines; reject bare `\r` or `\n`
+        // so headers cannot be truncated early or hidden behind mismatched terminators.
+        if end < n {
+            if raw_headers[end] == 13u8 && end + 1u64 < n && raw_headers[end + 1u64] == 10u8 {
+                pos = end + 2u64
+            } else {
+                return (AUTH_BAD_REQUEST, false, 0u64)
+            }
         } else {
             pos = n
         }
         if line.len() == 0u64 {
-            // Blank line terminates the HTTP header block; stop so body lines are not scanned.
+            // Blank CRLF line terminates the HTTP header block; stop so body lines are not scanned.
             break
         }
         let colon: u64 = 0u64
@@ -1251,25 +1418,36 @@ priv fn inspect_auth_headers(raw_headers: [u8], expected_token: [u8], port: u32)
             colon += 1u64
         }
         if colon == line.len() {
-            if line_idx == 0u64 && line_looks_like_request_line(line) {
+            if allow_request_line && line_idx == 0u64 && (parse_request_line(line) is .Some) {
                 line_idx += 1u64
                 continue
             }
-            return AUTH_INVALID_HOST
+            return (AUTH_INVALID_HOST, false, 0u64)
+        }
+        if colon == 0u64 {
+            return (AUTH_INVALID_HOST, false, 0u64)
         }
         let name: [u8] = line[0u64..colon]
-        // Reject whitespace inside/after header name (RFC 9112 smuggling protection).
+        // Require RFC 9110 `tchar` header name bytes (rejects whitespace, obs-fold, and CTLs).
         let wi: u64 = 0u64
         while wi < name.len() {
-            if name[wi] == 32u8 || name[wi] == 9u8 {
-                return AUTH_INVALID_HOST
+            if !is_http_tchar(name[wi]) {
+                return (AUTH_INVALID_HOST, false, 0u64)
             }
             wi += 1u64
         }
-        let val: [u8] = trim_ows(line[(colon + 1u64)..line.len()])
+        let raw_val: [u8] = line[(colon + 1u64)..line.len()]
+        let vi: u64 = 0u64
+        while vi < raw_val.len() {
+            if !is_http_field_val_byte(raw_val[vi]) {
+                return (AUTH_BAD_REQUEST, false, 0u64)
+            }
+            vi += 1u64
+        }
+        let val: [u8] = trim_ows(raw_val)
 
         if eq_str_bytes_icase("origin", name) || eq_str_bytes_icase("sec-fetch-site", name) {
-            return AUTH_CROSS_ORIGIN
+            return (AUTH_CROSS_ORIGIN, false, 0u64)
         }
         if eq_str_bytes_icase("host", name) {
             host_count += 1u32
@@ -1282,35 +1460,54 @@ priv fn inspect_auth_headers(raw_headers: [u8], expected_token: [u8], port: u32)
             } else {
                 auth_ok = false
             }
+        } else if eq_str_bytes_icase("content-length", name) {
+            cl_count += 1u32
+            if cl_count > 1u32 {
+                bad_framing = true
+            } else {
+                match parse_u64_ascii(val) {
+                    .Some(v) => { cl_val = v },
+                    .None => { bad_framing = true },
+                }
+            }
+        } else if eq_str_bytes_icase("transfer-encoding", name) {
+            bad_framing = true
         }
         line_idx += 1u64
     }
 
     if host_count != 1u32 || !host_ok {
-        return AUTH_INVALID_HOST
+        return (AUTH_INVALID_HOST, false, 0u64)
+    }
+    if bad_framing {
+        return (AUTH_BAD_REQUEST, false, 0u64)
     }
     if expected_token.len() == 0u64 || auth_count != 1u32 || !auth_ok {
-        return AUTH_UNAUTHORIZED
+        return (AUTH_UNAUTHORIZED, cl_count == 1u32, cl_val)
     }
-    AUTH_OK
+    (AUTH_OK, cl_count == 1u32, cl_val)
 }
 
 /// Validates HTTP/1.1 request headers against Marrow's loopback security firewall.
 ///
 /// - Rejects any `Origin` or `Sec-Fetch-Site` header (case-insensitive) with `403`.
 /// - Requires exactly one `Host` header equal to `127.0.0.1:<port>` or `localhost:<port>`,
-///   returning `403` otherwise.
+///   returning `403` otherwise (including malformed header names or missing colons).
+/// - Rejects malformed framing (bare CR/LF, control bytes in header values, any
+///   `Transfer-Encoding` header, or duplicate/invalid `Content-Length`) with `400`.
 /// - Requires exactly one `Authorization: Bearer <token>` header matching `expected_token`
 ///   via constant-time comparison (`std.crypto.ct_eq`), returning `401` otherwise.
 /// - Returns `200` when all checks pass.
 pub fn check_auth_headers(raw_headers: str, expected_token: str, port: u32) -> u16 {
     let hb: [u8] = raw_headers
     let tb: [u8] = expected_token
-    let code: u8 = inspect_auth_headers(hb, tb, port)
+    let (code, _has_cl, _cl_val) = inspect_auth_headers_ext(hb, tb, port, true)
     if code == AUTH_OK {
         200u16
     } else if code == AUTH_UNAUTHORIZED {
         401u16
+    } else if code == AUTH_BAD_REQUEST {
+        400u16
     } else {
         403u16
     }
@@ -1374,6 +1571,9 @@ priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
 }
 
 priv fn json_object_is_complete(body: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(body) {
+        return false
+    }
     let start: u64 = 0u64
     while start < body.len() && is_ws(body[start]) {
         start += 1u64
@@ -1467,21 +1667,21 @@ priv fn parse_action_bytes(raw: [u8]) -> Option<AgentAction> {
 
     if kind == "click" {
         let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if id.len() == 0u64 { return .None }
+        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .None }
         return .Some(.Click(move id))
     }
 
     if kind == "slider" {
         let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if id.len() == 0u64 { return .None }
+        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .None }
         let val: f64 = try { c.field("value")?.as_f64()? } catch { std.json.Bad { .. } => return .None }
-        if !std.f64.is_finite(val) { return .None }
-        return .Some(.Slider(move id, val.to_f32()))
+        let .Some(vf) = f64_to_finite_f32(val) else { return .None }
+        return .Some(.Slider(move id, vf))
     }
 
     if kind == "text" {
         let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if id.len() == 0u64 { return .None }
+        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .None }
         let val_opt: Option<std.json.Cursor> = try {
             c.opt_field("value")?
         } catch {
@@ -1491,12 +1691,13 @@ priv fn parse_action_bytes(raw: [u8]) -> Option<AgentAction> {
             .Some(vc) => try { vc.as_str()? } catch { std.json.Bad { .. } => return .None },
             .None => try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .None },
         }
+        if val.len() > MAX_ACT_TEXT_BYTES || has_nul_byte(val) { return .None }
         return .Some(.Text(move id, move val))
     }
 
     if kind == "toggle" {
         let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if id.len() == 0u64 { return .None }
+        if id.len() == 0u64 || id.len() > MAX_ACT_ID_BYTES { return .None }
         let chk_opt: Option<std.json.Cursor> = try {
             c.opt_field("checked")?
         } catch {
@@ -1529,15 +1730,15 @@ priv fn parse_action_bytes(raw: [u8]) -> Option<AgentAction> {
 
     if kind == "knob" {
         let name: str = try { c.field("name")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if name.len() == 0u64 { return .None }
+        if name.len() == 0u64 || name.len() > MAX_ACT_ID_BYTES { return .None }
         let val: f64 = try { c.field("value")?.as_f64()? } catch { std.json.Bad { .. } => return .None }
-        if !std.f64.is_finite(val) { return .None }
-        return .Some(.Knob(move name, val.to_f32()))
+        let .Some(vf) = f64_to_finite_f32(val) else { return .None }
+        return .Some(.Knob(move name, vf))
     }
 
     if kind == "cmd" {
         let text: str = try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        if text.len() == 0u64 { return .None }
+        if text.len() == 0u64 || text.len() > MAX_ACT_TEXT_BYTES || has_ctrl_byte(text) { return .None }
         return .Some(.Cmd(move text))
     }
 
@@ -1591,6 +1792,7 @@ priv fn parse_action_bytes(raw: [u8]) -> Option<AgentAction> {
             .None => "",
             .Some(pc) => try { pc.as_str()? } catch { std.json.Bad { .. } => return .None },
         }
+        if path.len() > 0u64 && !is_safe_path_str(path) { return .None }
         return .Some(.ModReload(slot.to_u32(), move path))
     }
 
@@ -2061,6 +2263,16 @@ priv fn queue_wait(mut srv: AgentServer, move w: PendingWait) -> bool {
     false
 }
 
+priv fn park_wait_or_reply(mut srv: AgentServer, move w: PendingWait, now_ns: u64) -> Option<std.bytes.Bytes> {
+    if w.deadline_ns <= now_ns {
+        return .Some(build_json_response(408u16, "{\"timeout\":true}"))
+    }
+    if queue_wait(mut srv, move w) {
+        return .None
+    }
+    .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+}
+
 priv fn handle_wait_request(
     mut srv: AgentServer,
     frame: wire.HostFrame,
@@ -2127,10 +2339,7 @@ priv fn handle_wait_request(
                 deadline_ns: deadline_ns,
                 active: true,
             }
-            if queue_wait(mut srv, move pw) {
-                return .None
-            }
-            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+            return park_wait_or_reply(mut srv, move pw, now_ns)
         },
         .None => (),
     }
@@ -2147,7 +2356,7 @@ priv fn handle_wait_request(
             } catch {
                 std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
             }
-            if nid.len() == 0u64 {
+            if nid.len() == 0u64 || nid.len() > MAX_ACT_ID_BYTES {
                 return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
             }
             if ui.find_node_bounds(ui_ctx, nid) is .Some {
@@ -2162,10 +2371,7 @@ priv fn handle_wait_request(
                 deadline_ns: deadline_ns,
                 active: true,
             }
-            if queue_wait(mut srv, move pw) {
-                return .None
-            }
-            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+            return park_wait_or_reply(mut srv, move pw, now_ns)
         },
         .None => (),
     }
@@ -2186,12 +2392,18 @@ priv fn handle_wait_request(
                 let vc: std.json.Cursor = sc.field("value")?
                 match vc.kind()? {
                     .Str => vc.as_str()?,
-                    _ => std.text.from_utf8_lossy(vc.raw()?),
+                    _ => {
+                        let raw_v: [u8] = vc.raw()?
+                        if raw_v.len() > MAX_ACT_TEXT_BYTES {
+                            return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
+                        }
+                        std.text.from_utf8_lossy(raw_v)
+                    },
                 }
             } catch {
                 std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
             }
-            if fname.len() == 0u64 {
+            if fname.len() == 0u64 || fname.len() > MAX_ACT_ID_BYTES || fval.len() > MAX_ACT_TEXT_BYTES {
                 return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
             }
             if state_field_equals(srv, frame, fname, fval) {
@@ -2206,10 +2418,7 @@ priv fn handle_wait_request(
                 deadline_ns: deadline_ns,
                 active: true,
             }
-            if queue_wait(mut srv, move pw) {
-                return .None
-            }
-            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+            return park_wait_or_reply(mut srv, move pw, now_ns)
         },
         .None => (),
     }
@@ -2241,10 +2450,7 @@ priv fn handle_wait_request(
                 deadline_ns: deadline_ns,
                 active: true,
             }
-            if queue_wait(mut srv, move pw) {
-                return .None
-            }
-            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+            return park_wait_or_reply(mut srv, move pw, now_ns)
         },
         .None => (),
     }
@@ -2276,10 +2482,7 @@ priv fn handle_wait_request(
                 deadline_ns: deadline_ns,
                 active: true,
             }
-            if queue_wait(mut srv, move pw) {
-                return .None
-            }
-            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+            return park_wait_or_reply(mut srv, move pw, now_ns)
         },
         .None => (),
     }
@@ -2311,10 +2514,7 @@ priv fn handle_wait_request(
                 deadline_ns: deadline_ns,
                 active: true,
             }
-            if queue_wait(mut srv, move pw) {
-                return .None
-            }
-            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+            return park_wait_or_reply(mut srv, move pw, now_ns)
         },
         .None => (),
     }
@@ -2464,49 +2664,44 @@ priv fn dispatch_http_core(
     let head: [u8] = raw_req[0u64..hdr_end]
     let body: [u8] = raw_req[body_start..raw_req.len()]
 
-    // Parse request line: `<METHOD> <TARGET> <VERSION>`
+    // Parse request line: `<METHOD> <TARGET> <VERSION>` terminated strictly by `\r\n` (or end of head).
     let rl_end: u64 = 0u64
     while rl_end < head.len() && head[rl_end] != 13u8 && head[rl_end] != 10u8 {
         rl_end += 1u64
     }
-    let req_line: [u8] = head[0u64..rl_end]
-    let sp1: u64 = 0u64
-    while sp1 < req_line.len() && req_line[sp1] != 32u8 {
-        sp1 += 1u64
-    }
-    if sp1 == 0u64 || sp1 >= req_line.len() {
+    let hdr_start: u64 = if rl_end == head.len() {
+        head.len()
+    } else if rl_end + 1u64 < head.len() && head[rl_end] == 13u8 && head[rl_end + 1u64] == 10u8 {
+        rl_end + 2u64
+    } else {
         return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
     }
-    let sp2: u64 = sp1 + 1u64
-    while sp2 < req_line.len() && req_line[sp2] != 32u8 {
-        sp2 += 1u64
-    }
-    if sp2 == sp1 + 1u64 || sp2 >= req_line.len() {
+    let req_line: [u8] = head[0u64..rl_end]
+    let .Some((sp1, sp2)) = parse_request_line(req_line) else {
         return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
     }
     let method: [u8] = req_line[0u64..sp1]
     let target: [u8] = req_line[(sp1 + 1u64)..sp2]
-    let version: [u8] = req_line[(sp2 + 1u64)..req_line.len()]
-    if !eq_str_bytes("HTTP/1.1", version) && !eq_str_bytes("HTTP/1.0", version) {
-        return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
-    }
 
     // Extract headers block after request line and run the firewall before routing.
-    let hdr_start: u64 = if rl_end + 1u64 < head.len() && head[rl_end] == 13u8 && head[rl_end + 1u64] == 10u8 {
-        rl_end + 2u64
-    } else if rl_end < head.len() {
-        rl_end + 1u64
-    } else {
-        head.len()
-    }
     let hdr_slice: [u8] = head[hdr_start..head.len()]
     let tok_bytes: [u8] = srv.token
-    let auth_rc: u8 = inspect_auth_headers(hdr_slice, tok_bytes, srv.port)
+    let (auth_rc, has_cl, cl_val) = inspect_auth_headers_ext(hdr_slice, tok_bytes, srv.port, false)
     if auth_rc == AUTH_CROSS_ORIGIN {
         return .Reply(build_json_response(403u16, "{\"error\":\"cross_origin_forbidden\"}"))
     }
     if auth_rc == AUTH_INVALID_HOST {
         return .Reply(build_json_response(403u16, "{\"error\":\"invalid_host\"}"))
+    }
+    if auth_rc == AUTH_BAD_REQUEST {
+        return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
+    }
+    if has_cl {
+        if cl_val != body.len() {
+            return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
+        }
+    } else if body.len() > 0u64 {
+        return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
     }
     if auth_rc != AUTH_OK {
         return .Reply(build_json_response(401u16, "{\"error\":\"unauthorized\"}"))
@@ -2587,6 +2782,9 @@ priv fn dispatch_http_core(
     }
     if eq_str_bytes("/record/stop", path) {
         if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        if !body_is_blank(body) && !json_object_is_complete(body) {
+            return .Reply(build_json_response(400u16, "{\"error\":\"bad_record\"}"))
+        }
         return .Reply(handle_record_stop(mut srv, mut frame))
     }
     if eq_str_bytes("/record/status", path) {
@@ -2599,6 +2797,9 @@ priv fn dispatch_http_core(
     }
     if eq_str_bytes("/trace/stop", path) {
         if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        if !body_is_blank(body) && !json_object_is_complete(body) {
+            return .Reply(build_json_response(400u16, "{\"error\":\"bad_trace\"}"))
+        }
         return .Reply(handle_trace_stop(mut srv))
     }
     if eq_str_bytes("/trace/last", path) {
