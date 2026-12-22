@@ -1,0 +1,181 @@
+namespace ember
+
+// Ember Kiln multiblock sample backing the "Your first multiblock" guide.
+// Validates hollow framed shells sized 3x3x3 through 18x18x18 with exact (x, y, z) errors.
+
+/// Minimum Ember Kiln edge length in blocks.
+pub const KILN_MIN_SIZE: u32 = 3u32
+
+/// Maximum Ember Kiln edge length in blocks.
+pub const KILN_MAX_SIZE: u32 = 18u32
+
+/// Minimum valve blocks required on kiln faces by default.
+pub const KILN_MIN_VALVES: u32 = 0u32
+
+/// Owns the reusable multiblock solver and active kiln pool.
+pub struct KilnRegistry {
+    /// Reusable iterative BFS multiblock solver.
+    pub solver: graph.MultiblockSolver
+    /// Spatial index of formed kilns across dimensions.
+    pub pool: graph.MbPool
+    /// Most recent validation result for status reporting.
+    pub last_result: Option<graph.MbResult>
+}
+
+priv fn kl_is_border(coord: u32, size: u32) -> bool {
+    coord == 0u32 || coord + 1u32 == size
+}
+
+/// Returns the hollow framed rule spec for an Ember Kiln with the given valve floor.
+pub fn kiln_spec_with_valves(min_valves: u32) -> graph.MbSpec {
+    let spec: graph.MbSpec = graph.MbSpec.hollow_framed(KILN_MIN_SIZE, KILN_MAX_SIZE)
+    spec.min_valves = min_valves
+    spec
+}
+
+/// Returns the default hollow framed rule spec for an Ember Kiln (`3x3x3` to `18x18x18`).
+pub fn kiln_spec() -> graph.MbSpec {
+    kiln_spec_with_valves(KILN_MIN_VALVES)
+}
+
+/// Builds a canonical hollow framed YZX role volume (`ROLE_FRAME` shell, `ROLE_EMPTY` interior).
+pub fn build_hollow_kiln_volume(size_x: u32, size_y: u32, size_z: u32) -> Vec<u8> {
+    let total: u64 = size_x.to_u64() * size_y.to_u64() * size_z.to_u64()
+    let roles: Vec<u8> = Vec.filled<u8>(total, graph.ROLE_EMPTY)
+    let ly: u32 = 0u32
+    while ly < size_y {
+        let by: bool = kl_is_border(ly, size_y)
+        let lz: u32 = 0u32
+        while lz < size_z {
+            let bz: bool = kl_is_border(lz, size_z)
+            let lx: u32 = 0u32
+            while lx < size_x {
+                let bx: bool = kl_is_border(lx, size_x)
+                let border_axes: u32 = (if bx { 1u32 } else { 0u32 })
+                    + (if by { 1u32 } else { 0u32 })
+                    + (if bz { 1u32 } else { 0u32 })
+                if border_axes >= 2u32 {
+                    roles[graph.mb_index(lx, ly, lz, size_x, size_z)] = graph.ROLE_FRAME
+                } else if border_axes == 1u32 {
+                    roles[graph.mb_index(lx, ly, lz, size_x, size_z)] = graph.ROLE_WALL
+                }
+                lx += 1u32
+            }
+            lz += 1u32
+        }
+        ly += 1u32
+    }
+    roles
+}
+
+/// Creates an empty `KilnRegistry` with zero active kilns.
+pub fn KilnRegistry.new() -> KilnRegistry {
+    KilnRegistry {
+        solver: graph.MultiblockSolver.new()
+        pool: graph.MbPool.new()
+        last_result: .None
+    }
+}
+
+/// Validates a YZX role volume against `spec` starting at `(start_x, start_y, start_z)`.
+/// Registers the formed kiln when valid, or records the exact failing coordinate.
+pub fn validate_kiln_with_spec(
+    mut reg: KilnRegistry,
+    spec: graph.MbSpec,
+    dim: i32,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+    roles: [u8],
+    start_x: i32,
+    start_y: i32,
+    start_z: i32,
+) -> Option<u32> {
+    let res: graph.MbResult = graph.MultiblockSolver.validate(
+        mut reg.solver,
+        spec,
+        origin_x,
+        origin_y,
+        origin_z,
+        size_x,
+        size_y,
+        size_z,
+        roles,
+        start_x,
+        start_y,
+        start_z,
+    )
+    reg.last_result = .Some(res)
+    if !res.valid {
+        return .None
+    }
+    graph.MbPool.register(mut reg.pool, dim, res)
+}
+
+/// Validates a YZX role volume against `kiln_spec()` starting at `(start_x, start_y, start_z)`.
+/// Registers the formed kiln when valid, or records the exact failing coordinate.
+pub fn validate_kiln(
+    mut reg: KilnRegistry,
+    dim: i32,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+    roles: [u8],
+    start_x: i32,
+    start_y: i32,
+    start_z: i32,
+) -> Option<u32> {
+    validate_kiln_with_spec(
+        mut reg,
+        kiln_spec(),
+        dim,
+        origin_x,
+        origin_y,
+        origin_z,
+        size_x,
+        size_y,
+        size_z,
+        roles,
+        start_x,
+        start_y,
+        start_z,
+    )
+}
+
+/// Unregisters any formed kiln containing `(x, y, z)` when that block breaks.
+pub fn on_kiln_block_broken(mut reg: KilnRegistry, dim: i32, x: i32, y: i32, z: i32) -> Option<u32> {
+    let packed: u64 = graph.pack_pos(x, y, z)
+    graph.MbPool.on_block_broken(mut reg.pool, dim, packed)
+}
+
+/// Formats a plain human status line describing a kiln validation result.
+pub fn kiln_status_text(res: graph.MbResult) -> str {
+    if res.valid {
+        return "Formed: ${res.volume} blocks (${res.interior_vol} interior)"
+    }
+    if res.err_code == graph.MB_ERR_BAD_FRAME {
+        return "Missing frame at (${res.err_x}, ${res.err_y}, ${res.err_z})"
+    }
+    if res.err_code == graph.MB_ERR_BAD_WALL {
+        return "Invalid wall at (${res.err_x}, ${res.err_y}, ${res.err_z})"
+    }
+    if res.err_code == graph.MB_ERR_BAD_INTERIOR {
+        return "Blocked interior at (${res.err_x}, ${res.err_y}, ${res.err_z})"
+    }
+    if res.err_code == graph.MB_ERR_MISSING_VALVE {
+        return "Missing required kiln valve"
+    }
+    if res.err_code == graph.MB_ERR_TOO_SMALL {
+        return "Kiln smaller than ${KILN_MIN_SIZE}x${KILN_MIN_SIZE}x${KILN_MIN_SIZE}"
+    }
+    if res.err_code == graph.MB_ERR_TOO_LARGE {
+        return "Kiln larger than ${KILN_MAX_SIZE}x${KILN_MAX_SIZE}x${KILN_MAX_SIZE}"
+    }
+    "Invalid kiln (code ${res.err_code})"
+}

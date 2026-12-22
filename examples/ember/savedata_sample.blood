@@ -1,0 +1,164 @@
+namespace ember
+
+// Save-data sample backing the "Your first saved world data" guide.
+// Covers BLAKE3 BlobFrame snapshots, torn-write WalLog replay, and v1 -> v2 migration.
+
+/// Unique 64-bit schema hash for per-world Ember data ("EMBWLD01").
+pub const WORLD_SCHEMA_HASH: u64 = 0x454D_4257_4C44_3031u64
+
+/// Legacy binary layout version for `WorldEmberData` (12 bytes).
+pub const WORLD_SCHEMA_V1: u32 = 1u32
+
+/// Current binary layout version for `WorldEmberData` (16 bytes).
+pub const WORLD_SCHEMA_VERSION: u32 = 2u32
+
+/// Migration step ID upgrading layout v1 (12 bytes) to v2 (16 bytes).
+pub const STEP_V1_TO_V2: u32 = 102u32
+
+/// WAL record kind for an incremental per-world counter delta.
+pub const WAL_KIND_WORLD_DELTA: u16 = 1u16
+
+/// WAL record kind for an incremental per-player spark update.
+pub const WAL_KIND_PLAYER_SPARK: u16 = 2u16
+
+/// Enable raw DEFLATE compression on snapshots when strictly smaller.
+pub const COMPRESS_SNAPSHOTS: bool = false
+
+/// Maximum accepted uncompressed snapshot payload size in bytes.
+pub const MAX_WORLD_BLOB_BYTES: u32 = 4096u32
+
+/// Per-world persisted Ember kiln state (16 bytes in v2).
+@derive(Copy, Eq)
+pub struct WorldEmberData {
+    /// Total items smelted across all kilns in this world.
+    pub total_smelted: u64
+    /// Current aggregate kiln heat level.
+    pub kiln_heat: u32
+    /// Highest recorded kiln heat (added in schema v2).
+    pub peak_heat: u32
+}
+
+/// Per-player persisted Ember spark total (12 bytes).
+@derive(Copy, Eq)
+pub struct PlayerEmberData {
+    /// Server-assigned player identifier.
+    pub player_id: u32
+    /// Lifetime sparks earned by this player.
+    pub sparks_earned: u64
+}
+
+priv fn sd_decode_v2(p: [u8]) -> WorldEmberData fails { save.SaveError } {
+    if p.len() != 16u64 {
+        fail save.SaveError.Truncated
+    }
+    WorldEmberData {
+        total_smelted: wire.get_u64_le(p, 0u64)
+        kiln_heat: wire.get_u32_le(p, 8u64)
+        peak_heat: wire.get_u32_le(p, 12u64)
+    }
+}
+
+priv fn sd_migrate_v1_to_v2(p: [u8]) -> Vec<u8> fails { save.SaveError } {
+    if p.len() != 12u64 {
+        fail save.SaveError.Truncated
+    }
+    let out: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    let smelted: u64 = wire.get_u64_le(p, 0u64)
+    let heat: u32 = wire.get_u32_le(p, 8u64)
+    wire.put_u64_le(mut out.view_of_mut(), 0u64, smelted)
+    wire.put_u32_le(mut out.view_of_mut(), 8u64, heat)
+    wire.put_u32_le(mut out.view_of_mut(), 12u64, heat)
+    out
+}
+
+/// Encodes `data` inside an authenticated `save.BlobFrame` with explicit compression flag.
+pub fn encode_world_snapshot_opts(data: WorldEmberData, compress: bool) -> Vec<u8> {
+    let raw: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut raw, 0u64, data.total_smelted)
+    wire.put_u32_le(mut raw, 8u64, data.kiln_heat)
+    wire.put_u32_le(mut raw, 12u64, data.peak_heat)
+    save.encode_blob(WORLD_SCHEMA_HASH, WORLD_SCHEMA_VERSION, raw, compress)
+}
+
+/// Encodes `data` inside an authenticated `save.BlobFrame` using `COMPRESS_SNAPSHOTS`.
+pub fn encode_world_snapshot(data: WorldEmberData) -> Vec<u8> {
+    encode_world_snapshot_opts(data, COMPRESS_SNAPSHOTS)
+}
+
+/// Encodes a legacy schema v1 (12-byte) world snapshot for migration coverage.
+pub fn encode_world_v1_snapshot(total_smelted: u64, kiln_heat: u32) -> Vec<u8> {
+    let raw: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut raw, 0u64, total_smelted)
+    wire.put_u32_le(mut raw, 8u64, kiln_heat)
+    save.encode_blob(WORLD_SCHEMA_HASH, WORLD_SCHEMA_V1, raw, false)
+}
+
+/// Inspects the 72-byte `BlobFrame` header without decompressing the payload.
+pub fn inspect_world_snapshot(blob_bytes: [u8]) -> save.BlobFrame fails { save.SaveError } {
+    save.inspect_blob(blob_bytes)?
+}
+
+/// Appends a per-player spark record to a crash-safe `save.WalLog`.
+pub fn append_player_wal(mut log: save.WalLog, seq: u64, player: PlayerEmberData) {
+    let raw: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut raw, 0u64, player.player_id)
+    wire.put_u64_le(mut raw, 4u64, player.sparks_earned)
+    log.append(seq, WAL_KIND_PLAYER_SPARK, raw)
+}
+
+/// Appends an incremental per-world kiln delta record to a crash-safe `save.WalLog`.
+pub fn append_world_delta_wal(mut log: save.WalLog, seq: u64, smelted_delta: u64, heat: u32) {
+    let raw: [u8; 12] = [0u8; 12]
+    wire.put_u64_le(mut raw, 0u64, smelted_delta)
+    wire.put_u32_le(mut raw, 8u64, heat)
+    log.append(seq, WAL_KIND_WORLD_DELTA, raw)
+}
+
+/// Decodes a 12-byte `WAL_KIND_PLAYER_SPARK` record payload.
+pub fn decode_player_wal_entry(payload: [u8]) -> PlayerEmberData fails { save.SaveError } {
+    if payload.len() != 12u64 {
+        fail save.SaveError.Truncated
+    }
+    PlayerEmberData {
+        player_id: wire.get_u32_le(payload, 0u64)
+        sparks_earned: wire.get_u64_le(payload, 4u64)
+    }
+}
+
+/// Replays every intact record in `raw`, stopping cleanly before any torn or corrupt tail.
+pub fn replay_ember_wal(raw: [u8]) -> save.WalReplay {
+    save.wal_replay(raw)
+}
+
+/// Builds and validates the linear migration chain up to `WORLD_SCHEMA_VERSION`.
+pub fn world_migrator() -> save.SchemaMigrator fails { save.SaveError } {
+    let m: save.SchemaMigrator = save.SchemaMigrator.new()
+    m.add_step(WORLD_SCHEMA_V1, WORLD_SCHEMA_VERSION, STEP_V1_TO_V2)
+    m.validate_chain()?
+    m
+}
+
+/// Decodes a world snapshot and applies any planned `SchemaPlan` migration steps.
+pub fn decode_world_snapshot(blob_bytes: [u8]) -> WorldEmberData fails { save.SaveError } {
+    let dec: save.DecodedBlob = save.decode_blob(blob_bytes, MAX_WORLD_BLOB_BYTES)?
+    if dec.schema_hash != WORLD_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    let m: save.SchemaMigrator = world_migrator()?
+    let plan: save.SchemaPlan = m.plan(dec.schema_version, WORLD_SCHEMA_VERSION)?
+    let cur: Vec<u8> = move dec.payload
+    let i: u64 = 0u64
+    let n: u64 = plan.len()
+    while i < n {
+        let .Some(step) = plan.step(i) else {
+            fail save.SaveError.UnsupportedVersion
+        }
+        if step.step_id == STEP_V1_TO_V2 {
+            cur = sd_migrate_v1_to_v2(cur.view_of())?
+        } else {
+            fail save.SaveError.UnsupportedVersion
+        }
+        i += 1u64
+    }
+    sd_decode_v2(cur.view_of())?
+}

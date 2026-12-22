@@ -1,0 +1,647 @@
+namespace ember
+
+// Deterministic unit and property tests for the 6 Ember Systems sample modules.
+// All private helpers are prefixed `st_` to avoid collisions inside `namespace ember`.
+
+@overflow(wrap)
+priv fn st_rng_next(mut state: u64) -> u64 {
+    state = state ^ (state << 13u64)
+    state = state ^ (state >> 7u64)
+    state = state ^ (state << 17u64)
+    state
+}
+
+priv fn st_decode_world_err(raw: [u8]) -> Option<save.SaveError> {
+    let res: Result<WorldEmberData, save.SaveError> = try decode_world_snapshot(raw)
+    match res {
+        .Ok { .. } => .None
+        .Err { error } => .Some(error)
+    }
+}
+
+priv fn st_decode_sync_err(raw: [u8]) -> Option<net.NetError> {
+    let res: Result<KilnSyncMsg, net.NetError> = try decode_kiln_sync(raw)
+    match res {
+        .Ok { .. } => .None
+        .Err { error } => .Some(error)
+    }
+}
+
+priv fn st_decode_click_err(raw: [u8]) -> Option<net.NetError> {
+    let res: Result<KilnClickMsg, net.NetError> = try decode_kiln_click(raw)
+    match res {
+        .Ok { .. } => .None
+        .Err { error } => .Some(error)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st_budget_redstone_step(mut rl: RelayLoop, lever: u8, alarm: u8) -> u8 {
+    step_relay(mut rl, lever, alarm)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn st_budget_validate_click(
+    srv: KilnNetServer,
+    player_id: u32,
+    click: KilnClickMsg,
+    px: f64,
+    py: f64,
+    pz: f64,
+    pdim: i32,
+) -> bool {
+    validate_kiln_click(srv, player_id, click, px, py, pz, pdim)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Kiln multiblock sample
+// ---------------------------------------------------------------------------
+
+test "systems_kiln_forms_pinpoints_broken_corner_and_reforms" {
+    let reg: KilnRegistry = KilnRegistry.new()
+    let roles: Vec<u8> = build_hollow_kiln_volume(3u32, 3u32, 3u32)
+
+    let id: Option<u32> = validate_kiln(
+        mut reg, 0i32, 0i32, 64i32, 2i32, 3u32, 3u32, 3u32, roles.view_of(), 0i32, 64i32, 2i32,
+    )
+    assert id is .Some(_)
+    let .Some(ok) = reg.last_result else {
+        assert false
+        return
+    }
+    assert ok.valid && ok.err_code == graph.MB_OK
+    assert ok.volume == 27u32
+    assert ok.interior_vol == 1u32
+    assert kiln_status_text(ok) == "Formed: 27 blocks (1 interior)"
+
+    // Break top corner (2, 66, 4) -> local (2, 2, 2).
+    assert on_kiln_block_broken(mut reg, 0i32, 2i32, 66i32, 4i32) is .Some(_)
+    assert graph.MbPool.len(reg.pool) == 0u32
+    roles[graph.mb_index(2u32, 2u32, 2u32, 3u32, 3u32)] = graph.ROLE_EMPTY
+
+    let broken: Option<u32> = validate_kiln(
+        mut reg, 0i32, 0i32, 64i32, 2i32, 3u32, 3u32, 3u32, roles.view_of(), 0i32, 64i32, 2i32,
+    )
+    assert broken is .None
+    let .Some(err) = reg.last_result else {
+        assert false
+        return
+    }
+    assert !err.valid && err.err_code == graph.MB_ERR_BAD_FRAME
+    assert err.err_x == 2i32 && err.err_y == 66i32 && err.err_z == 4i32
+    assert kiln_status_text(err) == "Missing frame at (2, 66, 4)"
+
+    // Restore corner and confirm interior blockage also reports exact world coordinate.
+    roles[graph.mb_index(2u32, 2u32, 2u32, 3u32, 3u32)] = graph.ROLE_FRAME
+    roles[graph.mb_index(1u32, 1u32, 1u32, 3u32, 3u32)] = graph.ROLE_FRAME
+    assert validate_kiln(
+        mut reg, 0i32, 0i32, 64i32, 2i32, 3u32, 3u32, 3u32, roles.view_of(), 0i32, 64i32, 2i32,
+    ) is .None
+    let .Some(int_err) = reg.last_result else {
+        assert false
+        return
+    }
+    assert int_err.err_code == graph.MB_ERR_BAD_INTERIOR
+    assert int_err.err_x == 1i32 && int_err.err_y == 65i32 && int_err.err_z == 3i32
+
+    // Clear interior and confirm reform.
+    roles[graph.mb_index(1u32, 1u32, 1u32, 3u32, 3u32)] = graph.ROLE_EMPTY
+    let reformed: Option<u32> = validate_kiln(
+        mut reg, 0i32, 0i32, 64i32, 2i32, 3u32, 3u32, 3u32, roles.view_of(), 0i32, 64i32, 2i32,
+    )
+    assert reformed is .Some(_)
+    assert graph.MbPool.len(reg.pool) == 1u32
+}
+
+test "systems_kiln_size_bounds_valves_and_all_corners_property" {
+    let reg: KilnRegistry = KilnRegistry.new()
+
+    // 2x2x2 is too small.
+    let small: Vec<u8> = build_hollow_kiln_volume(2u32, 2u32, 2u32)
+    assert validate_kiln(mut reg, 0i32, 0i32, 0i32, 0i32, 2u32, 2u32, 2u32, small.view_of(), 0i32, 0i32, 0i32) is .None
+    if reg.last_result is .Some(rs) {
+        assert rs.err_code == graph.MB_ERR_TOO_SMALL
+    } else {
+        assert false
+    }
+
+    // 18x18x18 max bound forms and pinpoints a broken corner at negative origin.
+    let max_v: Vec<u8> = build_hollow_kiln_volume(18u32, 18u32, 18u32)
+    max_v[graph.mb_index(9u32, 1u32, 0u32, 18u32, 18u32)] = graph.ROLE_VALVE
+    assert validate_kiln_with_spec(
+        mut reg, kiln_spec_with_valves(1u32), -1i32, -20i32, 10i32, -30i32, 18u32, 18u32, 18u32,
+        max_v.view_of(), -20i32, 10i32, -30i32,
+    ) is .Some(_)
+    if reg.last_result is .Some(rm) {
+        assert rm.volume == 5832u32
+        assert rm.interior_vol == 4096u32
+        assert rm.valve_count == 1u32
+    } else {
+        assert false
+    }
+    assert on_kiln_block_broken(mut reg, -1i32, -3i32, 27i32, -13i32) is .Some(_)
+    max_v[graph.mb_index(17u32, 17u32, 17u32, 18u32, 18u32)] = graph.ROLE_EMPTY
+    assert validate_kiln(
+        mut reg, -1i32, -20i32, 10i32, -30i32, 18u32, 18u32, 18u32,
+        max_v.view_of(), -20i32, 10i32, -30i32,
+    ) is .None
+    if reg.last_result is .Some(re) {
+        assert re.err_code == graph.MB_ERR_BAD_FRAME
+        assert re.err_x == -3i32 && re.err_y == 27i32 && re.err_z == -13i32
+    } else {
+        assert false
+    }
+
+    // 19x3x3 exceeds KILN_MAX_SIZE.
+    let big: Vec<u8> = build_hollow_kiln_volume(19u32, 3u32, 3u32)
+    assert validate_kiln(mut reg, 0i32, 0i32, 0i32, 0i32, 19u32, 3u32, 3u32, big.view_of(), 0i32, 0i32, 0i32) is .None
+    if reg.last_result is .Some(rb) {
+        assert rb.err_code == graph.MB_ERR_TOO_LARGE
+    } else {
+        assert false
+    }
+
+    // Requiring 1 valve rejects a valve-free 3x3x3 shell.
+    let v3: Vec<u8> = build_hollow_kiln_volume(3u32, 3u32, 3u32)
+    assert validate_kiln_with_spec(
+        mut reg, kiln_spec_with_valves(1u32), 0i32, 5i32, 5i32, 5i32, 3u32, 3u32, 3u32,
+        v3.view_of(), 5i32, 5i32, 5i32,
+    ) is .None
+    if reg.last_result is .Some(rv) {
+        assert rv.err_code == graph.MB_ERR_MISSING_VALVE
+    } else {
+        assert false
+    }
+
+    // Property: for rectangular sizes 3..=6, removing any single corner reports that exact corner.
+    let s: u32 = 3u32
+    while s <= 6u32 {
+        let sx: u32 = s
+        let sy: u32 = if s < 6u32 { s + 1u32 } else { 3u32 }
+        let sz: u32 = 4u32
+        let vol: Vec<u8> = build_hollow_kiln_volume(sx, sy, sz)
+        let corner: u32 = 0u32
+        while corner < 8u32 {
+            let cx: u32 = if (corner & 1u32) != 0u32 { sx - 1u32 } else { 0u32 }
+            let cy: u32 = if (corner & 2u32) != 0u32 { sy - 1u32 } else { 0u32 }
+            let cz: u32 = if (corner & 4u32) != 0u32 { sz - 1u32 } else { 0u32 }
+            let idx: u64 = graph.mb_index(cx, cy, cz, sx, sz)
+            vol[idx] = graph.ROLE_EMPTY
+            // Pick a guaranteed non-broken frame start on the opposite corner.
+            let px: i32 = 10i32 + (sx - 1u32 - cx).to_i32()
+            let py: i32 = -5i32 + (sy - 1u32 - cy).to_i32()
+            let pz: i32 = 20i32 + (sz - 1u32 - cz).to_i32()
+            assert validate_kiln(mut reg, 0i32, 10i32, -5i32, 20i32, sx, sy, sz, vol.view_of(), px, py, pz) is .None
+            if reg.last_result is .Some(rc) {
+                assert rc.err_code == graph.MB_ERR_BAD_FRAME
+                assert rc.err_x == 10i32 + cx.to_i32()
+                assert rc.err_y == -5i32 + cy.to_i32()
+                assert rc.err_z == 20i32 + cz.to_i32()
+            } else {
+                assert false
+            }
+            vol[idx] = graph.ROLE_FRAME
+            corner += 1u32
+        }
+        s += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Redstone 16-channel cycle-safe relay sample
+// ---------------------------------------------------------------------------
+
+test "systems_redstone_loop_clamps_isolates_and_zero_alloc" {
+    let rl: RelayLoop = RelayLoop.new_ring()
+    assert rl.graph.comp_count == 1u32
+
+    // Lever off -> 0 on every channel.
+    assert step_relay(mut rl, 0u8, 0u8) == 0u8
+    assert relay_mask(rl, 3u32) == 0u16
+
+    // Two channels evaluated together; 99 clamps to REDSTONE_MAX (15).
+    assert step_relay(mut rl, 12u8, 99u8) == 12u8
+    assert relay_read(rl, 1u32, ALARM_CHANNEL) == 15u8
+    assert relay_read(rl, 1u32, 0u8) == 0u8
+
+    let expected_mask: u16 = (1u16 << 3u16) | (1u16 << 12u16)
+    assert relay_mask(rl, 1u32) == expected_mask
+
+    // Inverted mode turns 12 into 3 and 15 into 0.
+    assert step_relay_with_invert(mut rl, 12u8, 0u8, true) == 3u8
+    assert step_relay_with_invert(mut rl, 15u8, 0u8, true) == 0u8
+
+    // Zero heap allocations on the hot tick path.
+    assert st_budget_redstone_step(mut rl, 15u8, 7u8) == 15u8
+    assert st_budget_redstone_step(mut rl, 0u8, 0u8) == 0u8
+}
+
+test "systems_redstone_cycle_property" {
+    let rng: u64 = 0x5EED_1234_ABCD_0001u64
+    let checked: u32 = 0u32
+    let n: u32 = 4u32
+    while n <= 12u32 {
+        let rl: RelayLoop = RelayLoop.new_cycle(n)
+        assert rl.graph.comp_count == 1u32
+        let trial: u32 = 0u32
+        while trial < 16u32 {
+            let r1: u64 = st_rng_next(mut rng)
+            let lever: u8 = (r1 & 0x3Fu64).to_u8()
+            let alarm: u8 = ((r1 >> 8u64) & 0x3Fu64).to_u8()
+            let want_l: u8 = if lever > graph.REDSTONE_MAX { graph.REDSTONE_MAX } else { lever }
+            let want_a: u8 = if alarm > graph.REDSTONE_MAX { graph.REDSTONE_MAX } else { alarm }
+            assert st_budget_redstone_step(mut rl, lever, alarm) == want_l
+            assert step_relay_with_invert(mut rl, lever, alarm, true) == graph.REDSTONE_MAX - want_l
+            let u: u32 = 0u32
+            while u < n {
+                assert relay_read(rl, u, RELAY_CHANNEL) == want_l
+                assert relay_read(rl, u, ALARM_CHANNEL) == want_a
+                assert relay_read(rl, u, 7u8) == 0u8
+                u += 1u32
+            }
+            checked += 1u32
+            trial += 1u32
+        }
+        n += 1u32
+    }
+    assert checked == 9u32 * 16u32
+}
+
+// ---------------------------------------------------------------------------
+// 3. Keybind and typed config sample
+// ---------------------------------------------------------------------------
+
+test "systems_config_conflicts_bcfg_reload_and_server_sync" {
+    let cfg: EmberSettings = EmberSettings.new()
+
+    // G and Shift+G do not conflict.
+    let hits: [u32; 4] = [0u32; 4]
+    assert find_hotkey_conflicts(cfg, cfg.idx_hud, mut hits) == 0u32
+
+    // Rebinding ping onto G produces a conflict pointing to idx_ping.
+    let key_g: input.KeyChord = input.KeyChord.from_key(input.KEY_G, input.MOD_NONE)
+    assert rebind_hotkey(mut cfg, cfg.idx_ping, key_g)
+    assert find_hotkey_conflicts(cfg, cfg.idx_hud, mut hits) == 1u32
+    assert hits[0u64] == cfg.idx_ping
+
+    // Rebinding ping onto H resolves the conflict.
+    let key_h: input.KeyChord = input.KeyChord.from_key(input.KEY_H, input.MOD_NONE)
+    assert rebind_hotkey(mut cfg, cfg.idx_ping, key_h)
+    assert find_hotkey_conflicts(cfg, cfg.idx_hud, mut hits) == 0u32
+
+    // Enum rejects unknown choice; Int clamps to [1, 10].
+    assert !cfg.store.set_str(cfg.schema, "client.hud_theme", "Quartz")
+    assert cfg.store.set_str(cfg.schema, "client.hud_theme", "Slate")
+    assert cfg.store.set_str(cfg.schema, "server.kiln_speed", "999")
+    assert cfg.store.get_int(cfg.schema, "server.kiln_speed") == .Some(KILN_SPEED_MAX)
+    assert cfg.store.set_str(cfg.schema, "server.kiln_speed", "-4")
+    assert cfg.store.get_int(cfg.schema, "server.kiln_speed") == .Some(KILN_SPEED_MIN)
+    assert cfg.store.set_str(cfg.schema, "server.kiln_speed", "6")
+
+    // Live .bcfg reload round-trips both settings and keybinds.
+    let raw_cfg: str = encode_settings_bcfg(cfg)
+    let raw_keys: str = encode_keys_bcfg(cfg)
+    let fresh: EmberSettings = EmberSettings.new()
+    let counts: ReloadCounts = reload_settings_bcfg(mut fresh, raw_cfg, raw_keys)
+    assert counts.cfg_applied == 3u32
+    assert counts.keys_applied >= 1u32
+    assert fresh.store.get_str(fresh.schema, "client.hud_theme") == .Some("Slate")
+    assert fresh.store.get_int(fresh.schema, "server.kiln_speed") == .Some(6i64)
+    assert find_hotkey_conflicts(fresh, fresh.idx_hud, mut hits) == 0u32
+
+    // Server sync packet carries only .Server fields and preserves .Client preferences.
+    let pkt: Vec<u8> = encode_server_sync(cfg)
+    let client: EmberSettings = EmberSettings.new()
+    let synced: Result<u32, content.ContentError> = apply_server_sync(mut client, pkt.view_of())
+    assert synced is .Ok(1u32)
+    assert client.store.get_str(client.schema, "client.hud_theme") == .Some(DEFAULT_HUD_THEME)
+    assert client.store.get_int(client.schema, "server.kiln_speed") == .Some(6i64)
+
+    // Corrupted sync packet magic fails cleanly.
+    let bad_pkt: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert apply_server_sync(mut client, bad_pkt) is .Err(.BadMagic)
+
+    // Direct bcfg note encode/decode with fallback.
+    assert read_custom_note("") == "Ready"
+    let note_doc: str = write_custom_note("Kiln warmed")
+    assert read_custom_note(note_doc) == "Kiln warmed"
+
+    // Property: integer speeds across -25..=25 clamp into [1, 10] and survive .bcfg reload.
+    let v: i64 = -25i64
+    while v <= 25i64 {
+        let line: str = "server.kiln_speed = ${v}\n"
+        let rc: ReloadCounts = reload_settings_bcfg(mut fresh, line, "")
+        assert rc.cfg_applied == 1u32
+        let want: i64 = if v < KILN_SPEED_MIN {
+            KILN_SPEED_MIN
+        } else if v > KILN_SPEED_MAX {
+            KILN_SPEED_MAX
+        } else {
+            v
+        }
+        assert fresh.store.get_int(fresh.schema, "server.kiln_speed") == .Some(want)
+        v += 1i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Quest and advancement DAG sample
+// ---------------------------------------------------------------------------
+
+test "systems_quest_first_spark_dag_toast_and_single_claim" {
+    let tree: progress.AdvTree = build_quest_tree()
+    assert tree.len() == 2u64
+    assert tree.validate_acyclic()
+
+    let prog: progress.PlayerProgress = progress.PlayerProgress.new(tree.len())
+    assert progress.is_visible(tree, prog.done.view_of(), ADV_FIRST_SPARK)
+    assert !progress.is_visible(tree, prog.done.view_of(), ADV_KILN_MASTER)
+    assert claim_quest_xp(tree, mut prog, ADV_FIRST_SPARK) == 0u32
+
+    // Unrelated craft item changes nothing.
+    let stick: u64 = content.id_hash("minecraft", "stick")
+    assert on_item_crafted(tree, mut prog, stick, 10u64) == 0u32
+    assert !prog.is_done(ADV_FIRST_SPARK)
+
+    // Craft an Ember Blade at tick 120.
+    let blade: u64 = content.id_hash("ember", "blade")
+    assert on_item_crafted(tree, mut prog, blade, 120u64) == 1u32
+    assert prog.is_done(ADV_FIRST_SPARK)
+    assert progress.is_visible(tree, prog.done.view_of(), ADV_KILN_MASTER)
+
+    // Repeat craft does not re-trigger or push a duplicate toast.
+    assert on_item_crafted(tree, mut prog, blade, 125u64) == 0u32
+    let toasts: Vec<u32> = Vec.new<u32>()
+    prog.drain_toasts(mut toasts)
+    assert toasts.len() == 1u64
+    assert toasts[0u64] == ADV_FIRST_SPARK
+    assert format_quest_toast(tree, ADV_FIRST_SPARK) == .Some("First Spark (+25 XP)")
+
+    // Idempotent reward claim: first pays XP, second returns 0, revoke + re-grant stays 0.
+    assert claim_quest_xp(tree, mut prog, ADV_FIRST_SPARK) == FIRST_SPARK_XP
+    assert claim_quest_xp(tree, mut prog, ADV_FIRST_SPARK) == 0u32
+    assert prog.is_reward_claimed(ADV_FIRST_SPARK)
+    assert prog.revoke_criterion(tree, ADV_FIRST_SPARK, 0u8)
+    assert prog.grant_criterion(tree, ADV_FIRST_SPARK, 0u8, 200u64)
+    assert claim_quest_xp(tree, mut prog, ADV_FIRST_SPARK) == 0u32
+
+    // Complete child quest and claim once.
+    assert prog.grant_criterion(tree, ADV_KILN_MASTER, 0u8, 300u64)
+    assert claim_quest_xp(tree, mut prog, ADV_KILN_MASTER) == KILN_MASTER_XP
+    assert claim_quest_xp(tree, mut prog, ADV_KILN_MASTER) == 0u32
+    assert format_quest_toast(tree, ADV_KILN_MASTER) == .Some("Kiln Master (+100 XP)")
+    assert format_quest_toast(tree, 99u32) is .None
+}
+
+// ---------------------------------------------------------------------------
+// 5. Save-data BlobFrame, WAL, and SchemaMigrator sample
+// ---------------------------------------------------------------------------
+
+test "systems_savedata_blob_wal_torn_tail_and_v1_migration" {
+    let state: WorldEmberData = WorldEmberData {
+        total_smelted: 12u64
+        kiln_heat: 900u32
+        peak_heat: 1400u32
+    }
+    let bytes: Vec<u8> = encode_world_snapshot(state)
+    let hdr_res: Result<save.BlobFrame, save.SaveError> = try inspect_world_snapshot(bytes.view_of())
+    match hdr_res {
+        .Ok { value } => {
+            assert value.schema_hash == WORLD_SCHEMA_HASH
+            assert value.schema_version == WORLD_SCHEMA_VERSION
+            assert value.raw_len == 16u32
+        }
+        .Err { .. } => assert false
+    }
+
+    let ok_res: Result<WorldEmberData, save.SaveError> = try decode_world_snapshot(bytes.view_of())
+    match ok_res {
+        .Ok { value } => assert value == state
+        .Err { .. } => assert false
+    }
+
+    // Flip one payload byte -> BLAKE3 mismatch fails BadChecksum.
+    let bad: Vec<u8> = encode_world_snapshot(state)
+    bad[save.BLOB_HEADER_BYTES] = bad[save.BLOB_HEADER_BYTES] ^ 0x01u8
+    assert st_decode_world_err(bad.view_of()) == .Some(save.SaveError.BadChecksum)
+
+    // Wrong schema hash fails BadMagic; truncated frame fails Truncated.
+    let wrong_hash: Vec<u8> = save.encode_blob(0x1111_2222_3333_4444u64, 2u32, [0u8; 16], false)
+    assert st_decode_world_err(wrong_hash.view_of()) == .Some(save.SaveError.BadMagic)
+    assert st_decode_world_err(bytes.view_of()[0u64..16u64]) == .Some(save.SaveError.Truncated)
+
+    // WAL: append two records and verify every cut inside record 2 recovers record 1 cleanly.
+    let wal: save.WalLog = save.WalLog.new()
+    let p1: PlayerEmberData = PlayerEmberData { player_id: 7u32, sparks_earned: 50u64 }
+    append_player_wal(mut wal, 1u64, p1)
+    let good_len: u64 = wal.len()
+    append_world_delta_wal(mut wal, 2u64, 4u64, 950u32)
+    let raw_wal: [u8] = wal.as_bytes()
+
+    let full: save.WalReplay = replay_ember_wal(raw_wal)
+    assert full.entries.len() == 2u64
+    assert !full.truncated_tail && !full.has_corruption
+    assert full.valid_bytes == raw_wal.len()
+
+    let cut: u64 = good_len + 1u64
+    while cut < raw_wal.len() {
+        let rep: save.WalReplay = replay_ember_wal(raw_wal[0u64..cut])
+        assert rep.entries.len() == 1u64
+        assert rep.valid_bytes == good_len
+        assert rep.truncated_tail
+        assert !rep.has_corruption
+        let dec_p: Result<PlayerEmberData, save.SaveError> = try decode_player_wal_entry(
+            rep.entries[0u64].payload.view_of(),
+        )
+        match dec_p {
+            .Ok { value } => assert value == p1
+            .Err { .. } => assert false
+        }
+        cut += 1u64
+    }
+
+    // Migrate a legacy v1 blob (12 bytes) to v2.
+    let v1_blob: Vec<u8> = encode_world_v1_snapshot(4u64, 650u32)
+    let mig_res: Result<WorldEmberData, save.SaveError> = try decode_world_snapshot(v1_blob.view_of())
+    match mig_res {
+        .Ok { value } => {
+            assert value.total_smelted == 4u64
+            assert value.kiln_heat == 650u32
+            assert value.peak_heat == 650u32
+        }
+        .Err { .. } => assert false
+    }
+
+    // Future schema version v3 fails UnsupportedVersion.
+    let v3_blob: Vec<u8> = save.encode_blob(WORLD_SCHEMA_HASH, 3u32, [0u8; 16], false)
+    assert st_decode_world_err(v3_blob.view_of()) == .Some(save.SaveError.UnsupportedVersion)
+}
+
+test "systems_savedata_roundtrip_property" {
+    let rng: u64 = 0xCAFE_BABE_1357_2468u64
+    let checked: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 32u32 {
+        let smelted: u64 = st_rng_next(mut rng)
+        let r2: u64 = st_rng_next(mut rng)
+        let heat: u32 = (r2 & 0xFFFF_FFFFu64).to_u32()
+        let peak: u32 = (r2 >> 32u64).to_u32()
+        let w: WorldEmberData = WorldEmberData {
+            total_smelted: smelted
+            kiln_heat: heat
+            peak_heat: peak
+        }
+        let compress: bool = (i & 1u32) != 0u32
+        let blob: Vec<u8> = encode_world_snapshot_opts(w, compress)
+        let dec: Result<WorldEmberData, save.SaveError> = try decode_world_snapshot(blob.view_of())
+        match dec {
+            .Ok { value } => assert value == w
+            .Err { .. } => assert false
+        }
+
+        let v1: Vec<u8> = encode_world_v1_snapshot(smelted, heat)
+        let mig: Result<WorldEmberData, save.SaveError> = try decode_world_snapshot(v1.view_of())
+        match mig {
+            .Ok { value } => {
+                assert value.total_smelted == smelted
+                assert value.kiln_heat == heat
+                assert value.peak_heat == heat
+            }
+            .Err { .. } => assert false
+        }
+        checked += 1u32
+        i += 1u32
+    }
+    assert checked == 32u32
+}
+
+// ---------------------------------------------------------------------------
+// 6. Multiplayer sync codec, ChunkTracker, and ScreenTable sample
+// ---------------------------------------------------------------------------
+
+test "systems_sync_tracking_anti_dupe_and_zero_alloc_click" {
+    let srv: KilnNetServer = KilnNetServer.new()
+    let entered: Vec<net.ChunkPos> = Vec.new<net.ChunkPos>()
+    let left: Vec<net.ChunkPos> = Vec.new<net.ChunkPos>()
+
+    // Only player 9 watches far chunk (5, 5) initially.
+    let far_chunks: [net.ChunkCoord; 1] = [net.ChunkCoord { cx: 5i32, cz: 5i32 }]
+    srv.tracker.update_player_chunks(9u32, 0i32, far_chunks, mut entered, mut left)
+
+    let rev1: u32 = open_kiln_screen(mut srv, 7u32)
+    let raw_click: Vec<u8> = encode_kiln_click(KilnClickMsg {
+        container_id: KILN_CONTAINER_ID
+        slot_idx: 0u32
+        revision: rev1
+    })
+    let click_res: Result<KilnClickMsg, net.NetError> = try decode_kiln_click(raw_click.view_of())
+    let .Ok { value } = click_res else {
+        assert false
+        return
+    }
+    let click: KilnClickMsg = value
+
+    // Zero-alloc validate_click for valid and invalid inputs.
+    assert st_budget_validate_click(srv, 7u32, click, 2.5f64, 64.5f64, 2.5f64, 0i32)
+    assert !st_budget_validate_click(srv, 7u32, click, 90.0f64, 64.5f64, 2.5f64, 0i32)
+    assert !st_budget_validate_click(srv, 7u32, click, 2.5f64, 64.5f64, 2.5f64, -1i32)
+    assert !st_budget_validate_click(srv, 999u32, click, 2.5f64, 64.5f64, 2.5f64, 0i32)
+    let nan: f64 = 0.0f64 / 0.0f64
+    assert !st_budget_validate_click(srv, 7u32, click, nan, 64.5f64, 2.5f64, 0i32)
+    let bad_slot: KilnClickMsg = KilnClickMsg { container_id: KILN_CONTAINER_ID, slot_idx: KILN_SLOT_COUNT, revision: rev1 }
+    assert !st_budget_validate_click(srv, 7u32, bad_slot, 2.5f64, 64.5f64, 2.5f64, 0i32)
+    let bad_cid: KilnClickMsg = KilnClickMsg { container_id: 777u32, slot_idx: 0u32, revision: rev1 }
+    assert !st_budget_validate_click(srv, 7u32, bad_cid, 2.5f64, 64.5f64, 2.5f64, 0i32)
+
+    // Apply valid click, then confirm stale replay and out-of-range rev2 are rejected.
+    assert apply_kiln_click(mut srv, 7u32, click, 2.5f64, 64.5f64, 2.5f64, 0i32)
+    assert srv.state.smelted == 1u64 && srv.state.lit
+    assert !apply_kiln_click(mut srv, 7u32, click, 2.5f64, 64.5f64, 2.5f64, 0i32)
+    let spoof: KilnClickMsg = KilnClickMsg {
+        container_id: KILN_CONTAINER_ID
+        slot_idx: 0u32
+        revision: rev1 + 1u32
+    }
+    assert !apply_kiln_click(mut srv, 7u32, spoof, 90.0f64, 64.5f64, 2.5f64, 0i32)
+    assert srv.state.smelted == 1u64
+
+    // Closing screen rejects rev2 and bumps revision.
+    assert close_kiln_screen(mut srv, 7u32)
+    assert !st_budget_validate_click(srv, 7u32, spoof, 2.5f64, 64.5f64, 2.5f64, 0i32)
+
+    // Empty chunk (0, 0) emits zero packets while staying dirty.
+    assert flush_kiln_sync(mut srv) is .None
+    assert srv.dirty.any()
+
+    // Player 7 begins watching chunk (0, 0) -> flush returns 1 viewer and decodable payload.
+    let near_chunks: [net.ChunkCoord; 1] = [net.ChunkCoord { cx: 0i32, cz: 0i32 }]
+    srv.tracker.update_player_chunks(7u32, 0i32, near_chunks, mut entered, mut left)
+    let .Some(batch) = flush_kiln_sync(mut srv) else {
+        assert false
+        return
+    }
+    assert batch.viewer_count == 1u32
+    assert batch.channel_hash == net.channel_hash(CHAN_KILN_SYNC)
+    assert srv.viewers.len() == 1u64 && srv.viewers[0u64] == 7u32
+    assert !srv.dirty.any()
+    assert flush_kiln_sync(mut srv) is .None
+
+    let dec_sync: Result<KilnSyncMsg, net.NetError> = try decode_kiln_sync(batch.payload.view_of())
+    match dec_sync {
+        .Ok { value } => assert value == srv.state
+        .Err { .. } => assert false
+    }
+
+    // Truncated packets fail with NetError.Eof.
+    let empty: [u8; 0] = []
+    assert st_decode_sync_err(empty) == .Some(net.NetError.Eof)
+    assert st_decode_click_err(empty) == .Some(net.NetError.Eof)
+}
+
+test "systems_sync_codec_roundtrip_property" {
+    let rng: u64 = 0xD00D_F00D_9988_7766u64
+    let checked: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 64u32 {
+        let r1: u64 = st_rng_next(mut rng)
+        let r2: u64 = st_rng_next(mut rng)
+        let sync_msg: KilnSyncMsg = if i == 0u32 {
+            KilnSyncMsg { container_id: 0u32, smelted: 0u64, lit: false }
+        } else if i == 1u32 {
+            KilnSyncMsg { container_id: std.u32.MAX, smelted: std.u64.MAX, lit: true }
+        } else {
+            KilnSyncMsg {
+                container_id: (r1 & 0xFFFF_FFFFu64).to_u32()
+                smelted: r2
+                lit: (r1 >> 63u64) != 0u64
+            }
+        }
+        let s_raw: Vec<u8> = encode_kiln_sync(sync_msg)
+        let s_dec: Result<KilnSyncMsg, net.NetError> = try decode_kiln_sync(s_raw.view_of())
+        match s_dec {
+            .Ok { value } => assert value == sync_msg
+            .Err { .. } => assert false
+        }
+
+        let click_msg: KilnClickMsg = if i == 0u32 {
+            KilnClickMsg { container_id: 0u32, slot_idx: 0u32, revision: 0u32 }
+        } else if i == 1u32 {
+            KilnClickMsg { container_id: std.u32.MAX, slot_idx: std.u32.MAX, revision: std.u32.MAX }
+        } else {
+            KilnClickMsg {
+                container_id: (r1 & 0xFFFF_FFFFu64).to_u32()
+                slot_idx: (r1 >> 32u64).to_u32()
+                revision: (r2 & 0xFFFF_FFFFu64).to_u32()
+            }
+        }
+        let c_raw: Vec<u8> = encode_kiln_click(click_msg)
+        let c_dec: Result<KilnClickMsg, net.NetError> = try decode_kiln_click(c_raw.view_of())
+        match c_dec {
+            .Ok { value } => assert value == click_msg
+            .Err { .. } => assert false
+        }
+        checked += 1u32
+        i += 1u32
+    }
+    assert checked == 64u32
+}

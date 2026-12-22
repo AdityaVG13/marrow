@@ -1,0 +1,464 @@
+namespace showcase
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && approx_eq(v, std.f32.round(v), 0.0001f32)
+}
+
+priv fn read_u16_le(raw: [u8], off: u64) -> u16 {
+    raw[off].to_u16() | (raw[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(raw, off))
+}
+
+priv fn inst_rgba_at(raw: [u8], idx: u64) -> u32 {
+    ui.unpack_rgba_le(read_u32_le(raw, idx * ui.UI_INSTANCE_BYTES + 24u64))
+}
+
+priv fn inst_radius_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 28u64]
+}
+
+priv fn inst_u0_at(raw: [u8], idx: u64) -> u16 {
+    read_u16_le(raw, idx * ui.UI_INSTANCE_BYTES + 16u64)
+}
+
+priv fn find_node_idx(ctx: ui.UiContext, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn assert_all_instances_sharp_40b(mut ctx: ui.UiContext) {
+    ui.assemble_layers(mut ctx)
+    let count: u64 = ctx.inst_count.to_u64()
+    assert count > 0u64
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert raw.len() == count * 40u64
+    let i: u64 = 0u64
+    while i < count {
+        assert inst_radius_at(raw, i) == 0u8
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        let x: f32 = read_f32_le(raw, base)
+        let y: f32 = read_f32_le(raw, base + 4u64)
+        assert is_whole_px(x)
+        assert is_whole_px(y)
+        i += 1u64
+    }
+}
+
+priv fn count_rgba_instances(raw: [u8], count: u64, target_rgba: u32) -> u64 {
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        if inst_rgba_at(raw, i) == target_rgba {
+            hits += 1u64
+        }
+        i += 1u64
+    }
+    hits
+}
+
+priv fn rects_overlap(a: marrow.Rect, b: marrow.Rect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+priv fn render_frame(mut st: ShowcaseState, mut ctx: ui.UiContext, w: i32, h: i32, mx: f32, my: f32, click: bool) {
+    ui.begin_frame(mut ctx, w, h, 2.0f32, mx, my, click, click, 0.0f32)
+    render_showcase_ui(mut st, mut ctx, w.to_f32(), h.to_f32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_layout_helpers(sw: f32, sh: f32) -> (marrow.Rect, f32, theme.ThemeMode) {
+    let pr: marrow.Rect = panel_rect(sw, sh)
+    let dw: f32 = drawer_width(sw)
+    let _c0: (f32, f32) = side_cube_origin(pr, TAB_SMELT)
+    let _c1: (f32, f32) = side_cube_origin(pr, TAB_IO)
+    let _rs: (f32, f32) = redstone_button_origin(pr)
+    let _tb: marrow.Rect = theme_button_rect(pr)
+    let _t0: marrow.Rect = tab_rect(pr, TAB_SMELT)
+    let _t1: marrow.Rect = tab_rect(pr, TAB_IO)
+    let _t2: marrow.Rect = tab_rect(pr, TAB_UPGRADES)
+    let _rio: marrow.Rect = reset_io_button_rect(pr)
+    let next_m: theme.ThemeMode = next_theme_mode(theme.ThemeMode.Light)
+    (pr, dw, next_m)
+}
+
+test "light dark and high contrast modes emit distinct 40B surfaces and cycle cleanly" {
+    let st: ShowcaseState = ShowcaseState.new()
+    assert SHOWCASE_VERSION == 1u32
+    assert st.open
+    assert st.mode == theme.ThemeMode.Light
+    assert approx_eq(st.progress, 0.64f32, 0.0001f32)
+    assert approx_eq(st.burn, 0.78f32, 0.0001f32)
+    assert st.energy == 1280i64
+    assert st.fluid_mb == 2560i64
+    assert st.fluid_tint == DEFAULT_FLUID_TINT
+    assert st.redstone_mode == kit_vanilla.REDSTONE_IGNORE
+    assert st.tab == TAB_SMELT
+    assert format_energy_detail(st.energy, ENERGY_CAP) == "1,280 / 1,600 E"
+
+    // Closed showcase emits zero instances and zero nodes.
+    let ctx_closed: ui.UiContext = ui.UiContext.new()
+    st.open = false
+    render_frame(mut st, mut ctx_closed, 640i32, 360i32, 0.0f32, 0.0f32, false)
+    assert ctx_closed.inst_count == 0u32
+    assert ctx_closed.nodes.len() == 0u64
+
+    // Invalid viewport dimensions are safe no-ops.
+    st.open = true
+    let ctx_bad: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_bad, 0i32, 0i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    render_showcase_ui(mut st, mut ctx_bad, -10.0f32, 360.0f32)
+    render_showcase_ui(mut st, mut ctx_bad, 0.0f32 / 0.0f32, 360.0f32)
+    assert ctx_bad.nodes.len() == 0u64
+
+    // Render Light, Dark, and HighContrast at 640x360.
+    let ctx_l: ui.UiContext = ui.UiContext.new()
+    st.mode = theme.ThemeMode.Light
+    render_frame(mut st, mut ctx_l, 640i32, 360i32, 0.0f32, 0.0f32, false)
+    ui.assemble_layers(mut ctx_l)
+
+    let ctx_d: ui.UiContext = ui.UiContext.new()
+    st.mode = theme.ThemeMode.Dark
+    render_frame(mut st, mut ctx_d, 640i32, 360i32, 0.0f32, 0.0f32, false)
+    ui.assemble_layers(mut ctx_d)
+
+    let ctx_hc: ui.UiContext = ui.UiContext.new()
+    st.mode = theme.ThemeMode.HighContrast
+    render_frame(mut st, mut ctx_hc, 640i32, 360i32, 0.0f32, 0.0f32, false)
+    ui.assemble_layers(mut ctx_hc)
+
+    assert ctx_l.inst_count > 100u32
+    assert ctx_d.inst_count > 100u32
+    assert ctx_hc.inst_count > ctx_d.inst_count
+    assert !std.slice.eq(ctx_l.inst_bytes.view_of(), ctx_d.inst_bytes.view_of())
+    assert !std.slice.eq(ctx_d.inst_bytes.view_of(), ctx_hc.inst_bytes.view_of())
+
+    // Light vs Dark pick distinct 9-slice atlas UVs across the frame.
+    let raw_l: [u8] = ctx_l.inst_bytes.view_of()
+    let raw_d: [u8] = ctx_d.inst_bytes.view_of()
+    let raw_hc: [u8] = ctx_hc.inst_bytes.view_of()
+    let min_cnt: u64 = if ctx_l.inst_count < ctx_d.inst_count {
+        ctx_l.inst_count.to_u64()
+    } else {
+        ctx_d.inst_count.to_u64()
+    }
+    let uv_diffs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < min_cnt {
+        if inst_u0_at(raw_l, i) != inst_u0_at(raw_d, i) {
+            uv_diffs += 1u64
+        }
+        i += 1u64
+    }
+    assert uv_diffs > 0u64
+
+    // HighContrast emits extra explicit crisp white borders compared to Dark.
+    let hc_white: u64 = count_rgba_instances(raw_hc, ctx_hc.inst_count.to_u64(), 0xFFFFFFFFu32)
+    let dk_white: u64 = count_rgba_instances(raw_d, ctx_d.inst_count.to_u64(), 0xFFFFFFFFu32)
+    assert hc_white > dk_white
+
+    // Top-center hover bar is centered inside 640px and clears both panel and drawer.
+    let p640: marrow.Rect = panel_rect(640.0f32, 360.0f32)
+    assert p640.w == 216.0f32 && p640.h == 192.0f32
+    let hover_r: marrow.Rect = match find_node_idx(ctx_l, "mod:showcase/top_hover_bar") {
+        .Some(idx) => {
+            let br: marrow.Rect = ctx_l.nodes[idx].bounds
+            assert ctx_l.nodes[idx].label == "Ember Forge"
+            assert approx_eq(ctx_l.nodes[idx].value, 0.64f32, 0.001f32)
+            assert approx_eq(br.x + br.w * 0.5f32, 320.0f32, 1.0f32)
+            assert br.x >= 0.0f32 && br.x + br.w <= 640.0f32
+            assert !rects_overlap(br, p640)
+            br
+        }
+        .None => {
+            assert false
+            marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        }
+    }
+
+    // Machine panel, hover bar, and studio drawer do not overlap at 640x360; panel and drawer clear at 480x270.
+    match find_node_idx(ctx_l, "mod:showcase/studio.drawer") {
+        .Some(idx) => {
+            let dr: marrow.Rect = ctx_l.nodes[idx].bounds
+            assert dr.w > 0.0f32
+            assert !rects_overlap(p640, dr)
+            assert !rects_overlap(hover_r, dr)
+        }
+        .None => assert false,
+    }
+    let p480: marrow.Rect = panel_rect(480.0f32, 270.0f32)
+    let dw480: f32 = drawer_width(480.0f32)
+    assert dw480 > 0.0f32
+    let dr480: marrow.Rect = marrow.rect(480.0f32 - kit_studio.DRAWER_MARGIN - dw480, kit_studio.DRAWER_MARGIN, dw480, 230.0f32)
+    assert !rects_overlap(p480, dr480)
+    assert drawer_width(320.0f32) == 0.0f32
+
+    // Clicking the header theme button cycles Light -> Dark -> HighContrast -> Light.
+    st.mode = theme.ThemeMode.Light
+    let tbr: marrow.Rect = theme_button_rect(p640)
+    let tbx: f32 = tbr.x + tbr.w * 0.5f32
+    let tby: f32 = tbr.y + tbr.h * 0.5f32
+    let ctx_c: ui.UiContext = ui.UiContext.new()
+    render_frame(mut st, mut ctx_c, 640i32, 360i32, tbx, tby, true)
+    assert st.mode == theme.ThemeMode.Dark
+    render_frame(mut st, mut ctx_c, 640i32, 360i32, tbx, tby, true)
+    assert st.mode == theme.ThemeMode.HighContrast
+    render_frame(mut st, mut ctx_c, 640i32, 360i32, tbx, tby, true)
+    assert st.mode == theme.ThemeMode.Light
+}
+
+test "side config cube click cycles each face and reset io restores defaults" {
+    let st: ShowcaseState = ShowcaseState.new()
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let panel: marrow.Rect = panel_rect(640.0f32, 360.0f32)
+    let (ox, oy): (f32, f32) = side_cube_origin(panel, TAB_SMELT)
+
+    // Clicking the empty top-left corner of the cross leaves every face unchanged.
+    let before: [u8; 6] = st.io_modes
+    render_frame(mut st, mut ctx, 640i32, 360i32, ox + 4.0f32, oy + 4.0f32, true)
+    let k: u64 = 0u64
+    while k < 6u64 {
+        assert st.io_modes[k] == before[k]
+        k += 1u64
+    }
+
+    // Clicking each of the 6 unfolded faces advances only that face by one mode.
+    let face: i32 = 0i32
+    while face < 6i32 {
+        let snap: [u8; 6] = st.io_modes
+        let fr: marrow.Rect = kit_vanilla.side_face_rect(ox, oy, face)
+        render_frame(mut st, mut ctx, 640i32, 360i32, fr.x + 8.0f32, fr.y + 8.0f32, true)
+        let fi: u64 = face.to_u64()
+        assert st.io_modes[fi] == kit_vanilla.next_side_mode(snap[fi])
+        assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+        let j: u64 = 0u64
+        while j < 6u64 {
+            if j != fi {
+                assert st.io_modes[j] == snap[j]
+            }
+            j += 1u64
+        }
+        face += 1i32
+    }
+
+    // Click the fused I/O tab, mutate Front again, then click Reset I/O.
+    let io_tab: marrow.Rect = tab_rect(panel, TAB_IO)
+    render_frame(mut st, mut ctx, 640i32, 360i32, io_tab.x + 12.0f32, io_tab.y + 10.0f32, true)
+    assert st.tab == TAB_IO
+
+    let (iox, ioy): (f32, f32) = side_cube_origin(panel, TAB_IO)
+    let front_r: marrow.Rect = kit_vanilla.side_face_rect(iox, ioy, kit_vanilla.FACE_FRONT)
+    let prev_front: u8 = st.io_modes[kit_vanilla.FACE_FRONT.to_u64()]
+    render_frame(mut st, mut ctx, 640i32, 360i32, front_r.x + 8.0f32, front_r.y + 8.0f32, true)
+    assert st.io_modes[kit_vanilla.FACE_FRONT.to_u64()] == kit_vanilla.next_side_mode(prev_front)
+
+    let rr: marrow.Rect = reset_io_button_rect(panel)
+    render_frame(mut st, mut ctx, 640i32, 360i32, rr.x + 20.0f32, rr.y + 9.0f32, true)
+    let defaults: [u8; 6] = default_io_modes()
+    k = 0u64
+    while k < 6u64 {
+        assert st.io_modes[k] == defaults[k]
+        k += 1u64
+    }
+}
+
+test "redstone button cycles ignore high low ignore and emits tooltip" {
+    let st: ShowcaseState = ShowcaseState.new()
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let panel: marrow.Rect = panel_rect(640.0f32, 360.0f32)
+    let (rx, ry): (f32, f32) = redstone_button_origin(panel)
+    let cx: f32 = rx + 10.0f32
+    let cy: f32 = ry + 10.0f32
+
+    assert st.redstone_mode == kit_vanilla.REDSTONE_IGNORE
+
+    render_frame(mut st, mut ctx, 640i32, 360i32, cx, cy, true)
+    assert st.redstone_mode == kit_vanilla.REDSTONE_HIGH
+    assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+    match find_node_idx(ctx, "mod:showcase/redstone_btn") {
+        .Some(idx) => assert ctx.nodes[idx].label == "Redstone: High",
+        .None => assert false,
+    }
+
+    render_frame(mut st, mut ctx, 640i32, 360i32, cx, cy, true)
+    assert st.redstone_mode == kit_vanilla.REDSTONE_LOW
+    match find_node_idx(ctx, "mod:showcase/redstone_btn") {
+        .Some(idx) => assert ctx.nodes[idx].label == "Redstone: Low",
+        .None => assert false,
+    }
+
+    render_frame(mut st, mut ctx, 640i32, 360i32, cx, cy, true)
+    assert st.redstone_mode == kit_vanilla.REDSTONE_IGNORE
+    match find_node_idx(ctx, "mod:showcase/redstone_btn") {
+        .Some(idx) => assert ctx.nodes[idx].label == "Redstone: Ignore",
+        .None => assert false,
+    }
+
+    // Hovering without clicking or clicking away keeps the mode unchanged.
+    render_frame(mut st, mut ctx, 640i32, 360i32, cx, cy, false)
+    assert st.redstone_mode == kit_vanilla.REDSTONE_IGNORE
+    render_frame(mut st, mut ctx, 640i32, 360i32, 2.0f32, 2.0f32, true)
+    assert st.redstone_mode == kit_vanilla.REDSTONE_IGNORE
+}
+
+test "all modes tabs hover tooltips emit strictly zero radius across 40B instances" {
+    let modes: [theme.ThemeMode; 3] = [
+        theme.ThemeMode.Light,
+        theme.ThemeMode.Dark,
+        theme.ThemeMode.HighContrast,
+    ]
+    let panel: marrow.Rect = panel_rect(640.0f32, 360.0f32)
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        let tab: u32 = 0u32
+        while tab < TAB_COUNT {
+            let st: ShowcaseState = ShowcaseState.new()
+            st.mode = modes[mi]
+            st.tab = tab
+            let ctx: ui.UiContext = ui.UiContext.new()
+            // Register several icons so FLAG_ITEM_TEX quads are exercised too.
+            ui.register_icon_slot(mut ctx, ICON_EMBER_FORGE, 1u16)
+            ui.register_icon_slot(mut ctx, ICON_EMBERITE_ORE, 2u16)
+            ui.register_icon_slot(mut ctx, ICON_EMBER_INGOT, 3u16)
+            ui.register_icon_slot(mut ctx, ICON_EMBER_BLADE, 4u16)
+            // Hover the fluid tank so deferred tooltip quads are also validated.
+            ui.begin_frame(mut ctx, 640i32, 360i32, 2.0f32, panel.x + 28.0f32, panel.y + 44.0f32, false, false, 0.0f32)
+            on_hud_ui(mut st, mut ctx)
+            assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+            assert_all_instances_sharp_40b(mut ctx)
+            tab += 1u32
+        }
+        mi += 1u64
+    }
+
+    // Verify full 36-slot player inventory, Upgrades scroll clamping, and studio search.
+    let st: ShowcaseState = ShowcaseState.new()
+    st.tab = TAB_UPGRADES
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 640i32, 360i32, 2.0f32, panel.x + 90.0f32, panel.y + 64.0f32, false, false, -2.0f32)
+    ui.inject_text(mut ctx, "mod:showcase/studio.search", "ember")
+    render_showcase_ui(mut st, mut ctx, 640.0f32, 360.0f32)
+    assert st.scroll > 0.0f32
+    assert st.scroll <= 32.0f32
+    assert st.search == "ember"
+    assert find_node_idx(ctx, "mod:showcase/studio.spark") is .Some(_)
+    assert find_node_idx(ctx, "mod:showcase/studio.mods.ember.row") is .Some(_)
+    assert find_node_idx(ctx, "mod:showcase/studio.mods.probe.row") is .None
+    let inv_i: u64 = 0u64
+    while inv_i < kit_vanilla.INV_SLOT_COUNT {
+        assert find_node_idx(ctx, "mod:showcase/inv_${inv_i}") is .Some(_)
+        inv_i += 1u64
+    }
+
+    // NaN and out-of-range scroll reset cleanly without producing NaN coordinates.
+    st.scroll = 0.0f32 / 0.0f32
+    ui.begin_frame(mut ctx, 640i32, 360i32, 2.0f32, panel.x + 90.0f32, panel.y + 64.0f32, false, false, 0.0f32 / 0.0f32)
+    render_showcase_ui(mut st, mut ctx, 640.0f32, 360.0f32)
+    assert approx_eq(st.scroll, 0.0f32, 0.0001f32)
+    assert_all_instances_sharp_40b(mut ctx)
+
+    // Out-of-range tab snaps back to Smelt safely.
+    st.tab = 99u32
+    render_frame(mut st, mut ctx, 640i32, 360i32, 0.0f32, 0.0f32, false)
+    assert st.tab == TAB_SMELT
+}
+
+test "pure on_hud runs under SimHost and handles clicks" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let st: ShowcaseState = ShowcaseState.new()
+
+    // Closed state emits zero semantic UI nodes.
+    st.open = false
+    provide { marrow.SimHost(s) } {
+        on_hud(mut st)
+    }
+    let closed_len: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut hs: marrow.SimState| -> u64 {
+        hs.tree.len()
+    })
+    assert closed_len == 0u64
+
+    // Open state emits hover bar, panel, tabs, redstone button, studio drawer, and sparkline.
+    st.open = true
+    marrow.sim_click(s, "showcase.theme")
+    marrow.sim_click(s, "showcase.redstone")
+    marrow.sim_click(s, "showcase.tab.2")
+    provide { marrow.SimHost(s) } {
+        on_hud(mut st)
+    }
+    assert st.mode == theme.ThemeMode.Dark
+    assert st.redstone_mode == kit_vanilla.REDSTONE_HIGH
+    assert st.tab == TAB_UPGRADES
+
+    let has_expected: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut hs: marrow.SimState| -> bool {
+        let saw_hover: bool = false
+        let saw_panel: bool = false
+        let saw_studio: bool = false
+        let saw_spark: bool = false
+        let i: u64 = 0u64
+        while i < hs.tree.len() {
+            let nid: str = hs.tree[i].id
+            if nid == "showcase.hover" { saw_hover = true }
+            if nid == "showcase.panel" { saw_panel = true }
+            if nid == "showcase.studio" { saw_studio = true }
+            if nid == "showcase.spark" { saw_spark = true }
+            i += 1u64
+        }
+        saw_hover && saw_panel && saw_studio && saw_spark && hs.tree.len() >= 10u64
+    })
+    assert has_expected
+    marrow.sim_close(move s)
+}
+
+test "manifest parses cleanly and hot layout helpers allocate zero bytes" {
+    let bytes: Vec<u8> = provide { std.sys.SystemFs } {
+        std.sys.Fs.read("examples/showcase/marrow.blood")?
+    }
+    let src: str = std.text.from_utf8_lossy(bytes.view_of())
+    let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
+    assert parsed.kind == manifest.PkgKind.Mod
+    assert parsed.id == "showcase"
+    assert parsed.name == "UI Showcase"
+    assert parsed.version == "0.1.0"
+    assert parsed.side == manifest.Side.Client
+    assert parsed.mc.len() == 2u64
+    assert parsed.mc[0u64] == "1.21.1"
+    assert parsed.mc[1u64] == "26.1.2"
+    assert parsed.caps_mask == manifest.CAP_HUD
+    assert !manifest.has_host_caps(parsed.caps_mask)
+    assert parsed.hooks_mask == manifest.HOOK_HUD_2D
+    assert parsed.deps.len() == 2u64
+    assert parsed.deps[0u64].id == "marrow/kits/vanilla"
+    assert parsed.deps[1u64].id == "marrow/kits/studio"
+
+    // Zero-allocation budget guard on geometry and theme cycling helpers.
+    let (pr, dw, next_m): (marrow.Rect, f32, theme.ThemeMode) = hot_layout_helpers(640.0f32, 360.0f32)
+    assert pr.w == PANEL_W && pr.h == PANEL_H
+    assert dw == 236.0f32
+    assert next_m == theme.ThemeMode.Dark
+
+    // Energy formatter edge cases.
+    assert format_energy_detail(0i64, 0i64) == "0 / 0 E"
+    assert format_energy_detail(999i64, 1000i64) == "999 / 1,000 E"
+    assert format_energy_detail(1280i64, 1600i64) == "1,280 / 1,600 E"
+    assert format_energy_detail(1234567i64, 25000000i64) == "1,234,567 / 25,000,000 E"
+    assert format_energy_detail(-42i64, -10i64) == "0 / 0 E"
+}
