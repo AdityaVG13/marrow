@@ -264,7 +264,18 @@ void main() {
     vec3 outHdr;
 
     bool isSky = depth >= 0.9999;
-    if (isSky && isOverworld) {
+    // In 26.1.2, vanilla 3D clouds write depth with a ~2048-block far plane, so
+    // high-elevation clouds land just below 0.9999 (around 0.99985..0.99990).
+    // Blend near-far upward overworld pixels smoothly into the sky pass instead
+    // of hard-cutting them onto the solid-geometry branch (leaving blocks intact).
+    float skyBlend = isSky ? 1.0 : 0.0;
+    if (!isSky && isOverworld && eyeWater < 0.5 && depth > 0.99965 && viewDir.y > 0.24) {
+        float farCloud = smoothstep(0.99965, 0.99990, depth);
+        float highSky = smoothstep(0.24, 0.48, viewDir.y);
+        skyBlend = farCloud * highSky;
+    }
+    vec3 skyHdr = vec3(0.0);
+    if (isOverworld && (isSky || skyBlend > 0.001)) {
         float h = clamp(viewDir.y, 0.0, 1.0);
         float horCurve = pow(1.0 - h, 2.05);
         vec3 rayleigh = mix(activeZen, activeHor, horCurve);
@@ -355,7 +366,11 @@ void main() {
         vec3 coreCol = mix(vec3(6.5, 6.0, 5.0), vec3(11.0, 8.2, 4.2), effSunset);
         skyCol += (mie * 0.35 + mieCol * 0.75 * sunOuter + rimCol * sunRim + coreCol * sunCore) * sunTrans;
 
-        outHdr = skyCol;
+        skyHdr = skyCol;
+    }
+
+    if (isOverworld && skyBlend >= 0.999) {
+        outHdr = skyHdr;
     } else if (isSky) {
         // Non-overworld dimensions (Nether, End): preserve vanilla sky with subtle HDR lift.
         float emissive = smoothstep(0.76, 0.98, max(raw.r, max(raw.g, raw.b)));
@@ -363,7 +378,7 @@ void main() {
     } else {
         float linDepth = linearizeDepth(depth, nearP, farP);
         float aoFade = 1.0 - smoothstep(64.0, 140.0, linDepth);
-        float ao = computeContactAO(uv, linDepth, nearP, farP, texel) * aoFade;
+        float ao = aoFade > 0.001 ? computeContactAO(uv, linDepth, nearP, farP, texel) * aoFade : 0.0;
         float aoFactor = 1.0 - ao * clamp(aoStrength, 0.0, 2.0) * 0.38;
 
         float lum = luma(lin);
@@ -390,7 +405,7 @@ void main() {
             lit = mix(lit, aerial, fogAmt);
         }
 
-        outHdr = lit;
+        outHdr = (isOverworld && skyBlend > 0.001) ? mix(lit, skyHdr, skyBlend) : lit;
     }
 
     if (fx.z > 0.5 && isOverworld && hasValidCamera && godrayStrength > 0.01 && sunScreen.z > 0.01 && eyeWater < 0.5) {

@@ -1,7 +1,7 @@
-import { Fragment, useEffect, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { DemoStage } from "../components/DemoStage";
-import { IconFile, IconFolder } from "../components/Icons";
-import { CodeBlock, StatusTag } from "../components/Primitives";
+import { IconChevron, IconFile, IconFolder, IconMenu } from "../components/Icons";
+import { CodeBlock } from "../components/Primitives";
 import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES, resolveDocSlug, type DocBlock } from "../data/docsData";
 import { Link, useRoute } from "../lib/router";
 
@@ -149,12 +149,42 @@ export function DocsPage({ slug }: { slug?: string }) {
     }
   }, [slug, navigate]);
 
+  const [navOpen, setNavOpen] = useState(false);
+
+  useEffect(() => {
+    setNavOpen(false);
+  }, [doc.slug]);
+
+  useEffect(() => {
+    if (!navOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setNavOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [navOpen]);
+
   const groups = Array.from(new Set(DOC_PAGES.map((d) => d.group)));
 
   return (
     <div className="wrap docs-frame">
-      <aside className="docs-rail" aria-label="Documentation">
-        <nav className="docs-nav">
+      <aside className="docs-rail" data-open={navOpen || undefined} aria-label="Documentation">
+        <button
+          type="button"
+          className="mobile-rail-toggle"
+          aria-expanded={navOpen}
+          aria-controls="docs-sidebar-nav"
+          onClick={() => setNavOpen((v) => !v)}
+        >
+          <span className="mobile-rail-left">
+            <IconMenu size={15} />
+            <span className="mobile-rail-group">{doc.group}</span>
+            <span className="mobile-rail-sep" aria-hidden="true">/</span>
+            <span className="mobile-rail-cur">{doc.short}</span>
+          </span>
+          <IconChevron size={13} className="mobile-rail-chev" />
+        </button>
+        <nav id="docs-sidebar-nav" className="docs-nav">
           {groups.map((group) => (
             <div key={group} className="docs-group">
               <div className="docs-group-lbl">{group}</div>
@@ -164,6 +194,7 @@ export function DocsPage({ slug }: { slug?: string }) {
                   href={`/docs/${page.slug}`}
                   className="docs-link"
                   data-active={page.slug === doc.slug}
+                  onClick={() => setNavOpen(false)}
                 >
                   {page.short}
                 </Link>
@@ -175,8 +206,9 @@ export function DocsPage({ slug }: { slug?: string }) {
 
       <article className="docs-article">
         <div className="docs-meta">
-          <StatusTag>{doc.group}</StatusTag>
-          <StatusTag tone="ink">{doc.readTime} read</StatusTag>
+          <span>{doc.group}</span>
+          <span className="docs-meta-sep" aria-hidden="true">·</span>
+          <span className="tnum">{doc.readTime} read</span>
         </div>
         <h1 className="docs-h1">{doc.title}</h1>
         <p className="docs-lead">{doc.summary}</p>

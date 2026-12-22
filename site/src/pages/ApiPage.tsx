@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { IconSearch } from "../components/Icons";
+import { IconChevron, IconMenu, IconSearch } from "../components/Icons";
 import { CopyButton, Keycap, StatusTag } from "../components/Primitives";
 import { API_ITEMS, API_PACKAGES, type ApiKind } from "../generated/apiDocs";
 import { highlightBlood } from "../lib/highlight";
@@ -35,6 +35,7 @@ export function ApiPage() {
   const [kind, setKind] = useState<ApiKind | "all">("all");
   const [pkg, setPkg] = useState<string>("marrow");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [pkgOpen, setPkgOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -118,34 +119,53 @@ export function ApiPage() {
       </div>
 
       <div className="api-layout">
-        <aside className="api-pkg-list" aria-label="Packages">
+        <aside className="api-rail" data-open={pkgOpen || undefined} aria-label="Packages">
           <button
             type="button"
-            className="api-pkg-btn"
-            data-active={pkg === "all" && !query}
-            onClick={() => {
-              setPkg("all");
-              setQuery("");
-            }}
+            className="mobile-rail-toggle"
+            aria-expanded={pkgOpen}
+            aria-controls="api-pkg-nav"
+            onClick={() => setPkgOpen((v) => !v)}
           >
-            <span>All packages</span>
-            <span className="mono tnum api-pkg-count">{API_ITEMS.length}</span>
+            <span className="mobile-rail-left">
+              <IconMenu size={15} />
+              <span className="mobile-rail-group">Package</span>
+              <span className="mobile-rail-sep" aria-hidden="true">/</span>
+              <span className="mobile-rail-cur mono">{pkg === "all" ? "All packages" : pkg}</span>
+            </span>
+            <IconChevron size={13} className="mobile-rail-chev" />
           </button>
-          {API_PACKAGES.map((p) => (
+          <div id="api-pkg-nav" className="api-pkg-list">
             <button
-              key={p.pkg}
               type="button"
               className="api-pkg-btn"
-              data-active={pkg === p.pkg && !query}
+              data-active={pkg === "all" && !query}
               onClick={() => {
-                setPkg(p.pkg);
+                setPkg("all");
                 setQuery("");
+                setPkgOpen(false);
               }}
             >
-              <span className="mono">{p.pkg}</span>
-              <span className="mono tnum api-pkg-count">{p.count}</span>
+              <span>All packages</span>
+              <span className="mono tnum api-pkg-count">{API_ITEMS.length}</span>
             </button>
-          ))}
+            {API_PACKAGES.map((p) => (
+              <button
+                key={p.pkg}
+                type="button"
+                className="api-pkg-btn"
+                data-active={pkg === p.pkg && !query}
+                onClick={() => {
+                  setPkg(p.pkg);
+                  setQuery("");
+                  setPkgOpen(false);
+                }}
+              >
+                <span className="mono">{p.pkg}</span>
+                <span className="mono tnum api-pkg-count">{p.count}</span>
+              </button>
+            ))}
+          </div>
         </aside>
 
         <div className="api-cards">

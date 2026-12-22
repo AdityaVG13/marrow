@@ -1,0 +1,1106 @@
+namespace jei
+
+// Canonical live runtime lifecycle adapters for JEI (`mods/jei`), matching
+// `mods/jei/marrow.blood` (`hooks: [.ClientTick, .Hud2d]`, `caps: [.Hud, .Input, .Net]`)
+// and `manifest.hook_fn_name` (`on_client_tick`, `on_hud_2d`).
+//
+// Wires `JeiState`, `gui.blood` (all five Minecraft-native 9-slice screens), and
+// clean-room NEI Track 7A/7B/7C modules (`groups_search`, `favorites`, `highlight`,
+// `overlays`, `utility`) together behind a single `JeiRuntimeState` without modifying
+// existing `on_tick` or `on_hud` entrypoints in `state.blood`.
+//
+// All private items use the `jh_` prefix (`JH_` for constants) to avoid sibling
+// collisions inside `namespace jei`.
+
+priv const JH_OWNER_MOD: str = "jei"
+priv const JH_OWNER_PREFIX: str = "mod:jei/"
+priv const JH_OWNER_PREFIX_LEN: u64 = 8u64
+priv const JH_SEARCH_NODE_ID: str = "jei.search"
+priv const JH_SEARCH_NODE_QUALIFIED: str = "mod:jei/jei.search"
+priv const JH_MAX_DT_SEC: f32 = 60.0f32
+priv const JH_MAX_VIEWPORT_PX: f32 = 16384.0f32
+priv const JH_FULL_COPY_LIMIT: u64 = 4096u64
+priv const JH_PANEL_INSET: f32 = 6.0f32
+priv const JH_BAR_H: f32 = 18.0f32
+priv const JH_GAP: f32 = 4.0f32
+priv const JH_MIN_PANEL_W: f32 = 40.0f32
+priv const JH_MIN_PANEL_H: f32 = 68.0f32
+priv const JH_DEFAULT_RIGHT_W: f32 = 166.0f32
+priv const JH_DEFAULT_LEFT_W: f32 = 168.0f32
+priv const JH_DEFAULT_MARGIN: f32 = 4.0f32
+priv const JH_ALL_CATEGORIES_MASK: u8 = 0x7Fu8
+
+/// Combined live client runtime state for JEI and NEI Track 7A/7B/7C features.
+pub struct JeiRuntimeState {
+    /// Core overlay state (visibility, keybinds, bookmarks, active modal, pagination, exclusions).
+    pub state: JeiState
+    /// Indexed ingredient catalog searched by `set_search_query` and rendered in the right overlay.
+    pub catalog: JeiCatalog
+    /// Optional color labels parallel to `catalog.entries` for `^color` extended queries.
+    pub catalog_colors: Vec<str>
+    /// Indexed crafting and machine recipe graph queried by `R` and `U` keybinds.
+    pub recipes: craft.RecipeIndex
+    /// Tag membership store consulted by `U` (uses) and `SubsetStore` hidden-tag checks.
+    pub tags: craft.TagStore
+    /// Named, collapsible bookmark groups (NEI Track 7A).
+    pub bookmark_groups: BookmarkGroupBook
+    /// Collapsible variant-group registry folding matching entries into `[N]` rows (NEI Track 7A).
+    pub collapses: CollapseRegistry
+    /// Hidden keys, mods, and tags filter applied during catalog refresh (NEI Track 7A).
+    pub subsets: SubsetStore
+    /// Pinned favorite recipe overrides keyed by output item key (NEI Track 7B).
+    pub favorites: FavoriteRecipes
+    /// Compiled extended search query (`|`, `-`, `@`, `#`, `$`, `^`, quotes, regex) (NEI Track 7A).
+    pub query: ExtQuery
+    /// Cached post-query, post-subset, post-collapse catalog rows shown in the ingredient overlay.
+    pub visible_rows: Vec<VisibleCatalogRow>
+    /// View state for the centered recipe and uses modal (`visible: false` by default).
+    pub recipe_modal: JeiRecipeModalView
+    /// View state for the centered layered-DAG recipe tree modal (`visible: false` by default).
+    pub dag_modal: JeiDagView
+    /// Laid-out node positions passed to `render_dag_modal`.
+    pub dag_nodes: Vec<DagPos>
+    /// Directed connector edges passed to `render_dag_modal`.
+    pub dag_edges: Vec<JeiDagEdge>
+    /// Base-ingredient calculator subtotals shown in the bookmark panel footer.
+    pub bookmark_subtotals: Vec<JeiBaseSubtotal>
+    /// Total energy cost in FE shown in the bookmark panel footer when positive.
+    pub bookmark_energy_fe: i64
+    /// Whether the left-hand bookmark panel renders when at least one bookmark or extra group exists.
+    pub bookmarks_visible: bool
+    /// Opt-in top-left utility and cheat toolbar view (`visible: false` by default).
+    pub utility: JeiUtilityView
+    /// Opt-in utility permission, cheat-mode, and magnet state (`visible: false` by default).
+    pub utility_state: UtilityState
+    /// Seven-slot client inventory save bank paired with the utility toolbar (NEI Track 7C).
+    pub inv_saves: InvSaveBank
+    /// Double-click inventory search highlight state and timing window (NEI Track 7C).
+    pub highlight: HighlightState
+    /// Whether the `F7` mob-spawn overlay is enabled (`false` by default).
+    pub spawn_overlay: bool
+    /// Active `F9` chunk-boundary overlay mode (`Off` by default).
+    pub chunk_overlay: ChunkOverlayMode
+    /// Theme polarity passed to `kit_vanilla.VanillaTheme` (`false` = light stone, `true` = dark slate).
+    pub dark: bool
+    /// Whether double-click search highlight mode is active (kept synchronized with `highlight.active`).
+    pub highlight_active: bool
+    /// Current keyboard focus target suppressing single-key binds while typing in the search box.
+    pub key_focus: KeyFocus
+    /// Most recent host timestamp in milliseconds, updated on `on_client_tick` and `on_hud_2d_sdk`.
+    pub last_now_ms: u64
+    /// Most recent utility toolbar button triggered during `on_hud_2d`.
+    pub last_utility_action: JeiUtilityKind
+    /// Previous frame primary mouse button state used for rising-edge clicks in `on_hud_2d_sdk`.
+    pub prev_mouse_left: bool
+    /// Previous frame secondary mouse button state used for rising-edge clicks in `on_hud_2d_sdk`.
+    pub prev_mouse_right: bool
+}
+
+/// Creates a new `JeiRuntimeState` with empty indices, hidden modals, and the opt-in
+/// utility toolbar strictly hidden (`utility.visible == false`).
+pub fn JeiRuntimeState.new() -> JeiRuntimeState {
+    let rm: JeiRecipeModalView = JeiRecipeModalView.new()
+    rm.visible = false
+    let dm: JeiDagView = JeiDagView.new()
+    dm.visible = false
+    JeiRuntimeState {
+        state: JeiState.new()
+        catalog: JeiCatalog.new()
+        catalog_colors: Vec.new<str>()
+        recipes: craft.RecipeIndex.new()
+        tags: craft.TagStore.new()
+        bookmark_groups: BookmarkGroupBook.new()
+        collapses: CollapseRegistry.new()
+        subsets: SubsetStore.new()
+        favorites: FavoriteRecipes.new()
+        query: ExtQuery.parse("")
+        visible_rows: Vec.new<VisibleCatalogRow>()
+        recipe_modal: move rm
+        dag_modal: move dm
+        dag_nodes: Vec.new<DagPos>()
+        dag_edges: Vec.new<JeiDagEdge>()
+        bookmark_subtotals: Vec.new<JeiBaseSubtotal>()
+        bookmark_energy_fe: 0i64
+        bookmarks_visible: true
+        utility: JeiUtilityView.new()
+        utility_state: UtilityState.new()
+        inv_saves: InvSaveBank.new()
+        highlight: HighlightState.new()
+        spawn_overlay: false
+        chunk_overlay: ChunkOverlayMode.Off
+        dark: false
+        highlight_active: false
+        key_focus: KeyFocus.Overlay
+        last_now_ms: 0u64
+        last_utility_action: JeiUtilityKind.None
+        prev_mouse_left: false
+        prev_mouse_right: false
+    }
+}
+
+priv fn jh_utf8(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+priv fn jh_max_f32(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn jh_pos_or(v: f32, fallback: f32) -> f32 {
+    if v > 0.0f32 && std.f32.is_finite(v) { v } else { fallback }
+}
+
+priv fn jh_nonneg_or(v: f32, fallback: f32) -> f32 {
+    if v >= 0.0f32 && std.f32.is_finite(v) { v } else { fallback }
+}
+
+priv fn jh_clamp_vp_dim(v: f32, fallback: f32) -> i32 {
+    let raw: f32 = if v > 0.0f32 && std.f32.is_finite(v) {
+        v
+    } else if fallback > 0.0f32 && std.f32.is_finite(fallback) {
+        fallback
+    } else {
+        0.0f32
+    }
+    let clamped: f32 = if raw > JH_MAX_VIEWPORT_PX { JH_MAX_VIEWPORT_PX } else { raw }
+    clamped.to_i32()
+}
+
+priv fn jh_fit_count(avail: f32, cell: f32) -> u32 {
+    if !(avail >= cell) || !(cell > 0.0f32) {
+        return 0u32
+    }
+    std.f32.floor(avail / cell).to_u32()
+}
+
+priv fn jh_item_label(cat: JeiCatalog, key: u64) -> str {
+    if key == 0u64 {
+        return ""
+    }
+    match JeiCatalog.find_by_key(cat, key) {
+        .Some(idx) => {
+            let iu: u64 = idx.to_u64()
+            if iu < cat.entries.len() && cat.entries[iu].name.len() > 0u64 {
+                cat.entries[iu].name.clone()
+            } else {
+                ""
+            }
+        }
+        .None => "",
+    }
+}
+
+priv fn jh_recipe_kind_to_gui_cat(kind: craft.RecipeKind) -> JeiGuiCategory {
+    match kind {
+        craft.RecipeKind.Shaped => JeiGuiCategory.Crafting
+        craft.RecipeKind.Shapeless => JeiGuiCategory.Crafting
+        craft.RecipeKind.Smelting => JeiGuiCategory.Smelting
+        craft.RecipeKind.Processing => JeiGuiCategory.Fluid
+        craft.RecipeKind.Smithing => JeiGuiCategory.Crafting
+        craft.RecipeKind.Brewing => JeiGuiCategory.Fluid
+        craft.RecipeKind.Custom => JeiGuiCategory.Crafting
+    }
+}
+
+priv fn jh_gui_cat_bit(cat: JeiGuiCategory) -> u8 {
+    match cat {
+        JeiGuiCategory.Crafting => 1u8 << 0u8
+        JeiGuiCategory.Smelting => 1u8 << 1u8
+        JeiGuiCategory.Fluid => 1u8 << 2u8
+        JeiGuiCategory.Chemical => 1u8 << 3u8
+        JeiGuiCategory.Fuel => 1u8 << 4u8
+        JeiGuiCategory.Loot => 1u8 << 5u8
+        JeiGuiCategory.Mob => 1u8 << 6u8
+    }
+}
+
+priv fn jh_any_modal_open(st: JeiRuntimeState) -> bool {
+    st.dag_modal.visible || st.recipe_modal.visible || (st.state.active_modal is .Some(_))
+}
+
+priv fn jh_has_any_bookmark(st: JeiRuntimeState) -> bool {
+    if !BookmarkList.is_empty(st.state.bookmarks) {
+        return true
+    }
+    if st.bookmark_groups.groups.len() > 1u64 {
+        return true
+    }
+    let i: u64 = 0u64
+    let n: u64 = st.bookmark_groups.groups.len()
+    while i < n {
+        if st.bookmark_groups.groups[i].entries.len() > 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jh_active_group_idx(book: BookmarkGroupBook) -> Option<u32> {
+    if book.groups.len() == 0u64 {
+        return .None
+    }
+    if book.active_group.to_u64() < book.groups.len() {
+        .Some(book.active_group)
+    } else {
+        .Some(0u32)
+    }
+}
+
+priv fn jh_sync_bookmark_group_on_toggle(mut st: JeiRuntimeState, key: u64, added: bool) {
+    let .Some(gi) = jh_active_group_idx(st.bookmark_groups) else { return }
+    if added {
+        let _: bool = BookmarkGroupBook.add_entry(mut st.bookmark_groups, gi, BookmarkEntry.item(key, 1i64))
+        return
+    }
+    let gu: u64 = gi.to_u64()
+    let i: u64 = 0u64
+    let n: u64 = st.bookmark_groups.groups[gu].entries.len()
+    while i < n {
+        let e: BookmarkEntry = st.bookmark_groups.groups[gu].entries[i]
+        if e.kind == BookmarkEntryKind.Item && e.key == key {
+            let _: bool = BookmarkGroupBook.remove_entry(mut st.bookmark_groups, gi, i.to_u32())
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
+    let has_view: bool = st.state.active_modal is .Some(_)
+    if !has_view {
+        st.recipe_modal.visible = false
+        return
+    }
+    let kind: RecipeViewKind = RecipeViewKind.Recipes
+    let target_key: u64 = 0u64
+    let ids: Vec<u32> = Vec.new<u32>()
+    if st.state.active_modal is .Some(v) {
+        kind = v.kind
+        target_key = v.target_key
+        let i: u64 = 0u64
+        while i < v.recipe_ids.len() {
+            ids.push(v.recipe_ids[i])
+            i += 1u64
+        }
+    }
+    let count: u64 = ids.len()
+    if count == 0u64 {
+        st.recipe_modal.visible = false
+        return
+    }
+    let page: u32 = if st.state.recipe_page.to_u64() < count {
+        st.state.recipe_page
+    } else {
+        (count - 1u64).to_u32()
+    }
+    st.state.recipe_page = page
+
+    let target_name: str = jh_item_label(st.catalog, target_key)
+    let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target_name.len() + 12u64)
+    if kind == RecipeViewKind.Recipes {
+        tb.push_str("Recipes")
+    } else {
+        tb.push_str("Uses")
+    }
+    if target_name.len() > 0u64 {
+        tb.push_str(": ")
+        tb.push_str(target_name)
+    }
+
+    let mask: u8 = 0u8
+    let mi: u64 = 0u64
+    while mi < count {
+        let ridx: u64 = ids[mi].to_u64()
+        if ridx < st.recipes.recipes.len() {
+            let def_m: craft.RecipeDef = st.recipes.recipes[ridx]
+            mask = mask | jh_gui_cat_bit(jh_recipe_kind_to_gui_cat(def_m.kind))
+        }
+        mi += 1u64
+    }
+    if mask == 0u8 {
+        mask = JH_ALL_CATEGORIES_MASK
+    }
+
+    st.recipe_modal.visible = true
+    st.recipe_modal.title = jh_utf8(tb)
+    st.recipe_modal.subtitle = ""
+    st.recipe_modal.categories_mask = mask
+    st.recipe_modal.recipe_index = page
+    st.recipe_modal.recipe_count = count.to_u32()
+    st.recipe_modal.inputs.clear()
+    st.recipe_modal.outputs.clear()
+    st.recipe_modal.input_tank = JeiRecipeTank.empty()
+    st.recipe_modal.output_tank = JeiRecipeTank.empty()
+    st.recipe_modal.is_favorite = false
+    st.recipe_modal.energy_cost = 0i64
+    st.recipe_modal.process_ticks = 0u32
+
+    let active_ridx: u64 = ids[page.to_u64()].to_u64()
+    if active_ridx < st.recipes.recipes.len() {
+        let def: craft.RecipeDef = st.recipes.recipes[active_ridx]
+        st.recipe_modal.active_category = jh_recipe_kind_to_gui_cat(def.kind)
+        st.recipe_modal.process_ticks = def.duration_ticks
+        st.recipe_modal.energy_cost = def.energy_cost
+        st.recipe_modal.is_favorite = match FavoriteRecipes.get(st.favorites, target_key) {
+            .Some(fav_id) => fav_id == def.id
+            .None => false
+        }
+
+        let in_lo: u64 = def.in_off.to_u64()
+        let in_len: u64 = def.in_len.to_u64()
+        let ii: u64 = 0u64
+        while ii < in_len && in_lo + ii < st.recipes.ingredients.len() {
+            let ing: craft.Ingredient = st.recipes.ingredients[in_lo + ii]
+            let lbl: str = if ing.is_tag {
+                "#tag"
+            } else {
+                jh_item_label(st.catalog, ing.key_or_tag)
+            }
+            st.recipe_modal.inputs.push(JeiRecipeSlot {
+                key: ing.key_or_tag
+                label: move lbl
+                count: ing.count
+                reusable: ing.reusable
+                chance_bps: craft.CHANCE_FULL_BPS
+            })
+            ii += 1u64
+        }
+
+        let out_lo: u64 = def.out_off.to_u64()
+        let out_len: u64 = def.out_len.to_u64()
+        let oi: u64 = 0u64
+        while oi < out_len && out_lo + oi < st.recipes.outputs.len() {
+            let out_s: craft.Output = st.recipes.outputs[out_lo + oi]
+            let olbl: str = jh_item_label(st.catalog, out_s.key)
+            st.recipe_modal.outputs.push(JeiRecipeSlot {
+                key: out_s.key
+                label: move olbl
+                count: out_s.count
+                reusable: false
+                chance_bps: out_s.chance_bps
+            })
+            oi += 1u64
+        }
+    }
+    st.dag_modal.visible = false
+}
+
+priv fn jh_open_recipes(mut st: JeiRuntimeState, key: u64) -> bool {
+    if key == 0u64 {
+        return false
+    }
+    if open_recipes_for(mut st.state, st.recipes, key) {
+        jh_sync_recipe_modal(mut st)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn jh_open_uses(mut st: JeiRuntimeState, key: u64) -> bool {
+    if key == 0u64 {
+        return false
+    }
+    if open_uses_for(mut st.state, st.recipes, st.tags, key) {
+        jh_sync_recipe_modal(mut st)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn jh_toggle_active_favorite(mut st: JeiRuntimeState) {
+    let target_key: u64 = 0u64
+    let recipe_id_opt: Option<u32> = .None
+    if st.state.active_modal is .Some(v) {
+        target_key = v.target_key
+        let pu: u64 = st.state.recipe_page.to_u64()
+        if pu < v.recipe_ids.len() {
+            let ridx: u64 = v.recipe_ids[pu].to_u64()
+            if ridx < st.recipes.recipes.len() {
+                recipe_id_opt = .Some(st.recipes.recipes[ridx].id)
+            }
+        }
+    }
+    if target_key != 0u64 {
+        if recipe_id_opt is .Some(rid) {
+            let pinned: bool = FavoriteRecipes.toggle(mut st.favorites, target_key, rid)
+            st.recipe_modal.is_favorite = pinned
+        }
+    }
+}
+
+priv fn jh_host_mods() -> u8 needs { marrow.Host } {
+    let m: u8 = marrow.Host.key_mods()
+    if marrow.Host.key(marrow.KEY_LEFT_CONTROL) || marrow.Host.key(marrow.KEY_RIGHT_CONTROL) {
+        m = m | input.MOD_CTRL
+    }
+    if marrow.Host.key(marrow.KEY_LEFT_SHIFT) || marrow.Host.key(marrow.KEY_RIGHT_SHIFT) {
+        m = m | input.MOD_SHIFT
+    }
+    if marrow.Host.key(marrow.KEY_LEFT_ALT) {
+        m = m | input.MOD_ALT
+    }
+    m
+}
+
+priv fn jh_poll_key(
+    mut kb: input.KeybindRegistry,
+    code: u32,
+    bind_idx: u32,
+    mods: u8,
+    text_focused: bool,
+    now_ms: u64,
+) needs { marrow.Host } {
+    // Release any prior latched down state before applying a fresh single-frame tap
+    // so consecutive synthetic `sim_tap_key` frames without `key == true` each fire.
+    if !marrow.Host.key(code) && input.KeybindRegistry.is_down(kb, bind_idx) {
+        input.KeybindRegistry.on_key_event(mut kb, code, mods, false, false, input.KeyContext.Gui, now_ms)
+    }
+    if marrow.Host.tapped(code) {
+        if text_focused {
+            input.KeybindRegistry.on_key_event_text_focused(mut kb, code, mods, false, true, now_ms)
+        } else {
+            input.KeybindRegistry.on_key_event(mut kb, code, mods, false, true, input.KeyContext.Gui, now_ms)
+        }
+    }
+}
+
+/// Closes any open recipe, uses, or DAG modal without clearing recipe navigation history.
+pub fn close_active_modal(mut st: JeiRuntimeState) {
+    st.dag_modal.visible = false
+    st.recipe_modal.visible = false
+    if st.state.active_modal is .Some(_) {
+        close_modal(mut st.state)
+    }
+}
+
+/// Updates the opt-in utility toolbar visibility, keeping `utility.visible` and
+/// `utility_state.visible` synchronized.
+pub fn set_utility_visible(mut st: JeiRuntimeState, visible: bool) {
+    st.utility.visible = visible
+    st.utility_state.visible = visible
+}
+
+/// Toggles double-click inventory search highlight mode, keeping `st.highlight_active`
+/// and `st.highlight.active` synchronized and resetting any pending double-click window.
+pub fn toggle_search_highlight(mut st: JeiRuntimeState) {
+    let next: bool = !st.highlight_active
+    st.highlight_active = next
+    st.highlight.active = next
+    st.highlight.last_click_ms = HIGHLIGHT_NO_CLICK_MS
+}
+
+/// Recomputes `st.state.filtered` and `st.visible_rows` by applying the compiled `st.query`,
+/// filtering out entries hidden by `st.subsets`, and folding variants via `st.collapses`.
+pub fn refresh_visible_rows(mut st: JeiRuntimeState) {
+    if !st.collapses.built && st.collapses.groups.len() > 0u64 {
+        CollapseRegistry.build(mut st.collapses)
+    }
+    let matched: Vec<u32> = Vec.new<u32>()
+    ExtQuery.filter_catalog(st.query, st.catalog, st.catalog_colors.view_of(), mut matched)
+
+    st.state.filtered.clear()
+    let check_tags: bool = st.subsets.hidden_tags.len() > 0u64
+    let tag_buf: Vec<u64> = Vec.new<u64>()
+    let cn: u64 = st.catalog.entries.len()
+    let i: u64 = 0u64
+    let mn: u64 = matched.len()
+    while i < mn {
+        let ci: u32 = matched[i]
+        let cu: u64 = ci.to_u64()
+        if cu < cn {
+            let key: u64 = st.catalog.entries[cu].key
+            let mod_hash: u64 = hash_mod_id(st.catalog.entries[cu].mod_id)
+            tag_buf.clear()
+            if check_tags {
+                let _: u32 = craft.TagStore.tags_of_key(st.tags, key, mut tag_buf)
+            }
+            if SubsetStore.is_visible(st.subsets, key, mod_hash, tag_buf.view_of()) {
+                st.state.filtered.push(ci)
+            }
+        }
+        i += 1u64
+    }
+
+    flatten_visible_indices(st.catalog, st.state.filtered.view_of(), st.collapses, mut st.visible_rows)
+}
+
+/// Compiles `q` into `st.query` via `ExtQuery.parse`, stores it on `st.state.query`,
+/// resets pagination to page `0`, and refreshes filtered and collapsed `st.visible_rows`.
+pub fn set_search_query(mut st: JeiRuntimeState, q: str) {
+    st.state.query = q.clone()
+    st.state.page = 0u32
+    st.state.scroll_y = 0.0f32
+    st.query = ExtQuery.parse(q)
+    refresh_visible_rows(mut st)
+}
+
+/// Canonical `.ClientTick` hook polling `marrow.Host` keybind taps without panicking.
+///
+/// Handles `R` (recipes for hovered item), `U` (uses for hovered item), `A` (toggle bookmark
+/// in both legacy list and active bookmark group), `Ctrl+O` (toggle overlay visibility),
+/// `Backspace` (recipe history back), `Escape` (close active recipe or DAG modal), plus
+/// `F7` (spawn overlay) and `F9` (chunk overlay mode).
+pub fn on_client_tick(mut st: JeiRuntimeState) needs { marrow.Host } {
+    let dt_sec: f32 = marrow.Host.dt()
+    let dt_ms: u32 = if dt_sec > 0.0f32 && std.f32.is_finite(dt_sec) {
+        let clamped: f32 = if dt_sec > JH_MAX_DT_SEC { JH_MAX_DT_SEC } else { dt_sec }
+        (clamped * 1000.0f32 + 0.5f32).to_u32()
+    } else {
+        0u32
+    }
+    let now_ms: u64 = marrow.Host.time_ns() / 1_000_000u64
+    st.last_now_ms = now_ms
+
+    let mods: u8 = jh_host_mods()
+    let text_focused: bool = st.key_focus == KeyFocus.TextInput
+
+    input.KeybindRegistry.begin_frame(mut st.state.keybinds, dt_ms, now_ms)
+    jh_poll_key(mut st.state.keybinds, marrow.KEY_O, st.state.bind_toggle_overlay, mods, text_focused, now_ms)
+    jh_poll_key(mut st.state.keybinds, marrow.KEY_R, st.state.bind_recipes, mods, text_focused, now_ms)
+    jh_poll_key(mut st.state.keybinds, marrow.KEY_U, st.state.bind_uses, mods, text_focused, now_ms)
+    jh_poll_key(mut st.state.keybinds, marrow.KEY_A, st.state.bind_bookmark, mods, text_focused, now_ms)
+    jh_poll_key(mut st.state.keybinds, marrow.KEY_BACKSPACE, st.state.bind_history_back, mods, text_focused, now_ms)
+
+    if input.KeybindRegistry.was_tapped(st.state.keybinds, st.state.bind_toggle_overlay) {
+        let _: bool = toggle_overlay(mut st.state)
+    }
+    if input.KeybindRegistry.was_tapped(st.state.keybinds, st.state.bind_recipes) {
+        if st.state.hovered_key != 0u64 {
+            let _: bool = jh_open_recipes(mut st, st.state.hovered_key)
+        }
+    }
+    if input.KeybindRegistry.was_tapped(st.state.keybinds, st.state.bind_uses) {
+        if st.state.hovered_key != 0u64 {
+            let _: bool = jh_open_uses(mut st, st.state.hovered_key)
+        }
+    }
+    if input.KeybindRegistry.was_tapped(st.state.keybinds, st.state.bind_bookmark) {
+        if st.state.hovered_key != 0u64 {
+            let key: u64 = st.state.hovered_key
+            let added: bool = toggle_bookmark(mut st.state, key)
+            jh_sync_bookmark_group_on_toggle(mut st, key, added)
+        }
+    }
+    if input.KeybindRegistry.was_tapped(st.state.keybinds, st.state.bind_history_back) {
+        if go_back(mut st.state) {
+            jh_sync_recipe_modal(mut st)
+        }
+    }
+    if !text_focused && mods == 0u8 {
+        if marrow.Host.tapped(marrow.KEY_F7) {
+            st.spawn_overlay = !st.spawn_overlay
+        }
+        if marrow.Host.tapped(marrow.KEY_F9) {
+            st.chunk_overlay = next_chunk_overlay_mode(st.chunk_overlay)
+        }
+    }
+    if marrow.Host.tapped(marrow.KEY_ESCAPE) {
+        if jh_any_modal_open(st) {
+            close_active_modal(mut st)
+        }
+        st.key_focus = KeyFocus.Overlay
+    }
+}
+
+priv fn jh_estimate_overlay_window(st: JeiRuntimeState, ctx: ui.UiContext) -> (u64, u64) {
+    let total: u64 = st.visible_rows.len()
+    if total == 0u64 {
+        return (0u64, 0u64)
+    }
+    if total <= JH_FULL_COPY_LIMIT {
+        return (0u64, total)
+    }
+    let sw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { 0.0f32 }
+    let sh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { 0.0f32 }
+    let max_w: f32 = jh_pos_or(st.state.right_max_w, JH_DEFAULT_RIGHT_W)
+    let margin: f32 = jh_nonneg_or(st.state.panel_margin, JH_DEFAULT_MARGIN)
+    let carved: layout.Rect = layout.carve_right_panel(layout.rect(0.0f32, 0.0f32, sw, sh), max_w, margin, ui.exclusions(ctx))
+    if carved.w < JH_MIN_PANEL_W || carved.h < JH_MIN_PANEL_H {
+        return (0u64, 0u64)
+    }
+    let inner_w: f32 = jh_max_f32(carved.w - JH_PANEL_INSET * 2.0f32, 0.0f32)
+    let inner_h: f32 = jh_max_f32(carved.h - JH_PANEL_INSET * 2.0f32, 0.0f32)
+    let grid_h: f32 = jh_max_f32(inner_h - (JH_BAR_H + JH_GAP) * 2.0f32, 0.0f32)
+    let cols: u32 = jh_fit_count(jh_max_f32(inner_w - 2.0f32, 0.0f32), kit_vanilla.SLOT_SIZE)
+    let rows: u32 = jh_fit_count(jh_max_f32(grid_h - 2.0f32, 0.0f32), kit_vanilla.SLOT_SIZE)
+    let ps: u32 = cols * rows
+    if ps == 0u32 {
+        return (0u64, 0u64)
+    }
+    let pages: u32 = storage.page_count(total, ps)
+    let cur: u32 = if pages == 0u32 {
+        0u32
+    } else if st.state.page >= pages {
+        pages - 1u32
+    } else {
+        st.state.page
+    }
+    storage.paginate_range(total, cur, ps)
+}
+
+priv fn jh_build_overlay_view(st: JeiRuntimeState, ctx: ui.UiContext) -> JeiOverlayView {
+    let view: JeiOverlayView = JeiOverlayView.new()
+    view.visible = st.state.visible
+    view.max_width = jh_pos_or(st.state.right_max_w, JH_DEFAULT_RIGHT_W)
+    view.margin = jh_nonneg_or(st.state.panel_margin, JH_DEFAULT_MARGIN)
+    view.page = st.state.page
+    view.search_query = st.state.query.clone()
+    view.highlight_active = st.highlight_active
+    if !st.state.visible {
+        return view
+    }
+    let total: u64 = st.visible_rows.len()
+    view.total_items = total
+    let (lo, hi): (u64, u64) = jh_estimate_overlay_window(st, ctx)
+    view.items_offset = lo
+    if hi <= lo {
+        return view
+    }
+    let cn: u64 = st.catalog.entries.len()
+    let gn: u64 = st.collapses.groups.len()
+    let items: Vec<JeiCatalogItem> = Vec.with_capacity<JeiCatalogItem>(hi - lo)
+    let i: u64 = lo
+    while i < hi {
+        let row: VisibleCatalogRow = st.visible_rows[i]
+        let eu: u64 = row.entry_index.to_u64()
+        let label: str = ""
+        let mod_name: str = ""
+        let detail: str = ""
+        if eu < cn {
+            label = st.catalog.entries[eu].name.clone()
+            mod_name = st.catalog.entries[eu].mod_id.clone()
+            detail = st.catalog.entries[eu].tooltip.clone()
+        }
+        let gcount: u32 = 1u32
+        let gopen: bool = false
+        if row.is_collapsed_group {
+            gcount = if row.badge_count > 1u32 { row.badge_count } else { 1u32 }
+            gopen = false
+            if label.len() == 0u64 && row.group_index != NO_COLLAPSE_GROUP {
+                let gu: u64 = row.group_index.to_u64()
+                if gu < gn {
+                    label = st.collapses.groups[gu].label.clone()
+                }
+            }
+        } else if row.group_index != NO_COLLAPSE_GROUP {
+            gopen = true
+        }
+        items.push(JeiCatalogItem {
+            key: row.key
+            label: move label
+            mod_name: move mod_name
+            tooltip_detail: move detail
+            group_count: gcount
+            group_expanded: gopen
+        })
+        i += 1u64
+    }
+    view.items = move items
+    view
+}
+
+priv fn jh_mult_from_count(count: i64) -> u32 {
+    if count >= 64i64 {
+        64u32
+    } else if count >= 16i64 {
+        16u32
+    } else {
+        1u32
+    }
+}
+
+priv fn jh_build_bookmark_view(st: JeiRuntimeState) -> JeiBookmarkView {
+    let view: JeiBookmarkView = JeiBookmarkView.new()
+    let show: bool = st.state.visible && st.bookmarks_visible && jh_has_any_bookmark(st)
+    view.visible = show
+    view.max_width = jh_pos_or(st.state.left_max_w, JH_DEFAULT_LEFT_W)
+    view.margin = jh_nonneg_or(st.state.panel_margin, JH_DEFAULT_MARGIN)
+    view.active_group = st.bookmark_groups.active_group
+    view.total_energy_fe = st.bookmark_energy_fe
+    if !show {
+        return view
+    }
+
+    let groups_have_data: bool = st.bookmark_groups.groups.len() > 1u64
+    let gi: u64 = 0u64
+    while gi < st.bookmark_groups.groups.len() {
+        if st.bookmark_groups.groups[gi].entries.len() > 0u64 {
+            groups_have_data = true
+            break
+        }
+        gi += 1u64
+    }
+
+    if groups_have_data {
+        let g: u64 = 0u64
+        while g < st.bookmark_groups.groups.len() {
+            let en: u64 = st.bookmark_groups.groups[g].entries.len()
+            let items: Vec<JeiBookmarkItem> = Vec.with_capacity<JeiBookmarkItem>(en)
+            let ei: u64 = 0u64
+            while ei < en {
+                let e: BookmarkEntry = st.bookmark_groups.groups[g].entries[ei]
+                items.push(JeiBookmarkItem {
+                    key: e.key
+                    label: jh_item_label(st.catalog, e.key)
+                    count: e.count
+                    multiplier: jh_mult_from_count(e.count)
+                    has_recipe: e.kind == BookmarkEntryKind.Recipe
+                    missing_count: 0i64
+                })
+                ei += 1u64
+            }
+            view.groups.push(JeiBookmarkGroup {
+                name: st.bookmark_groups.groups[g].name.clone()
+                collapsed: st.bookmark_groups.groups[g].collapsed
+                items: move items
+            })
+            g += 1u64
+        }
+    } else if !BookmarkList.is_empty(st.state.bookmarks) {
+        let kn: u64 = st.state.bookmarks.keys.len()
+        let items: Vec<JeiBookmarkItem> = Vec.with_capacity<JeiBookmarkItem>(kn)
+        let ki: u64 = 0u64
+        while ki < kn {
+            let k: u64 = st.state.bookmarks.keys[ki]
+            items.push(JeiBookmarkItem {
+                key: k
+                label: jh_item_label(st.catalog, k)
+                count: 1i64
+                multiplier: 1u32
+                has_recipe: false
+                missing_count: 0i64
+            })
+            ki += 1u64
+        }
+        view.groups.push(JeiBookmarkGroup {
+            name: "default"
+            collapsed: false
+            items: move items
+        })
+    }
+
+    let si: u64 = 0u64
+    while si < st.bookmark_subtotals.len() {
+        view.subtotals.push(JeiBaseSubtotal {
+            key: st.bookmark_subtotals[si].key
+            label: st.bookmark_subtotals[si].label.clone()
+            needed: st.bookmark_subtotals[si].needed
+            have: st.bookmark_subtotals[si].have
+        })
+        si += 1u64
+    }
+    view
+}
+
+priv fn jh_is_search_focused(focused_id: str) -> bool {
+    focused_id == JH_SEARCH_NODE_ID || focused_id == JH_SEARCH_NODE_QUALIFIED
+}
+
+priv fn jh_strip_owner_prefix(id: str) -> str {
+    if !id.starts_with(JH_OWNER_PREFIX) {
+        return id.clone()
+    }
+    let raw: [u8] = id
+    let n: u64 = raw.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - JH_OWNER_PREFIX_LEN)
+    let i: u64 = JH_OWNER_PREFIX_LEN
+    while i < n {
+        b.push_byte(raw[i])
+        i += 1u64
+    }
+    jh_utf8(b)
+}
+
+/// Canonical `.Hud2d` hook rendering all five `gui.blood` screens directly onto `ctx`
+/// (`render_ingredient_overlay`, `render_bookmark_overlay`, `render_recipe_modal`,
+/// `render_dag_modal`, and `render_utility_bar`) using `st.dark` theme polarity.
+///
+/// The opt-in utility toolbar emits strictly zero GPU instances and zero semantic `UiNode`s
+/// while `st.utility.visible` is `false`.
+pub fn on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
+    if ctx.owner_mod.len() == 0u64 {
+        ui.set_owner_mod(mut ctx, JH_OWNER_MOD)
+    }
+    if ctx.width > 0i32 {
+        st.state.screen_w = ctx.width.to_f32()
+    }
+    if ctx.height > 0i32 {
+        st.state.screen_h = ctx.height.to_f32()
+    }
+    st.highlight.active = st.highlight_active
+
+    let th: kit_vanilla.VanillaTheme = if st.dark {
+        kit_vanilla.VanillaTheme.dark()
+    } else {
+        kit_vanilla.VanillaTheme.light()
+    }
+
+    // 1. Right-hand ingredient overlay
+    let ov_view: JeiOverlayView = jh_build_overlay_view(st, ctx)
+    let ov_act: JeiOverlayAction = render_ingredient_overlay(mut ctx, th, ov_view)
+    if st.state.visible {
+        if ov_act.total_pages == 0u32 {
+            st.state.page = 0u32
+        } else {
+            if st.state.page >= ov_act.total_pages {
+                st.state.page = ov_act.total_pages - 1u32
+            }
+            if ov_act.prev_clicked && st.state.page > 0u32 {
+                st.state.page -= 1u32
+            } else if ov_act.next_clicked && st.state.page + 1u32 < ov_act.total_pages {
+                st.state.page += 1u32
+            }
+        }
+        if ov_act.search_changed || ov_act.search_right_clicked {
+            set_search_query(mut st, ov_act.search_query)
+        }
+        if ov_act.search_clicked {
+            if on_search_bar_click(mut st.highlight, st.last_now_ms) {
+                st.highlight_active = st.highlight.active
+            } else if ctx.mouse_double_clicked {
+                toggle_search_highlight(mut st)
+            }
+        }
+        st.key_focus = if jh_is_search_focused(ctx.focused_id) {
+            KeyFocus.TextInput
+        } else {
+            KeyFocus.Overlay
+        }
+        if ov_act.hovered_key != 0u64 {
+            st.state.hovered_key = ov_act.hovered_key
+        }
+        if ov_act.toggled_group_index is .Some(idx) {
+            if idx < st.visible_rows.len() {
+                let gi: u32 = st.visible_rows[idx].group_index
+                if gi != NO_COLLAPSE_GROUP && gi.to_u64() < st.collapses.groups.len() {
+                    let gid: u64 = st.collapses.groups[gi.to_u64()].group_id
+                    if CollapseRegistry.toggle(mut st.collapses, gid) is .Some(_) {
+                        refresh_visible_rows(mut st)
+                    }
+                }
+            }
+        } else if ov_act.clicked_index is .Some(idx) {
+            if idx < st.visible_rows.len() {
+                let _: bool = jh_open_recipes(mut st, st.visible_rows[idx].key)
+            }
+        } else if ov_act.right_clicked_index is .Some(idx) {
+            if idx < st.visible_rows.len() {
+                let _: bool = jh_open_uses(mut st, st.visible_rows[idx].key)
+            }
+        }
+    }
+
+    // 2. Left-hand bookmark overlay
+    let bm_view: JeiBookmarkView = jh_build_bookmark_view(st)
+    let bm_act: JeiBookmarkAction = render_bookmark_overlay(mut ctx, th, bm_view)
+    if bm_act.selected_group is .Some(gi) {
+        let _: bool = BookmarkGroupBook.set_active(mut st.bookmark_groups, gi)
+    }
+    if bm_act.toggled_folder is .Some(gi) {
+        let _: Option<bool> = BookmarkGroupBook.toggle_collapsed(mut st.bookmark_groups, gi)
+    }
+    if bm_act.cycled_mult_group is .Some(gi) {
+        if bm_act.cycled_mult_item is .Some(ii) {
+            let gu: u64 = gi.to_u64()
+            let iu: u64 = ii.to_u64()
+            if gu < st.bookmark_groups.groups.len() && iu < st.bookmark_groups.groups[gu].entries.len() {
+                let cur: i64 = st.bookmark_groups.groups[gu].entries[iu].count
+                let next_m: u32 = next_bookmark_multiplier(jh_mult_from_count(cur))
+                let _: bool = BookmarkGroupBook.set_entry_count(mut st.bookmark_groups, gi, ii, next_m.to_i64())
+            }
+        }
+    }
+    if bm_act.clicked_group is .Some(gi) {
+        if bm_act.clicked_item is .Some(ii) {
+            let gu: u64 = gi.to_u64()
+            let iu: u64 = ii.to_u64()
+            if gu < st.bookmark_groups.groups.len() && iu < st.bookmark_groups.groups[gu].entries.len() {
+                let key: u64 = st.bookmark_groups.groups[gu].entries[iu].key
+                let _: bool = jh_open_recipes(mut st, key)
+            }
+        }
+    }
+    if bm_act.hovered_key != 0u64 {
+        st.state.hovered_key = bm_act.hovered_key
+    }
+
+    // 3. Centered recipe / uses modal
+    let rec_act: JeiRecipeModalAction = render_recipe_modal(mut ctx, th, st.recipe_modal)
+    if rec_act.close_clicked {
+        close_active_modal(mut st)
+    } else if st.recipe_modal.visible {
+        if rec_act.selected_category is .Some(cat) {
+            st.recipe_modal.active_category = cat
+        }
+        if rec_act.prev_clicked && st.state.recipe_page > 0u32 {
+            set_recipe_page(mut st.state, st.state.recipe_page - 1u32)
+            jh_sync_recipe_modal(mut st)
+        } else if rec_act.next_clicked && st.state.recipe_page + 1u32 < st.recipe_modal.recipe_count {
+            set_recipe_page(mut st.state, st.state.recipe_page + 1u32)
+            jh_sync_recipe_modal(mut st)
+        }
+        if rec_act.favorite_toggled {
+            jh_toggle_active_favorite(mut st)
+        }
+        if rec_act.hovered_key != 0u64 {
+            st.state.hovered_key = rec_act.hovered_key
+        }
+    }
+
+    // 4. Centered layered-DAG recipe tree modal
+    let dag_act: JeiDagAction = render_dag_modal(
+        mut ctx,
+        th,
+        st.dag_modal,
+        st.dag_nodes.view_of(),
+        st.dag_edges.view_of(),
+    )
+    if dag_act.close_clicked {
+        st.dag_modal.visible = false
+    } else if dag_act.clicked_node_id is .Some(nid) {
+        st.dag_modal.selected_node_id = .Some(nid)
+    }
+
+    // 5. Opt-in top-left utility toolbar (0 instances when `!st.utility.visible`)
+    let util_act: JeiUtilityAction = render_utility_bar(mut ctx, th, st.utility)
+    st.last_utility_action = util_act.triggered
+}
+
+priv fn jh_read_u16_le(raw: [u8], off: u64) -> u16 {
+    raw[off].to_u16() | (raw[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn jh_read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn jh_read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(jh_read_u32_le(raw, off))
+}
+
+priv fn jh_emit_instance_to_sdk(raw: [u8], idx: u64) needs { marrow.Ui } {
+    let base: u64 = idx * ui.UI_INSTANCE_BYTES
+    let r: marrow.Rect = marrow.rect(
+        jh_read_f32_le(raw, base),
+        jh_read_f32_le(raw, base + 4u64),
+        jh_read_f32_le(raw, base + 8u64),
+        jh_read_f32_le(raw, base + 12u64),
+    )
+    let u0: u16 = jh_read_u16_le(raw, base + 16u64)
+    let v0: u16 = jh_read_u16_le(raw, base + 18u64)
+    let u1: u16 = jh_read_u16_le(raw, base + 20u64)
+    let v1: u16 = jh_read_u16_le(raw, base + 22u64)
+    let col0: u32 = ui.unpack_rgba_le(jh_read_u32_le(raw, base + 24u64))
+    let radius_px: u8 = raw[base + 28u64]
+    let border_px: u8 = raw[base + 29u64]
+    let flags: u8 = raw[base + 31u64]
+    let col1: u32 = ui.unpack_rgba_le(jh_read_u32_le(raw, base + 32u64))
+    let aux: (u8, u8, u8, u8) = (raw[base + 36u64], raw[base + 37u64], raw[base + 38u64], raw[base + 39u64])
+
+    let border_half: u8 = if border_px > 127u8 { 255u8 } else { border_px * 2u8 }
+    let sflags: u8 = if (flags & ui.FLAG_BORDER) != 0u8 { marrow.SURF_FLAG_BORDER } else { 0u8 }
+
+    let mode: u8 = if (flags & ui.FLAG_GLYPH) != 0u8 {
+        marrow.SURF_GLYPH
+    } else if (flags & ui.FLAG_KIT_TEX) != 0u8 {
+        if (flags & ui.FLAG_TILED) != 0u8 {
+            sflags = sflags | marrow.SURF_FLAG_TILE_CENTER
+        }
+        marrow.SURF_NINE_SLICE
+    } else if (flags & ui.FLAG_ITEM_TEX) != 0u8 {
+        marrow.SURF_ITEM_ICON
+    } else if (flags & ui.FLAG_COOLDOWN) != 0u8 {
+        marrow.SURF_COOLDOWN_SWEEP
+    } else if (flags & ui.FLAG_SHADOW) != 0u8 {
+        marrow.SURF_SHADOW
+    } else {
+        marrow.SURF_SOLID_RECT
+    }
+
+    let out_c0: u32 = col0
+    let out_c1: u32 = col1
+    if mode == marrow.SURF_SOLID_RECT && (flags & ui.FLAG_BORDER) != 0u8 {
+        out_c0 = 0u32
+        out_c1 = col0
+    }
+
+    marrow.Ui.surface(
+        r,
+        marrow.SurfaceStyle {
+            mode
+            rgba0: out_c0
+            rgba1: out_c1
+            radius_px
+            border_half_px: border_half
+            uv: (u0, v0, u1, v1)
+            aux
+            flags: sflags
+        },
+    )
+}
+
+/// SDK-only `.Hud2d` hook bridging `marrow.Host` and `marrow.Ui` directly through `on_hud_2d`
+/// and all five `gui.blood` renderers.
+///
+/// Renders into a scratch `ui.UiContext`, then forwards every assembled 40-byte instance via
+/// `marrow.Ui.surface` and every semantic `UiNode` via `marrow.Ui.sense`.
+pub fn on_hud_2d_sdk(mut st: JeiRuntimeState) needs { marrow.Host, marrow.Ui } {
+    st.last_now_ms = marrow.Host.time_ns() / 1_000_000u64
+    let vw: f32 = marrow.cfg_f32("ui.viewport_w", st.state.screen_w)
+    let vh: f32 = marrow.cfg_f32("ui.viewport_h", st.state.screen_h)
+    let iw: i32 = jh_clamp_vp_dim(vw, st.state.screen_w)
+    let ih: i32 = jh_clamp_vp_dim(vh, st.state.screen_h)
+    let (mx, my): (f32, f32) = marrow.Host.pointer()
+    let left_down: bool = marrow.Host.mouse_down(0u32)
+    let right_down: bool = marrow.Host.mouse_down(1u32)
+    let left_clicked: bool = left_down && !st.prev_mouse_left
+    let right_clicked: bool = right_down && !st.prev_mouse_right
+    st.prev_mouse_left = left_down
+    st.prev_mouse_right = right_down
+    let scroll_y: f32 = marrow.Host.scroll()
+    let shift_down: bool = (marrow.Host.key_mods() & marrow.MOD_SHIFT) != 0u8
+        || marrow.Host.key(marrow.KEY_LEFT_SHIFT)
+        || marrow.Host.key(marrow.KEY_RIGHT_SHIFT)
+
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, iw, ih, 1.0f32, mx, my, left_down, left_clicked, scroll_y)
+    ui.set_right_click(mut ctx, right_clicked)
+    ui.set_shift_down(mut ctx, shift_down)
+    ui.set_owner_mod(mut ctx, JH_OWNER_MOD)
+
+    on_hud_2d(mut st, mut ctx)
+
+    ui.assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    if raw.len() >= n * ui.UI_INSTANCE_BYTES {
+        let i: u64 = 0u64
+        while i < n {
+            jh_emit_instance_to_sdk(raw, i)
+            i += 1u64
+        }
+    }
+
+    let ni: u64 = 0u64
+    let nn: u64 = ctx.nodes.len()
+    while ni < nn {
+        let local_id: str = jh_strip_owner_prefix(ctx.nodes[ni].id)
+        let _: marrow.Interaction = marrow.Ui.sense(
+            local_id,
+            ctx.nodes[ni].role,
+            ctx.nodes[ni].label,
+            ctx.nodes[ni].bounds,
+        )
+        ni += 1u64
+    }
+}

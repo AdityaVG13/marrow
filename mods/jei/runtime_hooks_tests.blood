@@ -1,0 +1,465 @@
+namespace jei
+
+// Tests for `mods/jei/runtime_hooks.blood` covering `JeiRuntimeState.new()`,
+// `on_client_tick` under `marrow.SimHost` (`R`, `U`, `A`, `Ctrl+O`, `Escape`),
+// `on_hud_2d` in light and dark modes (`radius_px == 0`, utility bar hidden by
+// default emitting 0 instances), `on_hud_2d_sdk` via `SimHost`, search highlight
+// toggle, and `set_search_query` with `CollapseRegistry` + `SubsetStore`.
+//
+// All private helpers use the `jh_` prefix (`JH_` for constants).
+
+priv const JH_TEST_TAG_PLANKS: u64 = 9001u64
+priv const JH_TEST_TAG_INGOTS: u64 = 9002u64
+priv const JH_TEST_GROUP_WOOL: u64 = 777u64
+
+priv fn jh_test_key(id: u32) -> u64 {
+    resource.key_new(resource.ResourceKind.Item, id, 0u32).bits
+}
+
+priv fn jh_test_read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn jh_test_inst_rgba(raw: [u8], idx: u64) -> u32 {
+    ui.unpack_rgba_le(jh_test_read_u32_le(raw, idx * ui.UI_INSTANCE_BYTES + 24u64))
+}
+
+priv fn jh_test_inst_radius(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 28u64]
+}
+
+priv fn jh_test_inst_flags(raw: [u8], idx: u64) -> u8 {
+    raw[idx * ui.UI_INSTANCE_BYTES + 31u64]
+}
+
+priv fn jh_test_begin_ctx(w: i32, h: i32) -> ui.UiContext {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, w, h, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "jei")
+    ctx
+}
+
+priv fn jh_test_assert_all_sharp(mut ctx: ui.UiContext) -> u32 {
+    ui.assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    assert raw.len() == n * ui.UI_INSTANCE_BYTES
+    let i: u64 = 0u64
+    while i < n {
+        assert jh_test_inst_radius(raw, i) == 0u8
+        i += 1u64
+    }
+    ctx.inst_count
+}
+
+priv fn jh_test_has_node_prefix(ctx: ui.UiContext, prefix: str) -> bool {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id.starts_with(prefix) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jh_test_has_node_substr(ctx: ui.UiContext, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id.contains(needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jh_test_has_border_rgba(ctx: ui.UiContext, rgba: u32) -> bool {
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if jh_test_inst_rgba(raw, i) == rgba && (jh_test_inst_flags(raw, i) & ui.FLAG_BORDER) != 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jh_test_populate_state(mut st: JeiRuntimeState) {
+    let oak_log: u64 = jh_test_key(1u32)
+    let oak_plank: u64 = jh_test_key(2u32)
+    let stick: u64 = jh_test_key(3u32)
+    let iron_ingot: u64 = jh_test_key(4u32)
+    let white_wool: u64 = jh_test_key(10u32)
+    let red_wool: u64 = jh_test_key(11u32)
+    let blue_wool: u64 = jh_test_key(12u32)
+    let secret_item: u64 = jh_test_key(20u32)
+    let mek_ingot: u64 = jh_test_key(21u32)
+
+    let empty_tags: [str; 0] = []
+    let t_plank: [str; 1] = ["planks"]
+    let t_wool: [str; 1] = ["wool"]
+    let t_ingot: [str; 1] = ["ingots"]
+
+    let _: u32 = JeiCatalog.add(mut st.catalog, oak_log, "Oak Log", "minecraft", "wood", empty_tags)
+    let _: u32 = JeiCatalog.add(mut st.catalog, oak_plank, "Oak Planks", "minecraft", "wood", t_plank)
+    let _: u32 = JeiCatalog.add(mut st.catalog, stick, "Stick", "minecraft", "handle", empty_tags)
+    let _: u32 = JeiCatalog.add(mut st.catalog, iron_ingot, "Iron Ingot", "minecraft", "metal", t_ingot)
+    let _: u32 = JeiCatalog.add(mut st.catalog, white_wool, "White Wool", "minecraft", "cloth", t_wool)
+    let _: u32 = JeiCatalog.add(mut st.catalog, red_wool, "Red Wool", "minecraft", "cloth", t_wool)
+    let _: u32 = JeiCatalog.add(mut st.catalog, blue_wool, "Blue Wool", "minecraft", "cloth", t_wool)
+    let _: u32 = JeiCatalog.add(mut st.catalog, secret_item, "Hidden Relic", "secretmod", "debug", empty_tags)
+    let _: u32 = JeiCatalog.add(mut st.catalog, mek_ingot, "Osmium Ingot", "mekanism", "metal", t_ingot)
+    JeiCatalog.build(mut st.catalog)
+
+    craft.TagStore.add_member(mut st.tags, JH_TEST_TAG_PLANKS, oak_plank)
+    craft.TagStore.add_member(mut st.tags, JH_TEST_TAG_INGOTS, iron_ingot)
+    craft.TagStore.add_member(mut st.tags, JH_TEST_TAG_INGOTS, mek_ingot)
+    craft.TagStore.build(mut st.tags)
+
+    let r1_in: [craft.Ingredient; 1] = [craft.Ingredient.item(oak_log, 1i64)]
+    let r1_out: [craft.Output; 1] = [craft.Output.guaranteed(oak_plank, 4i64)]
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.recipes, 101u32, .Shapeless, r1_in, r1_out, "oak planks")
+
+    let r2_in: [craft.Ingredient; 2] = [
+        craft.Ingredient.tag(JH_TEST_TAG_PLANKS, 1i64),
+        craft.Ingredient.tag(JH_TEST_TAG_PLANKS, 1i64),
+    ]
+    let r2_out: [craft.Output; 1] = [craft.Output.guaranteed(stick, 4i64)]
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.recipes, 102u32, .Shaped, r2_in, r2_out, "stick")
+
+    craft.RecipeIndex.build(mut st.recipes)
+
+    let wool_members: [u64; 3] = [white_wool, red_wool, blue_wool]
+    let _: Option<u32> = CollapseRegistry.add_group(
+        mut st.collapses,
+        JH_TEST_GROUP_WOOL,
+        "Wool",
+        white_wool,
+        wool_members,
+    )
+    CollapseRegistry.build(mut st.collapses)
+}
+
+test "jei_runtime_state_defaults" {
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    assert st.state.visible
+    assert !st.utility.visible
+    assert !st.utility_state.visible
+    assert !st.recipe_modal.visible
+    assert !st.dag_modal.visible
+    assert st.state.active_modal is .None
+    assert !st.dark
+    assert !st.highlight_active
+    assert !st.highlight.active
+    assert !st.spawn_overlay
+    assert st.chunk_overlay == ChunkOverlayMode.Off
+    assert ExtQuery.is_empty(st.query)
+    assert st.visible_rows.len() == 0u64
+    assert st.bookmark_groups.groups.len() == 1u64
+    assert st.last_utility_action == JeiUtilityKind.None
+}
+
+test "jei_runtime_on_client_tick_keybinds_simhost" {
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    jh_test_populate_state(mut st)
+    let oak_plank: u64 = jh_test_key(2u32)
+    let stick: u64 = jh_test_key(3u32)
+    st.state.hovered_key = oak_plank
+
+    let sim_h = marrow.sim_new()
+
+    // Tap R: opens recipes producing Oak Planks
+    marrow.sim_tap_key(sim_h, marrow.KEY_R)
+    provide { marrow.SimHost(sim_h) } {
+        on_client_tick(mut st)
+    }
+    assert st.recipe_modal.visible
+    assert !st.dag_modal.visible
+    assert st.recipe_modal.recipe_count == 1u32
+    assert st.recipe_modal.title == "Recipes: Oak Planks"
+    assert match st.state.active_modal {
+        .Some(v) => v.kind == RecipeViewKind.Recipes && v.target_key == oak_plank
+        .None => false
+    }
+
+    // Tap U: opens uses consuming Oak Planks (via planks tag)
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_tap_key(sim_h, marrow.KEY_U)
+    provide { marrow.SimHost(sim_h) } {
+        on_client_tick(mut st)
+    }
+    assert st.recipe_modal.visible
+    assert st.recipe_modal.title == "Uses: Oak Planks"
+    assert match st.state.active_modal {
+        .Some(v) => v.kind == RecipeViewKind.Uses && v.target_key == oak_plank
+        .None => false
+    }
+
+    // Tap Escape: closes recipe modal cleanly
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_tap_key(sim_h, marrow.KEY_ESCAPE)
+    provide { marrow.SimHost(sim_h) } {
+        on_client_tick(mut st)
+    }
+    assert !st.recipe_modal.visible
+    assert st.state.active_modal is .None
+
+    // Tap A: adds hovered item to both BookmarkList and active BookmarkGroupBook group
+    st.state.hovered_key = stick
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_tap_key(sim_h, marrow.KEY_A)
+    provide { marrow.SimHost(sim_h) } {
+        on_client_tick(mut st)
+    }
+    assert BookmarkList.contains(st.state.bookmarks, stick)
+    assert st.bookmark_groups.groups[0u64].entries.len() == 1u64
+    assert st.bookmark_groups.groups[0u64].entries[0u64].key == stick
+
+    // Tap A again on next frame: removes bookmark cleanly
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_tap_key(sim_h, marrow.KEY_A)
+    provide { marrow.SimHost(sim_h) } {
+        on_client_tick(mut st)
+    }
+    assert !BookmarkList.contains(st.state.bookmarks, stick)
+    assert st.bookmark_groups.groups[0u64].entries.len() == 0u64
+
+    // Tap O without Ctrl: must NOT toggle overlay visibility
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_tap_key(sim_h, marrow.KEY_O)
+    provide { marrow.SimHost(sim_h) } {
+        on_client_tick(mut st)
+    }
+    assert st.state.visible
+
+    // Tap Ctrl+O (Left Ctrl): hides overlay, then second Ctrl+O restores it
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_set_key(sim_h, marrow.KEY_LEFT_CONTROL, true)
+    marrow.sim_tap_key(sim_h, marrow.KEY_O)
+    provide { marrow.SimHost(sim_h) } {
+        on_client_tick(mut st)
+    }
+    assert !st.state.visible
+
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_tap_key(sim_h, marrow.KEY_O)
+    provide { marrow.SimHost(sim_h) } {
+        on_client_tick(mut st)
+    }
+    assert st.state.visible
+    marrow.sim_set_key(sim_h, marrow.KEY_LEFT_CONTROL, false)
+
+    // Escape closes DAG modal too and is safe with no modal open and hovered_key == 0
+    st.dag_modal.visible = true
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_tap_key(sim_h, marrow.KEY_ESCAPE)
+    provide { marrow.SimHost(sim_h) } {
+        on_client_tick(mut st)
+    }
+    assert !st.dag_modal.visible
+
+    st.state.hovered_key = 0u64
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_tap_key(sim_h, marrow.KEY_R)
+    marrow.sim_tap_key(sim_h, marrow.KEY_U)
+    marrow.sim_tap_key(sim_h, marrow.KEY_A)
+    marrow.sim_tap_key(sim_h, marrow.KEY_ESCAPE)
+    provide { marrow.SimHost(sim_h) } {
+        on_client_tick(mut st)
+    }
+    assert !st.recipe_modal.visible
+    assert !st.dag_modal.visible
+
+    marrow.sim_close(move sim_h)
+}
+
+test "jei_runtime_on_hud_2d_light_dark_and_utility_hidden" {
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    jh_test_populate_state(mut st)
+    set_search_query(mut st, "")
+
+    // Hidden overlay + default hidden utility + hidden modals -> strictly 0 instances
+    st.state.visible = false
+    let ctx_zero: ui.UiContext = jh_test_begin_ctx(640i32, 360i32)
+    on_hud_2d(mut st, mut ctx_zero)
+    assert jh_test_assert_all_sharp(mut ctx_zero) == 0u32
+    assert ctx_zero.nodes.len() == 0u64
+    assert !jh_test_has_node_substr(ctx_zero, "jei.util")
+
+    // Visible overlay + hidden utility (light and dark): all sharp (`radius_px == 0`), 0 utility nodes
+    st.state.visible = true
+    let modes: [bool; 2] = [false, true]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        st.dark = modes[mi]
+        let ctx_off: ui.UiContext = jh_test_begin_ctx(640i32, 360i32)
+        on_hud_2d(mut st, mut ctx_off)
+        let n_off: u32 = jh_test_assert_all_sharp(mut ctx_off)
+        assert n_off > 0u32
+        assert jh_test_has_node_prefix(ctx_off, "mod:jei/jei.overlay")
+        assert jh_test_has_node_prefix(ctx_off, "mod:jei/jei.search")
+        assert !jh_test_has_node_substr(ctx_off, "jei.util")
+        assert !jh_test_has_node_substr(ctx_off, "jei.recipe")
+        assert !jh_test_has_node_substr(ctx_off, "jei.dag")
+
+        // Enabling utility bar adds instances and semantic nodes; disabling returns to exact count
+        set_utility_visible(mut st, true)
+        let ctx_on: ui.UiContext = jh_test_begin_ctx(640i32, 360i32)
+        on_hud_2d(mut st, mut ctx_on)
+        let n_on: u32 = jh_test_assert_all_sharp(mut ctx_on)
+        assert n_on > n_off
+        assert jh_test_has_node_prefix(ctx_on, "mod:jei/jei.util")
+
+        set_utility_visible(mut st, false)
+        let ctx_again: ui.UiContext = jh_test_begin_ctx(640i32, 360i32)
+        on_hud_2d(mut st, mut ctx_again)
+        let n_again: u32 = jh_test_assert_all_sharp(mut ctx_again)
+        assert n_again == n_off
+        assert !jh_test_has_node_substr(ctx_again, "jei.util")
+        mi += 1u64
+    }
+
+    // Opt-in bookmark panel + recipe modal + DAG modal all remain strictly sharp (`radius_px == 0`)
+    let _: bool = toggle_bookmark(mut st.state, jh_test_key(3u32))
+    let _: bool = open_recipes_for(mut st.state, st.recipes, jh_test_key(2u32))
+    st.recipe_modal.visible = true
+    st.dag_modal.visible = true
+    st.dag_nodes.push(DagPos {
+        id: 0u32
+        layer: 0u32
+        order: 0u32
+        x: 8.0f32
+        y: 8.0f32
+        w: 80.0f32
+        h: 24.0f32
+        item_key: jh_test_key(2u32)
+        label: "Oak Planks"
+        runs: 1i64
+        missing: 0i64
+        has_cycle: false
+    })
+    let ctx_all: ui.UiContext = jh_test_begin_ctx(800i32, 480i32)
+    on_hud_2d(mut st, mut ctx_all)
+    assert jh_test_assert_all_sharp(mut ctx_all) > 0u32
+    assert jh_test_has_node_prefix(ctx_all, "mod:jei/jei.bm") || jh_test_has_node_prefix(ctx_all, "mod:jei/jei.bookmarks")
+    assert jh_test_has_node_prefix(ctx_all, "mod:jei/jei.recipe")
+    assert jh_test_has_node_prefix(ctx_all, "mod:jei/jei.dag")
+}
+
+test "jei_runtime_highlight_toggle_and_gold_border" {
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    jh_test_populate_state(mut st)
+    set_search_query(mut st, "")
+
+    assert !st.highlight_active
+    assert !st.highlight.active
+    let ctx_off: ui.UiContext = jh_test_begin_ctx(640i32, 360i32)
+    on_hud_2d(mut st, mut ctx_off)
+    let _: u32 = jh_test_assert_all_sharp(mut ctx_off)
+    assert !jh_test_has_border_rgba(ctx_off, JEI_GUI_HIGHLIGHT_GOLD)
+
+    toggle_search_highlight(mut st)
+    assert st.highlight_active
+    assert st.highlight.active
+    let ctx_on: ui.UiContext = jh_test_begin_ctx(640i32, 360i32)
+    on_hud_2d(mut st, mut ctx_on)
+    let _: u32 = jh_test_assert_all_sharp(mut ctx_on)
+    assert jh_test_has_border_rgba(ctx_on, JEI_GUI_HIGHLIGHT_GOLD)
+
+    toggle_search_highlight(mut st)
+    assert !st.highlight_active
+    assert !st.highlight.active
+}
+
+test "jei_runtime_search_query_collapse_and_subsets" {
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    jh_test_populate_state(mut st)
+
+    // 9 catalog entries; 3 wool collapse into 1 row -> 7 visible rows
+    set_search_query(mut st, "")
+    assert st.state.filtered.len() == 9u64
+    assert st.visible_rows.len() == 7u64
+
+    // Hide secretmod via SubsetStore -> 8 filtered, 6 visible rows
+    let _: bool = SubsetStore.hide_mod_id(mut st.subsets, "secretmod")
+    refresh_visible_rows(mut st)
+    assert st.state.filtered.len() == 8u64
+    assert st.visible_rows.len() == 6u64
+
+    // Hide a specific key (Red Wool) and query "wool" -> 2 filtered, 1 collapsed row with badge 2
+    let _: bool = SubsetStore.hide_key(mut st.subsets, jh_test_key(11u32))
+    set_search_query(mut st, "wool")
+    assert st.state.filtered.len() == 2u64
+    assert st.visible_rows.len() == 1u64
+    assert st.visible_rows[0u64].is_collapsed_group
+    assert st.visible_rows[0u64].badge_count == 2u32
+    assert st.visible_rows[0u64].key == jh_test_key(10u32)
+
+    // Expand the wool group -> 2 visible rows (White Wool + Blue Wool)
+    let _: bool = CollapseRegistry.set_expanded(mut st.collapses, JH_TEST_GROUP_WOOL, true)
+    refresh_visible_rows(mut st)
+    assert st.visible_rows.len() == 2u64
+
+    // Hide JH_TEST_TAG_INGOTS via SubsetStore and query "@mekanism | @minecraft ingot" -> 0 rows
+    let _: bool = SubsetStore.hide_tag(mut st.subsets, JH_TEST_TAG_INGOTS)
+    set_search_query(mut st, "@mekanism | @minecraft ingot")
+    assert st.state.filtered.len() == 0u64
+    assert st.visible_rows.len() == 0u64
+}
+
+test "jei_runtime_on_hud_2d_sdk_simhost" {
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    jh_test_populate_state(mut st)
+    set_search_query(mut st, "")
+
+    let sim_h = marrow.sim_new()
+    provide { marrow.SimHost(sim_h) } {
+        on_hud_2d_sdk(mut st)
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim_h, |mut s: marrow.SimState| -> bool {
+        if s.surfaces.len() == 0u64 || s.tree.len() == 0u64 {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < s.surfaces.len() {
+            if s.surfaces[i].2.radius_px != 0u8 {
+                return false
+            }
+            i += 1u64
+        }
+        let saw_overlay: bool = false
+        let saw_util: bool = false
+        let ti: u64 = 0u64
+        while ti < s.tree.len() {
+            if s.tree[ti].id == "jei.overlay" {
+                saw_overlay = true
+            }
+            if s.tree[ti].id.starts_with("jei.util") {
+                saw_util = true
+            }
+            ti += 1u64
+        }
+        saw_overlay && !saw_util
+    })
+    assert ok
+
+    // Hidden overlay + hidden utility emits 0 surfaces and 0 tree nodes
+    marrow.sim_advance_frame(sim_h)
+    st.state.visible = false
+    provide { marrow.SimHost(sim_h) } {
+        on_hud_2d_sdk(mut st)
+    }
+    let empty_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim_h, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() == 0u64 && s.tree.len() == 0u64
+    })
+    assert empty_ok
+
+    marrow.sim_close(move sim_h)
+}
