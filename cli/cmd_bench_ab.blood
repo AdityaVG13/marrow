@@ -61,6 +61,10 @@ pub const BENCH_AB_DEFAULT_WARMUP: u32 = 120u32
 /// Default consecutive measured frame count per trial.
 pub const BENCH_AB_DEFAULT_FRAMES: u32 = 300u32
 
+/// Default post-join chunk-settle delay in milliseconds applied after overrides and before
+/// warmup on both Probe and Marrow arms so initial chunk compilation completes before timing.
+pub const BENCH_AB_DEFAULT_SETTLE_MS: u32 = 4000u32
+
 /// Default interleaved trials per (arm, resolution, shader pack) cell.
 pub const BENCH_AB_DEFAULT_RUNS: u32 = 3u32
 
@@ -101,6 +105,7 @@ priv const BAB_MAX_ZIP_TOTAL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
 priv const BAB_MAX_ZIP_ENTRY_BYTES: u64 = 256u64 * 1024u64 * 1024u64
 priv const BAB_MAX_ZIP_RATIO: u32 = 100u32
 priv const BAB_MAX_HTTP_RESP_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+priv const BAB_MAX_AGENT_JSON_RESP_BYTES: u64 = 2u64 * 1024u64 * 1024u64
 
 // ---------------------------------------------------------------------------
 // 2. Public & private data types
@@ -4813,6 +4818,7 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         jvm_args.push("-Dbench.probe.camera=${cam_s}")
         jvm_args.push("-Dbench.probe.time=${BENCH_AB_WORLD_TIME_TICKS}")
         jvm_args.push("-Dbench.probe.rd=${opts.render_distance}")
+        jvm_args.push("-Dbench.probe.settleMs=${BENCH_AB_DEFAULT_SETTLE_MS}")
         jvm_args.push("-Dbench.probe.warmup=${opts.warmup_frames}")
         jvm_args.push("-Dbench.probe.frames=${opts.measured_frames}")
         if opts.hide_hud {
@@ -8643,6 +8649,11 @@ priv fn bab_terminate_child(move child: std.sys.PipeChild, self_pid: u64) -> u8 
 }
 
 priv fn bab_agent_http(ctrl: ControlInfo, method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str> needs { sys.SysC } {
+    let max_resp: u64 = if path.starts_with("/screenshot") {
+        BAB_MAX_HTTP_RESP_BYTES
+    } else {
+        BAB_MAX_AGENT_JSON_RESP_BYTES
+    }
     http_local_request_strict(
         LocalHttpRequest {
             port: ctrl.port
@@ -8651,7 +8662,7 @@ priv fn bab_agent_http(ctrl: ControlInfo, method: str, path: str, body: str, tim
             path: path.clone()
             body: body.clone()
         },
-        BAB_MAX_HTTP_RESP_BYTES,
+        max_resp,
         timeout_ms,
     )
 }
@@ -8860,6 +8871,11 @@ priv const BAB_HIDE_HUD_STATE_TIMEOUT_MS: u32 = 15000u32
 priv const BAB_HIDE_HUD_ACT_BODY: str = "{\"type\":\"key\",\"key\":\"F1\",\"action\":\"tap\"}"
 priv const BAB_HIDE_HUD_CFG_BODY: str = "{\"key\":\"hud.hidden\",\"value\":\"1\"}"
 priv const BAB_HIDE_HUD_WAIT_BODY: str = "{\"frames\":2,\"timeout_ms\":15000}"
+// Maximum frames sampled per POST /wait + GET /bench round-trip (matches agent.MAX_BENCH_FRAMES).
+priv const BAB_MARROW_BENCH_CHUNK_FRAMES: u32 = 4096u32
+priv const BAB_MARROW_MEASURE_WAIT_TIMEOUT_MS: u32 = 180000u32
+priv const BAB_MARROW_MEASURE_REQ_TIMEOUT_MS: u32 = 185000u32
+priv const BAB_MARROW_SETTLE_SLICE_MS: u64 = 200u64
 
 priv fn bab_cap_timeout_to_deadline(requested_ms: u32, now_ns: u64, deadline_ns: u64) -> Option<u32> {
     if now_ns >= deadline_ns {
@@ -9042,23 +9058,140 @@ priv fn bab_marrow_wait_warmup(warmup_frames: u32) -> Result<(), str> needs { Ba
     bab_marrow_wait_frames_ok("warmup", warmup_frames, 60000u32, 65000u32)
 }
 
-priv fn bab_marrow_wait_and_sample_frame(frame_idx: u32, mut out: BabRunSessionOut) -> Result<(), str> needs { BabAgentHttp } {
-    bab_marrow_wait_frames_ok("frame ${frame_idx}", 1u32, 15000u32, 20000u32)?
-    match BabAgentHttp.request("GET", "/bench", "", 15000u32) {
-        .Ok(br) => {
-            if br.status == 200u32 {
-                let bc: std.json.Cursor = std.json.Cursor.new(br.body.view_of())
-                match bab_cur_opt_f64(bc, "frame_ms") {
-                    .Some(fm) => if fm > 0.0f64 { out.frame_deltas_ns.push(fm * 1000000.0f64) },
-                    .None => (),
+priv fn bab_parse_frame_ns_array(c: std.json.Cursor, mut dst: Vec<f64>) -> bool {
+    try {
+        match c.get_field("frame_ns")? {
+            .Some(fc) => {
+                if fc.kind()? != std.json.Kind.Array {
+                    false
+                } else {
+                    let it: std.json.Cursor = fc
+                    while true {
+                        match it.next_elem()? {
+                            .Some(ec) => {
+                                if ec.kind()? == std.json.Kind.Number {
+                                    let v: f64 = ec.as_f64()?
+                                    if std.f64.is_finite(v) && v > 0.0f64 {
+                                        dst.push(v)
+                                    }
+                                }
+                            },
+                            .None => break,
+                        }
+                    }
+                    true
                 }
-                match bab_cur_opt_f64(bc, "draw_calls") {
-                    .Some(dc) => { out.draw_calls = .Some(dc) },
-                    .None => (),
-                }
-            }
+            },
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn bab_settle_next_sleep_ms(now_ns: u64, settle_end_ns: u64, deadline_ns: u64) -> Result<u64, str> {
+    if now_ns >= settle_end_ns {
+        return .Ok(0u64)
+    }
+    if now_ns >= deadline_ns {
+        return .Err("post-join settle delay exceeded trial deadline")
+    }
+    let rem_settle_ns: u64 = settle_end_ns - now_ns
+    let rem_dl_ns: u64 = deadline_ns - now_ns
+    let step_ns: u64 = if rem_dl_ns < rem_settle_ns { rem_dl_ns } else { rem_settle_ns }
+    let max_ns: u64 = BAB_MARROW_SETTLE_SLICE_MS * 1_000_000u64
+    let clamped_ns: u64 = if step_ns > max_ns { max_ns } else { step_ns }
+    let ms: u64 = (clamped_ns + 999_999u64) / 1_000_000u64
+    .Ok(if ms == 0u64 { 1u64 } else { ms })
+}
+
+priv fn bab_marrow_wait_settle(
+    settle_ms: u32,
+    cpid: u64,
+    deadline_ns: u64,
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if settle_ms == 0u32 {
+        return .Ok(())
+    }
+    let settle_end_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), settle_ms.to_u64() * 1_000_000u64)
+    while true {
+        if !bab_pid_is_alive(cpid) {
+            return .Err("Minecraft exited early during post-join settle")
+        }
+        match bab_settle_next_sleep_ms(std.sys.Clock.now(), settle_end_ns, deadline_ns) {
+            .Ok(0u64) => return .Ok(()),
+            .Ok(ms) => std.sys.Clock.sleep(std.time.millis(ms.to_i64())),
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    .Ok(())
+}
+
+priv fn bab_marrow_bench_query_path(chunk: u32, end_frame: Option<u64>) -> str {
+    match end_frame {
+        .Some(ef) => {
+            let since: u64 = if ef >= chunk.to_u64() { ef - chunk.to_u64() } else { 0u64 }
+            "/bench?frames=${chunk}&since=${since}&until=${ef}"
         },
-        .Err(_) => (),
+        .None => "/bench?frames=${chunk}",
+    }
+}
+
+priv fn bab_marrow_wait_and_sample_frames(
+    total_frames: u32,
+    mut out: BabRunSessionOut,
+) -> Result<(), str> needs { BabAgentHttp } {
+    let remaining: u32 = total_frames
+    while remaining > 0u32 {
+        let chunk: u32 = if remaining > BAB_MARROW_BENCH_CHUNK_FRAMES {
+            BAB_MARROW_BENCH_CHUNK_FRAMES
+        } else {
+            remaining
+        }
+        let w_resp: HttpResp = match BabAgentHttp.wait_frames(
+            chunk,
+            BAB_MARROW_MEASURE_WAIT_TIMEOUT_MS,
+            BAB_MARROW_MEASURE_REQ_TIMEOUT_MS,
+        ) {
+            .Ok(r) => {
+                if r.status != 200u32 {
+                    return .Err("measure POST /wait failed: HTTP ${r.status}")
+                }
+                move r
+            },
+            .Err(e) => return .Err("measure POST /wait failed: ${e}"),
+        }
+        let wc: std.json.Cursor = std.json.Cursor.new(w_resp.body.view_of())
+        let end_frame: Option<u64> = bab_cur_opt_u64(wc, "frame")
+        let bench_path: str = bab_marrow_bench_query_path(chunk, end_frame)
+        let br: HttpResp = match BabAgentHttp.request("GET", bench_path, "", 15000u32) {
+            .Ok(r) => {
+                if r.status != 200u32 {
+                    return .Err("measure GET /bench failed: HTTP ${r.status}")
+                }
+                move r
+            },
+            .Err(e) => return .Err("measure GET /bench failed: ${e}"),
+        }
+        let bc: std.json.Cursor = std.json.Cursor.new(br.body.view_of())
+        match bab_cur_opt_f64(bc, "draw_calls") {
+            .Some(dc) => { out.draw_calls = .Some(dc) },
+            .None => (),
+        }
+        let chunk_ns: Vec<f64> = Vec.with_capacity<f64>(chunk.to_u64())
+        if !bab_parse_frame_ns_array(bc, mut chunk_ns) {
+            return .Err("measure GET /bench missing numeric frame_ns array")
+        }
+        if chunk_ns.len() < chunk.to_u64() {
+            return .Err("measure GET /bench returned ${chunk_ns.len()} frame_ns samples (expected ${chunk})")
+        }
+        let start: u64 = chunk_ns.len() - chunk.to_u64()
+        let si: u64 = start
+        while si < chunk_ns.len() {
+            out.frame_deltas_ns.push(chunk_ns[si])
+            si += 1u64
+        }
+        remaining -= chunk
     }
     .Ok(())
 }
@@ -9288,23 +9421,20 @@ priv fn bab_run_marrow_session(
         }
     }
 
+    match bab_marrow_wait_settle(BENCH_AB_DEFAULT_SETTLE_MS, cpid, deadline_ns) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let _rc: u8 = bab_terminate_child(move child, self_pid)
+            out.err = .Some(move e)
+            return out
+        },
+    }
+
     let measure_res: Result<(), str> = provide { BabLiveAgentHttp(ctrl.port, ctrl.token.clone(), deadline_ns) } {
         let res: Result<(), str> = bab_marrow_wait_warmup(opts.warmup)
         if res is .Ok(_) {
-            let f: u32 = 0u32
-            while f < opts.frames {
-                match bab_marrow_wait_and_sample_frame(f, mut out) {
-                    .Ok(_) => (),
-                    .Err(e) => {
-                        res = .Err(move e)
-                        break
-                    },
-                }
-                if f % 30u32 == 0u32 {
-                    bab_record_rss(cpid, mut out.rss_steady_mb, mut out.rss_peak_mb)
-                }
-                f += 1u32
-            }
+            bab_record_rss(cpid, mut out.rss_steady_mb, mut out.rss_peak_mb)
+            res = bab_marrow_wait_and_sample_frames(opts.frames, mut out)
         }
         res
     }
@@ -9426,34 +9556,7 @@ priv fn bab_parse_probe_trial_payload(
     match bab_cur_opt_f64(pc, "world_join_ms") { .Some(v) => { out.world_join_ms = .Some(v) }, .None => () }
     match bab_cur_opt_f64(pc, "draw_calls_per_frame") { .Some(v) => { out.draw_calls = .Some(v) }, .None => () }
     match bab_cur_opt_f64(pc, "min_ms") { .Some(v) => if v >= 0.0f64 { out.min_ms = .Some(v) }, .None => () }
-    let has_frames: bool = try {
-        match pc.get_field("frame_ns")? {
-            .Some(fc) => {
-                if fc.kind()? != std.json.Kind.Array {
-                    false
-                } else {
-                    let it: std.json.Cursor = fc
-                    while true {
-                        match it.next_elem()? {
-                            .Some(ec) => {
-                                if ec.kind()? == std.json.Kind.Number {
-                                    let v: f64 = ec.as_f64()?
-                                    if std.f64.is_finite(v) && v > 0.0f64 {
-                                        out.frame_deltas_ns.push(v)
-                                    }
-                                }
-                            },
-                            .None => break,
-                        }
-                    }
-                    true
-                }
-            },
-            .None => false,
-        }
-    } catch {
-        std.json.Bad { .. } => false,
-    }
+    let has_frames: bool = bab_parse_frame_ns_array(pc, mut out.frame_deltas_ns)
     if !has_frames {
         out.err = .Some("trial.json missing numeric frame_ns array")
     }

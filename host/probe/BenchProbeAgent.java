@@ -179,17 +179,18 @@ public final class BenchProbeAgent {
         public static long prevNs;
         public static int count;
         private static final long MAX_WORLD_TIME = 4_294_967_295L;
+        private static final long MAX_SETTLE_MS = 600_000L;
         private static final int MIN_RENDER_DIST = 2, MAX_RENDER_DIST = 64;
         private static final double MAX_CAM_XZ = 30_000_000.0, MAX_CAM_Y = 4096.0, MAX_CAM_YAW = 360.0, MAX_CAM_PITCH = 90.0;
         private static final int GL_READ_FRAMEBUFFER = 0x8CA8, GL_READ_FRAMEBUFFER_BINDING = 0x8CAA;
         private static final int GL_PIXEL_PACK_BUFFER = 0x88EB, GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED;
 
         private static int kind, warmLeft, warmCfg, reqW, reqH, reqRd, glW, glH, startGlW, startGlH, delay, settleNeed, settleCur, boot, mcState, mcInspectRetries, glInfoState, warnMask;
-        private static long startNs, splashNs, lastWin, reqTime, rssSteady, rssPeak, heapUsed, heapTotal, commitVm;
+        private static long startNs, splashNs, lastWin, reqTime, rssSteady, rssPeak, heapUsed, heapTotal, commitVm, settleMsCfg, settleDelayNs, settleDeadlineNs;
         private static double coldMs, joinMs;
         private static double[] reqCamera;
         private static volatile boolean earlyDisplaySeen;
-        private static boolean splashDone, finished, quit, waitWorld, verifyPngWritten, hideHud, hideHand, hudApplied, hudHidden, handHidden;
+        private static boolean splashDone, finished, quit, waitWorld, verifyPngWritten, hideHud, hideHand, hudApplied, hudHidden, handHidden, settlePending;
         private static boolean overridesApplied, cameraApplied, timeApplied, rdApplied;
         private static volatile String mcName;
         private static volatile ClassLoader mcCl;
@@ -202,6 +203,7 @@ public final class BenchProbeAgent {
         public static synchronized void init() {
             warmCfg = pInt("warmup", 120, 0); samples = new long[pInt("frames", 300, 1)];
             reqW = pInt("width", 0, 0); reqH = pInt("height", 0, 0); delay = pInt("delayFrames", 0, 0); settleNeed = pInt("settle", 5, 1);
+            settleMsCfg = pLong("settleMs", 0L, 0L, MAX_SETTLE_MS); settleDelayNs = settleMsCfg * 1_000_000L; settleDeadlineNs = 0L;
             reqCamera = parseCamera(System.getProperty("bench.probe.camera"));
             reqTime = parseTime(System.getProperty("bench.probe.time"));
             reqRd = parseRd(System.getProperty("bench.probe.rd"));
@@ -213,7 +215,7 @@ public final class BenchProbeAgent {
             hideHand = Boolean.parseBoolean(System.getProperty("bench.probe.hideHand", "false"));
             state = kind = count = glW = glH = startGlW = startGlH = settleCur = boot = mcState = mcInspectRetries = glInfoState = warnMask = 0; warmLeft = warmCfg;
             lastWin = 0L; rssSteady = rssPeak = commitVm = -1L; coldMs = joinMs = 0.0;
-            splashDone = finished = verifyPngWritten = earlyDisplaySeen = hudApplied = hudHidden = handHidden = false;
+            splashDone = finished = verifyPngWritten = earlyDisplaySeen = hudApplied = hudHidden = handHidden = settlePending = false;
             overridesApplied = cameraApplied = timeApplied = rdApplied = false;
             verifyPngSha256 = glVendor = glRenderer = glVersion = null;
             renderThread = null;
@@ -363,10 +365,22 @@ public final class BenchProbeAgent {
                 }
                 applyTrialOverrides();
                 warmLeft = warmCfg; state = 1;
-                if (warmLeft == 0) beginSampling();
+                if (settleDelayNs > 0L) {
+                    settleDeadlineNs = System.nanoTime() + settleDelayNs;
+                    settlePending = true;
+                } else {
+                    settlePending = false;
+                    if (warmLeft == 0) beginSampling();
+                }
             } else if (state == 1) {
                 if (win != 0L) lastWin = win;
                 if (glInfoState == 0) captureGlInfo(false);
+                if (settlePending) {
+                    if (System.nanoTime() - settleDeadlineNs < 0L) return;
+                    settlePending = false;
+                    if (warmLeft == 0) beginSampling();
+                    return;
+                }
                 if (--warmLeft <= 0) beginSampling();
             }
         }
@@ -1129,7 +1143,7 @@ public final class BenchProbeAgent {
                     .append(",\"cold_startup_ms\":").append(fmt(coldMs, 2)).append(",\"world_join_ms\":").append(fmt(joinMs, 2))
                     .append(",\"draw_calls_per_frame\":null,\"rss_mb_steady\":").append(mb(rssSteady)).append(",\"rss_mb_peak\":").append(mb(rssPeak))
                     .append(",\"heap_used_mb\":").append(mb(heapUsed)).append(",\"heap_total_mb\":").append(mb(heapTotal)).append(",\"committed_vm_mb\":").append(mb(commitVm))
-                    .append(",\"warmup_frames\":").append(warmCfg).append(",\"measured_frames\":").append(count)
+                    .append(",\"settle_ms\":").append(settleMsCfg).append(",\"warmup_frames\":").append(warmCfg).append(",\"measured_frames\":").append(count)
                     .append(",\"min_ms\":").append(minMsJson)
                     .append(",\"verify_png_written\":").append(verifyPngWritten).append(",\"verify_png_sha256\":").append(jsonEscape(verifyPngSha256))
                     .append(",\"hud_hidden\":").append(hudHidden).append(",\"hand_hidden\":").append(handHidden)
@@ -1251,6 +1265,7 @@ public final class BenchProbeAgent {
             return null;
         }
         private static int pInt(String k, int def, int min) { return Math.max(min, Integer.getInteger("bench.probe." + k, def).intValue()); }
+        private static long pLong(String k, long def, long min, long max) { return Math.max(min, Math.min(max, Long.getLong("bench.probe." + k, def).longValue())); }
         private static String mb(long b) { return b >= 0L ? fmt(b / 1048576.0, 1) : "null"; }
         private static String fmt(double v, int d) { return String.format(Locale.ROOT, "%." + d + "f", Double.valueOf(Double.isFinite(v) ? v : 0.0)); }
         private static Field findF(Class<?> c, String... ns) {

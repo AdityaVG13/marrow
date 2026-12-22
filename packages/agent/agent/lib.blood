@@ -29,6 +29,12 @@ pub const MAX_REQ_BYTES: u64 = 65536u64
 /// Maximum queued HTTP requests drained during a single `poll_once` call.
 pub const MAX_POLLS_PER_FRAME: u32 = 16u32
 
+/// Maximum number of consecutive frame-delta samples retained for `GET /bench` (`frame_ns`).
+pub const MAX_BENCH_FRAMES: u64 = 4096u64
+
+/// Upper bound on a single recorded `HF_DT_SEC` sample in nanoseconds (60 seconds).
+priv const MAX_BENCH_FRAME_NS: f64 = 60_000_000_000.0f64
+
 /// Inclusive frame window over which `TRAP_QUARANTINE_COUNT` traps trigger quarantine.
 pub const TRAP_WINDOW_FRAMES: u64 = 60u64
 
@@ -370,6 +376,16 @@ pub struct AgentServer {
     priv world_probe_body: str
     /// Bitmask of well-known optional keys currently owned by `extra_state_body`.
     priv extra_state_mask: u16
+    /// Circular ring buffer of recorded `HF_DT_SEC` frame deltas in nanoseconds.
+    priv bench_frame_ns: Vec<u64>
+    /// Parallel ring buffer of strictly increasing `HF_FRAME_INDEX` keys matching `bench_frame_ns`.
+    priv bench_frame_ids: Vec<u64>
+    /// Index of the oldest entry in `bench_frame_ns` once full (`MAX_BENCH_FRAMES`).
+    priv bench_frame_head: u64
+    /// Most recent `HF_FRAME_INDEX` recorded into `bench_frame_ns`.
+    priv bench_last_frame_idx: u64
+    /// `true` once at least one valid frame delta has been recorded into `bench_frame_ns`.
+    priv bench_has_last_frame: bool
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,6 +1327,11 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         persistence_json: "",
         world_probe_body: "",
         extra_state_mask: 0u16,
+        bench_frame_ns: Vec.with_capacity<u64>(MAX_BENCH_FRAMES),
+        bench_frame_ids: Vec.with_capacity<u64>(MAX_BENCH_FRAMES),
+        bench_frame_head: 0u64,
+        bench_last_frame_idx: 0u64,
+        bench_has_last_frame: false,
     }
 }
 
@@ -1368,6 +1389,11 @@ priv fn reset_server_stopped(mut srv: AgentServer) needs { std.sys.Fs } {
     srv.port = 0u32
     srv.waits.clear()
     srv.active_wait_count = 0u32
+    srv.bench_frame_ns.clear()
+    srv.bench_frame_ids.clear()
+    srv.bench_frame_head = 0u64
+    srv.bench_last_frame_idx = 0u64
+    srv.bench_has_last_frame = false
     bot.cancel_all(mut srv.bot_ctrl)
     video.RecordSession.request_stop(mut srv.rec)
     srv.trace_active = false
@@ -2729,7 +2755,68 @@ priv fn encode_state_json(
     finish_utf8(out)
 }
 
-priv fn encode_bench_json(srv: AgentServer, frame: wire.HostFrame, gpu_ctx: gpu.GpuPipeline) -> str {
+priv fn dt_sec_to_ns(dt: f32) -> Option<u64> {
+    if !std.f32.is_finite(dt) || !(dt > 0.0f32) {
+        return .None
+    }
+    let raw_ns: f64 = dt.to_f64() * 1_000_000_000.0f64
+    if !std.f64.is_finite(raw_ns) || !(raw_ns > 0.0f64) {
+        return .None
+    }
+    let clamped: f64 = if raw_ns > MAX_BENCH_FRAME_NS { MAX_BENCH_FRAME_NS } else { raw_ns }
+    let ns: u64 = std.f64.floor(clamped + 0.5f64).to_u64()
+    .Some(if ns == 0u64 { 1u64 } else { ns })
+}
+
+priv fn record_bench_frame(mut srv: AgentServer, frame: wire.HostFrame) {
+    let frame_idx: u64 = wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX)
+    if srv.bench_has_last_frame && frame_idx <= srv.bench_last_frame_idx {
+        return
+    }
+    let dt: f32 = wire.get_f32_le(frame.bytes, wire.HF_DT_SEC)
+    let .Some(dt_ns) = dt_sec_to_ns(dt) else {
+        return
+    }
+    if srv.bench_frame_ns.len() < MAX_BENCH_FRAMES {
+        srv.bench_frame_ns.push(dt_ns)
+        srv.bench_frame_ids.push(frame_idx)
+    } else {
+        let slot: u64 = srv.bench_frame_head % MAX_BENCH_FRAMES
+        srv.bench_frame_ns[slot] = dt_ns
+        srv.bench_frame_ids[slot] = frame_idx
+        srv.bench_frame_head = (slot + 1u64) % MAX_BENCH_FRAMES
+    }
+    srv.bench_last_frame_idx = frame_idx
+    srv.bench_has_last_frame = true
+}
+
+priv fn parse_bench_query_u64(query: [u8], key: [u8], mut out: Option<u64>) -> bool {
+    match find_query_param_bytes(query, key) {
+        .None => true,
+        .Some(sv) => {
+            if sv.len() == 0u64 {
+                true
+            } else {
+                match parse_u64_ascii(sv) {
+                    .Some(v) => {
+                        out = .Some(v)
+                        true
+                    },
+                    .None => false,
+                }
+            }
+        },
+    }
+}
+
+priv fn encode_bench_json(
+    srv: AgentServer,
+    frame: wire.HostFrame,
+    gpu_ctx: gpu.GpuPipeline,
+    limit: Option<u64>,
+    since: Option<u64>,
+    until: Option<u64>,
+) -> str {
     let dt: f32 = wire.get_f32_le(frame.bytes, wire.HF_DT_SEC)
     let fps: f32 = effective_fps(srv, frame)
     let frame_ms: f32 = if srv.last_frame_ms > 0.0f32 && std.f32.is_finite(srv.last_frame_ms) {
@@ -2747,7 +2834,36 @@ priv fn encode_bench_json(srv: AgentServer, frame: wire.HostFrame, gpu_ctx: gpu.
     }
     let capped_base: u64 = if base_count > MAX_SLOTS { MAX_SLOTS } else { base_count }
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(304u64 + capped_base * 80u64)
+    let n_frames: u64 = srv.bench_frame_ns.len()
+    let ring_start: u64 = if n_frames < MAX_BENCH_FRAMES { 0u64 } else { srv.bench_frame_head % MAX_BENCH_FRAMES }
+    let lo: u64 = 0u64
+    match since {
+        .Some(s_idx) => {
+            while lo < n_frames && srv.bench_frame_ids[(ring_start + lo) % n_frames] <= s_idx {
+                lo += 1u64
+            }
+        },
+        .None => (),
+    }
+    let hi: u64 = lo
+    match until {
+        .Some(u_idx) => {
+            while hi < n_frames && srv.bench_frame_ids[(ring_start + hi) % n_frames] <= u_idx {
+                hi += 1u64
+            }
+        },
+        .None => {
+            hi = n_frames
+        },
+    }
+    let avail: u64 = hi - lo
+    let emit_count: u64 = match limit {
+        .Some(lim) => if lim < avail { lim } else { avail },
+        .None => avail,
+    }
+    let emit_start: u64 = hi - emit_count
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64 + capped_base * 80u64 + emit_count * 12u64)
     out.push_str("{\"boot_us\":")
     push_dec_u64(mut out, srv.boot_us)
     out.push_str(",\"clot_mmap_us\":")
@@ -2814,8 +2930,38 @@ priv fn encode_bench_json(srv: AgentServer, frame: wire.HostFrame, gpu_ctx: gpu.
         }
         i += 1u64
     }
+    out.push_str("],\"frame_ns\":[")
+    let fi: u64 = emit_start
+    while fi < hi {
+        if fi > emit_start {
+            out.push_byte(',')
+        }
+        push_dec_u64(mut out, srv.bench_frame_ns[(ring_start + fi) % n_frames])
+        fi += 1u64
+    }
     out.push_str("]}")
     finish_utf8(out)
+}
+
+priv fn handle_bench_request(
+    srv: AgentServer,
+    frame: wire.HostFrame,
+    gpu_ctx: gpu.GpuPipeline,
+    query: [u8],
+) -> std.bytes.Bytes {
+    let limit: Option<u64> = .None
+    let since: Option<u64> = .None
+    let until: Option<u64> = .None
+    let k_frames: [u8] = "frames"
+    let k_since: [u8] = "since"
+    let k_until: [u8] = "until"
+    if !parse_bench_query_u64(query, k_frames, mut limit)
+        || !parse_bench_query_u64(query, k_since, mut since)
+        || !parse_bench_query_u64(query, k_until, mut until)
+    {
+        return build_json_response(400u16, "{\"error\":\"bad_query\"}")
+    }
+    build_json_response(200u16, encode_bench_json(srv, frame, gpu_ctx, limit, since, until))
 }
 
 priv fn encode_logs_json(srv: AgentServer, since: u64) -> str {
@@ -3715,7 +3861,7 @@ priv fn dispatch_http_core(
     }
     if eq_str_bytes("/bench", path) {
         if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
-        return .Reply(build_json_response(200u16, encode_bench_json(srv, frame, gpu_ctx)))
+        return .Reply(handle_bench_request(srv, frame, gpu_ctx, query))
     }
     if eq_str_bytes("/logs", path) {
         if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
@@ -3791,6 +3937,7 @@ priv fn dispatch_http_core(
 
 priv fn sync_frame_telemetry(mut srv: AgentServer, mut frame: wire.HostFrame) {
     srv.splash_done = read_splash_done(frame)
+    record_bench_frame(mut srv, frame)
     wire.put_u32_le(mut frame.bytes, wire.HF_TRAP_COUNT, srv.traps.total_traps)
     wire.put_u32_le(mut frame.bytes, wire.HF_QUARANTINED_COUNT, srv.traps.quarantined_count)
     wire.put_u32_le(mut frame.bytes, wire.HF_CONTROL_PORT, srv.port)

@@ -38,6 +38,7 @@ public final class BenchProbeSelfTest {
             testMinMsJsonEmission(tmp);
             testNestedSwapGuard(tmp);
             testWorldWaitAndViewport(tmp);
+            testSettleMsDelayAndClamping(tmp);
             testWaitWorldInspectionFailure(tmp);
             testViewportFailureAndStaleSizeCleared(tmp);
             testEarlyDisplayThreadIgnored(tmp);
@@ -1981,6 +1982,7 @@ public final class BenchProbeSelfTest {
         System.clearProperty("bench.probe.verifyPng");
         System.clearProperty("bench.probe.delayFrames");
         System.clearProperty("bench.probe.settle");
+        System.clearProperty("bench.probe.settleMs");
         System.clearProperty("bench.probe.waitWorld");
         System.clearProperty("bench.probe.world");
         System.clearProperty("bench.probe.hideHud");
@@ -2544,6 +2546,108 @@ public final class BenchProbeSelfTest {
                 "viewport query failure emits null dims: " + nvj);
         } finally {
             BenchProbeAgent.Hook.setGlLoader(null);
+            clearProbeProps();
+        }
+    }
+
+    private static void testSettleMsDelayAndClamping(Path tmp) throws Exception {
+        clearProbeProps();
+        try {
+            // 1. waitWorld=true: settleMs delays post-join warmup without inflating world_join_ms.
+            Path out = tmp.resolve("settle-world.json");
+            FakeMc mc = new FakeMc();
+            mc.overlay = null;
+            mc.screen = new Object();
+            FakeMc.INST = mc;
+            System.setProperty("bench.probe.world", "blood_bench");
+            System.setProperty("bench.probe.settle", "1");
+            System.setProperty("bench.probe.settleMs", "80");
+            System.setProperty("bench.probe.warmup", "2");
+            System.setProperty("bench.probe.frames", "3");
+            System.setProperty("bench.probe.width", "1280");
+            System.setProperty("bench.probe.height", "720");
+            System.setProperty("bench.probe.out", out.toString());
+            System.setProperty("bench.probe.quit", "false");
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.setMc(FakeMc.class.getName(), FakeMc.class.getClassLoader());
+            // Title screen emits splashDone while staying in state 0.
+            BenchProbeAgent.Hook.onGlfw(0L);
+            check(BenchProbeAgent.Hook.state == 0, "settleMs test waits on title screen");
+            // Enter world: 1 settle frame enters state 1 and starts the 80 ms settle timer.
+            mc.level = new Object();
+            mc.screen = null;
+            BenchProbeAgent.Hook.onGlfw(0L);
+            check(BenchProbeAgent.Hook.state == 1, "enters state 1 with pending settleMs");
+            // Rapid swaps before 80 ms must keep state 1 without decrementing warmup.
+            for (int i = 0; i < 20; i++) {
+                BenchProbeAgent.Hook.onGlfw(0L);
+            }
+            check(BenchProbeAgent.Hook.state == 1 && BenchProbeAgent.Hook.count == 0,
+                "settleMs holds state 1 across early swaps");
+            Thread.sleep(95L);
+            // First swap after settleMs clears settlePending; 2 full warmup swaps remain.
+            BenchProbeAgent.Hook.onGlfw(0L);
+            check(BenchProbeAgent.Hook.state == 1, "warmup swap 1 still pending after settleMs");
+            BenchProbeAgent.Hook.onGlfw(0L);
+            check(BenchProbeAgent.Hook.state == 1, "warmup swap 2 still pending after settleMs");
+            BenchProbeAgent.Hook.onGlfw(0L);
+            check(BenchProbeAgent.Hook.state == 2 && BenchProbeAgent.Hook.count == 0,
+                "enters measuring state 2 after settleMs + 2 warmup swaps");
+            BenchProbeAgent.Hook.onGlfw(0L);
+            BenchProbeAgent.Hook.onGlfw(0L);
+            check(!Files.exists(out), "must not finish before 3rd measured swap");
+            BenchProbeAgent.Hook.onGlfw(0L);
+            check(Files.isRegularFile(out), "writes trial.json after settleMs + warmup + frames");
+            String json = Files.readString(out, StandardCharsets.UTF_8);
+            check(json.contains("\"settle_ms\":80"), "trial.json emits settle_ms=80: " + json);
+            check(json.contains("\"warmup_frames\":2"), "trial.json emits warmup_frames=2: " + json);
+            check(json.contains("\"measured_frames\":3"), "trial.json emits measured_frames=3: " + json);
+            Matcher jm = Pattern.compile("\"world_join_ms\":([0-9]+\\.[0-9]{2})").matcher(json);
+            check(jm.find(), "world_join_ms present in settleMs trial.json: " + json);
+            double joinMs = Double.parseDouble(jm.group(1));
+            check(joinMs < 60.0, "world_join_ms must exclude settleMs (got " + joinMs + ")");
+
+            // 2. warmup=0 with settleMs=50 transitions directly from settleMs to measuring.
+            clearProbeProps();
+            BenchProbeAgent.Hook.setMc(null, null);
+            Path out0 = tmp.resolve("settle-nowarm.json");
+            System.setProperty("bench.probe.world", "");
+            System.setProperty("bench.probe.settleMs", "50");
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.out", out0.toString());
+            System.setProperty("bench.probe.quit", "false");
+            BenchProbeAgent.Hook.init();
+            BenchProbeAgent.Hook.onGlfw(0L);
+            for (int i = 0; i < 5; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            check(BenchProbeAgent.Hook.state == 1 && BenchProbeAgent.Hook.count == 0,
+                "warmup=0 still waits in state 1 during settleMs");
+            Thread.sleep(65L);
+            BenchProbeAgent.Hook.onGlfw(0L);
+            check(BenchProbeAgent.Hook.state == 2, "warmup=0 enters state 2 right when settleMs ends");
+            BenchProbeAgent.Hook.onGlfw(0L);
+            BenchProbeAgent.Hook.onGlfw(0L);
+            check(Files.isRegularFile(out0), "warmup=0 trial.json written after settleMs");
+            String j0 = Files.readString(out0, StandardCharsets.UTF_8);
+            check(j0.contains("\"settle_ms\":50"), "trial.json emits settle_ms=50: " + j0);
+
+            // 3. Property parsing clamps negative, invalid, and oversized settleMs values.
+            java.lang.reflect.Field fSettleMs = BenchProbeAgent.Hook.class.getDeclaredField("settleMsCfg");
+            fSettleMs.setAccessible(true);
+            clearProbeProps();
+            BenchProbeAgent.Hook.init();
+            check(fSettleMs.getLong(null) == 0L, "unset settleMs defaults to 0");
+            System.setProperty("bench.probe.settleMs", "-25");
+            BenchProbeAgent.Hook.init();
+            check(fSettleMs.getLong(null) == 0L, "negative settleMs clamps to 0");
+            System.setProperty("bench.probe.settleMs", "notanumber");
+            BenchProbeAgent.Hook.init();
+            check(fSettleMs.getLong(null) == 0L, "non-numeric settleMs defaults to 0");
+            System.setProperty("bench.probe.settleMs", "9999999");
+            BenchProbeAgent.Hook.init();
+            check(fSettleMs.getLong(null) == 600_000L, "oversized settleMs clamps to 600000");
+        } finally {
+            BenchProbeAgent.Hook.setMc(null, null);
             clearProbeProps();
         }
     }

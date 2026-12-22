@@ -1758,6 +1758,7 @@ test "bench_ab_v13_flags_xss_min_ms_idle_errors_and_mac_thermal" {
         match bench_ab_build_launch_plan(po_a) {
             .Ok(p) => {
                 assert str_vec_contains(p.jvm_args, "-Xss8m")
+                assert str_vec_contains(p.jvm_args, "-Dbench.probe.settleMs=4000")
                 assert !str_vec_contains(p.jvm_args, "-Dbench.probe.hideHud=true")
                 assert !str_vec_contains(p.jvm_args, "-Dbench.probe.hideHand=true")
             },
@@ -4761,57 +4762,93 @@ test "bench_ab_marrow_wait_requires_http_200_before_sampling" {
         }
     }
 
-    // Frame wait HTTP 200 samples /bench; HTTP 408 fails before calling /bench even if a positive frame_ms is queued.
+    // Batched frame wait HTTP 200 fetches GET /bench?frames=N&since=S&until=U once and slices trailing N entries.
     let out: BabRunSessionOut = bab_empty_session_out()
     let s_f = bab_mock_http_new([
-        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
-        bab_mock_resp_ok(200u32, "{\"frame_ms\":8.0,\"draw_calls\":420}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true,\"frame\":123}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ms\":8.0,\"draw_calls\":420,\"frame_ns\":[1000000,4000000,5000000,6000000]}"),
         bab_mock_resp_ok(408u32, "{\"error\":\"timeout\"}"),
-        bab_mock_resp_ok(200u32, "{\"frame_ms\":8.0,\"draw_calls\":999}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ns\":[8000000],\"draw_calls\":999}"),
     ])
     defer std.sync.Shared.release_mutex(move s_f)
     provide { BabMockAgentHttp(s_f) } {
-        assert bab_marrow_wait_and_sample_frame(0u32, mut out) is .Ok(_)
-        assert out.frame_deltas_ns.len() == 1u64
-        assert out.frame_deltas_ns[0u64] == 8000000.0f64
+        assert bab_marrow_wait_and_sample_frames(3u32, mut out) is .Ok(_)
+        assert out.frame_deltas_ns.len() == 3u64
+        assert out.frame_deltas_ns[0u64] == 4000000.0f64
+        assert out.frame_deltas_ns[1u64] == 5000000.0f64
+        assert out.frame_deltas_ns[2u64] == 6000000.0f64
         assert out.draw_calls == .Some(420.0f64)
-        match bab_marrow_wait_and_sample_frame(1u32, mut out) {
-            .Err(e) => assert e.contains("frame 1") && e.contains("HTTP 408"),
+        match bab_marrow_wait_and_sample_frames(1u32, mut out) {
+            .Err(e) => assert e.contains("measure") && e.contains("HTTP 408"),
             .Ok(_) => assert false,
         }
     }
     let reqs_f: Vec<BabMockReq> = bab_mock_http_reqs(s_f)
     assert reqs_f.len() == 3u64
     assert reqs_f[0u64].method == "POST" && reqs_f[0u64].path == "/wait"
-    assert reqs_f[1u64].method == "GET" && reqs_f[1u64].path == "/bench"
+    assert reqs_f[0u64].body.contains("\"frames\":3")
+    assert reqs_f[1u64].method == "GET" && reqs_f[1u64].path == "/bench?frames=3&since=120&until=123"
     assert reqs_f[2u64].method == "POST" && reqs_f[2u64].path == "/wait"
-    assert out.frame_deltas_ns.len() == 1u64
+    assert out.frame_deltas_ns.len() == 3u64
     assert out.draw_calls == .Some(420.0f64)
+
+    // Omitting "frame" in POST /wait response queries /bench?frames=N; missing/short/non-200 /bench fails closed.
+    let s_b = bab_mock_http_new([
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ns\":[7000000,9000000]}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true,\"frame\":200}"),
+        bab_mock_resp_ok(500u32, "{\"error\":\"boom\"}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true,\"frame\":202}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ms\":5.0}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true,\"frame\":204}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ns\":[3000000]}"),
+    ])
+    defer std.sync.Shared.release_mutex(move s_b)
+    let out_b: BabRunSessionOut = bab_empty_session_out()
+    provide { BabMockAgentHttp(s_b) } {
+        assert bab_marrow_wait_and_sample_frames(2u32, mut out_b) is .Ok(_)
+        match bab_marrow_wait_and_sample_frames(2u32, mut out_b) {
+            .Err(e) => assert e.contains("GET /bench") && e.contains("HTTP 500"),
+            .Ok(_) => assert false,
+        }
+        match bab_marrow_wait_and_sample_frames(2u32, mut out_b) {
+            .Err(e) => assert e.contains("missing numeric frame_ns"),
+            .Ok(_) => assert false,
+        }
+        match bab_marrow_wait_and_sample_frames(2u32, mut out_b) {
+            .Err(e) => assert e.contains("returned 1 frame_ns samples (expected 2)"),
+            .Ok(_) => assert false,
+        }
+    }
+    let reqs_b: Vec<BabMockReq> = bab_mock_http_reqs(s_b)
+    assert reqs_b[1u64].path == "/bench?frames=2"
+    assert out_b.frame_deltas_ns.len() == 2u64
+    assert out_b.frame_deltas_ns[0u64] == 7000000.0f64 && out_b.frame_deltas_ns[1u64] == 9000000.0f64
 
     // Transport error on /wait also fails before calling /bench.
     let s_e = bab_mock_http_new([
         .Err("local HTTP error -4"),
-        bab_mock_resp_ok(200u32, "{\"frame_ms\":5.0}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ns\":[5000000]}"),
     ])
     defer std.sync.Shared.release_mutex(move s_e)
     provide { BabMockAgentHttp(s_e) } {
-        match bab_marrow_wait_and_sample_frame(2u32, mut out) {
-            .Err(e) => assert e.contains("frame 2") && e.contains("-4"),
+        match bab_marrow_wait_and_sample_frames(2u32, mut out) {
+            .Err(e) => assert e.contains("measure") && e.contains("-4"),
             .Ok(_) => assert false,
         }
     }
     assert bab_mock_http_reqs(s_e).len() == 1u64
-    assert out.frame_deltas_ns.len() == 1u64
+    assert out.frame_deltas_ns.len() == 3u64
 
     // Deadline-wrapped wait clamps POST /wait timeout_ms and still rejects HTTP 408 before sampling.
     let s_dl = bab_mock_http_timed_new(1000u64, [
         bab_mock_resp_ok(408u32, "{\"error\":\"timeout\"}"),
-        bab_mock_resp_ok(200u32, "{\"frame_ms\":4.0}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ns\":[4000000]}"),
     ], [10u64])
     defer std.sync.Shared.release_mutex(move s_dl)
     provide { BabMockAgentHttpTransport(s_dl), BabMockHttpClock(s_dl) } {
         provide { BabDeadlineAgentHttp(6_000_000_000u64) } {
-            match bab_marrow_wait_and_sample_frame(3u32, mut out) {
+            match bab_marrow_wait_and_sample_frames(300u32, mut out) {
                 .Err(e) => assert e.contains("HTTP 408"),
                 .Ok(_) => assert false,
             }
@@ -4819,8 +4856,69 @@ test "bench_ab_marrow_wait_requires_http_200_before_sampling" {
     }
     let reqs_dl: Vec<BabMockReq> = bab_mock_http_reqs(s_dl)
     assert reqs_dl.len() == 1u64
-    bab_assert_wait_req_bounded(reqs_dl[0u64], 1u64, 5000u64, 5000u32)
-    assert out.frame_deltas_ns.len() == 1u64
+    bab_assert_wait_req_bounded(reqs_dl[0u64], 300u64, 5000u64, 5000u32)
+    assert out.frame_deltas_ns.len() == 3u64
+
+    // Requests exceeding BAB_MARROW_BENCH_CHUNK_FRAMES (4096) split cleanly into consecutive chunks.
+    let big_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40000u64)
+    big_body.push_str("{\"frame_ns\":[")
+    let bi: u32 = 0u32
+    while bi < BAB_MARROW_BENCH_CHUNK_FRAMES {
+        if bi > 0u32 { big_body.push_byte(',') }
+        big_body.push_str("2000000")
+        bi += 1u32
+    }
+    big_body.push_str("]}")
+    let big_str: str = bytes_to_str_lossy(big_body)
+    let s_chk = bab_mock_http_new([
+        bab_mock_resp_ok(200u32, "{\"ok\":true,\"frame\":5096}"),
+        bab_mock_resp_ok(200u32, big_str),
+        bab_mock_resp_ok(200u32, "{\"ok\":true,\"frame\":5098}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ns\":[3000000,4000000],\"draw_calls\":18}"),
+    ])
+    defer std.sync.Shared.release_mutex(move s_chk)
+    let out_chk: BabRunSessionOut = bab_empty_session_out()
+    provide { BabMockAgentHttp(s_chk) } {
+        assert bab_marrow_wait_and_sample_frames(BAB_MARROW_BENCH_CHUNK_FRAMES + 2u32, mut out_chk) is .Ok(_)
+    }
+    let reqs_chk: Vec<BabMockReq> = bab_mock_http_reqs(s_chk)
+    assert reqs_chk.len() == 4u64
+    assert reqs_chk[1u64].path == "/bench?frames=4096&since=1000&until=5096"
+    assert reqs_chk[3u64].path == "/bench?frames=2&since=5096&until=5098"
+    assert out_chk.frame_deltas_ns.len() == (BAB_MARROW_BENCH_CHUNK_FRAMES + 2u32).to_u64()
+    assert out_chk.frame_deltas_ns[BAB_MARROW_BENCH_CHUNK_FRAMES.to_u64()] == 3000000.0f64
+    assert out_chk.frame_deltas_ns[(BAB_MARROW_BENCH_CHUNK_FRAMES + 1u32).to_u64()] == 4000000.0f64
+    assert out_chk.draw_calls == .Some(18.0f64)
+}
+
+test "bench_ab_settle_alignment_and_query_path_helpers" {
+    assert BENCH_AB_DEFAULT_SETTLE_MS == 4000u32
+    assert bab_marrow_bench_query_path(300u32, .Some(420u64)) == "/bench?frames=300&since=120&until=420"
+    assert bab_marrow_bench_query_path(300u32, .Some(100u64)) == "/bench?frames=300&since=0&until=100"
+    assert bab_marrow_bench_query_path(300u32, .None) == "/bench?frames=300"
+
+    // Settle sleep slicing clamps to 200 ms, remaining settle, and deadline; fails once deadline reached.
+    assert bab_settle_next_sleep_ms(5_000_000_000u64, 5_000_000_000u64, 10_000_000_000u64) == .Ok(0u64)
+    assert bab_settle_next_sleep_ms(6_000_000_000u64, 5_000_000_000u64, 5_500_000_000u64) == .Ok(0u64)
+    assert bab_settle_next_sleep_ms(1_000_000_000u64, 5_000_000_000u64, 10_000_000_000u64) == .Ok(200u64)
+    assert bab_settle_next_sleep_ms(4_950_000_000u64, 5_000_000_000u64, 10_000_000_000u64) == .Ok(50u64)
+    assert bab_settle_next_sleep_ms(4_999_500_000u64, 5_000_000_000u64, 10_000_000_000u64) == .Ok(1u64)
+    assert bab_settle_next_sleep_ms(4_900_000_000u64, 6_000_000_000u64, 4_935_000_000u64) == .Ok(35u64)
+    match bab_settle_next_sleep_ms(5_000_000_000u64, 6_000_000_000u64, 5_000_000_000u64) {
+        .Err(e) => assert e.contains("deadline"),
+        .Ok(_) => assert false,
+    }
+
+    // bab_parse_frame_ns_array filters invalid/non-positive entries and rejects missing/non-array fields.
+    let parsed: Vec<f64> = Vec.new<f64>()
+    let raw_ok: [u8] = "{\"frame_ns\":[1000,0,-5,\"bad\",2500]}"
+    assert bab_parse_frame_ns_array(std.json.Cursor.new(raw_ok), mut parsed)
+    assert parsed.len() == 2u64 && parsed[0u64] == 1000.0f64 && parsed[1u64] == 2500.0f64
+    let parsed_bad: Vec<f64> = Vec.new<f64>()
+    let raw_str: [u8] = "{\"frame_ns\":\"nope\"}"
+    let raw_miss: [u8] = "{}"
+    assert !bab_parse_frame_ns_array(std.json.Cursor.new(raw_str), mut parsed_bad)
+    assert !bab_parse_frame_ns_array(std.json.Cursor.new(raw_miss), mut parsed_bad)
 }
 
 test "bench_ab_cpu_probe_unavailable_fails_idle_gate" {

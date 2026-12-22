@@ -2910,3 +2910,199 @@ test "unmatched slider action for button expires after next complete frame and u
         assert remove_tree_ok(tmp_dir)
     }
 }
+
+priv fn test_read_frame_ns(body: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let _ok: bool = try {
+        let fc: std.json.Cursor = c.field("frame_ns")?
+        let it: std.json.Cursor = fc
+        while true {
+            match it.next_elem()? {
+                .Some(ec) => out.push(ec.as_u64()?),
+                .None => break,
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_poll_record_bench_frame(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    mut gpu_ctx: gpu.GpuPipeline,
+) -> u32 needs { MockIpc, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+    poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+}
+
+test "bench frame_ns ring records HF_DT_SEC keyed by HF_FRAME_INDEX, filters, wraps, and allocates zero" {
+    let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
+    defer gl_api.mock_gl_close(move gl_s)
+    let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41290i32, 9101u64)
+    defer mock_ipc_close(move ipc_s)
+    provide {
+        gl_api.MockGlDispatch(gl_s),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemRandom,
+        std.sys.SystemClock,
+    } {
+        provide { MockIpcBackend(ipc_s) } {
+            let tmp_dir: str = test_temp_dir("agent-test-bench-ring")
+            let _pre: bool = remove_tree_ok(tmp_dir)
+            let srv: AgentServer = start_server_with_ipc(tmp_dir, "1.21.1", 0u32)
+            assert srv.ready
+            let frame: wire.HostFrame = make_frame()
+            let ui_ctx: ui.UiContext = ui.UiContext.new()
+            let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+
+            // 1. Empty server exposes an empty frame_ns array.
+            let (st0, b0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench", 1u64, "")
+            assert st0 == 200u16
+            assert test_read_frame_ns(b0).len() == 0u64
+
+            // 2. Non-positive and non-finite HF_DT_SEC values are ignored without poisoning frame_idx.
+            let bad_dts: [f32; 5] = [0.0f32, -0.005f32, 0.0f32 / 0.0f32, 1.0f32 / 0.0f32, -1.0f32 / 0.0f32]
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 1u64)
+            for bd in bad_dts {
+                wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, bd)
+                assert hot_poll_record_bench_frame(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+            }
+            let (_, b_empty) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench", 2u64, "")
+            assert test_read_frame_ns(b_empty).len() == 0u64
+
+            // 3. Same frame_idx (1) records once a valid dt appears; duplicate and stale indices are skipped.
+            wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, 0.004f32)
+            assert hot_poll_record_bench_frame(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+            wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, 0.008f32)
+            assert hot_poll_record_bench_frame(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 0u64)
+            wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, 0.002f32)
+            assert hot_poll_record_bench_frame(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+
+            // 4. Sub-nanosecond positive dt clamps to 1 ns; >60 s clamps to 60_000_000_000 ns.
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 2u64)
+            wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, 1.0e-12f32)
+            assert hot_poll_record_bench_frame(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 3u64)
+            wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, 120.0f32)
+            assert hot_poll_record_bench_frame(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+
+            let (_, b_clamp) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench", 3u64, "")
+            let ns_clamp: Vec<u64> = test_read_frame_ns(b_clamp)
+            assert ns_clamp.len() == 3u64
+            assert ns_clamp[0u64] == 4_000_000u64
+            assert ns_clamp[1u64] == 1u64
+            assert ns_clamp[2u64] == 60_000_000_000u64
+
+            // 5. POST /wait {"frames":3} at frame 10 records 11, 12, 13; since/until excludes 10 and post-wait 20.
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 10u64)
+            wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, 0.001f32)
+            let wreq: Vec<u8> = make_req("POST", "/wait", srv.port, srv.token, "", "{\"frames\":3,\"timeout_ms\":5000}")
+            mock_ipc_enqueue(ipc_s, 21i32, wreq.view_of())
+            assert poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 1u32
+            assert mock_ipc_take_resp(ipc_s, 21i32) is .None
+
+            let dts_w: [f32; 3] = [0.004f32, 0.005f32, 0.006f32]
+            let wi: u64 = 0u64
+            while wi < 3u64 {
+                wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 11u64 + wi)
+                wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, dts_w[wi])
+                let _p: u32 = if wi < 2u64 {
+                    hot_poll_record_bench_frame(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+                } else {
+                    poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+                }
+                wi += 1u64
+            }
+            let .Some(wresp) = mock_ipc_take_resp(ipc_s, 21i32) else {
+                assert false
+                stop_server_with_ipc(mut srv)
+                return
+            }
+            let (wst, _wh, wb) = split_resp(wresp.view_of())
+            assert wst == 200u16
+            assert wb == "{\"ok\":true,\"frame\":13}"
+
+            // Post-wait idle-wake frame 20 must be excluded by until=13.
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 20u64)
+            wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, 0.016f32)
+            assert hot_poll_record_bench_frame(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+
+            let (st_w, b_w) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench?frames=3&since=10&until=13", 4u64, "")
+            assert st_w == 200u16
+            let ns_w: Vec<u64> = test_read_frame_ns(b_w)
+            assert ns_w.len() == 3u64
+            assert ns_w[0u64] == 4_000_000u64
+            assert ns_w[1u64] == 5_000_000u64
+            assert ns_w[2u64] == 6_000_000u64
+
+            // Query param variations: frames=2, frames=0, empty values, and invalid bad_query (400).
+            let (st_2, b_2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench?frames=2&until=13", 5u64, "")
+            assert st_2 == 200u16
+            let ns_2: Vec<u64> = test_read_frame_ns(b_2)
+            assert ns_2.len() == 2u64 && ns_2[0u64] == 5_000_000u64 && ns_2[1u64] == 6_000_000u64
+
+            let (st_z, b_z) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench?frames=0", 6u64, "")
+            assert st_z == 200u16 && test_read_frame_ns(b_z).len() == 0u64
+
+            let (st_ev, b_ev) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench?frames=&since=&until=", 7u64, "")
+            assert st_ev == 200u16 && test_read_frame_ns(b_ev).len() == 8u64
+
+            let (st_b1, b_b1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench?frames=abc", 8u64, "")
+            assert st_b1 == 400u16 && b_b1 == "{\"error\":\"bad_query\"}"
+            let (st_b2, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench?since=-1", 9u64, "")
+            assert st_b2 == 400u16
+            let (st_b3, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench?until=99x", 10u64, "")
+            assert st_b3 == 400u16
+
+            // 6. Wrap-around past MAX_BENCH_FRAMES stays zero-alloc and preserves exact chronological order.
+            let total: u64 = MAX_BENCH_FRAMES + 5u64
+            let k: u64 = 0u64
+            while k < total {
+                let fid: u64 = 100u64 + k
+                let dt_s: f32 = if k % 2u64 == 0u64 { 0.002f32 } else { 0.004f32 }
+                wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, fid)
+                wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, dt_s)
+                assert hot_poll_record_bench_frame(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+                k += 1u64
+            }
+            let (st_all, b_all) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench", 11u64, "")
+            assert st_all == 200u16
+            let ns_all: Vec<u64> = test_read_frame_ns(b_all)
+            assert ns_all.len() == MAX_BENCH_FRAMES
+            // Oldest retained entry is k = 5 (odd -> 4 ms), newest is k = total - 1 = MAX_BENCH_FRAMES + 4 (even -> 2 ms).
+            assert ns_all[0u64] == 4_000_000u64
+            assert ns_all[MAX_BENCH_FRAMES - 1u64] == 2_000_000u64
+
+            let tail_end: u64 = 100u64 + total - 1u64
+            let (st_t, b_t) = send_pure(
+                mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET",
+                "/bench?frames=3&since=${tail_end - 3u64}&until=${tail_end}", 12u64, "",
+            )
+            assert st_t == 200u16
+            let ns_t: Vec<u64> = test_read_frame_ns(b_t)
+            assert ns_t.len() == 3u64
+            assert ns_t[0u64] == 2_000_000u64
+            assert ns_t[1u64] == 4_000_000u64
+            assert ns_t[2u64] == 2_000_000u64
+
+            // 7. stop_server resets recorded samples cleanly.
+            let saved_port: u32 = srv.port
+            stop_server_with_ipc(mut srv)
+            assert srv.bench_frame_ns.len() == 0u64
+            assert srv.bench_frame_ids.len() == 0u64
+            assert srv.bench_frame_head == 0u64
+            assert !srv.bench_has_last_frame
+            srv.port = saved_port
+            let (st_clr, b_clr) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench", 13u64, "")
+            assert st_clr == 200u16 && test_read_frame_ns(b_clr).len() == 0u64
+            assert remove_tree_ok(tmp_dir)
+        }
+    }
+}
