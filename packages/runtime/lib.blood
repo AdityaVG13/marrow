@@ -1409,6 +1409,16 @@ priv fn rt_set_bridge_current_event(ev: marrow.EventContext) needs { RtC } {
     std.hot.box_put<HostBridge>(bh, move b)
 }
 
+priv fn rt_clear_bridge_port_bus() needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    world_mirror.PortBus.clear(mut b.port_bus)
+}
+
 priv fn rt_sync_bridge_pose_and_screen(core: RuntimeCore) needs { RtC } {
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
@@ -2063,6 +2073,10 @@ priv fn drain_agent_actions(
             let mi: u64 = 0u64
             while mi < mouse_events.len() {
                 let ev: agent.PendingMouse = mouse_events[mi]
+                if !std.f32.is_finite(ev.x) || !std.f32.is_finite(ev.y) {
+                    mi += 1u64
+                    continue
+                }
                 let btn: u8 = if ev.button == 1u8 {
                     wire.SYNTH_MOUSE_BUTTON_RIGHT
                 } else if ev.button == 2u8 {
@@ -2078,8 +2092,8 @@ priv fn drain_agent_actions(
                     wire.SYNTH_MOUSE_ACTION_UP
                 }
                 let cmd: wire.SynthMouseCmd = wire.SynthMouseCmd {
-                    x: if std.f32.is_finite(ev.x) { ev.x } else { 0.0f32 },
-                    y: if std.f32.is_finite(ev.y) { ev.y } else { 0.0f32 },
+                    x: ev.x,
+                    y: ev.y,
                     button: btn,
                     action: act,
                     flags: wire.SYNTH_MOUSE_FLAG_FRAMEBUFFER,
@@ -2230,7 +2244,7 @@ priv fn ensure_ember_init(mut mods: BuiltinMods, bh: u64) needs { sys.SysC, RtC 
     }
     set_active_mod_id("ember")
     provide { RuntimeHost(bh) } {
-        ember.on_init(mut mods.ember)
+        ember.legacy_on_init(mut mods.ember)
     }
     mods.ember_inited = true
 }
@@ -2789,6 +2803,19 @@ priv fn is_valid_mc_font_nonlatin_dims(w: u32, h: u32) -> bool {
         return false
     }
     h >= (w / 16u32) * 9u32
+}
+
+priv fn try_register_mc_font_json(mut ctx: ui.UiContext, id: str, json_bytes: [u8]) -> bool {
+    if json_bytes.len() == 0u64 || json_bytes.len() > MAX_MC_FONT_JSON_BYTES {
+        return false
+    }
+    let res = try {
+        ui.register_font_json(mut ctx.font_bridge, id, json_bytes)?
+    }
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
 }
 
 priv fn try_load_mc_default_font_json(mut ctx: ui.UiContext, json_bytes: [u8]) -> bool {
@@ -4658,7 +4685,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             set_active_mod_id("siphon")
             let tm: u64 = std.sys.Clock.now()
             provide { RuntimeHost(bh) } {
-                siphon.on_client_tick(mut mods.siphon)
+                siphon.legacy_on_client_tick(mut mods.siphon)
             }
             record_mod_timing(mut core, 4u32, tm, std.sys.Clock.now(), false)
         }
@@ -4667,7 +4694,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             set_active_mod_id("ember")
             let tm: u64 = std.sys.Clock.now()
             provide { RuntimeHost(bh) } {
-                ember.on_client_tick(mut mods.ember)
+                ember.legacy_on_client_tick(mut mods.ember)
             }
             record_mod_timing(mut core, EMBER_MOD_SLOT, tm, std.sys.Clock.now(), false)
         }
@@ -4732,7 +4759,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             set_active_mod_id("siphon")
             let tm: u64 = std.sys.Clock.now()
             provide { RuntimeHost(bh) } {
-                siphon.on_server_tick(mut mods.siphon)
+                siphon.legacy_on_server_tick(mut mods.siphon)
             }
             record_mod_timing(mut core, 4u32, tm, std.sys.Clock.now(), false)
         }
@@ -4741,7 +4768,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             set_active_mod_id("ember")
             let tm: u64 = std.sys.Clock.now()
             provide { RuntimeHost(bh) } {
-                ember.on_server_tick(mut mods.ember)
+                ember.legacy_on_server_tick(mut mods.ember)
             }
             record_mod_timing(mut core, EMBER_MOD_SLOT, tm, std.sys.Clock.now(), false)
         }
@@ -5190,7 +5217,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 let cx: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_PLAYER_BLOCK_POS) >> 4i32
                 let cz: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_PLAYER_BLOCK_POS + 8u64) >> 4i32
                 provide { RuntimeWorld(bh) } {
-                    siphon.on_chunk_gen(mut mods.siphon, cx, cz)
+                    siphon.legacy_on_chunk_gen(mut mods.siphon, cx, cz)
                 }
             }
             if want_dyn {
@@ -5250,6 +5277,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
         }
     } else if hook_bit == wire.HOOK_WORLD_LOAD {
+        rt_clear_bridge_port_bus()
         if core.world_dir.len() > 0u64 {
             commit_bridge_live_world(mut core)
             let wdir: str = core.world_dir.clone()
@@ -6424,6 +6452,23 @@ priv fn apply_config_inner(
         core.mc_font_nonlatin_w = img.width
         core.mc_font_nonlatin_h = img.height
         core.mc_font_nonlatin_rgba = move img.pixels
+    } else if key == "ui.mc_font_include_default_json_hex" {
+        let .Some(json_bytes) = decode_hex_strict(val, MAX_MC_FONT_JSON_BYTES) else {
+            return -2i32
+        }
+        let uh_f: u64 = ui_handle()
+        if uh_f != 0u64 {
+            let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
+            let ok_inc: bool = try_register_mc_font_json(
+                mut ctx_f,
+                "minecraft:include/default",
+                json_bytes.view_of(),
+            )
+            std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
+            if !ok_inc {
+                return -2i32
+            }
+        }
     } else if key == "ui.mc_font_default_json" || key == "ui.mc_font_default_json_hex" {
         let json_bytes: Vec<u8> = if key == "ui.mc_font_default_json_hex" {
             let .Some(dec) = decode_hex_strict(val, MAX_MC_FONT_JSON_BYTES) else {
@@ -6547,6 +6592,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
     }
     let max_val_bytes: u64 = if key == "ui.mc_font_ascii_hex"
         || key == "ui.mc_font_nonlatin_hex"
+        || key == "ui.mc_font_include_default_json_hex"
         || key == "ui.mc_font_default_json_hex"
         || key == "ui.mc_font_default_json"
         || key == "ui.vanilla_catalog_vcat_hex"

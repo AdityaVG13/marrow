@@ -8607,6 +8607,21 @@ test "w9_int1_synth_mouse_emission_and_panel_gate" {
             assert d3.x == 300.0f32 && d3.y == 120.0f32 && d3.button == 1u8 && d3.action == wire.SYNTH_MOUSE_ACTION_MOVE
             assert dual_ring_cmd_pop(sc, mut scratch) is .None
 
+            // 2b. Non-finite mouse coordinates are skipped instead of clamped to 0.0; subsequent finite events still emit.
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: std.f32.NAN, y: 10.0f32, button: 0u8, action: agent.MOUSE_ACTION_DOWN })
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 10.0f32, y: std.f32.NAN, button: 0u8, action: agent.MOUSE_ACTION_DOWN })
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: std.f32.INFINITY, y: 10.0f32, button: 0u8, action: agent.MOUSE_ACTION_MOVE })
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 10.0f32, y: -std.f32.INFINITY, button: 0u8, action: agent.MOUSE_ACTION_UP })
+            c0.agent.pending_mouse.push(agent.PendingMouse { x: 12.0f32, y: 34.0f32, button: 2u8, action: agent.MOUSE_ACTION_DOWN })
+            assert drain_agent_actions(mut c0, mut m0)
+            let .Some((op_ok, _fl_ok, l_ok)) = dual_ring_cmd_pop(cc, mut scratch) else { assert false; return }
+            assert op_ok == wire.CMD_SYNTH_MOUSE && l_ok == 16u32
+            let .Some(d_ok) = wire.decode_cmd_synth_mouse(scratch[0u64..16u64]) else { assert false; return }
+            assert d_ok.x == 12.0f32 && d_ok.y == 34.0f32 && d_ok.button == 2u8 && d_ok.action == wire.SYNTH_MOUSE_ACTION_DOWN
+            assert dual_ring_cmd_pop(cc, mut scratch) is .None
+            assert dual_ring_cmd_pop(sc, mut scratch) is .None
+            assert c0.cmd_ring_dropped == 0u64
+
             // 3. Open Bloodstream drawer or active Marrow screen suppresses CMD_SYNTH_MOUSE.
             m0.bloodstream.drawer_open = true
             c0.agent.pending_mouse.push(agent.PendingMouse { x: 10.0f32, y: 10.0f32, button: 0u8, action: agent.MOUSE_ACTION_DOWN })
@@ -9258,6 +9273,20 @@ test "v13_mc_font_default_json_reference_providers" {
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:default\"}]}") == -2i32
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"}]}junk") == -2i32
 
+        // ui.mc_font_include_default_json_hex rejects bad hex/JSON and registers valid minecraft:include/default.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "") == -2i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "zz") == -2i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "abc") == -2i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "7b626164") == -2i32
+        let inc_json: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":4}}]}"
+        let inc_bytes: [u8] = inc_json
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc_bytes, false)) == 0i32
+        let ref_inc_default: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}"
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", ref_inc_default) == 0i32
+        let ctx_inc: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx_inc.use_unicode_atlas
+        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+
         // Inline space provider still resolves and activates use_unicode_atlas.
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":4}}]}") == 0i32
         let ctx_ok: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
@@ -9392,6 +9421,215 @@ test "v13_rt_shader_state_and_hook_world_gbuffer" {
 
             rt_shutdown()
             assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct V15MockWorldLoadDynState {
+    pub slot: u32
+    pub stale_key: world_mirror.PortEndpointKey
+    pub new_owner: u16
+    pub calls: u32
+    pub saw_cleared: bool
+    pub rereg_ok: bool
+    pub insert_ok: bool
+}
+
+priv layer V15MockWorldLoadDyn(sh: u64): ReloadDyn needs { RtC } {
+    fn is_loaded(_slot: u32) -> i32 {
+        0i32
+    }
+    fn load_slot_ex(
+        _slot: u32,
+        _dll_bytes: [u8],
+        _shadow_bytes: [u8],
+        _expected_abi: i64,
+        _init_op: u64,
+        _init_a0: u64,
+        _init_a1: u64,
+        mut trap_out: [u8],
+    ) -> i32 {
+        mock_write_trap(mut trap_out, "")
+        -1i32
+    }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH || a1 != wire.HOOK_WORLD_LOAD {
+            return 0i64
+        }
+        let st: V15MockWorldLoadDynState = std.hot.box_take<V15MockWorldLoadDynState>(sh)
+        let match_slot: bool = slot == st.slot
+        let stale_key: world_mirror.PortEndpointKey = st.stale_key
+        let new_owner: u16 = st.new_owner
+        std.hot.box_put<V15MockWorldLoadDynState>(sh, move st)
+        if !match_slot {
+            return 0i64
+        }
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let cleared: bool = world_mirror.PortBus.len(b.port_bus) == 0u64
+            && world_mirror.PortBus.dirty_len(b.port_bus) == 0u64
+            && (world_mirror.PortBus.get_port(b.port_bus, stale_key) is .None)
+        let rereg: bool = world_mirror.PortBus.register_port(
+            mut b.port_bus,
+            stale_key,
+            new_owner,
+            world_mirror.PortAccess.Both,
+            0u64,
+            0u32,
+            0i64,
+            100i64,
+            0u32,
+        )
+        let ins: i64 = world_mirror.PortBus.insert(
+            mut b.port_bus,
+            stale_key,
+            0xC0BBE1u64,
+            0u32,
+            42i64,
+            false,
+        )
+        std.hot.box_put<HostBridge>(bh, move b)
+
+        let st2: V15MockWorldLoadDynState = std.hot.box_take<V15MockWorldLoadDynState>(sh)
+        st2.calls += 1u32
+        st2.saw_cleared = cleared
+        st2.rereg_ok = rereg
+        st2.insert_ok = ins == 42i64
+        std.hot.box_put<V15MockWorldLoadDynState>(sh, move st2)
+        0i64
+    }
+    fn retire_slot(_slot: u32) {}
+}
+
+test "v15_rt_world_load_clears_port_bus_before_dispatch" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            let dir: str = test_temp_subdir("v15-rt-pb")
+            let world_dir: str = path_join(dir, "world")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(world_dir)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert test_set_cfg(0u64, "world_dir", world_dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            let old_owner: u16 = 3u16
+            let new_owner: u16 = 9u16
+            let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(
+                0i32,
+                12i32,
+                64i32,
+                -5i32,
+                mesh.FACE_EAST,
+                world_mirror.PortDomain.Item,
+            )
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            c0.loader.slots[slot.to_u64()].active = true
+            c0.loader.slots[slot.to_u64()].enabled = true
+            c0.loader.slots[slot.to_u64()].quarantined = false
+            c0.loader.slots[slot.to_u64()].dyn_slot = slot
+            c0.loader.slots[slot.to_u64()].hooks_mask = wire.HOOK_WORLD_LOAD
+            c0.loader.active_hooks_mask = wire.HOOK_WORLD_LOAD
+            b0.mods[slot.to_u64()].id = "v15_pb_mod"
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+
+            assert rtw_port_register_for(
+                mut b0,
+                old_owner,
+                0i32,
+                12i32,
+                64i32,
+                -5i32,
+                mesh.FACE_EAST,
+                marrow.PORT_DOMAIN_ITEM,
+                marrow.PORT_ACCESS_BOTH,
+                64i64,
+            )
+            assert world_mirror.PortBus.insert(mut b0.port_bus, key, 0x57A1Eu64, 0u32, 16i64, false) == 16i64
+            assert world_mirror.PortBus.len(b0.port_bus) == 1u64
+            assert world_mirror.PortBus.dirty_len(b0.port_bus) == 1u64
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new_shared<V15MockWorldLoadDynState>(V15MockWorldLoadDynState {
+                slot: slot,
+                stale_key: key,
+                new_owner: new_owner,
+                calls: 0u32,
+                saw_cleared: false,
+                rereg_ok: false,
+                insert_ok: false,
+            })
+            defer {
+                let _ = std.hot.try_box_into_inner<V15MockWorldLoadDynState>(sh)
+            }
+
+            provide { V15MockWorldLoadDyn(sh) } {
+                let _flags: u32 = rt_dispatch_inner(f_addr, wire.HOOK_WORLD_LOAD)
+            }
+
+            let st_end: V15MockWorldLoadDynState = std.hot.box_take<V15MockWorldLoadDynState>(sh)
+            assert st_end.calls == 1u32
+            assert st_end.saw_cleared
+            assert st_end.rereg_ok
+            assert st_end.insert_ok
+            std.hot.box_put<V15MockWorldLoadDynState>(sh, move st_end)
+
+            // Endpoint registered during HOOK_WORLD_LOAD dispatch stays live after return.
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert world_mirror.PortBus.len(b1.port_bus) == 1u64
+            match world_mirror.PortBus.get_port(b1.port_bus, key) {
+                .Some(v) => {
+                    assert v.owner_mod_slot == new_owner
+                    assert v.amount == 42i64
+                }
+                .None => assert false,
+            }
+            std.hot.box_put<HostBridge>(bh, move b1)
+
+            // Switching worlds with an empty world_dir also clears port_bus; fresh registrations work after.
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c1.world_dir = ""
+            c1.loader.slots[slot.to_u64()].hooks_mask = 0u64
+            c1.loader.active_hooks_mask = 0u64
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            let _flags2: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+            let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert world_mirror.PortBus.len(b2.port_bus) == 0u64
+            assert world_mirror.PortBus.dirty_len(b2.port_bus) == 0u64
+            assert world_mirror.PortBus.get_port(b2.port_bus, key) is .None
+            assert rtw_port_register_for(
+                mut b2,
+                old_owner,
+                0i32,
+                12i32,
+                64i32,
+                -5i32,
+                mesh.FACE_EAST,
+                marrow.PORT_DOMAIN_ITEM,
+                marrow.PORT_ACCESS_BOTH,
+                128i64,
+            )
+            assert world_mirror.PortBus.len(b2.port_bus) == 1u64
+            std.hot.box_put<HostBridge>(bh, move b2)
         }
     }
 }
