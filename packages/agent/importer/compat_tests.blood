@@ -353,3 +353,143 @@ test "compat notice path filtering binary skip wrapper strip and plural loot_tab
     assert !contains_bytes(out.license_md, "NOTICE.md")
     assert pack.lookup_asset(out.clot_bytes.view_of(), "data/enderio/marrow_loot_table/blocks/legacy.json").is_some()
 }
+
+test "compat softens non-minecraft tag entries to optional across namespaces and preserves vanilla" {
+    assert is_minecraft_tag_path("data/minecraft/tags/block/sand.json")
+    assert is_minecraft_tag_path("data/minecraft/TAGS/item/planks.JSON")
+    assert !is_minecraft_tag_path("data/enderio/tags/block/sand.json")
+    assert !is_minecraft_tag_path("data/minecraft/tags/.json")
+
+    assert is_non_vanilla_tag_ref("enderio:painted_sand")
+    assert is_non_vanilla_tag_ref("#c:bricks")
+    assert !is_non_vanilla_tag_ref("minecraft:sand")
+    assert !is_non_vanilla_tag_ref("#minecraft:sand")
+    assert !is_non_vanilla_tag_ref("sand")
+    assert !is_non_vanilla_tag_ref("#sand")
+
+    // Bare non-minecraft entries (including non-minecraft #tag refs) become optional objects;
+    // vanilla entries and already-optional objects stay untouched, with duplicates collapsed.
+    let mixed: str = "{\"values\":[\"minecraft:sand\",\"#minecraft:smelts_to_glass\",\"sand\",\"enderio:painted_sand\",\"#c:bricks\",{\"required\":false,\"id\":\"enderio:painted_sand\"},{\"id\":\"other:opt\",\"required\":false}]}"
+    let .Some(soft) = soften_tag_json_entries(mixed, false) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(
+        soft.view_of(),
+        "{\"values\":[\"minecraft:sand\",\"#minecraft:smelts_to_glass\",\"sand\",{\"id\":\"enderio:painted_sand\",\"required\":false},{\"id\":\"#c:bricks\",\"required\":false},{\"id\":\"other:opt\",\"required\":false}]}",
+    )
+
+    // Preserves `replace` field alongside rewritten values.
+    let with_rep: str = "{\"replace\":true,\"values\":[\"enderio:painted_sand\"]}"
+    let .Some(soft_rep) = soften_tag_json_entries(with_rep, false) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(soft_rep.view_of(), "{\"replace\":true,\"values\":[{\"id\":\"enderio:painted_sand\",\"required\":false}]}")
+
+    // Pure vanilla + already-optional entries return `.None` (original bytes preserved verbatim).
+    let vanilla_only: str = "{ \"values\": [ \"minecraft:sand\", \"#minecraft:logs\", { \"id\": \"other:opt\", \"required\": false } ] }"
+    assert soften_tag_json_entries(vanilla_only, false).is_none()
+
+    // Malformed, trailing garbage, non-array `values`, and over-depth payloads fail closed (`.None`).
+    assert soften_tag_json_entries("{not json", false).is_none()
+    assert soften_tag_json_entries("{\"values\":[\"enderio:a\"]} trailing", false).is_none()
+    assert soften_tag_json_entries("{\"values\":\"enderio:a\"}", false).is_none()
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep.push_str("{\"values\":[\"enderio:a\"],\"x\":")
+    let di: u64 = 0u64
+    while di < 66u64 {
+        deep.push_byte('[')
+        di += 1u64
+    }
+    deep.push_byte('1')
+    while di > 0u64 {
+        deep.push_byte(']')
+        di -= 1u64
+    }
+    deep.push_byte('}')
+    assert soften_tag_json_entries(deep.view_of(), false).is_none()
+
+    // End-to-end across policy imports (1.21.1 and 26.1.2), multi-JAR merge, and compiled MTAG.
+    let p: ImportPolicy = ct_unwrap_policy(
+        "mod_id = all5\nlicense = MIT\nallowed_asset_ns = all5\nallowed_data_ns = minecraft, c, enderio, mekanism, refinedstorage, laserio\ndenied_prefixes = data/minecraft/, !data/minecraft/tags/\n"
+    )
+    let w1: zip.ZipWriter = zip.ZipWriter.new()
+    w1.add_file("data/minecraft/tags/block/sand.json", "{\"values\":[\"minecraft:sand\",\"enderio:painted_sand\"]}", false)?
+    w1.add_file("data/c/tags/item/ingots/iron.json", "{\"values\":[\"mekanism:ingot_osmium\"]}", false)?
+    w1.add_file("data/enderio/tags/block/glass.json", "{\"values\":[\"enderio:clear_glass\",\"#c:glass_blocks\",{\"id\":\"other:opt\",\"required\":false}]}", false)?
+    w1.add_file("data/mekanism/tags/item/muffling_center.json", "{\"values\":[\"#c:bricks\"]}", false)?
+    w1.add_file("data/refinedstorage/tags/item/cables.json", "{\"values\":[\"refinedstorage:cable\"]}", false)?
+    w1.add_file("data/laserio/tags/item/filters.json", "{\"values\":[\"laserio:filter_basic\"]}", false)?
+    let z1: Vec<u8> = w1.finish()
+
+    let out21: ImportOutput = compile_archive_with_policy(p, "1.21.1", z1.view_of(), 64u32, 32u32, 65536u64)?
+    let out26: ImportOutput = import_jar_with_compiled_sections(p, "26.1.2", z1.view_of(), 64u32, 32u32, 65536u64)?
+    let r21: [u8] = out21.clot_bytes.view_of()
+    let r26: [u8] = out26.clot_bytes.view_of()
+    assert_report_reconciles(out21.report)
+    assert_report_reconciles(out26.report)
+
+    let want_sand: str = "{\"values\":[\"minecraft:sand\",{\"id\":\"enderio:painted_sand\",\"required\":false}]}"
+    match pack.lookup_asset(r21, "data/minecraft/tags/block/sand.json") {
+        .Some(v) => assert std.bytes.eq(v, want_sand),
+        .None => assert false,
+    }
+    match pack.lookup_asset(r26, "data/minecraft/tags/block/sand.json") {
+        .Some(v) => assert std.bytes.eq(v, want_sand),
+        .None => assert false,
+    }
+    match pack.lookup_asset(r26, "data/c/tags/item/ingots/iron.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"mekanism:ingot_osmium\",\"required\":false}]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(r26, "data/enderio/tags/block/glass.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"enderio:clear_glass\",\"required\":false},{\"id\":\"#c:glass_blocks\",\"required\":false},{\"id\":\"other:opt\",\"required\":false}]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(r26, "data/mekanism/tags/item/muffling_center.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"#c:bricks\",\"required\":false}]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(r26, "data/refinedstorage/tags/item/cables.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"refinedstorage:cable\",\"required\":false}]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(r26, "data/laserio/tags/item/filters.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"laserio:filter_basic\",\"required\":false}]}"),
+        .None => assert false,
+    }
+    // Compiled MTAG still retains softened entries when `filter_known` is disabled.
+    let s10: [u8] = pack.section_slice(r26, pack.SECT_CONTENT_DEFS)
+    assert datapack.verify_mtag(s10)
+    assert datapack.tag_has(s10, .Block, datapack.id_hash("minecraft:sand"), datapack.id_hash("enderio:painted_sand"))
+
+    // Multi-JAR merged tag also softens both archives deterministically.
+    let w2: zip.ZipWriter = zip.ZipWriter.new()
+    w2.add_file("data/minecraft/tags/block/sand.json", "{\"values\":[\"mekanism:salt\"]}", false)?
+    let pair: Vec<Vec<u8>> = [clone_bytes_vec(z1.view_of()), w2.finish()]
+    let mout: ImportOutput = import_multi_jars_with_policy(p, "26.1.2", pair.view_of(), 64u32, 64u32, 65536u64, ImportCompileOptions.defaults())?
+    match pack.lookup_asset(mout.clot_bytes.view_of(), "data/minecraft/tags/block/sand.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[\"minecraft:sand\",{\"id\":\"enderio:painted_sand\",\"required\":false},{\"id\":\"mekanism:salt\",\"required\":false}]}"),
+        .None => assert false,
+    }
+
+    // `compile_archive_with_policy` on 1.21.1 (used by `marrow fuse --assets-from`) also softens non-minecraft namespaces.
+    match pack.lookup_asset(r21, "data/c/tags/item/ingots/iron.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"mekanism:ingot_osmium\",\"required\":false}]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(r21, "data/enderio/tags/block/glass.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"enderio:clear_glass\",\"required\":false},{\"id\":\"#c:glass_blocks\",\"required\":false},{\"id\":\"other:opt\",\"required\":false}]}"),
+        .None => assert false,
+    }
+
+    // Legacy untargeted `compile_archive_to_clot` also softens `data/minecraft/tags/**/*.json`.
+    let wl: zip.ZipWriter = zip.ZipWriter.new()
+    wl.add_file("data/minecraft/tags/block/sand.json", "{\"values\":[\"enderio:painted_sand\"]}", false)?
+    let out_leg: ImportOutput = compile_archive_to_clot(.LaserIo, wl.finish().view_of(), 64u32, 16u32, 65536u64)?
+    match pack.lookup_asset(out_leg.clot_bytes.view_of(), "data/minecraft/tags/block/sand.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[{\"id\":\"enderio:painted_sand\",\"required\":false}]}"),
+        .None => assert false,
+    }
+}
