@@ -2021,3 +2021,259 @@ test "rs_mtlv_tag_26_raw_item_meta_round_trip_no_duplicate_and_validation" {
     let r_dup26: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_dup26).view_of())
     assert r_dup26 is .Err { error: save.SaveError.DuplicateKey }
 }
+
+test "rs_legacy_component_migration_remaps_phase2_devices_recipes_and_patterns" {
+    let seed: RsLiveState = RsLiveState.new()
+    let dref: RsDiskRefComponent = RsDiskRefComponent {
+        disk_item_id: RS_ITEM_DISK_1K
+        uuid_hi: 0x3131u64
+        uuid_lo: 0x4242u64
+        kind_mask: storage.KIND_MASK_ITEM
+        capacity: storage.DISK_ITEM_1K
+    }
+    let .Some(leaf_raw) = rs_encode_disk_ref_mcp1(dref) else { assert false; return }
+    let disk_ck: content.CanonicalKey = rs_canonical_item_key(RS_ITEM_DISK_1K)
+    let iron_ck: content.CanonicalKey = rs_canonical_vanilla_key("iron_ingot")
+    let water_ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_FLUID, 0x9999u64)
+    let old_key: resource.ResourceKey = rs_canonical_to_resource_key(disk_ck, 7u32)
+    let tag_id: u64 = 0x5555_0000_0000_0007u64
+
+    let pat_old: RsPatternSpec = RsPatternSpec {
+        tab: RsPatternTab.Processing
+        fuzzy: false
+        recipe_id: 10u32
+        inputs: [
+            RsPatternEntry.resource(0u8, disk_ck, 7u32, 1i64),
+            RsPatternEntry.tag(1u8, content.RES_KIND_ITEM, tag_id, 2i64),
+            RsPatternEntry.resource(2u8, water_ck, 0u32, 81_000i64),
+        ]
+        outputs: [RsPatternEntry.resource(0u8, iron_ck, 7u32, 1i64)]
+        byproducts: [RsPatternEntry.resource(0u8, disk_ck, 7u32, 1i64)]
+    }
+    let .Some(pat_old_raw) = rs_encode_pattern_mcp1(pat_old) else { assert false; return }
+
+    let kept_pat_old: RsPatternSpec = RsPatternSpec {
+        tab: RsPatternTab.Crafting
+        fuzzy: false
+        recipe_id: 20u32
+        inputs: [RsPatternEntry.resource(0u8, disk_ck, 7u32, 1i64)]
+        outputs: [RsPatternEntry.resource(0u8, iron_ck, 0u32, 1i64)]
+        byproducts: []
+    }
+    let .Some(kept_pat_raw) = rs_encode_pattern_mcp1(kept_pat_old) else { assert false; return }
+
+    let dism_old: RsDismantledBlockData = RsDismantledBlockData.new(RsNodeKind.Crafter)
+    dism_old.patterns.push(RsPatternRefEntry { slot: 0u8, recipe_id: 10u32, meta_id: 8u32 })
+    let .Some(dism_raw) = rs_encode_dismantled_block_mcp1(dism_old) else { assert false; return }
+
+    let cc_old: ConfigurationCard = ConfigurationCard.empty()
+    cc_old.has_config = true
+    cc_old.snapshot.filter_count = 1u8
+    cc_old.snapshot.filters[0u64] = old_key
+    let .Some(cc_raw) = rs_encode_config_card_mcp1(cc_old) else { assert false; return }
+
+    assert component.ComponentInternTable.insert_with_id(mut seed.components, 7u32, leaf_raw.view_of())
+    assert component.ComponentInternTable.insert_with_id(mut seed.components, 8u32, pat_old_raw.view_of())
+    assert component.ComponentInternTable.insert_with_id(mut seed.components, 9u32, dism_raw.view_of())
+    assert component.ComponentInternTable.insert_with_id(mut seed.components, 10u32, cc_raw.view_of())
+    assert component.ComponentInternTable.insert_with_id(mut seed.components, 0x8000_0005u32, kept_pat_raw.view_of())
+
+    // Mounted disk + drive filter.
+    assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+    let .Some(dnid) = rs_find_node_at(seed.world.nodes, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    let d_mount: storage.StorageDisk = storage.StorageDisk.item(0xAA01u64, 0xBB01u64, storage.DISK_ITEM_1K)
+    assert storage.StorageDisk.insert(mut d_mount, old_key, 11i64, false).stored == 11i64
+    resource.ResourceFilter.add_key(mut d_mount.filter, old_key)
+    assert RsWorld.mount_drive_disk(mut seed.world, dnid, 0u64, move d_mount)
+    let dpi: u64 = seed.world.nodes.payload_idx[dnid.to_u64()].to_u64()
+    resource.ResourceFilter.add_key(mut seed.world.nodes.drive_filter[dpi], old_key)
+
+    // Importer/Exporter regulators and Interface export config.
+    let imp_inv: resource.Inventory = resource.Inventory.new(1u64, 64i64)
+    let exp_inv: resource.Inventory = resource.Inventory.new(1u64, 64i64)
+    seed.ext_invs.push(move imp_inv)
+    seed.ext_invs.push(move exp_inv)
+    let imp_nid: u32 = RsNodePool.add_importer(mut seed.world.nodes, 0i32, 1i32, 64i32, 0i32, 0u8, 0u32)
+    let exp_nid: u32 = RsNodePool.add_exporter(mut seed.world.nodes, 0i32, 2i32, 64i32, 0i32, 0u8, 1u32)
+    let if_nid: u32 = RsNodePool.add_interface(mut seed.world.nodes, 0i32, 3i32, 64i32, 0i32)
+    let imp_pi: u64 = seed.world.nodes.payload_idx[imp_nid.to_u64()].to_u64()
+    let exp_pi: u64 = seed.world.nodes.payload_idx[exp_nid.to_u64()].to_u64()
+    let if_pi: u64 = seed.world.nodes.payload_idx[if_nid.to_u64()].to_u64()
+    seed.world.nodes.imp_regulators[imp_pi][0u64] = RegulatorSlot { key: old_key, amount: 2i64, match_meta: true }
+    seed.world.nodes.exp_regulators[exp_pi][0u64] = RegulatorSlot { key: old_key, amount: 5i64, match_meta: true }
+    seed.world.nodes.iface_export_cfg[if_pi][0u64] = .Some(resource.stack_new(old_key, 1i64))
+
+    // Phase 2: exact-match monitor, disk manipulator (filter + input/output disks), detector, constructor, destructor.
+    let mon: StorageMonitor = StorageMonitor.new(old_key, false)
+    mon.amount = 11i64
+    seed.phase2.monitors.push(mon)
+    let dm: DiskManipulator = DiskManipulator.new(DiskManipMode.InsertIntoNet)
+    resource.ResourceFilter.add_key(mut dm.filter, old_key)
+    let dm_in: storage.StorageDisk = storage.StorageDisk.item(0xCC01u64, 0xDD01u64, storage.DISK_ITEM_1K)
+    assert storage.StorageDisk.insert(mut dm_in, old_key, 3i64, false).stored == 3i64
+    resource.ResourceFilter.add_key(mut dm_in.filter, old_key)
+    assert DiskManipulator.put_input(mut dm, 0u64, move dm_in).is_none()
+    let dm_out: storage.StorageDisk = storage.StorageDisk.item(0xCC02u64, 0xDD02u64, storage.DISK_ITEM_1K)
+    assert storage.StorageDisk.insert(mut dm_out, old_key, 4i64, false).stored == 4i64
+    assert DiskManipulator.put_output(mut dm, 0u64, move dm_out).is_none()
+    seed.phase2.manipulators.push(move dm)
+    seed.phase2.detectors.push(Detector.new(DetectorMode.Above, 0i64, old_key))
+    let cplan: ConstructorPlan = ConstructorPlan {
+        dim: 0i32, x: 4i32, y: 64i32, z: 0i32, facing: BlockFacing.North,
+        key: old_key, count: 1i64, mode: ConstructorMode.DropItem, autocraft: false
+    }
+    let dplan: DestructorPlan = DestructorPlan {
+        dim: 0i32, x: 5i32, y: 64i32, z: 0i32, facing: BlockFacing.North,
+        key: old_key, pickup_items: true, silk_touch: false, fortune_level: 0u8
+    }
+    seed.phase2.constructors.push(cplan)
+    seed.phase2.destructors.push(dplan)
+    seed.emitted_constructors.push(cplan)
+    seed.emitted_destructors.push(dplan)
+
+    // Recipes: non-tag input and output remap; tag input with colliding bit pattern stays unchanged.
+    let ins: [craft.Ingredient; 2] = [
+        craft.Ingredient.item(old_key.bits, 1i64),
+        craft.Ingredient.tag(old_key.bits, 2i64),
+    ]
+    let outs: [craft.Output; 1] = [craft.Output.guaranteed(old_key.bits, 1i64)]
+    let _: u32 = craft.RecipeIndex.add_recipe(mut seed.world.recipes, 100u32, craft.RecipeKind.Processing, 1u32, 20u32, 10i64, 0i16, ins, outs, "disk_proc")
+    craft.RecipeIndex.build(mut seed.world.recipes)
+
+    seed.world.dispatched_items.push((old_key.bits, 2i64))
+    seed.world.overflow_items.push((old_key.bits, 1i64))
+    seed.world.ext_withdrawal_shortfalls.push((old_key.bits, 1i64))
+    let _: u32 = GridView.upsert_entry(mut seed.grid, storage.GridEntry {
+        key_bits: old_key.bits
+        id: resource.key_id(old_key)
+        count: 11i64
+        recent_tick: 5u64
+        name: "LegacyDisk"
+        mod_id: "refinedstorage"
+        tags: Vec.new<str>()
+        tooltip: ""
+    })
+
+    let blob: Vec<u8> = encode_rs_live_save(seed)
+    let res: Result<RsLiveState, save.SaveError> = try decode_rs_live_save(blob.view_of())
+    let .Ok(dec) = res else { assert false; return }
+
+    assert !component.ComponentInternTable.contains(dec.components, 7u32)
+    assert !component.ComponentInternTable.contains(dec.components, 8u32)
+    assert !component.ComponentInternTable.contains(dec.components, 9u32)
+    assert !component.ComponentInternTable.contains(dec.components, 10u32)
+    let .Some(new_7) = component.ComponentInternTable.lookup_id_by_bytes(dec.components, leaf_raw.view_of()) else { assert false; return }
+    assert new_7 >= component.BLOOD_META_ID_MIN && new_7 != 0x8000_0005u32
+    let new_key: resource.ResourceKey = rs_canonical_to_resource_key(disk_ck, new_7)
+
+    // Mounted disk and exact-match monitor agree on the migrated key and count.
+    assert storage.StorageNetwork.get(dec.world.storage, old_key) == 0i64
+    assert storage.StorageNetwork.get(dec.world.storage, new_key) == 11i64
+    assert dec.world.nodes.drive_filter[dpi].keys[0u64].bits == new_key.bits
+    assert dec.world.nodes.imp_regulators[imp_pi][0u64].key.bits == new_key.bits
+    assert dec.world.nodes.exp_regulators[exp_pi][0u64].key.bits == new_key.bits
+    assert dec.world.nodes.iface_export_cfg[if_pi][0u64] == .Some(resource.stack_new(new_key, 1i64))
+    assert dec.phase2.monitors[0u64].key.bits == new_key.bits
+    assert dec.phase2.monitors[0u64].amount == 11i64
+    let mon_check: StorageMonitor = dec.phase2.monitors[0u64]
+    let _: bool = StorageMonitor.refresh(mut mon_check, dec.world.storage)
+    assert mon_check.amount == 11i64
+
+    // Disk manipulator filter and embedded input/output disks remapped.
+    assert dec.phase2.manipulators[0u64].filter.keys[0u64].bits == new_key.bits
+    assert DiskManipulator.count_key(dec.phase2.manipulators[0u64], old_key) == 0i64
+    assert DiskManipulator.count_key(dec.phase2.manipulators[0u64], new_key) == 7i64
+    if dec.phase2.manipulators[0u64].input_slots[0u64] is .Some(d_in_dec) {
+        assert storage.StorageDisk.get(d_in_dec, new_key) == 3i64
+        assert d_in_dec.filter.keys[0u64].bits == new_key.bits
+    } else {
+        assert false
+    }
+    if dec.phase2.manipulators[0u64].output_slots[0u64] is .Some(d_out_dec) {
+        assert storage.StorageDisk.get(d_out_dec, new_key) == 4i64
+    } else {
+        assert false
+    }
+    assert dec.phase2.detectors[0u64].key.bits == new_key.bits
+    assert dec.phase2.constructors[0u64].key.bits == new_key.bits
+    assert dec.phase2.destructors[0u64].key.bits == new_key.bits
+    assert dec.emitted_constructors[0u64].key.bits == new_key.bits
+    assert dec.emitted_destructors[0u64].key.bits == new_key.bits
+
+    // Recipes remapped and re-indexed; tag ingredient untouched.
+    assert dec.world.recipes.ingredients.len() == 2u64
+    assert !dec.world.recipes.ingredients[0u64].is_tag && dec.world.recipes.ingredients[0u64].key_or_tag == new_key.bits
+    assert dec.world.recipes.ingredients[1u64].is_tag && dec.world.recipes.ingredients[1u64].key_or_tag == old_key.bits
+    assert dec.world.recipes.outputs[0u64].key == new_key.bits
+    let prod: Vec<u32> = Vec.new<u32>()
+    assert craft.RecipeIndex.recipes_producing(dec.world.recipes, old_key.bits, mut prod) == 0u32
+    assert craft.RecipeIndex.recipes_producing(dec.world.recipes, new_key.bits, mut prod) == 1u32
+    let used: Vec<u32> = Vec.new<u32>()
+    assert craft.RecipeIndex.recipes_using(dec.world.recipes, old_key.bits, dec.world.tags, mut used) == 0u32
+    assert craft.RecipeIndex.recipes_using(dec.world.recipes, new_key.bits, dec.world.tags, mut used) == 1u32
+
+    // Pattern payloads rewritten before interning; DismantledBlock and ConfigurationCard updated.
+    let exp_pat: RsPatternSpec = RsPatternSpec {
+        tab: RsPatternTab.Processing
+        fuzzy: false
+        recipe_id: 10u32
+        inputs: [
+            RsPatternEntry.resource(0u8, disk_ck, new_7, 1i64),
+            RsPatternEntry.tag(1u8, content.RES_KIND_ITEM, tag_id, 2i64),
+            RsPatternEntry.resource(2u8, water_ck, 0u32, 81_000i64),
+        ]
+        outputs: [RsPatternEntry.resource(0u8, iron_ck, new_7, 1i64)]
+        byproducts: [RsPatternEntry.resource(0u8, disk_ck, new_7, 1i64)]
+    }
+    let .Some(exp_pat_raw) = rs_encode_pattern_mcp1(exp_pat) else { assert false; return }
+    let .Some(new_8) = component.ComponentInternTable.lookup_id_by_bytes(dec.components, exp_pat_raw.view_of()) else { assert false; return }
+    assert new_8 >= component.BLOOD_META_ID_MIN && new_8 != new_7 && new_8 != 0x8000_0005u32
+    assert component.ComponentInternTable.lookup_id_by_bytes(dec.components, pat_old_raw.view_of()).is_none()
+
+    let exp_kept_pat: RsPatternSpec = RsPatternSpec {
+        tab: RsPatternTab.Crafting
+        fuzzy: false
+        recipe_id: 20u32
+        inputs: [RsPatternEntry.resource(0u8, disk_ck, new_7, 1i64)]
+        outputs: [RsPatternEntry.resource(0u8, iron_ck, 0u32, 1i64)]
+        byproducts: []
+    }
+    let .Some(exp_kept_raw) = rs_encode_pattern_mcp1(exp_kept_pat) else { assert false; return }
+    assert component.ComponentInternTable.lookup_id_by_bytes(dec.components, exp_kept_raw.view_of()) == .Some(0x8000_0005u32)
+
+    let exp_dism: RsDismantledBlockData = RsDismantledBlockData.new(RsNodeKind.Crafter)
+    exp_dism.patterns.push(RsPatternRefEntry { slot: 0u8, recipe_id: 10u32, meta_id: new_8 })
+    let .Some(exp_dism_raw) = rs_encode_dismantled_block_mcp1(exp_dism) else { assert false; return }
+    let .Some(new_9) = component.ComponentInternTable.lookup_id_by_bytes(dec.components, exp_dism_raw.view_of()) else { assert false; return }
+    assert new_9 >= component.BLOOD_META_ID_MIN
+
+    let exp_cc: ConfigurationCard = ConfigurationCard.empty()
+    exp_cc.has_config = true
+    exp_cc.snapshot.filter_count = 1u8
+    exp_cc.snapshot.filters[0u64] = new_key
+    let .Some(exp_cc_raw) = rs_encode_config_card_mcp1(exp_cc) else { assert false; return }
+    let .Some(new_10) = component.ComponentInternTable.lookup_id_by_bytes(dec.components, exp_cc_raw.view_of()) else { assert false; return }
+    assert new_10 >= component.BLOOD_META_ID_MIN
+
+    assert dec.world.dispatched_items[0u64].0 == new_key.bits
+    assert dec.world.overflow_items[0u64].0 == new_key.bits
+    assert dec.world.ext_withdrawal_shortfalls[0u64].0 == new_key.bits
+    let found_grid: bool = false
+    let gi: u64 = 0u64
+    while gi < dec.grid.entries.len() {
+        assert dec.grid.entries[gi].key_bits != old_key.bits
+        if dec.grid.entries[gi].key_bits == new_key.bits && dec.grid.entries[gi].name == "LegacyDisk" {
+            found_grid = true
+        }
+        gi += 1u64
+    }
+    assert found_grid
+
+    // Re-saving and re-loading is an idempotent no-op.
+    assert !rhk_remap_legacy_component_ids(mut dec)
+    let blob2: Vec<u8> = encode_rs_live_save(dec)
+    let res2: Result<RsLiveState, save.SaveError> = try decode_rs_live_save(blob2.view_of())
+    let .Ok(dec2) = res2 else { assert false; return }
+    assert component.ComponentInternTable.lookup_id_by_bytes(dec2.components, leaf_raw.view_of()) == .Some(new_7)
+    assert component.ComponentInternTable.lookup_id_by_bytes(dec2.components, exp_pat_raw.view_of()) == .Some(new_8)
+}

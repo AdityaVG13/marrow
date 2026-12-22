@@ -2235,19 +2235,33 @@ priv fn rhk_is_rs_entries_only_patch(patch: component.ComponentPatch) -> bool {
     true
 }
 
-priv fn rhk_is_container_rs_mcp1(raw: [u8]) -> bool {
+priv fn rhk_comp_remap_tier(raw: [u8]) -> u8 {
     let .Some(patch) = component.decode_patch(raw) else {
-        return false
+        return 0u8
     }
+    let tier: u8 = 0u8
     let i: u64 = 0u64
     while i < patch.entries.len() {
-        let k: str = patch.entries[i].key_id
-        if !patch.entries[i].removed && (k == RS_MCP1_KEY_PORTABLE_GRID || k == RS_MCP1_KEY_DISMANTLED_BLOCK) {
-            return true
+        if !patch.entries[i].removed {
+            let k: str = patch.entries[i].key_id
+            let t: u8 = if k == RS_MCP1_KEY_CONFIG_CARD {
+                4u8
+            } else if k == RS_MCP1_KEY_DISMANTLED_BLOCK {
+                3u8
+            } else if k == RS_PATTERN_MCP1_KEY {
+                2u8
+            } else if k == RS_MCP1_KEY_PORTABLE_GRID {
+                1u8
+            } else {
+                0u8
+            }
+            if t > tier {
+                tier = t
+            }
         }
         i += 1u64
     }
-    false
+    tier
 }
 
 priv fn rhk_be_u16(b: [u8], off: u64) -> u16 {
@@ -2269,6 +2283,26 @@ priv fn rhk_clone_bytes(src: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move buf)
 }
 
+priv fn rhk_push_rs_nbt_byte_array_field(mut buf: std.bytes.Bytes, key_bytes: [u8], inner: [u8]) {
+    let klen: u64 = key_bytes.len()
+    let fh: [u8; 3] = [
+        7u8,
+        ((klen >> 8u64) & 0xFFu64).to_u8(),
+        (klen & 0xFFu64).to_u8(),
+    ]
+    buf.push_bytes(fh)
+    buf.push_bytes(key_bytes)
+    let blen: u32 = inner.len().to_u32()
+    let len_be: [u8; 4] = [
+        ((blen >> 24u32) & 0xFFu32).to_u8(),
+        ((blen >> 16u32) & 0xFFu32).to_u8(),
+        ((blen >> 8u32) & 0xFFu32).to_u8(),
+        (blen & 0xFFu32).to_u8(),
+    ]
+    buf.push_bytes(len_be)
+    buf.push_bytes(inner)
+}
+
 priv fn rhk_encode_rs_custom_data_nbt(inner: [u8]) -> Option<Vec<u8>> {
     let key_bytes: [u8] = RHK_CUSTOM_DATA_MCP1_KEY
     let n: u64 = inner.len()
@@ -2281,25 +2315,9 @@ priv fn rhk_encode_rs_custom_data_nbt(inner: [u8]) -> Option<Vec<u8>> {
         return .None
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(overhead + n)
-    let hdr: [u8; 6] = [
-        10u8,
-        0u8,
-        0u8,
-        7u8,
-        ((klen >> 8u64) & 0xFFu64).to_u8(),
-        (klen & 0xFFu64).to_u8(),
-    ]
-    buf.push_bytes(hdr)
-    buf.push_bytes(key_bytes)
-    let blen: u32 = n.to_u32()
-    let len_be: [u8; 4] = [
-        ((blen >> 24u32) & 0xFFu32).to_u8(),
-        ((blen >> 16u32) & 0xFFu32).to_u8(),
-        ((blen >> 8u32) & 0xFFu32).to_u8(),
-        (blen & 0xFFu32).to_u8(),
-    ]
-    buf.push_bytes(len_be)
-    buf.push_bytes(inner)
+    let root_hdr: [u8; 3] = [10u8, 0u8, 0u8]
+    buf.push_bytes(root_hdr)
+    rhk_push_rs_nbt_byte_array_field(mut buf, key_bytes, inner)
     let end_b: [u8; 1] = [0u8]
     buf.push_bytes(end_b)
     .Some(std.bytes.Bytes.into_vec(move buf))
@@ -2477,17 +2495,89 @@ priv fn rhk_nbt_find_rs_field(
     found
 }
 
+/// Validates that `raw` is a single well-formed named-root NBT `TAG_Compound` with no trailing
+/// bytes and no existing top-level field named `RHK_CUSTOM_DATA_MCP1_KEY` (of any tag type).
+priv fn rhk_nbt_validate_for_rs_insert(raw: [u8]) -> bool {
+    if raw.len() < 4u64 || raw[0u64] != 10u8 {
+        return false
+    }
+    let rlen: u64 = rhk_be_u16(raw, 1u64).to_u64()
+    if rlen > raw.len() - 3u64 {
+        return false
+    }
+    let pos: u64 = 3u64 + rlen
+    let nodes: u32 = 1u32
+    let target: [u8] = RHK_CUSTOM_DATA_MCP1_KEY
+    loop {
+        if pos >= raw.len() {
+            return false
+        }
+        let tid: u8 = raw[pos]
+        pos += 1u64
+        if tid == 0u8 {
+            return pos == raw.len()
+        }
+        if raw.len() - pos < 2u64 {
+            return false
+        }
+        let nlen: u64 = rhk_be_u16(raw, pos).to_u64()
+        pos += 2u64
+        if nlen > raw.len() - pos {
+            return false
+        }
+        let name: [u8] = raw[pos..pos + nlen]
+        pos += nlen
+        if std.bytes.eq(name, target) {
+            return false
+        }
+        if !rhk_nbt_skip_payload(raw, tid, mut pos, 1u32, mut nodes) {
+            return false
+        }
+    }
+}
+
+priv fn rhk_merge_rs_into_custom_data_nbt(existing: [u8], inner: [u8]) -> Option<Vec<u8>> {
+    if !rhk_nbt_validate_for_rs_insert(existing) {
+        return .None
+    }
+    let key_bytes: [u8] = RHK_CUSTOM_DATA_MCP1_KEY
+    let n: u64 = inner.len()
+    let klen: u64 = key_bytes.len()
+    let field_overhead: u64 = 1u64 + 2u64 + klen + 4u64
+    if n == 0u64
+        || klen > 0xFFFFu64
+        || n > component.MAX_PAYLOAD_BYTES
+        || n > RHK_I32_MAX_I64.to_u64()
+        || existing.len() > component.MAX_PAYLOAD_BYTES
+    {
+        return .None
+    }
+    let avail: u64 = component.MAX_PAYLOAD_BYTES - existing.len()
+    if avail < field_overhead || n > avail - field_overhead {
+        return .None
+    }
+    let body_end: u64 = existing.len() - 1u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(existing.len() + field_overhead + n)
+    buf.push_bytes(existing[0u64..body_end])
+    rhk_push_rs_nbt_byte_array_field(mut buf, key_bytes, inner)
+    let end_b: [u8; 1] = [0u8]
+    buf.push_bytes(end_b)
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
 /// Converts a canonical `MCP1` patch containing RS-owned keys (or `marrow:energy`) into a
 /// host-decodable canonical `MCP1` patch storing those RS bytes inside `minecraft:custom_data`
-/// under canonical named-root NBT `TAG_Byte_Array` `"marrow_rs_mcp1"`. Patches without RS/energy
-/// keys are returned unchanged.
+/// under canonical named-root NBT `TAG_Byte_Array` `"marrow_rs_mcp1"`. When a valid non-removed
+/// `minecraft:custom_data` compound already exists without `"marrow_rs_mcp1"`, inserts the wrapper
+/// before its root end tag while preserving existing fields and sibling components. Patches without
+/// RS/energy keys are returned unchanged.
 priv fn rhk_encode_host_safe_mcp1(raw: [u8]) -> Option<Vec<u8>> {
     let .Some(patch) = component.decode_patch(raw) else {
         return .None
     }
     let has_wrap: bool = false
     let all_wrap: bool = true
-    let has_custom_data: bool = false
+    let custom_data_idx: Option<u64> = .None
     let i: u64 = 0u64
     while i < patch.entries.len() {
         let e_key: str = patch.entries[i].key_id
@@ -2498,7 +2588,7 @@ priv fn rhk_encode_host_safe_mcp1(raw: [u8]) -> Option<Vec<u8>> {
             all_wrap = false
         }
         if e_key == component.KEY_CUSTOM_DATA {
-            has_custom_data = true
+            custom_data_idx = .Some(i)
         }
         i += 1u64
     }
@@ -2513,9 +2603,6 @@ priv fn rhk_encode_host_safe_mcp1(raw: [u8]) -> Option<Vec<u8>> {
         component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, nbt.view_of())
         return component.encode_patch_checked(out_patch)
     }
-    if has_custom_data {
-        return .None
-    }
     let rs_sub: component.ComponentPatch = component.ComponentPatch.new()
     let out_patch: component.ComponentPatch = component.ComponentPatch.new()
     i = 0u64
@@ -2523,7 +2610,7 @@ priv fn rhk_encode_host_safe_mcp1(raw: [u8]) -> Option<Vec<u8>> {
         let e: component.ComponentEntry = component.ComponentEntry.clone_entry(patch.entries[i])
         if !e.removed && rhk_is_rs_wrapped_entry_key(e.key_id) {
             rs_sub.entries.push(move e)
-        } else {
+        } else if e.key_id != component.KEY_CUSTOM_DATA {
             out_patch.entries.push(move e)
         }
         i += 1u64
@@ -2531,8 +2618,25 @@ priv fn rhk_encode_host_safe_mcp1(raw: [u8]) -> Option<Vec<u8>> {
     let .Some(rs_bytes) = component.encode_patch_checked(rs_sub) else {
         return .None
     }
-    let .Some(nbt) = rhk_encode_rs_custom_data_nbt(rs_bytes.view_of()) else {
-        return .None
+    let nbt: Vec<u8> = match custom_data_idx {
+        .Some(cd_i) => {
+            if patch.entries[cd_i].removed {
+                return .None
+            }
+            let .Some(merged) = rhk_merge_rs_into_custom_data_nbt(
+                patch.entries[cd_i].payload.view_of(),
+                rs_bytes.view_of(),
+            ) else {
+                return .None
+            }
+            move merged
+        },
+        .None => {
+            let .Some(fresh) = rhk_encode_rs_custom_data_nbt(rs_bytes.view_of()) else {
+                return .None
+            }
+            move fresh
+        },
     }
     component.ComponentPatch.set_key(mut out_patch, component.KEY_CUSTOM_DATA, nbt.view_of())
     component.encode_patch_checked(out_patch)
@@ -2610,7 +2714,7 @@ priv struct RhkCompEntry {
     pub id: u32
     pub rc: u32
     pub raw: Vec<u8>
-    pub is_container: bool
+    pub tier: u8
 }
 
 priv fn rhk_remap_meta_u32(remap: Map<u32, u32>, mid: u32) -> u32 {
@@ -2710,35 +2814,322 @@ priv fn rhk_remap_bag(mut bag: Vec<(u64, i64)>, remap: Map<u32, u32>) {
     }
 }
 
-priv fn rhk_rewrite_container_nested_metas(raw: [u8], remap: Map<u32, u32>, mut changed: bool) -> Option<Vec<u8>> {
-    changed = false
-    if rs_decode_portable_grid_mcp1(raw) is .Some(pg) {
-        let pg_next: RsPortableGridComponent = pg
-        let nd: u32 = rhk_remap_meta_u32(remap, pg_next.disk_meta_id)
-        if nd != pg_next.disk_meta_id {
-            pg_next.disk_meta_id = nd
-            changed = true
-            return rs_encode_portable_grid_mcp1(pg_next)
+priv fn rhk_sort_pairs_by_key(mut bag: Vec<(u64, i64)>) {
+    let i: u64 = 1u64
+    while i < bag.len() {
+        let cur: (u64, i64) = bag[i]
+        let j: u64 = i
+        while j > 0u64 && bag[j - 1u64].0 > cur.0 {
+            bag[j] = bag[j - 1u64]
+            j -= 1u64
         }
-        return .Some(rhk_clone_bytes(raw))
+        bag[j] = cur
+        i += 1u64
     }
-    if rs_decode_dismantled_block_mcp1(raw) is .Some(dism) {
-        let dism_next: RsDismantledBlockData = move dism
-        let i: u64 = 0u64
-        while i < dism_next.patterns.len() {
-            let np: u32 = rhk_remap_meta_u32(remap, dism_next.patterns[i].meta_id)
-            if np != dism_next.patterns[i].meta_id {
-                dism_next.patterns[i].meta_id = np
+}
+
+priv fn rhk_remap_disk(mut disk: storage.StorageDisk, remap: Map<u32, u32>) {
+    if rhk_remap_ledger(mut disk.ledger, remap) {
+        disk.dirty = true
+    }
+    rhk_remap_filter(mut disk.filter, remap)
+}
+
+priv fn rhk_remap_opt_disk_vec(mut slots: Vec<Option<storage.StorageDisk>>, remap: Map<u32, u32>) {
+    let n: u64 = slots.len()
+    if n == 0u64 {
+        return
+    }
+    let rev: Vec<Option<storage.StorageDisk>> = Vec.with_capacity<Option<storage.StorageDisk>>(n)
+    while slots.len() > 0u64 {
+        let popped: Option<Option<storage.StorageDisk>> = try {
+            .Some(slots.pop()?)
+        } catch {
+            std.NotFound { .. } => Option<Option<storage.StorageDisk>>.None,
+        }
+        if popped is .Some(slot) {
+            rev.push(move slot)
+        }
+    }
+    while rev.len() > 0u64 {
+        let popped: Option<Option<storage.StorageDisk>> = try {
+            .Some(rev.pop()?)
+        } catch {
+            std.NotFound { .. } => Option<Option<storage.StorageDisk>>.None,
+        }
+        if popped is .Some(slot) {
+            if slot is .Some(d) {
+                rhk_remap_disk(mut d, remap)
+                slots.push(.Some(move d))
+            } else {
+                slots.push(.None)
+            }
+        }
+    }
+}
+
+priv fn rhk_remap_config_card(mut card: ConfigurationCard, remap: Map<u32, u32>) -> bool {
+    let fc: u64 = if card.snapshot.filter_count.to_u64() > CONFIG_CARD_MAX_FILTERS {
+        CONFIG_CARD_MAX_FILTERS
+    } else {
+        card.snapshot.filter_count.to_u64()
+    }
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < fc {
+        let fk: resource.ResourceKey = card.snapshot.filters[i]
+        let nk: resource.ResourceKey = rhk_remap_key(remap, fk)
+        if nk.bits != fk.bits {
+            card.snapshot.filters[i] = nk
+            changed = true
+        }
+        i += 1u64
+    }
+    changed
+}
+
+priv fn rhk_remap_recipe_index(mut recipes: craft.RecipeIndex, remap: Map<u32, u32>) -> bool {
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < recipes.ingredients.len() {
+        let ing: craft.Ingredient = recipes.ingredients[i]
+        if !ing.is_tag && ing.key_or_tag != 0u64 {
+            let nk: u64 = rhk_remap_key_bits(remap, ing.key_or_tag)
+            if nk != ing.key_or_tag {
+                let next_ing: craft.Ingredient = ing
+                next_ing.key_or_tag = nk
+                recipes.ingredients[i] = next_ing
                 changed = true
             }
-            i += 1u64
         }
-        if changed {
-            return rs_encode_dismantled_block_mcp1(dism_next)
+        i += 1u64
+    }
+    i = 0u64
+    while i < recipes.outputs.len() {
+        let o: craft.Output = recipes.outputs[i]
+        if o.key != 0u64 {
+            let nk: u64 = rhk_remap_key_bits(remap, o.key)
+            if nk != o.key {
+                let next_o: craft.Output = o
+                next_o.key = nk
+                recipes.outputs[i] = next_o
+                changed = true
+            }
         }
+        i += 1u64
+    }
+    if changed {
+        craft.RecipeIndex.build(mut recipes)
+    }
+    changed
+}
+
+priv fn rhk_remap_grid(mut view: GridView, remap: Map<u32, u32>) {
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < view.entries.len() {
+        let kb: u64 = view.entries[i].key_bits
+        if rhk_remap_key_bits(remap, kb) != kb {
+            changed = true
+            break
+        }
+        i += 1u64
+    }
+    if !changed {
+        return
+    }
+    let old_entries: Vec<storage.GridEntry> = std.mem.replace(mut view.entries, Vec.new<storage.GridEntry>())
+    let old_flags: Vec<bool> = std.mem.replace(mut view.craftable_flags, Vec.new<bool>())
+    view.key_to_row = Map.new<u64, u32>()
+    view.craftable_keys = Map.new<u64, bool>()
+    view.index_dirty = true
+    let rev_entries: Vec<storage.GridEntry> = Vec.with_capacity<storage.GridEntry>(old_entries.len())
+    while old_entries.len() > 0u64 {
+        let popped: Option<storage.GridEntry> = try {
+            .Some(old_entries.pop()?)
+        } catch {
+            std.NotFound { .. } => Option<storage.GridEntry>.None,
+        }
+        if popped is .Some(e) {
+            rev_entries.push(move e)
+        }
+    }
+    let idx: u64 = 0u64
+    while rev_entries.len() > 0u64 {
+        let popped: Option<storage.GridEntry> = try {
+            .Some(rev_entries.pop()?)
+        } catch {
+            std.NotFound { .. } => Option<storage.GridEntry>.None,
+        }
+        let was_craft: bool = idx < old_flags.len() && old_flags[idx]
+        idx += 1u64
+        if popped is .Some(e) {
+            let nk: u64 = rhk_remap_key_bits(remap, e.key_bits)
+            e.key_bits = nk
+            match view.key_to_row.get_cloned(nk) {
+                .Some(row) => {
+                    let ru: u64 = row.to_u64()
+                    view.entries[ru].count = resource.sat_add_i64(view.entries[ru].count, e.count)
+                    if e.recent_tick > view.entries[ru].recent_tick {
+                        view.entries[ru].recent_tick = e.recent_tick
+                    }
+                    if was_craft {
+                        GridView.set_craftable(mut view, nk, true)
+                    }
+                },
+                .None => {
+                    let _: u32 = GridView.upsert_entry(mut view, move e)
+                    if was_craft {
+                        GridView.set_craftable(mut view, nk, true)
+                    }
+                },
+            }
+        }
+    }
+    GridView.search_and_sort(mut view)
+}
+
+priv fn rhk_rewrite_pattern_entries(mut entries: Vec<RsPatternEntry>, remap: Map<u32, u32>) -> bool {
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: RsPatternEntry = entries[i]
+        if !e.is_tag && e.key.kind == content.RES_KIND_ITEM && e.meta_id != 0u32 {
+            let nm: u32 = rhk_remap_meta_u32(remap, e.meta_id)
+            if nm != e.meta_id {
+                let next_e: RsPatternEntry = e
+                next_e.meta_id = nm
+                entries[i] = next_e
+                changed = true
+            }
+        }
+        i += 1u64
+    }
+    changed
+}
+
+priv fn rhk_comp_single_patch(key_id: str, payload: [u8]) -> Option<Vec<u8>> {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, key_id, payload)
+    component.encode_patch_checked(p)
+}
+
+priv fn rhk_replace_patch_entry_payload(
+    mut patch: component.ComponentPatch,
+    key_id: str,
+    encoded_sub: [u8],
+) -> bool {
+    let .Some(sub) = component.decode_patch(encoded_sub) else {
+        return false
+    }
+    let .Some(si) = component.ComponentPatch.find_key(sub, key_id) else {
+        return false
+    }
+    if sub.entries[si].removed {
+        return false
+    }
+    component.ComponentPatch.set_key(mut patch, key_id, sub.entries[si].payload.view_of())
+    true
+}
+
+priv fn rhk_rewrite_component_metas(raw: [u8], remap: Map<u32, u32>, mut changed: bool) -> Option<Vec<u8>> {
+    changed = false
+    let .Some(patch) = component.decode_patch(raw) else {
         return .Some(rhk_clone_bytes(raw))
     }
-    .Some(rhk_clone_bytes(raw))
+    let any_changed: bool = false
+    if component.ComponentPatch.find_key(patch, RS_MCP1_KEY_PORTABLE_GRID) is .Some(pgi) {
+        if !patch.entries[pgi].removed {
+            if rs_decode_portable_grid_mcp1(raw) is .Some(pg) {
+                let pg_next: RsPortableGridComponent = pg
+                let nd: u32 = rhk_remap_meta_u32(remap, pg_next.disk_meta_id)
+                if nd != pg_next.disk_meta_id {
+                    pg_next.disk_meta_id = nd
+                    let .Some(enc) = rs_encode_portable_grid_mcp1(pg_next) else {
+                        return .None
+                    }
+                    if !rhk_replace_patch_entry_payload(mut patch, RS_MCP1_KEY_PORTABLE_GRID, enc.view_of()) {
+                        return .None
+                    }
+                    any_changed = true
+                }
+            }
+        }
+    }
+    if component.ComponentPatch.find_key(patch, RS_PATTERN_MCP1_KEY) is .Some(pti) {
+        if !patch.entries[pti].removed {
+            let spec_opt: Option<RsPatternSpec> = if patch.entries.len() == 1u64 {
+                rs_decode_pattern_mcp1(raw)
+            } else {
+                match rhk_comp_single_patch(RS_PATTERN_MCP1_KEY, patch.entries[pti].payload.view_of()) {
+                    .Some(single) => rs_decode_pattern_mcp1(single.view_of()),
+                    .None => Option<RsPatternSpec>.None,
+                }
+            }
+            if spec_opt is .Some(spec) {
+                let s_next: RsPatternSpec = move spec
+                let c_in: bool = rhk_rewrite_pattern_entries(mut s_next.inputs, remap)
+                let c_out: bool = rhk_rewrite_pattern_entries(mut s_next.outputs, remap)
+                let c_byp: bool = rhk_rewrite_pattern_entries(mut s_next.byproducts, remap)
+                if c_in || c_out || c_byp {
+                    let .Some(enc) = rs_encode_pattern_mcp1(s_next) else {
+                        return .None
+                    }
+                    if !rhk_replace_patch_entry_payload(mut patch, RS_PATTERN_MCP1_KEY, enc.view_of()) {
+                        return .None
+                    }
+                    any_changed = true
+                }
+            }
+        }
+    }
+    if component.ComponentPatch.find_key(patch, RS_MCP1_KEY_DISMANTLED_BLOCK) is .Some(di) {
+        if !patch.entries[di].removed {
+            if rs_decode_dismantled_block_mcp1(raw) is .Some(dism) {
+                let dism_next: RsDismantledBlockData = move dism
+                let dc: bool = false
+                let i: u64 = 0u64
+                while i < dism_next.patterns.len() {
+                    let np: u32 = rhk_remap_meta_u32(remap, dism_next.patterns[i].meta_id)
+                    if np != dism_next.patterns[i].meta_id {
+                        dism_next.patterns[i].meta_id = np
+                        dc = true
+                    }
+                    i += 1u64
+                }
+                if dc {
+                    let .Some(enc) = rs_encode_dismantled_block_mcp1(dism_next) else {
+                        return .None
+                    }
+                    if !rhk_replace_patch_entry_payload(mut patch, RS_MCP1_KEY_DISMANTLED_BLOCK, enc.view_of()) {
+                        return .None
+                    }
+                    any_changed = true
+                }
+            }
+        }
+    }
+    if component.ComponentPatch.find_key(patch, RS_MCP1_KEY_CONFIG_CARD) is .Some(cci) {
+        if !patch.entries[cci].removed {
+            if rs_decode_config_card_mcp1(raw) is .Some(card) {
+                let card_next: ConfigurationCard = card
+                if rhk_remap_config_card(mut card_next, remap) {
+                    let .Some(enc) = rs_encode_config_card_mcp1(card_next) else {
+                        return .None
+                    }
+                    if !rhk_replace_patch_entry_payload(mut patch, RS_MCP1_KEY_CONFIG_CARD, enc.view_of()) {
+                        return .None
+                    }
+                    any_changed = true
+                }
+            }
+        }
+    }
+    if !any_changed {
+        return .Some(rhk_clone_bytes(raw))
+    }
+    changed = true
+    component.encode_patch_checked(patch)
 }
 
 priv fn rhk_remap_insert_exact(
@@ -2804,12 +3195,12 @@ priv fn rhk_remap_legacy_component_ids(mut st: RsLiveState) -> bool {
         let rc: u32 = component.ComponentInternTable.refcount(st.components, mid)
         if component.ComponentInternTable.lookup_owned(st.components, mid) is .Some((_, raw_v)) {
             let is_rs: bool = mid < component.BLOOD_META_ID_MIN && rhk_is_rs_owned_mcp1(raw_v.view_of())
-            let is_c: bool = rhk_is_container_rs_mcp1(raw_v.view_of())
+            let t: u8 = rhk_comp_remap_tier(raw_v.view_of())
             let entry: RhkCompEntry = RhkCompEntry {
                 id: mid
                 rc: if rc == 0u32 { 1u32 } else { rc }
                 raw: move raw_v
-                is_container: is_c
+                tier: t
             }
             if is_rs {
                 legacy.push(move entry)
@@ -2833,20 +3224,19 @@ priv fn rhk_remap_legacy_component_ids(mut st: RsLiveState) -> bool {
         }
         i += 1u64
     }
-    // Phase 1: insert non-container kept entries at their exact original IDs.
+    // Tier 0: insert leaf kept entries at their exact IDs, then legacy leaf RS entries into free Blood IDs.
     i = 0u64
     while i < keep.len() {
-        if !keep[i].is_container {
+        if keep[i].tier == 0u8 {
             if !rhk_remap_insert_exact(mut new_tbl, keep[i].id, keep[i].raw.view_of(), keep[i].rc) {
                 return false
             }
         }
         i += 1u64
     }
-    // Phase 2: assign non-container legacy RS entries into free Blood-range IDs (skipping reserved kept containers).
     i = 0u64
     while i < legacy.len() {
-        if !legacy[i].is_container {
+        if legacy[i].tier == 0u8 {
             let .Some(nid) = rhk_remap_intern_blood(mut new_tbl, mut reserved, mut next_blood, legacy[i].raw.view_of(), legacy[i].rc) else {
                 return false
             }
@@ -2854,69 +3244,93 @@ priv fn rhk_remap_legacy_component_ids(mut st: RsLiveState) -> bool {
         }
         i += 1u64
     }
-    // Phase 3: insert kept container entries after rewriting any nested remapped IDs.
-    i = 0u64
-    while i < keep.len() {
-        if keep[i].is_container {
-            let rw_changed: bool = false
-            let .Some(rw) = rhk_rewrite_container_nested_metas(keep[i].raw.view_of(), remap, mut rw_changed) else {
-                return false
-            }
-            if rw_changed {
-                if component.ComponentInternTable.lookup_id_by_bytes(new_tbl, rw.view_of()) is .Some(existing) {
-                    if !component.ComponentInternTable.retain_n(mut new_tbl, existing, keep[i].rc) {
-                        return false
-                    }
-                    remap.insert(keep[i].id, existing)
-                } else if !rhk_remap_insert_exact(mut new_tbl, keep[i].id, rw.view_of(), keep[i].rc) {
+    // Tiers 1..=4 (PortableGrid -> Pattern -> DismantledBlock -> ConfigurationCard): rewrite nested
+    // references before interning final canonical bytes, inserting unchanged kept entries first.
+    let tier: u8 = 1u8
+    while tier <= 4u8 {
+        i = 0u64
+        while i < keep.len() {
+            if keep[i].tier == tier {
+                let rw_changed: bool = false
+                let .Some(rw) = rhk_rewrite_component_metas(keep[i].raw.view_of(), remap, mut rw_changed) else {
                     return false
                 }
-            } else if !rhk_remap_insert_exact(mut new_tbl, keep[i].id, keep[i].raw.view_of(), keep[i].rc) {
-                return false
+                if !rw_changed {
+                    if component.ComponentInternTable.lookup_id_by_bytes(new_tbl, rw.view_of()) is .Some(existing) {
+                        if !component.ComponentInternTable.retain_n(mut new_tbl, existing, keep[i].rc) {
+                            return false
+                        }
+                        remap.insert(keep[i].id, existing)
+                    } else if !rhk_remap_insert_exact(mut new_tbl, keep[i].id, rw.view_of(), keep[i].rc) {
+                        return false
+                    }
+                }
             }
+            i += 1u64
         }
-        i += 1u64
-    }
-    // Phase 4: assign legacy RS container entries into free Blood-range IDs after rewriting nested IDs.
-    i = 0u64
-    while i < legacy.len() {
-        if legacy[i].is_container {
-            let rw_changed: bool = false
-            let .Some(rw) = rhk_rewrite_container_nested_metas(legacy[i].raw.view_of(), remap, mut rw_changed) else {
-                return false
+        i = 0u64
+        while i < keep.len() {
+            if keep[i].tier == tier {
+                let rw_changed: bool = false
+                let .Some(rw) = rhk_rewrite_component_metas(keep[i].raw.view_of(), remap, mut rw_changed) else {
+                    return false
+                }
+                if rw_changed {
+                    if component.ComponentInternTable.lookup_id_by_bytes(new_tbl, rw.view_of()) is .Some(existing) {
+                        if !component.ComponentInternTable.retain_n(mut new_tbl, existing, keep[i].rc) {
+                            return false
+                        }
+                        remap.insert(keep[i].id, existing)
+                    } else if !rhk_remap_insert_exact(mut new_tbl, keep[i].id, rw.view_of(), keep[i].rc) {
+                        return false
+                    }
+                }
             }
-            let .Some(nid) = rhk_remap_intern_blood(mut new_tbl, mut reserved, mut next_blood, rw.view_of(), legacy[i].rc) else {
-                return false
-            }
-            remap.insert(legacy[i].id, nid)
+            i += 1u64
         }
-        i += 1u64
+        i = 0u64
+        while i < legacy.len() {
+            if legacy[i].tier == tier {
+                let rw_changed: bool = false
+                let .Some(rw) = rhk_rewrite_component_metas(legacy[i].raw.view_of(), remap, mut rw_changed) else {
+                    return false
+                }
+                let .Some(nid) = rhk_remap_intern_blood(mut new_tbl, mut reserved, mut next_blood, rw.view_of(), legacy[i].rc) else {
+                    return false
+                }
+                remap.insert(legacy[i].id, nid)
+            }
+            i += 1u64
+        }
+        tier += 1u8
     }
     st.components = move new_tbl
     // Rewrite every meta_id / ResourceKey reference across st.
     let di: u64 = 0u64
     while di < st.world.storage.disks.len() {
-        if rhk_remap_ledger(mut st.world.storage.disks[di].ledger, remap) {
-            st.world.storage.disks[di].dirty = true
-        }
-        rhk_remap_filter(mut st.world.storage.disks[di].filter, remap)
+        rhk_remap_disk(mut st.world.storage.disks[di], remap)
         di += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < st.world.storage.ext_sources.len() {
+        let _: bool = rhk_remap_ledger(mut st.world.storage.ext_sources[ei].ledger, remap)
+        rhk_remap_filter(mut st.world.storage.ext_sources[ei].filter, remap)
+        ei += 1u64
+    }
+    ei = 0u64
+    while ei < st.world.nodes.ext_last_snapshot.len() {
+        rhk_remap_bag(mut st.world.nodes.ext_last_snapshot[ei], remap)
+        ei += 1u64
     }
     let hi: u64 = 0u64
     while hi < st.held_disks.len() {
-        if rhk_remap_ledger(mut st.held_disks[hi].ledger, remap) {
-            st.held_disks[hi].dirty = true
-        }
-        rhk_remap_filter(mut st.held_disks[hi].filter, remap)
+        rhk_remap_disk(mut st.held_disks[hi], remap)
         hi += 1u64
     }
     if st.portable_grid_state.disk.is_some() {
         let d_opt: Option<storage.StorageDisk> = std.mem.replace(mut st.portable_grid_state.disk, Option<storage.StorageDisk>.None)
         if d_opt is .Some(d) {
-            if rhk_remap_ledger(mut d.ledger, remap) {
-                d.dirty = true
-            }
-            rhk_remap_filter(mut d.filter, remap)
+            rhk_remap_disk(mut d, remap)
             st.portable_grid_state.disk = .Some(move d)
         }
     }
@@ -2929,6 +3343,7 @@ priv fn rhk_remap_legacy_component_ids(mut st: RsLiveState) -> bool {
         }
         ci += 1u64
     }
+    st.world.nodes.patterns_dirty = true
     ci = 0u64
     while ci < st.crafter_pattern_metas.len() {
         let s: u64 = 0u64
@@ -2939,6 +3354,25 @@ priv fn rhk_remap_legacy_component_ids(mut st: RsLiveState) -> bool {
         ci += 1u64
     }
     let ii: u64 = 0u64
+    while ii < st.world.nodes.drive_filter.len() {
+        rhk_remap_filter(mut st.world.nodes.drive_filter[ii], remap)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.world.nodes.iface_export_cfg.len() {
+        let s: u64 = 0u64
+        while s < 9u64 {
+            if st.world.nodes.iface_export_cfg[ii][s] is .Some(sk) {
+                let nk: resource.ResourceKey = rhk_remap_key(remap, sk.key)
+                if nk.bits != sk.key.bits {
+                    st.world.nodes.iface_export_cfg[ii][s] = .Some(resource.stack_new(nk, sk.amount))
+                }
+            }
+            s += 1u64
+        }
+        ii += 1u64
+    }
+    ii = 0u64
     while ii < st.world.nodes.iface_buffer.len() {
         rhk_remap_inventory(mut st.world.nodes.iface_buffer[ii], remap)
         ii += 1u64
@@ -2949,10 +3383,133 @@ priv fn rhk_remap_legacy_component_ids(mut st: RsLiveState) -> bool {
         ii += 1u64
     }
     ii = 0u64
+    while ii < st.world.nodes.imp_regulators.len() {
+        let s: u64 = 0u64
+        while s < 4u64 {
+            let reg: RegulatorSlot = st.world.nodes.imp_regulators[ii][s]
+            let nk: resource.ResourceKey = rhk_remap_key(remap, reg.key)
+            if nk.bits != reg.key.bits {
+                let next_reg: RegulatorSlot = reg
+                next_reg.key = nk
+                st.world.nodes.imp_regulators[ii][s] = next_reg
+            }
+            s += 1u64
+        }
+        ii += 1u64
+    }
+    ii = 0u64
     while ii < st.world.nodes.exp_filter.len() {
         rhk_remap_filter(mut st.world.nodes.exp_filter[ii], remap)
         ii += 1u64
     }
+    ii = 0u64
+    while ii < st.world.nodes.exp_regulators.len() {
+        let s: u64 = 0u64
+        while s < 4u64 {
+            let reg: RegulatorSlot = st.world.nodes.exp_regulators[ii][s]
+            let nk: resource.ResourceKey = rhk_remap_key(remap, reg.key)
+            if nk.bits != reg.key.bits {
+                let next_reg: RegulatorSlot = reg
+                next_reg.key = nk
+                st.world.nodes.exp_regulators[ii][s] = next_reg
+            }
+            s += 1u64
+        }
+        ii += 1u64
+    }
+    let _: bool = rhk_remap_recipe_index(mut st.world.recipes, remap)
+    if st.world.network_patterns.recipes.len() > 0u64 {
+        let _: bool = rhk_remap_recipe_index(mut st.world.network_patterns, remap)
+    }
+    ii = 0u64
+    while ii < st.world.active_tasks.len() {
+        st.world.active_tasks[ii].target_key = rhk_remap_key_bits(remap, st.world.active_tasks[ii].target_key)
+        let si: u64 = 0u64
+        while si < st.world.active_tasks[ii].steps.len() {
+            let stp: craft.CraftStep = st.world.active_tasks[ii].steps[si]
+            let nk: u64 = rhk_remap_key_bits(remap, stp.output_key)
+            if nk != stp.output_key {
+                let next_stp: craft.CraftStep = stp
+                next_stp.output_key = nk
+                st.world.active_tasks[ii].steps[si] = next_stp
+            }
+            si += 1u64
+        }
+        let ki: u64 = 0u64
+        while ki < st.world.active_tasks[ii].step_inputs.len() {
+            let pair: (u64, i64) = st.world.active_tasks[ii].step_inputs[ki]
+            let nk: u64 = rhk_remap_key_bits(remap, pair.0)
+            if nk != pair.0 {
+                st.world.active_tasks[ii].step_inputs[ki] = (nk, pair.1)
+            }
+            ki += 1u64
+        }
+        rhk_remap_bag(mut st.world.active_tasks[ii].buffer, remap)
+        rhk_remap_bag(mut st.world.active_tasks[ii].pending_outputs, remap)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.world.pending_reservations.len() {
+        st.world.pending_reservations[ii].target_key = rhk_remap_key_bits(remap, st.world.pending_reservations[ii].target_key)
+        st.world.pending_reservations[ii].last_output_key = rhk_remap_key_bits(remap, st.world.pending_reservations[ii].last_output_key)
+        rhk_remap_bag(mut st.world.pending_reservations[ii].reserved, remap)
+        rhk_sort_pairs_by_key(mut st.world.pending_reservations[ii].reserved)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.world.crafter_inflight.len() {
+        rhk_remap_bag(mut st.world.crafter_inflight[ii].pending, remap)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.world.ctor_plans.len() {
+        let cp: ConstructorPlan = st.world.ctor_plans[ii].1
+        let nk: resource.ResourceKey = rhk_remap_key(remap, cp.key)
+        if nk.bits != cp.key.bits {
+            let next_cp: ConstructorPlan = cp
+            next_cp.key = nk
+            st.world.ctor_plans[ii] = (st.world.ctor_plans[ii].0, next_cp)
+        }
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.world.emitted_constructors.len() {
+        st.world.emitted_constructors[ii].key = rhk_remap_key(remap, st.world.emitted_constructors[ii].key)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.phase2.detectors.len() {
+        st.phase2.detectors[ii].key = rhk_remap_key(remap, st.phase2.detectors[ii].key)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.phase2.manipulators.len() {
+        rhk_remap_filter(mut st.phase2.manipulators[ii].filter, remap)
+        rhk_remap_opt_disk_vec(mut st.phase2.manipulators[ii].input_slots, remap)
+        rhk_remap_opt_disk_vec(mut st.phase2.manipulators[ii].output_slots, remap)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.phase2.constructors.len() {
+        st.phase2.constructors[ii].key = rhk_remap_key(remap, st.phase2.constructors[ii].key)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.phase2.destructors.len() {
+        st.phase2.destructors[ii].key = rhk_remap_key(remap, st.phase2.destructors[ii].key)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.emitted_constructors.len() {
+        st.emitted_constructors[ii].key = rhk_remap_key(remap, st.emitted_constructors[ii].key)
+        ii += 1u64
+    }
+    ii = 0u64
+    while ii < st.emitted_destructors.len() {
+        st.emitted_destructors[ii].key = rhk_remap_key(remap, st.emitted_destructors[ii].key)
+        ii += 1u64
+    }
+    let _: bool = rhk_remap_config_card(mut st.handheld.config_card, remap)
     ii = 0u64
     while ii < st.ext_invs.len() {
         rhk_remap_inventory(mut st.ext_invs[ii], remap)
@@ -3001,12 +3558,52 @@ priv fn rhk_remap_legacy_component_ids(mut st: RsLiveState) -> bool {
         st.pending_deltas[ii].key_bits = rhk_remap_key_bits(remap, st.pending_deltas[ii].key_bits)
         ii += 1u64
     }
+    rhk_remap_bag(mut st.world.dispatched_items, remap)
     rhk_remap_bag(mut st.world.overflow_items, remap)
     rhk_remap_bag(mut st.world.ext_withdrawal_shortfalls, remap)
     rhk_remap_bag(mut st.rlh_ext_debited, remap)
+    rhk_remap_grid(mut st.grid, remap)
+    let saved_res: Vec<(resource.ResourceKey, i64)> = Vec.new<(resource.ResourceKey, i64)>()
+    let vcap: u64 = st.world.storage.view.keys.len()
+    ii = 0u64
+    while ii < vcap {
+        let kb: u64 = st.world.storage.view.keys[ii]
+        if kb != 0u64 && kb != 0xFFFF_FFFF_FFFF_FFFFu64 {
+            let rv: i64 = st.world.storage.view.reserved[ii]
+            if rv > 0i64 {
+                let nk: resource.ResourceKey = rhk_remap_key(remap, resource.key_from_bits(kb))
+                if nk.bits != kb {
+                    saved_res.push((nk, rv))
+                }
+            }
+        }
+        ii += 1u64
+    }
     storage.StorageNetwork.reconcile_view(mut st.world.storage)
+    ii = 0u64
+    while ii < saved_res.len() {
+        let rk: resource.ResourceKey = saved_res[ii].0
+        let want_r: i64 = saved_res[ii].1
+        let avail_r: i64 = storage.StorageNetwork.available(st.world.storage, rk)
+        let keep_r: i64 = if want_r < avail_r { want_r } else { avail_r }
+        if keep_r > 0i64 {
+            let _: bool = storage.StorageNetwork.reserve(mut st.world.storage, rk, keep_r)
+        }
+        ii += 1u64
+    }
     if st.world.nodes.ext_node.len() > 0u64 {
         let _: u32 = RsWorld.sync_external_storages(mut st.world, st.ext_invs.view_of())
+    }
+    ii = 0u64
+    while ii < st.phase2.monitors.len() {
+        let mk: resource.ResourceKey = st.phase2.monitors[ii].key
+        let nmk: resource.ResourceKey = rhk_remap_key(remap, mk)
+        if nmk.bits != mk.bits {
+            st.phase2.monitors[ii].key = nmk
+            let _: bool = StorageMonitor.refresh(mut st.phase2.monitors[ii], st.world.storage)
+            st.phase2.monitors[ii].dirty = true
+        }
+        ii += 1u64
     }
     rlh_sync_grid_from_storage(mut st)
     true
@@ -4033,7 +4630,13 @@ priv fn rhk_close_active_screen(mut box_val: RhkLiveBox) -> bool needs { marrow.
             && box_val.last_synced_carried_pid != 0u32
             && rhk_host_has_player(box_val.last_synced_carried_pid)
         {
-            let _: bool = rhk_sync_active_carried(mut box_val, box_val.last_synced_carried_pid)
+            if rhk_sync_active_carried(mut box_val, box_val.last_synced_carried_pid) {
+                box_val.dirty = true
+            }
+        }
+        if rhk_has_pending_carried_sync(box_val) {
+            box_val.ui_state.pending_close_screen = false
+            return false
         }
         if box_val.state.active_screen == RsActiveScreen.PortableGrid {
             rhk_save_active_handheld_if_portable(mut box_val)
@@ -4046,9 +4649,7 @@ priv fn rhk_close_active_screen(mut box_val: RhkLiveBox) -> bool needs { marrow.
         box_val.ui_state.pending_close_screen = false
         box_val.active_handheld_is_portable = false
         box_val.active_handheld_slot = RHK_NO_PLAYER_SLOT
-        box_val.has_last_synced_carried = false
-        box_val.last_synced_carried_pid = 0u32
-        box_val.last_synced_carried = storage.SlotStack.empty()
+        rhk_clear_synced_carried(mut box_val)
         rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
         let _: bool = marrow.WorldWrite.close_screen()
         box_val.dirty = true
@@ -4468,10 +5069,10 @@ priv fn rhk_handle_keybind_clear_grid(
     let has_player: bool = rhk_host_has_player(pid)
     let pulled_inv: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
     let pulled_raw: [marrow.StackHandle; 36] = [marrow.stack_handle_empty(); 36]
-    let before_storage: [i64; 36] = [0i64; 36]
+    let before_storage: RhkStorageSnap = rhk_empty_storage_snap()
     if has_player {
         rhk_pull_player_inv(pid, mut box_val.state, mut pulled_inv, mut pulled_raw)
-        rhk_snapshot_before_storage(box_val.state, pulled_inv, mut before_storage)
+        before_storage = rhk_snapshot_before_storage(box_val.state, pulled_inv)
         rs_sync_active_session_from_player_inv(mut box_val.state)
     }
     let ok: bool = if network_first {
@@ -4887,21 +5488,316 @@ priv fn rhk_sync_active_carried(mut box_val: RhkLiveBox, pid: u32) -> bool needs
     false
 }
 
-priv fn rhk_snapshot_before_storage(
-    st: RsLiveState,
-    snap: [resource.ResourceStack; 36],
-    mut before_storage: [i64; 36],
-) {
+priv fn rhk_has_pending_carried_sync(box_val: RhkLiveBox) -> bool {
+    box_val.has_last_synced_carried
+        && box_val.last_synced_carried_pid != 0u32
+        && rhk_get_active_carried(box_val.state) != box_val.last_synced_carried
+}
+
+priv fn rhk_clear_synced_carried(mut box_val: RhkLiveBox) {
+    box_val.has_last_synced_carried = false
+    box_val.last_synced_carried_pid = 0u32
+    box_val.last_synced_carried = storage.SlotStack.empty()
+}
+
+@derive(Copy, Eq)
+priv struct RhkDestId {
+    pub is_external: bool
+    pub id_hi: u64
+    pub id_lo: u64
+    pub mount_seq: u32
+}
+
+@derive(Copy, Eq)
+priv struct RhkDestAmount {
+    pub dest: RhkDestId
+    pub key_bits: u64
+    pub amount: i64
+}
+
+priv struct RhkStorageSnap {
+    pub dests: Vec<RhkDestId>
+    pub amounts: Vec<RhkDestAmount>
+}
+
+priv fn rhk_empty_storage_snap() -> RhkStorageSnap {
+    RhkStorageSnap {
+        dests: Vec.new<RhkDestId>()
+        amounts: Vec.new<RhkDestAmount>()
+    }
+}
+
+priv fn rhk_keep_ledger_deltas_bounded(mut ledger: resource.StorageLedger) {
+    let cap: u64 = resource.StorageLedger.capacity(ledger)
+    if cap > 0u64 && resource.StorageLedger.delta_count(ledger) >= (cap / 2u64) {
+        resource.StorageLedger.clear_deltas(mut ledger)
+    }
+}
+
+priv fn rhk_snap_has_dest(snap: RhkStorageSnap, did: RhkDestId) -> bool {
     let i: u64 = 0u64
-    let count: u64 = RS_PLAYER_INV_SLOTS.to_u64()
-    while i < count {
-        before_storage[i] = if !resource.stack_is_empty(snap[i]) {
-            storage.StorageNetwork.get(st.world.storage, snap[i].key)
-        } else {
-            0i64
+    while i < snap.dests.len() {
+        if snap.dests[i] == did {
+            return true
         }
         i += 1u64
     }
+    false
+}
+
+priv fn rhk_snap_get_amount(snap: RhkStorageSnap, did: RhkDestId, key_bits: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < snap.amounts.len() {
+        let e: RhkDestAmount = snap.amounts[i]
+        if e.dest == did && e.key_bits == key_bits {
+            return e.amount
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+priv fn rhk_snapshot_before_storage(
+    st: RsLiveState,
+    snap: [resource.ResourceStack; 36],
+) -> RhkStorageSnap {
+    let out: RhkStorageSnap = rhk_empty_storage_snap()
+    let count: u64 = RS_PLAYER_INV_SLOTS.to_u64()
+    let has_any: bool = false
+    let i: u64 = 0u64
+    while i < count {
+        if !resource.stack_is_empty(snap[i]) {
+            has_any = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_any {
+        return out
+    }
+    let di: u64 = 0u64
+    while di < st.world.storage.disks.len() {
+        out.dests.push(RhkDestId {
+            is_external: false
+            id_hi: st.world.storage.disks[di].uuid_hi
+            id_lo: st.world.storage.disks[di].uuid_lo
+            mount_seq: st.world.storage.disks[di].mount_seq
+        })
+        di += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < st.world.storage.ext_sources.len() {
+        out.dests.push(RhkDestId {
+            is_external: true
+            id_hi: st.world.storage.ext_sources[ei].ext_id.to_u64()
+            id_lo: 0u64
+            mount_seq: st.world.storage.ext_sources[ei].mount_seq
+        })
+        ei += 1u64
+    }
+    i = 0u64
+    while i < count {
+        if !resource.stack_is_empty(snap[i]) {
+            let key: resource.ResourceKey = snap[i].key
+            let kb: u64 = key.bits
+            let seen: bool = false
+            let p: u64 = 0u64
+            while p < i {
+                if !resource.stack_is_empty(snap[p]) && snap[p].key.bits == kb {
+                    seen = true
+                    break
+                }
+                p += 1u64
+            }
+            if !seen && storage.StorageNetwork.get(st.world.storage, key) > 0i64 {
+                di = 0u64
+                while di < st.world.storage.disks.len() {
+                    let amt: i64 = resource.StorageLedger.get(st.world.storage.disks[di].ledger, key)
+                    if amt > 0i64 {
+                        out.amounts.push(RhkDestAmount {
+                            dest: RhkDestId {
+                                is_external: false
+                                id_hi: st.world.storage.disks[di].uuid_hi
+                                id_lo: st.world.storage.disks[di].uuid_lo
+                                mount_seq: st.world.storage.disks[di].mount_seq
+                            }
+                            key_bits: kb
+                            amount: amt
+                        })
+                    }
+                    di += 1u64
+                }
+                ei = 0u64
+                while ei < st.world.storage.ext_sources.len() {
+                    let amt: i64 = resource.StorageLedger.get(st.world.storage.ext_sources[ei].ledger, key)
+                    if amt > 0i64 {
+                        out.amounts.push(RhkDestAmount {
+                            dest: RhkDestId {
+                                is_external: true
+                                id_hi: st.world.storage.ext_sources[ei].ext_id.to_u64()
+                                id_lo: 0u64
+                                mount_seq: st.world.storage.ext_sources[ei].mount_seq
+                            }
+                            key_bits: kb
+                            amount: amt
+                        })
+                    }
+                    ei += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn rhk_reverse_storage_credit(
+    mut st: RsLiveState,
+    key: resource.ResourceKey,
+    amount: i64,
+    before_storage: RhkStorageSnap,
+) {
+    if amount <= 0i64 || !resource.key_is_valid(key) {
+        return
+    }
+    let rem: i64 = amount
+    let changed: bool = false
+    let oi: u64 = st.world.storage.insert_order.len()
+    while oi > 0u64 && rem > 0i64 {
+        oi -= 1u64
+        let mr: storage.MountRef = st.world.storage.insert_order[oi]
+        let idx: u64 = mr.index.to_u64()
+        if mr.is_external {
+            if idx < st.world.storage.ext_sources.len() {
+                let did: RhkDestId = RhkDestId {
+                    is_external: true
+                    id_hi: st.world.storage.ext_sources[idx].ext_id.to_u64()
+                    id_lo: 0u64
+                    mount_seq: st.world.storage.ext_sources[idx].mount_seq
+                }
+                if rhk_snap_has_dest(before_storage, did) {
+                    let prev: i64 = rhk_snap_get_amount(before_storage, did, key.bits)
+                    let cur: i64 = resource.StorageLedger.get(st.world.storage.ext_sources[idx].ledger, key)
+                    if cur > prev {
+                        let gain: i64 = cur - prev
+                        let take: i64 = if rem < gain { rem } else { gain }
+                        let got: i64 = resource.StorageLedger.extract(
+                            mut st.world.storage.ext_sources[idx].ledger,
+                            key,
+                            take,
+                        )
+                        if got > 0i64 {
+                            rhk_keep_ledger_deltas_bounded(mut st.world.storage.ext_sources[idx].ledger)
+                            rem -= got
+                            changed = true
+                        }
+                    }
+                }
+            }
+        } else if idx < st.world.storage.disks.len() {
+            let did: RhkDestId = RhkDestId {
+                is_external: false
+                id_hi: st.world.storage.disks[idx].uuid_hi
+                id_lo: st.world.storage.disks[idx].uuid_lo
+                mount_seq: st.world.storage.disks[idx].mount_seq
+            }
+            if rhk_snap_has_dest(before_storage, did) {
+                let prev: i64 = rhk_snap_get_amount(before_storage, did, key.bits)
+                let cur: i64 = resource.StorageLedger.get(st.world.storage.disks[idx].ledger, key)
+                if cur > prev {
+                    let gain: i64 = cur - prev
+                    let take: i64 = if rem < gain { rem } else { gain }
+                    let got: i64 = resource.StorageLedger.extract(
+                        mut st.world.storage.disks[idx].ledger,
+                        key,
+                        take,
+                    )
+                    if got > 0i64 {
+                        rhk_keep_ledger_deltas_bounded(mut st.world.storage.disks[idx].ledger)
+                        st.world.storage.disks[idx].dirty = true
+                        rem -= got
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        storage.StorageNetwork.reconcile_view(mut st.world.storage)
+    }
+}
+
+priv fn rhk_truncate_deltas(mut deltas: Vec<StorageDelta>, keep: u64) {
+    while deltas.len() > keep {
+        let _: Option<StorageDelta> = try {
+            .Some(deltas.pop()?)
+        } catch {
+            std.NotFound { .. } => Option<StorageDelta>.None,
+        }
+    }
+}
+
+priv fn rhk_inv_key_diff(
+    before: [resource.ResourceStack; 36],
+    after: resource.Inventory,
+    key_bits: u64,
+) -> i64 {
+    let diff: i64 = 0i64
+    let i: u64 = 0u64
+    let count: u64 = RS_PLAYER_INV_SLOTS.to_u64()
+    while i < count {
+        if !resource.stack_is_empty(before[i]) && before[i].key.bits == key_bits {
+            diff -= before[i].amount
+        }
+        let a: resource.ResourceStack = resource.Inventory.get(after, i)
+        if !resource.stack_is_empty(a) && a.key.bits == key_bits {
+            diff += a.amount
+        }
+        i += 1u64
+    }
+    diff
+}
+
+priv fn rhk_adjust_partial_click_deltas(
+    mut deltas: Vec<StorageDelta>,
+    start: u64,
+    before_inv: [resource.ResourceStack; 36],
+    after_inv: resource.Inventory,
+) {
+    let write: u64 = start
+    let read: u64 = start
+    while read < deltas.len() {
+        let d: StorageDelta = deltas[read]
+        read += 1u64
+        if d.kind == StorageDeltaKind.GridClick {
+            let net_storage: i64 = -rhk_inv_key_diff(before_inv, after_inv, d.key_bits)
+            let keep: i64 = if d.delta < 0i64 {
+                if net_storage < 0i64 {
+                    if net_storage < d.delta { d.delta } else { net_storage }
+                } else {
+                    0i64
+                }
+            } else if d.delta > 0i64 {
+                if net_storage > 0i64 {
+                    if net_storage > d.delta { d.delta } else { net_storage }
+                } else {
+                    0i64
+                }
+            } else {
+                0i64
+            }
+            if keep != 0i64 {
+                let upd: StorageDelta = d
+                upd.delta = keep
+                deltas[write] = upd
+                write += 1u64
+            }
+        } else {
+            deltas[write] = d
+            write += 1u64
+        }
+    }
+    rhk_truncate_deltas(mut deltas, write)
 }
 
 priv fn rhk_snapshot_drive_slots(st: RsLiveState, mut out: [Option<u32>; 8]) -> bool {
@@ -5068,7 +5964,7 @@ priv fn rhk_rollback_failed_player_slot(
     raw_before: marrow.StackHandle,
     after: resource.ResourceStack,
     has_before_storage: bool,
-    before_storage_amt: i64,
+    before_storage: RhkStorageSnap,
     has_before_carried: bool,
     before_carried: storage.SlotStack,
     has_before_drive: bool,
@@ -5129,14 +6025,7 @@ priv fn rhk_rollback_failed_player_slot(
             {
                 // Unmounted newly inserted storage disk after host slot clear failed.
             } else if has_before_storage {
-                let cur_s: i64 = storage.StorageNetwork.get(st.world.storage, before.key)
-                if cur_s > before_storage_amt {
-                    let gain: i64 = cur_s - before_storage_amt
-                    let undo: i64 = if removed < gain { removed } else { gain }
-                    if undo > 0i64 {
-                        let _: i64 = storage.StorageNetwork.extract(mut st.world.storage, before.key, undo, true, false)
-                    }
-                }
+                rhk_reverse_storage_credit(mut st, before.key, removed, before_storage)
             }
         }
     }
@@ -5148,7 +6037,7 @@ priv fn rhk_push_player_inv_deltas_ex(
     snap: [resource.ResourceStack; 36],
     raw_snap: [marrow.StackHandle; 36],
     has_before_storage: bool,
-    before_storage: [i64; 36],
+    before_storage: RhkStorageSnap,
     sync_session: bool,
     has_before_carried: bool,
     before_carried: storage.SlotStack,
@@ -5181,7 +6070,7 @@ priv fn rhk_push_player_inv_deltas_ex(
                     raw_snap[i],
                     after,
                     has_before_storage,
-                    before_storage[i],
+                    before_storage,
                     has_before_carried,
                     before_carried,
                     has_before_drive,
@@ -5219,7 +6108,7 @@ priv fn rhk_push_player_inv_deltas_ex(
                     raw_snap[i],
                     after,
                     has_before_storage,
-                    before_storage[i],
+                    before_storage,
                     has_before_carried,
                     before_carried,
                     has_before_drive,
@@ -5250,7 +6139,7 @@ priv fn rhk_push_player_inv_deltas(
     snap: [resource.ResourceStack; 36],
     raw_snap: [marrow.StackHandle; 36],
 ) -> bool needs { marrow.WorldWrite } {
-    let empty_before: [i64; 36] = [0i64; 36]
+    let empty_before: RhkStorageSnap = rhk_empty_storage_snap()
     let no_drive: [Option<u32>; 8] = [Option<u32>.None; 8]
     let rolled_back: bool = false
     rhk_push_player_inv_deltas_ex(
@@ -5348,17 +6237,19 @@ pub fn on_hud_2d() -> bool needs {
             let pulled_inv: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
             let pulled_raw: [marrow.StackHandle; 36] = [marrow.stack_handle_empty(); 36]
             let before_carried: storage.SlotStack = storage.SlotStack.empty()
-            let before_storage: [i64; 36] = [0i64; 36]
+            let before_storage: RhkStorageSnap = rhk_empty_storage_snap()
             let before_drive: [Option<u32>; 8] = [Option<u32>.None; 8]
             let has_before_drive: bool = false
             if has_player {
                 rhk_pull_player_inv(pid, mut box_val.state, mut pulled_inv, mut pulled_raw)
-                rhk_snapshot_before_storage(box_val.state, pulled_inv, mut before_storage)
+                before_storage = rhk_snapshot_before_storage(box_val.state, pulled_inv)
                 has_before_drive = rhk_snapshot_drive_slots(box_val.state, mut before_drive)
                 rs_sync_active_session_from_player_inv(mut box_val.state)
                 before_carried = rhk_get_active_carried(box_val.state)
                 rhk_init_synced_carried(mut box_val, pid, before_carried)
             }
+            let delta_len_before: u64 = box_val.state.pending_deltas.len()
+            let dropped_before: u64 = box_val.state.dropped_deltas
             let res: RsActiveSdkRenderResult = rs_gui_sdk_frame(mut box_val.state, mut box_val.ui_state)
             if box_val.ui_state.pending_jei_category.len() > 0u64 {
                 let cat: str = std.mem.replace<str>(mut box_val.ui_state.pending_jei_category, "")
@@ -5369,7 +6260,7 @@ pub fn on_hud_2d() -> bool needs {
             let synced_write: bool = false
             if has_player {
                 let inv_rolled_back: bool = false
-                if rhk_push_player_inv_deltas_ex(
+                let inv_pushed: bool = rhk_push_player_inv_deltas_ex(
                     pid,
                     mut box_val.state,
                     pulled_inv,
@@ -5382,8 +6273,22 @@ pub fn on_hud_2d() -> bool needs {
                     has_before_drive,
                     before_drive,
                     mut inv_rolled_back,
-                ) {
+                )
+                if inv_pushed {
                     synced_write = true
+                }
+                if inv_rolled_back {
+                    if !inv_pushed {
+                        rhk_truncate_deltas(mut box_val.state.pending_deltas, delta_len_before)
+                        box_val.state.dropped_deltas = dropped_before
+                    } else {
+                        rhk_adjust_partial_click_deltas(
+                            mut box_val.state.pending_deltas,
+                            delta_len_before,
+                            pulled_inv,
+                            box_val.state.player_inv,
+                        )
+                    }
                 }
                 if rhk_sync_active_carried(mut box_val, pid) {
                     synced_write = true
@@ -5391,18 +6296,32 @@ pub fn on_hud_2d() -> bool needs {
             }
             if closed_now {
                 box_val.ui_state.pending_close_screen = false
-                if box_val.active_handheld_is_portable && box_val.state.active_screen != RsActiveScreen.PortableGrid {
-                    rhk_save_active_handheld_if_portable(mut box_val)
-                }
                 if now_open {
-                    let _: bool = rhk_close_active_screen(mut box_val)
+                    if box_val.active_handheld_is_portable && box_val.state.active_screen != RsActiveScreen.PortableGrid {
+                        rhk_save_active_handheld_if_portable(mut box_val)
+                    }
+                    if rhk_close_active_screen(mut box_val) {
+                        synced_write = true
+                    }
                 } else {
-                    box_val.has_last_synced_carried = false
-                    box_val.last_synced_carried_pid = 0u32
-                    box_val.last_synced_carried = storage.SlotStack.empty()
-                    let _: bool = marrow.WorldWrite.close_screen()
+                    if box_val.has_last_synced_carried
+                        && box_val.last_synced_carried_pid != 0u32
+                        && (!has_player || box_val.last_synced_carried_pid != pid)
+                        && rhk_host_has_player(box_val.last_synced_carried_pid)
+                    {
+                        if rhk_sync_active_carried(mut box_val, box_val.last_synced_carried_pid) {
+                            synced_write = true
+                        }
+                    }
+                    if !rhk_has_pending_carried_sync(box_val) {
+                        if box_val.active_handheld_is_portable && box_val.state.active_screen != RsActiveScreen.PortableGrid {
+                            rhk_save_active_handheld_if_portable(mut box_val)
+                        }
+                        rhk_clear_synced_carried(mut box_val)
+                        let _: bool = marrow.WorldWrite.close_screen()
+                        synced_write = true
+                    }
                 }
-                synced_write = true
             }
             if res.changed || res.applied_clicks > 0u32 || synced_write {
                 box_val.dirty = true
@@ -5533,9 +6452,8 @@ priv fn rhk_apply_net_action_pkt(
     }
     let pulled_inv: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
     let pulled_raw: [marrow.StackHandle; 36] = [marrow.stack_handle_empty(); 36]
-    let before_storage: [i64; 36] = [0i64; 36]
     rhk_pull_player_inv(sender_id, mut box_val.state, mut pulled_inv, mut pulled_raw)
-    rhk_snapshot_before_storage(box_val.state, pulled_inv, mut before_storage)
+    let before_storage: RhkStorageSnap = rhk_snapshot_before_storage(box_val.state, pulled_inv)
     let before_carried: storage.SlotStack = storage.SlotStack.empty()
     if is_local {
         rs_sync_active_session_from_player_inv(mut box_val.state)
@@ -5553,7 +6471,21 @@ priv fn rhk_apply_net_action_pkt(
         return false
     }
 
-    let ok: bool = handle_rs_screen_click_from(mut box_val.state, sender_u64, sid, rev, slot, shift, pdim, px, py, pz)
+    let delta_len_before: u64 = box_val.state.pending_deltas.len()
+    let dropped_before: u64 = box_val.state.dropped_deltas
+    let ok: bool = rlh_apply_screen_click_from_core(
+        mut box_val.state,
+        sender_u64,
+        sid,
+        rev,
+        slot,
+        shift,
+        pdim,
+        px,
+        py,
+        pz,
+        false,
+    )
     let rolled_back: bool = false
     let pushed: bool = false
     if ok {
@@ -5571,6 +6503,19 @@ priv fn rhk_apply_net_action_pkt(
             before_drive,
             mut rolled_back,
         )
+        if rolled_back {
+            if !pushed {
+                rhk_truncate_deltas(mut box_val.state.pending_deltas, delta_len_before)
+                box_val.state.dropped_deltas = dropped_before
+            } else {
+                rhk_adjust_partial_click_deltas(
+                    mut box_val.state.pending_deltas,
+                    delta_len_before,
+                    pulled_inv,
+                    box_val.state.player_inv,
+                )
+            }
+        }
         if is_local {
             let _: bool = rhk_sync_active_carried(mut box_val, sender_id)
         }
@@ -5579,11 +6524,11 @@ priv fn rhk_apply_net_action_pkt(
         rhk_restore_cached_player_inv(mut box_val.state, saved_inv, saved_slots, saved_valid, saved_opaque)
     }
     if ok && rolled_back && !pushed {
-        if box_val.state.accepted_clicks > 0u32 {
-            box_val.state.accepted_clicks -= 1u32
-        }
         box_val.state.rejected_clicks += 1u32
         return false
+    }
+    if ok {
+        rlh_commit_screen_click_rev(mut box_val.state, sender_u64)
     }
     ok
 }
@@ -5643,10 +6588,10 @@ pub fn on_net_c2s() -> u32 needs {
                 let has_player: bool = rhk_host_has_player(pid)
                 let pulled_inv: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
                 let pulled_raw: [marrow.StackHandle; 36] = [marrow.stack_handle_empty(); 36]
-                let before_storage: [i64; 36] = [0i64; 36]
+                let before_storage: RhkStorageSnap = rhk_empty_storage_snap()
                 if has_player {
                     rhk_pull_player_inv(pid, mut box_val.state, mut pulled_inv, mut pulled_raw)
-                    rhk_snapshot_before_storage(box_val.state, pulled_inv, mut before_storage)
+                    before_storage = rhk_snapshot_before_storage(box_val.state, pulled_inv)
                     rs_sync_active_session_from_player_inv(mut box_val.state)
                 }
                 let (pdim, px, py, pz): (i32, f64, f64, f64) = rhk_event_player_pos(box_val.state)
