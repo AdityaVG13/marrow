@@ -717,3 +717,364 @@ test "bcfg_policy normalize_recipes_26 loaded_mods conditions plural and casing"
     assert pack.lookup_asset(out_absent.clot_bytes.view_of(), "data/demo/recipe/need_gen.json").is_none()
     assert pack.lookup_asset(out_absent.clot_bytes.view_of(), "data/demo/marrow_recipe/need_gen.json").is_some()
 }
+priv fn assert_mrc2_compact_open_any_compat(raw: [u8]) {
+    assert datapack.verify_mrcp2(raw)
+    assert raw.len() >= datapack.MRCP2_HEADER_BYTES
+    assert std.bytes.load_u32_le(raw, 0u64) == datapack.MRCP2_MAGIC
+    assert std.bytes.load_u32_le(raw, 4u64) == datapack.MRCP2_VERSION
+    assert std.bytes.load_u32_le(raw, 56u64).to_u64() == datapack.MRCP2_HEADER_BYTES
+    let sln: u32 = std.bytes.load_u32_le(raw, 12u64)
+    let si: u32 = 0u32
+    while si < sln {
+        match datapack.mrcp2_slot_at(raw, si) {
+            .Some(sl) => assert sl.atom_len > 0u16,
+            .None => assert false,
+        }
+        si += 1u32
+    }
+    let rn: u32 = datapack.mrcp2_recipe_count(raw)
+    let ri: u32 = 0u32
+    while ri < rn {
+        match datapack.mrcp2_recipe_at(raw, ri) {
+            .Some(rec) => assert rec.kind <= 9u8,
+            .None => assert false,
+        }
+        ri += 1u32
+    }
+}
+
+priv fn assert_clot_header_ok(raw: [u8]) {
+    match pack.verify_header(raw) {
+        .Ok { value } => { let _ = value },
+        .Err { error } => {
+            let _ = error
+            assert false
+        },
+    }
+}
+
+test "compile_pack_sections slot constants and single jar MTAG MRC2 MMDL MLOC2" {
+    assert CLOT_SLOT_TAG_TABLE == 10u64
+    assert CLOT_SLOT_TAG_TABLE == pack.SECT_CONTENT_DEFS
+    assert CLOT_SLOT_TAG_TABLE == datapack.SECT_TAG_TABLE
+    assert CLOT_SLOT_RECIPE_GRAPH == 11u64
+    assert CLOT_SLOT_RECIPE_GRAPH == pack.SECT_RECIPE_GRAPH
+    assert CLOT_SLOT_RECIPE_GRAPH == datapack.SECT_RECIPE_GRAPH
+    assert CLOT_SLOT_MODELS_PACK == 12u64
+    assert CLOT_SLOT_MODELS_PACK == pack.SECT_MODELS_PACK
+    assert CLOT_SLOT_MODELS_PACK == datapack.SECT_MODELS_PACK
+    assert CLOT_SLOT_LOCALIZATION == 13u64
+    assert CLOT_SLOT_LOCALIZATION == pack.SECT_LOCALIZATION
+    assert CLOT_SLOT_LOCALIZATION == datapack.SECT_LOCALIZATION
+
+    let raw_p: str = "mod_id = demo\nlicense = MIT\nallowed_asset_ns = demo\nallowed_data_ns = demo\ninclude_c_tags = true\nnormalize_recipes_26 = true\nsynthesize_26_items = false\n"
+    let p: ImportPolicy = unwrap_policy(raw_p)
+
+    let shaped_json: str = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"II\"],\"key\":{\"I\":{\"tag\":\"c:ingots/osmium\"}},\"result\":{\"id\":\"demo:osmium_plate\",\"count\":1}}"
+    let custom_json: str = "{\"type\":\"demo:crushing\",\"input\":{\"item\":\"demo:osmium_ingot\"},\"output\":{\"id\":\"demo:osmium_dust\"}}"
+    let model_json: str = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/osmium_block\"}}"
+    let bs_json: str = "{\"variants\":{\"\":{\"model\":\"demo:block/osmium_block\"}}}"
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("data/c/tags/item/ingots/osmium.json", "{\"values\":[\"demo:osmium_ingot\"]}", false)?
+    w.add_file("data/demo/recipe/osmium_plate.json", shaped_json, false)?
+    w.add_file("data/demo/recipe/osmium_dust.json", custom_json, false)?
+    w.add_file("assets/demo/models/block/osmium_block.json", model_json, false)?
+    w.add_file("assets/demo/blockstates/osmium_block.json", bs_json, false)?
+    w.add_file("assets/demo/lang/en_us.json", "{\"item.demo.ingot\":\"Osmium Ingot\",\"item.demo.only_en\":\"English Only\"}", false)?
+    w.add_file("assets/demo/lang/fr_fr.json", "{\"item.demo.ingot\":\"Lingot d'osmium\"}", false)?
+    w.add_file("assets/demo/lang/de_de.json", "{\"item.demo.ingot\":\"Osmiumbarren\"}", false)?
+    w.add_file("assets/demo/shaders/core/forbidden.vsh", "void main() {}", false)?
+    w.add_file("assets/create/lang/en_us.json", "{\"item.create.nope\":\"Denied\"}", false)?
+    let zbytes: Vec<u8> = w.finish()
+
+    // Default compile_pack_sections = false keeps legacy behavior (no MTAG/MRC2/MMDL, MLOC v1 en_us).
+    let legacy: ImportOutput = compile_archive_with_policy(p, "26.1.2", zbytes.view_of(), 64u32, 32u32, 1_048_576u64)?
+    let def_opt: ImportOutput = compile_archive_with_policy_options(
+        p,
+        "26.1.2",
+        zbytes.view_of(),
+        64u32,
+        32u32,
+        1_048_576u64,
+        ImportCompileOptions.defaults(),
+    )?
+    assert std.bytes.eq(legacy.clot_bytes.view_of(), def_opt.clot_bytes.view_of())
+    assert pack.section_slice(legacy.clot_bytes.view_of(), pack.SECT_CONTENT_DEFS).len() == 0u64
+    assert pack.section_slice(legacy.clot_bytes.view_of(), pack.SECT_RECIPE_GRAPH).len() == 0u64
+    assert pack.section_slice(legacy.clot_bytes.view_of(), pack.SECT_MODELS_PACK).len() == 0u64
+    let leg_loc: [u8] = pack.section_slice(legacy.clot_bytes.view_of(), pack.SECT_LOCALIZATION)
+    assert leg_loc.len() > 0u64 && std.bytes.load_u32_le(leg_loc, 4u64) == 1u32
+
+    // Compiled path embeds MTAG (10), MRC2 (11), MMDL (12), and MLOC v2 (13).
+    let out: ImportOutput = import_jar_with_compiled_sections(p, "26.1.2", zbytes.view_of(), 64u32, 32u32, 1_048_576u64)?
+    let raw: [u8] = out.clot_bytes.view_of()
+    assert_clot_header_ok(raw)
+    verify_clot_ok(raw)
+    assert_report_reconciles(out.report)
+    assert out.report.excluded_count == 2u32
+
+    // Slot 10: MTAG
+    let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+    assert datapack.verify_mtag(s10)
+    assert datapack.tag_has(s10, .Item, datapack.id_hash("c:ingots/osmium"), datapack.id_hash("demo:osmium_ingot"))
+    assert pack.section_elem_count(raw, pack.SECT_CONTENT_DEFS) == datapack.mtag_tag_count(s10)
+
+    // Slot 11: MRC2 (including tag expansion on input and 26.1.2 mc_code)
+    let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+    assert_mrc2_compact_open_any_compat(s11)
+    assert datapack.mrcp2_mc_code(s11) == 260102u32
+    assert datapack.mrcp2_recipe_count(s11) == 2u32
+    assert pack.section_elem_count(raw, pack.SECT_RECIPE_GRAPH) == 2u32
+    assert datapack.mrcp2_find_recipe(s11, datapack.id_hash("demo:osmium_plate")).is_some()
+    assert datapack.mrcp2_find_recipe(s11, datapack.id_hash("demo:osmium_dust")).is_some()
+    assert datapack.mrcp2_recipes_for_output_count(s11, datapack.id_hash("demo:osmium_plate")) == 1u32
+    assert datapack.mrcp2_recipes_for_input_count(s11, datapack.id_hash("demo:osmium_ingot")) >= 1u32
+
+    // Slot 12: MMDL
+    let s12: [u8] = pack.section_slice(raw, pack.SECT_MODELS_PACK)
+    assert datapack.verify_mmdl(s12)
+    assert datapack.mmdl_model_count(s12) == 1u32
+    assert datapack.mmdl_blockstate_count(s12) == 1u32
+    assert pack.section_elem_count(raw, pack.SECT_MODELS_PACK) == 2u32
+    assert datapack.mmdl_find_model(s12, datapack.id_hash("demo:block/osmium_block")).is_some()
+    assert datapack.mmdl_find_blockstate(s12, datapack.id_hash("demo:osmium_block")).is_some()
+
+    // Slot 13: MLOC v2 (all 3 allowed locales, en_us fallback, denied namespace excluded)
+    let s13: [u8] = pack.section_slice(raw, pack.SECT_LOCALIZATION)
+    assert datapack.verify_mloc2(s13)
+    assert datapack.mloc2_locale_count(s13) == 3u16
+    assert pack.section_elem_count(raw, pack.SECT_LOCALIZATION) == 3u32
+    match datapack.mloc2_get(s13, "en_us", "item.demo.ingot") {
+        .Some(v) => assert std.bytes.eq(v, "Osmium Ingot"),
+        .None => assert false,
+    }
+    match datapack.mloc2_get(s13, "fr_fr", "item.demo.ingot") {
+        .Some(v) => assert std.bytes.eq(v, "Lingot d'osmium"),
+        .None => assert false,
+    }
+    match datapack.mloc2_get(s13, "de_de", "item.demo.ingot") {
+        .Some(v) => assert std.bytes.eq(v, "Osmiumbarren"),
+        .None => assert false,
+    }
+    match datapack.mloc2_get(s13, "fr_fr", "item.demo.only_en") {
+        .Some(v) => assert std.bytes.eq(v, "English Only"),
+        .None => assert false,
+    }
+    assert datapack.mloc2_get(s13, "en_us", "item.create.nope").is_none()
+
+    // Single-archive import_multi_jars_with_policy matches compile_archive_with_policy_options byte-for-byte.
+    let single_list: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    single_list.push(move zbytes)
+    let multi_one: ImportOutput = import_multi_jars_with_policy(
+        p,
+        "26.1.2",
+        single_list.view_of(),
+        64u32,
+        32u32,
+        1_048_576u64,
+        ImportCompileOptions.compiled(p.include_c_tags),
+    )?
+    assert std.bytes.eq(raw, multi_one.clot_bytes.view_of())
+}
+
+test "import_multi_jars_with_policy merges two zips and compiles MTAG MRC2 MMDL MLOC2" {
+    let raw_p: str = "mod_id = demo\nlicense = MIT\nallowed_asset_ns = demo, demo_gen\nallowed_data_ns = demo, demo_gen, c\ninclude_c_tags = false\nnormalize_recipes_26 = true\nsynthesize_26_items = false\n"
+    let p: ImportPolicy = unwrap_policy(raw_p)
+
+    let red_png: Vec<u8> = make_solid_png(2u32, 2u32, 220u8, 20u8, 20u8, 255u8)
+    let blue_png: Vec<u8> = make_solid_png(2u32, 2u32, 20u8, 40u8, 230u8, 255u8)
+    let ingot_rec: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"demo:alloy_a\"}}"
+    let turbine_rec: str = "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"demo\"}],\"ingredients\":[{\"tag\":\"c:ingots/alloy\"}],\"result\":{\"id\":\"demo_gen:turbine\"}}"
+    let casing_model: str = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/casing\"}}"
+    let rotor_model: str = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo_gen:block/rotor\"}}"
+    let casing_bs: str = "{\"variants\":{\"\":{\"model\":\"demo:block/casing\"}}}"
+
+    // Archive 1 has a top-level wrapper folder.
+    let w1: zip.ZipWriter = zip.ZipWriter.new()
+    w1.add_file("demo-base-abc/data/demo/recipe/ingot.json", ingot_rec, false)?
+    w1.add_file("demo-base-abc/data/c/tags/item/ingots/alloy.json", "{\"values\":[\"demo:alloy_a\"]}", false)?
+    w1.add_file("demo-base-abc/assets/demo/lang/en_us.json", "{\"k.shared\":\"Base\",\"k.a\":\"OnlyA\"}", false)?
+    w1.add_file("demo-base-abc/assets/demo/lang/fr_fr.json", "{\"k.a\":\"SeulementA\"}", false)?
+    w1.add_file("demo-base-abc/assets/demo/models/block/casing.json", casing_model, false)?
+    w1.add_file("demo-base-abc/assets/demo/blockstates/casing.json", casing_bs, false)?
+    w1.add_file("demo-base-abc/assets/demo/textures/item/alloy.png", red_png.view_of(), false)?
+    w1.add_file("demo-base-abc/src/main/java/Bad.java", "class Bad {}", false)?
+    let z1: Vec<u8> = w1.finish()
+
+    // Archive 2 has no wrapper folder and overlays tag, en_us, and alloy.png.
+    let w2: zip.ZipWriter = zip.ZipWriter.new()
+    w2.add_file("data/demo_gen/recipe/turbine.json", turbine_rec, false)?
+    w2.add_file("data/c/tags/item/ingots/alloy.json", "{\"values\":[\"demo_gen:alloy_b\"]}", false)?
+    w2.add_file("assets/demo/lang/en_us.json", "{\"k.shared\":\"Override\",\"k.b\":\"OnlyB\"}", false)?
+    w2.add_file("assets/demo_gen/lang/ja_jp.json", "{\"k.b\":\"GenB\"}", false)?
+    w2.add_file("assets/demo_gen/models/block/rotor.json", rotor_model, false)?
+    w2.add_file("assets/demo/textures/item/alloy.png", blue_png.view_of(), false)?
+    let z2: Vec<u8> = w2.finish()
+
+    let pair: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    pair.push(move z1)
+    pair.push(move z2)
+
+    let opts: ImportCompileOptions = ImportCompileOptions.compiled(false)
+    let out: ImportOutput = import_multi_jars_with_policy(p, "1.21.1", pair.view_of(), 64u32, 64u32, 1_048_576u64, opts)?
+    let raw: [u8] = out.clot_bytes.view_of()
+    assert_clot_header_ok(raw)
+    verify_clot_ok(raw)
+    assert_report_reconciles(out.report)
+    assert out.report.total_entries == 14u32
+    assert out.report.excluded_count == 1u32
+    assert out.report.merged_duplicate_entries == 2u32
+    assert out.report.skipped_non_asset == 1u32
+
+    // Later archive's blue PNG wins on equal gen_rank collision.
+    match pack.lookup_asset(raw, "assets/demo/textures/item/alloy.png") {
+        .Some(png) => assert std.bytes.eq(png, blue_png.view_of()),
+        .None => assert false,
+    }
+
+    // Merged MTAG includes entries from both archives.
+    let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+    assert datapack.verify_mtag(s10)
+    assert datapack.tag_has(s10, .Item, datapack.id_hash("c:ingots/alloy"), datapack.id_hash("demo:alloy_a"))
+    assert datapack.tag_has(s10, .Item, datapack.id_hash("c:ingots/alloy"), datapack.id_hash("demo_gen:alloy_b"))
+
+    // Merged MRC2 includes both recipes and expands cross-JAR tag inputs with mc_code 12101.
+    let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+    assert_mrc2_compact_open_any_compat(s11)
+    assert datapack.mrcp2_mc_code(s11) == 12101u32
+    assert datapack.mrcp2_recipe_count(s11) == 2u32
+    assert datapack.mrcp2_find_recipe(s11, datapack.id_hash("demo:ingot")).is_some()
+    assert datapack.mrcp2_find_recipe(s11, datapack.id_hash("demo_gen:turbine")).is_some()
+    assert datapack.mrcp2_recipes_for_input_count(s11, datapack.id_hash("demo:alloy_a")) == 1u32
+    assert datapack.mrcp2_recipes_for_input_count(s11, datapack.id_hash("demo_gen:alloy_b")) == 1u32
+
+    // Merged MMDL includes models from both archives plus blockstate.
+    let s12: [u8] = pack.section_slice(raw, pack.SECT_MODELS_PACK)
+    assert datapack.verify_mmdl(s12)
+    assert datapack.mmdl_model_count(s12) == 2u32
+    assert datapack.mmdl_blockstate_count(s12) == 1u32
+    assert datapack.mmdl_find_model(s12, datapack.id_hash("demo:block/casing")).is_some()
+    assert datapack.mmdl_find_model(s12, datapack.id_hash("demo_gen:block/rotor")).is_some()
+
+    // Merged MLOC v2 includes 3 locales and overlays shared en_us key from archive 2.
+    let s13: [u8] = pack.section_slice(raw, pack.SECT_LOCALIZATION)
+    assert datapack.verify_mloc2(s13)
+    assert datapack.mloc2_locale_count(s13) == 3u16
+    match datapack.mloc2_get(s13, "en_us", "k.shared") {
+        .Some(v) => assert std.bytes.eq(v, "Override"),
+        .None => assert false,
+    }
+    match datapack.mloc2_get(s13, "en_us", "k.a") {
+        .Some(v) => assert std.bytes.eq(v, "OnlyA"),
+        .None => assert false,
+    }
+    match datapack.mloc2_get(s13, "en_us", "k.b") {
+        .Some(v) => assert std.bytes.eq(v, "OnlyB"),
+        .None => assert false,
+    }
+    match datapack.mloc2_get(s13, "ja_jp", "k.b") {
+        .Some(v) => assert std.bytes.eq(v, "GenB"),
+        .None => assert false,
+    }
+
+    // Aggregate max_entries is enforced across the 2 archives (8 + 6 = 14 > 10).
+    let hit_limit: bool = try {
+        let _ = import_multi_jars_with_policy(p, "1.21.1", pair.view_of(), 64u32, 10u32, 1_048_576u64, opts)?
+        false
+    } catch {
+        zip.ZipError.TooManyEntries => true,
+        err => {
+            let _ = err
+            false
+        },
+    }
+    assert hit_limit
+
+    // Empty archive list succeeds with valid empty compiled sections.
+    let empty_list: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let empty_out: ImportOutput = import_multi_jars_with_policy(p, "26.1.2", empty_list.view_of(), 64u32, 16u32, 65536u64, opts)?
+    assert_clot_header_ok(empty_out.clot_bytes.view_of())
+    verify_clot_ok(empty_out.clot_bytes.view_of())
+    assert datapack.verify_mtag(pack.section_slice(empty_out.clot_bytes.view_of(), pack.SECT_CONTENT_DEFS))
+    assert_mrc2_compact_open_any_compat(pack.section_slice(empty_out.clot_bytes.view_of(), pack.SECT_RECIPE_GRAPH))
+    assert datapack.verify_mmdl(pack.section_slice(empty_out.clot_bytes.view_of(), pack.SECT_MODELS_PACK))
+    assert datapack.verify_mloc2(pack.section_slice(empty_out.clot_bytes.view_of(), pack.SECT_LOCALIZATION))
+}
+
+test "attach_compiled_pack_sections preserves existing MCNT in slot 10" {
+    let raw_p: str = "mod_id = demo\nlicense = MIT\nallowed_asset_ns = demo\nallowed_data_ns = demo\ninclude_c_tags = false\nnormalize_recipes_26 = false\nsynthesize_26_items = false\n"
+    let p: ImportPolicy = unwrap_policy(raw_p)
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("data/demo/tags/item/gems.json", "{\"values\":[\"demo:ruby\"]}", false)?
+    w.add_file("data/demo/recipe/ruby_block.json", "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"demo:ruby\"}],\"result\":{\"id\":\"demo:ruby_block\"}}", false)?
+    w.add_file("assets/demo/models/block/ruby_block.json", "{\"parent\":\"minecraft:block/cube_all\"}", false)?
+    w.add_file("assets/demo/lang/en_us.json", "{\"item.demo.ruby\":\"Ruby\"}", false)?
+    let base: ImportOutput = compile_archive_with_policy(p, "1.21.1", w.finish().view_of(), 64u32, 16u32, 65536u64)?
+
+    // Compile VFS sections from base_clot (which has empty slot 10).
+    let w_empty: Vec<str> = Vec.new<str>()
+    let opts: ImportCompileOptions = ImportCompileOptions.compiled(false)
+    let secs_a: CompiledPackSections = match compile_clot_vfs_sections(base.clot_bytes.view_of(), "demo", "1.21.1", opts, mut w_empty) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            return
+        },
+    }
+    let with_mtag: Vec<u8> = match attach_compiled_pack_sections(base.clot_bytes.view_of(), secs_a, mut w_empty) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            return
+        },
+    }
+    assert_clot_header_ok(with_mtag.view_of())
+    verify_clot_ok(with_mtag.view_of())
+    assert datapack.verify_mtag(pack.section_slice(with_mtag.view_of(), pack.SECT_CONTENT_DEFS))
+    assert !has_warning_containing(w_empty.view_of(), "preserved existing MCNT")
+
+    // Now attach an MCNT blob into slot 10 and verify MTAG never overwrites it.
+    let cpb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let mcnt: Vec<u8> = cpb.finish()
+    assert is_mcnt_section(mcnt.view_of())
+    let mcnt_clot: Vec<u8> = match content.attach_clot_section(base.clot_bytes.view_of(), pack.SECT_CONTENT_DEFS, 7u32, mcnt.view_of()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            return
+        },
+    }
+    let w_mcnt: Vec<str> = Vec.new<str>()
+    let secs_b: CompiledPackSections = match compile_clot_vfs_sections(mcnt_clot.view_of(), "demo", "1.21.1", opts, mut w_mcnt) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            return
+        },
+    }
+    let preserved: Vec<u8> = match attach_compiled_pack_sections(mcnt_clot.view_of(), secs_b, mut w_mcnt) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            return
+        },
+    }
+    let pv: [u8] = preserved.view_of()
+    assert_clot_header_ok(pv)
+    verify_clot_ok(pv)
+    assert is_mcnt_section(pack.section_slice(pv, pack.SECT_CONTENT_DEFS))
+    assert std.bytes.eq(pack.section_slice(pv, pack.SECT_CONTENT_DEFS), mcnt.view_of())
+    assert pack.section_elem_count(pv, pack.SECT_CONTENT_DEFS) == 7u32
+    assert has_warning_containing(w_mcnt.view_of(), "preserved existing MCNT in slot 10")
+    assert_mrc2_compact_open_any_compat(pack.section_slice(pv, pack.SECT_RECIPE_GRAPH))
+    assert datapack.mrcp2_recipe_count(pack.section_slice(pv, pack.SECT_RECIPE_GRAPH)) == 1u32
+    assert datapack.verify_mmdl(pack.section_slice(pv, pack.SECT_MODELS_PACK))
+    assert datapack.verify_mloc2(pack.section_slice(pv, pack.SECT_LOCALIZATION))
+}

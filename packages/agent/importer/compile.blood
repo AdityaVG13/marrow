@@ -9,13 +9,63 @@ priv const ATLAS_PNG_DEFLATE_LEVEL: u8 = 4u8
 // values never overflow `u32`/`u64` or emit PNGs beyond `image`'s 64M-pixel decode cap.
 priv const MAX_ATLAS_PAGE_DIM: u32 = 4096u32
 
-/// Compiled output produced by `compile_archive_to_clot` and `compile_archive_to_clot_for_mc`.
+/// Compiled output produced by `compile_archive_to_clot`, `compile_archive_to_clot_for_mc`,
+/// `compile_archive_with_policy`, `import_jar_with_compiled_sections`, and `import_multi_jars_with_policy`.
 pub struct ImportOutput {
     /// Complete BLAKE3-256-verified `.clot` binary image.
     pub clot_bytes: Vec<u8>,
     /// Generated `THIRD_PARTY_LICENSES.md` attribution and unofficial-port notice.
     pub license_md: str,
     /// Summary counts, packed atlas dimensions, byte length, and non-fatal warnings.
+    pub report: ImportReport,
+}
+
+/// Compiled `datapack` binary sections targeting `.clot` slots `10..=13`.
+pub struct CompiledPackSections {
+    /// Compiled `MTAG` v1 CSR tag table bytes (slot `10`, shared with `MCNT`).
+    pub mtag: Vec<u8>,
+    /// Compiled `MRCP` v2 (`MRC2`) compact recipe graph bytes (slot `11`).
+    pub mrcp: Vec<u8>,
+    /// Compiled `MMDL` v1 blockstate and model descriptor bytes (slot `12`).
+    pub mmdl: Vec<u8>,
+    /// Compiled `MLOC` v2 multi-locale localization bytes (slot `13`).
+    pub mloc: Vec<u8>,
+    /// Number of compiled tags stored in `mtag`.
+    pub tag_count: u32,
+    /// Number of compiled recipes stored in `mrcp`.
+    pub recipe_count: u32,
+    /// Total compiled models plus blockstates stored in `mmdl`.
+    pub model_entry_count: u32,
+    /// Number of distinct locales stored in `mloc`.
+    pub locale_count: u32,
+}
+
+priv const VFS_ENTRY_STRIDE_BYTES: u64 = 32u64
+
+@derive(Copy, Eq)
+priv struct MultiEntryRef {
+    pub archive_idx: u64,
+    pub entry_idx: u64,
+}
+
+priv struct MultiRawPlanned {
+    pub archive_idx: u64,
+    pub entry_idx: u64,
+    pub gen_rank: u8,
+    pub canon: str,
+    pub kind: AssetKind,
+}
+
+priv struct MultiPlannedEntry {
+    pub primary: MultiEntryRef,
+    pub extras: Vec<MultiEntryRef>,
+    pub canon: str,
+    pub kind: AssetKind,
+    pub merge_mode: MergeMode,
+}
+
+priv struct MultiImportPlan {
+    pub entries: Vec<MultiPlannedEntry>,
     pub report: ImportReport,
 }
 
@@ -633,6 +683,277 @@ priv struct CompiledBody {
     pub report: ImportReport,
     pub locale: text.LocaleBuilder,
     pub locale_entries_merged: u64,
+    pub loaded_mods: Vec<u64>,
+    pub staged_paths: Vec<str>,
+    pub staged_payloads: Vec<Vec<u8>>,
+}
+
+/// Returns `true` when `raw` begins with the canonical `MCNT` v1 magic word (`0x4D434E54`).
+pub fn is_mcnt_section(raw: [u8]) -> bool {
+    raw.len() >= 4u64 && std.bytes.load_u32_le(raw, 0u64) == content.CONTENT_MAGIC
+}
+
+priv fn is_datapack_stageable(ak: AssetKind, canon: str) -> bool {
+    if ak == .Tag || ak == .Recipe || ak == .Model || ak == .Blockstate || ak == .Lang {
+        return true
+    }
+    ak == .Other && ends_with_ascii_ci(canon, ".json") && has_subpath_ci(canon, "marrow_recipe/")
+}
+
+priv fn record_staged_asset(
+    stage_datapack: bool,
+    canon: str,
+    data: [u8],
+    mut staged_paths: Vec<str>,
+    mut staged_payloads: Vec<Vec<u8>>,
+) {
+    if !stage_datapack {
+        return
+    }
+    staged_paths.push(canon.clone())
+    staged_payloads.push(clone_bytes_vec(data))
+}
+
+priv fn push_canon_loaded_mod(mut out: Vec<u64>, canon: [u8]) {
+    let ns_start: u64 = if starts_with_bytes(canon, "data/") {
+        5u64
+    } else if starts_with_bytes(canon, "assets/") {
+        7u64
+    } else {
+        canon.len()
+    }
+    let ns_end: u64 = ns_start
+    while ns_end < canon.len() && canon[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end > ns_start {
+        let ns: [u8] = canon[ns_start..ns_end]
+        if !std.bytes.eq(ns, "c") {
+            push_unique_u64(mut out, std.hash.xxh64(ns, 0u64))
+        }
+    }
+}
+
+priv fn init_loaded_mods(mod_id: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    push_unique_u64(mut out, datapack.id_hash("minecraft"))
+    if mod_id.len() > 0u64 {
+        push_unique_u64(mut out, datapack.id_hash(mod_id))
+    }
+    out
+}
+
+priv fn parse_tag_path_ci(path: str) -> Option<(datapack.TagRegistryKind, str)> {
+    match datapack.parse_tag_path(path) {
+        .Some(v) => .Some(move v),
+        .None => datapack.parse_tag_path(ascii_lower_str_owned(path)),
+    }
+}
+
+priv fn parse_recipe_path_ci(path: str) -> Option<str> {
+    match datapack.parse_recipe_path(path) {
+        .Some(v) => .Some(move v),
+        .None => datapack.parse_recipe_path(ascii_lower_str_owned(path)),
+    }
+}
+
+priv fn parse_model_path_ci(path: str) -> Option<str> {
+    match datapack.parse_model_path(path) {
+        .Some(v) => .Some(move v),
+        .None => datapack.parse_model_path(ascii_lower_str_owned(path)),
+    }
+}
+
+priv fn parse_blockstate_path_ci(path: str) -> Option<str> {
+    match datapack.parse_blockstate_path(path) {
+        .Some(v) => .Some(move v),
+        .None => datapack.parse_blockstate_path(ascii_lower_str_owned(path)),
+    }
+}
+
+priv fn parse_lang_path_ci(path: str) -> Option<(str, bool)> {
+    match datapack.parse_lang_path(path) {
+        .Some(v) => .Some(move v),
+        .None => datapack.parse_lang_path(ascii_lower_str_owned(path)),
+    }
+}
+
+priv fn compile_staged_datapack_sections(
+    paths: [str],
+    payloads: [Vec<u8>],
+    loaded_mods: [u64],
+    mc_code: u32,
+    options: ImportCompileOptions,
+    mut warnings: Vec<str>,
+) -> CompiledPackSections {
+    let order: Vec<u64> = sort_str_indices(paths)
+    let n: u64 = order.len()
+
+    let tc: datapack.TagCompiler = datapack.TagCompiler.new()
+    tc.set_oredict_aliases(options.derive_oredict)
+    if options.seed_conventional_tags {
+        let _seeded: u64 = datapack.seed_conventional_c_tags(mut tc)
+    }
+
+    let recipe_idxs: Vec<u64> = Vec.new<u64>()
+    let mc: datapack.ModelCompiler = datapack.ModelCompiler.new()
+    let lc: datapack.LocaleCompiler = datapack.LocaleCompiler.new()
+
+    let oi: u64 = 0u64
+    while oi < n {
+        let idx: u64 = order[oi]
+        let p: str = paths[idx]
+        let raw: [u8] = payloads[idx].view_of()
+        if parse_tag_path_ci(p) is .Some((kind, tag_id)) {
+            let _ = tc.add_json(kind, tag_id, raw, mut warnings)
+        } else if parse_recipe_path_ci(p) is .Some(_) {
+            recipe_idxs.push(idx)
+        } else if parse_model_path_ci(p) is .Some(model_id) {
+            let _ = mc.add_model_json(model_id, raw, mut warnings)
+        } else if parse_blockstate_path_ci(p) is .Some(block_id) {
+            let _ = mc.add_blockstate_json(block_id, raw, mut warnings)
+        } else if parse_lang_path_ci(p) is .Some((locale_code, is_json)) {
+            if is_json {
+                let _ = lc.add_json(locale_code, raw, mut warnings)
+            } else {
+                let _ = lc.add_lang_17(locale_code, raw, mut warnings)
+            }
+        }
+        oi += 1u64
+    }
+
+    let mtag: Vec<u8> = tc.finish(mut warnings)
+
+    let rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(mc_code)
+    let ri: u64 = 0u64
+    while ri < recipe_idxs.len() {
+        let idx: u64 = recipe_idxs[ri]
+        if parse_recipe_path_ci(paths[idx]) is .Some(recipe_id) {
+            let _ = rc.add_json(recipe_id, payloads[idx].view_of(), loaded_mods, mtag.view_of(), mut warnings)
+        }
+        ri += 1u64
+    }
+    let mrcp: Vec<u8> = rc.finish_with_tags(mtag.view_of())
+    let mmdl: Vec<u8> = mc.finish()
+    let mloc: Vec<u8> = lc.finish()
+
+    let tag_count: u32 = datapack.mtag_tag_count(mtag.view_of())
+    let recipe_count: u32 = datapack.mrcp2_recipe_count(mrcp.view_of())
+    let model_entry_count: u32 = datapack.mmdl_model_count(mmdl.view_of()) + datapack.mmdl_blockstate_count(mmdl.view_of())
+    let locale_count: u32 = datapack.mloc2_locale_count(mloc.view_of()).to_u32()
+
+    CompiledPackSections {
+        mtag: move mtag,
+        mrcp: move mrcp,
+        mmdl: move mmdl,
+        mloc: move mloc,
+        tag_count: tag_count,
+        recipe_count: recipe_count,
+        model_entry_count: model_entry_count,
+        locale_count: locale_count,
+    }
+}
+
+/// Compiles all tags, recipes, models, blockstates, and localization files stored inside
+/// `clot_raw`'s `SECT_ASSET_VFS` (slot `4`) through `datapack` into binary sections `10..=13`.
+///
+/// Validates `clot_raw` with `pack.verify_header` first and sorts extracted VFS paths
+/// lexicographically for deterministic compilation. Returns `pack.ClotError` when the header
+/// or directory is invalid.
+pub fn compile_clot_vfs_sections(
+    clot_raw: [u8],
+    mod_id: str,
+    mc_version: str,
+    options: ImportCompileOptions,
+    mut warnings: Vec<str>,
+) -> Result<CompiledPackSections, pack.ClotError> {
+    match pack.verify_header(clot_raw) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { let _ = value },
+    }
+    let n: u64 = pack.asset_count(clot_raw).to_u64()
+    let sec: [u8] = pack.section_slice(clot_raw, pack.SECT_ASSET_VFS)
+    let arena: [u8] = pack.section_slice(clot_raw, pack.SECT_DATA_ARENA)
+    let paths: Vec<str> = Vec.new<str>()
+    let payloads: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let loaded_mods: Vec<u64> = init_loaded_mods(mod_id)
+
+    if n * VFS_ENTRY_STRIDE_BYTES == sec.len() {
+        let i: u64 = 0u64
+        while i < n {
+            let path_off: u64 = std.bytes.load_u32_le(sec, 8u64 * n + i * 4u64).to_u64()
+            let path_len: u64 = std.bytes.load_u32_le(sec, 12u64 * n + i * 4u64).to_u64()
+            let data_off: u64 = std.bytes.load_u64_le(sec, 16u64 * n + i * 8u64)
+            let data_len: u64 = std.bytes.load_u32_le(sec, 24u64 * n + i * 4u64).to_u64()
+            if path_off <= arena.len()
+                && path_len <= arena.len() - path_off
+                && data_off <= arena.len()
+                && data_len <= arena.len() - data_off
+            {
+                let p_raw: [u8] = arena[path_off..path_off + path_len]
+                push_canon_loaded_mod(mut loaded_mods, p_raw)
+                if try_slice_to_str(p_raw) is .Some(canon) {
+                    let ak: AssetKind = classify_asset_kind(p_raw)
+                    if is_datapack_stageable(ak, canon) {
+                        paths.push(move canon)
+                        payloads.push(clone_bytes_vec(arena[data_off..data_off + data_len]))
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+
+    let eff_opts: ImportCompileOptions = ImportCompileOptions {
+        compile_pack_sections: true,
+        seed_conventional_tags: options.seed_conventional_tags,
+        derive_oredict: options.derive_oredict,
+    }
+    .Ok(compile_staged_datapack_sections(
+        paths.view_of(),
+        payloads.view_of(),
+        loaded_mods.view_of(),
+        parse_mc_version_code(mc_version),
+        eff_opts,
+        mut warnings,
+    ))
+}
+
+/// Attaches compiled `MTAG`, `MRC2`, `MMDL`, and `MLOC` v2 sections onto an existing verified
+/// `.clot` image in slots `10..=13`.
+///
+/// Slot `10` is shared between `pack.SECT_CONTENT_DEFS` (`MCNT`) and `datapack.SECT_TAG_TABLE`
+/// (`MTAG`). When `base_clot` already contains an `MCNT` blob (`0x4D434E54`) in slot `10`, this
+/// function preserves the existing `MCNT` bytes and element count verbatim, records a warning,
+/// and still writes slots `11` (`MRC2`), `12` (`MMDL`), and `13` (`MLOC` v2).
+pub fn attach_compiled_pack_sections(
+    base_clot: [u8],
+    sections: CompiledPackSections,
+    mut warnings: Vec<str>,
+) -> Result<Vec<u8>, pack.ClotError> {
+    match pack.verify_digest(base_clot) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { let _ = value },
+    }
+    let existing_s10: [u8] = pack.section_slice(base_clot, pack.SECT_CONTENT_DEFS)
+    let slot10_has_mcnt: bool = is_mcnt_section(existing_s10)
+    if slot10_has_mcnt && sections.mtag.len() > 0u64 {
+        warnings.push("preserved existing MCNT in slot 10 (SECT_CONTENT_DEFS); skipped writing MTAG")
+    }
+    let mtag_view: [u8] = sections.mtag.view_of()
+    let s10_bytes: [u8] = if slot10_has_mcnt { mtag_view[0u64..0u64] } else { mtag_view }
+    let s10_count: u32 = if slot10_has_mcnt { 0u32 } else { sections.tag_count }
+    content.attach_clot_sections_with_counts(
+        base_clot,
+        s10_bytes,
+        s10_count,
+        sections.mrcp.view_of(),
+        sections.recipe_count,
+        sections.mmdl.view_of(),
+        sections.model_entry_count,
+        sections.mloc.view_of(),
+        sections.locale_count,
+    )
 }
 
 priv fn targets_mc_26_1_plus(mc_version: str) -> bool {
@@ -687,31 +1008,20 @@ priv fn push_unique_u64(mut xs: Vec<u64>, v: u64) {
 }
 
 priv fn collect_loaded_mods(mod_id: str, entries: [PlannedEntry]) -> Vec<u64> {
-    let out: Vec<u64> = Vec.with_capacity<u64>(4u64)
-    push_unique_u64(mut out, datapack.id_hash("minecraft"))
-    if mod_id.len() > 0u64 {
-        push_unique_u64(mut out, datapack.id_hash(mod_id))
-    }
+    let out: Vec<u64> = init_loaded_mods(mod_id)
     let i: u64 = 0u64
     while i < entries.len() {
-        let canon: [u8] = entries[i].canon
-        let ns_start: u64 = if starts_with_bytes(canon, "data/") {
-            5u64
-        } else if starts_with_bytes(canon, "assets/") {
-            7u64
-        } else {
-            canon.len()
-        }
-        let ns_end: u64 = ns_start
-        while ns_end < canon.len() && canon[ns_end] != '/' {
-            ns_end += 1u64
-        }
-        if ns_end > ns_start {
-            let ns: [u8] = canon[ns_start..ns_end]
-            if !std.bytes.eq(ns, "c") {
-                push_unique_u64(mut out, std.hash.xxh64(ns, 0u64))
-            }
-        }
+        push_canon_loaded_mod(mut out, entries[i].canon)
+        i += 1u64
+    }
+    out
+}
+
+priv fn collect_loaded_mods_multi(mod_id: str, entries: [MultiPlannedEntry]) -> Vec<u64> {
+    let out: Vec<u64> = init_loaded_mods(mod_id)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        push_canon_loaded_mod(mut out, entries[i].canon)
         i += 1u64
     }
     out
@@ -852,18 +1162,21 @@ priv fn recipe_conditions_allow_vanilla(raw: [u8], loaded_mods: [u64]) -> bool {
     }
 }
 
-priv fn add_rewritten_recipe(
-    entries: [PlannedEntry],
+priv fn add_rewritten_recipe_checked(
+    collides_plan: bool,
     mut remapped: Vec<str>,
     canon: str,
     target_folder: str,
     data: [u8],
     mut clot: pack.ClotBuilder,
     mut report: ImportReport,
+    stage_datapack: bool,
+    mut staged_paths: Vec<str>,
+    mut staged_payloads: Vec<Vec<u8>>,
 ) {
     let dst: str = rewrite_recipe_folder_ci(canon, target_folder)
     let changed: bool = !std.bytes.eq(dst, canon)
-    if changed && (plan_contains_canon(entries, dst) || str_slice_contains_bytes(remapped.view_of(), dst)) {
+    if changed && (collides_plan || str_slice_contains_bytes(remapped.view_of(), dst)) {
         if report.included_recipes > 0u32 {
             report.included_recipes -= 1u32
         }
@@ -875,8 +1188,275 @@ priv fn add_rewritten_recipe(
         return
     }
     clot.add_asset(dst, data)
+    record_staged_asset(stage_datapack, dst, data, mut staged_paths, mut staged_payloads)
     if changed {
         remapped.push(move dst)
+    }
+}
+
+priv fn add_rewritten_recipe(
+    entries: [PlannedEntry],
+    mut remapped: Vec<str>,
+    canon: str,
+    target_folder: str,
+    data: [u8],
+    mut clot: pack.ClotBuilder,
+    mut report: ImportReport,
+    stage_datapack: bool,
+    mut staged_paths: Vec<str>,
+    mut staged_payloads: Vec<Vec<u8>>,
+) {
+    let dst: str = rewrite_recipe_folder_ci(canon, target_folder)
+    let collides_plan: bool = !std.bytes.eq(dst, canon) && plan_contains_canon(entries, dst)
+    add_rewritten_recipe_checked(
+        collides_plan,
+        mut remapped,
+        canon,
+        target_folder,
+        data,
+        mut clot,
+        mut report,
+        stage_datapack,
+        mut staged_paths,
+        mut staged_payloads,
+    )
+}
+
+priv fn multi_plan_contains_canon(entries: [MultiPlannedEntry], target: [u8]) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match std.bytes.cmp(entries[mid].canon, target) {
+            .Equal => return true,
+            .Less => lo = mid + 1u64,
+            .Greater => hi = mid,
+        }
+    }
+    false
+}
+
+priv fn add_rewritten_recipe_multi(
+    entries: [MultiPlannedEntry],
+    mut remapped: Vec<str>,
+    canon: str,
+    target_folder: str,
+    data: [u8],
+    mut clot: pack.ClotBuilder,
+    mut report: ImportReport,
+    stage_datapack: bool,
+    mut staged_paths: Vec<str>,
+    mut staged_payloads: Vec<Vec<u8>>,
+) {
+    let dst: str = rewrite_recipe_folder_ci(canon, target_folder)
+    let collides_plan: bool = !std.bytes.eq(dst, canon) && multi_plan_contains_canon(entries, dst)
+    add_rewritten_recipe_checked(
+        collides_plan,
+        mut remapped,
+        canon,
+        target_folder,
+        data,
+        mut clot,
+        mut report,
+        stage_datapack,
+        mut staged_paths,
+        mut staged_payloads,
+    )
+}
+
+priv fn synthesize_missing_client_item_defs_multi(entries: [MultiPlannedEntry], mut clot: pack.ClotBuilder) {
+    let item_path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    let model_ref: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(144u64)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].kind == .Model {
+            let canon: [u8] = entries[i].canon
+            match split_item_model_canon(canon) {
+                .None => (),
+                .Some(parts) => {
+                    let ns: [u8] = canon[7u64..parts.0]
+                    let id: [u8] = canon[parts.1..parts.2]
+                    item_path.clear()
+                    item_path.push_str("assets/")
+                    item_path.push_bytes(ns)
+                    item_path.push_str("/items/")
+                    item_path.push_bytes(id)
+                    item_path.push_str(".json")
+                    if !multi_plan_contains_canon(entries, item_path.view_of()) {
+                        model_ref.clear()
+                        model_ref.push_bytes(ns)
+                        model_ref.push_str(":item/")
+                        model_ref.push_bytes(id)
+                        body.clear()
+                        body.push_str("{\"model\":{\"type\":\"minecraft:model\",\"model\":")
+                        push_json_escaped(mut body, model_ref.view_of())
+                        body.push_str("}}")
+                        clot.add_asset(bytes_to_str_lossy(item_path), body.view_of())
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn process_texture_png_entry(
+    move canon: str,
+    data: Vec<u8>,
+    mut clot: pack.ClotBuilder,
+    mut sprites: Vec<DecodedSprite>,
+    mut specs: Vec<mesh.SpriteSpec>,
+    mut standalone: Vec<StandaloneSprite>,
+    mut report: ImportReport,
+) {
+    match try_decode_png(data.view_of()) {
+        .Some(img) => {
+            if img.width > ATLAS_MAX_SPRITE_DIM || img.height > ATLAS_MAX_SPRITE_DIM {
+                let px_count: u64 = img.width.to_u64() * img.height.to_u64()
+                if data.len() > px_count * 2u64 {
+                    let reenc: Vec<u8> = encode_atlas_png_rgba8(img.width, img.height, img.pixels.view_of())
+                    if reenc.len() < data.len() {
+                        clot.add_asset(canon, reenc.view_of())
+                    } else {
+                        clot.add_asset(canon, data.view_of())
+                    }
+                } else {
+                    clot.add_asset(canon, data.view_of())
+                }
+                standalone.push(StandaloneSprite {
+                    canon: move canon,
+                    width: img.width,
+                    height: img.height,
+                })
+            } else {
+                // Also emit the original PNG bytes at `canon` in `SECT_ASSET_VFS` so
+                // vanilla's model baker can load individual textures without unpacking
+                // the packed atlas. Planned entries are strictly deduplicated by
+                // `canon`, so each canonical texture path is emitted once.
+                clot.add_asset(canon, data.view_of())
+                let sid: u32 = saturating_u32(sprites.len())
+                specs.push(mesh.SpriteSpec {
+                    id: sid,
+                    w: img.width,
+                    h: img.height,
+                })
+                sprites.push(DecodedSprite {
+                    canon: move canon,
+                    width: img.width,
+                    height: img.height,
+                    pixels: move img.pixels,
+                })
+            }
+        },
+        .None => {
+            if report.included_textures > 0u32 {
+                report.included_textures -= 1u32
+            }
+            if report.included_total > 0u32 {
+                report.included_total -= 1u32
+            }
+            report.failed_pngs += 1u32
+            let reason: str = image.decode_png_reason(data.view_of())
+            report.warnings.push(concat_two(concat_two("skipped PNG: ", canon), concat_two(" (", concat_two(reason, ")"))))
+        },
+    }
+}
+
+priv fn process_single_lang_entry(
+    canon: str,
+    data: [u8],
+    stage_datapack: bool,
+    mut clot: pack.ClotBuilder,
+    mut locale: text.LocaleBuilder,
+    mut locale_entries_merged: u64,
+    mut report: ImportReport,
+    mut staged_paths: Vec<str>,
+    mut staged_payloads: Vec<Vec<u8>>,
+) {
+    clot.add_asset(canon, data)
+    record_staged_asset(stage_datapack, canon, data, mut staged_paths, mut staged_payloads)
+    if stage_datapack {
+        return
+    }
+    let is_en_json: bool = ends_with_ascii_ci(canon, "/lang/en_us.json")
+    let is_en_17: bool = ends_with_ascii_ci(canon, "/lang/en_us.lang")
+    if is_en_json || is_en_17 {
+        match try_slice_to_str(data) {
+            .None => report.warnings.push(concat_two("skipped non-UTF-8 lang: ", canon)),
+            .Some(src) => {
+                if is_en_json && !is_valid_json_object(data) {
+                    report.warnings.push(concat_two("skipped malformed lang: ", canon))
+                } else {
+                    let part_bytes: Vec<u8> = if is_en_json {
+                        text.parse_mc_lang_json(src).finish()
+                    } else {
+                        text.parse_mc_lang_17(src).finish()
+                    }
+                    let added: u32 = merge_mloc_into(mut locale, part_bytes.view_of())
+                    locale_entries_merged += added.to_u64()
+                }
+            },
+        }
+    }
+}
+
+priv fn process_merged_lang_entry(
+    canon: str,
+    files: [Vec<u8>],
+    paths: [str],
+    is_json: bool,
+    stage_datapack: bool,
+    mut clot: pack.ClotBuilder,
+    mut locale: text.LocaleBuilder,
+    mut locale_entries_merged: u64,
+    mut report: ImportReport,
+    mut staged_paths: Vec<str>,
+    mut staged_payloads: Vec<Vec<u8>>,
+) {
+    let merged: (Vec<u8>, Vec<u8>) = merge_lang_files(
+        files,
+        paths,
+        is_json,
+        mut report.warnings,
+    )
+    clot.add_asset(canon, merged.0.view_of())
+    record_staged_asset(stage_datapack, canon, merged.0.view_of(), mut staged_paths, mut staged_payloads)
+    if !stage_datapack {
+        let is_en_json: bool = ends_with_ascii_ci(canon, "/lang/en_us.json")
+        let is_en_17: bool = ends_with_ascii_ci(canon, "/lang/en_us.lang")
+        if is_en_json || is_en_17 {
+            let added: u32 = merge_mloc_into(mut locale, merged.1.view_of())
+            locale_entries_merged += added.to_u64()
+        }
+    }
+}
+
+priv fn resolve_recipe_target_and_bytes(
+    canon: str,
+    data: [u8],
+    loaded_mods: [u64],
+    mut warnings: Vec<str>,
+) -> (str, Option<Vec<u8>>) {
+    match datapack.classify_recipe_route(data, loaded_mods) {
+        .VanillaOk => {
+            if !recipe_conditions_allow_vanilla(data, loaded_mods) {
+                ("marrow_recipe/", .None)
+            } else {
+                match datapack.normalize_recipe_json_121_to_26(data) {
+                    .Some(norm) => ("recipe/", .Some(move norm)),
+                    .None => {
+                        warnings.push(concat_two("skipped recipe normalization: ", canon))
+                        ("marrow_recipe/", .None)
+                    },
+                }
+            }
+        },
+        .MoveToMarrowRecipe => ("marrow_recipe/", .None),
+        .Malformed => {
+            warnings.push(concat_two("remapped malformed recipe: ", canon))
+            ("marrow_recipe/", .None)
+        },
     }
 }
 
@@ -887,6 +1467,32 @@ priv fn compile_planned_body(
     mod_version: str,
     synthesize_26_items: bool,
     normalize_recipes_26: bool,
+    zip_bytes: [u8],
+    max_atlas_dim: u32,
+    max_total_uncomp: u64,
+) -> CompiledBody fails { zip.ZipError } {
+    compile_planned_body_inner(
+        arch,
+        move plan,
+        mod_id,
+        mod_version,
+        synthesize_26_items,
+        normalize_recipes_26,
+        false,
+        zip_bytes,
+        max_atlas_dim,
+        max_total_uncomp,
+    )?
+}
+
+priv fn compile_planned_body_inner(
+    arch: zip.ZipArchive,
+    move plan: ImportPlan,
+    mod_id: str,
+    mod_version: str,
+    synthesize_26_items: bool,
+    normalize_recipes_26: bool,
+    stage_datapack: bool,
     zip_bytes: [u8],
     max_atlas_dim: u32,
     max_total_uncomp: u64,
@@ -908,8 +1514,9 @@ priv fn compile_planned_body(
     let specs: Vec<mesh.SpriteSpec> = Vec.new<mesh.SpriteSpec>()
     let standalone: Vec<StandaloneSprite> = Vec.new<StandaloneSprite>()
     let loaded_mods_vec: Vec<u64> = collect_loaded_mods(mod_id, plan.entries.view_of())
-    let loaded_mods: [u64] = loaded_mods_vec.view_of()
     let remapped_recipes: Vec<str> = Vec.new<str>()
+    let staged_paths: Vec<str> = Vec.new<str>()
+    let staged_payloads: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
 
     let i: u64 = 0u64
     while i < plan.entries.len() {
@@ -922,60 +1529,16 @@ priv fn compile_planned_body(
         let data: Vec<u8> = zip.read_entry(zip_bytes, e, max_entry_bytes, DEFAULT_MAX_RATIO)?
 
         if ak == .TexturePng {
-            match try_decode_png(data.view_of()) {
-                .Some(img) => {
-                    if img.width > ATLAS_MAX_SPRITE_DIM || img.height > ATLAS_MAX_SPRITE_DIM {
-                        let px_count: u64 = img.width.to_u64() * img.height.to_u64()
-                        if data.len() > px_count * 2u64 {
-                            let reenc: Vec<u8> = encode_atlas_png_rgba8(img.width, img.height, img.pixels.view_of())
-                            if reenc.len() < data.len() {
-                                clot.add_asset(canon, reenc.view_of())
-                            } else {
-                                clot.add_asset(canon, data.view_of())
-                            }
-                        } else {
-                            clot.add_asset(canon, data.view_of())
-                        }
-                        standalone.push(StandaloneSprite {
-                            canon: move canon,
-                            width: img.width,
-                            height: img.height,
-                        })
-                    } else {
-                        // Also emit the original PNG bytes at `canon` in `SECT_ASSET_VFS` so
-                        // vanilla's model baker can load individual textures without unpacking
-                        // the packed atlas. `plan.entries` is already strictly deduplicated by
-                        // `canon`, so each canonical texture path is emitted once.
-                        clot.add_asset(canon, data.view_of())
-                        let sid: u32 = saturating_u32(sprites.len())
-                        specs.push(mesh.SpriteSpec {
-                            id: sid,
-                            w: img.width,
-                            h: img.height,
-                        })
-                        sprites.push(DecodedSprite {
-                            canon: move canon,
-                            width: img.width,
-                            height: img.height,
-                            pixels: move img.pixels,
-                        })
-                    }
-                },
-                .None => {
-                    if report.included_textures > 0u32 {
-                        report.included_textures -= 1u32
-                    }
-                    if report.included_total > 0u32 {
-                        report.included_total -= 1u32
-                    }
-                    report.failed_pngs += 1u32
-                    let reason: str = image.decode_png_reason(data.view_of())
-                    report.warnings.push(concat_two(concat_two("skipped PNG: ", canon), concat_two(" (", concat_two(reason, ")"))))
-                },
-            }
+            process_texture_png_entry(
+                move canon,
+                data,
+                mut clot,
+                mut sprites,
+                mut specs,
+                mut standalone,
+                mut report,
+            )
         } else if ak == .Lang {
-            let is_en_json: bool = ends_with_ascii_ci(canon, "/lang/en_us.json")
-            let is_en_17: bool = ends_with_ascii_ci(canon, "/lang/en_us.lang")
             if has_extras && (mode == .MergeLangJson || mode == .MergeLang17) {
                 let files: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(1u64 + plan.entries[i].extra_idxs.len())
                 let paths: Vec<str> = Vec.with_capacity<str>(1u64 + plan.entries[i].extra_idxs.len())
@@ -989,38 +1552,31 @@ priv fn compile_planned_body(
                     files.push(move xdata)
                     ei += 1u64
                 }
-                let is_json: bool = mode == .MergeLangJson
-                let merged: (Vec<u8>, Vec<u8>) = merge_lang_files(
+                process_merged_lang_entry(
+                    canon,
                     files.view_of(),
                     paths.view_of(),
-                    is_json,
-                    mut report.warnings,
+                    mode == .MergeLangJson,
+                    stage_datapack,
+                    mut clot,
+                    mut locale,
+                    mut locale_entries_merged,
+                    mut report,
+                    mut staged_paths,
+                    mut staged_payloads,
                 )
-                clot.add_asset(canon, merged.0.view_of())
-                if is_en_json || is_en_17 {
-                    let added: u32 = merge_mloc_into(mut locale, merged.1.view_of())
-                    locale_entries_merged += added.to_u64()
-                }
             } else {
-                clot.add_asset(canon, data.view_of())
-                if is_en_json || is_en_17 {
-                    match try_slice_to_str(data.view_of()) {
-                        .None => report.warnings.push(concat_two("skipped non-UTF-8 lang: ", canon)),
-                        .Some(src) => {
-                            if is_en_json && !is_valid_json_object(data.view_of()) {
-                                report.warnings.push(concat_two("skipped malformed lang: ", canon))
-                            } else {
-                                let part_bytes: Vec<u8> = if is_en_json {
-                                    text.parse_mc_lang_json(src).finish()
-                                } else {
-                                    text.parse_mc_lang_17(src).finish()
-                                }
-                                let added: u32 = merge_mloc_into(mut locale, part_bytes.view_of())
-                                locale_entries_merged += added.to_u64()
-                            }
-                        },
-                    }
-                }
+                process_single_lang_entry(
+                    canon,
+                    data.view_of(),
+                    stage_datapack,
+                    mut clot,
+                    mut locale,
+                    mut locale_entries_merged,
+                    mut report,
+                    mut staged_paths,
+                    mut staged_payloads,
+                )
             }
         } else if has_extras && (mode == .MergeTagJson || mode == .MergeDataMapJson) {
             let files: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(1u64 + plan.entries[i].extra_idxs.len())
@@ -1042,71 +1598,48 @@ priv fn compile_planned_body(
                 mut report.warnings,
             )
             clot.add_asset(canon, merged_bytes.view_of())
+            if mode == .MergeTagJson {
+                record_staged_asset(stage_datapack, canon, merged_bytes.view_of(), mut staged_paths, mut staged_payloads)
+            }
         } else if normalize_recipes_26 && ak == .Recipe && ends_with_ascii_ci(canon, ".json") {
-            match datapack.classify_recipe_route(data.view_of(), loaded_mods) {
-                .VanillaOk => {
-                    if !recipe_conditions_allow_vanilla(data.view_of(), loaded_mods) {
-                        add_rewritten_recipe(
-                            plan.entries.view_of(),
-                            mut remapped_recipes,
-                            canon,
-                            "marrow_recipe/",
-                            data.view_of(),
-                            mut clot,
-                            mut report,
-                        )
-                    } else {
-                        match datapack.normalize_recipe_json_121_to_26(data.view_of()) {
-                            .Some(norm) => add_rewritten_recipe(
-                                plan.entries.view_of(),
-                                mut remapped_recipes,
-                                canon,
-                                "recipe/",
-                                norm.view_of(),
-                                mut clot,
-                                mut report,
-                            ),
-                            .None => {
-                                report.warnings.push(concat_two("skipped recipe normalization: ", canon))
-                                add_rewritten_recipe(
-                                    plan.entries.view_of(),
-                                    mut remapped_recipes,
-                                    canon,
-                                    "marrow_recipe/",
-                                    data.view_of(),
-                                    mut clot,
-                                    mut report,
-                                )
-                            },
-                        }
-                    }
-                },
-                .MoveToMarrowRecipe => {
-                    add_rewritten_recipe(
-                        plan.entries.view_of(),
-                        mut remapped_recipes,
-                        canon,
-                        "marrow_recipe/",
-                        data.view_of(),
-                        mut clot,
-                        mut report,
-                    )
-                },
-                .Malformed => {
-                    report.warnings.push(concat_two("remapped malformed recipe: ", canon))
-                    add_rewritten_recipe(
-                        plan.entries.view_of(),
-                        mut remapped_recipes,
-                        canon,
-                        "marrow_recipe/",
-                        data.view_of(),
-                        mut clot,
-                        mut report,
-                    )
-                },
+            let routed: (str, Option<Vec<u8>>) = resolve_recipe_target_and_bytes(
+                canon,
+                data.view_of(),
+                loaded_mods_vec.view_of(),
+                mut report.warnings,
+            )
+            match routed.1 {
+                .Some(norm) => add_rewritten_recipe(
+                    plan.entries.view_of(),
+                    mut remapped_recipes,
+                    canon,
+                    routed.0,
+                    norm.view_of(),
+                    mut clot,
+                    mut report,
+                    stage_datapack,
+                    mut staged_paths,
+                    mut staged_payloads,
+                ),
+                .None => add_rewritten_recipe(
+                    plan.entries.view_of(),
+                    mut remapped_recipes,
+                    canon,
+                    routed.0,
+                    data.view_of(),
+                    mut clot,
+                    mut report,
+                    stage_datapack,
+                    mut staged_paths,
+                    mut staged_payloads,
+                ),
             }
         } else {
             clot.add_asset(canon, data.view_of())
+            if stage_datapack && is_datapack_stageable(ak, canon) {
+                staged_paths.push(move canon)
+                staged_payloads.push(move data)
+            }
         }
         i += 1u64
     }
@@ -1131,6 +1664,9 @@ priv fn compile_planned_body(
         report: move report,
         locale: move locale,
         locale_entries_merged: locale_entries_merged,
+        loaded_mods: move loaded_mods_vec,
+        staged_paths: move staged_paths,
+        staged_payloads: move staged_payloads,
     }
 }
 
@@ -1138,32 +1674,63 @@ priv fn finalize_compiled_clot(
     move body: CompiledBody,
     move license_md: str,
 ) -> ImportOutput {
+    finalize_compiled_clot_with_options(move body, move license_md, 0u32, ImportCompileOptions.defaults())
+}
+
+priv fn finalize_compiled_clot_with_options(
+    move body: CompiledBody,
+    move license_md: str,
+    mc_code: u32,
+    options: ImportCompileOptions,
+) -> ImportOutput {
     let clot: pack.ClotBuilder = move body.clot
     let report: ImportReport = move body.report
     let locale: text.LocaleBuilder = move body.locale
     let locale_entries_merged: u64 = body.locale_entries_merged
+    let loaded_mods: Vec<u64> = move body.loaded_mods
+    let staged_paths: Vec<str> = move body.staged_paths
+    let staged_payloads: Vec<Vec<u8>> = move body.staged_payloads
 
     clot.add_asset(LICENSE_ASSET_PATH, license_md)
 
-    let base_clot: Vec<u8> = clot.finish()
-    let final_clot: Vec<u8> = if locale_entries_merged > 0u64 {
-        let loc_bytes: Vec<u8> = locale.finish()
-        let loc_count: u32 = text.locale_count(loc_bytes.view_of())
-        match content.attach_clot_section(
-            base_clot.view_of(),
-            content.SECT_LOCALIZATION,
-            loc_count,
-            loc_bytes.view_of(),
-        ) {
-            .Ok { value } => move value,
-            .Err { error } => {
-                let _ = error
-                report.warnings.push("failed to attach SECT_LOCALIZATION section")
-                move base_clot
-            },
-        }
+    let final_clot: Vec<u8> = if options.compile_pack_sections {
+        let secs: CompiledPackSections = compile_staged_datapack_sections(
+            staged_paths.view_of(),
+            staged_payloads.view_of(),
+            loaded_mods.view_of(),
+            mc_code,
+            options,
+            mut report.warnings,
+        )
+        // Fresh `ClotBuilder` created by the importer holds no `MCNT` in slot 10, so `MTAG`
+        // occupies slot 10 (`pack.SECT_CONTENT_DEFS` == `datapack.SECT_TAG_TABLE` == 10).
+        // Callers attaching onto an existing `MCNT`-bearing `.clot` use `attach_compiled_pack_sections`.
+        clot.set_section_bytes(CLOT_SLOT_TAG_TABLE, secs.tag_count, secs.mtag.view_of())
+        clot.set_section_bytes(CLOT_SLOT_RECIPE_GRAPH, secs.recipe_count, secs.mrcp.view_of())
+        clot.set_section_bytes(CLOT_SLOT_MODELS_PACK, secs.model_entry_count, secs.mmdl.view_of())
+        clot.set_section_bytes(CLOT_SLOT_LOCALIZATION, secs.locale_count, secs.mloc.view_of())
+        clot.finish()
     } else {
-        move base_clot
+        let base_clot: Vec<u8> = clot.finish()
+        if locale_entries_merged > 0u64 {
+            let loc_bytes: Vec<u8> = locale.finish()
+            let loc_count: u32 = text.locale_count(loc_bytes.view_of())
+            match content.attach_clot_section(
+                base_clot.view_of(),
+                content.SECT_LOCALIZATION,
+                loc_count,
+                loc_bytes.view_of(),
+            ) {
+                .Ok { value } => move value,
+                .Err { error } => {
+                    let _ = error
+                    report.warnings.push("failed to attach SECT_LOCALIZATION section")
+                    move base_clot
+                },
+            }
+        } else {
+            move base_clot
+        }
     }
 
     report.clot_bytes = final_clot.len()
@@ -1212,16 +1779,39 @@ pub fn compile_archive_to_clot_for_mc(
     max_entries: u32,
     max_total_uncomp: u64,
 ) -> ImportOutput fails { zip.ZipError } {
+    compile_archive_to_clot_with_options(
+        kind,
+        mc_version,
+        zip_bytes,
+        max_atlas_dim,
+        max_entries,
+        max_total_uncomp,
+        ImportCompileOptions.defaults(),
+    )?
+}
+
+/// Compiles allowed runtime assets from `zip_bytes` for target `mc_version` using
+/// `upstream_profile_for_mc(kind, mc_version)` and explicit `ImportCompileOptions`.
+pub fn compile_archive_to_clot_with_options(
+    kind: UpstreamKind,
+    mc_version: str,
+    zip_bytes: [u8],
+    max_atlas_dim: u32,
+    max_entries: u32,
+    max_total_uncomp: u64,
+    options: ImportCompileOptions,
+) -> ImportOutput fails { zip.ZipError } {
     let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
     let plan: ImportPlan = plan_open_archive(kind, zip_bytes, arch)
     let profile: UpstreamProfile = upstream_profile_for_mc(kind, mc_version)
-    let body: CompiledBody = compile_planned_body(
+    let body: CompiledBody = compile_planned_body_inner(
         arch,
         move plan,
         profile.id,
         profile.pinned_sha,
         true,
         targets_mc_26_1_plus(mc_version),
+        options.compile_pack_sections,
         zip_bytes,
         max_atlas_dim,
         max_total_uncomp,
@@ -1231,5 +1821,610 @@ pub fn compile_archive_to_clot_for_mc(
         body.report.included_total,
         body.report.excluded_count,
     )
-    finalize_compiled_clot(move body, move license_md)
+    finalize_compiled_clot_with_options(
+        move body,
+        move license_md,
+        parse_mc_version_code(mc_version),
+        options,
+    )
+}
+
+/// Compiles allowed runtime assets from `zip_bytes` under a declarative `ImportPolicy` with
+/// explicit `ImportCompileOptions`.
+pub fn compile_archive_with_policy_options(
+    policy: ImportPolicy,
+    mc_version: str,
+    zip_bytes: [u8],
+    max_atlas_dim: u32,
+    max_entries: u32,
+    max_total_uncomp: u64,
+    options: ImportCompileOptions,
+) -> ImportOutput fails { zip.ZipError } {
+    let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
+    let plan: ImportPlan = plan_open_archive_with_policy(policy, zip_bytes, arch)
+    let resolved_sha: str = policy_sha_for_mc(policy, mc_version)
+    let body: CompiledBody = compile_planned_body_inner(
+        arch,
+        move plan,
+        policy.mod_id,
+        resolved_sha,
+        policy.synthesize_26_items,
+        policy.normalize_recipes_26 || targets_mc_26_1_plus(mc_version),
+        options.compile_pack_sections,
+        zip_bytes,
+        max_atlas_dim,
+        max_total_uncomp,
+    )?
+    let license_md: str = render_policy_license(
+        policy,
+        resolved_sha,
+        body.report.included_total,
+        body.report.excluded_count,
+    )
+    finalize_compiled_clot_with_options(
+        move body,
+        move license_md,
+        parse_mc_version_code(mc_version),
+        options,
+    )
+}
+
+/// Compiles allowed runtime assets from `zip_bytes` under `policy` and embeds compiled `datapack`
+/// sections `MTAG` (slot `10`), `MRC2` (slot `11`), `MMDL` (slot `12`), and `MLOC` v2 (slot `13`)
+/// alongside `SECT_ASSET_VFS` (slot `4`).
+///
+/// Seeds conventional `c:*` tags when `policy.include_c_tags` is `true` and enables `1.7.10`
+/// `OreDictionary` alias derivation.
+pub fn import_jar_with_compiled_sections(
+    policy: ImportPolicy,
+    mc_version: str,
+    zip_bytes: [u8],
+    max_atlas_dim: u32,
+    max_entries: u32,
+    max_total_uncomp: u64,
+) -> ImportOutput fails { zip.ZipError } {
+    compile_archive_with_policy_options(
+        policy,
+        mc_version,
+        zip_bytes,
+        max_atlas_dim,
+        max_entries,
+        max_total_uncomp,
+        ImportCompileOptions.compiled(policy.include_c_tags),
+    )?
+}
+
+priv fn multi_planned_cmp(
+    archives: [Vec<u8>],
+    archs: [zip.ZipArchive],
+    items: [MultiRawPlanned],
+    a: u64,
+    b: u64,
+) -> Ordering {
+    let c: Ordering = std.bytes.cmp(items[a].canon, items[b].canon)
+    if !(c is .Equal) {
+        return c
+    }
+    if items[a].gen_rank < items[b].gen_rank {
+        return Ordering.Less
+    }
+    if items[a].gen_rank > items[b].gen_rank {
+        return Ordering.Greater
+    }
+    let ac: Ordering = cmp_u64_ord(items[a].archive_idx, items[b].archive_idx)
+    if !(ac is .Equal) {
+        return ac
+    }
+    let na: [u8] = zip.entry_name(
+        archives[items[a].archive_idx].view_of(),
+        archs[items[a].archive_idx].entries[items[a].entry_idx],
+    )
+    let nb: [u8] = zip.entry_name(
+        archives[items[b].archive_idx].view_of(),
+        archs[items[b].archive_idx].entries[items[b].entry_idx],
+    )
+    let nc: Ordering = std.bytes.cmp(na, nb)
+    if !(nc is .Equal) {
+        return nc
+    }
+    cmp_u64_ord(items[a].entry_idx, items[b].entry_idx)
+}
+
+priv fn sort_multi_planned_order(
+    archives: [Vec<u8>],
+    archs: [zip.ZipArchive],
+    items: [MultiRawPlanned],
+) -> Vec<u64> {
+    let n: u64 = items.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = order.view_of_mut()
+        std.slice.sort_by(mut sl, |a: u64, b: u64| -> Ordering {
+            multi_planned_cmp(archives, archs, items, a, b)
+        })
+    }
+    order
+}
+
+priv fn format_multi_dup_merge_warning(
+    archives: [Vec<u8>],
+    archs: [zip.ZipArchive],
+    raw_planned: [MultiRawPlanned],
+    order: [u64],
+    run_start: u64,
+    run_end: u64,
+    canon: str,
+) -> str {
+    let wb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(canon.len() + 96u64)
+    wb.push_str("merged duplicate asset: ")
+    wb.push_str(canon)
+    wb.push_str(" (")
+    let m: u64 = run_start
+    while m < run_end {
+        if m > run_start {
+            wb.push_str(", ")
+        }
+        let item: u64 = order[m]
+        let ai: u64 = raw_planned[item].archive_idx
+        let ei: u64 = raw_planned[item].entry_idx
+        let rname: [u8] = zip.entry_name(archives[ai].view_of(), archs[ai].entries[ei])
+        wb.push_str(sanitize_path_for_warning(rname))
+        m += 1u64
+    }
+    wb.push_byte(')')
+    bytes_to_str_lossy(wb)
+}
+
+priv fn plan_multi_archives_with_policy(
+    policy: ImportPolicy,
+    archives: [Vec<u8>],
+    archs: [zip.ZipArchive],
+) -> MultiImportPlan {
+    let raw_planned: Vec<MultiRawPlanned> = Vec.new<MultiRawPlanned>()
+    let warnings: Vec<str> = Vec.new<str>()
+    let total_entries: u64 = 0u64
+    let excluded_count: u64 = 0u64
+    let skipped_non_asset: u64 = 0u64
+
+    let ai: u64 = 0u64
+    while ai < archs.len() {
+        let zb: [u8] = archives[ai].view_of()
+        let arch_n: u64 = archs[ai].entries.len()
+        total_entries += arch_n
+        let prefix_len: u64 = detect_wrapper_prefix_len_with_policy(policy, zb, archs[ai])
+        let i: u64 = 0u64
+        while i < arch_n {
+            let e: zip.ZipEntry = archs[ai].entries[i]
+            let raw_name: [u8] = zip.entry_name(zb, e)
+            if e.is_symlink {
+                excluded_count += 1u64
+                warnings.push(concat_two("excluded symlink entry: ", sanitize_path_for_warning(raw_name)))
+            } else if !is_safe_import_path(raw_name) {
+                excluded_count += 1u64
+                warnings.push(concat_two("excluded unsafe path entry: ", sanitize_path_for_warning(raw_name)))
+            } else if e.is_dir || raw_name.len() <= prefix_len {
+                skipped_non_asset += 1u64
+            } else {
+                let stripped: [u8] = raw_name[prefix_len..raw_name.len()]
+                match try_slice_to_str(stripped) {
+                    .None => {
+                        excluded_count += 1u64
+                        warnings.push("excluded non-UTF-8 path entry")
+                    },
+                    .Some(norm_path) => {
+                        match classify_path_with_policy(policy, norm_path) {
+                            .Excluded => excluded_count += 1u64,
+                            .SkippedNonAsset => skipped_non_asset += 1u64,
+                            .Allowed => {
+                                match normalize_resource_path(norm_path) {
+                                    .None => skipped_non_asset += 1u64,
+                                    .Some(canon) => {
+                                        let ak: AssetKind = classify_asset_kind(canon)
+                                        let gr: u8 = source_gen_rank(raw_name)
+                                        raw_planned.push(MultiRawPlanned {
+                                            archive_idx: ai,
+                                            entry_idx: i,
+                                            gen_rank: gr,
+                                            canon: move canon,
+                                            kind: ak,
+                                        })
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+            i += 1u64
+        }
+        ai += 1u64
+    }
+
+    let order: Vec<u64> = sort_multi_planned_order(archives, archs, raw_planned.view_of())
+    let dedup: Vec<MultiPlannedEntry> = Vec.with_capacity<MultiPlannedEntry>(order.len())
+    let merged_duplicate_entries: u64 = 0u64
+    let included_textures: u64 = 0u64
+    let included_models: u64 = 0u64
+    let included_blockstates: u64 = 0u64
+    let included_recipes: u64 = 0u64
+    let included_langs: u64 = 0u64
+    let included_tags: u64 = 0u64
+    let included_sounds: u64 = 0u64
+    let included_other: u64 = 0u64
+    let included_total: u64 = 0u64
+
+    let k: u64 = 0u64
+    while k < order.len() {
+        let run_start: u64 = k
+        let first_idx: u64 = order[run_start]
+        let run_end: u64 = run_start + 1u64
+        while run_end < order.len()
+            && std.bytes.eq(raw_planned[order[run_end]].canon, raw_planned[first_idx].canon)
+        {
+            run_end += 1u64
+        }
+
+        let canon: str = raw_planned[first_idx].canon.clone()
+        let ak: AssetKind = raw_planned[first_idx].kind
+        let mode: MergeMode = merge_mode_for_canon(canon)
+        let extras: Vec<MultiEntryRef> = Vec.new<MultiEntryRef>()
+        let primary: MultiEntryRef = MultiEntryRef {
+            archive_idx: raw_planned[first_idx].archive_idx,
+            entry_idx: raw_planned[first_idx].entry_idx,
+        }
+
+        if run_end - run_start > 1u64 {
+            if mode != .Replace {
+                let m: u64 = run_start + 1u64
+                while m < run_end {
+                    let ri: u64 = order[m]
+                    extras.push(MultiEntryRef {
+                        archive_idx: raw_planned[ri].archive_idx,
+                        entry_idx: raw_planned[ri].entry_idx,
+                    })
+                    merged_duplicate_entries += 1u64
+                    m += 1u64
+                }
+                warnings.push(format_multi_dup_merge_warning(
+                    archives,
+                    archs,
+                    raw_planned.view_of(),
+                    order.view_of(),
+                    run_start,
+                    run_end,
+                    canon,
+                ))
+            } else {
+                // Prefer highest `gen_rank`; on equal `gen_rank`, later archive overlays earlier archive
+                // (while keeping the first entry within the same archive, matching single-archive order).
+                let win_k: u64 = run_start
+                let win_rank: u8 = raw_planned[first_idx].gen_rank
+                let win_arch: u64 = raw_planned[first_idx].archive_idx
+                let scan: u64 = run_start + 1u64
+                while scan < run_end {
+                    let si: u64 = order[scan]
+                    let r: u8 = raw_planned[si].gen_rank
+                    let sa: u64 = raw_planned[si].archive_idx
+                    if r > win_rank || (r == win_rank && sa > win_arch) {
+                        win_rank = r
+                        win_arch = sa
+                        win_k = scan
+                    }
+                    scan += 1u64
+                }
+                let wi: u64 = order[win_k]
+                primary = MultiEntryRef {
+                    archive_idx: raw_planned[wi].archive_idx,
+                    entry_idx: raw_planned[wi].entry_idx,
+                }
+                let win_raw: [u8] = zip.entry_name(
+                    archives[primary.archive_idx].view_of(),
+                    archs[primary.archive_idx].entries[primary.entry_idx],
+                )
+                let drop_k: u64 = run_start
+                while drop_k < run_end {
+                    if drop_k != win_k {
+                        skipped_non_asset += 1u64
+                        let di: u64 = order[drop_k]
+                        let lose_raw: [u8] = zip.entry_name(
+                            archives[raw_planned[di].archive_idx].view_of(),
+                            archs[raw_planned[di].archive_idx].entries[raw_planned[di].entry_idx],
+                        )
+                        warnings.push(format_dup_skip_warning(canon, win_raw, lose_raw))
+                    }
+                    drop_k += 1u64
+                }
+            }
+        }
+
+        match ak {
+            .TexturePng => included_textures += 1u64,
+            .Model => included_models += 1u64,
+            .Blockstate => included_blockstates += 1u64,
+            .Recipe => included_recipes += 1u64,
+            .Lang => included_langs += 1u64,
+            .Tag => included_tags += 1u64,
+            .Sound => included_sounds += 1u64,
+            .TextureMeta => included_other += 1u64,
+            .Other => included_other += 1u64,
+        }
+        included_total += 1u64
+        dedup.push(MultiPlannedEntry {
+            primary: primary,
+            extras: move extras,
+            canon: move canon,
+            kind: ak,
+            merge_mode: mode,
+        })
+        k = run_end
+    }
+
+    MultiImportPlan {
+        entries: move dedup,
+        report: ImportReport {
+            total_entries: saturating_u32(total_entries),
+            included_textures: saturating_u32(included_textures),
+            included_models: saturating_u32(included_models),
+            included_blockstates: saturating_u32(included_blockstates),
+            included_recipes: saturating_u32(included_recipes),
+            included_langs: saturating_u32(included_langs),
+            included_tags: saturating_u32(included_tags),
+            included_sounds: saturating_u32(included_sounds),
+            included_other: saturating_u32(included_other),
+            included_total: saturating_u32(included_total),
+            failed_pngs: 0u32,
+            excluded_count: saturating_u32(excluded_count),
+            skipped_non_asset: saturating_u32(skipped_non_asset),
+            merged_duplicate_entries: saturating_u32(merged_duplicate_entries),
+            atlas_w: 0u32,
+            atlas_h: 0u32,
+            clot_bytes: 0u64,
+            warnings: move warnings,
+        },
+    }
+}
+
+/// Compiles and merges allowed runtime assets from one or more upstream ZIP or JAR archives
+/// (for example `Mekanism` plus `MekanismGenerators`, or `Ender IO` plus an add-on JAR) under a
+/// single declarative `ImportPolicy` into one deterministic, BLAKE3-256-verified `.clot` image.
+///
+/// Enforces `max_entries` and `max_total_uncomp` across the aggregate of all input archives.
+/// Each archive strips its own optional single top-level wrapper directory independently.
+/// Colliding `lang/*.json`, `lang/*.lang`, `data/<ns>/tags/**/*.json`, and
+/// `data/<ns>/data_maps/**/*.json` files are merged in `(gen_rank, archive_index)` order; other
+/// colliding canonical paths prefer higher `gen_rank`, with later archives overriding earlier ones
+/// on equal rank. When `options.compile_pack_sections` is `true`, emits compiled `MTAG` (slot `10`),
+/// `MRC2` (slot `11`), `MMDL` (slot `12`), and `MLOC` v2 (slot `13`) sections across the merged VFS.
+pub fn import_multi_jars_with_policy(
+    policy: ImportPolicy,
+    mc_version: str,
+    archives: [Vec<u8>],
+    max_atlas_dim: u32,
+    max_entries: u32,
+    max_total_uncomp: u64,
+    options: ImportCompileOptions,
+) -> ImportOutput fails { zip.ZipError } {
+    let archs: Vec<zip.ZipArchive> = Vec.with_capacity<zip.ZipArchive>(archives.len())
+    let max_e64: u64 = max_entries.to_u64()
+    let agg_entries: u64 = 0u64
+    let agg_uncomp: u64 = 0u64
+    let ai: u64 = 0u64
+    while ai < archives.len() {
+        let rem_entries: u64 = if agg_entries < max_e64 { max_e64 - agg_entries } else { 0u64 }
+        let rem_uncomp: u64 = if agg_uncomp < max_total_uncomp { max_total_uncomp - agg_uncomp } else { 0u64 }
+        let arch: zip.ZipArchive = zip.open_zip(
+            archives[ai].view_of(),
+            saturating_u32(rem_entries),
+            rem_uncomp,
+        )?
+        if arch.entries.len() > rem_entries {
+            fail .TooManyEntries
+        }
+        if arch.total_uncomp > rem_uncomp {
+            fail .ZipBomb
+        }
+        agg_entries += arch.entries.len()
+        agg_uncomp += arch.total_uncomp
+        archs.push(move arch)
+        ai += 1u64
+    }
+
+    let plan: MultiImportPlan = plan_multi_archives_with_policy(policy, archives, archs.view_of())
+    let report: ImportReport = move plan.report
+    let resolved_sha: str = policy_sha_for_mc(policy, mc_version)
+    let normalize_recipes_26: bool = policy.normalize_recipes_26 || targets_mc_26_1_plus(mc_version)
+    let stage_datapack: bool = options.compile_pack_sections
+    let max_entry_bytes: u64 = if max_total_uncomp < DEFAULT_MAX_ENTRY_BYTES {
+        max_total_uncomp
+    } else {
+        DEFAULT_MAX_ENTRY_BYTES
+    }
+
+    let clot: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _mod_idx: u32 = clot.add_mod(policy.mod_id, resolved_sha, 2u8, 0u64, 0u64)
+
+    let locale: text.LocaleBuilder = text.LocaleBuilder.new()
+    let locale_entries_merged: u64 = 0u64
+    let sprites: Vec<DecodedSprite> = Vec.new<DecodedSprite>()
+    let specs: Vec<mesh.SpriteSpec> = Vec.new<mesh.SpriteSpec>()
+    let standalone: Vec<StandaloneSprite> = Vec.new<StandaloneSprite>()
+    let loaded_mods_vec: Vec<u64> = collect_loaded_mods_multi(policy.mod_id, plan.entries.view_of())
+    let remapped_recipes: Vec<str> = Vec.new<str>()
+    let staged_paths: Vec<str> = Vec.new<str>()
+    let staged_payloads: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+
+    let i: u64 = 0u64
+    while i < plan.entries.len() {
+        let pref: MultiEntryRef = plan.entries[i].primary
+        let canon: str = plan.entries[i].canon.clone()
+        let ak: AssetKind = plan.entries[i].kind
+        let mode: MergeMode = plan.entries[i].merge_mode
+        let has_extras: bool = plan.entries[i].extras.len() > 0u64
+        let p_zb: [u8] = archives[pref.archive_idx].view_of()
+        let p_e: zip.ZipEntry = archs[pref.archive_idx].entries[pref.entry_idx]
+        let data: Vec<u8> = zip.read_entry(p_zb, p_e, max_entry_bytes, DEFAULT_MAX_RATIO)?
+
+        if ak == .TexturePng {
+            process_texture_png_entry(
+                move canon,
+                data,
+                mut clot,
+                mut sprites,
+                mut specs,
+                mut standalone,
+                mut report,
+            )
+        } else if ak == .Lang {
+            if has_extras && (mode == .MergeLangJson || mode == .MergeLang17) {
+                let extra_n: u64 = plan.entries[i].extras.len()
+                let files: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(1u64 + extra_n)
+                let paths: Vec<str> = Vec.with_capacity<str>(1u64 + extra_n)
+                paths.push(sanitize_path_for_warning(zip.entry_name(p_zb, p_e)))
+                files.push(move data)
+                let ei: u64 = 0u64
+                while ei < extra_n {
+                    let xref: MultiEntryRef = plan.entries[i].extras[ei]
+                    let x_zb: [u8] = archives[xref.archive_idx].view_of()
+                    let x_e: zip.ZipEntry = archs[xref.archive_idx].entries[xref.entry_idx]
+                    let xdata: Vec<u8> = zip.read_entry(x_zb, x_e, max_entry_bytes, DEFAULT_MAX_RATIO)?
+                    paths.push(sanitize_path_for_warning(zip.entry_name(x_zb, x_e)))
+                    files.push(move xdata)
+                    ei += 1u64
+                }
+                process_merged_lang_entry(
+                    canon,
+                    files.view_of(),
+                    paths.view_of(),
+                    mode == .MergeLangJson,
+                    stage_datapack,
+                    mut clot,
+                    mut locale,
+                    mut locale_entries_merged,
+                    mut report,
+                    mut staged_paths,
+                    mut staged_payloads,
+                )
+            } else {
+                process_single_lang_entry(
+                    canon,
+                    data.view_of(),
+                    stage_datapack,
+                    mut clot,
+                    mut locale,
+                    mut locale_entries_merged,
+                    mut report,
+                    mut staged_paths,
+                    mut staged_payloads,
+                )
+            }
+        } else if has_extras && (mode == .MergeTagJson || mode == .MergeDataMapJson) {
+            let extra_n: u64 = plan.entries[i].extras.len()
+            let files: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(1u64 + extra_n)
+            let paths: Vec<str> = Vec.with_capacity<str>(1u64 + extra_n)
+            paths.push(sanitize_path_for_warning(zip.entry_name(p_zb, p_e)))
+            files.push(move data)
+            let ei: u64 = 0u64
+            while ei < extra_n {
+                let xref: MultiEntryRef = plan.entries[i].extras[ei]
+                let x_zb: [u8] = archives[xref.archive_idx].view_of()
+                let x_e: zip.ZipEntry = archs[xref.archive_idx].entries[xref.entry_idx]
+                let xdata: Vec<u8> = zip.read_entry(x_zb, x_e, max_entry_bytes, DEFAULT_MAX_RATIO)?
+                paths.push(sanitize_path_for_warning(zip.entry_name(x_zb, x_e)))
+                files.push(move xdata)
+                ei += 1u64
+            }
+            let merged_bytes: Vec<u8> = merge_tag_or_datamap_json(
+                files.view_of(),
+                paths.view_of(),
+                mode == .MergeDataMapJson,
+                mut report.warnings,
+            )
+            clot.add_asset(canon, merged_bytes.view_of())
+            if mode == .MergeTagJson {
+                record_staged_asset(stage_datapack, canon, merged_bytes.view_of(), mut staged_paths, mut staged_payloads)
+            }
+        } else if normalize_recipes_26 && ak == .Recipe && ends_with_ascii_ci(canon, ".json") {
+            let routed: (str, Option<Vec<u8>>) = resolve_recipe_target_and_bytes(
+                canon,
+                data.view_of(),
+                loaded_mods_vec.view_of(),
+                mut report.warnings,
+            )
+            match routed.1 {
+                .Some(norm) => add_rewritten_recipe_multi(
+                    plan.entries.view_of(),
+                    mut remapped_recipes,
+                    canon,
+                    routed.0,
+                    norm.view_of(),
+                    mut clot,
+                    mut report,
+                    stage_datapack,
+                    mut staged_paths,
+                    mut staged_payloads,
+                ),
+                .None => add_rewritten_recipe_multi(
+                    plan.entries.view_of(),
+                    mut remapped_recipes,
+                    canon,
+                    routed.0,
+                    data.view_of(),
+                    mut clot,
+                    mut report,
+                    stage_datapack,
+                    mut staged_paths,
+                    mut staged_payloads,
+                ),
+            }
+        } else {
+            clot.add_asset(canon, data.view_of())
+            if stage_datapack && is_datapack_stageable(ak, canon) {
+                staged_paths.push(move canon)
+                staged_payloads.push(move data)
+            }
+        }
+        i += 1u64
+    }
+
+    if policy.synthesize_26_items {
+        synthesize_missing_client_item_defs_multi(plan.entries.view_of(), mut clot)
+    }
+
+    let atlas_dims: (u32, u32) = pack_and_attach_sprites(
+        mut clot,
+        sprites.view_of(),
+        specs.view_of(),
+        standalone.view_of(),
+        max_atlas_dim,
+        mut report.warnings,
+    )
+    report.atlas_w = atlas_dims.0
+    report.atlas_h = atlas_dims.1
+
+    let license_md: str = render_policy_license(
+        policy,
+        resolved_sha,
+        report.included_total,
+        report.excluded_count,
+    )
+    let body: CompiledBody = CompiledBody {
+        clot: move clot,
+        report: move report,
+        locale: move locale,
+        locale_entries_merged: locale_entries_merged,
+        loaded_mods: move loaded_mods_vec,
+        staged_paths: move staged_paths,
+        staged_payloads: move staged_payloads,
+    }
+    finalize_compiled_clot_with_options(
+        move body,
+        move license_md,
+        parse_mc_version_code(mc_version),
+        options,
+    )
 }
