@@ -427,3 +427,100 @@ test "optic_v2_non_finite_and_inverted_bounds_guards" {
     })
     assert ok
 }
+
+test "optic_v2_on_frame_begin_anchors_freecam_at_camera_pose_and_snaps_zoom_to_unit" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    // Place camera at (100, 70, 200) facing east (yaw -90 => +X forward, pitch -12.5).
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 100.0f64
+        y: 70.0f64
+        z: 200.0f64
+        yaw: -90.0f32
+        pitch: -12.5f32
+        partial_tick: 0.5f32
+        dim: 0i32
+        pad: 0u64
+    })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.0f32
+    })
+
+    // First F7 press detaches freecam at the live camera pose instead of the world origin.
+    marrow.sim_set_key(sim, marrow.KEY_F7, true)
+    let f0: u32 = provide { marrow.SimHostV2(sim) } { on_frame_begin() }
+    assert f0 == wire.OUT_CAMERA_OVERRIDE
+    let anchor_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.camera_active
+            && v2t_near_f64(s.camera_pos.x, 100.0f64, 1.0e-5f64)
+            && v2t_near_f64(s.camera_pos.y, 70.0f64, 1.0e-5f64)
+            && v2t_near_f64(s.camera_pos.z, 200.0f64, 1.0e-5f64)
+            && v2t_near_f32(s.camera_yaw, -90.0f32, 1.0e-4f32)
+            && v2t_near_f32(s.camera_pitch, -12.5f32, 1.0e-4f32)
+    })
+    assert anchor_ok
+
+    // Holding W while facing east advances along +X from (100, 70, 200) and follows updated look angles.
+    marrow.sim_set_key(sim, marrow.KEY_F7, false)
+    marrow.sim_set_key(sim, marrow.KEY_W, true)
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 999.0f64
+        y: 999.0f64
+        z: 999.0f64
+        yaw: -90.0f32
+        pitch: 15.0f32
+        partial_tick: 0.5f32
+        dim: 0i32
+        pad: 0u64
+    })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.5f32
+    })
+    let f1: u32 = provide { marrow.SimHostV2(sim) } { v2t_budget_frame_begin() }
+    assert f1 == wire.OUT_CAMERA_OVERRIDE
+    let east_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.camera_active
+            && v2t_near_f64(s.camera_pos.x, 106.0f64, 1.0e-4f64)
+            && v2t_near_f64(s.camera_pos.y, 70.0f64, 1.0e-4f64)
+            && v2t_near_f64(s.camera_pos.z, 200.0f64, 1.0e-4f64)
+            && v2t_near_f32(s.camera_yaw, -90.0f32, 1.0e-4f32)
+            && v2t_near_f32(s.camera_pitch, 15.0f32, 1.0e-4f32)
+    })
+    assert east_ok
+
+    // Exit freecam, then zoom and release at 240 FPS: fov_scale settles to exact 1.0.
+    marrow.sim_set_key(sim, marrow.KEY_W, false)
+    marrow.sim_set_key(sim, marrow.KEY_F7, true)
+    assert provide { marrow.SimHostV2(sim) } { v2t_budget_frame_begin() } == 0u32
+    marrow.sim_set_key(sim, marrow.KEY_F7, false)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 1.0f32 / 240.0f32
+    })
+    marrow.sim_set_key(sim, marrow.KEY_C, true)
+    let zi: u32 = 0u32
+    while zi < 80u32 {
+        let _: u32 = provide { marrow.SimHostV2(sim) } { v2t_budget_frame_begin() }
+        zi += 1u32
+    }
+    let zoomed_fov: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(sim, |mut s: marrow.SimState| -> f32 {
+        s.fov_scale
+    })
+    assert zoomed_fov < 0.35f32
+
+    marrow.sim_set_key(sim, marrow.KEY_C, false)
+    let ri: u32 = 0u32
+    while ri < 240u32 {
+        let _: u32 = provide { marrow.SimHostV2(sim) } { v2t_budget_frame_begin() }
+        ri += 1u32
+    }
+    let exact_unit: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        !s.camera_active && s.fov_scale.to_bits() == 1.0f32.to_bits()
+    })
+    assert exact_unit
+    assert provide { marrow.SimHostV2(sim) } { v2t_budget_frame_begin() } == 0u32
+}
