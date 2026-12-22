@@ -245,6 +245,13 @@ public final class PlayerInvSync {
         public int invGen() { return invGen; }
     }
 
+    /** Predicate testing whether a non-empty {@code meta_id} must be rejected fail-closed. */
+    @FunctionalInterface
+    public interface IntMetaPredicate {
+        /** Returns {@code true} when {@code metaId} is poisoned or otherwise disallowed. */
+        boolean test(int metaId);
+    }
+
     /** Failure reason for an incoming inventory command rejected fail-closed. */
     public enum RejectReason {
         NONE,
@@ -256,7 +263,8 @@ public final class PlayerInvSync {
         INVALID_SLOT,
         EMPTY_DROP,
         UNKNOWN_ITEM,
-        UNKNOWN_META_ID
+        UNKNOWN_META_ID,
+        POISONED_META_ID
     }
 
     /** Result of validating an incoming {@code CMD_SET_PLAYER_SLOT}, {@code CMD_SET_CARRIED}, or {@code CMD_DROP_ITEM}. */
@@ -781,13 +789,32 @@ public final class PlayerInvSync {
             int len,
             ComponentInternBridge bridge,
             ItemMaxStackResolver maxStackResolver) {
+        return validateCommandForTrackedPlayer(
+                opcode, targetPlayerEntityId, payload, off, len, bridge, maxStackResolver, null);
+    }
+
+    /**
+     * Validates an incoming inventory command for a currently tracked player, optionally rejecting
+     * non-empty {@code meta_id} values matched by {@code poisonedFilter} with
+     * {@link RejectReason#POISONED_META_ID} before querying {@code bridge}.
+     */
+    public ValidatedCommand validateCommandForTrackedPlayer(
+            int opcode,
+            long targetPlayerEntityId,
+            byte[] payload,
+            int off,
+            int len,
+            ComponentInternBridge bridge,
+            ItemMaxStackResolver maxStackResolver,
+            IntMetaPredicate poisonedFilter) {
         if (targetPlayerEntityId == 0L) {
             return ValidatedCommand.rejected(RejectReason.INVALID_PLAYER_ID, opcode);
         }
         if (!hasPlayer(targetPlayerEntityId)) {
             return ValidatedCommand.rejected(RejectReason.UNKNOWN_PLAYER, opcode);
         }
-        return validateCommand(opcode, targetPlayerEntityId, payload, off, len, bridge, maxStackResolver);
+        return validateCommand(
+                opcode, targetPlayerEntityId, payload, off, len, bridge, maxStackResolver, poisonedFilter);
     }
 
     /**
@@ -809,6 +836,25 @@ public final class PlayerInvSync {
             int len,
             ComponentInternBridge bridge,
             ItemMaxStackResolver maxStackResolver) {
+        return validateCommand(
+                opcode, targetPlayerEntityId, payload, off, len, bridge, maxStackResolver, null);
+    }
+
+    /**
+     * Validates an incoming v2 {@code CMD_SET_PLAYER_SLOT}, {@code CMD_SET_CARRIED}, or
+     * {@code CMD_DROP_ITEM} payload, optionally rejecting non-empty {@code meta_id} values matched
+     * by {@code poisonedFilter} with {@link RejectReason#POISONED_META_ID} before calling
+     * {@link ComponentInternBridge#lookupBytes(int)}.
+     */
+    public static ValidatedCommand validateCommand(
+            int opcode,
+            long targetPlayerEntityId,
+            byte[] payload,
+            int off,
+            int len,
+            ComponentInternBridge bridge,
+            ItemMaxStackResolver maxStackResolver,
+            IntMetaPredicate poisonedFilter) {
         if (targetPlayerEntityId == 0L) {
             return ValidatedCommand.rejected(RejectReason.INVALID_PLAYER_ID, opcode);
         }
@@ -876,6 +922,9 @@ public final class PlayerInvSync {
         if (metaId == ComponentInternBridge.META_ID_EMPTY) {
             canonical = ComponentInternBridge.emptyPatchBytes();
         } else {
+            if (poisonedFilter != null && poisonedFilter.test(metaId)) {
+                return ValidatedCommand.rejected(RejectReason.POISONED_META_ID, opcode);
+            }
             if (bridge == null) {
                 return ValidatedCommand.rejected(RejectReason.UNKNOWN_META_ID, opcode);
             }

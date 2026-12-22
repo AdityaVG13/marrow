@@ -1030,6 +1030,7 @@ public final class HostWorldActionsTest {
         testDropItemsRetryQueueAndOverflow();
         testDropItemsAuditFixes();
         testDropItemsQueueCapacityAndHardening();
+        testDropItemsPoisonedMetaFilter();
         testTeleport121();
         testTeleport26();
         testTeleport17();
@@ -4179,6 +4180,108 @@ public final class HostWorldActionsTest {
             check(!owB.forceHistory.get(0).force, "case 8: new server received false toggle");
             checkEq(1, owA.forceCalls, "case 8: old server untouched after new server flush");
         }
+    }
+
+    private static void testDropItemsPoisonedMetaFilter() throws Exception {
+        final long stoneHash = Xxh64.hash("minecraft:stone");
+        final StubModItem stone = new StubModItem("minecraft:stone", 64);
+        final int cleanMeta = 0x80000301;
+        final int poisonedMeta = 0x80000302;
+        final AtomicInteger resolveCalls = new AtomicInteger();
+
+        HostWorldActions.ItemStackResolver resolver = new HostWorldActions.ItemStackResolver() {
+            @Override
+            public Object resolveItemStack(long resourceKeyBits, int id28, int count, int metaId) {
+                resolveCalls.incrementAndGet();
+                return new StubModStack(stone, count);
+            }
+        };
+        SymbolTable sym21 = buildSym21(true, true, true, true);
+        HostDiagRing diag = new HostDiagRing();
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), resolver, diag);
+
+        StubModServer srv = new StubModServer();
+        StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+        srv.putLevel(ow);
+
+        PlayerInvSync.IntMetaPredicate onlyPoisoned = new PlayerInvSync.IntMetaPredicate() {
+            @Override
+            public boolean test(int metaId) {
+                return metaId == poisonedMeta;
+            }
+        };
+        PlayerInvSync.IntMetaPredicate poisonAll = new PlayerInvSync.IntMetaPredicate() {
+            @Override
+            public boolean test(int metaId) {
+                return true;
+            }
+        };
+
+        // Mixed stack (clean + poisoned) on a loaded chunk must reject whole command with zero spawns or queues.
+        byte[] mixed = HostWorldActions.encodeDropItems(
+                0, 0, 1, 64, 1,
+                new long[] {
+                    HostWorldActions.packItemKey(stoneHash, cleanMeta),
+                    HostWorldActions.packItemKey(stoneHash, poisonedMeta)
+                },
+                new long[] { 3L, 5L });
+        DropEnqueueResult rMixed = act.handleDropItemsDetailed(srv, mixed, 0, mixed.length, true, onlyPoisoned);
+        checkEq(DropEnqueueResult.REJECTED_INVALID, rMixed, "poisoned mixed drop rejected on loaded chunk");
+        checkEq(DropOutcome.Kind.REJECTED, act.lastDropOutcome().kind(), "lastDropOutcome kind REJECTED");
+        checkEq(DropEnqueueResult.REJECTED_INVALID, act.lastDropOutcome().enqueueResult(), "lastDropOutcome reason REJECTED_INVALID");
+        checkEq(8L, act.lastDropOutcome().unspawnedItems(), "lastDropOutcome reports full 8 unspawned items");
+        checkEq(0, ow.spawned.size(), "zero partial stacks spawned for poisoned mixed drop");
+        checkEq(0, act.pendingDropCount(), "poisoned mixed drop never queued");
+        checkEq(0, resolveCalls.get(), "resolver never called for poisoned mixed drop");
+        boolean sawPoisonDiag = false;
+        for (HostDiagRing.Entry e : diag.snapshot()) {
+            if (e.severity() == HostDiagRing.Severity.WARN && "CMD_DROP_POISONED_META".equals(e.code())) {
+                sawPoisonDiag = true;
+                break;
+            }
+        }
+        check(sawPoisonDiag, "CMD_DROP_POISONED_META warning emitted");
+
+        // Poisoned drop on unloaded server/dimension must NOT enter pendingDrops even when queueIfUnloaded is true.
+        byte[] poisonedSingle = HostWorldActions.encodeDropItems(
+                0, 0, 2, 64, 2, HostWorldActions.packItemKey(stoneHash, poisonedMeta), 4L);
+        checkEq(DropEnqueueResult.REJECTED_INVALID,
+                act.handleDropItemsDetailed(null, poisonedSingle, 0, poisonedSingle.length, true, onlyPoisoned),
+                "poisoned drop rejected when server is null");
+        checkEq(0, act.pendingDropCount(), "null-server poisoned drop not queued");
+        byte[] poisonedNether = HostWorldActions.encodeDropItems(
+                -1, 0, 2, 64, 2, HostWorldActions.packItemKey(stoneHash, poisonedMeta), 2L);
+        checkEq(DropEnqueueResult.REJECTED_INVALID,
+                act.handleDropItemsDetailed(srv, poisonedNether, 0, poisonedNether.length, true, onlyPoisoned),
+                "poisoned drop rejected when dimension is unloaded");
+        checkEq(0, act.pendingDropCount(), "unloaded-dim poisoned drop not queued");
+
+        // Plain meta_id == 0 is never rejected even when the predicate returns true for all IDs.
+        byte[] plain = HostWorldActions.encodeDropItems(
+                0, 0, 3, 64, 3, HostWorldActions.packItemKey(stoneHash, 0), 2L);
+        checkEq(DropEnqueueResult.SPAWNED,
+                act.handleDropItemsDetailed(srv, plain, 0, plain.length, true, poisonAll),
+                "plain meta_id=0 allowed under poison-all predicate");
+        checkEq(1, ow.spawned.size(), "plain drop spawned");
+
+        // Unrelated non-empty meta_id spawns normally under onlyPoisoned.
+        byte[] clean = HostWorldActions.encodeDropItems(
+                0, 0, 4, 64, 4, HostWorldActions.packItemKey(stoneHash, cleanMeta), 6L);
+        checkEq(DropEnqueueResult.SPAWNED,
+                act.handleDropItemsDetailed(srv, clean, 0, clean.length, true, onlyPoisoned),
+                "unrelated clean meta_id allowed");
+        checkEq(2, ow.spawned.size(), "clean drop spawned");
+
+        // Null predicate permits the previously poisoned meta_id.
+        checkEq(DropEnqueueResult.SPAWNED,
+                act.handleDropItemsDetailed(srv, poisonedSingle, 0, poisonedSingle.length, true, null),
+                "null predicate permits drop");
+        checkEq(3, ow.spawned.size(), "drop spawned with null predicate");
+
+        // Malformed payload still returns REJECTED_INVALID.
+        checkEq(DropEnqueueResult.REJECTED_INVALID,
+                act.handleDropItemsDetailed(srv, new byte[] { 1, 2, 3 }, 0, 3, true, onlyPoisoned),
+                "short drop payload rejected");
     }
 
     private static void testEntityLifecycle() throws Exception {

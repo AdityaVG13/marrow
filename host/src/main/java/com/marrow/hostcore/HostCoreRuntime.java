@@ -108,12 +108,24 @@ public final class HostCoreRuntime {
     /** Native config key publishing the retained off-heap {@code MMD2} model pack region descriptor. */
     public static final String CFG_VESSEL_MMDL2_REGION = "vessel.mmdl2_region";
 
+    /**
+     * Native config key publishing the off-heap {@code MCD1} component delta {@link DualSpscRing}
+     * descriptor formatted as {@code "<addr>:<len>"} (unsigned decimal byte address and total
+     * mapped region byte length).
+     */
+    public static final String CFG_COMPONENT_DELTA_RING = "marrow.component_delta_ring";
+
+    /** Circular data byte capacity of the off-heap {@code MCD1} component delta ring ({@code 256 KiB}). */
+    public static final long COMPONENT_DELTA_RING_CAPACITY = 256L * 1024L;
+
     private static final String FONT_ASCII_REL_PATH = "textures/font/ascii.png";
     private static final String FONT_ASCII_FULL_PATH = "assets/minecraft/" + FONT_ASCII_REL_PATH;
     private static final String FONT_NONLATIN_REL_PATH = "textures/font/nonlatin_european.png";
     private static final String FONT_DEFAULT_JSON_REL_PATH = "font/default.json";
     private static final String FONT_INCLUDE_DEFAULT_JSON_REL_PATH = "font/include/default.json";
     private static final String MOJANG_MINECRAFT = "net/minecraft/client/Minecraft";
+    private static final String MOJANG_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
+    private static final String MOJANG_RENDER_GLOBAL = "net/minecraft/client/renderer/RenderGlobal";
     private static final String MOJANG_IDENTIFIER = "net/minecraft/resources/Identifier";
     private static final String MOJANG_RESOURCE_LOCATION = "net/minecraft/resources/ResourceLocation";
     private static final String MOJANG_RESOURCE_MANAGER = "net/minecraft/server/packs/resources/ResourceManager";
@@ -339,6 +351,19 @@ public final class HostCoreRuntime {
     private final WorldEventGate worldEventGate;
     private final ComponentInternBridge componentBridge;
     private final AtomicLong componentBridgeEpoch = new AtomicLong();
+    private final Object componentDeltaPublishLock = new Object();
+    private final Object componentDeltaLock = new Object();
+    private volatile DualSpscRing componentDeltaRing;
+    private volatile boolean componentDeltaPublishPending;
+    private long componentDeltaPublishedAddr;
+    private long componentDeltaPublishedLen;
+    private final ComponentInternBridge.DeltaSink componentDeltaSink =
+        new ComponentInternBridge.DeltaSink() {
+            @Override
+            public boolean onDelta(long channelHash, int metaId, byte[] frame, int offset, int length) {
+                return enqueueComponentDelta(metaId, frame, offset, length);
+            }
+        };
     private final PlayerInvSync playerInvSync;
     private final PortMirrorContainer.Store portStore;
     private final InputDpiNormalizer inputNormalizer;
@@ -387,6 +412,7 @@ public final class HostCoreRuntime {
     private final Object chunkIngestConsumerLock = new Object();
     private final Object chunkIngestLock = new Object();
     private volatile OffHeapRegion chunkIngestRing;
+    private volatile boolean pendingWorldLoadChunkIngest;
     private final Set<String> registeredNetChannels =
         Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
@@ -418,7 +444,18 @@ public final class HostCoreRuntime {
     private final byte[] serverCmdScratch = new byte[SCRATCH_CMD_BYTES];
     private final Set<Integer> batchRejectedMetaIds = new HashSet<Integer>();
     private boolean batchCorruptComponentIntern;
+    private volatile boolean batchMetaPoisonCarryOver;
+    private volatile boolean pendingClearBatchMetaPoison;
+    private DualSpscRing batchMetaPoisonRing;
+    private long batchMetaPoisonUntilHead;
     private int serverCmdDrainDepth;
+    private final PlayerInvSync.IntMetaPredicate batchPoisonedMetaPredicate =
+        new PlayerInvSync.IntMetaPredicate() {
+            @Override
+            public boolean test(int metaId) {
+                return isMetaIdPoisonedInBatch(metaId);
+            }
+        };
     private final byte[] serverEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
     private final byte[] cmdEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
     private final Object diagDrainLock = new Object();
@@ -462,6 +499,9 @@ public final class HostCoreRuntime {
     private boolean oldLightingDisabledByConfig;
     private volatile boolean oldLightingDisabledByStateFlag;
     private volatile boolean oldLightingDisabled;
+    private final AtomicBoolean pendingOldLightingChunkRebuild = new AtomicBoolean();
+    private volatile ChunkRebuildHandles chunkRebuildHandles;
+    private volatile Runnable chunkRebuildListener;
     private final AtomicBoolean lastBlockBreakSuppressVanillaDrops = new AtomicBoolean();
     private final Object keybindDefsLock = new Object();
     private volatile List<HostKeybindBridge.KeybindSpec> keybindDefs = Collections.emptyList();
@@ -535,6 +575,8 @@ public final class HostCoreRuntime {
     private volatile VanillaPortBusBridge portBusBridge;
     private volatile SymbolTable portBusBoundSymbols;
     private volatile ClassLoader portBusBoundLoader;
+    private volatile ComponentInternBridge.StackSerializer<Object> portBusStackSerializer;
+    private volatile ComponentInternBridge.StackSerializer<Object> portBusBoundSerializer;
     private final Object jeiHandlesLock = new Object();
     private volatile VanillaJeiTransferBridge.ReflectiveHandles jeiTransferHandles;
     private volatile SymbolTable jeiHandlesBoundSymbols;
@@ -748,6 +790,7 @@ public final class HostCoreRuntime {
 
         this.worldEventGate = new WorldEventGate();
         this.componentBridge = new ComponentInternBridge();
+        this.componentBridge.setDeltaSink(this.componentDeltaSink);
         this.playerInvSync = new PlayerInvSync();
         this.shapeReader = Msh2ShapeReader.empty();
         this.portStore = new PortMirrorContainer.Store();
@@ -1160,6 +1203,20 @@ public final class HostCoreRuntime {
                 // Always publish after resolution so in-place JNI address fills do not leave 0 in HostFrame.
                 curFrame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, packetArenaAddress());
             }
+            synchronized (componentDeltaLock) {
+                DualSpscRing curDelta = this.componentDeltaRing;
+                if (curDelta != null && curDelta.address() == 0L) {
+                    DualSpscRing freshDelta = allocateComponentDeltaRing();
+                    if (freshDelta != null && freshDelta.address() != 0L) {
+                        migrateRingRecords(curDelta, freshDelta);
+                        this.componentDeltaRing = freshDelta;
+                        this.componentDeltaPublishPending = true;
+                        reboundAny = true;
+                    } else {
+                        allNonZero = false;
+                    }
+                }
+            }
         }
 
         synchronized (chunkIngestLock) {
@@ -1193,6 +1250,9 @@ public final class HostCoreRuntime {
             offHeapAddressesReady = true;
         } else {
             offHeapRebindFailed = true;
+        }
+        if (initialized && this.componentDeltaRing != null) {
+            publishComponentDeltaRingIfNeeded();
         }
     }
 
@@ -1413,6 +1473,9 @@ public final class HostCoreRuntime {
             }
         }
         initialized = true;
+        if (this.componentDeltaRing != null) {
+            publishComponentDeltaRingIfNeeded();
+        }
         if (!hasContentDefs) {
             contentLoaded = false;
         }
@@ -1646,15 +1709,18 @@ public final class HostCoreRuntime {
 
     private void syncOldLightingOwnershipLocked() {
         boolean want = !shutdownDone && (this.oldLightingDisabledByConfig || this.oldLightingDisabledByStateFlag);
+        boolean changed = false;
         if (want) {
             if (!this.oldLightingDisabled) {
                 this.oldLightingDisabled = true;
                 oldLightingDisableOwners++;
+                changed = true;
             }
             BridgeAdapter.setShaderDisableOldLighting(true);
         } else {
             if (this.oldLightingDisabled) {
                 this.oldLightingDisabled = false;
+                changed = true;
                 if (oldLightingDisableOwners > 0) {
                     oldLightingDisableOwners--;
                 }
@@ -1662,6 +1728,9 @@ public final class HostCoreRuntime {
             if (oldLightingDisableOwners == 0) {
                 BridgeAdapter.setShaderDisableOldLighting(false);
             }
+        }
+        if (changed && !shutdownDone && !dedicatedServer) {
+            this.pendingOldLightingChunkRebuild.set(true);
         }
     }
 
@@ -1677,7 +1746,133 @@ public final class HostCoreRuntime {
                 if (oldLightingDisableOwners == 0) {
                     BridgeAdapter.setShaderDisableOldLighting(false);
                 }
+                if (!shutdownDone && !dedicatedServer) {
+                    this.pendingOldLightingChunkRebuild.set(true);
+                }
             }
+            if (shutdownDone) {
+                this.pendingOldLightingChunkRebuild.set(false);
+            }
+        }
+    }
+
+    private static final class ChunkRebuildHandles {
+        final Class<?> mcClass;
+        final SymbolTable symbols;
+        final Field levelField;
+        final Field rendererField;
+        final Class<?> rendererClass;
+        final Method rebuildMethod;
+
+        ChunkRebuildHandles(
+            Class<?> mcClass,
+            SymbolTable symbols,
+            Field levelField,
+            Field rendererField,
+            Class<?> rendererClass,
+            Method rebuildMethod
+        ) {
+            this.mcClass = mcClass;
+            this.symbols = symbols;
+            this.levelField = levelField;
+            this.rendererField = rendererField;
+            this.rendererClass = rendererClass;
+            this.rebuildMethod = rebuildMethod;
+        }
+    }
+
+    void setChunkRebuildListener(Runnable listener) {
+        this.chunkRebuildListener = listener;
+    }
+
+    boolean hasPendingOldLightingChunkRebuild() {
+        return this.pendingOldLightingChunkRebuild.get();
+    }
+
+    /**
+     * Triggers a client chunk-mesh reload on the render/client thread once after
+     * {@code oldLightingDisabled} flips while in-world so already-meshed chunks drop stale
+     * {@code ClientLevel.getShade} vertex colors (or restore them when shaders disable).
+     */
+    private void flushPendingOldLightingChunkRebuild(Object mc) {
+        if (!pendingOldLightingChunkRebuild.get()) {
+            return;
+        }
+        if (shutdownDone || dedicatedServer) {
+            pendingOldLightingChunkRebuild.set(false);
+            return;
+        }
+        if (!pendingOldLightingChunkRebuild.compareAndSet(true, false)) {
+            return;
+        }
+        Runnable listener = this.chunkRebuildListener;
+        if (listener != null) {
+            try {
+                listener.run();
+            } catch (Throwable t) {
+                rethrowIfVmError(t);
+                diagRing.warn("OLD_LIGHTING_CHUNK_REBUILD_FAIL", "Chunk rebuild listener failed: " + t);
+            }
+            return;
+        }
+        Object mcRef = mc != null ? mc : this.lastClientInstance;
+        if (mcRef == null) {
+            return;
+        }
+        invokeClientChunkRebuild(mcRef);
+    }
+
+    private void invokeClientChunkRebuild(Object mc) {
+        SymbolTable sym = this.symbolTable;
+        Class<?> mcCls = mc.getClass();
+        boolean legacy = (mcVersion == HostAbi.MC_1_7_10);
+        ChunkRebuildHandles cached = this.chunkRebuildHandles;
+        Field levelField;
+        Field rendererField;
+        if (cached != null && cached.mcClass == mcCls && cached.symbols == sym) {
+            levelField = cached.levelField;
+            rendererField = cached.rendererField;
+        } else {
+            levelField = findMappedField(sym, mcCls, MOJANG_MINECRAFT, legacy ? "theWorld" : "level");
+            rendererField = findMappedField(sym, mcCls, MOJANG_MINECRAFT, legacy ? "renderGlobal" : "levelRenderer");
+        }
+        if (levelField == null || rendererField == null) {
+            if (cached == null || cached.mcClass != mcCls || cached.symbols != sym) {
+                this.chunkRebuildHandles = new ChunkRebuildHandles(mcCls, sym, levelField, rendererField, null, null);
+            }
+            return;
+        }
+        try {
+            Object level = levelField.get(mc);
+            Object renderer = rendererField.get(mc);
+            if (level == null || renderer == null) {
+                return;
+            }
+            Class<?> lrCls = renderer.getClass();
+            Method rebuildMethod;
+            if (cached != null && cached.mcClass == mcCls && cached.symbols == sym && cached.rendererClass == lrCls) {
+                rebuildMethod = cached.rebuildMethod;
+            } else {
+                String lrOwner = legacy ? MOJANG_RENDER_GLOBAL : MOJANG_LEVEL_RENDERER;
+                String lrMethod = legacy ? "loadRenderers" : "allChanged";
+                rebuildMethod = findMappedMethod0(sym, lrCls, lrOwner, lrMethod, "()V");
+                if (rebuildMethod != null
+                    && (!Modifier.isPublic(rebuildMethod.getModifiers()) || !Modifier.isPublic(lrCls.getModifiers()))) {
+                    rebuildMethod.setAccessible(true);
+                }
+                this.chunkRebuildHandles = new ChunkRebuildHandles(
+                    mcCls, sym, levelField, rendererField, lrCls, rebuildMethod
+                );
+            }
+            if (rebuildMethod != null) {
+                rebuildMethod.invoke(renderer);
+            }
+        } catch (InvocationTargetException e) {
+            rethrowIfVmError(e.getCause());
+            diagRing.warn("OLD_LIGHTING_CHUNK_REBUILD_FAIL", "Chunk rebuild invocation failed: " + e.getCause());
+        } catch (Throwable t) {
+            rethrowIfVmError(t);
+            diagRing.warn("OLD_LIGHTING_CHUNK_REBUILD_FAIL", "Chunk rebuild invocation failed: " + t);
         }
     }
 
@@ -2352,6 +2547,36 @@ public final class HostCoreRuntime {
         }
         Method m = tryGetMethod(cls, mojangName, param);
         return (m != null && !Modifier.isStatic(m.getModifiers())) ? m : null;
+    }
+
+    private static Field findMappedField(SymbolTable sym, Class<?> cls, String mojangOwner, String mojangName) {
+        if (sym != null) {
+            SymbolTable.Entry e = sym.findField(mojangOwner, mojangName);
+            if (e != null && e.name() != null && !e.name().isEmpty()) {
+                Field f = tryGetInstanceField(cls, e.name());
+                if (f != null) {
+                    return f;
+                }
+            }
+        }
+        return tryGetInstanceField(cls, mojangName);
+    }
+
+    private static Field tryGetInstanceField(Class<?> cls, String name) {
+        for (Class<?> cur = cls; cur != null; cur = cur.getSuperclass()) {
+            try {
+                Field f = cur.getDeclaredField(name);
+                if (!Modifier.isStatic(f.getModifiers())) {
+                    if (!Modifier.isPublic(f.getModifiers()) || !Modifier.isPublic(cur.getModifiers())) {
+                        f.setAccessible(true);
+                    }
+                    return f;
+                }
+            } catch (NoSuchFieldException | LinkageError | RuntimeException absent) {
+                // Continue walking superclasses when the field is absent or inaccessible.
+            }
+        }
+        return null;
     }
 
     private static Method tryGetMethod(Class<?> cls, String name, Class<?>... params) {
@@ -3227,6 +3452,7 @@ public final class HostCoreRuntime {
                 streamMinecraftFontsFromContext(mc, shouldLogMissingAsciiFont(mc));
             }
         }
+        flushPendingOldLightingChunkRebuild(mc);
         clientTickCount++;
         hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_CLIENT_TICK);
@@ -3258,6 +3484,7 @@ public final class HostCoreRuntime {
         if (dedicatedServer && !initialized) {
             ensureServerInitialized();
         }
+        clearPendingWorldLoadChunkIngest();
         resetPlayerDestroyScopesOnTick();
         long tick = serverTickCount + 1L;
         serverTickCount = tick;
@@ -3286,6 +3513,7 @@ public final class HostCoreRuntime {
                 streamMinecraftFontsFromContext(mc, shouldLogMissingAsciiFont(mc));
             }
         }
+        flushPendingOldLightingChunkRebuild(mc);
         inputNormalizer.beginFrame();
         long frameIdx = frameCount + 1L;
         frameCount = frameIdx;
@@ -3502,7 +3730,7 @@ public final class HostCoreRuntime {
      * {@code loadLevel} remain intact.
      */
     public void onBeforeWorldLoad() {
-        discardPendingChunkIngestRecords();
+        discardPendingChunkIngestRecords(true);
     }
 
     /** Handles world load: loads {@link WorldIdMap17} remap state if present and dispatches {@code HOOK_WORLD_LOAD}. */
@@ -3539,6 +3767,10 @@ public final class HostCoreRuntime {
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
         invalidateNativeShaderDeduplication();
+        if (initialized && backend.isBound() && !shutdownDone) {
+            ensureComponentDeltaRing();
+            publishComponentDeltaRingIfNeeded();
+        }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
         // published during loadLevel must survive for the first tick (stale records from a prior
         // world are discarded in onBeforeWorldLoad, onServerStop, and onDisconnect). Temporarily
@@ -3551,6 +3783,7 @@ public final class HostCoreRuntime {
             long addr = 0L;
             boolean unpublished = false;
             synchronized (chunkIngestLock) {
+                this.pendingWorldLoadChunkIngest = false;
                 ring = this.chunkIngestRing;
                 if (ring != null && frame != null && !shutdownDone) {
                     addr = ring.address();
@@ -3586,6 +3819,7 @@ public final class HostCoreRuntime {
         if (dedicatedServer && !initialized) {
             ensureServerInitialized();
         }
+        clearPendingWorldLoadChunkIngest();
         Path dir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : this.worldDir;
         if (dir != null) {
             this.worldDir = dir;
@@ -3708,14 +3942,7 @@ public final class HostCoreRuntime {
      * server stop (not per-dimension {@link #onWorldUnload(int)}).
      */
     public void onServerStop() {
-        lastBlockBreakSuppressVanillaDrops.set(false);
-        resetPlayerDestroyScopesOnTick();
-        synchronized (packetArenaLock) {
-            localS2cQueue.clear();
-            pendingS2cNotify = false;
-        }
-        clearComponentInterns();
-        discardPendingChunkIngestRecords();
+        stopServerInternal(true);
     }
 
     /**
@@ -3723,7 +3950,38 @@ public final class HostCoreRuntime {
      * client disconnects from a world or remote server.
      */
     public void onDisconnect() {
-        onServerStop();
+        this.pendingOldLightingChunkRebuild.set(false);
+        stopServerInternal(false);
+    }
+
+    private void stopServerInternal(boolean preservePendingWorldLoadChunks) {
+        lastBlockBreakSuppressVanillaDrops.set(false);
+        resetPlayerDestroyScopesOnTick();
+        synchronized (packetArenaLock) {
+            localS2cQueue.clear();
+            pendingS2cNotify = false;
+        }
+        clearComponentInterns();
+        boolean skipChunkDiscard = false;
+        if (preservePendingWorldLoadChunks && this.pendingWorldLoadChunkIngest) {
+            synchronized (chunkIngestLock) {
+                if (this.pendingWorldLoadChunkIngest) {
+                    this.pendingWorldLoadChunkIngest = false;
+                    skipChunkDiscard = true;
+                }
+            }
+        }
+        if (!skipChunkDiscard) {
+            discardPendingChunkIngestRecords(false);
+        }
+    }
+
+    private void clearPendingWorldLoadChunkIngest() {
+        if (this.pendingWorldLoadChunkIngest) {
+            synchronized (chunkIngestLock) {
+                this.pendingWorldLoadChunkIngest = false;
+            }
+        }
     }
 
     private void clearComponentInterns() {
@@ -3736,6 +3994,10 @@ public final class HostCoreRuntime {
         }
         if (componentBridge != null) {
             componentBridge.clear();
+        }
+        clearComponentDeltaRing();
+        if (this.batchMetaPoisonCarryOver) {
+            this.pendingClearBatchMetaPoison = true;
         }
         componentBridgeEpoch.incrementAndGet();
     }
@@ -4410,6 +4672,8 @@ public final class HostCoreRuntime {
         shutdownDone = true;
         disableGbufferBridgeLocked(true, true);
         clearOldLightingOwnership();
+        this.chunkRebuildHandles = null;
+        this.chunkRebuildListener = null;
         clearVesselMmdl2Region(true);
         lastBlockBreakSuppressVanillaDrops.set(false);
         resetPlayerDestroyScopesOnTick();
@@ -4454,8 +4718,10 @@ public final class HostCoreRuntime {
             localS2cQueue.clear();
             pendingS2cNotify = false;
         }
+        clearComponentDeltaRingOnShutdown();
         synchronized (chunkIngestConsumerLock) {
             synchronized (chunkIngestLock) {
+                this.pendingWorldLoadChunkIngest = false;
                 hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
                 if (chunkIngestRing != null) {
                     ChunkIngestBridge.resetRing(chunkIngestRing);
@@ -4508,12 +4774,17 @@ public final class HostCoreRuntime {
             portBusBridge = null;
             portBusBoundSymbols = null;
             portBusBoundLoader = null;
+            portBusBoundSerializer = null;
+            portBusStackSerializer = null;
         }
         if (pb != null) {
             pb.clearTracked();
         }
         if (componentBridge != null) {
             componentBridge.clear();
+        }
+        if (this.batchMetaPoisonCarryOver) {
+            this.pendingClearBatchMetaPoison = true;
         }
         componentBridgeEpoch.incrementAndGet();
         synchronized (jeiHandlesLock) {
@@ -4590,6 +4861,9 @@ public final class HostCoreRuntime {
     private int dispatchCoreLocked(long hookBit) {
         if (!initialized) {
             return 0;
+        }
+        if (componentDeltaPublishPending && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            publishComponentDeltaRingIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -4870,26 +5144,54 @@ public final class HostCoreRuntime {
         boolean rootDrain = (serverCmdDrainDepth == 0);
         serverCmdDrainDepth++;
         if (rootDrain) {
-            clearBatchMetaPoison();
+            if (this.pendingClearBatchMetaPoison) {
+                this.pendingClearBatchMetaPoison = false;
+                clearBatchMetaPoison();
+            } else if (!this.batchMetaPoisonCarryOver) {
+                clearBatchMetaPoison();
+            }
         }
+        boolean drainedToEmpty = false;
         try {
             while (processed < MAX_DRAIN_PER_CALL) {
-                int peek = rings.serverCmd.peekLength();
+                DualSpscRing cmdRing = rings.serverCmd;
+                if (batchMetaPoisonCarryOver && batchMetaPoisonRing != cmdRing) {
+                    clearBatchMetaPoison();
+                }
+                int peek = cmdRing.peekLength();
                 if (peek < 0) {
+                    drainedToEmpty = true;
                     break;
                 }
+                if (batchMetaPoisonCarryOver && (batchMetaPoisonUntilHead - cmdRing.tail()) <= 0L) {
+                    clearBatchMetaPoison();
+                }
                 byte[] buf = peek <= serverCmdScratch.length ? serverCmdScratch : new byte[peek];
-                int len = rings.serverCmd.tryPop(buf, 0, buf.length);
+                int len = cmdRing.tryPop(buf, 0, buf.length);
                 if (len < 0) {
+                    drainedToEmpty = true;
                     break;
                 }
                 processed++;
                 dispatchServerCommandRecord(buf, len);
             }
+            if (!drainedToEmpty && hasBatchMetaPoison() && rings.serverCmd.peekLength() < 0) {
+                drainedToEmpty = true;
+            }
         } finally {
             serverCmdDrainDepth--;
             if (rootDrain) {
-                clearBatchMetaPoison();
+                DualSpscRing endRing = rings.serverCmd;
+                if (drainedToEmpty
+                    || this.pendingClearBatchMetaPoison
+                    || !hasBatchMetaPoison()
+                    || batchMetaPoisonRing != endRing
+                    || (batchMetaPoisonUntilHead - endRing.tail()) <= 0L) {
+                    this.pendingClearBatchMetaPoison = false;
+                    clearBatchMetaPoison();
+                } else {
+                    batchMetaPoisonCarryOver = true;
+                }
             }
         }
         return processed;
@@ -4897,20 +5199,38 @@ public final class HostCoreRuntime {
 
     private void clearBatchMetaPoison() {
         batchCorruptComponentIntern = false;
+        batchMetaPoisonCarryOver = false;
+        batchMetaPoisonRing = null;
+        batchMetaPoisonUntilHead = 0L;
         if (!batchRejectedMetaIds.isEmpty()) {
             batchRejectedMetaIds.clear();
         }
     }
 
+    private void recordBatchMetaPoisonBoundary() {
+        DualSpscRing cmdRing = this.rings.serverCmd;
+        long head = cmdRing.head();
+        if (this.batchMetaPoisonRing != cmdRing || (head - this.batchMetaPoisonUntilHead) > 0L) {
+            this.batchMetaPoisonRing = cmdRing;
+            this.batchMetaPoisonUntilHead = head;
+        }
+    }
+
+    private void poisonAllBatchMetaIds() {
+        batchCorruptComponentIntern = true;
+        recordBatchMetaPoisonBoundary();
+    }
+
     private void poisonBatchMetaId(int metaId) {
         if (metaId != ComponentInternBridge.META_ID_EMPTY) {
             batchRejectedMetaIds.add(Integer.valueOf(metaId));
+            recordBatchMetaPoisonBoundary();
         }
     }
 
     private void poisonShortComponentIntern(byte[] buf, int payloadOff, int availableBytes) {
         if (availableBytes < 4) {
-            batchCorruptComponentIntern = true;
+            poisonAllBatchMetaIds();
         } else {
             poisonBatchMetaId(Xxh64.le32(buf, payloadOff));
         }
@@ -4948,7 +5268,7 @@ public final class HostCoreRuntime {
     private void dispatchServerCommandRecord(byte[] buf, int len) {
         if (len < HostAbi.CMD_HEADER_BYTES) {
             if (len < 2 || readU16Le(buf, 0) == HostAbi.CMD_COMPONENT_INTERN) {
-                batchCorruptComponentIntern = true;
+                poisonAllBatchMetaIds();
             }
             diagRing.warn("CMD_TRUNCATED", "Server command record truncated: len=" + len);
             return;
@@ -5098,19 +5418,6 @@ public final class HostCoreRuntime {
             return;
         }
         long cmdPlayerId = Xxh64.le64(buf, off + 16);
-        if (hasBatchMetaPoison()) {
-            int amount = opcode == HostAbi.CMD_SET_PLAYER_SLOT ? Xxh64.le32(buf, off + 4) : Xxh64.le32(buf, off);
-            long itemHash = Xxh64.le64(buf, off + 8);
-            int metaId = opcode == HostAbi.CMD_SET_PLAYER_SLOT ? Xxh64.le32(buf, off + 24) : Xxh64.le32(buf, off + 4);
-            if (amount > 0 && itemHash != 0L && isMetaIdPoisonedInBatch(metaId)) {
-                diagRing.warn(
-                    "CMD_INV_REJECTED",
-                    "opcode=" + opcode + " player=" + cmdPlayerId
-                        + " reason=POISONED_META_ID metaId=0x" + Integer.toHexString(metaId)
-                );
-                return;
-            }
-        }
         PlayerInvSync.ValidatedCommand validated = playerInvSync.validateCommandForTrackedPlayer(
             opcode,
             cmdPlayerId,
@@ -5118,7 +5425,8 @@ public final class HostCoreRuntime {
             off,
             len,
             componentBridge,
-            effectiveMaxStackResolver
+            effectiveMaxStackResolver,
+            hasBatchMetaPoison() ? batchPoisonedMetaPredicate : null
         );
         if (!validated.isAccepted()) {
             diagRing.warn(
@@ -5143,7 +5451,7 @@ public final class HostCoreRuntime {
 
     private void handleComponentInternCommand(byte[] buf, int off, int len) {
         if (len < 4) {
-            batchCorruptComponentIntern = true;
+            poisonAllBatchMetaIds();
             diagRing.warn("CMD_COMPONENT_BAD_LEN", "CMD_COMPONENT_INTERN too short: " + len);
             return;
         }
@@ -6831,30 +7139,299 @@ public final class HostCoreRuntime {
     public ShaderGbufferBridge shaderGbufferBridge() { return gbufferBridge; }
 
     /**
+     * Installs or clears the raw-stack {@link ComponentInternBridge.StackSerializer} attached to
+     * the runtime's lazily constructed {@link #portBusBridge()}. Changing the serializer retires
+     * any cached bridge instance so subsequent calls re-bind with the new serializer instead of
+     * keeping a {@code null} serializer (which refuses non-empty {@code meta_id} writes
+     * fail-closed).
+     *
+     * <p>Version-specific Minecraft adapters currently construct their own
+     * {@link VanillaPortBusBridge} instances directly with adapter-supplied serializers; this
+     * setter supplies the runtime-level lazy bridge returned by {@link #portBusBridge()}.
+     */
+    public void setPortBusStackSerializer(ComponentInternBridge.StackSerializer<Object> serializer) {
+        VanillaPortBusBridge retired = null;
+        synchronized (portBusLock) {
+            if (this.portBusStackSerializer == serializer) {
+                return;
+            }
+            this.portBusStackSerializer = serializer;
+            if (this.portBusBridge != null && this.portBusBoundSerializer != serializer) {
+                retired = this.portBusBridge;
+                this.portBusBridge = null;
+                this.portBusBoundSymbols = null;
+                this.portBusBoundLoader = null;
+                this.portBusBoundSerializer = null;
+            }
+        }
+        if (retired != null) {
+            retired.clearTracked();
+        }
+    }
+
+    /** Returns the raw-stack serializer installed for {@link #portBusBridge()}, or {@code null} when unset. */
+    public ComponentInternBridge.StackSerializer<Object> portBusStackSerializer() {
+        return this.portBusStackSerializer;
+    }
+
+    /**
      * Returns the runtime's reflectively bound {@link VanillaPortBusBridge}, lazily constructed and
-     * re-bound whenever the active {@link SymbolTable} or client {@link ClassLoader} changes.
+     * re-bound whenever the active {@link SymbolTable}, client {@link ClassLoader}, or installed
+     * {@link #setPortBusStackSerializer(ComponentInternBridge.StackSerializer) stack serializer}
+     * changes. When no serializer has been installed, {@code VanillaPortBusBridge} runs with
+     * {@code null} and rejects non-empty {@code meta_id} inserts fail-closed.
      */
     public VanillaPortBusBridge portBusBridge() {
         SymbolTable syms = this.symbolTable;
         ClassLoader cl = resolveClientClassLoader(this.lastClientInstance);
+        ComponentInternBridge.StackSerializer<Object> ser = this.portBusStackSerializer;
         VanillaPortBusBridge existing = this.portBusBridge;
-        if (existing != null && this.portBusBoundSymbols == syms && this.portBusBoundLoader == cl) {
+        if (existing != null
+            && this.portBusBoundSymbols == syms
+            && this.portBusBoundLoader == cl
+            && this.portBusBoundSerializer == ser) {
             return existing;
         }
+        VanillaPortBusBridge retired;
+        VanillaPortBusBridge created;
         synchronized (portBusLock) {
             syms = this.symbolTable;
             cl = resolveClientClassLoader(this.lastClientInstance);
+            ser = this.portBusStackSerializer;
             existing = this.portBusBridge;
-            if (existing != null && this.portBusBoundSymbols == syms && this.portBusBoundLoader == cl) {
+            if (existing != null
+                && this.portBusBoundSymbols == syms
+                && this.portBusBoundLoader == cl
+                && this.portBusBoundSerializer == ser) {
                 return existing;
             }
-            VanillaPortBusBridge created = VanillaPortBusBridge.createReflective(
-                mcVersion, syms, cl, null, componentBridge, null, diagRing
+            retired = existing;
+            created = VanillaPortBusBridge.createReflective(
+                mcVersion, syms, cl, null, componentBridge, ser, diagRing
             );
             this.portBusBoundSymbols = syms;
             this.portBusBoundLoader = cl;
+            this.portBusBoundSerializer = ser;
             this.portBusBridge = created;
-            return created;
+        }
+        if (retired != null) {
+            retired.clearTracked();
+        }
+        return created;
+    }
+
+    /**
+     * Returns the off-heap {@code MCD1} component delta ring region ({@link DualSpscRing} with
+     * {@value #COMPONENT_DELTA_RING_CAPACITY} bytes of circular data capacity), lazily allocating
+     * it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion componentDeltaRing() {
+        DualSpscRing ring = ensureComponentDeltaRing();
+        if (ring != null && initialized && backend.isBound()) {
+            publishComponentDeltaRingIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the current native address of the {@code MCD1} component delta ring, or {@code 0L} when unallocated or unpinned. */
+    public long componentDeltaRingAddress() {
+        DualSpscRing ring = this.componentDeltaRing;
+        return ring != null ? ring.address() : 0L;
+    }
+
+    OffHeapRegion componentDeltaRingIfAllocated() {
+        DualSpscRing ring = this.componentDeltaRing;
+        return ring != null ? ring.region() : null;
+    }
+
+    DualSpscRing componentDeltaSpscRing() {
+        return this.componentDeltaRing;
+    }
+
+    private DualSpscRing ensureComponentDeltaRing() {
+        if (shutdownDone) {
+            return null;
+        }
+        if (offHeapAddressesReady || offHeapRebindFailed) {
+            DualSpscRing existing = this.componentDeltaRing;
+            if (existing != null) {
+                return existing;
+            }
+            synchronized (componentDeltaLock) {
+                return ensureComponentDeltaRingLocked();
+            }
+        }
+        synchronized (ringRebindLock) {
+            synchronized (componentDeltaLock) {
+                return ensureComponentDeltaRingLocked();
+            }
+        }
+    }
+
+    private DualSpscRing ensureComponentDeltaRingLocked() {
+        if (shutdownDone) {
+            return null;
+        }
+        DualSpscRing existing = this.componentDeltaRing;
+        if (existing != null) {
+            return existing;
+        }
+        DualSpscRing created = allocateComponentDeltaRing();
+        if (created != null) {
+            this.componentDeltaRing = created;
+            this.componentDeltaPublishPending = true;
+        }
+        return created;
+    }
+
+    private DualSpscRing allocateComponentDeltaRing() {
+        long total = DualSpscRing.totalBytesForCapacity(COMPONENT_DELTA_RING_CAPACITY);
+        OffHeapRegion region = backend.allocAligned(total, HostAbi.ALIGNMENT);
+        if (region == null || region.byteSize() < total) {
+            diagRing.warn("COMPONENT_DELTA_ALLOC_FAIL", "Failed allocating MCD1 delta ring bytes=" + total);
+            return null;
+        }
+        return DualSpscRing.initialize(region, COMPONENT_DELTA_RING_CAPACITY);
+    }
+
+    private boolean enqueueComponentDelta(int metaId, byte[] frame, int offset, int length) {
+        if (shutdownDone
+            || frame == null
+            || length < ComponentInternBridge.DELTA_HEADER_BYTES
+            || offset < 0
+            || offset > frame.length - length) {
+            return false;
+        }
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            synchronized (ringRebindLock) {
+                return enqueueComponentDeltaLocked(metaId, frame, offset, length);
+            }
+        }
+        return enqueueComponentDeltaLocked(metaId, frame, offset, length);
+    }
+
+    private boolean enqueueComponentDeltaLocked(int metaId, byte[] frame, int offset, int length) {
+        synchronized (componentDeltaLock) {
+            if (shutdownDone) {
+                return false;
+            }
+            DualSpscRing ring = ensureComponentDeltaRingLocked();
+            if (ring == null) {
+                return false;
+            }
+            boolean pushed = ring.tryPush(frame, offset, length);
+            if (!pushed) {
+                diagRing.warn(
+                    "COMPONENT_DELTA_RING_FULL",
+                    "Rejected MCD1 delta metaId=0x" + Integer.toHexString(metaId) + " len=" + length
+                );
+            }
+            return pushed;
+        }
+    }
+
+    /** Publishes {@value #CFG_COMPONENT_DELTA_RING} once per non-zero {@code (addr, len)} binding. */
+    private void publishComponentDeltaRingIfNeeded() {
+        if (shutdownDone || !initialized || !backend.isBound()) {
+            return;
+        }
+        synchronized (componentDeltaPublishLock) {
+            if (shutdownDone || !initialized || !backend.isBound()) {
+                return;
+            }
+            DualSpscRing ring = this.componentDeltaRing;
+            if (ring == null) {
+                this.componentDeltaPublishPending = false;
+                return;
+            }
+            long addr = ring.address();
+            long len = ring.region().byteSize();
+            if (addr == 0L || len <= 0L) {
+                if (offHeapRebindFailed) {
+                    this.componentDeltaPublishPending = false;
+                }
+                return;
+            }
+            synchronized (componentDeltaLock) {
+                if (shutdownDone || this.componentDeltaRing != ring) {
+                    return;
+                }
+                if (this.componentDeltaPublishedAddr == addr && this.componentDeltaPublishedLen == len) {
+                    this.componentDeltaPublishPending = false;
+                    return;
+                }
+            }
+            this.componentDeltaPublishPending = false;
+            String descriptor = Long.toUnsignedString(addr) + ":" + Long.toUnsignedString(len);
+            int rc;
+            try {
+                rc = backend.setConfig(0L, CFG_COMPONENT_DELTA_RING, descriptor);
+            } catch (Throwable t) {
+                rethrowIfVmError(t);
+                diagRing.warn("COMPONENT_DELTA_PUBLISH_FAIL", "Failed publishing " + CFG_COMPONENT_DELTA_RING + ": " + t);
+                return;
+            }
+            if (rc < 0) {
+                diagRing.warn("COMPONENT_DELTA_PUBLISH_FAIL", "setConfig rejected " + CFG_COMPONENT_DELTA_RING + " rc=" + rc);
+                return;
+            }
+            synchronized (componentDeltaLock) {
+                if (!shutdownDone && this.componentDeltaRing == ring) {
+                    this.componentDeltaPublishedAddr = addr;
+                    this.componentDeltaPublishedLen = len;
+                }
+            }
+        }
+    }
+
+    private void clearComponentDeltaRing() {
+        synchronized (componentDeltaLock) {
+            DualSpscRing ring = this.componentDeltaRing;
+            if (ring == null) {
+                return;
+            }
+            OffHeapRegion region = ring.region();
+            long cap = ring.capacity();
+            long head = region.loadLongAcquire(DualSpscRing.RING_OFF_HEAD);
+            long tail = region.loadLongAcquire(DualSpscRing.RING_OFF_TAIL);
+            long used = head - tail;
+            if (used != 0L && Long.compareUnsigned(used, cap) <= 0) {
+                region.storeLongRelease(DualSpscRing.RING_OFF_TAIL, head);
+            } else if (Long.compareUnsigned(used, cap) > 0) {
+                ring.reset();
+            }
+        }
+    }
+
+    private void clearComponentDeltaRingOnShutdown() {
+        DualSpscRing prev;
+        synchronized (componentDeltaPublishLock) {
+            if (componentBridge != null) {
+                componentBridge.setDeltaSink(null);
+            }
+            boolean wasPublished;
+            synchronized (componentDeltaLock) {
+                prev = this.componentDeltaRing;
+                wasPublished = (this.componentDeltaPublishedAddr != 0L);
+                this.componentDeltaRing = null;
+                this.componentDeltaPublishPending = false;
+                this.componentDeltaPublishedAddr = 0L;
+                this.componentDeltaPublishedLen = 0L;
+            }
+            if (wasPublished && backend.isBound()) {
+                try {
+                    backend.setConfig(0L, CFG_COMPONENT_DELTA_RING, "");
+                } catch (Throwable t) {
+                    rethrowIfVmError(t);
+                    diagRing.warn(
+                        "COMPONENT_DELTA_CLEAR_CONFIG_FAIL",
+                        "Failed clearing " + CFG_COMPONENT_DELTA_RING + ": " + t
+                    );
+                }
+            }
+        }
+        if (prev != null) {
+            prev.reset();
         }
     }
 
@@ -8404,37 +8981,37 @@ public final class HostCoreRuntime {
      * with all chunk-ingest consumers via {@link #chunkIngestConsumerLock} so an in-flight drain
      * cannot overwrite the advanced {@code TAIL} with an earlier per-record cursor.
      */
-    private void discardPendingChunkIngestRecords() {
+    private void discardPendingChunkIngestRecords(boolean markPendingWorldLoad) {
         synchronized (chunkIngestConsumerLock) {
             synchronized (chunkIngestLock) {
                 OffHeapRegion ring = this.chunkIngestRing;
-                if (ring == null) {
-                    return;
-                }
-                OffHeapRegion frame = this.hostFrame;
-                long addr = ring.address();
-                boolean unpublished = false;
-                if (frame != null && addr != 0L && !shutdownDone
-                        && frame.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR) == addr) {
-                    frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
-                    unpublished = true;
-                }
-                try {
-                    long cap = ChunkIngestBridge.capacity(ring);
-                    long head = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_HEAD);
-                    long tail = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_TAIL);
-                    long used = head - tail;
-                    if (used != 0L
-                            && (head & 7L) == 0L
-                            && (tail & 7L) == 0L
-                            && Long.compareUnsigned(used, cap) <= 0) {
-                        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, head);
+                if (ring != null) {
+                    OffHeapRegion frame = this.hostFrame;
+                    long addr = ring.address();
+                    boolean unpublished = false;
+                    if (frame != null && addr != 0L && !shutdownDone
+                            && frame.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR) == addr) {
+                        frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
+                        unpublished = true;
                     }
-                } finally {
-                    if (unpublished && !shutdownDone && this.chunkIngestRing == ring && this.hostFrame == frame) {
-                        frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, addr);
+                    try {
+                        long cap = ChunkIngestBridge.capacity(ring);
+                        long head = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_HEAD);
+                        long tail = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_TAIL);
+                        long used = head - tail;
+                        if (used != 0L
+                                && (head & 7L) == 0L
+                                && (tail & 7L) == 0L
+                                && Long.compareUnsigned(used, cap) <= 0) {
+                            ring.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, head);
+                        }
+                    } finally {
+                        if (unpublished && !shutdownDone && this.chunkIngestRing == ring && this.hostFrame == frame) {
+                            frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, addr);
+                        }
                     }
                 }
+                this.pendingWorldLoadChunkIngest = markPendingWorldLoad && !shutdownDone;
             }
         }
     }

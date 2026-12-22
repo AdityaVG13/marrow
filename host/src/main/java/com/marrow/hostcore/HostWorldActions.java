@@ -1669,13 +1669,30 @@ public final class HostWorldActions {
      */
     public DropEnqueueResult spawnWorldItemDetailed(
             Object server, byte[] payload, int offset, int length, boolean queueIfUnloaded) {
+        return handleDropItemsDetailed(server, payload, offset, length, queueIfUnloaded, null);
+    }
+
+    /**
+     * Decodes and executes (or queues when {@code queueIfUnloaded} is {@code true}) a
+     * {@link HostAbi#CMD_DROP_ITEMS} payload, rejecting the entire command with
+     * {@link DropEnqueueResult#REJECTED_INVALID} before spawning any stack or enqueueing a
+     * deferred drop if any entry carries a non-empty {@code meta_id} matched by
+     * {@code poisonedMetaFilter}.
+     */
+    public DropEnqueueResult handleDropItemsDetailed(
+            Object server,
+            byte[] payload,
+            int offset,
+            int length,
+            boolean queueIfUnloaded,
+            PlayerInvSync.IntMetaPredicate poisonedMetaFilter) {
         DropItemsCommand cmd = decodeDropItems(payload, offset, length);
         if (cmd == null) {
             lastDropOutcome = DropOutcome.REJECTED;
             diag.warn("HWA_DROP_INVALID", "Rejected invalid CMD_DROP_ITEMS payload len=" + length);
             return DropEnqueueResult.REJECTED_INVALID;
         }
-        return spawnWorldItemDetailed(server, cmd, queueIfUnloaded);
+        return handleDropItemsDetailed(server, cmd, queueIfUnloaded, poisonedMetaFilter);
     }
 
     /**
@@ -1906,6 +1923,21 @@ public final class HostWorldActions {
      * {@link DropEnqueueResult#REJECTED_UNLOADED} if {@code queueIfUnloaded} is {@code false}.
      */
     public DropEnqueueResult spawnWorldItemDetailed(Object server, DropItemsCommand cmd, boolean queueIfUnloaded) {
+        return handleDropItemsDetailed(server, cmd, queueIfUnloaded, null);
+    }
+
+    /**
+     * Executes (or queues when {@code queueIfUnloaded} is {@code true}) a decoded
+     * {@link DropItemsCommand}, rejecting the entire command with
+     * {@link DropEnqueueResult#REJECTED_INVALID} and diagnostic {@code CMD_DROP_POISONED_META}
+     * before spawning any stack or enqueueing a pending drop if any entry carries a non-empty
+     * {@code meta_id} matched by {@code poisonedMetaFilter}.
+     */
+    public DropEnqueueResult handleDropItemsDetailed(
+            Object server,
+            DropItemsCommand cmd,
+            boolean queueIfUnloaded,
+            PlayerInvSync.IntMetaPredicate poisonedMetaFilter) {
         if (!isValidDropCommand(cmd)) {
             lastDropOutcome = DropOutcome.REJECTED;
             if (cmd != null) {
@@ -1918,6 +1950,17 @@ public final class HostWorldActions {
             return DropEnqueueResult.SPAWNED;
         }
         long cmdTotalItems = totalItems(cmd);
+        if (poisonedMetaFilter != null) {
+            for (int i = 0; i < cmd.stackCount(); i++) {
+                int metaId = cmd.stack(i).metaId;
+                if (metaId != ComponentInternBridge.META_ID_EMPTY && poisonedMetaFilter.test(metaId)) {
+                    lastDropOutcome = DropOutcome.rejected(cmdTotalItems, DropEnqueueResult.REJECTED_INVALID);
+                    diag.warn("CMD_DROP_POISONED_META",
+                            "Rejected CMD_DROP_ITEMS index=" + i + " metaId=0x" + Integer.toHexString(metaId));
+                    return DropEnqueueResult.REJECTED_INVALID;
+                }
+            }
+        }
         if (server == null) {
             return handleUnloadedDrop(cmd, cmdTotalItems, queueIfUnloaded, "server_null");
         }

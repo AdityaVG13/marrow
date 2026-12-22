@@ -72,6 +72,7 @@ public final class HostCoreRuntimeTest {
             testLazyGbufferGlForwardingReloadAtlasAndChunkIngestDiscard(tmp);
             testShaderPackMetaRemotePayloadAndDestroyDropGuard(tmp);
             testWaterEntitySyncClientTickPollGuardAndBatchMetaPoison(tmp);
+            testPortBusSerializerDeltaRingWorldSwitchCappedPoisonAndOldLightingRebuild(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -5456,6 +5457,634 @@ public final class HostCoreRuntimeTest {
             checkEq(metaGood, rtCmd.playerInvSync().getSlot(playerId, 16).metaId(), "next batch recovers after corrupt intern");
         } finally {
             rtCmd.shutdown();
+        }
+    }
+
+    public static final class FakeLevelRenderer21 {
+        public int rebuilds;
+        public boolean shouldThrow;
+
+        public void f() {
+            if (shouldThrow) {
+                throw new IllegalStateException("boom");
+            }
+            rebuilds++;
+        }
+    }
+
+    public static final class FakeMc21 {
+        public Object r;
+        public final FakeLevelRenderer21 f = new FakeLevelRenderer21();
+    }
+
+    public static final class FakeRenderGlobal17 {
+        public int rebuilds;
+
+        public void a() {
+            rebuilds++;
+        }
+    }
+
+    public static final class FakeMc17 {
+        public Object f;
+        public final FakeRenderGlobal17 g = new FakeRenderGlobal17();
+    }
+
+    private static void testPortBusSerializerDeltaRingWorldSwitchCappedPoisonAndOldLightingRebuild(Path tmp)
+        throws Exception {
+        final ComponentInternBridge.StackSerializer<Object> ser1 =
+            new ComponentInternBridge.StackSerializer<Object>() {
+                @Override
+                public byte[] encodeComponents(Object stack) {
+                    return null;
+                }
+
+                @Override
+                public Object decodeStack(long itemHash, int count, int metaId, byte[] canonicalBytes) {
+                    return null;
+                }
+            };
+        final ComponentInternBridge.StackSerializer<Object> ser2 =
+            new ComponentInternBridge.StackSerializer<Object>() {
+                @Override
+                public byte[] encodeComponents(Object stack) {
+                    return null;
+                }
+
+                @Override
+                public Object decodeStack(long itemHash, int count, int metaId, byte[] canonicalBytes) {
+                    return null;
+                }
+            };
+        byte[] canon1 = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+            ComponentInternBridge.ComponentEntry.present(
+                ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(11))));
+        byte[] canon2 = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+            ComponentInternBridge.ComponentEntry.present(
+                ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(22))));
+
+        // 1. portBusBridge() stack serializer binding before and after lazy creation.
+        HostCoreRuntime rtPb = new HostCoreRuntime(new MockBackend(), tmp.resolve("pb-ser"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            check(rtPb.portBusStackSerializer() == null, "portBusStackSerializer initially null");
+            int meta1 = rtPb.componentBridge().internCanonical(canon1);
+            check(meta1 != ComponentInternBridge.META_ID_EMPTY && meta1 != ComponentInternBridge.META_ID_INVALID,
+                "intern canon1 for portBus test");
+            VanillaPortBusBridge bNull = rtPb.portBusBridge();
+            VanillaPortBusBridge.TransferResult rNull = bNull.insertItem(
+                new Object(), VanillaPortBusBridge.FACE_UP, "minecraft:stone", meta1, 1L, false, true);
+            check(rNull.rejectReason == VanillaPortBusBridge.RejectReason.INVALID_META,
+                "null stackSerializer rejects non-empty metaId with INVALID_META");
+            int failCountAfterNull = countDiag(rtPb.diagnostics(), VanillaPortBusBridge.DIAG_META_INTERN_FAIL);
+            check(failCountAfterNull >= 1, "null stackSerializer emits DIAG_META_INTERN_FAIL");
+
+            rtPb.setPortBusStackSerializer(ser1);
+            check(rtPb.portBusStackSerializer() == ser1, "portBusStackSerializer updated to ser1");
+            VanillaPortBusBridge b1 = rtPb.portBusBridge();
+            check(b1 != null && b1 != bNull, "setting stackSerializer after lazy creation rebinds portBusBridge");
+            rtPb.setPortBusStackSerializer(ser1);
+            check(rtPb.portBusBridge() == b1, "setting identical stackSerializer preserves cached portBusBridge");
+            VanillaPortBusBridge.TransferResult r1 = b1.insertItem(
+                new Object(), VanillaPortBusBridge.FACE_UP, "minecraft:stone", meta1, 1L, false, true);
+            check(r1.rejectReason != VanillaPortBusBridge.RejectReason.INVALID_META,
+                "installed stackSerializer bypasses missing-serializer INVALID_META rejection");
+            checkEq(failCountAfterNull, countDiag(rtPb.diagnostics(), VanillaPortBusBridge.DIAG_META_INTERN_FAIL),
+                "installed stackSerializer emits no DIAG_META_INTERN_FAIL");
+
+            rtPb.setPortBusStackSerializer(ser2);
+            VanillaPortBusBridge b2 = rtPb.portBusBridge();
+            check(b2 != null && b2 != b1, "replacing stackSerializer rebinds portBusBridge");
+        } finally {
+            rtPb.shutdown();
+        }
+        check(rtPb.portBusStackSerializer() == null, "shutdown clears portBusStackSerializer");
+
+        HostCoreRuntime rtPbEarly = new HostCoreRuntime(new MockBackend(), tmp.resolve("pb-early"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtPbEarly.setPortBusStackSerializer(ser1);
+            int meta1 = rtPbEarly.componentBridge().internCanonical(canon1);
+            VanillaPortBusBridge bEarly = rtPbEarly.portBusBridge();
+            VanillaPortBusBridge.TransferResult rEarly = bEarly.insertItem(
+                new Object(), VanillaPortBusBridge.FACE_UP, "minecraft:stone", meta1, 1L, false, true);
+            check(rEarly.rejectReason != VanillaPortBusBridge.RejectReason.INVALID_META,
+                "serializer installed before first portBusBridge() is bound immediately");
+            checkEq(0, countDiag(rtPbEarly.diagnostics(), VanillaPortBusBridge.DIAG_META_INTERN_FAIL),
+                "early serializer emits zero DIAG_META_INTERN_FAIL");
+        } finally {
+            rtPbEarly.shutdown();
+        }
+
+        // 2. componentDeltaRing (256 KiB off-heap MCD1 ring): allocation, publish-once, framing, clear, overflow, shutdown.
+        checkEq(262144L, HostCoreRuntime.COMPONENT_DELTA_RING_CAPACITY, "componentDeltaRing data capacity == 256 KiB");
+        MockBackend bDelta = new MockBackend();
+        HostCoreRuntime rtDelta = new HostCoreRuntime(bDelta, tmp.resolve("mcd1-ring"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            check(rtDelta.componentDeltaRingIfAllocated() == null, "componentDeltaRing unallocated before init");
+            checkEq(0L, rtDelta.componentDeltaRingAddress(), "componentDeltaRingAddress == 0 before init");
+            check(!bDelta.configs.containsKey(HostCoreRuntime.CFG_COMPONENT_DELTA_RING), "config unpublished before init");
+
+            check(rtDelta.init(0L), "init rtDelta");
+            check(rtDelta.componentDeltaRingIfAllocated() == null, "init does not eagerly allocate componentDeltaRing");
+            checkEq(0, bDelta.setConfigCalls.get(), "init emits zero setConfig writes when delta ring unused");
+            OffHeapRegion region = rtDelta.componentDeltaRing();
+            DualSpscRing spsc = rtDelta.componentDeltaSpscRing();
+            check(region != null && spsc != null, "componentDeltaRing allocated on first access");
+            checkEq(DualSpscRing.totalBytesForCapacity(HostCoreRuntime.COMPONENT_DELTA_RING_CAPACITY),
+                region.byteSize(), "componentDeltaRing total byte size matches header + 256 KiB");
+            check(region.address() != 0L, "componentDeltaRing has non-zero address");
+            String expectedDesc = Long.toUnsignedString(region.address()) + ":" + Long.toUnsignedString(region.byteSize());
+            checkEq(expectedDesc, bDelta.configs.get(HostCoreRuntime.CFG_COMPONENT_DELTA_RING),
+                "marrow.component_delta_ring published as addr:len");
+            checkEq(0, rtDelta.hostFrame().getInt(0x1FCL), "HostFrame 0x1FC untouched by componentDeltaRing");
+            checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "ABI_SCHEMA_HASH preserved");
+
+            int cfgCallsAfterPublish = bDelta.setConfigCalls.get();
+            check(rtDelta.componentDeltaRing() == region, "repeat componentDeltaRing returns same region");
+            rtDelta.ensureOffHeapAddressesBound();
+            rtDelta.dispatch(HostAbi.HOOK_SERVER_TICK);
+            checkEq(cfgCallsAfterPublish, bDelta.setConfigCalls.get(), "componentDeltaRing published once without duplicates");
+
+            int jvmId1 = rtDelta.componentBridge().internCanonical(canon1);
+            check(ComponentInternBridge.isJvmMetaId(jvmId1), "jvmId1 is in JVM range");
+            check(!spsc.isEmpty(), "internCanonical enqueued MCD1 frame");
+            byte[] popBuf = new byte[4096];
+            int popped = spsc.tryPop(popBuf, 0, popBuf.length);
+            checkEq(ComponentInternBridge.DELTA_HEADER_BYTES + canon1.length, popped, "MCD1 frame length matches 24 + len");
+            ComponentInternBridge peer = new ComponentInternBridge();
+            checkEq(jvmId1, peer.applyInternDelta(popBuf, 0, popped), "peer decoded and applied MCD1 frame");
+            check(Arrays.equals(canon1, peer.lookupBytes(jvmId1)), "peer payload matches canon1");
+            check(spsc.isEmpty(), "ring empty after popping frame");
+
+            checkEq(jvmId1, rtDelta.componentBridge().internCanonical(canon1), "dedup intern returns same id");
+            check(spsc.isEmpty(), "dedup intern emits no duplicate MCD1 frame");
+            check(rtDelta.componentBridge().insertWithId(0x80000009, canon2, 0, canon2.length), "insertWithId blood id");
+            check(spsc.isEmpty(), "insertWithId does not echo back into componentDeltaRing");
+
+            int jvmId2 = rtDelta.componentBridge().internCanonical(
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentInternBridge.ComponentEntry.present(
+                        ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(33)))));
+            check(ComponentInternBridge.isJvmMetaId(jvmId2), "jvmId2 allocated");
+            check(!spsc.isEmpty(), "jvmId2 queued");
+            rtDelta.onWorldUnload(0);
+            check(!spsc.isEmpty(), "per-dimension onWorldUnload preserves queued MCD1 deltas");
+            Path wA = tmp.resolve("mcd1-wa");
+            Path wB = tmp.resolve("mcd1-wb");
+            rtDelta.onWorldLoad(wA);
+            rtDelta.onWorldLoad(wA);
+            check(!spsc.isEmpty(), "initial and same-dir onWorldLoad preserve queued MCD1 deltas");
+            long headBeforeSwitch = spsc.head();
+            rtDelta.onWorldLoad(wB);
+            check(spsc.isEmpty(), "switching worldDir clears unread MCD1 deltas");
+            checkEq(headBeforeSwitch, spsc.head(), "world switch preserves monotonic head");
+            checkEq(headBeforeSwitch, spsc.tail(), "world switch advances tail to head");
+            checkEq(expectedDesc, bDelta.configs.get(HostCoreRuntime.CFG_COMPONENT_DELTA_RING),
+                "world switch keeps ring descriptor published");
+
+            rtDelta.componentBridge().internCanonical(canon1);
+            check(!spsc.isEmpty(), "queued before onServerStop");
+            rtDelta.onServerStop();
+            check(spsc.isEmpty(), "onServerStop clears unread MCD1 deltas");
+
+            rtDelta.componentBridge().internCanonical(canon1);
+            check(!spsc.isEmpty(), "queued before onDisconnect");
+            rtDelta.onDisconnect();
+            check(spsc.isEmpty(), "onDisconnect clears unread MCD1 deltas");
+
+            // Overflow check: 100 KiB patches fit twice in 256 KiB; 3rd fails closed and rolls back bridge insert.
+            byte[] bigPayloadA = new byte[100_000];
+            byte[] bigPayloadB = new byte[100_000];
+            byte[] bigPayloadC = new byte[100_000];
+            bigPayloadA[0] = 1;
+            bigPayloadB[0] = 2;
+            bigPayloadC[0] = 3;
+            byte[] bigA = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present("demo:big", bigPayloadA)));
+            byte[] bigB = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present("demo:big", bigPayloadB)));
+            byte[] bigC = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present("demo:big", bigPayloadC)));
+            int idBigA = rtDelta.componentBridge().internCanonical(bigA);
+            int idBigB = rtDelta.componentBridge().internCanonical(bigB);
+            check(ComponentInternBridge.isJvmMetaId(idBigA) && ComponentInternBridge.isJvmMetaId(idBigB),
+                "first two 100 KiB deltas fit in 256 KiB ring");
+            int sizeBeforeOverflow = rtDelta.componentBridge().size();
+            long droppedBefore = spsc.dropped();
+            int idBigC = rtDelta.componentBridge().internCanonical(bigC);
+            checkEq(ComponentInternBridge.META_ID_INVALID, idBigC, "overflowing delta aborts with META_ID_INVALID");
+            checkEq(sizeBeforeOverflow, rtDelta.componentBridge().size(), "overflow rolls back ComponentInternBridge insert");
+            checkEq(droppedBefore + 1L, spsc.dropped(), "overflow increments DualSpscRing dropped counter");
+            check(hasDiag(rtDelta.diagnostics(), HostDiagRing.Severity.WARN, "COMPONENT_DELTA_RING_FULL"),
+                "overflow emits COMPONENT_DELTA_RING_FULL warning");
+        } finally {
+            rtDelta.shutdown();
+        }
+        check(rtDelta.componentDeltaRingIfAllocated() == null, "shutdown clears componentDeltaRing reference");
+        checkEq(0L, rtDelta.componentDeltaRingAddress(), "shutdown clears componentDeltaRingAddress");
+        check(rtDelta.componentDeltaRing() == null, "componentDeltaRing returns null after shutdown");
+        checkEq("", bDelta.configs.get(HostCoreRuntime.CFG_COMPONENT_DELTA_RING),
+            "shutdown clears marrow.component_delta_ring config");
+
+        // Post-bind rebind migrates pre-bind MCD1 deltas queued while address was 0L.
+        final boolean[] deferredBound = new boolean[] { false };
+        final long[] deferredNext = new long[] { 0x60000000L };
+        final Map<Long, HeapRegion> deferredRegions = new LinkedHashMap<Long, HeapRegion>();
+        final Map<String, String> deferredConfigs = new LinkedHashMap<String, String>();
+        NativeBackend deferredBackend = new NativeBackend() {
+            @Override public String backendName() { return "mock-deferred"; }
+            @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
+            @Override public boolean bind(String absDllPath) { deferredBound[0] = true; return true; }
+            @Override public boolean isBound() { return deferredBound[0]; }
+            @Override public synchronized OffHeapRegion allocAligned(long bytes, long align) {
+                if (!deferredBound[0]) {
+                    return new HeapRegion(0L, (int) bytes);
+                }
+                long rem = deferredNext[0] % align;
+                if (rem != 0L) deferredNext[0] += (align - rem);
+                long addr = deferredNext[0];
+                deferredNext[0] += ((bytes + align - 1L) / align) * align;
+                HeapRegion r = new HeapRegion(addr, (int) bytes);
+                deferredRegions.put(Long.valueOf(addr), r);
+                return r;
+            }
+            @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+            @Override public int init(long frameAddr, long glLoaderAddr) { return frameAddr != 0L ? 0 : -1; }
+            @Override public void shutdown() { deferredBound[0] = false; }
+            @Override public int dispatch(long frameAddr, long hookBit) { return 0; }
+            @Override public int pollControl(long frameAddr) { return 0; }
+            @Override public void onResize(long frameAddr, int width, int height) {}
+            @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+            @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+            @Override public int setConfig(long flags, String key, String val) {
+                deferredConfigs.put(key, val);
+                return 0;
+            }
+            @Override public long query(long kind, long arg, long outAddr, long outCap) {
+                if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH) {
+                    HeapRegion dst = deferredRegions.get(Long.valueOf(outAddr));
+                    if (dst != null && outCap >= 8L) {
+                        dst.putLong(0L, HostAbi.ABI_SCHEMA_HASH);
+                    }
+                    return 8L;
+                }
+                return -1L;
+            }
+            @Override public int threadEnter() { return 0; }
+            @Override public void threadLeave() {}
+            @Override public int lastTrap() { return 0; }
+            @Override public void releaseFence() {}
+            @Override public void acquireFence() {}
+            @Override public long loadLongAcquire(long addr) { return 0L; }
+            @Override public void storeLongRelease(long addr, long value) {}
+        };
+        HostCoreRuntime rtDef = new HostCoreRuntime(deferredBackend, tmp.resolve("mcd1-rebind"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            int preId = rtDef.componentBridge().internCanonical(canon1);
+            check(ComponentInternBridge.isJvmMetaId(preId), "pre-bind intern succeeded");
+            check(rtDef.componentDeltaRingIfAllocated() != null, "pre-bind intern allocated delta ring");
+            checkEq(0L, rtDef.componentDeltaRingAddress(), "pre-bind delta ring address is 0");
+            check(!deferredConfigs.containsKey(HostCoreRuntime.CFG_COMPONENT_DELTA_RING), "pre-bind delta ring not published");
+            deferredBackend.bind("marrow.dll");
+            check(rtDef.init(0L), "init after deferred bind");
+            long reboundAddr = rtDef.componentDeltaRingAddress();
+            check(reboundAddr != 0L, "rebound delta ring has non-zero address");
+            checkEq(Long.toUnsignedString(reboundAddr) + ":" + rtDef.componentDeltaRingIfAllocated().byteSize(),
+                deferredConfigs.get(HostCoreRuntime.CFG_COMPONENT_DELTA_RING),
+                "rebound delta ring descriptor published");
+            byte[] migBuf = new byte[4096];
+            int migLen = rtDef.componentDeltaSpscRing().tryPop(migBuf, 0, migBuf.length);
+            checkEq(ComponentInternBridge.DELTA_HEADER_BYTES + canon1.length, migLen, "pre-bind MCD1 delta migrated");
+            ComponentInternBridge peerMig = new ComponentInternBridge();
+            checkEq(preId, peerMig.applyInternDelta(migBuf, 0, migLen), "migrated MCD1 delta valid");
+        } finally {
+            rtDef.shutdown();
+        }
+
+        // Lazy intern before dispatch publishes descriptor on first dispatch without calling setConfig inside DeltaSink.
+        MockBackend bLazy = new MockBackend();
+        HostCoreRuntime rtLazy = new HostCoreRuntime(bLazy, tmp.resolve("mcd1-lazy"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            check(rtLazy.init(0L), "init rtLazy");
+            checkEq(0, bLazy.setConfigCalls.get(), "rtLazy init emits 0 setConfig");
+            rtLazy.componentBridge().internCanonical(canon1);
+            check(rtLazy.componentDeltaRingIfAllocated() != null, "internCanonical allocates delta ring lazily");
+            checkEq(0, bLazy.setConfigCalls.get(), "DeltaSink does not call setConfig synchronously under bridge lock");
+            rtLazy.dispatch(HostAbi.HOOK_SERVER_TICK);
+            check(bLazy.configs.containsKey(HostCoreRuntime.CFG_COMPONENT_DELTA_RING),
+                "first dispatch publishes marrow.component_delta_ring");
+        } finally {
+            rtLazy.shutdown();
+        }
+
+        // onWorldLoad allocates and publishes componentDeltaRing before HOOK_WORLD_LOAD.
+        MockBackend bWl = new MockBackend();
+        final String[] descAtWorldLoad = new String[1];
+        bWl.hooksMask = HostAbi.HOOK_WORLD_LOAD;
+        bWl.onDispatch = new Runnable() {
+            @Override
+            public void run() {
+                descAtWorldLoad[0] = bWl.configs.get(HostCoreRuntime.CFG_COMPONENT_DELTA_RING);
+            }
+        };
+        HostCoreRuntime rtWl = new HostCoreRuntime(bWl, tmp.resolve("mcd1-wl"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            check(rtWl.init(0L), "init rtWl");
+            rtWl.onWorldLoad(tmp.resolve("mcd1-wl-dir"));
+            check(descAtWorldLoad[0] != null && !descAtWorldLoad[0].isEmpty(),
+                "onWorldLoad publishes marrow.component_delta_ring before HOOK_WORLD_LOAD");
+        } finally {
+            rtWl.shutdown();
+        }
+
+        // Rejected setConfig logs COMPONENT_DELTA_PUBLISH_FAIL without throwing.
+        MockBackend bRej = new MockBackend();
+        bRej.rejectConfigKey = HostCoreRuntime.CFG_COMPONENT_DELTA_RING;
+        HostCoreRuntime rtRej = new HostCoreRuntime(bRej, tmp.resolve("mcd1-rej"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            check(rtRej.init(0L), "init continues when component_delta_ring setConfig returns error");
+            check(rtRej.componentDeltaRing() != null, "componentDeltaRing still allocated when publish rejected");
+            check(!bRej.configs.containsKey(HostCoreRuntime.CFG_COMPONENT_DELTA_RING), "rejected config absent");
+            check(hasDiag(rtRej.diagnostics(), HostDiagRing.Severity.WARN, "COMPONENT_DELTA_PUBLISH_FAIL"),
+                "rejected publish emits COMPONENT_DELTA_PUBLISH_FAIL");
+        } finally {
+            rtRej.shutdown();
+        }
+
+        // 3. PlayerInvSync RejectReason.POISONED_META_ID and IntMetaPredicate.
+        PlayerInvSync inv = new PlayerInvSync();
+        long pid = 55L;
+        check(inv.registerPlayer(pid), "register player 55");
+        long itemHash = Xxh64.hash("minecraft:iron_sword");
+        final int poisoned = 0x80000401;
+        final int allowed = 0x80000402;
+        ComponentInternBridge invBridge = new ComponentInternBridge();
+        check(invBridge.insertWithId(poisoned, canon1, 0, canon1.length), "pin poisoned");
+        check(invBridge.insertWithId(allowed, canon2, 0, canon2.length), "pin allowed");
+        PlayerInvSync.IntMetaPredicate filter = new PlayerInvSync.IntMetaPredicate() {
+            @Override
+            public boolean test(int metaId) {
+                return metaId == poisoned;
+            }
+        };
+        PlayerInvSync.IntMetaPredicate filterAll = new PlayerInvSync.IntMetaPredicate() {
+            @Override
+            public boolean test(int metaId) {
+                return true;
+            }
+        };
+        byte[] pSlot = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, itemHash, pid, poisoned);
+        byte[] pCarry = PlayerInvSync.encodeSetCarriedCmd(1, poisoned, itemHash, pid);
+        byte[] pDrop = PlayerInvSync.encodeDropItemCmd(1, poisoned, itemHash, pid);
+        byte[] aSlot = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, itemHash, pid, allowed);
+        byte[] zSlot = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, itemHash, pid, 0);
+        byte[] cSlot = PlayerInvSync.encodeSetPlayerSlotCmd(0, 0, 0L, pid, poisoned);
+        check(inv.validateCommandForTrackedPlayer(PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, pSlot, 0, pSlot.length, invBridge, null, filter).rejectReason()
+                == PlayerInvSync.RejectReason.POISONED_META_ID,
+            "poisoned CMD_SET_PLAYER_SLOT returns POISONED_META_ID");
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_CARRIED, pid, pCarry, 0, pCarry.length, null, null, filter).rejectReason()
+                == PlayerInvSync.RejectReason.POISONED_META_ID,
+            "poisoned CMD_SET_CARRIED checked before null bridge lookup");
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_DROP_ITEM, pid, pDrop, 0, pDrop.length, invBridge, null, filter).rejectReason()
+                == PlayerInvSync.RejectReason.POISONED_META_ID,
+            "poisoned CMD_DROP_ITEM returns POISONED_META_ID");
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, aSlot, 0, aSlot.length, invBridge, null, filter).isAccepted(),
+            "unrelated metaId accepted by PlayerInvSync");
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, zSlot, 0, zSlot.length, invBridge, null, filterAll).isAccepted(),
+            "plain metaId=0 accepted even under poison-all predicate");
+        check(PlayerInvSync.validateCommand(PlayerInvSync.CMD_SET_PLAYER_SLOT, pid, cSlot, 0, cSlot.length, invBridge, null, filterAll).isAccepted(),
+            "empty slot clear accepted even under poison-all predicate");
+
+        // 4. Capped drainServerCommands() carries batch meta_id poison until captured batch boundary or empty ring.
+        HostCoreRuntime rtCap = new HostCoreRuntime(new MockBackend(), tmp.resolve("cap-poison"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtCap.init(0L);
+            check(rtCap.playerInvSync().registerPlayer(pid), "register player for capped drain");
+            int metaM = 0x80000501;
+            int metaG = 0x80000502;
+            check(rtCap.componentBridge().insertWithId(metaM, canon1, 0, canon1.length), "pin metaM");
+            check(rtCap.componentBridge().insertWithId(metaG, canon2, 0, canon2.length), "pin metaG");
+            byte[] wrap = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_WRAP, 0, new byte[0], 0, 0);
+            byte[] conflictPayload = HostCoreRuntime.encodeComponentInternPayload(metaM, 0, canon2);
+            byte[] conflictRec = HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_COMPONENT_INTERN, 0, conflictPayload, 0, conflictPayload.length);
+            byte[] slot0M = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, itemHash, pid, metaM);
+            byte[] slot1M = PlayerInvSync.encodeSetPlayerSlotCmd(1, 1, itemHash, pid, metaM);
+            for (int i = 0; i < 1023; i++) {
+                check(rtCap.rings().serverCmd.tryPush(wrap), "push wrap #" + i);
+            }
+            check(rtCap.rings().serverCmd.tryPush(conflictRec), "push conflict at #1024");
+            check(rtCap.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slot0M, 0, slot0M.length)),
+                "push dependent slot0M at #1025");
+
+            checkEq(1024, rtCap.drainServerCommands(), "first drain stops at 1024 cap");
+            check(rtCap.isMetaIdPoisonedInBatch(metaM), "metaM stays poisoned across capped drain boundary");
+
+            // Queue a fresh next-batch write past the captured boundary before the second drain.
+            check(rtCap.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slot1M, 0, slot1M.length)),
+                "push next-batch slot1M past boundary");
+            checkEq(2, rtCap.drainServerCommands(), "second drain processes remaining 2 records");
+            check(rtCap.playerInvSync().getSlot(pid, 0).isEmpty(), "dependent #1025 slot0M rejected");
+            checkEq(metaM, rtCap.playerInvSync().getSlot(pid, 1).metaId(), "post-boundary slot1M accepted");
+            check(!rtCap.isMetaIdPoisonedInBatch(metaM), "poison cleared after draining past boundary");
+
+            // Exact 1024 records ending with a conflict clears immediately when the ring is empty.
+            for (int i = 0; i < 1023; i++) {
+                rtCap.rings().serverCmd.tryPush(wrap);
+            }
+            rtCap.rings().serverCmd.tryPush(conflictRec);
+            checkEq(1024, rtCap.drainServerCommands(), "exact-1024 drain processed");
+            check(!rtCap.isMetaIdPoisonedInBatch(metaM), "exact-1024 empty drain clears poison immediately");
+
+            // Corrupt <4 B intern at #1024 carries global poison to #1025, then clears.
+            byte[] trunc = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_COMPONENT_INTERN, 0, new byte[] { 1, 2 }, 0, 2);
+            byte[] slot2G = PlayerInvSync.encodeSetPlayerSlotCmd(2, 1, itemHash, pid, metaG);
+            byte[] slot3G = PlayerInvSync.encodeSetPlayerSlotCmd(3, 1, itemHash, pid, metaG);
+            for (int i = 0; i < 1023; i++) {
+                rtCap.rings().serverCmd.tryPush(wrap);
+            }
+            rtCap.rings().serverCmd.tryPush(trunc);
+            rtCap.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slot2G, 0, slot2G.length));
+            checkEq(1024, rtCap.drainServerCommands(), "corrupt capped drain processed 1024");
+            check(rtCap.isMetaIdPoisonedInBatch(metaG), "global poison carried across capped drain");
+            rtCap.rings().serverCmd.tryPush(
+                HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slot3G, 0, slot3G.length));
+            checkEq(2, rtCap.drainServerCommands(), "corrupt follow-up drain processed 2");
+            check(rtCap.playerInvSync().getSlot(pid, 2).isEmpty(), "in-batch #1025 slot2G rejected by carried global poison");
+            checkEq(metaG, rtCap.playerInvSync().getSlot(pid, 3).metaId(), "post-boundary slot3G accepted");
+            check(!rtCap.isMetaIdPoisonedInBatch(metaG), "global poison cleared after boundary");
+        } finally {
+            rtCap.shutdown();
+        }
+
+        // 5. World switch onBeforeWorldLoad -> spawn sections -> onServerStop -> onWorldLoad preserves B's spawn sections.
+        HostCoreRuntime rtWs = new HostCoreRuntime(new MockBackend(), tmp.resolve("ws-spawn"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtWs.init(0L);
+            OffHeapRegion chunkRing = rtWs.initChunkIngestRing(2048L);
+            ChunkIngestBridge.SectionRecord rec = ChunkIngestBridge.SectionRecord.preallocated();
+            check(ChunkIngestBridge.writeUniform(chunkRing, 0, 10, 0, 0, 1, false, 1, 15, 0, null, null, null), "write world-A");
+            rtWs.componentBridge().internCanonical(canon1);
+
+            rtWs.onBeforeWorldLoad();
+            check(ChunkIngestBridge.isEmpty(chunkRing), "onBeforeWorldLoad discarded world-A section");
+            check(ChunkIngestBridge.writeUniform(chunkRing, 0, 20, 0, 0, 1, false, 2, 15, 0, null, null, null), "write world-B spawn");
+            rtWs.onServerStop();
+            checkEq(0, rtWs.componentBridge().size(), "onServerStop still clears componentBridge");
+            check(rtWs.componentDeltaSpscRing().isEmpty(), "onServerStop still clears componentDeltaRing");
+            check(!ChunkIngestBridge.isEmpty(chunkRing), "onServerStop during pending world load preserves world-B spawn");
+            rtWs.onWorldLoad(tmp.resolve("ws-b"));
+            check(rtWs.readChunkSection(rec), "world-B spawn section survives to first read");
+            checkEq(20, rec.sx, "world-B spawn section sx=20");
+
+            // Normal onServerStop after onWorldLoad still discards unread sections.
+            check(ChunkIngestBridge.writeUniform(chunkRing, 0, 30, 0, 0, 1, false, 3, 15, 0, null, null, null), "write sx=30");
+            rtWs.onServerStop();
+            check(ChunkIngestBridge.isEmpty(chunkRing), "normal onServerStop discards unread section");
+
+            // Explicit onDisconnect always discards even during pending world load.
+            rtWs.onBeforeWorldLoad();
+            check(ChunkIngestBridge.writeUniform(chunkRing, 0, 40, 0, 0, 1, false, 4, 15, 0, null, null, null), "write sx=40");
+            rtWs.onDisconnect();
+            check(ChunkIngestBridge.isEmpty(chunkRing), "onDisconnect discards unread section during pending world load");
+
+            // onServerTick clears pending-load latch so subsequent onServerStop discards.
+            rtWs.onBeforeWorldLoad();
+            check(ChunkIngestBridge.writeUniform(chunkRing, 0, 50, 0, 0, 1, false, 5, 15, 0, null, null, null), "write sx=50");
+            rtWs.onServerTick();
+            rtWs.onServerStop();
+            check(ChunkIngestBridge.isEmpty(chunkRing), "onServerStop after onServerTick discards unread section");
+
+            // Pending-load latch is one-shot across back-to-back onServerStop calls.
+            rtWs.onBeforeWorldLoad();
+            rtWs.onServerStop();
+            check(ChunkIngestBridge.writeUniform(chunkRing, 0, 60, 0, 0, 1, false, 6, 15, 0, null, null, null), "write sx=60");
+            rtWs.onServerStop();
+            check(ChunkIngestBridge.isEmpty(chunkRing), "second onServerStop discards unread section");
+        } finally {
+            rtWs.shutdown();
+        }
+
+        // 6. oldLightingDisabled transitions queue client chunk rebuild (allChanged on 1.21.1/26.1.2, loadRenderers on 1.7.10).
+        byte[] map21 = buildMvmap(
+            HostAbi.MC_1_21_1,
+            new String[0][],
+            new String[][] {
+                { "net/minecraft/client/Minecraft", "level", "r", "Ljava/lang/Object;" },
+                { "net/minecraft/client/Minecraft", "levelRenderer", "f", "Ljava/lang/Object;" }
+            },
+            new String[][] {
+                { "net/minecraft/client/renderer/LevelRenderer", "allChanged", "()V", "f", "()V" }
+            });
+        MockBackend bOl = new MockBackend();
+        HostCoreRuntime rtOl = new HostCoreRuntime(bOl, tmp.resolve("ol-rebuild"), HostAbi.MC_1_21_1, true, false, false);
+        FakeMc21 mc21 = new FakeMc21();
+        try {
+            rtOl.loadMappings(map21);
+            rtOl.init(0x1234L);
+            // Title screen (level == null): consumed without invoking allChanged.
+            rtOl.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+            check(rtOl.hasPendingOldLightingChunkRebuild(), "flipping old_lighting to 1 latches rebuild");
+            rtOl.onFrameBegin(mc21);
+            checkEq(0, mc21.f.rebuilds, "title screen does not invoke allChanged");
+            check(!rtOl.hasPendingOldLightingChunkRebuild(), "pending rebuild cleared after title-screen flush");
+
+            // In-world: flip 1 -> 0 rebuilds once on onFrameBegin.
+            mc21.r = new Object();
+            rtOl.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "0");
+            check(rtOl.hasPendingOldLightingChunkRebuild(), "flipping old_lighting to 0 latches rebuild");
+            rtOl.onFrameBegin(mc21);
+            checkEq(1, mc21.f.rebuilds, "in-world flip invokes mapped LevelRenderer.allChanged once");
+            rtOl.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "0");
+            rtOl.onClientTick(mc21, HostAbi.MC_1_21_1);
+            checkEq(1, mc21.f.rebuilds, "unchanged old_lighting triggers zero rebuilds");
+
+            // Flip 0 -> 1 via QUERY_SHADER_STATE bit 4, then disable shader bridge (1 -> 0).
+            rtOl.setGbufferGlCallbacksForTest(new StubGl());
+            int[] olProgs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            olProgs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 12;
+            byte[] stateOn = new byte[HostAbi.SHADER_STATE_WIRE_BYTES];
+            NativeShaderBridge.ShaderState.encode(
+                true, HostAbi.SHADER_STATE_FLAG_GBUFFERS | (1 << 4), 1024, 12, 0, 0, olProgs, stateOn, 0);
+            bOl.shaderStateResponse = stateOn;
+            rtOl.onFrameBegin(mc21);
+            rtOl.onShaderFrameBegin(rtOl.hostFrame().address());
+            check(rtOl.hasPendingOldLightingChunkRebuild(), "shader state bit 4 flip latches rebuild");
+            rtOl.onShaderFrameEnd();
+            rtOl.onClientTick(mc21, HostAbi.MC_1_21_1);
+            checkEq(2, mc21.f.rebuilds, "onClientTick flushes shader state bit 4 rebuild");
+            rtOl.setGbufferShaderPrograms(false, null, 0, 0, 1024, 0, 0, 0);
+            check(rtOl.hasPendingOldLightingChunkRebuild(), "shader disable clearing old_lighting latches rebuild");
+            rtOl.onFrameBegin(mc21);
+            checkEq(3, mc21.f.rebuilds, "shader disable rebuilds chunks back to vanilla shading");
+
+            // Disconnect clears pending rebuild.
+            rtOl.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+            rtOl.onDisconnect();
+            check(!rtOl.hasPendingOldLightingChunkRebuild(), "onDisconnect clears pending rebuild");
+            rtOl.onFrameBegin(mc21);
+            checkEq(3, mc21.f.rebuilds, "no rebuild after onDisconnect");
+
+            // Throwing allChanged is caught and logged.
+            mc21.f.shouldThrow = true;
+            rtOl.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "0");
+            rtOl.onFrameBegin(mc21);
+            check(hasDiag(rtOl.diagnostics(), HostDiagRing.Severity.WARN, "OLD_LIGHTING_CHUNK_REBUILD_FAIL"),
+                "throwing allChanged emits OLD_LIGHTING_CHUNK_REBUILD_FAIL");
+            mc21.f.shouldThrow = false;
+
+            // Listener override is invoked once when installed.
+            final AtomicInteger listenerCalls = new AtomicInteger();
+            rtOl.setChunkRebuildListener(new Runnable() {
+                @Override
+                public void run() {
+                    listenerCalls.incrementAndGet();
+                }
+            });
+            rtOl.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+            rtOl.onFrameBegin(mc21);
+            checkEq(1, listenerCalls.get(), "chunkRebuildListener invoked once");
+            checkEq(3, mc21.f.rebuilds, "listener overrides default reflective rebuild");
+            rtOl.setChunkRebuildListener(null);
+        } finally {
+            rtOl.shutdown();
+        }
+        check(!rtOl.hasPendingOldLightingChunkRebuild(), "shutdown clears pending rebuild");
+        checkEq(3, mc21.f.rebuilds, "shutdown does not trigger chunk rebuild");
+
+        // 1.7.10 mapped RenderGlobal.loadRenderers().
+        byte[] map17 = buildMvmap17(
+            new String[0][],
+            new String[][] {
+                { "net/minecraft/client/Minecraft", "theWorld", "f", "Ljava/lang/Object;" },
+                { "net/minecraft/client/Minecraft", "renderGlobal", "g", "Ljava/lang/Object;" }
+            },
+            new String[][] {
+                { "net/minecraft/client/renderer/RenderGlobal", "loadRenderers", "()V", "a", "()V" }
+            });
+        HostCoreRuntime rtOl17 = new HostCoreRuntime(new MockBackend(), tmp.resolve("ol-17"), HostAbi.MC_1_7_10, true, false, false);
+        try {
+            rtOl17.loadMappings(map17);
+            rtOl17.init(0L);
+            FakeMc17 mc17 = new FakeMc17();
+            mc17.f = new Object();
+            rtOl17.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+            rtOl17.onFrameBegin(mc17);
+            checkEq(1, mc17.g.rebuilds, "1.7.10 flip invokes mapped RenderGlobal.loadRenderers once");
+        } finally {
+            rtOl17.shutdown();
+        }
+
+        // Dedicated server never latches chunk rebuild.
+        HostCoreRuntime rtDed = new HostCoreRuntime(new MockBackend(), tmp.resolve("ol-ded"), HostAbi.MC_1_21_1, true, false, true);
+        try {
+            rtDed.init(0L);
+            rtDed.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+            check(!rtDed.hasPendingOldLightingChunkRebuild(), "dedicated server never latches chunk rebuild");
+        } finally {
+            rtDed.shutdown();
         }
     }
 
