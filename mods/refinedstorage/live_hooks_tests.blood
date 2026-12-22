@@ -1438,9 +1438,29 @@ priv fn rlh_t_make_item_frame(
 }
 
 test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
-    // 13 hook callbacks match the 13 set bits of RS_BMOD_HOOKS_MASK.
+    // 13 canonical hook callbacks match the 13 set bits of RS_BMOD_HOOKS_MASK in bit order.
     let fns: Vec<str> = rs_bmod_hook_fns()
     assert fns.len() == 13u64
+    let expected_fns: [str; 13] = [
+        "on_init",
+        "on_shutdown",
+        "on_client_tick",
+        "on_server_tick",
+        "on_hud_2d",
+        "on_net_c2s",
+        "on_net_s2c",
+        "on_block_place",
+        "on_block_break",
+        "on_block_interact",
+        "on_world_load",
+        "on_world_save",
+        "on_item_action",
+    ]
+    let fi: u64 = 0u64
+    while fi < 13u64 {
+        assert fns[fi] == expected_fns[fi]
+        fi += 1u64
+    }
     assert std.u64.popcount(RS_BMOD_HOOKS_MASK) == 13u64
     assert (RS_BMOD_HOOKS_MASK & wire.HOOK_ITEM_ACTION) != 0u64
     assert (RS_BMOD_CAPS_MASK & (1u64 << 1u64)) != 0u64
@@ -1479,13 +1499,13 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
     provide { marrow.SimHostV2(sim) } {
         on_init()
         assert marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "") == "0"
-        assert !on_hud_2d_v2()
+        assert !on_hud_2d()
         assert on_item_action() == RS_ACTION_RES_PASS
         assert !on_block_place()
         assert !on_block_interact()
         assert !on_block_break()
-        assert on_net_c2s_v2() == 0u32
-        assert !on_net_s2c_v2()
+        assert on_net_c2s() == 0u32
+        assert !on_net_s2c()
         assert on_world_save()
         assert on_world_load()
 
@@ -1516,10 +1536,10 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
         // Tick 20 times to power the network and emit an RsSyncMsg snapshot.
         let t: u32 = 0u32
         while t < 20u32 {
-            let _: u64 = on_server_tick_v2()
+            assert on_server_tick() == (t + 1u32).to_u64()
             t += 1u32
         }
-        assert on_client_tick_v2()
+        assert on_client_tick()
 
         // 1. Bind NetworkCard to NetworkReceiver at (5, 64, 0) via 0-arg on_item_action().
         let f_nc: [u8; 1600] = rlh_t_make_item_frame(
@@ -1583,7 +1603,7 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
         } else {
             assert false
         }
-        assert on_hud_2d_v2()
+        assert on_hud_2d()
 
         // 4. WirelessAutocraftingMonitor opens RsActiveScreen.Monitor wirelessly.
         let f_wm: [u8; 1600] = rlh_t_make_item_frame(
@@ -1613,7 +1633,7 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
             s.surfaces.clear()
             s.exclusions.clear()
         })
-        assert on_hud_2d_v2()
+        assert on_hud_2d()
 
         // 6. 0-arg on_block_interact + C2S click packet + on_block_break eviction.
         let iev: RsBlockEvent = RsBlockEvent {
@@ -1647,7 +1667,31 @@ test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
             s.inbox.push((act_ch, 1u32, move pkt_vec))
         })
-        assert on_net_c2s_v2() == 1u32
+        assert on_net_c2s() == 1u32
+
+        // Also verify canonical 0-arg on_net_s2c() caches a valid queued RsSyncMsg snapshot.
+        let s2c_raw: [u8; 24] = [0u8; 24]
+        let s2c_msg: RsSyncMsg = RsSyncMsg {
+            tick: 77u64,
+            energy_drain: 12i64,
+            node_count: 5u32,
+            status_word: pack_sync_status(true, 2u32),
+        }
+        assert encode_sync_msg(s2c_msg, mut s2c_raw)
+        let s2c_vec: Vec<u8> = Vec.with_capacity<u8>(RS_SYNC_MSG_BYTES)
+        let si: u64 = 0u64
+        while si < RS_SYNC_MSG_BYTES {
+            s2c_vec.push(s2c_raw[si])
+            si += 1u64
+        }
+        let sync_ch: u64 = marrow.channel_hash(RS_CHANNEL_SYNC)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.inbox.push((sync_ch, 0u32, move s2c_vec))
+        })
+        assert on_net_s2c()
+        let cached_sync: [u8; 24] = [0u8; 24]
+        assert marrow.Save.load_blob(RS_SAVE_KEY_CLIENT_SYNC, mut cached_sync) == RS_SYNC_MSG_BYTES.to_i64()
+        assert decode_sync_msg(cached_sync) == .Some(s2c_msg)
 
         let bev: RsBlockEvent = RsBlockEvent {
             op: RS_BLOCK_OP_BREAK, player_id: 1u64, block_hash: 0u64,
