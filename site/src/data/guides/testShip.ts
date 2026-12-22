@@ -38,7 +38,7 @@ export const TEST_SHIP_GUIDES: DocPage[] = [
       { type: "h2", id: "keys", text: "Create keys and stacks" },
       {
         type: "p",
-        text: "`resource.ResourceKind` covers all eight domains (`Item`, `Fluid`, `Chemical`, `Energy`, `Heat`, `Redstone`, `Mana`, `Experience`). For cross-mod string identity, use `content.CanonicalKey` (`(kind: u8, id_hash: u64)` where `id_hash = xxh64(\"namespace:path\", 0)` and bare names normalize to `minecraft:<path>`), and pair non-empty item metadata with `component.ComponentInternTable` (`MCP1` lossless patches, `!removed` tombstones, and the `1.7.10` NBT bridge). See [Data components and legacy NBT](/docs/data-components-and-nbt). Use `checked_add_i64` and `sat_sub_i64` whenever adding or draining stacks so overflow is impossible.",
+        text: "`resource.ResourceKind` covers all eight domains (`Item`, `Fluid`, `Chemical`, `Energy`, `Heat`, `Redstone`, `Mana`, `Experience`). For cross-mod string identity, use `content.CanonicalKey` (`(kind: u8, id_hash: u64)` where `id_hash = xxh64(\"namespace:path\", 0)` and bare names normalize to `minecraft:<path>`), and pair non-empty item metadata with `component.ComponentInternTable` (`MCP1` lossless patches, `!removed` tombstones, and the `1.7.10` NBT bridge). See [Data components and legacy NBT](/docs/data-components-and-nbt/). Use `checked_add_i64` and `sat_sub_i64` whenever adding or draining stacks so overflow is impossible.",
       },
       {
         type: "code",
@@ -286,7 +286,7 @@ marrow inspect pack.clot --json`,
       },
       {
         type: "p",
-        text: "`marrow fuse` writes `marrow.lock` v2 (`format_version: 2`, with per-mod 64-character lowercase `blake3_hex`, `caps_mask`, and `hooks_mask`) and `generated_dispatch.blood` beside `pack.clot`. Override either path with `--lock <marrow.lock>` or `--dispatch <generated_dispatch.blood>`. To generate synthetic heterogeneous packs, audit legacy mod directories, or refresh baseline receipts, use `marrow gen-200-mods`, `marrow audit-mods`, and `marrow extract-baselines` (part of the **40 CLI commands**). See [Your first mod](/docs/first-mod) for a full walkthrough.",
+        text: "`marrow fuse` writes `marrow.lock` v2 (`format_version: 2`, with per-mod 64-character lowercase `blake3_hex`, `caps_mask`, and `hooks_mask`) and `generated_dispatch.blood` beside `pack.clot`. Override either path with `--lock <marrow.lock>` or `--dispatch <generated_dispatch.blood>`. To generate synthetic heterogeneous packs, audit legacy mod directories, or refresh baseline receipts, use `marrow gen-200-mods`, `marrow audit-mods`, and `marrow extract-baselines` (part of the **40 CLI commands**). See [Your first mod](/docs/first-mod/) for a full walkthrough.",
       },
     ],
   },

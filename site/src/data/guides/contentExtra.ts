@@ -30,7 +30,7 @@ export const CONTENT_EXTRA_GUIDES: DocPage[] = [
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
         type: "p",
-        text: "Keep item definitions and combat helpers in `ember/gear.blood`, unit tests in `ember/gear_tests.blood`, and standard textures and models under `assets/ember/`. Identify items across mods with `content.CanonicalKey` (`(kind, id_hash)` using `xxh64(\"namespace:path\", 0)`), and store durability, enchantments, lore, and `!removed` tombstones in `component.ComponentInternTable` (`MCP1` lossless patches with a `1.7.10` NBT bridge). See [Data components and legacy NBT](/docs/data-components-and-nbt).",
+        text: "Keep item definitions and combat helpers in `ember/gear.blood`, unit tests in `ember/gear_tests.blood`, and standard textures and models under `assets/ember/`. Identify items across mods with `content.CanonicalKey` (`(kind, id_hash)` using `xxh64(\"namespace:path\", 0)`), and store durability, enchantments, lore, and `!removed` tombstones in `component.ComponentInternTable` (`MCP1` lossless patches with a `1.7.10` NBT bridge). See [Data components and legacy NBT](/docs/data-components-and-nbt/).",
       },
       {
         type: "files",
@@ -415,7 +415,7 @@ marrow diff-png gear-shield-50.png gear-shield-75.png --out-diff gear-shield-dif
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
         type: "p",
-        text: "Put the fluid and chemical definitions plus tank helpers in `ember/fluids.blood`, keyed with `content.CanonicalKey` (`RES_KIND_FLUID`, `RES_KIND_CHEMICAL`). Still and flowing textures sit under `assets/ember/textures/block/`. See [Resources & canonical units](/docs/resources-and-units) for the `81,000` units-per-bucket contract.",
+        text: "Put the fluid and chemical definitions plus tank helpers in `ember/fluids.blood`, keyed with `content.CanonicalKey` (`RES_KIND_FLUID`, `RES_KIND_CHEMICAL`). Still and flowing textures sit under `assets/ember/textures/block/`. See [Resources & canonical units](/docs/resources-and-units/) for the `81,000` units-per-bucket contract.",
       },
       {
         type: "files",

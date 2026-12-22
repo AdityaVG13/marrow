@@ -708,7 +708,7 @@ marrow fuse --compile ember -o pack.clot`,
       { type: "h2", id: "tweak", text: "4. Edit live without restarting" },
       {
         type: "p",
-        text: "Change `client.hud_theme` and `server.kiln_speed` in your `.bcfg` file (or change `DEFAULT_HUD_THEME` in `ember/config.blood` while `marrow dev ember` is running). Call `reload_settings` to swap the theme and speed live with zero reboot. `mods/bloodstream` uses this same `.bcfg` codec to persist its active preset (default `Off` plus 30 built-in LDR grading presets; see [Your first shaderpack with glsl](/docs/first-shaderpack-glsl) for the presets and the GLSL `120` to `330` / `410` Core upgrader).",
+        text: "Change `client.hud_theme` and `server.kiln_speed` in your `.bcfg` file (or change `DEFAULT_HUD_THEME` in `ember/config.blood` while `marrow dev ember` is running). Call `reload_settings` to swap the theme and speed live with zero reboot. `mods/bloodstream` uses this same `.bcfg` codec to persist its active preset (default `Off` plus 30 built-in LDR grading presets; see [Your first shaderpack with glsl](/docs/first-shaderpack-glsl/) for the presets and the GLSL `120` to `330` / `410` Core upgrader).",
       },
       {
         type: "code",
@@ -1309,7 +1309,7 @@ marrow drive shot --stage final -o save-after.png`,
       },
       {
         type: "p",
-        text: "Pair `net.ChunkTracker` with `marrow.Net.send_tracking` so empty chunks emit zero packets and every viewer receives the update in one call. For interned item component metadata sync over `marrow:component_delta` (`MCD1`), see [Data components and legacy NBT](/docs/data-components-and-nbt).",
+        text: "Pair `net.ChunkTracker` with `marrow.Net.send_tracking` so empty chunks emit zero packets and every viewer receives the update in one call. For interned item component metadata sync over `marrow:component_delta` (`MCD1`), see [Data components and legacy NBT](/docs/data-components-and-nbt/).",
       },
       {
         type: "code",

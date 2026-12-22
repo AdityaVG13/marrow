@@ -17,7 +17,7 @@ export const COMING_FROM_ECOSYSTEM: DocPage[] = [
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from/).",
       },
       {
         type: "p",
@@ -429,7 +429,7 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from/).",
       },
       {
         type: "p",
@@ -776,7 +776,7 @@ marrow docs --root packages --symbol layout.PagedState`,
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from/).",
       },
       {
         type: "p",
@@ -1088,7 +1088,7 @@ pub fn try_start_alloy_job(mut ledger: resource.StorageLedger) -> bool {
     blocks: [
       {
         type: "p",
-        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from).",
+        text: "← **Coming from hub:** [compare all 16 ecosystems and search concepts](/docs/coming-from/).",
       },
       {
         type: "p",
