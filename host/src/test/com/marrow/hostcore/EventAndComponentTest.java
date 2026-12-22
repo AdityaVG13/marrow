@@ -2352,6 +2352,29 @@ public final class EventAndComponentTest {
         check(dec != null && dec.metaId() == 7 && dec.payloadOffset() == 28 && dec.payloadLength() == canon.length,
                 "MCD1 decode slice parity");
 
+        // In-place overlapping buffers (including offset 0) must preserve payload bytes.
+        check(canon.length > ComponentInternBridge.DELTA_HEADER_BYTES, "MCD1 test payload exceeds header length");
+        byte[] refFrame = Arrays.copyOfRange(frame, 4, 4 + written);
+        int[][] overlapPairs = new int[][] {
+                { 0, 0 }, { 4, 0 }, { 0, 4 },
+                { ComponentInternBridge.DELTA_HEADER_BYTES, 0 },
+                { ComponentInternBridge.DELTA_HEADER_BYTES + 4, 4 }
+        };
+        for (int i = 0; i < overlapPairs.length; i++) {
+            int cOff = overlapPairs[i][0];
+            int oOff = overlapPairs[i][1];
+            byte[] shared = new byte[Math.max(cOff + canon.length, oOff + written) + 8];
+            Arrays.fill(shared, (byte) 0x5A);
+            System.arraycopy(canon, 0, shared, cOff, canon.length);
+            int ow = ComponentInternBridge.encodeInternDelta(7, shared, cOff, canon.length, shared, oOff);
+            eq(ow, written, "MCD1 overlap length cOff=" + cOff + " oOff=" + oOff);
+            check(Arrays.equals(Arrays.copyOfRange(shared, oOff, oOff + ow), refFrame),
+                    "MCD1 overlap bytes match reference cOff=" + cOff + " oOff=" + oOff);
+            DecodedDelta odec = ComponentInternBridge.decodeInternDelta(shared, oOff, ow);
+            check(odec != null && odec.metaId() == 7 && odec.payloadLength() == canon.length,
+                    "MCD1 overlap decodes cleanly cOff=" + cOff + " oOff=" + oOff);
+        }
+
         // Bit flip in payload fails xxh64 check.
         frame[4 + ComponentInternBridge.DELTA_HEADER_BYTES + 1] ^= 0x01;
         check(ComponentInternBridge.decodeInternDelta(frame, 4, written) == null, "MCD1 bit flip rejected");

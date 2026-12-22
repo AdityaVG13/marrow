@@ -631,7 +631,7 @@ public final class MinecraftAdapter21
     public MinecraftAdapter21(HostCoreRuntime runtime) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.diag = runtime.diagnostics();
-        this.lastComponentBridgeEpoch = runtime.componentBridgeEpoch();
+        this.lastComponentBridgeEpoch = runtime.componentBridge().clearEpoch();
         Arrays.fill(this.dirtyDedupKeys, DIRTY_DEDUP_EMPTY);
     }
 
@@ -759,13 +759,16 @@ public final class MinecraftAdapter21
                     resolver.registerItemByHash(e.getKey().longValue(), e.getValue());
                 }
             }
-            for (Map.Entry<Integer, Object> e : hostPatchByMetaId.entrySet()) {
-                if (e.getKey() != null && e.getValue() != null) {
-                    resolver.registerHostPatch(e.getKey().intValue(), e.getValue());
+            synchronized (patchCacheEpochLock) {
+                long copyEpoch = syncComponentPatchCacheEpochLocked(runtime.componentBridge());
+                for (Map.Entry<Integer, Object> e : hostPatchByMetaId.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) {
+                        resolver.registerHostPatch(e.getKey().intValue(), e.getValue(), copyEpoch);
+                    }
                 }
+                this.worldActionsResolver = resolver;
             }
             HostWorldActions created = new HostWorldActions(HostAbi.MC_1_21_1, sym, cl, resolver, diag);
-            this.worldActionsResolver = resolver;
             this.worldActions = created;
             return created;
         }
@@ -5783,8 +5786,11 @@ public final class MinecraftAdapter21
                             + ": " + e.getMessage());
                 }
             }
-            syncComponentPatchCacheEpoch();
-            Object cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
+            Object cachedPatch;
+            synchronized (patchCacheEpochLock) {
+                syncComponentPatchCacheEpochLocked(runtime.componentBridge());
+                cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
+            }
             if (cachedPatch != null) {
                 Object st = instantiateBareStack(hnd, item, count);
                 if (st == null) {
@@ -7918,15 +7924,47 @@ public final class MinecraftAdapter21
     }
 
     private void syncComponentPatchCacheEpoch() {
-        long epoch = runtime.componentBridgeEpoch();
-        if (this.lastComponentBridgeEpoch == epoch) {
+        ComponentInternBridge bridge = runtime.componentBridge();
+        if (this.lastComponentBridgeEpoch == bridge.clearEpoch()) {
             return;
         }
         synchronized (patchCacheEpochLock) {
-            if (this.lastComponentBridgeEpoch != epoch) {
-                hostPatchByMetaId.clear();
-                metaIdByHostPatch.clear();
-                this.lastComponentBridgeEpoch = epoch;
+            syncComponentPatchCacheEpochLocked(bridge);
+        }
+    }
+
+    private long syncComponentPatchCacheEpochLocked(ComponentInternBridge bridge) {
+        long epoch = bridge.clearEpoch();
+        if (this.lastComponentBridgeEpoch != epoch) {
+            hostPatchByMetaId.clear();
+            metaIdByHostPatch.clear();
+            HostWorldActions.ReflectiveItemStackResolver waResolver = this.worldActionsResolver;
+            if (waResolver != null) {
+                waResolver.clearHostPatches();
+            }
+            this.lastComponentBridgeEpoch = epoch;
+        }
+        return epoch;
+    }
+
+    private void cacheHostPatch(int metaId, Object patch, long expectedEpoch) {
+        if (patch == null
+            || metaId == ComponentInternBridge.META_ID_EMPTY
+            || metaId == ComponentInternBridge.META_ID_INVALID) {
+            return;
+        }
+        ComponentInternBridge bridge = runtime.componentBridge();
+        synchronized (patchCacheEpochLock) {
+            long epoch = syncComponentPatchCacheEpochLocked(bridge);
+            if (epoch != expectedEpoch) {
+                return;
+            }
+            Integer key = Integer.valueOf(metaId);
+            hostPatchByMetaId.put(key, patch);
+            metaIdByHostPatch.put(patch, key);
+            HostWorldActions.ReflectiveItemStackResolver waResolver = this.worldActionsResolver;
+            if (waResolver != null) {
+                waResolver.registerHostPatch(metaId, patch, expectedEpoch);
             }
         }
     }
@@ -7939,7 +7977,11 @@ public final class MinecraftAdapter21
         synchronized (patchCacheEpochLock) {
             hostPatchByMetaId.clear();
             metaIdByHostPatch.clear();
-            this.lastComponentBridgeEpoch = runtime.componentBridgeEpoch();
+            HostWorldActions.ReflectiveItemStackResolver waResolver = this.worldActionsResolver;
+            if (waResolver != null) {
+                waResolver.clearHostPatches();
+            }
+            this.lastComponentBridgeEpoch = runtime.componentBridge().clearEpoch();
         }
     }
 
@@ -8020,9 +8062,17 @@ public final class MinecraftAdapter21
         }
         ComponentMetaCodec codec = componentMetaCodec;
         int metaId = ComponentInternBridge.META_ID_EMPTY;
+        long[] epochOut = new long[1];
+        boolean hasEpoch = false;
         if (codec != null) {
             try {
+                long beforeEpoch = bridge.clearEpoch();
                 metaId = codec.internPatch(patch, bridge);
+                long afterEpoch = bridge.clearEpoch();
+                if (beforeEpoch == afterEpoch) {
+                    epochOut[0] = afterEpoch;
+                    hasEpoch = true;
+                }
             } catch (RuntimeException e) {
                 logOnceInfo("MC21_PATCH_CODEC_FALLBACK",
                     "ComponentMetaCodec failed; caching opaque entry: " + e.getMessage());
@@ -8031,7 +8081,8 @@ public final class MinecraftAdapter21
             try {
                 byte[] canonical = runtime.encodeHostComponentPatch(patch);
                 if (canonical != null && canonical.length > ComponentInternBridge.PATCH_HEADER_BYTES) {
-                    metaId = bridge.internCanonical(canonical);
+                    metaId = bridge.internCanonicalAtEpoch(canonical, 0, canonical.length, epochOut);
+                    hasEpoch = true;
                 }
             } catch (RuntimeException e) {
                 logOnceInfo("MC21_PATCH_ENCODE_FALLBACK",
@@ -8040,17 +8091,12 @@ public final class MinecraftAdapter21
         }
         if (metaId == ComponentInternBridge.META_ID_EMPTY) {
             byte[] payload = patch.toString().getBytes(StandardCharsets.UTF_8);
-            metaId = bridge.internPatch(Collections.singletonList(
-                ComponentInternBridge.ComponentEntry.present(OPAQUE_PATCH_KEY, payload)));
+            metaId = bridge.internPatchAtEpoch(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present(OPAQUE_PATCH_KEY, payload)), epochOut);
+            hasEpoch = true;
         }
-        if (metaId != ComponentInternBridge.META_ID_EMPTY
-            && metaId != ComponentInternBridge.META_ID_INVALID) {
-            hostPatchByMetaId.put(Integer.valueOf(metaId), patch);
-            HostWorldActions.ReflectiveItemStackResolver waResolver = this.worldActionsResolver;
-            if (waResolver != null) {
-                waResolver.registerHostPatch(metaId, patch);
-            }
-            metaIdByHostPatch.put(patch, Integer.valueOf(metaId));
+        if (hasEpoch) {
+            cacheHostPatch(metaId, patch, epochOut[0]);
         }
         return metaId;
     }
@@ -8630,7 +8676,7 @@ public final class MinecraftAdapter21
         };
 
     private final ComponentInternBridge.StackSerializer<Object> portBusStackSerializer =
-        new ComponentInternBridge.StackSerializer<Object>() {
+        new ComponentInternBridge.EpochStackSerializer<Object>() {
             @Override
             public byte[] encodeComponents(Object stack) {
                 if (stack == null) {
@@ -8673,6 +8719,36 @@ public final class MinecraftAdapter21
                 } catch (Throwable t) {
                     handleInvokeError("portBus.decodeStack", t);
                     return null;
+                }
+            }
+
+            @Override
+            public void onInterned(ComponentInternBridge bridge, Object stack, int metaId, long clearEpoch) {
+                if (bridge != runtime.componentBridge() || stack == null) {
+                    return;
+                }
+                Handles hnd = ensureHandles(stack);
+                if (hnd == null || hnd.mStackPatch == null) {
+                    return;
+                }
+                try {
+                    Object patch = hnd.mStackPatch.invoke(stack);
+                    if (patch == null) {
+                        return;
+                    }
+                    if (hnd.mPatchEmpty != null) {
+                        if ((boolean) hnd.mPatchEmpty.invoke(patch)) {
+                            return;
+                        }
+                    } else if (hnd.gPatchEmpty != null && patch == hnd.gPatchEmpty.invoke()) {
+                        return;
+                    }
+                    cacheHostPatch(metaId, patch, clearEpoch);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    handleInvokeError("portBus.onInterned", t);
                 }
             }
         };

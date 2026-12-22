@@ -109,6 +109,7 @@ public final class MinecraftAdapter21Test {
         testVesselWireupHeldMetaAndCommittedBreak21();
         testShadowMatrixGuardEntityChunkKeybindAndNetBridge21();
         testPortBusSerializerContractAndBroadcastDedup21();
+        testOpaquePortBusRebuildAndResolverEpoch21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -6312,6 +6313,193 @@ public final class MinecraftAdapter21Test {
             } finally {
                 adLan.uninstall();
                 rtLan.shutdown();
+            }
+        } finally {
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class OpaqueItem21 {}
+
+    public static final class OpaquePatch21 {
+        public final String tag;
+        public final boolean empty;
+        public OpaquePatch21(String tag, boolean empty) { this.tag = tag; this.empty = empty; }
+        public boolean isEmpty() { return empty; }
+        @Override public String toString() { return tag; }
+    }
+
+    public static final class OpaqueStack21 {
+        public final OpaqueItem21 item;
+        public int count;
+        public OpaquePatch21 patch;
+        public OpaqueStack21(OpaqueItem21 item, int count) {
+            this.item = item;
+            this.count = count;
+        }
+        public OpaqueStack21(OpaqueItem21 item, int count, OpaquePatch21 patch) {
+            this.item = item;
+            this.count = count;
+            this.patch = patch;
+        }
+        public OpaquePatch21 getComponentsPatch() { return patch; }
+        public void applyComponentsAndValidate(OpaquePatch21 p) { this.patch = p; }
+    }
+
+    private static void testOpaquePortBusRebuildAndResolverEpoch21() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-ad21-opaque-");
+        try {
+            List<RawEntry> entries = Arrays.asList(
+                rawClass("net/minecraft/world/level/ItemLike", iname(OpaqueItem21.class)),
+                rawClass("net/minecraft/world/item/Item", iname(OpaqueItem21.class)),
+                rawClass(Mc21PatchPlan.MOJANG_ITEM_STACK, iname(OpaqueStack21.class)),
+                rawClass("net/minecraft/core/component/DataComponentPatch", iname(OpaquePatch21.class)),
+                rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "<init>",
+                    "(Lnet/minecraft/world/level/ItemLike;I)V",
+                    "<init>", "(" + ldesc(OpaqueItem21.class) + "I)V"),
+                rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getComponentsPatch",
+                    "()Lnet/minecraft/core/component/DataComponentPatch;",
+                    "getComponentsPatch", "()" + ldesc(OpaquePatch21.class)),
+                rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "applyComponentsAndValidate",
+                    "(Lnet/minecraft/core/component/DataComponentPatch;)V",
+                    "applyComponentsAndValidate", "(" + ldesc(OpaquePatch21.class) + ")V"),
+                rawMethod("net/minecraft/core/component/DataComponentPatch", "isEmpty", "()Z", "isEmpty", "()Z")
+            );
+            HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("rt"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, entries));
+                rt.init(0L);
+                check(!rt.hasModernComponentPatchBridge(), "21 test runs without modern HostPatchBridge");
+                MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+
+                final String itemId = "minecraft:diamond_sword";
+                final long itemHash = Xxh64.hash(itemId);
+                final OpaqueItem21 swordItem = new OpaqueItem21();
+                Method mEnsure = MinecraftAdapter21.class.getDeclaredMethod("ensureHandlesForLoader", ClassLoader.class);
+                mEnsure.setAccessible(true);
+                mEnsure.invoke(ad, OpaqueStack21.class.getClassLoader());
+                Field fItems = MinecraftAdapter21.class.getDeclaredField("itemsByHash");
+                fItems.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                Map<Long, Object> itemsByHash = (Map<Long, Object>) fItems.get(ad);
+                itemsByHash.put(Long.valueOf(itemHash), swordItem);
+
+                Field fHostMap = MinecraftAdapter21.class.getDeclaredField("hostPatchByMetaId");
+                fHostMap.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                Map<Integer, Object> hostPatchMap = (Map<Integer, Object>) fHostMap.get(ad);
+
+                Field fMetaMap = MinecraftAdapter21.class.getDeclaredField("metaIdByHostPatch");
+                fMetaMap.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                Map<Object, Integer> metaIdMap = (Map<Object, Integer>) fMetaMap.get(ad);
+
+                Field fSer = MinecraftAdapter21.class.getDeclaredField("portBusStackSerializer");
+                fSer.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                ComponentInternBridge.StackSerializer<Object> ser =
+                    (ComponentInternBridge.StackSerializer<Object>) fSer.get(ad);
+
+                final OpaqueStack21[] slots = new OpaqueStack21[2];
+                final OpaquePatch21 patchA = new OpaquePatch21("opaque_sword=sharp5", false);
+                slots[0] = new OpaqueStack21(swordItem, 1, patchA);
+                VanillaPortBusBridge.ContainerOps ops = new VanillaPortBusBridge.ContainerOps() {
+                    @Override public boolean isProxy(Object obj) { return false; }
+                    @Override public Object resolveContainer(Object level, int x, int y, int z) { return slots; }
+                    @Override public boolean isSided(Object container) { return false; }
+                    @Override public int getContainerSize(Object container) { return slots.length; }
+                    @Override public int[] getSlotsForFace(Object container, int face) { return null; }
+                    @Override public Object getItem(Object container, int slot) { return slots[slot]; }
+                    @Override public void setItem(Object container, int slot, Object stack) { slots[slot] = (OpaqueStack21) stack; }
+                    @Override public int getMaxStackSize(Object container) { return 64; }
+                    @Override public boolean canPlaceItem(Object container, int slot, Object stack) { return true; }
+                    @Override public boolean canPlaceItemThroughFace(Object container, int slot, Object stack, int face) { return true; }
+                    @Override public boolean canTakeItemThroughFace(Object container, int slot, Object stack, int face) { return true; }
+                    @Override public void setChanged(Object container) {}
+                    @Override public boolean isStackEmpty(Object stack) { return stack == null || ((OpaqueStack21) stack).count <= 0; }
+                    @Override public int getStackCount(Object stack) { return stack == null ? 0 : ((OpaqueStack21) stack).count; }
+                    @Override public int getStackMaxSize(Object stack) { return 1; }
+                    @Override public Object copyStackWithCount(Object stack, int newCount) {
+                        OpaqueStack21 s = (OpaqueStack21) stack;
+                        return new OpaqueStack21(s.item, newCount, s.patch);
+                    }
+                    @Override public String getStackItemId(Object stack) { return stack == null ? null : itemId; }
+                    @Override public Object emptyStack() { return null; }
+                    @Override public Object createStack(String id, int count, int metaId, byte[] canonicalMcp1) { return null; }
+                };
+
+                ComponentInternBridge cb = rt.componentBridge();
+                VanillaPortBusBridge pb = new VanillaPortBusBridge(ops, cb, ser, null);
+                HostWorldActions.ReflectiveItemStackResolver waRes =
+                    (HostWorldActions.ReflectiveItemStackResolver) ad.worldActions().itemResolver();
+                int id28 = HostWorldActions.foldId28(itemHash);
+
+                // Read-only scan and simulated extract must not populate adapter or resolver patch caches.
+                pb.querySummary(slots, VanillaPortBusBridge.FACE_NONE, true);
+                checkEq(0, cb.size(), "21 read-only port-bus scan leaves bridge empty");
+                checkEq(0, hostPatchMap.size(), "21 read-only port-bus scan leaves hostPatchByMetaId empty");
+                checkEq(0, metaIdMap.size(), "21 read-only port-bus scan leaves metaIdByHostPatch empty");
+                VanillaPortBusBridge.TransferResult simExt =
+                    pb.extractItem(slots, VanillaPortBusBridge.FACE_NONE, itemId, 0, 1L, true, false);
+                checkEq(1, simExt.moved, "21 simulated extract sees opaque sword");
+                checkEq(0, cb.size(), "21 simulated extract leaves bridge empty");
+                checkEq(0, hostPatchMap.size(), "21 simulated extract leaves hostPatchByMetaId empty");
+
+                // Owning intern via another bridge must not pollute this adapter's cache.
+                ComponentInternBridge foreign = new ComponentInternBridge();
+                int foreignId = foreign.internStack(slots[0], ser);
+                check(foreignId != ComponentInternBridge.META_ID_EMPTY && foreignId != ComponentInternBridge.META_ID_INVALID,
+                    "21 foreign bridge intern succeeds");
+                checkEq(0, hostPatchMap.size(), "21 foreign bridge intern does not pollute adapter cache");
+
+                // Owning extract interns and caches patchA without an extra retain; reinsert rebuilds patchA.
+                VanillaPortBusBridge.TransferResult ext =
+                    pb.extractItem(slots, VanillaPortBusBridge.FACE_NONE, itemId, 0, 1L, false, false);
+                checkEq(1, ext.moved, "21 owning extract removes 1 opaque sword");
+                int metaId = ext.metaId;
+                check(metaId != ComponentInternBridge.META_ID_EMPTY && metaId != ComponentInternBridge.META_ID_INVALID,
+                    "21 owning extract assigns valid metaId");
+                checkEq(0, cb.refCount(metaId), "21 owning extract releases temporary ref with no extra retain");
+                check(hostPatchMap.get(Integer.valueOf(metaId)) == patchA,
+                    "21 owning extract caches original opaque patch under returned metaId");
+
+                VanillaPortBusBridge.TransferResult ins =
+                    pb.insertItem(slots, VanillaPortBusBridge.FACE_NONE, itemId, metaId, 1L, false, true);
+                checkEq(VanillaPortBusBridge.RejectReason.NONE, ins.rejectReason,
+                    "21 reinsert of newly interned opaque sword succeeds");
+                checkEq(1, ins.moved, "21 reinsert moved 1 opaque sword");
+                check(slots[0] != null && slots[0].patch == patchA,
+                    "21 reinserted sword preserves original opaque patch");
+                checkEq(metaId, cb.internStack(slots[0], ser), "21 direct internStack matches metaId");
+                checkEq(1, cb.refCount(metaId), "21 direct internStack holds refCount 1 (no extra retain)");
+                check(cb.release(metaId), "21 release metaId succeeds");
+                checkEq(0, cb.refCount(metaId), "21 refCount drops to 0 after release");
+
+                // Persistent worldActionsResolver resolves patchA before world reset.
+                OpaqueStack21 dropBefore = (OpaqueStack21) waRes.resolveItemStack(0L, id28, 1, metaId);
+                check(dropBefore != null && dropBefore.patch == patchA,
+                    "21 worldActionsResolver resolves patchA before onServerStop");
+
+                // Per-dimension unload preserves cached patch.
+                ad.onWorldUnload();
+                OpaqueStack21 dropAfterDimUnload = (OpaqueStack21) waRes.resolveItemStack(0L, id28, 1, metaId);
+                check(dropAfterDimUnload != null && dropAfterDimUnload.patch == patchA,
+                    "21 per-dimension onWorldUnload preserves worldActionsResolver patch");
+
+                // Full reset via runtime.onServerStop + direct internModernStack recycling metaId 1 (no adapter call).
+                rt.onServerStop();
+                McComponentSerializers.ModernStack otherModern =
+                    new McComponentSerializers.ModernStack(itemHash, 1,
+                        Collections.singletonMap(ComponentInternBridge.KEY_DAMAGE,
+                            java.util.Optional.<Object>of(Integer.valueOf(42))));
+                int recycledId = rt.internModernStack(otherModern);
+                checkEq(metaId, recycledId, "21 internModernStack recycles metaId 1 after onServerStop");
+                check(waRes.resolveItemStack(0L, id28, 1, recycledId) == null,
+                    "21 drop rejects recycled metaId instead of inheriting previous world's patch");
+                check(ser.decodeStack(itemHash, 1, recycledId, cb.lookupBytes(recycledId)) == null,
+                    "21 adapter decodeStack rejects recycled metaId after onServerStop");
+            } finally {
+                rt.shutdown();
             }
         } finally {
             deleteRecursive(tmp);

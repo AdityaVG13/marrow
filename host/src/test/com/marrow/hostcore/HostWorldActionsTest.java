@@ -1583,6 +1583,39 @@ public final class HostWorldActionsTest {
         check(!actMeta.handleDropItems(srv, pUnknown, 0, pUnknown.length), "unknown metaId rejected despite cached entry");
         checkEq(0, ow.spawned.size(), "unknown metaId spawned 0");
 
+        // Clearing the intern bridge resets IDs; recycled metaId must not inherit the old cached patch.
+        long oldEpoch = bridge.clearEpoch();
+        bridge.clear();
+        check(bridge.clearEpoch() > oldEpoch, "bridge.clear increments clearEpoch");
+        int recycledMetaId = bridge.internPatch(Arrays.asList(
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(99))));
+        checkEq(metaId, recycledMetaId, "bridge.clear recycles metaId 1 for new patch");
+        byte[] pRecycled = HostWorldActions.encodeDropItems(
+                0, 0, 1, 64, 1, HostWorldActions.packItemKey(cardHash, recycledMetaId), 1L);
+        check(!actMeta.handleDropItems(srv, pRecycled, 0, pRecycled.length),
+                "recycled metaId rejects instead of applying stale cached patch");
+        checkEq(0, ow.spawned.size(), "recycled metaId spawned 0");
+        check(fallbackRes.resolveItemStack(0L, HostWorldActions.foldId28(cardHash), 1, recycledMetaId) == null,
+                "resolver fails closed on recycled metaId across bridge clear");
+
+        // Stale-epoch registration is ignored, while current-epoch registration and explicit clearHostPatches work.
+        fallbackRes.registerHostPatch(recycledMetaId, cachedPatch, oldEpoch);
+        check(fallbackRes.resolveItemStack(0L, HostWorldActions.foldId28(cardHash), 1, recycledMetaId) == null,
+                "stale-epoch registerHostPatch is ignored");
+        Map<String, Optional<Object>> nextEntries = new HashMap<String, Optional<Object>>();
+        nextEntries.put(ComponentInternBridge.KEY_DAMAGE, Optional.<Object>of(Integer.valueOf(99)));
+        StubModPatch nextPatch = new StubModPatch(nextEntries);
+        fallbackRes.registerHostPatch(recycledMetaId, nextPatch);
+        check(actMeta.handleDropItems(srv, pRecycled, 0, pRecycled.length), "new cached patch spawns after clear");
+        checkEq(1, ow.spawned.size(), "new cached patch spawned 1 entity");
+        check(((StubModItemEntity) ow.spawned.get(0)).stack.appliedPatch == nextPatch,
+                "new cached patch applied instead of stale patch");
+        ow.spawned.clear();
+        fallbackRes.clearHostPatches();
+        check(!actMeta.handleDropItems(srv, pRecycled, 0, pRecycled.length),
+                "clearHostPatches drops cached patch immediately");
+        checkEq(0, ow.spawned.size(), "clearHostPatches spawned 0");
+
         // 1b. Atomic split-drop tracking: 65 (64 + 1) failing on 2nd entity requeues only 1.
         ReflectiveItemStackResolver res = new ReflectiveItemStackResolver(
                 HostAbi.MC_1_21_1, sym21, loader(), null, null, null, null);

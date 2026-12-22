@@ -71,6 +71,7 @@ public final class VanillaPortBusBridgeTest {
         testTrackedAndTemporaryMetaRefsBalanced();
         testKeyedTransferFlushesExternalEditsBeforeRefresh();
         testKeyedTransferRejectsOnPreTransferPollReadFailure();
+        testEpochStackSerializerOwningVsReadOnly();
 
         System.out.println("[VanillaPortBusBridgeTest] passed=" + passed + " failed=" + failed);
         if (failed > 0) {
@@ -3182,5 +3183,87 @@ public final class VanillaPortBusBridgeTest {
         eq(4, extEvt.slotDeltas().get(0).oldCount, "extract deferred edit old count is 4");
         eq(9, extEvt.slotDeltas().get(0).newCount, "extract deferred edit new count is 9");
         check(bridge.pollEndpoint(key, chest) == null, "poll after retry extract sees refreshed baseline");
+    }
+
+    private static void testEpochStackSerializerOwningVsReadOnly() {
+        MockOps ops = new MockOps();
+        ComponentInternBridge intern = new ComponentInternBridge();
+        final ComponentInternBridge.StackSerializer<Object> base = ops.serializer();
+        final int[] onInternedCalls = new int[] { 0 };
+        final int[] lastMetaId = new int[] { ComponentInternBridge.META_ID_EMPTY };
+        final long[] lastEpoch = new long[] { -1L };
+        final ComponentInternBridge[] lastBridge = new ComponentInternBridge[] { null };
+        final Map<Integer, Object> cachedByMeta = new HashMap<Integer, Object>();
+        ComponentInternBridge.EpochStackSerializer<Object> ser =
+            new ComponentInternBridge.EpochStackSerializer<Object>() {
+                @Override
+                public byte[] encodeComponents(Object stack) {
+                    return base.encodeComponents(stack);
+                }
+
+                @Override
+                public Object decodeStack(long itemHash, int count, int metaId, byte[] canonicalMcp1) {
+                    if (metaId != ComponentInternBridge.META_ID_EMPTY && !cachedByMeta.containsKey(Integer.valueOf(metaId))) {
+                        return null;
+                    }
+                    return base.decodeStack(itemHash, count, metaId, canonicalMcp1);
+                }
+
+                @Override
+                public void onInterned(ComponentInternBridge b, Object stack, int metaId, long clearEpoch) {
+                    onInternedCalls[0]++;
+                    lastBridge[0] = b;
+                    lastMetaId[0] = metaId;
+                    lastEpoch[0] = clearEpoch;
+                    cachedByMeta.put(Integer.valueOf(metaId), stack);
+                }
+            };
+        VanillaPortBusBridge bridge = new VanillaPortBusBridge(ops, intern, ser, null);
+        byte[] opaque = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+            ComponentInternBridge.ComponentEntry.present("marrow:opaque_patch", "tag=1".getBytes(StandardCharsets.UTF_8))));
+        SimpleMockContainer chest = new SimpleMockContainer(2, 64);
+        MockStack sword = new MockStack("minecraft:diamond_sword", 1, 1, opaque);
+        chest.putRaw(0, sword);
+
+        // Read-only scan and simulated extract must not invoke onInterned or write to the cache.
+        bridge.querySummary(chest, VanillaPortBusBridge.FACE_NONE, true);
+        eq(0, onInternedCalls[0], "read-only querySummary skips onInterned");
+        eq(0, intern.size(), "read-only querySummary does not insert into intern bridge");
+        check(cachedByMeta.isEmpty(), "read-only querySummary writes no host patch cache");
+
+        TransferResult simExt = bridge.extractItem(chest, VanillaPortBusBridge.FACE_NONE, "minecraft:diamond_sword", 0, 1L, true, false);
+        eq(1L, simExt.moved, "simulated extract sees sword");
+        eq(0, onInternedCalls[0], "simulated extract skips onInterned");
+        eq(0, intern.size(), "simulated extract does not insert into intern bridge");
+
+        // Owning querySummary invokes onInterned once without adding an extra retain.
+        ContainerSummary sum = bridge.querySummary(chest, VanillaPortBusBridge.FACE_NONE, false);
+        eq(1, onInternedCalls[0], "owning querySummary invokes onInterned once");
+        check(lastBridge[0] == intern, "onInterned receives owning bridge");
+        eq(intern.clearEpoch(), lastEpoch[0], "onInterned receives active clearEpoch");
+        int metaId = sum.slots().get(0).metaId;
+        eq(metaId, lastMetaId[0], "onInterned receives returned metaId");
+        check(metaId != ComponentInternBridge.META_ID_EMPTY && metaId != ComponentInternBridge.META_ID_INVALID,
+            "owning querySummary assigns valid metaId");
+        eq(0, intern.refCount(metaId), "querySummary releases its ref with no extra retain from onInterned");
+
+        // Real extract + reinsert uses the cached entry instead of STACK_CREATE_FAILED.
+        TransferResult ext = bridge.extractItem(chest, VanillaPortBusBridge.FACE_NONE, "minecraft:diamond_sword", 0, 1L, false, false);
+        eq(1L, ext.moved, "owning extract takes 1 sword");
+        eq(metaId, ext.metaId, "owning extract preserves metaId");
+        eq(0, intern.refCount(metaId), "owning extract releases its temporary ref with no extra retain");
+
+        int callsBeforeInsert = onInternedCalls[0];
+        TransferResult ins = bridge.insertItem(chest, VanillaPortBusBridge.FACE_NONE, "minecraft:diamond_sword", metaId, 1L, false, true);
+        eq(RejectReason.NONE, ins.rejectReason, "reinsert of newly interned opaque item succeeds");
+        eq(1L, ins.moved, "reinsert moved 1 sword");
+        eq(callsBeforeInsert, onInternedCalls[0], "insertItem read-only slot probe skips onInterned");
+
+        // Direct owning internStack acquires refCount 1 (no extra retain) and release drops back to 0.
+        int directId = intern.internStack(sword, ser);
+        eq(metaId, directId, "direct internStack returns same metaId");
+        eq(1, intern.refCount(metaId), "direct internStack holds exactly 1 ref");
+        check(intern.release(metaId), "caller releases direct metaId");
+        eq(0, intern.refCount(metaId), "refCount drops to 0 after caller release");
     }
 }

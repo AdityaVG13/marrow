@@ -1258,10 +1258,7 @@ public final class MinecraftAdapter17 implements
             }
         }
         shaderEnvSyncedThisFrame = false;
-        VanillaPortBusBridge pb = this.portBusBridge;
-        if (pb != null) {
-            pb.clearTracked();
-        }
+        clearPortBusTracked();
         requestDestroyShadowResources(true);
         clearPendingDrops();
         this.lastHideGui = -1;
@@ -3816,11 +3813,26 @@ public final class MinecraftAdapter17 implements
         }
     }
 
+    private void clearPortBusTracked() {
+        VanillaPortBusBridge pb = this.portBusBridge;
+        if (pb != null) {
+            pb.clearTracked();
+        }
+    }
+
+    private void resetForReplacedServer() {
+        clearPendingDrops();
+        clearPortBusTracked();
+        this.appliedPortGenerations.clear();
+        this.lastPreLoadedWorldDir = null;
+        rt.onServerStop();
+    }
+
     private void ensureDedicatedServerInitialized(Object server) {
         if (server != null) {
             Object prev = this.serverRef;
             if (prev != null && prev != server) {
-                clearPendingDrops();
+                resetForReplacedServer();
             }
             this.serverRef = server;
             ClassLoader scl = server.getClass().getClassLoader();
@@ -5247,14 +5259,14 @@ public final class MinecraftAdapter17 implements
         Path prevDir = this.lastLoadedWorldDir;
         if (server != null) {
             if (prevServer != null && prevServer != server) {
-                clearPendingDrops();
-                rt.onServerStop();
+                resetForReplacedServer();
             }
             this.serverRef = server;
         }
         Path dir = explicitWorldDir != null ? explicitWorldDir.toAbsolutePath() : rt.worldDir();
         if (dir != null && prevDir != null && !dir.equals(prevDir)) {
             clearPendingDrops();
+            clearPortBusTracked();
         }
         int out = rt.onWorldLoad(dir);
         if (rt.isWorldIdMapLoadFailed()) {

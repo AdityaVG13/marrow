@@ -1777,6 +1777,24 @@ priv fn patch_add_entry_len(total: u64, key_len: u64, payload_len: u64) -> Optio
     .Some(total + need)
 }
 
+priv fn patch_base_encoded_len(patch: ComponentPatch, extra_entries: u64) -> Option<u64> {
+    let base_count: u64 = patch.entries.len()
+    if base_count > MAX_PATCH_ENTRIES.to_u64() || MAX_PATCH_ENTRIES.to_u64() - base_count < extra_entries {
+        return .None
+    }
+    let total: u64 = PATCH_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < base_count {
+        let plen: u64 = if patch.entries[i].removed { 0u64 } else { patch.entries[i].payload.len() }
+        let .Some(next) = patch_add_entry_len(total, patch.entries[i].key_id.len(), plen) else {
+            return .None
+        }
+        total = next
+        i += 1u64
+    }
+    .Some(total)
+}
+
 priv fn promoted_lore_fits_patch(
     patch: ComponentPatch,
     lore_payload_len: u64,
@@ -1784,19 +1802,8 @@ priv fn promoted_lore_fits_patch(
     custom_payload_len: u64,
 ) -> bool {
     let extra_entries: u64 = if has_custom { 2u64 } else { 1u64 }
-    let base_count: u64 = patch.entries.len()
-    if base_count > MAX_PATCH_ENTRIES.to_u64() || MAX_PATCH_ENTRIES.to_u64() - base_count < extra_entries {
+    let .Some(total) = patch_base_encoded_len(patch, extra_entries) else {
         return false
-    }
-    let total: u64 = PATCH_HEADER_BYTES
-    let i: u64 = 0u64
-    while i < base_count {
-        let plen: u64 = if patch.entries[i].removed { 0u64 } else { patch.entries[i].payload.len() }
-        let .Some(next) = patch_add_entry_len(total, patch.entries[i].key_id.len(), plen) else {
-            return false
-        }
-        total = next
-        i += 1u64
     }
     let .Some(with_lore) = patch_add_entry_len(total, KEY_LORE.len(), lore_payload_len) else {
         return false
@@ -1806,6 +1813,13 @@ priv fn promoted_lore_fits_patch(
     } else {
         true
     }
+}
+
+priv fn custom_data_fits_patch(patch: ComponentPatch, custom_payload_len: u64) -> bool {
+    let .Some(total) = patch_base_encoded_len(patch, 1u64) else {
+        return false
+    }
+    patch_add_entry_len(total, KEY_CUSTOM_DATA.len(), custom_payload_len).is_some()
 }
 
 priv fn is_numeric_nbt_tag(tag: u8) -> bool {
@@ -1829,7 +1843,8 @@ priv fn is_numeric_nbt_tag(tag: u8) -> bool {
 /// `BlockEntityTag`, preserving all remaining keys (including extra `display` sub-keys
 /// and `display.Lore` when promoting it alongside other entries would exceed
 /// `MAX_PATCH_BYTES`) inside canonically sorted `minecraft:custom_data`. Returns `.None`
-/// if `tag_nbt` is malformed, exceeds size/depth/node bounds, or contains trailing bytes.
+/// if `tag_nbt` is malformed, exceeds size/depth/node bounds, contains trailing bytes,
+/// or would encode past `MAX_PATCH_BYTES`.
 pub fn from_legacy_1710(damage: i32, tag_nbt: [u8]) -> Option<ComponentPatch> {
     let patch: ComponentPatch = ComponentPatch.new()
     if damage != 0i32 {
@@ -1995,12 +2010,18 @@ pub fn from_legacy_1710(damage: i32, tag_nbt: [u8]) -> Option<ComponentPatch> {
                 let .Some(cbytes) = encode_compound_canonical(custom_doc, custom_doc.root) else {
                     return .None
                 }
+                if !custom_data_fits_patch(patch, cbytes.len()) {
+                    return .None
+                }
                 ComponentPatch.set_key(mut patch, KEY_CUSTOM_DATA, cbytes.view_of())
             }
         },
         .None => {
             if has_custom {
                 let cbytes: Vec<u8> = nbt.encode_nbt(custom_doc)
+                if !custom_data_fits_patch(patch, cbytes.len()) {
+                    return .None
+                }
                 ComponentPatch.set_key(mut patch, KEY_CUSTOM_DATA, cbytes.view_of())
             }
         },

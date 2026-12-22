@@ -4833,6 +4833,8 @@ public final class HostWorldActions {
 
         private final Map<Long, Object> itemsByHash = new ConcurrentHashMap<Long, Object>();
         private final Map<Integer, ItemRecord> itemsById28 = new ConcurrentHashMap<Integer, ItemRecord>();
+        private final Object hostPatchEpochLock = new Object();
+        private volatile long lastComponentBridgeEpoch;
         private final Map<Integer, Object> hostPatchByMetaId = new ConcurrentHashMap<Integer, Object>();
         private final Set<String> loggedOnceKeys = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
@@ -4872,6 +4874,7 @@ public final class HostWorldActions {
             this.symbols = Objects.requireNonNull(symbols, "symbols");
             this.explicitLoader = classLoader;
             this.componentBridge = componentBridge;
+            this.lastComponentBridgeEpoch = componentBridge != null ? componentBridge.clearEpoch() : 0L;
             this.modernSerializer = modernSerializer;
             this.legacySerializer = legacySerializer != null
                     ? legacySerializer
@@ -4931,7 +4934,69 @@ public final class HostWorldActions {
                     || hostPatch == null) {
                 return;
             }
-            hostPatchByMetaId.put(Integer.valueOf(metaId), hostPatch);
+            synchronized (hostPatchEpochLock) {
+                syncHostPatchEpochLocked();
+                hostPatchByMetaId.put(Integer.valueOf(metaId), hostPatch);
+            }
+        }
+
+        void registerHostPatch(int metaId, Object hostPatch, long expectedEpoch) {
+            if (metaId == ComponentInternBridge.META_ID_EMPTY
+                    || metaId == ComponentInternBridge.META_ID_INVALID
+                    || hostPatch == null) {
+                return;
+            }
+            synchronized (hostPatchEpochLock) {
+                syncHostPatchEpochLocked();
+                if (componentBridge != null && this.lastComponentBridgeEpoch != expectedEpoch) {
+                    return;
+                }
+                hostPatchByMetaId.put(Integer.valueOf(metaId), hostPatch);
+            }
+        }
+
+        /** Clears all cached host {@code DataComponentPatch} entries. */
+        public void clearHostPatches() {
+            synchronized (hostPatchEpochLock) {
+                hostPatchByMetaId.clear();
+                if (componentBridge != null) {
+                    this.lastComponentBridgeEpoch = componentBridge.clearEpoch();
+                }
+            }
+        }
+
+        private void syncHostPatchEpochLocked() {
+            if (componentBridge == null) {
+                return;
+            }
+            long epoch = componentBridge.clearEpoch();
+            if (this.lastComponentBridgeEpoch != epoch) {
+                hostPatchByMetaId.clear();
+                this.lastComponentBridgeEpoch = epoch;
+            }
+        }
+
+        private void syncHostPatchEpoch() {
+            if (componentBridge == null) {
+                return;
+            }
+            long epoch = componentBridge.clearEpoch();
+            if (this.lastComponentBridgeEpoch == epoch) {
+                return;
+            }
+            synchronized (hostPatchEpochLock) {
+                syncHostPatchEpochLocked();
+            }
+        }
+
+        private Object lookupCachedHostPatch(int metaId, long expectedEpoch) {
+            synchronized (hostPatchEpochLock) {
+                syncHostPatchEpochLocked();
+                if (componentBridge != null && this.lastComponentBridgeEpoch != expectedEpoch) {
+                    return null;
+                }
+                return hostPatchByMetaId.get(Integer.valueOf(metaId));
+            }
         }
 
         /** Clears the lazy registry-indexed flag so the next miss rescans the host item registry. */
@@ -4962,6 +5027,8 @@ public final class HostWorldActions {
                                 + ": ComponentInternBridge unavailable");
                 return null;
             }
+            syncHostPatchEpoch();
+            long bridgeEpoch = componentBridge.clearEpoch();
             byte[] canonical = componentBridge.lookupBytes(metaId);
             if (canonical == null) {
                 diag.error("HWA_META_UNKNOWN",
@@ -4971,7 +5038,7 @@ public final class HostWorldActions {
             if (mcVersion == HostAbi.MC_1_7_10) {
                 return buildLegacyStackWithMeta(rh, rec.item, rec.itemHash, count, metaId, canonical);
             }
-            return buildModernStackWithMeta(rh, rec.item, rec.itemHash, count, metaId);
+            return buildModernStackWithMeta(rh, rec.item, rec.itemHash, count, metaId, bridgeEpoch);
         }
 
         private ItemRecord findItemRecord(int id28) {
@@ -5090,7 +5157,7 @@ public final class HostWorldActions {
         }
 
         private Object buildModernStackWithMeta(
-                ResolverHandles rh, Object item, long itemHash, int count, int metaId) {
+                ResolverHandles rh, Object item, long itemHash, int count, int metaId, long bridgeEpoch) {
             if (modernSerializer != null) {
                 McComponentSerializers.ModernStack decoded;
                 try {
@@ -5126,7 +5193,7 @@ public final class HostWorldActions {
                 // When the serializer has no bound HostPatchBridge, decodeStack succeeds with
                 // null hostStack and hostPatch; fall back to the exact cached host patch for this
                 // already-validated metaId before failing closed.
-                Object cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
+                Object cachedPatch = lookupCachedHostPatch(metaId, bridgeEpoch);
                 if (cachedPatch != null) {
                     return applyCachedModernPatch(rh, item, count, metaId, cachedPatch);
                 }
@@ -5136,7 +5203,7 @@ public final class HostWorldActions {
                 return null;
             }
 
-            Object cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
+            Object cachedPatch = lookupCachedHostPatch(metaId, bridgeEpoch);
             if (cachedPatch != null) {
                 return applyCachedModernPatch(rh, item, count, metaId, cachedPatch);
             }

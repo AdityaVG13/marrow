@@ -102,6 +102,7 @@ public final class MinecraftAdapter26Test {
             testVesselWireupHeldMetaAndCommittedBreak26(tmp);
             testShadowGuardEntityChunkKeybindAndNetBridge26(tmp);
             testPortBusSerializerStopClearAndBroadcastDedup26(tmp);
+            testOpaquePortBusRebuildAndResolverEpoch26(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -6011,6 +6012,181 @@ public final class MinecraftAdapter26Test {
         } finally {
             adLan.uninstall();
             rtLan.shutdown();
+        }
+    }
+
+    public static final class OpaqueItem26 {}
+
+    public static final class OpaquePatch26 {
+        public static final OpaquePatch26 EMPTY = new OpaquePatch26("", true);
+        public final String tag;
+        public final boolean empty;
+        public OpaquePatch26(String tag, boolean empty) { this.tag = tag; this.empty = empty; }
+        public boolean isEmpty() { return empty; }
+        @Override public String toString() { return tag; }
+    }
+
+    public static final class OpaqueStack26 {
+        public final OpaqueItem26 item;
+        public int count;
+        public OpaquePatch26 patch;
+        public OpaqueStack26(OpaqueItem26 item, int count) {
+            this.item = item;
+            this.count = count;
+        }
+        public OpaqueStack26(OpaqueItem26 item, int count, OpaquePatch26 patch) {
+            this.item = item;
+            this.count = count;
+            this.patch = patch;
+        }
+        public OpaquePatch26 getComponentsPatch() { return patch; }
+        public void applyComponentsAndValidate(OpaquePatch26 p) { this.patch = p; }
+    }
+
+    private static void testOpaquePortBusRebuildAndResolverEpoch26(Path tmp) throws Exception {
+        String cItm = OpaqueItem26.class.getName().replace('.', '/');
+        String cStk = OpaqueStack26.class.getName().replace('.', '/');
+        String cPat = OpaquePatch26.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap26(
+            new String[][] {
+                { "net/minecraft/world/level/ItemLike", cItm },
+                { "net/minecraft/world/item/Item", cItm },
+                { "net/minecraft/world/item/ItemStack", cStk },
+                { "net/minecraft/core/component/DataComponentPatch", cPat },
+            },
+            new String[][] {
+                { "net/minecraft/core/component/DataComponentPatch", "EMPTY", "EMPTY", "L" + cPat + ";" },
+            },
+            new String[][] {
+                { "net/minecraft/world/item/ItemStack", "<init>",
+                    "(Lnet/minecraft/world/level/ItemLike;I)V",
+                    "<init>", "(L" + cItm + ";I)V" },
+                { "net/minecraft/world/item/ItemStack", "getComponentsPatch",
+                    "()Lnet/minecraft/core/component/DataComponentPatch;",
+                    "getComponentsPatch", "()L" + cPat + ";" },
+                { "net/minecraft/world/item/ItemStack", "applyComponentsAndValidate",
+                    "(Lnet/minecraft/core/component/DataComponentPatch;)V",
+                    "applyComponentsAndValidate", "(L" + cPat + ";)V" },
+                { "net/minecraft/core/component/DataComponentPatch", "isEmpty", "()Z", "isEmpty", "()Z" },
+            }
+        );
+        HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("opaque26"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            rt.loadMappings(mv);
+            rt.init(0L);
+            check(!rt.hasModernComponentPatchBridge(), "26 test runs without modern HostPatchBridge");
+            MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+            final String itemId = "minecraft:diamond_sword";
+            final OpaqueItem26 swordItem = new OpaqueItem26();
+            final long itemHash = ad.registerItem(itemId, swordItem);
+
+            Field fHostMap = MinecraftAdapter26.class.getDeclaredField("hostPatchByMetaId");
+            fHostMap.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<Integer, Object> hostPatchMap = (Map<Integer, Object>) fHostMap.get(ad);
+
+            Field fMetaMap = MinecraftAdapter26.class.getDeclaredField("metaIdByHostPatch");
+            fMetaMap.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<Object, Integer> metaIdMap = (Map<Object, Integer>) fMetaMap.get(ad);
+
+            Field fSer = MinecraftAdapter26.class.getDeclaredField("portBusStackSerializer");
+            fSer.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            ComponentInternBridge.StackSerializer<Object> ser =
+                (ComponentInternBridge.StackSerializer<Object>) fSer.get(ad);
+
+            final OpaqueStack26[] slots = new OpaqueStack26[2];
+            final OpaquePatch26 patchA = new OpaquePatch26("opaque_26=prot4", false);
+            slots[0] = new OpaqueStack26(swordItem, 1, patchA);
+            VanillaPortBusBridge.ContainerOps ops = new VanillaPortBusBridge.ContainerOps() {
+                @Override public boolean isProxy(Object obj) { return false; }
+                @Override public Object resolveContainer(Object level, int x, int y, int z) { return slots; }
+                @Override public boolean isSided(Object container) { return false; }
+                @Override public int getContainerSize(Object container) { return slots.length; }
+                @Override public int[] getSlotsForFace(Object container, int face) { return null; }
+                @Override public Object getItem(Object container, int slot) { return slots[slot]; }
+                @Override public void setItem(Object container, int slot, Object stack) { slots[slot] = (OpaqueStack26) stack; }
+                @Override public int getMaxStackSize(Object container) { return 64; }
+                @Override public boolean canPlaceItem(Object container, int slot, Object stack) { return true; }
+                @Override public boolean canPlaceItemThroughFace(Object container, int slot, Object stack, int face) { return true; }
+                @Override public boolean canTakeItemThroughFace(Object container, int slot, Object stack, int face) { return true; }
+                @Override public void setChanged(Object container) {}
+                @Override public boolean isStackEmpty(Object stack) { return stack == null || ((OpaqueStack26) stack).count <= 0; }
+                @Override public int getStackCount(Object stack) { return stack == null ? 0 : ((OpaqueStack26) stack).count; }
+                @Override public int getStackMaxSize(Object stack) { return 1; }
+                @Override public Object copyStackWithCount(Object stack, int newCount) {
+                    OpaqueStack26 s = (OpaqueStack26) stack;
+                    return new OpaqueStack26(s.item, newCount, s.patch);
+                }
+                @Override public String getStackItemId(Object stack) { return stack == null ? null : itemId; }
+                @Override public Object emptyStack() { return null; }
+                @Override public Object createStack(String id, int count, int metaId, byte[] canonicalMcp1) { return null; }
+            };
+
+            ComponentInternBridge cb = rt.componentBridge();
+            VanillaPortBusBridge pb = new VanillaPortBusBridge(ops, cb, ser, null);
+            HostWorldActions.ReflectiveItemStackResolver waRes =
+                (HostWorldActions.ReflectiveItemStackResolver) ad.worldActions().itemResolver();
+            int id28 = HostWorldActions.foldId28(itemHash);
+
+            // Read-only scan and simulated extract must not populate adapter caches or bridge.
+            pb.querySummary(slots, VanillaPortBusBridge.FACE_NONE, true);
+            checkEq(0L, cb.size(), "26 read-only port-bus scan leaves bridge empty");
+            checkEq(0L, hostPatchMap.size(), "26 read-only port-bus scan leaves hostPatchByMetaId empty");
+            checkEq(0L, metaIdMap.size(), "26 read-only port-bus scan leaves metaIdByHostPatch empty");
+            VanillaPortBusBridge.TransferResult simExt =
+                pb.extractItem(slots, VanillaPortBusBridge.FACE_NONE, itemId, 0, 1L, true, false);
+            checkEq(1L, simExt.moved, "26 simulated extract sees opaque sword");
+            checkEq(0L, cb.size(), "26 simulated extract leaves bridge empty");
+            checkEq(0L, hostPatchMap.size(), "26 simulated extract leaves hostPatchByMetaId empty");
+
+            // Owning extract interns and caches patchA without an extra retain; reinsert rebuilds patchA.
+            VanillaPortBusBridge.TransferResult ext =
+                pb.extractItem(slots, VanillaPortBusBridge.FACE_NONE, itemId, 0, 1L, false, false);
+            checkEq(1L, ext.moved, "26 owning extract removes 1 opaque sword");
+            int metaId = ext.metaId;
+            check(metaId != ComponentInternBridge.META_ID_EMPTY && metaId != ComponentInternBridge.META_ID_INVALID,
+                "26 owning extract assigns valid metaId");
+            checkEq(0L, cb.refCount(metaId), "26 owning extract releases temporary ref with no extra retain");
+            check(hostPatchMap.get(Integer.valueOf(metaId)) == patchA,
+                "26 owning extract caches original opaque patch under returned metaId");
+
+            VanillaPortBusBridge.TransferResult ins =
+                pb.insertItem(slots, VanillaPortBusBridge.FACE_NONE, itemId, metaId, 1L, false, true);
+            check(ins.rejectReason == VanillaPortBusBridge.RejectReason.NONE,
+                "26 reinsert of newly interned opaque sword succeeds (actual=" + ins.rejectReason + ")");
+            checkEq(1L, ins.moved, "26 reinsert moved 1 opaque sword");
+            check(slots[0] != null && slots[0].patch == patchA,
+                "26 reinserted sword preserves original opaque patch");
+            checkEq(metaId, cb.internStack(slots[0], ser), "26 direct internStack matches metaId");
+            checkEq(1L, cb.refCount(metaId), "26 direct internStack holds refCount 1 (no extra retain)");
+            check(cb.release(metaId), "26 release metaId succeeds");
+            checkEq(0L, cb.refCount(metaId), "26 refCount drops to 0 after release");
+
+            // Persistent worldActionsResolver resolves patchA before reset and rejects recycled ID after reset.
+            OpaqueStack26 dropBefore = (OpaqueStack26) waRes.resolveItemStack(0L, id28, 1, metaId);
+            check(dropBefore != null && dropBefore.patch == patchA,
+                "26 worldActionsResolver resolves patchA before onServerStop");
+
+            ad.onWorldUnload();
+            OpaqueStack26 dropAfterDimUnload = (OpaqueStack26) waRes.resolveItemStack(0L, id28, 1, metaId);
+            check(dropAfterDimUnload != null && dropAfterDimUnload.patch == patchA,
+                "26 per-dimension onWorldUnload preserves worldActionsResolver patch");
+
+            rt.onServerStop();
+            McComponentSerializers.ModernStack otherModern =
+                new McComponentSerializers.ModernStack(itemHash, 1,
+                    Collections.singletonMap(ComponentInternBridge.KEY_DAMAGE,
+                        java.util.Optional.<Object>of(Integer.valueOf(42))));
+            int recycledId = rt.internModernStack(otherModern);
+            checkEq(metaId, recycledId, "26 internModernStack recycles metaId 1 after onServerStop");
+            check(waRes.resolveItemStack(0L, id28, 1, recycledId) == null,
+                "26 drop rejects recycled metaId instead of inheriting previous world's patch");
+            check(ser.decodeStack(itemHash, 1, recycledId, cb.lookupBytes(recycledId)) == null,
+                "26 adapter decodeStack rejects recycled metaId after onServerStop");
+        } finally {
+            rt.shutdown();
         }
     }
 

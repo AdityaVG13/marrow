@@ -1662,3 +1662,65 @@ test "component_legacy_lore_accounts_for_other_entries_before_promoting" {
     let (_, fwd_back): (i32, Vec<u8>) = to_legacy_1710(fwd_patch)
     assert std.bytes.eq(fwd_back.view_of(), fwd_nbt.view_of())
 }
+
+priv fn ct_build_lore_nbt_64_with_byte_array(last_line_len: u64, extra_bytes: u64) -> Option<Vec<u8>> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let disp: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let lore_list: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
+    let i: u32 = 0u32
+    while i < 63u32 {
+        let .Some(s) = ct_make_ascii_str(16380u64) else { return .None }
+        let sn: u32 = nbt.NbtDoc.new_string(mut doc, s)
+        assert nbt.NbtDoc.list_push(mut doc, lore_list, sn)
+        i += 1u32
+    }
+    let .Some(last_line) = ct_make_ascii_str(last_line_len) else { return .None }
+    let last_node: u32 = nbt.NbtDoc.new_string(mut doc, last_line)
+    assert nbt.NbtDoc.list_push(mut doc, lore_list, last_node)
+    assert nbt.NbtDoc.put_child(mut doc, disp, "Lore", lore_list)
+    assert nbt.NbtDoc.put_child(mut doc, doc.root, "display", disp)
+    let pad: Vec<u8> = Vec.filled<u8>(extra_bytes, 0x42u8)
+    assert nbt.NbtDoc.put_byte_array(mut doc, doc.root, "x", pad.view_of()) != nbt.NO_NODE
+    .Some(nbt.encode_nbt(doc))
+}
+
+test "component_legacy_demoted_lore_and_custom_data_limit" {
+    // 63 lines of 16,380 B + 1 line of 16,334 B + 64-byte root TAG_Byte_Array "x" = 1,048,501 B NBT.
+    // With damage = 1 (36 B) and custom_data framing (49 B), demoted patch would be 1,048,586 B (> 1 MiB).
+    let .Some(over_64) = ct_build_lore_nbt_64_with_byte_array(16334u64, 64u64) else { assert false; return }
+    assert over_64.len() == 1_048_501u64
+    assert from_legacy_1710(1i32, over_64.view_of()) is .None
+
+    // Without damage, the same NBT fits when demoted to custom_data (1,048,550 B <= 1 MiB).
+    let .Some(ok_no_dmg) = from_legacy_1710(0i32, over_64.view_of()) else { assert false; return }
+    assert !ok_no_dmg.has_key(KEY_LORE) && ok_no_dmg.has_key(KEY_CUSTOM_DATA) && !ok_no_dmg.has_key(KEY_DAMAGE)
+    let .Some(mcp_no_dmg) = encode_patch_checked(ok_no_dmg) else { assert false; return }
+    assert mcp_no_dmg.len() == 1_048_550u64
+
+    // Exact demoted boundary with damage = 1: 54-byte extra array reaches MAX_PATCH_BYTES; 55 bytes fails.
+    let .Some(fit_54) = ct_build_lore_nbt_64_with_byte_array(16334u64, 54u64) else { assert false; return }
+    assert fit_54.len() == 1_048_491u64
+    let .Some(patch_54) = from_legacy_1710(1i32, fit_54.view_of()) else { assert false; return }
+    assert !patch_54.has_key(KEY_LORE) && patch_54.has_key(KEY_DAMAGE) && patch_54.has_key(KEY_CUSTOM_DATA)
+    let .Some(mcp_54) = encode_patch_checked(patch_54) else { assert false; return }
+    assert mcp_54.len() == MAX_PATCH_BYTES
+
+    let .Some(over_55) = ct_build_lore_nbt_64_with_byte_array(16334u64, 55u64) else { assert false; return }
+    assert over_55.len() == 1_048_492u64
+    assert from_legacy_1710(1i32, over_55.view_of()) is .None
+
+    // Non-lore custom_data also rejects when framing pushes the encoded patch past MAX_PATCH_BYTES.
+    let doc_fit: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_byte_array(mut doc_fit, doc_fit.root, "x", Vec.filled<u8>(1_048_515u64, 1u8).view_of()) != nbt.NO_NODE
+    let raw_fit: Vec<u8> = nbt.encode_nbt(doc_fit)
+    assert raw_fit.len() == 1_048_527u64
+    let .Some(plain_fit) = from_legacy_1710(0i32, raw_fit.view_of()) else { assert false; return }
+    let .Some(plain_mcp) = encode_patch_checked(plain_fit) else { assert false; return }
+    assert plain_mcp.len() == MAX_PATCH_BYTES
+
+    let doc_over: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_byte_array(mut doc_over, doc_over.root, "x", Vec.filled<u8>(1_048_516u64, 1u8).view_of()) != nbt.NO_NODE
+    let raw_over: Vec<u8> = nbt.encode_nbt(doc_over)
+    assert raw_over.len() == 1_048_528u64
+    assert from_legacy_1710(0i32, raw_over.view_of()) is .None
+}

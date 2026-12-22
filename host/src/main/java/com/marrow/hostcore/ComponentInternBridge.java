@@ -167,6 +167,16 @@ public final class ComponentInternBridge {
     }
 
     /**
+     * Package-private {@link StackSerializer} extension notified after an owning
+     * {@link #internStack} succeeds, with the bridge and {@link #clearEpoch()} active
+     * when {@code metaId} was resolved. Implementations must not call {@link #retain(int)}
+     * or re-enter {@link #internStack}.
+     */
+    interface EpochStackSerializer<S> extends StackSerializer<S> {
+        void onInterned(ComponentInternBridge bridge, S stack, int metaId, long clearEpoch);
+    }
+
+    /**
      * Receives freshly encoded {@code "MCD1"} delta frames whenever a new
      * JVM-originated {@code meta_id} is allocated. Implementations must be
      * non-blocking and must not re-enter this {@code ComponentInternBridge}.
@@ -476,6 +486,7 @@ public final class ComponentInternBridge {
     private long unreferencedBytes;
     private int nextJvmId = JVM_META_ID_MIN;
     private long evictedCount;
+    private volatile long clearEpoch;
 
     /** Creates a bridge with default limits ({@code 65,536} entries, {@code 16 MiB}) and no delta sink. */
     public ComponentInternBridge() {
@@ -679,6 +690,10 @@ public final class ComponentInternBridge {
 
     /** Slice overload of {@link #internCanonical(byte[])}. */
     public int internCanonical(byte[] canonical, int off, int len) {
+        return internCanonicalAtEpoch(canonical, off, len, null);
+    }
+
+    int internCanonicalAtEpoch(byte[] canonical, int off, int len, long[] epochOut) {
         if (canonical == null) {
             return META_ID_EMPTY;
         }
@@ -700,6 +715,9 @@ public final class ComponentInternBridge {
             Entry existing = byContent.get(probe);
             if (existing != null) {
                 retainLocked(existing);
+                if (epochOut != null) {
+                    epochOut[0] = clearEpoch;
+                }
                 return existing.metaId;
             }
             if (deltaSink != null && len > DELTA_MAX_PAYLOAD_BYTES) {
@@ -736,12 +754,19 @@ public final class ComponentInternBridge {
             byContent.put(added.key, added);
             pinnedCount++;
             liveBytes += len;
+            if (epochOut != null) {
+                epochOut[0] = clearEpoch;
+            }
             return assigned;
         }
     }
 
     /** Canonicalizes, encodes, and interns {@code entries}. */
     public int internPatch(List<ComponentEntry> entries) {
+        return internPatchAtEpoch(entries, null);
+    }
+
+    int internPatchAtEpoch(List<ComponentEntry> entries, long[] epochOut) {
         if (entries == null || entries.isEmpty()) {
             return META_ID_EMPTY;
         }
@@ -749,7 +774,7 @@ public final class ComponentInternBridge {
         if (encoded == null) {
             return META_ID_INVALID;
         }
-        return internCanonical(encoded, 0, encoded.length);
+        return internCanonicalAtEpoch(encoded, 0, encoded.length, epochOut);
     }
 
     /** Serializes {@code stack} via {@code serializer} and interns its canonical patch. */
@@ -761,6 +786,16 @@ public final class ComponentInternBridge {
         byte[] raw = serializer.encodeComponents(stack);
         if (raw == null || raw.length == 0) {
             return META_ID_EMPTY;
+        }
+        if (serializer instanceof EpochStackSerializer<?>) {
+            long[] epochOut = new long[1];
+            int metaId = internCanonicalAtEpoch(raw, 0, raw.length, epochOut);
+            if (metaId != META_ID_EMPTY && metaId != META_ID_INVALID) {
+                @SuppressWarnings("unchecked")
+                EpochStackSerializer<S> epochSerializer = (EpochStackSerializer<S>) serializer;
+                epochSerializer.onInterned(this, stack, metaId, epochOut[0]);
+            }
+            return metaId;
         }
         return internCanonical(raw, 0, raw.length);
     }
@@ -968,7 +1003,13 @@ public final class ComponentInternBridge {
             liveBytes = 0L;
             unreferencedBytes = 0L;
             nextJvmId = JVM_META_ID_MIN;
+            clearEpoch++;
         }
+    }
+
+    /** Returns the monotonic count of {@link #clear()} calls completed on this bridge. */
+    long clearEpoch() {
+        return clearEpoch;
     }
 
     private void retainLocked(Entry e) {
@@ -1333,8 +1374,8 @@ public final class ComponentInternBridge {
             return 0;
         }
         long hash = xxh64(canonical, canonOff, canonLen, 0L);
-        writeDeltaHeader(out, outOff, metaId, canonLen, hash);
         System.arraycopy(canonical, canonOff, out, outOff + DELTA_HEADER_BYTES, canonLen);
+        writeDeltaHeader(out, outOff, metaId, canonLen, hash);
         return total;
     }
 

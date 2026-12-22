@@ -194,6 +194,7 @@ public final class MinecraftAdapter17Test {
             testVesselWireupHeldMetaMmdl2AndCommittedBreak(tmpRoot);
             testHostWorldActionsRoutingAndKeybinds17(tmpRoot);
             testVanillaAtlasIconBinding17(tmpRoot);
+            testSameSaveServerReplacementClearsInternsAndTracked17(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -4289,6 +4290,119 @@ public final class MinecraftAdapter17Test {
                 check(cases[i][1].equals(blk.texName),
                     "1.7.10 atlas icon for " + cases[i][0] + " (expected=" + cases[i][1] + ", actual=" + blk.texName + ")");
             }
+        } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static VanillaPortBusBridge.ContainerOps newSingleSlotOps17(final Object item) {
+        return new VanillaPortBusBridge.ContainerOps() {
+            @Override public boolean isProxy(Object obj) { return false; }
+            @Override public Object resolveContainer(Object level, int x, int y, int z) { return level; }
+            @Override public boolean isSided(Object container) { return false; }
+            @Override public int getContainerSize(Object container) { return 1; }
+            @Override public int[] getSlotsForFace(Object container, int face) { return null; }
+            @Override public Object getItem(Object container, int slot) { return slot == 0 ? item : null; }
+            @Override public void setItem(Object container, int slot, Object stack) {}
+            @Override public int getMaxStackSize(Object container) { return 64; }
+            @Override public boolean canPlaceItem(Object container, int slot, Object stack) { return true; }
+            @Override public boolean canPlaceItemThroughFace(Object container, int slot, Object stack, int face) { return true; }
+            @Override public boolean canTakeItemThroughFace(Object container, int slot, Object stack, int face) { return true; }
+            @Override public void setChanged(Object container) {}
+            @Override public boolean isStackEmpty(Object stack) { return stack == null; }
+            @Override public int getStackCount(Object stack) { return stack == null ? 0 : 1; }
+            @Override public int getStackMaxSize(Object stack) { return 64; }
+            @Override public Object copyStackWithCount(Object stack, int newCount) { return stack; }
+            @Override public String getStackItemId(Object stack) { return stack == null ? null : "minecraft:stone"; }
+            @Override public Object emptyStack() { return null; }
+            @Override public Object createStack(String itemId, int count, int metaId, byte[] canonicalMcp1) { return item; }
+        };
+    }
+
+    private static void testSameSaveServerReplacementClearsInternsAndTracked17(Path tmpRoot) throws Exception {
+        String cSrv = V20Server17.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap17(
+            new String[][] {
+                { "net/minecraft/server/MinecraftServer", cSrv },
+            },
+            new String[][] {
+                { "net/minecraft/server/MinecraftServer", "anvilFile", "anvilFile", "Ljava/io/File;" },
+            },
+            new String[0][]
+        );
+        Path saves = tmpRoot.resolve("reopen-17-saves");
+        Path worldDir = saves.resolve("world");
+        Files.createDirectories(worldDir);
+        HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), worldDir, HostAbi.MC_1_7_10, true, false, false);
+        try {
+            rt.loadMappings(mv);
+            rt.init(0L);
+            MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+            ComponentInternBridge cb = rt.componentBridge();
+            final byte[] dmgPatch = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present(
+                    ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(5))));
+            ComponentInternBridge.StackSerializer<Object> ser = new ComponentInternBridge.StackSerializer<Object>() {
+                @Override public byte[] encodeComponents(Object stack) { return stack != null ? dmgPatch : null; }
+                @Override public Object decodeStack(long itemHash, int count, int metaId, byte[] canonicalMcp1) { return null; }
+            };
+            VanillaPortBusBridge pb = new VanillaPortBusBridge(newSingleSlotOps17(new Object()), cb, ser, null);
+            java.lang.reflect.Field fPb = MinecraftAdapter17.class.getDeclaredField("portBusBridge");
+            fPb.setAccessible(true);
+            fPb.set(ad, pb);
+
+            V20Server17 srvA = new V20Server17(saves.toFile());
+            V20Server17 srvB = new V20Server17(saves.toFile());
+            V20Server17 srvC = new V20Server17(saves.toFile());
+            V20Server17 srvD = new V20Server17(saves.toFile());
+            VanillaPortBusBridge.EndpointKey key = new VanillaPortBusBridge.EndpointKey(0, 1, 64, 1, VanillaPortBusBridge.FACE_NONE);
+            byte[] drop = HostWorldActions.encodeDropItems(
+                0, 0, 1, 64, 1, HostWorldActions.packItemKey(Xxh64.hash("unknown:reopen_17"), 0), 1L);
+
+            ad.onWorldEvent(25, srvA, HostAbi.MC_1_7_10);
+            pb.pollEndpoint(key, new Object());
+            int idA = cb.internCanonical(dmgPatch);
+            ad.onServerCommand(HostAbi.CMD_DROP_ITEMS, 0, drop, 0, drop.length);
+            long epochA = cb.clearEpoch();
+            check(cb.containsMetaId(idA) && cb.size() == 1, "1.7.10 interned entry present on srvA");
+            checkEq(1, pb.trackedCount(), "1.7.10 port-bus endpoint tracked on srvA");
+            checkEq(1, ad.worldActions().pendingDropCount(), "1.7.10 drop queued on srvA");
+
+            // Same server instance on same save preserves interns, tracked endpoints, and drops.
+            ad.onWorldEvent(25, srvA, HostAbi.MC_1_7_10);
+            check(cb.containsMetaId(idA) && cb.size() == 1, "1.7.10 same server preserves interned entry");
+            checkEq(epochA, cb.clearEpoch(), "1.7.10 same server keeps clearEpoch");
+            checkEq(1, pb.trackedCount(), "1.7.10 same server preserves tracked endpoint");
+
+            // New server instance reopening the exact same save triggers teardown via onWorldEvent.
+            ad.onWorldEvent(25, srvB, HostAbi.MC_1_7_10);
+            checkEq(0, cb.size(), "1.7.10 server replacement via onWorldEvent clears intern bridge");
+            check(!cb.containsMetaId(idA), "1.7.10 old metaId cleared on same-save reopen");
+            check(cb.clearEpoch() > epochA, "1.7.10 server replacement advances clearEpoch");
+            checkEq(0, pb.trackedCount(), "1.7.10 server replacement clears tracked port-bus slots");
+            checkEq(0, ad.worldActions().pendingDropCount(), "1.7.10 server replacement clears pending drops");
+
+            // onWorldBeforeChunksLoad with a new server also clears before handleWorldLoad,
+            // while the matching follow-up onWorldEvent for the same server keeps its entries.
+            pb.pollEndpoint(key, new Object());
+            cb.internCanonical(dmgPatch);
+            long epochB = cb.clearEpoch();
+            ad.onWorldBeforeChunksLoad(srvC, "world");
+            checkEq(0, cb.size(), "1.7.10 onWorldBeforeChunksLoad clears intern bridge on server switch");
+            check(cb.clearEpoch() > epochB, "1.7.10 onWorldBeforeChunksLoad advances clearEpoch");
+            checkEq(0, pb.trackedCount(), "1.7.10 onWorldBeforeChunksLoad clears tracked port-bus slots");
+
+            pb.pollEndpoint(key, new Object());
+            long epochC = cb.clearEpoch();
+            ad.onWorldEvent(25, srvC, HostAbi.MC_1_7_10);
+            checkEq(1, pb.trackedCount(), "1.7.10 matching onWorldEvent after preload keeps tracked slot");
+            checkEq(epochC, cb.clearEpoch(), "1.7.10 matching onWorldEvent after preload keeps clearEpoch");
+
+            // Direct handleWorldLoad with a new server also clears tracked port-bus slots and interns.
+            ad.handleWorldLoad(srvD, worldDir);
+            checkEq(0, cb.size(), "1.7.10 direct handleWorldLoad clears intern bridge on server switch");
+            checkEq(0, pb.trackedCount(), "1.7.10 direct handleWorldLoad clears tracked port-bus slots");
+            check(cb.clearEpoch() > epochC, "1.7.10 direct handleWorldLoad advances clearEpoch");
         } finally {
             rt.shutdown();
         }
