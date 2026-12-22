@@ -1,0 +1,241 @@
+namespace gpu
+
+// Pure Tier-3 unit and zero-allocation budget tests for ShaderHostState block-entity
+// metadata, block_map_epoch transitions, u16 LUT baking, and wire export helpers.
+
+priv fn slt_add_zip_file(mut w: zip.ZipWriter, path: str, body: str) {
+    let raw: [u8] = body
+    try {
+        w.add_file(path, raw, false)?
+    } catch {
+        _e => assert false,
+    }
+}
+
+priv fn slt_build_pack_zip(block_props: str) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    if !block_props.is_empty() {
+        slt_add_zip_file(mut w, "shaders/block.properties", block_props)
+    }
+    slt_add_zip_file(
+        mut w,
+        "shaders/final.fsh",
+        "#version 120\nuniform sampler2D colortex0;\nvarying vec2 texcoord;\nvoid main() { gl_FragColor = texture2D(colortex0, texcoord); }\n",
+    )
+    slt_add_zip_file(
+        mut w,
+        "shaders/gbuffers_terrain.vsh",
+        "#version 120\nvoid main() { gl_Position = ftransform(); }\n",
+    )
+    slt_add_zip_file(
+        mut w,
+        "shaders/gbuffers_terrain.fsh",
+        "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n",
+    )
+    w.finish()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slt_zero_alloc_exports(mut st: ShaderHostState, mut dst: [u8]) -> u64 {
+    let _: bool = sh_sync_block_map_meta(mut st)
+    let meta_bytes: [u8; 16] = sh_export_shader_pack_meta_wire(st)
+    let written: u64 = sh_export_block_entity_lut_bytes(st, mut dst)
+    let _e: u32 = sh_block_map_epoch(st)
+    let _w: u16 = sh_pack_water_entity_id(st)
+    let _n: u64 = sh_block_entity_lut_len(st)
+    let _bn: u64 = sh_block_entity_lut_byte_len(st)
+    let _d: bool = sh_block_entity_lut_needs_rebake(st)
+    written + meta_bytes[0u64].to_u64()
+}
+
+test "shader_host parses water mc_Entity IDs across pack conventions and clamps unmapped to 0" {
+    assert sh_clamp_mc_entity_u16(-1i32) == 0u16
+    assert sh_clamp_mc_entity_u16(-2147483647i32 - 1i32) == 0u16
+    assert sh_clamp_mc_entity_u16(0i32) == 0u16
+    assert sh_clamp_mc_entity_u16(8i32) == 8u16
+    assert sh_clamp_mc_entity_u16(32000i32) == 32000u16
+    assert sh_clamp_mc_entity_u16(65535i32) == 65535u16
+    assert sh_clamp_mc_entity_u16(70000i32) == 65535u16
+
+    // Complementary: bare water -> 32000
+    let comp: str = "block.32000=water flowing_water\nblock.10068=lava flowing_lava\n"
+    assert sh_parse_block_entity_id_u16(comp, "minecraft:water") == 32000u16
+    assert sh_parse_block_entity_id_u16(comp, "minecraft:lava") == 10068u16
+
+    // BSL: 20000
+    let bsl: str = "block.20000=minecraft:water minecraft:flowing_water\n"
+    assert sh_parse_block_entity_id_u16(bsl, "minecraft:water") == 20000u16
+
+    // MakeUp-UltraFast: 10008
+    let makeup: str = "block.10008=minecraft:water minecraft:flowing_water\n"
+    assert sh_parse_block_entity_id_u16(makeup, "minecraft:water") == 10008u16
+
+    // Bliss: 8
+    let bliss: str = "block.8=minecraft:water minecraft:flowing_water\n"
+    assert sh_parse_block_entity_id_u16(bliss, "minecraft:water") == 8u16
+
+    // Missing or empty maps to 0 (never -1).
+    assert sh_parse_block_entity_id_u16("", "minecraft:water") == 0u16
+    assert sh_parse_block_entity_id_u16(bliss, "minecraft:stone") == 0u16
+    assert sh_parse_block_entity_id_u16("block.-1=minecraft:water\nblock.90000=minecraft:stone\n", "minecraft:water") == 0u16
+    assert sh_parse_block_entity_id_u16("block.90000=minecraft:stone\n", "minecraft:stone") == 65535u16
+}
+
+test "shader_host tracks block_map_epoch, bakes u16 LUT, and exports meta/LUT with zero allocs" {
+    let st: ShaderHostState = ShaderHostState.new()
+    assert st.block_map_epoch == 0u32
+    assert st.pack_water_entity_id == 0u16
+    assert st.pack_lava_entity_id == 0u16
+    assert st.pack_block_rule_count == 0u32
+    assert st.block_entity_lut.len() == 0u64
+
+    let empty_meta: [u8; 16] = sh_export_shader_pack_meta_wire(st)
+    assert wire.decode_shader_pack_meta_wire(empty_meta) == .Some(wire.ShaderPackMetaWire.empty())
+
+    let states: [str; 5] = [
+        "minecraft:air",
+        "minecraft:water[level=0]",
+        "minecraft:lava[level=0]",
+        "minecraft:oak_leaves[persistent=false]",
+        "minecraft:stone",
+    ]
+    sh_set_block_state_registry(mut st, states)
+    assert st.block_entity_lut.len() == 5u64
+    assert !sh_block_entity_lut_needs_rebake(st)
+    let i: u64 = 0u64
+    while i < 5u64 {
+        assert st.block_entity_lut[i] == 0u16
+        i += 1u64
+    }
+
+    let comp_props: str = "block.32000=water flowing_water\nblock.10068=lava\nblock.10009=oak_leaves:persistent=false\n"
+    let bsl_props: str = "block.20000=minecraft:water\nblock.10500=minecraft:oak_leaves\nblock.80000=minecraft:stone\n"
+    let comp_zip: Vec<u8> = slt_build_pack_zip(comp_props)
+    let bsl_zip: Vec<u8> = slt_build_pack_zip(bsl_props)
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+
+    // Direct bake from block.properties without loading a zip.
+    let direct: Vec<u16> = sh_bake_block_entity_lut_from_properties(comp_props, states)
+    assert direct.len() == 5u64
+    assert direct[0] == 0u16 && direct[1] == 32000u16 && direct[2] == 10068u16 && direct[3] == 10009u16 && direct[4] == 0u16
+
+    // GPU activation via MockGlDispatch automatically syncs pack metadata and bumps epoch once.
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let lut_buf: [u8; 10] = [0xCCu8; 10]
+    let short_buf: [u8; 9] = [0x55u8; 9]
+
+    provide { gl_api.MockGlDispatch(mock) } {
+        assert activate_zip_pack_gpu(mut st, "Comp", "comp.zip", comp_zip.view_of(), 0i32, opts, cfg, 640u32, 360u32) is .Ok(_)
+        let ep1: u32 = st.block_map_epoch
+        assert ep1 == 1u32
+        assert st.pack_water_entity_id == 32000u16
+        assert st.pack_lava_entity_id == 10068u16
+        assert st.pack_block_rule_count == 4u32
+        assert sh_block_entity_lut_needs_rebake(st)
+        assert sh_rebake_block_entity_lut(mut st)
+        assert !sh_block_entity_lut_needs_rebake(st)
+        assert !sh_rebake_block_entity_lut(mut st)
+        assert st.block_entity_lut_epoch == ep1
+        assert st.block_entity_lut[0] == 0u16
+        assert st.block_entity_lut[1] == 32000u16
+        assert st.block_entity_lut[2] == 10068u16
+        assert st.block_entity_lut[3] == 10009u16
+        assert st.block_entity_lut[4] == 0u16
+
+        // Steady-state sync + exports run with zero heap allocations.
+        let _: u64 = slt_zero_alloc_exports(mut st, mut lut_buf)
+        assert st.block_map_epoch == ep1
+        assert wire.get_u16_le(lut_buf, 0u64) == 0u16
+        assert wire.get_u16_le(lut_buf, 2u64) == 32000u16
+        assert wire.get_u16_le(lut_buf, 4u64) == 10068u16
+        assert wire.get_u16_le(lut_buf, 6u64) == 10009u16
+        assert wire.get_u16_le(lut_buf, 8u64) == 0u16
+
+        // Short destination buffer returns 0 without mutating bytes.
+        assert sh_export_block_entity_lut_bytes(st, mut short_buf) == 0u64
+        assert short_buf[0] == 0x55u8 && short_buf[8] == 0x55u8
+
+        let m1_bytes: [u8; 16] = sh_export_shader_pack_meta_wire(st)
+        let .Some(m1) = wire.decode_shader_pack_meta_wire(m1_bytes) else { assert false; return }
+        assert m1.water_entity_id == 32000i32
+        assert m1.lava_entity_id == 10068i32
+        assert m1.block_map_epoch == ep1
+        assert m1.block_rule_count == 4u32
+
+        // Switching to a second pack advances epoch monotonically and updates LUT on rebake.
+        assert activate_zip_pack_gpu(mut st, "BSL", "bsl.zip", bsl_zip.view_of(), 0i32, opts, cfg, 640u32, 360u32) is .Ok(_)
+        let ep2: u32 = st.block_map_epoch
+        assert ep2 > ep1
+        assert st.pack_water_entity_id == 20000u16
+        assert st.pack_lava_entity_id == 0u16
+        assert st.pack_block_rule_count == 3u32
+        assert sh_rebake_block_entity_lut(mut st)
+        assert st.block_entity_lut[1] == 20000u16
+        assert st.block_entity_lut[2] == 0u16
+        assert st.block_entity_lut[3] == 10500u16
+        assert st.block_entity_lut[4] == 65535u16
+
+        // Switching to Off clears cached IDs to 0, zeroes exported LUT, and advances epoch.
+        select_pack_logical(mut st, 0u32, true, true)
+        let ep3: u32 = st.block_map_epoch
+        assert ep3 > ep2
+        assert st.pack_water_entity_id == 0u16
+        assert st.pack_lava_entity_id == 0u16
+        assert st.pack_block_rule_count == 0u32
+        assert sh_pack_water_entity_id(st) == 0u16
+        let m3_bytes: [u8; 16] = sh_export_shader_pack_meta_wire(st)
+        let .Some(m3) = wire.decode_shader_pack_meta_wire(m3_bytes) else { assert false; return }
+        assert m3.water_entity_id == 0i32 && m3.lava_entity_id == 0i32 && m3.block_rule_count == 0u32 && m3.block_map_epoch == ep3
+        assert sh_export_block_entity_lut_bytes(st, mut lut_buf) == 10u64
+        let bi: u64 = 0u64
+        while bi < 10u64 {
+            assert lut_buf[bi] == 0u8
+            bi += 1u64
+        }
+
+        // Repeated Off sync does not advance epoch.
+        assert !sh_sync_block_map_meta(mut st)
+        assert st.block_map_epoch == ep3
+
+        // While pass_rt is still ready for BSL, a CPU-only load of MakeUp triggers the
+        // pass_rt pack-ID mismatch guard and exports 0 (no stale/mismatched ID leak).
+        let makeup_zip: Vec<u8> = slt_build_pack_zip("block.10008=minecraft:water\n")
+        assert load_and_select_zip_pack(mut st, "MakeUp", "makeup.zip", makeup_zip.view_of(), 0i32, opts, cfg) is .Ok(_)
+        let m_mis_bytes: [u8; 16] = sh_export_shader_pack_meta_wire(st)
+        let .Some(m_mis) = wire.decode_shader_pack_meta_wire(m_mis_bytes) else { assert false; return }
+        assert m_mis.water_entity_id == 0i32
+        assert !sh_sync_block_map_meta(mut st)
+
+        // Fresh CPU-only ShaderHostState (pass_rt.ready == false) exposes MakeUp (10008)
+        // and Bliss (8) immediately, and sh_sync_block_map_meta tracks monotonic epochs.
+        let cpu_st: ShaderHostState = ShaderHostState.new()
+        assert load_and_select_zip_pack(mut cpu_st, "MakeUp", "makeup.zip", makeup_zip.view_of(), 0i32, opts, cfg) is .Ok(_)
+        let m4_pre: [u8; 16] = sh_export_shader_pack_meta_wire(cpu_st)
+        let .Some(m4p) = wire.decode_shader_pack_meta_wire(m4_pre) else { assert false; return }
+        assert m4p.water_entity_id == 10008i32
+        assert sh_sync_block_map_meta(mut cpu_st)
+        assert cpu_st.pack_water_entity_id == 10008u16
+        let cep1: u32 = cpu_st.block_map_epoch
+        assert cep1 == 1u32
+        let baked_mu: Vec<u16> = bake_mc_block_entity_lut_u16(cpu_st, states)
+        assert baked_mu[1] == 10008u16 && baked_mu[4] == 0u16
+
+        let bliss_zip: Vec<u8> = slt_build_pack_zip("block.8=minecraft:water\n")
+        assert load_and_select_zip_pack(mut cpu_st, "Bliss", "bliss.zip", bliss_zip.view_of(), 0i32, opts, cfg) is .Ok(_)
+        assert sh_sync_block_map_meta(mut cpu_st)
+        assert cpu_st.pack_water_entity_id == 8u16
+        let cep2: u32 = cpu_st.block_map_epoch
+        assert cep2 > cep1
+        assert sh_notify_block_map_changed(mut cpu_st) > cep2
+        select_pack_logical(mut cpu_st, 0u32, true, true)
+        assert bake_mc_block_entity_lut_u16(cpu_st, states)[1] == 0u16
+
+        sh_clear_block_state_registry(mut st)
+        assert sh_block_entity_lut_len(st) == 0u64
+        assert sh_block_entity_lut_byte_len(st) == 0u64
+        assert sh_export_block_entity_lut_bytes(st, mut lut_buf) == 0u64
+        destroy(mut st)
+    }
+}

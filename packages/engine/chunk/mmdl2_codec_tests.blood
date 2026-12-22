@@ -1074,3 +1074,91 @@ test "mmdl2 custom emission packs biased positions without flattening at section
     assert fast_pos_from_biased(24.0f64) == 65_535u16
     assert fast_pos_from_biased(0.0f64 / 0.0f64) == 0u16
 }
+
+@budget(max_heap_allocs: 0)
+priv fn m2t_budget_emit_with_entity(
+    pack: Mmdl2Pack,
+    raw: [u8],
+    lay: Mmdl2Layout,
+    sec: PaddedSection18,
+    biome: Mmdl2BiomeColor,
+    mut s_pack: MesherScratch,
+    mut s_raw: MesherScratch,
+) -> u32 {
+    let a: u32 = emit_mmdl2_state_quads_with_entity(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 77u16, 10005u16, mut s_pack)
+    let b: u32 = emit_mmdl2_raw_state_quads_with_entity(raw, lay, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 77u16, 10005u16, mut s_raw)
+    a + b
+}
+
+test "mmdl2 emits parallel mc_Entity sidecar while keeping pad_or_chunk_id and FAST_MAT_POS_BIASED" {
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    pack.quads.push(Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 0.5f32, 0.0f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 0.5f32, 1.0f32, 0u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.5f32, 1.0f32, 65535u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.5f32, 0.0f32, 65535u16, 0u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: MMDL2_CULL_NONE,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    })
+    pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 1u16, 0u8))
+    pack.states.push(Mmdl2StateEntry.new(0u32, 1u16, FAST_PASS_CUTOUT, MMDL2_STATE_OFFSET_XZ, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    let raw: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let .Ok(lay) = mmdl2_validate(raw.view_of()) else { assert false; return }
+    let sec: PaddedSection18 = PaddedSection18.new()
+    sec.set(0i32, 0i32, 0i32, 1u16, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_CUTOUT, 0u8, TINT_WHITE)
+    let biome: Mmdl2BiomeColor = Mmdl2BiomeColor.white()
+    let b: u64 = fast_bucket_index(FAST_PASS_CUTOUT, FACE_UP)
+
+    // Legacy call leaves entity_buckets empty.
+    let s_off: MesherScratch = MesherScratch.with_quad_capacity(4u64)
+    assert emit_mmdl2_state_quads(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 77u16, mut s_off) == 1u32
+    assert !s_off.emit_mc_entity
+    assert s_off.entity_buckets[b].len() == 0u64
+
+    // Pre-reserved sidecar emits 10005 for all 4 vertices with zero heap allocations,
+    // leaving 20 B vertex bytes byte-identical (chunk_id == 77, FAST_MAT_POS_BIASED set).
+    let s_pack: MesherScratch = MesherScratch.with_quad_capacity(4u64)
+    let s_raw: MesherScratch = MesherScratch.with_quad_capacity(4u64)
+    s_pack.reserve_entity_bucket(FAST_PASS_CUTOUT, FACE_UP, 4u64)
+    s_raw.reserve_entity_bucket(FAST_PASS_CUTOUT, FACE_UP, 4u64)
+    assert m2t_budget_emit_with_entity(pack, raw.view_of(), lay, sec, biome, mut s_pack, mut s_raw) == 2u32
+    assert std.bytes.eq(s_off.buckets[b].view_of(), s_pack.buckets[b].view_of())
+    assert std.bytes.eq(s_off.buckets[b].view_of(), s_raw.buckets[b].view_of())
+    assert s_pack.entity_buckets[b].len() == 4u64
+    assert s_raw.entity_buckets[b].len() == 4u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert s_pack.entity_buckets[b][i] == 10005u16
+        assert s_raw.entity_buckets[b][i] == 10005u16
+        let .Some(v) = fast_vertex_decode_le(s_pack.buckets[b].view_of(), i * FAST_VERTEX_BYTES) else { assert false; return }
+        assert v.pad_or_chunk_id == 77u16
+        assert (v.material_bits & FAST_MAT_POS_BIASED) != 0u8
+        i += 1u64
+    }
+
+    // Hybrid mesh_section_fast_with_mmdl2_with_entities threads state LUT for custom + cube.
+    let tbl: BlockModelTable = BlockModelTable.new()
+    let bg: [u32; 256] = [TINT_WHITE; 256]
+    let bf: [u32; 256] = [TINT_WHITE; 256]
+    let bw: [u32; 256] = [TINT_WHITE; 256]
+    let s_hyb: MesherScratch = MesherScratch.new()
+    // sec has block_id 1 at (0,0,0); add a custom state at index 1 in pack.
+    pack.states.push(Mmdl2StateEntry.new(0u32, 1u16, FAST_PASS_CUTOUT, MMDL2_STATE_OFFSET_XZ, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    let lut: [u16; 3] = [0u16, 10018u16, 0u16]
+    assert mesh_section_fast_with_mmdl2_with_entities(mut s_hyb, sec, tbl, pack, bg, bf, bw, 0i32, 0i32, 0i32, 99u16, true, lut) == 1u32
+    assert s_hyb.entity_buckets[b].len() == 4u64
+    assert s_hyb.entity_buckets[b][0] == 10018u16
+    let .Some(hv) = fast_vertex_decode_le(s_hyb.buckets[b].view_of(), 0u64) else { assert false; return }
+    assert hv.pad_or_chunk_id == 99u16
+    assert (hv.material_bits & FAST_MAT_POS_BIASED) != 0u8
+}

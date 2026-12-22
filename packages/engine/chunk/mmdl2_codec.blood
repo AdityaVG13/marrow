@@ -1517,6 +1517,8 @@ priv fn m2_emit_one_quad(
     oz: f32,
     biome: Mmdl2BiomeColor,
     chunk_id: u16,
+    emit_entity: bool,
+    mc_entity: u16,
     mut scratch: MesherScratch,
 ) -> bool {
     let self_id: u16 = sec.block_id[cur_i]
@@ -1593,6 +1595,9 @@ priv fn m2_emit_one_quad(
         return false
     }
     scratch.buckets[bucket].push_bytes(qbuf)
+    if emit_entity {
+        fm_push_quad_entity(mut scratch.entity_buckets[bucket], mc_entity)
+    }
     scratch.quad_counts[bucket] += 1u32
     scratch.total_quads += 1u32
     true
@@ -1631,6 +1636,8 @@ priv fn m2_emit_variant_quads(
     oz: f32,
     biome: Mmdl2BiomeColor,
     chunk_id: u16,
+    emit_entity: bool,
+    mc_entity: u16,
     mut scratch: MesherScratch,
     mut remaining_work: u64,
 ) -> u32 {
@@ -1651,7 +1658,7 @@ priv fn m2_emit_variant_quads(
         }
         if m2_emit_one_quad(
             pack.quads[fq + i], state, nether, sec, cur_i,
-            lx, ly, lz, ox, oy, oz, biome, chunk_id, mut scratch,
+            lx, ly, lz, ox, oy, oz, biome, chunk_id, emit_entity, mc_entity, mut scratch,
         ) {
             emitted += 1u32
         }
@@ -1675,6 +1682,8 @@ priv fn m2_emit_state_quads_with_work_budget(
     max_h_offset: f32,
     max_v_offset: f32,
     chunk_id: u16,
+    emit_entity: bool,
+    mc_entity: u16,
     mut scratch: MesherScratch,
     mut remaining_work: u64,
 ) -> u32 {
@@ -1709,7 +1718,7 @@ priv fn m2_emit_state_quads_with_work_budget(
                 }
                 emitted += m2_emit_variant_quads(
                     pack, state, pack.variants[fv + i], nether, sec, cur_i,
-                    lx, ly, lz, ox, oy, oz, biome, chunk_id, mut scratch, mut remaining_work,
+                    lx, ly, lz, ox, oy, oz, biome, chunk_id, emit_entity, mc_entity, mut scratch, mut remaining_work,
                 )
                 i += 1u64
             }
@@ -1723,7 +1732,7 @@ priv fn m2_emit_state_quads_with_work_budget(
         if mmdl2_select_variant_index(pack.variants.view_of(), state, world_x, world_y, world_z) is .Some(vi) {
             emitted = m2_emit_variant_quads(
                 pack, state, pack.variants[vi.to_u64()], nether, sec, cur_i,
-                lx, ly, lz, ox, oy, oz, biome, chunk_id, mut scratch, mut remaining_work,
+                lx, ly, lz, ox, oy, oz, biome, chunk_id, emit_entity, mc_entity, mut scratch, mut remaining_work,
             )
         }
     }
@@ -1773,7 +1782,36 @@ pub fn emit_mmdl2_state_quads_with_bounds(
     let remaining_work: u64 = FAST_MAX_SECTION_CANDIDATE_QUADS
     m2_emit_state_quads_with_work_budget(
         pack, state_id, sec, lx, ly, lz, world_x, world_y, world_z,
-        biome, max_h_offset, max_v_offset, chunk_id, mut scratch, mut remaining_work,
+        biome, max_h_offset, max_v_offset, chunk_id, scratch.emit_mc_entity, 0u16, mut scratch, mut remaining_work,
+    )
+}
+
+/// Same as `emit_mmdl2_state_quads_with_bounds`, additionally enabling lockstep emission of
+/// `mc_entity` into `scratch.entity_buckets` while leaving `FastTerrainVertex.pad_or_chunk_id`
+/// strictly set to `chunk_id` and preserving `FAST_MAT_POS_BIASED` in `material_bits`.
+@budget(max_heap_allocs: 0)
+pub fn emit_mmdl2_state_quads_with_bounds_and_entity(
+    pack: Mmdl2Pack,
+    state_id: u32,
+    sec: PaddedSection18,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    world_x: i32,
+    world_y: i32,
+    world_z: i32,
+    biome: Mmdl2BiomeColor,
+    max_h_offset: f32,
+    max_v_offset: f32,
+    chunk_id: u16,
+    mc_entity: u16,
+    mut scratch: MesherScratch,
+) -> u32 {
+    scratch.emit_mc_entity = true
+    let remaining_work: u64 = FAST_MAX_SECTION_CANDIDATE_QUADS
+    m2_emit_state_quads_with_work_budget(
+        pack, state_id, sec, lx, ly, lz, world_x, world_y, world_z,
+        biome, max_h_offset, max_v_offset, chunk_id, true, mc_entity, mut scratch, mut remaining_work,
     )
 }
 
@@ -1803,10 +1841,34 @@ pub fn emit_mmdl2_state_quads(
     )
 }
 
+/// Same as `emit_mmdl2_state_quads`, additionally emitting `mc_entity` into
+/// `scratch.entity_buckets` while preserving `pad_or_chunk_id = chunk_id` and `FAST_MAT_POS_BIASED`.
+@budget(max_heap_allocs: 0)
+pub fn emit_mmdl2_state_quads_with_entity(
+    pack: Mmdl2Pack,
+    state_id: u32,
+    sec: PaddedSection18,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    world_x: i32,
+    world_y: i32,
+    world_z: i32,
+    biome: Mmdl2BiomeColor,
+    chunk_id: u16,
+    mc_entity: u16,
+    mut scratch: MesherScratch,
+) -> u32 {
+    emit_mmdl2_state_quads_with_bounds_and_entity(
+        pack, state_id, sec, lx, ly, lz, world_x, world_y, world_z, biome,
+        MMDL2_DEFAULT_MAX_H_OFFSET, MMDL2_DEFAULT_MAX_V_OFFSET, chunk_id, mc_entity, mut scratch,
+    )
+}
+
 /// Zero-copy counterpart of `emit_mmdl2_state_quads` reading directly from a validated
 /// raw `MMDL2` byte slice and `Mmdl2Layout` with zero heap allocations.
 @budget(max_heap_allocs: 0)
-pub fn emit_mmdl2_raw_state_quads(
+priv fn m2_emit_raw_state_quads_inner(
     raw: [u8],
     lay: Mmdl2Layout,
     state_id: u32,
@@ -1819,6 +1881,8 @@ pub fn emit_mmdl2_raw_state_quads(
     world_z: i32,
     biome: Mmdl2BiomeColor,
     chunk_id: u16,
+    emit_entity: bool,
+    mc_entity: u16,
     mut scratch: MesherScratch,
 ) -> u32 {
     if scratch.overflowed || lx >= SECTION_SIZE || ly >= SECTION_SIZE || lz >= SECTION_SIZE {
@@ -1882,7 +1946,7 @@ pub fn emit_mmdl2_raw_state_quads(
                     if mmdl2_read_quad_at(raw, lay, (fq + qi).to_u32()) is .Some(q) {
                         if m2_emit_one_quad(
                             q, state, nether, sec, cur_i,
-                            lx, ly, lz, ox, oy, oz, biome, chunk_id, mut scratch,
+                            lx, ly, lz, ox, oy, oz, biome, chunk_id, emit_entity, mc_entity, mut scratch,
                         ) {
                             emitted += 1u32
                         }
@@ -1912,4 +1976,54 @@ pub fn emit_mmdl2_raw_state_quads(
         }
     }
     emitted
+}
+
+/// Zero-copy counterpart of `emit_mmdl2_state_quads` reading directly from a validated
+/// raw `MMDL2` byte slice and `Mmdl2Layout` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn emit_mmdl2_raw_state_quads(
+    raw: [u8],
+    lay: Mmdl2Layout,
+    state_id: u32,
+    sec: PaddedSection18,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    world_x: i32,
+    world_y: i32,
+    world_z: i32,
+    biome: Mmdl2BiomeColor,
+    chunk_id: u16,
+    mut scratch: MesherScratch,
+) -> u32 {
+    m2_emit_raw_state_quads_inner(
+        raw, lay, state_id, sec, lx, ly, lz, world_x, world_y, world_z,
+        biome, chunk_id, scratch.emit_mc_entity, 0u16, mut scratch,
+    )
+}
+
+/// Same as `emit_mmdl2_raw_state_quads`, additionally emitting `mc_entity` into
+/// `scratch.entity_buckets` while preserving `pad_or_chunk_id = chunk_id` and `FAST_MAT_POS_BIASED`.
+@budget(max_heap_allocs: 0)
+pub fn emit_mmdl2_raw_state_quads_with_entity(
+    raw: [u8],
+    lay: Mmdl2Layout,
+    state_id: u32,
+    sec: PaddedSection18,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    world_x: i32,
+    world_y: i32,
+    world_z: i32,
+    biome: Mmdl2BiomeColor,
+    chunk_id: u16,
+    mc_entity: u16,
+    mut scratch: MesherScratch,
+) -> u32 {
+    scratch.emit_mc_entity = true
+    m2_emit_raw_state_quads_inner(
+        raw, lay, state_id, sec, lx, ly, lz, world_x, world_y, world_z,
+        biome, chunk_id, true, mc_entity, mut scratch,
+    )
 }

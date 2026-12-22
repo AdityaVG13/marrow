@@ -1899,3 +1899,124 @@ test "fast_mesher culls internal faces across same fluid family in both counters
     sec.set(4i32, 1i32, 3i32, FMT_WATER_FLOW, VOXEL_FLAG_NON_AIR | VOXEL_FLAG_TRANSLUCENT, 0u8, TINT_WHITE)
     assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 12u32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn fmt_budget_mesh_and_pack_entities(
+    sec: PaddedSection18,
+    tbl: BlockModelTable,
+    chunk_id: u16,
+    lut: [u16],
+    mut scratch: MesherScratch,
+    mut ent_u16: [u16],
+    mut ent_le: [u8],
+) -> u64 {
+    let q: u32 = mesh_section_fast_core_with_entities(sec, tbl, chunk_id, true, lut, mut scratch)
+    let n_u16: u64 = scratch.pack_entities_into(mut ent_u16)
+    let n_le: u64 = scratch.pack_entities_le_into(mut ent_le)
+    q.to_u64() + n_u16 + n_le
+}
+
+test "fast_mesher preserves pad_or_chunk_id and emits optional parallel mc_Entity sidecar" {
+    let tbl: BlockModelTable = fmt_make_table()
+    let sec: PaddedSection18 = PaddedSection18.new()
+    // Stone (1) -> 10080, water (8) -> 32000, glass (2) -> unmapped (0).
+    sec.set(2i32, 2i32, 2i32, FMT_STONE, FMT_STONE_FLAGS, 0u8, TINT_WHITE)
+    sec.set(6i32, 2i32, 2i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(10i32, 2i32, 2i32, FMT_GLASS, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+
+    let cid: u16 = 0x1234u16
+    let lut: [u16; 10] = [0u16; 10]
+    lut[FMT_STONE.to_u64()] = 10080u16
+    lut[FMT_WATER_SRC.to_u64()] = 32000u16
+
+    // Disabled (default mesh_section_fast): sidecar stays empty, pad_or_chunk_id == chunk_id.
+    let s_off: MesherScratch = MesherScratch.new()
+    let q_off: u32 = mesh_section_fast(sec, tbl, cid, mut s_off)
+    assert q_off == 18u32
+    assert !s_off.emit_mc_entity
+    assert s_off.total_entity_vertices() == 0u32
+    assert s_off.total_entity_bytes() == 0u64
+    assert s_off.pack_entities_vec().len() == 0u64
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        assert s_off.entity_buckets[b].len() == 0u64
+        b += 1u64
+    }
+
+    // Enabled: 20 B vertex stream is byte-for-byte identical (pad_or_chunk_id untouched!),
+    // while entity_buckets align 1-to-1 with every quad vertex (0 for unmapped).
+    let s_on: MesherScratch = MesherScratch.new()
+    let q_on: u32 = mesh_section_fast_with_entities(sec, tbl, cid, true, lut, mut s_on)
+    assert q_on == 18u32
+    assert s_on.emit_mc_entity
+    assert s_on.total_entity_vertices() == 72u32
+    assert s_on.total_entity_bytes() == 144u64
+    b = 0u64
+    while b < FAST_BUCKET_COUNT {
+        assert std.bytes.eq(s_off.buckets[b].view_of(), s_on.buckets[b].view_of())
+        assert s_on.entity_buckets[b].len() == s_on.quad_counts[b].to_u64() * 4u64
+        let bv: [u8] = s_on.buckets[b].view_of()
+        let vc: u64 = s_on.quad_counts[b].to_u64() * 4u64
+        let vi: u64 = 0u64
+        while vi < vc {
+            let v: FastTerrainVertex = fmt_decode_vert(bv, vi)
+            assert v.pad_or_chunk_id == cid
+            vi += 1u64
+        }
+        b += 1u64
+    }
+
+    // Check stone top bucket -> 10080, translucent top bucket -> water (32000) and glass (0).
+    let b_solid_up: u64 = fast_bucket_index(FAST_PASS_SOLID, FACE_UP)
+    assert s_on.entity_buckets[b_solid_up].len() == 4u64
+    assert s_on.entity_buckets[b_solid_up][0] == 10080u16
+    assert s_on.entity_buckets[b_solid_up][3] == 10080u16
+    let b_tl_up: u64 = fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_UP)
+    assert s_on.entity_buckets[b_tl_up].len() == 8u64
+    let saw_water: u64 = 0u64
+    let saw_zero: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < 8u64 {
+        if s_on.entity_buckets[b_tl_up][ti] == 32000u16 { saw_water += 1u64 }
+        if s_on.entity_buckets[b_tl_up][ti] == 0u16 { saw_zero += 1u64 }
+        ti += 1u64
+    }
+    assert saw_water == 4u64 && saw_zero == 4u64
+
+    // Warm zero-allocation core + pack into [u16] and LE [u8].
+    let ent_u16: [u16; 72] = [0xFFFFu16; 72]
+    let ent_le: [u8; 144] = [0xAAu8; 144]
+    let sum: u64 = fmt_budget_mesh_and_pack_entities(sec, tbl, cid, lut, mut s_on, mut ent_u16, mut ent_le)
+    assert sum == 18u64 + 72u64 + 144u64
+    let flat: Vec<u16> = s_on.pack_entities_vec()
+    assert flat.len() == 72u64
+    let fi: u64 = 0u64
+    while fi < 72u64 {
+        assert flat[fi] == ent_u16[fi]
+        assert prim.read_u16_le(ent_le, fi * 2u64) == .Some(ent_u16[fi])
+        fi += 1u64
+    }
+    // Short output slices return 0 without mutating.
+    let short_u16: [u16; 71] = [0x7777u16; 71]
+    assert s_on.pack_entities_into(mut short_u16) == 0u64
+    assert short_u16[0] == 0x7777u16
+    let short_le: [u8; 143] = [0x99u8; 143]
+    assert s_on.pack_entities_le_into(mut short_le) == 0u64
+    assert short_le[0] == 0x99u8
+
+    // All-opaque shell-only fast path also populates sidecar and preserves chunk_id.
+    let solid_sec: PaddedSection18 = PaddedSection18.new()
+    solid_sec.fill_interior(FMT_STONE, FMT_STONE_FLAGS, 0u8, TINT_WHITE)
+    let s_shell: MesherScratch = MesherScratch.new()
+    let q_shell: u32 = mesh_section_fast_with_entities(solid_sec, tbl, cid, true, lut, mut s_shell)
+    assert q_shell == 1536u32
+    assert s_shell.total_entity_vertices() == 6144u32
+    assert s_shell.entity_buckets[b_solid_up].len() == 1024u64
+    assert s_shell.entity_buckets[b_solid_up][0] == 10080u16
+    assert fmt_decode_vert(s_shell.buckets[b_solid_up].view_of(), 0u64).pad_or_chunk_id == cid
+
+    // Switching the same scratch back to disabled empties all entity buckets.
+    assert mesh_section_fast(sec, tbl, cid, mut s_on) == 18u32
+    assert !s_on.emit_mc_entity
+    assert s_on.entity_buckets[b_solid_up].len() == 0u64
+}

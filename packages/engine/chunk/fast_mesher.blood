@@ -770,6 +770,15 @@ pub struct MesherScratch {
     pub overflowed: bool,
     /// Known minimum reserved byte capacity for each bucket (avoids `reserve_u8` when warm).
     priv cap_bytes: [u64; 28],
+    /// Optional per-bucket parallel `mc_Entity` `u16` sidecar streams indexed by
+    /// `fast_bucket_index(pass, facing)`. Empty when disabled; when enabled, each bucket
+    /// holds `quad_counts[b] * 4` entries aligned 1-to-1 with `buckets[b]` vertices
+    /// (`0` for unmapped blocks), leaving `FastTerrainVertex.pad_or_chunk_id` strictly for `chunk_id`.
+    pub entity_buckets: [Vec<u16>; 28],
+    /// `true` when `entity_buckets` was populated in lockstep with `buckets` on the last emit.
+    pub emit_mc_entity: bool,
+    /// Known minimum reserved `u16` vertex capacity for each bucket in `entity_buckets`.
+    priv entity_cap_verts: [u64; 28],
 }
 
 /// Allocates a `MesherScratch` with `quads_per_bucket * 80` bytes reserved in each bucket.
@@ -791,6 +800,17 @@ pub fn MesherScratch.with_quad_capacity(quads_per_bucket: u64) -> MesherScratch 
         culled_faces: 0u32,
         overflowed: false,
         cap_bytes: [cap; 28],
+        entity_buckets: [
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+        ],
+        emit_mc_entity: false,
+        entity_cap_verts: [0u64; 28],
     }
 }
 
@@ -818,6 +838,7 @@ pub fn MesherScratch.clear(mut s: MesherScratch) {
     let b: u64 = 0u64
     while b < FAST_BUCKET_COUNT {
         s.buckets[b].clear()
+        s.entity_buckets[b].clear()
         s.quad_counts[b] = 0u32
         s.ranges[b] = fm_empty_range()
         b += 1u64
@@ -858,6 +879,153 @@ pub fn MesherScratch.pack_into(s: MesherScratch, mut out: [u8]) -> u64 {
         b += 1u64
     }
     cursor
+}
+
+/// Enables or disables lockstep emission into `s.entity_buckets`.
+@budget(max_heap_allocs: 0)
+pub fn MesherScratch.set_emit_mc_entity(mut s: MesherScratch, enabled: bool) {
+    s.emit_mc_entity = enabled
+}
+
+priv fn fm_reserve_entity_bucket_idx(mut s: MesherScratch, b: u64, quads: u64) {
+    let need: u64 = quads * 4u64
+    if need > s.entity_cap_verts[b] {
+        let cur_len: u64 = s.entity_buckets[b].len()
+        if need > cur_len {
+            s.entity_buckets[b].reserve(need - cur_len)
+        }
+        s.entity_cap_verts[b] = need
+    }
+}
+
+/// Ensures parallel `mc_Entity` sidecar bucket `(pass, facing)` has reserved capacity for
+/// at least `quads` quads (`quads * 4` `u16` vertices) beyond its current length when empty.
+pub fn MesherScratch.reserve_entity_bucket(mut s: MesherScratch, pass: u8, facing: u8, quads: u64) {
+    let b: u64 = fast_bucket_index(pass, facing)
+    fm_reserve_entity_bucket_idx(mut s, b, quads)
+}
+
+/// Ensures all 28 parallel `mc_Entity` sidecar buckets have reserved capacity for at least
+/// `quads_per_bucket` quads (`quads_per_bucket * 4` `u16` vertices) each.
+pub fn MesherScratch.reserve_entity_all(mut s: MesherScratch, quads_per_bucket: u64) {
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        fm_reserve_entity_bucket_idx(mut s, b, quads_per_bucket)
+        b += 1u64
+    }
+}
+
+/// Returns total emitted per-vertex `mc_Entity` sidecar entries (`total_quads * 4` when
+/// `s.emit_mc_entity` is `true`, or `0` when disabled).
+@budget(max_heap_allocs: 0)
+pub fn MesherScratch.total_entity_vertices(s: MesherScratch) -> u32 {
+    if s.emit_mc_entity { s.total_quads * 4u32 } else { 0u32 }
+}
+
+/// Returns total little-endian byte size of the emitted `mc_Entity` sidecar stream
+/// (`total_entity_vertices * 2`, or `0` when disabled).
+@budget(max_heap_allocs: 0)
+pub fn MesherScratch.total_entity_bytes(s: MesherScratch) -> u64 {
+    s.total_entity_vertices().to_u64() * 2u64
+}
+
+/// Copies all 28 parallel `mc_Entity` sidecar buckets consecutively into `out` in `0..28`
+/// order matching `s.ranges` and `MesherScratch.pack_into`.
+/// Returns total `u16` entries written, or `0` without writing when disabled or when
+/// `out.len() < s.total_entity_vertices()`.
+@budget(max_heap_allocs: 0)
+pub fn MesherScratch.pack_entities_into(s: MesherScratch, mut out: [u16]) -> u64 {
+    if !s.emit_mc_entity {
+        return 0u64
+    }
+    let total: u64 = s.total_entity_vertices().to_u64()
+    if out.len() < total {
+        return 0u64
+    }
+    let cursor: u64 = 0u64
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        let src: [u16] = s.entity_buckets[b].view_of()
+        let n: u64 = src.len()
+        let i: u64 = 0u64
+        while i < n {
+            out[cursor + i] = src[i]
+            i += 1u64
+        }
+        cursor += n
+        b += 1u64
+    }
+    cursor
+}
+
+/// Copies all 28 parallel `mc_Entity` sidecar buckets consecutively into `out` as packed
+/// little-endian `u16` bytes in `0..28` order matching `MesherScratch.pack_into`.
+/// Returns total bytes written, or `0` without writing when disabled or when
+/// `out.len() < s.total_entity_bytes()`.
+@budget(max_heap_allocs: 0)
+pub fn MesherScratch.pack_entities_le_into(s: MesherScratch, mut out: [u8]) -> u64 {
+    if !s.emit_mc_entity {
+        return 0u64
+    }
+    let total_bytes: u64 = s.total_entity_bytes()
+    if out.len() < total_bytes {
+        return 0u64
+    }
+    let cursor: u64 = 0u64
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        let src: [u16] = s.entity_buckets[b].view_of()
+        let n: u64 = src.len()
+        let i: u64 = 0u64
+        while i < n {
+            let _: bool = prim.write_u16_le(mut out, cursor + i * 2u64, src[i])
+            i += 1u64
+        }
+        cursor += n * 2u64
+        b += 1u64
+    }
+    cursor
+}
+
+/// Allocates and returns the concatenated per-vertex `mc_Entity` `u16` sidecar across all
+/// 28 buckets in `0..28` order matching `MesherScratch.pack_into` (empty when disabled).
+pub fn MesherScratch.pack_entities_vec(s: MesherScratch) -> Vec<u16> {
+    if !s.emit_mc_entity {
+        return Vec.new<u16>()
+    }
+    let total: u64 = s.total_entity_vertices().to_u64()
+    if total == 0u64 {
+        return Vec.new<u16>()
+    }
+    let out: Vec<u16> = Vec.filled<u16>(total, 0u16)
+    let _: u64 = s.pack_entities_into(mut out.view_of_mut())
+    out
+}
+
+priv fn fm_has_worst_case_entity_capacity(scratch: MesherScratch) -> bool {
+    let need: u64 = FAST_MAX_QUADS_PER_BUCKET * 4u64
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        if scratch.entity_cap_verts[b] < need {
+            return false
+        }
+        b += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm_lookup_mc_entity(lut: [u16], sid: u16) -> u16 {
+    let idx: u64 = sid.to_u64()
+    if idx < lut.len() { lut[idx] } else { 0u16 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm_push_quad_entity(mut out: Vec<u16>, entity_id: u16) {
+    out.push(entity_id)
+    out.push(entity_id)
+    out.push(entity_id)
+    out.push(entity_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1363,6 +1531,8 @@ priv fn fm_emit_boundary_face(
     z: u32,
     face: u8,
     chunk_id: u16,
+    emit_entities: bool,
+    state_mc_entity: [u16],
     mut scratch: MesherScratch,
 ) {
     let sf: u8 = sec.flags[cur]
@@ -1377,6 +1547,9 @@ priv fn fm_emit_boundary_face(
         16u32, 16u32, 16u32, 16u32, chunk_id,
         mut scratch.buckets[b],
     )
+    if emit_entities {
+        fm_push_quad_entity(mut scratch.entity_buckets[b], fm_lookup_mc_entity(state_mc_entity, sid))
+    }
     scratch.quad_counts[b] += 1u32
     scratch.total_quads += 1u32
 }
@@ -1391,6 +1564,8 @@ priv fn fm_emit_cube_voxel(
     y_u32: u32,
     z_u32: u32,
     chunk_id: u16,
+    emit_entities: bool,
+    mc_entity: u16,
     mut scratch: MesherScratch,
 ) {
     let fluid_fam: u16 = if (sf & VOXEL_FLAG_CULL_SELF) != 0u8 {
@@ -1430,6 +1605,7 @@ priv fn fm_emit_cube_voxel(
     } else {
         let bi: u64 = base_b + 0u64
         fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_DOWN, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
     if c_up {
@@ -1437,6 +1613,7 @@ priv fn fm_emit_cube_voxel(
     } else {
         let bi: u64 = base_b + 1u64
         fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_UP, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
     if c_north {
@@ -1444,6 +1621,7 @@ priv fn fm_emit_cube_voxel(
     } else {
         let bi: u64 = base_b + 2u64
         fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_NORTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
     if c_south {
@@ -1451,6 +1629,7 @@ priv fn fm_emit_cube_voxel(
     } else {
         let bi: u64 = base_b + 3u64
         fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_SOUTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
     if c_west {
@@ -1458,6 +1637,7 @@ priv fn fm_emit_cube_voxel(
     } else {
         let bi: u64 = base_b + 4u64
         fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_WEST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
     if c_east {
@@ -1465,29 +1645,32 @@ priv fn fm_emit_cube_voxel(
     } else {
         let bi: u64 = base_b + 5u64
         fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_EAST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
     scratch.culled_faces += culled
     scratch.total_quads += 6u32 - culled
 }
 
-/// Steady-state, zero-allocation fast mesher core (`@budget(max_heap_allocs: 0)`).
+/// Steady-state, zero-allocation fast mesher core (`@budget(max_heap_allocs: 0)`) with an
+/// optional parallel per-vertex `mc_Entity` `u16` sidecar stream (`scratch.entity_buckets`).
 ///
-/// Clears `scratch` (preserving capacity), skips all-air sections and empty rows, uses
-/// a shell-only pass when all `4,096` interior voxels are opaque full cubes, and appends
-/// packed 20-byte LE vertices directly into `scratch.buckets`. Callers must ensure each
-/// needed bucket in `scratch` already has sufficient reserved capacity (or call
-/// `mesh_section_fast`, which reserves once on cold buffers and delegates here).
-///
-/// Returns the total number of quads emitted across all 28 buckets.
+/// Leaves `FastTerrainVertex.pad_or_chunk_id` strictly set to `chunk_id`. When
+/// `emit_entities` is `false`, `scratch.entity_buckets` remain empty with zero sidecar writes.
+/// When `emit_entities` is `true`, callers must ensure each needed `scratch.entity_buckets[b]`
+/// has reserved capacity for `quads * 4` entries (or call `mesh_section_fast_with_entities`);
+/// block states missing from `state_mc_entity` receive `0u16`.
 @budget(max_heap_allocs: 0)
-pub fn mesh_section_fast_core(
+pub fn mesh_section_fast_core_with_entities(
     sec: PaddedSection18,
     table: BlockModelTable,
     chunk_id: u16,
+    emit_entities: bool,
+    state_mc_entity: [u16],
     mut scratch: MesherScratch,
 ) -> u32 {
     scratch.clear()
+    scratch.emit_mc_entity = emit_entities
     if sec.is_all_air() {
         return 0u32
     }
@@ -1506,42 +1689,48 @@ pub fn mesh_section_fast_core(
                 if (sec.flags[d_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
                     fm_emit_boundary_face(
                         sec, entries, d_nb + FM_STRIDE_Y,
-                        b.to_u32(), 0u32, a.to_u32(), FACE_DOWN, chunk_id, mut scratch,
+                        b.to_u32(), 0u32, a.to_u32(), FACE_DOWN, chunk_id,
+                        emit_entities, state_mc_entity, mut scratch,
                     )
                 }
                 let u_nb: u64 = 17u64 * FM_STRIDE_Y + (a + 1u64) * FM_STRIDE_Z + (b + 1u64)
                 if (sec.flags[u_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
                     fm_emit_boundary_face(
                         sec, entries, u_nb - FM_STRIDE_Y,
-                        b.to_u32(), 15u32, a.to_u32(), FACE_UP, chunk_id, mut scratch,
+                        b.to_u32(), 15u32, a.to_u32(), FACE_UP, chunk_id,
+                        emit_entities, state_mc_entity, mut scratch,
                     )
                 }
                 let n_nb: u64 = (a + 1u64) * FM_STRIDE_Y + (b + 1u64)
                 if (sec.flags[n_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
                     fm_emit_boundary_face(
                         sec, entries, n_nb + FM_STRIDE_Z,
-                        b.to_u32(), a.to_u32(), 0u32, FACE_NORTH, chunk_id, mut scratch,
+                        b.to_u32(), a.to_u32(), 0u32, FACE_NORTH, chunk_id,
+                        emit_entities, state_mc_entity, mut scratch,
                     )
                 }
                 let s_nb: u64 = (a + 1u64) * FM_STRIDE_Y + 17u64 * FM_STRIDE_Z + (b + 1u64)
                 if (sec.flags[s_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
                     fm_emit_boundary_face(
                         sec, entries, s_nb - FM_STRIDE_Z,
-                        b.to_u32(), a.to_u32(), 15u32, FACE_SOUTH, chunk_id, mut scratch,
+                        b.to_u32(), a.to_u32(), 15u32, FACE_SOUTH, chunk_id,
+                        emit_entities, state_mc_entity, mut scratch,
                     )
                 }
                 let w_nb: u64 = (a + 1u64) * FM_STRIDE_Y + (b + 1u64) * FM_STRIDE_Z
                 if (sec.flags[w_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
                     fm_emit_boundary_face(
                         sec, entries, w_nb + 1u64,
-                        0u32, a.to_u32(), b.to_u32(), FACE_WEST, chunk_id, mut scratch,
+                        0u32, a.to_u32(), b.to_u32(), FACE_WEST, chunk_id,
+                        emit_entities, state_mc_entity, mut scratch,
                     )
                 }
                 let e_nb: u64 = (a + 1u64) * FM_STRIDE_Y + (b + 1u64) * FM_STRIDE_Z + 17u64
                 if (sec.flags[e_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
                     fm_emit_boundary_face(
                         sec, entries, e_nb - 1u64,
-                        15u32, a.to_u32(), b.to_u32(), FACE_EAST, chunk_id, mut scratch,
+                        15u32, a.to_u32(), b.to_u32(), FACE_EAST, chunk_id,
+                        emit_entities, state_mc_entity, mut scratch,
                     )
                 }
                 b += 1u64
@@ -1578,7 +1767,11 @@ pub fn mesh_section_fast_core(
                     x += 1u64
                     continue
                 }
-                fm_emit_cube_voxel(sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32, chunk_id, mut scratch)
+                let eid: u16 = if emit_entities { fm_lookup_mc_entity(state_mc_entity, sid) } else { 0u16 }
+                fm_emit_cube_voxel(
+                    sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32,
+                    chunk_id, emit_entities, eid, mut scratch,
+                )
                 x += 1u64
             }
             z += 1u64
@@ -1588,6 +1781,63 @@ pub fn mesh_section_fast_core(
 
     fm_finalize_ranges(mut scratch)
     scratch.total_quads
+}
+
+/// Steady-state, zero-allocation fast mesher core (`@budget(max_heap_allocs: 0)`).
+///
+/// Clears `scratch` (preserving capacity), skips all-air sections and empty rows, uses
+/// a shell-only pass when all `4,096` interior voxels are opaque full cubes, and appends
+/// packed 20-byte LE vertices directly into `scratch.buckets`. Callers must ensure each
+/// needed bucket in `scratch` already has sufficient reserved capacity (or call
+/// `mesh_section_fast`, which reserves once on cold buffers and delegates here).
+///
+/// Returns the total number of quads emitted across all 28 buckets.
+@budget(max_heap_allocs: 0)
+pub fn mesh_section_fast_core(
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    chunk_id: u16,
+    mut scratch: MesherScratch,
+) -> u32 {
+    let empty: [u16; 1] = [0u16]
+    mesh_section_fast_core_with_entities(sec, table, chunk_id, false, empty[0u64..0u64], mut scratch)
+}
+
+/// Meshes `sec` using `table` with an optional parallel per-vertex `mc_Entity` `u16` sidecar
+/// (`scratch.entity_buckets`), leaving `FastTerrainVertex.pad_or_chunk_id` strictly set to
+/// `chunk_id`. Reserves cold vertex and (when `emit_entities` is `true`) sidecar buckets once
+/// and delegates emission to `mesh_section_fast_core_with_entities`.
+pub fn mesh_section_fast_with_entities(
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    chunk_id: u16,
+    emit_entities: bool,
+    state_mc_entity: [u16],
+    mut scratch: MesherScratch,
+) -> u32 {
+    if sec.is_all_air() || (sec.is_all_opaque_interior() && fm_all_halo_faces_opaque(sec)) {
+        return mesh_section_fast_core_with_entities(sec, table, chunk_id, emit_entities, state_mc_entity, mut scratch)
+    }
+    let need_verts: bool = !fm_has_worst_case_capacity(scratch)
+    let need_ents: bool = emit_entities && !fm_has_worst_case_entity_capacity(scratch)
+    if need_verts || need_ents {
+        let counts: [u32; 28] = fm_count_bucket_quads(sec, table)
+        scratch.clear()
+        let b: u64 = 0u64
+        while b < FAST_BUCKET_COUNT {
+            let qc: u64 = counts[b].to_u64()
+            let need: u64 = qc * FAST_QUAD_BYTES
+            if need > scratch.cap_bytes[b] {
+                scratch.buckets[b].reserve_u8(need)
+                scratch.cap_bytes[b] = need
+            }
+            if emit_entities {
+                fm_reserve_entity_bucket_idx(mut scratch, b, qc)
+            }
+            b += 1u64
+        }
+    }
+    mesh_section_fast_core_with_entities(sec, table, chunk_id, emit_entities, state_mc_entity, mut scratch)
 }
 
 /// Meshes `sec` using `table`, appending compact 20-byte LE vertices into `scratch`'s
@@ -1605,23 +1855,8 @@ pub fn mesh_section_fast(
     chunk_id: u16,
     mut scratch: MesherScratch,
 ) -> u32 {
-    if sec.is_all_air() || (sec.is_all_opaque_interior() && fm_all_halo_faces_opaque(sec)) {
-        return mesh_section_fast_core(sec, table, chunk_id, mut scratch)
-    }
-    if !fm_has_worst_case_capacity(scratch) {
-        let counts: [u32; 28] = fm_count_bucket_quads(sec, table)
-        scratch.clear()
-        let b: u64 = 0u64
-        while b < FAST_BUCKET_COUNT {
-            let need: u64 = counts[b].to_u64() * FAST_QUAD_BYTES
-            if need > scratch.cap_bytes[b] {
-                scratch.buckets[b].reserve_u8(need)
-                scratch.cap_bytes[b] = need
-            }
-            b += 1u64
-        }
-    }
-    mesh_section_fast_core(sec, table, chunk_id, mut scratch)
+    let empty: [u16; 1] = [0u16]
+    mesh_section_fast_with_entities(sec, table, chunk_id, false, empty[0u64..0u64], mut scratch)
 }
 
 // ---------------------------------------------------------------------------
@@ -2008,27 +2243,12 @@ pub fn apply_blended_biomes_to_section(
     true
 }
 
-/// Steady-state, zero-allocation hybrid section mesher (`@budget(max_heap_allocs: 0)`)
-/// combining the standard cube/fluid fast path with `MMDL2` custom/non-cube emission.
-///
-/// Clears `scratch` (preserving capacity) and visits every non-air interior voxel in
-/// one pass. Standard voxels (`(flags & VOXEL_FLAG_CUSTOM) == 0`) run the unchanged
-/// fast cube/fluid path reading `sec.biome_tint`. Custom voxels
-/// (`(flags & VOXEL_FLAG_CUSTOM) != 0`) delegate to `emit_mmdl2_state_quads` using
-/// `pack`, `blended_grass`/`blended_foliage`/`blended_water` at column `z * 16 + x`,
-/// real world coordinates `(origin_bx + x, origin_by + y, origin_bz + z)` (wrapping
-/// `i32` addition for negative and boundary coordinates), and `chunk_id`. When
-/// `pack.states.len() == 0`, `sec.is_all_air()`, or `sec` is all-opaque with no
-/// interior custom voxels, delegates directly to `mesh_section_fast_core` for
-/// byte-identical output and shell-only fast paths.
-///
-/// Callers must ensure each needed bucket in `scratch` already has sufficient reserved
-/// capacity (custom models can emit more than `FAST_MAX_QUADS_PER_BUCKET` quads in one
-/// bucket; use `mesh_section_fast_with_mmdl2` to count and reserve on cold buffers).
-/// Recomputes `quad_counts` and `ranges` across all 28 buckets and returns total quads
-/// emitted.
+/// Steady-state, zero-allocation hybrid section mesher core with an optional parallel
+/// per-vertex `mc_Entity` `u16` sidecar stream (`scratch.entity_buckets`).
+/// Leaves `FastTerrainVertex.pad_or_chunk_id` strictly set to `chunk_id` and preserves
+/// `FAST_MAT_POS_BIASED` in `material_bits` for `MMDL2` quads.
 @budget(max_heap_allocs: 0)
-pub fn mesh_section_fast_with_mmdl2_core(
+pub fn mesh_section_fast_with_mmdl2_core_with_entities(
     mut scratch: MesherScratch,
     sec: PaddedSection18,
     table: BlockModelTable,
@@ -2040,14 +2260,17 @@ pub fn mesh_section_fast_with_mmdl2_core(
     origin_by: i32,
     origin_bz: i32,
     chunk_id: u16,
+    emit_entities: bool,
+    state_mc_entity: [u16],
 ) -> u32 {
     if pack.states.len() == 0u64 || sec.is_all_air() {
-        return mesh_section_fast_core(sec, table, chunk_id, mut scratch)
+        return mesh_section_fast_core_with_entities(sec, table, chunk_id, emit_entities, state_mc_entity, mut scratch)
     }
     if sec.is_all_opaque_interior() && !fm_section_has_custom(sec) {
-        return mesh_section_fast_core(sec, table, chunk_id, mut scratch)
+        return mesh_section_fast_core_with_entities(sec, table, chunk_id, emit_entities, state_mc_entity, mut scratch)
     }
     scratch.clear()
+    scratch.emit_mc_entity = emit_entities
     let remaining_work: u64 = FAST_MAX_SECTION_CANDIDATE_QUADS
     let entries: [BlockAppearance] = table.entries.view_of()
 
@@ -2079,6 +2302,7 @@ pub fn mesh_section_fast_with_mmdl2_core(
                     x += 1u64
                     continue
                 }
+                let eid: u16 = if emit_entities { fm_lookup_mc_entity(state_mc_entity, sid) } else { 0u16 }
                 if (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
                     let col: u64 = z_col + x
                     let biome: Mmdl2BiomeColor = Mmdl2BiomeColor {
@@ -2092,7 +2316,7 @@ pub fn mesh_section_fast_with_mmdl2_core(
                         x.to_u32(), y_u32, z_u32,
                         wx, wy, wz,
                         biome, MMDL2_DEFAULT_MAX_H_OFFSET, MMDL2_DEFAULT_MAX_V_OFFSET,
-                        chunk_id, mut scratch, mut remaining_work,
+                        chunk_id, emit_entities, eid, mut scratch, mut remaining_work,
                     )
                     if scratch.overflowed {
                         scratch.clear()
@@ -2106,7 +2330,10 @@ pub fn mesh_section_fast_with_mmdl2_core(
                         return 0u32
                     }
                     remaining_work -= FACE_COUNT.to_u64()
-                    fm_emit_cube_voxel(sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32, chunk_id, mut scratch)
+                    fm_emit_cube_voxel(
+                        sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32,
+                        chunk_id, emit_entities, eid, mut scratch,
+                    )
                     if scratch.total_quads.to_u64() > FAST_MAX_VERTEX_QUADS {
                         scratch.clear()
                         scratch.overflowed = true
@@ -2122,6 +2349,99 @@ pub fn mesh_section_fast_with_mmdl2_core(
 
     fm_recompute_counts_and_ranges(mut scratch)
     scratch.total_quads
+}
+
+/// Steady-state, zero-allocation hybrid section mesher core (`@budget(max_heap_allocs: 0)`)
+/// combining the standard cube/fluid fast path with `MMDL2` custom/non-cube emission.
+/// Callers must ensure each needed bucket in `scratch` already has sufficient reserved
+/// capacity (use `mesh_section_fast_with_mmdl2` to count and reserve on cold buffers).
+/// Recomputes `quad_counts` and `ranges` across all 28 buckets and returns total quads
+/// emitted.
+@budget(max_heap_allocs: 0)
+pub fn mesh_section_fast_with_mmdl2_core(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    pack: Mmdl2Pack,
+    blended_grass: [u32; 256],
+    blended_foliage: [u32; 256],
+    blended_water: [u32; 256],
+    origin_bx: i32,
+    origin_by: i32,
+    origin_bz: i32,
+    chunk_id: u16,
+) -> u32 {
+    let empty: [u16; 1] = [0u16]
+    mesh_section_fast_with_mmdl2_core_with_entities(
+        mut scratch, sec, table, pack,
+        blended_grass, blended_foliage, blended_water,
+        origin_bx, origin_by, origin_bz, chunk_id, false, empty[0u64..0u64],
+    )
+}
+
+/// Checked hybrid section mesher with an explicit aggregate `max_quads` budget and an optional
+/// parallel per-vertex `mc_Entity` `u16` sidecar (`scratch.entity_buckets`).
+pub fn try_mesh_section_fast_with_mmdl2_with_budget_and_entities(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    pack: Mmdl2Pack,
+    blended_grass: [u32; 256],
+    blended_foliage: [u32; 256],
+    blended_water: [u32; 256],
+    origin_bx: i32,
+    origin_by: i32,
+    origin_bz: i32,
+    chunk_id: u16,
+    max_quads: u64,
+    emit_entities: bool,
+    state_mc_entity: [u16],
+) -> Option<u32> {
+    let cap: u64 = std.num.min<u64>(max_quads, FAST_MAX_VERTEX_QUADS)
+    if sec.is_all_air() {
+        return .Some(mesh_section_fast_with_entities(sec, table, chunk_id, emit_entities, state_mc_entity, mut scratch))
+    }
+    let has_custom: bool = pack.states.len() > 0u64 && fm_section_has_custom(sec)
+    if !has_custom && cap >= FM_SECTION_FACES_TOTAL.to_u64() {
+        return .Some(mesh_section_fast_with_entities(sec, table, chunk_id, emit_entities, state_mc_entity, mut scratch))
+    }
+    let counts: [u64; 28] = [0u64; 28]
+    if !fm_count_bucket_quads_with_mmdl2(
+        sec, table, pack, origin_bx, origin_by, origin_bz, cap, FAST_MAX_SECTION_CANDIDATE_QUADS, mut counts,
+    ) {
+        scratch.clear()
+        scratch.overflowed = true
+        return .None
+    }
+    scratch.clear()
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        let qc: u64 = counts[b]
+        let need: u64 = qc * FAST_QUAD_BYTES
+        if need > scratch.cap_bytes[b] {
+            scratch.buckets[b].reserve_u8(need)
+            scratch.cap_bytes[b] = need
+        }
+        if emit_entities {
+            fm_reserve_entity_bucket_idx(mut scratch, b, qc)
+        }
+        b += 1u64
+    }
+    let emitted: u32 = if has_custom {
+        mesh_section_fast_with_mmdl2_core_with_entities(
+            mut scratch, sec, table, pack,
+            blended_grass, blended_foliage, blended_water,
+            origin_bx, origin_by, origin_bz, chunk_id, emit_entities, state_mc_entity,
+        )
+    } else {
+        mesh_section_fast_core_with_entities(sec, table, chunk_id, emit_entities, state_mc_entity, mut scratch)
+    }
+    if scratch.overflowed || emitted.to_u64() > cap {
+        scratch.clear()
+        scratch.overflowed = true
+        return .None
+    }
+    .Some(emitted)
 }
 
 /// Checked hybrid section mesher enforcing an explicit aggregate `max_quads` emitted budget
@@ -2146,47 +2466,12 @@ pub fn try_mesh_section_fast_with_mmdl2_with_budget(
     chunk_id: u16,
     max_quads: u64,
 ) -> Option<u32> {
-    let cap: u64 = std.num.min<u64>(max_quads, FAST_MAX_VERTEX_QUADS)
-    if sec.is_all_air() {
-        return .Some(mesh_section_fast(sec, table, chunk_id, mut scratch))
-    }
-    let has_custom: bool = pack.states.len() > 0u64 && fm_section_has_custom(sec)
-    if !has_custom && cap >= FM_SECTION_FACES_TOTAL.to_u64() {
-        return .Some(mesh_section_fast(sec, table, chunk_id, mut scratch))
-    }
-    let counts: [u64; 28] = [0u64; 28]
-    if !fm_count_bucket_quads_with_mmdl2(
-        sec, table, pack, origin_bx, origin_by, origin_bz, cap, FAST_MAX_SECTION_CANDIDATE_QUADS, mut counts,
-    ) {
-        scratch.clear()
-        scratch.overflowed = true
-        return .None
-    }
-    scratch.clear()
-    let b: u64 = 0u64
-    while b < FAST_BUCKET_COUNT {
-        let need: u64 = counts[b] * FAST_QUAD_BYTES
-        if need > scratch.cap_bytes[b] {
-            scratch.buckets[b].reserve_u8(need)
-            scratch.cap_bytes[b] = need
-        }
-        b += 1u64
-    }
-    let emitted: u32 = if has_custom {
-        mesh_section_fast_with_mmdl2_core(
-            mut scratch, sec, table, pack,
-            blended_grass, blended_foliage, blended_water,
-            origin_bx, origin_by, origin_bz, chunk_id,
-        )
-    } else {
-        mesh_section_fast_core(sec, table, chunk_id, mut scratch)
-    }
-    if scratch.overflowed || emitted.to_u64() > cap {
-        scratch.clear()
-        scratch.overflowed = true
-        return .None
-    }
-    .Some(emitted)
+    let empty: [u16; 1] = [0u16]
+    try_mesh_section_fast_with_mmdl2_with_budget_and_entities(
+        mut scratch, sec, table, pack,
+        blended_grass, blended_foliage, blended_water,
+        origin_bx, origin_by, origin_bz, chunk_id, max_quads, false, empty[0u64..0u64],
+    )
 }
 
 /// Checked hybrid section mesher enforcing `FAST_MAX_SECTION_QUADS` (`64 MiB` vertex budget).
@@ -2246,6 +2531,58 @@ pub fn mesh_section_fast_with_mmdl2(
         mut scratch, sec, table, pack,
         blended_grass, blended_foliage, blended_water,
         origin_bx, origin_by, origin_bz, chunk_id,
+    ) {
+        .Some(total) => total,
+        .None => 0u32,
+    }
+}
+
+/// Checked hybrid section mesher enforcing `FAST_MAX_SECTION_QUADS` with an optional parallel
+/// per-vertex `mc_Entity` `u16` sidecar (`scratch.entity_buckets`).
+pub fn try_mesh_section_fast_with_mmdl2_with_entities(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    pack: Mmdl2Pack,
+    blended_grass: [u32; 256],
+    blended_foliage: [u32; 256],
+    blended_water: [u32; 256],
+    origin_bx: i32,
+    origin_by: i32,
+    origin_bz: i32,
+    chunk_id: u16,
+    emit_entities: bool,
+    state_mc_entity: [u16],
+) -> Option<u32> {
+    try_mesh_section_fast_with_mmdl2_with_budget_and_entities(
+        mut scratch, sec, table, pack,
+        blended_grass, blended_foliage, blended_water,
+        origin_bx, origin_by, origin_bz, chunk_id,
+        FAST_MAX_SECTION_QUADS, emit_entities, state_mc_entity,
+    )
+}
+
+/// Hybrid section mesher emitting standard cubes/fluids and `MMDL2` custom models plus an
+/// optional parallel per-vertex `mc_Entity` `u16` sidecar (`scratch.entity_buckets`).
+pub fn mesh_section_fast_with_mmdl2_with_entities(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    pack: Mmdl2Pack,
+    blended_grass: [u32; 256],
+    blended_foliage: [u32; 256],
+    blended_water: [u32; 256],
+    origin_bx: i32,
+    origin_by: i32,
+    origin_bz: i32,
+    chunk_id: u16,
+    emit_entities: bool,
+    state_mc_entity: [u16],
+) -> u32 {
+    match try_mesh_section_fast_with_mmdl2_with_entities(
+        mut scratch, sec, table, pack,
+        blended_grass, blended_foliage, blended_water,
+        origin_bx, origin_by, origin_bz, chunk_id, emit_entities, state_mc_entity,
     ) {
         .Some(total) => total,
         .None => 0u32,

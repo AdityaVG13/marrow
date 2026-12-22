@@ -234,6 +234,24 @@ pub const SHADER_STAGE_FBOS_COUNT: u64 = 27u64
 /// Exact byte size of one `QUERY_SHADER_STAGE_FBOS` payload (`27 * 4 = 108`).
 pub const SHADER_STAGE_FBOS_BYTES: u64 = 108u64
 
+/// Exact byte size of one `QUERY_SHADER_PACK_META` (`ShaderPackMetaWire`) payload (`4 * 4 = 16`).
+pub const SHADER_PACK_META_BYTES: u64 = 16u64
+
+/// Default `mc_Entity` ID for unmapped blocks (`0`, never `-1`).
+pub const MC_ENTITY_UNMAPPED: u16 = 0u16
+
+/// Byte offset of `water_entity_id: i32` inside a `ShaderPackMetaWire` payload.
+pub const SHADER_PACK_META_OFF_WATER_ENTITY_ID: u64 = 0u64
+
+/// Byte offset of `lava_entity_id: i32` inside a `ShaderPackMetaWire` payload.
+pub const SHADER_PACK_META_OFF_LAVA_ENTITY_ID: u64 = 4u64
+
+/// Byte offset of `block_map_epoch: u32` inside a `ShaderPackMetaWire` payload.
+pub const SHADER_PACK_META_OFF_BLOCK_MAP_EPOCH: u64 = 8u64
+
+/// Byte offset of `block_rule_count: u32` inside a `ShaderPackMetaWire` payload.
+pub const SHADER_PACK_META_OFF_BLOCK_RULE_COUNT: u64 = 12u64
+
 /// Terrain draw pass bit 0 for `HF_TERRAIN_DRAW_PASS_MASK`: opaque solid pass.
 pub const TERRAIN_PASS_BIT_SOLID: u32 = 1u32
 
@@ -1329,6 +1347,12 @@ pub const QUERY_SHADER_STATE: u64 = 14u64
 /// Query the exact `108 B` little-endian stage FBO table (`27` `u32` handles, `SHADER_STAGE_FBOS_BYTES`).
 pub const QUERY_SHADER_STAGE_FBOS: u64 = 15u64
 
+/// Query the exact `16 B` little-endian `ShaderPackMetaWire` payload (`SHADER_PACK_META_BYTES`).
+pub const QUERY_SHADER_PACK_META: u64 = 16u64
+
+/// Query the baked per-block-state little-endian `u16` `mc_Entity` lookup table for the active shader pack.
+pub const QUERY_SHADER_BLOCK_ENTITY_LUT: u64 = 17u64
+
 // ---------------------------------------------------------------------------
 // ChunkBuf byte offsets, capacities, and flags (256 KiB = 0x00000..0x3FFFF)
 // ---------------------------------------------------------------------------
@@ -1601,6 +1625,31 @@ pub struct ShaderStateWire {
     pub depthtex1: i32
     /// Dense table of `27` linked OpenGL program IDs indexed by `ShaderGbufferBridge.STAGE_*`.
     pub stage_programs: [i32; 27]
+}
+
+/// Decoded `16 B` `QUERY_SHADER_PACK_META` payload matching `HostCoreRuntime.pollShaderPackMeta`.
+/// Unmapped entity IDs are always encoded and decoded as `0` (never `-1`).
+@derive(Copy, Eq)
+pub struct ShaderPackMetaWire {
+    /// `mc_Entity` ID for `minecraft:water` (`0` when unmapped).
+    pub water_entity_id: i32
+    /// `mc_Entity` ID for `minecraft:lava` (`0` when unmapped).
+    pub lava_entity_id: i32
+    /// Monotonic counter incremented whenever the active pack block mapping changes.
+    pub block_map_epoch: u32
+    /// Total mapping rule count parsed from the active pack's `block.properties`.
+    pub block_rule_count: u32
+}
+
+/// Returns an empty `ShaderPackMetaWire` with all fields set to `0` (`MC_ENTITY_UNMAPPED`).
+@budget(max_heap_allocs: 0)
+pub fn ShaderPackMetaWire.empty() -> ShaderPackMetaWire {
+    ShaderPackMetaWire {
+        water_entity_id: MC_ENTITY_UNMAPPED.to_i32(),
+        lava_entity_id: MC_ENTITY_UNMAPPED.to_i32(),
+        block_map_epoch: 0u32,
+        block_rule_count: 0u32,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2347,6 +2396,41 @@ pub fn decode_shader_state_wire(raw: [u8]) -> Option<ShaderStateWire> {
     })
 }
 
+priv fn sanitize_mc_entity_i32(id: i32) -> i32 {
+    if id <= 0i32 { MC_ENTITY_UNMAPPED.to_i32() } else { id }
+}
+
+/// Encodes `meta` as a `16 B` little-endian `QUERY_SHADER_PACK_META` payload into `dst`.
+/// Clamps negative entity IDs to `0` (`MC_ENTITY_UNMAPPED`) so unmapped entries never emit `-1`.
+/// Returns `SHADER_PACK_META_BYTES` (`16`) on success, or `0` without mutating `dst` when `dst.len() < 16`.
+@budget(max_heap_allocs: 0)
+pub fn encode_shader_pack_meta_wire(meta: ShaderPackMetaWire, mut dst: [u8]) -> u64 {
+    if dst.len() < SHADER_PACK_META_BYTES {
+        return 0u64
+    }
+    put_i32_le(mut dst, SHADER_PACK_META_OFF_WATER_ENTITY_ID, sanitize_mc_entity_i32(meta.water_entity_id))
+    put_i32_le(mut dst, SHADER_PACK_META_OFF_LAVA_ENTITY_ID, sanitize_mc_entity_i32(meta.lava_entity_id))
+    put_u32_le(mut dst, SHADER_PACK_META_OFF_BLOCK_MAP_EPOCH, meta.block_map_epoch)
+    put_u32_le(mut dst, SHADER_PACK_META_OFF_BLOCK_RULE_COUNT, meta.block_rule_count)
+    SHADER_PACK_META_BYTES
+}
+
+/// Decodes an exact `16 B` little-endian `QUERY_SHADER_PACK_META` payload from `raw`.
+/// Normalizes negative entity IDs to `0` (`MC_ENTITY_UNMAPPED`, never `-1`).
+/// Returns `.None` when `raw.len() != SHADER_PACK_META_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn decode_shader_pack_meta_wire(raw: [u8]) -> Option<ShaderPackMetaWire> {
+    if raw.len() != SHADER_PACK_META_BYTES {
+        return .None
+    }
+    .Some(ShaderPackMetaWire {
+        water_entity_id: sanitize_mc_entity_i32(get_i32_le(raw, SHADER_PACK_META_OFF_WATER_ENTITY_ID)),
+        lava_entity_id: sanitize_mc_entity_i32(get_i32_le(raw, SHADER_PACK_META_OFF_LAVA_ENTITY_ID)),
+        block_map_epoch: get_u32_le(raw, SHADER_PACK_META_OFF_BLOCK_MAP_EPOCH),
+        block_rule_count: get_u32_le(raw, SHADER_PACK_META_OFF_BLOCK_RULE_COUNT),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Inline unit tests
 // ---------------------------------------------------------------------------
@@ -2458,7 +2542,8 @@ test "checks core ABI constants and HostFrame layout" {
     assert CMD_SET_PLAYER_SLOT == 26u16 && CMD_MARK_SECTION_DIRTY == 31u16 && CMD_WRAP == 0xFFFFu16
     assert BMOD_OP_ABI_VER == 0u64 && BMOD_OP_HOOKS_MASK == 6u64 && BMOD_OP_EXPORT_VTBL == 7u64
     assert ABI_SCHEMA_HASH == 0xDDF946659267068Cu64
-    assert QUERY_BOOT_US == 1u64 && QUERY_UI_TREE_JSON == 6u64 && QUERY_CMD_TREE == 12u64 && QUERY_ABI_SCHEMA_HASH == 13u64 && QUERY_SHADER_STATE == 14u64 && QUERY_SHADER_STAGE_FBOS == 15u64
+    assert QUERY_BOOT_US == 1u64 && QUERY_UI_TREE_JSON == 6u64 && QUERY_CMD_TREE == 12u64 && QUERY_ABI_SCHEMA_HASH == 13u64 && QUERY_SHADER_STATE == 14u64 && QUERY_SHADER_STAGE_FBOS == 15u64 && QUERY_SHADER_PACK_META == 16u64 && QUERY_SHADER_BLOCK_ENTITY_LUT == 17u64
+    assert SHADER_PACK_META_BYTES == 16u64 && MC_ENTITY_UNMAPPED == 0u16
     assert CMD_SYNTH_MOUSE == 36u16 && CMD_SYNTH_MOUSE_BYTES == 16u64
     assert CMD_CHUNK_FORCE == 37u16 && CMD_CHUNK_FORCE_BYTES == 16u64
     assert SHADER_STATE_STAGE_COUNT == 27u64 && SHADER_STATE_WIRE_BYTES == 124u64
@@ -3511,14 +3596,15 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
     }
     assert cmds[31] == 0xFFFFu16
 
-    let queries: [u64; 15] = [
+    let queries: [u64; 17] = [
         QUERY_BOOT_US, QUERY_LAST_ERROR, QUERY_MOD_LIST_JSON, QUERY_CLASS_PATCH,
         QUERY_ASSET_BYTES, QUERY_UI_TREE_JSON, QUERY_CLOT_SECTION, QUERY_BIN_SUBTABLE,
         QUERY_ASSET_LIST, QUERY_MODEL_QUADS, QUERY_COLUMN_HEIGHT, QUERY_CMD_TREE,
-        QUERY_ABI_SCHEMA_HASH, QUERY_SHADER_STATE, QUERY_SHADER_STAGE_FBOS
+        QUERY_ABI_SCHEMA_HASH, QUERY_SHADER_STATE, QUERY_SHADER_STAGE_FBOS,
+        QUERY_SHADER_PACK_META, QUERY_SHADER_BLOCK_ENTITY_LUT
     ]
     assert_unique_u64(queries)
-    for i in 0..15u64 {
+    for i in 0..17u64 {
         assert queries[i] == i + 1u64
     }
 

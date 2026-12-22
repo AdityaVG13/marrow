@@ -424,6 +424,7 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *DeleteVertexArrays)(GLsizei, const GLuint *);
     void (MSYS_GLAPI *BindVertexArray)(GLuint);
     void (MSYS_GLAPI *EnableVertexAttribArray)(GLuint);
+    void (MSYS_GLAPI *DisableVertexAttribArray)(GLuint);
     void (MSYS_GLAPI *VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
     void (MSYS_GLAPI *VertexAttribIPointer)(GLuint, GLint, GLenum, GLsizei, const void *);
     void (MSYS_GLAPI *VertexAttribDivisor)(GLuint, GLuint);
@@ -2855,6 +2856,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(DeleteVertexArrays);
     LOAD_GL(BindVertexArray);
     LOAD_GL(EnableVertexAttribArray);
+    LOAD_GL(DisableVertexAttribArray);
     LOAD_GL(VertexAttribPointer);
     LOAD_GL(VertexAttribIPointer);
     LOAD_GL(VertexAttribDivisor);
@@ -6316,6 +6318,76 @@ uint32_t msys_gl_create_terrain_vertex20_vao(uint32_t vbo, uint32_t ebo) {
         return 0u;
     }
     return (uint32_t)vao;
+}
+
+// Attaches (vbo != 0) or detaches (vbo == 0) a separate packed u16 mc_Entity
+// sidecar VBO at generic vertex attribute location 5 on `vao`, leaving the
+// 20-byte TerrainVertex20 stream and its offset-6 pos_pad/chunk_id untouched.
+// Uses float-converting glVertexAttribPointer (GL_FALSE) so shaderpacks reading
+// `layout(location = 5) in vec4 mc_Entity` observe vec4(float(id), 0, 0, 1).
+// Returns 1 on success, or 0 if GL is unavailable, vao is 0, or a GL error occurred.
+int32_t msys_gl_bind_terrain_entity_vbo(uint32_t vao, uint32_t vbo) {
+    if (!g_gl.ready || vao == 0u || !g_gl.GetError || !g_gl.BindVertexArray) {
+        return 0;
+    }
+    if (vbo != 0u) {
+        if (!g_gl.BindBuffer || !g_gl.EnableVertexAttribArray || !g_gl.VertexAttribPointer) {
+            return 0;
+        }
+    } else if (!g_gl.DisableVertexAttribArray) {
+        return 0;
+    }
+
+    GLuint prev_vao = msys_cache_peek_u32(
+        MSYS_GLC_VAO, GL_VERTEX_ARRAY_BINDING, &g_gl_cache.vao
+    );
+    GLuint prev_vbo = 0u;
+    if (vbo != 0u) {
+        prev_vbo = msys_cache_peek_u32(
+            MSYS_GLC_ARRAY_BUF, GL_ARRAY_BUFFER_BINDING, &g_gl_cache.array_buf
+        );
+    }
+
+    int vao_changed = 0;
+    int vbo_changed = 0;
+    GLenum err = GL_NO_ERROR;
+
+    msys_drain_errors();
+    if ((GLuint)vao != prev_vao) {
+        g_gl.BindVertexArray((GLuint)vao);
+        vao_changed = 1;
+        err = msys_gl_take_error();
+    }
+    if (err == GL_NO_ERROR && vbo != 0u) {
+        if ((GLuint)vbo != prev_vbo) {
+            g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)vbo);
+            vbo_changed = 1;
+            err = msys_gl_take_error();
+        }
+        if (err == GL_NO_ERROR) {
+            g_gl.EnableVertexAttribArray(5);
+            g_gl.VertexAttribPointer(5, 1, GL_UNSIGNED_SHORT, GL_FALSE, 2, (const void *)(uintptr_t)0);
+            if (g_gl.VertexAttribDivisor) {
+                g_gl.VertexAttribDivisor(5, 0);
+            }
+            err = msys_gl_take_error();
+        }
+    } else if (err == GL_NO_ERROR) {
+        g_gl.DisableVertexAttribArray(5);
+        err = msys_gl_take_error();
+    }
+
+    if (vao_changed) {
+        g_gl.BindVertexArray(prev_vao);
+    }
+    if (vbo_changed) {
+        g_gl.BindBuffer(GL_ARRAY_BUFFER, prev_vbo);
+    }
+    if (err != GL_NO_ERROR) {
+        msys_drain_errors();
+        return 0;
+    }
+    return 1;
 }
 
 void msys_gl_draw_chunk_quads(
