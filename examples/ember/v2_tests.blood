@@ -16,7 +16,7 @@ priv fn v2t_budget_on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_on_client_tick() -> bool needs { marrow.Core, marrow.Input } {
+priv fn v2t_budget_on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.WorldWrite } {
     on_client_tick_v2()
 }
 
@@ -2643,4 +2643,509 @@ test "ember_v2_on_world_load_clears_forge_placement_mask_and_screen" {
     assert marrow.sim_port_get(sim, kb_f).is_none()
     assert marrow.sim_port_get(sim, kb_u).is_none()
     assert marrow.sim_port_get(sim, kb_d).is_none()
+}
+
+priv fn v2t_has_log(s: marrow.SimState, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.logs.len() {
+        let (_lvl, msg) = s.logs[i]
+        if msg == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn v2t_copy_save_blob(
+    src: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    dst: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    key: u64,
+) -> bool {
+    let copied: Option<Vec<u8>> = std.sync.Shared.with_mutex<marrow.SimState, Option<Vec<u8>>>(src, |mut s: marrow.SimState| -> Option<Vec<u8>> {
+        match s.save_blobs.get_view(key) {
+            .Some(v) => {
+                let out: Vec<u8> = Vec.with_capacity<u8>(v.len())
+                let i: u64 = 0u64
+                while i < v.len() {
+                    out.push(v[i])
+                    i += 1u64
+                }
+                .Some(move out)
+            }
+            .None => .None,
+        }
+    })
+    match copied {
+        .Some(bytes) => {
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(dst, |mut s: marrow.SimState| {
+                let _ = s.save_blobs.insert(key, move bytes)
+            })
+            true
+        }
+        .None => false,
+    }
+}
+
+test "ember_v2_world_load_resets_forge_tank_and_screen_preserving_config_and_meshes" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 8.0f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "#38BDF8")
+        let _ = s.config.insert(EMBER_FLUID_TINT_CFG_KEY.clone(), "#A855F7")
+    })
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 4.0f64, y: 65.0f64, z: 12.0f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    })
+
+    let ev_a: marrow.EventContext = marrow.event_context_empty()
+    ev_a.hook_id = 20u16
+    ev_a.dim = 0i32
+    ev_a.x = 4i32
+    ev_a.y = 64i32
+    ev_a.z = 8i32
+    ev_a.player_id = 1u32
+    ev_a.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev_a)
+
+    // Initialize, upload GPU mesh handles, open F10 HUD, place forge A, and populate contents + active progress.
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        let _: u32 = on_world_render_instanced()
+        assert on_block_place()
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 8i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, 100i64, false) == 100i64
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 8i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, ember_fluid_port_hash(), 0u32, 750i64, false) == 750i64
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 8i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 3i64, false) == 3i64
+        let _: u64 = on_server_tick()
+    }
+
+    let ev_open: marrow.EventContext = ev_a
+    ev_open.hook_id = 22u16
+    marrow.sim_set_event_context(sim, ev_open)
+    let mesh_f: u32 = 0u32
+    let mesh_p: u32 = 0u32
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact()
+        // Seed remaining forge output, active fuel burn, fuel slot, and HUD/advancement state.
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                box_val.state.state.hud_open = true
+                let _: i64 = resource.Inventory.insert_at(mut box_val.state.forge.inv, SLOT_OUTPUT, ingot_key(), 2i64, false)
+                let _: bool = storage.ContainerSession.set_slot(
+                    mut box_val.state.screen.session,
+                    FORGE_GUI_SLOT_FUEL,
+                    storage.SlotStack.new(emberite_ore_key().bits, 4i32, 64i32, 0u32),
+                )
+                box_val.state.screen.fuel_burn = 55u32
+                box_val.state.screen.fuel_burn_max = FORGE_FUEL_BURN_TICKS
+                box_val.state.screen.last_clicked_slot = 1i32
+                box_val.state.smelted_total = 1u64
+                box_val.state.active_toast_ticks = 40u32
+                let _: bool = progress.PlayerProgress.grant_criterion(
+                    mut box_val.state.adv_progress,
+                    box_val.state.adv_tree,
+                    ADV_FIRST_SPARK,
+                    0u8,
+                    1u64,
+                )
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        let before: EmberLiveSnapshot = live_state_snapshot()
+        assert before.forge_energy > 0i64
+        assert before.forge_fluid_mb == 750i64
+        assert before.forge_input_count == 3i64
+        assert before.forge_output_count == 2i64
+        assert before.forge_progress == 1u32
+        assert before.forge_screen_open
+        assert before.smelted_total == 1u64
+        assert before.adv_first_spark_done
+        assert before.forge_mesh_id != 0u32 && before.pedestal_mesh_id != 0u32
+        mesh_f = before.forge_mesh_id
+        mesh_p = before.pedestal_mesh_id
+    }
+
+    // Load a fresh world while Ember remains initialized; PortBus resets and no save blobs exist.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.port_bus = marrow.SimPortBus.new()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_load()
+        let after: EmberLiveSnapshot = live_state_snapshot()
+        assert after.present && after.initialized
+        assert !after.forge_placed && !after.forge_screen_open
+        assert after.forge_energy == 0i64
+        assert after.forge_fluid_mb == 0i64
+        assert after.forge_fluid_cap_mb == FORGE_FLUID_CAP_MB
+        assert after.forge_input_count == 0i64
+        assert after.forge_output_count == 0i64
+        assert after.forge_progress == 0u32
+        assert after.forge_total_ticks == 0u32
+        assert after.smelted_total == 0u64
+        assert !after.adv_first_spark_done
+        assert after.pending_toasts == 0u64
+        assert after.active_toast_ticks == 0u32
+        assert after.particles_alive == 0u32
+        // Config, HUD open flag, fluid tint, and GPU mesh handles survive.
+        assert after.slash_rgba == 0x38BDF8FFu32
+        assert after.fluid_tint_rgba == 0xA855F7FFu32
+        assert after.hud_open
+        assert after.forge_mesh_id == mesh_f
+        assert after.pedestal_mesh_id == mesh_p
+
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.forge.active_recipe == -1i32
+                assert box_val.state.forge.energy_paid == 0i64
+                assert box_val.state.screen.fuel_burn == 0u32
+                assert box_val.state.screen.fuel_burn_max == 0u32
+                assert box_val.state.screen.fluid_mb == 0i64
+                assert box_val.state.screen.last_clicked_slot == -1i32
+                assert box_val.state.screen.fluid_tint_rgba == 0xA855F7FFu32
+                assert storage.SlotStack.is_empty(storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_FUEL))
+                assert box_val.state.meshes_tried
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+
+    // Placing forge B in the new world and ticking yields a completely empty forge with no phantom fuel burn.
+    let ev_b: marrow.EventContext = ev_a
+    ev_b.x = 20i32
+    ev_b.z = -12i32
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place()
+        let _: u64 = on_server_tick()
+        let snap_b: EmberLiveSnapshot = live_state_snapshot()
+        assert snap_b.forge_placed && snap_b.forge_energy == 0i64 && snap_b.forge_fluid_mb == 0i64
+        assert snap_b.forge_input_count == 0i64 && snap_b.forge_output_count == 0i64 && snap_b.forge_progress == 0u32
+    }
+
+    // Even if forge B was broken prior to WorldLoad (forge_placed == false), leftover contents still reset.
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 20i32, 64i32, -12i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, 100i64, false) == 100i64
+        let _: u64 = on_server_tick()
+        assert live_state_snapshot().forge_energy == 100i64
+    }
+    let ev_brk: marrow.EventContext = ev_b
+    ev_brk.hook_id = 21u16
+    marrow.sim_set_event_context(sim, ev_brk)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_break()
+        assert !live_state_snapshot().forge_placed
+        assert on_world_load()
+        assert live_state_snapshot().forge_energy == 0i64
+    }
+}
+
+test "ember_v2_command_settings_persist_in_save_blob_across_fresh_runtime" {
+    // Runtime 1: no external overrides; set color and smelt ticks via /ember commands.
+    let sim1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim1)
+
+    provide { marrow.SimHostV2(sim1) } {
+        on_init()
+    }
+    marrow.sim_set_command_text(sim1, "/ember color blue")
+    provide { marrow.SimHostV2(sim1) } {
+        assert on_command_exec()
+    }
+    marrow.sim_set_command_text(sim1, "/ember smelt 40")
+    provide { marrow.SimHostV2(sim1) } {
+        assert on_command_exec()
+    }
+    let dirty1: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim1, |mut s: marrow.SimState| -> bool {
+        s.save_dirty
+    })
+    assert dirty1
+
+    // Runtime 2: brand-new runtime with empty config; only the persisted save blob survives.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim2) } { on_shutdown() }
+        marrow.sim_close(move sim2)
+    }
+    assert v2t_copy_save_blob(sim1, sim2, EMBER_CMD_SAVE_KEY)
+    provide { marrow.SimHostV2(sim1) } {
+        on_shutdown()
+    }
+
+    provide { marrow.SimHostV2(sim2) } {
+        on_init()
+        // Before WorldLoad, defaults remain active because config is empty.
+        assert live_state_snapshot().slash_rgba == DEFAULT_SLASH_RGBA
+        assert v2_read_forge_smelt_ticks_cfg() == FORGE_SMELT_TICKS
+        // WorldLoad restores both overrides from EMBER_CMD_SAVE_KEY.
+        assert on_world_load()
+        assert live_state_snapshot().slash_rgba == 0x3B82F6FFu32
+        assert marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "") == "#3B82F6"
+        assert marrow.Save.cfg_get(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "") == "40"
+        assert v2_read_forge_smelt_ticks_cfg() == 40u32
+        on_hud_2d()
+        assert live_state_snapshot().slash_rgba == 0x3B82F6FFu32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        s.logs.clear()
+    })
+    marrow.sim_set_command_text(sim2, "/ember info")
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_command_exec()
+    }
+    let info_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim2, |mut s: marrow.SimState| -> bool {
+        !s.save_dirty && v2t_has_log(s, "ember: slash=#3B82F6 smelt_ticks=40")
+    })
+    assert info_ok
+
+    // Switching to another world with its own blob updates command-owned overrides;
+    // switching to a fresh world with no blob clears them back to defaults.
+    let world_b_blob: Vec<u8> = ehk_encode_cmd_settings(EmberCmdSettings {
+        has_color: true
+        slash_rgba: 0x11223380u32
+        has_smelt_ticks: true
+        smelt_ticks: 20u32
+    })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        let _ = s.save_blobs.insert(EMBER_CMD_SAVE_KEY, move world_b_blob)
+    })
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_world_load()
+        assert live_state_snapshot().slash_rgba == 0x11223380u32
+        assert v2_read_forge_smelt_ticks_cfg() == 20u32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        let _ = s.save_blobs.remove(EMBER_CMD_SAVE_KEY)
+    })
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_world_load()
+        assert live_state_snapshot().slash_rgba == DEFAULT_SLASH_RGBA
+        assert v2_read_forge_smelt_ticks_cfg() == FORGE_SMELT_TICKS
+    }
+
+    // Single-field updates merge without clobbering the other saved field.
+    let only_color: Vec<u8> = ehk_encode_cmd_settings(EmberCmdSettings {
+        has_color: true
+        slash_rgba: 0x22C55EFFu32
+        has_smelt_ticks: false
+        smelt_ticks: 0u32
+    })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| {
+        let _ = s.save_blobs.insert(EMBER_CMD_SAVE_KEY, move only_color)
+    })
+    marrow.sim_set_command_text(sim2, "/ember smelt 15")
+    provide { marrow.SimHostV2(sim2) } {
+        assert on_command_exec()
+        let decoded: Option<EmberCmdSettings> = ehk_load_cmd_settings()
+        assert decoded is .Some(cfg) && cfg.has_color && cfg.slash_rgba == 0x22C55EFFu32 && cfg.has_smelt_ticks && cfg.smelt_ticks == 15u32
+    }
+
+    // Direct apply_ember_color_v2 also updates the persisted blob while preserving smelt ticks.
+    let tmp_st: EmberV2State = EmberV2State.new()
+    provide { marrow.SimHostV2(sim2) } {
+        assert apply_ember_color_v2(mut tmp_st, "/ember color #F59E0B")
+        let decoded: Option<EmberCmdSettings> = ehk_load_cmd_settings()
+        assert decoded is .Some(cfg) && cfg.has_color && cfg.slash_rgba == 0xF59E0BFFu32 && cfg.has_smelt_ticks && cfg.smelt_ticks == 15u32
+    }
+
+    // Runtime 3: explicit external overrides take precedence on WorldLoad while unset keys still restore.
+    let sim3: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim3) } { on_shutdown() }
+        marrow.sim_close(move sim3)
+    }
+    assert v2t_copy_save_blob(sim2, sim3, EMBER_CMD_SAVE_KEY)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim3, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "#EF4444")
+    })
+    provide { marrow.SimHostV2(sim3) } {
+        on_init()
+        assert on_world_load()
+        assert live_state_snapshot().slash_rgba == 0xEF4444FFu32
+        assert v2_read_forge_smelt_ticks_cfg() == 15u32
+    }
+    // Overriding externally set color via /ember color then moving to a fresh world restores the external value.
+    marrow.sim_set_command_text(sim3, "/ember color blue")
+    provide { marrow.SimHostV2(sim3) } {
+        assert on_command_exec()
+        assert live_state_snapshot().slash_rgba == 0x3B82F6FFu32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim3, |mut s: marrow.SimState| {
+        let _ = s.save_blobs.remove(EMBER_CMD_SAVE_KEY)
+    })
+    provide { marrow.SimHostV2(sim3) } {
+        assert on_world_load()
+        assert live_state_snapshot().slash_rgba == 0xEF4444FFu32
+        assert v2_read_forge_smelt_ticks_cfg() == FORGE_SMELT_TICKS
+    }
+
+    // Runtime 4: WorldLoad before on_init restores config without allocating live state; corrupt blobs are ignored.
+    let sim4: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim4)
+    assert v2t_copy_save_blob(sim2, sim4, EMBER_CMD_SAVE_KEY)
+    provide { marrow.SimHostV2(sim4) } {
+        assert !on_world_load()
+        assert !live_state_snapshot().present
+        assert marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "") == "#F59E0B"
+        assert v2_read_forge_smelt_ticks_cfg() == 15u32
+    }
+
+    // Malformed blobs fail closed without throwing or returning partial data.
+    let bad_raw: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    assert ehk_decode_cmd_settings(bad_raw) is .None
+    let wrong_schema: Vec<u8> = save.encode_blob(WORLD_SCHEMA_HASH, EHK_CMD_SAVE_VERSION, [0u8; 12], false)
+    assert ehk_decode_cmd_settings(wrong_schema.view_of()) is .None
+    let wrong_ver: Vec<u8> = save.encode_blob(EMBER_CMD_SAVE_KEY, 99u32, [0u8; 12], false)
+    assert ehk_decode_cmd_settings(wrong_ver.view_of()) is .None
+    let bad_flags_p: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut bad_flags_p, 0u64, 0x80u32)
+    let bad_flags: Vec<u8> = save.encode_blob(EMBER_CMD_SAVE_KEY, EHK_CMD_SAVE_VERSION, bad_flags_p, false)
+    assert ehk_decode_cmd_settings(bad_flags.view_of()) is .None
+    let bad_smelt_p: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut bad_smelt_p, 0u64, EHK_CMD_FLAG_SMELT_TICKS)
+    wire.put_u32_le(mut bad_smelt_p, 8u64, 0u32)
+    let bad_smelt: Vec<u8> = save.encode_blob(EMBER_CMD_SAVE_KEY, EHK_CMD_SAVE_VERSION, bad_smelt_p, false)
+    assert ehk_decode_cmd_settings(bad_smelt.view_of()) is .None
+    let sim5: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim5) } { on_shutdown() }
+        marrow.sim_close(move sim5)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim5, |mut s: marrow.SimState| {
+        let _ = s.save_blobs.insert(EMBER_CMD_SAVE_KEY, [0x01u8, 0x02u8, 0x03u8])
+    })
+    provide { marrow.SimHostV2(sim5) } {
+        on_init()
+        assert on_world_load()
+        assert live_state_snapshot().slash_rgba == DEFAULT_SLASH_RGBA
+        assert v2_read_forge_smelt_ticks_cfg() == FORGE_SMELT_TICKS
+    }
+}
+
+test "ember_v2_escape_closes_open_forge_screen_only_on_rising_edge" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 8.0f64 })
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+    }
+
+    // 1. Tapping Escape when the forge screen is closed does not close an unrelated host screen.
+    marrow.sim_set_gui_screen(sim, true, 99u32)
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_client_tick()
+        assert !live_state_snapshot().forge_screen_open
+    }
+    let foreign_still_open: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.gui_screen_open && s.gui_screen_id == 99u32
+    })
+    assert foreign_still_open
+
+    // 2. Opening the forge screen while Escape is still held does not immediately close it (rising edge required).
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 22u16
+    ev.dim = 0i32
+    ev.x = 4i32
+    ev.y = 64i32
+    ev.z = 8i32
+    ev.player_id = 1u32
+    ev.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev)
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact()
+        assert !on_client_tick()
+        on_hud_2d()
+        assert live_state_snapshot().forge_screen_open
+    }
+    let drawn_open: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.tree.len() {
+            if s.tree[i].id == "ember.forge.panel" {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+    assert drawn_open
+
+    // 3. Releasing Escape leaves the screen open; tapping Escape in on_client_tick closes it and host screen.
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_client_tick()
+        assert live_state_snapshot().forge_screen_open
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.surfaces.clear()
+        s.glyphs.clear()
+        s.tree.clear()
+    })
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_client_tick()
+        assert !live_state_snapshot().forge_screen_open
+        on_hud_2d()
+    }
+    let closed_clean: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let has_panel: bool = false
+        let i: u64 = 0u64
+        while i < s.tree.len() {
+            if s.tree[i].id == "ember.forge.panel" {
+                has_panel = true
+            }
+            i += 1u64
+        }
+        !has_panel && !s.gui_screen_open && s.gui_screen_id == 0u32 && s.cursor_grabbed
+    })
+    assert closed_clean
+
+    // 4. Tapping Escape directly before on_hud_2d dismisses the GUI immediately and flushes host close on next tick.
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_client_tick()
+    }
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact()
+        assert live_state_snapshot().forge_screen_open
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.surfaces.clear()
+        s.glyphs.clear()
+        s.tree.clear()
+    })
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        assert !live_state_snapshot().forge_screen_open
+        assert !on_client_tick()
+    }
+    let closed_via_hud: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.tree.len() == 0u64 && !s.gui_screen_open && s.gui_screen_id == 0u32
+    })
+    assert closed_via_hud
+
+    // 5. Re-interacting after closing via Escape works cleanly.
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_client_tick()
+        assert on_block_interact()
+        assert live_state_snapshot().forge_screen_open
+    }
 }

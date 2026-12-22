@@ -49,6 +49,17 @@ pub const EMBER_FORGE_SMELT_TICKS_MIN: u32 = 1u32
 /// Maximum allowed `ember.forge_smelt_ticks` override (`12,000` ticks).
 pub const EMBER_FORGE_SMELT_TICKS_MAX: u32 = 12000u32
 
+/// Dedicated `marrow.Save` blob key and schema hash persisting `/ember color` and
+/// `/ember smelt` overrides across world loads and runtime restarts (`"EMBCMD01"`).
+pub const EMBER_CMD_SAVE_KEY: u64 = 0x454D_4243_4D44_3031u64
+
+priv const EHK_CMD_SAVE_VERSION: u32 = 1u32
+priv const EHK_CMD_PAYLOAD_BYTES: u64 = 12u64
+priv const EHK_CMD_BLOB_MAX_BYTES: u64 = 128u64
+priv const EHK_CMD_FLAG_COLOR: u32 = 1u32 << 0u32
+priv const EHK_CMD_FLAG_SMELT_TICKS: u32 = 1u32 << 1u32
+priv const EHK_CMD_FLAG_MASK: u32 = EHK_CMD_FLAG_COLOR | EHK_CMD_FLAG_SMELT_TICKS
+
 /// Default internal Molten Ember tank capacity for an `EmberForge` in millibuckets (`4,000 mB`).
 pub const FORGE_FLUID_CAP_MB: i64 = 4000i64
 
@@ -305,8 +316,105 @@ pub fn parse_ember_color_command(line: str) -> Option<u32> {
     }
 }
 
-/// Applies `/ember color <hex>` to `st`, persists it via `marrow.Save.cfg_set`,
-/// marks save state dirty, and logs the update. Returns `true` when applied.
+@derive(Copy, Eq)
+priv struct EmberCmdSettings {
+    pub has_color: bool = false
+    pub slash_rgba: u32 = 0u32
+    pub has_smelt_ticks: bool = false
+    pub smelt_ticks: u32 = 0u32
+}
+
+priv fn ehk_encode_cmd_settings(cfg: EmberCmdSettings) -> Vec<u8> {
+    let flags: u32 = 0u32
+    let rgba: u32 = 0u32
+    let ticks: u32 = 0u32
+    if cfg.has_color {
+        flags = flags | EHK_CMD_FLAG_COLOR
+        rgba = cfg.slash_rgba
+    }
+    if cfg.has_smelt_ticks {
+        flags = flags | EHK_CMD_FLAG_SMELT_TICKS
+        ticks = cfg.smelt_ticks
+    }
+    let raw: [u8; 12] = [0u8; 12]
+    wire.put_u32_le(mut raw, 0u64, flags)
+    wire.put_u32_le(mut raw, 4u64, rgba)
+    wire.put_u32_le(mut raw, 8u64, ticks)
+    save.encode_blob(EMBER_CMD_SAVE_KEY, EHK_CMD_SAVE_VERSION, raw, false)
+}
+
+priv fn ehk_decode_cmd_settings(raw: [u8]) -> Option<EmberCmdSettings> {
+    let dec: save.DecodedBlob = match (try save.decode_blob(raw, EHK_CMD_PAYLOAD_BYTES.to_u32())) {
+        .Ok { value } => move value,
+        .Err { .. } => return .None,
+    }
+    if dec.schema_hash != EMBER_CMD_SAVE_KEY || dec.schema_version != EHK_CMD_SAVE_VERSION {
+        return .None
+    }
+    let p: [u8] = dec.payload.view_of()
+    if p.len() != EHK_CMD_PAYLOAD_BYTES {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(p, 0u64)
+    if (flags & (~EHK_CMD_FLAG_MASK)) != 0u32 {
+        return .None
+    }
+    let has_color: bool = (flags & EHK_CMD_FLAG_COLOR) != 0u32
+    let has_smelt_ticks: bool = (flags & EHK_CMD_FLAG_SMELT_TICKS) != 0u32
+    let raw_rgba: u32 = wire.get_u32_le(p, 4u64)
+    let raw_ticks: u32 = wire.get_u32_le(p, 8u64)
+    if (!has_color && raw_rgba != 0u32) || (!has_smelt_ticks && raw_ticks != 0u32) {
+        return .None
+    }
+    if has_smelt_ticks && (raw_ticks < EMBER_FORGE_SMELT_TICKS_MIN || raw_ticks > EMBER_FORGE_SMELT_TICKS_MAX) {
+        return .None
+    }
+    .Some(EmberCmdSettings {
+        has_color
+        slash_rgba: raw_rgba
+        has_smelt_ticks
+        smelt_ticks: raw_ticks
+    })
+}
+
+priv fn ehk_load_cmd_settings() -> Option<EmberCmdSettings> needs { marrow.Core, marrow.Save } {
+    let buf: [u8; 128] = [0u8; 128]
+    let got: i64 = marrow.Save.load_blob(EMBER_CMD_SAVE_KEY, mut buf)
+    if got < 0i64 {
+        return .None
+    }
+    if got == 0i64 || got > EHK_CMD_BLOB_MAX_BYTES.to_i64() {
+        marrow.Core.log(marrow.LogLevel.Warn, "ember: ignoring invalid command settings save blob")
+        return .None
+    }
+    match ehk_decode_cmd_settings(buf[0u64..got.to_u64()]) {
+        .Some(cfg) => .Some(cfg),
+        .None => {
+            marrow.Core.log(marrow.LogLevel.Warn, "ember: ignoring corrupt command settings save blob")
+            .None
+        }
+    }
+}
+
+priv fn ehk_persist_cmd_settings(color: Option<u32>, smelt_ticks: Option<u32>) needs { marrow.Core, marrow.Save } {
+    let cur: EmberCmdSettings = ehk_load_cmd_settings() ?? EmberCmdSettings {}
+    if color is .Some(rgba) {
+        cur.has_color = true
+        cur.slash_rgba = rgba
+    }
+    if smelt_ticks is .Some(ticks) {
+        cur.has_smelt_ticks = true
+        cur.smelt_ticks = ticks
+    }
+    let encoded: Vec<u8> = ehk_encode_cmd_settings(cur)
+    if !marrow.Save.save_blob(EMBER_CMD_SAVE_KEY, encoded.view_of()) {
+        marrow.Core.log(marrow.LogLevel.Warn, "ember: failed to persist command settings save blob")
+    }
+}
+
+/// Applies `/ember color <hex|name>` to `st`, updates `marrow.Save.cfg_set`,
+/// persists the override under `EMBER_CMD_SAVE_KEY`, marks save state dirty,
+/// and logs the update. Returns `true` when applied.
 pub fn apply_ember_color_v2(mut st: EmberV2State, line: str) -> bool needs { marrow.Core, marrow.Save } {
     let .Some(rgba) = parse_ember_color_command(line) else {
         return false
@@ -314,6 +422,7 @@ pub fn apply_ember_color_v2(mut st: EmberV2State, line: str) -> bool needs { mar
     st.slash_rgba = rgba
     let hex: str = format_rgba_hex(rgba)
     marrow.Save.cfg_set(EMBER_COLOR_CFG_KEY, hex)
+    ehk_persist_cmd_settings(.Some(rgba), .None)
     marrow.Save.mark_dirty()
     marrow.Core.log(marrow.LogLevel.Info, "ember slash color set to ${hex}")
     true
@@ -2120,6 +2229,14 @@ priv struct EmberLiveBox {
     pub pedestal_y: i32
     pub pedestal_z: i32
     pub forge_ports_mask: u8
+    pub prev_esc: bool
+    pub pending_host_close_screen: bool
+    pub cmd_color_applied: bool
+    pub cmd_color_rgba: u32
+    pub prev_ext_color: str
+    pub cmd_smelt_applied: bool
+    pub cmd_smelt_ticks: u32
+    pub prev_ext_smelt: str
     pub state: EmberLiveState
 }
 
@@ -2156,7 +2273,124 @@ priv fn ehk_fresh_box() -> EmberLiveBox {
         pedestal_y: 0i32
         pedestal_z: 0i32
         forge_ports_mask: 0u8
+        prev_esc: false
+        pending_host_close_screen: false
+        cmd_color_applied: false
+        cmd_color_rgba: 0u32
+        prev_ext_color: ""
+        cmd_smelt_applied: false
+        cmd_smelt_ticks: 0u32
+        prev_ext_smelt: ""
         state: EmberLiveState.new()
+    }
+}
+
+priv fn ehk_poll_escape_close(mut box_val: EmberLiveBox) -> bool needs { marrow.Input } {
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let esc_tapped: bool = esc_down && !box_val.prev_esc
+    box_val.prev_esc = esc_down
+    if esc_tapped && box_val.state.screen.open {
+        close_ember_forge_screen(mut box_val.state.screen)
+        box_val.pending_host_close_screen = true
+        return true
+    }
+    false
+}
+
+priv fn ehk_cur_color_owned_by_cmd(box_val: EmberLiveBox, cur: str) -> bool {
+    if !box_val.cmd_color_applied {
+        return false
+    }
+    cur.trim() == format_rgba_hex(box_val.cmd_color_rgba)
+}
+
+priv fn ehk_cur_smelt_owned_by_cmd(box_val: EmberLiveBox, cur: str) -> bool {
+    if !box_val.cmd_smelt_applied {
+        return false
+    }
+    let expected: str = "${box_val.cmd_smelt_ticks}"
+    cur.trim() == expected
+}
+
+priv fn ehk_restore_cmd_settings_cfg_only() needs { marrow.Core, marrow.Save } {
+    let .Some(saved) = ehk_load_cmd_settings() else {
+        return
+    }
+    if saved.has_color {
+        let cur_color: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
+        if cur_color.trim().len() == 0u64 {
+            marrow.Save.cfg_set(EMBER_COLOR_CFG_KEY, format_rgba_hex(saved.slash_rgba))
+        }
+    }
+    if saved.has_smelt_ticks {
+        let cur_smelt: str = marrow.Save.cfg_get(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "")
+        let cur_alias: str = marrow.Save.cfg_get(EMBER_FORGE_DURATION_TICKS_CFG_KEY, "")
+        if cur_smelt.trim().len() == 0u64 && cur_alias.trim().len() == 0u64 {
+            let val_str: str = "${saved.smelt_ticks}"
+            marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, val_str)
+        }
+    }
+}
+
+priv fn ehk_restore_cmd_settings(mut box_val: EmberLiveBox) needs { marrow.Core, marrow.Save } {
+    let saved: EmberCmdSettings = ehk_load_cmd_settings() ?? EmberCmdSettings {}
+
+    let cur_color: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
+    let color_owned: bool = ehk_cur_color_owned_by_cmd(box_val, cur_color)
+    let color_empty: bool = cur_color.trim().len() == 0u64
+    if saved.has_color {
+        if color_owned || color_empty {
+            if !color_owned {
+                box_val.prev_ext_color = ""
+            }
+            marrow.Save.cfg_set(EMBER_COLOR_CFG_KEY, format_rgba_hex(saved.slash_rgba))
+            box_val.cmd_color_applied = true
+            box_val.cmd_color_rgba = saved.slash_rgba
+        } else {
+            box_val.cmd_color_applied = false
+            box_val.cmd_color_rgba = 0u32
+            box_val.prev_ext_color = ""
+        }
+    } else if color_owned {
+        marrow.Save.cfg_set(EMBER_COLOR_CFG_KEY, box_val.prev_ext_color)
+        box_val.cmd_color_applied = false
+        box_val.cmd_color_rgba = 0u32
+        box_val.prev_ext_color = ""
+    } else if box_val.cmd_color_applied {
+        box_val.cmd_color_applied = false
+        box_val.cmd_color_rgba = 0u32
+        box_val.prev_ext_color = ""
+    }
+    box_val.base_slash_rgba = ehk_load_legacy_slash_color()
+    box_val.state.state.slash_rgba = v2_read_slash_color_cfg(box_val.base_slash_rgba)
+
+    let cur_smelt: str = marrow.Save.cfg_get(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "")
+    let cur_alias: str = marrow.Save.cfg_get(EMBER_FORGE_DURATION_TICKS_CFG_KEY, "")
+    let smelt_owned: bool = ehk_cur_smelt_owned_by_cmd(box_val, cur_smelt)
+    let smelt_empty: bool = cur_smelt.trim().len() == 0u64 && cur_alias.trim().len() == 0u64
+    if saved.has_smelt_ticks {
+        if smelt_owned || smelt_empty {
+            if !smelt_owned {
+                box_val.prev_ext_smelt = ""
+            }
+            let val_str: str = "${saved.smelt_ticks}"
+            marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, val_str)
+            box_val.cmd_smelt_applied = true
+            box_val.cmd_smelt_ticks = saved.smelt_ticks
+        } else {
+            box_val.cmd_smelt_applied = false
+            box_val.cmd_smelt_ticks = 0u32
+            box_val.prev_ext_smelt = ""
+        }
+    } else if smelt_owned {
+        marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, box_val.prev_ext_smelt)
+        box_val.cmd_smelt_applied = false
+        box_val.cmd_smelt_ticks = 0u32
+        box_val.prev_ext_smelt = ""
+    } else if box_val.cmd_smelt_applied {
+        box_val.cmd_smelt_applied = false
+        box_val.cmd_smelt_ticks = 0u32
+        box_val.prev_ext_smelt = ""
     }
 }
 
@@ -2390,10 +2624,13 @@ pub fn on_init_v2() needs { marrow.Core, marrow.Save } {
 
 /// Standalone 0-argument `.WorldLoad` body (forwarded by `on_world_load`).
 /// Clears tracked `EmberForge` and `EmberPedestal` placement state, the cached
-/// `PortBus` endpoint mask, and any open forge screen when a world loads and
-/// the runtime resets `PortBus`, while keeping config and GPU mesh handles intact.
-/// Returns `true` when an existing live state box was cleared.
-pub fn on_world_load_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
+/// `PortBus` endpoint mask, and resident forge, fluid tank, screen session,
+/// particle, and advancement progress state when a world loads, restores any
+/// persisted `/ember color` and `/ember smelt` overrides from
+/// `EMBER_CMD_SAVE_KEY` when no external config override is active, and keeps
+/// config, fluid tint, and GPU mesh handles intact. Returns `true` when an
+/// existing live state box was cleared.
+pub fn on_world_load_v2() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     match ehk_try_claim_existing() {
         .Ready { handle, persisted, slot } => {
             let box_val: EmberLiveBox = move slot
@@ -2405,12 +2642,12 @@ pub fn on_world_load_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
                     box_val.state.forge_y,
                     box_val.state.forge_z,
                 )
-                box_val.state.forge_placed = false
-                box_val.state.forge_dim = 0i32
-                box_val.state.forge_x = 0i32
-                box_val.state.forge_y = 0i32
-                box_val.state.forge_z = 0i32
             }
+            box_val.state.forge_placed = false
+            box_val.state.forge_dim = 0i32
+            box_val.state.forge_x = 0i32
+            box_val.state.forge_y = 0i32
+            box_val.state.forge_z = 0i32
             box_val.forge_ports_mask = 0u8
             box_val.pedestal_placed = false
             box_val.pedestal_relic_active = false
@@ -2418,14 +2655,30 @@ pub fn on_world_load_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
             box_val.pedestal_x = 0i32
             box_val.pedestal_y = 0i32
             box_val.pedestal_z = 0i32
-            close_ember_forge_screen(mut box_val.state.screen)
+            box_val.state.forge = EmberForge.new()
+            box_val.state.forge_fluid_mb = 0i64
+            box_val.state.forge_fluid_cap_mb = FORGE_FLUID_CAP_MB
+            let fresh_screen: EmberForgeScreen = EmberForgeScreen.new()
+            fresh_screen.fluid_tint_rgba = box_val.state.fluid_tint_rgba
+            box_val.state.screen = move fresh_screen
+            box_val.pending_host_close_screen = false
+            particle.ParticlePool.clear(mut box_val.state.particles)
+            box_val.state.smelted_total = 0u64
+            box_val.state.adv_progress = progress.PlayerProgress.new(2u64)
+            box_val.state.active_toast_ticks = 0u32
+            box_val.state.active_toast_node = 0u32
+            ehk_restore_cmd_settings(mut box_val)
+            ehk_apply_forge_smelt_ticks(mut box_val.state)
             true
         }
         .Busy => {
             marrow.Core.log(marrow.LogLevel.Warn, "ember: world load skipped while live state is busy")
             false
         }
-        .Missing => false,
+        .Missing => {
+            ehk_restore_cmd_settings_cfg_only()
+            false
+        }
     }
 }
 
@@ -2646,6 +2899,7 @@ priv fn ehk_interact_box(
             ev.y,
             ev.z,
         )
+        box_val.pending_host_close_screen = false
         box_val.state.screen.fluid_mb = box_val.state.forge_fluid_mb
         box_val.state.screen.fluid_cap_mb = box_val.state.forge_fluid_cap_mb
         box_val.state.screen.fluid_tint_rgba = box_val.state.fluid_tint_rgba
@@ -3295,15 +3549,24 @@ pub fn on_server_tick_v2() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.
 }
 
 /// Standalone 0-argument `.ClientTick` body for SDK v2 (forwarded by `on_client_tick`).
-/// Toggles `hud_open` on `KEY_F10_V2` rising edge, steps live slash particles,
-/// samples `marrow.Core.camera_pose()`, and returns `true` while `KEY_F10_V2` is held.
-pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input } {
+/// Toggles `hud_open` on `KEY_F10_V2` rising edge, dismisses an open `EmberForge`
+/// screen on `marrow.KEY_ESCAPE` rising edge (notifying `marrow.WorldWrite.close_screen`),
+/// steps live slash particles, samples `marrow.Core.camera_pose()`, and returns
+/// `true` while `KEY_F10_V2` is held.
+pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input, marrow.WorldWrite } {
     match ehk_acquire_live_box() {
         .Busy => marrow.Input.key_down(KEY_F10_V2),
         .Ready { handle, persisted, slot } => {
             let box_val: EmberLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
             client_tick_v2(mut box_val.state.state)
+            let _: bool = ehk_poll_escape_close(mut box_val)
+            if box_val.pending_host_close_screen {
+                box_val.pending_host_close_screen = false
+                if !box_val.state.screen.open {
+                    let _: bool = marrow.WorldWrite.close_screen()
+                }
+            }
             step_ember_particles(mut box_val.state.particles, TICK_DT_S)
             let scene: u8 = v2_read_scene_mode()
             let ped_active: bool = box_val.pedestal_placed && box_val.pedestal_relic_active
@@ -3351,6 +3614,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save }
         .Ready { handle, persisted, slot } => {
             let box_val: EmberLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
+            let _: bool = ehk_poll_escape_close(mut box_val)
             if !box_val.state.config_loaded {
                 ehk_load_saved_config(mut box_val.state.state, box_val.state.client_ticks == 0u64)
                 box_val.base_slash_rgba = ehk_load_legacy_slash_color()
@@ -3412,8 +3676,9 @@ priv const EHK_CMD_SMELT_USAGE: str = "ember: invalid smelt ticks; use /ember sm
 /// Standalone 0-argument `.CommandExec` body reading `marrow.Core.command_text()`.
 /// Handles `/ember color <hex|name>`, `/ember smelt <ticks>` (clamped to `1..=12000`),
 /// `/ember reload`, `/ember info`, and `/ember help` (ignoring a single leading `/`
-/// and surrounding whitespace). Persists changes via `marrow.Save.cfg_set` and
-/// `marrow.Save.mark_dirty`, logs a concise status line, and calls
+/// and surrounding whitespace). Persists changes via `marrow.Save.cfg_set`,
+/// `marrow.Save.save_blob` (`EMBER_CMD_SAVE_KEY`), and `marrow.Save.mark_dirty`,
+/// logs a concise status line, and calls
 /// `marrow.Core.cancel_event()` only when the command is `ember` or starts with
 /// `ember ` (never cancelling unrelated commands). Returns `true` when matched.
 pub fn on_command_exec_v2() -> bool needs { marrow.Core, marrow.Save } {
@@ -3449,8 +3714,16 @@ pub fn on_command_exec_v2() -> bool needs { marrow.Core, marrow.Save } {
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
                 defer ehk_release_live_box(handle, persisted, move box_val)
+                let prev_color: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
+                let was_owned: bool = ehk_cur_color_owned_by_cmd(box_val, prev_color)
                 if apply_ember_color_v2(mut box_val.state.state, trimmed) {
-                    box_val.base_slash_rgba = box_val.state.state.slash_rgba
+                    let next_rgba: u32 = box_val.state.state.slash_rgba
+                    if !was_owned {
+                        box_val.prev_ext_color = move prev_color
+                    }
+                    box_val.cmd_color_applied = true
+                    box_val.cmd_color_rgba = next_rgba
+                    box_val.base_slash_rgba = next_rgba
                 }
             }
         }
@@ -3472,12 +3745,27 @@ pub fn on_command_exec_v2() -> bool needs { marrow.Core, marrow.Save } {
         }
         let clamped: u32 = v2_clamp_forge_smelt_ticks(parsed)
         let val_str: str = "${clamped}"
-        marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, val_str)
-        marrow.Save.mark_dirty()
-        if ehk_acquire_live_box() is .Ready { handle, persisted, slot } {
-            let box_val: EmberLiveBox = move slot
-            defer ehk_release_live_box(handle, persisted, move box_val)
-            ehk_apply_forge_smelt_ticks(mut box_val.state)
+        match ehk_acquire_live_box() {
+            .Busy => {
+                marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, val_str)
+                ehk_persist_cmd_settings(.None, .Some(clamped))
+                marrow.Save.mark_dirty()
+            }
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                defer ehk_release_live_box(handle, persisted, move box_val)
+                let prev_smelt: str = marrow.Save.cfg_get(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "")
+                let was_owned: bool = ehk_cur_smelt_owned_by_cmd(box_val, prev_smelt)
+                if !was_owned {
+                    box_val.prev_ext_smelt = move prev_smelt
+                }
+                marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, val_str)
+                ehk_persist_cmd_settings(.None, .Some(clamped))
+                marrow.Save.mark_dirty()
+                box_val.cmd_smelt_applied = true
+                box_val.cmd_smelt_ticks = clamped
+                ehk_apply_forge_smelt_ticks(mut box_val.state)
+            }
         }
         marrow.Core.log(marrow.LogLevel.Info, "ember: forge smelt ticks set to ${clamped}")
         return true
@@ -3494,6 +3782,18 @@ pub fn on_command_exec_v2() -> bool needs { marrow.Core, marrow.Save } {
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
                 defer ehk_release_live_box(handle, persisted, move box_val)
+                let cur_color: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
+                if !ehk_cur_color_owned_by_cmd(box_val, cur_color) {
+                    box_val.cmd_color_applied = false
+                    box_val.cmd_color_rgba = 0u32
+                    box_val.prev_ext_color = ""
+                }
+                let cur_smelt: str = marrow.Save.cfg_get(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "")
+                if !ehk_cur_smelt_owned_by_cmd(box_val, cur_smelt) {
+                    box_val.cmd_smelt_applied = false
+                    box_val.cmd_smelt_ticks = 0u32
+                    box_val.prev_ext_smelt = ""
+                }
                 ehk_load_saved_config(mut box_val.state.state, false)
                 box_val.base_slash_rgba = ehk_load_legacy_slash_color()
                 box_val.state.state.slash_rgba = v2_read_slash_color_cfg(box_val.base_slash_rgba)
@@ -3565,12 +3865,12 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Wor
 }
 
 /// Canonical 0-argument `.ClientTick` entrypoint forwarding to `on_client_tick_v2`.
-pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input } {
+pub fn on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.WorldWrite } {
     on_client_tick_v2()
 }
 
 /// Canonical 0-argument `.WorldLoad` entrypoint forwarding to `on_world_load_v2`.
-pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldWrite } {
+pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     on_world_load_v2()
 }
 
