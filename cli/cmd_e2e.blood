@@ -4334,16 +4334,26 @@ priv fn e2e_extract_http_content_type(raw: [u8]) -> str {
     ""
 }
 
+priv service E2eRawHttp {
+    fn exchange(port: u32, req: [u8], mut resp_out: [u8], timeout_ms: u32) -> i32
+}
+
+priv layer E2eSysRawHttp: E2eRawHttp needs { sys.SysC } {
+    fn exchange(port: u32, req: [u8], mut resp_out: [u8], timeout_ms: u32) -> i32 {
+        sys.SysC.msys_http_get_local(port, req, mut resp_out, timeout_ms)
+    }
+}
+
 priv fn e2e_http_send_bytes(
     port: u32,
     req: [u8],
     max_resp: u64,
     timeout_ms: u32,
-) -> Result<(HttpResp, str), str> needs { sys.SysC } {
+) -> Result<(HttpResp, str), str> needs { E2eRawHttp } {
     let cap: u64 = if max_resp < 4096u64 { 4096u64 } else { max_resp }
     let rbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
     let dst: [u8] = rbuf.slice_mut(0u64, cap)
-    let got: i32 = sys.SysC.msys_http_get_local(port, req, mut dst, timeout_ms)
+    let got: i32 = E2eRawHttp.exchange(port, req, mut dst, timeout_ms)
     if got < 0i32 {
         if got == -2i32 {
             return .Err("cannot connect to 127.0.0.1:${port} (is Minecraft running with --agent?)")
@@ -4370,7 +4380,7 @@ priv fn e2e_http_send(
     spec: E2eHttpRequest,
     max_resp: u64,
     timeout_ms: u32,
-) -> Result<(HttpResp, str), str> needs { sys.SysC } {
+) -> Result<(HttpResp, str), str> needs { E2eRawHttp } {
     let req: Vec<u8> = match build_e2e_http_request(spec) {
         .Ok(v) => move v,
         .Err(msg) => return .Err(msg.clone()),
@@ -4383,7 +4393,7 @@ priv fn e2e_http_unauthed_get(
     path: str,
     max_resp: u64,
     timeout_ms: u32,
-) -> Result<HttpResp, str> needs { sys.SysC } {
+) -> Result<HttpResp, str> needs { E2eRawHttp } {
     let req: Vec<u8> = match build_e2e_unauthed_get_request(port, path) {
         .Ok(v) => move v,
         .Err(msg) => return .Err(msg.clone()),
@@ -4400,7 +4410,7 @@ priv fn e2e_http_send_step(
     step: E2eStep,
     max_resp: u64,
     timeout_ms: u32,
-) -> Result<(HttpResp, str), str> needs { sys.SysC } {
+) -> Result<(HttpResp, str), str> needs { E2eRawHttp } {
     e2e_http_send(
         E2eHttpRequest {
             port: ctrl.port,
@@ -6887,21 +6897,25 @@ priv fn e2e_ensure_tree(
     }
 }
 
-priv fn e2e_ensure_logs(
+priv fn e2e_fetch_logs_fresh(
     ctrl: ControlInfo,
     timeout_ms: u32,
-    force_if_dirty: bool,
     mut st: E2eRunState,
-) -> Result<(), str> needs { sys.SysC } {
-    if st.last_logs_json.len() > 0u64 && (st.quit_sent || !force_if_dirty || !st.logs_dirty) {
-        return .Ok(())
-    }
+) -> Result<(), str> needs { E2eRawHttp } {
     if st.quit_sent {
-        return .Err("cannot auto-fetch GET /logs?since=0 after quit; no cached /logs snapshot")
+        return .Err("cannot auto-fetch GET /logs?since=0 after quit")
     }
-    match http_local_request(ctrl.port, ctrl.token, "GET", "/logs?since=0", "", E2E_TEXT_MAX_RESP, timeout_ms) {
+    let spec: E2eHttpRequest = E2eHttpRequest {
+        port: ctrl.port,
+        token: ctrl.token.clone(),
+        method: "GET",
+        path: "/logs?since=0",
+        body: "",
+        origin: "",
+    }
+    match e2e_http_send(spec, E2E_TEXT_MAX_RESP, timeout_ms) {
         .Err(msg) => .Err("auto-fetch GET /logs?since=0 failed: ${msg}"),
-        .Ok(resp) => {
+        .Ok((resp, _ct)) => {
             if resp.status != 200u32 {
                 return .Err("auto-fetch GET /logs?since=0 returned HTTP ${resp.status}")
             }
@@ -6916,20 +6930,33 @@ priv fn e2e_ensure_logs(
     }
 }
 
+priv fn e2e_ensure_logs(
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    force_if_dirty: bool,
+    mut st: E2eRunState,
+) -> Result<(), str> needs { E2eRawHttp } {
+    if st.last_logs_json.len() > 0u64 && (st.quit_sent || !force_if_dirty || !st.logs_dirty) {
+        return .Ok(())
+    }
+    if st.quit_sent {
+        return .Err("cannot auto-fetch GET /logs?since=0 after quit; no cached /logs snapshot")
+    }
+    e2e_fetch_logs_fresh(ctrl, timeout_ms, mut st)
+}
+
 priv fn e2e_check_forbidden_logs_before_quit(
     ctrl: ControlInfo,
     timeout_ms: u32,
     patterns: [str],
     mut st: E2eRunState,
-) -> Result<(), str> needs { sys.SysC } {
+) -> Result<(), str> needs { E2eRawHttp } {
     if patterns.len() == 0u64 {
         return .Ok(())
     }
-    if st.last_logs_json.len() == 0u64 || st.logs_dirty {
-        match e2e_ensure_logs(ctrl, timeout_ms, true, mut st) {
-            .Ok(_) => (),
-            .Err(msg) => return .Err(move msg),
-        }
+    // Always fetch /logs?since=0 afresh so cached filtered (since > 0) or stale snapshots cannot hide hits.
+    if e2e_fetch_logs_fresh(ctrl, timeout_ms, mut st) is .Err(msg) {
+        return .Err(move msg)
     }
     match eval_e2e_logs_absent(st.last_logs_json, patterns) {
         .Ok(_) => .Ok(()),
@@ -7002,6 +7029,20 @@ priv fn e2e_exec_one_step(
     cli_timeout_ms: u64,
     mut st: E2eRunState,
 ) -> E2eStepResult needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
+    provide { E2eSysRawHttp } {
+        e2e_exec_one_step_with_http(sc, step, idx, ctrl, out_dir, cli_timeout_ms, mut st)
+    }
+}
+
+priv fn e2e_exec_one_step_with_http(
+    sc: E2eScenario,
+    step: E2eStep,
+    idx: u64,
+    ctrl: ControlInfo,
+    out_dir: str,
+    cli_timeout_ms: u64,
+    mut st: E2eRunState,
+) -> E2eStepResult needs { std.sys.Fs, std.sys.Clock, sys.SysC, E2eRawHttp } {
     let t0: u64 = std.sys.Clock.now()
     let timeout_ms: u32 = e2e_effective_timeout_ms(step.timeout_ms, sc.timeout_ms, cli_timeout_ms)
     let kind_name: str = e2e_step_kind_name(step.kind)
@@ -7777,6 +7818,19 @@ priv fn run_e2e_scenario_with_gamedir(
     out_dir: str,
     cli_timeout_ms: u64,
 ) -> E2eScenarioReport needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
+    provide { E2eSysRawHttp } {
+        run_e2e_scenario_with_http(sc, source, ctrl, game_dir, out_dir, cli_timeout_ms)
+    }
+}
+
+priv fn run_e2e_scenario_with_http(
+    sc: E2eScenario,
+    source: str,
+    ctrl: ControlInfo,
+    game_dir: str,
+    out_dir: str,
+    cli_timeout_ms: u64,
+) -> E2eScenarioReport needs { std.sys.Fs, std.sys.Clock, sys.SysC, E2eRawHttp } {
     let t0: u64 = std.sys.Clock.now()
     let st: E2eRunState = e2e_new_run_state(game_dir)
     let total: u64 = sc.steps.len() + sc.assertions.len()
@@ -7787,13 +7841,13 @@ priv fn run_e2e_scenario_with_gamedir(
 
     let i: u64 = 0u64
     while i < sc.steps.len() {
-        let r: E2eStepResult = e2e_exec_one_step(sc, sc.steps[i], idx, ctrl, out_dir, cli_timeout_ms, mut st)
+        let r: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.steps[i], idx, ctrl, out_dir, cli_timeout_ms, mut st)
         if r.ok { passed += 1u64 } else { failed += 1u64 }
         results.push(move r)
         idx += 1u64
         i += 1u64
     }
-    if !st.quit_sent && sc.forbidden_log_patterns.len() > 0u64 && (st.last_logs_json.len() == 0u64 || st.logs_dirty) {
+    if !st.quit_sent && sc.forbidden_log_patterns.len() > 0u64 {
         let lt0: u64 = std.sys.Clock.now()
         let ltimeout: u32 = e2e_effective_timeout_ms(0u64, sc.timeout_ms, cli_timeout_ms)
         if e2e_check_forbidden_logs_before_quit(ctrl, ltimeout, sc.forbidden_log_patterns.view_of(), mut st) is .Err(msg) {
@@ -7813,7 +7867,7 @@ priv fn run_e2e_scenario_with_gamedir(
     }
     let j: u64 = 0u64
     while j < sc.assertions.len() {
-        let r: E2eStepResult = e2e_exec_one_step(sc, sc.assertions[j], idx, ctrl, out_dir, cli_timeout_ms, mut st)
+        let r: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.assertions[j], idx, ctrl, out_dir, cli_timeout_ms, mut st)
         if r.ok { passed += 1u64 } else { failed += 1u64 }
         results.push(move r)
         idx += 1u64
@@ -9042,7 +9096,7 @@ test "cli_e2e_validate_all_repo_scenarios_and_strict_wiring" {
 }
 
 test "cli_e2e_post_quit_guard_uses_cached_and_skips_http" {
-    provide { sys.SysC } {
+    provide { sys.SysC, E2eSysRawHttp } {
         let ctrl: ControlInfo = ControlInfo { port: 0u32, token: "tok" }
         let st: E2eRunState = e2e_new_run_state("")
         st.quit_sent = true
@@ -9088,15 +9142,263 @@ test "cli_e2e_post_quit_guard_uses_cached_and_skips_http" {
         assert st.last_state_json == "{\"frame\":42}"
         assert st.last_logs_json == "{\"entries\":[]}"
 
-        // Pre-quit forbidden_log_patterns guard checks cached clean logs without HTTP and catches hits.
-        st.quit_sent = false
+        // Empty forbidden_log_patterns skips HTTP; non-empty always fetches /logs?since=0 afresh.
+        st.quit_sent = true
         st.logs_dirty = false
         assert e2e_check_forbidden_logs_before_quit(ctrl, 50u32, [], mut st) is .Ok
-        assert e2e_check_forbidden_logs_before_quit(ctrl, 50u32, ["MC_FONT_NOT_LOADED", "WrongMethodTypeException"], mut st) is .Ok
-        st.last_logs_json = "{\"entries\":[{\"seq\":1,\"msg\":\"java.lang.VerifyError: bad type\"}]}"
-        match e2e_check_forbidden_logs_before_quit(ctrl, 50u32, ["MC_FONT_NOT_LOADED", "VerifyError"], mut st) {
-            .Err(m) => assert m.contains("VerifyError"),
+        match e2e_check_forbidden_logs_before_quit(ctrl, 50u32, ["VerifyError"], mut st) {
+            .Err(m) => assert m.contains("after quit"),
             .Ok(_) => assert false,
+        }
+        st.quit_sent = false
+        st.logs_dirty = false
+        st.last_logs_json = "{\"entries\":[]}"
+        match e2e_check_forbidden_logs_before_quit(ctrl, 50u32, ["VerifyError"], mut st) {
+            .Err(m) => assert m.contains("GET /logs?since=0 failed"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+priv struct E2eMockHttpState {
+    pub req_lines: Vec<str>
+    pub since2_body: str
+    pub since0_bodies: Vec<str>
+    pub since0_idx: u64
+    pub act_body: str
+}
+
+priv fn e2e_mock_first_line(req: [u8]) -> str {
+    let i: u64 = 0u64
+    while i < req.len() && req[i] != '\r' && req[i] != '\n' {
+        i += 1u64
+    }
+    slice_to_str_lossy(req[0u64..i])
+}
+
+priv fn e2e_mock_handle(
+    state: std.sync.Shared<std.sync.Mutex<E2eMockHttpState>>,
+    req: [u8],
+) -> str {
+    let line: str = e2e_mock_first_line(req)
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.req_lines.push(line.clone())
+        if line.starts_with("POST /act ") {
+            s.act_body.clone()
+        } else if line.starts_with("GET /logs?since=2 ") {
+            s.since2_body.clone()
+        } else if line.starts_with("GET /logs?since=0 ") {
+            if s.since0_bodies.len() == 0u64 {
+                "{\"entries\":[]}"
+            } else {
+                let idx: u64 = if s.since0_idx < s.since0_bodies.len() {
+                    s.since0_idx
+                } else {
+                    s.since0_bodies.len() - 1u64
+                }
+                s.since0_idx += 1u64
+                s.since0_bodies[idx].clone()
+            }
+        } else {
+            "{\"entries\":[]}"
+        }
+    }
+}
+
+priv fn e2e_mock_take_reqs(
+    state: std.sync.Shared<std.sync.Mutex<E2eMockHttpState>>,
+) -> Vec<str> {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let out: Vec<str> = Vec.with_capacity<str>(s.req_lines.len())
+        let i: u64 = 0u64
+        while i < s.req_lines.len() {
+            out.push(s.req_lines[i].clone())
+            i += 1u64
+        }
+        s.req_lines.clear()
+        s.since0_idx = 0u64
+        out
+    }
+}
+
+priv fn e2e_mock_set_since0(
+    state: std.sync.Shared<std.sync.Mutex<E2eMockHttpState>>,
+    bodies: [str],
+) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.since0_bodies.clear()
+        s.since0_idx = 0u64
+        let i: u64 = 0u64
+        while i < bodies.len() {
+            s.since0_bodies.push(bodies[i].clone())
+            i += 1u64
+        }
+    }
+}
+
+priv fn e2e_mock_count_prefix(reqs: [str], prefix: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < reqs.len() {
+        if reqs[i].starts_with(prefix) {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv layer E2eMockRawHttp(state: std.sync.Shared<std.sync.Mutex<E2eMockHttpState>>): E2eRawHttp {
+    fn exchange(_port: u32, req: [u8], mut resp_out: [u8], _timeout_ms: u32) -> i32 {
+        let body: str = e2e_mock_handle(state, req)
+        let raw_body: [u8] = body
+        let wire: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${raw_body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let wb: [u8] = wire
+        if wb.len() > resp_out.len() {
+            return -5i32
+        }
+        let i: u64 = 0u64
+        while i < wb.len() {
+            resp_out[i] = wb[i]
+            i += 1u64
+        }
+        wb.len().to_i64().to_i32()
+    }
+}
+
+test "cli_e2e_forbidden_log_guard_fetches_fresh_and_always_runs" {
+    let clean: str = "{\"entries\":[]}"
+    let bad: str = "{\"entries\":[{\"seq\":1,\"msg\":\"java.lang.VerifyError: bad type\"}]}"
+    let late: str = "{\"entries\":[{\"seq\":2,\"msg\":\"java.lang.VerifyError: late\"}]}"
+    let ctrl: ControlInfo = ControlInfo { port: 18080u32, token: "tok" }
+    let mock: std.sync.Shared<std.sync.Mutex<E2eMockHttpState>> = std.sync.Shared.new_mutex<E2eMockHttpState>(
+        E2eMockHttpState {
+            req_lines: Vec.new<str>(),
+            since2_body: clean.clone(),
+            since0_bodies: Vec.new<str>(),
+            since0_idx: 0u64,
+            act_body: "{\"ok\":true}",
+        },
+    )
+    defer std.sync.Shared.release_mutex(move mock)
+
+    provide { std.sys.SystemFs, std.sys.SystemClock, sys.SysC, E2eMockRawHttp(mock) } {
+        // 1. Filtered logs (since=2) before quit: pre-quit guard fetches /logs?since=0 afresh,
+        //    catches VerifyError at seq 1, and still sends quit unconditionally.
+        e2e_mock_set_since0(mock, [bad.clone()])
+        let sc1_doc: str = """
+        {
+          "id": "guard_since2_then_quit",
+          "mc_versions": ["1.21.1"],
+          "forbidden_log_patterns": ["VerifyError"],
+          "steps": [
+            {"type": "logs", "since": 2},
+            {"method": "POST", "path": "/act", "body": {"type": "quit"}}
+          ],
+          "assertions": []
+        }
+        """
+        match parse_e2e_scenario_json(sc1_doc) {
+            .Ok(sc1) => {
+                let r1: E2eScenarioReport = run_e2e_scenario_with_http(sc1, "mem", ctrl, "", "", 1000u64)
+                let reqs1: Vec<str> = e2e_mock_take_reqs(mock)
+                assert r1.passed == 1u64 && r1.failed == 1u64
+                assert r1.results[0u64].ok
+                assert !r1.results[1u64].ok
+                assert r1.results[1u64].detail.contains("VerifyError")
+                assert e2e_mock_count_prefix(reqs1.view_of(), "GET /logs?since=2 ") == 1u64
+                assert e2e_mock_count_prefix(reqs1.view_of(), "GET /logs?since=0 ") == 1u64
+                assert e2e_mock_count_prefix(reqs1.view_of(), "POST /act ") == 1u64
+            },
+            .Err(_) => assert false,
+        }
+
+        // 2. Filtered logs (since=2) with no quit: final guard still runs and fetches /logs?since=0.
+        e2e_mock_set_since0(mock, [bad.clone()])
+        let sc2_doc: str = """
+        {
+          "id": "guard_since2_no_quit",
+          "mc_versions": ["1.21.1"],
+          "forbidden_log_patterns": ["VerifyError"],
+          "steps": [
+            {"type": "logs", "since": 2}
+          ],
+          "assertions": []
+        }
+        """
+        match parse_e2e_scenario_json(sc2_doc) {
+            .Ok(sc2) => {
+                let r2: E2eScenarioReport = run_e2e_scenario_with_http(sc2, "mem", ctrl, "", "", 1000u64)
+                let reqs2: Vec<str> = e2e_mock_take_reqs(mock)
+                assert r2.passed == 1u64 && r2.failed == 1u64 && r2.total_steps == 2u64
+                assert r2.results[1u64].label == "forbidden_log_patterns"
+                assert r2.results[1u64].detail.contains("VerifyError")
+                assert e2e_mock_count_prefix(reqs2.view_of(), "GET /logs?since=2 ") == 1u64
+                assert e2e_mock_count_prefix(reqs2.view_of(), "GET /logs?since=0 ") == 1u64
+            },
+            .Err(_) => assert false,
+        }
+
+        // 3. Lone logs_absent checking OTHER with no quit: final guard checks root patterns afresh.
+        e2e_mock_set_since0(mock, [bad.clone(), bad.clone()])
+        let sc3_doc: str = """
+        {
+          "id": "guard_logs_absent_other_no_quit",
+          "mc_versions": ["1.21.1"],
+          "forbidden_log_patterns": ["VerifyError"],
+          "steps": [
+            {"type": "logs_absent", "pattern": "OTHER"}
+          ],
+          "assertions": []
+        }
+        """
+        match parse_e2e_scenario_json(sc3_doc) {
+            .Ok(sc3) => {
+                let r3: E2eScenarioReport = run_e2e_scenario_with_http(sc3, "mem", ctrl, "", "", 1000u64)
+                let reqs3: Vec<str> = e2e_mock_take_reqs(mock)
+                assert r3.passed == 1u64 && r3.failed == 1u64 && r3.total_steps == 2u64
+                assert r3.results[0u64].ok
+                assert r3.results[1u64].label == "forbidden_log_patterns"
+                assert r3.results[1u64].detail.contains("VerifyError")
+                assert e2e_mock_count_prefix(reqs3.view_of(), "GET /logs?since=0 ") == 2u64
+            },
+            .Err(_) => assert false,
+        }
+
+        // 4. Clean full logs followed by late VerifyError with no quit: final guard fetches afresh and fails.
+        e2e_mock_set_since0(mock, [clean.clone(), late])
+        let sc4_doc: str = """
+        {
+          "id": "guard_late_log_no_quit",
+          "mc_versions": ["1.21.1"],
+          "forbidden_log_patterns": ["VerifyError"],
+          "steps": [
+            {"type": "logs", "since": 0}
+          ],
+          "assertions": []
+        }
+        """
+        match parse_e2e_scenario_json(sc4_doc) {
+            .Ok(sc4) => {
+                let r4: E2eScenarioReport = run_e2e_scenario_with_http(sc4, "mem", ctrl, "", "", 1000u64)
+                let reqs4: Vec<str> = e2e_mock_take_reqs(mock)
+                assert r4.passed == 1u64 && r4.failed == 1u64 && r4.total_steps == 2u64
+                assert r4.results[1u64].detail.contains("VerifyError")
+                assert e2e_mock_count_prefix(reqs4.view_of(), "GET /logs?since=0 ") == 2u64
+            },
+            .Err(_) => assert false,
+        }
+
+        // 5. Clean logs on both fetches with no quit: passes cleanly.
+        e2e_mock_set_since0(mock, [clean.clone(), clean.clone()])
+        match parse_e2e_scenario_json(sc4_doc) {
+            .Ok(sc5) => {
+                let r5: E2eScenarioReport = run_e2e_scenario_with_http(sc5, "mem", ctrl, "", "", 1000u64)
+                let reqs5: Vec<str> = e2e_mock_take_reqs(mock)
+                assert r5.passed == 1u64 && r5.failed == 0u64 && r5.total_steps == 1u64
+                assert e2e_mock_count_prefix(reqs5.view_of(), "GET /logs?since=0 ") == 2u64
+            },
+            .Err(_) => assert false,
         }
     }
 }
