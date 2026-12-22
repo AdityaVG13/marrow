@@ -42,7 +42,9 @@ priv const GL_DEPTH_COMPONENT24: u32 = 0x81A6u32
 priv const GL_RGBA16F: u32 = 0x881Au32
 priv const GL_R11F_G11F_B10F: u32 = 0x8C3Au32
 
+priv const GL_ARRAY_BUFFER: u32 = 0x8892u32
 priv const GL_STREAM_DRAW: u32 = 0x88E0u32
+priv const GL_STATIC_DRAW: u32 = 0x88E4u32
 priv const GL_DYNAMIC_DRAW: u32 = 0x88E8u32
 priv const GL_UNIFORM_BUFFER: u32 = 0x8A11u32
 
@@ -1164,4 +1166,315 @@ pub fn BeamRenderer.destroy(mut br: BeamRenderer) needs { sys.SysC } {
     br.ready = false
     br.last_error = ""
     br.builder.clear()
+}
+
+/// Compiles `VSH_INSTANCED_MESH` / `FSH_INSTANCED_MESH`, binds canonical 3D UBO
+/// slots and samplers (`bind_program_3d`), and allocates the streaming instance
+/// VBO (`64 B` stride) and `12,288 B` `BonePaletteUbo` buffer (slot `6`).
+/// Returns a non-ready `MeshRenderer` with `last_error` set when GL is unavailable or compilation fails.
+pub fn MeshRenderer.init() -> MeshRenderer needs { sys.SysC } {
+    let mr: MeshRenderer = MeshRenderer.with_capacity(256u64)
+    let err_buf: [u8; 2048] = [0u8; 2048]
+    let prog: u32 = sys.SysC.msys_gl_compile_program(VSH_INSTANCED_MESH, FSH_INSTANCED_MESH, mut err_buf)
+    if prog == 0u32 {
+        let msg: str = cstr_to_str(err_buf)
+        mr.last_error = if msg.is_empty() {
+            "mesh shader compilation or link failed"
+        } else {
+            msg
+        }
+        return mr
+    }
+    bind_program_3d(prog)
+    let inst_vbo: u32 = sys.SysC.msys_gl_create_buffer(MESH_INSTANCE_BYTES * 256u64, GL_STREAM_DRAW)
+    if inst_vbo == 0u32 {
+        sys.SysC.msys_gl_delete_program(prog)
+        mr.last_error = "failed to allocate mesh instance buffer"
+        return mr
+    }
+    let bone_ubo: u32 = sys.SysC.msys_gl_create_buffer(BONE_PALETTE_BYTES, GL_DYNAMIC_DRAW)
+    if bone_ubo == 0u32 {
+        sys.SysC.msys_gl_delete_buffer(inst_vbo)
+        sys.SysC.msys_gl_delete_program(prog)
+        mr.last_error = "failed to allocate bone palette uniform buffer"
+        return mr
+    }
+    mr.prog = prog
+    mr.inst_vbo = inst_vbo
+    mr.bone_ubo = bone_ubo
+    mr.ready = true
+    mr
+}
+
+/// Uploads packed `32 B` `MeshVertex` bytes (`verts`) and packed little-endian
+/// `u32` triangle index bytes (`indices`) into static GL buffers and creates a
+/// matching instanced VAO. Returns a 1-based `mesh_id`, or `0` on invalid input
+/// or allocation failure. Uploads both buffers via `GL_ARRAY_BUFFER` inside a
+/// saved state frame so no caller VAO element-array binding is mutated.
+pub fn MeshRenderer.upload_mesh(
+    mut mr: MeshRenderer,
+    verts: [u8],
+    indices: [u8],
+) -> u32 needs { sys.SysC } {
+    if !mr.ready || mr.inst_vbo == 0u32 || verts.len() == 0u64 || indices.len() == 0u64 {
+        return 0u32
+    }
+    if (verts.len() % MESH_VERTEX_BYTES) != 0u64 || (indices.len() % MESH_INDEX_BYTES) != 0u64 {
+        return 0u32
+    }
+    let idx_count_u64: u64 = indices.len() / MESH_INDEX_BYTES
+    if idx_count_u64 == 0u64 || idx_count_u64 > 0x7FFF_FFFFu64 {
+        return 0u32
+    }
+    let vert_vbo: u32 = sys.SysC.msys_gl_create_buffer(verts.len(), GL_STATIC_DRAW)
+    if vert_vbo == 0u32 {
+        return 0u32
+    }
+    let idx_ebo: u32 = sys.SysC.msys_gl_create_buffer(indices.len(), GL_STATIC_DRAW)
+    if idx_ebo == 0u32 {
+        sys.SysC.msys_gl_delete_buffer(vert_vbo)
+        return 0u32
+    }
+    sys.SysC.msys_gl_save_state()
+    sys.SysC.msys_gl_update_buffer(vert_vbo, GL_ARRAY_BUFFER, 0u64, verts)
+    sys.SysC.msys_gl_update_buffer(idx_ebo, GL_ARRAY_BUFFER, 0u64, indices)
+    sys.SysC.msys_gl_restore_state()
+
+    let vao: u32 = sys.SysC.msys_gl_create_mesh_vao(vert_vbo, idx_ebo, mr.inst_vbo)
+    if vao == 0u32 {
+        sys.SysC.msys_gl_delete_buffer(idx_ebo)
+        sys.SysC.msys_gl_delete_buffer(vert_vbo)
+        return 0u32
+    }
+    mr.meshes.push(GpuMesh {
+        vert_vbo: vert_vbo,
+        idx_ebo: idx_ebo,
+        vao: vao,
+        idx_count: idx_count_u64.to_u32(),
+    })
+    mr.meshes.len().to_u32()
+}
+
+/// Uploads up to `BONE_PALETTE_BYTES` (`12,288 B`, `256` affine `mat3x4` bones)
+/// into `mr.bone_ubo` while preserving caller GL state.
+pub fn MeshRenderer.upload_bones(mr: MeshRenderer, bone_bytes: [u8]) needs { sys.SysC } {
+    if !mr.ready || mr.bone_ubo == 0u32 || bone_bytes.len() == 0u64 {
+        return
+    }
+    let n: u64 = std.num.min<u64>(bone_bytes.len(), BONE_PALETTE_BYTES)
+    sys.SysC.msys_gl_save_state()
+    sys.SysC.msys_gl_update_buffer(mr.bone_ubo, GL_UNIFORM_BUFFER, 0u64, bone_bytes[0u64..n])
+    sys.SysC.msys_gl_restore_state()
+}
+
+priv fn draw_mesh_groups(
+    mr: MeshRenderer,
+    ubo_buf: u32,
+    bone_buf: u32,
+    atlas_tex: u32,
+    mat_lut_tex: u32,
+    lightmap_tex: u32,
+) needs { sys.SysC } {
+    let all_bytes: [u8] = mr.batch.bytes.view_of()
+    let total_len: u64 = all_bytes.len()
+    let mesh_len: u64 = mr.meshes.len()
+    let gi: u64 = 0u64
+    let gcount: u64 = mr.batch.groups.len()
+    while gi < gcount {
+        let g: MeshDrawGroup = mr.batch.groups[gi]
+        if g.mesh_id > 0u32 && g.instance_count > 0u32 {
+            let midx: u64 = (g.mesh_id - 1u32).to_u64()
+            if midx < mesh_len {
+                let m: GpuMesh = mr.meshes[midx]
+                let byte_len: u64 = g.instance_count.to_u64() * MESH_INSTANCE_BYTES
+                if m.vao != 0u32 && m.idx_count > 0u32 && g.byte_offset <= total_len && byte_len <= total_len - g.byte_offset {
+                    let slice: [u8] = all_bytes[g.byte_offset .. g.byte_offset + byte_len]
+                    sys.SysC.msys_gl_draw_meshes_instanced(
+                        mr.prog,
+                        m.vao,
+                        m.idx_count,
+                        mr.inst_vbo,
+                        slice,
+                        g.instance_count,
+                        ubo_buf,
+                        bone_buf,
+                        atlas_tex,
+                        mat_lut_tex,
+                        lightmap_tex,
+                    )
+                }
+            }
+        }
+        gi += 1u64
+    }
+}
+
+/// Groups queued `MeshInstance` records by `mesh_id` and draws each group with
+/// depth testing (`GL_LEQUAL`), depth writes enabled, and backface culling enabled.
+/// Uses `mr.bone_ubo` when `bone_ubo_buf == 0`. When `main_fbo != 0`, binds
+/// `main_fbo` and viewport `(w, h)` inside a saved GL state frame. Always clears
+/// queued instances while retaining CPU buffer capacity and uploaded meshes.
+pub fn MeshRenderer.flush(
+    mut mr: MeshRenderer,
+    ubo_buf: u32,
+    bone_ubo_buf: u32,
+    atlas_tex: u32,
+    mat_lut_tex: u32,
+    lightmap_tex: u32,
+    main_fbo: u32,
+    w: i32,
+    h: i32,
+) needs { sys.SysC } {
+    if mr.ready && mr.batch.count > 0u32 && mr.prog != 0u32 && mr.inst_vbo != 0u32 {
+        let _ = mr.batch.group()
+        let bone_buf: u32 = if bone_ubo_buf != 0u32 { bone_ubo_buf } else { mr.bone_ubo }
+        if main_fbo != 0u32 {
+            sys.SysC.msys_gl_save_state()
+            sys.SysC.msys_gl_bind_fbo(main_fbo, w, h)
+            draw_mesh_groups(mr, ubo_buf, bone_buf, atlas_tex, mat_lut_tex, lightmap_tex)
+            sys.SysC.msys_gl_restore_state()
+        } else {
+            draw_mesh_groups(mr, ubo_buf, bone_buf, atlas_tex, mat_lut_tex, lightmap_tex)
+        }
+    }
+    mr.batch.clear()
+}
+
+/// Releases all OpenGL objects owned by `mr` (including every uploaded mesh)
+/// and clears queued instances. Safe to call multiple times or when uninitialized.
+pub fn MeshRenderer.destroy(mut mr: MeshRenderer) needs { sys.SysC } {
+    let i: u64 = 0u64
+    let n: u64 = mr.meshes.len()
+    while i < n {
+        let m: GpuMesh = mr.meshes[i]
+        sys.SysC.msys_gl_delete_vao(m.vao)
+        sys.SysC.msys_gl_delete_buffer(m.vert_vbo)
+        sys.SysC.msys_gl_delete_buffer(m.idx_ebo)
+        i += 1u64
+    }
+    mr.meshes.clear()
+    sys.SysC.msys_gl_delete_buffer(mr.inst_vbo)
+    mr.inst_vbo = 0u32
+    sys.SysC.msys_gl_delete_buffer(mr.bone_ubo)
+    mr.bone_ubo = 0u32
+    sys.SysC.msys_gl_delete_program(mr.prog)
+    mr.prog = 0u32
+    mr.ready = false
+    mr.last_error = ""
+    mr.batch.clear()
+}
+
+/// Compiles `VSH_PARTICLE` / `FSH_PARTICLE`, binds `BloodUbo` (slot `7`) and
+/// `uAtlas` (unit `0`), sets `uParticleAtlasGrid` to `1x1`, and allocates the
+/// streaming VBO and instanced VAO for `32 B` `ParticleInstance` records.
+/// Returns a non-ready `ParticleRenderer` with `last_error` set when GL is unavailable or compilation fails.
+pub fn ParticleRenderer.init() -> ParticleRenderer needs { sys.SysC } {
+    let pr: ParticleRenderer = ParticleRenderer.with_capacity(1024u64)
+    let err_buf: [u8; 2048] = [0u8; 2048]
+    let prog: u32 = sys.SysC.msys_gl_compile_program(VSH_PARTICLE, FSH_PARTICLE, mut err_buf)
+    if prog == 0u32 {
+        let msg: str = cstr_to_str(err_buf)
+        pr.last_error = if msg.is_empty() {
+            "particle shader compilation or link failed"
+        } else {
+            msg
+        }
+        return pr
+    }
+    bind_program_3d(prog)
+    sys.SysC.msys_gl_uniform4f(prog, "uParticleAtlasGrid", 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    let vbo: u32 = sys.SysC.msys_gl_create_buffer(PARTICLE_INSTANCE_BYTES * 1024u64, GL_STREAM_DRAW)
+    if vbo == 0u32 {
+        sys.SysC.msys_gl_delete_program(prog)
+        pr.last_error = "failed to allocate particle instance buffer"
+        return pr
+    }
+    let vao: u32 = sys.SysC.msys_gl_create_particle_vao(vbo)
+    if vao == 0u32 {
+        sys.SysC.msys_gl_delete_buffer(vbo)
+        sys.SysC.msys_gl_delete_program(prog)
+        pr.last_error = "failed to create particle vertex array"
+        return pr
+    }
+    pr.prog = prog
+    pr.vao = vao
+    pr.inst_vbo = vbo
+    pr.ready = true
+    pr.grid_dirty = false
+    pr
+}
+
+/// Flushes `count` pre-packed `32 B` `ParticleInstance` records from `data` for
+/// one blend bucket (`PARTICLE_BLEND_CUTOUT`, `PARTICLE_BLEND_ALPHA`, or
+/// `PARTICLE_BLEND_ADDITIVE`). When `main_fbo != 0`, binds `main_fbo` and
+/// viewport `(w, h)` inside a saved GL state frame; when `main_fbo == 0`, draws
+/// into the currently bound framebuffer.
+pub fn ParticleRenderer.flush_bucket(
+    mut pr: ParticleRenderer,
+    data: [u8],
+    count: u32,
+    blend_mode: u32,
+    ubo_buf: u32,
+    atlas_tex: u32,
+    main_fbo: u32,
+    w: i32,
+    h: i32,
+) needs { sys.SysC } {
+    if !pr.ready || count == 0u32 || data.len() < PARTICLE_INSTANCE_BYTES || pr.prog == 0u32 || pr.vao == 0u32 || pr.inst_vbo == 0u32 {
+        return
+    }
+    if pr.grid_dirty {
+        let cols: u32 = if pr.atlas_cols > 0u32 { pr.atlas_cols } else { 1u32 }
+        let rows: u32 = if pr.atlas_rows > 0u32 { pr.atlas_rows } else { 1u32 }
+        sys.SysC.msys_gl_uniform4f(
+            pr.prog,
+            "uParticleAtlasGrid",
+            cols.to_f32(),
+            rows.to_f32(),
+            0.0f32,
+            0.0f32,
+        )
+        pr.grid_dirty = false
+    }
+    if main_fbo != 0u32 {
+        sys.SysC.msys_gl_save_state()
+        sys.SysC.msys_gl_bind_fbo(main_fbo, w, h)
+        sys.SysC.msys_gl_draw_particles_instanced(
+            pr.prog,
+            pr.vao,
+            pr.inst_vbo,
+            data,
+            count,
+            ubo_buf,
+            atlas_tex,
+            blend_mode,
+        )
+        sys.SysC.msys_gl_restore_state()
+    } else {
+        sys.SysC.msys_gl_draw_particles_instanced(
+            pr.prog,
+            pr.vao,
+            pr.inst_vbo,
+            data,
+            count,
+            ubo_buf,
+            atlas_tex,
+            blend_mode,
+        )
+    }
+}
+
+/// Releases all OpenGL objects owned by `pr` and clears its staging buffer.
+/// Safe to call multiple times or on an uninitialized `ParticleRenderer`.
+pub fn ParticleRenderer.destroy(mut pr: ParticleRenderer) needs { sys.SysC } {
+    sys.SysC.msys_gl_delete_vao(pr.vao)
+    pr.vao = 0u32
+    sys.SysC.msys_gl_delete_buffer(pr.inst_vbo)
+    pr.inst_vbo = 0u32
+    sys.SysC.msys_gl_delete_program(pr.prog)
+    pr.prog = 0u32
+    pr.ready = false
+    pr.last_error = ""
+    pr.grid_dirty = true
+    pr.staging.clear()
 }

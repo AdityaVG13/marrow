@@ -101,6 +101,7 @@ typedef uint64_t GLuint64;
 #define GL_LINEAR_MIPMAP_LINEAR 0x2703
 
 #define GL_UNSIGNED_BYTE 0x1401u
+#define GL_SHORT 0x1402u
 #define GL_UNSIGNED_SHORT 0x1403u
 #define GL_UNSIGNED_INT 0x1405u
 #define GL_FLOAT 0x1406u
@@ -134,7 +135,9 @@ typedef uint64_t GLuint64;
 #define GL_TIME_ELAPSED 0x88BFu
 
 #define GL_ARRAY_BUFFER 0x8892u
+#define GL_ELEMENT_ARRAY_BUFFER 0x8893u
 #define GL_ARRAY_BUFFER_BINDING 0x8894u
+#define GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895u
 #define GL_STREAM_DRAW 0x88E0u
 #define GL_DYNAMIC_DRAW 0x88E8u
 #define GL_PIXEL_PACK_BUFFER 0x88EBu
@@ -267,6 +270,7 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *VertexAttribDivisor)(GLuint, GLuint);
     void (MSYS_GLAPI *DrawArrays)(GLenum, GLint, GLsizei);
     void (MSYS_GLAPI *DrawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei);
+    void (MSYS_GLAPI *DrawElementsInstanced)(GLenum, GLsizei, GLenum, const void *, GLsizei);
 
     void (MSYS_GLAPI *GenQueries)(GLsizei, GLuint *);
     void (MSYS_GLAPI *BeginQuery)(GLenum, GLuint);
@@ -561,6 +565,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(VertexAttribDivisor);
     LOAD_GL(DrawArrays);
     LOAD_GL(DrawArraysInstanced);
+    LOAD_GL(DrawElementsInstanced);
 
     LOAD_GL(GenQueries);
     LOAD_GL(BeginQuery);
@@ -1360,6 +1365,254 @@ void msys_gl_draw_beams_instanced(
     if (ubo_buf != 0 && g_gl.BindBufferBase) {
         g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 7u, ubo_buf);
     }
+    g_gl.UseProgram(prog);
+    g_gl.BindVertexArray(vao);
+    g_gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)draw_count);
+
+    msys_gl_restore_state();
+}
+
+uint32_t msys_gl_create_mesh_vao(uint32_t vert_vbo, uint32_t idx_ebo, uint32_t inst_vbo) {
+    if (!g_gl.ready || vert_vbo == 0 || idx_ebo == 0 || inst_vbo == 0 ||
+        !g_gl.VertexAttribPointer || !g_gl.VertexAttribIPointer || !g_gl.VertexAttribDivisor) {
+        return 0;
+    }
+    GLuint vao = 0;
+    g_gl.GenVertexArrays(1, &vao);
+    if (!vao) return 0;
+
+    GLint prev_vao = 0, prev_vbo = 0, prev_ebo = 0;
+    g_gl.GetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+    g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
+    if (prev_vao != 0 || !g_gl.is_core_profile) {
+        g_gl.GetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prev_ebo);
+    }
+
+    g_gl.BindVertexArray(vao);
+    g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, idx_ebo);
+
+    /* 32-byte MeshVertex layout (divisor 0, matches VSH_INSTANCED_MESH):
+     * loc 0: vec3 aPos (f32x3) at offset 0
+     * loc 1: vec4 aOctNormTan (norm i16x4) at offset 12
+     * loc 2: vec2 aUv (norm u16x2) at offset 20
+     * loc 3: uvec4 aJoints (integer u8x4) at offset 24
+     * loc 4: vec4 aWeights (norm u8x4) at offset 28 */
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, vert_vbo);
+
+    g_gl.EnableVertexAttribArray(0);
+    g_gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 32, (const void *)(uintptr_t)0);
+    g_gl.VertexAttribDivisor(0, 0);
+
+    g_gl.EnableVertexAttribArray(1);
+    g_gl.VertexAttribPointer(1, 4, GL_SHORT, GL_TRUE, 32, (const void *)(uintptr_t)12);
+    g_gl.VertexAttribDivisor(1, 0);
+
+    g_gl.EnableVertexAttribArray(2);
+    g_gl.VertexAttribPointer(2, 2, GL_UNSIGNED_SHORT, GL_TRUE, 32, (const void *)(uintptr_t)20);
+    g_gl.VertexAttribDivisor(2, 0);
+
+    g_gl.EnableVertexAttribArray(3);
+    g_gl.VertexAttribIPointer(3, 4, GL_UNSIGNED_BYTE, 32, (const void *)(uintptr_t)24);
+    g_gl.VertexAttribDivisor(3, 0);
+
+    g_gl.EnableVertexAttribArray(4);
+    g_gl.VertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 32, (const void *)(uintptr_t)28);
+    g_gl.VertexAttribDivisor(4, 0);
+
+    /* 64-byte MeshInstance layout (divisor 1, matches VSH_INSTANCED_MESH):
+     * loc 5: vec4 aRelPosSx (f32x4) at offset 0
+     * loc 6: vec4 aQuat (f32x4) at offset 16
+     * loc 7: vec2 aScaleYz (f32x2) at offset 32
+     * loc 8: vec4 aUvRect (norm u16x4) at offset 40
+     * loc 9: vec4 aColor (norm u8x4 LE) at offset 48
+     * loc 10: vec4 aLightMat (norm u8x4) at offset 52
+     * loc 11: uvec4 aMeta (integer u16x4) at offset 56 */
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, inst_vbo);
+
+    g_gl.EnableVertexAttribArray(5);
+    g_gl.VertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, 64, (const void *)(uintptr_t)0);
+    g_gl.VertexAttribDivisor(5, 1);
+
+    g_gl.EnableVertexAttribArray(6);
+    g_gl.VertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, 64, (const void *)(uintptr_t)16);
+    g_gl.VertexAttribDivisor(6, 1);
+
+    g_gl.EnableVertexAttribArray(7);
+    g_gl.VertexAttribPointer(7, 2, GL_FLOAT, GL_FALSE, 64, (const void *)(uintptr_t)32);
+    g_gl.VertexAttribDivisor(7, 1);
+
+    g_gl.EnableVertexAttribArray(8);
+    g_gl.VertexAttribPointer(8, 4, GL_UNSIGNED_SHORT, GL_TRUE, 64, (const void *)(uintptr_t)40);
+    g_gl.VertexAttribDivisor(8, 1);
+
+    g_gl.EnableVertexAttribArray(9);
+    g_gl.VertexAttribPointer(9, 4, GL_UNSIGNED_BYTE, GL_TRUE, 64, (const void *)(uintptr_t)48);
+    g_gl.VertexAttribDivisor(9, 1);
+
+    g_gl.EnableVertexAttribArray(10);
+    g_gl.VertexAttribPointer(10, 4, GL_UNSIGNED_BYTE, GL_TRUE, 64, (const void *)(uintptr_t)52);
+    g_gl.VertexAttribDivisor(10, 1);
+
+    g_gl.EnableVertexAttribArray(11);
+    g_gl.VertexAttribIPointer(11, 4, GL_UNSIGNED_SHORT, 64, (const void *)(uintptr_t)56);
+    g_gl.VertexAttribDivisor(11, 1);
+
+    /* Restore prior VAO first so idx_ebo stays attached to vao; only restore
+     * GL_ELEMENT_ARRAY_BUFFER when a VAO is active or on a compat context. */
+    g_gl.BindVertexArray((GLuint)prev_vao);
+    if (prev_vao != 0 || !g_gl.is_core_profile) {
+        g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)prev_ebo);
+    }
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
+    return vao;
+}
+
+void msys_gl_draw_meshes_instanced(
+    uint32_t prog, uint32_t vao, uint32_t idx_count, uint32_t inst_vbo,
+    const uint8_t *inst_data, size_t inst_data_len, uint32_t inst_count,
+    uint32_t ubo_buf, uint32_t bone_ubo_buf,
+    uint32_t atlas_tex, uint32_t mat_lut_tex, uint32_t lightmap_tex
+) {
+    if (!g_gl.ready || prog == 0 || vao == 0 || idx_count == 0 || inst_vbo == 0 ||
+        !inst_data || inst_count == 0 || idx_count > (uint32_t)INT32_MAX) {
+        return;
+    }
+    if (!g_gl.DrawElementsInstanced || g_state_depth >= MSYS_GL_STATE_STACK) return;
+    size_t max_count = inst_data_len / 64u;
+    size_t draw_count = (size_t)inst_count < max_count ? (size_t)inst_count : max_count;
+    if (draw_count == 0) return;
+    if (draw_count > (size_t)INT32_MAX) draw_count = (size_t)INT32_MAX;
+    size_t bytes = draw_count * 64u;
+
+    msys_gl_save_state();
+
+    g_gl.Enable(GL_DEPTH_TEST);
+    if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
+    g_gl.DepthMask(GL_TRUE);
+    g_gl.Enable(GL_CULL_FACE);
+    g_gl.Disable(GL_BLEND);
+
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, inst_vbo);
+    g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, inst_data, GL_STREAM_DRAW);
+    if (ubo_buf != 0 && g_gl.BindBufferBase) {
+        g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 7u, ubo_buf);
+    }
+    if (bone_ubo_buf != 0 && g_gl.BindBufferBase) {
+        g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 6u, bone_ubo_buf);
+    }
+
+    const GLuint texs[3] = { atlas_tex, mat_lut_tex, lightmap_tex };
+    for (GLuint u = 0; u < 3u; u++) {
+        g_gl.ActiveTexture(GL_TEXTURE0 + u);
+        g_gl.BindTexture(GL_TEXTURE_2D, texs[u]);
+        if (g_gl.BindSampler) {
+            g_gl.BindSampler(u, 0);
+        }
+    }
+    g_gl.ActiveTexture(GL_TEXTURE0);
+
+    g_gl.UseProgram(prog);
+    g_gl.BindVertexArray(vao);
+    g_gl.DrawElementsInstanced(
+        GL_TRIANGLES, (GLsizei)idx_count, GL_UNSIGNED_INT, (const void *)0, (GLsizei)draw_count
+    );
+
+    msys_gl_restore_state();
+}
+
+uint32_t msys_gl_create_particle_vao(uint32_t inst_vbo) {
+    if (!g_gl.ready || inst_vbo == 0 || !g_gl.VertexAttribPointer ||
+        !g_gl.VertexAttribIPointer || !g_gl.VertexAttribDivisor) {
+        return 0;
+    }
+    GLuint vao = 0;
+    g_gl.GenVertexArrays(1, &vao);
+    if (!vao) return 0;
+
+    GLint prev_vao = 0, prev_vbo = 0;
+    g_gl.GetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+    g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
+
+    g_gl.BindVertexArray(vao);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, inst_vbo);
+    /* 32-byte ParticleInstance layout (divisor 1, matches VSH_PARTICLE):
+     * loc 0: vec4 aRelPosSize (rel_x, rel_y, rel_z, size) at offset 0
+     * loc 1: float aRot (rot radians) at offset 16
+     * loc 2: uvec2 aSprite (integer u16x2: sprite_id, pad_u16) at offset 20
+     * loc 3: vec4 aColor (norm u8x4 LE rgba_le) at offset 24
+     * loc 4: uvec4 aParams (integer u8x4: emissive, blend, pad0, pad1) at offset 28 */
+    g_gl.EnableVertexAttribArray(0);
+    g_gl.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 32, (const void *)(uintptr_t)0);
+    g_gl.VertexAttribDivisor(0, 1);
+
+    g_gl.EnableVertexAttribArray(1);
+    g_gl.VertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 32, (const void *)(uintptr_t)16);
+    g_gl.VertexAttribDivisor(1, 1);
+
+    g_gl.EnableVertexAttribArray(2);
+    g_gl.VertexAttribIPointer(2, 2, GL_UNSIGNED_SHORT, 32, (const void *)(uintptr_t)20);
+    g_gl.VertexAttribDivisor(2, 1);
+
+    g_gl.EnableVertexAttribArray(3);
+    g_gl.VertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, 32, (const void *)(uintptr_t)24);
+    g_gl.VertexAttribDivisor(3, 1);
+
+    g_gl.EnableVertexAttribArray(4);
+    g_gl.VertexAttribIPointer(4, 4, GL_UNSIGNED_BYTE, 32, (const void *)(uintptr_t)28);
+    g_gl.VertexAttribDivisor(4, 1);
+
+    g_gl.BindVertexArray((GLuint)prev_vao);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
+    return vao;
+}
+
+void msys_gl_draw_particles_instanced(
+    uint32_t prog, uint32_t vao, uint32_t inst_vbo,
+    const uint8_t *data, size_t data_len, uint32_t count,
+    uint32_t ubo_buf, uint32_t atlas_tex, uint32_t blend_mode
+) {
+    if (!g_gl.ready || prog == 0 || vao == 0 || inst_vbo == 0 || !data || count == 0) return;
+    if (!g_gl.DrawArraysInstanced || g_state_depth >= MSYS_GL_STATE_STACK) return;
+    size_t max_count = data_len / 32u;
+    size_t draw_count = (size_t)count < max_count ? (size_t)count : max_count;
+    if (draw_count == 0) return;
+    if (draw_count > (size_t)INT32_MAX) draw_count = (size_t)INT32_MAX;
+    size_t bytes = draw_count * 32u;
+
+    msys_gl_save_state();
+
+    g_gl.Enable(GL_DEPTH_TEST);
+    if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
+    g_gl.Disable(GL_CULL_FACE);
+    if (blend_mode == 0u) {
+        g_gl.DepthMask(GL_TRUE);
+        g_gl.Disable(GL_BLEND);
+    } else {
+        g_gl.DepthMask(GL_FALSE);
+        g_gl.Enable(GL_BLEND);
+        if (g_gl.BlendEquationSeparate) {
+            g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        }
+        GLenum dst = (blend_mode == 2u) ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA;
+        if (g_gl.BlendFuncSeparate) {
+            g_gl.BlendFuncSeparate(GL_SRC_ALPHA, dst, GL_SRC_ALPHA, dst);
+        } else if (g_gl.BlendFunc) {
+            g_gl.BlendFunc(GL_SRC_ALPHA, dst);
+        }
+    }
+
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, inst_vbo);
+    g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, data, GL_STREAM_DRAW);
+    if (ubo_buf != 0 && g_gl.BindBufferBase) {
+        g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 7u, ubo_buf);
+    }
+
+    g_gl.ActiveTexture(GL_TEXTURE0);
+    g_gl.BindTexture(GL_TEXTURE_2D, atlas_tex);
+    if (g_gl.BindSampler) {
+        g_gl.BindSampler(0, 0);
+    }
+
     g_gl.UseProgram(prog);
     g_gl.BindVertexArray(vao);
     g_gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)draw_count);

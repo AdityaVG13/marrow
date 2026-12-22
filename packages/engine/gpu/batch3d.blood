@@ -11,11 +11,26 @@ namespace gpu
 /// Exact serialized byte stride of `MeshVertex` (`loc 0..4`, divisor `0`).
 pub const MESH_VERTEX_BYTES: u64 = 32u64
 
+/// Exact serialized byte size of one `u32` mesh triangle index (`GL_UNSIGNED_INT`).
+pub const MESH_INDEX_BYTES: u64 = 4u64
+
 /// Exact serialized byte stride of `MeshInstance` (`loc 5..11`, divisor `1`, one cache line).
 pub const MESH_INSTANCE_BYTES: u64 = 64u64
 
 /// Exact serialized byte stride of `BeamSegment` (`loc 0..4`, divisor `1`, 4-vertex strip).
 pub const BEAM_SEGMENT_BYTES: u64 = 48u64
+
+/// Exact serialized byte stride of `ParticleInstance` (`loc 0..4`, divisor `1`, 4-vertex strip).
+pub const PARTICLE_INSTANCE_BYTES: u64 = 32u64
+
+/// Particle blend mode `0`: alpha-tested cutout (`GL_DEPTH_MASK = GL_TRUE`, blending disabled).
+pub const PARTICLE_BLEND_CUTOUT: u32 = 0u32
+
+/// Particle blend mode `1`: alpha blended (`GL_DEPTH_MASK = GL_FALSE`, `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`).
+pub const PARTICLE_BLEND_ALPHA: u32 = 1u32
+
+/// Particle blend mode `2`: additive glow (`GL_DEPTH_MASK = GL_FALSE`, `SRC_ALPHA / ONE`).
+pub const PARTICLE_BLEND_ADDITIVE: u32 = 2u32
 
 /// Exact serialized byte stride of `MaterialHint` (four contiguous `RGBA8` texels).
 pub const MATERIAL_HINT_BYTES: u64 = 16u64
@@ -1035,4 +1050,174 @@ pub fn BeamRenderer.push_box(
     width_px: f32,
 ) {
     push_line_box(mut br.builder, min_x, min_y, min_z, max_x, max_y, max_z, rgba, width_px)
+}
+
+/// Uploaded indexed static or skeletal mesh owned by a `MeshRenderer`.
+@derive(Copy, Eq)
+pub struct GpuMesh {
+    /// Vertex buffer holding packed `32 B` `MeshVertex` records.
+    pub vert_vbo: u32,
+    /// Element array buffer holding packed little-endian `u32` triangle indices.
+    pub idx_ebo: u32,
+    /// Vertex array object binding `vert_vbo`, `idx_ebo`, and the renderer's `inst_vbo`.
+    pub vao: u32,
+    /// Number of `u32` triangle indices stored in `idx_ebo`.
+    pub idx_count: u32,
+}
+
+/// Batched GPU renderer for depth-tested instanced static and skeletal 3D meshes.
+pub struct MeshRenderer {
+    /// Compiled `VSH_INSTANCED_MESH` + `FSH_INSTANCED_MESH` OpenGL program handle (`0` before `init`).
+    pub prog: u32,
+    /// Streaming vertex buffer holding packed `64 B` `MeshInstance` records.
+    pub inst_vbo: u32,
+    /// Dynamic `12,288 B` `BonePaletteUbo` buffer bound to slot `6` (`0` before `init`).
+    pub bone_ubo: u32,
+    /// Dense table of uploaded meshes indexed by `mesh_id - 1` (`mesh_id == 0` is invalid).
+    pub meshes: Vec<GpuMesh>,
+    /// Reusable CPU-side `InstanceBatch` grouping queued `64 B` instances by `mesh_id`.
+    pub batch: InstanceBatch,
+    /// True after `init` compiles the mesh shader and allocates `inst_vbo` and `bone_ubo`.
+    pub ready: bool,
+    /// Most recent shader compilation or initialization error message.
+    pub last_error: str,
+}
+
+/// Creates an uninitialized `MeshRenderer` with zero initial instance capacity.
+pub fn MeshRenderer.new() -> MeshRenderer {
+    MeshRenderer {
+        prog: 0u32,
+        inst_vbo: 0u32,
+        bone_ubo: 0u32,
+        meshes: Vec.new<GpuMesh>(),
+        batch: InstanceBatch.new(),
+        ready: false,
+        last_error: "",
+    }
+}
+
+/// Creates an uninitialized `MeshRenderer` pre-sized for `inst_cap` queued instances.
+pub fn MeshRenderer.with_capacity(inst_cap: u64) -> MeshRenderer {
+    MeshRenderer {
+        prog: 0u32,
+        inst_vbo: 0u32,
+        bone_ubo: 0u32,
+        meshes: Vec.new<GpuMesh>(),
+        batch: InstanceBatch.with_capacity(inst_cap),
+        ready: false,
+        last_error: "",
+    }
+}
+
+/// Clears all queued mesh instances while keeping uploaded meshes and buffer capacity.
+pub fn MeshRenderer.clear(mut mr: MeshRenderer) {
+    mr.batch.clear()
+}
+
+/// Returns the number of queued `MeshInstance` records waiting for `flush`.
+pub fn MeshRenderer.count(mr: MeshRenderer) -> u32 {
+    mr.batch.count
+}
+
+/// Returns the number of uploaded GPU meshes stored in `mr`.
+pub fn MeshRenderer.mesh_count(mr: MeshRenderer) -> u32 {
+    mr.meshes.len().to_u32()
+}
+
+/// Looks up an uploaded `GpuMesh` by its 1-based `mesh_id`, or `.None` if out of range.
+pub fn MeshRenderer.get_mesh(mr: MeshRenderer, mesh_id: u32) -> Option<GpuMesh> {
+    if mesh_id == 0u32 {
+        return .None
+    }
+    let idx: u64 = (mesh_id - 1u32).to_u64()
+    if idx >= mr.meshes.len() {
+        return .None
+    }
+    .Some(mr.meshes[idx])
+}
+
+/// Appends one camera-relative `MeshInstance` for `mesh_id`.
+pub fn MeshRenderer.push_rel(mut mr: MeshRenderer, mesh_id: u32, inst: MeshInstance) {
+    mr.batch.push_rel(mesh_id, inst)
+}
+
+/// Appends one `MeshInstance` for `mesh_id`, subtracting `cam_pos` from `world_pos` in `f64`.
+pub fn MeshRenderer.push(
+    mut mr: MeshRenderer,
+    mesh_id: u32,
+    inst: MeshInstance,
+    world_pos: [f64; 3],
+    cam_pos: [f64; 3],
+) {
+    mr.batch.push(mesh_id, inst, world_pos, cam_pos)
+}
+
+/// Batched GPU renderer for camera-facing `32 B` `ParticleInstance` billboard quads.
+pub struct ParticleRenderer {
+    /// Compiled `VSH_PARTICLE` + `FSH_PARTICLE` OpenGL program handle (`0` before `init`).
+    pub prog: u32,
+    /// Instanced vertex array object configured for `32 B` `ParticleInstance` records.
+    pub vao: u32,
+    /// Streaming vertex buffer holding packed `ParticleInstance` instances.
+    pub inst_vbo: u32,
+    /// Particle sprite atlas column count sent via `uParticleAtlasGrid.x` (`>= 1`).
+    pub atlas_cols: u32,
+    /// Particle sprite atlas row count sent via `uParticleAtlasGrid.y` (`>= 1`).
+    pub atlas_rows: u32,
+    /// Reusable CPU-side byte staging buffer for packed `32 B` `ParticleInstance` buckets.
+    pub staging: Vec<u8>,
+    /// True after `init` compiles the particle shader and allocates the VBO and VAO.
+    pub ready: bool,
+    /// Most recent shader compilation or initialization error message.
+    pub last_error: str,
+    /// True when `uParticleAtlasGrid` must be uploaded before the next draw.
+    priv grid_dirty: bool,
+}
+
+/// Creates an uninitialized `ParticleRenderer` with zero staging bytes and a `1x1` atlas grid.
+pub fn ParticleRenderer.new() -> ParticleRenderer {
+    ParticleRenderer {
+        prog: 0u32,
+        vao: 0u32,
+        inst_vbo: 0u32,
+        atlas_cols: 1u32,
+        atlas_rows: 1u32,
+        staging: Vec.new<u8>(),
+        ready: false,
+        last_error: "",
+        grid_dirty: true,
+    }
+}
+
+/// Creates an uninitialized `ParticleRenderer` whose `staging` slice is pre-filled for
+/// `inst_cap` packed `32 B` `ParticleInstance` records (`inst_cap * 32 B`).
+pub fn ParticleRenderer.with_capacity(inst_cap: u64) -> ParticleRenderer {
+    ParticleRenderer {
+        prog: 0u32,
+        vao: 0u32,
+        inst_vbo: 0u32,
+        atlas_cols: 1u32,
+        atlas_rows: 1u32,
+        staging: Vec.filled<u8>(inst_cap * PARTICLE_INSTANCE_BYTES, 0u8),
+        ready: false,
+        last_error: "",
+        grid_dirty: true,
+    }
+}
+
+/// Returns how many `32 B` `ParticleInstance` records fit in `pr.staging`.
+pub fn ParticleRenderer.staging_capacity(pr: ParticleRenderer) -> u32 {
+    (pr.staging.len() / PARTICLE_INSTANCE_BYTES).to_u32()
+}
+
+/// Sets the particle sprite atlas grid dimensions (`cols x rows`, clamped to `>= 1`)
+/// for `uParticleAtlasGrid`. Applied automatically on the next `flush_bucket`.
+pub fn ParticleRenderer.set_atlas_grid(mut pr: ParticleRenderer, cols: u32, rows: u32) {
+    let c: u32 = if cols > 0u32 { cols } else { 1u32 }
+    let r: u32 = if rows > 0u32 { rows } else { 1u32 }
+    if pr.atlas_cols != c || pr.atlas_rows != r {
+        pr.atlas_cols = c
+        pr.atlas_rows = r
+        pr.grid_dirty = true
+    }
 }

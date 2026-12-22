@@ -1,0 +1,2323 @@
+namespace refinedstorage
+
+// Minecraft-native 9-slice GUIs for Refined Storage built on `kit_vanilla` and `ui.UiContext`.
+// Every surface snaps to the integer pixel grid (`radius_px = 0`) with zero web components,
+// supporting Light (`#C6C6C6`), Dark (`#2D2F33`), and HighContrast vanilla kit themes.
+// Unofficial clean-room Blood port for Marrow inspired by `refinedmods/refinedstorage2` (MIT).
+// The autocrafting tree preview uses a clean-room iterative layered-DAG layout.
+
+/// Contract version for the Refined Storage GUI module.
+pub const RS_GUI_VERSION: u32 = 1u32
+
+/// Number of columns in the virtual-scrolled Grid storage matrix.
+pub const RS_GRID_COLS: u32 = 9u32
+
+/// Default visible row count in the Grid storage viewport (`9 x 4 = 36` slots).
+pub const RS_GRID_DEFAULT_VISIBLE_ROWS: u32 = 4u32
+
+/// Maximum supported visible row count in the Grid storage viewport.
+pub const RS_GRID_MAX_VISIBLE_ROWS: u32 = 12u32
+
+/// Number of upgrade slots displayed on Importer, Exporter, and Interface screens.
+pub const RS_UPGRADE_SLOTS: u64 = 4u64
+
+/// Number of security card slots displayed in the Security Manager (`9 x 2`).
+pub const RS_SECURITY_CARD_SLOTS: u64 = 18u64
+
+/// Sentinel `parent_idx` marking a root node in `RsCraftTreeNode`.
+pub const RS_TREE_NO_PARENT: u32 = 0xFFFF_FFFFu32
+
+/// Sentinel index indicating no task or card is currently selected.
+pub const RS_NO_SELECTION: i32 = -1i32
+
+/// Sentinel index indicating no slot was clicked during the current frame.
+pub const RS_SLOT_NONE: i32 = -1i32
+
+priv const RG_COLOR_WHITE: u32 = 0xFFFFFFFFu32
+priv const RG_COLOR_BTN_PRESSED: u32 = 0xD8DCE4FFu32
+priv const RG_COLOR_LED_EMPTY: u32 = 0x1A1B1EFFu32
+priv const RG_COLOR_LED_GREEN: u32 = 0x22C55EFFu32
+priv const RG_COLOR_LED_ORANGE: u32 = 0xF97316FFu32
+priv const RG_COLOR_LED_RED: u32 = 0xEF4444FFu32
+priv const RG_COLOR_LED_FULL: u32 = 0xDC2626FFu32
+priv const RG_COLOR_CREATIVE: u32 = 0xC084FCFFu32
+priv const RG_COLOR_TICK: u32 = 0x00000066u32
+priv const RG_COLOR_DARK_SLOT_TINT: u32 = 0xFFFFFFFFu32
+priv const RG_COLOR_TREE_LINE_LIGHT: u32 = 0x3A3A3AFFu32
+priv const RG_COLOR_TREE_LINE_DARK: u32 = 0x9CA3AFFFu32
+priv const RG_COLOR_TEXT_SHADOW_LIGHT: u32 = 0xE0E0E0FFu32
+priv const RG_COLOR_TEXT_HOVER: u32 = 0xFFFFA0FFu32
+
+priv const RG_SIDE_GUTTER: f32 = 24.0f32
+priv const RG_SIDE_OFFSET_X: f32 = 22.0f32
+priv const RG_SIDE_PITCH_Y: f32 = 22.0f32
+priv const RG_ICON_12: f32 = 12.0f32
+priv const RG_INV_TOTAL_H: f32 = 87.0f32
+priv const RG_MAX_TREE_NODES: u64 = 64u64
+priv const RG_MAX_TREE_DEPTH: u32 = 16u32
+priv const RG_WHEEL_STEP_PX: f32 = 18.0f32
+
+// ---------------------------------------------------------------------------
+// Public Enums and Mode Cycling Helpers
+// ---------------------------------------------------------------------------
+
+/// Variant of the Refined Storage Grid screen.
+@derive(Copy, Eq)
+pub enum RsGridKind {
+    /// Standard storage Grid without crafting or pattern sections.
+    Normal,
+    /// Crafting Grid with a `3x3` crafting matrix, arrow, output slot, and Clear button.
+    Crafting,
+    /// Pattern Grid with `3x3` input matrix, output slot, pattern slots, and Encode controls.
+    Pattern,
+}
+
+/// Search box synchronization and focus behavior for the Grid screen.
+@derive(Copy, Eq)
+pub enum RsSearchMode {
+    /// Local search only; click the search box to type.
+    Normal,
+    /// Local search; automatically focuses the search box when opened.
+    NormalAuto,
+    /// Synchronizes the search query with the recipe viewer.
+    Synced,
+    /// Synchronizes the search query with the recipe viewer and auto-focuses on open.
+    SyncedAuto,
+}
+
+/// Device variant rendered by `render_io_gui`.
+@derive(Copy, Eq)
+pub enum RsIoKind {
+    /// Importer pulling resources from an adjacent inventory into the network.
+    Importer,
+    /// Exporter pushing resources from the network into an adjacent inventory.
+    Exporter,
+    /// Interface exposing both export configuration and import buffer slots.
+    Interface,
+}
+
+/// Execution bucket for an item or node inside the Autocrafting Monitor.
+@derive(Copy, Eq)
+pub enum RsCraftItemStatus {
+    /// Currently dispatched to an external processing machine.
+    Processing,
+    /// Currently being crafted internally by the network.
+    Crafting,
+    /// Queued and waiting for an earlier dependency or crafter slot.
+    Scheduled,
+    /// Missing required ingredients or prerequisites.
+    Missing,
+}
+
+/// Toggles between `storage.SortDir.Asc` and `storage.SortDir.Desc`.
+pub fn next_sort_dir(dir: storage.SortDir) -> storage.SortDir {
+    match dir {
+        .Asc => storage.SortDir.Desc,
+        .Desc => storage.SortDir.Asc,
+    }
+}
+
+/// Advances `storage.SortKey` cyclically (`Count -> Name -> Id -> Mod -> Recent -> Count`).
+pub fn next_sort_key(key: storage.SortKey) -> storage.SortKey {
+    match key {
+        .Count => storage.SortKey.Name,
+        .Name => storage.SortKey.Id,
+        .Id => storage.SortKey.Mod,
+        .Mod => storage.SortKey.Recent,
+        .Recent => storage.SortKey.Count,
+    }
+}
+
+/// Advances `GridViewMode` cyclically (`All -> Items -> Fluids -> All`).
+pub fn next_grid_view_mode(mode: GridViewMode) -> GridViewMode {
+    match mode {
+        .All => GridViewMode.Items,
+        .Items => GridViewMode.Fluids,
+        .Fluids => GridViewMode.All,
+    }
+}
+
+/// Advances `RsSearchMode` cyclically across all four modes.
+pub fn next_search_mode(mode: RsSearchMode) -> RsSearchMode {
+    match mode {
+        .Normal => RsSearchMode.NormalAuto,
+        .NormalAuto => RsSearchMode.Synced,
+        .Synced => RsSearchMode.SyncedAuto,
+        .SyncedAuto => RsSearchMode.Normal,
+    }
+}
+
+/// Advances a storage access mode cyclically (`Both -> InsertOnly -> ExtractOnly -> Both`).
+pub fn next_access_mode(mode: u8) -> u8 {
+    if mode == storage.ACCESS_BOTH {
+        storage.ACCESS_INSERT_ONLY
+    } else if mode == storage.ACCESS_INSERT_ONLY {
+        storage.ACCESS_EXTRACT_ONLY
+    } else {
+        storage.ACCESS_BOTH
+    }
+}
+
+/// Toggles `resource.FilterMode` between `Whitelist` and `Blacklist`.
+pub fn next_filter_mode(mode: resource.FilterMode) -> resource.FilterMode {
+    match mode {
+        .Whitelist => resource.FilterMode.Blacklist,
+        .Blacklist => resource.FilterMode.Whitelist,
+    }
+}
+
+/// Computes the O(1) visible slot window for a 9-column Grid viewport with zero overscan rows.
+pub fn grid_visible_range(total_items: u32, visible_rows: u32, scroll_y: f32) -> layout.VirtualRange {
+    let rows: u32 = rg_clamp_u32(visible_rows, 1u32, RS_GRID_MAX_VISIBLE_ROWS)
+    let view_h: f32 = rows.to_f32() * kit_vanilla.SLOT_SIZE
+    layout.compute_virtual_grid(
+        total_items,
+        RS_GRID_COLS,
+        kit_vanilla.SLOT_SIZE,
+        kit_vanilla.SLOT_SIZE,
+        0.0f32,
+        0.0f32,
+        view_h,
+        scroll_y,
+        0u32,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// View and Result Structs
+// ---------------------------------------------------------------------------
+
+/// Input view model for `render_grid_gui` (Grid, Crafting Grid, and Pattern Grid).
+pub struct RsGridGuiView {
+    /// Grid variant controlling optional crafting or pattern sections.
+    pub kind: RsGridKind
+    /// Current search query displayed inside the header EditBox.
+    pub query: str
+    /// Active redstone mode (`0` Ignore, `1` High, `2` Low).
+    pub redstone_mode: u8
+    /// Active sort direction (`Asc` or `Desc`).
+    pub sort_dir: storage.SortDir
+    /// Active sort key (`Count`, `Name`, `Id`, `Mod`, or `Recent`).
+    pub sort_key: storage.SortKey
+    /// Active search box focus and sync mode.
+    pub search_mode: RsSearchMode
+    /// Active resource domain filter (`All`, `Items`, or `Fluids`).
+    pub view_mode: GridViewMode
+    /// Whether grid matching uses exact metadata (`true`) or fuzzy (`false`).
+    pub exact_match: bool
+    /// Total logical item count across the entire virtual-scrolled list.
+    /// When `0` and `item_keys` is non-empty, `item_keys.len()` is used instead.
+    pub total_items: u32
+    /// Starting logical item index corresponding to `item_keys[0]` (for windowed streams).
+    pub data_offset: u32
+    /// Item or fluid icon keys for loaded rows (`0` denotes an empty slot).
+    pub item_keys: Vec<u64>
+    /// Stored counts parallel to `item_keys`.
+    pub item_amounts: Vec<i64>
+    /// Number of visible `9`-slot rows in the recessed viewport (clamped to `1..=12`).
+    pub visible_rows: u32
+    /// Current vertical scroll offset in logical pixels.
+    pub scroll_y: f32
+    /// `3x3` crafting or pattern input keys (row-major).
+    pub matrix_keys: [u64; 9]
+    /// `3x3` crafting or pattern input counts (row-major).
+    pub matrix_amounts: [i64; 9]
+    /// Crafting or pattern preview output key (`0` when empty).
+    pub output_key: u64
+    /// Crafting or pattern preview output count.
+    pub output_amount: i64
+    /// Progress arrow fill ratio in `[0.0, 1.0]`.
+    pub arrow_progress: f32
+    /// Blank pattern slot key (Pattern Grid only).
+    pub pattern_blank_key: u64
+    /// Blank pattern stack count (Pattern Grid only).
+    pub pattern_blank_amount: i64
+    /// Encoded pattern output slot key (Pattern Grid only).
+    pub pattern_encoded_key: u64
+    /// Whether the Pattern Grid is in processing mode (`true`) or crafting mode (`false`).
+    pub pattern_processing: bool
+    /// Whether the Pattern Grid encodes exact metadata matching.
+    pub pattern_exact: bool
+    /// Standard 36-slot player inventory keys (`27` backpack + `9` hotbar).
+    pub player_inv_keys: [u64; 36]
+    /// Standard 36-slot player inventory counts parallel to `player_inv_keys`.
+    pub player_inv_amounts: [i64; 36]
+}
+
+/// Creates a default `RsGridGuiView` for `kind` with `4` visible rows (`36` slots).
+pub fn RsGridGuiView.new(kind: RsGridKind) -> RsGridGuiView {
+    RsGridGuiView {
+        kind: kind
+        query: ""
+        redstone_mode: kit_vanilla.REDSTONE_IGNORE
+        sort_dir: storage.SortDir.Desc
+        sort_key: storage.SortKey.Count
+        search_mode: RsSearchMode.Normal
+        view_mode: GridViewMode.All
+        exact_match: true
+        total_items: 0u32
+        data_offset: 0u32
+        item_keys: Vec.new<u64>()
+        item_amounts: Vec.new<i64>()
+        visible_rows: RS_GRID_DEFAULT_VISIBLE_ROWS
+        scroll_y: 0.0f32
+        matrix_keys: [0u64; 9]
+        matrix_amounts: [0i64; 9]
+        output_key: 0u64
+        output_amount: 0i64
+        arrow_progress: 0.0f32
+        pattern_blank_key: 0u64
+        pattern_blank_amount: 0i64
+        pattern_encoded_key: 0u64
+        pattern_processing: false
+        pattern_exact: true
+        player_inv_keys: [0u64; 36]
+        player_inv_amounts: [0i64; 36]
+    }
+}
+
+/// Frame interaction and virtual-scroll output returned by `render_grid_gui`.
+pub struct RsGridGuiResult {
+    /// Updated search query string from the EditBox.
+    pub query: str
+    /// Updated redstone mode (`0..=2`).
+    pub redstone_mode: u8
+    /// Updated sort direction.
+    pub sort_dir: storage.SortDir
+    /// Updated sort key.
+    pub sort_key: storage.SortKey
+    /// Updated search mode.
+    pub search_mode: RsSearchMode
+    /// Updated resource domain view filter.
+    pub view_mode: GridViewMode
+    /// Updated exact/fuzzy flag.
+    pub exact_match: bool
+    /// Updated clamped vertical scroll offset in logical pixels.
+    pub scroll_y: f32
+    /// Total number of logical rows in the virtual list.
+    pub total_rows: u32
+    /// First logical item index emitted this frame.
+    pub first_item: u32
+    /// Exclusive upper logical item index emitted this frame.
+    pub end_item: u32
+    /// Actual count of grid `mc_slot` widgets emitted inside the viewport this frame.
+    pub emitted_slots: u32
+    /// Logical index of the clicked grid slot, or `RS_SLOT_NONE`.
+    pub clicked_grid_slot: i32
+    /// Whether the clicked grid slot used a secondary (right) click.
+    pub grid_right_clicked: bool
+    /// Whether Shift was held while clicking the grid slot.
+    pub grid_shift_clicked: bool
+    /// Index (`0..=8`) of a clicked matrix slot, or `RS_SLOT_NONE`.
+    pub clicked_matrix_slot: i32
+    /// `true` when the crafting or pattern output slot was clicked.
+    pub clicked_output: bool
+    /// `true` when the `[Clear]` button was clicked.
+    pub clicked_clear: bool
+    /// `true` when the `[Encode]` button was clicked (Pattern Grid only).
+    pub clicked_encode: bool
+    /// Updated `Processing` toggle state (Pattern Grid only).
+    pub pattern_processing: bool
+    /// Updated `Exact` toggle state (Pattern Grid only).
+    pub pattern_exact: bool
+    /// Outer snapped rectangle of the main container panel.
+    pub panel_rect: marrow.Rect
+}
+
+/// Input view model for `render_disk_drive_gui`.
+pub struct RsDriveGuiView {
+    /// Item keys for the 8 disk slots arranged `2x4`.
+    pub disk_keys: [u64; 8]
+    /// LED state for each of the 8 disk slots.
+    pub disk_leds: [DiskLed; 8]
+    /// Total stored units across installed disks.
+    pub stored: i64
+    /// Total capacity across installed disks.
+    pub capacity: i64
+    /// Whether at least one creative disk provides infinite capacity.
+    pub creative: bool
+    /// Active redstone mode (`0..=2`).
+    pub redstone_mode: u8
+    /// Active filter polarity (`Whitelist` or `Blacklist`).
+    pub filter_mode: resource.FilterMode
+    /// Whether filter matching is exact (`true`) or fuzzy (`false`).
+    pub exact_match: bool
+    /// Storage access policy (`storage.ACCESS_INSERT_ONLY`, `EXTRACT_ONLY`, or `BOTH`).
+    pub access_mode: u8
+    /// Storage routing priority.
+    pub priority: i32
+    /// Whether excess inserted resources are voided when full.
+    pub void_excess: bool
+    /// Nine filter slot keys (`0` denotes empty).
+    pub filter_keys: [u64; 9]
+    /// Standard 36-slot player inventory keys.
+    pub player_inv_keys: [u64; 36]
+    /// Standard 36-slot player inventory counts.
+    pub player_inv_amounts: [i64; 36]
+}
+
+/// Creates a default empty `RsDriveGuiView`.
+pub fn RsDriveGuiView.new() -> RsDriveGuiView {
+    RsDriveGuiView {
+        disk_keys: [0u64; 8]
+        disk_leds: [DiskLed.Empty; 8]
+        stored: 0i64
+        capacity: 0i64
+        creative: false
+        redstone_mode: kit_vanilla.REDSTONE_IGNORE
+        filter_mode: resource.FilterMode.Whitelist
+        exact_match: true
+        access_mode: storage.ACCESS_BOTH
+        priority: 0i32
+        void_excess: false
+        filter_keys: [0u64; 9]
+        player_inv_keys: [0u64; 36]
+        player_inv_amounts: [0i64; 36]
+    }
+}
+
+/// Frame interaction output returned by `render_disk_drive_gui`.
+@derive(Copy)
+pub struct RsDriveGuiResult {
+    /// Updated redstone mode (`0..=2`).
+    pub redstone_mode: u8
+    /// Updated filter polarity.
+    pub filter_mode: resource.FilterMode
+    /// Updated exact/fuzzy flag.
+    pub exact_match: bool
+    /// Updated access mode (`1..=3`).
+    pub access_mode: u8
+    /// Updated routing priority after `[-]` / `[+]` clicks.
+    pub priority: i32
+    /// Updated void-excess flag.
+    pub void_excess: bool
+    /// Clicked disk slot index (`0..=7`), or `RS_SLOT_NONE`.
+    pub clicked_disk_slot: i32
+    /// Clicked filter slot index (`0..=8`), or `RS_SLOT_NONE`.
+    pub clicked_filter_slot: i32
+    /// Outer snapped rectangle of the main container panel.
+    pub panel_rect: marrow.Rect
+}
+
+/// Input view model for `render_io_gui` (Importer, Exporter, or Interface).
+pub struct RsIoGuiView {
+    /// Device kind controlling title and optional Interface import row.
+    pub kind: RsIoKind
+    /// Nine filter (or Interface export config) slot keys.
+    pub filter_keys: [u64; 9]
+    /// Nine filter slot counts (used when regulator mode is active).
+    pub filter_amounts: [i64; 9]
+    /// Nine Interface import buffer slot keys (ignored for Importer/Exporter).
+    pub import_keys: [u64; 9]
+    /// Nine Interface import buffer slot counts.
+    pub import_amounts: [i64; 9]
+    /// Four upgrade slot keys.
+    pub upgrade_keys: [u64; 4]
+    /// Active redstone mode (`0..=2`).
+    pub redstone_mode: u8
+    /// Whether filter matching is fuzzy (`true`) or exact (`false`).
+    pub fuzzy_mode: bool
+    /// Whether regulator mode is enabled.
+    pub regulator_mode: bool
+    /// Target stock quantity displayed when regulator mode is active.
+    pub regulator_target: i64
+    /// Filter polarity (`Whitelist` or `Blacklist`).
+    pub filter_mode: resource.FilterMode
+    /// Standard 36-slot player inventory keys.
+    pub player_inv_keys: [u64; 36]
+    /// Standard 36-slot player inventory counts.
+    pub player_inv_amounts: [i64; 36]
+}
+
+/// Creates a default `RsIoGuiView` for `kind`.
+pub fn RsIoGuiView.new(kind: RsIoKind) -> RsIoGuiView {
+    RsIoGuiView {
+        kind: kind
+        filter_keys: [0u64; 9]
+        filter_amounts: [0i64; 9]
+        import_keys: [0u64; 9]
+        import_amounts: [0i64; 9]
+        upgrade_keys: [0u64; 4]
+        redstone_mode: kit_vanilla.REDSTONE_IGNORE
+        fuzzy_mode: false
+        regulator_mode: false
+        regulator_target: RS_DEFAULT_REGULATOR_TARGET
+        filter_mode: resource.FilterMode.Whitelist
+        player_inv_keys: [0u64; 36]
+        player_inv_amounts: [0i64; 36]
+    }
+}
+
+/// Frame interaction output returned by `render_io_gui`.
+@derive(Copy)
+pub struct RsIoGuiResult {
+    /// Updated redstone mode (`0..=2`).
+    pub redstone_mode: u8
+    /// Updated fuzzy-match toggle state.
+    pub fuzzy_mode: bool
+    /// Updated regulator toggle state.
+    pub regulator_mode: bool
+    /// Updated filter polarity.
+    pub filter_mode: resource.FilterMode
+    /// Clicked filter slot index (`0..=8`), or `RS_SLOT_NONE`.
+    pub clicked_filter_slot: i32
+    /// Clicked Interface import slot index (`0..=8`), or `RS_SLOT_NONE`.
+    pub clicked_import_slot: i32
+    /// Clicked upgrade slot index (`0..=3`), or `RS_SLOT_NONE`.
+    pub clicked_upgrade_slot: i32
+    /// Outer snapped rectangle of the main container panel.
+    pub panel_rect: marrow.Rect
+}
+
+/// Summary row for one active task in the Autocrafting Monitor sidebar.
+pub struct RsMonitorTask {
+    /// Unique task identifier.
+    pub task_id: u64
+    /// Target output item or fluid key.
+    pub target_key: u64
+    /// Requested output quantity.
+    pub amount: i64
+    /// Completion ratio in `[0.0, 1.0]`.
+    pub progress01: f32
+    /// Display name shown in the sidebar row.
+    pub label: str
+}
+
+/// Individual tracked ingredient or step rendered inside the monitor status strip.
+pub struct RsMonitorItem {
+    /// Item or fluid key.
+    pub item_key: u64
+    /// Quantity in this status bucket.
+    pub amount: i64
+    /// Status bucket for this entry.
+    pub status: RsCraftItemStatus
+    /// Display name shown in hover tooltips.
+    pub label: str
+}
+
+/// Single node in the autocrafting dependency tree preview.
+pub struct RsCraftTreeNode {
+    /// Parent index in `RsMonitorGuiView.tree_nodes`, or `RS_TREE_NO_PARENT` for roots.
+    pub parent_idx: u32
+    /// Item or fluid key displayed inside the node box.
+    pub item_key: u64
+    /// Required or produced quantity for this node.
+    pub amount: i64
+    /// Current execution status tint for this node.
+    pub status: RsCraftItemStatus
+    /// Display label shown on hover.
+    pub label: str
+}
+
+/// Input view model for `render_autocraft_monitor_gui`.
+pub struct RsMonitorGuiView {
+    /// Active autocrafting tasks displayed in the left sidebar.
+    pub tasks: Vec<RsMonitorTask>
+    /// Index of the selected task in `tasks`, or `RS_NO_SELECTION`.
+    pub selected_task: i32
+    /// Vertical scroll offset for the task sidebar in logical pixels.
+    pub task_scroll_y: f32
+    /// Total count for the `Processing` status card.
+    pub processing_count: i64
+    /// Total count for the `Crafting` status card.
+    pub crafting_count: i64
+    /// Total count for the `Scheduled` status card.
+    pub scheduled_count: i64
+    /// Total count for the `Missing` status card.
+    pub missing_count: i64
+    /// Individual status item tiles for the selected task.
+    pub status_items: Vec<RsMonitorItem>
+    /// Dependency tree nodes for the selected task preview viewport.
+    pub tree_nodes: Vec<RsCraftTreeNode>
+    /// Horizontal pan offset inside the tree preview viewport in logical pixels.
+    pub tree_scroll_x: f32
+    /// Vertical pan offset inside the tree preview viewport in logical pixels.
+    pub tree_scroll_y: f32
+}
+
+/// Creates a default empty `RsMonitorGuiView`.
+pub fn RsMonitorGuiView.new() -> RsMonitorGuiView {
+    RsMonitorGuiView {
+        tasks: Vec.new<RsMonitorTask>()
+        selected_task: RS_NO_SELECTION
+        task_scroll_y: 0.0f32
+        processing_count: 0i64
+        crafting_count: 0i64
+        scheduled_count: 0i64
+        missing_count: 0i64
+        status_items: Vec.new<RsMonitorItem>()
+        tree_nodes: Vec.new<RsCraftTreeNode>()
+        tree_scroll_x: 0.0f32
+        tree_scroll_y: 0.0f32
+    }
+}
+
+/// Frame interaction output returned by `render_autocraft_monitor_gui`.
+@derive(Copy)
+pub struct RsMonitorGuiResult {
+    /// Updated selected task index, or `RS_NO_SELECTION`.
+    pub selected_task: i32
+    /// Updated clamped sidebar scroll offset.
+    pub task_scroll_y: f32
+    /// `true` when `Cancel` was clicked for an active selection.
+    pub clicked_cancel: bool
+    /// `true` when `Cancel All` was clicked while tasks exist.
+    pub clicked_cancel_all: bool
+    /// Number of tree nodes rendered inside the tree-preview viewport (capped at `64`).
+    pub rendered_tree_nodes: u32
+    /// Outer snapped rectangle of the main container panel.
+    pub panel_rect: marrow.Rect
+}
+
+/// One aggregated network node energy breakdown row for the Controller screen.
+pub struct RsEnergyNodeRow {
+    /// Display name of the node type (for example `"Disk Drive"`).
+    pub name: str
+    /// Number of connected nodes of this type.
+    pub count: u32
+    /// Combined energy drain in `E/t`.
+    pub energy_per_tick: i64
+}
+
+/// Input view model for `render_controller_gui`.
+pub struct RsControllerGuiView {
+    /// Current stored energy in the controller buffer.
+    pub energy: i64
+    /// Maximum energy buffer capacity.
+    pub capacity: i64
+    /// Total network energy drain in `E/t`.
+    pub total_drain: i64
+    /// Whether the network is currently online and powered.
+    pub online: bool
+    /// Whether this controller is a Creative Controller.
+    pub creative: bool
+    /// Active redstone mode (`0..=2`).
+    pub redstone_mode: u8
+    /// Aggregated per-node energy usage rows.
+    pub nodes: Vec<RsEnergyNodeRow>
+    /// Currently selected breakdown row index, or `RS_NO_SELECTION`.
+    pub selected_row: i32
+    /// Vertical scroll offset for the breakdown list well in logical pixels.
+    pub scroll_y: f32
+}
+
+/// Creates a default `RsControllerGuiView`.
+pub fn RsControllerGuiView.new() -> RsControllerGuiView {
+    RsControllerGuiView {
+        energy: 0i64
+        capacity: RS_CONTROLLER_DEFAULT_CAPACITY
+        total_drain: 0i64
+        online: false
+        creative: false
+        redstone_mode: kit_vanilla.REDSTONE_IGNORE
+        nodes: Vec.new<RsEnergyNodeRow>()
+        selected_row: RS_NO_SELECTION
+        scroll_y: 0.0f32
+    }
+}
+
+/// Frame interaction output returned by `render_controller_gui`.
+@derive(Copy)
+pub struct RsControllerGuiResult {
+    /// Updated redstone mode (`0..=2`).
+    pub redstone_mode: u8
+    /// Updated selected row index, or `RS_NO_SELECTION`.
+    pub selected_row: i32
+    /// Updated clamped vertical scroll offset.
+    pub scroll_y: f32
+    /// Number of visible breakdown rows emitted this frame.
+    pub emitted_rows: u32
+    /// Outer snapped rectangle of the main container panel.
+    pub panel_rect: marrow.Rect
+}
+
+/// Input view model for `render_security_gui`.
+pub struct RsSecurityGuiView {
+    /// Item keys for the `9x2` (`18`) security card slots.
+    pub card_keys: [u64; 18]
+    /// Index of the selected card slot (`0..=17`), or `RS_NO_SELECTION` for default fallback.
+    pub selected_card: i32
+    /// Label describing the card currently being edited (for example `"Fallback"` or a player name).
+    pub selected_label: str
+    /// Permission bitmask (`PERM_INSERT..PERM_SECURITY`, masked to `PERM_ALL`).
+    pub perm_mask: u8
+    /// Whether security enforcement is active (`true`) or bypassed (`false`).
+    pub active: bool
+    /// Standard 36-slot player inventory keys.
+    pub player_inv_keys: [u64; 36]
+    /// Standard 36-slot player inventory counts.
+    pub player_inv_amounts: [i64; 36]
+}
+
+/// Creates a default `RsSecurityGuiView` with all permissions disabled on the fallback entry.
+pub fn RsSecurityGuiView.new() -> RsSecurityGuiView {
+    RsSecurityGuiView {
+        card_keys: [0u64; 18]
+        selected_card: RS_NO_SELECTION
+        selected_label: "Fallback"
+        perm_mask: PERM_NONE
+        active: true
+        player_inv_keys: [0u64; 36]
+        player_inv_amounts: [0i64; 36]
+    }
+}
+
+/// Frame interaction output returned by `render_security_gui`.
+@derive(Copy)
+pub struct RsSecurityGuiResult {
+    /// Updated permission bitmask (masked to `PERM_ALL`).
+    pub perm_mask: u8
+    /// Updated security active toggle state.
+    pub active: bool
+    /// Updated selected card slot index (`0..=17`), or `RS_NO_SELECTION`.
+    pub selected_card: i32
+    /// Clicked card slot index (`0..=17`), or `RS_SLOT_NONE`.
+    pub clicked_card_slot: i32
+    /// Outer snapped rectangle of the main container panel.
+    pub panel_rect: marrow.Rect
+}
+
+// ---------------------------------------------------------------------------
+// Private Prefixed Helpers (`rg_`)
+// ---------------------------------------------------------------------------
+
+priv fn rg_is_dark_like(th: kit_vanilla.VanillaTheme) -> bool {
+    th.mode == theme.ThemeMode.Dark || th.mode == theme.ThemeMode.HighContrast
+}
+
+priv fn rg_is_high_contrast(th: kit_vanilla.VanillaTheme) -> bool {
+    th.mode == theme.ThemeMode.HighContrast
+}
+
+priv fn rg_use_text_shadow(th: kit_vanilla.VanillaTheme) -> bool {
+    (th.tokens.text_shadow & 0xFFu32) != 0u32
+}
+
+priv fn rg_min_f32(a: f32, b: f32) -> f32 {
+    if a <= b { a } else { b }
+}
+
+priv fn rg_max_f32(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn rg_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        return lo
+    }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn rg_clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn rg_ratio01_i64(amount: i64, cap: i64) -> f32 {
+    if cap <= 0i64 || amount <= 0i64 {
+        return 0.0f32
+    }
+    if amount >= cap {
+        return 1.0f32
+    }
+    rg_clamp_f32((amount.to_f64() / cap.to_f64()).to_f32(), 0.0f32, 1.0f32)
+}
+
+priv fn rg_scale_rgb(rgba: u32, num: u32, den: u32) -> u32 {
+    let r: u32 = (((rgba >> 24u32) & 0xFFu32) * num) / den
+    let g: u32 = (((rgba >> 16u32) & 0xFFu32) * num) / den
+    let b: u32 = (((rgba >> 8u32) & 0xFFu32) * num) / den
+    let a: u32 = rgba & 0xFFu32
+    let cr: u32 = if r > 255u32 { 255u32 } else { r }
+    let cg: u32 = if g > 255u32 { 255u32 } else { g }
+    let cb: u32 = if b > 255u32 { 255u32 } else { b }
+    (cr << 24u32) | (cg << 16u32) | (cb << 8u32) | a
+}
+
+priv fn rg_finish_utf8(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+priv fn rg_push_i64(mut b: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        b.push_byte('-')
+        let mag: u64 = if v == -9223372036854775807i64 - 1i64 {
+            9223372036854775808u64
+        } else {
+            (-v).to_u64()
+        }
+        b.push_u64(mag)
+    } else {
+        b.push_u64(v.to_u64())
+    }
+}
+
+priv fn rg_format_i32(v: i32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    rg_push_i64(mut b, v.to_i64())
+    rg_finish_utf8(b)
+}
+
+priv fn rg_indexed_id(prefix: str, idx: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + 12u64)
+    b.push_str(prefix)
+    b.push_u64(idx)
+    rg_finish_utf8(b)
+}
+
+priv fn rg_pair(a: str, c: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + c.len())
+    b.push_str(a)
+    b.push_str(c)
+    rg_finish_utf8(b)
+}
+
+priv fn rg_triple(a: str, mid: str, c: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + mid.len() + c.len())
+    b.push_str(a)
+    b.push_str(mid)
+    b.push_str(c)
+    rg_finish_utf8(b)
+}
+
+priv fn rg_format_pct(v01: f32) -> str {
+    let clamped: f32 = rg_clamp_f32(v01, 0.0f32, 1.0f32)
+    let pct: u64 = rg_clamp_f32(std.f32.round(clamped * 100.0f32), 0.0f32, 100.0f32).to_u64()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64(pct)
+    b.push_byte('%')
+    rg_finish_utf8(b)
+}
+
+priv fn rg_qualify_id(owner_mod: str, id: str) -> str {
+    if owner_mod.len() == 0u64 {
+        return id.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(owner_mod.len() + id.len() + 5u64)
+    b.push_str("mod:")
+    b.push_str(owner_mod)
+    b.push_byte('/')
+    b.push_str(id)
+    rg_finish_utf8(b)
+}
+
+priv fn rg_rect_in_viewport(ctx: ui.UiContext, r: marrow.Rect) -> bool {
+    let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { 0.0f32 }
+    let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { 0.0f32 }
+    r.w > 0.0f32 && r.h > 0.0f32 && r.x < vw && r.x + r.w > 0.0f32 && r.y < vh && r.y + r.h > 0.0f32
+}
+
+priv fn rg_push_node(
+    mut ctx: ui.UiContext,
+    id: str,
+    role: marrow.UiRole,
+    label: str,
+    value: f32,
+    checked: bool,
+    enabled: bool,
+    focused: bool,
+    bounds: marrow.Rect,
+) {
+    let safe_val: f32 = if std.f32.is_finite(value) { value } else { 0.0f32 }
+    ctx.nodes.push(ui.UiNode {
+        id: rg_qualify_id(ctx.owner_mod, id)
+        role: role
+        owner_mod: ctx.owner_mod.clone()
+        label: label.clone()
+        value: safe_val
+        checked: checked
+        enabled: enabled
+        focused: focused
+        visible: rg_rect_in_viewport(ctx, bounds)
+        bounds: kit_vanilla.snap_rect(bounds)
+    })
+}
+
+priv fn rg_draw_label(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    content: str,
+    x: f32,
+    y: f32,
+    rgba: u32,
+) {
+    let sx: f32 = kit_vanilla.snap_px(x)
+    let sy: f32 = kit_vanilla.snap_px(y)
+    ui.draw_rich_text(mut ctx, content, sx, sy, 1.0f32, rgba, rg_use_text_shadow(th))
+    let w: f32 = kit_vanilla.snap_px(ui.measure_text(content, 1.0f32))
+    ui.record_text_node(mut ctx, id, content, marrow.rect(sx, sy, w, ui.FONT_LINE_H))
+}
+
+priv fn rg_apply_wheel(ctx: ui.UiContext, hover_r: marrow.Rect, scroll_y: f32, max_scroll: f32) -> f32 {
+    let base: f32 = rg_clamp_f32(scroll_y, 0.0f32, rg_max_f32(max_scroll, 0.0f32))
+    if ui.is_hovered(ctx, hover_r) && std.f32.is_finite(ctx.scroll_y) && ctx.scroll_y != 0.0f32 {
+        let next: f32 = base - ctx.scroll_y * RG_WHEEL_STEP_PX
+        return kit_vanilla.snap_px(rg_clamp_f32(next, 0.0f32, rg_max_f32(max_scroll, 0.0f32)))
+    }
+    base
+}
+
+priv fn rg_panel_origin(origin_x: f32, origin_y: f32, has_side_buttons: bool) -> (f32, f32) {
+    let min_x: f32 = if has_side_buttons { RG_SIDE_GUTTER } else { 0.0f32 }
+    let ox: f32 = if std.f32.is_finite(origin_x) { origin_x } else { 0.0f32 }
+    let oy: f32 = if std.f32.is_finite(origin_y) { origin_y } else { 0.0f32 }
+    (kit_vanilla.snap_px(rg_max_f32(ox, min_x)), kit_vanilla.snap_px(rg_max_f32(oy, 0.0f32)))
+}
+
+priv fn rg_register_side_column(mut ctx: ui.UiContext, panel_x: f32, panel_y: f32, count: u32) {
+    if count == 0u32 {
+        return
+    }
+    let sx: f32 = kit_vanilla.snap_px(panel_x - RG_SIDE_OFFSET_X)
+    let sy: f32 = kit_vanilla.snap_px(panel_y + 6.0f32)
+    let sh: f32 = (count - 1u32).to_f32() * RG_SIDE_PITCH_Y + kit_vanilla.ICON_BTN_SIZE
+    ui.register_exclusion(mut ctx, marrow.rect(sx, sy, kit_vanilla.ICON_BTN_SIZE, sh))
+}
+
+priv struct RgBtnText {
+    pub title: str
+    pub detail: str
+    pub glyph: str
+}
+
+priv fn rg_side_button_glyph(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    copy: RgBtnText,
+    sprite_id: u32,
+    use_sprite: bool,
+    accent_rgba: u32,
+    mode_val: u8,
+    active: bool,
+    x: f32,
+    y: f32,
+) -> bool {
+    let r: marrow.Rect = marrow.rect(kit_vanilla.snap_px(x), kit_vanilla.snap_px(y), kit_vanilla.ICON_BTN_SIZE, kit_vanilla.ICON_BTN_SIZE)
+    let hovered: bool = ui.is_hovered(ctx, r)
+    let clicked: bool = hovered && ctx.mouse_clicked
+    let pressed: bool = hovered && ctx.mouse_down
+
+    let spr: u32 = if rg_is_dark_like(th) {
+        if hovered { theme.SPR_BTN_DARK_HOVER } else { theme.SPR_BTN_DARK_IDLE }
+    } else if hovered {
+        theme.SPR_BTN_HOVER
+    } else {
+        theme.SPR_BTN_IDLE
+    }
+    let tint: u32 = if pressed { RG_COLOR_BTN_PRESSED } else { RG_COLOR_WHITE }
+    ui.draw_nine_slice(mut ctx, spr, r, tint)
+
+    if rg_is_high_contrast(th) {
+        let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
+        ui.rect_border(mut ctx, r, rim, 0u8, 1u8)
+    }
+
+    let press_off: f32 = if pressed { 1.0f32 } else { 0.0f32 }
+    if use_sprite {
+        let icon_r: marrow.Rect = marrow.rect(r.x + 4.0f32, r.y + 4.0f32 + press_off, RG_ICON_12, RG_ICON_12)
+        ui.draw_nine_slice(mut ctx, sprite_id, icon_r, RG_COLOR_WHITE)
+    } else if copy.glyph.len() > 0u64 {
+        let tw: f32 = ui.measure_text(copy.glyph, 1.0f32)
+        let tx: f32 = kit_vanilla.snap_px(r.x + (r.w - tw) * 0.5f32)
+        let ty: f32 = kit_vanilla.snap_px(r.y + (r.h - ui.FONT_LINE_H) * 0.5f32) + press_off
+        let col: u32 = if hovered {
+            RG_COLOR_TEXT_HOVER
+        } else if rg_is_dark_like(th) {
+            th.tokens.text_primary
+        } else {
+            RG_COLOR_TEXT_SHADOW_LIGHT
+        }
+        ui.draw_rich_text(mut ctx, copy.glyph, tx, ty, 1.0f32, col, true)
+    }
+
+    if (accent_rgba & 0xFFu32) != 0u32 {
+        ui.rect_fill(mut ctx, marrow.rect(r.x + 3.0f32, r.y + r.h - 4.0f32, r.w - 6.0f32, 2.0f32), accent_rgba, 0u8)
+    }
+
+    if hovered {
+        let lines: [str; 1] = [copy.detail.clone()]
+        kit_vanilla.mc_tooltip(mut ctx, copy.title, lines)
+    }
+
+    let node_label: str = rg_triple(copy.title, ": ", copy.detail)
+    rg_push_node(mut ctx, id, marrow.UiRole.Button, node_label, mode_val.to_f32(), active || clicked, true, pressed, r)
+    clicked
+}
+
+priv fn rg_led_color(led: DiskLed) -> u32 {
+    match led {
+        .Empty => RG_COLOR_LED_EMPTY,
+        .Green => RG_COLOR_LED_GREEN,
+        .Orange => RG_COLOR_LED_ORANGE,
+        .Red => RG_COLOR_LED_RED,
+        .Full => RG_COLOR_LED_FULL,
+    }
+}
+
+priv fn rg_status_color(th: kit_vanilla.VanillaTheme, status: RsCraftItemStatus) -> u32 {
+    match status {
+        .Processing => th.tokens.warning,
+        .Crafting => th.tokens.accent,
+        .Scheduled => th.tokens.text_secondary,
+        .Missing => th.tokens.danger,
+    }
+}
+
+priv fn rg_status_name(status: RsCraftItemStatus) -> str {
+    match status {
+        .Processing => "Processing",
+        .Crafting => "Crafting",
+        .Scheduled => "Scheduled",
+        .Missing => "Missing",
+    }
+}
+
+priv fn rg_sort_dir_name(dir: storage.SortDir) -> str {
+    match dir {
+        .Asc => "Ascending",
+        .Desc => "Descending",
+    }
+}
+
+priv fn rg_sort_key_name(key: storage.SortKey) -> str {
+    match key {
+        .Count => "Quantity",
+        .Name => "Name",
+        .Id => "ID",
+        .Mod => "Mod",
+        .Recent => "Last Modified",
+    }
+}
+
+priv fn rg_sort_key_glyph(key: storage.SortKey) -> str {
+    match key {
+        .Count => "#",
+        .Name => "A",
+        .Id => "ID",
+        .Mod => "M",
+        .Recent => "R",
+    }
+}
+
+priv fn rg_sort_key_u8(key: storage.SortKey) -> u8 {
+    match key {
+        .Count => 0u8,
+        .Name => 1u8,
+        .Id => 2u8,
+        .Mod => 3u8,
+        .Recent => 4u8,
+    }
+}
+
+priv fn rg_search_mode_name(mode: RsSearchMode) -> str {
+    match mode {
+        .Normal => "Normal",
+        .NormalAuto => "Auto-selected",
+        .Synced => "Synced",
+        .SyncedAuto => "Synced Auto",
+    }
+}
+
+priv fn rg_search_mode_u8(mode: RsSearchMode) -> u8 {
+    match mode {
+        .Normal => 0u8,
+        .NormalAuto => 1u8,
+        .Synced => 2u8,
+        .SyncedAuto => 3u8,
+    }
+}
+
+priv fn rg_view_mode_name(mode: GridViewMode) -> str {
+    match mode {
+        .All => "All",
+        .Items => "Items",
+        .Fluids => "Fluids",
+    }
+}
+
+priv fn rg_view_mode_glyph(mode: GridViewMode) -> str {
+    match mode {
+        .All => "*",
+        .Items => "I",
+        .Fluids => "F",
+    }
+}
+
+priv fn rg_view_mode_u8(mode: GridViewMode) -> u8 {
+    match mode {
+        .All => 0u8,
+        .Items => 1u8,
+        .Fluids => 2u8,
+    }
+}
+
+priv fn rg_access_mode_name(mode: u8) -> str {
+    if mode == storage.ACCESS_INSERT_ONLY {
+        "Insert Only"
+    } else if mode == storage.ACCESS_EXTRACT_ONLY {
+        "Extract Only"
+    } else {
+        "Insert & Extract"
+    }
+}
+
+priv fn rg_access_mode_sprite(mode: u8) -> u32 {
+    if mode == storage.ACCESS_INSERT_ONLY {
+        theme.SPR_SIDE_IN
+    } else if mode == storage.ACCESS_EXTRACT_ONLY {
+        theme.SPR_SIDE_OUT
+    } else {
+        theme.SPR_SIDE_BOTH
+    }
+}
+
+priv fn rg_draw_storage_bar(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    stored: i64,
+    capacity: i64,
+    creative: bool,
+    r: marrow.Rect,
+) {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    ui.draw_nine_slice(mut ctx, theme.SPR_SLOT_DARK, sr, RG_COLOR_DARK_SLOT_TINT)
+    if rg_is_high_contrast(th) {
+        ui.rect_border(mut ctx, sr, th.tokens.border_outer, 0u8, 1u8)
+    }
+
+    let safe_cap: i64 = if capacity > 0i64 { capacity } else { 0i64 }
+    let ratio: f32 = if creative { 1.0f32 } else { rg_ratio01_i64(stored, safe_cap) }
+    let inner_w: f32 = rg_max_f32(sr.w - 2.0f32, 0.0f32)
+    let inner_h: f32 = rg_max_f32(sr.h - 2.0f32, 0.0f32)
+
+    if ratio > 0.0f32 && inner_w > 0.0f32 && inner_h > 0.0f32 {
+        let fw: f32 = rg_clamp_f32(std.f32.round(inner_w * ratio), 1.0f32, inner_w)
+        let top_col: u32 = if creative {
+            RG_COLOR_CREATIVE
+        } else if ratio >= 0.90f32 {
+            RG_COLOR_LED_RED
+        } else if ratio >= 0.75f32 {
+            RG_COLOR_LED_ORANGE
+        } else {
+            RG_COLOR_LED_GREEN
+        }
+        let bot_col: u32 = rg_scale_rgb(top_col, 70u32, 100u32)
+        ui.draw_gradient_rect(mut ctx, marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, fw, inner_h), top_col, bot_col, 0u8)
+    }
+
+    // Crisp integer pixel graduation ticks at 25%, 50%, 75%.
+    let ti: u32 = 1u32
+    while ti <= 3u32 {
+        let tx: f32 = kit_vanilla.snap_px(sr.x + 1.0f32 + inner_w * (ti.to_f32() * 0.25f32))
+        ui.rect_fill(mut ctx, marrow.rect(tx, sr.y + 1.0f32, 1.0f32, inner_h), RG_COLOR_TICK, 0u8)
+        ti += 1u32
+    }
+
+    let detail: str = if creative {
+        "Creative"
+    } else {
+        rg_triple(text.format_compact_count(stored), " / ", text.format_compact_count(safe_cap))
+    }
+    let hovered: bool = ui.is_hovered(ctx, sr)
+    if hovered {
+        let pct_str: str = if creative { "Infinite" } else { rg_format_pct(ratio) }
+        let lines: [str; 2] = [detail.clone(), pct_str]
+        kit_vanilla.mc_tooltip(mut ctx, "Disk Storage", lines)
+    }
+
+    rg_push_node(mut ctx, id, marrow.UiRole.Plot, rg_pair("Storage: ", detail), ratio, false, true, hovered, sr)
+}
+
+priv fn rg_draw_matrix_3x3(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    prefix: str,
+    ox: f32,
+    oy: f32,
+    keys: [u64; 9],
+    amounts: [i64; 9],
+) -> i32 {
+    let clicked: i32 = RS_SLOT_NONE
+    let i: u64 = 0u64
+    while i < RS_CRAFTING_MATRIX_SLOTS {
+        let col: u64 = i % 3u64
+        let row: u64 = i / 3u64
+        let sr: marrow.Rect = marrow.rect(
+            ox + col.to_f32() * kit_vanilla.SLOT_SIZE,
+            oy + row.to_f32() * kit_vanilla.SLOT_SIZE,
+            kit_vanilla.SLOT_SIZE,
+            kit_vanilla.SLOT_SIZE,
+        )
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, rg_indexed_id(prefix, i), keys[i], amounts[i], -1.0f32, 0.0f32, sr)
+        if ev.clicked {
+            clicked = i.to_i32()
+        }
+        i += 1u64
+    }
+    clicked
+}
+
+priv fn rg_draw_slot_row_9(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    prefix: str,
+    ox: f32,
+    oy: f32,
+    keys: [u64; 9],
+    amounts: [i64; 9],
+) -> i32 {
+    let clicked: i32 = RS_SLOT_NONE
+    let i: u64 = 0u64
+    while i < RS_INTERFACE_SLOTS {
+        let sr: marrow.Rect = marrow.rect(
+            ox + i.to_f32() * kit_vanilla.SLOT_SIZE,
+            oy,
+            kit_vanilla.SLOT_SIZE,
+            kit_vanilla.SLOT_SIZE,
+        )
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, rg_indexed_id(prefix, i), keys[i], amounts[i], -1.0f32, 0.0f32, sr)
+        if ev.clicked {
+            clicked = i.to_i32()
+        }
+        i += 1u64
+    }
+    clicked
+}
+
+priv fn rg_render_status_card(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    status: RsCraftItemStatus,
+    count: i64,
+    r: marrow.Rect,
+) {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well(mut ctx, th, rg_pair(id, "_well"), sr)
+    let accent: u32 = rg_status_color(th, status)
+    ui.rect_fill(mut ctx, marrow.rect(inner.x, inner.y, 3.0f32, inner.h), accent, 0u8)
+
+    let title: str = rg_status_name(status)
+    let safe_count: i64 = if count > 0i64 { count } else { 0i64 }
+    let count_str: str = text.format_compact_count(safe_count)
+    ui.draw_rich_text(mut ctx, title, inner.x + 6.0f32, inner.y + 3.0f32, 1.0f32, accent, rg_use_text_shadow(th))
+    ui.draw_rich_text(mut ctx, count_str, inner.x + 6.0f32, inner.y + 13.0f32, 1.0f32, th.tokens.text_primary, rg_use_text_shadow(th))
+
+    let full_lbl: str = rg_triple(title, ": ", count_str)
+    rg_push_node(mut ctx, id, marrow.UiRole.Panel, full_lbl, safe_count.to_f32(), safe_count > 0i64, true, false, sr)
+}
+
+priv fn rg_render_craft_tree(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    nodes: [RsCraftTreeNode],
+    inner: marrow.Rect,
+    scroll_x: f32,
+    scroll_y: f32,
+) -> u32 {
+    let raw_n: u64 = nodes.len()
+    let n: u64 = if raw_n > RG_MAX_TREE_NODES { RG_MAX_TREE_NODES } else { raw_n }
+    if n == 0u64 {
+        rg_draw_label(mut ctx, th, "monitor_tree_empty", "No active tree", inner.x + 6.0f32, inner.y + 6.0f32, th.tokens.text_muted)
+        return 0u32
+    }
+
+    // Iterative, cycle-safe depth assignment (zero recursion, zero external layout libs).
+    let depths: [u32; 64] = [0u32; 64]
+    let level_counts: [u32; 16] = [0u32; 16]
+    let level_pos: [u32; 64] = [0u32; 64]
+    let i: u64 = 0u64
+    while i < n {
+        let d: u32 = 0u32
+        let cur: u32 = nodes[i].parent_idx
+        let steps: u64 = 0u64
+        while cur != RS_TREE_NO_PARENT && cur.to_u64() < n && steps < n && d + 1u32 < RG_MAX_TREE_DEPTH {
+            d += 1u32
+            cur = nodes[cur.to_u64()].parent_idx
+            steps += 1u64
+        }
+        depths[i] = d
+        let du: u64 = d.to_u64()
+        level_pos[i] = level_counts[du]
+        level_counts[du] += 1u32
+        i += 1u64
+    }
+
+    // Compute snapped node box centers and origins for each level row.
+    let node_size: f32 = 22.0f32
+    let gap_x: f32 = 10.0f32
+    let gap_y: f32 = 10.0f32
+    let stride_x: f32 = node_size + gap_x
+    let stride_y: f32 = node_size + gap_y
+    let pan_x: f32 = kit_vanilla.snap_px(if std.f32.is_finite(scroll_x) { scroll_x } else { 0.0f32 })
+    let pan_y: f32 = kit_vanilla.snap_px(if std.f32.is_finite(scroll_y) { scroll_y } else { 0.0f32 })
+
+    let xs: [f32; 64] = [0.0f32; 64]
+    let ys: [f32; 64] = [0.0f32; 64]
+    let j: u64 = 0u64
+    while j < n {
+        let d: u32 = depths[j]
+        let cnt: u32 = level_counts[d.to_u64()]
+        let row_w: f32 = cnt.to_f32() * node_size + (cnt - 1u32).to_f32() * gap_x
+        let row_x: f32 = inner.x + rg_max_f32(6.0f32, (inner.w - row_w) * 0.5f32)
+        xs[j] = kit_vanilla.snap_px(row_x + level_pos[j].to_f32() * stride_x - pan_x)
+        ys[j] = kit_vanilla.snap_px(inner.y + 6.0f32 + d.to_f32() * stride_y - pan_y)
+        j += 1u64
+    }
+
+    let _ci: u8 = ui.push_clip(mut ctx, inner)
+    let line_col: u32 = if rg_is_dark_like(th) { RG_COLOR_TREE_LINE_DARK } else { RG_COLOR_TREE_LINE_LIGHT }
+
+    // Pass 1: orthogonal 1px pixel connector lines behind node boxes.
+    let e: u64 = 0u64
+    while e < n {
+        let p_idx: u32 = nodes[e].parent_idx
+        if p_idx != RS_TREE_NO_PARENT && p_idx.to_u64() < n && p_idx.to_u64() != e {
+            let pu: u64 = p_idx.to_u64()
+            let px: f32 = xs[pu] + 11.0f32
+            let py: f32 = ys[pu] + node_size
+            let cx: f32 = xs[e] + 11.0f32
+            let cy: f32 = ys[e]
+            let mid_y: f32 = kit_vanilla.snap_px((py + cy) * 0.5f32)
+            let v1_h: f32 = rg_max_f32(mid_y - py, 1.0f32)
+            ui.rect_fill(mut ctx, marrow.rect(px, py, 1.0f32, v1_h), line_col, 0u8)
+            let hx0: f32 = rg_min_f32(px, cx)
+            let hx1: f32 = rg_max_f32(px, cx)
+            ui.rect_fill(mut ctx, marrow.rect(hx0, mid_y, hx1 - hx0 + 1.0f32, 1.0f32), line_col, 0u8)
+            if cy > mid_y {
+                ui.rect_fill(mut ctx, marrow.rect(cx, mid_y, 1.0f32, cy - mid_y), line_col, 0u8)
+            }
+        }
+        e += 1u64
+    }
+
+    // Pass 2: node frames with status border and embedded `mc_slot`.
+    let k: u64 = 0u64
+    while k < n {
+        let box_r: marrow.Rect = marrow.rect(xs[k], ys[k], node_size, node_size)
+        let border_col: u32 = rg_status_color(th, nodes[k].status)
+        ui.rect_fill(mut ctx, box_r, th.tokens.surface_1, 0u8)
+        ui.rect_border(mut ctx, box_r, border_col, 0u8, 1u8)
+        let slot_r: marrow.Rect = marrow.rect(xs[k] + 2.0f32, ys[k] + 2.0f32, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE)
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(
+            mut ctx,
+            th,
+            rg_indexed_id("monitor_tree_node_", k),
+            nodes[k].item_key,
+            nodes[k].amount,
+            -1.0f32,
+            0.0f32,
+            slot_r,
+        )
+        if ev.hovered {
+            let detail: str = rg_triple(rg_status_name(nodes[k].status), " x", text.format_compact_count(nodes[k].amount))
+            let lines: [str; 1] = [detail]
+            kit_vanilla.mc_tooltip(mut ctx, nodes[k].label, lines)
+        }
+        k += 1u64
+    }
+
+    ui.pop_clip(mut ctx)
+    n.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Grid / Crafting Grid / Pattern Grid
+// ---------------------------------------------------------------------------
+
+/// Renders the Refined Storage Grid, Crafting Grid, or Pattern Grid screen at `(origin_x, origin_y)`.
+///
+/// Includes the header search EditBox, six left-side toggle buttons (redstone, sort direction,
+/// sort key, search mode, view all/items/fluids, exact/fuzzy), an O(1) virtual-scrolled `9xN`
+/// `mc_slot` matrix inside a recessed well with scrollbar, the optional crafting or pattern-encode
+/// section, and the standard `9x3 + 9x1` player inventory.
+pub fn render_grid_gui(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    origin_x: f32,
+    origin_y: f32,
+    view: RsGridGuiView,
+) -> RsGridGuiResult {
+    let vis_rows: u32 = rg_clamp_u32(view.visible_rows, 1u32, RS_GRID_MAX_VISIBLE_ROWS)
+    let view_h: f32 = vis_rows.to_f32() * kit_vanilla.SLOT_SIZE
+    let well_h: f32 = view_h + 2.0f32
+    let extra_h: f32 = match view.kind {
+        .Normal => 0.0f32,
+        .Crafting => 62.0f32,
+        .Pattern => 80.0f32,
+    }
+    let panel_w: f32 = 198.0f32
+    let panel_h: f32 = 22.0f32 + well_h + 6.0f32 + extra_h + RG_INV_TOTAL_H + 8.0f32
+    let (px, py): (f32, f32) = rg_panel_origin(origin_x, origin_y, true)
+    let panel_r: marrow.Rect = marrow.rect(px, py, panel_w, panel_h)
+
+    let title: str = match view.kind {
+        .Normal => "Grid",
+        .Crafting => "Crafting Grid",
+        .Pattern => "Pattern Grid",
+    }
+    kit_vanilla.container_panel(mut ctx, th, "grid_panel", title, panel_r)
+    rg_register_side_column(mut ctx, px, py, 6u32)
+
+    // Six left-side Minecraft-native beveled icon buttons.
+    let side_x: f32 = px - RG_SIDE_OFFSET_X
+    let side_y: f32 = py + 6.0f32
+    let next_rs: u8 = kit_vanilla.mc_redstone_button(mut ctx, th, "grid_redstone", view.redstone_mode, side_x, side_y)
+
+    let next_dir: storage.SortDir = view.sort_dir
+    let dir_glyph: str = match view.sort_dir {
+        .Asc => "^",
+        .Desc => "v",
+    }
+    let dir_val: u8 = match view.sort_dir {
+        .Asc => 0u8,
+        .Desc => 1u8,
+    }
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "grid_sort_dir",
+        RgBtnText { title: "Sort Direction", detail: rg_sort_dir_name(view.sort_dir), glyph: dir_glyph },
+        theme.SPR_SORT,
+        false,
+        th.tokens.accent,
+        dir_val,
+        dir_val == 0u8,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y,
+    ) {
+        next_dir = next_sort_dir(view.sort_dir)
+    }
+
+    let next_key: storage.SortKey = view.sort_key
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "grid_sort_key",
+        RgBtnText { title: "Sort By", detail: rg_sort_key_name(view.sort_key), glyph: rg_sort_key_glyph(view.sort_key) },
+        theme.SPR_SORT,
+        false,
+        0u32,
+        rg_sort_key_u8(view.sort_key),
+        true,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y * 2.0f32,
+    ) {
+        next_key = next_sort_key(view.sort_key)
+    }
+
+    let next_search: RsSearchMode = view.search_mode
+    let search_accent: u32 = match view.search_mode {
+        .Normal => 0u32,
+        .NormalAuto => th.tokens.warning,
+        .Synced => th.tokens.accent,
+        .SyncedAuto => th.tokens.success,
+    }
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "grid_search_mode",
+        RgBtnText { title: "Search Mode", detail: rg_search_mode_name(view.search_mode), glyph: "S" },
+        theme.SPR_SEARCH,
+        true,
+        search_accent,
+        rg_search_mode_u8(view.search_mode),
+        view.search_mode != RsSearchMode.Normal,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y * 3.0f32,
+    ) {
+        next_search = next_search_mode(view.search_mode)
+    }
+
+    let next_view: GridViewMode = view.view_mode
+    let view_accent: u32 = match view.view_mode {
+        .All => 0u32,
+        .Items => th.tokens.success,
+        .Fluids => th.tokens.gauge_water,
+    }
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "grid_view_mode",
+        RgBtnText { title: "Display", detail: rg_view_mode_name(view.view_mode), glyph: rg_view_mode_glyph(view.view_mode) },
+        0u32,
+        false,
+        view_accent,
+        rg_view_mode_u8(view.view_mode),
+        view.view_mode != GridViewMode.All,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y * 4.0f32,
+    ) {
+        next_view = next_grid_view_mode(view.view_mode)
+    }
+
+    let next_exact: bool = view.exact_match
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "grid_exact",
+        RgBtnText { title: "Match Mode", detail: if view.exact_match { "Exact" } else { "Fuzzy" }, glyph: if view.exact_match { "=" } else { "~" } },
+        0u32,
+        false,
+        if view.exact_match { th.tokens.accent } else { th.tokens.warning },
+        if view.exact_match { 1u8 } else { 0u8 },
+        view.exact_match,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y * 5.0f32,
+    ) {
+        next_exact = !view.exact_match
+    }
+
+    // Header search EditBox (`radius_px = 0`).
+    let search_r: marrow.Rect = marrow.rect(px + 92.0f32, py + 4.0f32, 99.0f32, 16.0f32)
+    let next_query: str = ui.input_placeholder(mut ctx, "grid_search", view.query, "Search...", search_r)
+
+    // Recessed well + O(1) virtual-scrolled 9xN `mc_slot` matrix + scrollbar.
+    let well_r: marrow.Rect = marrow.rect(px + 7.0f32, py + 22.0f32, RS_GRID_COLS.to_f32() * kit_vanilla.SLOT_SIZE + 2.0f32, well_h)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well(mut ctx, th, "grid_well", well_r)
+    let track_r: marrow.Rect = marrow.rect(well_r.x + well_r.w + 4.0f32, well_r.y, 14.0f32, well_h)
+
+    let effective_total: u32 = if view.total_items > 0u32 {
+        view.total_items
+    } else {
+        view.item_keys.len().to_u32()
+    }
+    let pre_vr: layout.VirtualRange = grid_visible_range(effective_total, vis_rows, view.scroll_y)
+    let next_scroll: f32 = rg_apply_wheel(ctx, well_r, view.scroll_y, pre_vr.max_scroll)
+    let vr: layout.VirtualRange = grid_visible_range(effective_total, vis_rows, next_scroll)
+
+    let min_cells: u32 = vis_rows * RS_GRID_COLS
+    let emit_start: u32 = if vr.total_rows < vis_rows { 0u32 } else { vr.first_item }
+    let emit_end: u32 = if vr.total_rows < vis_rows {
+        min_cells
+    } else {
+        let rem: u32 = vr.end_item % RS_GRID_COLS
+        if rem == 0u32 { vr.end_item } else { vr.end_item + (RS_GRID_COLS - rem) }
+    }
+    let base_row: u32 = if vr.total_rows < vis_rows { 0u32 } else { vr.first_row }
+    let base_off_y: f32 = if vr.total_rows < vis_rows { 0.0f32 } else { vr.offset_y }
+
+    let clicked_grid_slot: i32 = RS_SLOT_NONE
+    let grid_right_clicked: bool = false
+    let grid_shift_clicked: bool = false
+    let emitted_slots: u32 = 0u32
+
+    let _ci: u8 = ui.push_clip(mut ctx, inner)
+    let idx: u32 = emit_start
+    while idx < emit_end {
+        let col: u32 = idx % RS_GRID_COLS
+        let row: u32 = idx / RS_GRID_COLS
+        let rel_row: u32 = row - base_row
+        let sx: f32 = inner.x + col.to_f32() * kit_vanilla.SLOT_SIZE
+        let sy: f32 = kit_vanilla.snap_px(inner.y + base_off_y + rel_row.to_f32() * kit_vanilla.SLOT_SIZE)
+
+        let item_key: u64 = 0u64
+        let amount: i64 = 0i64
+        if idx < effective_total && idx >= view.data_offset {
+            let local_i: u64 = (idx - view.data_offset).to_u64()
+            if local_i < view.item_keys.len() {
+                item_key = view.item_keys[local_i]
+            }
+            if local_i < view.item_amounts.len() {
+                amount = view.item_amounts[local_i]
+            }
+        }
+        let slot_r: marrow.Rect = marrow.rect(sx, sy, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE)
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, rg_indexed_id("grid_slot_", idx.to_u64()), item_key, amount, -1.0f32, 0.0f32, slot_r)
+        if ev.clicked || ev.right_clicked {
+            clicked_grid_slot = idx.to_i32()
+            grid_right_clicked = ev.right_clicked
+            grid_shift_clicked = ev.shift_clicked
+        }
+        emitted_slots += 1u32
+        idx += 1u32
+    }
+    ui.pop_clip(mut ctx)
+
+    kit_vanilla.mc_scrollbar(mut ctx, th, track_r, view_h, vr.content_h, next_scroll)
+
+    // Optional crafting or pattern-encoding section.
+    let cur_y: f32 = well_r.y + well_r.h + 6.0f32
+    let clicked_matrix_slot: i32 = RS_SLOT_NONE
+    let clicked_output: bool = false
+    let clicked_clear: bool = false
+    let clicked_encode: bool = false
+    let next_proc: bool = view.pattern_processing
+    let next_pat_exact: bool = view.pattern_exact
+
+    match view.kind {
+        .Normal => {},
+        .Crafting => {
+            clicked_matrix_slot = rg_draw_matrix_3x3(mut ctx, th, "craft_in_", px + 26.0f32, cur_y, view.matrix_keys, view.matrix_amounts)
+            kit_vanilla.mc_progress_arrow(mut ctx, "craft_arrow", view.arrow_progress, px + 86.0f32, cur_y + 18.0f32)
+            let out_r: marrow.Rect = marrow.rect(px + 116.0f32, cur_y + 14.0f32, kit_vanilla.SLOT_LARGE_SIZE, kit_vanilla.SLOT_LARGE_SIZE)
+            let out_ev: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, "craft_out", view.output_key, view.output_amount, -1.0f32, 0.0f32, out_r)
+            if out_ev.clicked {
+                clicked_output = true
+            }
+            clicked_clear = kit_vanilla.mc_button(mut ctx, th, "craft_clear", "Clear", true, marrow.rect(px + 148.0f32, cur_y + 17.0f32, 42.0f32, 20.0f32))
+            cur_y += extra_h
+        },
+        .Pattern => {
+            clicked_matrix_slot = rg_draw_matrix_3x3(mut ctx, th, "pattern_in_", px + 8.0f32, cur_y, view.matrix_keys, view.matrix_amounts)
+            let arrow_p: f32 = if view.output_key != 0u64 { 1.0f32 } else { view.arrow_progress }
+            kit_vanilla.mc_progress_arrow(mut ctx, "pattern_arrow", arrow_p, px + 65.0f32, cur_y + 18.0f32)
+            let out_r: marrow.Rect = marrow.rect(px + 92.0f32, cur_y + 14.0f32, kit_vanilla.SLOT_LARGE_SIZE, kit_vanilla.SLOT_LARGE_SIZE)
+            let out_ev: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, "pattern_out", view.output_key, view.output_amount, -1.0f32, 0.0f32, out_r)
+            if out_ev.clicked {
+                clicked_output = true
+            }
+            let _b_ev: ui.SlotEvent = kit_vanilla.mc_slot(
+                mut ctx,
+                th,
+                "pattern_blank",
+                view.pattern_blank_key,
+                view.pattern_blank_amount,
+                -1.0f32,
+                0.0f32,
+                marrow.rect(px + 123.0f32, cur_y + 2.0f32, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE),
+            )
+            let _e_ev: ui.SlotEvent = kit_vanilla.mc_slot(
+                mut ctx,
+                th,
+                "pattern_encoded",
+                view.pattern_encoded_key,
+                1i64,
+                -1.0f32,
+                0.0f32,
+                marrow.rect(px + 123.0f32, cur_y + 34.0f32, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE),
+            )
+            let can_encode: bool = view.pattern_blank_key != 0u64 || view.pattern_encoded_key != 0u64
+            clicked_encode = kit_vanilla.mc_button(mut ctx, th, "pattern_encode", "Encode", can_encode, marrow.rect(px + 145.0f32, cur_y + 2.0f32, 46.0f32, 20.0f32))
+            clicked_clear = kit_vanilla.mc_button(mut ctx, th, "pattern_clear", "Clear", true, marrow.rect(px + 145.0f32, cur_y + 28.0f32, 46.0f32, 20.0f32))
+            next_proc = kit_vanilla.mc_checkbox(mut ctx, th, "pattern_processing", "Processing", view.pattern_processing, px + 8.0f32, cur_y + 58.0f32)
+            next_pat_exact = kit_vanilla.mc_checkbox(mut ctx, th, "pattern_exact", "Exact", view.pattern_exact, px + 104.0f32, cur_y + 58.0f32)
+            cur_y += extra_h
+        },
+    }
+
+    // Standard 9x3 + 9x1 player inventory.
+    kit_vanilla.mc_player_inventory(mut ctx, th, px + 8.0f32, cur_y, view.player_inv_keys, view.player_inv_amounts)
+
+    RsGridGuiResult {
+        query: next_query
+        redstone_mode: next_rs
+        sort_dir: next_dir
+        sort_key: next_key
+        search_mode: next_search
+        view_mode: next_view
+        exact_match: next_exact
+        scroll_y: next_scroll
+        total_rows: vr.total_rows
+        first_item: vr.first_item
+        end_item: vr.end_item
+        emitted_slots: emitted_slots
+        clicked_grid_slot: clicked_grid_slot
+        grid_right_clicked: grid_right_clicked
+        grid_shift_clicked: grid_shift_clicked
+        clicked_matrix_slot: clicked_matrix_slot
+        clicked_output: clicked_output
+        clicked_clear: clicked_clear
+        clicked_encode: clicked_encode
+        pattern_processing: next_proc
+        pattern_exact: next_pat_exact
+        panel_rect: panel_r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Disk Drive
+// ---------------------------------------------------------------------------
+
+/// Renders the Refined Storage Disk Drive screen at `(origin_x, origin_y)`.
+///
+/// Displays 8 disk slots in a `2x4` grid with per-slot LED strips, a compact `K/M/B`
+/// stored/capacity progress bar, side controls (redstone, whitelist/blacklist, exact/fuzzy,
+/// access mode, void excess, priority), 9 filter slots, and the `9x3 + 9x1` player inventory.
+pub fn render_disk_drive_gui(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    origin_x: f32,
+    origin_y: f32,
+    view: RsDriveGuiView,
+) -> RsDriveGuiResult {
+    let panel_w: f32 = 176.0f32
+    let panel_h: f32 = 224.0f32
+    let (px, py): (f32, f32) = rg_panel_origin(origin_x, origin_y, true)
+    let panel_r: marrow.Rect = marrow.rect(px, py, panel_w, panel_h)
+
+    kit_vanilla.container_panel(mut ctx, th, "drive_panel", "Disk Drive", panel_r)
+    rg_register_side_column(mut ctx, px, py, 6u32)
+
+    let side_x: f32 = px - RG_SIDE_OFFSET_X
+    let side_y: f32 = py + 6.0f32
+    let next_rs: u8 = kit_vanilla.mc_redstone_button(mut ctx, th, "drive_redstone", view.redstone_mode, side_x, side_y)
+
+    let next_filter: resource.FilterMode = view.filter_mode
+    let is_wl: bool = view.filter_mode == resource.FilterMode.Whitelist
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "drive_filter_mode",
+        RgBtnText { title: "Filter Mode", detail: if is_wl { "Whitelist" } else { "Blacklist" }, glyph: if is_wl { "W" } else { "B" } },
+        0u32,
+        false,
+        if is_wl { th.tokens.success } else { th.tokens.danger },
+        if is_wl { 0u8 } else { 1u8 },
+        !is_wl,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y,
+    ) {
+        next_filter = next_filter_mode(view.filter_mode)
+    }
+
+    let next_exact: bool = view.exact_match
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "drive_exact",
+        RgBtnText { title: "Match Mode", detail: if view.exact_match { "Exact" } else { "Fuzzy" }, glyph: if view.exact_match { "=" } else { "~" } },
+        0u32,
+        false,
+        if view.exact_match { th.tokens.accent } else { th.tokens.warning },
+        if view.exact_match { 1u8 } else { 0u8 },
+        view.exact_match,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y * 2.0f32,
+    ) {
+        next_exact = !view.exact_match
+    }
+
+    let cur_access: u8 = if storage.access_mode_is_valid(view.access_mode) { view.access_mode } else { storage.ACCESS_BOTH }
+    let next_access: u8 = cur_access
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "drive_access",
+        RgBtnText { title: "Access Mode", detail: rg_access_mode_name(cur_access), glyph: "A" },
+        rg_access_mode_sprite(cur_access),
+        true,
+        0u32,
+        cur_access,
+        cur_access != storage.ACCESS_BOTH,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y * 3.0f32,
+    ) {
+        next_access = next_access_mode(cur_access)
+    }
+
+    let next_void: bool = view.void_excess
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "drive_void_excess",
+        RgBtnText { title: "Void Excess", detail: if view.void_excess { "On" } else { "Off" }, glyph: "V" },
+        0u32,
+        false,
+        if view.void_excess { th.tokens.danger } else { 0u32 },
+        if view.void_excess { 1u8 } else { 0u8 },
+        view.void_excess,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y * 4.0f32,
+    ) {
+        next_void = !view.void_excess
+    }
+
+    let next_priority: i32 = view.priority
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "drive_priority_side",
+        RgBtnText { title: "Priority", detail: rg_format_i32(view.priority), glyph: "P" },
+        theme.SPR_GEAR,
+        false,
+        if view.priority != 0i32 { th.tokens.accent } else { 0u32 },
+        0u8,
+        view.priority != 0i32,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y * 5.0f32,
+    ) {
+        if next_priority < 2147483647i32 {
+            next_priority += 1i32
+        }
+    }
+
+    // 8 disk slots in 2x4 layout with crisp 2x14px LED indicators on outer edges.
+    let clicked_disk_slot: i32 = RS_SLOT_NONE
+    let disk_ox: f32 = px + 12.0f32
+    let disk_oy: f32 = py + 20.0f32
+    let di: u64 = 0u64
+    while di < RS_DISK_DRIVE_SLOTS {
+        let col: u64 = di % 2u64
+        let row: u64 = di / 2u64
+        let sx: f32 = disk_ox + col.to_f32() * kit_vanilla.SLOT_SIZE
+        let sy: f32 = disk_oy + row.to_f32() * kit_vanilla.SLOT_SIZE
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(
+            mut ctx,
+            th,
+            rg_indexed_id("drive_disk_", di),
+            view.disk_keys[di],
+            1i64,
+            -1.0f32,
+            0.0f32,
+            marrow.rect(sx, sy, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE),
+        )
+        if ev.clicked {
+            clicked_disk_slot = di.to_i32()
+        }
+        let led_x: f32 = if col == 0u64 { px + 8.0f32 } else { px + 50.0f32 }
+        ui.rect_fill(mut ctx, marrow.rect(led_x, sy + 2.0f32, 2.0f32, 14.0f32), rg_led_color(view.disk_leds[di]), 0u8)
+        di += 1u64
+    }
+
+    // Stored / capacity K/M/B progress bar and priority adjuster.
+    let info_x: f32 = px + 60.0f32
+    let info_w: f32 = 109.0f32
+    rg_draw_label(mut ctx, th, "drive_storage_title", "Storage", info_x, py + 20.0f32, th.tokens.text_primary)
+    rg_draw_storage_bar(mut ctx, th, "drive_storage_bar", view.stored, view.capacity, view.creative, marrow.rect(info_x, py + 31.0f32, info_w, 14.0f32))
+
+    let safe_cap: i64 = if view.capacity > 0i64 { view.capacity } else { 0i64 }
+    let ratio: f32 = if view.creative { 1.0f32 } else { rg_ratio01_i64(view.stored, safe_cap) }
+    let usage_txt: str = if view.creative {
+        "Creative"
+    } else {
+        rg_triple(text.format_compact_count(view.stored), " / ", text.format_compact_count(safe_cap))
+    }
+    let pct_txt: str = if view.creative { "Infinite" } else { rg_format_pct(ratio) }
+    rg_draw_label(mut ctx, th, "drive_storage_text", usage_txt, info_x, py + 49.0f32, th.tokens.text_primary)
+    rg_draw_label(mut ctx, th, "drive_storage_pct", pct_txt, info_x, py + 59.0f32, th.tokens.text_secondary)
+
+    rg_draw_label(mut ctx, th, "drive_pri_label", "Pri:", info_x, py + 76.0f32, th.tokens.text_primary)
+    if kit_vanilla.mc_button(mut ctx, th, "drive_pri_dec", "-", true, marrow.rect(info_x + 26.0f32, py + 72.0f32, 16.0f32, 16.0f32)) {
+        if next_priority > -2147483647i32 {
+            next_priority -= 1i32
+        }
+    }
+    let pri_well: marrow.Rect = kit_vanilla.mc_list_well(mut ctx, th, "drive_pri_well", marrow.rect(info_x + 44.0f32, py + 72.0f32, 40.0f32, 16.0f32))
+    let pri_str: str = rg_format_i32(next_priority)
+    let pri_w: f32 = ui.measure_text(pri_str, 1.0f32)
+    rg_draw_label(
+        mut ctx,
+        th,
+        "drive_pri_val",
+        pri_str,
+        pri_well.x + rg_max_f32(2.0f32, (pri_well.w - pri_w) * 0.5f32),
+        pri_well.y + 3.0f32,
+        th.tokens.text_primary,
+    )
+    if kit_vanilla.mc_button(mut ctx, th, "drive_pri_inc", "+", true, marrow.rect(info_x + 86.0f32, py + 72.0f32, 16.0f32, 16.0f32)) {
+        if next_priority < 2147483647i32 {
+            next_priority += 1i32
+        }
+    }
+
+    // 9 filter slots + player inventory.
+    rg_draw_label(mut ctx, th, "drive_filter_label", "Filter", px + 7.0f32, py + 98.0f32, th.tokens.text_primary)
+    let zero_amts: [i64; 9] = [0i64; 9]
+    let clicked_filter_slot: i32 = rg_draw_slot_row_9(mut ctx, th, "drive_filter_", px + 7.0f32, py + 108.0f32, view.filter_keys, zero_amts)
+    kit_vanilla.mc_player_inventory(mut ctx, th, px + 7.0f32, py + 130.0f32, view.player_inv_keys, view.player_inv_amounts)
+
+    RsDriveGuiResult {
+        redstone_mode: next_rs
+        filter_mode: next_filter
+        exact_match: next_exact
+        access_mode: next_access
+        priority: next_priority
+        void_excess: next_void
+        clicked_disk_slot: clicked_disk_slot
+        clicked_filter_slot: clicked_filter_slot
+        panel_rect: panel_r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Importer / Exporter / Interface
+// ---------------------------------------------------------------------------
+
+/// Renders the Refined Storage Importer, Exporter, or Interface screen at `(origin_x, origin_y)`.
+///
+/// Displays 9 filter slots (plus 9 import buffer slots for `Interface`), 4 vertical upgrade slots,
+/// side controls (redstone, fuzzy/exact, regulator, whitelist/blacklist), and the player inventory.
+pub fn render_io_gui(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    origin_x: f32,
+    origin_y: f32,
+    view: RsIoGuiView,
+) -> RsIoGuiResult {
+    let is_iface: bool = view.kind == RsIoKind.Interface
+    let panel_w: f32 = 200.0f32
+    let inv_y_off: f32 = if is_iface { 98.0f32 } else { 68.0f32 }
+    let panel_h: f32 = inv_y_off + RG_INV_TOTAL_H + 8.0f32
+    let (px, py): (f32, f32) = rg_panel_origin(origin_x, origin_y, true)
+    let panel_r: marrow.Rect = marrow.rect(px, py, panel_w, panel_h)
+
+    let title: str = match view.kind {
+        .Importer => "Importer",
+        .Exporter => "Exporter",
+        .Interface => "Interface",
+    }
+    kit_vanilla.container_panel(mut ctx, th, "io_panel", title, panel_r)
+    rg_register_side_column(mut ctx, px, py, 4u32)
+
+    let side_x: f32 = px - RG_SIDE_OFFSET_X
+    let side_y: f32 = py + 6.0f32
+    let next_rs: u8 = kit_vanilla.mc_redstone_button(mut ctx, th, "io_redstone", view.redstone_mode, side_x, side_y)
+
+    let next_fuzzy: bool = view.fuzzy_mode
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "io_fuzzy",
+        RgBtnText { title: "Match Mode", detail: if view.fuzzy_mode { "Fuzzy" } else { "Exact" }, glyph: if view.fuzzy_mode { "~" } else { "=" } },
+        0u32,
+        false,
+        if view.fuzzy_mode { th.tokens.warning } else { th.tokens.accent },
+        if view.fuzzy_mode { 1u8 } else { 0u8 },
+        view.fuzzy_mode,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y,
+    ) {
+        next_fuzzy = !view.fuzzy_mode
+    }
+
+    let next_reg: bool = view.regulator_mode
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "io_regulator",
+        RgBtnText { title: "Regulator Mode", detail: if view.regulator_mode { "On" } else { "Off" }, glyph: "R" },
+        0u32,
+        false,
+        if view.regulator_mode { th.tokens.success } else { 0u32 },
+        if view.regulator_mode { 1u8 } else { 0u8 },
+        view.regulator_mode,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y * 2.0f32,
+    ) {
+        next_reg = !view.regulator_mode
+    }
+
+    let next_filter: resource.FilterMode = view.filter_mode
+    let is_wl: bool = view.filter_mode == resource.FilterMode.Whitelist
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "io_filter_mode",
+        RgBtnText { title: "Filter Mode", detail: if is_wl { "Whitelist" } else { "Blacklist" }, glyph: if is_wl { "W" } else { "B" } },
+        0u32,
+        false,
+        if is_wl { th.tokens.success } else { th.tokens.danger },
+        if is_wl { 0u8 } else { 1u8 },
+        !is_wl,
+        side_x,
+        side_y + RG_SIDE_PITCH_Y * 3.0f32,
+    ) {
+        next_filter = next_filter_mode(view.filter_mode)
+    }
+
+    // 9 filter slots (labeled "Export" on Interface).
+    let filter_title: str = if is_iface { "Export" } else { "Filter" }
+    rg_draw_label(mut ctx, th, "io_filter_label", filter_title, px + 7.0f32, py + 20.0f32, th.tokens.text_primary)
+    let clicked_filter_slot: i32 = rg_draw_slot_row_9(mut ctx, th, "io_filter_", px + 7.0f32, py + 30.0f32, view.filter_keys, view.filter_amounts)
+
+    // Compact regulator status readout.
+    let reg_label: str = if next_reg {
+        let safe_t: i64 = if view.regulator_target > 0i64 { view.regulator_target } else { 0i64 }
+        rg_triple("Regulator: ON (", text.format_compact_count(safe_t), ")")
+    } else {
+        "Regulator: OFF"
+    }
+    rg_draw_label(mut ctx, th, "io_reg_status", reg_label, px + 7.0f32, py + 52.0f32, th.tokens.text_secondary)
+
+    // Optional 9-slot import buffer for Interface.
+    let clicked_import_slot: i32 = RS_SLOT_NONE
+    if is_iface {
+        rg_draw_label(mut ctx, th, "io_import_label", "Import", px + 7.0f32, py + 64.0f32, th.tokens.text_primary)
+        clicked_import_slot = rg_draw_slot_row_9(mut ctx, th, "io_import_", px + 7.0f32, py + 74.0f32, view.import_keys, view.import_amounts)
+    }
+
+    // 4 vertical upgrade slots on the right strip.
+    rg_draw_label(mut ctx, th, "io_upgrade_label", "Up", px + 178.0f32, py + 10.0f32, th.tokens.text_secondary)
+    let clicked_upgrade_slot: i32 = RS_SLOT_NONE
+    let ui_i: u64 = 0u64
+    while ui_i < RS_UPGRADE_SLOTS {
+        let sr: marrow.Rect = marrow.rect(
+            px + 175.0f32,
+            py + 20.0f32 + ui_i.to_f32() * kit_vanilla.SLOT_SIZE,
+            kit_vanilla.SLOT_SIZE,
+            kit_vanilla.SLOT_SIZE,
+        )
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, rg_indexed_id("io_upgrade_", ui_i), view.upgrade_keys[ui_i], 1i64, -1.0f32, 0.0f32, sr)
+        if ev.clicked {
+            clicked_upgrade_slot = ui_i.to_i32()
+        }
+        ui_i += 1u64
+    }
+
+    kit_vanilla.mc_player_inventory(mut ctx, th, px + 7.0f32, py + inv_y_off, view.player_inv_keys, view.player_inv_amounts)
+
+    RsIoGuiResult {
+        redstone_mode: next_rs
+        fuzzy_mode: next_fuzzy
+        regulator_mode: next_reg
+        filter_mode: next_filter
+        clicked_filter_slot: clicked_filter_slot
+        clicked_import_slot: clicked_import_slot
+        clicked_upgrade_slot: clicked_upgrade_slot
+        panel_rect: panel_r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Autocrafting Monitor
+// ---------------------------------------------------------------------------
+
+/// Renders the Refined Storage Autocrafting Monitor screen at `(origin_x, origin_y)`.
+///
+/// Displays a scrollable active task sidebar, beveled `Cancel` and `Cancel All` buttons,
+/// four status cards (`Processing`, `Crafting`, `Scheduled`, `Missing`), an item status strip,
+/// and a clipped layered-DAG crafting tree preview viewport.
+pub fn render_autocraft_monitor_gui(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    origin_x: f32,
+    origin_y: f32,
+    view: RsMonitorGuiView,
+) -> RsMonitorGuiResult {
+    let panel_w: f32 = 320.0f32
+    let panel_h: f32 = 220.0f32
+    let (px, py): (f32, f32) = rg_panel_origin(origin_x, origin_y, false)
+    let panel_r: marrow.Rect = marrow.rect(px, py, panel_w, panel_h)
+
+    kit_vanilla.container_panel(mut ctx, th, "monitor_panel", "Autocrafting Monitor", panel_r)
+
+    // Left sidebar: active tasks list + scrollbar.
+    rg_draw_label(mut ctx, th, "monitor_tasks_label", "Tasks", px + 7.0f32, py + 20.0f32, th.tokens.text_primary)
+    let task_well_r: marrow.Rect = marrow.rect(px + 7.0f32, py + 30.0f32, 82.0f32, 136.0f32)
+    let task_inner: marrow.Rect = kit_vanilla.mc_list_well(mut ctx, th, "monitor_task_well", task_well_r)
+    let task_track_r: marrow.Rect = marrow.rect(px + 90.0f32, py + 30.0f32, 12.0f32, 136.0f32)
+
+    let task_count: u32 = view.tasks.len().to_u32()
+    let row_h: f32 = 16.0f32
+    let pre_tvr: layout.VirtualRange = layout.compute_virtual_grid(task_count, 1u32, task_inner.w, row_h, 0.0f32, 0.0f32, task_inner.h, view.task_scroll_y, 0u32)
+    let next_scroll: f32 = rg_apply_wheel(ctx, task_well_r, view.task_scroll_y, pre_tvr.max_scroll)
+    let tvr: layout.VirtualRange = layout.compute_virtual_grid(task_count, 1u32, task_inner.w, row_h, 0.0f32, 0.0f32, task_inner.h, next_scroll, 0u32)
+
+    let next_sel: i32 = if view.selected_task >= 0i32 && view.selected_task.to_u64() < view.tasks.len() {
+        view.selected_task
+    } else {
+        RS_NO_SELECTION
+    }
+
+    let _tci: u8 = ui.push_clip(mut ctx, task_inner)
+    if task_count == 0u32 {
+        rg_draw_label(mut ctx, th, "monitor_tasks_empty", "Idle", task_inner.x + 4.0f32, task_inner.y + 4.0f32, th.tokens.text_muted)
+    } else {
+        let ti: u32 = tvr.first_item
+        while ti < tvr.end_item {
+            let rel: u32 = ti - tvr.first_row
+            let ry: f32 = kit_vanilla.snap_px(task_inner.y + tvr.offset_y + rel.to_f32() * row_h)
+            let tu: u64 = ti.to_u64()
+            let pct: str = rg_format_pct(view.tasks[tu].progress01)
+            let raw_lbl: str = rg_triple(view.tasks[tu].label, " ", pct)
+            let shown: str = ui.truncate_text(raw_lbl, rg_max_f32(task_inner.w - 6.0f32, 12.0f32), 1.0f32)
+            let is_sel: bool = next_sel == ti.to_i32()
+            if kit_vanilla.mc_list_row(mut ctx, th, rg_indexed_id("monitor_task_", tu), shown, is_sel, marrow.rect(task_inner.x, ry, task_inner.w, row_h)) {
+                next_sel = ti.to_i32()
+            }
+            ti += 1u32
+        }
+    }
+    ui.pop_clip(mut ctx)
+    kit_vanilla.mc_scrollbar(mut ctx, th, task_track_r, task_inner.h, tvr.content_h, next_scroll)
+
+    // Beveled Cancel and Cancel All buttons.
+    let has_sel: bool = next_sel >= 0i32 && next_sel.to_u64() < view.tasks.len()
+    let has_any: bool = view.tasks.len() > 0u64
+    let clicked_cancel: bool = kit_vanilla.mc_button(mut ctx, th, "monitor_cancel", "Cancel", has_sel, marrow.rect(px + 7.0f32, py + 172.0f32, 95.0f32, 18.0f32))
+    let clicked_cancel_all: bool = kit_vanilla.mc_button(mut ctx, th, "monitor_cancel_all", "Cancel All", has_any, marrow.rect(px + 7.0f32, py + 194.0f32, 95.0f32, 18.0f32))
+
+    // Right main area: 2x2 status cards (Processing, Crafting, Scheduled, Missing).
+    let main_x: f32 = px + 109.0f32
+    let card_w: f32 = 100.0f32
+    let card_h: f32 = 26.0f32
+    rg_render_status_card(mut ctx, th, "monitor_status_processing", RsCraftItemStatus.Processing, view.processing_count, marrow.rect(main_x, py + 20.0f32, card_w, card_h))
+    rg_render_status_card(mut ctx, th, "monitor_status_crafting", RsCraftItemStatus.Crafting, view.crafting_count, marrow.rect(main_x + card_w + 4.0f32, py + 20.0f32, card_w, card_h))
+    rg_render_status_card(mut ctx, th, "monitor_status_scheduled", RsCraftItemStatus.Scheduled, view.scheduled_count, marrow.rect(main_x, py + 50.0f32, card_w, card_h))
+    rg_render_status_card(mut ctx, th, "monitor_status_missing", RsCraftItemStatus.Missing, view.missing_count, marrow.rect(main_x + card_w + 4.0f32, py + 50.0f32, card_w, card_h))
+
+    // Compact horizontal strip of tracked status items (up to 10 visible slots).
+    let strip_well_r: marrow.Rect = marrow.rect(main_x, py + 82.0f32, 204.0f32, 28.0f32)
+    let strip_inner: marrow.Rect = kit_vanilla.mc_list_well(mut ctx, th, "monitor_items_well", strip_well_r)
+    let _sci: u8 = ui.push_clip(mut ctx, strip_inner)
+    let max_strip: u64 = 10u64
+    let shown_items: u64 = if view.status_items.len() < max_strip { view.status_items.len() } else { max_strip }
+    let si: u64 = 0u64
+    while si < shown_items {
+        let sx: f32 = strip_inner.x + 2.0f32 + si.to_f32() * 20.0f32
+        let sy: f32 = strip_inner.y + 3.0f32
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(
+            mut ctx,
+            th,
+            rg_indexed_id("monitor_item_", si),
+            view.status_items[si].item_key,
+            view.status_items[si].amount,
+            -1.0f32,
+            0.0f32,
+            marrow.rect(sx, sy, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE),
+        )
+        ui.rect_fill(mut ctx, marrow.rect(sx, sy + kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE, 2.0f32), rg_status_color(th, view.status_items[si].status), 0u8)
+        if ev.hovered {
+            let line: str = rg_triple(rg_status_name(view.status_items[si].status), " x", text.format_compact_count(view.status_items[si].amount))
+            let lines: [str; 1] = [line]
+            kit_vanilla.mc_tooltip(mut ctx, view.status_items[si].label, lines)
+        }
+        si += 1u64
+    }
+    ui.pop_clip(mut ctx)
+
+    // Tree-preview viewport (clean-room iterative layered DAG).
+    rg_draw_label(mut ctx, th, "monitor_tree_label", "Crafting Tree", main_x, py + 115.0f32, th.tokens.text_primary)
+    let tree_well_r: marrow.Rect = marrow.rect(main_x, py + 125.0f32, 204.0f32, 87.0f32)
+    let tree_inner: marrow.Rect = kit_vanilla.mc_list_well(mut ctx, th, "monitor_tree_well", tree_well_r)
+    let rendered_nodes: u32 = rg_render_craft_tree(mut ctx, th, view.tree_nodes, tree_inner, view.tree_scroll_x, view.tree_scroll_y)
+
+    RsMonitorGuiResult {
+        selected_task: next_sel
+        task_scroll_y: next_scroll
+        clicked_cancel: clicked_cancel
+        clicked_cancel_all: clicked_cancel_all
+        rendered_tree_nodes: rendered_nodes
+        panel_rect: panel_r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Controller
+// ---------------------------------------------------------------------------
+
+/// Renders the Refined Storage Controller screen at `(origin_x, origin_y)`.
+///
+/// Displays a vertical energy bar, total `E/t` drain and online status readout, a scrollable
+/// recessed per-node energy breakdown list well with scrollbar, and a left redstone mode button.
+pub fn render_controller_gui(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    origin_x: f32,
+    origin_y: f32,
+    view: RsControllerGuiView,
+) -> RsControllerGuiResult {
+    let panel_w: f32 = 196.0f32
+    let panel_h: f32 = 148.0f32
+    let (px, py): (f32, f32) = rg_panel_origin(origin_x, origin_y, true)
+    let panel_r: marrow.Rect = marrow.rect(px, py, panel_w, panel_h)
+
+    let title: str = if view.creative { "Creative Controller" } else { "Controller" }
+    kit_vanilla.container_panel(mut ctx, th, "controller_panel", title, panel_r)
+    rg_register_side_column(mut ctx, px, py, 1u32)
+
+    let next_rs: u8 = kit_vanilla.mc_redstone_button(mut ctx, th, "controller_redstone", view.redstone_mode, px - RG_SIDE_OFFSET_X, py + 6.0f32)
+
+    // Vertical energy bar.
+    let bar_energy: i64 = if view.creative { 1i64 } else { view.energy }
+    let bar_cap: i64 = if view.creative { 1i64 } else { view.capacity }
+    kit_vanilla.mc_energy_bar(mut ctx, th, "controller_energy", bar_energy, bar_cap, marrow.rect(px + 8.0f32, py + 22.0f32, 16.0f32, 118.0f32))
+
+    // Drain, stored energy, and online state summary.
+    let info_x: f32 = px + 30.0f32
+    let safe_drain: i64 = if view.total_drain > 0i64 { view.total_drain } else { 0i64 }
+    let drain_txt: str = rg_triple("Usage: ", text.format_compact_count(safe_drain), " E/t")
+    rg_draw_label(mut ctx, th, "controller_drain", drain_txt, info_x, py + 22.0f32, th.tokens.text_primary)
+
+    let safe_cap: i64 = if view.capacity > 0i64 { view.capacity } else { 0i64 }
+    let stored_txt: str = if view.creative {
+        "Stored: Infinite"
+    } else {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+        b.push_str(text.format_compact_count(view.energy))
+        b.push_str(" / ")
+        b.push_str(text.format_compact_count(safe_cap))
+        b.push_str(" E")
+        rg_finish_utf8(b)
+    }
+    rg_draw_label(mut ctx, th, "controller_stored", stored_txt, info_x, py + 33.0f32, th.tokens.text_secondary)
+
+    let status_txt: str = if view.online { "Status: Online" } else { "Status: Offline" }
+    let status_col: u32 = if view.online { th.tokens.success } else { th.tokens.danger }
+    rg_draw_label(mut ctx, th, "controller_status", status_txt, info_x, py + 44.0f32, status_col)
+
+    // Scrollable per-node energy breakdown list well.
+    rg_draw_label(mut ctx, th, "controller_usage_label", "Network Usage", info_x, py + 56.0f32, th.tokens.text_primary)
+    let well_r: marrow.Rect = marrow.rect(info_x, py + 66.0f32, 144.0f32, 74.0f32)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well(mut ctx, th, "controller_usage_well", well_r)
+    let track_r: marrow.Rect = marrow.rect(info_x + 146.0f32, py + 66.0f32, 12.0f32, 74.0f32)
+
+    let row_count: u32 = view.nodes.len().to_u32()
+    let row_h: f32 = 14.0f32
+    let pre_vr: layout.VirtualRange = layout.compute_virtual_grid(row_count, 1u32, inner.w, row_h, 0.0f32, 0.0f32, inner.h, view.scroll_y, 0u32)
+    let next_scroll: f32 = rg_apply_wheel(ctx, well_r, view.scroll_y, pre_vr.max_scroll)
+    let vr: layout.VirtualRange = layout.compute_virtual_grid(row_count, 1u32, inner.w, row_h, 0.0f32, 0.0f32, inner.h, next_scroll, 0u32)
+
+    let next_sel: i32 = if view.selected_row >= 0i32 && view.selected_row.to_u64() < view.nodes.len() {
+        view.selected_row
+    } else {
+        RS_NO_SELECTION
+    }
+    let emitted_rows: u32 = 0u32
+
+    let _ci: u8 = ui.push_clip(mut ctx, inner)
+    if row_count == 0u32 {
+        rg_draw_label(mut ctx, th, "controller_nodes_empty", "No connected nodes", inner.x + 4.0f32, inner.y + 4.0f32, th.tokens.text_muted)
+    } else {
+        let ri: u32 = vr.first_item
+        while ri < vr.end_item {
+            let rel: u32 = ri - vr.first_row
+            let ry: f32 = kit_vanilla.snap_px(inner.y + vr.offset_y + rel.to_f32() * row_h)
+            let ru: u64 = ri.to_u64()
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+            b.push_u64(view.nodes[ru].count.to_u64())
+            b.push_str("x ")
+            b.push_str(view.nodes[ru].name)
+            let left_raw: str = rg_finish_utf8(b)
+            let right_txt: str = rg_pair(text.format_compact_count(view.nodes[ru].energy_per_tick), " E/t")
+            let right_w: f32 = ui.measure_text(right_txt, 1.0f32)
+            let left_max_w: f32 = rg_max_f32(inner.w - right_w - 10.0f32, 16.0f32)
+            let left_shown: str = ui.truncate_text(left_raw, left_max_w, 1.0f32)
+            let row_r: marrow.Rect = marrow.rect(inner.x, ry, inner.w, row_h)
+            let is_sel: bool = next_sel == ri.to_i32()
+            if kit_vanilla.mc_list_row(mut ctx, th, rg_indexed_id("controller_node_", ru), left_shown, is_sel, row_r) {
+                next_sel = ri.to_i32()
+            }
+            let rx: f32 = kit_vanilla.snap_px(inner.x + inner.w - right_w - 3.0f32)
+            let rty: f32 = kit_vanilla.snap_px(ry + (row_h - ui.FONT_LINE_H) * 0.5f32)
+            let rcol: u32 = if is_sel { RG_COLOR_WHITE } else { th.tokens.text_secondary }
+            ui.draw_rich_text(mut ctx, right_txt, rx, rty, 1.0f32, rcol, is_sel || rg_use_text_shadow(th))
+            emitted_rows += 1u32
+            ri += 1u32
+        }
+    }
+    ui.pop_clip(mut ctx)
+    kit_vanilla.mc_scrollbar(mut ctx, th, track_r, inner.h, vr.content_h, next_scroll)
+
+    RsControllerGuiResult {
+        redstone_mode: next_rs
+        selected_row: next_sel
+        scroll_y: next_scroll
+        emitted_rows: emitted_rows
+        panel_rect: panel_r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Security Manager
+// ---------------------------------------------------------------------------
+
+/// Renders the Refined Storage Security Manager screen at `(origin_x, origin_y)`.
+///
+/// Displays a `9x2` security card grid, the six permission checkboxes (`Insert`, `Extract`,
+/// `Autocraft`, `Modify`, `Build`, `Security`) mapped to `PERM_*` bits, an enforcement lock
+/// side button, and the standard `9x3 + 9x1` player inventory.
+pub fn render_security_gui(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    origin_x: f32,
+    origin_y: f32,
+    view: RsSecurityGuiView,
+) -> RsSecurityGuiResult {
+    let panel_w: f32 = 176.0f32
+    let panel_h: f32 = 232.0f32
+    let (px, py): (f32, f32) = rg_panel_origin(origin_x, origin_y, true)
+    let panel_r: marrow.Rect = marrow.rect(px, py, panel_w, panel_h)
+
+    kit_vanilla.container_panel(mut ctx, th, "security_panel", "Security Manager", panel_r)
+    rg_register_side_column(mut ctx, px, py, 1u32)
+
+    let next_active: bool = view.active
+    let lock_spr: u32 = if view.active { theme.SPR_LOCK_CLOSED } else { theme.SPR_LOCK_OPEN }
+    if rg_side_button_glyph(
+        mut ctx,
+        th,
+        "security_active",
+        RgBtnText { title: "Security", detail: if view.active { "Active" } else { "Bypassed" }, glyph: "L" },
+        lock_spr,
+        true,
+        if view.active { th.tokens.success } else { th.tokens.warning },
+        if view.active { 1u8 } else { 0u8 },
+        view.active,
+        px - RG_SIDE_OFFSET_X,
+        py + 6.0f32,
+    ) {
+        next_active = !view.active
+    }
+
+    // 9x2 security card grid (18 slots).
+    rg_draw_label(mut ctx, th, "security_cards_label", "Security Cards", px + 7.0f32, py + 20.0f32, th.tokens.text_primary)
+    let next_sel: i32 = if view.selected_card >= 0i32 && view.selected_card.to_u64() < RS_SECURITY_CARD_SLOTS {
+        view.selected_card
+    } else {
+        RS_NO_SELECTION
+    }
+    let clicked_card_slot: i32 = RS_SLOT_NONE
+    let ci: u64 = 0u64
+    while ci < RS_SECURITY_CARD_SLOTS {
+        let col: u64 = ci % 9u64
+        let row: u64 = ci / 9u64
+        let sr: marrow.Rect = marrow.rect(
+            px + 7.0f32 + col.to_f32() * kit_vanilla.SLOT_SIZE,
+            py + 30.0f32 + row.to_f32() * kit_vanilla.SLOT_SIZE,
+            kit_vanilla.SLOT_SIZE,
+            kit_vanilla.SLOT_SIZE,
+        )
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, rg_indexed_id("security_card_", ci), view.card_keys[ci], 1i64, -1.0f32, 0.0f32, sr)
+        if ev.clicked {
+            clicked_card_slot = ci.to_i32()
+            next_sel = ci.to_i32()
+        }
+        if next_sel == ci.to_i32() {
+            ui.rect_border(mut ctx, sr, th.tokens.border_focus, 0u8, 1u8)
+        }
+        ci += 1u64
+    }
+
+    // Selected card header + 6 permission checkboxes (2 cols x 3 rows).
+    let target_lbl: str = if view.selected_label.len() > 0u64 {
+        rg_pair("Permissions: ", view.selected_label)
+    } else {
+        "Permissions"
+    }
+    rg_draw_label(mut ctx, th, "security_perm_header", target_lbl, px + 7.0f32, py + 70.0f32, th.tokens.text_secondary)
+
+    let col0_x: f32 = px + 7.0f32
+    let col1_x: f32 = px + 91.0f32
+    let p_insert: bool = kit_vanilla.mc_checkbox(mut ctx, th, "security_perm_insert", "Insert", (view.perm_mask & PERM_INSERT) != 0u8, col0_x, py + 82.0f32)
+    let p_extract: bool = kit_vanilla.mc_checkbox(mut ctx, th, "security_perm_extract", "Extract", (view.perm_mask & PERM_EXTRACT) != 0u8, col0_x, py + 100.0f32)
+    let p_autocraft: bool = kit_vanilla.mc_checkbox(mut ctx, th, "security_perm_autocraft", "Autocraft", (view.perm_mask & PERM_AUTOCRAFT) != 0u8, col0_x, py + 118.0f32)
+    let p_modify: bool = kit_vanilla.mc_checkbox(mut ctx, th, "security_perm_modify", "Modify", (view.perm_mask & PERM_MODIFY) != 0u8, col1_x, py + 82.0f32)
+    let p_build: bool = kit_vanilla.mc_checkbox(mut ctx, th, "security_perm_build", "Build", (view.perm_mask & PERM_BUILD) != 0u8, col1_x, py + 100.0f32)
+    let p_security: bool = kit_vanilla.mc_checkbox(mut ctx, th, "security_perm_security", "Security", (view.perm_mask & PERM_SECURITY) != 0u8, col1_x, py + 118.0f32)
+
+    let next_mask: u8 = PERM_NONE
+    if p_insert { next_mask = next_mask | PERM_INSERT }
+    if p_extract { next_mask = next_mask | PERM_EXTRACT }
+    if p_autocraft { next_mask = next_mask | PERM_AUTOCRAFT }
+    if p_modify { next_mask = next_mask | PERM_MODIFY }
+    if p_build { next_mask = next_mask | PERM_BUILD }
+    if p_security { next_mask = next_mask | PERM_SECURITY }
+
+    kit_vanilla.mc_player_inventory(mut ctx, th, px + 7.0f32, py + 138.0f32, view.player_inv_keys, view.player_inv_amounts)
+
+    RsSecurityGuiResult {
+        perm_mask: next_mask & PERM_ALL
+        active: next_active
+        selected_card: next_sel
+        clicked_card_slot: clicked_card_slot
+        panel_rect: panel_r
+    }
+}

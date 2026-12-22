@@ -1,0 +1,471 @@
+namespace jei
+
+// Clean-room Wave 7A autocrafting recipe-tree calculator.
+// Combines multi-source `resource.StorageLedger` stock (player inventory, Refined Storage,
+// Mekanism QIO, etc.) without sibling mod coupling and delegates dependency solving directly
+// to `craft.AutocraftSolver`.
+//
+// All private items in this file use the `cc_` / `CC_` prefix to avoid namespace collisions.
+
+/// Preset batch multiplier for a single craft (`x1`).
+pub const CALC_MUL_ONE: i64 = 1i64
+
+/// Preset batch multiplier for a quarter stack (`x16`).
+pub const CALC_MUL_SIXTEEN: i64 = 16i64
+
+/// Preset batch multiplier for a full stack (`x64`).
+pub const CALC_MUL_STACK: i64 = 64i64
+
+/// Pinned recipe calculation request for `compute_calc`.
+@derive(Copy, Eq)
+pub struct CalcPin {
+    /// Preferred `craft.RecipeDef.id` (`0` selects automatically by solver priority with base count `1`).
+    pub recipe_id: u32,
+    /// Packed non-zero `resource.ResourceKey` of the target output item.
+    pub output_key: u64,
+    /// Batch multiplier (`1`, `16`, `64`, or any custom non-negative `i64`).
+    pub multiplier: i64,
+}
+
+/// Aggregated recipe-tree calculation result produced by `compute_calc`.
+pub struct CalcResult {
+    /// Underlying dependency plan returned by `craft.AutocraftSolver`.
+    pub plan: craft.CraftPlan,
+    /// Sorted `(key, count)` total base ingredients required (`in_stock + missing`).
+    pub total_base: Vec<(u64, i64)>,
+    /// Sorted `(key, count)` quantities already satisfied from `stock_sources`.
+    pub in_stock: Vec<(u64, i64)>,
+    /// Sorted `(key, count)` remaining base-ingredient deficits (empty when `ready_to_craft`).
+    pub missing: Vec<(u64, i64)>,
+    /// `true` when `plan.ok` is `true` and zero ingredients are missing.
+    pub ready_to_craft: bool,
+    /// Number of crafting or processing steps scheduled in `plan`.
+    pub step_count: u32,
+}
+
+/// Computes `base_count * mul` using overflow-safe saturating `i64` arithmetic.
+///
+/// Returns `0` when either operand is `<= 0`, and clamps to `resource.I64_MAX` on overflow.
+/// Performs zero heap allocations.
+pub fn plan_batch_multiplier(base_count: i64, mul: i64) -> i64 {
+    if base_count <= 0i64 || mul <= 0i64 {
+        return 0i64
+    }
+    if base_count > resource.I64_MAX / mul {
+        resource.I64_MAX
+    } else {
+        base_count * mul
+    }
+}
+
+priv fn cc_checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    if a < 0i64 || b < 0i64 {
+        return .None
+    }
+    if a == 0i64 || b == 0i64 {
+        return .Some(0i64)
+    }
+    if a > resource.I64_MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+priv fn cc_find_count(items: [(u64, i64)], key: u64) -> i64 {
+    let lo: u64 = 0u64
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let k: u64 = items[mid].0
+        if k == key {
+            return items[mid].1
+        } else if k < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    0i64
+}
+
+/// Returns the total required quantity of `key` in `res.total_base` (`0` if absent).
+pub fn CalcResult.total_of(res: CalcResult, key: u64) -> i64 {
+    cc_find_count(res.total_base.view_of(), key)
+}
+
+/// Returns the in-stock quantity of `key` used in `res.in_stock` (`0` if absent).
+pub fn CalcResult.in_stock_of(res: CalcResult, key: u64) -> i64 {
+    cc_find_count(res.in_stock.view_of(), key)
+}
+
+/// Returns the missing deficit of `key` in `res.missing` (`0` if absent).
+pub fn CalcResult.missing_of(res: CalcResult, key: u64) -> i64 {
+    cc_find_count(res.missing.view_of(), key)
+}
+
+priv fn cc_empty_result(ok: bool, err_code: u32) -> CalcResult {
+    CalcResult {
+        plan: craft.CraftPlan {
+            ok: ok,
+            err_code: err_code,
+            steps: Vec.new<craft.CraftStep>(),
+            step_inputs: Vec.new<(u64, i64)>(),
+            missing: Vec.new<(u64, i64)>(),
+            reserved_base: Vec.new<(u64, i64)>(),
+            total_energy: 0i64,
+            nodes_visited: 0u32,
+        },
+        total_base: Vec.new<(u64, i64)>(),
+        in_stock: Vec.new<(u64, i64)>(),
+        missing: Vec.new<(u64, i64)>(),
+        ready_to_craft: ok,
+        step_count: 0u32,
+    }
+}
+
+priv fn cc_sort_bag(mut items: Vec<(u64, i64)>) {
+    let n: u64 = items.len()
+    if n <= 1u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    loop {
+        if start == 0u64 {
+            break
+        }
+        start -= 1u64
+        let root: u64 = start
+        loop {
+            let left: u64 = root * 2u64 + 1u64
+            if left >= n {
+                break
+            }
+            let best: u64 = root
+            if items[best].0 < items[left].0 {
+                best = left
+            }
+            let right: u64 = left + 1u64
+            if right < n && items[best].0 < items[right].0 {
+                best = right
+            }
+            if best == root {
+                break
+            }
+            let tmp: (u64, i64) = items[root]
+            items[root] = items[best]
+            items[best] = tmp
+            root = best
+        }
+    }
+    let end: u64 = n - 1u64
+    while end > 0u64 {
+        let tmp: (u64, i64) = items[0u64]
+        items[0u64] = items[end]
+        items[end] = tmp
+        let root: u64 = 0u64
+        loop {
+            let left: u64 = root * 2u64 + 1u64
+            if left >= end {
+                break
+            }
+            let best: u64 = root
+            if items[best].0 < items[left].0 {
+                best = left
+            }
+            let right: u64 = left + 1u64
+            if right < end && items[best].0 < items[right].0 {
+                best = right
+            }
+            if best == root {
+                break
+            }
+            let s: (u64, i64) = items[root]
+            items[root] = items[best]
+            items[best] = s
+            root = best
+        }
+        end -= 1u64
+    }
+}
+
+priv fn cc_truncate_bag(mut v: Vec<(u64, i64)>, keep: u64) {
+    while v.len() > keep {
+        let _: (u64, i64) = try { v.pop()? } catch { std.NotFound { .. } => (0u64, 0i64) }
+    }
+}
+
+priv fn cc_clone_bag(src: [(u64, i64)]) -> Vec<(u64, i64)> {
+    let n: u64 = src.len()
+    let out: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn cc_merge_sum_bags(a: [(u64, i64)], b: [(u64, i64)]) -> Vec<(u64, i64)> {
+    let an: u64 = a.len()
+    let bn: u64 = b.len()
+    let out: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(an + bn)
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < an && ib < bn {
+        let pa: (u64, i64) = a[ia]
+        let pb: (u64, i64) = b[ib]
+        if pa.0 == pb.0 {
+            out.push((pa.0, resource.sat_add_i64(pa.1, pb.1)))
+            ia += 1u64
+            ib += 1u64
+        } else if pa.0 < pb.0 {
+            out.push(pa)
+            ia += 1u64
+        } else {
+            out.push(pb)
+            ib += 1u64
+        }
+    }
+    while ia < an {
+        out.push(a[ia])
+        ia += 1u64
+    }
+    while ib < bn {
+        out.push(b[ib])
+        ib += 1u64
+    }
+    out
+}
+
+/// Sums unreserved (`amounts - reserved`) stock across all `sources` into a sorted, deduplicated list.
+///
+/// Tombstones, empty buckets, and reserved quantities are ignored. Totals saturate at `resource.I64_MAX`.
+pub fn combine_stock_sources(sources: [resource.StorageLedger]) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let sn: u64 = sources.len()
+    let si: u64 = 0u64
+    while si < sn {
+        let cap: u64 = sources[si].keys.len()
+        let bi: u64 = 0u64
+        while bi < cap {
+            let k: u64 = sources[si].keys[bi]
+            if resource.key_is_valid(resource.key_from_bits(k)) {
+                let avail: i64 = sources[si].amounts[bi] - sources[si].reserved[bi]
+                if avail > 0i64 {
+                    out.push((k, avail))
+                }
+            }
+            bi += 1u64
+        }
+        si += 1u64
+    }
+    let n: u64 = out.len()
+    if n <= 1u64 {
+        return out
+    }
+    cc_sort_bag(mut out)
+    let w: u64 = 0u64
+    let r: u64 = 1u64
+    while r < n {
+        if out[r].0 == out[w].0 {
+            out[w] = (out[w].0, resource.sat_add_i64(out[w].1, out[r].1))
+        } else {
+            w += 1u64
+            out[w] = out[r]
+        }
+        r += 1u64
+    }
+    cc_truncate_bag(mut out, w + 1u64)
+    out
+}
+
+priv fn cc_guaranteed_out_for(recipes: craft.RecipeIndex, r_idx: u32, key: u64) -> Option<i64> {
+    let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
+    let lo: u64 = r.out_off.to_u64()
+    let hi: u64 = lo + r.out_len.to_u64()
+    let total: i64 = 0i64
+    let i: u64 = lo
+    while i < hi {
+        let o: craft.Output = recipes.outputs[i]
+        if o.key == key && o.chance_bps == craft.CHANCE_FULL_BPS && o.count > 0i64 {
+            let .Some(nv) = resource.checked_add_i64(total, o.count) else {
+                return .None
+            }
+            total = nv
+        }
+        i += 1u64
+    }
+    .Some(total)
+}
+
+// Clones only the solver-read fields of `recipes`, restricting `output_key` to `[r_idx]`.
+priv fn cc_pin_recipe_index(
+    recipes: craft.RecipeIndex,
+    output_key: u64,
+    r_idx: u32,
+) -> craft.RecipeIndex {
+    let pinned: craft.RecipeIndex = craft.RecipeIndex.new()
+    let rn: u64 = recipes.recipes.len()
+    pinned.recipes = Vec.with_capacity<craft.RecipeDef>(rn)
+    let i: u64 = 0u64
+    while i < rn {
+        pinned.recipes.push(recipes.recipes[i])
+        i += 1u64
+    }
+    let in_n: u64 = recipes.ingredients.len()
+    pinned.ingredients = Vec.with_capacity<craft.Ingredient>(in_n)
+    i = 0u64
+    while i < in_n {
+        pinned.ingredients.push(recipes.ingredients[i])
+        i += 1u64
+    }
+    let out_n: u64 = recipes.outputs.len()
+    pinned.outputs = Vec.with_capacity<craft.Output>(out_n)
+    i = 0u64
+    while i < out_n {
+        pinned.outputs.push(recipes.outputs[i])
+        i += 1u64
+    }
+    let ok_n: u64 = recipes.out_keys.len()
+    pinned.out_keys = Vec.with_capacity<u64>(ok_n)
+    let new_offs: Vec<u32> = Vec.with_capacity<u32>(ok_n + 1u64)
+    let new_recs: Vec<u32> = Vec.with_capacity<u32>(recipes.out_recipes.len())
+    let k: u64 = 0u64
+    while k < ok_n {
+        let key: u64 = recipes.out_keys[k]
+        pinned.out_keys.push(key)
+        new_offs.push(new_recs.len().to_u32())
+        if key == output_key {
+            new_recs.push(r_idx)
+        } else {
+            let lo: u64 = recipes.out_offs[k].to_u64()
+            let hi: u64 = recipes.out_offs[k + 1u64].to_u64()
+            let j: u64 = lo
+            while j < hi {
+                new_recs.push(recipes.out_recipes[j])
+                j += 1u64
+            }
+        }
+        k += 1u64
+    }
+    new_offs.push(new_recs.len().to_u32())
+    pinned.out_offs = move new_offs
+    pinned.out_recipes = move new_recs
+    pinned
+}
+
+priv fn cc_finalize_result(move plan: craft.CraftPlan) -> CalcResult {
+    let in_stock: Vec<(u64, i64)> = cc_clone_bag(plan.reserved_base.view_of())
+    let missing: Vec<(u64, i64)> = cc_clone_bag(plan.missing.view_of())
+    let total_base: Vec<(u64, i64)> = cc_merge_sum_bags(in_stock.view_of(), missing.view_of())
+    let ready: bool = plan.ok && missing.len() == 0u64
+    let step_count: u32 = craft.CraftPlan.step_count(plan)
+    CalcResult {
+        plan: move plan,
+        total_base: move total_base,
+        in_stock: move in_stock,
+        missing: move missing,
+        ready_to_craft: ready,
+        step_count: step_count,
+    }
+}
+
+priv fn cc_run_solver(
+    solver: craft.AutocraftSolver,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    stock: [(u64, i64)],
+    output_key: u64,
+    target_count: i64,
+    mode: u8,
+) -> craft.CraftPlan {
+    if mode == 0u8 {
+        craft.AutocraftSolver.plan_craft(solver, recipes, tags, stock, output_key, target_count)
+    } else {
+        craft.AutocraftSolver.plan(solver, recipes, tags, stock, output_key, target_count)
+    }
+}
+
+priv fn cc_compute_inner(
+    pin: CalcPin,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    stock_sources: [resource.StorageLedger],
+    max_steps: u32,
+    mode: u8,
+) -> CalcResult {
+    if pin.output_key == 0u64 || pin.multiplier < 0i64 {
+        return cc_empty_result(false, craft.CRAFT_ERR_INVALID)
+    }
+    let has_pin_recipe: bool = pin.recipe_id != 0u32
+    let pinned_idx: u32 = 0u32
+    let base_count: i64 = 1i64
+    if has_pin_recipe {
+        let .Some(ri) = craft.RecipeIndex.find_by_id(recipes, pin.recipe_id) else {
+            return cc_empty_result(false, craft.CRAFT_ERR_INVALID)
+        }
+        let .Some(out_per) = cc_guaranteed_out_for(recipes, ri, pin.output_key) else {
+            return cc_empty_result(false, craft.CRAFT_ERR_OVERFLOW)
+        }
+        if out_per <= 0i64 {
+            return cc_empty_result(false, craft.CRAFT_ERR_INVALID)
+        }
+        pinned_idx = ri
+        base_count = out_per
+    }
+    let .Some(target_count) = cc_checked_mul_i64(base_count, pin.multiplier) else {
+        return cc_empty_result(false, craft.CRAFT_ERR_OVERFLOW)
+    }
+    if target_count == 0i64 {
+        return cc_empty_result(true, craft.CRAFT_OK)
+    }
+    let combined: Vec<(u64, i64)> = combine_stock_sources(stock_sources)
+    let solver: craft.AutocraftSolver = craft.AutocraftSolver.new(max_steps)
+    let plan: craft.CraftPlan = if has_pin_recipe {
+        let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(recipes, pin.output_key)
+        if hi > lo && hi - lo == 1u32 && recipes.out_recipes[lo.to_u64()] == pinned_idx {
+            cc_run_solver(solver, recipes, tags, combined.view_of(), pin.output_key, target_count, mode)
+        } else {
+            let pinned_recipes: craft.RecipeIndex = cc_pin_recipe_index(recipes, pin.output_key, pinned_idx)
+            cc_run_solver(
+                solver,
+                pinned_recipes,
+                tags,
+                combined.view_of(),
+                pin.output_key,
+                target_count,
+                mode,
+            )
+        }
+    } else {
+        cc_run_solver(solver, recipes, tags, combined.view_of(), pin.output_key, target_count, mode)
+    }
+    cc_finalize_result(move plan)
+}
+
+/// Evaluates how to craft `pin` freshly while drawing ingredients from combined `stock_sources`.
+///
+/// When `pin.recipe_id` is non-zero, pins that exact recipe at the root and scales `pin.multiplier`
+/// by its guaranteed output per craft. When `0`, lets `craft.AutocraftSolver` choose by priority
+/// with a base count of `1`.
+pub fn compute_calc(
+    pin: CalcPin,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    stock_sources: [resource.StorageLedger],
+    max_steps: u32,
+) -> CalcResult {
+    cc_compute_inner(pin, recipes, tags, stock_sources, max_steps, 0u8)
+}
+
+/// Evaluates how to satisfy `pin`, subtracting already-owned `pin.output_key` from `stock_sources` first.
+pub fn compute_calc_missing_only(
+    pin: CalcPin,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    stock_sources: [resource.StorageLedger],
+    max_steps: u32,
+) -> CalcResult {
+    cc_compute_inner(pin, recipes, tags, stock_sources, max_steps, 1u8)
+}

@@ -1,0 +1,617 @@
+namespace enderio
+
+priv fn egt_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn egt_is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && egt_approx(v, std.f32.round(v), 0.0001f32)
+}
+
+priv fn egt_read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn egt_read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(egt_read_u32_le(raw, off))
+}
+
+priv fn egt_read_u16_le(raw: [u8], off: u64) -> u16 {
+    raw[off].to_u16() | (raw[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn egt_assert_crisp_instances(ctx: ui.UiContext) {
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let count: u64 = ctx.inst_count.to_u64()
+    assert ui.UI_INSTANCE_BYTES == 40u64
+    assert count > 0u64
+    assert raw.len() == count * ui.UI_INSTANCE_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        // Byte 28 of every 40-byte UiInstance is `radius_px`.
+        assert raw[base + 28u64] == 0u8
+        let x: f32 = egt_read_f32_le(raw, base)
+        let y: f32 = egt_read_f32_le(raw, base + 4u64)
+        assert egt_is_whole_px(x)
+        assert egt_is_whole_px(y)
+        i += 1u64
+    }
+}
+
+priv fn egt_find_node(ctx: ui.UiContext, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn egt_assert_node(ctx: ui.UiContext, id: str, role: marrow.UiRole) -> u64 {
+    match egt_find_node(ctx, id) {
+        .Some(idx) => {
+            assert ctx.nodes[idx].role == role
+            idx
+        },
+        .None => {
+            assert false
+            0u64
+        },
+    }
+}
+
+priv fn egt_str_contains(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len() == 0u64 {
+        return true
+    }
+    if nb.len() > hb.len() {
+        return false
+    }
+    let limit: u64 = hb.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn egt_center(r: marrow.Rect) -> (f32, f32) {
+    (r.x + r.w * 0.5f32, r.y + r.h * 0.5f32)
+}
+
+test "eio_gui_dye_channels_and_center_origin" {
+    assert EIO_DYE_COUNT == 16u8
+    let c: u8 = 0u8
+    while c < EIO_DYE_COUNT {
+        let rgba: u32 = dye_channel_rgba(c)
+        assert (rgba & 0xFFu32) == 0xFFu32
+        assert dye_channel_name(c).len() > 0u64
+        let nxt: u8 = next_dye_channel(c)
+        let prv: u8 = prev_dye_channel(nxt)
+        assert prv == c
+        c += 1u8
+    }
+    assert next_dye_channel(15u8) == 0u8
+    assert prev_dye_channel(0u8) == 15u8
+    assert dye_channel_rgba(0u8) == dye_channel_rgba(16u8)
+    assert dye_channel_rgba(0u8) != dye_channel_rgba(15u8)
+
+    assert next_alloy_mode(EIO_GUI_ALLOY_ALL) == EIO_GUI_ALLOY_ONLY
+    assert next_alloy_mode(EIO_GUI_ALLOY_ONLY) == EIO_GUI_FURNACE_ONLY
+    assert next_alloy_mode(EIO_GUI_FURNACE_ONLY) == EIO_GUI_ALLOY_ALL
+    assert next_alloy_mode(99u8) == EIO_GUI_ALLOY_ONLY
+
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 480i32, 270i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let (ox, oy): (f32, f32) = eio_gui_center_origin(ctx, ALLOY_GUI_W, ALLOY_GUI_H)
+    assert egt_approx(ox, 132.0f32, 0.01f32)
+    assert egt_approx(oy, 40.0f32, 0.01f32)
+}
+
+test "eio_gui_conduit_light_dark_and_interactions" {
+    let modes: [theme.ThemeMode; 2] = [theme.ThemeMode.Light, theme.ThemeMode.Dark]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+        let view: ConduitGuiView = ConduitGuiView.empty()
+        view.insert_filter_key = 10u64
+        view.extract_filter_key = 11u64
+        view.speed_upgrade_key = 12u64
+        view.speed_upgrades = 4u8
+        view.tier = 2u8
+
+        // Render all 4 bundle tabs with fractional origin coordinates (snapped to whole px).
+        let t: u8 = 0u8
+        while t < EIO_GUI_TAB_COUNT {
+            view.active_tab = t
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame(mut ctx, 480i32, 270i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            ui.set_owner_mod(mut ctx, "enderio")
+            let _ev: ConduitGuiEvent = render_conduit_gui(mut ctx, th, mut view, 24.4f32, 12.6f32)
+
+            let _p: u64 = egt_assert_node(ctx, "mod:enderio/conduit_panel", marrow.UiRole.Panel)
+            let _t0: u64 = egt_assert_node(ctx, "mod:enderio/conduit_tab_item", marrow.UiRole.Tab)
+            let _t1: u64 = egt_assert_node(ctx, "mod:enderio/conduit_tab_fluid", marrow.UiRole.Tab)
+            let _t2: u64 = egt_assert_node(ctx, "mod:enderio/conduit_tab_energy", marrow.UiRole.Tab)
+            let _t3: u64 = egt_assert_node(ctx, "mod:enderio/conduit_tab_redstone", marrow.UiRole.Tab)
+            let _ie: u64 = egt_assert_node(ctx, "mod:enderio/conduit_ins_enabled", marrow.UiRole.Toggle)
+            let _ee: u64 = egt_assert_node(ctx, "mod:enderio/conduit_ext_enabled", marrow.UiRole.Toggle)
+            let _st: u64 = egt_assert_node(ctx, "mod:enderio/conduit_status", marrow.UiRole.Text)
+            assert ui.exclusions(ctx).count == 1u32
+
+            if t == EIO_GUI_TAB_ITEM {
+                let _sf: u64 = egt_assert_node(ctx, "mod:enderio/conduit_self_feed", marrow.UiRole.Toggle)
+                let _rr: u64 = egt_assert_node(ctx, "mod:enderio/conduit_round_robin", marrow.UiRole.Toggle)
+                let _pd: u64 = egt_assert_node(ctx, "mod:enderio/conduit_pri_dec", marrow.UiRole.Button)
+                let _pi: u64 = egt_assert_node(ctx, "mod:enderio/conduit_pri_inc", marrow.UiRole.Button)
+                let _ic: u64 = egt_assert_node(ctx, "mod:enderio/conduit_ins_channel", marrow.UiRole.Button)
+                let _ec: u64 = egt_assert_node(ctx, "mod:enderio/conduit_ext_channel", marrow.UiRole.Button)
+                let _if: u64 = egt_assert_node(ctx, "mod:enderio/conduit_ins_filter", marrow.UiRole.Button)
+                let _ef: u64 = egt_assert_node(ctx, "mod:enderio/conduit_ext_filter", marrow.UiRole.Button)
+                let _sp: u64 = egt_assert_node(ctx, "mod:enderio/conduit_speed_upgrade", marrow.UiRole.Button)
+                let _rs: u64 = egt_assert_node(ctx, "mod:enderio/conduit_ext_redstone", marrow.UiRole.Button)
+            }
+            if t == EIO_GUI_TAB_REDSTONE {
+                let _sig: u64 = egt_assert_node(ctx, "mod:enderio/conduit_rs_signal", marrow.UiRole.Text)
+            }
+
+            ui.assemble_layers(mut ctx)
+            egt_assert_crisp_instances(ctx)
+            t += 1u8
+        }
+        mi += 1u64
+    }
+
+    // Channel swatch cycling across all 16 dyes (left-click forward, right-click backward).
+    let th_d: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let view: ConduitGuiView = ConduitGuiView.empty()
+    let probe: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _pev: ConduitGuiEvent = render_conduit_gui(mut probe, th_d, mut view, 20.0f32, 10.0f32)
+
+    let ins_ch_r: marrow.Rect = probe.nodes[egt_assert_node(probe, "conduit_ins_channel", marrow.UiRole.Button)].bounds
+    let (icx, icy): (f32, f32) = egt_center(ins_ch_r)
+    let step: u8 = 0u8
+    while step < EIO_DYE_COUNT {
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 480i32, 270i32, 1.0f32, icx, icy, true, true, 0.0f32)
+        let ev: ConduitGuiEvent = render_conduit_gui(mut ctx, th_d, mut view, 20.0f32, 10.0f32)
+        assert ev.changed
+        assert view.insert_channel == ((step + 1u8) & 0x0Fu8)
+        assert ui.layer_inst_count(ctx, ui.LAYER_TOOLTIP) > 0u32
+        step += 1u8
+    }
+    assert view.insert_channel == 0u8
+
+    // Right-click wraps insert channel back from 0 to 15.
+    let ctx_rc: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_rc, 480i32, 270i32, 1.0f32, icx, icy, false, false, 0.0f32)
+    ui.set_right_click(mut ctx_rc, true)
+    let ev_rc: ConduitGuiEvent = render_conduit_gui(mut ctx_rc, th_d, mut view, 20.0f32, 10.0f32)
+    assert ev_rc.changed
+    assert view.insert_channel == 15u8
+
+    // Priority +, -, Round-Robin, Self-Feed, Redstone, Face selector, and Tab switching.
+    let pri_inc_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "conduit_pri_inc", marrow.UiRole.Button)].bounds)
+    let pri_dec_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "conduit_pri_dec", marrow.UiRole.Button)].bounds)
+    let rr_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "conduit_round_robin", marrow.UiRole.Toggle)].bounds)
+    let sf_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "conduit_self_feed", marrow.UiRole.Toggle)].bounds)
+    let rs_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "conduit_ext_redstone", marrow.UiRole.Button)].bounds)
+    let f5_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "conduit_face_5", marrow.UiRole.Button)].bounds)
+    let fluid_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "conduit_tab_fluid", marrow.UiRole.Tab)].bounds)
+
+    let c1: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut c1, 480i32, 270i32, 1.0f32, pri_inc_c.0, pri_inc_c.1, true, true, 0.0f32)
+    let _e1: ConduitGuiEvent = render_conduit_gui(mut c1, th_d, mut view, 20.0f32, 10.0f32)
+    assert view.priority == 1i16
+
+    ui.begin_frame(mut c1, 480i32, 270i32, 1.0f32, pri_dec_c.0, pri_dec_c.1, true, true, 0.0f32)
+    let _e2: ConduitGuiEvent = render_conduit_gui(mut c1, th_d, mut view, 20.0f32, 10.0f32)
+    assert view.priority == 0i16
+
+    ui.begin_frame(mut c1, 480i32, 270i32, 1.0f32, rr_c.0, rr_c.1, true, true, 0.0f32)
+    let _e3: ConduitGuiEvent = render_conduit_gui(mut c1, th_d, mut view, 20.0f32, 10.0f32)
+    assert view.round_robin
+
+    ui.begin_frame(mut c1, 480i32, 270i32, 1.0f32, sf_c.0, sf_c.1, true, true, 0.0f32)
+    let _e4: ConduitGuiEvent = render_conduit_gui(mut c1, th_d, mut view, 20.0f32, 10.0f32)
+    assert view.self_feed
+
+    ui.begin_frame(mut c1, 480i32, 270i32, 1.0f32, rs_c.0, rs_c.1, true, true, 0.0f32)
+    let _e5: ConduitGuiEvent = render_conduit_gui(mut c1, th_d, mut view, 20.0f32, 10.0f32)
+    assert view.extract_redstone == kit_vanilla.REDSTONE_HIGH
+
+    ui.begin_frame(mut c1, 480i32, 270i32, 1.0f32, f5_c.0, f5_c.1, true, true, 0.0f32)
+    let e6: ConduitGuiEvent = render_conduit_gui(mut c1, th_d, mut view, 20.0f32, 10.0f32)
+    assert e6.face_changed
+    assert view.selected_face == 5u8
+
+    ui.begin_frame(mut c1, 480i32, 270i32, 1.0f32, fluid_c.0, fluid_c.1, true, true, 0.0f32)
+    let e7: ConduitGuiEvent = render_conduit_gui(mut c1, th_d, mut view, 20.0f32, 10.0f32)
+    assert e7.tab_changed
+    assert view.active_tab == EIO_GUI_TAB_FLUID
+
+    // Partial bundle_mask hides absent tabs and snaps active_tab to first present.
+    let sub: ConduitGuiView = ConduitGuiView.empty()
+    sub.bundle_mask = 0x05u8
+    sub.active_tab = EIO_GUI_TAB_FLUID
+    let cs: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut cs, 480i32, 270i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _es: ConduitGuiEvent = render_conduit_gui(mut cs, th_d, mut sub, 20.0f32, 10.0f32)
+    assert sub.active_tab == EIO_GUI_TAB_ITEM
+    assert egt_find_node(cs, "conduit_tab_item") is .Some(_)
+    assert egt_find_node(cs, "conduit_tab_energy") is .Some(_)
+    assert egt_find_node(cs, "conduit_tab_fluid") is .None
+    assert egt_find_node(cs, "conduit_tab_redstone") is .None
+}
+
+test "eio_gui_alloy_smelter_light_dark_and_controls" {
+    let modes: [theme.ThemeMode; 2] = [theme.ThemeMode.Light, theme.ThemeMode.Dark]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+        let view: AlloyGuiView = AlloyGuiView.empty()
+        view.input_keys = [1u64, 2u64, 3u64]
+        view.input_amounts = [16i64, 8i64, 4i64]
+        view.output_key = 4u64
+        view.output_amount = 2i64
+        view.burn01 = [0.25f32, 0.6f32, 0.9f32]
+        view.capacitor_key = 5u64
+        view.energy = 64_000i64
+        view.energy_cap = 100_000i64
+        view.inv_keys[0u64] = 99u64
+        view.inv_amounts[0u64] = 32i64
+
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 480i32, 270i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "enderio")
+        let _ev: AlloyGuiEvent = render_alloy_smelter_gui(mut ctx, th, mut view, 40.3f32, 20.7f32)
+
+        let _p: u64 = egt_assert_node(ctx, "mod:enderio/alloy_panel", marrow.UiRole.Panel)
+        let _e: u64 = egt_assert_node(ctx, "mod:enderio/alloy_energy", marrow.UiRole.Plot)
+        let _c: u64 = egt_assert_node(ctx, "mod:enderio/alloy_capacitor", marrow.UiRole.Button)
+        let _i0: u64 = egt_assert_node(ctx, "mod:enderio/alloy_in_0", marrow.UiRole.Button)
+        let _i1: u64 = egt_assert_node(ctx, "mod:enderio/alloy_in_1", marrow.UiRole.Button)
+        let _i2: u64 = egt_assert_node(ctx, "mod:enderio/alloy_in_2", marrow.UiRole.Button)
+        let _f0: u64 = egt_assert_node(ctx, "mod:enderio/alloy_flame_0", marrow.UiRole.Plot)
+        let _f1: u64 = egt_assert_node(ctx, "mod:enderio/alloy_flame_1", marrow.UiRole.Plot)
+        let _f2: u64 = egt_assert_node(ctx, "mod:enderio/alloy_flame_2", marrow.UiRole.Plot)
+        let _out: u64 = egt_assert_node(ctx, "mod:enderio/alloy_out", marrow.UiRole.Button)
+        let _md: u64 = egt_assert_node(ctx, "mod:enderio/alloy_mode", marrow.UiRole.Button)
+        let _rs: u64 = egt_assert_node(ctx, "mod:enderio/alloy_redstone", marrow.UiRole.Button)
+        let _io: u64 = egt_assert_node(ctx, "mod:enderio/alloy_io_top", marrow.UiRole.Button)
+        let _inv0: u64 = egt_assert_node(ctx, "mod:enderio/inv_0", marrow.UiRole.Button)
+        let _inv35: u64 = egt_assert_node(ctx, "mod:enderio/inv_35", marrow.UiRole.Button)
+
+        ui.assemble_layers(mut ctx)
+        egt_assert_crisp_instances(ctx)
+        mi += 1u64
+    }
+
+    // Light vs Dark panel sprite UV differs.
+    let cl: ui.UiContext = ui.UiContext.new()
+    let cd: ui.UiContext = ui.UiContext.new()
+    let vl: AlloyGuiView = AlloyGuiView.empty()
+    let vd: AlloyGuiView = AlloyGuiView.empty()
+    ui.begin_frame(mut cl, 480i32, 270i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _el: AlloyGuiEvent = render_alloy_smelter_gui(mut cl, kit_vanilla.VanillaTheme.light(), mut vl, 10.0f32, 10.0f32)
+    ui.assemble_layers(mut cl)
+    ui.begin_frame(mut cd, 480i32, 270i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ed: AlloyGuiEvent = render_alloy_smelter_gui(mut cd, kit_vanilla.VanillaTheme.dark(), mut vd, 10.0f32, 10.0f32)
+    ui.assemble_layers(mut cd)
+    assert egt_read_u16_le(cl.inst_bytes.view_of(), 40u64 + 16u64) != egt_read_u16_le(cd.inst_bytes.view_of(), 40u64 + 16u64)
+
+    // Mode button cycle and I/O cube click.
+    let mode_c: (f32, f32) = egt_center(cl.nodes[egt_assert_node(cl, "alloy_mode", marrow.UiRole.Button)].bounds)
+    let top_c: (f32, f32) = egt_center(cl.nodes[egt_assert_node(cl, "alloy_io_top", marrow.UiRole.Button)].bounds)
+    let ci: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ci, 480i32, 270i32, 1.0f32, mode_c.0, mode_c.1, true, true, 0.0f32)
+    let em: AlloyGuiEvent = render_alloy_smelter_gui(mut ci, kit_vanilla.VanillaTheme.light(), mut vl, 10.0f32, 10.0f32)
+    assert em.mode_changed
+    assert vl.mode == EIO_GUI_ALLOY_ONLY
+
+    ui.begin_frame(mut ci, 480i32, 270i32, 1.0f32, top_c.0, top_c.1, true, true, 0.0f32)
+    let ef: AlloyGuiEvent = render_alloy_smelter_gui(mut ci, kit_vanilla.VanillaTheme.light(), mut vl, 10.0f32, 10.0f32)
+    assert ef.io_face_clicked == kit_vanilla.FACE_TOP
+    assert vl.io_modes[0u64] == kit_vanilla.SIDE_IN
+}
+
+test "eio_gui_sag_mill_light_dark_and_durability" {
+    let modes: [theme.ThemeMode; 2] = [theme.ThemeMode.Light, theme.ThemeMode.Dark]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+        let view: SagMillGuiView = SagMillGuiView.empty()
+        view.input_key = 10u64
+        view.input_amount = 12i64
+        view.output_keys = [20u64, 21u64, 0u64, 22u64]
+        view.output_amounts = [2i64, 1i64, 0i64, 1i64]
+        view.ball_key = 30u64
+        view.ball_amount = 1i64
+        view.ball_durability = 60_000i32
+        view.ball_max_durability = 100_000i32
+        view.progress01 = 0.7f32
+        view.capacitor_key = 40u64
+        view.energy = 25_000i64
+
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 480i32, 270i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "enderio")
+        let _ev: SagMillGuiEvent = render_sag_mill_gui(mut ctx, th, mut view, 50.0f32, 20.0f32)
+
+        let _p: u64 = egt_assert_node(ctx, "mod:enderio/sag_panel", marrow.UiRole.Panel)
+        let _in: u64 = egt_assert_node(ctx, "mod:enderio/sag_in", marrow.UiRole.Button)
+        let _pr: u64 = egt_assert_node(ctx, "mod:enderio/sag_progress", marrow.UiRole.Plot)
+        let _o0: u64 = egt_assert_node(ctx, "mod:enderio/sag_out_0", marrow.UiRole.Button)
+        let _o3: u64 = egt_assert_node(ctx, "mod:enderio/sag_out_3", marrow.UiRole.Button)
+        let _bl: u64 = egt_assert_node(ctx, "mod:enderio/sag_ball", marrow.UiRole.Button)
+        let bd_idx: u64 = egt_assert_node(ctx, "mod:enderio/sag_ball_durability", marrow.UiRole.Plot)
+        assert egt_approx(ctx.nodes[bd_idx].value, 0.6f32, 0.005f32)
+        assert egt_str_contains(ctx.nodes[bd_idx].label, "60%")
+        let _cp: u64 = egt_assert_node(ctx, "mod:enderio/sag_capacitor", marrow.UiRole.Button)
+        let _en: u64 = egt_assert_node(ctx, "mod:enderio/sag_energy", marrow.UiRole.Plot)
+        let _inv35: u64 = egt_assert_node(ctx, "mod:enderio/inv_35", marrow.UiRole.Button)
+
+        ui.assemble_layers(mut ctx)
+        egt_assert_crisp_instances(ctx)
+        mi += 1u64
+    }
+    assert mi == 2u64
+
+    // Empty grinding ball reports 0% durability and redstone button cycles.
+    let ev_view: SagMillGuiView = SagMillGuiView.empty()
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let probe: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _pe: SagMillGuiEvent = render_sag_mill_gui(mut probe, th, mut ev_view, 10.0f32, 10.0f32)
+    let bd_idx: u64 = egt_assert_node(probe, "sag_ball_durability", marrow.UiRole.Plot)
+    assert egt_approx(probe.nodes[bd_idx].value, 0.0f32, 0.001f32)
+    assert egt_str_contains(probe.nodes[bd_idx].label, "No ball")
+    let rs_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "sag_redstone", marrow.UiRole.Button)].bounds)
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, rs_c.0, rs_c.1, true, true, 0.0f32)
+    let e_rs: SagMillGuiEvent = render_sag_mill_gui(mut probe, th, mut ev_view, 10.0f32, 10.0f32)
+    assert e_rs.changed && ev_view.redstone_mode == kit_vanilla.REDSTONE_HIGH
+}
+
+test "eio_gui_capbank_light_dark_and_stepper" {
+    let modes: [theme.ThemeMode; 2] = [theme.ThemeMode.Light, theme.ThemeMode.Dark]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+        let view: CapBankGuiView = CapBankGuiView.empty()
+        view.tier = EIO_GUI_CAPBANK_VIBRANT
+        view.energy = 12_500_000i64
+        view.energy_cap = 25_000_000i64
+        view.in_rate = 5_000i64
+        view.out_rate = 3_200i64
+        view.avg_rate = 1_800i64
+        view.max_io = 10_000i64
+        view.max_io_cap = 25_000i64
+        view.io_step = 1_000i64
+        view.charge_keys = [1u64, 2u64, 0u64, 4u64]
+        view.charge_fill01 = [0.8f32, 0.25f32, -1.0f32, 1.0f32]
+
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 480i32, 270i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "enderio")
+        let _ev: CapBankGuiEvent = render_capbank_gui(mut ctx, th, mut view, 30.0f32, 15.0f32)
+
+        let _p: u64 = egt_assert_node(ctx, "mod:enderio/capbank_panel", marrow.UiRole.Panel)
+        let _e: u64 = egt_assert_node(ctx, "mod:enderio/capbank_energy", marrow.UiRole.Plot)
+        let ir_idx: u64 = egt_assert_node(ctx, "mod:enderio/capbank_in_rate", marrow.UiRole.Text)
+        let or_idx: u64 = egt_assert_node(ctx, "mod:enderio/capbank_out_rate", marrow.UiRole.Text)
+        let ar_idx: u64 = egt_assert_node(ctx, "mod:enderio/capbank_avg_rate", marrow.UiRole.Text)
+        assert egt_str_contains(ctx.nodes[ir_idx].label, "E/t")
+        assert egt_str_contains(ctx.nodes[or_idx].label, "E/t")
+        assert egt_str_contains(ctx.nodes[ar_idx].label, "E/t")
+        let _c0: u64 = egt_assert_node(ctx, "mod:enderio/capbank_charge_0", marrow.UiRole.Button)
+        let _c3: u64 = egt_assert_node(ctx, "mod:enderio/capbank_charge_3", marrow.UiRole.Button)
+        let _ri: u64 = egt_assert_node(ctx, "mod:enderio/capbank_rs_in", marrow.UiRole.Button)
+        let _ro: u64 = egt_assert_node(ctx, "mod:enderio/capbank_rs_out", marrow.UiRole.Button)
+        let _inv35: u64 = egt_assert_node(ctx, "mod:enderio/inv_35", marrow.UiRole.Button)
+
+        ui.assemble_layers(mut ctx)
+        egt_assert_crisp_instances(ctx)
+        mi += 1u64
+    }
+
+    // Stepper and redstone buttons update view cleanly.
+    let v: CapBankGuiView = CapBankGuiView.empty()
+    v.max_io = 500i64
+    v.max_io_cap = 1_000i64
+    v.io_step = 250i64
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let probe: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _pe: CapBankGuiEvent = render_capbank_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    let inc_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "capbank_max_io_inc", marrow.UiRole.Button)].bounds)
+    let dec_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "capbank_max_io_dec", marrow.UiRole.Button)].bounds)
+    let rso_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "capbank_rs_out", marrow.UiRole.Button)].bounds)
+
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, inc_c.0, inc_c.1, true, true, 0.0f32)
+    let e1: CapBankGuiEvent = render_capbank_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    assert e1.max_io_changed && v.max_io == 750i64
+
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, dec_c.0, dec_c.1, true, true, 0.0f32)
+    let e2: CapBankGuiEvent = render_capbank_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    assert e2.max_io_changed && v.max_io == 500i64
+
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, rso_c.0, rso_c.1, true, true, 0.0f32)
+    let e3: CapBankGuiEvent = render_capbank_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    assert e3.output_rs_changed && v.output_redstone == kit_vanilla.REDSTONE_HIGH
+}
+
+test "eio_gui_xp_obelisk_light_dark_and_buttons" {
+    let modes: [theme.ThemeMode; 2] = [theme.ThemeMode.Light, theme.ThemeMode.Dark]
+    let view: XpObeliskGuiView = XpObeliskGuiView {
+        stored_levels: 42i32
+        stored_xp_points: 3_420i64
+        level_progress01: 0.65f32
+        player_levels: 30i32
+        player_xp_points: 1_395i64
+    }
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 480i32, 270i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "enderio")
+        let act: XpObeliskAction = render_xp_obelisk_gui(mut ctx, th, view, 100.0f32, 60.0f32)
+        assert act == .None
+
+        let _p: u64 = egt_assert_node(ctx, "mod:enderio/xp_panel", marrow.UiRole.Panel)
+        let b_idx: u64 = egt_assert_node(ctx, "mod:enderio/xp_level_badge", marrow.UiRole.Text)
+        assert ctx.nodes[b_idx].label == "Level 42"
+        assert egt_approx(ctx.nodes[b_idx].value, 42.0f32, 0.01f32)
+        let _a1: u64 = egt_assert_node(ctx, "mod:enderio/xp_add_1", marrow.UiRole.Button)
+        let _a10: u64 = egt_assert_node(ctx, "mod:enderio/xp_add_10", marrow.UiRole.Button)
+        let _aa: u64 = egt_assert_node(ctx, "mod:enderio/xp_add_all", marrow.UiRole.Button)
+        let _s1: u64 = egt_assert_node(ctx, "mod:enderio/xp_sub_1", marrow.UiRole.Button)
+        let _s10: u64 = egt_assert_node(ctx, "mod:enderio/xp_sub_10", marrow.UiRole.Button)
+        let _sa: u64 = egt_assert_node(ctx, "mod:enderio/xp_sub_all", marrow.UiRole.Button)
+
+        ui.assemble_layers(mut ctx)
+        egt_assert_crisp_instances(ctx)
+        mi += 1u64
+    }
+
+    // Click all 6 buttons and verify distinct XpObeliskAction values.
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let probe: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _pa: XpObeliskAction = render_xp_obelisk_gui(mut probe, th, view, 10.0f32, 10.0f32)
+
+    let ids: [str; 6] = ["xp_add_1", "xp_add_10", "xp_add_all", "xp_sub_1", "xp_sub_10", "xp_sub_all"]
+    let want: [XpObeliskAction; 6] = [.Add1, .Add10, .AddAll, .Sub1, .Sub10, .SubAll]
+    let k: u64 = 0u64
+    while k < 6u64 {
+        let pt: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, ids[k], marrow.UiRole.Button)].bounds)
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 480i32, 270i32, 1.0f32, pt.0, pt.1, true, true, 0.0f32)
+        assert render_xp_obelisk_gui(mut ctx, th, view, 10.0f32, 10.0f32) == want[k]
+        k += 1u64
+    }
+
+    // Empty obelisk & empty player disable both deposit and withdraw buttons.
+    let empty_v: XpObeliskGuiView = XpObeliskGuiView.empty()
+    let pt0: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "xp_add_1", marrow.UiRole.Button)].bounds)
+    let ctx_e: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_e, 480i32, 270i32, 1.0f32, pt0.0, pt0.1, true, true, 0.0f32)
+    assert render_xp_obelisk_gui(mut ctx_e, th, empty_v, 10.0f32, 10.0f32) == .None
+    assert !ctx_e.nodes[egt_assert_node(ctx_e, "xp_add_1", marrow.UiRole.Button)].enabled
+    assert !ctx_e.nodes[egt_assert_node(ctx_e, "xp_sub_all", marrow.UiRole.Button)].enabled
+}
+
+test "eio_gui_transceiver_light_dark_and_channels" {
+    let modes: [theme.ThemeMode; 2] = [theme.ThemeMode.Light, theme.ThemeMode.Dark]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+        let view: TransceiverGuiView = TransceiverGuiView.empty()
+        view.draft_name = "Quarry"
+        view.send_channels.push("Ores")
+        view.send_channels.push("Ingots")
+        view.recv_channels.push("Fuel")
+        view.selected_send = 0i32
+        view.selected_recv = 0i32
+        view.energy = 250_000i64
+        view.online = true
+
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 480i32, 270i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "enderio")
+        let _ev: TransceiverGuiEvent = render_transceiver_gui(mut ctx, th, mut view, 20.0f32, 10.0f32)
+
+        let _p: u64 = egt_assert_node(ctx, "mod:enderio/tx_panel", marrow.UiRole.Panel)
+        let _t0: u64 = egt_assert_node(ctx, "mod:enderio/tx_tab_item", marrow.UiRole.Tab)
+        let _t1: u64 = egt_assert_node(ctx, "mod:enderio/tx_tab_fluid", marrow.UiRole.Tab)
+        let _t2: u64 = egt_assert_node(ctx, "mod:enderio/tx_tab_energy", marrow.UiRole.Tab)
+        let _sw: u64 = egt_assert_node(ctx, "mod:enderio/tx_send_well", marrow.UiRole.Panel)
+        let _rw: u64 = egt_assert_node(ctx, "mod:enderio/tx_recv_well", marrow.UiRole.Panel)
+        let _sr0: u64 = egt_assert_node(ctx, "mod:enderio/tx_send_row_0", marrow.UiRole.Button)
+        let _rr0: u64 = egt_assert_node(ctx, "mod:enderio/tx_recv_row_0", marrow.UiRole.Button)
+        let _sa: u64 = egt_assert_node(ctx, "mod:enderio/tx_send_add", marrow.UiRole.Button)
+        let _srm: u64 = egt_assert_node(ctx, "mod:enderio/tx_send_remove", marrow.UiRole.Button)
+        let _ra: u64 = egt_assert_node(ctx, "mod:enderio/tx_recv_add", marrow.UiRole.Button)
+        let _rrm: u64 = egt_assert_node(ctx, "mod:enderio/tx_recv_remove", marrow.UiRole.Button)
+        let _pub: u64 = egt_assert_node(ctx, "mod:enderio/tx_scope_public", marrow.UiRole.Button)
+        let _prv: u64 = egt_assert_node(ctx, "mod:enderio/tx_scope_private", marrow.UiRole.Button)
+        let _inp: u64 = egt_assert_node(ctx, "mod:enderio/tx_channel_name", marrow.UiRole.Input)
+        let _st: u64 = egt_assert_node(ctx, "mod:enderio/tx_status", marrow.UiRole.Text)
+
+        ui.assemble_layers(mut ctx)
+        egt_assert_crisp_instances(ctx)
+        mi += 1u64
+    }
+
+    // Tab switch, Public/Private toggle, Add, Remove on Send & Receive lists.
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let v: TransceiverGuiView = TransceiverGuiView.empty()
+    v.draft_name = "MainPower"
+    v.send_channels.push("Alpha")
+    v.selected_send = 0i32
+    v.recv_channels.push("Beta")
+    v.selected_recv = 0i32
+
+    let probe: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _pe: TransceiverGuiEvent = render_transceiver_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+
+    let tab_e_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "tx_tab_energy", marrow.UiRole.Tab)].bounds)
+    let priv_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "tx_scope_private", marrow.UiRole.Button)].bounds)
+    let sadd_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "tx_send_add", marrow.UiRole.Button)].bounds)
+    let rrem_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "tx_recv_remove", marrow.UiRole.Button)].bounds)
+
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, tab_e_c.0, tab_e_c.1, true, true, 0.0f32)
+    let e1: TransceiverGuiEvent = render_transceiver_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    assert e1.tab_changed && v.active_tab == EIO_GUI_TX_ENERGY
+
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, priv_c.0, priv_c.1, true, true, 0.0f32)
+    let e2: TransceiverGuiEvent = render_transceiver_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    assert e2.scope_changed && v.is_private
+
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, sadd_c.0, sadd_c.1, true, true, 0.0f32)
+    let e3: TransceiverGuiEvent = render_transceiver_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    assert e3.add_send && v.send_channels.len() == 2u64
+
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, rrem_c.0, rrem_c.1, true, true, 0.0f32)
+    let e4: TransceiverGuiEvent = render_transceiver_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    assert e4.remove_recv && v.recv_channels.len() == 0u64 && v.selected_recv == -1i32
+
+    // Toggle back to Public, remove selected send channel, and add a receive channel.
+    let pub_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "tx_scope_public", marrow.UiRole.Button)].bounds)
+    let srem_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "tx_send_remove", marrow.UiRole.Button)].bounds)
+    let radd_c: (f32, f32) = egt_center(probe.nodes[egt_assert_node(probe, "tx_recv_add", marrow.UiRole.Button)].bounds)
+
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, pub_c.0, pub_c.1, true, true, 0.0f32)
+    let e5: TransceiverGuiEvent = render_transceiver_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    assert e5.scope_changed && !v.is_private
+
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, srem_c.0, srem_c.1, true, true, 0.0f32)
+    let e6: TransceiverGuiEvent = render_transceiver_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    assert e6.remove_send && v.send_channels.len() == 1u64
+
+    ui.begin_frame(mut probe, 480i32, 270i32, 1.0f32, radd_c.0, radd_c.1, true, true, 0.0f32)
+    let e7: TransceiverGuiEvent = render_transceiver_gui(mut probe, th, mut v, 10.0f32, 10.0f32)
+    assert e7.add_recv && v.recv_channels.len() == 1u64
+}

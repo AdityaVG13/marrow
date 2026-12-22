@@ -928,3 +928,129 @@ test "BeamRenderer batches beams and boxes with zero allocs and matches VSH_BEAM
     assert br.count() == 0u32
     assert br.builder.bytes.len() == 0u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mesh_renderer_kernel(mut mr: MeshRenderer) -> u32 {
+    mr.clear()
+    let base: MeshInstance = MeshInstance.identity()
+    let cam: [f64; 3] = [100000.0f64, 64.0f64, -50000.0f64]
+    let skinned: MeshInstance = MeshInstance {
+        rel_pos_sx: base.rel_pos_sx,
+        quat: base.quat,
+        scale_yz: [2.0f32, 0.5f32],
+        uv_rect: base.uv_rect,
+        rgba_le: pack_rgba_le(0xFF4400FFu32),
+        light_mat: [240u8, 128u8, 192u8, 255u8],
+        meta: [12u16, 3u16, MESH_FLAG_SKINNED | MESH_FLAG_CUTOUT, 0u16],
+    }
+    mr.push(2u32, base, [100003.0f64, 65.0f64, -50000.0f64], cam)
+    mr.push(1u32, skinned, [100000.25f64, 64.5f64, -49999.75f64], cam)
+    mr.push_rel(1u32, base)
+    mr.batch.group()
+}
+
+test "MeshRenderer groups instances with zero allocs and matches VSH_INSTANCED_MESH layout" {
+    let empty: MeshRenderer = MeshRenderer.new()
+    assert !empty.ready
+    assert empty.count() == 0u32
+    assert empty.mesh_count() == 0u32
+    assert empty.prog == 0u32 && empty.inst_vbo == 0u32 && empty.bone_ubo == 0u32
+    assert empty.get_mesh(0u32) is .None
+    assert empty.get_mesh(1u32) is .None
+
+    let mr: MeshRenderer = MeshRenderer.with_capacity(8u64)
+    let groups: u32 = zero_alloc_mesh_renderer_kernel(mut mr)
+    assert groups == 2u32
+    assert mr.count() == 3u32
+    assert mr.batch.groups.len() == 2u64
+    assert mr.batch.groups[0].mesh_id == 1u32
+    assert mr.batch.groups[0].byte_offset == 0u64
+    assert mr.batch.groups[0].instance_count == 2u32
+    assert mr.batch.groups[1].mesh_id == 2u32
+    assert mr.batch.groups[1].byte_offset == 2u64 * MESH_INSTANCE_BYTES
+    assert mr.batch.groups[1].instance_count == 1u32
+
+    if read_mesh_instance_le(mr.batch.bytes.view_of(), 0u64) is .Some(inst0) {
+        assert approx_eq(inst0.rel_pos_sx[0], 0.25f32, 0.0001f32)
+        assert approx_eq(inst0.rel_pos_sx[1], 0.5f32, 0.0001f32)
+        assert approx_eq(inst0.rel_pos_sx[2], 0.25f32, 0.0001f32)
+        assert approx_eq(inst0.scale_yz[0], 2.0f32, 0.0001f32)
+        assert approx_eq(inst0.scale_yz[1], 0.5f32, 0.0001f32)
+        assert inst0.meta[0] == 12u16
+        assert inst0.meta[1] == 3u16
+        assert inst0.meta[2] == (MESH_FLAG_SKINNED | MESH_FLAG_CUTOUT)
+    } else {
+        assert false
+    }
+
+    if read_mesh_instance_le(mr.batch.bytes.view_of(), 2u64 * MESH_INSTANCE_BYTES) is .Some(inst2) {
+        assert approx_eq(inst2.rel_pos_sx[0], 3.0f32, 0.0001f32)
+        assert approx_eq(inst2.rel_pos_sx[1], 1.0f32, 0.0001f32)
+    } else {
+        assert false
+    }
+
+    // Verify ABI sizes, UBO slots, sampler units, and VSH_INSTANCED_MESH locations 0..11.
+    assert MESH_VERTEX_BYTES == 32u64
+    assert MESH_INDEX_BYTES == 4u64
+    assert MESH_INSTANCE_BYTES == 64u64
+    assert BONE_PALETTE_BYTES == 12288u64
+    assert BONE_PALETTE_UBO_SLOT == 6u32
+    assert BLOOD_UBO_ALT_SLOT == 7u32
+    assert SAMPLER_ATLAS_UNIT == 0i32
+    assert SAMPLER_MAT_LUT_UNIT == 1i32
+    assert SAMPLER_LIGHTMAP_UNIT == 2i32
+    assert VSH_INSTANCED_MESH.contains("layout(location = 0)  in vec3  aPos;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 1)  in vec4  aOctNormTan;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 2)  in vec2  aUv;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 3)  in uvec4 aJoints;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 4)  in vec4  aWeights;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 5)  in vec4  aRelPosSx;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 6)  in vec4  aQuat;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 7)  in vec2  aScaleYz;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 8)  in vec4  aUvRect;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 9)  in vec4  aColor;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 10) in vec4  aLightMat;")
+    assert VSH_INSTANCED_MESH.contains("layout(location = 11) in uvec4 aMeta;")
+
+    mr.clear()
+    assert mr.count() == 0u32
+    assert mr.batch.bytes.len() == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_particle_renderer_kernel(mut pr: ParticleRenderer) -> u32 {
+    pr.set_atlas_grid(0u32, 0u32)
+    let c0: u32 = pr.atlas_cols + pr.atlas_rows
+    pr.set_atlas_grid(8u32, 4u32)
+    c0 + pr.staging_capacity()
+}
+
+test "ParticleRenderer tracks grid and staging with zero allocs and matches VSH_PARTICLE layout" {
+    let empty: ParticleRenderer = ParticleRenderer.new()
+    assert !empty.ready
+    assert empty.prog == 0u32 && empty.vao == 0u32 && empty.inst_vbo == 0u32
+    assert empty.atlas_cols == 1u32 && empty.atlas_rows == 1u32
+    assert empty.staging_capacity() == 0u32
+
+    let pr: ParticleRenderer = ParticleRenderer.with_capacity(16u64)
+    assert pr.staging.len() == 16u64 * PARTICLE_INSTANCE_BYTES
+    let sum: u32 = zero_alloc_particle_renderer_kernel(mut pr)
+    assert sum == 18u32
+    assert pr.atlas_cols == 8u32 && pr.atlas_rows == 4u32
+
+    // Verify 32-byte stride, blend discriminants, and VSH_PARTICLE locations 0..4.
+    assert PARTICLE_INSTANCE_BYTES == 32u64
+    assert PARTICLE_BLEND_CUTOUT == 0u32
+    assert PARTICLE_BLEND_ALPHA == 1u32
+    assert PARTICLE_BLEND_ADDITIVE == 2u32
+    assert VSH_PARTICLE.contains("layout(location = 0) in vec4  aRelPosSize;")
+    assert VSH_PARTICLE.contains("layout(location = 1) in float aRot;")
+    assert VSH_PARTICLE.contains("layout(location = 2) in uvec2 aSprite;")
+    assert VSH_PARTICLE.contains("layout(location = 3) in vec4  aColor;")
+    assert VSH_PARTICLE.contains("layout(location = 4) in uvec4 aParams;")
+    assert VSH_PARTICLE.contains("uniform vec4 uParticleAtlasGrid;")
+    assert FSH_PARTICLE.contains("uniform sampler2D uAtlas;")
+    assert FSH_PARTICLE.contains("if (vBlend == 0u && col.a < 0.1)")
+    assert FSH_PARTICLE.contains("if (vBlend == 2u)")
+}
