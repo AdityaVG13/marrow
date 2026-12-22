@@ -117,19 +117,26 @@ export const DOC_PAGES: DocPage[] = [
   ]),
 ];
 
-export const DOC_BY_SLUG: Record<string, DocPage> = Object.fromEntries(
-  DOC_PAGES.map((d) => [d.slug, d])
+export const DOC_BY_SLUG: Record<string, DocPage> = Object.assign(
+  Object.create(null) as Record<string, DocPage>,
+  Object.fromEntries(DOC_PAGES.map((d) => [d.slug, d]))
 );
 
 /** Legacy guide slugs mapped cleanly to their canonical successor. */
-export const DOC_ALIASES: Record<string, string> = {
-  "worldgen-and-factories": "first-machine",
-};
+export const DOC_ALIASES: Record<string, string> = Object.assign(
+  Object.create(null) as Record<string, string>,
+  {
+    "worldgen-and-factories": "first-machine",
+  }
+);
 
 /** Resolves a slug (or legacy alias) to its canonical slug, or undefined if unknown. */
 export function resolveDocSlug(slug?: string): string | undefined {
   if (!slug) return undefined;
-  if (DOC_BY_SLUG[slug]) return slug;
+  if (Object.hasOwn(DOC_BY_SLUG, slug) && DOC_BY_SLUG[slug]) return slug;
+  if (!Object.hasOwn(DOC_ALIASES, slug)) return undefined;
   const aliased = DOC_ALIASES[slug];
-  return aliased && DOC_BY_SLUG[aliased] ? aliased : undefined;
+  return aliased && Object.hasOwn(DOC_BY_SLUG, aliased) && DOC_BY_SLUG[aliased]
+    ? aliased
+    : undefined;
 }
