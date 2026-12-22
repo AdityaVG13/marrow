@@ -1550,6 +1550,8 @@ pub fn ensure_gbuffer_alloc_plan(mut plan: TargetAllocPlan) {
 
 /// Allocates `depthtex0` and `depthtex1` (plus their helper `depth_fbo` wrappers) inside `pool`
 /// when missing, without disturbing any already-allocated `colortex` or `shadow` targets.
+/// Installing a new `depthtex0` deletes and zeroes any cached `pool.gbuffer_fbo` so the next
+/// `ensure_gbuffer_fbo` attaches it, even if a subsequent `depthtex1` allocation fails.
 /// Newly created depth textures are cleared to `1.0f32` inside `save_state`/`restore_state`
 /// without altering the active viewport so they never start at `0.0` before the first frame.
 /// Returns `true` when both `depthtex0` and `depthtex1` are live after the call.
@@ -1584,6 +1586,10 @@ pub fn TargetPool.ensure_gbuffer_depth(
             pool.allocated_depth_mask = pool.allocated_depth_mask | dbit
             pool.vram_bytes = std.u64.saturating_add(pool.vram_bytes, one_depth)
             created_mask = created_mask | dbit
+            if i == 0u64 && pool.gbuffer_fbo != 0u32 {
+                gl_api.GlDispatch.delete_fbo(pool.gbuffer_fbo)
+                pool.gbuffer_fbo = 0u32
+            }
         }
         i += 1u64
     }
@@ -8089,7 +8095,9 @@ pub fn PassGraphRuntime.execute_phase(
 /// string lookups, binds every sampler using `flip_state_before`, applies per-pass clear
 /// flags (`colortexClearColor` / `colortexClear`), snapshots `shadowtex1` and `depthtex1..2`
 /// between phases when allocated, and wraps execution in a balanced `save_state` /
-/// `restore_state` firewall.
+/// `restore_state` firewall. When `inputs.host_geometry_rendered` is `true`, skips
+/// `.Shadow` and `.Gbuffers` dispatches and marks their outputs initialized while keeping
+/// phase-boundary depth snapshots and shadow mipmap refreshes.
 pub fn PassGraphRuntime.execute_frame(
     mut rt: PassGraphRuntime,
     frame: StdUniformFrame,
@@ -8220,6 +8228,50 @@ pub fn PassGraphRuntime.execute_frame(
             saw_shadow = true
         } else if phase == .Gbuffers {
             saw_gbuffers = true
+        }
+
+        if inputs.host_geometry_rendered && (phase == .Shadow || phase == .Gbuffers) {
+            let has_live_target: bool = rt.passes[idx].program != 0u32
+                && rt.passes[idx].fbo != 0u32
+                && rt.passes[idx].viewport_w != 0u32
+                && rt.passes[idx].viewport_h != 0u32
+            if has_live_target {
+                if phase == .Shadow {
+                    if rt.pool.shadowtex[0u64] != 0u32 {
+                        cleared_shd = true
+                    }
+                    let sc_i: u8 = 0u8
+                    while sc_i < 2u8 {
+                        if rt.pool.shadowcolor[sc_i.to_u64()] != 0u32 {
+                            cleared_sc = cleared_sc | (1u8 << sc_i)
+                        }
+                        sc_i += 1u8
+                    }
+                } else {
+                    if rt.pool.depthtex[0u64] != 0u32 {
+                        cleared_sd = true
+                    }
+                    let bplan: PassBindingPlan = rt.passes[idx].binding_plan
+                    if !bplan.writes_shadow_color {
+                        let limit: u8 = if bplan.write_slot_count > 8u8 { 8u8 } else { bplan.write_slot_count }
+                        let s: u8 = 0u8
+                        while s < limit {
+                            let b: TargetBinding = bplan.write_targets[s.to_u64()]
+                            if b.active
+                                && b.colortex_idx < 16u8
+                                && TargetPool.colortex_tex(rt.pool, b.colortex_idx, b.is_alt) != 0u32
+                            {
+                                let cbit: u16 = 1u16 << b.colortex_idx.to_u16()
+                                cleared_color = cleared_color | cbit
+                                written_color = written_color | cbit
+                            }
+                            s += 1u8
+                        }
+                    }
+                }
+            }
+            oi += 1u64
+            continue
         }
 
         let prev_draws: u32 = stats.fullscreen_draws

@@ -3485,6 +3485,8 @@ priv const PGR_SPY_CLEAR_DEPTH: u8 = 3u8
 priv const PGR_SPY_CLEAR_COLOR: u8 = 4u8
 priv const PGR_SPY_DRAW_FS: u8 = 5u8
 priv const PGR_SPY_CREATE_TEX: u8 = 6u8
+priv const PGR_SPY_USE_PROG: u8 = 7u8
+priv const PGR_SPY_BLIT_DEPTH: u8 = 8u8
 
 @derive(Copy, Eq)
 priv struct PgrTSpyEvent {
@@ -3622,7 +3624,10 @@ priv layer PgrSpyGl(
     fn get_prog_binary(prog: u32, mut fmt_out: [u8], mut bin_out: [u8]) -> i64 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.get_prog_binary(prog, mut fmt_out, mut bin_out) } }
     fn load_prog_binary(fmt: u32, bin: [u8]) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.load_prog_binary(fmt, bin) } }
     fn delete_program(prog: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_program(prog) } }
-    fn use_program(prog: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.use_program(prog) } }
+    fn use_program(prog: u32) {
+        pgr_t_spy_push(log, PgrTSpyEvent { tag: PGR_SPY_USE_PROG, a: prog, b: 0i32, c: 0i32, d: 0u32, e: 0u32, f: 0u32, g: 0u32 })
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.use_program(prog) }
+    }
     fn bind_ubo_block(prog: u32, name: [u8], binding: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_ubo_block(prog, name, binding) } }
     fn uniform_1i(prog: u32, name: [u8], val: i32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_1i(prog, name, val) } }
     fn uniform_1f(prog: u32, name: [u8], val: f32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_1f(prog, name, val) } }
@@ -3682,7 +3687,10 @@ priv layer PgrSpyGl(
     fn delete_rbo(rbo: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_rbo(rbo) } }
     fn attach_fbo_depth_stencil_rbo(fbo: u32, rbo: u32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.attach_fbo_depth_stencil_rbo(fbo, rbo) } }
     fn blit_fbo(src_fbo: u32, dst_fbo: u32, src_x0: i32, src_y0: i32, src_x1: i32, src_y1: i32, dst_x0: i32, dst_y0: i32, dst_x1: i32, dst_y1: i32, mask: u32, filter: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.blit_fbo(src_fbo, dst_fbo, src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1, mask, filter) } }
-    fn blit_depth(src_fbo: u32, dst_fbo: u32, w: i32, h: i32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.blit_depth(src_fbo, dst_fbo, w, h) } }
+    fn blit_depth(src_fbo: u32, dst_fbo: u32, w: i32, h: i32) {
+        pgr_t_spy_push(log, PgrTSpyEvent { tag: PGR_SPY_BLIT_DEPTH, a: src_fbo, b: w, c: h, d: dst_fbo, e: 0u32, f: 0u32, g: 0u32 })
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.blit_depth(src_fbo, dst_fbo, w, h) }
+    }
     fn blit_color(src_fbo: u32, dst_fbo: u32, sw: i32, sh: i32, dw: i32, dh: i32, linear: i32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.blit_color(src_fbo, dst_fbo, sw, sh, dw, dh, linear) } }
     fn create_buffer(size: u64, usage: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_buffer(size, usage) } }
     fn update_buffer(buf: u32, target: u32, off: u64, data: [u8]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.update_buffer(buf, target, off, data) } }
@@ -5230,6 +5238,326 @@ test "TargetPool.aux_clear_todo_mask matches clear_aux_colortex and flags partia
         assert cleared_norm == expected_norm
 
         TargetPool.destroy_gpu(mut pool)
+    }
+    std.sync.Shared.release_mutex(move faults)
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "TargetPool.ensure_gbuffer_depth invalidates cached color-only gbuffer_fbo" {
+    let plan: TargetAllocPlan = TargetAllocPlan.empty()
+    plan.view_w = 320u32
+    plan.view_h = 180u32
+    plan.main_mask = 1u16
+    plan.widths[0] = 320u32
+    plan.heights[0] = 180u32
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        // 1. Color-only FBO cached first; ensure_gbuffer_depth deletes it and the next call attaches depthtex0.
+        let pool: TargetPool = TargetPool.new()
+        assert TargetPool.allocate_gpu(mut pool, plan)
+        let orig_c0: u32 = pool.main_tex[0]
+        let fbo_color: u32 = TargetPool.ensure_gbuffer_fbo(mut pool)
+        assert fbo_color != 0u32 && pool.gbuffer_fbo == fbo_color
+        let color_only_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            let i: u64 = 0u64
+            while i < st.mrt_fbos.len() {
+                if st.mrt_fbos[i].fbo == fbo_color {
+                    return st.mrt_fbos[i].color_count == 1u32
+                        && st.mrt_fbos[i].color_tex[0] == orig_c0
+                        && st.mrt_fbos[i].depth_tex == 0u32
+                }
+                i += 1u64
+            }
+            false
+        })
+        assert color_only_ok
+
+        assert TargetPool.ensure_gbuffer_depth(mut pool, false)
+        assert pool.gbuffer_fbo == 0u32
+        let fbo_color_alive: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            st.live_fbos.contains(fbo_color)
+        })
+        assert !fbo_color_alive
+
+        let fbo_depth: u32 = TargetPool.ensure_gbuffer_fbo(mut pool)
+        assert fbo_depth != 0u32 && fbo_depth != fbo_color
+        let depth_attached_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            let i: u64 = 0u64
+            while i < st.mrt_fbos.len() {
+                if st.mrt_fbos[i].fbo == fbo_depth {
+                    return st.mrt_fbos[i].color_count == 1u32
+                        && st.mrt_fbos[i].color_tex[0] == orig_c0
+                        && st.mrt_fbos[i].depth_tex == pool.depthtex[0]
+                }
+                i += 1u64
+            }
+            false
+        })
+        assert depth_attached_ok
+
+        // Repeated call when depthtex0 already exists preserves the cached gbuffer_fbo.
+        assert TargetPool.ensure_gbuffer_depth(mut pool, false)
+        assert pool.gbuffer_fbo == fbo_depth
+        TargetPool.destroy_gpu(mut pool)
+
+        // 2. Failing depthtex0 keeps the existing cached color-only gbuffer_fbo intact.
+        assert TargetPool.allocate_gpu(mut pool, plan)
+        let fbo_keep: u32 = TargetPool.ensure_gbuffer_fbo(mut pool)
+        assert fbo_keep != 0u32
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !TargetPool.ensure_gbuffer_depth(mut pool, false)
+        assert pool.depthtex[0] == 0u32 && pool.gbuffer_fbo == fbo_keep
+
+        // 3. Installing depthtex0 still deletes cached gbuffer_fbo when depthtex1 texture allocation fails.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            st.next_handle = std.u32.MAX - 1u32
+        })
+        assert !TargetPool.ensure_gbuffer_depth(mut pool, false)
+        assert pool.depthtex[0] != 0u32 && pool.depthtex[1] == 0u32
+        assert pool.gbuffer_fbo == 0u32
+        let fbo_keep_alive: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            st.next_handle = 200u32
+            st.live_fbos.contains(fbo_keep)
+        })
+        assert !fbo_keep_alive
+
+        let fbo_after_partial: u32 = TargetPool.ensure_gbuffer_fbo(mut pool)
+        assert fbo_after_partial != 0u32 && fbo_after_partial != fbo_keep
+        // Subsequent call filling only missing depthtex1 keeps fbo_after_partial since depthtex0 is unchanged.
+        assert TargetPool.ensure_gbuffer_depth(mut pool, false)
+        assert pool.depthtex[1] != 0u32 && pool.gbuffer_fbo == fbo_after_partial
+        TargetPool.destroy_gpu(mut pool)
+
+        // 4. Installing depthtex0 also deletes cached gbuffer_fbo when depth_fbo[1] creation fails.
+        assert TargetPool.allocate_gpu(mut pool, plan)
+        let fbo_keep2: u32 = TargetPool.ensure_gbuffer_fbo(mut pool)
+        assert fbo_keep2 != 0u32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            st.next_handle = std.u32.MAX - 2u32
+        })
+        assert !TargetPool.ensure_gbuffer_depth(mut pool, false)
+        assert pool.depthtex[0] != 0u32 && pool.depthtex[1] == 0u32 && pool.gbuffer_fbo == 0u32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            st.next_handle = 400u32
+            assert !st.live_fbos.contains(fbo_keep2)
+        })
+        TargetPool.destroy_gpu(mut pool)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "PassGraphRuntime.execute_frame preserves host geometry while retaining depth snapshots" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let sh_fsh: str = "#version 330 core\nconst bool generateShadowMipmap = true;\nvoid main() {}\n"
+    let gb_fsh: str = "#version 330 core\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let def_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nuniform sampler2D depthtex0;\nuniform sampler2D depthtex1;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(colortex0, vec2(0.5)) + texture(depthtex0, vec2(0.5)) + texture(depthtex1, vec2(0.5)); }\n"
+    let comp_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nuniform sampler2D depthtex2;\nlayout(location = 0) out vec4 o0;\nlayout(location = 1) out vec4 o1;\nvoid main() { o0 = texture(colortex0, vec2(0.5)); o1 = texture(depthtex2, vec2(0.5)); }\n"
+    let fin_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex0, vec2(0.5)); }\n"
+
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src(
+        "shadow", .Shadow, vsh, sh_fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0u16, 0u16,
+        glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT | glsl.SHADOW_COLOR0_BIT, 0u8,
+    ))
+    // Default unflipped Gbuffers pass writing colortex0.
+    passes.push(pgr_t_make_pass_src(
+        "gbuffers_terrain", .Gbuffers, vsh, gb_fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0x0001u16, 0u16, 0u8, 0u8,
+    ))
+    // Deferred writes colortex0 (must not clear host-rendered colortex0).
+    passes.push(pgr_t_make_pass_src(
+        "deferred", .Deferred, vsh, def_fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0x0001u16, 0x0001u16, 0u16, 0u8, glsl.DEPTH_TEX0_BIT | glsl.DEPTH_TEX1_BIT,
+    ))
+    // Composite writes colortex0 and colortex1 (only colortex1 should be cleared).
+    passes.push(pgr_t_make_pass_src(
+        "composite", .Composite, vsh, comp_fsh,
+        [0i8, 1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8,
+        0x0001u16, 0x0003u16, 0u16, 0u8, glsl.DEPTH_TEX2_BIT,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "final", .Final, vsh, fin_fsh,
+        [-1i8; 8], 0u8,
+        0x0001u16, 0u16, 0u16, 0u8, 0u8,
+    ))
+    let consts: glsl.ConstDirectives = glsl.ConstDirectives.defaults()
+    consts.shadow_map_resolution = 256i32
+    consts.generate_shadow_mipmap = true
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.ShaderProps.new(),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: move consts,
+        used_colortex_mask: 0x0003u16,
+        any_flipped_mask: 0u16,
+        used_shadow_mask: glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT | glsl.SHADOW_COLOR0_BIT,
+        used_depth_mask: glsl.DEPTH_TEX0_BIT | glsl.DEPTH_TEX1_BIT | glsl.DEPTH_TEX2_BIT,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, g, 320u32, 180u32, CompileGraphOpts.core_330())
+        let sh_i: u64 = rt.find_pass("shadow") ?? 99u64
+        let gb_i: u64 = rt.find_pass("gbuffers_terrain") ?? 99u64
+        let def_i: u64 = rt.find_pass("deferred") ?? 99u64
+        let comp_i: u64 = rt.find_pass("composite") ?? 99u64
+        let sh_prog: u32 = rt.passes[sh_i].program
+        let gb_prog: u32 = rt.passes[gb_i].program
+        let def_prog: u32 = rt.passes[def_i].program
+        let comp_prog: u32 = rt.passes[comp_i].program
+        let sh_fbo: u32 = rt.passes[sh_i].fbo
+        let gb_fbo: u32 = rt.passes[gb_i].fbo
+        assert rt.passes[def_i].fbo != 0u32 && rt.passes[comp_i].fbo != 0u32
+        let c1_fbo: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, 1u8, false)
+        assert c1_fbo != 0u32
+
+        let fin: FrameInputs = FrameInputs.new(0u32)
+        fin.main_color_tex = 500u32
+        fin.main_depth_tex = 501u32
+        fin.host_geometry_rendered = true
+
+        // Run once with default clear policy, then once with explicit clear_override on gbuffers.
+        let round: u32 = 0u32
+        while round < 2u32 {
+            if round == 1u32 {
+                rt.passes[gb_i].clear_override = true
+                rt.passes[gb_i].clear_color_enabled = true
+                rt.passes[gb_i].clear_depth_enabled = true
+            }
+            pgr_t_spy_clear(log)
+            std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+                ms.generated_mipmaps.clear()
+            })
+            let bc_before: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.BlitColor)
+            let stats: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+            assert stats.geometry_passes_bound == 0u32
+            assert stats.passes_executed == 3u32
+            assert stats.fullscreen_draws == 3u32
+            assert stats.shadow_depth_blits == 1u32
+            assert stats.scene_depth_blits == 2u32
+            assert stats.feedback_avoided_passes == 2u32
+            assert stats.phase_monotonic
+            assert stats.clears_issued == 1u32
+            assert !rt.last_seeded_color && !rt.last_seeded_depth
+            assert rt.pool.seed_src_fbo == 0u32
+            assert pgr_t_count_tag(s, gl_api.GlCallTag.BlitColor) == bc_before + 2u64
+
+            let sh_mip_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut ms: gl_api.MockGlState| -> bool {
+                pgr_t_has_u32(ms.generated_mipmaps.view_of(), rt.pool.shadowtex[0])
+            })
+            assert sh_mip_ok
+
+            let spy_ok: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+                let cur_fbo: u32 = 0u32
+                let clear_depth_cnt: u32 = 0u32
+                let clear_c1_cnt: u32 = 0u32
+                let clear_other_cnt: u32 = 0u32
+                let used_geom_prog: bool = false
+                let bound_geom_fbo: bool = false
+                let idx_sh_blit: i64 = -1i64
+                let idx_d1_blit: i64 = -1i64
+                let idx_d2_blit: i64 = -1i64
+                let idx_def_prog: i64 = -1i64
+                let idx_comp_prog: i64 = -1i64
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    let e: PgrTSpyEvent = xs[i]
+                    let ii: i64 = i.to_i64()
+                    if e.tag == PGR_SPY_BIND_FBO {
+                        cur_fbo = e.a
+                        if e.a == sh_fbo || e.a == gb_fbo {
+                            bound_geom_fbo = true
+                        }
+                    } else if e.tag == PGR_SPY_USE_PROG {
+                        if e.a == sh_prog || e.a == gb_prog {
+                            used_geom_prog = true
+                        } else if e.a == def_prog {
+                            idx_def_prog = ii
+                        } else if e.a == comp_prog {
+                            idx_comp_prog = ii
+                        }
+                    } else if e.tag == PGR_SPY_CLEAR_DEPTH {
+                        clear_depth_cnt += 1u32
+                    } else if e.tag == PGR_SPY_CLEAR_COLOR {
+                        if cur_fbo == c1_fbo {
+                            clear_c1_cnt += 1u32
+                        } else {
+                            clear_other_cnt += 1u32
+                        }
+                    } else if e.tag == PGR_SPY_BLIT_DEPTH {
+                        if e.a == rt.pool.shadow_fbo && e.d == rt.shadowtex1_fbo {
+                            idx_sh_blit = ii
+                        } else if e.a == rt.pool.depth_fbo[0] && e.d == rt.pool.depth_fbo[1] {
+                            idx_d1_blit = ii
+                        } else if e.a == rt.pool.depth_fbo[0] && e.d == rt.pool.depth_fbo[2] {
+                            idx_d2_blit = ii
+                        }
+                    }
+                    i += 1u64
+                }
+                !used_geom_prog
+                    && !bound_geom_fbo
+                    && clear_depth_cnt == 0u32
+                    && clear_c1_cnt == 1u32
+                    && clear_other_cnt == 0u32
+                    && idx_sh_blit >= 0i64
+                    && idx_d1_blit >= 0i64
+                    && idx_d2_blit >= 0i64
+                    && idx_d1_blit < idx_def_prog
+                    && idx_def_prog < idx_d2_blit
+                    && idx_d2_blit < idx_comp_prog
+            })
+            assert spy_ok
+            round += 1u32
+        }
+
+        // Trailing shadow snapshot still flushes on a shadow-only graph.
+        PassGraphRuntime.destroy(mut rt)
+        let sp_only: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+        sp_only.push(pgr_t_make_pass_src(
+            "shadow", .Shadow, vsh, sh_fsh,
+            [-1i8; 8], 0u8, 0u16, 0u16, 0u16,
+            glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT, 0u8,
+        ))
+        let sc: glsl.ConstDirectives = glsl.ConstDirectives.defaults()
+        sc.shadow_map_resolution = 128i32
+        let gs: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+            dim_id: 0i32,
+            passes: move sp_only,
+            stage_bindings: Vec.new<glsl.StageBinding>(),
+            props: glsl.ShaderProps.new(),
+            blocks: glsl.BlockIdTable.new(),
+            options: Vec.new<glsl.ShaderOption>(),
+            consts: move sc,
+            used_colortex_mask: 0u16,
+            any_flipped_mask: 0u16,
+            used_shadow_mask: glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT,
+            used_depth_mask: 0u8,
+            colortex_formats: [glsl.FMT_RGBA8; 16],
+        }
+        assert PassGraphRuntime.compile_graph(mut rt, gs, 128u32, 128u32, CompileGraphOpts.core_330())
+        pgr_t_spy_clear(log)
+        let sh_stats: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin)
+        assert sh_stats.geometry_passes_bound == 0u32
+        assert sh_stats.passes_executed == 0u32
+        assert sh_stats.clears_issued == 0u32
+        assert sh_stats.shadow_depth_blits == 1u32
+        PassGraphRuntime.destroy(mut rt)
     }
     std.sync.Shared.release_mutex(move faults)
     std.sync.Shared.release_mutex(move log)

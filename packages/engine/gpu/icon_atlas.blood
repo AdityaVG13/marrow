@@ -83,6 +83,8 @@ pub struct IconAtlasEntry {
     pub v1: f32,
     /// Atlas generation snapshot at lookup time (invalidated by `clear_all` / `invalidate`).
     pub generation: u32,
+    /// Per-slot generation snapshot at lookup time (invalidated by eviction, removal, or `clear_all`).
+    pub slot_gen: u64 = 0u64,
 }
 
 /// Returns a zeroed empty `IconAtlasEntry` at layer `0`, tile `(0, 0)`, generation `0`.
@@ -98,6 +100,7 @@ pub fn IconAtlasEntry.empty() -> IconAtlasEntry {
         u1: 0.0f32,
         v1: 0.0f32,
         generation: 0u32,
+        slot_gen: 0u64,
     }
 }
 
@@ -495,6 +498,7 @@ priv fn ia_build_entry(atlas: ItemIconAtlas, slot: u16) -> IconAtlasEntry {
         u1: u0 + step,
         v1: v0 + step,
         generation: atlas.generation,
+        slot_gen: atlas.slot_gen(slot),
     }
 }
 
@@ -851,16 +855,21 @@ pub fn ItemIconAtlas.tile_upload_rect(
 /// Validates `entry` and `tile_rgba` against `atlas` and dispatches one sub-rectangle
 /// upload `(tex_array, layer, x, y, w, h, tile_rgba)` through the caller-supplied
 /// `tex_sub_image_3d` hook (matching `glTexSubImage3D` / `msys_gl_upload_tex2d_array_layer`).
-/// Returns `false` if the atlas texture is not ready, bounds are invalid, `tile_rgba`
-/// is too small, or the hook returns `false`.
+/// Returns `false` if the atlas texture is not ready, the entry is out of bounds or stale
+/// (mismatched atlas `generation` or per-slot `slot_gen`), `tile_rgba` is too small, or the
+/// hook returns `false`.
 pub fn ItemIconAtlas.upload_tile_sub_3d(
     atlas: ItemIconAtlas,
     entry: IconAtlasEntry,
     tile_rgba: [u8],
     tex_sub_image_3d: |u32, i32, i32, i32, i32, i32, [u8]| -> bool from { tex_sub_image_3d },
 ) -> bool {
+    let su: u64 = entry.slot.to_u64()
     if !atlas.gpu_ready
         || atlas.tex_array == 0u32
+        || su >= atlas.slot_cap
+        || entry.generation != atlas.generation
+        || entry.slot_gen != atlas.slot_gens[su]
         || entry.layer >= atlas.layers_inner
         || entry.tile_x.to_u32() >= atlas.grid_inner
         || entry.tile_y.to_u32() >= atlas.grid_inner
@@ -960,12 +969,14 @@ pub fn ItemIconAtlas.slot_gen(atlas: ItemIconAtlas, slot: u16) -> u64 {
     atlas.slot_gens[su]
 }
 
-/// Returns `true` when `entry` matches `atlas.generation`, refers to an in-bounds
-/// occupied slot, and has not been invalidated by a reload.
+/// Returns `true` when `entry` matches `atlas.generation` and per-slot `slot_gen`, refers
+/// to an in-bounds occupied slot, and has not been invalidated by eviction, removal, or reload.
 pub fn ItemIconAtlas.is_entry_current(atlas: ItemIconAtlas, entry: IconAtlasEntry) -> bool {
+    let su: u64 = entry.slot.to_u64()
     entry.generation == atlas.generation
-        && entry.slot.to_u64() < atlas.slot_cap
-        && atlas.occupied[entry.slot.to_u64()]
+        && su < atlas.slot_cap
+        && atlas.occupied[su]
+        && entry.slot_gen == atlas.slot_gens[su]
 }
 
 /// Returns `true` when `entry` is current and still holds `canonical_key` (not evicted).
@@ -1216,4 +1227,96 @@ test "ItemIconAtlas tracks eviction_gen and per-slot slot_gen in O(1) without he
     assert atlas.generation == 1u32
     assert atlas.slot_gen(0u16) == s0_pre + 1u64
     assert atlas.slot_gen(3u16) == s3_pre + 1u64
+}
+
+test "ItemIconAtlas.upload_tile_sub_3d rejects stale entries after eviction, removal, reload, and OOB slot" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let atlas: ItemIconAtlas = ItemIconAtlas.with_config(16u8, 64u32)
+        assert atlas.capacity == 4096u16
+        assert atlas.init_gpu()
+
+        let (entry_a, hit_a): (IconAtlasEntry, bool) = atlas.touch_entry(1000u64)
+        assert !hit_a && entry_a.slot == 0u16 && entry_a.slot_gen == 0u64
+
+        let k: u64 = 1u64
+        while k < 4096u64 {
+            let (_, hit_k): (IconAtlasEntry, bool) = atlas.touch_entry(1000u64 + k)
+            assert !hit_k
+            k += 1u64
+        }
+        assert atlas.used == 4096u16 && atlas.evictions == 0u64
+
+        // Evict A with B into the same slot while atlas.generation stays unchanged.
+        let (entry_b, hit_b, evicted): (IconAtlasEntry, bool, Option<u64>) = atlas.touch_entry_evicting(9999u64)
+        assert !hit_b && evicted == .Some(1000u64)
+        assert entry_b.slot == entry_a.slot
+        assert entry_b.generation == entry_a.generation
+        assert entry_b.slot_gen == 1u64
+        assert !atlas.is_entry_current(entry_a)
+        assert atlas.is_entry_current(entry_b)
+
+        let tile: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0x5Au8)
+        let calls: u32 = 0u32
+        assert atlas.upload_tile_sub_3d(entry_b, tile.view_of(), |_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: [u8]| -> bool {
+            calls += 1u32
+            true
+        })
+        assert calls == 1u32
+
+        // Delayed upload for evicted A must fail without invoking the hook.
+        assert !atlas.upload_tile_sub_3d(entry_a, tile.view_of(), |_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: [u8]| -> bool {
+            calls += 1u32
+            true
+        })
+        assert calls == 1u32
+
+        // Explicit removal and reuse also invalidate B's entry.
+        assert atlas.remove_entry(9999u64)
+        assert !atlas.is_entry_current(entry_b)
+        assert !atlas.upload_tile_sub_3d(entry_b, tile.view_of(), |_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: [u8]| -> bool {
+            calls += 1u32
+            true
+        })
+        let (entry_c, hit_c): (IconAtlasEntry, bool) = atlas.touch_entry(10000u64)
+        assert !hit_c && entry_c.slot == entry_b.slot && entry_c.slot_gen == 2u64
+        assert atlas.upload_tile_sub_3d(entry_c, tile.view_of(), |_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: [u8]| -> bool {
+            calls += 1u32
+            true
+        })
+        assert calls == 2u32
+        assert !atlas.upload_tile_sub_3d(entry_b, tile.view_of(), |_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: [u8]| -> bool {
+            calls += 1u32
+            true
+        })
+        assert calls == 2u32
+
+        // Full reload invalidates C even if slot_gen is forged to match the new counter.
+        atlas.clear_all()
+        assert !atlas.upload_tile_sub_3d(entry_c, tile.view_of(), |_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: [u8]| -> bool {
+            calls += 1u32
+            true
+        })
+        let forged_gen: IconAtlasEntry = entry_c
+        forged_gen.slot_gen = atlas.slot_gen(entry_c.slot)
+        assert forged_gen.generation != atlas.generation
+        assert !atlas.upload_tile_sub_3d(forged_gen, tile.view_of(), |_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: [u8]| -> bool {
+            calls += 1u32
+            true
+        })
+
+        // Out-of-bounds slot is rejected before touching slot_gens or the hook.
+        let (entry_d, _): (IconAtlasEntry, bool) = atlas.touch_entry(10001u64)
+        let oob: IconAtlasEntry = entry_d
+        oob.slot = atlas.capacity
+        assert !atlas.upload_tile_sub_3d(oob, tile.view_of(), |_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: [u8]| -> bool {
+            calls += 1u32
+            true
+        })
+        assert calls == 2u32
+
+        atlas.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
 }
