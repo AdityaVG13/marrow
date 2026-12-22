@@ -1,7 +1,10 @@
 package com.marrow.hostcore;
 
 import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
+import com.marrow.hostcore.HostWorldActions.DropEnqueueResult;
+import com.marrow.hostcore.HostWorldActions.DropItemsCommand;
 import com.marrow.hostcore.HostWorldActions.DropOutcome;
+import com.marrow.hostcore.HostWorldActions.DropStack;
 import com.marrow.hostcore.HostWorldActions.LegacyNbtReader;
 import com.marrow.hostcore.HostWorldActions.ReflectiveItemStackResolver;
 import com.marrow.hostcore.HostWorldActions.SynthMouseCommand;
@@ -21,13 +24,16 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
@@ -228,6 +234,10 @@ public final class HostWorldActionsTest {
         }
     }
 
+    public static final class StubModChunk {
+        public StubModChunk() {}
+    }
+
     public static class StubModLevel {
         public static final StubModResKey OW = new StubModResKey("minecraft:overworld");
         public static final StubModResKey NETHER = new StubModResKey("minecraft:the_nether");
@@ -239,6 +249,28 @@ public final class HostWorldActionsTest {
         public int rejectOnAddCall = -1;
         public int addCalls;
         public Runnable onAddEntity;
+        public final Set<Long> unloadedChunks = new HashSet<Long>();
+
+        public static long chunkKey(int cx, int cz) {
+            return (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
+        }
+
+        public void setChunkLoaded(int cx, int cz, boolean loaded) {
+            Long key = Long.valueOf(chunkKey(cx, cz));
+            if (loaded) {
+                unloadedChunks.remove(key);
+            } else {
+                unloadedChunks.add(key);
+            }
+        }
+
+        public StubModLevel chunkSource() {
+            return this;
+        }
+
+        public StubModChunk chunkNow(int cx, int cz) {
+            return unloadedChunks.contains(Long.valueOf(chunkKey(cx, cz))) ? null : new StubModChunk();
+        }
 
         public StubModLevel(StubModResKey dimKey) {
             this.dimKey = dimKey;
@@ -585,6 +617,20 @@ public final class HostWorldActionsTest {
     public static class Stub17World {
         public final Stub17Provider provider;
         public final List<Stub17Entity> spawned = new ArrayList<Stub17Entity>();
+        public final Set<Long> unloadedChunks = new HashSet<Long>();
+
+        public void setChunkLoaded(int cx, int cz, boolean loaded) {
+            Long key = Long.valueOf(StubModLevel.chunkKey(cx, cz));
+            if (loaded) {
+                unloadedChunks.remove(key);
+            } else {
+                unloadedChunks.add(key);
+            }
+        }
+
+        public boolean chunkExists(int cx, int cz) {
+            return !unloadedChunks.contains(Long.valueOf(StubModLevel.chunkKey(cx, cz)));
+        }
 
         public Stub17World(int dimId) {
             this.provider = new Stub17Provider(dimId);
@@ -745,6 +791,7 @@ public final class HostWorldActionsTest {
         testDropItemsProxyItemDefAndRegistry();
         testDropItemsRetryQueueAndOverflow();
         testDropItemsAuditFixes();
+        testDropItemsQueueCapacityAndHardening();
         testTeleport121();
         testTeleport26();
         testTeleport17();
@@ -1746,6 +1793,540 @@ public final class HostWorldActionsTest {
         checkEq(130L, totalAliasItems, "aliased trailing 65 command preserved in full (64 + 1 + 64 + 1 = 130)");
     }
 
+    private static void testDropItemsQueueCapacityAndHardening() throws Exception {
+        SymbolTable sym21 = buildSym21(true, true, true, true);
+        SymbolTable sym21Chunks = buildSym21(true, true, true, true, true);
+        SymbolTable sym17Chunks = buildSym17(true, true, true);
+
+        StubModItem stone = new StubModItem("minecraft:stone", 64);
+        long stoneHash = Xxh64.hash("minecraft:stone");
+        long stoneKey = HostWorldActions.packItemKey(stoneHash, 0);
+        long unknownKey = HostWorldActions.packItemKey(Xxh64.hash("minecraft:unknown_widget"), 0);
+
+        ReflectiveItemStackResolver res21 = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21, loader(), null, null, null, null);
+        res21.registerItem("minecraft:stone", stone);
+
+        // 1. Capacity inspection, in-flight accounting, and counter alias parity.
+        final HostWorldActions actCap = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, actCap.pendingDropCapacity(), "pendingDropCapacity == 256");
+        checkEq(0, actCap.pendingDropCount(), "initial pendingDropCount == 0");
+        checkEq(256, actCap.pendingDropRemaining(), "initial pendingDropRemaining == 256");
+        checkEq(0L, actCap.droppedOverflowCount(), "initial droppedOverflowCount == 0");
+
+        byte[] endOne = HostWorldActions.encodeDropItems(1, 0, 0, 64, 0, stoneKey, 1L);
+        for (int i = 0; i < 10; i++) {
+            checkEq(DropEnqueueResult.QUEUED, actCap.spawnWorldItemDetailed(null, endOne, 0, endOne.length),
+                    "queue #" + i + " returns QUEUED");
+        }
+        checkEq(10, actCap.pendingDropCount(), "pendingDropCount == 10");
+        checkEq(246, actCap.pendingDropRemaining(), "pendingDropRemaining == 246");
+
+        final StubModServer srvEmpty = new StubModServer();
+        final AtomicInteger remDuringFlush = new AtomicInteger(-1);
+        final AtomicInteger cntDuringFlush = new AtomicInteger(-1);
+        srvEmpty.onLevelFor = new Runnable() {
+            @Override
+            public void run() {
+                if (remDuringFlush.get() < 0) {
+                    remDuringFlush.set(actCap.pendingDropRemaining());
+                    cntDuringFlush.set(actCap.pendingDropCount());
+                }
+            }
+        };
+        checkEq(0, actCap.flushPendingDrops(srvEmpty), "flush with unloaded dim returns 0");
+        srvEmpty.onLevelFor = null;
+        checkEq(10, cntDuringFlush.get(), "pendingDropCount includes in-flight entries during flush");
+        checkEq(246, remDuringFlush.get(), "pendingDropRemaining reserves in-flight entries during flush");
+
+        StubModServer srvLive = new StubModServer();
+        final StubModServerLevel owLive = new StubModServerLevel(StubModLevel.OW);
+        srvLive.putLevel(owLive);
+        final AtomicInteger remDuringSplit = new AtomicInteger(-1);
+        owLive.onAddEntity = new Runnable() {
+            @Override
+            public void run() {
+                if (owLive.addCalls == 1) {
+                    remDuringSplit.set(actCap.pendingDropRemaining());
+                }
+            }
+        };
+        checkEq(DropEnqueueResult.SPAWNED,
+                actCap.spawnWorldItemDetailed(srvLive, 0, 0, 1, 64, 1, stoneKey, 65L),
+                "split 65 spawn returns SPAWNED");
+        owLive.onAddEntity = null;
+        checkEq(245, remDuringSplit.get(), "pendingDropRemaining drops by 1 while split slot reserved");
+        checkEq(246, actCap.pendingDropRemaining(), "pendingDropRemaining restored after split completes");
+
+        actCap.clearPendingDrops();
+        checkEq(0, actCap.pendingDropCount(), "clearPendingDrops resets count to 0");
+        checkEq(256, actCap.pendingDropRemaining(), "clearPendingDrops restores remaining to 256");
+
+        // 2. Full enum coverage: SPAWNED, QUEUED, REJECTED_FULL, REJECTED_INVALID, REJECTED_UNLOADED, FAILED_SPAWN.
+        HostWorldActions actEnum = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+        byte[] emptyPayload = HostWorldActions.encodeDropItems(0, 0, 0, 0, 0, new long[0], new long[0]);
+        checkEq(DropEnqueueResult.SPAWNED, actEnum.spawnWorldItemDetailed(null, emptyPayload, 0, emptyPayload.length),
+                "empty payload returns SPAWNED");
+        checkEq(DropEnqueueResult.REJECTED_INVALID, actEnum.spawnWorldItemDetailed(null, (byte[]) null, 0, 0),
+                "null payload returns REJECTED_INVALID");
+        checkEq(DropEnqueueResult.REJECTED_INVALID, actEnum.spawnWorldItemDetailed(null, (DropItemsCommand) null),
+                "null command returns REJECTED_INVALID");
+        DropItemsCommand nullStackCmd = new DropItemsCommand(0, 0, 0L, 0, 64, 0, new DropStack[] { null });
+        checkEq(DropEnqueueResult.REJECTED_INVALID, actEnum.spawnWorldItemDetailed(null, nullStackCmd),
+                "command with null DropStack returns REJECTED_INVALID");
+        DropItemsCommand zeroAmtCmd = new DropItemsCommand(
+                0, 0, 0L, 0, 64, 0, new DropStack[] { new DropStack(stoneKey, 0, HostWorldActions.unpackResourceId(stoneKey), 0, 0L) });
+        checkEq(DropEnqueueResult.REJECTED_INVALID, actEnum.spawnWorldItemDetailed(null, zeroAmtCmd),
+                "command with zero amount returns REJECTED_INVALID");
+        checkEq(DropEnqueueResult.REJECTED_INVALID,
+                actEnum.spawnWorldItemDetailed(null, 0, 0, 0, 64, 0, 0L, 1L),
+                "primitive overload zero key returns REJECTED_INVALID");
+        check(!actEnum.spawnWorldItem(null, 0, 0, 0, 64, 0, stoneKey, -3L),
+                "spawnWorldItem boolean returns false for negative amount");
+        long hugeAmount = (long) (HostWorldActions.MAX_ENTITIES_PER_DROP + 1) * 64L;
+        checkEq(DropEnqueueResult.REJECTED_INVALID,
+                actEnum.spawnWorldItemDetailed(srvLive, 0, 0, 0, 64, 0, stoneKey, hugeAmount),
+                "entity cap breach returns REJECTED_INVALID");
+        checkEq(DropEnqueueResult.REJECTED_UNLOADED,
+                actEnum.spawnWorldItemDetailed(null, 0, 0, 0, 64, 0, stoneKey, 1L, false),
+                "null server with queueIfUnloaded=false returns REJECTED_UNLOADED");
+        checkEq(DropEnqueueResult.REJECTED_UNLOADED,
+                actEnum.spawnWorldItemDetailed(srvLive, 1, 0, 0, 64, 0, stoneKey, 1L, false),
+                "unloaded dim with queueIfUnloaded=false returns REJECTED_UNLOADED");
+        checkEq(0, actEnum.pendingDropCount(), "REJECTED_UNLOADED does not enqueue");
+        checkEq(0L, actEnum.droppedOverflowCount(), "REJECTED_UNLOADED does not increment overflow");
+        checkEq(DropEnqueueResult.FAILED_SPAWN,
+                actEnum.spawnWorldItemDetailed(srvLive, 0, 0, 0, 64, 0, unknownKey, 1L),
+                "unresolvable item returns FAILED_SPAWN");
+        checkEq(DropEnqueueResult.FAILED_SPAWN, actEnum.lastDropOutcome().enqueueResult(),
+                "lastDropOutcome records FAILED_SPAWN");
+        owLive.rejectSpawn = true;
+        checkEq(DropEnqueueResult.FAILED_SPAWN,
+                actEnum.spawnWorldItemDetailed(srvLive, 0, 0, 0, 64, 0, stoneKey, 5L),
+                "refused entity spawn returns FAILED_SPAWN");
+        owLive.rejectSpawn = false;
+        checkEq(DropEnqueueResult.SPAWNED,
+                actEnum.spawnWorldItemDetailed(srvLive, 0, 0, 0, 64, 0, stoneKey, 5L),
+                "live single spawn returns SPAWNED");
+        check(actEnum.spawnWorldItem(srvLive, 0, 0, 0, 64, 0, stoneKey, 3L),
+                "spawnWorldItem boolean returns true on SPAWNED");
+        check(DropEnqueueResult.SPAWNED.isAccepted() && DropEnqueueResult.QUEUED.isAccepted(),
+                "SPAWNED and QUEUED are accepted");
+        check(!DropEnqueueResult.REJECTED_FULL.isAccepted()
+                && !DropEnqueueResult.REJECTED_INVALID.isAccepted()
+                && !DropEnqueueResult.REJECTED_UNLOADED.isAccepted()
+                && !DropEnqueueResult.FAILED_SPAWN.isAccepted(),
+                "rejection/failure results are not accepted");
+
+        // 3. Full-queue REJECTED_FULL preserves FIFO order and throttles structured WARN messages.
+        final AtomicLong fakeClock = new AtomicLong(1_000L);
+        final AtomicLong diagMono = new AtomicLong(1L);
+        HostDiagRing noDedupeRing = new HostDiagRing(
+                HostDiagRing.DEFAULT_CAPACITY,
+                0L,
+                fakeClock::get,
+                diagMono::getAndIncrement);
+        HostWorldActions actFull = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, noDedupeRing);
+        actFull.setClockMillis(fakeClock::get);
+
+        long expectedSum = 0L;
+        for (int i = 0; i < HostWorldActions.MAX_PENDING_DROPS; i++) {
+            int cnt = (i % 63) + 1; // 1..63 (never 64)
+            expectedSum += cnt;
+            checkEq(DropEnqueueResult.QUEUED,
+                    actFull.spawnWorldItemDetailed(null, 1, 0, i, 64, 0, stoneKey, cnt),
+                    "fill distinct #" + i);
+        }
+        checkEq(256, actFull.pendingDropCount(), "queue full at 256");
+        checkEq(0, actFull.pendingDropRemaining(), "remaining == 0 when full");
+
+        for (int i = 0; i < 50; i++) {
+            if (i == 25) {
+                fakeClock.set(2_000L);
+            } else if (i == 49) {
+                fakeClock.set(1_000L + HostWorldActions.OVERFLOW_WARN_INTERVAL_MS - 1L);
+            }
+            checkEq(DropEnqueueResult.REJECTED_FULL,
+                    actFull.spawnWorldItemDetailed(null, 1, 0, 999, 64, 0, stoneKey, 64L),
+                    "overflow #" + i + " returns REJECTED_FULL");
+            check(!actFull.spawnWorldItem(null, 1, 0, 999, 64, 0, stoneKey, 64L),
+                    "overflow boolean #" + i + " returns false");
+        }
+        checkEq(100L, actFull.droppedOverflowCount(), "droppedOverflowCount == 100");
+        checkEq(100L, actFull.pendingOverflowCount(), "pendingOverflowCount matches droppedOverflowCount");
+        checkEq(DropEnqueueResult.REJECTED_FULL, actFull.lastDropOutcome().enqueueResult(),
+                "lastDropOutcome records REJECTED_FULL");
+
+        List<HostDiagRing.Entry> warnsBeforeWindow = new ArrayList<HostDiagRing.Entry>();
+        for (HostDiagRing.Entry e : noDedupeRing.snapshot()) {
+            if (e.severity() == HostDiagRing.Severity.WARN && "HWA_DROP_QUEUE_FULL".equals(e.code())) {
+                warnsBeforeWindow.add(e);
+            }
+        }
+        checkEq(1, warnsBeforeWindow.size(), "100 overflows inside 5s window emit exactly 1 WARN");
+        String firstMsg = warnsBeforeWindow.get(0).message();
+        check(firstMsg.contains("cap=256")
+                && firstMsg.contains("remaining=0")
+                && firstMsg.contains("needed=1")
+                && firstMsg.contains("droppedTotal=1")
+                && firstMsg.contains("suppressed=0"),
+                "first overflow WARN carries structured fields: " + firstMsg);
+
+        // Live split-drop 257 at 256/256 returns REJECTED_FULL without spawning or corrupting queue.
+        owLive.spawned.clear();
+        owLive.addCalls = 0;
+        checkEq(DropEnqueueResult.REJECTED_FULL,
+                actFull.spawnWorldItemDetailed(srvLive, 0, 0, 5, 64, 5, stoneKey, 257L),
+                "live split 257 at 256/256 returns REJECTED_FULL");
+        checkEq(0, owLive.spawned.size(), "live split 257 at 256/256 spawns 0");
+        checkEq(0, owLive.addCalls, "live split 257 at 256/256 never calls addEntity");
+        checkEq(101L, actFull.droppedOverflowCount(), "droppedOverflowCount == 101 after split reject");
+
+        // Advance past throttle window and verify suppressed count is reported.
+        fakeClock.set(1_000L + HostWorldActions.OVERFLOW_WARN_INTERVAL_MS);
+        checkEq(DropEnqueueResult.REJECTED_FULL,
+                actFull.spawnWorldItemDetailed(null, 1, 0, 999, 64, 0, stoneKey, 64L),
+                "overflow #102 after window returns REJECTED_FULL");
+        List<HostDiagRing.Entry> warnsAfterWindow = new ArrayList<HostDiagRing.Entry>();
+        for (HostDiagRing.Entry e : noDedupeRing.snapshot()) {
+            if (e.severity() == HostDiagRing.Severity.WARN && "HWA_DROP_QUEUE_FULL".equals(e.code())) {
+                warnsAfterWindow.add(e);
+            }
+        }
+        checkEq(2, warnsAfterWindow.size(), "overflow after 5s window emits 2nd WARN");
+        String secondMsg = warnsAfterWindow.get(1).message();
+        check(secondMsg.contains("droppedTotal=102") && secondMsg.contains("suppressed=100"),
+                "second overflow WARN reports droppedTotal=102 and suppressed=100: " + secondMsg);
+
+        // Verify all 256 original drops remain in exact FIFO order with zero intruders.
+        StubModServer srvEnd = new StubModServer();
+        StubModServerLevel endLvl = new StubModServerLevel(StubModLevel.END);
+        srvEnd.putLevel(endLvl);
+        checkEq(256, actFull.flushPendingDrops(srvEnd), "flush all 256 preserved entries");
+        checkEq(0, actFull.pendingDropCount(), "queue empty after flush");
+        checkEq(256, actFull.pendingDropRemaining(), "remaining 256 after flush");
+        long actualSum = 0L;
+        for (int i = 0; i < 256; i++) {
+            StubModItemEntity ent = (StubModItemEntity) endLvl.spawned.get(i);
+            checkEq((long) i, (long) Math.floor(ent.x), "FIFO x preserved at #" + i);
+            int expectedCnt = (i % 63) + 1;
+            checkEq(expectedCnt, ent.stack.count, "FIFO count preserved at #" + i);
+            actualSum += ent.stack.count;
+        }
+        checkEq(expectedSum, actualSum, "exact total items preserved");
+
+        // 4. Multi-stack overflow: pre-split 5-command batch (257 = 64*4 + 1) and single 257 command.
+        List<DropItemsCommand> batch257Unloaded = new ArrayList<DropItemsCommand>(5);
+        List<DropItemsCommand> batch257Loaded = new ArrayList<DropItemsCommand>(5);
+        int[] splitCounts = new int[] { 64, 64, 64, 64, 1 };
+        for (int c : splitCounts) {
+            byte[] bu = HostWorldActions.encodeDropItems(1, 0, 10, 64, 10, stoneKey, c);
+            batch257Unloaded.add(HostWorldActions.decodeDropItems(bu, 0, bu.length));
+            byte[] bl = HostWorldActions.encodeDropItems(0, 0, 10, 64, 10, stoneKey, c);
+            batch257Loaded.add(HostWorldActions.decodeDropItems(bl, 0, bl.length));
+        }
+
+        HostWorldActions actBatch = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+        for (int i = 0; i < 254; i++) {
+            checkEq(DropEnqueueResult.QUEUED,
+                    actBatch.spawnWorldItemDetailed(null, 1, 0, i, 64, 0, stoneKey, 11L),
+                    "batch filler #" + i);
+        }
+        checkEq(2, actBatch.pendingDropRemaining(), "2 slots remain before 5-command batch");
+        checkEq(DropEnqueueResult.REJECTED_FULL,
+                actBatch.spawnWorldItemBatchDetailed(srvLive, batch257Unloaded),
+                "unloaded 5-command batch rejected all-or-nothing with 2 slots left");
+        checkEq(254, actBatch.pendingDropCount(), "0 of 5 unloaded batch commands queued");
+        checkEq(2, actBatch.pendingDropRemaining(), "remaining stays 2");
+        checkEq(5L, actBatch.droppedOverflowCount(), "overflow increments by 5 for rejected batch");
+
+        owLive.spawned.clear();
+        owLive.addCalls = 0;
+        checkEq(DropEnqueueResult.REJECTED_FULL,
+                actBatch.spawnWorldItemBatchDetailed(srvLive, batch257Loaded),
+                "loaded 5-command batch rejected all-or-nothing with 2 slots left");
+        checkEq(0, owLive.spawned.size(), "0 of 5 loaded batch commands spawned");
+        checkEq(254, actBatch.pendingDropCount(), "queue stays 254 after loaded batch reject");
+        checkEq(10L, actBatch.droppedOverflowCount(), "overflow increments by 5 again");
+
+        // Single 257-item command queues in 1 slot when 2 slots remain and flushes all 5 stacks intact.
+        checkEq(DropEnqueueResult.QUEUED,
+                actBatch.spawnWorldItemDetailed(srvLive, 1, 0, 77, 64, 77, stoneKey, 257L),
+                "single 257 command fits in 1 of 2 remaining slots");
+        checkEq(255, actBatch.pendingDropCount(), "queue at 255/256");
+        checkEq(1, actBatch.pendingDropRemaining(), "remaining == 1");
+
+        // Live single 257-item command at 255/256 failing on 3rd entity spawns 128 and queues 129 in slot 256.
+        owLive.spawned.clear();
+        owLive.addCalls = 0;
+        owLive.rejectOnAddCall = 3;
+        checkEq(DropEnqueueResult.QUEUED,
+                actBatch.spawnWorldItemDetailed(srvLive, 0, 0, 88, 64, 88, stoneKey, 257L),
+                "live 257 at 255/256 failing on 3rd entity returns QUEUED");
+        owLive.rejectOnAddCall = -1;
+        checkEq(2, owLive.spawned.size(), "2 chunks (128) spawned before failure");
+        checkEq(DropOutcome.Kind.PARTIAL_QUEUED, actBatch.lastDropOutcome().kind(), "outcome PARTIAL_QUEUED");
+        checkEq(128L, actBatch.lastDropOutcome().spawnedItems(), "spawnedItems == 128");
+        checkEq(129L, actBatch.lastDropOutcome().unspawnedItems(), "unspawnedItems == 129");
+        checkEq(256, actBatch.pendingDropCount(), "remainder stored in 256th slot");
+        checkEq(0, actBatch.pendingDropRemaining(), "remaining == 0");
+
+        // Flush overworld: spawns remaining 129 (64 + 64 + 1) of live 257 without duplicating.
+        checkEq(1, actBatch.flushPendingDrops(srvLive), "flush spawns queued 129 remainder");
+        long owSum = 0L;
+        for (StubModEntity e : owLive.spawned) {
+            owSum += ((StubModItemEntity) e).stack.count;
+        }
+        checkEq(257L, owSum, "live 257 exact total after recovery flush");
+        checkEq(255, actBatch.pendingDropCount(), "254 markers + 1 queued 257 remain");
+
+        // Flush End: verifies 254 markers (11 each) + queued 257 (64*4 + 1), zero leaked rejected batch items.
+        StubModServer srvBatchEnd = new StubModServer();
+        StubModServerLevel batchEndLvl = new StubModServerLevel(StubModLevel.END);
+        srvBatchEnd.putLevel(batchEndLvl);
+        checkEq(255, actBatch.flushPendingDrops(srvBatchEnd), "flush 254 markers + 1 queued 257");
+        checkEq(254 + 5, batchEndLvl.spawned.size(), "254 marker entities + 5 split entities");
+        for (int i = 0; i < 254; i++) {
+            checkEq(11, ((StubModItemEntity) batchEndLvl.spawned.get(i)).stack.count, "marker #" + i + " untouched");
+        }
+        long queued257Sum = 0L;
+        for (int i = 254; i < 259; i++) {
+            queued257Sum += ((StubModItemEntity) batchEndLvl.spawned.get(i)).stack.count;
+        }
+        checkEq(257L, queued257Sum, "queued 257 flushed cleanly as 5 entities");
+
+        // Batch of 5 succeeds all-or-nothing when exactly 5 slots remain, and preserves tail on mid-batch fail.
+        for (int i = 0; i < 251; i++) {
+            actBatch.spawnWorldItemDetailed(null, 1, 0, i, 64, 0, stoneKey, 1L);
+        }
+        checkEq(5, actBatch.pendingDropRemaining(), "exactly 5 slots remain");
+        checkEq(DropEnqueueResult.QUEUED,
+                actBatch.spawnWorldItemBatchDetailed(null, batch257Unloaded),
+                "5-command unloaded batch succeeds when exactly 5 slots remain");
+        checkEq(256, actBatch.pendingDropCount(), "queue at 256/256");
+        checkEq(0, actBatch.pendingDropRemaining(), "remaining == 0");
+        actBatch.clearPendingDrops();
+
+        // Loaded 5-command batch failing on 3rd entity spawns 128 and queues [64, 64, 1], releasing 2 unused slots.
+        for (int i = 0; i < 251; i++) {
+            actBatch.spawnWorldItemDetailed(null, 1, 0, i, 64, 0, stoneKey, 1L);
+        }
+        owLive.spawned.clear();
+        owLive.addCalls = 0;
+        owLive.rejectOnAddCall = 3;
+        checkEq(DropEnqueueResult.QUEUED,
+                actBatch.spawnWorldItemBatchDetailed(srvLive, batch257Loaded),
+                "loaded 5-command batch partial failure returns QUEUED");
+        owLive.rejectOnAddCall = -1;
+        checkEq(2, owLive.spawned.size(), "2 entities spawned before batch fail");
+        checkEq(254, actBatch.pendingDropCount(), "251 fillers + 3 tail commands queued");
+        checkEq(2, actBatch.pendingDropRemaining(), "2 unused reserved slots released");
+        checkEq(128L, actBatch.lastDropOutcome().spawnedItems(), "batch partial spawnedItems == 128");
+        checkEq(129L, actBatch.lastDropOutcome().unspawnedItems(), "batch partial unspawnedItems == 129");
+        checkEq(3, actBatch.flushPendingDrops(srvLive), "flush spawns 3 queued tail commands");
+        long batchRecoverySum = 0L;
+        for (StubModEntity e : owLive.spawned) {
+            batchRecoverySum += ((StubModItemEntity) e).stack.count;
+        }
+        checkEq(257L, batchRecoverySum, "loaded batch recovery exact total == 257");
+        checkEq(5, actBatch.pendingDropRemaining(), "remaining back to 5");
+
+        // Loaded 5-command batch failing on 1st entity returns FAILED_SPAWN and releases all 5 slots.
+        owLive.rejectSpawn = true;
+        checkEq(DropEnqueueResult.FAILED_SPAWN,
+                actBatch.spawnWorldItemBatchDetailed(srvLive, batch257Loaded),
+                "loaded batch failing on 1st entity returns FAILED_SPAWN");
+        owLive.rejectSpawn = false;
+        checkEq(251, actBatch.pendingDropCount(), "failed 1st-entity batch queued nothing");
+        checkEq(5, actBatch.pendingDropRemaining(), "all 5 reserved slots released");
+
+        // Invalid batch entry or queueIfUnloaded=false rejects before mutating world or queue.
+        List<DropItemsCommand> badBatch = new ArrayList<DropItemsCommand>(batch257Loaded);
+        badBatch.set(2, zeroAmtCmd);
+        checkEq(DropEnqueueResult.REJECTED_INVALID,
+                actBatch.spawnWorldItemBatchDetailed(srvLive, badBatch),
+                "invalid batch entry returns REJECTED_INVALID");
+        checkEq(DropEnqueueResult.REJECTED_UNLOADED,
+                actBatch.spawnWorldItemBatchDetailed(srvLive, batch257Unloaded, false),
+                "unloaded batch with queueIfUnloaded=false returns REJECTED_UNLOADED");
+        checkEq(251, actBatch.pendingDropCount(), "rejected batches left queue untouched");
+        actBatch.clearPendingDrops();
+
+        // 5. Unloaded-chunk retention during enqueue and flushPendingDrops (1.21.1 + 1.7.10).
+        ReflectiveItemStackResolver res21c = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21Chunks, loader(), null, null, null, null);
+        res21c.registerItem("minecraft:stone", stone);
+        HostWorldActions actChunk = new HostWorldActions(HostAbi.MC_1_21_1, sym21Chunks, loader(), res21c, null);
+        StubModServer srvChunk = new StubModServer();
+        StubModServerLevel owChunk = new StubModServerLevel(StubModLevel.OW);
+        owChunk.setChunkLoaded(5, -2, false); // block (80, 64, -17) -> chunk (5, -2)
+        srvChunk.putLevel(owChunk);
+
+        checkEq(DropEnqueueResult.REJECTED_UNLOADED,
+                actChunk.spawnWorldItemDetailed(srvChunk, 0, 0, 80, 64, -17, stoneKey, 12L, false),
+                "1.21 unloaded chunk with queueIfUnloaded=false returns REJECTED_UNLOADED");
+        checkEq(0, actChunk.pendingDropCount(), "unloaded chunk reject does not enqueue");
+        checkEq(0, owChunk.addCalls, "unloaded chunk never invokes addEntity");
+
+        checkEq(DropEnqueueResult.QUEUED,
+                actChunk.spawnWorldItemDetailed(srvChunk, 0, 0, 80, 64, -17, stoneKey, 12L, true),
+                "1.21 unloaded chunk #1 queues");
+        checkEq(DropEnqueueResult.QUEUED,
+                actChunk.spawnWorldItemDetailed(null, 0, 0, 4, 64, 4, stoneKey, 9L, true),
+                "1.21 loaded chunk drop queued while server null");
+        checkEq(DropEnqueueResult.QUEUED,
+                actChunk.spawnWorldItemDetailed(srvChunk, 0, 0, 85, 64, -32, stoneKey, 17L, true),
+                "1.21 unloaded chunk #2 queues");
+        checkEq(3, actChunk.pendingDropCount(), "3 pending before flush");
+
+        checkEq(0, actChunk.flushPendingDrops(null), "flush(null) leaves all 3 queued");
+        checkEq(3, actChunk.pendingDropCount(), "still 3 after flush(null)");
+
+        checkEq(1, actChunk.flushPendingDrops(srvChunk), "flush spawns only loaded chunk (0,0)");
+        checkEq(2, actChunk.pendingDropCount(), "2 unloaded-chunk drops retained");
+        checkEq(0L, actChunk.failedFlushCount(), "unloaded-chunk drops not counted as failedFlush");
+        checkEq(1, owChunk.spawned.size(), "only 1 entity spawned");
+        checkEq(9, ((StubModItemEntity) owChunk.spawned.get(0)).stack.count, "loaded chunk drop count == 9");
+
+        owChunk.setChunkLoaded(5, -2, true);
+        checkEq(2, actChunk.flushPendingDrops(srvChunk), "flush spawns both once chunk (5,-2) loads");
+        checkEq(0, actChunk.pendingDropCount(), "queue empty after chunk load");
+        checkEq(12, ((StubModItemEntity) owChunk.spawned.get(1)).stack.count, "unloaded chunk #1 FIFO");
+        checkEq(17, ((StubModItemEntity) owChunk.spawned.get(2)).stack.count, "unloaded chunk #2 FIFO");
+        checkEq(0L, actChunk.failedFlushCount(), "failedFlushCount stays 0");
+
+        // 1.7.10 chunkExists probe (negative coordinates (-1, -1) -> chunk (-1, -1)).
+        Stub17Item stone17 = new Stub17Item("minecraft:stone", 64);
+        ReflectiveItemStackResolver res17c = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_7_10, sym17Chunks, loader(), null, null, null, null);
+        res17c.registerItem("minecraft:stone", stone17);
+        HostWorldActions actChunk17 = new HostWorldActions(HostAbi.MC_1_7_10, sym17Chunks, loader(), res17c, null);
+        Stub17Server srv17 = new Stub17Server();
+        Stub17WorldServer ow17 = new Stub17WorldServer(0);
+        ow17.setChunkLoaded(-1, -1, false);
+        srv17.worlds.put(Integer.valueOf(0), ow17);
+
+        checkEq(DropEnqueueResult.REJECTED_UNLOADED,
+                actChunk17.spawnWorldItemDetailed(srv17, 0, 0, -1, 64, -1, stoneKey, 4L, false),
+                "1.7.10 unloaded chunk returns REJECTED_UNLOADED when queueIfUnloaded=false");
+        checkEq(DropEnqueueResult.QUEUED,
+                actChunk17.spawnWorldItemDetailed(srv17, 0, 0, -1, 64, -1, stoneKey, 4L, true),
+                "1.7.10 unloaded chunk queues");
+        checkEq(0, actChunk17.flushPendingDrops(srv17), "1.7.10 flush retains unloaded chunk drop");
+        checkEq(1, actChunk17.pendingDropCount(), "1.7.10 drop still queued");
+        checkEq(0L, actChunk17.failedFlushCount(), "1.7.10 failedFlushCount == 0");
+        ow17.setChunkLoaded(-1, -1, true);
+        checkEq(1, actChunk17.flushPendingDrops(srv17), "1.7.10 flush spawns once chunk loads");
+        checkEq(0, actChunk17.pendingDropCount(), "1.7.10 queue empty");
+        checkEq(1, ow17.spawned.size(), "1.7.10 spawned 1 entity");
+        checkEq(4, ((Stub17EntityItem) ow17.spawned.get(0)).stack.stackSize, "1.7.10 spawned count == 4");
+
+        // 6. onWorldUnload() cleanup (idle queue, mid-flush, and mid-split-spawn).
+        final HostWorldActions actUnload = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+        for (int i = 0; i < 5; i++) {
+            actUnload.spawnWorldItemDetailed(null, 0, 0, i, 64, 0, stoneKey, 2L);
+        }
+        checkEq(5, actUnload.pendingDropCount(), "5 queued before onWorldUnload");
+        actUnload.onWorldUnload();
+        checkEq(0, actUnload.pendingDropCount(), "onWorldUnload clears queue");
+        checkEq(256, actUnload.pendingDropRemaining(), "onWorldUnload restores remaining to 256");
+        owLive.spawned.clear();
+        checkEq(0, actUnload.flushPendingDrops(srvLive), "flush after onWorldUnload spawns 0");
+        checkEq(0, owLive.spawned.size(), "no entities spawned after onWorldUnload");
+
+        // Mid-flush onWorldUnload prevents requeuing unloaded drops.
+        actUnload.spawnWorldItemDetailed(null, 1, 0, 0, 64, 0, stoneKey, 3L);
+        actUnload.spawnWorldItemDetailed(null, 1, 0, 1, 64, 0, stoneKey, 4L);
+        final StubModServer srvUnloadFlush = new StubModServer();
+        final AtomicBoolean unloadedMidFlush = new AtomicBoolean(false);
+        srvUnloadFlush.onLevelFor = new Runnable() {
+            @Override
+            public void run() {
+                if (unloadedMidFlush.compareAndSet(false, true)) {
+                    actUnload.onWorldUnload();
+                }
+            }
+        };
+        checkEq(0, actUnload.flushPendingDrops(srvUnloadFlush), "mid-flush unload returns 0");
+        srvUnloadFlush.onLevelFor = null;
+        check(unloadedMidFlush.get(), "onWorldUnload ran mid-flush");
+        checkEq(0, actUnload.pendingDropCount(), "mid-flush unload prevents requeue");
+        checkEq(256, actUnload.pendingDropRemaining(), "mid-flush unload restores remaining to 256");
+
+        // Mid-split-spawn onWorldUnload cancels remainder and returns FAILED_SPAWN.
+        owLive.spawned.clear();
+        owLive.addCalls = 0;
+        owLive.rejectOnAddCall = 2;
+        owLive.onAddEntity = new Runnable() {
+            @Override
+            public void run() {
+                if (owLive.addCalls == 2) {
+                    actUnload.onWorldUnload();
+                }
+            }
+        };
+        checkEq(DropEnqueueResult.FAILED_SPAWN,
+                actUnload.spawnWorldItemDetailed(srvLive, 0, 0, 2, 64, 2, stoneKey, 65L),
+                "mid-split-spawn onWorldUnload returns FAILED_SPAWN");
+        owLive.onAddEntity = null;
+        owLive.rejectOnAddCall = -1;
+        checkEq(DropOutcome.Kind.PARTIAL_CANCELLED, actUnload.lastDropOutcome().kind(),
+                "mid-split-spawn onWorldUnload records PARTIAL_CANCELLED");
+        checkEq(0, actUnload.pendingDropCount(), "mid-split-spawn onWorldUnload leaves queue empty");
+        checkEq(256, actUnload.pendingDropRemaining(), "mid-split-spawn onWorldUnload restores remaining to 256");
+
+        // 7. Concurrent thread-safety smoke test (8 threads x 64 = 512 attempts -> 256 QUEUED + 256 REJECTED_FULL).
+        final HostWorldActions actConc = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+        final int threads = 8;
+        final int perThread = 64;
+        final CountDownLatch ready = new CountDownLatch(threads);
+        final CountDownLatch start = new CountDownLatch(1);
+        final AtomicInteger queuedConc = new AtomicInteger();
+        final AtomicInteger rejectedConc = new AtomicInteger();
+        final AtomicInteger otherConc = new AtomicInteger();
+        Thread[] workers = new Thread[threads];
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            workers[t] = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    ready.countDown();
+                    try {
+                        start.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        otherConc.incrementAndGet();
+                        return;
+                    }
+                    for (int j = 0; j < perThread; j++) {
+                        DropEnqueueResult r = actConc.spawnWorldItemDetailed(
+                                null, 1, 0, tid, 64, j, stoneKey, 1L);
+                        if (r == DropEnqueueResult.QUEUED) {
+                            queuedConc.incrementAndGet();
+                        } else if (r == DropEnqueueResult.REJECTED_FULL) {
+                            rejectedConc.incrementAndGet();
+                        } else {
+                            otherConc.incrementAndGet();
+                        }
+                    }
+                }
+            }, "hwa-drop-conc-" + t);
+            workers[t].start();
+        }
+        ready.await();
+        start.countDown();
+        for (Thread w : workers) {
+            w.join(10_000L);
+            check(!w.isAlive(), "concurrent worker exited cleanly: " + w.getName());
+        }
+        checkEq(0, otherConc.get(), "no unexpected concurrent result");
+        checkEq(256, queuedConc.get(), "exactly 256 concurrent QUEUED");
+        checkEq(256, rejectedConc.get(), "exactly 256 concurrent REJECTED_FULL");
+        checkEq(256, actConc.pendingDropCount(), "concurrent pendingDropCount == 256");
+        checkEq(0, actConc.pendingDropRemaining(), "concurrent pendingDropRemaining == 0");
+        checkEq(256L, actConc.droppedOverflowCount(), "concurrent droppedOverflowCount == 256");
+    }
+
     private static void testTeleport121() throws Exception {
         StubModServer srv = new StubModServer();
         StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
@@ -2125,7 +2706,26 @@ public final class HostWorldActionsTest {
     private static SymbolTable buildSym21(
             boolean includeTp6, boolean includeConnTp, boolean includeAbsMove, boolean includeApplyPatch)
             throws IOException {
+        return buildSym21(includeTp6, includeConnTp, includeAbsMove, includeApplyPatch, false);
+    }
+
+    private static SymbolTable buildSym21(
+            boolean includeTp6,
+            boolean includeConnTp,
+            boolean includeAbsMove,
+            boolean includeApplyPatch,
+            boolean includeChunkSource)
+            throws IOException {
         MapBuilder b = new MapBuilder(HostAbi.MC_1_21_1);
+        if (includeChunkSource) {
+            b.cls("net/minecraft/world/level/LevelAccessor", StubModLevel.class);
+            b.cls("net/minecraft/world/level/chunk/ChunkSource", StubModLevel.class);
+            b.cls("net/minecraft/world/level/chunk/LevelChunk", StubModChunk.class);
+            b.mtd("net/minecraft/world/level/LevelAccessor", "getChunkSource",
+                    "()Lnet/minecraft/world/level/chunk/ChunkSource;", "chunkSource");
+            b.mtd("net/minecraft/world/level/chunk/ChunkSource", "getChunkNow",
+                    "(II)Lnet/minecraft/world/level/chunk/LevelChunk;", "chunkNow");
+        }
         b.cls("net/minecraft/client/Minecraft", Stub21Minecraft.class);
         b.cls("com/mojang/blaze3d/platform/Window", Stub21Window.class);
         b.cls("net/minecraft/client/MouseHandler", StubModMouseHandler.class);
@@ -2251,12 +2851,23 @@ public final class HostWorldActionsTest {
     }
 
     private static SymbolTable buildSym17(boolean includeTransfer, boolean includeSetTag) throws IOException {
+        return buildSym17(includeTransfer, includeSetTag, false);
+    }
+
+    private static SymbolTable buildSym17(
+            boolean includeTransfer, boolean includeSetTag, boolean includeChunkExists) throws IOException {
         MapBuilder b = new MapBuilder(HostAbi.MC_1_7_10);
+        if (includeChunkExists) {
+            b.cls("net/minecraft/world/World", Stub17World.class);
+            b.mtd("net/minecraft/world/World", "chunkExists", "(II)Z", "chunkExists");
+        }
         b.cls("net/minecraft/client/Minecraft", Stub17Minecraft.class);
         b.cls("net/minecraft/client/gui/GuiScreen", Stub17GuiScreen.class);
         b.cls("net/minecraft/client/settings/GameSettings", Stub17Settings.class);
         b.cls("net/minecraft/server/MinecraftServer", Stub17Server.class);
-        b.cls("net/minecraft/world/World", Stub17World.class);
+        if (!includeChunkExists) {
+            b.cls("net/minecraft/world/World", Stub17World.class);
+        }
         b.cls("net/minecraft/world/WorldServer", Stub17WorldServer.class);
         b.cls("net/minecraft/world/WorldProvider", Stub17Provider.class);
         b.cls("net/minecraft/server/management/ServerConfigurationManager", Stub17CfgMgr.class);
