@@ -203,8 +203,17 @@ public final class InputDpiNormalizer {
         }
     }
 
+    private static final int MOUSE_SOURCE_NONE = 0;
+    private static final int MOUSE_SOURCE_GLFW = 1;
+    private static final int MOUSE_SOURCE_LWJGL2 = 2;
+
     private Viewport currentViewport = normalizeGlfwViewport(1, 1, 1, 1, MIN_GUI_SCALE, false);
     private MousePos currentMouse = new MousePos(0.0f, 0.0f);
+    private int mouseSource = MOUSE_SOURCE_NONE;
+    private double lastGlfwMouseX;
+    private double lastGlfwMouseY;
+    private int lastLwjgl2MouseX;
+    private int lastLwjgl2MouseY;
     private int keyModsMask;
     private boolean escapeConsumedThisPress;
     private boolean wheelSampledThisFrame;
@@ -226,6 +235,11 @@ public final class InputDpiNormalizer {
     public void reset() {
         currentViewport = normalizeGlfwViewport(1, 1, 1, 1, MIN_GUI_SCALE, false);
         currentMouse = new MousePos(0.0f, 0.0f);
+        mouseSource = MOUSE_SOURCE_NONE;
+        lastGlfwMouseX = 0.0;
+        lastGlfwMouseY = 0.0;
+        lastLwjgl2MouseX = 0;
+        lastLwjgl2MouseY = 0;
         keyModsMask = MOD_NONE;
         escapeConsumedThisPress = false;
         wheelSampledThisFrame = false;
@@ -266,28 +280,49 @@ public final class InputDpiNormalizer {
         }
     }
 
-    /** Updates and returns the stored viewport from GLFW dimensions. */
+    /** Updates and returns the stored viewport from GLFW dimensions, recomputing any stored cursor. */
     public Viewport updateGlfwViewport(int fbW, int fbH, int winW, int winH, int rawGuiScale) {
-        currentViewport = normalizeGlfwViewport(fbW, fbH, winW, winH, rawGuiScale, false);
-        return currentViewport;
+        return applyViewport(normalizeGlfwViewport(fbW, fbH, winW, winH, rawGuiScale, false));
     }
 
-    /** Updates and returns the stored viewport from LWJGL 2 display dimensions. */
+    /** Updates and returns the stored viewport from LWJGL 2 display dimensions, recomputing any stored cursor. */
     public Viewport updateLwjgl2Viewport(int displayW, int displayH, float pixelScale, int rawGuiScale) {
-        currentViewport = normalizeLwjgl2Viewport(displayW, displayH, pixelScale, rawGuiScale, false);
-        return currentViewport;
+        return applyViewport(normalizeLwjgl2Viewport(displayW, displayH, pixelScale, rawGuiScale, false));
     }
 
     /** Updates and returns the stored cursor from GLFW logical window coordinates. */
     public MousePos updateGlfwMouse(double cursorX, double cursorY) {
+        mouseSource = MOUSE_SOURCE_GLFW;
+        lastGlfwMouseX = cursorX;
+        lastGlfwMouseY = cursorY;
         currentMouse = normalizeGlfwMouse(cursorX, cursorY, currentViewport);
         return currentMouse;
     }
 
     /** Updates and returns the stored cursor from LWJGL 2 bottom-up coordinates. */
     public MousePos updateLwjgl2Mouse(int mouseX, int mouseYBottomUp) {
+        mouseSource = MOUSE_SOURCE_LWJGL2;
+        lastLwjgl2MouseX = mouseX;
+        lastLwjgl2MouseY = mouseYBottomUp;
         currentMouse = normalizeLwjgl2Mouse(mouseX, mouseYBottomUp, currentViewport);
         return currentMouse;
+    }
+
+    private Viewport applyViewport(Viewport next) {
+        Viewport prev = currentViewport;
+        currentViewport = next;
+        if (mouseSource != MOUSE_SOURCE_NONE
+                && (prev.fbWidth != next.fbWidth
+                        || prev.fbHeight != next.fbHeight
+                        || prev.rawWindowWidth != next.rawWindowWidth
+                        || prev.rawWindowHeight != next.rawWindowHeight)) {
+            if (mouseSource == MOUSE_SOURCE_GLFW) {
+                currentMouse = normalizeGlfwMouse(lastGlfwMouseX, lastGlfwMouseY, next);
+            } else if (mouseSource == MOUSE_SOURCE_LWJGL2) {
+                currentMouse = normalizeLwjgl2Mouse(lastLwjgl2MouseX, lastLwjgl2MouseY, next);
+            }
+        }
+        return next;
     }
 
     /**

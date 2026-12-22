@@ -39,10 +39,13 @@ import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
@@ -61,6 +64,7 @@ import java.util.zip.ZipFile;
  */
 public final class VanillaJeiTransferBridgeTest {
     private static final long ITEM_OAK_PLANKS = Xxh64.hash("minecraft:oak_planks");
+    private static final long ITEM_BIRCH_PLANKS = Xxh64.hash("minecraft:birch_planks");
     private static final long ITEM_SPRUCE_PLANKS = Xxh64.hash("minecraft:spruce_planks");
     private static final long ITEM_STICK = Xxh64.hash("minecraft:stick");
     private static final long ITEM_DIRT = Xxh64.hash("minecraft:dirt");
@@ -129,6 +133,15 @@ public final class VanillaJeiTransferBridgeTest {
         });
         run("exactBeforeTagAndMetaIsolation", new TestBody() {
             @Override public void run() { testExactBeforeTagAndMetaIsolation(); }
+        });
+        run("overlappingAnyOfBacktracking", new TestBody() {
+            @Override public void run() { testOverlappingAnyOfBacktracking(); }
+        });
+        run("inputDpiCursorRescaleOnViewportChange", new TestBody() {
+            @Override public void run() { testInputDpiCursorRescaleOnViewportChange(); }
+        });
+        run("keybindKeypadEnter1710RoundTrip", new TestBody() {
+            @Override public void run() throws Exception { testKeybindKeypadEnter1710RoundTrip(); }
         });
         run("validationReachRevisionAndTargetGuards", new TestBody() {
             @Override public void run() { testValidationReachRevisionAndTargetGuards(); }
@@ -1452,6 +1465,239 @@ public final class VanillaJeiTransferBridgeTest {
             new RecipeSlot[] { RecipeSlot.exactWithMeta(0, ITEM_OAK_PLANKS, 1, 99) });
         checkEq(JeiTransferStatus.MISSING_INGREDIENTS, rNeedMeta.status, "missing meta=99");
         checkEq(1L, rNeedMeta.missingMask, "bit 0 missing");
+    }
+
+    private static void testOverlappingAnyOfBacktracking() {
+        // Two overlapping anyOf slots {oak, birch} and {oak, spruce} with oak before birch in inventory.
+        RecipeSlot[] pair = new RecipeSlot[] {
+            RecipeSlot.anyOf(0, new long[] {ITEM_OAK_PLANKS, ITEM_BIRCH_PLANKS}, 1),
+            RecipeSlot.anyOf(1, new long[] {ITEM_OAK_PLANKS, ITEM_SPRUCE_PLANKS}, 1)
+        };
+        FakeMenuOps ops = new FakeMenuOps(46, 0);
+        ops.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 1, 64));
+        ops.set(11, SlotSnapshot.of(ITEM_BIRCH_PLANKS, 1, 64));
+        Map<String, Long> massBefore = ops.massMap();
+        TransferResult res = VanillaJeiTransferBridge.executeTransfer(
+            ops, VanillaMenuLayout.CRAFTING, TransferRequest.of(63, TransferMode.CRAFT_ONE, 2, 1, false), pair);
+        checkEq(JeiTransferStatus.OK, res.status, "overlapping anyOf succeeds without partial ghost");
+        checkEq(1, res.craftCount, "overlapping anyOf craftCount=1");
+        checkEq(ITEM_BIRCH_PLANKS, ops.readSlot(1).itemHash, "slot 0 reassigned to birch");
+        checkEq(ITEM_OAK_PLANKS, ops.readSlot(2).itemHash, "slot 1 receives oak");
+        checkEq(massBefore, ops.massMap(), "overlapping anyOf mass conserved");
+
+        // Same setup with allowPartialGhost=true must still complete cleanly instead of returning PARTIAL_GHOST.
+        FakeMenuOps opsPartial = new FakeMenuOps(46, 0);
+        opsPartial.ghostSupported = true;
+        opsPartial.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 1, 64));
+        opsPartial.set(11, SlotSnapshot.of(ITEM_BIRCH_PLANKS, 1, 64));
+        TransferResult resPartial = VanillaJeiTransferBridge.executeTransfer(
+            opsPartial, VanillaMenuLayout.CRAFTING, TransferRequest.of(64, TransferMode.CRAFT_ONE, 2, 1, true), pair);
+        checkEq(JeiTransferStatus.OK, resPartial.status, "overlapping anyOf prefers OK over PARTIAL_GHOST");
+        checkEq(0L, resPartial.ghostMask, "overlapping anyOf sets no ghosts");
+
+        // Multi-hop augmenting chain: {oak, birch}, {oak, spruce}, {birch, cobble} with {oak, birch, cobble}.
+        RecipeSlot[] chain = new RecipeSlot[] {
+            RecipeSlot.anyOf(0, new long[] {ITEM_OAK_PLANKS, ITEM_BIRCH_PLANKS}, 1),
+            RecipeSlot.anyOf(1, new long[] {ITEM_BIRCH_PLANKS, ITEM_COBBLE}, 1),
+            RecipeSlot.anyOf(2, new long[] {ITEM_OAK_PLANKS, ITEM_SPRUCE_PLANKS}, 1)
+        };
+        FakeMenuOps opsChain = new FakeMenuOps(46, 0);
+        opsChain.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 1, 64));
+        opsChain.set(11, SlotSnapshot.of(ITEM_BIRCH_PLANKS, 1, 64));
+        opsChain.set(12, SlotSnapshot.of(ITEM_COBBLE, 1, 64));
+        Map<String, Long> chainMass = opsChain.massMap();
+        TransferResult resChain = VanillaJeiTransferBridge.executeTransfer(
+            opsChain, VanillaMenuLayout.CRAFTING, TransferRequest.of(65, TransferMode.CRAFT_ONE, 3, 1, false), chain);
+        checkEq(JeiTransferStatus.OK, resChain.status, "3-slot augmenting chain succeeds");
+        checkEq(ITEM_BIRCH_PLANKS, opsChain.readSlot(1).itemHash, "chain slot 0 gets birch");
+        checkEq(ITEM_COBBLE, opsChain.readSlot(2).itemHash, "chain slot 1 gets cobble");
+        checkEq(ITEM_OAK_PLANKS, opsChain.readSlot(3).itemHash, "chain slot 2 gets oak");
+        checkEq(chainMass, opsChain.massMap(), "chain mass conserved");
+
+        // CRAFT_ALL binary search must also retry alternatives so both batches succeed.
+        FakeMenuOps opsMax = new FakeMenuOps(46, 0);
+        opsMax.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 2, 64));
+        opsMax.set(11, SlotSnapshot.of(ITEM_BIRCH_PLANKS, 2, 64));
+        TransferResult resMax = VanillaJeiTransferBridge.executeTransfer(
+            opsMax, VanillaMenuLayout.CRAFTING, TransferRequest.of(66, TransferMode.CRAFT_ALL, 2, 1, false), pair);
+        checkEq(JeiTransferStatus.OK, resMax.status, "CRAFT_ALL overlapping anyOf succeeds");
+        checkEq(2, resMax.craftCount, "CRAFT_ALL craftCount=2");
+        checkEq(ITEM_BIRCH_PLANKS, opsMax.readSlot(1).itemHash, "CRAFT_ALL slot 0 birch");
+        checkEq(2, opsMax.readSlot(1).count, "CRAFT_ALL slot 0 count=2");
+        checkEq(ITEM_OAK_PLANKS, opsMax.readSlot(2).itemHash, "CRAFT_ALL slot 1 oak");
+        checkEq(2, opsMax.readSlot(2).count, "CRAFT_ALL slot 1 count=2");
+
+        // Mixed countPerCraft exercises the weighted backtracking path.
+        RecipeSlot[] weighted = new RecipeSlot[] {
+            RecipeSlot.anyOf(0, new long[] {ITEM_OAK_PLANKS, ITEM_BIRCH_PLANKS}, 2),
+            RecipeSlot.anyOf(1, new long[] {ITEM_OAK_PLANKS, ITEM_SPRUCE_PLANKS}, 1)
+        };
+        FakeMenuOps opsWeighted = new FakeMenuOps(46, 0);
+        opsWeighted.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 2, 64));
+        opsWeighted.set(11, SlotSnapshot.of(ITEM_BIRCH_PLANKS, 2, 64));
+        TransferResult resWeighted = VanillaJeiTransferBridge.executeTransfer(
+            opsWeighted, VanillaMenuLayout.CRAFTING, TransferRequest.of(67, TransferMode.CRAFT_ONE, 2, 1, false), weighted);
+        checkEq(JeiTransferStatus.OK, resWeighted.status, "weighted overlapping anyOf succeeds");
+        checkEq(ITEM_BIRCH_PLANKS, opsWeighted.readSlot(1).itemHash, "weighted slot 0 gets birch");
+        checkEq(2, opsWeighted.readSlot(1).count, "weighted slot 0 count=2");
+        checkEq(ITEM_OAK_PLANKS, opsWeighted.readSlot(2).itemHash, "weighted slot 1 gets oak");
+        checkEq(1, opsWeighted.readSlot(2).count, "weighted slot 1 count=1");
+        checkEq(1, opsWeighted.readSlot(10).count, "weighted leaves 1 oak in inventory");
+
+        // Pre-filled later slot must have its top-up reserved before filling an earlier empty anyOf slot.
+        FakeMenuOps opsPinned = new FakeMenuOps(46, 0);
+        opsPinned.set(2, SlotSnapshot.of(ITEM_OAK_PLANKS, 1, 64));
+        opsPinned.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 2, 64));
+        opsPinned.set(11, SlotSnapshot.of(ITEM_BIRCH_PLANKS, 2, 64));
+        TransferResult resPinned = VanillaJeiTransferBridge.executeTransfer(
+            opsPinned, VanillaMenuLayout.CRAFTING, TransferRequest.of(68, TransferMode.CRAFT_ALL, 2, 1, false), pair);
+        checkEq(JeiTransferStatus.OK, resPinned.status, "pinned slot reservation succeeds for batch 2");
+        checkEq(2, resPinned.craftCount, "pinned slot reservation craftCount=2");
+        checkEq(ITEM_BIRCH_PLANKS, opsPinned.readSlot(1).itemHash, "empty slot 0 gets birch");
+        checkEq(2, opsPinned.readSlot(1).count, "empty slot 0 count=2");
+        checkEq(ITEM_OAK_PLANKS, opsPinned.readSlot(2).itemHash, "pinned slot 1 keeps oak");
+        checkEq(2, opsPinned.readSlot(2).count, "pinned slot 1 topped up to 2");
+
+        // Exact (any meta) followed by exactWithMeta must reassign when metadata-bearing stack comes first.
+        RecipeSlot[] metaPair = new RecipeSlot[] {
+            RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1),
+            RecipeSlot.exactWithMeta(1, ITEM_OAK_PLANKS, 1, 7)
+        };
+        FakeMenuOps opsMeta = new FakeMenuOps(46, 0);
+        opsMeta.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 1, 64, 7));
+        opsMeta.set(11, SlotSnapshot.of(ITEM_OAK_PLANKS, 1, 64, 0));
+        TransferResult resMeta = VanillaJeiTransferBridge.executeTransfer(
+            opsMeta, VanillaMenuLayout.CRAFTING, TransferRequest.of(69, TransferMode.CRAFT_ONE, 2, 1, false), metaPair);
+        checkEq(JeiTransferStatus.OK, resMeta.status, "exact plus exactWithMeta succeeds");
+        checkEq(0, opsMeta.readSlot(1).metaId, "any-meta slot gets meta=0");
+        checkEq(7, opsMeta.readSlot(2).metaId, "exactWithMeta slot gets meta=7");
+
+        // Genuinely impossible overlapping recipe keeps MISSING_INGREDIENTS, greedy mask, and zero writes.
+        FakeMenuOps opsMiss = new FakeMenuOps(46, 0);
+        opsMiss.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 1, 64));
+        opsMiss.set(11, SlotSnapshot.of(ITEM_DIRT, 1, 64));
+        TransferResult resMiss = VanillaJeiTransferBridge.executeTransfer(
+            opsMiss, VanillaMenuLayout.CRAFTING, TransferRequest.of(70, TransferMode.CRAFT_ONE, 2, 1, false), pair);
+        checkEq(JeiTransferStatus.MISSING_INGREDIENTS, resMiss.status, "impossible overlap reports missing");
+        checkEq(1L << 1, resMiss.missingMask, "impossible overlap preserves missing mask");
+        checkEq(1, resMiss.firstMissingIndex, "impossible overlap preserves firstMissingIndex");
+        checkEq(1, resMiss.missingCount, "impossible overlap preserves missingCount");
+        checkEq(0, opsMiss.writeCalls, "impossible overlap performs zero writes");
+
+        // Impossible weighted recipe returns MISSING_INGREDIENTS cleanly.
+        RecipeSlot[] weightedMiss = new RecipeSlot[] {
+            RecipeSlot.anyOf(0, new long[] {ITEM_OAK_PLANKS, ITEM_BIRCH_PLANKS}, 2),
+            RecipeSlot.anyOf(1, new long[] {ITEM_OAK_PLANKS, ITEM_SPRUCE_PLANKS}, 1),
+            RecipeSlot.anyOf(2, new long[] {ITEM_OAK_PLANKS, ITEM_SPRUCE_PLANKS}, 1)
+        };
+        FakeMenuOps opsWMiss = new FakeMenuOps(46, 0);
+        opsWMiss.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 2, 64));
+        opsWMiss.set(11, SlotSnapshot.of(ITEM_BIRCH_PLANKS, 1, 64));
+        TransferResult resWMiss = VanillaJeiTransferBridge.executeTransfer(
+            opsWMiss, VanillaMenuLayout.CRAFTING, TransferRequest.of(71, TransferMode.CRAFT_ONE, 3, 1, false), weightedMiss);
+        checkEq(JeiTransferStatus.MISSING_INGREDIENTS, resWMiss.status, "impossible weighted overlap reports missing");
+        checkEq(0, opsWMiss.writeCalls, "impossible weighted overlap performs zero writes");
+    }
+
+    private static void testInputDpiCursorRescaleOnViewportChange() {
+        InputDpiNormalizer norm = new InputDpiNormalizer();
+        // Before any mouse input, viewport changes keep cursor at (0, 0).
+        norm.updateGlfwViewport(800, 600, 800, 600, 1);
+        checkEq(Float.floatToIntBits(0.0f), Float.floatToIntBits(norm.getCurrentMouse().x), "initial cursor x");
+        checkEq(Float.floatToIntBits(0.0f), Float.floatToIntBits(norm.getCurrentMouse().y), "initial cursor y");
+
+        // Changing framebuffer DPI from 1x to 2x without a mouse move rescales the cursor.
+        norm.updateGlfwMouse(400.0, 300.0);
+        checkEq(Float.floatToIntBits(400.0f), Float.floatToIntBits(norm.getCurrentMouse().x), "1x cursor x");
+        checkEq(Float.floatToIntBits(300.0f), Float.floatToIntBits(norm.getCurrentMouse().y), "1x cursor y");
+        norm.updateGlfwViewport(1600, 1200, 800, 600, 1);
+        checkEq(Float.floatToIntBits(800.0f), Float.floatToIntBits(norm.getCurrentMouse().x), "2x cursor x");
+        checkEq(Float.floatToIntBits(600.0f), Float.floatToIntBits(norm.getCurrentMouse().y), "2x cursor y");
+
+        ByteBuffer frame = ByteBuffer.allocate(InputDpiNormalizer.MIN_HOST_FRAME_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        norm.writeToHostFrame(frame, 0);
+        checkEq(Float.floatToIntBits(800.0f), Float.floatToIntBits(frame.getFloat(InputDpiNormalizer.HF_MOUSE_X)),
+            "HostFrame mouse x after DPI change");
+        checkEq(Float.floatToIntBits(600.0f), Float.floatToIntBits(frame.getFloat(InputDpiNormalizer.HF_MOUSE_Y)),
+            "HostFrame mouse y after DPI change");
+
+        // Temporary shrink clamps; restoring viewport recomputes from retained raw GLFW coordinates.
+        norm.updateGlfwViewport(200, 150, 200, 150, 1);
+        checkEq(Float.floatToIntBits(199.0f), Float.floatToIntBits(norm.getCurrentMouse().x), "clamped cursor x");
+        checkEq(Float.floatToIntBits(149.0f), Float.floatToIntBits(norm.getCurrentMouse().y), "clamped cursor y");
+        norm.updateGlfwViewport(1600, 1200, 800, 600, 1);
+        checkEq(Float.floatToIntBits(800.0f), Float.floatToIntBits(norm.getCurrentMouse().x), "restored cursor x");
+        checkEq(Float.floatToIntBits(600.0f), Float.floatToIntBits(norm.getCurrentMouse().y), "restored cursor y");
+
+        // reset() clears retained raw coordinates so later viewport updates stay at (0, 0).
+        norm.reset();
+        norm.updateGlfwViewport(1600, 1200, 800, 600, 1);
+        checkEq(Float.floatToIntBits(0.0f), Float.floatToIntBits(norm.getCurrentMouse().x), "reset cursor x");
+        checkEq(Float.floatToIntBits(0.0f), Float.floatToIntBits(norm.getCurrentMouse().y), "reset cursor y");
+
+        // LWJGL 2 pixel-scale change also recomputes from retained raw bottom-up coordinates.
+        norm.updateLwjgl2Viewport(800, 600, 1.0f, 1);
+        norm.updateLwjgl2Mouse(400, 299);
+        checkEq(Float.floatToIntBits(400.0f), Float.floatToIntBits(norm.getCurrentMouse().x), "lwjgl2 1x x");
+        checkEq(Float.floatToIntBits(300.0f), Float.floatToIntBits(norm.getCurrentMouse().y), "lwjgl2 1x y");
+        norm.updateLwjgl2Viewport(800, 600, 2.0f, 1);
+        checkEq(Float.floatToIntBits(800.0f), Float.floatToIntBits(norm.getCurrentMouse().x), "lwjgl2 2x x");
+        checkEq(Float.floatToIntBits(600.0f), Float.floatToIntBits(norm.getCurrentMouse().y), "lwjgl2 2x y");
+    }
+
+    public static final class FakeKb17Binding {
+        static int resetCalls;
+        final String desc;
+        int code;
+
+        public FakeKb17Binding(String desc, int code, String category) {
+            this.desc = desc;
+            this.code = code;
+        }
+
+        public String getKeyDescription() { return desc; }
+        public int getKeyCode() { return code; }
+        public static void resetKeyBindingArrayAndHash() { resetCalls++; }
+    }
+
+    public static final class FakeKb17Settings {
+        public FakeKb17Binding[] keyBindings = new FakeKb17Binding[0];
+    }
+
+    private static void testKeybindKeypadEnter1710RoundTrip() throws Exception {
+        checkEq(0x9C, HostKeybindBridge.glfwToLwjgl2Key(335), "GLFW KPEnter 335 -> LWJGL2 0x9C");
+        checkEq(335, HostKeybindBridge.lwjgl2ToGlfwKey(0x9C), "LWJGL2 0x9C -> GLFW KPEnter 335");
+
+        FakeKb17Binding.resetCalls = 0;
+        FakeKb17Settings settings = new FakeKb17Settings();
+        String base = "com/marrow/hostcore/VanillaJeiTransferBridgeTest$";
+        SymbolTable syms = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10, Arrays.asList(
+            clsEntry("net/minecraft/client/settings/GameSettings", base + "FakeKb17Settings"),
+            clsEntry("net/minecraft/client/settings/KeyBinding", base + "FakeKb17Binding"),
+            fldEntry("net/minecraft/client/settings/GameSettings", "keyBindings", "keyBindings",
+                "[L" + base + "FakeKb17Binding;"),
+            mthEntry("net/minecraft/client/settings/KeyBinding", "getKeyDescription", "()Ljava/lang/String;",
+                "getKeyDescription", "()Ljava/lang/String;"),
+            mthEntry("net/minecraft/client/settings/KeyBinding", "getKeyCode", "()I",
+                "getKeyCode", "()I"),
+            mthEntry("net/minecraft/client/settings/KeyBinding", "resetKeyBindingArrayAndHash", "()V",
+                "resetKeyBindingArrayAndHash", "()V")
+        )));
+        List<HostKeybindBridge.KeybindSpec> specs = Collections.singletonList(
+            new HostKeybindBridge.KeybindSpec("jei:kp_enter", "JEI", 335, 0, 1));
+        int added = HostKeybindBridge.registerKeybinds(
+            HostAbi.MC_1_7_10, settings, specs, syms, VanillaJeiTransferBridgeTest.class.getClassLoader(), null);
+        checkEq(1, added, "1.7.10 registers KPEnter keybind");
+        checkEq(1, FakeKb17Binding.resetCalls, "1.7.10 resets keybinding table once");
+        checkEq(0x9C, settings.keyBindings[0].code, "1.7.10 stores LWJGL2 KEY_NUMPADENTER 0x9C");
+        checkEq(335, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, settings.keyBindings[0], syms),
+            "1.7.10 reads KPEnter back as GLFW 335");
+        settings.keyBindings[0].code = 0x1C;
+        checkEq(257, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, settings.keyBindings[0], syms),
+            "1.7.10 reads main Enter back as GLFW 257");
+        settings.keyBindings[0].code = 0x9C;
+        checkEq(335, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, settings.keyBindings[0], syms),
+            "1.7.10 reads rebound KPEnter back as GLFW 335");
     }
 
     private static void testValidationReachRevisionAndTargetGuards() {

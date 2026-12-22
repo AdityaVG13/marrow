@@ -1305,7 +1305,7 @@ public final class HostKeybindBridge {
         t[0x3B] = 290; t[0x3C] = 291; t[0x3D] = 292; t[0x3E] = 293; t[0x3F] = 294; // F1..F5
         t[0x40] = 295; t[0x41] = 296; t[0x42] = 297; t[0x43] = 298; t[0x44] = 299; // F6..F10
         t[0x57] = 300; t[0x58] = 301; // F11, F12
-        t[0x9D] = 345; t[0xB8] = 346; // RCtrl, RAlt
+        t[0x9C] = 335; t[0x9D] = 345; t[0xB8] = 346; // KPEnter, RCtrl, RAlt
         t[0xC7] = 268; t[0xC8] = 265; t[0xC9] = 266; // Home, Up, PageUp
         t[0xCB] = 263; t[0xCD] = 262; // Left, Right
         t[0xCF] = 269; t[0xD0] = 264; t[0xD1] = 267; // End, Down, PageDown

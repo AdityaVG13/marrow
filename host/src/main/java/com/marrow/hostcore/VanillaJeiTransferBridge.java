@@ -2253,10 +2253,401 @@ public final class VanillaJeiTransferBridge {
                     out.missingCount++;
                 }
                 if (stopOnFirst) {
-                    return;
+                    break;
                 }
             }
         }
+        if (out.missingCount > 0) {
+            tryFillBatchWithAlternatives(
+                ops, layout, tracked, base, slots, targetSlots, order, batchK, trial, missingFlags, out);
+        }
+    }
+
+    private static final int MAX_BACKTRACK_ASSIGN_NODES = 65_536;
+
+    /**
+     * Retries a failed batch by reserving requirements for pre-filled input slots first and then
+     * searching for a complete assignment of stackable player-inventory groups to empty slots.
+     * Leaves {@code trial}, {@code missingFlags}, and {@code out} untouched when no complete
+     * assignment exists so greedy missing-slot diagnostics and partial-ghost previews are preserved.
+     */
+    private static void tryFillBatchWithAlternatives(
+        MenuOps ops,
+        VanillaMenuLayout layout,
+        int[] tracked,
+        SimSlot[] base,
+        RecipeSlot[] slots,
+        int[] targetSlots,
+        int[] order,
+        int batchK,
+        SimSlot[] trial,
+        boolean[] missingFlags,
+        BatchOutcome out
+    ) {
+        if (batchK <= 0) {
+            return;
+        }
+        final int invStart = layout.playerInvStart();
+        final int invEnd = layout.playerInvEnd();
+        final List<SlotSnapshot> groupReps = new ArrayList<SlotSnapshot>(16);
+        final long[] groupAvail = new long[Math.max(0, invEnd - invStart + 1)];
+        for (int p = invStart; p <= invEnd; p++) {
+            SimSlot ps = base[p];
+            if (ps.isEmpty() || !ops.mayPickup(p)) {
+                continue;
+            }
+            int g = findStackableGroup(ops, groupReps, ps.template);
+            if (g < 0) {
+                g = groupReps.size();
+                groupReps.add(ps.template);
+            }
+            groupAvail[g] += ps.count;
+        }
+        final int groupCount = groupReps.size();
+        if (groupCount == 0) {
+            return;
+        }
+
+        final long kLong = batchK;
+        final int[] emptyOrderIdx = new int[order.length];
+        final int[] emptyTid = new int[order.length];
+        final long[] emptyNeed = new long[order.length];
+        int emptyCount = 0;
+        for (int oi = 0; oi < order.length; oi++) {
+            int ri = order[oi];
+            RecipeSlot rs = slots[ri];
+            int tid = targetSlots[ri];
+            long need = (long) rs.countPerCraft * kLong;
+            if (need <= 0L || need > Integer.MAX_VALUE) {
+                return;
+            }
+            SimSlot cur = base[tid];
+            if (!cur.isEmpty()) {
+                long have = cur.count;
+                if (have < need) {
+                    int cap = effectiveSlotCap(ops, tid, cur.template);
+                    long extra = need - have;
+                    if (need > cap) {
+                        return;
+                    }
+                    int g = findStackableGroup(ops, groupReps, cur.template);
+                    if (g < 0 || groupAvail[g] < extra) {
+                        return;
+                    }
+                    groupAvail[g] -= extra;
+                }
+            } else {
+                emptyOrderIdx[emptyCount] = oi;
+                emptyTid[emptyCount] = tid;
+                emptyNeed[emptyCount] = need;
+                emptyCount++;
+            }
+        }
+        if (emptyCount == 0) {
+            return;
+        }
+
+        final int[][] cands = new int[emptyCount][];
+        final int[] tmpCands = new int[groupCount];
+        boolean allEqualNeed = true;
+        final long firstNeed = emptyNeed[0];
+        for (int u = 0; u < emptyCount; u++) {
+            RecipeSlot rs = slots[order[emptyOrderIdx[u]]];
+            int tid = emptyTid[u];
+            long need = emptyNeed[u];
+            if (need != firstNeed) {
+                allEqualNeed = false;
+            }
+            int cnt = 0;
+            for (int g = 0; g < groupCount; g++) {
+                if (groupAvail[g] < need) {
+                    continue;
+                }
+                SlotSnapshot rep = groupReps.get(g);
+                if (rs.matches(rep) && ops.mayPlace(tid, rep)
+                    && effectiveSlotCap(ops, tid, rep) >= need) {
+                    tmpCands[cnt++] = g;
+                }
+            }
+            if (cnt == 0) {
+                return;
+            }
+            cands[u] = Arrays.copyOf(tmpCands, cnt);
+        }
+
+        final int[] assigned = new int[emptyCount];
+        Arrays.fill(assigned, -1);
+        final boolean solved = allEqualNeed
+            ? solveUniformSlotAssignment(emptyCount, groupCount, groupAvail, firstNeed, cands, assigned)
+            : solveWeightedSlotAssignment(emptyCount, groupCount, groupAvail, emptyNeed, cands, assigned);
+        if (!solved) {
+            return;
+        }
+
+        copySimSlots(tracked, base, trial);
+        for (int oi = 0; oi < order.length; oi++) {
+            int ri = order[oi];
+            int tid = targetSlots[ri];
+            SimSlot cur = trial[tid];
+            if (!cur.isEmpty()) {
+                long need = (long) slots[ri].countPerCraft * kLong;
+                if (cur.count < need) {
+                    pullStackableFromPlayer(ops, layout, trial, cur.template, (int) (need - cur.count));
+                    cur.count = (int) need;
+                }
+            }
+        }
+        for (int u = 0; u < emptyCount; u++) {
+            int tid = emptyTid[u];
+            int need = (int) emptyNeed[u];
+            SlotSnapshot chosen = groupReps.get(assigned[u]);
+            pullStackableFromPlayer(ops, layout, trial, chosen, need);
+            trial[tid].set(chosen, need);
+        }
+        Arrays.fill(missingFlags, false);
+        out.firstMissing = -1;
+        out.missingMask = 0L;
+        out.missingCount = 0;
+    }
+
+    private static int findStackableGroup(MenuOps ops, List<SlotSnapshot> reps, SlotSnapshot template) {
+        for (int i = 0; i < reps.size(); i++) {
+            if (ops.canStackTogether(reps.get(i), template)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean solveUniformSlotAssignment(
+        int emptyCount,
+        int groupCount,
+        long[] groupAvail,
+        long need,
+        int[][] cands,
+        int[] assigned
+    ) {
+        final int[] cap = new int[groupCount];
+        final int[] used = new int[groupCount];
+        final int[][] owner = new int[groupCount][];
+        for (int g = 0; g < groupCount; g++) {
+            int c = (int) Math.min((long) emptyCount, groupAvail[g] / need);
+            cap[g] = c;
+            if (c > 0) {
+                owner[g] = new int[c];
+            }
+        }
+        final int[] visited = new int[groupCount];
+        for (int u = 0; u < emptyCount; u++) {
+            if (!kuhnAugment(u, u + 1, cands, cap, used, owner, visited, assigned)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean kuhnAugment(
+        int u,
+        int stamp,
+        int[][] cands,
+        int[] cap,
+        int[] used,
+        int[][] owner,
+        int[] visited,
+        int[] assigned
+    ) {
+        int[] list = cands[u];
+        for (int i = 0; i < list.length; i++) {
+            int g = list[i];
+            if (used[g] < cap[g]) {
+                owner[g][used[g]++] = u;
+                assigned[u] = g;
+                return true;
+            }
+        }
+        for (int i = 0; i < list.length; i++) {
+            int g = list[i];
+            if (visited[g] == stamp) {
+                continue;
+            }
+            visited[g] = stamp;
+            int count = used[g];
+            int[] members = owner[g];
+            for (int k = 0; k < count; k++) {
+                int prev = members[k];
+                if (kuhnAugment(prev, stamp, cands, cap, used, owner, visited, assigned)) {
+                    members[k] = u;
+                    assigned[u] = g;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean solveWeightedSlotAssignment(
+        int emptyCount,
+        int groupCount,
+        long[] groupAvail,
+        long[] emptyNeed,
+        int[][] cands,
+        int[] assigned
+    ) {
+        final boolean useMask = emptyCount <= 63;
+        final long[] groupSlotMask = new long[groupCount];
+        if (useMask) {
+            for (int u = 0; u < emptyCount; u++) {
+                long bit = 1L << u;
+                int[] list = cands[u];
+                for (int i = 0; i < list.length; i++) {
+                    groupSlotMask[list[i]] |= bit;
+                }
+            }
+        }
+        final long[] remaining = groupAvail.clone();
+        final boolean[] done = new boolean[emptyCount];
+        final int[] budget = new int[] { MAX_BACKTRACK_ASSIGN_NODES };
+        final long[] triedMask = useMask ? new long[emptyCount * groupCount] : null;
+        final long[] triedCap = useMask ? new long[emptyCount * groupCount] : null;
+        return backtrackWeighted(
+            0, emptyCount, groupCount, remaining, emptyNeed, cands,
+            useMask, groupSlotMask, done, assigned, budget, triedMask, triedCap);
+    }
+
+    private static boolean backtrackWeighted(
+        int depth,
+        int emptyCount,
+        int groupCount,
+        long[] remaining,
+        long[] emptyNeed,
+        int[][] cands,
+        boolean useMask,
+        long[] groupSlotMask,
+        boolean[] done,
+        int[] assigned,
+        int[] budget,
+        long[] triedMask,
+        long[] triedCap
+    ) {
+        if (depth == emptyCount) {
+            return true;
+        }
+        if (budget[0] <= 0) {
+            return false;
+        }
+        budget[0]--;
+
+        int bestSlot = -1;
+        int bestOptions = Integer.MAX_VALUE;
+        long totalDemand = 0L;
+        long unassignedMask = 0L;
+        for (int u = 0; u < emptyCount; u++) {
+            if (done[u]) {
+                continue;
+            }
+            if (useMask) {
+                unassignedMask |= (1L << u);
+            }
+            long need = emptyNeed[u];
+            totalDemand += need;
+            int opts = 0;
+            int[] list = cands[u];
+            for (int i = 0; i < list.length; i++) {
+                if (remaining[list[i]] >= need) {
+                    opts++;
+                }
+            }
+            if (opts == 0) {
+                return false;
+            }
+            if (opts < bestOptions) {
+                bestOptions = opts;
+                bestSlot = u;
+            }
+        }
+
+        if (useMask) {
+            long totalUsable = 0L;
+            for (int g = 0; g < groupCount; g++) {
+                long mask = groupSlotMask[g] & unassignedMask;
+                if (mask == 0L) {
+                    continue;
+                }
+                long rem = remaining[g];
+                long maxDemand = 0L;
+                long m = mask;
+                while (m != 0L) {
+                    long nu = emptyNeed[Long.numberOfTrailingZeros(m)];
+                    if (rem >= nu) {
+                        maxDemand += nu;
+                    }
+                    m &= m - 1L;
+                }
+                if (maxDemand > 0L) {
+                    totalUsable += Math.min(rem, maxDemand);
+                }
+            }
+            if (totalUsable < totalDemand) {
+                return false;
+            }
+        }
+
+        final int u = bestSlot;
+        final long need = emptyNeed[u];
+        final int[] list = cands[u];
+        final int baseOff = depth * groupCount;
+        int triedCount = 0;
+        done[u] = true;
+        for (int i = 0; i < list.length; i++) {
+            int g = list[i];
+            long rem = remaining[g];
+            if (rem < need) {
+                continue;
+            }
+            long activeMask = 0L;
+            long cappedRem = rem;
+            if (useMask) {
+                activeMask = groupSlotMask[g] & unassignedMask;
+                long maxDemand = 0L;
+                long m = activeMask;
+                while (m != 0L) {
+                    maxDemand += emptyNeed[Long.numberOfTrailingZeros(m)];
+                    m &= m - 1L;
+                }
+                if (cappedRem > maxDemand) {
+                    cappedRem = maxDemand;
+                }
+                boolean duplicate = false;
+                for (int t = 0; t < triedCount; t++) {
+                    if (triedMask[baseOff + t] == activeMask && triedCap[baseOff + t] == cappedRem) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) {
+                    continue;
+                }
+            }
+            remaining[g] = rem - need;
+            assigned[u] = g;
+            if (backtrackWeighted(
+                depth + 1, emptyCount, groupCount, remaining, emptyNeed, cands,
+                useMask, groupSlotMask, done, assigned, budget, triedMask, triedCap)) {
+                return true;
+            }
+            remaining[g] = rem;
+            assigned[u] = -1;
+            if (budget[0] <= 0) {
+                break;
+            }
+            if (useMask) {
+                triedMask[baseOff + triedCount] = activeMask;
+                triedCap[baseOff + triedCount] = cappedRem;
+                triedCount++;
+            }
+        }
+        done[u] = false;
+        return false;
     }
 
     private static SlotSnapshot pickCandidate(
