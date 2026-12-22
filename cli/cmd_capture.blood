@@ -624,7 +624,8 @@ pub fn build_vp9_ffmpeg_argv(in_path: str, out_path: str) -> Vec<str> {
 }
 
 /// Builds the Pareto-frontier `ffmpeg` argument list for VP9 WebM, optionally muxing
-/// a silent OpenAL Soft WAV track (`-i <audio_path> -c:a libopus -b:a 96k -shortest`).
+/// a silent OpenAL Soft WAV track (`-i <audio_path> -map 0:v:0 -map 1:a:0 -c:a libopus -b:a 96k -shortest`).
+/// Explicit stream mapping ensures the requested WAV replaces any audio stream embedded in `in_path`.
 /// When `audio_path` is empty, emits `-an`. Returns an empty `Vec<str>` if any path is unsafe.
 pub fn build_vp9_with_audio_ffmpeg_argv(in_path: str, out_path: str, audio_path: str) -> Vec<str> {
     if !is_safe_ffmpeg_path(in_path) || !is_safe_ffmpeg_path(out_path) {
@@ -634,7 +635,7 @@ pub fn build_vp9_with_audio_ffmpeg_argv(in_path: str, out_path: str, audio_path:
     if has_audio && !is_safe_ffmpeg_path(audio_path) {
         return []
     }
-    let args: Vec<str> = Vec.with_capacity<str>(26u64)
+    let args: Vec<str> = Vec.with_capacity<str>(30u64)
     args.push("-hide_banner")
     args.push("-loglevel")
     args.push("error")
@@ -644,6 +645,10 @@ pub fn build_vp9_with_audio_ffmpeg_argv(in_path: str, out_path: str, audio_path:
     if has_audio {
         args.push("-i")
         args.push(audio_path.clone())
+        args.push("-map")
+        args.push("0:v:0")
+        args.push("-map")
+        args.push("1:a:0")
     } else {
         args.push("-an")
     }
@@ -942,6 +947,62 @@ pub fn decode_mvid_file_to_rgba_file(
     } catch {
         std.sys.IoError { .. } => return .Err("failed to create temp RGBA file '${out_rgba_path}'"),
     }
+    match cap_stream_mvid_frames_to_fd(raw.view_of(), hdr, move fd, out_rgba_path) {
+        .Ok { value } => .Ok(value),
+        .Err { error } => {
+            fs_remove_quiet(out_rgba_path)
+            .Err(move error)
+        },
+    }
+}
+
+priv linear struct CapReservedTempRgba {
+    priv path: str
+    priv fd: std.os.Fd
+}
+
+priv fn cap_reserve_temp_rgba(out_path: str) -> Result<CapReservedTempRgba, str> needs { std.sys.Fs } {
+    let parent: str = pparent(out_path)
+    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+        return .Err("failed to create output directory '${parent}'")
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed("encode-web-rgba")
+    let pid_u64: u64 = if pid < 0i32 { 0u64 } else { pid.to_u64() }
+    let attempt: u64 = 0u64
+    while attempt < 256u64 {
+        let nonce: u64 = seed ^ attempt
+        let cand: str = "${out_path}.tmp.${pid_u64}.${nonce}.rgba"
+        if !is_safe_ffmpeg_path(cand) {
+            return .Err("unsafe temp RGBA path '${cand}'")
+        }
+        let opened: Result<std.os.Fd, std.sys.IoKind> = try {
+            .Ok(std.sys.Fs.open(cand, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match move opened {
+            .Ok { value } => return .Ok(CapReservedTempRgba {
+                path: move cand,
+                fd: move value,
+            }),
+            .Err { error } => {
+                if error == std.sys.IoKind.Exists {
+                    attempt += 1u64
+                    continue
+                }
+                return .Err("failed to create temp RGBA file '${cand}'")
+            },
+        }
+    }
+    .Err("failed to reserve unique temp RGBA file for '${out_path}'")
+}
+
+priv fn cap_stream_mvid_frames_to_fd(
+    raw: [u8],
+    hdr: video.MvidHeader,
+    move fd: std.os.Fd,
+    out_rgba_path: str,
+) -> Result<MvidDecodedInfo, str> needs { std.sys.Fs } {
     let expected_px: u64 = hdr.width.to_u64() * hdr.height.to_u64()
     let count: u64 = hdr.frame_count.to_u64()
     let pos: u64 = video.MVID_HEADER_BYTES
@@ -949,7 +1010,7 @@ pub fn decode_mvid_file_to_rgba_file(
     let loop_err: str = ""
     let i: u64 = 0u64
     while i < count {
-        let dec: video.DecodedMvidFrame = match cap_decode_frame_res(raw.view_of(), pos, expected_px, video.MAX_FRAME_PIXELS, i) {
+        let dec: video.DecodedMvidFrame = match cap_decode_frame_res(raw, pos, expected_px, video.MAX_FRAME_PIXELS, i) {
             .Ok { value } => move value,
             .Err { error } => {
                 loop_err = move error
@@ -980,11 +1041,9 @@ pub fn decode_mvid_file_to_rgba_file(
         std.sys.IoError { .. } => false,
     }
     if loop_err.len() > 0u64 {
-        fs_remove_quiet(out_rgba_path)
         return .Err(move loop_err)
     }
     if !close_ok {
-        fs_remove_quiet(out_rgba_path)
         return .Err("failed closing temp RGBA file '${out_rgba_path}'")
     }
     .Ok(MvidDecodedInfo {
@@ -1007,7 +1066,7 @@ priv fn cap_format_size_arg(width: u32, height: u32) -> str {
 
 /// Builds the Pareto-frontier `ffmpeg` argument list for encoding a raw RGBA8 file into VP9 WebM.
 /// Emits `-vf vflip` when `flip_y` is `true` (bottom-up OpenGL rows). Muxes `audio_path` via
-/// Opus 96k (`-shortest`) when non-empty; otherwise emits `-an`.
+/// `-map 0:v:0 -map 1:a:0` and Opus 96k (`-shortest`) when non-empty; otherwise emits `-an`.
 /// Returns an empty `Vec<str>` if any path is unsafe or `width`, `height`, or `fps` is zero.
 pub fn build_raw_rgba_vp9_ffmpeg_argv(
     raw_path: str,
@@ -1028,7 +1087,7 @@ pub fn build_raw_rgba_vp9_ffmpeg_argv(
     if has_audio && !is_safe_ffmpeg_path(audio_path) {
         return []
     }
-    let args: Vec<str> = Vec.with_capacity<str>(36u64)
+    let args: Vec<str> = Vec.with_capacity<str>(40u64)
     args.push("-hide_banner")
     args.push("-loglevel")
     args.push("error")
@@ -1046,6 +1105,10 @@ pub fn build_raw_rgba_vp9_ffmpeg_argv(
     if has_audio {
         args.push("-i")
         args.push(audio_path.clone())
+        args.push("-map")
+        args.push("0:v:0")
+        args.push("-map")
+        args.push("1:a:0")
     }
     if flip_y {
         args.push("-vf")
@@ -1587,18 +1650,32 @@ priv fn cap_run_encode_web(
     if audio_path.len() > 0u64 && !fs_exists(audio_path) {
         return .Err("audio file not found: ${audio_path}")
     }
-    let tmp_rgba: str = out_path.clone()
-    tmp_rgba.push(".tmp.rgba")
     if is_webm {
         if frame_opt is .Some {
             return .Err("--frame is only supported for .mvid -> .webp poster extraction")
         }
-        let info: MvidDecodedInfo = match decode_mvid_file_to_rgba_file(in_path, tmp_rgba) {
+        let raw: Vec<u8> = match cap_read_mvid_checked(in_path) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+        let hdr: video.MvidHeader = match decode_mvid_validate_header(
+            raw.view_of(),
+            video.MAX_FRAME_PIXELS,
+            MVID_MAX_FRAMES,
+            MVID_MAX_DECODED_BYTES,
+        ) {
             .Ok { value } => value,
-            .Err { error } => {
-                fs_remove_quiet(tmp_rgba)
-                return .Err(move error)
-            },
+            .Err { error } => return .Err(move error),
+        }
+        let reserved: CapReservedTempRgba = match cap_reserve_temp_rgba(out_path) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
+        }
+        let CapReservedTempRgba { path: tmp_rgba, fd: tmp_fd } = move reserved
+        defer fs_remove_quiet(tmp_rgba)
+        let info: MvidDecodedInfo = match cap_stream_mvid_frames_to_fd(raw.view_of(), hdr, move tmp_fd, tmp_rgba) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(move error),
         }
         let argv: Vec<str> = build_raw_rgba_vp9_ffmpeg_argv(
             tmp_rgba,
@@ -1610,12 +1687,9 @@ priv fn cap_run_encode_web(
             audio_path,
         )
         if argv.is_empty() {
-            fs_remove_quiet(tmp_rgba)
             return .Err("failed to build ffmpeg arguments for .mvid stream (${info.width}x${info.height} @ ${info.fps} fps)")
         }
-        let res: Result<(), str> = cap_exec_ffmpeg_argv(ffmpeg_bin, argv, out_path)
-        fs_remove_quiet(tmp_rgba)
-        return res
+        return cap_exec_ffmpeg_argv(ffmpeg_bin, argv, out_path)
     }
     // Poster WebP extraction from a single validated `.mvid` frame (default: middle frame).
     let raw: Vec<u8> = match cap_read_mvid_checked(in_path) {
@@ -1631,8 +1705,25 @@ priv fn cap_run_encode_web(
         .Ok { value } => move value,
         .Err { error } => return .Err(move error),
     }
-    if !fs_write_bytes(tmp_rgba, decoded.rgba.view_of()) {
-        fs_remove_quiet(tmp_rgba)
+    let reserved: CapReservedTempRgba = match cap_reserve_temp_rgba(out_path) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let CapReservedTempRgba { path: tmp_rgba, fd: tmp_fd } = move reserved
+    defer fs_remove_quiet(tmp_rgba)
+    let wrote_ok: bool = try {
+        std.sys.Fs.write_all(tmp_fd, decoded.rgba.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let closed_ok: bool = try {
+        std.sys.Fs.close(move tmp_fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote_ok || !closed_ok {
         return .Err("failed to write temp RGBA file '${tmp_rgba}'")
     }
     let flip_y: bool = (decoded.header.flags & video.MVID_FLAG_FLIP_Y) != 0u32
@@ -1645,12 +1736,9 @@ priv fn cap_run_encode_web(
         out_path,
     )
     if argv.is_empty() {
-        fs_remove_quiet(tmp_rgba)
         return .Err("failed to build ffmpeg arguments for .mvid poster")
     }
-    let res: Result<(), str> = cap_exec_ffmpeg_argv(ffmpeg_bin, argv, out_path)
-    fs_remove_quiet(tmp_rgba)
-    res
+    cap_exec_ffmpeg_argv(ffmpeg_bin, argv, out_path)
 }
 
 priv fn cap_strip_win_verbatim_prefix(p: str) -> str {
@@ -1818,7 +1906,6 @@ priv fn cap_execute_entry(
         }
         staged_video = pjoin(captures_dir, cap_rel)
         fs_remove_quiet(staged_video)
-        fs_remove_quiet(raw_out)
         cap_rel
     } else {
         raw_out.clone()
@@ -2054,8 +2141,8 @@ priv fn cap_print_encode_usage() needs { std.sys.Stdio } {
     out_line("usage: marrow encode-web <in.png|in.mp4|in.mvid> -o <out.webp|out.webm> [--audio <path.wav> | --audio-wav <path.wav>] [--frame <idx>] [--json]")
     out_line("  .webp  -c:v libwebp -quality 88 -compression_level 6 (for .mvid, extracts --frame <idx>, default middle)")
     out_line("  .webm  -an -c:v libvpx-vp9 -crf 28 -b:v 0 -row-mt 1 -deadline good -pix_fmt yuv420p")
-    out_line("  .mvid  validates MVID1 header + CRC-32, decodes PackBits RLE to <out>.tmp.rgba (adds -vf vflip when flip_y)")
-    out_line("  audio  with --audio <path.wav>: -i <path.wav> -c:a libopus -b:a 96k -shortest (WebM only)")
+    out_line("  .mvid  validates MVID1 header + CRC-32, decodes PackBits RLE to a unique <out>.tmp.<pid>.<nonce>.rgba scratch file (adds -vf vflip when flip_y)")
+    out_line("  audio  with --audio <path.wav>: -i <path.wav> -map 0:v:0 -map 1:a:0 -c:a libopus -b:a 96k -shortest (WebM only)")
     out_line("  tip    capture silently with ALSOFT_DRIVERS=wave ALSOFT_WAVE_OUT=<path.wav> (default ALSOFT_DRIVERS=null)")
     out_line("  -h, --help  show this help message")
 }
@@ -2745,4 +2832,186 @@ test "cmd_capture_http_path_and_arg_hardening" {
     assert !cap_is_safe_confined_rel_path("NUL.mvid")
     assert !cap_is_safe_confined_rel_path("clip.exe")
     assert !cap_is_safe_confined_rel_path("clip.mvid ")
+}
+
+priv fn cap_test_make_video_entry(move steps: Vec<CaptureStep>) -> CaptureEntry {
+    CaptureEntry {
+        slug: "first-weapon",
+        id: "crimson",
+        demo_index: 1u32,
+        mode: "single",
+        pane: "single",
+        kind: CaptureKind.Video,
+        seed: 1u64,
+        out_rel: "site/public/media/docs/first-weapon-crimson.webm",
+        target_path: "",
+        requires_tier: CaptureRequires.VideoRecord,
+        label: "Crimson clip",
+        note: "",
+        steps: move steps,
+    }
+}
+
+test "cmd_capture_failed_recapture_preserves_existing_raw_video" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemClock,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        let (pid, seed) = std.sys.Fs.temp_seed("cmd-capture-preserve")
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-cap-preserve-${pid}-${seed}")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        let game_dir: str = pjoin(base, "game")
+        let out_dir: str = pjoin(base, "out")
+        assert fs_mkdir_all(game_dir)
+        assert fs_mkdir_all(out_dir)
+
+        let raw_out: str = pjoin(out_dir, "first-weapon-crimson.mvid")
+        assert fs_write_text(raw_out, "previous-raw-recording")
+
+        let stale_staged: str = pjoin(pjoin(pjoin(game_dir, ".marrow"), "captures"), "first-weapon-crimson.mvid")
+        assert fs_write_text(stale_staged, "stale-staged-recording")
+
+        let ci: ControlInfo = ControlInfo {
+            port: 0u32,
+            token: "test-token",
+        }
+        let failing_step: CaptureStep = CaptureStep {
+            method: "POST",
+            path: "/act",
+            body_json: "{}",
+            save: "",
+            timeout_ms: 100u32,
+        }
+        let failing_steps: Vec<CaptureStep> = [failing_step]
+        let entry: CaptureEntry = cap_test_make_video_entry(move failing_steps)
+        assert cap_execute_entry(ci, game_dir, entry, out_dir, false, false, "", "") is .Err
+        assert !fs_exists(stale_staged)
+        assert fs_read_text(raw_out) == .Some("previous-raw-recording")
+
+        let no_steps: Vec<CaptureStep> = []
+        let empty_entry: CaptureEntry = cap_test_make_video_entry(move no_steps)
+        assert cap_execute_entry(ci, game_dir, empty_entry, out_dir, false, false, "", "") is .Err
+        assert fs_read_text(raw_out) == .Some("previous-raw-recording")
+
+        // Replacing the destination succeeds once a staged file is ready.
+        assert fs_write_text(stale_staged, "new-raw-recording")
+        assert cap_move_file(stale_staged, raw_out)
+        assert !fs_exists(stale_staged)
+        assert fs_read_text(raw_out) == .Some("new-raw-recording")
+    }
+}
+
+priv fn cap_test_count_rgba_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries: Vec<str> = fs_list_sorted_names(dir)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].ends_with(".rgba") {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+test "cmd_capture_encode_web_uses_unique_scratch_and_keeps_other_jobs_temp" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+    } {
+        let (pid, seed) = std.sys.Fs.temp_seed("cmd-capture-scratch")
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-cap-scratch-${pid}-${seed}")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+        assert fs_mkdir_all(base)
+
+        let out_webm: str = pjoin(base, "clip.webm")
+        let sentinel_webm: str = pjoin(base, "clip.webm.tmp.rgba")
+        assert fs_write_text(sentinel_webm, "other-job-webm")
+
+        let out_webp: str = pjoin(base, "poster.webp")
+        let sentinel_webp: str = pjoin(base, "poster.webp.tmp.rgba")
+        assert fs_write_text(sentinel_webp, "other-job-poster")
+
+        let missing: str = pjoin(base, "missing.mvid")
+        let bad_ffmpeg: str = pjoin(base, "no-such-ffmpeg-bin")
+
+        assert cap_run_encode_web(bad_ffmpeg, missing, out_webm, "", .None) is .Err
+        assert fs_read_text(sentinel_webm) == .Some("other-job-webm")
+        assert cap_test_count_rgba_files(base) == 2u64
+
+        assert cap_run_encode_web(bad_ffmpeg, missing, out_webp, "", .None) is .Err
+        assert fs_read_text(sentinel_webp) == .Some("other-job-poster")
+        assert cap_test_count_rgba_files(base) == 2u64
+
+        // Valid MVID1 stream and a CRC-corrupt copy that fails after reserving scratch.
+        let px: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        let frames: Vec<video.MvidFrame> = [video.MvidFrame {
+            frame_idx: 0u64,
+            pts_us: video.frame_pts_us(0u64, 30u32),
+            pixels: move px,
+        }]
+        let valid_bytes: Vec<u8> = try {
+            video.encode_mvid_stream(1u32, 1u32, 30u32, 0u32, frames.view_of())?
+        } catch {
+            _ => {
+                assert false
+                []
+            },
+        }
+        let valid_path: str = pjoin(base, "valid.mvid")
+        assert fs_write_bytes(valid_path, valid_bytes.view_of())
+
+        let corrupt_bytes: Vec<u8> = valid_bytes.clone()
+        let last_idx: u64 = corrupt_bytes.len() - 1u64
+        corrupt_bytes[last_idx] = corrupt_bytes[last_idx] ^ 0xFFu8
+        let corrupt_path: str = pjoin(base, "corrupt.mvid")
+        assert fs_write_bytes(corrupt_path, corrupt_bytes.view_of())
+
+        assert cap_run_encode_web(bad_ffmpeg, corrupt_path, out_webm, "", .None) is .Err
+        assert fs_read_text(sentinel_webm) == .Some("other-job-webm")
+        assert cap_test_count_rgba_files(base) == 2u64
+
+        assert cap_run_encode_web(bad_ffmpeg, valid_path, out_webm, "", .None) is .Err
+        assert fs_read_text(sentinel_webm) == .Some("other-job-webm")
+        assert cap_test_count_rgba_files(base) == 2u64
+
+        assert cap_run_encode_web(bad_ffmpeg, valid_path, out_webp, "", .Some(0u32)) is .Err
+        assert fs_read_text(sentinel_webp) == .Some("other-job-poster")
+        assert cap_test_count_rgba_files(base) == 2u64
+
+        // Two simultaneous reservations for the same output stay distinct and avoid the legacy name.
+        let r1: CapReservedTempRgba = match cap_reserve_temp_rgba(out_webm) {
+            .Ok { value } => move value,
+            .Err { .. } => {
+                assert false
+                return
+            },
+        }
+        let CapReservedTempRgba { path: p1, fd: fd1 } = move r1
+        std.sys.Fs.close_quiet(move fd1)
+        defer fs_remove_quiet(p1)
+
+        let r2: CapReservedTempRgba = match cap_reserve_temp_rgba(out_webm) {
+            .Ok { value } => move value,
+            .Err { .. } => {
+                assert false
+                return
+            },
+        }
+        let CapReservedTempRgba { path: p2, fd: fd2 } = move r2
+        std.sys.Fs.close_quiet(move fd2)
+        defer fs_remove_quiet(p2)
+
+        assert p1 != p2
+        assert p1 != sentinel_webm
+        assert p2 != sentinel_webm
+        assert fs_read_text(sentinel_webm) == .Some("other-job-webm")
+    }
 }

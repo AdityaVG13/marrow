@@ -48,7 +48,9 @@ public final class NativeShaderBridgeTest {
         testDeferredRuntimeApplyPreservesFullyResolvedStages();
         testFailedApplyStillDeliversLightingNotification();
         testBackendExceptionDrainsDeferredNotifications();
-        testReentrantSyncFrameQueuesUniformUploadAfterApply();        System.out.println("[NativeShaderBridgeTest] PASS (" + checks + " checks)");
+        testReentrantSyncFrameQueuesUniformUploadAfterApply();
+        testDeferredBindingChangesEachUploadIdenticalUniforms();
+        System.out.println("[NativeShaderBridgeTest] PASS (" + checks + " checks)");
     }
 
     private static void testSunPathRotationAndShadowMapResolution() {
@@ -1934,6 +1936,166 @@ public final class NativeShaderBridgeTest {
             }
             deleteRecursively(tmp1);
             deleteRecursively(tmp2);
+        }
+    }
+
+    private static void testDeferredBindingChangesEachUploadIdenticalUniforms() throws Exception {
+        Path tmp1 = Files.createTempDirectory("marrow-nsb-def-bind-1");
+        Path tmp2 = Files.createTempDirectory("marrow-nsb-def-bind-2");
+        Path tmp3 = Files.createTempDirectory("marrow-nsb-def-bind-3");
+        HostCoreRuntime rt1 = null;
+        HostCoreRuntime rt2 = null;
+        HostCoreRuntime rt3 = null;
+        try {
+            int[] progsA = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+            progsA[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 104;
+            int[] progsB = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+            progsB[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 205;
+
+            byte[] compOnlyOld = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            final byte[] stateA = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            final byte[] stateAClouds = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            final byte[] stateB = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            ShaderState.encode(true, NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED,
+                    1024, 0, 0, 0, null, compOnlyOld, 0);
+            ShaderState.encode(true, NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_SEPARATE_AO,
+                    2048, 14, 0, 0, progsA, stateA, 0);
+            ShaderState.encode(true,
+                    NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_SEPARATE_AO
+                            | NativeShaderBridge.FLAG_SUPPRESS_CLOUDS,
+                    2048, 14, 0, 0, progsA, stateAClouds, 0);
+            ShaderState.encode(true, NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_SEPARATE_AO,
+                    2048, 14, 0, 0, progsB, stateB, 0);
+
+            float[] proj = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f);
+            float[] mv = makeIdentity();
+
+            // (a) Two deferred syncFrame calls with different terrain programs and identical uniforms
+            //     must each upload once when the queue drains.
+            final MockBackend b1 = new MockBackend();
+            rt1 = new HostCoreRuntime(b1, tmp1, HostAbi.MC_1_21_1, true, false, false);
+            rt1.setGbufferGlCallbacksForTest(new NoopGl());
+            writeMat4(rt1.hostFrame(), HostAbi.HF_GBUFFER_PROJ, proj);
+            writeMat4(rt1.hostFrame(), HostAbi.HF_GBUFFER_MV, mv);
+
+            final NativeShaderBridge nsb1 = new NativeShaderBridge();
+            nsb1.setRequirePopulatedProjection(true);
+            final List<String> trace1 = new ArrayList<String>();
+            final AtomicBoolean fired1 = new AtomicBoolean(true);
+            final HostCoreRuntime fRt1 = rt1;
+            b1.onSetConfig = new Runnable() {
+                @Override
+                public void run() {
+                    int terrain = fRt1.gbufferBridge().getResolvedProgramId(
+                            ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+                    trace1.add("push:" + terrain);
+                }
+            };
+            nsb1.setLightingFlagsListener(new LightingFlagsListener() {
+                @Override
+                public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                    if (fired1.compareAndSet(true, false)) {
+                        b1.shaderStateResponse = stateA;
+                        check(nsb1.syncFrame(fRt1), "first deferred syncFrame returned true");
+                        b1.shaderStateResponse = stateB;
+                        check(nsb1.syncFrame(fRt1), "second deferred syncFrame returned true");
+                    }
+                }
+            });
+
+            check(!nsb1.syncShaderState(compOnlyOld, rt1), "outer composite-only sync remains inactive");
+            eq(2L, nsb1.stateApplyCount(), "both deferred binding states applied");
+            eq(2L, nsb1.uniformPushCount(), "each deferred binding change uploaded uniforms");
+            eq(0L, nsb1.uniformSkipCount(), "second deferred binding change was not deduplicated");
+            eq(2, b1.setConfigCalls.get(), "backend received two MSFU uploads");
+            check(trace1.equals(Arrays.asList("push:104", "push:205")),
+                    "uploads ran after their respective terrain program bindings: " + trace1);
+            check(!nsb1.syncFrame(rt1), "steady syncFrame after drain deduplicates");
+            eq(2L, nsb1.uniformPushCount(), "steady syncFrame did not re-upload");
+            eq(1L, nsb1.uniformSkipCount(), "steady syncFrame recorded one skip");
+
+            // (b) A follow-up deferred syncFrame that toggles only FLAG_SUPPRESS_CLOUDS (no binding
+            //     change) stays deduplicated when uniforms are unchanged.
+            final MockBackend b2 = new MockBackend();
+            rt2 = new HostCoreRuntime(b2, tmp2, HostAbi.MC_1_21_1, true, false, false);
+            rt2.setGbufferGlCallbacksForTest(new NoopGl());
+            writeMat4(rt2.hostFrame(), HostAbi.HF_GBUFFER_PROJ, proj);
+            writeMat4(rt2.hostFrame(), HostAbi.HF_GBUFFER_MV, mv);
+
+            final NativeShaderBridge nsb2 = new NativeShaderBridge();
+            nsb2.setRequirePopulatedProjection(true);
+            final AtomicBoolean fired2 = new AtomicBoolean(true);
+            final HostCoreRuntime fRt2 = rt2;
+            nsb2.setLightingFlagsListener(new LightingFlagsListener() {
+                @Override
+                public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                    if (fired2.compareAndSet(true, false)) {
+                        b2.shaderStateResponse = stateA;
+                        check(nsb2.syncFrame(fRt2), "first deferred syncFrame returned true");
+                        b2.shaderStateResponse = stateAClouds;
+                        check(nsb2.syncFrame(fRt2), "cloud-flag-only deferred syncFrame returned true");
+                    }
+                }
+            });
+
+            check(!nsb2.syncShaderState(compOnlyOld, rt2), "outer composite-only sync remains inactive (b)");
+            eq(2L, nsb2.stateApplyCount(), "both states applied (b)");
+            eq(1L, nsb2.uniformPushCount(), "non-binding flag toggle stayed deduplicated");
+            eq(1L, nsb2.uniformSkipCount(), "non-binding flag toggle recorded one skip");
+
+            // (c) Deferred syncFrame followed by deferred syncShaderState with new bindings leaves
+            //     the uniform cache invalidated so the next syncFrame uploads for the new bindings.
+            final MockBackend b3 = new MockBackend();
+            rt3 = new HostCoreRuntime(b3, tmp3, HostAbi.MC_1_21_1, true, false, false);
+            rt3.setGbufferGlCallbacksForTest(new NoopGl());
+            writeMat4(rt3.hostFrame(), HostAbi.HF_GBUFFER_PROJ, proj);
+            writeMat4(rt3.hostFrame(), HostAbi.HF_GBUFFER_MV, mv);
+
+            final NativeShaderBridge nsb3 = new NativeShaderBridge();
+            nsb3.setRequirePopulatedProjection(true);
+            final List<String> trace3 = new ArrayList<String>();
+            final AtomicBoolean fired3 = new AtomicBoolean(true);
+            final HostCoreRuntime fRt3 = rt3;
+            b3.onSetConfig = new Runnable() {
+                @Override
+                public void run() {
+                    int terrain = fRt3.gbufferBridge().getResolvedProgramId(
+                            ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+                    trace3.add("push:" + terrain);
+                }
+            };
+            nsb3.setLightingFlagsListener(new LightingFlagsListener() {
+                @Override
+                public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                    if (fired3.compareAndSet(true, false)) {
+                        b3.shaderStateResponse = stateA;
+                        check(nsb3.syncFrame(fRt3), "deferred syncFrame returned true (c)");
+                        b3.shaderStateResponse = stateB;
+                        check(nsb3.syncShaderState(fRt3), "deferred syncShaderState returned true (c)");
+                    }
+                }
+            });
+
+            check(!nsb3.syncShaderState(compOnlyOld, rt3), "outer composite-only sync remains inactive (c)");
+            eq(2L, nsb3.stateApplyCount(), "both states applied (c)");
+            eq(1L, nsb3.uniformPushCount(), "only syncFrame pushed during drain (c)");
+            check(nsb3.syncFrame(rt3), "subsequent syncFrame uploads after deferred state-only binding swap");
+            eq(2L, nsb3.uniformPushCount(), "subsequent syncFrame uploaded for new terrain program");
+            check(trace3.equals(Arrays.asList("push:104", "push:205")),
+                    "subsequent upload ran after program 205 was bound: " + trace3);
+        } finally {
+            if (rt1 != null) {
+                rt1.shutdown();
+            }
+            if (rt2 != null) {
+                rt2.shutdown();
+            }
+            if (rt3 != null) {
+                rt3.shutdown();
+            }
+            deleteRecursively(tmp1);
+            deleteRecursively(tmp2);
+            deleteRecursively(tmp3);
         }
     }
 

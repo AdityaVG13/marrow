@@ -524,6 +524,7 @@ public final class NativeShaderBridge {
         final int mainDepthTex;
         final LightingDispatch lighting;
         final boolean pushUniformsAfterApply;
+        final boolean bindingsChanged;
         StateDispatch next;
 
         StateDispatch(
@@ -540,7 +541,8 @@ public final class NativeShaderBridge {
                 int mainColorTex,
                 int mainDepthTex,
                 LightingDispatch lighting,
-                boolean pushUniformsAfterApply) {
+                boolean pushUniformsAfterApply,
+                boolean bindingsChanged) {
             this.hasStateApply = hasStateApply;
             this.enabled = enabled;
             this.stagePrograms = stagePrograms;
@@ -555,17 +557,18 @@ public final class NativeShaderBridge {
             this.mainDepthTex = mainDepthTex;
             this.lighting = lighting;
             this.pushUniformsAfterApply = pushUniformsAfterApply;
+            this.bindingsChanged = bindingsChanged;
         }
 
         static StateDispatch disable(
                 HostCoreRuntime runtime, StateTarget target, LightingDispatch lighting) {
             return new StateDispatch(
-                    true, false, null, 0, 0, 0, 0, 0, runtime, target, 0, 0, lighting, false);
+                    true, false, null, 0, 0, 0, 0, 0, runtime, target, 0, 0, lighting, false, true);
         }
 
         static StateDispatch lightingOnly(LightingDispatch lighting) {
             return new StateDispatch(
-                    false, false, null, 0, 0, 0, 0, 0, null, null, 0, 0, lighting, false);
+                    false, false, null, 0, 0, 0, 0, 0, null, null, 0, 0, lighting, false, false);
         }
 
         void apply() {
@@ -898,6 +901,10 @@ public final class NativeShaderBridge {
      * consuming draw.
      */
     public boolean pushUniforms(HostCoreRuntime runtime) {
+        return pushUniforms(runtime, false);
+    }
+
+    private boolean pushUniforms(HostCoreRuntime runtime, boolean invalidateBeforePush) {
         if (runtime == null) {
             return false;
         }
@@ -907,6 +914,9 @@ public final class NativeShaderBridge {
         try {
             synchronized (uniformLock) {
                 try {
+                    if (invalidateBeforePush) {
+                        invalidateUniformCacheLocked();
+                    }
                     ShaderGbufferBridge bridge = runtime.gbufferBridge();
                     NativeBackend backend = runtime.backend();
                     if (bridge == null || !bridge.isEnabled() || pipelineState == PIPELINE_INACTIVE) {
@@ -1608,17 +1618,26 @@ public final class NativeShaderBridge {
                         failure = t;
                     }
                 }
+                boolean willPushUniforms = !isCallerPush
+                        && failure == null
+                        && next.pushUniformsAfterApply
+                        && next.runtime != null;
                 if (isCallerPush) {
                     drainedCallerPush = true;
-                } else if (failure == null && next.pushUniformsAfterApply && next.runtime != null) {
+                }
+                if (willPushUniforms) {
                     try {
-                        pushUniforms(next.runtime);
+                        // Invalidate again right before pushing when bindings changed so an earlier
+                        // deferred push in the same drain cannot hide this node behind dedup cache.
+                        pushUniforms(next.runtime, next.bindingsChanged);
                     } catch (Throwable t) {
                         if (t instanceof VirtualMachineError) {
                             throw (VirtualMachineError) t;
                         }
                         failure = t;
                     }
+                } else if (failure == null && next.hasStateApply && next.bindingsChanged) {
+                    invalidateUniformCache();
                 }
                 if (next.lighting != null) {
                     if (failure != null) {
@@ -1771,7 +1790,8 @@ public final class NativeShaderBridge {
                         mainColorTex,
                         mainDepthTex,
                         lighting,
-                        pushAfterApply);
+                        pushAfterApply,
+                        bindingsChanged);
                 enqueueDispatchLocked(node);
                 return pushAfterApply ? node : OUTCOME_APPLIED;
             }
