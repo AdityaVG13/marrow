@@ -67,6 +67,7 @@ priv const RECORD_CONTACT_SHEET_MAX_COLS: u64 = 4u64
 priv const RECORD_CONTACT_SHEET_TILE_WIDTH: u64 = 480u64
 priv const RECORD_MAX_TITLE_BYTES: u64 = 256u64
 priv const RECORD_WAIT_FRAME_TIMEOUT_MS: u32 = 7_000u32
+priv const RECORD_LOGS_TIMEOUT_MS: u32 = 5_000u32
 priv const RECORD_MIN_YAW: f64 = -3600.0f64
 priv const RECORD_MAX_YAW: f64 = 3600.0f64
 priv const RECORD_MIN_PITCH: f64 = -90.0f64
@@ -297,6 +298,8 @@ pub struct RecordScenario {
     pub height: Option<u32>
     /// Optional scenario VP9 CRF (`15..=45`).
     pub crf: Option<u32>
+    /// Optional substring patterns that must not appear in `GET /logs` after recording.
+    pub forbidden_log_patterns: Vec<str>
     /// Ordered timeline steps executed against the running agent.
     pub steps: Vec<RecordStep>
 }
@@ -1762,6 +1765,10 @@ pub fn parse_record_scenario_json(src: str) -> Result<RecordScenario, str> {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg.clone()),
     }
+    let forbidden_log_patterns: Vec<str> = match e2e_parse_opt_forbid_patterns(root, "forbidden_log_patterns", "scenario") {
+        .Ok(ps) => move ps,
+        .Err(msg) => return .Err(msg.clone()),
+    }
 
     let so: Option<std.json.Cursor> = try {
         root.opt_field("steps")?
@@ -1808,6 +1815,7 @@ pub fn parse_record_scenario_json(src: str) -> Result<RecordScenario, str> {
         width: width,
         height: height,
         crf: crf,
+        forbidden_log_patterns: move forbidden_log_patterns,
         steps: move steps,
     })
 }
@@ -2467,6 +2475,35 @@ priv fn rec_wait_one_frame(ctrl: ControlInfo) -> Result<(), str> needs { sys.Sys
     rec_post_json(ctrl, "/wait", "{\"frames\":1,\"timeout_ms\":5000}", RECORD_WAIT_FRAME_TIMEOUT_MS)
 }
 
+priv fn rec_check_forbidden_logs(
+    ctrl: ControlInfo,
+    patterns: [str],
+) -> Result<(), str> needs { sys.SysC } {
+    if patterns.len() == 0u64 {
+        return .Ok(())
+    }
+    let resp: HttpResp = match http_local_request(
+        ctrl.port,
+        ctrl.token,
+        "GET",
+        "/logs?since=0",
+        "",
+        E2E_TEXT_MAX_RESP,
+        RECORD_LOGS_TIMEOUT_MS,
+    ) {
+        .Ok(r) => move r,
+        .Err(msg) => return .Err("GET /logs?since=0 failed while checking forbidden_log_patterns: ${msg}"),
+    }
+    if resp.status != 200u32 {
+        return .Err("GET /logs?since=0 returned HTTP ${resp.status} while checking forbidden_log_patterns")
+    }
+    let body: str = slice_to_str_lossy(resp.body.view_of())
+    match eval_e2e_logs_absent(body, patterns) {
+        .Ok(_) => .Ok(()),
+        .Err(msg) => .Err(move msg),
+    }
+}
+
 priv fn rec_state_is_ready(
     body: str,
     require_splash_done: bool,
@@ -2937,8 +2974,22 @@ pub fn cmd_record(args: [str]) -> i32 needs {
     }
 
     let st: RecordRunState = rec_new_run_state(salt)
+    let logs_checked: bool = false
     let si: u64 = 0u64
     while si < sc.steps.len() {
+        if !logs_checked
+            && sc.forbidden_log_patterns.len() > 0u64
+            && sc.steps[si].kind == .Act
+            && e2e_is_quit_action_body(sc.steps[si].body_json)
+        {
+            match rec_check_forbidden_logs(ctrl, sc.forbidden_log_patterns.view_of()) {
+                .Ok(_) => { logs_checked = true },
+                .Err(msg) => {
+                    rec_emit_error(opts.as_json, msg)
+                    return 1i32
+                },
+            }
+        }
         match rec_exec_step(ctrl, sc.steps[si], eff_fps, frames_dir, mut st) {
             .Ok(_) => (),
             .Err(msg) => {
@@ -2947,6 +2998,15 @@ pub fn cmd_record(args: [str]) -> i32 needs {
             },
         }
         si += 1u64
+    }
+    if !logs_checked && sc.forbidden_log_patterns.len() > 0u64 {
+        match rec_check_forbidden_logs(ctrl, sc.forbidden_log_patterns.view_of()) {
+            .Ok(_) => (),
+            .Err(msg) => {
+                rec_emit_error(opts.as_json, msg)
+                return 1i32
+            },
+        }
     }
 
     if st.frames == 0u64 {
@@ -3769,4 +3829,57 @@ test "cli_record_crop_zoom_audio_wav_max_bytes_orbit_and_contact_sheet" {
     }
     assert lit0 == 24u64
     assert lit1 == 20u64
+}
+
+test "cli_record_forbidden_log_patterns_parse_and_eval" {
+    match parse_record_scenario_json("{\"steps\":[{\"type\":\"sleep\",\"ms\":1}]}") {
+        .Ok(sc) => assert sc.forbidden_log_patterns.len() == 0u64,
+        .Err(_) => assert false,
+    }
+    match parse_record_scenario_json("{\"forbidden_log_patterns\":null,\"steps\":[{\"type\":\"sleep\",\"ms\":1}]}") {
+        .Ok(sc) => assert sc.forbidden_log_patterns.len() == 0u64,
+        .Err(_) => assert false,
+    }
+    let with_pats: str = "{\"forbidden_log_patterns\":[\"MC_FONT_MISSING\",\"MC_FONT_NOT_LOADED\",\"Safe Mode\"],\"steps\":[{\"type\":\"sleep\",\"ms\":1},{\"type\":\"act\",\"body\":{\"type\":\"quit\"}}]}"
+    match parse_record_scenario_json(with_pats) {
+        .Ok(sc) => {
+            assert sc.forbidden_log_patterns.len() == 3u64
+            assert sc.forbidden_log_patterns[0u64] == "MC_FONT_MISSING"
+            assert sc.forbidden_log_patterns[1u64] == "MC_FONT_NOT_LOADED"
+            assert sc.forbidden_log_patterns[2u64] == "Safe Mode"
+            assert sc.steps[1u64].kind == .Act
+            assert e2e_is_quit_action_body(sc.steps[1u64].body_json)
+            assert eval_e2e_logs_absent("{\"entries\":[{\"seq\":1,\"msg\":\"boot ok\"}]}", sc.forbidden_log_patterns.view_of()) is .Ok
+            match eval_e2e_logs_absent("{\"entries\":[{\"seq\":2,\"msg\":\"font load failed: MC_FONT_MISSING\"}]}", sc.forbidden_log_patterns.view_of()) {
+                .Err(m) => assert m.contains("MC_FONT_MISSING") && m.contains("font load failed"),
+                .Ok(_) => assert false,
+            }
+            match eval_e2e_logs_absent("{\"entries\":[{\"seq\":3,\"msg\":\"Entering Safe Mode due to datapack\"}]}", sc.forbidden_log_patterns.view_of()) {
+                .Err(m) => assert m.contains("Safe Mode"),
+                .Ok(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_record_scenario_json("{\"forbidden_log_patterns\":\"nope\",\"steps\":[{\"type\":\"sleep\",\"ms\":1}]}") is .Err
+    assert parse_record_scenario_json("{\"forbidden_log_patterns\":[\"\"],\"steps\":[{\"type\":\"sleep\",\"ms\":1}]}") is .Err
+    assert parse_record_scenario_json("{\"forbidden_log_patterns\":[123],\"steps\":[{\"type\":\"sleep\",\"ms\":1}]}") is .Err
+    assert parse_record_scenario_json("{\"forbidden_log_patterns\":[\"bad\\npat\"],\"steps\":[{\"type\":\"sleep\",\"ms\":1}]}") is .Err
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.SysC } {
+        let ctrl: ControlInfo = ControlInfo { port: 0u32, token: "tok" }
+        assert rec_check_forbidden_logs(ctrl, []) is .Ok
+        let all17_path: str = "tests/e2e/scenarios/all17_creative_factory_record.json"
+        if fs_read_text(all17_path) is .Some(src) {
+            match parse_record_scenario_json(src) {
+                .Ok(sc) => {
+                    assert sc.forbidden_log_patterns.len() == 3u64
+                    assert sc.forbidden_log_patterns[0u64] == "MC_FONT_MISSING"
+                    assert sc.forbidden_log_patterns[1u64] == "MC_FONT_NOT_LOADED"
+                    assert sc.forbidden_log_patterns[2u64] == "Safe Mode"
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
 }
