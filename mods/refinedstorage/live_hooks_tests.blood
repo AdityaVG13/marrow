@@ -4954,6 +4954,7 @@ priv struct RlhTestDropFault {
     pub deny_carried: bool
     pub intern_calls: u32
     pub carried_calls: u32
+    pub slot_write_calls: u32
 }
 
 priv fn rlh_t_fault_default(deny_drops: bool) -> RlhTestDropFault {
@@ -4965,6 +4966,7 @@ priv fn rlh_t_fault_default(deny_drops: bool) -> RlhTestDropFault {
         deny_carried: false
         intern_calls: 0u32
         carried_calls: 0u32
+        slot_write_calls: 0u32
     }
 }
 
@@ -4989,6 +4991,7 @@ priv layer RlhTestFaultyWorldWrite(
     }
     fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
         let deny: bool = std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
+            f.slot_write_calls += 1u32
             f.deny_slot_write || (slot < 64u16 && (f.deny_slot_mask & (1u64 << slot.to_u64())) != 0u64)
         })
         if deny {
@@ -7386,6 +7389,317 @@ test "rs_net_c2s_rejected_click_preserves_rev_and_deltas_partial_reports_deliver
                 _ => assert false,
             }
             std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_slot_mask = 0u64 })
+            on_shutdown()
+        }
+    }
+}
+
+test "rs_failed_deposit_stale_external_inventory_rolls_back_net_and_hud" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let fault: std.sync.Shared<std.sync.Mutex<RlhTestDropFault>> =
+        std.sync.Shared.new_mutex<RlhTestDropFault>(rlh_t_fault_default(false))
+    defer std.sync.Shared.release_mutex(move fault)
+    let pid: u32 = 1u32
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let grid_sid: u16 = RS_SCREEN_GRID.to_u16()
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { RlhTestFaultyWorldWrite(sim, fault) } {
+            let seed: RsLiveState = RsLiveState.new()
+            assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+            assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_GRID, RS_COLOR_LIGHT_BLUE)
+            assert rs_hooks_world_save(seed)
+
+            on_init()
+            assert on_world_load()
+            assert on_server_tick() == 1u64
+            marrow.sim_set_event_context(sim, rlh_t_v28_ev(22u16, 0i32, 1i32, 64i32, 0i32, 0u32, pid, 0u64, 0u64, 0u32))
+            assert on_block_interact()
+            assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+                key: iron
+                amount: 1i64
+                aux_val: 0u64
+            })
+            assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+                key: iron
+                amount: 1i64
+                aux_val: 0u64
+            })
+
+            // Mount a single external chest with 10 iron, sync its ledger to 10, then empty it without syncing.
+            let rev: u32 = 0u32
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    let ext_inv: resource.Inventory = resource.Inventory.new(4u64, 64i64)
+                    assert resource.Inventory.insert(mut ext_inv, iron, 10i64, false) == 10i64
+                    assert RsWorld.mount_external_storage(
+                        mut bv.state.world,
+                        0i32,
+                        2i32,
+                        64i32,
+                        0i32,
+                        0u8,
+                        1u32,
+                        0u32,
+                        0i32,
+                        storage.ACCESS_BOTH,
+                        ext_inv,
+                    ).is_some()
+                    bv.state.ext_invs.push(move ext_inv)
+                    let _: u32 = RsWorld.sync_external_storages(mut bv.state.world, bv.state.ext_invs.view_of())
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 10i64
+                    assert resource.Inventory.extract(mut bv.state.ext_invs[0u64], iron, 10i64, true, false) == 10i64
+                    assert resource.StorageLedger.get(bv.state.world.storage.ext_sources[0u64].ledger, iron) == 10i64
+                    bv.state.pending_deltas.clear()
+                    rev = bv.state.screen_rev
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // A. Network deposit rejected by host while ledger was stale at 10 -> chest stays empty.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.slot_write_calls = 0u32
+                f.deny_slot_write = true
+            })
+            rlh_t_push_click_pkt(sim, pid, grid_sid, RS_GRID_PLAYER_SLOT_BASE, false, rev, 0i32, 1.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 0u32
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 { f.slot_write_calls }) == 1u32
+            assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 1i64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert resource.Inventory.count_of(bv.state.ext_invs[0u64], iron, true) == 0i64
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 0i64
+                    assert bv.state.world.overflow_items.len() == 0u64
+                    assert bv.state.screen_rev == rev
+                    assert bv.state.pending_deltas.len() == 0u64
+
+                    // Refill chest to 10, sync, then empty without syncing again for the HUD path.
+                    assert resource.Inventory.insert(mut bv.state.ext_invs[0u64], iron, 10i64, false) == 10i64
+                    assert RsWorld.sync_external_storages(mut bv.state.world, bv.state.ext_invs.view_of()) == 1u32
+                    assert resource.Inventory.extract(mut bv.state.ext_invs[0u64], iron, 10i64, true, false) == 10i64
+                    assert resource.StorageLedger.get(bv.state.world.storage.ext_sources[0u64].ledger, iron) == 10i64
+                    bv.state.pending_deltas.clear()
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // B. HUD deposit rejected by host while ledger was stale at 10 -> chest stays empty.
+            marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.QuickMove)
+            assert on_hud_2d()
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 { f.slot_write_calls }) == 2u32
+            assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 1i64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert resource.Inventory.count_of(bv.state.ext_invs[0u64], iron, true) == 0i64
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 0i64
+                    assert bv.state.world.overflow_items.len() == 0u64
+                    assert resource.Inventory.get(bv.state.player_inv, 27u64).amount == 1i64
+                    assert bv.state.pending_deltas.len() == 0u64
+                    rev = bv.state.screen_rev
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // Positive control: once host writes succeed, depositing 1 iron stores it in the chest.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_slot_write = false })
+            rlh_t_push_click_pkt(sim, pid, grid_sid, RS_GRID_PLAYER_SLOT_BASE, false, rev, 0i32, 1.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 1u32
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 9u16))
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert resource.Inventory.count_of(bv.state.ext_invs[0u64], iron, true) == 1i64
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 1i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+            on_shutdown()
+        }
+    }
+}
+
+test "rs_failed_deposit_external_overflow_rolls_back_and_preserves_prior" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let fault: std.sync.Shared<std.sync.Mutex<RlhTestDropFault>> =
+        std.sync.Shared.new_mutex<RlhTestDropFault>(rlh_t_fault_default(false))
+    defer std.sync.Shared.release_mutex(move fault)
+    let pid: u32 = 1u32
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let gold: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_GOLD, 0u32)
+    let grid_sid: u16 = RS_SCREEN_GRID.to_u16()
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { RlhTestFaultyWorldWrite(sim, fault) } {
+            let seed: RsLiveState = RsLiveState.new()
+            assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+            assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_GRID, RS_COLOR_LIGHT_BLUE)
+            assert rs_handle_block_place(mut seed, 0i32, 2i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+            assert rs_hooks_world_save(seed)
+
+            on_init()
+            assert on_world_load()
+            assert on_server_tick() == 1u64
+            marrow.sim_set_event_context(sim, rlh_t_v28_ev(22u16, 0i32, 1i32, 64i32, 0i32, 0u32, pid, 0u64, 0u64, 0u32))
+            assert on_block_interact()
+            assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+                key: iron
+                amount: 4i64
+                aux_val: 0u64
+            })
+            assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+                key: iron
+                amount: 1i64
+                aux_val: 0u64
+            })
+
+            // Two-slot chest (cap 64 each): 64 iron + 1 gold leaves 63 total-count headroom
+            // even though neither slot can accept more iron.
+            let rev: u32 = 0u32
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    let ext_inv: resource.Inventory = resource.Inventory.new(2u64, 64i64)
+                    assert resource.Inventory.insert(mut ext_inv, iron, 64i64, false) == 64i64
+                    assert resource.Inventory.insert(mut ext_inv, gold, 1i64, false) == 1i64
+                    assert RsWorld.mount_external_storage(
+                        mut bv.state.world,
+                        0i32,
+                        3i32,
+                        64i32,
+                        0i32,
+                        0u8,
+                        1u32,
+                        0u32,
+                        0i32,
+                        storage.ACCESS_BOTH,
+                        ext_inv,
+                    ).is_some()
+                    bv.state.ext_invs.push(move ext_inv)
+                    let _: u32 = RsWorld.sync_external_storages(mut bv.state.world, bv.state.ext_invs.view_of())
+                    assert bv.state.world.storage.ext_sources[0u64].capacity == 128i64
+                    rlh_sync_grid_from_storage(mut bv.state)
+                    bv.state.pending_deltas.clear()
+                    rev = bv.state.screen_rev
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // A. Empty overflow: failed network deposit of 1 iron leaves overflow empty.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.slot_write_calls = 0u32
+                f.deny_slot_write = true
+            })
+            rlh_t_push_click_pkt(sim, pid, grid_sid, RS_GRID_PLAYER_SLOT_BASE, false, rev, 0i32, 1.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 0u32
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 { f.slot_write_calls }) == 1u32
+            assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 4i64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert bv.state.world.overflow_items.len() == 0u64
+                    assert resource.Inventory.count_of(bv.state.ext_invs[0u64], iron, true) == 64i64
+                    assert resource.Inventory.count_of(bv.state.ext_invs[0u64], gold, true) == 1i64
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 64i64
+                    assert bv.state.screen_rev == rev
+                    assert bv.state.pending_deltas.len() == 0u64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // B. Empty overflow: failed HUD deposit of 1 iron leaves overflow empty.
+            marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.QuickMove)
+            assert on_hud_2d()
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 { f.slot_write_calls }) == 2u32
+            assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 1i64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert bv.state.world.overflow_items.len() == 0u64
+                    assert resource.Inventory.count_of(bv.state.ext_invs[0u64], iron, true) == 64i64
+                    assert bv.state.pending_deltas.len() == 0u64
+                    rev = bv.state.screen_rev
+
+                    // Seed pre-existing overflow (5 iron across two entries + 3 gold) and verify preservation.
+                    bv.state.world.overflow_items.push((iron.bits, 3i64))
+                    bv.state.world.overflow_items.push((gold.bits, 3i64))
+                    bv.state.world.overflow_items.push((iron.bits, 2i64))
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // C. Pre-existing overflow preserved on failed shift-click deposit of 4 iron.
+            rlh_t_push_click_pkt(sim, pid, grid_sid, RS_GRID_PLAYER_SLOT_BASE, true, rev, 0i32, 1.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 0u32
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 { f.slot_write_calls }) == 3u32
+            assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 4i64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert rhk_bag_sum(bv.state.world.overflow_items.view_of(), iron.bits) == 5i64
+                    assert rhk_bag_sum(bv.state.world.overflow_items.view_of(), gold.bits) == 3i64
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 64i64
+
+                    // D. Split deposit across a disk with 1 free slot (5/6) and the full 2-slot chest (overflows 3).
+                    let d: storage.StorageDisk = storage.StorageDisk.item(0x9101u64, 0x9102u64, 6i64)
+                    d.priority = 10i32
+                    assert storage.StorageDisk.insert(mut d, iron, 5i64, false).stored == 5i64
+                    let .Some(dnid) = rs_find_node_at(bv.state.world.nodes, 0i32, 2i32, 64i32, 0i32) else {
+                        assert false; rhk_release_live_box(handle, persisted, move bv); return
+                    }
+                    assert RsWorld.mount_drive_disk(mut bv.state.world, dnid, 0u64, move d)
+                    storage.StorageNetwork.rebuild_mount_order(mut bv.state.world.storage)
+                    storage.StorageNetwork.reconcile_view(mut bv.state.world.storage)
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+            rlh_t_push_click_pkt(sim, pid, grid_sid, RS_GRID_PLAYER_SLOT_BASE, true, rev, 0i32, 1.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 0u32
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, u32>(fault, |mut f: RlhTestDropFault| -> u32 { f.slot_write_calls }) == 4u32
+            assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 4i64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert storage.StorageDisk.get(bv.state.world.storage.disks[0u64], iron) == 5i64
+                    assert rhk_bag_sum(bv.state.world.overflow_items.view_of(), iron.bits) == 5i64
+                    assert rhk_bag_sum(bv.state.world.overflow_items.view_of(), gold.bits) == 3i64
+                    assert resource.Inventory.count_of(bv.state.ext_invs[0u64], iron, true) == 64i64
+                    assert resource.Inventory.count_of(bv.state.ext_invs[0u64], gold, true) == 1i64
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 69i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // Positive control: once host writes succeed, shift-clicking 4 iron fills the 1 free disk slot and spills 3 to overflow.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| { f.deny_slot_write = false })
+            rlh_t_push_click_pkt(sim, pid, grid_sid, RS_GRID_PLAYER_SLOT_BASE, true, rev, 0i32, 1.5f64, 64.5f64, 1.5f64)
+            assert on_net_c2s() == 1u32
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 9u16))
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert storage.StorageDisk.get(bv.state.world.storage.disks[0u64], iron) == 6i64
+                    assert rhk_bag_sum(bv.state.world.overflow_items.view_of(), iron.bits) == 8i64
+                    assert rhk_bag_sum(bv.state.world.overflow_items.view_of(), gold.bits) == 3i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
             on_shutdown()
         }
     }
