@@ -324,3 +324,187 @@ test "cli_capture_site_plan_dry_run_and_strict_wiring" {
         }
     }
 }
+
+priv fn cst_minimal_plan_json() -> str {
+    "{\"version\":1,\"seed\":\"0x6D6172726F77\",\"mc_version\":\"26.1.2\",\"width\":1280,\"height\":720,\"gui_scale\":2,\"render_distance\":10,\"max_fps\":120,\"fps\":30,\"pace\":\"fixed_step\",\"default_out_dir\":\"site/public/media\",\"max_webm_bytes\":2097152,\"max_webp_bytes\":204800,\"codec\":{\"video\":\"libvpx-vp9\",\"crf\":29,\"hero_crf\":27,\"hero_crf_max_bytes\":921600,\"deadline\":\"good\",\"pix_fmt\":\"yuv420p\",\"gop\":60,\"row_mt\":1,\"audio\":false,\"webp_quality\":86,\"webp_compression_level\":6},\"sessions\":{\"ember\":{\"clot\":\"ember_full.clot\",\"courtyard\":\"scenic_spruce\"},\"laserio\":{\"clot\":\"laserio_combined.clot\",\"courtyard\":\"scenic_spruce\"}},\"stages\":{\"showcase\":{\"floor_block\":\"minecraft:stone_bricks\",\"wait_ms\":260,\"wait_frames\":12,\"commands\":[\"/setblock 0 -60 0 minecraft:lantern replace\"]}},\"items\":[{\"id\":\"sample-still\",\"kind\":\"still\",\"session\":\"ember\",\"out\":\"sample-still.webp\",\"stage\":\"showcase\",\"time\":12350,\"pack\":1,\"camera\":{\"eye\":[0.5,-58.6,3.6],\"target\":[0.5,-59.5,-0.5]},\"crop\":null,\"setup\":[]}],\"docs_copies\":[]}"
+}
+
+test "cli_capture_site_preserves_existing_raw_and_isolates_run_dir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let tmp: str = temp_stage_dir("cst-raw", std.sys.Clock.now() ^ sys.SysC.msys_pid())
+        assert fs_mkdir_all(tmp)
+        defer fs_remove_tree_quiet(tmp)
+
+        let plan_path: str = pjoin(tmp, "plan.json")
+        assert fs_write_text(plan_path, cst_minimal_plan_json())
+
+        let work_dir: str = pjoin(tmp, "W")
+        let raw_root: str = pjoin(work_dir, "raw")
+        let sentinel: str = pjoin(raw_root, "existing.png")
+        let out_dir: str = pjoin(tmp, "out")
+        let missing_ctrl: str = pjoin(tmp, "missing.json")
+        assert fs_mkdir_all(raw_root)
+        assert fs_write_text(sentinel, "keep-existing-png")
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move cap)
+
+        provide { E2eCaptureStdio(cap) } {
+            // Missing --control fails preflight without creating out_dir or touching W/raw/existing.png.
+            let rc_missing: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path.clone(),
+                "--work-dir",
+                work_dir.clone(),
+                "--out-dir",
+                out_dir.clone(),
+                "--control",
+                missing_ctrl.clone(),
+                "--json",
+            ])
+            assert rc_missing == 1i32
+            let err_missing: str = cst_read_cap(cap)
+            assert err_missing.contains("\"ok\":false")
+            assert err_missing.contains("control.json not found")
+            assert fs_exists(sentinel)
+            assert fs_read_text(sentinel) == .Some("keep-existing-png")
+            assert !fs_exists(out_dir)
+            let names_after_missing: Vec<str> = fs_list_sorted_names(raw_root)
+            assert names_after_missing.len() == 1u64
+            assert names_after_missing[0u64] == "existing.png"
+
+            // Missing --gamedir and malformed --control also fail before creating or cleaning W/raw.
+            let rc_gd: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path.clone(),
+                "--work-dir",
+                work_dir.clone(),
+                "--out-dir",
+                out_dir.clone(),
+                "--gamedir",
+                pjoin(tmp, "missing-gd"),
+                "--json",
+            ])
+            assert rc_gd == 1i32
+            let _ = cst_read_cap(cap)
+            let bad_ctrl: str = pjoin(tmp, "bad-control.json")
+            assert fs_write_text(bad_ctrl, "{not-valid-json")
+            let rc_bad: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path.clone(),
+                "--work-dir",
+                work_dir.clone(),
+                "--out-dir",
+                out_dir.clone(),
+                "--control",
+                bad_ctrl,
+                "--json",
+            ])
+            assert rc_bad == 1i32
+            let err_bad: str = cst_read_cap(cap)
+            assert err_bad.contains("invalid control.json")
+            assert fs_exists(sentinel)
+            assert fs_read_text(sentinel) == .Some("keep-existing-png")
+            assert !fs_exists(out_dir)
+            let names_after_bad: Vec<str> = fs_list_sorted_names(raw_root)
+            assert names_after_bad.len() == 1u64
+            assert names_after_bad[0u64] == "existing.png"
+
+            // Missing --bin-dir fails after creating the exclusive per-run directory; cleanup
+            // removes only that per-run directory and preserves W/raw and W/raw/existing.png.
+            let missing_bin: str = pjoin(tmp, "missing-bin")
+            let rc_bin: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path.clone(),
+                "--work-dir",
+                work_dir.clone(),
+                "--out-dir",
+                out_dir.clone(),
+                "--bin-dir",
+                missing_bin.clone(),
+                "--json",
+            ])
+            assert rc_bin == 1i32
+            let err_bin: str = cst_read_cap(cap)
+            assert err_bin.contains("Missing required .clot bundle")
+            assert fs_is_dir(raw_root)
+            assert fs_exists(sentinel)
+            assert fs_read_text(sentinel) == .Some("keep-existing-png")
+            let names_after_bin: Vec<str> = fs_list_sorted_names(raw_root)
+            assert names_after_bin.len() == 1u64
+            assert names_after_bin[0u64] == "existing.png"
+
+            // With --keep-raw, the exclusively created per-run directory is preserved beside existing.png.
+            let rc_keep: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path.clone(),
+                "--work-dir",
+                work_dir.clone(),
+                "--out-dir",
+                out_dir.clone(),
+                "--bin-dir",
+                missing_bin.clone(),
+                "--keep-raw",
+                "--json",
+            ])
+            assert rc_keep == 1i32
+            let _ = cst_read_cap(cap)
+            assert fs_exists(sentinel)
+            assert fs_read_text(sentinel) == .Some("keep-existing-png")
+            let names_after_keep: Vec<str> = fs_list_sorted_names(raw_root)
+            assert names_after_keep.len() == 2u64
+            assert names_after_keep[0u64] == "existing.png"
+            assert names_after_keep[1u64].starts_with("run-")
+            assert fs_is_dir(pjoin(raw_root, names_after_keep[1u64]))
+
+            // If W_file/raw is a pre-existing regular file, creation fails without deleting it.
+            let work_file: str = pjoin(tmp, "W-file")
+            let raw_file: str = pjoin(work_file, "raw")
+            assert fs_write_text(raw_file, "do-not-delete")
+            let rc_file: i32 = cmd_capture_site([
+                "capture-site",
+                "--all",
+                "--plan",
+                plan_path,
+                "--work-dir",
+                work_file,
+                "--out-dir",
+                pjoin(tmp, "out-file"),
+                "--bin-dir",
+                missing_bin,
+                "--json",
+            ])
+            assert rc_file == 1i32
+            let err_file: str = cst_read_cap(cap)
+            assert err_file.contains("failed to create directory")
+            assert fs_exists(raw_file)
+            assert fs_read_text(raw_file) == .Some("do-not-delete")
+        }
+
+        // Exclusive subdir allocation skips both colliding directories and colliding files.
+        let col_parent: str = pjoin(tmp, "col")
+        assert fs_mkdir_all(col_parent)
+        let hit0: str = pjoin(col_parent, cs_format_run_dir_name("run", 1u64, 2u64, 3u64))
+        let hit1: str = pjoin(col_parent, cs_format_run_dir_name("run", 1u64, 2u64, 3u64 ^ 1u64))
+        assert fs_mkdir_all(hit0)
+        assert fs_write_text(hit1, "occupant")
+        match cs_create_exclusive_subdir_seeded(col_parent, "run", 1u64, 2u64, 3u64) {
+            .Ok(created) => {
+                assert created == pjoin(col_parent, cs_format_run_dir_name("run", 1u64, 2u64, 3u64 ^ 2u64))
+                assert fs_is_dir(created)
+            },
+            .Err(_) => assert false,
+        }
+        assert fs_read_text(hit1) == .Some("occupant")
+    }
+}

@@ -2964,6 +2964,96 @@ priv fn cs_idx_vec_contains(xs: [u64], needle: u64) -> bool {
     false
 }
 
+priv fn cs_format_run_dir_name(prefix: str, ts_ns: u64, pid_u64: u64, nonce: u64) -> str {
+    let name: str = prefix.clone()
+    name.push("-")
+    name.push_hex_u64(ts_ns, 16u64)
+    name.push("-")
+    name.push_hex_u64(pid_u64, 8u64)
+    name.push("-")
+    name.push_hex_u64(nonce, 16u64)
+    name
+}
+
+priv fn cs_create_exclusive_subdir_seeded(
+    parent: str,
+    prefix: str,
+    ts_ns: u64,
+    pid_u64: u64,
+    seed_nonce: u64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !fs_mkdir_all(parent) {
+        return .Err("failed to create directory '${parent}'")
+    }
+    let attempt: u64 = 0u64
+    while attempt < 256u64 {
+        let name: str = cs_format_run_dir_name(prefix, ts_ns, pid_u64, seed_nonce ^ attempt)
+        let candidate: str = pjoin(parent, name)
+        let res: Result<(), std.sys.IoKind> = try {
+            std.sys.Fs.create_dir_mode(candidate, 448u32)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match res {
+            .Ok(()) => return .Ok(move candidate),
+            .Err(kind) => {
+                if kind == std.sys.IoKind.Exists {
+                    attempt += 1u64
+                } else {
+                    return .Err("failed to create run directory '${candidate}': ${am_io_err_tag(kind)}")
+                }
+            },
+        }
+    }
+    .Err("failed to allocate unique run directory under '${parent}' after 256 attempts")
+}
+
+priv fn cs_create_exclusive_subdir(parent: str, prefix: str) -> Result<str, str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let (pid, seed_nonce) = std.sys.Fs.temp_seed(prefix)
+    let pid_u64: u64 = if pid < 0i32 { 0u64 } else { pid.to_u64() }
+    cs_create_exclusive_subdir_seeded(parent, prefix, std.sys.Clock.now(), pid_u64, seed_nonce)
+}
+
+priv fn cs_schedule_tasks(
+    plan: SiteMediaPlan,
+    selected: [u64],
+    raw_dir: str,
+) -> (Vec<CsSessionTask>, Vec<CsSessionTask>) {
+    // Schedule stills before video segments per session.
+    let ember_tasks: Vec<CsSessionTask> = Vec.new<CsSessionTask>()
+    let laser_tasks: Vec<CsSessionTask> = Vec.new<CsSessionTask>()
+    let si: u64 = 0u64
+    while si < selected.len() {
+        let idx: u64 = selected[si]
+        let it: SiteMediaItem = plan.items[idx]
+        if it.kind == "still" {
+            let t: CsSessionTask = CsSessionTask { is_still: true, item_idx: idx, seg_idx: 0u64, raw_path: pjoin(raw_dir, "${it.id}.png") }
+            if it.session == "laserio" { laser_tasks.push(move t) } else { ember_tasks.push(move t) }
+        }
+        si += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < selected.len() {
+        let idx: u64 = selected[vi]
+        let it: SiteMediaItem = plan.items[idx]
+        if it.kind == "video" {
+            let gi: u64 = 0u64
+            while gi < it.segments.len() {
+                let seg: SiteMediaSegment = it.segments[gi]
+                let t: CsSessionTask = CsSessionTask { is_still: false, item_idx: idx, seg_idx: gi, raw_path: pjoin(raw_dir, "${it.id}_${seg.id}.mkv") }
+                if seg.session == "laserio" { laser_tasks.push(move t) } else { ember_tasks.push(move t) }
+                gi += 1u64
+            }
+        }
+        vi += 1u64
+    }
+    (move ember_tasks, move laser_tasks)
+}
+
 /// Executes `marrow capture-site` and returns a POSIX exit code (`0` success,
 /// `1` runtime/capture/encode failure, `2` invalid arguments or invalid plan).
 pub fn cmd_capture_site(args: [str]) -> i32 needs {
@@ -3136,42 +3226,6 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
     } else {
         resolve_abs_path(plan.default_out_dir)
     }
-    let auto_work: bool = opts.work_dir.len() == 0u64
-    let work_dir: str = if auto_work {
-        temp_stage_dir("site-media", std.sys.Clock.now())
-    } else {
-        resolve_abs_path(opts.work_dir)
-    }
-    let raw_dir: str = pjoin(work_dir, "raw")
-
-    // Schedule stills before video segments per session.
-    let ember_tasks: Vec<CsSessionTask> = Vec.new<CsSessionTask>()
-    let laser_tasks: Vec<CsSessionTask> = Vec.new<CsSessionTask>()
-    let si: u64 = 0u64
-    while si < selected.len() {
-        let idx: u64 = selected[si]
-        let it: SiteMediaItem = plan.items[idx]
-        if it.kind == "still" {
-            let t: CsSessionTask = CsSessionTask { is_still: true, item_idx: idx, seg_idx: 0u64, raw_path: pjoin(raw_dir, "${it.id}.png") }
-            if it.session == "laserio" { laser_tasks.push(move t) } else { ember_tasks.push(move t) }
-        }
-        si += 1u64
-    }
-    let vi: u64 = 0u64
-    while vi < selected.len() {
-        let idx: u64 = selected[vi]
-        let it: SiteMediaItem = plan.items[idx]
-        if it.kind == "video" {
-            let gi: u64 = 0u64
-            while gi < it.segments.len() {
-                let seg: SiteMediaSegment = it.segments[gi]
-                let t: CsSessionTask = CsSessionTask { is_still: false, item_idx: idx, seg_idx: gi, raw_path: pjoin(raw_dir, "${it.id}_${seg.id}.mkv") }
-                if seg.session == "laserio" { laser_tasks.push(move t) } else { ember_tasks.push(move t) }
-                gi += 1u64
-            }
-        }
-        vi += 1u64
-    }
 
     let active_docs: Vec<SiteMediaDocsCopy> = Vec.new<SiteMediaDocsCopy>()
     if !opts.skip_docs {
@@ -3193,58 +3247,30 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
     }
 
     if opts.dry_run {
+        let (dry_ember, dry_laser) = cs_schedule_tasks(plan, selected.view_of(), "")
         if opts.as_json {
             let jb: std.bytes.Bytes = std.bytes.Bytes.new()
             jb.push_str("{\"ok\":true,\"dry_run\":true,\"selected\":${selected.len()},\"out_dir\":")
             json_push_str(mut jb, out_dir)
-            jb.push_str(",\"skip_encode\":${if opts.skip_encode { "true" } else { "false" }},\"force\":${if opts.force { "true" } else { "false" }},\"ember_tasks\":${ember_tasks.len()},\"laserio_tasks\":${laser_tasks.len()},\"docs_copies\":${active_docs.len()}}")
+            jb.push_str(",\"skip_encode\":${if opts.skip_encode { "true" } else { "false" }},\"force\":${if opts.force { "true" } else { "false" }},\"ember_tasks\":${dry_ember.len()},\"laserio_tasks\":${dry_laser.len()},\"docs_copies\":${active_docs.len()}}")
             out_line(bytes_to_str_lossy(jb))
         } else {
             out_line("DRY RUN: ${selected.len()} item(s), outDir=${out_dir}")
-            if ember_tasks.len() > 0u64 { out_line("  session ember: ${ember_tasks.len()} task(s)") }
-            if laser_tasks.len() > 0u64 { out_line("  session laserio: ${laser_tasks.len()} task(s)") }
+            if dry_ember.len() > 0u64 { out_line("  session ember: ${dry_ember.len()} task(s)") }
+            if dry_laser.len() > 0u64 { out_line("  session laserio: ${dry_laser.len()} task(s)") }
             if active_docs.len() > 0u64 { out_line("  docs copies: ${active_docs.len()}") }
         }
         return 0i32
     }
 
-    let _ = fs_mkdir_all(out_dir)
-    let _ = fs_mkdir_all(raw_dir)
-    defer {
-        if !opts.keep_raw && !opts.skip_encode {
-            fs_remove_tree_quiet(raw_dir)
-            if auto_work && !(opts.record_audio && opts.record_audio_path.len() == 0u64) {
-                fs_remove_tree_quiet(work_dir)
-            }
-        }
-    }
-
+    // Run control and toolchain preflight checks before creating any directories
+    // or registering deferred cleanup.
     let use_attach: bool = opts.control_path.len() > 0u64 || opts.game_dir.len() > 0u64
-    let audio_wav_base: str = if !opts.record_audio {
-        ""
-    } else if opts.record_audio_path.len() > 0u64 {
-        resolve_abs_path(opts.record_audio_path)
-    } else {
-        pjoin(work_dir, "audio.wav")
-    }
     let bin_dir: str = if opts.bin_dir.len() > 0u64 { opts.bin_dir.clone() } else { SITE_MEDIA_DEFAULT_STAGING_BIN }
-
-    if use_attach {
-        let ctrl: ControlInfo = match resolve_e2e_control(opts.control_path, opts.game_dir) {
-            .Ok(c) => move c,
+    let attach_ctrl: Option<ControlInfo> = if use_attach {
+        match resolve_e2e_control(opts.control_path, opts.game_dir) {
+            .Ok(c) => .Some(move c),
             .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
-        }
-        if ember_tasks.len() > 0u64 {
-            if cs_drive_tasks(plan, "ember", ctrl, ember_tasks.view_of(), raw_dir, opts.keep_raw || opts.skip_encode) is .Err(e) {
-                cs_emit_err(opts.as_json, e)
-                return 1i32
-            }
-        }
-        if laser_tasks.len() > 0u64 {
-            if cs_drive_tasks(plan, "laserio", ctrl, laser_tasks.view_of(), raw_dir, opts.keep_raw || opts.skip_encode) is .Err(e) {
-                cs_emit_err(opts.as_json, e)
-                return 1i32
-            }
         }
     } else {
         if opts.rebuild_clots {
@@ -3254,27 +3280,91 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
                 return 1i32
             }
         }
-        let launch: CsSessionLaunch = CsSessionLaunch {
-            bin_dir: bin_dir.clone(),
-            mvmap_path: opts.mvmap_path.clone(),
-            mcpt_path: opts.mcpt_path.clone(),
-            audio_wav: audio_wav_base.clone(),
-            work_dir: work_dir.clone(),
-            raw_dir: raw_dir.clone(),
-            keep_raw: opts.keep_raw || opts.skip_encode,
+        .None
+    }
+
+    if !fs_mkdir_all(out_dir) {
+        cs_emit_err(opts.as_json, "failed to create output directory '${out_dir}'")
+        return 1i32
+    }
+
+    let auto_work: bool = opts.work_dir.len() == 0u64
+    let work_dir: str = if auto_work {
+        match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-stage-site-media") {
+            .Ok(d) => move d,
+            .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
         }
-        if ember_tasks.len() > 0u64 {
-            if cs_spawn_and_run_session(plan, "ember", launch, ember_tasks.view_of()) is .Err(e) {
-                cs_emit_err(opts.as_json, e)
-                return 1i32
+    } else {
+        resolve_abs_path(opts.work_dir)
+    }
+    defer {
+        if auto_work && !opts.keep_raw && !opts.skip_encode && !(opts.record_audio && opts.record_audio_path.len() == 0u64) {
+            fs_remove_tree_quiet(work_dir)
+        }
+    }
+
+    // Create an exclusively owned per-run directory under `<work-dir>/raw` so
+    // cleanup only ever removes this run's directory, never `<work-dir>/raw`
+    // itself or any pre-existing sibling files.
+    let raw_root: str = pjoin(work_dir, "raw")
+    let raw_dir: str = match cs_create_exclusive_subdir(raw_root, "run") {
+        .Ok(d) => move d,
+        .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
+    }
+    defer {
+        if !opts.keep_raw && !opts.skip_encode {
+            fs_remove_tree_quiet(raw_dir)
+        }
+    }
+
+    let (ember_tasks, laser_tasks) = cs_schedule_tasks(plan, selected.view_of(), raw_dir)
+
+    let audio_wav_base: str = if !opts.record_audio {
+        ""
+    } else if opts.record_audio_path.len() > 0u64 {
+        resolve_abs_path(opts.record_audio_path)
+    } else {
+        pjoin(work_dir, "audio.wav")
+    }
+
+    match attach_ctrl {
+        .Some(ctrl) => {
+            if ember_tasks.len() > 0u64 {
+                if cs_drive_tasks(plan, "ember", ctrl, ember_tasks.view_of(), raw_dir, opts.keep_raw || opts.skip_encode) is .Err(e) {
+                    cs_emit_err(opts.as_json, e)
+                    return 1i32
+                }
             }
-        }
-        if laser_tasks.len() > 0u64 {
-            if cs_spawn_and_run_session(plan, "laserio", launch, laser_tasks.view_of()) is .Err(e) {
-                cs_emit_err(opts.as_json, e)
-                return 1i32
+            if laser_tasks.len() > 0u64 {
+                if cs_drive_tasks(plan, "laserio", ctrl, laser_tasks.view_of(), raw_dir, opts.keep_raw || opts.skip_encode) is .Err(e) {
+                    cs_emit_err(opts.as_json, e)
+                    return 1i32
+                }
             }
-        }
+        },
+        .None => {
+            let launch: CsSessionLaunch = CsSessionLaunch {
+                bin_dir: bin_dir.clone(),
+                mvmap_path: opts.mvmap_path.clone(),
+                mcpt_path: opts.mcpt_path.clone(),
+                audio_wav: audio_wav_base.clone(),
+                work_dir: work_dir.clone(),
+                raw_dir: raw_dir.clone(),
+                keep_raw: opts.keep_raw || opts.skip_encode,
+            }
+            if ember_tasks.len() > 0u64 {
+                if cs_spawn_and_run_session(plan, "ember", launch, ember_tasks.view_of()) is .Err(e) {
+                    cs_emit_err(opts.as_json, e)
+                    return 1i32
+                }
+            }
+            if laser_tasks.len() > 0u64 {
+                if cs_spawn_and_run_session(plan, "laserio", launch, laser_tasks.view_of()) is .Err(e) {
+                    cs_emit_err(opts.as_json, e)
+                    return 1i32
+                }
+            }
+        },
     }
 
     if opts.skip_encode {
