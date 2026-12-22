@@ -75,7 +75,7 @@ test "uniform catalog has unique dense ids, unique names, and full round-trip" {
         }
         i += 1u64
     }
-    assert std_uniform_by_id(STD_UNIFORM_COUNT) is .None
+    assert std_uniform_by_id(ALL_STD_UNIFORM_COUNT) is .None
     assert std_uniform_by_id(65535u16) is .None
 }
 
@@ -713,4 +713,134 @@ test "BSL/Complementary-styled shaders.properties and block.properties end-to-en
     assert bidx.lookup_state_str("minecraft:oak_leaves[persistent=true,distance=7]") == .Some(10011i32)
     assert bidx.lookup_state_str("minecraft:redstone_lamp[lit=true]") == .Some(10024i32)
     assert bidx.lookup_state_str("minecraft:redstone_lamp[lit=false]") is .None
+}
+
+/// Zero-allocation budget probe for `lookup_std_uniform` on extended catalog entries.
+@budget(max_heap_allocs: 0)
+priv fn tu_lookup_ext_uniform_zero_alloc() -> u64 {
+    let acc: u64 = 0u64
+    if lookup_std_uniform("dimensionId") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("currentRenderedItemId") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("chunkOffset") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("relativeEyePosition") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("cameraPositionInt") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("previousCameraPositionFract") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("shadowMapResolution") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("eyeBrightness") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("atlasSize") is .Some(id) { acc += id.to_u64() }
+    acc
+}
+
+test "uniform extended catalog preserves base 98 ABI and resolves all types" {
+    assert STD_UNIFORM_COUNT == 98u16
+    assert EXT_STD_UNIFORM_COUNT == 28u16
+    assert ALL_STD_UNIFORM_COUNT == 126u16
+    let ext: [StdUniformSpec; 28] = ext_std_uniform_catalog()
+    let i: u64 = 0u64
+    while i < ext.len() {
+        let expected_id: u16 = STD_UNIFORM_COUNT + i.to_u16()
+        assert ext[i].id == expected_id
+        assert lookup_std_uniform(ext[i].name) == .Some(expected_id)
+        assert canonical_uniform_name(ext[i].name) == .Some(ext[i].name.clone())
+        match std_uniform_by_id(expected_id) {
+            .Some(spec) => {
+                assert spec.id == expected_id
+                assert spec.name == ext[i].name
+                assert spec.ty == ext[i].ty
+                assert spec.scope == ext[i].scope
+            },
+            .None => assert false,
+        }
+        i += 1u64
+    }
+
+    // Verify exact GLSL types for key base and extended uniforms.
+    let checks: [(str, UniformType); 24] = [
+        ("eyeBrightness", .IVec2),
+        ("eyeBrightnessSmooth", .IVec2),
+        ("atlasSize", .IVec2),
+        ("dimensionId", .Int),
+        ("entityId", .Int),
+        ("blockEntityId", .Int),
+        ("currentRenderedItemId", .Int),
+        ("heldItemId", .Int),
+        ("heldItemId2", .Int),
+        ("heldBlockLightValue", .Int),
+        ("heldBlockLightValue2", .Int),
+        ("shadowMapResolution", .Int),
+        ("renderStage", .Int),
+        ("entityColor", .Vec4),
+        ("chunkOffset", .Vec3),
+        ("relativeEyePosition", .Vec3),
+        ("cameraPositionInt", .IVec3),
+        ("previousCameraPositionInt", .IVec3),
+        ("cameraPositionFract", .Vec3),
+        ("previousCameraPositionFract", .Vec3),
+        ("alphaTestRef", .Float),
+        ("viewWidth", .Float),
+        ("viewHeight", .Float),
+        ("aspectRatio", .Float),
+    ]
+    let ci: u64 = 0u64
+    while ci < 24u64 {
+        if lookup_std_uniform(checks[ci].0) is .Some(uid) {
+            if std_uniform_by_id(uid) is .Some(spec) {
+                assert spec.ty == checks[ci].1
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        ci += 1u64
+    }
+    assert tu_lookup_ext_uniform_zero_alloc() > 0u64
+}
+
+test "properties env normalizes bufferFlip and alphaTest false with builtin macros" {
+    let env: Map<str, str> = Map.new<str, str>()
+    let cfg: BuiltinMacroConfig = BuiltinMacroConfig.defaults(12101u32, 330u32)
+    cfg.os = .Windows
+    cfg.vendor = .Nvidia
+    cfg.old_hand_light = true
+    cfg.is_iris = true
+    seed_builtin_macros(mut env, cfg)
+    assert env.get_cloned_str("MC_VERSION") == .Some("12101")
+    assert env.get_cloned_str("MC_GL_VERSION") == .Some("330")
+    assert env.get_cloned_str("MC_RENDER_QUALITY") == .Some("1.0")
+    assert env.get_cloned_str("MC_HAND_DEPTH") == .Some("0.125")
+    assert env.get_cloned_str("MC_OS_WINDOWS") == .Some("1")
+    assert env.get_cloned_str("MC_GL_VENDOR_NVIDIA") == .Some("1")
+    assert env.get_cloned_str("MC_OLD_HAND_LIGHT") == .Some("1")
+    assert env.get_cloned_str("IS_IRIS") == .Some("1")
+
+    let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+    pb.push_str("#if MC_VERSION >= 11800 && defined IS_IRIS && defined MC_OS_WINDOWS\n")
+    pb.push_str("alphaTest.gbuffers_weather = false\n")
+    pb.push_str("alphaTest.gbuffers_terrain = GREATER 0.1\n")
+    pb.push_str("bufferFlip.composite.colortex0 = false\n")
+    pb.push_str("flip.composite.colortex1 = true\n")
+    pb.push_str("#endif\n")
+    match parse_shader_properties_env(bytes_buf_to_str(pb), env) {
+        .Ok(props) => {
+            assert props.alpha_tests.len() == 2u64
+            let saw_off: bool = false
+            let saw_gt: bool = false
+            let ai: u64 = 0u64
+            while ai < props.alpha_tests.len() {
+                if props.alpha_tests[ai].pass == "gbuffers_weather" && props.alpha_tests[ai].func == .Off {
+                    saw_off = true
+                }
+                if props.alpha_tests[ai].pass == "gbuffers_terrain" && props.alpha_tests[ai].func == .Greater {
+                    saw_gt = true
+                }
+                ai += 1u64
+            }
+            assert saw_off && saw_gt
+            assert props.flips.len() == 2u64
+            assert props.flips[0u64].pass == "composite" && props.flips[0u64].buffer == 1u8 && props.flips[0u64].flip
+            assert props.flips[1u64].pass == "composite" && props.flips[1u64].buffer == 0u8 && !props.flips[1u64].flip
+        },
+        .Err(_) => assert false,
+    }
 }
