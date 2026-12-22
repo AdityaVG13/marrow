@@ -29,6 +29,12 @@ public final class CreativeTabBridgeTest {
     public static void main(String[] args) throws Exception {
         testRepeatRefreshAfterMarkConnectionSyncedAndForceRefresh();
         testEmptyAndNullInputs();
+        testKeybindGlfwToLwjgl2();
+        testKeybindRegister1211AndCap();
+        testKeybindRegister2612();
+        testKeybindRegister1710();
+        testKeybindDecodeMcnt();
+        testKeybindFailClosedAndVmePropagation();
         System.out.println("[CreativeTabBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -366,5 +372,606 @@ public final class CreativeTabBridgeTest {
     private static void checkEq(int expected, int actual, String msg) {
         if (expected != actual) throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
         passed++;
+    }
+
+    // -----------------------------------------------------------------------
+    // HostKeybindBridge tests
+    // -----------------------------------------------------------------------
+
+    private static void testKeybindGlfwToLwjgl2() {
+        checkEq(0x1E, HostKeybindBridge.glfwToLwjgl2Key(65), "A -> 0x1E");
+        checkEq(0x22, HostKeybindBridge.glfwToLwjgl2Key(71), "G -> 0x22");
+        checkEq(0x2F, HostKeybindBridge.glfwToLwjgl2Key(86), "V -> 0x2F");
+        checkEq(0x25, HostKeybindBridge.glfwToLwjgl2Key(75), "K -> 0x25");
+        checkEq(0x2C, HostKeybindBridge.glfwToLwjgl2Key(90), "Z -> 0x2C");
+        checkEq(0x0B, HostKeybindBridge.glfwToLwjgl2Key(48), "0 -> 0x0B");
+        checkEq(0x02, HostKeybindBridge.glfwToLwjgl2Key(49), "1 -> 0x02");
+        checkEq(0x0A, HostKeybindBridge.glfwToLwjgl2Key(57), "9 -> 0x0A");
+        checkEq(0x3B, HostKeybindBridge.glfwToLwjgl2Key(290), "F1 -> 0x3B");
+        checkEq(0x41, HostKeybindBridge.glfwToLwjgl2Key(296), "F7 -> 0x41");
+        checkEq(0x43, HostKeybindBridge.glfwToLwjgl2Key(298), "F9 -> 0x43");
+        checkEq(0x58, HostKeybindBridge.glfwToLwjgl2Key(301), "F12 -> 0x58");
+        checkEq(0x0F, HostKeybindBridge.glfwToLwjgl2Key(258), "Tab -> 0x0F");
+        checkEq(0x1C, HostKeybindBridge.glfwToLwjgl2Key(257), "Enter -> 0x1C");
+        checkEq(0x01, HostKeybindBridge.glfwToLwjgl2Key(256), "Escape -> 0x01");
+        checkEq(0x39, HostKeybindBridge.glfwToLwjgl2Key(32), "Space -> 0x39");
+        checkEq(0x0E, HostKeybindBridge.glfwToLwjgl2Key(259), "Backspace -> 0x0E");
+        checkEq(0x2B, HostKeybindBridge.glfwToLwjgl2Key(92), "Backslash -> 0x2B");
+        checkEq(0xCB, HostKeybindBridge.glfwToLwjgl2Key(263), "Left -> 0xCB");
+        checkEq(0xCD, HostKeybindBridge.glfwToLwjgl2Key(262), "Right -> 0xCD");
+        checkEq(0xC8, HostKeybindBridge.glfwToLwjgl2Key(265), "Up -> 0xC8");
+        checkEq(0xD0, HostKeybindBridge.glfwToLwjgl2Key(264), "Down -> 0xD0");
+        checkEq(0x2A, HostKeybindBridge.glfwToLwjgl2Key(340), "LShift -> 0x2A");
+        checkEq(0x36, HostKeybindBridge.glfwToLwjgl2Key(344), "RShift -> 0x36");
+        checkEq(0x1D, HostKeybindBridge.glfwToLwjgl2Key(341), "LCtrl -> 0x1D");
+        checkEq(0x9D, HostKeybindBridge.glfwToLwjgl2Key(345), "RCtrl -> 0x9D");
+        checkEq(0x38, HostKeybindBridge.glfwToLwjgl2Key(342), "LAlt -> 0x38");
+        checkEq(0xB8, HostKeybindBridge.glfwToLwjgl2Key(346), "RAlt -> 0xB8");
+        checkEq(0xC9, HostKeybindBridge.glfwToLwjgl2Key(266), "PageUp -> 0xC9");
+        checkEq(0xD1, HostKeybindBridge.glfwToLwjgl2Key(267), "PageDown -> 0xD1");
+        checkEq(0xC7, HostKeybindBridge.glfwToLwjgl2Key(268), "Home -> 0xC7");
+        checkEq(0xCF, HostKeybindBridge.glfwToLwjgl2Key(269), "End -> 0xCF");
+        checkEq(0xD3, HostKeybindBridge.glfwToLwjgl2Key(261), "Delete -> 0xD3");
+
+        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(0), "0 -> KEY_NONE");
+        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(-1), "negative -> KEY_NONE");
+        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(2), "mouse code 2 -> KEY_NONE");
+        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(349), "unmapped 349 -> KEY_NONE");
+        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(9999), "out-of-range -> KEY_NONE");
+
+        checkEq(65, HostKeybindBridge.lwjgl2ToGlfwKey(0x1E), "LWJGL2 A -> GLFW 65");
+        checkEq(301, HostKeybindBridge.lwjgl2ToGlfwKey(0x58), "LWJGL2 F12 -> GLFW 301");
+        checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(0), "LWJGL2 0 -> GLFW 0");
+        checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(-100), "LWJGL2 mouse -100 -> GLFW 0");
+        checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(999), "LWJGL2 out-of-range -> GLFW 0");
+    }
+
+    private static SymbolTable buildKeybindSyms21(boolean includeSortOrder, boolean includeInputType) throws IOException {
+        String base = "com/marrow/hostcore/CreativeTabBridgeTest$";
+        List<String[]> classes = new ArrayList<String[]>();
+        classes.add(new String[] { "net/minecraft/client/Options", base + "FakeOptions21" });
+        classes.add(new String[] { "net/minecraft/client/KeyMapping", base + "FakeKeyMapping21" });
+        classes.add(new String[] { "com/mojang/blaze3d/platform/InputConstants$Key", base + "FakeInputKey21" });
+        if (includeInputType) {
+            classes.add(new String[] { "com/mojang/blaze3d/platform/InputConstants$Type", base + "FakeInputType21" });
+        }
+
+        List<String[]> fields = new ArrayList<String[]>();
+        fields.add(new String[] { "net/minecraft/client/Options", "keyMappings", "W", "[L" + base + "FakeKeyMapping21;" });
+        if (includeSortOrder) {
+            fields.add(new String[] { "net/minecraft/client/KeyMapping", "CATEGORY_SORT_ORDER", "k", "Ljava/util/Map;" });
+        }
+        fields.add(new String[] { "net/minecraft/client/KeyMapping", "key", "o", "L" + base + "FakeInputKey21;" });
+        if (includeInputType) {
+            fields.add(new String[] { "com/mojang/blaze3d/platform/InputConstants$Type", "KEYSYM", "a", "L" + base + "FakeInputType21;" });
+            fields.add(new String[] { "com/mojang/blaze3d/platform/InputConstants$Type", "MOUSE", "c", "L" + base + "FakeInputType21;" });
+        }
+
+        List<String[]> methods = new ArrayList<String[]>();
+        methods.add(new String[] { "net/minecraft/client/KeyMapping", "getName", "()Ljava/lang/String;", "h", "()Ljava/lang/String;" });
+        methods.add(new String[] { "net/minecraft/client/KeyMapping", "resetMapping", "()V", "d", "()V" });
+        methods.add(new String[] { "com/mojang/blaze3d/platform/InputConstants$Key", "getValue", "()I", "b", "()I" });
+        if (includeInputType) {
+            methods.add(new String[] {
+                "com/mojang/blaze3d/platform/InputConstants$Key", "getType",
+                "()Lcom/mojang/blaze3d/platform/InputConstants$Type;",
+                "a", "()L" + base + "FakeInputType21;"
+            });
+        }
+        return SymbolTable.parse(buildMvmap(
+            HostAbi.MC_1_21_1,
+            classes.toArray(new String[0][]),
+            fields.toArray(new String[0][]),
+            methods.toArray(new String[0][])
+        ));
+    }
+
+    private static void testKeybindRegister1211AndCap() throws Exception {
+        FakeKeyMapping21.resetState();
+        FakeKeyMapping21.k.put("key.categories.movement", Integer.valueOf(1));
+        FakeKeyMapping21.k.put("key.categories.misc", Integer.valueOf(7));
+
+        FakeKeyMapping21 vanilla = new FakeKeyMapping21("key.forward", 87, "key.categories.movement");
+        FakeOptions21 opts = new FakeOptions21(new FakeKeyMapping21[] { vanilla });
+        SymbolTable syms = buildKeybindSyms21(true, true);
+        ClassLoader cl = CreativeTabBridgeTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+
+        List<HostKeybindBridge.KeybindSpec> specs = Arrays.asList(
+            new HostKeybindBridge.KeybindSpec("mc:forward", "key.forward", "key.categories.movement", 87, 0, 0),
+            new HostKeybindBridge.KeybindSpec("refinedstorage:open_wireless_grid", "category.refinedstorage.key_bindings", 71, 0, 0),
+            new HostKeybindBridge.KeybindSpec("refinedstorage:open_wireless_grid", "category.refinedstorage.key_bindings", 71, 0, 0),
+            new HostKeybindBridge.KeybindSpec("jei:previous_page", "JEI", 0, 0, 1),
+            new HostKeybindBridge.KeybindSpec("jei:clear_search_bar", "JEI", 2, 0, 1),
+            new HostKeybindBridge.KeybindSpec("mekanism:mode", "constants.mekanism.mod_name", 78, 0, 0),
+            null
+        );
+
+        int added = HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, opts, specs, syms, cl, diag);
+        checkEq(4, added, "1.21.1 adds 4 unique keybinds (skips vanilla dup, inner dup, null)");
+        checkEq(5, opts.W.length, "1.21.1 keyMappings length is 1 + 4");
+        checkEq(1, FakeKeyMapping21.resetCalls, "1.21.1 resetMapping called once");
+        checkEq(1, FakeKeyMapping21.k.get("key.categories.movement").intValue(), "1.21.1 preserves existing sort order");
+        checkEq(7, FakeKeyMapping21.k.get("key.categories.misc").intValue(), "1.21.1 preserves misc sort order");
+        checkEq(8, FakeKeyMapping21.k.get("category.refinedstorage.key_bindings").intValue(), "1.21.1 assigns sort order 8");
+        checkEq(9, FakeKeyMapping21.k.get("JEI").intValue(), "1.21.1 assigns sort order 9");
+        checkEq(10, FakeKeyMapping21.k.get("constants.mekanism.mod_name").intValue(), "1.21.1 assigns sort order 10");
+
+        checkEq(71, opts.W[1].o.b(), "1.21.1 RS G keycode");
+        checkEq(-1, opts.W[2].o.b(), "1.21.1 unbound 0 maps to -1 (InputConstants.UNKNOWN)");
+        check(opts.W[3].o.a() == FakeInputType21.c, "1.21.1 MOUSE_2 binds with MOUSE type when mapped");
+        checkEq(1, opts.W[3].o.b(), "1.21.1 MOUSE_2 maps to GLFW mouse button 1");
+
+        checkEq(0, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_21_1, opts.W[2], syms), "1.21.1 readCurrentKeyCode unbound -> 0");
+        checkEq(2, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_21_1, opts.W[3], syms), "1.21.1 readCurrentKeyCode mouse 1 -> 2");
+        opts.W[1].rebind(new FakeInputKey21(FakeInputType21.a, 82));
+        checkEq(82, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_21_1, opts.W[1], syms), "1.21.1 readCurrentKeyCode rebound R -> 82");
+
+        int repeat = HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, opts, specs, syms, cl, diag);
+        checkEq(0, repeat, "1.21.1 repeat registration adds 0");
+        checkEq(1, FakeKeyMapping21.resetCalls, "1.21.1 repeat registration does not call resetMapping");
+
+        // Without InputConstants$Type mapped, mouse code 2 falls back to unbound (-1).
+        SymbolTable symsNoType = buildKeybindSyms21(true, false);
+        int addedNoType = HostKeybindBridge.registerKeybinds(
+            HostAbi.MC_1_21_1, opts,
+            Collections.singletonList(new HostKeybindBridge.KeybindSpec("jei:alt_mouse", "JEI", 2, 0, 1)),
+            symsNoType, cl, diag
+        );
+        checkEq(1, addedNoType, "1.21.1 without InputConstants$Type still registers");
+        checkEq(-1, opts.W[5].o.b(), "1.21.1 without InputConstants$Type maps mouse code to -1");
+
+        // MAX_KEYBINDS cap (512 total including existing entries).
+        List<HostKeybindBridge.KeybindSpec> flood = new ArrayList<HostKeybindBridge.KeybindSpec>(600);
+        for (int i = 0; i < 600; i++) {
+            flood.add(new HostKeybindBridge.KeybindSpec("cap:k" + i, "category.cap.test", 65 + (i % 26), 0, 0));
+        }
+        int capped = HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, opts, flood, syms, cl, diag);
+        checkEq(HostKeybindBridge.MAX_KEYBINDS - 6, capped, "1.21.1 caps added count at MAX_KEYBINDS - existing");
+        checkEq(HostKeybindBridge.MAX_KEYBINDS, opts.W.length, "1.21.1 total array length equals MAX_KEYBINDS");
+        int afterCap = HostKeybindBridge.registerKeybinds(
+            HostAbi.MC_1_21_1, opts,
+            Collections.singletonList(new HostKeybindBridge.KeybindSpec("cap:extra", "category.cap.test", 65, 0, 0)),
+            syms, cl, diag
+        );
+        checkEq(0, afterCap, "1.21.1 adds 0 once MAX_KEYBINDS is reached");
+    }
+
+    private static SymbolTable buildKeybindSyms26(boolean includeCategory) throws IOException {
+        String base = "com/marrow/hostcore/CreativeTabBridgeTest$";
+        List<String[]> classes = new ArrayList<String[]>();
+        classes.add(new String[] { "net/minecraft/client/Options", base + "FakeOptions26" });
+        classes.add(new String[] { "net/minecraft/client/KeyMapping", base + "FakeKeyMapping26" });
+        classes.add(new String[] { "net/minecraft/resources/Identifier", base + "FakeId26" });
+        classes.add(new String[] { "com/mojang/blaze3d/platform/InputConstants$Key", base + "FakeInputKey21" });
+        if (includeCategory) {
+            classes.add(new String[] { "net/minecraft/client/KeyMapping$Category", base + "FakeCategory26" });
+        }
+        String[][] fields = new String[][] {
+            { "net/minecraft/client/Options", "keyMappings", "keyMappings", "[L" + base + "FakeKeyMapping26;" },
+            { "net/minecraft/client/KeyMapping", "key", "key", "L" + base + "FakeInputKey21;" },
+            { "net/minecraft/client/KeyMapping$Category", "SORT_ORDER", "SORT_ORDER", "Ljava/util/List;" }
+        };
+        String[][] methods = new String[][] {
+            { "net/minecraft/client/KeyMapping", "getName", "()Ljava/lang/String;", "getName", "()Ljava/lang/String;" },
+            { "net/minecraft/client/KeyMapping", "getCategory", "()Lnet/minecraft/client/KeyMapping$Category;",
+                "getCategory", "()L" + base + "FakeCategory26;" },
+            { "net/minecraft/client/KeyMapping", "resetMapping", "()V", "resetMapping", "()V" },
+            { "net/minecraft/resources/Identifier", "fromNamespaceAndPath",
+                "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)L" + base + "FakeId26;" },
+            { "net/minecraft/client/KeyMapping$Category", "register",
+                "(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;",
+                "register", "(L" + base + "FakeId26;)L" + base + "FakeCategory26;" },
+            { "net/minecraft/client/KeyMapping$Category", "id",
+                "()Lnet/minecraft/resources/Identifier;",
+                "id", "()L" + base + "FakeId26;" },
+            { "com/mojang/blaze3d/platform/InputConstants$Key", "getValue", "()I", "b", "()I" }
+        };
+        return SymbolTable.parse(buildMvmap(HostAbi.MC_26_1_2, classes.toArray(new String[0][]), fields, methods));
+    }
+
+    private static void testKeybindRegister2612() throws Exception {
+        FakeCategory26.resetState();
+        FakeKeyMapping26.resetState();
+        FakeCategory26 movement = FakeCategory26.register(FakeId26.fromNamespaceAndPath("minecraft", "movement"));
+        FakeKeyMapping26 existing = new FakeKeyMapping26("key.jump", 32, movement);
+        FakeOptions26 opts = new FakeOptions26(new FakeKeyMapping26[] { existing });
+        SymbolTable syms = buildKeybindSyms26(true);
+        ClassLoader cl = CreativeTabBridgeTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+
+        List<HostKeybindBridge.KeybindSpec> specs = Arrays.asList(
+            new HostKeybindBridge.KeybindSpec("mc:jump", "key.jump", "key.categories.movement", 32, 0, 0),
+            new HostKeybindBridge.KeybindSpec("test:sprint2", "key.categories.movement", 74, 0, 0),
+            new HostKeybindBridge.KeybindSpec("jei:show_recipes", "JEI", 82, 0, 1),
+            new HostKeybindBridge.KeybindSpec("jei:show_uses", "JEI", 85, 0, 1),
+            new HostKeybindBridge.KeybindSpec("refinedstorage:open_wireless_grid", "category.refinedstorage.key_bindings", 71, 0, 0),
+            new HostKeybindBridge.KeybindSpec("mekanism:mode", "constants.mekanism.mod_name", 78, 0, 0)
+        );
+        int added = HostKeybindBridge.registerKeybinds(HostAbi.MC_26_1_2, opts, specs, syms, cl, diag);
+        checkEq(5, added, "26.1.2 adds 5 unique keybinds");
+        checkEq(6, opts.keyMappings.length, "26.1.2 keyMappings length is 1 + 5");
+        checkEq(1, FakeKeyMapping26.resetCalls, "26.1.2 resetMapping called once");
+        check(opts.keyMappings[1].category == movement, "26.1.2 reuses identical vanilla MOVEMENT instance");
+        check(opts.keyMappings[2].category == opts.keyMappings[3].category, "26.1.2 shares Category instance across same mod");
+        check("jei:jei".equals(opts.keyMappings[2].category.id.toString()), "26.1.2 sanitizes uppercase JEI -> jei:jei");
+        check("refinedstorage:key_bindings".equals(opts.keyMappings[4].category.id.toString()),
+            "26.1.2 maps category.refinedstorage.key_bindings -> refinedstorage:key_bindings");
+        check("mekanism:constants.mekanism.mod_name".equals(opts.keyMappings[5].category.id.toString()),
+            "26.1.2 maps constants.mekanism.mod_name with spec namespace");
+
+        // Second call adding another JEI keybind reuses existing SORT_ORDER entry without throwing.
+        FakeCategory26 jeiCat = opts.keyMappings[2].category;
+        int added2 = HostKeybindBridge.registerKeybinds(
+            HostAbi.MC_26_1_2, opts,
+            Collections.singletonList(new HostKeybindBridge.KeybindSpec("jei:toggle_bookmark", "JEI", 65, 0, 1)),
+            syms, cl, diag
+        );
+        checkEq(1, added2, "26.1.2 second call adds 1");
+        check(opts.keyMappings[6].category == jeiCat, "26.1.2 second call reuses existing Category instance");
+
+        opts.keyMappings[2].key = new FakeInputKey21(FakeInputType21.a, 84);
+        checkEq(84, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_26_1_2, opts.keyMappings[2], syms),
+            "26.1.2 readCurrentKeyCode rebound T -> 84");
+    }
+
+    private static SymbolTable buildKeybindSyms17(boolean includeReset) throws IOException {
+        String base = "com/marrow/hostcore/CreativeTabBridgeTest$";
+        String[][] classes = new String[][] {
+            { "net/minecraft/client/settings/GameSettings", base + "FakeSettings17" },
+            { "net/minecraft/client/settings/KeyBinding", base + "FakeKeyBinding17" }
+        };
+        String[][] fields = new String[][] {
+            { "net/minecraft/client/settings/GameSettings", "keyBindings", "as", "[L" + base + "FakeKeyBinding17;" }
+        };
+        List<String[]> methods = new ArrayList<String[]>();
+        methods.add(new String[] { "net/minecraft/client/settings/KeyBinding", "getKeyDescription", "()Ljava/lang/String;", "g", "()Ljava/lang/String;" });
+        methods.add(new String[] { "net/minecraft/client/settings/KeyBinding", "getKeyCode", "()I", "i", "()I" });
+        if (includeReset) {
+            methods.add(new String[] { "net/minecraft/client/settings/KeyBinding", "resetKeyBindingArrayAndHash", "()V", "b", "()V" });
+        }
+        return SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, classes, fields, methods.toArray(new String[0][])));
+    }
+
+    private static void testKeybindRegister1710() throws Exception {
+        FakeKeyBinding17.resetState();
+        FakeKeyBinding17 existing = new FakeKeyBinding17("key.inventory", 0x12, "key.categories.inventory");
+        FakeSettings17 settings = new FakeSettings17(new FakeKeyBinding17[] { existing });
+        SymbolTable syms = buildKeybindSyms17(true);
+        ClassLoader cl = CreativeTabBridgeTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+
+        List<HostKeybindBridge.KeybindSpec> specs = Arrays.asList(
+            new HostKeybindBridge.KeybindSpec("mc:inv", "key.inventory", "key.categories.inventory", 69, 0, 0),
+            new HostKeybindBridge.KeybindSpec("rs:grid", "category.refinedstorage.key_bindings", 71, 0, 0),
+            new HostKeybindBridge.KeybindSpec("rs:search", "category.refinedstorage.key_bindings", 258, 0, 1),
+            new HostKeybindBridge.KeybindSpec("jei:light", "JEI", 296, 0, 0),
+            new HostKeybindBridge.KeybindSpec("jei:none", "JEI", 0, 0, 1)
+        );
+        int added = HostKeybindBridge.registerKeybinds(HostAbi.MC_1_7_10, settings, specs, syms, cl, diag);
+        checkEq(4, added, "1.7.10 adds 4 unique keybinds");
+        checkEq(5, settings.as.length, "1.7.10 keyBindings length is 1 + 4");
+        checkEq(1, FakeKeyBinding17.resetCalls, "1.7.10 resetKeyBindingArrayAndHash called once");
+        checkEq(0x22, settings.as[1].i(), "1.7.10 G -> LWJGL2 0x22");
+        checkEq(0x0F, settings.as[2].i(), "1.7.10 Tab -> LWJGL2 0x0F");
+        checkEq(0x41, settings.as[3].i(), "1.7.10 F7 -> LWJGL2 0x41");
+        checkEq(0, settings.as[4].i(), "1.7.10 unbound -> LWJGL2 0");
+
+        settings.as[1].code = 0x1E; // A
+        checkEq(65, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, settings.as[1], syms),
+            "1.7.10 readCurrentKeyCode rebound LWJGL2 A -> GLFW 65");
+        checkEq(0, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, settings.as[4], syms),
+            "1.7.10 readCurrentKeyCode unbound -> 0");
+    }
+
+    private static void testKeybindDecodeMcnt() {
+        byte[] id0 = "jei:show_recipes".getBytes(StandardCharsets.UTF_8);
+        byte[] cat0 = "JEI".getBytes(StandardCharsets.UTF_8);
+        byte[] id1 = "mekanism:description".getBytes(StandardCharsets.UTF_8);
+        byte[] cat1 = "constants.mekanism.mod_name".getBytes(StandardCharsets.UTF_8);
+        int tblOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int tblLen = 2 * HostKeybindBridge.STRIDE_KEYBIND;
+        int poolOff = tblOff + tblLen;
+        int poolLen = id0.length + cat0.length + id1.length + cat1.length;
+        int total = poolOff + poolLen;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, poolLen);
+        int dirBase = ItemDef88.MCNT_HEADER_BYTES + HostKeybindBridge.TBL_KEYBIND * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, dirBase, tblOff);
+        Xxh64.putLe32(raw, dirBase + 4, 2);
+        Xxh64.putLe32(raw, dirBase + 8, HostKeybindBridge.STRIDE_KEYBIND);
+
+        int p = 0;
+        System.arraycopy(id0, 0, raw, poolOff + p, id0.length); int id0Off = p; p += id0.length;
+        System.arraycopy(cat0, 0, raw, poolOff + p, cat0.length); int cat0Off = p; p += cat0.length;
+        System.arraycopy(id1, 0, raw, poolOff + p, id1.length); int id1Off = p; p += id1.length;
+        System.arraycopy(cat1, 0, raw, poolOff + p, cat1.length); int cat1Off = p;
+
+        HostCoreRuntime.putLe64(raw, tblOff, Xxh64.hash("jei:show_recipes"));
+        Xxh64.putLe32(raw, tblOff + 8, id0Off);
+        Xxh64.putLe32(raw, tblOff + 12, id0.length);
+        Xxh64.putLe32(raw, tblOff + 16, cat0Off);
+        Xxh64.putLe32(raw, tblOff + 20, cat0.length);
+        raw[tblOff + 24] = 82; raw[tblOff + 25] = 0;
+        raw[tblOff + 26] = 0; raw[tblOff + 27] = 0;
+        raw[tblOff + 28] = 1;
+
+        int r1 = tblOff + HostKeybindBridge.STRIDE_KEYBIND;
+        HostCoreRuntime.putLe64(raw, r1, Xxh64.hash("mekanism:description"));
+        Xxh64.putLe32(raw, r1 + 8, id1Off);
+        Xxh64.putLe32(raw, r1 + 12, id1.length);
+        Xxh64.putLe32(raw, r1 + 16, cat1Off);
+        Xxh64.putLe32(raw, r1 + 20, cat1.length);
+        raw[r1 + 24] = 78; raw[r1 + 25] = 0;
+        raw[r1 + 26] = 1; raw[r1 + 27] = 0;
+        raw[r1 + 28] = 1;
+
+        List<HostKeybindBridge.KeybindSpec> decoded = HostKeybindBridge.decodeTableFromMcnt(raw);
+        checkEq(2, decoded.size(), "MCNT decodes 2 keybinds");
+        check("jei:show_recipes".equals(decoded.get(0).id), "MCNT row 0 id");
+        check("key.jei.show_recipes".equals(decoded.get(0).translationKey), "MCNT row 0 translationKey");
+        check("JEI".equals(decoded.get(0).category), "MCNT row 0 category");
+        checkEq(82, decoded.get(0).glfwKey, "MCNT row 0 glfwKey");
+        checkEq(1, decoded.get(0).context, "MCNT row 0 context");
+        check("mekanism:description".equals(decoded.get(1).id), "MCNT row 1 id");
+        checkEq(1, decoded.get(1).mods, "MCNT row 1 mod_mask");
+
+        boolean threw = false;
+        try {
+            HostKeybindBridge.decodeTableFromMcnt(new byte[16]);
+        } catch (IllegalArgumentException expected) {
+            threw = true;
+        }
+        check(threw, "MCNT truncated header throws IllegalArgumentException");
+    }
+
+    private static void testKeybindFailClosedAndVmePropagation() throws Exception {
+        ClassLoader cl = CreativeTabBridgeTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        List<HostKeybindBridge.KeybindSpec> one = Collections.singletonList(
+            new HostKeybindBridge.KeybindSpec("mod:a", "category.mod.a", 65, 0, 0)
+        );
+        SymbolTable empty21 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, new String[0][], new String[0][], new String[0][]));
+        checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, null, one, empty21, cl, diag), "null options -> 0");
+        checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, new Object(), null, empty21, cl, diag), "null specs -> 0");
+        checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, new Object(),
+            Collections.<HostKeybindBridge.KeybindSpec>emptyList(), empty21, cl, diag), "empty specs -> 0");
+        checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, new Object(), one, null, cl, diag), "null symbols -> 0");
+        checkEq(0, HostKeybindBridge.registerKeybinds(99999, new Object(), one, empty21, cl, diag), "unsupported mcVersion -> 0");
+        checkEq(0, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_21_1, null, empty21), "readCurrentKeyCode null -> 0");
+        checkEq(0, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_21_1, new Object(), empty21), "readCurrentKeyCode missing syms -> 0");
+
+        // 1.21.1 missing CATEGORY_SORT_ORDER fails closed without calling resetMapping.
+        FakeKeyMapping21.resetState();
+        FakeOptions21 opts21 = new FakeOptions21(new FakeKeyMapping21[0]);
+        SymbolTable missingSort21 = buildKeybindSyms21(false, false);
+        checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, opts21, one, missingSort21, cl, diag),
+            "1.21.1 missing CATEGORY_SORT_ORDER -> 0");
+        checkEq(0, opts21.W.length, "1.21.1 missing symbol leaves array untouched");
+        checkEq(0, FakeKeyMapping21.resetCalls, "1.21.1 missing symbol does not call resetMapping");
+
+        // 1.7.10 missing resetKeyBindingArrayAndHash fails closed without mutating array.
+        FakeKeyBinding17.resetState();
+        FakeSettings17 settings17 = new FakeSettings17(new FakeKeyBinding17[0]);
+        SymbolTable missingReset17 = buildKeybindSyms17(false);
+        checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_7_10, settings17, one, missingReset17, cl, diag),
+            "1.7.10 missing resetKeyBindingArrayAndHash -> 0");
+        checkEq(0, settings17.as.length, "1.7.10 missing symbol leaves array untouched");
+
+        // 26.1.2 missing Category class fails closed without mutating array.
+        FakeKeyMapping26.resetState();
+        FakeOptions26 opts26 = new FakeOptions26(new FakeKeyMapping26[0]);
+        SymbolTable missingCat26 = buildKeybindSyms26(false);
+        checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_26_1_2, opts26, one, missingCat26, cl, diag),
+            "26.1.2 missing Category class -> 0");
+        checkEq(0, opts26.keyMappings.length, "26.1.2 missing Category leaves array untouched");
+
+        // VirtualMachineError propagation from getName(), constructor, resetMapping(), and getKeyCode().
+        SymbolTable syms21 = buildKeybindSyms21(true, false);
+        try {
+            FakeKeyMapping21.resetState();
+            FakeKeyMapping21.throwOnGetName = new InternalError("vme-name");
+            FakeOptions21 o = new FakeOptions21(new FakeKeyMapping21[] { new FakeKeyMapping21("key.x", 88, "c") });
+            boolean caught = false;
+            try {
+                HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, o, one, syms21, cl, diag);
+            } catch (InternalError e) {
+                caught = "vme-name".equals(e.getMessage());
+            }
+            check(caught, "VME from getName propagates");
+
+            FakeKeyMapping21.resetState();
+            FakeKeyMapping21.throwOnCtor = new InternalError("vme-ctor");
+            caught = false;
+            try {
+                HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, new FakeOptions21(new FakeKeyMapping21[0]), one, syms21, cl, diag);
+            } catch (InternalError e) {
+                caught = "vme-ctor".equals(e.getMessage());
+            }
+            check(caught, "VME from constructor propagates");
+
+            FakeKeyMapping21.resetState();
+            FakeKeyMapping21.throwOnReset = new InternalError("vme-reset");
+            caught = false;
+            try {
+                HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, new FakeOptions21(new FakeKeyMapping21[0]), one, syms21, cl, diag);
+            } catch (InternalError e) {
+                caught = "vme-reset".equals(e.getMessage());
+            }
+            check(caught, "VME from resetMapping propagates");
+        } finally {
+            FakeKeyMapping21.resetState();
+        }
+
+        SymbolTable syms17 = buildKeybindSyms17(true);
+        try {
+            FakeKeyBinding17.resetState();
+            FakeKeyBinding17.throwOnGetCode = new InternalError("vme-code");
+            boolean caught = false;
+            try {
+                HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, new FakeKeyBinding17("k", 0x1E, "c"), syms17, diag);
+            } catch (InternalError e) {
+                caught = "vme-code".equals(e.getMessage());
+            }
+            check(caught, "VME from 1.7.10 getKeyCode propagates");
+        } finally {
+            FakeKeyBinding17.resetState();
+        }
+    }
+
+    public enum FakeInputType21 { a, b, c }
+
+    public static final class FakeInputKey21 {
+        private final FakeInputType21 type;
+        private final int value;
+        public FakeInputKey21(FakeInputType21 type, int value) { this.type = type; this.value = value; }
+        public FakeInputType21 a() { return type; }
+        public int b() { return value; }
+    }
+
+    public static final class FakeKeyMapping21 {
+        private static final LinkedHashMap<String, Integer> k = new LinkedHashMap<String, Integer>();
+        static int resetCalls;
+        static VirtualMachineError throwOnGetName;
+        static VirtualMachineError throwOnCtor;
+        static VirtualMachineError throwOnReset;
+
+        private final String l;
+        public FakeInputKey21 o;
+
+        public FakeKeyMapping21(String name, int keyCode, String category) {
+            this(name, FakeInputType21.a, keyCode, category);
+        }
+
+        public FakeKeyMapping21(String name, FakeInputType21 type, int keyCode, String category) {
+            if (throwOnCtor != null) {
+                throw throwOnCtor;
+            }
+            this.l = name;
+            this.o = new FakeInputKey21(type, keyCode);
+        }
+
+        public String h() {
+            if (throwOnGetName != null) {
+                throw throwOnGetName;
+            }
+            return l;
+        }
+
+        public void rebind(FakeInputKey21 next) { this.o = next; }
+
+        public static void d() {
+            resetCalls++;
+            if (throwOnReset != null) {
+                throw throwOnReset;
+            }
+        }
+
+        static void resetState() {
+            k.clear();
+            resetCalls = 0;
+            throwOnGetName = null;
+            throwOnCtor = null;
+            throwOnReset = null;
+        }
+    }
+
+    public static final class FakeOptions21 {
+        public final FakeKeyMapping21[] W;
+        public FakeOptions21(FakeKeyMapping21[] initial) { this.W = initial; }
+    }
+
+    public static final class FakeId26 {
+        private final String ns;
+        private final String path;
+        private FakeId26(String ns, String path) { this.ns = ns; this.path = path; }
+        public static FakeId26 fromNamespaceAndPath(String ns, String path) {
+            for (int i = 0; i < ns.length(); i++) {
+                char c = ns.charAt(i);
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) {
+                    throw new IllegalArgumentException("bad ns: " + ns);
+                }
+            }
+            for (int i = 0; i < path.length(); i++) {
+                char c = path.charAt(i);
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' || c == '-')) {
+                    throw new IllegalArgumentException("bad path: " + path);
+                }
+            }
+            return new FakeId26(ns, path);
+        }
+        @Override public String toString() { return ns + ":" + path; }
+        @Override public boolean equals(Object o) { return o instanceof FakeId26 && toString().equals(o.toString()); }
+        @Override public int hashCode() { return toString().hashCode(); }
+    }
+
+    public static final class FakeCategory26 {
+        private static final List<FakeCategory26> SORT_ORDER = new ArrayList<FakeCategory26>();
+        public final FakeId26 id;
+        public FakeCategory26(FakeId26 id) { this.id = id; }
+        public FakeId26 id() { return id; }
+        public static FakeCategory26 register(FakeId26 id) {
+            FakeCategory26 c = new FakeCategory26(id);
+            if (SORT_ORDER.contains(c)) {
+                throw new IllegalArgumentException("Category '" + id + "' is already registered.");
+            }
+            SORT_ORDER.add(c);
+            return c;
+        }
+        static void resetState() { SORT_ORDER.clear(); }
+        @Override public boolean equals(Object o) { return o instanceof FakeCategory26 && id.equals(((FakeCategory26) o).id); }
+        @Override public int hashCode() { return id.hashCode(); }
+    }
+
+    public static final class FakeKeyMapping26 {
+        static int resetCalls;
+        private final String name;
+        public final FakeCategory26 category;
+        protected FakeInputKey21 key;
+        public FakeKeyMapping26(String name, int keyCode, FakeCategory26 category) {
+            this.name = name;
+            this.category = category;
+            this.key = new FakeInputKey21(FakeInputType21.a, keyCode);
+        }
+        public String getName() { return name; }
+        public FakeCategory26 getCategory() { return category; }
+        public static void resetMapping() { resetCalls++; }
+        static void resetState() { resetCalls = 0; }
+    }
+
+    public static final class FakeOptions26 {
+        public final FakeKeyMapping26[] keyMappings;
+        public FakeOptions26(FakeKeyMapping26[] initial) { this.keyMappings = initial; }
+    }
+
+    public static final class FakeKeyBinding17 {
+        static int resetCalls;
+        static VirtualMachineError throwOnGetCode;
+        private final String desc;
+        public int code;
+        public FakeKeyBinding17(String desc, int code, String category) {
+            this.desc = desc;
+            this.code = code;
+        }
+        public String g() { return desc; }
+        public int i() {
+            if (throwOnGetCode != null) {
+                throw throwOnGetCode;
+            }
+            return code;
+        }
+        public static void b() { resetCalls++; }
+        static void resetState() { resetCalls = 0; throwOnGetCode = null; }
+    }
+
+    public static final class FakeSettings17 {
+        public FakeKeyBinding17[] as;
+        public FakeSettings17(FakeKeyBinding17[] initial) { this.as = initial; }
     }
 }
