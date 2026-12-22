@@ -1,29 +1,29 @@
 # Blood `0.0.18` Toolchain Migration Plan (`Hona/marrow`)
 
-**Recommendation:** Unify all three mesh targets (`adais` Windows `x86_64`, `air` macOS `arm64`, `vps` Linux `x86_64`) on **`anomalyco/blood-private` `v0.0.18`** (`2026-12-22`, commit `a0633a5c86fade72ad02e50f47094f1d9d3d4508`), retiring the `0.0.12` vs `0.0.13` split-toolchain compatibility tax.
+**Recommendation:** Unify all three build targets (Windows `x86_64`, macOS `arm64`, Linux `x86_64`) on **`anomalyco/blood` `v0.0.18`** (`2026-12-22`, commit `a0633a5c86fade72ad02e50f47094f1d9d3d4508`), retiring the `0.0.12` vs `0.0.13` split-toolchain compatibility tax.
 
 **Re-audit summary (commit `85e14f9`):** Across all **64 workspace packages** (`458` `.blood` files, `241,067` lines) plus root `workspace.blood` and `tests/e2e/prop_test.blood` (`460` tracked `.blood` files, `241,850` lines), the mandatory source-code breaking diff is **14 sites across 5 `.blood` files**: **13** `std.sys` layer/call sites across 4 files plus **1** `@budget` `=` to `:` normalization in 1 file. Adding **2** manifest updates (`workspace.blood` toolchain pin and `examples/probe/package.blood` `unloaded` normalization) and **1** user-facing `marrow skill` idiom section (`cli/cmd_new_check.blood:1102-1112`) brings the full atomic cutover to **17 edit sites across 8 files** (plus 7 optional comment-only version notes). **Zero new breaking sites** were introduced across `+102,356 / -6,942` lines added between the prior audit (`b8bc0bb`, 259 `.blood` files under `marrow/**`) and `85e14f9` (`85e14f953bd5d2973f29efd52c69a1ed3038b79f`); only paths and line numbers shifted after the `5519be4` layout reorganization and Wave 5-8 additions. *(Note: the prior revision's headline reported "12 call/layer sites across 4 source files" while listing the exact same 13 sites (`2 + 1 + 1 + 5 + 4 = 13`); this revision corrects that arithmetic to 13 call/layer sites, 14 total source-code breaking sites.)*
 
 **Status update (`96d15ba`):** Workspace member count is now **`63`** (`packages/game/sim` deleted in `96d15ba`, `BLK-012` closed), strictly below the old 64-member compiler seed cap. Two cutover items are **already fixed**: `R4` (`packages/core/pack/lib.blood:1244` `@budget` `=` -> `:`, landed in `3e4546d`, squashed from `bd93987`) and `M2` (`examples/probe/package.blood:4` `batches` -> `unloaded`, landed in `15d7ac8`). Remaining mandatory source-code breaks drop from `14` across `5` files to **`13` across `4` files** (`R1..R3`, re-checked via `git grep`), and remaining atomic cutover edits drop from `17` across `8` files to **`15` across `6` files** (`R1..R3` + `M1` + `C1`).
 
-| Host | Current Baseline | Target Archive (`v0.0.18`) | Published SHA-256 |
+| Target | Current Baseline | Target Archive (`v0.0.18`) | Published SHA-256 |
 |---|---|---|---|
-| `vps` (`linux-x86_64`) | Unpinned / `0.0.13` | `blood-0.0.18-linux-x86_64.tar.gz` | `ec2498ae0e45470468e45f95a1bf99252517fa20f1eee1e14602387c369d0101` |
-| `air` (`macos-arm64`) | `blood 0.0.13` (`#a5e704d9`) | `blood-0.0.18-macos-arm64.tar.gz` | `89dae9ca975f6771de0d59cee53d4bfebb650ceaed07ceded2f88d70af4a3adb` |
-| `adais` (`windows-x86_64`) | `blood 0.0.12` (`#8bc281f0`) | `blood-0.0.18-windows-x86_64.zip` | Built via `windows.yml` `cold_bootstrap` or `vps -> adais` cross-emit |
+| Linux x86_64 (`linux-x86_64`) | Unpinned / `0.0.13` | `blood-0.0.18-linux-x86_64.tar.gz` | `ec2498ae0e45470468e45f95a1bf99252517fa20f1eee1e14602387c369d0101` |
+| macOS arm64 (`macos-arm64`) | `blood 0.0.13` (`#a5e704d9`) | `blood-0.0.18-macos-arm64.tar.gz` | `89dae9ca975f6771de0d59cee53d4bfebb650ceaed07ceded2f88d70af4a3adb` |
+| Windows x86_64 (`windows-x86_64`) | `blood 0.0.12` (`#8bc281f0`) | `blood-0.0.18-windows-x86_64.zip` | Built via `windows.yml` `cold_bootstrap` or Linux x86_64 -> Windows x86_64 cross-emit |
 
 ---
 
 ## 1. Windows `0.0.18` Status & Exact Bootstrap Options
 
 ### 1.1 Why `v0.0.13..v0.0.18` Lack Prebuilt Windows Release ZIPs
-- **Immutable release gate:** `anomalyco/blood-private` `.github/workflows/compiler-release.yml` publishes immutable GitHub releases (`publish=true`). Existing tags and release assets are never overwritten or amended after publish.
+- **Immutable release gate:** `anomalyco/blood` `.github/workflows/compiler-release.yml` publishes immutable GitHub releases (`publish=true`). Existing tags and release assets are never overwritten or amended after publish.
 - **Opt-in Windows staging:** Including `blood-<ver>-windows-x86_64.zip` requires running `.github/workflows/windows.yml` (`cold_bootstrap=true`) at `release_sha` *before* cutting the release, then passing `-f include_windows=true -f windows_artifact_run=<run-id>` to `compiler-release.yml`.
 - **Current seed state:** Releases `v0.0.13` through `v0.0.18` were cut with default `include_windows=false` (Windows `x86_64` is experimental in `0.x`). Consequently, `.github/release/seed.json` (`"tag": "v0.0.18"`) pins only `linux-x86_64` and `macos-arm64`, and `windows.yml` PR preflight skips `B0/B1` compiler steps (`has_seed=false`) until a `cold_bootstrap` ZIP is produced.
 
 ### 1.2 How `.github/workflows/windows.yml` `cold_bootstrap` Works
 1. **`cold-bootstrap-emit` (`blacksmith-32vcpu-ubuntu-2404`):**
-   - Sparse-checkouts `anomalyco/blood-private` excluding `apps/` (staying under the seed's 64-package cap) and downloads the pinned Linux `v0.0.18` seed via `.github/release/seed.sh linux-x86_64`.
+   - Sparse-checkouts `anomalyco/blood` excluding `apps/` (staying under the seed's 64-package cap) and downloads the pinned Linux `v0.0.18` seed via `.github/release/seed.sh linux-x86_64`.
    - Stages the compiler bootstrap workspace (`tools/stage-bootstrap-ws.sh` from `tools/bootstrap-members.txt`) and builds Linux Stage 1 (`blood.drive.main` -> `blood-stage1`).
    - Emits Win64 LLVM IR shards via `blood-stage1 --db <db> build --emit-ir --target x86_64-pc-windows-msvc blood.drive.main -o win-ir/blood` (`MANIFEST.txt`, `bootstrap.ps1`, `.ll` shards, staged `native/*.c`, and `.res` UTF-8 `RT_MANIFEST` + `FileVersionInfo`).
 2. **`cold-bootstrap-windows` (`windows-2025`):**
@@ -37,30 +37,30 @@
 Dispatch `windows.yml` pinned to tag `v0.0.18` (`a0633a5c86fa`) after explicit user approval (not yet triggered), then download the gated archive once complete:
 
 ```powershell
-gh workflow run windows.yml -R anomalyco/blood-private --ref v0.0.18 -f cold_bootstrap=true
-gh run download <run-id> -R anomalyco/blood-private -n blood-windows-x86_64-cold-bootstrap -D %TEMP%\opencode\blood-018-win
+gh workflow run windows.yml -R anomalyco/blood --ref v0.0.18 -f cold_bootstrap=true
+gh run download <run-id> -R anomalyco/blood -n blood-windows-x86_64-cold-bootstrap -D <temp>\blood-018-win
 ```
 
-### 1.4 Option B: Local Mesh Cross-Emit (`vps` Linux `0.0.18` -> `adais` Windows `clang` + `lld-link`)
-Because `blood-0.0.18-linux-x86_64.tar.gz` is already published, `vps` skips Stage 0->1 and emits Win64 IR directly in ~90 seconds with zero Actions queue wait:
+### 1.4 Option B: Local Cross-Emit (Linux x86_64 `0.0.18` -> Windows x86_64 `clang` + `lld-link`)
+Because `blood-0.0.18-linux-x86_64.tar.gz` is already published, a Linux x86_64 host skips Stage 0->1 and emits Win64 IR directly in ~90 seconds with zero Actions queue wait:
 
 ```bash
-# 1. On vps (linux-x86_64 with blood 0.0.18 installed):
-git -C <blood-private> checkout v0.0.18
-sh <blood-private>/tools/stage-bootstrap-ws.sh <temp>/bws
+# 1. On Linux x86_64 (with blood 0.0.18 installed):
+git -C <blood> checkout v0.0.18
+sh <blood>/tools/stage-bootstrap-ws.sh <temp>/bws
 (cd <temp>/bws && BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 blood --db <temp>/k2-emit \
   build --emit-ir --target x86_64-pc-windows-msvc blood.drive.main -o <temp>/win-ir/blood)
 ```
 
 ```powershell
-# 2. On adais (windows-x86_64, inside VS2022 VsDevShell -Arch amd64 with LLVM clang + lld-link):
+# 2. On Windows x86_64 (inside VS2022 VsDevShell -Arch amd64 with LLVM clang + lld-link):
 Get-ChildItem <temp>\win-ir\blood -Filter *.ll | ForEach-Object -Parallel {
   clang.exe -c -O2 -Wno-override-module -fms-runtime-lib=dll --target=x86_64-pc-windows-msvc $_.FullName -o "$($_.FullName).obj"
 }
 lld-link.exe /NOLOGO /Brepro /SUBSYSTEM:CONSOLE /STACK:8388608 /NODEFAULTLIB:libcmt /OPT:REF /OPT:SAFEICF /DEBUG:NONE `
   /OUT:<temp>\blood-b0.exe <temp>\win-ir\blood\*.obj <temp>\win-ir\blood\*.res `
   kernel32.lib synchronization.lib bcrypt.lib ws2_32.lib legacy_stdio_definitions.lib msvcrt.lib ucrt.lib vcruntime.lib
-# Self-host B1 + sealed K2 std-store from local blood-private@v0.0.18 checkout and package ZIP:
+# Self-host B1 + sealed K2 std-store from local blood@v0.0.18 checkout and package ZIP:
 <temp>\blood-b0.exe --db <temp>\s1 build blood.drive.main --target x86_64-pc-windows-msvc -o <temp>\b1\blood.exe
 <temp>\b1\blood.exe --db <temp>\s2 build bdev.main -o <temp>\b1\bdev.exe
 <temp>\b1\blood.exe build --std-store <temp>\b1\std-store
@@ -71,9 +71,9 @@ pwsh -NoProfile -File tools/install/package-windows.ps1 -Version 0.0.18 -BloodEx
 
 ## 2. Audit of `BLD-001..020` Against `0.0.13..0.0.18`
 
-Audited against `v0.0.18` `std.sig`, `pkg.sig`, `UPGRADE.md`, `api-diff.txt`, `v0.0.13..v0.0.18` release notes, and `anomalyco/blood-private@v0.0.18` compiler/runtime sources:
+Audited against `v0.0.18` `std.sig`, `pkg.sig`, `UPGRADE.md`, `api-diff.txt`, `v0.0.13..v0.0.18` release notes, and `anomalyco/blood@v0.0.18` compiler/runtime sources:
 
-| ID | Fixed in `0.0.18`? | Evidence / Source & PR (`anomalyco/blood-private@v0.0.18`) | Remaining Action in Marrow |
+| ID | Fixed in `0.0.18`? | Evidence / Source & PR (`anomalyco/blood@v0.0.18`) | Remaining Action in Marrow |
 |---|---|---|---|
 | `BLD-001` | **No** *(hardened, not unloadable)* | `std/rt/win32.blood` (`@c_fn("blood_win_fls_dtor")`) frees FLS handles with zero TLS/heap touch, but `win_fls_ensure_index` `CDYLIB LIFETIME INVARIANT` explicitly states `--cdylib` DLLs remain process-pinned (no `FlsFree` on `DLL_PROCESS_DETACH`). | **Keep** `packages/engine/sys/c/dynload.c` 1,024-slot `HMODULE` retirement ring and Java `Arena.global()` binding. |
 | `BLD-002` | **No** *(workflow ready)* | `v0.0.13..v0.0.18` shipped with `include_windows=false`; `.github/workflows/windows.yml` `cold_bootstrap` builds and gates `blood-0.0.18-windows-x86_64.zip` cleanly. | Stage `0.0.18` Windows ZIP via section 1.3 or 1.4; request `include_windows=true` on `v0.0.19+`. |
@@ -225,7 +225,7 @@ These are doc/line comments only and do not block `0.0.18` compilation:
   - CLI driver & `marrow.blood`: `14` of `14` mod/kit/example `package.blood` files now use `unloaded` (`examples/probe/package.blood` updated in `15d7ac8`). `cli/cmd_new_check.blood` invokes only live `0.0.18` `blood` verbs and flags (`check`, `test`, `build`, `--no-color`, `--db`, `--cdylib`, `--rt-prefix`, `--release`, `--dev`, `-o`).
 - **Non-breaking style note (brace closures):** The workspace has `197` pipe-style closure/function-type matches (`|x|`, `|A| -> B`). Legacy pipe syntax still parses in `v0.0.18`; migrating to canonical `{ x => ... }` / `A -> B` is optional post-cutover cleanup.
 - **Two operational watch-items for `0.0.18`:**
-  1. **64-package workspace boundary (now `63`):** `workspace.blood` now lists **`63`** members (after deleting `packages/game/sim` in `96d15ba`, closing `BLK-012`), strictly below the old 64-member compiler seed cap (worked around in `anomalyco/blood-private` CI Stage 1 by excluding `apps/`, while Stage 2 restores the full tree). Still confirm `blood 0.0.18 check` loads cleanly before adding a 65th member later.
+  1. **64-package workspace boundary (now `63`):** `workspace.blood` now lists **`63`** members (after deleting `packages/game/sim` in `96d15ba`, closing `BLK-012`), strictly below the old 64-member compiler seed cap (worked around in `anomalyco/blood` CI Stage 1 by excluding `apps/`, while Stage 2 restores the full tree). Still confirm `blood 0.0.18 check` loads cleanly before adding a 65th member later.
   2. **`WIDE_TEST_RUN_CAP` (500 tests):** In `0.0.18`, `blood test` without exact targets refuses runs exceeding `500` tests unless `--all-reaching` or `BLOOD_TEST_ALL_REACHING=1` is set. Marrow has **1,111** `test` blocks across the **63** workspace members at `96d15ba` (up from `813` across `64` at `85e14f9`; largest single package: `mods/mekanism` with `78`), so per-package `blood test <member>` passes directly while bare `blood test` / `marrow test` requires `--all-reaching`.
 
 ### 3.3 High-Leverage `0.0.18` Wins to Adopt Post-Cutover
@@ -239,25 +239,25 @@ These are doc/line comments only and do not block `0.0.18` compilation:
 
 ## 4. 3-Step Cutover Plan
 
-### Step 1: Install `0.0.18` on `air` (`macos-arm64`) and `vps` (`linux-x86_64`) in Parallel
+### Step 1: Install `0.0.18` on macOS arm64 and Linux x86_64 in Parallel
 ```bash
-# Run concurrently on air (macos-arm64) and vps (linux-x86_64):
+# Run concurrently on macOS arm64 and Linux x86_64:
 OS_ARCH=$( [ "$(uname -s)" = "Darwin" ] && echo "macos-arm64" || echo "linux-x86_64" )
-gh release download v0.0.18 -R anomalyco/blood-private -p "blood-0.0.18-${OS_ARCH}.tar.gz" -p "SHA256SUMS.txt" -D <temp>/blood-018 --clobber
+gh release download v0.0.18 -R anomalyco/blood -p "blood-0.0.18-${OS_ARCH}.tar.gz" -p "SHA256SUMS.txt" -D <temp>/blood-018 --clobber
 (cd <temp>/blood-018 && grep "blood-0.0.18-${OS_ARCH}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -)
 rm -rf .toolchain/blood && mkdir -p .toolchain/blood
 tar -xzf "<temp>/blood-018/blood-0.0.18-${OS_ARCH}.tar.gz" --strip-components=1 -C .toolchain/blood
 .toolchain/blood/bin/blood --version   # expect: blood 0.0.18
 ```
 
-### Step 2: Obtain & Install Windows `0.0.18` on `adais` (`windows-x86_64`)
-- Produce `blood-0.0.18-windows-x86_64.zip` + `SHA256SUMS.txt` via **Option A** (section 1.3 `windows.yml` `cold_bootstrap=true` at `--ref v0.0.18`, once approved) or **Option B** (section 1.4 `vps --emit-ir` -> `adais clang/lld-link`).
+### Step 2: Obtain & Install `0.0.18` on Windows x86_64
+- Produce `blood-0.0.18-windows-x86_64.zip` + `SHA256SUMS.txt` via **Option A** (section 1.3 `windows.yml` `cold_bootstrap=true` at `--ref v0.0.18`, once approved) or **Option B** (section 1.4 Linux x86_64 `--emit-ir` -> Windows x86_64 `clang`/`lld-link`).
 - Install into `.toolchain\blood-win\` and verify K2 `sysroot.k2` auto-discovery without `BLOOD_STD_STORE`:
   ```powershell
-  $dl = "%TEMP%\opencode\blood-018-win"
+  $dl = "<temp>\blood-018-win"
   Remove-Item Env:BLOOD_STD_STORE -ErrorAction SilentlyContinue
   if (Test-Path .toolchain\blood-win) { Remove-Item .toolchain\blood-win -Recurse -Force }
-  pwsh -NoProfile -File <blood-private>\tools\install\install.ps1 `
+  pwsh -NoProfile -File <blood>\tools\install\install.ps1 `
     -ArchivePath "$dl\blood-0.0.18-windows-x86_64.zip" `
     -ChecksumsPath "$dl\SHA256SUMS.txt" `
     -InstallRoot (Join-Path $PWD ".toolchain\blood-win") `
@@ -276,7 +276,7 @@ tar -xzf "<temp>/blood-018/blood-0.0.18-${OS_ARCH}.tar.gz" --strip-components=1 
 | No `FreeLibrary` on Windows `--cdylib` (`dynload.c` ring) | Still process-pinned in `std/rt/win32.blood` (`BLD-001`) | **Keep strictly enforced** |
 | Private `--db <temp>` on concurrent `blood` runs | K2 `store-v2` still locks one `owner` per store (`BLD-004`) | **Keep for parallel builds/swarms** |
 
-- Apply the **15 remaining cutover edits** in section 3.1 (`13` mandatory source-code breaking sites + `1` manifest update `M1` + `1` `marrow skill` idiom block `C1`; `R4` and `M2` are already fixed) in one atomic commit so `air`, `vps`, and `adais` switch together with zero dual-syntax shims (optionally updating the comment-only `N1` notes in the same commit or separately).
+- Apply the **15 remaining cutover edits** in section 3.1 (`13` mandatory source-code breaking sites + `1` manifest update `M1` + `1` `marrow skill` idiom block `C1`; `R4` and `M2` are already fixed) in one atomic commit so macOS arm64, Linux x86_64, and Windows x86_64 switch together with zero dual-syntax shims (optionally updating the comment-only `N1` notes in the same commit or separately).
 - Update `site/docs/specs/MARROW_ARCHITECTURE.md` section 0: drop the `0.0.12`-only bans on `Vec.{try_pop,try_remove,zeroed_u8}` and `Bytes.into_str`, update `BLOOD_STD_STORE` guidance, and retain the language-level rules (`let` mutable by default, no `/* */`, no `as` casts, `.Some`/`.None`, `BLD-001` Windows `FreeLibrary` retirement ring, and parallel `--db` isolation).
 - Update `site/docs/ledgers/BLOOD_FEEDBACK.md` to close `BLD-003`, `BLD-008`, `BLD-013`, `BLD-020`, `BLD-023`, `BLD-025`, and `BLD-033`, and record `0.0.18` progress on `BLD-001`, `BLD-004`, `BLD-005`, `BLD-010`, `BLD-014`, and `BLD-016`.
-- Verify end-to-end across `adais`, `air`, and `vps`: `blood check packages/ kits/ mods/ examples/ cli/`, `blood test <member>` across all 63 workspace members (or `blood test --all-reaching` since `1,111 > 500`), `blood build cli.main`, and `blood build runtime --cdylib` (`marrow.dll` / `libmarrow.dylib` / `libmarrow.so`), then push and merge.
+- Verify end-to-end across Windows x86_64, macOS arm64, and Linux x86_64: `blood check packages/ kits/ mods/ examples/ cli/`, `blood test <member>` across all 63 workspace members (or `blood test --all-reaching` since `1,111 > 500`), `blood build cli.main`, and `blood build runtime --cdylib` (`marrow.dll` / `libmarrow.dylib` / `libmarrow.so`), then push and merge.

@@ -99,9 +99,9 @@ pub fn c_eval_sky(sun_angle: f32, mut out: [u8]) -> i64 {
 ### Exact build command (cdylib)
 
 ```sh
-cd /Users/hona/repos/blood-shaders/.toolchain/poc-cdylib
-DB=/private/var/folders/03/20xrzc8x10gg_bydrngzs3c40000gn/T/opencode/blood-db-poc-clean
-time /Users/hona/repos/blood-shaders/.toolchain/blood/blood \
+cd "$HOME/repos/marrow/.toolchain/poc-cdylib"
+DB="${TMPDIR:-/tmp}/blood-db-poc-clean"
+time "$HOME/repos/marrow/.toolchain/blood/blood" \
   --db "$DB" build . --cdylib --emit-header poc.h -o libpoc.dylib
 # -> ok: built . -> libpoc.dylib
 ```
@@ -142,9 +142,9 @@ pub fn main() -> u8 {
 Build (note: entry is `main.blood`, not `.`):
 
 ```sh
-cd /Users/hona/repos/blood-shaders/.toolchain/poc-cdylib-cli
-time /Users/hona/repos/blood-shaders/.toolchain/blood/blood \
-  --db /private/var/folders/03/20xrzc8x10gg_bydrngzs3c40000gn/T/opencode/blood-db-poc-cli \
+cd "$HOME/repos/marrow/.toolchain/poc-cdylib-cli"
+time "$HOME/repos/marrow/.toolchain/blood/blood" \
+  --db "${TMPDIR:-/tmp}/blood-db-poc-cli" \
   build main.blood -o poccli
 # -> ok: built poccli.main -> poccli   (0.69s user 0.31s system 193% cpu 0.516 total)
 ./poccli
@@ -381,7 +381,7 @@ public final class Poc {
 Compile + run (from `.toolchain/poc-cdylib`, plain Java 21, **no preview flags**):
 
 ```sh
-LW="/Users/hona/Library/Application Support/PrismLauncher/libraries/org/lwjgl"
+LW="$HOME/Library/Application Support/PrismLauncher/libraries/org/lwjgl"
 CP="$LW/lwjgl/3.3.3/lwjgl-3.3.3.jar:$LW/lwjgl-natives-macos-arm64/3.3.3/lwjgl-natives-macos-arm64-3.3.3.jar"
 javac -cp "$CP" Poc.java
 java -cp "$CP:." Poc "$PWD/libpoc.dylib"

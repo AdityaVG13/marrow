@@ -437,7 +437,8 @@ jobs:
           EXT: ${{ matrix.ext }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $repo = if ($env:CFG_REPO) { $env:CFG_REPO.Trim() } else { 'anomalyco/blood-private' }
+          $cfgRepo = if ($null -ne $env:CFG_REPO) { $env:CFG_REPO.Trim() } else { '' }
+          $repo = if ($cfgRepo) { $cfgRepo } else { 'anomalyco/blood' }
           $verOs = switch ($env:TARGET) {
             'linux-x86_64' { $env:CFG_VER_LINUX }
             'macos-arm64' { $env:CFG_VER_MACOS }
@@ -454,7 +455,8 @@ jobs:
           $url = if ($urlOs) { $urlOs.Trim() } elseif ($env:CFG_URL_GLOBAL) { $env:CFG_URL_GLOBAL.Trim() } else { '' }
           $hasUrl = [bool]$url
           $hasToken = -not [string]::IsNullOrWhiteSpace($env:BLOOD_RELEASE_TOKEN)
-          $available = $hasUrl -or $hasToken
+          $isPublicDefault = $repo -ieq 'anomalyco/blood'
+          $available = $hasUrl -or $hasToken -or $isPublicDefault
 
           if ($hasUrl) {
             $url = $url.Replace('{version}', $ver).Replace('{target}', $env:TARGET).Replace('{ext}', $env:EXT)
@@ -492,7 +494,7 @@ jobs:
           "cache_key=$cacheKey" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           if (-not $available) {
-            Write-Host "::notice::Skipping Blood workspace checks for $($env:TARGET) because neither secrets.BLOOD_RELEASE_TOKEN nor vars.BLOOD_URL* is configured."
+            Write-Host "::notice::Skipping Blood workspace checks for $($env:TARGET) because custom vars.BLOOD_REPO ($repo) is set without secrets.BLOOD_RELEASE_TOKEN or vars.BLOOD_URL*."
           }
 
       - name: Cache Blood toolchain
@@ -552,34 +554,51 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dlDir, $stageDir | Out-Null
           $archive = Join-Path $dlDir $asset
 
+          $hasToken = -not [string]::IsNullOrWhiteSpace($env:BLOOD_RELEASE_TOKEN)
+          $curlBin = if ($IsWindows) { 'curl.exe' } else { 'curl' }
           if ($url) {
             Write-Host "Downloading Blood $ver ($($env:TARGET)) from configured BLOOD_URL..."
             $curlArgs = @('-fsSL', '--retry', '3', '-o', $archive)
-            if ($env:BLOOD_RELEASE_TOKEN) {
-              $curlArgs += @('-H', "Authorization: Bearer $($env:BLOOD_RELEASE_TOKEN)")
+            if ($hasToken) {
+              $curlArgs += @('-H', "Authorization: Bearer $($env:BLOOD_RELEASE_TOKEN.Trim())")
             }
             $curlArgs += $url
-            $curlBin = if ($IsWindows) { 'curl.exe' } else { 'curl' }
             & $curlBin @curlArgs
             if ($LASTEXITCODE -ne 0) {
               Write-Host "::error::Failed to download Blood toolchain from configured BLOOD_URL for $asset."
               exit 1
             }
-          } elseif ($env:BLOOD_RELEASE_TOKEN) {
-            Write-Host "Downloading $asset from $($env:BLOOD_REPO) release v$ver..."
-            $env:GH_TOKEN = $env:BLOOD_RELEASE_TOKEN
-            & gh release download "v$ver" -R $env:BLOOD_REPO -p $asset -D $dlDir --clobber
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "::error::Failed to download $asset from $($env:BLOOD_REPO)@v$ver."
-              exit 1
+          } else {
+            $sumsPath = Join-Path $dlDir 'SHA256SUMS.txt'
+            if ($hasToken) {
+              Write-Host "Downloading $asset from $($env:BLOOD_REPO) release v$ver..."
+              $env:GH_TOKEN = $env:BLOOD_RELEASE_TOKEN.Trim()
+              & gh release download "v$ver" -R $env:BLOOD_REPO -p $asset -D $dlDir --clobber
+              if ($LASTEXITCODE -ne 0) {
+                Write-Host "::error::Failed to download $asset from $($env:BLOOD_REPO)@v$ver."
+                exit 1
+              }
+              $ErrorActionPreference = 'Continue'
+              $PSNativeCommandUseErrorActionPreference = $false
+              & gh release download "v$ver" -R $env:BLOOD_REPO -p 'SHA256SUMS.txt' -D $dlDir --clobber 2>$null
+              $sumsEc = $LASTEXITCODE
+              $ErrorActionPreference = 'Stop'
+            } else {
+              $releaseBase = "https://github.com/$($env:BLOOD_REPO)/releases/download/v$ver"
+              Write-Host "Downloading $asset from public $($env:BLOOD_REPO) release v$ver..."
+              & $curlBin -fsSL --retry 3 -o $archive "$releaseBase/$asset"
+              if ($LASTEXITCODE -ne 0) {
+                Write-Host "::error::Failed to download $asset from $($env:BLOOD_REPO)@v$ver."
+                exit 1
+              }
+              $ErrorActionPreference = 'Continue'
+              $PSNativeCommandUseErrorActionPreference = $false
+              & $curlBin -fsSL --retry 3 -o $sumsPath "$releaseBase/SHA256SUMS.txt" 2>$null
+              $sumsEc = $LASTEXITCODE
+              $ErrorActionPreference = 'Stop'
             }
-            $ErrorActionPreference = 'Continue'
-            $PSNativeCommandUseErrorActionPreference = $false
-            & gh release download "v$ver" -R $env:BLOOD_REPO -p 'SHA256SUMS.txt' -D $dlDir --clobber 2>$null
-            $sumsEc = $LASTEXITCODE
-            $ErrorActionPreference = 'Stop'
-            if ($sumsEc -eq 0 -and (Test-Path (Join-Path $dlDir 'SHA256SUMS.txt'))) {
-              $matchLine = Get-Content (Join-Path $dlDir 'SHA256SUMS.txt') | Where-Object { $_ -match ([regex]::Escape($asset) + '$') } | Select-Object -First 1
+            if ($sumsEc -eq 0 -and (Test-Path $sumsPath)) {
+              $matchLine = Get-Content $sumsPath | Where-Object { $_ -match ([regex]::Escape($asset) + '$') } | Select-Object -First 1
               if ($matchLine) {
                 $expected = ($matchLine.Trim() -split '\s+')[0].ToLowerInvariant()
                 $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
@@ -590,9 +609,6 @@ jobs:
                 Write-Host "Verified SHA-256 for $asset."
               }
             }
-          } else {
-            Write-Host "::error::Blood toolchain download reached without URL or token."
-            exit 1
           }
 
           $shaOs = switch ($env:TARGET) {

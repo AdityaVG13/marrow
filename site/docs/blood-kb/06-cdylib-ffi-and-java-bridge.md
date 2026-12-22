@@ -129,7 +129,7 @@ Rules for the convention:
 
 ### 3.1 Options present on PrismLauncher's library set
 
-Checked under `/Users/hona/Library/Application Support/PrismLauncher/libraries` (read-only inspection with `javap`):
+Checked under `$HOME/Library/Application Support/PrismLauncher/libraries` (read-only inspection with `javap`):
 
 - **LWJGL 3.3.3** (already a Minecraft/PrismLauncher runtime dependency):
   - `org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar` contains `org.lwjgl.system.Library`, `SharedLibrary`, `FunctionProvider`, `NativeResource`, `JNI`, `MemoryUtil`, `MemoryStack`, `Configuration`, `Callback`, `CallbackI`.
@@ -248,7 +248,7 @@ public class TestKb {
 Compile and run (no `--enable-preview`, no `-Djava.library.path`, no JNI shim):
 
 ```sh
-BASE="/Users/hona/Library/Application Support/PrismLauncher/libraries"
+BASE="$HOME/Library/Application Support/PrismLauncher/libraries"
 LJ="$BASE/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"
 NJ="$BASE/org/lwjgl/lwjgl-natives-macos-arm64/3.3.3/lwjgl-natives-macos-arm64-3.3.3.jar"
 javac -cp "$LJ" -d classes TestKb.java

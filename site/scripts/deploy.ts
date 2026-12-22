@@ -15,7 +15,7 @@
  *
  * Environment variables (for --deploy, and optional account override for --upload-session):
  *   CLOUDFLARE_API_TOKEN    Required for --deploy. Never hardcode or commit.
- *   CLOUDFLARE_ACCOUNT_ID   Defaults to 39c67c75a6dea6b31be9c3b1d026086e.
+ *   CLOUDFLARE_ACCOUNT_ID   Required for --deploy (and for --upload-session if session JSON omits accountId).
  *   CLOUDFLARE_WORKER_NAME  Defaults to marrowmc.
  */
 import assert from "node:assert/strict";
@@ -39,7 +39,6 @@ import { pathToFileURL } from "node:url";
 const SITE_DIR = resolve(import.meta.dir, "..");
 const DEFAULT_DIST_DIR = join(SITE_DIR, "dist");
 
-const DEFAULT_ACCOUNT_ID = "39c67c75a6dea6b31be9c3b1d026086e";
 const DEFAULT_WORKER_NAME = "marrowmc";
 const COMPATIBILITY_DATE = "2026-12-01";
 const NOT_FOUND_HANDLING = "404-page";
@@ -232,7 +231,7 @@ function usageText(): string {
     "",
     "Environment:",
     "  CLOUDFLARE_API_TOKEN            Required for --deploy (exits 2 if unset).",
-    `  CLOUDFLARE_ACCOUNT_ID           Default: ${DEFAULT_ACCOUNT_ID}`,
+    "  CLOUDFLARE_ACCOUNT_ID           Required for --deploy (exits 2 if unset; fallback for --upload-session).",
     `  CLOUDFLARE_WORKER_NAME          Default: ${DEFAULT_WORKER_NAME}`,
     "",
     "Notes:",
@@ -941,8 +940,14 @@ async function runUploadSession(args: CliArgs, fetchImpl: FetchLike = fetch): Pr
     throw new CliError(`Invalid JSON in ${sessionPath}: ${String(err)}`);
   }
 
-  const fallbackAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
+  const fallbackAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim() ?? "";
   const session = parseSessionPayload(rawJson, fallbackAccountId);
+  if (!session.accountId) {
+    throw new CliError(
+      "CLOUDFLARE_ACCOUNT_ID is required when the upload session JSON omits accountId.",
+      2,
+    );
+  }
   const scan = await scanDist(args.distDir);
   const stats = await uploadBuckets(
     session.accountId,
@@ -985,7 +990,13 @@ async function runDeploy(args: CliArgs): Promise<void> {
     );
   }
 
-  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  if (!accountId) {
+    throw new CliError(
+      "CLOUDFLARE_ACCOUNT_ID is required for --deploy. Export it in your environment and retry.",
+      2,
+    );
+  }
   const workerName = process.env.CLOUDFLARE_WORKER_NAME?.trim() || DEFAULT_WORKER_NAME;
 
   const scan = await scanDist(args.distDir);
@@ -1226,24 +1237,25 @@ async function runSelfTest(): Promise<void> {
     await rm(oversizedFile);
 
     // 7. Verify session payload parser handles helper, API envelope, and direct MCP shapes.
+    const fallbackAccountId = "acc-fallback";
     const parsedHelper = parseSessionPayload(
       { accountId: "acc-1", jwt: "tok-a", buckets: [["deadbeef"]] },
-      DEFAULT_ACCOUNT_ID,
+      fallbackAccountId,
     );
     assert.deepEqual(parsedHelper.accountId, "acc-1");
     assert.deepEqual(parsedHelper.buckets, [["deadbeef"]]);
 
     const parsedEnvelope = parseSessionPayload(
       { success: true, result: { jwt: "tok-b", buckets: [] } },
-      DEFAULT_ACCOUNT_ID,
+      fallbackAccountId,
     );
-    assert.equal(parsedEnvelope.accountId, DEFAULT_ACCOUNT_ID);
+    assert.equal(parsedEnvelope.accountId, fallbackAccountId);
     assert.equal(parsedEnvelope.jwt, "tok-b");
     assert.deepEqual(parsedEnvelope.buckets, []);
 
     const parsedDirect = parseSessionPayload(
       { account_id: "acc-2", jwt: "tok-c", buckets: [["01"], ["02"]] },
-      DEFAULT_ACCOUNT_ID,
+      fallbackAccountId,
     );
     assert.equal(parsedDirect.accountId, "acc-2");
     assert.equal(parsedDirect.buckets.length, 2);
@@ -1284,8 +1296,20 @@ async function runSelfTest(): Promise<void> {
     await writeFile(headersFile, crlfHeaders);
     const runSubprocess = async (
       cliArgs: string[],
+      envOverrides?: Record<string, string | undefined>,
     ): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
+      const env = { ...process.env };
+      if (envOverrides) {
+        for (const [key, value] of Object.entries(envOverrides)) {
+          if (value === undefined) {
+            delete env[key];
+          } else {
+            env[key] = value;
+          }
+        }
+      }
       const proc = Bun.spawn([process.execPath, import.meta.path, ...cliArgs], {
+        env,
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -1379,9 +1403,21 @@ async function runSelfTest(): Promise<void> {
     await expectRejectsWith(() => scanDist(dist), /Binary NUL byte rejected/);
     await rm(headersFile);
 
-    // 10. Verify defaults match project config.
-    assert.equal(DEFAULT_ACCOUNT_ID, "39c67c75a6dea6b31be9c3b1d026086e");
+    // 10. Verify defaults match project config and CLOUDFLARE_ACCOUNT_ID is required.
     assert.equal(DEFAULT_WORKER_NAME, "marrowmc");
+    const missingAccountDeploy = await runSubprocess(["--deploy", "--dist", dist], {
+      CLOUDFLARE_API_TOKEN: "tok-test",
+      CLOUDFLARE_ACCOUNT_ID: undefined,
+    });
+    assert.equal(missingAccountDeploy.exitCode, 2);
+    assert.match(missingAccountDeploy.stderr, /CLOUDFLARE_ACCOUNT_ID is required for --deploy/);
+    const noAccountSessionPath = join(tmpRoot, "session-no-account.json");
+    await writeFile(noAccountSessionPath, JSON.stringify({ jwt: "jwt-0", buckets: [] }));
+    const missingAccountSession = await runSubprocess(["--upload-session", noAccountSessionPath, "--dist", dist], {
+      CLOUDFLARE_ACCOUNT_ID: undefined,
+    });
+    assert.equal(missingAccountSession.exitCode, 2);
+    assert.match(missingAccountSession.stderr, /CLOUDFLARE_ACCOUNT_ID is required/);
     assert.equal(COMPATIBILITY_DATE, "2026-12-01");
     assert.equal(NOT_FOUND_HANDLING, "404-page");
     assert.equal(WORKER_MAIN_MODULE, "worker.mjs");
