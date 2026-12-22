@@ -13,7 +13,15 @@ export function StatusTag({ tone = "neutral", children }: { tone?: TagTone; chil
   return <span className={cls}>{children}</span>;
 }
 
-export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+export function CopyButton({
+  text,
+  label = "Copy",
+  ariaLabel,
+}: {
+  text: string;
+  label?: string;
+  ariaLabel?: string;
+}) {
   const [copied, setCopied] = useState(false);
 
   const onCopy = async () => {
@@ -47,8 +55,10 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
     }
   };
 
+  const buttonLabel = ariaLabel ?? label;
+
   return (
-    <button type="button" className="copy-btn" data-copied={copied} onClick={onCopy} aria-label={copied ? "Copied" : label}>
+    <button type="button" className="copy-btn" data-copied={copied} onClick={onCopy} aria-label={copied ? "Copied" : buttonLabel}>
       {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
       <span className="copy-btn-lbl">
         <span className={copied ? "is-hidden" : undefined}>{label}</span>

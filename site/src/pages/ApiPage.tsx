@@ -1,8 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { IconChevron, IconMenu, IconSearch } from "../components/Icons";
 import { CopyButton, Keycap, StatusTag } from "../components/Primitives";
 import { API_ITEMS, API_PACKAGES, type ApiKind } from "../generated/apiDocs";
 import { highlightBlood } from "../lib/highlight";
+import { useRoute } from "../lib/router";
+
+const DEFAULT_VISIBLE = 120;
+const API_ITEM_BY_ID = new Map(API_ITEMS.map((item) => [item.id, item]));
+
+function decodeHashId(rawHash: string): string {
+  const fragment = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
+  if (!fragment) return "";
+  try {
+    return decodeURIComponent(fragment);
+  } catch {
+    return "";
+  }
+}
 
 const KINDS: { id: ApiKind | "all"; label: string }[] = [
   { id: "all", label: "All" },
@@ -31,12 +45,59 @@ function InlineDoc({ text }: { text: string }) {
 }
 
 export function ApiPage() {
+  const { hash: routeHash } = useRoute();
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<ApiKind | "all">("all");
   const [pkg, setPkg] = useState<string>("marrow");
+  const [visibleLimit, setVisibleLimit] = useState(DEFAULT_VISIBLE);
+  const [pendingTargetId, setPendingTargetId] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [pkgOpen, setPkgOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const kindRef = useRef<ApiKind | "all">(kind);
+
+  useEffect(() => {
+    kindRef.current = kind;
+  }, [kind]);
+
+  const syncFromHash = useCallback((rawHash: string) => {
+    const targetId = decodeHashId(rawHash);
+    if (!targetId) {
+      setPendingTargetId(null);
+      return;
+    }
+    const target = API_ITEM_BY_ID.get(targetId);
+    if (!target) {
+      setPendingTargetId(null);
+      return;
+    }
+    const nextKind: ApiKind | "all" =
+      kindRef.current === "all" || kindRef.current === target.kind ? kindRef.current : "all";
+    let targetIndex = 0;
+    for (let i = 0; i < API_ITEMS.length; i++) {
+      const item = API_ITEMS[i];
+      if (item.id === target.id) break;
+      if (item.pkg === target.pkg && (nextKind === "all" || item.kind === nextKind)) {
+        targetIndex++;
+      }
+    }
+    setPkg(target.pkg);
+    setKind(nextKind);
+    setQuery((prev) => (prev ? "" : prev));
+    setVisibleLimit(Math.max(DEFAULT_VISIBLE, targetIndex + 1));
+    setPendingTargetId(target.id);
+    setPkgOpen(false);
+  }, []);
+
+  useEffect(() => {
+    syncFromHash(routeHash || window.location.hash);
+  }, [routeHash, syncFromHash]);
+
+  useEffect(() => {
+    const onHashChange = () => syncFromHash(window.location.hash);
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [syncFromHash]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -86,7 +147,39 @@ export function ApiPage() {
 
   const activePkgMeta = API_PACKAGES.find((p) => p.pkg === pkg);
   const activePkgLabel = hasQuery || pkg === "all" ? "All packages" : pkg;
-  const visible = filtered.slice(0, 120);
+  const visible = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
+  const banner = hasQuery
+    ? {
+        title: "Search results",
+        mono: false,
+        tag: "All packages",
+        desc: `Matching "${trimmedQuery}" across ${API_PACKAGES.length} packages.`,
+      }
+    : activePkgMeta
+      ? {
+          title: activePkgMeta.dir,
+          mono: true,
+          tag: `Tier ${activePkgMeta.tier}`,
+          desc: activePkgMeta.summary,
+        }
+      : {
+          title: "All packages",
+          mono: false,
+          tag: `${API_PACKAGES.length} packages`,
+          desc: `Browse all ${API_ITEMS.length} symbols across ${API_PACKAGES.length} packages.`,
+        };
+
+  useEffect(() => {
+    if (!pendingTargetId) return;
+    const cardId = encodeURIComponent(pendingTargetId);
+    const raf = requestAnimationFrame(() => {
+      const el = document.getElementById(cardId);
+      if (!el) return;
+      el.scrollIntoView({ block: "start" });
+      setPendingTargetId((cur) => (cur === pendingTargetId ? null : cur));
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [pendingTargetId, visible]);
 
   return (
     <div className="wrap">
@@ -106,7 +199,11 @@ export function ApiPage() {
             className="api-search-input"
             placeholder="Filter packages and symbols…"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setVisibleLimit(DEFAULT_VISIBLE);
+              setPendingTargetId(null);
+            }}
             aria-label="Search API symbols"
           />
           <span className="api-search-kbd" aria-hidden="true">
@@ -123,7 +220,11 @@ export function ApiPage() {
               className="tab"
               aria-selected={kind === k.id}
               data-active={kind === k.id}
-              onClick={() => setKind(k.id)}
+              onClick={() => {
+                setKind(k.id);
+                setVisibleLimit(DEFAULT_VISIBLE);
+                setPendingTargetId(null);
+              }}
             >
               {k.label}
             </button>
@@ -163,6 +264,8 @@ export function ApiPage() {
               onClick={() => {
                 setPkg("all");
                 setQuery("");
+                setVisibleLimit(DEFAULT_VISIBLE);
+                setPendingTargetId(null);
                 setPkgOpen(false);
               }}
             >
@@ -182,6 +285,8 @@ export function ApiPage() {
                   onClick={() => {
                     setPkg(p.pkg);
                     setQuery("");
+                    setVisibleLimit(DEFAULT_VISIBLE);
+                    setPendingTargetId(null);
                     setPkgOpen(false);
                   }}
                 >
@@ -194,22 +299,20 @@ export function ApiPage() {
         </aside>
 
         <div className="api-cards">
-          {activePkgMeta && !hasQuery && (
-            <div className="bench api-pkg-banner">
-              <div>
-                <div className="api-pkg-banner-row">
-                  <strong className="mono">{activePkgMeta.dir}</strong>
-                  <StatusTag>Tier {activePkgMeta.tier}</StatusTag>
-                </div>
-                <div className="api-pkg-banner-desc">{activePkgMeta.summary}</div>
+          <div className="bench api-pkg-banner">
+            <div className="api-pkg-banner-main">
+              <div className="api-pkg-banner-row">
+                <strong className={banner.mono ? "mono" : undefined}>{banner.title}</strong>
+                <StatusTag>{banner.tag}</StatusTag>
               </div>
-              <span className="mono tnum api-pkg-count">
-                {visible.length < filtered.length
-                  ? `${visible.length} of ${filtered.length} shown`
-                  : `${filtered.length} shown`}
-              </span>
+              <div className="api-pkg-banner-desc">{banner.desc}</div>
             </div>
-          )}
+            <span className="mono tnum api-pkg-count">
+              {visible.length < filtered.length
+                ? `${visible.length} of ${filtered.length} shown`
+                : `${filtered.length} shown`}
+            </span>
+          </div>
 
           {visible.length === 0 ? (
             <div className="bench api-empty">No symbols match that filter.</div>
@@ -244,7 +347,7 @@ export function ApiPage() {
                       {item.fails.map((f) => (
                         <StatusTag key={f} tone="warn">fails {f}</StatusTag>
                       ))}
-                      <CopyButton text={item.signature} label="Copy" />
+                      <CopyButton text={item.signature} label="Copy" ariaLabel={`Copy ${item.name} signature`} />
                     </div>
                   </div>
                   {item.doc && <p className="api-card-doc"><InlineDoc text={item.doc} /></p>}
@@ -256,7 +359,11 @@ export function ApiPage() {
                           <div className="api-member-sig">
                             <code dangerouslySetInnerHTML={{ __html: highlightBlood(m.signature) }} />
                           </div>
-                          <CopyButton text={`${item.namespace}.${item.name}.${m.name}()`} label="Copy" />
+                          <CopyButton
+                            text={`${item.namespace}.${item.name}.${m.name}()`}
+                            label="Copy"
+                            ariaLabel={`Copy ${item.name}.${m.name} call`}
+                          />
                           {m.doc && <div className="api-member-doc"><InlineDoc text={m.doc} /></div>}
                         </div>
                       ))}
