@@ -733,7 +733,7 @@ marrow dev compass --game-dir ./run --slot 0`,
         type: "callout",
         tone: "status",
         title: "1.7.10 standalone host status",
-        text: "The unified multi-release `host-core` build (`host/src/`) compiles `marrow-bridge-core.jar` (`--release 8`) and `marrow-agent-core.jar` (`--release 8` base for Java 8 JNI + LWJGL 2, plus `META-INF/versions/25` FFM overlay) and passes **37/37** registered `host-core` suites (`0` unregistered, `CrossLangWireTest` `526/526`) on JDK 25 (`0` `sun.misc.Unsafe` warnings) and JRE 8. **Standalone `1.7.10` host is live (`10/10` cold-start `200 OK`, `fboEnable:true`) and enters a real world with 17 mods, `0` traps, and missing textures cut from `666` to `26`; remaining mod parity continues expanding.** Attach it with a single `-javaagent:` and `-Xss8m` via `marrow install --prism <dir> --mc 1.7.10`.",
+        text: "The unified multi-release `host-core` build (`host/src/`) compiles `marrow-bridge-core.jar` (`--release 8`) and `marrow-agent-core.jar` (`--release 8` base for Java 8 JNI + LWJGL 2, plus `META-INF/versions/25` FFM overlay) and passes **39/39** registered `host-core` suites (`0` unregistered, including `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, and `CrossLangWireTest` `526/526`; 39 on JDK 25 with `0` `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 39 on JRE 8 when available). **Standalone `1.7.10` host is live (`10/10` cold-start `200 OK`, `fboEnable:true`) and enters a real world with 17 mods, `0` traps, and missing textures cut from `666` to `26`; remaining mod parity continues expanding.** Attach it with a single `-javaagent:` and `-Xss8m` via `marrow install --prism <dir> --mc 1.7.10`.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -958,7 +958,7 @@ pub fn send_kiln_toggle(slot_id: u32) -> bool needs { marrow.Host } {
         type: "code",
         lang: "shell",
         label: "Terminal (current 1.7.10 commands)",
-        code: `# Build and verify unified marrow-agent-core.jar (37 host-core suites)
+        code: `# Build and verify unified marrow-agent-core.jar (39 host-core suites)
 pwsh -NoProfile -File host/src/build-core.ps1
 
 # Resolve Java 8 + LWJGL 2.9.4 launch plan and create a deterministic arena

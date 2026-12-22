@@ -76,7 +76,7 @@ export const SITE_COUNTS = {
   hooks: 45,
   sdkV2Opcodes: 118,
   mvmapEntries: 2351,
-  hostCoreSuites: 37,
+  hostCoreSuites: 39,
   clotSections: 16,
   gradingPresets: 30,
   modPorts: 5,
@@ -1014,7 +1014,7 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 7,
     name: "Host Runtime",
-    role: "Native C ABI shared library (marrow.dll 3.63 MiB Win x64, libmarrow.dylib 3.57 MiB macOS ARM64, libmarrow.so; pack_clot pending) bridging the JVM host to fused mods.",
+    role: "Native C ABI shared library (marrow.dll 3.70 MiB Win x64, libmarrow.dylib 3.59 MiB macOS ARM64, libmarrow.so; pack_clot pending) bridging the JVM host to fused mods.",
     ceiling: "Top-level orchestrator · 0 dependents",
     packages: ["runtime"],
   },
