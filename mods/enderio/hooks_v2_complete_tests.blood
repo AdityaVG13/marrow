@@ -761,3 +761,426 @@ test "hv2_all_items_combat_and_clot_mrc2_hydration" {
 
     provide { marrow.SimHostV2(s) } { on_shutdown() }
 }
+
+test "hv2_portbus_exact_directions_and_lossless_reclaim_roundtrip" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    let cobble: resource.ResourceKey = eio_canonical_item_key("minecraft", "stick")
+    let stone: resource.ResourceKey = eio_canonical_item_key("minecraft", "stone")
+    let water: resource.ResourceKey = eio_canonical_fluid_key("minecraft", "water")
+    let xp_juice: resource.ResourceKey = eio_fluid_key(ID_FLUID_XP_JUICE)
+    let hydrogen: resource.ResourceKey = resource.key_new(.Chemical, 7u32, 0u32)
+    let item_meta: u32 = 0x000A_55C3u32
+
+    let live: EioLiveState = EioLiveState.new()
+    // SagMill at (0, 64, 0): WEST=Pull, EAST=Push, UP=PullPush; fill its 1 input slot to 64 stone.
+    let .Some(sag_i) = eio_place_machine_at(
+        mut live.state, 0i32, 0i32, 64i32, 0i32,
+        content.id_hash_full("enderio:sag_mill"),
+        CapacitorSlot.from_kind(.Basic),
+    ) else { assert false; return }
+    MachinePool.set_face_io(mut live.state.world.machines, sag_i, FACE_WEST, .Pull)
+    MachinePool.set_face_io(mut live.state.world.machines, sag_i, FACE_EAST, .Push)
+    MachinePool.set_face_io(mut live.state.world.machines, sag_i, FACE_UP, .PullPush)
+    assert resource.Inventory.insert_at(mut live.state.world.machines.in_inv, sag_i * MACHINE_IN_STRIDE, stone, 64i64, false) == 64i64
+    // Fill SagMill energy completely so buffered FE on its insert-only energy port cannot fit.
+    let sag_ecap: i64 = live.state.world.machines.energy_cap[sag_i]
+    assert MachinePool.insert_energy(mut live.state.world.machines, sag_i, sag_ecap, false) == sag_ecap
+
+    // FluidTank at (4, 64, 0): WEST=Pull, EAST=Push.
+    let .Some(tank_i) = eio_place_machine_at(
+        mut live.state, 0i32, 4i32, 64i32, 0i32,
+        content.id_hash_full("enderio:fluid_tank"),
+        CapacitorSlot.from_kind(.None),
+    ) else { assert false; return }
+    MachinePool.set_face_io(mut live.state.world.machines, tank_i, FACE_WEST, .Pull)
+    MachinePool.set_face_io(mut live.state.world.machines, tank_i, FACE_EAST, .Push)
+
+    // XpObelisk at (8, 64, 0): WEST=Pull.
+    let .Some(xp_i) = eio_place_machine_at(
+        mut live.state, 0i32, 8i32, 64i32, 0i32,
+        content.id_hash_full("enderio:xp_obelisk"),
+        CapacitorSlot.from_kind(.None),
+    ) else { assert false; return }
+    MachinePool.set_face_io(mut live.state.world.machines, xp_i, FACE_WEST, .Pull)
+
+    // ChemicalConduit at (12, 64, 0): WEST=EP_MODE_OUT (pull-only -> PORT_ACCESS_INSERT), EAST=EP_MODE_IN (push-only -> PORT_ACCESS_EXTRACT).
+    ConduitWorld.on_chunk_loaded(mut live.state.conduits, 0i32, 0i32, 0i32, true)
+    let .Some(bc) = ConduitWorld.add_conduit(mut live.state.conduits, 0i32, graph.pack_pos(12i32, 64i32, 0i32), COND_CHEMICAL, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_endpoint(mut live.state.conduits, bc, FaceConduitEndpoint {
+        bundle_idx: bc, face: FACE_WEST, cond_type: COND_CHEMICAL, mode: EP_MODE_OUT,
+        channel: 0u8, priority: 0i16, flags: 0u8, speed_upg: 0u8, filter_id: 0u32,
+    })
+    assert ConduitWorld.set_endpoint(mut live.state.conduits, bc, FaceConduitEndpoint {
+        bundle_idx: bc, face: FACE_EAST, cond_type: COND_CHEMICAL, mode: EP_MODE_IN,
+        channel: 0u8, priority: 0i16, flags: 0u8, speed_upg: 0u8, filter_id: 0u32,
+    })
+
+    // Save initial world and load under slot HV2_SLOT_EIO.
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s) } {
+        assert EioLiveState.save_world_state(mut live)
+        assert on_world_load()
+    }
+
+    // 1. Verify exact published PORT_ACCESS_* masks.
+    let k_sag_w: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    let k_sag_e: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 0i32, FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+    let k_sag_u: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 0i32, FACE_UP, marrow.PORT_DOMAIN_ITEM)
+    let k_sag_ew: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+    let k_tank_w: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 4i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+    let k_tank_e: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 4i32, 64i32, 0i32, FACE_EAST, marrow.PORT_DOMAIN_FLUID)
+    let k_xp_w: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 8i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+    let k_chem_w: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 12i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
+    let k_chem_e: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 12i32, 64i32, 0i32, FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL)
+
+    let .Some(vs_w) = marrow.sim_port_get(s, k_sag_w) else { assert false; return }
+    let .Some(vs_e) = marrow.sim_port_get(s, k_sag_e) else { assert false; return }
+    let .Some(vs_u) = marrow.sim_port_get(s, k_sag_u) else { assert false; return }
+    let .Some(vs_ew) = marrow.sim_port_get(s, k_sag_ew) else { assert false; return }
+    let .Some(vt_w) = marrow.sim_port_get(s, k_tank_w) else { assert false; return }
+    let .Some(vt_e) = marrow.sim_port_get(s, k_tank_e) else { assert false; return }
+    let .Some(vc_w) = marrow.sim_port_get(s, k_chem_w) else { assert false; return }
+    let .Some(vc_e) = marrow.sim_port_get(s, k_chem_e) else { assert false; return }
+    assert vs_w.access == marrow.PORT_ACCESS_INSERT
+    assert vs_e.access == marrow.PORT_ACCESS_EXTRACT
+    assert vs_u.access == marrow.PORT_ACCESS_BOTH
+    assert vs_ew.access == marrow.PORT_ACCESS_INSERT
+    assert vt_w.access == marrow.PORT_ACCESS_INSERT
+    assert vt_e.access == marrow.PORT_ACCESS_EXTRACT
+    assert vc_w.access == marrow.PORT_ACCESS_INSERT
+    assert vc_e.access == marrow.PORT_ACCESS_EXTRACT
+
+    // 2. Output-only faces reject external port_insert; pull-only faces reject external port_extract.
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_RS2)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, FACE_EAST, marrow.PORT_DOMAIN_ITEM, cobble.bits, 0u32, 4i64, false) == 0i64
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 0i32, FACE_EAST, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, 81i64, false) == 0i64
+        assert marrow.WorldWrite.port_insert(0i32, 12i32, 64i32, 0i32, FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL, hydrogen.bits, 0u32, 50i64, false) == 0i64
+
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM, cobble.bits, item_meta, 12i64, false) == 12i64
+        assert marrow.WorldWrite.port_extract(0i32, 0i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM, cobble.bits, item_meta, 1i64, false) == 0i64
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ENERGY, eio_port_energy_key(), 0u32, 250i64, false) == 250i64
+        assert marrow.WorldWrite.port_extract(0i32, 0i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ENERGY, eio_port_energy_key(), 0u32, 1i64, false) == 0i64
+        // Partial < 81 fluid (38 units) + whole (2 * 81 + 38 = 200 units) on FluidTank WEST.
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, 200i64, false) == 200i64
+        // Partial < 1620 XP (1 * 1620 + 500 = 2120 units) on XpObelisk WEST.
+        assert marrow.WorldWrite.port_insert(0i32, 8i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_FLUID, xp_juice.bits, 0u32, 2_120i64, false) == 2_120i64
+        // Chemical units on pull-only conduit endpoint.
+        assert marrow.WorldWrite.port_insert(0i32, 12i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL, hydrogen.bits, 0u32, 333i64, false) == 333i64
+    }
+    // Also seed residual stock directly on a push-only face (simulating pre-mode-change stock).
+    assert marrow.sim_port_register_full(s, k_sag_e, HV2_SLOT_EIO, marrow.PORT_ACCESS_EXTRACT, cobble.bits, 0u32, 5i64, 64i64, 0u32)
+
+    // 3. on_world_save -> on_shutdown -> on_world_load (twice to verify zero duplication!).
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s) } {
+        assert on_world_save()
+        on_shutdown()
+    }
+    assert marrow.sim_port_get(s, k_sag_w) is .None
+    assert marrow.sim_port_get(s, k_tank_w) is .None
+    assert marrow.sim_port_get(s, k_sag_e) is .None
+
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s) } {
+        assert on_world_load()
+        // Also exercise direct on_world_load() replacement (without on_shutdown) and second save/shutdown/load.
+        assert on_world_save()
+        assert on_world_load()
+        assert on_world_save()
+        on_shutdown()
+        assert on_world_load()
+    }
+
+    // Verify whole fluid (2 mB) and whole XP (1 pt) reclaimed into machine state,
+    // and exact remainders (12 cobble w/ meta, 250 FE, 38 fluid, 500 XP, 333 chem) restored on PortBus.
+    let .Some(rs_w) = marrow.sim_port_get(s, k_sag_w) else { assert false; return }
+    assert rs_w.amount == 12i64 && rs_w.resource_hash == cobble.bits && rs_w.meta_id == item_meta
+    let .Some(rs_ew) = marrow.sim_port_get(s, k_sag_ew) else { assert false; return }
+    assert rs_ew.amount == 250i64
+    let .Some(rt_w) = marrow.sim_port_get(s, k_tank_w) else { assert false; return }
+    assert rt_w.amount == 38i64 && rt_w.resource_hash == water.bits
+    let .Some(rx_w) = marrow.sim_port_get(s, k_xp_w) else { assert false; return }
+    assert rx_w.amount == 500i64 && rx_w.resource_hash == xp_juice.bits
+    let .Some(rc_w) = marrow.sim_port_get(s, k_chem_w) else { assert false; return }
+    assert rc_w.amount == 333i64 && rc_w.resource_hash == hydrogen.bits
+    // The 5 external items from push-only EAST stay in pending_reclaim (not exposed on extract-only EAST).
+    let .Some(rs_e) = marrow.sim_port_get(s, k_sag_e) else { assert false; return }
+    assert rs_e.amount == 0i64
+
+    match std.hot.try_box_claim<EhkLiveBox>(hv2_read_box_handle(s)) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(ti2) = eio_machine_index_at(bv.live.state, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
+            assert bv.live.state.world.machines.fluid_amount[ti2] == 2i64
+            let .Some(xi2) = eio_machine_index_at(bv.live.state, 0i32, 8i32, 64i32, 0i32) else { assert false; return }
+            assert bv.live.state.world.machines.xp_points[xi2] == 1i64
+            assert bv.pending_reclaim.len() == 1u64
+            assert bv.pending_reclaim[0u64].amount == 5i64 && bv.pending_reclaim[0u64].key == k_sag_e
+            // Clear SagMill input slot and withdraw 500 FE so pending items & FE can drain.
+            let .Some(si2) = eio_machine_index_at(bv.live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+            let _: resource.ResourceStack = resource.Inventory.extract_at(mut bv.live.state.world.machines.in_inv, si2 * MACHINE_IN_STRIDE, 64i64, false)
+            assert MachinePool.extract_energy(mut bv.live.state.world.machines, si2, 500i64, false) == 500i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(hv2_read_box_handle(s), move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // Top up partial fluid (38 + 43 = 81 = 1 mB) and partial XP (500 + 1120 = 1620 = 1 pt), and attach a chemical sink.
+    let k_chem_sink: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 13i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
+    assert marrow.sim_port_register_full(s, k_chem_sink, HV2_SLOT_RS2, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 1_000i64, 0u32)
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_RS2)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_FLUID, water.bits, 0u32, 43i64, false) == 43i64
+        assert marrow.WorldWrite.port_insert(0i32, 8i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_FLUID, xp_juice.bits, 0u32, 1_120i64, false) == 1_120i64
+    }
+
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s) } {
+        let _: u64 = on_server_tick()
+    }
+
+    let expected_meta_key: u64 = resource.key_with_meta(cobble, item_meta).bits
+    match std.hot.try_box_claim<EhkLiveBox>(hv2_read_box_handle(s)) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(si2) = eio_machine_index_at(bv.live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+            let in_stk: resource.ResourceStack = MachinePool.get_input(bv.live.state.world.machines, si2, 0u64)
+            assert in_stk.key.bits == expected_meta_key && in_stk.amount == 12i64
+            assert bv.live.state.world.machines.energy[si2] == sag_ecap - 250i64
+            // Clear the 12-meta cobble so the 5 plain cobble from EAST pending_reclaim can enter next tick.
+            let _: resource.ResourceStack = resource.Inventory.extract_at(mut bv.live.state.world.machines.in_inv, si2 * MACHINE_IN_STRIDE, 64i64, false)
+            let .Some(ti2) = eio_machine_index_at(bv.live.state, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
+            let tank_in: i64 = bv.live.state.world.machines.fluid_amount[ti2]
+            let .Some(rt_e) = marrow.sim_port_get(s, k_tank_e) else { assert false; return }
+            let .Some(rt_w_after) = marrow.sim_port_get(s, k_tank_w) else { assert false; return }
+            // All 3 mB (243 units) are accounted for between internal tank and extract-only EAST staging.
+            assert rt_w_after.amount == 0i64
+            assert tank_in * resource.FLUID_UNITS_PER_MB + rt_e.amount == 3i64 * resource.FLUID_UNITS_PER_MB
+            assert rt_e.amount == 3i64 * resource.FLUID_UNITS_PER_MB
+            let .Some(xi2) = eio_machine_index_at(bv.live.state, 0i32, 8i32, 64i32, 0i32) else { assert false; return }
+            let xp_in: i64 = bv.live.state.world.machines.xp_points[xi2]
+            let k_xp_e: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 8i32, 64i32, 0i32, FACE_EAST, marrow.PORT_DOMAIN_FLUID)
+            let xp_staged: i64 = match marrow.sim_port_get(s, k_xp_e) {
+                .Some(v) => v.amount,
+                .None => 0i64,
+            }
+            let .Some(rx_w_after) = marrow.sim_port_get(s, k_xp_w) else { assert false; return }
+            assert rx_w_after.amount == 0i64
+            assert xp_in * EHK_PORT_XP_UNITS_PER_PT + xp_staged == 2i64 * EHK_PORT_XP_UNITS_PER_PT
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(hv2_read_box_handle(s), move bv)
+        },
+        _ => { assert false; return },
+    }
+    let .Some(rs_ew_after) = marrow.sim_port_get(s, k_sag_ew) else { assert false; return }
+    assert rs_ew_after.amount == 0i64
+    let .Some(sink_v) = marrow.sim_port_get(s, k_chem_sink) else { assert false; return }
+    assert sink_v.amount == 333i64 && sink_v.resource_hash == hydrogen.bits
+
+    // Tick again so the 5 pending cobble from EAST drain into SagMill, then save and confirm pending blob clears.
+    provide { marrow.SimHostV2(s) } {
+        let _: u64 = on_server_tick()
+        assert on_world_save()
+        assert !ehk_pending_blob_exists()
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(hv2_read_box_handle(s)) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(si2) = eio_machine_index_at(bv.live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+            let in_stk: resource.ResourceStack = MachinePool.get_input(bv.live.state.world.machines, si2, 0u64)
+            assert in_stk.key.bits == cobble.bits && in_stk.amount == 5i64
+            assert bv.pending_reclaim.len() == 0u64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(hv2_read_box_handle(s), move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    provide { marrow.SimHostV2(s) } {
+        on_shutdown()
+        assert on_world_load()
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(hv2_read_box_handle(s)) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(ti3) = eio_machine_index_at(bv.live.state, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
+            assert bv.live.state.world.machines.fluid_amount[ti3] == 3i64
+            let .Some(xi3) = eio_machine_index_at(bv.live.state, 0i32, 8i32, 64i32, 0i32) else { assert false; return }
+            assert bv.live.state.world.machines.xp_points[xi3] == 2i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(hv2_read_box_handle(s), move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } { on_shutdown() }
+}
+
+test "hv2_residual_break_drop_preserves_nonzero_meta_id" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    let cobble: resource.ResourceKey = eio_canonical_item_key("minecraft", "cobblestone")
+    let stone: resource.ResourceKey = eio_canonical_item_key("minecraft", "stone")
+    let base_bits: u64 = cobble.bits
+    let meta_west: u32 = 0x000B_1234u32
+    let meta_pend: u32 = 0x000C_5678u32
+    let meta_sw: u32 = 0x000D_9ABCu32
+    assert resource.key_meta_hash(cobble) == 0u32
+
+    let live: EioLiveState = EioLiveState.new()
+    let .Some(sag_i) = eio_place_machine_at(
+        mut live.state, 0i32, 0i32, 64i32, 0i32,
+        content.id_hash_full("enderio:sag_mill"),
+        CapacitorSlot.from_kind(.Basic),
+    ) else { assert false; return }
+    MachinePool.set_face_io(mut live.state.world.machines, sag_i, FACE_WEST, .Pull)
+    MachinePool.set_face_io(mut live.state.world.machines, sag_i, FACE_EAST, .Push)
+    assert resource.Inventory.insert_at(mut live.state.world.machines.in_inv, sag_i * MACHINE_IN_STRIDE, stone, 64i64, false) == 64i64
+
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s) } {
+        assert EioLiveState.save_world_state(mut live)
+        assert on_world_load()
+    }
+    assert hv2_place(s, 4i32, 64i32, 0i32, STONEWORKS_FACTORY_BLOCK_ID)
+
+    // Insert base K + separate nonzero meta_id into pull-only WEST port (cannot enter full SagMill).
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_RS2)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM, base_bits, meta_west, 9i64, false) == 9i64
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, base_bits, meta_sw, 3i64, false) == 3i64
+    }
+    // Also place a pending_reclaim entry on SagMill EAST (with distinct meta_pend).
+    match std.hot.try_box_claim<EhkLiveBox>(hv2_read_box_handle(s)) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            ehk_pending_add(mut bv.pending_reclaim, EhkPendingReclaim {
+                key: marrow.port_endpoint_key(0i32, 0i32, 64i32, 0i32, FACE_EAST, marrow.PORT_DOMAIN_ITEM),
+                resource_hash: base_bits,
+                meta_id: meta_pend,
+                is_own: 0u8,
+                pad0: 0u8,
+                pad1: 0u16,
+                amount: 4i64,
+            })
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(hv2_read_box_handle(s), move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    assert hv2_break(s, 0i32, 64i32, 0i32)
+    assert hv2_break(s, 4i32, 64i32, 0i32)
+
+    let want_w: u64 = resource.key_with_meta(cobble, meta_west).bits
+    let want_p: u64 = resource.key_with_meta(cobble, meta_pend).bits
+    let want_s: u64 = resource.key_with_meta(cobble, meta_sw).bits
+    let (got_w, got_p, got_s, got_bare): (i64, i64, i64, i64) = std.sync.Shared.with_mutex<marrow.SimState, (i64, i64, i64, i64)>(s, |mut st: marrow.SimState| -> (i64, i64, i64, i64) {
+        let cw: i64 = 0i64
+        let cp: i64 = 0i64
+        let cs: i64 = 0i64
+        let cb: i64 = 0i64
+        let i: u64 = 0u64
+        while i < st.dropped_items.len() {
+            let kb: u64 = st.dropped_items[i].stack.key.bits
+            let amt: i64 = st.dropped_items[i].stack.amount
+            if kb == want_w {
+                cw += amt
+            } else if kb == want_p {
+                cp += amt
+            } else if kb == want_s {
+                cs += amt
+            } else if kb == base_bits {
+                cb += amt
+            }
+            i += 1u64
+        }
+        (cw, cp, cs, cb)
+    })
+    assert got_w == 9i64
+    assert got_p == 4i64
+    assert got_s == 3i64
+    assert got_bare == 0i64
+
+    // Also verify Stoneworks reclaim decodes packed stoneworks_item_port_key bits cleanly.
+    assert hv2_place(s, 8i32, 64i32, 0i32, STONEWORKS_FACTORY_BLOCK_ID)
+    let raw_sand: u64 = stoneworks_hashes().sand
+    let packed_sand: u64 = stoneworks_item_port_key(raw_sand).bits
+    assert marrow.sim_port_register_full(
+        s,
+        marrow.port_endpoint_key(0i32, 8i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM),
+        HV2_SLOT_EIO,
+        marrow.PORT_ACCESS_EXTRACT,
+        packed_sand,
+        0u32,
+        11i64,
+        1152i64,
+        0u32,
+    )
+    provide { marrow.SimHostV2(s) } {
+        assert on_world_save()
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(hv2_read_box_handle(s)) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(swi) = ehk_stoneworks_index_at(bv, 0i32, 8i32, 64i32, 0i32) else { assert false; return }
+            assert bv.stoneworks[swi].out_hash[0u64] == raw_sand && bv.stoneworks[swi].out_count[0u64] == 11i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(hv2_read_box_handle(s), move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } { on_shutdown() }
+}
+
+test "hv2_manifest_combat_damage_mask_matches_eio_bmod_hooks" {
+    // Exact bitwise union of the 18 hooks declared in `mods/enderio/marrow.blood`.
+    let manifest_mask: u64 = wire.HOOK_INIT
+        | wire.HOOK_SHUTDOWN
+        | wire.HOOK_SERVER_TICK
+        | wire.HOOK_CLIENT_TICK
+        | wire.HOOK_PLAYER_LEAVE
+        | wire.HOOK_BLOCK_PLACE
+        | wire.HOOK_BLOCK_BREAK
+        | wire.HOOK_BLOCK_INTERACT
+        | wire.HOOK_CHUNK_LOAD
+        | wire.HOOK_CHUNK_UNLOAD
+        | wire.HOOK_WORLD_LOAD
+        | wire.HOOK_WORLD_SAVE
+        | wire.HOOK_WORLD_RENDER_INSTANCED
+        | wire.HOOK_COMBAT_DAMAGE
+        | wire.HOOK_ITEM_ACTION
+        | wire.HOOK_HUD_2D
+        | wire.HOOK_NET_C2S
+        | wire.HOOK_NET_S2C
+    assert EIO_BMOD_HOOKS_MASK == manifest_mask
+    assert (EIO_BMOD_HOOKS_MASK & wire.HOOK_COMBAT_DAMAGE) == (1u64 << 34u64)
+    assert std.u64.popcount(EIO_BMOD_HOOKS_MASK) == 18u64
+
+    let fns: Vec<str> = eio_bmod_hook_fns()
+    assert fns.len() == 18u64
+    let expected: [str; 18] = [
+        "on_init",
+        "on_shutdown",
+        "on_client_tick",
+        "on_server_tick",
+        "on_hud_2d",
+        "on_player_leave",
+        "on_net_c2s",
+        "on_net_s2c",
+        "on_block_place",
+        "on_block_break",
+        "on_block_interact",
+        "on_chunk_load",
+        "on_chunk_unload",
+        "on_world_load",
+        "on_world_save",
+        "on_world_render_instanced",
+        "on_combat_damage",
+        "on_item_action",
+    ]
+    let i: u64 = 0u64
+    while i < 18u64 {
+        assert fns[i] == expected[i]
+        i += 1u64
+    }
+}
