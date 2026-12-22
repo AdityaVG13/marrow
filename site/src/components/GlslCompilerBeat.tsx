@@ -10,11 +10,14 @@ export function GlslCompilerBeat() {
     <div>
       <div className="home-shader-note">
         <span>
-          External OptiFine and Iris shaderpacks (BSL, Complementary Reimagined, MakeUp-UltraFast,
-          Bliss) compile and link <strong>140/140</strong> stages at GLSL 330/410 Core. Composite
-          BSL is live today; full <span className="mono">gbuffers_*</span> and{" "}
-          <span className="mono">shadow</span> pass parity is in
-          active rollout.
+          Across 5 external OptiFine and Iris shaderpacks and 3 dimensions (including BSL,
+          Complementary Reimagined, MakeUp-UltraFast, and Bliss),{" "}
+          <strong>1,200/1,200</strong> pass pairs (<strong>2,400/2,400</strong> stages, 0 failed at
+          GLSL 330/410 Core) pass <span className="mono">glslangValidator</span>. Composite BSL is
+          live today; <strong>22/22</strong> opt-in geometry stages compile behind{" "}
+          <span className="mono">bloodstream.gbuffers_enabled</span> while full{" "}
+          <span className="mono">gbuffers_*</span> and <span className="mono">shadow</span> pass
+          parity rolls out.
         </span>
         <span className="home-shader-note-actions">
           <button

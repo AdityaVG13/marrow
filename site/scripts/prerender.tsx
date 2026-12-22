@@ -38,19 +38,28 @@ const CLI_COMMANDS = [
   "mcp",
   "skill",
   "bench",
+  "bench-ab",
+  "bench-all",
   "audit-legacy",
   "audit-mods",
   "diff-png",
   "parity",
+  "mod-parity",
   "snapshot",
   "sdk",
-  "gen-200-mods",
   "docs",
   "arena-init",
   "launch-plan",
   "capture-docs",
+  "capture-site",
   "encode-web",
   "gen-pack",
+  "gen-200-mods",
+  "extract-baselines",
+  "e2e",
+  "record",
+  "mc-driver",
+  "test-tiers",
   "doctor",
   "tree",
 ] as const;
@@ -202,7 +211,7 @@ function buildLlmsTxt(): string {
 - **Minecraft 1.21.1 and 26.1.2:** attach directly to unmodified vanilla via the unified multi-release host (\`host/src/\`, \`marrow-agent-core.jar\` with Java 25 FFM overlay and \`marrow-bridge-core.jar\`).
 - **Minecraft 1.7.10:** attaches via the unified multi-release host (\`host/src/\`, \`marrow-agent-core.jar\` Java 8 base and \`marrow-bridge-core.jar\`; zero Forge or ASM; macOS arm64 live verification and full in-world parity are pending).
 - **CLI (\`cli\`, ${CLI_COMMAND_COUNT} commands):** ${CLI_COMMANDS.map((c) => `\`${c}\``).join(", ")}.
-- **Bloodstream (\`mods/bloodstream\`):** shader module with 30 built-in grading presets (\`Off\` plus 30 procedural parameter presets on a unified post-process pipeline) and instant live switching. A third-party \`.zip\` GLSL shaderpack compiler is in progress.
+- **Bloodstream (\`mods/bloodstream\`):** shader module with 30 built-in grading presets (\`Off\` plus 30 procedural parameter presets on a unified post-process pipeline) and instant live switching. The third-party \`.zip\` GLSL shaderpack compiler has 1,200/1,200 pass pairs (2,400/2,400 stages) verified by glslangValidator across 5 packs and 3 dimensions at GLSL 330/410 Core; 22/22 geometry stages compile behind opt-in bloodstream.gbuffers_enabled.
 - **Vessel (\`mods/vessel\`):** 10-module performance suite (\`ferrite\`, \`dynamicfps\`, \`badopt\`, \`entitycull\`, \`hudcache\`, \`perf_terrain\`, \`perf_batch\`, \`perf_startup\`, \`perf_sim\`, \`c2me\`) in active build; live JVM/GL hookup and hardware A/B benchmarks are pending (${vessel.measuredArmCount}/${vessel.armCount} cells measured).
 - **Mod ports (\`mods/*\`):** unofficial clean-room Blood ports of \`LaserIO\`, \`JEI\`, \`Refined Storage\`, \`Ender IO\`, and \`Mekanism\` in active development toward parity. \`LaserIO\` is linked into the default runtime; the other four ports and \`Vessel\` are not yet linked, and 3D isometric item icon baking is in progress.
 

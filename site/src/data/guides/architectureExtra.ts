@@ -707,7 +707,7 @@ marrow check --strict-wiring --json`,
         headers: ["Verified check", "Result"],
         rows: [
           ["Workspace DAG", "`84` packages (`Tier 0..7`), `408` edges, `0` cycles, `0` upward deps"],
-          ["Test suite & strict wiring", "`0` refused tests; `0` strict-wiring violations (`BLK-006` closed); `8` `marrow prop` suites"],
+          ["Test suite & strict wiring", "`0` refused tests; `0` strict-wiring violations (all 6 legacy harness scripts retired); `8` `marrow prop` suites"],
           ["Single native CLI", "`40` CLI commands (including `e2e`, `record`, `mc-driver`, `test-tiers`, `bench-ab`, `bench-all`, `mod-parity`, `capture-site`, `extract-baselines`, `prop`, `parity`, `snapshot`, `sdk install`, `audit-mods`, `gen-200-mods`)"],
           ["OpenGL dispatch & shaders", "`101` `GlDispatch` GL 3.3/4.1 Core ops; `1,200/1,200` pass pairs (`2,400/2,400` stages) pass `glslangValidator -l` across 5 packs x 3 dimensions at GLSL 330/410 Core; `22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`"],
           ["MVMAP mappings", "`2,163` `javap`-verified entries across `1.7.10` (`533`), `1.21.1` (`794`), and `26.1.2` (`836`)"],
