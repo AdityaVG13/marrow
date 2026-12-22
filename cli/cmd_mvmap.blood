@@ -1,0 +1,611 @@
+namespace cli
+
+// Subcommand: `mvmap` (dump and verify built-in MVMAP v1 mapping tables).
+
+priv const MVMAP_USAGE: str = "usage: marrow mvmap <dump|verify> [options]\n\ncommands:\n  dump --mc <1.7.10|1.21.1|26.1.2> -o <path> [--json]   write one verified built-in .mvmap table\n  dump --mc all --out-dir <dir> [--json]                write all 3 built-in .mvmap tables\n  verify <path> [--json]                                verify an .mvmap file and print summary\n\noptions:\n  --mc <ver|all>    Minecraft version (1.7.10, 1.21.1, 26.1.2, or all)\n  -o, --out <path>  output file path (required for single-version dump)\n  --out-dir <dir>   output directory (required for --mc all dump)\n  --json            emit compact JSON output\n  -h, --help        show this help message"
+
+priv struct MvmapDumpSingleOpts {
+    pub version: str
+    pub mc_code: u32
+    pub out_path: str
+    pub as_json: bool
+}
+
+priv struct MvmapDumpAllOpts {
+    pub out_dir: str
+    pub as_json: bool
+}
+
+priv struct MvmapVerifyOpts {
+    pub path: str
+    pub as_json: bool
+}
+
+priv enum MvmapAction {
+    Help
+    DumpSingle(MvmapDumpSingleOpts)
+    DumpAll(MvmapDumpAllOpts)
+    Verify(MvmapVerifyOpts)
+}
+
+priv struct MvmapRecord {
+    pub version: str
+    pub mc_code: u32
+    pub path: str
+    pub bytes: u64
+    pub entries: u64
+    pub classes: u32
+    pub fields: u32
+    pub methods: u32
+    pub blake3: str
+    pub verified: bool
+    pub error: str
+}
+
+priv struct MvmapBuilt {
+    pub version: str
+    pub mc_code: u32
+    pub out_path: str
+    pub raw: Vec<u8>
+    pub record: MvmapRecord
+}
+
+priv fn mvmap_mc_code_of(version: str) -> Option<u32> {
+    if version == "1.7.10" {
+        .Some(wire.MC_1_7_10)
+    } else if version == "1.21.1" {
+        .Some(wire.MC_1_21_1)
+    } else if version == "26.1.2" {
+        .Some(wire.MC_26_1_2)
+    } else {
+        .None
+    }
+}
+
+priv fn mvmap_version_label(mc_code: u32) -> str {
+    if mc_code == wire.MC_1_7_10 {
+        "1.7.10"
+    } else if mc_code == wire.MC_1_21_1 {
+        "1.21.1"
+    } else if mc_code == wire.MC_26_1_2 {
+        "26.1.2"
+    } else if mc_code == 0u32 {
+        "unknown"
+    } else {
+        fmt_u64(mc_code.to_u64())
+    }
+}
+
+priv fn mvmap_blake3_hex(raw: [u8]) -> str {
+    let digest: [u8; 32] = std.hash.blake3(raw)
+    fmt_hex_bytes(digest)
+}
+
+priv fn mvmap_error_code(err: mappings.MvmapError) -> str {
+    match err {
+        mappings.MvmapError.Truncated => "truncated",
+        mappings.MvmapError.BadMagic => "bad_magic",
+        mappings.MvmapError.BadFlags => "bad_flags",
+        mappings.MvmapError.TrailingBytes => "trailing_bytes",
+        mappings.MvmapError.SizeOverflow => "size_overflow",
+        mappings.MvmapError.ChecksumMismatch => "checksum_mismatch",
+        mappings.MvmapError.InvalidUtf8 => "invalid_utf8",
+        mappings.MvmapError.Unsorted => "unsorted",
+        mappings.MvmapError.HashMismatch => "hash_mismatch",
+        mappings.MvmapError.Duplicate => "duplicate",
+        mappings.MvmapError.OutOfBounds => "out_of_bounds",
+        mappings.MvmapError.InvalidKey => "invalid_key",
+        mappings.MvmapError.CountMismatch => "count_mismatch",
+    }
+}
+
+priv fn mvmap_verify_error_reason(raw: [u8]) -> str {
+    try {
+        mappings.mvmap_verify_checked(raw)?
+        ""
+    } catch {
+        mappings.MvmapError.Truncated => mvmap_error_code(mappings.MvmapError.Truncated),
+        mappings.MvmapError.BadMagic => mvmap_error_code(mappings.MvmapError.BadMagic),
+        mappings.MvmapError.BadFlags => mvmap_error_code(mappings.MvmapError.BadFlags),
+        mappings.MvmapError.TrailingBytes => mvmap_error_code(mappings.MvmapError.TrailingBytes),
+        mappings.MvmapError.SizeOverflow => mvmap_error_code(mappings.MvmapError.SizeOverflow),
+        mappings.MvmapError.ChecksumMismatch => mvmap_error_code(mappings.MvmapError.ChecksumMismatch),
+        mappings.MvmapError.InvalidUtf8 => mvmap_error_code(mappings.MvmapError.InvalidUtf8),
+        mappings.MvmapError.Unsorted => mvmap_error_code(mappings.MvmapError.Unsorted),
+        mappings.MvmapError.HashMismatch => mvmap_error_code(mappings.MvmapError.HashMismatch),
+        mappings.MvmapError.Duplicate => mvmap_error_code(mappings.MvmapError.Duplicate),
+        mappings.MvmapError.OutOfBounds => mvmap_error_code(mappings.MvmapError.OutOfBounds),
+        mappings.MvmapError.InvalidKey => mvmap_error_code(mappings.MvmapError.InvalidKey),
+        mappings.MvmapError.CountMismatch => mvmap_error_code(mappings.MvmapError.CountMismatch),
+    }
+}
+
+priv fn mvmap_inspect_raw(path: str, raw: [u8]) -> MvmapRecord {
+    let b3: str = mvmap_blake3_hex(raw)
+    let ok: bool = mappings.mvmap_verify(raw)
+    let err_code: str = if ok { "" } else { mvmap_verify_error_reason(raw) }
+    match mappings.mvmap_header(raw) {
+        .Some(hdr) => {
+            let total: u64 = hdr.class_count.to_u64() + hdr.field_count.to_u64() + hdr.method_count.to_u64()
+            MvmapRecord {
+                version: mvmap_version_label(hdr.mc_code),
+                mc_code: hdr.mc_code,
+                path: path.clone(),
+                bytes: raw.len(),
+                entries: total,
+                classes: hdr.class_count,
+                fields: hdr.field_count,
+                methods: hdr.method_count,
+                blake3: move b3,
+                verified: ok,
+                error: move err_code,
+            }
+        },
+        .None => MvmapRecord {
+            version: "unknown",
+            mc_code: 0u32,
+            path: path.clone(),
+            bytes: raw.len(),
+            entries: 0u64,
+            classes: 0u32,
+            fields: 0u32,
+            methods: 0u32,
+            blake3: move b3,
+            verified: ok,
+            error: move err_code,
+        },
+    }
+}
+
+priv fn mvmap_wants_json(args: Vec<str>, start: u64) -> bool {
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--json" {
+            return true
+        }
+        if a == "--mc" || a == "-o" || a == "--out" || a == "--out-dir" {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn mvmap_parse_dump_args(args: Vec<str>, start: u64) -> Result<MvmapAction, str> {
+    let mc: str = ""
+    let has_mc: bool = false
+    let out_path: str = ""
+    let has_out: bool = false
+    let out_dir: str = ""
+    let has_out_dir: bool = false
+    let as_json: bool = false
+
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(.Help)
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else if a == "--mc" {
+            if has_mc {
+                return .Err("duplicate --mc flag")
+            }
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --mc")
+            }
+            mc = args[i + 1u64].clone()
+            has_mc = true
+            i += 2u64
+        } else if a.starts_with("--mc=") {
+            if has_mc {
+                return .Err("duplicate --mc flag")
+            }
+            mc = a[5u64..a.len()].clone()
+            has_mc = true
+            i += 1u64
+        } else if a == "-o" || a == "--out" {
+            if has_out {
+                return .Err("duplicate -o/--out flag")
+            }
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for ${a}")
+            }
+            out_path = args[i + 1u64].clone()
+            has_out = true
+            i += 2u64
+        } else if a.starts_with("--out=") {
+            if has_out {
+                return .Err("duplicate -o/--out flag")
+            }
+            out_path = a[6u64..a.len()].clone()
+            has_out = true
+            i += 1u64
+        } else if a == "--out-dir" {
+            if has_out_dir {
+                return .Err("duplicate --out-dir flag")
+            }
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --out-dir")
+            }
+            out_dir = args[i + 1u64].clone()
+            has_out_dir = true
+            i += 2u64
+        } else if a.starts_with("--out-dir=") {
+            if has_out_dir {
+                return .Err("duplicate --out-dir flag")
+            }
+            out_dir = a[10u64..a.len()].clone()
+            has_out_dir = true
+            i += 1u64
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '${a}' for mvmap dump")
+        } else {
+            return .Err("unexpected argument '${a}' for mvmap dump")
+        }
+    }
+
+    if !has_mc || mc.len() == 0u64 {
+        return .Err("missing required --mc <1.7.10|1.21.1|26.1.2|all>")
+    }
+    if mc == "all" {
+        if has_out {
+            return .Err("cannot combine -o/--out with --mc all (use --out-dir)")
+        }
+        if !has_out_dir || out_dir.len() == 0u64 {
+            return .Err("--mc all requires --out-dir <dir>")
+        }
+        if !is_safe_cli_dir_path(out_dir) {
+            return .Err("unsafe --out-dir path '${out_dir}'")
+        }
+        return .Ok(.DumpAll(MvmapDumpAllOpts {
+            out_dir: move out_dir,
+            as_json: as_json,
+        }))
+    }
+
+    let .Some(mc_code) = mvmap_mc_code_of(mc) else {
+        return .Err("invalid --mc '${mc}' (expected 1.7.10, 1.21.1, 26.1.2, or all)")
+    }
+    if has_out_dir {
+        return .Err("--out-dir requires --mc all (use -o <path>)")
+    }
+    if !has_out || out_path.len() == 0u64 {
+        return .Err("missing required -o <path>")
+    }
+    if !is_safe_cli_file_path(out_path) {
+        return .Err("unsafe output path '${out_path}'")
+    }
+    .Ok(.DumpSingle(MvmapDumpSingleOpts {
+        version: move mc,
+        mc_code: mc_code,
+        out_path: move out_path,
+        as_json: as_json,
+    }))
+}
+
+priv fn mvmap_parse_verify_args(args: Vec<str>, start: u64) -> Result<MvmapAction, str> {
+    let path: str = ""
+    let has_path: bool = false
+    let as_json: bool = false
+
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(.Help)
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else if a.starts_with("-") {
+            return .Err("unknown flag '${a}' for mvmap verify")
+        } else {
+            if has_path {
+                return .Err("unexpected argument '${a}' for mvmap verify")
+            }
+            path = move a
+            has_path = true
+            i += 1u64
+        }
+    }
+
+    if !has_path || path.len() == 0u64 {
+        return .Err("missing <path> for mvmap verify")
+    }
+    if !is_safe_cli_file_path(path) {
+        return .Err("unsafe input path '${path}'")
+    }
+    .Ok(.Verify(MvmapVerifyOpts {
+        path: move path,
+        as_json: as_json,
+    }))
+}
+
+priv fn mvmap_parse_args(args: Vec<str>) -> Result<MvmapAction, str> {
+    let start: u64 = if args.len() > 0u64 && args[0u64] == "mvmap" { 1u64 } else { 0u64 }
+    if start >= args.len() {
+        return .Err("missing mvmap subcommand (expected 'dump' or 'verify')")
+    }
+    let sub: str = args[start]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        return .Ok(.Help)
+    }
+    if sub == "dump" {
+        return mvmap_parse_dump_args(args, start + 1u64)
+    }
+    if sub == "verify" {
+        return mvmap_parse_verify_args(args, start + 1u64)
+    }
+    .Err("unknown mvmap subcommand '${sub}' (expected 'dump' or 'verify')")
+}
+
+priv fn mvmap_build_one(version: str, mc_code: u32, out_path: str) -> Result<MvmapBuilt, str> {
+    let .Some(raw) = mappings.builtin_mvmap_for(mc_code) else {
+        return .Err("no built-in MVMAP table for ${version} (mc_code ${mc_code})")
+    }
+    let rec: MvmapRecord = mvmap_inspect_raw(out_path, raw.view_of())
+    if !rec.verified {
+        return .Err("built-in MVMAP table for ${version} failed verification (${rec.error})")
+    }
+    if rec.mc_code != mc_code {
+        return .Err("built-in MVMAP table for ${version} encoded unexpected mc_code ${rec.mc_code}")
+    }
+    .Ok(MvmapBuilt {
+        version: version.clone(),
+        mc_code: mc_code,
+        out_path: out_path.clone(),
+        raw: move raw,
+        record: move rec,
+    })
+}
+
+priv fn mvmap_push_record_fields(mut jb: std.bytes.Bytes, rec: MvmapRecord) {
+    jb.push_str("\"version\":")
+    json_push_str(mut jb, rec.version)
+    jb.push_str(",\"mc_code\":")
+    jb.push_u64(rec.mc_code.to_u64())
+    jb.push_str(",\"path\":")
+    json_push_str(mut jb, rec.path)
+    jb.push_str(",\"bytes\":")
+    jb.push_u64(rec.bytes)
+    jb.push_str(",\"entries\":")
+    jb.push_u64(rec.entries)
+    jb.push_str(",\"classes\":")
+    jb.push_u64(rec.classes.to_u64())
+    jb.push_str(",\"fields\":")
+    jb.push_u64(rec.fields.to_u64())
+    jb.push_str(",\"methods\":")
+    jb.push_u64(rec.methods.to_u64())
+    jb.push_str(",\"blake3\":")
+    json_push_str(mut jb, rec.blake3)
+    jb.push_str(",\"verified\":")
+    jb.push_str(if rec.verified { "true" } else { "false" })
+}
+
+priv fn mvmap_emit_error(as_json: bool, code: str, message: str) needs { std.sys.Stdio } {
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":false,\"error\":")
+        json_push_str(mut jb, code)
+        jb.push_str(",\"message\":")
+        json_push_str(mut jb, message)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        err_line("error: ${message}")
+    }
+}
+
+priv fn mvmap_format_dump_line(rec: MvmapRecord) -> str {
+    "mvmap dump ${rec.version} -> ${rec.path} (${rec.bytes} bytes, ${rec.entries} entries: ${rec.classes} classes, ${rec.fields} fields, ${rec.methods} methods, blake3: ${rec.blake3}, verified: true)"
+}
+
+priv fn mvmap_run_dump_single(opts: MvmapDumpSingleOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if fs_exists(opts.out_path) && fs_is_dir(opts.out_path) {
+        mvmap_emit_error(opts.as_json, "io_error", "output path '${opts.out_path}' is a directory")
+        return 1u8
+    }
+    let built: MvmapBuilt = match mvmap_build_one(opts.version, opts.mc_code, opts.out_path) {
+        .Ok(b) => move b,
+        .Err(e) => {
+            mvmap_emit_error(opts.as_json, "verify_failed", e)
+            return 1u8
+        },
+    }
+    if !fs_write_bytes(built.out_path, built.raw.view_of()) {
+        mvmap_emit_error(opts.as_json, "io_error", "failed to write ${built.out_path}")
+        return 1u8
+    }
+    if opts.as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":true,\"command\":\"dump\",")
+        mvmap_push_record_fields(mut jb, built.record)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        out_line(mvmap_format_dump_line(built.record))
+    }
+    0u8
+}
+
+priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if fs_exists(opts.out_dir) && !fs_is_dir(opts.out_dir) {
+        mvmap_emit_error(opts.as_json, "io_error", "--out-dir '${opts.out_dir}' exists and is not a directory")
+        return 1u8
+    }
+    let targets: [(str, u32); 3] = [
+        ("1.7.10", wire.MC_1_7_10),
+        ("1.21.1", wire.MC_1_21_1),
+        ("26.1.2", wire.MC_26_1_2),
+    ]
+    let built: Vec<MvmapBuilt> = Vec.with_capacity<MvmapBuilt>(3u64)
+    let ti: u64 = 0u64
+    while ti < 3u64 {
+        let ver: str = targets[ti].0
+        let code: u32 = targets[ti].1
+        let dest: str = pjoin(opts.out_dir, "${ver}.mvmap")
+        if fs_exists(dest) && fs_is_dir(dest) {
+            mvmap_emit_error(opts.as_json, "io_error", "output path '${dest}' is a directory")
+            return 1u8
+        }
+        match mvmap_build_one(ver, code, dest) {
+            .Ok(item) => built.push(move item),
+            .Err(e) => {
+                mvmap_emit_error(opts.as_json, "verify_failed", e)
+                return 1u8
+            },
+        }
+        ti += 1u64
+    }
+
+    let existed_before: [bool; 3] = [
+        fs_exists(built[0u64].out_path),
+        fs_exists(built[1u64].out_path),
+        fs_exists(built[2u64].out_path),
+    ]
+    if !fs_mkdir_all(opts.out_dir) {
+        mvmap_emit_error(opts.as_json, "io_error", "failed to create directory ${opts.out_dir}")
+        return 1u8
+    }
+    let wi: u64 = 0u64
+    while wi < built.len() {
+        if !fs_write_bytes(built[wi].out_path, built[wi].raw.view_of()) {
+            let failed_path: str = built[wi].out_path.clone()
+            let ri: u64 = 0u64
+            while ri < wi {
+                if !existed_before[ri] {
+                    fs_remove_quiet(built[ri].out_path)
+                }
+                ri += 1u64
+            }
+            mvmap_emit_error(opts.as_json, "io_error", "failed to write ${failed_path}")
+            return 1u8
+        }
+        wi += 1u64
+    }
+
+    let total_bytes: u64 = 0u64
+    let total_entries: u64 = 0u64
+    let total_classes: u64 = 0u64
+    let total_fields: u64 = 0u64
+    let total_methods: u64 = 0u64
+    let si: u64 = 0u64
+    while si < built.len() {
+        total_bytes += built[si].record.bytes
+        total_entries += built[si].record.entries
+        total_classes += built[si].record.classes.to_u64()
+        total_fields += built[si].record.fields.to_u64()
+        total_methods += built[si].record.methods.to_u64()
+        si += 1u64
+    }
+
+    if opts.as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":true,\"command\":\"dump\",\"mc\":\"all\",\"out_dir\":")
+        json_push_str(mut jb, opts.out_dir)
+        jb.push_str(",\"files\":[")
+        let ji: u64 = 0u64
+        while ji < built.len() {
+            if ji > 0u64 {
+                jb.push_byte(',')
+            }
+            jb.push_byte('{')
+            mvmap_push_record_fields(mut jb, built[ji].record)
+            jb.push_byte('}')
+            ji += 1u64
+        }
+        jb.push_str("],\"total_bytes\":")
+        jb.push_u64(total_bytes)
+        jb.push_str(",\"total_entries\":")
+        jb.push_u64(total_entries)
+        jb.push_str(",\"total_classes\":")
+        jb.push_u64(total_classes)
+        jb.push_str(",\"total_fields\":")
+        jb.push_u64(total_fields)
+        jb.push_str(",\"total_methods\":")
+        jb.push_u64(total_methods)
+        jb.push_str(",\"verified\":true}")
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        let pi: u64 = 0u64
+        while pi < built.len() {
+            out_line(mvmap_format_dump_line(built[pi].record))
+            pi += 1u64
+        }
+        out_line("mvmap dump all -> ${opts.out_dir} (${built.len()} files, ${total_bytes} bytes, ${total_entries} entries total: ${total_classes} classes, ${total_fields} fields, ${total_methods} methods, verified: true)")
+    }
+    0u8
+}
+
+priv fn mvmap_emit_verify_io_error(as_json: bool, path: str, code: str, message: str) needs { std.sys.Stdio } {
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":false,\"command\":\"verify\",\"verified\":false,\"error\":")
+        json_push_str(mut jb, code)
+        jb.push_str(",\"message\":")
+        json_push_str(mut jb, message)
+        jb.push_str(",\"path\":")
+        json_push_str(mut jb, path)
+        jb.push_str(",\"bytes\":0,\"entries\":0,\"classes\":0,\"fields\":0,\"methods\":0,\"blake3\":\"\"}")
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        err_line("error: ${message}")
+    }
+}
+
+priv fn mvmap_run_verify(opts: MvmapVerifyOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if !fs_exists(opts.path) {
+        mvmap_emit_verify_io_error(opts.as_json, opts.path, "file_not_found", "file not found: ${opts.path}")
+        return 1u8
+    }
+    if fs_is_dir(opts.path) {
+        mvmap_emit_verify_io_error(opts.as_json, opts.path, "is_directory", "path is a directory: ${opts.path}")
+        return 1u8
+    }
+    let .Some(raw) = fs_read_bytes(opts.path) else {
+        mvmap_emit_verify_io_error(opts.as_json, opts.path, "read_failed", "failed to read ${opts.path}")
+        return 1u8
+    }
+    let rec: MvmapRecord = mvmap_inspect_raw(opts.path, raw.view_of())
+    if opts.as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":")
+        jb.push_str(if rec.verified { "true" } else { "false" })
+        jb.push_str(",\"command\":\"verify\",")
+        if !rec.verified {
+            jb.push_str("\"error\":")
+            json_push_str(mut jb, rec.error)
+            jb.push_byte(',')
+        }
+        mvmap_push_record_fields(mut jb, rec)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else if rec.verified {
+        out_line("mvmap verify ok: ${rec.path} (version ${rec.version}, ${rec.bytes} bytes, ${rec.entries} entries: ${rec.classes} classes, ${rec.fields} fields, ${rec.methods} methods, blake3: ${rec.blake3}, verified: true)")
+    } else {
+        err_line("mvmap verify failed: ${rec.path} (${rec.error}, version ${rec.version}, ${rec.bytes} bytes, ${rec.entries} entries: ${rec.classes} classes, ${rec.fields} fields, ${rec.methods} methods, blake3: ${rec.blake3}, verified: false)")
+    }
+    if rec.verified { 0u8 } else { 1u8 }
+}
+
+/// Runs `marrow mvmap <dump|verify> [options]` to write or verify MVMAP v1 tables.
+pub fn cmd_mvmap(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let start: u64 = if args.len() > 0u64 && args[0u64] == "mvmap" { 1u64 } else { 0u64 }
+    let wants_json: bool = mvmap_wants_json(args, start)
+    match mvmap_parse_args(args) {
+        .Ok(.Help) => {
+            out_line(MVMAP_USAGE)
+            0u8
+        },
+        .Ok(.DumpSingle(opts)) => mvmap_run_dump_single(opts),
+        .Ok(.DumpAll(opts)) => mvmap_run_dump_all(opts),
+        .Ok(.Verify(opts)) => mvmap_run_verify(opts),
+        .Err(msg) => {
+            mvmap_emit_error(wants_json, "usage", msg)
+            2u8
+        },
+    }
+}

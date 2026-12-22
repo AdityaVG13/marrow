@@ -1,0 +1,379 @@
+namespace cli
+
+priv struct MvmapTestBufs {
+    pub out: std.bytes.Bytes
+    pub err: std.bytes.Bytes
+}
+
+priv layer MvmapCaptureStdio(buf: std.sync.Shared<std.sync.Mutex<MvmapTestBufs>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(buf) { mut b =>
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                b.out.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(buf) { mut b =>
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                b.err.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    fn eprintln(s: str) {
+        std.sync.Shared.with_mutex(buf) { mut b =>
+            b.err.push_str(s)
+            b.err.push_byte('\n')
+        }
+    }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn mvmap_test_new_cap() -> std.sync.Shared<std.sync.Mutex<MvmapTestBufs>> {
+    std.sync.Shared.new_mutex<MvmapTestBufs>(MvmapTestBufs {
+        out: std.bytes.Bytes.new(),
+        err: std.bytes.Bytes.new(),
+    })
+}
+
+priv fn mvmap_test_take_out(buf: std.sync.Shared<std.sync.Mutex<MvmapTestBufs>>) -> str {
+    std.sync.Shared.with_mutex(buf) { mut b =>
+        let s: str = bytes_to_str_lossy(b.out)
+        b.out.clear()
+        s
+    }
+}
+
+priv fn mvmap_test_take_err(buf: std.sync.Shared<std.sync.Mutex<MvmapTestBufs>>) -> str {
+    std.sync.Shared.with_mutex(buf) { mut b =>
+        let s: str = bytes_to_str_lossy(b.err)
+        b.err.clear()
+        s
+    }
+}
+
+priv fn mvmap_test_tmp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let salt: u64 = std.sys.Clock.now()
+    let dir: str = pjoin(std.sys.temp_dir(), "marrow-mvmap-${tag}-${salt}")
+    fs_remove_tree_quiet(dir)
+    dir
+}
+
+test "cli_mvmap_help_and_invalid_args" {
+    let cap = mvmap_test_new_cap()
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide { MvmapCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
+        let base: str = mvmap_test_tmp_dir("invalid")
+        defer { fs_remove_tree_quiet(base) }
+        let never_file: str = pjoin(base, "never.mvmap")
+        let never_dir: str = pjoin(base, "never-dir")
+
+        assert cmd_mvmap(["mvmap", "--help"]) == 0u8
+        let h1: str = mvmap_test_take_out(cap)
+        assert h1.contains("usage: marrow mvmap")
+        assert h1.contains("dump --mc")
+        assert h1.contains("verify <path>")
+
+        assert cmd_mvmap(["mvmap", "-h"]) == 0u8
+        assert mvmap_test_take_out(cap).contains("usage: marrow mvmap")
+        assert cmd_mvmap(["mvmap", "help"]) == 0u8
+        assert mvmap_test_take_out(cap).contains("usage: marrow mvmap")
+        assert cmd_mvmap(["mvmap", "dump", "--help"]) == 0u8
+        assert mvmap_test_take_out(cap).contains("--out-dir")
+        assert cmd_mvmap(["mvmap", "verify", "-h"]) == 0u8
+        assert mvmap_test_take_out(cap).contains("verify <path>")
+        assert mvmap_test_take_err(cap).len() == 0u64
+
+        assert cmd_mvmap(["mvmap"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("missing mvmap subcommand")
+        assert cmd_mvmap(["mvmap", "bogus"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("unknown mvmap subcommand")
+        assert cmd_mvmap(["mvmap", "dump"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("--mc")
+        assert cmd_mvmap(["mvmap", "dump", "--mc"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("missing value for --mc")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("-o")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1", "-o"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("missing value for -o")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "invalid", "-o", never_file.clone()]) == 2u8
+        assert mvmap_test_take_err(cap).contains("invalid --mc")
+        assert cmd_mvmap(["mvmap", "dump", "--mc=1.20.4", "-o", never_file.clone()]) == 2u8
+        assert mvmap_test_take_err(cap).contains("invalid --mc")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1", "--out-dir", never_dir.clone()]) == 2u8
+        assert mvmap_test_take_err(cap).contains("--out-dir requires --mc all")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "all"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("--out-dir")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "all", "-o", never_file.clone()]) == 2u8
+        assert mvmap_test_take_err(cap).contains("cannot combine")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1", "-o", never_file.clone(), "--unknown"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("unknown flag")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1", "--mc", "1.7.10", "-o", never_file.clone()]) == 2u8
+        assert mvmap_test_take_err(cap).contains("duplicate --mc")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1", "-o", never_file.clone(), "extra"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("unexpected argument")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1", "-o", "../escape.mvmap"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("unsafe output path")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "all", "--out-dir", "../escape-dir"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("unsafe --out-dir path")
+        assert cmd_mvmap(["mvmap", "verify"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("missing <path>")
+        assert cmd_mvmap(["mvmap", "verify", "a.mvmap", "b.mvmap"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("unexpected argument")
+        assert cmd_mvmap(["mvmap", "verify", "--bogus"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("unknown flag")
+        assert cmd_mvmap(["mvmap", "verify", "../escape.mvmap"]) == 2u8
+        assert mvmap_test_take_err(cap).contains("unsafe input path")
+
+        // JSON error path emits valid RFC 8259 JSON on stdout with exit 2.
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "invalid", "--json"]) == 2u8
+        let jerr: str = mvmap_test_take_out(cap)
+        assert is_valid_json_text(jerr)
+        assert jerr.contains("\"ok\":false")
+        assert jerr.contains("\"error\":\"usage\"")
+        assert mvmap_test_take_err(cap).len() == 0u64
+
+        // Invalid invocations never create output files or directories.
+        assert !fs_exists(never_file)
+        assert !fs_exists(never_dir)
+        assert !fs_exists(base)
+    }
+}
+
+test "cli_mvmap_dump_single_1_21_1_and_json" {
+    let cap = mvmap_test_new_cap()
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide { MvmapCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
+        let base: str = mvmap_test_tmp_dir("single")
+        defer { fs_remove_tree_quiet(base) }
+        let out_p: str = pjoin(pjoin(base, "nested"), "1.21.1.mvmap")
+
+        let expected: Vec<u8> = mappings.builtin_mvmap_1_21_1()
+        let expected_b3: str = mvmap_blake3_hex(expected.view_of())
+        assert expected.len() == 107290u64
+        assert expected_b3.len() == 64u64
+
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1", "-o", out_p.clone()]) == 0u8
+        let txt: str = mvmap_test_take_out(cap)
+        assert mvmap_test_take_err(cap).len() == 0u64
+        assert txt.contains("1.21.1")
+        assert txt.contains(out_p)
+        assert txt.contains("107290 bytes")
+        assert txt.contains("895 entries")
+        assert txt.contains("209 classes")
+        assert txt.contains("182 fields")
+        assert txt.contains("504 methods")
+        assert txt.contains(expected_b3)
+        assert txt.contains("verified: true")
+
+        let disk: Vec<u8> = match fs_read_bytes(out_p) {
+            .Some(v) => move v,
+            .None => {
+                assert false
+                Vec.new<u8>()
+            },
+        }
+        assert std.bytes.eq(disk.view_of(), expected.view_of())
+        assert mappings.mvmap_verify(disk.view_of())
+
+        // JSON mode with --mc= and --out=.
+        let out_j: str = pjoin(base, "1.21.1-json.mvmap")
+        assert cmd_mvmap(["mvmap", "dump", "--mc=1.21.1", "--out=${out_j}", "--json"]) == 0u8
+        let js: str = mvmap_test_take_out(cap)
+        assert is_valid_json_text(js)
+        assert js.contains("\"ok\":true")
+        assert js.contains("\"version\":\"1.21.1\"")
+        assert js.contains("\"mc_code\":12101")
+        assert js.contains("\"bytes\":107290")
+        assert js.contains("\"entries\":895")
+        assert js.contains("\"classes\":209")
+        assert js.contains("\"fields\":182")
+        assert js.contains("\"methods\":504")
+        assert js.contains("\"blake3\":\"${expected_b3}\"")
+        assert js.contains("\"verified\":true")
+
+        // Writing into an existing directory path fails cleanly with exit 1.
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "1.21.1", "-o", base.clone()]) == 1u8
+        assert mvmap_test_take_err(cap).contains("is a directory")
+    }
+}
+
+test "cli_mvmap_dump_all_counts_and_sizes" {
+    let cap = mvmap_test_new_cap()
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide { MvmapCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
+        let base: str = mvmap_test_tmp_dir("all")
+        defer { fs_remove_tree_quiet(base) }
+        let out_dir: str = pjoin(base, "tables")
+
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "all", "--out-dir", out_dir.clone()]) == 0u8
+        let txt: str = mvmap_test_take_out(cap)
+        assert mvmap_test_take_err(cap).len() == 0u64
+        assert txt.contains("1.7.10")
+        assert txt.contains("63461 bytes")
+        assert txt.contains("587 entries")
+        assert txt.contains("1.21.1")
+        assert txt.contains("107290 bytes")
+        assert txt.contains("895 entries")
+        assert txt.contains("26.1.2")
+        assert txt.contains("153912 bytes")
+        assert txt.contains("943 entries")
+        assert txt.contains("2425 entries total")
+        assert txt.contains("324663 bytes")
+        assert txt.contains("verified: true")
+
+        let p17: str = pjoin(out_dir, "1.7.10.mvmap")
+        let p21: str = pjoin(out_dir, "1.21.1.mvmap")
+        let p26: str = pjoin(out_dir, "26.1.2.mvmap")
+
+        let exp17: Vec<u8> = match mappings.builtin_mvmap_for(wire.MC_1_7_10) { .Some(v) => move v, .None => Vec.new<u8>() }
+        let exp21: Vec<u8> = match mappings.builtin_mvmap_for(wire.MC_1_21_1) { .Some(v) => move v, .None => Vec.new<u8>() }
+        let exp26: Vec<u8> = match mappings.builtin_mvmap_for(wire.MC_26_1_2) { .Some(v) => move v, .None => Vec.new<u8>() }
+        assert exp17.len() == 63461u64
+        assert exp21.len() == 107290u64
+        assert exp26.len() == 153912u64
+
+        match fs_read_bytes(p17) {
+            .Some(b) => assert std.bytes.eq(b.view_of(), exp17.view_of()) && mappings.mvmap_verify(b.view_of()),
+            .None => assert false,
+        }
+        match fs_read_bytes(p21) {
+            .Some(b) => assert std.bytes.eq(b.view_of(), exp21.view_of()) && mappings.mvmap_verify(b.view_of()),
+            .None => assert false,
+        }
+        match fs_read_bytes(p26) {
+            .Some(b) => assert std.bytes.eq(b.view_of(), exp26.view_of()) && mappings.mvmap_verify(b.view_of()),
+            .None => assert false,
+        }
+
+        // JSON summary.
+        let out_dir_j: str = pjoin(base, "tables-json")
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "all", "--out-dir=${out_dir_j}", "--json"]) == 0u8
+        let js: str = mvmap_test_take_out(cap)
+        assert is_valid_json_text(js)
+        assert js.contains("\"ok\":true")
+        assert js.contains("\"mc\":\"all\"")
+        assert js.contains("\"total_bytes\":324663")
+        assert js.contains("\"total_entries\":2425")
+        assert js.contains("\"total_classes\":569")
+        assert js.contains("\"total_fields\":539")
+        assert js.contains("\"total_methods\":1317")
+        assert js.contains("\"verified\":true")
+
+        // Using an existing regular file as --out-dir fails with exit 1 without clobbering it.
+        assert cmd_mvmap(["mvmap", "dump", "--mc", "all", "--out-dir", p17.clone()]) == 1u8
+        assert mvmap_test_take_err(cap).contains("not a directory")
+        match fs_read_bytes(p17) {
+            .Some(b) => assert b.len() == 63461u64,
+            .None => assert false,
+        }
+    }
+}
+
+test "cli_mvmap_verify_valid_corrupt_and_missing" {
+    let cap = mvmap_test_new_cap()
+    defer { std.sync.Shared.release_mutex(move cap) }
+    provide { MvmapCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
+        let base: str = mvmap_test_tmp_dir("verify")
+        defer { fs_remove_tree_quiet(base) }
+        assert fs_mkdir_all(base)
+
+        let valid_p: str = pjoin(base, "1.7.10.mvmap")
+        let raw: Vec<u8> = mappings.builtin_mvmap_1_7_10()
+        let valid_b3: str = mvmap_blake3_hex(raw.view_of())
+        assert fs_write_bytes(valid_p, raw.view_of())
+
+        // Valid human + JSON.
+        assert cmd_mvmap(["mvmap", "verify", valid_p.clone()]) == 0u8
+        let ok_txt: str = mvmap_test_take_out(cap)
+        assert mvmap_test_take_err(cap).len() == 0u64
+        assert ok_txt.contains("mvmap verify ok:")
+        assert ok_txt.contains("1.7.10")
+        assert ok_txt.contains("63461 bytes")
+        assert ok_txt.contains("587 entries")
+        assert ok_txt.contains("113 classes")
+        assert ok_txt.contains("179 fields")
+        assert ok_txt.contains("295 methods")
+        assert ok_txt.contains(valid_b3)
+        assert ok_txt.contains("verified: true")
+
+        assert cmd_mvmap(["mvmap", "verify", valid_p.clone(), "--json"]) == 0u8
+        let ok_js: str = mvmap_test_take_out(cap)
+        assert is_valid_json_text(ok_js)
+        assert ok_js.contains("\"ok\":true")
+        assert ok_js.contains("\"verified\":true")
+        assert ok_js.contains("\"version\":\"1.7.10\"")
+        assert ok_js.contains("\"entries\":587")
+        assert ok_js.contains("\"blake3\":\"${valid_b3}\"")
+
+        // Corrupted payload byte -> exit 1, checksum_mismatch, different blake3.
+        let bad_bytes: Vec<u8> = raw.clone()
+        bad_bytes[40u64] = bad_bytes[40u64] ^ 0xFFu8
+        let bad_b3: str = mvmap_blake3_hex(bad_bytes.view_of())
+        assert bad_b3 != valid_b3
+        let bad_p: str = pjoin(base, "corrupt.mvmap")
+        assert fs_write_bytes(bad_p, bad_bytes.view_of())
+
+        assert cmd_mvmap(["mvmap", "verify", bad_p.clone()]) == 1u8
+        let bad_err: str = mvmap_test_take_err(cap)
+        assert mvmap_test_take_out(cap).len() == 0u64
+        assert bad_err.contains("mvmap verify failed:")
+        assert bad_err.contains("checksum_mismatch")
+        assert bad_err.contains(bad_b3)
+        assert bad_err.contains("verified: false")
+
+        assert cmd_mvmap(["mvmap", "verify", bad_p.clone(), "--json"]) == 1u8
+        let bad_js: str = mvmap_test_take_out(cap)
+        assert is_valid_json_text(bad_js)
+        assert bad_js.contains("\"ok\":false")
+        assert bad_js.contains("\"verified\":false")
+        assert bad_js.contains("\"error\":\"checksum_mismatch\"")
+        assert bad_js.contains("\"blake3\":\"${bad_b3}\"")
+
+        // Corrupted trailing checksum byte -> exit 1.
+        let bad_tail: Vec<u8> = raw.clone()
+        let last: u64 = bad_tail.len() - 1u64
+        bad_tail[last] = bad_tail[last] ^ 0x01u8
+        let tail_p: str = pjoin(base, "bad-tail.mvmap")
+        assert fs_write_bytes(tail_p, bad_tail.view_of())
+        assert cmd_mvmap(["mvmap", "verify", tail_p.clone()]) == 1u8
+        assert mvmap_test_take_err(cap).contains("checksum_mismatch")
+
+        // Truncated file -> exit 1.
+        let trunc_p: str = pjoin(base, "trunc.mvmap")
+        assert fs_write_bytes(trunc_p, raw.view_of()[0u64..16u64])
+        assert cmd_mvmap(["mvmap", "verify", trunc_p.clone(), "--json"]) == 1u8
+        let trunc_js: str = mvmap_test_take_out(cap)
+        assert is_valid_json_text(trunc_js)
+        assert trunc_js.contains("\"error\":\"truncated\"")
+
+        // Bad magic -> exit 1.
+        let bad_magic: Vec<u8> = raw.clone()
+        bad_magic[0u64] = 'X'
+        let magic_p: str = pjoin(base, "bad-magic.mvmap")
+        assert fs_write_bytes(magic_p, bad_magic.view_of())
+        assert cmd_mvmap(["mvmap", "verify", magic_p.clone(), "--json"]) == 1u8
+        let magic_js: str = mvmap_test_take_out(cap)
+        assert is_valid_json_text(magic_js)
+        assert magic_js.contains("\"error\":\"bad_magic\"")
+
+        // Missing file -> exit 1 (human + JSON).
+        let miss_p: str = pjoin(base, "does-not-exist.mvmap")
+        assert cmd_mvmap(["mvmap", "verify", miss_p.clone()]) == 1u8
+        assert mvmap_test_take_err(cap).contains("file not found")
+        assert cmd_mvmap(["mvmap", "verify", miss_p.clone(), "--json"]) == 1u8
+        let miss_js: str = mvmap_test_take_out(cap)
+        assert is_valid_json_text(miss_js)
+        assert miss_js.contains("\"ok\":false")
+        assert miss_js.contains("\"error\":\"file_not_found\"")
+
+        // Directory path -> exit 1.
+        assert cmd_mvmap(["mvmap", "verify", base.clone()]) == 1u8
+        assert mvmap_test_take_err(cap).contains("is a directory")
+    }
+}
