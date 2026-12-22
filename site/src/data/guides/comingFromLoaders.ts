@@ -17,6 +17,10 @@ export const COMING_FROM_LOADERS: DocPage[] = [
     blocks: [
       {
         type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
+      {
+        type: "p",
         text: "Your NeoForge instincts carry straight over to Marrow. You still separate content registration from runtime hooks, simulate transfers before mutating storage, and use typed payloads between client and server. What disappears is the ceremony: no `IEventBus` wiring, no reflection-scanned annotations, no Gradle restarts, and no per-block ticking Java objects.",
       },
       {
@@ -47,10 +51,12 @@ export const COMING_FROM_LOADERS: DocPage[] = [
         text: "NeoForge splits metadata into `neoforge.mods.toml` and wires permissions and events in Java. Marrow puts identity, Minecraft versions, engine capabilities, and subscribed hooks in one `marrow.blood` file.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In NeoForge: META-INF/neoforge.mods.toml",
-        code: `modLoader = "javafml"
+        type: "code-compare",
+        left: {
+          label: "NeoForge",
+          filename: "META-INF/neoforge.mods.toml",
+          lang: "toml",
+          code: `modLoader = "javafml"
 loaderVersion = "[4,)"
 license = "MIT"
 
@@ -63,12 +69,12 @@ displayName = "Ember"
 modId = "minecraft"
 type = "required"
 versionRange = "[1.21.1,1.22)"`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow: ember/marrow.blood",
-        code: `Mod {
+        },
+        right: {
+          label: "Marrow",
+          filename: "ember/marrow.blood",
+          lang: "blood",
+          code: `Mod {
     id: "ember"
     name: "Ember"
     version: "0.1.0"
@@ -78,6 +84,7 @@ versionRange = "[1.21.1,1.22)"`,
     hooks: [.Init, .ServerTick, .Hud2d, .NetC2s]
     deps: []
 }`,
+        },
         disclosureLabel: "Show matching package.blood",
         disclosureCode: {
           lang: "blood",
@@ -101,10 +108,12 @@ versionRange = "[1.21.1,1.22)"`,
         text: "Instead of creating separate `DeferredRegister.Blocks` and `DeferredRegister.Items` fields and calling `.register(modBus)`, feed plain records into one `content.ContentPackBuilder`. Calling `finish` emits a sorted, BLAKE3-checked `MCNT` binary blob (packed into `.clot` slot 10) with `BLK_TICKLESS` so blocks never spawn ticking Java `BlockEntity` objects.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In NeoForge (Java)",
-        code: `public static final DeferredRegister.Blocks BLOCKS =
+        kind: "code-compare",
+        left: {
+          label: "NeoForge",
+          filename: "Java",
+          lang: "java",
+          code: `public static final DeferredRegister.Blocks BLOCKS =
     DeferredRegister.createBlocks("ember");
 
 public static final DeferredBlock<Block> PEDESTAL =
@@ -117,12 +126,12 @@ public static final DeferredBlock<Block> PEDESTAL =
 public EmberMod(IEventBus modBus) {
     BLOCKS.register(modBus);
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Builds an MCNT content blob containing ember:ember_pedestal.
 pub fn build_content() -> Vec<u8> {
@@ -146,6 +155,7 @@ pub fn build_content() -> Vec<u8> {
     content.ContentPackBuilder.add_block(mut pack, "ember", "ember_pedestal", def)
     content.ContentPackBuilder.finish(move pack)
 }`,
+        },
       },
       { type: "h2", id: "events", text: "3. Events: @SubscribeEvent to typed hooks" },
       {
@@ -153,10 +163,12 @@ pub fn build_content() -> Vec<u8> {
         text: "There is no `modBus` vs. `NeoForge.EVENT_BUS` split and no `@EventBusSubscriber`. List the hooks you want in `marrow.blood` and write the matching `on_*` function with its required services in `needs { ... }`. Marrow skips any hook bit with zero listeners in 0.3 ns.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In NeoForge (Java)",
-        code: `@EventBusSubscriber(modid = "ember", bus = EventBusSubscriber.Bus.GAME)
+        kind: "code-compare",
+        left: {
+          label: "NeoForge",
+          filename: "Java",
+          lang: "java",
+          code: `@EventBusSubscriber(modid = "ember", bus = EventBusSubscriber.Bus.GAME)
 public final class EmberEvents {
     @SubscribeEvent
     public static void onServerTick(ServerTickEvent.Post event) {
@@ -165,12 +177,12 @@ public final class EmberEvents {
         }
     }
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Runs once per server tick when .ServerTick is listed in marrow.blood.
 pub fn on_server_tick() needs { marrow.World, marrow.Host } {
@@ -178,6 +190,7 @@ pub fn on_server_tick() needs { marrow.World, marrow.Host } {
         marrow.Host.log(marrow.LogLevel.Info, "storm active in overworld")
     }
 }`,
+        },
       },
       { type: "h2", id: "screens", text: "4. Screens: RegisterMenuScreensEvent to ui and kit_vanilla" },
       {
@@ -185,20 +198,22 @@ pub fn on_server_tick() needs { marrow.World, marrow.Host } {
         text: "NeoForge separates a screen into a `MenuType`, an `AbstractContainerMenu`, a `MenuScreens` binding, and a `AbstractContainerScreen` subclass. Marrow draws crisp, integer-pixel Minecraft screens in immediate mode with `kit_vanilla` and `marrow.Ui`, and opens them from the server with `marrow.World.open_screen`.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In NeoForge (Java)",
-        code: `@SubscribeEvent
+        kind: "code-compare",
+        left: {
+          label: "NeoForge",
+          filename: "Java",
+          lang: "java",
+          code: `@SubscribeEvent
 public static void registerScreens(RegisterMenuScreensEvent event) {
     event.register(ModMenus.FORGE.get(), ForgeScreen::new);
 }
 // Plus ForgeMenu (AbstractContainerMenu) and ForgeScreen (bg blit + tooltips).`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Draws a classic light-stone forge screen using kit_vanilla.
 pub fn draw_forge(
@@ -219,6 +234,7 @@ pub fn draw_forge(
     let bar_r: marrow.Rect = marrow.rect(10.0f32, 18.0f32, 12.0f32, 52.0f32)
     kit_vanilla.mc_energy_bar(mut ctx, th, "ember:power", energy, 100_000i64, bar_r)
 }`,
+        },
       },
       {
         type: "p",
@@ -230,18 +246,20 @@ pub fn draw_forge(
         text: "Instead of implementing `IItemHandler`, `IFluidHandler`, and `IEnergyStorage` separately and binding them in `RegisterCapabilitiesEvent`, use one `resource.Inventory`. Every slot carries a packed `resource.ResourceKey` (`Item`, `Fluid`, `Energy`, `Chemical`, `Heat`, and more) plus an exact `i64` amount. `Energy` uses 1:1 FE/RF semantics, and every `insert` and `extract` keeps the `simulate: bool` flag you already expect.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In NeoForge (Java)",
-        code: `ItemStack leftover = itemHandler.insertItem(0, new ItemStack(Items.IRON_INGOT, 8), true);
+        kind: "code-compare",
+        left: {
+          label: "NeoForge",
+          filename: "Java",
+          lang: "java",
+          code: `ItemStack leftover = itemHandler.insertItem(0, new ItemStack(Items.IRON_INGOT, 8), true);
 int accepted = 8 - leftover.getCount();
 int stored = energyStorage.receiveEnergy(4000, false);`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Simulates inserting ingots, then stores 4,000 E (1:1 FE) in one inventory.
 pub fn stock_machine(mut inv: resource.Inventory) -> (i64, i64) {
@@ -252,6 +270,7 @@ pub fn stock_machine(mut inv: resource.Inventory) -> (i64, i64) {
     let stored: i64 = resource.Inventory.insert_at(mut inv, 1u64, energy, 4_000i64, false)
     (would_fit, stored)
 }`,
+        },
       },
       {
         type: "p",
@@ -263,21 +282,23 @@ pub fn stock_machine(mut inv: resource.Inventory) -> (i64, i64) {
         text: "Marrow splits per-stack data into two fast layers. Single hot 64-bit numbers (stored energy, wear, charge) sit right inside `marrow.StackHandle.aux_val` with zero allocation. Structured key-value payloads encode into canonical sorted TLV bytes via `resource.MetaWriter` and deduplicate inside `resource.MetaStore` behind a 32-bit `meta_hash`.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In NeoForge (Java)",
-        code: `public static final Supplier<DataComponentType<Integer>> HEAT =
+        kind: "code-compare",
+        left: {
+          label: "NeoForge",
+          filename: "Java",
+          lang: "java",
+          code: `public static final Supplier<DataComponentType<Integer>> HEAT =
     COMPONENTS.registerComponentType("heat", b ->
         b.persistent(Codec.INT).networkSynchronized(ByteBufCodecs.VAR_INT));
 
 stack.set(HEAT.get(), 1200);
 int heat = stack.getOrDefault(HEAT.get(), 0);`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Interns structured metadata into MetaStore and packs its hash into ResourceKey.
 pub fn tag_heated_core(mut store: resource.MetaStore, heat: i64) -> resource.ResourceKey {
@@ -299,6 +320,7 @@ pub fn read_heat(store: resource.MetaStore, key: resource.ResourceKey) -> i64 {
         .None => 0i64,
     }
 }`,
+        },
       },
       { type: "h2", id: "networking", text: "7. Networking: PayloadRegistrar to net and Host" },
       {
@@ -306,22 +328,24 @@ pub fn read_heat(store: resource.MetaStore, key: resource.ResourceKey) -> i64 {
         text: "NeoForge registers `CustomPacketPayload` records and `StreamCodec`s on `PayloadRegistrar`. Marrow separates channel policy (`net.PacketRouter` with direction masks and per-player `RateBucket` limits), compact wire packing (`net.BitWriter` and `net.BitReader`), dirty-field masks (`net.DirtyFields`), and transport (`marrow.Host.send_server`, `send_to`, `send_tracking`, and `recv`).",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In NeoForge (Java)",
-        code: `@SubscribeEvent
+        kind: "code-compare",
+        left: {
+          label: "NeoForge",
+          filename: "Java",
+          lang: "java",
+          code: `@SubscribeEvent
 public static void registerPayloads(RegisterPayloadHandlersEvent event) {
     PayloadRegistrar reg = event.registrar("1");
     reg.playToServer(TogglePayload.TYPE, TogglePayload.STREAM_CODEC,
         (payload, ctx) -> ctx.enqueueWork(() -> handleToggle(ctx.player(), payload.id())));
 }
 PacketDistributor.sendToServer(new TogglePayload(7));`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Registers a rate-limited client-to-server channel on PacketRouter.
 pub fn init_router() -> net.PacketRouter {
@@ -338,6 +362,7 @@ pub fn send_toggle(machine_id: u32) -> bool needs { marrow.Host } {
     let pkt: Vec<u8> = net.BitWriter.finish(move w)
     marrow.Host.send_server(net.channel_hash("ember:toggle"), pkt.view_of())
 }`,
+        },
       },
       {
         type: "callout",
@@ -388,6 +413,10 @@ test "send_toggle queues payload in SimHost" {
     blocks: [
       {
         type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
+      {
+        type: "p",
         text: "If you like Fabric because it stays small and explicit, Marrow will feel familiar right away. Marrow even shares Fabric Transfer API's exact **81,000** fluid units per bucket. Instead of separate Fabric API modules and Loom/Mixin glue, you write against five focused services (`Host`, `Ui`, `World`, `Data`, `Gpu`) and get built-in live reload without restarting Minecraft.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
@@ -426,10 +455,12 @@ test "send_toggle queues payload in SimHost" {
         text: "Replace `fabric.mod.json` entrypoints (`main` and `client`) with `side` and `hooks` in `marrow.blood`. Use `.Client` for a client-only HUD mod or `.Both` when your mod runs on client and server.",
       },
       {
-        type: "code",
-        lang: "json",
-        label: "In Fabric: src/main/resources/fabric.mod.json",
-        code: `{
+        kind: "code-compare",
+        left: {
+          label: "Fabric",
+          filename: "src/main/resources/fabric.mod.json",
+          lang: "json",
+          code: `{
   "schemaVersion": 1,
   "id": "compass",
   "version": "0.1.0",
@@ -442,12 +473,12 @@ test "send_toggle queues payload in SimHost" {
     "minecraft": "~1.21.1"
   }
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow: compass/marrow.blood",
-        code: `Mod {
+        },
+        right: {
+          label: "Marrow",
+          filename: "compass/marrow.blood",
+          lang: "blood",
+          code: `Mod {
     id: "compass"
     name: "Compass HUD"
     version: "0.1.0"
@@ -457,6 +488,7 @@ test "send_toggle queues payload in SimHost" {
     hooks: [.Init, .ClientTick, .Hud2d]
     deps: []
 }`,
+        },
       },
       { type: "h2", id: "registry", text: "3. Registries: Registry.register to ContentPackBuilder" },
       {
@@ -464,20 +496,22 @@ test "send_toggle queues payload in SimHost" {
         text: "Fabric calls `Registry.register(Registries.ITEM, ...)` during `onInitialize()`. Marrow records each block or item once into `content.ContentPackBuilder` and exposes the compiled read-only table through `marrow.Data`.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Fabric (Java)",
-        code: `public static final Item EMBER_CHARM = Registry.register(
+        kind: "code-compare",
+        left: {
+          label: "Fabric",
+          filename: "Java",
+          lang: "java",
+          code: `public static final Item EMBER_CHARM = Registry.register(
     Registries.ITEM,
     Identifier.of("ember", "charm"),
     new Item(new Item.Settings().maxCount(16).fireproof())
 );`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Adds ember:charm to a ContentPackBuilder.
 pub fn register_charm(mut pack: content.ContentPackBuilder) {
@@ -513,6 +547,7 @@ pub fn register_charm(mut pack: content.ContentPackBuilder) {
 pub fn has_charm() -> bool needs { marrow.Data } {
     marrow.Data.find_item(content.id_hash("ember", "charm")) is .Some(_)
 }`,
+        },
       },
       { type: "h2", id: "hud-and-ticks", text: "4. HUD and tick callbacks" },
       {
@@ -520,10 +555,12 @@ pub fn has_charm() -> bool needs { marrow.Data } {
         text: "Instead of registering lambdas on `HudRenderCallback.EVENT` and `ClientTickEvents.END_CLIENT_TICK`, write `on_hud_2d` and `on_client_tick`. Here `on_client_tick` reads a key press and tweaks FOV via `marrow.Gpu.set_fov`, and `on_hud_2d` draws a compact position plate.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Fabric (Java)",
-        code: `HudRenderCallback.EVENT.register((ctx, tickCounter) -> {
+        kind: "code-compare",
+        left: {
+          label: "Fabric",
+          filename: "Java",
+          lang: "java",
+          code: `HudRenderCallback.EVENT.register((ctx, tickCounter) -> {
     var p = MinecraftClient.getInstance().player;
     if (p != null) {
         ctx.drawTextWithShadow(tr, p.getBlockX() + ", " + p.getBlockZ(), 12, 12, 0xFFFFFF);
@@ -535,12 +572,12 @@ ClientTickEvents.END_CLIENT_TICK.register(client -> {
         zoomed = !zoomed;
     }
 });`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace compass
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace compass
 
 /// Draws a pixel-snapped coordinate readout in the HUD pass.
 pub fn on_hud_2d() needs { marrow.Host, marrow.Ui, marrow.World } {
@@ -562,6 +599,7 @@ pub fn on_client_tick(zoomed: bool) -> bool needs { marrow.Host, marrow.Gpu } {
     marrow.Gpu.set_fov(scale)
     next
 }`,
+        },
       },
       { type: "h2", id: "transfer-api", text: "5. Fluids: 81,000 units per bucket (zero conversion)" },
       {
@@ -575,21 +613,23 @@ pub fn on_client_tick(zoomed: bool) -> bool needs { marrow.Host, marrow.Gpu } {
         text: "`resource.FLUID_UNITS_PER_BUCKET` is `81_000i64`, `resource.FLUID_UNITS_PER_BOTTLE` is `27_000i64`, and `resource.FLUID_UNITS_PER_MB` is `81i64`. Simulation always stays in `i64` integer units and converts to `mB` or `B` only when formatting text.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Fabric (Java)",
-        code: `try (Transaction tx = Transaction.openOuter()) {
+        kind: "code-compare",
+        left: {
+          label: "Fabric",
+          filename: "Java",
+          lang: "java",
+          code: `try (Transaction tx = Transaction.openOuter()) {
     long moved = storage.insert(FluidVariant.of(Fluids.WATER), FluidConstants.BOTTLE, tx);
     if (moved == FluidConstants.BOTTLE) {
         tx.commit();
     }
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Inserts one full bottle (27,000 units) only if the entire bottle fits.
 pub fn pour_bottle(mut tank: resource.Inventory, water_id: u32) -> bool {
@@ -601,6 +641,7 @@ pub fn pour_bottle(mut tank: resource.Inventory, water_id: u32) -> bool {
     let _: i64 = resource.Inventory.insert(mut tank, water, bottle, false)
     true
 }`,
+        },
       },
       {
         type: "p",
@@ -612,19 +653,21 @@ pub fn pour_bottle(mut tank: resource.Inventory, water_id: u32) -> bool {
         text: "Instead of defining a `PayloadTypeRegistry` entry and `ServerPlayNetworking.registerGlobalReceiver`, hash your channel name with `marrow.channel_hash`, pack bytes with `net.BitWriter`, and poll inbound packets inside `on_net_c2s`.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Fabric (Java)",
-        code: `ServerPlayNetworking.registerGlobalReceiver(PingPayload.ID, (payload, ctx) -> {
+        kind: "code-compare",
+        left: {
+          label: "Fabric",
+          filename: "Java",
+          lang: "java",
+          code: `ServerPlayNetworking.registerGlobalReceiver(PingPayload.ID, (payload, ctx) -> {
     ctx.server().execute(() -> handlePing(ctx.player(), payload.seq()));
 });
 ClientPlayNetworking.send(new PingPayload(42));`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace compass
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace compass
 
 /// Polls inbound client-to-server ping packets on the compass:ping channel.
 pub fn on_net_c2s() needs { marrow.Host } {
@@ -637,6 +680,7 @@ pub fn on_net_c2s() needs { marrow.Host } {
         .None => {},
     }
 }`,
+        },
       },
       { type: "h2", id: "dev-loop", text: "7. Dev loop: Fabric Loom vs. marrow dev" },
       {
@@ -665,6 +709,10 @@ marrow dev compass --game-dir ./run --slot 0`,
     summary:
       "Leave behind Forge 1.7.10, TileEntity HashMaps, OreDictionary, GuiContainer, and RetroFuturaGradle. Write one Blood mod targeting 1.7.10, 1.21.1, and 26.1.2.",
     blocks: [
+      {
+        type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
       {
         type: "p",
         text: "Marrow builds a standalone vanilla `1.7.10` host (`host/agent17`) with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. Vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress. Once complete, one Blood codebase targets `1.7.10`, `1.21.1`, and `26.1.2` without maintaining separate Java 8 and Java 25 branches.",
@@ -696,10 +744,12 @@ marrow dev compass --game-dir ./run --slot 0`,
         text: "Instead of `@Mod` annotations and a separate `1.7.10` fork, list all three versions in `marrow.blood`. `marrow-agent17.jar` hides every obfuscated `1.7.10` class name and bridges the same 10-function native C ABI over JNI.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Forge 1.7.10 (Java 8)",
-        code: `@Mod(modid = "ember", name = "Ember", version = "0.1.0")
+        kind: "code-compare",
+        left: {
+          label: "Forge 1.7.10",
+          filename: "Java 8",
+          lang: "java",
+          code: `@Mod(modid = "ember", name = "Ember", version = "0.1.0")
 public class EmberMod {
     @Mod.EventHandler
     public void preInit(FMLPreInitializationEvent event) {
@@ -707,12 +757,12 @@ public class EmberMod {
         GameRegistry.registerTileEntity(TileKiln.class, "ember:kiln");
     }
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow: ember/marrow.blood",
-        code: `Mod {
+        },
+        right: {
+          label: "Marrow",
+          filename: "ember/marrow.blood",
+          lang: "blood",
+          code: `Mod {
     id: "ember"
     name: "Ember"
     version: "0.1.0"
@@ -722,6 +772,7 @@ public class EmberMod {
     hooks: [.Init, .ServerTick, .Hud2d]
     deps: []
 }`,
+        },
       },
       { type: "h2", id: "blocks-and-ids", text: "2. Blocks, numeric IDs, and .lang files" },
       {
@@ -729,10 +780,12 @@ public class EmberMod {
         text: "On `1.7.10`, vanilla `Block` and `Item` share numeric ID slots (items occupy `256..422` and `2256..2267`), and localization uses `en_US.lang` instead of `en_us.json`. Marrow handles both inside `host/agent17`: `ContentBridge17` picks free numeric IDs (`176..255`, `423..2255`, `2268..4095` for blocks; `4096..31999` for standalone items), and `VirtualPack17` automatically translates modern `lang/*.json` keys (`block.*`, `item.*`) into `tile.*.name` and `item.*.name`.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Forge 1.7.10 (Java 8)",
-        code: `public class BlockKiln extends Block {
+        kind: "code-compare",
+        left: {
+          label: "Forge 1.7.10",
+          filename: "Java 8",
+          lang: "java",
+          code: `public class BlockKiln extends Block {
     public BlockKiln() {
         super(Material.rock);
         setBlockName("ember.kiln");
@@ -741,12 +794,12 @@ public class EmberMod {
         setLightLevel(0.75F);
     }
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Defines ember:kiln once for 1.7.10, 1.21.1, and 26.1.2.
 pub fn kiln_def() -> content.BlockDef {
@@ -767,6 +820,7 @@ pub fn kiln_def() -> content.BlockDef {
         map_color: 0xFF8C3B2Bu32
     }
 }`,
+        },
       },
       { type: "h2", id: "tile-entities", text: "3. TileEntity to flat SoA arrays" },
       {
@@ -774,10 +828,12 @@ pub fn kiln_def() -> content.BlockDef {
         text: "Large `1.7.10` tech bases stall because thousands of `TileEntity` objects sit scattered across the JVM heap and run `updateEntity()` one pointer chase at a time. In Marrow, custom machines store state in flat Structure-of-Arrays (SoA) vectors and link via `graph.GridManager`. On Windows x64, ticking 10,000 flat-array nodes (7,500 edges) took **35.56 µs** with `0 B` allocated (**5.10x** faster), versus **181.44 µs** (`180.0 KB/tick`) for OpenJDK 25 `HashMap<Long, BlockEntity>` on the exact same topology.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Forge 1.7.10 (Java 8)",
-        code: `public class TileKiln extends TileEntity {
+        kind: "code-compare",
+        left: {
+          label: "Forge 1.7.10",
+          filename: "Java 8",
+          lang: "java",
+          code: `public class TileKiln extends TileEntity {
     public int progress = 0;
     public int energy = 0;
 
@@ -789,12 +845,12 @@ pub fn kiln_def() -> content.BlockDef {
         }
     }
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Flat SoA pool holding every loaded kiln in contiguous memory.
 pub struct KilnPool {
@@ -816,6 +872,7 @@ pub fn tick_kilns(mut pool: KilnPool) {
         i += 1u64
     }
 }`,
+        },
       },
       { type: "h2", id: "inventory-and-oredict", text: "4. IInventory and OreDictionary" },
       {
@@ -823,17 +880,19 @@ pub fn tick_kilns(mut pool: KilnPool) {
         text: "Swap 12-method `IInventory` boilerplate for `resource.Inventory`, and swap `OreDictionary.registerOre(\"ingotCopper\", ...)` for `craft.TagStore` using the shared `#c:` namespace (`content.id_hash(\"c\", \"ingots/copper\")`).",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Forge 1.7.10 (Java 8)",
-        code: `OreDictionary.registerOre("ingotCopper", new ItemStack(ModItems.copperIngot));
+        kind: "code-compare",
+        left: {
+          label: "Forge 1.7.10",
+          filename: "Java 8",
+          lang: "java",
+          code: `OreDictionary.registerOre("ingotCopper", new ItemStack(ModItems.copperIngot));
 ArrayList<ItemStack> ingots = OreDictionary.getOres("ingotCopper");`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Registers a copper ingot under #c:ingots/copper and nests it in #c:ingots.
 pub fn build_ore_tags(copper_item_id: u32) -> craft.TagStore {
@@ -846,6 +905,7 @@ pub fn build_ore_tags(copper_item_id: u32) -> craft.TagStore {
     craft.TagStore.build(mut tags)
     tags
 }`,
+        },
       },
       { type: "h2", id: "networking-and-gui", text: "5. SimpleNetworkWrapper and GuiContainer" },
       {
@@ -853,18 +913,20 @@ pub fn build_ore_tags(copper_item_id: u32) -> craft.TagStore {
         text: "Skip writing four classes for every packet (`IMessage`, `IMessageHandler`, `Container`, `GuiContainer`). Pack fields with `net.BitWriter` and `marrow.Host.send_server`, and render your machine GUI with `kit_vanilla.container_panel` and `kit_vanilla.mc_slot`.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Forge 1.7.10 (Java 8)",
-        code: `SimpleNetworkWrapper net = NetworkRegistry.INSTANCE.newSimpleChannel("ember");
+        kind: "code-compare",
+        left: {
+          label: "Forge 1.7.10",
+          filename: "Java 8",
+          lang: "java",
+          code: `SimpleNetworkWrapper net = NetworkRegistry.INSTANCE.newSimpleChannel("ember");
 net.registerMessage(ToggleMsg.Handler.class, ToggleMsg.class, 0, Side.SERVER);
 net.sendToServer(new ToggleMsg(3));`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Sends a compact toggle command on the ember:toggle channel.
 pub fn send_kiln_toggle(slot_id: u32) -> bool needs { marrow.Host } {
@@ -873,6 +935,7 @@ pub fn send_kiln_toggle(slot_id: u32) -> bool needs { marrow.Host } {
     let pkt: Vec<u8> = net.BitWriter.finish(move w)
     marrow.Host.send_server(net.channel_hash("ember:toggle"), pkt.view_of())
 }`,
+        },
       },
       { type: "h2", id: "toolchain-and-lwjgl2", text: "6. LWJGL 2, Java 8, and CLI workflow" },
       {
@@ -908,6 +971,10 @@ marrow install --prism 1.7.10 --dry-run`,
     summary:
       "Replace fragile @Inject, @Redirect, @ModifyVariable, and @Accessor patches with 45 typed engine hooks, explicit capabilities, proxy classes, and per-mod trap isolation.",
     blocks: [
+      {
+        type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
       {
         type: "p",
         text: "Mixin lets any mod rewrite any Minecraft method at launch. That power comes with a steep tax: `refmap.json` drift, `InjectionPoint` breakage on minor Minecraft releases, and two mods in a 300-mod pack fighting over the same `@Redirect`. In Marrow, **mods never patch bytecode**. One tiny host agent (`host/`) exposes 45 typed hooks, proxy classes, and a virtual pack backed by explicit, deny-by-default capabilities.",
@@ -951,10 +1018,12 @@ marrow install --prism 1.7.10 --dry-run`,
         text: "Subscribe to `.BlockBreak`, `.BlockPlace`, or `.BlockInteract` in `marrow.blood` instead of targeting `ServerPlayerGameMode.destroyBlock` with a fragile `CallbackInfoReturnable`. Every mod subscribed to the hook runs in deterministic topological order with zero `MixinApplyError` risk.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Mixin (Java)",
-        code: `@Mixin(ServerPlayerGameMode.class)
+        kind: "code-compare",
+        left: {
+          label: "Mixin",
+          filename: "Java",
+          lang: "java",
+          code: `@Mixin(ServerPlayerGameMode.class)
 public class ProtectMixin {
     @Inject(method = "destroyBlock", at = @At("HEAD"), cancellable = true)
     private void onBreak(BlockPos pos, CallbackInfoReturnable<Boolean> cir) {
@@ -963,12 +1032,12 @@ public class ProtectMixin {
         }
     }
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace protect
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace protect
 
 /// Returns true when the block coordinate is protected from breaking.
 pub fn should_cancel_break(x: i32, y: i32, z: i32) -> bool {
@@ -983,6 +1052,7 @@ pub fn on_block_break(x: i32, y: i32, z: i32) -> u32 needs { marrow.Host } {
     }
     0u32
 }`,
+        },
       },
       { type: "h2", id: "fog-and-overrides", text: "3. @ModifyVariable and @Redirect: fog tint and camera" },
       {
@@ -990,27 +1060,30 @@ pub fn on_block_break(x: i32, y: i32, z: i32) -> u32 needs { marrow.Host } {
         text: "Common render tweaks do not need a `@Redirect`. For fog color, Marrow's host hooks `FogRenderer.computeFogColor` (on `26.1.2`, obfuscated `ger.a` on `1.21.1`, and `EntityRenderer.updateFogColor` on `1.7.10`) once and blends the runtime `fog.rgba` override (`0` leaves vanilla fog untouched). For camera zoom or freecam, call `marrow.Gpu.set_fov` and `marrow.Gpu.set_camera`.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Mixin (Java)",
-        code: `@Mixin(FogRenderer.class)
+        kind: "code-compare",
+        left: {
+          label: "Mixin",
+          filename: "Java",
+          lang: "java",
+          code: `@Mixin(FogRenderer.class)
 public class FogMixin {
     @Inject(method = "computeFogColor", at = @At("RETURN"))
     private static void tintFog(CallbackInfo ci) {
         RenderSystem.setShaderFogColor(0.56f, 0.18f, 0.10f);
     }
 }`,
-      },
-      {
-        type: "code",
-        lang: "shell",
-        label: "In Marrow: apply fog.rgba through runtime config (POST /config)",
-        code: `# Set a deep ember fog tint via the loopback agent (or marrow_set_config).
+        },
+        right: {
+          label: "Marrow",
+          filename: "POST /config",
+          lang: "shell",
+          code: `# Set a deep ember fog tint via the loopback agent (or marrow_set_config).
 # Pass "0" to restore vanilla fog; FogRenderer fast-paths when alpha is 0.
 curl -X POST http://127.0.0.1:<port>/config \\
   -H "Authorization: Bearer <token>" \\
   -H "Content-Type: application/json" \\
   -d '{"key":"fog.rgba","value":"0x8F2D1AFF"}'`,
+        },
       },
       {
         type: "code",
@@ -1071,6 +1144,10 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Host, marrow.Gpu } {
     blocks: [
       {
         type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
+      {
+        type: "p",
         text: "Architectury exists to bridge Fabric and NeoForge when you want one codebase. Because Marrow is a single standalone loader across unmodified vanilla `1.21.1` and `26.1.2` (with vanilla `1.7.10` title-screen boot verified live; GL init and full mod parity in progress), the entire multiloader split goes away: one folder, one manifest, one build command, and zero `@ExpectPlatform` stubs.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
@@ -1125,10 +1202,12 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Host, marrow.Gpu } {
         text: "Instead of throwing `AssertionError` in a `common/` stub and duplicating the method in `fabric/` and `neoforge/`, call `marrow.Host` or `marrow.World` directly. The host agent handles version differences under the hood.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Architectury (Java - 3 files across common, fabric, neoforge)",
-        code: `// common/.../EmberExpectPlatform.java
+        kind: "code-compare",
+        left: {
+          label: "Architectury",
+          filename: "Java (3 files)",
+          lang: "java",
+          code: `// common/.../EmberExpectPlatform.java
 public class EmberExpectPlatform {
     @ExpectPlatform
     public static String readThemeConfig() {
@@ -1136,17 +1215,18 @@ public class EmberExpectPlatform {
     }
 }
 // Plus EmberExpectPlatformImpl in fabric/ and EmberExpectPlatformImpl in neoforge/.`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood - 1 file)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood (1 file)",
+          lang: "blood",
+          code: `namespace ember
 
 /// Reads the mod theme directly with no per-loader wrapper.
 pub fn read_theme_config() -> str needs { marrow.Host } {
     marrow.Host.cfg("ember.theme", "light")
 }`,
+        },
       },
       { type: "h2", id: "deferred-register", text: "3. DeferredRegister wrapper to ContentPackBuilder" },
       {
@@ -1154,10 +1234,12 @@ pub fn read_theme_config() -> str needs { marrow.Host } {
         text: "Architectury wraps Fabric and NeoForge registries in `DeferredRegister.create(...)` and `RegistrySupplier<T>`. Marrow replaces both with one `content.ContentPackBuilder` call that compiles into `.clot` slot 10.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Architectury (Java)",
-        code: `public static final DeferredRegister<Block> BLOCKS =
+        kind: "code-compare",
+        left: {
+          label: "Architectury",
+          filename: "Java",
+          lang: "java",
+          code: `public static final DeferredRegister<Block> BLOCKS =
     DeferredRegister.create("ember", Registries.BLOCK);
 
 public static final RegistrySupplier<Block> BRICKS = BLOCKS.register(
@@ -1168,12 +1250,12 @@ public static final RegistrySupplier<Block> BRICKS = BLOCKS.register(
 public static void init() {
     BLOCKS.register();
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Registers ember:ember_bricks into the fused MCNT content table.
 pub fn register_bricks(mut pack: content.ContentPackBuilder) {
@@ -1195,6 +1277,7 @@ pub fn register_bricks(mut pack: content.ContentPackBuilder) {
     }
     content.ContentPackBuilder.add_block(mut pack, "ember", "ember_bricks", def)
 }`,
+        },
       },
       { type: "h2", id: "platform-checks", text: "4. Platform.isFabric() and version checks" },
       {
@@ -1202,20 +1285,22 @@ pub fn register_bricks(mut pack: content.ContentPackBuilder) {
         text: "Delete every `Platform.isFabric()` and `Platform.isNeoForge()` check. For client vs. server separation, use `side` in `marrow.blood` (`.Client`, `.Server`, or `.Both`). In the rare case you need different Minecraft version behavior, such as minimum Overworld build height on `1.7.10` (`0`) vs. `1.21.1`/`26.1.2` (`-64`), compare `marrow.Host.mc_version()` against `wire.MC_*` constants.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In Architectury (Java)",
-        code: `if (Platform.isFabric()) {
+        kind: "code-compare",
+        left: {
+          label: "Architectury",
+          filename: "Java",
+          lang: "java",
+          code: `if (Platform.isFabric()) {
     // Fabric-specific hook
 } else if (Platform.isNeoForge()) {
     // NeoForge-specific hook
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow (Blood)",
-        code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Returns the minimum Overworld build Y for the running Minecraft version.
 pub fn overworld_min_y() -> i32 needs { marrow.Host } {
@@ -1239,6 +1324,7 @@ test "overworld_min_y handles 1.7.10 and modern versions" {
     }
     marrow.sim_close(move sim)
 }`,
+        },
       },
       { type: "h2", id: "one-manifest", text: "5. One manifest for all three versions" },
       {
@@ -1285,6 +1371,10 @@ marrow fuse ./mods -o pack.clot`,
     blocks: [
       {
         type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
+      {
+        type: "p",
         text: "Modpack authors reach for KubeJS and datapacks because they want fast edits without setting up Gradle. Marrow gives you that same speed with compile-time checking and zero `/reload` freezes: edit a Blood recipe, tag, or loot table, hit save, use fast native reload via `marrow dev` (live E2E timing benchmark in progress), and verify 1,000 loot rolls or reverse recipe lookups with `marrow test` in milliseconds.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
@@ -1307,10 +1397,12 @@ marrow fuse ./mods -o pack.clot`,
         text: "With KubeJS or JSON datapacks, a typo in an item key or field name only fails when you run `/reload`. In Marrow, `craft.RecipeIndex` builds an indexed table of recipes that compiles cleanly and powers instant reverse lookups (for example, `R` and `U` in Marrow's unofficial JEI port).",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In KubeJS: server_scripts/recipes.js",
-        code: `ServerEvents.recipes(event => {
+        type: "code-compare",
+        left: {
+          label: "KubeJS",
+          filename: "server_scripts/recipes.js",
+          lang: "text",
+          code: `ServerEvents.recipes(event => {
   event.shaped("ember:ember_frame", [
     " I ",
     "IDI",
@@ -1321,23 +1413,12 @@ marrow fuse ./mods -o pack.clot`,
   });
   event.smelting("ember:ingot", "ember:emberite_ore");
 });`,
-        disclosureLabel: "Show equivalent datapack JSON",
-        disclosureCode: {
-          lang: "json",
-          label: "In a datapack: data/ember/recipe/ingot_from_smelting.json",
-          code: `{
-  "type": "minecraft:smelting",
-  "ingredient": { "item": "ember:emberite_ore" },
-  "result": { "id": "ember:ingot" },
-  "cookingtime": 200
-}`,
         },
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow: pack/recipes.blood",
-        code: `namespace mypack
+        right: {
+          label: "Marrow",
+          filename: "pack/recipes.blood",
+          lang: "blood",
+          code: `namespace mypack
 
 /// Builds indexed smelting and #c:ingots crafting recipes.
 pub fn build_pack_recipes() -> craft.RecipeIndex {
@@ -1371,6 +1452,18 @@ pub fn build_pack_recipes() -> craft.RecipeIndex {
     craft.RecipeIndex.build(mut idx)
     idx
 }`,
+        },
+        disclosureLabel: "Show equivalent datapack JSON",
+        disclosureCode: {
+          lang: "json",
+          label: "In a datapack: data/ember/recipe/ingot_from_smelting.json",
+          code: `{
+  "type": "minecraft:smelting",
+  "ingredient": { "item": "ember:emberite_ore" },
+  "result": { "id": "ember:ingot" },
+  "cookingtime": 200
+}`,
+        },
       },
       { type: "h2", id: "registry", text: "2. Custom items: StartupEvents.registry to ContentPackBuilder" },
       {
@@ -1378,18 +1471,20 @@ pub fn build_pack_recipes() -> craft.RecipeIndex {
         text: "Need a glue item for a progression quest, like `mypack:alloy_plate`? Define an `ItemDef` in `content.ContentPackBuilder` instead of registering inside `startup_scripts/`.",
       },
       {
-        type: "code",
-        lang: "text",
-        label: "In KubeJS: startup_scripts/items.js",
-        code: `StartupEvents.registry("item", event => {
+        kind: "code-compare",
+        left: {
+          label: "KubeJS",
+          filename: "startup_scripts/items.js",
+          lang: "text",
+          code: `StartupEvents.registry("item", event => {
   event.create("mypack:alloy_plate").maxStackSize(64);
 });`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow: pack/items.blood",
-        code: `namespace mypack
+        },
+        right: {
+          label: "Marrow",
+          filename: "pack/items.blood",
+          lang: "blood",
+          code: `namespace mypack
 
 /// Registers a simple progression glue item into ContentPackBuilder.
 pub fn register_pack_items(mut pack: content.ContentPackBuilder) {
@@ -1420,6 +1515,7 @@ pub fn register_pack_items(mut pack: content.ContentPackBuilder) {
     }
     content.ContentPackBuilder.add_item(mut pack, "mypack", "alloy_plate", plate)
 }`,
+        },
       },
       { type: "h2", id: "tags", text: "3. Tags and conventional data/c/tags/*.json" },
       {
@@ -1427,22 +1523,24 @@ pub fn register_pack_items(mut pack: content.ContentPackBuilder) {
         text: "Marrow adopts the community `#c:` conventional tag namespace (`#c:ingots`, `#c:ingots/ember`, `#c:dusts`). `craft.TagStore` flattens nested subtags into sorted CSR arrays and safely ignores cycles.",
       },
       {
-        type: "code",
-        lang: "json",
-        label: "In a datapack: data/c/tags/item/ingots.json",
-        code: `{
+        kind: "code-compare",
+        left: {
+          label: "Datapack",
+          filename: "data/c/tags/item/ingots.json",
+          lang: "json",
+          code: `{
   "replace": false,
   "values": [
     "minecraft:iron_ingot",
     "#c:ingots/ember"
   ]
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow: pack/tags.blood",
-        code: `namespace mypack
+        },
+        right: {
+          label: "Marrow",
+          filename: "pack/tags.blood",
+          lang: "blood",
+          code: `namespace mypack
 
 /// Builds the #c:ingots tag graph with a nested #c:ingots/ember subtag.
 pub fn build_pack_tags() -> craft.TagStore {
@@ -1458,6 +1556,7 @@ pub fn build_pack_tags() -> craft.TagStore {
     craft.TagStore.build(mut tags)
     tags
 }`,
+        },
       },
       {
         type: "callout",
@@ -1471,10 +1570,12 @@ pub fn build_pack_tags() -> craft.TagStore {
         text: "Instead of deeply nested JSON conditions and functions, build a flat `content.LootTable`. Chances use integer basis points (`10000` = 100%, `2500` = 25%), and flags handle Fortune and Silk Touch cleanly with zero heap allocation during rolls.",
       },
       {
-        type: "code",
-        lang: "json",
-        label: "In a datapack: data/ember/loot_table/blocks/emberite_ore.json",
-        code: `{
+        kind: "code-compare",
+        left: {
+          label: "Datapack",
+          filename: "data/ember/loot_table/blocks/emberite_ore.json",
+          lang: "json",
+          code: `{
   "type": "minecraft:block",
   "pools": [
     {
@@ -1486,12 +1587,12 @@ pub fn build_pack_tags() -> craft.TagStore {
     }
   ]
 }`,
-      },
-      {
-        type: "code",
-        lang: "blood",
-        label: "In Marrow: pack/loot.blood",
-        code: `namespace mypack
+        },
+        right: {
+          label: "Marrow",
+          filename: "pack/loot.blood",
+          lang: "blood",
+          code: `namespace mypack
 
 /// Builds a weighted ore loot table supporting Fortune and Silk Touch.
 pub fn build_ore_loot() -> content.LootTable {
@@ -1529,6 +1630,7 @@ pub fn build_ore_loot() -> content.LootTable {
     content.LootTable.add_pool(mut table, 1u32, 1u32, 0.0f32, silk_pool)
     table
 }`,
+        },
       },
       { type: "h2", id: "reload-and-test", text: "5. Skip /reload stalls with marrow dev and marrow test" },
       {

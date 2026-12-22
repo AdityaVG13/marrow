@@ -1,121 +1,131 @@
 import { useMemo, useState } from "react";
 import { PIPELINE_METRICS } from "../data/benchmarks";
-import { SLASH_CODE_CRIMSON_LINES, SLASH_CODE_ICE_LINES } from "../data/siteData";
-import { highlightBlood } from "../lib/highlight";
+import { SAMPLE_TEST_CODE } from "../data/siteData";
+import { highlightCode, type CodeLang } from "../lib/highlight";
+import { CopyButton } from "./Primitives";
+import { StatusTag } from "./StatusTag";
 
-type SlashTone = "crimson" | "ice";
+type DevTab = "simhost" | "budget" | "manifest";
 
-const CHANGED_LINE_INDEX = 3;
+const BUDGET_CODE = `namespace siphon
+
+/// Advances one transport edge with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn transfer_step(avail: u32, space: u32, rate: u32) -> u32 {
+    let want: u32 = if avail < rate { avail } else { rate }
+    if want < space { want } else { space }
+}
+
+test "transfer respects capacity and rate" {
+    assert transfer_step(64u32, 12u32, 16u32) == 12u32
+    assert transfer_step(4u32, 32u32, 16u32) == 4u32
+}`;
+
+const MANIFEST_CODE = `Mod {
+    id: "coords"
+    name: "Coordinates HUD"
+    version: "0.1.0"
+    side: .Client
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    caps: [.Hud]
+    hooks: [.Hud2d]
+}`;
+
+const DEV_TABS: readonly { id: DevTab; label: string; lang: CodeLang; code: string }[] = [
+  { id: "simhost", label: "SimHost test", lang: "blood", code: SAMPLE_TEST_CODE },
+  { id: "budget", label: "@budget(0)", lang: "blood", code: BUDGET_CODE },
+  { id: "manifest", label: "marrow.blood", lang: "blood", code: MANIFEST_CODE },
+];
 
 const PIPELINE_STEPS = [
   {
     num: "01",
-    title: "Watch sources",
-    detail: "marrow dev hashes .blood files on a 200 ms default poll loop.",
+    title: "Watch",
+    detail: "marrow dev hashes .blood files on a 200 ms poll loop and rebuilds only changed packages.",
   },
   {
     num: "02",
-    title: "Build dev library",
-    detail: `blood build --dev --cdylib (${PIPELINE_METRICS.dllIncrementalSpikeMs} ms compile-only prototype spike).`,
+    title: "Build --cdylib",
+    detail: `blood build --dev --cdylib (${PIPELINE_METRICS.dllIncrementalSpikeMs} ms compile-only spike) emits a fresh .bmod library.`,
   },
   {
     num: "03",
     title: "Shadow copy",
-    detail: "Loads the fresh binary path; prior handles retire safely on Windows.",
+    detail: "Writes a versioned binary path and retires prior Arena.global() handles safely on Windows.",
   },
   {
     num: "04",
-    title: "Swap mod slot",
-    detail: "POST /act sends mod_reload over localhost to swap hooks on slot 0.",
+    title: "Swap slot",
+    detail: "POST /act sends mod_reload to swap the slot abi_vtable (.bmod) in place without rebooting.",
   },
 ] as const;
 
-function highlightLines(lines: readonly string[]): string[] {
-  return lines.map((line) => (line.length > 0 ? highlightBlood(line) : " "));
-}
-
 export function LiveReloadBeat() {
-  const [tone, setTone] = useState<SlashTone>("crimson");
+  const [tab, setTab] = useState<DevTab>("simhost");
 
-  const crimsonHtml = useMemo(() => highlightLines(SLASH_CODE_CRIMSON_LINES), []);
-  const iceHtml = useMemo(() => highlightLines(SLASH_CODE_ICE_LINES), []);
+  const highlighted = useMemo(
+    () => DEV_TABS.map((entry) => ({ id: entry.id, html: highlightCode(entry.code, entry.lang) })),
+    []
+  );
 
-  const isCrimson = tone === "crimson";
-  const hexValue = isCrimson ? "0xDC1F3AFFu32" : "0x38BDF8FFu32";
+  const active = DEV_TABS.find((entry) => entry.id === tab) ?? DEV_TABS[0];
 
   return (
     <div className="reload-split">
       <div className="code-wrap reload-code">
         <div className="code-bar">
-          <span className="code-lang">examples/ember/blade.blood</span>
-          <div className="reload-switch" role="tablist" aria-label="Toggle slash color constant">
-            <button
-              type="button"
-              role="tab"
-              className="reload-tab is-crimson"
-              aria-selected={isCrimson}
-              data-active={isCrimson}
-              title="Set DEFAULT_SLASH_RGBA to 0xDC1F3AFFu32"
-              onClick={() => setTone("crimson")}
-            >
-              <i className="reload-dot is-crimson" aria-hidden="true" />
-              <span>Crimson</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="reload-tab is-ice"
-              aria-selected={!isCrimson}
-              data-active={!isCrimson}
-              title="Set DEFAULT_SLASH_RGBA to 0x38BDF8FFu32"
-              onClick={() => setTone("ice")}
-            >
-              <i className="reload-dot is-ice" aria-hidden="true" />
-              <span>Ice blue</span>
-            </button>
+          <div className="whispers" role="tablist" aria-label="In-memory test examples">
+            {DEV_TABS.map((entry) => {
+              const selected = entry.id === active.id;
+              return (
+                <button
+                  key={entry.id}
+                  type="button"
+                  role="tab"
+                  className="whisper"
+                  aria-selected={selected}
+                  data-active={selected}
+                  onClick={() => setTab(entry.id)}
+                >
+                  {entry.label}
+                </button>
+              );
+            })}
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <StatusTag tone="ok">&lt; 10 ms</StatusTag>
+            <CopyButton text={active.code} ariaLabel={`Copy ${active.label}`} />
           </div>
         </div>
 
         <div className="code-stack reload-stack">
-          <pre
-            className={`code-pre ${isCrimson ? "" : "is-hidden"}`}
-            aria-hidden={!isCrimson || undefined}
-          >
-            <code>
-              {crimsonHtml.map((html, idx) => (
-                <span
-                  key={idx}
-                  className={idx === CHANGED_LINE_INDEX ? "code-line is-diff is-crimson" : "code-line"}
-                  dangerouslySetInnerHTML={{ __html: html }}
-                />
-              ))}
-            </code>
-          </pre>
-          <pre
-            className={`code-pre ${!isCrimson ? "" : "is-hidden"}`}
-            aria-hidden={isCrimson || undefined}
-          >
-            <code>
-              {iceHtml.map((html, idx) => (
-                <span
-                  key={idx}
-                  className={idx === CHANGED_LINE_INDEX ? "code-line is-diff is-ice" : "code-line"}
-                  dangerouslySetInnerHTML={{ __html: html }}
-                />
-              ))}
-            </code>
-          </pre>
+          {highlighted.map((entry) => {
+            const selected = entry.id === active.id;
+            return (
+              <pre
+                key={entry.id}
+                className={`code-pre ${selected ? "" : "is-hidden"}`}
+                aria-hidden={!selected || undefined}
+                tabIndex={selected ? undefined : -1}
+              >
+                <code dangerouslySetInnerHTML={{ __html: entry.html }} />
+              </pre>
+            );
+          })}
         </div>
 
         <p className="reload-foot tnum">
-          {PIPELINE_METRICS.dllIncrementalSpikeMs} ms compile-only prototype spike · Live E2E reload benchmark in progress
+          Pure <code className="inline-code">marrow.SimHost</code> unit tests run in &lt; 10 ms with{" "}
+          <code className="inline-code">@budget(max_heap_allocs: 0)</code>. No Minecraft boot required.
         </p>
       </div>
 
-      <div className="reload-pipe" role="region" aria-label="Live-reload pipeline">
+      <div className="reload-pipe" role="region" aria-label="marrow dev hot-slot reload pipeline">
         <div className="code-bar">
-          <span className="code-lang">marrow dev examples/ember</span>
-          <span className="reload-pipe-tag">Architecture flow</span>
+          <span className="code-lang">marrow dev</span>
+          <span className="reload-pipe-tag tnum">
+            {PIPELINE_METRICS.dllIncrementalSpikeMs} ms compile-only spike
+          </span>
         </div>
 
         <ol className="reload-steps">
@@ -134,17 +144,17 @@ export function LiveReloadBeat() {
 
         <div className="reload-payload">
           <span className="reload-payload-row mono">
-            <i className={`reload-dot ${isCrimson ? "is-crimson" : "is-ice"}`} aria-hidden="true" />
-            <span className="reload-payload-key">DEFAULT_SLASH_RGBA</span>
-            <span className="reload-payload-val">{hexValue}</span>
+            <span className="reload-payload-key">Ship</span>
+            <span className="reload-payload-val">marrow fuse --compile</span>
           </span>
-          <span className="reload-payload-cmd mono">
-            {"POST /act {\"type\":\"mod_reload\",\"slot\":0}"}
+          <span className="reload-payload-cmd">
+            Emits self-contained .clot packs with embedded .bmod (DLL / dylib / so)
           </span>
         </div>
 
         <p className="reload-foot">
-          Live in-game reload capture lands once the dynamic loader cutover completes.
+          Logic edits swap hooks in place through <code className="inline-code">abi_vtable</code>; adding new
+          block or item registry IDs restarts cleanly.
         </p>
       </div>
     </div>

@@ -61,6 +61,7 @@ export const DOC_PAGES: DocPage[] = [
   {
     slug: "coming-from",
     title: "Coming from another ecosystem",
+    short: "Overview & hub",
     group: "Coming from",
     summary: "Rosetta-stone concept search and side-by-side comparison across 16 Minecraft modding loaders, libraries, and server APIs.",
     readTime: "Hub",

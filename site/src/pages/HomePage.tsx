@@ -1,47 +1,33 @@
-import { useMemo, useState } from "react";
+import { AgentTreeBeat } from "../components/AgentTreeBeat";
+import { ArchitectureTierBeat } from "../components/ArchitectureTierBeat";
+import { AssetImporterBeat } from "../components/AssetImporterBeat";
 import { BenchPanel } from "../components/BenchPanel";
+import { ClotAnatomyBeat } from "../components/ClotAnatomyBeat";
+import { ComingFromCodeBeat } from "../components/ComingFromCodeBeat";
+import { CrossVersionNbtBeat } from "../components/CrossVersionNbtBeat";
+import { Ember3dBeat } from "../components/Ember3dBeat";
+import { ErasBeat } from "../components/ErasBeat";
+import { GameplaySwipesBeat } from "../components/GameplaySwipesBeat";
+import { GlslCompilerBeat } from "../components/GlslCompilerBeat";
 import { HeroComparator } from "../components/HeroComparator";
 import { IconArrowRight } from "../components/Icons";
 import { InstallMatrix } from "../components/InstallMatrix";
 import { LiveReloadBeat } from "../components/LiveReloadBeat";
 import { ModsShowcaseBeat } from "../components/ModsShowcaseBeat";
 import { NativeUiBeat } from "../components/NativeUiBeat";
-import { CopyButton, StatusTag } from "../components/Primitives";
+import { SafetyQuarantineBeat } from "../components/SafetyQuarantineBeat";
 import { ShaderWipeBeat } from "../components/ShaderWipeBeat";
-import { StackCompareBeat } from "../components/StackCompareBeat";
+import { StatusTag } from "../components/StatusTag";
 import { DOC_PAGES } from "../data/docsData";
-import {
-  COMING_FROM_LINKS,
-  SAMPLE_MCP_CODE,
-  SAMPLE_MOD_CODE,
-  SAMPLE_PACKAGE_CODE,
-  SAMPLE_TEST_CODE,
-  SITE_COUNTS,
-} from "../data/siteData";
-import { highlightCode, type CodeLang } from "../lib/highlight";
+import { COMING_FROM_LINKS, SITE_COUNTS } from "../data/siteData";
 import { Link } from "../lib/router";
 
-type CodeTab = "mod" | "pkg" | "test" | "mcp";
-
-const CODE_TABS: readonly { id: CodeTab; label: string; lang: CodeLang; code: string }[] = [
-  { id: "mod", label: "Mod", lang: "blood", code: SAMPLE_MOD_CODE },
-  { id: "pkg", label: "Package", lang: "blood", code: SAMPLE_PACKAGE_CODE },
-  { id: "test", label: "Test", lang: "blood", code: SAMPLE_TEST_CODE },
-  { id: "mcp", label: "CLI / MCP", lang: "shell", code: SAMPLE_MCP_CODE },
-];
-
-const GUIDE_COUNT = DOC_PAGES.length;
-const COMING_FROM_COUNT = DOC_PAGES.filter((d) => d.group === "Coming from").length;
+const GUIDE_COUNT = DOC_PAGES.filter((d) => d.slug !== "coming-from").length;
+const COMING_FROM_COUNT = DOC_PAGES.filter(
+  (d) => d.group === "Coming from" && d.slug !== "coming-from"
+).length;
 
 export function HomePage() {
-  const [codeTab, setCodeTab] = useState<CodeTab>("mod");
-
-  const highlighted = useMemo(
-    () => CODE_TABS.map((t) => ({ id: t.id, html: highlightCode(t.code, t.lang) })),
-    []
-  );
-  const activeEntry = CODE_TABS.find((t) => t.id === codeTab) ?? CODE_TABS[0];
-
   return (
     <>
       <section className="hero">
@@ -51,7 +37,8 @@ export function HomePage() {
               <h1 className="hero-title">One mod loader. Built in Blood.</h1>
               <p className="hero-sub">
                 Standalone on unmodified vanilla Minecraft with no Forge, Fabric, or Mixin.
-                Write once with explicit capabilities and pack into one BLAKE3-verified .clot.
+                Write once with explicit capabilities and pack into one BLAKE3-verified{" "}
+                <code className="inline-code">.clot</code>.
               </p>
             </div>
             <div className="hero-actions">
@@ -68,55 +55,108 @@ export function HomePage() {
         </div>
       </section>
 
-      <section className="cf-band" aria-label="Migration guides and repository scope">
+      <section className="cf-band" aria-label="Migration guides">
         <div className="wrap">
           <div className="cf-strip">
-            <div className="cf-left">
-              <span className="cf-label">Coming from Forge, Fabric, or NeoForge?</span>
-              <nav className="cf-links" aria-label="Loader migration guides">
-                {COMING_FROM_LINKS.map((item) => (
-                  <Link key={item.slug} href={`/docs/${item.slug}`} className="cf-chip">
-                    {item.label}
-                  </Link>
-                ))}
-                <Link href="/docs/coming-from-neoforge" className="cf-more">
-                  <span className="tnum">All {COMING_FROM_COUNT} guides</span>
-                  <IconArrowRight size={12} />
+            <span className="cf-label">Coming from Forge, Fabric, or NeoForge?</span>
+            <nav className="cf-links" aria-label="Popular migration guides">
+              {COMING_FROM_LINKS.map((item) => (
+                <Link key={item.slug} href={`/docs/${item.slug}`} className="cf-chip">
+                  {item.label}
                 </Link>
-              </nav>
-            </div>
-            <span className="cf-counts mono tnum">
-              {GUIDE_COUNT} guides · {SITE_COUNTS.cliCommands} CLI cmds · {SITE_COUNTS.workspacePackages} pkgs
+              ))}
+              <Link href="/docs/coming-from" className="cf-all">
+                <span>All {COMING_FROM_COUNT} guides</span>
+                <IconArrowRight size={12} />
+              </Link>
+            </nav>
+            <span className="cf-meta mono tnum">
+              {GUIDE_COUNT} guides · {SITE_COUNTS.cliCommands} CLI cmds ·{" "}
+              {SITE_COUNTS.workspacePackages} pkgs
             </span>
           </div>
         </div>
       </section>
 
-      <section className="sec" id="live-reload">
+      <section className="sec" id="ember-3d">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">Edit logic. Reload in place.</h2>
+            <div className="sec-head-row">
+              <h2 className="sec-title">Custom 3D blocks, armor, and portals.</h2>
+              <StatusTag tone="live">Live 26.1.2</StatusTag>
+            </div>
             <p className="sec-sub">
-              Sub-second reload for logic-only edits (live E2E benchmark in progress).{" "}
-              <code className="inline-code">marrow dev</code> rebuilds a dev library and swaps the slot over localhost;
-              adding new blocks, items, or registries still requires a restart.
+              Animated voxel constructs, wearable 3D armor, translucent portals, and molten fluid
+              tanks rendered directly inside the vanilla world pass.
             </p>
           </div>
-          <LiveReloadBeat />
+          <Ember3dBeat />
         </div>
       </section>
 
-      <section className="sec" id="standalone">
+      <section className="sec" id="native-ui">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">No Forge. No Fabric. No Mixin.</h2>
+            <div className="sec-head-row">
+              <h2 className="sec-title">Looks and feels like Minecraft.</h2>
+              <StatusTag tone="neutral">Prototype UI</StatusTag>
+            </div>
             <p className="sec-sub">
-              Marrow attaches directly to vanilla Minecraft through a thin Java agent and maps one
-              BLAKE3-verified .clot archive into memory. Standalone runtime is live on 1.21.1 and 26.1.2;
-              1.7.10 vanilla title-screen boot is verified live, with GL and full parity in progress.
+              Integer-snapped 9-slice stone and dark-slate panels rendered in one HUD draw call
+              using the game&apos;s own Mojangles font and Unicode Unifont pages.
             </p>
           </div>
-          <StackCompareBeat />
+          <NativeUiBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="shaders">
+        <div className="wrap">
+          <div className="sec-head">
+            <div className="sec-head-row">
+              <h2 className="sec-title">Instant live shader presets.</h2>
+              <StatusTag tone="live">Live · 30 presets</StatusTag>
+            </div>
+            <p className="sec-sub">
+              Off plus 30 built-in 28-float UBO color-grading presets on Windows, macOS Apple
+              Silicon, and Linux with a live in-game drawer and wipe transitions.
+            </p>
+          </div>
+          <ShaderWipeBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="glsl">
+        <div className="wrap">
+          <div className="sec-head">
+            <div className="sec-head-row">
+              <h2 className="sec-title">Clean-room shaderpack compiler.</h2>
+              <StatusTag tone="measured">4 packs verified</StatusTag>
+            </div>
+            <p className="sec-sub">
+              <code className="inline-code">packages/core/glsl</code> parses real OptiFine and
+              Iris <code className="inline-code">.zip</code> archives with recursive{" "}
+              <code className="inline-code">#include</code> expansion, option discovery, and
+              ping-pong <code className="inline-code">PassGraph</code> scheduling.
+            </p>
+          </div>
+          <GlslCompilerBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="gameplay">
+        <div className="wrap">
+          <div className="sec-head">
+            <div className="sec-head-row">
+              <h2 className="sec-title">Systems built into the engine.</h2>
+              <StatusTag tone="live">4 A/B swipes</StatusTag>
+            </div>
+            <p className="sec-sub">
+              Drag any divider to inspect GPU particle tint commands, 3x3x3 multiblock formation,
+              custom dimensions, and redstone networks running on standalone vanilla 26.1.2.
+            </p>
+          </div>
+          <GameplaySwipesBeat />
         </div>
       </section>
 
@@ -124,120 +164,187 @@ export function HomePage() {
         <div className="wrap">
           <div className="sec-head">
             <div className="sec-head-row">
-              <h2 className="sec-title">Five classic mods, rebuilt from first principles.</h2>
-              <StatusTag tone="warn">In active build</StatusTag>
+              <h2 className="sec-title">Five classic mods, rebuilt natively.</h2>
+              <StatusTag tone="neutral">Prototype slice</StatusTag>
             </div>
             <p className="sec-sub">
-              Permissively licensed classics rebuilt natively in Blood with a clean multi-tier SDK.
-              Simulation &amp; assets built; live end-to-end vertical slice in active build.
+              Open-cage 3D Laser Nodes, conduits, storage grids, machines, and recipe lookup
+              rebuilt in Blood with upstream permissive licenses preserved.
             </p>
           </div>
           <ModsShowcaseBeat />
         </div>
       </section>
 
-      <section className="sec" id="shaders">
+      <section className="sec" id="eras">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">Bloodstream grading presets.</h2>
+            <div className="sec-head-row">
+              <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
+              <StatusTag tone="live">Live 1.7.10</StatusTag>
+            </div>
             <p className="sec-sub">
-              Off + {SITE_COUNTS.gradingPresets} grading presets; all {SITE_COUNTS.gradingPresets} run on Apple Silicon.
-              These are {SITE_COUNTS.gradingPresets} built-in native grading presets (single-pass LDR post-process
-              approximations, not OptiFine or Iris .zip shaderpacks). A clean-room .zip GLSL PassGraph compiler is in
-              active development.
+              One multi-release Java agent bridges Java 8 JNI on vanilla 1.7.10 and Java 25 FFM on
+              1.21.1 and 26.1.2 using verified <code className="inline-code">MVMAP</code> symbol
+              tables and zero Forge or LWJGL3ify.
             </p>
           </div>
-          <ShaderWipeBeat />
+          <ErasBeat />
         </div>
       </section>
 
-      <section className="sec" id="benchmarks">
+      <section className="sec" id="clot">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">Measured receipts. Zero guesswork.</h2>
+            <div className="sec-head-row">
+              <h2 className="sec-title">One archive. Sixteen binary sections.</h2>
+              <StatusTag tone="measured">0.631 ms fuse</StatusTag>
+            </div>
             <p className="sec-sub">
-              Only verified native measurements appear here. Bloodstream preset captures and Vessel's
-              planned 3-machine performance parity stay strictly separate, with unmeasured cells marked Pending.
+              <code className="inline-code">marrow fuse</code> resolves dependency order,
+              capability bitmasks, and sorted <code className="inline-code">xxh64</code> tables
+              into one 64-byte-aligned, BLAKE3-verified <code className="inline-code">.clot</code>{" "}
+              file instead of 300 nested JARs.
             </p>
           </div>
-          <BenchPanel />
+          <ClotAnatomyBeat />
         </div>
       </section>
 
-      <section className="sec" id="native-ui">
+      <section className="sec" id="nbt">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">Looks and feels like Minecraft.</h2>
+            <div className="sec-head-row">
+              <h2 className="sec-title">Zero enchantment wipes.</h2>
+              <StatusTag tone="neutral">MCP1 · MUTF-8</StatusTag>
+            </div>
             <p className="sec-sub">
-              Integer-snapped 9-slice stone and dark-slate panels, gauges, and side-config grids built
-              for Minecraft's pixel grid with zero web components.
+              Canonical <code className="inline-code">MCP1</code> patches intern every enchantment,
+              damage value, custom name, and energy charge across 1.7.10 NBT and 26.1.2 data
+              components using exact Java Modified UTF-8.
             </p>
           </div>
-          <NativeUiBeat />
+          <CrossVersionNbtBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="compare-code">
+        <div className="wrap">
+          <div className="sec-head">
+            <div className="sec-head-row">
+              <h2 className="sec-title">Less boilerplate. Zero Mixins.</h2>
+              <StatusTag tone="neutral">5 ecosystems</StatusTag>
+            </div>
+            <p className="sec-sub">
+              Compare common NeoForge, Fabric, Forge 1.7.10, Mixin, and ModularUI2 patterns side by
+              side with flat, reflection-free Blood.
+            </p>
+          </div>
+          <ComingFromCodeBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="live-reload">
+        <div className="wrap">
+          <div className="sec-head">
+            <div className="sec-head-row">
+              <h2 className="sec-title">Test in milliseconds. Reload in place.</h2>
+              <StatusTag tone="measured">315 ms spike</StatusTag>
+            </div>
+            <p className="sec-sub">
+              Run pure mod tests against <code className="inline-code">marrow.SimHost</code> with{" "}
+              <code className="inline-code">@budget(max_heap_allocs: 0)</code> before launching
+              Minecraft, then swap logic-only libraries with{" "}
+              <code className="inline-code">marrow dev</code>.
+            </p>
+          </div>
+          <LiveReloadBeat />
         </div>
       </section>
 
       <section className="sec" id="safety">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">Test in milliseconds. Ship with confidence.</h2>
+            <div className="sec-head-row">
+              <h2 className="sec-title">Explicit capabilities. Isolated crashes.</h2>
+              <StatusTag tone="neutral">11 services</StatusTag>
+            </div>
             <p className="sec-sub">
-              Mods declare only the services they touch, stay isolated by slot on trap, and run headlessly
-              in <code className="inline-code">marrow.SimHost</code> without booting a JVM.
+              Every mod runs inside a narrow lexical capability sandbox. If one mod traps, Marrow
+              quarantines its slot alone so your world stays running.
             </p>
           </div>
+          <SafetyQuarantineBeat />
+        </div>
+      </section>
 
-          <div className="safety-split">
-            <ul className="proof-list">
-              <li className="proof-item">
-                <strong className="proof-lead">Explicit capabilities.</strong>{" "}
-                Every function lists the exact services it uses, like{" "}
-                <code className="inline-code">needs &#123; marrow.Host, marrow.Ui &#125;</code>.
-              </li>
-              <li className="proof-item">
-                <strong className="proof-lead">Crash isolation.</strong>{" "}
-                If one mod traps, Marrow isolates that slot so the rest of your world can keep running.
-              </li>
-              <li className="proof-item">
-                <strong className="proof-lead">Agent-native CLI.</strong>{" "}
-                Inspect state and the semantic UI tree, click controls, capture frames, and pixel-diff PNGs with{" "}
-                <code className="inline-code">marrow drive</code> or{" "}
-                <code className="inline-code">marrow mcp</code>.
-              </li>
-            </ul>
-
-            <div className="code-wrap">
-              <div className="code-bar">
-                <div className="whispers" role="tablist" aria-label="Code example">
-                  {CODE_TABS.map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      role="tab"
-                      className="whisper"
-                      aria-selected={codeTab === t.id}
-                      data-active={codeTab === t.id}
-                      onClick={() => setCodeTab(t.id)}
-                    >
-                      {t.label}
-                    </button>
-                  ))}
-                </div>
-                <CopyButton text={activeEntry.code} />
-              </div>
-              <div className="code-stack">
-                {highlighted.map((entry) => (
-                  <pre
-                    key={entry.id}
-                    className={`code-pre ${codeTab === entry.id ? "" : "is-hidden"}`}
-                    aria-hidden={codeTab !== entry.id || undefined}
-                  >
-                    <code dangerouslySetInnerHTML={{ __html: entry.html }} />
-                  </pre>
-                ))}
-              </div>
+      <section className="sec" id="agents">
+        <div className="wrap">
+          <div className="sec-head">
+            <div className="sec-head-row">
+              <h2 className="sec-title">Built for AI agents and CI.</h2>
+              <StatusTag tone="measured">5x diff-png</StatusTag>
             </div>
+            <p className="sec-sub">
+              Inspect the live semantic UI tree, click controls, step deterministic frames, and
+              diff PNG snapshots directly with <code className="inline-code">marrow mcp</code>,{" "}
+              <code className="inline-code">marrow drive</code>, and{" "}
+              <code className="inline-code">marrow diff-png</code>.
+            </p>
           </div>
+          <AgentTreeBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="importer">
+        <div className="wrap">
+          <div className="sec-head">
+            <div className="sec-head-row">
+              <h2 className="sec-title">Import open-source assets safely.</h2>
+              <StatusTag tone="measured">36,114 in 420 ms</StatusTag>
+            </div>
+            <p className="sec-sub">
+              Declarative <code className="inline-code">import.bcfg</code> manifests enforce a
+              permissive SPDX firewall, synthesize 26.1 item models, normalize recipes, and compile
+              296 conventional tags into CSR tables.
+            </p>
+          </div>
+          <AssetImporterBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="architecture">
+        <div className="wrap">
+          <div className="sec-head">
+            <div className="sec-head-row">
+              <h2 className="sec-title">
+                {SITE_COUNTS.workspacePackages} packages. Eight strict tiers.
+              </h2>
+              <StatusTag tone="measured">0 cycles</StatusTag>
+            </div>
+            <p className="sec-sub">
+              A verified acyclic DAG from zero-dependency <code className="inline-code">prim</code>{" "}
+              at Tier 0 to the generic <code className="inline-code">runtime</code> loader at Tier
+              7, enforced by <code className="inline-code">marrow check</code>.
+            </p>
+          </div>
+          <ArchitectureTierBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="benchmarks">
+        <div className="wrap">
+          <div className="sec-head">
+            <div className="sec-head-row">
+              <h2 className="sec-title">Measured receipts. Zero guesswork.</h2>
+              <StatusTag tone="measured">Verified</StatusTag>
+            </div>
+            <p className="sec-sub">
+              10,000-machine CSR transfer tick in 35.56 µs with 0 B heap allocation, 1.42 MiB core
+              runtime, and 0.631 ms 200-mod offline fuse. Unmeasured Vessel FPS stays queued below.
+            </p>
+          </div>
+          <BenchPanel />
         </div>
       </section>
 
@@ -246,8 +353,8 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Get started.</h2>
             <p className="sec-sub">
-              Install the CLI alongside an existing Blood toolchain, scaffold a mod inside a workspace,
-              and run its tests with <code className="inline-code">marrow.SimHost</code>.
+              Install the CLI, SDK store, and native agent alongside a Blood toolchain, then
+              scaffold and test your first mod.
             </p>
           </div>
           <InstallMatrix />
@@ -257,11 +364,11 @@ export function HomePage() {
               <IconArrowRight size={13} />
             </Link>
             <Link href="/docs" className="text-link">
-              <span className="tnum">Browse {GUIDE_COUNT} guides</span>
+              <span>Browse {GUIDE_COUNT} guides</span>
               <IconArrowRight size={13} />
             </Link>
-            <Link href="/docs/coming-from-neoforge" className="text-link">
-              <span>Coming from NeoForge</span>
+            <Link href="/docs/coming-from" className="text-link">
+              <span>Coming from another ecosystem</span>
               <IconArrowRight size={13} />
             </Link>
             <Link href="/api" className="text-link">

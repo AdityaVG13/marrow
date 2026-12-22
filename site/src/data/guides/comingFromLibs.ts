@@ -17,6 +17,10 @@ export const COMING_FROM_LIBS: DocPage[] = [
     blocks: [
       {
         type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
+      {
+        type: "p",
         text: "ModularUI2 builds screens from deep Java widget hierarchies (`Widget<W extends Widget<W>>`), mutable lifecycles, string-keyed sync maps, and per-quad GL flushes. Marrow keeps the same ergonomic ideas inside flat, integer-snapped Blood value structs (`@derive(Copy, Eq)`), rendered in **one instanced draw call** with **zero Mixins or ASM**.",
       },
       {
@@ -90,15 +94,15 @@ export const COMING_FROM_LIBS: DocPage[] = [
       { type: "h2", id: "mui-panel", text: "2. Panels, layout, and sprites" },
       {
         type: "p",
-        text: "Switch between a classic ModularUI2 builder pyramid and Marrow's reusable `layout.LayoutTree` paired with `kit_vanilla` and `ui.draw_sprite_subrect` (for anchor-based positioning, use `layout.Constraint` and `layout.solve_constraint` in `packages/engine/layout/constraint.blood`). Call `tree.clear()` each frame to keep heap allocations at zero.",
+        text: "Compare a classic ModularUI2 builder pyramid and Marrow's reusable `layout.LayoutTree` paired with `kit_vanilla` and `ui.draw_sprite_subrect` (for anchor-based positioning, use `layout.Constraint` and `layout.solve_constraint` in `packages/engine/layout/constraint.blood`). Call `tree.clear()` each frame to keep heap allocations at zero.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In ModularUI2 you wrote",
-            lang: "text",
-            code: `ModularPanel panel = ModularPanel.defaultPanel("crusher", 176, 166)
+        kind: "code-compare",
+        left: {
+          label: "ModularUI2",
+          filename: "Java",
+          lang: "java",
+          code: `ModularPanel panel = ModularPanel.defaultPanel("crusher", 176, 166)
     .center()
     .padding(7);
 
@@ -112,11 +116,12 @@ Flow top = Flow.row()
     .child(new ItemSlot().slot(new ModularSlot(inv, 1)).size(26, 26));
 
 panel.child(Flow.column().coverChildrenHeight().child(top));`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "blood",
-            code: `namespace my_mod
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace my_mod
 
 /// Draws a pixel-snapped Crusher screen using shipping layout and UI APIs.
 pub fn draw_crusher(
@@ -168,8 +173,7 @@ pub fn draw_crusher(
         0xFFFFFFFFu32,
     )
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "mui-sync", text: "3. Typed sync instead of string keys" },
       {
@@ -177,12 +181,12 @@ pub fn draw_crusher(
         text: "ModularUI2 sends two strings (`panel` and `key`) inside `PacketSyncHandler` on every update. `net.SyncSchema` and `net.SyncState` (`packages/game/net/ui_sync.blood`, up to `256` fields with a 256-bit dirty mask) pair an `xxh64` `schema_hash` with `screen_id` and monotonic `screen_rev`. Default `add_*` helpers enforce `SyncAccess.ServerOnly`; use `add_*_with(..., SyncAccess.ClientWritable)` for fields a client may modify (after `net.ScreenTable` validates `can_interact` and revision). Distinct 2-byte handles (`SyncBool`, `SyncI64`, `SyncF32`, `SyncStr`, `SyncStack`) prevent mixing field types at compile time.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In ModularUI2 you wrote",
-            lang: "text",
-            code: `// String-keyed sync handlers; typos drop silently at runtime.
+        kind: "code-compare",
+        left: {
+          label: "ModularUI2",
+          filename: "Java",
+          lang: "java",
+          code: `// String-keyed sync handlers; typos drop silently at runtime.
 syncManager.syncValue("progress", new FloatSyncValue(
     () -> tile.progress,
     v -> tile.progress = v
@@ -192,11 +196,12 @@ syncManager.syncValue("redstone", new IntSyncValue(
     v -> tile.redstoneMode = v
 ));
 syncManager.syncValue("filter", new PhantomItemSlotSH(filterInv, 0));`,
-          },
-          {
-            label: "In Marrow (packages/game/net/ui_sync.blood)",
-            lang: "blood",
-            code: `namespace my_mod
+        },
+        right: {
+          label: "Marrow",
+          filename: "packages/game/net/ui_sync.blood",
+          lang: "blood",
+          code: `namespace my_mod
 
 /// Monomorphic 2-byte handles shared by client UI and server handler.
 @derive(Copy, Eq)
@@ -225,8 +230,7 @@ pub fn build_crusher_schema() -> (net.SyncSchema, CrusherKeys) fails { net.SyncE
 pub fn open_crusher_state(schema: net.SyncSchema, screen_id: u32) -> net.SyncState {
     net.SyncState.new(schema, screen_id, 1u32)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "mui-theme", text: "4. Theme overrides and live inspection" },
       {
@@ -323,6 +327,10 @@ marrow drive act --game-dir ./run '{"type":"click","id":"in_slot"}'`,
     blocks: [
       {
         type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
+      {
+        type: "p",
         text: "GeckoLib binds Java marker interfaces (`GeoEntity`, `GeoBlockEntity`) to reflection-backed controllers and pushes matrix stacks per `GeoBone` every frame. Marrow keeps your **Bedrock `1.8.0` `*.animation.json` files and Molang curves**, evaluates them into a flat `anim.Pose`, solves `48 B` `anim.Mat3x4` bones, and draws every skinned instance in **one GPU pass** with **zero JVM GC allocation**.",
       },
       { type: "h2", id: "gecko-map", text: "1. Concept and API map" },
@@ -383,12 +391,12 @@ marrow drive act --game-dir ./run '{"type":"click","id":"in_slot"}'`,
         text: "Instead of returning `PlayState.CONTINUE` from a callback registered on `AnimatableManager`, advance `anim.AnimPlayer` in your tick or render hook, sample into pre-allocated `Pose` buffers, blend layers with `anim.blend_poses` or `anim.quat_slerp`, and solve the world palette.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In GeckoLib you wrote",
-            lang: "text",
-            code: `private static final RawAnimation IDLE =
+        kind: "code-compare",
+        left: {
+          label: "GeckoLib",
+          filename: "Java",
+          lang: "java",
+          code: `private static final RawAnimation IDLE =
     RawAnimation.begin().thenLoop("animation.relic.idle");
 private static final RawAnimation ACTIVE =
     RawAnimation.begin().thenLoop("animation.relic.active");
@@ -406,11 +414,12 @@ public void setCustomAnimations(RelicEntity e, long id, AnimationState<RelicEnti
     GeoBone head = getAnimationProcessor().getBone("head");
     if (head != null) head.setRotY(headYawRad);
 }`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "blood",
-            code: `namespace my_mod
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace my_mod
 
 pub const CLIP_IDLE: i32 = 0i32
 pub const CLIP_ACTIVE: i32 = 1i32
@@ -447,8 +456,7 @@ pub fn step_relic_rig(
 
     anim.solve_world_palette(skel, blended, mut out_mats)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "gecko-draw", text: "4. Uploading bones and instanced drawing" },
       {
@@ -456,22 +464,23 @@ pub fn step_relic_rig(
         text: "Pack each solved `anim.Mat3x4` with `anim.mat3x4_write_le`, upload the palette once with `gpu.MeshRenderer.upload_bones`, queue one or many `gpu.MeshInstance` structs with `gpu.MESH_FLAG_SKINNED`, and flush once against your `8x1` palette or atlas texture. Marrow saves and restores vanilla GL state around the flush.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In GeckoLib you wrote",
-            lang: "text",
-            code: `public class RelicRenderer extends GeoEntityRenderer<RelicEntity> {
+        kind: "code-compare",
+        left: {
+          label: "GeckoLib",
+          filename: "Java",
+          lang: "java",
+          code: `public class RelicRenderer extends GeoEntityRenderer<RelicEntity> {
     public RelicRenderer(EntityRendererProvider.Context ctx) {
         super(ctx, new RelicModel());
     }
 }
 // Every entity runs a separate recursive GeoBone pass and matrix push/pop.`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "blood",
-            code: `namespace my_mod
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace my_mod
 
 /// Packs solved bones into a byte slice, queues one skinned instance, and flushes.
 pub fn draw_relic_batch(
@@ -504,8 +513,7 @@ pub fn draw_relic_batch(
     // Draws all queued instances in one pass using an 8x1 palette or atlas texture.
     mr.flush(ubo_buf, 0u32, atlas_tex, mat_lut_tex, lightmap_tex, main_fbo, w, h)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "gecko-steps", text: "5. Migration steps" },
       {
@@ -544,6 +552,10 @@ pub fn draw_relic_batch(
     summary:
       "Map IModPlugin, recipe categories, catalysts, transfer handlers, and GUI exclusion areas to Marrow's craft.RecipeIndex, layout.ExclusionSet, atomic server-authoritative transfer, and JEIP01 bookmarks.",
     blocks: [
+      {
+        type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
       {
         type: "p",
         text: "In Java modding, JEI scans your classpath for `@JeiPlugin`, registers mutable category classes, and delegates `[+]` grid filling to per-mod `IRecipeTransferHandler` callbacks. In Marrow, `mods/jei` (an unofficial clean-room port inspired by `mezz/JustEnoughItems`, MIT) reads flat CSR data from `craft.RecipeIndex` and `jei.JeiCatalog`, avoids your screen via `layout.ExclusionSet`, and executes `[+]` transfers atomically on the server.",
@@ -606,12 +618,12 @@ pub fn draw_relic_batch(
         text: "Insert items, tags, catalysts, and outputs into `craft.RecipeIndex` (storing each definition as `craft.RecipeDef`), then call `build()`. The same index drives JEI's `R` (recipes) and `U` (uses) hotkeys and `craft.AutocraftSolver`.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In JEI you wrote",
-            lang: "text",
-            code: `@JeiPlugin
+        kind: "code-compare",
+        left: {
+          label: "JEI",
+          filename: "Java",
+          lang: "java",
+          code: `@JeiPlugin
 public class MyJeiPlugin implements IModPlugin {
     @Override
     public void registerCategories(IRecipeCategoryRegistration reg) {
@@ -626,11 +638,12 @@ public class MyJeiPlugin implements IModPlugin {
         reg.addRecipeCatalyst(new ItemStack(CRUSHER_BLOCK), CRUSHER_TYPE);
     }
 }`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "blood",
-            code: `namespace my_mod
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace my_mod
 
 pub const MACHINE_CRUSHER: u32 = 1u32
 pub const RECIPE_CRUSH_ORE: u32 = 100u32
@@ -662,8 +675,7 @@ pub fn build_recipes(ore: u64, blade: u64, dust: u64) -> craft.RecipeIndex {
     idx.build()
     idx
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "jei-exclusions", text: "3. GUI exclusion areas" },
       {
@@ -671,30 +683,30 @@ pub fn build_recipes(ore: u64, blade: u64, dust: u64) -> craft.RecipeIndex {
         text: "Call `marrow.Ui.r#region(id, r, true)` for any screen or side tab you want JEI to avoid (`r#region` uses a raw identifier because `region` is a keyword in Blood). `kit_vanilla.container_panel` calls `ui.register_exclusion` for you automatically.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In JEI you wrote",
-            lang: "text",
-            code: `reg.addGuiContainerHandler(CrusherScreen.class, new IGuiContainerHandler<>() {
+        kind: "code-compare",
+        left: {
+          label: "JEI",
+          filename: "Java",
+          lang: "java",
+          code: `reg.addGuiContainerHandler(CrusherScreen.class, new IGuiContainerHandler<>() {
     @Override
     public List<Rect2i> getGuiExtraAreas(CrusherScreen screen) {
         return List.of(new Rect2i(screen.left + 176, screen.top + 8, 28, 84));
     }
 });`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "blood",
-            code: `namespace my_mod
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace my_mod
 
 /// Registers a side-tab strip so JEI carves its ingredient list around it.
 pub fn mark_side_tabs(left: f32, top: f32) needs { marrow.Ui } {
     let tab_strip: marrow.Rect = marrow.rect(left + 176.0f32, top + 8.0f32, 28.0f32, 84.0f32)
     marrow.Ui.r#region("crusher.side_tabs", tab_strip, true)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "jei-transfer", text: "4. Atomic recipe transfer and JEIP01 search/bookmarks" },
       {
@@ -706,7 +718,7 @@ pub fn mark_side_tabs(left: f32, top: f32) needs { marrow.Ui } {
         tabs: [
           {
             label: "In JEI you wrote",
-            lang: "text",
+            lang: "java",
             code: `@Override
 public IRecipeTransferError transferRecipe(
     CrusherMenu menu, Recipe r, IRecipeSlotsView slots,
@@ -814,13 +826,17 @@ pub fn search_and_save_profile(
     blocks: [
       {
         type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
+      {
+        type: "p",
         text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules, in active build) and **Bloodstream** (`Off` plus `30` built-in native grading presets driven by a single `#version 330 core` pass graph, with a clean-room OptiFine/Iris `.zip` GLSL compiler in active build).",
       },
       {
         type: "callout",
         tone: "status",
         title: "Honest current status",
-        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while live JVM/GL hookup and standalone 3-machine A/B benchmarks (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade NVIDIA GeForce RTX 3080 Ti Laptop, and MacBook Air Apple M4) are **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** ships `30` built-in native grading presets today (plus `Off`); its clean-room OptiFine/Iris `.zip` GLSL compiler is in active build. Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
+        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while live JVM/GL hookup and standalone 3-machine A/B benchmarks (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) are **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** ships `30` built-in native grading presets today (plus `Off`); its clean-room OptiFine/Iris `.zip` GLSL compiler is in active build. Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
       },
       { type: "h2", id: "si-map", text: "1. Performance stack to Vessel (10 modules)" },
       {
@@ -953,7 +969,7 @@ pub fn build_vessel_config() -> str {
           },
           {
             label: "mods/vessel/marrow.blood",
-            lang: "text",
+            lang: "blood",
             code: `Pack {
     id: "vessel"
     name: "Vessel"
@@ -976,29 +992,29 @@ pub fn build_vessel_config() -> str {
         text: "Bloodstream stays strictly inside `#version 330 core` so macOS OpenGL 4.1 Core never rejects a shader. Avoid OpenGL 4.2-only `layout(binding = ...)` qualifiers in GLSL; `gpu` binds UBOs and samplers explicitly from Blood.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Iris you wrote",
-            lang: "text",
-            code: `// composite.fsh (Iris / OptiFine)
+        kind: "code-compare",
+        left: {
+          label: "Iris",
+          filename: "composite.fsh",
+          lang: "glsl",
+          code: `// composite.fsh (Iris / OptiFine)
 #version 450 compatibility
 uniform sampler2D colortex0;
 uniform sampler2D depthtex0;
 layout(binding = 0) uniform MyParams { float exposure; };`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "text",
-            code: `// Bloodstream fullscreen shader (GL 3.3 Core / macOS GL 4.1 safe)
+        },
+        right: {
+          label: "Bloodstream",
+          filename: "GLSL 330 core",
+          lang: "glsl",
+          code: `// Bloodstream fullscreen shader (GL 3.3 Core / macOS GL 4.1 safe)
 #version 330 core
 in vec2 vUv;
 out vec4 fragColor;
 uniform sampler2D uColor; // bound explicitly to unit 0 in Blood
 uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
 // BloodUbo (1,792 B std140) is bound via glUniformBlockBinding.`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "si-steps", text: "5. Migration steps" },
       {
@@ -1037,6 +1053,10 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
     summary:
       "Replace AutoConfig, ModConfigSpec, and ConfigBuilder with Marrow's UTF-8 BOM-safe bcfg parser, typed content.CfgSchema, BCFS server sync packets, POST /config live updates, and native UI kits.",
     blocks: [
+      {
+        type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
       {
         type: "p",
         text: "Cloth Config splits settings across Java annotations (`@Config`), reflection (`AutoConfig`), TOML or JSON5 parsers, a manual `ModMenuApi` entrypoint, and a separate server-sync packet. Marrow gives you one flat `key = value` format (`bcfg`), one typed schema (`content.CfgSchema`), built-in `BCFS` sync packets, and live updates through `POST /config` and `marrow dev`.",
@@ -1094,12 +1114,12 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
         text: "Register each option with `content.CfgSchema.add`. Mark visual preferences `.Client` so a multiplayer server can never override a player's theme, and mark gameplay multipliers `.Server` so joining a server pushes them automatically.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Cloth Config you wrote",
-            lang: "text",
-            code: `@Config(name = "ember")
+        kind: "code-compare",
+        left: {
+          label: "Cloth Config",
+          filename: "Java",
+          lang: "java",
+          code: `@Config(name = "ember")
 public class EmberConfig implements ConfigData {
     @ConfigEntry.Gui.Tooltip
     public boolean showHud = true;
@@ -1110,11 +1130,12 @@ public class EmberConfig implements ConfigData {
     @ConfigEntry.Gui.EnumHandler
     public HudTheme theme = HudTheme.STONE;
 }`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "blood",
-            code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Declares typed config fields with explicit bounds and sync scopes.
 pub fn build_config_schema() -> content.CfgSchema {
@@ -1143,8 +1164,7 @@ pub fn build_config_schema() -> content.CfgSchema {
     })
     s
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "cfg-bcfg", text: "3. Reading bcfg and sending BCFS sync packets" },
       {
@@ -1156,7 +1176,7 @@ pub fn build_config_schema() -> content.CfgSchema {
         tabs: [
           {
             label: "In Cloth Config you wrote",
-            lang: "text",
+            lang: "java",
             code: `AutoConfig.register(EmberConfig.class, Toml4jConfigSerializer::new);
 EmberConfig cfg = AutoConfig.getConfigHolder(EmberConfig.class).getConfig();
 int speed = cfg.kilnSpeed;
@@ -1188,7 +1208,7 @@ pub fn load_and_sync(
           },
           {
             label: "Example ember.bcfg",
-            lang: "text",
+            lang: "toml",
             code: `# Display the Ember status plate
 client.show_hud = true
 
@@ -1207,7 +1227,7 @@ server.kiln_speed = 2`,
         tabs: [
           {
             label: "In Cloth Config you wrote",
-            lang: "text",
+            lang: "java",
             code: `ConfigBuilder builder = ConfigBuilder.create()
     .setTitle(Component.literal("Ember Config"));
 ConfigCategory general = builder.getOrCreateCategory(Component.literal("General"));
@@ -1296,6 +1316,10 @@ marrow dev ./mods/ember --game-dir ./run`,
     blocks: [
       {
         type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
+      {
+        type: "p",
         text: "Registrate hides Minecraft's JSON boilerplate behind chained Java builders, then boots an entire Gradle `runData` JVM for tens of seconds to spit thousands of files into `src/generated/resources`. Marrow compiles declarative Blood definitions straight into a single memory-mapped, BLAKE3-verified `.clot` image in **under a millisecond**.",
       },
       { type: "h2", id: "reg-map", text: "1. Concept and API map" },
@@ -1351,12 +1375,12 @@ marrow dev ./mods/ember --game-dir ./run`,
         text: "Call `content.ContentPackBuilder.add_block_with_shape` to pair a `content.BlockDef` with a pixel-space `content.BlockShapeBox` (`0..=16`). Marrow sets `CONTENT_FLAG_BLOCK_SHAPES` and writes the aligned `MSHP` table automatically.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Registrate you wrote",
-            lang: "text",
-            code: `public static final BlockEntry<RelayBlock> EMBER_RELAY = REGISTRATE
+        kind: "code-compare",
+        left: {
+          label: "Registrate",
+          filename: "Java",
+          lang: "java",
+          code: `public static final BlockEntry<RelayBlock> EMBER_RELAY = REGISTRATE
     .object("ember_relay")
     .block(RelayBlock::new)
     .properties(p -> p.strength(1.5f, 4.0f).lightLevel(s -> 4)
@@ -1367,11 +1391,12 @@ marrow dev ./mods/ember --game-dir ./run`,
         modLoc("block/ember_relay"))).build()
     .lang("Ember Relay")
     .register();`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "blood",
-            code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Registers ember:ember_relay with a 16x4x16 pixel MSHP collision box.
 pub fn build_relay_mcnt() -> Vec<u8> {
@@ -1403,8 +1428,7 @@ pub fn build_relay_mcnt() -> Vec<u8> {
     )
     content.ContentPackBuilder.finish(move b)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "reg-clot", text: "3. Packing into a .clot image" },
       {
@@ -1412,12 +1436,12 @@ pub fn build_relay_mcnt() -> Vec<u8> {
         text: "Assemble the mod table, topological order, textures, JSON assets, and compiled binary sections (`SECT_CONTENT_DEFS = 10`, `SECT_LOCALIZATION = 13`) using `pack.ClotBuilder`. `finish()` writes the `64 B` header, `16`-slot directory, and integrity digest.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Gradle datagen you wrote",
-            lang: "text",
-            code: `@SubscribeEvent
+        kind: "code-compare",
+        left: {
+          label: "Gradle datagen",
+          filename: "Java",
+          lang: "java",
+          code: `@SubscribeEvent
 public static void gatherData(GatherDataEvent event) {
     DataGenerator gen = event.getGenerator();
     PackOutput out = gen.getPackOutput();
@@ -1426,11 +1450,12 @@ public static void gatherData(GatherDataEvent event) {
     gen.addProvider(event.includeClient(), new ModLangProvider(out, "en_us"));
     gen.addProvider(event.includeServer(), new ModRecipeProvider(out, lookup));
 }`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "blood",
-            code: `namespace ember
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember
 
 /// Packs manifest metadata, JSON assets, and the MCNT blob into one .clot image.
 pub fn build_pack_clot(
@@ -1450,8 +1475,7 @@ pub fn build_pack_clot(
     clot.set_section_bytes(pack.SECT_CONTENT_DEFS, entry_count, mcnt_blob)
     clot.finish()
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "reg-cli", text: "4. Importing upstream assets and fusing packs" },
       {
@@ -1459,19 +1483,20 @@ pub fn build_pack_clot(
         text: "When porting an MIT/BSD/Apache-2.0/CC0/Unlicense mod, `marrow import-assets` scans the archive through a ZIP firewall, checks the license deny-list, packs atlas PNGs plus standalone sprites, merges `lang`/`tags`/`data_maps`, and **automatically generates `assets/<ns>/items/<id>.json` for Minecraft `26.1.2`** whenever an upstream `1.21.1` archive omits it.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Gradle you wrote",
-            lang: "shell",
-            code: `./gradlew runData
+        type: "code-compare",
+        left: {
+          label: "Gradle",
+          filename: "Terminal",
+          lang: "shell",
+          code: `./gradlew runData
 ./gradlew build
 # Often 30-90 s to boot Gradle, generate JSON, and zip the JAR.`,
-          },
-          {
-            label: "In Marrow you write",
-            lang: "shell",
-            code: `# Import verified upstream assets (36,114 entries across 5 packs in ~420 ms):
+        },
+        right: {
+          label: "Marrow",
+          filename: "Terminal",
+          lang: "shell",
+          code: `# Import verified upstream assets (36,114 entries across 5 packs in ~420 ms):
 marrow import-assets laserio ./laserio-upstream.zip -o ./laserio-assets.clot
 
 # Fuse a folder of Blood mods into one memory-mapped .clot (~0.6 ms for 200 mods):
@@ -1479,8 +1504,7 @@ marrow fuse ./mods -o ./pack.clot
 
 # Verify all 16 sections and the BLAKE3-256 digest:
 marrow inspect ./pack.clot`,
-          },
-        ],
+        },
         disclosureLabel: "What 26.1 items/*.json synthesis emits",
         disclosureCode: {
           lang: "json",

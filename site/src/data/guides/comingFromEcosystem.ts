@@ -17,6 +17,10 @@ export const COMING_FROM_ECOSYSTEM: DocPage[] = [
     blocks: [
       {
         type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
+      {
+        type: "p",
         text: "In the Java ecosystem, one ring mod often ships two or three loader bridges: Baubles on `1.7.10`, Curios on Forge and NeoForge, and Trinkets on Fabric. Each one splits slot layout into datapack JSON, item eligibility into tags, passive effects into `ICurioItem` or `Trinket` callbacks, and persistence into loader-specific capability or component NBT.",
       },
       {
@@ -167,12 +171,12 @@ pub fn accessory_shift_rules() -> [storage.SlotGroupRule; 3] {
         text: "Instead of subclassing `Item`, implementing `ICurioItem`, and registering a matching `curios:ring` item tag, declare a single 88-byte `content.ItemDef` and add it with `content.ContentPackBuilder.add_item`. Check allowed slot kinds directly with your item hash (`content.id_hash`) before calling `storage.apply_container_click`.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Curios (Java)",
-            lang: "text",
-            code: `public final class EmberRingItem extends Item implements ICurioItem {
+        kind: "code-compare",
+        left: {
+          label: "Curios",
+          filename: "Java",
+          lang: "java",
+          code: `public final class EmberRingItem extends Item implements ICurioItem {
     public EmberRingItem() {
         super(new Item.Properties().stacksTo(1).fireResistant().rarity(Rarity.RARE));
     }
@@ -185,11 +189,12 @@ pub fn accessory_shift_rules() -> [storage.SlotGroupRule; 3] {
                 .orElse(true);
     }
 }`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace charms
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace charms
 
 /// Deterministic content key for the Ember Ring item.
 pub fn ember_ring_key() -> u64 {
@@ -227,8 +232,7 @@ pub fn can_equip_ring(extra_slots: [storage.MirrorSlot], local_idx: u64, item_ke
     }
     true
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "curios-effects", text: "3. Passive ticks and attribute modifiers" },
       {
@@ -236,12 +240,12 @@ pub fn can_equip_ring(extra_slots: [storage.MirrorSlot], local_idx: u64, item_ke
         text: "Curios invokes `curioTick` and rebuilds an `ImmutableMultimap<Holder<Attribute>, AttributeModifier>` keyed by a `ResourceLocation` and `SlotContext`. Marrow subscribes to `HOOK_SERVER_TICK` (`.ServerTick` in `marrow.blood`), loops over each player's flat 4-slot accessory array, and toggles keyed modifiers inside `combat.AttributeMap` (which evaluates Minecraft's exact 3-stage `Add`, `MultiplyBase`, and `MultiplyTotal` formula) or refreshes `World.player_effect`.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Curios (Java)",
-            lang: "text",
-            code: `@Override
+        type: "code-compare",
+        left: {
+          label: "Curios",
+          filename: "Java",
+          lang: "java",
+          code: `@Override
 public void curioTick(SlotContext ctx, ItemStack stack) {
     LivingEntity entity = ctx.entity();
     if (!entity.level().isClientSide() && entity.tickCount % 20 == 0) {
@@ -260,11 +264,12 @@ public Multimap<Holder<Attribute>, AttributeModifier> getAttributeModifiers(
         new AttributeModifier(id, 0.10, AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL));
     return map;
 }`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace charms
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace charms
 
 /// Stable modifier ID for the Ember Ring movement speed bonus.
 pub const MOD_EMBER_RING_SPEED: u32 = 1001u32
@@ -309,8 +314,7 @@ pub fn sync_player_passives(
         )
     }
 }`,
-          },
-        ],
+        },
         disclosureLabel: "Show marrow.blood manifest for charms",
         disclosureCode: {
           lang: "blood",
@@ -334,12 +338,12 @@ pub fn sync_player_passives(
         text: "Curios stores accessory stacks inside the player's NBT tree via an attachment or capability and leaves schema drift to `DataFixerUpper`. Marrow wraps your serialized accessory bytes in `save.WorldSaveEnvelope`, stored under `data/marrow/<mod_id>.msav` with atomic `.msav.tmp` writes and automatic `.msav.bak` fallback on corruption. Your mod calls `marrow.World.save_blob` and `marrow.World.load_blob` without requesting `.Fs`.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Curios (Java)",
-            lang: "text",
-            code: `// Handled implicitly by Curios ICuriosItemHandler capability NBT,
+        kind: "code-compare",
+        left: {
+          label: "Curios",
+          filename: "Java",
+          lang: "java",
+          code: `// Handled implicitly by Curios ICuriosItemHandler capability NBT,
 // or by registering a custom AttachmentType<CompoundTag> per player:
 CompoundTag tag = new CompoundTag();
 ListTag list = new ListTag();
@@ -349,11 +353,12 @@ for (int i = 0; i < slots.size(); i++) {
     }
 }
 tag.put("Accessories", list);`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace charms
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace charms
 
 /// Mod identifier used for the per-mod world save envelope path.
 pub const MOD_ID: str = "charms"
@@ -383,8 +388,7 @@ pub fn save_accessories(world_tick: u64, payload: [u8]) -> bool needs { marrow.W
 pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult {
     save.decode_world_save_with_fallback(primary, backup, MOD_ID, MAX_SAVE_BYTES)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "curios-checklist", text: "5. Migration checklist" },
       {
@@ -423,6 +427,10 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
     summary:
       "Move from Patchouli book.json, entry JSON, and formatting macros to ui.draw_rich_text, layout.PagedState, layout.ScrollState, kit_vanilla.mc_tooltip, marrow.World multiblock checks, MLOC localization, and fast native reload via marrow dev.",
     blocks: [
+      {
+        type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
       {
         type: "p",
         text: "Patchouli solves a real problem: players need in-game manuals, multiblock diagrams, and item references without leaving Minecraft. Its trade-off is a parallel JSON language (`book.json`, category folders, entry JSONs, custom `$(...)` macros, and hand-duplicated multiblock pattern arrays) that can silently drift away from your actual Java machine code or break when you rename an entry ID.",
@@ -505,12 +513,12 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
         ],
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Patchouli (book.json)",
-            lang: "json",
-            code: `{
+        kind: "code-compare",
+        left: {
+          label: "Patchouli",
+          filename: "book.json",
+          lang: "json",
+          code: `{
   "name": "item.ember.guide_book",
   "landing_text": "Learn how to smelt alloys and build the $(thing)Ember Kiln$().",
   "version": 1,
@@ -520,19 +528,19 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
     "$(heat)": "$(#FF7A2F)"
   }
 }`,
-          },
-          {
-            label: "In Marrow (en_us.json)",
-            lang: "json",
-            code: `{
+        },
+        right: {
+          label: "Marrow",
+          filename: "en_us.json",
+          lang: "json",
+          code: `{
   "guide.ember.title": "§6§lEmber Field Manual",
   "guide.ember.intro.heading": "§eGetting Started",
   "guide.ember.intro.body": "Build the §x§F§F§7§A§2§FEmber Kiln§r to smelt alloys with zero ticking block entities.",
   "guide.ember.kiln.heading": "§eEmber Kiln Frame",
   "guide.ember.kiln.tip": "3x3x3 to 18x18x18 hollow frame"
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "patchouli-pages", text: "2. Rich text, paging, scrolling, and tooltips" },
       {
@@ -540,12 +548,12 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
         text: "Patchouli forces you to split long prose manually across separate `patchouli:text` page objects and wire `$(l:...)` link strings. In Marrow, `layout.PagedState` tracks the active chapter page (`new`, `set`, `next`, `prev`, `clamp`), while `layout.ScrollState` scrolls arbitrarily long entries inside a clipped `ui.push_clip` / `ui.pop_clip` region with `kit_vanilla.mc_scrollbar`. Render colored, bold, and shadowed glyphs with `ui.draw_rich_text`, and anchor hover notes with `kit_vanilla.mc_tooltip`.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Patchouli (entry JSON)",
-            lang: "json",
-            code: `{
+        kind: "code-compare",
+        left: {
+          label: "Patchouli",
+          filename: "entry JSON",
+          lang: "json",
+          code: `{
   "name": "Getting Started",
   "icon": "ember:ember_brick",
   "category": "ember:basics",
@@ -560,11 +568,12 @@ pub fn load_accessories(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult
     }
   ]
 }`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace ember_guide
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember_guide
 
 /// Page index constants checked at compile time.
 pub const PAGE_INTRO: u32 = 0u32
@@ -629,8 +638,7 @@ pub fn draw_guide_page(
         kit_vanilla.mc_tooltip(mut ctx, "§6Ember Kiln", lines)
     }
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "patchouli-multiblock", text: "3. Multiblock validation without duplicated JSON" },
       {
@@ -638,12 +646,12 @@ pub fn draw_guide_page(
         text: "A Patchouli `multiblock` page stores an ASCII pattern array that only exists inside the book. When you change a machine's valid frame or valve rule in Java, the book quietly shows the wrong diagram until someone edits the JSON by hand. In Marrow, call the same `graph.MbSpec` and `graph.MultiblockSolver` backed by `marrow.World.get_block`. When a block is missing or misplaced, `graph.MbResult` returns the exact `err_code` and `(err_x, err_y, err_z)` coordinates to display right inside your guide or highlight in-world.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Patchouli (multiblock JSON)",
-            lang: "json",
-            code: `{
+        kind: "code-compare",
+        left: {
+          label: "Patchouli",
+          filename: "multiblock JSON",
+          lang: "json",
+          code: `{
   "type": "patchouli:multiblock",
   "name": "Ember Kiln",
   "multiblock": {
@@ -658,11 +666,12 @@ pub fn draw_guide_page(
     ]
   }
 }`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace ember_guide
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace ember_guide
 
 /// Validates a 3x3x3 hollow kiln frame directly from the live world.
 pub fn check_kiln_in_world(
@@ -710,8 +719,7 @@ pub fn check_kiln_in_world(
         ox, oy, oz,
     )
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "patchouli-l10n-reload", text: "4. MLOC localization, marrow docs, and live reload" },
       {
@@ -766,6 +774,10 @@ marrow docs --root packages --symbol layout.PagedState`,
     summary:
       "Replace incompatible IEnergyStorage, MekanismEnergy, IFluidHandler, IChemicalHandler, IHeatHandler, and IItemHandler wrappers with Marrow's single 16-byte ResourceStack, graph CSR networks, thermo integer heat, and StorageLedger.reserve_all.",
     blocks: [
+      {
+        type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
       {
         type: "p",
         text: "Building a conduit, pipe, or machine in modded Java means wrapping five separate APIs with five different unit systems. ForgeEnergy stores `int` FE. Mekanism stores `FloatingLong` Joules (`2.5 J = 1 FE`). Forge `IFluidHandler` uses `1,000 mB` per bucket while Fabric Transfer API uses `81,000` droplets. Chemicals split into four handlers (`Gas`, `InfuseType`, `Pigment`, `Slurry`). Heat uses `double` Kelvin that drifts or turns into `NaN`. Every pipe mod ends up maintaining hundreds of lines of conversion adapters just to talk to neighboring machines.",
@@ -851,12 +863,12 @@ marrow docs --root packages --symbol layout.PagedState`,
         ],
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Java (Forge + Mekanism)",
-            lang: "text",
-            code: `// Separate capability probe and unit conversion per handler type:
+        kind: "code-compare",
+        left: {
+          label: "Forge + Mekanism",
+          filename: "Java",
+          lang: "java",
+          code: `// Separate capability probe and unit conversion per handler type:
 IEnergyStorage fe = level.getCapability(Capabilities.EnergyStorage.BLOCK, pos, face);
 if (fe != null) {
     fe.receiveEnergy(1000, false);
@@ -870,11 +882,12 @@ IFluidHandler fluid = level.getCapability(Capabilities.FluidHandler.BLOCK, pos, 
 if (fluid != null) {
     fluid.fill(new FluidStack(Fluids.WATER, 1000), IFluidHandler.FluidAction.EXECUTE);
 }`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace conduit
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace conduit
 
 /// Pushes 1,000 E (2,500 J display) and 1 bucket of water through the same API.
 pub fn push_utilities(dim: i32, x: i32, y: i32, z: i32) -> (i64, i64) needs { marrow.World } {
@@ -897,8 +910,7 @@ pub fn format_readout(energy_e: i64, fluid_units: i64) -> (str, str) {
     let mb_label: str = text.format_fluid_mb(resource.units_to_mb(fluid_units))
     (fe_label, mb_label)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "tech-graph", text: "2. Flat CSR networks instead of pointer graphs" },
       {
@@ -906,12 +918,12 @@ pub fn format_readout(energy_e: i64, fluid_units: i64) -> (str, str) {
         text: "Java cable networks typically keep `HashMap<BlockPos, BlockEntity>` lookups and `Set<Transmitter>` object graphs that chase pointers and allocate per tick. Marrow's `graph.GridManager` stores nodes in flat SoA vectors and rebuilds a compressed sparse row (`graph.CsrGraph`) index only when topology changes (`rebuild_if_dirty`). On Marrow's measured 10,000-node SoA tick benchmark (7,500 edges), a full tick takes **35.56 us** with **0 B** allocated, compared to **181.44 us** (180.0 KB/tick, **5.10x** slower) for an OpenJDK 25 `HashMap<Long, BlockEntity>` baseline.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Java (Conduit / Network)",
-            lang: "text",
-            code: `// Typical per-conduit pointer graph rebuild:
+        kind: "code-compare",
+        left: {
+          label: "Java",
+          filename: "Conduit / Network",
+          lang: "java",
+          code: `// Typical per-conduit pointer graph rebuild:
 Set<ConduitNode> visited = new HashSet<>();
 Queue<BlockPos> queue = new ArrayDeque<>();
 queue.add(origin);
@@ -922,11 +934,12 @@ while (!queue.isEmpty()) {
         for (Direction d : Direction.values()) queue.add(p.relative(d));
     }
 }`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace conduit
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace conduit
 
 /// Links two adjacent cable nodes, rebuilds CSR components, and checks redstone channel 3.
 pub fn build_cable_pair(dim: i32) -> (bool, u8) {
@@ -948,8 +961,7 @@ pub fn build_cable_pair(dim: i32) -> (bool, u8) {
     let power: u8 = graph.RedstoneNet.read_component(rs, comp, 3u8)
     (connected, power)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "tech-thermo", text: "3. Integer milli-Kelvin heat with zero floats" },
       {
@@ -957,20 +969,21 @@ pub fn build_cable_pair(dim: i32) -> (bool, u8) {
         text: "Mekanism's `IHeatHandler` passes `double` heat capacities and inverse conduction across machines, which can accumulate floating-point drift across save/load cycles or explode to `Infinity`/`NaN` on tiny heat capacities. `thermo.HeatGrid` stores every temperature in integer milli-Kelvin (`i64`) and steps coupled nodes using exact integer math, clamping temperatures between `0 mK` and `1,000,000,000 mK`.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Java (IHeatHandler)",
-            lang: "text",
-            code: `double tempK = boiler.getTemperature(0);
+        kind: "code-compare",
+        left: {
+          label: "Mekanism",
+          filename: "IHeatHandler (Java)",
+          lang: "java",
+          code: `double tempK = boiler.getTemperature(0);
 double delta = (heater.getTemperature(0) - tempK) / (heater.getInverseConduction(0) + boiler.getInverseConduction(0));
 heater.handleHeat(-delta);
 boiler.handleHeat(delta);`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace conduit
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace conduit
 
 /// Couples a heater and boiler in integer milli-Kelvin and steps 20 ticks (1 second).
 pub fn step_boiler() -> (i64, i64) {
@@ -996,8 +1009,7 @@ pub fn step_boiler() -> (i64, i64) {
     thermo.HeatGrid.step(mut grid, 20u32)
     (thermo.mk_to_celsius(grid.temp_mk[boiler.to_u64()]), thermo.HeatGrid.total_energy_j(grid))
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "tech-ledger", text: "4. Atomic bulk reserves with StorageLedger" },
       {
@@ -1005,21 +1017,22 @@ pub fn step_boiler() -> (i64, i64) {
         text: "A classic autocrafting bug is running `extractItem(..., true)` for three ingredients, seeing all three pass, and then crashing or losing a race on the third real extract (duping or voiding items). Marrow separates fixed-slot containers (`resource.Inventory`, for chests and machine slots) from bulk storage networks (`resource.StorageLedger`). Call `StorageLedger.reserve_all` to lock every required item, fluid, chemical, and energy stack in **one all-or-nothing transaction**. If any single ingredient is short, nothing is reserved. When the craft finishes, call `commit_reserved` (or `unreserve` to cancel cleanly).",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Java (simulate loop)",
-            lang: "text",
-            code: `// Must manually roll back if the second or third real extract fails:
+        kind: "code-compare",
+        left: {
+          label: "Java",
+          filename: "Simulate loop",
+          lang: "java",
+          code: `// Must manually roll back if the second or third real extract fails:
 if (items.extract(iron, 4, true) < 4) return false;
 if (energy.extractEnergy(2000, true) < 2000) return false;
 items.extract(iron, 4, false);
 energy.extractEnergy(2000, false);`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace conduit
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace conduit
 
 /// Atomically reserves iron, energy, and oxygen before starting a craft job.
 pub fn try_start_alloy_job(mut ledger: resource.StorageLedger) -> bool {
@@ -1034,8 +1047,7 @@ pub fn try_start_alloy_job(mut ledger: resource.StorageLedger) -> bool {
     ]
     resource.StorageLedger.reserve_all(mut ledger, cost)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "tech-checklist", text: "5. Migration checklist" },
       {
@@ -1074,6 +1086,10 @@ pub fn try_start_alloy_job(mut ledger: resource.StorageLedger) -> bool {
     summary:
       "Map JavaPlugin, Listener, CommandExecutor, BukkitScheduler, InventoryHolder chest menus, and PersistentDataContainer to marrow.blood, typed hooks, cmd.CmdTree, storage.PlayerInvMirror, and save.WorldSaveEnvelope, plus real custom content without CustomModelData hacks.",
     blocks: [
+      {
+        type: "p",
+        text: "← **Coming from hub:** compare all 16 ecosystems and search concepts at `/docs/coming-from`.",
+      },
       {
         type: "p",
         text: "Bukkit, Spigot, and Paper trained a generation of Minecraft developers on a simple loop: extend `JavaPlugin`, register a `Listener` with `@EventHandler`, parse `String[] args` in a `CommandExecutor`, schedule repeating ticks with `BukkitScheduler`, cancel clicks inside fake `InventoryHolder` chests to build menus, and stash custom data in `PersistentDataContainer`.",
@@ -1146,12 +1162,12 @@ pub fn try_start_alloy_job(mut ledger: resource.StorageLedger) -> bool {
         text: "Start with `side: .Server` when porting pure server-side features like warps, claims, economy ledgers, or moderation commands. Switch to `side: .Both` when you also want custom blocks, items, 3D models, or native client screens. Every capability (`caps`) and hook (`hooks`) is listed up front so server owners can audit what a mod touches before loading it.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Paper (paper-plugin.yml)",
-            lang: "text",
-            code: `name: Waystones
+        kind: "code-compare",
+        left: {
+          label: "Paper",
+          filename: "paper-plugin.yml",
+          lang: "text",
+          code: `name: Waystones
 version: 0.1.0
 main: com.example.waystones.WaystonesPlugin
 api-version: "1.21"
@@ -1159,11 +1175,12 @@ commands:
   warp:
     description: Teleport to a saved warp
     permission: waystones.warp`,
-          },
-          {
-            label: "In Marrow (marrow.blood)",
-            lang: "blood",
-            code: `Mod {
+        },
+        right: {
+          label: "Marrow",
+          filename: "marrow.blood",
+          lang: "blood",
+          code: `Mod {
     id: "waystones"
     name: "Waystones"
     version: "0.1.0"
@@ -1173,8 +1190,7 @@ commands:
     hooks: [.Init, .Shutdown, .ServerTick, .BlockInteract, .CommandExec, .WorldSave]
     deps: []
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "bukkit-events", text: "2. Typed hooks and tick scheduling" },
       {
@@ -1182,12 +1198,12 @@ commands:
         text: "Paper scans `@EventHandler` annotations at startup and allocates event objects on every interaction. Marrow dispatches statically using a 64-bit hook mask (`HOOK_BLOCK_INTERACT`, `HOOK_SERVER_TICK`, `HOOK_COMMAND_EXEC`, `HOOK_PLAYER_JOIN`, `HOOK_BLOCK_BREAK`, and 35 more). Instead of `BukkitScheduler.runTaskTimer(plugin, task, 0L, 100L)`, keep a `u64` counter in your mod state and step every `N` server ticks inside `on_server_tick` (20 ticks per second). Because ticks are explicit, your mod is deterministic and trivial to test with `marrow test`.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Paper (Java)",
-            lang: "text",
-            code: `public final class WaystonesPlugin extends JavaPlugin implements Listener {
+        kind: "code-compare",
+        left: {
+          label: "Paper",
+          filename: "Java",
+          lang: "java",
+          code: `public final class WaystonesPlugin extends JavaPlugin implements Listener {
     @Override
     public void onEnable() {
         getServer().getPluginManager().registerEvents(this, this);
@@ -1203,11 +1219,12 @@ commands:
 
     private void tickCooldowns() { /* runs once per second */ }
 }`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace waystones
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace waystones
 
 /// Minimal server state for the Waystones mod.
 @derive(Copy, Eq)
@@ -1235,8 +1252,7 @@ pub fn on_block_interact(mut st: WaystoneState, _ev: marrow.WorldEvent) needs { 
     st.interacts += 1u64
     marrow.Host.log(marrow.LogLevel.Info, "Waystone clicked")
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "bukkit-commands", text: "3. Commands and tab completion with cmd.CmdTree" },
       {
@@ -1244,12 +1260,12 @@ pub fn on_block_interact(mut st: WaystoneState, _ev: marrow.WorldEvent) needs { 
         text: "Skip writing manual `if (args.length < 2)` ladders in `CommandExecutor` and a separate `TabCompleter`. `cmd.CmdTree` is a flat arena-backed Brigadier-style tree supporting `Literal`, `Selector` (`@p`, `@a`, `@s`, `@e`), `Enum`, `Word`, `Quoted`, `Greedy`, `Ident`, `Int`, `Long`, `Float`, `Double`, `BlockPos`, and `Vec3`. Set permission levels (`0..4`) with `set_perm`, numeric bounds with `set_range`, and get both `cmd.parse` and `cmd.suggest` tab completions from the same tree.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Paper (Java)",
-            lang: "text",
-            code: `public final class WarpCommand implements CommandExecutor, TabCompleter {
+        kind: "code-compare",
+        left: {
+          label: "Paper",
+          filename: "Java",
+          lang: "java",
+          code: `public final class WarpCommand implements CommandExecutor, TabCompleter {
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         if (!(sender instanceof Player p) || args.length != 1) return false;
@@ -1266,11 +1282,12 @@ pub fn on_block_interact(mut st: WaystoneState, _ev: marrow.WorldEvent) needs { 
         return args.length == 1 ? List.of("spawn", "hub") : List.of();
     }
 }`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace waystones
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace waystones
 
 /// Handler ID for /warp <name>.
 pub const CMD_WARP_GO: u32 = 1u32
@@ -1304,8 +1321,7 @@ pub fn build_commands() -> cmd.CmdTree {
 pub fn dispatch_command(tree: cmd.CmdTree, input: str, perm_level: u8) -> cmd.ParseResult {
     cmd.parse(tree, input, perm_level)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "bukkit-menus", text: "4. Inventories and GUIs without chest-menu hacks" },
       {
@@ -1313,12 +1329,12 @@ pub fn dispatch_command(tree: cmd.CmdTree, input: str, perm_level: u8) -> cmd.Pa
         text: "On Bukkit and Paper, building a menu means opening a fake 54-slot chest via `InventoryHolder` and defensively cancelling `InventoryClickEvent` (plus `InventoryDragEvent`, shift-clicks, and hotbar number keys) so players cannot steal button items. In Marrow, `storage.PlayerInvMirror` and `storage.apply_container_click` implement the complete `AbstractContainerMenu.doClick` matrix (`PickupLeft`, `PickupRight`, `QuickMoveShift`, `SwapHotbar`, `ThrowOne`, `ThrowAll`, `PickupAllDouble`, `CloneCreative`, `DragEndEven`, `DragEndOne`) with zero heap allocations and mass-conserving `InvDelta` output. On `side: .Both`, skip chest menus entirely for non-inventory screens and open a real `kit_vanilla` UI with `marrow.World.open_screen`.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Paper (Java)",
-            lang: "text",
-            code: `@EventHandler
+        kind: "code-compare",
+        left: {
+          label: "Paper",
+          filename: "Java",
+          lang: "java",
+          code: `@EventHandler
 public void onMenuClick(InventoryClickEvent event) {
     if (!(event.getInventory().getHolder() instanceof WarpMenuHolder)) return;
     event.setCancelled(true);
@@ -1327,11 +1343,12 @@ public void onMenuClick(InventoryClickEvent event) {
         p.performCommand("warp spawn");
     }
 }`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace waystones
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace waystones
 
 /// Runs a real slot-container click with zero heap allocations and deduplicated deltas.
 pub fn handle_vault_click(
@@ -1360,8 +1377,7 @@ pub fn handle_vault_click(
 pub fn open_warp_screen(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.World } {
     marrow.World.open_screen(player_id, 1u16, dim, x, y, z)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "bukkit-pdc", text: "5. Persistence: PersistentDataContainer to WorldSaveEnvelope" },
       {
@@ -1369,21 +1385,22 @@ pub fn open_warp_screen(player_id: u32, dim: i32, x: i32, y: i32, z: i32) -> boo
         text: "Paper's `PersistentDataContainer` attaches string-keyed tags onto individual chunks, items, or entities, which works for tiny flags but scatters global server state across chunk files. Marrow gives every mod an authenticated `save.WorldSaveEnvelope` stored under `data/marrow/<mod_id>.msav` with atomic `.msav.tmp` writes, automatic `.msav.bak` recovery on corruption, and explicit `schema_version` upgrades via `save.SchemaMigrator`. Track dirty mods with `save.DirtySaveTracker` and persist through `marrow.World.save_blob` without needing `.Fs`.",
       },
       {
-        type: "code",
-        tabs: [
-          {
-            label: "In Paper (Java)",
-            lang: "text",
-            code: `NamespacedKey key = new NamespacedKey(plugin, "warp_blob");
+        kind: "code-compare",
+        left: {
+          label: "Paper",
+          filename: "Java",
+          lang: "java",
+          code: `NamespacedKey key = new NamespacedKey(plugin, "warp_blob");
 PersistentDataContainer pdc = world.getPersistentDataContainer();
 pdc.set(key, PersistentDataType.BYTE_ARRAY, encodedBytes);
 
 byte[] loaded = pdc.get(key, PersistentDataType.BYTE_ARRAY);`,
-          },
-          {
-            label: "In Marrow (Blood)",
-            lang: "blood",
-            code: `namespace waystones
+        },
+        right: {
+          label: "Marrow",
+          filename: "Blood",
+          lang: "blood",
+          code: `namespace waystones
 
 /// World-save blob identifier for the warp table.
 pub const WARP_BLOB_KEY: u64 = 0x5741_5953_0000_0001u64
@@ -1404,8 +1421,7 @@ pub fn save_warps(world_tick: u64, payload: [u8]) -> bool needs { marrow.World }
 pub fn load_warps(primary: [u8], backup: [u8]) -> save.WorldSaveLoadResult {
     save.decode_world_save_with_fallback(primary, backup, "waystones", 4_194_304u64)
 }`,
-          },
-        ],
+        },
       },
       { type: "h2", id: "bukkit-checklist", text: "6. Migration checklist" },
       {
