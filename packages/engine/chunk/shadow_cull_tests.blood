@@ -1,0 +1,513 @@
+namespace chunk
+
+// Unit, 256-case seeded Monte Carlo soundness, and zero-allocation budget tests
+// for `shadow_cull.blood`.
+
+priv const SC_TEST_SEED: u64 = 0x6D6172726F77u64
+
+@overflow(wrap)
+priv fn sc_next_u64(mut state: u64) -> u64 {
+    state = state + 0x9E3779B97F4A7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn sc_rand_unit(mut state: u64) -> f64 {
+    let w: u64 = sc_next_u64(mut state)
+    (w >> 11u64).to_f64() * (1.0f64 / 9007199254740992.0f64)
+}
+
+priv fn sc_rand_range(mut state: u64, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * sc_rand_unit(mut state)
+}
+
+priv fn sc_approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn sc_make_frustum_planes(
+    fov: f32,
+    aspect: f32,
+    z_near: f32,
+    z_far: f32,
+    yaw: f64,
+    pitch: f64,
+) -> ([math.V4; 6], math.M4) {
+    let cp: f64 = std.f64.cos(pitch)
+    let sp: f64 = std.f64.sin(pitch)
+    let cy: f64 = std.f64.cos(yaw)
+    let sy: f64 = std.f64.sin(yaw)
+    let fwd: math.V3 = math.v3((sy * cp).to_f32(), sp.to_f32(), (-cy * cp).to_f32())
+    let vp: math.M4 = math.m4_mul(
+        math.m4_perspective(fov, aspect, z_near, z_far),
+        math.m4_look_at(
+            math.v3(0.0f32, 0.0f32, 0.0f32),
+            fwd,
+            math.v3(0.0f32, 1.0f32, 0.0f32),
+        ),
+    )
+    let fr: math.Frustum = math.frustum_from_vp(vp)
+    (fr.planes, vp)
+}
+
+priv fn sc_std_planes() -> [math.V4; 6] {
+    let res: ([math.V4; 6], math.M4) = sc_make_frustum_planes(
+        math.HALF_PI,
+        1.0f32,
+        1.0f32,
+        100.0f32,
+        0.0f64,
+        0.0f64,
+    )
+    res.0
+}
+
+priv fn sc_assert_planes_normalized(hull: ShadowHull) {
+    assert hull.plane_count <= 12u32
+    let i: u32 = 0u32
+    while i < hull.plane_count {
+        let p: ShadowPlane = hull.planes[i.to_u64()]
+        assert std.f64.is_finite(p.nx)
+        assert std.f64.is_finite(p.ny)
+        assert std.f64.is_finite(p.nz)
+        assert std.f64.is_finite(p.d)
+        let len: f64 = std.f64.sqrt(p.nx * p.nx + p.ny * p.ny + p.nz * p.nz)
+        assert sc_approx(len, 1.0f64, 1.0e-12f64)
+        i += 1u32
+    }
+}
+
+priv fn sc_point_in_planes(planes: [math.V4; 6], x: f64, y: f64, z: f64) -> bool {
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let p: math.V4 = planes[i]
+        let d: f64 = p.x.to_f64() * x + p.y.to_f64() * y + p.z.to_f64() * z + p.w.to_f64()
+        if !(d >= 0.0f64) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_zero_alloc_hot(planes: [math.V4; 6]) -> u32 {
+    let l: math.V3 = math.v3(0.3f32, -0.8f32, -0.5f32)
+    let h_adv: ShadowHull = build_shadow_hull(planes, l, 128.0f64, ShadowCullMode.Advanced)
+    let h_safe: ShadowHull = build_shadow_hull(planes, l, 128.0f64, ShadowCullMode.SafeZone)
+    let h_dist: ShadowHull = build_shadow_hull(planes, l, 128.0f64, ShadowCullMode.Distance)
+    let h_dis: ShadowHull = build_shadow_hull(planes, l, 128.0f64, ShadowCullMode.Disabled)
+    let hits: u32 = 0u32
+    let i: i32 = -4i32
+    while i <= 4i32 {
+        let j: i32 = -2i32
+        while j <= 2i32 {
+            let fx: f64 = i.to_f64() * 16.0f64
+            let fz: f64 = j.to_f64() * 16.0f64
+            if shadow_hull_test_aabb(h_adv, fx, 0.0f64, fz, fx + 16.0f64, 16.0f64, fz + 16.0f64) {
+                hits += 1u32
+            }
+            if shadow_hull_test_section(h_safe, i, 0i32, j, 100.0f64, 64.0f64, 100.0f64) {
+                hits += 1u32
+            }
+            if shadow_hull_test_aabb(h_dist, fx, 0.0f64, fz, fx + 16.0f64, 16.0f64, fz + 16.0f64) {
+                hits += 1u32
+            }
+            if shadow_hull_test_section(h_dis, i, 10i32, j, 0.0f64, 0.0f64, 0.0f64) {
+                hits += 1u32
+            }
+            j += 1i32
+        }
+        i += 1i32
+    }
+    hits
+}
+
+test "shadow_hull disabled and invalid inputs fail open" {
+    let planes: [math.V4; 6] = sc_std_planes()
+    let down: math.V3 = math.v3(0.0f32, -1.0f32, 0.0f32)
+    let z32: f32 = 0.0f32
+    let nan32: f32 = z32 / z32
+    let inf32: f32 = 1.0f32 / z32
+    let z64: f64 = 0.0f64
+    let nan64: f64 = z64 / z64
+    let inf64: f64 = 1.0f64 / z64
+
+    let h_dis: ShadowHull = build_shadow_hull(planes, down, 128.0f64, ShadowCullMode.Disabled)
+    assert !h_dis.valid
+    assert shadow_hull_test_aabb(h_dis, 9999.0f64, 9999.0f64, 9999.0f64, 10015.0f64, 10015.0f64, 10015.0f64)
+    assert shadow_hull_test_section(h_dis, 5000i32, 5000i32, 5000i32, 0.0f64, 0.0f64, 0.0f64)
+
+    // Zero, tiny degenerate, NaN, and Inf light_dir fail open.
+    assert !build_shadow_hull(planes, math.v3(0.0f32, 0.0f32, 0.0f32), 128.0f64, ShadowCullMode.Advanced).valid
+    assert !build_shadow_hull(planes, math.v3(1.0e-20f32, 0.0f32, 0.0f32), 128.0f64, ShadowCullMode.Advanced).valid
+    assert !build_shadow_hull(planes, math.v3(nan32, -1.0f32, 0.0f32), 128.0f64, ShadowCullMode.Advanced).valid
+    assert !build_shadow_hull(planes, math.v3(0.0f32, inf32, 0.0f32), 128.0f64, ShadowCullMode.Advanced).valid
+    assert !build_shadow_hull(planes, math.v3(0.0f32, 0.0f32, -inf32), 128.0f64, ShadowCullMode.Distance).valid
+
+    // Invalid shadow_dist fails open.
+    assert !build_shadow_hull(planes, down, 0.0f64, ShadowCullMode.Advanced).valid
+    assert !build_shadow_hull(planes, down, -64.0f64, ShadowCullMode.Advanced).valid
+    assert !build_shadow_hull(planes, down, nan64, ShadowCullMode.Advanced).valid
+    assert !build_shadow_hull(planes, down, inf64, ShadowCullMode.Advanced).valid
+    assert !build_shadow_hull(planes, down, 1.0e200f64, ShadowCullMode.Advanced).valid
+
+    // Non-finite or all-degenerate camera planes fail open.
+    let bad_planes: [math.V4; 6] = planes
+    bad_planes[2u64] = math.v4(nan32, 1.0f32, 0.0f32, 0.0f32)
+    assert !build_shadow_hull(bad_planes, down, 128.0f64, ShadowCullMode.Advanced).valid
+    let zero_planes: [math.V4; 6] = [math.v4(0.0f32, 0.0f32, 0.0f32, 0.0f32); 6]
+    assert !build_shadow_hull(zero_planes, down, 128.0f64, ShadowCullMode.Advanced).valid
+
+    // NaN/Inf AABB bounds and camera coordinates fail open against a valid hull.
+    let h: ShadowHull = build_shadow_hull(planes, down, 128.0f64, ShadowCullMode.Advanced)
+    assert h.valid
+    assert shadow_hull_test_aabb(h, nan64, 500.0f64, 500.0f64, 516.0f64, 516.0f64, 516.0f64)
+    assert shadow_hull_test_aabb(h, 500.0f64, inf64, 500.0f64, 516.0f64, 516.0f64, 516.0f64)
+    assert shadow_hull_test_aabb(h, 500.0f64, 500.0f64, -inf64, 516.0f64, 516.0f64, 516.0f64)
+    assert shadow_hull_test_aabb(h, 500.0f64, 500.0f64, 500.0f64, nan64, 516.0f64, 516.0f64)
+    assert shadow_hull_test_section(h, 100i32, 100i32, 100i32, nan64, 0.0f64, 0.0f64)
+    assert shadow_hull_test_section(h, 100i32, 100i32, 100i32, 0.0f64, inf64, 0.0f64)
+    assert shadow_hull_test_section(h, 100i32, 100i32, 100i32, 0.0f64, 0.0f64, -inf64)
+
+    // Swapped AABB bounds inside the hull still pass.
+    assert shadow_hull_test_aabb(h, 2.0f64, 62.0f64, -18.0f64, -2.0f64, 58.0f64, -22.0f64)
+
+    // Corrupt ShadowHull fields fail open without trapping.
+    let bad_count: ShadowHull = build_shadow_hull(planes, down, 128.0f64, ShadowCullMode.Advanced)
+    bad_count.plane_count = 99u32
+    assert shadow_hull_test_aabb(bad_count, 500.0f64, 500.0f64, 500.0f64, 516.0f64, 516.0f64, 516.0f64)
+    let bad_dist: ShadowHull = build_shadow_hull(planes, down, 128.0f64, ShadowCullMode.Advanced)
+    bad_dist.max_dist_sq = -1.0f64
+    assert shadow_hull_test_aabb(bad_dist, 500.0f64, 500.0f64, 500.0f64, 516.0f64, 516.0f64, 516.0f64)
+    let bad_plane: ShadowHull = build_shadow_hull(planes, down, 128.0f64, ShadowCullMode.Advanced)
+    bad_plane.planes[0u64] = ShadowPlane { nx: nan64, ny: 1.0f64, nz: 0.0f64, d: 0.0f64 }
+    assert shadow_hull_test_aabb(bad_plane, 0.0f64, -60.0f64, -20.0f64, 2.0f64, -58.0f64, -18.0f64)
+}
+
+test "shadow_hull modes normalization and noon culling" {
+    let planes: [math.V4; 6] = sc_std_planes()
+    let down: math.V3 = math.v3(0.0f32, -1.0f32, 0.0f32)
+    let h_adv: ShadowHull = build_shadow_hull(planes, down, 128.0f64, ShadowCullMode.Advanced)
+    let h_safe: ShadowHull = build_shadow_hull(planes, down, 128.0f64, ShadowCullMode.SafeZone)
+    let h_dist: ShadowHull = build_shadow_hull(planes, down, 128.0f64, ShadowCullMode.Distance)
+
+    assert h_adv.valid && h_safe.valid && h_dist.valid
+    assert sc_approx(h_adv.max_dist_sq, 16384.0f64, 1.0e-9f64)
+    assert sc_approx(h_safe.max_dist_sq, 16384.0f64, 1.0e-9f64)
+    assert sc_approx(h_dist.max_dist_sq, 16384.0f64, 1.0e-9f64)
+    assert h_adv.plane_count == 6u32
+    assert h_safe.plane_count == 6u32
+    assert h_dist.plane_count == 0u32
+    sc_assert_planes_normalized(h_adv)
+    sc_assert_planes_normalized(h_safe)
+
+    // Verify light-side cap plane is present with normal (0, -1, 0) and d = 128.
+    let found_cap: bool = false
+    let i: u32 = 0u32
+    while i < h_adv.plane_count {
+        let p: ShadowPlane = h_adv.planes[i.to_u64()]
+        if sc_approx(p.nx, 0.0f64, 1.0e-12f64)
+            && sc_approx(p.ny, -1.0f64, 1.0e-12f64)
+            && sc_approx(p.nz, 0.0f64, 1.0e-12f64)
+            && sc_approx(p.d, 128.0f64, 1.0e-12f64)
+        {
+            found_cap = true
+        }
+        i += 1u32
+    }
+    assert found_cap
+
+    // Unnormalized planes and light_dir normalize identically.
+    let scaled_planes: [math.V4; 6] = planes
+    let k: u64 = 0u64
+    while k < 6u64 {
+        let p: math.V4 = planes[k]
+        scaled_planes[k] = math.v4(p.x * 5.0f32, p.y * 5.0f32, p.z * 5.0f32, p.w * 5.0f32)
+        k += 1u64
+    }
+    let h_scaled: ShadowHull = build_shadow_hull(
+        scaled_planes,
+        math.v3(0.0f32, -7.0f32, 0.0f32),
+        128.0f64,
+        ShadowCullMode.Advanced,
+    )
+    assert h_scaled.valid && h_scaled.plane_count == h_adv.plane_count
+    sc_assert_planes_normalized(h_scaled)
+
+    // Directly above frustum (casts shadow down into view): kept.
+    assert shadow_hull_test_aabb(h_adv, -2.0f64, 55.0f64, -22.0f64, 2.0f64, 65.0f64, -18.0f64)
+    // Below frustum (shadow goes further down, away from frustum): culled by Advanced and SafeZone.
+    assert !shadow_hull_test_aabb(h_adv, -2.0f64, -65.0f64, -22.0f64, 2.0f64, -55.0f64, -18.0f64)
+    assert !shadow_hull_test_aabb(h_safe, -2.0f64, -65.0f64, -22.0f64, 2.0f64, -55.0f64, -18.0f64)
+    // Kept by Distance because within 128 blocks.
+    assert shadow_hull_test_aabb(h_dist, -2.0f64, -65.0f64, -22.0f64, 2.0f64, -55.0f64, -18.0f64)
+    // Far to the right of frustum at z = -20: culled by Advanced and SafeZone.
+    assert !shadow_hull_test_aabb(h_adv, 70.0f64, 10.0f64, -22.0f64, 80.0f64, 20.0f64, -18.0f64)
+    assert !shadow_hull_test_aabb(h_safe, 70.0f64, 10.0f64, -22.0f64, 80.0f64, 20.0f64, -18.0f64)
+    // Behind camera: culled by Advanced and SafeZone.
+    assert !shadow_hull_test_aabb(h_adv, -2.0f64, 10.0f64, 40.0f64, 2.0f64, 20.0f64, 50.0f64)
+    assert !shadow_hull_test_aabb(h_safe, -2.0f64, 10.0f64, 40.0f64, 2.0f64, 20.0f64, 50.0f64)
+    // Just 5 blocks behind camera (z in [5, 7]): culled by Advanced, kept by SafeZone (16-block pad).
+    assert !shadow_hull_test_aabb(h_adv, -1.0f64, 0.0f64, 5.0f64, 1.0f64, 2.0f64, 7.0f64)
+    assert shadow_hull_test_aabb(h_safe, -1.0f64, 0.0f64, 5.0f64, 1.0f64, 2.0f64, 7.0f64)
+    // Above shadow_dist cap (y in [135, 145]): culled by all three modes.
+    assert !shadow_hull_test_aabb(h_adv, -2.0f64, 135.0f64, -22.0f64, 2.0f64, 145.0f64, -18.0f64)
+    assert !shadow_hull_test_aabb(h_dist, -2.0f64, 135.0f64, -22.0f64, 2.0f64, 145.0f64, -18.0f64)
+}
+
+test "shadow_hull angled sun silhouette edges and large coordinates" {
+    let planes: [math.V4; 6] = sc_std_planes()
+
+    // Sun behind and above camera: light travels downward and forward (0, -1, -1).
+    let h_back: ShadowHull = build_shadow_hull(
+        planes,
+        math.v3(0.0f32, -1.0f32, -1.0f32),
+        200.0f64,
+        ShadowCullMode.Advanced,
+    )
+    assert h_back.valid
+    sc_assert_planes_normalized(h_back)
+    // Caster behind and above camera at (0, 10, 5) casts forward-down into (0, 0, -5): kept.
+    assert shadow_hull_test_aabb(h_back, -1.0f64, 9.0f64, 4.0f64, 1.0f64, 11.0f64, 6.0f64)
+    // Caster behind and below camera at (0, -40, 40) cannot hit frustum: culled.
+    assert !shadow_hull_test_aabb(h_back, -1.0f64, -41.0f64, 39.0f64, 1.0f64, -39.0f64, 41.0f64)
+    // Caster far right of the far plane (x = 120 > far = 100) within shadow_dist = 200:
+    // culled strictly by the swept (right, far) silhouette edge plane.
+    assert !shadow_hull_test_aabb(h_back, 120.0f64, 0.0f64, -10.0f64, 125.0f64, 5.0f64, -5.0f64)
+
+    // Sun straight behind camera: light travels forward along -Z.
+    let h_fwd: ShadowHull = build_shadow_hull(
+        planes,
+        math.v3(0.0f32, 0.0f32, -1.0f32),
+        200.0f64,
+        ShadowCullMode.Advanced,
+    )
+    assert h_fwd.valid && h_fwd.plane_count == 6u32
+    sc_assert_planes_normalized(h_fwd)
+    assert shadow_hull_test_aabb(h_fwd, -5.0f64, -5.0f64, 50.0f64, 5.0f64, 5.0f64, 60.0f64)
+    assert !shadow_hull_test_aabb(h_fwd, 120.0f64, -5.0f64, 0.0f64, 125.0f64, 5.0f64, 10.0f64)
+
+    // Sun straight ahead of camera: light travels backward along +Z.
+    let h_ahead: ShadowHull = build_shadow_hull(
+        planes,
+        math.v3(0.0f32, 0.0f32, 1.0f32),
+        200.0f64,
+        ShadowCullMode.Advanced,
+    )
+    assert h_ahead.valid && h_ahead.plane_count <= 12u32
+    sc_assert_planes_normalized(h_ahead)
+    assert !shadow_hull_test_aabb(h_ahead, -5.0f64, -5.0f64, 10.0f64, 5.0f64, 5.0f64, 20.0f64)
+    assert shadow_hull_test_aabb(h_ahead, -5.0f64, -5.0f64, -150.0f64, 5.0f64, 5.0f64, -140.0f64)
+
+    // Diagonal sun with 3 lit and 3 unlit faces (6 silhouette edges).
+    let h_diag: ShadowHull = build_shadow_hull(
+        planes,
+        math.v3(0.577f32, -0.577f32, 0.577f32),
+        160.0f64,
+        ShadowCullMode.Advanced,
+    )
+    assert h_diag.valid && h_diag.plane_count <= 12u32
+    sc_assert_planes_normalized(h_diag)
+
+    // Large world coordinates (~10,000,000 blocks) with noon sun.
+    let h_noon: ShadowHull = build_shadow_hull(
+        planes,
+        math.v3(0.0f32, -1.0f32, 0.0f32),
+        128.0f64,
+        ShadowCullMode.Advanced,
+    )
+    let base_sx: i32 = 625000i32
+    let cam_x: f64 = 10000000.0f64
+    let cam_y: f64 = 64.0f64
+    let cam_z: f64 = -32.0f64
+    // Section above and ahead (rel y in [48, 64], rel z in [-32, -16]): kept.
+    assert shadow_hull_test_section(h_noon, base_sx, 7i32, -4i32, cam_x, cam_y, cam_z)
+    // Section behind camera (rel z in [32, 48]): culled.
+    assert !shadow_hull_test_section(h_noon, base_sx, 4i32, 0i32, cam_x, cam_y, cam_z)
+    // Section far left (rel x in [-96, -80], rel z in [-32, -16]): culled.
+    assert !shadow_hull_test_section(h_noon, base_sx - 6i32, 4i32, -4i32, cam_x, cam_y, cam_z)
+    // Section beyond shadow_dist above (rel y in [144, 160]): culled.
+    assert !shadow_hull_test_section(h_noon, base_sx, 13i32, -4i32, cam_x, cam_y, cam_z)
+
+    // Partial degenerate planes (5 valid + 1 zero-normal open far plane) still work safely.
+    let open_far: [math.V4; 6] = planes
+    open_far[5u64] = math.v4(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let h_open: ShadowHull = build_shadow_hull(
+        open_far,
+        math.v3(0.0f32, -1.0f32, 0.0f32),
+        128.0f64,
+        ShadowCullMode.Advanced,
+    )
+    assert h_open.valid && h_open.plane_count == 5u32
+    assert shadow_hull_test_aabb(h_open, -2.0f64, 50.0f64, -22.0f64, 2.0f64, 60.0f64, -18.0f64)
+    assert !shadow_hull_test_aabb(h_open, -2.0f64, -60.0f64, -22.0f64, 2.0f64, -50.0f64, -18.0f64)
+
+    // Near-grazing light_dir (slightly tilted from noon) stays sound on boundary rays
+    // and still culls far outside on the left via the swept silhouette plane.
+    let h_graze: ShadowHull = build_shadow_hull(
+        planes,
+        math.v3(1.0e-7f32, -1.0f32, 0.0f32),
+        10000.0f64,
+        ShadowCullMode.Advanced,
+    )
+    assert h_graze.valid
+    sc_assert_planes_normalized(h_graze)
+    let gx: f64 = -20.0f64 - 5000.0f64 * 1.0e-7f64
+    assert shadow_hull_test_aabb(h_graze, gx, 5000.0f64, -20.0f64, gx, 5000.0f64, -20.0f64)
+    assert !shadow_hull_test_aabb(h_graze, -120.0f64, 50.0f64, -22.0f64, -110.0f64, 60.0f64, -18.0f64)
+}
+
+test "shadow_hull 256-case seeded Monte Carlo soundness" {
+    let rng: u64 = SC_TEST_SEED
+    let rays_checked: u64 = 0u64
+    let unbounded_checked: u64 = 0u64
+    let culled_behind_or_side: u64 = 0u64
+    let trial: u32 = 0u32
+    while trial < 256u32 {
+        let fov: f32 = sc_rand_range(mut rng, 0.5f64, 2.0f64).to_f32()
+        let aspect: f32 = sc_rand_range(mut rng, 0.6f64, 2.2f64).to_f32()
+        let z_near: f32 = sc_rand_range(mut rng, 0.25f64, 4.0f64).to_f32()
+        let z_far: f32 = sc_rand_range(mut rng, 40.0f64, 180.0f64).to_f32()
+        let yaw: f64 = sc_rand_range(mut rng, -std.f64.PI, std.f64.PI)
+        let pitch: f64 = sc_rand_range(mut rng, -1.35f64, 1.35f64)
+        let cam: ([math.V4; 6], math.M4) = sc_make_frustum_planes(fov, aspect, z_near, z_far, yaw, pitch)
+        let planes: [math.V4; 6] = cam.0
+        let inv_vp: math.M4 = math.m4_invert(cam.1)
+
+        // Uniform random direction on the unit sphere, stored as f32 light_dir.
+        let lz_u: f64 = sc_rand_range(mut rng, -1.0f64, 1.0f64)
+        let phi: f64 = sc_rand_range(mut rng, -std.f64.PI, std.f64.PI)
+        let r_xy: f64 = std.f64.sqrt(1.0f64 - lz_u * lz_u)
+        let scale_l: f64 = sc_rand_range(mut rng, 0.2f64, 10.0f64)
+        let light_v3: math.V3 = math.v3(
+            (r_xy * std.f64.cos(phi) * scale_l).to_f32(),
+            (lz_u * scale_l).to_f32(),
+            (r_xy * std.f64.sin(phi) * scale_l).to_f32(),
+        )
+        let lx0: f64 = light_v3.x.to_f64()
+        let ly0: f64 = light_v3.y.to_f64()
+        let lz0: f64 = light_v3.z.to_f64()
+        let l_len: f64 = std.f64.sqrt(lx0 * lx0 + ly0 * ly0 + lz0 * lz0)
+        let lx: f64 = lx0 / l_len
+        let ly: f64 = ly0 / l_len
+        let lz: f64 = lz0 / l_len
+
+        let shadow_dist: f64 = sc_rand_range(mut rng, 32.0f64, 256.0f64)
+        let h_adv: ShadowHull = build_shadow_hull(planes, light_v3, shadow_dist, ShadowCullMode.Advanced)
+        let h_safe: ShadowHull = build_shadow_hull(planes, light_v3, shadow_dist, ShadowCullMode.SafeZone)
+        let h_dist: ShadowHull = build_shadow_hull(planes, light_v3, shadow_dist, ShadowCullMode.Distance)
+        let h_wide: ShadowHull = build_shadow_hull(planes, light_v3, 100000.0f64, ShadowCullMode.Advanced)
+        assert h_adv.valid && h_safe.valid && h_dist.valid && h_wide.valid
+        sc_assert_planes_normalized(h_adv)
+        sc_assert_planes_normalized(h_safe)
+        sc_assert_planes_normalized(h_wide)
+
+        // Part A & B: sample receiver points q inside the frustum and trace backward along -L
+        // to caster points p = q - t * L (so the ray from p along +L hits q).
+        let s: u32 = 0u32
+        while s < 8u32 {
+            let ndc_x: f32 = sc_rand_range(mut rng, -0.999f64, 0.999f64).to_f32()
+            let ndc_y: f32 = sc_rand_range(mut rng, -0.999f64, 0.999f64).to_f32()
+            let ndc_z: f32 = sc_rand_range(mut rng, -0.999f64, 0.999f64).to_f32()
+            let clip_q: math.V4 = math.m4_mul_v4(inv_vp, math.v4(ndc_x, ndc_y, ndc_z, 1.0f32))
+            if std.f32.is_finite(clip_q.w) && std.f64.abs(clip_q.w.to_f64()) > 1.0e-6f64 {
+                let qx: f64 = clip_q.x.to_f64() / clip_q.w.to_f64()
+                let qy: f64 = clip_q.y.to_f64() / clip_q.w.to_f64()
+                let qz: f64 = clip_q.z.to_f64() / clip_q.w.to_f64()
+                if sc_point_in_planes(planes, qx, qy, qz) {
+                    let hx_lo: f64 = if s == 0u32 { 0.0f64 } else { sc_rand_range(mut rng, 0.0f64, 12.0f64) }
+                    let hy_lo: f64 = if s == 0u32 { 0.0f64 } else { sc_rand_range(mut rng, 0.0f64, 12.0f64) }
+                    let hz_lo: f64 = if s == 0u32 { 0.0f64 } else { sc_rand_range(mut rng, 0.0f64, 12.0f64) }
+                    let hx_hi: f64 = if s == 0u32 { 0.0f64 } else { sc_rand_range(mut rng, 0.0f64, 12.0f64) }
+                    let hy_hi: f64 = if s == 0u32 { 0.0f64 } else { sc_rand_range(mut rng, 0.0f64, 12.0f64) }
+                    let hz_hi: f64 = if s == 0u32 { 0.0f64 } else { sc_rand_range(mut rng, 0.0f64, 12.0f64) }
+
+                    // Solve |q - t * L|^2 <= shadow_dist^2 for t >= 0.
+                    let q_dot_l: f64 = qx * lx + qy * ly + qz * lz
+                    let q2: f64 = qx * qx + qy * qy + qz * qz
+                    let disc: f64 = q_dot_l * q_dot_l - (q2 - shadow_dist * shadow_dist)
+                    if disc >= 0.0f64 {
+                        let root: f64 = std.f64.sqrt(disc)
+                        let t_lo: f64 = if q_dot_l - root > 0.0f64 { q_dot_l - root } else { 0.0f64 }
+                        let t_hi: f64 = q_dot_l + root
+                        if t_hi >= t_lo {
+                            let t: f64 = sc_rand_range(mut rng, t_lo, t_hi)
+                            let px: f64 = qx - t * lx
+                            let py: f64 = qy - t * ly
+                            let pz: f64 = qz - t * lz
+                            assert shadow_hull_test_aabb(
+                                h_adv,
+                                px - hx_lo, py - hy_lo, pz - hz_lo,
+                                px + hx_hi, py + hy_hi, pz + hz_hi,
+                            )
+                            assert shadow_hull_test_aabb(
+                                h_safe,
+                                px - hx_lo, py - hy_lo, pz - hz_lo,
+                                px + hx_hi, py + hy_hi, pz + hz_hi,
+                            )
+                            assert shadow_hull_test_aabb(
+                                h_dist,
+                                px - hx_lo, py - hy_lo, pz - hz_lo,
+                                px + hx_hi, py + hy_hi, pz + hz_hi,
+                            )
+                            let sec_x: i32 = std.f64.floor((px + 1000000.0f64) / 16.0f64).to_i32()
+                            let sec_y: i32 = std.f64.floor((py + 64.0f64) / 16.0f64).to_i32()
+                            let sec_z: i32 = std.f64.floor((pz - 500000.0f64) / 16.0f64).to_i32()
+                            assert shadow_hull_test_section(h_adv, sec_x, sec_y, sec_z, 1000000.0f64, 64.0f64, -500000.0f64)
+                            rays_checked += 1u64
+                        }
+                    }
+
+                    // Long ray against wide hull (exercises frustum + silhouette planes directly).
+                    let t_long: f64 = sc_rand_range(mut rng, 0.0f64, 2000.0f64)
+                    let wx: f64 = qx - t_long * lx
+                    let wy: f64 = qy - t_long * ly
+                    let wz: f64 = qz - t_long * lz
+                    assert shadow_hull_test_aabb(
+                        h_wide,
+                        wx - hx_lo, wy - hy_lo, wz - hz_lo,
+                        wx + hx_hi, wy + hy_hi, wz + hz_hi,
+                    )
+                    unbounded_checked += 1u64
+                }
+            }
+            s += 1u32
+        }
+
+        // Part C: monotonicity and culling of random sections across the neighborhood.
+        let m: u32 = 0u32
+        while m < 8u32 {
+            let bx: f64 = sc_rand_range(mut rng, -shadow_dist, shadow_dist)
+            let by: f64 = sc_rand_range(mut rng, -shadow_dist, shadow_dist)
+            let bz: f64 = sc_rand_range(mut rng, -shadow_dist, shadow_dist)
+            let r_adv: bool = shadow_hull_test_aabb(h_adv, bx, by, bz, bx + 16.0f64, by + 16.0f64, bz + 16.0f64)
+            let r_safe: bool = shadow_hull_test_aabb(h_safe, bx, by, bz, bx + 16.0f64, by + 16.0f64, bz + 16.0f64)
+            let r_dist: bool = shadow_hull_test_aabb(h_dist, bx, by, bz, bx + 16.0f64, by + 16.0f64, bz + 16.0f64)
+            if r_adv {
+                assert r_safe
+            }
+            if r_safe {
+                assert r_dist
+            }
+            if r_dist && !r_adv {
+                culled_behind_or_side += 1u64
+            }
+            m += 1u32
+        }
+
+        trial += 1u32
+    }
+
+    assert rays_checked >= 1000u64
+    assert unbounded_checked >= 1500u64
+    assert culled_behind_or_side >= 500u64
+}
+
+test "shadow_hull zero heap allocation budget" {
+    let planes: [math.V4; 6] = sc_std_planes()
+    let hits: u32 = sc_zero_alloc_hot(planes)
+    assert hits > 0u32
+}

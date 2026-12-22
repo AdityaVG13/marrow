@@ -1,0 +1,403 @@
+namespace chunk
+
+// Iris-style shadow-caster convex frustum hull culling in `f64`.
+//
+// Sweeps the camera-relative view frustum backward along `-light_dir` (toward the
+// directional light source) to form a conservative convex half-space hull of every
+// caster that can project a shadow along `+light_dir` into the camera frustum.
+// All `cam_planes` and AABB bounds are camera-relative (camera at `(0, 0, 0)`),
+// matching `section_in_frustum` in `cull.blood`. Invalid or non-finite inputs fail
+// open (`valid = false` or `true`) so shadows never falsely disappear.
+
+priv const SC_SECTION_EXTENT: f64 = 16.0f64
+priv const SC_MAX_PLANES: u32 = 12u32
+priv const SC_MIN_LEN_SQ: f64 = 1.0e-24f64
+priv const SC_SILHOUETTE_MIN_SIN: f64 = 1.0e-4f64
+priv const SC_DUP_DOT: f64 = 0.999999999999f64
+priv const SC_DUP_DIST_EPS: f64 = 1.0e-9f64
+priv const SC_PLANE_EPS: f64 = 1.0e-6f64
+priv const SC_DIST_REL_EPS: f64 = 1.0e-9f64
+priv const SC_SAFE_ZONE_MARGIN: f64 = 16.0f64
+
+/// Culling mode controlling how `build_shadow_hull` constructs a shadow-caster hull.
+@derive(Copy, Eq)
+pub enum ShadowCullMode {
+    /// Full extruded convex frustum hull (kept frustum planes, silhouette edge planes,
+    /// light-side cap plane, and radial `shadow_dist` sphere).
+    Advanced
+    /// Conservative extruded hull padded outward by one chunk section (`16` blocks) on
+    /// frustum and silhouette planes, bounded by `shadow_dist`.
+    SafeZone
+    /// Radial distance-only culling (`plane_count == 0`, `max_dist_sq == shadow_dist^2`).
+    Distance
+    /// Disables culling (`valid == false`); every AABB and section passes fail-open.
+    Disabled
+}
+
+/// Normalized inward-pointing shadow hull plane in camera-relative `f64` coordinates.
+/// A point `p` satisfies the half-space when `nx * p.x + ny * p.y + nz * p.z + d >= 0`.
+@derive(Copy)
+pub struct ShadowPlane {
+    /// Inward unit normal X component.
+    pub nx: f64,
+    /// Inward unit normal Y component.
+    pub ny: f64,
+    /// Inward unit normal Z component.
+    pub nz: f64,
+    /// Signed plane offset `d` (normalized by the original plane normal length).
+    pub d: f64,
+}
+
+/// Convex shadow-caster culling hull containing up to `12` normalized inward planes
+/// and a radial squared-distance cutoff anchored at the camera origin `(0, 0, 0)`.
+/// Passed by read-only borrow (no `Copy`) to avoid implicit 408-byte copies in hot loops.
+pub struct ShadowHull {
+    /// Active normalized inward planes in `planes[0..plane_count]`.
+    pub planes: [ShadowPlane; 12],
+    /// Number of active planes stored in `planes` (`0..=12`).
+    pub plane_count: u32,
+    /// Maximum allowed squared distance from the camera origin (`shadow_dist * shadow_dist`).
+    pub max_dist_sq: f64,
+    /// `true` when the hull is valid for culling; `false` forces fail-open (`true`) tests.
+    pub valid: bool,
+}
+
+priv fn sc_zero_plane() -> ShadowPlane {
+    ShadowPlane { nx: 0.0f64, ny: 0.0f64, nz: 0.0f64, d: 0.0f64 }
+}
+
+priv fn sc_invalid_hull() -> ShadowHull {
+    ShadowHull {
+        planes: [sc_zero_plane(); 12],
+        plane_count: 0u32,
+        max_dist_sq: 0.0f64,
+        valid: false,
+    }
+}
+
+priv fn sc_plane_is_finite(p: ShadowPlane) -> bool {
+    std.f64.is_finite(p.nx)
+        && std.f64.is_finite(p.ny)
+        && std.f64.is_finite(p.nz)
+        && std.f64.is_finite(p.d)
+}
+
+priv fn sc_is_duplicate_plane(
+    planes: [ShadowPlane; 12],
+    count: u32,
+    cand: ShadowPlane,
+) -> bool {
+    let i: u32 = 0u32
+    while i < count {
+        let p: ShadowPlane = planes[i.to_u64()]
+        let nd: f64 = p.nx * cand.nx + p.ny * cand.ny + p.nz * cand.nz
+        if nd >= SC_DUP_DOT && cand.d >= p.d - SC_DUP_DIST_EPS {
+            return true
+        }
+        i += 1u32
+    }
+    false
+}
+
+/// Builds a convex shadow-caster culling hull from six camera-relative inward frustum
+/// planes `cam_planes` (`[left, right, bottom, top, near, far]`), directional light
+/// propagation vector `light_dir` (pointing from caster toward receiver), maximum
+/// shadow distance `shadow_dist`, and culling `mode`.
+///
+/// Keeps every frustum plane whose outward normal faces toward `light_dir`
+/// (`dot(inward_normal, light_dir) <= 0`), adds the light-side distance cap plane
+/// `dot(light_dir, p) + shadow_dist >= 0`, and adds exact Fourier-Motzkin silhouette
+/// edge planes extruded along `-light_dir`. Returns `valid = false` (fail-open) on
+/// `Disabled`, zero or non-finite `light_dir`, non-positive or overflowing `shadow_dist`,
+/// non-finite `cam_planes`, or when all six `cam_planes` are degenerate.
+pub fn build_shadow_hull(
+    cam_planes: [math.V4; 6],
+    light_dir: math.V3,
+    shadow_dist: f64,
+    mode: ShadowCullMode,
+) -> ShadowHull {
+    if mode == ShadowCullMode.Disabled {
+        return sc_invalid_hull()
+    }
+    if !std.f32.is_finite(light_dir.x)
+        || !std.f32.is_finite(light_dir.y)
+        || !std.f32.is_finite(light_dir.z)
+    {
+        return sc_invalid_hull()
+    }
+    let lx0: f64 = light_dir.x.to_f64()
+    let ly0: f64 = light_dir.y.to_f64()
+    let lz0: f64 = light_dir.z.to_f64()
+    let l2: f64 = lx0 * lx0 + ly0 * ly0 + lz0 * lz0
+    if !(l2 > SC_MIN_LEN_SQ) || !std.f64.is_finite(l2) {
+        return sc_invalid_hull()
+    }
+    let inv_l: f64 = 1.0f64 / std.f64.sqrt(l2)
+    let lx: f64 = lx0 * inv_l
+    let ly: f64 = ly0 * inv_l
+    let lz: f64 = lz0 * inv_l
+    if !std.f64.is_finite(lx) || !std.f64.is_finite(ly) || !std.f64.is_finite(lz) {
+        return sc_invalid_hull()
+    }
+
+    if !std.f64.is_finite(shadow_dist) || !(shadow_dist > 0.0f64) {
+        return sc_invalid_hull()
+    }
+    let max_dist_sq: f64 = shadow_dist * shadow_dist
+    if !std.f64.is_finite(max_dist_sq) {
+        return sc_invalid_hull()
+    }
+
+    let margin: f64 = match mode {
+        .Advanced => 0.0f64
+        .SafeZone => SC_SAFE_ZONE_MARGIN
+        .Distance => {
+            return ShadowHull {
+                planes: [sc_zero_plane(); 12],
+                plane_count: 0u32,
+                max_dist_sq: max_dist_sq,
+                valid: true,
+            }
+        }
+        .Disabled => {
+            return sc_invalid_hull()
+        }
+    }
+
+    // Normalize camera frustum planes in f64; skip degenerate zero-normal planes.
+    let nx: [f64; 6] = [0.0f64; 6]
+    let ny: [f64; 6] = [0.0f64; 6]
+    let nz: [f64; 6] = [0.0f64; 6]
+    let nd: [f64; 6] = [0.0f64; 6]
+    let dot_l: [f64; 6] = [0.0f64; 6]
+    let active: [bool; 6] = [false; 6]
+    let valid_cam: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let p: math.V4 = cam_planes[i]
+        if !std.f32.is_finite(p.x)
+            || !std.f32.is_finite(p.y)
+            || !std.f32.is_finite(p.z)
+            || !std.f32.is_finite(p.w)
+        {
+            return sc_invalid_hull()
+        }
+        let ax: f64 = p.x.to_f64()
+        let ay: f64 = p.y.to_f64()
+        let az: f64 = p.z.to_f64()
+        let aw: f64 = p.w.to_f64()
+        let plen2: f64 = ax * ax + ay * ay + az * az
+        if plen2 > SC_MIN_LEN_SQ && std.f64.is_finite(plen2) {
+            let inv_p: f64 = 1.0f64 / std.f64.sqrt(plen2)
+            let pnx: f64 = ax * inv_p
+            let pny: f64 = ay * inv_p
+            let pnz: f64 = az * inv_p
+            let pnd: f64 = aw * inv_p
+            if std.f64.is_finite(pnx)
+                && std.f64.is_finite(pny)
+                && std.f64.is_finite(pnz)
+                && std.f64.is_finite(pnd)
+            {
+                nx[i] = pnx
+                ny[i] = pny
+                nz[i] = pnz
+                nd[i] = pnd
+                dot_l[i] = pnx * lx + pny * ly + pnz * lz
+                active[i] = true
+                valid_cam += 1u32
+            }
+        }
+        i += 1u64
+    }
+    if valid_cam == 0u32 {
+        return sc_invalid_hull()
+    }
+
+    let out: [ShadowPlane; 12] = [sc_zero_plane(); 12]
+    let count: u32 = 0u32
+
+    // Keep every camera frustum plane whose outward normal faces toward light_dir
+    // (dot(outward_n, L) >= 0, i.e. dot(inward_n, L) <= 0).
+    let k: u64 = 0u64
+    while k < 6u64 {
+        if active[k] && dot_l[k] <= 0.0f64 {
+            let cand: ShadowPlane = ShadowPlane {
+                nx: nx[k],
+                ny: ny[k],
+                nz: nz[k],
+                d: nd[k] + margin,
+            }
+            if sc_plane_is_finite(cand) && count < SC_MAX_PLANES {
+                out[count.to_u64()] = cand
+                count += 1u32
+            }
+        }
+        k += 1u64
+    }
+
+    // Light-side shadow distance cap plane (dot(L, p) + shadow_dist >= 0).
+    let cap: ShadowPlane = ShadowPlane {
+        nx: lx,
+        ny: ly,
+        nz: lz,
+        d: shadow_dist,
+    }
+    if sc_plane_is_finite(cap) && count < SC_MAX_PLANES {
+        out[count.to_u64()] = cap
+        count += 1u32
+    }
+
+    // Exact silhouette edge planes swept along -light_dir for adjacent frustum faces
+    // crossing the terminator (one strictly light-facing, one strictly shadow-side).
+    // Standard frustum order puts opposite pairs at (0, 1), (2, 3), and (4, 5).
+    let a: u64 = 0u64
+    while a < 6u64 && count < SC_MAX_PLANES {
+        if active[a] {
+            let b: u64 = a + 1u64
+            while b < 6u64 && count < SC_MAX_PLANES {
+                if active[b] && (a / 2u64) != (b / 2u64) {
+                    let da: f64 = dot_l[a]
+                    let db: f64 = dot_l[b]
+                    let crosses: bool = (da > 0.0f64 && db < 0.0f64) || (da < 0.0f64 && db > 0.0f64)
+                    if crosses {
+                        let pos: u64 = if da > 0.0f64 { a } else { b }
+                        let neg: u64 = if da > 0.0f64 { b } else { a }
+                        let alpha: f64 = -dot_l[neg]
+                        let beta: f64 = dot_l[pos]
+                        let enx: f64 = alpha * nx[pos] + beta * nx[neg]
+                        let eny: f64 = alpha * ny[pos] + beta * ny[neg]
+                        let enz: f64 = alpha * nz[pos] + beta * nz[neg]
+                        let ed: f64 = alpha * nd[pos] + beta * nd[neg]
+                        let elen: f64 = std.f64.sqrt(enx * enx + eny * eny + enz * enz)
+                        let wsum: f64 = alpha + beta
+                        if elen > wsum * SC_SILHOUETTE_MIN_SIN
+                            && std.f64.is_finite(elen)
+                            && std.f64.is_finite(ed)
+                        {
+                            let inv_e: f64 = 1.0f64 / elen
+                            let cand: ShadowPlane = ShadowPlane {
+                                nx: enx * inv_e,
+                                ny: eny * inv_e,
+                                nz: enz * inv_e,
+                                d: ed * inv_e + margin,
+                            }
+                            if sc_plane_is_finite(cand) && !sc_is_duplicate_plane(out, count, cand) {
+                                out[count.to_u64()] = cand
+                                count += 1u32
+                            }
+                        }
+                    }
+                }
+                b += 1u64
+            }
+        }
+        a += 1u64
+    }
+
+    ShadowHull {
+        planes: out,
+        plane_count: count,
+        max_dist_sq: max_dist_sq,
+        valid: true,
+    }
+}
+
+/// Returns `true` when the camera-relative axis-aligned bounding box
+/// `[min_x, max_x] x [min_y, max_y] x [min_z, max_z]` intersects `hull` and may cast
+/// a visible shadow, or `false` when it is provably outside the shadow hull.
+///
+/// Uses an exact `f64` closest-point radial check and positive-vertex (p-vertex) test
+/// against every active plane. Fails open (`true`) whenever `!hull.valid`, `hull`
+/// contains invalid metadata or non-finite planes, or any AABB bound is `NaN`/`Inf`.
+pub fn shadow_hull_test_aabb(
+    hull: ShadowHull,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> bool {
+    if !hull.valid || hull.plane_count > SC_MAX_PLANES {
+        return true
+    }
+    if !std.f64.is_finite(hull.max_dist_sq) || hull.max_dist_sq < 0.0f64 {
+        return true
+    }
+    if !std.f64.is_finite(min_x)
+        || !std.f64.is_finite(min_y)
+        || !std.f64.is_finite(min_z)
+        || !std.f64.is_finite(max_x)
+        || !std.f64.is_finite(max_y)
+        || !std.f64.is_finite(max_z)
+    {
+        return true
+    }
+    let lo_x: f64 = if min_x <= max_x { min_x } else { max_x }
+    let hi_x: f64 = if min_x <= max_x { max_x } else { min_x }
+    let lo_y: f64 = if min_y <= max_y { min_y } else { max_y }
+    let hi_y: f64 = if min_y <= max_y { max_y } else { min_y }
+    let lo_z: f64 = if min_z <= max_z { min_z } else { max_z }
+    let hi_z: f64 = if min_z <= max_z { max_z } else { min_z }
+
+    // Closest point on the AABB to the camera origin (0, 0, 0).
+    let cx: f64 = if 0.0f64 < lo_x { lo_x } else if 0.0f64 > hi_x { hi_x } else { 0.0f64 }
+    let cy: f64 = if 0.0f64 < lo_y { lo_y } else if 0.0f64 > hi_y { hi_y } else { 0.0f64 }
+    let cz: f64 = if 0.0f64 < lo_z { lo_z } else if 0.0f64 > hi_z { hi_z } else { 0.0f64 }
+    let dist_sq: f64 = cx * cx + cy * cy + cz * cz
+    let limit_sq: f64 = hull.max_dist_sq * (1.0f64 + SC_DIST_REL_EPS) + SC_PLANE_EPS
+    if dist_sq > limit_sq {
+        return false
+    }
+
+    let i: u32 = 0u32
+    while i < hull.plane_count {
+        let p: ShadowPlane = hull.planes[i.to_u64()]
+        if !sc_plane_is_finite(p) {
+            return true
+        }
+        let px: f64 = if p.nx >= 0.0f64 { hi_x } else { lo_x }
+        let py: f64 = if p.ny >= 0.0f64 { hi_y } else { lo_y }
+        let pz: f64 = if p.nz >= 0.0f64 { hi_z } else { lo_z }
+        let dist: f64 = p.nx * px + p.ny * py + p.nz * pz + p.d
+        if dist < -SC_PLANE_EPS {
+            return false
+        }
+        i += 1u32
+    }
+    true
+}
+
+/// Returns `true` when the `16x16x16` world chunk section `(sx, sy, sz)` intersects the
+/// camera-relative shadow hull `hull` anchored at `(cam_x, cam_y, cam_z)`.
+///
+/// Subtracts the camera origin in `f64` for precision at large world coordinates and
+/// fails open (`true`) on `!hull.valid` or any non-finite camera coordinate.
+pub fn shadow_hull_test_section(
+    hull: ShadowHull,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+) -> bool {
+    if !hull.valid {
+        return true
+    }
+    if !std.f64.is_finite(cam_x) || !std.f64.is_finite(cam_y) || !std.f64.is_finite(cam_z) {
+        return true
+    }
+    let min_x: f64 = sx.to_f64() * SC_SECTION_EXTENT - cam_x
+    let min_y: f64 = sy.to_f64() * SC_SECTION_EXTENT - cam_y
+    let min_z: f64 = sz.to_f64() * SC_SECTION_EXTENT - cam_z
+    shadow_hull_test_aabb(
+        hull,
+        min_x,
+        min_y,
+        min_z,
+        min_x + SC_SECTION_EXTENT,
+        min_y + SC_SECTION_EXTENT,
+        min_z + SC_SECTION_EXTENT,
+    )
+}
