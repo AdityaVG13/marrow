@@ -556,6 +556,57 @@ public final class MinecraftAdapter26
         Collections.synchronizedMap(new IdentityHashMap<Object, Integer>());
     private volatile int registeredBlockCount;
     private volatile int registeredItemCount;
+    private volatile boolean useOnTargetListenerInstalled;
+    private final ProxyItemFactory.UseOnTargetListener useOnTargetListener26 =
+        new ProxyItemFactory.UseOnTargetListener() {
+            @Override
+            public int onUseOn(
+                int defId, long idHash, ProxyItemFactory.UseOnTarget target, Object useOnContext, int versionTag
+            ) {
+                if (versionTag != HostAbi.MC_26_1_2 || target == null || !target.hasHitPos) {
+                    return 0;
+                }
+                long actorId = 0L;
+                if (target.player != null) {
+                    ServerHandles sh = ensureServerHandles(target.player);
+                    if (sh != null) {
+                        try {
+                            actorId = readEntityId(sh, target.player);
+                        } catch (Throwable t) {
+                            reportHookError("useOnTarget26.player", t);
+                        }
+                    }
+                }
+                long itemHash = idHash;
+                int count = 0;
+                int metaId = ComponentInternBridge.META_ID_EMPTY;
+                Object stack = target.itemStack;
+                if (stack != null) {
+                    ServerHandles sh = ensureServerHandles(stack);
+                    if (sh != null) {
+                        try {
+                            boolean empty = sh.itemStackIsEmpty != null
+                                && (boolean) sh.itemStackIsEmpty.invokeExact(stack);
+                            if (!empty) {
+                                count = sh.itemStackGetCount != null
+                                    ? Math.max(0, (int) sh.itemStackGetCount.invokeExact(stack))
+                                    : 1;
+                            }
+                        } catch (Throwable t) {
+                            reportHookError("useOnTarget26.stack", t);
+                        }
+                    }
+                    if (itemHash == 0L) {
+                        itemHash = jeiItemResolver26.itemHash(stack);
+                    }
+                    metaId = jeiItemResolver26.metaId(stack);
+                }
+                runtime.writeUseOnTarget(
+                    actorId, itemHash, target.pos64(), target.face, target.interactFlags(), count, metaId
+                );
+                return 0;
+            }
+        };
     private volatile ProxyBlockFactory.ProxyChildClassLoader proxyClassLoader;
     private volatile Class<?> proxyBlockClass;
     private volatile Class<?> proxyBlockWaterloggedClass;
@@ -769,6 +820,7 @@ public final class MinecraftAdapter26
         requestDestroyShadowResources(true);
         renderThread = null;
         runtime.setSoundPlayer(null);
+        clearUseOnTargetListener26();
         if (proxyCallbacksInstalled) {
             proxyCallbacksInstalled = false;
             ProxyBlockFactory.setPosResolver(null);
@@ -1984,6 +2036,7 @@ public final class MinecraftAdapter26
         clearPendingDrops();
         this.lastHideGui = -1;
         renderThread = null;
+        clearUseOnTargetListener26();
         detachVesselSuiteReaders();
         runtime.shutdown();
     }
@@ -4062,10 +4115,11 @@ public final class MinecraftAdapter26
             : null;
         boolean sneaking = (player != null && sh != null && sh.entityIsShiftKeyDown != null)
             && (boolean) sh.entityIsShiftKeyDown.invokeExact(player);
+        int extraFlags = isPlayerCreative(sh, player, gameMode) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
         int out = runtime.onBlockEvent(
             isClient, false, HostAbi.EV_BLOCK_BREAK, playerId, dim,
             WorldEventGate.unpackX(pos64), WorldEventGate.unpackY(pos64), WorldEventGate.unpackZ(pos64),
-            0, state, 0, sneaking, null);
+            0, state, 0, sneaking, null, extraFlags);
         if ((out & HostAbi.OUT_CANCEL_EVENT) != 0) {
             return true;
         }
@@ -7755,17 +7809,30 @@ public final class MinecraftAdapter26
         return null;
     }
 
+    private void clearUseOnTargetListener26() {
+        if (useOnTargetListenerInstalled) {
+            useOnTargetListenerInstalled = false;
+            ProxyItemFactory.setUseOnTargetListener(null);
+        }
+    }
+
     @Override
     public void onCommandExec(Object source, String cmd, int tag) {
+        onCommandExecVeto(source, cmd);
+    }
+
+    @Override
+    public boolean onCommandExecVeto(Object source, String command) {
         long senderId = 0L;
         if (source != null) {
             ServerHandles sh = ensureServerHandles(source);
             if (sh != null) {
                 try {
+                    Object css = unwrapCommandSourceStack(source, sh);
                     Object entity = null;
-                    if (sh.clsCommandSourceStack != null && sh.clsCommandSourceStack.isInstance(source)
+                    if (css != null && sh.clsCommandSourceStack != null && sh.clsCommandSourceStack.isInstance(css)
                         && sh.cssGetEntity != null) {
-                        entity = sh.cssGetEntity.invokeExact(source);
+                        entity = sh.cssGetEntity.invokeExact(css);
                     } else if (sh.clsEntity != null && sh.clsEntity.isInstance(source)) {
                         entity = source;
                     }
@@ -7777,7 +7844,170 @@ public final class MinecraftAdapter26
                 }
             }
         }
-        runtime.dispatchCommandExec(senderId, cmd);
+        return runtime.dispatchCommandExec(senderId, command);
+    }
+
+    private Object unwrapCommandSourceStack(Object source, ServerHandles sh) {
+        if (sh.clsCommandSourceStack != null && sh.clsCommandSourceStack.isInstance(source)) {
+            return source;
+        }
+        if (source.getClass().getName().endsWith("ParseResults")) {
+            try {
+                Method getCtx = source.getClass().getMethod("getContext");
+                Object ctx = getCtx.invoke(source);
+                if (ctx != null) {
+                    Method getSrc = ctx.getClass().getMethod("getSource");
+                    return getSrc.invoke(ctx);
+                }
+            } catch (ReflectiveOperationException e) {
+                logOnceInfo("AD26_CMD_SRC_UNWRAP", "ParseResults source lookup failed: " + e);
+                return null;
+            }
+        }
+        return source;
+    }
+
+    @Override
+    public boolean onCombatDamage(Object victim, Object damageSource, float amount) {
+        return handleCombatDamage(victim, null, damageSource, amount);
+    }
+
+    @Override
+    public boolean onCombatDamageServer(Object victim, Object serverLevel, Object damageSource, float amount) {
+        return handleCombatDamage(victim, serverLevel, damageSource, amount);
+    }
+
+    private boolean handleCombatDamage(Object victim, Object serverLevel, Object damageSource, float amount) {
+        if (victim == null) {
+            return false;
+        }
+        ServerHandles sh = ensureServerHandles(victim);
+        if (sh == null && serverLevel != null) {
+            sh = ensureServerHandles(serverLevel);
+        }
+        if (sh == null && damageSource != null) {
+            sh = ensureServerHandles(damageSource);
+        }
+        long victimId = 0L;
+        long attackerId = 0L;
+        long weaponHash = 0L;
+        int flags = 0;
+        try {
+            Object level = serverLevel;
+            if (level == null && sh != null && sh.entityLevel != null
+                && (sh.clsEntity == null || sh.clsEntity.isInstance(victim))) {
+                level = sh.entityLevel.invokeExact(victim);
+            }
+            if (level != null
+                && (isClientSideLevel(sh, level)
+                    || (sh != null && sh.clsClientLevel != null && sh.clsClientLevel.isInstance(level)))) {
+                return false;
+            }
+            if (sh != null) {
+                victimId = readEntityId(sh, victim);
+                Object attacker = null;
+                if (damageSource != null && sh.damageSourceGetEntity != null
+                    && (sh.clsDamageSource == null || sh.clsDamageSource.isInstance(damageSource))) {
+                    attacker = sh.damageSourceGetEntity.invokeExact(damageSource);
+                }
+                if (attacker != null) {
+                    attackerId = readEntityId(sh, attacker);
+                    if (sh.livingGetMainHandItem != null
+                        && (sh.clsLivingEntity == null || sh.clsLivingEntity.isInstance(attacker))) {
+                        Object stack = sh.livingGetMainHandItem.invokeExact(attacker);
+                        weaponHash = jeiItemResolver26.itemHash(stack);
+                        if (stack != null && weaponHash != 0L) {
+                            flags = readCustomEnchantLevel(sh, stack);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            if (t instanceof ThreadDeath) {
+                throw (ThreadDeath) t;
+            }
+            reportHookError("onCombatDamage", t);
+        }
+        return runtime.dispatchCombatDamage(attackerId, victimId, weaponHash, amount, flags);
+    }
+
+    private int readCustomEnchantLevel(ServerHandles sh, Object stack) {
+        if (sh == null || stack == null || sh.itemStackGetEnchantments == null
+            || sh.enchantmentsEntrySet == null || sh.holderUnwrapKey == null || sh.resourceKeyIdentifier == null) {
+            return 0;
+        }
+        try {
+            Object enchs = sh.itemStackGetEnchantments.invokeExact(stack);
+            if (enchs == null) {
+                return 0;
+            }
+            Object setObj = sh.enchantmentsEntrySet.invokeExact(enchs);
+            if (!(setObj instanceof Iterable<?>)) {
+                return 0;
+            }
+            int maxLevel = 0;
+            for (Object entryObj : (Iterable<?>) setObj) {
+                if (!(entryObj instanceof Map.Entry<?, ?>)) {
+                    continue;
+                }
+                Map.Entry<?, ?> entry = (Map.Entry<?, ?>) entryObj;
+                Object holder = entry.getKey();
+                Object val = entry.getValue();
+                if (holder == null || !(val instanceof Number)) {
+                    continue;
+                }
+                Object optObj = sh.holderUnwrapKey.invokeExact(holder);
+                if (!(optObj instanceof Optional<?>) || !((Optional<?>) optObj).isPresent()) {
+                    continue;
+                }
+                Object rk = ((Optional<?>) optObj).get();
+                Object ident = sh.resourceKeyIdentifier.invokeExact(rk);
+                String id = ident != null ? ident.toString() : null;
+                if (id != null && id.indexOf(':') > 0 && !id.startsWith("minecraft:")) {
+                    int lvl = ((Number) val).intValue();
+                    if (lvl > maxLevel) {
+                        maxLevel = lvl;
+                    }
+                }
+            }
+            return Math.max(0, Math.min(255, maxLevel));
+        } catch (Throwable t) {
+            if (t instanceof ThreadDeath) {
+                throw (ThreadDeath) t;
+            }
+            reportHookError("readCustomEnchantLevel", t);
+            return 0;
+        }
+    }
+
+    private boolean isPlayerCreative(ServerHandles sh, Object player, Object gameMode) {
+        if (sh == null) {
+            return false;
+        }
+        try {
+            if (player != null) {
+                if (sh.playerIsCreative != null
+                    && (sh.clsPlayer == null || sh.clsPlayer.isInstance(player))) {
+                    return (boolean) sh.playerIsCreative.invokeExact(player);
+                }
+                if (sh.playerGetAbilities != null && sh.abilitiesInstabuild != null
+                    && (sh.clsPlayer == null || sh.clsPlayer.isInstance(player))) {
+                    Object ab = sh.playerGetAbilities.invokeExact(player);
+                    if (ab != null) {
+                        return (boolean) sh.abilitiesInstabuild.invokeExact(ab);
+                    }
+                }
+            }
+            if (gameMode != null && sh.spgmIsCreative != null) {
+                return (boolean) sh.spgmIsCreative.invokeExact(gameMode);
+            }
+        } catch (Throwable t) {
+            if (t instanceof ThreadDeath) {
+                throw (ThreadDeath) t;
+            }
+            reportHookError("isPlayerCreative", t);
+        }
+        return false;
     }
 
     @Override
@@ -8400,6 +8630,8 @@ public final class MinecraftAdapter26
             }
         });
         proxyCallbacksInstalled = true;
+        ProxyItemFactory.setUseOnTargetListener(useOnTargetListener26);
+        useOnTargetListenerInstalled = true;
         ProxyBlockFactory.setPosResolver(new ProxyBlockFactory.PosResolver() {
             @Override
             public int[] resolve(Object level, Object posOrTile, int versionTag) {
@@ -10529,6 +10761,9 @@ public final class MinecraftAdapter26
         final Class<?> clsLivingEntity;
         final Class<?> clsCommandSourceStack;
         final Class<?> clsHolder;
+        final Class<?> clsPlayer;
+        final Class<?> clsClientLevel;
+        final Class<?> clsDamageSource;
         final MethodHandle commandsPerformPrefixed;
         final MethodHandle loopIsSameThread;
         final Object levelResourceRoot;
@@ -10567,6 +10802,8 @@ public final class MinecraftAdapter26
         final MethodHandle idMapById;
         final MethodHandle registryWrapAsHolder;
         final MethodHandle holderDirect;
+        final MethodHandle holderUnwrapKey;
+        final MethodHandle damageSourceGetEntity;
         final MethodHandle livingAddEffect;
         final MethodHandle livingRemoveEffect;
         final MethodHandle effectCtor5;
@@ -10659,6 +10896,9 @@ public final class MinecraftAdapter26
         final MethodHandle playerContainerMenu;
         final MethodHandle playerInventoryMenu;
         final MethodHandle playerDrop;
+        final MethodHandle playerIsCreative;
+        final MethodHandle playerGetAbilities;
+        final MethodHandle abilitiesInstabuild;
         final MethodHandle spGameModeMethod;
         final MethodHandle gameTypeGetId;
 
@@ -10678,6 +10918,8 @@ public final class MinecraftAdapter26
         final MethodHandle itemStackGetItem;
         final MethodHandle itemStackGetCount;
         final MethodHandle itemStackGetComponentsPatch;
+        final MethodHandle itemStackGetEnchantments;
+        final MethodHandle enchantmentsEntrySet;
         final MethodHandle itemInstanceGetMaxStack;
         final MethodHandle itemGetDefaultMaxStack;
         final Object dataComponentPatchEmpty;
@@ -10685,6 +10927,7 @@ public final class MinecraftAdapter26
 
         final MethodHandle spgmLevel;
         final MethodHandle spgmPlayer;
+        final MethodHandle spgmIsCreative;
         final MethodHandle spgmUseItemOn;
         final Object resConsume;
         final Object resFail;
@@ -10721,6 +10964,9 @@ public final class MinecraftAdapter26
             clsLivingEntity = loadClassOpt(sym, cl, "net/minecraft/world/entity/LivingEntity", diag);
             clsCommandSourceStack = loadClassOpt(sym, cl, cssCls, diag);
             clsHolder = loadClassOpt(sym, cl, "net/minecraft/core/Holder", diag);
+            clsPlayer = loadClassOpt(sym, cl, "net/minecraft/world/entity/player/Player", diag);
+            clsClientLevel = loadClassOpt(sym, cl, "net/minecraft/client/multiplayer/ClientLevel", diag);
+            clsDamageSource = loadClassOpt(sym, cl, "net/minecraft/world/damagesource/DamageSource", diag);
             commandsPerformPrefixed = bindMethod(sym, cl, pub, diag, cmdsCls, "performPrefixedCommand",
                 "(L" + cssCls + ";Ljava/lang/String;)V", false, MT_V_OOO, false);
             loopIsSameThread = bindMethod(sym, cl, pub, diag, "net/minecraft/util/thread/BlockableEventLoop",
@@ -10814,6 +11060,11 @@ public final class MinecraftAdapter26
                 "(Ljava/lang/Object;)L" + holderCls + ";", false, MT_O_OO, false);
             holderDirect = bindMethod(sym, cl, pub, diag, holderCls, "direct",
                 "(Ljava/lang/Object;)L" + holderCls + ";", true, MT_O_O, false);
+            holderUnwrapKey = bindMethod(sym, cl, pub, diag, holderCls, "unwrapKey",
+                "()Ljava/util/Optional;", false, MT_O_O, false);
+            damageSourceGetEntity = bindMethod(sym, cl, pub, diag,
+                "net/minecraft/world/damagesource/DamageSource", "getEntity",
+                "()Lnet/minecraft/world/entity/Entity;", false, MT_O_O, false);
             livingAddEffect = bindMethod(sym, cl, pub, diag, livCls, "addEffect",
                 "(L" + meiCls + ";)Z", false, MT_Z_OO, false);
             livingRemoveEffect = bindMethod(sym, cl, pub, diag, livCls, "removeEffect",
@@ -10881,6 +11132,11 @@ public final class MinecraftAdapter26
             playerDrop = bindMethod(sym, cl, pub, diag, pl, "drop",
                 "(Lnet/minecraft/world/item/ItemStack;Z)Lnet/minecraft/world/entity/item/ItemEntity;",
                 false, MT_O_OOZ, false);
+            playerIsCreative = bindMethod(sym, cl, pub, diag, pl, "isCreative", "()Z", false, MT_Z_O, false);
+            playerGetAbilities = bindMethod(sym, cl, pub, diag, pl, "getAbilities",
+                "()Lnet/minecraft/world/entity/player/Abilities;", false, MT_O_O, false);
+            abilitiesInstabuild = bindGetter(sym, cl, pub, diag,
+                "net/minecraft/world/entity/player/Abilities", "instabuild", false, MT_Z_O, false);
             spGameModeMethod = bindMethod(sym, cl, pub, diag, "net/minecraft/server/level/ServerPlayer",
                 "gameMode", "()Lnet/minecraft/world/level/GameType;", false, MT_O_O, false);
             gameTypeGetId = bindMethod(sym, cl, pub, diag, "net/minecraft/world/level/GameType",
@@ -10915,6 +11171,11 @@ public final class MinecraftAdapter26
             itemStackGetCount = bindMethod(sym, cl, pub, diag, stk, "getCount", "()I", false, MT_I_O, false);
             itemStackGetComponentsPatch = bindMethod(sym, cl, pub, diag, stk, "getComponentsPatch",
                 "()Lnet/minecraft/core/component/DataComponentPatch;", false, MT_O_O, false);
+            itemStackGetEnchantments = bindMethod(sym, cl, pub, diag, stk, "getEnchantments",
+                "()Lnet/minecraft/world/item/enchantment/ItemEnchantments;", false, MT_O_O, false);
+            enchantmentsEntrySet = bindMethod(sym, cl, pub, diag,
+                "net/minecraft/world/item/enchantment/ItemEnchantments", "entrySet",
+                "()Ljava/util/Set;", false, MT_O_O, false);
             itemInstanceGetMaxStack = bindMethod(sym, cl, pub, diag, "net/minecraft/world/item/ItemInstance",
                 "getMaxStackSize", "()I", false, MT_I_O, false);
             itemGetDefaultMaxStack = bindMethod(sym, cl, pub, diag, "net/minecraft/world/item/Item",
@@ -10926,6 +11187,7 @@ public final class MinecraftAdapter26
             String spgm = Mc26PatchPlan.CLS_SERVER_PLAYER_GAME_MODE;
             spgmLevel = bindGetter(sym, cl, spgmPriv, diag, spgm, "level", false, MT_O_O, false);
             spgmPlayer = bindGetter(sym, cl, spgmPriv, diag, spgm, "player", false, MT_O_O, false);
+            spgmIsCreative = bindMethod(sym, cl, pub, diag, spgm, "isCreative", "()Z", false, MT_Z_O, false);
             spgmUseItemOn = bindMethod(sym, cl, pub, diag, spgm, "useItemOn",
                 Mc26PatchPlan.DESC_USE_ITEM_ON, false, MT_O_OOOOOO, false);
             String ir = "net/minecraft/world/InteractionResult";

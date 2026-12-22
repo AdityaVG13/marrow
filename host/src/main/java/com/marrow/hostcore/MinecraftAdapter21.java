@@ -173,6 +173,9 @@ public final class MinecraftAdapter21
     private static final String MOJANG_KEY_MAPPING = "net/minecraft/client/KeyMapping";
     private static final String MOJANG_ABILITIES = "net/minecraft/world/entity/player/Abilities";
     private static final String MOJANG_COMMAND_SOURCE_STACK = "net/minecraft/commands/CommandSourceStack";
+    private static final String MOJANG_DAMAGE_SOURCE = "net/minecraft/world/damagesource/DamageSource";
+    private static final String MOJANG_LEVEL_CHUNK = "net/minecraft/world/level/chunk/LevelChunk";
+    private static final String MOJANG_ITEM_ENCHANTMENTS = "net/minecraft/world/item/enchantment/ItemEnchantments";
     private static final String MOJANG_CLIENT_PACKET_LISTENER =
         "net/minecraft/client/multiplayer/ClientPacketListener";
     private static final String MOJANG_HOLDER = "net/minecraft/core/Holder";
@@ -480,6 +483,52 @@ public final class MinecraftAdapter21
                 }
             }
         };
+    private volatile boolean useOnTargetListenerInstalled;
+    private final ProxyItemFactory.UseOnTargetListener useOnTargetListener21 =
+        new ProxyItemFactory.UseOnTargetListener() {
+            @Override
+            public int onUseOn(
+                int defId, long idHash, ProxyItemFactory.UseOnTarget target, Object useOnContext, int versionTag
+            ) {
+                if (versionTag != HostAbi.MC_1_21_1 || target == null || !target.hasHitPos) {
+                    return 0;
+                }
+                long actorId = 0L;
+                if (target.player != null) {
+                    Handles hnd = ensureHandles(target.player);
+                    if (hnd != null) {
+                        actorId = readEntityId(hnd, target.player);
+                    }
+                }
+                long itemHash = idHash;
+                int count = 0;
+                int metaId = ComponentInternBridge.META_ID_EMPTY;
+                Object stack = target.itemStack;
+                if (stack != null) {
+                    Handles hnd = ensureHandles(stack);
+                    if (hnd != null) {
+                        try {
+                            boolean empty = hnd.mStackEmpty != null && (boolean) hnd.mStackEmpty.invoke(stack);
+                            if (!empty) {
+                                count = hnd.mStackGetCount != null
+                                    ? Math.max(0, (int) hnd.mStackGetCount.invoke(stack))
+                                    : 1;
+                            }
+                        } catch (Throwable t) {
+                            handleInvokeError("useOnTarget21.stack", t);
+                        }
+                    }
+                    if (itemHash == 0L) {
+                        itemHash = jeiItemResolver21.itemHash(stack);
+                    }
+                    metaId = jeiItemResolver21.metaId(stack);
+                }
+                runtime.writeUseOnTarget(
+                    actorId, itemHash, target.pos64(), target.face, target.interactFlags(), count, metaId
+                );
+                return 0;
+            }
+        };
     private volatile ProxyBlockFactory.ProxyChildClassLoader proxyClassLoader;
     private volatile Class<?> proxyBlockClass;
     private volatile Class<?> proxyBlockWaterloggedClass;
@@ -719,6 +768,7 @@ public final class MinecraftAdapter21
         requestDestroyShadowResources(true);
         renderThread = null;
         runtime.setSoundPlayer(null);
+        clearUseOnTargetListener21();
         if (proxyCallbacksInstalled) {
             proxyCallbacksInstalled = false;
             ProxyBlockFactory.setPosResolver(null);
@@ -926,6 +976,7 @@ public final class MinecraftAdapter21
         clearPendingDrops();
         this.lastHideGui = -1;
         renderThread = null;
+        clearUseOnTargetListener21();
         detachVesselSuiteReaders();
         runtime.shutdown();
     }
@@ -1971,6 +2022,15 @@ public final class MinecraftAdapter21
         int cx = 0;
         int cz = 0;
         int dim = 0;
+        if (level == null && chunkOrPos != null && hnd != null && hnd.mChunkGetLevel != null
+            && (hnd.clsChunkPos == null || !hnd.clsChunkPos.isInstance(chunkOrPos))
+            && hnd.mChunkGetLevel.type().parameterType(0).isInstance(chunkOrPos)) {
+            try {
+                level = hnd.mChunkGetLevel.invoke(chunkOrPos);
+            } catch (Throwable t) {
+                handleInvokeError("LevelChunk.getLevel", t);
+            }
+        }
         boolean clientSide = isClientSide(hnd, level);
         if (hnd != null) {
             if (!clientSide && level != null && hnd.clsClientLevel != null && hnd.clsClientLevel.isInstance(level)) {
@@ -2006,7 +2066,9 @@ public final class MinecraftAdapter21
             return;
         }
         ensureServerRuntimeInit();
-        pushServerEvent(kind, 0, cx, cz, dim);
+        if (!pushServerEvent(kind, 0, cx, cz, dim)) {
+            return;
+        }
         long bit = kind == HostAbi.EV_CHUNK_LOAD ? HostAbi.HOOK_CHUNK_LOAD : HostAbi.HOOK_CHUNK_UNLOAD;
         runtime.dispatchIfActive(bit);
     }
@@ -2550,8 +2612,20 @@ public final class MinecraftAdapter21
         return null;
     }
 
+    private void clearUseOnTargetListener21() {
+        if (useOnTargetListenerInstalled) {
+            useOnTargetListenerInstalled = false;
+            ProxyItemFactory.setUseOnTargetListener(null);
+        }
+    }
+
     @Override
     public void onCommandExec(Object source, String cmd, int tag) {
+        onCommandExecVeto(source, cmd);
+    }
+
+    @Override
+    public boolean onCommandExecVeto(Object source, String command) {
         long senderId = 0L;
         if (source != null) {
             Handles hnd = ensureHandles(source);
@@ -2573,7 +2647,156 @@ public final class MinecraftAdapter21
                 }
             }
         }
-        runtime.dispatchCommandExec(senderId, cmd);
+        return runtime.dispatchCommandExec(senderId, command);
+    }
+
+    @Override
+    public boolean onCombatDamage(Object victim, Object damageSource, float amount) {
+        return handleCombatDamage(victim, null, damageSource, amount);
+    }
+
+    @Override
+    public boolean onCombatDamageServer(Object victim, Object serverLevel, Object damageSource, float amount) {
+        return handleCombatDamage(victim, serverLevel, damageSource, amount);
+    }
+
+    private boolean handleCombatDamage(Object victim, Object serverLevel, Object damageSource, float amount) {
+        if (victim == null) {
+            return false;
+        }
+        Handles hnd = ensureHandles(victim);
+        if (hnd == null && serverLevel != null) {
+            hnd = ensureHandles(serverLevel);
+        }
+        if (hnd == null && damageSource != null) {
+            hnd = ensureHandles(damageSource);
+        }
+        Object level = serverLevel;
+        if (level == null && hnd != null && hnd.mEntLevel != null
+            && hnd.mEntLevel.type().parameterType(0).isInstance(victim)) {
+            try {
+                level = hnd.mEntLevel.invoke(victim);
+            } catch (Throwable t) {
+                handleInvokeError("Entity.level", t);
+            }
+        }
+        if (level != null
+            && (isClientSide(hnd, level)
+                || (hnd != null && hnd.clsClientLevel != null && hnd.clsClientLevel.isInstance(level)))) {
+            return false;
+        }
+        long victimId = hnd != null ? readEntityId(hnd, victim) : 0L;
+        Object attacker = null;
+        if (damageSource != null && hnd != null && hnd.mDamageSourceGetEntity != null
+            && hnd.mDamageSourceGetEntity.type().parameterType(0).isInstance(damageSource)) {
+            try {
+                attacker = hnd.mDamageSourceGetEntity.invoke(damageSource);
+            } catch (Throwable t) {
+                handleInvokeError("DamageSource.getEntity", t);
+            }
+        }
+        long attackerId = 0L;
+        long weaponHash = 0L;
+        int flags = 0;
+        if (attacker != null && hnd != null) {
+            attackerId = readEntityId(hnd, attacker);
+            if (hnd.mLivingMainHand != null
+                && (hnd.clsLivingEntity == null || hnd.clsLivingEntity.isInstance(attacker))
+                && hnd.mLivingMainHand.type().parameterType(0).isInstance(attacker)) {
+                try {
+                    Object stack = hnd.mLivingMainHand.invoke(attacker);
+                    weaponHash = readStackItemHash(hnd, stack);
+                    if (stack != null && weaponHash != 0L) {
+                        flags = readCustomEnchantLevel(hnd, stack);
+                    }
+                } catch (Throwable t) {
+                    handleInvokeError("LivingEntity.getMainHandItem", t);
+                }
+            }
+        }
+        return runtime.dispatchCombatDamage(attackerId, victimId, weaponHash, amount, flags);
+    }
+
+    private int readCustomEnchantLevel(Handles hnd, Object stack) {
+        if (hnd == null || stack == null || hnd.mStackGetEnchantments == null
+            || hnd.mEnchantmentsEntrySet == null || hnd.mHolderUnwrapKey == null || hnd.mRkLocation == null) {
+            return 0;
+        }
+        if (!hnd.mStackGetEnchantments.type().parameterType(0).isInstance(stack)) {
+            return 0;
+        }
+        try {
+            Object enchs = hnd.mStackGetEnchantments.invoke(stack);
+            if (enchs == null || !hnd.mEnchantmentsEntrySet.type().parameterType(0).isInstance(enchs)) {
+                return 0;
+            }
+            Object setObj = hnd.mEnchantmentsEntrySet.invoke(enchs);
+            if (!(setObj instanceof Iterable<?>)) {
+                return 0;
+            }
+            int maxLevel = 0;
+            for (Object entryObj : (Iterable<?>) setObj) {
+                if (!(entryObj instanceof Map.Entry<?, ?>)) {
+                    continue;
+                }
+                Map.Entry<?, ?> entry = (Map.Entry<?, ?>) entryObj;
+                Object holder = entry.getKey();
+                Object val = entry.getValue();
+                if (holder == null || !(val instanceof Number)
+                    || !hnd.mHolderUnwrapKey.type().parameterType(0).isInstance(holder)) {
+                    continue;
+                }
+                Object optObj = hnd.mHolderUnwrapKey.invoke(holder);
+                if (!(optObj instanceof Optional<?>) || !((Optional<?>) optObj).isPresent()) {
+                    continue;
+                }
+                Object rk = ((Optional<?>) optObj).get();
+                Object loc = hnd.mRkLocation.invoke(rk);
+                String id = loc != null ? loc.toString() : null;
+                if (id != null && id.indexOf(':') > 0 && !id.startsWith("minecraft:")) {
+                    int lvl = ((Number) val).intValue();
+                    if (lvl > maxLevel) {
+                        maxLevel = lvl;
+                    }
+                }
+            }
+            return Math.max(0, Math.min(255, maxLevel));
+        } catch (Throwable t) {
+            handleInvokeError("readCustomEnchantLevel", t);
+            return 0;
+        }
+    }
+
+    private boolean isPlayerCreative(Handles hnd, Object player, Object gameMode) {
+        if (hnd == null) {
+            return false;
+        }
+        try {
+            if (player != null) {
+                if (hnd.mPlayerIsCreative != null
+                    && hnd.mPlayerIsCreative.type().parameterType(0).isInstance(player)) {
+                    return (boolean) hnd.mPlayerIsCreative.invoke(player);
+                }
+                if (hnd.mSpIsCreative != null
+                    && hnd.mSpIsCreative.type().parameterType(0).isInstance(player)) {
+                    return (boolean) hnd.mSpIsCreative.invoke(player);
+                }
+                if (hnd.mPlayerGetAbilities != null && hnd.gAbInstabuild != null
+                    && hnd.mPlayerGetAbilities.type().parameterType(0).isInstance(player)) {
+                    Object ab = hnd.mPlayerGetAbilities.invoke(player);
+                    if (ab != null && hnd.gAbInstabuild.type().parameterType(0).isInstance(ab)) {
+                        return (boolean) hnd.gAbInstabuild.invoke(ab);
+                    }
+                }
+            }
+            if (gameMode != null && hnd.mSpgmIsCreative != null
+                && hnd.mSpgmIsCreative.type().parameterType(0).isInstance(gameMode)) {
+                return (boolean) hnd.mSpgmIsCreative.invoke(gameMode);
+            }
+        } catch (Throwable t) {
+            handleInvokeError("isPlayerCreative", t);
+        }
+        return false;
     }
 
     private Object unwrapCommandSourceStack(Object source, Handles hnd) {
@@ -2911,6 +3134,9 @@ public final class MinecraftAdapter21
             out = dispatchBlockInteractEvent(
                 hnd, clientSide, playerId, dim, pos64, face, 0, blockState, handOrdinal, sneaking, heldStack);
         } else {
+            int extraFlags = (kind == HostAbi.EV_BLOCK_BREAK && isPlayerCreative(hnd, player, a))
+                ? WorldEventGate.EV_FLAG_CREATIVE
+                : 0;
             out = runtime.onBlockEvent(
                 clientSide,
                 false,
@@ -2924,7 +3150,8 @@ public final class MinecraftAdapter21
                 blockState,
                 handOrdinal,
                 sneaking,
-                heldStack
+                heldStack,
+                extraFlags
             );
         }
         if (kind == HostAbi.EV_BLOCK_BREAK) {
@@ -5312,11 +5539,13 @@ public final class MinecraftAdapter21
     // Small entity/level/event readers
     // -------------------------------------------------------------------------
 
-    private void pushServerEvent(int kind, int mods, int a, int b, int c) {
+    private boolean pushServerEvent(int kind, int mods, int a, int b, int c) {
         HostCoreRuntime.encodeEventRecord(serverEventScratch, 0, kind, mods, a, b, c);
         if (!runtime.tryPushServerEvent(serverEventScratch, 0, serverEventScratch.length)) {
             diag.warn("MC21_SERVER_EVENT_FULL", "Dropped server event kind=" + kind + " dropped=" + runtime.rings().serverEvent.dropped());
+            return false;
         }
+        return true;
     }
 
     private long readEntityId(Handles hnd, Object entity) {
@@ -7338,6 +7567,8 @@ public final class MinecraftAdapter21
             }
         });
         proxyCallbacksInstalled = true;
+        ProxyItemFactory.setUseOnTargetListener(useOnTargetListener21);
+        useOnTargetListenerInstalled = true;
         ProxyBlockFactory.setPosResolver(new ProxyBlockFactory.PosResolver() {
             @Override
             public int[] resolve(Object level, Object posOrTile, int versionTag) {
@@ -8376,8 +8607,8 @@ public final class MinecraftAdapter21
         @Override public void onWorldPre(Object entityRenderer, float partialTick) { runtime.dispatchIfActive(HostAbi.HOOK_WORLD_GBUFFER); }
         @Override public void onFogColor(Object entityRenderer, int rgba) { applyFogOverride(rgba); }
         @Override public void onBeforeDisplayCreate() { diag.info("MC21_BEFORE_DISPLAY", "Before display create"); }
-        @Override public void onChunkLoad(Object chunk) { runtime.dispatchIfActive(HostAbi.HOOK_CHUNK_LOAD); }
-        @Override public void onChunkUnload(Object chunk) { runtime.dispatchIfActive(HostAbi.HOOK_CHUNK_UNLOAD); }
+        @Override public void onChunkLoad(Object chunk) { onChunkEvent(HostAbi.EV_CHUNK_LOAD, null, chunk, HostAbi.MC_1_21_1); }
+        @Override public void onChunkUnload(Object chunk) { onChunkEvent(HostAbi.EV_CHUNK_UNLOAD, null, chunk, HostAbi.MC_1_21_1); }
     }
 
     // -------------------------------------------------------------------------
@@ -8746,6 +8977,8 @@ public final class MinecraftAdapter21
         final MethodHandle gLevelClientSide;
         final MethodHandle mRkLocation;
         final MethodHandle mChunkGetPos;
+        final MethodHandle mChunkGetLevel;
+        final MethodHandle mDamageSourceGetEntity;
         final MethodHandle gChunkPosX;
         final MethodHandle gChunkPosZ;
 
@@ -8778,6 +9011,10 @@ public final class MinecraftAdapter21
         final MethodHandle sAbMayfly;
         final MethodHandle sAbFlying;
         final MethodHandle mAbSetFlySpeed;
+        final MethodHandle gAbInstabuild;
+        final MethodHandle mPlayerIsCreative;
+        final MethodHandle mSpIsCreative;
+        final MethodHandle mSpgmIsCreative;
         final MethodHandle mLivingHealth;
         final MethodHandle gMobEffectsNightVision;
         final MethodHandle gMobEffectsDarkness;
@@ -8794,6 +9031,9 @@ public final class MinecraftAdapter21
         final MethodHandle mRegGetHolderByRl;
         final MethodHandle mRegWrapAsHolder;
         final MethodHandle mHolderDirect;
+        final MethodHandle mHolderUnwrapKey;
+        final MethodHandle mStackGetEnchantments;
+        final MethodHandle mEnchantmentsEntrySet;
         final MethodHandle mLivingMainHand;
         final MethodHandle mLivingOffhand;
         final MethodHandle mPlayerGetInv;
@@ -9182,6 +9422,10 @@ public final class MinecraftAdapter21
                 "()L" + MOJANG_RESOURCE_LOCATION + ";", false);
             mChunkGetPos = a.bindMethod(cl, s, MOJANG_CHUNK_ACCESS, "getPos",
                 "()L" + Mc21PatchPlan.MOJANG_CHUNK_POS + ";", false);
+            mChunkGetLevel = a.bindMethod(cl, s, MOJANG_LEVEL_CHUNK, "getLevel",
+                "()L" + Mc21PatchPlan.MOJANG_LEVEL + ";", false);
+            mDamageSourceGetEntity = a.bindMethod(cl, s, MOJANG_DAMAGE_SOURCE, "getEntity",
+                "()L" + MOJANG_ENTITY + ";", false);
             gChunkPosX = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_CHUNK_POS, "x", false);
             gChunkPosZ = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_CHUNK_POS, "z", false);
 
@@ -9217,6 +9461,10 @@ public final class MinecraftAdapter21
             sAbMayfly = a.bindFieldSetter(cl, s, MOJANG_ABILITIES, "mayfly", false);
             sAbFlying = a.bindFieldSetter(cl, s, MOJANG_ABILITIES, "flying", false);
             mAbSetFlySpeed = a.bindMethod(cl, s, MOJANG_ABILITIES, "setFlyingSpeed", "(F)V", false);
+            gAbInstabuild = a.bindFieldGetter(cl, s, MOJANG_ABILITIES, "instabuild", false);
+            mPlayerIsCreative = a.bindMethod(cl, s, MOJANG_PLAYER, "isCreative", "()Z", false);
+            mSpIsCreative = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_SERVER_PLAYER, "isCreative", "()Z", false);
+            mSpgmIsCreative = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "isCreative", "()Z", false);
 
             mLivingHealth = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getHealth", "()F", false);
             gMobEffectsNightVision = a.bindFieldGetter(cl, s, MOJANG_MOB_EFFECTS, "NIGHT_VISION", true);
@@ -9292,6 +9540,11 @@ public final class MinecraftAdapter21
                 holderDir = findUniquePublicMethod(a.lookup, resolvedHolder, true, false, resolvedHolder, null, Object.class);
             }
             mHolderDirect = holderDir;
+            mHolderUnwrapKey = a.bindMethod(cl, s, MOJANG_HOLDER, "unwrapKey", "()Ljava/util/Optional;", false);
+            mStackGetEnchantments = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_ITEM_STACK, "getEnchantments",
+                "()L" + MOJANG_ITEM_ENCHANTMENTS + ";", false);
+            mEnchantmentsEntrySet = a.bindMethod(cl, s, MOJANG_ITEM_ENCHANTMENTS, "entrySet",
+                "()Ljava/util/Set;", false);
             mLivingMainHand = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getMainHandItem",
                 "()L" + Mc21PatchPlan.MOJANG_ITEM_STACK + ";", false);
             mLivingOffhand = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getOffhandItem",

@@ -200,6 +200,8 @@ public final class MinecraftAdapter17 implements
     private static final String MC_PACKET = "net/minecraft/network/Packet";
     private static final String MC_S3F_CUSTOM_PAYLOAD = "net/minecraft/network/play/server/S3FPacketCustomPayload";
     private static final String MC_VEC3 = "net/minecraft/util/Vec3";
+    private static final String MC_DAMAGE_SOURCE = "net/minecraft/util/DamageSource";
+    private static final String MC_ENCHANTMENT_HELPER = "net/minecraft/enchantment/EnchantmentHelper";
     private static final String MC_ENTITY = "net/minecraft/entity/Entity";
     private static final String MC_ENTITY_LIVING = "net/minecraft/entity/EntityLivingBase";
     private static final String MC_ENTITY_PLAYER = "net/minecraft/entity/player/EntityPlayer";
@@ -509,6 +511,7 @@ public final class MinecraftAdapter17 implements
     private boolean inRegisterContentBatch;
     private boolean creativeTabsDirty;
     private volatile Object creativeTabsSyncedWorld;
+    private volatile boolean useOnTargetListenerInstalled;
     private final Object shadowLock = new Object();
     private volatile ShaderShadowPassDriver shadowDriver;
     private ShaderShadowPassDriver.ShadowGl shadowGl;
@@ -685,6 +688,39 @@ public final class MinecraftAdapter17 implements
             return new int[] { readWorldDimId(world), x, y, z };
         }
     };
+
+    private final ProxyItemFactory.UseOnTargetListener useOnTargetListener17 =
+        new ProxyItemFactory.UseOnTargetListener() {
+            @Override
+            public int onUseOn(
+                int defId, long idHash, ProxyItemFactory.UseOnTarget target, Object useOnContext, int versionTag
+            ) {
+                if (versionTag != HostAbi.MC_1_7_10 || target == null || !target.hasHitPos) {
+                    return 0;
+                }
+                long actorId = 0L;
+                if (target.player != null) {
+                    ensureHandles(target.player.getClass().getClassLoader());
+                    actorId = readEntityId(target.player);
+                }
+                long itemHash = idHash;
+                int count = 0;
+                int metaId = ComponentInternBridge.META_ID_EMPTY;
+                Object stack = target.itemStack;
+                if (stack != null) {
+                    SymHandles sh = ensureHandles(stack.getClass().getClassLoader());
+                    count = Math.max(0, readIntField(sh.stackSize, stack, 0));
+                    if (itemHash == 0L) {
+                        itemHash = jeiItemResolver17.itemHash(stack);
+                    }
+                    metaId = jeiItemResolver17.metaId(stack);
+                }
+                rt.writeUseOnTarget(
+                    actorId, itemHash, target.pos64(), target.face, target.interactFlags(), count, metaId
+                );
+                return 0;
+            }
+        };
 
     private final ProxyBlockFactory.StackCodec stackCodec17 = new ProxyBlockFactory.StackCodec() {
         @Override
@@ -1169,6 +1205,7 @@ public final class MinecraftAdapter17 implements
         requestDestroyShadowResources(true);
         clearPendingDrops();
         this.lastHideGui = -1;
+        clearUseOnTargetListener17();
         detachVesselSuiteReaders();
         rt.shutdown();
         rt.hostFrame().putLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
@@ -4145,6 +4182,27 @@ public final class MinecraftAdapter17 implements
 
     @Override
     public void onNetC2S(Object packet) {
+        dispatchNetC2s(null, 0L, false, packet);
+    }
+
+    @Override
+    public void onCustomPayloadC2sWithHandler(Object handler, Object packet) {
+        Object senderPlayer = null;
+        long senderId = 0L;
+        if (handler != null) {
+            SymHandles sh = ensureHandles(handler.getClass().getClassLoader());
+            if (sh.netPlayerEntity != null && sh.netPlayerEntity.type().parameterType(0).isInstance(handler)) {
+                senderPlayer = readObjField(sh.netPlayerEntity, handler);
+                if (senderPlayer != null) {
+                    ensureHandles(senderPlayer.getClass().getClassLoader());
+                    senderId = readEntityId(senderPlayer);
+                }
+            }
+        }
+        dispatchNetC2s(senderPlayer, senderId, senderPlayer != null, packet);
+    }
+
+    private void dispatchNetC2s(Object senderPlayer, long senderId, boolean hasAuthoritativeSender, Object packet) {
         if (packet != null) {
             SymHandles sh = ensureHandles(packet.getClass().getClassLoader());
             Object chObj = (sh.c17GetChannel != null && sh.c17GetChannel.type().parameterType(0).isInstance(packet))
@@ -4154,7 +4212,9 @@ public final class MinecraftAdapter17 implements
             String channel = VanillaJeiTransferBridge.fromLegacy17WireChannel(rawChannel);
             if (VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(channel)
                 || VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel)) {
-                Object dataObj = invokeObj0(sh.c17GetData, packet);
+                Object dataObj = (sh.c17GetData != null && sh.c17GetData.type().parameterType(0).isInstance(packet))
+                    ? invokeObj0(sh.c17GetData, packet)
+                    : null;
                 byte[] data = HostCoreRuntime.extractRawPayloadBytes(dataObj);
                 if (data != null) {
                     if (!VanillaJeiTransferBridge.isValidLegacy17C2sFrame(rawChannel, data)) {
@@ -4163,7 +4223,9 @@ public final class MinecraftAdapter17 implements
                             "Rejected C17 JEI payload channel='" + rawChannel + "' len=" + data.length
                         );
                     } else {
-                        handleJeiCustomPayloadWithSender(null, 0L, false, channel, data, 0, data.length);
+                        handleJeiCustomPayloadWithSender(
+                            senderPlayer, senderId, hasAuthoritativeSender, channel, data, 0, data.length
+                        );
                     }
                 }
             }
@@ -4171,6 +4233,40 @@ public final class MinecraftAdapter17 implements
         applyServerOut(rt.dispatchIfActive(HostAbi.HOOK_NET_C2S));
         rt.drainServerCommands();
         rt.drainJeiC2sPackets();
+    }
+
+    @Override
+    public void onCustomPayloadS2c17(Object handler, Object packet) {
+        if (packet == null || rt.isDedicatedServer() || rt.isShutdown()) {
+            return;
+        }
+        SymHandles sh = ensureHandles(packet.getClass().getClassLoader());
+        Object chObj = (sh.s3fGetChannel != null && sh.s3fGetChannel.type().parameterType(0).isInstance(packet))
+            ? invokeObj0(sh.s3fGetChannel, packet)
+            : null;
+        String rawChannel = chObj instanceof String ? (String) chObj : null;
+        if (rawChannel == null || rawChannel.isEmpty()) {
+            return;
+        }
+        Object dataObj = (sh.s3fGetData != null && sh.s3fGetData.type().parameterType(0).isInstance(packet))
+            ? invokeObj0(sh.s3fGetData, packet)
+            : null;
+        byte[] data = HostCoreRuntime.extractRawPayloadBytes(dataObj);
+        if (data == null) {
+            return;
+        }
+        if (!VanillaJeiTransferBridge.isValidLegacy17S2cFrame(rawChannel, data)) {
+            diag.warn(
+                "MC17_NET_S2C_INVALID_FRAME",
+                "Rejected S3F payload channel='" + rawChannel + "' len=" + data.length
+            );
+            return;
+        }
+        String channel = VanillaJeiTransferBridge.fromLegacy17WireChannel(rawChannel);
+        if (channel == null || channel.isEmpty()) {
+            return;
+        }
+        rt.enqueueNetS2cLocal(readLocalPlayerEntityId17(), channel, data, 0, data.length);
     }
 
     /** Routes a decoded vanilla JEI custom payload for {@code player} on the server thread. */
@@ -5232,6 +5328,11 @@ public final class MinecraftAdapter17 implements
 
     @Override
     public void onCommandExec(Object source, String cmd, int versionTag) {
+        onCommandExecVeto(source, cmd);
+    }
+
+    @Override
+    public boolean onCommandExecVeto(Object source, String command) {
         if (source != null) {
             ensureHandles(source.getClass().getClassLoader());
         }
@@ -5240,7 +5341,101 @@ public final class MinecraftAdapter17 implements
         if (source != null && (sh.clsEntity == null || sh.clsEntity.isInstance(source))) {
             senderId = readEntityId(source);
         }
-        applyServerOut(rt.dispatchCommandExecRaw(senderId, cmd));
+        int out = rt.dispatchCommandExecRaw(senderId, command);
+        applyServerOut(out);
+        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+    }
+
+    @Override
+    public boolean onCombatDamage(Object victim, Object damageSource, float amount) {
+        if (victim == null) {
+            return false;
+        }
+        SymHandles sh = ensureHandles(victim.getClass().getClassLoader());
+        Object world = readObjField(sh.entWorldObj, victim);
+        if (isWorldRemote(world)) {
+            return false;
+        }
+        long victimId = readEntityId(victim);
+        Object attacker = null;
+        if (damageSource != null && sh.damageSourceGetEntity != null
+            && sh.damageSourceGetEntity.type().parameterType(0).isInstance(damageSource)) {
+            attacker = invokeObj0(sh.damageSourceGetEntity, damageSource);
+        }
+        long attackerId = 0L;
+        long weaponHash = 0L;
+        int flags = 0;
+        if (attacker != null) {
+            attackerId = readEntityId(attacker);
+            if (sh.livingGetHeldItem != null
+                && (sh.clsEntityLiving == null || sh.clsEntityLiving.isInstance(attacker))
+                && sh.livingGetHeldItem.type().parameterType(0).isInstance(attacker)) {
+                Object stack = invokeObj0(sh.livingGetHeldItem, attacker);
+                if (stack != null) {
+                    int count = readIntField(sh.stackSize, stack, 0);
+                    if (count > 0 || sh.stackSize == null) {
+                        weaponHash = jeiItemResolver17.itemHash(stack);
+                        flags = readCustomEnchantLevel17(sh, stack);
+                    }
+                }
+            }
+        }
+        int out = rt.dispatchCombatDamageRaw(attackerId, victimId, weaponHash, amount, flags);
+        applyServerOut(out);
+        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+    }
+
+    private int readCustomEnchantLevel17(SymHandles sh, Object stack) {
+        if (sh.enchantHelperGetLevel == null || stack == null) {
+            return 0;
+        }
+        ProxyEntityFactory.RegisteredEnchantment[] regs = ProxyEntityFactory.registeredEnchantments17();
+        if (regs == null || regs.length == 0) {
+            return 0;
+        }
+        int maxLevel = 0;
+        for (int i = 0; i < regs.length; i++) {
+            ProxyEntityFactory.RegisteredEnchantment reg = regs[i];
+            if (reg == null) {
+                continue;
+            }
+            try {
+                int lvl = (int) sh.enchantHelperGetLevel.invoke(reg.legacySlot, stack);
+                if (lvl > maxLevel) {
+                    maxLevel = lvl;
+                }
+            } catch (Throwable t) {
+                reportInvokeErrorOnce("EnchantmentHelper.getEnchantmentLevel", t);
+                break;
+            }
+        }
+        return Math.max(0, Math.min(255, maxLevel));
+    }
+
+    private boolean isPlayerCreative17(Object player) {
+        if (player == null) {
+            return false;
+        }
+        SymHandles sh = ensureHandles(player.getClass().getClassLoader());
+        if (sh.playerCapabilities != null && sh.capIsCreativeMode != null
+            && sh.playerCapabilities.type().parameterType(0).isInstance(player)) {
+            Object caps = readObjField(sh.playerCapabilities, player);
+            if (caps != null && sh.capIsCreativeMode.type().parameterType(0).isInstance(caps)) {
+                return readBoolField(sh.capIsCreativeMode, caps, false);
+            }
+        }
+        if (sh.mpItemInWorldManager != null && sh.iiwmIsCreative != null
+            && sh.mpItemInWorldManager.type().parameterType(0).isInstance(player)) {
+            Object iiwm = readObjField(sh.mpItemInWorldManager, player);
+            if (iiwm != null && sh.iiwmIsCreative.type().parameterType(0).isInstance(iiwm)) {
+                try {
+                    return (boolean) sh.iiwmIsCreative.invoke(iiwm);
+                } catch (Throwable t) {
+                    reportInvokeErrorOnce("ItemInWorldManager.isCreative", t);
+                }
+            }
+        }
+        return false;
     }
 
     @Override
@@ -5407,6 +5602,7 @@ public final class MinecraftAdapter17 implements
         WorldEventGate gate = rt.worldEventGate();
         gate.enterPlayerDestroy();
         long pos64 = WorldEventGate.packBlockPos(x, y, z);
+        int extraFlags = isPlayerCreative17(player) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
         return applyServerOut(rt.onBlockEvent(
             isWorldRemote(world),
             false,
@@ -5419,7 +5615,8 @@ public final class MinecraftAdapter17 implements
             0,
             0,
             false,
-            null));
+            null,
+            extraFlags));
     }
 
     /** Exits the active player-destroy scope paired with {@link #onPlayerBlockBreak}. */
@@ -5613,10 +5810,13 @@ public final class MinecraftAdapter17 implements
         rt.syncProxyFactories();
         ProxyBlockFactory.setPosResolver(posResolver17);
         ProxyBlockFactory.setStackCodec(stackCodec17);
+        ProxyItemFactory.setUseOnTargetListener(useOnTargetListener17);
+        useOnTargetListenerInstalled = true;
         proxyCallbacksInstalled = true;
     }
 
     private void uninstallProxyCallbacks17() {
+        clearUseOnTargetListener17();
         if (!proxyCallbacksInstalled) {
             return;
         }
@@ -5624,6 +5824,13 @@ public final class MinecraftAdapter17 implements
         ProxyBlockFactory.setPosResolver(null);
         ProxyBlockFactory.setStackCodec(null);
         ProxyBlockFactory.setTileEntityFactory17(null);
+    }
+
+    private void clearUseOnTargetListener17() {
+        if (useOnTargetListenerInstalled) {
+            useOnTargetListenerInstalled = false;
+            ProxyItemFactory.setUseOnTargetListener(null);
+        }
     }
 
     private List<byte[]> ensureAllContentDefsLoaded() {
@@ -8156,20 +8363,13 @@ public final class MinecraftAdapter17 implements
                     }
                 }
             }
-            if (customEffectsFromMcnt) {
-                return -1;
-            }
-            int slot = ProxyEntityFactory.POTION_17_MIN_SLOT + (effectId - ProxyEntityFactory.EFFECT_WIRE_ID_BASE);
-            if (potionTypes != null
-                && slot >= ProxyEntityFactory.POTION_17_MIN_SLOT
-                && slot <= ProxyEntityFactory.POTION_17_MAX_SLOT
-                && slot < potionTypes.length
-                && potionTypes[slot] != null) {
-                return slot;
-            }
             return -1;
         }
-        if (effectId <= 0 || potionTypes == null || effectId >= potionTypes.length || potionTypes[effectId] == null) {
+        if (effectId <= 0
+            || effectId >= ProxyEntityFactory.POTION_17_MIN_SLOT
+            || potionTypes == null
+            || effectId >= potionTypes.length
+            || potionTypes[effectId] == null) {
             return -1;
         }
         return effectId;
@@ -9245,14 +9445,15 @@ public final class MinecraftAdapter17 implements
         MethodHandle playerInventory, playerCapabilities, playerGetEquipped, playerGetFoodStats;
         MethodHandle playerGetGameProfile, playerGetName, playerDropItem;
         MethodHandle playerInvContainer, playerOpenContainer, containerDetectChanges, containerCanInteractWith;
-        MethodHandle c17GetChannel, c17GetData;
+        MethodHandle c17GetChannel, c17GetData, s3fGetChannel, s3fGetData;
+        MethodHandle damageSourceGetEntity, enchantHelperGetLevel;
         MethodHandle profileGetId, profileGetName;
         MethodHandle mpNetHandler, mpSetPosAndUpdate, mpItemInWorldManager, mpSendContainer, mpUpdateHeldItem;
-        MethodHandle iiwmGetGameType, gameTypeGetId, netSetPlayerLoc, netSendPacket, s3fCustomPayloadCtor;
+        MethodHandle iiwmGetGameType, iiwmIsCreative, gameTypeGetId, netPlayerEntity, netSetPlayerLoc, netSendPacket, s3fCustomPayloadCtor;
         MethodHandle clientPlayerSendChat, playerSpAddChat, chatTextCtor, foodGetLevel;
         MethodHandle invMain, invArmor, invCurrentItem, invCurrentItemSet, invCarried, invCarriedSet, invGetCurrentItem;
         MethodHandle invChangedSet;
-        MethodHandle capIsFlyingSet, capAllowFlyingSet, capSetFlySpeed, guiSetClipboard;
+        MethodHandle capIsFlyingSet, capAllowFlyingSet, capSetFlySpeed, capIsCreativeMode, guiSetClipboard;
 
         MethodHandle nbtWriteDataOut, nbtReadDataIn, nbtTrackerCtor, nbtTrackerInfinite;
         Class<?> clsShapedRecipes, clsShapelessRecipes;
@@ -9654,10 +9855,17 @@ public final class MinecraftAdapter17 implements
                 cl, MC_ENTITY_PLAYER_MP, "sendContainerToPlayer", "(L" + MC_CONTAINER + ";)V", false);
             mpUpdateHeldItem = method(cl, MC_ENTITY_PLAYER_MP, "updateHeldItem", "()V", false);
             iiwmGetGameType = method(cl, MC_IIWM, "getGameType", "()L" + MC_GAME_TYPE + ";", false);
+            iiwmIsCreative = method(cl, MC_IIWM, "isCreative", "()Z", false);
             gameTypeGetId = method(cl, MC_GAME_TYPE, "getID", "()I", false);
+            netPlayerEntity = fieldGet(cl, MC_NET_HANDLER, "playerEntity", false);
             netSetPlayerLoc = method(cl, MC_NET_HANDLER, "setPlayerLocation", "(DDDFF)V", false);
             netSendPacket = method(cl, MC_NET_HANDLER, "sendPacket", "(L" + MC_PACKET + ";)V", false);
             s3fCustomPayloadCtor = ctor(cl, MC_S3F_CUSTOM_PAYLOAD, "(Ljava/lang/String;[B)V");
+            s3fGetChannel = method(cl, MC_S3F_CUSTOM_PAYLOAD, "func_149169_c", "()Ljava/lang/String;", false);
+            s3fGetData = method(cl, MC_S3F_CUSTOM_PAYLOAD, "func_149168_d", "()[B", false);
+            damageSourceGetEntity = method(cl, MC_DAMAGE_SOURCE, "getEntity", "()L" + MC_ENTITY + ";", false);
+            enchantHelperGetLevel = method(
+                cl, MC_ENCHANTMENT_HELPER, "getEnchantmentLevel", "(IL" + MC_ITEM_STACK + ";)I", true);
 
             clientPlayerSendChat = method(cl, MC_ENTITY_CLIENT_PLAYER_MP, "sendChatMessage", "(Ljava/lang/String;)V", false);
             playerSpAddChat = method(cl, MC_ENTITY_PLAYER_SP, "addChatComponentMessage", "(L" + MC_ICHAT + ";)V", false);
@@ -9682,6 +9890,7 @@ public final class MinecraftAdapter17 implements
             capIsFlyingSet = fieldSet(cl, MC_CAPABILITIES, "isFlying", false);
             capAllowFlyingSet = fieldSet(cl, MC_CAPABILITIES, "allowFlying", false);
             capSetFlySpeed = method(cl, MC_CAPABILITIES, "setFlySpeed", "(F)V", false);
+            capIsCreativeMode = fieldGet(cl, MC_CAPABILITIES, "isCreativeMode", false);
             guiSetClipboard = method(cl, MC_GUI_SCREEN, "setClipboardString", "(Ljava/lang/String;)V", true);
 
             nbtWriteDataOut = method(cl, MC_NBT_TOOLS, "write", "(L" + MC_NBT_COMPOUND + ";Ljava/io/DataOutput;)V", true);

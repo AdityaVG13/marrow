@@ -65,6 +65,7 @@ public final class HostCoreRuntimeTest {
             testV29VesselShaderUniformsRenderDistAndMrcpAtomic(tmp);
             testV46StageFbosGeomDrawnCommandExecAndInPlaceRebind(tmp);
             testV60ShaderEnvColorsRenderTypeAndEffectHelpers(tmp);
+            testV79CombatDamageNetSendCreativeAndGbufferResolved(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -3534,6 +3535,205 @@ public final class HostCoreRuntimeTest {
             checkEq("a:hi", multi.get(2).id, "v60: unsigned hash 0x8000..01 last (not negative)");
         } finally {
             rt.shutdown();
+        }
+    }
+
+    private static void testV79CombatDamageNetSendCreativeAndGbufferResolved(Path tmp) throws Exception {
+        // 1. dispatchCombatDamage writes mailbox header (u8 flags at 0x56A without clobbering 0x56B..0x56D),
+        //    drains server commands outside lock, sanitizes non-finite amount, and honors OUT_CANCEL_EVENT.
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_COMBAT_DAMAGE | HostAbi.HOOK_COMMAND_EXEC | HostAbi.HOOK_BLOCK_BREAK;
+        final HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v79-rt"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rt.init(0L);
+            OffHeapRegion frame = rt.hostFrame();
+            frame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, (byte) 0x5A);
+            frame.putShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD, (short) 0x3412);
+            final long[] seenActor = { -1L };
+            final long[] seenTarget = { -1L };
+            final long[] seenHash = { -1L };
+            final float[] seenIn = { -1.0f };
+            final float[] seenOut = { -1.0f };
+            final int[] seenFlags = { -1 };
+            final AtomicInteger drainedChat = new AtomicInteger();
+            final AtomicInteger drainedNetSend = new AtomicInteger();
+            rt.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int off, int len) {
+                    if (opcode == HostAbi.CMD_CHAT) {
+                        drainedChat.incrementAndGet();
+                        return true;
+                    }
+                    if (opcode == HostAbi.CMD_NET_SEND) {
+                        drainedNetSend.incrementAndGet();
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            b.onDispatch = new Runnable() {
+                @Override
+                public void run() {
+                    seenActor[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    seenTarget[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+                    seenHash[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+                    seenIn[0] = frame.getFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT);
+                    seenOut[0] = frame.getFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT);
+                    seenFlags[0] = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) & 0xFF;
+                    byte[] cmd = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_CHAT, 0, new byte[] { 'x' }, 0, 1);
+                    rt.rings().serverCmd.tryPush(cmd, 0, cmd.length);
+                }
+            };
+            b.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+            check(rt.dispatchCombatDamage(11L, 22L, 0x123456789ABCDEF0L, 7.5f, 0x0103),
+                "v79: dispatchCombatDamage returns true on OUT_CANCEL_EVENT");
+            checkEq(11L, seenActor[0], "v79: combat actor written to 0x540");
+            checkEq(22L, seenTarget[0], "v79: combat target written to 0x548");
+            checkEq(0x123456789ABCDEF0L, seenHash[0], "v79: combat weapon hash written to 0x550");
+            check(Math.abs(seenIn[0] - 7.5f) < 1.0e-6f, "v79: combat in_amt written to 0x558");
+            check(Math.abs(seenOut[0] - 7.5f) < 1.0e-6f, "v79: combat out_amt initialized to amount at 0x55C");
+            checkEq(0x03, seenFlags[0], "v79: combat flags masked to u8 at 0x56A");
+            checkEq(0x5A, frame.getByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT) & 0xFF,
+                "v79: combat flags write does not clobber drop_count (0x56B)");
+            checkEq(0x3412, frame.getShort(HostAbi.HF_COMBAT_LOOT_TICKS_HELD) & 0xFFFF,
+                "v79: combat flags write does not clobber ticks_held (0x56C)");
+            checkEq(1, drainedChat.get(), "v79: dispatchCombatDamage drained serverCmd outside lock");
+
+            b.nextDispatchRc = 0;
+            check(!rt.dispatchCombatDamage(1L, 2L, 0L, Float.NaN, 0),
+                "v79: dispatchCombatDamage returns false without OUT_CANCEL_EVENT");
+            check(seenIn[0] == 0.0f && seenOut[0] == 0.0f, "v79: NaN damage sanitized to 0.0f");
+
+            // 2. Default bridge dispatcher onCommandExecVeto propagates OUT_CANCEL_EVENT.
+            MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
+            long prevMask = MarrowBridge.activeHooksMask;
+            try {
+                rt.installIntoBridge();
+                MarrowBridge.activeHooksMask = HostAbi.HOOK_COMMAND_EXEC;
+                b.onDispatch = null;
+                b.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+                check(MarrowBridge.onCommandExecVeto(null, "/ember color #38BDF8"),
+                    "v79: default bridge onCommandExecVeto returns true on veto");
+                b.nextDispatchRc = 0;
+                check(!MarrowBridge.onCommandExecVeto(null, "/unknown"),
+                    "v79: default bridge onCommandExecVeto returns false without veto");
+            } finally {
+                rt.uninstallFromBridge();
+                MarrowBridge.dispatcher = prevDisp;
+                MarrowBridge.activeHooksMask = prevMask;
+            }
+
+            // 3. CMD_NET_SEND still notifies serverCommandListener even when JEI C2S packet is drained.
+            final AtomicInteger jeiDrained = new AtomicInteger();
+            rt.setJeiPayloadHandler(new HostCoreRuntime.JeiPayloadHandler() {
+                @Override
+                public boolean onJeiPayload(long senderPlayerId, String channel, byte[] payload, int off, int len) {
+                    jeiDrained.incrementAndGet();
+                    return true;
+                }
+            });
+            byte[] jut = buildJut1Packet(5);
+            check(rt.pushNetC2s(42L, VanillaJeiTransferBridge.UTILITY_CHANNEL, jut, 0, jut.length),
+                "v79: pushNetC2s queued JEI utility packet");
+            byte[] netCmd = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0);
+            check(rt.rings().serverCmd.tryPush(netCmd, 0, netCmd.length), "v79: push CMD_NET_SEND");
+            rt.drainServerCommands();
+            checkEq(1, jeiDrained.get(), "v79: CMD_NET_SEND drained queued JEI packet");
+            checkEq(1, drainedNetSend.get(),
+                "v79: CMD_NET_SEND still forwarded to serverCommandListener when drained > 0");
+
+            // 4. EV_BLOCK_BREAK creative (mods bit 5 = 32, HF_INTERACT_FLAGS bit 2 = 4) & committed
+            //    (mods bit 6 = 64, HF_INTERACT_FLAGS bit 3 = 8); face=5 does not trip creative.
+            while (rt.rings().serverEvent.tryPop() != null) {
+                // Drain prior EV_COMMAND_EXEC records.
+            }
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 9L, 0, 1, 64, 2, 5, null, 0, false, null, 0);
+            byte[] evSurv = rt.rings().serverEvent.tryPop();
+            check(evSurv != null, "v79: survival EV_BLOCK_BREAK pushed");
+            int modsSurv = (evSurv[2] & 0xFF) | ((evSurv[3] & 0xFF) << 8);
+            checkEq(5, modsSurv & 7, "v79: survival face=5 preserved");
+            checkEq(0, modsSurv & HostCoreRuntime.EV_MOD_CREATIVE, "v79: face=5 does not set EV_MOD_CREATIVE");
+            checkEq(0, frame.getInt(HostAbi.HF_INTERACT_FLAGS) & WorldEventGate.EV_FLAG_CREATIVE,
+                "v79: survival break leaves HF_INTERACT_FLAGS creative bit clear");
+
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 9L, 0, 2, 64, 2, 5, null, 1, true, null,
+                WorldEventGate.EV_FLAG_CREATIVE);
+            byte[] evCre = rt.rings().serverEvent.tryPop();
+            check(evCre != null, "v79: creative EV_BLOCK_BREAK pushed");
+            int modsCre = (evCre[2] & 0xFF) | ((evCre[3] & 0xFF) << 8);
+            checkEq(5 | (1 << 3) | (1 << 4) | HostCoreRuntime.EV_MOD_CREATIVE, modsCre,
+                "v79: creative EV_BLOCK_BREAK sets mods bit 5 (32) alongside face/hand/sneak");
+            checkEq(WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE,
+                frame.getInt(HostAbi.HF_INTERACT_FLAGS),
+                "v79: creative EV_BLOCK_BREAK sets HF_INTERACT_FLAGS bit 2 (4)");
+
+            rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 9L, 0, 3, 64, 2, 5, null, 0, false, null,
+                WorldEventGate.EV_FLAG_CREATIVE);
+            byte[] evPlace = rt.rings().serverEvent.tryPop();
+            check(evPlace != null, "v79: EV_BLOCK_PLACE pushed");
+            int modsPlace = (evPlace[2] & 0xFF) | ((evPlace[3] & 0xFF) << 8);
+            checkEq(0, modsPlace & HostCoreRuntime.EV_MOD_CREATIVE,
+                "v79: EV_BLOCK_PLACE never sets EV_MOD_CREATIVE");
+
+            java.lang.reflect.Field fSink = HostCoreRuntime.class.getDeclaredField("blockEventSink");
+            fSink.setAccessible(true);
+            WorldEventGate.EventSink sink = (WorldEventGate.EventSink) fSink.get(rt);
+            sink.onEvent(1L, HostAbi.EV_BLOCK_BREAK, HostAbi.HOOK_BLOCK_BREAK, 9L, 0,
+                WorldEventGate.packBlockPos(4, 64, 2), 2, 0, false, 0, 0, null,
+                WorldEventGate.EV_FLAG_CREATIVE | HostCoreRuntime.EV_FLAG_COMMITTED);
+            byte[] evComm = rt.rings().serverEvent.tryPop();
+            check(evComm != null, "v79: committed EV_BLOCK_BREAK pushed");
+            int modsComm = (evComm[2] & 0xFF) | ((evComm[3] & 0xFF) << 8);
+            checkEq(2 | HostCoreRuntime.EV_MOD_CREATIVE | HostCoreRuntime.EV_MOD_COMMITTED, modsComm,
+                "v79: committed EV_BLOCK_BREAK sets mods bits 5 (32) and 6 (64)");
+            checkEq(WorldEventGate.EV_FLAG_CREATIVE | HostCoreRuntime.EV_FLAG_COMMITTED,
+                frame.getInt(HostAbi.HF_INTERACT_FLAGS),
+                "v79: committed EV_BLOCK_BREAK sets HF_INTERACT_FLAGS bits 2 (4) and 3 (8)");
+
+            // 5. writeUseOnTarget writes pos64, face, interactFlags, actor, hash, and HF_HELD_STACK meta_id.
+            long pos64 = ProxyItemFactory.UseOnTarget.packPos64(10, 70, -20);
+            rt.writeUseOnTarget(55L, 0xCAFEBABEL, pos64, 4, 3, 2, 777);
+            checkEq(55L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "v79: writeUseOnTarget actor");
+            checkEq(0xCAFEBABEL, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "v79: writeUseOnTarget hash");
+            checkEq(pos64, frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64), "v79: writeUseOnTarget pos64");
+            checkEq(4, frame.getInt(HostAbi.HF_CLICKED_FACE), "v79: writeUseOnTarget face");
+            checkEq(3, frame.getInt(HostAbi.HF_INTERACT_FLAGS), "v79: writeUseOnTarget interactFlags");
+            checkEq(0xCAFEBABEL, frame.getLong(HostAbi.HF_HELD_STACK), "v79: writeUseOnTarget HF_HELD_STACK hash");
+            checkEq(2, frame.getInt(HostAbi.HF_HELD_STACK + 8L), "v79: writeUseOnTarget HF_HELD_STACK count");
+            checkEq(777, frame.getInt(HostAbi.HF_HELD_STACK + 12L), "v79: writeUseOnTarget HF_HELD_STACK meta_id");
+        } finally {
+            rt.shutdown();
+        }
+
+        // 6. NativeShaderBridge sync marks stagePrograms fullyResolved=true; manual 8-arg stays sparse (false);
+        //    re-applying setGbufferShaderPrograms with same gbufferFbo resets hasShaderStageFbos.
+        MockBackend bs = new MockBackend();
+        HostCoreRuntime rts = new HostCoreRuntime(bs, tmp.resolve("v79-sh"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rts.setGbufferGlCallbacksForTest(new StubGl());
+            rts.init(0x1234L);
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED] = 44;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES] = 0;
+            bs.shaderStateResponse = NativeShaderBridge.ShaderState.encode(true, 1024, 12, 0, 0, progs);
+            rts.onFrameBegin(null);
+            rts.onShaderFrameBegin(rts.hostFrame().address());
+            check(rts.gbufferBridge().isStageProgramsFullyResolved(),
+                "v79: NativeShaderBridge sync sets stagePrograms fullyResolved=true");
+            checkEq(0, rts.gbufferBridge().getResolvedProgramId(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES),
+                "v79: zero-entry entities stage does not fall back to parent when fullyResolved=true");
+            rts.onShaderFrameEnd();
+
+            java.lang.reflect.Field fHasFbos = HostCoreRuntime.class.getDeclaredField("hasShaderStageFbos");
+            fHasFbos.setAccessible(true);
+            fHasFbos.setBoolean(rts, true);
+            rts.setGbufferShaderPrograms(true, progs, 12, 0, 1024, 0, 0, 0);
+            check(!rts.gbufferBridge().isStageProgramsFullyResolved(),
+                "v79: manual 8-arg setGbufferShaderPrograms preserves sparse fullyResolved=false");
+            check(!fHasFbos.getBoolean(rts),
+                "v79: setGbufferShaderPrograms resets hasShaderStageFbos even when gbufferFbo matches");
+        } finally {
+            rts.shutdown();
         }
     }
 

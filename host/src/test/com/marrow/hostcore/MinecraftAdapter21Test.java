@@ -105,6 +105,7 @@ public final class MinecraftAdapter21Test {
         testPackRepositoryWrapExecution();
         testV46DefaultsKnownPackRemoveVetoAndEffectSync();
         testV60FogSkyEffectsAndBlockInteractDefId();
+        testV79CommandVetoCombatChunkUseOnAndCreative();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -5248,6 +5249,351 @@ public final class MinecraftAdapter21Test {
             }
         } finally {
             ProxyEntityFactory.resetForTest();
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class V79Rl21 {
+        public final String id;
+        public V79Rl21(String id) { this.id = id; }
+        @Override public String toString() { return id; }
+    }
+    public static final class V79Rk21 {
+        public final V79Rl21 loc;
+        public V79Rk21(String id) { this.loc = new V79Rl21(id); }
+        public V79Rl21 location() { return loc; }
+    }
+    public static final class V79Holder21 {
+        public final V79Rk21 key;
+        public V79Holder21(String id) { this.key = new V79Rk21(id); }
+        public java.util.Optional<V79Rk21> unwrapKey() { return java.util.Optional.of(key); }
+    }
+    public static final class V79Enchs21 {
+        public final Map<V79Holder21, Integer> map = new LinkedHashMap<V79Holder21, Integer>();
+        public java.util.Set<Map.Entry<V79Holder21, Integer>> entrySet() { return map.entrySet(); }
+    }
+    public static final class V79Item21 {}
+    public static final class V79Patch21 {
+        public final boolean empty;
+        public V79Patch21(boolean empty) { this.empty = empty; }
+        public boolean isEmpty() { return empty; }
+    }
+    public static final class V79Stack21 {
+        public final V79Item21 item;
+        public final int count;
+        public final V79Enchs21 enchs = new V79Enchs21();
+        public final V79Patch21 patch;
+        public V79Stack21(V79Item21 item, int count, V79Patch21 patch) {
+            this.item = item; this.count = count; this.patch = patch;
+        }
+        public boolean isEmpty() { return count <= 0 || item == null; }
+        public V79Item21 getItem() { return item; }
+        public int getCount() { return count; }
+        public V79Enchs21 getEnchantments() { return enchs; }
+        public V79Patch21 getComponentsPatch() { return patch; }
+    }
+    public static final class V79Level21 {
+        public final boolean isClientSide;
+        public final V79Rk21 dim;
+        public V79Level21(boolean client, String dim) { this.isClientSide = client; this.dim = new V79Rk21(dim); }
+        public V79Rk21 dimension() { return dim; }
+    }
+    public static final class V79Ent21 {
+        public final int id;
+        public final V79Level21 level;
+        public V79Stack21 mainHand;
+        public boolean sneaking;
+        public boolean creative;
+        public V79Ent21(int id, V79Level21 level) { this.id = id; this.level = level; }
+        public int getId() { return id; }
+        public V79Level21 level() { return level; }
+        public V79Stack21 getMainHandItem() { return mainHand; }
+        public boolean isShiftKeyDown() { return sneaking; }
+        public boolean isCreative() { return creative; }
+    }
+    public static final class V79Dmg21 {
+        public final V79Ent21 ent;
+        public V79Dmg21(V79Ent21 ent) { this.ent = ent; }
+        public V79Ent21 getEntity() { return ent; }
+    }
+    public static final class V79ChunkPos21 {
+        public final int x;
+        public final int z;
+        public V79ChunkPos21(int x, int z) { this.x = x; this.z = z; }
+    }
+    public static final class V79Chunk21 {
+        public final V79ChunkPos21 pos;
+        public final V79Level21 level;
+        public V79Chunk21(int x, int z, V79Level21 level) { this.pos = new V79ChunkPos21(x, z); this.level = level; }
+        public V79ChunkPos21 getPos() { return pos; }
+        public V79Level21 getLevel() { return level; }
+    }
+    public enum V79Hand21 { MAIN_HAND, OFF_HAND }
+    public static final class V79Dir21 {
+        public final int d;
+        public V79Dir21(int d) { this.d = d; }
+        public int get3DDataValue() { return d; }
+    }
+    public static final class V79Uoc21 {
+        public final V79Level21 lvl;
+        public final V79Ent21 player;
+        public final V46Pos21 pos;
+        public final V79Dir21 face;
+        public final V79Hand21 hand;
+        public final V79Stack21 stack;
+        public V79Uoc21(V79Level21 lvl, V79Ent21 player, V46Pos21 pos, V79Dir21 face, V79Hand21 hand, V79Stack21 stack) {
+            this.lvl = lvl; this.player = player; this.pos = pos; this.face = face; this.hand = hand; this.stack = stack;
+        }
+        public V79Level21 getLevel() { return lvl; }
+        public V79Ent21 getPlayer() { return player; }
+        public V46Pos21 getClickedPos() { return pos; }
+        public V79Dir21 getClickedFace() { return face; }
+        public V79Hand21 getHand() { return hand; }
+        public V79Stack21 getItemInHand() { return stack; }
+    }
+    public static final class V79Spgm21 {
+        public final V79Level21 level;
+        public final V79Ent21 player;
+        public V79Spgm21(V79Level21 level, V79Ent21 player) { this.level = level; this.player = player; }
+    }
+    public static final class V79ItemReg21 {
+        public static final V79ItemReg21 ITEM = new V79ItemReg21();
+        public final Map<Object, V79Rl21> keys = new HashMap<Object, V79Rl21>();
+        public V79Rl21 getKey(Object o) { return keys.get(o); }
+    }
+    public static final class V79Css21 {
+        public final V79Ent21 ent;
+        public V79Css21(V79Ent21 ent) { this.ent = ent; }
+        public V79Ent21 getEntity() { return ent; }
+    }
+    public static final class V79CmdCtx21 {
+        public final Object src;
+        public V79CmdCtx21(Object src) { this.src = src; }
+        public Object getSource() { return src; }
+    }
+    public static final class V79ParseResults {
+        public final V79CmdCtx21 ctx;
+        public V79ParseResults(Object src) { this.ctx = new V79CmdCtx21(src); }
+        public V79CmdCtx21 getContext() { return ctx; }
+    }
+
+    private static void testV79CommandVetoCombatChunkUseOnAndCreative() throws Exception {
+        List<RawEntry> es = new ArrayList<RawEntry>();
+        es.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V79Level21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_LEVEL, iname(V79Level21.class)));
+        es.add(rawClass("net/minecraft/resources/ResourceLocation", iname(V79Rl21.class)));
+        es.add(rawClass("net/minecraft/resources/ResourceKey", iname(V79Rk21.class)));
+        es.add(rawClass("net/minecraft/core/Holder", iname(V79Holder21.class)));
+        es.add(rawClass("net/minecraft/world/item/enchantment/ItemEnchantments", iname(V79Enchs21.class)));
+        es.add(rawClass("net/minecraft/world/item/Item", iname(V79Item21.class)));
+        es.add(rawClass("net/minecraft/core/component/DataComponentPatch", iname(V79Patch21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_ITEM_STACK, iname(V79Stack21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, iname(V79ItemReg21.class)));
+        es.add(rawClass("net/minecraft/core/Registry", iname(V79ItemReg21.class)));
+        es.add(rawClass("net/minecraft/world/entity/Entity", iname(V79Ent21.class)));
+        es.add(rawClass("net/minecraft/world/entity/LivingEntity", iname(V79Ent21.class)));
+        es.add(rawClass("net/minecraft/world/entity/player/Player", iname(V79Ent21.class)));
+        es.add(rawClass("net/minecraft/world/damagesource/DamageSource", iname(V79Dmg21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_CHUNK_POS, iname(V79ChunkPos21.class)));
+        es.add(rawClass("net/minecraft/world/level/chunk/ChunkAccess", iname(V79Chunk21.class)));
+        es.add(rawClass("net/minecraft/world/level/chunk/LevelChunk", iname(V79Chunk21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK_POS, iname(V46Pos21.class)));
+        es.add(rawClass("net/minecraft/core/Direction", iname(V79Dir21.class)));
+        es.add(rawClass("net/minecraft/world/item/context/UseOnContext", iname(V79Uoc21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, iname(V79Spgm21.class)));
+        es.add(rawClass("net/minecraft/commands/CommandSourceStack", iname(V79Css21.class)));
+        es.add(rawField(Mc21PatchPlan.MOJANG_LEVEL, "isClientSide", "isClientSide", "Z"));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "dimension", "()Lnet/minecraft/resources/ResourceKey;", "dimension", "()" + ldesc(V79Rk21.class)));
+        es.add(rawMethod("net/minecraft/resources/ResourceKey", "location", "()Lnet/minecraft/resources/ResourceLocation;", "location", "()" + ldesc(V79Rl21.class)));
+        es.add(rawMethod("net/minecraft/core/Holder", "unwrapKey", "()Ljava/util/Optional;", "unwrapKey", "()Ljava/util/Optional;"));
+        es.add(rawMethod("net/minecraft/world/item/enchantment/ItemEnchantments", "entrySet", "()Ljava/util/Set;", "entrySet", "()Ljava/util/Set;"));
+        es.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "ITEM", "ITEM", ldesc(V79ItemReg21.class)));
+        es.add(rawMethod("net/minecraft/core/Registry", "getKey", "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", "getKey", "(Ljava/lang/Object;)" + ldesc(V79Rl21.class)));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "isEmpty", "()Z", "isEmpty", "()Z"));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getItem", "()Lnet/minecraft/world/item/Item;", "getItem", "()" + ldesc(V79Item21.class)));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getCount", "()I", "getCount", "()I"));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getEnchantments", "()Lnet/minecraft/world/item/enchantment/ItemEnchantments;", "getEnchantments", "()" + ldesc(V79Enchs21.class)));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getComponentsPatch", "()Lnet/minecraft/core/component/DataComponentPatch;", "getComponentsPatch", "()" + ldesc(V79Patch21.class)));
+        es.add(rawMethod("net/minecraft/core/component/DataComponentPatch", "isEmpty", "()Z", "isEmpty", "()Z"));
+        es.add(rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I"));
+        es.add(rawMethod("net/minecraft/world/entity/Entity", "level", "()Lnet/minecraft/world/level/Level;", "level", "()" + ldesc(V79Level21.class)));
+        es.add(rawMethod("net/minecraft/world/entity/Entity", "isShiftKeyDown", "()Z", "isShiftKeyDown", "()Z"));
+        es.add(rawMethod("net/minecraft/world/entity/LivingEntity", "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;", "getMainHandItem", "()" + ldesc(V79Stack21.class)));
+        es.add(rawMethod("net/minecraft/world/entity/player/Player", "isCreative", "()Z", "isCreative", "()Z"));
+        es.add(rawMethod("net/minecraft/world/damagesource/DamageSource", "getEntity", "()Lnet/minecraft/world/entity/Entity;", "getEntity", "()" + ldesc(V79Ent21.class)));
+        es.add(rawMethod("net/minecraft/world/level/chunk/ChunkAccess", "getPos", "()Lnet/minecraft/world/level/ChunkPos;", "getPos", "()" + ldesc(V79ChunkPos21.class)));
+        es.add(rawMethod("net/minecraft/world/level/chunk/LevelChunk", "getLevel", "()Lnet/minecraft/world/level/Level;", "getLevel", "()" + ldesc(V79Level21.class)));
+        es.add(rawField(Mc21PatchPlan.MOJANG_CHUNK_POS, "x", "x", "I"));
+        es.add(rawField(Mc21PatchPlan.MOJANG_CHUNK_POS, "z", "z", "I"));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_POS, "asLong", "()J", "asLong", "()J"));
+        es.add(rawMethod("net/minecraft/core/Direction", "get3DDataValue", "()I", "get3DDataValue", "()I"));
+        es.add(rawMethod("net/minecraft/world/item/context/UseOnContext", "getLevel", "()Lnet/minecraft/world/level/Level;", "getLevel", "()" + ldesc(V79Level21.class)));
+        es.add(rawMethod("net/minecraft/world/item/context/UseOnContext", "getPlayer", "()Lnet/minecraft/world/entity/player/Player;", "getPlayer", "()" + ldesc(V79Ent21.class)));
+        es.add(rawMethod("net/minecraft/world/item/context/UseOnContext", "getClickedPos", "()Lnet/minecraft/core/BlockPos;", "getClickedPos", "()" + ldesc(V46Pos21.class)));
+        es.add(rawMethod("net/minecraft/world/item/context/UseOnContext", "getClickedFace", "()Lnet/minecraft/core/Direction;", "getClickedFace", "()" + ldesc(V79Dir21.class)));
+        es.add(rawMethod("net/minecraft/world/item/context/UseOnContext", "getHand", "()Lnet/minecraft/world/InteractionHand;", "getHand", "()" + ldesc(V79Hand21.class)));
+        es.add(rawMethod("net/minecraft/world/item/context/UseOnContext", "getItemInHand", "()Lnet/minecraft/world/item/ItemStack;", "getItemInHand", "()" + ldesc(V79Stack21.class)));
+        es.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "level", "level", ldesc(V79Level21.class)));
+        es.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "player", "player", ldesc(V79Ent21.class)));
+        es.add(rawMethod("net/minecraft/commands/CommandSourceStack", "getEntity", "()Lnet/minecraft/world/entity/Entity;", "getEntity", "()" + ldesc(V79Ent21.class)));
+        byte[] mv = buildMvmap(HostAbi.MC_1_21_1, es);
+
+        Path tmp = Files.createTempDirectory("marrow-ad21-v79-");
+        MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
+        MarrowBridge.Hooks17 prevHooks17 = MarrowBridge.hooks17;
+        long prevMask = MarrowBridge.activeHooksMask;
+        try {
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_COMMAND_EXEC | HostAbi.HOOK_COMBAT_DAMAGE | HostAbi.HOOK_ITEM_ACTION
+                | HostAbi.HOOK_CHUNK_LOAD | HostAbi.HOOK_CHUNK_UNLOAD | HostAbi.HOOK_BLOCK_BREAK;
+            final AtomicInteger cmdCancel = new AtomicInteger();
+            final AtomicInteger combatCalls = new AtomicInteger();
+            final AtomicInteger chunkCalls = new AtomicInteger();
+            final long[] combatSeen = new long[3];
+            final int[] combatFlags = new int[1];
+            final long[] useOnPos = new long[1];
+            final int[] useOnFace = new int[1];
+            final int[] useOnFlags = new int[1];
+            final int[] useOnMeta = new int[1];
+            b.onDispatch = new MockBackend.DispatchCallback() {
+                @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                    if (hookBit == HostAbi.HOOK_COMMAND_EXEC) {
+                        return cmdCancel.get();
+                    }
+                    if (hookBit == HostAbi.HOOK_COMBAT_DAMAGE) {
+                        combatCalls.incrementAndGet();
+                        combatSeen[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                        combatSeen[1] = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+                        combatSeen[2] = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+                        combatFlags[0] = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) & 0xFF;
+                        return HostAbi.OUT_CANCEL_EVENT;
+                    }
+                    if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+                        useOnPos[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                        useOnFace[0] = frame.getInt(HostAbi.HF_CLICKED_FACE);
+                        useOnFlags[0] = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+                        useOnMeta[0] = frame.getInt(HostAbi.HF_HELD_STACK + 12L);
+                    }
+                    if (hookBit == HostAbi.HOOK_CHUNK_LOAD || hookBit == HostAbi.HOOK_CHUNK_UNLOAD) {
+                        chunkCalls.incrementAndGet();
+                    }
+                    return 0;
+                }
+            };
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("rt"), HostAbi.MC_1_21_1, true, false, false,
+                256L, 1024L, 1024L, new HostDiagRing());
+            try {
+                rt.loadMappings(mv);
+                rt.init(0L);
+                MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+                ad.install();
+                try {
+                    V79Level21 srvLvl = new V79Level21(false, "minecraft:the_nether");
+                    V79Level21 cliLvl = new V79Level21(true, "minecraft:overworld");
+                    V79Ent21 attacker = new V79Ent21(101, srvLvl);
+                    V79Ent21 victim = new V79Ent21(202, srvLvl);
+                    V79Ent21 cliVictim = new V79Ent21(203, cliLvl);
+                    V79Item21 item = new V79Item21();
+                    V79ItemReg21.ITEM.keys.put(item, new V79Rl21("ember:greatsword"));
+                    V79Patch21 patch = new V79Patch21(false);
+                    V79Stack21 stack = new V79Stack21(item, 1, patch);
+                    stack.enchs.map.put(new V79Holder21("minecraft:sharpness"), Integer.valueOf(5));
+                    stack.enchs.map.put(new V79Holder21("ember:scorching"), Integer.valueOf(2));
+                    attacker.mainHand = stack;
+
+                    // 1. onCommandExecVeto
+                    cmdCancel.set(HostAbi.OUT_CANCEL_EVENT);
+                    check(ad.onCommandExecVeto(new V79ParseResults(new V79Css21(attacker)), "/ember color #38BDF8"),
+                        "v79-21: onCommandExecVeto true on veto");
+                    cmdCancel.set(0);
+                    check(!ad.onCommandExecVeto(new V79ParseResults(new V79Css21(attacker)), "/nope"),
+                        "v79-21: onCommandExecVeto false without veto");
+
+                    // 2. onCombatDamage
+                    check(!ad.onCombatDamage(null, new V79Dmg21(attacker), 4.0f), "v79-21: null victim -> false");
+                    check(!ad.onCombatDamage(cliVictim, new V79Dmg21(attacker), 4.0f), "v79-21: client level -> false");
+                    check(!ad.onCombatDamageServer(victim, cliLvl, new V79Dmg21(attacker), 4.0f),
+                        "v79-21: client serverLevel arg -> false");
+                    checkEq(0, combatCalls.get(), "v79-21: skipped null/client combat");
+                    check(ad.onCombatDamage(victim, new V79Dmg21(attacker), 8.0f), "v79-21: server combat veto -> true");
+                    checkEq(101L, combatSeen[0], "v79-21: attackerId == 101");
+                    checkEq(202L, combatSeen[1], "v79-21: victimId == 202");
+                    checkEq(Xxh64.hash("ember:greatsword"), combatSeen[2], "v79-21: weaponHash matches");
+                    checkEq(2, combatFlags[0], "v79-21: custom enchant level 2 extracted (ignoring vanilla)");
+
+                    // 3. Fallback FogBridgeHooks.onChunkLoad/Unload pushes EventRecord with (cx, cz, dim)
+                    while (rt.rings().serverEvent.tryPop() != null) {
+                        // drain prior events
+                    }
+                    chunkCalls.set(0);
+                    MarrowBridge.hooks17.onChunkLoad(new V79Chunk21(-3, 7, srvLvl));
+                    byte[] cEv = rt.rings().serverEvent.tryPop();
+                    check(cEv != null, "v79-21: fallback onChunkLoad pushed EventRecord");
+                    checkEq(HostAbi.EV_CHUNK_LOAD, (cEv[0] & 0xFF) | ((cEv[1] & 0xFF) << 8), "v79-21: EV_CHUNK_LOAD");
+                    checkEq(-3, Xxh64.le32(cEv, 4), "v79-21: chunk cx == -3");
+                    checkEq(7, Xxh64.le32(cEv, 8), "v79-21: chunk cz == 7");
+                    checkEq(-1, Xxh64.le32(cEv, 12), "v79-21: chunk dim == -1 (nether)");
+                    checkEq(1, chunkCalls.get(), "v79-21: HOOK_CHUNK_LOAD dispatched");
+
+                    // 4. Full serverEvent ring skips HOOK_CHUNK_LOAD/UNLOAD dispatch
+                    byte[] filler = new byte[16];
+                    while (rt.rings().serverEvent.tryPush(filler, 0, filler.length)) {
+                        // fill ring completely
+                    }
+                    ad.onChunkEvent(HostAbi.EV_CHUNK_UNLOAD, srvLvl, new V79ChunkPos21(4, 5), HostAbi.MC_1_21_1);
+                    checkEq(1, chunkCalls.get(), "v79-21: ring-full skipped HOOK_CHUNK_UNLOAD dispatch");
+                    while (rt.rings().serverEvent.tryPop() != null) {
+                        // drain filler
+                    }
+
+                    // 5. UseOnTargetListener writes pos64/face/interactFlags right before HOOK_ITEM_ACTION
+                    attacker.sneaking = true;
+                    long expectedPos = ProxyItemFactory.UseOnTarget.packPos64(-8, 72, 19);
+                    V79Uoc21 uoc = new V79Uoc21(srvLvl, attacker, new V46Pos21(expectedPos),
+                        new V79Dir21(5), V79Hand21.OFF_HAND, stack);
+                    ProxyItemFactory.dispatchItemUseOn(0, uoc, HostAbi.MC_1_21_1, Object.class);
+                    checkEq(expectedPos, useOnPos[0], "v79-21: useOn pos64 written");
+                    checkEq(5, useOnFace[0], "v79-21: useOn face == 5");
+                    checkEq(3, useOnFlags[0], "v79-21: useOn flags == sneaking|offhand (3)");
+                    check(useOnMeta[0] != ComponentInternBridge.META_ID_EMPTY, "v79-21: non-empty patch interned to meta_id");
+                    V79Stack21 emptyPatchStack = new V79Stack21(item, 1, new V79Patch21(true));
+                    V79Uoc21 uocEmpty = new V79Uoc21(srvLvl, attacker, new V46Pos21(expectedPos),
+                        new V79Dir21(5), V79Hand21.MAIN_HAND, emptyPatchStack);
+                    ProxyItemFactory.dispatchItemUseOn(0, uocEmpty, HostAbi.MC_1_21_1, Object.class);
+                    checkEq(ComponentInternBridge.META_ID_EMPTY, useOnMeta[0], "v79-21: empty patch yields META_ID_EMPTY");
+
+                    // 6. EV_BLOCK_BREAK creative flag
+                    attacker.creative = true;
+                    ad.onBlockEvent(HostAbi.EV_BLOCK_BREAK, new V79Spgm21(srvLvl, attacker),
+                        new V46Pos21(WorldEventGate.packBlockPos(1, 64, 1)), null, null, HostAbi.MC_1_21_1);
+                    byte[] brk = rt.rings().serverEvent.tryPop();
+                    check(brk != null, "v79-21: EV_BLOCK_BREAK emitted");
+                    int brkMods = (brk[2] & 0xFF) | ((brk[3] & 0xFF) << 8);
+                    checkEq(HostCoreRuntime.EV_MOD_CREATIVE, brkMods & HostCoreRuntime.EV_MOD_CREATIVE,
+                        "v79-21: creative break sets EV_MOD_CREATIVE (32)");
+                    checkEq(WorldEventGate.EV_FLAG_CREATIVE,
+                        rt.hostFrame().getInt(HostAbi.HF_INTERACT_FLAGS) & WorldEventGate.EV_FLAG_CREATIVE,
+                        "v79-21: creative break sets HF_INTERACT_FLAGS creative bit (4)");
+
+                    // 7. Uninstall clears UseOnTargetListener
+                    ad.uninstall();
+                    long sentinel = ProxyItemFactory.UseOnTarget.packPos64(2, 3, 4);
+                    rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_POS64, sentinel);
+                    ProxyItemFactory.dispatchItemUseOn(0, uoc, HostAbi.MC_1_21_1, Object.class);
+                    checkEq(sentinel, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_POS64),
+                        "v79-21: uninstall cleared UseOnTargetListener");
+                } finally {
+                    ad.uninstall();
+                }
+            } finally {
+                rt.shutdown();
+            }
+        } finally {
+            V79ItemReg21.ITEM.keys.clear();
+            ProxyItemFactory.setUseOnTargetListener(null);
+            MarrowBridge.dispatcher = prevDisp;
+            MarrowBridge.hooks17 = prevHooks17;
+            MarrowBridge.activeHooksMask = prevMask;
             deleteRecursive(tmp);
         }
     }

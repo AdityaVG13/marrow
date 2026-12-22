@@ -364,11 +364,19 @@ public final class HostCoreRuntime {
     private volatile boolean worldIdMapLoadFailed;
     private volatile Path worldDir;
 
+    /** EventContext.flags / HF_INTERACT_FLAGS bit 3 for committed block-break events. */
+    static final int EV_FLAG_COMMITTED = 1 << 3;
+    /** EventRecord.mods bit 5 (after face:3 | hand:1 | sneaking:1) for creative-mode EV_BLOCK_BREAK. */
+    static final int EV_MOD_CREATIVE = 1 << 5;
+    /** EventRecord.mods bit 6 (after EV_MOD_CREATIVE) for committed EV_BLOCK_BREAK. */
+    static final int EV_MOD_COMMITTED = 1 << 6;
+
     private final Object eventContextLock = new Object();
     private volatile int clientDimensionId;
     private volatile boolean clientDimensionSet;
     private volatile int serverDimensionId;
     private boolean serverDimensionDispatchActive;
+    private boolean syncingNativeShaderState;
 
     private volatile long lastHudPollNanos;
     private volatile boolean hudActive;
@@ -481,7 +489,41 @@ public final class HostCoreRuntime {
             int stateMeta,
             Object heldStack
         ) {
+            return onEvent(
+                serverTick, eventKind, hookBit, playerEntityId, dimId, blockPos64,
+                face, handOrdinal, sneaking, defId, stateMeta, heldStack,
+                WorldEventGate.packEventFlags(eventKind, handOrdinal, sneaking, 0)
+            );
+        }
+
+        @Override
+        public int onEvent(
+            long serverTick,
+            int eventKind,
+            long hookBit,
+            long playerEntityId,
+            int dimId,
+            long blockPos64,
+            int face,
+            int handOrdinal,
+            boolean sneaking,
+            int defId,
+            int stateMeta,
+            Object heldStack,
+            int eventFlags
+        ) {
+            int interactFlags = WorldEventGate.packEventFlags(eventKind, handOrdinal, sneaking, eventFlags);
             int mods = WorldEventGate.packInteractMods(face, handOrdinal, sneaking);
+            if (eventKind == HostAbi.EV_BLOCK_BREAK) {
+                if ((eventFlags & WorldEventGate.EV_FLAG_CREATIVE) != 0) {
+                    interactFlags |= WorldEventGate.EV_FLAG_CREATIVE;
+                    mods |= EV_MOD_CREATIVE;
+                }
+                if ((eventFlags & EV_FLAG_COMMITTED) != 0) {
+                    interactFlags |= EV_FLAG_COMMITTED;
+                    mods |= EV_MOD_COMMITTED;
+                }
+            }
             int lo = (int) blockPos64;
             int hi = (int) (blockPos64 >>> 32);
             int payload = eventKind == HostAbi.EV_NEIGHBOR_CHANGED
@@ -508,7 +550,7 @@ public final class HostCoreRuntime {
                     try {
                         hostFrame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
                         hostFrame.putInt(HostAbi.HF_CLICKED_FACE, face);
-                        hostFrame.putInt(HostAbi.HF_INTERACT_FLAGS, (sneaking ? 1 : 0) | ((handOrdinal & 1) << 1));
+                        hostFrame.putInt(HostAbi.HF_INTERACT_FLAGS, interactFlags);
                         out = dispatchIfActive(hookBit);
                     } finally {
                         serverDimensionDispatchActive = prevActive;
@@ -2389,6 +2431,7 @@ public final class HostCoreRuntime {
             SymbolTable parsed = SymbolTable.parse(mvmapRaw);
             this.symbolTable = parsed;
             ProxyBlockFactory.setSymbols(mcVersion, parsed);
+            ProxyItemFactory.setSymbols(mcVersion, parsed);
             resetOwnedDefaultSoundDispatcher();
             if (parsed.mcCode() != mcVersion) {
                 diagRing.warn(
@@ -2749,6 +2792,7 @@ public final class HostCoreRuntime {
     public synchronized void syncProxyFactories() {
         if (symbolTable != null) {
             ProxyBlockFactory.setSymbols(mcVersion, symbolTable);
+            ProxyItemFactory.setSymbols(mcVersion, symbolTable);
         }
         ProxyBlockFactory.setShapeReader(shapeReader);
         ProxyBlockFactory.setPortStore(portStore);
@@ -3062,6 +3106,29 @@ public final class HostCoreRuntime {
         boolean sneaking,
         Object heldStack
     ) {
+        return onBlockEvent(
+            isClientSide, fromPassiveRemoval, eventKind, playerEntityId, dimId,
+            x, y, z, face, blockStateOrBlock, handOrdinal, sneaking, heldStack, 0
+        );
+    }
+
+    /** Overload of {@link #onBlockEvent} forwarding {@code extraFlags} (such as {@link WorldEventGate#EV_FLAG_CREATIVE}). */
+    public int onBlockEvent(
+        boolean isClientSide,
+        boolean fromPassiveRemoval,
+        int eventKind,
+        long playerEntityId,
+        int dimId,
+        int x,
+        int y,
+        int z,
+        int face,
+        Object blockStateOrBlock,
+        int handOrdinal,
+        boolean sneaking,
+        Object heldStack,
+        int extraFlags
+    ) {
         return worldEventGate.fireAt(
             blockEventSink,
             blockDefIdResolver,
@@ -3078,7 +3145,8 @@ public final class HostCoreRuntime {
             blockStateOrBlock,
             handOrdinal,
             sneaking,
-            heldStack
+            heldStack,
+            extraFlags
         );
     }
 
@@ -3097,6 +3165,28 @@ public final class HostCoreRuntime {
         boolean sneaking,
         Object heldStack
     ) {
+        return onBlockEvent(
+            isClientSide, fromPassiveRemoval, eventKind, playerEntityId, dimId,
+            blockPos64, face, defId, stateMeta, handOrdinal, sneaking, heldStack, 0
+        );
+    }
+
+    /** Overload of {@link #onBlockEvent} with explicit {@code (defId, stateMeta)} and {@code extraFlags}. */
+    public int onBlockEvent(
+        boolean isClientSide,
+        boolean fromPassiveRemoval,
+        int eventKind,
+        long playerEntityId,
+        int dimId,
+        long blockPos64,
+        int face,
+        int defId,
+        int stateMeta,
+        int handOrdinal,
+        boolean sneaking,
+        Object heldStack,
+        int extraFlags
+    ) {
         return worldEventGate.fireWithDefId(
             blockEventSink,
             isClientSide,
@@ -3111,7 +3201,8 @@ public final class HostCoreRuntime {
             stateMeta,
             handOrdinal,
             sneaking,
-            heldStack
+            heldStack,
+            extraFlags
         );
     }
 
@@ -3798,6 +3889,97 @@ public final class HostCoreRuntime {
         return out;
     }
 
+    /**
+     * Dispatches {@link HostAbi#HOOK_COMBAT_DAMAGE} under {@code eventContextLock} after populating
+     * the combat/loot mailbox header ({@code HF_COMBAT_LOOT_ACTOR}, {@code HF_COMBAT_LOOT_TARGET},
+     * {@code HF_COMBAT_LOOT_HASH}, {@code HF_COMBAT_LOOT_IN_AMT}, {@code HF_COMBAT_LOOT_OUT_AMT},
+     * and the single-byte {@code HF_COMBAT_LOOT_FLAGS} field at {@code 0x56A} so adjacent
+     * {@code drop_count} and {@code ticks_held} bytes stay intact), then drains server commands
+     * outside the lock.
+     *
+     * @return {@code true} when {@link HostAbi#OUT_CANCEL_EVENT} is set on the dispatch output
+     */
+    public boolean dispatchCombatDamage(
+        long attackerId,
+        long victimId,
+        long weaponHash,
+        float amount,
+        int flags
+    ) {
+        return (dispatchCombatDamageRaw(attackerId, victimId, weaponHash, amount, flags)
+            & HostAbi.OUT_CANCEL_EVENT) != 0;
+    }
+
+    int dispatchCombatDamageRaw(
+        long attackerId,
+        long victimId,
+        long weaponHash,
+        float amount,
+        int flags
+    ) {
+        if (shutdownDone) {
+            return 0;
+        }
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
+        float safeAmount = Float.isFinite(amount) ? amount : 0.0f;
+        int out;
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null) {
+                return 0;
+            }
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, attackerId);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_TARGET, victimId);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, weaponHash);
+            frame.putFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT, safeAmount);
+            frame.putFloat(HostAbi.HF_COMBAT_LOOT_OUT_AMT, safeAmount);
+            frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) (flags & 0xFF));
+            out = dispatchIfActive(HostAbi.HOOK_COMBAT_DAMAGE);
+        }
+        drainServerCommands();
+        return out;
+    }
+
+    /**
+     * Publishes a {@link ProxyItemFactory.UseOnTarget} hit snapshot into {@code HostFrame} right
+     * before {@link HostAbi#HOOK_ITEM_ACTION} dispatches.
+     */
+    void writeUseOnTarget(
+        long actorId,
+        long itemHash,
+        long pos64,
+        int face,
+        int interactFlags,
+        int count,
+        int metaId
+    ) {
+        if (shutdownDone) {
+            return;
+        }
+        int clampedFace = (face >= 0 && face <= 5) ? face : -1;
+        int clampedFlags = interactFlags & (WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND);
+        synchronized (eventContextLock) {
+            OffHeapRegion frame = this.hostFrame;
+            if (frame == null) {
+                return;
+            }
+            if (actorId != 0L) {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, actorId);
+            }
+            if (itemHash != 0L) {
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, itemHash);
+            }
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, pos64);
+            frame.putInt(HostAbi.HF_CLICKED_FACE, clampedFace);
+            frame.putInt(HostAbi.HF_INTERACT_FLAGS, clampedFlags);
+            frame.putLong(HostAbi.HF_HELD_STACK, itemHash);
+            frame.putInt(HostAbi.HF_HELD_STACK + 8L, Math.max(0, count));
+            frame.putInt(HostAbi.HF_HELD_STACK + 12L, metaId);
+        }
+    }
+
     /** Returns the largest byte prefix length {@code <= maxLen} ending on a complete UTF-8 codepoint boundary. */
     static int clampUtf8Boundary(byte[] bytes, int maxLen) {
         if (bytes == null || bytes.length == 0 || maxLen <= 0) {
@@ -3919,9 +4101,9 @@ public final class HostCoreRuntime {
                     handlePortMirrorSyncCommand(flags, buf, payloadOff, payloadLen);
                     break;
                 case HostAbi.CMD_NET_SEND: {
-                    int drained = drainJeiC2sPackets();
+                    drainJeiC2sPackets();
                     ServerCommandListener netListener = serverCommandListener;
-                    if (netListener != null && drained == 0) {
+                    if (netListener != null) {
                         netListener.onServerCommand(opcode, flags, buf, payloadOff, payloadLen);
                     }
                     break;
@@ -4505,6 +4687,30 @@ public final class HostCoreRuntime {
         int depthTex1,
         int depthSnapshotFbo
     ) {
+        setGbufferShaderPrograms(
+            enabled, stagePrograms, gbufferFbo, shadowFbo, shadowRes,
+            mainColorTex, mainDepthTex, depthTex1, depthSnapshotFbo, this.syncingNativeShaderState
+        );
+    }
+
+    /**
+     * Enables or disables standalone OptiFine/Iris G-buffer and shadow stage switching with an
+     * explicit destination framebuffer {@code depthSnapshotFbo} and an explicit
+     * {@code stageProgramsFullyResolved} flag controlling whether {@code 0} entries in
+     * {@code stagePrograms} skip {@link ShaderGbufferBridge#fallbackParent(int)} traversal.
+     */
+    public synchronized void setGbufferShaderPrograms(
+        boolean enabled,
+        int[] stagePrograms,
+        int gbufferFbo,
+        int shadowFbo,
+        int shadowRes,
+        int mainColorTex,
+        int mainDepthTex,
+        int depthTex1,
+        int depthSnapshotFbo,
+        boolean stageProgramsFullyResolved
+    ) {
         if (!enabled || shutdownDone) {
             disableGbufferBridgeLocked(false, !shutdownDone);
             return;
@@ -4526,7 +4732,10 @@ public final class HostCoreRuntime {
         gbufferBridge.configureFramebuffers(
             resolvedGbufferFbo, resolvedDepthSnapshotFbo, resolvedShadowFbo, resolvedShadowRes);
         gbufferBridge.setDepthtex1Texture(gbufferDepthTex1);
-        gbufferBridge.setStagePrograms(stagePrograms);
+        gbufferBridge.setStagePrograms(stagePrograms, stageProgramsFullyResolved);
+        gbufferBridge.invalidateGbufferAttachmentCache();
+        gbufferBridge.invalidateProgramUniformCache();
+        this.hasShaderStageFbos = false;
         if (hostFrame != null && hostFrame.address() != 0L) {
             hostFrame.putInt(HostAbi.HF_GBUFFER_FBO, resolvedGbufferFbo);
             hostFrame.putInt(HostAbi.HF_SHADOW_FBO, resolvedShadowFbo);
@@ -4695,7 +4904,13 @@ public final class HostCoreRuntime {
                                 this.nativeShaderBridge.setRequirePopulatedProjection(true);
                             }
                             nsb = this.nativeShaderBridge;
-                            nsb.syncShaderState(this);
+                            boolean prevSync = this.syncingNativeShaderState;
+                            this.syncingNativeShaderState = true;
+                            try {
+                                nsb.syncShaderState(this);
+                            } finally {
+                                this.syncingNativeShaderState = prevSync;
+                            }
                             syncShaderStageFbosLocked(nsb);
                         }
                     }
@@ -7594,6 +7809,12 @@ public final class HostCoreRuntime {
             rt.ensureContentLoaded();
             ensureServerReady();
             rt.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT);
+        }
+
+        @Override
+        public boolean onCommandExecVeto(Object source, String command) {
+            ensureServerReady();
+            return rt.dispatchCommandExec(0L, command);
         }
 
         @Override

@@ -98,6 +98,7 @@ public final class MinecraftAdapter26Test {
             testV29VesselReadersMouseButtonsCommandExecAndCleanup(tmp);
             testV46DefaultsKnownPackCommandExecAndEffectSync(tmp);
             testV60FogSkyEffectsAndBlockInteractDefId(tmp);
+            testV79CommandVetoCombatUseOnAndCreative(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -393,6 +394,9 @@ public final class MinecraftAdapter26Test {
                         } else if (Mc26PatchPlan.isTooltipHook(dh)) {
                             check(Mc26PatchPlan.isTooltipHook(bh),
                                 "Tooltip hook targets bootstrap MarrowBridge in both modes: " + dh.targetName);
+                        } else if (Mc26PatchPlan.isCombatOrCommandHook(dh)) {
+                            check(Mc26PatchPlan.isCombatOrCommandHook(bh),
+                                "Combat/command hook targets bootstrap MarrowBridge in both modes: " + dh.targetName);
                         } else {
                             check(Mc26PatchPlan.ADAPTER_OWNER.equals(dh.targetOwner),
                                 "direct hook targets ADAPTER_OWNER: " + dh.targetName);
@@ -5088,6 +5092,290 @@ public final class MinecraftAdapter26Test {
             }
         } finally {
             ProxyEntityFactory.resetForTest();
+        }
+    }
+
+    public static final class V79Id26 {
+        public final String id;
+        public V79Id26(String id) { this.id = id; }
+        @Override public String toString() { return id; }
+    }
+    public static final class V79Rk26 {
+        public final V79Id26 id;
+        public V79Rk26(String id) { this.id = new V79Id26(id); }
+        public V79Id26 identifier() { return id; }
+    }
+    public static final class V79Holder26 {
+        public final V79Rk26 key;
+        public V79Holder26(String id) { this.key = new V79Rk26(id); }
+        public java.util.Optional<V79Rk26> unwrapKey() { return java.util.Optional.of(key); }
+    }
+    public static final class V79Enchs26 {
+        public final Map<V79Holder26, Integer> map = new LinkedHashMap<V79Holder26, Integer>();
+        public Set<Map.Entry<V79Holder26, Integer>> entrySet() { return map.entrySet(); }
+    }
+    public static final class V79Item26 {}
+    public static final class V79Stack26 {
+        public final V79Item26 item;
+        public final int count;
+        public final V79Enchs26 enchs = new V79Enchs26();
+        public V79Stack26(V79Item26 item, int count) { this.item = item; this.count = count; }
+        public boolean isEmpty() { return count <= 0 || item == null; }
+        public V79Item26 getItem() { return item; }
+        public int getCount() { return count; }
+        public V79Enchs26 getEnchantments() { return enchs; }
+    }
+    public static final class V79Level26 {
+        public final boolean client;
+        public V79Level26(boolean client) { this.client = client; }
+        public boolean isClientSide() { return client; }
+    }
+    public static final class V79Ent26 {
+        public final int id;
+        public final V79Level26 level;
+        public V79Stack26 mainHand;
+        public boolean sneaking;
+        public boolean creative;
+        public V79Ent26(int id, V79Level26 level) { this.id = id; this.level = level; }
+        public int getId() { return id; }
+        public V79Level26 level() { return level; }
+        public V79Stack26 getMainHandItem() { return mainHand; }
+        public boolean isShiftKeyDown() { return sneaking; }
+        public boolean isCreative() { return creative; }
+    }
+    public static final class V79Dmg26 {
+        public final V79Ent26 ent;
+        public V79Dmg26(V79Ent26 ent) { this.ent = ent; }
+        public V79Ent26 getEntity() { return ent; }
+    }
+    public static final class V79Css26 {
+        public final V79Ent26 ent;
+        public V79Css26(V79Ent26 ent) { this.ent = ent; }
+        public V79Ent26 getEntity() { return ent; }
+    }
+    public static final class V79CmdCtx26 {
+        public final Object src;
+        public V79CmdCtx26(Object src) { this.src = src; }
+        public Object getSource() { return src; }
+    }
+    public static final class V79ParseResults {
+        public final V79CmdCtx26 ctx;
+        public V79ParseResults(Object src) { this.ctx = new V79CmdCtx26(src); }
+        public V79CmdCtx26 getContext() { return ctx; }
+    }
+    public enum V79Hand26 { MAIN_HAND, OFF_HAND }
+    public static final class V79Dir26 {
+        public final int d;
+        public V79Dir26(int d) { this.d = d; }
+        public int get3DDataValue() { return d; }
+    }
+    public static final class V79Pos26 {
+        public final long packed;
+        public V79Pos26(long packed) { this.packed = packed; }
+        public long asLong() { return packed; }
+    }
+    public static final class V79Uoc26 {
+        public final V79Level26 lvl;
+        public final V79Ent26 player;
+        public final V79Pos26 pos;
+        public final V79Dir26 face;
+        public final V79Hand26 hand;
+        public final V79Stack26 stack;
+        public V79Uoc26(V79Level26 lvl, V79Ent26 player, V79Pos26 pos, V79Dir26 face, V79Hand26 hand, V79Stack26 stack) {
+            this.lvl = lvl; this.player = player; this.pos = pos; this.face = face; this.hand = hand; this.stack = stack;
+        }
+        public V79Level26 getLevel() { return lvl; }
+        public V79Ent26 getPlayer() { return player; }
+        public V79Pos26 getClickedPos() { return pos; }
+        public V79Dir26 getClickedFace() { return face; }
+        public V79Hand26 getHand() { return hand; }
+        public V79Stack26 getItemInHand() { return stack; }
+    }
+    public static final class V79Spgm26 {
+        public final V79Level26 level;
+        public final V79Ent26 player;
+        public V79Spgm26(V79Level26 level, V79Ent26 player) { this.level = level; this.player = player; }
+    }
+
+    private static void testV79CommandVetoCombatUseOnAndCreative(Path tmp) throws Exception {
+        String cId = V79Id26.class.getName().replace('.', '/');
+        String cRk = V79Rk26.class.getName().replace('.', '/');
+        String cHol = V79Holder26.class.getName().replace('.', '/');
+        String cEnc = V79Enchs26.class.getName().replace('.', '/');
+        String cItem = V79Item26.class.getName().replace('.', '/');
+        String cStk = V79Stack26.class.getName().replace('.', '/');
+        String cLvl = V79Level26.class.getName().replace('.', '/');
+        String cEnt = V79Ent26.class.getName().replace('.', '/');
+        String cDmg = V79Dmg26.class.getName().replace('.', '/');
+        String cCss = V79Css26.class.getName().replace('.', '/');
+        String cHand = V79Hand26.class.getName().replace('.', '/');
+        String cDir = V79Dir26.class.getName().replace('.', '/');
+        String cPos = V79Pos26.class.getName().replace('.', '/');
+        String cUoc = V79Uoc26.class.getName().replace('.', '/');
+        String cSpgm = V79Spgm26.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap26(
+            new String[][] {
+                { "net/minecraft/resources/Identifier", cId },
+                { "net/minecraft/resources/ResourceKey", cRk },
+                { "net/minecraft/core/Holder", cHol },
+                { "net/minecraft/world/item/enchantment/ItemEnchantments", cEnc },
+                { "net/minecraft/world/item/Item", cItem },
+                { "net/minecraft/world/item/ItemStack", cStk },
+                { Mc26PatchPlan.CLS_LEVEL, cLvl },
+                { Mc26PatchPlan.CLS_SERVER_LEVEL, cLvl },
+                { "net/minecraft/world/entity/Entity", cEnt },
+                { "net/minecraft/world/entity/LivingEntity", cEnt },
+                { "net/minecraft/world/entity/player/Player", cEnt },
+                { "net/minecraft/world/damagesource/DamageSource", cDmg },
+                { "net/minecraft/commands/CommandSourceStack", cCss },
+                { "net/minecraft/world/InteractionHand", cHand },
+                { "net/minecraft/core/Direction", cDir },
+                { "net/minecraft/core/BlockPos", cPos },
+                { "net/minecraft/world/item/context/UseOnContext", cUoc },
+                { Mc26PatchPlan.CLS_SERVER_PLAYER_GAME_MODE, cSpgm },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_SERVER_PLAYER_GAME_MODE, "level", "level", "L" + cLvl + ";" },
+                { Mc26PatchPlan.CLS_SERVER_PLAYER_GAME_MODE, "player", "player", "L" + cEnt + ";" },
+            },
+            new String[][] {
+                { "net/minecraft/resources/ResourceKey", "identifier", "()Lnet/minecraft/resources/Identifier;", "identifier", "()L" + cId + ";" },
+                { "net/minecraft/core/Holder", "unwrapKey", "()Ljava/util/Optional;", "unwrapKey", "()Ljava/util/Optional;" },
+                { "net/minecraft/world/item/enchantment/ItemEnchantments", "entrySet", "()Ljava/util/Set;", "entrySet", "()Ljava/util/Set;" },
+                { "net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "isEmpty", "()Z" },
+                { "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "getItem", "()L" + cItem + ";" },
+                { "net/minecraft/world/item/ItemStack", "getCount", "()I", "getCount", "()I" },
+                { "net/minecraft/world/item/ItemStack", "getEnchantments", "()Lnet/minecraft/world/item/enchantment/ItemEnchantments;", "getEnchantments", "()L" + cEnc + ";" },
+                { Mc26PatchPlan.CLS_LEVEL, "isClientSide", "()Z", "isClientSide", "()Z" },
+                { "net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I" },
+                { "net/minecraft/world/entity/Entity", "level", "()Lnet/minecraft/world/level/Level;", "level", "()L" + cLvl + ";" },
+                { "net/minecraft/world/entity/Entity", "isShiftKeyDown", "()Z", "isShiftKeyDown", "()Z" },
+                { "net/minecraft/world/entity/LivingEntity", "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;", "getMainHandItem", "()L" + cStk + ";" },
+                { "net/minecraft/world/entity/player/Player", "isCreative", "()Z", "isCreative", "()Z" },
+                { "net/minecraft/world/damagesource/DamageSource", "getEntity", "()Lnet/minecraft/world/entity/Entity;", "getEntity", "()L" + cEnt + ";" },
+                { "net/minecraft/commands/CommandSourceStack", "getEntity", "()Lnet/minecraft/world/entity/Entity;", "getEntity", "()L" + cEnt + ";" },
+                { "net/minecraft/core/BlockPos", "asLong", "()J", "asLong", "()J" },
+                { "net/minecraft/core/Direction", "get3DDataValue", "()I", "get3DDataValue", "()I" },
+                { "net/minecraft/world/item/context/UseOnContext", "getLevel", "()Lnet/minecraft/world/level/Level;", "getLevel", "()L" + cLvl + ";" },
+                { "net/minecraft/world/item/context/UseOnContext", "getPlayer", "()Lnet/minecraft/world/entity/player/Player;", "getPlayer", "()L" + cEnt + ";" },
+                { "net/minecraft/world/item/context/UseOnContext", "getClickedPos", "()Lnet/minecraft/core/BlockPos;", "getClickedPos", "()L" + cPos + ";" },
+                { "net/minecraft/world/item/context/UseOnContext", "getClickedFace", "()Lnet/minecraft/core/Direction;", "getClickedFace", "()L" + cDir + ";" },
+                { "net/minecraft/world/item/context/UseOnContext", "getHand", "()Lnet/minecraft/world/InteractionHand;", "getHand", "()L" + cHand + ";" },
+                { "net/minecraft/world/item/context/UseOnContext", "getItemInHand", "()Lnet/minecraft/world/item/ItemStack;", "getItemInHand", "()L" + cStk + ";" },
+            }
+        );
+
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_COMMAND_EXEC | HostAbi.HOOK_COMBAT_DAMAGE | HostAbi.HOOK_ITEM_ACTION | HostAbi.HOOK_BLOCK_BREAK;
+        final AtomicInteger cmdCancel = new AtomicInteger();
+        final long[] cmdActor = new long[1];
+        final AtomicInteger combatCalls = new AtomicInteger();
+        final long[] combatSeen = new long[3];
+        final int[] combatFlags = new int[1];
+        final long[] useOnPos = new long[1];
+        final int[] useOnFace = new int[1];
+        final int[] useOnFlags = new int[1];
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_COMMAND_EXEC) {
+                    cmdActor[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    return cmdCancel.get();
+                }
+                if (hookBit == HostAbi.HOOK_COMBAT_DAMAGE) {
+                    combatCalls.incrementAndGet();
+                    combatSeen[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                    combatSeen[1] = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+                    combatSeen[2] = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+                    combatFlags[0] = frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) & 0xFF;
+                    return HostAbi.OUT_CANCEL_EVENT;
+                }
+                if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+                    useOnPos[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                    useOnFace[0] = frame.getInt(HostAbi.HF_CLICKED_FACE);
+                    useOnFlags[0] = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+                }
+                return 0;
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v79-26"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            rt.loadMappings(mv);
+            rt.init(0L);
+            MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+            ad.install();
+            try {
+                V79Level26 srvLvl = new V79Level26(false);
+                V79Level26 cliLvl = new V79Level26(true);
+                V79Ent26 attacker = new V79Ent26(301, srvLvl);
+                V79Ent26 victim = new V79Ent26(402, srvLvl);
+                V79Ent26 cliVictim = new V79Ent26(403, cliLvl);
+                V79Item26 item = new V79Item26();
+                ad.registerItem("ember:cleaver", item);
+                V79Stack26 stack = new V79Stack26(item, 1);
+                stack.enchs.map.put(new V79Holder26("ember:scorching"), Integer.valueOf(3));
+                attacker.mainHand = stack;
+
+                // 1. onCommandExecVeto unwraps ParseResults -> getContext().getSource()
+                cmdCancel.set(HostAbi.OUT_CANCEL_EVENT);
+                check(ad.onCommandExecVeto(new V79ParseResults(new V79Css26(attacker)), "/ember color #38BDF8"),
+                    "v79-26: onCommandExecVeto returns true on veto");
+                checkEq(301L, cmdActor[0], "v79-26: ParseResults unwrapped senderId == 301");
+                cmdCancel.set(0);
+                check(!ad.onCommandExecVeto(new V79ParseResults(new V79Css26(attacker)), "/other"),
+                    "v79-26: onCommandExecVeto returns false without veto");
+
+                // 2. onCombatDamageServer / onCombatDamage
+                check(!ad.onCombatDamageServer(null, srvLvl, new V79Dmg26(attacker), 5.0f), "v79-26: null victim -> false");
+                check(!ad.onCombatDamageServer(victim, cliLvl, new V79Dmg26(attacker), 5.0f), "v79-26: client serverLevel -> false");
+                check(!ad.onCombatDamage(cliVictim, new V79Dmg26(attacker), 5.0f), "v79-26: client entity level -> false");
+                checkEq(0L, combatCalls.get(), "v79-26: skipped null/client combat");
+                check(ad.onCombatDamageServer(victim, srvLvl, new V79Dmg26(attacker), 9.0f), "v79-26: server combat veto -> true");
+                checkEq(301L, combatSeen[0], "v79-26: attackerId == 301");
+                checkEq(402L, combatSeen[1], "v79-26: victimId == 402");
+                checkEq(ComponentInternBridge.xxh64("ember:cleaver"), combatSeen[2], "v79-26: weaponHash matches");
+                checkEq(3L, combatFlags[0], "v79-26: custom enchant level 3 extracted");
+
+                // 3. UseOnTargetListener writes pos64/face/interactFlags right before HOOK_ITEM_ACTION
+                attacker.sneaking = true;
+                long expectedPos = ProxyItemFactory.UseOnTarget.packPos64(33, -12, 44);
+                V79Uoc26 uoc = new V79Uoc26(srvLvl, attacker, new V79Pos26(expectedPos),
+                    new V79Dir26(2), V79Hand26.OFF_HAND, stack);
+                ProxyItemFactory.dispatchItemUseOn(0, uoc, HostAbi.MC_26_1_2, Object.class);
+                checkEq(expectedPos, useOnPos[0], "v79-26: useOn pos64 written");
+                checkEq(2L, useOnFace[0], "v79-26: useOn face == 2");
+                checkEq(3L, useOnFlags[0], "v79-26: useOn flags == sneaking|offhand (3)");
+
+                // 4. EV_BLOCK_BREAK creative flag
+                while (rt.rings().serverEvent.tryPop() != null) {
+                    // drain prior events
+                }
+                attacker.creative = true;
+                V79Pos26 bp = new V79Pos26(WorldEventGate.packBlockPos(7, 64, 8));
+                V79Spgm26 spgm = new V79Spgm26(srvLvl, attacker);
+                check(!MinecraftAdapter26.onDestroyBlockHead(spgm, bp), "v79-26: destroyBlock allowed");
+                MinecraftAdapter26.onDestroyBlockTail(spgm, bp);
+                byte[] brk = rt.rings().serverEvent.tryPop();
+                check(brk != null, "v79-26: EV_BLOCK_BREAK emitted");
+                int brkMods = (brk[2] & 0xFF) | ((brk[3] & 0xFF) << 8);
+                checkEq(HostCoreRuntime.EV_MOD_CREATIVE, brkMods & HostCoreRuntime.EV_MOD_CREATIVE,
+                    "v79-26: creative break sets EV_MOD_CREATIVE (32)");
+                checkEq(WorldEventGate.EV_FLAG_CREATIVE,
+                    rt.hostFrame().getInt(HostAbi.HF_INTERACT_FLAGS) & WorldEventGate.EV_FLAG_CREATIVE,
+                    "v79-26: creative break sets HF_INTERACT_FLAGS creative bit (4)");
+
+                // 5. Uninstall clears UseOnTargetListener
+                ad.uninstall();
+                long sentinel = ProxyItemFactory.UseOnTarget.packPos64(5, 6, 7);
+                rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_POS64, sentinel);
+                ProxyItemFactory.dispatchItemUseOn(0, uoc, HostAbi.MC_26_1_2, Object.class);
+                checkEq(sentinel, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_POS64),
+                    "v79-26: uninstall cleared UseOnTargetListener");
+            } finally {
+                ad.uninstall();
+            }
+        } finally {
+            ProxyItemFactory.setUseOnTargetListener(null);
+            rt.shutdown();
         }
     }
 

@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
 import com.marrow.hostcore.MinecraftAdapter17.Lwjgl2Backend;
 import com.marrow.hostcore.MinecraftAdapter17.RecipeLoadResult;
@@ -189,6 +190,7 @@ public final class MinecraftAdapter17Test {
             testV29VesselReadersRenderDistAndCleanup(tmpRoot);
             testV46CommandExecAndEffectSync(tmpRoot);
             testV60FogSkyEffectsAndBlockInteractDefId(tmpRoot);
+            testV79CommandVetoCombatPayloadsUseOnAndPotionBounds(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -3528,6 +3530,348 @@ public final class MinecraftAdapter17Test {
         } finally {
             for (int i = 24; i < 32; i++) { V60Potion17.potionTypes[i] = null; }
             ProxyEntityFactory.resetForTest();
+        }
+    }
+
+    public static final class V79World17 {
+        public final boolean isRemote;
+        public final List<V79Entity17> loadedEntityList = new ArrayList<V79Entity17>();
+        public V79World17(boolean isRemote) { this.isRemote = isRemote; }
+        public V79Entity17 getEntityByID(int id) {
+            for (int i = 0; i < loadedEntityList.size(); i++) {
+                V79Entity17 e = loadedEntityList.get(i);
+                if (e.entityId == id) { return e; }
+            }
+            return null;
+        }
+    }
+    public static final class V79Item17 {
+        public final String id;
+        public V79Item17(String id) { this.id = id; }
+    }
+    public static final class V79Nbt17 {
+        public final String value;
+        public V79Nbt17(String value) { this.value = value; }
+    }
+    public static final class V79Stack17 {
+        public final V79Item17 item;
+        public int stackSize;
+        public int itemDamage;
+        public V79Nbt17 stackTagCompound;
+        public V79Stack17(V79Item17 item, int stackSize, V79Nbt17 tag) {
+            this.item = item; this.stackSize = stackSize; this.stackTagCompound = tag;
+        }
+        public V79Item17 getItem() { return item; }
+    }
+    public static final class V79Caps17 {
+        public boolean isCreativeMode;
+        public V79Caps17(boolean creative) { this.isCreativeMode = creative; }
+    }
+    public static final class V79Entity17 {
+        public final int entityId;
+        public final V79World17 worldObj;
+        public V79Stack17 held;
+        public boolean sneaking;
+        public V79Caps17 capabilities = new V79Caps17(false);
+        public final List<Integer> addedPotions = new ArrayList<Integer>();
+        public final List<Integer> removedPotions = new ArrayList<Integer>();
+        public V79Entity17(int id, V79World17 world) { this.entityId = id; this.worldObj = world; }
+        public int getEntityId() { return entityId; }
+        public V79Stack17 getHeldItem() { return held; }
+        public boolean isSneaking() { return sneaking; }
+        public void addPotionEffect(V79PotionEffect17 pe) { if (pe != null) { addedPotions.add(Integer.valueOf(pe.id)); } }
+        public void removePotionEffect(int id) { removedPotions.add(Integer.valueOf(id)); }
+    }
+    public static final class V79PotionEffect17 {
+        public final int id;
+        public V79PotionEffect17(int id, int dur, int amp, boolean amb) { this.id = id; }
+    }
+    public static final class V79Potion17 {
+        public static final V79Potion17[] potionTypes = new V79Potion17[32];
+        public final int id;
+        public V79Potion17(int id) { this.id = id; }
+    }
+    public static final class V79DamageSource17 {
+        public final V79Entity17 attacker;
+        public V79DamageSource17(V79Entity17 attacker) { this.attacker = attacker; }
+        public V79Entity17 getEntity() { return attacker; }
+    }
+    public static final class V79NetHandler17 {
+        public final V79Entity17 playerEntity;
+        public V79NetHandler17(V79Entity17 playerEntity) { this.playerEntity = playerEntity; }
+    }
+    public static final class V79C17Packet {
+        public final String ch;
+        public final byte[] data;
+        public V79C17Packet(String ch, byte[] data) { this.ch = ch; this.data = data; }
+        public String func_149559_c() { return ch; }
+        public byte[] func_149558_e() { return data; }
+    }
+    public static final class V79S3FPacket {
+        public final String ch;
+        public final byte[] data;
+        public V79S3FPacket(String ch, byte[] data) { this.ch = ch; this.data = data; }
+        public String func_149169_c() { return ch; }
+        public byte[] func_149168_d() { return data; }
+    }
+    public static final class V79Server17 {
+        public final V79World17[] worldServers;
+        public V79Server17(V79World17 w) { this.worldServers = new V79World17[] { w }; }
+    }
+
+    private static void testV79CommandVetoCombatPayloadsUseOnAndPotionBounds(Path tmpRoot) throws Exception {
+        String cW = V79World17.class.getName().replace('.', '/');
+        String cE = V79Entity17.class.getName().replace('.', '/');
+        String cC = V79Caps17.class.getName().replace('.', '/');
+        String cS = V79Stack17.class.getName().replace('.', '/');
+        String cI = V79Item17.class.getName().replace('.', '/');
+        String cN = V79Nbt17.class.getName().replace('.', '/');
+        String cD = V79DamageSource17.class.getName().replace('.', '/');
+        String cH = V79NetHandler17.class.getName().replace('.', '/');
+        String cC17 = V79C17Packet.class.getName().replace('.', '/');
+        String cS3F = V79S3FPacket.class.getName().replace('.', '/');
+        String cP = V79Potion17.class.getName().replace('.', '/');
+        String cPe = V79PotionEffect17.class.getName().replace('.', '/');
+        String cSrv = V79Server17.class.getName().replace('.', '/');
+        List<RawEntry> es = new ArrayList<RawEntry>();
+        addClass(es, "net/minecraft/world/World", cW);
+        addClass(es, "net/minecraft/entity/Entity", cE);
+        addClass(es, "net/minecraft/entity/EntityLivingBase", cE);
+        addClass(es, "net/minecraft/entity/player/EntityPlayer", cE);
+        addClass(es, "net/minecraft/entity/player/EntityPlayerMP", cE);
+        addClass(es, "net/minecraft/entity/player/PlayerCapabilities", cC);
+        addClass(es, "net/minecraft/item/ItemStack", cS);
+        addClass(es, "net/minecraft/item/Item", cI);
+        addClass(es, "net/minecraft/nbt/NBTTagCompound", cN);
+        addClass(es, "net/minecraft/util/DamageSource", cD);
+        addClass(es, Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER, cH);
+        addClass(es, "net/minecraft/network/play/client/C17PacketCustomPayload", cC17);
+        addClass(es, "net/minecraft/network/play/server/S3FPacketCustomPayload", cS3F);
+        addClass(es, "net/minecraft/potion/Potion", cP);
+        addClass(es, "net/minecraft/potion/PotionEffect", cPe);
+        addClass(es, "net/minecraft/server/MinecraftServer", cSrv);
+        addField(es, "net/minecraft/world/World", "isRemote", "isRemote", "Z");
+        addMethod(es, "net/minecraft/world/World", "getEntityByID", "(I)Lnet/minecraft/entity/Entity;", "getEntityByID", "(I)L" + cE + ";");
+        addField(es, "net/minecraft/entity/Entity", "worldObj", "worldObj", "L" + cW + ";");
+        addMethod(es, "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I");
+        addMethod(es, "net/minecraft/entity/Entity", "isSneaking", "()Z", "isSneaking", "()Z");
+        addMethod(es, "net/minecraft/entity/EntityLivingBase", "getHeldItem", "()Lnet/minecraft/item/ItemStack;", "getHeldItem", "()L" + cS + ";");
+        addMethod(es, "net/minecraft/entity/EntityLivingBase", "addPotionEffect", "(Lnet/minecraft/potion/PotionEffect;)V", "addPotionEffect", "(L" + cPe + ";)V");
+        addMethod(es, "net/minecraft/entity/EntityLivingBase", "removePotionEffect", "(I)V", "removePotionEffect", "(I)V");
+        addField(es, "net/minecraft/entity/player/EntityPlayer", "capabilities", "capabilities", "L" + cC + ";");
+        addField(es, "net/minecraft/entity/player/PlayerCapabilities", "isCreativeMode", "isCreativeMode", "Z");
+        addMethod(es, "net/minecraft/item/ItemStack", "getItem", "()Lnet/minecraft/item/Item;", "getItem", "()L" + cI + ";");
+        addField(es, "net/minecraft/item/ItemStack", "stackSize", "stackSize", "I");
+        addField(es, "net/minecraft/item/ItemStack", "itemDamage", "itemDamage", "I");
+        addField(es, "net/minecraft/item/ItemStack", "stackTagCompound", "stackTagCompound", "L" + cN + ";");
+        addMethod(es, "net/minecraft/util/DamageSource", "getEntity", "()Lnet/minecraft/entity/Entity;", "getEntity", "()L" + cE + ";");
+        addField(es, Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER, "playerEntity", "playerEntity", "L" + cE + ";");
+        addMethod(es, "net/minecraft/network/play/client/C17PacketCustomPayload", "func_149559_c", "()Ljava/lang/String;", "func_149559_c", "()Ljava/lang/String;");
+        addMethod(es, "net/minecraft/network/play/client/C17PacketCustomPayload", "func_149558_e", "()[B", "func_149558_e", "()[B");
+        addMethod(es, "net/minecraft/network/play/server/S3FPacketCustomPayload", "func_149169_c", "()Ljava/lang/String;", "func_149169_c", "()Ljava/lang/String;");
+        addMethod(es, "net/minecraft/network/play/server/S3FPacketCustomPayload", "func_149168_d", "()[B", "func_149168_d", "()[B");
+        addField(es, "net/minecraft/potion/Potion", "potionTypes", "potionTypes", "[L" + cP + ";");
+        addField(es, "net/minecraft/potion/Potion", "id", "id", "I");
+        addField(es, "net/minecraft/server/MinecraftServer", "worldServers", "worldServers", "[L" + cW + ";");
+        byte[] mv = encodeMvmap(HostAbi.MC_1_7_10, es);
+
+        MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
+        MarrowBridge.Hooks17 prevHooks17 = MarrowBridge.hooks17;
+        long prevMask = MarrowBridge.activeHooksMask;
+        Arrays.fill(V79Potion17.potionTypes, null);
+        V79Potion17.potionTypes[1] = new V79Potion17(1);
+        V79Potion17.potionTypes[23] = new V79Potion17(23);
+        V79Potion17.potionTypes[24] = new V79Potion17(24);
+        V79Potion17.potionTypes[29] = new V79Potion17(29);
+        ProxyEntityFactory.resetForTest();
+        try {
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_COMMAND_EXEC | HostAbi.HOOK_COMBAT_DAMAGE | HostAbi.HOOK_ITEM_ACTION | HostAbi.HOOK_BLOCK_BREAK;
+            final AtomicInteger cmdCancel = new AtomicInteger();
+            final AtomicInteger combatCalls = new AtomicInteger();
+            final AtomicInteger combatCancel = new AtomicInteger();
+            final long[] combatSeen = new long[3];
+            final float[] combatAmt = new float[1];
+            final long[] useOnPosSeen = new long[1];
+            final int[] useOnFaceSeen = new int[1];
+            final int[] useOnFlagsSeen = new int[1];
+            final int[] useOnMetaSeen = new int[1];
+            b.onDispatch = new MockBackend.DispatchCallback() {
+                @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                    if (hookBit == HostAbi.HOOK_COMMAND_EXEC) {
+                        return cmdCancel.get();
+                    }
+                    if (hookBit == HostAbi.HOOK_COMBAT_DAMAGE) {
+                        combatCalls.incrementAndGet();
+                        combatSeen[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                        combatSeen[1] = frame.getLong(HostAbi.HF_COMBAT_LOOT_TARGET);
+                        combatSeen[2] = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+                        combatAmt[0] = frame.getFloat(HostAbi.HF_COMBAT_LOOT_IN_AMT);
+                        return combatCancel.get();
+                    }
+                    if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+                        useOnPosSeen[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                        useOnFaceSeen[0] = frame.getInt(HostAbi.HF_CLICKED_FACE);
+                        useOnFlagsSeen[0] = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+                        useOnMetaSeen[0] = frame.getInt(HostAbi.HF_HELD_STACK + 12L);
+                    }
+                    return 0;
+                }
+            };
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmpRoot.resolve("v79-17"), HostAbi.MC_1_7_10, true, false, false);
+            try {
+                rt.loadMappings(mv);
+                rt.init(0L);
+                MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+                ad.install();
+                try {
+                    ad.setNbtCodec(new MinecraftAdapter17.NbtCodec17() {
+                        @Override public byte[] writeCompound(Object tag) throws IOException {
+                            return ((V79Nbt17) tag).value.getBytes(StandardCharsets.UTF_8);
+                        }
+                        @Override public Object readCompound(byte[] bytes) throws IOException {
+                            return new V79Nbt17(new String(bytes, StandardCharsets.UTF_8));
+                        }
+                    });
+                    V79World17 srvWorld = new V79World17(false);
+                    V79World17 cliWorld = new V79World17(true);
+                    V79Entity17 attacker = new V79Entity17(10, srvWorld);
+                    V79Entity17 victim = new V79Entity17(20, srvWorld);
+                    V79Entity17 cliVictim = new V79Entity17(21, cliWorld);
+                    srvWorld.loadedEntityList.add(attacker);
+                    srvWorld.loadedEntityList.add(victim);
+                    V79Item17 sword = new V79Item17("ember:blade");
+                    ad.registerItemBinding(1, "ember:blade", 4100, sword);
+                    attacker.held = new V79Stack17(sword, 1, new V79Nbt17("cfg=1"));
+                    ad.onServerTick(new V79Server17(srvWorld));
+
+                    // 1. onCommandExecVeto
+                    cmdCancel.set(HostAbi.OUT_CANCEL_EVENT);
+                    check(ad.onCommandExecVeto(attacker, "/ember color #38BDF8"), "v79-17: onCommandExecVeto true on cancel");
+                    cmdCancel.set(0);
+                    check(!ad.onCommandExecVeto(attacker, "/other"), "v79-17: onCommandExecVeto false without cancel");
+
+                    // 2. onCombatDamage
+                    check(!ad.onCombatDamage(null, new V79DamageSource17(attacker), 5.0f), "v79-17: null victim -> false");
+                    check(!ad.onCombatDamage(cliVictim, new V79DamageSource17(attacker), 5.0f), "v79-17: client world -> false");
+                    checkEq(0, combatCalls.get(), "v79-17: skipped null/client combat dispatches");
+                    combatCancel.set(HostAbi.OUT_CANCEL_EVENT);
+                    check(ad.onCombatDamage(victim, new V79DamageSource17(attacker), 6.0f), "v79-17: server combat veto -> true");
+                    checkEq(1, combatCalls.get(), "v79-17: server combat dispatched once");
+                    checkEq(10L, combatSeen[0], "v79-17: attackerId == 10");
+                    checkEq(20L, combatSeen[1], "v79-17: victimId == 20");
+                    checkEq(Xxh64.hash("ember:blade"), combatSeen[2], "v79-17: weaponHash matches");
+                    check(Math.abs(combatAmt[0] - 6.0f) < 1.0e-6f, "v79-17: amount == 6.0f");
+
+                    // 3. onCustomPayloadS2c17 validates 65,535 B & translates alias once
+                    byte[] okPayload = new byte[] { 1, 2, 3, 4 };
+                    ad.onCustomPayloadS2c17(null, new V79S3FPacket("marrow:jei_tx", okPayload));
+                    byte[] popped = rt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
+                    check(popped != null && Arrays.equals(okPayload, popped), "v79-17: S3F marrow:jei_tx translated and enqueued");
+                    check(rt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) == null, "v79-17: S3F enqueued once");
+                    byte[] tooBig = new byte[VanillaJeiTransferBridge.LEGACY_17_MAX_PAYLOAD_BYTES + 1];
+                    ad.onCustomPayloadS2c17(null, new V79S3FPacket("marrow:jei_util", tooBig));
+                    check(rt.popNetS2c(VanillaJeiTransferBridge.UTILITY_CHANNEL) == null, "v79-17: S3F > 65535 B rejected");
+                    ad.onCustomPayloadS2c17(null, new V79S3FPacket("this:channel_is_way_too_long", okPayload));
+                    check(rt.popNetS2c("this:channel_is_way_too_long") == null, "v79-17: S3F > 20 char channel rejected");
+
+                    // 4. UseOnTargetListener writes pos64/face/interactFlags/meta_id right before HOOK_ITEM_ACTION
+                    attacker.sneaking = true;
+                    ProxyItemFactory.dispatchItemUseOn17(0, attacker.held, attacker, srvWorld, 12, 65, -34, 3);
+                    checkEq(ProxyItemFactory.UseOnTarget.packPos64(12, 65, -34), useOnPosSeen[0], "v79-17: useOn pos64 written");
+                    checkEq(3, useOnFaceSeen[0], "v79-17: useOn face written");
+                    checkEq(1, useOnFlagsSeen[0], "v79-17: useOn sneaking flag written");
+                    check(useOnMetaSeen[0] != ComponentInternBridge.META_ID_EMPTY, "v79-17: useOn meta_id interned");
+
+                    // 5. Potion bounds: vanilla 24 rejected, unregistered custom 1005 rejected (no arithmetic fallback)
+                    byte[] p24 = encodeEffectSync17(20, 24, 0, 0, 100);
+                    ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p24, 0, p24.length);
+                    checkEq(0, victim.addedPotions.size(), "v79-17: vanilla potion id 24 rejected");
+                    byte[] p23 = encodeEffectSync17(20, 23, 0, 0, 100);
+                    ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p23, 0, p23.length);
+                    checkEq(1, victim.addedPotions.size(), "v79-17: vanilla potion id 23 allowed");
+                    byte[] p1005 = encodeEffectSync17(20, 1005, 0, 0, 100);
+                    ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1005, 0, p1005.length);
+                    checkEq(1, victim.addedPotions.size(), "v79-17: unregistered custom wireId 1005 rejected");
+                    ad.registerCustomEffect(1000, V79Potion17.potionTypes[24]);
+                    byte[] p1000 = encodeEffectSync17(20, 1000, 0, 0, 100);
+                    ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1000, 0, p1000.length);
+                    checkEq(2, victim.addedPotions.size(), "v79-17: registered custom wireId 1000 allowed");
+
+                    // 6. onPlayerBlockBreak passes EV_FLAG_CREATIVE when isCreativeMode == true
+                    while (rt.rings().serverEvent.tryPop() != null) {
+                        // clear prior events
+                    }
+                    attacker.capabilities.isCreativeMode = true;
+                    ad.onPlayerBlockBreak(attacker, srvWorld, 5, 64, 6, 1);
+                    ad.exitPlayerBlockBreak();
+                    byte[] brkEv = rt.rings().serverEvent.tryPop();
+                    check(brkEv != null, "v79-17: EV_BLOCK_BREAK emitted");
+                    int brkMods = (brkEv[2] & 0xFF) | ((brkEv[3] & 0xFF) << 8);
+                    checkEq(HostCoreRuntime.EV_MOD_CREATIVE, brkMods & HostCoreRuntime.EV_MOD_CREATIVE,
+                        "v79-17: creative break sets EV_MOD_CREATIVE (32)");
+                    checkEq(WorldEventGate.EV_FLAG_CREATIVE,
+                        rt.hostFrame().getInt(HostAbi.HF_INTERACT_FLAGS) & WorldEventGate.EV_FLAG_CREATIVE,
+                        "v79-17: creative break sets HF_INTERACT_FLAGS creative bit (4)");
+
+                    // 7. Clearing UseOnTargetListener on shutdown stops updates
+                    ad.onShutdown(null);
+                    long sentinel = ProxyItemFactory.UseOnTarget.packPos64(1, 2, 3);
+                    rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_POS64, sentinel);
+                    ProxyItemFactory.dispatchItemUseOn17(0, attacker.held, attacker, srvWorld, 99, 70, 99, 1);
+                    checkEq(sentinel, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_POS64),
+                        "v79-17: UseOnTargetListener cleared on shutdown");
+                } finally {
+                    ad.uninstall();
+                }
+            } finally {
+                rt.shutdown();
+            }
+
+            // 8. Dedicated server C17 onCustomPayloadC2sWithHandler reads handler.playerEntity (not Player unavailable)
+            MockBackend bd = new MockBackend();
+            bd.hooksMask = HostAbi.HOOK_NET_C2S;
+            HostCoreRuntime rtd = new HostCoreRuntime(bd, tmpRoot.resolve("v79-17-ded"), HostAbi.MC_1_7_10, true, false, true);
+            try {
+                rtd.loadMappings(mv);
+                rtd.init(0L);
+                rtd.setJeiCheatEnabled(true);
+                MinecraftAdapter17 add = new MinecraftAdapter17(rtd);
+                add.install();
+                try {
+                    V79World17 srvWorld = new V79World17(false);
+                    V79Entity17 player = new V79Entity17(77, srvWorld);
+                    final long[] seenS2cPid = { -1L };
+                    final byte[][] seenS2cBytes = { null };
+                    rtd.setNetS2cSender(new HostCoreRuntime.NetS2cSender() {
+                        @Override public boolean sendS2c(long pid, String ch, byte[] p, int o, int l) {
+                            seenS2cPid[0] = pid;
+                            seenS2cBytes[0] = Arrays.copyOfRange(p, o, o + l);
+                            return true;
+                        }
+                    });
+                    byte[] tx = new VanillaJeiTransferBridge.JeiTransferC2sV2(
+                        0L, 1, 0, 1, 0L, VanillaJeiTransferBridge.TransferMode.CRAFT_ONE, false).encode();
+                    add.onCustomPayloadC2sWithHandler(new V79NetHandler17(player), new V79C17Packet("marrow:jei_tx", tx));
+                    checkEq(77L, seenS2cPid[0], "v79-17: dedicated C17 handler resolved playerEntity id 77");
+                    check(seenS2cBytes[0] != null, "v79-17: dedicated C17 handler sent S2C transfer result");
+                    VanillaJeiTransferBridge.JeiTransferResultS2c res =
+                        VanillaJeiTransferBridge.JeiTransferResultS2c.decode(seenS2cBytes[0], 0, seenS2cBytes[0].length);
+                    check(res.status != VanillaJeiTransferBridge.JeiTransferStatus.INVALID_REQUEST,
+                        "v79-17: dedicated C17 handler resolved non-null player (status=" + res.status + ")");
+                } finally {
+                    add.uninstall();
+                }
+            } finally {
+                rtd.shutdown();
+            }
+        } finally {
+            Arrays.fill(V79Potion17.potionTypes, null);
+            ProxyEntityFactory.resetForTest();
+            ProxyItemFactory.setUseOnTargetListener(null);
+            MarrowBridge.dispatcher = prevDisp;
+            MarrowBridge.hooks17 = prevHooks17;
+            MarrowBridge.activeHooksMask = prevMask;
         }
     }
 
