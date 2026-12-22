@@ -159,6 +159,10 @@ public final class HostAbi {
     public static final int SHADER_STATE_OFF_DEPTHTEX1 = 12;
     /** Byte offset of stage_programs[27]: i32 inside a ShaderStateWire payload. */
     public static final int SHADER_STATE_OFF_STAGE_PROGRAMS = 16;
+    /** Number of dense u32 stage FBO handles in a QUERY_SHADER_STAGE_FBOS payload. */
+    public static final int SHADER_STAGE_FBOS_COUNT = 27;
+    /** Exact byte size of one QUERY_SHADER_STAGE_FBOS payload (27 * 4 = 108). */
+    public static final int SHADER_STAGE_FBOS_BYTES = 108;
     /** std140 binding slot for BonePaletteUbo. */
     public static final int BONE_PALETTE_UBO_BINDING = 6;
     /** std140 binding slot for BloodUbo. */
@@ -862,6 +866,8 @@ public final class HostAbi {
     // Note: 13L is HostCoreRuntime.QUERY_ABI_SCHEMA_HASH.
     /** Query the exact 124 B little-endian ShaderStateWire snapshot (SHADER_STATE_WIRE_BYTES). */
     public static final long QUERY_SHADER_STATE = 14L;
+    /** Query the exact 108 B little-endian stage FBO table (27 u32 handles, SHADER_STAGE_FBOS_BYTES). */
+    public static final long QUERY_SHADER_STAGE_FBOS = 15L;
 
     /** Throws IllegalStateException if nativeHash does not match ABI_SCHEMA_HASH. */
     public static void verifySchemaHash(long nativeHash) {

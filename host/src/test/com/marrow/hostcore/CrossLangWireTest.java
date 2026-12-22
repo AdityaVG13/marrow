@@ -1360,6 +1360,20 @@ public final class CrossLangWireTest {
             "C7 HF_OUT_RIGHT_EXCL_X disjoint from HF_RENDER_DISTANCE");
         check(!rangesOverlap(HostAbi.HF_OUT_RIGHT_EXCL_X, 4L, HostAbi.HF_DEPTHTEX1_FBO, 4L),
             "C7 HF_OUT_RIGHT_EXCL_X disjoint from HF_DEPTHTEX1_FBO");
+        checkEq(le64(c, p), HostAbi.QUERY_SHADER_STAGE_FBOS, "C7 QUERY_SHADER_STAGE_FBOS"); p += 8;
+        checkEq(15L, HostAbi.QUERY_SHADER_STAGE_FBOS, "C7 QUERY_SHADER_STAGE_FBOS == 15");
+        check(HostAbi.QUERY_SHADER_STAGE_FBOS != HostAbi.QUERY_SHADER_STATE,
+            "C7 QUERY_SHADER_STAGE_FBOS != QUERY_SHADER_STATE");
+        check(HostAbi.QUERY_SHADER_STAGE_FBOS != HostCoreRuntime.QUERY_ABI_SCHEMA_HASH,
+            "C7 QUERY_SHADER_STAGE_FBOS != QUERY_ABI_SCHEMA_HASH");
+        checkEq(le64(c, p), HostAbi.SHADER_STAGE_FBOS_COUNT, "C7 SHADER_STAGE_FBOS_COUNT"); p += 8;
+        checkEq(27L, HostAbi.SHADER_STAGE_FBOS_COUNT, "C7 SHADER_STAGE_FBOS_COUNT == 27");
+        checkEq(ShaderGbufferBridge.STAGE_TABLE_SIZE, HostAbi.SHADER_STAGE_FBOS_COUNT,
+            "C7 SHADER_STAGE_FBOS_COUNT == ShaderGbufferBridge.STAGE_TABLE_SIZE");
+        checkEq(le64(c, p), HostAbi.SHADER_STAGE_FBOS_BYTES, "C7 SHADER_STAGE_FBOS_BYTES"); p += 8;
+        checkEq(108L, HostAbi.SHADER_STAGE_FBOS_BYTES, "C7 SHADER_STAGE_FBOS_BYTES == 108");
+        checkEq(HostAbi.SHADER_STAGE_FBOS_COUNT * 4L, HostAbi.SHADER_STAGE_FBOS_BYTES,
+            "C7 SHADER_STAGE_FBOS_BYTES == SHADER_STAGE_FBOS_COUNT * 4");
         checkEqHex64(le64(c, p), HostAbi.ABI_SCHEMA_HASH, "C7 wire.ABI_SCHEMA_HASH == HostAbi.ABI_SCHEMA_HASH"); p += 8;
         checkEqHex64(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "C7 ABI_SCHEMA_HASH preserved");
         checkEq(c.length, p, "C7 c7_consts.bin exact size");
@@ -1422,6 +1436,44 @@ public final class CrossLangWireTest {
             "C7 emit_blood_abi emits HF_OTHER_PART at 0x3F6");
         checkEq(1L, countOccurrences(javaAbiPart, "public static final long HF_OTHER_PART"),
             "C7 emit_java_host_abi emits HF_OTHER_PART at 0x3F6");
+
+        String sfboCntDoc = "Number of dense u32 stage FBO handles in a QUERY_SHADER_STAGE_FBOS payload.";
+        String sfboBytesDoc = "Exact byte size of one QUERY_SHADER_STAGE_FBOS payload (27 * 4 = 108).";
+        String sfboQueryDoc = "Query the exact 108 B little-endian stage FBO table (27 u32 handles, SHADER_STAGE_FBOS_BYTES).";
+        check(bloodAbiCanon.contains("/// " + sfboCntDoc + "\npub const SHADER_STAGE_FBOS_COUNT: u64 = 27u64\n"),
+            "C7 emit_blood_abi emits SHADER_STAGE_FBOS_COUNT = 27u64");
+        check(bloodAbiCanon.contains("/// " + sfboBytesDoc + "\npub const SHADER_STAGE_FBOS_BYTES: u64 = 108u64\n"),
+            "C7 emit_blood_abi emits SHADER_STAGE_FBOS_BYTES = 108u64");
+        check(bloodAbiCanon.contains("pub const QUERY_CMD_TREE: u64 = 12u64\n/// " + sfboQueryDoc + "\npub const QUERY_SHADER_STAGE_FBOS: u64 = 15u64\n"),
+            "C7 emit_blood_abi emits QUERY_SHADER_STAGE_FBOS = 15u64 after QUERY_CMD_TREE");
+        checkEq(1L, countOccurrences(bloodAbiCanon, "pub const QUERY_SHADER_STAGE_FBOS"),
+            "C7 emit_blood_abi canonical QUERY_SHADER_STAGE_FBOS count");
+        check(javaAbiCanon.contains("    /** " + sfboCntDoc + " */\n    public static final int SHADER_STAGE_FBOS_COUNT = 27;\n"),
+            "C7 emit_java_host_abi emits SHADER_STAGE_FBOS_COUNT = 27");
+        check(javaAbiCanon.contains("    /** " + sfboBytesDoc + " */\n    public static final int SHADER_STAGE_FBOS_BYTES = 108;\n"),
+            "C7 emit_java_host_abi emits SHADER_STAGE_FBOS_BYTES = 108");
+        check(javaAbiCanon.contains("    public static final long QUERY_SHADER_STATE = 14L;\n    /** " + sfboQueryDoc + " */\n    public static final long QUERY_SHADER_STAGE_FBOS = 15L;\n"),
+            "C7 emit_java_host_abi emits QUERY_SHADER_STAGE_FBOS = 15L after QUERY_SHADER_STATE");
+        checkEq(1L, countOccurrences(javaAbiCanon, "public static final long QUERY_SHADER_STAGE_FBOS"),
+            "C7 emit_java_host_abi canonical QUERY_SHADER_STAGE_FBOS count");
+
+        String bloodAbiQSame = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_qsame.txt")), StandardCharsets.UTF_8);
+        String javaAbiQSame = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_qsame.txt")), StandardCharsets.UTF_8);
+        checkEq(1L, countOccurrences(bloodAbiQSame, "pub const QUERY_SHADER_STAGE_FBOS"),
+            "C7 emit_blood_abi extended QUERY_SHADER_STAGE_FBOS count (no duplicate)");
+        checkEq(1L, countOccurrences(javaAbiQSame, "public static final long QUERY_SHADER_STAGE_FBOS"),
+            "C7 emit_java_host_abi extended QUERY_SHADER_STAGE_FBOS count (no duplicate)");
+
+        String bloodAbiQCol = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_qcol.txt")), StandardCharsets.UTF_8);
+        String javaAbiQCol = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_qcol.txt")), StandardCharsets.UTF_8);
+        checkEq(0L, countOccurrences(bloodAbiQCol, "pub const QUERY_SHADER_STAGE_FBOS"),
+            "C7 emit_blood_abi suppresses QUERY_SHADER_STAGE_FBOS when opcode 15 is occupied");
+        checkEq(0L, countOccurrences(javaAbiQCol, "public static final long QUERY_SHADER_STAGE_FBOS"),
+            "C7 emit_java_host_abi suppresses QUERY_SHADER_STAGE_FBOS when opcode 15 is occupied");
+        checkEq(1L, countOccurrences(bloodAbiQCol, "pub const QUERY_OTHER_15"),
+            "C7 emit_blood_abi emits QUERY_OTHER_15 at opcode 15");
+        checkEq(1L, countOccurrences(javaAbiQCol, "public static final long QUERY_OTHER_15"),
+            "C7 emit_java_host_abi emits QUERY_OTHER_15 at opcode 15");
 
         byte[] mouseBlood = Files.readAllBytes(ioDir.resolve("c7_mouse_blood.bin"));
         byte[] mouseRt = Files.readAllBytes(ioDir.resolve("c7_mouse_rt.bin"));
@@ -2191,6 +2243,9 @@ public final class CrossLangWireTest {
         s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_STAGE_PROGRAMS)\n");
         s.append("    prim.push_u64_le(mut c7, wire.HF_DEPTHTEX1_FBO)\n");
         s.append("    prim.push_u64_le(mut c7, wire.HF_OUT_RIGHT_EXCL_X)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.QUERY_SHADER_STAGE_FBOS)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STAGE_FBOS_COUNT)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.SHADER_STAGE_FBOS_BYTES)\n");
         s.append("    prim.push_u64_le(mut c7, wire.ABI_SCHEMA_HASH)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c7_consts.bin\", c7.view_of())?\n");
         s.append("    let hfr: Vec<u8> = Vec.new<u8>()\n");
@@ -2239,6 +2294,22 @@ public final class CrossLangWireTest {
         s.append("    let aj_part_s: str = wire.emit_java_host_abi(ext7_part)\n");
         s.append("    let aj_part_b: [u8] = aj_part_s\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_part.txt\", aj_part_b)?\n");
+        s.append("    let ext7_qsame: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("    ext7_qsame.queries.push(wire.AbiOpSpec { value: wire.QUERY_SHADER_STAGE_FBOS, name: \"QUERY_SHADER_STAGE_FBOS\", doc: \"Extended schema stage FBO query.\" })\n");
+        s.append("    let ab_qs_s: str = wire.emit_blood_abi(ext7_qsame)\n");
+        s.append("    let ab_qs_b: [u8] = ab_qs_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_blood_qsame.txt\", ab_qs_b)?\n");
+        s.append("    let aj_qs_s: str = wire.emit_java_host_abi(ext7_qsame)\n");
+        s.append("    let aj_qs_b: [u8] = aj_qs_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_qsame.txt\", aj_qs_b)?\n");
+        s.append("    let ext7_qcol: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("    ext7_qcol.queries.push(wire.AbiOpSpec { value: 15u64, name: \"QUERY_OTHER_15\", doc: \"Extended schema query occupying opcode 15.\" })\n");
+        s.append("    let ab_qc_s: str = wire.emit_blood_abi(ext7_qcol)\n");
+        s.append("    let ab_qc_b: [u8] = ab_qc_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_blood_qcol.txt\", ab_qc_b)?\n");
+        s.append("    let aj_qc_s: str = wire.emit_java_host_abi(ext7_qcol)\n");
+        s.append("    let aj_qc_b: [u8] = aj_qc_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_qcol.txt\", aj_qc_b)?\n");
         s.append("    let mb_all: [u8; 48] = [0xAAu8; 48]\n");
         s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: 128.0f32, y: 256.5f32, button: 0u8, action: 1u8, flags: 0u32 }, mut mb_all[0u64..16u64])\n");
         s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: std.f32.from_bits(0x8000_0000u32), y: -12.5f32, button: 1u8, action: 0u8, flags: 0xA55A0001u32 }, mut mb_all[16u64..32u64])\n");
