@@ -1705,6 +1705,59 @@ test "portbus_bridge_raw_stock_codec_roundtrip_fifo_and_validation" {
     let distinct_sync: RsPortBusSync = RsPortBusSync.new()
     assert rs_decode_portbus_raw_stock(dup_rec.view_of(), mut distinct_sync)? == 2u32
 
+    // Colliding identities summing past i64.MAX for the same folded key fail without mutating sync.
+    let ov_rec: Vec<u8> = Vec.filled<u8>(4u64 + 2u64 * RS_PORTBUS_RAW_STOCK_ENTRY_BYTES, 0u8)
+    wire.put_u32_le(mut ov_rec.view_of_mut(), 0u64, 2u32)
+    wire.put_u64_le(mut ov_rec.view_of_mut(), 4u64, item_bits)
+    wire.put_u64_le(mut ov_rec.view_of_mut(), 12u64, h_lo)
+    wire.put_u32_le(mut ov_rec.view_of_mut(), 20u64, 0u32)
+    wire.put_i64_le(mut ov_rec.view_of_mut(), 24u64, std.i64.MAX)
+    ov_rec[32u64] = marrow.PORT_DOMAIN_ITEM
+    let off2: u64 = 4u64 + RS_PORTBUS_RAW_STOCK_ENTRY_BYTES
+    wire.put_u64_le(mut ov_rec.view_of_mut(), off2, item_bits)
+    wire.put_u64_le(mut ov_rec.view_of_mut(), off2 + 8u64, h_hi)
+    wire.put_u32_le(mut ov_rec.view_of_mut(), off2 + 16u64, 0u32)
+    wire.put_i64_le(mut ov_rec.view_of_mut(), off2 + 20u64, 1i64)
+    ov_rec[off2 + 28u64] = marrow.PORT_DOMAIN_ITEM
+    assert (try rs_decode_portbus_raw_stock(ov_rec.view_of(), mut sync)) == .Err(save.SaveError.BadHeader)
+    assert rs_encode_portbus_raw_stock(sync)? == before_bytes
+
+    // Duplicate identity summing past i64.MAX still reports DuplicateKey.
+    wire.put_u64_le(mut ov_rec.view_of_mut(), off2 + 8u64, h_lo)
+    assert (try rs_decode_portbus_raw_stock(ov_rec.view_of(), mut sync)) == .Err(save.SaveError.DuplicateKey)
+
+    // Sum equal to i64.MAX across colliding hashes succeeds and reconciles FIFO to the newer hash.
+    wire.put_u64_le(mut ov_rec.view_of_mut(), off2 + 8u64, h_hi)
+    wire.put_i64_le(mut ov_rec.view_of_mut(), 24u64, std.i64.MAX - 1i64)
+    let max_sync: RsPortBusSync = RsPortBusSync.new()
+    assert rs_decode_portbus_raw_stock(ov_rec.view_of(), mut max_sync)? == 2u32
+    let (w_max, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 16i64 * bkt)
+    let _ = storage.StorageNetwork.insert(mut w_max.storage, item_key, 1i64, false)
+    let exp_max: u32 = RsNodePool.add_exporter(mut w_max.nodes, 0i32, 0i32, 64i32, 75i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w_max.nodes, exp_max, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w_max, exp_max, up_fast)
+    let ef_max: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut ef_max, item_key)
+    assert RsNodePool.set_exporter_filter(mut w_max.nodes, exp_max, move ef_max)
+    let k_max: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 75i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_max, SLOT_EIO, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w_max, mut max_sync) }
+    match marrow.sim_port_get(sim, k_max) {
+        .Some(v) => assert v.resource_hash == h_hi && v.meta_id == 0u32 && v.amount == 1i64,
+        .None => assert false,
+    }
+    assert RsPortBusSync.raw_stock_count(max_sync) == 0u64
+
+    // Distinct folded keys (different metadata) may each carry i64.MAX independently.
+    wire.put_i64_le(mut ov_rec.view_of_mut(), 24u64, std.i64.MAX)
+    wire.put_u64_le(mut ov_rec.view_of_mut(), off2, item_bits_m7)
+    wire.put_u64_le(mut ov_rec.view_of_mut(), off2 + 8u64, h_lo)
+    wire.put_u32_le(mut ov_rec.view_of_mut(), off2 + 16u64, 7u32)
+    wire.put_i64_le(mut ov_rec.view_of_mut(), off2 + 20u64, std.i64.MAX)
+    let sep_sync: RsPortBusSync = RsPortBusSync.new()
+    assert rs_decode_portbus_raw_stock(ov_rec.view_of(), mut sep_sync)? == 2u32
+
     assert rs_encode_portbus_raw_stock(sync)? == before_bytes
     assert rs_decode_portbus_raw_stock([0u8, 0u8, 0u8, 0u8], mut sync)? == 0u32
     assert RsPortBusSync.raw_stock_count(sync) == 0u64

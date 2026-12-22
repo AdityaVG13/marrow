@@ -176,6 +176,7 @@ priv struct RecipeOrderState {
     pub child_short_seq: u64
     pub retries: u32
     pub saw_cycle: bool
+    pub tried_exact_first: bool
 }
 
 priv struct Frame {
@@ -240,6 +241,7 @@ priv struct SolverState {
     pub coal_undo_hi: Vec<u32>
     pub order_stack: Vec<RecipeOrderState>
     pub order_retries: u32
+    pub hit_order_budget: bool
     pub steps: Vec<CraftStep>
     pub step_inputs: Vec<(u64, i64)>
     pub stack: Vec<Frame>
@@ -304,6 +306,7 @@ priv fn state_new(max_steps: u32) -> SolverState {
         coal_undo_hi: Vec.new<u32>()
         order_stack: Vec.new<RecipeOrderState>()
         order_retries: 0u32
+        hit_order_budget: false
         steps: Vec.new<CraftStep>()
         step_inputs: Vec.new<(u64, i64)>()
         stack: Vec.new<Frame>()
@@ -506,6 +509,7 @@ priv fn dummy_order_state() -> RecipeOrderState {
         child_short_seq: 0u64
         retries: 0u32
         saw_cycle: false
+        tried_exact_first: false
     }
 }
 
@@ -531,31 +535,72 @@ priv fn coalesce_has_deferred_exact(st: SolverState, start: u64, end: u64) -> bo
     false
 }
 
+priv fn reorder_coal_exact_first(mut st: SolverState, start: u64, end: u64) -> bool {
+    let first_tag: u64 = start
+    while first_tag < end && !st.coal_ings[first_tag].is_tag {
+        first_tag += 1u64
+    }
+    if first_tag >= end {
+        return false
+    }
+    let has_exact: bool = false
+    let scan: u64 = first_tag + 1u64
+    while scan < end {
+        if !st.coal_ings[scan].is_tag {
+            has_exact = true
+            break
+        }
+        scan += 1u64
+    }
+    if !has_exact {
+        return false
+    }
+    let tags_tmp: Vec<CoalIng> = Vec.with_capacity<CoalIng>(end - first_tag)
+    let w: u64 = first_tag
+    let r_i: u64 = first_tag
+    while r_i < end {
+        let item: CoalIng = st.coal_ings[r_i]
+        if item.is_tag {
+            tags_tmp.push(item)
+        } else {
+            st.coal_ings[w] = item
+            w += 1u64
+        }
+        r_i += 1u64
+    }
+    let t_i: u64 = 0u64
+    while t_i < tags_tmp.len() {
+        st.coal_ings[w] = tags_tmp[t_i]
+        w += 1u64
+        t_i += 1u64
+    }
+    true
+}
+
 priv fn find_competing_earlier_tag(
     st: SolverState,
     start: u64,
     pos: u64,
     thresh_seq: u64,
 ) -> Option<u64> {
-    let t: u64 = pos
-    while t > start {
-        t -= 1u64
-        if !st.coal_ings[t].is_tag {
-            continue
-        }
-        let u_lo: u64 = st.coal_undo_lo[t].to_u64()
-        let u_hi: u64 = st.coal_undo_hi[t].to_u64()
-        let ui: u64 = u_lo
-        while ui < u_hi && ui < st.undo.len() {
-            let e: UndoEntry = st.undo[ui]
-            let s_idx: u64 = e.slot.to_u64()
-            let lowered: bool = (e.kind == UNDO_AVAIL && e.prev > st.avail[s_idx])
-                || (e.kind == UNDO_SURPLUS && e.prev > st.surplus[s_idx])
-            if lowered && st.short_seq_of[s_idx] >= thresh_seq {
-                return .Some(t)
+    let t: u64 = start
+    while t < pos {
+        if st.coal_ings[t].is_tag {
+            let u_lo: u64 = st.coal_undo_lo[t].to_u64()
+            let u_hi: u64 = st.coal_undo_hi[t].to_u64()
+            let ui: u64 = u_lo
+            while ui < u_hi && ui < st.undo.len() {
+                let e: UndoEntry = st.undo[ui]
+                let s_idx: u64 = e.slot.to_u64()
+                let lowered: bool = (e.kind == UNDO_AVAIL && e.prev > st.avail[s_idx])
+                    || (e.kind == UNDO_SURPLUS && e.prev > st.surplus[s_idx])
+                if lowered && st.short_seq_of[s_idx] >= thresh_seq {
+                    return .Some(t)
+                }
+                ui += 1u64
             }
-            ui += 1u64
         }
+        t += 1u64
     }
     .None
 }
@@ -661,6 +706,7 @@ priv fn reset_for_preview(mut st: SolverState) {
     st.coal_undo_hi.clear()
     st.order_stack.clear()
     st.order_retries = 0u32
+    st.hit_order_budget = false
     st.steps.clear()
     st.step_inputs.clear()
     st.stack.clear()
@@ -1411,6 +1457,7 @@ priv fn run_solver(
                         child_short_seq: seq_now
                         retries: 0u32
                         saw_cycle: false
+                        tried_exact_first: false
                     })
                 }
                 f.phase = 1u8
@@ -1488,24 +1535,48 @@ priv fn run_solver(
                             f.cursor += 1u32
                         }
                     } else {
-                        if !f.allow_missing && !child_overflow && !f.child_is_tag && f.cursor > f.range_start && f.has_order_state {
+                        if !f.allow_missing && !child_overflow && f.has_order_state && f.cursor > f.range_start {
                             let top_i: u64 = st.order_stack.len() - 1u64
                             let ro: RecipeOrderState = st.order_stack[top_i]
-                            if ro.retries < MAX_RECIPE_ORDER_RETRIES && st.order_retries < MAX_TOTAL_ORDER_RETRIES {
+                            let start: u64 = f.range_start.to_u64()
+                            let end: u64 = f.range_end.to_u64()
+                            let pos: u64 = f.cursor.to_u64()
+                            let want_retry: bool = false
+                            let use_exact_first: bool = false
+                            let promo_dst: u64 = 0u64
+                            if !f.child_is_tag {
                                 let thresh: u64 = if st.last_memo_fail_seq >= ro.child_short_seq {
                                     ro.entry_short_seq
                                 } else {
                                     ro.child_short_seq
                                 }
-                                if find_competing_earlier_tag(st, f.range_start.to_u64(), f.cursor.to_u64(), thresh) is .Some(dst) {
-                                    let pos: u64 = f.cursor.to_u64()
-                                    let item: CoalIng = st.coal_ings[pos]
-                                    let shift: u64 = pos
-                                    while shift > dst {
-                                        st.coal_ings[shift] = st.coal_ings[shift - 1u64]
-                                        shift -= 1u64
+                                if find_competing_earlier_tag(st, start, pos, thresh) is .Some(dst) {
+                                    want_retry = true
+                                    promo_dst = dst
+                                }
+                            }
+                            if !want_retry
+                                && !ro.tried_exact_first
+                                && coalesce_has_deferred_exact(st, start, end)
+                                && find_competing_earlier_tag(st, start, pos, ro.entry_short_seq).is_some()
+                            {
+                                want_retry = true
+                                use_exact_first = true
+                            }
+                            if want_retry {
+                                if ro.retries < MAX_RECIPE_ORDER_RETRIES && st.order_retries < MAX_TOTAL_ORDER_RETRIES {
+                                    if use_exact_first {
+                                        let _: bool = reorder_coal_exact_first(mut st, start, end)
+                                        st.order_stack[top_i].tried_exact_first = true
+                                    } else {
+                                        let item: CoalIng = st.coal_ings[pos]
+                                        let shift: u64 = pos
+                                        while shift > promo_dst {
+                                            st.coal_ings[shift] = st.coal_ings[shift - 1u64]
+                                            shift -= 1u64
+                                        }
+                                        st.coal_ings[promo_dst] = item
                                     }
-                                    st.coal_ings[dst] = item
                                     f.cp_undo = ro.cp_undo
                                     f.cp_steps = ro.cp_steps
                                     f.cp_step_inputs = ro.cp_step_inputs
@@ -1525,6 +1596,8 @@ priv fn run_solver(
                                     f.cursor = f.range_start
                                     st.stack.push(move f)
                                     continue
+                                } else {
+                                    st.hit_order_budget = true
                                 }
                             }
                         }
@@ -2266,6 +2339,9 @@ priv fn plan_inner(
     )
     if st.abort_err != CRAFT_OK {
         return empty_plan(false, st.abort_err, st.nodes_visited)
+    }
+    if !ok && st.hit_order_budget {
+        return empty_plan(false, CRAFT_ERR_BUDGET, st.nodes_visited)
     }
     if ok {
         if !plan_replay_fits_i64(st, recipes) {

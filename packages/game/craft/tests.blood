@@ -4055,3 +4055,150 @@ test "autocraft_promotes_only_blocked_exact_input_for_mixed_catalyst_ordering" {
     assert !p_chain.ok && p_chain.err_code == CRAFT_ERR_MISSING
     assert p_chain.nodes_visited < 1000u32
 }
+
+test "autocraft_retries_exact_first_when_fallback_recipe_hides_tag_shortage" {
+    let item_a: u64 = 10u64
+    let item_b: u64 = 20u64
+    let item_c: u64 = 30u64
+    let item_d: u64 = 40u64
+    let target: u64 = 50u64
+    let target_tag: u64 = 51u64
+    let tag_a: u64 = 100u64
+    let tag_d: u64 = 101u64
+
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, tag_a, item_a)
+    TagStore.add_member(mut tags, tag_d, item_d)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    // Preferred B recipe consumes C and borrows A; alternate consumes D.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(item_c, 1i64), Ingredient.catalyst(item_a, 1i64)],
+        [Output.guaranteed(item_b, 1i64)],
+        "b_pref",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shapeless,
+        [Ingredient.item(item_d, 1i64)],
+        [Output.guaranteed(item_b, 1i64)],
+        "b_alt",
+    )
+    // Target inputs: [#A, B, D]. After #A takes A, B falls back to D and the final D fails.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 3u32, RecipeKind.Shapeless,
+        [Ingredient.tag(tag_a, 1i64), Ingredient.item(item_b, 1i64), Ingredient.item(item_d, 1i64)],
+        [Output.guaranteed(target, 1i64)],
+        "make_target",
+    )
+    // Same scenario when the trailing input is a tag #D.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 4u32, RecipeKind.Shapeless,
+        [Ingredient.tag(tag_a, 1i64), Ingredient.item(item_b, 1i64), Ingredient.tag(tag_d, 1i64)],
+        [Output.guaranteed(target_tag, 1i64)],
+        "make_target_tag",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let stock: [(u64, i64); 3] = [(item_a, 1i64), (item_c, 1i64), (item_d, 1i64)]
+    let p: CraftPlan = AutocraftSolver.plan(solver, idx, tags, stock, target, 1i64)
+    assert p.ok && p.err_code == CRAFT_OK
+    assert p.steps.len() == 2u64
+    assert p.steps[0u64].recipe_id == 1u32
+    assert p.steps[1u64].recipe_id == 3u32
+    assert CraftPlan.reserved_of(p, item_a) == 1i64
+    assert CraftPlan.reserved_of(p, item_c) == 1i64
+    assert CraftPlan.reserved_of(p, item_d) == 1i64
+
+    let pt: CraftPlan = AutocraftSolver.plan(solver, idx, tags, stock, target_tag, 1i64)
+    assert pt.ok && pt.err_code == CRAFT_OK && pt.steps.len() == 2u64
+
+    // Without C, even exact-first cannot succeed and returns CRAFT_ERR_MISSING cleanly.
+    let pm: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(item_a, 1i64), (item_d, 1i64)], target, 1i64)
+    assert !pm.ok && pm.err_code == CRAFT_ERR_MISSING
+}
+
+test "autocraft_promotes_past_earliest_competing_tag_and_reports_retry_budget" {
+    let item_a: u64 = 10u64
+    let item_b: u64 = 20u64
+    let item_c: u64 = 30u64
+    let target: u64 = 40u64
+
+    // 65 distinct 1-unit tags draining A, followed by B borrowing all 65 A and consuming 1 C.
+    let tags: TagStore = TagStore.new()
+    let ings: Vec<Ingredient> = Vec.with_capacity<Ingredient>(66u64)
+    let i: u64 = 0u64
+    while i < 65u64 {
+        let tid: u64 = 1000u64 + i
+        TagStore.add_member(mut tags, tid, item_a)
+        ings.push(Ingredient.tag(tid, 1i64))
+        i += 1u64
+    }
+    ings.push(Ingredient.item(item_b, 1i64))
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(item_c, 1i64), Ingredient.catalyst(item_a, 65i64)],
+        [Output.guaranteed(item_b, 1i64)],
+        "make_b",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shapeless,
+        ings.view_of(),
+        [Output.guaranteed(target, 1i64)],
+        "make_target",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let p: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(item_a, 65i64), (item_c, 1i64)], target, 1i64)
+    assert p.ok && p.err_code == CRAFT_OK
+    assert p.steps.len() == 2u64
+    assert p.steps[0u64].recipe_id == 1u32
+    assert p.steps[1u64].recipe_id == 2u32
+    assert CraftPlan.reserved_of(p, item_a) == 65i64
+    assert CraftPlan.reserved_of(p, item_c) == 1i64
+
+    // 65 independent (tag_i, B_i) pairs each requiring a distinct promotion exceeds the per-recipe
+    // retry limit; report CRAFT_ERR_BUDGET instead of a false CRAFT_ERR_MISSING.
+    let btags: TagStore = TagStore.new()
+    let bidx: RecipeIndex = RecipeIndex.new()
+    let bings: Vec<Ingredient> = Vec.with_capacity<Ingredient>(130u64)
+    let bstock: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(130u64)
+    let bi: u64 = 0u64
+    while bi < 65u64 {
+        let ai: u64 = 10_000u64 + bi
+        let ci: u64 = 20_000u64 + bi
+        let bi_item: u64 = 30_000u64 + bi
+        let ti: u64 = 40_000u64 + bi
+        TagStore.add_member(mut btags, ti, ai)
+        bstock.push((ai, 1i64))
+        bstock.push((ci, 1i64))
+        let _: u32 = RecipeIndex.add_simple(
+            mut bidx, (10u64 + bi).to_u32(), RecipeKind.Shapeless,
+            [Ingredient.item(ci, 1i64), Ingredient.catalyst(ai, 1i64)],
+            [Output.guaranteed(bi_item, 1i64)],
+            "make_bi",
+        )
+        bings.push(Ingredient.tag(ti, 1i64))
+        bings.push(Ingredient.item(bi_item, 1i64))
+        bi += 1u64
+    }
+    let _: u32 = RecipeIndex.add_simple(
+        mut bidx, 1u32, RecipeKind.Shapeless,
+        bings.view_of(),
+        [Output.guaranteed(50_000u64, 1i64)],
+        "make_budget_target",
+    )
+    TagStore.build(mut btags)
+    RecipeIndex.build(mut bidx)
+
+    let big_solver: AutocraftSolver = AutocraftSolver { max_steps: 200_000u32 }
+    let pb: CraftPlan = AutocraftSolver.plan(big_solver, bidx, btags, bstock.view_of(), 50_000u64, 1i64)
+    assert !pb.ok && pb.err_code == CRAFT_ERR_BUDGET
+    assert pb.nodes_visited < 200_000u32
+}

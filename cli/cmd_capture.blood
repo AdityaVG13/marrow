@@ -2143,6 +2143,7 @@ priv fn cap_execute_entry_with(
 
         if is_rec_start {
             rec_started = true
+            rec_stopped = false
         } else if is_rec_stop {
             rec_stopped = true
             let sbody: str = slice_to_str_lossy(resp.body.view_of())
@@ -3221,6 +3222,7 @@ test "cmd_capture_encode_web_uses_unique_scratch_and_keeps_other_jobs_temp" {
 priv struct CapRecMockState {
     pub captures_dir: str
     pub start_out_paths: Vec<str>
+    pub stop_paths: Vec<str>
     pub write_payload: str
     pub fail_wait: bool
     pub now_ns: u64
@@ -3286,6 +3288,7 @@ priv layer CapRecMockHttp(st: std.sync.Shared<std.sync.Mutex<CapRecMockState>>):
             return cap_mock_json_resp(200u32, "{\"ok\":true}")
         }
         if method == "POST" && cap_path_is_route(path, "/record/stop") {
+            cap_mock_record_stop(st, path)
             return cap_mock_json_resp(200u32, "{\"recording\":false,\"state\":\"idle\"}")
         }
         if method == "GET" && path == "/record/status" {
@@ -3297,6 +3300,15 @@ priv layer CapRecMockHttp(st: std.sync.Shared<std.sync.Mutex<CapRecMockState>>):
 
 priv fn cap_mock_take_paths(st: std.sync.Shared<std.sync.Mutex<CapRecMockState>>) -> Vec<str> {
     std.sync.Shared.with_mutex(st) { mut s => std.mem.take(mut s.start_out_paths) }
+}
+
+priv fn cap_mock_record_stop(st: std.sync.Shared<std.sync.Mutex<CapRecMockState>>, path: str) {
+    let p: str = path.clone()
+    std.sync.Shared.with_mutex(st) { mut s => s.stop_paths.push(p.clone()) }
+}
+
+priv fn cap_mock_take_stop_paths(st: std.sync.Shared<std.sync.Mutex<CapRecMockState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(st) { mut s => std.mem.take(mut s.stop_paths) }
 }
 
 priv fn cap_mock_set_fail_wait(st: std.sync.Shared<std.sync.Mutex<CapRecMockState>>, fail_wait: bool) {
@@ -3352,6 +3364,7 @@ test "cmd_capture_record_start_forces_staged_out_path_and_blocks_bypass" {
         let st = std.sync.Shared.new_mutex<CapRecMockState>(CapRecMockState {
             captures_dir: captures_dir.clone()
             start_out_paths: Vec.new<str>()
+            stop_paths: Vec.new<str>()
             write_payload: "new-staged-bytes"
             fail_wait: true
             now_ns: 0u64
@@ -3460,5 +3473,160 @@ test "cmd_capture_record_start_forces_staged_out_path_and_blocks_bypass" {
         assert ok_sent.len() == 1u64 && ok_sent[0u64] != "demo-one.mvid"
         assert fs_read_text(existing) == .Some("new-staged-bytes")
         assert fs_list_sorted_names(captures_dir).len() == 1u64
+    }
+}
+
+test "cmd_capture_record_start_clears_prior_stop_for_cleanup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let (pid, seed) = std.sys.Fs.temp_seed("cmd-capture-rec-stop")
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-cap-stop-${pid}-${seed}")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        let game_dir: str = pjoin(base, "game")
+        let captures_dir: str = pjoin(pjoin(game_dir, ".marrow"), "captures")
+        assert fs_mkdir_all(captures_dir)
+        let existing: str = pjoin(captures_dir, "demo-one.mvid")
+        assert fs_write_text(existing, "original-demo-one")
+
+        let st = std.sync.Shared.new_mutex<CapRecMockState>(CapRecMockState {
+            captures_dir: captures_dir.clone()
+            start_out_paths: Vec.new<str>()
+            stop_paths: Vec.new<str>()
+            write_payload: "new-staged-bytes"
+            fail_wait: true
+            now_ns: 0u64
+        })
+        defer std.sync.Shared.release_mutex(move st)
+
+        // Prior POST /record/stop?reset=1 must not suppress cleanup after a new start fails.
+        let reset_then_fail: CaptureEntry = CaptureEntry {
+            slug: "demo",
+            id: "one",
+            demo_index: 1u32,
+            mode: "single",
+            pane: "single",
+            kind: CaptureKind.Video,
+            seed: 1u64,
+            out_rel: "site/public/media/docs/demo-one.webm",
+            target_path: "",
+            requires_tier: CaptureRequires.VideoRecord,
+            label: "Demo one",
+            note: "",
+            steps: [
+                CaptureStep { method: "POST", path: "/record/stop?reset=1", body_json: "{}", save: "", timeout_ms: 1000u32 },
+                CaptureStep { method: "POST", path: "/record/start", body_json: "{\"pace\":\"fixed_step\",\"out_path\":\"demo-one.mvid\"}", save: "", timeout_ms: 1000u32 },
+                CaptureStep { method: "POST", path: "/wait", body_json: "{\"frames\":1}", save: "", timeout_ms: 1000u32 },
+            ],
+        }
+        let r1: Result<CaptureManifestItem, str> = provide {
+            CapRecMockClock(st),
+            CapRecMockHttp(st),
+        } {
+            cap_execute_entry_with(game_dir, reset_then_fail, captures_dir, false, false, "", "")
+        }
+        assert r1 is .Err
+        let stops1: Vec<str> = cap_mock_take_stop_paths(st)
+        assert stops1.len() == 2u64
+        assert stops1[0u64] == "/record/stop?reset=1"
+        assert stops1[1u64] == "/record/stop"
+        assert fs_read_text(existing) == .Some("original-demo-one")
+
+        // Second recording after a completed stop also triggers cleanup when /wait fails.
+        let restart_then_fail: CaptureEntry = CaptureEntry {
+            slug: "demo",
+            id: "one",
+            demo_index: 1u32,
+            mode: "single",
+            pane: "single",
+            kind: CaptureKind.Video,
+            seed: 1u64,
+            out_rel: "site/public/media/docs/demo-one.webm",
+            target_path: "",
+            requires_tier: CaptureRequires.VideoRecord,
+            label: "Demo one",
+            note: "",
+            steps: [
+                CaptureStep { method: "POST", path: "/record/start", body_json: "{\"pace\":\"fixed_step\"}", save: "", timeout_ms: 1000u32 },
+                CaptureStep { method: "POST", path: "/record/stop", body_json: "{}", save: "", timeout_ms: 1000u32 },
+                CaptureStep { method: "POST", path: "/record/start", body_json: "{\"pace\":\"fixed_step\"}", save: "", timeout_ms: 1000u32 },
+                CaptureStep { method: "POST", path: "/wait", body_json: "{\"frames\":1}", save: "", timeout_ms: 1000u32 },
+            ],
+        }
+        let r2: Result<CaptureManifestItem, str> = provide {
+            CapRecMockClock(st),
+            CapRecMockHttp(st),
+        } {
+            cap_execute_entry_with(game_dir, restart_then_fail, captures_dir, false, false, "", "")
+        }
+        assert r2 is .Err
+        let stops2: Vec<str> = cap_mock_take_stop_paths(st)
+        assert stops2.len() == 2u64
+        assert stops2[0u64] == "/record/stop"
+        assert stops2[1u64] == "/record/stop"
+
+        // A rejected /record/start after a stop must not emit a duplicate cleanup stop.
+        let reset_then_bad_start: CaptureEntry = CaptureEntry {
+            slug: "demo",
+            id: "one",
+            demo_index: 1u32,
+            mode: "single",
+            pane: "single",
+            kind: CaptureKind.Video,
+            seed: 1u64,
+            out_rel: "site/public/media/docs/demo-one.webm",
+            target_path: "",
+            requires_tier: CaptureRequires.VideoRecord,
+            label: "Demo one",
+            note: "",
+            steps: [
+                CaptureStep { method: "POST", path: "/record/stop?reset=1", body_json: "{}", save: "", timeout_ms: 1000u32 },
+                CaptureStep { method: "POST", path: "/record/start", body_json: "{\"out_path\":42}", save: "", timeout_ms: 1000u32 },
+            ],
+        }
+        let r3: Result<CaptureManifestItem, str> = provide {
+            CapRecMockClock(st),
+            CapRecMockHttp(st),
+        } {
+            cap_execute_entry_with(game_dir, reset_then_bad_start, captures_dir, false, false, "", "")
+        }
+        assert r3 is .Err
+        let stops3: Vec<str> = cap_mock_take_stop_paths(st)
+        assert stops3.len() == 1u64
+        assert stops3[0u64] == "/record/stop?reset=1"
+
+        // End-of-steps cleanup also stops a recording started after an earlier reset stop.
+        cap_mock_set_fail_wait(st, false)
+        let reset_then_ok: CaptureEntry = CaptureEntry {
+            slug: "demo",
+            id: "one",
+            demo_index: 1u32,
+            mode: "single",
+            pane: "single",
+            kind: CaptureKind.Video,
+            seed: 1u64,
+            out_rel: "site/public/media/docs/demo-one.webm",
+            target_path: "",
+            requires_tier: CaptureRequires.VideoRecord,
+            label: "Demo one",
+            note: "",
+            steps: [
+                CaptureStep { method: "POST", path: "/record/stop?reset=1", body_json: "{}", save: "", timeout_ms: 1000u32 },
+                CaptureStep { method: "POST", path: "/record/start", body_json: "{\"pace\":\"fixed_step\"}", save: "", timeout_ms: 1000u32 },
+                CaptureStep { method: "POST", path: "/wait", body_json: "{\"frames\":1}", save: "", timeout_ms: 1000u32 },
+            ],
+        }
+        let r4: Result<CaptureManifestItem, str> = provide {
+            CapRecMockClock(st),
+            CapRecMockHttp(st),
+        } {
+            cap_execute_entry_with(game_dir, reset_then_ok, captures_dir, false, false, "", "")
+        }
+        assert r4 is .Ok
+        let stops4: Vec<str> = cap_mock_take_stop_paths(st)
+        assert stops4.len() == 2u64
+        assert stops4[0u64] == "/record/stop?reset=1"
+        assert stops4[1u64] == "/record/stop"
+        assert fs_read_text(existing) == .Some("new-staged-bytes")
     }
 }

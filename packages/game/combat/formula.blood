@@ -44,6 +44,366 @@ pub const TIER_NETHERITE: u8 = 4u8
 
 priv const EXACT_ROLL_LIMIT: u32 = 4096u32
 
+priv const ARMOR_MODE_NONE: u8 = 0u8
+priv const ARMOR_MODE_FLOOR: u8 = 1u8
+priv const ARMOR_MODE_CAP: u8 = 2u8
+priv const ARMOR_MODE_MID: u8 = 3u8
+priv const U512_LIMBS: u64 = 8u64
+
+@derive(Copy, Eq)
+priv struct U512 {
+    pub lo: [u64; 8]
+}
+
+priv fn u512_from_u64(v: u64) -> U512 {
+    U512 { lo: [v, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+}
+
+priv fn u512_is_zero(a: U512) -> bool {
+    let i: u64 = 0u64
+    while i < U512_LIMBS {
+        if a.lo[i] != 0u64 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn u512_cmp(a: U512, b: U512) -> Ordering {
+    let i: u64 = U512_LIMBS
+    while i > 0u64 {
+        i -= 1u64
+        if a.lo[i] < b.lo[i] {
+            return Ordering.Less
+        }
+        if a.lo[i] > b.lo[i] {
+            return Ordering.Greater
+        }
+    }
+    Ordering.Equal
+}
+
+priv fn u512_bit_len(a: U512) -> i32 {
+    let i: u64 = U512_LIMBS
+    while i > 0u64 {
+        i -= 1u64
+        let w: u64 = a.lo[i]
+        if w != 0u64 {
+            let lz: u64 = std.u64.leading_zeros(w)
+            return ((i << 6u64) + (64u64 - lz)).to_i32()
+        }
+    }
+    0i32
+}
+
+@overflow(wrap)
+priv fn u512_shl(a: U512, bits: u64) -> U512 {
+    let out: [u64; 8] = [0u64; 8]
+    if bits >= 512u64 {
+        return U512 { lo: out }
+    }
+    let word: u64 = bits >> 6u64
+    let sub: u64 = bits & 63u64
+    let i: u64 = word
+    while i < U512_LIMBS {
+        let src: u64 = i - word
+        let v: u64 = a.lo[src] << sub
+        if sub != 0u64 && src > 0u64 {
+            v = v | (a.lo[src - 1u64] >> (64u64 - sub))
+        }
+        out[i] = v
+        i += 1u64
+    }
+    U512 { lo: out }
+}
+
+priv fn u512_add(a: U512, b: U512) -> U512 {
+    let out: [u64; 8] = [0u64; 8]
+    let carry: u64 = 0u64
+    let i: u64 = 0u64
+    while i < U512_LIMBS {
+        let (s, c) = std.u64.add_carry(a.lo[i], b.lo[i], carry)
+        out[i] = s
+        carry = c
+        i += 1u64
+    }
+    U512 { lo: out }
+}
+
+priv fn u512_sub(a: U512, b: U512) -> U512 {
+    let out: [u64; 8] = [0u64; 8]
+    let borrow: u64 = 0u64
+    let i: u64 = 0u64
+    while i < U512_LIMBS {
+        let (d, br) = std.u64.sub_borrow(a.lo[i], b.lo[i], borrow)
+        out[i] = d
+        borrow = br
+        i += 1u64
+    }
+    U512 { lo: out }
+}
+
+priv fn u512_mul_u64(a: U512, m: u64) -> U512 {
+    let out: [u64; 8] = [0u64; 8]
+    let carry: u64 = 0u64
+    let i: u64 = 0u64
+    while i < U512_LIMBS {
+        let w: std.u64.Wide = std.u64.mul_wide(a.lo[i], m)
+        let (s, c0) = std.u64.add_carry(w.lo, carry, 0u64)
+        out[i] = s
+        let (nc, _) = std.u64.add_carry(w.hi, c0, 0u64)
+        carry = nc
+        i += 1u64
+    }
+    U512 { lo: out }
+}
+
+priv fn u512_mul(a: U512, b: U512) -> U512 {
+    let out: [u64; 8] = [0u64; 8]
+    let i: u64 = 0u64
+    while i < U512_LIMBS {
+        let ai: u64 = a.lo[i]
+        if ai != 0u64 {
+            let carry: u64 = 0u64
+            let j: u64 = 0u64
+            while i + j < U512_LIMBS {
+                let w: std.u64.Wide = std.u64.mul_wide(ai, b.lo[j])
+                let (s0, c0) = std.u64.add_carry(out[i + j], w.lo, 0u64)
+                let (s1, c1) = std.u64.add_carry(s0, carry, 0u64)
+                out[i + j] = s1
+                let (nc, _) = std.u64.add_carry(w.hi, c0, c1)
+                carry = nc
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    U512 { lo: out }
+}
+
+priv fn f32_to_dyadic(v: f32) -> (u64, i32) {
+    let bits: u32 = v.to_bits()
+    let exp_bits: u32 = (bits >> 23u32) & 0xFFu32
+    let frac: u32 = bits & 0x007F_FFFFu32
+    let m: u64 = if exp_bits == 0u32 { frac.to_u64() } else { (frac | 0x0080_0000u32).to_u64() }
+    let e: i32 = if exp_bits == 0u32 { -149i32 } else { exp_bits.to_i32() - 150i32 }
+    if m != 0u64 {
+        let tz: u64 = std.u64.trailing_zeros(m)
+        m = m >> tz
+        e = e + tz.to_i32()
+    }
+    (m, e)
+}
+
+priv fn u512_int_sub_dyadic(k: u64, m: u64, e: i32) -> (U512, i32, bool) {
+    let kv: U512 = u512_from_u64(k)
+    if m == 0u64 {
+        return (kv, 0i32, false)
+    }
+    if e >= 0i32 {
+        let sub: U512 = u512_shl(u512_from_u64(m), e.to_u64())
+        if u512_cmp(kv, sub) is .Less {
+            (u512_sub(sub, kv), 0i32, true)
+        } else {
+            (u512_sub(kv, sub), 0i32, false)
+        }
+    } else {
+        let shift: u64 = (0i32 - e).to_u64()
+        let ks: U512 = u512_shl(kv, shift)
+        let sub: U512 = u512_from_u64(m)
+        if u512_cmp(ks, sub) is .Less {
+            (u512_sub(sub, ks), e, true)
+        } else {
+            (u512_sub(ks, sub), e, false)
+        }
+    }
+}
+
+priv fn u512_int_add_dyadic(k: u64, m: u64, e: i32) -> (U512, i32) {
+    let kv: U512 = u512_from_u64(k)
+    if m == 0u64 {
+        return (kv, 0i32)
+    }
+    if e >= 0i32 {
+        (u512_add(kv, u512_shl(u512_from_u64(m), e.to_u64())), 0i32)
+    } else {
+        let shift: u64 = (0i32 - e).to_u64()
+        (u512_add(u512_shl(kv, shift), u512_from_u64(m)), e)
+    }
+}
+
+priv fn u512_cmp_dyadic(a: U512, ea: i32, b: U512, eb: i32) -> Ordering {
+    let ba: i32 = u512_bit_len(a)
+    let bb: i32 = u512_bit_len(b)
+    if ba == 0i32 && bb == 0i32 {
+        return Ordering.Equal
+    }
+    if ba == 0i32 {
+        return Ordering.Less
+    }
+    if bb == 0i32 {
+        return Ordering.Greater
+    }
+    let top_a: i32 = ba + ea
+    let top_b: i32 = bb + eb
+    if top_a < top_b {
+        return Ordering.Less
+    }
+    if top_a > top_b {
+        return Ordering.Greater
+    }
+    if ea > eb {
+        u512_cmp(u512_shl(a, (ea - eb).to_u64()), b)
+    } else if eb > ea {
+        u512_cmp(a, u512_shl(b, (eb - ea).to_u64()))
+    } else {
+        u512_cmp(a, b)
+    }
+}
+
+/// Compares the exact rational shield FE cost against integer `q` using stack-only 512-bit math.
+/// All `f32` inputs are exact dyadic rationals; products stay within 428 bits across every branch.
+priv fn combat_cmp_exact_shield_cost(
+    armor_mode: u8,
+    raw_dmg: f32,
+    armor_f: f32,
+    tough_f: f32,
+    ratio_f: f32,
+    magic_num_u: u64,
+    magic_den_u: u64,
+    rate: u64,
+    q: u64,
+) -> Ordering {
+    if magic_num_u == 0u64 {
+        return if q == 0u64 { Ordering.Equal } else { Ordering.Less }
+    }
+    if q == 0u64 {
+        return Ordering.Greater
+    }
+    let (md, ed): (u64, i32) = f32_to_dyadic(raw_dmg)
+    let (mr, er): (u64, i32) = f32_to_dyadic(ratio_f)
+    if md == 0u64 || mr == 0u64 || rate == 0u64 {
+        return Ordering.Less
+    }
+    let inner_m: U512 = u512_from_u64(1u64)
+    let inner_e: i32 = 0i32
+    let div_m: U512 = u512_from_u64(1u64)
+    let div_e: i32 = 0i32
+    let armor_den_u: u64 = 1u64
+    if armor_mode == ARMOR_MODE_FLOOR {
+        let (ma, ea): (u64, i32) = f32_to_dyadic(armor_f)
+        let (im, ie, _): (U512, i32, bool) = u512_int_sub_dyadic(125u64, ma, ea)
+        inner_m = im
+        inner_e = ie
+        armor_den_u = 125u64
+    } else if armor_mode == ARMOR_MODE_CAP {
+        armor_den_u = 5u64
+    } else if armor_mode == ARMOR_MODE_MID {
+        let (ma, ea): (u64, i32) = f32_to_dyadic(armor_f)
+        let (mt, et): (u64, i32) = f32_to_dyadic(tough_f)
+        let (am, ae, a_neg): (U512, i32, bool) = u512_int_sub_dyadic(25u64, ma, ea)
+        let (dm, de): (U512, i32) = u512_int_add_dyadic(8u64, mt, et)
+        let t2: U512 = u512_from_u64(md)
+        let e2: i32 = ed + 2i32
+        if u512_is_zero(am) {
+            inner_m = t2
+            inner_e = e2
+        } else {
+            let t1: U512 = u512_mul(am, dm)
+            let e1: i32 = ae + de
+            let ie: i32 = if e1 < e2 { e1 } else { e2 }
+            let a1: U512 = if e1 > ie { u512_shl(t1, (e1 - ie).to_u64()) } else { t1 }
+            let a2: U512 = if e2 > ie { u512_shl(t2, (e2 - ie).to_u64()) } else { t2 }
+            if a_neg {
+                if u512_cmp(a2, a1) is .Greater {
+                    inner_m = u512_sub(a2, a1)
+                } else {
+                    return Ordering.Less
+                }
+            } else {
+                inner_m = u512_add(a1, a2)
+            }
+            inner_e = ie
+        }
+        div_m = dm
+        div_e = de
+        armor_den_u = 25u64
+    }
+    let num: U512 = u512_mul_u64(inner_m, md)
+    num = u512_mul_u64(num, mr)
+    num = u512_mul_u64(num, magic_num_u)
+    num = u512_mul_u64(num, rate)
+    let num_e: i32 = inner_e + ed + er
+    let den: U512 = u512_mul_u64(div_m, armor_den_u * magic_den_u)
+    den = u512_mul_u64(den, q)
+    u512_cmp_dyadic(num, num_e, den, div_e)
+}
+
+priv fn combat_exact_shield_ceil(
+    armor_mode: u8,
+    raw_dmg: f32,
+    armor_f: f32,
+    tough_f: f32,
+    ratio_f: f32,
+    magic_num_u: u64,
+    magic_den_u: u64,
+    rate: u64,
+    pool: u64,
+    quot: f64,
+) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = pool
+    let two_pow_64: f64 = 18446744073709551616.0f64
+    if std.f64.is_finite(quot) && quot > 0.0f64 && quot < two_pow_64 {
+        let est_f: f64 = if quot < 4503599627370496.0f64 {
+            std.f64.floor(quot + 0.5f64)
+        } else {
+            quot
+        }
+        let est: u64 = if est_f >= two_pow_64 { std.u64.MAX } else { est_f.to_u64() }
+        let clamped_est: u64 = if est > pool { pool } else { est }
+        let pad_f: f64 = std.f64.ceil(quot * 1.0e-11f64)
+        let pad: u64 = if pad_f >= two_pow_64 {
+            pool
+        } else if pad_f < 2.0f64 {
+            2u64
+        } else {
+            pad_f.to_u64()
+        }
+        let cand_lo: u64 = std.u64.saturating_sub(clamped_est, pad)
+        if cand_lo > lo
+            && (combat_cmp_exact_shield_cost(
+                armor_mode, raw_dmg, armor_f, tough_f, ratio_f,
+                magic_num_u, magic_den_u, rate, cand_lo,
+            ) is .Greater)
+        {
+            lo = cand_lo
+        }
+        let cand_hi: u64 = std.u64.saturating_add(clamped_est, pad)
+        if cand_hi < hi
+            && !(combat_cmp_exact_shield_cost(
+                armor_mode, raw_dmg, armor_f, tough_f, ratio_f,
+                magic_num_u, magic_den_u, rate, cand_hi,
+            ) is .Greater)
+        {
+            hi = cand_hi
+        }
+    }
+    while hi - lo > 1u64 {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if combat_cmp_exact_shield_cost(
+            armor_mode, raw_dmg, armor_f, tough_f, ratio_f,
+            magic_num_u, magic_den_u, rate, mid,
+        ) is .Greater {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    hi
+}
+
 priv fn combat_gcd_u64(a_in: u64, b_in: u64) -> u64 {
     let a: u64 = a_in
     let b: u64 = b_in
@@ -349,17 +709,24 @@ pub fn mitigate_damage(
         }
     }
     let dmg: f64 = raw_dmg.to_f64()
-    let armor_v: f64 = if !std.f32.is_finite(armor) || armor <= 0.0f32 {
-        0.0f64
+    let armor_f: f32 = if !std.f32.is_finite(armor) || armor <= 0.0f32 {
+        0.0f32
+    } else if armor >= 30.0f32 {
+        30.0f32
     } else {
-        math.clamp_f64(armor.to_f64(), 0.0f64, 30.0f64)
+        armor
     }
-    let tough_v: f64 = if !std.f32.is_finite(toughness) || toughness <= 0.0f32 {
-        0.0f64
+    let armor_v: f64 = armor_f.to_f64()
+    let tough_f: f32 = if !std.f32.is_finite(toughness) || toughness <= 0.0f32 {
+        0.0f32
+    } else if toughness >= 20.0f32 {
+        20.0f32
     } else {
-        math.clamp_f64(toughness.to_f64(), 0.0f64, 20.0f64)
+        toughness
     }
+    let tough_v: f64 = tough_f.to_f64()
     let armor_dmg: u32 = 0u32
+    let armor_mode: u8 = ARMOR_MODE_NONE
     let pre_magic_num: f64 = dmg
     let cost_den_u: u64 = 1u64
     let cost_den_f: f64 = 1.0f64
@@ -377,12 +744,15 @@ pub fn mitigate_damage(
             let raw_eff: f64 = armor_v - dmg / divisor
             let floor_eff: f64 = armor_v * 0.2f64
             if raw_eff <= floor_eff {
+                armor_mode = ARMOR_MODE_FLOOR
                 pre_magic_num = dmg * (125.0f64 - armor_v)
                 cost_den_u = 125u64
             } else if raw_eff >= 20.0f64 {
+                armor_mode = ARMOR_MODE_CAP
                 pre_magic_num = dmg * 5.0f64
                 cost_den_u = 25u64
             } else {
+                armor_mode = ARMOR_MODE_MID
                 let div_x4: f64 = 8.0f64 + tough_v
                 if std.f64.floor(div_x4) == div_x4 {
                     let div_x4_u: u64 = div_x4.to_u64()
@@ -402,9 +772,11 @@ pub fn mitigate_damage(
         }
     }
     let magic_num_u: u64 = 1u64
+    let magic_den_u: u64 = 1u64
     if !bypass_magic && resistance_lvl > 0u32 {
         let keep_res: u32 = if resistance_lvl >= 5u32 { 0u32 } else { 5u32 - resistance_lvl }
         magic_num_u = magic_num_u * keep_res.to_u64()
+        magic_den_u = magic_den_u * 5u64
         cost_den_u = cost_den_u * 5u64
         dmg = dmg * (keep_res * 5u32).to_f64() / 25.0f64
     }
@@ -412,13 +784,15 @@ pub fn mitigate_damage(
         let clamped_epf: u32 = if epf >= 20u32 { 20u32 } else { epf }
         let keep_epf: u32 = 25u32 - clamped_epf
         magic_num_u = magic_num_u * keep_epf.to_u64()
+        magic_den_u = magic_den_u * 25u64
         cost_den_u = cost_den_u * 25u64
         dmg = dmg * keep_epf.to_f64() / 25.0f64
     }
     if dmg < 0.0f64 {
         dmg = 0.0f64
     }
-    let ratio: f64 = math.clamp01(shield_ratio).to_f64()
+    let ratio_f: f32 = math.clamp01(shield_ratio)
+    let ratio: f64 = ratio_f.to_f64()
     let energy_consumed: u64 = 0u64
     if ratio > 0.0f64 && dmg > 0.0f64 && shield_energy_fe > 0u64 {
         let desired_absorb: f64 = dmg * ratio
@@ -441,13 +815,32 @@ pub fn mitigate_damage(
             }
             let exact_cost_num: f64 = pre_magic_num * int_scale * ratio
             let cost_den: f64 = final_den_u.to_f64() * cost_den_f
-            if pool_f * cost_den >= exact_cost_num {
+            let quot: f64 = exact_cost_num / cost_den
+            let scale: f64 = if quot > 1.0f64 { quot } else { 1.0f64 }
+            let tol: f64 = scale * 1.0e-12f64
+            let affordable: bool = if std.f64.is_finite(quot) && std.f64.abs(pool_f - quot) <= tol + 1.0f64 {
+                !(combat_cmp_exact_shield_cost(
+                    armor_mode, raw_dmg, armor_f, tough_f, ratio_f,
+                    magic_num_u, magic_den_u, shield_fe_per_dmg, shield_energy_fe,
+                ) is .Greater)
+            } else {
+                pool_f * cost_den >= exact_cost_num
+            }
+            if affordable {
                 absorbed = desired_absorb
-                let needed_fe: f64 = std.f64.ceil(exact_cost_num / cost_den)
-                if !std.f64.is_finite(needed_fe) || needed_fe >= pool_f {
+                let needed_fe: f64 = std.f64.ceil(quot)
+                let floor_fe: f64 = std.f64.floor(quot)
+                if !std.f64.is_finite(needed_fe) {
                     energy_consumed = shield_energy_fe
-                } else if needed_fe <= 0.0f64 {
-                    energy_consumed = 0u64
+                } else if needed_fe >= pool_f
+                    || needed_fe >= 4503599627370496.0f64
+                    || quot - floor_fe <= tol
+                    || needed_fe - quot <= tol
+                {
+                    energy_consumed = combat_exact_shield_ceil(
+                        armor_mode, raw_dmg, armor_f, tough_f, ratio_f,
+                        magic_num_u, magic_den_u, shield_fe_per_dmg, shield_energy_fe, quot,
+                    )
                 } else {
                     let c: u64 = needed_fe.to_u64()
                     energy_consumed = if c > shield_energy_fe { shield_energy_fe } else { c }
