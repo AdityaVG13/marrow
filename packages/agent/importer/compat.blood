@@ -1,0 +1,575 @@
+namespace importer
+
+// Pure-Blood, zero-capability (`caps: []`) compatibility helpers for:
+// - `1.21.4+` / `26.1.2` target detection
+// - plural `data/<ns>/recipes/*.json` and `data/<ns>/loot_table[s]/*.json` routing
+// - non-power-of-two block/item atlas PNG detection
+// - BLAKE3-256 digest helpers and deterministic upstream LICENSE / NOTICE preservation
+
+priv const MAX_UPSTREAM_NOTICE_BYTES: u64 = 65_536u64
+priv const MAX_UPSTREAM_NOTICES: u64 = 32u64
+
+priv const LT_CTX_NONE: u8 = 0u8
+priv const LT_CTX_FN: u8 = 1u8
+priv const LT_CTX_COND: u8 = 2u8
+priv const LT_CTX_ENTRY: u8 = 3u8
+priv const LT_CTX_PROVIDER: u8 = 4u8
+priv const LT_CTX_PREDICATE: u8 = 5u8
+
+@derive(Copy, Eq)
+priv enum LootTableRoute {
+    VanillaOk,
+    MoveToMarrowLoot,
+    Malformed,
+}
+
+priv struct CollectedNotice {
+    pub path: str,
+    pub digest: [u8; 32],
+    pub body: str,
+}
+
+priv fn targets_mc_1_21_4_plus(mc_version: str) -> bool {
+    parse_mc_version_code(mc_version) >= 12104u32
+}
+
+priv fn is_power_of_two_u32(v: u32) -> bool {
+    v > 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+priv fn blake3_digest_bytes(raw: [u8]) -> [u8; 32] {
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    if raw.len() > 0u64 {
+        h.update(raw)
+    }
+    h.finish()
+}
+
+priv fn digest_cmp(a: [u8; 32], b: [u8; 32]) -> Ordering {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] < b[i] {
+            return Ordering.Less
+        }
+        if a[i] > b[i] {
+            return Ordering.Greater
+        }
+        i += 1u64
+    }
+    Ordering.Equal
+}
+
+priv fn digest_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    digest_cmp(a, b) is .Equal
+}
+
+priv fn format_dup_archive_warning(dup_idx: u64, orig_idx: u64) -> str {
+    let wb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    wb.push_str("skipped duplicate archive (arch#")
+    push_u64_dec(mut wb, dup_idx)
+    wb.push_str(" matches arch#")
+    push_u64_dec(mut wb, orig_idx)
+    wb.push_byte(')')
+    bytes_to_str_lossy(wb)
+}
+
+priv fn data_tail_offset(raw: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    if !starts_with_bytes(raw, "data/") {
+        return .None
+    }
+    let ns_end: u64 = 5u64
+    while ns_end < n && raw[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end <= 5u64 || ns_end + 1u64 >= n {
+        return .None
+    }
+    .Some(ns_end + 1u64)
+}
+
+priv struct DataSubdirRule {
+    pub singular: str,
+    pub plural: str,
+    pub target: str,
+}
+
+priv fn rewrite_data_subdir_ci(canon: str, rule: DataSubdirRule) -> str {
+    let raw: [u8] = canon
+    let off: u64 = match data_tail_offset(raw) {
+        .Some(v) => v,
+        .None => return canon.clone(),
+    }
+    let n: u64 = raw.len()
+    let tail: [u8] = raw[off..n]
+    let skip: u64 = if starts_with_ascii_ci(tail, rule.singular) {
+        rule.singular.len()
+    } else if starts_with_ascii_ci(tail, rule.plural) {
+        rule.plural.len()
+    } else {
+        return canon.clone()
+    }
+    if skip >= tail.len() || starts_with_bytes(tail, rule.target) {
+        return canon.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + rule.target.len())
+    out.push_bytes(raw[0u64..off])
+    out.push_str(rule.target)
+    out.push_bytes(raw[off + skip..n])
+    bytes_to_str_lossy(out)
+}
+
+priv fn is_legacy_plural_recipe_path(canon: [u8]) -> bool {
+    let off: u64 = match data_tail_offset(canon) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let tail: [u8] = canon[off..canon.len()]
+    starts_with_ascii_ci(tail, "recipes/") && tail.len() > 8u64 && ends_with_ascii_ci(tail, ".json")
+}
+
+priv fn is_loot_table_path(canon: [u8]) -> bool {
+    if !ends_with_ascii_ci(canon, ".json") {
+        return false
+    }
+    let off: u64 = match data_tail_offset(canon) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let tail: [u8] = canon[off..canon.len()]
+    (starts_with_ascii_ci(tail, "loot_table/") && tail.len() > 16u64)
+        || (starts_with_ascii_ci(tail, "loot_tables/") && tail.len() > 17u64)
+}
+
+priv fn is_non_vanilla_namespaced_id(raw: [u8]) -> bool {
+    let s: [u8] = if raw.len() > 0u64 && raw[0u64] == '!' {
+        raw[1u64..raw.len()]
+    } else {
+        raw
+    }
+    if !contains_byte(s, ':') {
+        return false
+    }
+    !starts_with_bytes(s, "minecraft:")
+}
+
+priv fn lt_str_is_non_vanilla(cur: std.json.Cursor) -> Result<bool, bool> {
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err(true),
+    }
+    if !(kind is .Str) {
+        return .Ok(false)
+    }
+    let s: str = try {
+        cur.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err(true),
+    }
+    .Ok(is_non_vanilla_namespaced_id(s))
+}
+
+priv fn lt_array_has_non_vanilla_str(cur: std.json.Cursor) -> Result<bool, bool> {
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err(true),
+    }
+    if !(kind is .Array) {
+        return .Ok(false)
+    }
+    let it: std.json.Cursor = cur
+    loop {
+        let el_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err(true),
+        }
+        match el_opt {
+            .None => return .Ok(false),
+            .Some(el) => {
+                match lt_str_is_non_vanilla(el) {
+                    .Ok(true) => return .Ok(true),
+                    .Ok(false) => (),
+                    .Err(_) => return .Err(true),
+                }
+            },
+        }
+    }
+}
+
+priv fn lt_object_has_non_vanilla_key(cur: std.json.Cursor) -> Result<bool, bool> {
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err(true),
+    }
+    if !(kind is .Object) {
+        return .Ok(false)
+    }
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err(true),
+        }
+        match f_opt {
+            .None => return .Ok(false),
+            .Some(f) => {
+                let k: str = try {
+                    f.key_str()?
+                } catch {
+                    std.json.Bad { .. } => return .Err(true),
+                }
+                if is_non_vanilla_namespaced_id(k) {
+                    return .Ok(true)
+                }
+            },
+        }
+    }
+}
+
+priv fn lt_child_ctx(k: [u8]) -> u8 {
+    if std.bytes.eq(k, "functions") || std.bytes.eq(k, "modifier") {
+        LT_CTX_FN
+    } else if std.bytes.eq(k, "conditions") || std.bytes.eq(k, "term") || std.bytes.eq(k, "terms") {
+        LT_CTX_COND
+    } else if std.bytes.eq(k, "entries") || std.bytes.eq(k, "children") {
+        LT_CTX_ENTRY
+    } else if std.bytes.eq(k, "predicate") {
+        LT_CTX_PREDICATE
+    } else if std.bytes.eq(k, "rolls")
+        || std.bytes.eq(k, "bonus_rolls")
+        || std.bytes.eq(k, "count")
+        || std.bytes.eq(k, "limit")
+        || std.bytes.eq(k, "provider")
+        || std.bytes.eq(k, "source")
+        || std.bytes.eq(k, "target")
+        || std.bytes.eq(k, "levels")
+        || std.bytes.eq(k, "enchantment_levels")
+        || std.bytes.eq(k, "chance")
+        || std.bytes.eq(k, "value")
+    {
+        LT_CTX_PROVIDER
+    } else {
+        LT_CTX_NONE
+    }
+}
+
+priv fn lt_scan_node(cur: std.json.Cursor, depth: u64, ctx: u8) -> LootTableRoute {
+    if depth >= MAX_JSON_MERGE_DEPTH {
+        return .Malformed
+    }
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Malformed,
+    }
+    if kind is .Array {
+        let it: std.json.Cursor = cur
+        let mv: bool = false
+        loop {
+            let el_opt: Option<std.json.Cursor> = try {
+                it.next_elem()?
+            } catch {
+                std.json.Bad { .. } => return .Malformed,
+            }
+            match el_opt {
+                .None => return if mv { .MoveToMarrowLoot } else { .VanillaOk },
+                .Some(el) => {
+                    let sub: LootTableRoute = lt_scan_node(el, depth + 1u64, ctx)
+                    if sub == .Malformed {
+                        return .Malformed
+                    }
+                    if sub == .MoveToMarrowLoot {
+                        mv = true
+                    }
+                },
+            }
+        }
+    }
+    if kind is .Object {
+        let it: std.json.Cursor = cur
+        let mv: bool = false
+        loop {
+            let f_opt: Option<std.json.Field> = try {
+                it.next_field()?
+            } catch {
+                std.json.Bad { .. } => return .Malformed,
+            }
+            match f_opt {
+                .None => return if mv { .MoveToMarrowLoot } else { .VanillaOk },
+                .Some(f) => {
+                    let k_str: str = try {
+                        f.key_str()?
+                    } catch {
+                        std.json.Bad { .. } => return .Malformed,
+                    }
+                    let k: [u8] = k_str
+                    if !std.bytes.eq(k, "properties") {
+                        if std.bytes.eq(k, "neoforge:conditions")
+                            || std.bytes.eq(k, "forge:conditions")
+                            || std.bytes.eq(k, "fabric:load_conditions")
+                        {
+                            mv = true
+                        }
+                        if ctx == LT_CTX_FN && std.bytes.eq(k, "function") {
+                            match lt_str_is_non_vanilla(f.value) {
+                                .Ok(true) => mv = true,
+                                .Ok(false) => (),
+                                .Err(_) => return .Malformed,
+                            }
+                        } else if ctx == LT_CTX_FN && (std.bytes.eq(k, "include") || std.bytes.eq(k, "exclude")) {
+                            match lt_array_has_non_vanilla_str(f.value) {
+                                .Ok(true) => mv = true,
+                                .Ok(false) => (),
+                                .Err(_) => return .Malformed,
+                            }
+                        } else if (ctx == LT_CTX_FN || ctx == LT_CTX_PREDICATE) && std.bytes.eq(k, "components") {
+                            match lt_object_has_non_vanilla_key(f.value) {
+                                .Ok(true) => mv = true,
+                                .Ok(false) => (),
+                                .Err(_) => return .Malformed,
+                            }
+                        } else if ctx == LT_CTX_COND && std.bytes.eq(k, "condition") {
+                            match lt_str_is_non_vanilla(f.value) {
+                                .Ok(true) => mv = true,
+                                .Ok(false) => (),
+                                .Err(_) => return .Malformed,
+                            }
+                        } else if (depth == 0u64 || ctx == LT_CTX_ENTRY || ctx == LT_CTX_PROVIDER) && std.bytes.eq(k, "type") {
+                            match lt_str_is_non_vanilla(f.value) {
+                                .Ok(true) => mv = true,
+                                .Ok(false) => (),
+                                .Err(_) => return .Malformed,
+                            }
+                        }
+                        let next_ctx: u8 = lt_child_ctx(k)
+                        let sub: LootTableRoute = lt_scan_node(f.value, depth + 1u64, next_ctx)
+                        if sub == .Malformed {
+                            return .Malformed
+                        }
+                        if sub == .MoveToMarrowLoot {
+                            mv = true
+                        }
+                    }
+                },
+            }
+        }
+    }
+    .VanillaOk
+}
+
+priv fn classify_loot_table_route(raw: [u8]) -> LootTableRoute {
+    if !is_valid_json_object(raw) {
+        return .Malformed
+    }
+    let body: [u8] = strip_utf8_bom(raw)
+    lt_scan_node(std.json.Cursor.new(body), 0u64, LT_CTX_NONE)
+}
+
+priv fn is_atlas_sprite_texture_path(canon: [u8]) -> bool {
+    let n: u64 = canon.len()
+    if !starts_with_bytes(canon, "assets/") {
+        return false
+    }
+    let ns_end: u64 = 7u64
+    while ns_end < n && canon[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end <= 7u64 || ns_end + 1u64 >= n {
+        return false
+    }
+    let rest: [u8] = canon[ns_end + 1u64..n]
+    starts_with_ascii_ci(rest, "textures/block/")
+        || starts_with_ascii_ci(rest, "textures/blocks/")
+        || starts_with_ascii_ci(rest, "textures/item/")
+        || starts_with_ascii_ci(rest, "textures/items/")
+}
+
+priv fn should_warn_non_pot_texture(canon: [u8], w: u32, h: u32, has_mcmeta: bool) -> bool {
+    if !is_atlas_sprite_texture_path(canon) {
+        return false
+    }
+    if is_power_of_two_u32(w) && is_power_of_two_u32(h) {
+        return false
+    }
+    if has_mcmeta && is_power_of_two_u32(w) && h > 0u32 && (h % w) == 0u32 {
+        return false
+    }
+    true
+}
+
+priv fn format_non_pot_warning(canon: str, w: u32, h: u32) -> str {
+    let wb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(canon.len() + 48u64)
+    wb.push_str("non-power-of-two texture: ")
+    wb.push_str(canon)
+    wb.push_str(" (")
+    push_u64_dec(mut wb, w.to_u64())
+    wb.push_byte('x')
+    push_u64_dec(mut wb, h.to_u64())
+    wb.push_byte(')')
+    bytes_to_str_lossy(wb)
+}
+
+priv fn is_notice_text_ext(base: [u8]) -> bool {
+    if ends_with_ascii_ci(base, ".txt") || ends_with_ascii_ci(base, ".md") {
+        return true
+    }
+    !contains_byte(base, '.')
+}
+
+priv fn is_notice_basename(base: [u8]) -> bool {
+    if !is_notice_text_ext(base) {
+        return false
+    }
+    bytes_eq_ascii_ci(base, "license")
+        || bytes_eq_ascii_ci(base, "notice")
+        || bytes_eq_ascii_ci(base, "attribution")
+        || bytes_eq_ascii_ci(base, "copying")
+        || starts_with_ascii_ci(base, "license.")
+        || starts_with_ascii_ci(base, "license-")
+        || starts_with_ascii_ci(base, "license_")
+        || starts_with_ascii_ci(base, "notice.")
+        || starts_with_ascii_ci(base, "notice-")
+        || starts_with_ascii_ci(base, "notice_")
+        || starts_with_ascii_ci(base, "attribution.")
+        || starts_with_ascii_ci(base, "attribution-")
+        || starts_with_ascii_ci(base, "attribution_")
+        || starts_with_ascii_ci(base, "copying.")
+}
+
+priv fn is_upstream_notice_path(stripped: [u8]) -> bool {
+    if stripped.len() == 0u64 || stripped[stripped.len() - 1u64] == '/' {
+        return false
+    }
+    match first_slash_pos(stripped) {
+        .None => is_notice_basename(stripped),
+        .Some(pos) => {
+            if !bytes_eq_ascii_ci(stripped[0u64..pos], "meta-inf") {
+                return false
+            }
+            let rest: [u8] = stripped[pos + 1u64..stripped.len()]
+            first_slash_pos(rest).is_none() && is_notice_basename(rest)
+        },
+    }
+}
+
+priv fn collect_archive_notices(
+    zip_bytes: [u8],
+    arch: zip.ZipArchive,
+    prefix_len: u64,
+    mut out: Vec<CollectedNotice>,
+) {
+    let i: u64 = 0u64
+    while i < arch.entries.len() {
+        let e: zip.ZipEntry = arch.entries[i]
+        let raw_name: [u8] = zip.entry_name(zip_bytes, e)
+        if !e.is_dir
+            && !e.is_symlink
+            && e.uncomp_size > 0u64
+            && e.uncomp_size <= MAX_UPSTREAM_NOTICE_BYTES
+            && is_safe_import_path(raw_name)
+            && raw_name.len() > prefix_len
+        {
+            let stripped: [u8] = raw_name[prefix_len..raw_name.len()]
+            if is_upstream_notice_path(stripped) {
+                if try_slice_to_str(stripped) is .Some(path_str) {
+                    let data_opt: Option<Vec<u8>> = try {
+                        .Some(zip.read_entry(zip_bytes, e, MAX_UPSTREAM_NOTICE_BYTES, DEFAULT_MAX_RATIO)?)
+                    } catch {
+                        err => {
+                            let _ = err
+                            .None
+                        },
+                    }
+                    if data_opt is .Some(data) {
+                        let raw_body: [u8] = strip_utf8_bom(data.view_of())
+                        if !contains_byte(raw_body, 0u8) {
+                            let bounds: (u64, u64) = trim_ascii_bounds(raw_body)
+                            if bounds.1 > bounds.0 {
+                                let trimmed: [u8] = raw_body[bounds.0..bounds.1]
+                                if try_slice_to_str(trimmed) is .Some(body_str) {
+                                    let dig: [u8; 32] = blake3_digest_bytes(trimmed)
+                                    let found: bool = false
+                                    let ni: u64 = 0u64
+                                    while ni < out.len() {
+                                        if digest_eq(out[ni].digest, dig) {
+                                            if std.bytes.cmp(path_str, out[ni].path) is .Less {
+                                                out[ni].path = path_str.clone()
+                                            }
+                                            found = true
+                                            break
+                                        }
+                                        ni += 1u64
+                                    }
+                                    if !found && out.len() < MAX_UPSTREAM_NOTICES {
+                                        out.push(CollectedNotice {
+                                            path: move path_str,
+                                            digest: dig,
+                                            body: move body_str,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn append_collected_notices(notices: [CollectedNotice], move base_license: str) -> str {
+    let n: u64 = notices.len()
+    if n == 0u64 {
+        return base_license
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = order.view_of_mut()
+        std.slice.sort_by(mut sl, |a: u64, b: u64| -> Ordering {
+            let pc: Ordering = std.bytes.cmp(notices[a].path, notices[b].path)
+            if !(pc is .Equal) {
+                return pc
+            }
+            let dc: Ordering = digest_cmp(notices[a].digest, notices[b].digest)
+            if !(dc is .Equal) {
+                return dc
+            }
+            cmp_u64_ord(a, b)
+        })
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_license.len() + 256u64)
+    out.push_str(base_license)
+    i = 0u64
+    while i < n {
+        let idx: u64 = order[i]
+        out.push_str("\n## Upstream Notice: ")
+        out.push_str(notices[idx].path)
+        out.push_str("\n\n")
+        out.push_str(notices[idx].body)
+        out.push_str("\n")
+        i += 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn append_single_archive_notices(
+    zip_bytes: [u8],
+    arch: zip.ZipArchive,
+    prefix_len: u64,
+    move base_license: str,
+) -> str {
+    let notices: Vec<CollectedNotice> = Vec.new<CollectedNotice>()
+    collect_archive_notices(zip_bytes, arch, prefix_len, mut notices)
+    append_collected_notices(notices.view_of(), move base_license)
+}

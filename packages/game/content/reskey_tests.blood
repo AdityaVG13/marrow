@@ -515,3 +515,208 @@ test "MCNT MBSP pool accepts exact 65535 links and rejects overflow without trun
     skip_builder.add_block_with_state_props("marrow", "blk_single", make_block_def(301u32), single)
     assert skip_builder.finish_checked() is .Err(.PropPoolOverflow)
 }
+test "MCNT 3-mod merge assigns contiguous def_index remaps MBSP and rejects strict duplicates" {
+    let rs_shape: BlockShapeBox = BlockShapeBox.new(5u8, 5u8, 5u8, 11u8, 11u8, 11u8)
+    let eio_shape: BlockShapeBox = BlockShapeBox.new(4u8, 4u8, 4u8, 12u8, 12u8, 12u8)
+    let mek_shape: BlockShapeBox = BlockShapeBox.new(1u8, 0u8, 1u8, 15u8, 15u8, 15u8)
+
+    // Mod 1: refinedstorage
+    let brs: ContentPackBuilder = ContentPackBuilder.new()
+    brs.add_state_prop("refinedstorage", "direction", "north,south,east,west", rkt_prop(PROP_DIR, 2u8, 4u16, 0u16))
+    brs.add_state_prop("refinedstorage", "energy_type", "off,nearly_off,nearly_on,on", rkt_prop(PROP_ENUM, 2u8, 4u16, 0u16))
+    brs.add_block_with_shape("refinedstorage", "grid", make_block_def(1u32), rs_shape)
+    assert brs.set_block_state_props("refinedstorage", "grid", [id_hash("refinedstorage", "direction"), id_hash("refinedstorage", "energy_type")])
+    assert brs.set_block_shape_msh2("refinedstorage", "grid", MSH2_STATE_DEFAULT, [QuarterBox.from_block_shape(rs_shape)])
+    brs.add_item("refinedstorage", "wrench", make_item_def(1u32))
+    let m_rs: Vec<u8> = brs.finish()
+
+    // Mod 2: enderio
+    let beio: ContentPackBuilder = ContentPackBuilder.new()
+    beio.add_state_prop("enderio", "facing", "north,south,east,west", rkt_prop(PROP_DIR, 2u8, 4u16, 0u16))
+    beio.add_state_prop("enderio", "powered", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    beio.add_block_with_shape("enderio", "alloy_smelter", make_block_def(2u32), eio_shape)
+    assert beio.set_block_state_props("enderio", "alloy_smelter", [id_hash("enderio", "facing"), id_hash("enderio", "powered")])
+    beio.add_item("enderio", "yeta_wrench", make_item_def(2u32))
+    let m_eio: Vec<u8> = beio.finish()
+
+    // Mod 3: mekanism
+    let bmek: ContentPackBuilder = ContentPackBuilder.new()
+    bmek.add_state_prop("mekanism", "active", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    bmek.add_state_prop("mekanism", "tier", "basic,advanced,elite,ultimate", rkt_prop(PROP_ENUM, 2u8, 4u16, 0u16))
+    bmek.add_block_with_shape("mekanism", "enrichment_chamber", make_block_def(3u32), mek_shape)
+    assert bmek.set_block_state_props("mekanism", "enrichment_chamber", [id_hash("mekanism", "active"), id_hash("mekanism", "tier")])
+    bmek.add_item("mekanism", "configurator", make_item_def(3u32))
+    let m_mek: Vec<u8> = bmek.finish()
+
+    let a: Vec<Vec<u8>> = [rkt_copy(m_rs.view_of()), rkt_copy(m_eio.view_of()), rkt_copy(m_mek.view_of())]
+    let b: Vec<Vec<u8>> = [rkt_copy(m_mek.view_of()), rkt_copy(m_rs.view_of()), rkt_copy(m_eio.view_of())]
+    let c: Vec<Vec<u8>> = [rkt_copy(m_eio.view_of()), rkt_copy(m_mek.view_of()), rkt_copy(m_rs.view_of())]
+
+    let merged_a: Vec<u8> = match merge_content_packs_strict(a.view_of()) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; Vec.new<u8>() },
+    }
+    let merged_b: Vec<u8> = match merge_content_packs_strict(b.view_of()) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; Vec.new<u8>() },
+    }
+    let merged_c: Vec<u8> = match merge_content_packs_strict(c.view_of()) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; Vec.new<u8>() },
+    }
+    assert std.bytes.eq(merged_a.view_of(), merged_b.view_of())
+    assert std.bytes.eq(merged_a.view_of(), merged_c.view_of())
+
+    let raw: [u8] = merged_a.view_of()
+    assert verify_digest(raw) is .Ok { .. }
+    assert count_of(raw, TBL_BLOCK) == 3u32
+    assert count_of(raw, TBL_ITEM) == 3u32
+    assert count_of(raw, TBL_STATE_PROP) == 6u32
+    assert block_state_prop_count(raw) == 3u32
+
+    // Verify strictly increasing, collision-free id_hash order across 0..2 and 0..5.
+    let prev_bh: u64 = 0u64
+    let bi: u32 = 0u32
+    while bi < 3u32 {
+        let .Some(bd) = block_at(raw, bi) else { assert false; return }
+        if bi > 0u32 {
+            assert bd.id_hash > prev_bh
+        }
+        prev_bh = bd.id_hash
+        assert find_index(raw, TBL_BLOCK, bd.id_hash) == .Some(bi)
+        bi += 1u32
+    }
+    let prev_sh: u64 = 0u64
+    let si: u32 = 0u32
+    while si < 6u32 {
+        let .Some(sp) = state_prop_at(raw, si) else { assert false; return }
+        if si > 0u32 {
+            assert sp.id_hash > prev_sh
+        }
+        prev_sh = sp.id_hash
+        assert find_index(raw, TBL_STATE_PROP, sp.id_hash) == .Some(si)
+        si += 1u32
+    }
+
+    // Verify remapped MBSP property indices resolve back to each mod's exact StatePropSpec.
+    let .Some(rs_idx) = find_index(raw, TBL_BLOCK, id_hash("refinedstorage", "grid")) else { assert false; return }
+    let .Some(eio_idx) = find_index(raw, TBL_BLOCK, id_hash("enderio", "alloy_smelter")) else { assert false; return }
+    let .Some(mek_idx) = find_index(raw, TBL_BLOCK, id_hash("mekanism", "enrichment_chamber")) else { assert false; return }
+    assert rs_idx != eio_idx && eio_idx != mek_idx && rs_idx != mek_idx
+
+    let .Some(rs_span) = read_block_state_props(raw, rs_idx) else { assert false; return }
+    assert rs_span.prop_count == 2u8
+    let .Some(rs_p0) = block_state_prop_id_at(raw, rs_span, 0u8) else { assert false; return }
+    let .Some(rs_p1) = block_state_prop_id_at(raw, rs_span, 1u8) else { assert false; return }
+    let .Some(rs_s0) = state_prop_at(raw, rs_p0) else { assert false; return }
+    let .Some(rs_s1) = state_prop_at(raw, rs_p1) else { assert false; return }
+    assert std.bytes.eq(read_str(raw, rs_s0.name_off, rs_s0.name_len), "refinedstorage:direction")
+    assert std.bytes.eq(read_str(raw, rs_s1.name_off, rs_s1.name_len), "refinedstorage:energy_type")
+
+    let .Some(eio_s0) = block_state_prop_at(raw, eio_idx, 0u8) else { assert false; return }
+    let .Some(eio_s1) = block_state_prop_at(raw, eio_idx, 1u8) else { assert false; return }
+    assert std.bytes.eq(read_str(raw, eio_s0.name_off, eio_s0.name_len), "enderio:facing")
+    assert std.bytes.eq(read_str(raw, eio_s1.name_off, eio_s1.name_len), "enderio:powered")
+
+    let .Some(mek_s0) = block_state_prop_at(raw, mek_idx, 0u8) else { assert false; return }
+    let .Some(mek_s1) = block_state_prop_at(raw, mek_idx, 1u8) else { assert false; return }
+    assert std.bytes.eq(read_str(raw, mek_s0.name_off, mek_s0.name_len), "mekanism:active")
+    assert std.bytes.eq(read_str(raw, mek_s1.name_off, mek_s1.name_len), "mekanism:tier")
+    assert std.bytes.eq(read_str(raw, mek_s1.values_off, mek_s1.values_len), "basic,advanced,elite,ultimate")
+
+    // Verify MSHP and MSH2 shapes follow their remapped block indices.
+    assert find_block_shape(raw, id_hash("refinedstorage", "grid")) == .Some(rs_shape)
+    assert find_block_shape(raw, id_hash("enderio", "alloy_smelter")) == .Some(eio_shape)
+    assert find_block_shape(raw, id_hash("mekanism", "enrichment_chamber")) == .Some(mek_shape)
+    assert find_block_shape_msh2_by_hash(raw, id_hash("refinedstorage", "grid"), MSH2_STATE_DEFAULT, MSH2_CH_OUTLINE) is .Some(_)
+
+    // Strict mode rejects duplicate (namespace, path) across blobs.
+    let bdup: ContentPackBuilder = ContentPackBuilder.new()
+    bdup.add_block("enderio", "alloy_smelter", make_block_def(99u32))
+    let m_dup: Vec<u8> = bdup.finish()
+    let dup_pair: Vec<Vec<u8>> = [rkt_copy(m_eio.view_of()), rkt_copy(m_dup.view_of())]
+    match merge_content_packs_strict(dup_pair.view_of()) {
+        .Err { error } => assert error == ContentMergeError.DuplicateId {
+            slot_idx: 1u32,
+            table_idx: TBL_BLOCK.to_u32(),
+            id_hash: id_hash("enderio", "alloy_smelter"),
+        },
+        .Ok { .. } => assert false,
+    }
+
+    // Strict mode also rejects duplicate state properties and duplicate items.
+    let bdup_prop: ContentPackBuilder = ContentPackBuilder.new()
+    bdup_prop.add_state_prop("mekanism", "active", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    let dup_prop_pair: Vec<Vec<u8>> = [rkt_copy(m_mek.view_of()), bdup_prop.finish()]
+    assert merge_content_packs_strict(dup_prop_pair.view_of()) is .Err(.DuplicateId { .. })
+
+    let bdup_item: ContentPackBuilder = ContentPackBuilder.new()
+    bdup_item.add_item("refinedstorage", "wrench", make_item_def(99u32))
+    let dup_item_pair: Vec<Vec<u8>> = [rkt_copy(m_rs.view_of()), bdup_item.finish()]
+    assert merge_content_packs_strict(dup_item_pair.view_of()) is .Err(.DuplicateId { .. })
+
+    // Keep-first mode preserves slot-0 definition on duplicate block and remaps shared state prop.
+    let kept: Vec<u8> = match merge_content_packs_keep_first(dup_pair.view_of()) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; Vec.new<u8>() },
+    }
+    assert count_of(kept.view_of(), TBL_BLOCK) == 1u32
+    assert find_block_shape(kept.view_of(), id_hash("enderio", "alloy_smelter")) == .Some(eio_shape)
+
+    let bsh0: ContentPackBuilder = ContentPackBuilder.new()
+    bsh0.add_state_prop("marrow", "active", "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    bsh0.add_block_with_state_props("refinedstorage", "relay", make_block_def(10u32), [id_hash("marrow", "active")])
+    let bsh1: ContentPackBuilder = ContentPackBuilder.new()
+    bsh1.add_state_prop("marrow", "active", "0,1", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+    bsh1.add_block_with_state_props("enderio", "conduit", make_block_def(11u32), [id_hash("marrow", "active")])
+    let sh_pair: Vec<Vec<u8>> = [bsh0.finish(), bsh1.finish()]
+    let sh_merged: Vec<u8> = match merge_content_packs_keep_first(sh_pair.view_of()) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; Vec.new<u8>() },
+    }
+    assert count_of(sh_merged.view_of(), TBL_STATE_PROP) == 1u32
+    let .Some(sh_sp) = state_prop_at(sh_merged.view_of(), 0u32) else { assert false; return }
+    assert std.bytes.eq(read_str(sh_merged.view_of(), sh_sp.values_off, sh_sp.values_len), "false,true")
+    let .Some(rel_i) = find_index(sh_merged.view_of(), TBL_BLOCK, id_hash("refinedstorage", "relay")) else { assert false; return }
+    let .Some(con_i) = find_index(sh_merged.view_of(), TBL_BLOCK, id_hash("enderio", "conduit")) else { assert false; return }
+    assert block_state_prop_at(sh_merged.view_of(), rel_i, 0u8) == .Some(sh_sp)
+    assert block_state_prop_at(sh_merged.view_of(), con_i, 0u8) == .Some(sh_sp)
+
+    // Empty input slice yields a valid empty MCNT blob; corrupt input is rejected.
+    let empty_in: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let empty_out: Vec<u8> = match merge_content_packs_strict(empty_in.view_of()) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; Vec.new<u8>() },
+    }
+    assert verify_digest(empty_out.view_of()) is .Ok { .. }
+    assert count_of(empty_out.view_of(), TBL_BLOCK) == 0u32
+
+    // Verify all 6 remapped MBSP property indices across the 3 mods are pairwise distinct.
+    let .Some(eio_span) = read_block_state_props(raw, eio_idx) else { assert false; return }
+    let .Some(mek_span) = read_block_state_props(raw, mek_idx) else { assert false; return }
+    let .Some(eio_p0) = block_state_prop_id_at(raw, eio_span, 0u8) else { assert false; return }
+    let .Some(eio_p1) = block_state_prop_id_at(raw, eio_span, 1u8) else { assert false; return }
+    let .Some(mek_p0) = block_state_prop_id_at(raw, mek_span, 0u8) else { assert false; return }
+    let .Some(mek_p1) = block_state_prop_id_at(raw, mek_span, 1u8) else { assert false; return }
+    let all_pids: [u32; 6] = [rs_p0, rs_p1, eio_p0, eio_p1, mek_p0, mek_p1]
+    let pi_a: u64 = 0u64
+    while pi_a < 6u64 {
+        assert all_pids[pi_a] < 6u32
+        let pi_b: u64 = pi_a + 1u64
+        while pi_b < 6u64 {
+            assert all_pids[pi_a] != all_pids[pi_b]
+            pi_b += 1u64
+        }
+        pi_a += 1u64
+    }
+
+    // Intra-blob duplicate block ID is also rejected cleanly in strict mode at slot 0.
+    let bintra: ContentPackBuilder = ContentPackBuilder.new()
+    bintra.add_block("enderio", "dup", make_block_def(1u32))
+    bintra.add_block("enderio", "dup", make_block_def(2u32))
+    let intra_in: Vec<Vec<u8>> = [bintra.finish()]
+    assert merge_content_packs_strict(intra_in.view_of()) is .Err(.DuplicateId { slot_idx: 0u32, .. })
+
+    let bad_pair: Vec<Vec<u8>> = [rkt_copy(m_rs.view_of()), rkt_copy("NOT-MCNT")]
+    assert merge_content_packs_strict(bad_pair.view_of()) is .Err(.InvalidInput { slot_idx: 1u32, .. })
+}

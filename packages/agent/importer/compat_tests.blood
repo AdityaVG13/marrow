@@ -1,0 +1,355 @@
+namespace importer
+
+priv fn ct_unwrap_policy(raw: str) -> ImportPolicy {
+    match parse_import_policy_bcfg(raw) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            let _ = e
+            assert false
+            ImportPolicy {
+                mod_id: "",
+                display_name: "",
+                license: "MIT",
+                upstream_repo: "",
+                upstream_sha: "",
+                upstream_mc: "",
+                authors: "",
+                allowed_asset_ns: Vec.new<str>(),
+                allowed_data_ns: Vec.new<str>(),
+                denied_prefixes: Vec.new<str>(),
+                denied_exts: Vec.new<str>(),
+                include_c_tags: false,
+                normalize_recipes_26: false,
+                synthesize_26_items: false,
+                mc_sha_overrides: Vec.new<(str, str)>(),
+            }
+        },
+    }
+}
+
+priv fn ct_has_warning(warnings: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < warnings.len() {
+        if contains_bytes(warnings[i], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "compat 1.21.4+ auto-synthesizes client item defs non-overwriting and counts them" {
+    assert !targets_mc_1_21_4_plus("")
+    assert !targets_mc_1_21_4_plus("1.7.10")
+    assert !targets_mc_1_21_4_plus("1.21.1")
+    assert !targets_mc_1_21_4_plus("1.21.3")
+    assert targets_mc_1_21_4_plus("1.21.4")
+    assert targets_mc_1_21_4_plus("1.21.11")
+    assert targets_mc_1_21_4_plus("26.1.2")
+
+    let p_off: ImportPolicy = ct_unwrap_policy("mod_id = jei\nlicense = MIT\nallowed_asset_ns = jei\nallowed_data_ns = jei\nsynthesize_26_items = false\n")
+    let custom_item: str = "{\"model\":{\"type\":\"minecraft:empty\"}}"
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("assets/jei/models/item/recipe_catalyst.json", "{\"parent\":\"minecraft:item/generated\"}", false)?
+    w.add_file("assets/jei/models/item/bookmark.json", "{\"parent\":\"minecraft:item/generated\"}", false)?
+    w.add_file("assets/jei/items/bookmark.json", custom_item, false)?
+    let z: Vec<u8> = w.finish()
+
+    // On 1.21.1 with synthesize_26_items = false, nothing is synthesized.
+    let out21: ImportOutput = compile_archive_with_policy(p_off, "1.21.1", z.view_of(), 64u32, 32u32, 65536u64)?
+    assert out21.report.synthesized_item_defs == 0u32
+    assert pack.lookup_asset(out21.clot_bytes.view_of(), "assets/jei/items/recipe_catalyst.json").is_none()
+
+    // On 1.21.4 and 26.1.2, missing item def is auto-synthesized; existing bookmark.json is untouched.
+    let out214: ImportOutput = compile_archive_with_policy(p_off, "1.21.4", z.view_of(), 64u32, 32u32, 65536u64)?
+    let out26: ImportOutput = compile_archive_with_policy(p_off, "26.1.2", z.view_of(), 64u32, 32u32, 65536u64)?
+    assert out214.report.synthesized_item_defs == 1u32
+    assert out26.report.synthesized_item_defs == 1u32
+    assert_report_reconciles(out26.report)
+    match pack.lookup_asset(out26.clot_bytes.view_of(), "assets/jei/items/recipe_catalyst.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"jei:item/recipe_catalyst\"}}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(out26.clot_bytes.view_of(), "assets/jei/items/bookmark.json") {
+        .Some(v) => assert std.bytes.eq(v, custom_item),
+        .None => assert false,
+    }
+    assert std.bytes.eq(out214.clot_bytes.view_of(), out26.clot_bytes.view_of())
+
+    // Multi-JAR path also auto-synthesizes and counts accurately on 26.1.2.
+    let w2: zip.ZipWriter = zip.ZipWriter.new()
+    w2.add_file("assets/jei/models/item/ingredient_box.json", "{}", false)?
+    let pair: Vec<Vec<u8>> = [move z, w2.finish()]
+    let mout: ImportOutput = import_multi_jars_with_policy(p_off, "26.1.2", pair.view_of(), 64u32, 32u32, 65536u64, ImportCompileOptions.defaults())?
+    assert mout.report.synthesized_item_defs == 2u32
+    assert_report_reconciles(mout.report)
+    assert pack.lookup_asset(mout.clot_bytes.view_of(), "assets/jei/items/ingredient_box.json").is_some()
+}
+
+test "compat darksteel_upgrade legacy recipes and report counts" {
+    let p: ImportPolicy = ct_unwrap_policy("mod_id = enderio\nlicense = CC0-1.0\nallowed_asset_ns = enderio\nallowed_data_ns = enderio\nnormalize_recipes_26 = true\n")
+    let dsu: str = "{\"type\":\"enderio:dark_steel_upgrade\"}"
+    let cond_plural: str = "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"missing_mod\"}],\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"enderio:cond_item\"}}"
+    let van_plural: str = "{\"type\":\"minecraft:smelting\",\"ingredient\":{\"item\":\"minecraft:iron_ore\"},\"result\":{\"id\":\"minecraft:iron_ingot\"}}"
+    let alloy: str = "{\"type\":\"enderio:alloy_smelting\",\"energy\":3200}"
+    let van_sing: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:stick\"}],\"result\":{\"id\":\"enderio:twig\"}}"
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("data/enderio/recipes/darksteel_upgrade.json", dsu, false)?
+    w.add_file("data/enderio/recipes/cond_plural.json", cond_plural, false)?
+    w.add_file("data/enderio/recipes/van_plural.json", van_plural, false)?
+    w.add_file("data/enderio/recipe/alloy.json", alloy, false)?
+    w.add_file("data/enderio/recipe/van_sing.json", van_sing, false)?
+    let out: ImportOutput = import_jar_with_compiled_sections(p, "26.1.2", w.finish().view_of(), 64u32, 32u32, 65536u64)?
+    assert_report_reconciles(out.report)
+    assert out.report.included_recipes == 5u32
+    assert out.report.remapped_recipes == 3u32
+    assert out.report.remapped_legacy_recipes == 3u32
+    let raw: [u8] = out.clot_bytes.view_of()
+    verify_clot_ok(raw)
+    assert pack.lookup_asset(raw, "data/enderio/recipes/darksteel_upgrade.json").is_none()
+    match pack.lookup_asset(raw, "data/enderio/marrow_recipe/darksteel_upgrade.json") {
+        .Some(v) => assert std.bytes.eq(v, dsu),
+        .None => assert false,
+    }
+    assert pack.lookup_asset(raw, "data/enderio/marrow_recipe/cond_plural.json").is_some()
+    assert pack.lookup_asset(raw, "data/enderio/recipe/van_plural.json").is_some()
+    assert pack.lookup_asset(raw, "data/enderio/marrow_recipe/alloy.json").is_some()
+    let s11: [u8] = pack.section_slice(raw, pack.SECT_RECIPE_GRAPH)
+    assert datapack.mrcp2_find_recipe(s11, datapack.id_hash("enderio:darksteel_upgrade")).is_some()
+}
+
+test "compat loot_table custom functions and components remap verbatim to marrow_loot_table" {
+    let p: ImportPolicy = ct_unwrap_policy("mod_id = all5\nlicense = MIT\nallowed_asset_ns = all5\nallowed_data_ns = refinedstorage, enderio, mekanism, laserio\n")
+    let rs_energy: str = "{\"type\":\"minecraft:block\",\"functions\":[{\"function\":\"refinedstorage:energy\"}],\"pools\":[]}"
+    let rs_storage: str = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"refinedstorage:1k_storage_block\",\"functions\":[{\"function\":\"refinedstorage:storage_block\"}]}]}]}"
+    let rs_grid: str = "{\"type\":\"minecraft:block\",\"functions\":[{\"function\":\"refinedstorage:portable_grid\"}],\"pools\":[]}"
+    let eio_paint: str = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"enderio:painted_glowstone\",\"functions\":[{\"function\":\"enderio:copy_paint\"}]}]}]}"
+    let eio_cap: str = "{\"type\":\"minecraft:chest\",\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"enderio:loot_capacitor\",\"functions\":[{\"function\":\"enderio:set_loot_capacitor\"}]}]}]}"
+    let mek_ps: str = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"mekanism:personal_barrel\",\"functions\":[{\"function\":\"mekanism:personal_storage_contents\"}]}]}]}"
+    let mek_cc: str = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"mekanism:crusher\",\"functions\":[{\"function\":\"minecraft:copy_components\",\"include\":[\"mekanism:owner\",\"minecraft:custom_name\"]}]}]}]}"
+    let set_comp: str = "{\"type\":\"minecraft:block\",\"functions\":[{\"function\":\"minecraft:set_components\",\"components\":{\"!mekanism:owner\":{}}}]}"
+    let bad_cond: str = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1,\"conditions\":[{\"condition\":\"enderio:custom_cond\"}],\"entries\":[]}]}"
+    let bad_entry: str = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"mekanism:custom_entry\"}]}]}"
+    let malformed: str = "{not valid json"
+    let vanilla_slab: str = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"laserio:laser_node\",\"conditions\":[{\"condition\":\"minecraft:block_state_property\",\"properties\":{\"type\":\"bottom\"}}],\"functions\":[{\"function\":\"minecraft:copy_components\",\"include\":[\"minecraft:custom_name\"]}]}]}]}"
+    let existing_mlt: str = "{\"kept\":true}"
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("data/refinedstorage/loot_table/blocks/black_controller.json", rs_energy, false)?
+    w.add_file("data/refinedstorage/loot_table/blocks/1k_storage_block.json", rs_storage, false)?
+    w.add_file("data/refinedstorage/loot_table/blocks/portable_grid.json", rs_grid, false)?
+    w.add_file("data/enderio/loot_table/blocks/painted_glowstone.json", eio_paint, false)?
+    w.add_file("data/enderio/loot_table/chests/common_loot.json", eio_cap, false)?
+    w.add_file("data/mekanism/loot_table/blocks/personal_barrel.json", mek_ps, false)?
+    w.add_file("data/mekanism/loot_table/blocks/crusher.json", mek_cc, false)?
+    w.add_file("data/mekanism/loot_table/blocks/set_comp.json", set_comp, false)?
+    w.add_file("data/enderio/loot_table/blocks/bad_cond.json", bad_cond, false)?
+    w.add_file("data/mekanism/loot_table/blocks/bad_entry.json", bad_entry, false)?
+    w.add_file("data/enderio/loot_table/blocks/broken.json", malformed, false)?
+    w.add_file("data/laserio/loot_table/blocks/laser_node.json", vanilla_slab, false)?
+    w.add_file("data/enderio/marrow_loot_table/blocks/collide.json", existing_mlt, false)?
+    w.add_file("data/enderio/loot_table/blocks/collide.json", eio_paint, false)?
+
+    let out: ImportOutput = compile_archive_with_policy(p, "1.21.1", w.finish().view_of(), 64u32, 32u32, 65536u64)?
+    assert_report_reconciles(out.report)
+    assert out.report.remapped_loot_tables == 11u32
+    assert out.report.skipped_non_asset == 1u32
+    assert ct_has_warning(out.report.warnings.view_of(), "remapped malformed loot table: data/enderio/loot_table/blocks/broken.json")
+    assert ct_has_warning(out.report.warnings.view_of(), "skipped colliding remapped loot table: data/enderio/marrow_loot_table/blocks/collide.json")
+
+    let raw: [u8] = out.clot_bytes.view_of()
+    verify_clot_ok(raw)
+    assert pack.lookup_asset(raw, "data/refinedstorage/loot_table/blocks/black_controller.json").is_none()
+    match pack.lookup_asset(raw, "data/refinedstorage/marrow_loot_table/blocks/black_controller.json") {
+        .Some(v) => assert std.bytes.eq(v, rs_energy),
+        .None => assert false,
+    }
+    assert pack.lookup_asset(raw, "data/refinedstorage/marrow_loot_table/blocks/1k_storage_block.json").is_some()
+    assert pack.lookup_asset(raw, "data/refinedstorage/marrow_loot_table/blocks/portable_grid.json").is_some()
+    assert pack.lookup_asset(raw, "data/enderio/marrow_loot_table/blocks/painted_glowstone.json").is_some()
+    assert pack.lookup_asset(raw, "data/enderio/marrow_loot_table/chests/common_loot.json").is_some()
+    assert pack.lookup_asset(raw, "data/mekanism/marrow_loot_table/blocks/personal_barrel.json").is_some()
+    assert pack.lookup_asset(raw, "data/mekanism/marrow_loot_table/blocks/crusher.json").is_some()
+    assert pack.lookup_asset(raw, "data/mekanism/marrow_loot_table/blocks/set_comp.json").is_some()
+    assert pack.lookup_asset(raw, "data/enderio/marrow_loot_table/blocks/bad_cond.json").is_some()
+    assert pack.lookup_asset(raw, "data/mekanism/marrow_loot_table/blocks/bad_entry.json").is_some()
+    assert pack.lookup_asset(raw, "data/enderio/marrow_loot_table/blocks/broken.json").is_some()
+    match pack.lookup_asset(raw, "data/enderio/marrow_loot_table/blocks/collide.json") {
+        .Some(v) => assert std.bytes.eq(v, existing_mlt),
+        .None => assert false,
+    }
+    // Pure vanilla loot table stays untouched at loot_table/.
+    match pack.lookup_asset(raw, "data/laserio/loot_table/blocks/laser_node.json") {
+        .Some(v) => assert std.bytes.eq(v, vanilla_slab),
+        .None => assert false,
+    }
+    assert pack.lookup_asset(raw, "data/laserio/marrow_loot_table/blocks/laser_node.json").is_none()
+}
+
+test "compat non-power-of-two texture warning preserves artwork and ignores animated strips and gui" {
+    let p24: Vec<u8> = make_solid_png(24u32, 24u32, 200u8, 100u8, 50u8, 255u8)
+    let p16: Vec<u8> = make_solid_png(16u32, 16u32, 10u8, 20u8, 30u8, 255u8)
+    let p_anim_ok: Vec<u8> = make_solid_png(16u32, 96u32, 40u8, 80u8, 120u8, 255u8)
+    let p_anim_bad: Vec<u8> = make_solid_png(24u32, 48u32, 90u8, 10u8, 90u8, 255u8)
+    let p_gui: Vec<u8> = make_solid_png(18u32, 18u32, 128u8, 128u8, 128u8, 255u8)
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("assets/enderio/textures/block/item_conduit_in.png", p24.view_of(), false)?
+    w.add_file("assets/enderio/textures/block/alloy_smelter.png", p16.view_of(), false)?
+    w.add_file("assets/enderio/textures/block/alloy_smelter_active.png", p_anim_ok.view_of(), false)?
+    w.add_file("assets/enderio/textures/block/alloy_smelter_active.png.mcmeta", "{\"animation\":{}}", false)?
+    w.add_file("assets/enderio/textures/item/odd_anim.png", p_anim_bad.view_of(), false)?
+    w.add_file("assets/enderio/textures/item/odd_anim.png.mcmeta", "{\"animation\":{}}", false)?
+    w.add_file("assets/enderio/textures/gui/slot_bg.png", p_gui.view_of(), false)?
+
+    let out: ImportOutput = compile_archive_to_clot(.EnderIo, w.finish().view_of(), 256u32, 32u32, 1_048_576u64)?
+    assert_report_reconciles(out.report)
+    assert out.report.non_pot_textures == 2u32
+    assert ct_has_warning(out.report.warnings.view_of(), "non-power-of-two texture: assets/enderio/textures/block/item_conduit_in.png (24x24)")
+    assert ct_has_warning(out.report.warnings.view_of(), "non-power-of-two texture: assets/enderio/textures/item/odd_anim.png (24x48)")
+    assert !ct_has_warning(out.report.warnings.view_of(), "alloy_smelter.png")
+    assert !ct_has_warning(out.report.warnings.view_of(), "alloy_smelter_active.png")
+    assert !ct_has_warning(out.report.warnings.view_of(), "slot_bg.png")
+
+    // Upstream 24x24 PNG bytes remain byte-identical in the VFS.
+    match pack.lookup_asset(out.clot_bytes.view_of(), "assets/enderio/textures/block/item_conduit_in.png") {
+        .Some(v) => assert std.bytes.eq(v, p24.view_of()),
+        .None => assert false,
+    }
+}
+
+test "compat 7-jar permutation determinism duplicate jar dedup and upstream license preservation" {
+    let p: ImportPolicy = ct_unwrap_policy(
+        "mod_id = all5\nlicense = MIT\nallowed_asset_ns = enderio, endercore, jei, laserio, mekanism, mekanismgenerators, refinedstorage\nallowed_data_ns = enderio, endercore, jei, laserio, mekanism, mekanismgenerators, refinedstorage, c, minecraft\ndenied_prefixes = data/minecraft/, !data/minecraft/tags/\ninclude_c_tags = false\nnormalize_recipes_26 = true\nsynthesize_26_items = true\n"
+    )
+    let px: Vec<u8> = make_solid_png(4u32, 4u32, 10u8, 120u8, 200u8, 255u8)
+    let rs_lic: str = "Copyright (c) 2020-2025 Refined Mods\nMIT License\n"
+    let notice_txt: str = "Third-party notice body for Mekanism.\n"
+
+    let w0: zip.ZipWriter = zip.ZipWriter.new()
+    w0.add_file("assets/enderio/lang/en_us.json", "{\"block.enderio.smelter\":\"Alloy Smelter\"}", false)?
+    w0.add_file("data/c/tags/item/dusts/iron.json", "{\"values\":[\"enderio:powdered_iron\"]}", false)?
+    w0.add_file("data/minecraft/tags/block/mineable/pickaxe.json", "{\"values\":[\"enderio:smelter\"]}", false)?
+    w0.add_file("data/enderio/recipes/darksteel_upgrade.json", "{\"type\":\"enderio:dark_steel_upgrade\"}", false)?
+    w0.add_file("META-INF/jarjar/com.enderio.enderio-modded-conduits-8.2.12-beta.jar", "PK-excluded", false)?
+    let j0: Vec<u8> = w0.finish()
+
+    let w1: zip.ZipWriter = zip.ZipWriter.new()
+    w1.add_file("assets/enderio/lang/en_us.json", "{\"item.enderio.mek_conduit\":\"Chemical Conduit\"}", false)?
+    w1.add_file("assets/enderio/models/item/mek_conduit.json", "{}", false)?
+    let j1: Vec<u8> = w1.finish()
+
+    let w2: zip.ZipWriter = zip.ZipWriter.new()
+    w2.add_file("assets/jei/lang/en_us.json", "{\"jei.title\":\"JEI\"}", false)?
+    let j2: Vec<u8> = w2.finish()
+
+    let w3: zip.ZipWriter = zip.ZipWriter.new()
+    w3.add_file("data/c/tags/item/tools/wrench.json", "{\"values\":[\"laserio:laser_wrench\"]}", false)?
+    w3.add_file("data/minecraft/tags/block/mineable/pickaxe.json", "{\"values\":[\"laserio:laser_node\"]}", false)?
+    w3.add_file("assets/laserio/textures/item/laser_wrench.png", px.view_of(), false)?
+    let j3: Vec<u8> = w3.finish()
+
+    let w4: zip.ZipWriter = zip.ZipWriter.new()
+    w4.add_file("data/c/tags/item/dusts/iron.json", "{\"values\":[\"mekanism:dust_iron\"]}", false)?
+    w4.add_file("data/minecraft/tags/block/mineable/pickaxe.json", "{\"values\":[\"mekanism:crusher\"]}", false)?
+    w4.add_file("META-INF/NOTICE.txt", notice_txt, false)?
+    let j4: Vec<u8> = w4.finish()
+
+    let w5: zip.ZipWriter = zip.ZipWriter.new()
+    w5.add_file("data/minecraft/tags/block/mineable/pickaxe.json", "{\"values\":[\"mekanismgenerators:solar_generator\"]}", false)?
+    w5.add_file("META-INF/NOTICE.txt", notice_txt, false)?
+    let j5: Vec<u8> = w5.finish()
+
+    let w6: zip.ZipWriter = zip.ZipWriter.new()
+    w6.add_file("LICENSE.md", rs_lic, false)?
+    w6.add_file("data/c/tags/item/tools/wrench.json", "{\"values\":[\"refinedstorage:wrench\"]}", false)?
+    w6.add_file("data/refinedstorage/loot_table/blocks/controller.json", "{\"type\":\"minecraft:block\",\"functions\":[{\"function\":\"refinedstorage:energy\"}]}", false)?
+    w6.add_file("assets/refinedstorage/models/block/controller.json", "{\"parent\":\"minecraft:block/cube_all\"}", false)?
+    let j6: Vec<u8> = w6.finish()
+
+    let opts: ImportCompileOptions = ImportCompileOptions.compiled(false)
+    let ord_a: Vec<Vec<u8>> = [
+        clone_bytes_vec(j0.view_of()), clone_bytes_vec(j1.view_of()), clone_bytes_vec(j2.view_of()),
+        clone_bytes_vec(j3.view_of()), clone_bytes_vec(j4.view_of()), clone_bytes_vec(j5.view_of()),
+        clone_bytes_vec(j6.view_of()),
+    ]
+    let ord_b: Vec<Vec<u8>> = [
+        clone_bytes_vec(j6.view_of()), clone_bytes_vec(j4.view_of()), clone_bytes_vec(j1.view_of()),
+        clone_bytes_vec(j5.view_of()), clone_bytes_vec(j0.view_of()), clone_bytes_vec(j3.view_of()),
+        clone_bytes_vec(j2.view_of()),
+    ]
+    let ord_c: Vec<Vec<u8>> = [
+        clone_bytes_vec(j3.view_of()), clone_bytes_vec(j0.view_of()), clone_bytes_vec(j6.view_of()),
+        clone_bytes_vec(j2.view_of()), clone_bytes_vec(j5.view_of()), clone_bytes_vec(j1.view_of()),
+        clone_bytes_vec(j4.view_of()),
+    ]
+    let with_dup: Vec<Vec<u8>> = [
+        clone_bytes_vec(j0.view_of()), clone_bytes_vec(j1.view_of()), clone_bytes_vec(j2.view_of()),
+        clone_bytes_vec(j3.view_of()), clone_bytes_vec(j4.view_of()), clone_bytes_vec(j5.view_of()),
+        clone_bytes_vec(j6.view_of()), clone_bytes_vec(j1.view_of()),
+    ]
+
+    let oa: ImportOutput = import_multi_jars_with_policy(p, "26.1.2", ord_a.view_of(), 64u32, 128u32, 1_048_576u64, opts)?
+    let ob: ImportOutput = import_multi_jars_with_policy(p, "26.1.2", ord_b.view_of(), 64u32, 128u32, 1_048_576u64, opts)?
+    let oc: ImportOutput = import_multi_jars_with_policy(p, "26.1.2", ord_c.view_of(), 64u32, 128u32, 1_048_576u64, opts)?
+    let od: ImportOutput = import_multi_jars_with_policy(p, "26.1.2", with_dup.view_of(), 64u32, 128u32, 1_048_576u64, opts)?
+
+    assert std.bytes.eq(oa.clot_bytes.view_of(), ob.clot_bytes.view_of())
+    assert std.bytes.eq(oa.clot_bytes.view_of(), oc.clot_bytes.view_of())
+    assert std.bytes.eq(oa.clot_bytes.view_of(), od.clot_bytes.view_of())
+    assert digest_eq(blake3_digest_bytes(oa.clot_bytes.view_of()), blake3_digest_bytes(ob.clot_bytes.view_of()))
+    assert std.bytes.eq(oa.license_md, ob.license_md)
+    assert std.bytes.eq(oa.license_md, od.license_md)
+    assert_report_reconciles(oa.report)
+    assert_report_reconciles(od.report)
+    assert oa.report.synthesized_item_defs == 1u32
+    assert oa.report.remapped_recipes == 1u32
+    assert oa.report.remapped_legacy_recipes == 1u32
+    assert oa.report.remapped_loot_tables == 1u32
+    assert ct_has_warning(od.report.warnings.view_of(), "skipped duplicate archive (arch#7 matches arch#1)")
+
+    // Upstream LICENSE.md and deduplicated META-INF/NOTICE.txt are preserved in THIRD_PARTY_LICENSES.md.
+    assert contains_bytes(oa.license_md, "## Upstream Notice: LICENSE.md")
+    assert contains_bytes(oa.license_md, "Refined Mods")
+    assert contains_bytes(oa.license_md, "## Upstream Notice: META-INF/NOTICE.txt")
+    assert contains_bytes(oa.license_md, "Third-party notice body for Mekanism.")
+    let first_notice: Option<u64> = find_subslice(oa.license_md, "Third-party notice body for Mekanism.")
+    match first_notice {
+        .Some(pos) => {
+            let raw_lic: [u8] = oa.license_md
+            assert find_subslice(raw_lic[pos + 10u64..raw_lic.len()], "Third-party notice body for Mekanism.").is_none()
+        },
+        .None => assert false,
+    }
+    match pack.lookup_asset(oa.clot_bytes.view_of(), LICENSE_ASSET_PATH) {
+        .Some(v) => assert std.bytes.eq(v, oa.license_md),
+        .None => assert false,
+    }
+}
+
+test "compat notice path filtering binary skip wrapper strip and plural loot_tables" {
+    assert is_upstream_notice_path("LICENSE")
+    assert is_upstream_notice_path("LICENSE.md")
+    assert is_upstream_notice_path("ATTRIBUTION.txt")
+    assert is_upstream_notice_path("META-INF/NOTICE")
+    assert is_upstream_notice_path("COPYING")
+    assert !is_upstream_notice_path("META-INF/jarjar/LICENSE.txt")
+    assert !is_upstream_notice_path("assets/enderio/LICENSE.txt")
+    assert !is_upstream_notice_path("LICENSE.class")
+    assert !is_upstream_notice_path("README.md")
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("EnderIO-wrap/LICENSE.txt", "Public Domain Notice\n", false)?
+    w.add_file("EnderIO-wrap/META-INF/LICENSE.txt", "Public Domain Notice\n", false)?
+    w.add_file("EnderIO-wrap/NOTICE.md", raw_from_parts("bad", [0u8], "nul").view_of(), false)?
+    w.add_file("EnderIO-wrap/data/enderio/loot_tables/blocks/legacy.json", "{\"type\":\"minecraft:block\",\"functions\":[{\"function\":\"enderio:copy_paint\"}]}", false)?
+    let out: ImportOutput = compile_archive_to_clot(.EnderIo, w.finish().view_of(), 64u32, 32u32, 65536u64)?
+    assert_report_reconciles(out.report)
+    assert out.report.remapped_loot_tables == 1u32
+    assert contains_bytes(out.license_md, "## Upstream Notice: LICENSE.txt")
+    assert contains_bytes(out.license_md, "Public Domain Notice")
+    assert !contains_bytes(out.license_md, "META-INF/LICENSE.txt")
+    assert !contains_bytes(out.license_md, "NOTICE.md")
+    assert pack.lookup_asset(out.clot_bytes.view_of(), "data/enderio/marrow_loot_table/blocks/legacy.json").is_some()
+}
