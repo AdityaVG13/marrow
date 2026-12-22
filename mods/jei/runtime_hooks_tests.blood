@@ -1467,3 +1467,204 @@ test "jei_hooks_on_net_c2s_ghost_rejects_trailing_bytes" {
         reset_jei_live_state()
     }
 }
+
+test "jei_hud_hidden_clears_hover_skips_shortcuts_and_tracks_releases" {
+    // 1. SDK v2 hooks (on_hud_2d + on_client_tick) under SimHostV2.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let k_osm: u64 = content.CanonicalKey.item("mekanism", "osmium_ingot").id_hash
+    let _: ai.EntityId = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 65.0f64, z: 2.0f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+        s.mc_version = 12101u32
+        s.time_ns = 2_000_000_000u64
+        s.gui_screen_open = true
+        s.gui_screen_id = 1u32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        on_init()
+
+        // (a) Unhydrated snapshot blob: on_hud_2d while hidden clears hovered_key and draws nothing.
+        let sb0: JeiLiveSnapshot = jei_load_live_snapshot()
+        sb0.screen_open = true
+        sb0.hovered_key = k_osm
+        assert jei_save_live_snapshot(sb0)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "1")
+            s.surfaces.clear()
+            s.glyphs.clear()
+            s.tree.clear()
+        })
+        on_hud_2d()
+        assert jei_load_live_snapshot().hovered_key == 0u64
+        let draws0: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.surfaces.len() + s.glyphs.len() + s.tree.len()
+        })
+        assert draws0 == 0u64
+
+        // (b) Hydrated live box: on_hud_2d while hidden clears hovered_key without dropping box.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "0")
+        })
+        let sb1: JeiLiveSnapshot = jei_load_live_snapshot()
+        sb1.screen_open = true
+        sb1.hovered_key = k_osm
+        assert jei_save_live_snapshot(sb1)
+        on_client_tick()
+        assert jei_load_live_snapshot().hovered_key == k_osm
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "true")
+            s.surfaces.clear()
+            s.glyphs.clear()
+        })
+        on_hud_2d()
+        assert jei_load_live_snapshot().hovered_key == 0u64
+        assert jei_hot_box_snapshot().present
+
+        // (c) Direct on_client_tick while hidden (before any on_hud_2d): clears hovered_key and
+        //     skips A/R/U/F7/F9/Ctrl+O while recording A as down so unhiding does not fire A.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "0")
+        })
+        let sb2: JeiLiveSnapshot = jei_load_live_snapshot()
+        sb2.screen_open = true
+        sb2.hovered_key = k_osm
+        assert jei_save_live_snapshot(sb2)
+        on_client_tick()
+        assert jei_load_live_snapshot().hovered_key == k_osm
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "1")
+            s.key_mods = 0u8
+        })
+        marrow.sim_set_key(sim, marrow.KEY_A, true)
+        marrow.sim_set_key(sim, marrow.KEY_R, true)
+        marrow.sim_set_key(sim, marrow.KEY_U, true)
+        marrow.sim_set_key(sim, marrow.KEY_F7, true)
+        marrow.sim_set_key(sim, marrow.KEY_F9, true)
+        on_client_tick()
+        let sh: JeiLiveSnapshot = jei_load_live_snapshot()
+        assert sh.hovered_key == 0u64
+        assert !sh.spawn_overlay
+        assert sh.chunk_overlay == ChunkOverlayMode.Off
+        assert (sh.prev_keys_mask & JEI_KEY_BIT_A) != 0u16
+        assert jei_hot_box_snapshot().bookmark_count == 0u32
+
+        // Unhiding while A stays held must not trigger a bookmark on a newly staged hover.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "0")
+        })
+        let sb3: JeiLiveSnapshot = jei_load_live_snapshot()
+        sb3.hovered_key = k_osm
+        assert jei_save_live_snapshot(sb3)
+        on_client_tick()
+        assert jei_hot_box_snapshot().bookmark_count == 0u32
+
+        // Release all keys while visible.
+        marrow.sim_set_key(sim, marrow.KEY_A, false)
+        marrow.sim_set_key(sim, marrow.KEY_R, false)
+        marrow.sim_set_key(sim, marrow.KEY_U, false)
+        marrow.sim_set_key(sim, marrow.KEY_F7, false)
+        marrow.sim_set_key(sim, marrow.KEY_F9, false)
+        on_client_tick()
+        assert (jei_load_live_snapshot().prev_keys_mask & JEI_KEY_BIT_A) == 0u16
+
+        // (d) Press A while visible (bookmarks k_osm), then hide and release A while hidden.
+        //     Key-release tracking must stay current so pressing A again after unhide works.
+        marrow.sim_set_key(sim, marrow.KEY_A, true)
+        on_client_tick()
+        assert jei_hot_box_snapshot().bookmark_count == 1u32
+        assert (jei_load_live_snapshot().prev_keys_mask & JEI_KEY_BIT_A) != 0u16
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "1")
+        })
+        marrow.sim_set_key(sim, marrow.KEY_A, false)
+        on_client_tick()
+        let sr: JeiLiveSnapshot = jei_load_live_snapshot()
+        assert sr.hovered_key == 0u64
+        assert (sr.prev_keys_mask & JEI_KEY_BIT_A) == 0u16
+        assert jei_hot_box_snapshot().bookmark_count == 1u32
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "0")
+        })
+        let sb4: JeiLiveSnapshot = jei_load_live_snapshot()
+        sb4.screen_open = true
+        sb4.hovered_key = k_osm
+        assert jei_save_live_snapshot(sb4)
+        marrow.sim_set_key(sim, marrow.KEY_A, true)
+        on_client_tick()
+        assert jei_hot_box_snapshot().bookmark_count == 0u32
+        marrow.sim_set_key(sim, marrow.KEY_A, false)
+        on_client_tick()
+
+        reset_jei_live_state()
+    }
+
+    // 2. Host layer hooks (on_hud_2d_with_host + jei_on_client_tick) and zero-hover guard.
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    jh_test_populate_state(mut st)
+    let oak_plank: u64 = jh_test_key(2u32)
+    let stick: u64 = jh_test_key(3u32)
+    let sim_h = marrow.sim_new()
+    defer marrow.sim_close(move sim_h)
+
+    // on_hud_2d_with_host clears hovered_key when hud.hidden is truthy.
+    st.state.hovered_key = stick
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_h, |mut s: marrow.SimState| {
+        let _ = s.config.insert("hud.hidden", "1")
+    })
+    let ctx_h: ui.UiContext = jh_test_begin_ctx(640i32, 360i32)
+    provide { marrow.SimHost(sim_h) } {
+        on_hud_2d_with_host(mut st, mut ctx_h)
+    }
+    assert st.state.hovered_key == 0u64
+    assert ctx_h.nodes.len() == 0u64
+
+    // jei_on_client_tick clears hovered_key and skips A/R/U/F7/F9 when hidden.
+    st.state.hovered_key = oak_plank
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_tap_key(sim_h, marrow.KEY_A)
+    marrow.sim_tap_key(sim_h, marrow.KEY_R)
+    marrow.sim_tap_key(sim_h, marrow.KEY_F7)
+    provide { marrow.SimHost(sim_h) } {
+        jei_on_client_tick(mut st)
+    }
+    assert st.state.hovered_key == 0u64
+    assert !BookmarkList.contains(st.state.bookmarks, oak_plank)
+    assert !st.recipe_modal.visible
+    assert !st.spawn_overlay
+
+    // Zero hovered_item_key never toggles a bookmark via jei_handle_key.
+    assert !jh_test_tap(mut st, marrow.KEY_A, input.MOD_NONE, true, 0u64)
+    assert BookmarkList.len(st.state.bookmarks) == 0u32
+
+    // Hold A while visible, hide and release A, verify KeybindRegistry released down state.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_h, |mut s: marrow.SimState| {
+        let _ = s.config.insert("hud.hidden", "0")
+    })
+    st.state.hovered_key = stick
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_tap_key(sim_h, marrow.KEY_A)
+    provide { marrow.SimHost(sim_h) } {
+        jei_on_client_tick(mut st)
+    }
+    assert BookmarkList.contains(st.state.bookmarks, stick)
+    assert input.KeybindRegistry.is_down(st.state.keybinds, st.state.bind_bookmark)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_h, |mut s: marrow.SimState| {
+        let _ = s.config.insert("hud.hidden", "1")
+    })
+    marrow.sim_advance_frame(sim_h)
+    marrow.sim_set_key(sim_h, marrow.KEY_A, false)
+    provide { marrow.SimHost(sim_h) } {
+        jei_on_client_tick(mut st)
+    }
+    assert !input.KeybindRegistry.is_down(st.state.keybinds, st.state.bind_bookmark)
+    assert st.state.hovered_key == 0u64
+}

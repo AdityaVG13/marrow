@@ -872,3 +872,212 @@ test "ember_v2_hud_hidden_zero_alloc_nan_guards_and_canonical_hooks" {
         assert !live_state_snapshot().forge_placed
     }
 }
+
+test "ember_v2_panel_offset_middot_and_live_cfg_overrides" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 42u64
+        let _ = s.config.insert(EMBER_HUD_OPEN_CFG_KEY.clone(), "1")
+    })
+
+    // Defaults when ember.slash_color and ember.forge_smelt_ticks are unset.
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        on_hud_2d()
+        assert live_state_snapshot().slash_rgba == DEFAULT_SLASH_RGBA
+        assert v2_read_forge_smelt_ticks_cfg() == FORGE_SMELT_TICKS
+        assert v2_read_slash_color_cfg(DEFAULT_SLASH_RGBA) == DEFAULT_SLASH_RGBA
+    }
+
+    let layout_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let saw_panel: bool = false
+        let saw_tick: bool = false
+        let saw_slash: bool = false
+        let ti: u64 = 0u64
+        while ti < s.tree.len() {
+            let n = s.tree[ti]
+            if n.id == "ember.panel"
+                && n.bounds.x == 8.0f32
+                && n.bounds.y == 32.0f32
+                && n.bounds.w == 192.0f32
+                && n.bounds.h == 62.0f32
+            {
+                saw_panel = true
+            }
+            ti += 1u64
+        }
+        let gi: u64 = 0u64
+        while gi < s.glyphs.len() {
+            let g = s.glyphs[gi]
+            if g.id == "ember.title" && g.y != 38.0f32 { return false }
+            if g.id == "ember.hint" && g.y != 38.0f32 { return false }
+            if g.id == "ember.slash" && g.y == 54.0f32 && g.content == "Slash #DC1F3A" && g.rgba == DEFAULT_SLASH_RGBA {
+                saw_slash = true
+            }
+            if g.id == "ember.tick" && g.y == 70.0f32 && g.content == "Tick 42 \u{00B7} /ember color" {
+                saw_tick = true
+            }
+            gi += 1u64
+        }
+        let saw_swatch: bool = s.surfaces.len() >= 2u64
+            && s.surfaces[0u64].1.x == 8.0f32
+            && s.surfaces[0u64].1.y == 32.0f32
+            && s.surfaces[1u64].1.x == 16.0f32
+            && s.surfaces[1u64].1.y == 54.0f32
+            && s.surfaces[1u64].2.rgba0 == DEFAULT_SLASH_RGBA
+        saw_panel && saw_tick && saw_slash && saw_swatch
+    })
+    assert layout_ok
+
+    // Live ember.slash_color override via 0xRRGGBBAA updates HUD, snapshot, and blade slash particles.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "0x22D3EEFF")
+        s.surfaces.clear()
+        s.glyphs.clear()
+        s.tree.clear()
+        s.particle_draws.clear()
+    })
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 0.0f64, y: 64.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    })
+    let ev_a: marrow.EventContext = marrow.event_context_empty()
+    ev_a.hook_id = 35u16
+    ev_a.item_hash = blade_id()
+    marrow.sim_set_event_context(sim, ev_a)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        assert live_state_snapshot().slash_rgba == 0x22D3EEFFu32
+        assert on_item_action() > 0u32
+    }
+    let slash_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let hud_hex: bool = false
+        let gi: u64 = 0u64
+        while gi < s.glyphs.len() {
+            if s.glyphs[gi].id == "ember.slash"
+                && s.glyphs[gi].content == "Slash #22D3EE"
+                && s.glyphs[gi].rgba == 0x22D3EEFFu32
+            {
+                hud_hex = true
+            }
+            gi += 1u64
+        }
+        let part_ok: bool = if s.particle_draws.len() == 1u64 {
+            match particle.read_instance_le(s.particle_draws[0u64].instances_32b.view_of(), 0u64) {
+                .Some(inst) => inst.rgba_le == particle.pack_rgba_le(0x22D3EEFFu32),
+                .None => false,
+            }
+        } else {
+            false
+        }
+        hud_hex && part_ok
+    })
+    assert slash_ok
+
+    // Direct render_hud_v2 reads live ember.slash_color override; invalid value falls back to default.
+    let direct_st: EmberV2State = EmberV2State.new()
+    direct_st.hud_open = true
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.glyphs.clear()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        render_hud_v2(direct_st)
+    }
+    let direct_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let gi: u64 = 0u64
+        while gi < s.glyphs.len() {
+            if s.glyphs[gi].id == "ember.slash" && s.glyphs[gi].rgba == 0x22D3EEFFu32 {
+                return true
+            }
+            gi += 1u64
+        }
+        false
+    })
+    assert direct_ok
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "not-hex")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        assert live_state_snapshot().slash_rgba == DEFAULT_SLASH_RGBA
+    }
+
+    // Live ember.forge_smelt_ticks clamping (1..=12000, default 80) and real forge execution.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "0")
+    })
+    assert provide { marrow.SimHostV2(sim) } { v2_read_forge_smelt_ticks_cfg() } == 1u32
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "-99")
+    })
+    assert provide { marrow.SimHostV2(sim) } { v2_read_forge_smelt_ticks_cfg() } == 1u32
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "99999")
+    })
+    assert provide { marrow.SimHostV2(sim) } { v2_read_forge_smelt_ticks_cfg() } == 12000u32
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "abc")
+    })
+    assert provide { marrow.SimHostV2(sim) } { v2_read_forge_smelt_ticks_cfg() } == FORGE_SMELT_TICKS
+
+    // Place a forge and verify ember.forge_smelt_ticks = "5" finishes one smelt in exactly 5 ticks.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "5")
+    })
+    let ev_p: marrow.EventContext = marrow.event_context_empty()
+    ev_p.hook_id = 20u16
+    ev_p.dim = 0i32
+    ev_p.x = 4i32
+    ev_p.y = 64i32
+    ev_p.z = 4i32
+    ev_p.player_id = 1u32
+    ev_p.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place()
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 4i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, FORGE_SMELT_ENERGY, false) == FORGE_SMELT_ENERGY
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 4i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 1i64, false) == 1i64
+        let t: u32 = 0u32
+        while t < 4u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+        let mid: EmberLiveSnapshot = live_state_snapshot()
+        assert mid.smelted_total == 0u64 && mid.forge_total_ticks == 5u32 && mid.forge_progress == 4u32
+        let _: u64 = on_server_tick()
+        let done: EmberLiveSnapshot = live_state_snapshot()
+        assert done.smelted_total == 1u64
+        assert done.forge_energy == 0i64
+    }
+
+    // Live override to "200" updates active recipe total_ticks and reverts to 80 when cleared.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "200")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 4i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, FORGE_SMELT_ENERGY, false) == FORGE_SMELT_ENERGY
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 4i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 1i64, false) == 1i64
+        let _: u64 = on_server_tick()
+        assert live_state_snapshot().forge_total_ticks == 200u32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.remove(EMBER_FORGE_SMELT_TICKS_CFG_KEY)
+        let _ = s.config.remove(EMBER_COLOR_CFG_KEY)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let _: u64 = on_server_tick()
+        on_hud_2d()
+        assert live_state_snapshot().forge_total_ticks == FORGE_SMELT_TICKS
+        assert live_state_snapshot().slash_rgba == DEFAULT_SLASH_RGBA
+    }
+}
