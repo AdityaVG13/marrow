@@ -75,7 +75,7 @@ export const SITE_COUNTS = {
   workspacePackages: 84,
   hooks: 45,
   sdkV2Opcodes: 118,
-  mvmapEntries: 2295,
+  mvmapEntries: 2351,
   hostCoreSuites: 37,
   clotSections: 16,
   gradingPresets: 30,
@@ -1266,7 +1266,7 @@ export interface EraComparison {
 }
 
 // Mapping counts verified directly against packages/core/mappings/builtin.blood
-// (2,295 javap-verified MVMAP entries total: 577 + 842 + 876).
+// (2,351 javap-verified MVMAP entries total: 577 + 848 + 926).
 export const ERA_COMPARISONS: readonly EraComparison[] = [
   {
     version: "1.7.10",
@@ -1287,7 +1287,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 201, fields: 169, methods: 472 },
+    mappings: { classes: 202, fields: 170, methods: 476 },
     note: "Java 25 ClassFile API + FFM bridge; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",
   },
   {
@@ -1297,7 +1297,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 228, fields: 167, methods: 481 },
+    mappings: { classes: 243, fields: 172, methods: 511 },
     imageSrc: "/media/docs/quickstart-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 26.1.2 cherry-blossom title screen running Marrow's vitals HUD",
     note: "Unobfuscated vanilla host with native FFM fast-path; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",

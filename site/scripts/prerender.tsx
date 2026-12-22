@@ -9,6 +9,7 @@
 import { readdir, rm, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES } from "../src/data/docsData";
+import { HERO_SLIDES } from "../src/data/siteData";
 import { API_MANIFEST, API_METADATA, WORKSPACE_PACKAGE_COUNT } from "../src/generated/apiManifest";
 import { RECEIPT_SUMMARY } from "../src/generated/receipts";
 
@@ -18,6 +19,9 @@ const DIST_DIR = join(SITE_DIR, "dist");
 const SSR_DIR = join(SITE_DIR, "dist-ssr");
 const ORIGIN = "https://marrowmc.com";
 const DEFAULT_OG_IMAGE = "/media/standalone-sunset-comp.webp";
+const LCP_HERO_IMAGE = HERO_SLIDES[0]?.src ?? DEFAULT_OG_IMAGE;
+// React 19 renderToString hoists <link rel="preload" as="image"> for every eager <img>.
+const IMAGE_PRELOAD_LINK_RE = /<link\b(?=[^>]*\brel=["']preload["'])(?=[^>]*\bas=["']image["'])[^>]*\/?>/gi;
 const MAX_CF_ASSET_BYTES = 25 * 1024 * 1024;
 const MIN_API_PACKAGE_CHUNKS = 80;
 // Matches cli/main.blood print_usage() order and registered_cli_subcommands().
@@ -144,6 +148,22 @@ function escapeAttr(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+function withTrailingSlash(path: string): string {
+  if (path === "/" || path.endsWith("/")) return path;
+  return `${path}/`;
+}
+
+function hasImagePreload(html: string, href: string): boolean {
+  const escapedHref = href.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const hrefRe = new RegExp(`\\bhref=["']${escapedHref}["']`, "i");
+  IMAGE_PRELOAD_LINK_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = IMAGE_PRELOAD_LINK_RE.exec(html)) !== null) {
+    if (hrefRe.test(match[0])) return true;
+  }
+  return false;
+}
+
 function fmtNum(value: number | null | undefined, digits: number, suffix: string): string {
   return typeof value === "number" ? `${value.toFixed(digits)}${suffix}` : "pending";
 }
@@ -158,7 +178,7 @@ function fmtKiB(bytes: number | null | undefined): string {
 
 function buildLlmsTxt(): string {
   const docGroups = [...new Set(DOC_PAGES.map((d) => d.group))];
-  const docsList = DOC_PAGES.map((d) => `- [${d.title}](${ORIGIN}/docs/${d.slug}): ${d.summary}`).join("\n");
+  const docsList = DOC_PAGES.map((d) => `- [${d.title}](${ORIGIN}/docs/${d.slug}/): ${d.summary}`).join("\n");
   const pkgList = API_MANIFEST.map((p) =>
     p.summary
       ? `- \`${p.path}\` (Tier ${p.tier}, ${p.itemCount} symbols): ${p.summary}`
@@ -234,16 +254,16 @@ Derived directly from \`tests/bench/receipts/*.json\`. Unmeasured fields remain 
 
 ## Routes
 - ${ORIGIN}/
-- ${ORIGIN}/docs
-- ${ORIGIN}/api
-- ${ORIGIN}/playground
+- ${ORIGIN}/docs/
+- ${ORIGIN}/api/
+- ${ORIGIN}/playground/
 - ${ORIGIN}/llms.txt
 `;
 }
 
 function buildSitemap(): string {
   const urls = ROUTES.filter((r) => r.url !== "/404" && !r.noSitemap)
-    .map((r) => `  <url><loc>${ORIGIN}${r.url}</loc></url>`)
+    .map((r) => `  <url><loc>${ORIGIN}${withTrailingSlash(r.canonicalPath ?? r.url)}</loc></url>`)
     .join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -439,8 +459,15 @@ async function main() {
   try {
     for (const route of ROUTES) {
       activeRoute = route.url;
-      const appHtml = render(route.url);
-      const canonical = route.url === "/404" ? ORIGIN + "/" : ORIGIN + (route.canonicalPath ?? route.url);
+      let appHtml = render(route.url);
+      if (route.url === "/") {
+        // Strip below-the-fold eager image preloads hoisted by React 19; only the LCP hero frame is preloaded in <head>.
+        appHtml = appHtml.replace(IMAGE_PRELOAD_LINK_RE, "");
+      }
+      const canonical =
+        route.url === "/404"
+          ? ORIGIN + "/"
+          : ORIGIN + withTrailingSlash(route.canonicalPath ?? route.url);
       const ogImg = ORIGIN + (route.ogImage ?? DEFAULT_OG_IMAGE);
       const metaTags = [
         `<link rel="canonical" href="${escapeAttr(canonical)}" />`,
@@ -462,6 +489,10 @@ async function main() {
         .replace("<!--meta-->", metaTags)
         .replace("<!--app-html-->", appHtml);
 
+      if (route.url === "/" && !hasImagePreload(template, LCP_HERO_IMAGE)) {
+        const lcpTag = `<link rel="preload" as="image" href="${escapeAttr(LCP_HERO_IMAGE)}" fetchpriority="high" />`;
+        html = html.replace("</head>", `    ${lcpTag}\n  </head>`);
+      }
       if (route.url === "/api" && apiHeadTags) {
         html = html.replace("</head>", `    ${apiHeadTags}\n  </head>`);
       }

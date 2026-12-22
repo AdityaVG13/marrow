@@ -24,25 +24,25 @@ const CORE_PILLARS = [
   {
     title: "One verified archive",
     body: "Pack an entire modpack into one BLAKE3-verified .clot file instead of hundreds of nested JARs.",
-    href: "/playground",
+    href: "/playground/",
     linkLabel: "Inspect .clot layout",
   },
   {
     title: "Lossless item data",
     body: "Enchantments, damage, names, and energy survive across 1.7.10 NBT and 26.1.2 components.",
-    href: "/docs/data-components-and-nbt",
+    href: "/docs/data-components-and-nbt/",
     linkLabel: "Read how it works",
   },
   {
     title: "Isolated crashes",
     body: "Every mod declares its capabilities at compile time across 118 SDK v2 opcodes. A failing mod is quarantined to its own slot.",
-    href: "/docs/architecture",
+    href: "/docs/architecture/",
     linkLabel: "Architecture docs",
   },
   {
     title: "Fast tests and reload",
     body: "Test pure mod logic before launching Minecraft, then reload compiled changes in place.",
-    href: "/docs/hot-reload",
+    href: "/docs/hot-reload/",
     linkLabel: "Testing and reload",
   },
 ] as const;
@@ -60,7 +60,7 @@ export function HomePage() {
               </p>
             </div>
             <div className="hero-actions">
-              <Link href="/docs/first-mod" className="btn btn-primary">
+              <Link href="/docs/first-mod/" className="btn btn-primary">
                 Your first mod
               </Link>
               <a href="#install" className="btn">
@@ -76,11 +76,11 @@ export function HomePage() {
               <span className="cf-label">Coming from</span>
               <nav className="cf-links" aria-label="Popular migration guides">
                 {COMING_FROM_LINKS.map((item) => (
-                  <Link key={item.slug} href={`/docs/${item.slug}`} className="cf-chip">
+                  <Link key={item.slug} href={`/docs/${item.slug}/`} className="cf-chip">
                     {item.label}
                   </Link>
                 ))}
-                <Link href="/docs/coming-from" className="cf-all">
+                <Link href="/docs/coming-from/" className="cf-all">
                   <span>All {COMING_FROM_COUNT}</span>
                   <IconArrowRight size={12} />
                 </Link>
@@ -134,9 +134,8 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Instant shader presets.</h2>
             <p className="sec-sub">
-              Built-in LDR grading presets render live with no reload pause. Across 5 external packs
-              x 3 dimensions, 1,200/1,200 pass pairs (2,400/2,400 stages) pass glslangValidator at
-              GLSL 330/410 Core. 100% of live gbuffers_* and shadow stages compile and link cleanly; live G-buffer and shadow frame wiring is still in progress.
+              Built-in LDR grading presets render live with no reload pause. Live G-buffer and
+              shadow frame wiring for external shaderpacks is still in progress.
             </p>
           </div>
           <ShaderWipeBeat />
@@ -161,7 +160,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
             <p className="sec-sub">
-              One multi-release host JAR and 2,295 MVMAP entries. All 3 vanilla versions enter a real world live with all 17 mods and 0 traps.
+              One multi-release host JAR and 2,351 MVMAP entries. All 3 vanilla versions enter a real world live with all 17 mods and 0 traps.
             </p>
           </div>
           <ErasBeat />
@@ -232,7 +231,7 @@ export function HomePage() {
               Offline measurements on Windows 11 and macOS ARM64 (fused pack.clot size pending).
               In-game performance runs are in progress across three machines.
             </span>
-            <Link href="/docs/vessel-and-aot-patching" className="text-link">
+            <Link href="/docs/vessel-and-aot-patching/" className="text-link">
               <span>Performance docs</span>
               <IconArrowRight size={12} />
             </Link>
