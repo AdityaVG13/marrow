@@ -807,24 +807,20 @@ public final class VirtualPackV2 {
         String primaryKey = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path;
         Slot[] snap;
         PublishedSlots pub = null;
-        ConcurrentHashMap<String, byte[]> cache;
         if (isServerData) {
             snap = resolveSlotsForRead(true, namespace, path, primaryKey);
             if (snap == null) {
                 return null;
             }
-            cache = null;
         } else {
             pub = publishedSlots;
             snap = pub.slots;
-            cache = pub.modelCache;
             if (isExtendedLegacyTextureEnabled() && isLegacyPluralTextureMcmeta(path)) {
                 String basePngPath = path.substring(0, path.length() - SFX_MCMETA.length());
                 LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
                 return readLegacyTextureHitBytes(target, true);
             }
         }
-        boolean cacheMatches = cache != null;
         byte[] primaryUtf8 = utf8(primaryKey);
         long primaryHash = Xxh64.hash(primaryUtf8, 0, primaryUtf8.length, 0L);
 
@@ -858,12 +854,12 @@ public final class VirtualPackV2 {
             }
             byte[] hit = s.lookup(primaryUtf8, primaryHash);
             if (hit != null) {
-                return isServerData ? hit : maybeNormalizeClientModel(snap, cacheMatches ? cache : null, mcVersion, namespace, path, hit);
+                return isServerData ? hit : maybeNormalizeClientModel(pub, mcVersion, namespace, path, hit);
             }
             if (!isServerData) {
                 hit = s.lookup(colonUtf8, colonHash);
                 if (hit != null) {
-                    return maybeNormalizeClientModel(snap, cacheMatches ? cache : null, mcVersion, namespace, path, hit);
+                    return maybeNormalizeClientModel(pub, mcVersion, namespace, path, hit);
                 }
                 if (tryMapped) {
                     hit = s.lookup(mappedUtf8, mappedHash);
@@ -1088,8 +1084,7 @@ public final class VirtualPackV2 {
         String dirPrefix = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/";
         String colonPrefix = isServerData ? null : (namespace + ":");
         Slot[] snap = idx.slots;
-        PublishedSlots pub = isServerData ? null : publishedSlots;
-        ConcurrentHashMap<String, byte[]> cache = (pub != null && pub.slots == snap) ? pub.modelCache : null;
+        PublishedSlots pub = isServerData ? null : idx.published;
         for (int i = 0; i < matches.size(); i++) {
             String rel = matches.get(i);
             byte[] data;
@@ -1099,7 +1094,7 @@ public final class VirtualPackV2 {
             } else {
                 data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
                 if (data != null && !isServerData) {
-                    data = maybeNormalizeClientModel(snap, cache, mcVersion, namespace, rel, data);
+                    data = maybeNormalizeClientModel(pub, mcVersion, namespace, rel, data);
                 }
             }
             if (data != null) {
@@ -1169,7 +1164,8 @@ public final class VirtualPackV2 {
             if (cur != null) {
                 return cur;
             }
-            Slot[] snap = slotsSnapshot;
+            PublishedSlots pub = publishedSlots;
+            Slot[] snap = pub.slots;
             Map<String, TreeSet<String>> clientMap = new HashMap<String, TreeSet<String>>();
             Map<String, TreeSet<String>> serverMap = new HashMap<String, TreeSet<String>>();
             TreeSet<String> clientNs = new TreeSet<String>(extraClientNs);
@@ -1440,7 +1436,7 @@ public final class VirtualPackV2 {
 
             byte[] mergedBlocksAtlas = null;
             if (mcVersion >= HostAbi.MC_26_1_2 && !clientMap.isEmpty()) {
-                TreeSet<String> blockAtlasItems = collectBlockAtlasItemAliases(snap, mcVersion, clientMap);
+                TreeSet<String> blockAtlasItems = collectBlockAtlasItemAliases(pub, mcVersion, clientMap);
                 if (!blockAtlasItems.isEmpty()) {
                     byte[] existingAtlas = lookupCanonicalAcrossSlots(
                         snap,
@@ -1455,7 +1451,7 @@ public final class VirtualPackV2 {
             }
 
             built = new IndexSnapshot(
-                snap,
+                pub,
                 Collections.unmodifiableSet(new LinkedHashSet<String>(clientNs)),
                 Collections.unmodifiableSet(new LinkedHashSet<String>(serverNs)),
                 freezePathMap(clientMap),
@@ -2747,6 +2743,8 @@ public final class VirtualPackV2 {
     private static final class PublishedSlots {
         final Slot[] slots;
         final ConcurrentHashMap<String, byte[]> modelCache = new ConcurrentHashMap<String, byte[]>();
+        final Object modelEdgeLock = new Object();
+        final Map<String, String> committedModelEdges = new HashMap<String, String>();
         final ConcurrentHashMap<LegacyCacheKey, LegacyTextureHit> legacyTextureCache =
             new ConcurrentHashMap<LegacyCacheKey, LegacyTextureHit>();
         final ReferenceQueue<ClassLoader> legacyLoaderQueue = new ReferenceQueue<ClassLoader>();
@@ -3284,7 +3282,7 @@ public final class VirtualPackV2 {
         }
         try {
             budget[0]--;
-            byte[] effective = maybeNormalizeClientModel(pub.slots, pub.modelCache, HostAbi.MC_1_7_10, ns, modelPath, raw);
+            byte[] effective = maybeNormalizeClientModel(pub, HostAbi.MC_1_7_10, ns, modelPath, raw);
             JsonObj obj = parseJsonObj(effective);
             if (obj == null && effective != raw) {
                 obj = parseJsonObj(raw);
@@ -3576,7 +3574,7 @@ public final class VirtualPackV2 {
                 return null;
             }
             budget[0]--;
-            byte[] effective = maybeNormalizeClientModel(pub.slots, pub.modelCache, HostAbi.MC_1_7_10, ns, modelPath, raw);
+            byte[] effective = maybeNormalizeClientModel(pub, HostAbi.MC_1_7_10, ns, modelPath, raw);
             JsonObj parsed = parseJsonObj(effective);
             if (parsed != null) {
                 String hit = resolveLegacyTextureFromModelObj(pub, parsed, depth, visiting, budget);
@@ -3671,7 +3669,7 @@ public final class VirtualPackV2 {
                     if (visiting.add(visitKey)) {
                         try {
                             budget[0]--;
-                            byte[] pEff = maybeNormalizeClientModel(pub.slots, pub.modelCache, HostAbi.MC_1_7_10, pNs, pPath, pRaw);
+                            byte[] pEff = maybeNormalizeClientModel(pub, HostAbi.MC_1_7_10, pNs, pPath, pRaw);
                             JsonObj pObj = parseJsonObj(pEff);
                             if (pObj == null && pEff != pRaw) {
                                 pObj = parseJsonObj(pRaw);
@@ -3891,8 +3889,7 @@ public final class VirtualPackV2 {
 
 
     private static byte[] maybeNormalizeClientModel(
-        Slot[] snap,
-        ConcurrentHashMap<String, byte[]> cache,
+        PublishedSlots pub,
         int mcVersion,
         String namespace,
         String path,
@@ -3907,15 +3904,14 @@ public final class VirtualPackV2 {
         if (!mightNeedModelNormalization(raw, mcVersion)) {
             return raw;
         }
+        ConcurrentHashMap<String, byte[]> cache = pub.modelCache;
         String cacheKey = namespace + ":" + path;
-        if (cache != null) {
-            byte[] cached = cache.get(cacheKey);
-            if (cached != null) {
-                return cached == MODEL_UNMODIFIED ? raw : cached.clone();
-            }
+        byte[] cached = cache.get(cacheKey);
+        if (cached != null) {
+            return cached == MODEL_UNMODIFIED ? raw : cached.clone();
         }
-        byte[] normalized = normalizeClientModel(snap, mcVersion, namespace, path, raw, null);
-        if (cache != null && cache.size() < MAX_MODEL_CACHE_ENTRIES) {
+        byte[] normalized = normalizeClientModel(pub, mcVersion, namespace, path, raw, null);
+        if (cache.size() < MAX_MODEL_CACHE_ENTRIES) {
             cache.putIfAbsent(cacheKey, normalized != null ? normalized : MODEL_UNMODIFIED);
         }
         return normalized != null ? normalized.clone() : raw;
@@ -3942,6 +3938,7 @@ public final class VirtualPackV2 {
             || containsAscii(raw, PARENT_BUILTIN_ENTITY)
             || containsAscii(raw, PARENT_ITEM_TEMPLATE_SKULL)
             || containsAscii(raw, PARENT_NEOFORGE_BUCKET)
+            || containsAscii(raw, "\\/")
             || containsAscii(raw, "\\u");
     }
 
@@ -3983,14 +3980,40 @@ public final class VirtualPackV2 {
         return false;
     }
 
+    private static boolean needsModelFallback(JsonObj obj, boolean is26) {
+        String loader = obj.getString("loader");
+        boolean hasCustomLoader = loader != null && isNonMinecraftNamespaced(loader);
+        String parent = obj.getString("parent");
+        boolean hasNoParent = parent == null || parent.isEmpty();
+        boolean isEmptyParent = isEmptyParentRef(parent) || (is26 && PARENT_MC_BUILTIN_ENTITY.equals(parent));
+        boolean isNeoForgeBucketParent = PARENT_NEOFORGE_BUCKET.equals(parent);
+        boolean hasElements = obj.getArray("elements") != null;
+        boolean hasChildren = obj.getObject("children") != null;
+        return hasCustomLoader
+            || isEmptyParent
+            || isNeoForgeBucketParent
+            || (hasChildren && !hasElements && hasNoParent);
+    }
+
+    private static byte[] lookupValidModelFallback(Slot[] snap, String namespace, String rel) {
+        byte[] fallback = lookupCanonicalAcrossSlots(
+            snap,
+            PFX_ASSETS + namespace + "/",
+            namespace + ":",
+            PFX_MODELS_FALLBACK + rel
+        );
+        return (fallback != null && fallback.length > 0 && decodeStrictUtf8(fallback) != null) ? fallback : null;
+    }
+
     private static byte[] normalizeClientModel(
-        Slot[] snap,
+        PublishedSlots pub,
         int mcVersion,
         String namespace,
         String path,
         byte[] raw,
         Set<String> outBlockAtlasItems
     ) {
+        Slot[] snap = pub.slots;
         String text = decodeStrictUtf8(raw);
         if (text == null) {
             return null;
@@ -4023,15 +4046,10 @@ public final class VirtualPackV2 {
 
         // 1. Prefer explicit marrow_fallback JSON whenever present in the mounted VFS.
         if (needsFallback) {
-            byte[] fallback = lookupCanonicalAcrossSlots(
-                snap,
-                PFX_ASSETS + namespace + "/",
-                namespace + ":",
-                PFX_MODELS_FALLBACK + rel
-            );
-            if (fallback != null && fallback.length > 0 && decodeStrictUtf8(fallback) != null) {
+            byte[] fallback = lookupValidModelFallback(snap, namespace, rel);
+            if (fallback != null) {
                 return is26
-                    ? applyModel26PostPassToBytes(snap, namespace, rel, fallback, outBlockAtlasItems)
+                    ? applyModel26PostPassToBytes(pub, namespace, rel, fallback, outBlockAtlasItems)
                     : fallback;
             }
         }
@@ -4040,7 +4058,7 @@ public final class VirtualPackV2 {
         if (LOADER_NEOFORGE_FLUID_CONTAINER.equals(loader)) {
             byte[] synth = synthesizeGeneratedItem(resolveFluidContainerTexture(snap, mcVersion, root, namespace));
             return (is26 && rel.startsWith(PFX_SPRITE_BLOCK))
-                ? applyModel26PostPassToBytes(snap, namespace, rel, synth, outBlockAtlasItems)
+                ? applyModel26PostPassToBytes(pub, namespace, rel, synth, outBlockAtlasItems)
                 : synth;
         }
 
@@ -4058,7 +4076,7 @@ public final class VirtualPackV2 {
             JsonObj flattened = flattenCustomModel(snap, mcVersion, root, namespace, visiting);
             if (flattened != null) {
                 if (is26) {
-                    applyModel26PostPass(snap, namespace, rel, flattened, outBlockAtlasItems);
+                    applyModel26PostPass(pub, namespace, rel, flattened, outBlockAtlasItems);
                 }
                 return serializeJson(flattened);
             }
@@ -4068,7 +4086,7 @@ public final class VirtualPackV2 {
         if (isNeoForgeBucketParent) {
             byte[] rewritten = rewriteNeoForgeBucketParent(root, hasElements);
             return is26
-                ? applyModel26PostPassToBytes(snap, namespace, rel, rewritten, outBlockAtlasItems)
+                ? applyModel26PostPassToBytes(pub, namespace, rel, rewritten, outBlockAtlasItems)
                 : rewritten;
         }
 
@@ -4081,11 +4099,11 @@ public final class VirtualPackV2 {
                     ? synthesizeGeneratedItem(best)
                     : synthesizeCubeAllBlock(best);
                 return is26
-                    ? applyModel26PostPassToBytes(snap, namespace, rel, synth, outBlockAtlasItems)
+                    ? applyModel26PostPassToBytes(pub, namespace, rel, synth, outBlockAtlasItems)
                     : synth;
             }
             if (is26) {
-                byte[] custom26 = normalizeCustomLoaderModelFor26(snap, namespace, rel, root, loader, outBlockAtlasItems);
+                byte[] custom26 = normalizeCustomLoaderModelFor26(pub, namespace, rel, root, loader, outBlockAtlasItems);
                 if (custom26 != null) {
                     return custom26;
                 }
@@ -4093,14 +4111,14 @@ public final class VirtualPackV2 {
         }
 
         // 4. Minecraft 26.1.2+ compatibility post-pass (UV bounds, atlas split, overrides, particle).
-        if (is26 && applyModel26PostPass(snap, namespace, rel, root, outBlockAtlasItems)) {
+        if (is26 && applyModel26PostPass(pub, namespace, rel, root, outBlockAtlasItems)) {
             return serializeJson(root);
         }
         return null;
     }
 
     private static byte[] applyModel26PostPassToBytes(
-        Slot[] snap,
+        PublishedSlots pub,
         String namespace,
         String rel,
         byte[] bytes,
@@ -4118,21 +4136,22 @@ public final class VirtualPackV2 {
             return bytes;
         }
         JsonObj obj = (JsonObj) parsed;
-        if (applyModel26PostPass(snap, namespace, rel, obj, outBlockAtlasItems)) {
+        if (applyModel26PostPass(pub, namespace, rel, obj, outBlockAtlasItems)) {
             return serializeJson(obj);
         }
         return bytes;
     }
 
     private static boolean applyModel26PostPass(
-        Slot[] snap,
+        PublishedSlots pub,
         String namespace,
         String rel,
         JsonObj root,
         Set<String> outBlockAtlasItems
     ) {
+        Slot[] snap = pub.slots;
         boolean changed = false;
-        if (rewriteLegacyOverridesOnlyFor26(snap, namespace, rel, root)) {
+        if (rewriteLegacyOverridesOnlyFor26(pub, namespace, rel, root)) {
             changed = true;
         }
         if (rewriteBuiltinEntityParentFor26(snap, namespace, rel, root)) {
@@ -4188,49 +4207,53 @@ public final class VirtualPackV2 {
         return true;
     }
 
-    private static boolean rewriteLegacyOverridesOnlyFor26(Slot[] snap, String namespace, String rel, JsonObj root) {
+    private static boolean rewriteLegacyOverridesOnlyFor26(
+        PublishedSlots pub,
+        String namespace,
+        String rel,
+        JsonObj root
+    ) {
         String parent = root.getString("parent");
         if (!isOverridesOnlyGenerated(root, parent)) {
             return false;
         }
         JsonArr overrides = root.getArray("overrides");
         String selfId = namespace + ":" + rel.substring(0, rel.length() - SFX_JSON.length());
-        for (int i = 0; i < overrides.items.size(); i++) {
-            JsonVal item = overrides.items.get(i);
-            if (!(item instanceof JsonObj)) {
-                continue;
-            }
-            String target = ((JsonObj) item).getString("model");
-            String resolved = resolveValidatedModelTargetFor26(snap, selfId, target);
-            if (resolved != null) {
-                root.put("parent", new JsonStr(resolved));
-                root.fields.remove("overrides");
-                return true;
-            }
+        String resolved = resolveAndCommitOverridesTargetFor26(pub, selfId, overrides);
+        if (resolved != null) {
+            root.put("parent", new JsonStr(resolved));
+            root.fields.remove("overrides");
+            return true;
         }
         return false;
     }
 
+    private static String resolvePaintedBlockTarget(JsonObj obj) {
+        String sub = vanillaSubPath(obj.getString("reference"));
+        if (sub == null || !isSafePath(sub)) {
+            return null;
+        }
+        if (sub.endsWith("_trapdoor")) {
+            return "minecraft:block/" + sub + "_bottom";
+        }
+        if (sub.endsWith("_fence") || sub.endsWith("_wall")) {
+            return "minecraft:block/" + sub + "_post";
+        }
+        return "minecraft:block/" + sub;
+    }
+
     private static byte[] normalizeCustomLoaderModelFor26(
-        Slot[] snap,
+        PublishedSlots pub,
         String namespace,
         String rel,
         JsonObj root,
         String loader,
         Set<String> outBlockAtlasItems
     ) {
+        Slot[] snap = pub.slots;
         if (LOADER_ENDERIO_PAINTED_BLOCK.equals(loader)) {
-            String ref = root.getString("reference");
-            String sub = vanillaSubPath(ref);
-            if (sub != null && isSafePath(sub)) {
-                String target;
-                if (sub.endsWith("_trapdoor")) {
-                    target = "minecraft:block/" + sub + "_bottom";
-                } else if (sub.endsWith("_fence") || sub.endsWith("_wall")) {
-                    target = "minecraft:block/" + sub + "_post";
-                } else {
-                    target = "minecraft:block/" + sub;
-                }
+            String target = resolvePaintedBlockTarget(root);
+            if (target != null) {
                 JsonObj out = new JsonObj();
                 out.put("parent", new JsonStr(target));
                 return serializeJson(out);
@@ -4239,7 +4262,7 @@ public final class VirtualPackV2 {
         String noData = root.getString("no_data");
         if (isSafeResourceRef(noData) && modelRefExistsInSnap(snap, noData)) {
             String selfId = namespace + ":" + rel.substring(0, rel.length() - SFX_JSON.length());
-            String resolved = resolveValidatedModelTargetFor26(snap, selfId, noData);
+            String resolved = resolveAndCommitSingleModelTargetFor26(pub, selfId, noData);
             if (resolved != null) {
                 JsonObj out = new JsonObj();
                 out.put("parent", new JsonStr(resolved));
@@ -4249,14 +4272,9 @@ public final class VirtualPackV2 {
         if (rel.endsWith("_left.json") || rel.endsWith("_right.json")) {
             int cut = rel.endsWith("_left.json") ? 10 : 11;
             String baseRel = rel.substring(0, rel.length() - cut) + SFX_JSON;
-            byte[] fallback = lookupCanonicalAcrossSlots(
-                snap,
-                PFX_ASSETS + namespace + "/",
-                namespace + ":",
-                PFX_MODELS_FALLBACK + baseRel
-            );
-            if (fallback != null && fallback.length > 0 && decodeStrictUtf8(fallback) != null) {
-                return applyModel26PostPassToBytes(snap, namespace, rel, fallback, outBlockAtlasItems);
+            byte[] fallback = lookupValidModelFallback(snap, namespace, baseRel);
+            if (fallback != null) {
+                return applyModel26PostPassToBytes(pub, namespace, rel, fallback, outBlockAtlasItems);
             }
         }
         return null;
@@ -4272,7 +4290,60 @@ public final class VirtualPackV2 {
         return containsCanonicalAcrossSlots(snap, PFX_ASSETS + ns + "/", ns + ":", PFX_MODELS + sub + SFX_JSON);
     }
 
-    private static String resolveValidatedModelTargetFor26(Slot[] snap, String selfId, String target) {
+    private static String resolveAndCommitOverridesTargetFor26(
+        PublishedSlots pub,
+        String selfId,
+        JsonArr overrides
+    ) {
+        synchronized (pub.modelEdgeLock) {
+            String existing = pub.committedModelEdges.get(selfId);
+            if (existing != null) {
+                return existing;
+            }
+            for (int i = 0; i < overrides.items.size(); i++) {
+                JsonVal item = overrides.items.get(i);
+                if (!(item instanceof JsonObj)) {
+                    continue;
+                }
+                String target = ((JsonObj) item).getString("model");
+                String resolved = resolveValidatedModelTargetLocked(
+                    pub.slots, pub.committedModelEdges, selfId, target
+                );
+                if (resolved != null) {
+                    pub.committedModelEdges.put(selfId, resolved);
+                    return resolved;
+                }
+            }
+            return null;
+        }
+    }
+
+    private static String resolveAndCommitSingleModelTargetFor26(
+        PublishedSlots pub,
+        String selfId,
+        String target
+    ) {
+        synchronized (pub.modelEdgeLock) {
+            String existing = pub.committedModelEdges.get(selfId);
+            if (existing != null) {
+                return existing;
+            }
+            String resolved = resolveValidatedModelTargetLocked(
+                pub.slots, pub.committedModelEdges, selfId, target
+            );
+            if (resolved != null) {
+                pub.committedModelEdges.put(selfId, resolved);
+            }
+            return resolved;
+        }
+    }
+
+    private static String resolveValidatedModelTargetLocked(
+        Slot[] snap,
+        Map<String, String> committed,
+        String selfId,
+        String target
+    ) {
         if (!isSafeResourceRef(target)) {
             return null;
         }
@@ -4283,12 +4354,114 @@ public final class VirtualPackV2 {
         HashSet<String> visited = new HashSet<String>();
         visited.add(selfId);
         int[] budget = new int[] { MAX_OVERRIDE_CHAIN_VISITS };
-        return resolveAcyclicOverrideTarget(snap, target, normTarget, visited, 1, budget);
+        String resolved = resolveAcyclicOverrideTarget(snap, committed, target, normTarget, visited, 1, budget);
+        if (resolved != null && hasCommittedCycle(snap, committed, visited, resolved)) {
+            return null;
+        }
+        return resolved;
+    }
+
+    private static JsonObj loadEffectiveModel26(
+        Slot[] snap,
+        String ns,
+        String sub,
+        byte[] raw,
+        boolean[] outFromFallback
+    ) {
+        JsonObj obj = parseJsonObj(raw);
+        if (obj == null) {
+            outFromFallback[0] = false;
+            return null;
+        }
+        if (needsModelFallback(obj, true)) {
+            byte[] fallback = lookupValidModelFallback(snap, ns, sub + SFX_JSON);
+            if (fallback != null) {
+                outFromFallback[0] = true;
+                return parseJsonObj(fallback);
+            }
+        }
+        outFromFallback[0] = false;
+        return obj;
+    }
+
+    private static boolean hasCommittedCycle(
+        Slot[] snap,
+        Map<String, String> committed,
+        Set<String> blocked,
+        String startRaw
+    ) {
+        if (committed.isEmpty()) {
+            return false;
+        }
+        if (!isSafeResourceRef(startRaw)) {
+            return true;
+        }
+        String cur = normalizeResourceId(startRaw);
+        if (cur == null || cur.isEmpty()) {
+            return true;
+        }
+        HashSet<String> seen = new HashSet<String>(blocked);
+        boolean[] outFromFallback = new boolean[1];
+        for (int step = 0; step < MAX_OVERRIDE_CHAIN_DEPTH; step++) {
+            if (!seen.add(cur)) {
+                return true;
+            }
+            String committedNext = committed.get(cur);
+            if (committedNext != null) {
+                if (!isSafeResourceRef(committedNext)) {
+                    return true;
+                }
+                cur = normalizeResourceId(committedNext);
+                if (cur == null || cur.isEmpty()) {
+                    return true;
+                }
+                continue;
+            }
+            int colon = cur.indexOf(':');
+            if (colon <= 0 || colon + 1 >= cur.length()) {
+                return true;
+            }
+            String ns = cur.substring(0, colon);
+            String sub = cur.substring(colon + 1);
+            if (!isSafeNamespace(ns) || !isSafePath(sub)) {
+                return true;
+            }
+            byte[] raw = lookupCanonicalAcrossSlots(snap, PFX_ASSETS + ns + "/", ns + ":", PFX_MODELS + sub + SFX_JSON);
+            if (raw == null || raw.length == 0) {
+                return !NS_MINECRAFT.equals(ns);
+            }
+            JsonObj obj = loadEffectiveModel26(snap, ns, sub, raw, outFromFallback);
+            if (obj == null) {
+                return true;
+            }
+            boolean fromFallback = outFromFallback[0];
+            String parent = obj.getString("parent");
+            if (isOverridesOnlyGenerated(obj, parent)) {
+                return false;
+            }
+            if (!fromFallback && extractNoDataRedirect(snap, ns, sub, obj, parent) != null) {
+                return false;
+            }
+            if (parent == null || parent.isEmpty()) {
+                return false;
+            }
+            if (!isSafeResourceRef(parent)) {
+                return true;
+            }
+            cur = normalizeResourceId(parent);
+            if (cur == null || cur.isEmpty()) {
+                return true;
+            }
+        }
+        return true;
     }
 
     private static String extractNoDataRedirect(Slot[] snap, String ns, String sub, JsonObj obj, String parent) {
         String loader = obj.getString("loader");
-        if (loader == null || !isNonMinecraftNamespaced(loader) || LOADER_ENDERIO_PAINTED_BLOCK.equals(loader)) {
+        if (loader == null || !isNonMinecraftNamespaced(loader)) {
+            return null;
+        }
+        if (LOADER_ENDERIO_PAINTED_BLOCK.equals(loader) && resolvePaintedBlockTarget(obj) != null) {
             return null;
         }
         boolean hasNoParent = parent == null || parent.isEmpty();
@@ -4315,8 +4488,7 @@ public final class VirtualPackV2 {
         if (pickBestTexture(obj.getObject("textures")) != null) {
             return null;
         }
-        byte[] fallback = lookupCanonicalAcrossSlots(snap, PFX_ASSETS + ns + "/", ns + ":", PFX_MODELS_FALLBACK + sub + SFX_JSON);
-        if (fallback != null && fallback.length > 0 && decodeStrictUtf8(fallback) != null) {
+        if (lookupValidModelFallback(snap, ns, sub + SFX_JSON) != null) {
             return null;
         }
         String noData = obj.getString("no_data");
@@ -4325,6 +4497,7 @@ public final class VirtualPackV2 {
 
     private static String resolveAcyclicOverrideTarget(
         Slot[] snap,
+        Map<String, String> committed,
         String rawTarget,
         String normTarget,
         Set<String> visited,
@@ -4352,10 +4525,12 @@ public final class VirtualPackV2 {
             if (raw == null || raw.length == 0) {
                 return NS_MINECRAFT.equals(ns) ? rawTarget : null;
             }
-            JsonObj obj = parseJsonObj(raw);
+            boolean[] outFromFallback = new boolean[1];
+            JsonObj obj = loadEffectiveModel26(snap, ns, sub, raw, outFromFallback);
             if (obj == null) {
                 return null;
             }
+            boolean fromFallback = outFromFallback[0];
             String parent = obj.getString("parent");
             if (isOverridesOnlyGenerated(obj, parent)) {
                 JsonArr overrides = obj.getArray("overrides");
@@ -4367,7 +4542,9 @@ public final class VirtualPackV2 {
                     String next = ((JsonObj) item).getString("model");
                     if (isSafeResourceRef(next)) {
                         String normNext = normalizeResourceId(next);
-                        String terminal = resolveAcyclicOverrideTarget(snap, next, normNext, visited, depth + 1, budget);
+                        String terminal = resolveAcyclicOverrideTarget(
+                            snap, committed, next, normNext, visited, depth + 1, budget
+                        );
                         if (terminal != null) {
                             return terminal;
                         }
@@ -4375,11 +4552,13 @@ public final class VirtualPackV2 {
                 }
                 return null;
             }
-            String noDataRedirect = extractNoDataRedirect(snap, ns, sub, obj, parent);
-            if (noDataRedirect != null) {
-                return resolveAcyclicOverrideTarget(
-                    snap, noDataRedirect, normalizeResourceId(noDataRedirect), visited, depth + 1, budget
-                );
+            if (!fromFallback) {
+                String noDataRedirect = extractNoDataRedirect(snap, ns, sub, obj, parent);
+                if (noDataRedirect != null) {
+                    return resolveAcyclicOverrideTarget(
+                        snap, committed, noDataRedirect, normalizeResourceId(noDataRedirect), visited, depth + 1, budget
+                    );
+                }
             }
             if (parent == null || parent.isEmpty()) {
                 return rawTarget;
@@ -4387,9 +4566,12 @@ public final class VirtualPackV2 {
             if (!isSafeResourceRef(parent)) {
                 return null;
             }
-            return resolveAcyclicOverrideTarget(snap, parent, normalizeResourceId(parent), visited, depth + 1, budget) != null
-                ? rawTarget
-                : null;
+            if (hasCommittedCycle(snap, committed, visited, parent)) {
+                return null;
+            }
+            return resolveAcyclicOverrideTarget(
+                snap, committed, parent, normalizeResourceId(parent), visited, depth + 1, budget
+            ) != null ? rawTarget : null;
         } finally {
             visited.remove(normTarget);
         }
@@ -5154,10 +5336,11 @@ public final class VirtualPackV2 {
     }
 
     private static TreeSet<String> collectBlockAtlasItemAliases(
-        Slot[] snap,
+        PublishedSlots pub,
         int mcVersion,
         Map<String, TreeSet<String>> clientMap
     ) {
+        Slot[] snap = pub.slots;
         TreeSet<String> aliases = new TreeSet<String>();
         for (Map.Entry<String, TreeSet<String>> nsEntry : clientMap.entrySet()) {
             String ns = nsEntry.getKey();
@@ -5187,7 +5370,7 @@ public final class VirtualPackV2 {
                         continue;
                     }
                 }
-                normalizeClientModel(snap, mcVersion, ns, rel, raw, aliases);
+                normalizeClientModel(pub, mcVersion, ns, rel, raw, aliases);
             }
         }
         return aliases;
@@ -6327,6 +6510,7 @@ public final class VirtualPackV2 {
     }
 
     private static final class IndexSnapshot {
+        final PublishedSlots published;
         final Slot[] slots;
         final Set<String> clientNamespaces;
         final Set<String> serverNamespaces;
@@ -6338,7 +6522,7 @@ public final class VirtualPackV2 {
         final byte[] mergedBlocksAtlas;
 
         IndexSnapshot(
-            Slot[] slots,
+            PublishedSlots published,
             Set<String> clientNamespaces,
             Set<String> serverNamespaces,
             Map<String, String[]> clientPaths,
@@ -6348,7 +6532,8 @@ public final class VirtualPackV2 {
             int deferredServerDataEntries,
             byte[] mergedBlocksAtlas
         ) {
-            this.slots = slots;
+            this.published = published;
+            this.slots = published.slots;
             this.clientNamespaces = clientNamespaces;
             this.serverNamespaces = serverNamespaces;
             this.clientPaths = clientPaths;

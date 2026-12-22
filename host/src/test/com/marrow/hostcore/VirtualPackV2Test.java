@@ -54,6 +54,7 @@ public final class VirtualPackV2Test {
             testServerDataRecipeAdvancementLootDeferral();
             testMc26UnresolvedTexturesBuiltinEntityAndPrefilters();
             testAuditV22RegressionsAndAdditions();
+            testAuditV29ModelCyclesAndEscapedSkull();
             testProxyBlockNoOcclusion();
 
             testChunkIngestHeaderAndLayout(backend);
@@ -2523,6 +2524,212 @@ public final class VirtualPackV2Test {
     public static class TestHand {}
     public static class TestHit {}
     public static class TestResult {}
+
+    private static void testAuditV29ModelCyclesAndEscapedSkull() {
+        String validC = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/c\"}}";
+
+        // 1. painted_block with non-vanilla reference falls through to no_data; reject reciprocal cycle.
+        String pbCycA = "{\"loader\":\"enderio:painted_block\",\"reference\":\"demo:stone\",\"no_data\":\"demo:item/pb_cyc_b\"}";
+        String pbCycB = "{\"loader\":\"enderio:painted_block\",\"reference\":\"demo:stone\",\"no_data\":\"demo:item/pb_cyc_a\"}";
+        String pbVanillaRef = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:stone\",\"no_data\":\"demo:item/pb_van_a\"}";
+        String pbOvSkip = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/pb_cyc_ov\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String pbCycOv = "{\"loader\":\"enderio:painted_block\",\"reference\":\"demo:stone\",\"no_data\":\"demo:item/pb_ov_skip\"}";
+        String pbChainA = "{\"loader\":\"enderio:painted_block\",\"reference\":\"demo:stone\",\"no_data\":\"demo:item/pb_chain_b\"}";
+        String pbChainB = "{\"loader\":\"enderio:painted_block\",\"reference\":\"demo:stone\",\"no_data\":\"demo:item/valid_c\"}";
+        String pbOvVan = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/pb_van_b\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String pbVanB = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:stone\",\"no_data\":\"demo:item/pb_ov_van\"}";
+
+        // 2. item/template_skull and builtin/entity fallback effective source during override cycle validation.
+        String skOvA = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/sk_b\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String skB = "{\"parent\":\"item/template_skull\"}";
+        String skBFb = "{\"parent\":\"demo:item/sk_ov_a\"}";
+        String beOvA = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/be_b\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String beB = "{\"parent\":\"minecraft:builtin/entity\"}";
+        String beBFb = "{\"parent\":\"demo:item/be_ov_a\"}";
+        String skSelfA = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/sk_self\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String skSelf = "{\"parent\":\"minecraft:item/template_skull\"}";
+        String skSelfFb = "{\"parent\":\"demo:item/sk_self\"}";
+
+        // 3. Mutual indirect override cycle: A=[X,C], B=[Y,C], X -> B, Y -> A.
+        String indA = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/ind_x\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String indB = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/ind_y\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String indX = "{\"parent\":\"demo:item/ind_b\",\"textures\":{\"all\":\"demo:block/x\"}}";
+        String indY = "{\"parent\":\"demo:item/ind_a\",\"textures\":{\"all\":\"demo:block/y\"}}";
+
+        // 3b. Three-way indirect override cycle: A=[X,C], B=[Y,C], Z=[W,C], X->B, Y->Z, W->A.
+        String triA = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/tri_x\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String triB = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/tri_y\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String triZ = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/tri_w\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String triX = "{\"parent\":\"demo:item/tri_b\",\"textures\":{\"all\":\"demo:block/x\"}}";
+        String triY = "{\"parent\":\"demo:item/tri_z\",\"textures\":{\"all\":\"demo:block/y\"}}";
+        String triW = "{\"parent\":\"demo:item/tri_a\",\"textures\":{\"all\":\"demo:block/w\"}}";
+
+        // 3c. Mixed no_data + indirect override cycle: A=[X,C], X->B, B=no_data(Y), Y->A.
+        String mixA = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/mix_x\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String mixX = "{\"parent\":\"demo:item/mix_b\",\"textures\":{\"all\":\"demo:block/x\"}}";
+        String mixB = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:item/mix_y\"}";
+        String mixY = "{\"parent\":\"demo:item/mix_a\",\"textures\":{\"all\":\"demo:block/y\"}}";
+
+        // 5. Escaped JSON slash in minecraft:item\/template_skull on 1.21.1 and 26.1.2.
+        String escSkullMc = "{\"parent\":\"minecraft:item\\/template_skull\"}";
+        String escSkullBare = "{\"parent\":\"item\\/template_skull\"}";
+        String escSkullFb = "{\"parent\":\"minecraft:block/block\",\"textures\":{\"particle\":\"demo:block/head\"}}";
+
+        VfsSection vfs = buildVfs(
+            entry("assets/demo/models/item/valid_c.json", validC),
+            entry("assets/demo/models/item/pb_cyc_a.json", pbCycA),
+            entry("assets/demo/models/item/pb_cyc_b.json", pbCycB),
+            entry("assets/demo/models/item/pb_van_a.json", pbVanillaRef),
+            entry("assets/demo/models/item/pb_ov_skip.json", pbOvSkip),
+            entry("assets/demo/models/item/pb_cyc_ov.json", pbCycOv),
+            entry("assets/demo/models/item/pb_chain_a.json", pbChainA),
+            entry("assets/demo/models/item/pb_chain_b.json", pbChainB),
+            entry("assets/demo/models/item/pb_ov_van.json", pbOvVan),
+            entry("assets/demo/models/item/pb_van_b.json", pbVanB),
+            entry("assets/demo/models/item/sk_ov_a.json", skOvA),
+            entry("assets/demo/models/item/sk_b.json", skB),
+            entry("assets/demo/models/marrow_fallback/item/sk_b.json", skBFb),
+            entry("assets/demo/models/item/be_ov_a.json", beOvA),
+            entry("assets/demo/models/item/be_b.json", beB),
+            entry("assets/demo/models/marrow_fallback/item/be_b.json", beBFb),
+            entry("assets/demo/models/item/sk_self_a.json", skSelfA),
+            entry("assets/demo/models/item/sk_self.json", skSelf),
+            entry("assets/demo/models/marrow_fallback/item/sk_self.json", skSelfFb),
+            entry("assets/demo/models/item/ind_a.json", indA),
+            entry("assets/demo/models/item/ind_b.json", indB),
+            entry("assets/demo/models/item/ind_x.json", indX),
+            entry("assets/demo/models/item/ind_y.json", indY),
+            entry("assets/demo/models/item/tri_a.json", triA),
+            entry("assets/demo/models/item/tri_b.json", triB),
+            entry("assets/demo/models/item/tri_z.json", triZ),
+            entry("assets/demo/models/item/tri_x.json", triX),
+            entry("assets/demo/models/item/tri_y.json", triY),
+            entry("assets/demo/models/item/tri_w.json", triW),
+            entry("assets/demo/models/item/mix_a.json", mixA),
+            entry("assets/demo/models/item/mix_x.json", mixX),
+            entry("assets/demo/models/item/mix_b.json", mixB),
+            entry("assets/demo/models/item/mix_y.json", mixY),
+            entry("assets/demo/models/item/esc_skull_mc.json", escSkullMc),
+            entry("assets/demo/models/marrow_fallback/item/esc_skull_mc.json", escSkullFb),
+            entry("assets/demo/models/item/esc_skull_bare.json", escSkullBare),
+            entry("assets/demo/models/marrow_fallback/item/esc_skull_bare.json", escSkullFb),
+            entry("assets/demo/models/item/esc_skull_no_fb.json", escSkullMc)
+        );
+
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp26.mountSlot(0, vfs.vfs, vfs.arena);
+        vp21.mountSlot(0, vfs.vfs, vfs.arena);
+
+        // #1 assertions.
+        checkStr(pbCycA, vp26.getResource(false, "demo", "models/item/pb_cyc_a.json"),
+            "26.1.2 painted_block non-vanilla ref reciprocal no_data cycle A rejected");
+        checkStr(pbCycB, vp26.getResource(false, "demo", "models/item/pb_cyc_b.json"),
+            "26.1.2 painted_block non-vanilla ref reciprocal no_data cycle B rejected");
+        checkStr("{\"parent\":\"minecraft:block/stone\"}", vp26.getResource(false, "demo", "models/item/pb_van_a.json"),
+            "26.1.2 painted_block vanilla ref ignores cyclic no_data");
+        checkStr("{\"parent\":\"demo:item/valid_c\"}", vp26.getResource(false, "demo", "models/item/pb_ov_skip.json"),
+            "26.1.2 override skips painted_block non-vanilla ref cyclic no_data");
+        checkStr("{\"parent\":\"demo:item/valid_c\"}", vp26.getResource(false, "demo", "models/item/pb_chain_a.json"),
+            "26.1.2 painted_block non-vanilla ref acyclic no_data chain resolves to valid_c");
+        checkStr("{\"parent\":\"demo:item/pb_van_b\"}", vp26.getResource(false, "demo", "models/item/pb_ov_van.json"),
+            "26.1.2 override keeps painted_block with valid vanilla ref despite cyclic no_data");
+        checkStr(pbCycA, vp21.getResource(false, "demo", "models/item/pb_cyc_a.json"),
+            "1.21.1 painted_block untouched");
+
+        // #2 assertions.
+        checkStr("{\"parent\":\"demo:item/valid_c\"}", vp26.getResource(false, "demo", "models/item/sk_ov_a.json"),
+            "26.1.2 override skips template_skull whose marrow_fallback cycles back to A");
+        checkStr("{\"parent\":\"demo:item/valid_c\"}", vp26.getResource(false, "demo", "models/item/be_ov_a.json"),
+            "26.1.2 override skips builtin/entity whose marrow_fallback cycles back to A");
+        checkStr("{\"parent\":\"demo:item/valid_c\"}", vp26.getResource(false, "demo", "models/item/sk_self_a.json"),
+            "26.1.2 override skips template_skull whose marrow_fallback self-cycles");
+
+        // #3 assertions (A then B, and fresh snapshot B then A).
+        String aOut = new String(vp26.getResource(false, "demo", "models/item/ind_a.json"), StandardCharsets.UTF_8);
+        String bOut = new String(vp26.getResource(false, "demo", "models/item/ind_b.json"), StandardCharsets.UTF_8);
+        checkEq("{\"parent\":\"demo:item/ind_x\"}", aOut, "26.1.2 indirect cycle A-first commits ind_a -> ind_x");
+        checkEq("{\"parent\":\"demo:item/valid_c\"}", bOut, "26.1.2 indirect cycle A-first breaks via ind_b -> valid_c");
+        // Repeated read stays consistent.
+        checkStr(aOut, vp26.getResource(false, "demo", "models/item/ind_a.json"), "26.1.2 ind_a stable");
+        checkStr(bOut, vp26.getResource(false, "demo", "models/item/ind_b.json"), "26.1.2 ind_b stable");
+
+        // Reverse order on fresh snapshot (B then A).
+        vp26.invalidateIndex();
+        String bRev = new String(vp26.getResource(false, "demo", "models/item/ind_b.json"), StandardCharsets.UTF_8);
+        String aRev = new String(vp26.getResource(false, "demo", "models/item/ind_a.json"), StandardCharsets.UTF_8);
+        checkEq("{\"parent\":\"demo:item/ind_y\"}", bRev, "26.1.2 indirect cycle B-first commits ind_b -> ind_y");
+        checkEq("{\"parent\":\"demo:item/valid_c\"}", aRev, "26.1.2 indirect cycle B-first breaks via ind_a -> valid_c");
+
+        // Fresh snapshot: ensureIndex() before reads shares committed edges (no cycle emitted).
+        vp26.invalidateIndex();
+        final Map<String, String> listedInd = new LinkedHashMap<String, String>();
+        vp26.listResources(false, "demo", "models/item", new BiConsumer<String, byte[]>() {
+            @Override
+            public void accept(String rel, byte[] data) {
+                listedInd.put(rel, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq("{\"parent\":\"demo:item/ind_x\"}", listedInd.get("models/item/ind_a.json"),
+            "26.1.2 listResources ind_a -> ind_x");
+        checkEq("{\"parent\":\"demo:item/valid_c\"}", listedInd.get("models/item/ind_b.json"),
+            "26.1.2 listResources ind_b -> valid_c");
+        checkStr(listedInd.get("models/item/ind_b.json"), vp26.getResource(false, "demo", "models/item/ind_b.json"),
+            "26.1.2 getResource matches listResources committed edge for ind_b");
+
+        // 3-way indirect cycle: at least one breaks to valid_c.
+        String tA = new String(vp26.getResource(false, "demo", "models/item/tri_a.json"), StandardCharsets.UTF_8);
+        String tB = new String(vp26.getResource(false, "demo", "models/item/tri_b.json"), StandardCharsets.UTF_8);
+        String tZ = new String(vp26.getResource(false, "demo", "models/item/tri_z.json"), StandardCharsets.UTF_8);
+        checkEq("{\"parent\":\"demo:item/tri_x\"}", tA, "26.1.2 3-way indirect tri_a -> tri_x");
+        checkEq("{\"parent\":\"demo:item/tri_y\"}", tB, "26.1.2 3-way indirect tri_b -> tri_y");
+        checkEq("{\"parent\":\"demo:item/valid_c\"}", tZ, "26.1.2 3-way indirect tri_z -> valid_c");
+
+        // Mixed no_data + indirect override cycle (both orders).
+        checkStr("{\"parent\":\"demo:item/mix_y\"}", vp26.getResource(false, "demo", "models/item/mix_b.json"),
+            "26.1.2 mixed no_data B-first commits mix_b -> mix_y");
+        checkStr("{\"parent\":\"demo:item/valid_c\"}", vp26.getResource(false, "demo", "models/item/mix_a.json"),
+            "26.1.2 mixed no_data B-first breaks via mix_a -> valid_c");
+        vp26.invalidateIndex();
+        checkStr("{\"parent\":\"demo:item/valid_c\"}", vp26.getResource(false, "demo", "models/item/mix_a.json"),
+            "26.1.2 mixed no_data A-first chooses mix_a -> valid_c");
+        checkStr("{\"parent\":\"demo:item/mix_y\"}", vp26.getResource(false, "demo", "models/item/mix_b.json"),
+            "26.1.2 mixed no_data A-first allows mix_b -> mix_y");
+
+        // #5 assertions.
+        checkStr(escSkullFb, vp21.getResource(false, "demo", "models/item/esc_skull_mc.json"),
+            "1.21.1 escaped minecraft:item\\/template_skull uses marrow_fallback");
+        checkStr(escSkullFb, vp21.getResource(false, "demo", "models/item/esc_skull_bare.json"),
+            "1.21.1 escaped item\\/template_skull uses marrow_fallback");
+        checkStr(escSkullFb, vp26.getResource(false, "demo", "models/item/esc_skull_mc.json"),
+            "26.1.2 escaped minecraft:item\\/template_skull uses marrow_fallback");
+        checkStr(escSkullMc, vp21.getResource(false, "demo", "models/item/esc_skull_no_fb.json"),
+            "1.21.1 escaped template_skull without fallback untouched");
+        checkStr(escSkullMc, vp21.getRaw("assets/demo/models/item/esc_skull_mc.json"),
+            "getRaw preserves original escaped template_skull bytes");
+    }
 
     private static void testProxyBlockNoOcclusion() throws Exception {
         ProxyBlockFactory.resetRuntimeStateForTest();

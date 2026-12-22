@@ -94,6 +94,17 @@ function parseQueryParams(routePath: string): URLSearchParams {
   return new URLSearchParams();
 }
 
+function normalizeApiTarget(url: string): string {
+  const sep = url.search(/[?#]/);
+  const pathname = sep >= 0 ? url.slice(0, sep) : url;
+  const suffix = sep >= 0 ? url.slice(sep) : "";
+  const hashIdx = suffix.indexOf("#");
+  const query = hashIdx >= 0 ? suffix.slice(0, hashIdx) : suffix;
+  const hash = hashIdx >= 0 && hashIdx + 1 < suffix.length ? suffix.slice(hashIdx) : "";
+  const cleanPath = pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  return cleanPath + query + hash;
+}
+
 function buildApiUrl(next: { pkg?: string; tier?: number | null; hash?: string }): string {
   if (next.hash) {
     return `/api/#${next.hash}`;
@@ -305,10 +316,20 @@ function SymbolCard({
 
 export function ApiPage() {
   const { path: routePath, hash: routeHash, navigate } = useRoute();
+  const lastSyncedRouteRef = useRef<string | null>(null);
+  const pendingTierReplaceRef = useRef<string | null>(null);
 
   const replaceApiUrl = useCallback(
-    (next: { pkg?: string; tier?: number | null; hash?: string }) => {
-      navigate(buildApiUrl(next), { replace: true, preserveScroll: true });
+    (next: { pkg?: string; tier?: number | null; hash?: string }, opts?: { preserveQuery?: boolean }) => {
+      const url = buildApiUrl(next);
+      if (opts?.preserveQuery) {
+        const target = normalizeApiTarget(url);
+        const lastSynced = lastSyncedRouteRef.current;
+        pendingTierReplaceRef.current = lastSynced !== null && lastSynced !== target ? target : null;
+      } else {
+        pendingTierReplaceRef.current = null;
+      }
+      navigate(url, { replace: true, preserveScroll: true });
     },
     [navigate]
   );
@@ -412,7 +433,7 @@ export function ApiPage() {
 
   // Sync state from route hash (#pkg:kind:name) or query (?pkg=..., ?tier=...).
   const syncFromLocation = useCallback(
-    (rawPath: string, rawHash: string) => {
+    (rawPath: string, rawHash: string, preserveQuery = false) => {
       const targetId = decodeHashId(rawHash);
       if (targetId && targetId.includes(":")) {
         const colonIdx = targetId.indexOf(":");
@@ -448,13 +469,13 @@ export function ApiPage() {
 
       if (qPkg === "all") {
         setPkg("all");
-        setQuery("");
+        if (!preserveQuery) setQuery("");
         setPendingTargetId(null);
         setMissingAnchorId(null);
       } else if (qPkg && PKG_BY_NAME.has(qPkg)) {
         const meta = PKG_BY_NAME.get(qPkg)!;
         setPkg(meta.pkg);
-        setQuery("");
+        if (!preserveQuery) setQuery("");
         setPendingTargetId(null);
         setMissingAnchorId(null);
         setShowAllUsedBy(false);
@@ -486,11 +507,19 @@ export function ApiPage() {
         preserveScroll: true,
       });
     }
-    syncFromLocation(routePath, routeHash || window.location.hash);
+    lastSyncedRouteRef.current = normalizeApiTarget(routePath + routeHash);
+    const effectiveHash = routeHash || window.location.hash;
+    const pending = pendingTierReplaceRef.current;
+    pendingTierReplaceRef.current = null;
+    const isLocalTierReplace = pending !== null && normalizeApiTarget(routePath + effectiveHash) === pending;
+    syncFromLocation(routePath, effectiveHash, isLocalTierReplace);
   }, [routePath, routeHash, syncFromLocation, navigate]);
 
   useEffect(() => {
-    const onHashOrPop = () => syncFromLocation(window.location.pathname + window.location.search, window.location.hash);
+    const onHashOrPop = () => {
+      pendingTierReplaceRef.current = null;
+      syncFromLocation(window.location.pathname + window.location.search, window.location.hash);
+    };
     window.addEventListener("hashchange", onHashOrPop);
     window.addEventListener("popstate", onHashOrPop);
     return () => {
@@ -788,12 +817,12 @@ export function ApiPage() {
         const curMeta = PKG_BY_NAME.get(pkg);
         if (!curMeta || curMeta.tier !== nextTier) {
           setPkg("all");
-          replaceApiUrl({ pkg: "all", tier: nextTier });
+          replaceApiUrl({ pkg: "all", tier: nextTier }, { preserveQuery: true });
         } else {
-          replaceApiUrl({ pkg: curMeta.pkg, tier: nextTier });
+          replaceApiUrl({ pkg: curMeta.pkg, tier: nextTier }, { preserveQuery: true });
         }
       } else {
-        replaceApiUrl({ pkg, tier: null });
+        replaceApiUrl({ pkg, tier: null }, { preserveQuery: true });
       }
     },
     [selectedTier, expandTier, pkg, replaceApiUrl]
