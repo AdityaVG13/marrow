@@ -953,11 +953,7 @@ priv fn default_prism_dir() -> str needs { std.sys.Env } {
 }
 
 priv fn lwjgl_version_for_mc(mc_ver: str) -> str {
-    if launcher.is_mc_1_7_10(mc_ver) {
-        launcher.LWJGL_1_7_10_VERSION
-    } else {
-        launcher.LWJGL_JAVA25_VERSION
-    }
+    default_suggested_lwjgl(mc_ver)
 }
 
 priv fn prism_patch_uid(mc_ver: str) -> str {
@@ -2075,7 +2071,8 @@ pub fn gen_prism_patch_json(mc_ver: str, agent_jar: str, dll_path: str) -> str {
 
 priv fn upgrade_lwjgl3_in_mmc_pack(src: str) -> str {
     // Replace `"3.3.3"` with `launcher.LWJGL_JAVA25_VERSION` (`"3.4.1"`) only inside
-    // component objects whose `"uid"` is `"org.lwjgl3"` (BLK-008: Java 25 requires 3.4.1).
+    // component objects whose `"uid"` is `"org.lwjgl3"` for Java 25+ Minecraft versions
+    // (such as 26.1.2). Minecraft 1.21.1 stays on 3.3.3 on Java 21.
     let n: u64 = src.len()
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
@@ -2152,7 +2149,9 @@ priv fn upgrade_lwjgl3_in_mmc_pack(src: str) -> str {
 /// Safely creates or updates a PrismLauncher `mmc-pack.json` to reference `com.marrow.agent`
 /// (or `com.marrow.host17` with `org.lwjgl` for standalone Minecraft `1.7.10`).
 pub fn merge_mmc_pack_json(existing_raw: str, mc_ver: str) -> str {
-    let existing: str = if !launcher.is_mc_1_7_10(mc_ver) && existing_raw.contains("\"org.lwjgl3\"") {
+    let existing: str = if lwjgl_version_for_mc(mc_ver) == launcher.LWJGL_JAVA25_VERSION
+        && existing_raw.contains("\"org.lwjgl3\"")
+    {
         upgrade_lwjgl3_in_mmc_pack(existing_raw)
     } else {
         existing_raw.clone()
@@ -2966,9 +2965,12 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         return 2u8
     }
 
-    // Emit JVM flags only in instance.cfg JvmArgs across all supported versions (1.7.10, 1.21.1,
-    // 26.1.2) unless --patch-jvm-args is passed, so PrismLauncher never injects -javaagent twice.
-    let emit_patch_jvm_args: bool = patch_jvm_args
+    // Emit managed JVM flags (-javaagent:, -Dmarrow.*) in one place only so PrismLauncher never
+    // injects -javaagent twice. Default installs and --create (including --create --patch-jvm-args)
+    // write them into instance.cfg JvmArgs with forward slashes and omit +jvmArgs from the patch
+    // JSON. Standalone --patch-jvm-args (without --create) writes +jvmArgs into the patch JSON and
+    // strips managed flags from instance.cfg JvmArgs.
+    let emit_patch_jvm_args: bool = patch_jvm_args && !create_inst
     let patch_json: str = if emit_patch_jvm_args && mvmap_path.len() == 0u64 && clot_path.len() == 0u64 && resolved_game_dir.len() == 0u64 {
         gen_prism_patch_json(mc_ver, agent_jar, dll_path)
     } else if emit_patch_jvm_args && mvmap_path.len() == 0u64 {
@@ -2993,10 +2995,23 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         mvmap_path: prism_fwd_slashes(mvmap_path),
         game_dir: prism_fwd_slashes(resolved_game_dir),
     }
-    let managed_cfg_args: Vec<str> = prism_jvm_args_full(cfg_spec)
+    let managed_cfg_args: Vec<str> = if emit_patch_jvm_args {
+        Vec.new<str>()
+    } else {
+        prism_jvm_args_full(cfg_spec)
+    }
     let merged_cfg: MergedPrismCfg = prism_merge_instance_cfg(
         existing_cfg, inst_name, cfg_spec, managed_cfg_args,
     )
+    let report_jvm_args: Vec<str> = merged_cfg.jvm_args
+    if emit_patch_jvm_args {
+        let patch_args: Vec<str> = prism_jvm_args_full(cfg_spec)
+        let pai: u64 = 0u64
+        while pai < patch_args.len() {
+            report_jvm_args.push(patch_args[pai].clone())
+            pai += 1u64
+        }
+    }
 
     let report: PrismInstallReport = PrismInstallReport {
         instance: prism_to_abs_path(inst_dir),
@@ -3007,7 +3022,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         pack_clot: clot_path.clone(),
         built_pack: built_pack,
         shaderpacks_copied: shaderpacks_copied,
-        jvm_args: merged_cfg.jvm_args,
+        jvm_args: report_jvm_args,
     }
 
     if dry_run {
@@ -3469,22 +3484,42 @@ test "cli_install_prism_1_21_1_dll_lwjgl_341_and_abs_jar" {
     assert !p121.contains("-Dmarrow.native=")
     assert p121.contains("--enable-native-access=ALL-UNNAMED")
 
-    // 2. Fresh 1.21.1 mmc-pack.json uses LWJGL 3.4.1 (BLK-008) instead of 3.3.3.
+    // 2. Fresh 1.21.1 mmc-pack.json uses LWJGL 3.3.3 (Java 21), 26.1.2 uses 3.4.1 (Java 25),
+    //    and 1.7.10 stays on LWJGL 2.9.4-nightly-20150209.
     let fresh121: str = merge_mmc_pack_json("", "1.21.1")
     assert fresh121.contains("\"uid\": \"org.lwjgl3\"")
-    assert fresh121.contains("\"version\": \"3.4.1\"")
-    assert fresh121.contains("\"cachedVersion\": \"3.4.1\"")
-    assert !fresh121.contains("\"3.3.3\"")
+    assert fresh121.contains("\"version\": \"3.3.3\"")
+    assert fresh121.contains("\"cachedVersion\": \"3.3.3\"")
+    assert !fresh121.contains("\"3.4.1\"")
     assert merge_mmc_pack_json(fresh121, "1.21.1") == fresh121
 
-    // 3. Existing 1.21.1 mmc-pack.json with org.lwjgl3 3.3.3 is upgraded to 3.4.1 cleanly.
+    let fresh26: str = merge_mmc_pack_json("", "26.1.2")
+    assert fresh26.contains("\"uid\": \"org.lwjgl3\"")
+    assert fresh26.contains("\"version\": \"3.4.1\"")
+    assert fresh26.contains("\"cachedVersion\": \"3.4.1\"")
+    assert !fresh26.contains("\"3.3.3\"")
+    assert merge_mmc_pack_json(fresh26, "26.1.2") == fresh26
+
+    let fresh17: str = merge_mmc_pack_json("", "1.7.10")
+    assert fresh17.contains("\"uid\": \"org.lwjgl\"")
+    assert fresh17.contains(launcher.LWJGL_1_7_10_VERSION)
+
+    // 3. Existing 1.21.1 mmc-pack.json keeps org.lwjgl3 3.3.3; 26.1.2 upgrades 3.3.3 to 3.4.1.
     let old121: str = "{\n    \"components\": [\n        {\n            \"cachedVersion\": \"3.3.3\",\n            \"uid\": \"org.lwjgl3\",\n            \"version\": \"3.3.3\"\n        },\n        {\n            \"uid\": \"net.minecraft\",\n            \"version\": \"1.21.1\"\n        }\n    ],\n    \"formatVersion\": 1\n}\n"
     let up121: str = merge_mmc_pack_json(old121, "1.21.1")
     assert is_valid_json_text(up121)
-    assert up121.contains("\"3.4.1\"")
-    assert !up121.contains("\"3.3.3\"")
+    assert up121.contains("\"3.3.3\"")
+    assert !up121.contains("\"3.4.1\"")
     assert up121.contains("\"com.marrow.agent\"")
     assert merge_mmc_pack_json(up121, "1.21.1") == up121
+
+    let old26: str = "{\n    \"components\": [\n        {\n            \"cachedVersion\": \"3.3.3\",\n            \"uid\": \"org.lwjgl3\",\n            \"version\": \"3.3.3\"\n        },\n        {\n            \"uid\": \"net.minecraft\",\n            \"version\": \"26.1.2\"\n        }\n    ],\n    \"formatVersion\": 1\n}\n"
+    let up26: str = merge_mmc_pack_json(old26, "26.1.2")
+    assert is_valid_json_text(up26)
+    assert up26.contains("\"3.4.1\"")
+    assert !up26.contains("\"3.3.3\"")
+    assert up26.contains("\"com.marrow.agent\"")
+    assert merge_mmc_pack_json(up26, "26.1.2") == up26
 
     // 4. End-to-end cmd_install copies marrow-agent.jar into instance libraries/ and writes absolute paths.
     provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
@@ -3524,8 +3559,8 @@ test "cli_install_prism_1_21_1_dll_lwjgl_341_and_abs_jar" {
 
         let pack_disk: str = match fs_read_text(pjoin_os(inst_dir, "mmc-pack.json")) { .Some(t) => t, .None => "" }
         assert is_valid_json_text(pack_disk)
-        assert pack_disk.contains("\"3.4.1\"")
-        assert !pack_disk.contains("\"3.3.3\"")
+        assert pack_disk.contains("\"3.3.3\"")
+        assert !pack_disk.contains("\"3.4.1\"")
 
         let patch_disk: str = match fs_read_text(pjoin_os(pjoin_os(inst_dir, "patches"), "com.marrow.agent.json")) { .Some(t) => t, .None => "" }
         assert is_valid_json_text(patch_disk)
@@ -3549,7 +3584,8 @@ test "cli_install_prism_1_21_1_dll_lwjgl_341_and_abs_jar" {
         assert !cfg_disk.contains("-Dmarrow.native=")
         assert cfg_disk.contains("-Dmarrow.mc=1.21.1")
 
-        // Opt-in --patch-jvm-args writes +jvmArgs with the absolute agent path into com.marrow.agent.json.
+        // Opt-in --patch-jvm-args (without --create) writes +jvmArgs into com.marrow.agent.json
+        // and strips managed -javaagent: / -Dmarrow.* flags from instance.cfg JvmArgs.
         assert cmd_install([
             "install", "--prism", "1.21.1",
             "--prism-dir", prism_root.clone(),
@@ -3567,6 +3603,33 @@ test "cli_install_prism_1_21_1_dll_lwjgl_341_and_abs_jar" {
         expected_arg.push(copied_abs)
         json_push_str(mut jb, expected_arg)
         assert patch_with_args.contains(bytes_to_str_lossy(jb))
+        let cfg_after_patch: str = fs_read_text(pjoin_os(inst_dir, "instance.cfg")) ?? ""
+        assert std.text.count(cfg_after_patch, "-javaagent:") == 0u64
+        assert !cfg_after_patch.contains("-Dmarrow.dll=")
+        assert !cfg_after_patch.contains("-Dmarrow.mc=")
+        assert cfg_after_patch.contains("-Xss8m")
+
+        // --prism 1.21.1 --create --patch-jvm-args keeps flags only in instance.cfg (forward slashes).
+        assert cmd_install([
+            "install", "--prism", "1.21.1", "--create",
+            "--prism-dir", prism_root.clone(),
+            "--name", "Marrow 1.21.1 CreatePatch",
+            "--agent-jar", src_jar,
+            "--dll", src_dll,
+            "--patch-jvm-args",
+        ]) == 0u8
+        let cp_dir: str = pjoin_os(pjoin_os(prism_root, "instances"), "Marrow 1.21.1 CreatePatch")
+        let cp_patch: str = fs_read_text(pjoin_os(pjoin_os(cp_dir, "patches"), "com.marrow.agent.json")) ?? ""
+        let cp_cfg: str = fs_read_text(pjoin_os(cp_dir, "instance.cfg")) ?? ""
+        let cp_pack: str = fs_read_text(pjoin_os(cp_dir, "mmc-pack.json")) ?? ""
+        assert is_valid_json_text(cp_patch)
+        assert !cp_patch.contains("\"+jvmArgs\"")
+        assert std.text.count(cp_patch, "-javaagent:") == 0u64
+        assert !cp_patch.contains("-Dmarrow.")
+        assert std.text.count(cp_cfg, "-javaagent:") == 1u64
+        assert std.text.count(cp_cfg, "-Dmarrow.dll=") == 1u64
+        assert std.text.count(cp_cfg, "-Dmarrow.mc=1.21.1") == 1u64
+        assert cp_pack.contains("\"3.3.3\"") && !cp_pack.contains("\"3.4.1\"")
     }
 }
 
@@ -4441,6 +4504,9 @@ test "cli_install_prism_build_pack_and_single_javaagent" {
             assert is_valid_json_text(opt_patch)
             assert opt_patch.contains("\"+jvmArgs\"")
             assert std.text.count(opt_patch, "-javaagent:") == 1u64
+            let opt_cfg: str = fs_read_text(pjoin_os(opt_inst, "instance.cfg")) ?? ""
+            assert std.text.count(opt_cfg, "-javaagent:") == 0u64
+            assert !opt_cfg.contains("-Dmarrow.mc=")
         }
     }
 }
@@ -4547,6 +4613,44 @@ test "cli_install_create_flatworld_and_skip_core_lib_dup" {
         ]) == 0u8
         assert fs_exists(pjoin_os(lib26, PRISM_AGENT_CORE_JAR))
         assert fs_exists(pjoin_os(lib26, PRISM_BRIDGE_CORE_JAR))
+        let pack21: str = fs_read_text(pjoin_os(inst21, "mmc-pack.json")) ?? ""
+        assert pack21.contains("\"3.3.3\"") && !pack21.contains("\"3.4.1\"")
+        let pack26: str = fs_read_text(pjoin_os(inst26, "mmc-pack.json")) ?? ""
+        assert pack26.contains("\"3.4.1\"") && !pack26.contains("\"3.3.3\"")
+        let patch26: str = fs_read_text(pjoin_os(pjoin_os(inst26, "patches"), "com.marrow.agent.json")) ?? ""
+        let cfg26: str = fs_read_text(pjoin_os(inst26, "instance.cfg")) ?? ""
+        assert patch26.contains("\"+jvmArgs\"")
+        assert std.text.count(patch26, "-javaagent:") == 1u64
+        assert std.text.count(cfg26, "-javaagent:") == 0u64
+        assert !cfg26.contains("-Dmarrow.mc=")
+
+        // 3b. --create --patch-jvm-args emits -javaagent: and -Dmarrow.* only in instance.cfg
+        //     with forward slashes and omits +jvmArgs from patches/com.marrow.agent.json.
+        let src_dll: str = pjoin(src_dir, "marrow.dll")
+        assert fs_write_text(src_dll, "MZ-dummy-dll")
+        let inst21_cp: str = pjoin(base, "new-21-create-patch")
+        assert cmd_install([
+            "install", "--prism", inst21_cp.clone(), "--create", "--mc", "1.21.1",
+            "--agent-jar", src_agent.clone(), "--bridge-jar", src_bridge.clone(),
+            "--dll", src_dll,
+            "--patch-jvm-args",
+        ]) == 0u8
+        let patch21_cp: str = fs_read_text(pjoin_os(pjoin_os(inst21_cp, "patches"), "com.marrow.agent.json")) ?? ""
+        let cfg21_cp: str = fs_read_text(pjoin_os(inst21_cp, "instance.cfg")) ?? ""
+        let pack21_cp: str = fs_read_text(pjoin_os(inst21_cp, "mmc-pack.json")) ?? ""
+        assert is_valid_json_text(patch21_cp)
+        assert !patch21_cp.contains("\"+jvmArgs\"")
+        assert std.text.count(patch21_cp, "-javaagent:") == 0u64
+        assert !patch21_cp.contains("-Dmarrow.")
+        assert std.text.count(cfg21_cp, "-javaagent:") == 1u64
+        assert std.text.count(cfg21_cp, "-Dmarrow.dll=") == 1u64
+        assert std.text.count(cfg21_cp, "-Dmarrow.mc=1.21.1") == 1u64
+        let cp_agent_fwd: str = prism_fwd_slashes(prism_to_abs_path(pjoin_os(pjoin_os(pjoin_os(inst21_cp, "minecraft"), "marrow"), PRISM_AGENT_CORE_JAR)))
+        let cp_dll_fwd: str = prism_fwd_slashes(prism_to_abs_path(pjoin_os(pjoin_os(pjoin_os(inst21_cp, "minecraft"), "marrow"), "marrow.dll")))
+        assert cfg21_cp.contains("-javaagent:${cp_agent_fwd}")
+        assert cfg21_cp.contains("-Dmarrow.dll=${cp_dll_fwd}")
+        assert cfg21_cp.contains("-Xss8m")
+        assert pack21_cp.contains("\"3.3.3\"") && !pack21_cp.contains("\"3.4.1\"")
 
         // 4. 1.7.10 flatworld creates level.dat and still mirrors core JARs to libraries/com.marrow/.
         let inst17: str = pjoin(base, "new-17")
