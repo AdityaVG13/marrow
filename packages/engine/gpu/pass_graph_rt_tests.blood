@@ -5166,3 +5166,73 @@ test "execute_frame host-seed aux clear and post-shadow abort restore state and 
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+test "TargetPool.aux_clear_todo_mask matches clear_aux_colortex and flags partial failures" {
+    let raw_pool: TargetPool = TargetPool.new()
+    raw_pool.main_tex[0] = 10u32
+    raw_pool.main_tex[1] = 11u32
+    raw_pool.alt_tex[1] = 12u32
+    raw_pool.main_tex[2] = 13u32
+    raw_pool.alt_tex[3] = 14u32
+
+    let raw_specs: [BufferClearSpec; 16] = [BufferClearSpec.default_colortex(); 16]
+    raw_specs[1].clear = false
+    raw_specs[3].clear = false
+    assert TargetPool.aux_clear_todo_mask(raw_pool, raw_specs, 1u16, true) == 0x000Eu16
+    assert TargetPool.aux_clear_todo_mask(raw_pool, raw_specs, 1u16, false) == 0x0004u16
+    assert TargetPool.aux_clear_todo_mask(raw_pool, raw_specs, 0x0003u16, true) == 0x000Cu16
+    assert TargetPool.aux_clear_todo_mask(raw_pool, raw_specs, 0u16, true) == 0x000Fu16
+    assert TargetPool.aux_clear_todo_mask(raw_pool, raw_specs, 0xFFFFu16, true) == 0u16
+
+    let plan: TargetAllocPlan = TargetAllocPlan.empty()
+    plan.view_w = 64u32
+    plan.view_h = 32u32
+    plan.main_mask = 0x0007u16
+    plan.alt_mask = 0x0006u16
+    let i: u64 = 0u64
+    while i < 3u64 {
+        plan.widths[i] = 64u32
+        plan.heights[i] = 32u32
+        i += 1u64
+    }
+    let specs: [BufferClearSpec; 16] = [BufferClearSpec.default_colortex(); 16]
+    specs[1].clear = false
+
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let faults = pgr_t_faults_new()
+    provide { PgrSpyGl(s, log, faults) } {
+        let pool: TargetPool = TargetPool.new()
+        assert TargetPool.allocate_gpu(mut pool, plan)
+
+        let expected_init: u16 = TargetPool.aux_clear_todo_mask(pool, specs, 1u16, true)
+        assert expected_init == 0x0006u16
+
+        // Failed lazy alt FBO on clear=false colortex1 causes mismatch against expected mask.
+        pgr_t_faults_set(faults, pool.alt_tex[1], 0u32)
+        let cleared_fail: u16 = TargetPool.clear_aux_colortex(mut pool, specs, 1u16, true)
+        assert cleared_fail == 0x0004u16
+        assert (cleared_fail & expected_init) != expected_init
+
+        // Retry satisfies the expected mask.
+        let cleared_ok: u16 = TargetPool.clear_aux_colortex(mut pool, specs, 1u16, true)
+        assert cleared_ok == expected_init
+        assert (cleared_ok & expected_init) == expected_init
+
+        // Normal frame mask skips clear=false colortex1 and detects unavailable GL dispatch.
+        let expected_norm: u16 = TargetPool.aux_clear_todo_mask(pool, specs, 1u16, false)
+        assert expected_norm == 0x0004u16
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.is_ready = false })
+        let cleared_nr: u16 = TargetPool.clear_aux_colortex(mut pool, specs, 1u16, false)
+        assert cleared_nr == 0u16
+        assert (cleared_nr & expected_norm) != expected_norm
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.is_ready = true })
+        let cleared_norm: u16 = TargetPool.clear_aux_colortex(mut pool, specs, 1u16, false)
+        assert cleared_norm == expected_norm
+
+        TargetPool.destroy_gpu(mut pool)
+    }
+    std.sync.Shared.release_mutex(move faults)
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
