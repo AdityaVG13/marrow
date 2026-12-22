@@ -1,0 +1,232 @@
+namespace cli
+
+priv fn cst_vec_has(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cst_read_cap(cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>) -> str {
+    std.sync.Shared.with_mutex(cap) { mut b =>
+        let s: str = bytes_to_str_lossy(b.clone())
+        b.clear()
+        s
+    }
+}
+
+test "cli_capture_site_args_crop_zoom_and_gates" {
+    // Argument parsing.
+    match capture_site_parse_args([
+        "capture-site",
+        "--only",
+        "hero-reel,standalone-vitals",
+        "--skip-docs",
+        "--skip-encode",
+        "--force",
+        "--keep-raw",
+        "--dry-run",
+        "--json",
+    ]) {
+        .Ok(o) => {
+            assert o.has_only
+            assert o.only.len() == 2u64
+            assert o.skip_docs
+            assert o.skip_encode
+            assert o.force
+            assert o.keep_raw
+            assert o.dry_run
+            assert o.as_json
+        },
+        .Err(_) => assert false,
+    }
+    match capture_site_parse_args(["--only=reload-crimson", "--record-audio=clip.wav", "--agent-core"]) {
+        .Ok(o) => {
+            assert o.only.len() == 1u64
+            assert o.only[0u64] == "reload-crimson"
+            assert o.record_audio
+            assert o.record_audio_path == "clip.wav"
+            assert o.agent_core == .Some(true)
+        },
+        .Err(_) => assert false,
+    }
+    assert capture_site_parse_args(["--bogus"]) is .Err(_)
+    assert capture_site_parse_args(["--plan"]) is .Err(_)
+    assert capture_site_parse_args(["--out-dir", "--dry-run"]) is .Err(_)
+    assert capture_site_parse_args(["--record-audio="]) is .Err(_)
+
+    // Crop-rect zoom math: 100% full hero vs 150% centered compact gallery (even-aligned).
+    match site_media_compute_crop_for_zoom(1280u32, 720u32, SITE_MEDIA_HERO_ZOOM_PCT) {
+        .Ok(r) => {
+            assert r.x == 0u32 && r.y == 0u32 && r.w == 1280u32 && r.h == 720u32
+            assert site_media_format_crop_ffmpeg(r) == "1280:720:0:0"
+        },
+        .Err(_) => assert false,
+    }
+    match site_media_compute_crop_for_zoom(1280u32, 720u32, SITE_MEDIA_COMPACT_ZOOM_PCT) {
+        .Ok(r) => {
+            assert r.w == 852u32 && r.h == 480u32
+            assert r.x == 214u32 && r.y == 120u32
+            assert (r.w % 2u32) == 0u32 && (r.h % 2u32) == 0u32
+            assert site_media_format_crop_ffmpeg(r) == "852:480:214:120"
+        },
+        .Err(_) => assert false,
+    }
+    match site_media_compute_crop_for_zoom(1920u32, 1080u32, 200u32) {
+        .Ok(r) => assert r.w == 960u32 && r.h == 540u32 && r.x == 480u32 && r.y == 270u32,
+        .Err(_) => assert false,
+    }
+    assert site_media_compute_crop_for_zoom(0u32, 720u32, 100u32) is .Err(_)
+    assert site_media_compute_crop_for_zoom(1280u32, 720u32, 99u32) is .Err(_)
+    assert site_media_compute_crop_for_zoom(1280u32, 720u32, 1001u32) is .Err(_)
+    assert site_media_validate_crop("640:360:100:50", "t") is .Ok(_)
+    assert site_media_validate_crop("0:360:0:0", "t") is .Err(_)
+    assert site_media_validate_crop("bad", "t") is .Err(_)
+
+    // Hard 25 MiB output gate + plan limit.
+    assert SITE_MEDIA_HARD_MAX_BYTES == 26214400u64
+    assert site_media_check_size_gate(1024u64, 2048u64, "ok") is .Ok(())
+    assert site_media_check_size_gate(SITE_MEDIA_HARD_MAX_BYTES, SITE_MEDIA_HARD_MAX_BYTES, "exact") is .Ok(())
+    assert site_media_check_size_gate(SITE_MEDIA_HARD_MAX_BYTES + 1u64, 0u64, "over_hard") is .Err(_)
+    assert site_media_check_size_gate(3000000u64, 2097152u64, "over_plan") is .Err(_)
+    assert site_media_check_size_gate(0u64, 2048u64, "empty") is .Err(_)
+
+    // Path traversal & forbidden command checks.
+    assert site_media_validate_safe_rel_path("docs/first-ui.webp", "t") is .Ok(())
+    assert site_media_validate_safe_rel_path("../escape.webp", "t") is .Err(_)
+    assert site_media_validate_safe_rel_path("a/../b.webp", "t") is .Err(_)
+    assert site_media_validate_safe_rel_path("/abs/out.webp", "t") is .Err(_)
+    assert site_media_validate_safe_rel_path("~/out.webp", "t") is .Err(_)
+    assert site_media_validate_safe_rel_path("C:/abs/out.webp", "t") is .Err(_)
+    assert site_media_validate_safe_rel_path("docs\\out.webp", "t") is .Err(_)
+    assert site_media_validate_safe_rel_path("NUL.webp", "t") is .Err(_)
+    assert site_media_validate_safe_rel_path(" docs/a.webp", "t") is .Err(_)
+    assert site_media_find_forbidden_cmd("/summon minecraft:armor_stand 0 0 0 {Tags:[a]}") is .None
+    assert site_media_find_forbidden_cmd("/summon minecraft:armor_stand 0 0 0 {id:\"x\"}") is .Some(_)
+    assert site_media_find_forbidden_cmd("say hi; kill @a") is .Some(_)
+    assert site_media_find_forbidden_cmd("say a..b") is .Some(_)
+
+    // ffmpeg arg builders & pattern matching.
+    let codec: SiteMediaCodec = SiteMediaCodec {
+        video: "libvpx-vp9"
+        crf: 29u32
+        hero_crf: 27u32
+        hero_crf_max_bytes: 921600u64
+        deadline: "good"
+        pix_fmt: "yuv420p"
+        gop: 60u32
+        row_mt: 1u32
+        audio: false
+        webp_quality: 86u32
+        webp_compression_level: 6u32
+    }
+    match site_media_build_vp9_args(["-i", "in.mkv"], "out.webm", 30u32, 29u32, codec, "852:480:214:120", "") {
+        .Ok(av) => {
+            assert cst_vec_has(av.view_of(), "libvpx-vp9")
+            assert cst_vec_has(av.view_of(), "-an")
+            assert cst_vec_has(av.view_of(), "crop=852:480:214:120")
+        },
+        .Err(_) => assert false,
+    }
+    assert site_media_build_vp9_args(["-i", "in.mkv"], "../bad.webm", 30u32, 29u32, codec, "", "") is .Err(_)
+    match site_media_build_webp_args("in.png", "out.webp", 88u32, 6u32, "", false, 0u32) {
+        .Ok(av) => {
+            assert cst_vec_has(av.view_of(), "libwebp")
+            assert cst_vec_has(av.view_of(), "88")
+        },
+        .Err(_) => assert false,
+    }
+    assert site_media_match_pattern("frame 1% 144 fps", "1% 1\\d\\d fps")
+    assert !site_media_match_pattern("frame 1% 99 fps", "1% 1\\d\\d fps")
+    assert site_media_build_scenic_ring_commands().len() > 200u64
+}
+
+test "cli_capture_site_plan_dry_run_and_strict_wiring" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        // Verify --strict-wiring produces 0 violations on both new capture_site files.
+        let src_files: [str; 2] = ["cli/cmd_capture_site.blood", "cli/cmd_capture_site_tests.blood"]
+        let fi: u64 = 0u64
+        while fi < 2u64 {
+            if fs_read_text(src_files[fi]) is .Some(src) {
+                let vs: Vec<WiringViolation> = Vec.new<WiringViolation>()
+                scan_strict_wiring_blood(src_files[fi], src, mut vs)
+                assert vs.len() == 0u64
+            }
+            fi += 1u64
+        }
+
+        let tmp: str = temp_stage_dir("cst-e2e", std.sys.Clock.now())
+        assert fs_mkdir_all(tmp)
+        defer fs_remove_tree_quiet(tmp)
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move cap)
+
+        provide { E2eCaptureStdio(cap) } {
+            assert cmd_capture_site(["capture-site", "--help"]) == 0i32
+            assert cst_read_cap(cap).contains("--dry-run")
+            assert cmd_capture_site(["-h"]) == 0i32
+            let _ = cst_read_cap(cap)
+            assert cmd_capture_site(["capture-site", "--bogus"]) == 2i32
+            assert cmd_capture_site(["capture-site", "--plan", "../escape.json", "--dry-run"]) == 2i32
+            assert cmd_capture_site(["capture-site", "--out-dir", "../escape", "--dry-run"]) == 2i32
+            let _ = cst_read_cap(cap)
+
+            if fs_exists(SITE_MEDIA_DEFAULT_PLAN_PATH) {
+                assert cmd_capture_site(["capture-site", "--verify-plan", "--json"]) == 0i32
+                let vj: str = cst_read_cap(cap)
+                assert e2e_is_valid_json_object(vj)
+                assert vj.contains("\"ok\":true")
+
+                assert cmd_capture_site(["capture-site", "--list", "--json"]) == 0i32
+                let lj: str = cst_read_cap(cap)
+                assert lj.contains("hero-reel")
+
+                let out_d: str = pjoin(tmp, "out")
+                assert cmd_capture_site([
+                    "capture-site",
+                    "--only",
+                    "hero-reel,standalone-vitals",
+                    "--out-dir",
+                    out_d,
+                    "--skip-encode",
+                    "--force",
+                    "--dry-run",
+                    "--json",
+                ]) == 0i32
+                let dj: str = cst_read_cap(cap)
+                assert e2e_is_valid_json_object(dj)
+                assert dj.contains("\"dry_run\":true")
+                assert dj.contains("\"selected\":2")
+                assert dj.contains("\"skip_encode\":true")
+                assert dj.contains("\"force\":true")
+
+                assert cmd_capture_site(["capture-site", "--only", "does-not-exist", "--dry-run"]) == 2i32
+                assert cmd_capture_site(["capture-site"]) == 2i32
+                let _ = cst_read_cap(cap)
+
+                assert cmd_capture_site(["capture-site", "--self-test", "--json"]) == 0i32
+                let sj: str = cst_read_cap(cap)
+                assert sj.contains("\"ok\":true")
+
+                // Plan mutation rejects quoted /summon & traversal output path.
+                match fs_read_text(SITE_MEDIA_DEFAULT_PLAN_PATH) {
+                    .Some(raw) => {
+                        match site_media_parse_plan(raw, SITE_MEDIA_DEFAULT_PLAN_PATH) {
+                            .Ok(p) => {
+                                p.stages[0u64].commands.push("/summon minecraft:item 0 0 0 {Item:{id:\"minecraft:stone\"}}")
+                                p.items[0u64].out = "../bad.webp"
+                                let errs: Vec<str> = site_media_validate_plan(p)
+                                assert errs.len() >= 2u64
+                            },
+                            .Err(_) => assert false,
+                        }
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}

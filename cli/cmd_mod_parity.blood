@@ -1,0 +1,4033 @@
+namespace cli
+
+// Subcommand: `mod-parity` (port of `tests/e2e/mod_parity.ts`).
+//
+// Strict 1:1 pixel-diff A/B parity harness plus upstream JAR vs `.clot` content
+// inspection. Reuses `compute_png_diff`, `crop_rgba_image`, `resolve_crop_rect`,
+// `inspect_png_info`, `parity_*`, `e2e_*`, `util`, `pack`, `zip`, and `content`
+// with zero duplicate PNG, ZIP, CLOT, JSON, hex, or endian helpers.
+
+/// Canonical deterministic world seed (`0x6D6172726F77`) for parity captures.
+pub const MOD_PARITY_CANONICAL_SEED: u64 = 120265299357559u64
+
+/// Canonical uppercase hex string representation of `MOD_PARITY_CANONICAL_SEED`.
+pub const MOD_PARITY_CANONICAL_SEED_HEX: str = "0x6D6172726F77"
+
+/// Canonical viewport width in pixels (`1280`).
+pub const MOD_PARITY_CANONICAL_WIDTH: u32 = 1280u32
+
+/// Canonical viewport height in pixels (`720`).
+pub const MOD_PARITY_CANONICAL_HEIGHT: u32 = 720u32
+
+/// Canonical integer GUI scale (`2`).
+pub const MOD_PARITY_CANONICAL_GUI_SCALE: u32 = 2u32
+
+/// Default maximum allowed changed-pixel percentage (`0.5%`).
+pub const MOD_PARITY_DEFAULT_MAX_CHANGED_PCT: f64 = 0.5f64
+
+/// Player eye height above feet in blocks for reach validation (`1.62`).
+pub const MOD_PARITY_EYE_HEIGHT: f64 = 1.62f64
+
+/// Maximum survival/creative interaction reach in blocks (`4.5`).
+pub const MOD_PARITY_MAX_REACH: f64 = 4.5f64
+
+priv const MP_USAGE: str = "usage:\n  marrow mod-parity --list [--mod <name> | --filter <name>] [--case <id>] [--all] [--ref-dir <dir>] [--cases <file>] [--json]\n  marrow mod-parity --compare <ref-dir> <marrow-dir> [--out-report <json>] [--out-md <md>] [--out-diffs <dir>] [--strict] [--mod <name> | --filter <name>] [--case <id>] [--all] [--engine auto|marrow] [--marrow-exe <path>] [--always-diff] [--cases <file>] [--json]\n  marrow mod-parity --check-missing <ref-dir> [--mod <name> | --filter <name>] [--case <id>] [--all] [--strict] [--cases <file>] [--json]\n  marrow mod-parity --prepare-capture <game-dir> [--cases <file>] [--json]\n  marrow mod-parity --compare-pack <jar> <clot> [--mod <name> | --filter <name>] [--strict] [--json]\n  marrow mod-parity --self-test [--cases <file>] [--json]"
+
+priv const MP_MAX_CASES: u64 = 10000u64
+priv const MP_MAX_STEPS: u64 = 512u64
+priv const MP_MAX_ASSERTIONS: u64 = 256u64
+priv const MP_MAX_ZIP_ENTRIES: u32 = 65536u32
+priv const MP_MAX_ZIP_UNCOMP: u64 = 536870912u64
+
+/// Camera pose recorded on a parity case in `parity_cases.json`.
+@derive(Copy, Eq)
+pub struct ModParityCamera {
+    /// World X coordinate.
+    pub x: f64
+    /// World Y coordinate (player feet).
+    pub y: f64
+    /// World Z coordinate.
+    pub z: f64
+    /// Horizontal yaw in degrees.
+    pub yaw: f64
+    /// Vertical pitch in degrees.
+    pub pitch: f64
+}
+
+/// Key-value pair used for `options.txt` entries and overrides.
+pub struct ModParityKv {
+    /// Option key name (left of `:`).
+    pub key: str
+    /// Option value text (right of `:`).
+    pub value: str
+}
+
+/// Validated executable agent HTTP step inside a parity manifest preamble or case.
+pub struct ModParityStep {
+    /// HTTP method (`"GET"` or `"POST"`).
+    pub method: str
+    /// Request target starting with `/` (may include query string).
+    pub path: str
+    /// True when the step included a JSON object body.
+    pub has_body: bool
+    /// Raw JSON text of `body` (empty when absent).
+    pub body_json: str
+    /// Action verb (`body.type`) for `/act` steps (empty otherwise).
+    pub act_type: str
+    /// Command string (`body.text`) for `/act` `cmd` steps (empty otherwise).
+    pub cmd_text: str
+    /// Key name (`body.key`) for `/act` `key` steps (empty otherwise).
+    pub key_name: str
+    /// Node selector (`body.tree_has`) for `/wait` steps (empty otherwise).
+    pub tree_has: str
+    /// True when `/act` `teleport`, `interact`, or `place` specifies a 3-element `pos`.
+    pub has_pos: bool
+    /// Target `pos[0]` when `has_pos` is true.
+    pub pos_x: f64
+    /// Target `pos[1]` when `has_pos` is true.
+    pub pos_y: f64
+    /// Target `pos[2]` when `has_pos` is true.
+    pub pos_z: f64
+    /// Optional plain screenshot output filename (`save`).
+    pub save: str
+    /// Optional capability requirement label (`requires`).
+    pub requires_cap: str
+}
+
+/// Validated post-capture assertion attached to a parity case.
+pub struct ModParityAssertion {
+    /// Assertion kind (`"state_eq"`, `"tree_node"`, or `"pixel_bounds_nonzero"`).
+    pub kind: str
+    /// State field name for `state_eq`.
+    pub field: str
+    /// Expected raw scalar text for `state_eq`.
+    pub value_text: str
+    /// True when a `state_eq` expected value is numeric zero (`0`).
+    pub is_zero_int: bool
+    /// Tree node identifier for `tree_node`.
+    pub node_id: str
+    /// Optional role filter for `tree_node`.
+    pub role: str
+    /// Required non-zero bounds flag for `tree_node`.
+    pub nonzero_bounds: bool
+    /// Pixel check region (`"crop"` or `"full"`) for `pixel_bounds_nonzero`.
+    pub pixel_region: str
+}
+
+/// Global defaults section of `parity_cases.json`.
+pub struct ModParityDefaults {
+    /// Canonical integer world seed.
+    pub seed: u64
+    /// Optional hexadecimal seed label (empty when omitted).
+    pub seed_hex: str
+    /// Canonical frame width in pixels.
+    pub width: u32
+    /// Canonical frame height in pixels.
+    pub height: u32
+    /// Canonical integer GUI scale.
+    pub gui_scale: u32
+    /// Canonical world time of day in ticks (`0..=24000`).
+    pub time: u32
+    /// Canonical weather string (for example `"clear"`).
+    pub weather: str
+    /// True when `defaults.env.ALSOFT_DRIVERS` is `"null"`.
+    pub has_env_null_audio: bool
+    /// True when `defaults.options` object was present.
+    pub has_options: bool
+    /// Parsed `defaults.options` entries.
+    pub options: Vec<ModParityKv>
+    /// Default maximum full-frame normalized RGBA MAE (`0..=1`).
+    pub max_mae_full: f64
+    /// Default maximum cropped-region normalized RGBA MAE (`0..=1`).
+    pub max_mae_crop: f64
+    /// Default maximum changed-pixel percentage (`0..=100`).
+    pub max_changed_pixel_pct: f64
+}
+
+/// Single validated parity case entry from `parity_cases.json`.
+pub struct ModParityCase {
+    /// Unique lowercase identifier (`[a-z0-9][a-z0-9_-]*`).
+    pub id: str
+    /// Owning mod identifier (`[a-z0-9][a-z0-9_-]*`).
+    pub mod_name: str
+    /// Optional case kind (`"gui"`, `"hud"`, `"block_3d"`).
+    pub kind: str
+    /// Optional human title.
+    pub title: str
+    /// Optional human description.
+    pub description: str
+    /// Reference mode (`"golden"` or `"upstream_neoforge"`).
+    pub reference_mode: str
+    /// Optional reference availability status.
+    pub ref_status: str
+    /// Optional repo-relative golden PNG path.
+    pub golden_path: str
+    /// Primary Minecraft version string.
+    pub mc_version: str
+    /// Optional list of compatible Minecraft versions.
+    pub mc_versions: Vec<str>
+    /// Optional per-case hex seed override.
+    pub seed: str
+    /// True when `viewport` was supplied.
+    pub has_viewport: bool
+    /// Viewport width when `has_viewport` is true.
+    pub viewport_w: u32
+    /// Viewport height when `has_viewport` is true.
+    pub viewport_h: u32
+    /// True when `gui_scale` was supplied.
+    pub has_gui_scale: bool
+    /// GUI scale when `has_gui_scale` is true.
+    pub gui_scale: u32
+    /// Canonical camera pose.
+    pub camera: ModParityCamera
+    /// True when a cropped region is configured.
+    pub has_crop: bool
+    /// Cropped pixel rectangle `[x, y, w, h]`.
+    pub crop: CropRect
+    /// Maximum allowed full-frame normalized RGBA MAE (`0..=1`).
+    pub max_mae_full: f64
+    /// Maximum allowed cropped-region normalized RGBA MAE (`0..=1`).
+    pub max_mae_crop: f64
+    /// Maximum allowed changed-pixel percentage (`0..=100`).
+    pub max_changed_pixel_pct: f64
+    /// True when legacy prose `setup` was supplied.
+    pub has_setup: bool
+    /// Legacy prose setup text.
+    pub setup: str
+    /// True when executable `steps` array was supplied.
+    pub has_steps: bool
+    /// Validated executable steps.
+    pub steps: Vec<ModParityStep>
+    /// True when `assertions` array was supplied.
+    pub has_assertions: bool
+    /// Validated assertions.
+    pub assertions: Vec<ModParityAssertion>
+}
+
+/// Parsed and validated parity manifest (`parity_cases.json`).
+pub struct ModParityManifest {
+    /// Manifest schema version (must be `1`).
+    pub version: u32
+    /// Global capture defaults and thresholds.
+    pub defaults: ModParityDefaults
+    /// True when a shared `preamble` step list was supplied.
+    pub has_preamble: bool
+    /// Shared preamble steps run before per-case steps.
+    pub preamble: Vec<ModParityStep>
+    /// Validated parity cases in manifest order.
+    pub cases: Vec<ModParityCase>
+}
+
+/// Per-region pixel comparison summary returned by the in-process `marrow` engine.
+pub struct ModParityRegionDiff {
+    /// True when actual and expected dimensions differed.
+    pub dimension_mismatch: bool
+    /// Actual image width in pixels.
+    pub actual_w: u32
+    /// Actual image height in pixels.
+    pub actual_h: u32
+    /// Expected/reference image width in pixels.
+    pub expected_w: u32
+    /// Expected/reference image height in pixels.
+    pub expected_h: u32
+    /// Normalized RGBA MAE on the `0..=1` scale reconstructed from exact integer `sum_abs`.
+    pub mae: f64
+    /// Number of pixels with at least one differing channel.
+    pub changed_pixels: u64
+    /// Total pixels compared.
+    pub total_pixels: u64
+    /// Percentage of pixels changed (`0..=100`).
+    pub changed_pct: f64
+    /// Maximum single-channel delta (`0..=255`).
+    pub max_channel_delta: u32
+    /// True when `mae <= max_mae`.
+    pub mae_passed: bool
+    /// True when `changed_pct <= max_changed_pct`.
+    pub changed_passed: bool
+    /// Path to emitted 5x diff PNG (empty when none was kept).
+    pub diff_path: str
+}
+
+/// Comparison result for one parity case.
+pub struct ModParityCaseResult {
+    /// Case identifier.
+    pub id: str
+    /// Owning mod identifier.
+    pub mod_name: str
+    /// Primary Minecraft version.
+    pub mc_version: str
+    /// Reference mode (`"golden"` or `"upstream_neoforge"`).
+    pub reference_mode: str
+    /// Full-frame normalized MAE when compared.
+    pub full_mae: Option<f64>
+    /// Cropped-region normalized MAE when compared.
+    pub crop_mae: Option<f64>
+    /// Full-frame changed-pixel percentage when compared.
+    pub full_changed_pct: Option<f64>
+    /// Cropped-region changed-pixel percentage when compared.
+    pub crop_changed_pct: Option<f64>
+    /// Primary changed-pixel percentage (crop when present, else full).
+    pub changed_pct: Option<f64>
+    /// Full-frame maximum channel delta when compared.
+    pub full_max_channel_delta: Option<u32>
+    /// Cropped-region maximum channel delta when compared.
+    pub crop_max_channel_delta: Option<u32>
+    /// Configured full-frame MAE threshold.
+    pub max_mae_full: f64
+    /// Configured cropped-region MAE threshold.
+    pub max_mae_crop: f64
+    /// Configured changed-pixel percentage threshold.
+    pub max_changed_pixel_pct: f64
+    /// True when the case specifies a crop rect.
+    pub has_crop: bool
+    /// Case crop rectangle when `has_crop` is true.
+    pub crop: CropRect
+    /// Full-frame pass flag when evaluated.
+    pub full_passed: Option<bool>
+    /// Cropped-region pass flag when evaluated.
+    pub crop_passed: Option<bool>
+    /// Final case status (`"PASS"`, `"FAIL"`, `"MISSING_REF"`, or `"MISSING_ACTUAL"`).
+    pub status: str
+    /// Primary diff PNG path (empty when absent).
+    pub diff_path: str
+    /// Full-frame diff PNG path (empty when absent).
+    pub full_diff_path: str
+    /// Cropped-region diff PNG path (empty when absent).
+    pub crop_diff_path: str
+    /// Resolved reference PNG path (empty when missing).
+    pub ref_path: str
+    /// Resolved Marrow actual PNG path (empty when missing).
+    pub actual_path: str
+    /// Diff engine label (`"marrow"` when evaluated, empty when skipped).
+    pub engine: str
+    /// Human-readable failure or missing-frame reasons.
+    pub failure_reasons: Vec<str>
+}
+
+/// Aggregate pixel-diff parity report produced by `mod_parity_compare_cases`.
+pub struct ModParityReport {
+    /// Report schema version (`1`).
+    pub version: u32
+    /// RFC 3339 UTC generation timestamp.
+    pub generated_at: str
+    /// Resolved manifest path.
+    pub manifest_path: str
+    /// Resolved reference directory.
+    pub ref_dir: str
+    /// Resolved Marrow screenshot directory.
+    pub marrow_dir: str
+    /// Resolved diff output directory.
+    pub diff_dir: str
+    /// Diff engine used (`"marrow"`).
+    pub engine: str
+    /// True when `--strict` was enabled.
+    pub strict: bool
+    /// Total evaluated cases.
+    pub total: u64
+    /// Number of `PASS` cases.
+    pub pass: u64
+    /// Number of `FAIL` cases.
+    pub fail: u64
+    /// Number of `MISSING_REF` cases.
+    pub missing_ref: u64
+    /// Number of `MISSING_ACTUAL` cases.
+    pub missing_actual: u64
+    /// True when `total > 0 && pass == total`.
+    pub ok: bool
+    /// Per-case comparison outcomes.
+    pub results: Vec<ModParityCaseResult>
+}
+
+/// Upstream mod JAR versus compiled `.clot` content and `MCNT` parity summary.
+pub struct ModParityPackCounts {
+    /// True when every matched upstream asset exists in the `.clot` and headers verify.
+    pub ok: bool
+    /// Optional mod namespace filter (empty when scanning all namespaces).
+    pub mod_filter: str
+    /// Resolved upstream JAR path.
+    pub jar_path: str
+    /// Resolved `.clot` path.
+    pub clot_path: str
+    /// Number of `.json` model entries under `assets/<mod>/models/` in the JAR.
+    pub jar_models: u64
+    /// Number of `.png` texture entries under `assets/<mod>/textures/` in the JAR.
+    pub jar_textures: u64
+    /// Number of `.json` recipe entries under `data/<mod>/recipe(s)/` in the JAR.
+    pub jar_recipes: u64
+    /// Number of `.json` tag entries under `data/<mod>/tags/` in the JAR.
+    pub jar_tags: u64
+    /// Number of `.json` locale entries under `assets/<mod>/lang/` in the JAR.
+    pub jar_locales: u64
+    /// Declared mod entry count in the `.clot` mod table.
+    pub clot_mods: u32
+    /// Declared VFS asset count in the `.clot`.
+    pub clot_assets: u32
+    /// Declared element count in `SECT_MODELS_PACK`.
+    pub clot_models: u32
+    /// Declared element count in `SECT_RECIPE_GRAPH`.
+    pub clot_recipes: u32
+    /// Declared element count in `SECT_LOCALIZATION`.
+    pub clot_locales: u32
+    /// Total `MCNT` records summed across all 16 content tables.
+    pub clot_mcnt_total: u64
+    /// `MCNT` per-table record counts (`TBL_BLOCK`..`TBL_STATE_PROP`).
+    pub clot_mcnt_tables: [u32; 16]
+    /// Upstream `assets/<mod>/{models,textures,lang}/...` paths absent from `pack.lookup_asset`.
+    pub missing_assets: Vec<str>
+    /// Diagnostic notes (for example missing `MCNT` section or invalid digest).
+    pub notes: Vec<str>
+}
+
+/// Result returned by `mod_parity_run_self_test`.
+pub struct ModParitySelfTestResult {
+    /// True when every self-test check succeeded.
+    pub ok: bool
+    /// Number of executed parity checks (`>= 153` on the full repository checkout).
+    pub checks: u64
+    /// Number of cases loaded from `parity_cases.json`.
+    pub manifest_cases: u64
+    /// Engine name verified during synthetic comparisons (`"marrow"`).
+    pub engine: str
+    /// Failure diagnostic when `ok` is false (empty otherwise).
+    pub error: str
+}
+
+/// Parsed CLI options for `marrow mod-parity`.
+pub struct ModParityOptions {
+    /// True when `-h` or `--help` was supplied.
+    pub show_help: bool
+    /// True when `--json` was supplied.
+    pub as_json: bool
+    /// Selected mode (`"list"`, `"compare"`, `"check-missing"`, `"prepare-capture"`, `"compare-pack"`, `"self-test"`, or `""`).
+    pub mode: str
+    /// Path to `parity_cases.json`.
+    pub cases_path: str
+    /// Reference directory for `--compare`, `--check-missing`, or `--list --ref-dir`.
+    pub ref_dir: str
+    /// Marrow screenshot directory for `--compare`.
+    pub marrow_dir: str
+    /// Target game directory for `--prepare-capture`.
+    pub game_dir: str
+    /// Upstream mod JAR path for `--compare-pack`.
+    pub jar_path: str
+    /// Compiled `.clot` path for `--compare-pack`.
+    pub clot_path: str
+    /// Optional JSON report output path.
+    pub out_report: str
+    /// Optional Markdown report output path.
+    pub out_md: str
+    /// Optional diff PNG output directory.
+    pub out_diffs: str
+    /// Selected diff engine (`"auto"` or `"marrow"`).
+    pub engine: str
+    /// Optional explicit `marrow` binary path (validated for syntax; comparison runs in-process).
+    pub marrow_exe: str
+    /// True when `--strict` was supplied.
+    pub strict: bool
+    /// True when `--all` was supplied.
+    pub select_all: bool
+    /// True when `--always-diff` was supplied.
+    pub always_diff: bool
+    /// Case ID filters from `--case`.
+    pub case_ids: Vec<str>
+    /// Mod filters from `--mod` and `--filter`.
+    pub mods: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+priv fn mp_emit_err(as_json: bool, msg: str) needs { std.sys.Stdio } {
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":false,\"error\":")
+        json_push_str(mut jb, msg)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        err_line("[mod_parity] ERROR: ${msg}")
+    }
+}
+
+priv fn mp_split_csv_into(raw: str, mut out: Vec<str>) {
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw.byte(i) == ',' {
+            let part: str = raw[start..i].trim()
+            if part.len() > 0u64 {
+                out.push(move part)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn mp_is_lower_ident(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 || n > 200u64 {
+        return false
+    }
+    let c0: u8 = s.byte(0u64)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            return false
+        }
+        i += 1u64
+    }
+    !is_windows_reserved_device_name(s)
+}
+
+priv fn mp_is_act_type_ident(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let c0: u8 = s.byte(0u64)
+    if !(c0 >= 'a' && c0 <= 'z') {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mp_is_hex_seed(s: str) -> bool {
+    let n: u64 = s.len()
+    if n < 3u64 || s.byte(0u64) != '0' || s.byte(1u64) != 'x' {
+        return false
+    }
+    let i: u64 = 2u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mp_is_get_route(r: str) -> bool {
+    r == "/state"
+        || r == "/tree"
+        || r == "/screenshot"
+        || r == "/bench"
+        || r == "/logs"
+        || r == "/events"
+        || r == "/record/status"
+        || r == "/trace/last"
+        || r == "/trace/export"
+}
+
+priv fn mp_is_post_route(r: str) -> bool {
+    r == "/act"
+        || r == "/wait"
+        || r == "/config"
+        || r == "/record/start"
+        || r == "/record/stop"
+        || r == "/trace/start"
+        || r == "/trace/stop"
+}
+
+priv fn mp_valid_act_verbs() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(39u64)
+    // Core 13 verbs from parse_action_bytes in packages/agent/agent/lib.blood.
+    v.push("key")
+    v.push("click")
+    v.push("mouse_move")
+    v.push("slider")
+    v.push("text")
+    v.push("toggle")
+    v.push("pack")
+    v.push("knob")
+    v.push("cmd")
+    v.push("clock")
+    v.push("mod_reload")
+    v.push("mod_toggle")
+    v.push("quit")
+    // Wave 6 bot/world verbs from dispatch_world_act in packages/agent/agent/bot_media.blood.
+    v.push("move")
+    v.push("look")
+    v.push("goto")
+    v.push("stop")
+    v.push("dig")
+    v.push("place")
+    v.push("interact")
+    v.push("use_item")
+    v.push("attack")
+    v.push("teleport")
+    v.push("give")
+    v.push("spawn_entity")
+    v.push("fill_blocks")
+    v.push("load_schematic")
+    v.push("load_chunk")
+    v.push("unload_chunk")
+    v.push("save_world")
+    v.push("reload_world")
+    v.push("set_time")
+    v.push("set_weather")
+    v.push("chat")
+    v.push("click_slot")
+    v.push("select_hotbar")
+    v.push("type_text")
+    v.push("set_pack")
+    v.push("set_knob")
+    v
+}
+
+priv fn mp_is_valid_act_verb(s: str) -> bool {
+    let verbs: Vec<str> = mp_valid_act_verbs()
+    str_vec_contains(verbs, s)
+}
+
+priv fn mp_is_valid_wait_pred(k: str) -> bool {
+    k == "frames" || k == "tree_has" || k == "state_eq" || k == "idle" || k == "splash_done" || k == "job_done"
+}
+
+priv fn mp_valid_state_fields() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(16u64)
+    v.push("clock_mode")
+    v.push("quit_requested")
+    v.push("splash_done")
+    v.push("recording")
+    v.push("tracing")
+    v.push("in_world")
+    v.push("abi_schema_hash")
+    v.push("mc_version")
+    v.push("active_pack")
+    v.push("dim")
+    v.push("mod_count")
+    v.push("quarantined_count")
+    v.push("trap_count")
+    v.push("frame")
+    v.push("active_job_id")
+    v.push("dropped_commands")
+    v
+}
+
+priv fn mp_is_valid_state_field(s: str) -> bool {
+    let fields: Vec<str> = mp_valid_state_fields()
+    str_vec_contains(fields, s)
+}
+
+priv fn mp_is_valid_ref_status(s: str) -> bool {
+    s == "jar_present"
+        || s == "missing_upstream_jar"
+        || s == "golden_present"
+        || s == "missing_golden"
+}
+
+priv fn mp_is_abs_path(p: str) -> bool {
+    if p.len() == 0u64 {
+        return false
+    }
+    let c0: u8 = p.byte(0u64)
+    if c0 == '/' || c0 == '\\' {
+        return true
+    }
+    p.len() >= 2u64
+        && ((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))
+        && p.byte(1u64) == ':'
+}
+
+priv fn mp_contains_word_ci(haystack: str, word_lower: str) -> bool {
+    let h: [u8] = haystack
+    let w: [u8] = word_lower
+    let hn: u64 = h.len()
+    let wn: u64 = w.len()
+    if wn == 0u64 || hn < wn {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + wn <= hn {
+        let prev_ok: bool = i == 0u64 || !doc_is_ident_char(h[i - 1u64])
+        let next_ok: bool = (i + wn == hn) || !doc_is_ident_char(h[i + wn])
+        if prev_ok && next_ok {
+            let ok: bool = true
+            let k: u64 = 0u64
+            while k < wn {
+                let c: u8 = h[i + k]
+                let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+                if lc != w[k] {
+                    ok = false
+                    break
+                }
+                k += 1u64
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mp_contains_forbidden_path_dots(s: str) -> bool {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || s.byte(i) == '/' || s.byte(i) == '\\' {
+            if i - start == 2u64 && s.byte(start) == '.' && s.byte(start + 1u64) == '.' {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Path & symlink safety
+// ---------------------------------------------------------------------------
+
+/// Validates CLI path syntax, returning descriptive errors on traversal, NUL/control
+/// bytes, UNC/device prefixes, drive-relative paths, ADS colons, or trailing slashes on files.
+pub fn mod_parity_check_path_syntax(raw_path: str, label: str, allow_dir: bool) -> Result<str, str> {
+    let trimmed: str = raw_path.trim()
+    if trimmed.len() == 0u64 {
+        return .Err("Invalid ${label}: path must be a non-empty string")
+    }
+    let i: u64 = 0u64
+    while i < raw_path.len() {
+        let c: u8 = raw_path.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return .Err("Invalid ${label}: path contains control or NUL characters")
+        }
+        i += 1u64
+    }
+    let n: u64 = trimmed.len()
+    let c0: u8 = trimmed.byte(0u64)
+    if (c0 == '\\' && n >= 2u64 && trimmed.byte(1u64) == '\\')
+        || (c0 == '/' && n >= 2u64 && trimmed.byte(1u64) == '/')
+    {
+        return .Err("Invalid ${label}: UNC and device paths are not allowed ('${trimmed}')")
+    }
+    let has_drive: bool = n >= 2u64
+        && ((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))
+        && trimmed.byte(1u64) == ':'
+    if has_drive && (n < 3u64 || (trimmed.byte(2u64) != '\\' && trimmed.byte(2u64) != '/')) {
+        return .Err("Invalid ${label}: drive-relative paths are not allowed ('${trimmed}')")
+    }
+    let scan_from: u64 = if has_drive { 2u64 } else { 0u64 }
+    let j: u64 = scan_from
+    while j < n {
+        if trimmed.byte(j) == ':' {
+            return .Err("Invalid ${label}: unexpected ':' in path ('${trimmed}')")
+        }
+        j += 1u64
+    }
+    let without_drive: str = if has_drive { trimmed[2u64..n].clone() } else { trimmed.clone() }
+    if mp_contains_forbidden_path_dots(without_drive) {
+        return .Err("Path traversal rejected in ${label}: '${trimmed}' contains '..'")
+    }
+    if !allow_dir && (trimmed.byte(n - 1u64) == '/' || trimmed.byte(n - 1u64) == '\\') {
+        return .Err("Invalid ${label}: output path must name a file, not a directory ('${trimmed}')")
+    }
+    let safe_ok: bool = if allow_dir { is_safe_cli_dir_path(trimmed) } else { is_safe_cli_file_path(trimmed) }
+    if !safe_ok {
+        return .Err("Invalid ${label}: rejected unsafe path '${trimmed}'")
+    }
+    .Ok(move trimmed)
+}
+
+priv fn mp_is_strictly_within(candidate: str, root: str) -> bool needs { std.sys.Env } {
+    if parity_paths_equal(candidate, root) {
+        return false
+    }
+    parity_path_is_ancestor_or_same(root, candidate)
+}
+
+/// Validates and resolves an existing input directory.
+pub fn mod_parity_resolve_input_dir(raw_dir: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    let cleaned: str = match mod_parity_check_path_syntax(raw_dir, label, true) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let resolved: str = resolve_abs_path(cleaned)
+    if !fs_exists(resolved) {
+        return .Err("Cannot access ${label} '${resolved}': not found")
+    }
+    if !fs_is_dir(resolved) {
+        return .Err("Invalid ${label} '${resolved}': not a directory")
+    }
+    .Ok(move resolved)
+}
+
+/// Validates and resolves an output directory (rejecting symlink targets and existing files).
+pub fn mod_parity_resolve_output_dir(raw_dir: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    let cleaned: str = match mod_parity_check_path_syntax(raw_dir, label, true) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    match parity_lstat_kind(cleaned) {
+        .Some(k) => {
+            if k == .Symlink {
+                return .Err("Symlink target rejected in ${label}: '${raw_dir}'")
+            }
+            if k != .Dir {
+                return .Err("Invalid ${label} '${cleaned}': existing path is not a directory")
+            }
+        },
+        .None => (),
+    }
+    .Ok(resolve_abs_path(cleaned))
+}
+
+/// Validates and resolves an input file, confining it inside `allowed_root` when non-empty.
+pub fn mod_parity_resolve_input_file(
+    raw_file: str,
+    label: str,
+    allowed_root: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let cleaned: str = match mod_parity_check_path_syntax(raw_file, label, false) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if allowed_root.len() > 0u64 {
+        if mp_is_abs_path(cleaned) {
+            return .Err("Invalid ${label}: expected relative path inside '${allowed_root}'")
+        }
+        let root_abs: str = resolve_abs_path(allowed_root)
+        let joined: str = pjoin(root_abs, cleaned)
+        let resolved: str = resolve_abs_path(joined)
+        if !mp_is_strictly_within(resolved, root_abs) {
+            return .Err("Path traversal rejected in ${label}: '${raw_file}' escapes '${root_abs}'")
+        }
+        return .Ok(move resolved)
+    }
+    let resolved: str = resolve_abs_path(cleaned)
+    match parity_lstat_kind(resolved) {
+        .Some(k) => {
+            if k == .Dir {
+                return .Err("Invalid ${label} '${resolved}': not a regular file")
+            }
+            .Ok(move resolved)
+        },
+        .None => .Err("Cannot read ${label} '${resolved}': not found"),
+    }
+}
+
+/// Validates and resolves an output file path, rejecting symlinks, existing directories,
+/// and paths escaping `allowed_root` when non-empty.
+pub fn mod_parity_resolve_output_file(
+    raw_file: str,
+    label: str,
+    allowed_root: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let cleaned: str = match mod_parity_check_path_syntax(raw_file, label, false) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let target: str = if allowed_root.len() > 0u64 {
+        if mp_is_abs_path(cleaned) {
+            return .Err("Path traversal rejected in ${label}: '${raw_file}' must be relative to '${allowed_root}'")
+        }
+        pjoin(resolve_abs_path(allowed_root), cleaned)
+    } else {
+        cleaned.clone()
+    }
+    match parity_lstat_kind(target) {
+        .Some(k) => {
+            if k == .Symlink {
+                return .Err("Symlink target rejected in ${label}: '${raw_file}'")
+            }
+            if k == .Dir {
+                return .Err("Invalid ${label}: output path is an existing directory ('${raw_file}')")
+            }
+        },
+        .None => (),
+    }
+    let resolved: str = resolve_abs_path(target)
+    if allowed_root.len() > 0u64 {
+        let root_abs: str = resolve_abs_path(allowed_root)
+        if !mp_is_strictly_within(resolved, root_abs) {
+            return .Err("Path traversal rejected in ${label}: '${raw_file}' escapes '${root_abs}'")
+        }
+    }
+    .Ok(move resolved)
+}
+
+/// Checks strictly that `crop` fits completely inside `width x height` without clamping.
+pub fn mod_parity_validate_crop_in_bounds(width: u32, height: u32, crop: CropRect) -> Result<(), str> {
+    let eff: CropRect = match resolve_crop_rect(width, height, crop) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("crop [${crop.x},${crop.y},${crop.w},${crop.h}] exceeds image bounds ${width}x${height}"),
+    }
+    if eff.w != crop.w || eff.h != crop.h {
+        return .Err("crop [${crop.x},${crop.y},${crop.w},${crop.h}] exceeds image bounds ${width}x${height}")
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Manifest JSON parser & validator (reuses `std.json.Cursor` + `e2e_*`)
+// ---------------------------------------------------------------------------
+
+priv fn mp_empty_camera() -> ModParityCamera {
+    ModParityCamera { x: 0.0f64, y: 0.0f64, z: 0.0f64, yaw: 0.0f64, pitch: 0.0f64 }
+}
+
+priv fn mp_str_or(obj: std.json.Cursor, key: str, ctx: str, fallback: str) -> str {
+    let r: Result<Option<str>, str> = e2e_opt_str_field(obj, key, ctx)
+    match r {
+        .Ok(opt) => match opt {
+            .Some(s) => s.clone(),
+            .None => fallback.clone(),
+        },
+        .Err(_) => fallback.clone(),
+    }
+}
+
+priv fn mp_bool_or(obj: std.json.Cursor, key: str, ctx: str, fallback: bool) -> bool {
+    let r: Result<Option<bool>, str> = e2e_opt_bool_field(obj, key, ctx)
+    match r {
+        .Ok(opt) => match opt {
+            .Some(b) => b,
+            .None => fallback,
+        },
+        .Err(_) => fallback,
+    }
+}
+
+priv fn mp_u64_or(obj: std.json.Cursor, key: str, ctx: str, fallback: u64) -> u64 {
+    let fo: Option<std.json.Cursor> = try { obj.opt_field(key)? } catch { std.json.Bad { .. } => return fallback }
+    match fo {
+        .Some(fc) => {
+            let k: std.json.Kind = try { fc.kind()? } catch { std.json.Bad { .. } => return fallback }
+            if k != .Number { return fallback }
+            try { fc.as_u64()? } catch { std.json.Bad { .. } => fallback }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn mp_req_f64_range(obj: std.json.Cursor, key: str, lo: f64, hi: f64, ctx: str) -> Result<f64, str> {
+    match e2e_opt_f64_range(obj, key, lo, hi, ctx) {
+        .Ok(.Some(v)) => .Ok(v),
+        .Ok(.None) => .Err("Invalid ${ctx}.${key}: expected finite number in [${lo}, ${hi}]"),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+priv fn mp_req_u64_range(obj: std.json.Cursor, key: str, lo: u64, hi: u64, ctx: str) -> Result<u64, str> {
+    match e2e_opt_u64_field(obj, key, ctx) {
+        .Ok(.Some(v)) => {
+            if v < lo || v > hi {
+                .Err("Invalid ${ctx}.${key}: expected integer in [${lo}, ${hi}]")
+            } else {
+                .Ok(v)
+            }
+        },
+        .Ok(.None) => .Err("Invalid ${ctx}.${key}: missing required integer"),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+priv fn mp_parse_step(sc: std.json.Cursor, label: str) -> Result<ModParityStep, str> {
+    let sk: std.json.Kind = try { sc.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}: malformed JSON") }
+    if sk != .Object {
+        return .Err("Invalid ${label}: expected step object")
+    }
+    let method: str = match e2e_opt_str_field(sc, "method", label) {
+        .Ok(.Some(s)) => s.clone(),
+        .Ok(.None) => return .Err("Invalid ${label}.method: expected 'GET' or 'POST'"),
+        .Err(e) => return .Err(e.clone()),
+    }
+    if method != "GET" && method != "POST" {
+        return .Err("Invalid ${label}.method: expected 'GET' or 'POST'")
+    }
+    let step_path: str = match e2e_opt_str_field(sc, "path", label) {
+        .Ok(.Some(s)) => s.clone(),
+        .Ok(.None) => return .Err("Invalid ${label}.path: expected agent route starting with '/'"),
+        .Err(e) => return .Err(e.clone()),
+    }
+    if step_path.len() == 0u64 || step_path.byte(0u64) != '/' {
+        return .Err("Invalid ${label}.path: expected agent route starting with '/'")
+    }
+    let pi: u64 = 0u64
+    while pi < step_path.len() {
+        let c: u8 = step_path.byte(pi)
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return .Err("Invalid ${label}.path: expected agent route starting with '/'")
+        }
+        pi += 1u64
+    }
+    let (route, query) = e2e_split_route_query(step_path)
+    if mp_contains_forbidden_path_dots(route) {
+        return .Err("Invalid ${label}.path: path traversal segment rejected")
+    }
+    let route_ok: bool = if method == "GET" { mp_is_get_route(route) } else { mp_is_post_route(route) }
+    if !route_ok {
+        return .Err("Invalid ${label}: unsupported ${method} agent route '${route}'")
+    }
+
+    let has_body: bool = false
+    let body_json: str = ""
+    let act_type: str = ""
+    let cmd_text: str = ""
+    let key_name: str = ""
+    let tree_has: str = ""
+    let has_pos: bool = false
+    let pos_x: f64 = 0.0f64
+    let pos_y: f64 = 0.0f64
+    let pos_z: f64 = 0.0f64
+
+    let bo: Option<std.json.Cursor> = try { sc.opt_field("body")? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.body: malformed JSON") }
+    if bo is .Some(bc) {
+        let bk: std.json.Kind = try { bc.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.body: malformed JSON") }
+        if bk != .Null {
+            if method == "GET" {
+                return .Err("Invalid ${label}.body: GET steps must not include a body")
+            }
+            if bk != .Object {
+                return .Err("Invalid ${label}.body: expected JSON object")
+            }
+            has_body = true
+            let raw_b: [u8] = try { bc.raw()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.body: malformed JSON") }
+            body_json = slice_to_str_lossy(raw_b)
+
+            if route == "/act" {
+                act_type = match e2e_opt_str_field(bc, "type", "${label}.body") {
+                    .Ok(.Some(t)) => t.clone(),
+                    .Ok(.None) => return .Err("Invalid ${label}.body.type: expected lowercase action name"),
+                    .Err(_) => return .Err("Invalid ${label}.body.type: expected lowercase action name"),
+                }
+                if !mp_is_act_type_ident(act_type) {
+                    return .Err("Invalid ${label}.body.type: expected lowercase action name")
+                }
+                if !mp_is_valid_act_verb(act_type) {
+                    return .Err("Invalid ${label}.body.type: unknown agent action verb '${act_type}'")
+                }
+                if act_type == "cmd" {
+                    cmd_text = match e2e_opt_str_field(bc, "text", "${label}.body") {
+                        .Ok(.Some(t)) => if t.len() > 0u64 { t.clone() } else { return .Err("Invalid ${label}.body.text: cmd requires non-empty string") },
+                        _ => return .Err("Invalid ${label}.body.text: cmd requires non-empty string"),
+                    }
+                } else if act_type == "select_hotbar" {
+                    match e2e_opt_u64_field(bc, "slot", "${label}.body") {
+                        .Ok(.Some(sv)) => if sv > 8u64 { return .Err("Invalid ${label}.body.slot: select_hotbar requires integer in [0, 8]") },
+                        _ => return .Err("Invalid ${label}.body.slot: select_hotbar requires integer in [0, 8]"),
+                    }
+                } else if act_type == "key" {
+                    let has_k: bool = match e2e_opt_str_field(bc, "key", "${label}.body") {
+                        .Ok(.Some(kv)) => {
+                            key_name = kv.clone()
+                            true
+                        },
+                        .Ok(.None) => false,
+                        .Err(_) => false,
+                    }
+                    let has_code: bool = match e2e_opt_u64_field(bc, "code", "${label}.body") {
+                        .Ok(.Some(_)) => true,
+                        _ => false,
+                    }
+                    if !has_k && !has_code {
+                        return .Err("Invalid ${label}.body: key requires 'key' or 'code'")
+                    }
+                } else if act_type == "click" {
+                    match e2e_opt_str_field(bc, "id", "${label}.body") {
+                        .Ok(.Some(cid)) => if cid.len() == 0u64 { return .Err("Invalid ${label}.body.id: click requires non-empty string") },
+                        _ => return .Err("Invalid ${label}.body.id: click requires non-empty string"),
+                    }
+                } else if act_type == "teleport" || act_type == "interact" || act_type == "place" {
+                    let po: Option<std.json.Cursor> = try { bc.opt_field("pos")? } catch { std.json.Bad { .. } => .None }
+                    if po is .Some(pc) {
+                        let pk: std.json.Kind = try { pc.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.body.pos") }
+                        if pk == .Array {
+                            match rec_parse_vec3_f64(pc, "${label}.body.pos") {
+                                .Ok((px, py, pz)) => {
+                                    has_pos = true
+                                    pos_x = px
+                                    pos_y = py
+                                    pos_z = pz
+                                },
+                                .Err(e) => return .Err(e.clone()),
+                            }
+                        }
+                    }
+                    let has_x: bool = match e2e_opt_f64_range(bc, "x", -100000000.0f64, 100000000.0f64, "${label}.body") {
+                        .Ok(.Some(_)) => true,
+                        _ => false,
+                    }
+                    if !has_pos && !has_x {
+                        return .Err("Invalid ${label}.body: ${act_type} requires 'pos' or 'x/y/z'")
+                    }
+                }
+            } else if route == "/wait" {
+                let pred_count: u64 = 0u64
+                let wit: std.json.Cursor = bc
+                while true {
+                    let fo: Option<std.json.Field> = try { wit.next_field()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.body: malformed wait object") }
+                    let .Some(f) = fo else { break }
+                    let fk: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.body: malformed key") }
+                    if fk == "timeout_ms" {
+                        let tv: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.body.timeout_ms: expected positive integer") }
+                        if tv == 0u64 {
+                            return .Err("Invalid ${label}.body.timeout_ms: expected positive integer")
+                        }
+                    } else {
+                        if !mp_is_valid_wait_pred(fk) {
+                            return .Err("Invalid ${label}.body.${fk}: unknown /wait predicate")
+                        }
+                        pred_count += 1u64
+                        if fk == "frames" {
+                            let _: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.body.frames: expected non-negative integer") }
+                        } else if fk == "tree_has" {
+                            let th: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.body.tree_has: expected non-empty string") }
+                            if th.len() == 0u64 {
+                                return .Err("Invalid ${label}.body.tree_has: expected non-empty string")
+                            }
+                            tree_has = move th
+                        } else if fk == "splash_done" {
+                            let sd: bool = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.body.splash_done: expected true") }
+                            if !sd {
+                                return .Err("Invalid ${label}.body.splash_done: expected true")
+                            }
+                        }
+                    }
+                }
+                if pred_count == 0u64 {
+                    return .Err("Invalid ${label}.body: /wait requires at least one predicate field")
+                }
+            } else if route == "/config" {
+                match e2e_opt_str_field(bc, "key", "${label}.body") {
+                    .Ok(.Some(ck)) => if ck.len() == 0u64 { return .Err("Invalid ${label}.body.key: expected non-empty string") },
+                    _ => return .Err("Invalid ${label}.body.key: expected non-empty string"),
+                }
+                match e2e_opt_str_field(bc, "value", "${label}.body") {
+                    .Ok(.Some(_)) => (),
+                    _ => return .Err("Invalid ${label}.body.value: expected string"),
+                }
+            }
+        }
+    }
+
+    if route == "/act" && !has_body {
+        return .Err("Invalid ${label}: /act requires POST with a JSON body")
+    }
+    if route == "/wait" && !has_body {
+        return .Err("Invalid ${label}: /wait requires POST with a JSON body")
+    }
+    if route == "/config" && !has_body {
+        return .Err("Invalid ${label}: /config requires POST with a JSON body")
+    }
+    if route == "/screenshot" && query.len() > 0u64 {
+        match e2e_validate_screenshot_query(query, "${label}.path") {
+            .Ok(()) => (),
+            .Err(e) => return .Err("Invalid ${label}.path: ${e}"),
+        }
+    }
+    if method == "POST" && !has_body && route != "/record/stop" && route != "/trace/stop" {
+        return .Err("Invalid ${label}: POST step requires a JSON body")
+    }
+
+    let save: str = match e2e_opt_str_field(sc, "save", label) {
+        .Ok(.Some(sv)) => {
+            let cleaned: str = match mod_parity_check_path_syntax(sv, "${label}.save", false) {
+                .Ok(c) => move c,
+                .Err(e) => return .Err(e.clone()),
+            }
+            if !e2e_is_plain_filename(cleaned) {
+                return .Err("Invalid ${label}.save: expected plain filename without path separators")
+            }
+            move cleaned
+        },
+        .Ok(.None) => "",
+        .Err(_) => return .Err("Invalid ${label}.save: expected filename string"),
+    }
+
+    let requires_cap: str = match e2e_opt_str_field(sc, "requires", label) {
+        .Ok(.Some(rq)) => {
+            let tr: str = rq.trim()
+            if tr.len() == 0u64 {
+                return .Err("Invalid ${label}.requires: expected non-empty string")
+            }
+            move tr
+        },
+        .Ok(.None) => "",
+        .Err(_) => return .Err("Invalid ${label}.requires: expected non-empty string"),
+    }
+
+    .Ok(ModParityStep {
+        method: move method
+        path: move step_path
+        has_body: has_body
+        body_json: move body_json
+        act_type: move act_type
+        cmd_text: move cmd_text
+        key_name: move key_name
+        tree_has: move tree_has
+        has_pos: has_pos
+        pos_x: pos_x
+        pos_y: pos_y
+        pos_z: pos_z
+        save: move save
+        requires_cap: move requires_cap
+    })
+}
+
+priv fn mp_parse_steps(arr: std.json.Cursor, label: str) -> Result<Vec<ModParityStep>, str> {
+    let k: std.json.Kind = try { arr.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}: expected non-empty array of steps") }
+    if k != .Array {
+        return .Err("Invalid ${label}: expected non-empty array of steps")
+    }
+    let out: Vec<ModParityStep> = Vec.new<ModParityStep>()
+    let it: std.json.Cursor = arr
+    while true {
+        let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}: malformed array element") }
+        let .Some(el) = eo else { break }
+        if out.len() >= MP_MAX_STEPS {
+            return .Err("Invalid ${label}: exceeds maximum ${MP_MAX_STEPS} steps")
+        }
+        let idx: u64 = out.len()
+        match mp_parse_step(el, "${label}[${idx}]") {
+            .Ok(st) => out.push(move st),
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    if out.len() == 0u64 {
+        return .Err("Invalid ${label}: expected non-empty array of steps")
+    }
+    .Ok(move out)
+}
+
+priv fn mp_parse_assertion(ac: std.json.Cursor, label: str) -> Result<ModParityAssertion, str> {
+    let ak: std.json.Kind = try { ac.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}: expected assertion object") }
+    if ak != .Object {
+        return .Err("Invalid ${label}: expected assertion object")
+    }
+    let kind: str = match e2e_opt_str_field(ac, "type", label) {
+        .Ok(.Some(s)) => s.clone(),
+        _ => return .Err("Invalid ${label}.type: unknown assertion type"),
+    }
+    if kind == "state_eq" {
+        let field: str = match e2e_opt_str_field(ac, "field", label) {
+            .Ok(.Some(f)) => move f,
+            _ => return .Err("Invalid ${label}.field: unknown state field"),
+        }
+        if !mp_is_valid_state_field(field) {
+            return .Err("Invalid ${label}.field: unknown state field '${field}'")
+        }
+        let vo: Option<std.json.Cursor> = try { ac.opt_field("value")? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.value: expected string, boolean, or finite number") }
+        let .Some(vc) = vo else {
+            return .Err("Invalid ${label}.value: expected string, boolean, or finite number")
+        }
+        let vk: std.json.Kind = try { vc.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.value") }
+        let vtext: str = ""
+        let is_zero: bool = false
+        if vk == .Str {
+            vtext = try { vc.as_str()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.value") }
+        } else if vk == .Bool {
+            let bv: bool = try { vc.as_bool()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.value") }
+            vtext = if bv { "true" } else { "false" }
+        } else if vk == .Number {
+            let fv: f64 = try { vc.as_f64()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.value: expected string, boolean, or finite number") }
+            if !std.f64.is_finite(fv) {
+                return .Err("Invalid ${label}.value: expected string, boolean, or finite number")
+            }
+            let raw_v: [u8] = try { vc.raw()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}.value") }
+            vtext = slice_to_str_lossy(raw_v)
+            is_zero = fv == 0.0f64
+        } else {
+            return .Err("Invalid ${label}.value: expected string, boolean, or finite number")
+        }
+        return .Ok(ModParityAssertion {
+            kind: move kind
+            field: move field
+            value_text: move vtext
+            is_zero_int: is_zero
+            node_id: ""
+            role: ""
+            nonzero_bounds: false
+            pixel_region: ""
+        })
+    }
+    if kind == "tree_node" {
+        let nid: str = match e2e_opt_str_field(ac, "id", label) {
+            .Ok(.Some(s)) => if s.trim().len() > 0u64 { s.clone() } else { return .Err("Invalid ${label}.id: expected non-empty string") },
+            _ => return .Err("Invalid ${label}.id: expected non-empty string"),
+        }
+        let nzb: bool = match e2e_opt_bool_field(ac, "nonzero_bounds", label) {
+            .Ok(.Some(b)) => b,
+            _ => return .Err("Invalid ${label}.nonzero_bounds: expected boolean"),
+        }
+        let role: str = match e2e_opt_str_field(ac, "role", label) {
+            .Ok(.Some(r)) => if r.trim().len() > 0u64 { r.clone() } else { return .Err("Invalid ${label}.role: expected non-empty string") },
+            .Ok(.None) => "",
+            .Err(_) => return .Err("Invalid ${label}.role: expected non-empty string"),
+        }
+        return .Ok(ModParityAssertion {
+            kind: move kind
+            field: ""
+            value_text: ""
+            is_zero_int: false
+            node_id: move nid
+            role: move role
+            nonzero_bounds: nzb
+            pixel_region: ""
+        })
+    }
+    if kind == "pixel_bounds_nonzero" {
+        let reg: str = match e2e_opt_str_field(ac, "region", label) {
+            .Ok(.Some(r)) => move r,
+            _ => return .Err("Invalid ${label}.region: expected 'crop' or 'full'"),
+        }
+        if reg != "crop" && reg != "full" {
+            return .Err("Invalid ${label}.region: expected 'crop' or 'full'")
+        }
+        return .Ok(ModParityAssertion {
+            kind: move kind
+            field: ""
+            value_text: ""
+            is_zero_int: false
+            node_id: ""
+            role: ""
+            nonzero_bounds: false
+            pixel_region: move reg
+        })
+    }
+    .Err("Invalid ${label}.type: unknown assertion type '${kind}'")
+}
+
+priv fn mp_parse_assertions(arr: std.json.Cursor, label: str) -> Result<Vec<ModParityAssertion>, str> {
+    let k: std.json.Kind = try { arr.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}: expected non-empty array of assertions") }
+    if k != .Array {
+        return .Err("Invalid ${label}: expected non-empty array of assertions")
+    }
+    let out: Vec<ModParityAssertion> = Vec.new<ModParityAssertion>()
+    let it: std.json.Cursor = arr
+    while true {
+        let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("Invalid ${label}: malformed assertion element") }
+        let .Some(el) = eo else { break }
+        if out.len() >= MP_MAX_ASSERTIONS {
+            return .Err("Invalid ${label}: exceeds maximum ${MP_MAX_ASSERTIONS} assertions")
+        }
+        let idx: u64 = out.len()
+        match mp_parse_assertion(el, "${label}[${idx}]") {
+            .Ok(a) => out.push(move a),
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    if out.len() == 0u64 {
+        return .Err("Invalid ${label}: expected non-empty array of assertions")
+    }
+    .Ok(move out)
+}
+
+/// Parses and validates a `parity_cases.json` document from raw UTF-8 text.
+/// Pass `repo_root` (`""` for current working directory) to confine `golden_path` entries.
+pub fn mod_parity_parse_manifest(
+    src: str,
+    repo_root: str,
+) -> Result<ModParityManifest, str> needs { std.sys.Fs, std.sys.Env } {
+    let bytes: [u8] = src
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err("Failed to parse parity manifest: malformed JSON") }
+    if rk != .Object {
+        return .Err("Invalid parity manifest: root must be an object")
+    }
+    let ver: u64 = match e2e_opt_u64_field(root, "version", "manifest") {
+        .Ok(.Some(v)) => v,
+        _ => return .Err("Unsupported parity manifest version"),
+    }
+    if ver != 1u64 {
+        return .Err("Unsupported parity manifest version: ${ver}")
+    }
+    let def_opt: Option<std.json.Cursor> = try { root.opt_field("defaults")? } catch { std.json.Bad { .. } => return .Err("Invalid parity manifest: missing defaults object") }
+    let .Some(def_c) = def_opt else {
+        return .Err("Invalid parity manifest: missing defaults object")
+    }
+    let dk: std.json.Kind = try { def_c.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid parity manifest: missing defaults object") }
+    if dk != .Object {
+        return .Err("Invalid parity manifest: missing defaults object")
+    }
+    let width: u32 = match mp_req_u64_range(def_c, "width", 1u64, 16384u64, "defaults") {
+        .Ok(v) => v.to_u32(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let height: u32 = match mp_req_u64_range(def_c, "height", 1u64, 16384u64, "defaults") {
+        .Ok(v) => v.to_u32(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let seed: u64 = match mp_req_u64_range(def_c, "seed", 0u64, 9007199254740991u64, "defaults") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let seed_hex: str = match e2e_opt_str_field(def_c, "seed_hex", "defaults") {
+        .Ok(.Some(s)) => s.clone(),
+        .Ok(.None) => "",
+        .Err(e) => return .Err(e.clone()),
+    }
+    let gui_scale: u32 = match mp_req_u64_range(def_c, "guiScale", 1u64, 16u64, "defaults") {
+        .Ok(v) => v.to_u32(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let time_val: u32 = match mp_req_u64_range(def_c, "time", 0u64, 24000u64, "defaults") {
+        .Ok(v) => v.to_u32(),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let weather: str = match e2e_opt_str_field(def_c, "weather", "defaults") {
+        .Ok(.Some(s)) => if s.len() > 0u64 { s.clone() } else { return .Err("Invalid defaults.weather") },
+        _ => return .Err("Invalid defaults.weather"),
+    }
+    let d_mae_full: f64 = match mp_req_f64_range(def_c, "max_mae_full", 0.0f64, 1.0f64, "defaults") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let d_mae_crop: f64 = match mp_req_f64_range(def_c, "max_mae_crop", 0.0f64, 1.0f64, "defaults") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let d_chg_pct: f64 = match mp_req_f64_range(def_c, "max_changed_pixel_pct", 0.0f64, 100.0f64, "defaults") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let has_env_null: bool = false
+    let env_opt: Option<std.json.Cursor> = try { def_c.opt_field("env")? } catch { std.json.Bad { .. } => .None }
+    if env_opt is .Some(ec) {
+        if (try { ec.kind()? } catch { std.json.Bad { .. } => .Null }) == .Object {
+            match e2e_opt_str_field(ec, "ALSOFT_DRIVERS", "defaults.env") {
+                .Ok(.Some(v)) => has_env_null = v == "null",
+                _ => (),
+            }
+        }
+    }
+    let has_options: bool = false
+    let options: Vec<ModParityKv> = Vec.new<ModParityKv>()
+    let opt_opt: Option<std.json.Cursor> = try { def_c.opt_field("options")? } catch { std.json.Bad { .. } => .None }
+    if opt_opt is .Some(oc) {
+        if (try { oc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Object {
+            has_options = true
+            let oit: std.json.Cursor = oc
+            while true {
+                let fo: Option<std.json.Field> = try { oit.next_field()? } catch { std.json.Bad { .. } => return .Err("Invalid defaults.options: malformed object") }
+                let .Some(f) = fo else { break }
+                let fk: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Err("Invalid defaults.options key") }
+                let fvk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid defaults.options value") }
+                let fv: str = if fvk == .Str {
+                    try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("Invalid defaults.options string") }
+                } else if fvk == .Bool {
+                    if (try { f.value.as_bool()? } catch { std.json.Bad { .. } => false }) { "true" } else { "false" }
+                } else if fvk == .Number {
+                    slice_to_str_lossy(try { f.value.raw()? } catch { std.json.Bad { .. } => return .Err("Invalid defaults.options number") })
+                } else {
+                    return .Err("Invalid defaults.options.${fk}: expected scalar")
+                }
+                options.push(ModParityKv { key: move fk, value: move fv })
+            }
+        }
+    }
+
+    let has_preamble: bool = false
+    let preamble: Vec<ModParityStep> = Vec.new<ModParityStep>()
+    let pre_opt: Option<std.json.Cursor> = try { root.opt_field("preamble")? } catch { std.json.Bad { .. } => return .Err("Invalid preamble: malformed JSON") }
+    if pre_opt is .Some(prc) {
+        if (try { prc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Null {
+            has_preamble = true
+            preamble = match mp_parse_steps(prc, "preamble") {
+                .Ok(v) => move v,
+                .Err(e) => return .Err(e.clone()),
+            }
+        }
+    }
+
+    let cases_opt: Option<std.json.Cursor> = try { root.opt_field("cases")? } catch { std.json.Bad { .. } => return .Err("Invalid parity manifest: cases must be a non-empty array") }
+    let .Some(cases_c) = cases_opt else {
+        return .Err("Invalid parity manifest: cases must be a non-empty array")
+    }
+    if (try { cases_c.kind()? } catch { std.json.Bad { .. } => .Null }) != .Array {
+        return .Err("Invalid parity manifest: cases must be a non-empty array")
+    }
+
+    let eff_root: str = if repo_root.len() > 0u64 { repo_root.clone() } else { resolve_abs_path(".") }
+    let seen: Vec<str> = Vec.new<str>()
+    let cases: Vec<ModParityCase> = Vec.new<ModParityCase>()
+    let cit: std.json.Cursor = cases_c
+    while true {
+        let eo: Option<std.json.Cursor> = try { cit.next_elem()? } catch { std.json.Bad { .. } => return .Err("Invalid parity manifest: malformed case entry") }
+        let .Some(cc) = eo else { break }
+        if cases.len() >= MP_MAX_CASES {
+            return .Err("Invalid parity manifest: exceeds ${MP_MAX_CASES} cases")
+        }
+        let idx: u64 = cases.len()
+        if (try { cc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Object {
+            return .Err("Invalid parity case at index ${idx}")
+        }
+        let id: str = match cs_req_str(cc, "id", "cases[${idx}]") {
+            .Ok(s) => s.clone(),
+            .Err(_) => return .Err("Invalid case id at index ${idx}"),
+        }
+        if !mp_is_lower_ident(id) {
+            return .Err("Invalid case id '${id}': expected lowercase alphanumeric identifier")
+        }
+        if str_vec_contains(seen, id) {
+            return .Err("Duplicate parity case id '${id}'")
+        }
+        seen.push(id.clone())
+
+        let mod_name: str = match cs_req_str(cc, "mod", id) {
+            .Ok(s) => s.clone(),
+            .Err(_) => return .Err("Invalid mod name on '${id}'"),
+        }
+        if !mp_is_lower_ident(mod_name) {
+            return .Err("Invalid mod name '${mod_name}': expected lowercase alphanumeric identifier")
+        }
+        let kind: str = mp_str_or(cc, "kind", id, "")
+        let title: str = mp_str_or(cc, "title", id, "")
+        let description: str = mp_str_or(cc, "description", id, "")
+        let ref_mode: str = match cs_req_str(cc, "reference_mode", id) {
+            .Ok(s) => s.clone(),
+            .Err(_) => return .Err("Invalid reference_mode on '${id}'"),
+        }
+        if ref_mode != "upstream_neoforge" && ref_mode != "golden" {
+            return .Err("Invalid reference_mode on '${id}': ${ref_mode}")
+        }
+        let mc_version: str = match cs_req_str(cc, "mc_version", id) {
+            .Ok(s) => if s.trim().len() > 0u64 { s.clone() } else { return .Err("Invalid mc_version on '${id}'") },
+            .Err(_) => return .Err("Invalid mc_version on '${id}'"),
+        }
+        let cam_opt: Option<std.json.Cursor> = try { cc.opt_field("camera")? } catch { std.json.Bad { .. } => return .Err("Missing camera object on '${id}'") }
+        let .Some(cam_c) = cam_opt else {
+            return .Err("Missing camera object on '${id}'")
+        }
+        if (try { cam_c.kind()? } catch { std.json.Bad { .. } => .Null }) != .Object {
+            return .Err("Missing camera object on '${id}'")
+        }
+        let cam_bound: f64 = 1000000000.0f64
+        let cx: f64 = match mp_req_f64_range(cam_c, "x", -cam_bound, cam_bound, "${id}.camera") { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+        let cy: f64 = match mp_req_f64_range(cam_c, "y", -cam_bound, cam_bound, "${id}.camera") { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+        let cz: f64 = match mp_req_f64_range(cam_c, "z", -cam_bound, cam_bound, "${id}.camera") { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+        let cyaw: f64 = match mp_req_f64_range(cam_c, "yaw", -cam_bound, cam_bound, "${id}.camera") { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+        let cpitch: f64 = match mp_req_f64_range(cam_c, "pitch", -cam_bound, cam_bound, "${id}.camera") { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+
+        let max_mae_full: f64 = match mp_req_f64_range(cc, "max_mae_full", 0.0f64, 1.0f64, id) { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+        let max_mae_crop: f64 = match mp_req_f64_range(cc, "max_mae_crop", 0.0f64, 1.0f64, id) { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+        let max_chg_pct: f64 = match mp_req_f64_range(cc, "max_changed_pixel_pct", 0.0f64, 100.0f64, id) { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+
+        let has_crop: bool = false
+        let crop: CropRect = CropRect { x: 0u32, y: 0u32, w: 1u32, h: 1u32 }
+        let cro: Option<std.json.Cursor> = try { cc.opt_field("crop")? } catch { std.json.Bad { .. } => return .Err("Invalid crop on '${id}'") }
+        if cro is .Some(crc) {
+            if (try { crc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Null {
+                let parsed_cr: CropRect = match e2e_parse_crop_cursor(crc, "${id}.crop") {
+                    .Ok(r) => r,
+                    .Err(e) => return .Err("Invalid crop on '${id}': ${e}"),
+                }
+                match mod_parity_validate_crop_in_bounds(width, height, parsed_cr) {
+                    .Ok(()) => (),
+                    .Err(e) => return .Err("Invalid crop on '${id}': ${e}"),
+                }
+                has_crop = true
+                crop = parsed_cr
+            }
+        }
+
+        let golden_path: str = match e2e_opt_str_field(cc, "golden_path", id) {
+            .Ok(.Some(gp)) => {
+                let tr: str = gp.trim()
+                if mp_is_abs_path(tr) {
+                    return .Err("Invalid golden_path on '${id}': expected relative path")
+                }
+                match mod_parity_resolve_input_file(tr, "${id}.golden_path", eff_root) {
+                    .Ok(_) => move tr,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            },
+            .Ok(.None) => "",
+            .Err(_) => return .Err("Invalid golden_path on '${id}': expected relative path"),
+        }
+
+        let ref_status: str = match e2e_opt_str_field(cc, "ref_status", id) {
+            .Ok(.Some(rs)) => {
+                if !mp_is_valid_ref_status(rs) {
+                    return .Err("Invalid ref_status on '${id}': ${rs}")
+                }
+                if ref_mode == "golden" && rs != "golden_present" && rs != "missing_golden" {
+                    return .Err("Invalid ref_status '${rs}' on golden case '${id}'")
+                }
+                if ref_mode == "upstream_neoforge" && rs != "jar_present" && rs != "missing_upstream_jar" {
+                    return .Err("Invalid ref_status '${rs}' on upstream_neoforge case '${id}'")
+                }
+                move rs
+            },
+            .Ok(.None) => "",
+            .Err(_) => return .Err("Invalid ref_status on '${id}'"),
+        }
+
+        let mc_versions: Vec<str> = Vec.new<str>()
+        let mvo: Option<std.json.Cursor> = try { cc.opt_field("mc_versions")? } catch { std.json.Bad { .. } => return .Err("Invalid mc_versions on '${id}'") }
+        if mvo is .Some(mvc) {
+            if (try { mvc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Null {
+                if (try { mvc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Array {
+                    return .Err("Invalid mc_versions on '${id}': expected non-empty string array")
+                }
+                let mit: std.json.Cursor = mvc
+                while true {
+                    let meo: Option<std.json.Cursor> = try { mit.next_elem()? } catch { std.json.Bad { .. } => return .Err("Invalid mc_versions on '${id}'") }
+                    let .Some(mel) = meo else { break }
+                    let ms: str = try { mel.as_str()? } catch { std.json.Bad { .. } => return .Err("Invalid mc_versions on '${id}': expected non-empty string array") }
+                    if ms.trim().len() == 0u64 {
+                        return .Err("Invalid mc_versions on '${id}': expected non-empty string array")
+                    }
+                    mc_versions.push(move ms)
+                }
+                if mc_versions.len() == 0u64 {
+                    return .Err("Invalid mc_versions on '${id}': expected non-empty string array")
+                }
+                if !str_vec_contains(mc_versions, mc_version) {
+                    return .Err("Invalid mc_versions on '${id}': must include mc_version '${mc_version}'")
+                }
+            }
+        }
+
+        let c_seed: str = match e2e_opt_str_field(cc, "seed", id) {
+            .Ok(.Some(ss)) => {
+                if !mp_is_hex_seed(ss) {
+                    return .Err("Invalid seed on '${id}': expected hex string like ${MOD_PARITY_CANONICAL_SEED_HEX}")
+                }
+                move ss
+            },
+            .Ok(.None) => "",
+            .Err(_) => return .Err("Invalid seed on '${id}': expected hex string"),
+        }
+
+        let has_viewport: bool = false
+        let vp_w: u32 = width
+        let vp_h: u32 = height
+        let vpo: Option<std.json.Cursor> = try { cc.opt_field("viewport")? } catch { std.json.Bad { .. } => return .Err("Invalid viewport on '${id}'") }
+        if vpo is .Some(vpc) {
+            if (try { vpc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Null {
+                if (try { vpc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Array {
+                    return .Err("Invalid viewport on '${id}': expected [width, height] positive integers")
+                }
+                let vit: std.json.Cursor = vpc
+                let vw: u64 = match (try { vit.next_elem()? } catch { std.json.Bad { .. } => .None }) {
+                    .Some(c_w) => try { c_w.as_u64()? } catch { std.json.Bad { .. } => return .Err("Invalid viewport on '${id}'") },
+                    .None => return .Err("Invalid viewport on '${id}': expected [width, height] positive integers"),
+                }
+                let vh: u64 = match (try { vit.next_elem()? } catch { std.json.Bad { .. } => .None }) {
+                    .Some(c_h) => try { c_h.as_u64()? } catch { std.json.Bad { .. } => return .Err("Invalid viewport on '${id}'") },
+                    .None => return .Err("Invalid viewport on '${id}': expected [width, height] positive integers"),
+                }
+                if (try { vit.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(_) {
+                    return .Err("Invalid viewport on '${id}': expected [width, height] positive integers")
+                }
+                if vw == 0u64 || vh == 0u64 || vw > 16384u64 || vh > 16384u64 {
+                    return .Err("Invalid viewport on '${id}': expected [width, height] positive integers")
+                }
+                has_viewport = true
+                vp_w = vw.to_u32()
+                vp_h = vh.to_u32()
+            }
+        }
+
+        let has_gui_scale: bool = false
+        let c_gs: u32 = gui_scale
+        let gso: Option<std.json.Cursor> = try { cc.opt_field("gui_scale")? } catch { std.json.Bad { .. } => return .Err("Invalid gui_scale on '${id}'") }
+        if gso is .Some(gsc) {
+            if (try { gsc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Null {
+                let gv: u64 = try { gsc.as_u64()? } catch { std.json.Bad { .. } => return .Err("Invalid gui_scale on '${id}': expected integer in [1, 16]") }
+                if gv < 1u64 || gv > 16u64 {
+                    return .Err("Invalid gui_scale on '${id}': expected integer in [1, 16]")
+                }
+                has_gui_scale = true
+                c_gs = gv.to_u32()
+            }
+        }
+
+        let has_setup: bool = false
+        let setup_txt: str = match e2e_opt_str_field(cc, "setup", id) {
+            .Ok(.Some(st)) => {
+                if st.trim().len() == 0u64 {
+                    return .Err("Invalid setup on '${id}': expected non-empty string")
+                }
+                has_setup = true
+                move st
+            },
+            .Ok(.None) => "",
+            .Err(_) => return .Err("Invalid setup on '${id}': expected non-empty string"),
+        }
+
+        let has_steps: bool = false
+        let steps: Vec<ModParityStep> = Vec.new<ModParityStep>()
+        let sto: Option<std.json.Cursor> = try { cc.opt_field("steps")? } catch { std.json.Bad { .. } => return .Err("Invalid ${id}.steps") }
+        if sto is .Some(stc) {
+            if (try { stc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Null {
+                has_steps = true
+                steps = match mp_parse_steps(stc, "${id}.steps") {
+                    .Ok(v) => move v,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        }
+
+        let has_assertions: bool = false
+        let assertions: Vec<ModParityAssertion> = Vec.new<ModParityAssertion>()
+        let aso: Option<std.json.Cursor> = try { cc.opt_field("assertions")? } catch { std.json.Bad { .. } => return .Err("Invalid ${id}.assertions") }
+        if aso is .Some(asc) {
+            if (try { asc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Null {
+                has_assertions = true
+                assertions = match mp_parse_assertions(asc, "${id}.assertions") {
+                    .Ok(v) => move v,
+                    .Err(e) => return .Err(e.clone()),
+                }
+            }
+        }
+
+        cases.push(ModParityCase {
+            id: move id
+            mod_name: move mod_name
+            kind: move kind
+            title: move title
+            description: move description
+            reference_mode: move ref_mode
+            ref_status: move ref_status
+            golden_path: move golden_path
+            mc_version: move mc_version
+            mc_versions: move mc_versions
+            seed: move c_seed
+            has_viewport: has_viewport
+            viewport_w: vp_w
+            viewport_h: vp_h
+            has_gui_scale: has_gui_scale
+            gui_scale: c_gs
+            camera: ModParityCamera { x: cx, y: cy, z: cz, yaw: cyaw, pitch: cpitch }
+            has_crop: has_crop
+            crop: crop
+            max_mae_full: max_mae_full
+            max_mae_crop: max_mae_crop
+            max_changed_pixel_pct: max_chg_pct
+            has_setup: has_setup
+            setup: move setup_txt
+            has_steps: has_steps
+            steps: move steps
+            has_assertions: has_assertions
+            assertions: move assertions
+        })
+    }
+
+    if cases.len() == 0u64 {
+        return .Err("Invalid parity manifest: cases must be a non-empty array")
+    }
+
+    .Ok(ModParityManifest {
+        version: 1u32
+        defaults: ModParityDefaults {
+            seed: seed
+            seed_hex: move seed_hex
+            width: width
+            height: height
+            gui_scale: gui_scale
+            time: time_val
+            weather: move weather
+            has_env_null_audio: has_env_null
+            has_options: has_options
+            options: move options
+            max_mae_full: d_mae_full
+            max_mae_crop: d_mae_crop
+            max_changed_pixel_pct: d_chg_pct
+        }
+        has_preamble: has_preamble
+        preamble: move preamble
+        cases: move cases
+    })
+}
+
+/// Reads and validates a parity manifest file from `manifest_path`.
+pub fn mod_parity_load_manifest(
+    manifest_path: str,
+    repo_root: str,
+) -> Result<(str, ModParityManifest), str> needs { std.sys.Fs, std.sys.Env } {
+    let safe_path: str = match mod_parity_resolve_input_file(manifest_path, "parity manifest", "") {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let raw: str = match fs_read_text(safe_path) {
+        .Some(t) => move t,
+        .None => return .Err("Failed to read parity manifest '${safe_path}'"),
+    }
+    match mod_parity_parse_manifest(raw, repo_root) {
+        .Ok(m) => .Ok((move safe_path, move m)),
+        .Err(e) => .Err("Failed to parse parity manifest '${safe_path}': ${e}"),
+    }
+}
+
+/// Filters manifest cases by `--case`, `--mod` / `--filter`, or `--all`.
+pub fn mod_parity_select_cases(
+    all_cases: [ModParityCase],
+    case_ids: [str],
+    mods: [str],
+    select_all: bool,
+) -> Result<Vec<ModParityCase>, str> {
+    if select_all || (case_ids.len() == 0u64 && mods.len() == 0u64) {
+        let out: Vec<ModParityCase> = Vec.with_capacity<ModParityCase>(all_cases.len())
+        let i: u64 = 0u64
+        while i < all_cases.len() {
+            out.push(all_cases[i].clone())
+            i += 1u64
+        }
+        return .Ok(move out)
+    }
+    let known_ids: Vec<str> = Vec.with_capacity<str>(all_cases.len())
+    let known_mods: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < all_cases.len() {
+        known_ids.push(all_cases[i].id.clone())
+        if !str_vec_contains(known_mods, all_cases[i].mod_name) {
+            known_mods.push(all_cases[i].mod_name.clone())
+        }
+        i += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < case_ids.len() {
+        if !str_vec_contains(known_ids, case_ids[ci]) {
+            return .Err("Unknown --case id '${case_ids[ci]}'. Run --list to view valid cases.")
+        }
+        ci += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < mods.len() {
+        if !str_vec_contains(known_mods, mods[mi]) {
+            known_mods.sort()
+            let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+            let k: u64 = 0u64
+            while k < known_mods.len() {
+                if k > 0u64 { joined.push_str(", ") }
+                joined.push_str(known_mods[k])
+                k += 1u64
+            }
+            return .Err("Unknown --mod '${mods[mi]}'. Valid mods: ${bytes_to_str_lossy(joined)}")
+        }
+        mi += 1u64
+    }
+    let id_vec: Vec<str> = Vec.with_capacity<str>(case_ids.len())
+    let ii: u64 = 0u64
+    while ii < case_ids.len() {
+        id_vec.push(case_ids[ii].clone())
+        ii += 1u64
+    }
+    let mod_vec: Vec<str> = Vec.with_capacity<str>(mods.len())
+    let mm: u64 = 0u64
+    while mm < mods.len() {
+        mod_vec.push(mods[mm].clone())
+        mm += 1u64
+    }
+    let out: Vec<ModParityCase> = Vec.new<ModParityCase>()
+    let j: u64 = 0u64
+    while j < all_cases.len() {
+        let c: ModParityCase = all_cases[j]
+        if str_vec_contains(id_vec, c.id) || str_vec_contains(mod_vec, c.mod_name) {
+            out.push(c.clone())
+        }
+        j += 1u64
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Silent audio & muted options.txt helpers
+// ---------------------------------------------------------------------------
+
+priv fn mp_kv_set(mut kvs: Vec<ModParityKv>, key: str, value: str) {
+    let i: u64 = 0u64
+    while i < kvs.len() {
+        if kvs[i].key == key {
+            kvs[i].value = value.clone()
+            return
+        }
+        i += 1u64
+    }
+    kvs.push(ModParityKv { key: key.clone(), value: value.clone() })
+}
+
+priv fn mp_kv_get(kvs: [ModParityKv], key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < kvs.len() {
+        if kvs[i].key == key {
+            return .Some(kvs[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mp_parse_options_lines(content: str) -> Vec<ModParityKv> {
+    let out: Vec<ModParityKv> = Vec.new<ModParityKv>()
+    let lines: Vec<str> = doc_split_lines(content)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].trim()
+        if line.len() > 0u64 && line.byte(0u64) != '#' {
+            let sep: u64 = 0u64
+            while sep < line.len() && line.byte(sep) != ':' {
+                sep += 1u64
+            }
+            if sep > 0u64 && sep < line.len() {
+                let k: str = line[0u64..sep].trim()
+                let v: str = line[sep + 1u64..line.len()].trim()
+                if k.len() > 0u64 {
+                    mp_kv_set(mut out, k, v)
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Renders a deterministic, key-sorted `options.txt` merging `existing`, `defaults`,
+/// and `overrides`, and unconditionally forcing muted audio and accessibility defaults.
+pub fn mod_parity_format_options_txt(
+    defaults: ModParityDefaults,
+    overrides: [ModParityKv],
+    existing: str,
+) -> str {
+    let kvs: Vec<ModParityKv> = mp_parse_options_lines(existing)
+    let i: u64 = 0u64
+    while i < defaults.options.len() {
+        mp_kv_set(mut kvs, defaults.options[i].key, defaults.options[i].value)
+        i += 1u64
+    }
+    if mp_kv_get(kvs.view_of(), "guiScale") is .None {
+        mp_kv_set(mut kvs, "guiScale", fmt_u64(defaults.gui_scale.to_u64()))
+    }
+    if mp_kv_get(kvs.view_of(), "overrideWidth") is .None {
+        mp_kv_set(mut kvs, "overrideWidth", fmt_u64(defaults.width.to_u64()))
+    }
+    if mp_kv_get(kvs.view_of(), "overrideHeight") is .None {
+        mp_kv_set(mut kvs, "overrideHeight", fmt_u64(defaults.height.to_u64()))
+    }
+    let oi: u64 = 0u64
+    while oi < overrides.len() {
+        mp_kv_set(mut kvs, overrides[oi].key, overrides[oi].value)
+        oi += 1u64
+    }
+    mp_kv_set(mut kvs, "soundCategory_master", "0.0")
+    mp_kv_set(mut kvs, "narrator", "0")
+    mp_kv_set(mut kvs, "tutorialStep", "none")
+
+    let keys: Vec<str> = Vec.with_capacity<str>(kvs.len())
+    let ki: u64 = 0u64
+    while ki < kvs.len() {
+        keys.push(kvs[ki].key.clone())
+        ki += 1u64
+    }
+    keys.sort()
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let si: u64 = 0u64
+    while si < keys.len() {
+        let k: str = keys[si]
+        let v: str = match mp_kv_get(kvs.view_of(), k) {
+            .Some(val) => move val,
+            .None => "",
+        }
+        out.push_str(k)
+        out.push_byte(':')
+        out.push_str(v)
+        out.push_byte('\n')
+        si += 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+/// Checks `options.txt` content for required silent audio and onboarding keys,
+/// returning a list of error strings (empty when compliant).
+pub fn mod_parity_verify_muted_options(content: str) -> Vec<str> {
+    let kvs: Vec<ModParityKv> = mp_parse_options_lines(content)
+    let errs: Vec<str> = Vec.new<str>()
+    let req_k: [str; 3] = ["soundCategory_master", "narrator", "tutorialStep"]
+    let req_v: [str; 3] = ["0.0", "0", "none"]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let k: str = req_k[i]
+        let exp: str = req_v[i]
+        match mp_kv_get(kvs.view_of(), k) {
+            .Some(got) => {
+                if got != exp {
+                    errs.push("options.txt must set ${k}:${exp} (got ${got})")
+                }
+            },
+            .None => errs.push("options.txt must set ${k}:${exp} (got <missing>)"),
+        }
+        i += 1u64
+    }
+    errs
+}
+
+/// Returns a `KEY=VALUE` environment vector copied from the current process with
+/// `ALSOFT_DRIVERS=null` forced and `ALSOFT_WAVE_OUT` / `MARROW_CAPTURE_AUDIO` stripped.
+pub fn mod_parity_build_silent_env() -> Vec<str> needs { std.sys.Env } {
+    let raw_env: Vec<std.bytes.Bytes> = std.os.environ_bytes()
+    let out: Vec<str> = Vec.with_capacity<str>(raw_env.len() + 1u64)
+    let i: u64 = 0u64
+    while i < raw_env.len() {
+        let entry: str = slice_to_str_lossy(raw_env[i].view_of())
+        let lower: str = prim.ascii_to_lower(entry)
+        let skip: bool = lower.starts_with("alsoft_drivers=")
+            || lower.starts_with("alsoft_wave_out=")
+            || lower.starts_with("marrow_capture_audio=")
+        if !skip {
+            out.push(move entry)
+        }
+        i += 1u64
+    }
+    out.push("ALSOFT_DRIVERS=null")
+    out
+}
+
+/// Creates or updates a silent parity capture session directory and writes `options.txt`.
+pub fn mod_parity_prepare_capture(
+    game_dir: str,
+    defaults: ModParityDefaults,
+    overrides: [ModParityKv],
+) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env } {
+    let safe_dir: str = match mod_parity_resolve_output_dir(game_dir, "capture game directory") {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !fs_mkdir_all(safe_dir) {
+        return .Err("Failed to create capture game directory '${safe_dir}'")
+    }
+    let opts_path: str = match mod_parity_resolve_output_file("options.txt", "options.txt", safe_dir) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let existing: str = match fs_read_text(opts_path) {
+        .Some(t) => move t,
+        .None => "",
+    }
+    let rendered: str = mod_parity_format_options_txt(defaults, overrides, existing)
+    let errs: Vec<str> = mod_parity_verify_muted_options(rendered)
+    if errs.len() > 0u64 {
+        return .Err("Refusing unmuted capture options.txt: ${errs[0u64]}")
+    }
+    if !fs_write_text(opts_path, rendered) {
+        return .Err("Failed to write '${opts_path}'")
+    }
+    .Ok((move safe_dir, move opts_path))
+}
+
+// ---------------------------------------------------------------------------
+// Reference lookup & in-process PNG diffing
+// ---------------------------------------------------------------------------
+
+priv fn mp_find_case_png(
+    root_dir: str,
+    c: ModParityCase,
+    label: str,
+) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    let cands: [str; 2] = ["${c.id}.png", "${c.mod_name}/${c.id}.png"]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let safe: str = match mod_parity_resolve_input_file(cands[i], "${label} for '${c.id}'", root_dir) {
+            .Ok(p) => move p,
+            .Err(e) => return .Err(e.clone()),
+        }
+        match parity_lstat_kind(safe) {
+            .Some(k) => {
+                if k == .File || (k != .Dir && fs_exists(safe)) {
+                    return .Ok(.Some(move safe))
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    .Ok(.None)
+}
+
+/// Resolves a golden case's configured `golden_path` inside `repo_root` when present.
+pub fn mod_parity_resolve_golden_png(
+    c: ModParityCase,
+    repo_root: str,
+) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    if c.reference_mode != "golden" || c.golden_path.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let eff_root: str = if repo_root.len() > 0u64 { repo_root.clone() } else { resolve_abs_path(".") }
+    let safe: str = match mod_parity_resolve_input_file(c.golden_path, "golden_path for '${c.id}'", eff_root) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if fs_exists(safe) && !fs_is_dir(safe) {
+        .Ok(.Some(move safe))
+    } else {
+        .Ok(.None)
+    }
+}
+
+priv fn mp_find_reference_png(
+    ref_dir: str,
+    c: ModParityCase,
+    repo_root: str,
+) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    match mp_find_case_png(ref_dir, c, "reference PNG") {
+        .Ok(.Some(p)) => .Ok(.Some(p.clone())),
+        .Ok(.None) => mod_parity_resolve_golden_png(c, repo_root),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+priv fn mp_diff_images(
+    actual: image.RgbaImage,
+    expected: image.RgbaImage,
+    max_mae: f64,
+    max_changed_pct: f64,
+    diff_out_path: str,
+    always_diff: bool,
+) -> Result<ModParityRegionDiff, str> needs { std.sys.Fs } {
+    let want_buf: bool = diff_out_path.len() > 0u64
+    let pair_opt: Option<(PngDiff, Vec<u8>)> = compute_png_diff(actual, expected, want_buf)
+    let .Some((d, diff_px)) = pair_opt else {
+        return .Ok(ModParityRegionDiff {
+            dimension_mismatch: true
+            actual_w: actual.width
+            actual_h: actual.height
+            expected_w: expected.width
+            expected_h: expected.height
+            mae: 1.0f64
+            changed_pixels: 0u64
+            total_pixels: 0u64
+            changed_pct: 100.0f64
+            max_channel_delta: 255u32
+            mae_passed: false
+            changed_passed: false
+            diff_path: ""
+        })
+    }
+    let mae: f64 = if d.total_pixels > 0u64 {
+        d.sum_abs.to_f64() / (d.total_pixels * 4u64 * 255u64).to_f64()
+    } else {
+        0.0f64
+    }
+    let changed_pct: f64 = if d.total_pixels > 0u64 {
+        (d.changed_pixels.to_f64() / d.total_pixels.to_f64()) * 100.0f64
+    } else {
+        0.0f64
+    }
+    let mae_ok: bool = mae <= max_mae
+    let chg_ok: bool = changed_pct <= max_changed_pct
+    let failed: bool = !mae_ok || !chg_ok
+    let kept_diff: str = ""
+    if diff_out_path.len() > 0u64 {
+        if failed || always_diff {
+            let par: str = pparent(diff_out_path)
+            if par.len() > 0u64 {
+                let _ = fs_mkdir_all(par)
+            }
+            match parity_write_diff_png(diff_out_path, d.width, d.height, diff_px.view_of()) {
+                .Ok(()) => kept_diff = diff_out_path.clone(),
+                .Err(e) => return .Err(e.clone()),
+            }
+        } else {
+            fs_remove_quiet(diff_out_path)
+        }
+    }
+    .Ok(ModParityRegionDiff {
+        dimension_mismatch: false
+        actual_w: actual.width
+        actual_h: actual.height
+        expected_w: expected.width
+        expected_h: expected.height
+        mae: mae
+        changed_pixels: d.changed_pixels
+        total_pixels: d.total_pixels
+        changed_pct: changed_pct
+        max_channel_delta: d.max_channel_delta
+        mae_passed: mae_ok
+        changed_passed: chg_ok
+        diff_path: move kept_diff
+    })
+}
+
+priv fn mp_record_failures(
+    scope: str,
+    res: ModParityRegionDiff,
+    max_mae: f64,
+    max_chg_pct: f64,
+    mut reasons: Vec<str>,
+) {
+    if res.dimension_mismatch {
+        reasons.push("${scope}: dimension mismatch (${res.actual_w}x${res.actual_h} vs ${res.expected_w}x${res.expected_h})")
+        return
+    }
+    if !res.mae_passed {
+        reasons.push("${scope}: MAE ${fmt_f64_n(res.mae, 6u8)} > ${max_mae}")
+    }
+    if !res.changed_passed {
+        reasons.push("${scope}: changed ${fmt_f64_n(res.changed_pct, 4u8)}% > ${max_chg_pct}%")
+    }
+}
+
+priv struct MpEmptyPaths {
+    pub ref_path: str
+    pub actual_path: str
+    pub engine: str
+    pub reason: str
+}
+
+priv fn mp_empty_result(
+    c: ModParityCase,
+    status: str,
+    full_passed: Option<bool>,
+    crop_passed: Option<bool>,
+    meta: MpEmptyPaths,
+) -> ModParityCaseResult {
+    let ref_path: str = meta.ref_path
+    let actual_path: str = meta.actual_path
+    let engine: str = meta.engine
+    let reason: str = meta.reason
+    let reasons: Vec<str> = Vec.new<str>()
+    if reason.len() > 0u64 {
+        reasons.push(reason.clone())
+    }
+    ModParityCaseResult {
+        id: c.id.clone()
+        mod_name: c.mod_name.clone()
+        mc_version: c.mc_version.clone()
+        reference_mode: c.reference_mode.clone()
+        full_mae: .None
+        crop_mae: .None
+        full_changed_pct: .None
+        crop_changed_pct: .None
+        changed_pct: .None
+        full_max_channel_delta: .None
+        crop_max_channel_delta: .None
+        max_mae_full: c.max_mae_full
+        max_mae_crop: c.max_mae_crop
+        max_changed_pixel_pct: c.max_changed_pixel_pct
+        has_crop: c.has_crop
+        crop: c.crop
+        full_passed: full_passed
+        crop_passed: crop_passed
+        status: status.clone()
+        diff_path: ""
+        full_diff_path: ""
+        crop_diff_path: ""
+        ref_path: ref_path.clone()
+        actual_path: actual_path.clone()
+        engine: engine.clone()
+        failure_reasons: move reasons
+    }
+}
+
+/// Configuration options passed to `mod_parity_compare_cases`.
+pub struct ModParityCompareOptions {
+    /// Resolved path to the parity manifest being evaluated.
+    pub manifest_path: str
+    /// Directory containing upstream/reference PNG screenshots.
+    pub ref_dir: str
+    /// Directory containing Marrow actual PNG screenshots.
+    pub marrow_dir: str
+    /// Directory where 5x diff PNGs are written (empty uses system temp dir).
+    pub out_diffs: str
+    /// Repository root used to confine relative `golden_path` entries.
+    pub repo_root: str
+    /// When true, missing reference or actual frames yield exit code `2`.
+    pub strict: bool
+    /// When true, emit 5x diff PNGs even for passing cases.
+    pub always_diff: bool
+}
+
+/// Evaluates every selected parity case in-process using `compute_png_diff` and `crop_rgba_image`.
+pub fn mod_parity_compare_cases(
+    cases: [ModParityCase],
+    cfg: ModParityCompareOptions,
+) -> Result<ModParityReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let manifest_path: str = cfg.manifest_path
+    let repo_root: str = cfg.repo_root
+    let strict: bool = cfg.strict
+    let always_diff: bool = cfg.always_diff
+    let ref_dir: str = match mod_parity_resolve_input_dir(cfg.ref_dir, "reference directory") {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let marrow_dir: str = match mod_parity_resolve_input_dir(cfg.marrow_dir, "Marrow screenshot directory") {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let diff_dir_in: str = if cfg.out_diffs.len() > 0u64 {
+        cfg.out_diffs.clone()
+    } else {
+        pjoin(std.sys.temp_dir(), "marrow-parity-diffs")
+    }
+    let diff_dir: str = match mod_parity_resolve_output_dir(diff_dir_in, "diff output directory") {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(e.clone()),
+    }
+
+    let results: Vec<ModParityCaseResult> = Vec.with_capacity<ModParityCaseResult>(cases.len())
+    let pass_n: u64 = 0u64
+    let fail_n: u64 = 0u64
+    let mref_n: u64 = 0u64
+    let mact_n: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let c: ModParityCase = cases[i]
+        let ref_opt: Option<str> = match mp_find_reference_png(ref_dir, c, repo_root) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e.clone()),
+        }
+        let act_opt: Option<str> = match mp_find_case_png(marrow_dir, c, "Marrow PNG") {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e.clone()),
+        }
+        let ref_s: str = match ref_opt { .Some(p) => move p, .None => "" }
+        let act_s: str = match act_opt { .Some(p) => move p, .None => "" }
+
+        if ref_s.len() == 0u64 {
+            let exp_ref: str = if c.reference_mode == "golden" && c.golden_path.len() > 0u64 {
+                "${c.id}.png or ${c.golden_path}"
+            } else {
+                "${c.id}.png"
+            }
+            let msg: str = if act_s.len() == 0u64 {
+                "missing reference PNG (${exp_ref}) and Marrow PNG"
+            } else {
+                "missing reference PNG (${exp_ref})"
+            }
+            results.push(mp_empty_result(c, "MISSING_REF", .None, .None, MpEmptyPaths { ref_path: "", actual_path: act_s, engine: "", reason: msg }))
+            mref_n += 1u64
+            i += 1u64
+            continue
+        }
+        if act_s.len() == 0u64 {
+            results.push(mp_empty_result(c, "MISSING_ACTUAL", .None, .None, MpEmptyPaths { ref_path: ref_s, actual_path: "", engine: "", reason: "missing Marrow PNG (${c.id}.png)" }))
+            mact_n += 1u64
+            i += 1u64
+            continue
+        }
+
+        let full_diff_cand: str = match mod_parity_resolve_output_file("${c.id}-full-diff.png", "full diff PNG", diff_dir) {
+            .Ok(p) => move p,
+            .Err(e) => return .Err(e.clone()),
+        }
+        let crop_diff_cand: str = match mod_parity_resolve_output_file("${c.id}-crop-diff.png", "crop diff PNG", diff_dir) {
+            .Ok(p) => move p,
+            .Err(e) => return .Err(e.clone()),
+        }
+
+        let ref_img: image.RgbaImage = match parity_decode_png_file(ref_s) {
+            .Ok(img) => move img,
+            .Err(e) => {
+                let cp: Option<bool> = if c.has_crop { .Some(false) } else { .None }
+                results.push(mp_empty_result(c, "FAIL", .Some(false), cp, MpEmptyPaths { ref_path: ref_s, actual_path: act_s, engine: "marrow", reason: e }))
+                fail_n += 1u64
+                i += 1u64
+                continue
+            },
+        }
+        let act_img: image.RgbaImage = match parity_decode_png_file(act_s) {
+            .Ok(img) => move img,
+            .Err(e) => {
+                let cp: Option<bool> = if c.has_crop { .Some(false) } else { .None }
+                results.push(mp_empty_result(c, "FAIL", .Some(false), cp, MpEmptyPaths { ref_path: ref_s, actual_path: act_s, engine: "marrow", reason: e }))
+                fail_n += 1u64
+                i += 1u64
+                continue
+            },
+        }
+
+        let full_res: ModParityRegionDiff = match mp_diff_images(
+            act_img,
+            ref_img,
+            c.max_mae_full,
+            c.max_changed_pixel_pct,
+            full_diff_cand,
+            always_diff,
+        ) {
+            .Ok(r) => move r,
+            .Err(e) => {
+                let cp: Option<bool> = if c.has_crop { .Some(false) } else { .None }
+                results.push(mp_empty_result(c, "FAIL", .Some(false), cp, MpEmptyPaths { ref_path: ref_s, actual_path: act_s, engine: "marrow", reason: e }))
+                fail_n += 1u64
+                i += 1u64
+                continue
+            },
+        }
+
+        let reasons: Vec<str> = Vec.new<str>()
+        mp_record_failures("full", full_res, c.max_mae_full, c.max_changed_pixel_pct, mut reasons)
+        let full_ok: bool = !full_res.dimension_mismatch && full_res.mae_passed && full_res.changed_passed
+
+        let crop_mae: Option<f64> = .None
+        let crop_chg: Option<f64> = .None
+        let crop_delta: Option<u32> = .None
+        let crop_passed: Option<bool> = .None
+        let crop_diff_path: str = ""
+        let crop_ok_all: bool = true
+
+        if c.has_crop {
+            let ref_oob: Result<(), str> = mod_parity_validate_crop_in_bounds(ref_img.width, ref_img.height, c.crop)
+            let act_oob: Result<(), str> = mod_parity_validate_crop_in_bounds(act_img.width, act_img.height, c.crop)
+            let has_oob: bool = false
+            match ref_oob {
+                .Ok(()) => (),
+                .Err(e) => {
+                    reasons.push("crop(ref): ${e}")
+                    has_oob = true
+                },
+            }
+            match act_oob {
+                .Ok(()) => (),
+                .Err(e) => {
+                    reasons.push("crop(actual): ${e}")
+                    has_oob = true
+                },
+            }
+            if has_oob {
+                crop_passed = .Some(false)
+                crop_ok_all = false
+            } else if full_res.dimension_mismatch {
+                crop_passed = .Some(false)
+                crop_ok_all = false
+                reasons.push("crop: skipped due to full-frame dimension mismatch")
+            } else {
+                let ca: Result<(image.RgbaImage, CropRect), str> = crop_rgba_image(act_img, c.crop)
+                let cr: Result<(image.RgbaImage, CropRect), str> = crop_rgba_image(ref_img, c.crop)
+                match (ca, cr) {
+                    (.Ok((a_sub, _)), .Ok((r_sub, _))) => {
+                        match mp_diff_images(a_sub, r_sub, c.max_mae_crop, c.max_changed_pixel_pct, crop_diff_cand, always_diff) {
+                            .Ok(cres) => {
+                                mp_record_failures("crop", cres, c.max_mae_crop, c.max_changed_pixel_pct, mut reasons)
+                                let cok: bool = !cres.dimension_mismatch && cres.mae_passed && cres.changed_passed
+                                crop_mae = .Some(cres.mae)
+                                crop_chg = .Some(cres.changed_pct)
+                                crop_delta = .Some(cres.max_channel_delta)
+                                crop_passed = .Some(cok)
+                                crop_diff_path = cres.diff_path.clone()
+                                crop_ok_all = cok
+                            },
+                            .Err(e) => {
+                                reasons.push("crop: ${e}")
+                                crop_passed = .Some(false)
+                                crop_ok_all = false
+                            },
+                        }
+                    },
+                    (.Err(e), _) => {
+                        reasons.push("crop(actual): ${e}")
+                        crop_passed = .Some(false)
+                        crop_ok_all = false
+                    },
+                    (_, .Err(e)) => {
+                        reasons.push("crop(ref): ${e}")
+                        crop_passed = .Some(false)
+                        crop_ok_all = false
+                    },
+                }
+            }
+        }
+
+        let passed: bool = full_ok && crop_ok_all
+        let status: str = if passed { "PASS" } else { "FAIL" }
+        if passed { pass_n += 1u64 } else { fail_n += 1u64 }
+        let primary_diff: str = if crop_diff_path.len() > 0u64 && !crop_ok_all {
+            crop_diff_path.clone()
+        } else if full_res.diff_path.len() > 0u64 {
+            full_res.diff_path.clone()
+        } else {
+            crop_diff_path.clone()
+        }
+        let primary_chg: f64 = match crop_chg { .Some(v) => v, .None => full_res.changed_pct }
+
+        results.push(ModParityCaseResult {
+            id: c.id.clone()
+            mod_name: c.mod_name.clone()
+            mc_version: c.mc_version.clone()
+            reference_mode: c.reference_mode.clone()
+            full_mae: .Some(full_res.mae)
+            crop_mae: crop_mae
+            full_changed_pct: .Some(full_res.changed_pct)
+            crop_changed_pct: crop_chg
+            changed_pct: .Some(primary_chg)
+            full_max_channel_delta: .Some(full_res.max_channel_delta)
+            crop_max_channel_delta: crop_delta
+            max_mae_full: c.max_mae_full
+            max_mae_crop: c.max_mae_crop
+            max_changed_pixel_pct: c.max_changed_pixel_pct
+            has_crop: c.has_crop
+            crop: c.crop
+            full_passed: .Some(full_ok)
+            crop_passed: crop_passed
+            status: status
+            diff_path: move primary_diff
+            full_diff_path: full_res.diff_path.clone()
+            crop_diff_path: move crop_diff_path
+            ref_path: move ref_s
+            actual_path: move act_s
+            engine: "marrow"
+            failure_reasons: move reasons
+        })
+        i += 1u64
+    }
+
+    let total: u64 = results.len()
+    .Ok(ModParityReport {
+        version: 1u32
+        generated_at: std.time.format_rfc3339(std.sys.Clock.wall())
+        manifest_path: manifest_path.clone()
+        ref_dir: move ref_dir
+        marrow_dir: move marrow_dir
+        diff_dir: move diff_dir
+        engine: "marrow"
+        strict: strict
+        total: total
+        pass: pass_n
+        fail: fail_n
+        missing_ref: mref_n
+        missing_actual: mact_n
+        ok: total > 0u64 && pass_n == total
+        results: move results
+    })
+}
+
+/// Computes the canonical process exit code for a parity comparison report:
+/// `0` when all cases pass, `1` on failures (or missing frames without `--strict`),
+/// `2` on empty case sets or missing frames under `--strict`.
+pub fn mod_parity_exit_code(rep: ModParityReport) -> i32 {
+    if rep.total == 0u64 {
+        return 2i32
+    }
+    if rep.fail > 0u64 {
+        return 1i32
+    }
+    if rep.missing_ref > 0u64 || rep.missing_actual > 0u64 {
+        return if rep.strict { 2i32 } else { 1i32 }
+    }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Upstream JAR vs `.clot` content & MCNT parity (reuses `zip`, `pack`, `content`)
+// ---------------------------------------------------------------------------
+
+priv fn mp_entry_matches_mod(name: str, prefix: str, mod_filter: str) -> bool {
+    if !name.starts_with(prefix) {
+        return false
+    }
+    if mod_filter.len() == 0u64 {
+        return true
+    }
+    let rest: str = name[prefix.len()..name.len()]
+    rest.starts_with("${mod_filter}/")
+}
+
+/// Compares an upstream mod JAR against a compiled `.clot` bundle using `zip`,
+/// `pack`, and `content.ContentPackView` (models, textures, recipes, tags, locales,
+/// and `MCNT` 16-table counts).
+pub fn mod_parity_compare_pack(
+    jar_path_raw: str,
+    clot_path_raw: str,
+    mod_filter: str,
+) -> Result<ModParityPackCounts, str> needs { std.sys.Fs, std.sys.Env } {
+    let jar_path: str = match mod_parity_resolve_input_file(jar_path_raw, "upstream JAR", "") {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let clot_path: str = match mod_parity_resolve_input_file(clot_path_raw, "compiled .clot", "") {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let jar_bytes: Vec<u8> = match fs_read_bytes(jar_path) {
+        .Some(b) => move b,
+        .None => return .Err("Cannot read upstream JAR '${jar_path}'"),
+    }
+    let clot_bytes: Vec<u8> = match fs_read_bytes(clot_path) {
+        .Some(b) => move b,
+        .None => return .Err("Cannot read .clot '${clot_path}'"),
+    }
+    let arch: zip.ZipArchive = try {
+        zip.open_zip(jar_bytes.view_of(), MP_MAX_ZIP_ENTRIES, MP_MAX_ZIP_UNCOMP)?
+    } catch {
+        e => return .Err("Invalid or unsafe ZIP/JAR archive '${jar_path}': ${am_zip_err_tag(e)}"),
+    }
+    let notes: Vec<str> = Vec.new<str>()
+    match pack.verify_header(clot_bytes.view_of()) {
+        .Ok(()) => (),
+        .Err(e) => return .Err("Invalid .clot header '${clot_path}': ${format_clot_err(e)}"),
+    }
+    let digest_ok: bool = match pack.verify_digest(clot_bytes.view_of()) {
+        .Ok(()) => true,
+        .Err(e) => {
+            notes.push("clot digest mismatch: ${format_clot_err(e)}")
+            false
+        },
+    }
+
+    let jar_models: u64 = 0u64
+    let jar_textures: u64 = 0u64
+    let jar_recipes: u64 = 0u64
+    let jar_tags: u64 = 0u64
+    let jar_locales: u64 = 0u64
+    let missing_assets: Vec<str> = Vec.new<str>()
+
+    let ei: u64 = 0u64
+    while ei < arch.entries.len() {
+        let ent: zip.ZipEntry = arch.entries[ei]
+        if !ent.is_dir && !ent.is_symlink {
+            let nbytes: [u8] = zip.entry_name(jar_bytes.view_of(), ent)
+            if zip.is_safe_rel_path(nbytes) {
+                let name: str = slice_to_str_lossy(nbytes)
+                let check_asset: bool = false
+                if mp_entry_matches_mod(name, "assets/", mod_filter) {
+                    if name.contains("/models/") && name.ends_with(".json") {
+                        jar_models += 1u64
+                        check_asset = true
+                    } else if name.contains("/textures/") && name.ends_with(".png") {
+                        jar_textures += 1u64
+                        check_asset = true
+                    } else if name.contains("/lang/") && name.ends_with(".json") {
+                        jar_locales += 1u64
+                        check_asset = true
+                    }
+                } else if mp_entry_matches_mod(name, "data/", mod_filter) {
+                    if (name.contains("/recipe/") || name.contains("/recipes/")) && name.ends_with(".json") {
+                        jar_recipes += 1u64
+                    } else if name.contains("/tags/") && name.ends_with(".json") {
+                        jar_tags += 1u64
+                    }
+                }
+                if check_asset {
+                    // Convert `assets/<ns>/<rel>` -> `<ns>:<rel>` when looking up in VFS.
+                    let after: str = name[7u64..name.len()]
+                    let sl: u64 = 0u64
+                    while sl < after.len() && after.byte(sl) != '/' {
+                        sl += 1u64
+                    }
+                    if sl > 0u64 && sl + 1u64 < after.len() {
+                        let ns_path: str = "${after[0u64..sl]}:${after[sl + 1u64..after.len()]}"
+                        let found_ns: bool = pack.lookup_asset(clot_bytes.view_of(), ns_path) is .Some(_)
+                        let found_raw: bool = found_ns || (pack.lookup_asset(clot_bytes.view_of(), name) is .Some(_))
+                        if !found_raw && missing_assets.len() < 1000u64 {
+                            missing_assets.push(move ns_path)
+                        }
+                    }
+                }
+            }
+        }
+        ei += 1u64
+    }
+
+    let mcnt_tables: [u32; 16] = [0u32; 16]
+    let mcnt_total: u64 = 0u64
+    let sect_cnt: [u8] = pack.section_slice(clot_bytes.view_of(), pack.SECT_CONTENT_DEFS)
+    if sect_cnt.len() > 0u64 {
+        match content.ContentPackView.open(sect_cnt) {
+            .Ok(view) => {
+                let ti: u64 = 0u64
+                while ti < 16u64 {
+                    mcnt_tables[ti] = view.tab_count[ti]
+                    mcnt_total += view.tab_count[ti].to_u64()
+                    ti += 1u64
+                }
+            },
+            .Err(_) => notes.push("SECT_CONTENT_DEFS present but not a verified MCNT v1 blob"),
+        }
+    } else {
+        notes.push("SECT_CONTENT_DEFS is empty")
+    }
+
+    let ok: bool = digest_ok && missing_assets.len() == 0u64
+    .Ok(ModParityPackCounts {
+        ok: ok
+        mod_filter: mod_filter.clone()
+        jar_path: move jar_path
+        clot_path: move clot_path
+        jar_models: jar_models
+        jar_textures: jar_textures
+        jar_recipes: jar_recipes
+        jar_tags: jar_tags
+        jar_locales: jar_locales
+        clot_mods: pack.mod_count(clot_bytes.view_of())
+        clot_assets: pack.asset_count(clot_bytes.view_of())
+        clot_models: pack.section_elem_count(clot_bytes.view_of(), pack.SECT_MODELS_PACK)
+        clot_recipes: pack.section_elem_count(clot_bytes.view_of(), pack.SECT_RECIPE_GRAPH)
+        clot_locales: pack.section_elem_count(clot_bytes.view_of(), pack.SECT_LOCALIZATION)
+        clot_mcnt_total: mcnt_total
+        clot_mcnt_tables: mcnt_tables
+        missing_assets: move missing_assets
+        notes: move notes
+    })
+}
+
+// ---------------------------------------------------------------------------
+// JSON & Markdown formatting
+// ---------------------------------------------------------------------------
+
+priv fn mp_push_opt_u32(mut b: std.bytes.Bytes, v: Option<u32>) {
+    match v {
+        .Some(x) => b.push_str(fmt_u64(x.to_u64())),
+        .None => b.push_str("null"),
+    }
+}
+
+priv fn mp_fmt_opt_f64(v: Option<f64>, digits: u8, suffix: str) -> str {
+    match v {
+        .Some(x) => if std.f64.is_finite(x) { "${fmt_f64_n(x, digits)}${suffix}" } else { "-" },
+        .None => "-",
+    }
+}
+
+/// Formats a `ModParityReport` as deterministic RFC 8259 JSON.
+pub fn mod_parity_format_report_json(rep: ModParityReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"generated_at\":")
+    json_push_str(mut b, rep.generated_at)
+    b.push_str(",\"manifest\":")
+    json_push_str(mut b, rep.manifest_path)
+    b.push_str(",\"ref_dir\":")
+    json_push_str(mut b, rep.ref_dir)
+    b.push_str(",\"marrow_dir\":")
+    json_push_str(mut b, rep.marrow_dir)
+    b.push_str(",\"diff_dir\":")
+    json_push_str(mut b, rep.diff_dir)
+    b.push_str(",\"engine\":")
+    json_push_str(mut b, rep.engine)
+    b.push_str(",\"strict\":")
+    b.push_str(if rep.strict { "true" } else { "false" })
+    b.push_str(",\"summary\":{\"total\":${rep.total},\"pass\":${rep.pass},\"fail\":${rep.fail},\"missing_ref\":${rep.missing_ref},\"missing_actual\":${rep.missing_actual},\"ok\":")
+    b.push_str(if rep.ok { "true" } else { "false" })
+    b.push_str("},\"results\":[")
+    let i: u64 = 0u64
+    while i < rep.results.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let r: ModParityCaseResult = rep.results[i]
+        b.push_str("{\"id\":")
+        json_push_str(mut b, r.id)
+        b.push_str(",\"mod\":")
+        json_push_str(mut b, r.mod_name)
+        b.push_str(",\"mc_version\":")
+        json_push_str(mut b, r.mc_version)
+        b.push_str(",\"reference_mode\":")
+        json_push_str(mut b, r.reference_mode)
+        b.push_str(",\"full_mae\":")
+        parity_push_opt_f64(mut b, r.full_mae, 9u8)
+        b.push_str(",\"crop_mae\":")
+        parity_push_opt_f64(mut b, r.crop_mae, 9u8)
+        b.push_str(",\"full_changed_pct\":")
+        parity_push_opt_f64(mut b, r.full_changed_pct, 6u8)
+        b.push_str(",\"crop_changed_pct\":")
+        parity_push_opt_f64(mut b, r.crop_changed_pct, 6u8)
+        b.push_str(",\"changed_pct\":")
+        parity_push_opt_f64(mut b, r.changed_pct, 6u8)
+        b.push_str(",\"full_max_channel_delta\":")
+        mp_push_opt_u32(mut b, r.full_max_channel_delta)
+        b.push_str(",\"crop_max_channel_delta\":")
+        mp_push_opt_u32(mut b, r.crop_max_channel_delta)
+        b.push_str(",\"max_mae_full\":")
+        json_push_f64(mut b, r.max_mae_full, 6u8)
+        b.push_str(",\"max_mae_crop\":")
+        json_push_f64(mut b, r.max_mae_crop, 6u8)
+        b.push_str(",\"max_changed_pixel_pct\":")
+        json_push_f64(mut b, r.max_changed_pixel_pct, 4u8)
+        b.push_str(",\"crop\":")
+        if r.has_crop {
+            b.push_str("[${r.crop.x},${r.crop.y},${r.crop.w},${r.crop.h}]")
+        } else {
+            b.push_str("null")
+        }
+        b.push_str(",\"full_passed\":")
+        parity_push_opt_bool(mut b, r.full_passed)
+        b.push_str(",\"crop_passed\":")
+        parity_push_opt_bool(mut b, r.crop_passed)
+        b.push_str(",\"status\":")
+        json_push_str(mut b, r.status)
+        b.push_str(",\"diff_path\":")
+        parity_push_opt_nonempty_str(mut b, r.diff_path)
+        b.push_str(",\"full_diff_path\":")
+        parity_push_opt_nonempty_str(mut b, r.full_diff_path)
+        b.push_str(",\"crop_diff_path\":")
+        parity_push_opt_nonempty_str(mut b, r.crop_diff_path)
+        b.push_str(",\"ref_path\":")
+        parity_push_opt_nonempty_str(mut b, r.ref_path)
+        b.push_str(",\"actual_path\":")
+        parity_push_opt_nonempty_str(mut b, r.actual_path)
+        b.push_str(",\"engine\":")
+        parity_push_opt_nonempty_str(mut b, r.engine)
+        b.push_str(",\"failure_reasons\":[")
+        let ri: u64 = 0u64
+        while ri < r.failure_reasons.len() {
+            if ri > 0u64 { b.push_byte(',') }
+            json_push_str(mut b, r.failure_reasons[ri])
+            ri += 1u64
+        }
+        b.push_str("]}")
+        i += 1u64
+    }
+    b.push_str("]}")
+    bytes_to_str_lossy(b)
+}
+
+/// Formats a `ModParityReport` as a GitHub-flavored Markdown summary table.
+pub fn mod_parity_format_report_md(rep: ModParityReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let badge: str = if rep.ok { "PASS" } else { "FAIL" }
+    b.push_str("# Marrow 1:1 Pixel-Diff Parity Report\n\n")
+    b.push_str("- Status: **${badge}** (${rep.pass}/${rep.total} pass, ${rep.fail} fail, ${rep.missing_ref} missing ref, ${rep.missing_actual} missing actual)\n")
+    b.push_str("- Engine: `${rep.engine}` | Strict: `${if rep.strict { "true" } else { "false" }}`\n")
+    b.push_str("- Reference dir: `${rep.ref_dir}`\n")
+    b.push_str("- Marrow dir: `${rep.marrow_dir}`\n\n")
+    b.push_str("| Case | Mod | MC | Full MAE | Crop MAE | Changed % | Max Crop | Status | Diff |\n")
+    b.push_str("|---|---|---|---:|---:|---:|---:|---|---|\n")
+    let has_fail: bool = false
+    let i: u64 = 0u64
+    while i < rep.results.len() {
+        let r: ModParityCaseResult = rep.results[i]
+        if r.status != "PASS" { has_fail = true }
+        let diff_cell: str = if r.diff_path.len() > 0u64 { "`${pbase(r.diff_path)}`" } else { "-" }
+        let fmae: str = mp_fmt_opt_f64(r.full_mae, 6u8, "")
+        let cmae: str = mp_fmt_opt_f64(r.crop_mae, 6u8, "")
+        let chg: str = mp_fmt_opt_f64(r.changed_pct, 4u8, "%")
+        let mc: str = fmt_f64_n(r.max_mae_crop, 4u8)
+        b.push_str("| `${r.id}` | ${r.mod_name} | ${r.mc_version} | ${fmae} | ${cmae} | ${chg} | ${mc} | ${r.status} | ${diff_cell} |\n")
+        i += 1u64
+    }
+    if has_fail {
+        b.push_str("\n## Details\n\n")
+        let j: u64 = 0u64
+        while j < rep.results.len() {
+            let r: ModParityCaseResult = rep.results[j]
+            if r.status != "PASS" {
+                b.push_str("- `${r.id}` (${r.status}): ")
+                let k: u64 = 0u64
+                while k < r.failure_reasons.len() {
+                    if k > 0u64 { b.push_str("; ") }
+                    b.push_str(r.failure_reasons[k])
+                    k += 1u64
+                }
+                b.push_byte('\n')
+            }
+            j += 1u64
+        }
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn mp_format_pack_json(pc: ModParityPackCounts) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":")
+    b.push_str(if pc.ok { "true" } else { "false" })
+    b.push_str(",\"mod_filter\":")
+    parity_push_opt_nonempty_str(mut b, pc.mod_filter)
+    b.push_str(",\"jar\":")
+    json_push_str(mut b, pc.jar_path)
+    b.push_str(",\"clot\":")
+    json_push_str(mut b, pc.clot_path)
+    b.push_str(",\"jar_counts\":{\"models\":${pc.jar_models},\"textures\":${pc.jar_textures},\"recipes\":${pc.jar_recipes},\"tags\":${pc.jar_tags},\"locales\":${pc.jar_locales}}")
+    b.push_str(",\"clot_counts\":{\"mods\":${pc.clot_mods},\"assets\":${pc.clot_assets},\"models\":${pc.clot_models},\"recipes\":${pc.clot_recipes},\"locales\":${pc.clot_locales},\"mcnt_total\":${pc.clot_mcnt_total},\"mcnt_tables\":[")
+    let ti: u64 = 0u64
+    while ti < 16u64 {
+        if ti > 0u64 { b.push_byte(',') }
+        b.push_str(fmt_u64(pc.clot_mcnt_tables[ti].to_u64()))
+        ti += 1u64
+    }
+    b.push_str("]},\"missing_assets\":[")
+    let mi: u64 = 0u64
+    while mi < pc.missing_assets.len() {
+        if mi > 0u64 { b.push_byte(',') }
+        json_push_str(mut b, pc.missing_assets[mi])
+        mi += 1u64
+    }
+    b.push_str("],\"notes\":[")
+    let ni: u64 = 0u64
+    while ni < pc.notes.len() {
+        if ni > 0u64 { b.push_byte(',') }
+        json_push_str(mut b, pc.notes[ni])
+        ni += 1u64
+    }
+    b.push_str("]}")
+    bytes_to_str_lossy(b)
+}
+
+priv fn mp_case_list_status(
+    c: ModParityCase,
+    ref_dir: str,
+    repo_root: str,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    if ref_dir.len() > 0u64 {
+        match mp_find_reference_png(ref_dir, c, repo_root) {
+            .Ok(.Some(_)) => "PRESENT",
+            _ => "MISSING_REF",
+        }
+    } else if c.reference_mode == "golden" {
+        match mod_parity_resolve_golden_png(c, repo_root) {
+            .Ok(.Some(_)) => "GOLDEN_OK",
+            _ => "GOLDEN_MISSING",
+        }
+    } else {
+        "UNSET_REF_DIR"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline 153-check self-test (ported from `tests/e2e/mod_parity.ts`)
+// ---------------------------------------------------------------------------
+
+priv fn mp_make_pattern(w: u32, h: u32) -> image.RgbaImage {
+    let total: u64 = w.to_u64() * h.to_u64() * 4u64
+    let px: Vec<u8> = Vec.with_capacity<u8>(total)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            px.push(((x * 3u32 + y * 5u32) % 200u32).to_u8())
+            px.push(((x * 7u32 + y * 2u32) % 200u32).to_u8())
+            px.push(((x * 11u32 + y * 13u32) % 200u32).to_u8())
+            px.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    image.RgbaImage { width: w, height: h, pixels: move px }
+}
+
+priv fn mp_draw_box(mut img: image.RgbaImage, bx: u32, by: u32, bw: u32, bh: u32, r: u8, g: u8, b: u8) {
+    let y: u32 = by
+    while y < by + bh && y < img.height {
+        let x: u32 = bx
+        while x < bx + bw && x < img.width {
+            let off: u64 = (y.to_u64() * img.width.to_u64() + x.to_u64()) * 4u64
+            img.pixels[off] = r
+            img.pixels[off + 1u64] = g
+            img.pixels[off + 2u64] = b
+            img.pixels[off + 3u64] = 255u8
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+priv fn mp_write_png(path: str, img: image.RgbaImage) -> bool needs { std.sys.Fs } {
+    let enc: Vec<u8> = image.encode_png_rgba8(img.width, img.height, img.pixels.view_of(), false)
+    fs_write_bytes(path, enc.view_of())
+}
+
+priv fn mp_extract_quoted_after(src: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let s: [u8] = src
+    let p: [u8] = prefix
+    let sn: u64 = s.len()
+    let pn: u64 = p.len()
+    if pn == 0u64 || sn <= pn {
+        return out
+    }
+    let i: u64 = 0u64
+    while i + pn < sn {
+        let ok: bool = true
+        let k: u64 = 0u64
+        while k < pn {
+            if s[i + k] != p[k] {
+                ok = false
+                break
+            }
+            k += 1u64
+        }
+        if ok {
+            let q: u64 = i + pn
+            let end: u64 = q
+            while end < sn && s[end] != '"' {
+                end += 1u64
+            }
+            if end > q && end < sn {
+                let tok: str = src[q..end].clone()
+                if mp_is_act_type_ident(tok) && !str_vec_contains(out, tok) {
+                    out.push(move tok)
+                }
+            }
+            i = end + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn mp_find_sub(hay: str, needle: str) -> Option<u64> {
+    let h: [u8] = hay
+    let w: [u8] = needle
+    if w.len() == 0u64 || h.len() < w.len() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + w.len() <= h.len() {
+        let ok: bool = true
+        let k: u64 = 0u64
+        while k < w.len() {
+            if h[i + k] != w[k] {
+                ok = false
+                break
+            }
+            k += 1u64
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mp_st_fail(checks: u64, mcases: u64, msg: str) -> ModParitySelfTestResult {
+    ModParitySelfTestResult { ok: false, checks: checks, manifest_cases: mcases, engine: "marrow", error: msg.clone() }
+}
+
+priv fn mp_find_case(cases: [ModParityCase], id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < cases.len() {
+        if cases[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mp_find_result(res: [ModParityCaseResult], id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < res.len() {
+        if res[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mp_case_has_cmd(c: ModParityCase, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < c.steps.len() {
+        if c.steps[i].act_type == "cmd" && c.steps[i].cmd_text.contains(needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mp_mk_synth_case(
+    id: str,
+    crop: CropRect,
+    max_chg: f64,
+    ref_mode: str,
+    golden_path: str,
+) -> ModParityCase {
+    ModParityCase {
+        id: id.clone()
+        mod_name: "selftest"
+        kind: "gui"
+        title: ""
+        description: ""
+        reference_mode: ref_mode.clone()
+        ref_status: ""
+        golden_path: golden_path.clone()
+        mc_version: "1.21.1"
+        mc_versions: Vec.new<str>()
+        seed: ""
+        has_viewport: false
+        viewport_w: 64u32
+        viewport_h: 64u32
+        has_gui_scale: false
+        gui_scale: 2u32
+        camera: mp_empty_camera()
+        has_crop: true
+        crop: crop
+        max_mae_full: DEFAULT_PARITY_MAX_MAE_FULL
+        max_mae_crop: DEFAULT_PARITY_MAX_MAE_CROP
+        max_changed_pixel_pct: max_chg
+        has_setup: false
+        setup: ""
+        has_steps: false
+        steps: Vec.new<ModParityStep>()
+        has_assertions: false
+        assertions: Vec.new<ModParityAssertion>()
+    }
+}
+
+priv fn mp_expect_err_str<T>(r: Result<T, str>, needle: str, label: str, mut checks: u64) -> Option<str> {
+    match r {
+        .Ok(_) => .Some("expected error for ${label}"),
+        .Err(msg) => {
+            if !prim.ascii_to_lower(msg).contains(prim.ascii_to_lower(needle)) {
+                .Some("${label}: error '${msg}' did not contain '${needle}'")
+            } else {
+                checks += 1u64
+                .None
+            }
+        },
+    }
+}
+
+/// Runs the full offline parity harness self-test (`>= 153` checks on the full checkout).
+/// Cleans up its temporary scratch directory via `defer`.
+pub fn mod_parity_run_self_test(
+    cases_path: str,
+    repo_root: str,
+) -> ModParitySelfTestResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let checks: u64 = 0u64
+    let eff_root: str = if repo_root.len() > 0u64 { repo_root.clone() } else { resolve_abs_path(".") }
+    let eff_cases: str = if cases_path.len() > 0u64 { cases_path.clone() } else { DEFAULT_PARITY_CASES_PATH }
+    let (loaded_path, manifest) = match mod_parity_load_manifest(eff_cases, eff_root) {
+        .Ok(pair) => move pair,
+        .Err(e) => return mp_st_fail(checks, 0u64, e),
+    }
+    let mcases: u64 = manifest.cases.len()
+    let raw_txt: str = match fs_read_text(loaded_path) {
+        .Some(t) => move t,
+        .None => return mp_st_fail(checks, mcases, "cannot re-read manifest"),
+    }
+    if sw_contains_em_dash(raw_txt) {
+        return mp_st_fail(checks, mcases, "parity_cases.json contains forbidden em dash")
+    }
+    if mp_contains_word_ci(raw_txt, "todo")
+        || mp_contains_word_ci(raw_txt, "fixme")
+        || mp_contains_word_ci(raw_txt, "placeholder")
+    {
+        return mp_st_fail(checks, mcases, "parity_cases.json contains TODO/FIXME/placeholder")
+    }
+    if sw_contains_hardcoded_users_path(raw_txt) {
+        return mp_st_fail(checks, mcases, "parity_cases.json contains hardcoded user path")
+    }
+    let d: ModParityDefaults = manifest.defaults
+    if d.seed != MOD_PARITY_CANONICAL_SEED
+        || d.width != MOD_PARITY_CANONICAL_WIDTH
+        || d.height != MOD_PARITY_CANONICAL_HEIGHT
+        || d.gui_scale != MOD_PARITY_CANONICAL_GUI_SCALE
+        || d.time != 6000u32
+        || d.weather != "clear"
+        || !d.has_env_null_audio
+        || !d.has_options
+    {
+        return mp_st_fail(checks, mcases, "manifest defaults mismatch")
+    }
+    let om: Option<str> = mp_kv_get(d.options.view_of(), "soundCategory_master")
+    let on: Option<str> = mp_kv_get(d.options.view_of(), "narrator")
+    let ot: Option<str> = mp_kv_get(d.options.view_of(), "tutorialStep")
+    let om_ok: bool = match om { .Some(v) => v == "0" || v == "0.0", .None => false }
+    let on_ok: bool = match on { .Some(v) => v == "0", .None => false }
+    let ot_ok: bool = match ot { .Some(v) => v == "none", .None => false }
+    if !om_ok || !on_ok || !ot_ok {
+        return mp_st_fail(checks, mcases, "manifest defaults.options missing muted keys")
+    }
+    if mcases != 29u64 {
+        return mp_st_fail(checks, mcases, "expected 29 manifest cases, got ${mcases}")
+    }
+    checks += 12u64
+
+    // Cross-check action verbs and state_eq fields directly against packages/agent/agent/{lib,bot_media}.blood.
+    let agent_lib: str = pjoin(eff_root, "packages/agent/agent/lib.blood")
+    let bot_media: str = pjoin(eff_root, "packages/agent/agent/bot_media.blood")
+    match (fs_read_text(agent_lib), fs_read_text(bot_media)) {
+        (.Some(lib_src), .Some(bm_src)) => {
+            let pa_s: Option<u64> = mp_find_sub(lib_src, "fn parse_action_bytes")
+            let pa_e: Option<u64> = mp_find_sub(lib_src, "fn apply_action")
+            let bm_s: Option<u64> = mp_find_sub(bm_src, "fn dispatch_world_act")
+            let bm_e: Option<u64> = mp_find_sub(bm_src, "fn encode_events_json")
+            let sf_s: Option<u64> = mp_find_sub(lib_src, "fn state_field_equals")
+            let sf_e: Option<u64> = mp_find_sub(lib_src, "fn is_server_idle")
+            match (pa_s, pa_e, bm_s, bm_e, sf_s, sf_e) {
+                (.Some(a0), .Some(a1), .Some(b0), .Some(b1), .Some(s0), .Some(s1)) => {
+                    if a1 <= a0 || b1 <= b0 || s1 <= s0 {
+                        return mp_st_fail(checks, mcases, "invalid agent source slice bounds")
+                    }
+                    let core_v: Vec<str> = mp_extract_quoted_after(lib_src[a0..a1], "if kind == \"")
+                    let bot_v: Vec<str> = mp_extract_quoted_after(bm_src[b0..b1], "if kind == \"")
+                    let all_v: Vec<str> = core_v.clone()
+                    let bi: u64 = 0u64
+                    while bi < bot_v.len() {
+                        if !str_vec_contains(all_v, bot_v[bi]) { all_v.push(bot_v[bi].clone()) }
+                        bi += 1u64
+                    }
+                    let want_v: Vec<str> = mp_valid_act_verbs()
+                    if all_v.len() != want_v.len() {
+                        return mp_st_fail(checks, mcases, "action verb count mismatch: cli=${want_v.len()} agent=${all_v.len()}")
+                    }
+                    let vi: u64 = 0u64
+                    while vi < want_v.len() {
+                        if !str_vec_contains(all_v, want_v[vi]) {
+                            return mp_st_fail(checks, mcases, "action verb '${want_v[vi]}' missing from agent")
+                        }
+                        vi += 1u64
+                    }
+                    let all_f: Vec<str> = mp_extract_quoted_after(lib_src[s0..s1], "field == \"")
+                    let want_f: Vec<str> = mp_valid_state_fields()
+                    if all_f.len() != want_f.len() {
+                        return mp_st_fail(checks, mcases, "state field count mismatch: cli=${want_f.len()} agent=${all_f.len()}")
+                    }
+                    let fi: u64 = 0u64
+                    while fi < want_f.len() {
+                        if !str_vec_contains(all_f, want_f[fi]) {
+                            return mp_st_fail(checks, mcases, "state field '${want_f[fi]}' missing from agent")
+                        }
+                        fi += 1u64
+                    }
+                    checks += 4u64
+                },
+                _ => return mp_st_fail(checks, mcases, "failed to locate agent parser functions"),
+            }
+        },
+        _ => (),
+    }
+
+    let req_ids: [str; 29] = [
+        "vanilla_title_26_1_2", "vanilla_title_1_21_1", "vanilla_hud_26_1_2", "vanilla_hud_1_21_1",
+        "laser_node_3d", "laser_node_3d_angle2", "laser_connector_3d", "laser_connector_adv_3d",
+        "laser_node_gui_north", "laser_card_item_gui", "laser_beams_occluded",
+        "alloy_smelter_3d", "alloy_smelter_gui", "sag_mill_gui", "conduit_bundle_3d",
+        "xp_obelisk_3d", "travel_anchor_3d",
+        "controller_3d", "grid_3d", "grid_gui", "disk_drive_3d", "cable_6way_3d",
+        "enrichment_chamber_3d", "enrichment_chamber_gui", "metallurgic_infuser_gui",
+        "energy_cube_3d", "universal_cable_3d",
+        "jei_overlay_grid", "jei_recipe_lookup_gui",
+    ]
+    let ri: u64 = 0u64
+    while ri < 29u64 {
+        if mp_find_case(manifest.cases.view_of(), req_ids[ri]) is .None {
+            return mp_st_fail(checks, mcases, "manifest missing required case '${req_ids[ri]}'")
+        }
+        ri += 1u64
+    }
+    let c_van: u64 = 0u64
+    let c_las: u64 = 0u64
+    let c_eio: u64 = 0u64
+    let c_rs2: u64 = 0u64
+    let c_mek: u64 = 0u64
+    let c_jei: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < mcases {
+        let mn: str = manifest.cases[ci].mod_name
+        if mn == "vanilla" { c_van += 1u64 }
+        else if mn == "laserio" { c_las += 1u64 }
+        else if mn == "enderio" { c_eio += 1u64 }
+        else if mn == "refinedstorage" { c_rs2 += 1u64 }
+        else if mn == "mekanism" { c_mek += 1u64 }
+        else if mn == "jei" { c_jei += 1u64 }
+        ci += 1u64
+    }
+    if c_van != 4u64 || c_las != 7u64 || c_eio != 6u64 || c_rs2 != 5u64 || c_mek != 5u64 || c_jei != 2u64 {
+        return mp_st_fail(checks, mcases, "unexpected per-mod case counts")
+    }
+    let pre_floor: bool = false
+    let pi: u64 = 0u64
+    while pi < manifest.preamble.len() {
+        let ps: ModParityStep = manifest.preamble[pi]
+        if ps.act_type == "cmd" && ps.cmd_text.contains("/fill -16 63 -16 16 63 16") {
+            pre_floor = true
+        }
+        pi += 1u64
+    }
+    if !manifest.has_preamble || !pre_floor {
+        return mp_st_fail(checks, mcases, "shared preamble missing y=63 arena floor")
+    }
+
+    // Per-case invariant checks (29 cases).
+    let k: u64 = 0u64
+    while k < mcases {
+        let c: ModParityCase = manifest.cases[k]
+        if c.max_mae_full > DEFAULT_PARITY_MAX_MAE_FULL || c.max_mae_crop > DEFAULT_PARITY_MAX_MAE_CROP || c.max_changed_pixel_pct > MOD_PARITY_DEFAULT_MAX_CHANGED_PCT {
+            return mp_st_fail(checks, mcases, "${c.id}: threshold exceeds canonical cap")
+        }
+        if c.seed != MOD_PARITY_CANONICAL_SEED_HEX
+            || !c.has_viewport || c.viewport_w != 1280u32 || c.viewport_h != 720u32
+            || !c.has_gui_scale || c.gui_scale != 2u32
+            || !c.has_crop || !c.has_steps || c.has_setup || !c.has_assertions
+        {
+            return mp_st_fail(checks, mcases, "${c.id}: missing canonical metadata or steps")
+        }
+        let exp_rs: str = if c.reference_mode == "golden" {
+            if c.golden_path.len() > 0u64 { "golden_present" } else { "missing_golden" }
+        } else if c.mod_name == "refinedstorage" {
+            "missing_upstream_jar"
+        } else {
+            "jar_present"
+        }
+        if c.ref_status != exp_rs {
+            return mp_st_fail(checks, mcases, "${c.id}: expected ref_status '${exp_rs}', got '${c.ref_status}'")
+        }
+        let shot_idx: Option<u64> = .None
+        let has_tp: bool = false
+        let tpx: f64 = 0.0f64
+        let tpy: f64 = 0.0f64
+        let tpz: f64 = 0.0f64
+        let has_tree_before: bool = false
+        let has_esc_after: bool = false
+        let si: u64 = 0u64
+        while si < c.steps.len() {
+            let st: ModParityStep = c.steps[si]
+            if st.method == "GET" && st.path.starts_with("/screenshot") && st.save == "${c.id}.png" {
+                if shot_idx is .None { shot_idx = .Some(si) }
+            }
+            if st.act_type == "teleport" && st.has_pos {
+                has_tp = true
+                tpx = st.pos_x
+                tpy = st.pos_y
+                tpz = st.pos_z
+            } else if (st.act_type == "interact" || st.act_type == "place") && st.has_pos {
+                if !has_tp {
+                    return mp_st_fail(checks, mcases, "${c.id}: ${st.act_type} must follow teleport")
+                }
+                let dx: f64 = st.pos_x + 0.5f64 - tpx
+                let dy: f64 = st.pos_y + 0.5f64 - (tpy + MOD_PARITY_EYE_HEIGHT)
+                let dz: f64 = st.pos_z + 0.5f64 - tpz
+                let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                if dist >= MOD_PARITY_MAX_REACH {
+                    return mp_st_fail(checks, mcases, "${c.id}: ${st.act_type} reach exceeds 4.5 blocks")
+                }
+            }
+            if st.path == "/wait" && st.tree_has.len() > 0u64 && shot_idx is .None {
+                has_tree_before = true
+            }
+            if st.act_type == "key" && st.key_name == "Escape" && shot_idx is .Some(_) {
+                has_esc_after = true
+            }
+            si += 1u64
+        }
+        if shot_idx is .None {
+            return mp_st_fail(checks, mcases, "${c.id}: missing GET /screenshot saving '${c.id}.png'")
+        }
+        if c.kind == "gui" && c.mod_name != "vanilla" && (!has_tree_before || !has_esc_after) {
+            return mp_st_fail(checks, mcases, "${c.id}: GUI case must wait for tree_has and close with Escape")
+        }
+        let has_trap0: bool = false
+        let has_px_nz: bool = false
+        let has_mod_node: bool = false
+        let ai: u64 = 0u64
+        while ai < c.assertions.len() {
+            let a: ModParityAssertion = c.assertions[ai]
+            if a.kind == "state_eq" && a.field == "trap_count" && a.is_zero_int { has_trap0 = true }
+            if a.kind == "pixel_bounds_nonzero" { has_px_nz = true }
+            if a.kind == "tree_node" && a.node_id.starts_with("mod:${c.mod_name}/") && a.nonzero_bounds { has_mod_node = true }
+            ai += 1u64
+        }
+        if !has_trap0 || !has_px_nz {
+            return mp_st_fail(checks, mcases, "${c.id}: missing trap_count==0 or pixel_bounds_nonzero assertion")
+        }
+        if c.kind == "gui" && c.mod_name != "vanilla" && !has_mod_node {
+            return mp_st_fail(checks, mcases, "${c.id}: GUI case missing mod tree_node assertion")
+        }
+        checks += 1u64
+        k += 1u64
+    }
+
+    // Specific Wave 4B & vanilla step invariants.
+    let .Some(i_lc) = mp_find_case(manifest.cases.view_of(), "laser_connector_3d") else { return mp_st_fail(checks, mcases, "missing laser_connector_3d") }
+    let .Some(i_lca) = mp_find_case(manifest.cases.view_of(), "laser_connector_adv_3d") else { return mp_st_fail(checks, mcases, "missing laser_connector_adv_3d") }
+    let .Some(i_a2) = mp_find_case(manifest.cases.view_of(), "laser_node_3d_angle2") else { return mp_st_fail(checks, mcases, "missing laser_node_3d_angle2") }
+    let .Some(i_cab) = mp_find_case(manifest.cases.view_of(), "cable_6way_3d") else { return mp_st_fail(checks, mcases, "missing cable_6way_3d") }
+    let .Some(i_con) = mp_find_case(manifest.cases.view_of(), "conduit_bundle_3d") else { return mp_st_fail(checks, mcases, "missing conduit_bundle_3d") }
+    let .Some(i_lng) = mp_find_case(manifest.cases.view_of(), "laser_node_gui_north") else { return mp_st_fail(checks, mcases, "missing laser_node_gui_north") }
+    let .Some(i_lcg) = mp_find_case(manifest.cases.view_of(), "laser_card_item_gui") else { return mp_st_fail(checks, mcases, "missing laser_card_item_gui") }
+    let .Some(i_jog) = mp_find_case(manifest.cases.view_of(), "jei_overlay_grid") else { return mp_st_fail(checks, mcases, "missing jei_overlay_grid") }
+    let .Some(i_jrg) = mp_find_case(manifest.cases.view_of(), "jei_recipe_lookup_gui") else { return mp_st_fail(checks, mcases, "missing jei_recipe_lookup_gui") }
+    if !mp_case_has_cmd(manifest.cases[i_lc], "laserio:laser_connector[facing=down]")
+        || mp_case_has_cmd(manifest.cases[i_lc], "facing=up")
+        || !mp_case_has_cmd(manifest.cases[i_lca], "laserio:laser_connector_advanced[facing=down]")
+        || mp_case_has_cmd(manifest.cases[i_lca], "facing=up")
+    {
+        return mp_st_fail(checks, mcases, "laser connector facing=down invariant failed")
+    }
+    if !mp_case_has_cmd(manifest.cases[i_a2], "generic.gravity base set 0")
+        || !mp_case_has_cmd(manifest.cases[i_a2], "generic.gravity base set 0.08")
+        || !mp_case_has_cmd(manifest.cases[i_cab], "/setblock 0 63 2 minecraft:grass_block replace")
+        || !mp_case_has_cmd(manifest.cases[i_con], "enderio:item_conduit")
+        || !mp_case_has_cmd(manifest.cases[i_con], "enderio:energy_conduit")
+        || !mp_case_has_cmd(manifest.cases[i_con], "enderio:fluid_conduit")
+        || !mp_case_has_cmd(manifest.cases[i_con], "enderio:redstone_conduit")
+    {
+        return mp_st_fail(checks, mcases, "Wave 4B step invariant failed")
+    }
+    let cr_lng: CropRect = manifest.cases[i_lng].crop
+    let cr_lcg: CropRect = manifest.cases[i_lcg].crop
+    let cr_jog: CropRect = manifest.cases[i_jog].crop
+    let cr_jrg: CropRect = manifest.cases[i_jrg].crop
+    if cr_lng.x != 264u32 || cr_lng.y != 140u32 || cr_lng.w != 552u32 || cr_lng.h != 404u32
+        || cr_lcg.x != 414u32 || cr_lcg.y != 178u32 || cr_lcg.w != 402u32 || cr_lcg.h != 364u32
+        || cr_jog.x != 916u32 || cr_jog.y != 8u32 || cr_jog.w != 356u32 || cr_jog.h != 704u32
+        || cr_jrg.x != 398u32 || cr_jrg.y != 48u32 || cr_jrg.w != 440u32 || cr_jrg.h != 646u32
+    {
+        return mp_st_fail(checks, mcases, "GUI crop rect invariant mismatch")
+    }
+    checks += 26u64
+
+    // Scratch workspace for synthetic diff + schema checks.
+    let work_dir: str = temp_stage_dir("parity-st", std.sys.Clock.now())
+    if !fs_mkdir_all(work_dir) {
+        return mp_st_fail(checks, mcases, "cannot create temp dir '${work_dir}'")
+    }
+    defer fs_remove_tree_quiet(work_dir)
+
+    let ref_dir: str = pjoin(work_dir, "ref")
+    let act_dir: str = pjoin(work_dir, "act")
+    let diff_dir: str = pjoin(work_dir, "diffs")
+    let _ = fs_mkdir_all(ref_dir)
+    let _ = fs_mkdir_all(act_dir)
+    let _ = fs_mkdir_all(diff_dir)
+
+    // Path safety checks (12 checks).
+    if mp_expect_err_str(mod_parity_check_path_syntax("../escape.png", "p", false), "traversal", "rel ..", mut checks) is .Some(e) { return mp_st_fail(checks, mcases, e) }
+    if mp_expect_err_str(mod_parity_check_path_syntax("a/b/../../c.png", "p", false), "traversal", "embed ..", mut checks) is .Some(e) { return mp_st_fail(checks, mcases, e) }
+    if mp_expect_err_str(mod_parity_check_path_syntax("a\x01b.png", "p", false), "control", "ctrl byte", mut checks) is .Some(e) { return mp_st_fail(checks, mcases, e) }
+    if mp_expect_err_str(mod_parity_check_path_syntax("", "p", false), "non-empty", "empty", mut checks) is .Some(e) { return mp_st_fail(checks, mcases, e) }
+    if mp_expect_err_str(mod_parity_check_path_syntax("\\\\server\\share\\a.png", "p", false), "unc", "UNC", mut checks) is .Some(e) { return mp_st_fail(checks, mcases, e) }
+    if mp_expect_err_str(mod_parity_check_path_syntax("C:rel.png", "p", false), "drive-relative", "drive-rel", mut checks) is .Some(e) { return mp_st_fail(checks, mcases, e) }
+    if mp_expect_err_str(mod_parity_check_path_syntax("C:\\tmp\\a.png:ads", "p", false), "unexpected ':'", "ADS", mut checks) is .Some(e) { return mp_st_fail(checks, mcases, e) }
+    if parse_crop_rect("0,0,0,10") is .Ok(_) || parse_crop_rect("-1,0,10,10") is .Ok(_) {
+        return mp_st_fail(checks, mcases, "parse_crop_rect must reject zero/negative")
+    }
+    checks += 2u64
+    if mp_expect_err_str(mod_parity_resolve_output_file("../escape.png", "out", diff_dir), "traversal", "write ..", mut checks) is .Some(e) { return mp_st_fail(checks, mcases, e) }
+    if mp_expect_err_str(mod_parity_resolve_output_file("subdir/", "out", diff_dir), "not a directory", "write slash", mut checks) is .Some(e) { return mp_st_fail(checks, mcases, e) }
+    let ex_sub: str = pjoin(diff_dir, "existing-dir")
+    let _ = fs_mkdir_all(ex_sub)
+    if mp_expect_err_str(mod_parity_resolve_output_file("existing-dir", "out", diff_dir), "existing directory", "write dir", mut checks) is .Some(e) { return mp_st_fail(checks, mcases, e) }
+
+    // Dual manifest (steps + legacy setup) & 18 schema rejections.
+    let def_json: str = "{\"seed\":120265299357559,\"width\":1280,\"height\":720,\"guiScale\":2,\"time\":6000,\"weather\":\"clear\",\"max_mae_full\":0.002,\"max_mae_crop\":0.001,\"max_changed_pixel_pct\":0.5}"
+    let base_case: str = "\"id\":\"bad_case\",\"mod\":\"laserio\",\"reference_mode\":\"upstream_neoforge\",\"mc_version\":\"1.21.1\",\"camera\":{\"x\":0,\"y\":64,\"z\":0,\"yaw\":0,\"pitch\":0},\"max_mae_full\":0.002,\"max_mae_crop\":0.001,\"max_changed_pixel_pct\":0.5"
+    let dual_json: str = "{\"version\":1,\"defaults\":${def_json},\"preamble\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"cmd\",\"text\":\"/time set 6000\"}}],\"cases\":[{\"id\":\"c_steps\",\"mod\":\"laserio\",\"reference_mode\":\"upstream_neoforge\",\"mc_version\":\"1.21.1\",\"camera\":{\"x\":0,\"y\":64,\"z\":0,\"yaw\":0,\"pitch\":0},\"max_mae_full\":0.002,\"max_mae_crop\":0.001,\"max_changed_pixel_pct\":0.5,\"steps\":[{\"method\":\"POST\",\"path\":\"/wait\",\"body\":{\"frames\":2}}]},{\"id\":\"c_setup\",\"mod\":\"enderio\",\"reference_mode\":\"upstream_neoforge\",\"mc_version\":\"1.21.1\",\"camera\":{\"x\":0,\"y\":64,\"z\":0,\"yaw\":0,\"pitch\":0},\"max_mae_full\":0.002,\"max_mae_crop\":0.001,\"max_changed_pixel_pct\":0.5,\"setup\":\"Legacy\"}]}"
+    if mod_parity_parse_manifest(dual_json, eff_root) is .Err(e) {
+        return mp_st_fail(checks, mcases, "dual manifest failed: ${e}")
+    }
+    checks += 1u64
+
+    let bad_extras: [str; 18] = [
+        "\"steps\":[]",
+        "\"steps\":[{\"method\":\"DELETE\",\"path\":\"/act\",\"body\":{\"type\":\"quit\"}}]",
+        "\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{}}]",
+        "\"steps\":[{\"method\":\"POST\",\"path\":\"/wait\",\"body\":{\"timeout_ms\":1000}}]",
+        "\"steps\":[{\"method\":\"POST\",\"path\":\"/config\",\"body\":{\"key\":\"k\",\"value\":1}}]",
+        "\"steps\":[{\"method\":\"GET\",\"path\":\"/screenshot\",\"body\":{}}]",
+        "\"steps\":[{\"method\":\"GET\",\"path\":\"/screenshot\",\"save\":\"../a.png\"}]",
+        "\"steps\":[{\"method\":\"GET\",\"path\":\"/screenshot\",\"save\":\"sub/a.png\"}]",
+        "\"setup\":123",
+        "\"steps\":[{\"method\":\"POST\",\"path\":\"/act\",\"body\":{\"type\":\"bogus_verb\"}}]",
+        "\"steps\":[{\"method\":\"POST\",\"path\":\"/wait\",\"body\":{\"bogus_pred\":true}}]",
+        "\"steps\":[{\"method\":\"POST\",\"path\":\"/nope\",\"body\":{}}]",
+        "\"ref_status\":\"invalid_status\"",
+        "\"reference_mode\":\"golden\",\"ref_status\":\"jar_present\"",
+        "\"assertions\":[{\"type\":\"magic\"}]",
+        "\"assertions\":[{\"type\":\"state_eq\",\"field\":\"nope\",\"value\":0}]",
+        "\"assertions\":[]",
+        "\"crop\":[1200,700,200,200]",
+    ]
+    let bad_needles: [str; 18] = [
+        "non-empty array", "method", "body.type", "predicate", "body.value", "must not include",
+        "traversal", "plain filename", "non-empty string", "unknown agent action verb",
+        "unknown /wait predicate", "unsupported post agent route", "invalid ref_status",
+        "invalid ref_status", "unknown assertion type", "unknown state field", "non-empty array",
+        "exceeds image bounds",
+    ]
+    let bi: u64 = 0u64
+    while bi < 18u64 {
+        let mj: str = if bi == 13u64 {
+            "{\"version\":1,\"defaults\":${def_json},\"cases\":[{\"id\":\"bad_case\",\"mod\":\"laserio\",\"mc_version\":\"1.21.1\",\"camera\":{\"x\":0,\"y\":64,\"z\":0,\"yaw\":0,\"pitch\":0},\"max_mae_full\":0.002,\"max_mae_crop\":0.001,\"max_changed_pixel_pct\":0.5,${bad_extras[bi]}}]}"
+        } else {
+            "{\"version\":1,\"defaults\":${def_json},\"cases\":[{${base_case},${bad_extras[bi]}}]}"
+        }
+        if mp_expect_err_str(mod_parity_parse_manifest(mj, eff_root), bad_needles[bi], "schema[${bi}]", mut checks) is .Some(e) {
+            return mp_st_fail(checks, mcases, e)
+        }
+        bi += 1u64
+    }
+    let dup_json: str = "{\"version\":1,\"defaults\":${def_json},\"cases\":[{${base_case}},{${base_case}}]}"
+    if mp_expect_err_str(mod_parity_parse_manifest(dup_json, eff_root), "duplicate parity case id", "dup id", mut checks) is .Some(e) {
+        return mp_st_fail(checks, mcases, e)
+    }
+
+    // Muted options.txt & silent env (9 checks).
+    let senv: Vec<str> = mod_parity_build_silent_env()
+    if !str_vec_contains(senv, "ALSOFT_DRIVERS=null") {
+        return mp_st_fail(checks, mcases, "silent env missing ALSOFT_DRIVERS=null")
+    }
+    let cap_dir: str = pjoin(work_dir, "cap-session")
+    let _ = fs_mkdir_all(cap_dir)
+    let _ = fs_write_text(pjoin(cap_dir, "options.txt"), "soundCategory_master:1.0\nnarrator:2\ntutorialStep:movement\ncustomKey:keep\n")
+    let ov: Vec<ModParityKv> = Vec.new<ModParityKv>()
+    ov.push(ModParityKv { key: "soundCategory_master", value: "0.9" })
+    ov.push(ModParityKv { key: "narrator", value: "1" })
+    ov.push(ModParityKv { key: "tutorialStep", value: "find_tree" })
+    let (_, staged_opts) = match mod_parity_prepare_capture(cap_dir, d, ov.view_of()) {
+        .Ok(pair) => move pair,
+        .Err(e) => return mp_st_fail(checks, mcases, e),
+    }
+    let st_txt: str = match fs_read_text(staged_opts) { .Some(t) => move t, .None => "" }
+    if mod_parity_verify_muted_options(st_txt).len() != 0u64
+        || !st_txt.contains("customKey:keep")
+        || mod_parity_verify_muted_options("soundCategory_master:0.5\nnarrator:0\ntutorialStep:none\n").len() != 1u64
+    {
+        return mp_st_fail(checks, mcases, "muted options.txt enforcement failed")
+    }
+    checks += 9u64
+
+    // 10 synthetic 64x64/32x32 PNG diff cases (46 checks).
+    let base: image.RgbaImage = mp_make_pattern(64u32, 64u32)
+    let _ = mp_write_png(pjoin(ref_dir, "identical.png"), base)
+    let _ = mp_write_png(pjoin(act_dir, "identical.png"), base)
+    let id_raw: Vec<u8> = match fs_read_bytes(pjoin(ref_dir, "identical.png")) { .Some(v) => move v, .None => return mp_st_fail(checks, mcases, "missing identical.png") }
+    let info: PngInfo = match inspect_png_info(id_raw.view_of()) { .Ok(ii) => move ii, .Err(e) => return mp_st_fail(checks, mcases, e) }
+    if info.width != 64u32 || info.height != 64u32 || info.bit_depth != 8u8 || info.color_type != 6u8 || info.interlace != 0u8 {
+        return mp_st_fail(checks, mcases, "fixture PNG info mismatch")
+    }
+    let px_below: image.RgbaImage = base.clone()
+    px_below.pixels[(20u64 * 64u64 + 20u64) * 4u64] += 5u8
+    let _ = mp_write_png(pjoin(ref_dir, "px1_below.png"), base)
+    let _ = mp_write_png(pjoin(act_dir, "px1_below.png"), px_below)
+    let px_above: image.RgbaImage = base.clone()
+    px_above.pixels[(16u64 * 64u64 + 16u64) * 4u64] += 5u8
+    let _ = mp_write_png(pjoin(ref_dir, "px1_above.png"), base)
+    let _ = mp_write_png(pjoin(act_dir, "px1_above.png"), px_above)
+    let gui_ref: image.RgbaImage = base.clone()
+    let gui_act: image.RgbaImage = base.clone()
+    mp_draw_box(mut gui_ref, 20u32, 22u32, 10u32, 10u32, 210u8, 210u8, 210u8)
+    mp_draw_box(mut gui_act, 25u32, 22u32, 10u32, 10u32, 210u8, 210u8, 210u8)
+    let _ = mp_write_png(pjoin(ref_dir, "gui_shift_5px.png"), gui_ref)
+    let _ = mp_write_png(pjoin(act_dir, "gui_shift_5px.png"), gui_act)
+    let out_big: image.RgbaImage = base.clone()
+    mp_draw_box(mut out_big, 0u32, 0u32, 12u32, 12u32, 240u8, 10u8, 10u8)
+    let _ = mp_write_png(pjoin(ref_dir, "outside_big.png"), base)
+    let _ = mp_write_png(pjoin(act_dir, "outside_big.png"), out_big)
+    let out_small: image.RgbaImage = base.clone()
+    out_small.pixels[0u64] += 5u8
+    let _ = mp_write_png(pjoin(ref_dir, "outside_small.png"), base)
+    let _ = mp_write_png(pjoin(act_dir, "outside_small.png"), out_small)
+    let small_img: image.RgbaImage = mp_make_pattern(32u32, 32u32)
+    let _ = mp_write_png(pjoin(ref_dir, "dim_mismatch.png"), base)
+    let _ = mp_write_png(pjoin(act_dir, "dim_mismatch.png"), small_img)
+    let _ = mp_write_png(pjoin(ref_dir, "crop_oob.png"), base)
+    let _ = mp_write_png(pjoin(act_dir, "crop_oob.png"), base)
+    let _ = mp_write_png(pjoin(ref_dir, "missing_actual.png"), base)
+
+    let c16: CropRect = CropRect { x: 16u32, y: 16u32, w: 32u32, h: 32u32 }
+    let synth: Vec<ModParityCase> = Vec.new<ModParityCase>()
+    synth.push(mp_mk_synth_case("identical", c16, 0.5f64, "golden", ""))
+    synth.push(mp_mk_synth_case("px1_below", c16, 0.5f64, "golden", ""))
+    synth.push(mp_mk_synth_case("px1_above", CropRect { x: 16u32, y: 16u32, w: 2u32, h: 2u32 }, 100.0f64, "golden", ""))
+    synth.push(mp_mk_synth_case("gui_shift_5px", c16, 0.5f64, "golden", ""))
+    synth.push(mp_mk_synth_case("outside_big", c16, 0.5f64, "golden", ""))
+    synth.push(mp_mk_synth_case("outside_small", c16, 0.5f64, "golden", ""))
+    synth.push(mp_mk_synth_case("dim_mismatch", c16, 0.5f64, "golden", ""))
+    synth.push(mp_mk_synth_case("crop_oob", CropRect { x: 50u32, y: 50u32, w: 32u32, h: 32u32 }, 0.5f64, "golden", ""))
+    synth.push(mp_mk_synth_case("missing_ref", c16, 0.5f64, "golden", ""))
+    synth.push(mp_mk_synth_case("missing_actual", c16, 0.5f64, "golden", ""))
+
+    let rep: ModParityReport = match mod_parity_compare_cases(
+        synth.view_of(),
+        ModParityCompareOptions {
+            manifest_path: pjoin(work_dir, "synth.json")
+            ref_dir: ref_dir
+            marrow_dir: act_dir
+            out_diffs: diff_dir
+            repo_root: eff_root
+            strict: true
+            always_diff: false
+        },
+    ) {
+        .Ok(r) => move r,
+        .Err(e) => return mp_st_fail(checks, mcases, e),
+    }
+    if rep.total != 10u64 || rep.pass != 3u64 || rep.fail != 5u64 || rep.missing_ref != 1u64 || rep.missing_actual != 1u64 {
+        return mp_st_fail(checks, mcases, "synthetic report summary mismatch: pass=${rep.pass} fail=${rep.fail} mref=${rep.missing_ref} mact=${rep.missing_actual}")
+    }
+    if mod_parity_exit_code(rep) != 1i32 {
+        return mp_st_fail(checks, mcases, "expected exit code 1 when failures exist")
+    }
+    let .Some(ri_id) = mp_find_result(rep.results.view_of(), "identical") else { return mp_st_fail(checks, mcases, "missing identical result") }
+    let .Some(ri_ab) = mp_find_result(rep.results.view_of(), "px1_above") else { return mp_st_fail(checks, mcases, "missing px1_above result") }
+    let .Some(ri_sh) = mp_find_result(rep.results.view_of(), "gui_shift_5px") else { return mp_st_fail(checks, mcases, "missing gui_shift_5px result") }
+    let .Some(ri_ob) = mp_find_result(rep.results.view_of(), "outside_big") else { return mp_st_fail(checks, mcases, "missing outside_big result") }
+    let .Some(ri_os) = mp_find_result(rep.results.view_of(), "outside_small") else { return mp_st_fail(checks, mcases, "missing outside_small result") }
+    if rep.results[ri_id].status != "PASS"
+        || rep.results[ri_id].diff_path.len() != 0u64
+        || rep.results[ri_ab].status != "FAIL"
+        || !fs_exists(rep.results[ri_ab].crop_diff_path)
+        || rep.results[ri_sh].status != "FAIL"
+        || !fs_exists(rep.results[ri_sh].crop_diff_path)
+        || rep.results[ri_ob].status != "FAIL"
+        || rep.results[ri_os].status != "PASS"
+    {
+        return mp_st_fail(checks, mcases, "synthetic case statuses or diff PNG emission mismatch")
+    }
+    let md: str = mod_parity_format_report_md(rep)
+    let rj: str = mod_parity_format_report_json(rep)
+    if !md.contains("# Marrow 1:1 Pixel-Diff Parity Report") || !e2e_is_valid_json_object(rj) {
+        return mp_st_fail(checks, mcases, "report markdown/JSON formatting failed")
+    }
+    checks += 46u64
+
+    ModParitySelfTestResult { ok: true, checks: checks, manifest_cases: mcases, engine: "marrow", error: "" }
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument parser & entry point
+// ---------------------------------------------------------------------------
+
+priv fn mp_set_mode(cur: str, next: str) -> Result<str, str> {
+    if cur.len() > 0u64 {
+        .Err("conflicting modes: --${cur} and --${next}")
+    } else {
+        .Ok(next.clone())
+    }
+}
+
+/// Parses CLI arguments for `marrow mod-parity` (accepting an optional leading
+/// `"mod-parity"` or `"mod_parity"` subcommand token).
+pub fn mod_parity_parse_args(args: [str]) -> Result<ModParityOptions, str> {
+    let opts: ModParityOptions = ModParityOptions {
+        show_help: false
+        as_json: false
+        mode: ""
+        cases_path: DEFAULT_PARITY_CASES_PATH
+        ref_dir: ""
+        marrow_dir: ""
+        game_dir: ""
+        jar_path: ""
+        clot_path: ""
+        out_report: ""
+        out_md: ""
+        out_diffs: ""
+        engine: "auto"
+        marrow_exe: ""
+        strict: false
+        select_all: false
+        always_diff: false
+        case_ids: Vec.new<str>()
+        mods: Vec.new<str>()
+    }
+    let start: u64 = if args.len() > 0u64 && (args[0u64] == "mod-parity" || args[0u64] == "mod_parity") { 1u64 } else { 0u64 }
+    if start >= args.len() {
+        return .Err(MP_USAGE)
+    }
+    let i: u64 = start
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else if a == "--json" {
+            opts.as_json = true
+        } else if a == "--list" {
+            opts.mode = match mp_set_mode(opts.mode, "list") { .Ok(m) => move m, .Err(e) => return .Err(e.clone()) }
+        } else if a == "--self-test" {
+            opts.mode = match mp_set_mode(opts.mode, "self-test") { .Ok(m) => move m, .Err(e) => return .Err(e.clone()) }
+        } else if a == "--compare" {
+            opts.mode = match mp_set_mode(opts.mode, "compare") { .Ok(m) => move m, .Err(e) => return .Err(e.clone()) }
+            if i + 1u64 >= args.len() { return .Err("missing value for --compare <ref-dir>") }
+            if i + 2u64 >= args.len() { return .Err("missing value for --compare <marrow-dir>") }
+            opts.ref_dir = args[i + 1u64].clone()
+            opts.marrow_dir = args[i + 2u64].clone()
+            i += 2u64
+        } else if a == "--compare-pack" {
+            opts.mode = match mp_set_mode(opts.mode, "compare-pack") { .Ok(m) => move m, .Err(e) => return .Err(e.clone()) }
+            if i + 1u64 >= args.len() { return .Err("missing value for --compare-pack <jar>") }
+            if i + 2u64 >= args.len() { return .Err("missing value for --compare-pack <clot>") }
+            opts.jar_path = args[i + 1u64].clone()
+            opts.clot_path = args[i + 2u64].clone()
+            i += 2u64
+        } else if a == "--check-missing" {
+            opts.mode = match mp_set_mode(opts.mode, "check-missing") { .Ok(m) => move m, .Err(e) => return .Err(e.clone()) }
+            if i + 1u64 >= args.len() { return .Err("missing value for --check-missing <ref-dir>") }
+            opts.ref_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--prepare-capture" {
+            opts.mode = match mp_set_mode(opts.mode, "prepare-capture") { .Ok(m) => move m, .Err(e) => return .Err(e.clone()) }
+            if i + 1u64 >= args.len() { return .Err("missing value for --prepare-capture <game-dir>") }
+            opts.game_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--crop-only" {
+            return .Err("--crop-only was retired; pass --crop x,y,w,h directly to marrow diff-png")
+        } else if a == "--case" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --case") }
+            mp_split_csv_into(args[i + 1u64], mut opts.case_ids)
+            i += 1u64
+        } else if a.starts_with("--case=") {
+            mp_split_csv_into(a[7u64..a.len()], mut opts.case_ids)
+        } else if a == "--mod" || a == "--filter" {
+            if i + 1u64 >= args.len() { return .Err("missing value for ${a}") }
+            mp_split_csv_into(args[i + 1u64], mut opts.mods)
+            i += 1u64
+        } else if a.starts_with("--mod=") {
+            mp_split_csv_into(a[6u64..a.len()], mut opts.mods)
+        } else if a.starts_with("--filter=") {
+            mp_split_csv_into(a[9u64..a.len()], mut opts.mods)
+        } else if a == "--all" {
+            opts.select_all = true
+        } else if a == "--out-report" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --out-report") }
+            opts.out_report = args[i + 1u64].clone()
+            i += 1u64
+        } else if a.starts_with("--out-report=") {
+            opts.out_report = a[13u64..a.len()].clone()
+        } else if a == "--out-md" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --out-md") }
+            opts.out_md = args[i + 1u64].clone()
+            i += 1u64
+        } else if a.starts_with("--out-md=") {
+            opts.out_md = a[9u64..a.len()].clone()
+        } else if a == "--out-diffs" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --out-diffs") }
+            opts.out_diffs = args[i + 1u64].clone()
+            i += 1u64
+        } else if a.starts_with("--out-diffs=") {
+            opts.out_diffs = a[12u64..a.len()].clone()
+        } else if a == "--ref-dir" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --ref-dir") }
+            opts.ref_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if a.starts_with("--ref-dir=") {
+            opts.ref_dir = a[10u64..a.len()].clone()
+        } else if a == "--cases" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --cases") }
+            opts.cases_path = args[i + 1u64].clone()
+            i += 1u64
+        } else if a.starts_with("--cases=") {
+            opts.cases_path = a[8u64..a.len()].clone()
+        } else if a == "--strict" {
+            opts.strict = true
+        } else if a == "--always-diff" {
+            opts.always_diff = true
+        } else if a == "--engine" || a.starts_with("--engine=") {
+            let val: str = if a == "--engine" {
+                if i + 1u64 >= args.len() { return .Err("missing value for --engine") }
+                i += 1u64
+                args[i].clone()
+            } else {
+                a[9u64..a.len()].clone()
+            }
+            if val == "ts" {
+                return .Err("--engine ts was retired; use --engine auto or marrow")
+            }
+            if val != "auto" && val != "marrow" {
+                return .Err("invalid --engine '${val}': expected auto or marrow")
+            }
+            opts.engine = move val
+        } else if a == "--marrow-exe" || a == "--marrow-bin" {
+            if i + 1u64 >= args.len() { return .Err("missing value for ${a}") }
+            opts.marrow_exe = args[i + 1u64].clone()
+            i += 1u64
+        } else {
+            return .Err("unknown argument: ${a}")
+        }
+        i += 1u64
+    }
+    if !opts.show_help && opts.mode.len() == 0u64 {
+        return .Err("one of --list, --compare, --check-missing, --prepare-capture, --compare-pack, or --self-test is required")
+    }
+    .Ok(move opts)
+}
+
+/// Executes `marrow mod-parity` and returns a POSIX exit code (`0` pass, `1` fail/missing,
+/// `2` invalid arguments or missing frames under `--strict`).
+pub fn cmd_mod_parity(args: [str]) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    let want_json: bool = false
+    let wi: u64 = 0u64
+    while wi < args.len() {
+        if args[wi] == "--json" { want_json = true }
+        wi += 1u64
+    }
+    let opts: ModParityOptions = match mod_parity_parse_args(args) {
+        .Ok(o) => move o,
+        .Err(e) => {
+            if e.starts_with("usage:") {
+                err_line(e)
+            } else {
+                mp_emit_err(want_json, e)
+            }
+            return 2i32
+        },
+    }
+    if opts.show_help {
+        out_line(MP_USAGE)
+        return 0i32
+    }
+    if opts.marrow_exe.len() > 0u64 {
+        match mod_parity_check_path_syntax(opts.marrow_exe, "--marrow-exe", false) {
+            .Ok(_) => (),
+            .Err(e) => {
+                mp_emit_err(opts.as_json, e)
+                return 2i32
+            },
+        }
+    }
+    let repo_root: str = resolve_abs_path(".")
+
+    if opts.mode == "self-test" {
+        let res: ModParitySelfTestResult = mod_parity_run_self_test(opts.cases_path, repo_root)
+        if opts.as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":")
+            jb.push_str(if res.ok { "true" } else { "false" })
+            jb.push_str(",\"checks\":${res.checks},\"manifestCases\":${res.manifest_cases},\"engine\":")
+            json_push_str(mut jb, res.engine)
+            if !res.ok {
+                jb.push_str(",\"error\":")
+                json_push_str(mut jb, res.error)
+            }
+            jb.push_byte('}')
+            out_line(bytes_to_str_lossy(jb))
+        } else if res.ok {
+            out_line("[mod_parity] self-test PASS (${res.checks} checks, ${res.manifest_cases} manifest cases, engine=${res.engine})")
+        } else {
+            err_line("[mod_parity] self-test FAIL: ${res.error}")
+        }
+        return if res.ok { 0i32 } else { 1i32 }
+    }
+
+    if opts.mode == "compare-pack" {
+        let filt: str = if opts.mods.len() > 0u64 { opts.mods[0u64].clone() } else { "" }
+        let pc: ModParityPackCounts = match mod_parity_compare_pack(opts.jar_path, opts.clot_path, filt) {
+            .Ok(v) => move v,
+            .Err(e) => {
+                mp_emit_err(opts.as_json, e)
+                return 2i32
+            },
+        }
+        if opts.as_json {
+            out_line(mp_format_pack_json(pc))
+        } else {
+            out_line("[mod_parity] pack ${pbase(pc.jar_path)} vs ${pbase(pc.clot_path)}: jar(models=${pc.jar_models} tex=${pc.jar_textures} recipes=${pc.jar_recipes} tags=${pc.jar_tags} lang=${pc.jar_locales}) clot(mods=${pc.clot_mods} assets=${pc.clot_assets} mcnt=${pc.clot_mcnt_total}) missing=${pc.missing_assets.len()}")
+        }
+        return if pc.ok { 0i32 } else if opts.strict { 2i32 } else { 1i32 }
+    }
+
+    let (loaded_path, manifest) = match mod_parity_load_manifest(opts.cases_path, repo_root) {
+        .Ok(pair) => move pair,
+        .Err(e) => {
+            mp_emit_err(opts.as_json, e)
+            return 2i32
+        },
+    }
+
+    if opts.mode == "prepare-capture" {
+        let empty_ov: [ModParityKv; 0] = []
+        let (gd, op) = match mod_parity_prepare_capture(opts.game_dir, manifest.defaults, empty_ov) {
+            .Ok(pair) => move pair,
+            .Err(e) => {
+                mp_emit_err(opts.as_json, e)
+                return 2i32
+            },
+        }
+        if opts.as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":true,\"game_dir\":")
+            json_push_str(mut jb, gd)
+            jb.push_str(",\"options_path\":")
+            json_push_str(mut jb, op)
+            jb.push_str(",\"env\":{\"ALSOFT_DRIVERS\":\"null\"}}")
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            out_line("[mod_parity] prepared silent capture session in ${gd} (ALSOFT_DRIVERS=null, options=${op})")
+        }
+        return 0i32
+    }
+
+    let chosen: Vec<ModParityCase> = match mod_parity_select_cases(
+        manifest.cases.view_of(),
+        opts.case_ids.view_of(),
+        opts.mods.view_of(),
+        opts.select_all,
+    ) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            mp_emit_err(opts.as_json, e)
+            return 2i32
+        },
+    }
+
+    if opts.mode == "list" {
+        let ref_dir: str = if opts.ref_dir.len() > 0u64 {
+            match mod_parity_resolve_input_dir(opts.ref_dir, "reference directory") {
+                .Ok(d) => move d,
+                .Err(e) => {
+                    mp_emit_err(opts.as_json, e)
+                    return 2i32
+                },
+            }
+        } else {
+            ""
+        }
+        if opts.as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":true,\"manifest\":")
+            json_push_str(mut jb, loaded_path)
+            jb.push_str(",\"count\":${chosen.len()},\"cases\":[")
+            let i: u64 = 0u64
+            while i < chosen.len() {
+                if i > 0u64 { jb.push_byte(',') }
+                let c: ModParityCase = chosen[i]
+                let st: str = mp_case_list_status(c, ref_dir, repo_root)
+                jb.push_str("{\"id\":")
+                json_push_str(mut jb, c.id)
+                jb.push_str(",\"mod\":")
+                json_push_str(mut jb, c.mod_name)
+                jb.push_str(",\"mc_version\":")
+                json_push_str(mut jb, c.mc_version)
+                jb.push_str(",\"reference_mode\":")
+                json_push_str(mut jb, c.reference_mode)
+                jb.push_str(",\"status\":")
+                json_push_str(mut jb, st)
+                jb.push_byte('}')
+                i += 1u64
+            }
+            jb.push_str("]}")
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            let seed_lbl: str = if manifest.defaults.seed_hex.len() > 0u64 { manifest.defaults.seed_hex.clone() } else { fmt_u64(manifest.defaults.seed) }
+            out_line("Parity cases (${chosen.len()}) | seed ${seed_lbl} | ${manifest.defaults.width}x${manifest.defaults.height} | guiScale ${manifest.defaults.gui_scale}")
+            out_line("")
+            out_line("| Case | Mod | MC | Ref Mode | Crop [x,y,w,h] | Full / Crop / Chg% | Status |")
+            out_line("|---|---|---|---|---|---|---|")
+            let i: u64 = 0u64
+            while i < chosen.len() {
+                let c: ModParityCase = chosen[i]
+                let st: str = mp_case_list_status(c, ref_dir, repo_root)
+                let cs: str = if c.has_crop { "[${c.crop.x},${c.crop.y},${c.crop.w},${c.crop.h}]" } else { "full" }
+                out_line("| `${c.id}` | ${c.mod_name} | ${c.mc_version} | ${c.reference_mode} | ${cs} | ${c.max_mae_full} / ${c.max_mae_crop} / ${c.max_changed_pixel_pct}% | ${st} |")
+                i += 1u64
+            }
+        }
+        return 0i32
+    }
+
+    if opts.mode == "check-missing" {
+        let ref_dir: str = match mod_parity_resolve_input_dir(opts.ref_dir, "reference directory") {
+            .Ok(d) => move d,
+            .Err(e) => {
+                mp_emit_err(opts.as_json, e)
+                return 2i32
+            },
+        }
+        let missing_ids: Vec<str> = Vec.new<str>()
+        let missing_exp: Vec<str> = Vec.new<str>()
+        let missing_mod: Vec<str> = Vec.new<str>()
+        let present: u64 = 0u64
+        let i: u64 = 0u64
+        while i < chosen.len() {
+            let c: ModParityCase = chosen[i]
+            match mp_find_reference_png(ref_dir, c, repo_root) {
+                .Ok(.Some(_)) => present += 1u64,
+                .Ok(.None) => {
+                    let exp: str = if c.reference_mode == "golden" && c.golden_path.len() > 0u64 { c.golden_path.clone() } else { "${c.id}.png" }
+                    missing_ids.push(c.id.clone())
+                    missing_exp.push(move exp)
+                    missing_mod.push(c.mod_name.clone())
+                },
+                .Err(e) => {
+                    mp_emit_err(opts.as_json, e)
+                    return 2i32
+                },
+            }
+            i += 1u64
+        }
+        if opts.as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":")
+            jb.push_str(if missing_ids.len() == 0u64 { "true" } else { "false" })
+            jb.push_str(",\"ref_dir\":")
+            json_push_str(mut jb, ref_dir)
+            jb.push_str(",\"total\":${chosen.len()},\"present\":${present},\"missing_count\":${missing_ids.len()},\"missing\":[")
+            let mi: u64 = 0u64
+            while mi < missing_ids.len() {
+                if mi > 0u64 { jb.push_byte(',') }
+                jb.push_str("{\"id\":")
+                json_push_str(mut jb, missing_ids[mi])
+                jb.push_str(",\"mod\":")
+                json_push_str(mut jb, missing_mod[mi])
+                jb.push_str(",\"expected\":")
+                json_push_str(mut jb, missing_exp[mi])
+                jb.push_byte('}')
+                mi += 1u64
+            }
+            jb.push_str("]}")
+            out_line(bytes_to_str_lossy(jb))
+        } else if missing_ids.len() == 0u64 {
+            out_line("[mod_parity] OK: all ${chosen.len()} reference PNGs present in ${ref_dir}")
+        } else {
+            out_line("[mod_parity] missing ${missing_ids.len()}/${chosen.len()} reference PNGs in ${ref_dir}:")
+            let mi: u64 = 0u64
+            while mi < missing_ids.len() {
+                out_line("  - ${missing_exp[mi]} (${missing_mod[mi]})")
+                mi += 1u64
+            }
+        }
+        return if missing_ids.len() == 0u64 { 0i32 } else if opts.strict { 2i32 } else { 1i32 }
+    }
+
+    // mode == "compare"
+    let rep: ModParityReport = match mod_parity_compare_cases(
+        chosen.view_of(),
+        ModParityCompareOptions {
+            manifest_path: loaded_path
+            ref_dir: opts.ref_dir
+            marrow_dir: opts.marrow_dir
+            out_diffs: opts.out_diffs
+            repo_root: repo_root
+            strict: opts.strict
+            always_diff: opts.always_diff
+        },
+    ) {
+        .Ok(r) => move r,
+        .Err(e) => {
+            mp_emit_err(opts.as_json, e)
+            return 2i32
+        },
+    }
+    let md: str = mod_parity_format_report_md(rep)
+    let json_txt: str = mod_parity_format_report_json(rep)
+    if opts.out_report.len() > 0u64 {
+        let safe_rep: str = match mod_parity_resolve_output_file(opts.out_report, "--out-report", "") {
+            .Ok(p) => move p,
+            .Err(e) => {
+                mp_emit_err(opts.as_json, e)
+                return 2i32
+            },
+        }
+        let par: str = pparent(safe_rep)
+        if par.len() > 0u64 { let _ = fs_mkdir_all(par) }
+        if !fs_write_text(safe_rep, "${json_txt}\n") {
+            mp_emit_err(opts.as_json, "failed to write --out-report '${safe_rep}'")
+            return 2i32
+        }
+    }
+    if opts.out_md.len() > 0u64 {
+        let safe_md: str = match mod_parity_resolve_output_file(opts.out_md, "--out-md", "") {
+            .Ok(p) => move p,
+            .Err(e) => {
+                mp_emit_err(opts.as_json, e)
+                return 2i32
+            },
+        }
+        let par: str = pparent(safe_md)
+        if par.len() > 0u64 { let _ = fs_mkdir_all(par) }
+        if !fs_write_text(safe_md, md) {
+            mp_emit_err(opts.as_json, "failed to write --out-md '${safe_md}'")
+            return 2i32
+        }
+    }
+    if opts.as_json {
+        out_line(json_txt)
+    } else {
+        out_str(md)
+    }
+    mod_parity_exit_code(rep)
+}

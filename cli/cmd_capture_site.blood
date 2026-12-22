@@ -1,0 +1,3431 @@
+namespace cli
+
+// Subcommand: `capture-site` (port of `tests/e2e/capture_site.ts`).
+//
+// Reproducible `marrowmc.com` WebP image and VP9 WebM video capture and
+// encoding pipeline driven by `tests/e2e/site_media_plan.json`. Reuses
+// `cmd_capture`, `cmd_e2e`, `cmd_record`, `cmd_launch_plan`, `cmd_arena`,
+// `cmd_mod_parity`, `util`, `launcher`, `video`, `zip`, and `http` with zero
+// duplicate MVID, ZIP, JSON, HTTP, hex, or endian helpers.
+
+/// Default path to the declarative site media capture plan.
+pub const SITE_MEDIA_DEFAULT_PLAN_PATH: str = "tests/e2e/site_media_plan.json"
+
+/// Default staging directory for `marrow.dll`, `marrow-agent.jar`, and `.clot` bundles.
+pub const SITE_MEDIA_DEFAULT_STAGING_BIN: str = ".marrow/site-media-bin"
+
+/// Hard maximum output size enforced across all encoded WebP/WebM assets (`25 MiB`).
+pub const SITE_MEDIA_HARD_MAX_BYTES: u64 = 26214400u64
+
+/// Default Pareto-frontier WebP quality (`86`, typical range `86..=90`).
+pub const SITE_MEDIA_DEFAULT_WEBP_QUALITY: u32 = 86u32
+
+/// Default WebP compression effort level (`6`).
+pub const SITE_MEDIA_DEFAULT_WEBP_COMPRESSION: u32 = 6u32
+
+/// Default full-frame hero framing zoom percentage (`100%`).
+pub const SITE_MEDIA_HERO_ZOOM_PCT: u32 = 100u32
+
+/// Default tight compact-gallery framing zoom percentage (`150%`).
+pub const SITE_MEDIA_COMPACT_ZOOM_PCT: u32 = 150u32
+
+priv const CS_USAGE: str = "Usage: marrow capture-site [options]\n\nOptions:\n  --all                 Capture and encode every item in the plan\n  --only <id1,id2,...>  Capture and encode only the listed item IDs\n  --list                List all item IDs, kinds, outputs, and docs copies\n  --verify-plan         Validate site_media_plan.json and exit\n  --dry-run             Validate plan and print the execution schedule without launching Minecraft\n  --bin-dir <dir>       Directory holding marrow.dll, marrow-agent.jar, and .clot bundles\n  --control <path>      Attach to an existing running agent control.json instead of spawning\n  --gamedir <dir>       Attach to an existing running game directory (.marrow/control.json)\n  --agent-core          Launch unified host/build/marrow-agent-core.jar\n  --no-agent-core       Force standard host/build/marrow-agent.jar\n  --mvmap <path>        Optional MVMAP mapping table passed as -Dmarrow.mvmap=<path>\n  --mcpt <path>         Optional MCPT patch table passed as -Dmarrow.mcpt=<path>\n  --record-audio [wav]  Capture silent WAV via ALSOFT_DRIVERS=wave (default: ALSOFT_DRIVERS=null)\n  --rebuild-clots       Rebuild ember_full.clot before running\n  --out-dir <dir>       Output directory (default: site/public/media)\n  --plan <path>         Path to site_media_plan.json\n  --work-dir <dir>      Scratch directory for temp --gameDir and .mvid/.mkv files\n  --strips-dir <dir>    Optional directory for contact-sheet PNG strips of captured videos\n  --report <path>       Optional JSON summary report path\n  --skip-docs           Skip doc_only stills and docs/ copy outputs\n  --skip-encode         Capture/stage raw frames without running ffmpeg WebP/WebM encoding\n  --force               Force re-encoding even when an output file already exists within budget\n  --keep-raw            Preserve temp --gameDir, raw .mvid, lossless .mkv, and .png files\n  --json                Emit deterministic RFC 8259 JSON output\n  --self-test           Run offline schema, chunked HTTP, crop, MVID1, and ffmpeg-arg self-tests\n  -h, --help            Show this help message"
+
+priv const CS_MAX_ITEMS: u64 = 512u64
+priv const CS_MAX_ACTIONS: u64 = 256u64
+priv const CS_MAX_CUES: u64 = 128u64
+priv const CS_MAX_SEGMENTS: u64 = 64u64
+priv const CS_MAX_CMD_BYTES: u64 = 4096u64
+priv const CS_MAX_ZIP_ENTRIES: u32 = 16384u32
+priv const CS_MAX_ZIP_UNCOMP: u64 = 268435456u64
+
+/// Camera eye and look-at target pose in world coordinates.
+@derive(Copy, Eq)
+pub struct SiteMediaPose {
+    /// Eye X coordinate.
+    pub ex: f64
+    /// Eye Y coordinate.
+    pub ey: f64
+    /// Eye Z coordinate.
+    pub ez: f64
+    /// Target X coordinate.
+    pub tx: f64
+    /// Target Y coordinate.
+    pub ty: f64
+    /// Target Z coordinate.
+    pub tz: f64
+}
+
+/// Computed Minecraft horizontal yaw and vertical pitch in degrees.
+@derive(Copy, Eq)
+pub struct SiteMediaAim {
+    /// Yaw in degrees (`atan2(-dx, dz) * 180 / PI`).
+    pub yaw: f64
+    /// Pitch in degrees (`-atan2(dy, hypot(dx, dz)) * 180 / PI`).
+    pub pitch: f64
+}
+
+/// Optional shader-pack transition priming executed before recording a video segment.
+@derive(Copy, Eq)
+pub struct SiteMediaPrimeTransition {
+    /// Starting shader pack index.
+    pub from_pack: u32
+    /// Destination shader pack index.
+    pub to_pack: u32
+    /// Transition mode knob value.
+    pub mode: u32
+    /// Fast prime transition duration in milliseconds.
+    pub prime_ms: u32
+    /// Final recording transition duration in milliseconds.
+    pub ms: u32
+}
+
+/// Single declarative action executed during setup, cues, or teardown.
+pub struct SiteMediaAction {
+    /// Action discriminant (`cfg`, `act`, `cmd`, `wait`, `drawer`, `vitals`, `expand_vitals`, `pack`, `time`, `click_if_contains`, `wait_until_match`).
+    pub kind: str
+    /// Config key for `cfg`.
+    pub key: str
+    /// Config value for `cfg`.
+    pub value: str
+    /// Raw JSON body for `act`.
+    pub body_json: str
+    /// Command text for `cmd` (or extracted `body.text` when `act` has `type == "cmd"`).
+    pub text: str
+    /// Substring needle for `click_if_contains`.
+    pub needle: str
+    /// Match pattern for `wait_until_match`.
+    pub pattern: str
+    /// Boolean flag for `drawer`, `vitals`, `expand_vitals`.
+    pub flag: bool
+    /// True when `pack.instant` was explicitly provided.
+    pub has_instant: bool
+    /// Instant flag for `pack` (defaults to `true`).
+    pub instant: bool
+    /// First numeric parameter (`ms`, `index`, `wait_ms`, or `step_frames`).
+    pub num_a: u64
+    /// Second numeric parameter (`frames`, `wait_frames`, or `max_attempts`).
+    pub num_b: u64
+    /// World time ticks for `time`.
+    pub ticks: i64
+    /// Candidate widget IDs for `click_if_contains`.
+    pub ids: Vec<str>
+}
+
+/// Frame-timed action cue fired while recording a video segment.
+pub struct SiteMediaCue {
+    /// Zero-based encoded frame threshold at which the cue fires.
+    pub at_frame: u32
+    /// Human-readable cue label for logs.
+    pub label: str
+    /// True when the cue requested parallel dispatch.
+    pub parallel: bool
+    /// Actions executed when `at_frame` is reached.
+    pub actions: Vec<SiteMediaAction>
+}
+
+/// Single recorded segment inside a video media item.
+pub struct SiteMediaSegment {
+    /// Unique segment ID within its parent video item.
+    pub id: str
+    /// Session name (`"ember"` or `"laserio"`).
+    pub session: str
+    /// Stage key matching `plan.stages`.
+    pub stage: str
+    /// World time of day in ticks.
+    pub time: i64
+    /// Active shader pack index.
+    pub pack: u32
+    /// Camera pose for the segment.
+    pub camera: SiteMediaPose
+    /// Exact number of frames to record.
+    pub frames: u32
+    /// True when `prime_transition` was supplied.
+    pub has_prime: bool
+    /// Optional shader-pack transition prime parameters.
+    pub prime: SiteMediaPrimeTransition
+    /// Setup actions run before `/record/start`.
+    pub setup: Vec<SiteMediaAction>
+    /// Frame-triggered cues run during recording.
+    pub cues: Vec<SiteMediaCue>
+    /// Teardown actions run after recording completes.
+    pub teardown: Vec<SiteMediaAction>
+}
+
+/// Unified still or video media item from `site_media_plan.json`.
+pub struct SiteMediaItem {
+    /// Unique item identifier.
+    pub id: str
+    /// Item kind (`"still"` or `"video"`).
+    pub kind: str
+    /// True when the item is only used inside documentation (`--skip-docs` omits it).
+    pub doc_only: bool
+    /// Session name (`"ember"` or `"laserio"`) for still items.
+    pub session: str
+    /// Relative output path under `out_dir`.
+    pub out: str
+    /// Stage key for still items.
+    pub stage: str
+    /// World time ticks for still items.
+    pub time: i64
+    /// Shader pack index for still items.
+    pub pack: u32
+    /// Camera pose for still items.
+    pub camera: SiteMediaPose
+    /// Optional `ffmpeg` crop string (`W:H:X:Y`, empty when uncropped).
+    pub crop: str
+    /// True when `webp_quality` override was supplied.
+    pub has_webp_q: bool
+    /// WebP quality override (`0..=100`).
+    pub webp_quality: u32
+    /// True when `webp_compression_level` override was supplied.
+    pub has_webp_cl: bool
+    /// WebP compression level override (`0..=6`).
+    pub webp_compression_level: u32
+    /// True when `max_bytes` override was supplied.
+    pub has_max_bytes: bool
+    /// Item-specific maximum output bytes.
+    pub max_bytes: u64
+    /// Relative WebP poster output path for video items.
+    pub poster: str
+    /// Global zero-based frame index used to extract the video poster.
+    pub poster_frame: u32
+    /// True when `fps` override was supplied.
+    pub has_fps: bool
+    /// Target frame rate override.
+    pub fps: u32
+    /// True when `crf` override was supplied.
+    pub has_crf: bool
+    /// Primary VP9 CRF (`0..=63`).
+    pub crf: u32
+    /// True when `fallback_crf` was supplied.
+    pub has_fallback_crf: bool
+    /// Fallback VP9 CRF used when output exceeds `crf_max_bytes`.
+    pub fallback_crf: u32
+    /// True when `crf_max_bytes` was supplied.
+    pub has_crf_max_bytes: bool
+    /// Size threshold triggering retry with `fallback_crf`.
+    pub crf_max_bytes: u64
+    /// Optional frame indices extracted into a contact strip PNG.
+    pub strip_frames: Vec<u32>
+    /// Setup actions for still items.
+    pub setup: Vec<SiteMediaAction>
+    /// Teardown actions for still items.
+    pub teardown: Vec<SiteMediaAction>
+    /// Ordered segments for video items.
+    pub segments: Vec<SiteMediaSegment>
+}
+
+/// Reusable physical block stage constructed before capturing an item.
+pub struct SiteMediaStage {
+    /// Stage key name.
+    pub name: str
+    /// Floor block ID placed across `-9..=9` at `y = -61`.
+    pub floor_block: str
+    /// Wall-clock settle wait in milliseconds.
+    pub wait_ms: u64
+    /// Frame settle wait count.
+    pub wait_frames: u32
+    /// Setup Minecraft commands building the stage.
+    pub commands: Vec<str>
+}
+
+/// Post-encode file copy from one primary output to a docs path.
+pub struct SiteMediaDocsCopy {
+    /// Owning `SiteMediaItem.id`.
+    pub source_id: str
+    /// Source relative path under `out_dir`.
+    pub from: str
+    /// Destination relative path under `out_dir`.
+    pub to: str
+}
+
+/// Default codec parameters from `site_media_plan.json`.
+pub struct SiteMediaCodec {
+    /// Video encoder name (must be `"libvpx-vp9"`).
+    pub video: str
+    /// Default VP9 CRF (`0..=63`).
+    pub crf: u32
+    /// Hero VP9 CRF (`0..=63`).
+    pub hero_crf: u32
+    /// Maximum hero size before raising CRF.
+    pub hero_crf_max_bytes: u64
+    /// VP9 deadline (`"good"`, `"best"`, `"realtime"`).
+    pub deadline: str
+    /// Pixel format (for example `"yuv420p"`).
+    pub pix_fmt: str
+    /// Keyframe interval (`-g`).
+    pub gop: u32
+    /// VP9 row-based multithreading flag (`-row-mt`).
+    pub row_mt: u32
+    /// Whether audio is enabled in the codec config.
+    pub audio: bool
+    /// Default WebP quality (`0..=100`).
+    pub webp_quality: u32
+    /// Default WebP compression level (`0..=6`).
+    pub webp_compression_level: u32
+}
+
+/// Session bundle specification (`ember` or `laserio`).
+pub struct SiteMediaSessionSpec {
+    /// Session name (`"ember"` or `"laserio"`).
+    pub name: str
+    /// Relative `.clot` bundle filename.
+    pub clot: str
+    /// Courtyard preset (for example `"scenic_spruce"`).
+    pub courtyard: str
+}
+
+/// Parsed and validated `site_media_plan.json`.
+pub struct SiteMediaPlan {
+    /// Schema version (must be `1`).
+    pub version: u32
+    /// World seed string.
+    pub seed: str
+    /// Target Minecraft version (`"26.1.2"` or `"1.21.1"`).
+    pub mc_version: str
+    /// Capture frame width in pixels.
+    pub width: u32
+    /// Capture frame height in pixels.
+    pub height: u32
+    /// Integer GUI scale.
+    pub gui_scale: u32
+    /// Chunk render distance.
+    pub render_distance: u32
+    /// Maximum FPS cap.
+    pub max_fps: u32
+    /// Default video frame rate.
+    pub fps: u32
+    /// Recording pace mode (must be `"fixed_step"`).
+    pub pace: str
+    /// Default relative output directory.
+    pub default_out_dir: str
+    /// Default maximum WebM size in bytes.
+    pub max_webm_bytes: u64
+    /// Default maximum WebP size in bytes.
+    pub max_webp_bytes: u64
+    /// Default codec configuration.
+    pub codec: SiteMediaCodec
+    /// Session bundle definitions.
+    pub sessions: Vec<SiteMediaSessionSpec>
+    /// Reusable stage definitions.
+    pub stages: Vec<SiteMediaStage>
+    /// Ordered still and video items.
+    pub items: Vec<SiteMediaItem>
+    /// Post-encode documentation copy specifications.
+    pub docs_copies: Vec<SiteMediaDocsCopy>
+}
+
+/// Stream summary parsed from `ffprobe -of json`.
+pub struct SiteMediaProbe {
+    /// File size on disk in bytes.
+    pub bytes: u64
+    /// Frame width in pixels.
+    pub width: u32
+    /// Frame height in pixels.
+    pub height: u32
+    /// Video/image codec name (`"vp9"`, `"webp"`, ...).
+    pub codec: str
+    /// Pixel format (for example `"yuv420p"`).
+    pub pix_fmt: str
+    /// Frame rate fraction string (for example `"30/1"`).
+    pub fps: str
+    /// Decoded frame count (`1` for still images).
+    pub frames: u64
+    /// Number of audio streams (`0` for silent assets).
+    pub audio_streams: u32
+}
+
+/// Reference to one command string inside a `SiteMediaPlan` for safety diagnostics.
+pub struct SiteMediaCmdRef {
+    /// Human-readable location inside the plan.
+    pub where_loc: str
+    /// Command string to inspect.
+    pub text: str
+}
+
+/// Parsed CLI options for `marrow capture-site`.
+pub struct CaptureSiteOptions {
+    /// Path to `site_media_plan.json`.
+    pub plan_path: str
+    /// Optional binary staging directory.
+    pub bin_dir: str
+    /// Optional output directory override.
+    pub out_dir: str
+    /// Optional scratch work directory override.
+    pub work_dir: str
+    /// Optional contact-strip output directory.
+    pub strips_dir: str
+    /// Optional JSON report output path.
+    pub report_path: str
+    /// Optional explicit agent `control.json` path (attach mode).
+    pub control_path: str
+    /// Optional explicit running game directory (attach mode).
+    pub game_dir: str
+    /// True when `--only` was supplied.
+    pub has_only: bool
+    /// Requested item IDs from `--only`.
+    pub only: Vec<str>
+    /// True when `--all` was supplied.
+    pub all: bool
+    /// True when `--list` was supplied.
+    pub list: bool
+    /// True when `--verify-plan` was supplied.
+    pub verify_plan: bool
+    /// True when `--dry-run` was supplied.
+    pub dry_run: bool
+    /// True when `--skip-docs` was supplied.
+    pub skip_docs: bool
+    /// True when `--skip-encode` was supplied.
+    pub skip_encode: bool
+    /// True when `--force` was supplied.
+    pub force: bool
+    /// True when `--keep-raw` was supplied.
+    pub keep_raw: bool
+    /// True when `--rebuild-clots` was supplied.
+    pub rebuild_clots: bool
+    /// Optional override for `--agent-core` / `--no-agent-core`.
+    pub agent_core: Option<bool>
+    /// Optional MVMAP path.
+    pub mvmap_path: str
+    /// Optional MCPT path.
+    pub mcpt_path: str
+    /// True when `--record-audio` was supplied.
+    pub record_audio: bool
+    /// Optional explicit WAV output path for `--record-audio`.
+    pub record_audio_path: str
+    /// True when `--json` was supplied.
+    pub as_json: bool
+    /// True when `--self-test` was supplied.
+    pub self_test: bool
+    /// True when `-h` or `--help` was supplied.
+    pub show_help: bool
+}
+
+priv struct CsSessionTask {
+    pub is_still: bool
+    pub item_idx: u64
+    pub seg_idx: u64
+    pub raw_path: str
+}
+
+priv struct CsOutputRec {
+    pub rel: str
+    pub kind: str
+    pub bytes: u64
+    pub width: u32
+    pub height: u32
+    pub note: str
+}
+
+// ---------------------------------------------------------------------------
+// Pure geometry, crop, size-gate, and safety helpers
+// ---------------------------------------------------------------------------
+
+priv fn cs_empty_pose() -> SiteMediaPose {
+    SiteMediaPose { ex: 0.0f64, ey: 0.0f64, ez: 0.0f64, tx: 0.0f64, ty: 0.0f64, tz: 0.0f64 }
+}
+
+priv fn cs_emit_err(as_json: bool, msg: str) needs { std.sys.Stdio } {
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":false,\"error\":")
+        json_push_str(mut jb, msg)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        err_line("[capture_site] ERROR: ${msg}")
+    }
+}
+
+/// Computes a centered, even-aligned crop rectangle for `zoom_pct` (`100` = full
+/// hero frame, `150` = tight compact gallery framing, up to `1000`).
+pub fn site_media_compute_crop_for_zoom(src_w: u32, src_h: u32, zoom_pct: u32) -> Result<CropRect, str> {
+    if src_w == 0u32 || src_h == 0u32 {
+        return .Err("source dimensions must be positive (got ${src_w}x${src_h})")
+    }
+    if zoom_pct < 100u32 || zoom_pct > 1000u32 {
+        return .Err("zoom_pct must be in 100..=1000 (got ${zoom_pct})")
+    }
+    if zoom_pct == 100u32 {
+        return .Ok(CropRect { x: 0u32, y: 0u32, w: src_w, h: src_h })
+    }
+    let raw_w: u32 = ((src_w.to_u64() * 100u64) / zoom_pct.to_u64()).to_u32()
+    let raw_h: u32 = ((src_h.to_u64() * 100u64) / zoom_pct.to_u64()).to_u32()
+    // Align to even dimensions for VP9 yuv420p when source is at least 2px.
+    let cw: u32 = if src_w >= 2u32 {
+        let e: u32 = raw_w - (raw_w % 2u32)
+        if e < 2u32 { 2u32 } else { e }
+    } else {
+        1u32
+    }
+    let ch: u32 = if src_h >= 2u32 {
+        let e: u32 = raw_h - (raw_h % 2u32)
+        if e < 2u32 { 2u32 } else { e }
+    } else {
+        1u32
+    }
+    let cx: u32 = (src_w - cw) / 2u32
+    let cy: u32 = (src_h - ch) / 2u32
+    .Ok(CropRect { x: cx, y: cy, w: cw, h: ch })
+}
+
+/// Formats a `CropRect` as an `ffmpeg` `crop=W:H:X:Y` filter value (without the `crop=` prefix).
+pub fn site_media_format_crop_ffmpeg(crop: CropRect) -> str {
+    "${crop.w}:${crop.h}:${crop.x}:${crop.y}"
+}
+
+/// Validates an `ffmpeg` `W:H:X:Y` crop string and returns the corresponding `CropRect`.
+pub fn site_media_validate_crop(crop: str, label: str) -> Result<CropRect, str> {
+    let parts: [u32; 4] = [0u32; 4]
+    let count: u64 = 0u64
+    let start: u64 = 0u64
+    let n: u64 = crop.len()
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || crop.byte(i) == ':' {
+            if count >= 4u64 {
+                return .Err("${label}: invalid crop '${crop}' (expected W:H:X:Y)")
+            }
+            let seg: str = crop[start..i]
+            if seg.len() == 0u64 || !is_all_digits(seg) {
+                return .Err("${label}: invalid crop '${crop}' (expected W:H:X:Y)")
+            }
+            match parse_u32_dec_opt(seg) {
+                .Some(v) => parts[count] = v,
+                .None => return .Err("${label}: invalid crop '${crop}' (expected W:H:X:Y)"),
+            }
+            count += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if count != 4u64 {
+        return .Err("${label}: invalid crop '${crop}' (expected W:H:X:Y)")
+    }
+    if parts[0u64] == 0u32 || parts[1u64] == 0u32 {
+        return .Err("${label}: crop width and height must be positive")
+    }
+    .Ok(CropRect { x: parts[2u64], y: parts[3u64], w: parts[0u64], h: parts[1u64] })
+}
+
+/// Verifies that an encoded asset's byte length is non-zero, within `limit`,
+/// and strictly within the hard `25 MiB` (`SITE_MEDIA_HARD_MAX_BYTES`) cap.
+pub fn site_media_check_size_gate(bytes: u64, limit: u64, label: str) -> Result<(), str> {
+    if bytes == 0u64 {
+        return .Err("${label}: encoded output is empty (0 B)")
+    }
+    if bytes > SITE_MEDIA_HARD_MAX_BYTES {
+        return .Err("${label}: size ${bytes} B exceeds hard 25 MiB limit (${SITE_MEDIA_HARD_MAX_BYTES} B)")
+    }
+    if limit > 0u64 && bytes > limit {
+        return .Err("${label}: size ${bytes} B exceeds plan limit ${limit} B")
+    }
+    .Ok(())
+}
+
+/// Computes yaw and pitch (in degrees) pointing from `pose.e*` toward `pose.t*`.
+pub fn site_media_aim(pose: SiteMediaPose) -> SiteMediaAim {
+    let dx: f64 = pose.tx - pose.ex
+    let dy: f64 = pose.ty - pose.ey
+    let dz: f64 = pose.tz - pose.ez
+    let horiz: f64 = std.f64.hypot(dx, dz)
+    SiteMediaAim {
+        yaw: (std.f64.atan2(-dx, dz) * 180.0f64) / std.f64.PI
+        pitch: (-std.f64.atan2(dy, horiz) * 180.0f64) / std.f64.PI
+    }
+}
+
+/// Validates a Minecraft command against `CMD_EXEC` safety rules (reusing `validate_e2e_cmd_text`),
+/// annotating quoted `/summon` commands with the quote-free `Tags:[...]` guidance.
+pub fn site_media_find_forbidden_cmd(text: str) -> Option<str> {
+    let raw: [u8] = text
+    if raw.len() > CS_MAX_CMD_BYTES {
+        return .Some("command exceeds ${CS_MAX_CMD_BYTES} bytes (${raw.len()} B)")
+    }
+    let trimmed: str = text.trim()
+    let is_summon: bool = trimmed.starts_with("/summon")
+    if is_summon {
+        if text.contains("\"") {
+            return .Some("quoted /summon contains forbidden double quote (\") (use quote-free Tags:[...] + /item replace)")
+        }
+        if text.contains("'") {
+            return .Some("quoted /summon contains forbidden single quote (') (use quote-free Tags:[...] + /item replace)")
+        }
+    }
+    match validate_e2e_cmd_text(text) {
+        .Ok(()) => .None,
+        .Err(e) => .Some(move e),
+    }
+}
+
+/// Validates that `rel_path` is a strict forward-slash relative path without drive
+/// prefixes, leading `/` or `~`, backslashes, control bytes, whitespace padding,
+/// empty segments, `.`, `..`, or Windows reserved device names.
+pub fn site_media_validate_safe_rel_path(rel_path: str, label: str) -> Result<(), str> {
+    if rel_path.len() == 0u64 {
+        return .Err("${label}: missing or empty relative path")
+    }
+    if rel_path.trim() != rel_path {
+        return .Err("${label}: path '${rel_path}' has leading or trailing whitespace")
+    }
+    let i: u64 = 0u64
+    while i < rel_path.len() {
+        let c: u8 = rel_path.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return .Err("${label}: path contains control character")
+        }
+        i += 1u64
+    }
+    if rel_path.contains("\\") {
+        return .Err("${label}: path '${rel_path}' must use forward slashes (no backslashes)")
+    }
+    if rel_path.byte(0u64) == '/' || rel_path.byte(0u64) == '~' || mp_is_abs_path(rel_path) {
+        return .Err("${label}: path '${rel_path}' must be relative")
+    }
+    let n: u64 = rel_path.len()
+    let start: u64 = 0u64
+    let j: u64 = 0u64
+    while j <= n {
+        if j == n || rel_path.byte(j) == '/' {
+            let seg: str = rel_path[start..j]
+            if seg.len() == 0u64 || seg == "." || seg == ".." {
+                return .Err("${label}: path '${rel_path}' contains unsafe segment '${seg}'")
+            }
+            if is_windows_reserved_device_name(seg) {
+                return .Err("${label}: path '${rel_path}' contains reserved device name '${seg}'")
+            }
+            start = j + 1u64
+        }
+        j += 1u64
+    }
+    if !is_confined_rel_file_path(rel_path) {
+        return .Err("${label}: path '${rel_path}' rejected as unsafe relative path")
+    }
+    .Ok(())
+}
+
+/// Lightweight substring matcher for `wait_until_match` supporting `\d`, `\s`,
+/// `\w`, `.`, and escaped literals without requiring an external regex package.
+pub fn site_media_match_pattern(text: str, pattern: str) -> bool {
+    let tb: [u8] = text
+    let pb: [u8] = pattern
+    if pb.len() == 0u64 {
+        return true
+    }
+    let ti: u64 = 0u64
+    while ti <= tb.len() {
+        let tpos: u64 = ti
+        let ppos: u64 = 0u64
+        let ok: bool = true
+        while ppos < pb.len() {
+            if tpos >= tb.len() {
+                ok = false
+                break
+            }
+            let tc: u8 = tb[tpos]
+            let pc: u8 = pb[ppos]
+            if pc == '\\' && ppos + 1u64 < pb.len() {
+                let esc: u8 = pb[ppos + 1u64]
+                if esc == 'd' {
+                    if !(tc >= '0' && tc <= '9') { ok = false; break }
+                } else if esc == 's' {
+                    if !(tc == ' ' || tc == '\t' || tc == '\n' || tc == '\r') { ok = false; break }
+                } else if esc == 'w' {
+                    if !doc_is_ident_char(tc) { ok = false; break }
+                } else if tc != esc {
+                    ok = false
+                    break
+                }
+                ppos += 2u64
+                tpos += 1u64
+            } else if pc == '.' {
+                ppos += 1u64
+                tpos += 1u64
+            } else {
+                if tc != pc { ok = false; break }
+                ppos += 1u64
+                tpos += 1u64
+            }
+        }
+        if ok {
+            return true
+        }
+        ti += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Plan parsing & validation
+// ---------------------------------------------------------------------------
+
+priv fn cs_req_str(obj: std.json.Cursor, key: str, ctx: str) -> Result<str, str> {
+    match e2e_opt_str_field(obj, key, ctx) {
+        .Ok(.Some(s)) => .Ok(s.clone()),
+        .Ok(.None) => .Err("${ctx}: missing required string '${key}'"),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+priv fn cs_req_i64(obj: std.json.Cursor, key: str, ctx: str) -> Result<i64, str> {
+    let fo: Option<std.json.Cursor> = try { obj.opt_field(key)? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed '${key}'") }
+    let .Some(fc) = fo else { return .Err("${ctx}: missing integer '${key}'") }
+    let v: i64 = try { fc.as_i64()? } catch { std.json.Bad { .. } => return .Err("${ctx}.${key}: expected integer") }
+    .Ok(v)
+}
+
+priv fn cs_opt_u64_nullable(obj: std.json.Cursor, key: str, ctx: str) -> Result<Option<u64>, str> {
+    let fo: Option<std.json.Cursor> = try { obj.opt_field(key)? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed '${key}'") }
+    let .Some(fc) = fo else { return .Ok(.None) }
+    let k: std.json.Kind = try { fc.kind()? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed '${key}'") }
+    if k == .Null { return .Ok(.None) }
+    if k != .Number { return .Err("${ctx}.${key}: expected non-negative integer") }
+    let v: u64 = try { fc.as_u64()? } catch { std.json.Bad { .. } => return .Err("${ctx}.${key}: expected non-negative integer") }
+    .Ok(.Some(v))
+}
+
+priv fn cs_parse_pose(obj: std.json.Cursor, ctx: str) -> Result<SiteMediaPose, str> {
+    let co: Option<std.json.Cursor> = try { obj.opt_field("camera")? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed camera") }
+    let .Some(cc) = co else { return .Err("${ctx}: missing camera") }
+    if (try { cc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Object {
+        return .Err("${ctx}: camera must be object")
+    }
+    let eo: Option<std.json.Cursor> = try { cc.opt_field("eye")? } catch { std.json.Bad { .. } => return .Err("${ctx}.camera.eye: malformed") }
+    let to: Option<std.json.Cursor> = try { cc.opt_field("target")? } catch { std.json.Bad { .. } => return .Err("${ctx}.camera.target: malformed") }
+    let .Some(ec) = eo else { return .Err("${ctx}.camera: missing eye") }
+    let .Some(tc) = to else { return .Err("${ctx}.camera: missing target") }
+    let (ex, ey, ez) = match rec_parse_vec3_f64(ec, "${ctx}.camera.eye") { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+    let (tx, ty, tz) = match rec_parse_vec3_f64(tc, "${ctx}.camera.target") { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+    .Ok(SiteMediaPose { ex: ex, ey: ey, ez: ez, tx: tx, ty: ty, tz: tz })
+}
+
+priv fn cs_parse_str_array(arr: std.json.Cursor, ctx: str) -> Result<Vec<str>, str> {
+    if (try { arr.kind()? } catch { std.json.Bad { .. } => .Null }) != .Array {
+        return .Err("${ctx}: expected string array")
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let it: std.json.Cursor = arr
+    while true {
+        let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed array") }
+        let .Some(el) = eo else { break }
+        let s: str = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err("${ctx}: expected string element") }
+        out.push(move s)
+    }
+    .Ok(move out)
+}
+
+priv fn cs_parse_action(ac: std.json.Cursor, ctx: str) -> Result<SiteMediaAction, str> {
+    if (try { ac.kind()? } catch { std.json.Bad { .. } => .Null }) != .Object {
+        return .Err("${ctx}: expected action object")
+    }
+    let kind: str = match cs_req_str(ac, "type", ctx) { .Ok(s) => move s, .Err(e) => return .Err(e.clone()) }
+    let act: SiteMediaAction = SiteMediaAction {
+        kind: kind.clone()
+        key: ""
+        value: ""
+        body_json: ""
+        text: ""
+        needle: ""
+        pattern: ""
+        flag: false
+        has_instant: false
+        instant: true
+        num_a: 0u64
+        num_b: 0u64
+        ticks: 0i64
+        ids: Vec.new<str>()
+    }
+    if kind == "cfg" {
+        act.key = match cs_req_str(ac, "key", ctx) { .Ok(s) => move s, .Err(e) => return .Err(e.clone()) }
+        act.value = match cs_req_str(ac, "value", ctx) { .Ok(s) => move s, .Err(e) => return .Err(e.clone()) }
+    } else if kind == "act" {
+        let bo: Option<std.json.Cursor> = try { ac.opt_field("body")? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed body") }
+        let .Some(bc) = bo else { return .Err("${ctx}: act missing body") }
+        let rb: [u8] = try { bc.raw()? } catch { std.json.Bad { .. } => return .Err("${ctx}: malformed body") }
+        act.body_json = slice_to_str_lossy(rb)
+        if (try { bc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Object {
+            match e2e_opt_str_field(bc, "type", "${ctx}.body") {
+                .Ok(.Some(bt)) => {
+                    if bt == "cmd" {
+                        match e2e_opt_str_field(bc, "text", "${ctx}.body") {
+                            .Ok(.Some(tx)) => act.text = tx.clone(),
+                            _ => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    } else if kind == "cmd" {
+        act.text = match cs_req_str(ac, "text", ctx) { .Ok(s) => move s, .Err(e) => return .Err(e.clone()) }
+    } else if kind == "wait" {
+        act.num_a = match cs_opt_u64_nullable(ac, "ms", ctx) { .Ok(.Some(v)) => v, .Ok(.None) => 0u64, .Err(e) => return .Err(e.clone()) }
+        act.num_b = match cs_opt_u64_nullable(ac, "frames", ctx) { .Ok(.Some(v)) => v, .Ok(.None) => 0u64, .Err(e) => return .Err(e.clone()) }
+    } else if kind == "drawer" {
+        act.flag = match e2e_opt_bool_field(ac, "open", ctx) { .Ok(.Some(b)) => b, _ => return .Err("${ctx}: drawer missing bool open") }
+    } else if kind == "vitals" {
+        act.flag = match e2e_opt_bool_field(ac, "visible", ctx) { .Ok(.Some(b)) => b, _ => return .Err("${ctx}: vitals missing bool visible") }
+    } else if kind == "expand_vitals" {
+        act.flag = match e2e_opt_bool_field(ac, "expanded", ctx) { .Ok(.Some(b)) => b, _ => return .Err("${ctx}: expand_vitals missing bool expanded") }
+    } else if kind == "pack" {
+        act.num_a = match cs_opt_u64_nullable(ac, "index", ctx) { .Ok(.Some(v)) => v, _ => return .Err("${ctx}: pack missing index") }
+        match e2e_opt_bool_field(ac, "instant", ctx) {
+            .Ok(.Some(b)) => {
+                act.has_instant = true
+                act.instant = b
+            },
+            .Ok(.None) => (),
+            .Err(e) => return .Err(e.clone()),
+        }
+    } else if kind == "time" {
+        act.ticks = match cs_req_i64(ac, "ticks", ctx) { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+    } else if kind == "click_if_contains" {
+        act.needle = match cs_req_str(ac, "needle", ctx) { .Ok(s) => move s, .Err(e) => return .Err(e.clone()) }
+        let io: Option<std.json.Cursor> = try { ac.opt_field("ids")? } catch { std.json.Bad { .. } => return .Err("${ctx}: missing ids") }
+        let .Some(ic) = io else { return .Err("${ctx}: missing ids") }
+        act.ids = match cs_parse_str_array(ic, "${ctx}.ids") { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+        act.num_a = match cs_opt_u64_nullable(ac, "wait_ms", ctx) { .Ok(.Some(v)) => v, .Ok(.None) => 200u64, .Err(e) => return .Err(e.clone()) }
+        act.num_b = match cs_opt_u64_nullable(ac, "wait_frames", ctx) { .Ok(.Some(v)) => v, .Ok(.None) => 10u64, .Err(e) => return .Err(e.clone()) }
+    } else if kind == "wait_until_match" {
+        act.pattern = match cs_req_str(ac, "pattern", ctx) { .Ok(s) => move s, .Err(e) => return .Err(e.clone()) }
+        act.num_a = match cs_opt_u64_nullable(ac, "step_frames", ctx) { .Ok(.Some(v)) => v, .Ok(.None) => 60u64, .Err(e) => return .Err(e.clone()) }
+        act.num_b = match cs_opt_u64_nullable(ac, "max_attempts", ctx) { .Ok(.Some(v)) => v, .Ok(.None) => 8u64, .Err(e) => return .Err(e.clone()) }
+    } else {
+        return .Err("${ctx}: unknown action type '${kind}'")
+    }
+    .Ok(move act)
+}
+
+priv fn cs_parse_opt_actions(obj: std.json.Cursor, key: str, ctx: str) -> Result<Vec<SiteMediaAction>, str> {
+    let fo: Option<std.json.Cursor> = try { obj.opt_field(key)? } catch { std.json.Bad { .. } => return .Err("${ctx}.${key}: malformed") }
+    let .Some(fc) = fo else { return .Ok(Vec.new<SiteMediaAction>()) }
+    if (try { fc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Null {
+        return .Ok(Vec.new<SiteMediaAction>())
+    }
+    if (try { fc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Array {
+        return .Err("${ctx}.${key}: expected array")
+    }
+    let out: Vec<SiteMediaAction> = Vec.new<SiteMediaAction>()
+    let it: std.json.Cursor = fc
+    while true {
+        let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .Err("${ctx}.${key}: malformed element") }
+        let .Some(el) = eo else { break }
+        if out.len() >= CS_MAX_ACTIONS {
+            return .Err("${ctx}.${key}: exceeds ${CS_MAX_ACTIONS} actions")
+        }
+        let idx: u64 = out.len()
+        match cs_parse_action(el, "${ctx}.${key}[${idx}]") {
+            .Ok(a) => out.push(move a),
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn cs_parse_segment(sc: std.json.Cursor, ctx: str) -> Result<SiteMediaSegment, str> {
+    if (try { sc.kind()? } catch { std.json.Bad { .. } => .Null }) != .Object {
+        return .Err("${ctx}: expected segment object")
+    }
+    let id: str = mp_str_or(sc, "id", ctx, "")
+    let session: str = mp_str_or(sc, "session", ctx, "")
+    let stage: str = mp_str_or(sc, "stage", ctx, "")
+    let time_v: i64 = match cs_req_i64(sc, "time", ctx) { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+    let pack_v: u32 = match rec_opt_u32_range(sc, "pack", 0u32, 10000u32, ctx) { .Ok(.Some(v)) => v, .Ok(.None) => 0u32, .Err(e) => return .Err(e.clone()) }
+    let cam: SiteMediaPose = match cs_parse_pose(sc, ctx) { .Ok(p) => p, .Err(e) => return .Err(e.clone()) }
+    let frames: u32 = match rec_opt_u32_range(sc, "frames", 0u32, 100000u32, ctx) { .Ok(.Some(v)) => v, .Ok(.None) => 0u32, .Err(e) => return .Err(e.clone()) }
+    let has_prime: bool = false
+    let prime: SiteMediaPrimeTransition = SiteMediaPrimeTransition { from_pack: 0u32, to_pack: 0u32, mode: 0u32, prime_ms: 0u32, ms: 0u32 }
+    let po: Option<std.json.Cursor> = try { sc.opt_field("prime_transition")? } catch { std.json.Bad { .. } => return .Err("${ctx}.prime_transition: malformed") }
+    if po is .Some(pc) {
+        if (try { pc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Object {
+            has_prime = true
+            prime.from_pack = mp_u64_or(pc, "from_pack", "${ctx}.prime_transition", 0u64).to_u32()
+            prime.to_pack = mp_u64_or(pc, "to_pack", "${ctx}.prime_transition", 0u64).to_u32()
+            prime.mode = mp_u64_or(pc, "mode", "${ctx}.prime_transition", 0u64).to_u32()
+            prime.prime_ms = mp_u64_or(pc, "prime_ms", "${ctx}.prime_transition", 0u64).to_u32()
+            prime.ms = mp_u64_or(pc, "ms", "${ctx}.prime_transition", 0u64).to_u32()
+        }
+    }
+    let setup: Vec<SiteMediaAction> = match cs_parse_opt_actions(sc, "setup", ctx) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+    let teardown: Vec<SiteMediaAction> = match cs_parse_opt_actions(sc, "teardown", ctx) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+    let cues: Vec<SiteMediaCue> = Vec.new<SiteMediaCue>()
+    let cuo: Option<std.json.Cursor> = try { sc.opt_field("cues")? } catch { std.json.Bad { .. } => return .Err("${ctx}.cues: malformed") }
+    if cuo is .Some(cuc) {
+        if (try { cuc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Array {
+            let cit: std.json.Cursor = cuc
+            while true {
+                let eo: Option<std.json.Cursor> = try { cit.next_elem()? } catch { std.json.Bad { .. } => return .Err("${ctx}.cues: malformed element") }
+                let .Some(el) = eo else { break }
+                if cues.len() >= CS_MAX_CUES {
+                    return .Err("${ctx}.cues: exceeds ${CS_MAX_CUES}")
+                }
+                let at_f: u32 = mp_u64_or(el, "at_frame", "${ctx}.cue", 0u64).to_u32()
+                let lbl: str = mp_str_or(el, "label", "${ctx}.cue", "")
+                let par: bool = mp_bool_or(el, "parallel", "${ctx}.cue", false)
+                let acts: Vec<SiteMediaAction> = match cs_parse_opt_actions(el, "actions", "${ctx}.cue(${lbl})") { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+                cues.push(SiteMediaCue { at_frame: at_f, label: move lbl, parallel: par, actions: move acts })
+            }
+        }
+    }
+    .Ok(SiteMediaSegment {
+        id: move id
+        session: move session
+        stage: move stage
+        time: time_v
+        pack: pack_v
+        camera: cam
+        frames: frames
+        has_prime: has_prime
+        prime: prime
+        setup: move setup
+        cues: move cues
+        teardown: move teardown
+    })
+}
+
+priv fn cs_parse_plan_raw(raw: str) -> Result<SiteMediaPlan, str> {
+    let bytes: [u8] = raw
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    if (try { root.kind()? } catch { std.json.Bad { .. } => return .Err("malformed JSON") }) != .Object {
+        return .Err("root must be a JSON object")
+    }
+    let version: u32 = mp_u64_or(root, "version", "plan", 0u64).to_u32()
+    let seed: str = mp_str_or(root, "seed", "plan", "")
+    let mc_version: str = mp_str_or(root, "mc_version", "plan", "")
+    let width: u32 = mp_u64_or(root, "width", "plan", 0u64).to_u32()
+    let height: u32 = mp_u64_or(root, "height", "plan", 0u64).to_u32()
+    let gui_scale: u32 = mp_u64_or(root, "gui_scale", "plan", 2u64).to_u32()
+    let render_distance: u32 = mp_u64_or(root, "render_distance", "plan", 10u64).to_u32()
+    let max_fps: u32 = mp_u64_or(root, "max_fps", "plan", 120u64).to_u32()
+    let fps: u32 = mp_u64_or(root, "fps", "plan", 0u64).to_u32()
+    let pace: str = mp_str_or(root, "pace", "plan", "")
+    let default_out_dir: str = mp_str_or(root, "default_out_dir", "plan", "")
+    let max_webm_bytes: u64 = mp_u64_or(root, "max_webm_bytes", "plan", 2097152u64)
+    let max_webp_bytes: u64 = mp_u64_or(root, "max_webp_bytes", "plan", 204800u64)
+
+    let codec: SiteMediaCodec = SiteMediaCodec {
+        video: ""
+        crf: 29u32
+        hero_crf: 27u32
+        hero_crf_max_bytes: 921600u64
+        deadline: "good"
+        pix_fmt: "yuv420p"
+        gop: 60u32
+        row_mt: 1u32
+        audio: false
+        webp_quality: SITE_MEDIA_DEFAULT_WEBP_QUALITY
+        webp_compression_level: SITE_MEDIA_DEFAULT_WEBP_COMPRESSION
+    }
+    let co: Option<std.json.Cursor> = try { root.opt_field("codec")? } catch { std.json.Bad { .. } => return .Err("malformed codec") }
+    if co is .Some(cc) {
+        if (try { cc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Object {
+            codec.video = mp_str_or(cc, "video", "codec", "")
+            codec.crf = mp_u64_or(cc, "crf", "codec", 29u64).to_u32()
+            codec.hero_crf = mp_u64_or(cc, "hero_crf", "codec", 27u64).to_u32()
+            codec.hero_crf_max_bytes = mp_u64_or(cc, "hero_crf_max_bytes", "codec", 921600u64)
+            codec.deadline = mp_str_or(cc, "deadline", "codec", "good")
+            codec.pix_fmt = mp_str_or(cc, "pix_fmt", "codec", "yuv420p")
+            codec.gop = mp_u64_or(cc, "gop", "codec", 60u64).to_u32()
+            codec.row_mt = mp_u64_or(cc, "row_mt", "codec", 1u64).to_u32()
+            codec.audio = mp_bool_or(cc, "audio", "codec", false)
+            codec.webp_quality = mp_u64_or(cc, "webp_quality", "codec", 86u64).to_u32()
+            codec.webp_compression_level = mp_u64_or(cc, "webp_compression_level", "codec", 6u64).to_u32()
+        }
+    }
+
+    let sessions: Vec<SiteMediaSessionSpec> = Vec.new<SiteMediaSessionSpec>()
+    let so: Option<std.json.Cursor> = try { root.opt_field("sessions")? } catch { std.json.Bad { .. } => return .Err("malformed sessions") }
+    if so is .Some(sc) {
+        if (try { sc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Object {
+            let sit: std.json.Cursor = sc
+            while true {
+                let fo: Option<std.json.Field> = try { sit.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed sessions field") }
+                let .Some(f) = fo else { break }
+                let sname: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Err("malformed session key") }
+                if (try { f.value.kind()? } catch { std.json.Bad { .. } => .Null }) == .Object {
+                    let clot: str = mp_str_or(f.value, "clot", "sessions.${sname}", "")
+                    let cy: str = mp_str_or(f.value, "courtyard", "sessions.${sname}", "")
+                    sessions.push(SiteMediaSessionSpec { name: move sname, clot: move clot, courtyard: move cy })
+                }
+            }
+        }
+    }
+
+    let stages: Vec<SiteMediaStage> = Vec.new<SiteMediaStage>()
+    let sto: Option<std.json.Cursor> = try { root.opt_field("stages")? } catch { std.json.Bad { .. } => return .Err("malformed stages") }
+    if sto is .Some(stc) {
+        if (try { stc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Object {
+            let it: std.json.Cursor = stc
+            while true {
+                let fo: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed stage field") }
+                let .Some(f) = fo else { break }
+                let name: str = try { f.key_str()? } catch { std.json.Bad { .. } => return .Err("malformed stage key") }
+                if (try { f.value.kind()? } catch { std.json.Bad { .. } => .Null }) != .Object {
+                    return .Err("stages.${name}: expected object")
+                }
+                let fb: str = mp_str_or(f.value, "floor_block", "stages.${name}", "")
+                let wms: u64 = mp_u64_or(f.value, "wait_ms", "stages.${name}", 0u64)
+                let wf: u32 = mp_u64_or(f.value, "wait_frames", "stages.${name}", 0u64).to_u32()
+                let cmds: Vec<str> = Vec.new<str>()
+                let cmo: Option<std.json.Cursor> = try { f.value.opt_field("commands")? } catch { std.json.Bad { .. } => return .Err("stages.${name}.commands: malformed") }
+                if cmo is .Some(cmc) {
+                    cmds = match cs_parse_str_array(cmc, "stages.${name}.commands") { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+                }
+                stages.push(SiteMediaStage { name: move name, floor_block: move fb, wait_ms: wms, wait_frames: wf, commands: move cmds })
+            }
+        }
+    }
+
+    let items: Vec<SiteMediaItem> = Vec.new<SiteMediaItem>()
+    let ito: Option<std.json.Cursor> = try { root.opt_field("items")? } catch { std.json.Bad { .. } => return .Err("malformed items") }
+    if ito is .Some(itc) {
+        if (try { itc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Array {
+            let iit: std.json.Cursor = itc
+            while true {
+                let eo: Option<std.json.Cursor> = try { iit.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed item element") }
+                let .Some(ic) = eo else { break }
+                if items.len() >= CS_MAX_ITEMS {
+                    return .Err("items exceeds limit ${CS_MAX_ITEMS}")
+                }
+                let id: str = mp_str_or(ic, "id", "item", "")
+                let kind: str = mp_str_or(ic, "kind", id, "")
+                let doc_only: bool = mp_bool_or(ic, "doc_only", id, false)
+                let out_p: str = mp_str_or(ic, "out", id, "")
+                let crop: str = match e2e_opt_str_field(ic, "crop", id) { .Ok(.Some(s)) => s.clone(), .Ok(.None) => "", .Err(e) => return .Err(e.clone()) }
+                let item: SiteMediaItem = SiteMediaItem {
+                    id: id.clone()
+                    kind: kind.clone()
+                    doc_only: doc_only
+                    session: ""
+                    out: move out_p
+                    stage: ""
+                    time: 0i64
+                    pack: 0u32
+                    camera: cs_empty_pose()
+                    crop: move crop
+                    has_webp_q: false
+                    webp_quality: codec.webp_quality
+                    has_webp_cl: false
+                    webp_compression_level: codec.webp_compression_level
+                    has_max_bytes: false
+                    max_bytes: 0u64
+                    poster: ""
+                    poster_frame: 0u32
+                    has_fps: false
+                    fps: fps
+                    has_crf: false
+                    crf: codec.crf
+                    has_fallback_crf: false
+                    fallback_crf: codec.crf
+                    has_crf_max_bytes: false
+                    crf_max_bytes: 0u64
+                    strip_frames: Vec.new<u32>()
+                    setup: Vec.new<SiteMediaAction>()
+                    teardown: Vec.new<SiteMediaAction>()
+                    segments: Vec.new<SiteMediaSegment>()
+                }
+                match cs_opt_u64_nullable(ic, "max_bytes", id) {
+                    .Ok(.Some(v)) => { item.has_max_bytes = true; item.max_bytes = v },
+                    .Ok(.None) => (),
+                    .Err(e) => return .Err(e.clone()),
+                }
+                if kind == "still" {
+                    item.session = mp_str_or(ic, "session", id, "")
+                    item.stage = mp_str_or(ic, "stage", id, "")
+                    item.time = match cs_req_i64(ic, "time", id) { .Ok(v) => v, .Err(e) => return .Err(e.clone()) }
+                    item.pack = mp_u64_or(ic, "pack", id, 0u64).to_u32()
+                    item.camera = match cs_parse_pose(ic, id) { .Ok(p) => p, .Err(e) => return .Err(e.clone()) }
+                    match cs_opt_u64_nullable(ic, "webp_quality", id) {
+                        .Ok(.Some(v)) => { item.has_webp_q = true; item.webp_quality = v.to_u32() },
+                        _ => (),
+                    }
+                    match cs_opt_u64_nullable(ic, "webp_compression_level", id) {
+                        .Ok(.Some(v)) => { item.has_webp_cl = true; item.webp_compression_level = v.to_u32() },
+                        _ => (),
+                    }
+                    item.setup = match cs_parse_opt_actions(ic, "setup", id) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+                    item.teardown = match cs_parse_opt_actions(ic, "teardown", id) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+                } else if kind == "video" {
+                    item.poster = mp_str_or(ic, "poster", id, "")
+                    item.poster_frame = mp_u64_or(ic, "poster_frame", id, 0u64).to_u32()
+                    match cs_opt_u64_nullable(ic, "fps", id) { .Ok(.Some(v)) => { item.has_fps = true; item.fps = v.to_u32() }, _ => () }
+                    match cs_opt_u64_nullable(ic, "crf", id) { .Ok(.Some(v)) => { item.has_crf = true; item.crf = v.to_u32() }, _ => () }
+                    match cs_opt_u64_nullable(ic, "fallback_crf", id) { .Ok(.Some(v)) => { item.has_fallback_crf = true; item.fallback_crf = v.to_u32() }, _ => () }
+                    match cs_opt_u64_nullable(ic, "crf_max_bytes", id) { .Ok(.Some(v)) => { item.has_crf_max_bytes = true; item.crf_max_bytes = v }, _ => () }
+                    let sfo: Option<std.json.Cursor> = try { ic.opt_field("strip_frames")? } catch { std.json.Bad { .. } => .None }
+                    if sfo is .Some(sfc) {
+                        if (try { sfc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Array {
+                            let sfit: std.json.Cursor = sfc
+                            while true {
+                                let sfe: Option<std.json.Cursor> = try { sfit.next_elem()? } catch { std.json.Bad { .. } => break }
+                                let .Some(el) = sfe else { break }
+                                let fv: u64 = try { el.as_u64()? } catch { std.json.Bad { .. } => return .Err("${id}.strip_frames: expected integer") }
+                                item.strip_frames.push(fv.to_u32())
+                            }
+                        }
+                    }
+                    let sgo: Option<std.json.Cursor> = try { ic.opt_field("segments")? } catch { std.json.Bad { .. } => return .Err("${id}.segments: malformed") }
+                    if sgo is .Some(sgc) {
+                        if (try { sgc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Array {
+                            let sgit: std.json.Cursor = sgc
+                            while true {
+                                let sge: Option<std.json.Cursor> = try { sgit.next_elem()? } catch { std.json.Bad { .. } => return .Err("${id}.segments: malformed element") }
+                                let .Some(el) = sge else { break }
+                                if item.segments.len() >= CS_MAX_SEGMENTS {
+                                    return .Err("${id}.segments: exceeds ${CS_MAX_SEGMENTS}")
+                                }
+                                let si: u64 = item.segments.len()
+                                match cs_parse_segment(el, "${id}.segments[${si}]") {
+                                    .Ok(seg) => item.segments.push(move seg),
+                                    .Err(e) => return .Err(e.clone()),
+                                }
+                            }
+                        }
+                    }
+                }
+                items.push(move item)
+            }
+        }
+    }
+
+    let docs_copies: Vec<SiteMediaDocsCopy> = Vec.new<SiteMediaDocsCopy>()
+    let dco: Option<std.json.Cursor> = try { root.opt_field("docs_copies")? } catch { std.json.Bad { .. } => return .Err("malformed docs_copies") }
+    if dco is .Some(dcc) {
+        if (try { dcc.kind()? } catch { std.json.Bad { .. } => .Null }) == .Array {
+            let dit: std.json.Cursor = dcc
+            while true {
+                let eo: Option<std.json.Cursor> = try { dit.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed docs_copy element") }
+                let .Some(el) = eo else { break }
+                let sid: str = mp_str_or(el, "source_id", "docs_copy", "")
+                let from_p: str = mp_str_or(el, "from", "docs_copy", "")
+                let to_p: str = mp_str_or(el, "to", "docs_copy", "")
+                docs_copies.push(SiteMediaDocsCopy { source_id: move sid, from: move from_p, to: move to_p })
+            }
+        }
+    }
+
+    .Ok(SiteMediaPlan {
+        version: version
+        seed: move seed
+        mc_version: move mc_version
+        width: width
+        height: height
+        gui_scale: gui_scale
+        render_distance: render_distance
+        max_fps: max_fps
+        fps: fps
+        pace: move pace
+        default_out_dir: move default_out_dir
+        max_webm_bytes: max_webm_bytes
+        max_webp_bytes: max_webp_bytes
+        codec: move codec
+        sessions: move sessions
+        stages: move stages
+        items: move items
+        docs_copies: move docs_copies
+    })
+}
+
+priv fn cs_find_session(plan: SiteMediaPlan, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < plan.sessions.len() {
+        if plan.sessions[i].name == name { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cs_find_stage(plan: SiteMediaPlan, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < plan.stages.len() {
+        if plan.stages[i].name == name { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cs_collect_action_cmds(acts: [SiteMediaAction], prefix: str, mut out: Vec<SiteMediaCmdRef>) {
+    let i: u64 = 0u64
+    while i < acts.len() {
+        let a: SiteMediaAction = acts[i]
+        if a.kind == "cmd" {
+            out.push(SiteMediaCmdRef { where_loc: "${prefix}[${i}]", text: a.text.clone() })
+        } else if a.kind == "act" && a.text.len() > 0u64 {
+            out.push(SiteMediaCmdRef { where_loc: "${prefix}[${i}].body.text", text: a.text.clone() })
+        }
+        i += 1u64
+    }
+}
+
+/// Collects every Minecraft command embedded in `plan` (stages, setups, teardowns, and cues).
+pub fn site_media_collect_commands(plan: SiteMediaPlan) -> Vec<SiteMediaCmdRef> {
+    let out: Vec<SiteMediaCmdRef> = Vec.new<SiteMediaCmdRef>()
+    let si: u64 = 0u64
+    while si < plan.stages.len() {
+        let st: SiteMediaStage = plan.stages[si]
+        let ci: u64 = 0u64
+        while ci < st.commands.len() {
+            out.push(SiteMediaCmdRef { where_loc: "stages.${st.name}.commands[${ci}]", text: st.commands[ci].clone() })
+            ci += 1u64
+        }
+        si += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < plan.items.len() {
+        let it: SiteMediaItem = plan.items[ii]
+        if it.kind == "still" {
+            cs_collect_action_cmds(it.setup.view_of(), "${it.id}.setup", mut out)
+            cs_collect_action_cmds(it.teardown.view_of(), "${it.id}.teardown", mut out)
+        } else if it.kind == "video" {
+            let gi: u64 = 0u64
+            while gi < it.segments.len() {
+                let seg: SiteMediaSegment = it.segments[gi]
+                cs_collect_action_cmds(seg.setup.view_of(), "${it.id}.${seg.id}.setup", mut out)
+                cs_collect_action_cmds(seg.teardown.view_of(), "${it.id}.${seg.id}.teardown", mut out)
+                let qi: u64 = 0u64
+                while qi < seg.cues.len() {
+                    let cue: SiteMediaCue = seg.cues[qi]
+                    cs_collect_action_cmds(cue.actions.view_of(), "${it.id}.${seg.id}.cue(${cue.label})", mut out)
+                    qi += 1u64
+                }
+                gi += 1u64
+            }
+        }
+        ii += 1u64
+    }
+    out
+}
+
+/// Validates every invariant of a parsed `SiteMediaPlan`, returning an empty list when valid.
+pub fn site_media_validate_plan(plan: SiteMediaPlan) -> Vec<str> {
+    let errs: Vec<str> = Vec.new<str>()
+    if plan.version != 1u32 { errs.push("Unsupported plan version: ${plan.version}") }
+    if plan.seed.len() == 0u64 { errs.push("Missing seed") }
+    if plan.mc_version != "26.1.2" && plan.mc_version != "1.21.1" {
+        errs.push("Unsupported mc_version: ${plan.mc_version}")
+    }
+    if plan.width == 0u32 || plan.height == 0u32 { errs.push("Invalid dimensions") }
+    if plan.fps == 0u32 { errs.push("Invalid fps") }
+    if plan.pace != "fixed_step" { errs.push("Expected pace 'fixed_step', got '${plan.pace}'") }
+    match site_media_validate_safe_rel_path(plan.default_out_dir, "default_out_dir") {
+        .Ok(()) => (),
+        .Err(e) => errs.push(move e),
+    }
+    if cs_find_session(plan, "ember") is .None || cs_find_session(plan, "laserio") is .None {
+        errs.push("Missing ember/laserio session entries")
+    } else {
+        let s_i: u64 = 0u64
+        while s_i < plan.sessions.len() {
+            let sp: SiteMediaSessionSpec = plan.sessions[s_i]
+            match site_media_validate_safe_rel_path(sp.clot, "sessions.${sp.name}.clot") {
+                .Ok(()) => (),
+                .Err(e) => errs.push(move e),
+            }
+            s_i += 1u64
+        }
+    }
+    if plan.codec.video != "libvpx-vp9" { errs.push("Expected libvpx-vp9 codec, got '${plan.codec.video}'") }
+    if plan.codec.crf > 63u32 { errs.push("Invalid default CRF: ${plan.codec.crf}") }
+    if plan.max_webm_bytes > SITE_MEDIA_HARD_MAX_BYTES {
+        errs.push("max_webm_bytes exceeds hard 25 MiB cap")
+    }
+    if plan.max_webp_bytes > SITE_MEDIA_HARD_MAX_BYTES {
+        errs.push("max_webp_bytes exceeds hard 25 MiB cap")
+    }
+
+    let st_i: u64 = 0u64
+    while st_i < plan.stages.len() {
+        let st: SiteMediaStage = plan.stages[st_i]
+        if site_media_find_forbidden_cmd("/fill -9 -61 -9 9 -61 9 ${st.floor_block} replace") is .Some(r) {
+            errs.push("stages.${st.name}.floor_block: ${r}")
+        }
+        st_i += 1u64
+    }
+    let cmds: Vec<SiteMediaCmdRef> = site_media_collect_commands(plan)
+    let ci: u64 = 0u64
+    while ci < cmds.len() {
+        if site_media_find_forbidden_cmd(cmds[ci].text) is .Some(r) {
+            errs.push("${cmds[ci].where_loc}: ${r}")
+        }
+        ci += 1u64
+    }
+
+    let ids: Vec<str> = Vec.new<str>()
+    let outs: Vec<str> = Vec.new<str>()
+    let ii: u64 = 0u64
+    while ii < plan.items.len() {
+        let it: SiteMediaItem = plan.items[ii]
+        if it.id.len() == 0u64 {
+            errs.push("Item missing id")
+            ii += 1u64
+            continue
+        }
+        if str_vec_contains(ids, it.id) { errs.push("Duplicate item id: ${it.id}") }
+        ids.push(it.id.clone())
+        if it.out.len() == 0u64 {
+            errs.push("${it.id}: missing out")
+        } else {
+            match site_media_validate_safe_rel_path(it.out, "${it.id}.out") {
+                .Ok(()) => (),
+                .Err(e) => errs.push(move e),
+            }
+        }
+        if str_vec_contains(outs, it.out) { errs.push("Duplicate output path: ${it.out}") }
+        outs.push(it.out.clone())
+        if it.crop.len() > 0u64 {
+            match site_media_validate_crop(it.crop, it.id) {
+                .Ok(_) => (),
+                .Err(e) => errs.push(move e),
+            }
+        }
+        if it.has_max_bytes && it.max_bytes > SITE_MEDIA_HARD_MAX_BYTES {
+            errs.push("${it.id}: max_bytes exceeds hard 25 MiB cap")
+        }
+        if it.kind == "still" {
+            if cs_find_session(plan, it.session) is .None { errs.push("${it.id}: unknown session '${it.session}'") }
+            if cs_find_stage(plan, it.stage) is .None { errs.push("${it.id}: unknown stage '${it.stage}'") }
+        } else if it.kind == "video" {
+            if it.poster.len() == 0u64 {
+                errs.push("${it.id}: missing poster")
+            } else {
+                match site_media_validate_safe_rel_path(it.poster, "${it.id}.poster") {
+                    .Ok(()) => (),
+                    .Err(e) => errs.push(move e),
+                }
+            }
+            if str_vec_contains(outs, it.poster) { errs.push("Duplicate output path: ${it.poster}") }
+            outs.push(it.poster.clone())
+            if it.segments.len() == 0u64 {
+                errs.push("${it.id}: video requires at least one segment")
+            } else {
+                if it.has_crf && it.crf > 63u32 { errs.push("${it.id}: invalid crf ${it.crf}") }
+                if it.has_fallback_crf && it.fallback_crf > 63u32 { errs.push("${it.id}: invalid fallback_crf ${it.fallback_crf}") }
+                let seg_ids: Vec<str> = Vec.new<str>()
+                let total_f: u64 = 0u64
+                let gi: u64 = 0u64
+                while gi < it.segments.len() {
+                    let seg: SiteMediaSegment = it.segments[gi]
+                    if seg.id.len() == 0u64 || str_vec_contains(seg_ids, seg.id) {
+                        errs.push("${it.id}: invalid or duplicate segment id '${seg.id}'")
+                    }
+                    seg_ids.push(seg.id.clone())
+                    if cs_find_session(plan, seg.session) is .None { errs.push("${it.id}.${seg.id}: unknown session '${seg.session}'") }
+                    if cs_find_stage(plan, seg.stage) is .None { errs.push("${it.id}.${seg.id}: unknown stage '${seg.stage}'") }
+                    if seg.frames == 0u32 { errs.push("${it.id}.${seg.id}: invalid frames 0") }
+                    let qi: u64 = 0u64
+                    while qi < seg.cues.len() {
+                        let cue: SiteMediaCue = seg.cues[qi]
+                        if cue.at_frame >= seg.frames && seg.frames > 0u32 {
+                            errs.push("${it.id}.${seg.id}: cue '${cue.label}' at_frame ${cue.at_frame} out of range")
+                        }
+                        qi += 1u64
+                    }
+                    total_f += seg.frames.to_u64()
+                    gi += 1u64
+                }
+                if total_f > 0u64 && it.poster_frame.to_u64() >= total_f {
+                    errs.push("${it.id}: poster_frame ${it.poster_frame} out of range 0..${total_f - 1u64}")
+                }
+            }
+        } else {
+            errs.push("Unknown item kind on ${it.id}")
+        }
+        ii += 1u64
+    }
+
+    let di: u64 = 0u64
+    while di < plan.docs_copies.len() {
+        let dc: SiteMediaDocsCopy = plan.docs_copies[di]
+        match site_media_validate_safe_rel_path(dc.from, "docs_copy '${dc.to}'.from") { .Ok(()) => (), .Err(e) => errs.push(move e) }
+        match site_media_validate_safe_rel_path(dc.to, "docs_copy '${dc.to}'.to") { .Ok(()) => (), .Err(e) => errs.push(move e) }
+        if !str_vec_contains(ids, dc.source_id) { errs.push("docs_copy '${dc.to}': unknown source_id '${dc.source_id}'") }
+        if !str_vec_contains(outs, dc.from) { errs.push("docs_copy '${dc.to}': unknown source output '${dc.from}'") }
+        if str_vec_contains(outs, dc.to) { errs.push("Duplicate output path: ${dc.to}") }
+        outs.push(dc.to.clone())
+        di += 1u64
+    }
+    errs
+}
+
+/// Parses, rejects em dashes, and validates a `site_media_plan.json` document.
+pub fn site_media_parse_plan(raw: str, label: str) -> Result<SiteMediaPlan, str> {
+    if sw_contains_em_dash(raw) {
+        return .Err("Plan contains forbidden em dash (U+2014): ${label}")
+    }
+    let plan: SiteMediaPlan = match cs_parse_plan_raw(raw) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err("Invalid plan ${label}: ${e}"),
+    }
+    let errs: Vec<str> = site_media_validate_plan(plan)
+    if errs.len() > 0u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("Invalid plan ${label}:")
+        let i: u64 = 0u64
+        while i < errs.len() {
+            b.push_str("\n  - ${errs[i]}")
+            i += 1u64
+        }
+        return .Err(bytes_to_str_lossy(b))
+    }
+    .Ok(move plan)
+}
+
+/// Filters `plan.items` by optional `--only` IDs and `--skip-docs`.
+pub fn site_media_filter_items(
+    plan: SiteMediaPlan,
+    only_opt: Option<[str]>,
+    skip_docs: bool,
+) -> Result<Vec<u64>, str> {
+    let has_only: bool = only_opt is .Some(_)
+    let want: Vec<str> = Vec.new<str>()
+    if only_opt is .Some(only) {
+        let known: Vec<str> = Vec.with_capacity<str>(plan.items.len())
+        let ki: u64 = 0u64
+        while ki < plan.items.len() {
+            known.push(plan.items[ki].id.clone())
+            ki += 1u64
+        }
+        let oi: u64 = 0u64
+        while oi < only.len() {
+            if !str_vec_contains(known, only[oi]) {
+                return .Err("Unknown item ID(s): ${only[oi]}. Run --list to view valid IDs.")
+            }
+            want.push(only[oi].clone())
+            oi += 1u64
+        }
+    }
+    let out: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < plan.items.len() {
+        let it: SiteMediaItem = plan.items[i]
+        let keep_id: bool = !has_only || str_vec_contains(want, it.id)
+        let keep_doc: bool = !skip_docs || !it.doc_only
+        if keep_id && keep_doc {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+/// Returns `(segment_index, local_frame)` containing `item.poster_frame`.
+pub fn site_media_locate_poster_segment(item: SiteMediaItem) -> Result<(u64, u32), str> {
+    let offset: u64 = 0u64
+    let i: u64 = 0u64
+    while i < item.segments.len() {
+        let seg_f: u64 = item.segments[i].frames.to_u64()
+        if item.poster_frame.to_u64() < offset + seg_f {
+            return .Ok((i, (item.poster_frame.to_u64() - offset).to_u32()))
+        }
+        offset += seg_f
+        i += 1u64
+    }
+    .Err("${item.id}: poster_frame ${item.poster_frame} out of range")
+}
+
+// ---------------------------------------------------------------------------
+// Options, audio env, scenic courtyard, and ffmpeg arg builders
+// ---------------------------------------------------------------------------
+
+/// Renders deterministic headless `options.txt` for `version` reusing `launcher.OptionsConfig`.
+pub fn site_media_render_options_txt(
+    version: str,
+    record_audio: bool,
+    gui_scale: u32,
+    render_distance: u32,
+    max_fps: u32,
+) -> str {
+    let cfg: launcher.OptionsConfig = if record_audio {
+        launcher.OptionsConfig.wave_capture()
+    } else {
+        launcher.OptionsConfig.silent_headless()
+    }
+    cfg.gui_scale = if gui_scale > 16u32 { 16u8 } else { gui_scale.to_u8() }
+    cfg.render_distance = if render_distance > 32u32 { 32u8 } else { render_distance.to_u8() }
+    cfg.max_fps = max_fps
+    let base: str = launcher.render_options_txt_for_version(version, cfg)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(base)
+    if !base.contains("fboEnable:") {
+        b.push_str("fboEnable:true\n")
+    }
+    if !launcher.is_mc_1_7_10(version) && !base.contains("inactivityFpsLimit:") {
+        b.push_str("inactivityFpsLimit:\"minimized\"\n")
+    }
+    b.push_str("fovEffectScale:0.0\nhideMatchedNames:true\n")
+    bytes_to_str_lossy(b)
+}
+
+/// Builds a `KEY=VALUE` environment vector for OpenAL Soft silent null output or WAV capture.
+pub fn site_media_build_audio_env(audio_wav: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw_env: Vec<std.bytes.Bytes> = std.os.environ_bytes()
+    let out: Vec<str> = Vec.with_capacity<str>(raw_env.len() + 2u64)
+    let i: u64 = 0u64
+    while i < raw_env.len() {
+        let entry: str = slice_to_str_lossy(raw_env[i].view_of())
+        let lower: str = prim.ascii_to_lower(entry)
+        let skip: bool = lower.starts_with("alsoft_drivers=")
+            || lower.starts_with("alsoft_wave_out=")
+            || lower.starts_with("marrow_capture_audio=")
+        if !skip {
+            out.push(move entry)
+        }
+        i += 1u64
+    }
+    if audio_wav.len() > 0u64 {
+        let abs_wav: str = resolve_abs_path(audio_wav)
+        out.push("ALSOFT_DRIVERS=wave")
+        out.push("ALSOFT_WAVE_OUT=${abs_wav}")
+    } else {
+        out.push("ALSOFT_DRIVERS=null")
+    }
+    out
+}
+
+/// Builds the Pareto-frontier `ffmpeg` argv (excluding the `ffmpeg` program name)
+/// for VP9 WebM encoding with optional `crop=W:H:X:Y` and optional silent WAV audio mux.
+pub fn site_media_build_vp9_args(
+    input_args: [str],
+    out_webm: str,
+    fps: u32,
+    crf: u32,
+    codec: SiteMediaCodec,
+    crop: str,
+    audio_path: str,
+) -> Result<Vec<str>, str> {
+    if !is_safe_ffmpeg_path(out_webm) {
+        return .Err("unsafe ffmpeg output path '${out_webm}'")
+    }
+    let has_audio: bool = audio_path.len() > 0u64
+    if has_audio && !is_safe_ffmpeg_path(audio_path) {
+        return .Err("unsafe ffmpeg audio path '${audio_path}'")
+    }
+    let args: Vec<str> = Vec.with_capacity<str>(32u64)
+    args.push("-hide_banner")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+    let i: u64 = 0u64
+    while i < input_args.len() {
+        args.push(input_args[i].clone())
+        i += 1u64
+    }
+    if has_audio {
+        args.push("-i")
+        args.push(audio_path.clone())
+    }
+    if crop.len() > 0u64 {
+        let _ = match site_media_validate_crop(crop, "vp9 crop") {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e.clone()),
+        }
+        args.push("-vf")
+        args.push("crop=${crop}")
+    }
+    args.push("-c:v")
+    args.push(codec.video.clone())
+    args.push("-crf")
+    args.push(fmt_u64(crf.to_u64()))
+    args.push("-b:v")
+    args.push("0")
+    args.push("-row-mt")
+    args.push(fmt_u64(codec.row_mt.to_u64()))
+    args.push("-deadline")
+    args.push(codec.deadline.clone())
+    args.push("-pix_fmt")
+    args.push(codec.pix_fmt.clone())
+    args.push("-g")
+    args.push(fmt_u64(codec.gop.to_u64()))
+    args.push("-r")
+    args.push(fmt_u64(fps.to_u64()))
+    if has_audio {
+        args.push("-c:a")
+        args.push("libopus")
+        args.push("-b:a")
+        args.push(CAPTURE_OPUS_BITRATE.clone())
+        args.push("-shortest")
+    } else {
+        args.push("-an")
+    }
+    args.push(out_webm.clone())
+    .Ok(move args)
+}
+
+/// Builds the Pareto-frontier `ffmpeg` argv (excluding the `ffmpeg` program name)
+/// for single-frame WebP encoding (`q=86-90`, `-compression_level 6`).
+pub fn site_media_build_webp_args(
+    in_path: str,
+    out_webp: str,
+    quality: u32,
+    compression_level: u32,
+    crop: str,
+    has_select_frame: bool,
+    select_frame: u32,
+) -> Result<Vec<str>, str> {
+    if !is_safe_ffmpeg_path(in_path) || !is_safe_ffmpeg_path(out_webp) {
+        return .Err("unsafe ffmpeg path for WebP encode")
+    }
+    let vf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if has_select_frame {
+        vf.push_str("select='eq(n\\,${select_frame})'")
+    }
+    if crop.len() > 0u64 {
+        let _ = match site_media_validate_crop(crop, "webp crop") {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e.clone()),
+        }
+        if vf.len() > 0u64 { vf.push_byte(',') }
+        vf.push_str("crop=${crop}")
+    }
+    let args: Vec<str> = Vec.with_capacity<str>(20u64)
+    args.push("-hide_banner")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+    args.push("-i")
+    args.push(in_path.clone())
+    if vf.len() > 0u64 {
+        args.push("-vf")
+        args.push(bytes_to_str_lossy(vf))
+    }
+    if has_select_frame {
+        args.push("-fps_mode")
+        args.push("vfr")
+    }
+    args.push("-frames:v")
+    args.push("1")
+    args.push("-c:v")
+    args.push("libwebp")
+    args.push("-quality")
+    args.push(fmt_u64(quality.to_u64()))
+    args.push("-compression_level")
+    args.push(fmt_u64(compression_level.to_u64()))
+    args.push(out_webp.clone())
+    .Ok(move args)
+}
+
+/// Builds `ffmpeg` argv for tiling selected `frames` of `video_path` into a contact strip PNG.
+pub fn site_media_build_contact_strip_args(
+    video_path: str,
+    frames: [u32],
+    out_png: str,
+    cols: u32,
+) -> Result<Vec<str>, str> {
+    if frames.len() == 0u64 {
+        return .Err("contact strip requires at least one frame")
+    }
+    if !is_safe_ffmpeg_path(video_path) || !is_safe_ffmpeg_path(out_png) {
+        return .Err("unsafe ffmpeg path for contact strip")
+    }
+    let c: u64 = if cols == 0u32 { 1u64 } else if cols.to_u64() < frames.len() { cols.to_u64() } else { frames.len() }
+    let rows: u64 = (frames.len() + c - 1u64) / c
+    let sel: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < frames.len() {
+        if i > 0u64 { sel.push_byte('+') }
+        sel.push_str("eq(n\\,${frames[i]})")
+        i += 1u64
+    }
+    let args: Vec<str> = Vec.with_capacity<str>(14u64)
+    args.push("-hide_banner")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+    args.push("-i")
+    args.push(video_path.clone())
+    args.push("-vf")
+    args.push("select='${bytes_to_str_lossy(sel)}',setpts=N/FRAME_RATE/TB,scale=320:-1,tile=${c}x${rows}")
+    args.push("-frames:v")
+    args.push("1")
+    args.push(out_png.clone())
+    .Ok(move args)
+}
+
+priv fn cs_push_fill(mut cmds: Vec<str>, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, id: str) {
+    cmds.push("/fill ${x0} ${y0} ${z0} ${x1} ${y1} ${z1} ${id} replace")
+}
+
+priv fn cs_push_set(mut cmds: Vec<str>, x: i32, y: i32, z: i32, id: str) {
+    cmds.push("/setblock ${x} ${y} ${z} ${id} replace")
+}
+
+priv fn cs_push_spruce(mut cmds: Vec<str>, tx: i32, ty: i32, tz: i32, h: i32) {
+    let l: str = "minecraft:spruce_leaves[persistent=true]"
+    cs_push_fill(mut cmds, tx, ty, tz, tx, ty + h - 2i32, tz, "minecraft:spruce_log")
+    cs_push_fill(mut cmds, tx - 2i32, ty + 2i32, tz - 2i32, tx + 2i32, ty + 2i32, tz + 2i32, l)
+    cs_push_fill(mut cmds, tx - 2i32, ty + 4i32, tz - 2i32, tx + 2i32, ty + 4i32, tz + 2i32, l)
+    cs_push_fill(mut cmds, tx - 1i32, ty + 3i32, tz - 1i32, tx + 1i32, ty + 3i32, tz + 1i32, l)
+    cs_push_fill(mut cmds, tx - 1i32, ty + 5i32, tz - 1i32, tx + 1i32, ty + 6i32, tz + 1i32, l)
+    if h >= 10i32 {
+        cs_push_fill(mut cmds, tx - 2i32, ty + 6i32, tz - 2i32, tx + 2i32, ty + 6i32, tz + 2i32, l)
+        cs_push_fill(mut cmds, tx - 1i32, ty + 7i32, tz - 1i32, tx + 1i32, ty + h - 3i32, tz + 1i32, l)
+    }
+    cs_push_set(mut cmds, tx, ty + h - 1i32, tz, l)
+    cs_push_set(mut cmds, tx + 1i32, ty + h - 2i32, tz, l)
+    cs_push_set(mut cmds, tx - 1i32, ty + h - 2i32, tz, l)
+    cs_push_set(mut cmds, tx, ty + h - 2i32, tz + 1i32, l)
+    cs_push_set(mut cmds, tx, ty + h - 2i32, tz - 1i32, l)
+    cs_push_set(mut cmds, tx, ty + h, tz, l)
+    cs_push_fill(mut cmds, tx, ty, tz, tx, ty + h - 3i32, tz, "minecraft:spruce_log")
+}
+
+/// Returns the deterministic `/fill` and `/setblock` commands that build the
+/// scenic spruce courtyard, reflecting pools, mossy hills, and trees.
+pub fn site_media_build_scenic_ring_commands() -> Vec<str> {
+    let cmds: Vec<str> = Vec.with_capacity<str>(512u64)
+    cs_push_fill(mut cmds, -34i32, -61i32, -34i32, 34i32, -61i32, -10i32, "minecraft:podzol")
+    cs_push_fill(mut cmds, -34i32, -61i32, 10i32, 34i32, -61i32, 34i32, "minecraft:podzol")
+    cs_push_fill(mut cmds, -34i32, -61i32, -10i32, -10i32, -61i32, 10i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, 10i32, -61i32, -10i32, 34i32, -61i32, 10i32, "minecraft:coarse_dirt")
+    cs_push_fill(mut cmds, -12i32, -61i32, -12i32, 12i32, -61i32, 12i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, -10i32, -61i32, -10i32, 10i32, -61i32, 10i32, "minecraft:mossy_cobblestone")
+    cs_push_fill(mut cmds, -9i32, -61i32, -9i32, 9i32, -61i32, 9i32, "minecraft:stone_bricks")
+
+    cs_push_fill(mut cmds, -12i32, -60i32, -12i32, 12i32, -60i32, -12i32, "minecraft:mossy_stone_bricks")
+    cs_push_fill(mut cmds, -12i32, -59i32, -12i32, 12i32, -59i32, -12i32, "minecraft:stone_brick_wall")
+    cs_push_fill(mut cmds, -12i32, -60i32, 12i32, 12i32, -60i32, 12i32, "minecraft:mossy_stone_bricks")
+    cs_push_fill(mut cmds, -12i32, -59i32, 12i32, 12i32, -59i32, 12i32, "minecraft:stone_brick_wall")
+    cs_push_fill(mut cmds, 12i32, -60i32, -12i32, 12i32, -60i32, 12i32, "minecraft:mossy_stone_bricks")
+    cs_push_fill(mut cmds, 12i32, -59i32, -12i32, 12i32, -59i32, 12i32, "minecraft:stone_brick_wall")
+    cs_push_fill(mut cmds, -12i32, -60i32, -12i32, -12i32, -60i32, -6i32, "minecraft:mossy_stone_bricks")
+    cs_push_fill(mut cmds, -12i32, -59i32, -12i32, -12i32, -59i32, -6i32, "minecraft:stone_brick_wall")
+    cs_push_fill(mut cmds, -12i32, -60i32, 6i32, -12i32, -60i32, 12i32, "minecraft:mossy_stone_bricks")
+    cs_push_fill(mut cmds, -12i32, -59i32, 6i32, -12i32, -59i32, 12i32, "minecraft:stone_brick_wall")
+
+    let px: [i32; 10] = [-12i32, 12i32, -12i32, 12i32, -12i32, -12i32, -5i32, 5i32, 0i32, 12i32]
+    let pz: [i32; 10] = [-12i32, -12i32, 12i32, 12i32, -6i32, 6i32, -12i32, -12i32, 12i32, 0i32]
+    let pi: u64 = 0u64
+    while pi < 10u64 {
+        cs_push_fill(mut cmds, px[pi], -60i32, pz[pi], px[pi], -58i32, pz[pi], "minecraft:deepslate_bricks")
+        cs_push_set(mut cmds, px[pi], -57i32, pz[pi], "minecraft:stone_brick_wall")
+        cs_push_set(mut cmds, px[pi], -56i32, pz[pi], "minecraft:lantern")
+        pi += 1u64
+    }
+
+    // West-facing sunset reflecting pool.
+    cs_push_fill(mut cmds, -26i32, -62i32, -7i32, -12i32, -62i32, 7i32, "minecraft:deepslate_tiles")
+    cs_push_fill(mut cmds, -25i32, -61i32, -6i32, -12i32, -61i32, 6i32, "minecraft:water")
+    cs_push_fill(mut cmds, -26i32, -61i32, -7i32, -12i32, -61i32, -7i32, "minecraft:mossy_stone_bricks")
+    cs_push_fill(mut cmds, -26i32, -61i32, 7i32, -12i32, -61i32, 7i32, "minecraft:mossy_stone_bricks")
+    cs_push_fill(mut cmds, -26i32, -61i32, -6i32, -26i32, -61i32, 6i32, "minecraft:mossy_cobblestone")
+    cs_push_set(mut cmds, -18i32, -62i32, -2i32, "minecraft:sea_lantern")
+    cs_push_set(mut cmds, -18i32, -62i32, 2i32, "minecraft:sea_lantern")
+    cs_push_set(mut cmds, -22i32, -62i32, 0i32, "minecraft:sea_lantern")
+    cs_push_set(mut cmds, -14i32, -60i32, -7i32, "minecraft:lantern")
+    cs_push_set(mut cmds, -14i32, -60i32, 7i32, "minecraft:lantern")
+    cs_push_set(mut cmds, -21i32, -60i32, -7i32, "minecraft:lantern")
+    cs_push_set(mut cmds, -21i32, -60i32, 7i32, "minecraft:lantern")
+    cs_push_set(mut cmds, -26i32, -61i32, -5i32, "minecraft:moss_block")
+    cs_push_set(mut cmds, -26i32, -60i32, -5i32, "minecraft:fern")
+    cs_push_set(mut cmds, -26i32, -61i32, 5i32, "minecraft:moss_block")
+    cs_push_set(mut cmds, -26i32, -60i32, 5i32, "minecraft:fern")
+
+    // North arch gap and reflecting pond.
+    cs_push_fill(mut cmds, -3i32, -60i32, -12i32, 3i32, -59i32, -12i32, "minecraft:air")
+    cs_push_fill(mut cmds, -3i32, -61i32, -12i32, 3i32, -61i32, -12i32, "minecraft:polished_deepslate")
+    cs_push_fill(mut cmds, -8i32, -62i32, -19i32, 8i32, -62i32, -13i32, "minecraft:deepslate_tiles")
+    cs_push_fill(mut cmds, -7i32, -61i32, -18i32, 7i32, -61i32, -13i32, "minecraft:water")
+    cs_push_set(mut cmds, -3i32, -62i32, -15i32, "minecraft:sea_lantern")
+    cs_push_set(mut cmds, 3i32, -62i32, -15i32, "minecraft:sea_lantern")
+    cs_push_set(mut cmds, 0i32, -61i32, -17i32, "minecraft:mossy_stone_bricks")
+    cs_push_set(mut cmds, 0i32, -60i32, -17i32, "minecraft:stone_brick_wall")
+    cs_push_set(mut cmds, 0i32, -59i32, -17i32, "minecraft:lantern")
+    cs_push_set(mut cmds, -6i32, -60i32, -18i32, "minecraft:lantern")
+    cs_push_set(mut cmds, 6i32, -60i32, -18i32, "minecraft:lantern")
+
+    // Stepped mossy forest hills hiding the flat horizon.
+    cs_push_fill(mut cmds, -30i32, -60i32, -32i32, 30i32, -60i32, -21i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, -28i32, -59i32, -32i32, 28i32, -59i32, -24i32, "minecraft:coarse_dirt")
+    cs_push_fill(mut cmds, -24i32, -58i32, -32i32, 24i32, -58i32, -26i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, -18i32, -57i32, -32i32, 18i32, -57i32, -28i32, "minecraft:stone")
+    cs_push_fill(mut cmds, -12i32, -56i32, -32i32, 12i32, -56i32, -30i32, "minecraft:mossy_cobblestone")
+    cs_push_fill(mut cmds, -34i32, -60i32, -30i32, -16i32, -60i32, -9i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, -34i32, -59i32, -30i32, -20i32, -59i32, -11i32, "minecraft:coarse_dirt")
+    cs_push_fill(mut cmds, -34i32, -58i32, -30i32, -24i32, -58i32, -14i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, -34i32, -57i32, -30i32, -28i32, -57i32, -17i32, "minecraft:mossy_cobblestone")
+    cs_push_fill(mut cmds, -34i32, -60i32, 9i32, -16i32, -60i32, 30i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, -34i32, -59i32, 11i32, -20i32, -59i32, 30i32, "minecraft:coarse_dirt")
+    cs_push_fill(mut cmds, -34i32, -58i32, 14i32, -24i32, -58i32, 30i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, -34i32, -57i32, 17i32, -28i32, -57i32, 30i32, "minecraft:mossy_cobblestone")
+    cs_push_fill(mut cmds, -34i32, -60i32, -8i32, -29i32, -60i32, 8i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, -34i32, -59i32, -8i32, -32i32, -59i32, -5i32, "minecraft:mossy_cobblestone")
+    cs_push_fill(mut cmds, -34i32, -59i32, 5i32, -32i32, -59i32, 8i32, "minecraft:mossy_cobblestone")
+    cs_push_fill(mut cmds, -30i32, -60i32, 17i32, 30i32, -60i32, 32i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, -26i32, -59i32, 21i32, 26i32, -59i32, 32i32, "minecraft:coarse_dirt")
+    cs_push_fill(mut cmds, -20i32, -58i32, 25i32, 20i32, -58i32, 32i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, 17i32, -60i32, -22i32, 32i32, -60i32, 22i32, "minecraft:moss_block")
+    cs_push_fill(mut cmds, 21i32, -59i32, -20i32, 32i32, -59i32, 20i32, "minecraft:coarse_dirt")
+    cs_push_fill(mut cmds, 25i32, -58i32, -16i32, 32i32, -58i32, 16i32, "minecraft:moss_block")
+
+    let tx: [i32; 28] = [-22i32, -14i32, -8i32, -2i32, 4i32, 10i32, 17i32, 24i32, -11i32, 11i32, -17i32, -23i32, -29i32, -19i32, -17i32, -23i32, -29i32, -19i32, -14i32, -14i32, -12i32, -4i32, 5i32, 14i32, 19i32, 21i32, 19i32, 24i32]
+    let ty: [i32; 28] = [-59i32, -60i32, -59i32, -58i32, -59i32, -60i32, -59i32, -59i32, -61i32, -61i32, -60i32, -59i32, -58i32, -59i32, -60i32, -59i32, -58i32, -59i32, -61i32, -61i32, -60i32, -59i32, -59i32, -60i32, -60i32, -59i32, -60i32, -58i32]
+    let tz: [i32; 28] = [-24i32, -21i32, -25i32, -28i32, -25i32, -22i32, -25i32, -24i32, -16i32, -16i32, -10i32, -12i32, -15i32, -18i32, 10i32, 12i32, 15i32, 18i32, -14i32, 14i32, 19i32, 22i32, 22i32, 19i32, -10i32, -2i32, 7i32, 12i32]
+    let th: [i32; 28] = [11i32, 10i32, 12i32, 11i32, 10i32, 12i32, 11i32, 10i32, 9i32, 9i32, 10i32, 12i32, 11i32, 9i32, 10i32, 12i32, 11i32, 9i32, 9i32, 9i32, 11i32, 10i32, 12i32, 10i32, 10i32, 12i32, 11i32, 10i32]
+    let ti: u64 = 0u64
+    while ti < 28u64 {
+        cs_push_spruce(mut cmds, tx[ti], ty[ti], tz[ti], th[ti])
+        ti += 1u64
+    }
+
+    let fx: [i32; 12] = [-10i32, 10i32, -10i32, 10i32, -8i32, 8i32, -11i32, -11i32, -10i32, -10i32, 11i32, 11i32]
+    let fz: [i32; 12] = [-10i32, -10i32, 10i32, 10i32, -11i32, -11i32, -7i32, 7i32, -3i32, 3i32, -5i32, 5i32]
+    let fi: u64 = 0u64
+    while fi < 12u64 {
+        let flora: str = if ((fx[fi] + fz[fi]) & 1i32) == 0i32 { "minecraft:fern" } else { "minecraft:short_grass" }
+        cs_push_set(mut cmds, fx[fi], -60i32, fz[fi], flora)
+        fi += 1u64
+    }
+    cs_push_set(mut cmds, -10i32, -60i32, -8i32, "minecraft:flowering_azalea")
+    cs_push_set(mut cmds, 10i32, -60i32, -8i32, "minecraft:azalea")
+    cs_push_set(mut cmds, -10i32, -60i32, 8i32, "minecraft:poppy")
+    cs_push_set(mut cmds, 10i32, -60i32, 8i32, "minecraft:flowering_azalea")
+    cmds
+}
+
+// ---------------------------------------------------------------------------
+// File, MVID, ffmpeg, ffprobe, and native extraction helpers
+// ---------------------------------------------------------------------------
+
+priv fn cs_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+}
+
+priv fn cs_host_arch() -> launcher.ArchKind {
+    if is_macos() { launcher.ArchKind.Arm64 } else { launcher.ArchKind.X64 }
+}
+
+/// Extracts OS-matching native shared libraries from a Maven native JAR using
+/// `zip` and `launcher.list_extractable_natives` (skipping symlinks and traversal).
+pub fn site_media_extract_natives(
+    jar_path: str,
+    out_dir: str,
+    os: launcher.OsKind,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let raw: Vec<u8> = match fs_read_bytes(jar_path) {
+        .Some(b) => move b,
+        .None => return .Err("cannot read native JAR '${jar_path}'"),
+    }
+    let names: Vec<str> = try {
+        launcher.list_extractable_natives(raw.view_of(), os)?
+    } catch {
+        e => return .Err("invalid native JAR '${jar_path}': ${am_zip_err_tag(e)}"),
+    }
+    if names.len() == 0u64 {
+        return .Ok(0u64)
+    }
+    let arch: zip.ZipArchive = try {
+        zip.open_zip(raw.view_of(), CS_MAX_ZIP_ENTRIES, CS_MAX_ZIP_UNCOMP)?
+    } catch {
+        e => return .Err("invalid native JAR '${jar_path}': ${am_zip_err_tag(e)}"),
+    }
+    let _ = fs_mkdir_all(out_dir)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nm: str = names[i]
+        if zip.find_entry(raw.view_of(), arch, nm) is .Some(eidx) {
+            let ent: zip.ZipEntry = arch.entries[eidx]
+            if !ent.is_dir && !ent.is_symlink && zip.is_safe_rel_path(zip.entry_name(raw.view_of(), ent)) {
+                let data: Vec<u8> = try {
+                    zip.read_entry(raw.view_of(), ent, 134217728u64, 64u32)?
+                } catch {
+                    e => return .Err("failed to inflate '${nm}' from '${jar_path}': ${am_zip_err_tag(e)}"),
+                }
+                let base: str = pbase(nm)
+                if e2e_is_plain_filename(base) {
+                    if !fs_write_bytes(pjoin(out_dir, base), data.view_of()) {
+                        return .Err("failed to write native '${base}'")
+                    }
+                    count += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(count)
+}
+
+/// Decodes an `.mvid` stream (raw or RLE RGBA8) to a lossless `libx264rgb` MKV
+/// by reusing `decode_mvid_file_to_rgba_file` and removing the temporary raw RGBA file via `defer`.
+pub fn site_media_decode_mvid_to_mkv(
+    mvid_path: str,
+    mkv_path: str,
+    raw_rgba_path: str,
+) -> Result<MvidDecodedInfo, str> needs { std.sys.Fs, std.sys.Process } {
+    if !is_safe_ffmpeg_path(mkv_path) || !is_safe_ffmpeg_path(raw_rgba_path) {
+        return .Err("unsafe ffmpeg path for MVID decode")
+    }
+    let info: MvidDecodedInfo = match decode_mvid_file_to_rgba_file(mvid_path, raw_rgba_path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    defer fs_remove_quiet(raw_rgba_path)
+
+    let args: Vec<str> = Vec.with_capacity<str>(22u64)
+    args.push("-hide_banner")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+    args.push("-f")
+    args.push("rawvideo")
+    args.push("-pixel_format")
+    args.push("rgba")
+    args.push("-video_size")
+    args.push("${info.width}x${info.height}")
+    args.push("-framerate")
+    args.push(fmt_u64(info.fps.to_u64()))
+    args.push("-i")
+    args.push(raw_rgba_path.clone())
+    args.push("-vf")
+    args.push(if info.flip_y { "vflip,format=rgb24" } else { "format=rgb24" })
+    args.push("-c:v")
+    args.push("libx264rgb")
+    args.push("-preset")
+    args.push("ultrafast")
+    args.push("-qp")
+    args.push("0")
+    args.push(mkv_path.clone())
+    let res: CmdResult = run_cmd_capture("ffmpeg", args, "")
+    if res.code != 0u8 {
+        return .Err("ffmpeg decode failed (${res.code}): ${res.stderr}")
+    }
+    .Ok(info)
+}
+
+priv fn cs_encode_webp_bounded(
+    in_path: str,
+    out_webp: str,
+    base_q: u32,
+    comp_lvl: u32,
+    crop: str,
+    max_bytes: u64,
+    has_sel: bool,
+    sel_frame: u32,
+) -> Result<(u64, u32), str> needs { std.sys.Fs, std.sys.Process } {
+    let par: str = pparent(out_webp)
+    if par.len() > 0u64 { let _ = fs_mkdir_all(par) }
+    let ladder: [u32; 5] = [base_q, 82u32, 78u32, 74u32, 68u32]
+    let last_bytes: u64 = 0u64
+    let last_q: u32 = base_q
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let q: u32 = ladder[i]
+        let skip: bool = q > base_q || (i > 0u64 && q == ladder[i - 1u64])
+        if !skip {
+            let argv: Vec<str> = match site_media_build_webp_args(in_path, out_webp, q, comp_lvl, crop, has_sel, sel_frame) {
+                .Ok(a) => move a,
+                .Err(e) => return .Err(e.clone()),
+            }
+            let r: CmdResult = run_cmd_capture("ffmpeg", argv, "")
+            if r.code != 0u8 {
+                return .Err("ffmpeg libwebp failed (${in_path} -> ${out_webp}): ${r.stderr}")
+            }
+            last_bytes = cs_file_size(out_webp)
+            last_q = q
+            if site_media_check_size_gate(last_bytes, max_bytes, out_webp) is .Ok(()) {
+                return .Ok((last_bytes, q))
+            }
+        }
+        i += 1u64
+    }
+    .Err("WebP ${out_webp} is ${last_bytes} B at q=${last_q}, exceeding limit ${max_bytes} B")
+}
+
+/// Probes an encoded image or video file using `ffprobe -of json`.
+pub fn site_media_probe_media(file_path: str, is_video: bool) -> Result<SiteMediaProbe, str> needs { std.sys.Fs, std.sys.Process } {
+    if !is_safe_ffmpeg_path(file_path) {
+        return .Err("unsafe ffprobe path '${file_path}'")
+    }
+    let args: Vec<str> = Vec.with_capacity<str>(12u64)
+    args.push("-v")
+    args.push("error")
+    if is_video { args.push("-count_frames") }
+    args.push("-show_entries")
+    args.push("stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,avg_frame_rate,nb_read_frames")
+    args.push("-of")
+    args.push("json")
+    args.push(file_path.clone())
+    let r: CmdResult = run_cmd_capture("ffprobe", args, "")
+    if r.code != 0u8 {
+        return .Err("ffprobe failed on ${file_path}: ${r.stderr}")
+    }
+    let bytes: [u8] = r.stdout
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let so: Option<std.json.Cursor> = try { root.opt_field("streams")? } catch { std.json.Bad { .. } => return .Err("ffprobe returned malformed JSON") }
+    let .Some(sc) = so else { return .Err("No video/image stream found in ${file_path}") }
+    let found_v: bool = false
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let codec: str = ""
+    let pix_fmt: str = ""
+    let fps: str = ""
+    let frames: u64 = if is_video { 0u64 } else { 1u64 }
+    let audio_n: u32 = 0u32
+    let it: std.json.Cursor = sc
+    while true {
+        let eo: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = eo else { break }
+        let ct: str = mp_str_or(el, "codec_type", "stream", "")
+        if ct == "audio" {
+            audio_n += 1u32
+        } else if ct == "video" && !found_v {
+            found_v = true
+            codec = mp_str_or(el, "codec_name", "stream", "")
+            pix_fmt = mp_str_or(el, "pix_fmt", "stream", "")
+            w = mp_u64_or(el, "width", "stream", 0u64).to_u32()
+            h = mp_u64_or(el, "height", "stream", 0u64).to_u32()
+            fps = mp_str_or(el, "r_frame_rate", "stream", "")
+            if fps.len() == 0u64 {
+                fps = mp_str_or(el, "avg_frame_rate", "stream", "")
+            }
+            if is_video {
+                let nbf: str = mp_str_or(el, "nb_read_frames", "stream", "")
+                frames = parse_u64_or(nbf, 0u64)
+            }
+        }
+    }
+    if !found_v {
+        return .Err("No video/image stream found in ${file_path}")
+    }
+    .Ok(SiteMediaProbe {
+        bytes: cs_file_size(file_path)
+        width: w
+        height: h
+        codec: move codec
+        pix_fmt: move pix_fmt
+        fps: move fps
+        frames: frames
+        audio_streams: audio_n
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Agent HTTP helpers & live session driver
+// ---------------------------------------------------------------------------
+
+priv fn cs_http_json(
+    ctrl: ControlInfo,
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u32,
+) -> Result<HttpResp, str> needs { sys.SysC } {
+    http_local_request(ctrl.port, ctrl.token, method, path, body, E2E_TEXT_MAX_RESP, timeout_ms)
+}
+
+priv fn cs_act(ctrl: ControlInfo, body_json: str) needs { sys.SysC } {
+    let _ = cs_http_json(ctrl, "POST", "/act", body_json, 15000u32)
+}
+
+priv fn cs_cfg(ctrl: ControlInfo, key: str, value: str) needs { sys.SysC } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"key\":")
+    json_push_str(mut b, key)
+    b.push_str(",\"value\":")
+    json_push_str(mut b, value)
+    b.push_byte('}')
+    let _ = cs_http_json(ctrl, "POST", "/config", bytes_to_str_lossy(b), 15000u32)
+}
+
+priv fn cs_cmd(ctrl: ControlInfo, text: str) needs { sys.SysC } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"type\":\"cmd\",\"text\":")
+    json_push_str(mut b, text)
+    b.push_byte('}')
+    cs_act(ctrl, bytes_to_str_lossy(b))
+}
+
+priv fn cs_wait(ctrl: ControlInfo, ms: u64, frames: u64) needs { std.sys.Clock, sys.SysC } {
+    if ms > 0u64 { rec_sleep_ms(ms) }
+    if frames > 0u64 {
+        let _ = cs_http_json(ctrl, "POST", "/wait", "{\"frames\":${frames}}", 30000u32)
+    }
+}
+
+priv fn cs_batch_cmds(ctrl: ControlInfo, cmds: [str]) needs { std.sys.Clock, sys.SysC } {
+    let i: u64 = 0u64
+    while i < cmds.len() {
+        cs_cmd(ctrl, cmds[i])
+        if (i % 14u64) == 13u64 { rec_sleep_ms(30u64) }
+        i += 1u64
+    }
+}
+
+priv fn cs_tree(ctrl: ControlInfo) -> str needs { sys.SysC } {
+    match cs_http_json(ctrl, "GET", "/tree", "", 15000u32) {
+        .Ok(r) => slice_to_str_lossy(r.body.view_of()),
+        .Err(_) => "",
+    }
+}
+
+priv fn cs_set_toggle_widget(ctrl: ControlInfo, needle: str, key: str, want_open: bool, wait_ms: u64) needs { std.sys.Clock, sys.SysC } {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let tr: str = cs_tree(ctrl)
+        if tr.contains(needle) == want_open { return }
+        cs_act(ctrl, "{\"type\":\"key\",\"key\":\"${key}\",\"action\":\"tap\"}")
+        cs_wait(ctrl, wait_ms, 10u64)
+        i += 1u64
+    }
+}
+
+priv fn cs_set_vitals_expanded(ctrl: ControlInfo, want: bool) needs { std.sys.Clock, sys.SysC } {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let tr: str = cs_tree(ctrl)
+        if tr.contains("vitals.card") == want { return }
+        let id: str = if tr.contains("mod:vitals/vitals.more") { "mod:vitals/vitals.more" } else { "vitals.more" }
+        cs_act(ctrl, "{\"type\":\"click\",\"id\":\"${id}\"}")
+        cs_wait(ctrl, 300u64, 18u64)
+        i += 1u64
+    }
+}
+
+priv fn cs_set_cam(ctrl: ControlInfo, pose: SiteMediaPose) needs { std.sys.Clock, sys.SysC } {
+    let a: SiteMediaAim = site_media_aim(pose)
+    let feet_y: f64 = pose.ey - MOD_PARITY_EYE_HEIGHT
+    let tp: str = "{\"type\":\"teleport\",\"pos\":[${fmt_f64_n(pose.ex, 4u8)},${fmt_f64_n(feet_y, 4u8)},${fmt_f64_n(pose.ez, 4u8)}],\"yaw\":${fmt_f64_n(a.yaw, 4u8)},\"pitch\":${fmt_f64_n(a.pitch, 4u8)},\"dim\":0}"
+    let lk: str = "{\"type\":\"look\",\"at\":[${fmt_f64_n(pose.tx, 4u8)},${fmt_f64_n(pose.ty, 4u8)},${fmt_f64_n(pose.tz, 4u8)}]}"
+    cs_act(ctrl, tp)
+    cs_act(ctrl, lk)
+    cs_wait(ctrl, 240u64, 12u64)
+}
+
+priv fn cs_reset_overlays(ctrl: ControlInfo) needs { std.sys.Clock, sys.SysC } {
+    cs_cfg(ctrl, "demo.hud", "none")
+    cs_cfg(ctrl, "showcase.enabled", "0")
+    cs_cfg(ctrl, "laserio.screen", "none")
+    cs_cfg(ctrl, "laserio.demo", "0")
+    cs_cfg(ctrl, "laserio.enabled", "0")
+    cs_cfg(ctrl, "ember.scene", "none")
+    cs_cfg(ctrl, "ember.scene_t", "")
+    cs_set_toggle_widget(ctrl, "bloodstream.drawer", "KeyB", false, 200u64)
+    cs_set_toggle_widget(ctrl, "vitals.capsule", "F6", false, 180u64)
+    cs_wait(ctrl, 140u64, 8u64)
+}
+
+priv fn cs_run_action(ctrl: ControlInfo, a: SiteMediaAction) needs { std.sys.Clock, sys.SysC } {
+    if a.kind == "cfg" {
+        cs_cfg(ctrl, a.key, a.value)
+    } else if a.kind == "act" {
+        cs_act(ctrl, a.body_json)
+    } else if a.kind == "cmd" {
+        cs_cmd(ctrl, a.text)
+    } else if a.kind == "wait" {
+        cs_wait(ctrl, a.num_a, a.num_b)
+    } else if a.kind == "drawer" {
+        cs_set_toggle_widget(ctrl, "bloodstream.drawer", "KeyB", a.flag, 200u64)
+    } else if a.kind == "vitals" {
+        cs_set_toggle_widget(ctrl, "vitals.capsule", "F6", a.flag, 180u64)
+    } else if a.kind == "expand_vitals" {
+        cs_set_vitals_expanded(ctrl, a.flag)
+    } else if a.kind == "pack" {
+        let inst: str = if !a.has_instant || a.instant { "true" } else { "false" }
+        cs_act(ctrl, "{\"type\":\"pack\",\"index\":${a.num_a},\"instant\":${inst}}")
+        cs_wait(ctrl, 220u64, 12u64)
+    } else if a.kind == "time" {
+        cs_cmd(ctrl, "/time set ${a.ticks}")
+        cs_wait(ctrl, 240u64, 10u64)
+    } else if a.kind == "click_if_contains" {
+        let tr: str = cs_tree(ctrl)
+        if tr.contains(a.needle) && a.ids.len() > 0u64 {
+            let target: str = a.ids[0u64].clone()
+            let i: u64 = 0u64
+            while i < a.ids.len() {
+                if tr.contains(a.ids[i]) {
+                    target = a.ids[i].clone()
+                    break
+                }
+                i += 1u64
+            }
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_str("{\"type\":\"click\",\"id\":")
+            json_push_str(mut b, target)
+            b.push_byte('}')
+            cs_act(ctrl, bytes_to_str_lossy(b))
+            cs_wait(ctrl, a.num_a, a.num_b)
+        }
+    } else if a.kind == "wait_until_match" {
+        let step: u64 = if a.num_a > 0u64 { a.num_a } else { 60u64 }
+        let max_a: u64 = if a.num_b > 0u64 { a.num_b } else { 8u64 }
+        let att: u64 = 0u64
+        while att < max_a {
+            let tr: str = cs_tree(ctrl)
+            if site_media_match_pattern(tr, a.pattern) {
+                break
+            }
+            cs_wait(ctrl, 0u64, step)
+            att += 1u64
+        }
+    }
+}
+
+priv fn cs_record_segment(
+    ctrl: ControlInfo,
+    pace: str,
+    raw_dir: str,
+    seg_key: str,
+    fps: u32,
+    max_frames: u32,
+    cues: [SiteMediaCue],
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
+    let mvid_path: str = pjoin(raw_dir, "${seg_key}.mvid")
+    fs_remove_quiet(mvid_path)
+    let fired: Vec<bool> = Vec.with_capacity<bool>(cues.len())
+    let fi: u64 = 0u64
+    while fi < cues.len() {
+        fired.push(false)
+        fi += 1u64
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_str("{\"codec\":\"mvid\",\"pace\":")
+    json_push_str(mut body, pace)
+    body.push_str(",\"fps\":${fps},\"stage\":\"final\",\"out_path\":")
+    json_push_str(mut body, mvid_path)
+    body.push_str(",\"max_frames\":${max_frames}}")
+    let rs: HttpResp = match cs_http_json(ctrl, "POST", "/record/start", bytes_to_str_lossy(body), 15000u32) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err("/record/start ${seg_key} failed: ${e}"),
+    }
+    if rs.status != 200u32 {
+        return .Err("/record/start ${seg_key} HTTP ${rs.status}: ${slice_to_str_lossy(rs.body.view_of())}")
+    }
+    let start_ns: u64 = std.sys.Clock.now()
+    let limit_ns: u64 = 60000000000u64
+    let is_idle: bool = false
+    while (std.sys.Clock.now() - start_ns) < limit_ns {
+        if cs_http_json(ctrl, "GET", "/record/status", "", 10000u32) is .Ok(sr) {
+            if sr.status == 200u32 {
+                let txt: str = slice_to_str_lossy(sr.body.view_of())
+                let cbytes: [u8] = txt
+                let cur: std.json.Cursor = std.json.Cursor.new(cbytes)
+                let enc: u64 = mp_u64_or(cur, "encoded_frames", "rec", 0u64)
+                let ci: u64 = 0u64
+                while ci < cues.len() {
+                    if !fired[ci] && enc >= cues[ci].at_frame.to_u64() {
+                        fired[ci] = true
+                        let ai: u64 = 0u64
+                        while ai < cues[ci].actions.len() {
+                            cs_run_action(ctrl, cues[ci].actions[ai])
+                            ai += 1u64
+                        }
+                    }
+                    ci += 1u64
+                }
+                let st_str: str = mp_str_or(cur, "state", "rec", "")
+                let rec_b: bool = mp_bool_or(cur, "recording", "rec", true)
+                if st_str == "idle" || !rec_b {
+                    is_idle = true
+                    break
+                }
+            }
+        }
+        rec_sleep_ms(8u64)
+    }
+    if !is_idle {
+        let _ = cs_http_json(ctrl, "POST", "/record/stop", "{}", 15000u32)
+        cs_wait(ctrl, 200u64, 6u64)
+    }
+    if !fs_exists(mvid_path) {
+        return .Err("missing recorded mvid: ${mvid_path}")
+    }
+    .Ok(move mvid_path)
+}
+
+priv fn cs_drive_tasks(
+    plan: SiteMediaPlan,
+    sess_name: str,
+    ctrl: ControlInfo,
+    tasks: [CsSessionTask],
+    raw_dir: str,
+    keep_raw: bool,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
+    cs_wait(ctrl, 1500u64, 28u64)
+    let rules: [str; 12] = [
+        "/gamerule send_command_feedback false",
+        "/gamerule command_block_output false",
+        "/gamerule block_drops false",
+        "/gamerule mob_drops false",
+        "/gamerule entity_drops false",
+        "/gamerule advance_time false",
+        "/gamerule advance_weather false",
+        "/gamerule spawn_mobs false",
+        "/gamerule show_advancement_messages false",
+        "/weather clear",
+        "/gamemode spectator @p",
+        "/clear @p",
+    ]
+    cs_batch_cmds(ctrl, rules)
+    cs_wait(ctrl, 400u64, 16u64)
+
+    if cs_find_session(plan, sess_name) is .Some(sidx) {
+        if plan.sessions[sidx].courtyard == "scenic_spruce" {
+            let scenic: Vec<str> = site_media_build_scenic_ring_commands()
+            cs_batch_cmds(ctrl, scenic.view_of())
+            cs_wait(ctrl, 1100u64, 32u64)
+        }
+    }
+
+    let cur_stage: str = ""
+    let ti: u64 = 0u64
+    while ti < tasks.len() {
+        let t: CsSessionTask = tasks[ti]
+        let it: SiteMediaItem = plan.items[t.item_idx]
+        cs_reset_overlays(ctrl)
+        let want_stage: str = if t.is_still { it.stage.clone() } else { it.segments[t.seg_idx].stage.clone() }
+        if cur_stage != want_stage {
+            if cs_find_stage(plan, want_stage) is .Some(st_idx) {
+                let sp: SiteMediaStage = plan.stages[st_idx]
+                let prep: [str; 7] = [
+                    "/fill -9 -60 -9 9 -47 9 minecraft:air replace",
+                    "/fill -9 -61 -9 9 -61 9 ${sp.floor_block} replace",
+                    "/fill -8 -61 -8 8 -61 8 minecraft:mossy_stone_bricks replace",
+                    "/fill -6 -61 -6 6 -61 6 minecraft:polished_deepslate replace",
+                    "/fill -5 -61 -5 5 -61 5 minecraft:deepslate_tiles replace",
+                    "/tp @e[type=!player] 0 -200 0",
+                    "/kill @e[type=!player]",
+                ]
+                cs_batch_cmds(ctrl, prep)
+                cs_wait(ctrl, 200u64, 8u64)
+                cs_batch_cmds(ctrl, sp.commands.view_of())
+                cs_wait(ctrl, sp.wait_ms, sp.wait_frames.to_u64())
+                cur_stage = want_stage.clone()
+            }
+        }
+        if t.is_still {
+            cs_act(ctrl, "{\"type\":\"pack\",\"index\":${it.pack},\"instant\":true}")
+            cs_wait(ctrl, 220u64, 12u64)
+            cs_cmd(ctrl, "/time set ${it.time}")
+            cs_wait(ctrl, 240u64, 10u64)
+            cs_set_cam(ctrl, it.camera)
+            let ai: u64 = 0u64
+            while ai < it.setup.len() {
+                cs_run_action(ctrl, it.setup[ai])
+                ai += 1u64
+            }
+            let r: HttpResp = match http_local_request(ctrl.port, ctrl.token, "GET", "/screenshot?stage=final", "", E2E_SHOT_MAX_RESP, 30000u32) {
+                .Ok(resp) => move resp,
+                .Err(e) => return .Err("shot ${it.id} failed: ${e}"),
+            }
+            if r.status != 200u32 {
+                return .Err("shot ${it.id} HTTP ${r.status}")
+            }
+            let par: str = pparent(t.raw_path)
+            if par.len() > 0u64 { let _ = fs_mkdir_all(par) }
+            if !fs_write_bytes(t.raw_path, r.body.view_of()) {
+                return .Err("failed to write raw PNG '${t.raw_path}'")
+            }
+            let di: u64 = 0u64
+            while di < it.teardown.len() {
+                cs_run_action(ctrl, it.teardown[di])
+                di += 1u64
+            }
+        } else {
+            let seg: SiteMediaSegment = it.segments[t.seg_idx]
+            let seg_key: str = "${it.id}_${seg.id}"
+            cs_cmd(ctrl, "/time set ${seg.time}")
+            cs_wait(ctrl, 240u64, 10u64)
+            cs_set_cam(ctrl, seg.camera)
+            if seg.has_prime {
+                cs_act(ctrl, "{\"type\":\"knob\",\"name\":\"transition_mode\",\"value\":${seg.prime.mode}}")
+                cs_act(ctrl, "{\"type\":\"knob\",\"name\":\"transition_ms\",\"value\":${seg.prime.prime_ms}}")
+                cs_act(ctrl, "{\"type\":\"pack\",\"index\":${seg.prime.from_pack},\"instant\":true}")
+                cs_wait(ctrl, 240u64, 12u64)
+                cs_act(ctrl, "{\"type\":\"pack\",\"index\":${seg.prime.to_pack},\"instant\":false}")
+                cs_wait(ctrl, 460u64, 22u64)
+                cs_act(ctrl, "{\"type\":\"knob\",\"name\":\"transition_ms\",\"value\":${seg.prime.ms}}")
+                cs_wait(ctrl, 160u64, 8u64)
+            } else {
+                cs_act(ctrl, "{\"type\":\"pack\",\"index\":${seg.pack},\"instant\":true}")
+                cs_wait(ctrl, 220u64, 12u64)
+            }
+            let ai: u64 = 0u64
+            while ai < seg.setup.len() {
+                cs_run_action(ctrl, seg.setup[ai])
+                ai += 1u64
+            }
+            let fps: u32 = if it.has_fps { it.fps } else { plan.fps }
+            let mvid: str = match cs_record_segment(ctrl, plan.pace, raw_dir, seg_key, fps, seg.frames, seg.cues.view_of()) {
+                .Ok(p) => move p,
+                .Err(e) => return .Err(e.clone()),
+            }
+            let raw_rgba: str = pjoin(raw_dir, "${seg_key}.rgba")
+            let info: MvidDecodedInfo = match site_media_decode_mvid_to_mkv(mvid, t.raw_path, raw_rgba) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e.clone()),
+            }
+            if !keep_raw { fs_remove_quiet(mvid) }
+            if info.frame_count != seg.frames {
+                return .Err("${seg_key}: expected ${seg.frames} decoded frames, got ${info.frame_count}")
+            }
+            let di: u64 = 0u64
+            while di < seg.teardown.len() {
+                cs_run_action(ctrl, seg.teardown[di])
+                di += 1u64
+            }
+        }
+        ti += 1u64
+    }
+    .Ok(())
+}
+
+priv fn cs_prepare_arena(game_dir: str, mc_version: str, seed_str: str) -> Result<(), str> needs { std.sys.Fs } {
+    let seed_i64: i64 = match parse_u64_opt(seed_str) {
+        .Some(v) => v.to_i64(),
+        .None => launcher.DEFAULT_ARENA_SEED,
+    }
+    let cfg: launcher.ArenaConfig = if mc_version == "1.21.1" {
+        launcher.ArenaConfig.default_1_21_1()
+    } else {
+        launcher.ArenaConfig.default_26_1_2()
+    }
+    cfg.name = DEFAULT_ARENA_WORLD_NAME
+    cfg.seed = seed_i64
+    let files: Vec<launcher.ArenaFile> = launcher.build_quiet_arena_world_files(cfg)
+    let save_dir: str = pjoin(pjoin(game_dir, "saves"), DEFAULT_ARENA_WORLD_NAME)
+    if !fs_mkdir_all(save_dir) {
+        return .Err("failed to create arena save dir '${save_dir}'")
+    }
+    let i: u64 = 0u64
+    while i < files.len() {
+        let dst: str = pjoin(save_dir, files[i].rel_path)
+        let par: str = pparent(dst)
+        if par.len() > 0u64 { let _ = fs_mkdir_all(par) }
+        if !fs_write_bytes(dst, files[i].bytes.view_of()) {
+            return .Err("failed to write arena file '${dst}'")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn cs_spawn_and_run_session(
+    plan: SiteMediaPlan,
+    sess_name: str,
+    bin_dir: str,
+    agent_core: bool,
+    mvmap_path: str,
+    mcpt_path: str,
+    audio_wav: str,
+    tasks: [CsSessionTask],
+    work_dir: str,
+    raw_dir: str,
+    keep_raw: bool,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let .Some(sidx) = cs_find_session(plan, sess_name) else {
+        return .Err("unknown session '${sess_name}'")
+    }
+    let clot_name: str = plan.sessions[sidx].clot
+    let clot_path: str = pjoin(bin_dir, clot_name)
+    if !fs_exists(clot_path) {
+        return .Err("Missing required .clot bundle for session '${sess_name}': ${clot_path}")
+    }
+    let dll_name: str = if is_win() { "marrow.dll" } else if is_macos() { "libmarrow.dylib" } else { "libmarrow.so" }
+    let dll_path: str = pjoin(bin_dir, dll_name)
+    if !fs_exists(dll_path) {
+        return .Err("Missing ${dll_name} in ${bin_dir}. Pass --bin-dir <dir>.")
+    }
+    let jar_name: str = if agent_core { "marrow-agent-core.jar" } else { "marrow-agent.jar" }
+    let jar_cand: str = pjoin(bin_dir, jar_name)
+    let agent_jar: str = if fs_exists(jar_cand) { jar_cand } else { pjoin("host/build", jar_name) }
+    if !fs_exists(agent_jar) {
+        return .Err("Missing ${jar_name} in ${bin_dir} (or host/build/). Pass --bin-dir <dir>.")
+    }
+
+    let os: launcher.OsKind = lp_host_os()
+    let penv: launcher.PrismEnv = launcher.PrismEnv {
+        appdata: match std.sys.Env.var("APPDATA") { .Some(v) => move v, .None => "" }
+        home: match std.sys.Env.var("USERPROFILE") {
+            .Some(v) => move v,
+            .None => match std.sys.Env.var("HOME") { .Some(h) => move h, .None => "" },
+        }
+        xdg_data_home: match std.sys.Env.var("XDG_DATA_HOME") { .Some(v) => move v, .None => "" }
+    }
+    let jhome: str = match std.sys.Env.var("JAVA_HOME") { .Some(v) => move v, .None => "" }
+    let lp_opts: LaunchPlanOptions = LaunchPlanOptions {
+        version: plan.mc_version.clone()
+        game_dir: pjoin(work_dir, "gd-${sess_name}")
+        prism_root: ""
+        audio_mode: if audio_wav.len() > 0u64 { LAUNCH_PLAN_AUDIO_WAVE } else { LAUNCH_PLAN_AUDIO_NULL }
+        out_wav: audio_wav.clone()
+        write_options: false
+        as_json: false
+        show_help: false
+    }
+    let lp_rep: LaunchPlanReport = match resolve_launch_plan_for_os(
+        lp_opts,
+        os,
+        penv,
+        jhome,
+        default_suggested_lwjgl(plan.mc_version),
+        false,
+    ) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err("launch plan failed: ${e}"),
+    }
+    let java_exe: str = ""
+    let ji: u64 = 0u64
+    while ji < lp_rep.java_candidates.len() {
+        if fs_exists(lp_rep.java_candidates[ji]) {
+            java_exe = lp_rep.java_candidates[ji].clone()
+            break
+        }
+        ji += 1u64
+    }
+    if java_exe.len() == 0u64 {
+        return .Err("Java 25 not found under PrismLauncher or JAVA_HOME")
+    }
+    let meta_json: str = match fs_read_text(lp_rep.meta_path) {
+        .Some(t) => move t,
+        .None => return .Err("missing PrismLauncher meta '${lp_rep.meta_path}'"),
+    }
+    let arch: launcher.ArchKind = cs_host_arch()
+    let lplan: launcher.LaunchPlan = try {
+        launcher.parse_minecraft_meta(meta_json, os, arch)?
+    } catch {
+        e => return .Err("failed to parse Minecraft meta: ${format_launcher_err(e)}"),
+    }
+    if lp_rep.lwjgl_meta_path.len() > 0u64 {
+        if fs_read_text(lp_rep.lwjgl_meta_path) is .Some(lw_json) {
+            try {
+                launcher.substitute_lwjgl_meta(lw_json, os, arch, mut lplan)?
+            } catch {
+                e => return .Err("failed to apply LWJGL meta: ${format_launcher_err(e)}"),
+            }
+        }
+    }
+
+    let gd: str = pjoin(work_dir, "gd-${sess_name}")
+    fs_remove_tree_quiet(gd)
+    let _ = fs_mkdir_all(gd)
+    defer {
+        if !keep_raw { fs_remove_tree_quiet(gd) }
+    }
+    match cs_prepare_arena(gd, plan.mc_version, plan.seed) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let opts_txt: str = site_media_render_options_txt(
+        plan.mc_version,
+        audio_wav.len() > 0u64,
+        plan.gui_scale,
+        plan.render_distance,
+        plan.max_fps,
+    )
+    let _ = fs_write_text(pjoin(gd, "options.txt"), opts_txt)
+    let cfg_dir: str = pjoin(gd, "config")
+    let _ = fs_mkdir_all(cfg_dir)
+    let _ = fs_write_text(pjoin(cfg_dir, "marrow.bcfg"), "hover_preview=false\n")
+
+    let nat_dir: str = pjoin(gd, "natives")
+    let _ = fs_mkdir_all(nat_dir)
+    let ni: u64 = 0u64
+    while ni < lplan.native_jars_rel.len() {
+        let nj: str = lp_join_os(lp_join_os(lp_rep.prism_root, "libraries", os), lplan.native_jars_rel[ni], os)
+        if fs_exists(nj) {
+            let _ = match site_media_extract_natives(nj, nat_dir, os) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e.clone()),
+            }
+        }
+        ni += 1u64
+    }
+
+    let base_argv: Vec<str> = launcher.build_java_argv_for_os(
+        lplan,
+        os,
+        lp_rep.prism_root,
+        gd,
+        resolve_abs_path(agent_jar),
+        resolve_abs_path(dll_path),
+        resolve_abs_path(clot_path),
+        nat_dir,
+        true,
+        plan.width,
+        plan.height,
+        .Some(DEFAULT_ARENA_WORLD_NAME),
+    )
+    let final_argv: Vec<str> = Vec.with_capacity<str>(base_argv.len() + 3u64)
+    if mvmap_path.len() > 0u64 { final_argv.push("-Dmarrow.mvmap=${resolve_abs_path(mvmap_path)}") }
+    if mcpt_path.len() > 0u64 { final_argv.push("-Dmarrow.mcpt=${resolve_abs_path(mcpt_path)}") }
+    if agent_core { final_argv.push("-Dmarrow.mc=${plan.mc_version}") }
+    let bi: u64 = 0u64
+    while bi < base_argv.len() {
+        final_argv.push(base_argv[bi].clone())
+        bi += 1u64
+    }
+
+    let stdout_log: str = pjoin(work_dir, "stdout-${sess_name}.log")
+    let stderr_log: str = pjoin(work_dir, "stderr-${sess_name}.log")
+    let cmd: std.sys.Command = std.sys.command(java_exe)
+    cmd.args = move final_argv
+    cmd.cwd = gd.clone()
+    cmd.env = .Some(site_media_build_audio_env(audio_wav))
+    cmd.stdout = std.sys.Stream.File { path: stdout_log.clone() }
+    cmd.stderr = std.sys.Stream.File { path: stderr_log.clone() }
+
+    let child: std.sys.PipeChild = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("[${sess_name}] failed to spawn Java"),
+    }
+    child.close_stdin()
+    let pid: u64 = child.pid().to_u64()
+
+    let ctl_path: str = control_json_path(gd)
+    let t0: u64 = std.sys.Clock.now()
+    let dl_ns: u64 = 90000000000u64
+    let ctrl_opt: Option<ControlInfo> = .None
+    while (std.sys.Clock.now() - t0) < dl_ns {
+        let alive: bool = try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false }
+        if !alive {
+            std.sys.PipeChild.abort(move child)
+            return .Err("[${sess_name}] Minecraft exited before control.json appeared")
+        }
+        if fs_read_text(ctl_path) is .Some(txt) {
+            if parse_control_json(txt) is .Some(ci) {
+                ctrl_opt = .Some(move ci)
+                break
+            }
+        }
+        rec_sleep_ms(100u64)
+    }
+    let .Some(ctrl) = ctrl_opt else {
+        std.sys.PipeChild.abort(move child)
+        return .Err("[${sess_name}] Timed out waiting for control.json")
+    }
+    while (std.sys.Clock.now() - t0) < dl_ns {
+        if fs_read_text(stdout_log) is .Some(log_txt) {
+            if prim.ascii_to_lower(log_txt).contains("joined the game") {
+                break
+            }
+        }
+        rec_sleep_ms(100u64)
+    }
+
+    let drive_res: Result<(), str> = cs_drive_tasks(plan, sess_name, ctrl, tasks, raw_dir, keep_raw)
+    cs_act(ctrl, "{\"type\":\"quit\"}")
+    let q0: u64 = std.sys.Clock.now()
+    while (std.sys.Clock.now() - q0) < 15000000000u64 {
+        let alive: bool = try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false }
+        if !alive { break }
+        rec_sleep_ms(100u64)
+    }
+    let still_up: bool = try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false }
+    if still_up {
+        std.sys.PipeChild.abort(move child)
+    } else {
+        let _ = try { std.sys.PipeChild.close_exit(move child)? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    }
+    drive_res
+}
+
+// ---------------------------------------------------------------------------
+// Offline self-test
+// ---------------------------------------------------------------------------
+
+priv fn cs_run_self_test(plan_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let raw: str = match fs_read_text(plan_path) {
+        .Some(t) => move t,
+        .None => return .Err("cannot read plan '${plan_path}'"),
+    }
+    let plan: SiteMediaPlan = match site_media_parse_plan(raw, plan_path) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if plan.items.len() < 20u64 {
+        return .Err("expected >= 20 items, got ${plan.items.len()}")
+    }
+    if plan.docs_copies.len() != 7u64 {
+        return .Err("expected 7 docs_copies, got ${plan.docs_copies.len()}")
+    }
+
+    // Command safety & relative path validation.
+    let bad_sum: Option<str> = site_media_find_forbidden_cmd("/summon minecraft:armor_stand 0 0 0 {equipment:{chest:{id:\"ember:x\"}}}")
+    let sum_ok: bool = match bad_sum { .Some(m) => m.contains("quoted /summon"), .None => false }
+    if !sum_ok
+        || site_media_find_forbidden_cmd("/summon minecraft:armor_stand 0 0 0 {Tags:[tastand]}") is .Some(_)
+        || site_media_find_forbidden_cmd("say hi; kill @a") is .None
+        || site_media_find_forbidden_cmd("say a..b") is .None
+    {
+        return .Err("forbidden command validation mismatch")
+    }
+    if site_media_validate_safe_rel_path("docs/out.webp", "t") is .Err(_)
+        || site_media_validate_safe_rel_path("../escape.webp", "t") is .Ok(())
+        || site_media_validate_safe_rel_path("/abs/out.webp", "t") is .Ok(())
+        || site_media_validate_safe_rel_path("C:/abs/out.webp", "t") is .Ok(())
+        || site_media_validate_safe_rel_path("docs\\out.webp", "t") is .Ok(())
+    {
+        return .Err("safe relative path validation mismatch")
+    }
+
+    // Options.txt & audio env.
+    let opts26: str = site_media_render_options_txt("26.1.2", false, 2u32, 10u32, 120u32)
+    if !opts26.contains("soundCategory_master:0.0\n")
+        || !opts26.contains("narrator:0\n")
+        || !opts26.contains("tutorialStep:none\n")
+        || !opts26.contains("inactivityFpsLimit:\"minimized\"\n")
+        || !opts26.contains("fboEnable:true\n")
+    {
+        return .Err("options.txt (26.1.2) missing required silent keys")
+    }
+    let opts17: str = site_media_render_options_txt("1.7.10", false, 2u32, 10u32, 120u32)
+    if opts17.contains("inactivityFpsLimit:") || !opts17.contains("fboEnable:true\n") {
+        return .Err("options.txt (1.7.10) mismatch")
+    }
+    let senv: Vec<str> = site_media_build_audio_env("")
+    if !str_vec_contains(senv, "ALSOFT_DRIVERS=null") {
+        return .Err("silent audio env mismatch")
+    }
+
+    // Camera aim, crop zoom math, and 25 MiB size gate.
+    let a_south: SiteMediaAim = site_media_aim(SiteMediaPose { ex: 0.0f64, ey: 0.0f64, ez: 0.0f64, tx: 0.0f64, ty: 0.0f64, tz: 10.0f64 })
+    let a_west: SiteMediaAim = site_media_aim(SiteMediaPose { ex: 0.0f64, ey: 0.0f64, ez: 0.0f64, tx: -10.0f64, ty: 0.0f64, tz: 0.0f64 })
+    if std.f64.abs(a_south.yaw) > 0.000001f64 || std.f64.abs(a_west.yaw - 90.0f64) > 0.000001f64 {
+        return .Err("aim math mismatch")
+    }
+    let hero_cr: CropRect = match site_media_compute_crop_for_zoom(1280u32, 720u32, SITE_MEDIA_HERO_ZOOM_PCT) { .Ok(r) => r, .Err(e) => return .Err(e.clone()) }
+    let gal_cr: CropRect = match site_media_compute_crop_for_zoom(1280u32, 720u32, SITE_MEDIA_COMPACT_ZOOM_PCT) { .Ok(r) => r, .Err(e) => return .Err(e.clone()) }
+    if site_media_format_crop_ffmpeg(hero_cr) != "1280:720:0:0" || site_media_format_crop_ffmpeg(gal_cr) != "852:480:214:120" {
+        return .Err("crop zoom math mismatch")
+    }
+    if site_media_check_size_gate(SITE_MEDIA_HARD_MAX_BYTES, SITE_MEDIA_HARD_MAX_BYTES, "ok") is .Err(_)
+        || site_media_check_size_gate(SITE_MEDIA_HARD_MAX_BYTES + 1u64, 0u64, "big") is .Ok(())
+        || site_media_check_size_gate(0u64, 1024u64, "empty") is .Ok(())
+    {
+        return .Err("25 MiB size gate mismatch")
+    }
+
+    // Pattern matcher & chunked decoder (reusing `http.ChunkedDecoder`).
+    if !site_media_match_pattern("avg 1% 142 fps ok", "1% 1\\d\\d fps")
+        || site_media_match_pattern("avg 1% 85 fps ok", "1% 1\\d\\d fps")
+    {
+        return .Err("wait_until_match pattern mismatch")
+    }
+    let dec: http.ChunkedDecoder = http.ChunkedDecoder.new(1024u64)
+    let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ch_raw: [u8] = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let st: http.ChunkedStatus = http.ChunkedDecoder.feed(mut dec, ch_raw, mut out_b)
+    let ch_ok: bool = match st { http.ChunkedStatus.Done(_) => bytes_to_str_lossy(out_b) == "hello world", _ => false }
+    if !ch_ok {
+        return .Err("ChunkedDecoder roundtrip mismatch")
+    }
+
+    // Offline MVID1 (raw + RLE) roundtrip via `video.encode_mvid_stream` + `decode_mvid_file_to_rgba_file`.
+    let td: str = temp_stage_dir("site-media-st", std.sys.Clock.now())
+    let _ = fs_mkdir_all(td)
+    defer fs_remove_tree_quiet(td)
+    let px: Vec<u8> = Vec.with_capacity<u8>(16u64 * 8u64 * 4u64)
+    let pi: u64 = 0u64
+    while pi < 16u64 * 8u64 {
+        px.push(40u8)
+        px.push(120u8)
+        px.push(200u8)
+        px.push(255u8)
+        pi += 1u64
+    }
+    let frames: Vec<video.MvidFrame> = Vec.new<video.MvidFrame>()
+    frames.push(video.MvidFrame { frame_idx: 0u64, pts_us: 0u64, pixels: px.clone() })
+    frames.push(video.MvidFrame { frame_idx: 1u64, pts_us: 33333u64, pixels: move px })
+    let flags_arr: [u32; 2] = [video.MVID_FLAG_FLIP_Y, video.MVID_FLAG_FLIP_Y | video.MVID_FLAG_RLE_RGBA8]
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        let mbytes: Vec<u8> = try {
+            video.encode_mvid_stream(16u32, 8u32, 30u32, flags_arr[fi], frames.view_of())?
+        } catch {
+            e => return .Err("encode_mvid_stream failed: ${format_video_err(e)}"),
+        }
+        let mp: str = pjoin(td, "t_${fi}.mvid")
+        let rp: str = pjoin(td, "t_${fi}.rgba")
+        let _ = fs_write_bytes(mp, mbytes.view_of())
+        match decode_mvid_file_to_rgba_file(mp, rp) {
+            .Ok(info) => {
+                if info.width != 16u32 || info.height != 8u32 || info.frame_count != 2u32 || info.raw_bytes != 1024u64 {
+                    return .Err("MVID1 roundtrip ${fi} header mismatch")
+                }
+            },
+            .Err(e) => return .Err("MVID1 roundtrip ${fi} failed: ${e}"),
+        }
+        fi += 1u64
+    }
+    .Ok("SELF-TEST PASSED (${plan.items.len()} items, ${plan.stages.len()} stages, ${plan.docs_copies.len()} docs copies)")
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument parser & entry point
+// ---------------------------------------------------------------------------
+
+priv fn cs_take_next(args: [str], i: u64, flag: str) -> Result<str, str> {
+    if i + 1u64 >= args.len() {
+        return .Err("Missing value after ${flag}")
+    }
+    let v: str = args[i + 1u64].clone()
+    if v.len() == 0u64 || v.starts_with("--") {
+        return .Err("Missing value after ${flag}")
+    }
+    .Ok(move v)
+}
+
+/// Parses CLI arguments for `marrow capture-site` (accepting an optional leading
+/// `"capture-site"` or `"capture_site"` subcommand token).
+pub fn capture_site_parse_args(args: [str]) -> Result<CaptureSiteOptions, str> {
+    let opts: CaptureSiteOptions = CaptureSiteOptions {
+        plan_path: SITE_MEDIA_DEFAULT_PLAN_PATH
+        bin_dir: ""
+        out_dir: ""
+        work_dir: ""
+        strips_dir: ""
+        report_path: ""
+        control_path: ""
+        game_dir: ""
+        has_only: false
+        only: Vec.new<str>()
+        all: false
+        list: false
+        verify_plan: false
+        dry_run: false
+        skip_docs: false
+        skip_encode: false
+        force: false
+        keep_raw: false
+        rebuild_clots: false
+        agent_core: .None
+        mvmap_path: ""
+        mcpt_path: ""
+        record_audio: false
+        record_audio_path: ""
+        as_json: false
+        self_test: false
+        show_help: false
+    }
+    let i: u64 = if args.len() > 0u64 && (args[0u64] == "capture-site" || args[0u64] == "capture_site") { 1u64 } else { 0u64 }
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--plan" {
+            opts.plan_path = match cs_take_next(args, i, a) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+            i += 1u64
+        } else if a.starts_with("--plan=") {
+            opts.plan_path = a[7u64..a.len()].clone()
+        } else if a == "--bin-dir" {
+            opts.bin_dir = match cs_take_next(args, i, a) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+            i += 1u64
+        } else if a.starts_with("--bin-dir=") {
+            opts.bin_dir = a[10u64..a.len()].clone()
+        } else if a == "--out-dir" {
+            opts.out_dir = match cs_take_next(args, i, a) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+            i += 1u64
+        } else if a.starts_with("--out-dir=") {
+            opts.out_dir = a[10u64..a.len()].clone()
+        } else if a == "--work-dir" {
+            opts.work_dir = match cs_take_next(args, i, a) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+            i += 1u64
+        } else if a.starts_with("--work-dir=") {
+            opts.work_dir = a[11u64..a.len()].clone()
+        } else if a == "--strips-dir" {
+            opts.strips_dir = match cs_take_next(args, i, a) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+            i += 1u64
+        } else if a.starts_with("--strips-dir=") {
+            opts.strips_dir = a[13u64..a.len()].clone()
+        } else if a == "--report" {
+            opts.report_path = match cs_take_next(args, i, a) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+            i += 1u64
+        } else if a.starts_with("--report=") {
+            opts.report_path = a[9u64..a.len()].clone()
+        } else if a == "--control" {
+            opts.control_path = match cs_take_next(args, i, a) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+            i += 1u64
+        } else if a.starts_with("--control=") {
+            opts.control_path = a[10u64..a.len()].clone()
+        } else if a == "--gamedir" {
+            opts.game_dir = match cs_take_next(args, i, a) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+            i += 1u64
+        } else if a.starts_with("--gamedir=") {
+            opts.game_dir = a[10u64..a.len()].clone()
+        } else if a == "--only" {
+            let v: str = match cs_take_next(args, i, a) { .Ok(s) => move s, .Err(e) => return .Err(e.clone()) }
+            opts.has_only = true
+            mp_split_csv_into(v, mut opts.only)
+            i += 1u64
+        } else if a.starts_with("--only=") {
+            opts.has_only = true
+            mp_split_csv_into(a[7u64..a.len()], mut opts.only)
+        } else if a == "--all" {
+            opts.all = true
+        } else if a == "--list" {
+            opts.list = true
+        } else if a == "--verify-plan" {
+            opts.verify_plan = true
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "--skip-docs" {
+            opts.skip_docs = true
+        } else if a == "--skip-encode" {
+            opts.skip_encode = true
+        } else if a == "--force" {
+            opts.force = true
+        } else if a == "--keep-raw" {
+            opts.keep_raw = true
+        } else if a == "--rebuild-clots" {
+            opts.rebuild_clots = true
+        } else if a == "--agent-core" {
+            opts.agent_core = .Some(true)
+        } else if a == "--no-agent-core" {
+            opts.agent_core = .Some(false)
+        } else if a == "--mvmap" {
+            opts.mvmap_path = match cs_take_next(args, i, a) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+            i += 1u64
+        } else if a.starts_with("--mvmap=") {
+            opts.mvmap_path = a[8u64..a.len()].clone()
+        } else if a == "--mcpt" {
+            opts.mcpt_path = match cs_take_next(args, i, a) { .Ok(v) => move v, .Err(e) => return .Err(e.clone()) }
+            i += 1u64
+        } else if a.starts_with("--mcpt=") {
+            opts.mcpt_path = a[7u64..a.len()].clone()
+        } else if a == "--record-audio" {
+            opts.record_audio = true
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
+                opts.record_audio_path = args[i + 1u64].clone()
+                i += 1u64
+            }
+        } else if a.starts_with("--record-audio=") {
+            let wav: str = a[15u64..a.len()].trim()
+            if wav.len() == 0u64 { return .Err("Missing path after --record-audio=") }
+            opts.record_audio = true
+            opts.record_audio_path = move wav
+        } else if a == "--json" {
+            opts.as_json = true
+        } else if a == "--self-test" {
+            opts.self_test = true
+        } else if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else {
+            return .Err("Unknown argument: ${a}")
+        }
+        i += 1u64
+    }
+    .Ok(move opts)
+}
+
+priv fn cs_check_opt_path(p: str, label: str, allow_dir: bool) -> Result<(), str> {
+    if p.len() == 0u64 { return .Ok(()) }
+    match mod_parity_check_path_syntax(p, label, allow_dir) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+priv fn cs_idx_vec_contains(xs: [u64], needle: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Executes `marrow capture-site` and returns a POSIX exit code (`0` success,
+/// `1` runtime/capture/encode failure, `2` invalid arguments or invalid plan).
+pub fn cmd_capture_site(args: [str]) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    sys.SysC,
+} {
+    let want_json: bool = false
+    let wi: u64 = 0u64
+    while wi < args.len() {
+        if args[wi] == "--json" { want_json = true }
+        wi += 1u64
+    }
+    let opts: CaptureSiteOptions = match capture_site_parse_args(args) {
+        .Ok(o) => move o,
+        .Err(e) => {
+            cs_emit_err(want_json, e)
+            return 2i32
+        },
+    }
+    if opts.show_help {
+        out_line(CS_USAGE)
+        return 0i32
+    }
+
+    if cs_check_opt_path(opts.plan_path, "--plan", false) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+    if cs_check_opt_path(opts.bin_dir, "--bin-dir", true) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+    if cs_check_opt_path(opts.out_dir, "--out-dir", true) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+    if cs_check_opt_path(opts.work_dir, "--work-dir", true) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+    if cs_check_opt_path(opts.strips_dir, "--strips-dir", true) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+    if cs_check_opt_path(opts.report_path, "--report", false) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+    if cs_check_opt_path(opts.control_path, "--control", false) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+    if cs_check_opt_path(opts.game_dir, "--gamedir", true) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+    if cs_check_opt_path(opts.mvmap_path, "--mvmap", false) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+    if cs_check_opt_path(opts.mcpt_path, "--mcpt", false) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+    if cs_check_opt_path(opts.record_audio_path, "--record-audio", false) is .Err(e) { cs_emit_err(opts.as_json, e); return 2i32 }
+
+    if opts.self_test {
+        match cs_run_self_test(opts.plan_path) {
+            .Ok(msg) => {
+                if opts.as_json {
+                    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                    jb.push_str("{\"ok\":true,\"message\":")
+                    json_push_str(mut jb, msg)
+                    jb.push_byte('}')
+                    out_line(bytes_to_str_lossy(jb))
+                } else {
+                    out_line(msg)
+                }
+                return 0i32
+            },
+            .Err(e) => {
+                cs_emit_err(opts.as_json, e)
+                return 1i32
+            },
+        }
+    }
+
+    let raw_plan: str = match fs_read_text(opts.plan_path) {
+        .Some(t) => move t,
+        .None => {
+            cs_emit_err(opts.as_json, "Cannot read plan '${opts.plan_path}'")
+            return 2i32
+        },
+    }
+    let plan: SiteMediaPlan = match site_media_parse_plan(raw_plan, opts.plan_path) {
+        .Ok(p) => move p,
+        .Err(e) => {
+            cs_emit_err(opts.as_json, e)
+            return 2i32
+        },
+    }
+
+    if opts.verify_plan {
+        let cmds: Vec<SiteMediaCmdRef> = site_media_collect_commands(plan)
+        let out_count: u64 = plan.docs_copies.len()
+        let i: u64 = 0u64
+        while i < plan.items.len() {
+            out_count += if plan.items[i].kind == "video" { 2u64 } else { 1u64 }
+            i += 1u64
+        }
+        if opts.as_json {
+            out_line("{\"ok\":true,\"items\":${plan.items.len()},\"stages\":${plan.stages.len()},\"commands\":${cmds.len()},\"outputs\":${out_count},\"docs_copies\":${plan.docs_copies.len()}}")
+        } else {
+            out_line("PLAN OK: ${plan.items.len()} items, ${plan.stages.len()} stages, ${cmds.len()} commands verified, ${out_count} output paths verified, ${plan.docs_copies.len()} docs copies")
+        }
+        return 0i32
+    }
+
+    if opts.list {
+        if opts.as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":true,\"count\":${plan.items.len()},\"items\":[")
+            let i: u64 = 0u64
+            while i < plan.items.len() {
+                if i > 0u64 { jb.push_byte(',') }
+                let it: SiteMediaItem = plan.items[i]
+                jb.push_str("{\"id\":")
+                json_push_str(mut jb, it.id)
+                jb.push_str(",\"kind\":")
+                json_push_str(mut jb, it.kind)
+                jb.push_str(",\"out\":")
+                json_push_str(mut jb, it.out)
+                jb.push_str(",\"doc_only\":")
+                jb.push_str(if it.doc_only { "true" } else { "false" })
+                jb.push_byte('}')
+                i += 1u64
+            }
+            jb.push_str("],\"docs_copies\":${plan.docs_copies.len()}}")
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            let i: u64 = 0u64
+            while i < plan.items.len() {
+                let it: SiteMediaItem = plan.items[i]
+                let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+                parity_pad_right(mut lb, it.id, 30u64)
+                if it.kind == "still" {
+                    lb.push_str("still  ")
+                    parity_pad_right(mut lb, it.session, 8u64)
+                    lb.push_str(it.out)
+                    if it.doc_only { lb.push_str("  [doc]") }
+                } else {
+                    let tf: u64 = 0u64
+                    let gi: u64 = 0u64
+                    while gi < it.segments.len() { tf += it.segments[gi].frames.to_u64(); gi += 1u64 }
+                    let fps: u32 = if it.has_fps { it.fps } else { plan.fps }
+                    lb.push_str("video  ${it.out} (${tf}f @ ${fps}fps) + ${it.poster}")
+                }
+                out_line(bytes_to_str_lossy(lb))
+                i += 1u64
+            }
+            out_line("")
+            out_line("Docs copies (${plan.docs_copies.len()}):")
+            let di: u64 = 0u64
+            while di < plan.docs_copies.len() {
+                let dc: SiteMediaDocsCopy = plan.docs_copies[di]
+                out_line("  ${dc.from} -> ${dc.to} (${dc.source_id})")
+                di += 1u64
+            }
+        }
+        return 0i32
+    }
+
+    if !opts.all && !opts.has_only && !opts.dry_run {
+        cs_emit_err(opts.as_json, "Specify --all, --only <ids>, --list, --verify-plan, --dry-run, or --self-test.")
+        return 2i32
+    }
+
+    let selected: Vec<u64> = match site_media_filter_items(plan, if opts.has_only { .Some(opts.only.view_of()) } else { .None }, opts.skip_docs) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            cs_emit_err(opts.as_json, e)
+            return 2i32
+        },
+    }
+    if selected.len() == 0u64 {
+        cs_emit_err(opts.as_json, "No items selected.")
+        return 2i32
+    }
+
+    let out_dir: str = if opts.out_dir.len() > 0u64 {
+        resolve_abs_path(opts.out_dir)
+    } else {
+        resolve_abs_path(plan.default_out_dir)
+    }
+    let auto_work: bool = opts.work_dir.len() == 0u64
+    let work_dir: str = if auto_work {
+        temp_stage_dir("site-media", std.sys.Clock.now())
+    } else {
+        resolve_abs_path(opts.work_dir)
+    }
+    let raw_dir: str = pjoin(work_dir, "raw")
+
+    // Schedule stills before video segments per session.
+    let ember_tasks: Vec<CsSessionTask> = Vec.new<CsSessionTask>()
+    let laser_tasks: Vec<CsSessionTask> = Vec.new<CsSessionTask>()
+    let si: u64 = 0u64
+    while si < selected.len() {
+        let idx: u64 = selected[si]
+        let it: SiteMediaItem = plan.items[idx]
+        if it.kind == "still" {
+            let t: CsSessionTask = CsSessionTask { is_still: true, item_idx: idx, seg_idx: 0u64, raw_path: pjoin(raw_dir, "${it.id}.png") }
+            if it.session == "laserio" { laser_tasks.push(move t) } else { ember_tasks.push(move t) }
+        }
+        si += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < selected.len() {
+        let idx: u64 = selected[vi]
+        let it: SiteMediaItem = plan.items[idx]
+        if it.kind == "video" {
+            let gi: u64 = 0u64
+            while gi < it.segments.len() {
+                let seg: SiteMediaSegment = it.segments[gi]
+                let t: CsSessionTask = CsSessionTask { is_still: false, item_idx: idx, seg_idx: gi, raw_path: pjoin(raw_dir, "${it.id}_${seg.id}.mkv") }
+                if seg.session == "laserio" { laser_tasks.push(move t) } else { ember_tasks.push(move t) }
+                gi += 1u64
+            }
+        }
+        vi += 1u64
+    }
+
+    let active_docs: Vec<SiteMediaDocsCopy> = Vec.new<SiteMediaDocsCopy>()
+    if !opts.skip_docs {
+        let di: u64 = 0u64
+        while di < plan.docs_copies.len() {
+            let dc: SiteMediaDocsCopy = plan.docs_copies[di]
+            let matched: bool = false
+            let k: u64 = 0u64
+            while k < plan.items.len() {
+                if plan.items[k].id == dc.source_id && cs_idx_vec_contains(selected.view_of(), k) {
+                    matched = true
+                    break
+                }
+                k += 1u64
+            }
+            if matched { active_docs.push(dc.clone()) }
+            di += 1u64
+        }
+    }
+
+    if opts.dry_run {
+        if opts.as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":true,\"dry_run\":true,\"selected\":${selected.len()},\"out_dir\":")
+            json_push_str(mut jb, out_dir)
+            jb.push_str(",\"skip_encode\":${if opts.skip_encode { "true" } else { "false" }},\"force\":${if opts.force { "true" } else { "false" }},\"ember_tasks\":${ember_tasks.len()},\"laserio_tasks\":${laser_tasks.len()},\"docs_copies\":${active_docs.len()}}")
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            out_line("DRY RUN: ${selected.len()} item(s), outDir=${out_dir}")
+            if ember_tasks.len() > 0u64 { out_line("  session ember: ${ember_tasks.len()} task(s)") }
+            if laser_tasks.len() > 0u64 { out_line("  session laserio: ${laser_tasks.len()} task(s)") }
+            if active_docs.len() > 0u64 { out_line("  docs copies: ${active_docs.len()}") }
+        }
+        return 0i32
+    }
+
+    let _ = fs_mkdir_all(out_dir)
+    let _ = fs_mkdir_all(raw_dir)
+    defer {
+        if !opts.keep_raw && !opts.skip_encode {
+            fs_remove_tree_quiet(raw_dir)
+            if auto_work && !(opts.record_audio && opts.record_audio_path.len() == 0u64) {
+                fs_remove_tree_quiet(work_dir)
+            }
+        }
+    }
+
+    let use_attach: bool = opts.control_path.len() > 0u64 || opts.game_dir.len() > 0u64
+    let audio_wav_base: str = if !opts.record_audio {
+        ""
+    } else if opts.record_audio_path.len() > 0u64 {
+        resolve_abs_path(opts.record_audio_path)
+    } else {
+        pjoin(work_dir, "audio.wav")
+    }
+    let bin_dir: str = if opts.bin_dir.len() > 0u64 { opts.bin_dir.clone() } else { SITE_MEDIA_DEFAULT_STAGING_BIN }
+    let env_core: bool = match std.sys.Env.var("MARROW_AGENT_CORE") { .Some(v) => v == "1", .None => false }
+    let agent_core: bool = match opts.agent_core { .Some(b) => b, .None => env_core }
+
+    if use_attach {
+        let ctrl: ControlInfo = match resolve_e2e_control(opts.control_path, opts.game_dir) {
+            .Ok(c) => move c,
+            .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
+        }
+        if ember_tasks.len() > 0u64 {
+            if cs_drive_tasks(plan, "ember", ctrl, ember_tasks.view_of(), raw_dir, opts.keep_raw || opts.skip_encode) is .Err(e) {
+                cs_emit_err(opts.as_json, e)
+                return 1i32
+            }
+        }
+        if laser_tasks.len() > 0u64 {
+            if cs_drive_tasks(plan, "laserio", ctrl, laser_tasks.view_of(), raw_dir, opts.keep_raw || opts.skip_encode) is .Err(e) {
+                cs_emit_err(opts.as_json, e)
+                return 1i32
+            }
+        }
+    } else {
+        if opts.rebuild_clots {
+            let blood_exe: str = find_blood_exe()
+            if blood_exe.len() == 0u64 {
+                cs_emit_err(opts.as_json, "--rebuild-clots: blood compiler not found")
+                return 1i32
+            }
+        }
+        if ember_tasks.len() > 0u64 {
+            if cs_spawn_and_run_session(plan, "ember", bin_dir, agent_core, opts.mvmap_path, opts.mcpt_path, audio_wav_base, ember_tasks.view_of(), work_dir, raw_dir, opts.keep_raw || opts.skip_encode) is .Err(e) {
+                cs_emit_err(opts.as_json, e)
+                return 1i32
+            }
+        }
+        if laser_tasks.len() > 0u64 {
+            if cs_spawn_and_run_session(plan, "laserio", bin_dir, agent_core, opts.mvmap_path, opts.mcpt_path, audio_wav_base, laser_tasks.view_of(), work_dir, raw_dir, opts.keep_raw || opts.skip_encode) is .Err(e) {
+                cs_emit_err(opts.as_json, e)
+                return 1i32
+            }
+        }
+    }
+
+    if opts.skip_encode {
+        if opts.as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":true,\"skip_encode\":true,\"raw_dir\":")
+            json_push_str(mut jb, raw_dir)
+            jb.push_str(",\"selected\":${selected.len()}}")
+            out_line(bytes_to_str_lossy(jb))
+        } else {
+            out_line("Captured raw frames into ${raw_dir} (--skip-encode).")
+        }
+        return 0i32
+    }
+
+    // Encode stills and videos after Minecraft exits.
+    let outputs: Vec<CsOutputRec> = Vec.new<CsOutputRec>()
+    let ei: u64 = 0u64
+    while ei < selected.len() {
+        let it: SiteMediaItem = plan.items[selected[ei]]
+        if it.kind == "still" {
+            let raw_png: str = pjoin(raw_dir, "${it.id}.png")
+            let dst: str = pjoin(out_dir, it.out)
+            let q: u32 = if it.has_webp_q { it.webp_quality } else { plan.codec.webp_quality }
+            let cl: u32 = if it.has_webp_cl { it.webp_compression_level } else { plan.codec.webp_compression_level }
+            let max_b: u64 = if it.has_max_bytes { it.max_bytes } else { plan.max_webp_bytes }
+            let existing_sz: u64 = cs_file_size(dst)
+            let note: str = "cached"
+            if opts.force || existing_sz == 0u64 || site_media_check_size_gate(existing_sz, max_b, dst) is .Err(_) {
+                let (_, used_q) = match cs_encode_webp_bounded(raw_png, dst, q, cl, it.crop, max_b, false, 0u32) {
+                    .Ok(p) => p,
+                    .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
+                }
+                note = "q=${used_q}"
+            }
+            let pr: SiteMediaProbe = match site_media_probe_media(dst, false) {
+                .Ok(p) => move p,
+                .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
+            }
+            if pr.codec != "webp" || site_media_check_size_gate(pr.bytes, max_b, it.out) is .Err(_) {
+                cs_emit_err(opts.as_json, "Probe or size-gate mismatch on ${it.out}")
+                return 1i32
+            }
+            outputs.push(CsOutputRec { rel: it.out.clone(), kind: "webp", bytes: pr.bytes, width: pr.width, height: pr.height, note: move note })
+            if !opts.keep_raw { fs_remove_quiet(raw_png) }
+        }
+        ei += 1u64
+    }
+
+    let mux_audio: str = if opts.record_audio && fs_exists(audio_wav_base) { audio_wav_base.clone() } else { "" }
+    let evi: u64 = 0u64
+    while evi < selected.len() {
+        let it: SiteMediaItem = plan.items[selected[evi]]
+        if it.kind == "video" {
+            let dst_webm: str = pjoin(out_dir, it.out)
+            let dst_poster: str = pjoin(out_dir, it.poster)
+            let _ = fs_mkdir_all(pparent(dst_webm))
+            let _ = fs_mkdir_all(pparent(dst_poster))
+            let fps: u32 = if it.has_fps { it.fps } else { plan.fps }
+            let in_args: Vec<str> = Vec.new<str>()
+            if it.segments.len() == 1u64 {
+                in_args.push("-i")
+                in_args.push(pjoin(raw_dir, "${it.id}_${it.segments[0u64].id}.mkv"))
+            } else {
+                let list_path: str = pjoin(raw_dir, "${it.id}_concat.txt")
+                let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+                let gi: u64 = 0u64
+                while gi < it.segments.len() {
+                    let mkv: str = doc_normalize_path(pjoin(raw_dir, "${it.id}_${it.segments[gi].id}.mkv"))
+                    lb.push_str("file '${mkv}'\n")
+                    gi += 1u64
+                }
+                let _ = fs_write_text(list_path, bytes_to_str_lossy(lb))
+                in_args.push("-f")
+                in_args.push("concat")
+                in_args.push("-safe")
+                in_args.push("0")
+                in_args.push("-i")
+                in_args.push(move list_path)
+            }
+            let max_b: u64 = if it.has_max_bytes { it.max_bytes } else { plan.max_webm_bytes }
+            let used_crf: u32 = if it.has_crf { it.crf } else { plan.codec.crf }
+
+            let existing_sz: u64 = cs_file_size(dst_webm)
+            let vnote: str = "cached"
+            if opts.force || existing_sz == 0u64 || site_media_check_size_gate(existing_sz, max_b, dst_webm) is .Err(_) {
+                let argv: Vec<str> = match site_media_build_vp9_args(in_args.view_of(), dst_webm, fps, used_crf, plan.codec, it.crop, mux_audio) {
+                    .Ok(a) => move a,
+                    .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
+                }
+                let r: CmdResult = run_cmd_capture("ffmpeg", argv, "")
+                if r.code != 0u8 {
+                    cs_emit_err(opts.as_json, "VP9 encode failed for ${it.out}: ${r.stderr}")
+                    return 1i32
+                }
+                let sz: u64 = cs_file_size(dst_webm)
+                if it.has_fallback_crf && it.has_crf_max_bytes && sz >= it.crf_max_bytes {
+                    used_crf = it.fallback_crf
+                    let argv2: Vec<str> = match site_media_build_vp9_args(in_args.view_of(), dst_webm, fps, used_crf, plan.codec, it.crop, mux_audio) {
+                        .Ok(a) => move a,
+                        .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
+                    }
+                    let r2: CmdResult = run_cmd_capture("ffmpeg", argv2, "")
+                    if r2.code != 0u8 {
+                        cs_emit_err(opts.as_json, "VP9 retry encode failed for ${it.out}: ${r2.stderr}")
+                        return 1i32
+                    }
+                }
+                vnote = "crf=${used_crf}"
+            }
+            let vp: SiteMediaProbe = match site_media_probe_media(dst_webm, true) {
+                .Ok(p) => move p,
+                .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
+            }
+            if vp.codec != "vp9" || site_media_check_size_gate(vp.bytes, max_b, it.out) is .Err(_) {
+                cs_emit_err(opts.as_json, "Probe or size-gate mismatch on ${it.out}")
+                return 1i32
+            }
+            outputs.push(CsOutputRec { rel: it.out.clone(), kind: "webm", bytes: vp.bytes, width: vp.width, height: vp.height, note: move vnote })
+
+            let (pseg_idx, local_f) = match site_media_locate_poster_segment(it) {
+                .Ok(pair) => pair,
+                .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
+            }
+            let poster_mkv: str = pjoin(raw_dir, "${it.id}_${it.segments[pseg_idx].id}.mkv")
+            let (_, pq) = match cs_encode_webp_bounded(poster_mkv, dst_poster, plan.codec.webp_quality, plan.codec.webp_compression_level, it.crop, plan.max_webp_bytes, true, local_f) {
+                .Ok(p) => p,
+                .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
+            }
+            let pp: SiteMediaProbe = match site_media_probe_media(dst_poster, false) {
+                .Ok(p) => move p,
+                .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
+            }
+            outputs.push(CsOutputRec { rel: it.poster.clone(), kind: "webp", bytes: pp.bytes, width: pp.width, height: pp.height, note: "poster f=${it.poster_frame} q=${pq}" })
+
+            if opts.strips_dir.len() > 0u64 && it.strip_frames.len() > 0u64 {
+                let _ = fs_mkdir_all(opts.strips_dir)
+                let spath: str = pjoin(opts.strips_dir, "${it.id}_strip.png")
+                if site_media_build_contact_strip_args(dst_webm, it.strip_frames.view_of(), spath, 4u32) is .Ok(sa) {
+                    let _ = run_cmd_capture("ffmpeg", sa, "")
+                }
+            }
+            if !opts.keep_raw {
+                let gi: u64 = 0u64
+                while gi < it.segments.len() {
+                    fs_remove_quiet(pjoin(raw_dir, "${it.id}_${it.segments[gi].id}.mkv"))
+                    gi += 1u64
+                }
+            }
+        }
+        evi += 1u64
+    }
+
+    let dci: u64 = 0u64
+    while dci < active_docs.len() {
+        let dc: SiteMediaDocsCopy = active_docs[dci]
+        let src: str = pjoin(out_dir, dc.from)
+        let dst: str = pjoin(out_dir, dc.to)
+        let _ = fs_mkdir_all(pparent(dst))
+        let _ = try {
+            std.sys.Fs.copy_file(src, dst)?
+        } catch {
+            std.sys.IoError { .. } => {
+                cs_emit_err(opts.as_json, "failed to copy ${dc.from} -> ${dc.to}")
+                return 1i32
+            },
+        }
+        dci += 1u64
+    }
+
+    let rep_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    rep_b.push_str("{\"ok\":true,\"out_dir\":")
+    json_push_str(mut rep_b, out_dir)
+    rep_b.push_str(",\"outputs\":[")
+    let oi: u64 = 0u64
+    while oi < outputs.len() {
+        if oi > 0u64 { rep_b.push_byte(',') }
+        let o: CsOutputRec = outputs[oi]
+        rep_b.push_str("{\"rel\":")
+        json_push_str(mut rep_b, o.rel)
+        rep_b.push_str(",\"kind\":")
+        json_push_str(mut rep_b, o.kind)
+        rep_b.push_str(",\"bytes\":${o.bytes},\"width\":${o.width},\"height\":${o.height},\"note\":")
+        json_push_str(mut rep_b, o.note)
+        rep_b.push_byte('}')
+        oi += 1u64
+    }
+    rep_b.push_str("],\"docs_copies\":${active_docs.len()}}")
+    let rep_json: str = bytes_to_str_lossy(rep_b)
+    if opts.report_path.len() > 0u64 {
+        let _ = fs_mkdir_all(pparent(opts.report_path))
+        let _ = fs_write_text(opts.report_path, "${rep_json}\n")
+    }
+    if opts.as_json {
+        out_line(rep_json)
+    } else {
+        out_line("Done. Generated ${outputs.len()} primary file(s) and ${active_docs.len()} docs copy/copies in ${out_dir}")
+    }
+    0i32
+}
