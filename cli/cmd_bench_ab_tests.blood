@@ -4404,3 +4404,99 @@ test "bench_ab_repo_root_missing_workspace_warning" {
         }
     }
 }
+
+test "bench_ab_dry_run_effective_cooldown_and_protocol_overrides" {
+    assert bab_effective_cooldown_sec(.None, 180u32) == 180u32
+    assert bab_effective_cooldown_sec(.None, 0u32) == 0u32
+    assert bab_effective_cooldown_sec(.Some(30u32), 180u32) == 30u32
+    assert bab_effective_cooldown_sec(.Some(0u32), 180u32) == 0u32
+    assert bab_effective_cooldown_sec(.Some(45u32), 0u32) == 45u32
+
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    provide { BabCaptureBothStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-dry-cd-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+        let prism: str = pjoin(scratch, "prism")
+        let repo: str = pjoin(scratch, "repo")
+        let local_host: str = if is_macos() { "air" } else { "blade" }
+        assert fs_mkdir_all(prism)
+        assert fs_write_text(pjoin(repo, "workspace.blood"), "Workspace { members: [] }\n")
+
+        provide { BabTestEnv(prism, "", repo, local_host) } {
+            // Default air dry-run keeps profile cooldown (180s) and default protocol counts.
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", "air", "--json"]) == 0i32
+            let air_def_json: str = bab_test_take(out_cap)
+            let _e0: str = bab_test_take(err_cap)
+            assert bab_test_is_valid_json(air_def_json)
+            assert air_def_json.contains("\"cooldownSec\": 180")
+            assert air_def_json.contains("\"warmupFrames\": 120")
+            assert air_def_json.contains("\"measuredFrames\": 300")
+
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", "air"]) == 0i32
+            let air_def_txt: str = bab_test_take(out_cap)
+            let _e1: str = bab_test_take(err_cap)
+            assert air_def_txt.contains("Cooldown:       180s")
+            assert air_def_txt.contains("Protocol:       rd=12, sd=12, warmup=120, frames=300, runs=3 (interleaved)")
+
+            // Explicit --cooldown-sec 30 on air overrides 180 in both JSON and text output.
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", "air", "--cooldown-sec", "30", "--json"]) == 0i32
+            let air_30_json: str = bab_test_take(out_cap)
+            let _e2: str = bab_test_take(err_cap)
+            assert bab_test_is_valid_json(air_30_json)
+            assert air_30_json.contains("\"cooldownSec\": 30")
+            assert !air_30_json.contains("\"cooldownSec\": 180")
+
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", "air", "--cooldown-sec", "30"]) == 0i32
+            let air_30_txt: str = bab_test_take(out_cap)
+            let _e3: str = bab_test_take(err_cap)
+            assert air_30_txt.contains("Cooldown:       30s")
+            assert !air_30_txt.contains("Cooldown:       180s")
+
+            // Explicit --cooldown-sec 0, --warmup, --frames, and --runs all override defaults.
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", "air", "--cooldown-sec", "0", "--warmup", "20", "--frames", "45", "--runs", "5", "--json"]) == 0i32
+            let air_ov_json: str = bab_test_take(out_cap)
+            let _e4: str = bab_test_take(err_cap)
+            assert bab_test_is_valid_json(air_ov_json)
+            assert air_ov_json.contains("\"cooldownSec\": 0")
+            assert !air_ov_json.contains("\"cooldownSec\": 180")
+            assert air_ov_json.contains("\"warmupFrames\": 20")
+            assert air_ov_json.contains("\"measuredFrames\": 45")
+            assert air_ov_json.contains("-Dbench.probe.warmup=20")
+            assert air_ov_json.contains("-Dbench.probe.frames=45")
+
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", "air", "--cooldown-sec", "0", "--warmup", "20", "--frames", "45", "--runs", "5"]) == 0i32
+            let air_ov_txt: str = bab_test_take(out_cap)
+            let _e5: str = bab_test_take(err_cap)
+            assert air_ov_txt.contains("Cooldown:       0s")
+            assert !air_ov_txt.contains("Cooldown:       180s")
+            assert air_ov_txt.contains("Protocol:       rd=12, sd=12, warmup=20, frames=45, runs=5 (interleaved)")
+            assert !air_ov_txt.contains("runs=3 (interleaved)")
+
+            // Explicit --cooldown-sec 30 also overrides 0 upward on non-fanless hosts.
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", "adais", "--cooldown-sec", "30", "--json"]) == 0i32
+            let adais_30_json: str = bab_test_take(out_cap)
+            let _e6: str = bab_test_take(err_cap)
+            assert bab_test_is_valid_json(adais_30_json)
+            assert adais_30_json.contains("\"cooldownSec\": 30")
+            assert !adais_30_json.contains("\"cooldownSec\": 0")
+
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", "adais", "--cooldown-sec", "30"]) == 0i32
+            let adais_30_txt: str = bab_test_take(out_cap)
+            let _e7: str = bab_test_take(err_cap)
+            assert adais_30_txt.contains("Cooldown:       30s")
+            assert !adais_30_txt.contains("Cooldown:       0s")
+
+            // Multi-arm dry-run applies overrides consistently across arms (including --warmup 0).
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,C", "--machine", "air", "--cooldown-sec", "30", "--warmup", "0", "--frames", "15", "--runs", "2"]) == 0i32
+            let multi_txt: str = bab_test_take(out_cap)
+            let _e8: str = bab_test_take(err_cap)
+            assert multi_txt.contains("Cooldown:       30s")
+            assert !multi_txt.contains("Cooldown:       180s")
+            assert multi_txt.contains("Protocol:       rd=12, sd=12, warmup=0, frames=15, runs=2 (interleaved)")
+        }
+    }
+}
