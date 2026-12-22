@@ -174,18 +174,51 @@ priv fn eds_test_budget_pack_helpers(
     eds_pack_palette_into(mats, mut pbuf)
 }
 
+priv fn eds_test_validate_cardinal_palette_uvs(m: RawIndexedMesh) -> u32 {
+    let vb: [u8] = m.vertices.view_of()
+    let seen_cols: u32 = 0u32
+    let vi: u32 = 0u32
+    while vi < m.vertex_count {
+        let off: u64 = vi.to_u64() * wire.MESH_VERTEX_BYTES
+        let n: math.V3 = eds_test_read_vnorm(vb, vi)
+        let ax: f32 = std.f32.abs(n.x)
+        let ay: f32 = std.f32.abs(n.y)
+        let az: f32 = std.f32.abs(n.z)
+        let major: f32 = if ax >= ay && ax >= az { ax } else if ay >= az { ay } else { az }
+        assert major > 0.999f32
+        assert eds_test_approx(ax + ay + az, 1.0f32, 0.002f32)
+
+        let u: f32 = wire.get_u16_le(vb, off + 20u64).to_f32() / 65535.0f32
+        let v: f32 = wire.get_u16_le(vb, off + 22u64).to_f32() / 65535.0f32
+        assert std.f32.abs(v - 0.5f32) < 0.001f32
+        let scaled: f32 = u * 8.0f32
+        let col_f: f32 = std.f32.floor(scaled)
+        assert col_f >= 0.0f32 && col_f < 8.0f32
+        assert std.f32.abs(scaled - (col_f + 0.5f32)) < 0.001f32
+        let col: u32 = col_f.to_u32()
+        seen_cols = seen_cols | (1u32 << col)
+        vi += 1u32
+    }
+    seen_cols
+}
+
 test "eds_relic_and_wisp_meshes_match_vao_layout" {
     let relic: RawIndexedMesh = build_relic_mesh()
     assert relic.vertex_count > 0u32 && relic.index_count >= 400u32
+    assert (relic.vertex_count % 24u32) == 0u32 && (relic.index_count % 36u32) == 0u32
     // Expects all 4 bones `0..3` present in the relic mesh (`0b1111 = 15`).
     eds_test_validate_mesh(relic, 0x0Fu32)
+    // Expects palette columns 0..6 (obsidian, basalt, bronze, gold, crimson, orange, amber).
+    assert eds_test_validate_cardinal_palette_uvs(relic) == 0x7Fu32
 
     let wisp: RawIndexedMesh = build_wisp_mesh()
     assert wisp.vertex_count > 0u32 && wisp.index_count >= 400u32
+    assert (wisp.vertex_count % 24u32) == 0u32 && (wisp.index_count % 36u32) == 0u32
     // Expects bones `0..1` present in the wisp mesh (`0b0011 = 3`).
     eds_test_validate_mesh(wisp, 0x03u32)
+    // Expects palette columns 0, 1, 6, 7 (obsidian, basalt, amber core, wisp cyan).
+    assert eds_test_validate_cardinal_palette_uvs(wisp) == 0xC3u32
 }
-
 test "eds_oct_encode_round_trips_cardinal_and_negative_z" {
     let samples: [math.V3; 6] = [
         math.v3(1.0f32, 0.0f32, 0.0f32),
@@ -324,11 +357,43 @@ test "eds_forge_sparks_and_burn_embers_and_white_tex" {
     // Center (7, 7): white RGB, fully opaque alpha.
     let c_off: u64 = (7u64 * 16u64 + 7u64) * 4u64
     assert tex[c_off + 0u64] == 255u8 && tex[c_off + 1u64] == 255u8 && tex[c_off + 2u64] == 255u8 && tex[c_off + 3u64] == 255u8
-    // Mesh UV corner (0.35, 0.35) -> texel (5, 5) stays well above cutout alpha (26) and below core (255).
+    // Soft glow texel (5, 5) stays well above cutout alpha (26) and below core (255).
     let m_off: u64 = (5u64 * 16u64 + 5u64) * 4u64
     assert tex[m_off + 3u64] >= 160u8 && tex[m_off + 3u64] < 255u8
-}
 
+    // Every texel in the radial sprite keeps pure-white RGB to avoid dark bilinear fringes.
+    let ti: u64 = 0u64
+    while ti < 256u64 {
+        let toff: u64 = ti * 4u64
+        assert tex[toff] == 255u8 && tex[toff + 1u64] == 255u8 && tex[toff + 2u64] == 255u8
+        ti += 1u64
+    }
+
+    // Crisp 8x1 nearest-neighbor RGBA8 palette atlas (32 B, all alpha 255).
+    assert DEMO_PALETTE_WIDTH == 8u32 && DEMO_PALETTE_HEIGHT == 1u32
+    let pal: Vec<u8> = demo_palette_atlas_rgba8()
+    assert pal.len() == 32u64
+    let expected: [u32; 8] = [
+        0x1D1824FFu32,
+        0x2F273BFFu32,
+        0xB57C1CFFu32,
+        0xF3C44DFFu32,
+        0xDC2626FFu32,
+        0xFF7A1AFFu32,
+        0xFFF2B2FFu32,
+        0x67E8F9FFu32,
+    ]
+    let pi: u64 = 0u64
+    while pi < 8u64 {
+        let poff: u64 = pi * 4u64
+        let got: u32 = (pal[poff].to_u32() << 24u32)
+            | (pal[poff + 1u64].to_u32() << 16u32)
+            | (pal[poff + 2u64].to_u32() << 8u32)
+            | pal[poff + 3u64].to_u32()
+        assert got == expected[pi]
+        pi += 1u64
+    }
+}
 test "eds_non_finite_inputs_and_large_coords_safe" {
     let nan32: f32 = 0.0f32 / 0.0f32
     let inf32: f32 = 1.0f32 / 0.0f32
