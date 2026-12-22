@@ -10,7 +10,7 @@ import { InstallMatrix } from "../components/InstallMatrix";
 import { ModsShowcaseBeat } from "../components/ModsShowcaseBeat";
 import { NativeUiBeat } from "../components/NativeUiBeat";
 import { ShaderWipeBeat } from "../components/ShaderWipeBeat";
-import { formatMiB, LOADER_SIZES, PIPELINE_METRICS } from "../data/benchmarks";
+import { formatMiB, formatMs, LOADER_SIZES, PIPELINE_METRICS } from "../data/benchmarks";
 import { DOC_PAGES } from "../data/docsData";
 import { COMING_FROM_LINKS } from "../data/siteData";
 import { RECEIPT_SUMMARY } from "../generated/receipts";
@@ -218,7 +218,7 @@ export function HomePage() {
               <dt className="home-stat-label">10,000-machine transfer tick, 0 B allocated</dt>
             </div>
             <div className="home-stat">
-              <dd className="home-stat-val">{PIPELINE_METRICS.fuseColdMs.toFixed(3)} ms</dd>
+              <dd className="home-stat-val">{formatMs(PIPELINE_METRICS.fuseColdMs)}</dd>
               <dt className="home-stat-label">200-mod offline archive pack</dt>
             </div>
             <div className="home-stat">

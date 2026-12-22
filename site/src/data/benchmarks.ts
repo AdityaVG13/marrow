@@ -10,6 +10,10 @@ export function formatMiB(bytes: number | null): string {
     : `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
+export function formatMs(ms: number | null, digits = 3): string {
+  return ms == null || !Number.isFinite(ms) ? "pending" : `${ms.toFixed(digits)} ms`;
+}
+
 export const RECEIPT_COUNT: number = RECEIPT_SUMMARY.count;
 
 export interface TickBar {
@@ -64,21 +68,20 @@ export const TICK_BARS: TickBar[] = [
   },
 ];
 
-// Fields wired from RECEIPT_SUMMARY plus verified figures from tests/bench/receipts/
-// (marrow_200mod.json, asset_import.json) not yet hoisted into gen_docs.ts.
+// Pipeline metrics wired from RECEIPT_SUMMARY; absent or unmeasured values stay null.
 export const PIPELINE_METRICS = {
-  modCount: numOrNull(RECEIPT_SUMMARY.marrow200?.modCount) ?? 200,
-  fuseColdMs: numOrNull(RECEIPT_SUMMARY.marrow200?.fuseColdMs) ?? 0.631,
+  modCount: numOrNull(RECEIPT_SUMMARY.marrow200?.modCount),
+  fuseColdMs: numOrNull(RECEIPT_SUMMARY.marrow200?.fuseColdMs),
   clotBytes: numOrNull(RECEIPT_SUMMARY.marrow200?.clotBytes),
   warmBootUs: numOrNull(RECEIPT_SUMMARY.marrow200?.warmBootUs),
   coldBootUs: numOrNull(RECEIPT_SUMMARY.marrow200?.coldBootUs),
   clotMmapUs: numOrNull(RECEIPT_SUMMARY.marrow200?.clotMmapUs),
   dispatch200Ns: numOrNull(RECEIPT_SUMMARY.marrow200?.dispatch200Ns),
-  assetImportEntries: 36_114,
-  assetImportMs: 420.34,
-  assetImportArchives: 5,
-  assetImportFailedPngs: 0,
-  dllIncrementalSpikeMs: 315,
+  assetImportEntries: numOrNull(RECEIPT_SUMMARY.assetImport?.totalEntries),
+  assetImportMs: numOrNull(RECEIPT_SUMMARY.assetImport?.importMs),
+  assetImportArchives: numOrNull(RECEIPT_SUMMARY.assetImport?.archiveCount),
+  assetImportFailedPngs: numOrNull(RECEIPT_SUMMARY.assetImport?.failedPngs),
+  dllIncrementalSpikeMs: numOrNull(RECEIPT_SUMMARY.toolchainBaselines?.dllBuildIncrementalDevMs),
   endToEndReloadMs: null as number | null,
 } as const;
 
