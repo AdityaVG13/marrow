@@ -1142,6 +1142,126 @@ public final class VirtualPackV2Test {
         VfsSection override = buildVfs(entry("assets/mymod/models/block/plain.json", "{\"parent\":\"minecraft:block/dirt\"}"));
         vp.mountSlot(0, override.vfs, override.arena);
         checkStr("{\"parent\":\"minecraft:block/dirt\"}", vp.getResource(false, "mymod", "models/block/plain.json"), "remount invalidates cache");
+
+        // neoforge:fluid_container, neoforge:item/bucket, neoforge:separate_transforms, enderio:facades_item.
+        String fcPlain = "{\"parent\":\"neoforge:item/bucket\",\"fluid\":\"mekanism:brine\",\"loader\":\"neoforge:fluid_container\"}";
+        String fcVfsBucket = "{\"parent\":\"neoforge:item/bucket\",\"fluid\":\"mymod:oil\",\"loader\":\"neoforge:fluid_container\"}";
+        String fcTexBase = "{\"loader\":\"neoforge:fluid_container\",\"fluid\":\"mymod:tar\",\"textures\":{\"base\":\"mymod:item/tar_base\",\"layer0\":\"mymod:item/tar_l0\"}}";
+        String fcTexLayer0 = "{\"loader\":\"neoforge:fluid_container\",\"fluid\":\"mymod:tar\",\"textures\":{\"layer0\":\"mymod:item/tar_l0\"}}";
+        String fcFallback = "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/bucket\",\"layer1\":\"mekanism:item/bucket_drip\"}}";
+        String fcLegacyEio = "{\"parent\":\"neoforge:item/bucket\",\"fluid\":\"enderio:fluid_fire_water_still\",\"loader\":\"neoforge:fluid_container\"}";
+        String fcLegacyLiq = "{\"parent\":\"neoforge:item/bucket\",\"fluid\":\"mymod:slurry\",\"loader\":\"neoforge:fluid_container\"}";
+        String fcLegacyStill = "{\"parent\":\"neoforge:item/bucket\",\"fluid\":\"mymod:coolant\",\"loader\":\"neoforge:fluid_container\"}";
+        String parentBucketBare = "{\"parent\":\"neoforge:item/bucket\"}";
+        String parentBucketLayered = "{\"parent\":\"neoforge:item/bucket\",\"textures\":{\"layer0\":\"minecraft:item/bucket\",\"layer1\":\"mymod:item/drip\"}}";
+        String stBaseWins = "{\"loader\":\"neoforge:separate_transforms\","
+            + "\"base\":{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/base_icon\"}},"
+            + "\"perspectives\":{\"gui\":{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/gui_icon\"}}}}";
+        String stGuiWhenBaseObj = "{\"loader\":\"neoforge:separate_transforms\","
+            + "\"base\":{\"loader\":\"neoforge:obj\",\"model\":\"mymod:models/entity/x.obj\"},"
+            + "\"perspectives\":{\"fixed\":{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/fixed_icon\"}},"
+            + "\"gui\":{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/gui_icon\"}}}}";
+        String stFirstPerspective = "{\"loader\":\"neoforge:separate_transforms\","
+            + "\"perspectives\":{\"firstperson_righthand\":{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/fp_icon\"}},"
+            + "\"fixed\":{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/fixed_icon\"}}}}";
+        String stFirstChild = "{\"loader\":\"neoforge:separate_transforms\","
+            + "\"children\":{\"first\":{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/child_icon\"}}}}";
+        String stFallback = "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/st_fb\"}}";
+        String facModel = "{\"loader\":\"enderio:facades_item\",\"model\":{\"parent\":\"enderio:block/conduit_facade\"}}";
+        String facBlock = "{\"parent\":\"block/cube_all\",\"textures\":{\"all\":\"enderio:item/conduit_facade\",\"particle\":\"enderio:item/conduit_facade\"}}";
+        String facBase = "{\"loader\":\"enderio:facades_item\",\"base\":{\"parent\":\"minecraft:block/stone\"}}";
+        String facParticle = "{\"loader\":\"enderio:facades_item\",\"textures\":{\"particle\":\"enderio:block/custom_facade\"}}";
+        String facBare = "{\"loader\":\"enderio:facades_item\"}";
+
+        VfsSection fcSlot = buildVfs(
+            entry("assets/mekanism/models/item/brine_bucket.json", fcPlain),
+            entry("assets/mekanism/models/item/override_bucket.json", fcPlain),
+            entry("assets/mekanism/models/marrow_fallback/item/override_bucket.json", fcFallback),
+            entry("assets/mymod/models/item/oil_bucket.json", fcVfsBucket),
+            entry("assets/mymod/textures/item/oil_bucket.png", "oil-bucket-png"),
+            entry("assets/mymod/models/item/tar_base_bucket.json", fcTexBase),
+            entry("assets/mymod/models/item/tar_l0_bucket.json", fcTexLayer0),
+            entry("assets/enderio/models/item/fire_water_bucket.json", fcLegacyEio),
+            entry("assets/enderio/textures/block/fire_water_still.png", "fw-still-png"),
+            entry("assets/mymod/models/item/slurry_bucket.json", fcLegacyLiq),
+            entry("assets/mymod/textures/liquid/slurry.png", "slurry-liq-png"),
+            entry("assets/mymod/textures/block/slurry_still.png", "slurry-still-png"),
+            entry("assets/mymod/models/item/coolant_bucket.json", fcLegacyStill),
+            entry("assets/mymod/textures/block/coolant_still.png", "coolant-still-png"),
+            entry("assets/mymod/models/item/bare_bucket.json", parentBucketBare),
+            entry("assets/mymod/models/item/layered_bucket.json", parentBucketLayered),
+            entry("assets/mymod/models/item/st_base.json", stBaseWins),
+            entry("assets/mymod/models/item/st_gui.json", stGuiWhenBaseObj),
+            entry("assets/mymod/models/item/st_first.json", stFirstPerspective),
+            entry("assets/mymod/models/item/st_child.json", stFirstChild),
+            entry("assets/mymod/models/item/st_fb_test.json", stBaseWins),
+            entry("assets/mymod/models/marrow_fallback/item/st_fb_test.json", stFallback),
+            entry("assets/enderio/models/item/conduit_facade.json", facModel),
+            entry("assets/enderio/models/block/conduit_facade.json", facBlock),
+            entry("assets/enderio/models/item/fac_base.json", facBase),
+            entry("assets/enderio/models/item/fac_particle.json", facParticle),
+            entry("assets/enderio/models/item/fac_bare.json", facBare)
+        );
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21.mountSlot(0, fcSlot.vfs, fcSlot.arena);
+
+        String wantVanillaBucket = "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/bucket\"}}";
+        checkStr(wantVanillaBucket, vp21.getResource(false, "mekanism", "models/item/brine_bucket.json"), "fluid_container defaults to minecraft:item/bucket");
+        checkStr(fcFallback, vp21.getResource(false, "mekanism", "models/item/override_bucket.json"), "fluid_container marrow_fallback wins verbatim");
+        checkStr("{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/oil_bucket\"}}",
+            vp21.getResource(false, "mymod", "models/item/oil_bucket.json"), "fluid_container picks VFS item/<id>_bucket.png");
+        checkStr("{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/tar_base\"}}",
+            vp21.getResource(false, "mymod", "models/item/tar_base_bucket.json"), "fluid_container prefers textures.base over layer0");
+        checkStr("{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/tar_l0\"}}",
+            vp21.getResource(false, "mymod", "models/item/tar_l0_bucket.json"), "fluid_container uses textures.layer0");
+        // On 1.21.1, raw liquid/ and block/*_still are not substituted for bucket models.
+        checkStr(wantVanillaBucket, vp21.getResource(false, "mymod", "models/item/slurry_bucket.json"), "1.21.1 fluid_container keeps vanilla bucket over liquid/");
+        checkStr(wantVanillaBucket, vp21.getResource(false, "enderio", "models/item/fire_water_bucket.json"), "1.21.1 fluid_container keeps vanilla bucket over _still");
+
+        // Direct neoforge:item/bucket lookup and parent rewrite.
+        check(vp21.resourceExists(false, "neoforge", "models/item/bucket.json"), "neoforge:item/bucket exists on client");
+        check(!vp21.resourceExists(true, "neoforge", "models/item/bucket.json"), "neoforge:item/bucket absent on server data");
+        checkStr(wantVanillaBucket, vp21.getResource(false, "neoforge", "models/item/bucket.json"), "neoforge:item/bucket synthesized");
+        check(vp21.getResource(true, "neoforge", "models/item/bucket.json") == null, "neoforge:item/bucket null on server data");
+        check(vp21.getRaw("assets/neoforge/models/item/bucket.json") == null, "neoforge:item/bucket raw remains null");
+        checkStr(wantVanillaBucket, vp21.getResource(false, "mymod", "models/item/bare_bucket.json"), "bare neoforge:item/bucket parent rewritten");
+        String layeredOut = new String(vp21.getResource(false, "mymod", "models/item/layered_bucket.json"), StandardCharsets.UTF_8);
+        check(!layeredOut.contains("neoforge:item/bucket"), "layered parent rewrite removes neoforge ref: " + layeredOut);
+        check(layeredOut.contains("minecraft:item/generated") && layeredOut.contains("mymod:item/drip"), "layered parent rewrite preserves layer1: " + layeredOut);
+
+        // On 1.7.10, fluid_container prefers textures/liquid/<id>.png then textures/block/<id>_still.png (and fluid_*_still).
+        VirtualPackV2 vp17Fc = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp17Fc.mountSlot(0, fcSlot.vfs, fcSlot.arena);
+        checkStr("{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:item/oil_bucket\"}}",
+            vp17Fc.getResource(false, "mymod", "models/item/oil_bucket.json"), "1.7.10 fluid_container prefers item/<id>_bucket.png");
+        checkStr("{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:liquid/slurry\"}}",
+            vp17Fc.getResource(false, "mymod", "models/item/slurry_bucket.json"), "1.7.10 fluid_container prefers liquid/<id>.png over _still");
+        checkStr("{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mymod:block/coolant_still\"}}",
+            vp17Fc.getResource(false, "mymod", "models/item/coolant_bucket.json"), "1.7.10 fluid_container uses block/<id>_still.png");
+        checkStr("{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"enderio:block/fire_water_still\"}}",
+            vp17Fc.getResource(false, "enderio", "models/item/fire_water_bucket.json"), "1.7.10 fluid_container resolves fluid_<id>_still");
+        checkStr("fw-still-png", vp17Fc.getResource(false, "enderio", "textures/items/fire_water_bucket.png"), "1.7.10 legacy plural resolves fluid_container texture");
+
+        // neoforge:separate_transforms precedence: marrow_fallback > base > perspectives.gui > first perspective > first child.
+        checkStr(stFallback, vp21.getResource(false, "mymod", "models/item/st_fb_test.json"), "separate_transforms marrow_fallback wins");
+        String stBaseOut = new String(vp21.getResource(false, "mymod", "models/item/st_base.json"), StandardCharsets.UTF_8);
+        check(!stBaseOut.contains("\"loader\"") && stBaseOut.contains("mymod:item/base_icon"), "separate_transforms prefers base: " + stBaseOut);
+        String stGuiOut = new String(vp21.getResource(false, "mymod", "models/item/st_gui.json"), StandardCharsets.UTF_8);
+        check(!stGuiOut.contains("\"loader\"") && stGuiOut.contains("mymod:item/gui_icon"), "separate_transforms falls back from obj base to perspectives.gui: " + stGuiOut);
+        String stFirstOut = new String(vp21.getResource(false, "mymod", "models/item/st_first.json"), StandardCharsets.UTF_8);
+        check(!stFirstOut.contains("\"loader\"") && stFirstOut.contains("mymod:item/fp_icon"), "separate_transforms picks first perspective: " + stFirstOut);
+        String stChildOut = new String(vp21.getResource(false, "mymod", "models/item/st_child.json"), StandardCharsets.UTF_8);
+        check(!stChildOut.contains("\"loader\"") && stChildOut.contains("mymod:item/child_icon"), "separate_transforms picks first child: " + stChildOut);
+
+        // enderio:facades_item precedence: base > model > particle > conduit_binder.
+        String facModelOut = new String(vp21.getResource(false, "enderio", "models/item/conduit_facade.json"), StandardCharsets.UTF_8);
+        check(!facModelOut.contains("\"loader\"") && facModelOut.contains("enderio:item/conduit_facade"), "facades_item unwraps model field: " + facModelOut);
+        String facBaseOut = new String(vp21.getResource(false, "enderio", "models/item/fac_base.json"), StandardCharsets.UTF_8);
+        check(!facBaseOut.contains("\"loader\"") && facBaseOut.contains("minecraft:block/stone"), "facades_item prefers base: " + facBaseOut);
+        checkStr("{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"enderio:block/custom_facade\"}}",
+            vp21.getResource(false, "enderio", "models/item/fac_particle.json"), "facades_item falls back to particle");
+        checkStr("{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"enderio:block/conduit_binder\"}}",
+            vp21.getResource(false, "enderio", "models/item/fac_bare.json"), "facades_item falls back to conduit_binder");
     }
 
     public static class TestOccProps {

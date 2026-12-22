@@ -122,11 +122,26 @@ public final class VirtualPackV2 {
     private static final int MAX_MODEL_FLATTEN_DEPTH = 8;
     private static final int MAX_MODEL_CACHE_ENTRIES = 16384;
     private static final String LOADER_NEOFORGE_COMPOSITE = "neoforge:composite";
+    private static final String LOADER_NEOFORGE_FLUID_CONTAINER = "neoforge:fluid_container";
+    private static final String LOADER_NEOFORGE_SEPARATE_TRANSFORMS = "neoforge:separate_transforms";
     private static final String LOADER_ENDERCORE_MODLOADED = "endercore:modloaded";
+    private static final String LOADER_ENDERIO_FACADES_ITEM = "enderio:facades_item";
     private static final String PARENT_MEK_NOTHING = "mekanism:block/nothing";
     private static final String PARENT_BUILTIN_ENTITY = "builtin/entity";
+    private static final String PARENT_NEOFORGE_BUCKET = "neoforge:item/bucket";
     private static final String PARENT_BLOCK_BASE = "block/block";
     private static final String PARENT_MC_BLOCK_BASE = "minecraft:block/block";
+    private static final String PARENT_MC_ITEM_GENERATED = "minecraft:item/generated";
+    private static final String PARENT_MC_BLOCK_CUBE_ALL = "minecraft:block/cube_all";
+    private static final String PATH_MODEL_ITEM_BUCKET = "models/item/bucket.json";
+    private static final String PFX_TEX_LIQUID = "textures/liquid/";
+    private static final String NS_ENDERIO = "enderio";
+    private static final String TEX_MC_ITEM_BUCKET = "minecraft:item/bucket";
+    private static final String TEX_ENDERIO_CONDUIT_BINDER_BLOCK = "enderio:block/conduit_binder";
+    private static final String TEX_ENDERIO_CONDUIT_BINDER_ITEM = "enderio:item/conduit_binder";
+    private static final byte[] SYNTH_NEOFORGE_BUCKET_MODEL = utf8(
+        "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/bucket\"}}"
+    );
     private static final String[] PREFERRED_TEXTURE_KEYS = {
         "particle", "all", "frame", "base", "front", "side"
     };
@@ -749,12 +764,12 @@ public final class VirtualPackV2 {
             }
             byte[] hit = s.lookup(primaryUtf8, primaryHash);
             if (hit != null) {
-                return isServerData ? hit : maybeNormalizeClientModel(snap, cacheMatches ? cache : null, namespace, path, hit);
+                return isServerData ? hit : maybeNormalizeClientModel(snap, cacheMatches ? cache : null, mcVersion, namespace, path, hit);
             }
             if (!isServerData) {
                 hit = s.lookup(colonUtf8, colonHash);
                 if (hit != null) {
-                    return maybeNormalizeClientModel(snap, cacheMatches ? cache : null, namespace, path, hit);
+                    return maybeNormalizeClientModel(snap, cacheMatches ? cache : null, mcVersion, namespace, path, hit);
                 }
                 if (tryMapped) {
                     hit = s.lookup(mappedUtf8, mappedHash);
@@ -771,6 +786,9 @@ public final class VirtualPackV2 {
         if (!isServerData && isExtendedLegacyTextureEnabled() && isLegacyPluralTexturePng(path)) {
             String resolvedKey = resolveExtendedLegacyTexture(pub, namespace, path);
             return resolvedKey != null ? lookupExactAcrossSlots(snap, resolvedKey) : null;
+        }
+        if (!isServerData && NS_NEOFORGE.equals(namespace) && PATH_MODEL_ITEM_BUCKET.equals(path)) {
+            return SYNTH_NEOFORGE_BUCKET_MODEL.clone();
         }
         return null;
     }
@@ -847,6 +865,9 @@ public final class VirtualPackV2 {
         }
         if (!isServerData && isExtendedLegacyTextureEnabled() && isLegacyPluralTexturePng(path)) {
             return resolveExtendedLegacyTexture(pub, namespace, path) != null;
+        }
+        if (!isServerData && NS_NEOFORGE.equals(namespace) && PATH_MODEL_ITEM_BUCKET.equals(path)) {
+            return true;
         }
         return false;
     }
@@ -958,7 +979,7 @@ public final class VirtualPackV2 {
             byte[] data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
             if (data != null) {
                 if (!isServerData) {
-                    data = maybeNormalizeClientModel(snap, cache, namespace, rel, data);
+                    data = maybeNormalizeClientModel(snap, cache, mcVersion, namespace, rel, data);
                 }
                 out.accept(rel, data);
             }
@@ -2191,7 +2212,7 @@ public final class VirtualPackV2 {
                 return null;
             }
             budget[0]--;
-            byte[] effective = maybeNormalizeClientModel(pub.slots, pub.modelCache, ns, modelPath, raw);
+            byte[] effective = maybeNormalizeClientModel(pub.slots, pub.modelCache, HostAbi.MC_1_7_10, ns, modelPath, raw);
             JsonObj parsed = parseJsonObj(effective);
             if (parsed != null) {
                 String hit = resolveLegacyTextureFromModelObj(pub, parsed, depth, visiting, budget);
@@ -2286,7 +2307,7 @@ public final class VirtualPackV2 {
                     if (visiting.add(visitKey)) {
                         try {
                             budget[0]--;
-                            byte[] pEff = maybeNormalizeClientModel(pub.slots, pub.modelCache, pNs, pPath, pRaw);
+                            byte[] pEff = maybeNormalizeClientModel(pub.slots, pub.modelCache, HostAbi.MC_1_7_10, pNs, pPath, pRaw);
                             JsonObj pObj = parseJsonObj(pEff);
                             if (pObj == null && pEff != pRaw) {
                                 pObj = parseJsonObj(pRaw);
@@ -2490,6 +2511,7 @@ public final class VirtualPackV2 {
     private static byte[] maybeNormalizeClientModel(
         Slot[] snap,
         ConcurrentHashMap<String, byte[]> cache,
+        int mcVersion,
         String namespace,
         String path,
         byte[] raw
@@ -2510,7 +2532,7 @@ public final class VirtualPackV2 {
                 return cached == MODEL_UNMODIFIED ? raw : cached.clone();
             }
         }
-        byte[] normalized = normalizeClientModel(snap, namespace, path, raw);
+        byte[] normalized = normalizeClientModel(snap, mcVersion, namespace, path, raw);
         if (cache != null && cache.size() < MAX_MODEL_CACHE_ENTRIES) {
             cache.putIfAbsent(cacheKey, normalized != null ? normalized : MODEL_UNMODIFIED);
         }
@@ -2522,6 +2544,7 @@ public final class VirtualPackV2 {
             || containsAscii(raw, "children")
             || containsAscii(raw, "nothing")
             || containsAscii(raw, "builtin/entity")
+            || containsAscii(raw, PARENT_NEOFORGE_BUCKET)
             || containsAscii(raw, "\\u");
     }
 
@@ -2550,7 +2573,13 @@ public final class VirtualPackV2 {
         return false;
     }
 
-    private static byte[] normalizeClientModel(Slot[] snap, String namespace, String path, byte[] raw) {
+    private static byte[] normalizeClientModel(
+        Slot[] snap,
+        int mcVersion,
+        String namespace,
+        String path,
+        byte[] raw
+    ) {
         String text = decodeStrictUtf8(raw);
         if (text == null) {
             return null;
@@ -2566,15 +2595,18 @@ public final class VirtualPackV2 {
         String parent = root.getString("parent");
         boolean hasNoParent = parent == null || parent.isEmpty();
         boolean isEmptyParent = PARENT_MEK_NOTHING.equals(parent) || PARENT_BUILTIN_ENTITY.equals(parent);
+        boolean isNeoForgeBucketParent = PARENT_NEOFORGE_BUCKET.equals(parent);
         boolean hasElements = root.getArray("elements") != null;
         boolean hasChildren = root.getObject("children") != null;
         boolean hasGeometryParent = !hasNoParent
             && !isEmptyParent
+            && !isNeoForgeBucketParent
             && !PARENT_BLOCK_BASE.equals(parent)
             && !PARENT_MC_BLOCK_BASE.equals(parent);
 
         boolean needsFallback = hasCustomLoader
             || isEmptyParent
+            || isNeoForgeBucketParent
             || (hasChildren && !hasElements && hasNoParent);
 
         // 1. Prefer explicit marrow_fallback JSON whenever present in the mounted VFS.
@@ -2590,17 +2622,31 @@ public final class VirtualPackV2 {
             }
         }
 
-        // 2. Recursively resolve and flatten neoforge:composite / endercore:modloaded (depth <= 8).
+        // 2a. Normalize neoforge:fluid_container into a clean vanilla item/generated model.
+        if (LOADER_NEOFORGE_FLUID_CONTAINER.equals(loader)) {
+            return synthesizeGeneratedItem(resolveFluidContainerTexture(snap, mcVersion, root, namespace));
+        }
+
+        // 2b. Recursively resolve and flatten composite, modloaded, separate_transforms,
+        //     and facades_item models (depth <= 8).
         boolean isComposite = LOADER_NEOFORGE_COMPOSITE.equals(loader) && hasChildren;
         boolean isModLoaded = LOADER_ENDERCORE_MODLOADED.equals(loader)
             && (root.get("else") != null || root.get("model") != null || root.get("if") != null || hasChildren);
-        if (isComposite || isModLoaded) {
+        boolean isSeparateTransforms = LOADER_NEOFORGE_SEPARATE_TRANSFORMS.equals(loader)
+            && (root.get("base") != null || root.getObject("perspectives") != null || hasChildren);
+        boolean isFacadesItem = LOADER_ENDERIO_FACADES_ITEM.equals(loader);
+        if (isComposite || isModLoaded || isSeparateTransforms || isFacadesItem) {
             Set<String> visiting = new HashSet<String>();
             visiting.add(namespace + ":" + path);
-            JsonObj flattened = flattenCustomModel(snap, root, namespace, visiting);
+            JsonObj flattened = flattenCustomModel(snap, mcVersion, root, namespace, visiting);
             if (flattened != null) {
                 return serializeJson(flattened);
             }
+        }
+
+        // 2c. Rewrite missing parent "neoforge:item/bucket" to vanilla item/generated.
+        if (isNeoForgeBucketParent) {
+            return rewriteNeoForgeBucketParent(root, hasElements);
         }
 
         // 3. Remaining custom loader with a textures map (and no elements or geometry parent):
@@ -2608,24 +2654,177 @@ public final class VirtualPackV2 {
         if (hasCustomLoader && !hasElements && !hasGeometryParent) {
             String best = pickBestTexture(root.getObject("textures"));
             if (best != null) {
-                JsonObj synth = new JsonObj();
-                JsonObj tex = new JsonObj();
-                if (rel.startsWith("item/")) {
-                    synth.put("parent", new JsonStr("minecraft:item/generated"));
-                    tex.put("layer0", new JsonStr(best));
-                } else {
-                    synth.put("parent", new JsonStr("minecraft:block/cube_all"));
-                    tex.put("all", new JsonStr(best));
-                }
-                synth.put("textures", tex);
-                return serializeJson(synth);
+                return rel.startsWith("item/")
+                    ? synthesizeGeneratedItem(best)
+                    : synthesizeCubeAllBlock(best);
             }
         }
         return null;
     }
 
-    private static JsonObj flattenCustomModel(Slot[] snap, JsonObj root, String namespace, Set<String> visiting) {
-        ResolvedModel rm = resolveModelNode(snap, root, namespace, visiting, 0);
+    private static byte[] rewriteNeoForgeBucketParent(JsonObj root, boolean hasElements) {
+        if (hasElements) {
+            JsonObj copy = new JsonObj();
+            for (Map.Entry<String, JsonVal> e : root.fields.entrySet()) {
+                String k = e.getKey();
+                if ("parent".equals(k)) {
+                    copy.put("parent", new JsonStr(PARENT_MC_ITEM_GENERATED));
+                } else if (!"loader".equals(k)) {
+                    copy.put(k, e.getValue());
+                }
+            }
+            return serializeJson(copy);
+        }
+        JsonObj texObj = root.getObject("textures");
+        if (texObj != null && !texObj.fields.isEmpty()) {
+            LinkedHashMap<String, String> texMap = extractTextures(texObj);
+            if (resolveConcreteTexture(texMap, "layer0") != null) {
+                JsonObj synth = new JsonObj();
+                synth.put("parent", new JsonStr(PARENT_MC_ITEM_GENERATED));
+                synth.put("textures", texObj);
+                copyIfPresent(root, synth, "display");
+                copyIfPresent(root, synth, "gui_light");
+                return serializeJson(synth);
+            }
+            String base = resolveConcreteTexture(texMap, "base");
+            String picked = base != null ? base : pickBestTexture(texObj);
+            if (picked != null) {
+                return synthesizeGeneratedItem(picked);
+            }
+        }
+        return SYNTH_NEOFORGE_BUCKET_MODEL;
+    }
+
+    private static byte[] synthesizeGeneratedItem(String layer0) {
+        if (TEX_MC_ITEM_BUCKET.equals(layer0)) {
+            return SYNTH_NEOFORGE_BUCKET_MODEL;
+        }
+        JsonObj synth = new JsonObj();
+        JsonObj tex = new JsonObj();
+        synth.put("parent", new JsonStr(PARENT_MC_ITEM_GENERATED));
+        tex.put("layer0", new JsonStr(layer0));
+        synth.put("textures", tex);
+        return serializeJson(synth);
+    }
+
+    private static byte[] synthesizeCubeAllBlock(String allTex) {
+        JsonObj synth = new JsonObj();
+        JsonObj tex = new JsonObj();
+        synth.put("parent", new JsonStr(PARENT_MC_BLOCK_CUBE_ALL));
+        tex.put("all", new JsonStr(allTex));
+        synth.put("textures", tex);
+        return serializeJson(synth);
+    }
+
+    private static String resolveFluidContainerTexture(
+        Slot[] snap,
+        int mcVersion,
+        JsonObj root,
+        String fallbackNs
+    ) {
+        JsonObj texObj = root.getObject("textures");
+        if (texObj != null && !texObj.fields.isEmpty()) {
+            LinkedHashMap<String, String> texMap = extractTextures(texObj);
+            String base = resolveConcreteTexture(texMap, "base");
+            if (base != null) {
+                return base;
+            }
+            String layer0 = resolveConcreteTexture(texMap, "layer0");
+            if (layer0 != null) {
+                return layer0;
+            }
+        }
+        String fluid = root.getString("fluid");
+        if (fluid != null && !fluid.isEmpty()) {
+            int colon = fluid.indexOf(':');
+            String fNs = colon < 0 ? fallbackNs : fluid.substring(0, colon);
+            String fId = colon < 0 ? fluid : fluid.substring(colon + 1);
+            if (isSafeNamespace(fNs) && isSafePath(fId)) {
+                if (findCanonicalAssetKey(snap, fNs, PFX_TEX_ITEM + fId + "_bucket" + SFX_PNG) != null) {
+                    return fNs + ":item/" + fId + "_bucket";
+                }
+                if (mcVersion == HostAbi.MC_1_7_10) {
+                    String legacy = probeLegacyFluidTexture(snap, fNs, fId);
+                    if (legacy != null) {
+                        return legacy;
+                    }
+                }
+            }
+        }
+        return TEX_MC_ITEM_BUCKET;
+    }
+
+    private static String probeLegacyFluidTexture(Slot[] snap, String fNs, String fId) {
+        String hit = probeFluidTexturePair(snap, fNs, fId);
+        if (hit != null) {
+            return hit;
+        }
+        if (fId.endsWith("_still") && findCanonicalAssetKey(snap, fNs, PFX_TEX_BLOCK + fId + SFX_PNG) != null) {
+            return fNs + ":block/" + fId;
+        }
+        if (fId.startsWith("fluid_") && fId.length() > 6) {
+            String core = fId.substring(6);
+            if (isSafePath(core)) {
+                hit = probeFluidTexturePair(snap, fNs, core);
+                if (hit != null) {
+                    return hit;
+                }
+                if (core.endsWith("_still")) {
+                    if (findCanonicalAssetKey(snap, fNs, PFX_TEX_BLOCK + core + SFX_PNG) != null) {
+                        return fNs + ":block/" + core;
+                    }
+                    if (core.length() > 6) {
+                        String stem = core.substring(0, core.length() - 6);
+                        if (isSafePath(stem)) {
+                            return probeFluidTexturePair(snap, fNs, stem);
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String probeFluidTexturePair(Slot[] snap, String fNs, String id) {
+        if (findCanonicalAssetKey(snap, fNs, PFX_TEX_LIQUID + id + SFX_PNG) != null) {
+            return fNs + ":liquid/" + id;
+        }
+        if (findCanonicalAssetKey(snap, fNs, PFX_TEX_BLOCK + id + "_still" + SFX_PNG) != null) {
+            return fNs + ":block/" + id + "_still";
+        }
+        return null;
+    }
+
+    private static String resolveFacadeFallbackTexture(Slot[] snap, JsonObj node) {
+        JsonObj texObj = node.getObject("textures");
+        if (texObj != null && !texObj.fields.isEmpty()) {
+            LinkedHashMap<String, String> map = extractTextures(texObj);
+            String particle = resolveConcreteTexture(map, "particle");
+            if (particle != null) {
+                return particle;
+            }
+            String best = pickBestTexture(texObj);
+            if (best != null) {
+                return best;
+            }
+        }
+        if (findCanonicalAssetKey(snap, NS_ENDERIO, PFX_TEX_BLOCK + "conduit_binder" + SFX_PNG) != null) {
+            return TEX_ENDERIO_CONDUIT_BINDER_BLOCK;
+        }
+        if (findCanonicalAssetKey(snap, NS_ENDERIO, PFX_TEX_ITEM + "conduit_binder" + SFX_PNG) != null) {
+            return TEX_ENDERIO_CONDUIT_BINDER_ITEM;
+        }
+        return TEX_ENDERIO_CONDUIT_BINDER_BLOCK;
+    }
+
+    private static JsonObj flattenCustomModel(
+        Slot[] snap,
+        int mcVersion,
+        JsonObj root,
+        String namespace,
+        Set<String> visiting
+    ) {
+        ResolvedModel rm = resolveModelNode(snap, mcVersion, root, namespace, visiting, 0);
         if (rm == null || (rm.elements.isEmpty() && rm.parentRef == null)) {
             return null;
         }
@@ -2661,6 +2860,7 @@ public final class VirtualPackV2 {
 
     private static ResolvedModel resolveModelNode(
         Slot[] snap,
+        int mcVersion,
         JsonObj node,
         String currentNs,
         Set<String> visiting,
@@ -2670,6 +2870,26 @@ public final class VirtualPackV2 {
             return null;
         }
         String loader = node.getString("loader");
+        if (LOADER_NEOFORGE_FLUID_CONTAINER.equals(loader)) {
+            LinkedHashMap<String, String> tex = new LinkedHashMap<String, String>();
+            tex.put("layer0", resolveFluidContainerTexture(snap, mcVersion, node, currentNs));
+            return new ResolvedModel(PARENT_MC_ITEM_GENERATED, tex, Collections.<JsonObj>emptyList());
+        }
+        if (LOADER_NEOFORGE_SEPARATE_TRANSFORMS.equals(loader)) {
+            return resolveSeparateTransforms(snap, mcVersion, node, currentNs, visiting, depth);
+        }
+        if (LOADER_ENDERIO_FACADES_ITEM.equals(loader)) {
+            ResolvedModel hit = resolveBranchVal(snap, mcVersion, node.get("base"), currentNs, visiting, depth + 1, true);
+            if (hit == null) {
+                hit = resolveBranchVal(snap, mcVersion, node.get("model"), currentNs, visiting, depth + 1, true);
+            }
+            if (hit != null) {
+                return hit;
+            }
+            LinkedHashMap<String, String> tex = new LinkedHashMap<String, String>();
+            tex.put("all", resolveFacadeFallbackTexture(snap, node));
+            return new ResolvedModel(PARENT_MC_BLOCK_CUBE_ALL, tex, Collections.<JsonObj>emptyList());
+        }
         if (LOADER_ENDERCORE_MODLOADED.equals(loader)) {
             // Optional compatibility mods (such as athena) are absent in standalone Marrow; prefer "else".
             JsonVal branch = node.get("else");
@@ -2680,18 +2900,18 @@ public final class VirtualPackV2 {
                 branch = node.get("if");
             }
             if (branch instanceof JsonObj) {
-                return resolveModelNode(snap, (JsonObj) branch, currentNs, visiting, depth + 1);
+                return resolveModelNode(snap, mcVersion, (JsonObj) branch, currentNs, visiting, depth + 1);
             }
             if (branch instanceof JsonStr) {
-                return loadAndResolveRef(snap, ((JsonStr) branch).value, currentNs, visiting, depth + 1, false);
+                return loadAndResolveRef(snap, mcVersion, ((JsonStr) branch).value, currentNs, visiting, depth + 1, false);
             }
             if (node.getObject("children") != null) {
-                return resolveCompositeChildren(snap, node, currentNs, visiting, depth);
+                return resolveCompositeChildren(snap, mcVersion, node, currentNs, visiting, depth);
             }
             return null;
         }
         if (LOADER_NEOFORGE_COMPOSITE.equals(loader) && node.getObject("children") != null) {
-            return resolveCompositeChildren(snap, node, currentNs, visiting, depth);
+            return resolveCompositeChildren(snap, mcVersion, node, currentNs, visiting, depth);
         }
         if (loader != null && isNonMinecraftNamespaced(loader)) {
             JsonArr elems = node.getArray("elements");
@@ -2712,8 +2932,13 @@ public final class VirtualPackV2 {
             if (PARENT_MEK_NOTHING.equals(parent) || PARENT_BUILTIN_ENTITY.equals(parent)) {
                 return null;
             }
-            if (!PARENT_BLOCK_BASE.equals(parent) && !PARENT_MC_BLOCK_BASE.equals(parent)) {
-                ResolvedModel base = loadAndResolveRef(snap, parent, currentNs, visiting, depth + 1, true);
+            if (PARENT_NEOFORGE_BUCKET.equals(parent)) {
+                if (mergedElems.isEmpty()) {
+                    parentRef = PARENT_MC_ITEM_GENERATED;
+                }
+                mergedTex.put("layer0", TEX_MC_ITEM_BUCKET);
+            } else if (!PARENT_BLOCK_BASE.equals(parent) && !PARENT_MC_BLOCK_BASE.equals(parent)) {
+                ResolvedModel base = loadAndResolveRef(snap, mcVersion, parent, currentNs, visiting, depth + 1, true);
                 if (base == null) {
                     return null;
                 }
@@ -2732,8 +2957,76 @@ public final class VirtualPackV2 {
         return new ResolvedModel(parentRef, mergedTex, mergedElems);
     }
 
+    private static ResolvedModel resolveSeparateTransforms(
+        Slot[] snap,
+        int mcVersion,
+        JsonObj node,
+        String currentNs,
+        Set<String> visiting,
+        int depth
+    ) {
+        ResolvedModel hit = resolveBranchVal(snap, mcVersion, node.get("base"), currentNs, visiting, depth + 1, true);
+        if (hit == null) {
+            JsonObj perspectives = node.getObject("perspectives");
+            if (perspectives != null) {
+                hit = resolveBranchVal(snap, mcVersion, perspectives.get("gui"), currentNs, visiting, depth + 1, true);
+                if (hit == null) {
+                    for (Map.Entry<String, JsonVal> e : perspectives.fields.entrySet()) {
+                        if (!"gui".equals(e.getKey())) {
+                            hit = resolveBranchVal(snap, mcVersion, e.getValue(), currentNs, visiting, depth + 1, true);
+                            if (hit != null) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (hit == null) {
+            JsonObj children = node.getObject("children");
+            if (children != null) {
+                for (JsonVal v : children.fields.values()) {
+                    hit = resolveBranchVal(snap, mcVersion, v, currentNs, visiting, depth + 1, true);
+                    if (hit != null) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (hit == null) {
+            return null;
+        }
+        LinkedHashMap<String, String> rootTex = extractTextures(node.getObject("textures"));
+        if (rootTex.isEmpty()) {
+            return hit;
+        }
+        LinkedHashMap<String, String> merged = new LinkedHashMap<String, String>(rootTex);
+        merged.putAll(hit.textures);
+        resolveTextureAliases(merged);
+        return new ResolvedModel(hit.parentRef, merged, hit.elements);
+    }
+
+    private static ResolvedModel resolveBranchVal(
+        Slot[] snap,
+        int mcVersion,
+        JsonVal branch,
+        String currentNs,
+        Set<String> visiting,
+        int depth,
+        boolean allowExternalVanilla
+    ) {
+        ResolvedModel rm = null;
+        if (branch instanceof JsonObj) {
+            rm = resolveModelNode(snap, mcVersion, (JsonObj) branch, currentNs, visiting, depth);
+        } else if (branch instanceof JsonStr) {
+            rm = loadAndResolveRef(snap, mcVersion, ((JsonStr) branch).value, currentNs, visiting, depth, allowExternalVanilla);
+        }
+        return (rm != null && (!rm.elements.isEmpty() || rm.parentRef != null)) ? rm : null;
+    }
+
     private static ResolvedModel resolveCompositeChildren(
         Slot[] snap,
+        int mcVersion,
         JsonObj node,
         String currentNs,
         Set<String> visiting,
@@ -2770,7 +3063,7 @@ public final class VirtualPackV2 {
             if (!(childVal instanceof JsonObj)) {
                 continue;
             }
-            ResolvedModel part = resolveModelNode(snap, (JsonObj) childVal, currentNs, visiting, depth + 1);
+            ResolvedModel part = resolveModelNode(snap, mcVersion, (JsonObj) childVal, currentNs, visiting, depth + 1);
             if (part != null && (!part.elements.isEmpty() || part.parentRef != null)) {
                 parts.add(part);
             }
@@ -2831,6 +3124,7 @@ public final class VirtualPackV2 {
 
     private static ResolvedModel loadAndResolveRef(
         Slot[] snap,
+        int mcVersion,
         String ref,
         String currentNs,
         Set<String> visiting,
@@ -2874,7 +3168,7 @@ public final class VirtualPackV2 {
             if (!(parsed instanceof JsonObj)) {
                 return null;
             }
-            return resolveModelNode(snap, (JsonObj) parsed, ns, visiting, depth);
+            return resolveModelNode(snap, mcVersion, (JsonObj) parsed, ns, visiting, depth);
         } finally {
             visiting.remove(visitKey);
         }
