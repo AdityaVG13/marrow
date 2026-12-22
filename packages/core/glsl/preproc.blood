@@ -1091,9 +1091,11 @@ priv fn find_line_comment_pos(line: [u8], from: u64, end: u64, start_in_block: b
     end
 }
 
-/// Treats C-style block comments in `raw` as ASCII whitespace (collapsing separated runs around
-/// comments to a single space) and trims surrounding ASCII whitespace.
-priv fn strip_block_comments_ws(raw: [u8]) -> str {
+/// Treats closed C-style block comments in `raw` as ASCII whitespace (collapsing separated runs
+/// around comments to a single space) and trims surrounding ASCII whitespace.
+///
+/// Returns `.None` when a block comment opens inside `raw` and remains unclosed at the end.
+priv fn strip_block_comments_ws(raw: [u8]) -> Option<str> {
     let trimmed: [u8] = std.bytes.trim_ascii(raw)
     let n: u64 = trimmed.len()
     let has_open: bool = false
@@ -1106,7 +1108,7 @@ priv fn strip_block_comments_ws(raw: [u8]) -> str {
         k += 1u64
     }
     if !has_open {
-        return raw_to_str(trimmed)
+        return .Some(raw_to_str(trimmed))
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
@@ -1136,7 +1138,54 @@ priv fn strip_block_comments_ws(raw: [u8]) -> str {
             i += 1u64
         }
     }
-    bytes_buf_to_str(out)
+    if in_block {
+        .None
+    } else {
+        .Some(bytes_buf_to_str(out))
+    }
+}
+
+/// Finds the byte offset of the terminating `;` for a `const` initializer in `line[from..end]`,
+/// or `end` when absent.
+///
+/// When `in_outer_block` is `false`, skips inline C-style block comments and stops at any `//`
+/// line comment. When `in_outer_block` is `true`, stops at the block-comment closer because
+/// C-style block comments do not nest.
+priv fn find_const_semicolon(line: [u8], from: u64, end: u64, in_outer_block: bool) -> u64 {
+    let i: u64 = from
+    if in_outer_block {
+        while i < end {
+            if is_block_close_at(line, i, end) {
+                return end
+            }
+            if line[i] == ';' {
+                return i
+            }
+            i += 1u64
+        }
+        return end
+    }
+    let in_block: bool = false
+    while i < end {
+        if in_block {
+            if is_block_close_at(line, i, end) {
+                in_block = false
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if is_line_comment_at(line, i, end) {
+            return end
+        } else if is_block_open_at(line, i, end) {
+            in_block = true
+            i += 2u64
+        } else if line[i] == ';' {
+            return i
+        } else {
+            i += 1u64
+        }
+    }
+    end
 }
 
 /// Records `opt` in `out` when `opt.name` has not already been seen.
@@ -1169,52 +1218,65 @@ pub fn scan_options_into(src: str, mut out: Vec<ShaderOption>, mut seen: Map<str
         let line: [u8] = raw[pos..line_end]
         let ln: u64 = line.len()
 
-        if !in_block {
-            let p: u64 = skip_hspace(line, 0u64, ln)
-            let disabled: bool = false
-            if is_line_comment_at(line, p, ln) {
-                let after_cc: u64 = skip_hspace(line, p + 2u64, ln)
-                if after_cc < ln && line[after_cc] == '#' {
-                    disabled = true
-                    p = after_cc
+        let matched: bool = false
+        if skip_leading_trivia(line, in_block) is .Some(active_start) {
+            if active_start < ln {
+                let p: u64 = active_start
+                let disabled: bool = false
+                if is_line_comment_at(line, p, ln) {
+                    let after_cc: u64 = skip_hspace(line, p + 2u64, ln)
+                    if after_cc < ln && line[after_cc] == '#' {
+                        disabled = true
+                        p = after_cc
+                    }
                 }
-            }
-            if p < ln && line[p] == '#' {
-                let kw: u64 = skip_hspace(line, p + 1u64, ln)
-                if starts_at(line, kw, "define") && (kw + 6u64 >= ln || !is_ident_cont(line[kw + 6u64])) {
-                    let ns: u64 = skip_hspace(line, kw + 6u64, ln)
-                    let ne: u64 = scan_ident_end(line, ns, ln)
-                    if ne > ns && (ne >= ln || line[ne] != '(') {
-                        let name: str = raw_to_str(line[ns..ne])
-                        let cpos: u64 = find_line_comment_pos(line, ne, ln, false)
-                        let default_val: str = strip_block_comments_ws(line[ne..cpos])
-                        let comment: [u8] = if cpos + 2u64 <= ln { line[cpos + 2u64..ln] } else { line[ln..ln] }
-                        if default_val.len() == 0u64 {
-                            let opt: ShaderOption = ShaderOption {
-                                name: move name,
-                                kind: .Toggle,
-                                enabled: !disabled,
-                                default_value: "",
-                                values: Vec.new<str>(),
-                            }
-                            push_unique_option(move opt, mut out, mut seen)
-                        } else if !disabled {
-                            if extract_bracket_values(comment) is .Some(vals) {
-                                let opt: ShaderOption = ShaderOption {
-                                    name: move name,
-                                    kind: .Slider,
-                                    enabled: true,
-                                    default_value: move default_val,
-                                    values: move vals,
+                if p < ln && line[p] == '#' {
+                    let kw: u64 = skip_hspace(line, p + 1u64, ln)
+                    if starts_at(line, kw, "define") && (kw + 6u64 >= ln || !is_ident_cont(line[kw + 6u64])) {
+                        let ns: u64 = skip_hspace(line, kw + 6u64, ln)
+                        let ne: u64 = scan_ident_end(line, ns, ln)
+                        if ne > ns && (ne >= ln || line[ne] != '(') {
+                            matched = true
+                            let cpos: u64 = find_line_comment_pos(line, ne, ln, false)
+                            if strip_block_comments_ws(line[ne..cpos]) is .Some(default_val) {
+                                let name: str = raw_to_str(line[ns..ne])
+                                let comment: [u8] = if cpos + 2u64 <= ln { line[cpos + 2u64..ln] } else { line[ln..ln] }
+                                if default_val.len() == 0u64 {
+                                    let opt: ShaderOption = ShaderOption {
+                                        name: move name,
+                                        kind: .Toggle,
+                                        enabled: !disabled,
+                                        default_value: "",
+                                        values: Vec.new<str>(),
+                                    }
+                                    push_unique_option(move opt, mut out, mut seen)
+                                } else if !disabled {
+                                    if extract_bracket_values(comment) is .Some(vals) {
+                                        let opt: ShaderOption = ShaderOption {
+                                            name: move name,
+                                            kind: .Slider,
+                                            enabled: true,
+                                            default_value: move default_val,
+                                            values: move vals,
+                                        }
+                                        push_unique_option(move opt, mut out, mut seen)
+                                    }
                                 }
-                                push_unique_option(move opt, mut out, mut seen)
                             }
                         }
                     }
+                } else {
+                    // Also recognize `const int/float/bool NAME = val; // [v1 v2 v3]` slider options.
+                    matched = scan_const_slider_line(line, active_start, false, mut out, mut seen)
                 }
-            } else {
-                // Also recognize `const int/float/bool NAME = val; // [v1 v2 v3]` slider options.
-                scan_const_slider_line(line, mut out, mut seen)
+            }
+        }
+        if !matched && !in_block {
+            // Preserve recognition of `const` slider declarations opened inside a leading block comment.
+            let h: u64 = skip_hspace(line, 0u64, ln)
+            if is_block_open_at(line, h, ln) {
+                let inner: u64 = skip_hspace(line, h + 2u64, ln)
+                let _ok: bool = scan_const_slider_line(line, inner, true, mut out, mut seen)
             }
         }
 
@@ -1234,58 +1296,68 @@ pub fn scan_options(src: str) -> Vec<ShaderOption> {
     out
 }
 
-/// Checks a single line for `const int/float/bool NAME = val; // [v1 v2 v3]`.
+/// Checks `line` starting at `start` for `const int/float/bool NAME = val; // [v1 v2 v3]`.
+///
+/// Returns `true` when a matching slider option declaration was recognized.
 priv fn scan_const_slider_line(
     line: [u8],
+    start: u64,
+    in_outer_block: bool,
     mut out: Vec<ShaderOption>,
     mut seen: Map<str, u64>,
-) {
+) -> bool {
     let ln: u64 = line.len()
-    let p: u64 = skip_hspace(line, 0u64, ln)
-    if is_block_open_at(line, p, ln) {
-        p = skip_hspace(line, p + 2u64, ln)
-    }
+    let p: u64 = skip_hspace(line, start, ln)
     if !starts_at(line, p, "const") || (p + 5u64 < ln && is_ident_cont(line[p + 5u64])) {
-        return
+        return false
     }
     p = skip_hspace(line, p + 5u64, ln)
     let te: u64 = scan_ident_end(line, p, ln)
     let ty: [u8] = line[p..te]
     if !std.bytes.eq(ty, "int") && !std.bytes.eq(ty, "float") && !std.bytes.eq(ty, "bool") {
-        return
+        return false
     }
     let ns: u64 = skip_hspace(line, te, ln)
     let ne: u64 = scan_ident_end(line, ns, ln)
     if ne <= ns {
-        return
+        return false
     }
     let eq: u64 = skip_hspace(line, ne, ln)
     if eq >= ln || line[eq] != '=' {
-        return
+        return false
     }
     let vs: u64 = skip_hspace(line, eq + 1u64, ln)
-    let semi: u64 = std.bytes.find_byte(line, vs, ln, ';')
+    let semi: u64 = find_const_semicolon(line, vs, ln, in_outer_block)
     if semi >= ln {
-        return
+        return false
     }
-    let val: [u8] = std.bytes.trim_ascii(line[vs..semi])
-    if val.len() == 0u64 {
-        return
+    let default_val: str = if in_outer_block {
+        raw_to_str(std.bytes.trim_ascii(line[vs..semi]))
+    } else {
+        match strip_block_comments_ws(line[vs..semi]) {
+            .Some(v) => move v,
+            .None => return false,
+        }
     }
-    let cpos: u64 = find_line_comment_pos(line, semi + 1u64, ln, false)
+    if default_val.len() == 0u64 {
+        return false
+    }
+    let cpos: u64 = find_line_comment_pos(line, semi + 1u64, ln, in_outer_block)
     if cpos + 2u64 > ln {
-        return
+        return false
     }
     if extract_bracket_values(line[cpos + 2u64..ln]) is .Some(vals) {
         let opt: ShaderOption = ShaderOption {
             name: raw_to_str(line[ns..ne]),
             kind: .ConstSlider,
             enabled: true,
-            default_value: raw_to_str(val),
+            default_value: move default_val,
             values: move vals,
         }
         push_unique_option(move opt, mut out, mut seen)
+        return true
     }
+    false
 }
 
 /// Maps a `const` buffer format identifier (for example `"colortex0Format"` or `"gcolorFormat"`)
@@ -1386,9 +1458,16 @@ pub fn scan_const_directives(src: str, mut out: ConstDirectives) {
         let active: [u8] = line[0u64..cpos]
         let an: u64 = active.len()
         let i: u64 = 0u64
+        let cur_in_block: bool = in_block
 
         while i < an {
-            if starts_at(active, i, "const")
+            if cur_in_block && is_block_close_at(active, i, an) {
+                cur_in_block = false
+                i += 2u64
+            } else if !cur_in_block && is_block_open_at(active, i, an) {
+                cur_in_block = true
+                i += 2u64
+            } else if starts_at(active, i, "const")
                 && (i == 0u64 || !is_ident_cont(active[i - 1u64]))
                 && (i + 5u64 >= an || !is_ident_cont(active[i + 5u64]))
             {
@@ -1401,11 +1480,18 @@ pub fn scan_const_directives(src: str, mut out: ConstDirectives) {
                     let eq: u64 = skip_hspace(active, ne, an)
                     if ne > ns && eq < an && active[eq] == '=' {
                         let vs: u64 = skip_hspace(active, eq + 1u64, an)
-                        let semi: u64 = std.bytes.find_byte(active, vs, an, ';')
+                        let semi: u64 = find_const_semicolon(active, vs, an, cur_in_block)
                         if semi < an {
-                            let val: [u8] = std.bytes.trim_ascii(active[vs..semi])
-                            if val.len() > 0u64 {
-                                apply_const_directive(ty, active[ns..ne], val, mut out)
+                            if cur_in_block {
+                                let val: [u8] = std.bytes.trim_ascii(active[vs..semi])
+                                if val.len() > 0u64 {
+                                    apply_const_directive(ty, active[ns..ne], val, mut out)
+                                }
+                            } else if strip_block_comments_ws(active[vs..semi]) is .Some(val_str) {
+                                let val_bytes: [u8] = val_str
+                                if val_bytes.len() > 0u64 {
+                                    apply_const_directive(ty, active[ns..ne], val_bytes, mut out)
+                                }
                             }
                             i = semi + 1u64
                         } else {
@@ -1475,11 +1561,20 @@ pub fn apply_option_overrides(src: str, overrides: [OptionOverride]) -> str {
         let has_nl: bool = nl < n
 
         let rewritten: bool = false
-        if !in_block {
-            rewritten = try_rewrite_define_line(line, lookup, overrides, mut out)
+        if skip_leading_trivia(line, in_block) is .Some(active_start) {
+            rewritten = try_rewrite_define_line(line, active_start, lookup, overrides, mut out)
+            if !rewritten && active_start < line.len() {
+                rewritten = try_rewrite_const_line(line, active_start, false, lookup, overrides, mut out)
+            }
         }
         if !rewritten {
-            rewritten = try_rewrite_const_line(line, lookup, overrides, mut out)
+            let h: u64 = skip_hspace(line, 0u64, line.len())
+            if in_block {
+                rewritten = try_rewrite_const_line(line, h, true, lookup, overrides, mut out)
+            } else if is_block_open_at(line, h, line.len()) {
+                let inner: u64 = skip_hspace(line, h + 2u64, line.len())
+                rewritten = try_rewrite_const_line(line, inner, true, lookup, overrides, mut out)
+            }
         }
         if !rewritten && line.len() > 0u64 {
             out.push_bytes(line)
@@ -1497,15 +1592,20 @@ pub fn apply_option_overrides(src: str, overrides: [OptionOverride]) -> str {
     bytes_buf_to_str(out)
 }
 
-/// Attempts to rewrite a `#define` or `//#define` line using `overrides`.
+/// Attempts to rewrite a `#define` or `//#define` directive starting at `active_start` using
+/// `overrides`, preserving `line[0..active_start]` (indentation and closed leading block comments).
 priv fn try_rewrite_define_line(
     line: [u8],
+    active_start: u64,
     lookup: Map<str, u64>,
     overrides: [OptionOverride],
     mut out: std.bytes.Bytes,
 ) -> bool {
     let ln: u64 = line.len()
-    let indent: u64 = skip_hspace(line, 0u64, ln)
+    if active_start >= ln {
+        return false
+    }
+    let indent: u64 = active_start
     let p: u64 = indent
     let disabled: bool = false
     if is_line_comment_at(line, p, ln) {
@@ -1533,6 +1633,11 @@ priv fn try_rewrite_define_line(
         .None => return false,
     }
     let action: OverrideAction = overrides[oidx].action
+    // Leave lines that open an unclosed block comment untouched so rewriting cannot hide,
+    // drop, or activate the opener across line boundaries.
+    if advance_block_comment_state(line[ne..ln], false) {
+        return false
+    }
     let cpos: u64 = find_line_comment_pos(line, ne, ln, false)
     let rest_after_comment: [u8] = line[cpos..ln]
 
@@ -1569,19 +1674,19 @@ priv fn try_rewrite_define_line(
     true
 }
 
-/// Attempts to rewrite a `const int/float/bool NAME = val;` line for `.SetValue` overrides.
+/// Attempts to rewrite a `const int/float/bool NAME = val;` declaration starting at `start` for
+/// `.SetValue` overrides, preserving everything before the value and from the terminating `;` on.
 priv fn try_rewrite_const_line(
     line: [u8],
+    start: u64,
+    in_outer_block: bool,
     lookup: Map<str, u64>,
     overrides: [OptionOverride],
     mut out: std.bytes.Bytes,
 ) -> bool {
     let ln: u64 = line.len()
-    let cpos: u64 = find_line_comment_pos(line, 0u64, ln, false)
-    let p: u64 = skip_hspace(line, 0u64, cpos)
-    if is_block_open_at(line, p, cpos) {
-        p = skip_hspace(line, p + 2u64, cpos)
-    }
+    let cpos: u64 = find_line_comment_pos(line, start, ln, in_outer_block)
+    let p: u64 = skip_hspace(line, start, cpos)
     if !starts_at(line, p, "const") || (p + 5u64 < cpos && is_ident_cont(line[p + 5u64])) {
         return false
     }
@@ -1597,7 +1702,7 @@ priv fn try_rewrite_const_line(
     if ne <= ns || eq >= cpos || line[eq] != '=' {
         return false
     }
-    let semi: u64 = std.bytes.find_byte(line, eq + 1u64, cpos, ';')
+    let semi: u64 = find_const_semicolon(line, eq + 1u64, cpos, in_outer_block)
     if semi >= cpos {
         return false
     }

@@ -590,3 +590,262 @@ test "preproc strips inline block comments from scan_options defaults" {
     assert pi_find_opt(view, "HIDDEN") is .None
     assert pi_find_opt(view, "VISIBLE") is .Some(_)
 }
+
+/// Returns `true` when C-style block comments in `src` have no unmatched closers and end outside
+/// a block comment, respecting `//` line comments.
+priv fn pi_comments_strictly_balanced(src: str) -> bool {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let in_block: bool = false
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let line: [u8] = raw[pos..line_end]
+        let ln: u64 = line.len()
+        let i: u64 = 0u64
+        while i < ln {
+            if in_block {
+                if is_block_close_at(line, i, ln) {
+                    in_block = false
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            } else if is_line_comment_at(line, i, ln) {
+                break
+            } else if is_block_open_at(line, i, ln) {
+                in_block = true
+                i += 2u64
+            } else if is_block_close_at(line, i, ln) {
+                return false
+            } else {
+                i += 1u64
+            }
+        }
+        if nl >= n {
+            break
+        }
+        pos = nl + 1u64
+    }
+    !in_block
+}
+
+test "preproc keeps block comments balanced when scanning and rewriting unclosed define tails" {
+    let bo: str = pi_blk_open()
+    let bc: str = pi_blk_close()
+    let c_note: str = pi_blk(" note ")
+
+    // Sanity check that `pi_comments_strictly_balanced` rejects an unmatched closer.
+    assert !pi_comments_strictly_balanced("//#define FOG ${bo} note\nstill a note ${bc}\n")
+    assert pi_comments_strictly_balanced("#define FOG ${bo} note\nstill a note ${bc}\n")
+
+    // Unclosed block comment on a comment-only `#define` must not be discovered as a toggle, and
+    // disabling, enabling, or setting it must leave the source untouched and strictly balanced.
+    let uncl_src: str = "#define FOG ${bo} note\nstill a note ${bc}\n#define SAFE ${c_note}\n"
+    let opts: Vec<ShaderOption> = scan_options(uncl_src)
+    assert pi_find_opt(opts.view_of(), "FOG") is .None
+    assert pi_find_opt(opts.view_of(), "SAFE") is .Some(_)
+
+    let dis_ovs: [OptionOverride; 2] = [OptionOverride.disable("FOG"), OptionOverride.disable("SAFE")]
+    let rw_dis: str = apply_option_overrides(uncl_src, dis_ovs)
+    assert rw_dis == "#define FOG ${bo} note\nstill a note ${bc}\n//#define SAFE ${c_note}\n"
+    assert pi_comments_strictly_balanced(rw_dis)
+
+    // Closed inline block comment plus trailing `//` containing an opener remains a valid toggle,
+    // while an unclosed opener (including slash-star-slash) is skipped without hiding the opener.
+    let closed_fake: str = "#define OK ${c_note} // ${bo} fake\n#define BAD ${c_note} ${bo}/ open\n#define HIDDEN\n${bc}\n"
+    let cf_opts: Vec<ShaderOption> = scan_options(closed_fake)
+    assert pi_find_opt(cf_opts.view_of(), "OK") is .Some(_)
+    assert pi_find_opt(cf_opts.view_of(), "BAD") is .None
+    assert pi_find_opt(cf_opts.view_of(), "HIDDEN") is .None
+    let cf_ovs: [OptionOverride; 3] = [
+        OptionOverride.disable("OK"),
+        OptionOverride.disable("BAD"),
+        OptionOverride.disable("HIDDEN"),
+    ]
+    let cf_rw: str = apply_option_overrides(closed_fake, cf_ovs)
+    assert cf_rw == "//#define OK ${c_note} // ${bo} fake\n#define BAD ${c_note} ${bo}/ open\n#define HIDDEN\n${bc}\n"
+    assert pi_comments_strictly_balanced(cf_rw)
+
+    // Enabling a `//#define` with an unclosed opener must not activate the opener, and `.SetValue`
+    // must not drop an unclosed opener or expose an unmatched closer.
+    let dis_uncl: str = "//#define OFF ${bo} note\nfloat keep = 1.0;\n#define VAL 1 ${bo} open\nend ${bc}\n"
+    let du_opts: Vec<ShaderOption> = scan_options(dis_uncl)
+    assert pi_find_opt(du_opts.view_of(), "OFF") is .None
+    assert pi_find_opt(du_opts.view_of(), "VAL") is .None
+    let du_ovs: [OptionOverride; 2] = [OptionOverride.enable("OFF"), OptionOverride.set("VAL", "2")]
+    let du_rw: str = apply_option_overrides(dis_uncl, du_ovs)
+    assert du_rw == dis_uncl
+    assert pi_comments_strictly_balanced(du_rw)
+}
+
+test "preproc ignores semicolons inside inline block comments for const scans and rewrites" {
+    let bo: str = pi_blk_open()
+    let bc: str = pi_blk_close()
+    let c_px: str = pi_blk(" px; square ")
+    let c_pre: str = pi_blk(" // ; ")
+    let c_slash: str = "${bo}/ ; ${bc}"
+    let c_nested: str = pi_blk(" a ${bo} b; ")
+    let c_keep: str = pi_blk(" keep ")
+    let c_fmt: str = pi_blk(" const int colortex0Format = RGBA16F; ")
+
+    // Slider scan, directive scan, and override rewrite all skip the semicolon inside comments.
+    let line: str = "const int shadowMapResolution = 2048 ${c_px}; // [1024 2048]\n"
+    let opts: Vec<ShaderOption> = scan_options(line)
+    if pi_find_opt(opts.view_of(), "shadowMapResolution") is .Some(i) {
+        assert opts[i].kind == .ConstSlider
+        assert opts[i].default_value == "2048"
+        assert opts[i].values.len() == 2u64
+        assert opts[i].values[0u64] == "1024"
+        assert opts[i].values[1u64] == "2048"
+    } else {
+        assert false
+    }
+    let cd: ConstDirectives = ConstDirectives.defaults()
+    scan_const_directives(line, mut cd)
+    assert cd.shadow_map_resolution == 2048i32
+    let ovs: [OptionOverride; 1] = [OptionOverride.set("shadowMapResolution", "1024")]
+    let rw: str = apply_option_overrides(line, ovs)
+    assert rw == "const int shadowMapResolution = 1024; // [1024 2048]\n"
+    assert pi_comments_strictly_balanced(rw)
+
+    // Comments before and after the value, slash-star-slash, nested opener, trailing comment after
+    // semicolon, commented-out const directives, and semicolon inside a line comment.
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("const int shadowMapResolution = ${c_pre} 2048 ${c_slash} ${c_nested}; ${c_keep}// [1024 2048]\n")
+    sb.push_str("${c_fmt} const int noiseTextureResolution = 512 ${c_px}; // const int shadowMapResolution = 4096;\n")
+    sb.push_str("${bo} const int shadowIntervalSize = 8 ${bc} const float sunPathRotation = -20.0 ${c_px};\n")
+    sb.push_str("const int BAD_SEMI = 1 // [1 2];\n")
+    sb.push_str("const int EMPTY_VAL = ${c_px}; // [1 2]\n")
+    sb.push_str("const int UNCL_CONST = 1 ${bo} open;\n${bc};\n")
+    let doc: str = bytes_buf_to_str(sb)
+
+    let opts2: Vec<ShaderOption> = scan_options(doc)
+    if pi_find_opt(opts2.view_of(), "shadowMapResolution") is .Some(i) {
+        assert opts2[i].default_value == "2048"
+    } else {
+        assert false
+    }
+    assert pi_find_opt(opts2.view_of(), "BAD_SEMI") is .None
+    assert pi_find_opt(opts2.view_of(), "EMPTY_VAL") is .None
+    assert pi_find_opt(opts2.view_of(), "UNCL_CONST") is .None
+
+    let cd2: ConstDirectives = ConstDirectives.defaults()
+    scan_const_directives(doc, mut cd2)
+    assert cd2.shadow_map_resolution == 2048i32
+    assert cd2.colortex_formats[0u64] == FMT_RGBA16F
+    assert cd2.noise_texture_resolution == 512i32
+    assert std.f32.abs(cd2.shadow_interval_size - 2.0f32) <= 0.001f32
+    assert std.f32.abs(cd2.sun_path_rotation - (-20.0f32)) <= 0.001f32
+
+    let ovs2: [OptionOverride; 3] = [
+        OptionOverride.set("shadowMapResolution", "1024"),
+        OptionOverride.set("colortex0Format", "RGBA32F"),
+        OptionOverride.set("UNCL_CONST", "9"),
+    ]
+    let rw2: str = apply_option_overrides(doc, ovs2)
+    assert rw2.contains("const int shadowMapResolution = 1024; ${c_keep}// [1024 2048]\n")
+    assert rw2.contains("const int colortex0Format = RGBA32F;")
+    assert rw2.contains("const int UNCL_CONST = 1 ${bo} open;\n${bc};\n")
+    assert pi_comments_strictly_balanced(rw2)
+
+    // Commented-out const slider opened at the start of a line remains discovered and rewritable,
+    // while a missing semicolon inside a block comment does not steal a later semicolon.
+    let c_slider: str = pi_blk(" const int shadowMapResolution = 2048; ")
+    let cs_src: str = "${c_slider} // [1024 2048]\n${bo} const int NO_SEMI = 1 ${bc} int y = 2;\n"
+    let cs_opts: Vec<ShaderOption> = scan_options(cs_src)
+    if pi_find_opt(cs_opts.view_of(), "shadowMapResolution") is .Some(i) {
+        assert cs_opts[i].kind == .ConstSlider
+        assert cs_opts[i].default_value == "2048"
+    } else {
+        assert false
+    }
+    let cs_rw: str = apply_option_overrides(
+        cs_src,
+        [OptionOverride.set("shadowMapResolution", "1024"), OptionOverride.set("NO_SEMI", "9")],
+    )
+    assert cs_rw == "${bo} const int shadowMapResolution = 1024; ${bc} // [1024 2048]\n${bo} const int NO_SEMI = 1 ${bc} int y = 2;\n"
+    assert pi_comments_strictly_balanced(cs_rw)
+}
+
+test "preproc scans and rewrites options after closing and leading inline block comments" {
+    let bo: str = pi_blk_open()
+    let bc: str = pi_blk_close()
+    let c_note: str = pi_blk(" note ")
+    let c_in: str = pi_blk(" in ")
+    let c_px: str = pi_blk(" px; ")
+
+    // `#define` right after a closing block comment is discovered and disabled while preserving the closer.
+    let src1: str = "${bo} note\n${bc} #define FOG\n"
+    let opts1: Vec<ShaderOption> = scan_options(src1)
+    if pi_find_opt(opts1.view_of(), "FOG") is .Some(i) {
+        assert opts1[i].kind == .Toggle
+        assert opts1[i].enabled
+    } else {
+        assert false
+    }
+    let rw1: str = apply_option_overrides(src1, [OptionOverride.disable("FOG")])
+    assert rw1 == "${bo} note\n${bc} //#define FOG\n"
+    assert pi_comments_strictly_balanced(rw1)
+    let opts1_after: Vec<ShaderOption> = scan_options(rw1)
+    if pi_find_opt(opts1_after.view_of(), "FOG") is .Some(i) {
+        assert !opts1_after[i].enabled
+    } else {
+        assert false
+    }
+
+    // No-space closer, disabled toggle after closer, leading inline comments, slider after closer,
+    // const slider after closer, and unclosed reopen after closer.
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("${bo} a\n${bc}#define TIGHT\n")
+    sb.push_str("${bo} b\n${bc} ${c_in} //#define REEN ${c_note}\n")
+    sb.push_str("${c_note} #define INLINE_TOG\n")
+    sb.push_str("${bo} c\n${bc} #define LVL 1 ${c_in} // [0 1 2]\n")
+    sb.push_str("${bo} d\n${bc} const int shadowMapResolution = 2048 ${c_px}; // [1024 2048]\n")
+    sb.push_str("${bo} e\n${bc} ${bo} #define STILL_HIDDEN\n${bc}\n")
+    sb.push_str("${bo} f\n${bc} #define REOPEN ${bo} tail\n${bc}\n")
+    let doc: str = bytes_buf_to_str(sb)
+
+    let opts: Vec<ShaderOption> = scan_options(doc)
+    let v: [ShaderOption] = opts.view_of()
+    if pi_find_opt(v, "TIGHT") is .Some(i) { assert v[i].enabled } else { assert false }
+    if pi_find_opt(v, "REEN") is .Some(i) { assert !v[i].enabled } else { assert false }
+    if pi_find_opt(v, "INLINE_TOG") is .Some(i) { assert v[i].enabled } else { assert false }
+    if pi_find_opt(v, "LVL") is .Some(i) { assert v[i].default_value == "1" } else { assert false }
+    if pi_find_opt(v, "shadowMapResolution") is .Some(i) { assert v[i].default_value == "2048" } else { assert false }
+    assert pi_find_opt(v, "STILL_HIDDEN") is .None
+    assert pi_find_opt(v, "REOPEN") is .None
+
+    let ovs: [OptionOverride; 7] = [
+        OptionOverride.disable("TIGHT"),
+        OptionOverride.enable("REEN"),
+        OptionOverride.disable("INLINE_TOG"),
+        OptionOverride.set("LVL", "2"),
+        OptionOverride.set("shadowMapResolution", "1024"),
+        OptionOverride.disable("STILL_HIDDEN"),
+        OptionOverride.disable("REOPEN"),
+    ]
+    let rw: str = apply_option_overrides(doc, ovs)
+    assert rw.contains("${bc}//#define TIGHT\n")
+    assert rw.contains("${bc} ${c_in} #define REEN ${c_note}\n")
+    assert rw.contains("${c_note} //#define INLINE_TOG\n")
+    assert rw.contains("${bc} #define LVL 2 // [0 1 2]\n")
+    assert rw.contains("${bc} const int shadowMapResolution = 1024; // [1024 2048]\n")
+    assert rw.contains("${bc} ${bo} #define STILL_HIDDEN\n")
+    assert rw.contains("${bc} #define REOPEN ${bo} tail\n")
+    assert pi_comments_strictly_balanced(rw)
+
+    // Re-scanning `TIGHT` after no-space rewrite sees it disabled.
+    let opts_after: Vec<ShaderOption> = scan_options(rw)
+    if pi_find_opt(opts_after.view_of(), "TIGHT") is .Some(i) {
+        assert !opts_after[i].enabled
+    } else {
+        assert false
+    }
+    if pi_find_opt(opts_after.view_of(), "REEN") is .Some(i) {
+        assert opts_after[i].enabled
+    } else {
+        assert false
+    }
+}
