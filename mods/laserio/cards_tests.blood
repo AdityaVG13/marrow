@@ -1,0 +1,697 @@
+namespace laserio
+
+// Unit, zero-alloc, canonicalization, tombstone, `meta_id`, and cross-version
+// (`1.7.10` <-> `1.21.1` <-> `26.1.2`) tests for `FilterNBT` (`DataNbt`) and
+// `FilterBasic` over `component.ComponentInternTable` + canonical `"MCP1"` patches.
+
+priv fn ct_must_intern(mut tbl: component.ComponentInternTable, patch: component.ComponentPatch) -> u32 {
+    match component.ComponentInternTable.intern_patch(mut tbl, patch) {
+        .Some(id) => id,
+        .None => {
+            assert false
+            0u32
+        }
+    }
+}
+
+priv fn ct_build_rich_custom_data(reversed: bool) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let nested: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let deep: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let _: u32 = nbt.NbtDoc.put_string(mut doc, deep, "tag", "mythic")
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, deep, "rank", 9i16)
+    let _: u32 = nbt.NbtDoc.put_byte(mut doc, deep, "soulbound", 1i8)
+    let _: u32 = nbt.NbtDoc.put_byte(mut doc, deep, "cursed", 0i8)
+    let _: u32 = nbt.NbtDoc.put_long(mut doc, nested, "created", 1_700_000_000i64)
+    let _: u32 = nbt.NbtDoc.put_string(mut doc, nested, "owner", "Alex")
+    assert nbt.NbtDoc.put_child(mut doc, nested, "deep", deep)
+
+    // Preceding list and array fields exercise `nbt_skip_value` across all NBT tag kinds.
+    let list_s: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
+    let s0: u32 = nbt.NbtDoc.new_string(mut doc, "alpha")
+    let s1: u32 = nbt.NbtDoc.new_string(mut doc, "beta")
+    assert nbt.NbtDoc.list_push(mut doc, list_s, s0)
+    assert nbt.NbtDoc.list_push(mut doc, list_s, s1)
+    let empty_list: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_END)
+    let raw_bytes: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let ints: [i32; 2] = [11i32, -22i32]
+    let longs: [i64; 2] = [333i64, -444i64]
+
+    if reversed {
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "tier", 4i32)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "meta_id", 777i32)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "damage", 999i32)
+        let _: u32 = nbt.NbtDoc.put_byte_array(mut doc, doc.root, "sig", raw_bytes)
+        let _: u32 = nbt.NbtDoc.put_long_array(mut doc, doc.root, "larr", longs)
+        let _: u32 = nbt.NbtDoc.put_int_array(mut doc, doc.root, "iarr", ints)
+        let _: u32 = nbt.NbtDoc.put_float(mut doc, doc.root, "scale", 1.25f32)
+        let _: u32 = nbt.NbtDoc.put_double(mut doc, doc.root, "weight", 3.5f64)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "empty", empty_list)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "notes", list_s)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "profile", nested)
+    } else {
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "profile", nested)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "notes", list_s)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "empty", empty_list)
+        let _: u32 = nbt.NbtDoc.put_double(mut doc, doc.root, "weight", 3.5f64)
+        let _: u32 = nbt.NbtDoc.put_float(mut doc, doc.root, "scale", 1.25f32)
+        let _: u32 = nbt.NbtDoc.put_int_array(mut doc, doc.root, "iarr", ints)
+        let _: u32 = nbt.NbtDoc.put_long_array(mut doc, doc.root, "larr", longs)
+        let _: u32 = nbt.NbtDoc.put_byte_array(mut doc, doc.root, "sig", raw_bytes)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "damage", 999i32)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "meta_id", 777i32)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "tier", 4i32)
+    }
+    nbt.encode_nbt(doc)
+}
+
+priv fn ct_build_rich_patch(reversed: bool) -> component.ComponentPatch {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let dmg: Vec<u8> = component.encode_i32_payload(42i32)
+    let max_dmg: Vec<u8> = component.encode_i32_payload(1561i32)
+    let unb: Vec<u8> = component.encode_bool_payload(true)
+    let dye: Vec<u8> = component.encode_i32_payload(0x00FF_8800i32)
+    let cmd: Vec<u8> = component.encode_i32_payload(17i32)
+    let energy: Vec<u8> = component.encode_energy_i64(5_000_000i64)
+    let lore: Vec<u8> = component.encode_lore_payload(["Line Zero", "Forged in Marrow"])
+    let enchs: Vec<u8> = if reversed {
+        component.encode_enchantments_payload([
+            component.EnchantmentEntry { id: .Named("mymod:frostbite"), level: 3i32 },
+            component.EnchantmentEntry { id: .Named("minecraft:unbreaking"), level: 3i32 },
+            component.EnchantmentEntry { id: .Named("minecraft:sharpness"), level: 5i32 },
+            component.EnchantmentEntry { id: .Numeric(16i32), level: 5i32 },
+        ])
+    } else {
+        component.encode_enchantments_payload([
+            component.EnchantmentEntry { id: .Numeric(16i32), level: 5i32 },
+            component.EnchantmentEntry { id: .Named("minecraft:sharpness"), level: 5i32 },
+            component.EnchantmentEntry { id: .Named("minecraft:unbreaking"), level: 3i32 },
+            component.EnchantmentEntry { id: .Named("mymod:frostbite"), level: 3i32 },
+        ])
+    }
+    let stored: Vec<u8> = component.encode_enchantments_payload([
+        component.EnchantmentEntry { id: .Named("minecraft:mending"), level: 1i32 },
+    ])
+    let custom_raw: Vec<u8> = ct_build_rich_custom_data(false)
+    let heat: Vec<u8> = component.encode_i32_payload(820i32)
+    let fluid_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = nbt.NbtDoc.put_string(mut fluid_doc, fluid_doc.root, "FluidName", "water")
+    let _: u32 = nbt.NbtDoc.put_int(mut fluid_doc, fluid_doc.root, "Amount", 1000i32)
+    let fluid_raw: Vec<u8> = nbt.encode_nbt(fluid_doc)
+    let bed_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = nbt.NbtDoc.put_string(mut bed_doc, bed_doc.root, "id", "minecraft:chest")
+    let bed_raw: Vec<u8> = nbt.encode_nbt(bed_doc)
+
+    if reversed {
+        component.ComponentPatch.remove_key(mut p, component.KEY_ATTRIBUTE_MODIFIERS)
+        component.ComponentPatch.set_key(mut p, "mymod:heat", heat.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_BLOCK_ENTITY_DATA, bed_raw.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_FLUID, fluid_raw.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_CUSTOM_DATA, custom_raw.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_STORED_ENCHANTMENTS, stored.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_ENCHANTMENTS, enchs.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_LORE, lore.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_ENERGY, energy.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_CUSTOM_MODEL_DATA, cmd.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_DYED_COLOR, dye.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_ITEM_NAME, "Relic Blade")
+        component.ComponentPatch.set_key(mut p, component.KEY_CUSTOM_NAME, "Excalibur")
+        component.ComponentPatch.set_key(mut p, component.KEY_UNBREAKABLE, unb.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_MAX_DAMAGE, max_dmg.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_DAMAGE, dmg.view_of())
+    } else {
+        component.ComponentPatch.set_key(mut p, component.KEY_DAMAGE, dmg.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_MAX_DAMAGE, max_dmg.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_UNBREAKABLE, unb.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_CUSTOM_NAME, "Excalibur")
+        component.ComponentPatch.set_key(mut p, component.KEY_ITEM_NAME, "Relic Blade")
+        component.ComponentPatch.set_key(mut p, component.KEY_DYED_COLOR, dye.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_CUSTOM_MODEL_DATA, cmd.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_ENERGY, energy.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_LORE, lore.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_ENCHANTMENTS, enchs.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_STORED_ENCHANTMENTS, stored.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_CUSTOM_DATA, custom_raw.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_FLUID, fluid_raw.view_of())
+        component.ComponentPatch.set_key(mut p, component.KEY_BLOCK_ENTITY_DATA, bed_raw.view_of())
+        component.ComponentPatch.set_key(mut p, "mymod:heat", heat.view_of())
+        component.ComponentPatch.remove_key(mut p, component.KEY_ATTRIBUTE_MODIFIERS)
+    }
+    p
+}
+
+priv fn ct_must_pred(expr: str) -> NbtPredicate {
+    match parse_nbt_predicate(expr) {
+        .Some(p) => p,
+        .None => {
+            assert false
+            nbt_pred_eq_meta_id(0u32)
+        }
+    }
+}
+
+priv fn ct_match_expr(expr: str, meta: component.ComponentInternTable, meta_id: u32) -> bool {
+    nbt_predicate_matches_meta(ct_must_pred(expr), meta, meta_id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ct_budget_eval_preds(
+    preds: [NbtPredicate],
+    meta: component.ComponentInternTable,
+    meta_id: u32,
+) -> u64 {
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < preds.len() {
+        if nbt_predicate_matches_meta(preds[i], meta, meta_id) {
+            hits += 1u64
+        }
+        i += 1u64
+    }
+    hits
+}
+
+test "cards_mcp1_intern_roundtrip_and_reversed_order_canonicalization" {
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    assert component.ComponentInternTable.is_empty(tbl)
+    assert component.ComponentInternTable.intern_patch(mut tbl, component.ComponentPatch.new()) == .Some(component.META_ID_EMPTY)
+    assert component.ComponentInternTable.contains(tbl, component.META_ID_EMPTY)
+
+    let p_fwd: component.ComponentPatch = ct_build_rich_patch(false)
+    let p_rev: component.ComponentPatch = ct_build_rich_patch(true)
+    let raw_fwd: Vec<u8> = component.encode_patch(p_fwd)
+    let raw_rev: Vec<u8> = component.encode_patch(p_rev)
+    assert component.is_valid_canonical_patch(raw_fwd.view_of())
+    assert std.bytes.eq(raw_fwd.view_of(), raw_rev.view_of())
+    assert component.patch_xxh64(p_fwd) == component.patch_xxh64(p_rev)
+    assert component.patches_equal(p_fwd, p_rev)
+
+    let id_fwd: u32 = ct_must_intern(mut tbl, p_fwd)
+    let id_rev: u32 = ct_must_intern(mut tbl, p_rev)
+    assert id_fwd != component.META_ID_EMPTY
+    assert id_fwd == id_rev
+    assert component.ComponentInternTable.len(tbl) == 1u64
+    assert component.ComponentInternTable.refcount(tbl, id_fwd) == 2u32
+
+    let sword_hash: u64 = canonical_item_key("minecraft", "diamond_sword").id_hash
+    assert component.can_stack_items(sword_hash, id_fwd, sword_hash, id_rev)
+    assert !component.can_stack_items(sword_hash, id_fwd, sword_hash, component.META_ID_EMPTY)
+
+    let .Some(decoded) = component.ComponentInternTable.lookup_patch(tbl, id_fwd) else {
+        assert false
+        return
+    }
+    assert component.patches_equal(decoded, p_fwd)
+    assert component.ComponentPatch.is_removed(decoded, component.KEY_ATTRIBUTE_MODIFIERS)
+
+    // `release` drops refcount to 0 and clears lookup; `META_ID_EMPTY` stays live.
+    assert component.ComponentInternTable.release(mut tbl, id_fwd)
+    assert component.ComponentInternTable.contains(tbl, id_fwd)
+    assert component.ComponentInternTable.release(mut tbl, id_rev)
+    assert !component.ComponentInternTable.contains(tbl, id_fwd)
+    assert component.ComponentInternTable.lookup_patch(tbl, id_fwd).is_none()
+    assert component.ComponentInternTable.lookup_patch(tbl, component.META_ID_EMPTY) == .Some(component.ComponentPatch.new())
+}
+
+test "cards_filter_nbt_components_custom_data_enchantments_energy_tombstones_and_meta_id" {
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    let cat: ResourceCatalog = ResourceCatalog.new()
+    let id_rich: u32 = ct_must_intern(mut tbl, ct_build_rich_patch(false))
+
+    let p_rem: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.remove_key(mut p_rem, component.KEY_DAMAGE)
+    component.ComponentPatch.remove_key(mut p_rem, "mymod:heat")
+    let e_int: Vec<u8> = component.encode_energy_i32(12_345i32)
+    component.ComponentPatch.set_key(mut p_rem, component.KEY_ENERGY, e_int.view_of())
+    let id_rem: u32 = ct_must_intern(mut tbl, p_rem)
+
+    let p_other_ns: component.ComponentPatch = component.ComponentPatch.new()
+    let e_mod: Vec<u8> = component.encode_enchantments_payload([
+        component.EnchantmentEntry { id: .Named("mymod:sharpness"), level: 5i32 },
+    ])
+    component.ComponentPatch.set_key(mut p_other_ns, component.KEY_ENCHANTMENTS, e_mod.view_of())
+    let e_raw8: [u8; 8] = [0x01u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    component.ComponentPatch.set_key(mut p_other_ns, component.KEY_ENERGY, e_raw8)
+    let e_raw4: Vec<u8> = component.encode_i32_payload(77i32)
+    component.ComponentPatch.set_key(mut p_other_ns, "mymod:heat", e_raw4.view_of())
+    let id_other: u32 = ct_must_intern(mut tbl, p_other_ns)
+
+    // Exact typed components.
+    assert ct_match_expr("minecraft:damage", tbl, id_rich)
+    assert ct_match_expr("minecraft:damage=42", tbl, id_rich)
+    assert !ct_match_expr("minecraft:damage=999", tbl, id_rich)
+    assert ct_match_expr("damage=42", tbl, id_rich)
+    assert ct_match_expr("minecraft:max_damage=1561", tbl, id_rich)
+    assert ct_match_expr("minecraft:unbreakable=true", tbl, id_rich)
+    assert !ct_match_expr("minecraft:unbreakable=false", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_name=Excalibur", tbl, id_rich)
+    assert ct_match_expr("name=Excalibur", tbl, id_rich)
+    assert ct_match_expr("minecraft:item_name=Relic Blade", tbl, id_rich)
+    assert ct_match_expr("minecraft:dyed_color=16746496", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_model_data=17", tbl, id_rich)
+    assert ct_match_expr("minecraft:lore.0=Line Zero", tbl, id_rich)
+    assert ct_match_expr("minecraft:lore.1=Forged in Marrow", tbl, id_rich)
+    assert !ct_match_expr("minecraft:lore.2", tbl, id_rich)
+    assert ct_match_expr("marrow:energy=5000000", tbl, id_rich)
+    assert ct_match_expr("energy=5000000", tbl, id_rich)
+    assert ct_match_expr("marrow:energy=12345", tbl, id_rem)
+    assert ct_match_expr("marrow:energy=513", tbl, id_other)
+    assert !ct_match_expr("marrow:energy=1", tbl, id_rich)
+    assert ct_match_expr("mymod:heat", tbl, id_rich)
+    assert !ct_match_expr("mymod:missing", tbl, id_rich)
+
+    // Typed constructors (`EQ_I64`, `EQ_BOOL`, `EQ_BYTES`).
+    let .Some(p_heat) = nbt_pred_eq_i64("mymod:heat", 820i64) else { assert false; return }
+    assert nbt_predicate_matches_meta(p_heat, tbl, id_rich)
+    assert !nbt_predicate_matches_meta(p_heat, tbl, id_other)
+    let .Some(p_unb) = nbt_pred_eq_bool("minecraft:unbreakable", true) else { assert false; return }
+    assert nbt_predicate_matches_meta(p_unb, tbl, id_rich)
+    let sig: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let .Some(p_sig) = nbt_pred_eq_bytes("minecraft:custom_data.sig", sig) else { assert false; return }
+    assert nbt_predicate_matches_meta(p_sig, tbl, id_rich)
+    assert !nbt_predicate_matches_meta(p_sig, tbl, id_rem)
+
+    // `minecraft:custom_data`, `marrow:fluid`, `minecraft:block_entity_data` NBT paths.
+    assert ct_match_expr("minecraft:custom_data", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_data.tier=4", tbl, id_rich)
+    assert ct_match_expr("tier=4", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_data.damage=999", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_data.meta_id=777", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_data.profile.owner=Alex", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_data.profile.created=1700000000", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_data.profile.deep.tag=mythic", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_data.profile.deep.rank=9", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_data.profile.deep.soulbound=true", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_data.profile.deep.soulbound=1", tbl, id_rich)
+    assert ct_match_expr("minecraft:custom_data.profile.deep.cursed=false", tbl, id_rich)
+    assert ct_match_expr("profile.deep.tag=mythic", tbl, id_rich)
+    assert !ct_match_expr("minecraft:custom_data.profile.deep.missing", tbl, id_rich)
+    assert ct_match_expr("marrow:fluid.FluidName=water", tbl, id_rich)
+    assert ct_match_expr("marrow:fluid.Amount=1000", tbl, id_rich)
+    assert ct_match_expr("minecraft:block_entity_data.id=minecraft:chest", tbl, id_rich)
+
+    // Enchantments (named, short vanilla alias, non-vanilla namespace isolation, numeric 1.7.10, stored).
+    assert ct_match_expr("minecraft:enchantments", tbl, id_rich)
+    assert ct_match_expr("minecraft:enchantments.minecraft:sharpness=5", tbl, id_rich)
+    assert ct_match_expr("minecraft:enchantments.sharpness=5", tbl, id_rich)
+    assert ct_match_expr("enchantments.sharpness=5", tbl, id_rich)
+    assert ct_match_expr("minecraft:enchantments.16=5", tbl, id_rich)
+    assert ct_match_expr("minecraft:enchantments.mymod:frostbite=3", tbl, id_rich)
+    assert !ct_match_expr("minecraft:enchantments.sharpness=4", tbl, id_rich)
+    assert !ct_match_expr("minecraft:enchantments.frostbite=3", tbl, id_rich)
+    assert ct_match_expr("minecraft:stored_enchantments.minecraft:mending=1", tbl, id_rich)
+    assert ct_match_expr("minecraft:stored_enchantments.mending", tbl, id_rich)
+    assert !ct_match_expr("minecraft:enchantments.sharpness=5", tbl, id_other)
+    assert ct_match_expr("minecraft:enchantments.mymod:sharpness=5", tbl, id_other)
+
+    // `!removed` tombstones (`ENTRY_FLAG_REMOVED`).
+    assert ct_match_expr("!minecraft:attribute_modifiers", tbl, id_rich)
+    assert !ct_match_expr("minecraft:attribute_modifiers", tbl, id_rich)
+    assert !ct_match_expr("!minecraft:damage", tbl, id_rich)
+    assert ct_match_expr("!minecraft:damage", tbl, id_rem)
+    assert ct_match_expr("!damage", tbl, id_rem)
+    assert ct_match_expr("!mymod:heat", tbl, id_rem)
+    assert !ct_match_expr("minecraft:damage", tbl, id_rem)
+    assert !ct_match_expr("damage", tbl, id_rem)
+    assert !ct_match_expr("mymod:heat", tbl, id_rem)
+    assert !ct_match_expr("!minecraft:damage", tbl, id_other)
+    assert !ct_match_expr("!minecraft:damage", tbl, component.META_ID_EMPTY)
+    let .Some(pr1) = nbt_pred_removed(component.KEY_DAMAGE) else { assert false; return }
+    let .Some(pr2) = nbt_pred_removed("!minecraft:damage") else { assert false; return }
+    assert nbt_predicate_matches_meta(pr1, tbl, id_rem)
+    assert nbt_predicate_matches_meta(pr2, tbl, id_rem)
+    assert !nbt_predicate_matches_meta(pr1, tbl, id_rich)
+    assert parse_nbt_predicate("!").is_none()
+    assert parse_nbt_predicate("!minecraft:damage=0").is_none()
+    assert parse_nbt_predicate("!minecraft:damage.sub").is_none()
+    assert nbt_pred_removed("").is_none()
+    assert nbt_pred_removed("!").is_none()
+
+    // Exact `meta_id: u32` matching (`0` vs non-zero) without colliding with `custom_data.meta_id`.
+    let k_plain: resource.ResourceKey = resource.key_new(.Item, 10u32, component.META_ID_EMPTY)
+    let k_rich: resource.ResourceKey = resource.key_new(.Item, 10u32, id_rich)
+    let k_rem: resource.ResourceKey = resource.key_new(.Item, 10u32, id_rem)
+    assert ct_match_expr("meta_id=0", tbl, component.META_ID_EMPTY)
+    assert !ct_match_expr("meta_id=0", tbl, id_rich)
+    assert !ct_match_expr("meta_id", tbl, component.META_ID_EMPTY)
+    assert ct_match_expr("meta_id", tbl, id_rich)
+    assert !ct_match_expr("meta_id=777", tbl, id_rich)
+    let f_mid0: FilterDef = FilterDef.new(FILTER_NBT)
+    assert FilterDef.push_nbt_predicate(mut f_mid0, nbt_pred_eq_meta_id(component.META_ID_EMPTY))
+    assert FilterDef.matches(f_mid0, k_plain, cat, tbl)
+    assert !FilterDef.matches(f_mid0, k_rich, cat, tbl)
+    let f_mid_r: FilterDef = FilterDef.new(FILTER_NBT)
+    assert FilterDef.push_nbt_predicate(mut f_mid_r, nbt_pred_eq_meta_id(id_rich))
+    assert FilterDef.matches(f_mid_r, k_rich, cat, tbl)
+    assert !FilterDef.matches(f_mid_r, k_rem, cat, tbl)
+    assert !FilterDef.matches(f_mid_r, k_plain, cat, tbl)
+
+    // Deny-list inversion on `FilterNBT`.
+    let f_deny_dmg: FilterDef = FilterDef.new(FILTER_NBT)
+    FilterDef.set_allow_list(mut f_deny_dmg, false)
+    assert FilterDef.add_nbt_predicate(mut f_deny_dmg, "minecraft:damage")
+    assert FilterDef.matches(f_deny_dmg, k_plain, cat, tbl)
+    assert FilterDef.matches(f_deny_dmg, k_rem, cat, tbl)
+    assert !FilterDef.matches(f_deny_dmg, k_rich, cat, tbl)
+
+    // `FilterDef.matches_canonical` with `match_meta` toggle (`meta_id == 0` vs `!= 0`).
+    let ck: content.CanonicalKey = canonical_item_key("minecraft", "diamond_sword")
+    let f_can: FilterDef = FilterDef.new(FILTER_BASIC)
+    assert FilterDef.set_canonical_slot(mut f_can, 0u64, ck, id_rich, 1i64)
+    assert FilterDef.matches_canonical(f_can, ck, component.META_ID_EMPTY, cat, tbl)
+    f_can.match_meta = true
+    assert FilterDef.matches_canonical(f_can, ck, id_rich, cat, tbl)
+    assert !FilterDef.matches_canonical(f_can, ck, component.META_ID_EMPTY, cat, tbl)
+    assert !FilterDef.matches_canonical(f_can, ck, id_rem, cat, tbl)
+
+    // Binary `FilterDef.write_le` / `read_le` round-trip preserves `!removed` and `meta_id`.
+    let f_rt: FilterDef = FilterDef.new(FILTER_NBT)
+    assert FilterDef.add_nbt_predicate(mut f_rt, "!minecraft:attribute_modifiers")
+    assert FilterDef.push_nbt_predicate(mut f_rt, nbt_pred_eq_meta_id(id_rem))
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    FilterDef.write_le(f_rt, mut buf)
+    let .Some((f_dec, used)) = FilterDef.read_le(buf.view_of(), 0u64) else {
+        assert false
+        return
+    }
+    assert used == buf.len()
+    assert FilterDef.matches(f_dec, k_rich, cat, tbl)
+    assert FilterDef.matches(f_dec, k_rem, cat, tbl)
+    assert !FilterDef.matches(f_dec, k_plain, cat, tbl)
+
+    // Reversed-order `custom_data` NBT field ordering still matches every path.
+    let p_rev_cd: component.ComponentPatch = component.ComponentPatch.new()
+    let cd_rev: Vec<u8> = ct_build_rich_custom_data(true)
+    component.ComponentPatch.set_key(mut p_rev_cd, component.KEY_CUSTOM_DATA, cd_rev.view_of())
+    let id_rev_cd: u32 = ct_must_intern(mut tbl, p_rev_cd)
+    assert ct_match_expr("minecraft:custom_data.profile.deep.tag=mythic", tbl, id_rev_cd)
+    assert ct_match_expr("minecraft:custom_data.tier=4", tbl, id_rev_cd)
+}
+
+priv fn ct_build_1710_tag(rev: bool) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let disp: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let _: u32 = nbt.NbtDoc.put_string(mut doc, disp, "Name", "Dawnbreaker")
+    let _: u32 = nbt.NbtDoc.put_int(mut doc, disp, "color", 0x0012_3456i32)
+    let _: u32 = nbt.NbtDoc.put_int(mut doc, disp, "MapColor", 42i32)
+
+    let ench: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_COMPOUND)
+    let e1: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, e1, "id", 16i16)
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, e1, "lvl", 5i16)
+    let e2: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let _: u32 = nbt.NbtDoc.put_string(mut doc, e2, "id", "minecraft:unbreaking")
+    let _: u32 = nbt.NbtDoc.put_short(mut doc, e2, "lvl", 3i16)
+    if rev {
+        assert nbt.NbtDoc.list_push(mut doc, ench, e2)
+        assert nbt.NbtDoc.list_push(mut doc, ench, e1)
+    } else {
+        assert nbt.NbtDoc.list_push(mut doc, ench, e1)
+        assert nbt.NbtDoc.list_push(mut doc, ench, e2)
+    }
+
+    let extra: u32 = nbt.NbtDoc.new_compound(mut doc)
+    if rev {
+        let _: u32 = nbt.NbtDoc.put_string(mut doc, extra, "owner", "Steve")
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, extra, "tier", 3i32)
+    } else {
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, extra, "tier", 3i32)
+        let _: u32 = nbt.NbtDoc.put_string(mut doc, extra, "owner", "Steve")
+    }
+
+    let fluid: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let _: u32 = nbt.NbtDoc.put_string(mut doc, fluid, "FluidName", "lava")
+    let _: u32 = nbt.NbtDoc.put_int(mut doc, fluid, "Amount", 4000i32)
+
+    if rev {
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "Fluid", fluid)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "Custom", extra)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "Energy", 250_000i32)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "ench", ench)
+        let _: u32 = nbt.NbtDoc.put_byte(mut doc, doc.root, "Unbreakable", 1i8)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "display", disp)
+    } else {
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "display", disp)
+        let _: u32 = nbt.NbtDoc.put_byte(mut doc, doc.root, "Unbreakable", 1i8)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "ench", ench)
+        let _: u32 = nbt.NbtDoc.put_int(mut doc, doc.root, "Energy", 250_000i32)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "Custom", extra)
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "Fluid", fluid)
+    }
+    nbt.encode_nbt(doc)
+}
+
+test "cards_cross_version_1710_1211_2612_filter_stability" {
+    // 1. Construct a Minecraft 1.7.10 item NBT tag in forward and reversed insertion order.
+    let nbt_1710_fwd: Vec<u8> = ct_build_1710_tag(false)
+    let nbt_1710_rev: Vec<u8> = ct_build_1710_tag(true)
+    let .Some(patch_1710_a) = component.from_legacy_1710(120i32, nbt_1710_fwd.view_of()) else {
+        assert false
+        return
+    }
+    let .Some(patch_1710_b) = component.from_legacy_1710(120i32, nbt_1710_rev.view_of()) else {
+        assert false
+        return
+    }
+
+    // 2. Round-trip 1.7.10 -> 1.21.1 -> 1.7.10 -> 26.1.2.
+    let (rt_dmg, rt_nbt): (i32, Vec<u8>) = component.to_legacy_1710(patch_1710_a)
+    assert rt_dmg == 120i32
+    let .Some(patch_2612) = component.from_legacy_1710(rt_dmg, rt_nbt.view_of()) else {
+        assert false
+        return
+    }
+
+    let tbl_1710: component.ComponentInternTable = component.ComponentInternTable.new()
+    let id_1710_a: u32 = ct_must_intern(mut tbl_1710, patch_1710_a)
+    let id_1710_b: u32 = ct_must_intern(mut tbl_1710, patch_1710_b)
+    assert id_1710_a == id_1710_b
+
+    // 3. Build matching 1.21.1 patch directly and intern via `MCP1`.
+    let patch_1211: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch_1211, component.KEY_ENERGY, component.encode_energy_i32(250_000i32).view_of())
+    component.ComponentPatch.set_key(mut patch_1211, component.KEY_UNBREAKABLE, component.encode_bool_payload(true).view_of())
+    component.ComponentPatch.set_key(mut patch_1211, component.KEY_DAMAGE, component.encode_i32_payload(120i32).view_of())
+    component.ComponentPatch.set_key(mut patch_1211, component.KEY_CUSTOM_NAME, "Dawnbreaker")
+    component.ComponentPatch.set_key(mut patch_1211, component.KEY_DYED_COLOR, component.encode_i32_payload(0x0012_3456i32).view_of())
+    component.ComponentPatch.set_key(mut patch_1211, component.KEY_ENCHANTMENTS, component.encode_enchantments_payload([
+        component.EnchantmentEntry { id: .Named("minecraft:unbreaking"), level: 3i32 },
+        component.EnchantmentEntry { id: .Numeric(16i32), level: 5i32 },
+    ]).view_of())
+    let .Some(cd_slice) = component.ComponentPatch.get_payload(patch_1710_a, component.KEY_CUSTOM_DATA) else {
+        assert false
+        return
+    }
+    let .Some(fl_slice) = component.ComponentPatch.get_payload(patch_1710_a, component.KEY_FLUID) else {
+        assert false
+        return
+    }
+    component.ComponentPatch.set_key(mut patch_1211, component.KEY_CUSTOM_DATA, cd_slice)
+    component.ComponentPatch.set_key(mut patch_1211, component.KEY_FLUID, fl_slice)
+
+    let id_1211: u32 = ct_must_intern(mut tbl_1710, patch_1211)
+    let id_2612: u32 = ct_must_intern(mut tbl_1710, patch_2612)
+    assert id_1710_a == id_1211
+    assert id_1211 == id_2612
+
+    // 4. Sync canonical patch to a fresh 26.1.2 peer table over `MCD1` intern delta frame.
+    let .Some(canon_bytes) = component.ComponentInternTable.lookup_by_id(tbl_1710, id_1211) else {
+        assert false
+        return
+    }
+    let delta_buf: Vec<u8> = Vec.filled<u8>(component.DELTA_HEADER_BYTES + canon_bytes.len(), 0u8)
+    let written: u64 = component.encode_intern_delta(id_1211, canon_bytes, mut delta_buf.view_of_mut())
+    assert written == delta_buf.len()
+    let tbl_2612: component.ComponentInternTable = component.ComponentInternTable.new()
+    assert component.ComponentInternTable.apply_intern_delta(mut tbl_2612, delta_buf.view_of()) == .Some(id_1211)
+
+    // 5. Identical card filters match across 1.7.10, 1.21.1, and 26.1.2 tables.
+    let exprs: [str; 10] = [
+        "minecraft:damage=120",
+        "minecraft:unbreakable=true",
+        "minecraft:custom_name=Dawnbreaker",
+        "minecraft:dyed_color=1193046",
+        "minecraft:enchantments.16=5",
+        "minecraft:enchantments.unbreaking=3",
+        "minecraft:enchantments.minecraft:unbreaking=3",
+        "marrow:energy=250000",
+        "marrow:fluid.FluidName=lava",
+        "minecraft:custom_data.Custom.tier=3",
+    ]
+    let i: u64 = 0u64
+    while i < exprs.len() {
+        assert ct_match_expr(exprs[i], tbl_1710, id_1710_a)
+        assert ct_match_expr(exprs[i], tbl_1710, id_1211)
+        assert ct_match_expr(exprs[i], tbl_2612, id_2612)
+        i += 1u64
+    }
+    assert ct_match_expr("minecraft:custom_data.Custom.owner=Steve", tbl_2612, id_2612)
+    assert ct_match_expr("minecraft:custom_data.display.MapColor=42", tbl_2612, id_2612)
+
+    // 6. `1.21.1`/`26.1.2` removal tombstone matches in 1.21.1/26.1.2 and drops cleanly on 1.7.10 export.
+    let p_tomb: component.ComponentPatch = component.ComponentPatch.clone_patch(patch_1211)
+    component.ComponentPatch.remove_key(mut p_tomb, component.KEY_TRIM)
+    let id_tomb: u32 = ct_must_intern(mut tbl_2612, p_tomb)
+    assert ct_match_expr("!minecraft:trim", tbl_2612, id_tomb)
+    let (tdmg, tnbt): (i32, Vec<u8>) = component.to_legacy_1710(p_tomb)
+    let .Some(p_back) = component.from_legacy_1710(tdmg, tnbt.view_of()) else { assert false; return }
+    let id_back: u32 = ct_must_intern(mut tbl_1710, p_back)
+    assert id_back == id_1710_a
+    assert !ct_match_expr("!minecraft:trim", tbl_1710, id_back)
+}
+
+test "cards_filter_nbt_rejects_malformed_mcp1_and_nbt_without_trap" {
+    let p_dmg: NbtPredicate = ct_must_pred("minecraft:damage=1")
+    let p_cd: NbtPredicate = ct_must_pred("minecraft:custom_data.a=1")
+    let p_ench: NbtPredicate = ct_must_pred("minecraft:enchantments.sharpness=5")
+    let p_rem: NbtPredicate = ct_must_pred("!minecraft:damage")
+
+    // Empty and short slices.
+    let empty: [u8; 0] = []
+    assert !nbt_predicate_matches(p_dmg, empty)
+    assert !nbt_predicate_matches(p_rem, [0x4Du8, 0x43u8, 0x50u8, 0x31u8])
+
+    // Bad magic, bad version, reserved header flags, inflated count.
+    let bad: [u8; 12] = [0x00u8; 12]
+    wire.put_u32_le(mut bad, 0u64, 0xDEADBEEFu32)
+    assert !nbt_predicate_matches(p_dmg, bad)
+    wire.put_u32_le(mut bad, 0u64, component.PATCH_MAGIC)
+    wire.put_u16_le(mut bad, 4u64, 99u16)
+    assert !nbt_predicate_matches(p_dmg, bad)
+    wire.put_u16_le(mut bad, 4u64, component.PATCH_VERSION)
+    wire.put_u16_le(mut bad, 6u64, 1u16)
+    assert !nbt_predicate_matches(p_dmg, bad)
+    wire.put_u16_le(mut bad, 6u64, 0u16)
+    wire.put_u32_le(mut bad, 8u64, 999u32)
+    assert !nbt_predicate_matches(p_dmg, bad)
+
+    // Removed entry with non-zero payload length rejected.
+    let rem_bad: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut rem_bad, component.KEY_DAMAGE, component.encode_i32_payload(1i32).view_of())
+    let rb: Vec<u8> = component.encode_patch(rem_bad)
+    rb[component.PATCH_HEADER_BYTES + 10u64] = component.ENTRY_FLAG_REMOVED
+    assert !nbt_predicate_matches(p_rem, rb.view_of())
+    assert !nbt_predicate_matches(p_dmg, rb.view_of())
+
+    // Corrupt NBT inside `minecraft:custom_data` (not compound, truncated string, deep nesting > 32).
+    let bad_b0: [u8; 4] = [0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let bad_b1: [u8; 4] = [0x0Au8, 0x00u8, 0xFFu8, 0x00u8]
+    let bad_b2: [u8; 9] = [0x0Au8, 0x00u8, 0x00u8, 0x08u8, 0x00u8, 0x01u8, 0x61u8, 0x00u8, 0xFFu8]
+    let pp0: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut pp0, component.KEY_CUSTOM_DATA, bad_b0)
+    assert !nbt_predicate_matches(p_cd, component.encode_patch(pp0).view_of())
+    let pp1: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut pp1, component.KEY_CUSTOM_DATA, bad_b1)
+    assert !nbt_predicate_matches(p_cd, component.encode_patch(pp1).view_of())
+    let pp2: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut pp2, component.KEY_CUSTOM_DATA, bad_b2)
+    assert !nbt_predicate_matches(p_cd, component.encode_patch(pp2).view_of())
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep.push_bytes([0x0Au8, 0x00u8, 0x00u8])
+    let d: u32 = 0u32
+    while d < 40u32 {
+        deep.push_bytes([0x0Au8, 0x00u8, 0x01u8, 0x78u8])
+        d += 1u32
+    }
+    let deep_v: Vec<u8> = deep.into_vec()
+    let pp3: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut pp3, component.KEY_CUSTOM_DATA, deep_v.view_of())
+    assert !nbt_predicate_matches(p_cd, component.encode_patch(pp3).view_of())
+
+    // Non-canonical unsorted two-entry MCP1 patch is rejected without trapping.
+    let uns: [u8; 46] = [0u8; 46]
+    wire.put_u32_le(mut uns, 0u64, component.PATCH_MAGIC)
+    wire.put_u16_le(mut uns, 4u64, component.PATCH_VERSION)
+    wire.put_u16_le(mut uns, 6u64, 0u16)
+    wire.put_u32_le(mut uns, 8u64, 2u32)
+    wire.put_u64_le(mut uns, 12u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+    wire.put_u16_le(mut uns, 20u64, 1u16)
+    uns[22u64] = component.ENTRY_FLAG_REMOVED
+    wire.put_u32_le(mut uns, 24u64, 0u32)
+    uns[28u64] = 'z'
+    wire.put_u64_le(mut uns, 29u64, 0x0000_0000_0000_0001u64)
+    wire.put_u16_le(mut uns, 37u64, 1u16)
+    uns[39u64] = component.ENTRY_FLAG_REMOVED
+    wire.put_u32_le(mut uns, 41u64, 0u32)
+    uns[45u64] = 'a'
+    assert !nbt_predicate_matches(ct_must_pred("!a"), uns)
+
+    // Trailing garbage byte inside `minecraft:enchantments` payload rejected.
+    let good_e: Vec<u8> = component.encode_enchantments_payload([
+        component.EnchantmentEntry { id: .Named("minecraft:sharpness"), level: 5i32 },
+    ])
+    good_e.push(0x99u8)
+    let pe: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut pe, component.KEY_ENCHANTMENTS, good_e.view_of())
+    let enc_e: Vec<u8> = component.encode_patch(pe)
+    assert !nbt_predicate_matches(p_ench, enc_e.view_of())
+}
+
+test "cards_filter_nbt_zero_alloc_budget_across_all_predicates" {
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    let id_rich: u32 = ct_must_intern(mut tbl, ct_build_rich_patch(false))
+    let preds: Vec<NbtPredicate> = Vec.new<NbtPredicate>()
+    preds.push(ct_must_pred("minecraft:damage=42"))
+    preds.push(ct_must_pred("minecraft:unbreakable=true"))
+    preds.push(ct_must_pred("minecraft:custom_name=Excalibur"))
+    preds.push(ct_must_pred("minecraft:lore.1=Forged in Marrow"))
+    preds.push(ct_must_pred("minecraft:enchantments.minecraft:sharpness=5"))
+    preds.push(ct_must_pred("minecraft:enchantments.sharpness=5"))
+    preds.push(ct_must_pred("minecraft:enchantments.16=5"))
+    preds.push(ct_must_pred("minecraft:stored_enchantments.mending=1"))
+    preds.push(ct_must_pred("marrow:energy=5000000"))
+    preds.push(ct_must_pred("marrow:fluid.FluidName=water"))
+    preds.push(ct_must_pred("minecraft:block_entity_data.id=minecraft:chest"))
+    preds.push(ct_must_pred("minecraft:custom_data.profile.deep.tag=mythic"))
+    preds.push(ct_must_pred("tier=4"))
+    preds.push(ct_must_pred("stored_enchantments.mending=1"))
+    preds.push(ct_must_pred("mymod:heat"))
+    preds.push(ct_must_pred("!minecraft:attribute_modifiers"))
+    preds.push(nbt_pred_eq_meta_id(id_rich))
+    preds.push(ct_must_pred("meta_id=0"))
+
+    let hits_rich: u64 = ct_budget_eval_preds(preds.view_of(), tbl, id_rich)
+    assert hits_rich == 17u64
+    let hits_empty: u64 = ct_budget_eval_preds(preds.view_of(), tbl, component.META_ID_EMPTY)
+    assert hits_empty == 1u64
+    let hits_missing: u64 = ct_budget_eval_preds(preds.view_of(), tbl, 9999u32)
+    assert hits_missing == 0u64
+}
+
+test "cards_sensor_and_mode_evaluates_meta_id_zero_and_tombstone" {
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    let p_rem: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.remove_key(mut p_rem, component.KEY_TRIM)
+    let id_rem: u32 = ct_must_intern(mut tbl, p_rem)
+
+    let w: LaserWorld = LaserWorld.new(4u64)
+    let p0: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let n0: u32 = LaserWorld.add_node(mut w, 0i32, p0, .Node, graph.DIR_DOWN)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(p0, graph.DIR_WEST), 0u32)
+
+    let fnbt: FilterDef = FilterDef.new(FILTER_NBT)
+    assert FilterDef.add_nbt_predicate(mut fnbt, "meta_id=0")
+    assert FilterDef.add_nbt_predicate(mut fnbt, "!minecraft:trim")
+    let fid: u32 = FilterPool.insert(mut w.filters, move fnbt)
+
+    let sen: CardConfig = CardConfig.new(CARD_ITEM)
+    sen.mode = MODE_SENSOR
+    sen.rs_channel = 2u8
+    sen.filter_id = fid
+    sen.flags = CARD_FLAG_AND_MODE
+    CardConfig.set_overclockers(mut sen, 4u8, DEFAULT_MAX_FE_TICK)
+    sen.tick_speed = 1u16
+    assert LaserWorld.set_card(mut w, n0, graph.DIR_WEST, 0u64, sen)
+
+    let k_plain: resource.ResourceKey = resource.key_new(.Item, 5u32, component.META_ID_EMPTY)
+    let k_rem: resource.ResourceKey = resource.key_new(.Item, 5u32, id_rem)
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(9u64, 64i64))
+    assert resource.Inventory.insert(mut invs[0u64], k_plain, 1i64, false) == 1i64
+    let _ = LaserWorld.step(mut w, mut invs, tbl)
+    assert LaserWorld.network_redstone(w, n0, 2u8) == 0u8
+
+    assert resource.Inventory.insert(mut invs[0u64], k_rem, 1i64, false) == 1i64
+    let _ = LaserWorld.step(mut w, mut invs, tbl)
+    assert LaserWorld.network_redstone(w, n0, 2u8) == RS_MAX_STRENGTH
+}

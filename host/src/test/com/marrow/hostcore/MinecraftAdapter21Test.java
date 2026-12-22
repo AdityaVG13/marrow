@@ -1,0 +1,2027 @@
+package com.marrow.hostcore;
+
+import com.marrow.bridge.MarrowBridge;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Array;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+
+/**
+ * Pure Java 8 standalone test suite for {@link Mc21PatchPlan} and
+ * {@link MinecraftAdapter21}.
+ *
+ * <p>Dumps the real {@code 1.21.1.mvmap} binary table via a temporary Blood
+ * dumper workspace (deleted on exit), patches every single 1.21.1 target class
+ * against {@code minecraft-1.21.1-client.jar} (resolved strictly via
+ * {@code MARROW_PRISM_DIR}, {@code APPDATA}, or {@code HOME}), and verifies
+ * them with JDK 24+ {@code java.lang.classfile.ClassFile#verify} ({@code 0}
+ * {@code VerifyError}s). Also exercises every {@link MinecraftAdapter21} hook
+ * and ABI v2 command path against a {@link SymbolTable}-bound fixture runtime.
+ */
+public final class MinecraftAdapter21Test {
+    private static final String[] MC_1211_LIB_HINTS = {
+        "com/google/guava/guava/32.1.2-jre/guava-32.1.2-jre.jar",
+        "com/google/guava/failureaccess/1.0.2/failureaccess-1.0.2.jar",
+        "com/google/guava/failureaccess/1.0.1/failureaccess-1.0.1.jar",
+        "com/mojang/authlib/6.0.54/authlib-6.0.54.jar",
+        "com/mojang/brigadier/1.3.10/brigadier-1.3.10.jar",
+        "com/mojang/datafixerupper/8.0.16/datafixerupper-8.0.16.jar",
+        "it/unimi/dsi/fastutil/8.5.12/fastutil-8.5.12.jar",
+        "org/joml/joml/1.10.5/joml-1.10.5.jar",
+        "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar",
+        "org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3.jar",
+        "org/lwjgl/lwjgl-opengl/3.3.3/lwjgl-opengl-3.3.3.jar",
+        "org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar",
+        "com/google/code/gson/gson/2.10.1/gson-2.10.1.jar",
+        "io/netty/netty-buffer/4.1.97.Final/netty-buffer-4.1.97.Final.jar",
+        "io/netty/netty-transport/4.1.97.Final/netty-transport-4.1.97.Final.jar",
+        "io/netty/netty-common/4.1.97.Final/netty-common-4.1.97.Final.jar",
+        "io/netty/netty-codec/4.1.97.Final/netty-codec-4.1.97.Final.jar",
+        "org/apache/commons/commons-lang3/3.14.0/commons-lang3-3.14.0.jar"
+    };
+
+    private static int passed;
+    private static int failed;
+
+    private MinecraftAdapter21Test() {}
+
+    public static void main(String[] args) throws Exception {
+        Path explicitMvmap = null;
+        boolean requireReal = "1".equals(System.getenv("MARROW_REQUIRE_MC21"));
+        for (int i = 0; i < args.length; i++) {
+            if ("--mvmap".equals(args[i]) && i + 1 < args.length) {
+                explicitMvmap = Paths.get(args[++i]);
+            } else if ("--require-real".equals(args[i])) {
+                requireReal = true;
+            }
+        }
+
+        Path repoRoot = findRepoRoot();
+        testStaticHygiene(repoRoot);
+        testEmptyMvmapFailsClosed();
+        testStaticHelpers();
+        testAdapterRuntimeIntegration();
+        testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
+
+        System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
+        if (failed > 0) {
+            System.exit(1);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Static hygiene (zero em dashes, zero obfuscated literals in main code)
+    // -------------------------------------------------------------------------
+
+    private static void testStaticHygiene(Path repoRoot) throws IOException {
+        if (repoRoot == null) {
+            return;
+        }
+        String[] files = {
+            "host/src/main/java/com/marrow/hostcore/Mc21PatchPlan.java",
+            "host/src/main/java/com/marrow/hostcore/MinecraftAdapter21.java"
+        };
+        String[] forbiddenLiterals = {
+            "\"aur\"", "\"arr\"", "\"aru\"", "\"fgo\"", "\"gex\"",
+            "\"fgp\"", "\"fgn\"", "\"fhy\"", "\"azx\"", "\"dte\"",
+            "\"gst\"", "\"aqu\"", "\"aqv\"", "\"aqw\"", "\"ger\"",
+            "\"fam\"", "\"ezv\"", "\"ges\""
+        };
+        for (String rel : files) {
+            Path p = repoRoot.resolve(rel);
+            check(Files.isRegularFile(p), "exists: " + rel);
+            String src = new String(Files.readAllBytes(p), StandardCharsets.UTF_8);
+            check(src.indexOf('\u2014') < 0, rel + " has no em dash");
+            String forbiddenCatch = "catch (Throwable " + "ignored)";
+            check(!src.contains(forbiddenCatch), rel + " has no silent " + forbiddenCatch);
+            check(!src.contains(":\\Users\\"), rel + " has no hardcoded user path");
+            for (String lit : forbiddenLiterals) {
+                check(!src.contains(lit), rel + " has no inline obfuscated literal " + lit);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Empty MVMAP fails closed (no silent fallback to obfuscated names)
+    // -------------------------------------------------------------------------
+
+    private static void testEmptyMvmapFailsClosed() throws IOException {
+        byte[] empty = buildMvmap(SymbolTable.MC_1_21_1, Collections.<RawEntry>emptyList());
+        SymbolTable st = SymbolTable.parse(empty);
+        HostDiagRing diag = new HostDiagRing();
+        Mc21PatchPlan plan = Mc21PatchPlan.resolve(st, true, false, diag);
+        checkEq(0, plan.targetClassCount(), "empty MVMAP targets 0 classes");
+        checkEq(0, plan.totalHooks(), "empty MVMAP resolves 0 hooks");
+        check(plan.hasMissingRequired(), "empty MVMAP reports missing required hooks");
+        check(plan.unresolvedRequired().size() >= 25, "empty MVMAP lists all missing required hooks");
+        check(diag.totalRecorded() > 0L, "empty MVMAP logs unresolved entries to HostDiagRing");
+    }
+
+    private static void testStaticHelpers() {
+        checkEq(0, MinecraftAdapter21.encodeDimId(null), "dim null -> 0");
+        checkEq(0, MinecraftAdapter21.encodeDimId("minecraft:overworld"), "dim overworld -> 0");
+        checkEq(-1, MinecraftAdapter21.encodeDimId("minecraft:the_nether"), "dim nether -> -1");
+        checkEq(1, MinecraftAdapter21.encodeDimId("minecraft:the_end"), "dim end -> 1");
+        checkEq((int) Xxh64.hash("marrow:void"), MinecraftAdapter21.encodeDimId("marrow:void"), "dim custom hash");
+
+        checkEq(RenderFrameSync.EYE_IN_AIR, MinecraftAdapter21.mapFogType(null), "fog null -> air");
+        checkEq(RenderFrameSync.EYE_IN_AIR, MinecraftAdapter21.mapFogType(FakeFogType.NONE), "fog NONE -> air");
+        checkEq(RenderFrameSync.EYE_IN_WATER, MinecraftAdapter21.mapFogType(FakeFogType.WATER), "fog WATER -> water");
+        checkEq(RenderFrameSync.EYE_IN_LAVA, MinecraftAdapter21.mapFogType(FakeFogType.LAVA), "fog LAVA -> lava");
+        checkEq(RenderFrameSync.EYE_IN_POWDER_SNOW, MinecraftAdapter21.mapFogType(FakeFogType.POWDER_SNOW),
+            "fog POWDER_SNOW -> powder snow");
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Real Blood-dumped 1.21.1.mvmap + minecraft-1.21.1-client.jar verify
+    // -------------------------------------------------------------------------
+
+    private static void testRealMvmapAndJarVerification(
+        Path repoRoot, Path explicitMvmap, boolean requireReal
+    ) throws Exception {
+        byte[] rawMvmap;
+        if (explicitMvmap != null) {
+            rawMvmap = Files.readAllBytes(explicitMvmap);
+            System.out.println("[MinecraftAdapter21Test] loaded explicit MVMAP: " + explicitMvmap
+                + " (" + rawMvmap.length + " B)");
+        } else {
+            Path bloodExe = findBloodExecutable(repoRoot);
+            if (repoRoot == null || bloodExe == null) {
+                String msg = "real 1.21.1.mvmap dump unavailable (repoRoot=" + repoRoot + ", blood=" + bloodExe + ")";
+                if (requireReal) {
+                    check(false, msg);
+                } else {
+                    System.out.println("[MinecraftAdapter21Test] SKIP: " + msg);
+                }
+                return;
+            }
+            rawMvmap = dumpRealMvmapViaTempBlood(repoRoot, bloodExe);
+            System.out.println("[MinecraftAdapter21Test] dumped real 1.21.1.mvmap via temp Blood dumper: "
+                + rawMvmap.length + " B (temp dir deleted)");
+        }
+
+        SymbolTable rawTable = SymbolTable.parse(rawMvmap);
+        checkEq(SymbolTable.MC_1_21_1, rawTable.mcCode(), "real MVMAP mcCode == 12101");
+        check(!rawTable.isIdentityMode(), "real 1.21.1 MVMAP is obfuscated (not identity)");
+        check(rawTable.classCount() >= 100, "real 1.21.1 classCount >= 100: " + rawTable.classCount());
+        check(rawTable.fieldCount() >= 70, "real 1.21.1 fieldCount >= 70: " + rawTable.fieldCount());
+        check(rawTable.methodCount() >= 200, "real 1.21.1 methodCount >= 200: " + rawTable.methodCount());
+
+        // HJ-02 regression checks: PlayerList -> aur, ServerCommonPacketListenerImpl -> arr.
+        checkEq("aur", rawTable.findClass(Mc21PatchPlan.MOJANG_PLAYER_LIST), "HJ-02 PlayerList -> aur");
+        checkEq("arr", rawTable.findClass(Mc21PatchPlan.MOJANG_SERVER_COMMON_PACKET_LISTENER),
+            "HJ-02 ServerCommonPacketListenerImpl -> arr");
+        SymbolTable.Entry placeNew = rawTable.findMethod(
+            Mc21PatchPlan.MOJANG_PLAYER_LIST,
+            "placeNewPlayer",
+            "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V");
+        check(placeNew != null && "a".equals(placeNew.name()) && "(Lvt;Laqv;Larj;)V".equals(placeNew.desc()),
+            "HJ-02 PlayerList.placeNewPlayer -> aur.a(Lvt;Laqv;Larj;)V");
+        SymbolTable.Entry removePl = rawTable.findMethod(
+            Mc21PatchPlan.MOJANG_PLAYER_LIST,
+            "remove",
+            "(Lnet/minecraft/server/level/ServerPlayer;)V");
+        check(removePl != null && "c".equals(removePl.name()) && "(Laqv;)V".equals(removePl.desc()),
+            "HJ-02 PlayerList.remove -> aur.c(Laqv;)V");
+        SymbolTable.Entry customPayload = rawTable.findMethod(
+            Mc21PatchPlan.MOJANG_SERVER_COMMON_PACKET_LISTENER,
+            "handleCustomPayload",
+            "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V");
+        check(customPayload != null && "a".equals(customPayload.name()) && "(Laab;)V".equals(customPayload.desc()),
+            "HJ-02 ServerCommonPacketListenerImpl.handleCustomPayload -> arr.a(Laab;)V");
+
+        // Resolve plan directly from raw Blood-dumped 1.21.1.mvmap: zero missing required hooks.
+        HostDiagRing rawDiag = new HostDiagRing();
+        Mc21PatchPlan rawPlan = Mc21PatchPlan.resolve(rawTable, false, false, rawDiag);
+        check(!rawPlan.hasMissingRequired(),
+            "raw 1.21.1.mvmap has 0 unresolved required hooks"
+                + (rawPlan.hasMissingRequired() ? ": " + rawPlan.unresolvedRequired() : ""));
+        check(rawPlan.targetsClass("aur"), "raw plan targets aur (PlayerList)");
+        check(rawPlan.targetsClass("arr"), "raw plan targets arr (ServerCommonPacketListenerImpl)");
+        checkEq("aur", rawPlan.runtimeClassName(Mc21PatchPlan.MOJANG_PLAYER_LIST), "raw plan runtimeClassName PlayerList");
+        checkEq("arr", rawPlan.runtimeClassName(Mc21PatchPlan.MOJANG_SERVER_COMMON_PACKET_LISTENER),
+            "raw plan runtimeClassName ServerCommonPacketListenerImpl");
+
+        // Overlay javap-verified entries for Vessel AOT, renderSectionLayer, and Window.<init>/onFramebufferResize
+        // when absent from the base MVMAP table (preserving any entry already shipped in builtin.blood).
+        byte[] fullMvmap = overlayMissingEntries(rawMvmap, buildOverlayEntries());
+        SymbolTable fullTable = SymbolTable.parse(fullMvmap);
+        HostDiagRing fullDiag = new HostDiagRing();
+        Mc21PatchPlan fullPlan = Mc21PatchPlan.resolve(fullTable, true, false, fullDiag);
+        check(!fullPlan.hasMissingRequired(),
+            "full plan 0 unresolved required" + (fullPlan.hasMissingRequired() ? ": " + fullPlan.unresolvedRequired() : ""));
+        check(fullPlan.unresolvedOptional().isEmpty(),
+            "full plan 0 unresolved optional"
+                + (fullPlan.unresolvedOptional().isEmpty() ? "" : ": " + fullPlan.unresolvedOptional()));
+
+        String[] expectedRuntimeClasses = {
+            "fgo", "gex", "ges", "ezv", "fhy", "fod", "fgn", "fgp", "fam", "ger",
+            "net/minecraft/server/MinecraftServer", "aqu", "fzf",
+            "aur", "arr", "aqw", "cso", "eu", "lt",
+            "gst", "azx", "dte"
+        };
+        for (String cls : expectedRuntimeClasses) {
+            check(fullPlan.targetsClass(cls), "full plan targets " + cls);
+        }
+
+        // Dedicated server plan excludes all client-only classes while keeping server + shared classes.
+        Mc21PatchPlan srvPlan = Mc21PatchPlan.resolve(fullTable, false, true, new HostDiagRing());
+        check(!srvPlan.hasMissingRequired(), "dedicated server plan 0 unresolved required");
+        check(srvPlan.targetsClass("aur") && srvPlan.targetsClass("arr")
+            && srvPlan.targetsClass("net/minecraft/server/MinecraftServer")
+            && srvPlan.targetsClass("aqu") && srvPlan.targetsClass("aqw")
+            && srvPlan.targetsClass("azx") && srvPlan.targetsClass("dte"),
+            "dedicated server plan retains server/shared targets");
+        check(!srvPlan.targetsClass("fgo") && !srvPlan.targetsClass("gex")
+            && !srvPlan.targetsClass("fgn") && !srvPlan.targetsClass("fgp")
+            && !srvPlan.targetsClass("fam") && !srvPlan.targetsClass("gst"),
+            "dedicated server plan omits client-only targets");
+
+        // Locate minecraft-1.21.1-client.jar via MARROW_PRISM_DIR / APPDATA / HOME.
+        Path prismDir = findPrismDir();
+        Path mcJar = prismDir != null
+            ? prismDir.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+                .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar")
+            : null;
+        if (mcJar == null || !Files.isRegularFile(mcJar)) {
+            String msg = "minecraft-1.21.1-client.jar not found via MARROW_PRISM_DIR/APPDATA/HOME (prismDir=" + prismDir + ")";
+            if (requireReal) {
+                check(false, msg);
+            } else {
+                System.out.println("[MinecraftAdapter21Test] SKIP JAR verify: " + msg);
+            }
+            return;
+        }
+
+        List<Path> hierarchyJars = new ArrayList<Path>();
+        hierarchyJars.add(mcJar);
+        Path libsDir = prismDir.resolve("libraries");
+        for (String rel : MC_1211_LIB_HINTS) {
+            Path p = libsDir.resolve(rel.replace('/', File.separatorChar));
+            if (Files.isRegularFile(p)) {
+                hierarchyJars.add(p);
+            }
+        }
+
+        Verifier24 verifier = Verifier24.create(hierarchyJars);
+        check(verifier != null, "JDK 24+ ClassFile verifier active");
+        Path cacheTmp = Files.createTempDirectory("marrow-mc21-cache-");
+        try {
+            byte[] agentHash = Blake3.hash("marrow-agent-test".getBytes(StandardCharsets.UTF_8));
+            TransformCache cache = new TransformCache(cacheTmp, agentHash, fullTable.imageHash(), fullDiag);
+            Mc21PatchPlan.PlanTransformer transformer = fullPlan.toClassFileTransformer(cache, fullDiag);
+
+            try (JarFile jf = new JarFile(mcJar.toFile())) {
+                int patchedClasses = 0;
+                int verifiedClasses = 0;
+                for (Mc21PatchPlan.ClassPlan cp : fullPlan.classPlans()) {
+                    String rt = cp.runtimeOwner();
+                    JarEntry je = jf.getJarEntry(rt + ".class");
+                    check(je != null, "jar contains " + rt + ".class (" + cp.mojangOwner() + ")");
+                    if (je == null) {
+                        continue;
+                    }
+                    byte[] orig = readEntry(jf, je);
+                    byte[] patched = transformer.transform(null, rt, null, null, orig);
+                    check(patched != null && patched.length != orig.length,
+                        "patched " + rt + " (" + cp.mojangOwner() + "): "
+                            + orig.length + " -> " + (patched == null ? -1 : patched.length) + " B");
+                    if (patched == null) {
+                        continue;
+                    }
+                    patchedClasses++;
+
+                    // Confirm every individual hook in ClassPlan matched (patching with just that hook returns non-null).
+                    for (Mc21PatchPlan.ResolvedHook rh : cp.hooks()) {
+                        byte[] single = ClassFilePatcherV2.patch(orig, Collections.singletonList(rh.hook()));
+                        check(single != null, "single hook matched: " + rh);
+                    }
+
+                    // Confirm TransformCache hit on second transform produces identical bytes.
+                    byte[] cached = transformer.transform(null, rt, null, null, orig);
+                    check(Arrays.equals(patched, cached), "TransformCache hit identical for " + rt);
+
+                    if (verifier != null) {
+                        List<VerifyError> errs = verifier.verify(patched);
+                        check(errs.isEmpty(), "ClassFile.verify(" + rt + " / " + cp.mojangOwner() + ")"
+                            + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+                        if (errs.isEmpty()) {
+                            verifiedClasses++;
+                        }
+                    }
+                }
+                checkEq(0L, transformer.errorCount(), "PlanTransformer errorCount == 0");
+                checkEq(fullPlan.targetClassCount(), patchedClasses, "every planned 1.21.1 class patched");
+                if (verifier != null) {
+                    checkEq(patchedClasses, verifiedClasses, "every patched 1.21.1 class passed ClassFile.verify");
+                }
+                System.out.println("[MinecraftAdapter21Test] verified " + verifiedClasses + "/" + patchedClasses
+                    + " patched 1.21.1 classes (" + fullPlan.totalHooks() + " hooks, hierarchyJars="
+                    + hierarchyJars.size() + ") -> 0 VerifyErrors");
+
+                // Also verify the raw (un-overlaid) plan patches aur, arr, and all required targets cleanly.
+                for (Mc21PatchPlan.ClassPlan cp : rawPlan.classPlans()) {
+                    JarEntry je = jf.getJarEntry(cp.runtimeOwner() + ".class");
+                    check(je != null, "raw jar contains " + cp.runtimeOwner());
+                    if (je == null) {
+                        continue;
+                    }
+                    byte[] patched = cp.patch(readEntry(jf, je));
+                    check(patched != null, "raw plan patched " + cp.runtimeOwner());
+                    if (patched != null && verifier != null) {
+                        List<VerifyError> errs = verifier.verify(patched);
+                        check(errs.isEmpty(), "raw ClassFile.verify(" + cp.runtimeOwner() + ")"
+                            + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+                    }
+                }
+            }
+        } finally {
+            if (verifier != null) {
+                verifier.close();
+            }
+            deleteRecursive(cacheTmp);
+        }
+    }
+
+    private static List<RawEntry> buildOverlayEntries() {
+        List<RawEntry> out = new ArrayList<RawEntry>();
+        out.add(rawClass(Mc21PatchPlan.MOJANG_MODEL_MANAGER, "gst"));
+        out.add(rawClass(Mc21PatchPlan.MOJANG_MODEL_MANAGER_RELOAD_STATE, "gst$a"));
+        out.add(rawClass(Mc21PatchPlan.MOJANG_PROFILER_FILLER, "bnf"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_MODEL_MANAGER,
+            "apply",
+            "(Lnet/minecraft/client/resources/model/ModelManager$ReloadState;Lnet/minecraft/util/profiling/ProfilerFiller;)V",
+            "a",
+            "(Lgst$a;Lbnf;)V"));
+        out.add(rawClass(Mc21PatchPlan.MOJANG_DATA_FIXERS, "azx"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_DATA_FIXERS,
+            "createFixerUpper",
+            "()Lcom/mojang/datafixers/DataFixerBuilder$Result;",
+            "b",
+            "()Lcom/mojang/datafixers/DataFixerBuilder$Result;"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_DATA_FIXERS,
+            "optimize",
+            "(Ljava/util/Set;)Ljava/util/concurrent/CompletableFuture;",
+            "a",
+            "(Ljava/util/Set;)Ljava/util/concurrent/CompletableFuture;"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_STATE_HOLDER,
+            "populateNeighbours",
+            "(Ljava/util/Map;)V",
+            "a",
+            "(Ljava/util/Map;)V"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_LEVEL_RENDERER,
+            "renderSectionLayer",
+            "(Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V",
+            "a",
+            "(Lgfh;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V"));
+        out.add(rawClass(Mc21PatchPlan.MOJANG_WINDOW_EVENT_HANDLER, "fan"));
+        out.add(rawClass(Mc21PatchPlan.MOJANG_SCREEN_MANAGER, "fak"));
+        out.add(rawClass(Mc21PatchPlan.MOJANG_DISPLAY_DATA, "faa"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_WINDOW,
+            "<init>",
+            "(Lcom/mojang/blaze3d/platform/WindowEventHandler;Lcom/mojang/blaze3d/platform/ScreenManager;Lcom/mojang/blaze3d/platform/DisplayData;Ljava/lang/String;Ljava/lang/String;)V",
+            "<init>",
+            "(Lfan;Lfak;Lfaa;Ljava/lang/String;Ljava/lang/String;)V"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_WINDOW,
+            "onFramebufferResize",
+            "(JII)V",
+            "b",
+            "(JII)V"));
+        return out;
+    }
+
+    private static byte[] dumpRealMvmapViaTempBlood(Path repoRoot, Path bloodExe) throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-mc21-dump-");
+        try {
+            Path dbDir = tmp.resolve("db");
+            Path dumperDir = tmp.resolve("dumper");
+            Files.createDirectories(dbDir);
+            Files.createDirectories(dumperDir);
+            String[] pkgs = { "prim", "wire", "text", "mappings" };
+            for (String pkg : pkgs) {
+                copyTree(repoRoot.resolve("packages").resolve("core").resolve(pkg), tmp.resolve(pkg));
+            }
+            Files.write(tmp.resolve("workspace.blood"),
+                ("Workspace {\n    members: [\"prim\", \"wire\", \"text\", \"mappings\", \"dumper\"]\n}\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            Files.write(dumperDir.resolve("package.blood"),
+                ("Package {\n    name: \"dumper\"\n    caps: [.Fs, .Stdio]\n"
+                    + "    deps: [\n        Dep { name: \"mappings\", caps: [] },\n    ]\n}\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            Files.write(dumperDir.resolve("main.blood"),
+                ("namespace dumper\n\n"
+                    + "pub fn main() -> u8 {\n"
+                    + "    provide {\n"
+                    + "        std.sys.SystemFs,\n"
+                    + "        std.sys.SystemStdio,\n"
+                    + "    } {\n"
+                    + "        let data: Vec<u8> = mappings.builtin_mvmap_1_21_1()\n"
+                    + "        try {\n"
+                    + "            std.sys.Fs.write_atomic(\"1.21.1.mvmap\", data.view_of())?\n"
+                    + "            0u8\n"
+                    + "        } catch {\n"
+                    + "            std.sys.IoError { .. } => 1u8,\n"
+                    + "        }\n"
+                    + "    }\n"
+                    + "}\n").getBytes(StandardCharsets.UTF_8));
+
+            boolean isWin = System.getProperty("os.name", "").toLowerCase().contains("win");
+            Path outBin = tmp.resolve(isWin ? "dumper.exe" : "dumper");
+            runProcess(tmp, 120, bloodExe.toString(), "--db", dbDir.toString(),
+                "build", "dumper.main", "--dev", "-o", outBin.toString());
+            runProcess(tmp, 30, outBin.toString());
+            Path outMap = tmp.resolve("1.21.1.mvmap");
+            if (!Files.isRegularFile(outMap)) {
+                throw new IOException("Temp Blood dumper did not emit 1.21.1.mvmap");
+            }
+            return Files.readAllBytes(outMap);
+        } finally {
+            deleteRecursive(tmp);
+        }
+    }
+
+    private static void runProcess(Path workdir, int timeoutSec, String... cmd) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(workdir.toFile());
+        pb.redirectErrorStream(true);
+        Process proc = pb.start();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (InputStream in = proc.getInputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        boolean finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS);
+        if (!finished) {
+            proc.destroyForcibly();
+            throw new IOException("Process timed out (" + timeoutSec + "s): " + Arrays.toString(cmd)
+                + "\n" + new String(out.toByteArray(), StandardCharsets.UTF_8));
+        }
+        if (proc.exitValue() != 0) {
+            throw new IOException("Process exited " + proc.exitValue() + ": " + Arrays.toString(cmd)
+                + "\n" + new String(out.toByteArray(), StandardCharsets.UTF_8));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. MinecraftAdapter21 integration tests with SymbolTable-bound fakes
+    // -------------------------------------------------------------------------
+
+    private static void testAdapterRuntimeIntegration() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-ad21-rt-");
+        MarrowBridge.resetErrorsForTest();
+        try {
+            MockBackend backend = new MockBackend();
+            backend.hooksMask = HostAbi.HOOK_INIT | HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_SERVER_TICK
+                | HostAbi.HOOK_FRAME_BEGIN | HostAbi.HOOK_WORLD_POST | HostAbi.HOOK_HUD_2D
+                | HostAbi.HOOK_FRAME_END | HostAbi.HOOK_INPUT | HostAbi.HOOK_PLAYER_JOIN
+                | HostAbi.HOOK_PLAYER_LEAVE | HostAbi.HOOK_NET_C2S | HostAbi.HOOK_BLOCK_BREAK
+                | HostAbi.HOOK_BLOCK_PLACE | HostAbi.HOOK_BLOCK_INTERACT | HostAbi.HOOK_CHUNK_LOAD
+                | HostAbi.HOOK_CHUNK_UNLOAD | HostAbi.HOOK_WORLD_LOAD | HostAbi.HOOK_WORLD_SAVE
+                | HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_TERRAIN_REBUILD
+                | HostAbi.HOOK_WORLD_RENDER_INSTANCED;
+            HostCoreRuntime rt = new HostCoreRuntime(backend, tmp, HostAbi.MC_1_21_1, true, false, false);
+            rt.loadMappings(buildFakeMvmap());
+            rt.init();
+
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            ad.install();
+            try {
+                // Prepare fake 1.21.1 client world.
+                FakeMc mc = new FakeMc();
+                mc.window.handle = 0x1234L;
+                mc.window.w = 1920;
+                mc.window.h = 1080;
+                mc.window.sw = 960;
+                mc.window.sh = 540;
+                mc.window.scale = 2.0d;
+                mc.rt.h = 7;
+                mc.rt.colorTex = 11;
+                mc.rt.depthTex = 12;
+                mc.tm.textures.put("minecraft:textures/atlas/blocks.png", new FakeTex(42));
+                mc.j.lt.d = new FakeTex(55);
+                mc.j.depthFar = 512.0f;
+                mc.j.cam.pos = new FakeVec3(10.5d, 64.25d, -3.75d);
+                mc.j.cam.pitch = -15.0f;
+                mc.j.cam.yaw = 90.0f;
+                mc.j.cam.fog = FakeFogType.WATER;
+                mc.r.dayTime = 6000L;
+                mc.r.rain = 0.5f;
+                mc.r.thunder = 0.25f;
+                mc.r.dimKey = new FakeRk(new FakeRl("minecraft:overworld"));
+                mc.r.clientSide = true;
+                mc.s = new FakePlayer(1, UUID.randomUUID(), "Local", mc.r, 10.5d, 64.0d, -3.75d, 90.0f, -15.0f, 0);
+                mc.s.health = 18.5f;
+
+                MarrowBridge.onInit(mc, HostAbi.MC_1_21_1);
+                MarrowBridge.onFrameBegin(mc);
+
+                OffHeapRegion hf = rt.hostFrame();
+                checkEq(7, hf.getInt(HostAbi.HF_MAIN_FBO_ID), "HF_MAIN_FBO_ID == 7");
+                checkEq(11, hf.getInt(HostAbi.HF_MAIN_COLOR_TEX), "HF_MAIN_COLOR_TEX == 11");
+                checkEq(12, hf.getInt(HostAbi.HF_MAIN_DEPTH_TEX), "HF_MAIN_DEPTH_TEX == 12");
+                checkEq(42, hf.getInt(HostAbi.HF_TERRAIN_ATLAS_TEX), "HF_TERRAIN_ATLAS_TEX == 42");
+                checkEq(55, hf.getInt(HostAbi.HF_LIGHTMAP_TEX_ID), "HF_LIGHTMAP_TEX_ID == 55");
+                checkEq(RenderFrameSync.EYE_IN_WATER, hf.getInt(HostAbi.HF_EYE_IN_WATER), "HF_EYE_IN_WATER == WATER");
+                checkEq(512.0f, hf.getFloat(HostAbi.HF_DEPTH_FAR), "HF_DEPTH_FAR == 512");
+                checkEq(1920, hf.getInt(HostAbi.HF_FB_WIDTH), "HF_FB_WIDTH == 1920");
+                checkEq(1080, hf.getInt(HostAbi.HF_FB_HEIGHT), "HF_FB_HEIGHT == 1080");
+                checkEq(6000L, hf.getLong(HostAbi.HF_WORLD_TIME_TICKS), "HF_WORLD_TIME_TICKS == 6000");
+                checkEq(18.5f, hf.getFloat(HostAbi.HF_PLAYER_HEALTH), "HF_PLAYER_HEALTH == 18.5");
+                checkEq(1L, hf.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY), "HF_LOCAL_PLAYER_ENTITY == 1");
+                checkEq(10.5d, hf.getDouble(HostAbi.HF_CAM_POS), "HF_CAM_POS.x");
+                checkEq(64.25d, hf.getDouble(HostAbi.HF_CAM_POS + 8L), "HF_CAM_POS.y");
+                checkEq(-3.75d, hf.getDouble(HostAbi.HF_CAM_POS + 16L), "HF_CAM_POS.z");
+                checkEq(90.0f, hf.getFloat(HostAbi.HF_CAM_YAW), "HF_CAM_YAW");
+                checkEq(-15.0f, hf.getFloat(HostAbi.HF_CAM_PITCH), "HF_CAM_PITCH");
+
+                // Switch fog type to LAVA and check update on next frame.
+                mc.j.cam.fog = FakeFogType.LAVA;
+                MarrowBridge.onFrameBegin(mc);
+                checkEq(RenderFrameSync.EYE_IN_LAVA, hf.getInt(HostAbi.HF_EYE_IN_WATER), "HF_EYE_IN_WATER == LAVA");
+
+                // World matrices + inverse + OUT_CAMERA_OVERRIDE + OUT_SET_ANGLES.
+                FakeMat4 mv = FakeMat4.translation(2.0f, 3.0f, 4.0f);
+                FakeMat4 proj = FakeMat4.identity();
+                backend.onDispatch = new MockBackend.DispatchCallback() {
+                    @Override
+                    public int onDispatch(OffHeapRegion frame, long hookBit) {
+                        if (hookBit == HostAbi.HOOK_WORLD_POST) {
+                            frame.putInt(HostAbi.HF_OUT_FREECAM_ACTIVE, 1);
+                            frame.putDouble(HostAbi.HF_OUT_FREECAM_POS, 100.0d);
+                            frame.putDouble(HostAbi.HF_OUT_FREECAM_POS + 8L, 80.0d);
+                            frame.putDouble(HostAbi.HF_OUT_FREECAM_POS + 16L, -50.0d);
+                            frame.putFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH, 45.0f);
+                            frame.putFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH + 4L, 20.0f);
+                            frame.putInt(HostAbi.HF_OUT_FLAGS, HostAbi.OUT_CAMERA_OVERRIDE | HostAbi.OUT_SET_ANGLES);
+                            return HostAbi.OUT_CAMERA_OVERRIDE | HostAbi.OUT_SET_ANGLES;
+                        }
+                        return backend.nextOutFlags;
+                    }
+                };
+                MarrowBridge.onWorldPost(mc.f, mv, proj, HostAbi.MC_1_21_1);
+                checkEq(2.0f, hf.getFloat(HostAbi.HF_GBUFFER_MV + 12L * 4L), "HF_GBUFFER_MV tx == 2");
+                checkEq(-2.0f, hf.getFloat(HostAbi.HF_GBUFFER_MV_INV + 12L * 4L), "HF_GBUFFER_MV_INV tx == -2");
+                checkEq(100.0d, mc.j.cam.setX, "OUT_CAMERA_OVERRIDE setPosition.x");
+                checkEq(80.0d, mc.j.cam.setY, "OUT_CAMERA_OVERRIDE setPosition.y");
+                checkEq(-50.0d, mc.j.cam.setZ, "OUT_CAMERA_OVERRIDE setPosition.z");
+                checkEq(45.0f, mc.j.cam.setYaw, "OUT_CAMERA_OVERRIDE setRotation yaw (yRot)");
+                checkEq(20.0f, mc.j.cam.setPitch, "OUT_CAMERA_OVERRIDE setRotation pitch (xRot)");
+                checkEq(45.0f, mc.s.yaw, "OUT_SET_ANGLES player yaw");
+                checkEq(20.0f, mc.s.pitch, "OUT_SET_ANGLES player pitch");
+                backend.onDispatch = null;
+                hf.putInt(HostAbi.HF_OUT_FLAGS, 0);
+                hf.putInt(HostAbi.HF_OUT_FREECAM_ACTIVE, 0);
+
+                // Input: EV_CHAR, EV_SCROLL, EV_KEY, EV_MOUSE_BTN, foreign window ignored.
+                check(!ad.onChar(0x1234L, 'A', InputDpiNormalizer.MOD_SHIFT), "onChar 'A' pass-through");
+                check(!ad.onChar(0x1234L, 0x0A, 0), "onChar control rejected");
+                check(!ad.onChar(0x1234L, 0xD800, 0), "onChar surrogate rejected");
+                check(!ad.onChar(0x9999L, 'B', 0), "onChar foreign window ignored");
+                backend.nextOutFlags = HostAbi.OUT_CANCEL_EVENT;
+                check(ad.onScroll(0x1234L, 0.5d, -1.5d), "onScroll vetoed on OUT_CANCEL_EVENT");
+                check(!ad.onScroll(0x1234L, 0.0d, 0.0d), "onScroll zero delta dropped");
+                check(!ad.onScroll(0x1234L, Double.NaN, 1.0d), "onScroll NaN dropped");
+                check(ad.onKey(0x1234L, InputDpiNormalizer.KEY_ESCAPE, 1, InputDpiNormalizer.KEY_ACTION_PRESS, 0),
+                    "Escape press vetoed when consumed");
+                backend.nextOutFlags = 0;
+                check(ad.onKey(0x1234L, InputDpiNormalizer.KEY_ESCAPE, 1, InputDpiNormalizer.KEY_ACTION_REPEAT, 0),
+                    "Escape repeat stays suppressed until release");
+                check(!ad.onKey(0x1234L, InputDpiNormalizer.KEY_ESCAPE, 1, InputDpiNormalizer.KEY_ACTION_RELEASE, 0),
+                    "Escape release clears suppression");
+                ad.onMouseMove(0x1234L, 100.0d, 200.0d);
+                checkEq(200.0f, hf.getFloat(HostAbi.HF_MOUSE_X), "mouse X scaled 2x HiDPI");
+                checkEq(400.0f, hf.getFloat(HostAbi.HF_MOUSE_Y), "mouse Y scaled 2x HiDPI");
+
+                List<int[]> clientEvents = drainEvents(rt.rings().clientEvent);
+                check(clientEvents.size() >= 2, "clientEvent ring received EV_CHAR + EV_SCROLL");
+                checkEq(HostAbi.EV_CHAR, clientEvents.get(0)[0], "event[0] EV_CHAR");
+                checkEq((int) 'A', clientEvents.get(0)[2], "event[0] codepoint 'A'");
+                checkEq(HostAbi.EV_SCROLL, clientEvents.get(1)[0], "event[1] EV_SCROLL");
+                checkEq(Float.floatToIntBits(0.5f), clientEvents.get(1)[2], "event[1] scroll dx=0.5");
+                checkEq(Float.floatToIntBits(-1.5f), clientEvents.get(1)[3], "event[1] scroll dy=-1.5");
+
+                // Terrain draw HEAD_VETO & setSectionDirty.
+                backend.nextOutFlags = 0;
+                check(!ad.onTerrainDraw(mc.f, "solid", 0, 0, 0, mv, proj, HostAbi.MC_1_21_1),
+                    "onTerrainDraw false without cancel");
+                backend.nextOutFlags = HostAbi.OUT_CANCEL_EVENT;
+                check(ad.onTerrainDraw(mc.f, "solid", 0, 0, 0, mv, proj, HostAbi.MC_1_21_1),
+                    "onTerrainDraw true on OUT_CANCEL_EVENT");
+                backend.nextOutFlags = 0;
+                ad.onSectionDirty(mc.f, 3, -1, 5, HostAbi.MC_1_21_1);
+                checkEq(1L, ad.dirtySectionEvents(), "onSectionDirty increments counter");
+                checkEq(1, hf.getInt(HostAbi.HF_CHUNK_DIRTY), "onSectionDirty sets HF_CHUNK_DIRTY");
+
+                // FogRenderer override.
+                FakeFog.d = 0.0f; FakeFog.e = 0.0f; FakeFog.f = 0.0f;
+                MarrowBridge.setFogOverride(0xFF8000FF);
+                MarrowBridge.onFogColor(mc.j.cam);
+                checkEq(1.0f, FakeFog.d, "FogRenderer.fogRed blended to 1.0");
+                check(FakeFog.e > 0.49f && FakeFog.e < 0.51f, "FogRenderer.fogGreen blended to ~0.5");
+                checkEq(0.0f, FakeFog.f, "FogRenderer.fogBlue blended to 0.0");
+                MarrowBridge.setFogOverride(0);
+
+                // Multi-player PlayerInvSync + onNetC2S.
+                FakeItem diamond = new FakeItem("minecraft:diamond");
+                FakeItem iron = new FakeItem("minecraft:iron_ingot");
+                FakeReg.ITEM.register("minecraft:diamond", diamond);
+                FakeReg.ITEM.register("minecraft:iron_ingot", iron);
+                long diamondHash = Xxh64.hash("minecraft:diamond");
+                long ironHash = Xxh64.hash("minecraft:iron_ingot");
+
+                FakeLevel ow = new FakeLevel("minecraft:overworld", false);
+                FakeLevel nether = new FakeLevel("minecraft:the_nether", false);
+                FakeLevel end = new FakeLevel("minecraft:the_end", false);
+                FakeSrv srv = new FakeSrv(ow, Arrays.asList(ow, nether, end));
+                FakePlayer p1 = new FakePlayer(101, new UUID(1L, 2L), "Alice", ow, 1, 64, 2, 10, 5, 0);
+                FakePlayer p2 = new FakePlayer(202, new UUID(3L, 4L), "Bob", nether, 5, 70, 6, 20, -5, 1);
+                p1.inv.set(0, new FakeStack(diamond, 8));
+                p2.inv.set(0, new FakeStack(iron, 3));
+                srv.plist.players.add(p1);
+                srv.plist.players.add(p2);
+
+                MarrowBridge.onPlayerJoin(p1);
+                MarrowBridge.onPlayerJoin(p2);
+                MarrowBridge.onServerTick(srv);
+                checkEq(2, rt.playerInvSync().playerCount(), "2 players tracked in PlayerInvSync");
+                checkEq(diamondHash, rt.playerInvSync().getSlot(101L, 0).itemHash(), "p1 slot 0 == diamond");
+                checkEq(ironHash, rt.playerInvSync().getSlot(202L, 0).itemHash(), "p2 slot 0 == iron");
+                checkEq(-1, rt.playerInvSync().getPlayerHeader(202L).dim(), "p2 dim == -1 (nether)");
+
+                // Mutate ONLY p2 slot 0 via CMD_SET_PLAYER_SLOT; verify p1 is untouched.
+                byte[] setSlotPayload = PlayerInvSync.encodeSetPlayerSlotCmd(0, 12, diamondHash, 202L, 0);
+                pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_PLAYER_SLOT, 0, setSlotPayload);
+                rt.drainServerCommands();
+                checkEq(12, p2.inv.get(0).count, "p2 slot 0 updated to 12");
+                check(p2.inv.get(0).item == diamond, "p2 slot 0 updated to diamond");
+                checkEq(8, p1.inv.get(0).count, "p1 slot 0 untouched (8)");
+
+                MarrowBridge.onPlayerLeave(p1);
+                checkEq(1, rt.playerInvSync().playerCount(), "leaving p1 leaves 1 player");
+                check(!rt.playerInvSync().hasPlayer(101L) && rt.playerInvSync().hasPlayer(202L),
+                    "only p1 removed on leave");
+
+                MarrowBridge.onNetC2S("custom-pkt");
+                checkEq(1L, ad.netC2sCount(), "onNetC2S count == 1");
+                checkEq("custom-pkt", ad.lastNetPacket(), "onNetC2S recorded packet");
+
+                // WorldEventGate: client drop, single-fire dedup, veto masking, passive suppression.
+                FakePos bp = new FakePos(4, 65, -2);
+                FakeGm clientGm = new FakeGm(mc.r, mc.s);
+                FakeGm serverGm = new FakeGm(ow, p2);
+                final AtomicInteger breakDispatches = new AtomicInteger();
+                backend.onDispatch = new MockBackend.DispatchCallback() {
+                    @Override
+                    public int onDispatch(OffHeapRegion frame, long hookBit) {
+                        if (hookBit == HostAbi.HOOK_BLOCK_BREAK) {
+                            breakDispatches.incrementAndGet();
+                            return backend.nextOutFlags;
+                        }
+                        return 0;
+                    }
+                };
+                checkEq(0, MarrowBridge.onBlockEvent(HostAbi.EV_BLOCK_BREAK, clientGm, bp, null, null, HostAbi.MC_1_21_1),
+                    "client-side break returns 0");
+                checkEq(0, breakDispatches.get(), "client-side break dropped by WorldEventGate");
+
+                // Non-cancel flag OUT_DIRTY_CHUNKS must NOT veto destroyBlock HEAD_VETO.
+                backend.nextOutFlags = HostAbi.OUT_DIRTY_CHUNKS;
+                checkEq(0, MarrowBridge.onBlockEvent(HostAbi.EV_BLOCK_BREAK, serverGm, bp, null, null, HostAbi.MC_1_21_1),
+                    "non-cancel flag masked to 0 for destroyBlock HEAD_VETO");
+                checkEq(1, breakDispatches.get(), "server-side break dispatched once");
+                // Same-tick duplicate dropped.
+                checkEq(0, MarrowBridge.onBlockEvent(HostAbi.EV_BLOCK_BREAK, serverGm, bp, null, null, HostAbi.MC_1_21_1),
+                    "duplicate break in same tick dropped");
+                checkEq(1, breakDispatches.get(), "duplicate break did not re-dispatch");
+
+                // Next server tick: OUT_CANCEL_EVENT vetoes destroyBlock.
+                MarrowBridge.onServerTick(srv);
+                backend.nextOutFlags = HostAbi.OUT_CANCEL_EVENT;
+                checkEq(HostAbi.OUT_CANCEL_EVENT,
+                    MarrowBridge.onBlockEvent(HostAbi.EV_BLOCK_BREAK, serverGm, bp, null, null, HostAbi.MC_1_21_1),
+                    "OUT_CANCEL_EVENT vetoes destroyBlock");
+                checkEq(2, breakDispatches.get(), "next-tick break dispatched");
+
+                // Passive removal suppressed inside enterPlayerDestroy.
+                MarrowBridge.onServerTick(srv);
+                ad.enterPlayerDestroy();
+                try {
+                    ad.onPassiveBlockRemove(null, ow, new FakePos(9, 65, 9));
+                } finally {
+                    ad.exitPlayerDestroy();
+                }
+                checkEq(2, breakDispatches.get(), "passive removal suppressed during destroy");
+                backend.onDispatch = null;
+                backend.nextOutFlags = 0;
+
+                // CMD_SET_BLOCK (v2 20 B + block ID) with dim + stateMeta, plus air removal.
+                FakeBlock stone = new FakeBlock("minecraft:stone", 4);
+                FakeReg.BLOCK.register("minecraft:stone", stone);
+                byte[] setNether = encodeSetBlock(-1, 7, 32, -8, 0, "stone");
+                pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_BLOCK, 2, setNether); // flags=2 -> stateMeta=2
+                byte[] remOw = encodeSetBlock(0, 1, 2, 3, 0, null);
+                pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_BLOCK, 0, remOw);
+                // CMD_BLOCK_BATCH (v2 16 B header + 2 * 16 B BlockEdit) in the end (dim=1), visualOnly=1.
+                long e0Pos = WorldEventGate.packBlockPos(10, 60, -10);
+                long e1Pos = WorldEventGate.packBlockPos(11, 61, -11);
+                FakeBlock.BY_STATE_ID.put(Integer.valueOf(77), stone.states.get(0));
+                byte[] batchEnd = encodeBlockBatch(1, 1, new long[][] {
+                    { e0Pos, 77, 3, 0 },
+                    { e1Pos, 0, 0, 0 }
+                });
+                pushCmd(rt.rings().serverCmd, HostAbi.CMD_BLOCK_BATCH, 0, batchEnd);
+                rt.drainServerCommands();
+
+                checkEq(1, nether.sets.size(), "nether received 1 setBlock");
+                checkEq("7,32,-8:minecraft:stone#2:f3", nether.sets.get(0), "nether setBlock dim/stateMeta/flags=3");
+                checkEq(1, ow.removes.size(), "overworld received 1 removeBlock");
+                checkEq("1,2,3", ow.removes.get(0), "overworld removeBlock coords");
+                checkEq(1, end.sets.size(), "end received 1 batch setBlock");
+                checkEq("10,60,-10:minecraft:stone#3:f2", end.sets.get(0), "end batch stateMeta=3 visualOnly flags=2");
+                checkEq(1, end.removes.size(), "end received 1 batch removeBlock");
+                checkEq("11,61,-11", end.removes.get(0), "end batch removeBlock coords");
+
+                // CMD_MARK_SECTION_DIRTY (12 B) & CMD_DIRTY_CHUNK (16 B).
+                pushCmd(rt.rings().clientCmd, HostAbi.CMD_MARK_SECTION_DIRTY, 0, leInts(2, -1, 7));
+                pushCmd(rt.rings().clientCmd, HostAbi.CMD_DIRTY_CHUNK, 0, leInts(0, 32, -16, 48));
+                rt.drainClientCommands();
+                checkEq(Arrays.asList("S:2,-1,7", "N:2,-1,3"), mc.f.dirtyCalls,
+                    "CMD_MARK_SECTION_DIRTY + CMD_DIRTY_CHUNK forwarded to LevelRenderer");
+
+                checkEq(0L, MarrowBridge.errorCount(), "MarrowBridge.errorCount == 0");
+                int diagErrors = 0;
+                for (HostDiagRing.Entry de : rt.diagnostics().snapshot()) {
+                    if (de.severity() == HostDiagRing.Severity.ERROR) {
+                        diagErrors++;
+                        System.err.println("  DIAG ERROR: " + de);
+                    }
+                }
+                checkEq(0, diagErrors, "HostDiagRing recorded 0 ERROR entries");
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+            }
+        } finally {
+            deleteRecursive(tmp);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Encoding & ring helpers
+    // -------------------------------------------------------------------------
+
+    private static byte[] leInts(int... vals) {
+        byte[] out = new byte[vals.length * 4];
+        for (int i = 0; i < vals.length; i++) {
+            Xxh64.putLe32(out, i * 4, vals[i]);
+        }
+        return out;
+    }
+
+    private static byte[] encodeSetBlock(int dim, int x, int y, int z, int stateId, String blockId) {
+        byte[] nameBytes = blockId != null ? blockId.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        byte[] out = new byte[20 + nameBytes.length];
+        Xxh64.putLe32(out, 0, dim);
+        Xxh64.putLe32(out, 4, x);
+        Xxh64.putLe32(out, 8, y);
+        Xxh64.putLe32(out, 12, z);
+        Xxh64.putLe32(out, 16, stateId);
+        System.arraycopy(nameBytes, 0, out, 20, nameBytes.length);
+        return out;
+    }
+
+    private static byte[] encodeBlockBatch(int dim, int flags, long[][] edits) {
+        byte[] out = new byte[16 + edits.length * 16];
+        Xxh64.putLe32(out, 0, dim);
+        Xxh64.putLe32(out, 4, edits.length);
+        Xxh64.putLe32(out, 8, flags);
+        Xxh64.putLe32(out, 12, 0);
+        for (int i = 0; i < edits.length; i++) {
+            int o = 16 + i * 16;
+            long pos64 = edits[i][0];
+            Xxh64.putLe32(out, o, (int) pos64);
+            Xxh64.putLe32(out, o + 4, (int) (pos64 >>> 32));
+            Xxh64.putLe32(out, o + 8, (int) edits[i][1]);
+            int meta = (int) edits[i][2];
+            int light = (int) edits[i][3];
+            out[o + 12] = (byte) (meta & 0xFF);
+            out[o + 13] = (byte) ((meta >>> 8) & 0xFF);
+            out[o + 14] = (byte) (light & 0xFF);
+            out[o + 15] = (byte) ((light >>> 8) & 0xFF);
+        }
+        return out;
+    }
+
+    private static void pushCmd(DualSpscRing ring, int opcode, int flags, byte[] payload) {
+        byte[] rec = HostCoreRuntime.encodeCommandRecord(opcode, flags, payload, 0, payload.length);
+        check(ring.tryPush(rec, 0, rec.length), "pushed cmd opcode=" + opcode);
+    }
+
+    private static List<int[]> drainEvents(DualSpscRing ring) {
+        List<int[]> out = new ArrayList<int[]>();
+        byte[] buf = new byte[16];
+        while (true) {
+            int n = ring.tryPop(buf, 0, buf.length);
+            if (n < 0) {
+                break;
+            }
+            if (n == 16) {
+                int kind = (buf[0] & 0xFF) | ((buf[1] & 0xFF) << 8);
+                int mods = (buf[2] & 0xFF) | ((buf[3] & 0xFF) << 8);
+                out.add(new int[] { kind, mods, Xxh64.le32(buf, 4), Xxh64.le32(buf, 8), Xxh64.le32(buf, 12) });
+            }
+        }
+        return out;
+    }
+
+    // -------------------------------------------------------------------------
+    // MVMAP v1 binary helpers (matching SymbolTableTest & mvmap.blood)
+    // -------------------------------------------------------------------------
+
+    private static final class RawEntry {
+        final long hash;
+        final String key;
+        final String obfName;
+        final String obfDesc;
+        final int flags;
+
+        RawEntry(String key, String obfName, String obfDesc, int flags) {
+            this.hash = Xxh64.hash(key);
+            this.key = key;
+            this.obfName = obfName;
+            this.obfDesc = obfDesc == null ? "" : obfDesc;
+            this.flags = flags;
+        }
+    }
+
+    private static RawEntry rawClass(String mojang, String obf) {
+        return new RawEntry("C\t" + mojang, obf, "", SymbolTable.KIND_CLASS);
+    }
+
+    private static RawEntry rawField(String owner, String name, String obfName, String obfDesc) {
+        return new RawEntry("F\t" + owner + "\t" + name, obfName, obfDesc, SymbolTable.KIND_FIELD);
+    }
+
+    private static RawEntry rawMethod(String owner, String name, String mojangDesc, String obfName, String obfDesc) {
+        return new RawEntry("M\t" + owner + "\t" + name + "\t" + mojangDesc, obfName, obfDesc, SymbolTable.KIND_METHOD);
+    }
+
+    private static byte[] overlayMissingEntries(byte[] baseImg, List<RawEntry> extras) throws IOException {
+        int mcCode = Xxh64.le32(baseImg, 8);
+        int cc = Xxh64.le32(baseImg, 12);
+        int fc = Xxh64.le32(baseImg, 16);
+        int mc = Xxh64.le32(baseImg, 20);
+        int total = cc + fc + mc;
+        int poolStart = SymbolTable.HEADER_BYTES + total * SymbolTable.ENTRY_BYTES;
+        Map<String, RawEntry> merged = new LinkedHashMap<String, RawEntry>(total + extras.size());
+        for (int i = 0; i < total; i++) {
+            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            int ko = Xxh64.le32(baseImg, off + 8);
+            int kl = Xxh64.le32(baseImg, off + 12);
+            int no = Xxh64.le32(baseImg, off + 16);
+            int nl = Xxh64.le32(baseImg, off + 20);
+            int doff = Xxh64.le32(baseImg, off + 24);
+            int dl = Xxh64.le32(baseImg, off + 28);
+            int flags = Xxh64.le32(baseImg, off + 32);
+            String key = new String(baseImg, poolStart + ko, kl, StandardCharsets.UTF_8);
+            String name = new String(baseImg, poolStart + no, nl, StandardCharsets.UTF_8);
+            String desc = dl > 0 ? new String(baseImg, poolStart + doff, dl, StandardCharsets.UTF_8) : "";
+            merged.put(key, new RawEntry(key, name, desc, flags));
+        }
+        for (RawEntry e : extras) {
+            if (!merged.containsKey(e.key)) {
+                merged.put(e.key, e);
+            }
+        }
+        return buildMvmap(mcCode, new ArrayList<RawEntry>(merged.values()));
+    }
+
+    private static byte[] buildMvmap(int mcCode, List<RawEntry> input) throws IOException {
+        List<RawEntry> list = new ArrayList<RawEntry>(input);
+        Collections.sort(list, new Comparator<RawEntry>() {
+            @Override
+            public int compare(RawEntry a, RawEntry b) {
+                int c = Long.compareUnsigned(a.hash, b.hash);
+                return c != 0 ? c : a.key.compareTo(b.key);
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = list.size();
+        int[] ko = new int[n];
+        int[] kl = new int[n];
+        int[] no = new int[n];
+        int[] nl = new int[n];
+        int[] doff = new int[n];
+        int[] dl = new int[n];
+        int cc = 0;
+        int fc = 0;
+        int mc = 0;
+        for (int i = 0; i < n; i++) {
+            RawEntry e = list.get(i);
+            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
+            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
+            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
+            ko[i] = pool.size();
+            kl[i] = kb.length;
+            pool.write(kb);
+            no[i] = pool.size();
+            nl[i] = nb.length;
+            pool.write(nb);
+            if (db.length > 0) {
+                doff[i] = pool.size();
+                dl[i] = db.length;
+                pool.write(db);
+            }
+            int kind = e.flags & SymbolTable.KIND_MASK;
+            if (kind == SymbolTable.KIND_CLASS) {
+                cc++;
+            } else if (kind == SymbolTable.KIND_FIELD) {
+                fc++;
+            } else {
+                mc++;
+            }
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
+        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
+        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
+        System.arraycopy(magic, 0, out, 0, 8);
+        Xxh64.putLe32(out, 8, mcCode);
+        Xxh64.putLe32(out, 12, cc);
+        Xxh64.putLe32(out, 16, fc);
+        Xxh64.putLe32(out, 20, mc);
+        Xxh64.putLe32(out, 24, poolBytes.length);
+        for (int i = 0; i < n; i++) {
+            RawEntry e = list.get(i);
+            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            Xxh64.putLe32(out, off, (int) e.hash);
+            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
+            Xxh64.putLe32(out, off + 8, ko[i]);
+            Xxh64.putLe32(out, off + 12, kl[i]);
+            Xxh64.putLe32(out, off + 16, no[i]);
+            Xxh64.putLe32(out, off + 20, nl[i]);
+            Xxh64.putLe32(out, off + 24, doff[i]);
+            Xxh64.putLe32(out, off + 28, dl[i]);
+            Xxh64.putLe32(out, off + 32, e.flags);
+        }
+        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
+        byte[] digest = Blake3.hash(out, 0, bodyLen);
+        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
+        return out;
+    }
+
+    // -------------------------------------------------------------------------
+    // JDK 24+ reflective ClassFile.verify() with JAR hierarchy resolver
+    // -------------------------------------------------------------------------
+
+    private static final class Verifier24 implements AutoCloseable {
+        private final Object classFile;
+        private final Method verifyMethod;
+        private final List<JarFile> jars;
+
+        private Verifier24(Object classFile, Method verifyMethod, List<JarFile> jars) {
+            this.classFile = classFile;
+            this.verifyMethod = verifyMethod;
+            this.jars = jars;
+        }
+
+        static Verifier24 create(List<Path> jarPaths) throws Exception {
+            Class<?> cfCls;
+            try {
+                cfCls = Class.forName("java.lang.classfile.ClassFile");
+            } catch (ClassNotFoundException e) {
+                String spec = System.getProperty("java.specification.version", "8");
+                if (!spec.startsWith("1.") && Integer.parseInt(spec) >= 24) {
+                    throw new IllegalStateException("JDK " + spec + " missing ClassFile API", e);
+                }
+                return null;
+            }
+            Class<?> chrCls = Class.forName("java.lang.classfile.ClassHierarchyResolver");
+            Class<?> infoCls = Class.forName("java.lang.classfile.ClassHierarchyResolver$ClassHierarchyInfo");
+            Class<?> optCls = Class.forName("java.lang.classfile.ClassFile$Option");
+            Class<?> chrOptCls = Class.forName("java.lang.classfile.ClassFile$ClassHierarchyResolverOption");
+            Class<?> cdCls = Class.forName("java.lang.constant.ClassDesc");
+
+            final Method mOfDesc = cdCls.getMethod("ofDescriptor", String.class);
+            final Method mDescStr = cdCls.getMethod("descriptorString");
+            final Method mOfInterface = infoCls.getMethod("ofInterface");
+            final Method mOfClass = infoCls.getMethod("ofClass", cdCls);
+            final Object cdObject = mOfDesc.invoke(null, "Ljava/lang/Object;");
+            final Object infoObject = mOfClass.invoke(null, cdObject);
+            final Object infoInterface = mOfInterface.invoke(null);
+
+            final List<JarFile> jars = new ArrayList<JarFile>(jarPaths.size());
+            for (Path p : jarPaths) {
+                if (Files.isRegularFile(p)) {
+                    jars.add(new JarFile(p.toFile()));
+                }
+            }
+            final Map<String, Object> cache = new HashMap<String, Object>();
+            final Object sentinelNull = new Object();
+
+            Object jarResolver = Proxy.newProxyInstance(
+                chrCls.getClassLoader(),
+                new Class<?>[] { chrCls },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                        if ("getClassInfo".equals(method.getName()) && args != null && args.length == 1) {
+                            String desc = (String) mDescStr.invoke(args[0]);
+                            if (!desc.startsWith("L") || !desc.endsWith(";")) {
+                                return null;
+                            }
+                            Object cached = cache.get(desc);
+                            if (cached != null) {
+                                return cached == sentinelNull ? null : cached;
+                            }
+                            String internal = desc.substring(1, desc.length() - 1);
+                            String entryName = internal + ".class";
+                            byte[] raw = null;
+                            for (int i = 0; i < jars.size(); i++) {
+                                JarFile jf = jars.get(i);
+                                JarEntry je = jf.getJarEntry(entryName);
+                                if (je != null) {
+                                    raw = readEntry(jf, je);
+                                    break;
+                                }
+                            }
+                            if (raw == null) {
+                                cache.put(desc, sentinelNull);
+                                return null;
+                            }
+                            ClassHeader hdr = parseClassHeader(raw);
+                            Object info;
+                            if (hdr.isInterface) {
+                                info = infoInterface;
+                            } else {
+                                Object supCd = hdr.superInternal == null ? cdObject
+                                    : mOfDesc.invoke(null, "L" + hdr.superInternal + ";");
+                                info = mOfClass.invoke(null, supCd);
+                            }
+                            cache.put(desc, info);
+                            return info;
+                        }
+                        if ("orElse".equals(method.getName())) {
+                            throw new UnsupportedOperationException("call orElse on defaultResolver");
+                        }
+                        return null;
+                    }
+                });
+
+            Object fallback = Proxy.newProxyInstance(
+                chrCls.getClassLoader(),
+                new Class<?>[] { chrCls },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        return "getClassInfo".equals(method.getName()) ? infoObject : null;
+                    }
+                });
+
+            Method mOrElse = chrCls.getMethod("orElse", chrCls);
+            Object def = chrCls.getMethod("defaultResolver").invoke(null);
+            Object combined = mOrElse.invoke(mOrElse.invoke(def, jarResolver), fallback);
+            Object opt = chrOptCls.getMethod("of", chrCls).invoke(null, combined);
+            Object optArr = Array.newInstance(optCls, 1);
+            Array.set(optArr, 0, opt);
+            Object cf = cfCls.getMethod("of", optArr.getClass()).invoke(null, optArr);
+            Method vm = cfCls.getMethod("verify", byte[].class);
+            return new Verifier24(cf, vm, jars);
+        }
+
+        @SuppressWarnings("unchecked")
+        List<VerifyError> verify(byte[] bytes) throws ReflectiveOperationException {
+            return (List<VerifyError>) verifyMethod.invoke(classFile, new Object[] { bytes });
+        }
+
+        @Override
+        public void close() {
+            for (JarFile jf : jars) {
+                try {
+                    jf.close();
+                } catch (IOException e) {
+                    System.err.println("[MinecraftAdapter21Test] close jar failed: " + e);
+                }
+            }
+        }
+    }
+
+    private static final class ClassHeader {
+        final boolean isInterface;
+        final String superInternal;
+
+        ClassHeader(boolean isInterface, String superInternal) {
+            this.isInterface = isInterface;
+            this.superInternal = superInternal;
+        }
+    }
+
+    private static ClassHeader parseClassHeader(byte[] b) {
+        int cpCount = u16(b, 8);
+        String[] utf8 = new String[cpCount];
+        int[] classNameIdx = new int[cpCount];
+        int pos = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = b[pos++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    int len = u16(b, pos);
+                    pos += 2;
+                    utf8[i] = new String(b, pos, len, StandardCharsets.UTF_8);
+                    pos += len;
+                    break;
+                }
+                case 7:
+                    classNameIdx[i] = u16(b, pos);
+                    pos += 2;
+                    break;
+                case 8:
+                case 16:
+                case 19:
+                case 20:
+                    pos += 2;
+                    break;
+                case 15:
+                    pos += 3;
+                    break;
+                case 3:
+                case 4:
+                case 9:
+                case 10:
+                case 11:
+                case 12:
+                case 17:
+                case 18:
+                    pos += 4;
+                    break;
+                case 5:
+                case 6:
+                    pos += 8;
+                    i++;
+                    break;
+                default:
+                    throw new IllegalArgumentException("Unknown constant pool tag: " + tag);
+            }
+        }
+        int access = u16(b, pos);
+        int superIdx = u16(b, pos + 4);
+        String sup = (superIdx > 0 && superIdx < cpCount) ? utf8[classNameIdx[superIdx]] : null;
+        return new ClassHeader((access & 0x0200) != 0, sup);
+    }
+
+    private static int u16(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 8) | (b[off + 1] & 0xFF);
+    }
+
+    // -------------------------------------------------------------------------
+    // Environment & filesystem discovery (zero hardcoded user paths)
+    // -------------------------------------------------------------------------
+
+    private static Path findRepoRoot() {
+        Path cur = Paths.get("").toAbsolutePath();
+        while (cur != null) {
+            if (Files.isRegularFile(cur.resolve("workspace.blood"))
+                && Files.isRegularFile(cur.resolve("packages").resolve("core").resolve("mappings").resolve("builtin.blood"))) {
+                return cur;
+            }
+            cur = cur.getParent();
+        }
+        return null;
+    }
+
+    private static Path findBloodExecutable(Path repoRoot) throws IOException {
+        String env = System.getenv("MARROW_BLOOD");
+        if (env != null && !env.trim().isEmpty()) {
+            Path p = Paths.get(env.trim());
+            if (Files.isRegularFile(p)) {
+                return p;
+            }
+        }
+        List<Path> roots = new ArrayList<Path>();
+        if (repoRoot != null) {
+            roots.add(repoRoot);
+            Path dotGit = repoRoot.resolve(".git");
+            if (Files.isRegularFile(dotGit)) {
+                String line = new String(Files.readAllBytes(dotGit), StandardCharsets.UTF_8).trim();
+                if (line.startsWith("gitdir:")) {
+                    Path gitDir = repoRoot.resolve(line.substring("gitdir:".length()).trim()).normalize();
+                    Path commonFile = gitDir.resolve("commondir");
+                    if (Files.isRegularFile(commonFile)) {
+                        String rel = new String(Files.readAllBytes(commonFile), StandardCharsets.UTF_8).trim();
+                        Path commonDir = gitDir.resolve(rel).normalize();
+                        if (commonDir.getParent() != null) {
+                            roots.add(commonDir.getParent());
+                        }
+                    }
+                }
+            }
+        }
+        for (Path r : roots) {
+            Path win = r.resolve(".toolchain").resolve("blood-win").resolve("bin").resolve("blood.exe");
+            if (Files.isRegularFile(win)) {
+                return win;
+            }
+            Path unix = r.resolve(".toolchain").resolve("blood").resolve("bin").resolve("blood");
+            if (Files.isRegularFile(unix)) {
+                return unix;
+            }
+        }
+        String pathEnv = System.getenv("PATH");
+        if (pathEnv != null) {
+            boolean isWin = System.getProperty("os.name", "").toLowerCase().contains("win");
+            String name = isWin ? "blood.exe" : "blood";
+            for (String dir : pathEnv.split(File.pathSeparator)) {
+                if (dir.isEmpty()) {
+                    continue;
+                }
+                Path cand = Paths.get(dir).resolve(name);
+                if (Files.isRegularFile(cand)) {
+                    return cand;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Path findPrismDir() {
+        String env = System.getenv("MARROW_PRISM_DIR");
+        if (env != null && !env.trim().isEmpty()) {
+            Path p = Paths.get(env.trim());
+            if (Files.isDirectory(p)) {
+                return p;
+            }
+        }
+        String appData = System.getenv("APPDATA");
+        if (appData != null && !appData.trim().isEmpty()) {
+            Path p = Paths.get(appData.trim()).resolve("PrismLauncher");
+            if (Files.isDirectory(p)) {
+                return p;
+            }
+        }
+        String home = System.getenv("HOME");
+        if (home == null || home.trim().isEmpty()) {
+            home = System.getProperty("user.home");
+        }
+        if (home != null && !home.trim().isEmpty()) {
+            Path h = Paths.get(home.trim());
+            Path linux = h.resolve(".local").resolve("share").resolve("PrismLauncher");
+            if (Files.isDirectory(linux)) {
+                return linux;
+            }
+            Path mac = h.resolve("Library").resolve("Application Support").resolve("PrismLauncher");
+            if (Files.isDirectory(mac)) {
+                return mac;
+            }
+            Path win = h.resolve("AppData").resolve("Roaming").resolve("PrismLauncher");
+            if (Files.isDirectory(win)) {
+                return win;
+            }
+        }
+        return null;
+    }
+
+    private static byte[] readEntry(JarFile jf, JarEntry je) throws IOException {
+        try (InputStream in = jf.getInputStream(je)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(256, (int) Math.min(je.getSize(), 65536)));
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private static void copyTree(final Path src, final Path dst) throws IOException {
+        Files.walkFileTree(src, new SimpleFileVisitor<Path>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                Files.createDirectories(dst.resolve(src.relativize(dir)));
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                Files.copy(file, dst.resolve(src.relativize(file)), StandardCopyOption.REPLACE_EXISTING);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static void deleteRecursive(Path root) {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        try {
+            Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    Files.deleteIfExists(file);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
+                    Files.deleteIfExists(dir);
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException e) {
+            System.err.println("[MinecraftAdapter21Test] cleanup failed for " + root + ": " + e);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Fake 1.21.1 fixture classes (mapped solely via SymbolTable)
+    // -------------------------------------------------------------------------
+
+    private static String iname(Class<?> c) { return c.getName().replace('.', '/'); }
+    private static String ldesc(Class<?> c) { return "L" + iname(c) + ";"; }
+
+    private static byte[] buildFakeMvmap() throws IOException {
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(FakeMc.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, iname(FakeLr.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_GAME_RENDERER, iname(FakeGr.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_RENDER_TARGET, iname(FakeRt.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_WINDOW, iname(FakeWin.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_CAMERA, iname(FakeCam.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, iname(FakeLt.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_FOG_RENDERER, iname(FakeFog.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, iname(FakeLevel.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_LEVEL, iname(FakeLevel.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(FakeLevel.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, iname(FakeSrv.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_PLAYER_LIST, iname(FakePlayerList.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_PLAYER, iname(FakePlayer.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, iname(FakeGm.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK_POS, iname(FakePos.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_ITEM_STACK, iname(FakeStack.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, iname(FakeReg.class)));
+        e.add(rawClass("net/minecraft/client/renderer/texture/TextureManager", iname(FakeTm.class)));
+        e.add(rawClass("net/minecraft/client/renderer/texture/AbstractTexture", iname(FakeTex.class)));
+        e.add(rawClass("net/minecraft/world/level/material/FogType", iname(FakeFogType.class)));
+        e.add(rawClass("net/minecraft/world/phys/Vec3", iname(FakeVec3.class)));
+        e.add(rawClass("net/minecraft/world/entity/Entity", iname(FakePlayer.class)));
+        e.add(rawClass("net/minecraft/world/entity/LivingEntity", iname(FakePlayer.class)));
+        e.add(rawClass("net/minecraft/world/entity/player/Player", iname(FakePlayer.class)));
+        e.add(rawClass("net/minecraft/world/entity/player/Inventory", iname(FakeInv.class)));
+        e.add(rawClass("net/minecraft/world/inventory/AbstractContainerMenu", iname(FakeMenu.class)));
+        e.add(rawClass("net/minecraft/world/item/Item", iname(FakeItem.class)));
+        e.add(rawClass("net/minecraft/world/level/ItemLike", iname(FakeItem.class)));
+        e.add(rawClass("net/minecraft/world/level/block/Block", iname(FakeBlock.class)));
+        e.add(rawClass("net/minecraft/world/level/block/state/BlockState", iname(FakeState.class)));
+        e.add(rawClass("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", iname(FakeState.class)));
+        e.add(rawClass("net/minecraft/world/level/block/state/StateDefinition", iname(FakeStateDef.class)));
+        e.add(rawClass("net/minecraft/core/Registry", iname(FakeReg.class)));
+        e.add(rawClass("net/minecraft/resources/ResourceLocation", iname(FakeRl.class)));
+        e.add(rawClass("net/minecraft/resources/ResourceKey", iname(FakeRk.class)));
+        e.add(rawClass("net/minecraft/util/thread/BlockableEventLoop", iname(FakeSrv.class)));
+
+        e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "levelRenderer", "f", ldesc(FakeLr.class)));
+        e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "gameRenderer", "j", ldesc(FakeGr.class)));
+        e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "level", "r", ldesc(FakeLevel.class)));
+        e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "player", "s", ldesc(FakePlayer.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getMainRenderTarget",
+            "()Lcom/mojang/blaze3d/pipeline/RenderTarget;", "h", "()" + ldesc(FakeRt.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getWindow",
+            "()Lcom/mojang/blaze3d/platform/Window;", "aM", "()" + ldesc(FakeWin.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getTextureManager",
+            "()Lnet/minecraft/client/renderer/texture/TextureManager;", "aa", "()" + ldesc(FakeTm.class)));
+
+        e.add(rawField(Mc21PatchPlan.MOJANG_RENDER_TARGET, "frameBufferId", "h", "I"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_RENDER_TARGET, "getColorTextureId", "()I", "f", "()I"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_RENDER_TARGET, "getDepthTextureId", "()I", "g", "()I"));
+
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getWindow", "()J", "j", "()J"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getWidth", "()I", "l", "()I"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getHeight", "()I", "m", "()I"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getScreenWidth", "()I", "n", "()I"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getScreenHeight", "()I", "o", "()I"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getGuiScale", "()D", "t", "()D"));
+
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_GAME_RENDERER, "getMainCamera",
+            "()Lnet/minecraft/client/Camera;", "l", "()" + ldesc(FakeCam.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_GAME_RENDERER, "lightTexture",
+            "()Lnet/minecraft/client/renderer/LightTexture;", "m", "()" + ldesc(FakeLt.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_GAME_RENDERER, "getDepthFar", "()F", "g", "()F"));
+
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "setSectionDirty", "(III)V", "b", "(III)V"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "setSectionDirtyWithNeighbors", "(III)V", "a", "(III)V"));
+
+        e.add(rawMethod("net/minecraft/client/renderer/texture/TextureManager", "getTexture",
+            "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/client/renderer/texture/AbstractTexture;",
+            "b", "(" + ldesc(FakeRl.class) + ")" + ldesc(FakeTex.class)));
+        e.add(rawMethod("net/minecraft/client/renderer/texture/AbstractTexture", "getId", "()I", "a", "()I"));
+        e.add(rawField(Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "lightTexture", "d", ldesc(FakeTex.class)));
+
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_CAMERA, "getPosition",
+            "()Lnet/minecraft/world/phys/Vec3;", "b", "()" + ldesc(FakeVec3.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_CAMERA, "getXRot", "()F", "d", "()F"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_CAMERA, "getYRot", "()F", "e", "()F"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_CAMERA, "setPosition", "(DDD)V", "a", "(DDD)V"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_CAMERA, "setRotation", "(FF)V", "a", "(FF)V"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_CAMERA, "getFluidInCamera",
+            "()Lnet/minecraft/world/level/material/FogType;", "k", "()" + ldesc(FakeFogType.class)));
+        e.add(rawField("net/minecraft/world/phys/Vec3", "x", "c", "D"));
+        e.add(rawField("net/minecraft/world/phys/Vec3", "y", "d", "D"));
+        e.add(rawField("net/minecraft/world/phys/Vec3", "z", "e", "D"));
+
+        e.add(rawField(Mc21PatchPlan.MOJANG_FOG_RENDERER, "fogRed", "d", "F"));
+        e.add(rawField(Mc21PatchPlan.MOJANG_FOG_RENDERER, "fogGreen", "e", "F"));
+        e.add(rawField(Mc21PatchPlan.MOJANG_FOG_RENDERER, "fogBlue", "f", "F"));
+
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "overworld",
+            "()Lnet/minecraft/server/level/ServerLevel;", "I", "()" + ldesc(FakeLevel.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getAllLevels",
+            "()Ljava/lang/Iterable;", "K", "()Ljava/lang/Iterable;"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getPlayerList",
+            "()Lnet/minecraft/server/players/PlayerList;", "ah", "()" + ldesc(FakePlayerList.class)));
+        e.add(rawMethod("net/minecraft/util/thread/BlockableEventLoop", "isSameThread", "()Z", "bx", "()Z"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_PLAYER_LIST, "getPlayers", "()Ljava/util/List;", "t", "()Ljava/util/List;"));
+
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getDayTime", "()J", "aa", "()J"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getRainLevel", "(F)F", "d", "(F)F"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getThunderLevel", "(F)F", "b", "(F)F"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "dimension",
+            "()Lnet/minecraft/resources/ResourceKey;", "af", "()" + ldesc(FakeRk.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "setBlock",
+            "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z",
+            "a", "(" + ldesc(FakePos.class) + ldesc(FakeState.class) + "I)Z"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "removeBlock",
+            "(Lnet/minecraft/core/BlockPos;Z)Z", "a", "(" + ldesc(FakePos.class) + "Z)Z"));
+        e.add(rawField(Mc21PatchPlan.MOJANG_LEVEL, "isClientSide", "B", "Z"));
+        e.add(rawMethod("net/minecraft/resources/ResourceKey", "location",
+            "()Lnet/minecraft/resources/ResourceLocation;", "a", "()" + ldesc(FakeRl.class)));
+
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "an", "()I"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "getUUID", "()Ljava/util/UUID;", "cz", "()Ljava/util/UUID;"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "level",
+            "()Lnet/minecraft/world/level/Level;", "dO", "()" + ldesc(FakeLevel.class)));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "getX", "()D", "dt", "()D"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "getY", "()D", "dv", "()D"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "getZ", "()D", "dz", "()D"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "getYRot", "()F", "dE", "()F"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "getXRot", "()F", "dG", "()F"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "setYRot", "(F)V", "t", "(F)V"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "setXRot", "(F)V", "u", "(F)V"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "setYHeadRot", "(F)V", "o", "(F)V"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "isShiftKeyDown", "()Z", "bW", "()Z"));
+        e.add(rawMethod("net/minecraft/world/entity/LivingEntity", "getHealth", "()F", "ew", "()F"));
+
+        e.add(rawMethod("net/minecraft/world/entity/player/Player", "getInventory",
+            "()Lnet/minecraft/world/entity/player/Inventory;", "fY", "()" + ldesc(FakeInv.class)));
+        e.add(rawMethod("net/minecraft/world/entity/player/Player", "getGameProfile",
+            "()Lcom/mojang/authlib/GameProfile;", "fX", "()" + ldesc(FakeProfile.class)));
+        e.add(rawField("net/minecraft/world/entity/player/Player", "containerMenu", "cd", ldesc(FakeMenu.class)));
+        e.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "level", "c", ldesc(FakeLevel.class)));
+        e.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "player", "d", ldesc(FakePlayer.class)));
+
+        e.add(rawField("net/minecraft/world/entity/player/Inventory", "selected", "k", "I"));
+        e.add(rawMethod("net/minecraft/world/entity/player/Inventory", "getItem",
+            "(I)Lnet/minecraft/world/item/ItemStack;", "a", "(I)" + ldesc(FakeStack.class)));
+        e.add(rawMethod("net/minecraft/world/entity/player/Inventory", "setItem",
+            "(ILnet/minecraft/world/item/ItemStack;)V", "a", "(I" + ldesc(FakeStack.class) + ")V"));
+        e.add(rawMethod("net/minecraft/world/entity/player/Inventory", "getContainerSize", "()I", "b", "()I"));
+        e.add(rawMethod("net/minecraft/world/inventory/AbstractContainerMenu", "getCarried",
+            "()Lnet/minecraft/world/item/ItemStack;", "g", "()" + ldesc(FakeStack.class)));
+        e.add(rawMethod("net/minecraft/world/inventory/AbstractContainerMenu", "setCarried",
+            "(Lnet/minecraft/world/item/ItemStack;)V", "b", "(" + ldesc(FakeStack.class) + ")V"));
+        e.add(rawMethod("net/minecraft/world/inventory/AbstractContainerMenu", "broadcastChanges", "()V", "d", "()V"));
+
+        e.add(rawField(Mc21PatchPlan.MOJANG_ITEM_STACK, "EMPTY", "l", ldesc(FakeStack.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "<init>",
+            "(Lnet/minecraft/world/level/ItemLike;I)V", "<init>", "(" + ldesc(FakeItem.class) + "I)V"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "isEmpty", "()Z", "e", "()Z"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getItem",
+            "()Lnet/minecraft/world/item/Item;", "g", "()" + ldesc(FakeItem.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getCount", "()I", "H", "()I"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getMaxStackSize", "()I", "j", "()I"));
+
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_POS, "<init>", "(III)V", "<init>", "(III)V"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_POS, "asLong", "()J", "a", "()J"));
+
+        e.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "BLOCK", "BLOCK", ldesc(FakeReg.class)));
+        e.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "ITEM", "ITEM", ldesc(FakeReg.class)));
+        e.add(rawMethod("net/minecraft/core/Registry", "containsKey",
+            "(Lnet/minecraft/resources/ResourceLocation;)Z", "d", "(" + ldesc(FakeRl.class) + ")Z"));
+        e.add(rawMethod("net/minecraft/core/Registry", "get",
+            "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;", "a", "(" + ldesc(FakeRl.class) + ")Ljava/lang/Object;"));
+        e.add(rawMethod("net/minecraft/core/Registry", "getKey",
+            "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", "b", "(Ljava/lang/Object;)" + ldesc(FakeRl.class)));
+        e.add(rawMethod("net/minecraft/resources/ResourceLocation", "tryParse",
+            "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", "c", "(Ljava/lang/String;)" + ldesc(FakeRl.class)));
+
+        e.add(rawMethod("net/minecraft/world/level/block/Block", "defaultBlockState",
+            "()Lnet/minecraft/world/level/block/state/BlockState;", "o", "()" + ldesc(FakeState.class)));
+        e.add(rawMethod("net/minecraft/world/level/block/Block", "getStateDefinition",
+            "()Lnet/minecraft/world/level/block/state/StateDefinition;", "l", "()" + ldesc(FakeStateDef.class)));
+        e.add(rawMethod("net/minecraft/world/level/block/Block", "stateById",
+            "(I)Lnet/minecraft/world/level/block/state/BlockState;", "a", "(I)" + ldesc(FakeState.class)));
+        e.add(rawMethod("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "getBlock",
+            "()Lnet/minecraft/world/level/block/Block;", "b", "()" + ldesc(FakeBlock.class)));
+        e.add(rawMethod("net/minecraft/world/level/block/state/StateDefinition", "getPossibleStates",
+            "()Lcom/google/common/collect/ImmutableList;", "a", "()Ljava/util/List;"));
+
+        return buildMvmap(SymbolTable.MC_1_21_1, e);
+    }
+
+    public static final class FakeMc {
+        public final FakeLr f = new FakeLr();
+        public final FakeGr j = new FakeGr();
+        public final FakeRt rt = new FakeRt();
+        public final FakeWin window = new FakeWin();
+        public final FakeTm tm = new FakeTm();
+        public FakeLevel r = new FakeLevel("minecraft:overworld", true);
+        public FakePlayer s;
+        public FakeRt h() { return rt; }
+        public FakeWin aM() { return window; }
+        public FakeTm aa() { return tm; }
+    }
+
+    public static final class FakeRt {
+        public int h;
+        public int colorTex;
+        public int depthTex;
+        public int f() { return colorTex; }
+        public int g() { return depthTex; }
+    }
+
+    public static final class FakeWin {
+        public long handle;
+        public int w;
+        public int h;
+        public int sw;
+        public int sh;
+        public double scale;
+        public long j() { return handle; }
+        public int l() { return w; }
+        public int m() { return h; }
+        public int n() { return sw; }
+        public int o() { return sh; }
+        public double t() { return scale; }
+    }
+
+    public static final class FakeLr {
+        public final List<String> dirtyCalls = new ArrayList<String>();
+        public void a(int x, int y, int z) { dirtyCalls.add("N:" + x + "," + y + "," + z); }
+        public void b(int x, int y, int z) { dirtyCalls.add("S:" + x + "," + y + "," + z); }
+    }
+
+    public static final class FakeGr {
+        public final FakeCam cam = new FakeCam();
+        public final FakeLt lt = new FakeLt();
+        public float depthFar = 256.0f;
+        public FakeCam l() { return cam; }
+        public FakeLt m() { return lt; }
+        public float g() { return depthFar; }
+    }
+
+    public static final class FakeLt {
+        private FakeTex d;
+    }
+
+    public static final class FakeTm {
+        public final Map<String, FakeTex> textures = new HashMap<String, FakeTex>();
+        public FakeTex b(FakeRl rl) { return textures.get(rl.id); }
+    }
+
+    public static final class FakeTex {
+        private final int id;
+        public FakeTex(int id) { this.id = id; }
+        public int a() { return id; }
+    }
+
+    public enum FakeFogType { LAVA, WATER, POWDER_SNOW, NONE }
+
+    public static final class FakeCam {
+        public FakeVec3 pos = new FakeVec3(0, 0, 0);
+        public float pitch;
+        public float yaw;
+        public FakeFogType fog = FakeFogType.NONE;
+        public double setX;
+        public double setY;
+        public double setZ;
+        public float setYaw;
+        public float setPitch;
+        public FakeVec3 b() { return pos; }
+        public float d() { return pitch; }
+        public float e() { return yaw; }
+        public FakeFogType k() { return fog; }
+        protected void a(double x, double y, double z) { this.setX = x; this.setY = y; this.setZ = z; }
+        protected void a(float yRot, float xRot) { this.setYaw = yRot; this.setPitch = xRot; }
+    }
+
+    public static final class FakeVec3 {
+        public final double c;
+        public final double d;
+        public final double e;
+        public FakeVec3(double x, double y, double z) { this.c = x; this.d = y; this.e = z; }
+    }
+
+    public static final class FakeFog {
+        private static float d;
+        private static float e;
+        private static float f;
+    }
+
+    public static final class FakeMat4 {
+        private final float[] m = new float[16];
+        public FakeMat4() { m[0] = m[5] = m[10] = m[15] = 1.0f; }
+        public static FakeMat4 identity() { return new FakeMat4(); }
+        public static FakeMat4 translation(float tx, float ty, float tz) {
+            FakeMat4 r = new FakeMat4();
+            r.m[12] = tx; r.m[13] = ty; r.m[14] = tz;
+            return r;
+        }
+        public float[] get(float[] dst) { System.arraycopy(m, 0, dst, 0, 16); return dst; }
+        public FakeMat4 invert(FakeMat4 dst) {
+            System.arraycopy(m, 0, dst.m, 0, 16);
+            dst.m[12] = -m[12]; dst.m[13] = -m[13]; dst.m[14] = -m[14];
+            return dst;
+        }
+    }
+
+    public static final class FakeRl {
+        public final String id;
+        public FakeRl(String id) { this.id = id; }
+        public static FakeRl c(String s) { return new FakeRl(s); }
+        @Override public String toString() { return id; }
+        @Override public boolean equals(Object o) { return (o instanceof FakeRl) && id.equals(((FakeRl) o).id); }
+        @Override public int hashCode() { return id.hashCode(); }
+    }
+
+    public static final class FakeRk {
+        public final FakeRl loc;
+        public FakeRk(FakeRl loc) { this.loc = loc; }
+        public FakeRl a() { return loc; }
+    }
+
+    public static final class FakeLevel {
+        public boolean B;
+        public boolean clientSide;
+        public long dayTime;
+        public float rain;
+        public float thunder;
+        public FakeRk dimKey;
+        public final List<String> sets = new ArrayList<String>();
+        public final List<String> removes = new ArrayList<String>();
+        public FakeLevel(String dim, boolean clientSide) {
+            this.dimKey = new FakeRk(new FakeRl(dim));
+            this.B = clientSide;
+            this.clientSide = clientSide;
+        }
+        public long aa() { return dayTime; }
+        public float d(float pt) { return rain; }
+        public float b(float pt) { return thunder; }
+        public FakeRk af() { return dimKey; }
+        public boolean a(FakePos pos, FakeState st, int flags) {
+            sets.add(pos.x + "," + pos.y + "," + pos.z + ":" + st.block.id + "#" + st.meta + ":f" + flags);
+            return true;
+        }
+        public boolean a(FakePos pos, boolean isMoving) {
+            removes.add(pos.x + "," + pos.y + "," + pos.z);
+            return true;
+        }
+    }
+
+    public static final class FakeSrv implements Executor {
+        public final FakeLevel ow;
+        public final List<FakeLevel> all;
+        public final FakePlayerList plist = new FakePlayerList();
+        public boolean sameThread = true;
+        public FakeSrv(FakeLevel ow, List<FakeLevel> all) { this.ow = ow; this.all = all; }
+        public FakeLevel I() { return ow; }
+        public Iterable<FakeLevel> K() { return all; }
+        public FakePlayerList ah() { return plist; }
+        public boolean bx() { return sameThread; }
+        @Override public void execute(Runnable command) { command.run(); }
+    }
+
+    public static final class FakePlayerList {
+        public final List<FakePlayer> players = new ArrayList<FakePlayer>();
+        public List<FakePlayer> t() { return players; }
+    }
+
+    public static final class FakeProfile {
+        private final String name;
+        public FakeProfile(String name) { this.name = name; }
+        public String getName() { return name; }
+    }
+
+    public static final class FakePlayer {
+        public final int id;
+        public final UUID uuid;
+        public final FakeProfile profile;
+        public final FakeLevel lvl;
+        public final FakeInv inv = new FakeInv();
+        public final FakeMenu cd = new FakeMenu();
+        public double x;
+        public double y;
+        public double z;
+        public float yaw;
+        public float pitch;
+        public float headYaw;
+        public float health = 20.0f;
+        public boolean sneaking;
+        public FakePlayer(int id, UUID uuid, String name, FakeLevel lvl, double x, double y, double z,
+                          float yaw, float pitch, int selected) {
+            this.id = id; this.uuid = uuid; this.profile = new FakeProfile(name); this.lvl = lvl;
+            this.x = x; this.y = y; this.z = z; this.yaw = yaw; this.pitch = pitch; this.inv.k = selected;
+        }
+        public int an() { return id; }
+        public UUID cz() { return uuid; }
+        public FakeLevel dO() { return lvl; }
+        public double dt() { return x; }
+        public double dv() { return y; }
+        public double dz() { return z; }
+        public float dE() { return yaw; }
+        public float dG() { return pitch; }
+        public void t(float v) { this.yaw = v; }
+        public void u(float v) { this.pitch = v; }
+        public void o(float v) { this.headYaw = v; }
+        public boolean bW() { return sneaking; }
+        public float ew() { return health; }
+        public FakeInv fY() { return inv; }
+        public FakeProfile fX() { return profile; }
+    }
+
+    public static final class FakeGm {
+        public final FakeLevel c;
+        public final FakePlayer d;
+        public FakeGm(FakeLevel c, FakePlayer d) { this.c = c; this.d = d; }
+    }
+
+    public static final class FakeInv {
+        public int k;
+        private final FakeStack[] slots = new FakeStack[41];
+        public FakeInv() { Arrays.fill(slots, FakeStack.l); }
+        public FakeStack get(int i) { return slots[i]; }
+        public void set(int i, FakeStack s) { slots[i] = s; }
+        public FakeStack a(int i) { return slots[i]; }
+        public void a(int i, FakeStack s) { slots[i] = s; }
+        public int b() { return slots.length; }
+    }
+
+    public static final class FakeMenu {
+        public FakeStack carried = FakeStack.l;
+        public int broadcasts;
+        public FakeStack g() { return carried; }
+        public void b(FakeStack s) { this.carried = s; }
+        public void d() { broadcasts++; }
+    }
+
+    public static final class FakeItem {
+        public final String id;
+        public FakeItem(String id) { this.id = id; }
+    }
+
+    public static final class FakeStack {
+        public static final FakeStack l = new FakeStack(null, 0);
+        public final FakeItem item;
+        public int count;
+        public FakeStack(FakeItem item, int count) { this.item = item; this.count = count; }
+        public boolean e() { return item == null || count <= 0; }
+        public FakeItem g() { return item; }
+        public int H() { return count; }
+        public int j() { return 64; }
+    }
+
+    public static final class FakePos {
+        public final int x;
+        public final int y;
+        public final int z;
+        public FakePos(int x, int y, int z) { this.x = x; this.y = y; this.z = z; }
+        public long a() { return WorldEventGate.packBlockPos(x, y, z); }
+    }
+
+    public static final class FakeBlock {
+        public static final Map<Integer, FakeState> BY_STATE_ID = new HashMap<Integer, FakeState>();
+        public final String id;
+        public final List<FakeState> states = new ArrayList<FakeState>();
+        public final FakeStateDef def;
+        public FakeBlock(String id, int numStates) {
+            this.id = id;
+            for (int i = 0; i < numStates; i++) {
+                states.add(new FakeState(this, i));
+            }
+            this.def = new FakeStateDef(states);
+        }
+        public FakeState o() { return states.get(0); }
+        public FakeStateDef l() { return def; }
+        public static FakeState a(int stateId) { return BY_STATE_ID.get(Integer.valueOf(stateId)); }
+    }
+
+    public static final class FakeState {
+        public final FakeBlock block;
+        public final int meta;
+        public FakeState(FakeBlock block, int meta) { this.block = block; this.meta = meta; }
+        public FakeBlock b() { return block; }
+    }
+
+    public static final class FakeStateDef {
+        public final List<FakeState> states;
+        public FakeStateDef(List<FakeState> states) { this.states = states; }
+        public List<FakeState> a() { return states; }
+    }
+
+    public static final class FakeReg implements Iterable<Object> {
+        public static final FakeReg BLOCK = new FakeReg();
+        public static final FakeReg ITEM = new FakeReg();
+        private final Map<String, Object> byId = new LinkedHashMap<String, Object>();
+        private final Map<Object, FakeRl> byObj = new HashMap<Object, FakeRl>();
+        public void register(String id, Object obj) {
+            byId.put(id, obj);
+            byObj.put(obj, new FakeRl(id));
+        }
+        public boolean d(FakeRl rl) { return byId.containsKey(rl.id); }
+        public Object a(FakeRl rl) { return byId.get(rl.id); }
+        public FakeRl b(Object obj) { return byObj.get(obj); }
+        @Override public Iterator<Object> iterator() { return byId.values().iterator(); }
+    }
+
+    // -------------------------------------------------------------------------
+    // Mock NativeBackend & HeapRegion
+    // -------------------------------------------------------------------------
+
+    private static final class MockBackend implements NativeBackend {
+        interface DispatchCallback {
+            int onDispatch(OffHeapRegion frame, long hookBit);
+        }
+
+        private long nextAddr = 0x10000000L;
+        private final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
+        final List<String> mountedClots = new CopyOnWriteArrayList<String>();
+        long hooksMask;
+        int nextOutFlags;
+        DispatchCallback onDispatch;
+
+        @Override public String backendName() { return "mock"; }
+        @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
+        @Override public boolean bind(String absDllPath) { return true; }
+        @Override public boolean isBound() { return true; }
+
+        @Override
+        public synchronized OffHeapRegion allocAligned(long bytes, long align) {
+            long rem = nextAddr % align;
+            if (rem != 0L) {
+                nextAddr += (align - rem);
+            }
+            long addr = nextAddr;
+            nextAddr += ((bytes + align - 1L) / align) * align;
+            HeapRegion r = new HeapRegion(addr, (int) bytes);
+            regions.put(Long.valueOf(addr), r);
+            return r;
+        }
+
+        private synchronized HeapRegion find(long addr) { return regions.get(Long.valueOf(addr)); }
+        @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+        @Override public int init(long frameAddr, long glLoaderAddr) {
+            HeapRegion f = find(frameAddr);
+            if (f != null) {
+                f.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, hooksMask);
+                return 0;
+            }
+            return -1;
+        }
+        @Override public void shutdown() {}
+        @Override public int dispatch(long frameAddr, long hookBit) {
+            HeapRegion f = find(frameAddr);
+            return (onDispatch != null && f != null) ? onDispatch.onDispatch(f, hookBit) : nextOutFlags;
+        }
+        @Override public int pollControl(long frameAddr) { return 0; }
+        @Override public void onResize(long frameAddr, int width, int height) {}
+        @Override public long mmapClot(long slot, String clotPath) { mountedClots.add(clotPath); return 4096L; }
+        @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+        @Override public int setConfig(long flags, String key, String val) { return 0; }
+        @Override public long query(long kind, long arg, long outAddr, long outCap) {
+            if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH) {
+                HeapRegion dst = find(outAddr);
+                if (dst != null && outCap >= 8L) {
+                    dst.putLong(0L, HostAbi.ABI_SCHEMA_HASH);
+                }
+                return 8L;
+            }
+            return -1L;
+        }
+        @Override public int threadEnter() { return 0; }
+        @Override public void threadLeave() {}
+        @Override public int lastTrap() { return 0; }
+        @Override public void releaseFence() {}
+        @Override public void acquireFence() {}
+        @Override public long loadLongAcquire(long addr) { return 0L; }
+        @Override public void storeLongRelease(long addr, long value) {}
+    }
+
+    private static final class HeapRegion implements OffHeapRegion {
+        private final long addr;
+        private final byte[] bytes;
+        private final ByteBuffer buf;
+
+        HeapRegion(long addr, int size) {
+            this.addr = addr;
+            this.bytes = new byte[size];
+            this.buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        @Override public long address() { return addr; }
+        @Override public long byteSize() { return bytes.length; }
+        @Override public synchronized byte getByte(long o) { return bytes[(int) o]; }
+        @Override public synchronized short getShort(long o) { return buf.getShort((int) o); }
+        @Override public synchronized int getInt(long o) { return buf.getInt((int) o); }
+        @Override public synchronized long getLong(long o) { return buf.getLong((int) o); }
+        @Override public synchronized float getFloat(long o) { return buf.getFloat((int) o); }
+        @Override public synchronized double getDouble(long o) { return buf.getDouble((int) o); }
+        @Override public synchronized void putByte(long o, byte v) { bytes[(int) o] = v; }
+        @Override public synchronized void putShort(long o, short v) { buf.putShort((int) o, v); }
+        @Override public synchronized void putInt(long o, int v) { buf.putInt((int) o, v); }
+        @Override public synchronized void putLong(long o, long v) { buf.putLong((int) o, v); }
+        @Override public synchronized void putFloat(long o, float v) { buf.putFloat((int) o, v); }
+        @Override public synchronized void putDouble(long o, double v) { buf.putDouble((int) o, v); }
+        @Override public synchronized void getBytes(long o, byte[] dst, int dstOff, int len) {
+            System.arraycopy(bytes, (int) o, dst, dstOff, len);
+        }
+        @Override public synchronized void putBytes(long o, byte[] src, int srcOff, int len) {
+            System.arraycopy(src, srcOff, bytes, (int) o, len);
+        }
+        @Override public synchronized long loadLongAcquire(long o) { return buf.getLong((int) o); }
+        @Override public synchronized void storeLongRelease(long o, long v) { buf.putLong((int) o, v); }
+        @Override public synchronized void fillZero(long o, long len) {
+            Arrays.fill(bytes, (int) o, (int) (o + len), (byte) 0);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Assertions
+    // -------------------------------------------------------------------------
+
+    private static void check(boolean cond, String msg) {
+        if (cond) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("  FAIL: " + msg);
+        }
+    }
+
+    private static void checkEq(int expected, int actual, String msg) {
+        check(expected == actual, msg + " (expected=" + expected + ", actual=" + actual + ")");
+    }
+
+    private static void checkEq(long expected, long actual, String msg) {
+        check(expected == actual, msg + " (expected=" + expected + ", actual=" + actual + ")");
+    }
+
+    private static void checkEq(float expected, float actual, String msg) {
+        check(Float.compare(expected, actual) == 0, msg + " (expected=" + expected + ", actual=" + actual + ")");
+    }
+
+    private static void checkEq(double expected, double actual, String msg) {
+        check(Double.compare(expected, actual) == 0, msg + " (expected=" + expected + ", actual=" + actual + ")");
+    }
+
+    private static void checkEq(Object expected, Object actual, String msg) {
+        boolean eq = (expected == null) ? (actual == null) : expected.equals(actual);
+        check(eq, msg + " (expected=" + expected + ", actual=" + actual + ")");
+    }
+}

@@ -14,6 +14,24 @@ priv const SDK_TOOLTIP_PAD_Y: f32 = 3.0f32
 priv const SDK_HC_DEFAULT_BORDER: u32 = 0xFFFF00FFu32
 priv const SDK_TAB_GAP: f32 = 2.0f32
 priv const SDK_GHOST_VEIL: u32 = 0xFFFFFF30u32
+priv const SDK_DEFAULT_SCROLL_STEP: f32 = 16.0f32
+priv const COLOR_FURNACE_ARROW_FILL: u32 = 0xF2F2F2FFu32
+priv const COLOR_FURNACE_ARROW_SHADE: u32 = 0xB8B8B8FFu32
+priv const COLOR_ENERGY_SCANLINE: u32 = 0x0000002Cu32
+priv const COLOR_ENERGY_SPARK: u32 = 0xFFFFFF38u32
+
+/// Standard width in logical pixels of `furnace_progress_arrow` (`22x16`).
+pub const FURNACE_ARROW_W: f32 = 22.0f32
+/// Standard height in logical pixels of `furnace_progress_arrow` (`22x16`).
+pub const FURNACE_ARROW_H: f32 = 16.0f32
+/// Standard width in logical pixels of `burn_flame_gauge` (`14x14`).
+pub const BURN_FLAME_W: f32 = 14.0f32
+/// Standard height in logical pixels of `burn_flame_gauge` (`14x14`).
+pub const BURN_FLAME_H: f32 = 14.0f32
+/// Standard width in logical pixels of `vertical_energy_bar` (`14x52`).
+pub const ENERGY_BAR_W: f32 = 14.0f32
+/// Standard height in logical pixels of `vertical_energy_bar` (`14x52`).
+pub const ENERGY_BAR_H: f32 = 52.0f32
 
 // ---------------------------------------------------------------------------
 // Internal UiV2 drawing and measurement helpers (zero `ui` references)
@@ -61,22 +79,29 @@ priv fn sdk_gradient_v(r: marrow.Rect, top_rgba: u32, bot_rgba: u32) needs { mar
     )
 }
 
-// Draws a crisp 1px perimeter border as four solid quads so the interior stays untouched
-// (avoiding `SURF_SOLID_RECT` treating `rgba0 = 0, rgba1 = col` as a gradient fill).
+// Draws a crisp 1px perimeter border in a single `UiV2.surface` call using
+// `SURF_FLAG_BORDER | SURF_FLAG_BORDER_ONLY` so the interior stays untouched.
 priv fn sdk_frame_1px(r: marrow.Rect, rgba: u32) needs { marrow.UiV2 } {
     if !(r.w >= 1.0f32) || !(r.h >= 1.0f32) || (rgba & 0xFFu32) == 0u32 {
         return
     }
-    sdk_fill_rect(marrow.rect(r.x, r.y, r.w, 1.0f32), rgba)
-    if r.h > 1.0f32 {
-        sdk_fill_rect(marrow.rect(r.x, r.y + r.h - 1.0f32, r.w, 1.0f32), rgba)
-    }
-    if r.h > 2.0f32 {
-        sdk_fill_rect(marrow.rect(r.x, r.y + 1.0f32, 1.0f32, r.h - 2.0f32), rgba)
-        if r.w > 1.0f32 {
-            sdk_fill_rect(marrow.rect(r.x + r.w - 1.0f32, r.y + 1.0f32, 1.0f32, r.h - 2.0f32), rgba)
-        }
-    }
+    marrow.UiV2.surface(
+        r,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0u32
+            rgba1: rgba
+            radius_px: 0u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_BORDER | marrow.SURF_FLAG_BORDER_ONLY
+        },
+    )
+}
+
+priv fn sdk_item_occupied(stack: marrow.ItemView) -> bool {
+    stack.id.len() > 0u64 || stack.key != 0u64 || stack.count > 0u32 || stack.count_i64 > 0i64
 }
 
 priv fn sdk_rich_flags(shadow: bool, emit_node: bool) -> u8 {
@@ -332,7 +357,10 @@ pub fn container_panel_sdk(
     }
     let excl_id: str = format_pair(id, ".", "excl")
     marrow.UiV2.r#region(excl_id, sr, true)
-    let _: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Panel, title, 0.0f32, true, true, sr)
+    let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Panel, title, 0.0f32, true, true, sr)
+    if inter.hovered {
+        marrow.UiV2.capture_mouse()
+    }
 }
 
 /// Draws a pixel-snapped Minecraft rich-text label at `(x, y)` tinted with
@@ -383,6 +411,9 @@ pub fn mc_button_sdk(
         return false
     }
     let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Button, label, 0.0f32, false, enabled, sr)
+    if inter.hovered || inter.held {
+        marrow.UiV2.capture_mouse()
+    }
     let hovered: bool = enabled && inter.hovered
     let clicked: bool = enabled && inter.clicked
     let pressed: bool = enabled && inter.held
@@ -414,6 +445,9 @@ pub fn mc_cycle_button_sdk(
     let cur_opt: str = options[cur.to_u64()]
     let cur_lbl: str = if prefix.len() > 0u64 { format_pair(prefix, ": ", cur_opt) } else { cur_opt.clone() }
     let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Button, cur_lbl, cur.to_f32(), false, true, sr)
+    if inter.hovered || inter.held {
+        marrow.UiV2.capture_mouse()
+    }
     let next: u32 = if inter.clicked {
         ((cur.to_u64() + 1u64) % n).to_u32()
     } else {
@@ -443,6 +477,9 @@ pub fn mc_checkbox_sdk(
     let hit_r: marrow.Rect = marrow.rect(sx, sy, snap_px(CHECK_SIZE + label_w), CHECK_SIZE)
     let pre_val: f32 = if checked { 1.0f32 } else { 0.0f32 }
     let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Toggle, label, pre_val, checked, true, hit_r)
+    if inter.hovered || inter.held {
+        marrow.UiV2.capture_mouse()
+    }
     let next: bool = if inter.clicked { !checked } else { checked }
 
     let spr: u32 = if next { theme.SPR_CHECK_ON } else { theme.SPR_CHECK_OFF }
@@ -479,6 +516,9 @@ pub fn mc_toggle_sdk(
     }
     let pre_val: f32 = if checked { 1.0f32 } else { 0.0f32 }
     let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Toggle, label, pre_val, checked, true, sr)
+    if inter.hovered || inter.held {
+        marrow.UiV2.capture_mouse()
+    }
     let next: bool = if inter.clicked { !checked } else { checked }
 
     if inter.hovered {
@@ -563,6 +603,9 @@ pub fn mc_slider_sdk(
     }
 
     let active_hl: bool = inter.hovered || inter.held
+    if active_hl {
+        marrow.UiV2.capture_mouse()
+    }
     sdk_fill_rect(sr, th.tokens.slot_bg)
     if sr.w > 2.0f32 && sr.h > 2.0f32 {
         sdk_fill_rect(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, sr.w - 2.0f32, 1.0f32), th.tokens.slot_bevel_dark)
@@ -668,10 +711,11 @@ pub fn mc_slot_sdk(
     } else {
         sr
     }
-    if (flags & marrow.SLOT_FLAG_GHOST) != 0u8 && (stack.id.len() > 0u64 || stack.count > 0u32) {
+    if (flags & marrow.SLOT_FLAG_GHOST) != 0u8 && sdk_item_occupied(stack) {
         sdk_fill_rect(inner, SDK_GHOST_VEIL)
     }
     if hovered {
+        marrow.UiV2.capture_mouse()
         let veil: u32 = if dark { COLOR_SLOT_VEIL_DARK } else { COLOR_SLOT_VEIL_LIGHT }
         sdk_fill_rect(inner, veil)
     }
@@ -1005,6 +1049,9 @@ pub fn mc_gauge_sdk(
 
     let node_label: str = if title.len() > 0u64 { format_pair(title, ": ", detail) } else { detail.clone() }
     let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Plot, node_label, clamped, false, true, sr)
+    if inter.hovered {
+        marrow.UiV2.capture_mouse()
+    }
     if inter.hovered && (title.len() > 0u64 || detail.len() > 0u64) {
         let body: [str; 1] = [detail.clone()]
         sdk_tooltip_impl(
@@ -1150,6 +1197,9 @@ priv fn sdk_tab_oriented(
         return false
     }
     let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Tab, label, 0.0f32, active, true, sr)
+    if inter.hovered {
+        marrow.UiV2.capture_mouse()
+    }
     sdk_draw_tab_visual(th, label, active || inter.clicked, inter.hovered, side_tab, sr)
     inter.clicked
 }
@@ -1232,6 +1282,9 @@ pub fn mc_tabs_sdk(
         i += 1u64
     }
 
+    if hovered_idx >= 0i32 {
+        marrow.UiV2.capture_mouse()
+    }
     let active_r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
     i = 0u64
     cur_x = sr.x
@@ -1280,7 +1333,7 @@ pub fn mc_scrollbar_sdk(
     }
     let can_scroll: bool = max_scroll > 0.0f32
     let next_scroll: f32 = if can_scroll {
-        let (dragged, _di): (f32, marrow.Interaction) = marrow.UiV2.drag_axis(
+        let (dragged, di): (f32, marrow.Interaction) = marrow.UiV2.drag_axis(
             id,
             "Scrollbar",
             cur_scroll,
@@ -1290,9 +1343,15 @@ pub fn mc_scrollbar_sdk(
             true,
             tr,
         )
+        if di.hovered || di.held || marrow.UiV2.hit_test(tr) {
+            marrow.UiV2.capture_mouse()
+        }
         clamp_f32(dragged, 0.0f32, max_scroll)
     } else {
-        let _: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Slider, "Scrollbar", 0.0f32, false, false, tr)
+        let si: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Slider, "Scrollbar", 0.0f32, false, false, tr)
+        if si.hovered || marrow.UiV2.hit_test(tr) {
+            marrow.UiV2.capture_mouse()
+        }
         0.0f32
     }
 
@@ -1399,6 +1458,7 @@ pub fn mc_side_config_cube_sdk(
             COLOR_WHITE,
         )
         if inter.hovered {
+            marrow.UiV2.capture_mouse()
             sdk_fill_rect(marrow.rect(fr.x + 1.0f32, fr.y + 1.0f32, fr.w - 2.0f32, fr.h - 2.0f32), th.tokens.slot_hover)
             let detail: [str; 1] = [format_pair("Mode: ", "", side_mode_name(mode))]
             sdk_tooltip_impl(
@@ -1441,6 +1501,9 @@ pub fn mc_redstone_button_sdk(
         true,
         r,
     )
+    if inter.hovered || inter.held {
+        marrow.UiV2.capture_mouse()
+    }
     let next: u8 = if inter.clicked { (cur + 1u8) % REDSTONE_MODE_COUNT } else { cur }
     let (btn_spr, tint): (u32, u32) = sdk_button_sprite(th, true, inter.hovered, inter.held)
     marrow.UiV2.nine_slice(btn_spr, r, 1.0f32, false, tint)
@@ -1489,7 +1552,7 @@ pub fn mc_top_hover_bar_sdk(
         return
     }
     let lh: f32 = sdk_line_h()
-    let has_icon: bool = icon.id.len() > 0u64 || icon.count > 0u32
+    let has_icon: bool = sdk_item_occupied(icon)
     let has_detail: bool = detail_line.len() > 0u64
     let has_mod: bool = mod_name.len() > 0u64
     let has_progress: bool = std.f32.is_finite(progress01) && progress01 >= 0.0f32
@@ -1594,7 +1657,10 @@ pub fn mc_list_well_sdk(th: VanillaTheme, id: str, r: marrow.Rect) -> marrow.Rec
     if is_high_contrast(th) {
         sdk_frame_1px(sr, th.tokens.border_outer)
     }
-    let _: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Panel, "", 0.0f32, false, true, sr)
+    let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Panel, "", 0.0f32, false, true, sr)
+    if inter.hovered {
+        marrow.UiV2.capture_mouse()
+    }
     let pad: f32 = if sr.w > 2.0f32 && sr.h > 2.0f32 { 1.0f32 } else { 0.0f32 }
     marrow.rect(sr.x + pad, sr.y + pad, max_f32(sr.w - pad * 2.0f32, 0.0f32), max_f32(sr.h - pad * 2.0f32, 0.0f32))
 }
@@ -1613,6 +1679,9 @@ pub fn mc_list_row_sdk(
         return false
     }
     let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Button, label, 0.0f32, selected, true, sr)
+    if inter.hovered {
+        marrow.UiV2.capture_mouse()
+    }
     let is_sel: bool = selected || inter.clicked
     if is_sel {
         let sel_bg: u32 = if is_high_contrast(th) {
@@ -1640,4 +1709,351 @@ pub fn mc_list_row_sdk(
         sdk_draw_rich(label, sr.x + 4.0f32, ty, col, shadow)
     }
     inter.clicked
+}
+
+// ---------------------------------------------------------------------------
+// Reusable `UiV2` machine and container widgets (integer pixel grid)
+// ---------------------------------------------------------------------------
+
+/// Draws an interactive `cols x rows` grid of recessed `18x18` (`SLOT_SIZE`)
+/// Minecraft container slots anchored at `(origin_x, origin_y)`.
+/// Each slot constructs a `marrow.ItemView` carrying `keys[i]` in `key` and
+/// `counts[i]` (clamped to `>= 0`) in `count_i64` (saturating `count` to
+/// `0xFFFF_FFFF` for stacks above `u32` range), emitting it via `UiV2.slot_ex`.
+/// Indices past the end of `keys` or `counts` render as empty recessed slots.
+/// Returns the zero-based clicked slot index (`0..cols*rows`) for the first slot
+/// firing a non-`None` `SlotAction`, or `-1` when idle or when `cols`/`rows` is `0`.
+pub fn container_slot_grid(
+    th: VanillaTheme,
+    id_prefix: str,
+    origin_x: f32,
+    origin_y: f32,
+    cols: u32,
+    rows: u32,
+    keys: [u64],
+    counts: [i64],
+) -> i32 needs { marrow.UiV2 } {
+    if cols == 0u32 || rows == 0u32 {
+        return -1i32
+    }
+    let ox: f32 = snap_px(origin_x)
+    let oy: f32 = snap_px(origin_y)
+    let total: u64 = cols.to_u64() * rows.to_u64()
+    let clicked_idx: i32 = -1i32
+    let i: u64 = 0u64
+    while i < total {
+        let cell: layout.Rect = layout.grid_cell_rect(ox, oy, i.to_u32(), cols, SLOT_SIZE, SLOT_SIZE, 0.0f32, 0.0f32, 0.0f32)
+        let cr: marrow.Rect = marrow.rect(cell.x, cell.y, cell.w, cell.h)
+        let key: u64 = if i < keys.len() { keys[i] } else { 0u64 }
+        let raw_count: i64 = if i < counts.len() { counts[i] } else { 0i64 }
+        let count_i64: i64 = if raw_count > 0i64 { raw_count } else { 0i64 }
+        let stack: marrow.ItemView = if key == 0u64 && count_i64 == 0i64 {
+            marrow.item_view_empty()
+        } else {
+            let count_u32: u32 = if count_i64 > 0xFFFF_FFFFi64 { 0xFFFF_FFFFu32 } else { count_i64.to_u32() }
+            marrow.ItemView {
+                id: ""
+                nbt_hash: 0u64
+                count: count_u32
+                max_damage: 0u32
+                damage: 0u32
+                cooldown01: 0.0f32
+                glint: false
+                is_fluid: false
+                key
+                count_i64
+            }
+        }
+        let slot_id: str = format_indexed_id(id_prefix, i)
+        let act: marrow.SlotAction = mc_slot_sdk(th, slot_id, stack, 0u8, cr)
+        if clicked_idx < 0i32 && act != marrow.SlotAction.None && i <= 0x7FFF_FFFFu64 {
+            clicked_idx = i.to_i32()
+        }
+        i += 1u64
+    }
+    clicked_idx
+}
+
+/// Draws a chunky integer-pixel `22x16` (`FURNACE_ARROW_W x FURNACE_ARROW_H`)
+/// stepped Minecraft furnace smelting arrow at `(x, y)` filling left-to-right
+/// for `progress01` in `[0.0, 1.0]` (non-finite inputs clamp to `0.0`).
+/// Every surface uses `radius_px = 0` on whole logical pixels with a recessed
+/// groove background and a raised bright stepped fill.
+pub fn furnace_progress_arrow(
+    th: VanillaTheme,
+    id: str,
+    progress01: f32,
+    x: f32,
+    y: f32,
+) needs { marrow.UiV2 } {
+    let rx: f32 = snap_px(x)
+    let ry: f32 = snap_px(y)
+    let r: marrow.Rect = marrow.rect(rx, ry, FURNACE_ARROW_W, FURNACE_ARROW_H)
+    let p: f32 = clamp01(progress01)
+    let hc: bool = is_high_contrast(th)
+    let bg_col: u32 = th.tokens.slot_bg
+    let tl_col: u32 = if hc { th.tokens.border_outer } else { th.tokens.slot_bevel_dark }
+    let br_col: u32 = if hc { th.tokens.border_inner } else { th.tokens.slot_bevel_light }
+
+    // Recessed shaft (columns 0..14, rows 5..11).
+    sdk_fill_rect(marrow.rect(rx, ry + 5.0f32, 14.0f32, 6.0f32), bg_col)
+    sdk_fill_rect(marrow.rect(rx, ry + 5.0f32, 14.0f32, 1.0f32), tl_col)
+    sdk_fill_rect(marrow.rect(rx, ry + 10.0f32, 14.0f32, 1.0f32), br_col)
+    sdk_fill_rect(marrow.rect(rx, ry + 6.0f32, 1.0f32, 4.0f32), tl_col)
+
+    // Recessed stepped arrowhead (columns 14..22, height 16 down to 2 in 2px steps).
+    let col: u32 = 0u32
+    while col < 8u32 {
+        let cf: f32 = col.to_f32()
+        let ch: f32 = 16.0f32 - cf * 2.0f32
+        let cx: f32 = rx + 14.0f32 + cf
+        let cy: f32 = ry + cf
+        sdk_fill_rect(marrow.rect(cx, cy, 1.0f32, ch), bg_col)
+        sdk_fill_rect(marrow.rect(cx, cy, 1.0f32, 1.0f32), tl_col)
+        sdk_fill_rect(marrow.rect(cx, cy + ch - 1.0f32, 1.0f32, 1.0f32), br_col)
+        col += 1u32
+    }
+    sdk_fill_rect(marrow.rect(rx + 14.0f32, ry, 1.0f32, 5.0f32), tl_col)
+    sdk_fill_rect(marrow.rect(rx + 14.0f32, ry + 11.0f32, 1.0f32, 5.0f32), tl_col)
+
+    // Stepped bright fill clipped strictly to integer `fill_px` columns.
+    if p > 0.0f32 {
+        let fill_px: f32 = clamp_f32(std.f32.round(p * FURNACE_ARROW_W), 1.0f32, FURNACE_ARROW_W)
+        let fill_col: u32 = if hc { th.tokens.border_focus } else { COLOR_FURNACE_ARROW_FILL }
+        let hi_col: u32 = COLOR_WHITE
+        let lo_col: u32 = if hc { scale_rgb(th.tokens.border_focus, 75u32, 100u32) } else { COLOR_FURNACE_ARROW_SHADE }
+        let shaft_w: f32 = min_f32(fill_px, 14.0f32)
+        if shaft_w > 0.0f32 {
+            sdk_fill_rect(marrow.rect(rx, ry + 5.0f32, shaft_w, 6.0f32), fill_col)
+            sdk_fill_rect(marrow.rect(rx, ry + 5.0f32, shaft_w, 1.0f32), hi_col)
+            sdk_fill_rect(marrow.rect(rx, ry + 10.0f32, shaft_w, 1.0f32), lo_col)
+        }
+        let fcol: u32 = 0u32
+        while fcol < 8u32 && 14.0f32 + fcol.to_f32() < fill_px {
+            let cf: f32 = fcol.to_f32()
+            let ch: f32 = 16.0f32 - cf * 2.0f32
+            let cx: f32 = rx + 14.0f32 + cf
+            let cy: f32 = ry + cf
+            sdk_fill_rect(marrow.rect(cx, cy, 1.0f32, ch), fill_col)
+            sdk_fill_rect(marrow.rect(cx, cy, 1.0f32, 1.0f32), hi_col)
+            sdk_fill_rect(marrow.rect(cx, cy + ch - 1.0f32, 1.0f32, 1.0f32), lo_col)
+            fcol += 1u32
+        }
+    }
+    let lbl: str = format_pct_label(p)
+    let _: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Plot, lbl, p, false, false, r)
+}
+
+/// Draws a `14x14` (`BURN_FLAME_W x BURN_FLAME_H`) bottom-up furnace burn flame
+/// gauge at `(x, y)` for `burn01` in `[0.0, 1.0]` using `UiV2.tiled_sprite`
+/// (`SPR_FLAME_BG` / `SPR_FLAME_FILL`), adding a single `1px` `SURF_FLAG_BORDER_ONLY`
+/// rim in high-contrast mode.
+pub fn burn_flame_gauge(
+    th: VanillaTheme,
+    id: str,
+    burn01: f32,
+    x: f32,
+    y: f32,
+) needs { marrow.UiV2 } {
+    mc_burn_flame_sdk(id, burn01, x, y)
+    if is_high_contrast(th) {
+        let r: marrow.Rect = marrow.rect(snap_px(x), snap_px(y), BURN_FLAME_W, BURN_FLAME_H)
+        sdk_frame_1px(r, th.tokens.border_outer)
+    }
+}
+
+/// Draws a recessed `14x52` (`ENERGY_BAR_W x ENERGY_BAR_H`) vertical Forge Energy
+/// gauge at `(x, y)` with a crisp integer-pixel dithered FE fill column and a hover
+/// tooltip displaying `tooltip_text` (defaults to `"Energy"` when empty) plus the
+/// formatted `"<energy> / <capacity>"` FE readout. Captures mouse input on hover.
+pub fn vertical_energy_bar(
+    th: VanillaTheme,
+    id: str,
+    energy: i64,
+    capacity: i64,
+    tooltip_text: str,
+    x: f32,
+    y: f32,
+) needs { marrow.UiV2 } {
+    let sr: marrow.Rect = marrow.rect(snap_px(x), snap_px(y), ENERGY_BAR_W, ENERGY_BAR_H)
+    let safe_energy: i64 = if energy > 0i64 { energy } else { 0i64 }
+    let safe_cap: i64 = if capacity > 0i64 { capacity } else { 0i64 }
+    let fill01: f32 = ratio01_i64(safe_energy, safe_cap)
+
+    marrow.UiV2.nine_slice(theme.SPR_SLOT_DARK, sr, 1.0f32, false, COLOR_WHITE)
+    if is_high_contrast(th) {
+        sdk_frame_1px(sr, th.tokens.border_outer)
+    }
+    let inner: marrow.Rect = marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, ENERGY_BAR_W - 2.0f32, ENERGY_BAR_H - 2.0f32)
+    let fh: f32 = gauge_fill_height(fill01, inner.h)
+    if fh > 0.0f32 {
+        let fy: f32 = clamp_f32(inner.y + inner.h - fh, inner.y, inner.y + inner.h)
+        let base_col: u32 = th.tokens.gauge_energy
+        let bot_col: u32 = scale_rgb(base_col, 68u32, 100u32)
+        sdk_gradient_v(marrow.rect(inner.x, fy, inner.w, fh), base_col, bot_col)
+        // Left specular highlight rail and right depth shade rail.
+        sdk_fill_rect(marrow.rect(inner.x + 1.0f32, fy, 1.0f32, fh), scale_rgb(base_col, 132u32, 100u32))
+        sdk_fill_rect(marrow.rect(inner.x + inner.w - 2.0f32, fy, 1.0f32, fh), scale_rgb(base_col, 62u32, 100u32))
+        // Crisp 1px alternating scanline and staggered spark pixel dither.
+        let fh_i: u32 = fh.to_u32()
+        let row: u32 = 0u32
+        while row < fh_i {
+            let ry: f32 = inner.y + inner.h - 1.0f32 - row.to_f32()
+            if (row % 2u32) == 0u32 {
+                sdk_fill_rect(marrow.rect(inner.x + 2.0f32, ry, inner.w - 4.0f32, 1.0f32), COLOR_ENERGY_SCANLINE)
+            } else if (row % 4u32) == 1u32 {
+                sdk_fill_rect(marrow.rect(inner.x + 3.0f32, ry, 2.0f32, 1.0f32), COLOR_ENERGY_SPARK)
+                sdk_fill_rect(marrow.rect(inner.x + 7.0f32, ry, 2.0f32, 1.0f32), COLOR_ENERGY_SPARK)
+            } else {
+                sdk_fill_rect(marrow.rect(inner.x + 5.0f32, ry, 2.0f32, 1.0f32), COLOR_ENERGY_SPARK)
+            }
+            row += 1u32
+        }
+        if fh >= 2.0f32 {
+            sdk_fill_rect(marrow.rect(inner.x, fy, inner.w, 1.0f32), scale_rgb(base_col, 145u32, 100u32))
+        }
+    }
+
+    let title: str = if tooltip_text.len() > 0u64 { tooltip_text.clone() } else { "Energy" }
+    let detail: str = format_pair(text.format_energy_fe(safe_energy), " / ", text.format_energy_fe(safe_cap))
+    let node_label: str = format_pair(title, ": ", detail)
+    let inter: marrow.Interaction = marrow.UiV2.sense_ex(id, marrow.UiRole.Plot, node_label, fill01, false, true, sr)
+    if inter.hovered {
+        marrow.UiV2.capture_mouse()
+        let body: [str; 1] = [detail]
+        sdk_tooltip_impl(
+            format_pair(id, ".", "tip"),
+            title,
+            text.COLOR_WHITE,
+            body,
+            text.COLOR_GRAY,
+            th.tokens.border_focus,
+            is_high_contrast(th),
+        )
+    }
+}
+
+/// Draws a recessed vertical fluid tank gauge at `r` with a tinted fluid column,
+/// bright `1px` top meniscus crest, 10-division pixel calibration tick marks, and
+/// a millibucket hover tooltip. Falls back to `th.tokens.gauge_water` when
+/// `fluid_rgba` has zero alpha.
+pub fn fluid_tank_gauge(
+    th: VanillaTheme,
+    id: str,
+    label: str,
+    amount_mb: i64,
+    capacity_mb: i64,
+    fluid_rgba: u32,
+    r: marrow.Rect,
+) needs { marrow.UiV2 } {
+    let tint: u32 = if (fluid_rgba & 0xFFu32) != 0u32 { fluid_rgba } else { th.tokens.gauge_water }
+    mc_tank_gauge_sdk(th, id, label, amount_mb, capacity_mb, tint, true, r)
+}
+
+/// Draws a chunky vertical Minecraft scrollbar (recessed 9-slice track and raised
+/// beveled thumb) at `track`, backed directly by retained `UiV2.scroll_offset`
+/// (keyed by `id`) over `scroll_area` (and `track` when hovering the track itself).
+/// Synchronizes thumb drags (`UiV2.drag_axis` on `"${id}.thumb"`) via
+/// `UiV2.set_scroll_offset`, resets to `0.0` when `track` is empty or
+/// `content_h <= view_h`, and calls `UiV2.capture_mouse` while hovered or dragged.
+/// Returns the clamped offset in `[0.0, max(content_h - view_h, 0.0)]`.
+pub fn chunky_scrollbar(
+    th: VanillaTheme,
+    id: str,
+    track: marrow.Rect,
+    scroll_area: marrow.Rect,
+    content_h: f32,
+    view_h: f32,
+    step_px: f32,
+) -> f32 needs { marrow.UiV2 } {
+    let tr: marrow.Rect = snap_rect(track)
+    if !(tr.w > 0.0f32) || !(tr.h > 0.0f32) {
+        marrow.UiV2.set_scroll_offset(id, 0.0f32)
+        return 0.0f32
+    }
+    let area: marrow.Rect = snap_rect(scroll_area)
+    let safe_ch: f32 = if std.f32.is_finite(content_h) && content_h > 0.0f32 { content_h } else { 0.0f32 }
+    let safe_vh: f32 = if std.f32.is_finite(view_h) && view_h > 0.0f32 { view_h } else { 0.0f32 }
+    let safe_step: f32 = if std.f32.is_finite(step_px) && step_px > 0.0f32 { step_px } else { SDK_DEFAULT_SCROLL_STEP }
+    let max_scroll: f32 = max_f32(safe_ch - safe_vh, 0.0f32)
+
+    let track_hov: bool = marrow.UiV2.hit_test(tr)
+    let area_hov: bool = area.w > 0.0f32 && area.h > 0.0f32 && marrow.UiV2.hit_test(area)
+    let wheel_raw: f32 = if area.w > 0.0f32 && area.h > 0.0f32 {
+        marrow.UiV2.scroll_offset(id, area, safe_ch, safe_vh, safe_step)
+    } else {
+        marrow.UiV2.scroll_offset(id, tr, safe_ch, safe_vh, safe_step)
+    }
+    let wheel_y: f32 = if track_hov && !area_hov && area.w > 0.0f32 && area.h > 0.0f32 {
+        marrow.UiV2.scroll_offset(id, tr, safe_ch, safe_vh, safe_step)
+    } else {
+        wheel_raw
+    }
+    let cur_scroll: f32 = clamp_f32(wheel_y, 0.0f32, max_scroll)
+    let thumb_id: str = format_pair(id, ".", "thumb")
+    let next_scroll: f32 = if max_scroll > 0.0f32 {
+        let (dragged, di): (f32, marrow.Interaction) = marrow.UiV2.drag_axis(
+            thumb_id,
+            "Scrollbar",
+            cur_scroll,
+            0.0f32,
+            max_scroll,
+            0.0f32,
+            true,
+            tr,
+        )
+        if di.hovered || di.held || track_hov {
+            marrow.UiV2.capture_mouse()
+        }
+        let clamped_drag: f32 = clamp_f32(dragged, 0.0f32, max_scroll)
+        if clamped_drag != cur_scroll {
+            marrow.UiV2.set_scroll_offset(id, clamped_drag)
+        }
+        clamped_drag
+    } else {
+        marrow.UiV2.set_scroll_offset(id, 0.0f32)
+        let si: marrow.Interaction = marrow.UiV2.sense_ex(thumb_id, marrow.UiRole.Slider, "Scrollbar", 0.0f32, false, false, tr)
+        if si.hovered || track_hov {
+            marrow.UiV2.capture_mouse()
+        }
+        0.0f32
+    }
+
+    let dark: bool = is_dark_like(th)
+    let hc: bool = is_high_contrast(th)
+    let track_spr: u32 = if dark { theme.SPR_SCROLL_TRACK_DARK } else { theme.SPR_SCROLL_TRACK }
+    let track_tint: u32 = if hc { COLOR_HC_SURFACE_TINT } else { COLOR_WHITE }
+    marrow.UiV2.nine_slice(track_spr, tr, 1.0f32, false, track_tint)
+    if hc {
+        sdk_frame_1px(tr, th.tokens.border_outer)
+    }
+
+    let pad: f32 = if tr.w > 2.0f32 && tr.h > 2.0f32 { 1.0f32 } else { 0.0f32 }
+    let inner: layout.Rect = layout.rect(
+        tr.x + pad,
+        tr.y + pad,
+        max_f32(tr.w - pad * 2.0f32, 0.0f32),
+        max_f32(tr.h - pad * 2.0f32, 0.0f32),
+    )
+    let raw_thumb: layout.Rect = layout.scrollbar_thumb(inner, safe_vh, safe_ch, next_scroll, MIN_THUMB_H)
+    let thumb_l: layout.Rect = layout.clamp_inside(layout.snap_rect(raw_thumb), inner)
+    let thumb_r: marrow.Rect = marrow.rect(thumb_l.x, thumb_l.y, thumb_l.w, thumb_l.h)
+    if thumb_r.w > 0.0f32 && thumb_r.h > 0.0f32 {
+        let thumb_hov: bool = marrow.UiV2.hit_test(thumb_r)
+        let thumb_spr: u32 = if dark { theme.SPR_SCROLL_THUMB_DARK } else { theme.SPR_SCROLL_THUMB }
+        let thumb_tint: u32 = if hc {
+            if thumb_hov { th.tokens.border_focus } else { COLOR_HC_SCROLL_TINT }
+        } else if dark {
+            if thumb_hov { COLOR_DARK_SCROLL_HOVER_TINT } else { COLOR_WHITE }
+        } else if thumb_hov {
+            COLOR_LIGHT_TAB_HOVER_TINT
+        } else {
+            COLOR_WHITE
+        }
+        marrow.UiV2.nine_slice(thumb_spr, thumb_r, 1.0f32, false, thumb_tint)
+        if hc {
+            sdk_frame_1px(thumb_r, if thumb_hov { th.tokens.border_focus } else { th.tokens.border_inner })
+        }
+    }
+    next_scroll
 }

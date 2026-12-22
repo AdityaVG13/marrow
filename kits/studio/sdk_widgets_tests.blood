@@ -200,3 +200,198 @@ test "sdk_studio_mod_list_view_and_palette_modal" {
         assert act2 == ModListAction.Select { slot: 4u32 } && sc2 == 0.0f32
     }
 }
+
+priv fn stest_find_node(st: marrow.SimState, id: str) -> Option<marrow.UiNode> {
+    let i: u64 = 0u64
+    while i < st.tree.len() {
+        if st.tree[i].id == id {
+            let n: marrow.UiNode = st.tree[i]
+            return .Some(marrow.UiNode {
+                id: n.id.clone()
+                role: n.role
+                label: n.label.clone()
+                value: n.value
+                checked: n.checked
+                bounds: n.bounds
+            })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "sdk_studio_border_only_capture_mouse_and_toggle_click_off" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    let dark: StudioTheme = StudioTheme.dark()
+    let hc: StudioTheme = StudioTheme.high_contrast()
+
+    // 1. studio_panel_sdk in HC emits one SURF_FLAG_BORDER_ONLY perimeter surface instead of 4 quads.
+    provide { marrow.SimHostV2(s) } {
+        let _ = studio_panel_sdk(hc, "pan.hc", "", layout.rect(10.0f32, 10.0f32, 100.0f32, 18.0f32), 6.0f32)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        stest_assert_sharp_surfaces(st)
+        let bo_count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.surfaces.len() {
+            let (_, _, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+            if (style.flags & marrow.SURF_FLAG_BORDER_ONLY) != 0u8 {
+                assert style.flags == (marrow.SURF_FLAG_BORDER | marrow.SURF_FLAG_BORDER_ONLY)
+                assert style.rgba0 == 0u32 && style.border_half_px == 2u8 && style.radius_px == 0u8
+                bo_count += 1u64
+            }
+            i += 1u64
+        }
+        assert bo_count == 1u64
+        assert !st.mouse_captured
+    })
+
+    // 2. Hovering studio_panel_sdk or palette_modal_sdk captures mouse; outside panel does not.
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = 40.0f32
+        st.pointer_y = 40.0f32
+    })
+    provide { marrow.SimHostV2(s) } {
+        let _ = studio_panel_sdk(dark, "pan.cap", "Inspector", layout.rect(10.0f32, 10.0f32, 160.0f32, 120.0f32), 8.0f32)
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool { st.mouse_captured })
+
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = 20.0f32
+        st.pointer_y = 20.0f32
+    })
+    let cmds: [str; 1] = ["Reload"]
+    provide { marrow.SimHostV2(s) } {
+        let _ = palette_modal_sdk(dark, "pal.cap", 320.0f32, 200.0f32, "", cmds, 0u32)
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool { st.mouse_captured })
+
+    // 3. checkbox_sdk UiRole.Toggle click-off flips checked=false and value=0.0.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "s.chk.off")
+    marrow.sim_click(s, "s.chk.on")
+    provide { marrow.SimHostV2(s) } {
+        assert !checkbox_sdk(dark, "s.chk.off", true, 10.0f32, 10.0f32)
+        assert checkbox_sdk(dark, "s.chk.on", false, 30.0f32, 10.0f32)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let .Some(n_off) = stest_find_node(st, "s.chk.off") else { assert false; return }
+        assert n_off.role == marrow.UiRole.Toggle && !n_off.checked && n_off.value == 0.0f32
+        let .Some(n_on) = stest_find_node(st, "s.chk.on") else { assert false; return }
+        assert n_on.role == marrow.UiRole.Toggle && n_on.checked && n_on.value == 1.0f32
+    })
+}
+
+test "sdk_studio_mod_list_wheel_scroll_capture_and_builtin_badge" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    let dark: StudioTheme = StudioTheme.dark()
+    let info_bi: marrow.ModInfo = marrow.ModInfo {
+        slot: 0u32
+        caps_mask: 1u64
+        hooks_mask: 2u64
+        traps: 0u32
+        enabled: true
+        last_us: 12u32
+        is_builtin: true
+    }
+    let info_ext: marrow.ModInfo = marrow.ModInfo {
+        slot: 1u32
+        caps_mask: 0u64
+        hooks_mask: 1u64
+        traps: 0u32
+        enabled: true
+        last_us: 8u32
+        is_builtin: false
+    }
+    let mods: [ModRowData; 5] = [
+        ModRowData.from_info(info_bi, "bloodstream", "Bloodstream", "host", true),
+        ModRowData.from_info(info_ext, "laserio", "LaserIO", "pure", false),
+        stest_mod(2u32, "jei", "JEI", "pure", false, true, 0u32, 10u32),
+        stest_mod(3u32, "mekanism", "Mekanism", "host", true, true, 0u32, 14u32),
+        stest_mod(4u32, "ember", "Ember", "pure", false, true, 0u32, 6u32),
+    ]
+    // Legacy literal omitting is_builtin defaults to false.
+    assert !mods[2u64].is_builtin && mods[0u64].is_builtin
+
+    // Area fits 2 rows (2 * 17 = 34 + 4 pad = 38); 5 rows -> max_scroll = 51.
+    let list_r: layout.Rect = layout.rect(10.0f32, 10.0f32, 280.0f32, 38.0f32)
+
+    // Unhovered mouse wheel leaves offset at 0 and does not capture mouse.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = 0.0f32
+        st.pointer_y = 0.0f32
+        st.scroll = -2.0f32
+    })
+    provide { marrow.SimHostV2(s) } {
+        let (_, sc0): (ModListAction, f32) = mod_list_view_sdk(dark, "mlw", mods, "", 0.0f32, list_r)
+        assert sc0 == 0.0f32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        assert !st.mouse_captured
+        assert st.scroll == -2.0f32
+        let .Some(b_bi) = stest_find_node(st, "mlw.bloodstream.origin") else { assert false; return }
+        assert b_bi.label == "Built-in"
+        let .Some(b_ext) = stest_find_node(st, "mlw.laserio.origin") else { assert false; return }
+        assert b_ext.label == "External"
+    })
+
+    // Hovered mouse wheel scrolls down 2 rows (34px), consumes scroll delta, and captures mouse.
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = 60.0f32
+        st.pointer_y = 25.0f32
+        st.scroll = -2.0f32
+    })
+    provide { marrow.SimHostV2(s) } {
+        let (_, sc1): (ModListAction, f32) = mod_list_view_sdk(dark, "mlw", mods, "", 0.0f32, list_r)
+        assert sc1 == 34.0f32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        assert st.mouse_captured
+        assert st.scroll == 0.0f32
+        assert st.scroll_offsets.lookup("mlw") == .Some(34.0f32)
+        assert !stest_has_node(st, "mlw.laserio.row", marrow.UiRole.Button)
+        assert stest_has_node(st, "mlw.jei.row", marrow.UiRole.Button)
+        assert stest_has_node(st, "mlw.mekanism.row", marrow.UiRole.Button)
+    })
+
+    // Offset persists across frames with zero wheel delta; empty area resets retained offset.
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = 60.0f32
+        st.pointer_y = 25.0f32
+    })
+    provide { marrow.SimHostV2(s) } {
+        let (_, sc2): (ModListAction, f32) = mod_list_view_sdk(dark, "mlw", mods, "", 0.0f32, list_r)
+        assert sc2 == 34.0f32
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool { st.mouse_captured })
+
+    // Filtering by "built-in" isolates the built-in row and clamps scroll to 0.
+    marrow.sim_advance_frame(s)
+    provide { marrow.SimHostV2(s) } {
+        let (_, sc_f): (ModListAction, f32) = mod_list_view_sdk(dark, "mlw", mods, "built-in", 0.0f32, list_r)
+        assert sc_f == 0.0f32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        assert stest_has_node(st, "mlw.bloodstream.row", marrow.UiRole.Button)
+        assert !stest_has_node(st, "mlw.laserio.row", marrow.UiRole.Button)
+    })
+
+    // Empty area resets stale retained scroll offset via UiV2.set_scroll_offset.
+    marrow.sim_advance_frame(s)
+    provide { marrow.SimHostV2(s) } {
+        marrow.UiV2.set_scroll_offset("mlw", 50.0f32)
+        let (act_e, sc_e): (ModListAction, f32) = mod_list_view_sdk(dark, "mlw", mods, "", 0.0f32, layout.rect_zero())
+        assert act_e == ModListAction.None && sc_e == 0.0f32
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.scroll_offsets.lookup("mlw").is_none()
+    })
+}

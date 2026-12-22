@@ -25,7 +25,7 @@ priv const LBR_T_CHEST_B_X: i32 = -3i32
 priv const LBR_T_CHEST_B_Y: i32 = -60i32
 priv const LBR_T_CHEST_B_Z: i32 = 3i32
 
-priv fn lbr_test_make_demo_transfer(amount: i64, exact_meta: bool) -> StorageTransferCmd {
+priv fn lbr_test_make_transfer(amount: i64, exact_meta: bool) -> StorageTransferCmd {
     StorageTransferCmd {
         dim: LBR_T_DIM,
         src_x: LBR_T_CHEST_A_X,
@@ -101,7 +101,7 @@ priv fn lbr_test_build_live_fixture() -> (LaserWorld, u32, u32, u32, u32) {
 priv fn lbr_test_budget_steady_loop(
     mut world: LaserWorld,
     mut invs: [resource.Inventory],
-    meta: resource.MetaStore,
+    meta: component.ComponentInternTable,
     mut out_buf: [u8],
     frames: u64,
 ) -> (i64, u32) {
@@ -177,9 +177,9 @@ test "bridge storage transfer wire layout matches ContentBridge offsets byte for
     assert dec_s == sim_ext
     assert dec_s_id == pearl_id
 
-    // Point-to-point demo transfer: exact_meta sets bit 1 only (bit 0 simulate stays clear).
+    // Point-to-point transfer: exact_meta sets bit 1 only (bit 0 simulate stays clear).
     let iron_id: str = "minecraft:iron_ingot"
-    let xfer: StorageTransferCmd = lbr_test_make_demo_transfer(8i64, true)
+    let xfer: StorageTransferCmd = lbr_test_make_transfer(8i64, true)
     let raw_ext: Vec<u8> = encode_storage_transfer_cmd(xfer, iron_id)
     assert raw_ext.len() == 28u64 + 20u64
     assert wire.get_i32_le(raw_ext.view_of(), 0u64) == 0i32
@@ -252,7 +252,7 @@ test "bridge storage transfer wire layout matches ContentBridge offsets byte for
 
 test "bridge storage transfer rejects corrupt payloads and pushes atomically to CmdRing" {
     let iron_id: str = "minecraft:iron_ingot"
-    let xfer: StorageTransferCmd = lbr_test_make_demo_transfer(8i64, false)
+    let xfer: StorageTransferCmd = lbr_test_make_transfer(8i64, false)
     let (ext, ins): (Vec<u8>, Vec<u8>) = encode_storage_transfer_pair(xfer, iron_id, false)
     assert ext[17u64] == 0u8 && ins[17u64] == 0u8
 
@@ -280,12 +280,12 @@ test "bridge storage transfer rejects corrupt payloads and pushes atomically to 
 
     // Mismatched pair (different delta or swapped legs) fails decode_storage_transfer_pair.
     assert decode_storage_transfer_pair(ins.view_of(), ext.view_of(), xfer.item_key).is_none()
-    let xfer4: StorageTransferCmd = lbr_test_make_demo_transfer(4i64, false)
+    let xfer4: StorageTransferCmd = lbr_test_make_transfer(4i64, false)
     let ins4: Vec<u8> = encode_storage_insert_cmd(xfer4, iron_id, false)
     assert decode_storage_transfer_pair(ext.view_of(), ins4.view_of(), xfer.item_key).is_none()
 
     // Negative amount clamps to 0 on encode and is rejected by push_storage_transfer_cmds.
-    let neg_xfer: StorageTransferCmd = lbr_test_make_demo_transfer(-10i64, false)
+    let neg_xfer: StorageTransferCmd = lbr_test_make_transfer(-10i64, false)
     assert wire.get_i64_le(encode_storage_extract_cmd(neg_xfer, iron_id, false).view_of(), 20u64) == 0i64
     assert wire.get_i64_le(encode_storage_insert_cmd(neg_xfer, iron_id, false).view_of(), 20u64) == 0i64
 
@@ -359,7 +359,7 @@ test "bridge live placed network layout and chest transfer conserve mass strictl
     assert LaserWorld.external_port_at(w, 0i32, pos_wall, graph.DIR_UP).is_none()
 
     let (live, _, _, _, _) = lbr_test_build_live_fixture()
-    let meta: resource.MetaStore = resource.MetaStore.new()
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
     let iron: resource.ResourceKey = resource.key_new(.Item, 100u32, 0u32)
     let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
     invs.push(resource.Inventory.new(27u64, 64i64))
@@ -416,7 +416,7 @@ test "bridge laserio_emit_live_world_beams emits depth-occluded red and cyan seg
         pair += 1u64
     }
 
-    let meta: resource.MetaStore = resource.MetaStore.new()
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
     let iron: resource.ResourceKey = resource.key_new(.Item, 100u32, 0u32)
     let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
     invs.push(resource.Inventory.new(27u64, 64i64))
@@ -829,4 +829,81 @@ test "bridge live interact edge cases buffer caps and zero-alloc hot paths" {
         mut w, mut pending, 0i32, 2i32, 0i32, 0i32, 4i32, 0i32, 0i32, wrench_h,
     )
     assert relinked.wrench == .LinkedLocal
+}
+
+test "bridge component intern table mcp1 delta sync and filter routing" {
+    let srv_meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let cli_meta: component.ComponentInternTable = component.ComponentInternTable.new()
+
+    // Build forward and reversed enchanted + damaged + custom-data patches.
+    let cd: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = nbt.NbtDoc.put_int(mut cd, cd.root, "tier", 2i32)
+    let cd_raw: Vec<u8> = nbt.encode_nbt(cd)
+    let ench_raw: Vec<u8> = component.encode_enchantments_payload([
+        component.EnchantmentEntry { id: .Named("minecraft:efficiency"), level: 4i32 },
+    ])
+    let dmg_raw: Vec<u8> = component.encode_i32_payload(19i32)
+    let energy_raw: Vec<u8> = component.encode_energy_i64(40_000i64)
+
+    let p_fwd: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_fwd, component.KEY_DAMAGE, dmg_raw.view_of())
+    component.ComponentPatch.set_key(mut p_fwd, component.KEY_ENCHANTMENTS, ench_raw.view_of())
+    component.ComponentPatch.set_key(mut p_fwd, component.KEY_CUSTOM_DATA, cd_raw.view_of())
+    component.ComponentPatch.set_key(mut p_fwd, component.KEY_ENERGY, energy_raw.view_of())
+
+    let p_rev: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_rev, component.KEY_ENERGY, energy_raw.view_of())
+    component.ComponentPatch.set_key(mut p_rev, component.KEY_CUSTOM_DATA, cd_raw.view_of())
+    component.ComponentPatch.set_key(mut p_rev, component.KEY_ENCHANTMENTS, ench_raw.view_of())
+    component.ComponentPatch.set_key(mut p_rev, component.KEY_DAMAGE, dmg_raw.view_of())
+
+    let .Some(mid_a) = component.ComponentInternTable.intern_patch(mut srv_meta, p_fwd) else {
+        assert false
+        return
+    }
+    let .Some(mid_b) = component.ComponentInternTable.intern_patch(mut srv_meta, p_rev) else {
+        assert false
+        return
+    }
+    assert mid_a != component.META_ID_EMPTY && mid_a == mid_b
+
+    // Sync via `MCD1` delta frame into client table and verify `lookup_patch` equality.
+    let .Some(mcp1_raw) = component.ComponentInternTable.lookup_by_id(srv_meta, mid_a) else {
+        assert false
+        return
+    }
+    let frame: Vec<u8> = Vec.filled<u8>(component.DELTA_HEADER_BYTES + mcp1_raw.len(), 0u8)
+    let nbytes: u64 = component.encode_intern_delta(mid_a, mcp1_raw, mut frame.view_of_mut())
+    assert nbytes == frame.len()
+    assert component.ComponentInternTable.apply_intern_delta(mut cli_meta, frame.view_of()) == .Some(mid_a)
+    let .Some(cli_patch) = component.ComponentInternTable.lookup_patch(cli_meta, mid_a) else {
+        assert false
+        return
+    }
+    assert component.patches_equal(cli_patch, p_fwd)
+
+    // Route only the matching interned stack across the live fixture using `FilterNBT`,
+    // leaving plain (`meta_id == 0`) stacks untouched.
+    let (live, node_a, _, _, _) = lbr_test_build_live_fixture()
+    let fnbt: FilterDef = FilterDef.new(FILTER_NBT)
+    assert FilterDef.add_nbt_predicate(mut fnbt, "minecraft:enchantments.efficiency=4")
+    let fid: u32 = FilterPool.insert(mut live.filters, move fnbt)
+    let ext: CardConfig = LaserWorld.get_card(live, node_a, graph.DIR_NORTH, 0u64)
+    ext.filter_id = fid
+    assert LaserWorld.set_card(mut live, node_a, graph.DIR_NORTH, 0u64, ext)
+    let _: bool = LaserWorld.rebuild_if_dirty(mut live)
+
+    let pick_plain: resource.ResourceKey = resource.key_new(.Item, 200u32, component.META_ID_EMPTY)
+    let pick_ench: resource.ResourceKey = resource.key_new(.Item, 200u32, mid_a)
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(27u64, 64i64))
+    invs.push(resource.Inventory.new(27u64, 64i64))
+    assert resource.Inventory.insert(mut invs[0u64], pick_plain, 3i64, false) == 3i64
+    assert resource.Inventory.insert(mut invs[0u64], pick_ench, 2i64, false) == 2i64
+
+    let st: StepStats = LaserWorld.step(mut live, mut invs, cli_meta)
+    assert st.units_moved == 2i64
+    assert resource.Inventory.count_of(invs[0u64], pick_plain, true) == 3i64
+    assert resource.Inventory.count_of(invs[0u64], pick_ench, true) == 0i64
+    assert resource.Inventory.count_of(invs[1u64], pick_ench, true) == 2i64
 }

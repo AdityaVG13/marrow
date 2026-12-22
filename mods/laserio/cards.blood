@@ -1,7 +1,7 @@
 namespace laserio
 
 // 48-byte `@repr(C)` `CardConfig`, overclocker tick/rate curves (`0..4` card, `0..8` node),
-// 5 filter kinds (`Basic`, `Count`, `Tag`, `Mod`, `DataNbt` via `resource.MetaReader`),
+// 5 filter kinds (`Basic`, `Count`, `Tag`, `Mod`, `DataNbt` via `component.ComponentInternTable`),
 // `ResourceCatalog`, `FilterPool`, `CardHolder`, and `CardCloner`.
 
 /// `CardConfig.flags` bit 0: exact transfer or exact sensor equality.
@@ -28,15 +28,15 @@ pub const FILTER_MAX_TAGS: u64 = 256u64
 /// Maximum number of predicates stored in a single `FilterNBT` or decoded from a save blob.
 pub const FILTER_MAX_NBT_PREDS: u64 = 128u64
 
-/// `NbtPredicate.op`: key path must exist (any value).
+/// `NbtPredicate.op`: component key, `!removed` tombstone, or NBT path must exist.
 pub const NBT_PRED_EXISTS: u8 = 0u8
-/// `NbtPredicate.op`: key path must equal parsed `key=value` text (matches str/i32/i64/bool).
+/// `NbtPredicate.op`: path must equal parsed `key=value` text (matches string, int, or bool).
 pub const NBT_PRED_EQ_TEXT: u8 = 1u8
-/// `NbtPredicate.op`: key path must equal `TAG_BOOL` value.
+/// `NbtPredicate.op`: path must equal a boolean component or `TAG_BYTE` NBT value.
 pub const NBT_PRED_EQ_BOOL: u8 = 2u8
-/// `NbtPredicate.op`: key path must equal `TAG_I32` or `TAG_I64` integer value.
+/// `NbtPredicate.op`: path must equal an integer component, `meta_id`, or integer NBT value.
 pub const NBT_PRED_EQ_I64: u8 = 3u8
-/// `NbtPredicate.op`: key path must equal exact `TAG_BYTES` payload.
+/// `NbtPredicate.op`: path must equal an exact raw component payload or `TAG_BYTE_ARRAY` slice.
 pub const NBT_PRED_EQ_BYTES: u8 = 4u8
 
 priv const CATALOG_MIN_CAP: u64 = 16u64
@@ -647,11 +647,11 @@ pub fn filter_slot_empty() -> FilterSlotEntry {
     FilterSlotEntry { key: resource.key_empty(), amount: 0i64 }
 }
 
-/// Single key-presence or `key=value` predicate evaluated by `FilterNBT` via `resource.MetaReader`.
+/// Single component, `!removed` tombstone, `meta_id`, or `key=value` predicate evaluated by `FilterNBT`.
 ///
 /// Nested keys are pre-split on `'.'` at parse time so steady-state matching allocates `0` bytes.
 pub struct NbtPredicate {
-    /// Dot-separated TLV map path segments (`segments.len() >= 1`).
+    /// Dot-separated component and NBT path segments (`segments.len() >= 1`).
     pub segments: Vec<str>,
     /// Predicate operation (`NBT_PRED_*`).
     pub op: u8,
@@ -696,10 +696,11 @@ priv fn split_dot_segments(raw: [u8]) -> Option<Vec<str>> {
     if segs.len() == 0u64 { .None } else { .Some(move segs) }
 }
 
-/// Parses a `FilterNBT` expression (`"key.path"` for existence or `"key.path=value"` for equality).
+/// Parses a `FilterNBT` expression (`"key.path"` for existence, `"!component_id"` for a
+/// `component.ENTRY_FLAG_REMOVED` tombstone, or `"key.path=value"` for equality).
 ///
 /// Equality expressions pre-parse integer and boolean representations so evaluation matches
-/// `TAG_STR`, `TAG_I32`, `TAG_I64`, and `TAG_BOOL` values with zero heap allocations.
+/// component and NBT values with zero heap allocations.
 pub fn parse_nbt_predicate(expr: str) -> Option<NbtPredicate> {
     let raw: [u8] = expr
     let n: u64 = raw.len()
@@ -717,6 +718,11 @@ pub fn parse_nbt_predicate(expr: str) -> Option<NbtPredicate> {
     }
     let .Some(segs) = split_dot_segments(raw[0u64..eq_at]) else {
         return .None
+    }
+    if raw[0u64] == 33u8 {
+        if eq_at != n || segs.len() != 1u64 || segs[0u64].len() <= 1u64 {
+            return .None
+        }
     }
     if eq_at == n {
         return .Some(NbtPredicate {
@@ -756,7 +762,7 @@ pub fn parse_nbt_predicate(expr: str) -> Option<NbtPredicate> {
     })
 }
 
-/// Builds a typed `FilterNBT` predicate asserting a `TAG_I32` or `TAG_I64` field equals `value`.
+/// Builds a typed `FilterNBT` predicate asserting an integer component or NBT field equals `value`.
 pub fn nbt_pred_eq_i64(path: str, value: i64) -> Option<NbtPredicate> {
     let raw: [u8] = path
     let .Some(segs) = split_dot_segments(raw) else { return .None }
@@ -770,7 +776,7 @@ pub fn nbt_pred_eq_i64(path: str, value: i64) -> Option<NbtPredicate> {
     })
 }
 
-/// Builds a typed `FilterNBT` predicate asserting a `TAG_BOOL` field equals `value`.
+/// Builds a typed `FilterNBT` predicate asserting a boolean component or `TAG_BYTE` NBT field equals `value`.
 pub fn nbt_pred_eq_bool(path: str, value: bool) -> Option<NbtPredicate> {
     let raw: [u8] = path
     let .Some(segs) = split_dot_segments(raw) else { return .None }
@@ -785,7 +791,7 @@ pub fn nbt_pred_eq_bool(path: str, value: bool) -> Option<NbtPredicate> {
     })
 }
 
-/// Builds a typed `FilterNBT` predicate asserting a `TAG_BYTES` field equals `value`.
+/// Builds a typed `FilterNBT` predicate asserting a raw component or `TAG_BYTE_ARRAY` payload equals `value`.
 pub fn nbt_pred_eq_bytes(path: str, value: [u8]) -> Option<NbtPredicate> {
     let raw: [u8] = path
     let .Some(segs) = split_dot_segments(raw) else { return .None }
@@ -816,93 +822,844 @@ priv fn clone_nbt_pred(p: NbtPredicate) -> NbtPredicate {
     }
 }
 
-/// Evaluates `pred` against an interned `MetaStore` payload slice via zero-alloc `resource.MetaReader`.
-pub fn nbt_predicate_matches(pred: NbtPredicate, data: [u8]) -> bool {
-    let sn: u64 = pred.segments.len()
-    if sn == 0u64 || data.len() == 0u64 {
-        return false
-    }
-    let cur: resource.MetaReader = resource.MetaReader.new(data)
+priv const MCP1_ENTRY_FLAG_RESERVED_MASK: u8 = 0xFEu8
+priv const ENCH_KIND_NUMERIC: u8 = 0u8
+priv const ENCH_KIND_NAMED: u8 = 1u8
+priv const NBT_SCAN_MAX_STEPS: u32 = 8192u32
+priv const NBT_SCAN_MAX_FIELDS: u32 = 4096u32
+priv const NBT_SKIP_MAX_DEPTH: u64 = 32u64
+priv const NBT_MAX_I32_U32: u32 = 0x7FFF_FFFFu32
+priv const U32_MAX_I64: i64 = 0xFFFF_FFFFi64
+
+priv const ALIAS_NONE: u8 = 0u8
+priv const ALIAS_DAMAGE: u8 = 1u8
+priv const ALIAS_MAX_DAMAGE: u8 = 2u8
+priv const ALIAS_UNBREAKABLE: u8 = 3u8
+priv const ALIAS_CUSTOM_NAME: u8 = 4u8
+priv const ALIAS_ITEM_NAME: u8 = 5u8
+priv const ALIAS_LORE: u8 = 6u8
+priv const ALIAS_ENCHANTMENTS: u8 = 7u8
+priv const ALIAS_STORED_ENCHANTMENTS: u8 = 8u8
+priv const ALIAS_DYED_COLOR: u8 = 9u8
+priv const ALIAS_CUSTOM_DATA: u8 = 10u8
+priv const ALIAS_BLOCK_ENTITY_DATA: u8 = 11u8
+priv const ALIAS_ENERGY: u8 = 12u8
+priv const ALIAS_FLUID: u8 = 13u8
+priv const ALIAS_CUSTOM_MODEL_DATA: u8 = 14u8
+
+@derive(Copy, Eq)
+priv struct NbtSkipFrame {
+    /// `true` for `TAG_LIST` (counted elements), `false` for `TAG_COMPOUND` (until `TAG_END`).
+    pub is_list: bool,
+    /// Element tag discriminant for `TAG_LIST`.
+    pub elem_tag: u8,
+    /// Remaining unread elements for `TAG_LIST`.
+    pub rem: u32,
+}
+
+priv fn slice_contains_colon(raw: [u8]) -> bool {
     let i: u64 = 0u64
-    while i < sn {
-        match resource.MetaReader.get_field(cur, data, pred.segments[i]) {
-            .Some(next) => { cur = next }
-            .None => { return false }
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] == 58u8 {
+            return true
         }
         i += 1u64
     }
-    if pred.op == NBT_PRED_EXISTS {
+    false
+}
+
+priv fn cmp_key_bytes(a: [u8], b: [u8]) -> i32 {
+    let la: u64 = a.len()
+    let lb: u64 = b.len()
+    let n: u64 = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if la < lb { -1i32 } else if la > lb { 1i32 } else { 0i32 }
+}
+
+priv fn resolve_component_alias_id(key: [u8]) -> u8 {
+    if std.bytes.eq(key, "damage") { return ALIAS_DAMAGE }
+    if std.bytes.eq(key, "max_damage") { return ALIAS_MAX_DAMAGE }
+    if std.bytes.eq(key, "unbreakable") { return ALIAS_UNBREAKABLE }
+    if std.bytes.eq(key, "custom_name") || std.bytes.eq(key, "name") { return ALIAS_CUSTOM_NAME }
+    if std.bytes.eq(key, "item_name") { return ALIAS_ITEM_NAME }
+    if std.bytes.eq(key, "lore") { return ALIAS_LORE }
+    if std.bytes.eq(key, "enchantments") { return ALIAS_ENCHANTMENTS }
+    if std.bytes.eq(key, "stored_enchantments") { return ALIAS_STORED_ENCHANTMENTS }
+    if std.bytes.eq(key, "dyed_color") { return ALIAS_DYED_COLOR }
+    if std.bytes.eq(key, "custom_data") { return ALIAS_CUSTOM_DATA }
+    if std.bytes.eq(key, "block_entity_data") { return ALIAS_BLOCK_ENTITY_DATA }
+    if std.bytes.eq(key, "energy") { return ALIAS_ENERGY }
+    if std.bytes.eq(key, "fluid") { return ALIAS_FLUID }
+    if std.bytes.eq(key, "custom_model_data") { return ALIAS_CUSTOM_MODEL_DATA }
+    ALIAS_NONE
+}
+
+// Scans a canonical `"MCP1"` binary patch for `key` without allocating heap memory.
+// Returns `.Some((is_removed, payload_off, payload_len))` or `.None` on absence or malformed input.
+priv fn mcp1_find_entry(raw: [u8], key: [u8]) -> Option<(bool, u64, u64)> {
+    let total: u64 = raw.len()
+    if key.len() == 0u64 || total < component.PATCH_HEADER_BYTES || total > component.MAX_PATCH_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(raw, 0u64) != component.PATCH_MAGIC
+        || wire.get_u16_le(raw, 4u64) != component.PATCH_VERSION
+        || wire.get_u16_le(raw, 6u64) != 0u16
+    {
+        return .None
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    if count > component.MAX_PATCH_ENTRIES {
+        return .None
+    }
+    let body_bytes: u64 = total - component.PATCH_HEADER_BYTES
+    let min_entry: u64 = component.PATCH_ENTRY_HEADER_BYTES + 1u64
+    if count.to_u64() > body_bytes / min_entry {
+        return .None
+    }
+    let target_hash: u64 = std.hash.xxh64(key, 0u64)
+    let pos: u64 = component.PATCH_HEADER_BYTES
+    let has_prev: bool = false
+    let prev_hash: u64 = 0u64
+    let prev_key_off: u64 = 0u64
+    let prev_key_len: u64 = 0u64
+    let i: u32 = 0u32
+    while i < count {
+        if total - pos < component.PATCH_ENTRY_HEADER_BYTES {
+            return .None
+        }
+        let kh: u64 = wire.get_u64_le(raw, pos)
+        let klen: u64 = wire.get_u16_le(raw, pos + 8u64).to_u64()
+        let eflags: u8 = raw[pos + 10u64]
+        let resv: u8 = raw[pos + 11u64]
+        let plen: u64 = wire.get_u32_le(raw, pos + 12u64).to_u64()
+        pos += component.PATCH_ENTRY_HEADER_BYTES
+        if klen == 0u64 || klen > component.MAX_KEY_BYTES || plen > component.MAX_PAYLOAD_BYTES {
+            return .None
+        }
+        if (eflags & MCP1_ENTRY_FLAG_RESERVED_MASK) != 0u8 || resv != 0u8 {
+            return .None
+        }
+        let is_rem: bool = (eflags & component.ENTRY_FLAG_REMOVED) != 0u8
+        if is_rem && plen != 0u64 {
+            return .None
+        }
+        if total - pos < klen {
+            return .None
+        }
+        let key_off: u64 = pos
+        let key_slice: [u8] = raw[key_off..key_off + klen]
+        pos += klen
+        if total - pos < plen {
+            return .None
+        }
+        let val_off: u64 = pos
+        pos += plen
+        if has_prev {
+            if kh < prev_hash {
+                return .None
+            }
+            if kh == prev_hash && cmp_key_bytes(raw[prev_key_off..prev_key_off + prev_key_len], key_slice) >= 0i32 {
+                return .None
+            }
+        }
+        if kh == target_hash && klen == key.len() && std.bytes.eq(key_slice, key) {
+            return .Some((is_rem, val_off, plen))
+        }
+        if kh > target_hash {
+            return .None
+        }
+        prev_hash = kh
+        prev_key_off = key_off
+        prev_key_len = klen
+        has_prev = true
+        i += 1u32
+    }
+    .None
+}
+
+priv fn mcp1_find_alias(raw: [u8], alias_id: u8) -> Option<(bool, u64, u64)> {
+    match alias_id {
+        1u8 => mcp1_find_entry(raw, component.KEY_DAMAGE),
+        2u8 => mcp1_find_entry(raw, component.KEY_MAX_DAMAGE),
+        3u8 => mcp1_find_entry(raw, component.KEY_UNBREAKABLE),
+        4u8 => mcp1_find_entry(raw, component.KEY_CUSTOM_NAME),
+        5u8 => mcp1_find_entry(raw, component.KEY_ITEM_NAME),
+        6u8 => mcp1_find_entry(raw, component.KEY_LORE),
+        7u8 => mcp1_find_entry(raw, component.KEY_ENCHANTMENTS),
+        8u8 => mcp1_find_entry(raw, component.KEY_STORED_ENCHANTMENTS),
+        9u8 => mcp1_find_entry(raw, component.KEY_DYED_COLOR),
+        10u8 => mcp1_find_entry(raw, component.KEY_CUSTOM_DATA),
+        11u8 => mcp1_find_entry(raw, component.KEY_BLOCK_ENTITY_DATA),
+        12u8 => mcp1_find_entry(raw, component.KEY_ENERGY),
+        13u8 => mcp1_find_entry(raw, component.KEY_FLUID),
+        14u8 => mcp1_find_entry(raw, component.KEY_CUSTOM_MODEL_DATA),
+        _ => .None,
+    }
+}
+
+priv fn eval_pred_i64(pred: NbtPredicate, v: i64) -> bool {
+    if pred.op == NBT_PRED_EQ_I64 {
+        return v == pred.val_i64
+    }
+    if pred.op == NBT_PRED_EQ_TEXT && (pred.val_flags & 2u8) != 0u8 {
+        return v == pred.val_i64
+    }
+    false
+}
+
+priv fn eval_pred_bool(pred: NbtPredicate, b: bool) -> bool {
+    let want: bool = (pred.val_flags & 1u8) != 0u8
+    if pred.op == NBT_PRED_EQ_BOOL {
+        return b == want
+    }
+    if pred.op == NBT_PRED_EQ_TEXT && (pred.val_flags & 4u8) != 0u8 {
+        return b == want
+    }
+    false
+}
+
+priv fn eval_enchant_name_matches(sid: [u8], want: [u8]) -> bool {
+    if std.bytes.eq(sid, want) {
         return true
     }
-    if pred.op == NBT_PRED_EQ_BOOL {
-        let want: bool = (pred.val_flags & 1u8) != 0u8
-        return match resource.MetaReader.as_bool(cur, data) {
-            .Some(v) => v == want,
-            .None => false,
+    // Allow omitting the default `"minecraft:"` namespace when `want` has no colon.
+    if !slice_contains_colon(want) && sid.len() == 10u64 + want.len() {
+        if std.bytes.eq(sid[0u64..10u64], "minecraft:") {
+            return std.bytes.eq(sid[10u64..sid.len()], want)
         }
     }
-    if pred.op == NBT_PRED_EQ_I64 {
-        match resource.MetaReader.as_i64(cur, data) {
-            .Some(v) => { return v == pred.val_i64 }
-            .None => {}
-        }
-        return match resource.MetaReader.as_i32(cur, data) {
-            .Some(v) => v.to_i64() == pred.val_i64,
-            .None => false,
-        }
-    }
-    if pred.op == NBT_PRED_EQ_BYTES {
-        return match resource.MetaReader.as_bytes(cur, data) {
-            .Some(sl) => std.bytes.eq(sl, pred.val_bytes.view_of()),
-            .None => false,
-        }
-    }
-    // NBT_PRED_EQ_TEXT: match according to the stored TLV tag without allocating.
-    let .Some(tag) = resource.MetaReader.peek_tag(cur, data) else {
+    false
+}
+
+priv fn eval_enchantments_payload(payload: [u8], id_seg: [u8], pred: NbtPredicate) -> bool {
+    let n: u64 = payload.len()
+    if n < 4u64 || n > component.MAX_PAYLOAD_BYTES || id_seg.len() == 0u64 {
         return false
     }
-    match tag {
-        .Str => match resource.MetaReader.as_str_bytes(cur, data) {
-            .Some(sl) => {
-                let want_bytes: [u8] = pred.val_str
-                std.bytes.eq(sl, want_bytes)
-            }
-            .None => false,
-        },
-        .I64 => if (pred.val_flags & 2u8) != 0u8 {
-            match resource.MetaReader.as_i64(cur, data) {
-                .Some(v) => v == pred.val_i64,
-                .None => false,
-            }
-        } else {
-            false
-        },
-        .I32 => if (pred.val_flags & 2u8) != 0u8 {
-            match resource.MetaReader.as_i32(cur, data) {
-                .Some(v) => v.to_i64() == pred.val_i64,
-                .None => false,
-            }
-        } else {
-            false
-        },
-        .Bool => if (pred.val_flags & 4u8) != 0u8 {
-            let want_b: bool = (pred.val_flags & 1u8) != 0u8
-            match resource.MetaReader.as_bool(cur, data) {
-                .Some(v) => v == want_b,
-                .None => false,
-            }
-        } else {
-            false
-        },
-        .Bytes => match resource.MetaReader.as_bytes(cur, data) {
-            .Some(sl) => {
-                let want_bytes: [u8] = pred.val_str
-                std.bytes.eq(sl, want_bytes)
-            }
-            .None => false,
-        },
-        _ => false,
+    let count: u32 = wire.get_u32_le(payload, 0u64)
+    if count > component.MAX_ENCHANTMENTS || count.to_u64() > (n - 4u64) / 8u64 {
+        return false
     }
+    let want_num: Option<i64> = parse_i64_ascii(id_seg)
+    let pos: u64 = 4u64
+    let matched: bool = false
+    let i: u32 = 0u32
+    while i < count {
+        if n - pos < 5u64 {
+            return false
+        }
+        let kind: u8 = payload[pos]
+        let lvl: i32 = wire.get_i32_le(payload, pos + 1u64)
+        pos += 5u64
+        let id_ok: bool = false
+        if kind == ENCH_KIND_NUMERIC {
+            if n - pos < 4u64 {
+                return false
+            }
+            let nid: i32 = wire.get_i32_le(payload, pos)
+            pos += 4u64
+            match want_num {
+                .Some(wn) => { id_ok = wn == nid.to_i64() }
+                .None => {}
+            }
+        } else if kind == ENCH_KIND_NAMED {
+            if n - pos < 2u64 {
+                return false
+            }
+            let slen: u64 = wire.get_u16_le(payload, pos).to_u64()
+            pos += 2u64
+            if slen == 0u64 || slen > component.MAX_KEY_BYTES || n - pos < slen {
+                return false
+            }
+            let sid: [u8] = payload[pos..pos + slen]
+            pos += slen
+            id_ok = eval_enchant_name_matches(sid, id_seg)
+        } else {
+            return false
+        }
+        if id_ok && !matched {
+            if pred.op == NBT_PRED_EXISTS || eval_pred_i64(pred, lvl.to_i64()) {
+                matched = true
+            }
+        }
+        i += 1u32
+    }
+    pos == n && matched
+}
+
+priv fn eval_lore_payload(payload: [u8], idx_seg: [u8], pred: NbtPredicate) -> bool {
+    let .Some(idx_i64) = parse_i64_ascii(idx_seg) else {
+        return false
+    }
+    let n: u64 = payload.len()
+    if idx_i64 < 0i64 || idx_i64 > component.MAX_LORE_LINES.to_i64() || n < 4u64 || n > component.MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let count: u32 = wire.get_u32_le(payload, 0u64)
+    if count > component.MAX_LORE_LINES || count.to_u64() > (n - 4u64) / 4u64 {
+        return false
+    }
+    let want_idx: u32 = idx_i64.to_u32()
+    let pos: u64 = 4u64
+    let matched: bool = false
+    let i: u32 = 0u32
+    while i < count {
+        if n - pos < 4u64 {
+            return false
+        }
+        let slen: u64 = wire.get_u32_le(payload, pos).to_u64()
+        pos += 4u64
+        if n - pos < slen {
+            return false
+        }
+        if i == want_idx {
+            let line: [u8] = payload[pos..pos + slen]
+            if pred.op == NBT_PRED_EXISTS {
+                matched = true
+            } else if pred.op == NBT_PRED_EQ_TEXT {
+                let want_bytes: [u8] = pred.val_str
+                matched = std.bytes.eq(line, want_bytes)
+            } else if pred.op == NBT_PRED_EQ_BYTES {
+                matched = std.bytes.eq(line, pred.val_bytes.view_of())
+            }
+        }
+        pos += slen
+        i += 1u32
+    }
+    pos == n && matched
+}
+
+priv fn nbt_skip_value(raw: [u8], pos_in: u64, tag_in: u8) -> Option<u64> {
+    let n: u64 = raw.len()
+    if pos_in > n {
+        return .None
+    }
+    let pos: u64 = pos_in
+    let tag: u8 = tag_in
+    let frames: [NbtSkipFrame; 32] = [NbtSkipFrame { is_list: false, elem_tag: 0u8, rem: 0u32 }; 32]
+    let sp: u64 = 0u64
+    let steps: u32 = 0u32
+    let have_tag: bool = true
+    while steps < NBT_SCAN_MAX_STEPS {
+        steps += 1u32
+        if !have_tag {
+            if sp == 0u64 {
+                return .Some(pos)
+            }
+            let top: u64 = sp - 1u64
+            if frames[top].is_list {
+                if frames[top].rem == 0u32 {
+                    sp = top
+                    continue
+                }
+                frames[top].rem -= 1u32
+                tag = frames[top].elem_tag
+            } else {
+                if pos >= n {
+                    return .None
+                }
+                let ctag: u8 = raw[pos]
+                pos += 1u64
+                if ctag == nbt.TAG_END {
+                    sp = top
+                    continue
+                }
+                let .Some(nlen16) = prim.read_u16_be(raw, pos) else {
+                    return .None
+                }
+                let nlen: u64 = nlen16.to_u64()
+                pos += 2u64
+                if n - pos < nlen {
+                    return .None
+                }
+                pos += nlen
+                tag = ctag
+            }
+        }
+        have_tag = false
+        let rem: u64 = n - pos
+        if tag == nbt.TAG_BYTE {
+            if rem < 1u64 { return .None }
+            pos += 1u64
+        } else if tag == nbt.TAG_SHORT {
+            if rem < 2u64 { return .None }
+            pos += 2u64
+        } else if tag == nbt.TAG_INT || tag == nbt.TAG_FLOAT {
+            if rem < 4u64 { return .None }
+            pos += 4u64
+        } else if tag == nbt.TAG_LONG || tag == nbt.TAG_DOUBLE {
+            if rem < 8u64 { return .None }
+            pos += 8u64
+        } else if tag == nbt.TAG_BYTE_ARRAY {
+            let .Some(cnt32) = prim.read_u32_be(raw, pos) else { return .None }
+            if cnt32 > NBT_MAX_I32_U32 { return .None }
+            pos += 4u64
+            let cnt: u64 = cnt32.to_u64()
+            if n - pos < cnt { return .None }
+            pos += cnt
+        } else if tag == nbt.TAG_STRING {
+            let .Some(slen16) = prim.read_u16_be(raw, pos) else { return .None }
+            pos += 2u64
+            let slen: u64 = slen16.to_u64()
+            if n - pos < slen { return .None }
+            pos += slen
+        } else if tag == nbt.TAG_INT_ARRAY {
+            let .Some(cnt32) = prim.read_u32_be(raw, pos) else { return .None }
+            if cnt32 > NBT_MAX_I32_U32 { return .None }
+            pos += 4u64
+            let cnt: u64 = cnt32.to_u64()
+            if (n - pos) / 4u64 < cnt { return .None }
+            pos += cnt * 4u64
+        } else if tag == nbt.TAG_LONG_ARRAY {
+            let .Some(cnt32) = prim.read_u32_be(raw, pos) else { return .None }
+            if cnt32 > NBT_MAX_I32_U32 { return .None }
+            pos += 4u64
+            let cnt: u64 = cnt32.to_u64()
+            if (n - pos) / 8u64 < cnt { return .None }
+            pos += cnt * 8u64
+        } else if tag == nbt.TAG_LIST {
+            if rem < 5u64 { return .None }
+            let etag: u8 = raw[pos]
+            let .Some(cnt32) = prim.read_u32_be(raw, pos + 1u64) else { return .None }
+            pos += 5u64
+            if etag > nbt.TAG_LONG_ARRAY || cnt32 > NBT_MAX_I32_U32 { return .None }
+            if cnt32 > 0u32 && etag == nbt.TAG_END { return .None }
+            if cnt32 > 0u32 {
+                if sp >= NBT_SKIP_MAX_DEPTH { return .None }
+                frames[sp] = NbtSkipFrame { is_list: true, elem_tag: etag, rem: cnt32 }
+                sp += 1u64
+            }
+        } else if tag == nbt.TAG_COMPOUND {
+            if sp >= NBT_SKIP_MAX_DEPTH { return .None }
+            frames[sp] = NbtSkipFrame { is_list: false, elem_tag: 0u8, rem: 0u32 }
+            sp += 1u64
+        } else {
+            return .None
+        }
+        if sp == 0u64 {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+priv fn nbt_find_compound_field(raw: [u8], pos_in: u64, key: [u8]) -> Option<(u8, u64)> {
+    let n: u64 = raw.len()
+    let pos: u64 = pos_in
+    let fields: u32 = 0u32
+    while pos < n && fields < NBT_SCAN_MAX_FIELDS {
+        fields += 1u32
+        let tag: u8 = raw[pos]
+        pos += 1u64
+        if tag == nbt.TAG_END {
+            return .None
+        }
+        let .Some(nlen16) = prim.read_u16_be(raw, pos) else {
+            return .None
+        }
+        let nlen: u64 = nlen16.to_u64()
+        pos += 2u64
+        if n - pos < nlen {
+            return .None
+        }
+        let name: [u8] = raw[pos..pos + nlen]
+        pos += nlen
+        if nlen == key.len() && std.bytes.eq(name, key) {
+            return .Some((tag, pos))
+        }
+        let .Some(next_pos) = nbt_skip_value(raw, pos, tag) else {
+            return .None
+        }
+        pos = next_pos
+    }
+    .None
+}
+
+priv fn nbt_eval_leaf(raw: [u8], tag: u8, val_pos: u64, pred: NbtPredicate) -> bool {
+    if pred.op == NBT_PRED_EXISTS {
+        return nbt_skip_value(raw, val_pos, tag).is_some()
+    }
+    if tag == nbt.TAG_BYTE {
+        let .Some(bv) = prim.read_i8(raw, val_pos) else {
+            return false
+        }
+        if pred.op == NBT_PRED_EQ_BOOL {
+            return (bv != 0i8) == ((pred.val_flags & 1u8) != 0u8)
+        }
+        if pred.op == NBT_PRED_EQ_I64 {
+            return bv.to_i64() == pred.val_i64
+        }
+        if pred.op == NBT_PRED_EQ_TEXT {
+            if (pred.val_flags & 4u8) != 0u8 {
+                return (bv != 0i8) == ((pred.val_flags & 1u8) != 0u8)
+            }
+            if (pred.val_flags & 2u8) != 0u8 {
+                return bv.to_i64() == pred.val_i64
+            }
+        }
+        return false
+    }
+    if tag == nbt.TAG_SHORT {
+        return match prim.read_i16_be(raw, val_pos) {
+            .Some(v) => eval_pred_i64(pred, v.to_i64()),
+            .None => false,
+        }
+    }
+    if tag == nbt.TAG_INT {
+        return match prim.read_i32_be(raw, val_pos) {
+            .Some(v) => eval_pred_i64(pred, v.to_i64()),
+            .None => false,
+        }
+    }
+    if tag == nbt.TAG_LONG {
+        return match prim.read_i64_be(raw, val_pos) {
+            .Some(v) => eval_pred_i64(pred, v),
+            .None => false,
+        }
+    }
+    if tag == nbt.TAG_STRING {
+        let .Some(slen16) = prim.read_u16_be(raw, val_pos) else {
+            return false
+        }
+        let slen: u64 = slen16.to_u64()
+        let start: u64 = val_pos + 2u64
+        if raw.len() < start || raw.len() - start < slen {
+            return false
+        }
+        let s: [u8] = raw[start..start + slen]
+        if pred.op == NBT_PRED_EQ_TEXT {
+            let want_bytes: [u8] = pred.val_str
+            return std.bytes.eq(s, want_bytes)
+        }
+        if pred.op == NBT_PRED_EQ_BYTES {
+            return std.bytes.eq(s, pred.val_bytes.view_of())
+        }
+        return false
+    }
+    if tag == nbt.TAG_BYTE_ARRAY {
+        let .Some(blen32) = prim.read_u32_be(raw, val_pos) else {
+            return false
+        }
+        if blen32 > NBT_MAX_I32_U32 {
+            return false
+        }
+        let blen: u64 = blen32.to_u64()
+        let start: u64 = val_pos + 4u64
+        if raw.len() < start || raw.len() - start < blen {
+            return false
+        }
+        let bs: [u8] = raw[start..start + blen]
+        if pred.op == NBT_PRED_EQ_BYTES {
+            return std.bytes.eq(bs, pred.val_bytes.view_of())
+        }
+        if pred.op == NBT_PRED_EQ_TEXT {
+            let want_bytes: [u8] = pred.val_str
+            return std.bytes.eq(bs, want_bytes)
+        }
+        return false
+    }
+    false
+}
+
+priv fn nbt_compound_match_path(raw: [u8], pred: NbtPredicate, seg_start: u64) -> bool {
+    let sn: u64 = pred.segments.len()
+    let n: u64 = raw.len()
+    if seg_start >= sn || n < 4u64 || n > component.MAX_PATCH_BYTES || raw[0u64] != nbt.TAG_COMPOUND {
+        return false
+    }
+    let .Some(rlen16) = prim.read_u16_be(raw, 1u64) else {
+        return false
+    }
+    let rlen: u64 = rlen16.to_u64()
+    if n - 3u64 <= rlen {
+        return false
+    }
+    let pos: u64 = 3u64 + rlen
+    let i: u64 = seg_start
+    while i < sn {
+        let .Some((tag, val_pos)) = nbt_find_compound_field(raw, pos, pred.segments[i]) else {
+            return false
+        }
+        if i + 1u64 < sn {
+            if tag != nbt.TAG_COMPOUND {
+                return false
+            }
+            pos = val_pos
+        } else {
+            return nbt_eval_leaf(raw, tag, val_pos, pred)
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn eval_component_payload_by_kind(
+    alias_id: u8,
+    payload: [u8],
+    pred: NbtPredicate,
+    seg_start: u64,
+) -> bool {
+    let sn: u64 = pred.segments.len()
+    if seg_start == sn {
+        if pred.op == NBT_PRED_EXISTS {
+            return true
+        }
+        if pred.op == NBT_PRED_EQ_BYTES {
+            return std.bytes.eq(payload, pred.val_bytes.view_of())
+        }
+    }
+    if alias_id == ALIAS_DAMAGE
+        || alias_id == ALIAS_MAX_DAMAGE
+        || alias_id == ALIAS_DYED_COLOR
+        || alias_id == ALIAS_CUSTOM_MODEL_DATA
+    {
+        if seg_start != sn {
+            return false
+        }
+        return match component.decode_i32_payload(payload) {
+            .Some(v) => eval_pred_i64(pred, v.to_i64()),
+            .None => false,
+        }
+    }
+    if alias_id == ALIAS_UNBREAKABLE {
+        if seg_start != sn {
+            return false
+        }
+        return match component.decode_bool_payload(payload) {
+            .Some(b) => eval_pred_bool(pred, b),
+            .None => false,
+        }
+    }
+    if alias_id == ALIAS_ENERGY {
+        if seg_start != sn {
+            return false
+        }
+        return match component.decode_energy_i64(payload) {
+            .Some(v) => eval_pred_i64(pred, v),
+            .None => false,
+        }
+    }
+    if alias_id == ALIAS_CUSTOM_NAME || alias_id == ALIAS_ITEM_NAME {
+        if seg_start != sn {
+            return false
+        }
+        if pred.op == NBT_PRED_EQ_TEXT {
+            let want_bytes: [u8] = pred.val_str
+            return std.bytes.eq(payload, want_bytes)
+        }
+        return false
+    }
+    if alias_id == ALIAS_ENCHANTMENTS || alias_id == ALIAS_STORED_ENCHANTMENTS {
+        if sn != seg_start + 1u64 {
+            return false
+        }
+        return eval_enchantments_payload(payload, pred.segments[seg_start], pred)
+    }
+    if alias_id == ALIAS_LORE {
+        if sn != seg_start + 1u64 {
+            return false
+        }
+        return eval_lore_payload(payload, pred.segments[seg_start], pred)
+    }
+    if alias_id == ALIAS_CUSTOM_DATA || alias_id == ALIAS_BLOCK_ENTITY_DATA || alias_id == ALIAS_FLUID {
+        return nbt_compound_match_path(payload, pred, seg_start)
+    }
+    // Arbitrary custom component payload (for example `mymod:heat`).
+    if seg_start != sn {
+        return false
+    }
+    if pred.op == NBT_PRED_EQ_I64 {
+        if payload.len() == 4u64 {
+            return wire.get_i32_le(payload, 0u64).to_i64() == pred.val_i64
+        }
+        if payload.len() == 8u64 {
+            return wire.get_i64_le(payload, 0u64) == pred.val_i64
+        }
+        return false
+    }
+    if pred.op == NBT_PRED_EQ_BOOL {
+        return match component.decode_bool_payload(payload) {
+            .Some(b) => eval_pred_bool(pred, b),
+            .None => false,
+        }
+    }
+    if pred.op == NBT_PRED_EQ_TEXT {
+        let want_bytes: [u8] = pred.val_str
+        return std.bytes.eq(payload, want_bytes)
+    }
+    false
+}
+
+priv fn classify_component_key(comp_key: [u8]) -> u8 {
+    if std.bytes.eq(comp_key, component.KEY_DAMAGE) { return ALIAS_DAMAGE }
+    if std.bytes.eq(comp_key, component.KEY_MAX_DAMAGE) { return ALIAS_MAX_DAMAGE }
+    if std.bytes.eq(comp_key, component.KEY_UNBREAKABLE) { return ALIAS_UNBREAKABLE }
+    if std.bytes.eq(comp_key, component.KEY_CUSTOM_NAME) { return ALIAS_CUSTOM_NAME }
+    if std.bytes.eq(comp_key, component.KEY_ITEM_NAME) { return ALIAS_ITEM_NAME }
+    if std.bytes.eq(comp_key, component.KEY_LORE) { return ALIAS_LORE }
+    if std.bytes.eq(comp_key, component.KEY_ENCHANTMENTS) { return ALIAS_ENCHANTMENTS }
+    if std.bytes.eq(comp_key, component.KEY_STORED_ENCHANTMENTS) { return ALIAS_STORED_ENCHANTMENTS }
+    if std.bytes.eq(comp_key, component.KEY_DYED_COLOR) { return ALIAS_DYED_COLOR }
+    if std.bytes.eq(comp_key, component.KEY_CUSTOM_DATA) { return ALIAS_CUSTOM_DATA }
+    if std.bytes.eq(comp_key, component.KEY_BLOCK_ENTITY_DATA) { return ALIAS_BLOCK_ENTITY_DATA }
+    if std.bytes.eq(comp_key, component.KEY_ENERGY) { return ALIAS_ENERGY }
+    if std.bytes.eq(comp_key, component.KEY_FLUID) { return ALIAS_FLUID }
+    if std.bytes.eq(comp_key, component.KEY_CUSTOM_MODEL_DATA) { return ALIAS_CUSTOM_MODEL_DATA }
+    ALIAS_NONE
+}
+
+priv fn pred_is_meta_id(pred: NbtPredicate) -> bool {
+    pred.segments.len() == 1u64 && std.bytes.eq(pred.segments[0u64], "meta_id")
+}
+
+/// Builds a `FilterNBT` predicate matching stacks whose interned `meta_id` equals `meta_id`
+/// (`component.META_ID_EMPTY == 0` matches plain stacks with an empty patch).
+pub fn nbt_pred_eq_meta_id(meta_id: u32) -> NbtPredicate {
+    let segs: Vec<str> = Vec.with_capacity<str>(1u64)
+    segs.push("meta_id")
+    NbtPredicate {
+        segments: move segs,
+        op: NBT_PRED_EQ_I64,
+        val_str: "",
+        val_i64: meta_id.to_i64(),
+        val_flags: 2u8,
+        val_bytes: Vec.new<u8>(),
+    }
+}
+
+/// Builds a `FilterNBT` predicate matching an explicit `!component_id` removal tombstone
+/// (`component.ENTRY_FLAG_REMOVED`). Returns `.None` when `component_id` is empty or contains
+/// `'.'` or `'='` (a single leading `'!'` is accepted and not duplicated).
+pub fn nbt_pred_removed(component_id: str) -> Option<NbtPredicate> {
+    let raw: [u8] = component_id
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let expr: str = if raw[0u64] == 33u8 {
+        if raw.len() == 1u64 {
+            return .None
+        }
+        component_id.clone()
+    } else {
+        "!${component_id}"
+    }
+    parse_nbt_predicate(expr)
+}
+
+/// Evaluates `pred` against a canonical `"MCP1"` `component.ComponentPatch` slice with
+/// zero heap allocations.
+pub fn nbt_predicate_matches(pred: NbtPredicate, data: [u8]) -> bool {
+    let sn: u64 = pred.segments.len()
+    if sn == 0u64 || data.len() == 0u64 || pred_is_meta_id(pred) {
+        return false
+    }
+    let seg0: [u8] = pred.segments[0u64]
+    if seg0.len() == 0u64 {
+        return false
+    }
+    // Explicit `!component_id` removal tombstone check.
+    if seg0[0u64] == 33u8 {
+        if sn != 1u64 || pred.op != NBT_PRED_EXISTS || seg0.len() <= 1u64 {
+            return false
+        }
+        let want_key: [u8] = seg0[1u64..seg0.len()]
+        match mcp1_find_entry(data, want_key) {
+            .Some((is_rem, _, _)) => { return is_rem }
+            .None => {}
+        }
+        if !slice_contains_colon(want_key) {
+            let aid: u8 = resolve_component_alias_id(want_key)
+            if aid != ALIAS_NONE {
+                return match mcp1_find_alias(data, aid) {
+                    .Some((is_rem, _, _)) => is_rem,
+                    .None => false,
+                }
+            }
+        }
+        return false
+    }
+    // Namespaced component ID: match strictly against the patch entry (never fall back to custom_data).
+    if slice_contains_colon(seg0) {
+        return match mcp1_find_entry(data, seg0) {
+            .Some((is_rem, poff, plen)) => if is_rem {
+                false
+            } else {
+                let kind: u8 = classify_component_key(seg0)
+                eval_component_payload_by_kind(kind, data[poff..poff + plen], pred, 1u64)
+            },
+            .None => false,
+        }
+    }
+    // Unqualified path: try exact component key, then canonical shorthand alias, then `minecraft:custom_data`.
+    match mcp1_find_entry(data, seg0) {
+        .Some((is_rem, poff, plen)) => {
+            if is_rem {
+                return false
+            }
+            return eval_component_payload_by_kind(ALIAS_NONE, data[poff..poff + plen], pred, 1u64)
+        }
+        .None => {}
+    }
+    let alias_id: u8 = resolve_component_alias_id(seg0)
+    if alias_id != ALIAS_NONE {
+        match mcp1_find_alias(data, alias_id) {
+            .Some((is_rem, poff, plen)) => {
+                if is_rem {
+                    return false
+                }
+                return eval_component_payload_by_kind(alias_id, data[poff..poff + plen], pred, 1u64)
+            }
+            .None => {}
+        }
+    }
+    match mcp1_find_entry(data, component.KEY_CUSTOM_DATA) {
+        .Some((is_rem, poff, plen)) => if is_rem {
+            false
+        } else {
+            nbt_compound_match_path(data[poff..poff + plen], pred, 0u64)
+        },
+        .None => false,
+    }
+}
+
+/// Evaluates `pred` against `(meta, meta_id)` with zero heap allocations.
+///
+/// Exact `meta_id` predicates (`meta_id=0`, `meta_id=42`, `meta_id`) compare `meta_id`
+/// directly via `component.can_stack` (including `component.META_ID_EMPTY == 0`). All other
+/// predicates read canonical `"MCP1"` bytes via `component.ComponentInternTable.lookup_by_id`.
+pub fn nbt_predicate_matches_meta(
+    pred: NbtPredicate,
+    meta: component.ComponentInternTable,
+    meta_id: u32,
+) -> bool {
+    if pred_is_meta_id(pred) {
+        if pred.op == NBT_PRED_EXISTS {
+            return meta_id != component.META_ID_EMPTY
+        }
+        if pred.op == NBT_PRED_EQ_I64 || (pred.op == NBT_PRED_EQ_TEXT && (pred.val_flags & 2u8) != 0u8) {
+            return pred.val_i64 >= 0i64
+                && pred.val_i64 <= U32_MAX_I64
+                && component.can_stack(pred.val_i64.to_u32(), meta_id)
+        }
+        return false
+    }
+    if meta_id == component.META_ID_EMPTY {
+        return false
+    }
+    let .Some(data) = component.ComponentInternTable.lookup_by_id(meta, meta_id) else {
+        return false
+    }
+    nbt_predicate_matches(pred, data)
 }
 
 /// Zero-allocation lookup catalog mapping base `ResourceKey`s to `mod_id` and tag IDs
@@ -1059,7 +1816,7 @@ pub struct FilterDef {
     pub kind: u8,
     /// `true` = Allow list (whitelist), `false` = Deny list (blacklist). Forced `true` for `Count`.
     pub allow_list: bool,
-    /// `true` = match exact `meta_hash`, `false` = ignore metadata (`Basic` and `Count`).
+    /// `true` = match exact interned `meta_id`, `false` = ignore metadata (`Basic` and `Count`).
     pub match_meta: bool,
     /// 15 ghost resource slots (`5x3`) used by `Basic`, `Count`, and `Mod`.
     pub slots: [FilterSlotEntry; 15],
@@ -1199,7 +1956,7 @@ pub fn FilterDef.matches_canonical(
     key: content.CanonicalKey,
     meta_id: u32,
     cat: ResourceCatalog,
-    meta: resource.MetaStore,
+    meta: component.ComponentInternTable,
 ) -> bool {
     if !content.CanonicalKey.is_valid(key) {
         return false
@@ -1218,13 +1975,18 @@ pub fn FilterDef.matches_canonical(
             let sk: resource.ResourceKey = f.slots[i].key
             if !resource.key_is_empty(sk) {
                 let ch: u64 = f.canonical_hashes[i]
-                let id_ok: bool = if ch != 0u64 {
-                    ch == key.id_hash && resource.key_kind_raw(sk) == resource.key_kind_raw(rk)
+                let matched_slot: bool = if ch != 0u64 {
+                    let same_kind: bool = resource.key_kind_raw(sk) == resource.key_kind_raw(rk)
+                    if f.match_meta {
+                        same_kind && component.can_stack_items(ch, resource.key_meta_hash(sk), key.id_hash, meta_id)
+                    } else {
+                        same_kind && ch == key.id_hash
+                    }
                 } else {
                     resource.key_matches(sk, rk, false)
+                        && (!f.match_meta || component.can_stack(resource.key_meta_hash(sk), meta_id))
                 }
-                let meta_ok: bool = !f.match_meta || resource.key_meta_hash(sk) == meta_id
-                if id_ok && meta_ok {
+                if matched_slot {
                     hit = true
                 }
             }
@@ -1385,7 +2147,7 @@ priv fn filter_spec_hit(
     f: FilterDef,
     key: resource.ResourceKey,
     cat: ResourceCatalog,
-    meta: resource.MetaStore,
+    meta: component.ComponentInternTable,
 ) -> bool {
     if f.kind == FILTER_BASIC || f.kind == FILTER_COUNT {
         let i: u64 = 0u64
@@ -1425,16 +2187,10 @@ priv fn filter_spec_hit(
     }
     if f.kind == FILTER_NBT {
         let mh: u32 = resource.key_meta_hash(key)
-        if mh == 0u32 {
-            return false
-        }
-        let .Some(data) = resource.MetaStore.get(meta, mh) else {
-            return false
-        }
         let i: u64 = 0u64
         let n: u64 = f.nbt_preds.len()
         while i < n {
-            if nbt_predicate_matches(f.nbt_preds[i], data) {
+            if nbt_predicate_matches_meta(f.nbt_preds[i], meta, mh) {
                 return true
             }
             i += 1u64
@@ -1450,7 +2206,7 @@ pub fn FilterDef.matches(
     f: FilterDef,
     key: resource.ResourceKey,
     cat: ResourceCatalog,
-    meta: resource.MetaStore,
+    meta: component.ComponentInternTable,
 ) -> bool {
     if resource.key_is_empty(key) {
         return false
@@ -1675,7 +2431,7 @@ pub fn FilterPool.matches(
     filter_id: u32,
     key: resource.ResourceKey,
     cat: ResourceCatalog,
-    meta: resource.MetaStore,
+    meta: component.ComponentInternTable,
 ) -> bool {
     if resource.key_is_empty(key) {
         return false
@@ -1695,7 +2451,7 @@ pub fn FilterPool.matches_canonical(
     key: content.CanonicalKey,
     meta_id: u32,
     cat: ResourceCatalog,
-    meta: resource.MetaStore,
+    meta: component.ComponentInternTable,
 ) -> bool {
     if !content.CanonicalKey.is_valid(key) {
         return false
