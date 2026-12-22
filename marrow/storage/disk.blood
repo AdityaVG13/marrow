@@ -1,0 +1,726 @@
+namespace storage
+
+// Storage disk abstraction and `MRSD1` canonical binary codec.
+//
+// `MRSD1` payload layout (little-endian, wrapped inside `save.encode_blob` which adds
+// `MSAV1` framing, IEEE CRC-32 header protection, BLAKE3-256 authentication, and
+// optional raw RFC 1951 DEFLATE compression):
+//   0x00..0x08  magic             [u8; 8]   "MRSD1\0\0\0"
+//   0x08..0x0C  version           u32 LE    1
+//   0x0C..0x10  flags             u32 LE    0 (reserved)
+//   0x10..0x18  uuid_hi           u64 LE
+//   0x18..0x20  uuid_lo           u64 LE
+//   0x20..0x28  capacity          i64 LE    (>= 0)
+//   0x28..0x2C  max_types         u32 LE    (0 = unlimited)
+//   0x2C..0x30  priority          i32 LE
+//   0x30..0x34  mount_seq         u32 LE
+//   0x34        kind_mask         u8
+//   0x35        access_mode       u8        (1, 2, or 3)
+//   0x36        void_excess       u8        (0 or 1)
+//   0x37        filter_flags      u8        bit0=Blacklist, bit1=match_meta, bit2=match_kind
+//   0x38        filter_kind_mask  u8
+//   0x39..0x3C  pad0              [u8; 3]   (0)
+//   0x3C..0x40  entry_count       u32 LE
+//   0x40..0x48  filter_min_amount i64 LE
+//   0x48..0x50  filter_max_amount i64 LE
+//   0x50..0x54  filter_key_count  u32 LE
+//   0x54..0x58  filter_tag_count  u32 LE
+//   0x58..0x5C  filter_mod_count  u32 LE
+//   0x5C..0x60  reserved2         u32 LE    (0)
+//   0x60..      filter_keys       [u64 LE; filter_key_count]
+//               filter_tags       [u32 LE; filter_tag_count]
+//               filter_mods       [u16 LE; filter_mod_count]
+//               entries           [(key: u64 LE, amount: i64 LE); entry_count] (strictly ascending key)
+
+/// Standard 1k item disk capacity (`1,000` units).
+pub const DISK_ITEM_1K: i64 = 1_000i64
+
+/// Standard 4k item disk capacity (`4,000` units).
+pub const DISK_ITEM_4K: i64 = 4_000i64
+
+/// Standard 16k item disk capacity (`16,000` units).
+pub const DISK_ITEM_16K: i64 = 16_000i64
+
+/// Standard 64k item disk capacity (`64,000` units).
+pub const DISK_ITEM_64K: i64 = 64_000i64
+
+/// Exact droplet units per millibucket (`81` droplets = `1 mB`, `81,000` = `1 Bucket`).
+pub const FLUID_DROPLETS_PER_MB: i64 = 81i64
+
+/// Exact droplet units per bucket (`81,000` droplets).
+pub const FLUID_DROPLETS_PER_BUCKET: i64 = 81_000i64
+
+/// Standard 64k fluid disk capacity (`64,000 * 81 = 5,184,000` droplets = `64` buckets).
+pub const DISK_FLUID_64K: i64 = 64_000i64 * 81i64
+
+/// Standard 256k fluid disk capacity (`256,000 * 81 = 20,736,000` droplets = `256` buckets).
+pub const DISK_FLUID_256K: i64 = 256_000i64 * 81i64
+
+/// Standard 1024k fluid disk capacity (`1,024,000 * 81 = 82,944,000` droplets = `1,024` buckets).
+pub const DISK_FLUID_1024K: i64 = 1_024_000i64 * 81i64
+
+/// Standard 4096k fluid disk capacity (`4,096,000 * 81 = 331,776,000` droplets = `4,096` buckets).
+pub const DISK_FLUID_4096K: i64 = 4_096_000i64 * 81i64
+
+/// Creative disk capacity (`resource.I64_MAX`).
+pub const DISK_CREATIVE: i64 = resource.I64_MAX
+
+/// Sentinel `max_types` value allowing unlimited distinct resource keys (Refined Storage default).
+pub const MAX_TYPES_UNLIMITED: u32 = 0u32
+
+/// Optional cell-style `max_types` cap limiting a disk to `63` distinct resource keys.
+pub const MAX_TYPES_CAPPED: u32 = 63u32
+
+/// Single-bit `kind_mask` covering `resource.ResourceKind.Item`.
+pub const KIND_MASK_ITEM: u8 = 1u8
+
+/// Single-bit `kind_mask` covering `resource.ResourceKind.Fluid`.
+pub const KIND_MASK_FLUID: u8 = 2u8
+
+/// Single-bit `kind_mask` covering `resource.ResourceKind.Chemical`.
+pub const KIND_MASK_CHEMICAL: u8 = 4u8
+
+/// Universal `kind_mask` covering all 8 `resource.ResourceKind` domains.
+pub const KIND_MASK_ALL: u8 = 0xFFu8
+
+/// Outer `save.encode_blob` schema fingerprint for `MRSD1` disk blobs.
+pub const MRSD1_SCHEMA_HASH: u64 = 0x4D52_5344_3100_0001u64
+
+/// Outer and inner format version for `MRSD1` disk blobs.
+pub const MRSD1_SCHEMA_VERSION: u32 = 1u32
+
+/// Fixed byte length of the inner `MRSD1` disk header (`96` bytes).
+pub const MRSD1_HEADER_BYTES: u64 = 96u64
+
+priv const FILTER_FLAG_BLACKLIST: u8 = 1u8 << 0u8
+priv const FILTER_FLAG_MATCH_META: u8 = 1u8 << 1u8
+priv const FILTER_FLAG_MATCH_KIND: u8 = 1u8 << 2u8
+priv const FILTER_FLAGS_VALID: u8 = 0x07u8
+
+/// Outcome of inserting into a single `StorageDisk` or `ExternalSource`, separating persisted
+/// units (`stored`) from units discarded by `void_excess` (`voided`).
+@derive(Copy, Eq)
+pub struct DiskInsertResult {
+    /// Units physically added to the backing ledger (and network view).
+    pub stored: i64
+    /// Matching overflow units discarded because `void_excess` was enabled.
+    pub voided: i64
+}
+
+/// Returns the total units consumed from the caller (`stored + voided`, saturated at `I64_MAX`).
+pub fn DiskInsertResult.accepted(r: DiskInsertResult) -> i64 {
+    resource.sat_add_i64(r.stored, r.voided)
+}
+
+/// Portable, UUID-addressed storage disk persisted out-of-chunk via `MRSD1`.
+pub struct StorageDisk {
+    /// Upper 64 bits of the disk's persistent 128-bit UUID.
+    pub uuid_hi: u64
+    /// Lower 64 bits of the disk's persistent 128-bit UUID.
+    pub uuid_lo: u64
+    /// Bitmask of accepted `resource.ResourceKind` domains (`1 << kind`).
+    pub kind_mask: u8
+    /// Maximum total units stored across all stacks (`>= 0`; `DISK_CREATIVE` for unbounded).
+    pub capacity: i64
+    /// Maximum distinct resource keys (`0` = unlimited; e.g. `63` for type-capped cells).
+    pub max_types: u32
+    /// Network routing priority (higher values fill first; ties broken by `mount_seq`).
+    pub priority: i32
+    /// Monotonic mount sequence number assigned for deterministic tie-breaking.
+    pub mount_seq: u32
+    /// Access policy (`ACCESS_BOTH`, `ACCESS_INSERT_ONLY`, or `ACCESS_EXTRACT_ONLY`).
+    pub access_mode: u8
+    /// When `true`, matching overflow beyond `capacity` (for keys the disk's type cap accepts) is discarded.
+    pub void_excess: bool
+    /// Optional resource filter restricting which stacks may enter this disk.
+    pub filter: resource.ResourceFilter
+    /// Backing open-addressed ledger storing `(ResourceKey -> amount)`.
+    pub ledger: resource.StorageLedger
+    /// Set to `true` whenever disk contents change since creation or last `decode_disk_mrsd1`.
+    pub dirty: bool
+}
+
+/// Creates an empty `StorageDisk` pre-sized to hold `expected_keys` unique entries without rehashing.
+///
+/// Negative `capacity` values are clamped to `0`.
+pub fn StorageDisk.with_capacity(
+    uuid_hi: u64,
+    uuid_lo: u64,
+    kind_mask: u8,
+    capacity: i64,
+    expected_keys: u64,
+) -> StorageDisk {
+    let cap: i64 = if capacity < 0i64 { 0i64 } else { capacity }
+    StorageDisk {
+        uuid_hi: uuid_hi,
+        uuid_lo: uuid_lo,
+        kind_mask: kind_mask,
+        capacity: cap,
+        max_types: MAX_TYPES_UNLIMITED,
+        priority: 0i32,
+        mount_seq: 0u32,
+        access_mode: ACCESS_BOTH,
+        void_excess: false,
+        filter: resource.ResourceFilter.allow_all(),
+        ledger: resource.StorageLedger.with_capacity(expected_keys),
+        dirty: false,
+    }
+}
+
+/// Creates an empty `StorageDisk` with default ledger sizing, `ACCESS_BOTH`, and unlimited types.
+pub fn StorageDisk.new(uuid_hi: u64, uuid_lo: u64, kind_mask: u8, capacity: i64) -> StorageDisk {
+    StorageDisk.with_capacity(uuid_hi, uuid_lo, kind_mask, capacity, 0u64)
+}
+
+/// Creates an empty item-only `StorageDisk` with the given `capacity`.
+pub fn StorageDisk.item(uuid_hi: u64, uuid_lo: u64, capacity: i64) -> StorageDisk {
+    StorageDisk.new(uuid_hi, uuid_lo, KIND_MASK_ITEM, capacity)
+}
+
+/// Creates an empty fluid-only `StorageDisk` with the given `capacity`.
+pub fn StorageDisk.fluid(uuid_hi: u64, uuid_lo: u64, capacity: i64) -> StorageDisk {
+    StorageDisk.new(uuid_hi, uuid_lo, KIND_MASK_FLUID, capacity)
+}
+
+/// Creates an empty creative `StorageDisk` accepting `kind_mask` up to `DISK_CREATIVE`.
+pub fn StorageDisk.creative(uuid_hi: u64, uuid_lo: u64, kind_mask: u8) -> StorageDisk {
+    StorageDisk.new(uuid_hi, uuid_lo, kind_mask, DISK_CREATIVE)
+}
+
+/// Returns the total quantity currently stored on `disk`.
+pub fn StorageDisk.used(disk: StorageDisk) -> i64 {
+    resource.StorageLedger.total_amount(disk.ledger)
+}
+
+/// Returns the remaining free capacity on `disk` (`0` if full or `capacity <= used`).
+pub fn StorageDisk.remaining(disk: StorageDisk) -> i64 {
+    let used: i64 = resource.StorageLedger.total_amount(disk.ledger)
+    if disk.capacity <= used {
+        0i64
+    } else {
+        disk.capacity - used
+    }
+}
+
+/// Returns the number of distinct non-empty resource keys currently stored on `disk`.
+pub fn StorageDisk.unique_types(disk: StorageDisk) -> u64 {
+    resource.StorageLedger.unique_count(disk.ledger)
+}
+
+/// Returns the stored quantity of `key` on `disk`, or `0` if absent.
+pub fn StorageDisk.get(disk: StorageDisk, key: resource.ResourceKey) -> i64 {
+    resource.StorageLedger.get(disk.ledger, key)
+}
+
+/// Clears `disk.dirty` after persisting the disk to storage.
+pub fn StorageDisk.clear_dirty(mut disk: StorageDisk) {
+    disk.dirty = false
+}
+
+/// Shared bounded insertion core used by both `StorageDisk` and `ExternalSource`.
+///
+/// When `max_types > 0` and the ledger already holds `max_types` distinct keys without `key`,
+/// the key is rejected (`stored = 0, voided = 0`) even if `void_excess` is enabled, allowing
+/// other type-capped disks or drawers to accept unrelated keys.
+priv fn ledger_insert_bounded(
+    mut ledger: resource.StorageLedger,
+    access_mode: u8,
+    kind_mask: u8,
+    capacity: i64,
+    max_types: u32,
+    void_excess: bool,
+    filter: resource.ResourceFilter,
+    key: resource.ResourceKey,
+    amount: i64,
+    store_cap: i64,
+    tags: [u32],
+    mod_id: u16,
+    simulate: bool,
+) -> DiskInsertResult {
+    if !resource.key_is_valid(key) || amount <= 0i64 || !access_allows_insert(access_mode) {
+        return DiskInsertResult { stored: 0i64, voided: 0i64 }
+    }
+    if !kind_mask_allows(kind_mask, key) {
+        return DiskInsertResult { stored: 0i64, voided: 0i64 }
+    }
+    if !filter_accepts(filter, key, amount, tags, mod_id) {
+        return DiskInsertResult { stored: 0i64, voided: 0i64 }
+    }
+    if max_types > 0u32 {
+        let existing: i64 = resource.StorageLedger.get(ledger, key)
+        if existing == 0i64 && resource.StorageLedger.unique_count(ledger) >= max_types.to_u64() {
+            return DiskInsertResult { stored: 0i64, voided: 0i64 }
+        }
+    }
+
+    let used: i64 = resource.StorageLedger.total_amount(ledger)
+    let free: i64 = if capacity <= used { 0i64 } else { capacity - used }
+    let eff_cap: i64 = if store_cap < 0i64 { 0i64 } else { min_i64(free, store_cap) }
+    let want_store: i64 = min_i64(amount, eff_cap)
+
+    let stored: i64 = if want_store > 0i64 {
+        if simulate {
+            let total_room: i64 = resource.I64_MAX - used
+            min_i64(want_store, total_room)
+        } else {
+            let added: i64 = resource.StorageLedger.insert(mut ledger, key, want_store)
+            keep_ledger_deltas_bounded(mut ledger)
+            added
+        }
+    } else {
+        0i64
+    }
+
+    let leftover: i64 = amount - stored
+    let voided: i64 = if void_excess && leftover > 0i64 { leftover } else { 0i64 }
+    DiskInsertResult { stored: stored, voided: voided }
+}
+
+/// Inserts up to `amount` units of `key` into `disk` using caller-supplied `tags` and `mod_id`,
+/// clamping the physically stored quantity to `store_cap`.
+priv fn disk_insert_bounded(
+    mut disk: StorageDisk,
+    key: resource.ResourceKey,
+    amount: i64,
+    store_cap: i64,
+    tags: [u32],
+    mod_id: u16,
+    simulate: bool,
+) -> DiskInsertResult {
+    let res: DiskInsertResult = ledger_insert_bounded(
+        mut disk.ledger,
+        disk.access_mode,
+        disk.kind_mask,
+        disk.capacity,
+        disk.max_types,
+        disk.void_excess,
+        disk.filter,
+        key,
+        amount,
+        store_cap,
+        tags,
+        mod_id,
+        simulate,
+    )
+    if !simulate && res.stored > 0i64 {
+        disk.dirty = true
+    }
+    res
+}
+
+/// Inserts up to `amount` units of `key` into `disk` with explicit `tags` and `mod_id`.
+pub fn StorageDisk.insert_with_context(
+    mut disk: StorageDisk,
+    key: resource.ResourceKey,
+    amount: i64,
+    tags: [u32],
+    mod_id: u16,
+    simulate: bool,
+) -> DiskInsertResult {
+    disk_insert_bounded(mut disk, key, amount, resource.I64_MAX, tags, mod_id, simulate)
+}
+
+/// Inserts up to `amount` units of `key` into `disk` (with empty tags and `mod_id = 0`).
+pub fn StorageDisk.insert(
+    mut disk: StorageDisk,
+    key: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> DiskInsertResult {
+    let empty_tags: [u32; 1] = [0u32; 1]
+    disk_insert_bounded(
+        mut disk,
+        key,
+        amount,
+        resource.I64_MAX,
+        empty_tags[0u64..0u64],
+        0u16,
+        simulate,
+    )
+}
+
+/// Extracts up to `amount` exact units of `key` from `disk`, honoring `access_mode`.
+pub fn StorageDisk.extract_exact(
+    mut disk: StorageDisk,
+    key: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if !resource.key_is_valid(key) || amount <= 0i64 || !access_allows_extract(disk.access_mode) {
+        return 0i64
+    }
+    let avail: i64 = resource.StorageLedger.available(disk.ledger, key)
+    let take: i64 = min_i64(amount, avail)
+    if take <= 0i64 {
+        return 0i64
+    }
+    if simulate {
+        return take
+    }
+    let removed: i64 = resource.StorageLedger.extract(mut disk.ledger, key, take)
+    if removed > 0i64 {
+        keep_ledger_deltas_bounded(mut disk.ledger)
+        disk.dirty = true
+    }
+    removed
+}
+
+@derive(Copy, Eq)
+priv struct DiskEntryRec {
+    /// Packed 64-bit resource key.
+    pub key: u64
+    /// Positive stored amount.
+    pub amount: i64
+}
+
+/// Sifts index `root` down inside the max-heap `entries[0..end]` ordered by ascending `key`.
+priv fn heap_sift_down_entries(mut entries: Vec<DiskEntryRec>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_idx: u64 = root
+        if entries[swap_idx].key < entries[child].key {
+            swap_idx = child
+        }
+        if child + 1u64 < end && entries[swap_idx].key < entries[child + 1u64].key {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: DiskEntryRec = entries[root]
+        entries[root] = entries[swap_idx]
+        entries[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+/// Sorts `entries` strictly by ascending `key` in place using non-recursive `O(N log N)` heapsort.
+priv fn sort_disk_entries(mut entries: Vec<DiskEntryRec>) {
+    let n: u64 = entries.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        heap_sift_down_entries(mut entries, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: DiskEntryRec = entries[end]
+        entries[end] = entries[0u64]
+        entries[0u64] = tmp
+        heap_sift_down_entries(mut entries, 0u64, end)
+    }
+}
+
+priv fn has_mrsd1_magic(raw: [u8]) -> bool {
+    raw.len() >= 8u64
+        && raw[0u64] == 0x4Du8
+        && raw[1u64] == 0x52u8
+        && raw[2u64] == 0x53u8
+        && raw[3u64] == 0x44u8
+        && raw[4u64] == 0x31u8
+        && raw[5u64] == 0u8
+        && raw[6u64] == 0u8
+        && raw[7u64] == 0u8
+}
+
+priv fn encode_mrsd1_payload(disk: StorageDisk) -> Vec<u8> fails { save.SaveError } {
+    let fk: u64 = disk.filter.keys.len()
+    let ft: u64 = disk.filter.tag_ids.len()
+    let fm: u64 = disk.filter.mod_ids.len()
+    if fk > U32_MAX_U64 || ft > U32_MAX_U64 || fm > U32_MAX_U64 {
+        fail save.SaveError.TooLarge
+    }
+
+    let cap: u64 = disk.ledger.keys.len()
+    let live_count: u64 = resource.StorageLedger.unique_count(disk.ledger)
+    if live_count > U32_MAX_U64 {
+        fail save.SaveError.TooLarge
+    }
+    let entries: Vec<DiskEntryRec> = Vec.with_capacity<DiskEntryRec>(live_count)
+    let i: u64 = 0u64
+    while i < cap {
+        let kb: u64 = disk.ledger.keys[i]
+        if ledger_slot_is_live(kb) {
+            let amt: i64 = disk.ledger.amounts[i]
+            if amt > 0i64 {
+                entries.push(DiskEntryRec { key: kb, amount: amt })
+            }
+        }
+        i += 1u64
+    }
+    let ec: u64 = entries.len()
+    if ec > U32_MAX_U64 {
+        fail save.SaveError.TooLarge
+    }
+    sort_disk_entries(mut entries)
+
+    let total_len: u64 = MRSD1_HEADER_BYTES + fk * 8u64 + ft * 4u64 + fm * 2u64 + ec * 16u64
+    if total_len > U32_MAX_U64 {
+        fail save.SaveError.TooLarge
+    }
+
+    let fflags: u8 = 0u8
+    match disk.filter.mode {
+        .Blacklist => fflags = fflags | FILTER_FLAG_BLACKLIST,
+        .Whitelist => {},
+    }
+    if disk.filter.match_meta {
+        fflags = fflags | FILTER_FLAG_MATCH_META
+    }
+    if disk.filter.match_kind {
+        fflags = fflags | FILTER_FLAG_MATCH_KIND
+    }
+
+    let clamp_cap: i64 = if disk.capacity < 0i64 { 0i64 } else { disk.capacity }
+    let eff_mode: u8 = if access_mode_is_valid(disk.access_mode) {
+        disk.access_mode
+    } else {
+        ACCESS_BOTH
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes([0x4Du8, 0x52u8, 0x53u8, 0x44u8, 0x31u8, 0u8, 0u8, 0u8])
+    out.push_u32_le(MRSD1_SCHEMA_VERSION)
+    out.push_u32_le(0u32)
+    out.push_u64_le(disk.uuid_hi)
+    out.push_u64_le(disk.uuid_lo)
+    out.push_u64_le(clamp_cap.to_u64())
+    out.push_u32_le(disk.max_types)
+    out.push_u32_le(disk.priority.to_u32())
+    out.push_u32_le(disk.mount_seq)
+    out.push_byte(disk.kind_mask)
+    out.push_byte(eff_mode)
+    out.push_byte(if disk.void_excess { 1u8 } else { 0u8 })
+    out.push_byte(fflags)
+    out.push_byte(disk.filter.kind_mask)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(ec.to_u32())
+    out.push_u64_le(disk.filter.min_amount.to_u64())
+    out.push_u64_le(disk.filter.max_amount.to_u64())
+    out.push_u32_le(fk.to_u32())
+    out.push_u32_le(ft.to_u32())
+    out.push_u32_le(fm.to_u32())
+    out.push_u32_le(0u32)
+
+    let ki: u64 = 0u64
+    while ki < fk {
+        out.push_u64_le(disk.filter.keys[ki].bits)
+        ki += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < ft {
+        out.push_u32_le(disk.filter.tag_ids[ti])
+        ti += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < fm {
+        out.push_u16_le(disk.filter.mod_ids[mi])
+        mi += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < ec {
+        let rec: DiskEntryRec = entries[ei]
+        out.push_u64_le(rec.key)
+        out.push_u64_le(rec.amount.to_u64())
+        ei += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `disk` into a canonical sorted `MRSD1` payload wrapped in an authenticated `save`
+/// `MSAV1` blob (CRC-32 header + BLAKE3-256 digest + optional DEFLATE when `compress` is `true`).
+pub fn try_encode_disk_mrsd1(disk: StorageDisk, compress: bool) -> Vec<u8> fails { save.SaveError } {
+    let payload: Vec<u8> = encode_mrsd1_payload(disk)?
+    save.try_encode_blob(MRSD1_SCHEMA_HASH, MRSD1_SCHEMA_VERSION, payload.view_of(), compress)?
+}
+
+/// Encodes `disk` into an `MRSD1` `MSAV1` blob with explicit `compress` selection.
+///
+/// Traps only if the serialized payload exceeds `4 GiB - 1`.
+pub fn encode_disk_mrsd1_with_compress(disk: StorageDisk, compress: bool) -> Vec<u8> {
+    let res: Result<Vec<u8>, save.SaveError> = try try_encode_disk_mrsd1(disk, compress)
+    match res {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+/// Encodes `disk` into a canonical sorted `MRSD1` `MSAV1` blob with optional DEFLATE enabled
+/// (stored compressed only when strictly smaller than the raw payload).
+pub fn encode_disk_mrsd1(disk: StorageDisk) -> Vec<u8> {
+    encode_disk_mrsd1_with_compress(disk, true)
+}
+
+/// Decodes and validates an `MRSD1` `MSAV1` disk blob, rejecting uncompressed payloads larger
+/// than `max_bytes` before inflating or allocating.
+///
+/// Enforces outer `MSAV1` header CRC-32 and BLAKE3-256 checks, `MRSD1` magic and version,
+/// zeroed reserved bytes, valid access/filter flags, non-negative capacity, exact payload size,
+/// strictly ascending valid `ResourceKey`s with positive amounts, `max_types`, and `sum <= capacity`.
+pub fn decode_disk_mrsd1(raw: [u8], max_bytes: u32) -> StorageDisk fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, max_bytes)?
+    if blob.schema_hash != MRSD1_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if blob.schema_version != MRSD1_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+
+    let p: [u8] = blob.payload.view_of()
+    if p.len() < MRSD1_HEADER_BYTES {
+        fail save.SaveError.Truncated
+    }
+    if !has_mrsd1_magic(p) {
+        fail save.SaveError.BadMagic
+    }
+    if std.bytes.load_u32_le(p, 8u64) != MRSD1_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    if std.bytes.load_u32_le(p, 12u64) != 0u32 {
+        fail save.SaveError.BadHeader
+    }
+
+    let uuid_hi: u64 = std.bytes.load_u64_le(p, 16u64)
+    let uuid_lo: u64 = std.bytes.load_u64_le(p, 24u64)
+    let capacity: i64 = std.bytes.load_u64_le(p, 32u64).to_i64()
+    let max_types: u32 = std.bytes.load_u32_le(p, 40u64)
+    let priority: i32 = std.bytes.load_u32_le(p, 44u64).to_i32()
+    let mount_seq: u32 = std.bytes.load_u32_le(p, 48u64)
+    let kind_mask: u8 = p[52u64]
+    let access_mode: u8 = p[53u64]
+    let void_byte: u8 = p[54u64]
+    let fflags: u8 = p[55u64]
+    let fkind_mask: u8 = p[56u64]
+    let pad0: u8 = p[57u64]
+    let pad1: u8 = p[58u64]
+    let pad2: u8 = p[59u64]
+    let entry_count: u64 = std.bytes.load_u32_le(p, 60u64).to_u64()
+    let fmin: i64 = std.bytes.load_u64_le(p, 64u64).to_i64()
+    let fmax: i64 = std.bytes.load_u64_le(p, 72u64).to_i64()
+    let fk: u64 = std.bytes.load_u32_le(p, 80u64).to_u64()
+    let ft: u64 = std.bytes.load_u32_le(p, 84u64).to_u64()
+    let fm: u64 = std.bytes.load_u32_le(p, 88u64).to_u64()
+    let reserved2: u32 = std.bytes.load_u32_le(p, 92u64)
+
+    if capacity < 0i64
+        || !access_mode_is_valid(access_mode)
+        || void_byte > 1u8
+        || (fflags & (~FILTER_FLAGS_VALID)) != 0u8
+        || pad0 != 0u8
+        || pad1 != 0u8
+        || pad2 != 0u8
+        || reserved2 != 0u32
+    {
+        fail save.SaveError.BadHeader
+    }
+    if max_types > 0u32 && entry_count > max_types.to_u64() {
+        fail save.SaveError.BadHeader
+    }
+
+    let expected: u64 = MRSD1_HEADER_BYTES + fk * 8u64 + ft * 4u64 + fm * 2u64 + entry_count * 16u64
+    if p.len() < expected {
+        fail save.SaveError.Truncated
+    }
+    if p.len() > expected {
+        fail save.SaveError.BadHeader
+    }
+
+    let fmode: resource.FilterMode = if (fflags & FILTER_FLAG_BLACKLIST) != 0u8 {
+        .Blacklist
+    } else {
+        .Whitelist
+    }
+    let filter: resource.ResourceFilter = resource.ResourceFilter.new(fmode)
+    filter.match_meta = (fflags & FILTER_FLAG_MATCH_META) != 0u8
+    filter.match_kind = (fflags & FILTER_FLAG_MATCH_KIND) != 0u8
+    filter.kind_mask = fkind_mask
+    filter.min_amount = fmin
+    filter.max_amount = fmax
+
+    let off: u64 = MRSD1_HEADER_BYTES
+    let ki: u64 = 0u64
+    while ki < fk {
+        let rk: resource.ResourceKey = resource.key_from_bits(std.bytes.load_u64_le(p, off))
+        if !resource.key_is_valid(rk) {
+            fail save.SaveError.BadHeader
+        }
+        resource.ResourceFilter.add_key(mut filter, rk)
+        off += 8u64
+        ki += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < ft {
+        resource.ResourceFilter.add_tag(mut filter, std.bytes.load_u32_le(p, off))
+        off += 4u64
+        ti += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < fm {
+        resource.ResourceFilter.add_mod(mut filter, std.bytes.load_u16_le(p, off))
+        off += 2u64
+        mi += 1u64
+    }
+
+    let ledger: resource.StorageLedger = resource.StorageLedger.with_capacity(entry_count)
+    let prev_key: u64 = 0u64
+    let has_prev: bool = false
+    let running_total: i64 = 0i64
+    let ei: u64 = 0u64
+    while ei < entry_count {
+        let kb: u64 = std.bytes.load_u64_le(p, off)
+        let amt: i64 = std.bytes.load_u64_le(p, off + 8u64).to_i64()
+        let rk: resource.ResourceKey = resource.key_from_bits(kb)
+        if !resource.key_is_valid(rk) || amt <= 0i64 {
+            fail save.SaveError.BadHeader
+        }
+        if has_prev {
+            if kb == prev_key {
+                fail save.SaveError.DuplicateKey
+            }
+            if kb < prev_key {
+                fail save.SaveError.BadHeader
+            }
+        }
+        match resource.checked_add_i64(running_total, amt) {
+            .Some(next_total) => running_total = next_total,
+            .None => fail save.SaveError.BadHeader,
+        }
+        if running_total > capacity {
+            fail save.SaveError.BadHeader
+        }
+        let added: i64 = resource.StorageLedger.insert(mut ledger, rk, amt)
+        if added != amt {
+            fail save.SaveError.BadHeader
+        }
+        prev_key = kb
+        has_prev = true
+        off += 16u64
+        ei += 1u64
+    }
+    resource.StorageLedger.clear_deltas(mut ledger)
+
+    StorageDisk {
+        uuid_hi: uuid_hi,
+        uuid_lo: uuid_lo,
+        kind_mask: kind_mask,
+        capacity: capacity,
+        max_types: max_types,
+        priority: priority,
+        mount_seq: mount_seq,
+        access_mode: access_mode,
+        void_excess: void_byte != 0u8,
+        filter: move filter,
+        ledger: move ledger,
+        dirty: false,
+    }
+}

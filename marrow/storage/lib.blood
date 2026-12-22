@@ -1,0 +1,114 @@
+namespace storage
+
+// Tier-1 storage engine primitives for Marrow:
+// - `disk.blood`: `StorageDisk` tiers, type-cap & `void_excess` semantics, and the
+//   `MRSD1` canonical binary codec wrapped in `save.encode_blob` (CRC-32 + BLAKE3-256
+//   + optional DEFLATE; zero NBT chunk bans).
+// - `network.blood`: Priority-bucketed `StorageNetwork` combining mounted `StorageDisk`s
+//   and generation-gated `ExternalSource`s, unified `resource.StorageLedger` view,
+//   configurable extraction ordering, reconciliation, and a deduplicated 64-row-paged
+//   delta ring.
+// - `query.blood`: Disjunctive grid search parser (`@modid`, `#tag`, `$tooltip`,
+//   `-negate`, `|`, and bare terms), `sim.TrigramIndex`-accelerated filtering,
+//   deterministic sorting (`Count`, `Name`, `Id`, `Mod`, `Recent`), and pagination.
+
+/// Format and contract version for `marrow/storage`.
+pub const STORAGE_VERSION: u32 = 1u32
+
+/// Access mode bit permitting insertion into a disk or external storage mount.
+pub const ACCESS_INSERT_ONLY: u8 = 1u8
+
+/// Access mode bit permitting extraction from a disk or external storage mount.
+pub const ACCESS_EXTRACT_ONLY: u8 = 2u8
+
+/// Access mode permitting both insertion and extraction (`ACCESS_INSERT_ONLY | ACCESS_EXTRACT_ONLY`).
+pub const ACCESS_BOTH: u8 = 3u8
+
+/// Hard upper bound on rows returned by a single `StorageNetwork.drain_page_deltas` call.
+pub const MAX_DELTA_PAGE_ROWS: u32 = 64u32
+
+/// Fixed number of deduplicated dirty keys retained in `StorageNetwork`'s circular delta ring.
+pub const DELTA_RING_CAPACITY: u64 = 4096u64
+
+priv const SLOT_EMPTY: u64 = 0u64
+priv const SLOT_TOMB: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const BASE_KEY_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+priv const U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+
+/// Returns `true` when `mode` is one of `ACCESS_INSERT_ONLY`, `ACCESS_EXTRACT_ONLY`, or `ACCESS_BOTH`.
+pub fn access_mode_is_valid(mode: u8) -> bool {
+    mode == ACCESS_INSERT_ONLY || mode == ACCESS_EXTRACT_ONLY || mode == ACCESS_BOTH
+}
+
+/// Returns `true` when `mode` permits inserting resources.
+pub fn access_allows_insert(mode: u8) -> bool {
+    (mode & ACCESS_INSERT_ONLY) != 0u8
+}
+
+/// Returns `true` when `mode` permits extracting resources.
+pub fn access_allows_extract(mode: u8) -> bool {
+    (mode & ACCESS_EXTRACT_ONLY) != 0u8
+}
+
+/// Returns `true` when a `resource.StorageLedger` bucket key holds a live resource entry.
+priv fn ledger_slot_is_live(key_bits: u64) -> bool {
+    key_bits != SLOT_EMPTY && key_bits != SLOT_TOMB
+}
+
+/// Returns `true` when `kind_mask` enables the `resource.ResourceKind` bit of `key`.
+priv fn kind_mask_allows(kind_mask: u8, key: resource.ResourceKey) -> bool {
+    let kr: u8 = resource.key_kind_raw(key)
+    kr < resource.KIND_COUNT && (kind_mask & (1u8 << kr)) != 0u8
+}
+
+/// Wraps `v + 1` in unsigned 64-bit arithmetic for monotonic sequence numbers.
+@overflow(wrap)
+priv fn wrap_inc_u64(v: u64) -> u64 {
+    v + 1u64
+}
+
+/// Wraps `v + 1` in unsigned 32-bit arithmetic for monotonic mount sequence numbers.
+@overflow(wrap)
+priv fn wrap_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+/// Returns the smaller of two signed 64-bit integers.
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+/// Returns the smaller of two unsigned 64-bit integers.
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Returns the larger of two unsigned 64-bit integers.
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Evaluates `filter` against `(key, amount)` with explicit `tags` and `mod_id` using zero allocations.
+priv fn filter_accepts(
+    filter: resource.ResourceFilter,
+    key: resource.ResourceKey,
+    amount: i64,
+    tags: [u32],
+    mod_id: u16,
+) -> bool {
+    resource.matches_with_mod(filter, resource.stack_new(key, amount), tags, mod_id)
+}
+
+/// Prevents `StorageLedger.delta_keys` from growing past its pre-allocated bucket capacity on churn.
+priv fn keep_ledger_deltas_bounded(mut ledger: resource.StorageLedger) {
+    if resource.StorageLedger.delta_count(ledger) >= resource.StorageLedger.capacity(ledger) {
+        resource.StorageLedger.clear_deltas(mut ledger)
+    }
+}
+
+/// Pops all elements past `keep` from a `Vec<u32>` without relying on version-specific helpers.
+priv fn truncate_u32_vec(mut v: Vec<u32>, keep: u64) {
+    while v.len() > keep {
+        let _: u32 = try { v.pop()? } catch { std.NotFound { .. } => 0u32 }
+    }
+}

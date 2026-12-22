@@ -1,0 +1,1152 @@
+namespace storage
+
+// Priority-bucketed `StorageNetwork` aggregating `StorageDisk`s and generation-gated
+// `ExternalSource`s into a single `resource.StorageLedger` view with a bounded,
+// deduplicated 4,096-slot circular delta ring drained in pages of at most 64 rows.
+//
+// Mount ordering:
+// - Insertion always visits mounts in `(priority DESC, mount_seq ASC)` order.
+// - Extraction follows `ExtractPolicy` (default `LowestPriorityFirst`:
+//   `(priority ASC, mount_seq DESC)` so high-priority drives stay full; optional
+//   `HighestPriorityFirst`: `(priority DESC, mount_seq ASC)`).
+
+priv const DELTA_RING_MASK: u64 = DELTA_RING_CAPACITY - 1u64
+priv const DELTA_SET_CAPACITY: u64 = DELTA_RING_CAPACITY * 2u64
+priv const DELTA_SET_MASK: u64 = DELTA_SET_CAPACITY - 1u64
+
+/// Determines the priority order in which `StorageNetwork.extract` drains mounted backends.
+@derive(Copy, Eq)
+pub enum ExtractPolicy {
+    /// Drain lowest-priority mounts first (`priority ASC, mount_seq DESC`) so high-priority
+    /// drives stay full (default).
+    LowestPriorityFirst,
+    /// Drain highest-priority mounts first (`priority DESC, mount_seq ASC`).
+    HighestPriorityFirst,
+}
+
+/// Compact handle referencing one mounted `StorageDisk` or `ExternalSource` in sorted order.
+@derive(Copy, Eq)
+pub struct MountRef {
+    /// `true` when `index` refers to `StorageNetwork.ext_sources`; `false` for `disks`.
+    pub is_external: bool
+    /// Current dense index inside `disks` or `ext_sources`.
+    pub index: u32
+    /// Cached backend priority used for deterministic ordering.
+    pub priority: i32
+    /// Cached monotonic mount sequence number used to break priority ties.
+    pub mount_seq: u32
+}
+
+/// Event-driven external storage mount tracked by `last_seen_gen: u32` so unchanged
+/// backing containers incur zero slot scans on `sync_external`.
+pub struct ExternalSource {
+    /// Caller-assigned unique identifier for this external storage endpoint.
+    pub ext_id: u32
+    /// Routing priority (higher values fill first; ties broken by `mount_seq`).
+    pub priority: i32
+    /// Monotonic mount sequence number assigned when attached to a network.
+    pub mount_seq: u32
+    /// Access policy (`ACCESS_BOTH`, `ACCESS_INSERT_ONLY`, or `ACCESS_EXTRACT_ONLY`).
+    pub access_mode: u8
+    /// Bitmask of accepted `resource.ResourceKind` domains (`1 << kind`).
+    pub kind_mask: u8
+    /// When `true`, matching overflow beyond `capacity` is discarded on insert.
+    pub void_excess: bool
+    /// Maximum total unit capacity accepted by `insert` (`DISK_CREATIVE` if unbounded).
+    pub capacity: i64
+    /// Last observed generation counter (`sync_external` returns `false` with zero scans when equal).
+    pub last_seen_gen: u32
+    /// Optional resource filter gating which stacks may enter this external source.
+    pub filter: resource.ResourceFilter
+    /// Cached snapshot ledger mirroring the external container's current contents.
+    pub ledger: resource.StorageLedger
+}
+
+/// Creates an `ExternalSource` with explicit `capacity` and pre-sized `expected_keys` ledger.
+///
+/// Initializes `last_seen_gen = 0`, `kind_mask = KIND_MASK_ALL`, `void_excess = false`, and an
+/// allow-all filter. Negative `capacity` values are clamped to `0`.
+pub fn ExternalSource.with_capacity(
+    ext_id: u32,
+    priority: i32,
+    access_mode: u8,
+    capacity: i64,
+    expected_keys: u64,
+) -> ExternalSource {
+    let cap: i64 = if capacity < 0i64 { 0i64 } else { capacity }
+    let eff_mode: u8 = if access_mode_is_valid(access_mode) { access_mode } else { ACCESS_BOTH }
+    ExternalSource {
+        ext_id: ext_id,
+        priority: priority,
+        mount_seq: 0u32,
+        access_mode: eff_mode,
+        kind_mask: KIND_MASK_ALL,
+        void_excess: false,
+        capacity: cap,
+        last_seen_gen: 0u32,
+        filter: resource.ResourceFilter.allow_all(),
+        ledger: resource.StorageLedger.with_capacity(expected_keys),
+    }
+}
+
+/// Creates an unbounded `ExternalSource` (`capacity = DISK_CREATIVE`, `last_seen_gen = 0`).
+pub fn ExternalSource.new(ext_id: u32, priority: i32, access_mode: u8) -> ExternalSource {
+    ExternalSource.with_capacity(ext_id, priority, access_mode, DISK_CREATIVE, 0u64)
+}
+
+/// Returns the total quantity currently mirrored by `src`.
+pub fn ExternalSource.used(src: ExternalSource) -> i64 {
+    resource.StorageLedger.total_amount(src.ledger)
+}
+
+/// Returns the mirrored quantity of `key` in `src`, or `0` if absent.
+pub fn ExternalSource.get(src: ExternalSource, key: resource.ResourceKey) -> i64 {
+    resource.StorageLedger.get(src.ledger, key)
+}
+
+/// Multi-disk, priority-bucketed storage network with unified view aggregation and
+/// paginated delta reporting.
+pub struct StorageNetwork {
+    /// Mounted storage disks.
+    pub disks: Vec<StorageDisk>
+    /// Mounted external storage endpoints (each keyed by a unique `ext_id`).
+    pub ext_sources: Vec<ExternalSource>
+    /// Unified aggregated ledger across all mounted disks and external sources.
+    pub view: resource.StorageLedger
+    /// Mounted backend references ordered `(priority DESC, mount_seq ASC)`.
+    pub insert_order: Vec<MountRef>
+    /// Mounted backend references ordered `(priority ASC, mount_seq DESC)`.
+    pub extract_order: Vec<MountRef>
+    /// Extraction priority order (defaults to `ExtractPolicy.LowestPriorityFirst`).
+    pub extract_policy: ExtractPolicy
+    /// Monotonic wrapping mutation counter incremented whenever any key's total changes.
+    pub head_seq: u64
+    /// Set to `true` if more than `DELTA_RING_CAPACITY` distinct keys changed before draining.
+    pub delta_overflow: bool
+    priv next_mount_seq: u32
+    priv delta_ring: Vec<u64>
+    priv delta_set: Vec<u64>
+    priv delta_head: u64
+    priv delta_count: u64
+}
+
+/// Allocates a `StorageNetwork` pre-sized for `expected_keys` distinct keys without rehashing.
+pub fn StorageNetwork.with_capacity(expected_keys: u64) -> StorageNetwork {
+    StorageNetwork {
+        disks: Vec.with_capacity<StorageDisk>(8u64),
+        ext_sources: Vec.with_capacity<ExternalSource>(4u64),
+        view: resource.StorageLedger.with_capacity(expected_keys),
+        insert_order: Vec.with_capacity<MountRef>(12u64),
+        extract_order: Vec.with_capacity<MountRef>(12u64),
+        extract_policy: .LowestPriorityFirst,
+        head_seq: 0u64,
+        delta_overflow: false,
+        next_mount_seq: 0u32,
+        delta_ring: Vec.filled<u64>(DELTA_RING_CAPACITY, 0u64),
+        delta_set: Vec.filled<u64>(DELTA_SET_CAPACITY, 0u64),
+        delta_head: 0u64,
+        delta_count: 0u64,
+    }
+}
+
+/// Allocates an empty `StorageNetwork` with default initial sizing.
+pub fn StorageNetwork.new() -> StorageNetwork {
+    StorageNetwork.with_capacity(0u64)
+}
+
+/// Returns the number of currently mounted `StorageDisk`s.
+pub fn StorageNetwork.disk_count(net: StorageNetwork) -> u64 {
+    net.disks.len()
+}
+
+/// Returns the number of currently mounted `ExternalSource`s.
+pub fn StorageNetwork.external_count(net: StorageNetwork) -> u64 {
+    net.ext_sources.len()
+}
+
+/// Returns the aggregated total amount stored across all mounted disks and external sources.
+pub fn StorageNetwork.total_amount(net: StorageNetwork) -> i64 {
+    resource.StorageLedger.total_amount(net.view)
+}
+
+/// Returns the number of distinct resource keys currently stored in the network.
+pub fn StorageNetwork.unique_count(net: StorageNetwork) -> u64 {
+    resource.StorageLedger.unique_count(net.view)
+}
+
+/// Returns the aggregated stored quantity of `key` (including reserved units), or `0` if absent.
+pub fn StorageNetwork.get(net: StorageNetwork, key: resource.ResourceKey) -> i64 {
+    resource.StorageLedger.get(net.view, key)
+}
+
+/// Returns the aggregated unreserved quantity of `key` available for extraction or reservation.
+pub fn StorageNetwork.available(net: StorageNetwork, key: resource.ResourceKey) -> i64 {
+    resource.StorageLedger.available(net.view, key)
+}
+
+/// Returns the number of deduplicated changed keys queued in the delta ring.
+pub fn StorageNetwork.pending_delta_count(net: StorageNetwork) -> u64 {
+    net.delta_count
+}
+
+/// Clears `net.delta_overflow` after a grid consumer finishes a full snapshot resync.
+pub fn StorageNetwork.clear_delta_overflow(mut net: StorageNetwork) {
+    net.delta_overflow = false
+}
+
+/// Configures whether `extract` drains lowest-priority or highest-priority mounts first.
+pub fn StorageNetwork.set_extract_policy(mut net: StorageNetwork, policy: ExtractPolicy) {
+    net.extract_policy = policy
+}
+
+/// Atomically reserves `amount` unreserved units of `key` inside `net.view`.
+pub fn StorageNetwork.reserve(
+    mut net: StorageNetwork,
+    key: resource.ResourceKey,
+    amount: i64,
+) -> bool {
+    let ok: bool = resource.StorageLedger.reserve(mut net.view, key, amount)
+    if ok {
+        keep_ledger_deltas_bounded(mut net.view)
+    }
+    ok
+}
+
+/// Releases `amount` previously reserved units of `key` inside `net.view`.
+pub fn StorageNetwork.unreserve(
+    mut net: StorageNetwork,
+    key: resource.ResourceKey,
+    amount: i64,
+) -> bool {
+    let ok: bool = resource.StorageLedger.unreserve(mut net.view, key, amount)
+    if ok {
+        keep_ledger_deltas_bounded(mut net.view)
+    }
+    ok
+}
+
+priv fn delta_set_slot(key_bits: u64) -> u64 {
+    resource.key_hash(resource.key_from_bits(key_bits)) & DELTA_SET_MASK
+}
+
+/// Inserts `key_bits` into the deduplicated fixed-size delta ring with zero heap allocation.
+priv fn record_delta(mut net: StorageNetwork, key_bits: u64) {
+    if key_bits == SLOT_EMPTY {
+        return
+    }
+    net.head_seq = wrap_inc_u64(net.head_seq)
+    let slot: u64 = delta_set_slot(key_bits)
+    let step: u64 = 0u64
+    while step < DELTA_SET_CAPACITY {
+        let cur: u64 = net.delta_set[slot]
+        if cur == key_bits {
+            return
+        }
+        if cur == SLOT_EMPTY {
+            break
+        }
+        slot = (slot + 1u64) & DELTA_SET_MASK
+        step += 1u64
+    }
+    if net.delta_count >= DELTA_RING_CAPACITY || step >= DELTA_SET_CAPACITY {
+        net.delta_overflow = true
+        return
+    }
+    net.delta_set[slot] = key_bits
+    let tail: u64 = (net.delta_head + net.delta_count) & DELTA_RING_MASK
+    net.delta_ring[tail] = key_bits
+    net.delta_count += 1u64
+}
+
+/// Removes `key_bits` from `net.delta_set` using backward-shift deletion (no tombstones).
+priv fn delta_set_remove(mut net: StorageNetwork, key_bits: u64) {
+    let pos: u64 = delta_set_slot(key_bits)
+    let step: u64 = 0u64
+    let found: bool = false
+    while step < DELTA_SET_CAPACITY {
+        let cur: u64 = net.delta_set[pos]
+        if cur == key_bits {
+            found = true
+            break
+        }
+        if cur == SLOT_EMPTY {
+            return
+        }
+        pos = (pos + 1u64) & DELTA_SET_MASK
+        step += 1u64
+    }
+    if !found {
+        return
+    }
+    net.delta_set[pos] = SLOT_EMPTY
+    let cur: u64 = (pos + 1u64) & DELTA_SET_MASK
+    while net.delta_set[cur] != SLOT_EMPTY {
+        let moved_key: u64 = net.delta_set[cur]
+        let home: u64 = delta_set_slot(moved_key)
+        let d_cur: u64 = (cur + DELTA_SET_CAPACITY - home) & DELTA_SET_MASK
+        let d_pos: u64 = (pos + DELTA_SET_CAPACITY - home) & DELTA_SET_MASK
+        if d_pos < d_cur {
+            net.delta_set[pos] = moved_key
+            net.delta_set[cur] = SLOT_EMPTY
+            pos = cur
+        }
+        cur = (cur + 1u64) & DELTA_SET_MASK
+    }
+}
+
+priv fn mount_insert_before(a: MountRef, b: MountRef) -> bool {
+    if a.priority != b.priority {
+        a.priority > b.priority
+    } else {
+        a.mount_seq < b.mount_seq
+    }
+}
+
+priv fn mount_extract_before(a: MountRef, b: MountRef) -> bool {
+    if a.priority != b.priority {
+        a.priority < b.priority
+    } else {
+        a.mount_seq > b.mount_seq
+    }
+}
+
+priv fn sort_mounts_insert(mut refs: Vec<MountRef>) {
+    let n: u64 = refs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: MountRef = refs[i]
+        let j: u64 = i
+        while j > 0u64 && mount_insert_before(cur, refs[j - 1u64]) {
+            refs[j] = refs[j - 1u64]
+            j -= 1u64
+        }
+        refs[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn sort_mounts_extract(mut refs: Vec<MountRef>) {
+    let n: u64 = refs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: MountRef = refs[i]
+        let j: u64 = i
+        while j > 0u64 && mount_extract_before(cur, refs[j - 1u64]) {
+            refs[j] = refs[j - 1u64]
+            j -= 1u64
+        }
+        refs[j] = cur
+        i += 1u64
+    }
+}
+
+/// Rebuilds `insert_order` `(priority DESC, mount_seq ASC)` and `extract_order`
+/// `(priority ASC, mount_seq DESC)` from all currently mounted disks and external sources.
+pub fn StorageNetwork.rebuild_mount_order(mut net: StorageNetwork) {
+    net.insert_order.clear()
+    net.extract_order.clear()
+
+    let dn: u64 = net.disks.len()
+    let i: u64 = 0u64
+    while i < dn {
+        let mr: MountRef = MountRef {
+            is_external: false,
+            index: i.to_u32(),
+            priority: net.disks[i].priority,
+            mount_seq: net.disks[i].mount_seq,
+        }
+        net.insert_order.push(mr)
+        net.extract_order.push(mr)
+        i += 1u64
+    }
+
+    let en: u64 = net.ext_sources.len()
+    let j: u64 = 0u64
+    while j < en {
+        let mr: MountRef = MountRef {
+            is_external: true,
+            index: j.to_u32(),
+            priority: net.ext_sources[j].priority,
+            mount_seq: net.ext_sources[j].mount_seq,
+        }
+        net.insert_order.push(mr)
+        net.extract_order.push(mr)
+        j += 1u64
+    }
+
+    sort_mounts_insert(mut net.insert_order)
+    sort_mounts_extract(mut net.extract_order)
+}
+
+priv fn add_ledger_into_view(src: resource.StorageLedger, mut dst: resource.StorageLedger) {
+    let cap: u64 = src.keys.len()
+    let i: u64 = 0u64
+    while i < cap {
+        let kb: u64 = src.keys[i]
+        if ledger_slot_is_live(kb) {
+            let amt: i64 = src.amounts[i]
+            if amt > 0i64 {
+                let _: i64 = resource.StorageLedger.insert(mut dst, resource.key_from_bits(kb), amt)
+                keep_ledger_deltas_bounded(mut dst)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Rebuilds the unified aggregated `net.view` from every mounted disk and external source,
+/// preserving pre-allocated capacity and active reservations (clamped to new totals), and
+/// queues delta entries for every key whose aggregated total changed.
+pub fn StorageNetwork.reconcile_view(mut net: StorageNetwork) {
+    let hint_keys: u64 = (resource.StorageLedger.capacity(net.view) * 7u64) / 10u64
+    let unique_sum: u64 = 0u64
+    let dn: u64 = net.disks.len()
+    let di: u64 = 0u64
+    while di < dn {
+        unique_sum += resource.StorageLedger.unique_count(net.disks[di].ledger)
+        di += 1u64
+    }
+    let en: u64 = net.ext_sources.len()
+    let ei: u64 = 0u64
+    while ei < en {
+        unique_sum += resource.StorageLedger.unique_count(net.ext_sources[ei].ledger)
+        ei += 1u64
+    }
+    let expected: u64 = max_u64(hint_keys, unique_sum)
+    let next_view: resource.StorageLedger = resource.StorageLedger.with_capacity(expected)
+
+    di = 0u64
+    while di < dn {
+        add_ledger_into_view(net.disks[di].ledger, mut next_view)
+        di += 1u64
+    }
+    ei = 0u64
+    while ei < en {
+        add_ledger_into_view(net.ext_sources[ei].ledger, mut next_view)
+        ei += 1u64
+    }
+
+    // Diff old keys -> emit deltas for changed/removed keys and preserve clamped reservations.
+    let old_cap: u64 = net.view.keys.len()
+    let oi: u64 = 0u64
+    while oi < old_cap {
+        let kb: u64 = net.view.keys[oi]
+        if ledger_slot_is_live(kb) {
+            let rk: resource.ResourceKey = resource.key_from_bits(kb)
+            let old_amt: i64 = net.view.amounts[oi]
+            let new_amt: i64 = resource.StorageLedger.get(next_view, rk)
+            if new_amt != old_amt {
+                record_delta(mut net, kb)
+            }
+            let old_res: i64 = net.view.reserved[oi]
+            let keep_res: i64 = min_i64(old_res, new_amt)
+            if keep_res > 0i64 {
+                let _: bool = resource.StorageLedger.reserve(mut next_view, rk, keep_res)
+            }
+        }
+        oi += 1u64
+    }
+
+    // Emit deltas for newly appearing keys.
+    let new_cap: u64 = next_view.keys.len()
+    let ni: u64 = 0u64
+    while ni < new_cap {
+        let kb: u64 = next_view.keys[ni]
+        if ledger_slot_is_live(kb) {
+            let old_amt: i64 = resource.StorageLedger.get(net.view, resource.key_from_bits(kb))
+            if old_amt == 0i64 && next_view.amounts[ni] > 0i64 {
+                record_delta(mut net, kb)
+            }
+        }
+        ni += 1u64
+    }
+
+    resource.StorageLedger.clear_deltas(mut next_view)
+    net.view = move next_view
+}
+
+/// Mounts `disk` into `net`, assigns its monotonic `mount_seq`, refreshes mount ordering,
+/// reconciles `net.view`, and returns the assigned `mount_seq`.
+pub fn StorageNetwork.mount_disk(mut net: StorageNetwork, move disk: StorageDisk) -> u32 {
+    let seq: u32 = net.next_mount_seq
+    net.next_mount_seq = wrap_inc_u32(net.next_mount_seq)
+    disk.mount_seq = seq
+    net.disks.push(move disk)
+    StorageNetwork.rebuild_mount_order(mut net)
+    StorageNetwork.reconcile_view(mut net)
+    seq
+}
+
+priv fn take_disk_at(mut v: Vec<StorageDisk>, idx: u64) -> Option<StorageDisk> {
+    let n: u64 = v.len()
+    if idx >= n {
+        return .None
+    }
+    let pops: u64 = n - idx - 1u64
+    let tail: Vec<StorageDisk> = Vec.with_capacity<StorageDisk>(pops)
+    let i: u64 = 0u64
+    while i < pops {
+        let item_opt: Option<StorageDisk> = try {
+            .Some(v.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if item_opt is .Some(d) {
+            tail.push(move d)
+        }
+        i += 1u64
+    }
+    let removed: Option<StorageDisk> = try {
+        .Some(v.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    while tail.len() > 0u64 {
+        let item_opt: Option<StorageDisk> = try {
+            .Some(tail.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if item_opt is .Some(d) {
+            v.push(move d)
+        }
+    }
+    removed
+}
+
+priv fn take_ext_at(mut v: Vec<ExternalSource>, idx: u64) -> Option<ExternalSource> {
+    let n: u64 = v.len()
+    if idx >= n {
+        return .None
+    }
+    let pops: u64 = n - idx - 1u64
+    let tail: Vec<ExternalSource> = Vec.with_capacity<ExternalSource>(pops)
+    let i: u64 = 0u64
+    while i < pops {
+        let item_opt: Option<ExternalSource> = try {
+            .Some(v.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if item_opt is .Some(e) {
+            tail.push(move e)
+        }
+        i += 1u64
+    }
+    let removed: Option<ExternalSource> = try {
+        .Some(v.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    while tail.len() > 0u64 {
+        let item_opt: Option<ExternalSource> = try {
+            .Some(tail.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if item_opt is .Some(e) {
+            v.push(move e)
+        }
+    }
+    removed
+}
+
+/// Unmounts and returns the disk at `index`, rebuilding mount ordering and reconciling `net.view`.
+pub fn StorageNetwork.unmount_disk(mut net: StorageNetwork, index: u64) -> Option<StorageDisk> {
+    let removed: Option<StorageDisk> = take_disk_at(mut net.disks, index)
+    if removed.is_some() {
+        StorageNetwork.rebuild_mount_order(mut net)
+        StorageNetwork.reconcile_view(mut net)
+    }
+    removed
+}
+
+/// Unmounts and returns the first disk matching `(uuid_hi, uuid_lo)`, reconciling `net.view`.
+pub fn StorageNetwork.unmount_disk_by_uuid(
+    mut net: StorageNetwork,
+    uuid_hi: u64,
+    uuid_lo: u64,
+) -> Option<StorageDisk> {
+    let n: u64 = net.disks.len()
+    let i: u64 = 0u64
+    while i < n {
+        if net.disks[i].uuid_hi == uuid_hi && net.disks[i].uuid_lo == uuid_lo {
+            return StorageNetwork.unmount_disk(mut net, i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Updates the priority of the disk at `index` and refreshes sorted mount ordering.
+pub fn StorageNetwork.set_disk_priority(
+    mut net: StorageNetwork,
+    index: u64,
+    priority: i32,
+) -> bool {
+    if index >= net.disks.len() {
+        return false
+    }
+    net.disks[index].priority = priority
+    net.disks[index].dirty = true
+    StorageNetwork.rebuild_mount_order(mut net)
+    true
+}
+
+/// Mounts a configured `ExternalSource` into `net`, assigns its monotonic `mount_seq`, refreshes
+/// mount ordering, reconciles `net.view`, and returns the assigned `mount_seq`.
+///
+/// Each mounted external source should use a unique `ext_id`.
+pub fn StorageNetwork.mount_external_source(
+    mut net: StorageNetwork,
+    move src: ExternalSource,
+) -> u32 {
+    let seq: u32 = net.next_mount_seq
+    net.next_mount_seq = wrap_inc_u32(net.next_mount_seq)
+    src.mount_seq = seq
+    net.ext_sources.push(move src)
+    StorageNetwork.rebuild_mount_order(mut net)
+    StorageNetwork.reconcile_view(mut net)
+    seq
+}
+
+/// Mounts a new unbounded `ExternalSource` keyed by `ext_id` with `last_seen_gen = 0`.
+pub fn StorageNetwork.mount_external(
+    mut net: StorageNetwork,
+    ext_id: u32,
+    priority: i32,
+    access_mode: u8,
+) -> u32 {
+    let src: ExternalSource = ExternalSource.new(ext_id, priority, access_mode)
+    StorageNetwork.mount_external_source(mut net, move src)
+}
+
+/// Unmounts and returns the external source matching `ext_id`, reconciling `net.view`.
+pub fn StorageNetwork.unmount_external(
+    mut net: StorageNetwork,
+    ext_id: u32,
+) -> Option<ExternalSource> {
+    let n: u64 = net.ext_sources.len()
+    let i: u64 = 0u64
+    while i < n {
+        if net.ext_sources[i].ext_id == ext_id {
+            let removed: Option<ExternalSource> = take_ext_at(mut net.ext_sources, i)
+            StorageNetwork.rebuild_mount_order(mut net)
+            StorageNetwork.reconcile_view(mut net)
+            return removed
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Updates the priority of the external source matching `ext_id` and refreshes mount ordering.
+pub fn StorageNetwork.set_external_priority(
+    mut net: StorageNetwork,
+    ext_id: u32,
+    priority: i32,
+) -> bool {
+    let n: u64 = net.ext_sources.len()
+    let i: u64 = 0u64
+    while i < n {
+        if net.ext_sources[i].ext_id == ext_id {
+            net.ext_sources[i].priority = priority
+            StorageNetwork.rebuild_mount_order(mut net)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Inserts up to `amount` units of `key` into `net` in `(priority DESC, mount_seq ASC)` order,
+/// using explicit `tags` and `mod_id` for filter checks.
+///
+/// Returns total units accepted (physically stored plus discarded by `void_excess`). Only
+/// physically stored units are added to `net.view`, keeping `sum(backends) == net.view.total_amount`.
+pub fn StorageNetwork.insert_with_context(
+    mut net: StorageNetwork,
+    key: resource.ResourceKey,
+    amount: i64,
+    tags: [u32],
+    mod_id: u16,
+    simulate: bool,
+) -> i64 {
+    if !resource.key_is_valid(key) || amount <= 0i64 {
+        return 0i64
+    }
+    let rem: i64 = amount
+    let total_stored: i64 = 0i64
+    let total_voided: i64 = 0i64
+    let view_room: i64 = resource.I64_MAX - resource.StorageLedger.total_amount(net.view)
+
+    let count: u64 = net.insert_order.len()
+    let oi: u64 = 0u64
+    while oi < count && rem > 0i64 {
+        let mr: MountRef = net.insert_order[oi]
+        let idx: u64 = mr.index.to_u64()
+        let res: DiskInsertResult = if mr.is_external {
+            ext_insert_bounded(
+                mut net.ext_sources[idx],
+                key,
+                rem,
+                view_room,
+                tags,
+                mod_id,
+                simulate,
+            )
+        } else {
+            disk_insert_bounded(
+                mut net.disks[idx],
+                key,
+                rem,
+                view_room,
+                tags,
+                mod_id,
+                simulate,
+            )
+        }
+        total_stored += res.stored
+        total_voided += res.voided
+        view_room -= res.stored
+        rem -= res.stored + res.voided
+        oi += 1u64
+    }
+
+    if !simulate && total_stored > 0i64 {
+        let added: i64 = resource.StorageLedger.insert(mut net.view, key, total_stored)
+        assert added == total_stored
+        keep_ledger_deltas_bounded(mut net.view)
+        record_delta(mut net, key.bits)
+    }
+    total_stored + total_voided
+}
+
+/// Inserts up to `amount` units of `key` into `net` in `(priority DESC, mount_seq ASC)` order,
+/// returning the total units accepted (stored plus voided by `void_excess`).
+pub fn StorageNetwork.insert(
+    mut net: StorageNetwork,
+    key: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    let empty_tags: [u32; 1] = [0u32; 1]
+    StorageNetwork.insert_with_context(
+        mut net,
+        key,
+        amount,
+        empty_tags[0u64..0u64],
+        0u16,
+        simulate,
+    )
+}
+
+priv fn ext_insert_bounded(
+    mut src: ExternalSource,
+    key: resource.ResourceKey,
+    amount: i64,
+    store_cap: i64,
+    tags: [u32],
+    mod_id: u16,
+    simulate: bool,
+) -> DiskInsertResult {
+    ledger_insert_bounded(
+        mut src.ledger,
+        src.access_mode,
+        src.kind_mask,
+        src.capacity,
+        MAX_TYPES_UNLIMITED,
+        src.void_excess,
+        src.filter,
+        key,
+        amount,
+        store_cap,
+        tags,
+        mod_id,
+        simulate,
+    )
+}
+
+priv fn ext_extract_exact(
+    mut src: ExternalSource,
+    key: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if !access_allows_extract(src.access_mode) || amount <= 0i64 {
+        return 0i64
+    }
+    let avail: i64 = resource.StorageLedger.available(src.ledger, key)
+    let take: i64 = min_i64(amount, avail)
+    if take <= 0i64 || simulate {
+        return take
+    }
+    let removed: i64 = resource.StorageLedger.extract(mut src.ledger, key, take)
+    if removed > 0i64 {
+        keep_ledger_deltas_bounded(mut src.ledger)
+    }
+    removed
+}
+
+priv fn lookup_or_init_budget(
+    mut budgets: Vec<(u64, i64)>,
+    view: resource.StorageLedger,
+    kb: u64,
+) -> u64 {
+    let n: u64 = budgets.len()
+    let i: u64 = 0u64
+    while i < n {
+        if budgets[i].0 == kb {
+            return i
+        }
+        i += 1u64
+    }
+    let avail: i64 = resource.StorageLedger.available(view, resource.key_from_bits(kb))
+    budgets.push((kb, avail))
+    n
+}
+
+priv fn simulate_fuzzy_ledger(
+    ledger: resource.StorageLedger,
+    access_mode: u8,
+    base: u64,
+    rem: i64,
+    has_reserved: bool,
+    view: resource.StorageLedger,
+    mut budgets: Vec<(u64, i64)>,
+) -> i64 {
+    if !access_allows_extract(access_mode) || rem <= 0i64 {
+        return 0i64
+    }
+    let taken: i64 = 0i64
+    let left: i64 = rem
+    let cap: u64 = ledger.keys.len()
+    let s: u64 = 0u64
+    while s < cap && left > 0i64 {
+        let kb: u64 = ledger.keys[s]
+        if ledger_slot_is_live(kb) && (kb & BASE_KEY_MASK) == base {
+            let slot_avail: i64 = ledger.amounts[s] - ledger.reserved[s]
+            let take: i64 = if !has_reserved {
+                min_i64(left, slot_avail)
+            } else {
+                let bi: u64 = lookup_or_init_budget(mut budgets, view, kb)
+                let allow: i64 = budgets[bi].1
+                let t: i64 = min_i64(left, min_i64(slot_avail, allow))
+                budgets[bi] = (kb, allow - t)
+                t
+            }
+            taken += take
+            left -= take
+        }
+        s += 1u64
+    }
+    taken
+}
+
+/// Extracts up to `amount` unreserved units matching `key` from `net` following `net.extract_policy`
+/// (default `LowestPriorityFirst`, keeping high-priority drives full).
+///
+/// When `match_meta` is `true`, only entries with identical `meta_hash` are extracted. When
+/// `match_meta` is `false`, any entry sharing `key`'s `(kind, id)` base key may be extracted,
+/// updating `net.view` and the delta ring per exact key consumed so conservation holds strictly.
+pub fn StorageNetwork.extract(
+    mut net: StorageNetwork,
+    key: resource.ResourceKey,
+    amount: i64,
+    match_meta: bool,
+    simulate: bool,
+) -> i64 {
+    if !resource.key_is_valid(key) || amount <= 0i64 {
+        return 0i64
+    }
+    let use_lowest: bool = match net.extract_policy {
+        .LowestPriorityFirst => true,
+        .HighestPriorityFirst => false,
+    }
+    let count: u64 = if use_lowest {
+        net.extract_order.len()
+    } else {
+        net.insert_order.len()
+    }
+
+    if match_meta {
+        let view_avail: i64 = resource.StorageLedger.available(net.view, key)
+        let rem: i64 = min_i64(amount, view_avail)
+        let taken: i64 = 0i64
+        let oi: u64 = 0u64
+        while oi < count && rem > 0i64 {
+            let mr: MountRef = if use_lowest {
+                net.extract_order[oi]
+            } else {
+                net.insert_order[oi]
+            }
+            let idx: u64 = mr.index.to_u64()
+            let got: i64 = if mr.is_external {
+                ext_extract_exact(mut net.ext_sources[idx], key, rem, simulate)
+            } else {
+                StorageDisk.extract_exact(mut net.disks[idx], key, rem, simulate)
+            }
+            taken += got
+            rem -= got
+            oi += 1u64
+        }
+        if !simulate && taken > 0i64 {
+            let removed: i64 = resource.StorageLedger.extract(mut net.view, key, taken)
+            assert removed == taken
+            keep_ledger_deltas_bounded(mut net.view)
+            record_delta(mut net, key.bits)
+        }
+        return taken
+    }
+
+    let base: u64 = key.bits & BASE_KEY_MASK
+    let rem: i64 = amount
+    let taken: i64 = 0i64
+
+    if simulate {
+        let has_reserved: bool = resource.StorageLedger.reserved_total(net.view) > 0i64
+        let budgets: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+        let oi: u64 = 0u64
+        while oi < count && rem > 0i64 {
+            let mr: MountRef = if use_lowest {
+                net.extract_order[oi]
+            } else {
+                net.insert_order[oi]
+            }
+            let idx: u64 = mr.index.to_u64()
+            let got: i64 = if mr.is_external {
+                simulate_fuzzy_ledger(
+                    net.ext_sources[idx].ledger,
+                    net.ext_sources[idx].access_mode,
+                    base,
+                    rem,
+                    has_reserved,
+                    net.view,
+                    mut budgets,
+                )
+            } else {
+                simulate_fuzzy_ledger(
+                    net.disks[idx].ledger,
+                    net.disks[idx].access_mode,
+                    base,
+                    rem,
+                    has_reserved,
+                    net.view,
+                    mut budgets,
+                )
+            }
+            taken += got
+            rem -= got
+            oi += 1u64
+        }
+        return taken
+    }
+
+    let oi: u64 = 0u64
+    while oi < count && rem > 0i64 {
+        let mr: MountRef = if use_lowest {
+            net.extract_order[oi]
+        } else {
+            net.insert_order[oi]
+        }
+        let idx: u64 = mr.index.to_u64()
+        let can_ext: bool = if mr.is_external {
+            access_allows_extract(net.ext_sources[idx].access_mode)
+        } else {
+            access_allows_extract(net.disks[idx].access_mode)
+        }
+        if can_ext {
+            let cap: u64 = if mr.is_external {
+                net.ext_sources[idx].ledger.keys.len()
+            } else {
+                net.disks[idx].ledger.keys.len()
+            }
+            let s: u64 = 0u64
+            while s < cap && rem > 0i64 {
+                let kb: u64 = if mr.is_external {
+                    net.ext_sources[idx].ledger.keys[s]
+                } else {
+                    net.disks[idx].ledger.keys[s]
+                }
+                if ledger_slot_is_live(kb) && (kb & BASE_KEY_MASK) == base {
+                    let ek: resource.ResourceKey = resource.key_from_bits(kb)
+                    let view_avail: i64 = resource.StorageLedger.available(net.view, ek)
+                    let want: i64 = min_i64(rem, view_avail)
+                    if want > 0i64 {
+                        let got: i64 = if mr.is_external {
+                            ext_extract_exact(mut net.ext_sources[idx], ek, want, false)
+                        } else {
+                            StorageDisk.extract_exact(mut net.disks[idx], ek, want, false)
+                        }
+                        if got > 0i64 {
+                            let removed: i64 = resource.StorageLedger.extract(mut net.view, ek, got)
+                            assert removed == got
+                            keep_ledger_deltas_bounded(mut net.view)
+                            record_delta(mut net, kb)
+                            taken += got
+                            rem -= got
+                        }
+                    }
+                }
+                s += 1u64
+            }
+        }
+        oi += 1u64
+    }
+    taken
+}
+
+/// Decrements `net.view` by `diff` for `key`, clamping any excess reservation first so an
+/// external container shrinking underneath an active reservation never breaks ledger invariants.
+priv fn view_force_sub(mut view: resource.StorageLedger, key: resource.ResourceKey, diff: i64) {
+    if diff <= 0i64 {
+        return
+    }
+    let stored: i64 = resource.StorageLedger.get(view, key)
+    let drop_amt: i64 = min_i64(diff, stored)
+    if drop_amt <= 0i64 {
+        return
+    }
+    let avail: i64 = resource.StorageLedger.available(view, key)
+    if drop_amt > avail {
+        let _: bool = resource.StorageLedger.unreserve(mut view, key, drop_amt - avail)
+    }
+    let _: i64 = resource.StorageLedger.extract(mut view, key, drop_amt)
+    keep_ledger_deltas_bounded(mut view)
+}
+
+/// Reconciles the external source identified by `ext_id` against `entries` when `current_gen`
+/// differs from `last_seen_gen`.
+///
+/// Performs **zero slot scans and zero heap allocations**, returning `false`, whenever `ext_id`
+/// is missing or `current_gen == last_seen_gen`. Duplicate keys in `entries` are summed, and
+/// invalid keys or non-positive amounts are ignored.
+pub fn StorageNetwork.sync_external(
+    mut net: StorageNetwork,
+    ext_id: u32,
+    current_gen: u32,
+    entries: [(u64, i64)],
+) -> bool {
+    let en: u64 = net.ext_sources.len()
+    let found: u64 = en
+    let i: u64 = 0u64
+    while i < en {
+        if net.ext_sources[i].ext_id == ext_id {
+            found = i
+            break
+        }
+        i += 1u64
+    }
+    if found == en {
+        return false
+    }
+    if net.ext_sources[found].last_seen_gen == current_gen {
+        return false
+    }
+
+    let n_in: u64 = entries.len()
+    let next_ledger: resource.StorageLedger = resource.StorageLedger.with_capacity(n_in)
+    let ei: u64 = 0u64
+    while ei < n_in {
+        let kb: u64 = entries[ei].0
+        let amt: i64 = entries[ei].1
+        let rk: resource.ResourceKey = resource.key_from_bits(kb)
+        if resource.key_is_valid(rk) && amt > 0i64 {
+            let _: i64 = resource.StorageLedger.insert(mut next_ledger, rk, amt)
+            keep_ledger_deltas_bounded(mut next_ledger)
+        }
+        ei += 1u64
+    }
+
+    // Apply removals and reductions first so `net.view` frees headroom before additions.
+    let old_cap: u64 = net.ext_sources[found].ledger.keys.len()
+    let oi: u64 = 0u64
+    while oi < old_cap {
+        let kb: u64 = net.ext_sources[found].ledger.keys[oi]
+        if ledger_slot_is_live(kb) {
+            let old_amt: i64 = net.ext_sources[found].ledger.amounts[oi]
+            let rk: resource.ResourceKey = resource.key_from_bits(kb)
+            let new_amt: i64 = resource.StorageLedger.get(next_ledger, rk)
+            if new_amt < old_amt {
+                view_force_sub(mut net.view, rk, old_amt - new_amt)
+                record_delta(mut net, kb)
+            }
+        }
+        oi += 1u64
+    }
+
+    // Apply additions (clamping `next_ledger` if the network total hits `I64_MAX`).
+    let new_cap: u64 = next_ledger.keys.len()
+    let ni: u64 = 0u64
+    while ni < new_cap {
+        let kb: u64 = next_ledger.keys[ni]
+        if ledger_slot_is_live(kb) {
+            let new_amt: i64 = next_ledger.amounts[ni]
+            let rk: resource.ResourceKey = resource.key_from_bits(kb)
+            let old_amt: i64 = resource.StorageLedger.get(net.ext_sources[found].ledger, rk)
+            if new_amt > old_amt {
+                let want_add: i64 = new_amt - old_amt
+                let added: i64 = resource.StorageLedger.insert(mut net.view, rk, want_add)
+                if added > 0i64 {
+                    keep_ledger_deltas_bounded(mut net.view)
+                    record_delta(mut net, kb)
+                }
+                if added < want_add {
+                    let _: i64 = resource.StorageLedger.extract(mut next_ledger, rk, want_add - added)
+                }
+            }
+        }
+        ni += 1u64
+    }
+
+    resource.StorageLedger.clear_deltas(mut next_ledger)
+    net.ext_sources[found].ledger = move next_ledger
+    net.ext_sources[found].last_seen_gen = current_gen
+    true
+}
+
+/// Appends up to `min(max_rows, MAX_DELTA_PAGE_ROWS)` changed `(key_bits, new_total)` pairs
+/// into `out` and returns the number of rows appended.
+///
+/// Zero-allocation when `out` already has capacity for the drained page.
+pub fn StorageNetwork.drain_page_deltas_into(
+    mut net: StorageNetwork,
+    max_rows: u32,
+    mut out: Vec<(u64, i64)>,
+) -> u32 {
+    let clamped: u32 = if max_rows > MAX_DELTA_PAGE_ROWS {
+        MAX_DELTA_PAGE_ROWS
+    } else {
+        max_rows
+    }
+    let take: u64 = min_u64(clamped.to_u64(), net.delta_count)
+    let i: u64 = 0u64
+    while i < take {
+        let kb: u64 = net.delta_ring[net.delta_head]
+        net.delta_ring[net.delta_head] = 0u64
+        net.delta_head = (net.delta_head + 1u64) & DELTA_RING_MASK
+        net.delta_count -= 1u64
+        delta_set_remove(mut net, kb)
+        let total: i64 = resource.StorageLedger.get(net.view, resource.key_from_bits(kb))
+        out.push((kb, total))
+        i += 1u64
+    }
+    take.to_u32()
+}
+
+/// Drains and returns at most `min(max_rows, 64)` deduplicated changed `(key_bits, new_total)`
+/// rows from the network's delta ring for incremental grid synchronization.
+pub fn StorageNetwork.drain_page_deltas(
+    mut net: StorageNetwork,
+    max_rows: u32,
+) -> Vec<(u64, i64)> {
+    let clamped: u32 = if max_rows > MAX_DELTA_PAGE_ROWS {
+        MAX_DELTA_PAGE_ROWS
+    } else {
+        max_rows
+    }
+    let take: u64 = min_u64(clamped.to_u64(), net.delta_count)
+    let out: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(take)
+    let _: u32 = StorageNetwork.drain_page_deltas_into(mut net, clamped, mut out)
+    out
+}

@@ -1,0 +1,631 @@
+namespace storage
+
+// Grid search query parser, `sim.TrigramIndex`-accelerated filter, deterministic sorter,
+// and paginator.
+//
+// Query syntax (disjunctive normal form, case-insensitive ASCII):
+// - `|` splits OR clauses (with or without surrounding spaces).
+// - Whitespace splits AND terms inside each clause.
+// - Leading `-` negates a term (for example `-tin`, `-@minecraft`, `-#ores`).
+// - Sigils select the target field:
+//   - `@modid`   -> `GridEntry.mod_id`
+//   - `#tag`     -> any tag in `GridEntry.tags`
+//   - `$tooltip` -> `GridEntry.tooltip`
+//   - bare term  -> `GridEntry.name`
+// - Optional `"..."` after optional `-` and sigil preserves internal spaces.
+// - Empty clauses and empty/whitespace-only queries match every entry.
+
+/// Target metadata field inspected by a `QueryTerm`.
+@derive(Copy, Eq)
+pub enum TermKind {
+    /// Bare substring matched against `GridEntry.name`.
+    Name,
+    /// `@modid` substring matched against `GridEntry.mod_id`.
+    Mod,
+    /// `#tag` substring matched against any tag in `GridEntry.tags`.
+    Tag,
+    /// `$tooltip` substring matched against `GridEntry.tooltip`.
+    Tooltip,
+}
+
+/// One predicate atom inside an AND clause of a `GridQuery`.
+pub struct QueryTerm {
+    /// Metadata field inspected by this predicate.
+    pub kind: TermKind
+    /// When `true` (leading `-`), matches entries that do NOT contain `text`.
+    pub negated: bool
+    /// Non-empty ASCII-lowercased needle string.
+    pub text: str
+}
+
+/// Logical conjunction (AND) of `QueryTerm` predicates.
+pub struct QueryClause {
+    /// Terms that must all hold for an entry to match this clause.
+    pub terms: Vec<QueryTerm>
+}
+
+/// Parsed grid search query in disjunctive normal form (OR of AND clauses).
+pub struct GridQuery {
+    /// Non-empty OR branches; an empty list matches every entry.
+    pub clauses: Vec<QueryClause>
+}
+
+/// Returns `true` when `query` has no clauses (matches every entry).
+pub fn GridQuery.is_empty(query: GridQuery) -> bool {
+    query.clauses.len() == 0u64
+}
+
+/// Primary field used to order matching grid entries.
+@derive(Copy, Eq)
+pub enum SortKey {
+    /// Stored quantity (`GridEntry.count`).
+    Count,
+    /// Display name (`GridEntry.name`, case-insensitive ASCII lexicographic).
+    Name,
+    /// Numeric registry identifier (`GridEntry.id`, then `key_bits`).
+    Id,
+    /// Mod identifier (`GridEntry.mod_id`, case-insensitive ASCII lexicographic).
+    Mod,
+    /// Most recent mutation tick (`GridEntry.recent_tick`).
+    Recent,
+}
+
+/// Ordering direction paired with `SortKey`.
+@derive(Copy, Eq)
+pub enum SortDir {
+    /// Ascending order (smallest first / `A -> Z`).
+    Asc,
+    /// Descending order (largest first / `Z -> A`).
+    Desc,
+}
+
+/// Display snapshot and searchable metadata for one grid row, indexed in parallel with
+/// a `sim.TrigramIndex` built over `GridEntry.name`.
+pub struct GridEntry {
+    /// Packed 64-bit `resource.ResourceKey` bits.
+    pub key_bits: u64
+    /// Numeric registry identifier used by `SortKey.Id`.
+    pub id: u32
+    /// Stored quantity used by `SortKey.Count`.
+    pub count: i64
+    /// Most recent mutation tick used by `SortKey.Recent`.
+    pub recent_tick: u64
+    /// Human-readable display name (indexed by `sim.TrigramIndex`).
+    pub name: str
+    /// Owning mod identifier or name (matched by `@modid` and `SortKey.Mod`).
+    pub mod_id: str
+    /// Attached tag strings (matched by `#tag`).
+    pub tags: Vec<str>
+    /// Tooltip or lore text (matched by `$tooltip`).
+    pub tooltip: str
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+/// Parses a grid search string such as `"@mekanism #ingots -tin | diamond"` into a `GridQuery`.
+pub fn parse_query(input: str) -> GridQuery {
+    let raw: [u8] = input
+    let n: u64 = raw.len()
+    let clauses: Vec<QueryClause> = Vec.new<QueryClause>()
+    let cur_terms: Vec<QueryTerm> = Vec.new<QueryTerm>()
+    let i: u64 = 0u64
+
+    while i < n {
+        while i < n && is_ws(raw[i]) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        if raw[i] == 124u8 {
+            // '|' starts a new OR branch.
+            if cur_terms.len() > 0u64 {
+                clauses.push(QueryClause { terms: move cur_terms })
+                cur_terms = Vec.new<QueryTerm>()
+            }
+            i += 1u64
+            continue
+        }
+
+        let negated: bool = false
+        if raw[i] == 45u8 {
+            // '-'
+            negated = true
+            i += 1u64
+        }
+        let kind: TermKind = .Name
+        if i < n && !is_ws(raw[i]) && raw[i] != 124u8 {
+            if raw[i] == 64u8 {
+                // '@'
+                kind = .Mod
+                i += 1u64
+            } else if raw[i] == 35u8 {
+                // '#'
+                kind = .Tag
+                i += 1u64
+            } else if raw[i] == 36u8 {
+                // '$'
+                kind = .Tooltip
+                i += 1u64
+            }
+        }
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        if i < n && raw[i] == 34u8 {
+            // Quoted phrase: consume until closing '"' or end of input.
+            i += 1u64
+            while i < n && raw[i] != 34u8 {
+                buf.push_byte(sim.ascii_lower(raw[i]))
+                i += 1u64
+            }
+            if i < n && raw[i] == 34u8 {
+                i += 1u64
+            }
+        } else {
+            while i < n && !is_ws(raw[i]) && raw[i] != 124u8 {
+                buf.push_byte(sim.ascii_lower(raw[i]))
+                i += 1u64
+            }
+        }
+
+        if buf.len() > 0u64 {
+            let text: str = bytes_to_owned_str(buf)
+            cur_terms.push(QueryTerm {
+                kind: kind,
+                negated: negated,
+                text: move text,
+            })
+        }
+    }
+
+    if cur_terms.len() > 0u64 {
+        clauses.push(QueryClause { terms: move cur_terms })
+    }
+    GridQuery { clauses: move clauses }
+}
+
+/// Builds a `sim.TrigramIndex` over `entries[i].name` for use with `sort_and_filter`.
+pub fn build_name_index(entries: [GridEntry]) -> sim.TrigramIndex {
+    let n: u64 = entries.len()
+    let names: Vec<str> = Vec.with_capacity<str>(n)
+    let i: u64 = 0u64
+    while i < n {
+        names.push(entries[i].name.clone())
+        i += 1u64
+    }
+    sim.TrigramIndex.build(names.view_of())
+}
+
+/// Returns `true` if `haystack` contains `needle` under case-insensitive ASCII matching.
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let hlen: u64 = hb.len()
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if hlen < nlen {
+        return false
+    }
+    let last: u64 = hlen - nlen
+    let n0: u8 = sim.ascii_lower(nb[0u64])
+    let i: u64 = 0u64
+    while i <= last {
+        if sim.ascii_lower(hb[i]) == n0 {
+            let j: u64 = 1u64
+            let ok: bool = true
+            while j < nlen {
+                if sim.ascii_lower(hb[i + j]) != sim.ascii_lower(nb[j]) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn entry_matches_term(entry: GridEntry, term: QueryTerm) -> bool {
+    let hit: bool = match term.kind {
+        .Name => contains_ascii_ci(entry.name, term.text),
+        .Mod => contains_ascii_ci(entry.mod_id, term.text),
+        .Tooltip => contains_ascii_ci(entry.tooltip, term.text),
+        .Tag => {
+            let tn: u64 = entry.tags.len()
+            let found: bool = false
+            let ti: u64 = 0u64
+            while ti < tn {
+                if contains_ascii_ci(entry.tags[ti], term.text) {
+                    found = true
+                    break
+                }
+                ti += 1u64
+            }
+            found
+        },
+    }
+    if term.negated { !hit } else { hit }
+}
+
+priv fn entry_matches_clause(entry: GridEntry, clause: QueryClause) -> bool {
+    let tn: u64 = clause.terms.len()
+    let i: u64 = 0u64
+    while i < tn {
+        if !entry_matches_term(entry, clause.terms[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Evaluates `query` against a single `GridEntry` without requiring a `sim.TrigramIndex`.
+pub fn entry_matches_query(entry: GridEntry, query: GridQuery) -> bool {
+    let cn: u64 = query.clauses.len()
+    if cn == 0u64 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < cn {
+        if entry_matches_clause(entry, query.clauses[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn intersect_sorted_u32(mut dst: Vec<u32>, src: [u32]) {
+    let alen: u64 = dst.len()
+    let blen: u64 = src.len()
+    let ra: u64 = 0u64
+    let rb: u64 = 0u64
+    let w: u64 = 0u64
+    while ra < alen && rb < blen {
+        let a: u32 = dst[ra]
+        let b: u32 = src[rb]
+        if a == b {
+            dst[w] = a
+            w += 1u64
+            ra += 1u64
+            rb += 1u64
+        } else if a < b {
+            ra += 1u64
+        } else {
+            rb += 1u64
+        }
+    }
+    truncate_u32_vec(mut dst, w)
+}
+
+priv fn cmp_ascii_ci(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let alen: u64 = ab.len()
+    let blen: u64 = bb.len()
+    let n: u64 = min_u64(alen, blen)
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = sim.ascii_lower(ab[i])
+        let cb: u8 = sim.ascii_lower(bb[i])
+        if ca < cb {
+            return -1i32
+        }
+        if ca > cb {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if alen < blen {
+        -1i32
+    } else if alen > blen {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+/// Returns `< 0` if `idx_a` sorts before `idx_b`, `> 0` if after, `0` only when equal indices.
+priv fn cmp_entry_indices(
+    entries: [GridEntry],
+    idx_a: u32,
+    idx_b: u32,
+    sort_key: SortKey,
+    sort_dir: SortDir,
+) -> i32 {
+    if idx_a == idx_b {
+        return 0i32
+    }
+    let a: GridEntry = entries[idx_a.to_u64()]
+    let b: GridEntry = entries[idx_b.to_u64()]
+    let primary: i32 = match sort_key {
+        .Count => cmp_i64(a.count, b.count),
+        .Name => cmp_ascii_ci(a.name, b.name),
+        .Id => {
+            let c: i32 = cmp_u32(a.id, b.id)
+            if c != 0i32 { c } else { cmp_u64(a.key_bits, b.key_bits) }
+        },
+        .Mod => cmp_ascii_ci(a.mod_id, b.mod_id),
+        .Recent => cmp_u64(a.recent_tick, b.recent_tick),
+    }
+    if primary != 0i32 {
+        return match sort_dir {
+            .Asc => primary,
+            .Desc => -primary,
+        }
+    }
+    // Deterministic ascending tie-breakers: Name, Id, key_bits, then source index.
+    let tn: i32 = cmp_ascii_ci(a.name, b.name)
+    if tn != 0i32 {
+        return tn
+    }
+    let ti: i32 = cmp_u32(a.id, b.id)
+    if ti != 0i32 {
+        return ti
+    }
+    let tk: i32 = cmp_u64(a.key_bits, b.key_bits)
+    if tk != 0i32 {
+        return tk
+    }
+    cmp_u32(idx_a, idx_b)
+}
+
+priv fn heap_sift_down_ids(
+    entries: [GridEntry],
+    mut ids: Vec<u32>,
+    start: u64,
+    end: u64,
+    sort_key: SortKey,
+    sort_dir: SortDir,
+) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_idx: u64 = root
+        if cmp_entry_indices(entries, ids[swap_idx], ids[child], sort_key, sort_dir) < 0i32 {
+            swap_idx = child
+        }
+        if child + 1u64 < end
+            && cmp_entry_indices(entries, ids[swap_idx], ids[child + 1u64], sort_key, sort_dir) < 0i32
+        {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: u32 = ids[root]
+        ids[root] = ids[swap_idx]
+        ids[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_entry_ids(
+    entries: [GridEntry],
+    mut ids: Vec<u32>,
+    sort_key: SortKey,
+    sort_dir: SortDir,
+) {
+    let n: u64 = ids.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        heap_sift_down_ids(entries, mut ids, start, n, sort_key, sort_dir)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u32 = ids[end]
+        ids[end] = ids[0u64]
+        ids[0u64] = tmp
+        heap_sift_down_ids(entries, mut ids, 0u64, end, sort_key, sort_dir)
+    }
+}
+
+priv fn mark_seen_and_push(mut seen: Vec<u64>, mut out: Vec<u32>, id: u32) {
+    let iu: u64 = id.to_u64()
+    let w: u64 = iu >> 6u64
+    let bit: u64 = 1u64 << (iu & 63u64)
+    if (seen[w] & bit) == 0u64 {
+        seen[w] = seen[w] | bit
+        out.push(id)
+    }
+}
+
+/// Filters `entries` using `sim.TrigramIndex` candidate lookups for positive name terms plus
+/// full `@modid`/`#tag`/`$tooltip`/`-negate`/`|` predicate checks, then writes the sorted
+/// deduplicated display indices into `out` (clearing `out` first).
+pub fn sort_and_filter_into(
+    entries: [GridEntry],
+    name_index: sim.TrigramIndex,
+    query: GridQuery,
+    sort_key: SortKey,
+    sort_dir: SortDir,
+    mut out: Vec<u32>,
+) {
+    out.clear()
+    let n: u64 = entries.len()
+    if n == 0u64 {
+        return
+    }
+    let cn: u64 = query.clauses.len()
+    if cn == 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            out.push(i.to_u32())
+            i += 1u64
+        }
+        sort_entry_ids(entries, mut out, sort_key, sort_dir)
+        return
+    }
+
+    let words: u64 = (n + 63u64) >> 6u64
+    let seen: Vec<u64> = Vec.filled<u64>(words, 0u64)
+    let cand: Vec<u32> = Vec.new<u32>()
+    let cand_tmp: Vec<u32> = Vec.new<u32>()
+
+    let ci: u64 = 0u64
+    while ci < cn {
+        let tn: u64 = query.clauses[ci].terms.len()
+        // Pick the longest positive Name term to seed `sim.TrigramIndex` candidates.
+        let best_ti: u64 = tn
+        let best_len: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < tn {
+            let is_pos_name: bool = !query.clauses[ci].terms[ti].negated
+                && query.clauses[ci].terms[ti].kind == .Name
+            if is_pos_name {
+                let tlen: u64 = query.clauses[ci].terms[ti].text.len()
+                if best_ti == tn || tlen > best_len {
+                    best_ti = ti
+                    best_len = tlen
+                }
+            }
+            ti += 1u64
+        }
+
+        if best_ti < tn {
+            sim.search_trigrams(name_index, query.clauses[ci].terms[best_ti].text, mut cand)
+            // Intersect any additional positive Name terms of length >= 3 via trigram postings.
+            let ti2: u64 = 0u64
+            while ti2 < tn && cand.len() > 0u64 {
+                if ti2 != best_ti
+                    && !query.clauses[ci].terms[ti2].negated
+                    && query.clauses[ci].terms[ti2].kind == .Name
+                    && query.clauses[ci].terms[ti2].text.len() >= 3u64
+                {
+                    sim.search_trigrams(
+                        name_index,
+                        query.clauses[ci].terms[ti2].text,
+                        mut cand_tmp,
+                    )
+                    intersect_sorted_u32(mut cand, cand_tmp.view_of())
+                }
+                ti2 += 1u64
+            }
+            let k: u64 = 0u64
+            let clen: u64 = cand.len()
+            while k < clen {
+                let id: u32 = cand[k]
+                let iu: u64 = id.to_u64()
+                if iu < n && entry_matches_clause(entries[iu], query.clauses[ci]) {
+                    mark_seen_and_push(mut seen, mut out, id)
+                }
+                k += 1u64
+            }
+        } else {
+            // No positive Name term in this clause; scan entries against clause predicates.
+            let ei: u64 = 0u64
+            while ei < n {
+                if entry_matches_clause(entries[ei], query.clauses[ci]) {
+                    mark_seen_and_push(mut seen, mut out, ei.to_u32())
+                }
+                ei += 1u64
+            }
+        }
+        ci += 1u64
+    }
+
+    sort_entry_ids(entries, mut out, sort_key, sort_dir)
+}
+
+/// Filters `entries` using `name_index` candidates and `query`, returning a compact sorted
+/// `Vec<u32>` of matching display indices.
+pub fn sort_and_filter(
+    entries: [GridEntry],
+    name_index: sim.TrigramIndex,
+    query: GridQuery,
+    sort_key: SortKey,
+    sort_dir: SortDir,
+) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    sort_and_filter_into(entries, name_index, query, sort_key, sort_dir, mut out)
+    out
+}
+
+/// Returns the total number of pages required to display `total` items at `page_size` per page.
+///
+/// Returns `0` when `total == 0` or `page_size == 0`.
+pub fn page_count(total: u64, page_size: u32) -> u32 {
+    if total == 0u64 || page_size == 0u32 {
+        return 0u32
+    }
+    let ps: u64 = page_size.to_u64()
+    let pages: u64 = (total - 1u64) / ps + 1u64
+    if pages > U32_MAX_U64 {
+        U32_MAX_U64.to_u32()
+    } else {
+        pages.to_u32()
+    }
+}
+
+/// Computes the clamped half-open index range `(start, end)` for zero-based `page` of `page_size`.
+pub fn paginate_range(total: u64, page: u32, page_size: u32) -> (u64, u64) {
+    if total == 0u64 || page_size == 0u32 {
+        return (0u64, 0u64)
+    }
+    let ps: u64 = page_size.to_u64()
+    let start: u64 = page.to_u64() * ps
+    if start >= total {
+        return (total, total)
+    }
+    let end: u64 = min_u64(start + ps, total)
+    (start, end)
+}
+
+/// Copies the zero-based `page` slice of `page_size` indices out of `indices`.
+pub fn paginate_indices(indices: [u32], page: u32, page_size: u32) -> Vec<u32> {
+    let (start, end) = paginate_range(indices.len(), page, page_size)
+    let out: Vec<u32> = Vec.with_capacity<u32>(end - start)
+    let i: u64 = start
+    while i < end {
+        out.push(indices[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Convenience helper combining `sort_and_filter` with `paginate_indices`.
+pub fn sort_and_filter_page(
+    entries: [GridEntry],
+    name_index: sim.TrigramIndex,
+    query: GridQuery,
+    sort_key: SortKey,
+    sort_dir: SortDir,
+    page: u32,
+    page_size: u32,
+) -> Vec<u32> {
+    let all: Vec<u32> = sort_and_filter(entries, name_index, query, sort_key, sort_dir)
+    paginate_indices(all.view_of(), page, page_size)
+}
