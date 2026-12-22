@@ -1,0 +1,294 @@
+namespace laserio
+
+// Live mod state container and 0-argument lifecycle hook entrypoints matching
+// `manifest.emit_bmod_entry_shim` and `mods/laserio/marrow.blood`.
+//
+// Keeps `caps: []` and zero global mutable state: `LaserLiveState` holds the
+// authoritative `LaserWorld`, per-player `LaserWrench` bindings, active
+// `storage.ContainerSession`, and scratch buffers for the host/runtime driver
+// (or `marrow.SimHost` in tests), while the 0-arg `on_*` functions satisfy the
+// generated `bmod_entry` dispatch shim cleanly.
+
+/// Screen discriminant stored in `LaserLiveState.active_screen_kind`: no screen open.
+pub const LIVE_SCREEN_NONE: u8 = 0u8
+/// Screen discriminant stored in `LaserLiveState.active_screen_kind`: `LaserNodeScreen`.
+pub const LIVE_SCREEN_NODE: u8 = 1u8
+/// Screen discriminant stored in `LaserLiveState.active_screen_kind`: `CardScreen`.
+pub const LIVE_SCREEN_CARD: u8 = 2u8
+/// Screen discriminant stored in `LaserLiveState.active_screen_kind`: `FilterScreen`.
+pub const LIVE_SCREEN_FILTER: u8 = 3u8
+/// Screen discriminant stored in `LaserLiveState.active_screen_kind`: `HolderScreen`.
+pub const LIVE_SCREEN_HOLDER: u8 = 4u8
+/// Screen discriminant stored in `LaserLiveState.active_screen_kind`: `ConnectorScreen`.
+pub const LIVE_SCREEN_CONNECTOR: u8 = 5u8
+
+priv const LHK_INITIAL_LOAD_BUF_BYTES: u64 = 65_536u64
+
+/// Per-player pending `LaserWrench` coordinate binding stored inside `LaserLiveState`.
+@derive(Copy, Eq)
+pub struct PlayerWrenchEntry {
+    /// Player entity ID owning this wrench binding.
+    pub player_id: u32,
+    /// Pending wrench state (`has_bound`, `bound_dim`, `bound_pos`).
+    pub wrench: LaserWrench,
+}
+
+/// Authoritative in-memory runtime state for a live LaserIO instance.
+pub struct LaserLiveState {
+    /// `WorldPool`-backed LaserIO block, link, card, filter, and router state.
+    pub world: LaserWorld,
+    /// Interned metadata payload store consulted by `FilterNBT` predicates.
+    pub meta: resource.MetaStore,
+    /// Per-player pending `LaserWrench` bindings (compact linear table keyed by `player_id`).
+    pub wrenches: Vec<PlayerWrenchEntry>,
+    /// Currently open screen family (`LIVE_SCREEN_*`).
+    pub active_screen_kind: u8,
+    /// Currently open container session, when a node/card/filter/holder screen is open.
+    pub active_session: Option<storage.ContainerSession>,
+    /// Active node ID backing `active_session` (`NODE_NONE` when unset).
+    pub active_node_id: u32,
+    /// Active face tab (`0..5`) backing `active_session`.
+    pub active_face: u8,
+    /// Pre-allocated staging batch for zero-allocation per-frame beam emission.
+    pub beams: BeamBatch,
+    /// `true` when world state changed since the most recent `save_world_state`.
+    pub dirty: bool,
+}
+
+/// Creates a fresh empty `LaserLiveState`.
+pub fn LaserLiveState.new() -> LaserLiveState {
+    LaserLiveState {
+        world: LaserWorld.new(16u64),
+        meta: resource.MetaStore.new(),
+        wrenches: Vec.new<PlayerWrenchEntry>(),
+        active_screen_kind: LIVE_SCREEN_NONE,
+        active_session: .None,
+        active_node_id: NODE_NONE,
+        active_face: graph.DIR_NORTH,
+        beams: BeamBatch.with_capacity(256u64),
+        dirty: false,
+    }
+}
+
+priv fn lhk_take_wrench(mut wrenches: Vec<PlayerWrenchEntry>, player_id: u32) -> LaserWrench {
+    let i: u64 = 0u64
+    while i < wrenches.len() {
+        if wrenches[i].player_id == player_id {
+            return wrenches[i].wrench
+        }
+        i += 1u64
+    }
+    LaserWrench.new()
+}
+
+priv fn lhk_store_wrench(mut wrenches: Vec<PlayerWrenchEntry>, player_id: u32, wr: LaserWrench) {
+    let i: u64 = 0u64
+    while i < wrenches.len() {
+        if wrenches[i].player_id == player_id {
+            wrenches[i].wrench = wr
+            return
+        }
+        i += 1u64
+    }
+    if wr.has_bound {
+        wrenches.push(PlayerWrenchEntry { player_id: player_id, wrench: wr })
+    }
+}
+
+/// Steps all live LaserIO nodes and cards against `marrow.World` for one server tick.
+pub fn LaserLiveState.tick_server(mut st: LaserLiveState) -> StepStats needs { marrow.World } {
+    let stats: StepStats = LaserWorld.step_live(mut st.world, st.meta)
+    if stats.transfers_done > 0u32 || stats.redstone_faces_changed > 0u32 || stats.rebuilt {
+        st.dirty = true
+    }
+    stats
+}
+
+/// Handles a live block placement event for `block_hash` at `(dim, x, y, z)`.
+pub fn LaserLiveState.place_block(
+    mut st: LaserLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+    clicked_face: u8,
+) -> Option<u32> {
+    let res: Option<u32> = laserio_handle_block_place(mut st.world, dim, x, y, z, block_hash, clicked_face)
+    if res.is_some() {
+        st.dirty = true
+    }
+    res
+}
+
+/// Handles a live block break event at `(dim, x, y, z)`, returning lossless drops when a
+/// LaserIO block was removed and clearing any stale wrench binding for `player_id`.
+pub fn LaserLiveState.break_block(
+    mut st: LaserLiveState,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<RemovedNodeDrops> {
+    let wr: LaserWrench = lhk_take_wrench(mut st.wrenches, player_id)
+    let drops: Option<RemovedNodeDrops> = laserio_handle_block_break(mut st.world, mut wr, dim, x, y, z)
+    lhk_store_wrench(mut st.wrenches, player_id, wr)
+    if drops.is_some() {
+        st.dirty = true
+    }
+    drops
+}
+
+/// Handles a live player block interaction at `(dim, x, y, z)`, updating wrench bindings or
+/// opening a live 61-slot `LaserNodeScreen` `storage.ContainerSession`.
+pub fn LaserLiveState.interact_block(
+    mut st: LaserLiveState,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    clicked_face: u8,
+    held_item_hash: u64,
+    sneaking: bool,
+) -> LaserInteractOutcome {
+    let wr: LaserWrench = lhk_take_wrench(mut st.wrenches, player_id)
+    let out: LaserInteractOutcome = laserio_handle_block_interact(
+        mut st.world,
+        mut wr,
+        dim,
+        x,
+        y,
+        z,
+        clicked_face,
+        held_item_hash,
+        sneaking,
+    )
+    lhk_store_wrench(mut st.wrenches, player_id, wr)
+    if out.link_changed {
+        st.dirty = true
+    }
+    if out.open_node_screen {
+        let sess: storage.ContainerSession = open_node_session(
+            player_id.to_u64(),
+            SCREEN_ID_NODE,
+            st.world,
+            dim,
+            x,
+            y,
+            z,
+            out.active_face,
+        )
+        st.active_screen_kind = LIVE_SCREEN_NODE
+        st.active_session = .Some(move sess)
+        st.active_node_id = out.node_id
+        st.active_face = out.active_face
+    } else if out.open_connector_screen {
+        st.active_screen_kind = LIVE_SCREEN_CONNECTOR
+        st.active_session = .None
+        st.active_node_id = out.node_id
+        st.active_face = out.active_face
+    }
+    out
+}
+
+/// Persists `st.world` as a compressed `WorldSaveEnvelope` wrapping `MTLV` via
+/// `marrow.World.save_blob(save.world_save_schema_hash("laserio"), ...)`.
+pub fn LaserLiveState.save_world_state(mut st: LaserLiveState) -> bool needs { marrow.World } {
+    let blob: Vec<u8> = encode_laserio_envelope(st.world, true)
+    if blob.len() == 0u64 {
+        return false
+    }
+    let key: u64 = save.world_save_schema_hash(MOD_ID)
+    let ok: bool = marrow.World.save_blob(key, blob.view_of())
+    if ok {
+        st.dirty = false
+    }
+    ok
+}
+
+/// Loads `st.world` from `marrow.World.load_blob(save.world_save_schema_hash("laserio"), ...)`.
+/// Returns `true` when a valid blob was decoded and applied (falling back to empty untouched
+/// state when absent or corrupt).
+pub fn LaserLiveState.load_world_state(mut st: LaserLiveState) -> bool needs { marrow.World } {
+    let key: u64 = save.world_save_schema_hash(MOD_ID)
+    let buf: Vec<u8> = Vec.filled<u8>(LHK_INITIAL_LOAD_BUF_BYTES, 0u8)
+    let total: i64 = marrow.World.load_blob(key, mut buf.view_of_mut())
+    if total <= 0i64 {
+        return false
+    }
+    let need: u64 = total.to_u64()
+    if need > LASER_SAVE_MAX_BYTES.to_u64() {
+        return false
+    }
+    if need > buf.len() {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let got: i64 = marrow.World.load_blob(key, mut big.view_of_mut())
+        if got != total {
+            return false
+        }
+        buf = move big
+    }
+    match decode_laserio_envelope(buf.view_of()[0u64..need]) {
+        .Some(w) => {
+            st.world = move w
+            st.wrenches.clear()
+            st.active_session = .None
+            st.active_screen_kind = LIVE_SCREEN_NONE
+            st.active_node_id = NODE_NONE
+            st.dirty = false
+            true
+        }
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0-Argument Entrypoints for `manifest.emit_bmod_entry_shim`
+// ---------------------------------------------------------------------------
+
+/// Hook entrypoint for `HOOK_INIT` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_init() {}
+
+/// Hook entrypoint for `HOOK_SHUTDOWN` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_shutdown() {}
+
+/// Hook entrypoint for `HOOK_SERVER_TICK` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_server_tick() {}
+
+/// Hook entrypoint for `HOOK_CLIENT_TICK` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_client_tick() {}
+
+/// Hook entrypoint for `HOOK_BLOCK_PLACE` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_block_place() {}
+
+/// Hook entrypoint for `HOOK_BLOCK_BREAK` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_block_break() {}
+
+/// Hook entrypoint for `HOOK_BLOCK_INTERACT` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_block_interact() {}
+
+/// Hook entrypoint for `HOOK_CHUNK_LOAD` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_chunk_load() {}
+
+/// Hook entrypoint for `HOOK_CHUNK_UNLOAD` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_chunk_unload() {}
+
+/// Hook entrypoint for `HOOK_WORLD_LOAD` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_world_load() {}
+
+/// Hook entrypoint for `HOOK_WORLD_SAVE` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_world_save() {}
+
+/// Hook entrypoint for `HOOK_WORLD_RENDER_INSTANCED` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_world_render_instanced() {}
+
+/// Hook entrypoint for `HOOK_HUD_2D` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_hud_2d() {}
+
+/// Hook entrypoint for `HOOK_NET_C2S` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_net_c2s() {}
+
+/// Hook entrypoint for `HOOK_NET_S2C` invoked by `manifest.emit_bmod_entry_shim`.
+pub fn on_net_s2c() {}

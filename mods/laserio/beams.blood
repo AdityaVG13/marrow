@@ -757,3 +757,210 @@ priv fn lb_write_dual_beam(
     gpu.write_beam_segment_le(mut out, off, halo)
     gpu.write_beam_segment_le(mut out, off + gpu.BEAM_SEGMENT_BYTES, core)
 }
+
+// ---------------------------------------------------------------------------
+// `mesh.Vertex32Builder` 3D Beam & Overlay Vertex Emission
+// ---------------------------------------------------------------------------
+
+priv fn lb_cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn lb_norm3_v32(v: [f32; 3]) -> ([f32; 3], f32) {
+    let len_sq: f32 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+    if !std.f32.is_finite(len_sq) || len_sq <= 1.0e-12f32 {
+        return ([0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    }
+    let len: f32 = std.f32.sqrt(len_sq)
+    let inv: f32 = 1.0f32 / len
+    ([v[0] * inv, v[1] * inv, v[2] * inv], len)
+}
+
+/// Emits two orthogonal crossed quads (an X-ribbon visible from every angle) spanning
+/// `start..end` with half-width `half_width` into `b` via `mesh.Vertex32Builder.emit_quad`.
+///
+/// Returns the number of quads emitted (`2`, or `0` on degenerate/non-finite input).
+pub fn emit_beam_ribbon_v32(
+    mut b: mesh.Vertex32Builder,
+    start: [f32; 3],
+    end: [f32; 3],
+    half_width: f32,
+    uv: mesh.SpriteUv,
+    mat_id: u8,
+) -> u32 {
+    if !std.f32.is_finite(half_width) || half_width <= 0.0f32 {
+        return 0u32
+    }
+    let delta: [f32; 3] = [end[0] - start[0], end[1] - start[1], end[2] - start[2]]
+    let (fwd, len): ([f32; 3], f32) = lb_norm3_v32(delta)
+    if len <= 1.0e-6f32 {
+        return 0u32
+    }
+    let ref_up: [f32; 3] = if std.f32.abs(fwd[1]) < 0.9f32 {
+        [0.0f32, 1.0f32, 0.0f32]
+    } else {
+        [1.0f32, 0.0f32, 0.0f32]
+    }
+    let (right, rlen): ([f32; 3], f32) = lb_norm3_v32(lb_cross3(fwd, ref_up))
+    if rlen <= 1.0e-6f32 {
+        return 0u32
+    }
+    let (up, ulen): ([f32; 3], f32) = lb_norm3_v32(lb_cross3(right, fwd))
+    if ulen <= 1.0e-6f32 {
+        return 0u32
+    }
+
+    let rx: f32 = right[0] * half_width
+    let ry: f32 = right[1] * half_width
+    let rz: f32 = right[2] * half_width
+    let ux: f32 = up[0] * half_width
+    let uy: f32 = up[1] * half_width
+    let uz: f32 = up[2] * half_width
+
+    let q1: u32 = b.emit_quad(
+        [start[0] - rx, start[1] - ry, start[2] - rz],
+        [end[0] - rx, end[1] - ry, end[2] - rz],
+        [end[0] + rx, end[1] + ry, end[2] + rz],
+        [start[0] + rx, start[1] + ry, start[2] + rz],
+        up,
+        uv,
+        mat_id,
+        0u8,
+    )
+    let q2: u32 = b.emit_quad(
+        [start[0] - ux, start[1] - uy, start[2] - uz],
+        [end[0] - ux, end[1] - uy, end[2] - uz],
+        [end[0] + ux, end[1] + uy, end[2] + uz],
+        [start[0] + ux, start[1] + uy, start[2] + uz],
+        right,
+        uv,
+        mat_id,
+        0u8,
+    )
+    q1 + q2
+}
+
+/// Emits outer halo and inner core crossed X-ribbons for `link` in camera-relative
+/// coordinates into `b` via `mesh.Vertex32Builder`. Returns the quad count emitted (`0` or `4`).
+pub fn emit_link_beam_v32(
+    mut b: mesh.Vertex32Builder,
+    link: BeamLink,
+    cam_pos: [f64; 3],
+    uv: mesh.SpriteUv,
+    mat_id: u8,
+) -> u32 {
+    if link.src_id == link.dst_id {
+        return 0u32
+    }
+    let s: [f32; 3] = lb_rel_pos(link.src_pos, cam_pos)
+    let e: [f32; 3] = lb_rel_pos(link.dst_pos, cam_pos)
+    let halo_w: f32 = if link.is_connector_link { BEAM_CONNECTOR_HALO_WIDTH } else { BEAM_LINK_HALO_WIDTH }
+    let core_w: f32 = if link.is_connector_link { BEAM_CONNECTOR_CORE_WIDTH } else { BEAM_LINK_CORE_WIDTH }
+    let qh: u32 = emit_beam_ribbon_v32(mut b, s, e, halo_w * 0.5f32, uv, mat_id)
+    let qc: u32 = emit_beam_ribbon_v32(mut b, s, e, core_w * 0.5f32, uv, mat_id)
+    qh + qc
+}
+
+/// Emits a 12-edge world-space wireframe overlay box around block `(bx, by, bz)` relative to
+/// `cam_pos` into `b` via `mesh.Vertex32Builder` (used for the `LaserNode` cage and
+/// `LaserWrench` selection overlay without any custom 32-byte vertex packer).
+pub fn emit_node_overlay_box_v32(
+    mut b: mesh.Vertex32Builder,
+    block_pos: [f64; 3],
+    cam_pos: [f64; 3],
+    edge_scale: f32,
+    line_half_width: f32,
+    uv: mesh.SpriteUv,
+    mat_id: u8,
+) -> u32 {
+    let c: [f32; 3] = lb_rel_pos(
+        [block_pos[0] + 0.5f64, block_pos[1] + 0.5f64, block_pos[2] + 0.5f64],
+        cam_pos,
+    )
+    let h: f32 = edge_scale * 0.5f32
+    let x0: f32 = c[0] - h
+    let x1: f32 = c[0] + h
+    let y0: f32 = c[1] - h
+    let y1: f32 = c[1] + h
+    let z0: f32 = c[2] - h
+    let z1: f32 = c[2] + h
+    let q: u32 = 0u32
+    // 4 bottom + 4 top + 4 vertical edges.
+    q += emit_beam_ribbon_v32(mut b, [x0, y0, z0], [x1, y0, z0], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x1, y0, z0], [x1, y0, z1], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x1, y0, z1], [x0, y0, z1], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x0, y0, z1], [x0, y0, z0], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x0, y1, z0], [x1, y1, z0], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x1, y1, z0], [x1, y1, z1], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x1, y1, z1], [x0, y1, z1], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x0, y1, z1], [x0, y1, z0], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x0, y0, z0], [x0, y1, z0], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x1, y0, z0], [x1, y1, z0], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x1, y0, z1], [x1, y1, z1], line_half_width, uv, mat_id)
+    q += emit_beam_ribbon_v32(mut b, [x0, y0, z1], [x0, y1, z1], line_half_width, uv, mat_id)
+    q
+}
+
+/// Emits camera-relative 3D beam ribbons and `LaserNode` overlay cages for all live, loaded
+/// blocks and local links in `dim` into `b` via `mesh.Vertex32Builder`.
+pub fn emit_live_world_overlay_v32(
+    w: LaserWorld,
+    dim: i32,
+    cam_pos: [f64; 3],
+    uv: mesh.SpriteUv,
+    mut b: mesh.Vertex32Builder,
+) -> u32 {
+    let quads: u32 = 0u32
+    let node_u8: u8 = BLK_LASER_NODE.to_u8()
+
+    let li: u64 = 0u64
+    while li < w.links.len() {
+        let lk: LaserLink = w.links[li]
+        if (lk.flags & LINK_FLAG_ADV) == 0u16
+            && LaserWorld.is_alive(w, lk.a)
+            && LaserWorld.is_alive(w, lk.b)
+            && LaserWorld.is_loaded(w, lk.a)
+            && LaserWorld.is_loaded(w, lk.b)
+        {
+            let au: u64 = lk.a.to_u64()
+            let bu: u64 = lk.b.to_u64()
+            if w.grid.node_dim[au] == dim && w.grid.node_dim[bu] == dim {
+                let (sx, sy, sz) = graph.unpack_pos(w.grid.node_pos[au])
+                let (dx, dy, dz) = graph.unpack_pos(w.grid.node_pos[bu])
+                let is_conn: bool = w.node_kind[au] != node_u8 || w.node_kind[bu] != node_u8
+                let bl: BeamLink = BeamLink.from_blocks(
+                    lk.a, sx, sy, sz, lk.b, dx, dy, dz,
+                    w.node_color_rgba[au], w.node_wrench_alpha[au], BEAM_NO_CHANNEL_TINT, is_conn,
+                )
+                quads += emit_link_beam_v32(mut b, bl, cam_pos, uv, MAT_ID_BEAM)
+            }
+        }
+        li += 1u64
+    }
+
+    let count: u64 = world_pool.WorldPool.count(w.pool).to_u64()
+    let di: u64 = 0u64
+    while di < count {
+        let dp: world_pool.DimPos = w.pool.dense_pos[di]
+        let nid: u32 = w.pool_dense_to_node[di]
+        if dp.dim == dim && LaserWorld.is_loaded(w, nid) {
+            let is_node: bool = w.node_kind[nid.to_u64()] == node_u8
+            let scale: f32 = if is_node { BEAM_WRENCH_NODE_SCALE.to_f32() } else { BEAM_WRENCH_CONN_SCALE.to_f32() }
+            quads += emit_node_overlay_box_v32(
+                mut b,
+                [dp.x.to_f64(), dp.y.to_f64(), dp.z.to_f64()],
+                cam_pos,
+                scale,
+                0.008f32,
+                uv,
+                if is_node { MAT_ID_NODE_FRAME } else { MAT_ID_CONNECTOR_BODY },
+            )
+        }
+        di += 1u64
+    }
+    quads
+}

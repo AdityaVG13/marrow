@@ -1063,6 +1063,8 @@ pub struct FilterDef {
     pub match_meta: bool,
     /// 15 ghost resource slots (`5x3`) used by `Basic`, `Count`, and `Mod`.
     pub slots: [FilterSlotEntry; 15],
+    /// Optional full 64-bit `content.CanonicalKey.id_hash` values parallel to `slots` (`0` when unset).
+    pub canonical_hashes: [u64; 15],
     /// 15 interned `mod_id` entries (`0` = empty) used by `Mod`.
     pub mod_ids: [u16; 15],
     /// Interned tag IDs used by `Tag`.
@@ -1079,6 +1081,7 @@ pub fn FilterDef.new(kind: u8) -> FilterDef {
         allow_list: true,
         match_meta: false,
         slots: [filter_slot_empty(); 15],
+        canonical_hashes: [0u64; 15],
         mod_ids: [0u16; 15],
         tags: Vec.new<u32>(),
         nbt_preds: Vec.new<NbtPredicate>(),
@@ -1092,6 +1095,7 @@ pub fn FilterDef.reset(mut f: FilterDef) {
     let i: u64 = 0u64
     while i < FILTER_SLOT_COUNT {
         f.slots[i] = filter_slot_empty()
+        f.canonical_hashes[i] = 0u64
         f.mod_ids[i] = 0u16
         i += 1u64
     }
@@ -1150,11 +1154,85 @@ pub fn FilterDef.set_slot(mut f: FilterDef, slot: u64, key: resource.ResourceKey
     }
     if resource.key_is_empty(key) {
         f.slots[slot] = filter_slot_empty()
+        f.canonical_hashes[slot] = 0u64
         return true
     }
     let amt: i64 = if amount < 0i64 { 0i64 } else { amount }
     f.slots[slot] = FilterSlotEntry { key: key, amount: amt }
+    f.canonical_hashes[slot] = 0u64
     true
+}
+
+/// Sets ghost slot `slot` (`0..=14`) from a `content.CanonicalKey`, `meta_id: u32`, and
+/// `amount`, recording both the packed `resource.ResourceKey` and the full 64-bit `id_hash`
+/// for collision-free canonical matching.
+pub fn FilterDef.set_canonical_slot(
+    mut f: FilterDef,
+    slot: u64,
+    key: content.CanonicalKey,
+    meta_id: u32,
+    amount: i64,
+) -> bool {
+    if slot >= FILTER_SLOT_COUNT {
+        return false
+    }
+    if content.CanonicalKey.is_empty(key) {
+        f.slots[slot] = filter_slot_empty()
+        f.canonical_hashes[slot] = 0u64
+        return true
+    }
+    let rk: resource.ResourceKey = canonical_key_to_resource(key, meta_id)
+    if resource.key_is_empty(rk) {
+        return false
+    }
+    let amt: i64 = if amount < 0i64 { 0i64 } else { amount }
+    f.slots[slot] = FilterSlotEntry { key: rk, amount: amt }
+    f.canonical_hashes[slot] = key.id_hash
+    true
+}
+
+/// Evaluates `f` against a `content.CanonicalKey` and `meta_id: u32` using full 64-bit
+/// `id_hash` equality whenever the filter slot recorded a canonical hash (falling back to
+/// `resource.key_matches` for slots populated from legacy `ResourceKey`s).
+pub fn FilterDef.matches_canonical(
+    f: FilterDef,
+    key: content.CanonicalKey,
+    meta_id: u32,
+    cat: ResourceCatalog,
+    meta: resource.MetaStore,
+) -> bool {
+    if !content.CanonicalKey.is_valid(key) {
+        return false
+    }
+    if f.kind == FILTER_NONE {
+        return true
+    }
+    let rk: resource.ResourceKey = canonical_key_to_resource(key, meta_id)
+    if resource.key_is_empty(rk) {
+        return false
+    }
+    if f.kind == FILTER_BASIC || f.kind == FILTER_COUNT {
+        let hit: bool = false
+        let i: u64 = 0u64
+        while i < FILTER_SLOT_COUNT && !hit {
+            let sk: resource.ResourceKey = f.slots[i].key
+            if !resource.key_is_empty(sk) {
+                let ch: u64 = f.canonical_hashes[i]
+                let id_ok: bool = if ch != 0u64 {
+                    ch == key.id_hash && resource.key_kind_raw(sk) == resource.key_kind_raw(rk)
+                } else {
+                    resource.key_matches(sk, rk, false)
+                }
+                let meta_ok: bool = !f.match_meta || resource.key_meta_hash(sk) == meta_id
+                if id_ok && meta_ok {
+                    hit = true
+                }
+            }
+            i += 1u64
+        }
+        return if f.kind == FILTER_COUNT || f.allow_list { hit } else { !hit }
+    }
+    FilterDef.matches(f, rk, cat, meta)
 }
 
 /// Sets a `FilterCount` ghost slot using a millibucket target (`mb * 81` fluid units).
@@ -1176,6 +1254,7 @@ pub fn FilterDef.set_mod_slot(mut f: FilterDef, slot: u64, mod_id: u16) -> bool 
 pub fn FilterDef.clear_slot(mut f: FilterDef, slot: u64) {
     if slot < FILTER_SLOT_COUNT {
         f.slots[slot] = filter_slot_empty()
+        f.canonical_hashes[slot] = 0u64
         f.mod_ids[slot] = 0u16
     }
 }
@@ -1269,6 +1348,7 @@ pub fn FilterDef.clone_def(f: FilterDef) -> FilterDef {
     let i: u64 = 0u64
     while i < FILTER_SLOT_COUNT {
         out.slots[i] = f.slots[i]
+        out.canonical_hashes[i] = f.canonical_hashes[i]
         out.mod_ids[i] = f.mod_ids[i]
         i += 1u64
     }
@@ -1605,6 +1685,26 @@ pub fn FilterPool.matches(
         return true
     }
     FilterDef.matches(pool.items[iu], key, cat, meta)
+}
+
+/// Evaluates `filter_id` against a `content.CanonicalKey` and `meta_id: u32`
+/// (`FILTER_NONE_ID` always accepts valid non-empty canonical keys).
+pub fn FilterPool.matches_canonical(
+    pool: FilterPool,
+    filter_id: u32,
+    key: content.CanonicalKey,
+    meta_id: u32,
+    cat: ResourceCatalog,
+    meta: resource.MetaStore,
+) -> bool {
+    if !content.CanonicalKey.is_valid(key) {
+        return false
+    }
+    let iu: u64 = filter_id.to_u64()
+    if filter_id == FILTER_NONE_ID || iu >= pool.items.len() {
+        return true
+    }
+    FilterDef.matches_canonical(pool.items[iu], key, meta_id, cat, meta)
 }
 
 // ---------------------------------------------------------------------------

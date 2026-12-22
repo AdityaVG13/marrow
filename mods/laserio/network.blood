@@ -9,7 +9,7 @@ namespace laserio
 // - O(1) empty-channel skip (`chan_ptr[ch] == chan_ptr[ch + 1]`) with zero inventory scans.
 // - Single-pass atomic, deduplicated reservation for `Extract` and `Stock` (zero dupe/loss).
 // - Two-phase `RedstoneNet` evaluation masking same-block self-emission (no toggle loops).
-// - Private `LaserNode` card storage never exposed in `port_spatial` (hopper/pipe guard).
+// - Private `LaserNode` card storage never exposed in `ext_port_pool` (hopper/pipe guard).
 // - Chunk unload/reload masks nodes without dropping edges or persisted `rr_cursor`.
 // - Exact `81,000 / Bucket` fluid accounting with alive sub-bucket `FilterCount` ghost slots.
 
@@ -145,14 +145,29 @@ priv fn domain_bank_new() -> DomainRouterBank {
     DomainRouterBank { comps: Vec.new<CompRouter>(), active_count: 0u32 }
 }
 
+/// Tagged `MTLV` v1 schema version emitted by `encode_laserio_mtlv` (`2`).
+pub const LASER_MTLV_SCHEMA_VER: u16 = 2u16
+/// Outer `WorldSaveEnvelope` schema version emitted by `encode_laserio_envelope` (`2`).
+pub const LASER_MTLV_ENVELOPE_VER: u32 = 2u32
+
 /// SoA world state for all LaserIO nodes, connectors, links, cards, filters, and routers.
 pub struct LaserWorld {
-    /// Dynamic undirected topology graph with spatial index and chunk-unload masking.
+    /// Dynamic undirected topology graph providing CSR components and chunk-unload masking.
     pub grid: graph.GridManager,
-    /// External world inventory port spatial index (`(dim, pos) -> port_sides index`).
+    /// Canonical dimension-aware `(dim, x, y, z) -> WorldHandle` spatial pool for laser blocks
+    /// with automatic swap-remove compaction and cross-dimension isolation.
+    pub pool: world_pool.WorldPool,
+    /// Lockstep 6-face port table (channels `0..15`, `PortMode`, wrench-disabled separate from
+    /// redstone mode) indexed identically to `pool`'s dense rows.
+    pub side_ports: world_pool.SidePortTable,
+    /// Lockstep mapping from `pool` dense row index to `grid` node ID.
+    pub pool_dense_to_node: Vec<u32>,
+    /// Mapping from `grid` node ID to its generational `WorldHandle` (`WORLD_HANDLE_INVALID` when dead).
+    pub node_handle: Vec<world_pool.WorldHandle>,
+    /// Separate `WorldPool` indexing external (non-LaserIO) neighbor inventory ports.
     /// Laser blocks are never entered here so external hoppers/pipes cannot touch card slots.
-    pub port_spatial: graph.ChunkSpatialIndex,
-    /// Per-side external `Inventory` index (`PORT_NONE` if unbound) for each registered port block.
+    pub ext_port_pool: world_pool.WorldPool,
+    /// Per-side external `Inventory` index (`PORT_NONE` if unbound) parallel to `ext_port_pool`.
     pub port_sides: Vec<[u32; 6]>,
     /// Block kind discriminant (`BLK_LASER_*`) per dense `grid` slot.
     pub node_kind: Vec<u8>,
@@ -237,7 +252,11 @@ pub fn LaserWorld.new(initial_nodes: u64) -> LaserWorld {
     let cap: u64 = if initial_nodes < 8u64 { 8u64 } else { initial_nodes }
     LaserWorld {
         grid: graph.GridManager.new(cap),
-        port_spatial: graph.ChunkSpatialIndex.new(cap / 8u64 + 1u64),
+        pool: world_pool.WorldPool.with_capacity(cap),
+        side_ports: world_pool.SidePortTable.with_capacity(cap),
+        pool_dense_to_node: Vec.with_capacity<u32>(cap),
+        node_handle: Vec.with_capacity<world_pool.WorldHandle>(cap),
+        ext_port_pool: world_pool.WorldPool.with_capacity(cap),
         port_sides: Vec.with_capacity<[u32; 6]>(cap),
         node_kind: Vec.with_capacity<u8>(cap),
         node_state_bits: Vec.with_capacity<u8>(cap),
@@ -300,6 +319,131 @@ priv fn alloc_card_block(mut w: LaserWorld) -> u32 {
     }
 }
 
+priv fn dim_pos_from_packed(dim: i32, pos: u64) -> world_pool.DimPos {
+    let (x, y, z) = graph.unpack_pos(pos)
+    world_pool.DimPos.new(dim, x, y, z)
+}
+
+priv fn swap_pop_port_sides(mut col: Vec<[u32; 6]>, sw: world_pool.RemoveSwap) {
+    let n: u64 = col.len()
+    if n == 0u64 {
+        return
+    }
+    let last: u64 = n - 1u64
+    let dst: u64 = sw.removed_dense.to_u64()
+    let src: u64 = sw.moved_from_dense.to_u64()
+    if sw.has_moved {
+        if dst >= last || src != last {
+            return
+        }
+    } else if dst != last || src != last {
+        return
+    }
+    let tail: [u32; 6] = try { col.pop()? } catch { std.NotFound { .. } => return }
+    if sw.has_moved {
+        col[dst] = tail
+    }
+}
+
+priv fn evict_ext_port(mut w: LaserWorld, dp: world_pool.DimPos) {
+    if world_pool.WorldPool.remove_at(mut w.ext_port_pool, dp) is .Some(sw) {
+        swap_pop_port_sides(mut w.port_sides, sw)
+    }
+}
+
+priv fn node_dense_of(
+    pool: world_pool.WorldPool,
+    handles: [world_pool.WorldHandle],
+    node: u32,
+) -> Option<u32> {
+    let nu: u64 = node.to_u64()
+    if nu >= handles.len() {
+        return .None
+    }
+    world_pool.WorldPool.dense_of(pool, handles[nu])
+}
+
+priv fn node_face_wrench_disabled(
+    pool: world_pool.WorldPool,
+    handles: [world_pool.WorldHandle],
+    side_ports: world_pool.SidePortTable,
+    node: u32,
+    face: u8,
+) -> bool {
+    match node_dense_of(pool, handles, node) {
+        .Some(d) => world_pool.SidePortTable.is_wrench_disabled(side_ports, d, face),
+        .None => false,
+    }
+}
+
+priv fn node_face_rs_allows(
+    pool: world_pool.WorldPool,
+    handles: [world_pool.WorldHandle],
+    side_ports: world_pool.SidePortTable,
+    node: u32,
+    face: u8,
+    powered: bool,
+) -> bool {
+    match node_dense_of(pool, handles, node) {
+        .Some(d) => world_pool.redstone_allows(
+            world_pool.SidePortTable.get_redstone_mode(side_ports, d, face),
+            powered,
+        ),
+        .None => true,
+    }
+}
+
+priv fn sync_face_side_port(mut w: LaserWorld, node: u32, face: u8) {
+    if face >= graph.DIR_COUNT {
+        return
+    }
+    let .Some(dense) = node_dense_of(w.pool, w.node_handle.view_of(), node) else {
+        return
+    }
+    let base: u32 = w.node_card_base[node.to_u64()]
+    if base == NODE_NONE {
+        let _: bool = world_pool.SidePortTable.set_mode(mut w.side_ports, dense, face, 0u8, .Disabled)
+        return
+    }
+    let fbase: u64 = base.to_u64() + face.to_u64() * SLOTS_PER_FACE
+    let has_in: bool = false
+    let has_out: bool = false
+    let has_energy: bool = false
+    let kind_mask: u8 = 0u8
+    let s: u64 = 0u64
+    while s < SLOTS_PER_FACE {
+        let c: CardConfig = w.cards[fbase + s]
+        if !CardConfig.is_empty(c) {
+            match card_kind_resource(c.kind) {
+                .Some(rk) => { kind_mask = kind_mask | resource.kind_mask_bit(rk) }
+                .None => {}
+            }
+            if c.kind == CARD_ENERGY {
+                has_energy = true
+            } else if c.mode == MODE_INSERT || c.mode == MODE_STOCK {
+                has_in = true
+                if c.mode == MODE_STOCK {
+                    has_out = true
+                }
+            } else if c.mode == MODE_EXTRACT {
+                has_out = true
+            }
+        }
+        s += 1u64
+    }
+    let mode: world_pool.PortMode = if has_in && has_out {
+        .InputOutput
+    } else if has_in {
+        .Input
+    } else if has_out {
+        .Output
+    } else if has_energy {
+        .Energy
+    } else {
+        .Disabled
+    }
+    let _: bool = world_pool.SidePortTable.set_mode(mut w.side_ports, dense, face, kind_mask, mode)
+}
 /// Adds a laser block (`Node`, `Connector`, or `ConnectorAdv`) at `(dim, pos)` with `facing`
 /// (`0..=5`, placed as `clicked_face.opposite()` for connectors) and returns its dense node ID.
 ///
@@ -312,16 +456,17 @@ pub fn LaserWorld.add_node(
     kind: LaserBlockKind,
     facing: u8,
 ) -> u32 {
-    match graph.GridManager.node_at(w.grid, dim, pos) {
-        .Some(existing) => {
-            if graph.GridManager.is_node_alive(w.grid, existing) {
-                return existing
+    let dp: world_pool.DimPos = dim_pos_from_packed(dim, pos)
+    match world_pool.WorldPool.get_at(w.pool, dp) {
+        .Some(existing_h) => {
+            if world_pool.WorldPool.dense_of(w.pool, existing_h) is .Some(d) {
+                return w.pool_dense_to_node[d.to_u64()]
             }
         }
         .None => {}
     }
     // Never allow an external inventory port to overlap a laser block.
-    let _: Option<u32> = graph.ChunkSpatialIndex.remove(mut w.port_spatial, dim, pos)
+    evict_ext_port(mut w, dp)
     let kb: u8 = block_kind_to_u8(kind)
     let id: u32 = graph.GridManager.add_node(mut w.grid, dim, pos, kb.to_u32())
     let iu: u64 = id.to_u64()
@@ -329,7 +474,17 @@ pub fn LaserWorld.add_node(
     let state: u8 = f_bits | NODE_STATE_SHOW_PARTICLES
     let card_base: u32 = if kb == BLK_LASER_NODE.to_u8() { alloc_card_block(mut w) } else { NODE_NONE }
 
+    let handle: world_pool.WorldHandle = match world_pool.WorldPool.insert(mut w.pool, dp, kb.to_u16(), state.to_u16()) {
+        .Some((h, _)) => {
+            world_pool.SidePortTable.on_insert(mut w.side_ports)
+            w.pool_dense_to_node.push(id)
+            h
+        }
+        .None => world_pool.WORLD_HANDLE_INVALID,
+    }
+
     if iu < w.node_kind.len() {
+        w.node_handle[iu] = handle
         w.node_kind[iu] = kb
         w.node_state_bits[iu] = state
         w.node_color_rgba[iu] = DEFAULT_LASER_COLOR_RGBA
@@ -345,6 +500,7 @@ pub fn LaserWorld.add_node(
         w.face_scan_slot[iu] = [0u8; 6]
     } else {
         while w.node_kind.len() <= iu {
+            w.node_handle.push(world_pool.WORLD_HANDLE_INVALID)
             w.node_kind.push(0u8)
             w.node_state_bits.push(0u8)
             w.node_color_rgba.push(DEFAULT_LASER_COLOR_RGBA)
@@ -359,6 +515,7 @@ pub fn LaserWorld.add_node(
             w.face_ops_used.push([0u8; 6])
             w.face_scan_slot.push([0u8; 6])
         }
+        w.node_handle[iu] = handle
         w.node_kind[iu] = kb
         w.node_state_bits[iu] = state
         w.node_card_base[iu] = card_base
@@ -368,12 +525,48 @@ pub fn LaserWorld.add_node(
     id
 }
 
-/// Returns the live dense node ID at `(dim, pos)`, or `.None`.
+/// Returns the live dense node ID at `(dim, pos)` backed by `w.pool`, or `.None`.
 pub fn LaserWorld.node_at(w: LaserWorld, dim: i32, pos: u64) -> Option<u32> {
-    match graph.GridManager.node_at(w.grid, dim, pos) {
-        .Some(id) => if graph.GridManager.is_node_alive(w.grid, id) { .Some(id) } else { .None },
-        .None => .None,
+    let dp: world_pool.DimPos = dim_pos_from_packed(dim, pos)
+    let .Some(h) = world_pool.WorldPool.get_at(w.pool, dp) else {
+        return .None
     }
+    let .Some(d) = world_pool.WorldPool.dense_of(w.pool, h) else {
+        return .None
+    }
+    let id: u32 = w.pool_dense_to_node[d.to_u64()]
+    if graph.GridManager.is_node_alive(w.grid, id) { .Some(id) } else { .None }
+}
+
+/// Returns the live generational `world_pool.WorldHandle` for `node`, or `.None`.
+pub fn LaserWorld.handle_of(w: LaserWorld, node: u32) -> Option<world_pool.WorldHandle> {
+    let nu: u64 = node.to_u64()
+    if nu >= w.node_handle.len() {
+        return .None
+    }
+    let h: world_pool.WorldHandle = w.node_handle[nu]
+    if world_pool.WorldPool.is_alive(w.pool, h) { .Some(h) } else { .None }
+}
+
+/// Resolves a generational `world_pool.WorldHandle` to its live `grid` node ID, or `.None`.
+pub fn LaserWorld.node_of_handle(w: LaserWorld, handle: world_pool.WorldHandle) -> Option<u32> {
+    let .Some(d) = world_pool.WorldPool.dense_of(w.pool, handle) else {
+        return .None
+    }
+    .Some(w.pool_dense_to_node[d.to_u64()])
+}
+
+/// Looks up the live `world_pool.WorldHandle` at `(dim, x, y, z)`, or `.None`.
+pub fn LaserWorld.handle_at(w: LaserWorld, dim: i32, x: i32, y: i32, z: i32) -> Option<world_pool.WorldHandle> {
+    world_pool.WorldPool.get_at(w.pool, world_pool.DimPos.new(dim, x, y, z))
+}
+
+/// Looks up the live `grid` node ID at `(dim, x, y, z)`, or `.None`.
+pub fn LaserWorld.node_at_xyz(w: LaserWorld, dim: i32, x: i32, y: i32, z: i32) -> Option<u32> {
+    let .Some(h) = LaserWorld.handle_at(w, dim, x, y, z) else {
+        return .None
+    }
+    LaserWorld.node_of_handle(w, h)
 }
 
 /// Returns the number of currently live laser blocks (including those in unloaded chunks).
@@ -543,6 +736,14 @@ pub fn LaserWorld.remove_node(mut w: LaserWorld, node: u32) -> RemovedNodeDrops 
     w.face_overclockers[iu] = [0u8; 6]
     w.face_rs_out[iu] = [0u8; 6]
     w.face_rs_changed[iu] = 0u8
+    if iu < w.node_handle.len() {
+        let h: world_pool.WorldHandle = w.node_handle[iu]
+        if world_pool.WorldPool.remove(mut w.pool, h) is .Some(sw) {
+            world_pool.SidePortTable.on_swap_remove(mut w.side_ports, sw)
+            world_pool.swap_pop_u32(mut w.pool_dense_to_node, sw)
+        }
+        w.node_handle[iu] = world_pool.WORLD_HANDLE_INVALID
+    }
     let _: Option<u32> = graph.GridManager.remove_node(mut w.grid, node)
     w.topology_dirty = true
     drops
@@ -727,13 +928,17 @@ priv fn get_or_create_port_entry(mut w: LaserWorld, dim: i32, pos: u64) -> Optio
     if LaserWorld.node_at(w, dim, pos).is_some() {
         return .None
     }
-    match graph.ChunkSpatialIndex.get(w.port_spatial, dim, pos) {
-        .Some(idx) => .Some(idx),
+    let dp: world_pool.DimPos = dim_pos_from_packed(dim, pos)
+    match world_pool.WorldPool.get_at(w.ext_port_pool, dp) {
+        .Some(h) => world_pool.WorldPool.dense_of(w.ext_port_pool, h),
         .None => {
-            let idx: u32 = w.port_sides.len().to_u32()
-            w.port_sides.push([PORT_NONE; 6])
-            let _: Option<u32> = graph.ChunkSpatialIndex.insert(mut w.port_spatial, dim, pos, idx)
-            .Some(idx)
+            match world_pool.WorldPool.insert(mut w.ext_port_pool, dp, 0u16, 0u16) {
+                .Some((_, dense_idx)) => {
+                    w.port_sides.push([PORT_NONE; 6])
+                    .Some(dense_idx)
+                }
+                .None => .None,
+            }
         }
     }
 }
@@ -769,7 +974,7 @@ pub fn LaserWorld.set_port(mut w: LaserWorld, dim: i32, pos: u64, inv_id: u32) -
 
 /// Clears all port bindings at `(dim, pos)`.
 pub fn LaserWorld.clear_port(mut w: LaserWorld, dim: i32, pos: u64) {
-    let _: Option<u32> = graph.ChunkSpatialIndex.remove(mut w.port_spatial, dim, pos)
+    evict_ext_port(mut w, dim_pos_from_packed(dim, pos))
 }
 
 /// Queries the external inventory port exposed at `(dim, pos, side)`.
@@ -778,7 +983,11 @@ pub fn LaserWorld.external_port_at(w: LaserWorld, dim: i32, pos: u64, side: u8) 
     if side >= graph.DIR_COUNT || LaserWorld.node_at(w, dim, pos).is_some() {
         return .None
     }
-    let .Some(idx) = graph.ChunkSpatialIndex.get(w.port_spatial, dim, pos) else {
+    let dp: world_pool.DimPos = dim_pos_from_packed(dim, pos)
+    let .Some(h) = world_pool.WorldPool.get_at(w.ext_port_pool, dp) else {
+        return .None
+    }
+    let .Some(idx) = world_pool.WorldPool.dense_of(w.ext_port_pool, h) else {
         return .None
     }
     let pid: u32 = w.port_sides[idx.to_u64()][side.to_u64()]
@@ -818,6 +1027,109 @@ pub fn LaserWorld.external_try_extract_card_slot(
 }
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Per-Face `SidePortTable` Configuration (Channels, Wrench-Disabled, Redstone)
+// ---------------------------------------------------------------------------
+
+/// Sets the `world_pool.PortMode` and `kind_mask` for `(node, face)` in `w.side_ports`.
+/// Preserves channel, wrench-disabled flag, and redstone mode.
+pub fn LaserWorld.set_face_port_mode(
+    mut w: LaserWorld,
+    node: u32,
+    face: u8,
+    kind_mask: u8,
+    mode: world_pool.PortMode,
+) -> bool {
+    let .Some(d) = node_dense_of(w.pool, w.node_handle.view_of(), node) else {
+        return false
+    }
+    world_pool.SidePortTable.set_mode(mut w.side_ports, d, face, kind_mask, mode)
+}
+
+/// Returns the `world_pool.PortMode` for `(node, face)` (`PortMode.Disabled` if invalid).
+pub fn LaserWorld.face_port_mode(w: LaserWorld, node: u32, face: u8) -> world_pool.PortMode {
+    match node_dense_of(w.pool, w.node_handle.view_of(), node) {
+        .Some(d) => world_pool.SidePortTable.get_mode(w.side_ports, d, face),
+        .None => .Disabled,
+    }
+}
+
+/// Returns the `kind_mask` bitmask for `(node, face)` (`0` if invalid).
+pub fn LaserWorld.face_port_kind_mask(w: LaserWorld, node: u32, face: u8) -> u8 {
+    match node_dense_of(w.pool, w.node_handle.view_of(), node) {
+        .Some(d) => world_pool.SidePortTable.get_kind_mask(w.side_ports, d, face),
+        .None => 0u8,
+    }
+}
+
+/// Sets the 4-bit `SidePortTable` channel (`0..=15`) for `(node, face)`.
+pub fn LaserWorld.set_face_channel(mut w: LaserWorld, node: u32, face: u8, channel: u8) -> bool {
+    let .Some(d) = node_dense_of(w.pool, w.node_handle.view_of(), node) else {
+        return false
+    }
+    world_pool.SidePortTable.set_channel(mut w.side_ports, d, face, channel)
+}
+
+/// Returns the `SidePortTable` channel (`0..=15`) for `(node, face)`.
+pub fn LaserWorld.get_face_channel(w: LaserWorld, node: u32, face: u8) -> u8 {
+    match node_dense_of(w.pool, w.node_handle.view_of(), node) {
+        .Some(d) => world_pool.SidePortTable.get_channel(w.side_ports, d, face),
+        .None => 0u8,
+    }
+}
+
+/// Sets the wrench-disabled flag for `(node, face)` independently of its redstone mode.
+pub fn LaserWorld.set_face_wrench_disabled(mut w: LaserWorld, node: u32, face: u8, disabled: bool) -> bool {
+    let .Some(d) = node_dense_of(w.pool, w.node_handle.view_of(), node) else {
+        return false
+    }
+    let ok: bool = world_pool.SidePortTable.set_wrench_disabled(mut w.side_ports, d, face, disabled)
+    if ok {
+        push_s2c_dirty(mut w.s2c_dirty, node)
+    }
+    ok
+}
+
+/// Returns `true` when `(node, face)` is wrench-disabled (separate from redstone mode).
+pub fn LaserWorld.is_face_wrench_disabled(w: LaserWorld, node: u32, face: u8) -> bool {
+    node_face_wrench_disabled(w.pool, w.node_handle.view_of(), w.side_ports, node, face)
+}
+
+/// Toggles the wrench-disabled flag on `(dim, pos, face)` with `LaserWrench`, returning the
+/// new disabled state or `.None` if no live LaserIO block occupies `(dim, pos)`.
+pub fn wrench_toggle_face_disabled(mut w: LaserWorld, dim: i32, pos: u64, face: u8) -> Option<bool> {
+    if face >= graph.DIR_COUNT {
+        return .None
+    }
+    let .Some(nid) = LaserWorld.node_at(w, dim, pos) else {
+        return .None
+    }
+    let next: bool = !LaserWorld.is_face_wrench_disabled(w, nid, face)
+    if LaserWorld.set_face_wrench_disabled(mut w, nid, face, next) {
+        .Some(next)
+    } else {
+        .None
+    }
+}
+
+/// Sets the `SidePortTable` redstone mode (`world_pool.REDSTONE_*`, `0..=3`) for `(node, face)`
+/// independently of its wrench-disabled flag.
+pub fn LaserWorld.set_face_redstone_mode(mut w: LaserWorld, node: u32, face: u8, mode: u8) -> bool {
+    let .Some(d) = node_dense_of(w.pool, w.node_handle.view_of(), node) else {
+        return false
+    }
+    world_pool.SidePortTable.set_redstone_mode(mut w.side_ports, d, face, mode)
+}
+
+/// Returns the `SidePortTable` redstone mode (`world_pool.REDSTONE_*`) for `(node, face)`.
+pub fn LaserWorld.get_face_redstone_mode(w: LaserWorld, node: u32, face: u8) -> u8 {
+    match node_dense_of(w.pool, w.node_handle.view_of(), node) {
+        .Some(d) => world_pool.SidePortTable.get_redstone_mode(w.side_ports, d, face),
+        .None => world_pool.REDSTONE_IGNORE,
+    }
+}
+// ---------------------------------------------------------------------------
 // Card, Overclocker, Chunk, and Redstone Accessors
 // ---------------------------------------------------------------------------
 
@@ -850,6 +1162,7 @@ pub fn LaserWorld.set_card(
     clean.backoff_shift = 0u8
     w.cards[idx] = clean
     w.sensor_latched[idx] = 0u8
+    sync_face_side_port(mut w, node, face)
     w.topology_dirty = true
     push_s2c_dirty(mut w.s2c_dirty, node)
     true
@@ -899,6 +1212,7 @@ pub fn LaserWorld.remove_card(mut w: LaserWorld, node: u32, face: u8, slot: u64)
     prev.router_ep = ROUTER_EP_NONE
     w.cards[idx] = CardConfig.empty()
     w.sensor_latched[idx] = 0u8
+    sync_face_side_port(mut w, node, face)
     w.topology_dirty = true
     push_s2c_dirty(mut w.s2c_dirty, node)
     prev
@@ -1229,7 +1543,7 @@ priv fn inv_first_energy_key(inv: resource.Inventory) -> resource.ResourceKey {
 
 priv fn resolve_target(
     grid: graph.GridManager,
-    port_spatial: graph.ChunkSpatialIndex,
+    ext_port_pool: world_pool.WorldPool,
     port_sides: [[u32; 6]],
     node: u32,
     attached_face: u8,
@@ -1239,8 +1553,12 @@ priv fn resolve_target(
     let dim: i32 = grid.node_dim[nu]
     let tpos: u64 = graph.offset_pos(grid.node_pos[nu], attached_face)
     let tside: u8 = CardConfig.effective_target_side(card, attached_face)
-    let inv_id: u32 = match graph.ChunkSpatialIndex.get(port_spatial, dim, tpos) {
-        .Some(pi) => if tside < graph.DIR_COUNT { port_sides[pi.to_u64()][tside.to_u64()] } else { PORT_NONE },
+    let dp: world_pool.DimPos = dim_pos_from_packed(dim, tpos)
+    let inv_id: u32 = match world_pool.WorldPool.get_at(ext_port_pool, dp) {
+        .Some(h) => match world_pool.WorldPool.dense_of(ext_port_pool, h) {
+            .Some(pi) => if tside < graph.DIR_COUNT { port_sides[pi.to_u64()][tside.to_u64()] } else { PORT_NONE },
+            .None => PORT_NONE,
+        },
         .None => PORT_NONE,
     }
     (dim, tpos, tside, inv_id)
@@ -1551,7 +1869,7 @@ priv fn seen_contains_u32(arr: [u32; 64], len: u64, val: u32) -> bool {
 
 priv fn plan_push_targets(
     grid: graph.GridManager,
-    port_spatial: graph.ChunkSpatialIndex,
+    ext_port_pool: world_pool.WorldPool,
     port_sides: [[u32; 6]],
     cards: [CardConfig],
     filters: FilterPool,
@@ -1597,7 +1915,7 @@ priv fn plan_push_targets(
         if ins_card.enabled != 0u8 && ins_card.mode == MODE_INSERT {
             let (dd, dp, ds, dinv) = resolve_target(
                 grid,
-                port_spatial,
+                ext_port_pool,
                 port_sides,
                 cr.ep_node[ep_idx],
                 cr.ep_face[ep_idx],
@@ -1746,7 +2064,7 @@ priv fn next_backoff(cur: u8, zero_inserters: bool) -> u8 {
 
 priv fn inv_allowed_by_any_insert(
     grid: graph.GridManager,
-    port_spatial: graph.ChunkSpatialIndex,
+    ext_port_pool: world_pool.WorldPool,
     port_sides: [[u32; 6]],
     cards: [CardConfig],
     filters: FilterPool,
@@ -1765,7 +2083,7 @@ priv fn inv_allowed_by_any_insert(
         if ins_card.enabled != 0u8 && ins_card.mode == MODE_INSERT {
             let (_, _, _, sinv) = resolve_target(
                 grid,
-                port_spatial,
+                ext_port_pool,
                 port_sides,
                 cr.ep_node[ep_idx],
                 cr.ep_face[ep_idx],
@@ -1782,7 +2100,7 @@ priv fn inv_allowed_by_any_insert(
 
 priv fn pull_from_dedup_inserts(
     grid: graph.GridManager,
-    port_spatial: graph.ChunkSpatialIndex,
+    ext_port_pool: world_pool.WorldPool,
     port_sides: [[u32; 6]],
     cards: [CardConfig],
     filters: FilterPool,
@@ -1818,7 +2136,7 @@ priv fn pull_from_dedup_inserts(
         if ins_card.enabled != 0u8 && ins_card.mode == MODE_INSERT {
             let (sd, sp, ss, sinv) = resolve_target(
                 grid,
-                port_spatial,
+                ext_port_pool,
                 port_sides,
                 cr.ep_node[ep_idx],
                 cr.ep_face[ep_idx],
@@ -1850,7 +2168,7 @@ priv fn pull_from_dedup_inserts(
                 if kb != 0u64 && amt > 0i64 {
                     let rk: resource.ResourceKey = resource.key_from_bits(kb)
                     if resource.key_matches(rk, target_key, match_meta)
-                        && inv_allowed_by_any_insert(grid, port_spatial, port_sides, cards, filters, catalog, meta, cr, routes, rcnt, sinv, rk) {
+                        && inv_allowed_by_any_insert(grid, ext_port_pool, port_sides, cards, filters, catalog, meta, cr, routes, rcnt, sinv, rk) {
                         avail_sum = resource.sat_add_i64(avail_sum, amt)
                     }
                 }
@@ -1880,7 +2198,7 @@ priv fn pull_from_dedup_inserts(
             if kb != 0u64 && amt > 0i64 {
                 let rk: resource.ResourceKey = resource.key_from_bits(kb)
                 if resource.key_matches(rk, target_key, match_meta)
-                    && inv_allowed_by_any_insert(grid, port_spatial, port_sides, cards, filters, catalog, meta, cr, routes, rcnt, sinv, rk) {
+                    && inv_allowed_by_any_insert(grid, ext_port_pool, port_sides, cards, filters, catalog, meta, cr, routes, rcnt, sinv, rk) {
                     let ask: i64 = if amt < rem { amt } else { rem }
                     let fit: i64 = resource.Inventory.insert(mut invs[du], rk, ask, true)
                     if fit > 0i64 {
@@ -1991,7 +2309,7 @@ pub fn LaserWorld.step(
                         } else if w.face_ops_used[ni][fu] < budget {
                             let (_, _, _, tid) = resolve_target(
                                 w.grid,
-                                w.port_spatial,
+                                w.ext_port_pool,
                                 w.port_sides.view_of(),
                                 nu,
                                 f,
@@ -2069,7 +2387,27 @@ pub fn LaserWorld.step(
                             } else {
                                 0u8
                             }
-                            let en: u8 = if eval_rs_enabled(c.rs_mode, sig) { 1u8 } else { 0u8 }
+                            let face_off: bool = node_face_wrench_disabled(
+                                w.pool,
+                                w.node_handle.view_of(),
+                                w.side_ports,
+                                nu,
+                                f,
+                            )
+                            let face_pow: bool = w.face_rs_in[ni][f.to_u64()] > 0u8 || sig > 0u8
+                            let face_rs_ok: bool = node_face_rs_allows(
+                                w.pool,
+                                w.node_handle.view_of(),
+                                w.side_ports,
+                                nu,
+                                f,
+                                face_pow,
+                            )
+                            let en: u8 = if !face_off && face_rs_ok && eval_rs_enabled(c.rs_mode, sig) {
+                                1u8
+                            } else {
+                                0u8
+                            }
                             if w.cards[cidx].enabled != en {
                                 w.cards[cidx].enabled = en
                                 push_s2c_dirty(mut w.s2c_dirty, nu)
@@ -2145,7 +2483,7 @@ pub fn LaserWorld.step(
                                         } else {
                                             let (tdim, tpos, tside, tid) = resolve_target(
                                                 w.grid,
-                                                w.port_spatial,
+                                                w.ext_port_pool,
                                                 w.port_sides.view_of(),
                                                 nu,
                                                 f,
@@ -2182,7 +2520,7 @@ pub fn LaserWorld.step(
                                                             let ek: resource.ResourceKey = inv_first_energy_key(invs[tu])
                                                             let planned: i64 = plan_push_targets(
                                                                 w.grid,
-                                                                w.port_spatial,
+                                                                w.ext_port_pool,
                                                                 w.port_sides.view_of(),
                                                                 w.cards.view_of(),
                                                                 w.filters,
@@ -2230,7 +2568,7 @@ pub fn LaserWorld.step(
                                                                     if want > 0i64 && (!exact || want == c.extract_amt) {
                                                                         let planned: i64 = plan_push_targets(
                                                                             w.grid,
-                                                                            w.port_spatial,
+                                                                            w.ext_port_pool,
                                                                             w.port_sides.view_of(),
                                                                             w.cards.view_of(),
                                                                             w.filters,
@@ -2285,7 +2623,7 @@ pub fn LaserWorld.step(
                                                             let ek: resource.ResourceKey = inv_first_energy_key(invs[tu])
                                                             let planned: i64 = plan_push_targets(
                                                                 w.grid,
-                                                                w.port_spatial,
+                                                                w.ext_port_pool,
                                                                 w.port_sides.view_of(),
                                                                 w.cards.view_of(),
                                                                 w.filters,
@@ -2322,7 +2660,7 @@ pub fn LaserWorld.step(
                                                             let ek: resource.ResourceKey = energy_key()
                                                             moved_total += pull_from_dedup_inserts(
                                                                 w.grid,
-                                                                w.port_spatial,
+                                                                w.ext_port_pool,
                                                                 w.port_sides.view_of(),
                                                                 w.cards.view_of(),
                                                                 w.filters,
@@ -2368,7 +2706,7 @@ pub fn LaserWorld.step(
                                                                                     let ask: i64 = if invs[tu].amounts[si] < push_w { invs[tu].amounts[si] } else { push_w }
                                                                                     let planned: i64 = plan_push_targets(
                                                                                         w.grid,
-                                                                                        w.port_spatial,
+                                                                                        w.ext_port_pool,
                                                                                         w.port_sides.view_of(),
                                                                                         w.cards.view_of(),
                                                                                         w.filters,
@@ -2410,7 +2748,7 @@ pub fn LaserWorld.step(
                                                                         let pull_w: i64 = if def < c.extract_amt { def } else { c.extract_amt }
                                                                         moved_total = pull_from_dedup_inserts(
                                                                             w.grid,
-                                                                            w.port_spatial,
+                                                                            w.ext_port_pool,
                                                                             w.port_sides.view_of(),
                                                                             w.cards.view_of(),
                                                                             w.filters,
@@ -2444,7 +2782,7 @@ pub fn LaserWorld.step(
                                                                 if ic.enabled != 0u8 && ic.mode == MODE_INSERT {
                                                                     let (sd, sp, ss, sinv) = resolve_target(
                                                                         w.grid,
-                                                                        w.port_spatial,
+                                                                        w.ext_port_pool,
                                                                         w.port_sides.view_of(),
                                                                         w.routers[dom].comps[cu].ep_node[ep_i],
                                                                         w.routers[dom].comps[cu].ep_face[ep_i],
@@ -2562,7 +2900,7 @@ pub fn LaserWorld.step(
                             )
                             let (tdim, tpos, tside, tid) = resolve_target(
                                 w.grid,
-                                w.port_spatial,
+                                w.ext_port_pool,
                                 w.port_sides.view_of(),
                                 pnode,
                                 pface,
@@ -2572,7 +2910,7 @@ pub fn LaserWorld.step(
                             let ek: resource.ResourceKey = energy_key()
                             let planned: i64 = plan_push_targets(
                                 w.grid,
-                                w.port_spatial,
+                                w.ext_port_pool,
                                 w.port_sides.view_of(),
                                 w.cards.view_of(),
                                 w.filters,
@@ -2865,4 +3203,1393 @@ pub fn decode_world(raw: [u8]) -> Option<LaserWorld> {
     }
     w.topology_dirty = true
     .Some(move w)
+}
+
+// ---------------------------------------------------------------------------
+// Live World Transfer Step (`needs { marrow.World }`, `meta_id` Preserving)
+// ---------------------------------------------------------------------------
+
+priv const LIVE_STORAGE_LIST_CAP: u64 = 64u64
+
+priv fn live_count_exact_key(stacks: [resource.ResourceStack], count: u32, key: resource.ResourceKey, match_meta: bool) -> i64 {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    let n: u64 = count.to_u64()
+    while i < n && i < stacks.len() {
+        let st: resource.ResourceStack = stacks[i]
+        if !resource.stack_is_empty(st) && resource.key_matches(st.key, key, match_meta) {
+            total = resource.sat_add_i64(total, st.amount)
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn live_used_lookup(
+    dims: [i32; 64],
+    poss: [u64; 64],
+    sides: [u8; 64],
+    amts: [i64; 64],
+    len: u64,
+    dim: i32,
+    pos: u64,
+    side: u8,
+) -> i64 {
+    let i: u64 = 0u64
+    while i < len {
+        if dims[i] == dim && poss[i] == pos && sides[i] == side {
+            return amts[i]
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+priv fn live_used_add(
+    mut dims: [i32; 64],
+    mut poss: [u64; 64],
+    mut sides: [u8; 64],
+    mut amts: [i64; 64],
+    len: u64,
+    dim: i32,
+    pos: u64,
+    side: u8,
+    delta: i64,
+) -> u64 {
+    let i: u64 = 0u64
+    while i < len {
+        if dims[i] == dim && poss[i] == pos && sides[i] == side {
+            amts[i] = resource.sat_add_i64(amts[i], delta)
+            return len
+        }
+        i += 1u64
+    }
+    if len < MAX_PLANNED_ROUTES {
+        dims[len] = dim
+        poss[len] = pos
+        sides[len] = side
+        amts[len] = delta
+        len + 1u64
+    } else {
+        len
+    }
+}
+
+priv fn live_plan_push_targets(
+    w: LaserWorld,
+    meta: resource.MetaStore,
+    dom: u64,
+    cu: u64,
+    src_dim: i32,
+    src_pos: u64,
+    src_side: u8,
+    rr_mode: u8,
+    rk: resource.ResourceKey,
+    want: i64,
+    routes: [u32; 64],
+    rcnt: u64,
+    mut plan_dim: [i32; 64],
+    mut plan_pos: [u64; 64],
+    mut plan_side: [u8; 64],
+    mut plan_amt: [i64; 64],
+) -> i64 needs { marrow.World } {
+    let clear_n: u64 = if rcnt < MAX_PLANNED_ROUTES { rcnt } else { MAX_PLANNED_ROUTES }
+    let ci: u64 = 0u64
+    while ci < clear_n {
+        plan_amt[ci] = 0i64
+        ci += 1u64
+    }
+    if want <= 0i64 || clear_n == 0u64 {
+        return 0i64
+    }
+    let rem: i64 = want
+    let used_dim: [i32; 64] = [0i32; 64]
+    let used_pos: [u64; 64] = [0u64; 64]
+    let used_side: [u8; 64] = [0u8; 64]
+    let used_amt: [i64; 64] = [0i64; 64]
+    let used_len: u64 = 0u64
+    let enforced_checked: bool = false
+    let dst_list: [resource.ResourceStack; 64] = [resource.stack_empty(); 64]
+
+    let ri: u64 = 0u64
+    while ri < clear_n && rem > 0i64 {
+        let ep_idx: u64 = routes[ri].to_u64()
+        let ins_node: u32 = w.routers[dom].comps[cu].ep_node[ep_idx]
+        let ins_face: u8 = w.routers[dom].comps[cu].ep_face[ep_idx]
+        let ins_cidx: u64 = w.routers[dom].comps[cu].ep_card_idx[ep_idx].to_u64()
+        let ins_card: CardConfig = w.cards[ins_cidx]
+        if ins_card.enabled != 0u8
+            && ins_card.mode == MODE_INSERT
+            && !LaserWorld.is_face_wrench_disabled(w, ins_node, ins_face)
+        {
+            let inu: u64 = ins_node.to_u64()
+            let ddim: i32 = w.grid.node_dim[inu]
+            let dpos: u64 = graph.offset_pos(w.grid.node_pos[inu], ins_face)
+            let dside: u8 = CardConfig.effective_target_side(ins_card, ins_face)
+            let is_self: bool = ddim == src_dim && dpos == src_pos && dside == src_side
+            // Hopper-proof guard: never push into another LaserIO block's private card slots.
+            if !is_self && LaserWorld.node_at(w, ddim, dpos).is_none() {
+                if FilterPool.matches(w.filters, ins_card.filter_id, rk, w.catalog, meta) {
+                    let (dx, dy, dz) = graph.unpack_pos(dpos)
+                    let prev_used: i64 = live_used_lookup(used_dim, used_pos, used_side, used_amt, used_len, ddim, dpos, dside)
+                    let cap_limit: i64 = rem
+                    if ins_card.filter_id != FILTER_NONE_ID && ins_card.filter_id.to_u64() < w.filters.items.len() {
+                        let fiu: u64 = ins_card.filter_id.to_u64()
+                        if w.filters.items[fiu].kind == FILTER_COUNT {
+                            let target: i64 = FilterDef.count_target(w.filters.items[fiu], rk)
+                            if target < 0i64 {
+                                cap_limit = 0i64
+                            } else {
+                                let dn: u32 = marrow.World.storage_list(ddim, dx, dy, dz, dside, mut dst_list)
+                                let had: i64 = live_count_exact_key(dst_list, dn, rk, w.filters.items[fiu].match_meta)
+                                let total_had: i64 = resource.sat_add_i64(had, prev_used)
+                                cap_limit = if target > total_had { target - total_had } else { 0i64 }
+                            }
+                        }
+                    }
+                    let ask: i64 = if rem < cap_limit { rem } else { cap_limit }
+                    if ask > 0i64 {
+                        let probe: i64 = resource.sat_add_i64(prev_used, ask)
+                        let sim: marrow.TransferResult = marrow.World.storage_transfer(ddim, dx, dy, dz, dside, rk, probe, true)
+                        let alloc: i64 = if sim.moved > prev_used { sim.moved - prev_used } else { 0i64 }
+                        if alloc > ask {
+                            alloc = ask
+                        }
+                        if alloc > 0i64 {
+                            plan_dim[ri] = ddim
+                            plan_pos[ri] = dpos
+                            plan_side[ri] = dside
+                            plan_amt[ri] = alloc
+                            used_len = live_used_add(mut used_dim, mut used_pos, mut used_side, mut used_amt, used_len, ddim, dpos, dside, alloc)
+                            rem -= alloc
+                        }
+                    }
+                }
+                if rr_mode == RR_ENFORCED && !enforced_checked {
+                    enforced_checked = true
+                    break
+                }
+            }
+        }
+        ri += 1u64
+    }
+    want - rem
+}
+
+/// Steps one server tick against the live `marrow.World` service using `storage_list` and
+/// two-phase `storage_transfer(..., simulate = true -> false)`.
+///
+/// Preserves the full 32-bit `meta_id` (`ResourceKey.meta_hash`) on every transferred stack
+/// so enchanted, damaged, or renamed items retain identical metadata. Enforces the
+/// hopper-proof guard (never reads or writes another LaserIO block's private card slots) and
+/// honors `SidePortTable.is_wrench_disabled` independently of redstone mode.
+pub fn LaserWorld.step_live(mut w: LaserWorld, meta: resource.MetaStore) -> StepStats needs { marrow.World } {
+    let stats: StepStats = StepStats {
+        rebuilt: false,
+        redstone_faces_changed: 0u32,
+        sensors_evaluated: 0u32,
+        transfers_done: 0u32,
+        empty_channel_skips: 0u32,
+        units_moved: 0i64,
+    }
+    w.s2c_dirty.clear()
+
+    if LaserWorld.rebuild_if_dirty(mut w) {
+        stats.rebuilt = true
+    }
+
+    let slots: u64 = graph.GridManager.slot_count(w.grid).to_u64()
+
+    // Phase 2A: Sample world redstone inputs & redstone/sensor cards.
+    graph.RedstoneNet.clear_inputs(mut w.rs_net)
+    let sensor_buf: [resource.ResourceStack; 64] = [resource.stack_empty(); 64]
+    let ni: u64 = 0u64
+    while ni < slots {
+        let nu: u32 = ni.to_u32()
+        w.face_rs_changed[ni] = 0u8
+        let base: u32 = w.node_card_base[ni]
+        if base != NODE_NONE && graph.GridManager.is_node_loaded(w.grid, nu) {
+            let ndim: i32 = w.grid.node_dim[ni]
+            let npos: u64 = w.grid.node_pos[ni]
+            let bu: u64 = base.to_u64()
+            let node_max: [u8; 16] = [0u8; 16]
+            let out_face_mask: u8 = 0u8
+            let f: u8 = 0u8
+            while f < graph.DIR_COUNT {
+                w.face_ops_used[ni][f.to_u64()] = 0u8
+                let apos: u64 = graph.offset_pos(npos, f)
+                let (ax, ay, az) = graph.unpack_pos(apos)
+                let world_rs: u8 = marrow.World.redstone_get(ndim, ax, ay, az) & 0x0Fu8
+                w.face_rs_in[ni][f.to_u64()] = world_rs
+                let fbase: u64 = bu + f.to_u64() * SLOTS_PER_FACE
+                let s: u64 = 0u64
+                while s < SLOTS_PER_FACE {
+                    let c: CardConfig = w.cards[fbase + s]
+                    if c.kind == CARD_REDSTONE && c.mode == RS_CARD_OUTPUT {
+                        let eff: u8 = CardConfig.effective_redstone_face(c, f)
+                        out_face_mask = out_face_mask | (1u8 << eff)
+                    }
+                    s += 1u64
+                }
+                f += 1u8
+            }
+            f = 0u8
+            while f < graph.DIR_COUNT {
+                let fu: u64 = f.to_u64()
+                let budget: u8 = node_ops_per_tick(w.face_overclockers[ni][fu])
+                let fbase: u64 = bu + fu * SLOTS_PER_FACE
+                let s: u64 = 0u64
+                while s < SLOTS_PER_FACE {
+                    let cidx: u64 = fbase + s
+                    let c: CardConfig = w.cards[cidx]
+                    if c.kind == CARD_REDSTONE && c.mode == RS_CARD_INPUT {
+                        let eff: u8 = CardConfig.effective_redstone_face(c, f)
+                        if (out_face_mask & (1u8 << eff)) == 0u8 {
+                            let raw_sig: u8 = if card_rs_comparator(c) {
+                                w.face_rs_comp[ni][eff.to_u64()]
+                            } else {
+                                w.face_rs_in[ni][eff.to_u64()]
+                            }
+                            let sig: u8 = apply_rs_threshold(raw_sig, c.rs_threshold)
+                            let ch: u64 = c.rs_channel.to_u64()
+                            if sig > node_max[ch] {
+                                node_max[ch] = sig
+                            }
+                        }
+                    } else if !CardConfig.is_empty(c) && c.kind != CARD_REDSTONE && c.mode == MODE_SENSOR {
+                        if c.sleep_rem > 0u16 {
+                            w.cards[cidx].sleep_rem = c.sleep_rem - 1u16
+                        } else if w.face_ops_used[ni][fu] < budget {
+                            let tpos: u64 = graph.offset_pos(npos, f)
+                            let tside: u8 = CardConfig.effective_target_side(c, f)
+                            let (tx, ty, tz) = graph.unpack_pos(tpos)
+                            let matched: bool = false
+                            if LaserWorld.node_at(w, ndim, tpos).is_none() {
+                                let sn: u32 = marrow.World.storage_list(ndim, tx, ty, tz, tside, mut sensor_buf)
+                                let si: u64 = 0u64
+                                while si < sn.to_u64() && !matched {
+                                    let st: resource.ResourceStack = sensor_buf[si]
+                                    if !resource.stack_is_empty(st)
+                                        && key_matches_card_domain(c.kind, st.key)
+                                        && FilterPool.matches(w.filters, c.filter_id, st.key, w.catalog, meta)
+                                    {
+                                        matched = true
+                                    }
+                                    si += 1u64
+                                }
+                            }
+                            w.sensor_latched[cidx] = if matched { RS_MAX_STRENGTH } else { 0u8 }
+                            w.cards[cidx].sleep_rem = if c.tick_speed > 0u16 { c.tick_speed - 1u16 } else { 0u16 }
+                            w.face_ops_used[ni][fu] += 1u8
+                            stats.sensors_evaluated += 1u32
+                        }
+                        let latched: u8 = w.sensor_latched[cidx]
+                        let ch: u64 = c.rs_channel.to_u64()
+                        if latched > node_max[ch] {
+                            node_max[ch] = latched
+                        }
+                    }
+                    s += 1u64
+                }
+                f += 1u8
+            }
+            let ch: u8 = 0u8
+            while ch < CHANNEL_COUNT {
+                let v: u8 = node_max[ch.to_u64()]
+                if v > 0u8 {
+                    graph.RedstoneNet.set_input(mut w.rs_net, nu, ch, v)
+                }
+                ch += 1u8
+            }
+        }
+        ni += 1u64
+    }
+
+    // Phase 2B: Evaluate component redstone bus and update card enable gates.
+    graph.RedstoneNet.evaluate(mut w.rs_net, w.grid.csr)
+    ni = 0u64
+    while ni < slots {
+        let nu: u32 = ni.to_u32()
+        let base: u32 = w.node_card_base[ni]
+        if base != NODE_NONE && graph.GridManager.is_node_loaded(w.grid, nu) {
+            let cid: u32 = graph.GridManager.component_of(w.grid, nu)
+            let bu: u64 = base.to_u64()
+            let new_out: [u8; 6] = [0u8; 6]
+            let f: u8 = 0u8
+            while f < graph.DIR_COUNT {
+                let fbase: u64 = bu + f.to_u64() * SLOTS_PER_FACE
+                let face_off: bool = node_face_wrench_disabled(w.pool, w.node_handle.view_of(), w.side_ports, nu, f)
+                let s: u64 = 0u64
+                while s < SLOTS_PER_FACE {
+                    let cidx: u64 = fbase + s
+                    let c: CardConfig = w.cards[cidx]
+                    if !CardConfig.is_empty(c) {
+                        if c.kind == CARD_REDSTONE {
+                            if c.mode == RS_CARD_OUTPUT && cid != graph.COMP_NONE {
+                                let raw_s: u8 = graph.RedstoneNet.read_component(w.rs_net, cid, c.rs_channel)
+                                let val: u8 = apply_rs_output_logic(card_rs_output_logic(c), raw_s)
+                                let strong: bool = card_rs_strong(c)
+                                let eff: u64 = CardConfig.effective_redstone_face(c, f).to_u64()
+                                let prev: u8 = new_out[eff]
+                                let prev_v: u8 = prev & 0x0Fu8
+                                let prev_st: bool = (prev & 0x10u8) != 0u8
+                                if val > prev_v || (val == prev_v && strong && !prev_st) {
+                                    let bit: u8 = if strong && val > 0u8 { 0x10u8 } else { 0u8 }
+                                    new_out[eff] = (val & 0x0Fu8) | bit
+                                }
+                            }
+                        } else if c.mode == MODE_SENSOR {
+                            w.cards[cidx].enabled = if face_off { 0u8 } else { 1u8 }
+                        } else {
+                            let sig: u8 = if cid != graph.COMP_NONE {
+                                graph.RedstoneNet.read_component(w.rs_net, cid, c.rs_channel)
+                            } else {
+                                0u8
+                            }
+                            let face_pow: bool = w.face_rs_in[ni][f.to_u64()] > 0u8 || sig > 0u8
+                            let face_rs_ok: bool = node_face_rs_allows(
+                                w.pool, w.node_handle.view_of(), w.side_ports, nu, f, face_pow,
+                            )
+                            let en: u8 = if !face_off && face_rs_ok && eval_rs_enabled(c.rs_mode, sig) {
+                                1u8
+                            } else {
+                                0u8
+                            }
+                            if w.cards[cidx].enabled != en {
+                                w.cards[cidx].enabled = en
+                                push_s2c_dirty(mut w.s2c_dirty, nu)
+                            }
+                        }
+                    }
+                    s += 1u64
+                }
+                f += 1u8
+            }
+            let ch_mask: u8 = 0u8
+            let (nx, ny, nz) = graph.unpack_pos(w.grid.node_pos[ni])
+            let ndim: i32 = w.grid.node_dim[ni]
+            f = 0u8
+            while f < graph.DIR_COUNT {
+                let fu: u64 = f.to_u64()
+                if w.face_rs_out[ni][fu] != new_out[fu] {
+                    w.face_rs_out[ni][fu] = new_out[fu]
+                    ch_mask = ch_mask | (1u8 << f)
+                    stats.redstone_faces_changed += 1u32
+                    marrow.World.redstone_set(ndim, nx, ny, nz, new_out[fu] & 0x0Fu8)
+                }
+                f += 1u8
+            }
+            w.face_rs_changed[ni] = ch_mask
+        }
+        ni += 1u64
+    }
+
+    // Phase 3: Active Extract and Stock routing over `marrow.World.storage_list` / `storage_transfer`.
+    let routes: [u32; 64] = [0u32; 64]
+    let plan_dim: [i32; 64] = [0i32; 64]
+    let plan_pos: [u64; 64] = [0u64; 64]
+    let plan_side: [u8; 64] = [0u8; 64]
+    let plan_amt: [i64; 64] = [0i64; 64]
+    let src_buf: [resource.ResourceStack; 64] = [resource.stack_empty(); 64]
+
+    ni = 0u64
+    while ni < slots {
+        let nu: u32 = ni.to_u32()
+        let base: u32 = w.node_card_base[ni]
+        if base != NODE_NONE && graph.GridManager.is_node_loaded(w.grid, nu) {
+            let cid: u32 = graph.GridManager.component_of(w.grid, nu)
+            if cid != graph.COMP_NONE {
+                let cu: u64 = cid.to_u64()
+                let bu: u64 = base.to_u64()
+                let sdim: i32 = w.grid.node_dim[ni]
+                let npos: u64 = w.grid.node_pos[ni]
+                let f: u8 = 0u8
+                while f < graph.DIR_COUNT {
+                    let fu: u64 = f.to_u64()
+                    let budget: u8 = node_ops_per_tick(w.face_overclockers[ni][fu])
+                    let fbase: u64 = bu + fu * SLOTS_PER_FACE
+                    let start_s: u64 = w.face_scan_slot[ni][fu].to_u64() % SLOTS_PER_FACE
+                    let last_serviced: u64 = start_s
+                    let serviced_any: bool = false
+                    let step_s: u64 = 0u64
+                    while step_s < SLOTS_PER_FACE {
+                        let s: u64 = (start_s + step_s) % SLOTS_PER_FACE
+                        let cidx: u64 = fbase + s
+                        let c: CardConfig = w.cards[cidx]
+                        if !CardConfig.is_empty(c)
+                            && (c.mode == MODE_EXTRACT || c.mode == MODE_STOCK)
+                            && c.kind != CARD_REDSTONE
+                        {
+                            if c.sleep_rem > 0u16 {
+                                w.cards[cidx].sleep_rem = c.sleep_rem - 1u16
+                            } else if c.enabled != 0u8
+                                && !LaserWorld.is_face_wrench_disabled(w, nu, f)
+                                && w.face_ops_used[ni][fu] < budget
+                            {
+                                match card_kind_domain(c.kind) {
+                                    .Some(dom) => {
+                                        let ep_idx: u32 = c.router_ep
+                                        let ch_u: u64 = c.channel.to_u64()
+                                        let ch_lo: u32 = w.routers[dom].comps[cu].router.chan_ptr[ch_u]
+                                        let ch_hi: u32 = w.routers[dom].comps[cu].router.chan_ptr[ch_u + 1u64]
+                                        if ch_lo == ch_hi || ep_idx == ROUTER_EP_NONE {
+                                            let nb: u8 = next_backoff(c.backoff_shift, true)
+                                            w.cards[cidx].backoff_shift = nb
+                                            w.cards[cidx].sleep_rem = schedule_idle_delay(c.tick_speed, nb, true)
+                                            stats.empty_channel_skips += 1u32
+                                        } else {
+                                            let tpos: u64 = graph.offset_pos(npos, f)
+                                            let tside: u8 = CardConfig.effective_target_side(c, f)
+                                            let (tx, ty, tz) = graph.unpack_pos(tpos)
+                                            let moved_total: i64 = 0i64
+                                            let exact: bool = card_exact(c)
+                                            if LaserWorld.node_at(w, sdim, tpos).is_none() {
+                                                let rcnt: u64 = collect_routes_for_channel(
+                                                    w.grid,
+                                                    mut w.routers[dom].comps[cu],
+                                                    ep_idx,
+                                                    sdim,
+                                                    npos,
+                                                    if c.mode == MODE_EXTRACT { c.round_robin } else { RR_FALSE },
+                                                    c.rr_cursor,
+                                                    mut routes,
+                                                )
+                                                if rcnt == 0u64 {
+                                                    let nb: u8 = next_backoff(c.backoff_shift, true)
+                                                    w.cards[cidx].backoff_shift = nb
+                                                    w.cards[cidx].sleep_rem = schedule_idle_delay(c.tick_speed, nb, true)
+                                                    stats.empty_channel_skips += 1u32
+                                                } else if c.mode == MODE_EXTRACT {
+                                                    w.inv_scan_count += 1u64
+                                                    let sn: u32 = marrow.World.storage_list(sdim, tx, ty, tz, tside, mut src_buf)
+                                                    let sn64: u64 = sn.to_u64()
+                                                    let rstart: u64 = if sn64 > 0u64 { c.resume_slot.to_u64() % sn64 } else { 0u64 }
+                                                    let si: u64 = 0u64
+                                                    while si < sn64 && si < LIVE_STORAGE_LIST_CAP && moved_total == 0i64 {
+                                                        let idx_s: u64 = (rstart + si) % sn64
+                                                        let st: resource.ResourceStack = src_buf[idx_s]
+                                                        let rk: resource.ResourceKey = st.key
+                                                        if !resource.stack_is_empty(st)
+                                                            && key_matches_card_domain(c.kind, rk)
+                                                            && FilterPool.matches(w.filters, c.filter_id, rk, w.catalog, meta)
+                                                        {
+                                                            // Preserve exact `meta_id` (`resource.key_meta_hash(rk)`).
+                                                            let avail: i64 = live_count_exact_key(src_buf, sn, rk, true)
+                                                            let want0: i64 = if avail < c.extract_amt { avail } else { c.extract_amt }
+                                                            let sim_ext: marrow.TransferResult = marrow.World.storage_transfer(
+                                                                sdim, tx, ty, tz, tside, rk, -want0, true,
+                                                            )
+                                                            let can_ext: i64 = if sim_ext.moved < 0i64 { -sim_ext.moved } else { 0i64 }
+                                                            let want: i64 = if can_ext < want0 { can_ext } else { want0 }
+                                                            if want > 0i64 && (!exact || want == c.extract_amt) {
+                                                                let planned: i64 = live_plan_push_targets(
+                                                                    w, meta, dom, cu, sdim, tpos, tside,
+                                                                    c.round_robin, rk, want, routes, rcnt,
+                                                                    mut plan_dim, mut plan_pos, mut plan_side, mut plan_amt,
+                                                                )
+                                                                if planned > 0i64 && (!exact || planned == c.extract_amt) {
+                                                                    let taken: marrow.TransferResult = marrow.World.storage_transfer(
+                                                                        sdim, tx, ty, tz, tside, rk, -planned, false,
+                                                                    )
+                                                                    let to_send: i64 = if taken.moved < 0i64 { -taken.moved } else { 0i64 }
+                                                                    let delivered: i64 = 0i64
+                                                                    let ri: u64 = 0u64
+                                                                    while ri < rcnt && ri < MAX_PLANNED_ROUTES && to_send > 0i64 {
+                                                                        let pa: i64 = plan_amt[ri]
+                                                                        if pa > 0i64 {
+                                                                            let ask: i64 = if pa < to_send { pa } else { to_send }
+                                                                            let (dx, dy, dz) = graph.unpack_pos(plan_pos[ri])
+                                                                            let put: marrow.TransferResult = marrow.World.storage_transfer(
+                                                                                plan_dim[ri], dx, dy, dz, plan_side[ri], rk, ask, false,
+                                                                            )
+                                                                            if put.moved > 0i64 {
+                                                                                delivered = resource.sat_add_i64(delivered, put.moved)
+                                                                                to_send -= put.moved
+                                                                            }
+                                                                        }
+                                                                        ri += 1u64
+                                                                    }
+                                                                    if to_send > 0i64 {
+                                                                        let _: marrow.TransferResult = marrow.World.storage_transfer(
+                                                                            sdim, tx, ty, tz, tside, rk, to_send, false,
+                                                                        )
+                                                                    }
+                                                                    moved_total = delivered
+                                                                    if moved_total > 0i64 {
+                                                                        w.cards[cidx].resume_slot = idx_s.to_u32()
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        si += 1u64
+                                                    }
+                                                } else if c.mode == MODE_STOCK
+                                                    && c.filter_id != FILTER_NONE_ID
+                                                    && c.filter_id.to_u64() < w.filters.items.len()
+                                                {
+                                                    let fiu: u64 = c.filter_id.to_u64()
+                                                    let match_meta: bool = w.filters.items[fiu].match_meta
+                                                    let dn: u32 = marrow.World.storage_list(sdim, tx, ty, tz, tside, mut src_buf)
+                                                    let fs: u64 = 0u64
+                                                    while fs < FILTER_SLOT_COUNT && moved_total == 0i64 {
+                                                        let fentry: FilterSlotEntry = w.filters.items[fiu].slots[fs]
+                                                        if !resource.key_is_empty(fentry.key) && fentry.amount > 0i64 {
+                                                            let have: i64 = live_count_exact_key(src_buf, dn, fentry.key, match_meta)
+                                                            if have < fentry.amount {
+                                                                let deficit: i64 = fentry.amount - have
+                                                                let want: i64 = if deficit < c.extract_amt { deficit } else { c.extract_amt }
+                                                                let ri: u64 = 0u64
+                                                                while ri < rcnt && moved_total == 0i64 {
+                                                                    let ep_i: u64 = routes[ri].to_u64()
+                                                                    let pnode: u32 = w.routers[dom].comps[cu].ep_node[ep_i]
+                                                                    let pface: u8 = w.routers[dom].comps[cu].ep_face[ep_i]
+                                                                    let ic: CardConfig = w.cards[w.routers[dom].comps[cu].ep_card_idx[ep_i].to_u64()]
+                                                                    if ic.enabled != 0u8 && ic.mode == MODE_INSERT && !LaserWorld.is_face_wrench_disabled(w, pnode, pface) {
+                                                                        let pdim: i32 = w.grid.node_dim[pnode.to_u64()]
+                                                                        let ppos: u64 = graph.offset_pos(w.grid.node_pos[pnode.to_u64()], pface)
+                                                                        let pside: u8 = CardConfig.effective_target_side(ic, pface)
+                                                                        if !(pdim == sdim && ppos == tpos && pside == tside)
+                                                                            && LaserWorld.node_at(w, pdim, ppos).is_none()
+                                                                        {
+                                                                            let (px, py, pz) = graph.unpack_pos(ppos)
+                                                                            let pbuf: [resource.ResourceStack; 64] = [resource.stack_empty(); 64]
+                                                                            let pn: u32 = marrow.World.storage_list(pdim, px, py, pz, pside, mut pbuf)
+                                                                            let pi: u64 = 0u64
+                                                                            while pi < pn.to_u64() && moved_total == 0i64 {
+                                                                                let cand: resource.ResourceStack = pbuf[pi]
+                                                                                if !resource.stack_is_empty(cand)
+                                                                                    && resource.key_matches(cand.key, fentry.key, match_meta)
+                                                                                    && FilterPool.matches(w.filters, ic.filter_id, cand.key, w.catalog, meta)
+                                                                                {
+                                                                                    let ask: i64 = if cand.amount < want { cand.amount } else { want }
+                                                                                    let sim_in: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, cand.key, ask, true)
+                                                                                    if sim_in.moved > 0i64 && (!exact || sim_in.moved == want) {
+                                                                                        let ext: marrow.TransferResult = marrow.World.storage_transfer(pdim, px, py, pz, pside, cand.key, -sim_in.moved, false)
+                                                                                        let got: i64 = if ext.moved < 0i64 { -ext.moved } else { 0i64 }
+                                                                                        if got > 0i64 {
+                                                                                            let ins: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, cand.key, got, false)
+                                                                                            if ins.moved < got {
+                                                                                                let _: marrow.TransferResult = marrow.World.storage_transfer(pdim, px, py, pz, pside, cand.key, got - ins.moved, false)
+                                                                                            }
+                                                                                            moved_total = ins.moved
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                                pi += 1u64
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    ri += 1u64
+                                                                }
+                                                            }
+                                                        }
+                                                        fs += 1u64
+                                                    }
+                                                }
+                                            }
+                                            if moved_total > 0i64 {
+                                                w.cards[cidx].backoff_shift = 0u8
+                                                w.cards[cidx].sleep_rem = if c.tick_speed > 0u16 { c.tick_speed - 1u16 } else { 0u16 }
+                                                if c.mode == MODE_EXTRACT && c.round_robin != RR_FALSE {
+                                                    let next_c: u32 = wrap_inc_u32(c.rr_cursor)
+                                                    w.cards[cidx].rr_cursor = next_c
+                                                    if ep_idx.to_u64() < w.routers[dom].comps[cu].router.rr_cursor.len() {
+                                                        w.routers[dom].comps[cu].router.rr_cursor[ep_idx.to_u64()] = next_c
+                                                    }
+                                                }
+                                                w.face_ops_used[ni][fu] += 1u8
+                                                stats.transfers_done += 1u32
+                                                stats.units_moved = resource.sat_add_i64(stats.units_moved, moved_total)
+                                                last_serviced = s
+                                                serviced_any = true
+                                            } else if w.cards[cidx].sleep_rem == 0u16 {
+                                                let nb: u8 = next_backoff(c.backoff_shift, false)
+                                                w.cards[cidx].backoff_shift = nb
+                                                w.cards[cidx].sleep_rem = schedule_idle_delay(c.tick_speed, nb, false)
+                                            }
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        step_s += 1u64
+                    }
+                    if serviced_any {
+                        w.face_scan_slot[ni][fu] = ((last_serviced + 1u64) % SLOTS_PER_FACE).to_u8()
+                    }
+                    f += 1u8
+                }
+            }
+        }
+        ni += 1u64
+    }
+
+    // Phase 4: Flush queued direct energy push-through transfers.
+    let pi: u64 = 0u64
+    while pi < w.push_nodes.len() {
+        let pnode: u32 = w.push_nodes[pi]
+        let pface: u8 = w.push_faces[pi]
+        let pamt: i64 = w.push_amounts[pi]
+        if pamt > 0i64 && LaserWorld.is_loaded(w, pnode) && pface < graph.DIR_COUNT {
+            let cid: u32 = graph.GridManager.component_of(w.grid, pnode)
+            let base: u32 = w.node_card_base[pnode.to_u64()]
+            if cid != graph.COMP_NONE && base != NODE_NONE {
+                let cu: u64 = cid.to_u64()
+                let rem: i64 = pamt
+                let fbase: u64 = base.to_u64() + pface.to_u64() * SLOTS_PER_FACE
+                let s: u64 = 0u64
+                while s < SLOTS_PER_FACE && rem > 0i64 {
+                    let c: CardConfig = w.cards[fbase + s]
+                    if c.kind == CARD_ENERGY && c.mode == MODE_EXTRACT && c.enabled != 0u8 && c.router_ep != ROUTER_EP_NONE {
+                        let nu64: u64 = pnode.to_u64()
+                        let rcnt: u64 = collect_routes_for_channel(
+                            w.grid, mut w.routers[DOMAIN_ENERGY].comps[cu], c.router_ep,
+                            w.grid.node_dim[nu64], w.grid.node_pos[nu64], c.round_robin, c.rr_cursor, mut routes,
+                        )
+                        let sdim: i32 = w.grid.node_dim[nu64]
+                        let spos: u64 = graph.offset_pos(w.grid.node_pos[nu64], pface)
+                        let sside: u8 = CardConfig.effective_target_side(c, pface)
+                        let ask: i64 = if rem < c.extract_amt { rem } else { c.extract_amt }
+                        let ek: resource.ResourceKey = energy_key()
+                        let planned: i64 = live_plan_push_targets(
+                            w, meta, DOMAIN_ENERGY, cu, sdim, spos, sside,
+                            c.round_robin, ek, ask, routes, rcnt,
+                            mut plan_dim, mut plan_pos, mut plan_side, mut plan_amt,
+                        )
+                        if planned > 0i64 {
+                            let ri: u64 = 0u64
+                            while ri < rcnt && ri < MAX_PLANNED_ROUTES && rem > 0i64 {
+                                let pa: i64 = plan_amt[ri]
+                                if pa > 0i64 {
+                                    let send: i64 = if pa < rem { pa } else { rem }
+                                    let (dx, dy, dz) = graph.unpack_pos(plan_pos[ri])
+                                    let put: marrow.TransferResult = marrow.World.storage_transfer(
+                                        plan_dim[ri], dx, dy, dz, plan_side[ri], ek, send, false,
+                                    )
+                                    if put.moved > 0i64 {
+                                        rem -= put.moved
+                                        stats.units_moved = resource.sat_add_i64(stats.units_moved, put.moved)
+                                        stats.transfers_done += 1u32
+                                    }
+                                }
+                                ri += 1u64
+                            }
+                        }
+                    }
+                    s += 1u64
+                }
+            }
+        }
+        pi += 1u64
+    }
+    w.push_nodes.clear()
+    w.push_faces.clear()
+    w.push_amounts.clear()
+
+    w.tick_count += 1u64
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// Phase 7: Tagged `MTLV` v1 Persistence (`save.SaveWriter` / `SaveReader`)
+// ---------------------------------------------------------------------------
+
+priv const MTLV_TAG_MAX_FE_TICK: u16 = 1u16
+priv const MTLV_TAG_TICK_COUNT: u16 = 2u16
+priv const MTLV_TAG_NODE: u16 = 10u16
+priv const MTLV_TAG_LINK: u16 = 11u16
+priv const MTLV_TAG_FILTER: u16 = 12u16
+
+priv const MTLV_NODE_DIM: u16 = 1u16
+priv const MTLV_NODE_POS: u16 = 2u16
+priv const MTLV_NODE_KIND: u16 = 3u16
+priv const MTLV_NODE_STATE: u16 = 4u16
+priv const MTLV_NODE_WRENCH_ALPHA: u16 = 5u16
+priv const MTLV_NODE_LOADED: u16 = 6u16
+priv const MTLV_NODE_COLOR: u16 = 7u16
+priv const MTLV_NODE_ADV_PARTNER: u16 = 8u16
+priv const MTLV_NODE_FACE_OC: u16 = 9u16
+priv const MTLV_NODE_FACE_RS_OUT: u16 = 10u16
+priv const MTLV_NODE_CARD: u16 = 11u16
+priv const MTLV_NODE_SIDE_PORT: u16 = 12u16
+
+priv const MTLV_CARD_SLOT: u16 = 1u16
+priv const MTLV_CARD_DATA: u16 = 2u16
+
+priv const MTLV_PORT_FACE: u16 = 1u16
+priv const MTLV_PORT_MODE: u16 = 2u16
+priv const MTLV_PORT_KIND_MASK: u16 = 3u16
+priv const MTLV_PORT_CHANNEL: u16 = 4u16
+priv const MTLV_PORT_WRENCH_DIS: u16 = 5u16
+priv const MTLV_PORT_RS_MODE: u16 = 6u16
+
+priv const MTLV_LINK_A: u16 = 1u16
+priv const MTLV_LINK_B: u16 = 2u16
+priv const MTLV_LINK_FLAGS: u16 = 3u16
+
+priv const MTLV_FLT_ID: u16 = 1u16
+priv const MTLV_FLT_KIND: u16 = 2u16
+priv const MTLV_FLT_FLAGS: u16 = 3u16
+priv const MTLV_FLT_RAW: u16 = 4u16
+priv const MTLV_FLT_SLOT: u16 = 5u16
+
+priv const MTLV_FSLOT_IDX: u16 = 1u16
+priv const MTLV_FSLOT_HASH: u16 = 2u16
+priv const MTLV_FSLOT_COUNT: u16 = 3u16
+priv const MTLV_FSLOT_META: u16 = 4u16
+
+@derive(Copy, Eq)
+priv struct MtlvSavedPort {
+    pub present: bool,
+    pub mode: u8,
+    pub kind_mask: u8,
+    pub channel: u8,
+    pub wrench_disabled: bool,
+    pub rs_mode: u8,
+}
+
+priv fn mtlv_empty_port() -> MtlvSavedPort {
+    MtlvSavedPort {
+        present: false,
+        mode: 0u8,
+        kind_mask: 0u8,
+        channel: 0u8,
+        wrench_disabled: false,
+        rs_mode: world_pool.REDSTONE_IGNORE,
+    }
+}
+
+priv struct MtlvDecodedNode {
+    pub dim: i32,
+    pub pos: u64,
+    pub kind: u8,
+    pub state_bits: u8,
+    pub wrench_alpha: u8,
+    pub loaded: bool,
+    pub color_rgba: u32,
+    pub adv_partner: u32,
+    pub face_oc: [u8; 6],
+    pub face_rs_out: [u8; 6],
+    pub card_slots: Vec<u8>,
+    pub card_cfgs: Vec<CardConfig>,
+    pub ports: [MtlvSavedPort; 6],
+}
+
+/// Encodes `w` (all live nodes, connectors, unloaded-chunk flags, links, `ConnectorAdv`
+/// partners, colors, non-empty cards, filters + canonical hashes, overclockers, and full
+/// `SidePortTable` state) into a CRC-32-authenticated `MTLV` v1 stream (`schema_ver = 2`).
+///
+/// Unknown tags encountered by newer writers are skipped safely by `decode_laserio_mtlv`.
+pub fn encode_laserio_mtlv(w: LaserWorld) -> Vec<u8> {
+    let slots: u64 = graph.GridManager.slot_count(w.grid).to_u64()
+    let old_to_save: Vec<u32> = Vec.filled<u32>(slots, NODE_NONE)
+    let live_ids: Vec<u32> = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < slots {
+        let nu: u32 = i.to_u32()
+        if LaserWorld.is_alive(w, nu) {
+            old_to_save[i] = live_ids.len().to_u32()
+            live_ids.push(nu)
+        }
+        i += 1u64
+    }
+
+    let sw: save.SaveWriter = save.SaveWriter.with_capacity(LASER_MTLV_SCHEMA_VER, 256u64 + live_ids.len() * 128u64)
+    sw.put_i64(MTLV_TAG_MAX_FE_TICK, w.max_fe_tick)
+    sw.put_u64(MTLV_TAG_TICK_COUNT, w.tick_count)
+
+    let card_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CARD_CONFIG_BYTES)
+    let li: u64 = 0u64
+    while li < live_ids.len() {
+        let nu: u32 = live_ids[li]
+        let ni: u64 = nu.to_u64()
+        let kind: u8 = w.node_kind[ni]
+        let loaded: bool = graph.GridManager.is_node_loaded(w.grid, nu)
+        let partner: u32 = w.adv_partner[ni]
+        let p_save: u32 = if partner != NODE_NONE && partner.to_u64() < slots {
+            old_to_save[partner.to_u64()]
+        } else {
+            NODE_NONE
+        }
+
+        sw.begin_nested(MTLV_TAG_NODE)
+        sw.put_i64(MTLV_NODE_DIM, w.grid.node_dim[ni].to_i64())
+        sw.put_u64(MTLV_NODE_POS, w.grid.node_pos[ni])
+        sw.put_u8(MTLV_NODE_KIND, kind)
+        sw.put_u8(MTLV_NODE_STATE, w.node_state_bits[ni])
+        sw.put_u8(MTLV_NODE_WRENCH_ALPHA, w.node_wrench_alpha[ni])
+        sw.put_bool(MTLV_NODE_LOADED, loaded)
+        sw.put_u32(MTLV_NODE_COLOR, w.node_color_rgba[ni])
+        sw.put_u32(MTLV_NODE_ADV_PARTNER, p_save)
+        sw.put_bytes(MTLV_NODE_FACE_OC, w.face_overclockers[ni])
+        sw.put_bytes(MTLV_NODE_FACE_RS_OUT, w.face_rs_out[ni])
+
+        if kind == BLK_LASER_NODE.to_u8() {
+            let bu: u64 = w.node_card_base[ni].to_u64()
+            let ci: u64 = 0u64
+            while ci < CARDS_PER_NODE {
+                let sc: CardConfig = w.cards[bu + ci]
+                if !CardConfig.is_empty(sc) {
+                    sc.router_ep = ROUTER_EP_NONE
+                    card_scratch.clear()
+                    CardConfig.write_le(sc, mut card_scratch)
+                    sw.begin_nested(MTLV_NODE_CARD)
+                    sw.put_u8(MTLV_CARD_SLOT, ci.to_u8())
+                    sw.put_bytes(MTLV_CARD_DATA, card_scratch.view_of())
+                    sw.end_nested()
+                }
+                ci += 1u64
+            }
+        }
+
+        if node_dense_of(w.pool, w.node_handle.view_of(), nu) is .Some(dense) {
+            let f: u8 = 0u8
+            while f < graph.DIR_COUNT {
+                let pm: u8 = world_pool.PortMode.to_u8(world_pool.SidePortTable.get_mode(w.side_ports, dense, f))
+                let km: u8 = world_pool.SidePortTable.get_kind_mask(w.side_ports, dense, f)
+                let ch: u8 = world_pool.SidePortTable.get_channel(w.side_ports, dense, f)
+                let wd: bool = world_pool.SidePortTable.is_wrench_disabled(w.side_ports, dense, f)
+                let rm: u8 = world_pool.SidePortTable.get_redstone_mode(w.side_ports, dense, f)
+                if pm != 0u8 || km != 0u8 || ch != 0u8 || wd || rm != world_pool.REDSTONE_IGNORE {
+                    sw.begin_nested(MTLV_NODE_SIDE_PORT)
+                    sw.put_u8(MTLV_PORT_FACE, f)
+                    sw.put_u8(MTLV_PORT_MODE, pm)
+                    sw.put_u8(MTLV_PORT_KIND_MASK, km)
+                    sw.put_u8(MTLV_PORT_CHANNEL, ch)
+                    sw.put_bool(MTLV_PORT_WRENCH_DIS, wd)
+                    sw.put_u8(MTLV_PORT_RS_MODE, rm)
+                    sw.end_nested()
+                }
+                f += 1u8
+            }
+        }
+        sw.end_nested()
+        li += 1u64
+    }
+
+    let ei: u64 = 0u64
+    while ei < w.links.len() {
+        let lk: LaserLink = w.links[ei]
+        let sa: u32 = if lk.a.to_u64() < slots { old_to_save[lk.a.to_u64()] } else { NODE_NONE }
+        let sb: u32 = if lk.b.to_u64() < slots { old_to_save[lk.b.to_u64()] } else { NODE_NONE }
+        sw.begin_nested(MTLV_TAG_LINK)
+        sw.put_u32(MTLV_LINK_A, sa)
+        sw.put_u32(MTLV_LINK_B, sb)
+        sw.put_u16(MTLV_LINK_FLAGS, lk.flags)
+        sw.end_nested()
+        ei += 1u64
+    }
+
+    let flt_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let fi: u64 = 1u64
+    while fi < w.filters.items.len() {
+        let fd: FilterDef = w.filters.items[fi]
+        let flags: u8 = (if fd.allow_list { 1u8 } else { 0u8 }) | (if fd.match_meta { 2u8 } else { 0u8 })
+        flt_scratch.clear()
+        FilterDef.write_le(fd, mut flt_scratch)
+        sw.begin_nested(MTLV_TAG_FILTER)
+        sw.put_u32(MTLV_FLT_ID, fi.to_u32())
+        sw.put_u8(MTLV_FLT_KIND, fd.kind)
+        sw.put_u8(MTLV_FLT_FLAGS, flags)
+        sw.put_bytes(MTLV_FLT_RAW, flt_scratch.view_of())
+        let si: u64 = 0u64
+        while si < FILTER_SLOT_COUNT {
+            let ch: u64 = fd.canonical_hashes[si]
+            if ch != 0u64 {
+                sw.begin_nested(MTLV_FLT_SLOT)
+                sw.put_u8(MTLV_FSLOT_IDX, si.to_u8())
+                sw.put_u64(MTLV_FSLOT_HASH, ch)
+                sw.put_i64(MTLV_FSLOT_COUNT, fd.slots[si].amount)
+                sw.put_u32(MTLV_FSLOT_META, resource.key_meta_hash(fd.slots[si].key))
+                sw.end_nested()
+            }
+            si += 1u64
+        }
+        sw.end_nested()
+        fi += 1u64
+    }
+
+    sw.finish()
+}
+
+priv fn mtlv_decode_card(mut cr: save.SaveReader, max_fe: i64) -> Option<(u8, CardConfig)> {
+    let slot: u8 = 255u8
+    let got_cfg: bool = false
+    let cfg: CardConfig = CardConfig.empty()
+    while cr.next_field() is .Some(f) {
+        if f.tag == MTLV_CARD_SLOT {
+            let .Some(v) = cr.read_u8(f) else { return .None }
+            if v.to_u64() >= CARDS_PER_NODE {
+                return .None
+            }
+            slot = v
+        } else if f.tag == MTLV_CARD_DATA {
+            let .Some(bytes) = cr.read_bytes(f) else { return .None }
+            if bytes.len() != CARD_CONFIG_BYTES {
+                return .None
+            }
+            let .Some(c) = CardConfig.read_le(bytes, 0u64) else { return .None }
+            cfg = c
+            CardConfig.sanitize(mut cfg, max_fe)
+            cfg.router_ep = ROUTER_EP_NONE
+            got_cfg = true
+        } else {
+            cr.skip_field(f)
+        }
+    }
+    if slot.to_u64() >= CARDS_PER_NODE || !got_cfg {
+        .None
+    } else {
+        .Some((slot, cfg))
+    }
+}
+
+priv fn mtlv_decode_side_port(mut pr: save.SaveReader) -> Option<(u8, MtlvSavedPort)> {
+    let face: u8 = 255u8
+    let sp: MtlvSavedPort = mtlv_empty_port()
+    sp.present = true
+    while pr.next_field() is .Some(f) {
+        if f.tag == MTLV_PORT_FACE {
+            let .Some(v) = pr.read_u8(f) else { return .None }
+            if v >= graph.DIR_COUNT {
+                return .None
+            }
+            face = v
+        } else if f.tag == MTLV_PORT_MODE {
+            let .Some(v) = pr.read_u8(f) else { return .None }
+            sp.mode = v
+        } else if f.tag == MTLV_PORT_KIND_MASK {
+            let .Some(v) = pr.read_u8(f) else { return .None }
+            sp.kind_mask = v
+        } else if f.tag == MTLV_PORT_CHANNEL {
+            let .Some(v) = pr.read_u8(f) else { return .None }
+            sp.channel = v & 0x0Fu8
+        } else if f.tag == MTLV_PORT_WRENCH_DIS {
+            let .Some(v) = pr.read_bool(f) else { return .None }
+            sp.wrench_disabled = v
+        } else if f.tag == MTLV_PORT_RS_MODE {
+            let .Some(v) = pr.read_u8(f) else { return .None }
+            sp.rs_mode = if v <= world_pool.REDSTONE_NEVER { v } else { world_pool.REDSTONE_IGNORE }
+        } else {
+            pr.skip_field(f)
+        }
+    }
+    if face >= graph.DIR_COUNT { .None } else { .Some((face, sp)) }
+}
+
+priv fn mtlv_decode_node(mut nr: save.SaveReader, max_fe: i64) -> Option<MtlvDecodedNode> {
+    let out: MtlvDecodedNode = MtlvDecodedNode {
+        dim: 0i32,
+        pos: 0u64,
+        kind: 0u8,
+        state_bits: NODE_STATE_SHOW_PARTICLES,
+        wrench_alpha: DEFAULT_WRENCH_ALPHA,
+        loaded: true,
+        color_rgba: DEFAULT_LASER_COLOR_RGBA,
+        adv_partner: NODE_NONE,
+        face_oc: [0u8; 6],
+        face_rs_out: [0u8; 6],
+        card_slots: Vec.new<u8>(),
+        card_cfgs: Vec.new<CardConfig>(),
+        ports: [mtlv_empty_port(); 6],
+    }
+    let has_pos: bool = false
+    let has_kind: bool = false
+    while nr.next_field() is .Some(f) {
+        if f.tag == MTLV_NODE_DIM {
+            let .Some(v) = nr.read_i64(f) else { return .None }
+            if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+                return .None
+            }
+            out.dim = v.to_i32()
+        } else if f.tag == MTLV_NODE_POS {
+            let .Some(v) = nr.read_u64(f) else { return .None }
+            out.pos = v
+            has_pos = true
+        } else if f.tag == MTLV_NODE_KIND {
+            let .Some(v) = nr.read_u8(f) else { return .None }
+            if block_kind_from_u8(v).is_none() {
+                return .None
+            }
+            out.kind = v
+            has_kind = true
+        } else if f.tag == MTLV_NODE_STATE {
+            let .Some(v) = nr.read_u8(f) else { return .None }
+            out.state_bits = v
+        } else if f.tag == MTLV_NODE_WRENCH_ALPHA {
+            let .Some(v) = nr.read_u8(f) else { return .None }
+            out.wrench_alpha = v
+        } else if f.tag == MTLV_NODE_LOADED {
+            let .Some(v) = nr.read_bool(f) else { return .None }
+            out.loaded = v
+        } else if f.tag == MTLV_NODE_COLOR {
+            let .Some(v) = nr.read_u32(f) else { return .None }
+            out.color_rgba = v
+        } else if f.tag == MTLV_NODE_ADV_PARTNER {
+            let .Some(v) = nr.read_u32(f) else { return .None }
+            out.adv_partner = v
+        } else if f.tag == MTLV_NODE_FACE_OC {
+            let .Some(bs) = nr.read_bytes(f) else { return .None }
+            if bs.len() != FACE_COUNT {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < FACE_COUNT {
+                out.face_oc[i] = clamp_node_oc(bs[i])
+                i += 1u64
+            }
+        } else if f.tag == MTLV_NODE_FACE_RS_OUT {
+            let .Some(bs) = nr.read_bytes(f) else { return .None }
+            if bs.len() != FACE_COUNT {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < FACE_COUNT {
+                out.face_rs_out[i] = bs[i] & 0x1Fu8
+                i += 1u64
+            }
+        } else if f.tag == MTLV_NODE_CARD {
+            let .Some(cr0) = nr.read_nested(f) else { return .None }
+            let cr: save.SaveReader = cr0
+            let .Some((cs, cc)) = mtlv_decode_card(mut cr, max_fe) else { return .None }
+            out.card_slots.push(cs)
+            out.card_cfgs.push(cc)
+        } else if f.tag == MTLV_NODE_SIDE_PORT {
+            let .Some(pr0) = nr.read_nested(f) else { return .None }
+            let pr: save.SaveReader = pr0
+            let .Some((pf, sp)) = mtlv_decode_side_port(mut pr) else { return .None }
+            out.ports[pf.to_u64()] = sp
+        } else {
+            nr.skip_field(f)
+        }
+    }
+    if !has_pos || !has_kind { .None } else { .Some(move out) }
+}
+
+priv fn mtlv_decode_filter(mut fr: save.SaveReader) -> Option<FilterDef> {
+    let got_raw: bool = false
+    let fdef: FilterDef = FilterDef.new(FILTER_NONE)
+    let hashes: [u64; 15] = [0u64; 15]
+    let counts: [i64; 15] = [0i64; 15]
+    let metas: [u32; 15] = [0u32; 15]
+    while fr.next_field() is .Some(f) {
+        if f.tag == MTLV_FLT_ID {
+            let .Some(_) = fr.read_u32(f) else { return .None }
+        } else if f.tag == MTLV_FLT_KIND {
+            let .Some(v) = fr.read_u8(f) else { return .None }
+            if v > FILTER_KIND_COUNT {
+                return .None
+            }
+            if !got_raw {
+                fdef.kind = v
+            }
+        } else if f.tag == MTLV_FLT_FLAGS {
+            let .Some(v) = fr.read_u8(f) else { return .None }
+            if !got_raw {
+                fdef.allow_list = (v & 1u8) != 0u8
+                fdef.match_meta = (v & 2u8) != 0u8
+            }
+        } else if f.tag == MTLV_FLT_RAW {
+            let .Some(bytes) = fr.read_bytes(f) else { return .None }
+            let .Some((parsed, next_pos)) = FilterDef.read_le(bytes, 0u64) else { return .None }
+            if next_pos != bytes.len() {
+                return .None
+            }
+            fdef = move parsed
+            got_raw = true
+        } else if f.tag == MTLV_FLT_SLOT {
+            let .Some(sr0) = fr.read_nested(f) else { return .None }
+            let sr: save.SaveReader = sr0
+            let sidx: u8 = 255u8
+            let shash: u64 = 0u64
+            let scnt: i64 = 0i64
+            let smeta: u32 = 0u32
+            while sr.next_field() is .Some(sf) {
+                if sf.tag == MTLV_FSLOT_IDX {
+                    let .Some(v) = sr.read_u8(sf) else { return .None }
+                    if v.to_u64() >= FILTER_SLOT_COUNT { return .None }
+                    sidx = v
+                } else if sf.tag == MTLV_FSLOT_HASH {
+                    let .Some(v) = sr.read_u64(sf) else { return .None }
+                    shash = v
+                } else if sf.tag == MTLV_FSLOT_COUNT {
+                    let .Some(v) = sr.read_i64(sf) else { return .None }
+                    scnt = v
+                } else if sf.tag == MTLV_FSLOT_META {
+                    let .Some(v) = sr.read_u32(sf) else { return .None }
+                    smeta = v
+                } else {
+                    sr.skip_field(sf)
+                }
+            }
+            if sidx.to_u64() < FILTER_SLOT_COUNT {
+                hashes[sidx.to_u64()] = shash
+                counts[sidx.to_u64()] = scnt
+                metas[sidx.to_u64()] = smeta
+            }
+        } else {
+            fr.skip_field(f)
+        }
+    }
+    if !got_raw {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < FILTER_SLOT_COUNT {
+        if hashes[i] != 0u64 {
+            fdef.canonical_hashes[i] = hashes[i]
+            if resource.key_is_empty(fdef.slots[i].key) {
+                let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, hashes[i])
+                let _: bool = FilterDef.set_canonical_slot(mut fdef, i, ck, metas[i], counts[i])
+            }
+        }
+        i += 1u64
+    }
+    .Some(move fdef)
+}
+
+/// Decodes and CRC-32-verifies a `LaserWorld` from an `MTLV` v1 byte stream produced by
+/// `encode_laserio_mtlv`.
+///
+/// Unknown tags at every nesting level are skipped safely for forward compatibility.
+/// Returns `.None` on truncated, tampered (CRC-32 mismatch), invalid, or out-of-range input.
+pub fn decode_laserio_mtlv(raw: [u8]) -> Option<LaserWorld> {
+    let .Some(r0) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let r: save.SaveReader = r0
+    if r.schema_ver() < LASER_MTLV_SCHEMA_VER {
+        return .None
+    }
+    let max_fe: i64 = DEFAULT_MAX_FE_TICK
+    let tick_cnt: u64 = 0u64
+    let nodes: Vec<MtlvDecodedNode> = Vec.new<MtlvDecodedNode>()
+    let links: Vec<LaserLink> = Vec.new<LaserLink>()
+    let filters: Vec<FilterDef> = Vec.new<FilterDef>()
+
+    while r.next_field() is .Some(f) {
+        if f.tag == MTLV_TAG_MAX_FE_TICK {
+            let .Some(v) = r.read_i64(f) else { return .None }
+            if v < 1i64 {
+                return .None
+            }
+            max_fe = v
+        } else if f.tag == MTLV_TAG_TICK_COUNT {
+            let .Some(v) = r.read_u64(f) else { return .None }
+            tick_cnt = v
+        } else if f.tag == MTLV_TAG_NODE {
+            if nodes.len() >= SAVE_MAX_NODES {
+                return .None
+            }
+            let .Some(nr0) = r.read_nested(f) else { return .None }
+            let nr: save.SaveReader = nr0
+            let .Some(dn) = mtlv_decode_node(mut nr, max_fe) else { return .None }
+            nodes.push(move dn)
+        } else if f.tag == MTLV_TAG_LINK {
+            if links.len() >= SAVE_MAX_LINKS {
+                return .None
+            }
+            let .Some(lr0) = r.read_nested(f) else { return .None }
+            let lr: save.SaveReader = lr0
+            let sa: u32 = NODE_NONE
+            let sb: u32 = NODE_NONE
+            let flags: u16 = 0u16
+            while lr.next_field() is .Some(lf) {
+                if lf.tag == MTLV_LINK_A {
+                    let .Some(v) = lr.read_u32(lf) else { return .None }
+                    sa = v
+                } else if lf.tag == MTLV_LINK_B {
+                    let .Some(v) = lr.read_u32(lf) else { return .None }
+                    sb = v
+                } else if lf.tag == MTLV_LINK_FLAGS {
+                    let .Some(v) = lr.read_u16(lf) else { return .None }
+                    flags = v
+                } else {
+                    lr.skip_field(lf)
+                }
+            }
+            if flags != LINK_FLAG_LOCAL && flags != LINK_FLAG_ADV {
+                return .None
+            }
+            links.push(LaserLink { a: sa, b: sb, flags: flags })
+        } else if f.tag == MTLV_TAG_FILTER {
+            if filters.len() >= SAVE_MAX_FILTERS {
+                return .None
+            }
+            let .Some(fr0) = r.read_nested(f) else { return .None }
+            let fr: save.SaveReader = fr0
+            let .Some(fd) = mtlv_decode_filter(mut fr) else { return .None }
+            filters.push(move fd)
+        } else {
+            r.skip_field(f)
+        }
+    }
+
+    let node_cnt: u64 = nodes.len()
+    let filter_cnt: u64 = filters.len()
+    let w: LaserWorld = LaserWorld.new(node_cnt)
+    w.max_fe_tick = max_fe
+    w.tick_count = tick_cnt
+
+    // Insert filters first so card filter_id validation matches live pool indices.
+    while filters.len() > 0u64 {
+        let fd_opt: Option<FilterDef> = try { .Some(filters.pop()?) } catch { std.NotFound { .. } => .None }
+        if fd_opt is .Some(fd) {
+            let _: u32 = FilterPool.insert(mut w.filters, move fd)
+        }
+    }
+    // Reverse popped filters back into original 1..=filter_cnt order.
+    let lo_f: u64 = 1u64
+    let hi_f: u64 = filter_cnt
+    while lo_f < hi_f {
+        let tmp: FilterDef = FilterDef.clone_def(w.filters.items[lo_f])
+        w.filters.items[lo_f] = FilterDef.clone_def(w.filters.items[hi_f])
+        w.filters.items[hi_f] = move tmp
+        lo_f += 1u64
+        hi_f -= 1u64
+    }
+
+    let save_to_new: Vec<u32> = Vec.with_capacity<u32>(node_cnt)
+    let saved_partners: Vec<u32> = Vec.with_capacity<u32>(node_cnt)
+    let unloaded_dim: Vec<i32> = Vec.new<i32>()
+    let unloaded_pos: Vec<u64> = Vec.new<u64>()
+
+    let ni: u64 = 0u64
+    while ni < node_cnt {
+        let dim: i32 = nodes[ni].dim
+        let bpos: u64 = nodes[ni].pos
+        let kb: u8 = nodes[ni].kind
+        let state: u8 = nodes[ni].state_bits
+        let walpha: u8 = nodes[ni].wrench_alpha
+        let loaded: bool = nodes[ni].loaded
+        let rgba: u32 = nodes[ni].color_rgba
+        let partner: u32 = nodes[ni].adv_partner
+        if LaserWorld.node_at(w, dim, bpos).is_some() {
+            return .None
+        }
+        let .Some(bkind) = block_kind_from_u8(kb) else { return .None }
+        let nid: u32 = LaserWorld.add_node(mut w, dim, bpos, bkind, state & NODE_STATE_FACING_MASK)
+        let nu: u64 = nid.to_u64()
+        w.node_state_bits[nu] = state
+        w.node_color_rgba[nu] = rgba
+        w.node_wrench_alpha[nu] = walpha
+        let fi: u64 = 0u64
+        while fi < FACE_COUNT {
+            w.face_overclockers[nu][fi] = nodes[ni].face_oc[fi]
+            w.face_rs_out[nu][fi] = nodes[ni].face_rs_out[fi]
+            fi += 1u64
+        }
+        if kb == BLK_LASER_NODE.to_u8() {
+            let bu: u64 = w.node_card_base[nu].to_u64()
+            let ci: u64 = 0u64
+            while ci < nodes[ni].card_slots.len() {
+                let cs: u64 = nodes[ni].card_slots[ci].to_u64()
+                let cc: CardConfig = nodes[ni].card_cfgs[ci]
+                CardConfig.sanitize(mut cc, max_fe)
+                cc.router_ep = ROUTER_EP_NONE
+                if cc.filter_id.to_u64() > filter_cnt {
+                    cc.filter_id = FILTER_NONE_ID
+                }
+                w.cards[bu + cs] = cc
+                ci += 1u64
+            }
+            let sf: u8 = 0u8
+            while sf < graph.DIR_COUNT {
+                sync_face_side_port(mut w, nid, sf)
+                sf += 1u8
+            }
+        }
+        // Restore explicit persisted SidePortTable state after syncing card defaults.
+        if node_dense_of(w.pool, w.node_handle.view_of(), nid) is .Some(dense) {
+            let pf: u8 = 0u8
+            while pf < graph.DIR_COUNT {
+                let sp: MtlvSavedPort = nodes[ni].ports[pf.to_u64()]
+                if sp.present {
+                    let _: bool = world_pool.SidePortTable.set_mode(
+                        mut w.side_ports, dense, pf, sp.kind_mask, world_pool.PortMode.from_u8(sp.mode),
+                    )
+                    let _: bool = world_pool.SidePortTable.set_channel(mut w.side_ports, dense, pf, sp.channel)
+                    let _: bool = world_pool.SidePortTable.set_wrench_disabled(mut w.side_ports, dense, pf, sp.wrench_disabled)
+                    let _: bool = world_pool.SidePortTable.set_redstone_mode(mut w.side_ports, dense, pf, sp.rs_mode)
+                }
+                pf += 1u8
+            }
+        }
+        if !loaded {
+            unloaded_dim.push(dim)
+            unloaded_pos.push(bpos)
+        }
+        save_to_new.push(nid)
+        saved_partners.push(partner)
+        ni += 1u64
+    }
+
+    // Restore reciprocal `ConnectorAdv` partners.
+    ni = 0u64
+    while ni < node_cnt {
+        let ps: u32 = saved_partners[ni]
+        if ps != NODE_NONE && ps.to_u64() < node_cnt {
+            w.adv_partner[save_to_new[ni].to_u64()] = save_to_new[ps.to_u64()]
+        }
+        ni += 1u64
+    }
+
+    // Restore links.
+    let ei: u64 = 0u64
+    while ei < links.len() {
+        let lk: LaserLink = links[ei]
+        if lk.a.to_u64() >= node_cnt || lk.b.to_u64() >= node_cnt || lk.a == lk.b {
+            return .None
+        }
+        add_link_checked(mut w, save_to_new[lk.a.to_u64()], save_to_new[lk.b.to_u64()], lk.flags)
+        ei += 1u64
+    }
+
+    // Re-apply unloaded chunk flags after nodes and links are populated.
+    let ui: u64 = 0u64
+    while ui < unloaded_dim.len() {
+        let (cx, cz) = graph.unpack_chunk(graph.pos_chunk(unloaded_pos[ui]))
+        LaserWorld.set_chunk_loaded(mut w, unloaded_dim[ui], cx, cz, false)
+        ui += 1u64
+    }
+    w.topology_dirty = true
+    .Some(move w)
+}
+
+/// Encodes `w` as an authenticated `save.WorldSaveEnvelope` wrapping `encode_laserio_mtlv(w)`.
+pub fn encode_laserio_envelope(w: LaserWorld, compress: bool) -> Vec<u8> {
+    let tlv: Vec<u8> = encode_laserio_mtlv(w)
+    try {
+        save.encode_world_save_envelope(MOD_ID, LASER_MTLV_ENVELOPE_VER, w.tick_count, tlv.view_of(), compress)?
+    } catch {
+        save.SaveError.Truncated => Vec.new<u8>(),
+        save.SaveError.BadMagic => Vec.new<u8>(),
+        save.SaveError.BadChecksum => Vec.new<u8>(),
+        save.SaveError.TooLarge => Vec.new<u8>(),
+        save.SaveError.CorruptStream => Vec.new<u8>(),
+        save.SaveError.UnsupportedVersion => Vec.new<u8>(),
+        save.SaveError.BadHeader => Vec.new<u8>(),
+        save.SaveError.DuplicateKey => Vec.new<u8>(),
+    }
+}
+
+/// Decodes `w` from a `save.WorldSaveEnvelope` wrapping `encode_laserio_mtlv`.
+pub fn decode_laserio_envelope(raw: [u8]) -> Option<LaserWorld> {
+    let env: save.WorldSaveEnvelope = try {
+        save.decode_world_save_envelope(raw, MOD_ID, LASER_SAVE_MAX_BYTES.to_u64())?
+    } catch {
+        save.SaveError.Truncated => { return .None }
+        save.SaveError.BadMagic => { return .None }
+        save.SaveError.BadChecksum => { return .None }
+        save.SaveError.TooLarge => { return .None }
+        save.SaveError.CorruptStream => { return .None }
+        save.SaveError.UnsupportedVersion => { return .None }
+        save.SaveError.BadHeader => { return .None }
+        save.SaveError.DuplicateKey => { return .None }
+    }
+    if env.schema_version < LASER_MTLV_ENVELOPE_VER {
+        return .None
+    }
+    decode_laserio_mtlv(env.payload.view_of())
 }

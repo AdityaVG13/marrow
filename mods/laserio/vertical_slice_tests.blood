@@ -1,0 +1,493 @@
+namespace laserio
+
+// End-to-end pure Wave 4A vertical-slice verification for `mods/laserio`:
+// 1. `world_pool.WorldPool` spatial backing, swap-remove handle stability, cross-dim isolation.
+// 2. `world_pool.SidePortTable` 6 cardinal faces, channels 0..15, wrench-disabled vs redstone mode.
+// 3. `LaserWrench` link/unlink, max local link distance (< 8 blocks), cross-dim `ConnectorAdv`.
+// 4. Interactive `storage.ContainerSession` (`61`-slot node, `53`-slot card, `52`-slot filter),
+//    `apply_click`, `route_quick_move`, reach check, stale-rev rejection, `meta_id` preservation,
+//    and zero-mass `GhostFilter` slots (including `Scroll` counting filter).
+// 5. `content.CanonicalKey` matching and `LaserWorld.step_live` (`marrow.SimHost`) transferring
+//    an enchanted damaged diamond pickaxe (`meta_id = 42`) from Chest A -> Chest B with `meta_id == 42`
+//    strictly preserved while filtering out decoy cobblestone.
+// 6. Strict hopper-proof card and overclocker slots (rejected from external ports and transfers).
+// 7. Lossless node break drop (node + cards + overclockers + link cleanup).
+// 8. `MTLV` save/load (`encode_laserio_mtlv` / `decode_laserio_mtlv` + `WorldSaveEnvelope` +
+//    `marrow.World.save_blob`/`load_blob`), CRC-32 tamper rejection, and forward-compat unknown-tag skip.
+// 9. Exact 15-box x 6-facing `MSH2` shapes (`OUTLINE`, `COLLISION`, `RAYCAST`) and
+//    `mesh.Vertex32Builder` 3D beam/node overlay vertices.
+// 10. 0-arg `hooks.blood` entrypoints and `LaserLiveState` flow.
+
+priv fn vs_must_click(
+    mut s: storage.ContainerSession,
+    slot_id: i32,
+    action: storage.SlotAction,
+    param: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+) -> storage.ClickResult {
+    let rev: u32 = s.screen_rev
+    let res: storage.ClickResult = apply_session_click_with_reach(mut s, rev, slot_id, action, param, false, 0i32, px, py, pz)
+    assert res.status == storage.ClickStatus.Applied
+    assert res.new_rev == rev + 1u32
+    res
+}
+
+test "vertical_slice end-to-end laserio transfer, container sessions, hopper guard, drops, and mtlv" {
+    let w: LaserWorld = LaserWorld.new(16u64)
+    let wr: LaserWrench = LaserWrench.new()
+    let meta: resource.MetaStore = resource.MetaStore.new()
+
+    let h_node: u64 = mod_block_hash(BLK_LASER_NODE)
+    let h_conn: u64 = mod_block_hash(BLK_LASER_CONNECTOR)
+    let h_wrench: u64 = mod_item_hash(ITEM_LASER_WRENCH)
+
+    // 1. Place Node A (0, 64, 0), LaserConnector relay (4, 64, 0), and Node B (8, 64, 0).
+    let .Some(node_a) = laserio_handle_block_place(mut w, 0i32, 0i32, 64i32, 0i32, h_node, mesh.FACE_UP) else {
+        assert false
+        return
+    }
+    let .Some(conn) = laserio_handle_block_place(mut w, 0i32, 4i32, 64i32, 0i32, h_conn, mesh.FACE_UP) else {
+        assert false
+        return
+    }
+    let .Some(node_b) = laserio_handle_block_place(mut w, 0i32, 8i32, 64i32, 0i32, h_node, mesh.FACE_UP) else {
+        assert false
+        return
+    }
+    assert LaserWorld.node_count(w) == 3u32
+    assert world_pool.WorldPool.count(w.pool) == 3u32
+    assert world_pool.SidePortTable.len(w.side_ports) == 3u32
+
+    let .Some(ha) = LaserWorld.handle_of(w, node_a) else { assert false; return }
+    let .Some(hc) = LaserWorld.handle_of(w, conn) else { assert false; return }
+    let .Some(hb) = LaserWorld.handle_of(w, node_b) else { assert false; return }
+    assert LaserWorld.handle_at(w, 0i32, 0i32, 64i32, 0i32) == .Some(ha)
+    assert LaserWorld.node_at_xyz(w, -1i32, 0i32, 64i32, 0i32).is_none()
+
+    // Direct Node A <-> Node B is distance 8 (dist_sq = 64 >= MAX_LOCAL_LINK_DIST_SQ) -> OutOfRange!
+    let o_bind_a: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, h_wrench, true)
+    assert o_bind_a.consumed && o_bind_a.wrench == WrenchResult.Bound
+    let o_far: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 8i32, 64i32, 0i32, mesh.FACE_UP, h_wrench, false)
+    assert o_far.wrench == WrenchResult.OutOfRange && !o_far.link_changed
+    assert LaserWorld.link_count(w) == 0u32
+
+    // 2. Wrench-link Node A <-> Connector <-> Node B (each hop distance 4 < 8).
+    let o_ac: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 4i32, 64i32, 0i32, mesh.FACE_UP, h_wrench, false)
+    assert o_ac.wrench == WrenchResult.LinkedLocal && o_ac.link_changed
+    let _: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 4i32, 64i32, 0i32, mesh.FACE_UP, h_wrench, true)
+    let o_cb: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 8i32, 64i32, 0i32, mesh.FACE_UP, h_wrench, false)
+    assert o_cb.wrench == WrenchResult.LinkedLocal && o_cb.link_changed
+    assert LaserWorld.has_link(w, node_a, conn)
+    assert LaserWorld.has_link(w, conn, node_b)
+    assert LaserWorld.link_count(w) == 2u32
+
+    // Verify unlink and re-link via wrench.
+    let _: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, h_wrench, true)
+    let o_un: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 4i32, 64i32, 0i32, mesh.FACE_UP, h_wrench, false)
+    assert o_un.wrench == WrenchResult.UnlinkedLocal && !LaserWorld.has_link(w, node_a, conn)
+    let _: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, h_wrench, true)
+    let o_re: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 4i32, 64i32, 0i32, mesh.FACE_UP, h_wrench, false)
+    assert o_re.wrench == WrenchResult.LinkedLocal && LaserWorld.has_link(w, node_a, conn)
+
+    // 3. Open 61-slot ContainerSession for Node A (WEST face, facing Chest A at (-1, 64, 0)).
+    let sess_a: storage.ContainerSession = open_node_session(1u64, SCREEN_ID_NODE, w, 0i32, 0i32, 64i32, 0i32, graph.DIR_WEST)
+    assert sess_a.slots.len() == NODE_SESSION_TOTAL_SLOTS.to_u64()
+    assert NODE_SESSION_TOTAL_SLOTS == 61u16
+
+    // Populate player inventory with 1 CardItem (Extract), 2 OverclockerNode, and 1 cobblestone decoy.
+    let h_card_item: u64 = mod_item_hash(ITEM_CARD_ITEM)
+    let h_oc_node: u64 = mod_item_hash(ITEM_OVERCLOCKER_NODE)
+    let ck_cobble: content.CanonicalKey = canonical_item_key("minecraft", "cobblestone")
+    let p_slot_card: u16 = NODE_SLOT_PLAYER_MAIN_START
+    let p_slot_oc: u16 = NODE_SLOT_PLAYER_MAIN_START + 1u16
+    let p_slot_cobble: u16 = NODE_SLOT_PLAYER_MAIN_START + 2u16
+    assert sess_a.set_slot(p_slot_card, storage.SlotStack.new(h_card_item, 1i32, 1i32, 0u32))
+    assert sess_a.set_slot(p_slot_oc, storage.SlotStack.new(h_oc_node, 2i32, 64i32, 0u32))
+    assert sess_a.set_slot(p_slot_cobble, storage.SlotStack.new(ck_cobble.id_hash, 1i32, 64i32, 0u32))
+
+    // Reach check: clicking from 20 blocks away must fail with OutOfReach.
+    let far_res: storage.ClickResult = apply_session_click_with_reach(
+        mut sess_a, sess_a.screen_rev, p_slot_card.to_i32(), .PickupLeft, 0i32, false, 0i32, 20.0f64, 64.0f64, 0.0f64,
+    )
+    assert far_res.status == storage.ClickStatus.OutOfReach
+    // Stale revision check: must fail with StaleRevision.
+    let stale_res: storage.ClickResult = apply_session_click_with_reach(
+        mut sess_a, sess_a.screen_rev + 99u32, p_slot_card.to_i32(), .PickupLeft, 0i32, false, 0i32, 1.0f64, 64.0f64, 1.0f64,
+    )
+    assert stale_res.status == storage.ClickStatus.StaleRevision
+
+    // Non-card (cobblestone) must be rejected from card slot 0.
+    let _: storage.ClickResult = vs_must_click(mut sess_a, p_slot_cobble.to_i32(), .PickupLeft, 0i32, 1.0f64, 64.0f64, 1.0f64)
+    let rej_card: storage.ClickResult = apply_session_click_with_reach(
+        mut sess_a, sess_a.screen_rev, NODE_SLOT_CARD_START.to_i32(), .PickupLeft, 0i32, false, 0i32, 1.0f64, 64.0f64, 1.0f64,
+    )
+    assert rej_card.status == storage.ClickStatus.NoChange
+    let _: storage.ClickResult = vs_must_click(mut sess_a, p_slot_cobble.to_i32(), .PickupLeft, 0i32, 1.0f64, 64.0f64, 1.0f64)
+
+    // Pick up CardItem from player inventory and place into card slot 0 via real apply_click.
+    let _: storage.ClickResult = vs_must_click(mut sess_a, p_slot_card.to_i32(), .PickupLeft, 0i32, 1.0f64, 64.0f64, 1.0f64)
+    let _: storage.ClickResult = vs_must_click(mut sess_a, NODE_SLOT_CARD_START.to_i32(), .PickupLeft, 0i32, 1.0f64, 64.0f64, 1.0f64)
+    assert sess_a.get_slot(NODE_SLOT_CARD_START).item_hash == h_card_item
+
+    // Quick-move OverclockerNode: route_quick_move targets NODE_SLOT_OVERCLOCKER (9) first!
+    let qm_targets: Vec<u16> = preview_quick_move(sess_a, p_slot_oc)
+    assert qm_targets.len() > 0u64 && qm_targets[0u64] == NODE_SLOT_OVERCLOCKER
+    let _: storage.ClickResult = vs_must_click(mut sess_a, p_slot_oc.to_i32(), .QuickMove, 0i32, 1.0f64, 64.0f64, 1.0f64)
+    assert sess_a.get_slot(NODE_SLOT_OVERCLOCKER).item_hash == h_oc_node
+    assert sess_a.get_slot(NODE_SLOT_OVERCLOCKER).count == 2i32
+
+    sync_node_session_to_world(sess_a, mut w, node_a, graph.DIR_WEST)
+    assert LaserWorld.get_face_overclockers(w, node_a, graph.DIR_WEST) == 2u8
+
+    // 4. Open CardScreen ContainerSession, insert FilterBasic via apply_click.
+    let h_filter_basic: u64 = mod_item_hash(ITEM_FILTER_BASIC)
+    let card_sess: storage.ContainerSession = new_card_session(1u64, SCREEN_ID_CARD, 0i32, 0i32, 64i32, 0i32, CARD_ITEM)
+    assert card_sess.slots.len() == CARD_SESSION_TOTAL_SLOTS.to_u64()
+    assert card_sess.set_slot(CARD_SLOT_PLAYER_MAIN_START, storage.SlotStack.new(h_filter_basic, 1i32, 64i32, 0u32))
+    let _: storage.ClickResult = vs_must_click(mut card_sess, CARD_SLOT_PLAYER_MAIN_START.to_i32(), .PickupLeft, 0i32, 1.0f64, 64.0f64, 1.0f64)
+    let _: storage.ClickResult = vs_must_click(mut card_sess, CARD_SLOT_FILTER.to_i32(), .PickupLeft, 0i32, 1.0f64, 64.0f64, 1.0f64)
+    let ext_card: CardConfig = LaserWorld.get_card(w, node_a, graph.DIR_WEST, 0u64)
+    assert sync_card_session_to_config(card_sess, mut ext_card, w.max_fe_tick) == FILTER_BASIC
+
+    // 5. Open FilterScreen ContainerSession, set GhostFilter slot 0 to diamond_pickaxe (meta_id = 42),
+    //    verifying strict zero-mass conservation (carried pickaxe is untouched!).
+    let ck_pick: content.CanonicalKey = canonical_item_key("minecraft", "diamond_pickaxe")
+    let pick_meta: u32 = 42u32
+    let flt_sess: storage.ContainerSession = new_filter_session(1u64, SCREEN_ID_FILTER, 0i32, 0i32, 64i32, 0i32, FILTER_BASIC)
+    assert flt_sess.slots.len() == FILTER_SESSION_TOTAL_SLOTS.to_u64()
+    assert flt_sess.set_slot(FILTER_SLOT_PLAYER_MAIN_START, storage.SlotStack.new(ck_pick.id_hash, 1i32, 1i32, pick_meta))
+    let mass_before: Vec<(u64, u32, i64)> = storage.compute_total_mass(flt_sess)
+    let _: storage.ClickResult = vs_must_click(mut flt_sess, FILTER_SLOT_PLAYER_MAIN_START.to_i32(), .PickupLeft, 0i32, 1.0f64, 64.0f64, 1.0f64)
+    let _: storage.ClickResult = vs_must_click(mut flt_sess, FILTER_SLOT_GHOST_START.to_i32(), .PickupLeft, 0i32, 1.0f64, 64.0f64, 1.0f64)
+    assert flt_sess.get_slot(FILTER_SLOT_GHOST_START).item_hash == ck_pick.id_hash
+    assert flt_sess.get_slot(FILTER_SLOT_GHOST_START).meta_id == pick_meta
+    assert flt_sess.carried.item_hash == ck_pick.id_hash && flt_sess.carried.count == 1i32 && flt_sess.carried.meta_id == pick_meta
+    let mass_after: Vec<(u64, u32, i64)> = storage.compute_total_mass(flt_sess)
+    assert storage.mass_totals_equal(mass_before.view_of(), mass_after.view_of())
+
+    let fdef: FilterDef = FilterDef.new(FILTER_BASIC)
+    fdef.allow_list = true
+    fdef.match_meta = true
+    sync_filter_session_to_def(flt_sess, mut fdef, content.RES_KIND_ITEM)
+    assert FilterDef.matches_canonical(fdef, ck_pick, 42u32, w.catalog, meta)
+    assert !FilterDef.matches_canonical(fdef, ck_pick, 99u32, w.catalog, meta)
+    assert !FilterDef.matches_canonical(fdef, ck_cobble, 0u32, w.catalog, meta)
+    let fid: u32 = FilterPool.insert(mut w.filters, move fdef)
+
+    ext_card.mode = MODE_EXTRACT
+    ext_card.channel = 0u8
+    ext_card.extract_amt = 8i64
+    ext_card.tick_speed = 1u16
+    ext_card.filter_id = fid
+    assert LaserWorld.set_card(mut w, node_a, graph.DIR_WEST, 0u64, ext_card)
+
+    // Configure Node B (EAST face, facing Chest B at (9, 64, 0)) via ContainerSession with CardItem (Insert).
+    let sess_b: storage.ContainerSession = open_node_session(1u64, SCREEN_ID_NODE, w, 0i32, 8i32, 64i32, 0i32, graph.DIR_EAST)
+    assert sess_b.set_slot(NODE_SLOT_PLAYER_HOTBAR_START, storage.SlotStack.new(h_card_item, 1i32, 1i32, 0u32))
+    let _: storage.ClickResult = vs_must_click(mut sess_b, NODE_SLOT_PLAYER_HOTBAR_START.to_i32(), .PickupLeft, 0i32, 8.0f64, 64.0f64, 1.0f64)
+    let _: storage.ClickResult = vs_must_click(mut sess_b, NODE_SLOT_CARD_START.to_i32(), .PickupLeft, 0i32, 8.0f64, 64.0f64, 1.0f64)
+    sync_node_session_to_world(sess_b, mut w, node_b, graph.DIR_EAST)
+    let ins_card: CardConfig = LaserWorld.get_card(w, node_b, graph.DIR_EAST, 0u64)
+    ins_card.mode = MODE_INSERT
+    ins_card.channel = 0u8
+    assert LaserWorld.set_card(mut w, node_b, graph.DIR_EAST, 0u64, ins_card)
+
+    // Verify SidePortTable channel & wrench-disabled independence from redstone mode.
+    assert LaserWorld.set_face_channel(mut w, node_a, graph.DIR_WEST, 5u8)
+    assert LaserWorld.get_face_channel(w, node_a, graph.DIR_WEST) == 5u8
+    assert LaserWorld.set_face_redstone_mode(mut w, node_a, graph.DIR_WEST, world_pool.REDSTONE_IGNORE)
+    assert wrench_toggle_face_disabled(mut w, 0i32, graph.pack_pos(0i32, 64i32, 0i32), graph.DIR_WEST) == .Some(true)
+    assert LaserWorld.is_face_wrench_disabled(w, node_a, graph.DIR_WEST)
+    assert LaserWorld.get_face_redstone_mode(w, node_a, graph.DIR_WEST) == world_pool.REDSTONE_IGNORE
+
+    // 6. Save -> tamper-reject -> reload via MTLV BEFORE stepping live transfer!
+    let mtlv: Vec<u8> = encode_laserio_mtlv(w)
+    assert mtlv.len() >= save.TLV_MIN_BYTES
+    // Flip a byte inside the payload: CRC-32 must reject it.
+    let tampered: Vec<u8> = Vec.with_capacity<u8>(mtlv.len())
+    let ti: u64 = 0u64
+    while ti < mtlv.len() {
+        tampered.push(mtlv[ti])
+        ti += 1u64
+    }
+    tampered[mtlv.len() / 2u64] = tampered[mtlv.len() / 2u64] ^ 0x42u8
+    assert decode_laserio_mtlv(tampered.view_of()).is_none()
+    assert decode_laserio_mtlv(mtlv.view_of()[0u64..8u64]).is_none()
+
+    let .Some(w_reloaded) = decode_laserio_mtlv(mtlv.view_of()) else {
+        assert false
+        return
+    }
+    w = move w_reloaded
+    let .Some(na2) = LaserWorld.node_at_xyz(w, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    let .Some(nc2) = LaserWorld.node_at_xyz(w, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
+    let .Some(nb2) = LaserWorld.node_at_xyz(w, 0i32, 8i32, 64i32, 0i32) else { assert false; return }
+    assert LaserWorld.node_count(w) == 3u32
+    assert LaserWorld.link_count(w) == 2u32
+    assert LaserWorld.has_link(w, na2, nc2) && LaserWorld.has_link(w, nc2, nb2)
+    assert LaserWorld.get_face_overclockers(w, na2, graph.DIR_WEST) == 2u8
+    assert LaserWorld.get_face_channel(w, na2, graph.DIR_WEST) == 5u8
+    assert LaserWorld.is_face_wrench_disabled(w, na2, graph.DIR_WEST)
+    assert LaserWorld.get_face_redstone_mode(w, na2, graph.DIR_WEST) == world_pool.REDSTONE_IGNORE
+    let c_check: CardConfig = LaserWorld.get_card(w, na2, graph.DIR_WEST, 0u64)
+    assert c_check.kind == CARD_ITEM && c_check.mode == MODE_EXTRACT && c_check.filter_id != FILTER_NONE_ID
+    assert FilterPool.matches_canonical(w.filters, c_check.filter_id, ck_pick, 42u32, w.catalog, meta)
+
+    // 7. Run live transfer via `marrow.SimHost`: Chest A (-1, 64, 0) -> Chest B (9, 64, 0).
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let rk_pick: resource.ResourceKey = canonical_key_to_resource(ck_pick, 42u32)
+    let rk_cobble: resource.ResourceKey = canonical_key_to_resource(ck_cobble, 0u32)
+    assert resource_key_meta_id(rk_pick) == 42u32
+    let item_mask: u8 = resource.kind_mask_bit(.Item)
+    marrow.sim_add_storage_port(sim, 0i32, -1i32, 64i32, 0i32, 0x3Fu8, item_mask, 27u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, 9i32, 64i32, 0i32, 0x3Fu8, item_mask, 27u64, 64i64)
+
+    let moved_while_disabled: i64 = 0i64
+    let moved_after_enable: i64 = 0i64
+    let chest_a_after_pick: i64 = 0i64
+    let chest_a_after_cobble: i64 = 0i64
+    let chest_b_pick_meta: u32 = 0u32
+    let chest_b_pick_amt: i64 = 0i64
+    let env_roundtrip_ok: bool = false
+
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.World.storage_transfer(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, rk_cobble, 16i64, false)
+        let _ = marrow.World.storage_transfer(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, rk_pick, 1i64, false)
+
+        // While Node A WEST is wrench-disabled, nothing transfers despite REDSTONE_IGNORE!
+        let st_dis: StepStats = LaserWorld.step_live(mut w, meta)
+        moved_while_disabled = st_dis.units_moved
+
+        // Re-enable Node A WEST via wrench; step_live transfers the pickaxe with meta_id == 42!
+        assert wrench_toggle_face_disabled(mut w, 0i32, graph.pack_pos(0i32, 64i32, 0i32), graph.DIR_WEST) == .Some(false)
+        let st_en: StepStats = LaserWorld.step_live(mut w, meta)
+        moved_after_enable = st_en.units_moved
+
+        let buf_a: [resource.ResourceStack; 8] = [resource.stack_empty(); 8]
+        let na_cnt: u32 = marrow.World.storage_list(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, mut buf_a)
+        let ia: u64 = 0u64
+        while ia < na_cnt.to_u64() {
+            if resource.key_matches(buf_a[ia].key, rk_pick, false) {
+                chest_a_after_pick += buf_a[ia].amount
+            }
+            if resource.key_matches(buf_a[ia].key, rk_cobble, false) {
+                chest_a_after_cobble += buf_a[ia].amount
+            }
+            ia += 1u64
+        }
+
+        let buf_b: [resource.ResourceStack; 8] = [resource.stack_empty(); 8]
+        let nb_cnt: u32 = marrow.World.storage_list(0i32, 9i32, 64i32, 0i32, mesh.FACE_WEST, mut buf_b)
+        assert nb_cnt == 1u32
+        chest_b_pick_meta = resource_key_meta_id(buf_b[0u64].key)
+        chest_b_pick_amt = buf_b[0u64].amount
+
+        // Also test compressed WorldSaveEnvelope persistence through marrow.World.save_blob / load_blob.
+        let live_st: LaserLiveState = LaserLiveState.new()
+        live_st.world = move w
+        assert live_st.save_world_state()
+        let live_st2: LaserLiveState = LaserLiveState.new()
+        assert live_st2.load_world_state()
+        env_roundtrip_ok = LaserWorld.node_count(live_st2.world) == 3u32
+            && LaserWorld.link_count(live_st2.world) == 2u32
+        w = move live_st.world
+    }
+    assert moved_while_disabled == 0i64
+    assert moved_after_enable == 1i64
+    assert chest_a_after_pick == 0i64
+    assert chest_a_after_cobble == 16i64
+    assert chest_b_pick_amt == 1i64
+    assert chest_b_pick_meta == 42u32
+    assert env_roundtrip_ok
+
+    // 8. Verify card slots strictly reject hopper insertion/extraction.
+    let pos_na: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    assert !LaserWorld.set_port(mut w, 0i32, pos_na, 0u32)
+    let df: u8 = 0u8
+    while df < 6u8 {
+        assert LaserWorld.external_port_at(w, 0i32, pos_na, df).is_none()
+        df += 1u8
+    }
+    assert LaserWorld.external_try_insert_card_slot(w, 0i32, pos_na, rk_pick, 1i64) == 0i64
+    assert resource.stack_is_empty(LaserWorld.external_try_extract_card_slot(w, 0i32, pos_na, 0u64, 1i64))
+
+    // 9. Break Node A: verify lossless drop of node + card + overclockers and swap-remove handle safety.
+    let .Some(nb_handle_before) = LaserWorld.handle_of(w, nb2) else { assert false; return }
+    let .Some(na_handle_before) = LaserWorld.handle_of(w, na2) else { assert false; return }
+    let .Some(drops) = laserio_handle_block_break(mut w, mut wr, 0i32, 0i32, 64i32, 0i32) else {
+        assert false
+        return
+    }
+    assert drops.block_kind == BLK_LASER_NODE.to_u8()
+    assert drops.cards.len() == 1u64
+    assert drops.cards[0u64].kind == CARD_ITEM && drops.cards[0u64].mode == MODE_EXTRACT
+    assert drops.face_overclockers[graph.DIR_WEST.to_u64()] == 2u8
+    assert LaserWorld.node_count(w) == 2u32
+    assert world_pool.WorldPool.count(w.pool) == 2u32
+    assert !world_pool.WorldPool.is_alive(w.pool, na_handle_before)
+    assert world_pool.WorldPool.is_alive(w.pool, nb_handle_before)
+    assert LaserWorld.node_of_handle(w, nb_handle_before) == .Some(nb2)
+    assert LaserWorld.link_count(w) == 1u32
+    assert !LaserWorld.has_link(w, na2, nc2)
+    assert LaserWorld.has_link(w, nc2, nb2)
+    // Suppress unused handle warnings from before reload.
+    let _ = (ha, hc, hb)
+}
+
+test "vertical_slice cross-dim world_pool isolation, adv connector link, and unknown mtlv tag skip" {
+    let w: LaserWorld = LaserWorld.new(8u64)
+    let wr: LaserWrench = LaserWrench.new()
+    let h_node: u64 = mod_block_hash(BLK_LASER_NODE)
+    let h_adv: u64 = mod_block_hash(BLK_LASER_CONNECTOR_ADV)
+    let h_wrench: u64 = laserio_wrench_item_hash()
+
+    // Same (x, y, z) in Overworld (0) and Nether (-1) are isolated in WorldPool.
+    let .Some(ow_n) = laserio_handle_block_place(mut w, 0i32, 10i32, 64i32, 10i32, h_node, mesh.FACE_UP) else { assert false; return }
+    let .Some(ne_n) = laserio_handle_block_place(mut w, -1i32, 10i32, 64i32, 10i32, h_node, mesh.FACE_UP) else { assert false; return }
+    assert ow_n != ne_n
+    let _: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 10i32, 64i32, 10i32, mesh.FACE_UP, h_wrench, true)
+    let wrong_dim: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, -1i32, 10i32, 64i32, 10i32, mesh.FACE_UP, h_wrench, false)
+    assert wrong_dim.wrench == WrenchResult.WrongDimension
+
+    // Two LaserConnectorAdvanced link across dimensions and arbitrary distance!
+    let .Some(adv_a) = laserio_handle_block_place(mut w, 0i32, 0i32, 64i32, 0i32, h_adv, mesh.FACE_UP) else { assert false; return }
+    let .Some(adv_b) = laserio_handle_block_place(mut w, 1i32, 500i32, 70i32, -500i32, h_adv, mesh.FACE_UP) else { assert false; return }
+    let _: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, h_wrench, true)
+    let adv_res: LaserInteractOutcome = laserio_handle_block_interact(mut w, mut wr, 1i32, 500i32, 70i32, -500i32, mesh.FACE_UP, h_wrench, false)
+    assert adv_res.wrench == WrenchResult.LinkedAdv
+    assert LaserWorld.adv_partner_of(w, adv_a) == adv_b
+    assert LaserWorld.adv_partner_of(w, adv_b) == adv_a
+
+    // Construct a forward-compat MTLV stream with future schema version + unknown tags at root and node level.
+    let sw: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER + 1u16)
+    sw.put_i64(1u16, 123_456i64)
+    sw.put_u64(2u16, 77u64)
+    sw.put_str(9001u16, "future-root-field")
+    sw.begin_nested(9002u16)
+    sw.put_u64(1u16, 0xDEAD_BEEFu64)
+    sw.end_nested()
+    sw.begin_nested(10u16)
+    sw.put_i64(1u16, -1i64)
+    sw.put_u64(2u16, graph.pack_pos(3i32, 70i32, -4i32))
+    sw.put_u8(3u16, BLK_LASER_CONNECTOR.to_u8())
+    sw.put_u8(4u16, mesh.FACE_EAST | NODE_STATE_SHOW_PARTICLES)
+    sw.put_u32(777u16, 0x12345678u32)
+    sw.begin_nested(12u16)
+    sw.put_u8(1u16, graph.DIR_NORTH)
+    sw.put_u8(2u16, world_pool.PortMode.to_u8(.Output))
+    sw.put_u8(3u16, 1u8)
+    sw.put_u8(4u16, 11u8)
+    sw.put_bool(5u16, true)
+    sw.put_u8(6u16, world_pool.REDSTONE_HIGH)
+    sw.put_bool(888u16, true)
+    sw.end_nested()
+    sw.end_nested()
+    let raw_fwd: Vec<u8> = sw.finish()
+    let .Some(wf) = decode_laserio_mtlv(raw_fwd.view_of()) else {
+        assert false
+        return
+    }
+    assert wf.max_fe_tick == 123_456i64 && wf.tick_count == 77u64
+    let .Some(cn) = LaserWorld.node_at_xyz(wf, -1i32, 3i32, 70i32, -4i32) else { assert false; return }
+    assert LaserWorld.get_face_channel(wf, cn, graph.DIR_NORTH) == 11u8
+    assert LaserWorld.is_face_wrench_disabled(wf, cn, graph.DIR_NORTH)
+    assert LaserWorld.get_face_redstone_mode(wf, cn, graph.DIR_NORTH) == world_pool.REDSTONE_HIGH
+    assert LaserWorld.face_port_mode(wf, cn, graph.DIR_NORTH) == world_pool.PortMode.Output
+}
+
+test "vertical_slice msh2 15-box x 6-facing shapes, vertex32 overlays, and 0-arg hooks" {
+    let mcnt: Vec<u8> = build_content_defs()
+    let raw: [u8] = mcnt.view_of()
+    let msh2: [u8] = content.mcnt_msh2_slice(raw)
+    assert content.msh2_verify(msh2)
+
+    let h_node: u64 = content.id_hash(LASERIO_NS, "laser_node")
+    let h_conn: u64 = content.id_hash(LASERIO_NS, "laser_connector")
+    let h_adv: u64 = content.id_hash(LASERIO_NS, "laser_connector_advanced")
+
+    // Verify LaserNode default cage shape across all 3 channels.
+    let ch: u8 = 0u8
+    while ch < content.MSH2_CH_COUNT {
+        let .Some((_, ncnt)) = content.find_block_shape_msh2_by_hash(raw, h_node, content.MSH2_STATE_DEFAULT, ch) else {
+            assert false
+            return
+        }
+        assert ncnt == 1u32
+        ch += 1u8
+    }
+
+    // Verify exact 15-box x 6-facing shapes for LaserConnector and LaserConnectorAdv across all 3 channels.
+    let facing: u8 = 0u8
+    while facing < 6u8 {
+        let expected: [content.QuarterBox; 15] = laser_connector_quarter_boxes(facing)
+        ch = 0u8
+        while ch < content.MSH2_CH_COUNT {
+            let .Some((off_c, cnt_c)) = content.find_block_shape_msh2_by_hash(raw, h_conn, facing.to_u16(), ch) else {
+                assert false
+                return
+            }
+            assert cnt_c == 15u32
+            let .Some((off_a, cnt_a)) = content.find_block_shape_msh2_by_hash(raw, h_adv, facing.to_u16(), ch) else {
+                assert false
+                return
+            }
+            assert cnt_a == 15u32
+            let bi: u32 = 0u32
+            while bi < 15u32 {
+                assert content.msh2_read_box(raw, off_c, bi) == .Some(expected[bi.to_u64()])
+                assert content.msh2_read_box(raw, off_a, bi) == .Some(expected[bi.to_u64()])
+                bi += 1u32
+            }
+            ch += 1u8
+        }
+        facing += 1u8
+    }
+
+    // Verify mesh.Vertex32Builder emits exact 32-byte packed block and beam overlay geometry.
+    let node_v32: mesh.Vertex32Builder = build_laserio_node_mesh_v32(0x01u8)
+    assert node_v32.vertex_count() == (14u64 * 6u64 * 4u64)
+    assert node_v32.verts.len() == node_v32.vertex_count() * mesh.VERTEX32_BYTES
+    assert node_v32.index_count() == (14u64 * 6u64 * 6u64)
+
+    let conn_v32: mesh.Vertex32Builder = build_laserio_connector_mesh_v32(mesh.FACE_EAST)
+    assert conn_v32.vertex_count() == (15u64 * 6u64 * 4u64)
+    assert conn_v32.verts.len() == conn_v32.vertex_count() * mesh.VERTEX32_BYTES
+
+    let ov: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    let bl: BeamLink = BeamLink.from_blocks(0u32, 0i32, 64i32, 0i32, 1u32, 4i32, 64i32, 0i32, BEAM_DEFAULT_RED_RGBA, 0u8, BEAM_NO_CHANNEL_TINT, false)
+    let bq: u32 = emit_link_beam_v32(mut ov, bl, [0.0f64, 64.0f64, 0.0f64], mesh.SpriteUv.full(), MAT_ID_BEAM)
+    assert bq == 4u32
+    assert ov.vertex_count() == 16u64
+    assert ov.index_count() == 24u64
+
+    // Verify counting filter Scroll on GhostFilter preserves zero-mass.
+    let fcs: storage.ContainerSession = new_filter_session(1u64, SCREEN_ID_FILTER, 0i32, 0i32, 64i32, 0i32, FILTER_COUNT)
+    let ck_iron: content.CanonicalKey = canonical_item_key("minecraft", "iron_ingot")
+    assert fcs.set_slot(FILTER_SLOT_PLAYER_MAIN_START, storage.SlotStack.new(ck_iron.id_hash, 4i32, 64i32, 0u32))
+    let m0: Vec<(u64, u32, i64)> = storage.compute_total_mass(fcs)
+    let _: storage.ClickResult = vs_must_click(mut fcs, FILTER_SLOT_PLAYER_MAIN_START.to_i32(), .PickupLeft, 0i32, 0.0f64, 64.0f64, 1.0f64)
+    let _: storage.ClickResult = vs_must_click(mut fcs, FILTER_SLOT_GHOST_START.to_i32(), .PickupLeft, 0i32, 0.0f64, 64.0f64, 1.0f64)
+    let _: storage.ClickResult = vs_must_click(mut fcs, FILTER_SLOT_GHOST_START.to_i32(), .Scroll, 63i32, 0.0f64, 64.0f64, 1.0f64)
+    assert fcs.get_slot(FILTER_SLOT_GHOST_START).count == 64i32
+    assert storage.mass_totals_equal(m0.view_of(), storage.compute_total_mass(fcs).view_of())
+
+    // Verify 0-arg hook entrypoints compile and run cleanly.
+    on_init()
+    on_server_tick()
+    on_client_tick()
+    on_block_place()
+    on_block_break()
+    on_block_interact()
+    on_chunk_load()
+    on_chunk_unload()
+    on_world_load()
+    on_world_save()
+    on_world_render_instanced()
+    on_hud_2d()
+    on_net_c2s()
+    on_net_s2c()
+    on_shutdown()
+}
