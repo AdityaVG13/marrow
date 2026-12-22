@@ -3,8 +3,9 @@ namespace refinedstorage
 // Live instanced 3D world renderer and dirty-generation mesh cache for Refined Storage 2.
 //
 // Bridges `mods/refinedstorage/cable_mesh.blood` `mesh.Vertex32Builder` emitters
-// (`rs_emit_cable_node_v32`, `rs_emit_disk_drive_leds_v32`,
-// `rs_emit_storage_monitor_overlay_v32`) plus Wireless Transmitter glow and Controller
+// (`rs_emit_cable_node_v32`, `rs_emit_disk_drive_bays_v32`, `rs_emit_disk_interface_bays_v32`,
+// `rs_emit_disk_cartridge_v32`, `rs_emit_storage_monitor_overlay_v32`) plus Wireless
+// Transmitter glow and Controller
 // energy-type LED overlays to `marrow.GpuV2.mesh_upload_v32`,
 // `marrow.GpuV2.mesh_unregister`, and `marrow.GpuV2.mesh_draw_instanced`.
 //
@@ -30,8 +31,10 @@ pub const RS_CABLE_DYE_COUNT: u8 = 17u8
 /// Default maximum render distance in blocks for `rs_submit_world_render`.
 pub const RS_RENDER_DEFAULT_MAX_DIST: f64 = 64.0f64
 
-/// Canonical upstream MIT VFS texture path for a disconnected occupied Disk Drive bay LED.
-pub const RS_DISK_LED_DISCONNECTED_PATH: str = "assets/refinedstorage/textures/block/disk_drive/disconnected.png"
+/// Canonical upstream MIT VFS disk LED sheet path for a disconnected occupied disk bay
+/// (`assets/refinedstorage/textures/block/disk/leds.png`; slice texel `0` via
+/// `rs_disk_led_disconnected_uv`).
+pub const RS_DISK_LED_DISCONNECTED_PATH: str = RS_DISK_LEDS_TEXTURE_PATH
 
 /// Lossless 3-bit code for `RsDiskBayLed.Disconnected` in `RsRenderNodeKey.led_state`
 /// (preserving codes `0..=4` from `disk_led_pack_u3`).
@@ -91,6 +94,8 @@ priv const RRL_DOMAIN_DISK_DRIVE: u64 = 2u64
 priv const RRL_DOMAIN_MONITOR: u64 = 3u64
 priv const RRL_DOMAIN_WIRELESS: u64 = 4u64
 priv const RRL_DOMAIN_CONTROLLER: u64 = 5u64
+priv const RRL_DOMAIN_DISK_INTERFACE: u64 = 6u64
+priv const RRL_RENDER_TAG_DISK_INTERFACE: u16 = 0x0600u16
 priv const RRL_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
 priv const RRL_QUAD_VERTS: u64 = 4u64
 priv const RRL_LIGHT_FULL: u8 = 240u8
@@ -283,6 +288,7 @@ pub fn rs_render_kind_supported(kind: RsNodeKind) -> bool {
         .Constructor => true,
         .Destructor => true,
         .DiskDrive => true,
+        .DiskInterface => true,
         .StorageMonitor => true,
         .WirelessTransmitter => true,
         .Controller => true,
@@ -1065,21 +1071,50 @@ priv fn rrl_lookup_or_empty(atlas: RsAtlasUvs, path: str) -> mesh.SpriteUv {
     }
 }
 
+priv fn rrl_disk_is_fluid(kind_mask: u8) -> bool {
+    (kind_mask & storage.KIND_MASK_FLUID) != 0u8 && (kind_mask & storage.KIND_MASK_ITEM) == 0u8
+}
+
+priv fn rrl_pack_fluid_mask8(is_fluid: [bool; 8]) -> u8 {
+    let mask: u8 = 0u8
+    let s: u64 = 0u64
+    while s < RS_DISK_DRIVE_SLOTS {
+        if is_fluid[s] {
+            mask = mask | (1u8 << s.to_u8())
+        }
+        s += 1u64
+    }
+    mask
+}
+
+priv fn rrl_hash_disk_bay_uvs(mut uh: std.hash.Xxh64, atlas: RsAtlasUvs, fluid_mask: u8) {
+    let leds_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_DISK_LEDS_TEXTURE_PATH)
+    let disc_uv: mesh.SpriteUv = rs_disk_led_disconnected_uv(leds_uv)
+    let disk_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_DISK_TEXTURE_PATH)
+    let fluid_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_FLUID_DISK_TEXTURE_PATH)
+    rrl_hash_uv(mut uh, leds_uv)
+    rrl_hash_uv(mut uh, disc_uv)
+    rrl_hash_uv(mut uh, disk_uv)
+    rrl_hash_uv(mut uh, fluid_uv)
+    rrl_hash_u8(mut uh, fluid_mask)
+}
+
 priv fn rrl_resolve_drive_bays(
     pool: RsNodePool,
     net: storage.StorageNetwork,
     idx: u64,
     online: bool,
-) -> ([DiskLed; 8], [bool; 8]) {
+) -> ([DiskLed; 8], [bool; 8], [bool; 8]) {
     let leds: [DiskLed; 8] = [DiskLed.Empty; 8]
     let has_disk: [bool; 8] = [false; 8]
+    let is_fluid: [bool; 8] = [false; 8]
     let pidx: u32 = pool.payload_idx[idx]
     if pidx == RS_NO_PAYLOAD {
-        return (leds, has_disk)
+        return (leds, has_disk, is_fluid)
     }
     let di: u64 = pidx.to_u64()
     if di >= pool.drive_slots.len() || di >= pool.drive_led_mask_ext.len() {
-        return (leds, has_disk)
+        return (leds, has_disk, is_fluid)
     }
     let slots: [Option<u32>; 8] = pool.drive_slots[di]
     let mask_ext: u32 = pool.drive_led_mask_ext[di]
@@ -1088,12 +1123,13 @@ priv fn rrl_resolve_drive_bays(
         match slots[s] {
             .Some(disk_idx) => {
                 has_disk[s] = true
-                if online {
-                    if disk_idx.to_u64() < net.disks.len() {
+                if disk_idx.to_u64() < net.disks.len() {
+                    is_fluid[s] = rrl_disk_is_fluid(net.disks[disk_idx.to_u64()].kind_mask)
+                    if online {
                         leds[s] = disk_slot_led(slots[s], net, true)
-                    } else {
-                        leds[s] = unpack_disk_led_ext(mask_ext, s)
                     }
+                } else if online {
+                    leds[s] = unpack_disk_led_ext(mask_ext, s)
                 }
             },
             .None => {
@@ -1108,7 +1144,51 @@ priv fn rrl_resolve_drive_bays(
         }
         s += 1u64
     }
-    (leds, has_disk)
+    (leds, has_disk, is_fluid)
+}
+
+priv fn rrl_resolve_disk_interface_bays(
+    pool: RsNodePool,
+    phase2: Phase2State,
+    idx: u64,
+    node_active: bool,
+) -> ([DiskLed; 6], [bool; 6], [bool; 6], bool) {
+    let leds: [DiskLed; 6] = [DiskLed.Empty; 6]
+    let has_disk: [bool; 6] = [false; 6]
+    let is_fluid: [bool; 6] = [false; 6]
+    let pidx: u32 = pool.payload_idx[idx]
+    if pidx == RS_NO_PAYLOAD {
+        return (leds, has_disk, is_fluid, false)
+    }
+    let mi: u64 = pidx.to_u64()
+    if mi >= phase2.manipulators.len() {
+        return (leds, has_disk, is_fluid, false)
+    }
+    let online: bool = node_active && phase2.manipulators[mi].active
+    let s: u64 = 0u64
+    while s < DISK_MANIP_INPUT_SLOTS {
+        if s < phase2.manipulators[mi].input_slots.len() {
+            if phase2.manipulators[mi].input_slots[s] is .Some(disk) {
+                has_disk[s] = true
+                is_fluid[s] = rrl_disk_is_fluid(disk.kind_mask)
+                if online {
+                    leds[s] = disk_led_state(storage.StorageDisk.used(disk), disk.capacity, true)
+                }
+            }
+        }
+        if s < DISK_MANIP_OUTPUT_SLOTS && s < phase2.manipulators[mi].output_slots.len() {
+            if phase2.manipulators[mi].output_slots[s] is .Some(disk) {
+                let dst: u64 = DISK_MANIP_INPUT_SLOTS + s
+                has_disk[dst] = true
+                is_fluid[dst] = rrl_disk_is_fluid(disk.kind_mask)
+                if online {
+                    leds[dst] = disk_led_state(storage.StorageDisk.used(disk), disk.capacity, true)
+                }
+            }
+        }
+        s += 1u64
+    }
+    (leds, has_disk, is_fluid, online)
 }
 
 priv fn rrl_resolve_monitor_icon(
@@ -1313,19 +1393,41 @@ priv fn rrl_compute_node_key(
     }
 
     if kind == RsNodeKind.DiskDrive {
-        let (leds, has_disk): ([DiskLed; 8], [bool; 8]) = rrl_resolve_drive_bays(pool, world.storage, idx, active)
+        let (leds, has_disk, is_fluid): ([DiskLed; 8], [bool; 8], [bool; 8]) =
+            rrl_resolve_drive_bays(pool, world.storage, idx, active)
         let led_state: u32 = rs_pack_disk_bay_state(leds, has_disk, active)
-        let dsp: RsDiskLedSprites = RsAtlasUvs.disk_led_sprites(atlas)
-        let disc_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_DISK_LED_DISCONNECTED_PATH)
-        rrl_hash_uv(mut uh, dsp.green)
-        rrl_hash_uv(mut uh, dsp.orange)
-        rrl_hash_uv(mut uh, dsp.red)
-        rrl_hash_uv(mut uh, dsp.full)
-        rrl_hash_uv(mut uh, disc_uv)
+        rrl_hash_disk_bay_uvs(mut uh, atlas, rrl_pack_fluid_mask8(is_fluid))
         return RsRenderNodeKey {
             id: node_id
             connect_mask: 0u8
             active: active
+            cover_mask: 0u16
+            led_state: led_state
+            kind_u8: kind_u8
+            dye: 0u8
+            facing: facing
+            uv_hash: std.hash.Xxh64.finish(uh)
+        }
+    }
+
+    if kind == RsNodeKind.DiskInterface {
+        let (leds6, has6, fluid6, online): ([DiskLed; 6], [bool; 6], [bool; 6], bool) =
+            rrl_resolve_disk_interface_bays(pool, phase2, idx, active)
+        let leds8: [DiskLed; 8] = [
+            leds6[0], leds6[1], leds6[2], leds6[3], leds6[4], leds6[5], DiskLed.Empty, DiskLed.Empty,
+        ]
+        let has8: [bool; 8] = [
+            has6[0], has6[1], has6[2], has6[3], has6[4], has6[5], false, false,
+        ]
+        let fluid8: [bool; 8] = [
+            fluid6[0], fluid6[1], fluid6[2], fluid6[3], fluid6[4], fluid6[5], false, false,
+        ]
+        let led_state: u32 = rs_pack_disk_bay_state(leds8, has8, online)
+        rrl_hash_disk_bay_uvs(mut uh, atlas, rrl_pack_fluid_mask8(fluid8))
+        return RsRenderNodeKey {
+            id: node_id
+            connect_mask: 0u8
+            active: online
             cover_mask: 0u16
             led_state: led_state
             kind_u8: kind_u8
@@ -1457,28 +1559,34 @@ priv fn rrl_build_node_mesh(
     }
 
     if kind == RsNodeKind.DiskDrive {
-        let (leds, has_disk): ([DiskLed; 8], [bool; 8]) = rrl_resolve_drive_bays(pool, world.storage, idx, key.active)
+        let (leds, has_disk, is_fluid): ([DiskLed; 8], [bool; 8], [bool; 8]) =
+            rrl_resolve_drive_bays(pool, world.storage, idx, key.active)
+        let leds_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_DISK_LEDS_TEXTURE_PATH)
+        let disk_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_DISK_TEXTURE_PATH)
+        let fluid_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_FLUID_DISK_TEXTURE_PATH)
         let q: u32 = if key.active {
-            let dsp: RsDiskLedSprites = RsAtlasUvs.disk_led_sprites(atlas)
-            rs_emit_disk_drive_leds_v32(key.facing, leds, dsp, mut b)
+            rs_emit_disk_drive_bays_v32(key.facing, leds, is_fluid, disk_uv, fluid_uv, leds_uv, mut b)
         } else {
-            let disc_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_DISK_LED_DISCONNECTED_PATH)
-            let disc_leds: [DiskLed; 8] = [DiskLed.Empty; 8]
+            let acc: u32 = 0u32
             let s: u64 = 0u64
             while s < RS_DISK_DRIVE_SLOTS {
                 if has_disk[s] {
-                    disc_leds[s] = DiskLed.Green
+                    let col: i16 = (s & 1u64).to_i16()
+                    let row: i16 = (s >> 1u64).to_i16()
+                    let body_uv: mesh.SpriteUv = if is_fluid[s] { fluid_uv } else { disk_uv }
+                    acc += rs_emit_disk_cartridge_v32(
+                        key.facing,
+                        2i16 + col * 7i16,
+                        2i16 + row * 3i16,
+                        body_uv,
+                        leds_uv,
+                        DiskLed.Empty,
+                        mut b,
+                    )
                 }
                 s += 1u64
             }
-            let empty_uv: mesh.SpriteUv = rrl_empty_uv()
-            let disc_sp: RsDiskLedSprites = RsDiskLedSprites {
-                green: disc_uv
-                orange: empty_uv
-                red: empty_uv
-                full: empty_uv
-            }
-            rs_emit_disk_drive_leds_v32(key.facing, disc_leds, disc_sp, mut b)
+            acc
         }
         if q == 0u32 {
             return rrl_empty_built()
@@ -1491,6 +1599,50 @@ priv fn rrl_build_node_mesh(
             emissive: if key.active { RS_RENDER_EMISSIVE_DISK_LED } else { RS_RENDER_EMISSIVE_OFF }
             rgba_le: RS_RENDER_TINT_WHITE_LE
             meta_tag: RS_RENDER_TAG_DISK_DRIVE | (key.facing.to_u16() & 7u16)
+        }
+    }
+
+    if kind == RsNodeKind.DiskInterface {
+        let (leds, has_disk, is_fluid, online): ([DiskLed; 6], [bool; 6], [bool; 6], bool) =
+            rrl_resolve_disk_interface_bays(pool, phase2, idx, key.active)
+        let leds_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_DISK_LEDS_TEXTURE_PATH)
+        let disk_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_DISK_TEXTURE_PATH)
+        let fluid_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, RS_FLUID_DISK_TEXTURE_PATH)
+        let q: u32 = if online {
+            rs_emit_disk_interface_bays_v32(key.facing, leds, is_fluid, disk_uv, fluid_uv, leds_uv, mut b)
+        } else {
+            let acc: u32 = 0u32
+            let s: u64 = 0u64
+            while s < 6u64 {
+                if has_disk[s] {
+                    let col: i16 = if s < DISK_MANIP_INPUT_SLOTS { 0i16 } else { 1i16 }
+                    let row: i16 = (s % DISK_MANIP_INPUT_SLOTS).to_i16()
+                    let body_uv: mesh.SpriteUv = if is_fluid[s] { fluid_uv } else { disk_uv }
+                    acc += rs_emit_disk_cartridge_v32(
+                        key.facing,
+                        2i16 + col * 7i16,
+                        6i16 + row * 3i16,
+                        body_uv,
+                        leds_uv,
+                        DiskLed.Empty,
+                        mut b,
+                    )
+                }
+                s += 1u64
+            }
+            acc
+        }
+        if q == 0u32 {
+            return rrl_empty_built()
+        }
+        let state_tag: u32 = key.led_state ^ (key.facing.to_u32() << 28u32)
+        let ah: u64 = rs_render_hash_v32(RRL_DOMAIN_DISK_INTERFACE, 0u8, state_tag, b.verts.view_of(), b.indices.view_of())
+        return RrlBuiltMeta {
+            quad_count: q
+            asset_hash: ah
+            emissive: if online { RS_RENDER_EMISSIVE_DISK_LED } else { RS_RENDER_EMISSIVE_OFF }
+            rgba_le: RS_RENDER_TINT_WHITE_LE
+            meta_tag: RRL_RENDER_TAG_DISK_INTERFACE | (key.facing.to_u16() & 7u16)
         }
     }
 

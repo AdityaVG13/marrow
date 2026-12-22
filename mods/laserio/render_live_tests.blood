@@ -222,27 +222,72 @@ test "render_live_v32_meshes_hashes_and_face_quats" {
         s += 1u64
     }
 
-    // Exact expected quad counts: 12 struts (72), core (6), plate (12), conn body (84),
-    // crystal (6), adv body (60), adv trim (24), adv halo (24).
-    assert build_lio_mesh_slot_v32(LIO_MESH_SLOT_NODE_FRAME).index_count() == 72u64 * 6u64
-    assert build_lio_mesh_slot_v32(LIO_MESH_SLOT_NODE_CORE).index_count() == 6u64 * 6u64
+    // Exact expected quad counts: 24-strut stepped cage frame (144) + 6x6x6 core (6) = 150 (25-box cage),
+    // plate (12), 18-box angled conn body (85), crystal (6), 18-box angled adv body (85),
+    // adv trim (24), adv halo (24).
+    let nf: mesh.Vertex32Builder = build_lio_mesh_slot_v32(LIO_MESH_SLOT_NODE_FRAME)
+    let nc: mesh.Vertex32Builder = build_lio_mesh_slot_v32(LIO_MESH_SLOT_NODE_CORE)
+    let cage25: mesh.Vertex32Builder = build_laserio_node_cage25_mesh_v32(0u8)
+    assert nf.index_count() == 144u64 * 6u64
+    assert nf.vertex_count() == 144u64 * 4u64
+    assert nc.index_count() == 6u64 * 6u64
+    assert nc.vertex_count() == 6u64 * 4u64
+    assert nf.vertex_count() + nc.vertex_count() == cage25.vertex_count()
+    assert nf.index_count() + nc.index_count() == cage25.index_count()
+    // Centered core cube spans [-3/16, +3/16] blocks (matching cage25 [5,5,5]..[11,11,11] shifted by -0.5).
+    let cvi: u64 = 0u64
+    while cvi < nc.vertex_count() {
+        let .Some(cv) = mesh.read_vertex32_le(nc.verts.view_of(), cvi * mesh.VERTEX32_BYTES) else { assert false; return }
+        assert lrlt_approx(std.f32.abs(cv.pos[0]), 3.0f32 / 16.0f32, 0.0001f32)
+        assert lrlt_approx(std.f32.abs(cv.pos[1]), 3.0f32 / 16.0f32, 0.0001f32)
+        assert lrlt_approx(std.f32.abs(cv.pos[2]), 3.0f32 / 16.0f32, 0.0001f32)
+        assert cv.joints[1] == MAT_ID_CRYSTAL
+        cvi += 1u64
+    }
     assert build_lio_mesh_slot_v32(LIO_MESH_SLOT_NODE_PLATE_BASE).index_count() == 12u64 * 6u64
-    assert build_lio_mesh_slot_v32(LIO_MESH_SLOT_CONN_BODY_BASE).index_count() == 84u64 * 6u64
+    assert build_lio_mesh_slot_v32(LIO_MESH_SLOT_CONN_BODY_BASE).index_count() == 85u64 * 6u64
     assert build_lio_mesh_slot_v32(LIO_MESH_SLOT_CONN_CRYSTAL).index_count() == 6u64 * 6u64
-    assert build_lio_mesh_slot_v32(LIO_MESH_SLOT_ADV_BODY_BASE).index_count() == 60u64 * 6u64
+    assert build_lio_mesh_slot_v32(LIO_MESH_SLOT_ADV_BODY_BASE).index_count() == 85u64 * 6u64
     assert build_lio_mesh_slot_v32(LIO_MESH_SLOT_ADV_TRIM_BASE).index_count() == 24u64 * 6u64
     assert build_lio_mesh_slot_v32(LIO_MESH_SLOT_ADV_HALO).index_count() == 24u64 * 6u64
 
-    // Every connector face has distinct rotated vertex bytes and unit-length face quaternions.
+    // Direct emit helpers match the slot builders and remap UVs into custom sub-rects.
+    let sub_uv: mesh.SpriteUv = mesh.SpriteUv.new(0.25f32, 0.5f32, 0.5f32, 0.75f32)
+    let eb_frame: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    assert emit_lio_node_frame_v32(mut eb_frame, mesh.SpriteUv.full()) == 144u32
+    let eb_core: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    assert emit_lio_node_core_v32(mut eb_core, mesh.SpriteUv.full()) == 6u32
+    let eb_conn: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    assert emit_lio_connector_body_v32(mut eb_conn, mesh.FACE_DOWN, sub_uv) == 85u32
+    let .Some(sv0) = mesh.read_vertex32_le(eb_conn.verts.view_of(), 0u64) else { assert false; return }
+    let su0: f32 = sv0.uv[0].to_u32().to_f32() / 65535.0f32
+    let sv0_v: f32 = sv0.uv[1].to_u32().to_f32() / 65535.0f32
+    assert su0 >= 0.249f32 && su0 <= 0.501f32 && sv0_v >= 0.499f32 && sv0_v <= 0.751f32
+    let eb_adv: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    assert emit_lio_connector_adv_body_v32(mut eb_adv, mesh.FACE_UP, sub_uv) == 85u32
+
+    // Every connector and advanced connector face matches build_laserio_connector_18_mesh_v32,
+    // has distinct rotated vertex bytes, and yields unit-length face quaternions.
     let f_digests: [u64; 6] = [0u64; 6]
+    let adv_digests: [u64; 6] = [0u64; 6]
     let f: u8 = 0u8
     while f < 6u8 {
         let cb: mesh.Vertex32Builder = build_lio_mesh_slot_v32(LIO_MESH_SLOT_CONN_BODY_BASE + f.to_u64())
+        let .Some(ref_c) = build_laserio_connector_18_mesh_v32(f, false) else { assert false; return }
+        assert cb.index_count() == 85u64 * 6u64
+        assert std.bytes.eq(cb.verts.view_of(), ref_c.verts.view_of())
         let dig: u64 = std.hash.fnv1a(cb.verts.view_of())
         f_digests[f.to_u64()] = dig
+        let ab: mesh.Vertex32Builder = build_lio_mesh_slot_v32(LIO_MESH_SLOT_ADV_BODY_BASE + f.to_u64())
+        let .Some(ref_a) = build_laserio_connector_18_mesh_v32(f, true) else { assert false; return }
+        assert ab.index_count() == 85u64 * 6u64
+        assert std.bytes.eq(ab.verts.view_of(), ref_a.verts.view_of())
+        let adig: u64 = std.hash.fnv1a(ab.verts.view_of())
+        adv_digests[f.to_u64()] = adig
         let k: u8 = 0u8
         while k < f {
             assert f_digests[k.to_u64()] != dig
+            assert adv_digests[k.to_u64()] != adig
             k += 1u8
         }
         let q: [f32; 4] = lio_face_orient_quat(f)
@@ -762,15 +807,21 @@ test "render_live_v32_all_29_slots_and_release_gpu_handles" {
         let s0: LioRenderStats = lio_submit_world_render(mut cache, st, 0i32, 0.25f32, 4.0f32, 64.0f32, 1.0f32, 64.0f32, .None)
         assert s0.meshes_registered_now == LIO_MESH_SLOT_COUNT.to_u32()
         assert LioRenderCache.registered_count(cache) == LIO_MESH_SLOT_COUNT.to_u32()
-        let (uc, unshaded, ok): (u64, u32, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u32, bool)>(sim, |mut ss: marrow.SimState| -> (u64, u32, bool) {
+        let h_frame: u64 = lio_mesh_asset_hash(LIO_MESH_SLOT_NODE_FRAME)
+        let h_core: u64 = lio_mesh_asset_hash(LIO_MESH_SLOT_NODE_CORE)
+        let h_conn0: u64 = lio_mesh_asset_hash(LIO_MESH_SLOT_CONN_BODY_BASE)
+        let h_adv0: u64 = lio_mesh_asset_hash(LIO_MESH_SLOT_ADV_BODY_BASE)
+        let (uc, unshaded, ok, verified_mask): (u64, u32, bool, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u32, bool, u32)>(sim, |mut ss: marrow.SimState| -> (u64, u32, bool, u32) {
             let valid: bool = true
             let unsh: u32 = 0u32
+            let seen: u32 = 0u32
             let i: u64 = 0u64
             while i < ss.mesh_uploads.len() {
+                let ah: u64 = ss.mesh_uploads[i].asset_hash
                 let vl: u64 = ss.mesh_uploads[i].verts_32b.len()
                 let il: u64 = ss.mesh_uploads[i].indices.len()
                 if ss.mesh_uploads[i].mesh_id == 0u32
-                    || ss.mesh_uploads[i].asset_hash == 0u64
+                    || ah == 0u64
                     || vl == 0u64
                     || (vl % 32u64) != 0u64
                     || il == 0u64
@@ -778,14 +829,27 @@ test "render_live_v32_all_29_slots_and_release_gpu_handles" {
                 {
                     valid = false
                 }
+                if ah == h_frame {
+                    if vl != 144u64 * 4u64 * 32u64 || il != 144u64 * 6u64 { valid = false }
+                    seen = seen | 1u32
+                } else if ah == h_core {
+                    if vl != 6u64 * 4u64 * 32u64 || il != 6u64 * 6u64 { valid = false }
+                    seen = seen | 2u32
+                } else if ah == h_conn0 {
+                    if vl != 85u64 * 4u64 * 32u64 || il != 85u64 * 6u64 { valid = false }
+                    seen = seen | 4u32
+                } else if ah == h_adv0 {
+                    if vl != 85u64 * 4u64 * 32u64 || il != 85u64 * 6u64 { valid = false }
+                    seen = seen | 8u32
+                }
                 if (ss.mesh_uploads[i].flags & gpu.MESH_FLAG_UNSHADED.to_u32()) != 0u32 {
                     unsh += 1u32
                 }
                 i += 1u64
             }
-            (ss.mesh_uploads.len(), unsh, valid)
+            (ss.mesh_uploads.len(), unsh, valid, seen)
         })
-        assert uc == 29u64 && unshaded == 4u32 && ok
+        assert uc == 29u64 && unshaded == 4u32 && ok && verified_mask == 15u32
 
         LioRenderCache.release_gpu_handles(mut cache)
         assert LioRenderCache.registered_count(cache) == 0u32

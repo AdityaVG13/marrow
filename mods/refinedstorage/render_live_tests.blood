@@ -11,7 +11,7 @@ namespace refinedstorage
 //   - Solid and hollow cable covers sampling target block `FaceUvs` (plus UV repaint
 //     invalidation and face clearing).
 //   - `DiskDrive` `2x4` bay LED overlays across all 4 states (`disconnected`, `normal`,
-//     `near_capacity`, `full`) plus empty bays via `rs_emit_disk_drive_leds_v32`.
+//     `near_capacity`, `full`) plus protruding cartridges via `rs_emit_disk_drive_bays_v32` and `rs_emit_disk_interface_bays_v32`.
 //   - `StorageMonitor` centered `8x8` px item and fluid overlay quads via
 //     `rs_emit_storage_monitor_overlay_v32` (active, inactive, resource swap, clear).
 //   - `WirelessTransmitter` active glow indicator (inactive, active, creative, 6 faces)
@@ -66,14 +66,12 @@ priv fn rrl_t_full_atlas() -> RsAtlasUvs {
         pk += 1u8
     }
 
-    // Disk Drive LED sprites (disconnected, normal, near_capacity, full).
-    assert RsAtlasUvs.insert(mut atlas, RS_DISK_LED_DISCONNECTED_PATH, 0u32, rrl_t_tile_uv(slot))
+    // Disk LED sheet (leds.png, sliced into 1x1 texels 0..3) and protruding cartridge textures.
+    assert RsAtlasUvs.insert(mut atlas, RS_DISK_LEDS_TEXTURE_PATH, 0u32, rrl_t_tile_uv(slot))
     slot += 1u32
-    assert RsAtlasUvs.insert(mut atlas, rs_disk_led_texture_path(DiskLed.Green), 0u32, rrl_t_tile_uv(slot))
+    assert RsAtlasUvs.insert(mut atlas, RS_DISK_TEXTURE_PATH, 0u32, rrl_t_tile_uv(slot))
     slot += 1u32
-    assert RsAtlasUvs.insert(mut atlas, rs_disk_led_texture_path(DiskLed.Orange), 0u32, rrl_t_tile_uv(slot))
-    slot += 1u32
-    assert RsAtlasUvs.insert(mut atlas, rs_disk_led_texture_path(DiskLed.Full), 0u32, rrl_t_tile_uv(slot))
+    assert RsAtlasUvs.insert(mut atlas, RS_FLUID_DISK_TEXTURE_PATH, 0u32, rrl_t_tile_uv(slot))
     slot += 1u32
 
     // Wireless Transmitter cutouts (all 16 dyes).
@@ -229,23 +227,49 @@ priv fn rrl_t_entry_has_mat(entry: RsCachedNodeMesh, mat_id: u8) -> bool {
     false
 }
 
-priv fn rrl_t_entry_uvs_match_rect(entry: RsCachedNodeMesh, rect: mesh.SpriteUv) -> bool {
-    let vcount: u64 = entry.verts.len() / mesh.VERTEX32_BYTES
-    if vcount == 0u64 {
-        return false
-    }
-    let eps: f32 = 2.0e-4f32
+priv fn rrl_t_assert_v32_disk_bays_valid(entry: RsCachedNodeMesh) {
+    assert entry.verts.len() == entry.quad_count.to_u64() * 4u64 * mesh.VERTEX32_BYTES
+    assert entry.indices.len() == entry.quad_count.to_u64() * 6u64
+    let lo: f32 = -(1.0f32 / 16.0f32) - 1.0e-4f32
+    let hi: f32 = 1.0f32 + (1.0f32 / 16.0f32) + 1.0e-4f32
+    let protruded: bool = false
+    let vcount: u64 = entry.quad_count.to_u64() * 4u64
     let vi: u64 = 0u64
     while vi < vcount {
-        let off: u64 = vi * mesh.VERTEX32_BYTES + mesh.VERTEX32_UV_OFFSET
-        let u: f32 = wire.get_u16_le(entry.verts.view_of(), off).to_u32().to_f32() / 65535.0f32
-        let v: f32 = wire.get_u16_le(entry.verts.view_of(), off + 2u64).to_u32().to_f32() / 65535.0f32
-        if u < rect.u0 - eps || u > rect.u1 + eps || v < rect.v0 - eps || v > rect.v1 + eps {
-            return false
+        let off: u64 = vi * mesh.VERTEX32_BYTES
+        let px: f32 = wire.get_f32_le(entry.verts.view_of(), off + 0u64)
+        let py: f32 = wire.get_f32_le(entry.verts.view_of(), off + 4u64)
+        let pz: f32 = wire.get_f32_le(entry.verts.view_of(), off + 8u64)
+        assert px >= lo && px <= hi
+        assert py >= lo && py <= hi
+        assert pz >= lo && pz <= hi
+        if px < -1.0e-3f32 || px > 1.001f32 || py < -1.0e-3f32 || py > 1.001f32 || pz < -1.0e-3f32 || pz > 1.001f32 {
+            protruded = true
         }
         vi += 1u64
     }
-    true
+    assert protruded
+}
+
+priv fn rrl_t_entry_mat_uvs_match_rect(entry: RsCachedNodeMesh, mat_id: u8, rect: mesh.SpriteUv) -> bool {
+    let vcount: u64 = entry.verts.len() / mesh.VERTEX32_BYTES
+    let matched: u64 = 0u64
+    let eps: f32 = 2.0e-4f32
+    let vi: u64 = 0u64
+    while vi < vcount {
+        let moff: u64 = vi * mesh.VERTEX32_BYTES + mesh.VERTEX32_JOINTS_OFFSET + 1u64
+        if entry.verts[moff] == mat_id {
+            matched += 1u64
+            let off: u64 = vi * mesh.VERTEX32_BYTES + mesh.VERTEX32_UV_OFFSET
+            let u: f32 = wire.get_u16_le(entry.verts.view_of(), off).to_u32().to_f32() / 65535.0f32
+            let v: f32 = wire.get_u16_le(entry.verts.view_of(), off + 2u64).to_u32().to_f32() / 65535.0f32
+            if u < rect.u0 - eps || u > rect.u1 + eps || v < rect.v0 - eps || v > rect.v1 + eps {
+                return false
+            }
+        }
+        vi += 1u64
+    }
+    matched > 0u64
 }
 
 priv fn rrl_t_ikey(id: u32) -> resource.ResourceKey {
@@ -580,7 +604,9 @@ test "render_live disk drive LED overlays cover all 4 states and empty bays" {
     let _ = storage.StorageDisk.insert(mut d_full, iron, 1000i64, false)
     assert RsWorld.mount_drive_disk(mut w, drive, 3u64, move d_full)
 
-    // State 1: Disconnected (offline with 4 installed disks -> 4 disconnected LED quads, emissive = 0).
+    assert RS_DISK_LED_DISCONNECTED_PATH == RS_DISK_LEDS_TEXTURE_PATH
+
+    // State 1: Disconnected (offline with 4 installed disks -> 4 protruding cartridges + texel-0 LEDs, emissive = 0).
     w.nodes.active[drive.to_u64()] = false
     RsNodePool.update_all_drive_leds(mut w.nodes, w.storage, false)
     marrow.sim_advance_frame(sim)
@@ -588,17 +614,19 @@ test "render_live disk drive LED overlays cover all 4 states and empty bays" {
         rs_submit_world_render(mut cache, w, p2, atlas, cam)
     }
     assert s_disc.submitted_instances == 1u32
-    assert RsRenderCache.node_quad_count(cache, drive) == 4u32
+    assert RsRenderCache.node_quad_count(cache, drive) == 4u32 * RS_DISK_BAY_QUADS
     let mid_disc: u32 = RsRenderCache.node_mesh_id(cache, drive)
     let .Some(ei_disc) = RsRenderCache.entry_index(cache, drive) else { assert false; return }
-    rrl_t_assert_v32_valid(cache.entries[ei_disc])
+    rrl_t_assert_v32_disk_bays_valid(cache.entries[ei_disc])
+    assert rrl_t_entry_has_mat(cache.entries[ei_disc], RS_MAT_ID_DISK)
     assert rrl_t_entry_has_mat(cache.entries[ei_disc], RS_MAT_ID_DISK_LED)
-    let .Some(disc_uv) = RsAtlasUvs.lookup(atlas, RS_DISK_LED_DISCONNECTED_PATH) else { assert false; return }
-    assert rrl_t_entry_uvs_match_rect(cache.entries[ei_disc], disc_uv)
+    let .Some(leds_sheet) = RsAtlasUvs.lookup(atlas, RS_DISK_LEDS_TEXTURE_PATH) else { assert false; return }
+    let disc_uv: mesh.SpriteUv = rs_disk_led_disconnected_uv(leds_sheet)
+    assert rrl_t_entry_mat_uvs_match_rect(cache.entries[ei_disc], RS_MAT_ID_DISK_LED, disc_uv)
     let .Some(inst_disc) = rrl_t_find_instance_by_mesh(sim, mid_disc) else { assert false; return }
     assert inst_disc.light_mat[2u64] == RS_RENDER_EMISSIVE_OFF
 
-    // States 2, 3, 4: Online (normal + near_capacity + full -> 4 lit quads, emissive = RS_RENDER_EMISSIVE_DISK_LED).
+    // States 2, 3, 4: Online (normal + near_capacity + full -> 4 protruding bay meshes, emissive = RS_RENDER_EMISSIVE_DISK_LED).
     w.nodes.active[drive.to_u64()] = true
     RsNodePool.update_all_drive_leds(mut w.nodes, w.storage, true)
     marrow.sim_advance_frame(sim)
@@ -607,7 +635,7 @@ test "render_live disk drive LED overlays cover all 4 states and empty bays" {
     }
     assert s_on.submitted_instances == 1u32
     assert s_on.rebuilt_nodes == 1u32
-    assert RsRenderCache.node_quad_count(cache, drive) == 4u32
+    assert RsRenderCache.node_quad_count(cache, drive) == 4u32 * RS_DISK_BAY_QUADS
     let mid_on: u32 = RsRenderCache.node_mesh_id(cache, drive)
     assert mid_on != mid_disc
     let .Some(inst_on) = rrl_t_find_instance_by_mesh(sim, mid_on) else { assert false; return }
@@ -660,6 +688,54 @@ test "render_live disk drive LED overlays cover all 4 states and empty bays" {
     assert m_disc != m_norm && m_disc != m_near && m_disc != m_full
     assert m_norm != m_near && m_norm != m_full
     assert m_near != m_full
+
+    // Swapping an item disk for a fluid disk triggers a rebuild with fluid_disk.png UVs.
+    let d_fl_item: u32 = RsNodePool.add_disk_drive(mut w.nodes, 0i32, 5i32, 64i32, 0i32)
+    w.nodes.active[d_fl_item.to_u64()] = true
+    assert RsWorld.mount_drive_disk(mut w, d_fl_item, 0u64, storage.StorageDisk.item(3u64, 1u64, 1000i64))
+    RsNodePool.update_all_drive_leds(mut w.nodes, w.storage, true)
+    marrow.sim_advance_frame(sim)
+    let _: RsRenderStats = provide { marrow.SimHostV2(sim) } { rs_submit_world_render(mut cache, w, p2, atlas, cam) }
+    let m_item_disk: u32 = RsRenderCache.node_mesh_id(cache, d_fl_item)
+    assert RsWorld.unmount_drive_disk(mut w, d_fl_item, 0u64) is .Some(_)
+    assert RsWorld.mount_drive_disk(mut w, d_fl_item, 0u64, storage.StorageDisk.fluid(3u64, 2u64, 1000i64))
+    RsNodePool.update_all_drive_leds(mut w.nodes, w.storage, true)
+    marrow.sim_advance_frame(sim)
+    let _: RsRenderStats = provide { marrow.SimHostV2(sim) } { rs_submit_world_render(mut cache, w, p2, atlas, cam) }
+    let m_fluid_disk: u32 = RsRenderCache.node_mesh_id(cache, d_fl_item)
+    assert m_fluid_disk != 0u32 && m_fluid_disk != m_item_disk
+
+    // DiskInterface 2x3 protruding bays: 2 input (item + fluid) + 1 output (item) = 3 * RS_DISK_BAY_QUADS.
+    assert rs_render_kind_supported(RsNodeKind.DiskInterface)
+    let dm: DiskManipulator = DiskManipulator.new(DiskManipMode.InsertIntoNet)
+    let _ = DiskManipulator.put_input(mut dm, 0u64, storage.StorageDisk.item(4u64, 1u64, 1000i64))
+    let _ = DiskManipulator.put_input(mut dm, 2u64, storage.StorageDisk.fluid(4u64, 2u64, 1000i64))
+    let _ = DiskManipulator.put_output(mut dm, 1u64, storage.StorageDisk.item(4u64, 3u64, 1000i64))
+    let mi: u32 = p2.manipulators.len().to_u32()
+    p2.manipulators.push(move dm)
+    let di_node: u32 = RsNodePool.add_node_ext(
+        mut w.nodes, RsNodeKind.DiskInterface, RS_DISK_INTERFACE,
+        0i32, 7i32, 64i32, 0i32, 0u8, 0u8, content.FACE_NORTH, 0u8, mi,
+    )
+    w.nodes.active[di_node.to_u64()] = false
+    marrow.sim_advance_frame(sim)
+    let _: RsRenderStats = provide { marrow.SimHostV2(sim) } { rs_submit_world_render(mut cache, w, p2, atlas, cam) }
+    assert RsRenderCache.node_quad_count(cache, di_node) == 3u32 * RS_DISK_BAY_QUADS
+    let m_di_off: u32 = RsRenderCache.node_mesh_id(cache, di_node)
+    let .Some(ei_di) = RsRenderCache.entry_index(cache, di_node) else { assert false; return }
+    rrl_t_assert_v32_disk_bays_valid(cache.entries[ei_di])
+    assert rrl_t_entry_mat_uvs_match_rect(cache.entries[ei_di], RS_MAT_ID_DISK_LED, disc_uv)
+    let .Some(inst_di_off) = rrl_t_find_instance_by_mesh(sim, m_di_off) else { assert false; return }
+    assert inst_di_off.light_mat[2u64] == RS_RENDER_EMISSIVE_OFF
+
+    w.nodes.active[di_node.to_u64()] = true
+    marrow.sim_advance_frame(sim)
+    let _: RsRenderStats = provide { marrow.SimHostV2(sim) } { rs_submit_world_render(mut cache, w, p2, atlas, cam) }
+    assert RsRenderCache.node_quad_count(cache, di_node) == 3u32 * RS_DISK_BAY_QUADS
+    let m_di_on: u32 = RsRenderCache.node_mesh_id(cache, di_node)
+    assert m_di_on != 0u32 && m_di_on != m_di_off
+    let .Some(inst_di_on) = rrl_t_find_instance_by_mesh(sim, m_di_on) else { assert false; return }
+    assert inst_di_on.light_mat[2u64] == RS_RENDER_EMISSIVE_DISK_LED
 }
 
 test "render_live storage monitor emits 8x8 item and fluid overlay quad via cable_mesh" {
@@ -1139,27 +1215,36 @@ test "render_live mesh_upload_v32 payloads, eviction unregister, and release_gpu
     w.nodes.active[tx.to_u64()] = true
     let ctrl: u32 = RsNodePool.add_controller(mut w.nodes, 0i32, 12i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 1000i64, 1000i64)
     w.nodes.active[ctrl.to_u64()] = true
+    let dm: DiskManipulator = DiskManipulator.new(DiskManipMode.InsertIntoNet)
+    let _ = DiskManipulator.put_input(mut dm, 0u64, storage.StorageDisk.item(2u64, 1u64, 1000i64))
+    let _ = DiskManipulator.put_output(mut dm, 0u64, storage.StorageDisk.fluid(2u64, 2u64, 1000i64))
+    p2.manipulators.push(move dm)
+    let di_node: u32 = RsNodePool.add_node_ext(
+        mut w.nodes, RsNodeKind.DiskInterface, RS_DISK_INTERFACE,
+        0i32, 14i32, 64i32, 0i32, 0u8, 0u8, content.FACE_NORTH, 0u8, 0u32,
+    )
+    w.nodes.active[di_node.to_u64()] = true
 
     provide { RrlCountingGpu(counts) } {
         let s1: RsRenderStats = rs_submit_world_render(mut cache, w, p2, atlas, cam)
-        assert s1.submitted_instances == 8u32
-        assert s1.registered_meshes == 7u32
+        assert s1.submitted_instances == 9u32
+        assert s1.registered_meshes == 8u32
         assert RsRenderCache.node_mesh_id(cache, c1) == RsRenderCache.node_mesh_id(cache, c2)
 
         let g1: RrlGpuCounts = rrl_t_read_counts(counts)
         assert g1.register_calls == 0u32
-        assert g1.upload_calls == 7u32
+        assert g1.upload_calls == 8u32
         assert g1.bad_uploads == 0u32
         assert g1.unregister_calls == 0u32
         assert g1.total_vert_bytes > 0u64 && (g1.total_vert_bytes % 32u64) == 0u64
         assert g1.total_indices > 0u64 && (g1.total_indices % 3u64) == 0u64
 
-        // Warm cache hit: 0 uploads and 0 heap allocations.
+        // Warm cache hit (including DiskDrive and DiskInterface protruding bays): 0 uploads and 0 heap allocations.
         let s2: RsRenderStats = rrl_t_zero_alloc_submit(mut cache, w, p2, atlas, cam)
         assert s2.rebuilt_nodes == 0u32
-        assert s2.cache_hits == 8u32
+        assert s2.cache_hits == 9u32
         assert s2.registered_meshes == 0u32
-        assert rrl_t_read_counts(counts).upload_calls == 7u32
+        assert rrl_t_read_counts(counts).upload_calls == 8u32
 
         // Evict one of two shared cables -> mesh_unregister must NOT fire yet.
         assert RsNodePool.remove_node(mut w.nodes, c1)
@@ -1173,18 +1258,18 @@ test "render_live mesh_upload_v32 payloads, eviction unregister, and release_gpu
         assert se2.evicted_nodes == 1u32
         assert rrl_t_read_counts(counts).unregister_calls == 1u32
 
-        // release_gpu_handles unregisters the remaining 6 handles while keeping built geometry.
+        // release_gpu_handles unregisters the remaining 7 handles while keeping built geometry.
         RsRenderCache.release_gpu_handles(mut cache)
-        assert rrl_t_read_counts(counts).unregister_calls == 7u32
+        assert rrl_t_read_counts(counts).unregister_calls == 8u32
         assert RsRenderCache.node_mesh_id(cache, c_cov) == 0u32
 
-        // Next frame re-uploads all 6 without rebuilding Vertex32 buffers.
+        // Next frame re-uploads all 7 without rebuilding Vertex32 buffers.
         let s3: RsRenderStats = rs_submit_world_render(mut cache, w, p2, atlas, cam)
         assert s3.rebuilt_nodes == 0u32
-        assert s3.cache_hits == 6u32
-        assert s3.registered_meshes == 6u32
+        assert s3.cache_hits == 7u32
+        assert s3.registered_meshes == 7u32
         let g3: RrlGpuCounts = rrl_t_read_counts(counts)
-        assert g3.upload_calls == 13u32
+        assert g3.upload_calls == 15u32
         assert g3.register_calls == 0u32
         assert g3.bad_uploads == 0u32
     }

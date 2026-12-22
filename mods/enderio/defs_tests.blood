@@ -231,9 +231,10 @@ test "enderio_defs_all_blocks_and_properties" {
     assert ed_approx_f32(fq.blast_res, EIO_FUSED_QUARTZ_BLAST_RES, 0.001f32)
     assert fq.blast_res > cg.blast_res * 100.0f32
     assert fq.render_layer == content.RENDER_TRANSLUCENT && cg.render_layer == content.RENDER_TRANSLUCENT
+    assert dfq.render_layer == content.RENDER_TRANSLUCENT && dcg.render_layer == content.RENDER_TRANSLUCENT
     assert efq.light_level == 15u8 && ecg.light_level == 15u8
     assert fq.light_level == 0u8 && cg.light_level == 0u8
-    assert (dfq.flags & content.BLK_OPAQUE) != 0u32 && (dcg.flags & content.BLK_OPAQUE) != 0u32
+    assert (dfq.flags & content.BLK_OPAQUE) == 0u32 && (dcg.flags & content.BLK_OPAQUE) == 0u32
     assert (fq.flags & content.BLK_OPAQUE) == 0u32 && (cg.flags & content.BLK_OPAQUE) == 0u32
 
     // 9 alloy blocks.
@@ -675,4 +676,90 @@ test "enderio_defs_msh2_rotated_shapes_and_mbsp_state_props" {
     let msh2: Vec<u8> = build_enderio_msh2_bytes()
     assert content.msh2_verify(msh2.view_of())
     assert content.msh2_entry_count(msh2.view_of()) > 0u32
+}
+
+test "enderio_defs_extended_pack_counts_determinism_and_no_opaque_non_solid" {
+    let p1: Vec<u8> = build_enderio_extended_content_pack()
+    let p2: Vec<u8> = build_enderio_extended_content_pack()
+    let raw: [u8] = p1.view_of()
+    assert std.slice.eq(raw, p2.view_of())
+    assert content.verify_header(raw) is .Ok(_)
+    assert content.verify_digest(raw) is .Ok(_)
+
+    // Reversed registration order yields byte-identical MCNT output.
+    let rev_b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_extended_eio_defs(mut rev_b)
+    register_enderio_meta(mut rev_b)
+    register_enderio_fluids(mut rev_b)
+    register_enderio_items(mut rev_b)
+    register_enderio_blocks(mut rev_b)
+    let p_rev: Vec<u8> = content.ContentPackBuilder.finish(move rev_b)
+    assert std.slice.eq(raw, p_rev.view_of())
+
+    assert EIO_EXT_BLOCK_COUNT == 27u32
+    assert EIO_EXT_BLOCK_ITEM_COUNT == 25u32
+    assert EIO_EXT_STANDALONE_ITEM_COUNT == 77u32
+    assert EIO_EXT_ITEM_COUNT == 102u32
+    assert EIO_TOTAL_BLOCK_COUNT == 73u32
+    assert EIO_TOTAL_ITEM_COUNT == 226u32
+    assert EIO_FLUID_COUNT == 11u32
+    assert content.count_of(raw, content.TBL_BLOCK) == 73u32
+    assert content.count_of(raw, content.TBL_ITEM) == 226u32
+    assert content.count_of(raw, content.TBL_FLUID) == 11u32
+    assert content.block_state_prop_count(raw) == EIO_MBSP_LINKED_BLOCK_COUNT
+
+    // Strictly increasing hashes and zero non-solid blocks marked BLK_OPAQUE.
+    let bi: u32 = 0u32
+    while bi < EIO_TOTAL_BLOCK_COUNT {
+        match content.block_at(raw, bi) {
+            .Some(cur) => {
+                if cur.render_layer != content.RENDER_SOLID {
+                    assert (cur.flags & content.BLK_OPAQUE) == 0u32
+                }
+                if bi > 0u32 {
+                    match content.block_at(raw, bi - 1u32) {
+                        .Some(prev) => assert prev.id_hash < cur.id_hash
+                        .None => assert false
+                    }
+                }
+            }
+            .None => assert false
+        }
+        bi += 1u32
+    }
+    let ii: u32 = 1u32
+    while ii < EIO_TOTAL_ITEM_COUNT {
+        match (content.item_at(raw, ii - 1u32), content.item_at(raw, ii)) {
+            (.Some(a), .Some(c)) => assert a.id_hash < c.id_hash
+            _ => assert false
+        }
+        ii += 1u32
+    }
+
+    // Extended chassis, all 12 extended machines, block-only omissions, and key items.
+    let ext_blocks: [str; 14] = [
+        "void_chassis", "ensouled_chassis", "vat", "soul_engine", "drain", "niard",
+        "wireless_charger", "wireless_charger_antenna", "wireless_charger_antenna_advanced",
+        "block_detector", "mind_killer", "creative_power", "enderface", "farming_station",
+    ]
+    let ei: u64 = 0u64
+    while ei < ext_blocks.len() {
+        let h: u64 = eio_id(ext_blocks[ei])
+        assert content.find_block(raw, h) is .Some(_)
+        assert content.find_item(raw, h) is .Some(_)
+        ei += 1u64
+    }
+    assert content.find_block(raw, eio_id("cold_fire")) is .Some(_)
+    assert content.find_item(raw, eio_id("cold_fire")) is .None
+    assert content.find_block(raw, eio_id("wall_enderman_head")) is .Some(_)
+    assert content.find_item(raw, eio_id("wall_enderman_head")) is .None
+    assert content.find_item(raw, eio_id("conduit_binder_composite")) is .Some(_)
+    assert content.find_item(raw, eio_id("dark_bimetal_gear")) is .Some(_)
+    assert content.find_item(raw, eio_id("pulsating_alloy_grinding_ball")) is .Some(_)
+    assert content.find_item(raw, eio_id("redstone_timer_filter")) is .Some(_)
+    assert content.find_item(raw, eio_id("dense_me_conduit")) is .Some(_)
+
+    // Single-byte tamper invalidates BLAKE3 digest.
+    p2[raw.len() - 1u64] = p2[raw.len() - 1u64] ^ 0xFFu8
+    assert content.verify_digest(p2.view_of()) is .Err(_)
 }
