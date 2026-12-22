@@ -1725,41 +1725,10 @@ priv fn pg_filter_active_glsl_inner(
     let in_block: bool = false
 
     while pos < n {
-        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
-        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
-        let cur_nl: u64 = nl
-        let cont_lines: u32 = 0u32
         // Splice backslash-newline continuations into one logical line before scanning
-        // comments or `#` directives, tracking `cont_lines` so `line_no` stays physical.
-        let has_cont: bool = cur_nl < n && line_end > pos && raw[line_end - 1u64] == 92u8
-        if has_cont {
-            joined.clear()
-            let seg: [u8] = raw[pos..line_end]
-            loop {
-                if cur_nl < n && seg.len() > 0u64 && seg[seg.len() - 1u64] == 92u8 {
-                    if seg.len() > 1u64 {
-                        joined.push_bytes(seg[0u64..seg.len() - 1u64])
-                    }
-                    if cont_lines < std.u32.MAX {
-                        cont_lines += 1u32
-                    }
-                    let np: u64 = cur_nl + 1u64
-                    if np >= n {
-                        cur_nl = n
-                        break
-                    }
-                    cur_nl = std.bytes.find_byte(raw, np, n, 10u8)
-                    let ne: u64 = if cur_nl > np && raw[cur_nl - 1u64] == 13u8 { cur_nl - 1u64 } else { cur_nl }
-                    seg = raw[np..ne]
-                } else {
-                    if seg.len() > 0u64 {
-                        joined.push_bytes(seg)
-                    }
-                    break
-                }
-            }
-        }
-        let line: [u8] = if has_cont { joined.view_of() } else { raw[pos..line_end] }
+        // comments or `#` directives, tracking `span.phys_lines` so `line_no` stays physical.
+        let span: LogicalLine = read_logical_line(raw, pos, mut joined)
+        let line: [u8] = if span.spliced { joined.view_of() } else { raw[pos..span.first_end] }
         let active: bool = if overflow_depth > 0u32 {
             false
         } else if stack.len() == 0u64 {
@@ -1947,12 +1916,11 @@ priv fn pg_filter_active_glsl_inner(
                 advance_block_comment_state(line[ls..line.len()], false)
             }
         }
-        if cur_nl >= n {
+        if span.next_pos >= n {
             break
         }
-        let next_ln: u64 = line_no.to_u64() + 1u64 + cont_lines.to_u64()
-        line_no = if next_ln > std.u32.MAX.to_u64() { std.u32.MAX } else { next_ln.to_u32() }
-        pos = cur_nl + 1u64
+        line_no = add_u32_sat(line_no, span.phys_lines)
+        pos = span.next_pos
     }
 
     .Ok(bytes_buf_to_str(out))
@@ -1984,7 +1952,8 @@ pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
 }
 
 /// Resolves a 1-based physical line number inside `#include`-expanded `src` back to
-/// `(file_path, line)` using emitted `#line` markers and `file_table`.
+/// `(file_path, line)` using `#line` markers outside comments after logical-line splicing,
+/// advancing both physical and logical counters by all consumed physical lines.
 priv fn pg_resolve_line_loc(
     src: str,
     file_table: [str],
@@ -1993,65 +1962,95 @@ priv fn pg_resolve_line_loc(
 ) -> (str, u32) {
     let raw: [u8] = src
     let n: u64 = raw.len()
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
     let pos: u64 = 0u64
     let phys_line: u32 = 1u32
     let cur_file: u32 = 0u32
     let cur_line: u32 = 1u32
+    let in_block: bool = false
     while pos < n {
-        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
-        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
-        if phys_line == target_line {
-            let fi: u64 = cur_file.to_u64()
-            let path: str = if fi < file_table.len() && !file_table[fi].is_empty() {
-                file_table[fi].clone()
-            } else {
-                fallback.clone()
+        let span: LogicalLine = read_logical_line(raw, pos, mut joined)
+        if target_line >= phys_line {
+            let off: u32 = target_line - phys_line
+            if off < span.phys_lines {
+                let fi: u64 = cur_file.to_u64()
+                let path: str = if fi < file_table.len() && !file_table[fi].is_empty() {
+                    file_table[fi].clone()
+                } else {
+                    fallback.clone()
+                }
+                return (move path, add_u32_sat(cur_line, off))
             }
-            return (move path, cur_line)
         }
-        let p: u64 = skip_hspace(raw, pos, line_end)
+        let line: [u8] = if span.spliced { joined.view_of() } else { raw[pos..span.first_end] }
+        let (ls, after_lead_in_block): (u64, bool) = pg_skip_ws_and_block_comments(
+            line,
+            0u64,
+            line.len(),
+            in_block,
+        )
         let matched_line: bool = false
-        if p < line_end && raw[p] == '#' {
-            let kw_s: u64 = skip_hspace(raw, p + 1u64, line_end)
-            if starts_at(raw, kw_s, "line") {
-                let after_kw: u64 = kw_s + 4u64
-                if after_kw < line_end && is_hspace(raw[after_kw]) {
-                    let n_s: u64 = skip_hspace(raw, after_kw, line_end)
-                    let n_e: u64 = n_s
-                    while n_e < line_end && uni_is_digit(raw[n_e]) {
+        if !after_lead_in_block && ls < line.len() && line[ls] == '#' {
+            let (kw_s, kw_in_block): (u64, bool) = pg_skip_ws_and_block_comments(
+                line,
+                ls + 1u64,
+                line.len(),
+                false,
+            )
+            if kw_in_block {
+                in_block = true
+            } else {
+                let kw_e: u64 = scan_ident_end(line, kw_s, line.len())
+                let rest: [u8] = line[kw_e..line.len()]
+                if std.bytes.eq(line[kw_s..kw_e], "line") {
+                    let (clean_rest, opened_block): (str, bool) = pg_strip_directive_comments(rest)
+                    in_block = opened_block
+                    let cb: [u8] = clean_rest
+                    let n_e: u64 = 0u64
+                    while n_e < cb.len() && uni_is_digit(cb[n_e]) {
                         n_e += 1u64
                     }
-                    if n_e > n_s {
-                        cur_line = match parse_u64_strict(raw[n_s..n_e]) {
+                    if n_e > 0u64 && (n_e == cb.len() || is_hspace(cb[n_e])) {
+                        let parsed_line: u32 = match parse_u64_strict(cb[0u64..n_e]) {
                             .Some(v) if v <= std.u32.MAX.to_u64() => v.to_u32(),
                             _ => std.u32.MAX,
                         }
-                        let f_s: u64 = skip_hspace(raw, n_e, line_end)
+                        let f_s: u64 = skip_hspace(cb, n_e, cb.len())
                         let f_e: u64 = f_s
-                        while f_e < line_end && uni_is_digit(raw[f_e]) {
+                        while f_e < cb.len() && uni_is_digit(cb[f_e]) {
                             f_e += 1u64
                         }
-                        if f_e > f_s {
-                            cur_file = match parse_u64_strict(raw[f_s..f_e]) {
+                        if f_e == f_s {
+                            cur_line = parsed_line
+                            matched_line = true
+                        } else if f_e == cb.len() || is_hspace(cb[f_e]) {
+                            cur_line = parsed_line
+                            cur_file = match parse_u64_strict(cb[f_s..f_e]) {
                                 .Some(v) if v <= std.u32.MAX.to_u64() => v.to_u32(),
                                 _ => std.u32.MAX,
                             }
+                            matched_line = true
                         }
-                        matched_line = true
                     }
+                } else {
+                    in_block = advance_block_comment_state(rest, false)
                 }
             }
+        } else {
+            in_block = if after_lead_in_block {
+                true
+            } else {
+                advance_block_comment_state(line[ls..line.len()], false)
+            }
         }
-        if !matched_line && cur_line < std.u32.MAX {
-            cur_line += 1u32
+        if !matched_line {
+            cur_line = add_u32_sat(cur_line, span.phys_lines)
         }
-        if nl >= n {
+        if span.next_pos >= n {
             break
         }
-        if phys_line < std.u32.MAX {
-            phys_line += 1u32
-        }
-        pos = nl + 1u64
+        phys_line = add_u32_sat(phys_line, span.phys_lines)
+        pos = span.next_pos
     }
     (fallback.clone(), cur_line)
 }

@@ -547,3 +547,193 @@ test "filter_active_glsl_with_env_checked splices logical lines before comments 
         .Err(err) => assert err.line == 4u32 && err.kind == .DivByZero,
     }
 }
+
+test "resolve_includes splices logical lines before include detection and preserves physical spans" {
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let open: str = "/\x2A"
+    let close: str = "\x2A/"
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+
+    // 1. Continued line comment hides a missing include in LF and CRLF fragment shaders while
+    // keeping physical lines intact in the expanded source.
+    let m_lf: SourceMap = SourceMap.new()
+    m_lf.insert("shaders/composite.vsh", vsh)
+    m_lf.insert("shaders/composite.fsh", "#version 330 core\n// disabled \\\n#include \"missing.glsl\"\nvoid main() {}\n")
+    match compile_shaderpack_map(m_lf, 0i32, "", no_ov.view_of()) {
+        .Ok(g) => assert g.passes.len() == 1u64,
+        .Err(_) => assert false,
+    }
+    match resolve_includes(m_lf, "shaders/composite.fsh") {
+        .Ok(out) => assert out.source == "#version 330 core\n// disabled \\\n#include \"missing.glsl\"\nvoid main() {}\n",
+        .Err(_) => assert false,
+    }
+
+    let m_crlf: SourceMap = SourceMap.new()
+    m_crlf.insert("shaders/composite.vsh", vsh)
+    m_crlf.insert("shaders/composite.fsh", "#version 330 core\r\n// disabled \\\r\n#include \"missing.glsl\"\r\nvoid main() {}\r\n")
+    match resolve_includes(m_crlf, "shaders/composite.fsh") {
+        .Ok(out) => assert out.source == "#version 330 core\n// disabled \\\n#include \"missing.glsl\"\nvoid main() {}\n",
+        .Err(_) => assert false,
+    }
+
+    // 2. Trailing space after backslash prevents splicing, so the missing include still fails on line 3.
+    let m_space: SourceMap = SourceMap.new()
+    m_space.insert("shaders/composite.fsh", "#version 330 core\n// disabled \\ \n#include \"missing.glsl\"\n")
+    match resolve_includes(m_space, "shaders/composite.fsh") {
+        .Err(.MissingInclude { file, line, target }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 3u32
+            assert target == "shaders/missing.glsl"
+        },
+        _ => assert false,
+    }
+
+    // 3. Split line-comment opener, split block-comment opener, and split block-comment closer.
+    let m_split: SourceMap = SourceMap.new()
+    m_split.insert("shaders/ok.glsl", "float ok = 1.0;\n")
+    let split_src: str = "/\\\n/ #include \"missing1.glsl\"\n/\\\n\x2A #include \"missing2.glsl\"\n\x2A\\\n/ #include \"ok.glsl\"\nfloat tail = 2.0;\n"
+    m_split.insert("shaders/main.fsh", split_src)
+    match resolve_includes(m_split, "shaders/main.fsh") {
+        .Ok(out) => {
+            assert out.source.contains("float ok = 1.0;\n")
+            assert out.source.contains("#line 7 0 // shaders/main.fsh\nfloat tail = 2.0;\n")
+            assert !out.source.contains("missing1.glsl\n#line")
+        },
+        .Err(_) => assert false,
+    }
+
+    // 4. Spliced include directive and trailing continued line comment keep #line aligned and skip fake block opener.
+    let m_dir: SourceMap = SourceMap.new()
+    m_dir.insert("shaders/a.glsl", "float a = 1.0;\n")
+    m_dir.insert("shaders/b.glsl", "float b = 2.0;\n")
+    let dir_src: str = "#in\\\nclude \"a.glsl\" // note \\\n#include \"missing.glsl\"\n// cmt \\\n${open} not_block\n#include \"b.glsl\"\nfloat endv = 3.0;\n"
+    m_dir.insert("shaders/main.fsh", dir_src)
+    match resolve_includes(m_dir, "shaders/main.fsh") {
+        .Ok(out) => {
+            assert out.source.contains("float a = 1.0;\n")
+            assert out.source.contains("#line 4 0 // shaders/main.fsh\n")
+            assert out.source.contains("float b = 2.0;\n")
+            assert out.source.contains("#line 7 0 // shaders/main.fsh\nfloat endv = 3.0;\n")
+        },
+        .Err(_) => assert false,
+    }
+
+    // 5. Spliced include opening a trailing block comment masks inner includes and keeps the resume #line aligned.
+    let m_trail: SourceMap = SourceMap.new()
+    m_trail.insert("shaders/composite.vsh", vsh)
+    m_trail.insert("shaders/a.glsl", "float a = 1.0;\n")
+    m_trail.insert("shaders/composite.fsh", "#include \"a.glsl\" ${open} hold \\\nmore\n#include \"missing.glsl\"\n${close}\n#if 1 / 0\n#endif\n")
+    match compile_shaderpack_map(m_trail, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 5u32
+        },
+        _ => assert false,
+    }
+
+    // 6. A dangling backslash at EOF of an included file (with or without newline) cannot splice the resume #line marker.
+    let m_eof: SourceMap = SourceMap.new()
+    m_eof.insert("shaders/composite.vsh", vsh)
+    m_eof.insert("shaders/trail.glsl", "// trailing \\\n")
+    m_eof.insert("shaders/composite.fsh", "#include \"trail.glsl\"\n#if 1 / 0\n#endif\n")
+    match compile_shaderpack_map(m_eof, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 2u32
+        },
+        _ => assert false,
+    }
+    let m_eof_nonl: SourceMap = SourceMap.new()
+    m_eof_nonl.insert("shaders/composite.vsh", vsh)
+    m_eof_nonl.insert("shaders/trail.glsl", "// trailing \\")
+    m_eof_nonl.insert("shaders/composite.fsh", "#include \"trail.glsl\"\n#if 1 / 0\n#endif\n")
+    match compile_shaderpack_map(m_eof_nonl, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 2u32
+        },
+        _ => assert false,
+    }
+}
+
+test "pg_resolve_line_loc ignores commented line markers after splicing and counts physical lines" {
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let open: str = "/\x2A"
+    let close: str = "\x2A/"
+    let cmt: str = pgt_block_comment(" c ")
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+
+    // 1. Const-free stage with a spliced commented #line 900 0 reports physical line 3 (LF and CRLF).
+    let m_lf: SourceMap = SourceMap.new()
+    m_lf.insert("shaders/composite.vsh", vsh)
+    m_lf.insert("shaders/composite.fsh", "// disabled \\\n#line 900 0\n#if 1 / 0\n#endif\n")
+    match compile_shaderpack_map(m_lf, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 3u32
+        },
+        _ => assert false,
+    }
+    let m_crlf: SourceMap = SourceMap.new()
+    m_crlf.insert("shaders/composite.vsh", vsh)
+    m_crlf.insert("shaders/composite.fsh", "// disabled \\\r\n#line 900 0\r\n#if 1 / 0\r\n#endif\r\n")
+    match compile_shaderpack_map(m_crlf, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 3u32
+        },
+        _ => assert false,
+    }
+
+    // 2. Combined spliced hidden include + active include containing a spliced hidden #line marker.
+    let m_combo: SourceMap = SourceMap.new()
+    m_combo.insert("shaders/composite.vsh", vsh)
+    m_combo.insert("shaders/lib/bad.glsl", "// skip \\\n#line 900 0\n#if 1 / 0\n#endif\n")
+    m_combo.insert("shaders/composite.fsh", "// skip \\\n#include \"missing.glsl\"\n#include \"/lib/bad.glsl\"\n")
+    match compile_shaderpack_map(m_combo, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/lib/bad.glsl"
+            assert line == 3u32
+        },
+        _ => assert false,
+    }
+
+    // 3. Direct mapper checks for block comments, directive-opened blocks, and spliced #line directives.
+    let ft: Vec<str> = Vec.new<str>()
+    ft.push("shaders/main.fsh")
+    ft.push("shaders/inc.glsl")
+
+    // Hidden inside a multiline block comment, a directive-opened block, or a #-opened block.
+    let blk1: str = "${open}\n#line 900 1\n${close}\n#if 1 / 0\n"
+    let r1: (str, u32) = pg_resolve_line_loc(blk1, ft.view_of(), "shaders/main.fsh", 4u32)
+    assert r1.0 == "shaders/main.fsh" && r1.1 == 4u32
+
+    let blk2: str = "#define X 1 ${open}\n#line 900 1\n${close}\n#if 1 / 0\n"
+    let r2: (str, u32) = pg_resolve_line_loc(blk2, ft.view_of(), "shaders/main.fsh", 4u32)
+    assert r2.0 == "shaders/main.fsh" && r2.1 == 4u32
+
+    let blk3: str = "#${open}\n#line 900 1\n${close}\n#if 1 / 0\n"
+    let r3: (str, u32) = pg_resolve_line_loc(blk3, ft.view_of(), "shaders/main.fsh", 4u32)
+    assert r3.0 == "shaders/main.fsh" && r3.1 == 4u32
+
+    // Opener inside // does not hide #line; #line opening a block hides the next #line.
+    let blk4: str = "// ${open} fake\n#line 42 1 ${open}\n#line 999 0\n${close}\n#if 1 / 0\n"
+    let r4: (str, u32) = pg_resolve_line_loc(blk4, ft.view_of(), "shaders/main.fsh", 5u32)
+    assert r4.0 == "shaders/inc.glsl" && r4.1 == 44u32
+
+    // Active #line after closing delimiter, with inline block comments, and spliced across lines.
+    let act1: str = "${open}\n#line 999 0\n${close} #${cmt}line${cmt}50${cmt}1 // tail\n#if 1 / 0\n"
+    let r5: (str, u32) = pg_resolve_line_loc(act1, ft.view_of(), "shaders/main.fsh", 4u32)
+    assert r5.0 == "shaders/inc.glsl" && r5.1 == 50u32
+
+    let act2: str = "#li\\\nne \\\n77 1\n// l1 \\\n#line 12 0\n#if 1 / 0\n"
+    let r6: (str, u32) = pg_resolve_line_loc(act2, ft.view_of(), "shaders/main.fsh", 6u32)
+    assert r6.0 == "shaders/inc.glsl" && r6.1 == 79u32
+
+    // Malformed numeric suffixes are ignored, and target inside a spliced span resolves with offset.
+    let mal: str = "#line 50abc\n#line 60 1xyz\n// a \\\n// b\n#if 1 / 0\n"
+    let r7: (str, u32) = pg_resolve_line_loc(mal, ft.view_of(), "shaders/main.fsh", 4u32)
+    assert r7.0 == "shaders/main.fsh" && r7.1 == 4u32
+    let r8: (str, u32) = pg_resolve_line_loc(mal, ft.view_of(), "shaders/main.fsh", 5u32)
+    assert r8.0 == "shaders/main.fsh" && r8.1 == 5u32
+}

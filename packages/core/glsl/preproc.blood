@@ -528,6 +528,87 @@ priv fn push_line_marker(
     .Ok(())
 }
 
+/// Saturating addition for 1-based physical GLSL line counters.
+priv fn add_u32_sat(a: u32, b: u32) -> u32 {
+    let sum: u64 = a.to_u64() + b.to_u64()
+    if sum > std.u32.MAX.to_u64() { std.u32.MAX } else { sum.to_u32() }
+}
+
+/// Physical span and splicing metadata for one GLSL logical line read from a byte slice.
+@derive(Copy, Eq)
+priv struct LogicalLine {
+    /// Exclusive end byte offset of the consumed physical lines in the source slice.
+    pub next_pos: u64,
+    /// Exclusive end byte offset of the first physical line without trailing CR or LF
+    /// (used directly when `spliced` is `false`).
+    pub first_end: u64,
+    /// Number of physical lines consumed (at least `1`, clamped to `std.u32.MAX`).
+    pub phys_lines: u32,
+    /// `true` when at least one trailing backslash-newline continuation was spliced into `joined`.
+    pub spliced: bool,
+}
+
+/// Reads one GLSL logical line starting at `pos` (`pos < raw.len()`), splicing trailing
+/// backslash-newline continuations (LF and CRLF) into `joined` while preserving the exact
+/// consumed physical byte span and line count.
+///
+/// When `spliced` is `false`, `joined` is untouched and the logical bytes are
+/// `raw[pos..span.first_end]`. When `spliced` is `true`, the logical bytes are `joined.view_of()`.
+priv fn read_logical_line(
+    raw: [u8],
+    pos: u64,
+    mut joined: std.bytes.Bytes,
+) -> LogicalLine {
+    let n: u64 = raw.len()
+    let cur_nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
+    let first_end: u64 = if cur_nl > pos && raw[cur_nl - 1u64] == 13u8 { cur_nl - 1u64 } else { cur_nl }
+    if cur_nl >= n || first_end <= pos || raw[first_end - 1u64] != CH_BSLASH {
+        let next_pos: u64 = if cur_nl < n { cur_nl + 1u64 } else { n }
+        return LogicalLine {
+            next_pos: next_pos,
+            first_end: first_end,
+            phys_lines: 1u32,
+            spliced: false,
+        }
+    }
+    joined.clear()
+    let phys_lines: u32 = 1u32
+    let seg: [u8] = raw[pos..first_end]
+    loop {
+        if cur_nl < n && seg.len() > 0u64 && seg[seg.len() - 1u64] == CH_BSLASH {
+            if seg.len() > 1u64 {
+                joined.push_bytes(seg[0u64..seg.len() - 1u64])
+            }
+            let np: u64 = cur_nl + 1u64
+            if np >= n {
+                return LogicalLine {
+                    next_pos: n,
+                    first_end: first_end,
+                    phys_lines: phys_lines,
+                    spliced: true,
+                }
+            }
+            if phys_lines < std.u32.MAX {
+                phys_lines += 1u32
+            }
+            cur_nl = std.bytes.find_byte(raw, np, n, 10u8)
+            let ne: u64 = if cur_nl > np && raw[cur_nl - 1u64] == 13u8 { cur_nl - 1u64 } else { cur_nl }
+            seg = raw[np..ne]
+        } else {
+            if seg.len() > 0u64 {
+                joined.push_bytes(seg)
+            }
+            let next_pos: u64 = if cur_nl < n { cur_nl + 1u64 } else { n }
+            return LogicalLine {
+                next_pos: next_pos,
+                first_end: first_end,
+                phys_lines: phys_lines,
+                spliced: true,
+            }
+        }
+    }
+}
+
 /// Appends `chunk` plus a trailing newline to `out`, returning `.Err(.OutputTooLarge)` on overflow.
 priv fn push_line_checked(
     mut out: std.bytes.Bytes,
@@ -542,6 +623,31 @@ priv fn push_line_checked(
         out.push_bytes(chunk)
     }
     out.push_byte(10u8)
+    .Ok(())
+}
+
+/// Appends every physical line inside `raw[start..end]` with LF endings, preserving physical line
+/// spans for source mapping while respecting `MAX_EXPANDED_BYTES`.
+priv fn push_physical_span(
+    mut out: std.bytes.Bytes,
+    raw: [u8],
+    start: u64,
+    end: u64,
+    root_file: str,
+) -> Result<(), GlslErr> {
+    let p: u64 = start
+    while p < end {
+        let nl: u64 = std.bytes.find_byte(raw, p, end, 10u8)
+        let line_end: u64 = if nl > p && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        match push_line_checked(mut out, raw[p..line_end], root_file) {
+            .Ok(_) => (),
+            .Err(err) => return .Err(move err),
+        }
+        if nl >= end {
+            break
+        }
+        p = nl + 1u64
+    }
     .Ok(())
 }
 
@@ -676,17 +782,14 @@ priv fn expand_file_rec(
 
     let raw: [u8] = src
     let n: u64 = raw.len()
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
     let pos: u64 = 0u64
     let line_no: u32 = 1u32
     let in_block: bool = false
 
-    while pos <= n {
-        if pos == n && n > 0u64 && raw[n - 1u64] == 10u8 {
-            break
-        }
-        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
-        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
-        let line: [u8] = raw[pos..line_end]
+    while pos < n {
+        let span: LogicalLine = read_logical_line(raw, pos, mut joined)
+        let line: [u8] = if span.spliced { joined.view_of() } else { raw[pos..span.first_end] }
 
         let handled: bool = false
         if skip_leading_trivia(line, in_block) is .Some(active_start) {
@@ -750,10 +853,31 @@ priv fn expand_file_rec(
                                 return .Err(move err)
                             },
                         }
+                        // Terminate a dangling backslash-newline at the end of an included file so
+                        // it cannot splice the resume `#line` marker into the child's final line.
+                        let child_ends_cont: bool = if st.out.len() >= 2u64 {
+                            let ov: [u8] = st.out.view_of()
+                            ov[ov.len() - 2u64] == CH_BSLASH && ov[ov.len() - 1u64] == 10u8
+                        } else {
+                            false
+                        }
+                        if child_ends_cont {
+                            match push_line_checked(mut st.out, raw[0u64..0u64], root_file) {
+                                .Ok(_) => (),
+                                .Err(err) => {
+                                    drop_last_str(mut st.active_stack)
+                                    return .Err(move err)
+                                },
+                            }
+                        }
                         let abs_after_quote: u64 = active_start + after_quote
                         let trailing: [u8] = line[abs_after_quote..line.len()]
                         let opens_block: bool = advance_block_comment_state(trailing, false)
-                        let resume_line: u32 = if opens_block { line_no } else { line_no + 1u32 }
+                        let resume_line: u32 = if opens_block {
+                            add_u32_sat(line_no, span.phys_lines - 1u32)
+                        } else {
+                            add_u32_sat(line_no, span.phys_lines)
+                        }
                         match push_line_marker(mut st.out, resume_line, file_id, path, root_file) {
                             .Ok(_) => (),
                             .Err(err) => {
@@ -778,22 +902,25 @@ priv fn expand_file_rec(
 
         if !handled {
             in_block = advance_block_comment_state(line, in_block)
-            if line.len() > 0u64 || nl < n {
-                match push_line_checked(mut st.out, line, root_file) {
-                    .Ok(_) => (),
-                    .Err(err) => {
-                        drop_last_str(mut st.active_stack)
-                        return .Err(move err)
-                    },
-                }
+            let emit_res: Result<(), GlslErr> = if span.spliced {
+                push_physical_span(mut st.out, raw, pos, span.next_pos, root_file)
+            } else {
+                push_line_checked(mut st.out, raw[pos..span.first_end], root_file)
+            }
+            match emit_res {
+                .Ok(_) => (),
+                .Err(err) => {
+                    drop_last_str(mut st.active_stack)
+                    return .Err(move err)
+                },
             }
         }
 
-        if nl >= n {
+        if span.next_pos >= n {
             break
         }
-        pos = nl + 1u64
-        line_no += 1u32
+        pos = span.next_pos
+        line_no = add_u32_sat(line_no, span.phys_lines)
     }
 
     drop_last_str(mut st.active_stack)
