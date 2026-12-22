@@ -1538,6 +1538,33 @@ priv fn rt_set_bridge_current_command_text(move cmd_text: str) needs { RtC } {
     std.hot.box_put<HostBridge>(bh, move b)
 }
 
+priv fn rt_clear_command_text_state(mut core: RuntimeCore, frame_addr: u64) needs { sys.SysC, RtC } {
+    rt_set_bridge_current_command_text("")
+    if core.frame.bytes.len() >= wire.HF_STATUS_LEN + 4u64 {
+        wire.put_u32_le(mut core.frame.bytes, wire.HF_STATUS_LEN, 0u32)
+    }
+    if frame_addr != 0u64 {
+        let raw_len: u64 = raw_read_u32(frame_addr + wire.HF_STATUS_LEN).to_u64()
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, 0u32)
+        let clear_n: u64 = if raw_len > wire.STATUS_MAX_BYTES { wire.STATUS_MAX_BYTES } else { raw_len }
+        if clear_n > 0u64 {
+            let zeros: [u8; 764] = [0u8; 764]
+            sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, zeros[0u64..clear_n])
+        }
+    }
+}
+
+priv fn rt_hide_status_len_for_hook(hook_bit: u64, frame_addr: u64) -> u32 needs { sys.SysC } {
+    if hook_bit == wire.HOOK_COMMAND_EXEC || frame_addr == 0u64 {
+        return 0u32
+    }
+    let cur: u32 = raw_read_u32(frame_addr + wire.HF_STATUS_LEN)
+    if cur != 0u32 {
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, 0u32)
+    }
+    cur
+}
+
 priv fn rt_clear_bridge_port_bus() needs { RtC } {
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
@@ -2062,11 +2089,13 @@ priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
 priv fn rt_publish_shader_frame_handles(
     bs: bloodstream.BloodstreamState,
     frame_addr: u64,
+    shader_host_active: bool,
 ) needs { sys.SysC, RtC } {
     if frame_addr == 0u64 {
         return
     }
-    if bs.active_zip_pack.is_some()
+    if shader_host_active
+        && bs.active_zip_pack.is_some()
         && bs.pass_rt.ready
         && bs.pass_rt.gbuffers_enabled
         && bs.pass_rt.gbuffer_ready
@@ -3237,6 +3266,16 @@ priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u
     }
 }
 
+priv fn rt_is_valid_zip_pack_cfg(raw: str) -> bool {
+    if raw.len() == 0u64 {
+        return true
+    }
+    if has_ctrl_char(raw) || has_nul_byte(raw) {
+        return false
+    }
+    raw.trim().len() > 0u64
+}
+
 priv fn rt_sync_shadowed_bloodstream_cfg(
     mut core: RuntimeCore,
     mut mods: BuiltinMods,
@@ -3260,15 +3299,19 @@ priv fn rt_sync_shadowed_bloodstream_cfg(
         }
     }
 
-    let raw_zip: str = match b.config.lookup("bloodstream.zip_pack") {
-        .Some(v) => v.trim().clone(),
+    let raw_zip_orig: str = match b.config.lookup("bloodstream.zip_pack") {
+        .Some(v) => v,
         .None => "",
     }
-    if raw_zip != core.shadow_bs_last_zip_cfg {
+    let zip_valid: bool = rt_is_valid_zip_pack_cfg(raw_zip_orig)
+    let raw_zip: str = if zip_valid {
+        raw_zip_orig.trim().clone()
+    } else {
+        core.shadow_bs_last_zip_cfg.clone()
+    }
+    if zip_valid && raw_zip != core.shadow_bs_last_zip_cfg {
         core.shadow_bs_last_zip_cfg = raw_zip.clone()
-        if !has_ctrl_char(raw_zip) && !has_nul_byte(raw_zip) {
-            let _changed_zip: bool = bloodstream.apply_host_zip_config(mut mods.bloodstream, raw_zip.clone())
-        }
+        let _changed_zip: bool = bloodstream.apply_host_zip_config(mut mods.bloodstream, raw_zip.clone())
     }
 
     let raw_pack: str = match b.config.lookup("bloodstream.pack") {
@@ -3344,6 +3387,12 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
     let trap_buf: [u8; 256] = [0u8; 256]
     let q_before: u32 = core.loader.quarantined_count
     let mask_dirty: bool = false
+    let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_bit, frame_addr)
+    defer {
+        if saved_status_len != 0u32 && frame_addr != 0u64 {
+            raw_write_u32(frame_addr + wire.HF_STATUS_LEN, saved_status_len)
+        }
+    }
     clear_dynamic_mod_context(hook_bit)
 
     if (core.loader.active_hooks_mask & hook_bit) != 0u64 {
@@ -3415,6 +3464,9 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
 }
 
 priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
+    if key == "bloodstream.zip_pack" && !rt_is_valid_zip_pack_cfg(val) {
+        return false
+    }
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
         return true
@@ -3475,6 +3527,12 @@ priv fn dispatch_dynamic_mods_with(
     frame_addr: u64,
     hook_bit: u64,
 ) -> u32 needs { sys.SysC, std.sys.Clock, RtC, ReloadDyn } {
+    let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_bit, frame_addr)
+    defer {
+        if saved_status_len != 0u32 && frame_addr != 0u64 {
+            raw_write_u32(frame_addr + wire.HF_STATUS_LEN, saved_status_len)
+        }
+    }
     clear_dynamic_mod_context(hook_bit)
     let q_before: u32 = core.loader.quarantined_count
     let out_flags: u32 = 0u32
@@ -6194,14 +6252,14 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                         }
                         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, ev_hook)
                         if sev.kind == wire.EV_COMMAND_EXEC {
-                            rt_set_bridge_current_command_text("")
+                            rt_clear_command_text_state(mut core, frame_addr)
                         }
                         rt_set_bridge_current_event(marrow.event_context_empty())
                     } else {
                         rt_set_bridge_current_event(ev_ctx)
                         if sev.kind == wire.EV_COMMAND_EXEC {
                             rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
-                            rt_set_bridge_current_command_text("")
+                            rt_clear_command_text_state(mut core, frame_addr)
                         }
                         rt_set_bridge_current_event(marrow.event_context_empty())
                     }
@@ -6405,8 +6463,10 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             if !rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
                 rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
                 rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
-                let _begun: bool = bloodstream.PassGraphRuntime.begin_gbuffer_frame(mut mods.bloodstream.pass_rt)
-                rt_set_runtime_flag(RT_FLAG_GBUFFER_BEGUN, true)
+                let begun: bool = bloodstream.PassGraphRuntime.begin_gbuffer_frame(mut mods.bloodstream.pass_rt)
+                if begun {
+                    rt_set_runtime_flag(RT_FLAG_GBUFFER_BEGUN, true)
+                }
             }
         }
     } else if hook_bit == wire.HOOK_WORLD_DEFERRED {
@@ -6442,6 +6502,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let drbo: bool = wire.get_u32_le(core.frame.bytes, wire.HF_DEPTH_IS_RBO) != 0u32
             if bloodstream_needs_targets(mods.bloodstream) && fbw > 0i32 && fbh > 0i32 {
                 gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
+            }
+            if rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
+                bloodstream.PassGraphRuntime.mark_gbuffers_bound(mut mods.bloodstream.pass_rt)
             }
             // bloodstream.bs_apply_msfu_config_hex and legacy_on_world_post stage pending MSFU bytes into pass_rt.
             let tm: u64 = std.sys.Clock.now()
@@ -6768,7 +6831,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
             out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
             if is_cmd_exec {
-                rt_set_bridge_current_command_text("")
+                rt_clear_command_text_state(mut core, frame_addr)
             }
             rt_set_bridge_current_event(marrow.event_context_empty())
             out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
@@ -6776,7 +6839,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             rt_set_bridge_current_event(ev_ctx)
             if is_cmd_exec {
                 rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
-                rt_set_bridge_current_command_text("")
+                rt_clear_command_text_state(mut core, frame_addr)
             }
             rt_set_bridge_current_event(marrow.event_context_empty())
         }
@@ -6856,7 +6919,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     }
     raw_write_u32(frame_addr + wire.HF_ACTIVE_PACK_IDX, bloodstream.bs_active_pack_effective(mods.bloodstream))
     raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, if mods.bloodstream.drawer_open { 1u32 } else { 0u32 })
-    rt_publish_shader_frame_handles(mods.bloodstream, frame_addr)
+    rt_publish_shader_frame_handles(mods.bloodstream, frame_addr, rt_bloodstream_shader_host_active(core))
 
     let t_end: u64 = std.sys.Clock.now()
     let dispatch_ns: u64 = if t_end > t_start { t_end - t_start } else { 0u64 }
@@ -7745,29 +7808,36 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         std.bytes.store_u64_le_slice(mut buf, 0u64, wire.ABI_SCHEMA_HASH)
         write_query_bytes(buf, out_ptr, out_len)
     } else if kind == wire.QUERY_SHADER_STATE {
-        let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
-        let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-        let buf: [u8; 124] = rt_encode_shader_state(mods.bloodstream)
-        std.hot.box_put<BuiltinMods>(mh, move mods)
+        let buf: [u8; 124] = if rt_bloodstream_shader_host_active(core) {
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            let encoded: [u8; 124] = rt_encode_shader_state(mods.bloodstream)
+            std.hot.box_put<BuiltinMods>(mh, move mods)
+            encoded
+        } else {
+            [0u8; 124]
+        }
         write_query_bytes(buf, out_ptr, out_len)
     } else if kind == wire.QUERY_SHADER_STAGE_FBOS {
-        let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
-        let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-        let active: bool = mods.bloodstream.active_zip_pack.is_some()
-            && mods.bloodstream.pass_rt.ready
-            && mods.bloodstream.pass_rt.gbuffers_enabled
-            && mods.bloodstream.pass_rt.gbuffer_ready
-        let fbos: [u32; 27] = if active {
-            bloodstream.pr_export_stage_fbos(mods.bloodstream.pass_rt)
-        } else {
-            [0u32; 27]
-        }
-        std.hot.box_put<BuiltinMods>(mh, move mods)
         let buf: [u8; 108] = [0u8; 108]
-        let fi: u64 = 1u64
-        while fi < wire.SHADER_STAGE_FBOS_COUNT {
-            wire.put_u32_le(mut buf, fi * 4u64, fbos[fi])
-            fi += 1u64
+        if rt_bloodstream_shader_host_active(core) {
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            let active: bool = mods.bloodstream.active_zip_pack.is_some()
+                && mods.bloodstream.pass_rt.ready
+                && mods.bloodstream.pass_rt.gbuffers_enabled
+                && mods.bloodstream.pass_rt.gbuffer_ready
+            let fbos: [u32; 27] = if active {
+                bloodstream.pr_export_stage_fbos(mods.bloodstream.pass_rt)
+            } else {
+                [0u32; 27]
+            }
+            std.hot.box_put<BuiltinMods>(mh, move mods)
+            let fi: u64 = 1u64
+            while fi < wire.SHADER_STAGE_FBOS_COUNT {
+                wire.put_u32_le(mut buf, fi * 4u64, fbos[fi])
+                fi += 1u64
+            }
         }
         write_query_bytes(buf, out_ptr, out_len)
     } else {
@@ -7946,9 +8016,6 @@ priv fn apply_config_inner(
             return -2i32
         }
         rt_set_runtime_flag(RT_FLAG_GEOM_DRAWN, drawn)
-        if drawn {
-            bloodstream.PassGraphRuntime.mark_gbuffers_bound(mut mods.bloodstream.pass_rt)
-        }
         return 0i32
     } else if key == "fog.rgba" {
         let .Some(rgba) = parse_hex_rgba(val) else {
@@ -8113,6 +8180,9 @@ priv fn apply_config_inner(
         }
     }
 
+    if key == "bloodstream.zip_pack" && !rt_is_valid_zip_pack_cfg(val) {
+        return 0i32
+    }
     let is_bs_cfg_key: bool = key == "bloodstream.zip_pack"
         || key == "bloodstream.gbuffers_enabled"
         || key == "bloodstream.pack"

@@ -11479,3 +11479,564 @@ test "v41_rt_mounted_clot_font_include_replace" {
         std.hot.box_put<RuntimeCore>(ch, move core)
     }
 }
+
+priv struct V52SdkCmdSeen {
+    pub hook_bit: u64
+    pub sdk_cmd: str
+    pub bridge_cmd: str
+}
+
+priv struct V52SdkDynState {
+    pub slot: u32
+    pub seen: Vec<V52SdkCmdSeen>
+}
+
+priv fn v52_read_live_sdk_command_text(slot: u32) -> str needs { sys.SysC, RtC } {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+    defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+    let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000_0000u64,
+        host_ctx: 0u64,
+        mod_slot: slot,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    provide { LiveMrtInvoker(seen) } {
+        provide { marrow.BmodCoreLayer(vctx) } {
+            marrow.Core.command_text()
+        }
+    }
+}
+
+priv layer V52SdkCmdDyn(sh: u64): ReloadDyn needs { sys.SysC, RtC } {
+    fn is_loaded(slot: u32) -> i32 {
+        let st: V52SdkDynState = std.hot.box_take<V52SdkDynState>(sh)
+        let ok: bool = slot == st.slot
+        std.hot.box_put<V52SdkDynState>(sh, move st)
+        if ok { 1i32 } else { 0i32 }
+    }
+    fn load_slot_ex(
+        _slot: u32,
+        _dll_bytes: [u8],
+        _shadow_bytes: [u8],
+        _expected_abi: i64,
+        _init_op: u64,
+        _init_a0: u64,
+        _init_a1: u64,
+        mut trap_out: [u8],
+    ) -> i32 {
+        mock_write_trap(mut trap_out, "")
+        -1i32
+    }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let sdk_cmd: str = v52_read_live_sdk_command_text(slot)
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let bridge_cmd: str = b.current_command_text.clone()
+        std.hot.box_put<HostBridge>(bh, move b)
+        let st: V52SdkDynState = std.hot.box_take<V52SdkDynState>(sh)
+        if slot == st.slot {
+            st.seen.push(V52SdkCmdSeen { hook_bit: a1, sdk_cmd: move sdk_cmd, bridge_cmd: move bridge_cmd })
+        }
+        std.hot.box_put<V52SdkDynState>(sh, move st)
+        0i64
+    }
+    fn retire_slot(_slot: u32) {}
+}
+
+priv fn v52_all_zero(xs: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "v52_rt_geom_drawn_defer_clear_and_seed" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("v52-rt-geom-seed")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let sh_dir: str = path_join(dir, "shaders")
+            std.sys.Fs.make_dir_all(sh_dir)?
+            let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+            let fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+            let comp_fsh: str = "#version 120\nuniform sampler2D colortex0;\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)); }\n"
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_terrain.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_terrain.fsh"), fsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "composite.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "composite.fsh"), comp_fsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.fsh"), comp_fsh)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 160u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 120u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_COLOR_TEX, 11u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_DEPTH_TEX, 12u32)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                let mh_d: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_d != 0u64 {
+                    let md: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_d)
+                    md.bloodstream.active_zip_pack = .None
+                    md.bloodstream.committed_zip_pack = .None
+                    md.bloodstream.zip_packs.clear()
+                    std.hot.box_put<BuiltinMods>(mh_d, move md)
+                }
+                rt_shutdown()
+            }
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_gl: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            maybe_init_gl(mut c_gl, false)
+            assert c_gl.gl_ready
+            std.hot.box_put<RuntimeCore>(ch, move c_gl)
+
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m0.bloodstream = bloodstream.BloodstreamState.new()
+            bloodstream.pr_set_gbuffers_enabled(mut m0.bloodstream.pass_rt, true)
+            let act = bloodstream.activate_shaderpack_path_gpu(
+                mut m0.bloodstream,
+                "v52-geom-pack",
+                dir,
+                0i32,
+                bloodstream.ShaderPackOptions.new(),
+                bloodstream.CoreUpgradeConfig.default_330(),
+                160u32,
+                120u32,
+            )
+            assert act is .Ok(_)
+            assert bloodstream.pr_ensure_gbuffer_targets(mut m0.bloodstream.pass_rt)
+            assert m0.bloodstream.pass_rt.gbuffer_ready
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+
+            // Frame 1: drawn frame with bloodstream.geom_drawn="1" skips main-framebuffer seeding.
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            assert test_set_cfg(0u64, "bloodstream.geom_drawn", "1") == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert !m1.bloodstream.pass_rt.last_seeded_color
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+
+            // Frame 2: empty frame without marker seeds from main framebuffer.
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+            let m2: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m2.bloodstream.pass_rt.last_seeded_color
+            std.hot.box_put<BuiltinMods>(mh, move m2)
+
+            // Frame 3: setting "1" then "0" before HOOK_WORLD_POST cancels the drawn marker.
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            assert test_set_cfg(0u64, "bloodstream.geom_drawn", "1") == 0i32
+            assert test_set_cfg(0u64, "bloodstream.geom_drawn", "0") == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+            let m3: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m3.bloodstream.pass_rt.last_seeded_color
+            std.hot.box_put<BuiltinMods>(mh, move m3)
+
+            // Frame 4: aborted frame (no HOOK_WORLD_POST) is cleared by HOOK_FRAME_BEGIN.
+            assert test_set_cfg(0u64, "bloodstream.geom_drawn", "1") == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+            let m4: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m4.bloodstream.pass_rt.last_seeded_color
+            std.hot.box_put<BuiltinMods>(mh, move m4)
+        }
+    }
+}
+
+test "v52_rt_disabled_shader_host_zeros_exports" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("v52-rt-shader-gate")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let sh_dir: str = path_join(dir, "shaders")
+            std.sys.Fs.make_dir_all(sh_dir)?
+            let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+            let fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_terrain.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_terrain.fsh"), fsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.fsh"), fsh)?
+
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            let _m0: u32 = pack.ClotBuilder.add_mod(mut cb, "enderio", "1.0.0", 2u8, manifest.CAP_HUD, wire.HOOK_HUD_2D)
+            let _m1: u32 = pack.ClotBuilder.add_mod(mut cb, "bloodstream", "0.1.0", 0u8, manifest.CAP_RENDER, wire.HOOK_HUD_2D)
+            let img: Vec<u8> = pack.ClotBuilder.finish(move cb)
+            let img_addr: u64 = test_alloc_copy(img.view_of())
+            defer RtC.mrt_free(img_addr)
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 160u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 120u32)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                let mh_d: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_d != 0u64 {
+                    let md: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_d)
+                    md.bloodstream.active_zip_pack = .None
+                    md.bloodstream.committed_zip_pack = .None
+                    md.bloodstream.zip_packs.clear()
+                    std.hot.box_put<BuiltinMods>(mh_d, move md)
+                }
+                rt_shutdown()
+            }
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            maybe_init_gl(mut c0, false)
+            assert c0.gl_ready
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m0.bloodstream = bloodstream.BloodstreamState.new()
+            bloodstream.pr_set_gbuffers_enabled(mut m0.bloodstream.pass_rt, true)
+            let act = bloodstream.activate_shaderpack_path_gpu(
+                mut m0.bloodstream,
+                "v52-gate-pack",
+                dir,
+                0i32,
+                bloodstream.ShaderPackOptions.new(),
+                bloodstream.CoreUpgradeConfig.default_330(),
+                160u32,
+                120u32,
+            )
+            assert act is .Ok(_)
+            assert bloodstream.pr_ensure_gbuffer_targets(mut m0.bloodstream.pass_rt)
+            let saved_gb_fbo: u32 = m0.bloodstream.pass_rt.gbuffer_fbo
+            let saved_sh_fbo: u32 = m0.bloodstream.pass_rt.shadow_fbo
+            let saved_d1: u32 = m0.bloodstream.pass_rt.depthtex1
+            let saved_d1_fbo: u32 = m0.bloodstream.pass_rt.pool.depth_fbo[1u64]
+            let saved_st14: u32 = m0.bloodstream.pass_rt.stage_fbos[14u64]
+            let saved_flags: u8 = m0.bloodstream.pass_rt.gbuffer_flags
+            m0.bloodstream.pass_rt.gbuffer_fbo = 71u32
+            m0.bloodstream.pass_rt.shadow_fbo = 72u32
+            m0.bloodstream.pass_rt.depthtex1 = 73u32
+            m0.bloodstream.pass_rt.pool.depth_fbo[1u64] = 74u32
+            m0.bloodstream.pass_rt.stage_fbos[14u64] = 75u32
+            m0.bloodstream.pass_rt.gbuffer_flags = wire.SHADER_STATE_FLAG_GBUFFERS | wire.SHADER_STATE_FLAG_SHADOW | wire.SHADER_STATE_FLAG_DEPTH_SNAPSHOT
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+            defer {
+                let mh_r: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_r != 0u64 {
+                    let mr: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_r)
+                    mr.bloodstream.pass_rt.gbuffer_fbo = saved_gb_fbo
+                    mr.bloodstream.pass_rt.shadow_fbo = saved_sh_fbo
+                    mr.bloodstream.pass_rt.depthtex1 = saved_d1
+                    mr.bloodstream.pass_rt.pool.depth_fbo[1u64] = saved_d1_fbo
+                    mr.bloodstream.pass_rt.stage_fbos[14u64] = saved_st14
+                    mr.bloodstream.pass_rt.gbuffer_flags = saved_flags
+                    std.hot.box_put<BuiltinMods>(mh_r, move mr)
+                }
+            }
+
+            // 1. Unshadowed slot 0 disabled zeros queries 14/15 and published HostFrame handles.
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 71u32
+            let q14_on: Vec<u8> = test_bytes_query(QUERY_SHADER_STATE, 0u64)
+            assert q14_on.len() == 124u64 && q14_on[wire.SHADER_STATE_OFF_ENABLED] == 1u8
+            let q15_on: Vec<u8> = test_bytes_query(QUERY_SHADER_STAGE_FBOS, 0u64)
+            assert q15_on.len() == 108u64 && wire.get_u32_le(q15_on.view_of(), 14u64 * 4u64) == 75u32
+
+            let c_dis: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_dis.agent.mod_enabled[0u64] = false
+            std.hot.box_put<RuntimeCore>(ch, move c_dis)
+            let q14_dis: Vec<u8> = test_bytes_query(QUERY_SHADER_STATE, 0u64)
+            assert q14_dis.len() == 124u64 && v52_all_zero(q14_dis.view_of())
+            let q15_dis: Vec<u8> = test_bytes_query(QUERY_SHADER_STAGE_FBOS, 0u64)
+            assert q15_dis.len() == 108u64 && v52_all_zero(q15_dis.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_SHADOW_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1_FBO) == 0u32
+
+            // 2. Shadow slot 0 with a fused bloodstream owner; verify active, then disable/quarantine owner and sibling.
+            let dslot: u64 = BUILTIN_MOD_COUNT.to_u64()
+            let c_sh: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_sh.agent.mod_enabled[0u64] = true
+            c_sh.clot_addrs[0u64] = img_addr
+            c_sh.clot_lens[0u64] = img.len()
+            c_sh.loader.slots[dslot].active = true
+            c_sh.loader.slots[dslot].enabled = true
+            c_sh.loader.slots[dslot].quarantined = false
+            c_sh.loader.slots[dslot].dyn_slot = BUILTIN_MOD_COUNT
+            c_sh.agent.mod_enabled[dslot] = true
+            rt_gl_aux_set_clot_bmod(0u32, BUILTIN_MOD_COUNT, "all2", true)
+            let b_sh: HostBridge = std.hot.box_take<HostBridge>(bh)
+            sync_clot_mod_tables(mut c_sh, mut b_sh)
+            let bs_slot: u64 = dslot + 1u64
+            assert c_sh.agent.mod_ids[bs_slot] == "bloodstream"
+            assert rt_bloodstream_shader_host_active(c_sh)
+            std.hot.box_put<HostBridge>(bh, move b_sh)
+            std.hot.box_put<RuntimeCore>(ch, move c_sh)
+
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 71u32
+            let q15_sh_on: Vec<u8> = test_bytes_query(QUERY_SHADER_STAGE_FBOS, 0u64)
+            assert q15_sh_on.len() == 108u64 && wire.get_u32_le(q15_sh_on.view_of(), 14u64 * 4u64) == 75u32
+
+            // Disable fused owner.
+            let c_o0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_o0.loader.slots[dslot].enabled = false
+            std.hot.box_put<RuntimeCore>(ch, move c_o0)
+            let q14_o0: Vec<u8> = test_bytes_query(QUERY_SHADER_STATE, 0u64)
+            assert q14_o0.len() == 124u64 && v52_all_zero(q14_o0.view_of())
+            let q15_o0: Vec<u8> = test_bytes_query(QUERY_SHADER_STAGE_FBOS, 0u64)
+            assert q15_o0.len() == 108u64 && v52_all_zero(q15_o0.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 0u32
+
+            // Re-enable owner, quarantine owner.
+            let c_oq: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_oq.loader.slots[dslot].enabled = true
+            c_oq.loader.slots[dslot].quarantined = true
+            std.hot.box_put<RuntimeCore>(ch, move c_oq)
+            let q14_oq: Vec<u8> = test_bytes_query(QUERY_SHADER_STATE, 0u64)
+            assert q14_oq.len() == 124u64 && v52_all_zero(q14_oq.view_of())
+            let q15_oq: Vec<u8> = test_bytes_query(QUERY_SHADER_STAGE_FBOS, 0u64)
+            assert q15_oq.len() == 108u64 && v52_all_zero(q15_oq.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 0u32
+
+            // Restore owner, disable sibling bloodstream slot.
+            let c_s0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_s0.loader.slots[dslot].quarantined = false
+            c_s0.agent.mod_enabled[bs_slot] = false
+            std.hot.box_put<RuntimeCore>(ch, move c_s0)
+            let q14_s0: Vec<u8> = test_bytes_query(QUERY_SHADER_STATE, 0u64)
+            assert q14_s0.len() == 124u64 && v52_all_zero(q14_s0.view_of())
+            let q15_s0: Vec<u8> = test_bytes_query(QUERY_SHADER_STAGE_FBOS, 0u64)
+            assert q15_s0.len() == 108u64 && v52_all_zero(q15_s0.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 0u32
+        }
+    }
+}
+
+test "v52_rt_command_text_live_sdk_scoped_to_dispatch" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { LiveGlDispatch } {
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+            defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            c0.dyn_hooks[slot.to_u64()] = wire.HOOK_COMMAND_EXEC
+                | wire.HOOK_SERVER_TICK
+                | wire.HOOK_CLIENT_TICK
+                | wire.HOOK_BLOCK_BREAK
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new<V52SdkDynState>(V52SdkDynState {
+                slot: slot,
+                seen: Vec.new<V52SdkCmdSeen>(),
+            })
+
+            // 1. Direct HOOK_COMMAND_EXEC exposes text inside hook, then clears HF_STATUS_LEN/DATA and SDK output.
+            let cmd1: [u8] = "/secret token"
+            raw_write_u32(f_addr + wire.HF_STATUS_LEN, cmd1.len().to_u32())
+            sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, cmd1)
+            provide { V52SdkCmdDyn(sh) } {
+                let _r1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMMAND_EXEC)
+                assert raw_read_u32(f_addr + wire.HF_STATUS_LEN) == 0u32
+                let b_check: [u8; 4] = [0xFFu8; 4]
+                sys.SysC.msys_mem_copy(f_addr + wire.HF_STATUS_DATA, mut b_check)
+                assert v52_all_zero(b_check)
+                assert v52_read_live_sdk_command_text(slot) == ""
+                let _r2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            }
+
+            // 2. Server-tick ring drain isolates EV_COMMAND_EXEC from surrounding events and the tick itself.
+            let cmd2: [u8] = "/say hello"
+            raw_write_u32(f_addr + wire.HF_STATUS_LEN, cmd2.len().to_u32())
+            sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, cmd2)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 0u16, a: 1i32, b: 2i32, c: 3u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_COMMAND_EXEC, mods: 0u16, a: 9i32, b: 0i32, c: wire.HF_STATUS_DATA.to_u32() })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 0u16, a: 4i32, b: 5i32, c: 6u32 })
+            provide { V52SdkCmdDyn(sh) } {
+                let _r3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+                assert raw_read_u32(f_addr + wire.HF_STATUS_LEN) == 0u32
+                assert v52_read_live_sdk_command_text(slot) == ""
+            }
+
+            // 3. Direct HOOK_COMMAND_EXEC with no subscribed mod still clears status buffer.
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c1.dyn_hooks[slot.to_u64()] = wire.HOOK_CLIENT_TICK
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+            raw_write_u32(f_addr + wire.HF_STATUS_LEN, cmd1.len().to_u32())
+            sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, cmd1)
+            provide { V52SdkCmdDyn(sh) } {
+                let _r4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMMAND_EXEC)
+                assert raw_read_u32(f_addr + wire.HF_STATUS_LEN) == 0u32
+                assert v52_read_live_sdk_command_text(slot) == ""
+            }
+
+            let st: V52SdkDynState = std.hot.box_take<V52SdkDynState>(sh)
+            assert st.seen.len() == 6u64
+            assert st.seen[0u64].hook_bit == wire.HOOK_COMMAND_EXEC && st.seen[0u64].sdk_cmd == "/secret token" && st.seen[0u64].bridge_cmd == "/secret token"
+            assert st.seen[1u64].hook_bit == wire.HOOK_CLIENT_TICK && st.seen[1u64].sdk_cmd == "" && st.seen[1u64].bridge_cmd == ""
+            assert st.seen[2u64].hook_bit == wire.HOOK_BLOCK_BREAK && st.seen[2u64].sdk_cmd == ""
+            assert st.seen[3u64].hook_bit == wire.HOOK_COMMAND_EXEC && st.seen[3u64].sdk_cmd == "/say hello"
+            assert st.seen[4u64].hook_bit == wire.HOOK_BLOCK_BREAK && st.seen[4u64].sdk_cmd == ""
+            assert st.seen[5u64].hook_bit == wire.HOOK_SERVER_TICK && st.seen[5u64].sdk_cmd == ""
+            std.hot.box_put<V52SdkDynState>(sh, move st)
+        }
+    }
+}
+
+test "v52_rt_zip_pack_rejects_control_and_whitespace_only" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("v52-rt-zip-ctrl")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let p_sh: str = path_join(path_join(path_join(dir, "shaderpacks"), "bliss_test"), "shaders")
+            std.sys.Fs.make_dir_all(p_sh)?
+            std.sys.Fs.write_atomic(path_join(p_sh, "final.vsh"), "#version 330 core\nvoid main() {}\n")?
+            std.sys.Fs.write_atomic(path_join(p_sh, "final.fsh"), "#version 330 core\nvoid main() {}\n")?
+
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            let _m0: u32 = pack.ClotBuilder.add_mod(mut cb, "enderio", "1.0.0", 2u8, manifest.CAP_HUD, wire.HOOK_HUD_2D)
+            let _m1: u32 = pack.ClotBuilder.add_mod(mut cb, "bloodstream", "0.1.0", 0u8, manifest.CAP_RENDER, wire.HOOK_HUD_2D)
+            let img: Vec<u8> = pack.ClotBuilder.finish(move cb)
+            let img_addr: u64 = test_alloc_copy(img.view_of())
+            defer RtC.mrt_free(img_addr)
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                let mh_d: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_d != 0u64 {
+                    let md: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_d)
+                    md.bloodstream.active_zip_pack = .None
+                    md.bloodstream.committed_zip_pack = .None
+                    md.bloodstream.pending_zip_pack_id = ""
+                    md.bloodstream.zip_packs.clear()
+                    std.hot.box_put<BuiltinMods>(mh_d, move md)
+                }
+                rt_shutdown()
+            }
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let bh: u64 = bridge_handle()
+            let dslot: u64 = BUILTIN_MOD_COUNT.to_u64()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c0.clot_addrs[0u64] = img_addr
+            c0.clot_lens[0u64] = img.len()
+            c0.loader.slots[dslot].active = true
+            c0.loader.slots[dslot].enabled = true
+            c0.loader.slots[dslot].quarantined = false
+            c0.loader.slots[dslot].dyn_slot = BUILTIN_MOD_COUNT
+            c0.agent.mod_enabled[dslot] = true
+            rt_gl_aux_set_clot_bmod(0u32, BUILTIN_MOD_COUNT, "all2", true)
+            c0.game_dir = dir.clone()
+            c0.shadow_bs_scanned = false
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            sync_clot_mod_tables(mut c0, mut b0)
+            b0.config.insert("game_dir", dir.clone())
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let _tk: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert test_set_cfg(0u64, "bloodstream.zip_pack", "bliss_test") == 0i32
+            let m_init: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m_init.bloodstream.active_zip_pack.is_some()
+            std.hot.box_put<BuiltinMods>(mh, move m_init)
+
+            let bad_vals: [str; 8] = ["\n", "\r\n", "\t", " \n ", "   ", "bliss_test\n", "bad\npack", "\u{007F}"]
+            let bi: u64 = 0u64
+            while bi < bad_vals.len() {
+                let bv: str = bad_vals[bi]
+                assert !rt_cfg_would_change("bloodstream.zip_pack", bv)
+                assert test_set_cfg(0u64, "bloodstream.zip_pack", bv) == 0i32
+                let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+                assert b_chk.config.lookup("bloodstream.zip_pack") == .Some("bliss_test")
+                std.hot.box_put<HostBridge>(bh, move b_chk)
+                let c_chk: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+                assert c_chk.shadow_bs_last_zip_cfg == "bliss_test"
+                std.hot.box_put<RuntimeCore>(ch, move c_chk)
+                let m_chk: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+                assert m_chk.bloodstream.active_zip_pack.is_some()
+                std.hot.box_put<BuiltinMods>(mh, move m_chk)
+                bi += 1u64
+            }
+
+            // Direct bridge map insertion with a control-only value must not clear active pack or cache on sync.
+            let b_dir: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_dir.config.insert("bloodstream.zip_pack", "\n")
+            let c_dir: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let m_dir: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            rt_sync_shadowed_bloodstream_cfg(mut c_dir, mut m_dir, b_dir)
+            assert c_dir.shadow_bs_last_zip_cfg == "bliss_test"
+            assert m_dir.bloodstream.active_zip_pack.is_some()
+            std.hot.box_put<BuiltinMods>(mh, move m_dir)
+            std.hot.box_put<RuntimeCore>(ch, move c_dir)
+            std.hot.box_put<HostBridge>(bh, move b_dir)
+
+            // Explicit empty string clears the active pack.
+            assert test_set_cfg(0u64, "bloodstream.zip_pack", "") == 0i32
+            let m_clr: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m_clr.bloodstream.active_zip_pack.is_none()
+            std.hot.box_put<BuiltinMods>(mh, move m_clr)
+            let c_clr: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c_clr.shadow_bs_last_zip_cfg == ""
+            std.hot.box_put<RuntimeCore>(ch, move c_clr)
+        }
+    }
+}
