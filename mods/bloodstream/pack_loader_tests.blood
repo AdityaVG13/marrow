@@ -762,16 +762,17 @@ test "corrupt zip, missing include, unterminated comment, and GPU compile failur
         }
         assert active_source_kind(st) == .Off
 
-        // 6. Geometry shader fails PassGraphRuntime.init cleanly without leaking.
+        // 6. Geometry shader compiles and links cleanly via GlDispatch.compile_program_geom without leaking.
         let geom_raw: Vec<u8> = pl_build_legacy_pack_zip(true)
+        let geom_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.CompileProgramGeom)
         match activate_zip_pack_gpu(mut st, "Geom", "geom.zip", geom_raw.view_of(), 0i32, empty_opts, CoreUpgradeConfig.default_330(), 320u32, 240u32) {
-            .Ok(_) => assert false,
-            .Err(d) => {
-                assert d.shader_kind == "geometry"
-                assert d.file.contains("gbuffers_terrain.gsh")
-            },
+            .Ok(_) => {},
+            .Err(_) => assert false,
         }
-        assert active_source_kind(st) == .Off && !st.pass_rt.ready
+        assert active_source_kind(st) == .ExternalZipPack && st.pass_rt.ready
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.CompileProgramGeom) == geom_before + 1u64
+        PassGraphRuntime.destroy(mut st.pass_rt)
+        select_pack_logical(mut st, 0u32, true, true)
 
         // 7. Injected GL allocation/compile failure rolls back all handles and quarantines to Off.
         gl_api.mock_gl_fail_next_alloc(s)
@@ -1232,9 +1233,15 @@ test "optional smoke test compiles local PrismLauncher shaderpacks when present"
                 assert pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1i) == 0u64
                 let q_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.QueryUniformLoc)
                     + pl_count_gl_calls(s, gl_api.GlCallTag.QueryUboIndex)
+                assert pl_count_gl_calls(s, gl_api.GlCallTag.CreateDepthTex2d) > 0u64
                 let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
                 assert PassGraphRuntime.execute(mut rt, u, 0u32)
                 assert rt.last_passes_executed > 0u32
+                let bc0: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor)
+                let bd0: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth)
+                assert PassGraphRuntime.execute_with_targets(mut rt, u, 42u32, 100u32, 101u32, false)
+                assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor) == bc0 + 1u64
+                assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) >= bd0 + 1u64
                 let q_after: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.QueryUniformLoc)
                     + pl_count_gl_calls(s, gl_api.GlCallTag.QueryUboIndex)
                 assert q_after == q_before
@@ -1259,4 +1266,293 @@ test "optional smoke test compiles local PrismLauncher shaderpacks when present"
         i += 1u64
     }
     assert verified_count == found_paths.len()
+}
+
+priv fn pl_build_rich_uniforms_pack_zip(extra_props: str, include_geom: bool) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("profile.BASE = !BLOOM QUALITY=1 SHADOW_RES=512\n")
+    props.push_str("profile.LEFT = profile.BASE BLOOM QUALITY=2\n")
+    props.push_str("profile.RIGHT = profile.BASE FOG SHADOW_RES=1024\n")
+    props.push_str("profile.DIAMOND = profile.LEFT profile.RIGHT QUALITY=3\n")
+    props.push_str("profile.CYC_A = profile.CYC_B BLOOM\n")
+    props.push_str("profile.CYC_B = profile.CYC_A FOG\n")
+    props.push_str("if.isHigh = QUALITY >= 3 && defined(FOG)\n")
+    props.push_str("if.isHigh.sliders = EXTRA_SLIDER\n")
+    props.push_str("#ifdef BLOOM\n")
+    props.push_str("if.bloomActive = true\n")
+    props.push_str("#else\n")
+    props.push_str("if.bloomActive = false\n")
+    props.push_str("#endif\n")
+    props.push_str("texture.composite.myLut = textures/lut.png\n")
+    props.push_str("texture.noise = textures/noise.png\n")
+    props.push_str("blend.composite = off\n")
+    props.push_str("blend.composite.colortex2 = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO\n")
+    props.push_str("blend.composite.colortex0 = off\n")
+    props.push_str(extra_props)
+    pl_add_text(mut w, "shaders/shaders.properties", std.text.from_utf8_lossy(props.view_of()), true)
+
+    let blocks: std.bytes.Bytes = std.bytes.Bytes.new()
+    blocks.push_str("block.10001 = minecraft:oak_leaves\n")
+    blocks.push_str("block.10002 = minecraft:oak_leaves[persistent=false]\n")
+    blocks.push_str("block.10020 = water\n")
+    pl_add_text(mut w, "shaders/block.properties", std.text.from_utf8_lossy(blocks.view_of()), true)
+
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    pl_add_text(mut w, "shaders/shadow.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/shadow.fsh", "#version 330 core\nconst bool generateShadowMipmap = true;\nvoid main() {}\n", false)
+    if include_geom {
+        pl_add_text(mut w, "shaders/gbuffers_terrain.vsh", vsh, false)
+        pl_add_text(mut w, "shaders/gbuffers_terrain.gsh", "#version 330 core\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\nvoid main() { EmitVertex(); EndPrimitive(); }\n", false)
+        pl_add_text(mut w, "shaders/gbuffers_terrain.fsh", "#version 330 core\nuniform sampler2D gcolor;\nout vec4 o0;\nvoid main() { o0 = texture(gcolor, vec2(0.5)); }\n", false)
+    }
+
+    let comp: std.bytes.Bytes = std.bytes.Bytes.new()
+    comp.push_str("#version 330 core\n")
+    comp.push_str("const bool colortex0MipmapEnabled = true;\n")
+    comp.push_str("const bool colortex2MipmapEnabled = true;\n")
+    comp.push_str(pl_block_comment("RENDERTARGETS: 0,2"))
+    comp.push_str("\nuniform sampler2D colortex0;\nuniform sampler2D depthtex0;\nuniform sampler2D shadowtex0;\n")
+    comp.push_str("layout(location = 0) out vec4 o0;\nlayout(location = 1) out vec4 o1;\n")
+    comp.push_str("void main() { o0 = texture(colortex0, vec2(0.5)); o1 = texture(depthtex0, vec2(0.5)) + texture(shadowtex0, vec2(0.5)); }\n")
+    pl_add_text(mut w, "shaders/composite.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/composite.fsh", std.text.from_utf8_lossy(comp.view_of()), true)
+
+    pl_add_text(mut w, "shaders/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/final.fsh", "#version 330 core\nuniform sampler2D colortex2;\nout vec4 o0;\nvoid main() { o0 = texture(colortex2, vec2(0.5)); }\n", false)
+    w.finish()
+}
+
+test "glsl uniforms.blood wiring: diamond profiles, cycles, custom textures, block LUT, std uniforms, conditions" {
+    // 1. Canonical + legacy standard uniform lookup.
+    assert resolve_std_uniform_id("colortex0") == .Some(glsl.STD_UID_COLORTEX0)
+    assert resolve_std_uniform_id("gcolor") == .Some(glsl.STD_UID_COLORTEX0)
+    assert resolve_std_uniform_id("gaux1") == .Some(glsl.STD_UID_COLORTEX0 + 4u16)
+    assert resolve_std_uniform_id("shadow") == .Some(glsl.STD_UID_SHADOWTEX0)
+    assert resolve_std_uniform_id("watershadow") == .Some(glsl.STD_UID_SHADOWTEX0)
+    assert resolve_std_uniform_id("tex") == .Some(glsl.STD_UID_GTEXTURE)
+    assert resolve_canonical_uniform("gcolor") == .Some("colortex0")
+    assert resolve_canonical_uniform("unknownUniformXyz") is .None
+
+    // 2. Diamond DAG profile inheritance, #if / if.<cond>, custom textures, and FastBlockIdIndex.
+    let raw: Vec<u8> = pl_build_rich_uniforms_pack_zip("", true)
+    let st: BloodstreamState = BloodstreamState.new()
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    ShaderPackOptions.set_profile(mut opts, "DIAMOND")
+    let res = load_and_select_zip_pack(mut st, "Rich", "rich.zip", raw.view_of(), 0i32, opts, CoreUpgradeConfig.default_330())
+    assert res == .Ok(0u32)
+    assert st.zip_packs[0u64].active_profile == "DIAMOND"
+    // Diamond DAG applies LEFT then RIGHT (re-applying BASE's !BLOOM), then DIAMOND's QUALITY=3.
+    assert active_zip_condition(st, "isHigh") == .Some(true)
+    assert active_zip_condition(st, "bloomActive") == .Some(false)
+    assert active_zip_condition(st, "missingCond") is .None
+    // Explicit BLOOM override flips the #ifdef BLOOM branch to true.
+    let opts_bloom: ShaderPackOptions = ShaderPackOptions.cloned(opts)
+    ShaderPackOptions.set_toggle(mut opts_bloom, "BLOOM", true)
+    assert load_and_select_zip_pack(mut st, "Rich", "rich.zip", raw.view_of(), 0i32, opts_bloom, CoreUpgradeConfig.default_330()) == .Ok(0u32)
+    assert active_zip_condition(st, "bloomActive") == .Some(true)
+    assert active_zip_custom_texture_count(st) == 2u64
+    assert lookup_mc_block_entity_id(st, "minecraft:oak_leaves") == .Some(10001i32)
+    assert lookup_mc_block_entity_id(st, "minecraft:oak_leaves[persistent=false]") == .Some(10002i32)
+    assert lookup_mc_block_entity_id(st, "minecraft:water") == .Some(10020i32)
+    let states: [str; 3] = ["minecraft:oak_leaves[persistent=false]", "minecraft:water", "minecraft:stone"]
+    let lut: Vec<i32> = bake_mc_block_entity_lut(st, states, -1i32)
+    assert lut.len() == 3u64 && lut[0] == 10002i32 && lut[1] == 10020i32 && lut[2] == -1i32
+
+    // 3. Config helpers validate_config_profile and eval_config_conditions.
+    let props_only: glsl.ShaderProps = glsl.parse_shader_properties("profile.A = profile.B\nprofile.B = profile.A\nprofile.OK = X=5\nif.big = X > 3\n")
+    let cfg_st: BloodstreamState = BloodstreamState.new()
+    decode_config(mut cfg_st, "bloodstream.zip_pack=rich\nbloodstream.zip_profile=A\n")
+    assert validate_config_profile(cfg_st, props_only) is .Err(_)
+    decode_config(mut cfg_st, "bloodstream.zip_profile=OK\n")
+    assert validate_config_profile(cfg_st, props_only) is .Ok(_)
+    let no_known: Vec<glsl.ShaderOption> = Vec.new<glsl.ShaderOption>()
+    let conds_ok = eval_config_conditions(no_known.view_of(), props_only, cfg_st.zip_options)
+    match conds_ok {
+        .Ok(cm) => assert cm.get_cloned_str("big") == .Some(true),
+        .Err(_) => assert false,
+    }
+
+    // 4. Profile cycle rejected and quarantined to Off.
+    let cyc_opts: ShaderPackOptions = ShaderPackOptions.new()
+    ShaderPackOptions.set_profile(mut cyc_opts, "CYC_A")
+    match load_and_select_zip_pack(mut st, "Rich", "rich.zip", raw.view_of(), 0i32, cyc_opts, CoreUpgradeConfig.default_330()) {
+        .Ok(_) => assert false,
+        .Err(d) => {
+            assert d.file == "shaders/shaders.properties"
+            assert d.message.contains("cycle")
+        },
+    }
+    assert active_source_kind(st) == .Off
+
+    // 5. Unsafe custom texture paths (traversal, absolute, backslash) rejected strictly.
+    let bad_paths: [str; 4] = ["../escape.png", "/abs/path.png", "textures\\\\bad.png", "C:evil.png"]
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        let bad_zip: Vec<u8> = pl_build_rich_uniforms_pack_zip("texture.composite.evil = ${bad_paths[bi]}\n", false)
+        let empty_opts: ShaderPackOptions = ShaderPackOptions.new()
+        match load_and_select_zip_pack(mut st, "BadTex", "badtex.zip", bad_zip.view_of(), 0i32, empty_opts, CoreUpgradeConfig.default_330()) {
+            .Ok(_) => assert false,
+            .Err(d) => {
+                assert d.file == "shaders/shaders.properties"
+                assert d.message.contains("unsafe")
+            },
+        }
+        assert active_source_kind(st) == .Off
+        bi += 1u64
+    }
+}
+
+test "on_world_post activates zip via command, bcfg, and config; blits host frame; mipmaps and per-buffer blend; quarantines errors" {
+    let raw: Vec<u8> = pl_build_rich_uniforms_pack_zip("", true)
+    let bad_raw: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
+    let pack_path: str = "shaderpacks/rich-live.zip"
+    let bad_path: str = "shaderpacks/corrupt.zip"
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 640i32
+    g.height = 360i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+
+    provide { gl_api.MockGlDispatch(s), std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("shaderpacks")?
+        std.sys.Fs.write_atomic(pack_path, raw.view_of())?
+        std.sys.Fs.write_atomic(bad_path, bad_raw.view_of())?
+
+        // A. Activate via execute_command("zip ...") -> on_world_post invokes activate_zip_pack_gpu.
+        let st: BloodstreamState = BloodstreamState.new()
+        let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+        assert register_zip_pack(mut st, "Rich Live", pack_path, raw.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+        assert execute_command(mut st, "zip rich-live") is .Ok(_)
+        assert !st.pass_rt.ready
+        let _ = on_world_post(mut st, mut g, frame, 0u32, 800u32, 801u32)
+        assert st.pass_rt.ready && st.pass_rt.pack_id == "rich-live"
+        assert st.pass_rt.truncated_mrt_passes == 0u32
+        assert st.pass_rt.last_seeded_color && st.pass_rt.last_seeded_depth
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.CreateDepthTex2d) >= 2u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.CompileProgramGeom) == 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.SetDrawBufferBlend) >= 2u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.GenerateMipmap2d) >= 3u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor) == 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) >= 1u64
+
+        // Pending recompile after changing profile drains cleanly on next on_world_post.
+        assert execute_command(mut st, "profile DIAMOND") == .Ok("profile: DIAMOND")
+        assert st.pending_zip_recompile
+        let _ = on_world_post(mut st, mut g, frame, 12u32, 800u32, 801u32)
+        assert !st.pending_zip_recompile && st.pass_rt.ready
+        assert st.zip_packs[0u64].active_profile == "DIAMOND"
+
+        // Marking geometry bound skips host seed blit on the next execute_with_targets.
+        let bc_pre: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor)
+        PassGraphRuntime.mark_shadow_bound(mut st.pass_rt)
+        PassGraphRuntime.mark_gbuffers_bound(mut st.pass_rt)
+        let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        assert PassGraphRuntime.execute_with_targets(mut st.pass_rt, u, 12u32, 800u32, 801u32, false)
+        assert !st.pass_rt.last_seeded_color && !st.pass_rt.last_seeded_depth
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor) == bc_pre
+
+        // Injected profile cycle on pending recompile quarantines cleanly back to Off with 0 leaks.
+        assert execute_command(mut st, "profile CYC_A") == .Ok("profile: CYC_A")
+        let _ = on_world_post(mut st, mut g, frame, 12u32, 800u32, 801u32)
+        assert active_source_kind(st) == .Off && !st.pass_rt.ready
+        assert st.last_pack_error.contains("cycle")
+        destroy(mut st)
+
+        // B. Activate via bloodstream.bcfg decode_config (with path in zip_pack_id).
+        let st_cfg: BloodstreamState = BloodstreamState.new()
+        decode_config(mut st_cfg, "source_kind=external_zip_pack\nzip_pack_id=shaderpacks/rich-live.zip\n")
+        assert st_cfg.pending_zip_pack_id == pack_path
+        let _ = on_world_post(mut st_cfg, mut g, frame, 15u32, 900u32, 901u32)
+        assert st_cfg.pass_rt.ready && active_source_kind(st_cfg) == .ExternalZipPack
+        destroy(mut st_cfg)
+
+        // C. Activate via host config `bloodstream.zip_pack` synced in on_tick -> on_world_post.
+        let st_host: BloodstreamState = BloodstreamState.new()
+        provide { marrow.SimHost(sim) } {
+            marrow.Host.set_cfg("bloodstream.zip_pack", pack_path)
+            on_tick(mut st_host)
+        }
+        let _ = on_world_post(mut st_host, mut g, frame, 15u32, 900u32, 901u32)
+        assert st_host.pass_rt.ready && active_source_kind(st_host) == .ExternalZipPack
+
+        // Corrupt zip path via config quarantines cleanly back to Off.
+        provide { marrow.SimHost(sim) } {
+            marrow.Host.set_cfg("bloodstream.zip_pack", bad_path)
+            on_tick(mut st_host)
+        }
+        let _ = on_world_post(mut st_host, mut g, frame, 15u32, 900u32, 901u32)
+        assert active_source_kind(st_host) == .Off && !st_host.pass_rt.ready
+        assert !st_host.last_pack_error.is_empty()
+
+        // Geometry shader compile log parses to exact geometry stage and file.
+        let no_ov2: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+        let cp: CompiledZipPack = match compile_zip_pack("Rich", pack_path, raw.view_of(), 0i32, "", no_ov2.view_of(), CoreUpgradeConfig.default_330()) {
+            .Ok(c) => move c,
+            .Err(_) => { assert false; return },
+        }
+        let gi: u64 = pl_find_pass_idx(cp, "gbuffers_terrain")
+        let gdiag: StageDiagnostic = parse_gl_info_log_diagnostic(cp.passes[gi], "Geometry shader failed:\nERROR: 0:12: undeclared\n")
+        assert gdiag.shader_kind == "geometry" && gdiag.file == "shaders/gbuffers_terrain.gsh" && gdiag.line == 12u32
+
+        destroy(mut st_host)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "bloodstream SDK v2 stateful lifecycle helpers and 0-arg hooks match marrow.blood" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 5u64
+        s.dt = 0.016f32
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+    let st: BloodstreamV2State = BloodstreamV2State.new()
+    provide { marrow.SimHostV2(sim) } {
+        init_v2(mut st)
+        assert st.initialized && st.last_tick == 5u64
+        resize_v2(mut st)
+        assert st.last_view_w == 1280u32 && st.last_view_h == 720u32
+        frame_begin_v2(mut st)
+        assert st.frame_count == 1u64
+        assert world_post_v2(mut st) == 1u64
+        assert client_tick_v2(mut st) == 5u64
+        assert !st.bs.drawer_open
+
+        // Rising edge on KEY_B opens the drawer; hud_2d_v2 renders when open.
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 6u64
+        })
+        assert client_tick_v2(mut st) == 6u64
+        assert st.bs.drawer_open
+        hud_2d_v2(mut st)
+
+        // Holding KEY_B does not double-toggle.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 7u64
+        })
+        assert client_tick_v2(mut st) == 7u64
+        assert st.bs.drawer_open
+
+        // Exercise all 7 0-arg SDK v2 entrypoints (with KEY_B held so on_hud_2d draws).
+        on_init()
+        on_resize()
+        on_frame_begin()
+        assert on_world_post_v2() == 1u64
+        assert on_client_tick() == 7u64
+        on_hud_2d()
+        on_shutdown()
+
+        shutdown_v2(mut st)
+        assert !st.initialized && !st.bs.drawer_open
+    }
 }

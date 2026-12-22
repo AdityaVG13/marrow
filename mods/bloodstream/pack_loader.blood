@@ -376,6 +376,16 @@ pub struct CompiledZipPack {
     pub upgraded_stages: u32
     /// Non-fatal diagnostics collected across all upgraded stages.
     pub warnings: Vec<StageDiagnostic>
+    /// Evaluated `if.<cond>` conditional values from `shaders/shaders.properties`.
+    pub prop_conditions: Map<str, bool>
+    /// Parsed and path-validated custom texture descriptors from `shaders/shaders.properties`.
+    pub custom_textures: Vec<glsl.CustomTextureDesc>
+    /// Fast `mc_Entity` block ID lookup index built from `shaders/block.properties`.
+    pub block_index: glsl.FastBlockIdIndex
+    /// Fast item ID lookup index built from `shaders/item.properties`.
+    pub item_index: glsl.FastBlockIdIndex
+    /// Fast entity ID lookup index built from `shaders/entity.properties`.
+    pub entity_index: glsl.FastBlockIdIndex
 }
 
 /// Concise summary of Bloodstream's active shader selection and its real resource masks.
@@ -961,6 +971,125 @@ priv fn glsl_err_to_diagnostic(err: glsl.GlslErr, fallback_path: str) -> StageDi
     }
 }
 
+priv fn profile_err_to_diagnostic(err: glsl.ProfileErr) -> StageDiagnostic {
+    let msg: str = match err {
+        glsl.ProfileErr.NotFound { name } => "unknown shaderpack profile: ${name}",
+        glsl.ProfileErr.Cycle { name } => "shaderpack profile inheritance cycle at: ${name}",
+        glsl.ProfileErr.DepthExceeded { name } => "shaderpack profile inheritance depth exceeded at: ${name}",
+        glsl.ProfileErr.MalformedToken { profile, token } => "malformed token '${token}' in profile.${profile}",
+    }
+    StageDiagnostic {
+        stage: "",
+        shader_kind: "properties",
+        file: "shaders/shaders.properties",
+        line: 0u32,
+        message: move msg,
+    }
+}
+
+priv fn expr_err_message(err: glsl.ExprErr) -> str {
+    match err {
+        glsl.ExprErr.Empty => "empty conditional expression",
+        glsl.ExprErr.UnexpectedChar { pos } => "unexpected character in conditional expression at byte ${pos}",
+        glsl.ExprErr.UnexpectedToken { pos } => "unexpected token in conditional expression at byte ${pos}",
+        glsl.ExprErr.UnclosedParen { pos } => "unclosed '(' in conditional expression at byte ${pos}",
+        glsl.ExprErr.TrailingTokens { pos } => "trailing tokens in conditional expression at byte ${pos}",
+        glsl.ExprErr.InvalidDefined { pos } => "invalid defined(...) operand at byte ${pos}",
+        glsl.ExprErr.DepthExceeded => "conditional expression nesting depth exceeded",
+        glsl.ExprErr.IntOverflow { pos } => "integer literal overflow in conditional expression at byte ${pos}",
+    }
+}
+
+priv fn expr_err_to_diagnostic(err: glsl.ExprErr, line: u32) -> StageDiagnostic {
+    StageDiagnostic {
+        stage: "",
+        shader_kind: "properties",
+        file: "shaders/shaders.properties",
+        line: line,
+        message: expr_err_message(err),
+    }
+}
+
+priv fn prop_cond_err_to_diagnostic(err: glsl.PropCondErr) -> StageDiagnostic {
+    match err {
+        glsl.PropCondErr.Expr { line, err: inner } => expr_err_to_diagnostic(inner, line),
+        glsl.PropCondErr.MissingIdent { line } => StageDiagnostic {
+            stage: "",
+            shader_kind: "properties",
+            file: "shaders/shaders.properties",
+            line: line,
+            message: "#ifdef/#ifndef missing identifier",
+        },
+        glsl.PropCondErr.UnexpectedElif { line } => StageDiagnostic {
+            stage: "",
+            shader_kind: "properties",
+            file: "shaders/shaders.properties",
+            line: line,
+            message: "unexpected #elif without matching #if",
+        },
+        glsl.PropCondErr.UnexpectedElse { line } => StageDiagnostic {
+            stage: "",
+            shader_kind: "properties",
+            file: "shaders/shaders.properties",
+            line: line,
+            message: "unexpected #else without matching #if",
+        },
+        glsl.PropCondErr.UnexpectedEndif { line } => StageDiagnostic {
+            stage: "",
+            shader_kind: "properties",
+            file: "shaders/shaders.properties",
+            line: line,
+            message: "unexpected #endif without matching #if",
+        },
+        glsl.PropCondErr.UnclosedIf { depth } => StageDiagnostic {
+            stage: "",
+            shader_kind: "properties",
+            file: "shaders/shaders.properties",
+            line: 0u32,
+            message: "${depth} unclosed #if block(s)",
+        },
+        glsl.PropCondErr.DepthExceeded { line } => StageDiagnostic {
+            stage: "",
+            shader_kind: "properties",
+            file: "shaders/shaders.properties",
+            line: line,
+            message: "conditional #if nesting depth exceeded",
+        },
+    }
+}
+
+priv fn texture_err_to_diagnostic(err: glsl.TextureErr) -> StageDiagnostic {
+    let msg: str = match err {
+        glsl.TextureErr.InvalidStage { stage } => "invalid custom texture stage: ${stage}",
+        glsl.TextureErr.InvalidSampler { sampler } => "invalid custom texture sampler name: ${sampler}",
+        glsl.TextureErr.EmptySpec => "empty custom texture descriptor",
+        glsl.TextureErr.UnsafePath { path } => "unsafe custom texture path: ${path}",
+        glsl.TextureErr.InvalidRawSpec { spec } => "invalid raw custom texture descriptor: ${spec}",
+        glsl.TextureErr.InvalidFormat { format } => "unknown custom texture internal format: ${format}",
+        glsl.TextureErr.InvalidDimensions { width, height, depth } => "invalid custom texture dimensions: ${width}x${height}x${depth}",
+        glsl.TextureErr.InvalidTarget { target } => "invalid custom texture target: ${target}",
+    }
+    StageDiagnostic {
+        stage: "",
+        shader_kind: "properties",
+        file: "shaders/shaders.properties",
+        line: 0u32,
+        message: move msg,
+    }
+}
+
+/// Resolves a canonical OptiFine/Iris standard uniform name or legacy sampler alias
+/// (98 canonical uniforms plus aliases such as `gcolor`, `gaux1`, `shadow`, and `tex`)
+/// to its dense identifier (`0..98`). Performs zero heap allocations.
+pub fn resolve_std_uniform_id(name: str) -> Option<u16> {
+    glsl.lookup_std_uniform(name)
+}
+
+/// Resolves a standard uniform name or legacy sampler alias to its canonical name.
+pub fn resolve_canonical_uniform(name: str) -> Option<str> {
+    glsl.canonical_uniform_name(name)
+}
+
 priv fn push_stage_warning(
     mut all_warnings: Vec<StageDiagnostic>,
     stage: str,
@@ -1334,10 +1463,35 @@ pub fn encode_shaderpack_options_bcfg(opts: ShaderPackOptions) -> str {
 /// Resolves `opts.profile` (from `props`) followed by `opts.overrides` into a single
 /// deduplicated override list where later overrides take precedence over earlier ones.
 pub fn resolve_effective_overrides(props: glsl.ShaderProps, opts: ShaderPackOptions) -> Vec<glsl.OptionOverride> {
+    match resolve_profile_overrides_checked(props, opts) {
+        .Ok(v) => move v,
+        .Err(_) => {
+            let merged: Vec<glsl.OptionOverride> = Vec.with_capacity<glsl.OptionOverride>(opts.overrides.len())
+            let j: u64 = 0u64
+            while j < opts.overrides.len() {
+                let c_ov: glsl.OptionOverride = glsl.OptionOverride.cloned(opts.overrides[j])
+                upsert_override_vec(mut merged, move c_ov)
+                j += 1u64
+            }
+            merged
+        },
+    }
+}
+
+/// Strictly resolves `opts.profile` via `glsl.resolve_profile_map` (supporting diamond
+/// inheritance DAGs and rejecting cycles, missing bases, depth overflow, and malformed
+/// tokens) and merges `opts.overrides` on top (last entry wins per option name).
+pub fn resolve_profile_overrides_checked(
+    props: glsl.ShaderProps,
+    opts: ShaderPackOptions,
+) -> Result<Vec<glsl.OptionOverride>, StageDiagnostic> {
     let out: Vec<glsl.OptionOverride> = if opts.profile.is_empty() {
         Vec.new<glsl.OptionOverride>()
     } else {
-        glsl.resolve_profile_overrides(props, opts.profile)
+        match glsl.resolve_profile_map(props, opts.profile) {
+            .Ok(pmap) => glsl.profile_map_to_overrides(pmap),
+            .Err(pe) => return .Err(profile_err_to_diagnostic(pe)),
+        }
     }
     let merged: Vec<glsl.OptionOverride> = Vec.with_capacity<glsl.OptionOverride>(out.len() + opts.overrides.len())
     let i: u64 = 0u64
@@ -1352,7 +1506,7 @@ pub fn resolve_effective_overrides(props: glsl.ShaderProps, opts: ShaderPackOpti
         upsert_override_vec(mut merged, move c_ov)
         j += 1u64
     }
-    merged
+    .Ok(move merged)
 }
 
 priv fn upsert_override_vec(mut out: Vec<glsl.OptionOverride>, move ov: glsl.OptionOverride) {
@@ -1515,13 +1669,29 @@ priv fn resolve_canonical_profile(profiles: Vec<str>, requested: str) -> Option<
     .None
 }
 
-/// Compiles an OptiFine/Iris `.zip` shaderpack end-to-end through `glsl.compile_shaderpack_zip`
-/// and `glsl.upgrade_to_core` (targeting `upgrade_cfg.target_version`, preserving `#line` markers,
-/// stripped `layout(binding = N)` entries, warnings, and exact stage diagnostics).
+priv fn merge_overrides_into_env(mut env: Map<str, str>, overrides: [glsl.OptionOverride]) {
+    let i: u64 = 0u64
+    while i < overrides.len() {
+        let nm: str = overrides[i].name.clone()
+        let v: str = match overrides[i].action {
+            .Enable => glsl.PROFILE_OPT_ENABLED.clone(),
+            .Disable => glsl.PROFILE_OPT_DISABLED.clone(),
+            .SetValue => overrides[i].value.clone(),
+        }
+        env.insert(move nm, move v)
+        i += 1u64
+    }
+}
+
+/// Compiles an OptiFine/Iris `.zip` shaderpack end-to-end through `glsl.SourceMap.from_zip`,
+/// `glsl.resolve_profile_map`, `glsl.eval_prop_conditions`, `glsl.parse_custom_textures_src`,
+/// `glsl.compile_shaderpack_map`, and `glsl.upgrade_to_core` (targeting
+/// `upgrade_cfg.target_version`, preserving `#line` markers, stripped `layout(binding = N)`
+/// entries, warnings, and exact stage diagnostics).
 ///
 /// Fails cleanly with a `StageDiagnostic` naming the exact file, line, and error when the archive
-/// is corrupt, contains no executable vertex/fragment pass pairs, references an unknown profile,
-/// or fails preprocessing or Core-profile upgrading.
+/// is corrupt, contains no executable vertex/fragment pass pairs, references an unknown or cyclic
+/// profile, declares an unsafe custom texture path, or fails preprocessing or Core-profile upgrading.
 pub fn compile_zip_pack(
     name: str,
     path: str,
@@ -1532,11 +1702,104 @@ pub fn compile_zip_pack(
     upgrade_cfg: CoreUpgradeConfig,
 ) -> Result<CompiledZipPack, StageDiagnostic> {
     let req_profile: str = profile.trim().clone()
-    let graph: glsl.CompiledPassGraph = match glsl.compile_shaderpack_zip(zip_bytes, dim_id, req_profile, overrides) {
+    let files: glsl.SourceMap = match glsl.SourceMap.from_zip(zip_bytes) {
+        .Ok(m) => move m,
+        .Err(err) => return .Err(glsl_err_to_diagnostic(err, path)),
+    }
+
+    let block_index: glsl.FastBlockIdIndex = match files.get("shaders/block.properties") {
+        .Some(bsrc) => glsl.FastBlockIdIndex.from_block_properties(bsrc),
+        .None => glsl.FastBlockIdIndex.new(),
+    }
+    let item_index: glsl.FastBlockIdIndex = match files.get("shaders/item.properties") {
+        .Some(isrc) => glsl.FastBlockIdIndex.from_item_properties(isrc),
+        .None => glsl.FastBlockIdIndex.new(),
+    }
+    let entity_index: glsl.FastBlockIdIndex = match files.get("shaders/entity.properties") {
+        .Some(esrc) => glsl.FastBlockIdIndex.from_entity_properties(esrc),
+        .None => glsl.FastBlockIdIndex.new(),
+    }
+
+    let eff_ver: u16 = if upgrade_cfg.target_version == 0u16 { CORE_GLSL_DEFAULT_VERSION } else { upgrade_cfg.target_version }
+    let psrc_opt: Option<str> = files.get("shaders/shaders.properties")
+    let props_raw: glsl.ShaderProps = match psrc_opt {
+        .Some(ps) => glsl.parse_shader_properties(ps),
+        .None => glsl.ShaderProps.new(),
+    }
+
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("MC_GL_VERSION", "${eff_ver}")
+    env.insert("MC_VERSION", "12101")
+    let merged_overrides: Vec<glsl.OptionOverride> = Vec.with_capacity<glsl.OptionOverride>(overrides.len())
+    if !req_profile.is_empty() {
+        let pmap: Map<str, str> = match glsl.resolve_profile_map(props_raw, req_profile) {
+            .Ok(m) => move m,
+            .Err(pe) => return .Err(profile_err_to_diagnostic(pe)),
+        }
+        let pk: [str] = pmap.keys_view()
+        let pv: [str] = pmap.values_view()
+        let pi: u64 = 0u64
+        while pi < pk.len() {
+            env.insert(pk[pi].clone(), pv[pi].clone())
+            pi += 1u64
+        }
+        let pov: Vec<glsl.OptionOverride> = glsl.profile_map_to_overrides(pmap)
+        let oi: u64 = 0u64
+        while oi < pov.len() {
+            merged_overrides.push(glsl.OptionOverride.cloned(pov[oi]))
+            oi += 1u64
+        }
+    }
+    merge_overrides_into_env(mut env, overrides)
+    let ui: u64 = 0u64
+    while ui < overrides.len() {
+        let c_ov: glsl.OptionOverride = glsl.OptionOverride.cloned(overrides[ui])
+        upsert_override_vec(mut merged_overrides, move c_ov)
+        ui += 1u64
+    }
+
+    let prop_conditions: Map<str, bool> = Map.new<str, bool>()
+    let custom_textures: Vec<glsl.CustomTextureDesc> = Vec.new<glsl.CustomTextureDesc>()
+    if psrc_opt is .Some(psrc) {
+        let filtered: str = match glsl.preprocess_properties_conditionals(psrc, env) {
+            .Ok(f) => move f,
+            .Err(ce) => return .Err(prop_cond_err_to_diagnostic(ce)),
+        }
+        let props_eff: glsl.ShaderProps = glsl.parse_shader_properties(filtered)
+        prop_conditions = match glsl.eval_prop_conditions(props_eff, env) {
+            .Ok(c) => move c,
+            .Err(ee) => return .Err(expr_err_to_diagnostic(ee, 0u32)),
+        }
+        custom_textures = match glsl.parse_custom_textures_src(filtered) {
+            .Ok(ct) => move ct,
+            .Err(te) => return .Err(texture_err_to_diagnostic(te)),
+        }
+        files.insert("shaders/shaders.properties", filtered)
+    }
+
+    let graph: glsl.CompiledPassGraph = match glsl.compile_shaderpack_map(files, dim_id, "", merged_overrides.view_of()) {
         .Ok(g) => move g,
         .Err(err) => return .Err(glsl_err_to_diagnostic(err, path)),
     }
-    upgrade_compiled_graph(name, path, move graph, req_profile, overrides, upgrade_cfg)
+    if prop_conditions.len() > 0u64 {
+        let _ = glsl.apply_conditional_ui_directives(mut graph.props, prop_conditions, env)
+    }
+    if block_index.rule_count() == 0u64 && graph.blocks.len() > 0u64 {
+        block_index = glsl.FastBlockIdIndex.from_table(graph.blocks)
+    }
+    upgrade_compiled_graph(
+        name,
+        path,
+        move graph,
+        req_profile,
+        overrides,
+        upgrade_cfg,
+        move prop_conditions,
+        move custom_textures,
+        move block_index,
+        move item_index,
+        move entity_index,
+    )
 }
 
 priv fn upgrade_compiled_graph(
@@ -1546,6 +1809,11 @@ priv fn upgrade_compiled_graph(
     req_profile: str,
     overrides: [glsl.OptionOverride],
     upgrade_cfg: CoreUpgradeConfig,
+    move prop_conditions: Map<str, bool>,
+    move custom_textures: Vec<glsl.CustomTextureDesc>,
+    move block_index: glsl.FastBlockIdIndex,
+    move item_index: glsl.FastBlockIdIndex,
+    move entity_index: glsl.FastBlockIdIndex,
 ) -> Result<CompiledZipPack, StageDiagnostic> {
     let eff_cfg: CoreUpgradeConfig = CoreUpgradeConfig {
         target_version: if upgrade_cfg.target_version == 0u16 { CORE_GLSL_DEFAULT_VERSION } else { upgrade_cfg.target_version },
@@ -1573,13 +1841,17 @@ priv fn upgrade_compiled_graph(
     } else {
         match resolve_canonical_profile(profiles, req_profile) {
             .Some(canon) => move canon,
-            .None => return .Err(StageDiagnostic {
-                stage: "",
-                shader_kind: "archive",
-                file: "shaders/shaders.properties",
-                line: 0u32,
-                message: "unknown shaderpack profile: ${req_profile}",
-            }),
+            .None => if eq_icase_lower(req_profile, "custom") {
+                ""
+            } else {
+                return .Err(StageDiagnostic {
+                    stage: "",
+                    shader_kind: "archive",
+                    file: "shaders/shaders.properties",
+                    line: 0u32,
+                    message: "unknown shaderpack profile: ${req_profile}",
+                })
+            },
         }
     }
 
@@ -1789,6 +2061,11 @@ priv fn upgrade_compiled_graph(
         passes: move upgraded_passes,
         upgraded_stages: upgraded_stages,
         warnings: move warnings,
+        prop_conditions: move prop_conditions,
+        custom_textures: move custom_textures,
+        block_index: move block_index,
+        item_index: move item_index,
+        entity_index: move entity_index,
     })
 }
 
@@ -1811,7 +2088,20 @@ pub fn inspect_zip_pack(
         .Ok(g) => move g,
         .Err(err) => return .Err(move err),
     }
-    match upgrade_compiled_graph(name, path, move graph, req_profile, overrides, CoreUpgradeConfig.default_330()) {
+    let bidx: glsl.FastBlockIdIndex = glsl.FastBlockIdIndex.from_table(graph.blocks)
+    match upgrade_compiled_graph(
+        name,
+        path,
+        move graph,
+        req_profile,
+        overrides,
+        CoreUpgradeConfig.default_330(),
+        Map.new<str, bool>(),
+        Vec.new<glsl.CustomTextureDesc>(),
+        move bidx,
+        glsl.FastBlockIdIndex.new(),
+        glsl.FastBlockIdIndex.new(),
+    ) {
         .Ok(compiled) => .Ok(move compiled.meta),
         .Err(diag) => {
             if diag.message.contains("no executable") {

@@ -269,15 +269,15 @@ pub fn decode_config(mut st: BloodstreamState, src: str) {
                 reset_cfg_transition_and_hover(mut st)
                 saw_active_pack = true
             }
-        } else if key == "source_kind" {
+        } else if key == "source_kind" || key == "bloodstream.source_kind" {
             if parse_pack_source_kind(val) is .Some(sk) {
                 saw_source_kind = .Some(sk)
             }
-        } else if key == "zip_pack_id" {
+        } else if key == "zip_pack_id" || key == "zip_pack" || key == "bloodstream.zip_pack" {
             if is_safe_cfg_token(val) {
                 saw_zip_id = .Some(val.clone())
             }
-        } else if key == "zip_profile" {
+        } else if key == "zip_profile" || key == "bloodstream.zip_profile" {
             if is_safe_cfg_token(val) {
                 ShaderPackOptions.set_profile(mut st.zip_options, val)
             }
@@ -370,4 +370,106 @@ priv fn apply_decoded_zip_selection(mut st: BloodstreamState, saw_zip_id: Option
         st.committed_zip_pack = .None
         st.pending_zip_pack_id = move id
     }
+}
+
+/// Validates `st.zip_options.profile` against `props` using `glsl.resolve_profile_map`,
+/// returning the resolved option override map (supporting diamond DAGs and rejecting cycles).
+pub fn validate_config_profile(
+    st: BloodstreamState,
+    props: glsl.ShaderProps,
+) -> Result<Map<str, str>, StageDiagnostic> {
+    if st.zip_options.profile.is_empty() {
+        return .Ok(Map.new<str, str>())
+    }
+    match glsl.resolve_profile_map(props, st.zip_options.profile) {
+        .Ok(m) => .Ok(move m),
+        .Err(pe) => .Err(profile_err_to_diagnostic(pe)),
+    }
+}
+
+/// Builds a conditional-evaluation environment map from `options` defaults,
+/// `opts.profile` (resolved via `glsl.resolve_profile_map`), and explicit `opts.overrides`.
+pub fn build_option_env(
+    options: [glsl.ShaderOption],
+    props: glsl.ShaderProps,
+    opts: ShaderPackOptions,
+) -> Map<str, str> {
+    let env: Map<str, str> = Map.with_capacity<str, str>(options.len() + opts.overrides.len())
+    let i: u64 = 0u64
+    while i < options.len() {
+        let oname: str = options[i].name.clone()
+        let oval: str = match options[i].kind {
+            .Toggle => if options[i].enabled { glsl.PROFILE_OPT_ENABLED.clone() } else { glsl.PROFILE_OPT_DISABLED.clone() },
+            .Slider => options[i].default_value.clone(),
+            .ConstSlider => options[i].default_value.clone(),
+        }
+        env.insert(move oname, move oval)
+        i += 1u64
+    }
+    if !opts.profile.is_empty() {
+        if glsl.resolve_profile_map(props, opts.profile) is .Ok(pmap) {
+            let pk: [str] = pmap.keys_view()
+            let pv: [str] = pmap.values_view()
+            let pi: u64 = 0u64
+            while pi < pk.len() {
+                env.insert(pk[pi].clone(), pv[pi].clone())
+                pi += 1u64
+            }
+        }
+    }
+    merge_overrides_into_env(mut env, opts.overrides.view_of())
+    env
+}
+
+/// Evaluates all `if.<cond>` definitions in `props` against `options` and `opts`
+/// using `glsl.eval_prop_conditions`.
+pub fn eval_config_conditions(
+    options: [glsl.ShaderOption],
+    props: glsl.ShaderProps,
+    opts: ShaderPackOptions,
+) -> Result<Map<str, bool>, StageDiagnostic> {
+    let env: Map<str, str> = build_option_env(options, props, opts)
+    match glsl.eval_prop_conditions(props, env) {
+        .Ok(c) => .Ok(move c),
+        .Err(ee) => .Err(expr_err_to_diagnostic(ee, 0u32)),
+    }
+}
+
+/// Applies a `bloodstream.zip_pack` host config value (slug or archive path) to `st`.
+/// Selects the matching registered pack immediately, or records `pending_zip_pack_id`
+/// for deferred activation on the next GL-thread `on_world_post`. Returns `true` if
+/// selection state changed.
+pub fn apply_host_zip_config(mut st: BloodstreamState, raw_zip_cfg: str) -> bool {
+    let trimmed: str = raw_zip_cfg.trim().clone()
+    if trimmed.is_empty() {
+        if st.active_zip_pack.is_some() || st.committed_zip_pack.is_some() || !st.pending_zip_pack_id.is_empty() {
+            if st.active_pack == 0u32 {
+                st.active_zip_pack = .None
+                st.committed_zip_pack = .None
+                st.pending_zip_pack_id = ""
+                return true
+            }
+        }
+        return false
+    }
+    if !is_safe_cfg_token(trimmed) {
+        return false
+    }
+    if find_zip_pack(st, trimmed) is .Some(zidx) {
+        if st.active_zip_pack == .Some(zidx) && st.committed_zip_pack == .Some(zidx) {
+            return false
+        }
+        return select_zip_pack(mut st, zidx, true)
+    }
+    if st.pending_zip_pack_id == trimmed && st.active_zip_pack.is_none() {
+        return false
+    }
+    st.active_pack = 0u32
+    st.committed_pack = 0u32
+    st.prev_pack = 0u32
+    st.active_zip_pack = .None
+    st.committed_zip_pack = .None
+    st.pending_zip_pack_id = move trimmed
+    reset_cfg_transition_and_hover(mut st)
+    true
 }

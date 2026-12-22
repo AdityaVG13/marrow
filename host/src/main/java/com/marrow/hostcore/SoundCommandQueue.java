@@ -1,11 +1,36 @@
 package com.marrow.hostcore;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.nio.Buffer;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
+import java.nio.ShortBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * Decodes {@code CMD_SOUND} and {@code CMD_PLAY_SOUND_OGG} binary payloads into
  * a bounded 256-entry FIFO queue for client-thread dispatch through a pluggable
- * {@link SoundPlayer} callback.
+ * {@link SoundPlayer} or {@link SoundDispatcher} callback, including
+ * {@link MinecraftSoundDispatcher} (bound via {@link SymbolTable}
+ * {@link MethodHandle}s with a bounded OpenAL {@code AL10} source pool for
+ * custom Ogg/PCM assets).
  *
  * <p>Wire format (32 bytes little-endian, matching
  * {@code packages/core/wire/abi_schema.blood}):
@@ -59,11 +84,2345 @@ public final class SoundCommandQueue {
     public static final int CAPACITY = 256;
     private static final int CAPACITY_MASK = CAPACITY - 1;
 
+    // Bounded OpenAL source/buffer pool and tracked Minecraft voice limits.
+    public static final int MAX_CONCURRENT_SOURCES = 16;
+    public static final int MAX_CACHED_BUFFERS = 128;
+    public static final int MAX_TRACKED_MC_VOICES = 64;
+    public static final int MAX_AUDIO_ASSET_BYTES = 16 * 1024 * 1024;
+
+    // Standard OpenAL 1.0/1.1 constants (matching org.lwjgl.openal.AL10).
+    public static final int AL_FALSE = 0;
+    public static final int AL_TRUE = 1;
+    public static final int AL_NO_ERROR = 0;
+    public static final int AL_SOURCE_RELATIVE = 0x0202;
+    public static final int AL_PITCH = 0x1003;
+    public static final int AL_POSITION = 0x1004;
+    public static final int AL_LOOPING = 0x1007;
+    public static final int AL_BUFFER = 0x1009;
+    public static final int AL_GAIN = 0x100A;
+    public static final int AL_SOURCE_STATE = 0x1010;
+    public static final int AL_INITIAL = 0x1011;
+    public static final int AL_PLAYING = 0x1012;
+    public static final int AL_PAUSED = 0x1013;
+    public static final int AL_STOPPED = 0x1014;
+    public static final int AL_REFERENCE_DISTANCE = 0x1020;
+    public static final int AL_ROLLOFF_FACTOR = 0x1021;
+    public static final int AL_MAX_DISTANCE = 0x1023;
+    public static final int AL_FORMAT_MONO8 = 0x1100;
+    public static final int AL_FORMAT_MONO16 = 0x1101;
+    public static final int AL_FORMAT_STEREO8 = 0x1102;
+    public static final int AL_FORMAT_STEREO16 = 0x1103;
+
+    // Canonical Mojang / MCP internal names resolved strictly through SymbolTable.
+    private static final String MC_MINECRAFT = "net/minecraft/client/Minecraft";
+    private static final String MC_RESOURCE_LOCATION_121 = "net/minecraft/resources/ResourceLocation";
+    private static final String MC_IDENTIFIER_26 = "net/minecraft/resources/Identifier";
+    private static final String MC_SOUND_MANAGER = "net/minecraft/client/sounds/SoundManager";
+    private static final String MC_SOUND_ENGINE_PLAY_RESULT = "net/minecraft/client/sounds/SoundEngine$PlayResult";
+    private static final String MC_SOUND_INSTANCE = "net/minecraft/client/resources/sounds/SoundInstance";
+    private static final String MC_SOUND_ATTENUATION = "net/minecraft/client/resources/sounds/SoundInstance$Attenuation";
+    private static final String MC_SIMPLE_SOUND_INSTANCE = "net/minecraft/client/resources/sounds/SimpleSoundInstance";
+    private static final String MC_SOUND_EVENT = "net/minecraft/sounds/SoundEvent";
+    private static final String MC_SOUND_SOURCE = "net/minecraft/sounds/SoundSource";
+    private static final String MC_RANDOM_SOURCE = "net/minecraft/util/RandomSource";
+
+    private static final String MC_RESOURCE_LOCATION_17 = "net/minecraft/util/ResourceLocation";
+    private static final String MC_SOUND_HANDLER_17 = "net/minecraft/client/audio/SoundHandler";
+    private static final String MC_ISOUND_17 = "net/minecraft/client/audio/ISound";
+    private static final String MC_POSITIONED_SOUND_RECORD_17 = "net/minecraft/client/audio/PositionedSoundRecord";
+
     /** Callback invoked on the client thread for each drained sound command. */
     @FunctionalInterface
     public interface SoundPlayer {
         /** Plays, updates, or stops the validated sound command. */
         void play(SoundCommand command);
+    }
+
+    /** Outcome returned by {@link SoundDispatcher#dispatch(SoundCommand)}. */
+    public enum DispatchResult {
+        /** Command was accepted and dispatched to the backing audio backend. */
+        DISPATCHED,
+        /** Command was skipped because no active audio or OpenAL context exists. */
+        DROPPED_NO_CONTEXT,
+        /** Command failed validation, resolution, decoding, or playback. */
+        FAILED
+    }
+
+    /**
+     * Pluggable sound playback backend consumed by {@link SoundCommandQueue}.
+     *
+     * <p>Extends {@link SoundPlayer} so dispatchers can also be attached directly
+     * to {@link HostCoreRuntime#setSoundPlayer(SoundPlayer)} while reporting
+     * structured {@link DispatchResult} outcomes and releasing resources on
+     * {@link #shutdown()}.
+     */
+    @FunctionalInterface
+    public interface SoundDispatcher extends SoundPlayer {
+        /** Dispatches a sound command and returns its delivery outcome. */
+        DispatchResult dispatch(SoundCommand command);
+
+        /** Returns {@code true} when the backing audio context is currently ready. */
+        default boolean isContextAvailable() {
+            return true;
+        }
+
+        /** Stops active voices and releases any native audio sources and buffers. */
+        default void shutdown() {
+        }
+
+        @Override
+        default void play(SoundCommand command) {
+            dispatch(command);
+        }
+    }
+
+    /** Resolves a 64-bit {@code xxh64} sound hash to a resource identifier or VFS asset key. */
+    @FunctionalInterface
+    public interface SoundIdResolver {
+        /** Returns a sound ID (for example {@code "minecraft:block.stone.break"}), or {@code null}. */
+        String resolveSoundId(long soundHash);
+    }
+
+    /** Loads raw encoded audio bytes (such as Ogg Vorbis) for a {@code CMD_PLAY_SOUND_OGG} hash. */
+    @FunctionalInterface
+    public interface AudioAssetLoader {
+        /** Returns encoded bytes for {@code assetHash}, or {@code null} when missing. */
+        byte[] loadAssetBytes(long assetHash, String resolvedId);
+    }
+
+    /** Resolves a {@code CMD_PLAY_SOUND_OGG} hash directly to decoded {@link PcmAudio}. */
+    @FunctionalInterface
+    public interface PcmAssetResolver {
+        /** Returns decoded PCM audio for {@code assetHash}, or {@code null} when unavailable. */
+        PcmAudio resolvePcm(long assetHash, String resolvedId);
+    }
+
+    /** Decodes an encoded audio payload (such as Ogg Vorbis) into {@link PcmAudio}. */
+    @FunctionalInterface
+    public interface OggDecoder {
+        /** Decodes {@code encodedBytes} to PCM, returning {@code null} when decoding fails. */
+        PcmAudio decode(byte[] encodedBytes) throws Exception;
+    }
+
+    /** Immutable decoded uncompressed PCM audio buffer ready for {@code AL10.alBufferData}. */
+    public static final class PcmAudio {
+        /** OpenAL format constant ({@link #AL_FORMAT_MONO8}..{@link #AL_FORMAT_STEREO16}). */
+        public final int format;
+        /** Channel count ({@code 1} for mono, {@code 2} for stereo). */
+        public final int channels;
+        /** Bits per sample ({@code 8} or {@code 16}). */
+        public final int bitsPerSample;
+        /** Sample rate in Hz (strictly positive). */
+        public final int sampleRate;
+        private final byte[] pcmBytes;
+
+        /** Creates a validated PCM audio descriptor by copying {@code pcmBytes}. */
+        public PcmAudio(int channels, int bitsPerSample, int sampleRate, byte[] pcmBytes) {
+            if (pcmBytes == null || pcmBytes.length == 0) {
+                throw new IllegalArgumentException("pcmBytes must not be null or empty");
+            }
+            if (pcmBytes.length > MAX_AUDIO_ASSET_BYTES) {
+                throw new IllegalArgumentException("pcmBytes exceeds limit: " + pcmBytes.length);
+            }
+            if (sampleRate <= 0) {
+                throw new IllegalArgumentException("sampleRate must be positive: " + sampleRate);
+            }
+            int fmt = openAlFormat(channels, bitsPerSample);
+            if (fmt == 0) {
+                throw new IllegalArgumentException(
+                        "Unsupported PCM format: channels=" + channels + " bits=" + bitsPerSample);
+            }
+            int frameBytes = channels * (bitsPerSample / 8);
+            if ((pcmBytes.length % frameBytes) != 0) {
+                throw new IllegalArgumentException(
+                        "pcmBytes length " + pcmBytes.length + " is not aligned to frame size " + frameBytes);
+            }
+            this.format = fmt;
+            this.channels = channels;
+            this.bitsPerSample = bitsPerSample;
+            this.sampleRate = sampleRate;
+            this.pcmBytes = pcmBytes.clone();
+        }
+
+        /** Creates an 8-bit unsigned PCM buffer. */
+        public static PcmAudio ofPcm8(int channels, int sampleRate, byte[] pcmBytes) {
+            return new PcmAudio(channels, 8, sampleRate, pcmBytes);
+        }
+
+        /** Creates a 16-bit signed host-endian PCM buffer. */
+        public static PcmAudio ofPcm16(int channels, int sampleRate, byte[] pcmBytes) {
+            return new PcmAudio(channels, 16, sampleRate, pcmBytes);
+        }
+
+        /** Maps {@code (channels, bitsPerSample)} to an OpenAL format constant, or {@code 0}. */
+        public static int openAlFormat(int channels, int bitsPerSample) {
+            if (channels == 1 && bitsPerSample == 8) {
+                return AL_FORMAT_MONO8;
+            }
+            if (channels == 1 && bitsPerSample == 16) {
+                return AL_FORMAT_MONO16;
+            }
+            if (channels == 2 && bitsPerSample == 8) {
+                return AL_FORMAT_STEREO8;
+            }
+            if (channels == 2 && bitsPerSample == 16) {
+                return AL_FORMAT_STEREO16;
+            }
+            return 0;
+        }
+
+        /** Returns the byte length of the PCM sample data. */
+        public int byteLength() {
+            return pcmBytes.length;
+        }
+
+        /** Returns a defensive copy of the PCM sample bytes. */
+        public byte[] copyBytes() {
+            return pcmBytes.clone();
+        }
+
+        ByteBuffer toDirectBuffer() {
+            ByteBuffer direct = ByteBuffer.allocateDirect(pcmBytes.length).order(ByteOrder.nativeOrder());
+            direct.put(pcmBytes);
+            ((Buffer) direct).flip();
+            return direct;
+        }
+    }
+
+    /** Minimal OpenAL 1.0/1.1 operations required by {@link OpenAlSourcePool}. */
+    public interface OpenAlBackend {
+        /** Returns {@code true} only when a current OpenAL context is active on this thread/process. */
+        boolean hasCurrentContext();
+
+        /** Allocates one OpenAL source handle, returning {@code 0} on failure. */
+        int genSource();
+
+        /** Deletes one previously generated OpenAL source handle. */
+        void deleteSource(int source);
+
+        /** Allocates one OpenAL buffer handle, returning {@code 0} on failure. */
+        int genBuffer();
+
+        /** Deletes one previously generated OpenAL buffer handle. */
+        void deleteBuffer(int buffer);
+
+        /** Uploads direct PCM bytes into an OpenAL buffer. */
+        void bufferData(int buffer, int format, ByteBuffer pcm, int sampleRate);
+
+        /** Sets an integer OpenAL source property. */
+        void sourcei(int source, int param, int value);
+
+        /** Sets a float OpenAL source property. */
+        void sourcef(int source, int param, float value);
+
+        /** Sets a 3-float OpenAL source property. */
+        void source3f(int source, int param, float v1, float v2, float v3);
+
+        /** Starts playback on an OpenAL source. */
+        void sourcePlay(int source);
+
+        /** Stops playback on an OpenAL source. */
+        void sourceStop(int source);
+
+        /** Reads an integer OpenAL source property. */
+        int getSourcei(int source, int param);
+
+        /** Reads and clears the last OpenAL error code ({@link #AL_NO_ERROR} when clear). */
+        int getError();
+    }
+
+    /**
+     * Dynamic {@link MethodHandle} binding to LWJGL's {@code org.lwjgl.openal.ALC10}
+     * and {@code org.lwjgl.openal.AL10} with zero compile-time dependency on LWJGL.
+     *
+     * <p>On LWJGL 3 ({@code 1.21.1}/{@code 26.1.2}), verifies
+     * {@code ALC10.alcGetCurrentContext() != 0L}. On LWJGL 2 ({@code 1.7.10}),
+     * verifies {@code AL.isCreated()} and {@code ALC10.alcGetCurrentContext() != null}.
+     */
+    public static final class LwjglOpenAlBackend implements OpenAlBackend {
+        private final MethodHandle alcGetCurrentContextLong;
+        private final MethodHandle alcGetCurrentContextObj;
+        private final MethodHandle al2IsCreated;
+        private final MethodHandle alGenSources;
+        private final MethodHandle alDeleteSources;
+        private final MethodHandle alGenBuffers;
+        private final MethodHandle alDeleteBuffers;
+        private final MethodHandle alBufferData;
+        private final MethodHandle alSourcei;
+        private final MethodHandle alSourcef;
+        private final MethodHandle alSource3f;
+        private final MethodHandle alSourcePlay;
+        private final MethodHandle alSourceStop;
+        private final MethodHandle alGetSourcei;
+        private final MethodHandle alGetError;
+        private final HostDiagRing diag;
+
+        private LwjglOpenAlBackend(
+                MethodHandle alcGetCurrentContextLong,
+                MethodHandle alcGetCurrentContextObj,
+                MethodHandle al2IsCreated,
+                MethodHandle alGenSources,
+                MethodHandle alDeleteSources,
+                MethodHandle alGenBuffers,
+                MethodHandle alDeleteBuffers,
+                MethodHandle alBufferData,
+                MethodHandle alSourcei,
+                MethodHandle alSourcef,
+                MethodHandle alSource3f,
+                MethodHandle alSourcePlay,
+                MethodHandle alSourceStop,
+                MethodHandle alGetSourcei,
+                MethodHandle alGetError,
+                HostDiagRing diag) {
+            this.alcGetCurrentContextLong = alcGetCurrentContextLong;
+            this.alcGetCurrentContextObj = alcGetCurrentContextObj;
+            this.al2IsCreated = al2IsCreated;
+            this.alGenSources = alGenSources;
+            this.alDeleteSources = alDeleteSources;
+            this.alGenBuffers = alGenBuffers;
+            this.alDeleteBuffers = alDeleteBuffers;
+            this.alBufferData = alBufferData;
+            this.alSourcei = alSourcei;
+            this.alSourcef = alSourcef;
+            this.alSource3f = alSource3f;
+            this.alSourcePlay = alSourcePlay;
+            this.alSourceStop = alSourceStop;
+            this.alGetSourcei = alGetSourcei;
+            this.alGetError = alGetError;
+            this.diag = diag;
+        }
+
+        /**
+         * Attempts to bind LWJGL OpenAL classes from {@code loader}. Returns
+         * {@code null} (recording a diagnostic when {@code diag != null}) if LWJGL
+         * OpenAL is absent or cannot be linked.
+         */
+        public static LwjglOpenAlBackend bind(ClassLoader loader, HostDiagRing diag) {
+            ClassLoader cl = loader != null ? loader : SoundCommandQueue.class.getClassLoader();
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            try {
+                Class<?> al10 = Class.forName("org.lwjgl.openal.AL10", false, cl);
+                Class<?> alc10 = Class.forName("org.lwjgl.openal.ALC10", false, cl);
+
+                MethodHandle ctxLong = findStaticOptional(
+                        pub, alc10, "alcGetCurrentContext", MethodType.methodType(long.class));
+                MethodHandle ctxObj = null;
+                MethodHandle isCreated = null;
+                if (ctxLong == null) {
+                    Class<?> alcCtx = loadClassOptional("org.lwjgl.openal.ALCcontext", cl);
+                    Class<?> al2 = loadClassOptional("org.lwjgl.openal.AL", cl);
+                    if (alcCtx != null) {
+                        MethodHandle rawCtx = findStaticOptional(
+                                pub, alc10, "alcGetCurrentContext", MethodType.methodType(alcCtx));
+                        if (rawCtx != null) {
+                            ctxObj = rawCtx.asType(MethodType.methodType(Object.class));
+                        }
+                    }
+                    if (al2 != null) {
+                        isCreated = findStaticOptional(
+                                pub, al2, "isCreated", MethodType.methodType(boolean.class));
+                    }
+                    if (ctxObj == null && isCreated == null) {
+                        logInfo(diag, "SOUND_AL_BIND_FAILED", "ALC10.alcGetCurrentContext not found");
+                        return null;
+                    }
+                }
+
+                MethodHandle genSources = pub.findStatic(al10, "alGenSources", MethodType.methodType(int.class));
+                MethodHandle deleteSources = pub.findStatic(
+                        al10, "alDeleteSources", MethodType.methodType(void.class, int.class));
+                MethodHandle genBuffers = pub.findStatic(al10, "alGenBuffers", MethodType.methodType(int.class));
+                MethodHandle deleteBuffers = pub.findStatic(
+                        al10, "alDeleteBuffers", MethodType.methodType(void.class, int.class));
+                MethodHandle bufferData = pub.findStatic(
+                        al10, "alBufferData",
+                        MethodType.methodType(void.class, int.class, int.class, ByteBuffer.class, int.class));
+                MethodHandle sourcei = pub.findStatic(
+                        al10, "alSourcei", MethodType.methodType(void.class, int.class, int.class, int.class));
+                MethodHandle sourcef = pub.findStatic(
+                        al10, "alSourcef", MethodType.methodType(void.class, int.class, int.class, float.class));
+                MethodHandle source3f = pub.findStatic(
+                        al10, "alSource3f",
+                        MethodType.methodType(void.class, int.class, int.class, float.class, float.class, float.class));
+                MethodHandle sourcePlay = pub.findStatic(
+                        al10, "alSourcePlay", MethodType.methodType(void.class, int.class));
+                MethodHandle sourceStop = pub.findStatic(
+                        al10, "alSourceStop", MethodType.methodType(void.class, int.class));
+                MethodHandle getSourcei = pub.findStatic(
+                        al10, "alGetSourcei", MethodType.methodType(int.class, int.class, int.class));
+                MethodHandle getError = pub.findStatic(al10, "alGetError", MethodType.methodType(int.class));
+
+                return new LwjglOpenAlBackend(
+                        ctxLong, ctxObj, isCreated,
+                        genSources, deleteSources, genBuffers, deleteBuffers,
+                        bufferData, sourcei, sourcef, source3f,
+                        sourcePlay, sourceStop, getSourcei, getError, diag);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logInfo(diag, "SOUND_AL_UNAVAILABLE", "LWJGL OpenAL not bound: " + t);
+                return null;
+            }
+        }
+
+        @Override
+        public boolean hasCurrentContext() {
+            try {
+                if (alcGetCurrentContextLong != null) {
+                    return ((long) alcGetCurrentContextLong.invokeExact()) != 0L;
+                }
+                if (al2IsCreated != null && !((boolean) al2IsCreated.invokeExact())) {
+                    return false;
+                }
+                if (alcGetCurrentContextObj != null) {
+                    return ((Object) alcGetCurrentContextObj.invokeExact()) != null;
+                }
+                return al2IsCreated != null;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logWarn(diag, "SOUND_AL_CONTEXT_CHECK_FAILED", "alcGetCurrentContext failed: " + t);
+                return false;
+            }
+        }
+
+        @Override
+        public int genSource() {
+            try {
+                return (int) alGenSources.invokeExact();
+            } catch (Throwable t) {
+                throw wrapAlFailure("alGenSources", t);
+            }
+        }
+
+        @Override
+        public void deleteSource(int source) {
+            try {
+                alDeleteSources.invokeExact(source);
+            } catch (Throwable t) {
+                throw wrapAlFailure("alDeleteSources", t);
+            }
+        }
+
+        @Override
+        public int genBuffer() {
+            try {
+                return (int) alGenBuffers.invokeExact();
+            } catch (Throwable t) {
+                throw wrapAlFailure("alGenBuffers", t);
+            }
+        }
+
+        @Override
+        public void deleteBuffer(int buffer) {
+            try {
+                alDeleteBuffers.invokeExact(buffer);
+            } catch (Throwable t) {
+                throw wrapAlFailure("alDeleteBuffers", t);
+            }
+        }
+
+        @Override
+        public void bufferData(int buffer, int format, ByteBuffer pcm, int sampleRate) {
+            try {
+                alBufferData.invokeExact(buffer, format, pcm, sampleRate);
+            } catch (Throwable t) {
+                throw wrapAlFailure("alBufferData", t);
+            }
+        }
+
+        @Override
+        public void sourcei(int source, int param, int value) {
+            try {
+                alSourcei.invokeExact(source, param, value);
+            } catch (Throwable t) {
+                throw wrapAlFailure("alSourcei", t);
+            }
+        }
+
+        @Override
+        public void sourcef(int source, int param, float value) {
+            try {
+                alSourcef.invokeExact(source, param, value);
+            } catch (Throwable t) {
+                throw wrapAlFailure("alSourcef", t);
+            }
+        }
+
+        @Override
+        public void source3f(int source, int param, float v1, float v2, float v3) {
+            try {
+                alSource3f.invokeExact(source, param, v1, v2, v3);
+            } catch (Throwable t) {
+                throw wrapAlFailure("alSource3f", t);
+            }
+        }
+
+        @Override
+        public void sourcePlay(int source) {
+            try {
+                alSourcePlay.invokeExact(source);
+            } catch (Throwable t) {
+                throw wrapAlFailure("alSourcePlay", t);
+            }
+        }
+
+        @Override
+        public void sourceStop(int source) {
+            try {
+                alSourceStop.invokeExact(source);
+            } catch (Throwable t) {
+                throw wrapAlFailure("alSourceStop", t);
+            }
+        }
+
+        @Override
+        public int getSourcei(int source, int param) {
+            try {
+                return (int) alGetSourcei.invokeExact(source, param);
+            } catch (Throwable t) {
+                throw wrapAlFailure("alGetSourcei", t);
+            }
+        }
+
+        @Override
+        public int getError() {
+            try {
+                return (int) alGetError.invokeExact();
+            } catch (Throwable t) {
+                throw wrapAlFailure("alGetError", t);
+            }
+        }
+
+        private RuntimeException wrapAlFailure(String op, Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logError(diag, "SOUND_AL_INVOKE_FAILED", op + " failed: " + t);
+            if (t instanceof RuntimeException) {
+                return (RuntimeException) t;
+            }
+            return new IllegalStateException(op + " failed", t);
+        }
+    }
+
+    /**
+     * Dynamic {@link MethodHandle} binding to LWJGL 3's
+     * {@code org.lwjgl.stb.STBVorbis.stb_vorbis_decode_memory} for decoding
+     * {@code .ogg} payloads read from {@link VirtualPackV2}.
+     */
+    public static final class StbVorbisOggDecoder implements OggDecoder {
+        private final MethodHandle memAlloc;
+        private final MethodHandle memAllocInt;
+        private final MethodHandle memFree;
+        private final MethodHandle libcFreeShort;
+        private final MethodHandle stbDecode;
+        private final HostDiagRing diag;
+
+        private StbVorbisOggDecoder(
+                MethodHandle memAlloc,
+                MethodHandle memAllocInt,
+                MethodHandle memFree,
+                MethodHandle libcFreeShort,
+                MethodHandle stbDecode,
+                HostDiagRing diag) {
+            this.memAlloc = memAlloc;
+            this.memAllocInt = memAllocInt;
+            this.memFree = memFree;
+            this.libcFreeShort = libcFreeShort;
+            this.stbDecode = stbDecode;
+            this.diag = diag;
+        }
+
+        /** Binds LWJGL 3 STBVorbis helpers from {@code loader}, returning {@code null} if unavailable. */
+        public static StbVorbisOggDecoder bind(ClassLoader loader, HostDiagRing diag) {
+            ClassLoader cl = loader != null ? loader : SoundCommandQueue.class.getClassLoader();
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            try {
+                Class<?> memUtil = Class.forName("org.lwjgl.system.MemoryUtil", false, cl);
+                Class<?> libc = Class.forName("org.lwjgl.system.libc.LibCStdlib", false, cl);
+                Class<?> stb = Class.forName("org.lwjgl.stb.STBVorbis", false, cl);
+
+                MethodHandle memAlloc = pub.findStatic(
+                        memUtil, "memAlloc", MethodType.methodType(ByteBuffer.class, int.class));
+                MethodHandle memAllocInt = pub.findStatic(
+                        memUtil, "memAllocInt", MethodType.methodType(IntBuffer.class, int.class));
+                MethodHandle memFree = pub.findStatic(
+                        memUtil, "memFree", MethodType.methodType(void.class, Buffer.class));
+                MethodHandle libcFreeShort = pub.findStatic(
+                        libc, "free", MethodType.methodType(void.class, ShortBuffer.class));
+                MethodHandle stbDecode = pub.findStatic(
+                        stb, "stb_vorbis_decode_memory",
+                        MethodType.methodType(ShortBuffer.class, ByteBuffer.class, IntBuffer.class, IntBuffer.class));
+                return new StbVorbisOggDecoder(memAlloc, memAllocInt, memFree, libcFreeShort, stbDecode, diag);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logInfo(diag, "SOUND_STB_UNAVAILABLE", "LWJGL STBVorbis not bound: " + t);
+                return null;
+            }
+        }
+
+        @Override
+        public PcmAudio decode(byte[] encodedBytes) throws Exception {
+            if (encodedBytes == null || encodedBytes.length < 4 || encodedBytes.length > MAX_AUDIO_ASSET_BYTES) {
+                return null;
+            }
+            if (encodedBytes[0] != 'O' || encodedBytes[1] != 'g'
+                    || encodedBytes[2] != 'g' || encodedBytes[3] != 'S') {
+                return null;
+            }
+            ByteBuffer input = null;
+            IntBuffer channels = null;
+            IntBuffer sampleRate = null;
+            ShortBuffer pcm = null;
+            try {
+                input = (ByteBuffer) memAlloc.invokeExact(encodedBytes.length);
+                input.put(encodedBytes);
+                ((Buffer) input).flip();
+                channels = (IntBuffer) memAllocInt.invokeExact(1);
+                sampleRate = (IntBuffer) memAllocInt.invokeExact(1);
+                pcm = (ShortBuffer) stbDecode.invokeExact(input, channels, sampleRate);
+                if (pcm == null) {
+                    return null;
+                }
+                int ch = channels.get(0);
+                int rate = sampleRate.get(0);
+                int samples = pcm.remaining();
+                if ((ch != 1 && ch != 2) || rate <= 0 || samples <= 0
+                        || samples > (MAX_AUDIO_ASSET_BYTES / 2) || (samples % ch) != 0) {
+                    return null;
+                }
+                byte[] out = new byte[samples * 2];
+                ShortBuffer dst = ByteBuffer.wrap(out).order(ByteOrder.nativeOrder()).asShortBuffer();
+                dst.put(pcm);
+                return PcmAudio.ofPcm16(ch, rate, out);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                if (t instanceof Exception) {
+                    throw (Exception) t;
+                }
+                throw new IllegalStateException("STBVorbis decode failed", t);
+            } finally {
+                if (pcm != null) {
+                    try {
+                        libcFreeShort.invokeExact(pcm);
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        logWarn(diag, "SOUND_STB_FREE_FAILED", "LibCStdlib.free(pcm) failed: " + t);
+                    }
+                }
+                freeNativeBuffer(sampleRate);
+                freeNativeBuffer(channels);
+                freeNativeBuffer(input);
+            }
+        }
+
+        private void freeNativeBuffer(Buffer buf) {
+            if (buf == null) {
+                return;
+            }
+            try {
+                memFree.invokeExact(buf);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logWarn(diag, "SOUND_STB_FREE_FAILED", "MemoryUtil.memFree failed: " + t);
+            }
+        }
+    }
+
+    /**
+     * Bounded LRU OpenAL source pool and buffer cache for {@code CMD_PLAY_SOUND_OGG}.
+     *
+     * <p>Caps allocated OpenAL sources at {@code maxSources} (default
+     * {@link #MAX_CONCURRENT_SOURCES} = {@value #MAX_CONCURRENT_SOURCES}),
+     * reclaims stopped sources before allocating or evicting the least-recently
+     * used active source, defers deletion of evicted buffers still attached to a
+     * playing source, and deletes all sources and buffers on {@link #shutdown()}.
+     * Never calls OpenAL when {@link OpenAlBackend#hasCurrentContext()} is false.
+     */
+    public static final class OpenAlSourcePool {
+        private static final class SourceSlot {
+            final int sourceId;
+            int bufferId;
+            long voiceId;
+            long assetHash;
+            long lastUsedSeq;
+            boolean active;
+
+            SourceSlot(int sourceId) {
+                this.sourceId = sourceId;
+            }
+        }
+
+        private final Object lock = new Object();
+        private final OpenAlBackend backend;
+        private final int maxSources;
+        private final int maxBuffers;
+        private final HostDiagRing diag;
+        private final List<SourceSlot> slots;
+        private final Map<Long, SourceSlot> voiceToSlot = new HashMap<Long, SourceSlot>();
+        private final LinkedHashMap<Long, Integer> bufferCache;
+        private final Set<Integer> pendingDeleteBuffers = new LinkedHashSet<Integer>();
+        private long useSeq;
+        private long evictedCount;
+        private long reclaimedCount;
+        private boolean shutdown;
+
+        /** Creates a pool with {@link #MAX_CONCURRENT_SOURCES} sources and {@link #MAX_CACHED_BUFFERS} buffers. */
+        public OpenAlSourcePool(OpenAlBackend backend, HostDiagRing diag) {
+            this(backend, MAX_CONCURRENT_SOURCES, MAX_CACHED_BUFFERS, diag);
+        }
+
+        /** Creates a pool with explicit source and buffer cache bounds. */
+        public OpenAlSourcePool(OpenAlBackend backend, int maxSources, int maxBuffers, HostDiagRing diag) {
+            this.backend = Objects.requireNonNull(backend, "backend");
+            if (maxSources < 1) {
+                throw new IllegalArgumentException("maxSources must be >= 1: " + maxSources);
+            }
+            if (maxBuffers < 1) {
+                throw new IllegalArgumentException("maxBuffers must be >= 1: " + maxBuffers);
+            }
+            this.maxSources = maxSources;
+            this.maxBuffers = maxBuffers;
+            this.diag = diag;
+            this.slots = new ArrayList<SourceSlot>(maxSources);
+            this.bufferCache = new LinkedHashMap<Long, Integer>(Math.min(maxBuffers, 64), 0.75f, true);
+        }
+
+        /** Returns {@code true} when an OpenAL context is currently active and the pool is open. */
+        public boolean hasCurrentContext() {
+            synchronized (lock) {
+                if (shutdown) {
+                    return false;
+                }
+            }
+            return backend.hasCurrentContext();
+        }
+
+        /** Returns the configured maximum number of concurrent OpenAL sources. */
+        public int maxSources() {
+            return maxSources;
+        }
+
+        /** Returns the configured maximum number of cached OpenAL buffers. */
+        public int maxBuffers() {
+            return maxBuffers;
+        }
+
+        /** Returns {@code true} after {@link #shutdown()} has been invoked. */
+        public boolean isShutdown() {
+            synchronized (lock) {
+                return shutdown;
+            }
+        }
+
+        /** Returns the number of currently active (playing/paused) source slots. */
+        public int activeSourceCount() {
+            synchronized (lock) {
+                int count = 0;
+                for (int i = 0; i < slots.size(); i++) {
+                    if (slots.get(i).active) {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
+
+        /** Returns the total number of OpenAL source handles currently owned by this pool. */
+        public int allocatedSourceCount() {
+            synchronized (lock) {
+                return slots.size();
+            }
+        }
+
+        /** Returns the number of OpenAL buffer handles currently cached by asset hash. */
+        public int cachedBufferCount() {
+            synchronized (lock) {
+                return bufferCache.size();
+            }
+        }
+
+        /** Returns the number of evicted buffers waiting for active sources to detach. */
+        public int pendingDeleteBufferCount() {
+            synchronized (lock) {
+                return pendingDeleteBuffers.size();
+            }
+        }
+
+        /** Returns total active sources evicted via LRU replacement. */
+        public long getEvictedCount() {
+            synchronized (lock) {
+                return evictedCount;
+            }
+        }
+
+        /** Returns total stopped sources reclaimed back into the free pool. */
+        public long getReclaimedCount() {
+            synchronized (lock) {
+                return reclaimedCount;
+            }
+        }
+
+        /** Returns {@code true} when {@code assetHash} already has an uploaded OpenAL buffer. */
+        public boolean hasCachedBuffer(long assetHash) {
+            synchronized (lock) {
+                return !shutdown && bufferCache.containsKey(Long.valueOf(assetHash));
+            }
+        }
+
+        /** Returns {@code true} when {@code voiceId} currently maps to an active pooled source. */
+        public boolean hasActiveVoice(long voiceId) {
+            if (voiceId == 0L) {
+                return false;
+            }
+            synchronized (lock) {
+                SourceSlot slot = voiceToSlot.get(Long.valueOf(voiceId));
+                return !shutdown && slot != null && slot.active;
+            }
+        }
+
+        /** Queries OpenAL for stopped sources and releases them back to the pool. */
+        public int reclaimStopped() {
+            synchronized (lock) {
+                if (shutdown || !backend.hasCurrentContext()) {
+                    return 0;
+                }
+                int reclaimed = reclaimStoppedLocked();
+                flushPendingDeleteBuffersLocked();
+                return reclaimed;
+            }
+        }
+
+        /**
+         * Modulates gain, pitch, looping, and position of an existing active voice.
+         * Returns {@code true} if an active voice was updated.
+         */
+        public boolean update(SoundCommand cmd) {
+            if (cmd == null || cmd.voiceId == 0L) {
+                return false;
+            }
+            synchronized (lock) {
+                if (shutdown || !backend.hasCurrentContext()) {
+                    return false;
+                }
+                reclaimStoppedLocked();
+                SourceSlot slot = voiceToSlot.get(Long.valueOf(cmd.voiceId));
+                if (slot == null || !slot.active) {
+                    flushPendingDeleteBuffersLocked();
+                    return false;
+                }
+                applySourceParamsLocked(slot.sourceId, cmd);
+                slot.lastUsedSeq = ++useSeq;
+                int err = backend.getError();
+                if (err != AL_NO_ERROR) {
+                    logWarn(diag, "SOUND_AL_ERROR", "AL error 0x" + Integer.toHexString(err)
+                            + " updating voice=" + cmd.voiceId);
+                    return false;
+                }
+                flushPendingDeleteBuffersLocked();
+                return true;
+            }
+        }
+
+        /**
+         * Stops a single active voice ({@code voiceId != 0}) or all active voices
+         * ({@code voiceId == 0}).
+         */
+        public DispatchResult stop(long voiceId) {
+            synchronized (lock) {
+                if (shutdown) {
+                    logWarn(diag, "SOUND_POOL_SHUTDOWN", "stop() called on shut-down OpenAlSourcePool");
+                    return DispatchResult.FAILED;
+                }
+                if (!backend.hasCurrentContext()) {
+                    logInfo(diag, "SOUND_NO_CONTEXT", "Skipping OpenAL stop: no current ALC context");
+                    return DispatchResult.DROPPED_NO_CONTEXT;
+                }
+                try {
+                    if (voiceId == 0L) {
+                        for (int i = 0; i < slots.size(); i++) {
+                            SourceSlot slot = slots.get(i);
+                            if (slot.active) {
+                                stopAndDetachLocked(slot);
+                            }
+                        }
+                        voiceToSlot.clear();
+                    } else {
+                        SourceSlot slot = voiceToSlot.remove(Long.valueOf(voiceId));
+                        if (slot != null && slot.active) {
+                            stopAndDetachLocked(slot);
+                        }
+                    }
+                    flushPendingDeleteBuffersLocked();
+                    return DispatchResult.DISPATCHED;
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    logError(diag, "SOUND_AL_STOP_FAILED", "OpenAL stop failed for voice=" + voiceId + ": " + t);
+                    return DispatchResult.FAILED;
+                }
+            }
+        }
+
+        /**
+         * Plays {@code cmd} using either a cached buffer for {@code cmd.soundHash}
+         * or by uploading {@code pcm} into a newly generated OpenAL buffer.
+         */
+        public DispatchResult play(SoundCommand cmd, PcmAudio pcm) {
+            if (cmd == null) {
+                return DispatchResult.FAILED;
+            }
+            if (!isFinitePlayCommand(cmd)) {
+                logWarn(diag, "SOUND_CMD_NON_FINITE", "Rejecting non-finite OpenAL sound command: " + cmd);
+                return DispatchResult.FAILED;
+            }
+            synchronized (lock) {
+                if (shutdown) {
+                    logWarn(diag, "SOUND_POOL_SHUTDOWN", "play() called on shut-down OpenAlSourcePool");
+                    return DispatchResult.FAILED;
+                }
+                if (!backend.hasCurrentContext()) {
+                    logInfo(diag, "SOUND_NO_CONTEXT", "Skipping OpenAL play: no current ALC context");
+                    return DispatchResult.DROPPED_NO_CONTEXT;
+                }
+                try {
+                    reclaimStoppedLocked();
+
+                    int bufId = getOrUploadBufferLocked(cmd.soundHash, pcm);
+                    if (bufId == 0) {
+                        flushPendingDeleteBuffersLocked();
+                        return DispatchResult.FAILED;
+                    }
+
+                    SourceSlot slot = acquireSlotLocked(cmd.voiceId, cmd.soundHash, cmd.update);
+                    if (slot == null) {
+                        flushPendingDeleteBuffersLocked();
+                        return DispatchResult.FAILED;
+                    }
+
+                    if (slot.active && cmd.update && cmd.voiceId != 0L && slot.assetHash == cmd.soundHash) {
+                        applySourceParamsLocked(slot.sourceId, cmd);
+                        slot.lastUsedSeq = ++useSeq;
+                    } else {
+                        if (slot.active) {
+                            stopAndDetachLocked(slot);
+                        }
+                        backend.sourcei(slot.sourceId, AL_BUFFER, bufId);
+                        applySourceParamsLocked(slot.sourceId, cmd);
+                        backend.sourcePlay(slot.sourceId);
+
+                        slot.active = true;
+                        slot.bufferId = bufId;
+                        slot.voiceId = cmd.voiceId;
+                        slot.assetHash = cmd.soundHash;
+                        slot.lastUsedSeq = ++useSeq;
+                        if (cmd.voiceId != 0L) {
+                            voiceToSlot.put(Long.valueOf(cmd.voiceId), slot);
+                        }
+                    }
+
+                    int err = backend.getError();
+                    if (err != AL_NO_ERROR) {
+                        logError(diag, "SOUND_AL_ERROR",
+                                "AL error 0x" + Integer.toHexString(err)
+                                        + " playing asset=0x" + Long.toHexString(cmd.soundHash));
+                        if (cmd.voiceId != 0L) {
+                            voiceToSlot.remove(Long.valueOf(cmd.voiceId));
+                        }
+                        stopAndDetachLocked(slot);
+                        flushPendingDeleteBuffersLocked();
+                        return DispatchResult.FAILED;
+                    }
+
+                    flushPendingDeleteBuffersLocked();
+                    return DispatchResult.DISPATCHED;
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    logError(diag, "SOUND_AL_PLAY_FAILED",
+                            "OpenAL play failed for asset=0x" + Long.toHexString(cmd.soundHash) + ": " + t);
+                    return DispatchResult.FAILED;
+                }
+            }
+        }
+
+        /**
+         * Stops all active sources and deletes every allocated OpenAL source and
+         * buffer owned by this pool (idempotent). If the OpenAL context was already
+         * destroyed, logs a warning and clears Java-side bookkeeping without calling
+         * into {@code AL10}.
+         */
+        public void shutdown() {
+            synchronized (lock) {
+                shutdown = true;
+                if (slots.isEmpty() && bufferCache.isEmpty() && pendingDeleteBuffers.isEmpty()) {
+                    voiceToSlot.clear();
+                    return;
+                }
+                boolean hasCtx = backend.hasCurrentContext();
+                if (!hasCtx) {
+                    logWarn(diag, "SOUND_AL_SHUTDOWN_NO_CONTEXT",
+                            "OpenAL context lost before shutdown; skipping native delete for "
+                                    + slots.size() + " sources and "
+                                    + (bufferCache.size() + pendingDeleteBuffers.size()) + " buffers");
+                } else {
+                    for (int i = 0; i < slots.size(); i++) {
+                        SourceSlot slot = slots.get(i);
+                        try {
+                            backend.sourceStop(slot.sourceId);
+                        } catch (Throwable t) {
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                            logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED",
+                                    "alSourceStop(" + slot.sourceId + ") failed: " + t);
+                        }
+                        try {
+                            backend.sourcei(slot.sourceId, AL_BUFFER, 0);
+                        } catch (Throwable t) {
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                            logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED",
+                                    "alSourcei(AL_BUFFER=0) failed on " + slot.sourceId + ": " + t);
+                        }
+                        try {
+                            backend.deleteSource(slot.sourceId);
+                        } catch (Throwable t) {
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                            logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED",
+                                    "alDeleteSources(" + slot.sourceId + ") failed: " + t);
+                        }
+                    }
+                    for (Integer bufId : bufferCache.values()) {
+                        deleteBufferSafely(bufId.intValue());
+                    }
+                    for (Integer bufId : pendingDeleteBuffers) {
+                        deleteBufferSafely(bufId.intValue());
+                    }
+                }
+                slots.clear();
+                voiceToSlot.clear();
+                bufferCache.clear();
+                pendingDeleteBuffers.clear();
+            }
+        }
+
+        private void deleteBufferSafely(int bufId) {
+            try {
+                backend.deleteBuffer(bufId);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logWarn(diag, "SOUND_AL_SHUTDOWN_FAILED", "alDeleteBuffers(" + bufId + ") failed: " + t);
+            }
+        }
+
+        private int reclaimStoppedLocked() {
+            int reclaimed = 0;
+            for (int i = 0; i < slots.size(); i++) {
+                SourceSlot slot = slots.get(i);
+                if (!slot.active) {
+                    continue;
+                }
+                int state = backend.getSourcei(slot.sourceId, AL_SOURCE_STATE);
+                if (state == AL_STOPPED || state == AL_INITIAL) {
+                    if (slot.voiceId != 0L) {
+                        SourceSlot mapped = voiceToSlot.get(Long.valueOf(slot.voiceId));
+                        if (mapped == slot) {
+                            voiceToSlot.remove(Long.valueOf(slot.voiceId));
+                        }
+                    }
+                    backend.sourcei(slot.sourceId, AL_BUFFER, 0);
+                    slot.active = false;
+                    slot.bufferId = 0;
+                    slot.voiceId = 0L;
+                    slot.assetHash = 0L;
+                    reclaimed++;
+                }
+            }
+            reclaimedCount += reclaimed;
+            return reclaimed;
+        }
+
+        private void stopAndDetachLocked(SourceSlot slot) {
+            backend.sourceStop(slot.sourceId);
+            backend.sourcei(slot.sourceId, AL_BUFFER, 0);
+            slot.active = false;
+            slot.bufferId = 0;
+            slot.voiceId = 0L;
+            slot.assetHash = 0L;
+        }
+
+        private SourceSlot acquireSlotLocked(long voiceId, long assetHash, boolean update) {
+            if (voiceId != 0L) {
+                SourceSlot existing = voiceToSlot.get(Long.valueOf(voiceId));
+                if (existing != null && existing.active) {
+                    if (update && existing.assetHash == assetHash) {
+                        return existing;
+                    }
+                    voiceToSlot.remove(Long.valueOf(voiceId));
+                    stopAndDetachLocked(existing);
+                    return existing;
+                }
+            }
+            for (int i = 0; i < slots.size(); i++) {
+                SourceSlot slot = slots.get(i);
+                if (!slot.active) {
+                    return slot;
+                }
+            }
+            if (slots.size() < maxSources) {
+                int srcId = backend.genSource();
+                if (srcId == 0) {
+                    logError(diag, "SOUND_AL_GEN_SOURCE_FAILED", "alGenSources returned 0");
+                    return null;
+                }
+                SourceSlot created = new SourceSlot(srcId);
+                slots.add(created);
+                return created;
+            }
+            // Evict the least-recently used active source.
+            SourceSlot lru = slots.get(0);
+            for (int i = 1; i < slots.size(); i++) {
+                SourceSlot candidate = slots.get(i);
+                if (candidate.lastUsedSeq < lru.lastUsedSeq) {
+                    lru = candidate;
+                }
+            }
+            if (lru.voiceId != 0L) {
+                SourceSlot mapped = voiceToSlot.get(Long.valueOf(lru.voiceId));
+                if (mapped == lru) {
+                    voiceToSlot.remove(Long.valueOf(lru.voiceId));
+                }
+            }
+            stopAndDetachLocked(lru);
+            evictedCount++;
+            return lru;
+        }
+
+        private int getOrUploadBufferLocked(long assetHash, PcmAudio pcm) {
+            Long key = Long.valueOf(assetHash);
+            Integer existing = bufferCache.get(key);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            if (pcm == null) {
+                return 0;
+            }
+            while (bufferCache.size() >= maxBuffers) {
+                Iterator<Map.Entry<Long, Integer>> it = bufferCache.entrySet().iterator();
+                if (!it.hasNext()) {
+                    break;
+                }
+                Map.Entry<Long, Integer> eldest = it.next();
+                int evictedBuf = eldest.getValue().intValue();
+                it.remove();
+                if (isBufferAttachedLocked(evictedBuf)) {
+                    pendingDeleteBuffers.add(Integer.valueOf(evictedBuf));
+                } else {
+                    backend.deleteBuffer(evictedBuf);
+                }
+            }
+            int bufId = backend.genBuffer();
+            if (bufId == 0) {
+                logError(diag, "SOUND_AL_GEN_BUFFER_FAILED", "alGenBuffers returned 0");
+                return 0;
+            }
+            try {
+                backend.bufferData(bufId, pcm.format, pcm.toDirectBuffer(), pcm.sampleRate);
+                int err = backend.getError();
+                if (err != AL_NO_ERROR) {
+                    logError(diag, "SOUND_AL_BUFFER_ERROR",
+                            "AL error 0x" + Integer.toHexString(err)
+                                    + " uploading buffer for asset=0x" + Long.toHexString(assetHash));
+                    deleteBufferSafely(bufId);
+                    return 0;
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                deleteBufferSafely(bufId);
+                logError(diag, "SOUND_AL_BUFFER_ERROR",
+                        "alBufferData failed for asset=0x" + Long.toHexString(assetHash) + ": " + t);
+                return 0;
+            }
+            bufferCache.put(key, Integer.valueOf(bufId));
+            return bufId;
+        }
+
+        private boolean isBufferAttachedLocked(int bufId) {
+            for (int i = 0; i < slots.size(); i++) {
+                SourceSlot slot = slots.get(i);
+                if (slot.active && slot.bufferId == bufId) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void flushPendingDeleteBuffersLocked() {
+            if (pendingDeleteBuffers.isEmpty()) {
+                return;
+            }
+            Iterator<Integer> it = pendingDeleteBuffers.iterator();
+            while (it.hasNext()) {
+                int bufId = it.next().intValue();
+                if (!isBufferAttachedLocked(bufId)) {
+                    deleteBufferSafely(bufId);
+                    it.remove();
+                }
+            }
+        }
+
+        private void applySourceParamsLocked(int srcId, SoundCommand cmd) {
+            float volume = clamp(cmd.volume, MIN_VOLUME, MAX_VOLUME);
+            float pitch = clamp(cmd.pitch, MIN_PITCH, MAX_PITCH);
+            backend.sourcef(srcId, AL_GAIN, volume);
+            backend.sourcef(srcId, AL_PITCH, pitch);
+            backend.sourcei(srcId, AL_LOOPING, cmd.loop ? AL_TRUE : AL_FALSE);
+            if (cmd.relative) {
+                backend.sourcei(srcId, AL_SOURCE_RELATIVE, AL_TRUE);
+                backend.source3f(srcId, AL_POSITION, 0.0f, 0.0f, 0.0f);
+                backend.sourcef(srcId, AL_ROLLOFF_FACTOR, 0.0f);
+            } else {
+                backend.sourcei(srcId, AL_SOURCE_RELATIVE, AL_FALSE);
+                backend.source3f(srcId, AL_POSITION, cmd.x, cmd.y, cmd.z);
+                backend.sourcef(srcId, AL_ROLLOFF_FACTOR, 1.0f);
+                backend.sourcef(srcId, AL_REFERENCE_DISTANCE, 1.0f);
+                backend.sourcef(srcId, AL_MAX_DISTANCE, Math.max(16.0f, 16.0f * volume));
+            }
+        }
+    }
+
+    /** Internal contract for SymbolTable-bound Minecraft sound manager dispatch. */
+    private interface MinecraftSoundBackend {
+        Object resolveSoundManager(HostDiagRing diag);
+
+        Object createSoundInstance(String soundId, SoundCommand cmd, float volume, float pitch, HostDiagRing diag)
+                throws Throwable;
+
+        void playInstance(Object soundManager, Object soundInstance) throws Throwable;
+
+        void stopInstance(Object soundManager, Object soundInstance) throws Throwable;
+
+        void stopAll(Object soundManager) throws Throwable;
+
+        Collection<?> getAvailableSounds(Object soundManager) throws Throwable;
+    }
+
+    /** Modern (1.21.1 / 26.1.2) Minecraft SoundManager handle bundle. */
+    private static final class ModernMinecraftSoundBackend implements MinecraftSoundBackend {
+        private final Supplier<Object> minecraftSupplier;
+        private final MethodHandle mcGetInstance;
+        private final MethodHandle mcGetSoundManager;
+        private final MethodHandle smPlay;
+        private final MethodHandle smStopInstance;
+        private final MethodHandle smStopAll;
+        private final MethodHandle smGetAvailableSounds;
+        private final MethodHandle idTryParse;
+        private final MethodHandle soundEventCreate;
+        private final Object[] soundSources;
+        private final Object[] attenuations;
+        private final MethodHandle randomCreate;
+        private final MethodHandle ssiForUi;
+        private final MethodHandle ssiCtorPos;
+        private final MethodHandle ssiCtorFull;
+
+        ModernMinecraftSoundBackend(
+                Supplier<Object> minecraftSupplier,
+                MethodHandle mcGetInstance,
+                MethodHandle mcGetSoundManager,
+                MethodHandle smPlay,
+                MethodHandle smStopInstance,
+                MethodHandle smStopAll,
+                MethodHandle smGetAvailableSounds,
+                MethodHandle idTryParse,
+                MethodHandle soundEventCreate,
+                Object[] soundSources,
+                Object[] attenuations,
+                MethodHandle randomCreate,
+                MethodHandle ssiForUi,
+                MethodHandle ssiCtorPos,
+                MethodHandle ssiCtorFull) {
+            this.minecraftSupplier = minecraftSupplier;
+            this.mcGetInstance = mcGetInstance;
+            this.mcGetSoundManager = mcGetSoundManager;
+            this.smPlay = smPlay;
+            this.smStopInstance = smStopInstance;
+            this.smStopAll = smStopAll;
+            this.smGetAvailableSounds = smGetAvailableSounds;
+            this.idTryParse = idTryParse;
+            this.soundEventCreate = soundEventCreate;
+            this.soundSources = soundSources;
+            this.attenuations = attenuations;
+            this.randomCreate = randomCreate;
+            this.ssiForUi = ssiForUi;
+            this.ssiCtorPos = ssiCtorPos;
+            this.ssiCtorFull = ssiCtorFull;
+        }
+
+        static ModernMinecraftSoundBackend bind(
+                SymbolTable symbols,
+                ClassLoader loader,
+                MethodHandles.Lookup lookup,
+                Supplier<Object> minecraftSupplier,
+                HostDiagRing diag) {
+            boolean is26 = Integer.compareUnsigned(symbols.mcCode(), SymbolTable.IDENTITY_MIN_MC_CODE) >= 0;
+            String idClass = is26 ? MC_IDENTIFIER_26 : MC_RESOURCE_LOCATION_121;
+
+            MethodHandle getInstance = null;
+            if (minecraftSupplier == null) {
+                MethodHandle raw = bindMethodOptional(
+                        symbols, loader, lookup, MC_MINECRAFT, "getInstance",
+                        "()L" + MC_MINECRAFT + ";", true, diag);
+                if (raw != null) {
+                    getInstance = raw.asType(MethodType.methodType(Object.class));
+                }
+            }
+            MethodHandle getSoundManager = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_MINECRAFT, "getSoundManager",
+                            "()L" + MC_SOUND_MANAGER + ";", false, diag),
+                    MethodType.methodType(Object.class, Object.class));
+
+            String playDesc26 = "(L" + MC_SOUND_INSTANCE + ";)L" + MC_SOUND_ENGINE_PLAY_RESULT + ";";
+            String playDesc21 = "(L" + MC_SOUND_INSTANCE + ";)V";
+            MethodHandle rawPlay = bindMethodOptional(
+                    symbols, loader, lookup, MC_SOUND_MANAGER, "play", is26 ? playDesc26 : playDesc21, false, diag);
+            if (rawPlay == null) {
+                rawPlay = bindMethodOptional(
+                        symbols, loader, lookup, MC_SOUND_MANAGER, "play", is26 ? playDesc21 : playDesc26, false, diag);
+            }
+            MethodHandle smPlay = adaptOptional(rawPlay, MethodType.methodType(void.class, Object.class, Object.class));
+
+            MethodHandle smStopInstance = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_SOUND_MANAGER, "stop",
+                            "(L" + MC_SOUND_INSTANCE + ";)V", false, diag),
+                    MethodType.methodType(void.class, Object.class, Object.class));
+            MethodHandle smStopAll = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_SOUND_MANAGER, "stop", "()V", false, diag),
+                    MethodType.methodType(void.class, Object.class));
+            MethodHandle smAvailable = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_SOUND_MANAGER, "getAvailableSounds",
+                            "()Ljava/util/Collection;", false, diag),
+                    MethodType.methodType(Object.class, Object.class));
+
+            MethodHandle idTryParse = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, idClass, "tryParse",
+                            "(Ljava/lang/String;)L" + idClass + ";", true, diag),
+                    MethodType.methodType(Object.class, String.class));
+
+            MethodHandle soundEventCreate = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_SOUND_EVENT, "createVariableRangeEvent",
+                            "(L" + idClass + ";)L" + MC_SOUND_EVENT + ";", true, diag),
+                    MethodType.methodType(Object.class, Object.class));
+
+            Object[] soundSources = resolveEnumConstants(symbols, loader, MC_SOUND_SOURCE, diag);
+            Object[] attenuations = resolveEnumConstants(symbols, loader, MC_SOUND_ATTENUATION, diag);
+
+            MethodHandle rawRandom = bindMethodOptional(
+                    symbols, loader, lookup, MC_SOUND_INSTANCE, "createUnseededRandom",
+                    "()L" + MC_RANDOM_SOURCE + ";", true, diag);
+            if (rawRandom == null) {
+                rawRandom = bindMethodOptional(
+                        symbols, loader, lookup, MC_RANDOM_SOURCE, "create",
+                        "()L" + MC_RANDOM_SOURCE + ";", true, diag);
+            }
+            MethodHandle randomCreate = adaptOptional(rawRandom, MethodType.methodType(Object.class));
+
+            MethodHandle ssiForUi = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_SIMPLE_SOUND_INSTANCE, "forUI",
+                            "(L" + MC_SOUND_EVENT + ";FF)L" + MC_SIMPLE_SOUND_INSTANCE + ";", true, diag),
+                    MethodType.methodType(Object.class, Object.class, float.class, float.class));
+
+            MethodHandle ssiCtorPos = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_SIMPLE_SOUND_INSTANCE, "<init>",
+                            "(L" + MC_SOUND_EVENT + ";L" + MC_SOUND_SOURCE + ";FFL"
+                                    + MC_RANDOM_SOURCE + ";DDD)V",
+                            false, diag),
+                    MethodType.methodType(Object.class, Object.class, Object.class,
+                            float.class, float.class, Object.class, double.class, double.class, double.class));
+
+            MethodHandle ssiCtorFull = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_SIMPLE_SOUND_INSTANCE, "<init>",
+                            "(L" + idClass + ";L" + MC_SOUND_SOURCE + ";FFL" + MC_RANDOM_SOURCE
+                                    + ";ZIL" + MC_SOUND_ATTENUATION + ";DDDZ)V",
+                            false, diag),
+                    MethodType.methodType(Object.class, Object.class, Object.class,
+                            float.class, float.class, Object.class, boolean.class, int.class,
+                            Object.class, double.class, double.class, double.class, boolean.class));
+
+            List<String> missing = new ArrayList<String>();
+            if (minecraftSupplier == null && getInstance == null) {
+                missing.add("Minecraft.getInstance");
+            }
+            if (getSoundManager == null) {
+                missing.add("Minecraft.getSoundManager");
+            }
+            if (smPlay == null) {
+                missing.add("SoundManager.play");
+            }
+            if (idTryParse == null) {
+                missing.add(idClass + ".tryParse");
+            }
+            if (ssiForUi == null && ssiCtorPos == null && ssiCtorFull == null) {
+                missing.add("SimpleSoundInstance factory/ctor");
+            }
+            if (!missing.isEmpty()) {
+                logWarn(diag, "SOUND_MC_BIND_FAILED",
+                        "Missing modern Minecraft sound symbols (mc_code=" + symbols.mcCode()
+                                + "): " + String.join(", ", missing));
+                return null;
+            }
+            return new ModernMinecraftSoundBackend(
+                    minecraftSupplier, getInstance, getSoundManager,
+                    smPlay, smStopInstance, smStopAll, smAvailable,
+                    idTryParse, soundEventCreate, soundSources, attenuations,
+                    randomCreate, ssiForUi, ssiCtorPos, ssiCtorFull);
+        }
+
+        @Override
+        public Object resolveSoundManager(HostDiagRing diag) {
+            try {
+                Object mc = minecraftSupplier != null
+                        ? minecraftSupplier.get()
+                        : (mcGetInstance != null ? (Object) mcGetInstance.invokeExact() : null);
+                if (mc == null) {
+                    return null;
+                }
+                return (Object) mcGetSoundManager.invokeExact(mc);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logWarn(diag, "SOUND_MC_MANAGER_FAILED", "getSoundManager() failed: " + t);
+                return null;
+            }
+        }
+
+        @Override
+        public Object createSoundInstance(
+                String soundId, SoundCommand cmd, float volume, float pitch, HostDiagRing diag) throws Throwable {
+            Object id = (Object) idTryParse.invokeExact(soundId);
+            if (id == null) {
+                logWarn(diag, "SOUND_INVALID_ID", "Minecraft rejected sound id: " + soundId);
+                return null;
+            }
+            Object source = (soundSources != null && soundSources.length > 0)
+                    ? soundSources[Math.min(clampCategory(cmd.category), soundSources.length - 1)]
+                    : null;
+
+            if (cmd.relative) {
+                // Note: SimpleSoundInstance.forUI(SoundEvent, pitch, volume) takes pitch first.
+                if (!cmd.loop && cmd.category == CATEGORY_MASTER && ssiForUi != null && soundEventCreate != null) {
+                    Object event = (Object) soundEventCreate.invokeExact(id);
+                    return (Object) ssiForUi.invokeExact(event, pitch, volume);
+                }
+                if (ssiCtorFull != null && source != null && randomCreate != null
+                        && attenuations != null && attenuations.length > 0) {
+                    Object random = (Object) randomCreate.invokeExact();
+                    return (Object) ssiCtorFull.invokeExact(
+                            id, source, volume, pitch, random, cmd.loop, 0,
+                            attenuations[0], 0.0d, 0.0d, 0.0d, true);
+                }
+                if (ssiForUi != null && soundEventCreate != null) {
+                    Object event = (Object) soundEventCreate.invokeExact(id);
+                    return (Object) ssiForUi.invokeExact(event, pitch, volume);
+                }
+                logWarn(diag, "SOUND_MC_UNSUPPORTED_MODE", "No UI SimpleSoundInstance binding available");
+                return null;
+            }
+
+            if (cmd.loop && ssiCtorFull != null && source != null && randomCreate != null
+                    && attenuations != null && attenuations.length > 1) {
+                Object random = (Object) randomCreate.invokeExact();
+                return (Object) ssiCtorFull.invokeExact(
+                        id, source, volume, pitch, random, true, 0,
+                        attenuations[1], (double) cmd.x, (double) cmd.y, (double) cmd.z, false);
+            }
+            if (ssiCtorPos != null && soundEventCreate != null && source != null && randomCreate != null) {
+                Object event = (Object) soundEventCreate.invokeExact(id);
+                Object random = (Object) randomCreate.invokeExact();
+                return (Object) ssiCtorPos.invokeExact(
+                        event, source, volume, pitch, random,
+                        (double) cmd.x, (double) cmd.y, (double) cmd.z);
+            }
+            if (ssiCtorFull != null && source != null && randomCreate != null
+                    && attenuations != null && attenuations.length > 1) {
+                Object random = (Object) randomCreate.invokeExact();
+                return (Object) ssiCtorFull.invokeExact(
+                        id, source, volume, pitch, random, cmd.loop, 0,
+                        attenuations[1], (double) cmd.x, (double) cmd.y, (double) cmd.z, false);
+            }
+            logWarn(diag, "SOUND_MC_UNSUPPORTED_MODE", "No positional SimpleSoundInstance binding available");
+            return null;
+        }
+
+        @Override
+        public void playInstance(Object soundManager, Object soundInstance) throws Throwable {
+            smPlay.invokeExact(soundManager, soundInstance);
+        }
+
+        @Override
+        public void stopInstance(Object soundManager, Object soundInstance) throws Throwable {
+            if (smStopInstance != null && soundInstance != null) {
+                smStopInstance.invokeExact(soundManager, soundInstance);
+            }
+        }
+
+        @Override
+        public void stopAll(Object soundManager) throws Throwable {
+            if (smStopAll != null) {
+                smStopAll.invokeExact(soundManager);
+            }
+        }
+
+        @Override
+        public Collection<?> getAvailableSounds(Object soundManager) throws Throwable {
+            if (smGetAvailableSounds == null) {
+                return null;
+            }
+            Object raw = (Object) smGetAvailableSounds.invokeExact(soundManager);
+            return raw instanceof Collection<?> ? (Collection<?>) raw : null;
+        }
+    }
+
+    /** Legacy (1.7.10) Minecraft SoundHandler / PositionedSoundRecord handle bundle. */
+    private static final class Legacy17MinecraftSoundBackend implements MinecraftSoundBackend {
+        private final Supplier<Object> minecraftSupplier;
+        private final MethodHandle mcGetInstance;
+        private final MethodHandle mcGetSoundHandler;
+        private final MethodHandle shPlaySound;
+        private final MethodHandle shStopSound;
+        private final MethodHandle shStopSounds;
+        private final MethodHandle rlCtor;
+        private final MethodHandle psrCtorPos;
+        private final MethodHandle psrForUi;
+
+        Legacy17MinecraftSoundBackend(
+                Supplier<Object> minecraftSupplier,
+                MethodHandle mcGetInstance,
+                MethodHandle mcGetSoundHandler,
+                MethodHandle shPlaySound,
+                MethodHandle shStopSound,
+                MethodHandle shStopSounds,
+                MethodHandle rlCtor,
+                MethodHandle psrCtorPos,
+                MethodHandle psrForUi) {
+            this.minecraftSupplier = minecraftSupplier;
+            this.mcGetInstance = mcGetInstance;
+            this.mcGetSoundHandler = mcGetSoundHandler;
+            this.shPlaySound = shPlaySound;
+            this.shStopSound = shStopSound;
+            this.shStopSounds = shStopSounds;
+            this.rlCtor = rlCtor;
+            this.psrCtorPos = psrCtorPos;
+            this.psrForUi = psrForUi;
+        }
+
+        static Legacy17MinecraftSoundBackend bind(
+                SymbolTable symbols,
+                ClassLoader loader,
+                MethodHandles.Lookup lookup,
+                Supplier<Object> minecraftSupplier,
+                HostDiagRing diag) {
+            MethodHandle getInstance = null;
+            if (minecraftSupplier == null) {
+                MethodHandle raw = bindMethodOptional(
+                        symbols, loader, lookup, MC_MINECRAFT, "getMinecraft",
+                        "()L" + MC_MINECRAFT + ";", true, diag);
+                if (raw == null) {
+                    raw = bindFieldGetterOptional(symbols, loader, lookup, MC_MINECRAFT, "theMinecraft", true, diag);
+                }
+                getInstance = adaptOptional(raw, MethodType.methodType(Object.class));
+            }
+
+            MethodHandle getSoundHandler = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_MINECRAFT, "getSoundHandler",
+                            "()L" + MC_SOUND_HANDLER_17 + ";", false, diag),
+                    MethodType.methodType(Object.class, Object.class));
+            MethodHandle playSound = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_SOUND_HANDLER_17, "playSound",
+                            "(L" + MC_ISOUND_17 + ";)V", false, diag),
+                    MethodType.methodType(void.class, Object.class, Object.class));
+            MethodHandle stopSound = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_SOUND_HANDLER_17, "stopSound",
+                            "(L" + MC_ISOUND_17 + ";)V", false, diag),
+                    MethodType.methodType(void.class, Object.class, Object.class));
+            MethodHandle stopSounds = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_SOUND_HANDLER_17, "stopSounds",
+                            "()V", false, diag),
+                    MethodType.methodType(void.class, Object.class));
+            MethodHandle rlCtor = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_RESOURCE_LOCATION_17, "<init>",
+                            "(Ljava/lang/String;)V", false, diag),
+                    MethodType.methodType(Object.class, String.class));
+            MethodHandle psrCtorPos = adaptOptional(
+                    bindMethodOptional(symbols, loader, lookup, MC_POSITIONED_SOUND_RECORD_17, "<init>",
+                            "(L" + MC_RESOURCE_LOCATION_17 + ";FFFFF)V", false, diag),
+                    MethodType.methodType(Object.class, Object.class,
+                            float.class, float.class, float.class, float.class, float.class));
+
+            String uiDesc = "(L" + MC_RESOURCE_LOCATION_17 + ";F)L" + MC_POSITIONED_SOUND_RECORD_17 + ";";
+            MethodHandle rawUi = bindMethodOptional(
+                    symbols, loader, lookup, MC_POSITIONED_SOUND_RECORD_17, "func_147674_a", uiDesc, true, diag);
+            if (rawUi == null) {
+                rawUi = bindMethodOptional(
+                        symbols, loader, lookup, MC_POSITIONED_SOUND_RECORD_17, "create", uiDesc, true, diag);
+            }
+            MethodHandle psrForUi = adaptOptional(rawUi, MethodType.methodType(Object.class, Object.class, float.class));
+
+            List<String> missing = new ArrayList<String>();
+            if (minecraftSupplier == null && getInstance == null) {
+                missing.add("Minecraft.getMinecraft");
+            }
+            if (getSoundHandler == null) {
+                missing.add("Minecraft.getSoundHandler");
+            }
+            if (playSound == null) {
+                missing.add("SoundHandler.playSound");
+            }
+            if (rlCtor == null) {
+                missing.add("ResourceLocation.<init>");
+            }
+            if (psrCtorPos == null && psrForUi == null) {
+                missing.add("PositionedSoundRecord ctor/factory");
+            }
+            if (!missing.isEmpty()) {
+                logWarn(diag, "SOUND_MC_BIND_FAILED",
+                        "Missing 1.7.10 Minecraft sound symbols: " + String.join(", ", missing));
+                return null;
+            }
+            return new Legacy17MinecraftSoundBackend(
+                    minecraftSupplier, getInstance, getSoundHandler,
+                    playSound, stopSound, stopSounds, rlCtor, psrCtorPos, psrForUi);
+        }
+
+        @Override
+        public Object resolveSoundManager(HostDiagRing diag) {
+            try {
+                Object mc = minecraftSupplier != null
+                        ? minecraftSupplier.get()
+                        : (mcGetInstance != null ? (Object) mcGetInstance.invokeExact() : null);
+                if (mc == null) {
+                    return null;
+                }
+                return (Object) mcGetSoundHandler.invokeExact(mc);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logWarn(diag, "SOUND_MC_MANAGER_FAILED", "getSoundHandler() failed: " + t);
+                return null;
+            }
+        }
+
+        @Override
+        public Object createSoundInstance(
+                String soundId, SoundCommand cmd, float volume, float pitch, HostDiagRing diag) throws Throwable {
+            Object rl = (Object) rlCtor.invokeExact(soundId);
+            if (rl == null) {
+                return null;
+            }
+            if (cmd.relative && psrForUi != null) {
+                return (Object) psrForUi.invokeExact(rl, pitch);
+            }
+            if (psrCtorPos != null) {
+                return (Object) psrCtorPos.invokeExact(rl, volume, pitch, cmd.x, cmd.y, cmd.z);
+            }
+            if (psrForUi != null) {
+                return (Object) psrForUi.invokeExact(rl, pitch);
+            }
+            return null;
+        }
+
+        @Override
+        public void playInstance(Object soundManager, Object soundInstance) throws Throwable {
+            shPlaySound.invokeExact(soundManager, soundInstance);
+        }
+
+        @Override
+        public void stopInstance(Object soundManager, Object soundInstance) throws Throwable {
+            if (shStopSound != null && soundInstance != null) {
+                shStopSound.invokeExact(soundManager, soundInstance);
+            }
+        }
+
+        @Override
+        public void stopAll(Object soundManager) throws Throwable {
+            if (shStopSounds != null) {
+                shStopSounds.invokeExact(soundManager);
+            }
+        }
+
+        @Override
+        public Collection<?> getAvailableSounds(Object soundManager) {
+            return null;
+        }
+    }
+
+    /**
+     * Real {@link SoundDispatcher} dispatching {@link #CMD_SOUND} through
+     * Minecraft's {@code SoundManager.play(SoundInstance)} (or 1.7.10
+     * {@code SoundHandler.playSound(ISound)} with {@code PositionedSoundRecord})
+     * via {@link SymbolTable}-bound {@link MethodHandle}s, and
+     * {@link #CMD_PLAY_SOUND_OGG} through a bounded LRU OpenAL {@code AL10}
+     * {@link OpenAlSourcePool} ({@value #MAX_CONCURRENT_SOURCES} concurrent sources).
+     */
+    public static final class MinecraftSoundDispatcher implements SoundDispatcher {
+        private final MinecraftSoundBackend mcBackend;
+        private final OpenAlSourcePool openAlPool;
+        private final HostDiagRing diag;
+        private final VirtualPackV2 virtualPack;
+
+        private final ConcurrentHashMap<Long, String> soundIdsByHash = new ConcurrentHashMap<Long, String>();
+        private final ConcurrentHashMap<Long, PcmAudio> registeredPcm = new ConcurrentHashMap<Long, PcmAudio>();
+        private final ConcurrentHashMap<Long, byte[]> registeredRawAssets = new ConcurrentHashMap<Long, byte[]>();
+
+        private final Object mcVoiceLock = new Object();
+        private final LinkedHashMap<Long, Object> trackedMcVoices =
+                new LinkedHashMap<Long, Object>(64, 0.75f, true);
+
+        private volatile SoundIdResolver soundIdResolver;
+        private volatile PcmAssetResolver pcmAssetResolver;
+        private volatile AudioAssetLoader audioAssetLoader;
+        private volatile OggDecoder oggDecoder;
+        private volatile boolean mcSoundIndexLoaded;
+        private volatile boolean shutdown;
+
+        private final AtomicLong dispatchedCount = new AtomicLong();
+        private final AtomicLong failedCount = new AtomicLong();
+        private final AtomicLong droppedNoContextCount = new AtomicLong();
+
+        private MinecraftSoundDispatcher(
+                MinecraftSoundBackend mcBackend,
+                OpenAlSourcePool openAlPool,
+                VirtualPackV2 virtualPack,
+                OggDecoder defaultOggDecoder,
+                HostDiagRing diag) {
+            this.mcBackend = mcBackend;
+            this.openAlPool = openAlPool;
+            this.virtualPack = virtualPack;
+            this.oggDecoder = defaultOggDecoder;
+            this.diag = diag;
+            if (virtualPack != null) {
+                indexVirtualPack(virtualPack);
+            }
+        }
+
+        /** Binds Minecraft sound handles and LWJGL OpenAL / STBVorbis helpers from {@code loader}. */
+        public static MinecraftSoundDispatcher bind(SymbolTable symbols, ClassLoader loader, HostDiagRing diag) {
+            return bind(symbols, loader, MethodHandles.publicLookup(), null, null, null, diag);
+        }
+
+        /** Binds Minecraft sound handles, virtual pack asset indexing, and LWJGL OpenAL helpers. */
+        public static MinecraftSoundDispatcher bind(
+                SymbolTable symbols,
+                ClassLoader loader,
+                MethodHandles.Lookup lookup,
+                Supplier<Object> minecraftSupplier,
+                VirtualPackV2 virtualPack,
+                HostDiagRing diag) {
+            return bind(symbols, loader, lookup, minecraftSupplier, virtualPack, null, diag);
+        }
+
+        /**
+         * Binds Minecraft sound handles via {@link SymbolTable} using an optional
+         * explicit {@link OpenAlBackend} (falling back to {@link LwjglOpenAlBackend#bind}).
+         */
+        public static MinecraftSoundDispatcher bind(
+                SymbolTable symbols,
+                ClassLoader loader,
+                MethodHandles.Lookup lookup,
+                Supplier<Object> minecraftSupplier,
+                VirtualPackV2 virtualPack,
+                OpenAlBackend openAlBackend,
+                HostDiagRing diag) {
+            Objects.requireNonNull(symbols, "symbols");
+            ClassLoader cl = loader != null ? loader : SoundCommandQueue.class.getClassLoader();
+            MethodHandles.Lookup lk = lookup != null ? lookup : MethodHandles.publicLookup();
+
+            MinecraftSoundBackend mc = (symbols.mcCode() == HostAbi.MC_1_7_10)
+                    ? Legacy17MinecraftSoundBackend.bind(symbols, cl, lk, minecraftSupplier, diag)
+                    : ModernMinecraftSoundBackend.bind(symbols, cl, lk, minecraftSupplier, diag);
+
+            OpenAlBackend al = openAlBackend != null ? openAlBackend : LwjglOpenAlBackend.bind(cl, diag);
+            OpenAlSourcePool pool = al != null ? new OpenAlSourcePool(al, diag) : null;
+            OggDecoder decoder = StbVorbisOggDecoder.bind(cl, diag);
+            return new MinecraftSoundDispatcher(mc, pool, virtualPack, decoder, diag);
+        }
+
+        /** Creates a dispatcher backed solely by the given {@link OpenAlBackend}. */
+        public static MinecraftSoundDispatcher forOpenAl(OpenAlBackend backend, HostDiagRing diag) {
+            return forOpenAl(backend, MAX_CONCURRENT_SOURCES, MAX_CACHED_BUFFERS, diag);
+        }
+
+        /** Creates a dispatcher backed solely by {@code backend} with explicit pool bounds. */
+        public static MinecraftSoundDispatcher forOpenAl(
+                OpenAlBackend backend, int maxSources, int maxBuffers, HostDiagRing diag) {
+            Objects.requireNonNull(backend, "backend");
+            return new MinecraftSoundDispatcher(
+                    null, new OpenAlSourcePool(backend, maxSources, maxBuffers, diag), null, null, diag);
+        }
+
+        /** Registers a sound event or asset ID under its canonical {@code xxh64} hash. */
+        public void registerSoundId(String soundId) {
+            if (soundId == null || soundId.isEmpty()) {
+                return;
+            }
+            soundIdsByHash.put(Long.valueOf(Xxh64.hash(soundId)), soundId);
+        }
+
+        /** Registers an explicit {@code soundHash -> soundId} mapping. */
+        public void registerSoundId(long soundHash, String soundId) {
+            if (soundId == null || soundId.isEmpty()) {
+                return;
+            }
+            soundIdsByHash.put(Long.valueOf(soundHash), soundId);
+        }
+
+        /** Registers a collection of sound event or asset IDs. */
+        public void registerSoundIds(Collection<String> soundIds) {
+            if (soundIds == null) {
+                return;
+            }
+            for (String id : soundIds) {
+                registerSoundId(id);
+            }
+        }
+
+        /** Sets a fallback resolver queried when {@code soundHash} is not in the local table. */
+        public void setSoundIdResolver(SoundIdResolver resolver) {
+            this.soundIdResolver = resolver;
+        }
+
+        /** Registers pre-decoded PCM audio under {@code xxh64(assetId)}. */
+        public void registerPcmAsset(String assetId, PcmAudio pcm) {
+            Objects.requireNonNull(assetId, "assetId");
+            registerPcmAsset(Xxh64.hash(assetId), pcm);
+        }
+
+        /** Registers pre-decoded PCM audio under an explicit {@code assetHash}. */
+        public void registerPcmAsset(long assetHash, PcmAudio pcm) {
+            Objects.requireNonNull(pcm, "pcm");
+            registeredPcm.put(Long.valueOf(assetHash), pcm);
+        }
+
+        /** Sets a dynamic resolver for pre-decoded {@link PcmAudio} buffers. */
+        public void setPcmAssetResolver(PcmAssetResolver resolver) {
+            this.pcmAssetResolver = resolver;
+        }
+
+        /** Registers raw encoded audio bytes (for example Ogg Vorbis) under {@code xxh64(assetId)}. */
+        public void registerAudioAsset(String assetId, byte[] encodedBytes) {
+            Objects.requireNonNull(assetId, "assetId");
+            registerSoundId(assetId);
+            registerAudioAsset(Xxh64.hash(assetId), encodedBytes);
+        }
+
+        /** Registers raw encoded audio bytes under an explicit {@code assetHash}. */
+        public void registerAudioAsset(long assetHash, byte[] encodedBytes) {
+            Objects.requireNonNull(encodedBytes, "encodedBytes");
+            if (encodedBytes.length > MAX_AUDIO_ASSET_BYTES) {
+                throw new IllegalArgumentException("Audio asset exceeds limit: " + encodedBytes.length);
+            }
+            registeredRawAssets.put(Long.valueOf(assetHash), encodedBytes.clone());
+        }
+
+        /** Sets a custom raw audio asset loader (queried before {@link VirtualPackV2}). */
+        public void setAudioAssetLoader(AudioAssetLoader loader) {
+            this.audioAssetLoader = loader;
+        }
+
+        /** Overrides the Ogg Vorbis decoder (defaults to LWJGL 3 {@link StbVorbisOggDecoder}). */
+        public void setOggDecoder(OggDecoder decoder) {
+            this.oggDecoder = decoder;
+        }
+
+        /**
+         * Indexes {@code assets/<ns>/sounds/**} paths and top-level event keys from
+         * {@code assets/<ns>/sounds.json} in {@code pack}. Returns the number of IDs registered.
+         */
+        public int indexVirtualPack(VirtualPackV2 pack) {
+            if (pack == null) {
+                return 0;
+            }
+            int added = 0;
+            for (String ns : pack.getNamespaces(false)) {
+                List<String> paths = pack.listPaths(ns, "sounds/");
+                for (int i = 0; i < paths.size(); i++) {
+                    String rel = paths.get(i);
+                    String colonId = ns + ":" + rel;
+                    String fullKey = "assets/" + ns + "/" + rel;
+                    soundIdsByHash.put(Long.valueOf(Xxh64.hash(colonId)), colonId);
+                    soundIdsByHash.put(Long.valueOf(Xxh64.hash(fullKey)), colonId);
+                    added++;
+                }
+                byte[] soundsJson = pack.getResource(ns, "sounds.json");
+                if (soundsJson != null && soundsJson.length > 0) {
+                    List<String> keys = scanTopLevelJsonKeys(new String(soundsJson, StandardCharsets.UTF_8));
+                    for (int i = 0; i < keys.size(); i++) {
+                        String key = keys.get(i);
+                        if (!key.isEmpty()) {
+                            String eventId = key.indexOf(':') >= 0 ? key : (ns + ":" + key);
+                            soundIdsByHash.put(Long.valueOf(Xxh64.hash(eventId)), eventId);
+                            added++;
+                        }
+                    }
+                }
+            }
+            return added;
+        }
+
+        /** Marks the Minecraft {@code SoundManager.getAvailableSounds()} cache for re-indexing. */
+        public void refreshMinecraftSoundIndex() {
+            this.mcSoundIndexLoaded = false;
+        }
+
+        /** Reclaims stopped OpenAL sources back into the bounded pool. */
+        public int reclaimStoppedSources() {
+            return openAlPool != null ? openAlPool.reclaimStopped() : 0;
+        }
+
+        @Override
+        public boolean isContextAvailable() {
+            if (shutdown) {
+                return false;
+            }
+            if (mcBackend != null && mcBackend.resolveSoundManager(diag) != null) {
+                return true;
+            }
+            return openAlPool != null && openAlPool.hasCurrentContext();
+        }
+
+        @Override
+        public DispatchResult dispatch(SoundCommand command) {
+            if (shutdown) {
+                logWarn(diag, "SOUND_DISPATCHER_SHUTDOWN", "Ignoring sound command after shutdown");
+                failedCount.incrementAndGet();
+                return DispatchResult.FAILED;
+            }
+            if (command == null) {
+                logWarn(diag, "SOUND_CMD_NULL", "SoundCommand must not be null");
+                failedCount.incrementAndGet();
+                return DispatchResult.FAILED;
+            }
+            if (!isFinitePlayCommand(command)) {
+                logWarn(diag, "SOUND_CMD_NON_FINITE", "Rejecting non-finite sound command: " + command);
+                failedCount.incrementAndGet();
+                return DispatchResult.FAILED;
+            }
+
+            DispatchResult result;
+            try {
+                if (command.oggAsset) {
+                    result = dispatchOgg(command);
+                } else {
+                    result = dispatchMinecraft(command);
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logError(diag, "SOUND_DISPATCH_ERROR", "Sound dispatch threw for " + command + ": " + t);
+                result = DispatchResult.FAILED;
+            }
+
+            if (result == DispatchResult.DISPATCHED) {
+                dispatchedCount.incrementAndGet();
+            } else if (result == DispatchResult.DROPPED_NO_CONTEXT) {
+                droppedNoContextCount.incrementAndGet();
+            } else {
+                failedCount.incrementAndGet();
+            }
+            return result;
+        }
+
+        private DispatchResult dispatchMinecraft(SoundCommand cmd) throws Throwable {
+            Object soundManager = mcBackend != null ? mcBackend.resolveSoundManager(diag) : null;
+            if (cmd.stop) {
+                boolean anyContext = false;
+                if (soundManager != null) {
+                    anyContext = true;
+                    stopMinecraftVoices(soundManager, cmd.voiceId);
+                }
+                if (openAlPool != null && openAlPool.hasCurrentContext()) {
+                    anyContext = true;
+                    openAlPool.stop(cmd.voiceId);
+                }
+                if (!anyContext) {
+                    logInfo(diag, "SOUND_NO_CONTEXT", "Skipping CMD_SOUND stop: no SoundManager or OpenAL context");
+                    return DispatchResult.DROPPED_NO_CONTEXT;
+                }
+                return DispatchResult.DISPATCHED;
+            }
+
+            if (cmd.update && cmd.voiceId != 0L && openAlPool != null && openAlPool.hasActiveVoice(cmd.voiceId)) {
+                return openAlPool.update(cmd) ? DispatchResult.DISPATCHED : DispatchResult.FAILED;
+            }
+
+            if (soundManager == null) {
+                logInfo(diag, "SOUND_NO_CONTEXT", "Skipping CMD_SOUND: Minecraft SoundManager unavailable");
+                return DispatchResult.DROPPED_NO_CONTEXT;
+            }
+
+            if (cmd.update && cmd.voiceId != 0L) {
+                synchronized (mcVoiceLock) {
+                    if (trackedMcVoices.containsKey(Long.valueOf(cmd.voiceId))) {
+                        // SimpleSoundInstance / PositionedSoundRecord are immutable once queued;
+                        // avoid restarting an active looping voice on every modulation tick.
+                        return DispatchResult.DISPATCHED;
+                    }
+                }
+                if (!cmd.loop) {
+                    logInfo(diag, "SOUND_VOICE_NOT_FOUND", "CMD_SOUND update for unknown voice=" + cmd.voiceId);
+                    return DispatchResult.FAILED;
+                }
+            }
+
+            String soundId = resolveSoundId(cmd.soundHash, soundManager);
+            if (soundId == null || soundId.isEmpty()) {
+                logWarn(diag, "SOUND_UNKNOWN_ID",
+                        "No sound event ID registered for hash=0x" + Long.toHexString(cmd.soundHash));
+                return DispatchResult.FAILED;
+            }
+
+            float volume = clamp(cmd.volume, MIN_VOLUME, MAX_VOLUME);
+            float pitch = clamp(cmd.pitch, MIN_PITCH, MAX_PITCH);
+            Object instance = mcBackend.createSoundInstance(soundId, cmd, volume, pitch, diag);
+            if (instance == null) {
+                return DispatchResult.FAILED;
+            }
+
+            Object previous = null;
+            Object evicted = null;
+            if (cmd.voiceId != 0L) {
+                synchronized (mcVoiceLock) {
+                    Long key = Long.valueOf(cmd.voiceId);
+                    previous = trackedMcVoices.remove(key);
+                    if (trackedMcVoices.size() >= MAX_TRACKED_MC_VOICES) {
+                        Iterator<Map.Entry<Long, Object>> it = trackedMcVoices.entrySet().iterator();
+                        if (it.hasNext()) {
+                            evicted = it.next().getValue();
+                            it.remove();
+                        }
+                    }
+                    trackedMcVoices.put(key, instance);
+                }
+            }
+            if (previous != null) {
+                mcBackend.stopInstance(soundManager, previous);
+            }
+            if (evicted != null) {
+                mcBackend.stopInstance(soundManager, evicted);
+            }
+
+            try {
+                mcBackend.playInstance(soundManager, instance);
+            } catch (Throwable t) {
+                if (cmd.voiceId != 0L) {
+                    synchronized (mcVoiceLock) {
+                        if (trackedMcVoices.get(Long.valueOf(cmd.voiceId)) == instance) {
+                            trackedMcVoices.remove(Long.valueOf(cmd.voiceId));
+                        }
+                    }
+                }
+                throw t;
+            }
+            return DispatchResult.DISPATCHED;
+        }
+
+        private DispatchResult dispatchOgg(SoundCommand cmd) {
+            if (openAlPool == null) {
+                logInfo(diag, "SOUND_NO_CONTEXT", "Skipping CMD_PLAY_SOUND_OGG: OpenAL backend unavailable");
+                return DispatchResult.DROPPED_NO_CONTEXT;
+            }
+            if (!openAlPool.hasCurrentContext()) {
+                logInfo(diag, "SOUND_NO_CONTEXT", "Skipping CMD_PLAY_SOUND_OGG: no current ALC context");
+                return DispatchResult.DROPPED_NO_CONTEXT;
+            }
+            if (cmd.stop) {
+                return openAlPool.stop(cmd.voiceId);
+            }
+            if (cmd.update) {
+                if (openAlPool.update(cmd)) {
+                    return DispatchResult.DISPATCHED;
+                }
+                if (!cmd.loop) {
+                    logInfo(diag, "SOUND_VOICE_NOT_FOUND", "CMD_PLAY_SOUND_OGG update for unknown voice=" + cmd.voiceId);
+                    return DispatchResult.FAILED;
+                }
+            }
+            if (openAlPool.hasCachedBuffer(cmd.soundHash)) {
+                return openAlPool.play(cmd, null);
+            }
+            PcmAudio pcm = resolvePcmAudio(cmd.soundHash);
+            if (pcm == null) {
+                return DispatchResult.FAILED;
+            }
+            return openAlPool.play(cmd, pcm);
+        }
+
+        private String resolveSoundId(long soundHash, Object soundManager) {
+            Long key = Long.valueOf(soundHash);
+            String cached = soundIdsByHash.get(key);
+            if (cached != null) {
+                return cached;
+            }
+            SoundIdResolver resolver = this.soundIdResolver;
+            if (resolver != null) {
+                String resolved = resolver.resolveSoundId(soundHash);
+                if (resolved != null && !resolved.isEmpty()) {
+                    soundIdsByHash.putIfAbsent(key, resolved);
+                    return resolved;
+                }
+            }
+            if (soundManager != null && mcBackend != null && !mcSoundIndexLoaded) {
+                indexMinecraftAvailableSounds(soundManager);
+                return soundIdsByHash.get(key);
+            }
+            return null;
+        }
+
+        private void indexMinecraftAvailableSounds(Object soundManager) {
+            mcSoundIndexLoaded = true;
+            try {
+                Collection<?> available = mcBackend.getAvailableSounds(soundManager);
+                if (available == null) {
+                    return;
+                }
+                for (Object idObj : available) {
+                    if (idObj != null) {
+                        String id = idObj.toString();
+                        if (!id.isEmpty()) {
+                            soundIdsByHash.putIfAbsent(Long.valueOf(Xxh64.hash(id)), id);
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logWarn(diag, "SOUND_INDEX_FAILED", "getAvailableSounds() failed: " + t);
+            }
+        }
+
+        private PcmAudio resolvePcmAudio(long assetHash) {
+            Long key = Long.valueOf(assetHash);
+            PcmAudio direct = registeredPcm.get(key);
+            if (direct != null) {
+                return direct;
+            }
+            String resolvedId = resolveSoundId(assetHash, null);
+            PcmAssetResolver pcmResolver = this.pcmAssetResolver;
+            if (pcmResolver != null) {
+                PcmAudio resolved = pcmResolver.resolvePcm(assetHash, resolvedId);
+                if (resolved != null) {
+                    return resolved;
+                }
+            }
+
+            byte[] encoded = registeredRawAssets.get(key);
+            if (encoded == null) {
+                AudioAssetLoader loader = this.audioAssetLoader;
+                if (loader != null) {
+                    encoded = loader.loadAssetBytes(assetHash, resolvedId);
+                }
+            }
+            if (encoded == null && virtualPack != null && resolvedId != null) {
+                encoded = loadFromVirtualPack(virtualPack, resolvedId);
+            }
+            if (encoded == null) {
+                logWarn(diag, "SOUND_ASSET_MISSING",
+                        "No audio asset found for hash=0x" + Long.toHexString(assetHash)
+                                + (resolvedId != null ? " id=" + resolvedId : ""));
+                return null;
+            }
+            OggDecoder decoder = this.oggDecoder;
+            if (decoder == null) {
+                logWarn(diag, "SOUND_OGG_DECODER_MISSING",
+                        "No Ogg decoder available for hash=0x" + Long.toHexString(assetHash));
+                return null;
+            }
+            try {
+                PcmAudio decoded = decoder.decode(encoded);
+                if (decoded == null) {
+                    logWarn(diag, "SOUND_OGG_DECODE_FAILED",
+                            "Ogg decoder returned null for hash=0x" + Long.toHexString(assetHash));
+                }
+                return decoded;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logError(diag, "SOUND_OGG_DECODE_FAILED",
+                        "Ogg decode failed for hash=0x" + Long.toHexString(assetHash) + ": " + t);
+                return null;
+            }
+        }
+
+        private static byte[] loadFromVirtualPack(VirtualPackV2 pack, String resolvedId) {
+            if (resolvedId.startsWith("assets/")) {
+                String rest = resolvedId.substring("assets/".length());
+                int slash = rest.indexOf('/');
+                if (slash > 0 && slash < rest.length() - 1) {
+                    return pack.getResource(rest.substring(0, slash), rest.substring(slash + 1));
+                }
+                return null;
+            }
+            int colon = resolvedId.indexOf(':');
+            if (colon > 0 && colon < resolvedId.length() - 1) {
+                return pack.getResource(resolvedId.substring(0, colon), resolvedId.substring(colon + 1));
+            }
+            return pack.getRaw(resolvedId);
+        }
+
+        private void stopMinecraftVoices(Object soundManager, long voiceId) throws Throwable {
+            if (voiceId == 0L) {
+                List<Object> snapshot;
+                synchronized (mcVoiceLock) {
+                    snapshot = new ArrayList<Object>(trackedMcVoices.values());
+                    trackedMcVoices.clear();
+                }
+                mcBackend.stopAll(soundManager);
+                for (int i = 0; i < snapshot.size(); i++) {
+                    mcBackend.stopInstance(soundManager, snapshot.get(i));
+                }
+                return;
+            }
+            Object instance;
+            synchronized (mcVoiceLock) {
+                instance = trackedMcVoices.remove(Long.valueOf(voiceId));
+            }
+            if (instance != null) {
+                mcBackend.stopInstance(soundManager, instance);
+            }
+        }
+
+        @Override
+        public void shutdown() {
+            if (shutdown) {
+                return;
+            }
+            shutdown = true;
+            List<Object> snapshot;
+            synchronized (mcVoiceLock) {
+                snapshot = new ArrayList<Object>(trackedMcVoices.values());
+                trackedMcVoices.clear();
+            }
+            if (mcBackend != null && !snapshot.isEmpty()) {
+                Object soundManager = mcBackend.resolveSoundManager(diag);
+                if (soundManager != null) {
+                    for (int i = 0; i < snapshot.size(); i++) {
+                        try {
+                            mcBackend.stopInstance(soundManager, snapshot.get(i));
+                        } catch (Throwable t) {
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                            logWarn(diag, "SOUND_MC_SHUTDOWN_FAILED", "stopInstance failed on shutdown: " + t);
+                        }
+                    }
+                }
+            }
+            if (openAlPool != null) {
+                openAlPool.shutdown();
+            }
+        }
+
+        /** Returns {@code true} when Minecraft {@code SoundManager} / {@code SoundHandler} handles bound. */
+        public boolean isMinecraftBound() {
+            return mcBackend != null;
+        }
+
+        /** Returns {@code true} when an OpenAL backend is attached. */
+        public boolean isOpenAlBound() {
+            return openAlPool != null;
+        }
+
+        /** Returns {@code true} after {@link #shutdown()} has been called. */
+        public boolean isShutdown() {
+            return shutdown;
+        }
+
+        /** Returns total commands successfully dispatched by this instance. */
+        public long getDispatchedCount() {
+            return dispatchedCount.get();
+        }
+
+        /** Returns total commands that failed inside this instance. */
+        public long getFailedCount() {
+            return failedCount.get();
+        }
+
+        /** Returns total commands skipped due to missing audio or OpenAL context. */
+        public long getDroppedNoContextCount() {
+            return droppedNoContextCount.get();
+        }
+
+        /** Returns the underlying OpenAL pool, or {@code null} when unbound. */
+        public OpenAlSourcePool getOpenAlPool() {
+            return openAlPool;
+        }
+
+        /** Returns the maximum concurrent OpenAL sources supported (or {@code 0} if unbound). */
+        public int getMaxConcurrentSources() {
+            return openAlPool != null ? openAlPool.maxSources() : 0;
+        }
+
+        /** Returns currently active OpenAL sources (or {@code 0} if unbound). */
+        public int getActiveSourceCount() {
+            return openAlPool != null ? openAlPool.activeSourceCount() : 0;
+        }
+
+        /** Returns currently allocated OpenAL source handles (or {@code 0} if unbound). */
+        public int getAllocatedSourceCount() {
+            return openAlPool != null ? openAlPool.allocatedSourceCount() : 0;
+        }
+
+        /** Returns currently cached OpenAL buffer handles (or {@code 0} if unbound). */
+        public int getCachedBufferCount() {
+            return openAlPool != null ? openAlPool.cachedBufferCount() : 0;
+        }
+
+        /** Returns total active OpenAL sources evicted via LRU replacement. */
+        public long getEvictedSourceCount() {
+            return openAlPool != null ? openAlPool.getEvictedCount() : 0L;
+        }
+
+        /** Returns total stopped OpenAL sources reclaimed back to the pool. */
+        public long getReclaimedSourceCount() {
+            return openAlPool != null ? openAlPool.getReclaimedCount() : 0L;
+        }
+
+        /** Returns the number of tracked Minecraft voices with non-zero {@code voiceId}. */
+        public int getTrackedMinecraftVoiceCount() {
+            synchronized (mcVoiceLock) {
+                return trackedMcVoices.size();
+            }
+        }
+
+        /** Returns the diagnostic ring attached to this dispatcher, or {@code null}. */
+        public HostDiagRing getDiagRing() {
+            return diag;
+        }
     }
 
     /** Immutable decoded and clamped sound command ready for client playback. */
@@ -210,9 +2569,38 @@ public final class SoundCommandQueue {
     private long droppedCount;
     private long rejectedCount;
     private long dispatchedCount;
+    private long failedCount;
+    private long droppedNoContextCount;
+    private volatile HostDiagRing diagRing;
+    private volatile SoundDispatcher dispatcher;
 
     /** Creates an empty bounded 256-entry sound command queue. */
     public SoundCommandQueue() {
+    }
+
+    /** Creates an empty bounded 256-entry sound command queue logging errors to {@code diagRing}. */
+    public SoundCommandQueue(HostDiagRing diagRing) {
+        this.diagRing = diagRing;
+    }
+
+    /** Attaches or replaces the diagnostic ring used to log sound dispatch errors. */
+    public void setDiagRing(HostDiagRing diagRing) {
+        this.diagRing = diagRing;
+    }
+
+    /** Returns the attached diagnostic ring, or {@code null}. */
+    public HostDiagRing getDiagRing() {
+        return diagRing;
+    }
+
+    /** Sets the default {@link SoundDispatcher} used by {@link #drain()} and {@link #shutdown()}. */
+    public void setDispatcher(SoundDispatcher dispatcher) {
+        this.dispatcher = dispatcher;
+    }
+
+    /** Returns the default {@link SoundDispatcher}, or {@code null}. */
+    public SoundDispatcher getDispatcher() {
+        return dispatcher;
     }
 
     /**
@@ -226,6 +2614,7 @@ public final class SoundCommandQueue {
             synchronized (lock) {
                 rejectedCount++;
             }
+            logWarn(diagRing, "SOUND_CMD_REJECTED", "Rejected null sound payload for opcode=" + opcode);
             return false;
         }
         return enqueue(opcode, flags, payload, 0, payload.length);
@@ -238,6 +2627,8 @@ public final class SoundCommandQueue {
             synchronized (lock) {
                 rejectedCount++;
             }
+            logWarn(diagRing, "SOUND_CMD_REJECTED",
+                    "Rejected malformed sound command opcode=" + opcode + " offset=" + offset + " len=" + length);
             return false;
         }
         synchronized (lock) {
@@ -253,6 +2644,18 @@ public final class SoundCommandQueue {
     }
 
     /**
+     * Drains up to {@link #CAPACITY} pending commands through the installed default
+     * {@link SoundDispatcher}. Returns {@code 0} when no dispatcher is installed.
+     */
+    public int drain() {
+        SoundDispatcher target = this.dispatcher;
+        if (target == null) {
+            return 0;
+        }
+        return dispatch(target, CAPACITY);
+    }
+
+    /**
      * Drains up to {@link #CAPACITY} pending commands in FIFO order on the
      * calling (client) thread without holding the queue lock during playback.
      */
@@ -262,12 +2665,19 @@ public final class SoundCommandQueue {
 
     /**
      * Drains up to {@code maxCount} pending commands in FIFO order on the
-     * calling (client) thread. Any runtime exception thrown by {@code player}
-     * propagates without losing subsequent queued entries.
+     * calling (client) thread. When {@code player} implements {@link SoundDispatcher},
+     * structured {@link DispatchResult} outcomes update {@link #getDispatchedCount()},
+     * {@link #getFailedCount()}, and {@link #getDroppedNoContextCount()} and
+     * exceptions are logged to {@link HostDiagRing} without dropping remaining entries.
+     * For plain {@link SoundPlayer} callbacks, any runtime exception propagates
+     * (after recording {@link #getFailedCount()}) without losing subsequent queued entries.
      */
     public int drain(SoundPlayer player, int maxCount) {
         if (player == null) {
             throw new IllegalArgumentException("player must not be null");
+        }
+        if (player instanceof SoundDispatcher) {
+            return dispatch((SoundDispatcher) player, maxCount);
         }
         if (maxCount < 0) {
             throw new IllegalArgumentException("maxCount must not be negative");
@@ -276,29 +2686,136 @@ public final class SoundCommandQueue {
             return 0;
         }
         int dispatched = 0;
+        int failed = 0;
         try {
             for (int i = 0; i < maxCount; i++) {
-                SoundCommand cmd;
-                synchronized (lock) {
-                    if (size == 0) {
-                        break;
-                    }
-                    cmd = ring[head];
-                    ring[head] = null;
-                    head = (head + 1) & CAPACITY_MASK;
-                    size--;
+                SoundCommand cmd = pollLocked();
+                if (cmd == null) {
+                    break;
                 }
-                player.play(cmd);
-                dispatched++;
+                try {
+                    player.play(cmd);
+                    dispatched++;
+                } catch (RuntimeException ex) {
+                    failed++;
+                    logError(diagRing, "SOUND_PLAYER_ERROR", "SoundPlayer threw for " + cmd + ": " + ex);
+                    throw ex;
+                } catch (Error err) {
+                    failed++;
+                    logError(diagRing, "SOUND_PLAYER_ERROR", "SoundPlayer threw error for " + cmd + ": " + err);
+                    throw err;
+                }
             }
         } finally {
-            if (dispatched > 0) {
+            if (dispatched > 0 || failed > 0) {
                 synchronized (lock) {
                     dispatchedCount += dispatched;
+                    failedCount += failed;
                 }
             }
         }
         return dispatched;
+    }
+
+    /** Drains up to {@link #CAPACITY} pending commands through {@code target}. */
+    public int dispatch(SoundDispatcher target) {
+        return dispatch(target, CAPACITY);
+    }
+
+    /**
+     * Drains up to {@code maxCount} pending commands in FIFO order through {@code target},
+     * updating {@link #getDispatchedCount()}, {@link #getFailedCount()}, and
+     * {@link #getDroppedNoContextCount()}. Returns the count of commands that returned
+     * {@link DispatchResult#DISPATCHED}.
+     */
+    public int dispatch(SoundDispatcher target, int maxCount) {
+        if (target == null) {
+            throw new IllegalArgumentException("dispatcher must not be null");
+        }
+        if (maxCount < 0) {
+            throw new IllegalArgumentException("maxCount must not be negative");
+        }
+        if (maxCount == 0) {
+            return 0;
+        }
+        HostDiagRing ringRef = this.diagRing;
+        boolean sameRing = (target instanceof MinecraftSoundDispatcher)
+                && ((MinecraftSoundDispatcher) target).getDiagRing() == ringRef
+                && ringRef != null;
+
+        int dispatched = 0;
+        int failed = 0;
+        int droppedNoContext = 0;
+        try {
+            for (int i = 0; i < maxCount; i++) {
+                SoundCommand cmd = pollLocked();
+                if (cmd == null) {
+                    break;
+                }
+                DispatchResult result;
+                try {
+                    result = target.dispatch(cmd);
+                } catch (Throwable t) {
+                    failed++;
+                    logError(ringRef, "SOUND_DISPATCH_ERROR", "SoundDispatcher threw for " + cmd + ": " + t);
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    continue;
+                }
+                if (result == DispatchResult.DISPATCHED) {
+                    dispatched++;
+                } else if (result == DispatchResult.DROPPED_NO_CONTEXT) {
+                    droppedNoContext++;
+                    if (!sameRing) {
+                        logInfo(ringRef, "SOUND_NO_CONTEXT", "Sound dropped (no audio context): " + cmd);
+                    }
+                } else {
+                    failed++;
+                    if (!sameRing) {
+                        logWarn(ringRef, "SOUND_DISPATCH_FAILED", "Sound dispatch failed: " + cmd);
+                    }
+                }
+            }
+        } finally {
+            if (dispatched > 0 || failed > 0 || droppedNoContext > 0) {
+                synchronized (lock) {
+                    dispatchedCount += dispatched;
+                    failedCount += failed;
+                    droppedNoContextCount += droppedNoContext;
+                }
+            }
+        }
+        return dispatched;
+    }
+
+    /** Clears pending commands and shuts down the installed default {@link SoundDispatcher}, if any. */
+    public void shutdown() {
+        clear();
+        SoundDispatcher target = this.dispatcher;
+        if (target != null) {
+            try {
+                target.shutdown();
+            } catch (Throwable t) {
+                logError(diagRing, "SOUND_SHUTDOWN_ERROR", "SoundDispatcher.shutdown() threw: " + t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+        }
+    }
+
+    private SoundCommand pollLocked() {
+        synchronized (lock) {
+            if (size == 0) {
+                return null;
+            }
+            SoundCommand cmd = ring[head];
+            ring[head] = null;
+            head = (head + 1) & CAPACITY_MASK;
+            size--;
+            return cmd;
+        }
     }
 
     /** Removes all pending queued commands without resetting lifetime counters. */
@@ -350,10 +2867,24 @@ public final class SoundCommandQueue {
         }
     }
 
-    /** Returns the total number of commands successfully dispatched to a player. */
+    /** Returns the total number of commands successfully dispatched to a player or dispatcher. */
     public long getDispatchedCount() {
         synchronized (lock) {
             return dispatchedCount;
+        }
+    }
+
+    /** Returns the total number of drained commands that failed during dispatch or playback. */
+    public long getFailedCount() {
+        synchronized (lock) {
+            return failedCount;
+        }
+    }
+
+    /** Returns the total number of drained commands skipped because no audio context was active. */
+    public long getDroppedNoContextCount() {
+        synchronized (lock) {
+            return droppedNoContextCount;
         }
     }
 
@@ -520,6 +3051,17 @@ public final class SoundCommandQueue {
         }
     }
 
+    private static boolean isFinitePlayCommand(SoundCommand cmd) {
+        if (cmd.stop) {
+            return true;
+        }
+        return Float.isFinite(cmd.x)
+                && Float.isFinite(cmd.y)
+                && Float.isFinite(cmd.z)
+                && Float.isFinite(cmd.volume)
+                && Float.isFinite(cmd.pitch);
+    }
+
     private static float clamp(float value, float min, float max) {
         if (value < min) {
             return min;
@@ -528,6 +3070,213 @@ public final class SoundCommandQueue {
             return max;
         }
         return value;
+    }
+
+    private static void logInfo(HostDiagRing diag, String code, String msg) {
+        if (diag != null) {
+            diag.info(code, msg);
+        }
+    }
+
+    private static void logWarn(HostDiagRing diag, String code, String msg) {
+        if (diag != null) {
+            diag.warn(code, msg);
+        }
+    }
+
+    private static void logError(HostDiagRing diag, String code, String msg) {
+        if (diag != null) {
+            diag.error(code, msg);
+        }
+    }
+
+    private static MethodHandle adaptOptional(MethodHandle mh, MethodType target) {
+        if (mh == null) {
+            return null;
+        }
+        return mh.asType(target);
+    }
+
+    private static Class<?> loadClassOptional(String binaryName, ClassLoader loader) {
+        try {
+            return Class.forName(binaryName, false, loader);
+        } catch (ClassNotFoundException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static MethodHandle findStaticOptional(
+            MethodHandles.Lookup lookup, Class<?> owner, String name, MethodType type) {
+        try {
+            return lookup.findStatic(owner, name, type);
+        } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static MethodHandle bindMethodOptional(
+            SymbolTable symbols,
+            ClassLoader loader,
+            MethodHandles.Lookup lookup,
+            String owner,
+            String name,
+            String mojangDesc,
+            boolean isStatic,
+            HostDiagRing diag) {
+        if (symbols.findMethod(owner, name, mojangDesc) != null) {
+            try {
+                return symbols.bindMethod(loader, lookup, owner, name, mojangDesc, isStatic);
+            } catch (IllegalStateException ex) {
+                logInfo(diag, "SOUND_SYMBOL_BIND_MISS", ex.getMessage());
+                return null;
+            }
+        }
+        if ("<init>".equals(name) && !isStatic) {
+            String obfOwner = symbols.findClass(owner);
+            String obfDesc = remapDescriptor(mojangDesc, symbols);
+            if (obfOwner == null || obfDesc == null) {
+                return null;
+            }
+            try {
+                Class<?> cls = Class.forName(obfOwner.replace('/', '.'), false, loader);
+                MethodType mt = MethodType.fromMethodDescriptorString(obfDesc, loader);
+                return lookup.findConstructor(cls, mt);
+            } catch (ClassNotFoundException | NoSuchMethodException | IllegalAccessException
+                    | TypeNotPresentException | IllegalArgumentException | LinkageError e) {
+                logInfo(diag, "SOUND_SYMBOL_BIND_MISS",
+                        "Failed to bind ctor " + owner + mojangDesc + " (" + obfOwner + obfDesc + "): " + e);
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static MethodHandle bindFieldGetterOptional(
+            SymbolTable symbols,
+            ClassLoader loader,
+            MethodHandles.Lookup lookup,
+            String owner,
+            String name,
+            boolean isStatic,
+            HostDiagRing diag) {
+        if (symbols.findField(owner, name) == null) {
+            return null;
+        }
+        try {
+            return symbols.bindFieldGetter(loader, lookup, owner, name, isStatic);
+        } catch (IllegalStateException ex) {
+            logInfo(diag, "SOUND_SYMBOL_BIND_MISS", ex.getMessage());
+            return null;
+        }
+    }
+
+    private static Object[] resolveEnumConstants(
+            SymbolTable symbols, ClassLoader loader, String mojangOwner, HostDiagRing diag) {
+        String obfOwner = symbols.findClass(mojangOwner);
+        if (obfOwner == null) {
+            return null;
+        }
+        try {
+            Class<?> cls = Class.forName(obfOwner.replace('/', '.'), true, loader);
+            Object[] constants = cls.getEnumConstants();
+            if (constants != null && constants.length > 0) {
+                return constants;
+            }
+            return null;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logInfo(diag, "SOUND_SYMBOL_BIND_MISS",
+                    "Failed to load enum constants for " + mojangOwner + " (" + obfOwner + "): " + t);
+            return null;
+        }
+    }
+
+    private static String remapDescriptor(String mojangDesc, SymbolTable symbols) {
+        StringBuilder sb = new StringBuilder(mojangDesc.length());
+        int len = mojangDesc.length();
+        int i = 0;
+        while (i < len) {
+            char c = mojangDesc.charAt(i);
+            if (c == 'L') {
+                int semi = mojangDesc.indexOf(';', i + 1);
+                if (semi < 0) {
+                    return null;
+                }
+                String cls = mojangDesc.substring(i + 1, semi);
+                String obf = symbols.findClass(cls);
+                if (obf != null) {
+                    sb.append('L').append(obf).append(';');
+                } else if (cls.startsWith("java/") || cls.startsWith("javax/")
+                        || cls.startsWith("org/lwjgl/") || symbols.isIdentityMode()) {
+                    sb.append('L').append(cls).append(';');
+                } else {
+                    return null;
+                }
+                i = semi + 1;
+            } else {
+                sb.append(c);
+                i++;
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Extracts top-level string keys from a Minecraft {@code sounds.json} object. */
+    private static List<String> scanTopLevelJsonKeys(String json) {
+        List<String> keys = new ArrayList<String>();
+        int len = json.length();
+        int depth = 0;
+        int i = 0;
+        while (i < len) {
+            char c = json.charAt(i);
+            if (c == '{' || c == '[') {
+                depth++;
+                i++;
+            } else if (c == '}' || c == ']') {
+                depth--;
+                i++;
+            } else if (c == '"') {
+                StringBuilder sb = new StringBuilder();
+                i++;
+                boolean closed = false;
+                while (i < len) {
+                    char ch = json.charAt(i++);
+                    if (ch == '\\' && i < len) {
+                        char esc = json.charAt(i++);
+                        if (esc == '"' || esc == '\\' || esc == '/') {
+                            sb.append(esc);
+                        } else if (esc == 'n') {
+                            sb.append('\n');
+                        } else if (esc == 'r') {
+                            sb.append('\r');
+                        } else if (esc == 't') {
+                            sb.append('\t');
+                        } else {
+                            sb.append(esc);
+                        }
+                    } else if (ch == '"') {
+                        closed = true;
+                        break;
+                    } else {
+                        sb.append(ch);
+                    }
+                }
+                if (closed && depth == 1) {
+                    int j = i;
+                    while (j < len && Character.isWhitespace(json.charAt(j))) {
+                        j++;
+                    }
+                    if (j < len && json.charAt(j) == ':') {
+                        keys.add(sb.toString().toLowerCase(Locale.ROOT));
+                    }
+                }
+            } else {
+                i++;
+            }
+        }
+        return keys;
     }
 
     private static int getUnsignedShortLe(byte[] buf, int offset) {

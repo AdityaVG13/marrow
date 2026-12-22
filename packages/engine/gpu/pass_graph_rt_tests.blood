@@ -1268,6 +1268,9 @@ test "PassGraphRuntime BSL-like graph compiles GLSL 120->330, executes with 0 pe
             lightmap_tex: 1002u32,
             normals_tex: 0u32,
             specular_tex: 0u32,
+            main_color_tex: 0u32,
+            main_depth_tex: 0u32,
+            host_geometry_rendered: false,
         }
         assert rt.passes[def_idx].binding_plan.flip_state_before == 0u16
         assert rt.resolve_sampler_tex(.Colortex { index: 0u8 }, rt.passes[def_idx].binding_plan.flip_state_before, inputs) == rt.pool.main_tex[0]
@@ -1819,6 +1822,236 @@ test "PassGraphRuntime 8-slot MRT with GL_NONE gaps, depth-only shadow, dual sha
     provide { gl_api.MockGlDispatch(sf) } {
         let pair: (u32, u32) = create_shadow_sampler_pair()
         assert pair.0 == 0u32 && pair.1 == 0u32
+    }
+    assert gl_api.mock_gl_is_clean(sf)
+    gl_api.mock_gl_close(move sf)
+}
+
+priv fn pgr_t_has_u32(xs: [u32], target: u32) -> bool {
+    let k: u64 = 0u64
+    while k < xs.len() {
+        if xs[k] == target { return true }
+        k += 1u64
+    }
+    false
+}
+
+test "PassGraphRuntime create_depth_tex2d, mipmaps, per-buffer blend, geom shader, and host blit" {
+    let min_vsh: str = "#version 120\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let sh_fsh: str = "#version 330 core\nconst bool generateShadowMipmap = true;\nconst bool generateShadowColorMipmap = true;\nvoid main() {}\n"
+    let gsh: str = "#version 150 compatibility\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\nvoid main() { EmitVertex(); EndPrimitive(); }\n"
+    let gb_fsh: str = "#version 330 core\nuniform sampler2D gcolor;\nuniform sampler2D shadow;\nuniform sampler2D lightmap;\nlayout(location = 0) out vec4 o0;\nlayout(location = 1) out vec4 o1;\nvoid main() { o0 = texture(gcolor, vec2(0.5)) * texture(lightmap, vec2(0.5)); o1 = texture(shadow, vec2(0.5)); }\n"
+    let comp_fsh: str = "#version 330 core\nconst bool colortex2MipmapEnabled = true;\nconst bool gcolorMipmapEnabled = true;\nuniform sampler2D colortex0;\nuniform sampler2D depthtex0;\nuniform sampler2D shadowtex0;\nlayout(location = 0) out vec4 o0;\nlayout(location = 1) out vec4 o1;\nlayout(location = 2) out vec4 o2;\nvoid main() { o0 = texture(colortex0, vec2(0.5)); o1 = texture(depthtex0, vec2(0.5)); o2 = texture(shadowtex0, vec2(0.5)); }\n"
+    let fin_fsh: str = "#version 330 core\nuniform sampler2D colortex2;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex2, vec2(0.5)); }\n"
+
+    let sh_p: glsl.ShaderPass = pgr_t_make_pass_src("shadow", .Shadow, min_vsh, sh_fsh, [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8, 0u16, 0u16, 0u16, glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT | glsl.SHADOW_COLOR0_BIT, 0u8)
+    let gb_p: glsl.ShaderPass = pgr_t_make_pass_src("gbuffers_terrain", .Gbuffers, min_vsh, gb_fsh, [0i8, 1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8, 0u16, 0x03u16, 0u16, glsl.SHADOW_TEX0_BIT, 0u8)
+    gb_p.geometry_path = .Some("shaders/gbuffers_terrain.gsh")
+    gb_p.geometry_src = .Some(gsh.clone())
+
+    // Non-identity draw_buffers: slot 0 -> colortex2, slot 1 -> gap (-1), slot 2 -> colortex3.
+    let cp_p: glsl.ShaderPass = pgr_t_make_pass_src("composite", .Composite, min_vsh, comp_fsh, [2i8, -1i8, 3i8, -1i8, -1i8, -1i8, -1i8, -1i8], 3u8, 0x01u16, 0x0Cu16, 0u16, glsl.SHADOW_TEX0_BIT, glsl.DEPTH_TEX0_BIT)
+    cp_p.blend = .Some(glsl.PassBlend {
+        pass: "composite",
+        buffer: -1i8,
+        enabled: false,
+        src_rgb: glsl.BLEND_ONE,
+        dst_rgb: glsl.BLEND_ZERO,
+        src_alpha: glsl.BLEND_ONE,
+        dst_alpha: glsl.BLEND_ZERO,
+    })
+    let fin_p: glsl.ShaderPass = pgr_t_make_pass_src("final", .Final, min_vsh, fin_fsh, [-1i8; 8], 0u8, 0x04u16, 0u16, 0u16, 0u8, 0u8)
+
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(move sh_p)
+    passes.push(move gb_p)
+    passes.push(move cp_p)
+    passes.push(move fin_p)
+
+    let props: glsl.ShaderProps = glsl.ShaderProps.new()
+    // Per-buffer blends targeting logical colortex2 (slot 0) and colortex3 (slot 2).
+    props.blends.push(glsl.PassBlend {
+        pass: "composite",
+        buffer: 2i8,
+        enabled: true,
+        src_rgb: glsl.BLEND_SRC_ALPHA,
+        dst_rgb: glsl.BLEND_ONE_MINUS_SRC_ALPHA,
+        src_alpha: glsl.BLEND_ONE,
+        dst_alpha: glsl.BLEND_ZERO,
+    })
+    props.blends.push(glsl.PassBlend {
+        pass: "composite",
+        buffer: 3i8,
+        enabled: false,
+        src_rgb: glsl.BLEND_ONE,
+        dst_rgb: glsl.BLEND_ZERO,
+        src_alpha: glsl.BLEND_ONE,
+        dst_alpha: glsl.BLEND_ZERO,
+    })
+    let consts: glsl.ConstDirectives = glsl.ConstDirectives.defaults()
+    consts.shadow_map_resolution = 512i32
+    consts.shadow_hardware_filtering = true
+    consts.generate_shadow_mipmap = true
+
+    let graph: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: move props,
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: move consts,
+        used_colortex_mask: 0x0Fu16,
+        any_flipped_mask: 0u16,
+        used_shadow_mask: glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT | glsl.SHADOW_COLOR0_BIT,
+        used_depth_mask: glsl.DEPTH_TEX0_BIT | glsl.DEPTH_TEX1_BIT,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    // Verify depth/shadow descriptors declare GL_CLAMP_TO_BORDER (white border clamp).
+    let plan: TargetAllocPlan = compute_allocation_plan(graph, 640u32, 360u32)
+    let dd: [AuxTargetDesc; 3] = depthtex_descriptors(plan, true)
+    assert dd[0].wrap == gl_api.GL_CLAMP_TO_BORDER
+    let sd: [AuxTargetDesc; 2] = shadowtex_descriptors(plan, ShadowDescOpts.pcf_32f())
+    assert sd[0].wrap == gl_api.GL_CLAMP_TO_BORDER
+
+    let s = gl_api.mock_gl_new()
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.compile_graph(mut rt, graph, 640u32, 360u32, CompileGraphOpts.core_330())
+        assert rt.mrt_truncated_passes == 0u32
+        assert rt.mipmaps.shadow_depth_mask == 0x03u8
+        assert rt.mipmaps.shadow_color_mask == 0x03u8
+        assert (rt.mipmaps.colortex_mask & 0x05u16) == 0x05u16
+
+        // Geometry shader compiled via compile_program_geom with no obsolete warning.
+        let wi: u64 = 0u64
+        while wi < rt.warnings.len() {
+            assert !rt.warnings[wi].contains("vertex+fragment only")
+            wi += 1u64
+        }
+        let gb_idx: u64 = rt.find_pass("gbuffers_terrain") ?? 99u64
+        assert gb_idx < rt.pass_count()
+        assert rt.passes[gb_idx].upgraded_gsh.starts_with("#version 330 core")
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.CompileProgramGeom) == 1u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.CompileProgram) == 3u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.CreateFbo) == 0u64
+
+        // All 4 depth/shadow textures (depthtex0..1 + shadowtex0..1) allocated via create_depth_tex2d.
+        let d0: u32 = rt.pool.depthtex[0]
+        let d1: u32 = rt.pool.depthtex[1]
+        let st0: u32 = rt.pool.shadowtex[0]
+        let st1: u32 = rt.pool.shadowtex[1]
+        let depth_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut ms: gl_api.MockGlState| -> bool {
+            if ms.depth_textures.len() != 4u64 { return false }
+            let saw_d0: bool = false
+            let saw_d1: bool = false
+            let saw_s0: bool = false
+            let saw_s1: bool = false
+            let i: u64 = 0u64
+            while i < ms.depth_textures.len() {
+                let r: gl_api.MockDepthTexRecord = ms.depth_textures[i]
+                if r.tex == d0 && r.internal_fmt == gl_api.GL_DEPTH_COMPONENT32F && !r.linear { saw_d0 = true }
+                if r.tex == d1 && r.internal_fmt == gl_api.GL_DEPTH_COMPONENT32F && !r.linear { saw_d1 = true }
+                if r.tex == st0 && r.internal_fmt == gl_api.GL_DEPTH_COMPONENT32F && r.linear { saw_s0 = true }
+                if r.tex == st1 && r.internal_fmt == gl_api.GL_DEPTH_COMPONENT32F && r.linear { saw_s1 = true }
+                i += 1u64
+            }
+            let geom_ok: bool = ms.compiled_geom_programs.len() == 1u64
+                && ms.compiled_geom_programs[0].has_geom
+                && ms.compiled_geom_programs[0].gsh_len > 0u64
+            saw_d0 && saw_d1 && saw_s0 && saw_s1 && geom_ok
+        })
+        assert depth_ok
+
+        // Execute with bare MC 26.1.2 textures (main_fbo == 0, main_color/main_depth != 0).
+        let inputs: FrameInputs = FrameInputs.new(0u32)
+        inputs.main_color_tex = 500u32
+        inputs.main_depth_tex = 501u32
+        let frame: StdUniformFrame = StdUniformFrame.defaults()
+        let stats: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, frame, inputs)
+        assert rt.last_seeded_color && rt.last_seeded_depth
+        assert rt.pool.colortex0_fbo != 0u32
+        assert rt.pool.seed_src_fbo != 0u32
+        assert stats.scene_depth_blits >= 2u32
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.BlitColor) == 1u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.CreateFbo) == 0u64
+
+        // Verify per-buffer blends (slot 0 enabled SRC_ALPHA/ONE_MINUS_SRC_ALPHA, slot 2 disabled)
+        // and generated mipmaps (shadowtex0, shadowtex1, shadowcolor0, colortex0 from seed, colortex2 from composite).
+        let c0: u32 = rt.pool.main_tex[0]
+        let c2: u32 = rt.pool.main_tex[2]
+        let sc0: u32 = rt.pool.shadowcolor[0]
+        let exec_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut ms: gl_api.MockGlState| -> bool {
+            let b0: bool = false
+            let b2: bool = false
+            let i: u64 = 0u64
+            while i < ms.draw_buffer_blends.len() {
+                let r: gl_api.MockDrawBufferBlendRecord = ms.draw_buffer_blends[i]
+                if r.buf_slot == 0u32 && r.enabled && r.src_rgb == gl_api.GL_SRC_ALPHA && r.dst_rgb == gl_api.GL_ONE_MINUS_SRC_ALPHA {
+                    b0 = true
+                }
+                if r.buf_slot == 2u32 && !r.enabled {
+                    b2 = true
+                }
+                i += 1u64
+            }
+            let mips: [u32] = ms.generated_mipmaps.view_of()
+            b0 && b2 && ms.draw_buffer_blends.len() == 2u64
+                && pgr_t_has_u32(mips, st0)
+                && pgr_t_has_u32(mips, st1)
+                && pgr_t_has_u32(mips, sc0)
+                && pgr_t_has_u32(mips, c0)
+                && pgr_t_has_u32(mips, c2)
+        })
+        assert exec_ok
+
+        // When host_geometry_rendered == true, execute_frame skips host seed blit.
+        let bc_before: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.BlitColor)
+        let inputs_host: FrameInputs = FrameInputs.new(0u32)
+        inputs_host.main_color_tex = 500u32
+        inputs_host.main_depth_tex = 501u32
+        inputs_host.host_geometry_rendered = true
+        let _ = PassGraphRuntime.execute_frame(mut rt, frame, inputs_host)
+        assert !rt.last_seeded_color && !rt.last_seeded_depth
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.BlitColor) == bc_before
+
+        // Destroy cleans up all FBOs (including colortex0_fbo and seed_src_fbo), depth textures, and programs.
+        PassGraphRuntime.destroy(mut rt)
+        assert rt.pool.colortex0_fbo == 0u32 && rt.pool.seed_src_fbo == 0u32
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+
+    // Injected compile failure on a geometry pass rolls back cleanly with zero leaked handles.
+    let sf = gl_api.mock_gl_new()
+    let rtf: PassGraphRuntime = PassGraphRuntime.new()
+    let gp_only: glsl.ShaderPass = pgr_t_make_pass_src("gbuffers_terrain", .Gbuffers, min_vsh, gb_fsh, [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8, 0u16, 0x01u16, 0u16, 0u8, 0u8)
+    gp_only.geometry_path = .Some("shaders/gbuffers_terrain.gsh")
+    gp_only.geometry_src = .Some(gsh)
+    let gp_vec: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    gp_vec.push(move gp_only)
+    let gf: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move gp_vec,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.ShaderProps.new(),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x01u16,
+        any_flipped_mask: 0u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+    // Compile allocates fs_vao, std_ubo, spcf, sraw (4 handles) before compile_program_geom (5th).
+    provide { gl_api.MockGlDispatch(sf) } {
+        let _: bool = PassGraphRuntime.compile_graph(mut rtf, gf, 320u32, 240u32, CompileGraphOpts.core_330())
+        PassGraphRuntime.destroy(mut rtf)
+        gl_api.mock_gl_fail_next_alloc(sf)
+        assert !PassGraphRuntime.compile_graph(mut rtf, gf, 320u32, 240u32, CompileGraphOpts.core_330())
+        assert !rtf.compiled
     }
     assert gl_api.mock_gl_is_clean(sf)
     gl_api.mock_gl_close(move sf)

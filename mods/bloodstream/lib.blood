@@ -146,6 +146,8 @@ pub struct BloodstreamState {
     priv has_valid_trans_prev: bool
     priv last_trans_w: i32
     priv last_trans_h: i32
+    priv last_host_zip_cfg: str
+    priv last_host_zip_prof_cfg: str
 }
 
 /// Creates a fresh `BloodstreamState` initialized to preset `0` (`Off`),
@@ -205,6 +207,8 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         has_valid_trans_prev: false,
         last_trans_w: 0i32,
         last_trans_h: 0i32,
+        last_host_zip_cfg: "",
+        last_host_zip_prof_cfg: "",
     }
 }
 
@@ -688,9 +692,169 @@ priv fn clear_hover_and_revert(mut st: BloodstreamState) {
     }
 }
 
+priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
+    let cfg_zip: str = marrow.Host.cfg("bloodstream.zip_pack", "").trim().clone()
+    if cfg_zip != st.last_host_zip_cfg {
+        st.last_host_zip_cfg = cfg_zip.clone()
+        let _: bool = apply_host_zip_config(mut st, cfg_zip)
+    }
+    let cfg_prof: str = marrow.Host.cfg("bloodstream.zip_profile", "").trim().clone()
+    if cfg_prof != st.last_host_zip_prof_cfg {
+        st.last_host_zip_prof_cfg = cfg_prof.clone()
+        if !cfg_prof.is_empty() && cfg_prof != st.zip_options.profile && is_safe_cfg_token(cfg_prof) {
+            ShaderPackOptions.set_profile(mut st.zip_options, cfg_prof)
+            if st.active_zip_pack.is_some() {
+                st.pending_zip_recompile = true
+            }
+        }
+    }
+}
+
+/// Looks up the active external `.zip` shaderpack's `mc_Entity` ID for a full block-state
+/// string (for example `"minecraft:oak_leaves[persistent=false]"`) via `glsl.FastBlockIdIndex`.
+pub fn lookup_mc_block_entity_id(st: BloodstreamState, state: str) -> Option<i32> {
+    match st.active_compiled_pack {
+        .Some(cp) => cp.block_index.lookup_state_str(state),
+        .None => .None,
+    }
+}
+
+/// Bakes a flat `[state_index] -> mc_Entity` lookup table over `states` from the active
+/// external `.zip` shaderpack's `FastBlockIdIndex`. Unmatched states receive `default_id`.
+pub fn bake_mc_block_entity_lut(st: BloodstreamState, states: [str], default_id: i32) -> Vec<i32> {
+    match st.active_compiled_pack {
+        .Some(cp) => cp.block_index.bake_state_lut(states, default_id),
+        .None => Vec.filled<i32>(states.len(), default_id),
+    }
+}
+
+/// Returns the evaluated boolean value of `if.<name>` from the active external `.zip`
+/// shaderpack's `shaders.properties`, or `.None` when absent.
+pub fn active_zip_condition(st: BloodstreamState, name: str) -> Option<bool> {
+    match st.active_compiled_pack {
+        .Some(cp) => cp.prop_conditions.get_cloned_str(name),
+        .None => .None,
+    }
+}
+
+/// Returns the number of validated custom texture descriptors parsed from the active
+/// external `.zip` shaderpack's `shaders.properties`.
+pub fn active_zip_custom_texture_count(st: BloodstreamState) -> u64 {
+    match st.active_compiled_pack {
+        .Some(cp) => cp.custom_textures.len(),
+        .None => 0u64,
+    }
+}
+
+priv fn read_zip_archive_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path.is_empty() || path.len() > 4096u64 {
+        return .None
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if bytes.len() == 0u64 || bytes.len() > glsl.MAX_ZIP_TOTAL_BYTES {
+        return .None
+    }
+    .Some(move bytes)
+}
+
+priv fn has_zip_extension(path: str) -> bool {
+    let raw: [u8] = path
+    if raw.len() < 4u64 {
+        return false
+    }
+    let n: u64 = raw.len()
+    raw[n - 4u64] == '.'
+        && ascii_lower_byte(raw[n - 3u64]) == 'z'
+        && ascii_lower_byte(raw[n - 2u64]) == 'i'
+        && ascii_lower_byte(raw[n - 1u64]) == 'p'
+}
+
+priv fn maybe_activate_pending_zip_gpu(
+    mut st: BloodstreamState,
+    frame_bytes: [u8],
+    vw: u32,
+    vh: u32,
+) needs { gl_api.GlDispatch, std.sys.Fs } {
+    if !gl_api.GlDispatch.ready() {
+        return
+    }
+    let has_dim: bool = frame_bytes.len() >= wire.HF_DIMENSION_ID + 4u64
+    let frame_dim: i32 = if has_dim { wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID) } else { 0i32 }
+    let target_ver: u16 = clamp_target_version(st.zip_target_version)
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.for_version(target_ver)
+    let opts: ShaderPackOptions = ShaderPackOptions.cloned(st.zip_options)
+
+    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        let target_id: str = st.zip_packs[zidx.to_u64()].id.clone()
+        let target_name: str = st.zip_packs[zidx.to_u64()].name.clone()
+        let target_path: str = st.zip_packs[zidx.to_u64()].path.clone()
+        let pack_dim: i32 = st.zip_packs[zidx.to_u64()].dim_id
+        let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { pack_dim }
+        let needs_init: bool = !st.pass_rt.ready || st.pass_rt.pack_id != target_id || st.pending_zip_recompile
+        if !needs_init {
+            return
+        }
+        if !st.pending_zip_recompile && st.active_compiled_pack is .Some(cp) && cp.meta.id == target_id {
+            if PassGraphRuntime.init(mut st.pass_rt, cp, vw, vh) is .Err(diag) {
+                quarantine_to_off_gpu(mut st, format_stage_diagnostic(diag))
+            }
+            return
+        }
+        if target_path.is_empty() {
+            quarantine_to_off_gpu(mut st, "external shaderpack has no archive path: ${target_id}")
+            return
+        }
+        match read_zip_archive_bounded(target_path) {
+            .Some(zbytes) => {
+                let _ = activate_zip_pack_gpu(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+            },
+            .None => {
+                quarantine_to_off_gpu(mut st, "failed to read shaderpack archive: ${target_path}")
+            },
+        }
+        return
+    }
+
+    if st.active_zip_pack.is_none() && st.active_pack == 0u32 && !st.pending_zip_pack_id.is_empty() {
+        let pid: str = st.pending_zip_pack_id.clone()
+        if find_zip_pack(st, pid) is .Some(zidx) {
+            let _: bool = select_zip_pack(mut st, zidx, true)
+            let target_name: str = st.zip_packs[zidx.to_u64()].name.clone()
+            let target_path: str = st.zip_packs[zidx.to_u64()].path.clone()
+            let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { st.zip_packs[zidx.to_u64()].dim_id }
+            if !target_path.is_empty() {
+                match read_zip_archive_bounded(target_path) {
+                    .Some(zbytes) => {
+                        let _ = activate_zip_pack_gpu(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+                    },
+                    .None => {
+                        quarantine_to_off_gpu(mut st, "failed to read shaderpack archive: ${target_path}")
+                    },
+                }
+            }
+        } else if has_zip_extension(pid) {
+            let dim_id: i32 = if has_dim { frame_dim } else { 0i32 }
+            match read_zip_archive_bounded(pid) {
+                .Some(zbytes) => {
+                    let _ = activate_zip_pack_gpu(mut st, "", pid, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+                },
+                .None => {
+                    quarantine_to_off_gpu(mut st, "failed to read shaderpack archive: ${pid}")
+                },
+            }
+        }
+    }
+}
+
 /// Handles `KEY_B` drawer toggle, `KEY_ESCAPE` dismissal, uncommitted hover-preview
-/// reversion on close, cursor grab synchronization, and active transition stepping.
+/// reversion on close, cursor grab synchronization, host zip-pack config sync, and
+/// active transition stepping.
 pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
+    sync_host_zip_config(mut st)
     if marrow.Host.tapped(marrow.KEY_B) {
         st.drawer_open = !st.drawer_open
         if !st.drawer_open {
@@ -770,6 +934,24 @@ pub fn on_world_post(
         st.active_compiled_pack = .None
     }
 
+    let fb_w: u32 = if g.width > 0i32 {
+        g.width.to_u32()
+    } else if frame_bytes.len() >= wire.HF_FB_WIDTH + 4u64 && wire.get_i32_le(frame_bytes, wire.HF_FB_WIDTH) > 0i32 {
+        wire.get_i32_le(frame_bytes, wire.HF_FB_WIDTH).to_u32()
+    } else {
+        1280u32
+    }
+    let fb_h: u32 = if g.height > 0i32 {
+        g.height.to_u32()
+    } else if frame_bytes.len() >= wire.HF_FB_HEIGHT + 4u64 && wire.get_i32_le(frame_bytes, wire.HF_FB_HEIGHT) > 0i32 {
+        wire.get_i32_le(frame_bytes, wire.HF_FB_HEIGHT).to_u32()
+    } else {
+        720u32
+    }
+    if st.active_zip_pack.is_some() || !st.pending_zip_pack_id.is_empty() {
+        maybe_activate_pending_zip_gpu(mut st, frame_bytes, fb_w, fb_h)
+    }
+
     if active_source_kind(st) == .ExternalZipPack && st.pass_rt.ready {
         st.trans_needs_capture = false
         if g.width > 0i32 && g.height > 0i32 {
@@ -789,7 +971,9 @@ pub fn on_world_post(
             }
         }
         let uniforms: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame_bytes, st.pass_rt.view_w, st.pass_rt.view_h)
-        if !PassGraphRuntime.execute(mut st.pass_rt, uniforms, main_fbo) {
+        let uses_wrap_zip: bool = main_fbo == 0u32 && main_color != 0u32
+        let target_fbo_zip: u32 = if uses_wrap_zip && g.wrap_fbo != 0u32 { g.wrap_fbo } else { main_fbo }
+        if !PassGraphRuntime.execute_with_targets(mut st.pass_rt, uniforms, target_fbo_zip, main_color, main_depth, false) {
             let err_msg: str = if st.pass_rt.last_error.is_empty() {
                 "external shaderpack pass execution failed"
             } else {
@@ -1060,6 +1244,7 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
             if marrow.Ui.button("bloodstream.pack.${slug}", label, row_rect) {
                 select_pack_logical(mut st, entry_idx, true, false)
                 persist_pack_cfg(entry_idx, st.transition_mode == TRANS_INSTANT)
+                st.last_host_zip_cfg = ""
                 st.hover_pack = entry_idx.to_i32()
                 st.hover_dwell_sec = 0.0f32
                 st.last_hover_preview = entry_idx.to_i32()
@@ -1075,6 +1260,8 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
             if marrow.Ui.button("bloodstream.pack.zip.${zslug}", "${prefix}${zname} [ZIP]", row_rect) {
                 let _: bool = select_zip_pack(mut st, zidx, true)
                 persist_zip_cfg(st, zidx)
+                st.last_host_zip_cfg = zslug.clone()
+                st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
                 st.hover_pack = -1i32
                 st.hover_dwell_sec = 0.0f32
                 st.last_hover_preview = -1i32
@@ -1126,6 +1313,7 @@ priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow
             st.pending_zip_recompile = true
             st.dirty_config = true
             marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
+            st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
         }
         y += ui.ROW_H + 2.0f32
     }
@@ -1298,6 +1486,7 @@ priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marro
 /// Renders the unified right-docked `B` drawer (`Packs` · `Knobs` ·
 /// `FX` · `Mods`) via `marrow.Ui` while `st.drawer_open` is `true`.
 pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.Gpu } {
+    sync_host_zip_config(mut st)
     if !st.drawer_open {
         return
     }
@@ -1555,6 +1744,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
             if clicked {
                 select_pack_logical(mut st, entry_idx, true, false)
                 persist_pack_cfg(entry_idx, st.transition_mode == TRANS_INSTANT)
+                st.last_host_zip_cfg = ""
                 st.hover_pack = entry_idx.to_i32()
                 st.hover_dwell_sec = 0.0f32
                 st.last_hover_preview = entry_idx.to_i32()
@@ -1581,6 +1771,8 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
             if clicked {
                 let _: bool = select_zip_pack(mut st, zidx, true)
                 persist_zip_cfg(st, zidx)
+                st.last_host_zip_cfg = zslug.clone()
+                st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
                 st.hover_pack = -1i32
                 st.hover_dwell_sec = 0.0f32
                 st.last_hover_preview = -1i32
@@ -1637,6 +1829,7 @@ priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: 
             st.pending_zip_recompile = true
             st.dirty_config = true
             marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
+            st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
         }
         y += ctrl_h + s * 2.0f32
     }
@@ -1794,6 +1987,7 @@ priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: 
 /// Renders the embedded `Mods` tab directly via `probe.render_mods_tab_ui` and
 /// returns `None` (reserved for external `marrow.Ui` fallback callers).
 pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marrow.Rect> needs { marrow.Host, marrow.Gpu } {
+    sync_host_zip_config(mut st)
     if !st.drawer_open {
         return .None
     }
@@ -1960,4 +2154,223 @@ pub fn destroy(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
     st.has_valid_trans_prev = false
     st.last_trans_w = 0i32
     st.last_trans_h = 0i32
+    st.last_host_zip_cfg = ""
+    st.last_host_zip_prof_cfg = ""
+}
+
+// ---------------------------------------------------------------------------
+// SDK v2 stateful lifecycle helpers and 0-argument hook entrypoints
+// Matching `mods/bloodstream/marrow.blood` (`caps: [.Render, .WorldRead, .Input, .Hud]`,
+// `hooks: [.Init, .Shutdown, .Resize, .FrameBegin, .WorldPost, .Hud2d, .ClientTick]`).
+// ---------------------------------------------------------------------------
+
+priv const V2_COL_PANEL_BG: u32 = 0x100A12D8u32
+priv const V2_COL_PANEL_BORDER: u32 = 0x3A3F4BFFu32
+priv const V2_COL_TEXT: u32 = 0xFAFAFAFFu32
+priv const V2_COL_TEXT_SEC: u32 = 0xB4BAC8FFu32
+priv const V2_COL_ACCENT: u32 = 0xDC2626FFu32
+
+priv fn v2_bs_surface(fill: u32, border: u32) -> marrow.SurfaceStyle {
+    marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: fill
+        rgba1: border
+        radius_px: 0u8
+        border_half_px: if border != 0u32 { 2u8 } else { 0u8 }
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: if border != 0u32 { marrow.SURF_FLAG_BORDER } else { 0u8 }
+    }
+}
+
+/// Explicit state bundle pairing `BloodstreamState` with SDK v2 edge-detection and
+/// lifecycle counters (zero global mutable state).
+pub struct BloodstreamV2State {
+    /// Core Bloodstream preset, external `.zip` catalog, and drawer state.
+    pub bs: BloodstreamState
+    /// Whether `KEY_B` was held on the previous SDK v2 client tick.
+    pub prev_key_b: bool
+    /// Whether `KEY_ESCAPE` was held on the previous SDK v2 client tick.
+    pub prev_key_esc: bool
+    /// `true` between `init_v2` and `shutdown_v2`.
+    pub initialized: bool
+    /// Last logical viewport width observed in `resize_v2`.
+    pub last_view_w: u32
+    /// Last logical viewport height observed in `resize_v2`.
+    pub last_view_h: u32
+    /// Last tick counter observed in `client_tick_v2`.
+    pub last_tick: u64
+    /// Total frames observed in `frame_begin_v2`.
+    pub frame_count: u64
+    /// Total world-post hooks observed in `world_post_v2`.
+    pub world_posts: u64
+}
+
+/// Creates a fresh `BloodstreamV2State` initialized to `Off` with a closed drawer.
+pub fn BloodstreamV2State.new() -> BloodstreamV2State {
+    BloodstreamV2State {
+        bs: BloodstreamState.new(),
+        prev_key_b: false,
+        prev_key_esc: false,
+        initialized: false,
+        last_view_w: 0u32,
+        last_view_h: 0u32,
+        last_tick: 0u64,
+        frame_count: 0u64,
+        world_posts: 0u64,
+    }
+}
+
+/// Stateful SDK v2 `.Init` handler: marks `st` initialized and logs the active Minecraft version.
+pub fn init_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
+    st.initialized = true
+    st.last_tick = marrow.Core.tick()
+    let mc: u32 = marrow.Core.mc_code()
+    marrow.Core.log(.Info, "bloodstream: initialized (mc=${mc})")
+}
+
+/// Stateful SDK v2 `.Shutdown` handler: closes the drawer, reverts uncommitted hover
+/// preview, and clears `initialized`.
+pub fn shutdown_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
+    st.bs.drawer_open = false
+    clear_hover_and_revert(mut st.bs)
+    st.initialized = false
+    marrow.Core.log(.Info, "bloodstream: shutdown")
+}
+
+/// Stateful SDK v2 `.Resize` handler: captures the new viewport size and invalidates
+/// any cached transition frame capture so wipes do not sample stale dimensions.
+pub fn resize_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2 } {
+    let vp: (f32, f32) = marrow.UiV2.viewport()
+    let w: u32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 { std.f32.floor(vp.0).to_u32() } else { 0u32 }
+    let h: u32 = if std.f32.is_finite(vp.1) && vp.1 > 0.0f32 { std.f32.floor(vp.1).to_u32() } else { 0u32 }
+    if w != st.last_view_w || h != st.last_view_h {
+        st.last_view_w = w
+        st.last_view_h = h
+        st.bs.has_valid_trans_prev = false
+    }
+    let _ = marrow.Core.tick()
+}
+
+/// Stateful SDK v2 `.FrameBegin` handler: advances frame counters and samples `dt`.
+pub fn frame_begin_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.Input } {
+    st.frame_count += 1u64
+    let _ = marrow.Core.dt()
+    let _ = marrow.Input.mods_mask()
+}
+
+/// Stateful SDK v2 `.WorldPost` handler: records the post-world hook invocation and
+/// steps any active transition sweep if not yet stepped this tick.
+pub fn world_post_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core } {
+    st.world_posts += 1u64
+    let dt: f32 = marrow.Core.dt()
+    let tick: u64 = marrow.Core.tick()
+    if st.bs.transition.active && std.f32.is_finite(dt) && dt > 0.0f32 && st.bs.last_stepped_frame != tick {
+        st.bs.trans_progress = gpu.step_transition(mut st.bs.transition, dt)
+        st.bs.last_stepped_frame = tick
+    }
+    st.world_posts
+}
+
+/// Stateful SDK v2 `.ClientTick` handler: toggles the drawer on `KEY_B` rising edge,
+/// dismisses on `KEY_ESCAPE`, steps transitions, and returns the current tick.
+pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, marrow.Input } {
+    let b_down: bool = marrow.Input.key_down(marrow.KEY_B)
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let b_tapped: bool = b_down && !st.prev_key_b
+    let esc_tapped: bool = esc_down && !st.prev_key_esc
+    st.prev_key_b = b_down
+    st.prev_key_esc = esc_down
+    if b_tapped {
+        st.bs.drawer_open = !st.bs.drawer_open
+        if !st.bs.drawer_open {
+            clear_hover_and_revert(mut st.bs)
+        }
+    } else if st.bs.drawer_open && esc_tapped {
+        st.bs.drawer_open = false
+        clear_hover_and_revert(mut st.bs)
+    }
+    let dt: f32 = marrow.Core.dt()
+    let tick: u64 = marrow.Core.tick()
+    if st.bs.transition.active && std.f32.is_finite(dt) && dt > 0.0f32 && st.bs.last_stepped_frame != tick {
+        st.bs.trans_progress = gpu.step_transition(mut st.bs.transition, dt)
+        st.bs.last_stepped_frame = tick
+    }
+    st.last_tick = tick
+    tick
+}
+
+/// Stateful SDK v2 `.Hud2d` handler: draws a crisp integer-grid Minecraft-native
+/// Bloodstream status plate via `marrow.UiV2` when `st.bs.drawer_open` is `true`.
+pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    if !st.bs.drawer_open {
+        return
+    }
+    let vp: (f32, f32) = marrow.UiV2.viewport()
+    let vw: f32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 { vp.0 } else { DEFAULT_VIEW_W }
+    let pw: f32 = 184.0f32
+    let ph: f32 = 64.0f32
+    let px: f32 = if vw > pw + 10.0f32 { std.f32.floor(vw - pw - 10.0f32) } else { 10.0f32 }
+    let py: f32 = 10.0f32
+    let panel_r: marrow.Rect = marrow.rect(px, py, pw, ph)
+    let _ = marrow.Input.mouse_pos()
+    marrow.UiV2.surface(panel_r, v2_bs_surface(V2_COL_PANEL_BG, V2_COL_PANEL_BORDER))
+    marrow.UiV2.surface(marrow.rect(px, py, pw, 2.0f32), v2_bs_surface(V2_COL_ACCENT, 0u32))
+    let summary: BloodstreamPackSummary = pack_summary(st.bs)
+    let zcount: u32 = zip_pack_count(st.bs)
+    let kind_lbl: str = pack_source_kind_label(summary.source_kind)
+    marrow.UiV2.glyph_run("bloodstream.v2.title", "Bloodstream", px + 8.0f32, py + 8.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("bloodstream.v2.hint", "B", px + pw - 14.0f32, py + 8.0f32, 0u8, 1.0f32, V2_COL_TEXT_SEC, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("bloodstream.v2.active", "Active: ${summary.name}", px + 8.0f32, py + 24.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("bloodstream.v2.meta", "${kind_lbl} | ${zcount} zip", px + 8.0f32, py + 40.0f32, 0u8, 1.0f32, V2_COL_TEXT_SEC, marrow.GLYPH_FLAG_SHADOW)
+    let _ = marrow.Core.tick()
+    marrow.UiV2.r#region("bloodstream.v2.drawer", panel_r, true)
+}
+
+/// Standalone 0-argument `.Init` entrypoint matching `mods/bloodstream/marrow.blood`.
+pub fn on_init() needs { marrow.Core } {
+    let st: BloodstreamV2State = BloodstreamV2State.new()
+    init_v2(mut st)
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint matching `mods/bloodstream/marrow.blood`.
+pub fn on_shutdown() needs { marrow.Core } {
+    let st: BloodstreamV2State = BloodstreamV2State.new()
+    shutdown_v2(mut st)
+}
+
+/// Standalone 0-argument `.Resize` entrypoint matching `mods/bloodstream/marrow.blood`.
+pub fn on_resize() needs { marrow.Core, marrow.UiV2 } {
+    let st: BloodstreamV2State = BloodstreamV2State.new()
+    resize_v2(mut st)
+}
+
+/// Standalone 0-argument `.FrameBegin` entrypoint matching `mods/bloodstream/marrow.blood`.
+pub fn on_frame_begin() needs { marrow.Core, marrow.Input } {
+    let st: BloodstreamV2State = BloodstreamV2State.new()
+    frame_begin_v2(mut st)
+}
+
+/// Standalone 0-argument `.WorldPost` body for SDK v2 (rename to `on_world_post` once
+/// `packages/runtime` no longer calls legacy `on_world_post(mut st, mut g, ...)`).
+pub fn on_world_post_v2() -> u64 needs { marrow.Core } {
+    let st: BloodstreamV2State = BloodstreamV2State.new()
+    world_post_v2(mut st)
+}
+
+/// Standalone 0-argument `.Hud2d` entrypoint matching `mods/bloodstream/marrow.blood`.
+/// Renders the integer-grid Bloodstream status plate while `KEY_B` is held.
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    if !marrow.Input.key_down(marrow.KEY_B) {
+        return
+    }
+    let st: BloodstreamV2State = BloodstreamV2State.new()
+    st.bs.drawer_open = true
+    hud_2d_v2(mut st)
+}
+
+/// Standalone 0-argument `.ClientTick` entrypoint matching `mods/bloodstream/marrow.blood`.
+pub fn on_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
+    let st: BloodstreamV2State = BloodstreamV2State.new()
+    client_tick_v2(mut st)
 }

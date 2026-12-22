@@ -57,6 +57,8 @@ pub struct CompiledPassGpu {
     pub target_h: u32
     /// Optional per-pass blend state override.
     pub blend: Option<glsl.PassBlend>
+    /// Resolved per-draw-buffer blend overrides from `blend.<pass>.colortexN`.
+    pub buffer_blends: Vec<gpu.BufferBlendSlot>
     /// Stripped `layout(binding = N)` entries applied to `program` after linking.
     pub applied_bindings: Vec<StrippedBinding>
     /// Cached link-time sampler uniform locations and UBO block indices applied to `program`.
@@ -95,6 +97,16 @@ pub struct PassGraphRuntime {
     pub shadow_sampler_pcf: u32
     /// Raw-depth shadow sampler object (`GL_NONE`, `0` before init or after destroy).
     pub shadow_sampler_raw: u32
+    /// Parsed mipmap generation bitmasks for color and shadow render targets.
+    pub mipmaps: gpu.MipmapConfig
+    /// `true` when the most recent `execute_with_targets` seeded `colortex0` from host color.
+    pub last_seeded_color: bool
+    /// `true` when the most recent `execute_with_targets` seeded `depthtex0` from host depth.
+    pub last_seeded_depth: bool
+    /// `true` when the host signaled it already bound/rendered `.Shadow` this frame.
+    priv host_shadow_bound: bool
+    /// `true` when the host signaled it already bound/rendered `.Gbuffers` this frame.
+    priv host_gbuffers_bound: bool
     /// Compiled GPU pass descriptors in topological execution order.
     pub passes: Vec<CompiledPassGpu>
     /// Number of passes whose draw-buffer count exceeded `8` MRT slots.
@@ -120,6 +132,11 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         fs_vao: 0u32,
         shadow_sampler_pcf: 0u32,
         shadow_sampler_raw: 0u32,
+        mipmaps: gpu.MipmapConfig.empty(),
+        last_seeded_color: false,
+        last_seeded_depth: false,
+        host_shadow_bound: false,
+        host_gbuffers_bound: false,
         passes: Vec.new<CompiledPassGpu>(),
         truncated_mrt_passes: 0u32,
         last_passes_executed: 0u32,
@@ -156,6 +173,11 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.view_h = 0u32
     rt.alloc_plan = gpu.TargetAllocPlan.empty()
     rt.fs_vao = 0u32
+    rt.mipmaps = gpu.MipmapConfig.empty()
+    rt.last_seeded_color = false
+    rt.last_seeded_depth = false
+    rt.host_shadow_bound = false
+    rt.host_gbuffers_bound = false
     rt.passes = Vec.new<CompiledPassGpu>()
     rt.truncated_mrt_passes = 0u32
     rt.last_passes_executed = 0u32
@@ -212,10 +234,22 @@ priv fn parse_gl_log_line_loc(line: str) -> Option<(u32, u32)> {
 /// NVIDIA (`<id>(<line>) : error ...`), and unlocated linker diagnostics.
 pub fn parse_gl_info_log_diagnostic(up: UpgradedPass, raw_log: str) -> StageDiagnostic {
     let trimmed_all: str = raw_log.trim()
-    let is_vertex: bool = contains_icase(trimmed_all, "vertex shader")
-        || (contains_icase(trimmed_all, "vertex") && !contains_icase(trimmed_all, "fragment"))
-    let shader_kind: str = if is_vertex { "vertex" } else { "fragment" }
-    let fallback_file: str = if is_vertex { up.vertex.file_path.clone() } else { up.fragment.file_path.clone() }
+    let has_geom: bool = up.geometry.is_some()
+    let is_geom: bool = has_geom && (contains_icase(trimmed_all, "geometry shader")
+        || (contains_icase(trimmed_all, "geometry") && !contains_icase(trimmed_all, "fragment") && !contains_icase(trimmed_all, "vertex")))
+    let is_vertex: bool = !is_geom && (contains_icase(trimmed_all, "vertex shader")
+        || (contains_icase(trimmed_all, "vertex") && !contains_icase(trimmed_all, "fragment")))
+    let shader_kind: str = if is_geom { "geometry" } else if is_vertex { "vertex" } else { "fragment" }
+    let fallback_file: str = if is_geom {
+        match up.geometry {
+            .Some(gs) => gs.file_path.clone(),
+            .None => up.fragment.file_path.clone(),
+        }
+    } else if is_vertex {
+        up.vertex.file_path.clone()
+    } else {
+        up.fragment.file_path.clone()
+    }
 
     if trimmed_all.is_empty() {
         return StageDiagnostic {
@@ -281,7 +315,12 @@ pub fn parse_gl_info_log_diagnostic(up: UpgradedPass, raw_log: str) -> StageDiag
     let resolved_line: u32 = 0u32
     if final_loc is .Some(pair) {
         resolved_line = pair.1
-        resolved_file = if is_vertex {
+        resolved_file = if is_geom {
+            match up.geometry {
+                .Some(gs) => resolve_line_table(gs.file_table.view_of(), pair.0, fallback_file),
+                .None => fallback_file.clone(),
+            }
+        } else if is_vertex {
             resolve_line_table(up.vertex.file_table.view_of(), pair.0, fallback_file)
         } else {
             resolve_line_table(up.fragment.file_table.view_of(), pair.0, fallback_file)
@@ -298,10 +337,27 @@ pub fn parse_gl_info_log_diagnostic(up: UpgradedPass, raw_log: str) -> StageDiag
 }
 
 priv fn shadowtex_index_for_name(name: str) -> Option<u8> {
-    if name == "shadowtex0" || name == "shadow" || name == "watershadow" {
-        .Some(0u8)
-    } else if name == "shadowtex1" {
-        .Some(1u8)
+    if glsl.lookup_std_uniform(name) is .Some(uid) {
+        if uid == glsl.STD_UID_SHADOWTEX0 {
+            return .Some(0u8)
+        } else if uid == glsl.STD_UID_SHADOWTEX0 + 1u16 {
+            return .Some(1u8)
+        }
+    }
+    .None
+}
+
+priv fn std_sampler_unit_for_name(name: str) -> Option<u32> {
+    let uid: u16 = match glsl.lookup_std_uniform(name) {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    if uid >= glsl.STD_UID_COLORTEX0 && uid < glsl.STD_UID_COLORTEX0 + 16u16 {
+        .Some((uid - glsl.STD_UID_COLORTEX0).to_u32())
+    } else if uid >= glsl.STD_UID_DEPTHTEX0 && uid < glsl.STD_UID_DEPTHTEX0 + 3u16 {
+        .Some(UNIT_DEPTHTEX_BASE + (uid - glsl.STD_UID_DEPTHTEX0).to_u32())
+    } else if uid >= glsl.STD_UID_SHADOWCOLOR0 && uid < glsl.STD_UID_SHADOWCOLOR0 + 2u16 {
+        .Some(UNIT_SHADOWCOLOR_BASE + (uid - glsl.STD_UID_SHADOWCOLOR0).to_u32())
     } else {
         .None
     }
@@ -443,6 +499,8 @@ priv fn apply_program_bindings(
                 }
                 push_cached_sampler(prog, dname, unit, is_pcf, mut cached_out)
             }
+        } else if std_sampler_unit_for_name(dname) is .Some(unit) {
+            push_cached_sampler(prog, dname, unit, false, mut cached_out)
         }
         di_dec += 1u64
     }
@@ -613,7 +671,11 @@ pub fn PassGraphRuntime.init(
 
     let alloc_plan: gpu.TargetAllocPlan = gpu.compute_allocation_plan(pack.graph, view_w, view_h)
     ensure_feedback_alt_targets(mut alloc_plan, pack.passes)
-    if !gpu.TargetPool.allocate_gpu(mut rt.pool, alloc_plan) {
+    if !gpu.TargetPool.allocate_gpu_with_depth_opts(
+        mut rt.pool,
+        alloc_plan,
+        gpu.ShadowDescOpts { use_depth32f: false, hardware_pcf: pack.graph.consts.shadow_hardware_filtering },
+    ) {
         return fail_rt_init(mut rt, StageDiagnostic {
             stage: "",
             shader_kind: "runtime",
@@ -648,27 +710,26 @@ pub fn PassGraphRuntime.init(
     rt.shadow_sampler_pcf = spcf
     rt.shadow_sampler_raw = sraw
 
+    let mipmaps: gpu.MipmapConfig = gpu.scan_mipmap_directives(pack.graph)
     let default_shadow_pcf: bool = pack.graph.consts.shadow_hardware_filtering
     let declared_buf: Vec<gpu.DeclaredSampler> = Vec.new<gpu.DeclaredSampler>()
     let truncated_mrt: u32 = 0u32
     let pi: u64 = 0u64
     while pi < pack.passes.len() {
-        if pack.passes[pi].geometry is .Some(gs) {
-            return fail_rt_init(mut rt, StageDiagnostic {
-                stage: pack.passes[pi].stage.clone(),
-                shader_kind: "geometry",
-                file: gs.file_path.clone(),
-                line: 0u32,
-                message: "geometry shader stage is not yet supported by GlDispatch",
-            })
-        }
-
         let err_buf: [u8; 2048] = [0u8; 2048]
-        let prog: u32 = gl_api.GlDispatch.compile_program(
-            pack.passes[pi].vertex.source,
-            pack.passes[pi].fragment.source,
-            mut err_buf,
-        )
+        let prog: u32 = match pack.passes[pi].geometry {
+            .Some(gs) if !gs.source.is_empty() => gl_api.GlDispatch.compile_program_geom(
+                pack.passes[pi].vertex.source,
+                gs.source,
+                pack.passes[pi].fragment.source,
+                mut err_buf,
+            ),
+            _ => gl_api.GlDispatch.compile_program(
+                pack.passes[pi].vertex.source,
+                pack.passes[pi].fragment.source,
+                mut err_buf,
+            ),
+        }
         if prog == 0u32 {
             let raw_log: str = cstr_bytes_to_str(err_buf)
             let diag: StageDiagnostic = parse_gl_info_log_diagnostic(pack.passes[pi], raw_log)
@@ -677,6 +738,9 @@ pub fn PassGraphRuntime.init(
 
         declared_buf.clear()
         gpu.scan_declared_samplers(pack.passes[pi].vertex.source, mut declared_buf)
+        if pack.passes[pi].geometry is .Some(gs_scan) && !gs_scan.source.is_empty() {
+            gpu.scan_declared_samplers(gs_scan.source, mut declared_buf)
+        }
         gpu.scan_declared_samplers(pack.passes[pi].fragment.source, mut declared_buf)
 
         let bplan: gpu.PassBindingPlan = copy_pass_binding_plan(pack.passes[pi].bindings)
@@ -758,6 +822,11 @@ pub fn PassGraphRuntime.init(
             .Some(bl) => .Some(clone_pass_blend(bl)),
             .None => .None,
         }
+        let buf_blends: Vec<gpu.BufferBlendSlot> = gpu.collect_pass_buffer_blends(
+            pack.graph.props.blends.view_of(),
+            pack.passes[pi].stage,
+            bplan,
+        )
 
         rt.passes.push(CompiledPassGpu {
             stage: pack.passes[pi].stage.clone(),
@@ -770,6 +839,7 @@ pub fn PassGraphRuntime.init(
             target_w: tw,
             target_h: th,
             blend: move blend_opt,
+            buffer_blends: move buf_blends,
             applied_bindings: move stripped,
             cached_bindings: move cached_bindings,
             uniform_locs: move ucache,
@@ -787,6 +857,11 @@ pub fn PassGraphRuntime.init(
     rt.view_w = alloc_plan.view_w
     rt.view_h = alloc_plan.view_h
     rt.alloc_plan = move alloc_plan
+    rt.mipmaps = mipmaps
+    rt.last_seeded_color = false
+    rt.last_seeded_depth = false
+    rt.host_shadow_bound = false
+    rt.host_gbuffers_bound = false
     rt.truncated_mrt_passes = truncated_mrt
     rt.last_passes_executed = 0u32
     rt.frames_executed = 0u64
@@ -956,11 +1031,27 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
                     gl_api.GlDispatch.set_blend(0i32, 0u32, 0u32, 0u32, 0u32)
                 }
             }
+            if rt.passes[i].buffer_blends.len() > 0u64 {
+                gpu.apply_buffer_blends(rt.passes[i].buffer_blends.view_of())
+            }
             return true
         }
         i += 1u64
     }
     false
+}
+
+/// Records that the host directly bound and rendered `.Shadow` geometry passes for
+/// the current frame.
+pub fn PassGraphRuntime.mark_shadow_bound(mut rt: PassGraphRuntime) {
+    rt.host_shadow_bound = true
+}
+
+/// Records that the host directly bound and rendered `.Gbuffers` geometry passes for
+/// the current frame so `execute_with_targets` skips seeding `colortex0` and `depthtex0`
+/// from the host framebuffer.
+pub fn PassGraphRuntime.mark_gbuffers_bound(mut rt: PassGraphRuntime) {
+    rt.host_gbuffers_bound = true
 }
 
 /// Uploads `uniforms` into `IrisUniforms` and executes every fullscreen pass
@@ -974,6 +1065,22 @@ pub fn PassGraphRuntime.execute(
     uniforms: gpu.IrisUniformBlock,
     main_fbo: u32,
 ) -> bool needs { gl_api.GlDispatch } {
+    PassGraphRuntime.execute_with_targets(mut rt, uniforms, main_fbo, 0u32, 0u32, true)
+}
+
+/// Uploads `uniforms` into `IrisUniforms`, blits the host's live `main_color` and
+/// `main_depth` into `colortex0` and `depthtex0` before `.Deferred` / `.Composite` /
+/// `.Final` whenever geometry passes were not invoked directly by the host, generates
+/// configured shadow/colortex mipmaps, applies per-draw-buffer blend overrides, and
+/// executes every fullscreen pass inside a balanced `save_state` / `restore_state` firewall.
+pub fn PassGraphRuntime.execute_with_targets(
+    mut rt: PassGraphRuntime,
+    uniforms: gpu.IrisUniformBlock,
+    main_fbo: u32,
+    main_color: u32,
+    main_depth: u32,
+    host_geometry_bound: bool,
+) -> bool needs { gl_api.GlDispatch } {
     if !rt.ready || !gl_api.GlDispatch.ready() {
         return false
     }
@@ -985,6 +1092,11 @@ pub fn PassGraphRuntime.execute(
         return false
     }
 
+    let geom_done: bool = host_geometry_bound || rt.host_gbuffers_bound
+    rt.last_seeded_color = false
+    rt.last_seeded_depth = false
+    let did_shadow_mipmap: bool = false
+    let did_host_seed: bool = false
     let std_frame: gpu.StdUniformFrame = gpu.StdUniformFrame.from_iris(uniforms)
     let active_shadow_mask: u8 = 0u8
     let active_layout_units: Vec<u32> = Vec.new<u32>()
@@ -992,8 +1104,41 @@ pub fn PassGraphRuntime.execute(
     let i: u64 = 0u64
     while i < rt.passes.len() {
         if rt.passes[i].is_fullscreen {
+            let pkind: glsl.PassKind = rt.passes[i].kind
+            if !did_shadow_mipmap
+                && rt.pool.allocated_shadow_mask != 0u8
+                && (rt.mipmaps.shadow_depth_mask != 0u8 || rt.mipmaps.shadow_color_mask != 0u8)
+            {
+                let _: u32 = gpu.generate_shadow_mipmaps(rt.pool, rt.mipmaps)
+                did_shadow_mipmap = true
+            }
+            let is_post_gbuf: bool = pkind == .Deferred || pkind == .Composite || pkind == .Final
+            if !did_host_seed && !geom_done && is_post_gbuf
+                && (main_color != 0u32 || main_depth != 0u32 || main_fbo != 0u32)
+            {
+                let (sc, d_blits): (bool, u32) = gpu.TargetPool.seed_from_main(
+                    mut rt.pool,
+                    main_fbo,
+                    main_color,
+                    main_depth,
+                    rt.view_w,
+                    rt.view_h,
+                )
+                rt.last_seeded_color = sc
+                rt.last_seeded_depth = d_blits > 0u32
+                if sc {
+                    let _: bool = gpu.generate_colortex_mipmap(rt.pool, rt.mipmaps, 0u8, false)
+                }
+                did_host_seed = true
+            }
+
             let plan: gpu.PassBindingPlan = copy_pass_binding_plan(rt.passes[i].bindings)
-            let dst_fbo: u32 = if plan.writes_backbuffer { main_fbo } else { rt.passes[i].fbo }
+            let final_fbo: u32 = if main_fbo == 0u32 && main_color != 0u32 && rt.pool.seed_src_fbo != 0u32 {
+                rt.pool.seed_src_fbo
+            } else {
+                main_fbo
+            }
+            let dst_fbo: u32 = if plan.writes_backbuffer { final_fbo } else { rt.passes[i].fbo }
             gl_api.GlDispatch.bind_fbo(dst_fbo, rt.passes[i].target_w.to_i32(), rt.passes[i].target_h.to_i32())
             gpu.TargetPool.bind_pass_reads_gpu(rt.pool, plan, 0u32)
             bind_aux_pass_reads(
@@ -1009,22 +1154,41 @@ pub fn PassGraphRuntime.execute(
             )
             gl_api.GlDispatch.use_program(rt.passes[i].program)
             gpu.PassUniformCache.upload_frame(rt.passes[i].uniform_locs, std_frame)
-            let drew_blended: bool = false
-            if rt.passes[i].blend is .Some(bl) {
-                if bl.enabled {
-                    gl_api.GlDispatch.draw_fullscreen_blended(
-                        rt.fs_vao,
+            if rt.passes[i].buffer_blends.len() > 0u64 {
+                if rt.passes[i].blend is .Some(bl) && bl.enabled {
+                    gl_api.GlDispatch.set_blend(
+                        1i32,
                         bl.src_rgb.to_u32(),
                         bl.dst_rgb.to_u32(),
                         bl.src_alpha.to_u32(),
                         bl.dst_alpha.to_u32(),
                     )
-                    drew_blended = true
+                } else {
+                    gl_api.GlDispatch.set_blend(0i32, 0u32, 0u32, 0u32, 0u32)
+                }
+                gpu.apply_buffer_blends(rt.passes[i].buffer_blends.view_of())
+                gl_api.GlDispatch.draw_fullscreen(rt.fs_vao)
+            } else {
+                let drew_blended: bool = false
+                if rt.passes[i].blend is .Some(bl) {
+                    if bl.enabled {
+                        gl_api.GlDispatch.draw_fullscreen_blended(
+                            rt.fs_vao,
+                            bl.src_rgb.to_u32(),
+                            bl.dst_rgb.to_u32(),
+                            bl.src_alpha.to_u32(),
+                            bl.dst_alpha.to_u32(),
+                        )
+                        drew_blended = true
+                    }
+                }
+                if !drew_blended {
+                    gl_api.GlDispatch.set_blend(0i32, 0u32, 0u32, 0u32, 0u32)
+                    gl_api.GlDispatch.draw_fullscreen(rt.fs_vao)
                 }
             }
-            if !drew_blended {
-                gl_api.GlDispatch.set_blend(0i32, 0u32, 0u32, 0u32, 0u32)
-                gl_api.GlDispatch.draw_fullscreen(rt.fs_vao)
+            if !plan.writes_backbuffer {
+                let _: u32 = gpu.generate_pass_write_mipmaps(rt.pool, rt.mipmaps, plan)
             }
             executed += 1u32
         }
@@ -1033,6 +1197,8 @@ pub fn PassGraphRuntime.execute(
 
     unbind_active_shadow_samplers(mut active_shadow_mask, mut active_layout_units)
     gl_api.GlDispatch.use_program(0u32)
+    rt.host_shadow_bound = false
+    rt.host_gbuffers_bound = false
     rt.last_passes_executed = executed
     rt.frames_executed += 1u64
     true
@@ -1129,7 +1295,7 @@ pub fn quarantine_to_off_gpu(mut st: BloodstreamState, reason: str) needs { gl_a
 /// Compiles, upgrades, and initializes an external `.zip` shaderpack on `gl_api.GlDispatch`,
 /// updating `st.zip_packs` and `st.pass_rt` and selecting it as the active `.ExternalZipPack`.
 ///
-/// On any failure (archive decode, `#include`, profile, GLSL upgrade, geometry stage, GPU
+/// On any failure (archive decode, `#include`, profile, GLSL upgrade, custom texture, GPU
 /// program compile/link, or target/FBO allocation), releases all GPU handles, falls back
 /// cleanly to `Off`, records the exact formatted diagnostic in `st.last_pack_error`, and returns `.Err`.
 pub fn activate_zip_pack_gpu(
