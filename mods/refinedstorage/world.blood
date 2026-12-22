@@ -68,6 +68,21 @@ pub struct RsWorld {
     priv pending_reservations: Vec<PendingReservation>
     priv scratch_dispatch: Vec<(u64, i64)>
     priv scratch_avail: Vec<(u64, i64)>
+    priv crafter_inflight: Vec<CrafterInflight>
+    priv task_queue: Vec<u32>
+    priv max_concurrent_tasks: u32
+}
+
+/// Tracks one dispatched asynchronous processing step awaiting outputs on a specific Crafter.
+priv struct CrafterInflight {
+    /// Dense Crafter sidecar index (`0..nodes.crafter_node.len()`).
+    pub crafter_idx: u32
+    /// Owning autocraft task ID.
+    pub task_id: u32
+    /// Step index inside the owning task's `steps` vector.
+    pub step_idx: u32
+    /// Remaining guaranteed outputs `(key_bits, count)` still awaited from this step.
+    pub pending: Vec<(u64, i64)>
 }
 
 /// Creates a new empty, inactive `RsWorld`.
@@ -89,6 +104,9 @@ pub fn RsWorld.new() -> RsWorld {
         pending_reservations: Vec.new<PendingReservation>()
         scratch_dispatch: Vec.new<(u64, i64)>()
         scratch_avail: Vec.new<(u64, i64)>()
+        crafter_inflight: Vec.new<CrafterInflight>()
+        task_queue: Vec.new<u32>()
+        max_concurrent_tasks: 0u32
     }
 }
 
@@ -232,6 +250,44 @@ priv fn insert_into_disks_only(
     accepted
 }
 
+priv fn insert_no_void(
+    mut net: storage.StorageNetwork,
+    key: resource.ResourceKey,
+    amount: i64,
+) -> i64 {
+    if amount <= 0i64 || !resource.key_is_valid(key) {
+        return 0i64
+    }
+    let dn: u64 = net.disks.len()
+    let en: u64 = net.ext_sources.len()
+    let saved_d: Vec<bool> = Vec.with_capacity<bool>(dn)
+    let i: u64 = 0u64
+    while i < dn {
+        saved_d.push(net.disks[i].void_excess)
+        net.disks[i].void_excess = false
+        i += 1u64
+    }
+    let saved_e: Vec<bool> = Vec.with_capacity<bool>(en)
+    i = 0u64
+    while i < en {
+        saved_e.push(net.ext_sources[i].void_excess)
+        net.ext_sources[i].void_excess = false
+        i += 1u64
+    }
+    let acc: i64 = storage.StorageNetwork.insert(mut net, key, amount, false)
+    i = 0u64
+    while i < dn {
+        net.disks[i].void_excess = saved_d[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < en {
+        net.ext_sources[i].void_excess = saved_e[i]
+        i += 1u64
+    }
+    acc
+}
+
 priv fn insert_or_overflow(
     mut net: storage.StorageNetwork,
     mut overflow: Vec<(u64, i64)>,
@@ -242,6 +298,21 @@ priv fn insert_or_overflow(
         return
     }
     let acc: i64 = storage.StorageNetwork.insert(mut net, key, amount, false)
+    if acc < amount {
+        add_bag(mut overflow, key.bits, amount - acc)
+    }
+}
+
+priv fn insert_or_overflow_no_void(
+    mut net: storage.StorageNetwork,
+    mut overflow: Vec<(u64, i64)>,
+    key: resource.ResourceKey,
+    amount: i64,
+) {
+    if amount <= 0i64 || !resource.key_is_valid(key) {
+        return
+    }
+    let acc: i64 = insert_no_void(mut net, key, amount)
     if acc < amount {
         add_bag(mut overflow, key.bits, amount - acc)
     }
@@ -342,10 +413,16 @@ pub fn RsWorld.unmount_drive_disk(
     }
     arr[slot] = .None
     world.nodes.drive_slots[di] = arr
-    let dn: u64 = world.nodes.drive_slots.len()
+    shift_mounted_disk_indices(mut world.nodes, removed_idx)
+    RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
+    removed
+}
+
+priv fn shift_mounted_disk_indices(mut pool: RsNodePool, removed_idx: u32) {
+    let dn: u64 = pool.drive_slots.len()
     let d: u64 = 0u64
     while d < dn {
-        let cur: [Option<u32>; 8] = world.nodes.drive_slots[d]
+        let cur: [Option<u32>; 8] = pool.drive_slots[d]
         let s: u64 = 0u64
         while s < RS_DISK_DRIVE_SLOTS {
             if cur[s] is .Some(other) {
@@ -357,11 +434,302 @@ pub fn RsWorld.unmount_drive_disk(
             }
             s += 1u64
         }
-        world.nodes.drive_slots[d] = cur
+        pool.drive_slots[d] = cur
         d += 1u64
     }
+    let sn: u64 = pool.sblock_disk_idx.len()
+    let bi: u64 = 0u64
+    while bi < sn {
+        if pool.sblock_disk_idx[bi] is .Some(other) {
+            if other == removed_idx {
+                pool.sblock_disk_idx[bi] = .None
+            } else if other > removed_idx {
+                pool.sblock_disk_idx[bi] = .Some(other - 1u32)
+            }
+        }
+        bi += 1u64
+    }
+}
+
+/// Mounts `disk` into `world.storage` as the backing storage for the `StorageBlock` at `block_node_id`.
+///
+/// Returns `false` if `block_node_id` is not an alive `StorageBlock` or is already mounted.
+pub fn RsWorld.mount_storage_block(
+    mut world: RsWorld,
+    block_node_id: u32,
+    move disk: storage.StorageDisk,
+) -> bool {
+    let idx: u64 = block_node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || world.nodes.kinds[idx] != RsNodeKind.StorageBlock
+    {
+        return false
+    }
+    let sbi: u64 = world.nodes.payload_idx[idx].to_u64()
+    if sbi >= world.nodes.sblock_disk_idx.len() || world.nodes.sblock_disk_idx[sbi].is_some() {
+        return false
+    }
+    let assigned: u32 = storage.StorageNetwork.mount_disk(mut world.storage, move disk)
+    let disk_idx_u64: u64 = world.storage.disks.len() - 1u64
+    ensure_monotonic_mount_seq(mut world.storage, false, disk_idx_u64, assigned)
+    world.nodes.sblock_disk_idx[sbi] = .Some(disk_idx_u64.to_u32())
+    RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
+    true
+}
+
+/// Unmounts and returns the backing `StorageDisk` of the `StorageBlock` at `block_node_id`,
+/// keeping all Disk Drive and StorageBlock disk indices aligned.
+pub fn RsWorld.unmount_storage_block(
+    mut world: RsWorld,
+    block_node_id: u32,
+) -> Option<storage.StorageDisk> {
+    let idx: u64 = block_node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || world.nodes.kinds[idx] != RsNodeKind.StorageBlock
+    {
+        return .None
+    }
+    let sbi: u64 = world.nodes.payload_idx[idx].to_u64()
+    if sbi >= world.nodes.sblock_disk_idx.len() {
+        return .None
+    }
+    let .Some(removed_idx) = world.nodes.sblock_disk_idx[sbi] else {
+        return .None
+    }
+    let removed: Option<storage.StorageDisk> = storage.StorageNetwork.unmount_disk(
+        mut world.storage,
+        removed_idx.to_u64(),
+    )
+    if removed.is_none() {
+        return .None
+    }
+    world.nodes.sblock_disk_idx[sbi] = .None
+    shift_mounted_disk_indices(mut world.nodes, removed_idx)
     RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
     removed
+}
+
+/// Returns the dense `world.storage.disks` index backing `block_node_id`, or `.None` if unmounted.
+pub fn RsWorld.storage_block_disk_index(world: RsWorld, block_node_id: u32) -> Option<u64> {
+    let idx: u64 = block_node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || world.nodes.kinds[idx] != RsNodeKind.StorageBlock
+    {
+        return .None
+    }
+    let sbi: u64 = world.nodes.payload_idx[idx].to_u64()
+    if sbi >= world.nodes.sblock_disk_idx.len() {
+        return .None
+    }
+    match world.nodes.sblock_disk_idx[sbi] {
+        .Some(di) => if di.to_u64() < world.storage.disks.len() { .Some(di.to_u64()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn drive_disk_index(world: RsWorld, drive_node_id: u32, slot: u64) -> Option<u64> {
+    let idx: u64 = drive_node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || slot >= RS_DISK_DRIVE_SLOTS
+        || world.nodes.kinds[idx] != RsNodeKind.DiskDrive
+    {
+        return .None
+    }
+    let di: u64 = world.nodes.payload_idx[idx].to_u64()
+    if di >= world.nodes.drive_slots.len() {
+        return .None
+    }
+    match world.nodes.drive_slots[di][slot] {
+        .Some(didx) => if didx.to_u64() < world.storage.disks.len() { .Some(didx.to_u64()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Sets the routing priority for the disk mounted at Disk Drive `slot` and rebuilds mount order.
+pub fn RsWorld.set_disk_priority(mut world: RsWorld, drive_node_id: u32, slot: u64, priority: i32) -> bool {
+    let .Some(di) = drive_disk_index(world, drive_node_id, slot) else { return false }
+    storage.StorageNetwork.set_disk_priority(mut world.storage, di, priority)
+}
+
+/// Sets the `void_excess` flag for the disk mounted at Disk Drive `slot`.
+pub fn RsWorld.set_disk_void_excess(mut world: RsWorld, drive_node_id: u32, slot: u64, void_excess: bool) -> bool {
+    let .Some(di) = drive_disk_index(world, drive_node_id, slot) else { return false }
+    world.storage.disks[di].void_excess = void_excess
+    world.storage.disks[di].dirty = true
+    true
+}
+
+/// Sets the resource filter for the disk mounted at Disk Drive `slot`.
+pub fn RsWorld.set_disk_filter(
+    mut world: RsWorld,
+    drive_node_id: u32,
+    slot: u64,
+    move filter: resource.ResourceFilter,
+) -> bool {
+    let .Some(di) = drive_disk_index(world, drive_node_id, slot) else { return false }
+    world.storage.disks[di].filter = move filter
+    world.storage.disks[di].dirty = true
+    true
+}
+
+/// Sets the `storage.ACCESS_*` mode for the disk mounted at Disk Drive `slot`.
+pub fn RsWorld.set_disk_access(mut world: RsWorld, drive_node_id: u32, slot: u64, access_mode: u8) -> bool {
+    if !storage.access_mode_is_valid(access_mode) { return false }
+    let .Some(di) = drive_disk_index(world, drive_node_id, slot) else { return false }
+    world.storage.disks[di].access_mode = access_mode
+    world.storage.disks[di].dirty = true
+    true
+}
+
+/// Sets the routing priority for a mounted `StorageBlock` and rebuilds mount order.
+pub fn RsWorld.set_storage_block_priority(mut world: RsWorld, block_node_id: u32, priority: i32) -> bool {
+    let .Some(di) = RsWorld.storage_block_disk_index(world, block_node_id) else { return false }
+    storage.StorageNetwork.set_disk_priority(mut world.storage, di, priority)
+}
+
+/// Sets the `void_excess` flag for a mounted `StorageBlock`.
+pub fn RsWorld.set_storage_block_void_excess(mut world: RsWorld, block_node_id: u32, void_excess: bool) -> bool {
+    let .Some(di) = RsWorld.storage_block_disk_index(world, block_node_id) else { return false }
+    world.storage.disks[di].void_excess = void_excess
+    world.storage.disks[di].dirty = true
+    true
+}
+
+/// Sets the resource filter for a mounted `StorageBlock`.
+pub fn RsWorld.set_storage_block_filter(
+    mut world: RsWorld,
+    block_node_id: u32,
+    move filter: resource.ResourceFilter,
+) -> bool {
+    let .Some(di) = RsWorld.storage_block_disk_index(world, block_node_id) else { return false }
+    world.storage.disks[di].filter = move filter
+    world.storage.disks[di].dirty = true
+    true
+}
+
+/// Sets the `storage.ACCESS_*` mode for a mounted `StorageBlock`.
+pub fn RsWorld.set_storage_block_access(mut world: RsWorld, block_node_id: u32, access_mode: u8) -> bool {
+    if !storage.access_mode_is_valid(access_mode) { return false }
+    let .Some(di) = RsWorld.storage_block_disk_index(world, block_node_id) else { return false }
+    world.storage.disks[di].access_mode = access_mode
+    world.storage.disks[di].dirty = true
+    true
+}
+
+/// Updates an `ExternalStorage` node's priority and rebuilds `world.storage` mount order
+/// (insert highest priority first, extract lowest priority first).
+pub fn RsWorld.set_external_storage_priority(mut world: RsWorld, node_id: u32, priority: i32) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || world.nodes.kinds[idx] != RsNodeKind.ExternalStorage
+    {
+        return false
+    }
+    let ei: u64 = world.nodes.payload_idx[idx].to_u64()
+    if ei >= world.nodes.ext_source_id.len() {
+        return false
+    }
+    world.nodes.ext_priorities[ei] = priority
+    let sid: u32 = world.nodes.ext_source_id[ei]
+    let _ = storage.StorageNetwork.set_external_priority(mut world.storage, sid, priority)
+    true
+}
+
+/// Updates an `ExternalStorage` node's `storage.ACCESS_*` mode on both node and `ExternalSource`.
+pub fn RsWorld.set_external_storage_access(mut world: RsWorld, node_id: u32, access_mode: u8) -> bool {
+    if !storage.access_mode_is_valid(access_mode) {
+        return false
+    }
+    let idx: u64 = node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || world.nodes.kinds[idx] != RsNodeKind.ExternalStorage
+    {
+        return false
+    }
+    let ei: u64 = world.nodes.payload_idx[idx].to_u64()
+    if ei >= world.nodes.ext_source_id.len() {
+        return false
+    }
+    world.nodes.ext_access_mode[ei] = access_mode
+    let sid: u32 = world.nodes.ext_source_id[ei]
+    if find_ext_source_idx(world.storage, sid) is .Some(si) {
+        world.storage.ext_sources[si].access_mode = access_mode
+    }
+    true
+}
+
+/// Replaces the resource filter on an `ExternalStorage` node's backing `ExternalSource`.
+pub fn RsWorld.set_external_storage_filter(
+    mut world: RsWorld,
+    node_id: u32,
+    move filter: resource.ResourceFilter,
+) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || world.nodes.kinds[idx] != RsNodeKind.ExternalStorage
+    {
+        return false
+    }
+    let ei: u64 = world.nodes.payload_idx[idx].to_u64()
+    if ei >= world.nodes.ext_source_id.len() {
+        return false
+    }
+    let sid: u32 = world.nodes.ext_source_id[ei]
+    let .Some(si) = find_ext_source_idx(world.storage, sid) else {
+        return false
+    }
+    world.storage.ext_sources[si].filter = move filter
+    true
+}
+
+/// Sets the `void_excess` flag on an `ExternalStorage` node's backing `ExternalSource`.
+pub fn RsWorld.set_external_storage_void_excess(mut world: RsWorld, node_id: u32, void_excess: bool) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || world.nodes.kinds[idx] != RsNodeKind.ExternalStorage
+    {
+        return false
+    }
+    let ei: u64 = world.nodes.payload_idx[idx].to_u64()
+    if ei >= world.nodes.ext_source_id.len() {
+        return false
+    }
+    let sid: u32 = world.nodes.ext_source_id[ei]
+    let .Some(si) = find_ext_source_idx(world.storage, sid) else {
+        return false
+    }
+    world.storage.ext_sources[si].void_excess = void_excess
+    true
+}
+
+/// Installs normalized `upgrades` on `node_id` and synchronizes `void_upgrade` onto attached
+/// storage backends (`ExternalStorage`, `DiskDrive` disks, or `StorageBlock`).
+pub fn RsWorld.apply_node_upgrades(mut world: RsWorld, node_id: u32, upgrades: UpgradeSet) -> bool {
+    if !RsNodePool.set_upgrades(mut world.nodes, node_id, upgrades) {
+        return false
+    }
+    let norm: UpgradeSet = world.nodes.upgrades[node_id.to_u64()]
+    let kind: RsNodeKind = world.nodes.kinds[node_id.to_u64()]
+    if kind == RsNodeKind.ExternalStorage {
+        let _: bool = RsWorld.set_external_storage_void_excess(mut world, node_id, norm.void_upgrade)
+    } else if kind == RsNodeKind.StorageBlock {
+        let _: bool = RsWorld.set_storage_block_void_excess(mut world, node_id, norm.void_upgrade)
+    } else if kind == RsNodeKind.DiskDrive {
+        let s: u64 = 0u64
+        while s < RS_DISK_DRIVE_SLOTS {
+            let _: bool = RsWorld.set_disk_void_excess(mut world, node_id, s, norm.void_upgrade)
+            s += 1u64
+        }
+    }
+    true
 }
 
 /// Registers an External Storage node and mounts its corresponding `ExternalSource` into
@@ -754,14 +1122,24 @@ priv fn flush_external_record(
     // 3. Re-sync `src.ledger` if the physical inventory rejected part of an insert, and route
     //    the rejected remainder safely into disks or `overflow_items` (zero loss).
     if rejected.len() > 0u64 {
+        let void_rejected: bool = net.ext_sources[si].void_excess
+        let empty_tags: [u32; 1] = [0u32; 1]
         force_sync_external_record(mut net, mut nodes, ei, inv)
         let ji: u64 = 0u64
         while ji < rejected.len() {
             let rk: resource.ResourceKey = resource.key_from_bits(rejected[ji].0)
             let rem: i64 = rejected[ji].1
-            let stored: i64 = insert_into_disks_only(mut net, rk, rem)
-            if stored < rem {
-                add_bag(mut overflow, rejected[ji].0, rem - stored)
+            let do_void: bool = void_rejected
+                && resource.matches(
+                    net.ext_sources[si].filter,
+                    resource.stack_new(rk, rem),
+                    empty_tags[0u64..0u64],
+                )
+            if !do_void {
+                let stored: i64 = insert_into_disks_only(mut net, rk, rem)
+                if stored < rem {
+                    add_bag(mut overflow, rejected[ji].0, rem - stored)
+                }
             }
             ji += 1u64
         }
@@ -785,6 +1163,20 @@ priv fn flush_all_external(
         }
         i += 1u64
     }
+}
+
+/// Flushes all pending network-side insertions and extractions for active `ExternalStorage`
+/// nodes back into their physical backing inventories in `ext_invs`.
+pub fn RsWorld.flush_external_storages(
+    mut world: RsWorld,
+    mut ext_invs: [resource.Inventory],
+) {
+    flush_all_external(
+        mut world.storage,
+        mut world.nodes,
+        mut world.overflow_items,
+        mut ext_invs,
+    )
 }
 
 /// Synchronizes all active generation-gated `ExternalStorage` nodes against `ext_invs`.
@@ -867,10 +1259,10 @@ pub fn RsWorld.step_io_nodes(
                                 want,
                                 true,
                             )
-                            // Allow importing directly into an awaiting autocraft task even if disks are full.
+                            // Allow importing directly into an awaiting autocraft task (or voiding excess) even if disks are full.
                             let want_pull: i64 = if sim_acc > 0i64 {
-                                sim_acc
-                            } else if world.running_task_count() > 0u32 {
+                                if up.void_upgrade { want } else { sim_acc }
+                            } else if world.running_task_count() > 0u32 || up.void_upgrade {
                                 want
                             } else {
                                 0i64
@@ -906,28 +1298,33 @@ pub fn RsWorld.step_io_nodes(
                                         0i64
                                     }
                                     let leftover: i64 = rem_store - acc
+                                    let voided_imp: i64 = 0i64
                                     if leftover > 0i64 {
-                                        let put_back: i64 = resource.Inventory.insert(
-                                            mut ext_invs[inv_idx],
-                                            pulled.key,
-                                            leftover,
-                                            false,
-                                        )
-                                        if put_back < leftover {
-                                            add_bag(
-                                                mut world.overflow_items,
-                                                pulled.key.bits,
-                                                leftover - put_back,
+                                        if up.void_upgrade {
+                                            voided_imp = leftover
+                                        } else {
+                                            let put_back: i64 = resource.Inventory.insert(
+                                                mut ext_invs[inv_idx],
+                                                pulled.key,
+                                                leftover,
+                                                false,
+                                            )
+                                            if put_back < leftover {
+                                                add_bag(
+                                                    mut world.overflow_items,
+                                                    pulled.key.bits,
+                                                    leftover - put_back,
+                                                )
+                                            }
+                                            sync_external_for_inv(
+                                                mut world.storage,
+                                                mut world.nodes,
+                                                inv_idx_u32,
+                                                ext_invs[inv_idx],
                                             )
                                         }
-                                        sync_external_for_inv(
-                                            mut world.storage,
-                                            mut world.nodes,
-                                            inv_idx_u32,
-                                            ext_invs[inv_idx],
-                                        )
                                     }
-                                    let net_moved: i64 = arrived + acc
+                                    let net_moved: i64 = arrived + acc + voided_imp
                                     moved += net_moved
                                     total_moved += net_moved
                                     budget -= net_moved
@@ -1096,11 +1493,18 @@ pub fn RsWorld.step_io_nodes(
                         st.amount,
                         true,
                     )
-                    if sim_acc > 0i64 {
+                    let want_if_pull: i64 = if sim_acc > 0i64 {
+                        sim_acc
+                    } else if RsWorld.running_task_count(world) > 0u32 {
+                        st.amount
+                    } else {
+                        0i64
+                    }
+                    if want_if_pull > 0i64 {
                         let pulled: resource.ResourceStack = resource.Inventory.extract_at(
                             mut world.nodes.iface_buffer[ifi],
                             s,
-                            sim_acc,
+                            want_if_pull,
                             false,
                         )
                         if pulled.amount > 0i64 {
@@ -1110,15 +1514,30 @@ pub fn RsWorld.step_io_nodes(
                                 pulled.amount,
                             )
                             let rem: i64 = pulled.amount - arrived
+                            let stored_if: i64 = 0i64
                             if rem > 0i64 {
-                                insert_or_overflow(
-                                    mut world.storage,
-                                    mut world.overflow_items,
-                                    pulled.key,
-                                    rem,
-                                )
+                                if sim_acc > 0i64 {
+                                    insert_or_overflow(
+                                        mut world.storage,
+                                        mut world.overflow_items,
+                                        pulled.key,
+                                        rem,
+                                    )
+                                    stored_if = rem
+                                } else {
+                                    let put_back: i64 = resource.Inventory.insert_at(
+                                        mut world.nodes.iface_buffer[ifi],
+                                        s,
+                                        pulled.key,
+                                        rem,
+                                        false,
+                                    )
+                                    if put_back < rem {
+                                        add_bag(mut world.overflow_items, pulled.key.bits, rem - put_back)
+                                    }
+                                }
                             }
-                            total_moved += pulled.amount
+                            total_moved += arrived + stored_if
                         }
                     }
                 }
@@ -1175,6 +1594,22 @@ pub fn RsWorld.step_io_nodes(
                                         )
                                     }
                                     total_moved += put
+                                }
+                                let if_up: UpgradeSet = world.nodes.upgrades[nid.to_u64()]
+                                if taken < room
+                                    && if_up.autocraft
+                                    && !has_active_task_for(world, want_st.key.bits)
+                                {
+                                    let shortfall: i64 = room - taken
+                                    let plan: craft.CraftPlan = RsWorld.request_autocraft(
+                                        mut world,
+                                        want_st.key,
+                                        shortfall,
+                                        craft.DEFAULT_MAX_STEPS,
+                                    )
+                                    if plan.ok {
+                                        let _: Option<u32> = RsWorld.start_autocraft(mut world, plan)
+                                    }
                                 }
                             }
                         }
@@ -1251,9 +1686,10 @@ priv fn pairs_equal(a: [(u64, i64)], b: [(u64, i64)]) -> bool {
     true
 }
 
-/// Plans an autocraft of `amount` new units of `key` via `craft.AutocraftSolver.plan_craft`
-/// against extractable unreserved stock, and atomically reserves `plan.reserved_base` inside
-/// `world.storage.view` so concurrent requests can never double-spend the same ingredients.
+/// Plans an autocraft of `amount` new units of `key` against extractable unreserved stock
+/// (including fuzzy meta-insensitive substitution for ingredients with `match_meta == false`),
+/// and atomically reserves `plan.reserved_base` inside `world.storage.view` so concurrent
+/// requests can never double-spend the same ingredients.
 ///
 /// If the caller decides not to start a successful plan, call `release_autocraft_plan` to unlock
 /// its reserved ingredients.
@@ -1268,19 +1704,39 @@ pub fn RsWorld.request_autocraft(
     }
     build_extractable_snapshot(mut world.storage, mut world.scratch_avail)
     let budget: u32 = if max_steps == 0u32 { craft.DEFAULT_MAX_STEPS } else { max_steps }
-    let solver: craft.AutocraftSolver = craft.AutocraftSolver.new(budget)
-    let plan: craft.CraftPlan = craft.AutocraftSolver.plan_craft(
-        solver,
+    let plan: craft.CraftPlan = rs_plan_with_snapshot(
         world.recipes,
         world.tags,
+        world.nodes,
         world.scratch_avail.view_of(),
         key.bits,
         amount,
+        budget,
+        false,
+        true,
+        false,
     )
     if !plan.ok {
         return plan
     }
+    if !RsWorld.reserve_autocraft_plan(mut world, key, amount, plan) {
+        return failed_plan(craft.CRAFT_ERR_MISSING, plan.nodes_visited)
+    }
+    plan
+}
 
+/// Atomically reserves `plan.reserved_base` in `world.storage.view` and records a matching
+/// pending reservation entry for `(key, amount)`. Returns `false` without mutating reservations
+/// if `plan` is not ok or if any required base ingredient cannot be locked.
+pub fn RsWorld.reserve_autocraft_plan(
+    mut world: RsWorld,
+    key: resource.ResourceKey,
+    amount: i64,
+    plan: craft.CraftPlan,
+) -> bool {
+    if !plan.ok || !resource.key_is_valid(key) || amount <= 0i64 {
+        return false
+    }
     let rn: u64 = plan.reserved_base.len()
     let stacks: Vec<resource.ResourceStack> = Vec.with_capacity<resource.ResourceStack>(rn)
     let copy_res: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(rn)
@@ -1300,7 +1756,7 @@ pub fn RsWorld.request_autocraft(
         )
         keep_view_deltas_bounded(mut world.storage)
         if !locked {
-            return failed_plan(craft.CRAFT_ERR_MISSING, plan.nodes_visited)
+            return false
         }
     }
     let last_out: u64 = if plan.steps.len() > 0u64 {
@@ -1316,7 +1772,7 @@ pub fn RsWorld.request_autocraft(
         last_output_key: last_out
         reserved: move copy_res
     })
-    plan
+    true
 }
 
 priv fn find_matching_reservation(world: RsWorld, plan: craft.CraftPlan) -> Option<u64> {
@@ -1360,6 +1816,7 @@ pub fn RsWorld.release_autocraft_plan(mut world: RsWorld, plan: craft.CraftPlan)
 
 priv fn extract_all_atomic(
     mut net: storage.StorageNetwork,
+    mut overflow: Vec<(u64, i64)>,
     items: [(u64, i64)],
 ) -> bool {
     let extracted: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(items.len())
@@ -1377,7 +1834,7 @@ priv fn extract_all_atomic(
                 let j: u64 = 0u64
                 while j < extracted.len() {
                     let erk: resource.ResourceKey = resource.key_from_bits(extracted[j].0)
-                    let _: i64 = storage.StorageNetwork.insert(mut net, erk, extracted[j].1, false)
+                    insert_or_overflow_no_void(mut net, mut overflow, erk, extracted[j].1)
                     j += 1u64
                 }
                 return false
@@ -1388,24 +1845,43 @@ priv fn extract_all_atomic(
     true
 }
 
-/// Starts a `craft.CraftPlan`, atomically consuming its reserved (or currently available) base
-/// ingredients from `world.storage` into a new running `CraftTask`.
-///
-/// Returns `.Some(task_id)` on success, or `.None` without consuming any items if `plan` is
-/// invalid or its base ingredients are no longer available.
-pub fn RsWorld.start_autocraft(mut world: RsWorld, plan: craft.CraftPlan) -> Option<u32> {
+priv fn recipe_guaranteed_out_per(recipes: craft.RecipeIndex, recipe_idx: u32, key: u64) -> i64 {
+    let ri: u64 = recipe_idx.to_u64()
+    if ri >= recipes.recipes.len() {
+        return 1i64
+    }
+    let r: craft.RecipeDef = recipes.recipes[ri]
+    let lo: u64 = r.out_off.to_u64()
+    let hi: u64 = lo + r.out_len.to_u64()
+    let total: i64 = 0i64
+    let oi: u64 = lo
+    while oi < hi {
+        let o: craft.Output = recipes.outputs[oi]
+        if o.key == key && o.chance_bps == craft.CHANCE_FULL_BPS && o.count > 0i64 {
+            total = resource.sat_add_i64(total, o.count)
+        }
+        oi += 1u64
+    }
+    if total > 0i64 { total } else { 1i64 }
+}
+
+priv fn start_autocraft_inner(
+    mut world: RsWorld,
+    plan: craft.CraftPlan,
+    start_immediately: bool,
+) -> Option<u32> {
     if !plan.ok || plan.steps.len() == 0u64 {
         return .None
     }
     let last_step: craft.CraftStep = plan.steps[plan.steps.len() - 1u64]
     let target_key: u64 = last_step.output_key
-    let target_count: i64 = last_step.count
+    let per: i64 = recipe_guaranteed_out_per(world.recipes, last_step.recipe_idx, target_key)
+    let target_count: i64 = resource.sat_mul_i64(last_step.count, per)
 
     if find_matching_reservation(world, plan) is .Some(ridx) {
         if take_reservation_at(mut world.pending_reservations, ridx) is .Some(pr) {
             target_key = pr.target_key
             target_count = pr.target_count
-            // Unlock reservation immediately before extracting so `extract` can pull the items.
             let i: u64 = 0u64
             while i < pr.reserved.len() {
                 let rk: resource.ResourceKey = resource.key_from_bits(pr.reserved[i].0)
@@ -1418,16 +1894,16 @@ pub fn RsWorld.start_autocraft(mut world: RsWorld, plan: craft.CraftPlan) -> Opt
             }
         }
     }
-    if !extract_all_atomic(mut world.storage, plan.reserved_base.view_of()) {
+    if !extract_all_atomic(mut world.storage, mut world.overflow_items, plan.reserved_base.view_of()) {
         return .None
     }
 
     let task: craft.CraftTask = craft.CraftTask.from_plan(plan, target_key, target_count)
-    if !craft.CraftTask.start(mut task) {
+    if task.state != craft.TaskState.Pending {
         let refund: Vec<(u64, i64)> = craft.CraftTask.cancel(mut task)
         let ri: u64 = 0u64
         while ri < refund.len() {
-            insert_or_overflow(
+            insert_or_overflow_no_void(
                 mut world.storage,
                 mut world.overflow_items,
                 resource.key_from_bits(refund[ri].0),
@@ -1437,6 +1913,25 @@ pub fn RsWorld.start_autocraft(mut world: RsWorld, plan: craft.CraftPlan) -> Opt
         }
         return .None
     }
+    let should_start: bool = start_immediately
+        && (world.max_concurrent_tasks == 0u32
+            || RsWorld.active_running_count(world) < world.max_concurrent_tasks)
+    if should_start {
+        if !craft.CraftTask.start(mut task) {
+            let refund: Vec<(u64, i64)> = craft.CraftTask.cancel(mut task)
+            let ri: u64 = 0u64
+            while ri < refund.len() {
+                insert_or_overflow_no_void(
+                    mut world.storage,
+                    mut world.overflow_items,
+                    resource.key_from_bits(refund[ri].0),
+                    refund[ri].1,
+                )
+                ri += 1u64
+            }
+            return .None
+        }
+    }
     let tid: u32 = world.next_task_id
     world.next_task_id = wrap_inc_u32(world.next_task_id)
     if world.next_task_id == 0u32 {
@@ -1444,8 +1939,324 @@ pub fn RsWorld.start_autocraft(mut world: RsWorld, plan: craft.CraftPlan) -> Opt
     }
     world.active_tasks.push(move task)
     world.task_ids.push(tid)
+    if !should_start {
+        world.task_queue.push(tid)
+    }
     RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
     .Some(tid)
+}
+
+/// Starts a `craft.CraftPlan`, atomically consuming its reserved (or currently available) base
+/// ingredients from `world.storage` into a new running `CraftTask` (or queuing it in FIFO order
+/// when `max_concurrent_tasks > 0` and the running limit is reached).
+///
+/// Returns `.Some(task_id)` on success, or `.None` without consuming any items if `plan` is
+/// invalid or its base ingredients are no longer available.
+pub fn RsWorld.start_autocraft(mut world: RsWorld, plan: craft.CraftPlan) -> Option<u32> {
+    start_autocraft_inner(mut world, plan, true)
+}
+
+/// Enqueues a `craft.CraftPlan` into `world`'s FIFO task queue in `TaskState.Pending`, atomically
+/// locking its base ingredients into the task's buffer until promoted by `step_autocrafts`.
+///
+/// Returns `.Some(task_id)` on success, or `.None` without consuming any items on failure.
+pub fn RsWorld.enqueue_autocraft(mut world: RsWorld, plan: craft.CraftPlan) -> Option<u32> {
+    start_autocraft_inner(mut world, plan, false)
+}
+
+/// Configures the maximum number of concurrently `Running` autocraft tasks (`0` = unlimited).
+pub fn RsWorld.set_max_concurrent_tasks(mut world: RsWorld, limit: u32) {
+    world.max_concurrent_tasks = limit
+}
+
+/// Returns the configured maximum number of concurrently `Running` tasks (`0` = unlimited).
+pub fn RsWorld.max_concurrent_tasks(world: RsWorld) -> u32 {
+    world.max_concurrent_tasks
+}
+
+/// Returns the number of tasks currently in `TaskState.Running` (excluding `Pending` queued tasks).
+pub fn RsWorld.active_running_count(world: RsWorld) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < world.active_tasks.len() {
+        if world.active_tasks[i].state == craft.TaskState.Running {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns the number of tasks currently queued in `TaskState.Pending`.
+pub fn RsWorld.queued_task_count(world: RsWorld) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < world.active_tasks.len() {
+        if world.active_tasks[i].state == craft.TaskState.Pending {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns a copy of the queued `Pending` task IDs in FIFO promotion order.
+pub fn RsWorld.queued_task_ids(world: RsWorld) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(world.task_queue.len())
+    let i: u64 = 0u64
+    while i < world.task_queue.len() {
+        let tid: u32 = world.task_queue[i]
+        if RsWorld.find_task_index(world, tid) is .Some(ti) {
+            if world.active_tasks[ti].state == craft.TaskState.Pending {
+                out.push(tid)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn remove_from_task_queue(mut q: Vec<u32>, task_id: u32) {
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    while r < q.len() {
+        if q[r] != task_id {
+            q[w] = q[r]
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while q.len() > w {
+        let _: u32 = try { q.pop()? } catch { std.NotFound { .. } => 0u32 }
+    }
+}
+
+priv fn promote_queued_tasks(mut world: RsWorld) {
+    if world.task_queue.len() == 0u64 {
+        return
+    }
+    let running: u32 = RsWorld.active_running_count(world)
+    let kept: Vec<u32> = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < world.task_queue.len() {
+        let tid: u32 = world.task_queue[i]
+        if RsWorld.find_task_index(world, tid) is .Some(ti) {
+            if world.active_tasks[ti].state == craft.TaskState.Pending {
+                if world.max_concurrent_tasks == 0u32 || running < world.max_concurrent_tasks {
+                    if craft.CraftTask.start(mut world.active_tasks[ti]) {
+                        running += 1u32
+                    } else {
+                        kept.push(tid)
+                    }
+                } else {
+                    kept.push(tid)
+                }
+            }
+        }
+        i += 1u64
+    }
+    world.task_queue = move kept
+}
+
+priv fn rebuild_task_queue(mut world: RsWorld) {
+    world.task_queue.clear()
+    let i: u64 = 0u64
+    while i < world.active_tasks.len() {
+        if world.active_tasks[i].state == craft.TaskState.Pending && i < world.task_ids.len() {
+            world.task_queue.push(world.task_ids[i])
+        }
+        i += 1u64
+    }
+}
+
+priv fn remove_inflight_at(mut v: Vec<CrafterInflight>, idx: u64) -> Option<CrafterInflight> {
+    let n: u64 = v.len()
+    if idx >= n {
+        return .None
+    }
+    let pops: u64 = n - idx - 1u64
+    let tail: Vec<CrafterInflight> = Vec.with_capacity<CrafterInflight>(pops)
+    let i: u64 = 0u64
+    while i < pops {
+        let opt: Option<CrafterInflight> = try {
+            .Some(v.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if opt is .Some(e) {
+            tail.push(move e)
+        }
+        i += 1u64
+    }
+    let removed: Option<CrafterInflight> = try {
+        .Some(v.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    while tail.len() > 0u64 {
+        let opt: Option<CrafterInflight> = try {
+            .Some(tail.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if opt is .Some(e) {
+            v.push(move e)
+        }
+    }
+    removed
+}
+
+priv fn crafter_has_inflight(inflight: [CrafterInflight], ci: u32) -> bool {
+    let i: u64 = 0u64
+    while i < inflight.len() {
+        if inflight[i].crafter_idx == ci && inflight[i].pending.len() > 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn task_has_inflight(inflight: [CrafterInflight], task_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < inflight.len() {
+        if inflight[i].task_id == task_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn remove_inflight_for_task(mut world: RsWorld, task_id: u32) {
+    let touched: Vec<u32> = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < world.crafter_inflight.len() {
+        if world.crafter_inflight[i].task_id == task_id {
+            let ci: u32 = world.crafter_inflight[i].crafter_idx
+            touched.push(ci)
+            let _ = remove_inflight_at(mut world.crafter_inflight, i)
+        } else {
+            i += 1u64
+        }
+    }
+    let ti: u64 = 0u64
+    while ti < touched.len() {
+        let ci_u32: u32 = touched[ti]
+        let ci: u64 = ci_u32.to_u64()
+        if ci < world.nodes.crafter_busy.len() {
+            let still: bool = crafter_has_inflight(world.crafter_inflight.view_of(), ci_u32)
+            world.nodes.crafter_busy[ci] = still
+            if !still {
+                world.nodes.crafter_locked_task[ci] = .None
+            }
+        }
+        ti += 1u64
+    }
+}
+
+priv fn record_step_inflight(
+    mut world: RsWorld,
+    ci: u32,
+    task_id: u32,
+    step_idx: u32,
+    stp: craft.CraftStep,
+) {
+    let ri: u64 = stp.recipe_idx.to_u64()
+    if ri >= world.recipes.recipes.len() || stp.count <= 0i64 {
+        return
+    }
+    let r: craft.RecipeDef = world.recipes.recipes[ri]
+    let lo: u64 = r.out_off.to_u64()
+    let hi: u64 = lo + r.out_len.to_u64()
+    let pending: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let oi: u64 = lo
+    while oi < hi {
+        let o: craft.Output = world.recipes.outputs[oi]
+        if o.chance_bps == craft.CHANCE_FULL_BPS && o.count > 0i64 {
+            let prod: i64 = resource.sat_mul_i64(o.count, stp.count)
+            if prod > 0i64 {
+                add_bag(mut pending, o.key, prod)
+            }
+        }
+        oi += 1u64
+    }
+    if pending.len() > 0u64 {
+        world.crafter_inflight.push(CrafterInflight {
+            crafter_idx: ci
+            task_id: task_id
+            step_idx: step_idx
+            pending: move pending
+        })
+    }
+}
+
+/// Returns the total remaining awaited output units for `(task_id, step_idx)` across in-flight crafters.
+priv fn rsw_step_pending_total(world: RsWorld, task_id: u32, step_idx: u32) -> i64 {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < world.crafter_inflight.len() {
+        if world.crafter_inflight[i].task_id == task_id
+            && world.crafter_inflight[i].step_idx == step_idx
+        {
+            let j: u64 = 0u64
+            while j < world.crafter_inflight[i].pending.len() {
+                total = resource.sat_add_i64(total, world.crafter_inflight[i].pending[j].1)
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Returns `true` if the Crafter at `node_id` is currently blocked by its lock mode or an
+/// active `UntilOutputsReceived` lock.
+pub fn RsWorld.is_crafter_locked(world: RsWorld, node_id: u32) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || world.nodes.kinds[idx] != RsNodeKind.Crafter
+    {
+        return false
+    }
+    let ci: u64 = world.nodes.payload_idx[idx].to_u64()
+    if ci >= world.nodes.crafter_mode.len() {
+        return false
+    }
+    match world.nodes.crafter_mode[ci] {
+        .Ignore => false,
+        .Pulse => !world.nodes.crafter_pulse_pending[ci],
+        .Signal => !world.nodes.redstone_powered[idx],
+        .SignalLow => world.nodes.redstone_powered[idx],
+        .LockUntilDone => world.nodes.crafter_busy[ci] || world.nodes.crafter_locked_task[ci].is_some(),
+    }
+}
+
+/// Returns the aggregated remaining awaited output `(key_bits, count)` pairs for all in-flight
+/// processing steps currently dispatched through the Crafter at `node_id`.
+pub fn RsWorld.crafter_pending_outputs(world: RsWorld, node_id: u32) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let idx: u64 = node_id.to_u64()
+    if idx >= world.nodes.alive.len()
+        || !world.nodes.alive[idx]
+        || world.nodes.kinds[idx] != RsNodeKind.Crafter
+    {
+        return out
+    }
+    let ci_u32: u32 = world.nodes.payload_idx[idx]
+    let i: u64 = 0u64
+    while i < world.crafter_inflight.len() {
+        if world.crafter_inflight[i].crafter_idx == ci_u32 {
+            let j: u64 = 0u64
+            while j < world.crafter_inflight[i].pending.len() {
+                add_bag(mut out, world.crafter_inflight[i].pending[j].0, world.crafter_inflight[i].pending[j].1)
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    out
 }
 
 priv fn step_inputs_ready(task: craft.CraftTask, step: craft.CraftStep) -> bool {
@@ -1462,15 +2273,18 @@ priv fn step_inputs_ready(task: craft.CraftTask, step: craft.CraftStep) -> bool 
     true
 }
 
-priv fn crafter_can_dispatch(pool: RsNodePool, ci: u64, recipe_id: u32, task_id: u32) -> bool {
+priv fn crafter_can_dispatch_tick(
+    pool: RsNodePool,
+    ci: u64,
+    recipe_id: u32,
+    task_id: u32,
+    already_claimed: bool,
+) -> bool {
     if ci >= pool.crafter_node.len() {
         return false
     }
     let nid: u32 = pool.crafter_node[ci]
     if !RsNodePool.node_is_enabled(pool, nid) {
-        return false
-    }
-    if pool.crafter_busy[ci] {
         return false
     }
     if !RsNodePool.crafter_has_recipe(pool, ci, recipe_id) {
@@ -1479,24 +2293,32 @@ priv fn crafter_can_dispatch(pool: RsNodePool, ci: u64, recipe_id: u32, task_id:
     let mode: CrafterMode = pool.crafter_mode[ci]
     match mode {
         .Ignore => true,
-        .Pulse => pool.crafter_pulse_pending[ci],
-        .Signal => pool.redstone_powered[nid.to_u64()],
+        .Pulse => !already_claimed && pool.crafter_pulse_pending[ci],
+        .Signal => !already_claimed && pool.redstone_powered[nid.to_u64()],
+        .SignalLow => !already_claimed && !pool.redstone_powered[nid.to_u64()],
         .LockUntilDone => {
-            match pool.crafter_locked_task[ci] {
-                .None => true,
-                .Some(owner) => owner == task_id,
+            if already_claimed || pool.crafter_busy[ci] {
+                false
+            } else {
+                match pool.crafter_locked_task[ci] {
+                    .None => true,
+                    .Some(owner) => owner == task_id,
+                }
             }
         },
     }
 }
 
-priv fn unlock_crafters_for_task(mut pool: RsNodePool, task_id: u32) {
+priv fn unlock_crafters_for_task(mut pool: RsNodePool, inflight: [CrafterInflight], task_id: u32) {
     let i: u64 = 0u64
     while i < pool.crafter_locked_task.len() {
         if pool.crafter_locked_task[i] is .Some(owner) {
             if owner == task_id {
-                pool.crafter_locked_task[i] = .None
-                pool.crafter_busy[i] = false
+                let still: bool = crafter_has_inflight(inflight, i.to_u32())
+                pool.crafter_busy[i] = still
+                if !still {
+                    pool.crafter_locked_task[i] = .None
+                }
             }
         }
         i += 1u64
@@ -1511,7 +2333,7 @@ priv fn finalize_completed_task(mut world: RsWorld, ti: u64) {
     let outs: Vec<(u64, i64)> = craft.CraftTask.take_outputs(mut world.active_tasks[ti])
     let oi: u64 = 0u64
     while oi < outs.len() {
-        insert_or_overflow(
+        insert_or_overflow_no_void(
             mut world.storage,
             mut world.overflow_items,
             resource.key_from_bits(outs[oi].0),
@@ -1519,20 +2341,23 @@ priv fn finalize_completed_task(mut world: RsWorld, ti: u64) {
         )
         oi += 1u64
     }
-    unlock_crafters_for_task(mut world.nodes, tid)
+    remove_inflight_for_task(mut world, tid)
+    unlock_crafters_for_task(mut world.nodes, world.crafter_inflight.view_of(), tid)
     RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
 }
 
-/// Dispatches ready internal and external processing autocraft steps to matching idle `Crafter`s
-/// (respecting `CrafterMode`), deposits completed task outputs into `world.storage`, and records
-/// external processing dispatches in `world.dispatched_items`.
-///
-/// Does nothing and returns `0` while `world.network_active` is `false`.
-pub fn RsWorld.step_autocrafts(mut world: RsWorld) -> u32 {
+priv fn step_autocrafts_core(
+    mut world: RsWorld,
+    use_invs: bool,
+    mut ext_invs: [resource.Inventory],
+) -> u32 {
     if !world.network_active {
         return 0u32
     }
+    promote_queued_tasks(mut world)
     let total_progressed: u32 = 0u32
+    let cn_total: u64 = world.nodes.crafter_node.len()
+    let claimed_this_tick: Vec<bool> = Vec.filled<bool>(cn_total, false)
     let tn: u64 = world.active_tasks.len()
     let ti: u64 = 0u64
     while ti < tn {
@@ -1550,12 +2375,19 @@ pub fn RsWorld.step_autocrafts(mut world: RsWorld) -> u32 {
                     let stp: craft.CraftStep = world.active_tasks[ti].steps[si]
                     let picked: Option<u32> = .None
                     if step_inputs_ready(world.active_tasks[ti], stp) {
-                        let cn: u64 = world.nodes.crafter_node.len()
                         let ci: u64 = 0u64
-                        while ci < cn {
-                            if crafter_can_dispatch(world.nodes, ci, stp.recipe_id, tid) {
+                        while ci < cn_total {
+                            if crafter_can_dispatch_tick(
+                                world.nodes,
+                                ci,
+                                stp.recipe_id,
+                                tid,
+                                claimed_this_tick[ci],
+                            ) {
                                 picked = .Some(ci.to_u32())
-                                world.nodes.crafter_busy[ci] = true
+                                if world.nodes.crafter_mode[ci] != CrafterMode.Ignore {
+                                    claimed_this_tick[ci] = true
+                                }
                                 break
                             }
                             ci += 1u64
@@ -1581,14 +2413,6 @@ pub fn RsWorld.step_autocrafts(mut world: RsWorld) -> u32 {
                 )
                 total_progressed += prog
 
-                let di: u64 = 0u64
-                while di < world.scratch_dispatch.len() {
-                    let pair: (u64, i64) = world.scratch_dispatch[di]
-                    add_bag(mut world.dispatched_items, pair.0, pair.1)
-                    di += 1u64
-                }
-
-                // Restore any held steps and guard against premature completion when held steps remain.
                 let still_has_held: bool = false
                 si = 0u64
                 while si < sn {
@@ -1609,10 +2433,50 @@ pub fn RsWorld.step_autocrafts(mut world: RsWorld) -> u32 {
                         let ci: u64 = ci_u32.to_u64()
                         let after: u8 = world.active_tasks[ti].step_state[si]
                         if after == STEP_DISPATCHED {
+                            let stp: craft.CraftStep = world.active_tasks[ti].steps[si]
+                            record_step_inflight(mut world, ci_u32, tid, si.to_u32(), stp)
                             world.nodes.crafter_busy[ci] = true
                             world.nodes.crafter_locked_task[ci] = .Some(tid)
                             if world.nodes.crafter_mode[ci] == CrafterMode.Pulse {
                                 world.nodes.crafter_pulse_pending[ci] = false
+                            }
+                            if use_invs {
+                                let routed_all: bool = false
+                                if world.nodes.crafter_target_inv[ci] is .Some(tinv) {
+                                    let tinv_u64: u64 = tinv.to_u64()
+                                    if tinv_u64 < ext_invs.len() {
+                                        let lo: u64 = stp.in_off.to_u64()
+                                        let hi: u64 = lo + stp.in_len.to_u64()
+                                        let k: u64 = lo
+                                        while k < hi {
+                                            let req: (u64, i64) = world.active_tasks[ti].step_inputs[k]
+                                            if req.1 > 0i64 {
+                                                let rk: resource.ResourceKey = resource.key_from_bits(req.0)
+                                                let put: i64 = resource.Inventory.insert(
+                                                    mut ext_invs[tinv_u64],
+                                                    rk,
+                                                    req.1,
+                                                    false,
+                                                )
+                                                if put < req.1 {
+                                                    add_bag(mut world.dispatched_items, req.0, req.1 - put)
+                                                }
+                                            }
+                                            k += 1u64
+                                        }
+                                        routed_all = true
+                                    }
+                                }
+                                if !routed_all {
+                                    let lo: u64 = stp.in_off.to_u64()
+                                    let hi: u64 = lo + stp.in_len.to_u64()
+                                    let k: u64 = lo
+                                    while k < hi {
+                                        let req: (u64, i64) = world.active_tasks[ti].step_inputs[k]
+                                        add_bag(mut world.dispatched_items, req.0, req.1)
+                                        k += 1u64
+                                    }
+                                }
                             }
                         } else if after == STEP_DONE {
                             if world.nodes.crafter_mode[ci] == CrafterMode.Pulse {
@@ -1620,16 +2484,24 @@ pub fn RsWorld.step_autocrafts(mut world: RsWorld) -> u32 {
                             }
                             if world.nodes.crafter_mode[ci] == CrafterMode.LockUntilDone && !task_done {
                                 world.nodes.crafter_locked_task[ci] = .Some(tid)
-                                world.nodes.crafter_busy[ci] = false
-                            } else {
-                                world.nodes.crafter_busy[ci] = false
                             }
+                            world.nodes.crafter_busy[ci] =
+                                crafter_has_inflight(world.crafter_inflight.view_of(), ci_u32)
                         } else {
-                            // Step did not actually execute (e.g., input consumed by an earlier step).
-                            world.nodes.crafter_busy[ci] = false
+                            // Step did not execute (e.g. input consumed by an earlier step in this pass).
+                            claimed_this_tick[ci] = false
                         }
                     }
                     si += 1u64
+                }
+
+                if !use_invs {
+                    let di: u64 = 0u64
+                    while di < world.scratch_dispatch.len() {
+                        let pair: (u64, i64) = world.scratch_dispatch[di]
+                        add_bag(mut world.dispatched_items, pair.0, pair.1)
+                        di += 1u64
+                    }
                 }
             } else if any_held {
                 si = 0u64
@@ -1645,11 +2517,94 @@ pub fn RsWorld.step_autocrafts(mut world: RsWorld) -> u32 {
         }
         ti += 1u64
     }
+    promote_queued_tasks(mut world)
     total_progressed
 }
 
+/// Dispatches ready internal and external processing autocraft steps to matching Crafters
+/// (respecting all 5 `CrafterMode` lock policies), promotes queued FIFO tasks, deposits completed
+/// task outputs into `world.storage` (without voiding), and records external processing dispatches
+/// in `world.dispatched_items`.
+///
+/// Does nothing and returns `0` while `world.network_active` is `false`.
+pub fn RsWorld.step_autocrafts(mut world: RsWorld) -> u32 {
+    let empty: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    step_autocrafts_core(mut world, false, mut empty.view_of_mut())
+}
+
+/// Like `step_autocrafts`, but inserts dispatched external processing step inputs directly into
+/// each Crafter's configured `crafter_target_inv` slot inside `ext_invs` (falling back to
+/// `world.dispatched_items` for untargeted crafters or overflow).
+pub fn RsWorld.step_autocrafts_with_invs(
+    mut world: RsWorld,
+    mut ext_invs: [resource.Inventory],
+) -> u32 {
+    step_autocrafts_core(mut world, true, mut ext_invs)
+}
+
+priv fn deduct_inflight_arrival(
+    mut world: RsWorld,
+    task_idx: u64,
+    task_id: u32,
+    key_bits: u64,
+    amount: i64,
+) {
+    let rem: i64 = amount
+    let i: u64 = 0u64
+    while i < world.crafter_inflight.len() && rem > 0i64 {
+        if world.crafter_inflight[i].task_id == task_id {
+            let j: u64 = 0u64
+            let empty_after: bool = false
+            while j < world.crafter_inflight[i].pending.len() && rem > 0i64 {
+                if world.crafter_inflight[i].pending[j].0 == key_bits {
+                    let need: i64 = world.crafter_inflight[i].pending[j].1
+                    let take: i64 = min_i64(rem, need)
+                    rem -= take
+                    let left: i64 = need - take
+                    if left <= 0i64 {
+                        let pn: u64 = world.crafter_inflight[i].pending.len()
+                        let k: u64 = j
+                        while k + 1u64 < pn {
+                            world.crafter_inflight[i].pending[k] = world.crafter_inflight[i].pending[k + 1u64]
+                            k += 1u64
+                        }
+                        let _ = try { world.crafter_inflight[i].pending.pop()? } catch { std.NotFound { .. } => (0u64, 0i64) }
+                    } else {
+                        world.crafter_inflight[i].pending[j] = (key_bits, left)
+                        j += 1u64
+                    }
+                    if world.crafter_inflight[i].pending.len() == 0u64 {
+                        empty_after = true
+                    }
+                } else {
+                    j += 1u64
+                }
+            }
+            if empty_after {
+                let ci_u32: u32 = world.crafter_inflight[i].crafter_idx
+                let sidx: u64 = world.crafter_inflight[i].step_idx.to_u64()
+                if sidx < world.active_tasks[task_idx].step_state.len() {
+                    world.active_tasks[task_idx].step_state[sidx] = STEP_DONE
+                }
+                let _ = remove_inflight_at(mut world.crafter_inflight, i)
+                let ci: u64 = ci_u32.to_u64()
+                if ci < world.nodes.crafter_busy.len() {
+                    let still: bool = crafter_has_inflight(world.crafter_inflight.view_of(), ci_u32)
+                    world.nodes.crafter_busy[ci] = still
+                    if !still {
+                        world.nodes.crafter_locked_task[ci] = .None
+                    }
+                }
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
 /// Delivers up to `amount` units of `key` arriving from an external processing machine to any
-/// running autocraft task awaiting `key`, returning the total quantity accepted.
+/// running autocraft task awaiting `key`, updating per-crafter in-flight locks for partial and
+/// multi-output processing patterns, and returning the total quantity accepted.
 pub fn RsWorld.on_item_arrived(
     mut world: RsWorld,
     key: resource.ResourceKey,
@@ -1663,6 +2618,8 @@ pub fn RsWorld.on_item_arrived(
     let i: u64 = 0u64
     while i < world.active_tasks.len() && rem > 0i64 {
         if world.active_tasks[i].state == craft.TaskState.Running {
+            let tid: u32 = world.task_ids[i]
+            let had_inflight: bool = task_has_inflight(world.crafter_inflight.view_of(), tid)
             let acc: i64 = craft.CraftTask.on_item_arrived(
                 mut world.active_tasks[i],
                 key.bits,
@@ -1671,20 +2628,27 @@ pub fn RsWorld.on_item_arrived(
             if acc > 0i64 {
                 rem -= acc
                 accepted += acc
-                let tid: u32 = world.task_ids[i]
+                if had_inflight {
+                    deduct_inflight_arrival(mut world, i, tid, key.bits, acc)
+                }
                 if world.active_tasks[i].pending_outputs.len() == 0u64 {
-                    unlock_crafters_for_task(mut world.nodes, tid)
+                    remove_inflight_for_task(mut world, tid)
+                    unlock_crafters_for_task(mut world.nodes, world.crafter_inflight.view_of(), tid)
                 }
                 finalize_completed_task(mut world, i)
             }
         }
         i += 1u64
     }
+    if accepted > 0i64 {
+        promote_queued_tasks(mut world)
+    }
     accepted
 }
 
-/// Cancels `task_id`, releases any Crafters locked to it, and refunds all unconsumed buffered
-/// items (and already-produced intermediates) back into `world.storage` (or `overflow_items`).
+/// Cancels `task_id`, releases any Crafters locked exclusively to it, and refunds all unconsumed
+/// buffered items (and already-produced intermediates) back into `world.storage` without voiding
+/// (routing excess to `world.overflow_items` if storage is full).
 ///
 /// Items already dispatched to external processing machines are never duplicated. Returns `true`
 /// when the task was cancelled, or `false` if absent or already finished.
@@ -1696,11 +2660,13 @@ pub fn RsWorld.cancel_autocraft(mut world: RsWorld, task_id: u32) -> bool {
     if st == craft.TaskState.Completed || st == craft.TaskState.Cancelled {
         return false
     }
+    remove_from_task_queue(mut world.task_queue, task_id)
     let refund: Vec<(u64, i64)> = craft.CraftTask.cancel(mut world.active_tasks[ti])
-    unlock_crafters_for_task(mut world.nodes, task_id)
+    remove_inflight_for_task(mut world, task_id)
+    unlock_crafters_for_task(mut world.nodes, world.crafter_inflight.view_of(), task_id)
     let i: u64 = 0u64
     while i < refund.len() {
-        insert_or_overflow(
+        insert_or_overflow_no_void(
             mut world.storage,
             mut world.overflow_items,
             resource.key_from_bits(refund[i].0),
@@ -1708,8 +2674,65 @@ pub fn RsWorld.cancel_autocraft(mut world: RsWorld, task_id: u32) -> bool {
         )
         i += 1u64
     }
+    promote_queued_tasks(mut world)
     RsNodePool.update_all_drive_leds(mut world.nodes, world.storage, world.network_active)
     true
+}
+
+/// Cancels every currently `Pending` or `Running` autocraft task, returning the number cancelled.
+pub fn RsWorld.cancel_all_autocrafts(mut world: RsWorld) -> u32 {
+    let ids: Vec<u32> = Vec.with_capacity<u32>(world.task_ids.len())
+    let i: u64 = 0u64
+    while i < world.active_tasks.len() && i < world.task_ids.len() {
+        let st: craft.TaskState = world.active_tasks[i].state
+        if st == craft.TaskState.Pending || st == craft.TaskState.Running {
+            ids.push(world.task_ids[i])
+        }
+        i += 1u64
+    }
+    let count: u32 = 0u32
+    i = 0u64
+    while i < ids.len() {
+        if RsWorld.cancel_autocraft(mut world, ids[i]) {
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Removes all `Completed`, `Cancelled`, and `Failed` tasks from `world.active_tasks` and
+/// `world.task_ids`, returning how many entries were pruned.
+pub fn RsWorld.prune_finished_tasks(mut world: RsWorld) -> u32 {
+    let kept_tasks: Vec<craft.CraftTask> = Vec.new<craft.CraftTask>()
+    let kept_ids: Vec<u32> = Vec.new<u32>()
+    let pruned: u32 = 0u32
+    let n: u64 = world.active_tasks.len()
+    let rev_tasks: Vec<craft.CraftTask> = Vec.with_capacity<craft.CraftTask>(n)
+    let rev_ids: Vec<u32> = Vec.with_capacity<u32>(n)
+    while world.active_tasks.len() > 0u64 {
+        let topt: Option<craft.CraftTask> = try { .Some(world.active_tasks.pop()?) } catch { std.NotFound { .. } => .None }
+        let tid: u32 = try { world.task_ids.pop()? } catch { std.NotFound { .. } => 0u32 }
+        if topt is .Some(t) {
+            rev_tasks.push(move t)
+            rev_ids.push(tid)
+        }
+    }
+    while rev_tasks.len() > 0u64 {
+        let topt: Option<craft.CraftTask> = try { .Some(rev_tasks.pop()?) } catch { std.NotFound { .. } => .None }
+        let tid: u32 = try { rev_ids.pop()? } catch { std.NotFound { .. } => 0u32 }
+        if topt is .Some(t) {
+            if t.state == craft.TaskState.Pending || t.state == craft.TaskState.Running {
+                kept_tasks.push(move t)
+                kept_ids.push(tid)
+            } else {
+                pruned += 1u32
+            }
+        }
+    }
+    world.active_tasks = move kept_tasks
+    world.task_ids = move kept_ids
+    pruned
 }
 
 /// Executes one full simulation tick: increments `tick`, drains Controller energy, runs IO nodes,
@@ -1777,6 +2800,7 @@ priv fn push_upgrades(mut b: std.bytes.Bytes, u: UpgradeSet) {
     if n.autocraft { flags = flags | 4u8 }
     if n.silk { flags = flags | 8u8 }
     if n.creative_range { flags = flags | 16u8 }
+    if n.void_upgrade { flags = flags | 32u8 }
     b.push_byte(flags)
     b.push_byte(n.fortune)
     b.push_byte(n.range)
@@ -2053,6 +3077,59 @@ pub fn RsWorld.encode_state(world: RsWorld) -> Vec<u8> {
         i += 1u64
     }
 
+    // Optional backward-compatible extension block ("RSX1") when extended state is non-default.
+    let has_ext_extra: bool = false
+    i = 0u64
+    while i < world.storage.ext_sources.len() {
+        if world.storage.ext_sources[i].void_excess
+            || !rsw_filter_is_default(world.storage.ext_sources[i].filter)
+        {
+            has_ext_extra = true
+            break
+        }
+        i += 1u64
+    }
+    if world.nodes.sblock_node.len() > 0u64
+        || world.max_concurrent_tasks > 0u32
+        || world.crafter_inflight.len() > 0u64
+        || has_ext_extra
+    {
+        b.push_byte(0x52u8)
+        b.push_byte(0x53u8)
+        b.push_byte(0x58u8)
+        b.push_byte(0x31u8)
+        push_u32_le(mut b, world.max_concurrent_tasks)
+        push_u32_le(mut b, world.nodes.sblock_node.len().to_u32())
+        i = 0u64
+        while i < world.nodes.sblock_node.len() {
+            push_u32_le(mut b, world.nodes.sblock_node[i])
+            push_opt_u32(mut b, world.nodes.sblock_disk_idx[i])
+            i += 1u64
+        }
+        push_u32_le(mut b, world.crafter_inflight.len().to_u32())
+        i = 0u64
+        while i < world.crafter_inflight.len() {
+            push_u32_le(mut b, world.crafter_inflight[i].crafter_idx)
+            push_u32_le(mut b, world.crafter_inflight[i].task_id)
+            push_u32_le(mut b, world.crafter_inflight[i].step_idx)
+            push_pairs(mut b, world.crafter_inflight[i].pending.view_of())
+            i += 1u64
+        }
+        push_u32_le(mut b, world.nodes.ext_source_id.len().to_u32())
+        i = 0u64
+        while i < world.nodes.ext_source_id.len() {
+            let sid: u32 = world.nodes.ext_source_id[i]
+            if find_ext_source_idx(world.storage, sid) is .Some(si) {
+                push_bool(mut b, world.storage.ext_sources[si].void_excess)
+                push_filter(mut b, world.storage.ext_sources[si].filter)
+            } else {
+                push_bool(mut b, false)
+                push_filter(mut b, resource.ResourceFilter.allow_all())
+            }
+            i += 1u64
+        }
+    }
+
     let payload: Vec<u8> = std.bytes.Bytes.into_vec(move b)
     save.encode_blob(RS_STATE_SCHEMA_HASH, RS_STATE_SCHEMA_VERSION, payload.view_of(), true)
 }
@@ -2106,7 +3183,7 @@ priv fn read_opt_u32(p: [u8], mut pos: u64) -> Option<u32> fails { save.SaveErro
 priv fn read_upgrades(p: [u8], mut pos: u64) -> UpgradeSet fails { save.SaveError } {
     let speed: u8 = read_u8(p, mut pos)?
     let flags: u8 = read_u8(p, mut pos)?
-    if (flags & (~0x1Fu8)) != 0u8 {
+    if (flags & (~0x3Fu8)) != 0u8 {
         fail save.SaveError.BadHeader
     }
     let fortune: u8 = read_u8(p, mut pos)?
@@ -2120,6 +3197,7 @@ priv fn read_upgrades(p: [u8], mut pos: u64) -> UpgradeSet fails { save.SaveErro
         silk: (flags & 8u8) != 0u8
         range: range
         creative_range: (flags & 16u8) != 0u8
+        void_upgrade: (flags & 32u8) != 0u8
     })
 }
 
@@ -2620,9 +3698,75 @@ pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.S
         i += 1u64
     }
 
+    if pos < p.len() {
+        if pos + 4u64 > p.len()
+            || p[pos] != 0x52u8
+            || p[pos + 1u64] != 0x53u8
+            || p[pos + 2u64] != 0x58u8
+            || p[pos + 3u64] != 0x31u8
+        {
+            fail save.SaveError.BadHeader
+        }
+        pos += 4u64
+        let .Some(mct) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+        pos += 4u64
+        world.max_concurrent_tasks = mct
+        let .Some(sbn_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+        pos += 4u64
+        let sbn: u64 = sbn_u32.to_u64()
+        need_bytes(p, pos, sbn * 5u64)?
+        i = 0u64
+        while i < sbn {
+            let .Some(snid) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+            pos += 4u64
+            let sdi: Option<u32> = read_opt_u32(p, mut pos)?
+            world.nodes.sblock_node.push(snid)
+            world.nodes.sblock_disk_idx.push(sdi)
+            i += 1u64
+        }
+        let .Some(ifn_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+        pos += 4u64
+        let ifn: u64 = ifn_u32.to_u64()
+        need_bytes(p, pos, ifn * 16u64)?
+        i = 0u64
+        while i < ifn {
+            let .Some(ci) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+            pos += 4u64
+            let .Some(tid) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+            pos += 4u64
+            let .Some(sidx) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+            pos += 4u64
+            let pend: Vec<(u64, i64)> = read_pairs(p, mut pos)?
+            world.crafter_inflight.push(CrafterInflight {
+                crafter_idx: ci
+                task_id: tid
+                step_idx: sidx
+                pending: move pend
+            })
+            i += 1u64
+        }
+        let .Some(exn_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+        pos += 4u64
+        let exn: u64 = exn_u32.to_u64()
+        if exn != world.nodes.ext_source_id.len() {
+            fail save.SaveError.BadHeader
+        }
+        i = 0u64
+        while i < exn {
+            let vx: bool = read_bool(p, mut pos)?
+            let flt: resource.ResourceFilter = read_filter(p, mut pos)?
+            let sid: u32 = world.nodes.ext_source_id[i]
+            if find_ext_source_idx(world.storage, sid) is .Some(si) {
+                world.storage.ext_sources[si].void_excess = vx
+                world.storage.ext_sources[si].filter = move flt
+            }
+            i += 1u64
+        }
+    }
     if pos != p.len() {
         fail save.SaveError.BadHeader
     }
+    rebuild_task_queue(mut world)
     RsNodePool.sync_spatial(mut world.nodes)
     world
 }
@@ -2641,6 +3785,18 @@ priv fn rsw_i64_to_i32(v: i64) -> i32 fails { save.SaveError } {
         fail save.SaveError.BadHeader
     }
     v.to_i32()
+}
+
+priv fn rsw_filter_is_default(f: resource.ResourceFilter) -> bool {
+    f.mode == resource.FilterMode.Blacklist
+        && !f.match_meta
+        && !f.match_kind
+        && f.kind_mask == storage.KIND_MASK_ALL
+        && f.min_amount == 1i64
+        && f.max_amount == resource.I64_MAX
+        && f.keys.len() == 0u64
+        && f.tag_ids.len() == 0u64
+        && f.mod_ids.len() == 0u64
 }
 
 priv fn rsw_pack_filter(f: resource.ResourceFilter) -> Vec<u8> {
@@ -2938,6 +4094,15 @@ pub fn encode_rs_world_mtlv(mut w: save.SaveWriter, world: RsWorld) {
         save.SaveWriter.put_u32(mut w, 3u16, world.nodes.ext_inv_idx[i])
         save.SaveWriter.put_i64(mut w, 4u16, world.nodes.ext_priorities[i].to_i64())
         save.SaveWriter.put_u8(mut w, 5u16, world.nodes.ext_access_mode[i])
+        if find_ext_source_idx(world.storage, world.nodes.ext_source_id[i]) is .Some(si) {
+            if world.storage.ext_sources[si].void_excess {
+                save.SaveWriter.put_bool(mut w, 6u16, true)
+            }
+            if !rsw_filter_is_default(world.storage.ext_sources[si].filter) {
+                let fv: Vec<u8> = rsw_pack_filter(world.storage.ext_sources[si].filter)
+                save.SaveWriter.put_bytes(mut w, 7u16, fv.view_of())
+            }
+        }
         save.SaveWriter.end_nested(mut w)
         i += 1u64
     }
@@ -3015,6 +4180,36 @@ pub fn encode_rs_world_mtlv(mut w: save.SaveWriter, world: RsWorld) {
         save.SaveWriter.put_u64(mut w, 5u16, world.pending_reservations[i].last_output_key)
         let rv: Vec<u8> = rsw_pack_pairs(world.pending_reservations[i].reserved.view_of())
         save.SaveWriter.put_bytes(mut w, 6u16, rv.view_of())
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // StorageBlock sidecar rows (tag 19).
+    i = 0u64
+    while i < world.nodes.sblock_node.len() {
+        save.SaveWriter.begin_nested(mut w, 19u16)
+        save.SaveWriter.put_u32(mut w, 1u16, world.nodes.sblock_node[i])
+        if world.nodes.sblock_disk_idx[i] is .Some(di) {
+            save.SaveWriter.put_u32(mut w, 2u16, di)
+        }
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // Max concurrent tasks (tag 20, emitted when non-zero).
+    if world.max_concurrent_tasks > 0u32 {
+        save.SaveWriter.put_u32(mut w, 20u16, world.max_concurrent_tasks)
+    }
+
+    // Per-crafter in-flight processing tracking (tag 21).
+    i = 0u64
+    while i < world.crafter_inflight.len() {
+        save.SaveWriter.begin_nested(mut w, 21u16)
+        save.SaveWriter.put_u32(mut w, 1u16, world.crafter_inflight[i].crafter_idx)
+        save.SaveWriter.put_u32(mut w, 2u16, world.crafter_inflight[i].task_id)
+        save.SaveWriter.put_u32(mut w, 3u16, world.crafter_inflight[i].step_idx)
+        let pv: Vec<u8> = rsw_pack_pairs(world.crafter_inflight[i].pending.view_of())
+        save.SaveWriter.put_bytes(mut w, 4u16, pv.view_of())
         save.SaveWriter.end_nested(mut w)
         i += 1u64
     }
@@ -3178,6 +4373,8 @@ pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fa
     let r: save.SaveReader = r_in
     let world: RsWorld = RsWorld.new()
     let has_disks: bool = false
+    let ext_voids: Vec<bool> = Vec.new<bool>()
+    let ext_filters: Vec<resource.ResourceFilter> = Vec.new<resource.ResourceFilter>()
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
         if f.tag == 1u16 {
@@ -3301,6 +4498,13 @@ pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fa
             world.nodes.ext_last_rev.push(0u64)
             world.nodes.ext_sync_gen.push(0u32)
             world.nodes.ext_synced.push(false)
+            let xvx: bool = save.SaveReader.get_optional_bool(xr, 6u16) ?? false
+            let xflt: resource.ResourceFilter = match save.SaveReader.get_optional_bytes(xr, 7u16) {
+                .Some(fb) => rsw_unpack_filter(fb)?,
+                .None => resource.ResourceFilter.allow_all(),
+            }
+            ext_voids.push(xvx)
+            ext_filters.push(move xflt)
         } else if f.tag == 14u16 {
             let .Some(kr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
             let knid: u32 = save.SaveReader.get_optional_u32(kr, 1u16) ?? 0u32
@@ -3423,6 +4627,28 @@ pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fa
                 last_output_key: lout
                 reserved: move res
             })
+        } else if f.tag == 19u16 {
+            let .Some(sbr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let snid: u32 = save.SaveReader.get_optional_u32(sbr, 1u16) ?? 0u32
+            let sdi: Option<u32> = save.SaveReader.get_optional_u32(sbr, 2u16)
+            world.nodes.sblock_node.push(snid)
+            world.nodes.sblock_disk_idx.push(sdi)
+        } else if f.tag == 20u16 {
+            let .Some(mct) = save.SaveReader.read_u32(r, f) else { fail save.SaveError.BadHeader }
+            world.max_concurrent_tasks = mct
+        } else if f.tag == 21u16 {
+            let .Some(ir) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let ci: u32 = save.SaveReader.get_optional_u32(ir, 1u16) ?? 0u32
+            let tid: u32 = save.SaveReader.get_optional_u32(ir, 2u16) ?? 0u32
+            let sidx: u32 = save.SaveReader.get_optional_u32(ir, 3u16) ?? 0u32
+            let .Some(pb) = save.SaveReader.get_optional_bytes(ir, 4u16) else { fail save.SaveError.BadHeader }
+            let pend: Vec<(u64, i64)> = rsw_unpack_pairs(pb)?
+            world.crafter_inflight.push(CrafterInflight {
+                crafter_idx: ci
+                task_id: tid
+                step_idx: sidx
+                pending: move pend
+            })
         } else {
             save.SaveReader.skip_field(mut r, f)
         }
@@ -3439,14 +4665,43 @@ pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fa
             world.nodes.ext_priorities[ei],
             world.nodes.ext_access_mode[ei],
         )
+        let sidx: u64 = world.storage.ext_sources.len() - 1u64
+        if ei < ext_voids.len() {
+            world.storage.ext_sources[sidx].void_excess = ext_voids[ei]
+        }
+        if ei < ext_filters.len() {
+            let fc: resource.ResourceFilter = resource.ResourceFilter.new(ext_filters[ei].mode)
+            fc.match_meta = ext_filters[ei].match_meta
+            fc.match_kind = ext_filters[ei].match_kind
+            fc.kind_mask = ext_filters[ei].kind_mask
+            fc.min_amount = ext_filters[ei].min_amount
+            fc.max_amount = ext_filters[ei].max_amount
+            let ki: u64 = 0u64
+            while ki < ext_filters[ei].keys.len() {
+                resource.ResourceFilter.add_key(mut fc, ext_filters[ei].keys[ki])
+                ki += 1u64
+            }
+            ki = 0u64
+            while ki < ext_filters[ei].tag_ids.len() {
+                resource.ResourceFilter.add_tag(mut fc, ext_filters[ei].tag_ids[ki])
+                ki += 1u64
+            }
+            ki = 0u64
+            while ki < ext_filters[ei].mod_ids.len() {
+                resource.ResourceFilter.add_mod(mut fc, ext_filters[ei].mod_ids[ki])
+                ki += 1u64
+            }
+            world.storage.ext_sources[sidx].filter = move fc
+        }
         ensure_monotonic_mount_seq(
             mut world.storage,
             true,
-            world.storage.ext_sources.len() - 1u64,
+            sidx,
             assigned,
         )
         ei += 1u64
     }
+    rebuild_task_queue(mut world)
     RsNodePool.rebuild_all_connect_masks(mut world.nodes)
     world
 }

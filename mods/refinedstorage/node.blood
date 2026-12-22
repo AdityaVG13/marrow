@@ -284,23 +284,26 @@ pub fn redstone_mode_from_u8(raw: u8) -> Option<RedstoneMode> {
 /// Locking and redstone trigger policy for a `Crafter` node.
 @derive(Copy, Eq)
 pub enum CrafterMode {
-    /// Dispatches whenever idle and a pattern step is ready.
+    /// Never locks after dispatching; dispatches whenever a pattern step is ready.
     Ignore,
     /// Waits for an explicit redstone pulse before dispatching a ready step.
     Pulse,
-    /// Dispatches only while receiving a continuous high redstone signal.
+    /// Locks while redstone signal is low (dispatches while receiving high redstone).
     Signal,
-    /// Locks the crafter to the dispatching task until that task's pending work completes.
+    /// Locks the crafter to the dispatching task until all expected outputs arrive.
     LockUntilDone,
+    /// Locks while redstone signal is high (dispatches while receiving low redstone).
+    SignalLow,
 }
 
-/// Converts `mode` to its compact `u8` discriminant (`0..=3`).
+/// Converts `mode` to its compact `u8` discriminant (`0..=4`).
 pub fn crafter_mode_to_u8(mode: CrafterMode) -> u8 {
     match mode {
         .Ignore => 0u8,
         .Pulse => 1u8,
         .Signal => 2u8,
         .LockUntilDone => 3u8,
+        .SignalLow => 4u8,
     }
 }
 
@@ -311,6 +314,7 @@ pub fn crafter_mode_from_u8(raw: u8) -> Option<CrafterMode> {
         1u8 => .Some(CrafterMode.Pulse),
         2u8 => .Some(CrafterMode.Signal),
         3u8 => .Some(CrafterMode.LockUntilDone),
+        4u8 => .Some(CrafterMode.SignalLow),
         _ => .None,
     }
 }
@@ -508,6 +512,8 @@ pub struct UpgradeSet {
     pub range: u8
     /// Whether a Creative Range Upgrade is installed.
     pub creative_range: bool
+    /// Whether a Void Excess Upgrade is installed (discards matching overflow when full).
+    pub void_upgrade: bool
 }
 
 /// Returns an `UpgradeSet` with no upgrades installed.
@@ -521,6 +527,7 @@ pub fn UpgradeSet.empty() -> UpgradeSet {
         silk: false
         range: 0u8
         creative_range: false
+        void_upgrade: false
     }
 }
 
@@ -535,6 +542,7 @@ pub fn UpgradeSet.normalized(u: UpgradeSet) -> UpgradeSet {
         silk: u.silk
         range: if u.range > RS_MAX_RANGE_UPGRADES { RS_MAX_RANGE_UPGRADES } else { u.range }
         creative_range: u.creative_range
+        void_upgrade: u.void_upgrade
     }
 }
 
@@ -555,6 +563,9 @@ pub fn UpgradeSet.energy_usage(u: UpgradeSet) -> i64 {
     }
     if n.silk {
         cost += 16i64
+    }
+    if n.void_upgrade {
+        cost += 4i64
     }
     cost
 }
@@ -840,6 +851,12 @@ pub struct RsNodePool {
     pub crafter_pulse_pending: Vec<bool>
     /// Optional attached external inventory index for processing machine output.
     pub crafter_target_inv: Vec<Option<u32>>
+
+    // --- StorageBlock sidecar columns ---
+    /// Owning node ID for each StorageBlock record.
+    pub sblock_node: Vec<u32>
+    /// Dense index into `StorageNetwork.disks` for this StorageBlock's backing storage, if mounted.
+    pub sblock_disk_idx: Vec<Option<u32>>
 }
 
 /// Creates an empty `RsNodePool`.
@@ -914,6 +931,9 @@ pub fn RsNodePool.new() -> RsNodePool {
         crafter_locked_task: Vec.new<Option<u32>>()
         crafter_pulse_pending: Vec.new<bool>()
         crafter_target_inv: Vec.new<Option<u32>>()
+
+        sblock_node: Vec.new<u32>()
+        sblock_disk_idx: Vec.new<Option<u32>>()
     }
 }
 
@@ -1256,6 +1276,58 @@ pub fn RsNodePool.add_crafter(
     pool.crafter_pulse_pending.push(false)
     pool.crafter_target_inv.push(.None)
     nid
+}
+
+/// Appends a `StorageBlock` node for `block_base_id` (`RS_ITEM_STORAGE_BLOCK_1K..=RS_CREATIVE_FLUID_STORAGE_BLOCK`)
+/// with an unmounted backing storage slot and returns its node ID, or `.None` if `block_base_id` is invalid.
+pub fn RsNodePool.add_storage_block(
+    mut pool: RsNodePool,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_base_id: u32,
+) -> Option<u32> {
+    if block_base_id < RS_ITEM_STORAGE_BLOCK_1K || block_base_id > RS_CREATIVE_FLUID_STORAGE_BLOCK {
+        return .None
+    }
+    let sbi: u32 = pool.sblock_node.len().to_u32()
+    let td: u8 = (block_base_id - RS_ITEM_STORAGE_BLOCK_1K).to_u8()
+    let nid: u32 = RsNodePool.add_node_ext(
+        mut pool,
+        RsNodeKind.StorageBlock,
+        block_base_id,
+        dim,
+        x,
+        y,
+        z,
+        RS_COLOR_DEFAULT_CABLE,
+        0u8,
+        world_pool.FACE_NORTH,
+        td,
+        sbi,
+    )
+    pool.sblock_node.push(nid)
+    pool.sblock_disk_idx.push(.None)
+    .Some(nid)
+}
+
+/// Sets the optional target external inventory index on a Crafter node.
+pub fn RsNodePool.set_crafter_target_inv(
+    mut pool: RsNodePool,
+    node_id: u32,
+    target_inv: Option<u32>,
+) -> bool {
+    let idx: u64 = node_id.to_u64()
+    if idx >= pool.alive.len() || !pool.alive[idx] || pool.kinds[idx] != RsNodeKind.Crafter {
+        return false
+    }
+    let ci: u64 = pool.payload_idx[idx].to_u64()
+    if ci >= pool.crafter_target_inv.len() {
+        return false
+    }
+    pool.crafter_target_inv[ci] = target_inv
+    true
 }
 
 /// Appends a sidecar-free node (`Grid`, `CraftingGrid`, `PatternGrid`, `AutocrafterManager`,

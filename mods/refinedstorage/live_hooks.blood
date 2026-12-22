@@ -1885,6 +1885,14 @@ priv fn rlh_commit_device_to_world(mut st: RsLiveState, mut db: RsDeviceBinding)
         .ExternalStorage => {
             if rlh_resolve_device_node(st, RsNodeKind.ExternalStorage) is .Some(nid) {
                 let _: bool = rs_external_storage_apply_to_node(st.ext_storage_state, mut st.world.nodes, nid)
+                let ei_u32: u32 = st.world.nodes.payload_idx[nid.to_u64()]
+                if ei_u32 != RS_NO_PAYLOAD && ei_u32.to_u64() < st.world.nodes.ext_priorities.len() {
+                    let ei: u64 = ei_u32.to_u64()
+                    let prio: i32 = st.world.nodes.ext_priorities[ei]
+                    let am: u8 = st.world.nodes.ext_access_mode[ei]
+                    let _: bool = RsWorld.set_external_storage_priority(mut st.world, nid, prio)
+                    let _: bool = RsWorld.set_external_storage_access(mut st.world, nid, am)
+                }
             }
         },
         .Crafter => {
@@ -2606,10 +2614,30 @@ priv fn rlh_step_phase2(mut st: RsLiveState) {
     while dmi < st.phase2.manipulators.len() {
         if powered && st.phase2.manipulators[dmi].active && st.disk_manip_rate > 0i64 {
             let mode: DiskManipMode = st.phase2.manipulators[dmi].mode
+            let rate: i64 = st.disk_manip_rate
+            let di_nid_opt: Option<u32> = .None
+            let dni: u64 = 0u64
+            while dni < st.world.nodes.alive.len() {
+                if st.world.nodes.alive[dni]
+                    && st.world.nodes.kinds[dni] == RsNodeKind.DiskInterface
+                    && st.world.nodes.payload_idx[dni].to_u64() == dmi
+                {
+                    di_nid_opt = .Some(dni.to_u32())
+                    break
+                }
+                dni += 1u64
+            }
+            if di_nid_opt is .Some(di_nid) {
+                let di_up: UpgradeSet = st.world.nodes.upgrades[di_nid.to_u64()]
+                if di_up.speed > 0u8 || di_up.stack {
+                    let is_fl: bool = rac_manip_work_is_fluid(st.phase2.manipulators[dmi])
+                    rate = rs_disk_interface_batch_size(di_up, is_fl)
+                }
+            }
             let moved: i64 = DiskManipulator.step(
                 mut st.phase2.manipulators[dmi],
                 mut st.world.storage,
-                st.disk_manip_rate,
+                rate,
             )
             if moved > 0i64 {
                 st.last_io_moved = resource.sat_add_i64(st.last_io_moved, moved)
@@ -3971,86 +3999,13 @@ priv fn rlh_render_io(mut st: RsLiveState, mut ctx: ui.UiContext, th: kit_vanill
 }
 
 priv fn rlh_render_monitor(mut st: RsLiveState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
-    let view: RsMonitorGuiView = RsMonitorGuiView.new()
+    let view: RsMonitorGuiView = populate_monitor_gui_view(
+        st.world,
+        st.monitor_selected_task,
+        RLH_MAX_TREE_NODES,
+    )
     view.task_scroll_y = st.monitor_task_scroll_y
-    let tn: u64 = st.world.active_tasks.len()
-    if tn > 0u64 {
-        if st.monitor_selected_task < 0i32 || st.monitor_selected_task.to_u64() >= tn {
-            st.monitor_selected_task = 0i32
-        }
-    } else {
-        st.monitor_selected_task = RS_NO_SELECTION
-    }
-    view.selected_task = st.monitor_selected_task
-
-    let ti: u64 = 0u64
-    while ti < tn {
-        let sn: u64 = st.world.active_tasks[ti].steps.len()
-        let done: u64 = 0u64
-        let si: u64 = 0u64
-        while si < sn {
-            if st.world.active_tasks[ti].step_state[si] == RLH_STEP_DONE {
-                done += 1u64
-            }
-            si += 1u64
-        }
-        let prog: f32 = if sn > 0u64 { done.to_f32() / sn.to_f32() } else { 1.0f32 }
-        let tid: u32 = if ti < st.world.task_ids.len() { st.world.task_ids[ti] } else { (ti + 1u64).to_u32() }
-        view.tasks.push(RsMonitorTask {
-            task_id: tid.to_u64()
-            target_key: st.world.active_tasks[ti].target_key
-            amount: st.world.active_tasks[ti].target_count
-            progress01: prog
-            label: "Task #$tid"
-        })
-        ti += 1u64
-    }
-
-    if st.monitor_selected_task >= 0i32 && st.monitor_selected_task.to_u64() < tn {
-        let sel: u64 = st.monitor_selected_task.to_u64()
-        let sn: u64 = st.world.active_tasks[sel].steps.len()
-        let si: u64 = 0u64
-        while si < sn {
-            let stp: craft.CraftStep = st.world.active_tasks[sel].steps[si]
-            let sstate: u8 = st.world.active_tasks[sel].step_state[si]
-            let bucket: RsCraftItemStatus = if sstate == RLH_STEP_DISPATCHED {
-                if stp.is_processing {
-                    view.processing_count = resource.sat_add_i64(view.processing_count, stp.count)
-                    RsCraftItemStatus.Processing
-                } else {
-                    view.crafting_count = resource.sat_add_i64(view.crafting_count, stp.count)
-                    RsCraftItemStatus.Crafting
-                }
-            } else if sstate == RLH_STEP_HOLD {
-                view.missing_count = resource.sat_add_i64(view.missing_count, stp.count)
-                RsCraftItemStatus.Missing
-            } else {
-                if sstate == RLH_STEP_QUEUED {
-                    view.scheduled_count = resource.sat_add_i64(view.scheduled_count, stp.count)
-                }
-                RsCraftItemStatus.Scheduled
-            }
-            if sstate != RLH_STEP_DONE && view.status_items.len() < RLH_MAX_TREE_NODES {
-                view.status_items.push(RsMonitorItem {
-                    item_key: stp.output_key
-                    amount: stp.count
-                    status: bucket
-                    label: "Step #${si}"
-                })
-            }
-            if view.tree_nodes.len() < RLH_MAX_TREE_NODES {
-                let parent: u32 = if si == 0u64 { RS_TREE_NO_PARENT } else { (si - 1u64).to_u32() }
-                view.tree_nodes.push(RsCraftTreeNode {
-                    parent_idx: parent
-                    item_key: stp.output_key
-                    amount: stp.count
-                    status: bucket
-                    label: "Step #${si}"
-                })
-            }
-            si += 1u64
-        }
-    }
+    st.monitor_selected_task = view.selected_task
 
     let (ox, oy): (f32, f32) = rlh_center_origin(ctx, RLH_MONITOR_PANEL_W.to_f32(), RLH_MONITOR_PANEL_H.to_f32())
     let res: RsMonitorGuiResult = render_autocraft_monitor_gui(mut ctx, th, ox, oy, view)
@@ -4493,21 +4448,17 @@ priv fn rlh_populate_core_sdk_frame(
             }
         },
         .AutocraftMonitor => {
-            let tn: u64 = st.world.active_tasks.len()
-            let ti: u64 = 0u64
-            while ti < tn {
-                let tid: u32 = if ti < st.world.task_ids.len() { st.world.task_ids[ti] } else { (ti + 1u64).to_u32() }
-                data.tasks.push(RsMonitorTask {
-                    task_id: tid.to_u64()
-                    target_key: st.world.active_tasks[ti].target_key
-                    amount: st.world.active_tasks[ti].target_count
-                    progress01: 0.0f32
-                    label: "Task #$tid"
-                })
-                ti += 1u64
-            }
+            let mv: RsMonitorGuiView = populate_monitor_gui_view(
+                st.world,
+                st.monitor_selected_task,
+                RLH_MAX_TREE_NODES,
+            )
+            let tn: u64 = mv.tasks.len()
+            data.tasks = move mv.tasks
+            data.status_items = move mv.status_items
+            data.tree_nodes = move mv.tree_nodes
             let _: bool = net.SyncState.set_i64(mut b.state, b.sync.task_count, tn.to_i64())
-            let _: bool = net.SyncState.set_i64(mut b.state, b.sync.selected_task, st.monitor_selected_task.to_i64())
+            let _: bool = net.SyncState.set_i64(mut b.state, b.sync.selected_task, mv.selected_task.to_i64())
             b.scroll_y = st.monitor_task_scroll_y
         },
         .Controller => {
@@ -5089,15 +5040,14 @@ pub fn rs_handle_block_place(
             RS_NO_PAYLOAD,
         )
     } else if base_id >= RS_ITEM_STORAGE_BLOCK_1K && base_id <= RS_CREATIVE_FLUID_STORAGE_BLOCK {
-        let td: u8 = (base_id - RS_ITEM_STORAGE_BLOCK_1K).to_u8()
-        let _: u32 = RsNodePool.add_node_ext(
-            mut st.world.nodes,
-            RsNodeKind.StorageBlock,
-            base_id,
-            dim, x, y, z,
-            RS_COLOR_DEFAULT_CABLE, 0u8, f_north, td,
-            RS_NO_PAYLOAD,
-        )
+        let .Some(sbnid) = RsNodePool.add_storage_block(mut st.world.nodes, dim, x, y, z, base_id) else {
+            return false
+        }
+        let u_hi: u64 = 0x5253_5342_0000_0000u64 | base_id.to_u64() | ((dim.to_u64() & 0xFFFFu64) << 16u64)
+        let u_lo: u64 = marrow.pack_block_pos(x, y, z)
+        if make_disk_for_id(base_id, u_hi, u_lo) is .Some(disk) {
+            let _: bool = RsWorld.mount_storage_block(mut st.world, sbnid, move disk)
+        }
     } else if base_id == RS_MACHINE_CASING {
         let _: u32 = RsNodePool.add_node_ext(
             mut st.world.nodes,
@@ -5260,6 +5210,12 @@ pub fn rs_handle_block_break(
                     sync_grid = true
                 }
                 s += 1u64
+            }
+        },
+        .StorageBlock => {
+            if RsWorld.unmount_storage_block(mut st.world, nid) is .Some(disk) {
+                out.disks.push(move disk)
+                sync_grid = true
             }
         },
         .Controller => {
