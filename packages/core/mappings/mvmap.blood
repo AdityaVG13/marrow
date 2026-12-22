@@ -287,8 +287,7 @@ pub fn mvmap_entry_kind(entry: MvmapEntry) -> u32 {
     entry.flags & MVMAP_KIND_MASK
 }
 
-priv fn valid_token(s: str, allow_empty: bool) -> bool {
-    let raw: [u8] = s
+priv fn valid_token_bytes(raw: [u8], allow_empty: bool) -> bool {
     let n: u64 = raw.len()
     if n == 0u64 {
         return allow_empty
@@ -302,6 +301,10 @@ priv fn valid_token(s: str, allow_empty: bool) -> bool {
         i += 1u64
     }
     true
+}
+
+priv fn valid_token(s: str, allow_empty: bool) -> bool {
+    valid_token_bytes(s, allow_empty)
 }
 
 priv fn key_matches_parts(
@@ -995,14 +998,20 @@ pub fn mvmap_verify_checked(raw: [u8]) fails { MvmapError } {
         if !std.bytes.is_valid_utf8(key_slice) || !std.bytes.is_valid_utf8(name_slice) {
             fail MvmapError.InvalidUtf8
         }
-        if dl > 0u64 {
+        let desc_valid: bool = if dl > 0u64 {
             let ds: u64 = b.pool_start + doff
-            if !std.bytes.is_valid_utf8(raw[ds..ds + dl]) {
+            let desc_slice: [u8] = raw[ds..ds + dl]
+            if !std.bytes.is_valid_utf8(desc_slice) {
                 fail MvmapError.InvalidUtf8
             }
+            valid_token_bytes(desc_slice, false)
+        } else {
+            true
         }
         if kl < 3u64 || key_slice[0u64] != want_tag || key_slice[1u64] != MVMAP_SEP
-            || count_seps(key_slice) != want_seps || !key_segments_non_empty(key_slice) {
+            || count_seps(key_slice) != want_seps || !key_segments_non_empty(key_slice)
+            || !valid_token_bytes(name_slice, false) || !desc_valid
+        {
             fail MvmapError.InvalidKey
         }
         if std.hash.xxh64(key_slice, 0u64) != h {
@@ -1251,4 +1260,84 @@ pub fn mvmap_find_method_desc(
         .None => .None,
         .Some(e) => .Some(mvmap_obf_desc(raw, e)),
     }
+}
+
+priv fn mvmap_test_reseal_in_place(mut buf: Vec<u8>) {
+    let body_len: u64 = buf.len() - MVMAP_CHECKSUM_BYTES
+    let v = buf.view_of_mut()
+    let digest: [u8; 32] = std.hash.blake3(v[0u64..body_len])
+    let i: u64 = 0u64
+    while i < 32u64 {
+        v[body_len + i] = digest[i]
+        i += 1u64
+    }
+}
+
+priv fn mvmap_test_verify_err(raw: [u8]) -> Option<MvmapError> {
+    try {
+        mvmap_verify_checked(raw)?
+        .None
+    } catch {
+        MvmapError.Truncated => .Some(MvmapError.Truncated),
+        MvmapError.BadMagic => .Some(MvmapError.BadMagic),
+        MvmapError.BadFlags => .Some(MvmapError.BadFlags),
+        MvmapError.TrailingBytes => .Some(MvmapError.TrailingBytes),
+        MvmapError.SizeOverflow => .Some(MvmapError.SizeOverflow),
+        MvmapError.ChecksumMismatch => .Some(MvmapError.ChecksumMismatch),
+        MvmapError.InvalidUtf8 => .Some(MvmapError.InvalidUtf8),
+        MvmapError.Unsorted => .Some(MvmapError.Unsorted),
+        MvmapError.HashMismatch => .Some(MvmapError.HashMismatch),
+        MvmapError.Duplicate => .Some(MvmapError.Duplicate),
+        MvmapError.OutOfBounds => .Some(MvmapError.OutOfBounds),
+        MvmapError.InvalidKey => .Some(MvmapError.InvalidKey),
+        MvmapError.CountMismatch => .Some(MvmapError.CountMismatch),
+    }
+}
+
+test "mvmap_verify_rejects_invalid_target_token_bytes" {
+    let b: MvmapBuilder = MvmapBuilder.new(wire.MC_1_21_1)
+    assert b.add_class("A", "x")
+    let good: Vec<u8> = b.finish()
+    assert mvmap_verify(good)
+    let pool_start: u64 = MVMAP_HEADER_BYTES + MVMAP_ENTRY_BYTES
+
+    // Pool is "C\tAx": point obf_name at offset 1, length 1 (the tab separator).
+    let tab_name: Vec<u8> = good.clone()
+    let tv = tab_name.view_of_mut()
+    wire.put_u32_le(mut tv, MVMAP_HEADER_BYTES + 16u64, 1u32)
+    wire.put_u32_le(mut tv, MVMAP_HEADER_BYTES + 20u64, 1u32)
+    mvmap_test_reseal_in_place(mut tab_name)
+    assert mvmap_test_verify_err(tab_name) == .Some(MvmapError.InvalidKey)
+    assert !mvmap_verify(tab_name)
+
+    // Reject NUL, LF, and CR in obf_name.
+    let bad_bytes: [u8; 3] = [0u8, '\n', '\r']
+    let mut_img: Vec<u8> = good.clone()
+    let no: u64 = wire.get_u32_le(mut_img.view_of(), MVMAP_HEADER_BYTES + 16u64).to_u64()
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let mv = mut_img.view_of_mut()
+        mv[pool_start + no] = bad_bytes[bi]
+        mvmap_test_reseal_in_place(mut mut_img)
+        assert mvmap_test_verify_err(mut_img) == .Some(MvmapError.InvalidKey)
+        assert !mvmap_verify(mut_img)
+        bi += 1u64
+    }
+
+    // Invalid UTF-8 in obf_name still reports InvalidUtf8 before token validation.
+    let bad_utf8: Vec<u8> = good.clone()
+    let uv = bad_utf8.view_of_mut()
+    uv[pool_start + no] = 0xFFu8
+    mvmap_test_reseal_in_place(mut bad_utf8)
+    assert mvmap_test_verify_err(bad_utf8) == .Some(MvmapError.InvalidUtf8)
+    assert !mvmap_verify(bad_utf8)
+
+    // Point obf_desc at the tab byte in the pool (offset 1, length 1).
+    let tab_desc: Vec<u8> = good.clone()
+    let dv = tab_desc.view_of_mut()
+    wire.put_u32_le(mut dv, MVMAP_HEADER_BYTES + 24u64, 1u32)
+    wire.put_u32_le(mut dv, MVMAP_HEADER_BYTES + 28u64, 1u32)
+    mvmap_test_reseal_in_place(mut tab_desc)
+    assert mvmap_test_verify_err(tab_desc) == .Some(MvmapError.InvalidKey)
+    assert !mvmap_verify(tab_desc)
 }

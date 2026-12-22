@@ -602,6 +602,23 @@ priv fn tt_find_std_store(repo_root: str) -> str needs { std.sys.Env } {
 // 3. Tier 0: check --strict-wiring, docs --verify, prop, abi-gen --check
 // ---------------------------------------------------------------------------
 
+priv fn tt_select_prop_suites(filter: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let match_all: bool = test_tiers_matches_filter("tier0:prop", filter)
+    let si: u64 = 0u64
+    while si < PROP_ALL_SUITE_COUNT {
+        let sname: str = "prop:${prop_suite_name(si)}"
+        if match_all
+            || test_tiers_matches_filter(sname, filter)
+            || test_tiers_matches_filter("tier0:${sname}", filter)
+        {
+            out.push(si)
+        }
+        si += 1u64
+    }
+    out
+}
+
 priv fn tt_run_tier0(
     opts: TestTiersOptions,
     repo_root: str,
@@ -656,28 +673,32 @@ priv fn tt_run_tier0(
 
     // 0c. marrow prop --json
     let seed_hex: str = format_prop_seed_hex(opts.seed)
-    if opts.dry_run {
-        if test_tiers_matches_filter("tier0:prop", opts.filter) {
-            rows.push(tt_row("core", "tier0:prop", "dry_run", 0u64, "would run `marrow prop --seed ${seed_hex} --cases ${opts.cases} --json`"))
-        }
-    } else if opts.filter.len() == 0u64 || ascii_lower_str(opts.filter).contains("prop") || test_tiers_matches_filter("tier0:prop", opts.filter) {
-        let rep: PropReport = prop_run_suites_timed(opts.seed, opts.cases.to_u64())
-        let si: u64 = 0u64
-        while si < rep.suites.len() {
-            let s: PropSuiteResult = rep.suites[si]
-            let sname: str = "prop:${s.name}"
-            if test_tiers_matches_filter(sname, opts.filter) || test_tiers_matches_filter("tier0:${sname}", opts.filter) {
-                let det: str = if s.ok {
-                    "${s.passed}/${s.cases} cases passed (seed=${seed_hex})"
-                } else {
-                    "${s.passed}/${s.cases} passed, ${s.failed} failed (seed=${seed_hex}): ${s.first_failure}"
-                }
-                let r: McDriverRow = tt_row("core", sname, if s.ok { "pass" } else { "fail" }, s.elapsed_ms.to_u64(), det)
-                r.traps = .Some(0u64)
-                rows.push(move r)
+    let prop_suites: Vec<u64> = tt_select_prop_suites(opts.filter)
+    let psi: u64 = 0u64
+    while psi < prop_suites.len() {
+        let idx: u64 = prop_suites[psi]
+        let suite_name: str = prop_suite_name(idx)
+        let sname: str = "prop:${suite_name}"
+        if opts.dry_run {
+            rows.push(tt_row(
+                "core",
+                "tier0:${sname}",
+                "dry_run",
+                0u64,
+                "would run `marrow prop` suite `${suite_name}` (seed=${seed_hex}, cases=${opts.cases})",
+            ))
+        } else {
+            let s: PropSuiteResult = prop_run_single_suite_timed(idx, opts.seed, opts.cases.to_u64())
+            let det: str = if s.ok {
+                "${s.passed}/${s.cases} cases passed (seed=${seed_hex})"
+            } else {
+                "${s.passed}/${s.cases} passed, ${s.failed} failed (seed=${seed_hex}): ${s.first_failure}"
             }
-            si += 1u64
+            let r: McDriverRow = tt_row("core", sname, if s.ok { "pass" } else { "fail" }, s.elapsed_ms.to_u64(), det)
+            r.traps = .Some(0u64)
+            rows.push(move r)
         }
+        psi += 1u64
     }
 
     // 0d. marrow abi-gen --check --out-java host/src/main/java/com/marrow/hostcore/HostAbi.java
@@ -1418,4 +1439,63 @@ pub fn cmd_test_tiers(args: [str]) -> i32 needs {
         tt_print_markdown(opts.tier, opts.seed, opts.report_path, summary, rows.view_of())
     }
     if summary.fail == 0u64 && summary.refused == 0u64 { 0i32 } else { 1i32 }
+}
+
+test "cli_test_tiers_prop_suite_filter_and_dry_run" {
+    assert tt_select_prop_suites("").len() == PROP_ALL_SUITE_COUNT
+    assert tt_select_prop_suites("prop").len() == PROP_ALL_SUITE_COUNT
+    assert tt_select_prop_suites("tier0:prop").len() == PROP_ALL_SUITE_COUNT
+    assert tt_select_prop_suites("tier0:*prop").len() == PROP_ALL_SUITE_COUNT
+    assert tt_select_prop_suites("abi_gen").len() == 0u64
+    assert tt_select_prop_suites("no_such_suite").len() == 0u64
+
+    let pats: [str; 6] = ["wire", "WIRE", "prop:wire", "tier0:prop:wire", "*wire", "tier0:*wire"]
+    let pi: u64 = 0u64
+    while pi < 6u64 {
+        let sel: Vec<u64> = tt_select_prop_suites(pats[pi])
+        assert sel.len() == 1u64
+        assert prop_suite_name(sel[0u64]) == "wire"
+        pi += 1u64
+    }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+        let tmp_rep: str = pjoin(std.sys.temp_dir(), "marrow-tt-prop-filter-${std.sys.Clock.now()}.json")
+        defer { fs_remove_quiet(tmp_rep) }
+
+        provide { TtCaptureStdio(cap) } {
+            let rc_dry: i32 = cmd_test_tiers([
+                "test-tiers", "--tier", "0", "--filter", "wire", "--cases", "1",
+                "--report", tmp_rep.clone(), "--dry-run", "--json",
+            ])
+            let out_dry: str = tt_take_buf(cap)
+            assert rc_dry == 0i32
+            assert !fs_exists(tmp_rep)
+            assert out_dry.contains("tier0:prop:wire")
+            assert out_dry.contains("\"total\":1")
+            assert out_dry.contains("\"dry_run\":1")
+
+            let rc_run: i32 = cmd_test_tiers([
+                "test-tiers", "--tier", "0", "--filter", "wire", "--cases", "1",
+                "--report", tmp_rep.clone(), "--json",
+            ])
+            let out_run: str = tt_take_buf(cap)
+            assert rc_run == 0i32
+            assert out_run.contains("\"scenario\":\"prop:wire\"")
+            assert out_run.contains("\"total\":1")
+            assert out_run.contains("\"pass\":1")
+            assert !out_run.contains("\"scenario\":\"prop:pack\"")
+
+            let rc_text: i32 = cmd_test_tiers([
+                "test-tiers", "--tier", "0", "--filter", "prop:text", "--cases", "1",
+                "--report", tmp_rep.clone(), "--json",
+            ])
+            let out_text: str = tt_take_buf(cap)
+            assert rc_text == 0i32
+            assert out_text.contains("\"scenario\":\"prop:text\"")
+            assert out_text.contains("\"total\":1")
+            assert out_text.contains("\"pass\":1")
+        }
+    }
 }

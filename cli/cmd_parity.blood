@@ -176,6 +176,26 @@ priv fn parity_path_is_ancestor_or_same(ancestor: str, candidate: str) -> bool n
     rel_dir_from_root(kc, ka) is .Some { .. }
 }
 
+priv fn parity_resolve_clean_path(p: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let resolved: str = resolve_abs_path(p)
+    let norm: str = normalize_posix_path(resolved)
+    let stripped: str = if is_win() && norm.starts_with("//?/") && norm.len() >= 6u64 {
+        norm[4u64..norm.len()].clone()
+    } else {
+        norm
+    }
+    let for_norm: str = if is_win() && stripped.len() == 2u64 && stripped.byte(1u64) == ':' {
+        "${stripped}/"
+    } else {
+        stripped
+    }
+    normalize_posix_path(std.path.normalize(for_norm))
+}
+
+priv fn parity_paths_overlap(a: str, b: str) -> bool needs { std.sys.Env } {
+    parity_path_is_ancestor_or_same(a, b) || parity_path_is_ancestor_or_same(b, a)
+}
+
 priv fn parity_collect_pngs_rec(
     base_dir: str,
     rel_prefix: str,
@@ -1720,6 +1740,18 @@ pub fn run_snapshot(
     if !fs_is_dir(golden_dir) {
         return .Err("--golden directory does not exist: ${golden_dir}")
     }
+    let want_diff: bool = diff_dir.len() > 0u64
+    if want_diff {
+        let abs_diff: str = parity_resolve_clean_path(diff_dir)
+        let abs_gold: str = parity_resolve_clean_path(golden_dir)
+        let abs_act: str = parity_resolve_clean_path(actual_dir)
+        if parity_paths_overlap(abs_diff, abs_gold) {
+            return .Err("--diff-dir cannot overlap --golden directory")
+        }
+        if parity_paths_overlap(abs_diff, abs_act) {
+            return .Err("--diff-dir cannot overlap --actual directory")
+        }
+    }
     let pngs: Vec<str> = Vec.new<str>()
     let syms: Vec<str> = Vec.new<str>()
     parity_collect_pngs_rec(golden_dir, "", 0u32, mut pngs, mut syms)
@@ -1729,8 +1761,6 @@ pub fn run_snapshot(
         files.push(snapshot_simple_outcome(syms[si], "failed", "refusing symlink golden PNG"))
         si += 1u64
     }
-
-    let want_diff: bool = diff_dir.len() > 0u64
     let i: u64 = 0u64
     while i < pngs.len() {
         let rel: str = pngs[i].clone()
@@ -2597,5 +2627,139 @@ test "cli_sdk_install_full_and_resolve_priority" {
         assert parity_test_write_fake_sdk(incomplete)
         assert write_workspace_blood(incomplete, sdk_stage_rel_dirs())
         assert install_sdk_packages_with_opts(incomplete, pjoin(base, "incomplete-out"), true) is .Err { .. }
+    }
+}
+
+test "cli_snapshot_rejects_overlapping_diff_dir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-snapshot-overlap-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let actual_root: str = pjoin(base, "act_root")
+        let golden_root: str = pjoin(base, "gold_root")
+        let actual_dir: str = pjoin(actual_root, "runs")
+        let golden_dir: str = pjoin(golden_root, "refs")
+        let sibling_diff: str = pjoin(golden_root, "refs_diff")
+        let other_dir: str = pjoin(golden_root, "other")
+        assert fs_mkdir_all(actual_dir)
+        assert fs_mkdir_all(golden_dir)
+        assert fs_mkdir_all(other_dir)
+
+        let px_gold_a: Vec<u8> = parity_test_solid_rgba(4u32, 4u32, 10u8, 20u8, 30u8, 255u8)
+        let px_gold_sentinel: Vec<u8> = parity_test_solid_rgba(4u32, 4u32, 17u8, 133u8, 211u8, 255u8)
+        let px_act_a: Vec<u8> = parity_test_solid_rgba(4u32, 4u32, 240u8, 240u8, 240u8, 255u8)
+        let px_act_sentinel: Vec<u8> = parity_test_solid_rgba(4u32, 4u32, 99u8, 55u8, 11u8, 255u8)
+        assert parity_test_write_png(pjoin(golden_dir, "a.png"), 4u32, 4u32, px_gold_a)
+        assert parity_test_write_png(pjoin(golden_dir, "a_diff.png"), 4u32, 4u32, px_gold_sentinel)
+        assert parity_test_write_png(pjoin(golden_dir, "refs/a.png"), 4u32, 4u32, px_gold_a)
+        assert parity_test_write_png(pjoin(actual_dir, "a.png"), 4u32, 4u32, px_act_a)
+        assert parity_test_write_png(pjoin(actual_dir, "a_diff.png"), 4u32, 4u32, px_act_sentinel)
+        assert parity_test_write_png(pjoin(actual_dir, "runs/a.png"), 4u32, 4u32, px_act_a)
+
+        let gold_sentinel_path: str = pjoin(golden_dir, "a_diff.png")
+        let act_sentinel_path: str = pjoin(actual_dir, "a_diff.png")
+        let orig_gold_sentinel: Vec<u8> = match fs_read_bytes(gold_sentinel_path) {
+            .Some(v) => move v,
+            .None => { assert false; Vec.new<u8>() },
+        }
+        let orig_act_sentinel: Vec<u8> = match fs_read_bytes(act_sentinel_path) {
+            .Some(v) => move v,
+            .None => { assert false; Vec.new<u8>() },
+        }
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+
+        provide { ParityCaptureStdio(cap) } {
+            // Same directory as --golden.
+            let rc_same_g: u8 = cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--diff-dir", golden_dir.clone(),
+                "--max-mae", "0", "--json",
+            ])
+            let out_same_g: str = parity_test_capture_take(cap)
+            assert rc_same_g == 2u8
+            assert out_same_g.contains("\"ok\":false")
+            assert out_same_g.contains("overlap")
+
+            // Nonexistent child of --golden must be rejected without creating it.
+            let child_g: str = pjoin(golden_dir, "sub_diffs")
+            let rc_child_g: u8 = cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--diff-dir", child_g.clone(),
+                "--max-mae", "0", "--json",
+            ])
+            let _ = parity_test_capture_take(cap)
+            assert rc_child_g == 2u8
+            assert !fs_exists(child_g)
+
+            // Ancestor of --golden (disjoint from --actual).
+            let rc_parent_g: u8 = cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--diff-dir", golden_root.clone(),
+                "--max-mae", "0", "--json",
+            ])
+            let _ = parity_test_capture_take(cap)
+            assert rc_parent_g == 2u8
+            assert !fs_exists(pjoin(golden_root, "a_diff.png"))
+
+            // Same directory as --actual, nonexistent child, and ancestor.
+            assert cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--diff-dir", actual_dir.clone(),
+                "--max-mae", "0", "--json",
+            ]) == 2u8
+            let _ = parity_test_capture_take(cap)
+
+            let child_a: str = pjoin(actual_dir, "sub_diffs")
+            assert cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--diff-dir", child_a.clone(),
+                "--max-mae", "0", "--json",
+            ]) == 2u8
+            let _ = parity_test_capture_take(cap)
+            assert !fs_exists(child_a)
+
+            assert cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--diff-dir", actual_root.clone(),
+                "--max-mae", "0", "--json",
+            ]) == 2u8
+            let _ = parity_test_capture_take(cap)
+            assert !fs_exists(pjoin(actual_root, "a_diff.png"))
+
+            // Direct API call with trailing slash, dot, and lexical traversal to --golden.
+            assert run_snapshot(actual_dir, golden_dir, "${golden_dir}/", false, 0.0f64) is .Err { .. }
+            assert run_snapshot(actual_dir, golden_dir, "${golden_dir}/.", false, 0.0f64) is .Err { .. }
+            assert run_snapshot(actual_dir, golden_dir, "${golden_root}/missing/../refs", false, 0.0f64) is .Err { .. }
+            assert run_snapshot(actual_dir, golden_dir, "${other_dir}/../refs", false, 0.0f64) is .Err { .. }
+
+            // Sibling directory sharing a prefix succeeds and leaves sentinels intact.
+            let rc_sib: u8 = cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--diff-dir", sibling_diff.clone(),
+                "--max-mae", "0", "--json",
+            ])
+            let _ = parity_test_capture_take(cap)
+            assert rc_sib == 1u8
+            assert fs_exists(pjoin(sibling_diff, "a_diff.png"))
+        }
+
+        match fs_read_bytes(gold_sentinel_path) {
+            .Some(cur) => assert std.bytes.eq(cur.view_of(), orig_gold_sentinel.view_of()),
+            .None => assert false,
+        }
+        match fs_read_bytes(act_sentinel_path) {
+            .Some(cur) => assert std.bytes.eq(cur.view_of(), orig_act_sentinel.view_of()),
+            .None => assert false,
+        }
     }
 }
