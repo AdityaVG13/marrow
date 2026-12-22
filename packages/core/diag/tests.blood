@@ -749,3 +749,989 @@ test "hot_paths_zero_heap_allocations" {
     assert out_slots[0u64] < 32u32
     assert out_us[0u64] > 0u32
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial hardening regression tests (seed 0x6D6172726F77u64)
+// ---------------------------------------------------------------------------
+
+priv const ADV_SEED: u64 = 0x6D61_7272_6F77u64
+
+priv fn has_no_em_dash(s: str) -> bool {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if raw[i] == 0xE2u8 && raw[i + 1u64] == 0x80u8 && raw[i + 2u64] == 0x94u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn make_repeated(chunk: str, times: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk.len() * times)
+    let i: u64 = 0u64
+    while i < times {
+        b.push_str(chunk)
+        i += 1u64
+    }
+    finish_utf8(b)
+}
+
+priv fn make_all_ctrl_and_specials() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c: u8 = 0u8
+    while c < 32u8 {
+        b.push_byte(c)
+        c += 1u8
+    }
+    b.push_byte('"')
+    b.push_byte(92u8)
+    b.push_byte('/')
+    b.push_byte(0x7Fu8)
+    b.push_str("caf\u{00E9}\u{20AC}\u{1F600}")
+    finish_utf8(b)
+}
+
+priv fn ref_sort_u32(mut xs: [u32; 128], n: u64) {
+    let i: u64 = 0u64
+    while i < n {
+        let min_i: u64 = i
+        let j: u64 = i + 1u64
+        while j < n {
+            if xs[j] < xs[min_i] {
+                min_i = j
+            }
+            j += 1u64
+        }
+        if min_i != i {
+            let tmp: u32 = xs[i]
+            xs[i] = xs[min_i]
+            xs[min_i] = tmp
+        }
+        i += 1u64
+    }
+}
+
+priv fn ref_pct_idx_small(n: u64, pct: u64) -> u64 {
+    let rank: u64 = (pct * n + 99u64) / 100u64
+    if rank == 0u64 { 0u64 } else { rank - 1u64 }
+}
+
+priv fn build_fuzz_string(mut rng: SplitMix, parts: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < parts {
+        let pick: u64 = sm_next(mut rng) % 34u64
+        if pick == 0u64 { b.push_str("Bearer ") }
+        else if pick == 1u64 { b.push_str("bearer\t") }
+        else if pick == 2u64 { b.push_str("BEARER  ") }
+        else if pick == 3u64 { b.push_str("accessToken=") }
+        else if pick == 4u64 { b.push_str("accessToken=\"") }
+        else if pick == 5u64 { b.push_str("accessToken='") }
+        else if pick == 6u64 { b.push_str("--accessToken ") }
+        else if pick == 7u64 { b.push_str("{\"token\":\"") }
+        else if pick == 8u64 { b.push_str("token\": \"") }
+        else if pick == 9u64 { b.push_str("ghp_") }
+        else if pick == 10u64 { b.push_str("gho_") }
+        else if pick == 11u64 { b.push_str("sk-") }
+        else if pick == 12u64 { b.push_str("C:\\Users\\") }
+        else if pick == 13u64 { b.push_str("C:/Users\\") }
+        else if pick == 14u64 { b.push_str("D:\\Users/") }
+        else if pick == 15u64 { b.push_str("C:\\\\Users\\\\") }
+        else if pick == 16u64 { b.push_str("/Users/") }
+        else if pick == 17u64 { b.push_str("/home/") }
+        else if pick == 18u64 { b.push_str("<redacted>") }
+        else if pick == 19u64 { b.push_str("<user>") }
+        else if pick == 20u64 { b.push_byte('"') }
+        else if pick == 21u64 { b.push_byte(39u8) }
+        else if pick == 22u64 { b.push_byte(92u8) }
+        else if pick == 23u64 { b.push_byte(10u8) }
+        else if pick == 24u64 { b.push_byte(13u8) }
+        else if pick == 25u64 { b.push_byte(9u8) }
+        else if pick == 26u64 { b.push_byte(0u8) }
+        else if pick == 27u64 { b.push_byte(0x1Fu8) }
+        else if pick == 28u64 { b.push_byte(0x7Fu8) }
+        else if pick == 29u64 { b.push_byte(':') }
+        else if pick == 30u64 { b.push_byte('/') }
+        else if pick == 31u64 { b.push_str("secret_9A") }
+        else if pick == 32u64 { b.push_str("jos\u{00E9}") }
+        else { b.push_str(" \u{20AC}") }
+        i += 1u64
+    }
+    finish_utf8(b)
+}
+
+test "adversarial_trace_ring_boundaries_overflow_and_huge_values" {
+    let tr: TraceRing = TraceRing.new()
+    assert TraceRing.len(tr) == 0u32
+    assert TraceRing.dropped(tr) == 0u64
+    assert TraceRing.get_chronological(tr, 0u32) == .None
+    assert TraceRing.get_chronological(tr, std.u32.MAX) == .None
+    assert encode_trace_json(tr) == "{\"traceEvents\":[]}"
+
+    // Exact wrap boundaries: 511, 512, 513, 1024, 1025.
+    let i: u64 = 0u64
+    while i < 1025u64 {
+        TraceRing.push(mut tr, TraceEvent {
+            ts_us: i,
+            dur_us: i.to_u32(),
+            slot: (i % 256u64).to_u16(),
+            kind: (i % 6u64).to_u16(),
+        })
+        let pushed: u64 = i + 1u64
+        if pushed == 511u64 || pushed == 512u64 || pushed == 513u64 || pushed == 1024u64 || pushed == 1025u64 {
+            let exp_len: u32 = if pushed > 512u64 { 512u32 } else { pushed.to_u32() }
+            let exp_drop: u64 = if pushed > 512u64 { pushed - 512u64 } else { 0u64 }
+            assert TraceRing.len(tr) == exp_len
+            assert TraceRing.dropped(tr) == exp_drop
+            match TraceRing.get_chronological(tr, 0u32) {
+                .Some(first) => assert first.ts_us == exp_drop,
+                .None => assert false,
+            }
+            match TraceRing.get_chronological(tr, exp_len - 1u32) {
+                .Some(last) => assert last.ts_us == i,
+                .None => assert false,
+            }
+            assert TraceRing.get_chronological(tr, exp_len) == .None
+        }
+        i += 1u64
+    }
+
+    // total_pushed saturation at std.u64.MAX (must never trap).
+    tr.total_pushed = std.u64.MAX
+    TraceRing.push(mut tr, TraceEvent {
+        ts_us: std.u64.MAX,
+        dur_us: std.u32.MAX,
+        slot: TRACE_SLOT_HOST,
+        kind: 0xFFFFu16,
+    })
+    assert tr.total_pushed == std.u64.MAX
+    assert TraceRing.dropped(tr) == std.u64.MAX - 512u64
+
+    // Corrupted public header fields must stay bounded and never trap or underflow.
+    let bad: TraceRing = TraceRing.new()
+    bad.head = std.u32.MAX
+    bad.count = 0u32
+    bad.total_pushed = 777u64
+    assert TraceRing.len(bad) == 0u32
+    assert TraceRing.dropped(bad) == 777u64
+    assert TraceRing.get_chronological(bad, 0u32) == .None
+    TraceRing.push(mut bad, TraceEvent { ts_us: 42u64, dur_us: 7u32, slot: 3u16, kind: 1u16 })
+    assert bad.head == 0u32
+    assert bad.count == 1u32
+    assert bad.total_pushed == 778u64
+    match TraceRing.get_chronological(bad, 0u32) {
+        .Some(ev) => assert ev.ts_us == 42u64 && ev.dur_us == 7u32,
+        .None => assert false,
+    }
+
+    bad.head = std.u32.MAX
+    bad.count = std.u32.MAX
+    bad.total_pushed = 10u64
+    assert TraceRing.len(bad) == 512u32
+    assert TraceRing.dropped(bad) == 0u64
+    TraceRing.push(mut bad, TraceEvent { ts_us: 99u64, dur_us: 1u32, slot: 0u16, kind: 0u16 })
+    assert bad.count == 512u32
+    assert TraceRing.len(bad) == 512u32
+
+    // Full 512-event ring with all-maximum numeric fields encodes to valid RFC 8259 JSON.
+    let big: TraceRing = TraceRing.new()
+    let k: u64 = 0u64
+    while k < TRACE_CAP {
+        let kind: u16 = if k < 256u64 { k.to_u16() } else { (65280u64 + (k - 256u64)).to_u16() }
+        TraceRing.push(mut big, TraceEvent {
+            ts_us: std.u64.MAX - k,
+            dur_us: std.u32.MAX,
+            slot: TRACE_SLOT_HOST,
+            kind: kind,
+        })
+        k += 1u64
+    }
+    let js: str = encode_trace_json(big)
+    assert json_is_complete(js)
+    assert has_no_raw_control_bytes(js)
+    assert has_no_em_dash(js)
+    let c: std.json.Cursor = std.json.Cursor.new(js)
+    let ok: bool = try {
+        let evs: std.json.Cursor = c.field("traceEvents")?
+        let e0: std.json.Cursor = evs.index(0u64)?
+        let e5: std.json.Cursor = evs.index(5u64)?
+        let e511: std.json.Cursor = evs.index(511u64)?
+        let no_512: bool = try {
+            let _ = evs.index(512u64)?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+        }
+        e0.field("name")?.as_str()? == "frame"
+            && e0.field("ts")?.as_u64()? == std.u64.MAX
+            && e0.field("dur")?.as_u64()? == std.u32.MAX.to_u64()
+            && e0.field("tid")?.as_u64()? == 65535u64
+            && e0.field("args")?.field("kind")?.as_u64()? == 0u64
+            && e5.field("name")?.as_str()? == "event"
+            && e5.field("args")?.field("kind")?.as_u64()? == 5u64
+            && e511.field("name")?.as_str()? == "event"
+            && e511.field("ts")?.as_u64()? == std.u64.MAX - 511u64
+            && e511.field("args")?.field("kind")?.as_u64()? == 65535u64
+            && no_512
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+}
+
+test "adversarial_trace_ring_differential_fuzz" {
+    let rng: SplitMix = SplitMix { state: ADV_SEED }
+    let tr: TraceRing = TraceRing.new()
+    let oracle: Vec<TraceEvent> = []
+    let step: u64 = 0u64
+    while step < 2000u64 {
+        let op: u64 = sm_next(mut rng) % 100u64
+        if op == 0u64 {
+            TraceRing.clear(mut tr)
+            oracle.clear()
+        } else {
+            let r_ts: u64 = sm_next(mut rng)
+            let ts: u64 = if (r_ts & 31u64) == 0u64 {
+                std.u64.MAX
+            } else if (r_ts & 31u64) == 1u64 {
+                0u64
+            } else {
+                r_ts
+            }
+            let r_dur: u64 = sm_next(mut rng)
+            let dur: u32 = if (r_dur & 15u64) == 0u64 { std.u32.MAX } else { (r_dur & 0xFFFF_FFFFu64).to_u32() }
+            let ev: TraceEvent = TraceEvent {
+                ts_us: ts,
+                dur_us: dur,
+                slot: (sm_next(mut rng) & 0xFFFFu64).to_u16(),
+                kind: (sm_next(mut rng) & 0xFFFFu64).to_u16(),
+            }
+            TraceRing.push(mut tr, ev)
+            oracle.push(ev)
+        }
+        let total: u64 = oracle.len()
+        let kept: u64 = if total > TRACE_CAP { TRACE_CAP } else { total }
+        let drop_n: u64 = total - kept
+        assert tr.total_pushed == total
+        assert TraceRing.len(tr) == kept.to_u32()
+        assert TraceRing.dropped(tr) == drop_n
+        assert TraceRing.get_chronological(tr, kept.to_u32()) == .None
+        if kept > 0u64 {
+            assert TraceRing.get_chronological(tr, 0u32) == .Some(oracle[drop_n])
+            assert TraceRing.get_chronological(tr, (kept - 1u64).to_u32()) == .Some(oracle[total - 1u64])
+            let mid: u64 = sm_next(mut rng) % kept
+            assert TraceRing.get_chronological(tr, mid.to_u32()) == .Some(oracle[drop_n + mid])
+        }
+        step += 1u64
+    }
+    assert step == 2000u64
+}
+
+test "adversarial_json_and_numeric_formatting_escapes" {
+    // Every ASCII byte 0x00..=0x7F individually round-trips through push_json_str + Cursor.
+    let code: u64 = 0u64
+    while code <= 127u64 {
+        let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+        sb.push_byte(code.to_u8())
+        let raw_s: str = finish_utf8(sb)
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_json_str(mut jb, raw_s)
+        let encoded: str = finish_utf8(jb)
+        assert json_is_complete(encoded)
+        assert has_no_raw_control_bytes(encoded)
+        let parsed: str = try {
+            std.json.Cursor.new(encoded).as_str()?
+        } catch {
+            std.json.Bad { .. } => "<parse-fail>",
+        }
+        assert parsed == raw_s
+        if code == 8u64 { assert encoded == "\"\\b\"" }
+        if code == 9u64 { assert encoded == "\"\\t\"" }
+        if code == 10u64 { assert encoded == "\"\\n\"" }
+        if code == 12u64 { assert encoded == "\"\\f\"" }
+        if code == 13u64 { assert encoded == "\"\\r\"" }
+        if code == 34u64 { assert encoded == "\"\\\"\"" }
+        if code == 92u64 { assert encoded == "\"\\\\\"" }
+        if code == 0u64 { assert encoded == "\"\\u0000\"" }
+        if code == 31u64 { assert encoded == "\"\\u001f\"" }
+        code += 1u64
+    }
+
+    // Combined control bytes, quotes, backslashes, DEL, and multi-byte UTF-8.
+    let combo: str = make_all_ctrl_and_specials()
+    let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_json_str(mut cb, combo)
+    let cenc: str = finish_utf8(cb)
+    assert json_is_complete(cenc)
+    assert has_no_raw_control_bytes(cenc)
+    let cparsed: str = try {
+        std.json.Cursor.new(cenc).as_str()?
+    } catch {
+        std.json.Bad { .. } => "<parse-fail>",
+    }
+    assert cparsed == combo
+
+    // Integer and fixed-millis formatting boundaries.
+    let u0: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_dec_u64(mut u0, std.u64.MAX)
+    assert finish_utf8(u0) == "18446744073709551615"
+
+    let imin: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_dec_i64(mut imin, std.i64.MIN)
+    assert finish_utf8(imin) == "-9223372036854775808"
+
+    let imax: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_dec_i64(mut imax, std.i64.MAX)
+    assert finish_utf8(imax) == "9223372036854775807"
+
+    let f0: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fixed_millis(mut f0, 0u64)
+    assert finish_utf8(f0) == "0"
+
+    let f1: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fixed_millis(mut f1, 5u64)
+    assert finish_utf8(f1) == "0.005"
+
+    let f2: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fixed_millis(mut f2, 50u64)
+    assert finish_utf8(f2) == "0.05"
+
+    let f3: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fixed_millis(mut f3, 500u64)
+    assert finish_utf8(f3) == "0.5"
+
+    let f4: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_fixed_millis(mut f4, std.u64.MAX)
+    assert finish_utf8(f4) == "18446744073709551.615"
+}
+
+test "adversarial_ring_stats_and_profiler_extremes" {
+    // 1-sample boundaries: 0 and u32.MAX.
+    let r: RingStats = RingStats.new()
+    RingStats.record(mut r, 0u32)
+    let s0: StatSummary = RingStats.summary(r)
+    assert s0.count == 1u32 && s0.min_us == 0u32 && s0.p50_us == 0u32
+    assert s0.p95_us == 0u32 && s0.p99_us == 0u32 && s0.max_us == 0u32 && s0.avg_us == 0u32
+
+    RingStats.reset(mut r)
+    RingStats.record(mut r, std.u32.MAX)
+    let sm: StatSummary = RingStats.summary(r)
+    assert sm.count == 1u32 && sm.min_us == std.u32.MAX && sm.p50_us == std.u32.MAX
+    assert sm.p95_us == std.u32.MAX && sm.p99_us == std.u32.MAX && sm.max_us == std.u32.MAX && sm.avg_us == std.u32.MAX
+
+    // 2 samples in reverse order: [u32.MAX, 0].
+    RingStats.record(mut r, 0u32)
+    let s2: StatSummary = RingStats.summary(r)
+    assert s2.count == 2u32 && s2.min_us == 0u32 && s2.p50_us == 0u32
+    assert s2.p95_us == std.u32.MAX && s2.p99_us == std.u32.MAX && s2.max_us == std.u32.MAX
+    assert s2.avg_us == std.u32.MAX / 2u32
+
+    // Alternating 0 and u32.MAX across all 128 slots.
+    RingStats.reset(mut r)
+    let i: u64 = 0u64
+    while i < 128u64 {
+        RingStats.record(mut r, if (i & 1u64) == 0u64 { std.u32.MAX } else { 0u32 })
+        i += 1u64
+    }
+    let salt: StatSummary = RingStats.summary(r)
+    assert salt.count == 128u32 && salt.min_us == 0u32 && salt.p50_us == 0u32
+    assert salt.p95_us == std.u32.MAX && salt.p99_us == std.u32.MAX && salt.max_us == std.u32.MAX
+    assert salt.avg_us == ((64u64 * std.u32.MAX.to_u64()) / 128u64).to_u32()
+
+    // All-zero 128-sample ring.
+    RingStats.reset(mut r)
+    let z: u64 = 0u64
+    while z < 128u64 {
+        RingStats.record(mut r, 0u32)
+        z += 1u64
+    }
+    let sz: StatSummary = RingStats.summary(r)
+    assert sz.count == 128u32 && sz.min_us == 0u32 && sz.max_us == 0u32 && sz.avg_us == 0u32
+
+    // Exact nearest-rank agreement for every n in 1..=128 with reverse-sorted input.
+    let n: u64 = 1u64
+    while n <= 128u64 {
+        let rr: RingStats = RingStats.new()
+        let k: u64 = 0u64
+        while k < n {
+            RingStats.record(mut rr, ((n - k) * 10u64).to_u32())
+            k += 1u64
+        }
+        let sn: StatSummary = RingStats.summary(rr)
+        assert sn.count == n.to_u32()
+        assert sn.min_us == 10u32
+        assert sn.max_us == (n * 10u64).to_u32()
+        assert sn.p50_us == ((ref_pct_idx_small(n, 50u64) + 1u64) * 10u64).to_u32()
+        assert sn.p95_us == ((ref_pct_idx_small(n, 95u64) + 1u64) * 10u64).to_u32()
+        assert sn.p99_us == ((ref_pct_idx_small(n, 99u64) + 1u64) * 10u64).to_u32()
+        n += 1u64
+    }
+
+    // Overflow-free percentile_index at u64 extremes.
+    assert percentile_index(0u64, 50u64) == 0u64
+    assert percentile_index(1u64, 0u64) == 0u64
+    assert percentile_index(1u64, 99u64) == 0u64
+    assert percentile_index(1u64, 100u64) == 0u64
+    assert percentile_index(std.u64.MAX, 0u64) == 0u64
+    assert percentile_index(std.u64.MAX, 100u64) == std.u64.MAX - 1u64
+    assert percentile_index(std.u64.MAX, std.u64.MAX) == std.u64.MAX - 1u64
+    let p50_big: u64 = percentile_index(std.u64.MAX, 50u64)
+    let p95_big: u64 = percentile_index(std.u64.MAX, 95u64)
+    let p99_big: u64 = percentile_index(std.u64.MAX, 99u64)
+    assert p50_big < p95_big && p95_big < p99_big && p99_big < std.u64.MAX
+
+    // Corrupted RingStats header fields stay bounded and clamp on record.
+    let bad: RingStats = RingStats.new()
+    bad.head = std.u32.MAX
+    bad.count = 0u32
+    assert RingStats.latest(bad) == 0u32
+    assert RingStats.summary(bad).count == 0u32
+    RingStats.record(mut bad, 555u32)
+    assert bad.head == 0u32 && bad.count == 1u32 && RingStats.latest(bad) == 555u32
+
+    bad.head = std.u32.MAX
+    bad.count = std.u32.MAX
+    assert RingStats.summary(bad).count == 128u32
+    let cbuf: [u32; 128] = [0u32; 128]
+    assert RingStats.copy_chronological(bad, mut cbuf) == 128u32
+    RingStats.record(mut bad, 777u32)
+    assert bad.count == 128u32 && RingStats.latest(bad) == 777u32
+
+    // FrameProfiler slot extremes, EWMA stability at u32.MAX, and zero-capacity outputs.
+    let p: FrameProfiler = FrameProfiler.new()
+    let prev: i32 = FrameProfiler.begin_slot(mut p, std.i32.MIN)
+    assert prev == NO_ACTIVE_SLOT && p.active_slot == std.i32.MIN
+    FrameProfiler.end_slot(mut p, std.i32.MAX)
+    assert p.active_slot == std.i32.MAX
+
+    FrameProfiler.record_slot(mut p, 0u32, std.u32.MAX)
+    FrameProfiler.record_slot(mut p, 0u32, std.u32.MAX)
+    assert p.slot_ewma_us[0u64] == std.u32.MAX
+    assert p.slot_max_us[0u64] == std.u32.MAX
+    FrameProfiler.record_slot(mut p, 255u32, std.u32.MAX)
+    FrameProfiler.record_slot(mut p, 256u32, 123u32)
+    FrameProfiler.record_slot(mut p, std.u32.MAX, 123u32)
+    FrameProfiler.record_trap(mut p, 255u32)
+    FrameProfiler.record_trap(mut p, 256u32)
+    FrameProfiler.record_trap(mut p, std.u32.MAX)
+    assert p.slot_traps[255u64] == 1u16
+
+    let empty_u32: [u32; 0] = []
+    let one_s: [u32; 1] = [99u32; 1]
+    let one_u: [u32; 1] = [99u32; 1]
+    assert top_slots(p, 256u32, mut empty_u32, mut one_u) == 0u32
+    assert top_slots(p, 256u32, mut one_s, mut empty_u32) == 0u32
+    assert top_slots(p, 0u32, mut one_s, mut one_u) == 0u32
+    // Both slot 0 and slot 255 have (MAX, MAX); slot 0 wins ascending tie-break.
+    assert top_slots(p, std.u32.MAX, mut one_s, mut one_u) == 1u32
+    assert one_s[0u64] == 0u32 && one_u[0u64] == std.u32.MAX
+
+    // write_top32_to_frame: 1343 bytes (1 short) stays untouched; 1344 bytes (exact) succeeds.
+    let short_buf: [u8; 1343] = [0x5Au8; 1343]
+    assert write_top32_to_frame(p, std.u32.MAX, mut short_buf) == 0u32
+    let si: u64 = 0u64
+    while si < 1343u64 {
+        assert short_buf[si] == 0x5Au8
+        si += 1u64
+    }
+    let exact_buf: [u8; 1344] = [0x5Au8; 1344]
+    assert write_top32_to_frame(p, std.u32.MAX, mut exact_buf) == 2u32
+    let pi: u64 = 0u64
+    while pi < 1088u64 {
+        assert exact_buf[pi] == 0x5Au8
+        pi += 1u64
+    }
+    assert wire.get_u32_le(exact_buf, wire.HF_PER_MOD_US_TOP32) == 0u32
+    assert wire.get_u32_le(exact_buf, wire.HF_PER_MOD_US_TOP32 + 4u64) == std.u32.MAX
+    assert wire.get_u32_le(exact_buf, wire.HF_PER_MOD_US_TOP32 + 8u64) == 255u32
+    assert wire.get_u32_le(exact_buf, wire.HF_PER_MOD_US_TOP32 + 12u64) == std.u32.MAX
+    assert wire.get_u32_le(exact_buf, wire.HF_PER_MOD_US_TOP32 + 16u64) == 0u32
+    assert wire.get_u32_le(exact_buf, wire.HF_PER_MOD_US_TOP32 + 20u64) == 0u32
+
+    // encode_profiler_json with u32.MAX samples, control chars in mod_ids, and 300 > MAX_SLOTS ids.
+    RingStats.record(mut p.frame_us, std.u32.MAX)
+    RingStats.record(mut p.gpu_us, std.u32.MAX)
+    RingStats.record(mut p.server_tick_us, std.u32.MAX)
+    let ids_vec: Vec<str> = []
+    let ctrl: str = make_all_ctrl_and_specials()
+    ids_vec.push(ctrl.clone())
+    let mi: u64 = 1u64
+    while mi < 300u64 {
+        ids_vec.push("m")
+        mi += 1u64
+    }
+    let pjs: str = encode_profiler_json(p, ids_vec.view_of())
+    assert json_is_complete(pjs)
+    assert has_no_raw_control_bytes(pjs)
+    assert has_no_em_dash(pjs)
+    let cp: std.json.Cursor = std.json.Cursor.new(pjs)
+    let pok: bool = try {
+        let mods: std.json.Cursor = cp.field("mods")?
+        let no_256: bool = try {
+            let _ = mods.index(256u64)?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+        }
+        cp.field("active_slot")?.as_i64()? == std.i32.MAX.to_i64()
+            && cp.field("frame_us")?.field("max_us")?.as_u64()? == std.u32.MAX.to_u64()
+            && mods.index(0u64)?.field("id")?.as_str()? == ctrl
+            && mods.index(255u64)?.field("slot")?.as_u64()? == 255u64
+            && no_256
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert pok
+}
+
+test "adversarial_profiler_and_top_slots_fuzz" {
+    let rng: SplitMix = SplitMix { state: ADV_SEED }
+    let r: RingStats = RingStats.new()
+    let hist: Vec<u32> = []
+    let step: u64 = 0u64
+    while step < 400u64 {
+        if (sm_next(mut rng) % 80u64) == 0u64 {
+            RingStats.reset(mut r)
+            hist.clear()
+        } else {
+            let raw: u64 = sm_next(mut rng)
+            let v: u32 = if (raw & 15u64) == 0u64 {
+                0u32
+            } else if (raw & 15u64) == 1u64 {
+                std.u32.MAX
+            } else {
+                (raw & 0xFFFF_FFFFu64).to_u32()
+            }
+            RingStats.record(mut r, v)
+            hist.push(v)
+        }
+        let s: StatSummary = RingStats.summary(r)
+        let total: u64 = hist.len()
+        let n: u64 = if total > 128u64 { 128u64 } else { total }
+        assert s.count == n.to_u32()
+        let chrono: [u32; 128] = [0u32; 128]
+        assert RingStats.copy_chronological(r, mut chrono) == n.to_u32()
+        if n == 0u64 {
+            assert RingStats.latest(r) == 0u32
+            assert s.min_us == 0u32 && s.p50_us == 0u32 && s.p95_us == 0u32 && s.p99_us == 0u32 && s.max_us == 0u32 && s.avg_us == 0u32
+        } else {
+            let base: u64 = total - n
+            let sorted: [u32; 128] = [0u32; 128]
+            let sum: u64 = 0u64
+            let j: u64 = 0u64
+            while j < n {
+                let x: u32 = hist[base + j]
+                assert chrono[j] == x
+                sorted[j] = x
+                sum += x.to_u64()
+                j += 1u64
+            }
+            ref_sort_u32(mut sorted, n)
+            assert RingStats.latest(r) == hist[total - 1u64]
+            assert s.min_us == sorted[0u64]
+            assert s.p50_us == sorted[ref_pct_idx_small(n, 50u64)]
+            assert s.p95_us == sorted[ref_pct_idx_small(n, 95u64)]
+            assert s.p99_us == sorted[ref_pct_idx_small(n, 99u64)]
+            assert s.max_us == sorted[n - 1u64]
+            assert s.avg_us == (sum / n).to_u32()
+        }
+        step += 1u64
+    }
+
+    // Differential top_slots check against selection-sorted reference order.
+    let trial: u64 = 0u64
+    while trial < 16u64 {
+        let p: FrameProfiler = FrameProfiler.new()
+        let slot: u64 = 0u64
+        while slot < MAX_SLOTS {
+            let mode: u64 = sm_next(mut rng) % 8u64
+            let us: u32 = if mode == 0u64 {
+                0u32
+            } else if mode == 1u64 {
+                100u32
+            } else if mode == 2u64 {
+                std.u32.MAX
+            } else {
+                (sm_next(mut rng) % 50u64 + 1u64).to_u32()
+            }
+            let ew: u32 = (sm_next(mut rng) % 10u64).to_u32()
+            p.slot_last_us[slot] = us
+            p.slot_ewma_us[slot] = ew
+            slot += 1u64
+        }
+        let mc: u32 = (sm_next(mut rng) % 260u64).to_u32()
+        let lim: u64 = if mc.to_u64() > MAX_SLOTS { MAX_SLOTS } else { mc.to_u64() }
+
+        let ref_slots: [u32; 256] = [0u32; 256]
+        let ref_n: u64 = 0u64
+        let si: u64 = 0u64
+        while si < lim {
+            if p.slot_last_us[si] > 0u32 {
+                ref_slots[ref_n] = si.to_u32()
+                ref_n += 1u64
+            }
+            si += 1u64
+        }
+        let a: u64 = 0u64
+        while a < ref_n {
+            let best: u64 = a
+            let b: u64 = a + 1u64
+            while b < ref_n {
+                let sb: u64 = ref_slots[b].to_u64()
+                let sbest: u64 = ref_slots[best].to_u64()
+                let ub: u32 = p.slot_last_us[sb]
+                let ubest: u32 = p.slot_last_us[sbest]
+                let eb: u32 = p.slot_ewma_us[sb]
+                let ebest: u32 = p.slot_ewma_us[sbest]
+                let wins: bool = ub > ubest
+                    || (ub == ubest && eb > ebest)
+                    || (ub == ubest && eb == ebest && sb < sbest)
+                if wins {
+                    best = b
+                }
+                b += 1u64
+            }
+            if best != a {
+                let t: u32 = ref_slots[a]
+                ref_slots[a] = ref_slots[best]
+                ref_slots[best] = t
+            }
+            a += 1u64
+        }
+
+        let got_s5: [u32; 5] = [0u32; 5]
+        let got_u5: [u32; 5] = [0u32; 5]
+        let n5: u64 = top_slots(p, mc, mut got_s5, mut got_u5).to_u64()
+        let exp5: u64 = if ref_n < 5u64 { ref_n } else { 5u64 }
+        assert n5 == exp5
+        let k5: u64 = 0u64
+        while k5 < exp5 {
+            assert got_s5[k5] == ref_slots[k5]
+            assert got_u5[k5] == p.slot_last_us[ref_slots[k5].to_u64()]
+            k5 += 1u64
+        }
+
+        let got_s32: [u32; 32] = [0u32; 32]
+        let got_u32: [u32; 32] = [0u32; 32]
+        let n32: u64 = top_slots(p, mc, mut got_s32, mut got_u32).to_u64()
+        let exp32: u64 = if ref_n < 32u64 { ref_n } else { 32u64 }
+        assert n32 == exp32
+        let k32: u64 = 0u64
+        while k32 < exp32 {
+            assert got_s32[k32] == ref_slots[k32]
+            assert got_u32[k32] == p.slot_last_us[ref_slots[k32].to_u64()]
+            k32 += 1u64
+        }
+        trial += 1u64
+    }
+    assert step == 400u64 && trial == 16u64
+}
+
+test "adversarial_crash_report_all_hooks_long_strings_and_control_chars" {
+    // All 40 hooks 0..39: pairwise distinct, valid JSON, zero raw controls, zero em dashes.
+    let seen: Vec<str> = []
+    let bit: u64 = 0u64
+    while bit < wire.HOOK_ACTIVE_COUNT {
+        let mask: u64 = 1u64 << bit
+        let name: str = hook_name(mask)
+        assert name.len() > 0u64 && name != "None" && name != "Unknown"
+        assert has_no_em_dash(name)
+        let prev_i: u64 = 0u64
+        while prev_i < seen.len() {
+            assert seen[prev_i] != name
+            prev_i += 1u64
+        }
+        seen.push(name.clone())
+
+        let rep: CrashReport = CrashReport.new()
+        rep.hook_bit = mask
+        let js: str = encode_crash_json(rep)
+        assert json_is_complete(js)
+        assert has_no_raw_control_bytes(js)
+        assert has_no_em_dash(js)
+        let c: std.json.Cursor = std.json.Cursor.new(js)
+        let ok: bool = try {
+            c.field("hook_bit")?.as_u64()? == mask && c.field("hook")?.as_str()? == name
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert ok
+        bit += 1u64
+    }
+    assert seen.len() == 40u64
+
+    // Reserved bits 40..63, multi-bit masks, and u64.MAX map to "Unknown".
+    let rbit: u64 = wire.HOOK_ACTIVE_COUNT
+    while rbit < wire.HOOK_SLOT_COUNT {
+        let rep_r: CrashReport = CrashReport.new()
+        rep_r.hook_bit = 1u64 << rbit
+        let js_r: str = encode_crash_json(rep_r)
+        assert json_is_complete(js_r) && has_no_em_dash(js_r)
+        let ok_r: bool = try {
+            std.json.Cursor.new(js_r).field("hook")?.as_str()? == "Unknown"
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert ok_r
+        rbit += 1u64
+    }
+    assert hook_name(std.u64.MAX) == "Unknown"
+    assert hook_name((1u64 << 0u64) | (1u64 << 39u64)) == "Unknown"
+
+    // Control chars + quotes + backslashes + DEL + UTF-8 in every string field and extreme ints.
+    let ctrl: str = make_all_ctrl_and_specials()
+    let mods: Vec<CrashModEntry> = [
+        CrashModEntry {
+            slot: std.u32.MAX,
+            id: ctrl.clone(),
+            version: ctrl.clone(),
+            caps_mask: std.u64.MAX,
+            traps: 0xFFFFu16,
+            quarantined: true,
+            last_us: std.u32.MAX,
+        },
+    ]
+    let logs: Vec<str> = [ctrl.clone()]
+    let rep_x: CrashReport = CrashReport {
+        timestamp_s: std.u64.MAX,
+        mc_version: ctrl.clone(),
+        os_name: ctrl.clone(),
+        gpu_vendor: ctrl.clone(),
+        frame_idx: std.u64.MAX,
+        blamed_slot: std.i32.MIN,
+        blamed_mod: ctrl.clone(),
+        hook_bit: std.u64.MAX,
+        message: ctrl.clone(),
+        mods: move mods,
+        recent_logs: move logs,
+        active_block_entities: std.u32.MAX,
+        draw_calls: std.u32.MAX,
+    }
+    let jsx: str = encode_crash_json(rep_x)
+    assert json_is_complete(jsx)
+    assert has_no_raw_control_bytes(jsx)
+    assert has_no_em_dash(jsx)
+    let cx: std.json.Cursor = std.json.Cursor.new(jsx)
+    let xok: bool = try {
+        let m0: std.json.Cursor = cx.field("mods")?.index(0u64)?
+        cx.field("timestamp_s")?.as_u64()? == std.u64.MAX
+            && cx.field("frame_idx")?.as_u64()? == std.u64.MAX
+            && cx.field("blamed_slot")?.as_i64()? == std.i32.MIN.to_i64()
+            && cx.field("hook_bit")?.as_u64()? == std.u64.MAX
+            && cx.field("hook")?.as_str()? == "Unknown"
+            && cx.field("active_block_entities")?.as_u64()? == std.u32.MAX.to_u64()
+            && cx.field("draw_calls")?.as_u64()? == std.u32.MAX.to_u64()
+            && cx.field("mc_version")?.as_str()? == ctrl
+            && cx.field("os_name")?.as_str()? == ctrl
+            && cx.field("gpu_vendor")?.as_str()? == ctrl
+            && cx.field("blamed_mod")?.as_str()? == ctrl
+            && cx.field("message")?.as_str()? == ctrl
+            && cx.field("recent_logs")?.index(0u64)?.as_str()? == ctrl
+            && m0.field("slot")?.as_u64()? == std.u32.MAX.to_u64()
+            && m0.field("id")?.as_str()? == ctrl
+            && m0.field("version")?.as_str()? == ctrl
+            && m0.field("caps_mask")?.as_u64()? == std.u64.MAX
+            && m0.field("traps")?.as_u64()? == 65535u64
+            && m0.field("last_us")?.as_u64()? == std.u32.MAX.to_u64()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert xok
+
+    // Long strings (16 KiB message with secrets, 8 KiB gpu_vendor, 4 KiB NUL-only log).
+    let pad4k: str = make_repeated("abcdefgh", 512u64)
+    let long_msg: str = "Bearer topsecret_start "
+    long_msg.push(pad4k)
+    long_msg.push(" C:\\Users/Alice/mid ")
+    long_msg.push(pad4k)
+    long_msg.push(" PATH=/home/bob:/usr/bin ")
+    long_msg.push(pad4k)
+    long_msg.push(" ghp_tailsecret999")
+    let nul_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let ni: u64 = 0u64
+    while ni < 4096u64 {
+        nul_b.push_byte(0u8)
+        ni += 1u64
+    }
+    let nul_s: str = finish_utf8(nul_b)
+    let rep_l: CrashReport = CrashReport.new()
+    rep_l.blamed_slot = std.i32.MAX
+    rep_l.gpu_vendor = make_repeated("GPU-0123", 1024u64)
+    rep_l.message = move long_msg
+    rep_l.recent_logs.push(nul_s.clone())
+    let jsl: str = encode_crash_json(rep_l)
+    assert json_is_complete(jsl)
+    assert has_no_raw_control_bytes(jsl)
+    assert has_no_em_dash(jsl)
+    assert !jsl.contains("topsecret_start")
+    assert !jsl.contains("Alice")
+    assert !jsl.contains("bob")
+    assert !jsl.contains("ghp_tailsecret999")
+    let cl: std.json.Cursor = std.json.Cursor.new(jsl)
+    let lok: bool = try {
+        cl.field("blamed_slot")?.as_i64()? == std.i32.MAX.to_i64()
+            && cl.field("gpu_vendor")?.as_str()?.len() == 8192u64
+            && cl.field("recent_logs")?.index(0u64)?.as_str()? == nul_s
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert lok
+
+    // Targeted scrub_secrets regressions: trailing backslash before LF/CR, mixed slashes, unix colon.
+    let lf_json: str = "{\"token\":\"abc\\\nkeep \"this\""
+    assert scrub_secrets(lf_json) == lf_json
+    let cr_json: str = "{\"token\":\"abc\\\r\nkeep \"this\""
+    assert scrub_secrets(cr_json) == cr_json
+    let lf_acc: str = "accessToken=\"abc\\\nkeep \"this\""
+    assert scrub_secrets(lf_acc) == lf_acc
+    let cr_acc: str = "accessToken=\"abc\\\rkeep \"this\""
+    assert scrub_secrets(cr_acc) == cr_acc
+    assert scrub_secrets("{\"token\":\"abc\\\\\"}") == "{\"token\":\"<redacted>\"}"
+    assert scrub_secrets("C:\\Users/Alice/.marrow") == "C:\\Users/<user>/.marrow"
+    assert scrub_secrets("D:/Users\\Bob\\.marrow") == "D:/Users\\<user>\\.marrow"
+    assert scrub_secrets("PATH=/home/alice:/usr/bin") == "PATH=/home/<user>:/usr/bin"
+    assert scrub_secrets("open /Users/bob: EACCES") == "open /Users/<user>: EACCES"
+    // Idempotence when a redacted username precedes /home/ or /Users/.
+    let nested_unix: str = scrub_secrets("/Users/alice/home/bob/save")
+    assert nested_unix == "/Users/<user>/home/bob/save"
+    assert scrub_secrets(nested_unix) == nested_unix
+    let nested_win: str = scrub_secrets("C:\\Users\\alice/Users/bob/save")
+    assert nested_win == "C:\\Users\\<user>/Users/bob/save"
+    assert scrub_secrets(nested_win) == nested_win
+
+    // Overflow-free literal match at std.u64.MAX offset.
+    let sample: [u8] = "token"
+    assert !matches_lit_icase(sample, std.u64.MAX, sample)
+    assert !matches_lit_exact(sample, std.u64.MAX, sample)
+    assert !matches_lit_icase(sample, 6u64, sample)
+    assert !matches_lit_exact(sample, 6u64, sample)
+}
+
+test "adversarial_scrub_and_crash_json_fuzz" {
+    let rng: SplitMix = SplitMix { state: ADV_SEED }
+    let case_i: u64 = 0u64
+    while case_i < 500u64 {
+        let parts: u64 = sm_next(mut rng) % 24u64
+        let raw_s: str = build_fuzz_string(mut rng, parts)
+        let once: str = scrub_secrets(raw_s)
+        let twice: str = scrub_secrets(once)
+        assert twice == once
+        assert once != "<invalid-utf8>"
+
+        let rep: CrashReport = CrashReport.new()
+        rep.hook_bit = if (case_i % 3u64) == 0u64 {
+            1u64 << (case_i % 64u64)
+        } else {
+            sm_next(mut rng)
+        }
+        rep.message = raw_s.clone()
+        rep.recent_logs.push(raw_s.clone())
+        let js: str = encode_crash_json(rep)
+        assert json_is_complete(js)
+        assert has_no_raw_control_bytes(js)
+        assert has_no_em_dash(js)
+        let c: std.json.Cursor = std.json.Cursor.new(js)
+        let ok: bool = try {
+            c.field("message")?.as_str()? == once
+                && c.field("recent_logs")?.index(0u64)?.as_str()? == once
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert ok
+        case_i += 1u64
+    }
+    assert case_i == 500u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_trace_ring_adversarial(mut tr: TraceRing) -> u64 {
+    let acc: u64 = 0u64
+    TraceRing.clear(mut tr)
+    tr.head = std.u32.MAX
+    tr.count = std.u32.MAX
+    tr.total_pushed = std.u64.MAX - 2u64
+    let i: u64 = 0u64
+    while i < 600u64 {
+        TraceRing.push(mut tr, TraceEvent {
+            ts_us: std.u64.MAX - i,
+            dur_us: std.u32.MAX,
+            slot: TRACE_SLOT_HOST,
+            kind: (i & 0xFFFFu64).to_u16(),
+        })
+        acc += TraceRing.len(tr).to_u64()
+        if (i & 63u64) == 0u64 {
+            match TraceRing.get_chronological(tr, 0u32) {
+                .Some(ev) => acc ^= ev.dur_us.to_u64(),
+                .None => {},
+            }
+            if TraceRing.dropped(tr) > 0u64 {
+                acc += 1u64
+            }
+        }
+        i += 1u64
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_frame_profiler_adversarial(
+    mut p: FrameProfiler,
+    mut chrono: [u32; 128],
+    mut out_s: [u32; 32],
+    mut out_u: [u32; 32],
+    mut short_frame: [u8; 1343],
+    mut full_frame: [u8; 1344],
+) -> u64 {
+    let acc: u64 = 0u64
+    RingStats.reset(mut p.frame_us)
+    p.frame_us.head = std.u32.MAX
+    p.frame_us.count = std.u32.MAX
+    let i: u32 = 0u32
+    while i < 260u32 {
+        let us: u32 = if (i & 1u32) == 0u32 { std.u32.MAX } else { 0u32 }
+        RingStats.record(mut p.frame_us, us)
+        let s: StatSummary = RingStats.summary(p.frame_us)
+        let lat: u32 = RingStats.latest(p.frame_us)
+        let cn: u32 = RingStats.copy_chronological(p.frame_us, mut chrono)
+        let slot: u32 = i % 258u32
+        let prev: i32 = FrameProfiler.begin_slot(mut p, slot.to_i32())
+        FrameProfiler.record_slot(mut p, slot, us)
+        FrameProfiler.record_trap(mut p, slot)
+        FrameProfiler.end_slot(mut p, prev)
+        let tn: u32 = top_slots(p, std.u32.MAX, mut out_s, mut out_u)
+        let w0: u32 = write_top32_to_frame(p, std.u32.MAX, mut short_frame)
+        let w1: u32 = write_top32_to_frame(p, std.u32.MAX, mut full_frame)
+        acc += s.p50_us.to_u64() + lat.to_u64() + cn.to_u64() + tn.to_u64() + w0.to_u64() + w1.to_u64()
+        i += 1u32
+    }
+    acc + percentile_index(std.u64.MAX, 99u64) % 1000u64
+}
+
+test "adversarial_zero_alloc_trace_and_profiler_budget" {
+    let tr: TraceRing = TraceRing.new()
+    let ta: u64 = zero_alloc_trace_ring_adversarial(mut tr)
+    assert ta > 0u64
+    assert tr.count == 512u32
+    assert tr.total_pushed == std.u64.MAX
+
+    let p: FrameProfiler = FrameProfiler.new()
+    let chrono: [u32; 128] = [0u32; 128]
+    let out_s: [u32; 32] = [0u32; 32]
+    let out_u: [u32; 32] = [0u32; 32]
+    let short_frame: [u8; 1343] = [0u8; 1343]
+    let full_frame: [u8; 1344] = [0u8; 1344]
+    let pa: u64 = zero_alloc_frame_profiler_adversarial(
+        mut p,
+        mut chrono,
+        mut out_s,
+        mut out_u,
+        mut short_frame,
+        mut full_frame,
+    )
+    assert pa > 0u64
+    assert p.frame_us.count == 128u32
+    assert p.active_slot == NO_ACTIVE_SLOT
+}
