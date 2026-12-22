@@ -2,7 +2,8 @@ namespace mekanism
 
 // Vanilla-safe companion `.clot` builder (`MCNT` + `MSHP` + `MSH2` + `MBSP` + `MRCP` v2,
 // 22 tinted 2-layer fluid buckets + `bucket_drip.png`, vanilla-safe 3D `EnergyCube`, `Robit`,
-// and transmitter models free of custom loaders, plus flattened `26.1.2` `items/*.json` defs)
+// and transmitter models free of custom loaders, flattened `26.1.2` `items/*.json` defs,
+// and 11 pure-vanilla `data/mekanism/worldgen/{configured_feature,placed_feature}/*.json` pairs)
 // and canonical `mesh.Vertex32Builder` 3D mesh builders for `EnergyCube` (5 tiers), `Robit`,
 // and MIT-textured tier-accented 6-way transmitters.
 //
@@ -27,6 +28,11 @@ pub const MEK_MCNT_SHAPE_COUNT: u32 = 62u32
 
 /// Exact count of `(block, state_key, channel)` `MSH2` entries emitted by `register_mekanism_msh2_shapes`.
 pub const MEK_MSH2_ENTRY_COUNT: u32 = 4_815u32
+
+/// Number of pure-vanilla worldgen features emitted by `build_mekanism_mcnt_clot`
+/// (`10` ore bands plus `salt`, each emitting one `configured_feature` and one
+/// `placed_feature` JSON, `22` VFS entries total).
+pub const MEK_WORLDGEN_FEATURE_COUNT: u32 = 11u32
 
 /// Width and height in pixels of the bucket fluid overlay sprite (`16x16`).
 pub const MEK_BUCKET_SPRITE_DIM: u32 = 16u32
@@ -262,6 +268,15 @@ priv fn mpb_push_u32_dec(mut buf: std.bytes.Bytes, val: u32) {
     while n > 0u64 {
         n -= 1u64
         buf.push_byte(digits[n])
+    }
+}
+
+priv fn mpb_push_i32_dec(mut buf: std.bytes.Bytes, val: i32) {
+    if val < 0i32 {
+        buf.push_byte('-')
+        mpb_push_u32_dec(mut buf, (0i64 - val.to_i64()).to_u64().to_u32())
+    } else {
+        mpb_push_u32_dec(mut buf, val.to_u32())
     }
 }
 
@@ -1378,6 +1393,209 @@ priv fn mpb_add_fallback_atlas_models_and_textures(mut clot: pack.ClotBuilder) {
     )
 }
 
+// `minecraft:disk` changed `state_provider` from untyped `RuleBasedBlockStateProvider` (1.21.1)
+// to typed `BlockStateProvider` (26.1.2). Emit `salt` as a pure-vanilla `minecraft:ore` replacing
+// `minecraft:dirt` and `minecraft:clay` (size 13, matching `MEK_ORE_RULES[10]`, 2 tries/chunk on
+// `OCEAN_FLOOR_WG` under `minecraft:water`) so one payload passes `VirtualPackV2` on both versions.
+priv const MPB_SALT_CONFIGURED_JSON: str = r##"{"type":"minecraft:ore","config":{"size":13,"discard_chance_on_air_exposure":0.0,"targets":[{"target":{"predicate_type":"minecraft:block_match","block":"minecraft:dirt"},"state":{"Name":"mekanism:block_salt"}},{"target":{"predicate_type":"minecraft:block_match","block":"minecraft:clay"},"state":{"Name":"mekanism:block_salt"}}]}}"##
+
+priv const MPB_SALT_PLACED_JSON: str = r##"{"feature":"mekanism:salt","placement":[{"type":"minecraft:count","count":2},{"type":"minecraft:in_square"},{"type":"minecraft:heightmap","heightmap":"OCEAN_FLOOR_WG"},{"type":"minecraft:block_predicate_filter","predicate":{"type":"minecraft:matching_fluids","fluids":"minecraft:water"}},{"type":"minecraft:biome"}]}"##
+
+priv struct MpbOreWorldgenSpec {
+    pub feature_name: str
+    pub ore_block: str
+    pub size: u32
+    pub discard: str
+    pub count: u32
+    pub is_uniform: bool
+    pub min_anchor: str
+    pub min_val: i32
+    pub max_anchor: str
+    pub max_val: i32
+    pub plateau: u32
+}
+
+priv fn mpb_add_ore_worldgen_feature(mut clot: pack.ClotBuilder, spec: MpbOreWorldgenSpec) {
+    let cf = std.bytes.Bytes.with_capacity(384u64)
+    cf.push_str(r##"{"type":"minecraft:ore","config":{"size":"##)
+    mpb_push_u32_dec(mut cf, spec.size)
+    cf.push_str(r##","discard_chance_on_air_exposure":"##)
+    cf.push_str(spec.discard)
+    cf.push_str(r##","targets":[{"target":{"predicate_type":"minecraft:tag_match","tag":"minecraft:stone_ore_replaceables"},"state":{"Name":"mekanism:"##)
+    cf.push_str(spec.ore_block)
+    cf.push_str(r##""}},{"target":{"predicate_type":"minecraft:tag_match","tag":"minecraft:deepslate_ore_replaceables"},"state":{"Name":"mekanism:deepslate_"##)
+    cf.push_str(spec.ore_block)
+    cf.push_str(r##""}}]}}"##)
+    let cf_path = mpb_join3("data/mekanism/worldgen/configured_feature/", spec.feature_name, ".json")
+    clot.add_asset(cf_path, cf.view_of())
+
+    let pf = std.bytes.Bytes.with_capacity(320u64)
+    pf.push_str(r##"{"feature":"mekanism:"##)
+    pf.push_str(spec.feature_name)
+    pf.push_str(r##"","placement":[{"type":"minecraft:count","count":"##)
+    mpb_push_u32_dec(mut pf, spec.count)
+    pf.push_str(r##"},{"type":"minecraft:in_square"},{"type":"minecraft:height_range","height":{"type":"##)
+    if spec.is_uniform {
+        pf.push_str(r##""minecraft:uniform""##)
+    } else {
+        pf.push_str(r##""minecraft:trapezoid""##)
+    }
+    pf.push_str(r##","min_inclusive":{""##)
+    pf.push_str(spec.min_anchor)
+    pf.push_str(r##"":"##)
+    mpb_push_i32_dec(mut pf, spec.min_val)
+    pf.push_str(r##"},"max_inclusive":{""##)
+    pf.push_str(spec.max_anchor)
+    pf.push_str(r##"":"##)
+    mpb_push_i32_dec(mut pf, spec.max_val)
+    pf.push_str("}")
+    if !spec.is_uniform && spec.plateau > 0u32 {
+        pf.push_str(r##","plateau":"##)
+        mpb_push_u32_dec(mut pf, spec.plateau)
+    }
+    pf.push_str(r##"}},{"type":"minecraft:biome"}]}"##)
+    let pf_path = mpb_join3("data/mekanism/worldgen/placed_feature/", spec.feature_name, ".json")
+    clot.add_asset(pf_path, pf.view_of())
+}
+
+// Emits clean-room pure-vanilla `1.21.1` / `26.1.2` worldgen features matching default Mekanism
+// ore distributions (10 ore bands + `salt`) so `VirtualPackV2` overrides upstream `mekanism:ore`,
+// `mekanism:disk`, and `mekanism:disableable` custom codecs from an earlier `.clot` slot.
+priv fn mpb_add_worldgen_features(mut clot: pack.ClotBuilder) {
+    mpb_add_ore_worldgen_feature(mut clot, MpbOreWorldgenSpec {
+        feature_name: "ore_tin_small"
+        ore_block: "tin_ore"
+        size: 4u32
+        discard: "0.0"
+        count: 14u32
+        is_uniform: false
+        min_anchor: "absolute"
+        min_val: -20i32
+        max_anchor: "absolute"
+        max_val: 94i32
+        plateau: 0u32
+    })
+    mpb_add_ore_worldgen_feature(mut clot, MpbOreWorldgenSpec {
+        feature_name: "ore_tin_large"
+        ore_block: "tin_ore"
+        size: 9u32
+        discard: "0.0"
+        count: 12u32
+        is_uniform: false
+        min_anchor: "absolute"
+        min_val: -32i32
+        max_anchor: "absolute"
+        max_val: 72i32
+        plateau: 0u32
+    })
+    mpb_add_ore_worldgen_feature(mut clot, MpbOreWorldgenSpec {
+        feature_name: "ore_osmium_upper"
+        ore_block: "osmium_ore"
+        size: 7u32
+        discard: "0.0"
+        count: 65u32
+        is_uniform: false
+        min_anchor: "absolute"
+        min_val: 72i32
+        max_anchor: "below_top"
+        max_val: -24i32
+        plateau: 8u32
+    })
+    mpb_add_ore_worldgen_feature(mut clot, MpbOreWorldgenSpec {
+        feature_name: "ore_osmium_middle"
+        ore_block: "osmium_ore"
+        size: 9u32
+        discard: "0.0"
+        count: 6u32
+        is_uniform: false
+        min_anchor: "absolute"
+        min_val: -32i32
+        max_anchor: "absolute"
+        max_val: 56i32
+        plateau: 0u32
+    })
+    mpb_add_ore_worldgen_feature(mut clot, MpbOreWorldgenSpec {
+        feature_name: "ore_osmium_small"
+        ore_block: "osmium_ore"
+        size: 4u32
+        discard: "0.0"
+        count: 8u32
+        is_uniform: true
+        min_anchor: "above_bottom"
+        min_val: 0i32
+        max_anchor: "absolute"
+        max_val: 64i32
+        plateau: 0u32
+    })
+    mpb_add_ore_worldgen_feature(mut clot, MpbOreWorldgenSpec {
+        feature_name: "ore_uranium_small"
+        ore_block: "uranium_ore"
+        size: 4u32
+        discard: "0.0"
+        count: 4u32
+        is_uniform: false
+        min_anchor: "above_bottom"
+        min_val: 0i32
+        max_anchor: "absolute"
+        max_val: 8i32
+        plateau: 0u32
+    })
+    mpb_add_ore_worldgen_feature(mut clot, MpbOreWorldgenSpec {
+        feature_name: "ore_uranium_buried"
+        ore_block: "uranium_ore"
+        size: 9u32
+        discard: "0.75"
+        count: 7u32
+        is_uniform: false
+        min_anchor: "above_bottom"
+        min_val: -24i32
+        max_anchor: "above_bottom"
+        max_val: 56i32
+        plateau: 16u32
+    })
+    mpb_add_ore_worldgen_feature(mut clot, MpbOreWorldgenSpec {
+        feature_name: "ore_fluorite_normal"
+        ore_block: "fluorite_ore"
+        size: 5u32
+        discard: "0.0"
+        count: 5u32
+        is_uniform: true
+        min_anchor: "above_bottom"
+        min_val: 0i32
+        max_anchor: "absolute"
+        max_val: 23i32
+        plateau: 0u32
+    })
+    mpb_add_ore_worldgen_feature(mut clot, MpbOreWorldgenSpec {
+        feature_name: "ore_fluorite_buried"
+        ore_block: "fluorite_ore"
+        size: 13u32
+        discard: "1.0"
+        count: 3u32
+        is_uniform: false
+        min_anchor: "above_bottom"
+        min_val: 0i32
+        max_anchor: "absolute"
+        max_val: 4i32
+        plateau: 0u32
+    })
+    mpb_add_ore_worldgen_feature(mut clot, MpbOreWorldgenSpec {
+        feature_name: "ore_lead_normal"
+        ore_block: "lead_ore"
+        size: 9u32
+        discard: "0.25"
+        count: 8u32
+        is_uniform: false
+        min_anchor: "above_bottom"
+        min_val: -24i32
+        max_anchor: "absolute"
+        max_val: 64i32
+        plateau: 0u32
+    })
+    clot.add_asset("data/mekanism/worldgen/configured_feature/salt.json", MPB_SALT_CONFIGURED_JSON)
+    clot.add_asset("data/mekanism/worldgen/placed_feature/salt.json", MPB_SALT_PLACED_JSON)
+}
+
 priv fn mpb_build_mcnt_clot_builder(mcnt_view: [u8]) -> pack.ClotBuilder {
     let clot = pack.ClotBuilder.new()
     // Matches `mods/mekanism/marrow.blood`:
@@ -1416,6 +1634,7 @@ priv fn mpb_build_mcnt_clot_builder(mcnt_view: [u8]) -> pack.ClotBuilder {
     mpb_add_custom_loader_models(mut clot)
     mpb_add_client_item_defs(mut clot, mcnt_view)
     mpb_add_fallback_atlas_models_and_textures(mut clot)
+    mpb_add_worldgen_features(mut clot)
 
     let elem_count: u32 = MEK_UPSTREAM_BLOCK_DEF_COUNT
         + MEK_UPSTREAM_ITEM_DEF_COUNT
@@ -1442,6 +1661,8 @@ priv fn mpb_build_mcnt_clot_builder(mcnt_view: [u8]) -> pack.ClotBuilder {
 /// - 22 2-layer tinted fluid buckets with `26.1.2` `minecraft:constant` tint values derived from
 ///   `FluidDef.color_rgba` plus the `16x16` white-masked `bucket_drip.png` overlay.
 /// - Flattened `26.1.2` `assets/<ns>/items/*.json` definitions for all `414` registered items.
+/// - Clean-room pure-vanilla `data/mekanism/worldgen/{configured_feature,placed_feature}/*.json`
+///   pairs for all `MEK_WORLDGEN_FEATURE_COUNT` (`11`) features (`10` ore bands plus `salt`).
 pub fn build_mekanism_mcnt_clot() -> Vec<u8> {
     let mcnt = mpb_build_mcnt_blob()
     let mrcp = build_mekanism_recipe_mrcp()

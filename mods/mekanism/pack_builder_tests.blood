@@ -553,9 +553,10 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
 
     // 11 energy cube + 46 transmitter + 1 bucket_drip.png + 414 items + 38 item models
     // + 1 blocks atlas + 5 fallback 16x16 PNGs + 6 fluid_tank models + 5 legacy item models
-    // + 27 marrow_fallback static models (6 energy_cube block + 5 energy_cube item + 2 wind_generator + 1 atomic_disassembler + 9 gear/robit/meka_tool items + 2 personal_chest + 2 qio_redstone_adapter) = 554.
+    // + 27 marrow_fallback static models (6 energy_cube block + 5 energy_cube item + 2 wind_generator + 1 atomic_disassembler + 9 gear/robit/meka_tool items + 2 personal_chest + 2 qio_redstone_adapter)
+    // + 22 pure-vanilla worldgen JSONs (11 configured_feature + 11 placed_feature) = 576.
     let asset_n = pack.asset_count(raw).to_u64()
-    assert asset_n == 554u64
+    assert asset_n == 554u64 + (MEK_WORLDGEN_FEATURE_COUNT.to_u64() * 2u64)
 
     // Standard machines are NOT shadowed (upstream `active=`/`facing=` blockstates bind directly).
     assert pack.lookup_asset(raw, "assets/mekanism/blockstates/enrichment_chamber.json").is_none()
@@ -683,6 +684,7 @@ test "build_mekanism_mcnt_clot has zero stubs, zero empty models, and 22 tinted 
         seen.insert(move path_str, true)
 
         assert mpb_t_starts_with(path_bytes, "assets/")
+            || mpb_t_starts_with(path_bytes, "data/mekanism/worldgen/")
         assert !mpb_t_bytes_contains(path_bytes, "/lang/")
         if mpb_t_ends_with(path_bytes, ".png") {
             assert std.bytes.eq(path_bytes, MEK_BUCKET_DRIP_TEX_PATH)
@@ -1128,4 +1130,272 @@ test "build_mekanism_mcnt_clot deduplicates facing_6 and strips tier from tier-p
     assert cb_p0.kind == content.PROP_BOOL && cb_p0.value_count == 2u16 && cb_p0.default_val == 0u16
     assert std.bytes.eq(mpb_t_short_prop_name(content.read_str(mcnt, cb_p0.name_off, cb_p0.name_len)), "storage")
     assert std.bytes.eq(content.read_str(mcnt, cb_p0.values_off, cb_p0.values_len), "false,true")
+}
+
+priv fn mpb_t_cursor_has_index(c: std.json.Cursor, idx: u64) -> bool {
+    try {
+        let _ = c.index(idx)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn mpb_t_check_ore_worldgen(
+    raw: [u8],
+    mcnt: [u8],
+    feature_name: str,
+    ore_block: str,
+    want_size: i64,
+    want_discard_bps: i64,
+    want_count: i64,
+    want_height_type: str,
+    want_min_anchor: str,
+    want_min_val: i64,
+    want_max_anchor: str,
+    want_max_val: i64,
+    want_plateau: i64,
+) -> bool {
+    let cf_path = mpb_t_join3("data/mekanism/worldgen/configured_feature/", feature_name, ".json")
+    let .Some(cf_bytes) = pack.lookup_asset(raw, cf_path) else { return false }
+    let pf_path = mpb_t_join3("data/mekanism/worldgen/placed_feature/", feature_name, ".json")
+    let .Some(pf_bytes) = pack.lookup_asset(raw, pf_path) else { return false }
+
+    let want_stone_id = mpb_t_join2("mekanism:", ore_block)
+    let want_deep_path = mpb_t_join2("deepslate_", ore_block)
+    let want_deep_id = mpb_t_join2("mekanism:", want_deep_path)
+    if content.find_block(mcnt, content.id_hash(MEK_NS, ore_block)).is_none() {
+        return false
+    }
+    if content.find_block(mcnt, content.id_hash(MEK_NS, want_deep_path)).is_none() {
+        return false
+    }
+
+    try {
+        let cf = std.json.Cursor.new(cf_bytes)
+        if !std.bytes.eq(cf.field("type")?.as_str()?, "minecraft:ore") {
+            return false
+        }
+        let cfg = cf.field("config")?
+        let sz = cfg.field("size")?.as_i64()?
+        if sz != want_size || sz < 1i64 || sz > 64i64 {
+            return false
+        }
+        let discard = cfg.field("discard_chance_on_air_exposure")?.as_f64()?
+        let discard_bps = (discard * 10_000.0f64 + 0.5f64).to_i64()
+        if discard_bps != want_discard_bps || discard_bps < 0i64 || discard_bps > 10_000i64 {
+            return false
+        }
+        let targets = cfg.field("targets")?
+        let t0 = targets.index(0u64)?
+        let t1 = targets.index(1u64)?
+        if mpb_t_cursor_has_index(targets, 2u64) {
+            return false
+        }
+        if !std.bytes.eq(t0.field("target")?.field("predicate_type")?.as_str()?, "minecraft:tag_match")
+            || !std.bytes.eq(t0.field("target")?.field("tag")?.as_str()?, "minecraft:stone_ore_replaceables")
+            || !std.bytes.eq(t0.field("state")?.field("Name")?.as_str()?, want_stone_id)
+        {
+            return false
+        }
+        if !std.bytes.eq(t1.field("target")?.field("predicate_type")?.as_str()?, "minecraft:tag_match")
+            || !std.bytes.eq(t1.field("target")?.field("tag")?.as_str()?, "minecraft:deepslate_ore_replaceables")
+            || !std.bytes.eq(t1.field("state")?.field("Name")?.as_str()?, want_deep_id)
+        {
+            return false
+        }
+
+        let pf = std.json.Cursor.new(pf_bytes)
+        let want_feat = mpb_t_join2("mekanism:", feature_name)
+        if !std.bytes.eq(pf.field("feature")?.as_str()?, want_feat) {
+            return false
+        }
+        let pl = pf.field("placement")?
+        let p0 = pl.index(0u64)?
+        let p1 = pl.index(1u64)?
+        let p2 = pl.index(2u64)?
+        let p3 = pl.index(3u64)?
+        if mpb_t_cursor_has_index(pl, 4u64) {
+            return false
+        }
+        if !std.bytes.eq(p0.field("type")?.as_str()?, "minecraft:count")
+            || p0.field("count")?.as_i64()? != want_count
+        {
+            return false
+        }
+        if !std.bytes.eq(p1.field("type")?.as_str()?, "minecraft:in_square") {
+            return false
+        }
+        if !std.bytes.eq(p2.field("type")?.as_str()?, "minecraft:height_range") {
+            return false
+        }
+        let ht = p2.field("height")?
+        if !std.bytes.eq(ht.field("type")?.as_str()?, want_height_type) {
+            return false
+        }
+        let min_obj = ht.field("min_inclusive")?
+        let max_obj = ht.field("max_inclusive")?
+        if min_obj.field(want_min_anchor)?.as_i64()? != want_min_val {
+            return false
+        }
+        if max_obj.field(want_max_anchor)?.as_i64()? != want_max_val {
+            return false
+        }
+        if want_min_val < -2032i64 || want_min_val > 2031i64 || want_max_val < -2032i64 || want_max_val > 2031i64 {
+            return false
+        }
+        let plat_opt = ht.opt_field("plateau")?
+        if want_plateau > 0i64 {
+            let .Some(pc) = plat_opt else { return false }
+            if pc.as_i64()? != want_plateau {
+                return false
+            }
+        } else if plat_opt.is_some() {
+            return false
+        }
+        if !std.bytes.eq(p3.field("type")?.as_str()?, "minecraft:biome") {
+            return false
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn mpb_t_has_no_custom_codec_types(data: [u8]) -> bool {
+    if mpb_t_bytes_contains(data, "neoforge:") || mpb_t_bytes_contains(data, "forge:") {
+        return false
+    }
+    if mpb_t_bytes_contains(data, "mekanism:ore")
+        || mpb_t_bytes_contains(data, "mekanism:disk")
+        || mpb_t_bytes_contains(data, "mekanism:disableable")
+        || mpb_t_bytes_contains(data, "mekanism:configurable")
+        || mpb_t_bytes_contains(data, "\"loader\"")
+    {
+        return false
+    }
+    if mpb_t_bytes_contains(data, "\"type\":\"mekanism:")
+        || mpb_t_bytes_contains(data, "\"predicate_type\":\"mekanism:")
+        || mpb_t_bytes_contains(data, "\"processor_type\":\"mekanism:")
+        || mpb_t_bytes_contains(data, "\"element_type\":\"mekanism:")
+        || mpb_t_bytes_contains(data, "\"rule_test\":\"mekanism:")
+        || mpb_t_bytes_contains(data, "\"serializer\":\"mekanism:")
+        || mpb_t_bytes_contains(data, "\"condition\":\"mekanism:")
+        || mpb_t_bytes_contains(data, "\"function\":\"mekanism:")
+    {
+        return false
+    }
+    true
+}
+
+test "build_mekanism_mcnt_clot emits 11 pure-vanilla worldgen ore and salt features" {
+    let clot_a: Vec<u8> = build_mekanism_mcnt_clot()
+    let clot_b: Vec<u8> = build_mekanism_mcnt_clot()
+    let raw: [u8] = clot_a.view_of()
+    assert std.bytes.eq(raw, clot_b.view_of())
+    let mcnt: [u8] = content.clot_content_defs(raw)
+
+    // Count all `data/` entries in `SECT_ASSET_VFS` and verify strict JSON + zero custom codecs.
+    let asset_n = pack.asset_count(raw).to_u64()
+    let sec = pack.section_slice(raw, pack.SECT_ASSET_VFS)
+    let arena = pack.section_slice(raw, pack.SECT_DATA_ARENA)
+    let cf_count: u32 = 0u32
+    let pf_count: u32 = 0u32
+    let other_data_count: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < asset_n {
+        let p_off = std.bytes.load_u32_le(sec, 8u64 * asset_n + idx * 4u64).to_u64()
+        let p_len = std.bytes.load_u32_le(sec, 12u64 * asset_n + idx * 4u64).to_u64()
+        let d_off = std.bytes.load_u64_le(sec, 16u64 * asset_n + idx * 8u64)
+        let d_len = std.bytes.load_u32_le(sec, 24u64 * asset_n + idx * 4u64).to_u64()
+        let path_bytes = arena[p_off..p_off + p_len]
+        let data = arena[d_off..d_off + d_len]
+        if mpb_t_starts_with(path_bytes, "data/") {
+            assert mpb_t_ends_with(path_bytes, ".json")
+            mpb_t_assert_valid_json(data)
+            if mpb_t_starts_with(path_bytes, "data/mekanism/worldgen/configured_feature/") {
+                cf_count += 1u32
+                assert mpb_t_has_no_custom_codec_types(data)
+            } else if mpb_t_starts_with(path_bytes, "data/mekanism/worldgen/placed_feature/") {
+                pf_count += 1u32
+                // `placed_feature` legitimately references `"feature":"mekanism:ore_*"`;
+                // verify no `neoforge:`/`forge:` and no `mekanism:` in any codec type field.
+                assert !mpb_t_bytes_contains(data, "neoforge:")
+                assert !mpb_t_bytes_contains(data, "forge:")
+                assert !mpb_t_bytes_contains(data, "mekanism:disableable")
+                assert !mpb_t_bytes_contains(data, "mekanism:configurable")
+                assert !mpb_t_bytes_contains(data, "\"type\":\"mekanism:")
+                assert !mpb_t_bytes_contains(data, "\"predicate_type\":\"mekanism:")
+                assert !mpb_t_bytes_contains(data, "\"loader\"")
+            } else {
+                other_data_count += 1u32
+            }
+        }
+        idx += 1u64
+    }
+    assert cf_count == MEK_WORLDGEN_FEATURE_COUNT
+    assert pf_count == MEK_WORLDGEN_FEATURE_COUNT
+    assert other_data_count == 0u32
+
+    // Verify all 10 ore bands (stone + deepslate targets, sizes, counts, discard, Y anchors).
+    assert mpb_t_check_ore_worldgen(raw, mcnt, "ore_tin_small", "tin_ore", 4i64, 0i64, 14i64, "minecraft:trapezoid", "absolute", -20i64, "absolute", 94i64, 0i64)
+    assert mpb_t_check_ore_worldgen(raw, mcnt, "ore_tin_large", "tin_ore", 9i64, 0i64, 12i64, "minecraft:trapezoid", "absolute", -32i64, "absolute", 72i64, 0i64)
+    assert mpb_t_check_ore_worldgen(raw, mcnt, "ore_osmium_upper", "osmium_ore", 7i64, 0i64, 65i64, "minecraft:trapezoid", "absolute", 72i64, "below_top", -24i64, 8i64)
+    assert mpb_t_check_ore_worldgen(raw, mcnt, "ore_osmium_middle", "osmium_ore", 9i64, 0i64, 6i64, "minecraft:trapezoid", "absolute", -32i64, "absolute", 56i64, 0i64)
+    assert mpb_t_check_ore_worldgen(raw, mcnt, "ore_osmium_small", "osmium_ore", 4i64, 0i64, 8i64, "minecraft:uniform", "above_bottom", 0i64, "absolute", 64i64, 0i64)
+    assert mpb_t_check_ore_worldgen(raw, mcnt, "ore_uranium_small", "uranium_ore", 4i64, 0i64, 4i64, "minecraft:trapezoid", "above_bottom", 0i64, "absolute", 8i64, 0i64)
+    assert mpb_t_check_ore_worldgen(raw, mcnt, "ore_uranium_buried", "uranium_ore", 9i64, 7500i64, 7i64, "minecraft:trapezoid", "above_bottom", -24i64, "above_bottom", 56i64, 16i64)
+    assert mpb_t_check_ore_worldgen(raw, mcnt, "ore_fluorite_normal", "fluorite_ore", 5i64, 0i64, 5i64, "minecraft:uniform", "above_bottom", 0i64, "absolute", 23i64, 0i64)
+    assert mpb_t_check_ore_worldgen(raw, mcnt, "ore_fluorite_buried", "fluorite_ore", 13i64, 10_000i64, 3i64, "minecraft:trapezoid", "above_bottom", 0i64, "absolute", 4i64, 0i64)
+    assert mpb_t_check_ore_worldgen(raw, mcnt, "ore_lead_normal", "lead_ore", 9i64, 2500i64, 8i64, "minecraft:trapezoid", "above_bottom", -24i64, "absolute", 64i64, 0i64)
+
+    // Verify `salt` (dual-version `minecraft:ore` replacing dirt/clay, `OCEAN_FLOOR_WG` under water).
+    assert content.find_block(mcnt, content.id_hash(MEK_NS, "block_salt")).is_some()
+    let .Some(salt_cf) = pack.lookup_asset(raw, "data/mekanism/worldgen/configured_feature/salt.json") else { assert false; return }
+    let .Some(salt_pf) = pack.lookup_asset(raw, "data/mekanism/worldgen/placed_feature/salt.json") else { assert false; return }
+    assert std.bytes.eq(salt_cf, MPB_SALT_CONFIGURED_JSON)
+    assert std.bytes.eq(salt_pf, MPB_SALT_PLACED_JSON)
+    let salt_ok: bool = try {
+        let cf = std.json.Cursor.new(salt_cf)
+        assert std.bytes.eq(cf.field("type")?.as_str()?, "minecraft:ore")
+        let cfg = cf.field("config")?
+        assert cfg.field("size")?.as_i64()? == 13i64
+        assert (cfg.field("discard_chance_on_air_exposure")?.as_f64()? * 10_000.0f64).to_i64() == 0i64
+        let targets = cfg.field("targets")?
+        let t0 = targets.index(0u64)?
+        let t1 = targets.index(1u64)?
+        assert !mpb_t_cursor_has_index(targets, 2u64)
+        assert std.bytes.eq(t0.field("target")?.field("predicate_type")?.as_str()?, "minecraft:block_match")
+        assert std.bytes.eq(t0.field("target")?.field("block")?.as_str()?, "minecraft:dirt")
+        assert std.bytes.eq(t0.field("state")?.field("Name")?.as_str()?, "mekanism:block_salt")
+        assert std.bytes.eq(t1.field("target")?.field("predicate_type")?.as_str()?, "minecraft:block_match")
+        assert std.bytes.eq(t1.field("target")?.field("block")?.as_str()?, "minecraft:clay")
+        assert std.bytes.eq(t1.field("state")?.field("Name")?.as_str()?, "mekanism:block_salt")
+
+        let pf = std.json.Cursor.new(salt_pf)
+        assert std.bytes.eq(pf.field("feature")?.as_str()?, "mekanism:salt")
+        let pl = pf.field("placement")?
+        assert std.bytes.eq(pl.index(0u64)?.field("type")?.as_str()?, "minecraft:count")
+        assert pl.index(0u64)?.field("count")?.as_i64()? == 2i64
+        assert std.bytes.eq(pl.index(1u64)?.field("type")?.as_str()?, "minecraft:in_square")
+        assert std.bytes.eq(pl.index(2u64)?.field("type")?.as_str()?, "minecraft:heightmap")
+        assert std.bytes.eq(pl.index(2u64)?.field("heightmap")?.as_str()?, "OCEAN_FLOOR_WG")
+        assert std.bytes.eq(pl.index(3u64)?.field("type")?.as_str()?, "minecraft:block_predicate_filter")
+        let pred = pl.index(3u64)?.field("predicate")?
+        assert std.bytes.eq(pred.field("type")?.as_str()?, "minecraft:matching_fluids")
+        assert std.bytes.eq(pred.field("fluids")?.as_str()?, "minecraft:water")
+        assert std.bytes.eq(pl.index(4u64)?.field("type")?.as_str()?, "minecraft:biome")
+        assert !mpb_t_cursor_has_index(pl, 5u64)
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert salt_ok
+
+    // `build_mekanism_mcnt_clot_with_datapack` shares the builder and emits the same worldgen set.
+    let empty: [u8; 0] = []
+    let dp_clot: Vec<u8> = build_mekanism_mcnt_clot_with_datapack(empty, 0u32, empty)
+    assert pack.lookup_asset(dp_clot.view_of(), "data/mekanism/worldgen/configured_feature/ore_tin_small.json").is_some()
+    assert pack.lookup_asset(dp_clot.view_of(), "data/mekanism/worldgen/placed_feature/salt.json").is_some()
+    assert pack.lookup_asset(dp_clot.view_of(), "data/mekanism/worldgen/configured_feature/ore_tin_small_retrogen.json").is_none()
 }
