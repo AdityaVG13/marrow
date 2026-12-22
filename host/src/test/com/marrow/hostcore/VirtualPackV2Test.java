@@ -3325,35 +3325,33 @@ public final class VirtualPackV2Test {
         byte[] mcnt = buildMinimalMcnt("mekanism:steel_casing", "mekanism:basic_energy_cube", "laserio:card_item");
         byte[] clot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, mcnt);
 
-        // 1.21.1: synthesizes mek_data & cardclear with object ingredients, defers missing_item & crushing.
+        // 1.21.1: stateful/remainder serializers (mek_data, cardclear) and crushing stay deferred; getRaw stays intact.
         VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
         vp21.mountClotImage(0, clot, true);
-        byte[] cube21 = vp21.getResource(true, "mekanism", "recipe/basic_energy_cube.json");
-        check(cube21 != null, "1.21.1 synthesizes mekanism:mek_data recipe");
-        String cube21Str = new String(cube21, StandardCharsets.UTF_8);
-        check(cube21Str.contains("\"minecraft:crafting_shaped\""), "1.21.1 synthesized recipe uses crafting_shaped");
-        check(cube21Str.contains("\"tag\":\"c:ingots/steel\""), "1.21.1 synthesized recipe uses object tag ingredient");
-        cube21[0] = 'X';
-        checkStr(cube21Str, vp21.getResource(true, "mekanism", "recipe/basic_energy_cube.json"), "1.21.1 synthesized recipe returns defensive copy");
-        checkStr(mekShaped, vp21.getRaw("data/mekanism/recipe/basic_energy_cube.json"), "1.21.1 getRaw retains original mek_data recipe");
-        check(vp21.resourceExists(true, "laserio", "recipe/card_item_clear.json"), "1.21.1 synthesizes laserio:cardclear recipe");
-        check(vp21.getResource(true, "mekanism", "recipe/missing_item.json") == null, "1.21.1 defers synthesized recipe with unknown MCNT item");
+        check(vp21.getResource(true, "mekanism", "recipe/basic_energy_cube.json") == null, "1.21.1 defers stateful mekanism:mek_data recipe");
+        check(!vp21.resourceExists(true, "mekanism", "recipe/basic_energy_cube.json"), "1.21.1 hides deferred mek_data from resourceExists");
+        check(vp21.getResource(true, "mekanism", "recipe/missing_item.json") == null, "1.21.1 defers mek_data recipe with unknown MCNT item");
+        check(vp21.getResource(true, "mekanism", "recipe/missing_tag.json") == null, "1.21.1 defers mek_data recipe with missing tag");
+        check(vp21.getResource(true, "laserio", "recipe/card_item_clear.json") == null, "1.21.1 defers remainder laserio:cardclear recipe");
+        check(!vp21.resourceExists(true, "laserio", "recipe/card_item_clear.json"), "1.21.1 hides deferred cardclear from resourceExists");
         check(vp21.getResource(true, "mekanism", "recipe/crushing.json") == null, "1.21.1 defers unsupported crushing recipe");
-        checkEq(2, vp21.deferredServerDataCount(), "1.21.1 deferred count = missing_item + crushing");
+        checkStr(mekShaped, vp21.getRaw("data/mekanism/recipe/basic_energy_cube.json"), "1.21.1 getRaw retains original mek_data recipe");
+        checkStr(laserClear, vp21.getRaw("data/laserio/recipe/card_item_clear.json"), "1.21.1 getRaw retains original cardclear recipe");
+        checkEq(5, vp21.deferredServerDataCount(), "1.21.1 deferred count = all 5 stateful/unsupported recipes");
 
-        // 26.1.2: synthesizes with inline string ingredients and defers missing_tag post-synthesis.
+        // 26.1.2: stateful/remainder serializers (mek_data, cardclear) and crushing stay deferred; getRaw stays intact.
         VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
         vp26.mountClotImage(0, clot, true);
-        byte[] cube26 = vp26.getResource(true, "mekanism", "recipe/basic_energy_cube.json");
-        check(cube26 != null, "26.1.2 synthesizes mekanism:mek_data recipe");
-        String cube26Str = new String(cube26, StandardCharsets.UTF_8);
-        check(cube26Str.contains("\"minecraft:crafting_shaped\""), "26.1.2 synthesized recipe uses crafting_shaped");
-        check(cube26Str.contains("\"#c:ingots/steel\""), "26.1.2 synthesized recipe uses inline string tag ingredient");
-        check(vp26.getResource(true, "mekanism", "recipe/missing_tag.json") == null, "26.1.2 defers synthesized recipe referencing missing tag");
-        check(vp26.getResource(true, "mekanism", "recipe/missing_item.json") == null, "26.1.2 defers synthesized recipe with unknown MCNT item");
-        check(vp26.resourceExists(true, "laserio", "recipe/card_item_clear.json"), "26.1.2 synthesizes laserio:cardclear recipe");
+        check(vp26.getResource(true, "mekanism", "recipe/basic_energy_cube.json") == null, "26.1.2 defers stateful mekanism:mek_data recipe");
+        check(!vp26.resourceExists(true, "mekanism", "recipe/basic_energy_cube.json"), "26.1.2 hides deferred mek_data from resourceExists");
+        check(vp26.getResource(true, "mekanism", "recipe/missing_tag.json") == null, "26.1.2 defers mek_data recipe with missing tag");
+        check(vp26.getResource(true, "mekanism", "recipe/missing_item.json") == null, "26.1.2 defers mek_data recipe with unknown MCNT item");
+        check(vp26.getResource(true, "laserio", "recipe/card_item_clear.json") == null, "26.1.2 defers remainder laserio:cardclear recipe");
+        check(!vp26.resourceExists(true, "laserio", "recipe/card_item_clear.json"), "26.1.2 hides deferred cardclear from resourceExists");
+        check(vp26.getResource(true, "mekanism", "recipe/crushing.json") == null, "26.1.2 defers unsupported crushing recipe");
         checkStr(mekShaped, vp26.getRaw("data/mekanism/recipe/basic_energy_cube.json"), "26.1.2 getRaw retains original mek_data recipe");
-        checkEq(3, vp26.deferredServerDataCount(), "26.1.2 deferred count = missing_item + missing_tag + crushing");
+        checkStr(laserClear, vp26.getRaw("data/laserio/recipe/card_item_clear.json"), "26.1.2 getRaw retains original cardclear recipe");
+        checkEq(5, vp26.deferredServerDataCount(), "26.1.2 deferred count = all 5 stateful/unsupported recipes");
 
         // 1.7.10: no synthesis; custom recipe stays deferred and getRaw stays untouched.
         VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);

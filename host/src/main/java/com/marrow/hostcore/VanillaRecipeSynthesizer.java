@@ -16,14 +16,17 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Translates supported custom-serializer crafting-grid recipe JSON files into
+ * Translates stateless custom-serializer crafting-grid recipe JSON files into
  * standard vanilla {@code minecraft:crafting_shaped} or
  * {@code minecraft:crafting_shapeless} JSON for Minecraft 1.21.1 and 26.1.2.
  *
- * <p>Unsupported serializers (such as machine processing recipes or dynamic
- * context-only crafting recipes) and recipes with unsatisfied loader
- * conditions, unexpressible ingredients, custom output components, or invalid
- * structure return {@code null} without throwing.
+ * <p>Serializers that transfer input state during assembly, return modified
+ * crafting remainders, or match input data components cannot be represented as
+ * fixed vanilla crafting outputs without item loss or wrong-item matching, so
+ * they return {@code null} until runtime craft hooks exist. Machine processing
+ * recipes, unsatisfied loader conditions, unexpressible ingredients, custom or
+ * incompatible output components, and invalid structure also return
+ * {@code null} without throwing.
  */
 public final class VanillaRecipeSynthesizer {
     private static final int MAX_PATH_CHARS = 4096;
@@ -36,11 +39,19 @@ public final class VanillaRecipeSynthesizer {
     private static final int MAX_PATTERN_DIM = 3;
     private static final int MAX_SHAPELESS_INGREDIENTS = 9;
     private static final int MAX_RESULT_COUNT = 99;
-    private static final int MAX_ENCHANT_LEVEL = 255;
+    private static final int MAX_EXACT_FLOAT_INT = 1 << 24;
 
     private static final int COND_UNKNOWN = -1;
     private static final int COND_FALSE = 0;
     private static final int COND_TRUE = 1;
+
+    private static final int NBT_KIND_NONE = 0;
+    private static final int NBT_KIND_STR = 1;
+    private static final int NBT_KIND_BOOL = 2;
+    private static final int NBT_KIND_INT = 3;
+    private static final int NBT_KIND_LONG = 4;
+    private static final int NBT_KIND_DOUBLE = 5;
+    private static final int NBT_KIND_OBJ = 6;
 
     private static final String NS_MINECRAFT = "minecraft";
     private static final String ITEM_AIR = "minecraft:air";
@@ -57,8 +68,14 @@ public final class VanillaRecipeSynthesizer {
     private static final String TYPE_RS_FLUID_BLOCK_UPGRADE = "refinedstorage:fluid_storage_block_upgrade";
     private static final String TYPE_RS_ENCHANTED_UPGRADE = "refinedstorage:upgrade_with_enchanted_book";
 
-    private static final String[] RS_ITEM_TIERS = new String[] { "1k", "4k", "16k", "64k" };
-    private static final String[] RS_FLUID_TIERS = new String[] { "64b", "256b", "1024b", "4096b" };
+    private static final String COMP_CUSTOM_MODEL_DATA = "minecraft:custom_model_data";
+    private static final String COMP_CUSTOM_DATA = "minecraft:custom_data";
+    private static final String COMP_GLINT_OVERRIDE = "minecraft:enchantment_glint_override";
+    private static final String COMP_RARITY = "minecraft:rarity";
+    private static final String COMP_REPAIR_COST = "minecraft:repair_cost";
+    private static final String COMP_UNBREAKABLE = "minecraft:unbreakable";
+    private static final String COMP_CUSTOM_NAME = "minecraft:custom_name";
+    private static final String COMP_ITEM_NAME = "minecraft:item_name";
 
     private static final Set<String> VALID_CATEGORIES = Collections.unmodifiableSet(
         new HashSet<String>(Arrays.asList("building", "redstone", "equipment", "misc"))
@@ -119,38 +136,42 @@ public final class VanillaRecipeSynthesizer {
         if (type == null) {
             return null;
         }
-        boolean inlineIngredients = mcVersion >= HostAbi.MC_26_1_2;
-        JsonObj synthesized;
-        if (TYPE_MEK_DATA.equals(type) || TYPE_EIO_SHAPED_ENTITY.equals(type)) {
-            synthesized = synthesizeShaped(root, inlineIngredients);
-        } else if (TYPE_LASERIO_CARDCLEAR.equals(type)) {
-            synthesized = synthesizeShapeless(root, inlineIngredients);
-        } else if (TYPE_RS_RECOLORING.equals(type)) {
-            synthesized = synthesizeRsRecoloring(root, inlineIngredients);
-        } else if (TYPE_RS_DISK_UPGRADE.equals(type)) {
-            synthesized = synthesizeRsStorageUpgrade(root, false, "_storage_disk", inlineIngredients);
-        } else if (TYPE_RS_BLOCK_UPGRADE.equals(type)) {
-            synthesized = synthesizeRsStorageUpgrade(root, false, "_storage_block", inlineIngredients);
-        } else if (TYPE_RS_FLUID_DISK_UPGRADE.equals(type)) {
-            synthesized = synthesizeRsStorageUpgrade(root, true, "_fluid_storage_disk", inlineIngredients);
-        } else if (TYPE_RS_FLUID_BLOCK_UPGRADE.equals(type)) {
-            synthesized = synthesizeRsStorageUpgrade(root, true, "_fluid_storage_block", inlineIngredients);
-        } else if (TYPE_RS_ENCHANTED_UPGRADE.equals(type)) {
-            synthesized = synthesizeRsEnchantedUpgrade(root, inlineIngredients);
-        } else {
+        // All currently known custom crafting serializers require runtime state
+        // transfer, custom remainders, or component-aware ingredient matching.
+        // Reject them rather than emitting lossy or ambiguous fixed recipes.
+        if (requiresRuntimeAssembly(type)) {
             return null;
         }
-        if (synthesized == null || containsLoaderPrefixedKey(synthesized, null, 0)) {
-            return null;
+        return null;
+    }
+
+    private static boolean requiresRuntimeAssembly(String type) {
+        // Storage upgrades transfer the storage link and return the replaced part in remainders.
+        if (TYPE_RS_DISK_UPGRADE.equals(type)
+            || TYPE_RS_BLOCK_UPGRADE.equals(type)
+            || TYPE_RS_FLUID_DISK_UPGRADE.equals(type)
+            || TYPE_RS_FLUID_BLOCK_UPGRADE.equals(type)) {
+            return true;
         }
-        return serializeJson(synthesized);
+        // Card clearing extracts the installed item in slot 0 and returns the modified card.
+        if (TYPE_LASERIO_CARDCLEAR.equals(type)) {
+            return true;
+        }
+        // Enchanted book upgrades share one 3x3 pattern and check exact enchantment and level.
+        if (TYPE_RS_ENCHANTED_UPGRADE.equals(type)) {
+            return true;
+        }
+        // Shaped/recoloring serializers transfer input inventories, souls, or block entity data.
+        return TYPE_MEK_DATA.equals(type)
+            || TYPE_EIO_SHAPED_ENTITY.equals(type)
+            || TYPE_RS_RECOLORING.equals(type);
     }
 
     private static boolean isModernRecipeVersion(int mcVersion) {
         return mcVersion >= HostAbi.MC_1_21_1;
     }
 
-    private static boolean isRecipePath(String path) {
+    static boolean isRecipePath(String path) {
         if (path == null || path.isEmpty() || path.length() > MAX_PATH_CHARS) {
             return false;
         }
@@ -197,7 +218,10 @@ public final class VanillaRecipeSynthesizer {
         return lastSlash < stemEnd - 1;
     }
 
-    private static boolean evaluateRootConditions(JsonObj root) {
+    static boolean evaluateRootConditions(JsonObj root) {
+        if (root == null) {
+            return false;
+        }
         for (Map.Entry<String, JsonVal> e : root.fields.entrySet()) {
             String k = e.getKey();
             if ("neoforge:conditions".equals(k) || "forge:conditions".equals(k)) {
@@ -290,7 +314,10 @@ public final class VanillaRecipeSynthesizer {
         return COND_UNKNOWN;
     }
 
-    private static JsonObj synthesizeShaped(JsonObj root, boolean inlineIngredients) {
+    static JsonObj synthesizeShaped(JsonObj root, boolean inlineIngredients) {
+        if (root == null) {
+            return null;
+        }
         JsonVal patVal = root.get("pattern");
         JsonVal keyVal = root.get("key");
         if (!(patVal instanceof JsonArr) || !(keyVal instanceof JsonObj)) {
@@ -402,7 +429,10 @@ public final class VanillaRecipeSynthesizer {
         return out;
     }
 
-    private static JsonObj synthesizeShapeless(JsonObj root, boolean inlineIngredients) {
+    static JsonObj synthesizeShapeless(JsonObj root, boolean inlineIngredients) {
+        if (root == null) {
+            return null;
+        }
         JsonVal ingVal = root.get("ingredients");
         if (!(ingVal instanceof JsonArr)) {
             return null;
@@ -439,132 +469,6 @@ public final class VanillaRecipeSynthesizer {
         return buildShapeless(category, group, outIngredients, outResult);
     }
 
-    private static JsonObj synthesizeRsRecoloring(JsonObj root, boolean inlineIngredients) {
-        JsonVal ingVal = root.get("ingredient");
-        if (ingVal == null) {
-            ingVal = root.get("input");
-        }
-        JsonVal dyeVal = root.get("dye");
-        if (ingVal == null || dyeVal == null) {
-            return null;
-        }
-        JsonVal encodedIng = encodeIngredient(resolveIngredient(ingVal, false, 0), inlineIngredients);
-        JsonVal encodedDye = encodeIngredient(resolveIngredient(dyeVal, false, 0), inlineIngredients);
-        if (encodedIng == null || encodedDye == null) {
-            return null;
-        }
-        JsonObj outResult = parseAndEncodeResult(root.get("result"), true, inlineIngredients);
-        if (outResult == null) {
-            return null;
-        }
-        String category = parseCategory(root);
-        if (category == null) {
-            return null;
-        }
-        String group = parseOptionalGroup(root);
-        if (group == null && root.fields.containsKey("group") && !(root.get("group") instanceof JsonStr)) {
-            return null;
-        }
-        JsonArr outIngredients = new JsonArr();
-        outIngredients.add(encodedIng);
-        outIngredients.add(encodedDye);
-        return buildShapeless(category, group, outIngredients, outResult);
-    }
-
-    private static JsonObj synthesizeRsStorageUpgrade(
-        JsonObj root,
-        boolean isFluid,
-        String containerSuffix,
-        boolean inlineIngredients
-    ) {
-        String toTier = root.getString("to");
-        if (toTier == null || toTier.isEmpty()) {
-            return null;
-        }
-        String[] tiers = isFluid ? RS_FLUID_TIERS : RS_ITEM_TIERS;
-        int tierIdx = -1;
-        for (int i = 0; i < tiers.length; i++) {
-            if (tiers[i].equals(toTier)) {
-                tierIdx = i;
-                break;
-            }
-        }
-        if (tierIdx <= 0) {
-            // Base tier (1k / 64b) and unknown tiers (such as creative) have no lower upgrade source.
-            return null;
-        }
-        List<IngredientAtom> sourceAtoms = new ArrayList<IngredientAtom>(tierIdx);
-        for (int i = 0; i < tierIdx; i++) {
-            sourceAtoms.add(IngredientAtom.item("refinedstorage:" + tiers[i] + containerSuffix));
-        }
-        String partSuffix = isFluid ? "_fluid_storage_part" : "_storage_part";
-        List<IngredientAtom> partAtoms = Collections.singletonList(
-            IngredientAtom.item("refinedstorage:" + tiers[tierIdx] + partSuffix)
-        );
-        JsonVal encodedSource = encodeIngredient(sourceAtoms, inlineIngredients);
-        JsonVal encodedPart = encodeIngredient(partAtoms, inlineIngredients);
-        if (encodedSource == null || encodedPart == null) {
-            return null;
-        }
-        JsonArr outIngredients = new JsonArr();
-        outIngredients.add(encodedSource);
-        outIngredients.add(encodedPart);
-        String outId = "refinedstorage:" + tiers[tierIdx] + containerSuffix;
-        JsonObj outResult = encodeResultObject(outId, 1, null, inlineIngredients);
-        return buildShapeless("misc", null, outIngredients, outResult);
-    }
-
-    private static JsonObj synthesizeRsEnchantedUpgrade(JsonObj root, boolean inlineIngredients) {
-        String enchantment = normalizeResourceId(root.getString("enchantment"));
-        if (enchantment == null || isBlockedResourceId(enchantment)) {
-            return null;
-        }
-        JsonVal levelVal = root.get("level");
-        if (levelVal != null) {
-            int level = parseStrictInt(levelVal, 1, MAX_ENCHANT_LEVEL);
-            if (level < 0) {
-                return null;
-            }
-        }
-        if (root.fields.containsKey("pattern") || root.fields.containsKey("key")) {
-            return synthesizeShaped(root, inlineIngredients);
-        }
-        JsonObj outResult = parseAndEncodeResult(root.get("result"), true, inlineIngredients);
-        if (outResult == null) {
-            return null;
-        }
-        String category = parseCategory(root);
-        if (category == null) {
-            return null;
-        }
-        String group = parseOptionalGroup(root);
-        if (group == null && root.fields.containsKey("group") && !(root.get("group") instanceof JsonStr)) {
-            return null;
-        }
-        // Refined Storage 2 UpgradeWithEnchantedBookRecipe uses the fixed 3x3 layout EKE / BUB / EEE.
-        JsonObj outKey = new JsonObj();
-        outKey.put("E", encodeSingleItem("refinedstorage:quartz_enriched_iron", inlineIngredients));
-        outKey.put("K", encodeSingleItem("minecraft:enchanted_book", inlineIngredients));
-        outKey.put("B", encodeSingleItem("minecraft:bookshelf", inlineIngredients));
-        outKey.put("U", encodeSingleItem("refinedstorage:upgrade", inlineIngredients));
-
-        JsonArr outPattern = new JsonArr();
-        outPattern.add(new JsonStr("EKE"));
-        outPattern.add(new JsonStr("BUB"));
-        outPattern.add(new JsonStr("EEE"));
-
-        JsonObj out = new JsonObj();
-        out.put("type", new JsonStr(TYPE_CRAFTING_SHAPED));
-        out.put("category", new JsonStr(category));
-        if (group != null) {
-            out.put("group", new JsonStr(group));
-        }
-        out.put("key", outKey);
-        out.put("pattern", outPattern);
-        out.put("result", outResult);
-        return out;
-    }
-
     private static JsonObj buildShapeless(String category, String group, JsonArr ingredients, JsonObj result) {
         JsonObj out = new JsonObj();
         out.put("type", new JsonStr(TYPE_CRAFTING_SHAPELESS));
@@ -598,7 +502,7 @@ public final class VanillaRecipeSynthesizer {
         return g.isEmpty() ? null : g;
     }
 
-    private static JsonObj parseAndEncodeResult(JsonVal val, boolean allowString, boolean inlineIngredients) {
+    static JsonObj parseAndEncodeResult(JsonVal val, boolean allowString, boolean inlineIngredients) {
         if (val == null) {
             return null;
         }
@@ -642,11 +546,11 @@ public final class VanillaRecipeSynthesizer {
                 return null;
             }
             JsonObj compObj = (JsonObj) compVal;
-            if (!isSafeVanillaComponentPatch(compObj)) {
-                return null;
-            }
             if (!compObj.fields.isEmpty()) {
-                components = compObj;
+                components = normalizeVanillaComponentPatch(compObj, inlineIngredients);
+                if (components == null) {
+                    return null;
+                }
             }
         }
         for (String k : obj.fields.keySet()) {
@@ -669,19 +573,315 @@ public final class VanillaRecipeSynthesizer {
         return out;
     }
 
-    private static boolean isSafeVanillaComponentPatch(JsonObj compObj) {
+    /**
+     * Validates and converts a vanilla result {@code DataComponentPatch} for the
+     * target Minecraft version (1.21.1 when {@code isMc26} is {@code false},
+     * 26.1.2 when {@code true}). Only components whose exact codec shape is
+     * verified for the target version are accepted; unknown, removed, or
+     * non-convertible entries (including {@code !} removals) return {@code null}.
+     */
+    static JsonObj normalizeVanillaComponentPatch(JsonObj compObj, boolean isMc26) {
+        if (compObj == null) {
+            return null;
+        }
+        JsonObj out = new JsonObj();
         for (Map.Entry<String, JsonVal> e : compObj.fields.entrySet()) {
             String key = e.getKey();
-            String checkKey = key.startsWith("!") ? key.substring(1) : key;
-            String norm = normalizeResourceId(checkKey);
-            if (norm == null || isNonMinecraftNamespaced(norm)) {
-                return false;
+            if (key == null || key.isEmpty() || key.charAt(0) == '!') {
+                return null;
             }
-            if (containsLoaderPrefixedKey(e.getValue(), checkKey, 0)) {
+            String norm = normalizeResourceId(key);
+            if (norm == null || isNonMinecraftNamespaced(norm) || out.fields.containsKey(norm)) {
+                return null;
+            }
+            JsonVal val = e.getValue();
+            if (val == null || val instanceof JsonNull) {
+                return null;
+            }
+            JsonVal converted = normalizeComponentValue(norm, val, isMc26);
+            if (converted == null) {
+                return null;
+            }
+            out.put(norm, converted);
+        }
+        return out;
+    }
+
+    private static JsonVal normalizeComponentValue(String normId, JsonVal val, boolean isMc26) {
+        if (COMP_CUSTOM_MODEL_DATA.equals(normId)) {
+            return normalizeCustomModelData(val, isMc26);
+        }
+        if (COMP_GLINT_OVERRIDE.equals(normId)) {
+            return (val instanceof JsonBool) ? val : null;
+        }
+        if (COMP_RARITY.equals(normId)) {
+            if (!(val instanceof JsonStr)) {
+                return null;
+            }
+            String r = ((JsonStr) val).value;
+            return ("common".equals(r) || "uncommon".equals(r) || "rare".equals(r) || "epic".equals(r)) ? val : null;
+        }
+        if (COMP_REPAIR_COST.equals(normId)) {
+            Integer v = parseSignedInt32(val);
+            return (v != null && v.intValue() >= 0) ? new JsonNum(Integer.toString(v.intValue())) : null;
+        }
+        if (COMP_UNBREAKABLE.equals(normId)) {
+            if (!(val instanceof JsonObj)) {
+                return null;
+            }
+            JsonObj obj = (JsonObj) val;
+            if (obj.fields.isEmpty()) {
+                return new JsonObj();
+            }
+            // 26.1.2 encodes unbreakable with Unit.CODEC (empty object only).
+            if (!isMc26 && obj.fields.size() == 1 && obj.get("show_in_tooltip") instanceof JsonBool) {
+                JsonObj copy = new JsonObj();
+                copy.put("show_in_tooltip", obj.get("show_in_tooltip"));
+                return copy;
+            }
+            return null;
+        }
+        if (COMP_CUSTOM_NAME.equals(normId) || COMP_ITEM_NAME.equals(normId)) {
+            // 1.21.1 uses ComponentSerialization.FLAT_CODEC (JSON string inside a string),
+            // whereas 26.1.2 uses inline ComponentSerialization.CODEC.
+            if (isMc26 || !(val instanceof JsonStr)) {
+                return null;
+            }
+            JsonVal inner = parseStrictJson(((JsonStr) val).value);
+            return (inner instanceof JsonStr) ? val : null;
+        }
+        if (COMP_CUSTOM_DATA.equals(normId)) {
+            if (!(val instanceof JsonObj) || containsLoaderPrefixedKey(val, normId, 0)) {
+                return null;
+            }
+            return isSafeNbtCompound((JsonObj) val, 0) ? val : null;
+        }
+        return null;
+    }
+
+    private static JsonVal normalizeCustomModelData(JsonVal val, boolean isMc26) {
+        if (!isMc26) {
+            Integer v = parseSignedInt32(val);
+            return v != null ? new JsonNum(Integer.toString(v.intValue())) : null;
+        }
+        if (val instanceof JsonNum) {
+            Integer v = parseSignedInt32(val);
+            if (v == null) {
+                return null;
+            }
+            int iv = v.intValue();
+            if (iv < -MAX_EXACT_FLOAT_INT || iv > MAX_EXACT_FLOAT_INT) {
+                return null;
+            }
+            JsonArr floats = new JsonArr();
+            floats.add(new JsonNum(Integer.toString(iv)));
+            JsonObj out = new JsonObj();
+            out.put("floats", floats);
+            return out;
+        }
+        if (!(val instanceof JsonObj)) {
+            return null;
+        }
+        JsonObj obj = (JsonObj) val;
+        JsonObj out = new JsonObj();
+        for (Map.Entry<String, JsonVal> e : obj.fields.entrySet()) {
+            String field = e.getKey();
+            JsonVal fv = e.getValue();
+            if (!(fv instanceof JsonArr)) {
+                return null;
+            }
+            JsonArr src = (JsonArr) fv;
+            JsonArr dst = new JsonArr();
+            if ("floats".equals(field)) {
+                for (int i = 0; i < src.items.size(); i++) {
+                    String raw = parseFiniteFloatRaw(src.items.get(i));
+                    if (raw == null) {
+                        return null;
+                    }
+                    dst.add(new JsonNum(raw));
+                }
+            } else if ("flags".equals(field)) {
+                for (int i = 0; i < src.items.size(); i++) {
+                    JsonVal item = src.items.get(i);
+                    if (!(item instanceof JsonBool)) {
+                        return null;
+                    }
+                    dst.add(item);
+                }
+            } else if ("strings".equals(field)) {
+                for (int i = 0; i < src.items.size(); i++) {
+                    JsonVal item = src.items.get(i);
+                    if (!(item instanceof JsonStr)) {
+                        return null;
+                    }
+                    dst.add(item);
+                }
+            } else if ("colors".equals(field)) {
+                for (int i = 0; i < src.items.size(); i++) {
+                    Integer c = parseSignedInt32(src.items.get(i));
+                    if (c == null) {
+                        return null;
+                    }
+                    dst.add(new JsonNum(Integer.toString(c.intValue())));
+                }
+            } else {
+                return null;
+            }
+            out.put(field, dst);
+        }
+        return out;
+    }
+
+    private static boolean isSafeNbtCompound(JsonObj obj, int depth) {
+        if (depth > MAX_JSON_DEPTH) {
+            return false;
+        }
+        for (JsonVal v : obj.fields.values()) {
+            if (!isSafeNbtValue(v, depth + 1)) {
                 return false;
             }
         }
         return true;
+    }
+
+    private static boolean isSafeNbtValue(JsonVal v, int depth) {
+        if (v == null || v instanceof JsonNull || depth > MAX_JSON_DEPTH) {
+            return false;
+        }
+        if (v instanceof JsonStr || v instanceof JsonBool) {
+            return true;
+        }
+        if (v instanceof JsonNum) {
+            return isFiniteDouble(((JsonNum) v).raw);
+        }
+        if (v instanceof JsonObj) {
+            return isSafeNbtCompound((JsonObj) v, depth);
+        }
+        if (v instanceof JsonArr) {
+            JsonArr arr = (JsonArr) v;
+            int elemKind = NBT_KIND_NONE;
+            for (int i = 0; i < arr.items.size(); i++) {
+                JsonVal item = arr.items.get(i);
+                int k = classifyNbtArrayElement(item, depth + 1);
+                if (k == NBT_KIND_NONE) {
+                    return false;
+                }
+                if (elemKind == NBT_KIND_NONE) {
+                    elemKind = k;
+                } else if (elemKind != k) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static int classifyNbtArrayElement(JsonVal v, int depth) {
+        if (v == null || v instanceof JsonNull || v instanceof JsonArr || depth > MAX_JSON_DEPTH) {
+            return NBT_KIND_NONE;
+        }
+        if (v instanceof JsonStr) {
+            return NBT_KIND_STR;
+        }
+        if (v instanceof JsonBool) {
+            return NBT_KIND_BOOL;
+        }
+        if (v instanceof JsonObj) {
+            return isSafeNbtCompound((JsonObj) v, depth) ? NBT_KIND_OBJ : NBT_KIND_NONE;
+        }
+        if (v instanceof JsonNum) {
+            String raw = ((JsonNum) v).raw;
+            if (!isFiniteDouble(raw)) {
+                return NBT_KIND_NONE;
+            }
+            if (parseSignedInt32(v) != null) {
+                return NBT_KIND_INT;
+            }
+            if (isSignedInt64(raw)) {
+                return NBT_KIND_LONG;
+            }
+            return NBT_KIND_DOUBLE;
+        }
+        return NBT_KIND_NONE;
+    }
+
+    private static Integer parseSignedInt32(JsonVal val) {
+        if (!(val instanceof JsonNum)) {
+            return null;
+        }
+        String raw = ((JsonNum) val).raw;
+        if (raw.isEmpty() || raw.length() > 11 || "-0".equals(raw)) {
+            return null;
+        }
+        int start = raw.charAt(0) == '-' ? 1 : 0;
+        if (start >= raw.length()) {
+            return null;
+        }
+        for (int i = start; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                return null;
+            }
+        }
+        long parsed = Long.parseLong(raw);
+        if (parsed < Integer.MIN_VALUE || parsed > Integer.MAX_VALUE) {
+            return null;
+        }
+        return Integer.valueOf((int) parsed);
+    }
+
+    private static boolean isSignedInt64(String raw) {
+        if (raw.isEmpty() || raw.length() > 20 || "-0".equals(raw)) {
+            return false;
+        }
+        int start = raw.charAt(0) == '-' ? 1 : 0;
+        if (start >= raw.length()) {
+            return false;
+        }
+        for (int i = start; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        try {
+            Long.parseLong(raw);
+            return true;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static String parseFiniteFloatRaw(JsonVal val) {
+        if (!(val instanceof JsonNum)) {
+            return null;
+        }
+        String raw = ((JsonNum) val).raw;
+        if (raw.isEmpty() || raw.length() > 64) {
+            return null;
+        }
+        try {
+            float f = Float.parseFloat(raw);
+            if (Float.isNaN(f) || Float.isInfinite(f)) {
+                return null;
+            }
+            return raw;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static boolean isFiniteDouble(String raw) {
+        if (raw == null || raw.isEmpty() || raw.length() > 64) {
+            return false;
+        }
+        try {
+            double d = Double.parseDouble(raw);
+            return !Double.isNaN(d) && !Double.isInfinite(d);
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     private static List<IngredientAtom> resolveIngredient(JsonVal val, boolean allowNestedArray, int depth) {
@@ -877,15 +1077,6 @@ public final class VanillaRecipeSynthesizer {
         return obj;
     }
 
-    private static JsonVal encodeSingleItem(String itemId, boolean inlineIngredients) {
-        if (inlineIngredients) {
-            return new JsonStr(itemId);
-        }
-        JsonObj obj = new JsonObj();
-        obj.put("item", new JsonStr(itemId));
-        return obj;
-    }
-
     private static boolean isAllowedItemId(String normalizedId) {
         return normalizedId != null && !ITEM_AIR.equals(normalizedId) && !isBlockedResourceId(normalizedId);
     }
@@ -960,7 +1151,11 @@ public final class VanillaRecipeSynthesizer {
     }
 
     private static boolean isLoaderPrefixedKey(String key) {
-        return key != null && (key.startsWith("neoforge:") || key.startsWith("forge:"));
+        return key != null
+            && (key.startsWith("neoforge:")
+                || key.startsWith("forge:")
+                || key.startsWith("fabric:")
+                || key.startsWith("quilt:"));
     }
 
     private static boolean containsLoaderPrefixedKey(JsonVal val, String parentKey, int depth) {
@@ -1011,7 +1206,10 @@ public final class VanillaRecipeSynthesizer {
         return acc >= min ? acc : -1;
     }
 
-    private static String decodeStrictUtf8(byte[] bytes) {
+    static String decodeStrictUtf8(byte[] bytes) {
+        if (bytes == null) {
+            return null;
+        }
         int offset = 0;
         if (bytes.length >= 3
             && (bytes[0] & 0xFF) == 0xEF
@@ -1036,7 +1234,7 @@ public final class VanillaRecipeSynthesizer {
         return new StrictJsonParser(text, MAX_JSON_DEPTH).parse();
     }
 
-    private static byte[] serializeJson(JsonVal val) {
+    static byte[] serializeJson(JsonVal val) {
         StringBuilder sb = new StringBuilder(256);
         writeJson(sb, val);
         return sb.toString().getBytes(StandardCharsets.UTF_8);
