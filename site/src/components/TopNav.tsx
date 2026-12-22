@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { resolveDocSlug } from "../data/docsData";
 import { Link, useRoute } from "../lib/router";
 import { useStore } from "../lib/store";
 import { IconSearch } from "./Icons";
@@ -17,7 +18,11 @@ export function TopNav() {
 
   const cleanPath = path.split("?", 1)[0];
   const isHome = cleanPath === "/";
-  const isDocs = cleanPath === "/docs" || cleanPath.startsWith("/docs/");
+  const isDocsIndex = cleanPath === "/docs";
+  const isDocsGuide =
+    cleanPath.startsWith("/docs/") && Boolean(resolveDocSlug(cleanPath.slice("/docs/".length)));
+  const isDocs = isDocsIndex || isDocsGuide;
+  const docsCurrent = isDocsIndex ? "page" : isDocsGuide ? "location" : undefined;
   const isApi = cleanPath === "/api";
 
   return (
@@ -39,7 +44,7 @@ export function TopNav() {
               href="/docs/"
               className="nav-link"
               data-active={isDocs || undefined}
-              aria-current={isDocs ? "page" : undefined}
+              aria-current={docsCurrent}
             >
               Docs
             </Link>
