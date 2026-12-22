@@ -36,6 +36,9 @@ public final class EventAndComponentTest {
     public static void main(String[] args) {
         testWorldEventGateTripleFireAndDefId();
         testWorldEventGateDefIdUpgradeAndDedup();
+        testWorldEventGateNonPlacementNoUpgrade();
+        testWorldEventGateInvalidDefIdRejected();
+        testWorldEventGateResolverReentry();
         testWorldEventGateClientDropAndNonDedup();
         testWorldEventGateRingWraparound256();
         testWorldEventGatePassiveDestroyAndHelpers();
@@ -340,6 +343,392 @@ public final class EventAndComponentTest {
         eq(gate.fireWithDefId(sink, false, false, 1L, WorldEventGate.EV_BLOCK_PLACE,
                 1L, 0, wrapPos, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
                 "re-entered slot upgrades 0 -> 42");
+    }
+
+    private static void testWorldEventGateNonPlacementNoUpgrade() {
+        int[] nonPlacementKinds = {
+            WorldEventGate.EV_BLOCK_BREAK,
+            WorldEventGate.EV_BLOCK_INTERACT,
+            WorldEventGate.EV_NEIGHBOR_CHANGED,
+            WorldEventGate.EV_CHUNK_LOAD,
+            WorldEventGate.EV_CHUNK_UNLOAD,
+            WorldEventGate.EV_INVENTORY_DELTA
+        };
+        FakeBlockState air = new FakeBlockState(0, 0);
+        FakeBlockState modded = new FakeBlockState(42, 3);
+
+        for (int i = 0; i < nonPlacementKinds.length; i++) {
+            int kind = nonPlacementKinds[i];
+            WorldEventGate gate = new WorldEventGate();
+            RecordingSink sink = new RecordingSink();
+            sink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+            long posFwd = WorldEventGate.packBlockPos(10 + i, 64, 0);
+            long posFire = WorldEventGate.packBlockPos(10 + i, 64, 1);
+            long posAcq = WorldEventGate.packBlockPos(10 + i, 64, 2);
+
+            // fireWithDefId: 0 -> 42 must deduplicate cleanly (passive suppression inactive).
+            eq(gate.fireWithDefId(sink, false, false, 300L, kind, 7L, 0, posFwd, 1, 0, 0, 0, false, null),
+                    WorldEventGate.OUT_CANCEL_EVENT, "non-place fireWithDefId(0) fires kind=" + kind);
+            eq(gate.fireWithDefId(sink, false, false, 300L, kind, 7L, 0, posFwd, 1, 42, 3, 0, false, null),
+                    0, "non-place fireWithDefId(42) deduped kind=" + kind);
+            eq(sink.count, 1, "non-place fireWithDefId count == 1 kind=" + kind);
+            eq(sink.lastDefId, 0, "non-place fireWithDefId kept defId == 0 kind=" + kind);
+            eq(gate.ringCount(), 1, "non-place fireWithDefId single slot kind=" + kind);
+            eq(gate.droppedDedupCount(), 1L, "non-place fireWithDefId droppedDedup == 1 kind=" + kind);
+
+            // fire: 0 -> 42 must fast-reject before invoking resolver.
+            final int[] resolveCalls = new int[1];
+            DefIdResolver counting = new DefIdResolver() {
+                @Override
+                public int resolveDefId(Object blockStateOrBlock) {
+                    resolveCalls[0]++;
+                    return FAKE_RESOLVER.resolveDefId(blockStateOrBlock);
+                }
+
+                @Override
+                public int resolveStateMeta(Object blockStateOrBlock) {
+                    return FAKE_RESOLVER.resolveStateMeta(blockStateOrBlock);
+                }
+            };
+            eq(gate.fire(sink, counting, false, false, 300L, kind, 7L, 0, posFire, 1, air, 0, false, null),
+                    WorldEventGate.OUT_CANCEL_EVENT, "non-place fire(0) fires kind=" + kind);
+            eq(gate.fire(sink, counting, false, false, 300L, kind, 7L, 0, posFire, 1, modded, 0, false, null),
+                    0, "non-place fire(42) deduped kind=" + kind);
+            eq(sink.count, 2, "non-place fire count == 2 kind=" + kind);
+            eq(resolveCalls[0], 1, "non-place fire skips resolver on duplicate kind=" + kind);
+            eq(gate.droppedDedupCount(), 2L, "non-place fire droppedDedup == 2 kind=" + kind);
+
+            // tryAcquire -> fireWithDefId(42) must also stay deduplicated for non-placement events.
+            check(gate.tryAcquire(false, false, 300L, kind, 7L, posAcq),
+                    "non-place tryAcquire succeeds kind=" + kind);
+            eq(gate.fireWithDefId(sink, false, false, 300L, kind, 7L, 0, posAcq, 1, 42, 0, 0, false, null),
+                    0, "non-place tryAcquire -> fireWithDefId(42) deduped kind=" + kind);
+            eq(sink.count, 2, "non-place tryAcquire follow-up did not dispatch kind=" + kind);
+            eq(gate.droppedDedupCount(), 3L, "non-place tryAcquire droppedDedup == 3 kind=" + kind);
+        }
+
+        // Different event kinds on the same tuple remain independent; only EV_BLOCK_PLACE upgrades 0 -> 42.
+        WorldEventGate gate = new WorldEventGate();
+        RecordingSink sink = new RecordingSink();
+        sink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        long sharedPos = WorldEventGate.packBlockPos(20, 70, -3);
+        int[] sharedKinds = {
+            WorldEventGate.EV_BLOCK_INTERACT,
+            WorldEventGate.EV_BLOCK_BREAK,
+            WorldEventGate.EV_NEIGHBOR_CHANGED,
+            WorldEventGate.EV_BLOCK_PLACE
+        };
+        for (int i = 0; i < sharedKinds.length; i++) {
+            eq(gate.fireWithDefId(sink, false, false, 301L, sharedKinds[i], 9L, 0, sharedPos, 0, 0, 0, 0, false, null),
+                    WorldEventGate.OUT_CANCEL_EVENT, "shared tuple initial 0 fires kind=" + sharedKinds[i]);
+        }
+        eq(sink.count, 4, "all four event kinds fire independently at defId 0");
+        eq(gate.fireWithDefId(sink, false, false, 301L, WorldEventGate.EV_BLOCK_INTERACT,
+                9L, 0, sharedPos, 0, 42, 0, 0, false, null), 0, "shared INTERACT 0 -> 42 blocked");
+        eq(gate.fireWithDefId(sink, false, false, 301L, WorldEventGate.EV_BLOCK_BREAK,
+                9L, 0, sharedPos, 0, 42, 0, 0, false, null), 0, "shared BREAK 0 -> 42 blocked");
+        eq(gate.fireWithDefId(sink, false, false, 301L, WorldEventGate.EV_NEIGHBOR_CHANGED,
+                9L, 0, sharedPos, 0, 42, 0, 0, false, null), 0, "shared NEIGHBOR 0 -> 42 blocked");
+        eq(gate.fireWithDefId(sink, false, false, 301L, WorldEventGate.EV_BLOCK_PLACE,
+                9L, 0, sharedPos, 0, 42, 4, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "shared PLACE 0 -> 42 upgrades");
+        eq(sink.count, 5, "only PLACE upgraded on shared tuple");
+        eq(sink.lastKind, WorldEventGate.EV_BLOCK_PLACE, "last dispatched kind is PLACE");
+        eq(sink.lastDefId, 42, "last dispatched defId is 42");
+        eq(gate.ringCount(), 4, "shared tuple uses one slot per kind");
+        eq(gate.droppedDedupCount(), 3L, "three non-place upgrades counted as dedup drops");
+    }
+
+    private static void testWorldEventGateInvalidDefIdRejected() {
+        WorldEventGate gate = new WorldEventGate();
+        RecordingSink sink = new RecordingSink();
+        sink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        long pos1 = WorldEventGate.packBlockPos(30, 64, 1);
+
+        // Placement sequence: 0, invalid IDs (-1, MIN_VALUE, 1<<20, MAX_VALUE), repeated 0, then 42.
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, 0, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "initial placement 0 accepted");
+        int[] invalidBlockIds = { -1, Integer.MIN_VALUE, WorldEventGate.DEF_ID_MASK + 1, Integer.MAX_VALUE };
+        for (int i = 0; i < invalidBlockIds.length; i++) {
+            eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_BLOCK_PLACE,
+                    1L, 0, pos1, 0, invalidBlockIds[i], 2, 0, false, null), 0,
+                    "invalid placement fireWithDefId rejected: " + invalidBlockIds[i]);
+        }
+        eq(sink.count, 1, "invalid IDs did not dispatch");
+        eq(gate.ringCount(), 1, "invalid IDs did not add slots");
+        eq(gate.droppedDedupCount(), 0L, "invalid IDs did not increment droppedDedupCount");
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, 0, 0, 0, false, null), 0, "duplicate 0 after invalid IDs dropped");
+        eq(gate.droppedDedupCount(), 1L, "duplicate 0 incremented droppedDedupCount");
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, 42, 6, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "42 upgrades slot after rejected invalid IDs");
+        eq(sink.count, 2, "42 dispatched after rejected invalid IDs");
+        eq(sink.lastDefId, 42, "upgraded defId == 42");
+        eq(gate.ringCount(), 1, "slot upgraded in place");
+
+        // Same placement sequence through resolver path; resolveStateMeta skipped on invalid IDs.
+        long pos2 = WorldEventGate.packBlockPos(31, 64, 1);
+        final int[] metaCalls = new int[1];
+        DefIdResolver metaTracking = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return FAKE_RESOLVER.resolveDefId(blockStateOrBlock);
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                metaCalls[0]++;
+                return FAKE_RESOLVER.resolveStateMeta(blockStateOrBlock);
+            }
+        };
+        eq(gate.fire(sink, metaTracking, false, false, 400L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos2, 0, new FakeBlockState(0, 0), 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "resolver placement 0 accepted");
+        eq(gate.fire(sink, metaTracking, false, false, 400L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos2, 0, new FakeBlockState(-1, 9), 0, false, null), 0,
+                "resolver placement -1 rejected");
+        eq(gate.fire(sink, metaTracking, false, false, 400L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos2, 0, new FakeBlockState(1 << 20, 9), 0, false, null), 0,
+                "resolver placement 1<<20 rejected");
+        eq(metaCalls[0], 0, "resolveStateMeta skipped for 0 and invalid IDs");
+        eq(gate.fire(sink, metaTracking, false, false, 400L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos2, 0, new FakeBlockState(42, 8), 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "resolver placement 42 upgrades after invalid IDs");
+        eq(metaCalls[0], 1, "resolveStateMeta called once for valid 42");
+        eq(sink.lastDefId, 42, "resolver upgraded defId == 42");
+        eq(sink.lastStateMeta, 8, "resolver upgraded stateMeta == 8");
+
+        // Fresh tuple rejected on invalid defId must not occupy a slot (blocks later valid call otherwise).
+        long posFresh = WorldEventGate.packBlockPos(32, 64, 1);
+        int ringBefore = gate.ringCount();
+        int countBefore = sink.count;
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, posFresh, 0, -1, 0, 0, false, null), 0, "fresh invalid fireWithDefId(-1) rejected");
+        eq(gate.fire(sink, metaTracking, false, false, 400L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, posFresh, 0, new FakeBlockState(1 << 20, 1), 0, false, null), 0,
+                "fresh invalid fire(1<<20) rejected");
+        eq(gate.ringCount(), ringBefore, "fresh invalid IDs did not insert into ring");
+        eq(sink.count, countBefore, "fresh invalid IDs did not dispatch");
+        eq(metaCalls[0], 1, "fresh invalid fire did not call resolveStateMeta");
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, posFresh, 0, WorldEventGate.DEF_ID_MASK, 1, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "max 20-bit block defId accepted after fresh invalid drops");
+        eq(sink.lastDefId, WorldEventGate.DEF_ID_MASK, "max 20-bit defId forwarded");
+
+        // EV_BLOCK_BREAK also enforces 20-bit wire width.
+        long posBreak = WorldEventGate.packBlockPos(33, 64, 1);
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posBreak, 0, 0x00100000, 0, 0, false, null), 0, "BREAK rejects 21-bit defId");
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posBreak, 0, 0x000FFFFF, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "BREAK accepts max 20-bit defId");
+
+        // EV_NEIGHBOR_CHANGED enforces 24-bit unsigned wire width (accepts 21..24 bits, rejects >= 1<<24 and < 0).
+        long posNb = WorldEventGate.packBlockPos(34, 64, 1);
+        int nbRingBefore = gate.ringCount();
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_NEIGHBOR_CHANGED,
+                1L, 0, posNb, 0, -1, 0, 0, false, null), 0, "NEIGHBOR rejects -1");
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_NEIGHBOR_CHANGED,
+                1L, 0, posNb, 0, 0x01000000, 0, 0, false, null), 0, "NEIGHBOR rejects 1<<24");
+        eq(gate.ringCount(), nbRingBefore, "invalid NEIGHBOR IDs did not insert into ring");
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_NEIGHBOR_CHANGED,
+                1L, 0, posNb, 0, 0x00FFFFFF, 5, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "NEIGHBOR accepts max 24-bit defId");
+        eq(sink.lastDefId, 0x00FFFFFF, "NEIGHBOR max 24-bit defId forwarded");
+        long posNbMid = WorldEventGate.packBlockPos(35, 64, 1);
+        eq(gate.fireWithDefId(sink, false, false, 400L, WorldEventGate.EV_NEIGHBOR_CHANGED,
+                1L, 0, posNbMid, 0, 0x00100000, 3, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "NEIGHBOR accepts 1<<20");
+
+        // Client-side and active-destroy guards still take precedence over defId validation.
+        eq(gate.fireWithDefId(sink, true, false, 400L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, posFresh, 0, -1, 0, 0, false, null), 0, "client-side invalid dropped");
+        eq(gate.droppedClientCount(), 1L, "client-side counter incremented before defId check");
+        gate.enterPlayerDestroy();
+        eq(gate.fireWithDefId(sink, false, true, 400L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, posFresh, 0, -1, 0, 0, false, null), 0, "passive invalid dropped");
+        gate.exitPlayerDestroy();
+        eq(gate.droppedPassiveCount(), 1L, "passive counter incremented before defId check");
+    }
+
+    private static void testWorldEventGateResolverReentry() {
+        // 1. Fresh tuple: resolveDefId calls fireWithDefId(42) and returns 42 -> one slot, one dispatch.
+        final WorldEventGate gate1 = new WorldEventGate();
+        final RecordingSink sink1 = new RecordingSink();
+        sink1.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        final long pos1 = WorldEventGate.packBlockPos(40, 64, 0);
+        final int[] metaCalls1 = new int[1];
+        DefIdResolver reentrant1 = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                eq(gate1.fireWithDefId(sink1, false, false, 500L, WorldEventGate.EV_BLOCK_INTERACT,
+                        1L, 0, pos1, 0, 42, 7, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                        "nested fireWithDefId(42) dispatches");
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                metaCalls1[0]++;
+                return 9;
+            }
+        };
+        eq(gate1.fire(sink1, reentrant1, false, false, 500L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos1, 0, "state", 0, false, null), 0, "outer INTERACT drops after reentrant insert");
+        eq(sink1.count, 1, "reentrant fresh INTERACT dispatches once");
+        eq(sink1.lastDefId, 42, "reentrant fresh INTERACT defId == 42");
+        eq(sink1.lastStateMeta, 7, "reentrant fresh INTERACT kept inner stateMeta");
+        eq(metaCalls1[0], 0, "outer skipped resolveStateMeta after reentrant drop");
+        eq(gate1.ringCount(), 1, "reentrant fresh INTERACT uses one slot");
+        eq(gate1.dispatchedCount(), 1L, "reentrant fresh INTERACT dispatchedCount == 1");
+        eq(gate1.droppedDedupCount(), 1L, "reentrant fresh INTERACT droppedDedupCount == 1");
+
+        // 2. Fresh EV_BLOCK_PLACE: resolveDefId calls fireWithDefId(42) and returns 42 -> one slot, one dispatch.
+        final WorldEventGate gate2 = new WorldEventGate();
+        final RecordingSink sink2 = new RecordingSink();
+        sink2.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver reentrantPlace = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                gate2.fireWithDefId(sink2, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                        1L, 0, pos1, 0, 42, 1, 0, false, null);
+                return 42;
+            }
+        };
+        eq(gate2.fire(sink2, reentrantPlace, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, "state", 0, false, null), 0, "outer PLACE drops after reentrant 42");
+        eq(sink2.count, 1, "reentrant fresh PLACE dispatches once");
+        eq(gate2.ringCount(), 1, "reentrant fresh PLACE uses one slot");
+
+        // 3. Existing PLACE slot at 0: resolveDefId consumes the upgrade with 99, outer returning 42 drops.
+        final WorldEventGate gate3 = new WorldEventGate();
+        final RecordingSink sink3 = new RecordingSink();
+        sink3.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        gate3.fireWithDefId(sink3, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, 0, 0, 0, false, null);
+        DefIdResolver consumeUpgrade = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                eq(gate3.fireWithDefId(sink3, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                        1L, 0, pos1, 0, 99, 2, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                        "nested upgrade 0 -> 99 succeeds");
+                return 42;
+            }
+        };
+        eq(gate3.fire(sink3, consumeUpgrade, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, "state", 0, false, null), 0, "outer PLACE 42 drops after nested upgrade");
+        eq(sink3.count, 2, "only initial 0 and nested 99 dispatched");
+        eq(sink3.lastDefId, 99, "nested 99 won the single upgrade");
+        eq(gate3.ringCount(), 1, "single slot retained");
+        eq(gate3.droppedDedupCount(), 1L, "outer counted as dedup drop");
+
+        // 4. Fresh tuple: resolveDefId inserts 0 and returns 42 -> PLACE upgrades in place, INTERACT drops.
+        final WorldEventGate gate4 = new WorldEventGate();
+        final RecordingSink sink4 = new RecordingSink();
+        sink4.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver nestedZeroPlace = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                gate4.fireWithDefId(sink4, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                        1L, 0, pos1, 0, 0, 0, 0, false, null);
+                return 42;
+            }
+        };
+        eq(gate4.fire(sink4, nestedZeroPlace, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, "state", 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "outer PLACE 42 upgrades nested 0");
+        eq(sink4.count, 2, "nested 0 + upgraded PLACE 42 dispatched");
+        eq(sink4.lastDefId, 42, "outer PLACE 42 recorded");
+        eq(gate4.ringCount(), 1, "PLACE nested 0 + upgrade shares one slot");
+
+        final WorldEventGate gate5 = new WorldEventGate();
+        final RecordingSink sink5 = new RecordingSink();
+        sink5.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver nestedZeroInteract = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                gate5.fireWithDefId(sink5, false, false, 500L, WorldEventGate.EV_BLOCK_INTERACT,
+                        1L, 0, pos1, 0, 0, 0, 0, false, null);
+                return 42;
+            }
+        };
+        eq(gate5.fire(sink5, nestedZeroInteract, false, false, 500L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos1, 0, "state", 0, false, null), 0, "outer INTERACT 42 blocked after nested 0");
+        eq(sink5.count, 1, "only nested INTERACT 0 dispatched");
+        eq(sink5.lastDefId, 0, "INTERACT kept defId == 0");
+        eq(gate5.ringCount(), 1, "INTERACT uses one slot");
+        eq(gate5.droppedDedupCount(), 1L, "outer INTERACT counted as dedup drop");
+
+        // 5. Resolver calls reset() while upgrading a PLACE 0 slot -> outer reinserts cleanly.
+        final WorldEventGate gate6 = new WorldEventGate();
+        final RecordingSink sink6 = new RecordingSink();
+        sink6.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        gate6.fireWithDefId(sink6, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, 0, 0, 0, false, null);
+        DefIdResolver resetDuringResolve = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                gate6.reset();
+                return 42;
+            }
+        };
+        eq(gate6.fire(sink6, resetDuringResolve, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, "state", 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "outer reinserts cleanly after reentrant reset");
+        eq(gate6.ringCount(), 1, "ringCount == 1 after reentrant reset and reinsert");
+        eq(gate6.fireWithDefId(sink6, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, 42, 0, 0, false, null), 0, "reinserted tuple suppresses duplicate");
+
+        // 6. Resolver evicts the PLACE 0 slot by filling all 256 slots -> outer inserts without corrupting slot 0.
+        final WorldEventGate gate7 = new WorldEventGate();
+        final RecordingSink sink7 = new RecordingSink();
+        sink7.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        gate7.fireWithDefId(sink7, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, 0, 0, 0, false, null);
+        DefIdResolver evictDuringResolve = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                for (int i = 1; i <= WorldEventGate.DEDUP_SLOTS; i++) {
+                    gate7.fireWithDefId(sink7, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                            1L, 0, WorldEventGate.packBlockPos(100 + i, 64, 0), 0, 100 + i, 0, 0, false, null);
+                }
+                return 42;
+            }
+        };
+        eq(gate7.fire(sink7, evictDuringResolve, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, "state", 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "outer reinserts cleanly after reentrant eviction");
+        eq(gate7.fireWithDefId(sink7, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, 42, 0, 0, false, null), 0, "post-eviction tuple suppresses duplicate");
+        eq(gate7.fireWithDefId(sink7, false, false, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, WorldEventGate.packBlockPos(100 + WorldEventGate.DEDUP_SLOTS, 64, 0), 0,
+                100 + WorldEventGate.DEDUP_SLOTS, 0, 0, false, null), 0,
+                "slot 0 occupant from eviction remains intact");
+
+        // 7. Resolver enters player destroy during a passive PLACE upgrade -> outer dropped without upgrading.
+        final WorldEventGate gate8 = new WorldEventGate();
+        final RecordingSink sink8 = new RecordingSink();
+        sink8.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        gate8.fireWithDefId(sink8, false, true, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, 0, 0, 0, false, null);
+        DefIdResolver enterDestroy = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                gate8.enterPlayerDestroy();
+                return 42;
+            }
+        };
+        eq(gate8.fire(sink8, enterDestroy, false, true, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, "state", 0, false, null), 0,
+                "outer passive PLACE dropped when resolver enters player destroy");
+        eq(gate8.droppedPassiveCount(), 1L, "passive drop counted after resolver reentry");
+        eq(sink8.count, 1, "passive upgrade did not dispatch while inside destroy");
+        gate8.exitPlayerDestroy();
+        eq(gate8.fireWithDefId(sink8, false, true, 500L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos1, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "PLACE slot still upgrades after exiting destroy");
     }
 
     private static void testWorldEventGateClientDropAndNonDedup() {

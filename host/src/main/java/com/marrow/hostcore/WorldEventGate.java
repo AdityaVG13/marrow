@@ -48,6 +48,7 @@ public final class WorldEventGate {
 
     /** Bitmask for the 20-bit block {@code defId} field inside {@code EventRecord.c}. */
     public static final int DEF_ID_MASK = 0x000FFFFF;
+    private static final int NEIGHBOR_DEF_ID_MASK = 0x00FFFFFF;
     /** Bitmask for the 12-bit {@code stateMeta} field inside {@code EventRecord.c}. */
     public static final int STATE_META_MASK = 0x0FFF;
     /** Bit shift of {@code stateMeta} inside {@code EventRecord.c}. */
@@ -160,6 +161,15 @@ public final class WorldEventGate {
         ringDefId[slot] = defId;
     }
 
+    private static boolean canUpgradeSlot(int eventKind, int currentDefId) {
+        return eventKind == EV_BLOCK_PLACE && currentDefId == 0;
+    }
+
+    private static boolean isValidDefId(int eventKind, int defId) {
+        int mask = (eventKind == EV_NEIGHBOR_CHANGED) ? NEIGHBOR_DEF_ID_MASK : DEF_ID_MASK;
+        return defId >= 0 && defId <= mask;
+    }
+
     private boolean tryAcquireWithDefId(
             boolean isClientSide,
             boolean fromPassiveRemoval,
@@ -176,12 +186,16 @@ public final class WorldEventGate {
             droppedPassiveCount++;
             return false;
         }
+        if (!isValidDefId(eventKind, defId)) {
+            return false;
+        }
         int slot = findDedupSlot(serverTick, eventKind, playerEntityId, blockPos64);
         if (slot >= 0) {
-            // Allow one in-place upgrade from defId == 0 (for example BlockItem.place HEAD before
-            // ProxyBlock.setPlacedBy) to a non-zero defId; note sorted MCNT index 0 (such as
-            // ember:forge) still collides with 0 until blockDefOffset shifts to 1 with lib.blood.
-            if (ringDefId[slot] == 0 && defId != 0) {
+            // Allow one in-place upgrade strictly for EV_BLOCK_PLACE from defId == 0 (for example
+            // BlockItem.place HEAD before ProxyBlock.setPlacedBy) to a valid non-zero defId; note
+            // sorted MCNT index 0 (such as ember:forge) still collides with 0 until blockDefOffset
+            // shifts to 1 with lib.blood.
+            if (canUpgradeSlot(eventKind, ringDefId[slot]) && defId != 0) {
                 ringDefId[slot] = defId;
                 return true;
             }
@@ -194,12 +208,19 @@ public final class WorldEventGate {
 
     /**
      * Canonical single-fire server entry point resolving {@code defId} upfront
-     * via {@code resolver} on the first accepted trigger (or on a follow-up when
-     * the recorded slot still holds {@code defId == 0}, allowing a single in-place
-     * upgrade to a non-zero {@code defId}).
+     * via {@code resolver} on the first accepted trigger. For
+     * {@link #EV_BLOCK_PLACE}, a follow-up trigger whose recorded slot still
+     * holds {@code defId == 0} resolves again and allows a single in-place
+     * upgrade to a valid non-zero {@code defId}.
      *
-     * <p>Returns {@code 0} when the event is dropped or deduplicated; otherwise
-     * returns the {@code outFlags} produced by {@code sink}.
+     * <p>Re-checks the dedup ring after {@code resolver.resolveDefId} returns
+     * so reentrant calls cannot insert duplicate slots or dispatch twice.
+     * Out-of-range {@code defId} values (negative or wider than 20 bits, or
+     * 24 bits for {@link #EV_NEIGHBOR_CHANGED}) are dropped without inserting
+     * into or upgrading the ring.
+     *
+     * <p>Returns {@code 0} when the event is dropped, invalid, or deduplicated;
+     * otherwise returns the {@code outFlags} produced by {@code sink}.
      */
     public int fire(
             EventSink sink,
@@ -226,21 +247,16 @@ public final class WorldEventGate {
             return 0;
         }
         int slot = findDedupSlot(serverTick, eventKind, playerEntityId, blockPos64);
-        if (slot >= 0 && ringDefId[slot] != 0) {
+        if (slot >= 0 && !canUpgradeSlot(eventKind, ringDefId[slot])) {
             droppedDedupCount++;
             return 0;
         }
         int defId = (resolver != null && blockStateOrBlock != null)
                 ? resolver.resolveDefId(blockStateOrBlock)
                 : 0;
-        if (slot >= 0) {
-            if (defId == 0) {
-                droppedDedupCount++;
-                return 0;
-            }
-            ringDefId[slot] = defId;
-        } else {
-            insertDedupSlot(serverTick, eventKind, playerEntityId, blockPos64, defId);
+        if (!tryAcquireWithDefId(
+                isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId)) {
+            return 0;
         }
         int stateMeta = (resolver != null && blockStateOrBlock != null
                 && (defId != 0 || eventKind == EV_NEIGHBOR_CHANGED))
@@ -304,7 +320,9 @@ public final class WorldEventGate {
      * Single-fire server entry point for callers that already hold the upfront
      * {@code defId} (non-zero for proxy blocks, {@code 0} for vanilla; see
      * {@link #packStatePayload(int, int)} regarding sorted {@code MCNT} index {@code 0}) and
-     * {@code stateMeta}.
+     * {@code stateMeta}. Out-of-range {@code defId} values (negative or wider than 20 bits, or
+     * 24 bits for {@link #EV_NEIGHBOR_CHANGED}) are dropped and return {@code 0} without inserting
+     * into or upgrading the dedup ring.
      */
     public int fireWithDefId(
             EventSink sink,
@@ -465,7 +483,7 @@ public final class WorldEventGate {
      * matching {@code rt_decode_server_event}.
      */
     public static int packNeighborPayload(int redstone, int face, int neighborDefId) {
-        return (redstone & 0x0F) | ((face & 0x0F) << 4) | ((neighborDefId & 0x00FFFFFF) << 8);
+        return (redstone & 0x0F) | ((face & 0x0F) << 4) | ((neighborDefId & NEIGHBOR_DEF_ID_MASK) << 8);
     }
 
     /** Maps a server event kind to its corresponding server hook bit, or {@code 0L}. */
