@@ -1661,7 +1661,7 @@ public final class CreativeTabBridge {
             Field f = obj.getClass().getField(ProxyBlockFactory.FIELD_DEF_ID);
             if (f.getType() == int.class && !Modifier.isStatic(f.getModifiers())) {
                 int defId = f.getInt(obj);
-                if (defId != 0) {
+                if (defId >= 0) {
                     return ProxyItemFactory.getItemDef(defId);
                 }
             }

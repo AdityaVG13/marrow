@@ -113,6 +113,7 @@ public final class Msh2ShapeReader {
     private static final int MCNT_DIR_ENTRY_BYTES = 16;
     private static final int MCNT_TABLE_COUNT = 16;
     private static final int MCNT_HEADER_AND_DIR_BYTES = 320;
+    private static final int MCNT_TBL_BLOCK = 0;
     private static final int MCNT_TBL_ITEM = 1;
     private static final int MCNT_MSH2_DIR_EXT_OFF =
             MCNT_HEADER_BYTES + MCNT_TBL_ITEM * MCNT_DIR_ENTRY_BYTES + 12;
@@ -369,6 +370,7 @@ public final class Msh2ShapeReader {
         long poolLen = Integer.toUnsignedLong(le32(mcntRaw, 28));
         checkMcntRange(poolOff, poolLen, total, "string pool");
         long maxEnd = poolLen > 0L ? poolOff + poolLen : MCNT_HEADER_AND_DIR_BYTES;
+        long blockCount = 0L;
         for (int t = 0; t < MCNT_TABLE_COUNT; t++) {
             int base = MCNT_HEADER_BYTES + t * MCNT_DIR_ENTRY_BYTES;
             long off = Integer.toUnsignedLong(le32(mcntRaw, base));
@@ -381,6 +383,9 @@ public final class Msh2ShapeReader {
             checkMcntRange(off, bytes, total, "table " + t);
             if (bytes > 0L && off + bytes > maxEnd) {
                 maxEnd = off + bytes;
+            }
+            if (t == MCNT_TBL_BLOCK) {
+                blockCount = cnt;
             }
         }
         long extOff = Integer.toUnsignedLong(le32(mcntRaw, MCNT_MSH2_DIR_EXT_OFF));
@@ -397,7 +402,21 @@ public final class Msh2ShapeReader {
         if (msh2Len > total - extOff) {
             throw new IllegalArgumentException("invalid MSH2: length exceeds MCNT total");
         }
-        return parse(mcntRaw, base, (int) msh2Len);
+        int msh2LenInt = (int) msh2Len;
+        String err = validate(mcntRaw, base, msh2LenInt);
+        if (err != null) {
+            throw new IllegalArgumentException("invalid MSH2: " + err);
+        }
+        if (entryCnt > 0L) {
+            // Entries are strictly ascending by unsigned block_idx, so the last entry is the maximum.
+            int lastRec = base + HEADER_BYTES + (int) (entryCnt - 1L) * INDEX_ENTRY_BYTES;
+            long lastBlockIdx = Integer.toUnsignedLong(le32(mcntRaw, lastRec));
+            if (lastBlockIdx >= blockCount) {
+                throw new IllegalArgumentException(
+                        "invalid MSH2: block index " + lastBlockIdx + " out of bounds for block count " + blockCount);
+            }
+        }
+        return constructValidated(mcntRaw, base, msh2LenInt);
     }
 
     private static Msh2ShapeReader constructValidated(byte[] raw, int offset, int length) {

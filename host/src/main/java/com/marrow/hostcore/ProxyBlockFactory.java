@@ -62,6 +62,12 @@ public final class ProxyBlockFactory {
     public static final String GENERATED_PACKAGE = "com/marrow/generated/";
     /** Public final instance field storing the Marrow block definition index. */
     public static final String FIELD_DEF_ID = "marrowDefId";
+    /**
+     * Sentinel returned by {@link #getCollisionBox17} when AABB construction fails so the generated
+     * 1.7.10 override delegates to {@code super}. Distinct from {@code null}, which denotes an
+     * explicitly empty collision shape.
+     */
+    public static final Object COLLISION_BOX_17_FALLBACK = new Object();
 
     /** {@code MarrowBridge.interactionResult} code for {@code CONSUME}. */
     public static final int INTERACT_CODE_CONSUME = 0;
@@ -856,7 +862,8 @@ public final class ProxyBlockFactory {
                 .aload(1).iload(2).iload(3).iload(4).ldcClass(s.aabb17)
                 .invokestatic(INTERNAL_FACTORY, "getCollisionBox17",
                         "(Ljava/lang/Object;ILjava/lang/Object;IIILjava/lang/Class;)Ljava/lang/Object;")
-                .dup().ifnull(colPass)
+                .dup().getstatic(INTERNAL_FACTORY, "COLLISION_BOX_17_FALLBACK", "Ljava/lang/Object;")
+                .ifAcmpeq(colPass)
                 .checkcast(s.aabb17).areturn()
                 .bind(colPass).pop()
                 .aload(0).aload(1).iload(2).iload(3).iload(4)
@@ -2183,11 +2190,17 @@ public final class ProxyBlockFactory {
         }
     }
 
-    /** Trampoline invoked by 1.7.10 {@code getCollisionBoundingBoxFromPool}. */
+    /**
+     * Trampoline invoked by 1.7.10 {@code getCollisionBoundingBoxFromPool}.
+     *
+     * <p>Returns {@code null} for an explicit zero-box {@code COLLISION} shape, and
+     * {@link #COLLISION_BOX_17_FALLBACK} when AABB construction fails so the generated override
+     * invokes {@code super}.
+     */
     public static Object getCollisionBox17(
             Object block, int defId, Object world, int x, int y, int z, Class<?> aabbClass) {
         if (aabbClass == null) {
-            return null;
+            return COLLISION_BOX_17_FALLBACK;
         }
         double[][] boxes = resolveShapeBoxes(defId, Msh2ShapeReader.STATE_DEFAULT,
                 Msh2ShapeReader.FACE_NORTH, Msh2ShapeReader.COLLISION);
@@ -2198,12 +2211,13 @@ public final class ProxyBlockFactory {
         try {
             Method m = aabbClass.getMethod("a",
                     double.class, double.class, double.class, double.class, double.class, double.class);
-            return m.invoke(null,
+            Object built = m.invoke(null,
                     Double.valueOf(x + b[0]), Double.valueOf(y + b[1]), Double.valueOf(z + b[2]),
                     Double.valueOf(x + b[3]), Double.valueOf(y + b[4]), Double.valueOf(z + b[5]));
+            return built != null ? built : COLLISION_BOX_17_FALLBACK;
         } catch (ReflectiveOperationException e) {
             logWarn("getCollisionBox17", e);
-            return null;
+            return COLLISION_BOX_17_FALLBACK;
         }
     }
 

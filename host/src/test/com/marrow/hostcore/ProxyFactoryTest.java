@@ -40,12 +40,20 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.nio.Buffer;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
+import java.nio.ShortBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -54,7 +62,10 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -114,6 +125,10 @@ public final class ProxyFactoryTest {
             testUntargetedItemUseClearsPriorTarget(verifier);
             testHostNetPayloadBridge();
             testVanillaRegistryCatalogBlockLookups();
+            testStbVorbisDecoderPreservesPcmPositionOnFree();
+            testCollisionBox17EmptyVsFallback(verifier);
+            testCreativeTabDefIdZeroRoutesToTools();
+            testMsh2EmbeddedBlockIndexBounds();
         } finally {
             resetAll();
         }
@@ -7438,5 +7453,613 @@ public final class ProxyFactoryTest {
                 "26.1.2 missing is null");
         eq(-1, VanillaRegistryCatalog.lookupBlockId(MC_26_1_2, sym26, cl, "minecraft:missing", diag),
                 "26.1.2 missing id -1");
+    }
+
+    // -----------------------------------------------------------------------
+    // 24. Host core correctness regressions (STB free, 1.7.10 empty collision,
+    //     CreativeTabBridge defId 0, embedded MSH2 block index bounds)
+    // -----------------------------------------------------------------------
+
+    public static final class StbFreeStubs {
+        static ByteBuffer allocInput;
+        static IntBuffer allocChannels;
+        static IntBuffer allocRate;
+        static ShortBuffer allocPcm;
+        static int intAllocCount;
+        static ShortBuffer freedPcm;
+        static int freedPcmPos = -1;
+        static int freedPcmLimit = -1;
+        static int freedPcmCount;
+        static final List<Buffer> freedBuffers = new ArrayList<Buffer>();
+        static final List<Integer> freedBufferPositions = new ArrayList<Integer>();
+
+        static void reset() {
+            allocInput = null;
+            allocChannels = null;
+            allocRate = null;
+            allocPcm = null;
+            intAllocCount = 0;
+            freedPcm = null;
+            freedPcmPos = -1;
+            freedPcmLimit = -1;
+            freedPcmCount = 0;
+            freedBuffers.clear();
+            freedBufferPositions.clear();
+        }
+
+        public static ByteBuffer memAlloc(int size) {
+            allocInput = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder());
+            return allocInput;
+        }
+
+        public static IntBuffer memAllocInt(int count) {
+            IntBuffer buf = ByteBuffer.allocateDirect(count * 4).order(ByteOrder.nativeOrder()).asIntBuffer();
+            if (intAllocCount++ == 0) {
+                allocChannels = buf;
+            } else {
+                allocRate = buf;
+            }
+            return buf;
+        }
+
+        public static void memFree(Buffer buf) {
+            freedBuffers.add(buf);
+            freedBufferPositions.add(Integer.valueOf(buf.position()));
+        }
+
+        public static void libcFree(ShortBuffer buf) {
+            freedPcm = buf;
+            freedPcmPos = buf.position();
+            freedPcmLimit = buf.limit();
+            freedPcmCount++;
+        }
+
+        public static ShortBuffer stbDecode(ByteBuffer in, IntBuffer ch, IntBuffer rate) {
+            ch.put(0, 2);
+            rate.put(0, 48000);
+            allocPcm = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder()).asShortBuffer();
+            allocPcm.put(0, (short) 1000);
+            allocPcm.put(1, (short) -2000);
+            allocPcm.put(2, (short) 30000);
+            allocPcm.put(3, (short) -30000);
+            return allocPcm;
+        }
+    }
+
+    private static void testStbVorbisDecoderPreservesPcmPositionOnFree() throws Exception {
+        StbFreeStubs.reset();
+        try {
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            MethodHandle hAlloc = pub.findStatic(StbFreeStubs.class, "memAlloc",
+                    MethodType.methodType(ByteBuffer.class, int.class));
+            MethodHandle hAllocInt = pub.findStatic(StbFreeStubs.class, "memAllocInt",
+                    MethodType.methodType(IntBuffer.class, int.class));
+            MethodHandle hFree = pub.findStatic(StbFreeStubs.class, "memFree",
+                    MethodType.methodType(void.class, Buffer.class));
+            MethodHandle hLibcFree = pub.findStatic(StbFreeStubs.class, "libcFree",
+                    MethodType.methodType(void.class, ShortBuffer.class));
+            MethodHandle hDecode = pub.findStatic(StbFreeStubs.class, "stbDecode",
+                    MethodType.methodType(ShortBuffer.class, ByteBuffer.class, IntBuffer.class, IntBuffer.class));
+
+            Constructor<SoundCommandQueue.StbVorbisOggDecoder> ctor =
+                    SoundCommandQueue.StbVorbisOggDecoder.class.getDeclaredConstructor(
+                            MethodHandle.class, MethodHandle.class, MethodHandle.class,
+                            MethodHandle.class, MethodHandle.class, HostDiagRing.class);
+            ctor.setAccessible(true);
+            SoundCommandQueue.StbVorbisOggDecoder decoder = ctor.newInstance(
+                    hAlloc, hAllocInt, hFree, hLibcFree, hDecode, new HostDiagRing());
+
+            check(decoder.decode(new byte[] { 'R', 'I', 'F', 'F' }) == null,
+                    "non-Ogg payload rejected before native allocation");
+            eq(0, StbFreeStubs.freedPcmCount, "non-Ogg payload does not free pcm");
+            eq(0, StbFreeStubs.freedBuffers.size(), "non-Ogg payload does not allocate input");
+
+            byte[] fakeOgg = new byte[] { 'O', 'g', 'g', 'S', 0, 1, 2, 3 };
+            SoundCommandQueue.PcmAudio audio = decoder.decode(fakeOgg);
+            check(audio != null, "STB decode returns PcmAudio");
+            eq(2, audio.channels, "decoded stereo channels");
+            eq(16, audio.bitsPerSample, "decoded 16-bit PCM");
+            eq(48000, audio.sampleRate, "decoded sample rate");
+            ShortBuffer got = ByteBuffer.wrap(audio.copyBytes()).order(ByteOrder.nativeOrder()).asShortBuffer();
+            eq(4, got.remaining(), "decoded sample count");
+            eq(1000, got.get(0), "decoded sample 0");
+            eq(-2000, got.get(1), "decoded sample 1");
+            eq(30000, got.get(2), "decoded sample 2");
+            eq(-30000, got.get(3), "decoded sample 3");
+
+            eq(1, StbFreeStubs.freedPcmCount, "libcFree invoked exactly once");
+            check(StbFreeStubs.freedPcm == StbFreeStubs.allocPcm, "libcFree receives original pcm buffer");
+            eq(0, StbFreeStubs.freedPcmPos, "pcm position remains at allocation base 0 when freed");
+            eq(4, StbFreeStubs.freedPcmLimit, "pcm limit preserved when freed");
+            eq(3, StbFreeStubs.freedBuffers.size(), "input, channels, and sampleRate buffers freed");
+            check(StbFreeStubs.freedBuffers.contains(StbFreeStubs.allocInput), "input buffer freed");
+            check(StbFreeStubs.freedBuffers.contains(StbFreeStubs.allocChannels), "channels buffer freed");
+            check(StbFreeStubs.freedBuffers.contains(StbFreeStubs.allocRate), "sampleRate buffer freed");
+            for (int i = 0; i < StbFreeStubs.freedBufferPositions.size(); i++) {
+                eq(0, StbFreeStubs.freedBufferPositions.get(i).intValue(),
+                        "native buffer " + i + " freed at position 0");
+            }
+        } finally {
+            StbFreeStubs.reset();
+        }
+    }
+
+    public static class FakeBlock17SuperAabb extends FakeBlock17 {
+        public static final FakeAabb17 SUPER_SENTINEL =
+                new FakeAabb17(new double[] { 9.0, 9.0, 9.0, 10.0, 10.0, 10.0 });
+        public int superCollisionCalls;
+
+        public FakeBlock17SuperAabb(FakeMaterial17 m) {
+            super(m);
+        }
+
+        @Override
+        public FakeAabb17 a(FakeLevel w, int x, int y, int z) {
+            superCollisionCalls++;
+            return SUPER_SENTINEL;
+        }
+    }
+
+    public static class FakeBrokenAabb17 {}
+
+    public static class FakeNullFactoryAabb17 {
+        public static FakeNullFactoryAabb17 a(
+                double x0, double y0, double z0, double x1, double y1, double z1) {
+            return null;
+        }
+    }
+
+    public static class FakeBlock17BrokenAabb {
+        public static final FakeBrokenAabb17 SUPER_SENTINEL = new FakeBrokenAabb17();
+        public int superCollisionCalls;
+
+        public FakeBlock17BrokenAabb(FakeMaterial17 m) {}
+        public boolean c() { return true; }
+        public boolean d() { return true; }
+        public int w() { return 0; }
+        public boolean M() { return false; }
+        public int g(FakeLevel w, int x, int y, int z, int side) { return 0; }
+        public int a(FakeLevel w, int x, int y, int z, int side, float hx, float hy, float hz, int meta) { return meta; }
+        public void a(FakeBlockGetter w, int x, int y, int z) {}
+        public FakeBrokenAabb17 a(FakeLevel w, int x, int y, int z) {
+            superCollisionCalls++;
+            return SUPER_SENTINEL;
+        }
+        public boolean a(FakeLevel w, int x, int y, int z, FakePlayer p, int side, float hx, float hy, float hz) {
+            return false;
+        }
+        public void b(FakeLevel w, int x, int y, int z) {}
+        public void a(FakeLevel w, int x, int y, int z, FakeBlock17BrokenAabb old, int meta) {}
+    }
+
+    private static byte[] buildCollision17Msh2Fixture() {
+        // 4 entries, 2 boxes:
+        //   (blk=0, DEFAULT, OUTLINE)   -> box 0: full cube [0,0,0..64,64,64]
+        //   (blk=0, DEFAULT, COLLISION) -> 0 boxes (explicit empty)
+        //   (blk=1, DEFAULT, OUTLINE)   -> box 0: full cube [0,0,0..64,64,64]
+        //   (blk=1, DEFAULT, COLLISION) -> box 1: slab [16,0,16..48,32,48]
+        int entries = 4;
+        int boxes = 2;
+        int bodyLen = 16 + entries * 16 + boxes * 12;
+        byte[] out = new byte[bodyLen + 4];
+        putU32Le(out, 0, Msh2ShapeReader.MAGIC);
+        putU16Le(out, 4, Msh2ShapeReader.VERSION);
+        putU16Le(out, 6, 0);
+        putU32Le(out, 8, entries);
+        putU32Le(out, 12, boxes);
+
+        int[] eBlk = new int[] { 0, 0, 1, 1 };
+        int[] eCh = new int[] {
+            Msh2ShapeReader.OUTLINE, Msh2ShapeReader.COLLISION,
+            Msh2ShapeReader.OUTLINE, Msh2ShapeReader.COLLISION
+        };
+        int[] eFirst = new int[] { 0, 0, 0, 1 };
+        int[] eCnt = new int[] { 1, 0, 1, 1 };
+        for (int i = 0; i < entries; i++) {
+            int rec = 16 + i * 16;
+            putU32Le(out, rec, eBlk[i]);
+            putU16Le(out, rec + 4, Msh2ShapeReader.STATE_DEFAULT);
+            out[rec + 6] = (byte) eCh[i];
+            out[rec + 7] = 0;
+            putU32Le(out, rec + 8, eFirst[i]);
+            putU32Le(out, rec + 12, eCnt[i]);
+        }
+        int p = 16 + entries * 16;
+        putU16Le(out, p, 0); putU16Le(out, p + 2, 0); putU16Le(out, p + 4, 0);
+        putU16Le(out, p + 6, 64); putU16Le(out, p + 8, 64); putU16Le(out, p + 10, 64);
+        p += 12;
+        putU16Le(out, p, 16); putU16Le(out, p + 2, 0); putU16Le(out, p + 4, 16);
+        putU16Le(out, p + 6, 48); putU16Le(out, p + 8, 32); putU16Le(out, p + 10, 48);
+        CRC32 crc = new CRC32();
+        crc.update(out, 0, bodyLen);
+        putU32Le(out, bodyLen, (int) crc.getValue());
+        return out;
+    }
+
+    private static void testCollisionBox17EmptyVsFallback(Verifier24 verifier) throws Exception {
+        resetAll();
+        try {
+            ProxyBlockFactory.setShapeReader(Msh2ShapeReader.parse(buildCollision17Msh2Fixture()));
+            ClassLoader cl = ProxyFactoryTest.class.getClassLoader();
+
+            BlockSymbols symsOk = BlockSymbols.forVersion(MC_1_7_10, null).toBuilder()
+                    .block(FakeBlock17SuperAabb.class.getName())
+                    .material17(FakeMaterial17.class.getName())
+                    .world17(FakeLevel.class.getName())
+                    .blockAccess17(FakeBlockGetter.class.getName())
+                    .aabb17(FakeAabb17.class.getName())
+                    .tileEntity17(FakeTile17.class.getName())
+                    .tileEntityProvider17(FakeTileProvider17.class.getName())
+                    .sidedInventory17(FakeSidedInv17.class.getName())
+                    .player(FakePlayer.class.getName())
+                    .itemStack(FakeItemStack.class.getName())
+                    .build();
+            byte[] okBytes = ProxyBlockFactory.generate(BlockSpec.builder(MC_1_7_10)
+                    .className("com/marrow/generated/SynthBlock_17_ColOk")
+                    .symbols(symsOk)
+                    .build());
+            verify(verifier, "SynthBlock_17_ColOk", okBytes);
+            Class<?> okCls = ProxyBlockFactory.defineClass(cl, "com.marrow.generated.SynthBlock_17_ColOk", okBytes);
+
+            Constructor<?> okCtor = okCls.getConstructor(FakeMaterial17.class, int.class, boolean.class, int.class);
+            FakeBlock17SuperAabb okEmpty = (FakeBlock17SuperAabb) okCtor.newInstance(
+                    new FakeMaterial17(), Integer.valueOf(0), Boolean.FALSE, Integer.valueOf(0));
+            FakeBlock17SuperAabb okSolid = (FakeBlock17SuperAabb) okCtor.newInstance(
+                    new FakeMaterial17(), Integer.valueOf(1), Boolean.FALSE, Integer.valueOf(0));
+
+            FakeLevel world = new FakeLevel();
+            check(okEmpty.a(world, 10, 20, 30) == null,
+                    "1.7.10 explicit empty COLLISION returns null directly");
+            eq(0, okEmpty.superCollisionCalls,
+                    "1.7.10 explicit empty COLLISION does not invoke super fallback");
+
+            FakeAabb17 solidBox = okSolid.a(world, 10, 20, 30);
+            check(solidBox != null && solidBox != FakeBlock17SuperAabb.SUPER_SENTINEL,
+                    "1.7.10 non-empty COLLISION returns computed AABB");
+            check(Arrays.equals(solidBox.b, new double[] { 10.25, 20.0, 30.25, 10.75, 20.5, 30.75 }),
+                    "1.7.10 non-empty COLLISION coordinates translated to block position");
+            eq(0, okSolid.superCollisionCalls, "1.7.10 non-empty COLLISION does not invoke super");
+
+            BlockSymbols symsFail = BlockSymbols.forVersion(MC_1_7_10, null).toBuilder()
+                    .block(FakeBlock17BrokenAabb.class.getName())
+                    .material17(FakeMaterial17.class.getName())
+                    .world17(FakeLevel.class.getName())
+                    .blockAccess17(FakeBlockGetter.class.getName())
+                    .aabb17(FakeBrokenAabb17.class.getName())
+                    .tileEntity17(FakeTile17.class.getName())
+                    .tileEntityProvider17(FakeTileProvider17.class.getName())
+                    .sidedInventory17(FakeSidedInv17.class.getName())
+                    .player(FakePlayer.class.getName())
+                    .itemStack(FakeItemStack.class.getName())
+                    .build();
+            byte[] failBytes = ProxyBlockFactory.generate(BlockSpec.builder(MC_1_7_10)
+                    .className("com/marrow/generated/SynthBlock_17_ColFail")
+                    .symbols(symsFail)
+                    .build());
+            verify(verifier, "SynthBlock_17_ColFail", failBytes);
+            Class<?> failCls = ProxyBlockFactory.defineClass(
+                    cl, "com.marrow.generated.SynthBlock_17_ColFail", failBytes);
+
+            Constructor<?> failCtor = failCls.getConstructor(FakeMaterial17.class, int.class, boolean.class, int.class);
+            FakeBlock17BrokenAabb failEmpty = (FakeBlock17BrokenAabb) failCtor.newInstance(
+                    new FakeMaterial17(), Integer.valueOf(0), Boolean.FALSE, Integer.valueOf(0));
+            FakeBlock17BrokenAabb failSolid = (FakeBlock17BrokenAabb) failCtor.newInstance(
+                    new FakeMaterial17(), Integer.valueOf(1), Boolean.FALSE, Integer.valueOf(0));
+
+            check(failEmpty.a(world, 10, 20, 30) == null,
+                    "1.7.10 empty COLLISION returns null without touching AABB factory");
+            eq(0, failEmpty.superCollisionCalls,
+                    "1.7.10 empty COLLISION does not invoke super on broken AABB class");
+
+            check(failSolid.a(world, 10, 20, 30) == FakeBlock17BrokenAabb.SUPER_SENTINEL,
+                    "1.7.10 AABB factory failure invokes super fallback");
+            eq(1, failSolid.superCollisionCalls, "1.7.10 AABB factory failure increments super call count");
+
+            check(ProxyBlockFactory.getCollisionBox17(okEmpty, 0, world, 0, 0, 0, FakeAabb17.class) == null,
+                    "trampoline returns null for explicit empty COLLISION");
+            check(ProxyBlockFactory.getCollisionBox17(okSolid, 1, world, 0, 0, 0, null)
+                    == ProxyBlockFactory.COLLISION_BOX_17_FALLBACK,
+                    "trampoline returns fallback sentinel when aabbClass is null");
+            check(ProxyBlockFactory.getCollisionBox17(okSolid, 1, world, 0, 0, 0, FakeBrokenAabb17.class)
+                    == ProxyBlockFactory.COLLISION_BOX_17_FALLBACK,
+                    "trampoline returns fallback sentinel on missing factory method");
+            check(ProxyBlockFactory.getCollisionBox17(okSolid, 1, world, 0, 0, 0, FakeNullFactoryAabb17.class)
+                    == ProxyBlockFactory.COLLISION_BOX_17_FALLBACK,
+                    "trampoline returns fallback sentinel when factory returns null");
+        } finally {
+            resetAll();
+        }
+    }
+
+    public interface CtabZeroItemLike {}
+
+    public static final class CtabZeroItem implements CtabZeroItemLike {
+        public final String name;
+        public final int marrowDefId;
+
+        public CtabZeroItem(String name, int defId) {
+            this.name = name;
+            this.marrowDefId = defId;
+        }
+
+        public CtabZeroStack defaultStack() {
+            return new CtabZeroStack(this);
+        }
+    }
+
+    public static final class CtabZeroStack {
+        public static final CtabZeroStack EMPTY = new CtabZeroStack(null);
+        public final CtabZeroItem item;
+
+        public CtabZeroStack(CtabZeroItem item) {
+            this.item = item;
+        }
+
+        public CtabZeroItem itemOf() {
+            return item;
+        }
+
+        public boolean empty() {
+            return item == null;
+        }
+    }
+
+    public static final class CtabZeroId {
+        public final String value;
+
+        public CtabZeroId(String value) {
+            this.value = value;
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
+    }
+
+    public static final class CtabZeroResourceKey {
+        public final CtabZeroId id;
+
+        public CtabZeroResourceKey(String id) {
+            this.id = new CtabZeroId(id);
+        }
+
+        public CtabZeroId loc() {
+            return id;
+        }
+    }
+
+    public static final class CtabZeroRegistry implements Iterable<CtabZeroTab> {
+        private final CtabZeroResourceKey key;
+        private final LinkedHashMap<String, CtabZeroTab> entries = new LinkedHashMap<String, CtabZeroTab>();
+        private final IdentityHashMap<Object, CtabZeroId> reverse = new IdentityHashMap<Object, CtabZeroId>();
+
+        public CtabZeroRegistry(String key) {
+            this.key = new CtabZeroResourceKey(key);
+        }
+
+        public void put(String id, CtabZeroTab tab) {
+            entries.put(id, tab);
+            reverse.put(tab, new CtabZeroId(id));
+        }
+
+        public CtabZeroResourceKey regKey() {
+            return key;
+        }
+
+        public CtabZeroId keyOf(Object value) {
+            return reverse.get(value);
+        }
+
+        @Override
+        public Iterator<CtabZeroTab> iterator() {
+            return entries.values().iterator();
+        }
+    }
+
+    public enum CtabZeroVis { PARENT_AND_SEARCH_TABS, PARENT_TAB_ONLY, SEARCH_TAB_ONLY }
+    public static final class CtabZeroParams {}
+    public interface CtabZeroOutput { void emit(CtabZeroStack stack, CtabZeroVis vis); }
+    public interface CtabZeroGenerator { void generate(CtabZeroParams params, CtabZeroOutput output); }
+
+    public static final class CtabZeroTab {
+        public Collection<CtabZeroStack> items = new ArrayList<CtabZeroStack>();
+        public Set<CtabZeroStack> searchItems = new LinkedHashSet<CtabZeroStack>();
+        public CtabZeroGenerator generator = new CtabZeroGenerator() {
+            @Override
+            public void generate(CtabZeroParams params, CtabZeroOutput output) {}
+        };
+    }
+
+    public static final class CtabZeroBuiltIn {
+        public static CtabZeroRegistry TABS;
+    }
+
+    public static final class CtabZeroTabs {
+        public static CtabZeroParams CACHED;
+        public static CtabZeroTab SEARCH;
+    }
+
+    private static boolean ctabContains(Collection<CtabZeroStack> stacks, CtabZeroItem target) {
+        for (CtabZeroStack s : stacks) {
+            if (s != null && s.item == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static ItemDef88 makeSimpleItemDef(int defId, String id, int category) {
+        return new ItemDef88(
+                defId, id, Xxh64.hash(id, 0L), 0, 0,
+                64, 0, 0, ItemDef88.RARITY_COMMON, category,
+                0, ItemDef88.ARMOR_NONE, 0f, 0f, 0f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, 0, 0, 0, 0);
+    }
+
+    private static void runCreativeTabDefIdZeroCase(
+            int mcVersion, String idMojangInternal, String keyMethodName, String label) throws IOException {
+        ProxyItemFactory.resetRuntimeStateForTest();
+        try {
+            ProxyItemFactory.registerItemDef(makeSimpleItemDef(0, "testmod:zero_wrench", ItemDef88.ITEM_TOOL));
+            ProxyItemFactory.registerItemDef(makeSimpleItemDef(1, "testmod:one_ingot", ItemDef88.ITEM_PLAIN));
+
+            CtabZeroItem wrench = new CtabZeroItem("testmod:zero_wrench", 0);
+            CtabZeroItem ingot = new CtabZeroItem("testmod:one_ingot", 1);
+            CtabZeroItem unassigned = new CtabZeroItem("testmod:unassigned", -1);
+
+            CtabZeroTab tabTools = new CtabZeroTab();
+            CtabZeroTab tabIng = new CtabZeroTab();
+            CtabZeroTab tabSearch = new CtabZeroTab();
+            CtabZeroRegistry reg = new CtabZeroRegistry("minecraft:creative_mode_tab");
+            reg.put("minecraft:tools_and_utilities", tabTools);
+            reg.put("minecraft:ingredients", tabIng);
+            reg.put("minecraft:search", tabSearch);
+
+            CtabZeroBuiltIn.TABS = reg;
+            CtabZeroTabs.CACHED = new CtabZeroParams();
+            CtabZeroTabs.SEARCH = tabSearch;
+
+            String pfx = internalName(ProxyFactoryTest.class) + "$CtabZero";
+            SymbolTable syms = SymbolTable.parse(buildTestMvmap(mcVersion, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/core/registries/BuiltInRegistries", pfx + "BuiltIn", "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Registry", pfx + "Registry", "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/resources/ResourceKey", pfx + "ResourceKey", "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\t" + idMojangInternal, pfx + "Id", "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/item/CreativeModeTabs", pfx + "Tabs", "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/item/Item", pfx + "Item", "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/level/ItemLike", pfx + "ItemLike", "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/item/ItemStack", pfx + "Stack", "", SymbolTable.KIND_CLASS),
+                    new MvEntry("F\tnet/minecraft/world/item/ItemStack\tEMPTY", "EMPTY", "L" + pfx + "Stack;", SymbolTable.KIND_FIELD),
+                    new MvEntry("M\tnet/minecraft/resources/ResourceKey\t" + keyMethodName + "\t()L" + idMojangInternal + ";",
+                            "loc", "()L" + pfx + "Id;", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/core/Registry\tgetKey\t(Ljava/lang/Object;)L" + idMojangInternal + ";",
+                            "keyOf", "(Ljava/lang/Object;)L" + pfx + "Id;", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/item/Item\tgetDefaultInstance\t()Lnet/minecraft/world/item/ItemStack;",
+                            "defaultStack", "()L" + pfx + "Stack;", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/item/ItemStack\tgetItem\t()Lnet/minecraft/world/item/Item;",
+                            "itemOf", "()L" + pfx + "Item;", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/item/ItemStack\tisEmpty\t()Z",
+                            "empty", "()Z", SymbolTable.KIND_METHOD)
+            )));
+
+            int added = CreativeTabBridge.populateCreativeTabs(
+                    mcVersion, syms, Arrays.<Object>asList(wrench, ingot, unassigned),
+                    new HostDiagRing(), ProxyFactoryTest.class.getClassLoader());
+            eq(3, added, label + " adds all 3 items");
+            check(ctabContains(tabTools.items, wrench), label + " defId=0 tool routed to tools_and_utilities");
+            check(!ctabContains(tabIng.items, wrench), label + " defId=0 tool not placed in ingredients");
+            check(ctabContains(tabIng.items, ingot), label + " defId=1 plain item routed to ingredients");
+            check(ctabContains(tabIng.items, unassigned), label + " negative defId skipped to ingredients");
+            check(!ctabContains(tabTools.items, unassigned), label + " negative defId not routed to tools");
+        } finally {
+            CtabZeroBuiltIn.TABS = null;
+            CtabZeroTabs.CACHED = null;
+            CtabZeroTabs.SEARCH = null;
+            ProxyItemFactory.resetRuntimeStateForTest();
+        }
+    }
+
+    private static void testCreativeTabDefIdZeroRoutesToTools() throws IOException {
+        runCreativeTabDefIdZeroCase(MC_1_21_1, "net/minecraft/resources/ResourceLocation", "location", "1.21.1");
+        runCreativeTabDefIdZeroCase(MC_26_1_2, "net/minecraft/resources/Identifier", "identifier", "26.1.2");
+    }
+
+    private static byte[] buildMsh2ForBlockIndices(int... blockIndices) {
+        int entries = blockIndices.length;
+        int boxes = entries > 0 ? 1 : 0;
+        int bodyLen = 16 + entries * 16 + boxes * 12;
+        byte[] out = new byte[bodyLen + 4];
+        putU32Le(out, 0, Msh2ShapeReader.MAGIC);
+        putU16Le(out, 4, Msh2ShapeReader.VERSION);
+        putU16Le(out, 6, 0);
+        putU32Le(out, 8, entries);
+        putU32Le(out, 12, boxes);
+        for (int i = 0; i < entries; i++) {
+            int rec = 16 + i * 16;
+            putU32Le(out, rec, blockIndices[i]);
+            putU16Le(out, rec + 4, Msh2ShapeReader.STATE_DEFAULT);
+            out[rec + 6] = (byte) Msh2ShapeReader.OUTLINE;
+            out[rec + 7] = 0;
+            putU32Le(out, rec + 8, 0);
+            putU32Le(out, rec + 12, 1);
+        }
+        if (boxes == 1) {
+            int p = 16 + entries * 16;
+            putU16Le(out, p, 0); putU16Le(out, p + 2, 0); putU16Le(out, p + 4, 0);
+            putU16Le(out, p + 6, 64); putU16Le(out, p + 8, 64); putU16Le(out, p + 10, 64);
+        }
+        CRC32 crc = new CRC32();
+        crc.update(out, 0, bodyLen);
+        putU32Le(out, bodyLen, (int) crc.getValue());
+        return out;
+    }
+
+    private static byte[] wrapMsh2InMcnt(int blockCount, byte[] msh2) {
+        int headerAndDir = 320;
+        int blkOff = blockCount > 0 ? headerAndDir : 0;
+        int blkLen = blockCount * 48;
+        int msh2Off = align8(headerAndDir + blkLen);
+        int total = msh2Off + msh2.length;
+        byte[] out = new byte[total];
+        putU32Le(out, 0, ProxyBlockFactory.MCNT_MAGIC);
+        putU32Le(out, 4, 1);
+        putU32Le(out, 8, Msh2ShapeReader.MCNT_FLAG_BLOCK_SHAPES_V2);
+        putU32Le(out, 12, 16);
+        putU32Le(out, 16, total);
+        putU32Le(out, 20, 0);
+        // TBL_BLOCK = 0
+        putU32Le(out, 64, blkOff);
+        putU32Le(out, 68, blockCount);
+        putU32Le(out, 72, 48);
+        // TBL_ITEM = 1 extension slot stores the embedded MSH2 offset.
+        putU32Le(out, 64 + 16 + 12, msh2Off);
+        System.arraycopy(msh2, 0, out, msh2Off, msh2.length);
+        return out;
+    }
+
+    private static void expectIllegalArgMcnt(final byte[] mcnt, String msg) {
+        try {
+            Msh2ShapeReader.parseFromMcnt(mcnt);
+            throw new AssertionError("FAIL: expected IllegalArgumentException: " + msg);
+        } catch (IllegalArgumentException expected) {
+            passed++;
+        }
+    }
+
+    private static void testMsh2EmbeddedBlockIndexBounds() {
+        byte[] msh2Blk0 = buildMsh2ForBlockIndices(0);
+        Msh2ShapeReader ok1 = Msh2ShapeReader.parseFromMcnt(wrapMsh2InMcnt(1, msh2Blk0));
+        check(ok1 != null && ok1.entryCount() == 1, "embedded MSH2 block 0 accepted for blockCount=1");
+        double[][] b0 = ok1.lookupOutline(0, Msh2ShapeReader.STATE_DEFAULT);
+        check(b0 != null && b0.length == 1, "embedded MSH2 block 0 lookup succeeds");
+
+        byte[] msh2Blk1 = buildMsh2ForBlockIndices(1);
+        expectIllegalArgMcnt(wrapMsh2InMcnt(1, msh2Blk1),
+                "embedded MSH2 block 1 rejected for blockCount=1");
+        check(Msh2ShapeReader.verify(msh2Blk1), "standalone MSH2 verify accepts block 1 without MCNT");
+        check(Msh2ShapeReader.parse(msh2Blk1).lookupOutline(1, Msh2ShapeReader.STATE_DEFAULT) != null,
+                "standalone MSH2 parse accepts block 1 without MCNT");
+
+        expectIllegalArgMcnt(wrapMsh2InMcnt(0, msh2Blk0),
+                "embedded MSH2 block 0 rejected for blockCount=0");
+
+        byte[] msh2Empty = buildMsh2ForBlockIndices();
+        Msh2ShapeReader okEmpty = Msh2ShapeReader.parseFromMcnt(wrapMsh2InMcnt(0, msh2Empty));
+        check(okEmpty != null && okEmpty.entryCount() == 0,
+                "empty embedded MSH2 accepted for blockCount=0");
+
+        byte[] msh2HighBit = buildMsh2ForBlockIndices(0, -1);
+        expectIllegalArgMcnt(wrapMsh2InMcnt(1, msh2HighBit),
+                "embedded MSH2 unsigned 0xFFFFFFFF block index rejected for blockCount=1");
+        check(Msh2ShapeReader.parse(msh2HighBit).lookupOutline(-1, Msh2ShapeReader.STATE_DEFAULT) != null,
+                "standalone MSH2 parse accepts unsigned 0xFFFFFFFF block index");
+
+        byte[] msh2ZeroOne = buildMsh2ForBlockIndices(0, 1);
+        Msh2ShapeReader ok2 = Msh2ShapeReader.parseFromMcnt(wrapMsh2InMcnt(2, msh2ZeroOne));
+        check(ok2 != null && ok2.entryCount() == 2, "embedded MSH2 blocks [0, 1] accepted for blockCount=2");
+
+        byte[] msh2ZeroTwo = buildMsh2ForBlockIndices(0, 2);
+        expectIllegalArgMcnt(wrapMsh2InMcnt(2, msh2ZeroTwo),
+                "embedded MSH2 blocks [0, 2] rejected for blockCount=2");
     }
 }

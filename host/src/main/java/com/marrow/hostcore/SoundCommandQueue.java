@@ -699,7 +699,8 @@ public final class SoundCommandQueue {
                 }
                 byte[] out = new byte[samples * 2];
                 ShortBuffer dst = ByteBuffer.wrap(out).order(ByteOrder.nativeOrder()).asShortBuffer();
-                dst.put(pcm);
+                // Duplicate so pcm stays at position 0 (allocation base) for LibCStdlib.free.
+                dst.put(pcm.duplicate());
                 return PcmAudio.ofPcm16(ch, rate, out);
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError) {
