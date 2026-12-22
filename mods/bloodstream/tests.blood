@@ -5977,3 +5977,214 @@ test "run_shader_world_post skips Tier A while Off with a pending scan" {
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_compat_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
+    bs_export_shader_state_wire(st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_reset_active_frame_gate(mut st: gpu.ShaderHostState) {
+    gpu.bs_reset_active_frame_gate(mut st)
+}
+
+priv fn bs_t_make_profile_deferred_geom_zip() -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: str = "oldLighting = false\nseparateAo = true\nclouds = off\nprofile.LOW = QUALITY=1\nprofile.HIGH = QUALITY=2\n"
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let db17: str = bs_t_block_comment("DRAWBUFFERS:17")
+    let db14: str = bs_t_block_comment("DRAWBUFFERS:14")
+    let db0: str = bs_t_block_comment("DRAWBUFFERS:0")
+    let db1: str = bs_t_block_comment("DRAWBUFFERS:1")
+    let sh_f: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    let prep_f: str = "#version 120\n${db17}\nvoid main() { gl_FragData[0] = vec4(0.2); gl_FragData[1] = vec4(0.4); }\n"
+    let ter_f: str = "#version 120\n${db0}\nuniform sampler2D shadowtex0;\nuniform sampler2D noisetex;\nvoid main() { gl_FragData[0] = texture2D(shadowtex0, vec2(0.5)) + texture2D(noisetex, vec2(0.5)); }\n"
+    let wat_f: str = "#version 120\n${db1}\nuniform sampler2D gaux1;\nuniform sampler2D depthtex1;\nvoid main() { gl_FragData[0] = texture2D(gaux1, vec2(0.5)) + texture2D(depthtex1, vec2(0.5)); }\n"
+    let def_f: str = "#version 120\n${db14}\nuniform sampler2D colortex0;\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)); gl_FragData[1] = vec4(0.5); }\n"
+    let comp_f: str = "#version 120\n${db0}\nuniform sampler2D colortex1;\nvoid main() { gl_FragData[0] = texture2D(colortex1, vec2(0.5)); }\n"
+    let fin_f: str = "#version 120\n${db0}\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)); }\n"
+    let props_b: [u8] = props
+    let v_b: [u8] = v_fs
+    let sh_b: [u8] = sh_f
+    let prep_b: [u8] = prep_f
+    let ter_b: [u8] = ter_f
+    let wat_b: [u8] = wat_f
+    let def_b: [u8] = def_f
+    let comp_b: [u8] = comp_f
+    let fin_b: [u8] = fin_f
+    try {
+        w.add_file("shaders/shaders.properties", props_b, false)?
+        w.add_file("shaders/shadow.vsh", v_b, false)?
+        w.add_file("shaders/shadow.fsh", sh_b, false)?
+        w.add_file("shaders/prepare.vsh", v_b, false)?
+        w.add_file("shaders/prepare.fsh", prep_b, false)?
+        w.add_file("shaders/gbuffers_terrain.vsh", v_b, false)?
+        w.add_file("shaders/gbuffers_terrain.fsh", ter_b, false)?
+        w.add_file("shaders/gbuffers_water.vsh", v_b, false)?
+        w.add_file("shaders/gbuffers_water.fsh", wat_b, false)?
+        w.add_file("shaders/deferred.vsh", v_b, false)?
+        w.add_file("shaders/deferred.fsh", def_b, false)?
+        w.add_file("shaders/composite.vsh", v_b, false)?
+        w.add_file("shaders/composite.fsh", comp_b, false)?
+        w.add_file("shaders/final.vsh", v_b, false)?
+        w.add_file("shaders/final.fsh", fin_b, false)?
+    } catch {
+        _e => assert false,
+    }
+    w.finish()
+}
+
+test "pending profile recompile gates snapshots and geometry while retaining staged MSFU" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(gl_api.GL_CAP_ALL)
+    defer gl_api.mock_gl_close(move mock)
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 320i32
+        s.viewport_h = 180i32
+    })
+    let raw_zip: Vec<u8> = bs_t_make_profile_deferred_geom_zip()
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+    let pkt: [u8; 992] = bs_t_make_msfu_pkt_with_time(-1i32, 12345i32)
+    let pkt_hex: str = std.enc.hex_str(pkt)
+    let pkt_compat: [u8; 992] = bs_t_make_msfu_pkt_with_time(1i32, 6789i32)
+    let pkt_compat_hex: str = std.enc.hex_str(pkt_compat)
+
+    provide { marrow.SimHost(sim), std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("shaderpacks")?
+        std.sys.Fs.write_atomic("shaderpacks/ProfPack.zip", raw_zip.view_of())?
+
+        let g: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+        assert g.ready
+        g.width = 320i32
+        g.height = 180i32
+        g.last_gpu_ns = 55u64
+
+        let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.new()
+        gpu.ShaderPackOptions.set_profile(mut opts, "LOW")
+        assert gpu.activate_zip_pack_gpu(
+            mut st,
+            "ProfPack",
+            "shaderpacks/ProfPack.zip",
+            raw_zip.view_of(),
+            0i32,
+            opts,
+            gpu.CoreUpgradeConfig.default_330(),
+            320u32,
+            180u32,
+        ) is .Ok(_)
+        gpu.pr_set_gbuffers_enabled(mut st.pass_rt, true)
+        assert gpu.pr_ensure_gbuffer_targets(mut st.pass_rt)
+        assert gpu.bs_is_active_zip_ready(st) && gpu.bs_pass_rt_active(st)
+        assert st.pass_rt.gbuffers_enabled && st.pass_rt.gbuffer_ready && st.pass_rt.gbuffer_fbo > 0u32
+        let w_ready: [u8; 124] = zero_alloc_export_shader_state_wire(st)
+        assert w_ready[0u64] == 1u8
+        assert wire.get_i32_le(w_ready, 4u64) > 0i32
+        assert zero_alloc_old_lighting_disabled(st)
+        assert zero_alloc_separate_ao_enabled(st)
+        assert zero_alloc_wants_vanilla_clouds_suppressed(st)
+
+        // Change profile via config sync: pack_id still matches, pending_zip_recompile becomes true.
+        let cfg_in: gpu.ShaderHostConfigIn = gpu.ShaderHostConfigIn.empty()
+        cfg_in.raw_zip_pack = st.zip_packs[0u64].id.clone()
+        cfg_in.raw_zip_profile = "HIGH"
+        cfg_in.raw_gbuffers_enabled = "true"
+        let _sync: gpu.ShaderHostSyncOut = gpu.sh_sync_config_inputs(mut st, cfg_in)
+        assert st.pending_zip_recompile
+        assert st.pass_rt.ready && st.pass_rt.pack_id == st.zip_packs[0u64].id
+        assert !zero_alloc_is_active_zip_ready(st)
+        assert !gpu.bs_pass_rt_active(st)
+
+        // Stage MSFU while pending recompile; snapshot and geometry entry points stay gated off.
+        assert zero_alloc_apply_msfu_config_hex(mut st, pkt_hex)
+        assert gpu.bs_has_pending_msfu(st)
+        let fg_before: u64 = gpu.pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen
+        bs_t_assert_all_zero_124(zero_alloc_export_shader_state_wire(st))
+        assert !zero_alloc_old_lighting_disabled(st)
+        assert !zero_alloc_separate_ao_enabled(st)
+        assert !zero_alloc_wants_vanilla_clouds_suppressed(st)
+
+        bs_t_clear_gl_log(mock)
+        assert !zero_alloc_begin_gbuffer_frame(mut st)
+        zero_alloc_bind_gbuffer_read_samplers(st)
+        assert !zero_alloc_run_deferred_before_water(mut st)
+        zero_alloc_reset_active_frame_gate(mut st)
+        zero_alloc_reset_frame_gate(mut st)
+        let ns_wait: u64 = gpu.run_shader_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert ns_wait == 55u64
+        assert bs_t_gl_log_len(mock) == 0u64
+        assert gpu.pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen == fg_before
+        assert !gpu.pr_gate_read(st.pass_rt.stage_gate_handle).pre_gbuf_done
+        assert !gpu.pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        assert gpu.bs_has_pending_msfu(st)
+        assert std.bytes.eq(gpu.bs_pending_msfu_bytes(st), pkt)
+
+        // Completing the recompile restores readiness and consumes the staged MSFU.
+        let _: u64 = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert !st.pending_zip_recompile && gpu.bs_is_active_zip_ready(st) && gpu.bs_pass_rt_active(st)
+        assert st.zip_packs[0u64].active_profile == "HIGH"
+        assert !gpu.bs_has_pending_msfu(st)
+        let ubo_gpu: Vec<u8> = gl_api.mock_gl_read_buffer(mock, st.pass_rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(got_gpu) = gpu.unpack_iris_uniforms_std140(ubo_gpu.view_of()) else { assert false; return }
+        assert got_gpu.world_time == 12345i32
+        let w_after: [u8; 124] = zero_alloc_export_shader_state_wire(st)
+        assert w_after[0u64] == 1u8
+        assert gpu.bs_begin_gbuffer_frame(mut st)
+        assert gpu.bs_run_deferred_before_water(mut st)
+        gpu.destroy(mut st)
+
+        // Compatibility BloodstreamState wrapper also gates snapshot, lighting, and deferred on pending recompile.
+        let cst: BloodstreamState = BloodstreamState.new()
+        assert activate_shaderpack_path_gpu(
+            mut cst,
+            "ProfPack",
+            "shaderpacks/ProfPack.zip",
+            0i32,
+            ShaderPackOptions.new(),
+            CoreUpgradeConfig.default_330(),
+            320u32,
+            180u32,
+        ) is .Ok(_)
+        pr_set_gbuffers_enabled(mut cst.pass_rt, true)
+        assert pr_ensure_gbuffer_targets(mut cst.pass_rt)
+        assert cst.pass_rt.ready && cst.pass_rt.gbuffer_ready
+        assert zero_alloc_compat_export_shader_state_wire(cst)[0u64] == 1u8
+        assert zero_alloc_compat_old_lighting_disabled(cst)
+        assert zero_alloc_compat_separate_ao_enabled(cst)
+
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", cst.zip_packs[0u64].id.clone())
+        sim_v2_set_cfg(sim, "bloodstream.zip_profile", "HIGH")
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "true")
+        sync_host_zip_config(mut cst)
+        assert cst.inner.pending_zip_recompile
+        assert zero_alloc_compat_apply_msfu_config_hex(mut cst, pkt_compat_hex)
+        assert zero_alloc_compat_has_pending_msfu(cst)
+
+        bs_t_assert_all_zero_124(zero_alloc_compat_export_shader_state_wire(cst))
+        assert !zero_alloc_compat_old_lighting_disabled(cst)
+        assert !zero_alloc_compat_separate_ao_enabled(cst)
+        bs_t_clear_gl_log(mock)
+        assert !bs_run_deferred_before_water(mut cst)
+        assert bs_t_gl_log_len(mock) == 0u64
+        assert zero_alloc_compat_has_pending_msfu(cst)
+        assert std.bytes.eq(bs_pending_msfu_bytes(cst), pkt_compat)
+
+        let _: u64 = legacy_on_world_post(mut cst, mut g, frame, 0u32, 0u32, 0u32)
+        assert !cst.inner.pending_zip_recompile && cst.pass_rt.ready
+        assert cst.zip_packs[0u64].active_profile == "HIGH"
+        assert zero_alloc_compat_export_shader_state_wire(cst)[0u64] == 1u8
+        assert zero_alloc_compat_old_lighting_disabled(cst)
+        assert zero_alloc_compat_separate_ao_enabled(cst)
+        assert !zero_alloc_compat_has_pending_msfu(cst)
+        let ubo_c: Vec<u8> = gl_api.mock_gl_read_buffer(mock, cst.pass_rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(got_c) = gpu.unpack_iris_uniforms_std140(ubo_c.view_of()) else { assert false; return }
+        assert got_c.world_time == 6789i32
+
+        destroy(mut cst)
+        gpu.destroy_gpu(mut g)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
