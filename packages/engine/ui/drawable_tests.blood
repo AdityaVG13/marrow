@@ -1,0 +1,401 @@
+namespace ui
+
+// Pure non-SysC tests for previous-frame popover occlusion, extended input state,
+// Drawable dispatch, DragPayload ghost_drop_target, and emit_debug_bounds_overlay.
+
+priv fn md_rgba_at(raw: [u8], idx: u64) -> u32 {
+    let off: u64 = idx * UI_INSTANCE_BYTES + 24u64
+    (raw[off].to_u32() << 24u32)
+        | (raw[off + 1u64].to_u32() << 16u32)
+        | (raw[off + 2u64].to_u32() << 8u32)
+        | raw[off + 3u64].to_u32()
+}
+
+priv fn md_flags_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_BYTES + 31u64]
+}
+
+priv fn md_border_px_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_BYTES + 29u64]
+}
+
+priv fn md_radius_px_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_BYTES + 28u64]
+}
+
+priv fn md_clip_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_BYTES + 30u64]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn md_hot_is_hovered(ctx: UiContext, r: marrow.Rect) -> bool {
+    is_hovered(ctx, r)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn md_hot_push_popover(mut ctx: UiContext, r: marrow.Rect) {
+    push_popover_rect(mut ctx, r)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn md_hot_draw_drawable(mut ctx: UiContext, d: Drawable, r: marrow.Rect) {
+    draw_drawable(mut ctx, d, r)
+}
+
+test "popover occlusion blocks lower layer hover and clicks on next frame" {
+    let ctx: UiContext = UiContext.new()
+    let under: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 100.0f32, 40.0f32)
+    let popup: marrow.Rect = marrow.rect(20.0f32, 15.0f32, 40.0f32, 20.0f32)
+
+    // Frame 1: no prior popover, so base button hovers normally.
+    // Push a popover rect on LAYER_BASE (must be ignored) and on LAYER_POPOVER (recorded).
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 30.0f32, 25.0f32, false, false, 0.0f32)
+    assert is_hovered(ctx, under)
+    push_popover_rect(mut ctx, under)
+    assert ctx.popover_rects.len() == 0u64
+
+    push_layer(mut ctx, LAYER_POPOVER)
+    md_hot_push_popover(mut ctx, popup)
+    assert ctx.popover_rects.len() == 1u64
+    // Invalid rects on LAYER_POPOVER are ignored.
+    let nan: f32 = 0.0f32 / 0.0f32
+    push_popover_rect(mut ctx, marrow.rect(nan, 0.0f32, 10.0f32, 10.0f32))
+    push_popover_rect(mut ctx, marrow.rect(0.0f32, 0.0f32, 0.0f32, 10.0f32))
+    assert ctx.popover_rects.len() == 1u64
+    pop_layer(mut ctx)
+
+    // Frame 2: cursor inside previous-frame popup rect; click must NOT hit LAYER_BASE button.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 30.0f32, 25.0f32, true, true, 0.0f32)
+    assert ctx.prev_popover_rects.len() == 1u64
+    assert ctx.popover_rects.len() == 0u64
+    assert !md_hot_is_hovered(ctx, under)
+    assert !button(mut ctx, "under_btn", "Behind", under)
+
+    // LAYER_BG is also occluded.
+    push_layer(mut ctx, LAYER_BG)
+    assert !md_hot_is_hovered(ctx, under)
+    pop_layer(mut ctx)
+
+    // LAYER_POPOVER, LAYER_DRAG, and LAYER_TOOLTIP are NOT occluded.
+    push_layer(mut ctx, LAYER_POPOVER)
+    assert md_hot_is_hovered(ctx, popup)
+    assert button(mut ctx, "pop_btn", "Front", popup)
+    pop_layer(mut ctx)
+
+    push_layer(mut ctx, LAYER_DRAG)
+    assert md_hot_is_hovered(ctx, popup)
+    pop_layer(mut ctx)
+
+    push_layer(mut ctx, LAYER_TOOLTIP)
+    assert md_hot_is_hovered(ctx, popup)
+    pop_layer(mut ctx)
+
+    // Frame 3: cursor outside popup rect (still inside under) is hovered again.
+    // Note pop_btn on LAYER_POPOVER in Frame 2 automatically recorded its bounds via record_node.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 30.0f32, 25.0f32, false, false, 0.0f32)
+    assert !md_hot_is_hovered(ctx, under)
+
+    // Frame 4: cursor outside popup bounds in Frame 3 (no popup emitted in Frame 3).
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 30.0f32, 25.0f32, false, false, 0.0f32)
+    assert ctx.prev_popover_rects.len() == 0u64
+    assert md_hot_is_hovered(ctx, under)
+
+    // Half-open edge check: point at x + w or y + h is NOT occluded.
+    push_layer(mut ctx, LAYER_POPOVER)
+    push_popover_rect(mut ctx, popup)
+    pop_layer(mut ctx)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 60.0f32, 25.0f32, false, false, 0.0f32)
+    assert md_hot_is_hovered(ctx, under)
+    // Re-check inside while same prev_popover_rects persists via direct coordinate is not needed;
+    // verify explicit NaN entry pushed directly into prev_popover_rects never poisons is_hovered.
+    ctx.prev_popover_rects.push(marrow.rect(nan, nan, 10.0f32, 10.0f32))
+    assert md_hot_is_hovered(ctx, under)
+}
+
+test "extended input mouse_released edge modifiers scroll_x and char_queue 16 cap" {
+    let ctx: UiContext = UiContext.new()
+    assert !ctx.mouse_released && !ctx.right_released && !ctx.prev_mouse_down
+    assert !ctx.ctrl_down && !ctx.alt_down && ctx.scroll_x == 0.0f32
+    assert ctx.char_count == 0u8 && !ctx.debug_bounds
+
+    // Frame 1: idle -> pressed (not released).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 10.0f32, 10.0f32, true, true, 1.5f32)
+    assert !ctx.prev_mouse_down && ctx.mouse_down && !ctx.mouse_released
+
+    // Frame 2: held -> held (not released).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 12.0f32, 10.0f32, true, false, 0.0f32)
+    assert ctx.prev_mouse_down && ctx.mouse_down && !ctx.mouse_released
+
+    // Frame 3: held -> up (released == true!).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 12.0f32, 10.0f32, false, false, 0.0f32)
+    assert ctx.prev_mouse_down && !ctx.mouse_down && ctx.mouse_released
+
+    // Frame 4: up -> up (released resets to false).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 12.0f32, 10.0f32, false, false, 0.0f32)
+    assert !ctx.prev_mouse_down && !ctx.mouse_down && !ctx.mouse_released
+
+    // Extended input setters & non-finite scroll_x sanitization.
+    set_input_ext(mut ctx, -2.5f32, true, true)
+    set_right_released(mut ctx, true)
+    assert ctx.scroll_x == -2.5f32 && ctx.ctrl_down && ctx.alt_down && ctx.right_released
+    let nan: f32 = 0.0f32 / 0.0f32
+    set_input_ext(mut ctx, nan, false, true)
+    assert ctx.scroll_x == 0.0f32 && !ctx.ctrl_down && ctx.alt_down
+
+    // Push 20 codepoints into char_queue; cap stays at 16 FIFO entries.
+    let i: u32 = 0u32
+    while i < 20u32 {
+        push_char_input(mut ctx, 65u32 + i)
+        i += 1u32
+    }
+    assert ctx.char_count == 16u8
+    let drained: Vec<u32> = drain_chars(mut ctx)
+    assert drained.len() == 16u64
+    let j: u64 = 0u64
+    while j < 16u64 {
+        assert drained[j] == 65u32 + j.to_u32()
+        j += 1u64
+    }
+    assert ctx.char_count == 0u8
+    assert drain_chars(mut ctx).len() == 0u64
+
+    // begin_frame resets transient extended inputs and unconsumed char_queue, preserves debug_bounds.
+    ctx.debug_bounds = true
+    set_input_ext(mut ctx, 4.0f32, true, true)
+    set_right_released(mut ctx, true)
+    push_char_input(mut ctx, 0x1F525u32)
+    assert ctx.char_count == 1u8
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert ctx.scroll_x == 0.0f32 && !ctx.ctrl_down && !ctx.alt_down && !ctx.right_released
+    assert ctx.char_count == 0u8 && ctx.char_queue[0u64] == 0u32
+    assert ctx.debug_bounds
+}
+
+test "drawable all six variants stack and zero alloc dispatch" {
+    let ctx: UiContext = UiContext.new()
+    let dst: marrow.Rect = marrow.rect(10.0f32, 20.0f32, 32.0f32, 32.0f32)
+    register_icon_slot(mut ctx, 1001u64, 5u16)
+
+    // Upload a tiny 4x4 RGBA8 sprite under key 2002.
+    let spr_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let pi: u64 = 0u64
+    while pi < 64u64 {
+        spr_b.push_byte(0xFFu8)
+        pi += 1u64
+    }
+    assert queue_sprite_rgba8(mut ctx, 2002u64, spr_b.view_of(), 4u32, 4u32)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+    // 1. None
+    md_hot_draw_drawable(mut ctx, Drawable.None, dst)
+    assert ctx.inst_count == 0u32
+
+    // 2. Color (sharp radius 0)
+    md_hot_draw_drawable(mut ctx, Drawable.Color { rgba: 0x112233FFu32 }, dst)
+    assert ctx.inst_count == 1u32
+
+    // 3. Border
+    md_hot_draw_drawable(mut ctx, Drawable.Border { rgba: 0x445566FFu32, px: 2u8 }, dst)
+    assert ctx.inst_count == 2u32
+
+    // 4. NineSlice (9 quads for SPR_PANEL_DARK)
+    let before_ns: u32 = ctx.inst_count
+    md_hot_draw_drawable(mut ctx, Drawable.NineSlice { sprite_id: theme.SPR_PANEL_DARK, tint: 0xFFFFFFFFu32 }, dst)
+    assert ctx.inst_count == before_ns + 9u32
+
+    // 5. Sprite (loaded vs missing)
+    let before_spr: u32 = ctx.inst_count
+    md_hot_draw_drawable(mut ctx, Drawable.Sprite { key: 2002u64, u: 0.0f32, v: 0.0f32, w: 4.0f32, h: 4.0f32, tint: 0xAABBCCDDu32 }, dst)
+    assert ctx.inst_count == before_spr + 1u32
+    md_hot_draw_drawable(mut ctx, Drawable.Sprite { key: 9999u64, u: 0.0f32, v: 0.0f32, w: 4.0f32, h: 4.0f32, tint: 0xFFFFFFFFu32 }, dst)
+    assert ctx.inst_count == before_spr + 1u32
+
+    // 6. Item (cached vs missing vs transparent vs zero key)
+    let before_item: u32 = ctx.inst_count
+    md_hot_draw_drawable(mut ctx, Drawable.Item { key: 1001u64, tint: 0xFF00AA80u32 }, dst)
+    assert ctx.inst_count == before_item + 1u32
+    draw_drawable(mut ctx, Drawable.Item { key: 1001u64, tint: 0xFF00AA00u32 }, dst)
+    draw_drawable(mut ctx, Drawable.Item { key: 0u64, tint: 0xFFFFFFFFu32 }, dst)
+    assert ctx.inst_count == before_item + 1u32
+    assert ctx.missing_icons.len() == 0u64
+    draw_drawable(mut ctx, Drawable.Item { key: 3003u64, tint: 0xFFFFFFFFu32 }, dst)
+    draw_drawable(mut ctx, Drawable.Item { key: 3003u64, tint: 0xFFFFFFFFu32 }, dst)
+    assert ctx.missing_icons.len() == 1u64 && ctx.missing_icons[0u64] == 3003u64
+
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert md_rgba_at(raw, 0u64) == 0x112233FFu32
+    assert md_radius_px_at(raw, 0u64) == 0u8
+    assert md_rgba_at(raw, 1u64) == 0x445566FFu32
+    assert md_flags_at(raw, 1u64) == FLAG_BORDER
+    assert md_border_px_at(raw, 1u64) == 2u8
+    assert md_flags_at(raw, before_spr.to_u64()) == FLAG_ITEM_TEX
+    assert md_rgba_at(raw, before_spr.to_u64()) == 0xAABBCCDDu32
+    assert md_flags_at(raw, before_item.to_u64()) == FLAG_ITEM_TEX
+    assert md_rgba_at(raw, before_item.to_u64()) == 0xFF00AA80u32
+
+    // draw_drawable_stack emits back-to-front in slice order.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let stack: [Drawable; 3] = [
+        Drawable.Color { rgba: 0x010101FFu32 },
+        Drawable.None,
+        Drawable.Border { rgba: 0x020202FFu32, px: 1u8 },
+    ]
+    draw_drawable_stack(mut ctx, stack, dst)
+    assert ctx.inst_count == 2u32
+    assemble_layers(mut ctx)
+    let sraw: [u8] = ctx.inst_bytes.view_of()
+    assert md_rgba_at(sraw, 0u64) == 0x010101FFu32
+    assert md_rgba_at(sraw, 1u64) == 0x020202FFu32
+}
+
+test "ghost_drop_target highlight kind matching persistence and release drop" {
+    let ctx: UiContext = UiContext.new()
+    let slot_r: marrow.Rect = marrow.rect(40.0f32, 40.0f32, 18.0f32, 18.0f32)
+    assert !ctx.drag_payload.active
+
+    // Inactive payload: no highlight, no drop.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 45.0f32, 45.0f32, true, true, 0.0f32)
+    assert ghost_drop_target(mut ctx, "g0", slot_r, DRAG_KIND_ITEM) is .None
+    assert ctx.inst_count == 0u32
+
+    let payload: DragPayload = DragPayload {
+        active: true
+        kind: DRAG_KIND_ITEM
+        item_key: 42u64
+        amount: 16i32
+        meta_hash: 0xDEADu64
+        label_hash: 0xBEEFu64
+    }
+    set_drag_payload(mut ctx, payload)
+
+    // Mismatched kind: no highlight, no drop.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 45.0f32, 45.0f32, true, false, 0.0f32)
+    assert ctx.drag_payload == payload
+    assert ghost_drop_target(mut ctx, "g_fluid", slot_r, DRAG_KIND_FLUID) is .None
+    assert ctx.inst_count == 0u32
+
+    // Matching kind while hovering and mouse still held: draws #4ADE8055 highlight, returns .None.
+    assert ghost_drop_target(mut ctx, "g_item", slot_r, DRAG_KIND_ITEM) is .None
+    assert ctx.inst_count == 1u32
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert md_rgba_at(raw, 0u64) == 0x4ADE8055u32
+    assert md_radius_px_at(raw, 0u64) == 0u8
+
+    // Not hovering: no highlight, no drop.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 5.0f32, 5.0f32, true, false, 0.0f32)
+    assert ghost_drop_target(mut ctx, "g_item", slot_r, DRAG_KIND_ITEM) is .None
+    assert ctx.inst_count == 0u32
+
+    // Release while hovering: returns .Some(payload) and clears active drag payload.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 45.0f32, 45.0f32, false, false, 0.0f32)
+    assert ctx.mouse_released
+    match ghost_drop_target(mut ctx, "g_item", slot_r, DRAG_KIND_ITEM) {
+        .Some(got) => assert got == payload,
+        .None => assert false,
+    }
+    assert !ctx.drag_payload.active
+    // Second target on the same frame does not double-drop.
+    assert ghost_drop_target(mut ctx, "g_item2", slot_r, DRAG_KIND_ANY) is .None
+
+    // DRAG_KIND_ANY accepts fluid payload, and popover occlusion blocks drop.
+    let fluid: DragPayload = DragPayload {
+        active: true
+        kind: DRAG_KIND_FLUID
+        item_key: 77u64
+        amount: 1000i32
+        meta_hash: 0u64
+        label_hash: 0u64
+    }
+    set_drag_payload(mut ctx, fluid)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 45.0f32, 45.0f32, true, true, 0.0f32)
+    push_layer(mut ctx, LAYER_POPOVER)
+    push_popover_rect(mut ctx, slot_r)
+    pop_layer(mut ctx)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 45.0f32, 45.0f32, false, false, 0.0f32)
+    assert ghost_drop_target(mut ctx, "g_any", slot_r, DRAG_KIND_ANY) is .None
+    assert ctx.drag_payload.active
+    assert ctx.inst_count == 0u32
+
+    // Next frame after popover closes: DRAG_KIND_ANY accepts the fluid drop on release.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 45.0f32, 45.0f32, true, true, 0.0f32)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 45.0f32, 45.0f32, false, false, 0.0f32)
+    match ghost_drop_target(mut ctx, "g_any", slot_r, DRAG_KIND_ANY) {
+        .Some(got) => assert got == fluid,
+        .None => assert false,
+    }
+    assert !ctx.drag_payload.active
+
+    // clear_drag_payload resets an active payload immediately.
+    set_drag_payload(mut ctx, fluid)
+    clear_drag_payload(mut ctx)
+    assert !ctx.drag_payload.active
+}
+
+test "emit_debug_bounds_overlay draws 1px outlines and hover label on tooltip layer" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 30.0f32, false, false, 0.0f32)
+    let r1: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 80.0f32, 40.0f32)
+    let r2: marrow.Rect = marrow.rect(20.0f32, 20.0f32, 60.0f32, 20.0f32)
+    let _p: bool = panel(mut ctx, "root_panel", "Root", r1)
+    let _b: bool = button(mut ctx, "ok_btn", "OK", r2)
+    let nodes_before: u64 = ctx.nodes.len()
+    let base_before: u32 = layer_inst_count(ctx, LAYER_BASE)
+
+    // Disabled: emits zero instances.
+    emit_debug_bounds_overlay(mut ctx)
+    assert layer_inst_count(ctx, LAYER_TOOLTIP) == 0u32
+
+    // Enabled with cursor outside all nodes: emits 1 border per recorded node, no hover plate.
+    ctx.debug_bounds = true
+    ctx.mouse_x = 300.0f32
+    ctx.mouse_y = 190.0f32
+    let _c: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 5.0f32, 5.0f32))
+    emit_debug_bounds_overlay(mut ctx)
+    pop_clip(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE
+    assert layer_inst_count(ctx, LAYER_BASE) == base_before
+    assert layer_inst_count(ctx, LAYER_TOOLTIP) == nodes_before.to_u32()
+    assert ctx.nodes.len() == nodes_before
+    assert ctx.popover_rects.len() == 0u64
+
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let k: u64 = 0u64
+    while k < nodes_before {
+        let idx: u64 = base_before.to_u64() + k
+        assert md_flags_at(raw, idx) == FLAG_BORDER
+        assert md_border_px_at(raw, idx) == 1u8
+        assert md_clip_at(raw, idx) == 0u8
+        k += 1u64
+    }
+
+    // Enabled with cursor over ok_btn: emits outlines + hover highlight + plate + glyphs.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 30.0f32, false, false, 0.0f32)
+    assert ctx.debug_bounds
+    let _p2: bool = panel(mut ctx, "root_panel", "Root", r1)
+    let _b2: bool = button(mut ctx, "ok_btn", "OK", r2)
+    let n2: u32 = ctx.nodes.len().to_u32()
+    emit_debug_bounds_overlay(mut ctx)
+    // Outlines (n2) + highlight (1) + label bg (1) + label border (1) + shadow & glyph quads.
+    assert layer_inst_count(ctx, LAYER_TOOLTIP) > n2 + 3u32
+    assert ctx.nodes.len().to_u32() == n2
+    assert ctx.popover_rects.len() == 0u64
+    assert md_format_debug_label("ok_btn", r2) == "ok_btn (20,20,60,20)"
+    let nan: f32 = 0.0f32 / 0.0f32
+    assert md_format_debug_label("neg", marrow.rect(-12.6f32, nan, 10.0f32, 5.0f32)) == "neg (-13,0,10,5)"
+
+    // Degenerate 0x0 viewport with debug_bounds enabled stays safe.
+    begin_frame(mut ctx, 0i32, 0i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _p3: bool = panel(mut ctx, "zero_vp", "Z", r1)
+    emit_debug_bounds_overlay(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE
+
+    // Next frame must NOT be occluded by the previous frame's debug overlay.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 30.0f32, false, false, 0.0f32)
+    assert ctx.prev_popover_rects.len() == 0u64
+    assert is_hovered(ctx, r2)
+}

@@ -400,3 +400,436 @@ test "mek_mod_hooks_hud_2d_actions_update_state" {
     assert st.ui.qio_selected_freq == 1u32
     assert !st.ui.qio_freq_dropdown_open
 }
+
+priv fn mmh_test_drop_count(drops: [(u64, i64)], key: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < drops.len() {
+        if drops[i].0 == key {
+            return drops[i].1
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+priv fn mmh_test_assert_centered_screen(
+    mut st: MekModState,
+    expected_sid: MekScreenId,
+    panel_node_id: str,
+    vw: i32,
+    vh: i32,
+) -> ui.UiContext {
+    assert active_screen_id(st) == .Some(expected_sid)
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, vw, vh, 1.0f32, -100.0f32, -100.0f32, false, false, 0.0f32)
+    on_hud_2d(mut st, mut ctx)
+    let expected: marrow.Rect = screen_panel_rect(expected_sid, vw, vh)
+    let spec: MekScreenSpec = mek_screen_spec(expected_sid)
+    assert expected.w == spec.image_width.to_f32()
+    assert expected.h == spec.image_height.to_f32()
+    let .Some(actual) = ui.find_node_bounds(ctx, panel_node_id) else {
+        assert false
+        return ctx
+    }
+    assert actual.x == expected.x && actual.y == expected.y
+    assert actual.w == expected.w && actual.h == expected.h
+    mmh_test_assert_sharp(mut ctx)
+    ctx
+}
+
+test "mek_mod_hooks_place_interact_all_8_screens_and_transmitters" {
+    let st: MekModState = MekModState.new()
+
+    // Reject unknown IDs, wrong namespaces, and out-of-bounds multiblock/transmitter coordinates.
+    assert !on_block_place(mut st, "unknown_block", 0i32, 0i32, 64i32, 0i32)
+    assert !on_block_place(mut st, "minecraft:stone", 0i32, 0i32, 64i32, 0i32)
+    assert !on_block_place(mut st, "mekanism:fission_reactor_port", 0i32, 0i32, 64i32, 0i32)
+    assert !on_block_place(mut st, "mekanismgenerators:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+    assert !on_block_place(mut st, "dynamic_tank", 0i32, 0i32, 3000i32, 0i32)
+    assert !on_block_place(mut st, "basic_universal_cable", 0i32, 0i32, -3000i32, 0i32)
+    assert on_block_interact(mut st, 0i32, 0i32, 64i32, 0i32) is .None
+    assert on_block_break(mut st, 0i32, 0i32, 64i32, 0i32).len() == 0u64
+
+    // Place all 8 cataloged screen archetypes (mix of bare and namespaced IDs).
+    assert on_block_place(mut st, "enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+    assert on_block_place(mut st, "mekanism:metallurgic_infuser", 0i32, 1i32, 64i32, 0i32)
+    assert on_block_place(mut st, "chemical_infuser", 0i32, 2i32, 64i32, 0i32)
+    assert on_block_place(mut st, "electrolytic_separator", 0i32, 3i32, 64i32, 0i32)
+    assert on_block_place(mut st, "basic_energy_cube", 0i32, 4i32, 64i32, 0i32)
+    assert on_block_place(mut st, "ultimate_energy_cube", 0i32, 5i32, 64i32, 0i32)
+    assert on_block_place(mut st, "creative_energy_cube", 0i32, 6i32, 64i32, 0i32)
+    assert on_block_place(mut st, "dynamic_tank", 0i32, 7i32, 64i32, 0i32)
+    assert on_block_place(mut st, "mekanismgenerators:fission_reactor_port", 0i32, 8i32, 64i32, 0i32)
+    assert on_block_place(mut st, "qio_dashboard", 0i32, 9i32, 64i32, 0i32)
+
+    // Duplicate placement at occupied coordinates is rejected.
+    assert !on_block_place(mut st, "crusher", 0i32, 0i32, 64i32, 0i32)
+    assert !on_block_place(mut st, "dynamic_tank", 0i32, 7i32, 64i32, 0i32)
+    assert !on_block_place(mut st, "fission_reactor_port", 0i32, 8i32, 64i32, 0i32)
+    assert !on_block_place(mut st, "qio_dashboard", 0i32, 9i32, 64i32, 0i32)
+
+    // Placing a machine loads the full 290-recipe index.
+    assert craft.RecipeIndex.recipe_count(st.recipes) == MEK_RECIPE_COUNT_CORE_TOTAL
+    assert MekMachinePool.len(st.machines) == 7u64
+    assert st.multiblocks.tanks.len() == 1u64
+    assert st.multiblocks.fissions.len() == 1u64
+    assert st.qio_arrays.len() == 1u64
+
+    // Verify EnergyCube capacities and Creative initial fill.
+    let .Some(ec_basic) = find_machine_at(st, 4i32, 64i32, 0i32) else { assert false; return }
+    let .Some(ec_ult) = find_machine_at(st, 5i32, 64i32, 0i32) else { assert false; return }
+    let .Some(ec_cre) = find_machine_at(st, 6i32, 64i32, 0i32) else { assert false; return }
+    assert st.machines.energy_cap[ec_basic] == energy_cube_cap(.Basic)
+    assert st.machines.energy[ec_basic] == 0i64
+    assert st.machines.energy_cap[ec_ult] == energy_cube_cap(.Ultimate)
+    assert st.machines.energy[ec_cre] == resource.I64_MAX
+    assert insert_block_energy(mut st, 0i32, 4i32, 64i32, 0i32, 10_000i64) == energy_cube_rate(.Basic)
+    assert st.machines.energy[ec_basic] == energy_cube_rate(.Basic)
+    assert extract_block_energy(mut st, 0i32, 4i32, 64i32, 0i32, 500i64) == 500i64
+    assert st.machines.energy[ec_basic] == energy_cube_rate(.Basic) - 500i64
+
+    // Place transmitters across all 5 families plus restrictive and diversion variants.
+    assert on_block_place(mut st, "basic_universal_cable", 0i32, 0i32, 65i32, 0i32)
+    assert on_block_place(mut st, "advanced_mechanical_pipe", 0i32, 1i32, 65i32, 0i32)
+    assert on_block_place(mut st, "elite_pressurized_tube", 0i32, 2i32, 65i32, 0i32)
+    assert on_block_place(mut st, "ultimate_logistical_transporter", 0i32, 3i32, 65i32, 0i32)
+    assert on_block_place(mut st, "basic_thermodynamic_conductor", 0i32, 4i32, 65i32, 0i32)
+    assert on_block_place(mut st, "restrictive_transporter", 0i32, 5i32, 65i32, 0i32)
+    assert on_block_place(mut st, "diversion_transporter", 0i32, 6i32, 65i32, 0i32)
+    assert !on_block_place(mut st, "basic_universal_cable", 0i32, 0i32, 65i32, 0i32)
+    assert TransmitterGrid.node_count(st.transmitters) == 7u32
+    assert insert_block_energy(mut st, 0i32, 0i32, 65i32, 0i32, 1_000i64) == 1_000i64
+    assert extract_block_energy(mut st, 0i32, 0i32, 65i32, 0i32, 400i64) == 400i64
+
+    // Check right-clicking each block opens its exact 1:1 screen centered using mek_screen_spec dims.
+    assert block_screen_id("enrichment_chamber") == .Some(.ElectricMachine)
+    assert block_screen_id("ultimate_energy_cube") == .Some(.EnergyCube)
+    assert block_screen_id("basic_universal_cable") is .None
+
+    assert on_block_interact(mut st, 0i32, 0i32, 64i32, 0i32) == .Some(.ElectricMachine)
+    let c0: ui.UiContext = mmh_test_assert_centered_screen(mut st, .ElectricMachine, "mod:mekanism/mek_machine_panel", 640i32, 360i32)
+    assert mmh_test_has_node(c0, "mod:mekanism/mek_machine_input")
+    assert mmh_test_has_node(c0, "mod:mekanism/mek_machine_output")
+    assert !mmh_test_has_node(c0, "mod:mekanism/mek_machine_dump")
+
+    assert on_block_interact(mut st, 0i32, 1i32, 64i32, 0i32) == .Some(.MetallurgicInfuser)
+    let c1: ui.UiContext = mmh_test_assert_centered_screen(mut st, .MetallurgicInfuser, "mod:mekanism/mek_machine_panel", 854i32, 480i32)
+    assert mmh_test_has_node(c1, "mod:mekanism/mek_machine_extra")
+    assert mmh_test_has_node(c1, "mod:mekanism/mek_machine_dump")
+
+    assert on_block_interact(mut st, 0i32, 2i32, 64i32, 0i32) == .Some(.ChemicalInfuser)
+    let c2: ui.UiContext = mmh_test_assert_centered_screen(mut st, .ChemicalInfuser, "mod:mekanism/mek_machine_panel", 640i32, 360i32)
+    assert mmh_test_has_node(c2, "mod:mekanism/mek_machine_center_tank")
+
+    assert on_block_interact(mut st, 0i32, 3i32, 64i32, 0i32) == .Some(.ElectrolyticSeparator)
+    let c3: ui.UiContext = mmh_test_assert_centered_screen(mut st, .ElectrolyticSeparator, "mod:mekanism/mek_machine_panel", 640i32, 360i32)
+    assert mmh_test_has_node(c3, "mod:mekanism/mek_machine_dump_left")
+    assert mmh_test_has_node(c3, "mod:mekanism/mek_machine_dump_right")
+
+    assert on_block_interact(mut st, 0i32, 4i32, 64i32, 0i32) == .Some(.EnergyCube)
+    let c4: ui.UiContext = mmh_test_assert_centered_screen(mut st, .EnergyCube, "mod:mekanism/mek_machine_panel", 640i32, 360i32)
+    assert mmh_test_has_node(c4, "mod:mekanism/mek_armor_holder")
+    assert !mmh_test_has_node(c4, "mod:mekanism/mek_machine_upgrade_tab")
+
+    assert insert_block_fluid(mut st, 0i32, 7i32, 64i32, 0i32, FLUID_WATER, 4_000i64) == 4_000i64
+    assert on_block_interact(mut st, 0i32, 7i32, 64i32, 0i32) == .Some(.DynamicTank)
+    let c5: ui.UiContext = mmh_test_assert_centered_screen(mut st, .DynamicTank, "mod:mekanism/mek_machine_panel", 640i32, 360i32)
+    assert mmh_test_has_node(c5, "mod:mekanism/mek_machine_inner_screen")
+    assert mmh_test_has_node(c5, "mod:mekanism/mek_machine_container_edit_tab")
+
+    assert on_block_interact(mut st, 0i32, 8i32, 64i32, 0i32) == .Some(.FissionReactor)
+    let c6: ui.UiContext = mmh_test_assert_centered_screen(mut st, .FissionReactor, "mod:mekanism/mek_fission_panel", 854i32, 480i32)
+    assert mmh_test_has_node(c6, "mod:mekanism/mek_fission_activate")
+    assert mmh_test_has_node(c6, "mod:mekanism/inv_0")
+
+    assert on_block_interact(mut st, 0i32, 9i32, 64i32, 0i32) == .Some(.QioDashboard)
+    let c7: ui.UiContext = mmh_test_assert_centered_screen(mut st, .QioDashboard, "mod:mekanism/mek_qio_panel", 640i32, 360i32)
+    assert mmh_test_has_node(c7, "mod:mekanism/mek_qio_grid")
+
+    // Interacting with a transmitter leaves the open screen unchanged.
+    assert on_block_interact(mut st, 0i32, 0i32, 65i32, 0i32) is .None
+    assert st.active_screen == .Qio
+
+    // Breaking each transmitter removes it and returns its exact item key.
+    let d_cab: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 0i32, 65i32, 0i32)
+    assert d_cab.len() == 1u64 && d_cab[0u64].0 == recipe_mek_key("basic_universal_cable") && d_cab[0u64].1 == 1i64
+    let d_res: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 5i32, 65i32, 0i32)
+    assert d_res.len() == 1u64 && d_res[0u64].0 == recipe_mek_key("restrictive_transporter") && d_res[0u64].1 == 1i64
+    let d_div: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 6i32, 65i32, 0i32)
+    assert d_div.len() == 1u64 && d_div[0u64].0 == recipe_mek_key("diversion_transporter") && d_div[0u64].1 == 1i64
+    assert TransmitterGrid.node_count(st.transmitters) == 4u32
+
+    // Breaking QIO dashboard, fission port, dynamic tank, and energy cubes returns exact keys.
+    let d_qio: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 9i32, 64i32, 0i32)
+    assert d_qio.len() == 1u64 && d_qio[0u64].0 == recipe_mek_key("qio_dashboard") && d_qio[0u64].1 == 1i64
+    assert st.active_screen == .None
+    assert st.qio_arrays.len() == 0u64
+
+    let d_fis: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 8i32, 64i32, 0i32)
+    assert d_fis.len() == 1u64 && d_fis[0u64].0 == recipe_mekgen_key("fission_reactor_port") && d_fis[0u64].1 == 1i64
+    assert st.multiblocks.fissions.len() == 0u64
+
+    let d_dt: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 7i32, 64i32, 0i32)
+    assert d_dt.len() == 1u64 && d_dt[0u64].0 == recipe_mek_key("dynamic_tank") && d_dt[0u64].1 == 1i64
+    assert st.multiblocks.tanks.len() == 0u64
+
+    let d_ec: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 5i32, 64i32, 0i32)
+    assert d_ec.len() == 1u64 && d_ec[0u64].0 == recipe_mek_key("ultimate_energy_cube") && d_ec[0u64].1 == 1i64
+    assert find_machine_at(st, 5i32, 64i32, 0i32) is .None
+}
+
+test "mek_mod_hooks_playable_lifecycle_place_open_insert_tick_save_load_break" {
+    let st: MekModState = MekModState.new()
+    let k_iron: u64 = recipe_mc_key("iron_ingot")
+    let k_redstone: u64 = recipe_mc_key("redstone")
+    let k_raw_iron: u64 = recipe_mc_key("raw_iron")
+    let k_alloy: u64 = recipe_mek_key("alloy_infused")
+    let k_dust_iron: u64 = recipe_mek_key("dust_iron")
+
+    // 1. Place Metallurgic Infuser, Enrichment Chamber, Basic Energy Cube, Dynamic Tank, and a cable.
+    assert on_block_place(mut st, "metallurgic_infuser", 0i32, 10i32, 64i32, 10i32)
+    assert on_block_place(mut st, "enrichment_chamber", 0i32, 12i32, 64i32, 10i32)
+    assert on_block_place(mut st, "basic_energy_cube", 0i32, 14i32, 64i32, 10i32)
+    assert on_block_place(mut st, "dynamic_tank", 0i32, 16i32, 64i32, 10i32)
+    assert on_block_place(mut st, "basic_universal_cable", 0i32, 11i32, 64i32, 10i32)
+    assert craft.RecipeIndex.recipe_count(st.recipes) == MEK_RECIPE_COUNT_CORE_TOTAL
+
+    // 2. Open Metallurgic Infuser and insert iron_ingot (x2) + redstone (x2) + power.
+    assert on_block_interact(mut st, 0i32, 10i32, 64i32, 10i32) == .Some(.MetallurgicInfuser)
+    assert insert_machine_item(mut st, 10i32, 64i32, 10i32, k_iron, 2i64) == 2i64
+    assert insert_machine_item(mut st, 10i32, 64i32, 10i32, k_redstone, 2i64) == 2i64
+    assert insert_block_energy(mut st, 0i32, 10i32, 64i32, 10i32, 16_000i64) == 16_000i64
+
+    // Verify redstone routed into extra/infusion slot (1) and iron_ingot into primary slot (0).
+    let .Some(inf_idx) = find_machine_at(st, 10i32, 64i32, 10i32) else { assert false; return }
+    assert resource.Inventory.get(st.machines.input_inv[inf_idx], 0u64).key.bits == k_iron
+    assert resource.Inventory.get(st.machines.input_inv[inf_idx], 1u64).key.bits == k_redstone
+
+    // Render Metallurgic Infuser centered via render_machine_screen_gui.
+    let _inf_ctx: ui.UiContext = mmh_test_assert_centered_screen(
+        mut st,
+        .MetallurgicInfuser,
+        "mod:mekanism/mek_machine_panel",
+        640i32,
+        360i32,
+    )
+
+    // 3. Insert raw_iron (x3 -> 4 dust_iron in real Mekanism 290-recipe pack) + power into Enrichment Chamber.
+    assert insert_machine_item(mut st, 12i32, 64i32, 10i32, k_raw_iron, 3i64) == 3i64
+    assert insert_block_energy(mut st, 0i32, 12i32, 64i32, 10i32, 16_000i64) == 16_000i64
+    assert insert_block_energy(mut st, 0i32, 14i32, 64i32, 10i32, 1_600i64) == 1_600i64
+    assert insert_block_fluid(mut st, 0i32, 16i32, 64i32, 10i32, FLUID_WATER, 2_500i64) == 2_500i64
+
+    // 4. Tick 100 ticks (mid-operation for both 200-tick recipes), checking redstone conversion.
+    let t: u32 = 0u32
+    while t < 100u32 {
+        on_server_tick(mut st)
+        t += 1u32
+    }
+    assert st.machines.chem_in_key[inf_idx] == chemical_key(CHEM_REDSTONE).bits
+    assert st.machines.chem_in_mb[inf_idx] == 20i64
+    assert st.machines.lanes[inf_idx].progress[0u64] == 100i32
+    assert st.machines.lanes[inf_idx].duration[0u64] == 200i32
+
+    // Keep the Dynamic Tank screen open across the MKSV1 save/load roundtrip.
+    assert on_block_interact(mut st, 0i32, 16i32, 64i32, 10i32) == .Some(.DynamicTank)
+
+    // 5. Save MKSV1, reject tampered payload, and load into a brand-new empty MekModState.
+    let saved: Vec<u8> = on_world_save(mut st)
+    let loaded: MekModState = MekModState.new()
+    let bad: Vec<u8> = Vec.with_capacity<u8>(saved.len())
+    let bi: u64 = 0u64
+    while bi < saved.len() {
+        bad.push(saved[bi])
+        bi += 1u64
+    }
+    bad[0u64] = bad[0u64] ^ 0xFFu8
+    assert on_world_load(mut loaded, bad.view_of()) is .Err(_)
+    assert MekMachinePool.len(loaded.machines) == 0u64
+
+    let .Ok(summary) = on_world_load(mut loaded, saved.view_of()) else {
+        assert false
+        return
+    }
+    assert summary.tick == 100u64
+    assert summary.machine_count == 3u32
+    assert summary.tank_count == 1u32
+    assert summary.transmitter_count == 1u32
+    assert craft.RecipeIndex.recipe_count(loaded.recipes) == MEK_RECIPE_COUNT_CORE_TOTAL
+    assert MekMbPool.lookup_block(loaded.mb_pool, 0i32, 16i32, 64i32, 10i32).is_some()
+    assert active_screen_id(loaded) == .Some(.DynamicTank)
+    let _dt_ctx: ui.UiContext = mmh_test_assert_centered_screen(
+        mut loaded,
+        .DynamicTank,
+        "mod:mekanism/mek_machine_panel",
+        640i32,
+        360i32,
+    )
+
+    // 6. Tick 100 more ticks on the loaded world to finish both recipes.
+    t = 0u32
+    while t < 100u32 {
+        on_server_tick(mut loaded)
+        t += 1u32
+    }
+    assert loaded.tick == 200u64
+
+    let .Some(inf_after) = find_machine_at(loaded, 10i32, 64i32, 10i32) else { assert false; return }
+    let .Some(enr_after) = find_machine_at(loaded, 12i32, 64i32, 10i32) else { assert false; return }
+    let .Some(ec_after) = find_machine_at(loaded, 14i32, 64i32, 10i32) else { assert false; return }
+    assert resource.Inventory.count_of(loaded.machines.output_inv[inf_after], resource.key_from_bits(k_alloy), false) == 1i64
+    assert resource.Inventory.count_of(loaded.machines.output_inv[enr_after], resource.key_from_bits(k_dust_iron), false) == 4i64
+    assert loaded.machines.energy[ec_after] == 1_600i64
+    assert loaded.machines.energy_cap[ec_after] == energy_cube_cap(.Basic)
+
+    // Extract 1 dust_iron from Enrichment Chamber, leaving 3 to be dropped on break.
+    let (ek, ec): (u64, i64) = extract_machine_output(mut loaded, 12i32, 64i32, 10i32, 1i64)
+    assert ek == k_dust_iron && ec == 1i64
+
+    // Install a speed upgrade and verify swap-remove keeps selected_id tracking the Energy Cube.
+    let upg: UpgradeCounts = UpgradeCounts.none()
+    upg.speed = 2u8
+    MekMachinePool.set_upgrades(mut loaded.machines, inf_after, upg)
+    assert on_block_interact(mut loaded, 0i32, 14i32, 64i32, 10i32) == .Some(.EnergyCube)
+    assert loaded.selected_id == 2u32
+
+    // 7. Break Metallurgic Infuser (index 0): returns machine + 1 alloy_infused + 1 leftover iron_ingot + 2 upgrade_speed.
+    let inf_drops: Vec<(u64, i64)> = on_block_break(mut loaded, 0i32, 10i32, 64i32, 10i32)
+    assert inf_drops.len() == 4u64
+    assert mmh_test_drop_count(inf_drops.view_of(), recipe_mek_key("metallurgic_infuser")) == 1i64
+    assert mmh_test_drop_count(inf_drops.view_of(), k_alloy) == 1i64
+    assert mmh_test_drop_count(inf_drops.view_of(), k_iron) == 1i64
+    assert mmh_test_drop_count(inf_drops.view_of(), recipe_mek_key("upgrade_speed")) == 2i64
+    assert find_machine_at(loaded, 10i32, 64i32, 10i32) is .None
+
+    // Energy Cube swapped into slot 0 and stayed selected on the open screen.
+    assert loaded.active_screen == .Machine
+    assert loaded.selected_id == 0u32
+    assert active_screen_id(loaded) == .Some(.EnergyCube)
+
+    // Break Enrichment Chamber: returns machine + 3 remaining dust_iron.
+    let enr_drops: Vec<(u64, i64)> = on_block_break(mut loaded, 0i32, 12i32, 64i32, 10i32)
+    assert enr_drops.len() == 2u64
+    assert mmh_test_drop_count(enr_drops.view_of(), recipe_mek_key("enrichment_chamber")) == 1i64
+    assert mmh_test_drop_count(enr_drops.view_of(), k_dust_iron) == 3i64
+    assert find_machine_at(loaded, 12i32, 64i32, 10i32) is .None
+
+    // Break the open Energy Cube: closes screen and drops basic_energy_cube.
+    let ec_drops: Vec<(u64, i64)> = on_block_break(mut loaded, 0i32, 14i32, 64i32, 10i32)
+    assert ec_drops.len() == 1u64
+    assert ec_drops[0u64].0 == recipe_mek_key("basic_energy_cube") && ec_drops[0u64].1 == 1i64
+    assert loaded.active_screen == .None
+    assert MekMachinePool.len(loaded.machines) == 0u64
+}
+
+test "mek_mod_hooks_energy_cube_side_config_preserves_tag_and_zero_alloc_tick" {
+    let st: MekModState = MekModState.new()
+    assert on_block_place(mut st, "basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    assert on_block_place(mut st, "basic_smelting_factory", 0i32, 2i32, 64i32, 0i32)
+    assert on_block_place(mut st, "metallurgic_infuser", 0i32, 4i32, 64i32, 0i32)
+
+    // Cycling side config via the Energy Cube UI preserves its EnergyCube identity.
+    assert on_block_interact(mut st, 0i32, 0i32, 64i32, 0i32) == .Some(.EnergyCube)
+    mmh_test_click_node(mut st, "mod:mekanism/mek_machine_side_tab")
+    assert st.ui.machine_side_config_open
+    mmh_test_click_node(mut st, "mod:mekanism/mek_machine_sides_top")
+    assert get_side_mode(st.machines.side_cfg[0u64], 0u8) != .None
+    assert active_screen_id(st) == .Some(.EnergyCube)
+
+    // Factory opens .Factory screen and drops basic_smelting_factory.
+    assert on_block_interact(mut st, 0i32, 2i32, 64i32, 0i32) is .None
+    assert st.active_screen == .Factory
+    let fac_drops: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 2i32, 64i32, 0i32)
+    assert fac_drops.len() == 1u64 && fac_drops[0u64].0 == recipe_mek_key("basic_smelting_factory")
+    assert st.active_screen == .None
+
+    // Steady-state tick with live placed machines stays allocation-free.
+    assert insert_machine_item(mut st, 4i32, 64i32, 0i32, recipe_mc_key("iron_ingot"), 2i64) == 2i64
+    assert insert_machine_item(mut st, 4i32, 64i32, 0i32, recipe_mc_key("redstone"), 2i64) == 2i64
+    assert insert_block_energy(mut st, 0i32, 4i32, 64i32, 0i32, 16_000i64) == 16_000i64
+    on_server_tick(mut st)
+    mmh_test_server_tick_budget(mut st)
+
+    // Breaking Energy Cube after side-config edit still drops basic_energy_cube.
+    let ec_drops: Vec<(u64, i64)> = on_block_break(mut st, 0i32, 0i32, 64i32, 0i32)
+    assert ec_drops.len() == 1u64 && ec_drops[0u64].0 == recipe_mek_key("basic_energy_cube")
+}
+
+test "mek_mod_hooks_edge_cases_valves_qio_drives_chemicals_and_swap_selection" {
+    let st: MekModState = MekModState.new()
+
+    // Dynamic tank vs dynamic valve survive MKSV1 with distinct drop keys and swap-remove selection.
+    assert on_block_place(mut st, "dynamic_tank", 0i32, 0i32, 64i32, 0i32)
+    assert on_block_place(mut st, "dynamic_valve", 0i32, 1i32, 64i32, 0i32)
+    assert insert_block_chemical(mut st, 0i32, 1i32, 64i32, 0i32, CHEM_OXYGEN, 500i64) == 500i64
+    assert on_block_interact(mut st, 0i32, 1i32, 64i32, 0i32) == .Some(.DynamicTank)
+
+    // Fission casing and logic adapter drop keys.
+    assert on_block_place(mut st, "mekanismgenerators:fission_reactor_casing", 0i32, 3i32, 64i32, 0i32)
+    assert on_block_place(mut st, "fission_reactor_logic_adapter", 0i32, 4i32, 64i32, 0i32)
+
+    // QIO drive array bound to a frequency drops array + all slotted drives on break.
+    assert on_block_place(mut st, "qio_drive_array", 0i32, 6i32, 64i32, 0i32)
+    let freq: QioFreqKey = QioFreqKey.public(qio_hash_name("Storage"))
+    let _fi: u64 = QioManager.get_or_create_freq(mut st.qio, freq)
+    let _bound: bool = QioManager.bind_drive_array(mut st.qio, mut st.qio_arrays[0u64], freq)
+    let d0: storage.StorageDisk = qio_new_drive(.Base, 1u64, 10u64)
+    let d1: storage.StorageDisk = qio_new_drive(.Supermassive, 1u64, 11u64)
+    assert QioManager.array_insert_drive(mut st.qio, mut st.qio_arrays[0u64], 0u64, .Base, move d0)
+    assert QioManager.array_insert_drive(mut st.qio, mut st.qio_arrays[0u64], 1u64, .Supermassive, move d1)
+
+    // Chemical infuser dual-tank spill, combiner secondary overflow, and creative energy cube.
+    assert on_block_place(mut st, "chemical_infuser", 0i32, 8i32, 64i32, 0i32)
+    assert insert_block_chemical(mut st, 0i32, 8i32, 64i32, 0i32, CHEM_HYDROGEN, 100i64) == 100i64
+    assert insert_block_chemical(mut st, 0i32, 8i32, 64i32, 0i32, CHEM_CHLORINE, 200i64) == 200i64
+    let .Some(ci_idx) = find_machine_at(st, 8i32, 64i32, 0i32) else { assert false; return }
+    assert st.machines.chem_in_key[ci_idx] == chemical_key(CHEM_HYDROGEN).bits
+    assert st.machines.chem_in2_key[ci_idx] == chemical_key(CHEM_CHLORINE).bits
+
+    assert on_block_place(mut st, "combiner", 0i32, 9i32, 64i32, 0i32)
+    assert insert_machine_item(mut st, 9i32, 64i32, 0i32, recipe_mc_key("raw_iron"), 8i64) == 8i64
+    assert insert_machine_item(mut st, 9i32, 64i32, 0i32, recipe_mc_key("cobblestone"), 1i64) == 1i64
+
+    // Mismatched infusion chemical buffer preserves redstone in extra slot without consuming it.
+    assert on_block_place(mut st, "metallurgic_infuser", 0i32, 10i32, 64i32, 0i32)
+    assert insert_block_chemical(mut st, 0i32, 10i32, 64i32, 0i32, CHEM_CARBON, 10i64) == 10i64
+    assert insert_machine_item_at(mut st, 10i32, 64i32, 0i32, 1u64, recipe_mc_key("redstone"), 1i64) == 1i64
+    assert on_block_place(mut st, "creative_energy_cube", 0i32, 11i32, 64i32, 0i32)
+    let .Some(cre_idx) = find_machine_at(st, 11i32, 64i32, 0i32) else { assert false; return }
+    st.machines.energy[cre_idx] = 0i64
+    on_server_tick(mut st)
+    assert st.machines.energy[cre_idx] == resource.I64_MAX
+    let .Some(mi_idx) = find_machine_at(st, 10i32, 64i32, 0i32) else { assert false; return }
+    assert resource.Inventory.get(st.machines.input_inv[mi_idx], 1u64).amount == 1i64
+
+    // Save/load MKSV1 and confirm dynamic_valve flag + swap-remove tracking + QIO drive drops.
+    let blob: Vec<u8> = on_world_save(mut st)
+    let loaded: MekModState = MekModState.new()
+    assert on_world_load(mut loaded, blob.view_of()) is .Ok(_)
+    assert active_screen_id(loaded) == .Some(.DynamicTank)
+
+    // Break tank 0 (dynamic_tank) while tank 1 (dynamic_valve) is open.
+    let d_tank: Vec<(u64, i64)> = on_block_break(mut loaded, 0i32, 0i32, 64i32, 0i32)
+    assert d_tank.len() == 1u64 && d_tank[0u64].0 == recipe_mek_key("dynamic_tank")
+    assert active_screen_id(loaded) == .Some(.DynamicTank)
+    let d_valve: Vec<(u64, i64)> = on_block_break(mut loaded, 0i32, 1i32, 64i32, 0i32)
+    assert d_valve.len() == 1u64 && d_valve[0u64].0 == recipe_mek_key("dynamic_valve")
+    assert loaded.active_screen == .None
+
+    let d_cas: Vec<(u64, i64)> = on_block_break(mut loaded, 0i32, 3i32, 64i32, 0i32)
+    assert d_cas.len() == 1u64 && d_cas[0u64].0 == recipe_mekgen_key("fission_reactor_casing")
+    let d_log: Vec<(u64, i64)> = on_block_break(mut loaded, 0i32, 4i32, 64i32, 0i32)
+    assert d_log.len() == 1u64 && d_log[0u64].0 == recipe_mekgen_key("fission_reactor_logic_adapter")
+
+    let d_arr: Vec<(u64, i64)> = on_block_break(mut loaded, 0i32, 6i32, 64i32, 0i32)
+    assert d_arr.len() == 3u64
+    assert mmh_test_drop_count(d_arr.view_of(), recipe_mek_key("qio_drive_array")) == 1i64
+    assert mmh_test_drop_count(d_arr.view_of(), recipe_mek_key("qio_drive_base")) == 1i64
+    assert mmh_test_drop_count(d_arr.view_of(), recipe_mek_key("qio_drive_supermassive")) == 1i64
+    assert loaded.qio_arrays.len() == 0u64
+
+    let d_comb: Vec<(u64, i64)> = on_block_break(mut loaded, 0i32, 9i32, 64i32, 0i32)
+    assert mmh_test_drop_count(d_comb.view_of(), recipe_mek_key("combiner")) == 1i64
+    assert mmh_test_drop_count(d_comb.view_of(), recipe_mc_key("raw_iron")) == 8i64
+    assert mmh_test_drop_count(d_comb.view_of(), recipe_mc_key("cobblestone")) == 1i64
+}

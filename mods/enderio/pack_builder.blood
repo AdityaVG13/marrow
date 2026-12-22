@@ -1,0 +1,265 @@
+namespace enderio
+
+// Standalone, vanilla-safe companion `.clot` builder for Ender IO, mirroring
+// `laserio.build_laserio_mcnt_clot()`. Mount the returned `.clot` in slot 0
+// ahead of `enderio_assets.clot` on both Minecraft `1.21.1` and `26.1.2`.
+//
+// Design rules:
+// - Never copy or shadow upstream PNG textures or `lang/en_us.json` (nor
+//   `SECT_LOCALIZATION` / `MLOC`, which `marrow import-assets enderio` builds
+//   directly from upstream `en_us.json`).
+// - Override only blockstates and models that reference non-vanilla loaders
+//   (`neoforge:composite`, `endercore:modloaded`, `enderio:conduit`,
+//   `enderio:facades_item`), `builtin/entity` renderers, upstream `powered`
+//   vs `ContentBridge` `lit` state properties, or `defs.blood` path aliases
+//   (`slice_n_splice`, `empty_soul_vial`, `filled_soul_vial`).
+// - Generate `26.1.2` `assets/enderio/items/<id>.json` wrappers directly from
+//   `build_enderio_content_pack()` `TBL_ITEM` so every registered item stays
+//   in sync with `defs.blood` automatically.
+// - Keep `mods/enderio/package.blood` at `caps: []` and prefix all private
+//   items `epb_` / `EPB_`.
+
+priv const EPB_MOD_VERSION: str = "0.1.0"
+priv const EPB_SIDE_BOTH: u8 = 2u8
+
+// Matches `mods/enderio/marrow.blood`: caps [.Machine, .Hud, .Net].
+priv const EPB_MOD_CAPS: u64 = (1u64 << 8u64) | (1u64 << 4u64) | (1u64 << 6u64)
+
+priv const EPB_PACK_MCMETA: str = "{\"pack\":{\"description\":\"Ender IO (Marrow)\",\"pack_format\":34}}"
+
+// Empty vanilla block model for conduits: renders zero baked quads so live
+// 4-in-1 3D tubes drawn by `conduit_mesh.blood` in `HOOK_WORLD_RENDER_INSTANCED`
+// replace the block without triggering an unknown `"enderio:conduit"` loader.
+priv const EPB_CONDUIT_EMPTY_MODEL: str = "{\"textures\":{\"particle\":\"enderio:block/conduit_connector\"},\"elements\":[]}"
+priv const EPB_CONDUIT_BLOCKSTATE: str = "{\"variants\":{\"\":{\"model\":\"enderio:block/conduit_empty\"}}}"
+
+// Vanilla multipart blockstate for `powered_spawner`. Upstream `powered_spawner`
+// and `powered_spawner_active` models are `neoforge:composite` wrapping
+// `soul_machine_frame`, `powered_spawner_front` (a UV-packed 3D bar mesh), and
+// `io_overlay`. Combining `soul_machine_frame` with `powered_spawner_front` /
+// `powered_spawner_front_on` via vanilla `multipart` preserves the real 3D cage
+// and active bars with zero custom loaders.
+priv const EPB_POWERED_SPAWNER_BLOCKSTATE: str = "{\"multipart\":[{\"when\":{\"facing\":\"north\"},\"apply\":{\"model\":\"enderio:block/soul_machine_frame\"}},{\"when\":{\"facing\":\"east\"},\"apply\":{\"model\":\"enderio:block/soul_machine_frame\",\"y\":90}},{\"when\":{\"facing\":\"south\"},\"apply\":{\"model\":\"enderio:block/soul_machine_frame\",\"y\":180}},{\"when\":{\"facing\":\"west\"},\"apply\":{\"model\":\"enderio:block/soul_machine_frame\",\"y\":270}},{\"when\":{\"facing\":\"north\",\"lit\":\"false\"},\"apply\":{\"model\":\"enderio:block/powered_spawner_front\"}},{\"when\":{\"facing\":\"east\",\"lit\":\"false\"},\"apply\":{\"model\":\"enderio:block/powered_spawner_front\",\"y\":90}},{\"when\":{\"facing\":\"south\",\"lit\":\"false\"},\"apply\":{\"model\":\"enderio:block/powered_spawner_front\",\"y\":180}},{\"when\":{\"facing\":\"west\",\"lit\":\"false\"},\"apply\":{\"model\":\"enderio:block/powered_spawner_front\",\"y\":270}},{\"when\":{\"facing\":\"north\",\"lit\":\"true\"},\"apply\":{\"model\":\"enderio:block/powered_spawner_front_on\"}},{\"when\":{\"facing\":\"east\",\"lit\":\"true\"},\"apply\":{\"model\":\"enderio:block/powered_spawner_front_on\",\"y\":90}},{\"when\":{\"facing\":\"south\",\"lit\":\"true\"},\"apply\":{\"model\":\"enderio:block/powered_spawner_front_on\",\"y\":180}},{\"when\":{\"facing\":\"west\",\"lit\":\"true\"},\"apply\":{\"model\":\"enderio:block/powered_spawner_front_on\",\"y\":270}}]}"
+
+priv const EPB_ENCHANTER_MODEL: str = "{\"parent\":\"enderio:block/dialing_device\",\"textures\":{\"button\":\"enderio:block/dark_steel_pressure_plate\",\"particle\":\"enderio:block/dark_steel_pressure_plate\"}}"
+
+priv fn epb_finish_utf8(move b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+priv fn epb_add_parent_asset(mut clot: pack.ClotBuilder, asset_path: str, parent_model: str) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(parent_model.len() + 16u64)
+    b.push_str("{\"parent\":\"")
+    b.push_str(parent_model)
+    b.push_str("\"}")
+    let body: str = epb_finish_utf8(move b)
+    clot.add_asset(asset_path, body)
+}
+
+priv fn epb_push_variant_entry(
+    mut b: std.bytes.Bytes,
+    key: str,
+    model: str,
+    y_suffix: str,
+    comma: bool,
+) {
+    b.push_str("\"")
+    b.push_str(key)
+    b.push_str("\":{\"model\":\"")
+    b.push_str(model)
+    b.push_str("\"")
+    b.push_str(y_suffix)
+    if comma {
+        b.push_str("},")
+    } else {
+        b.push_str("}")
+    }
+}
+
+priv fn epb_add_facing_lit_blockstate(
+    mut clot: pack.ClotBuilder,
+    block_id: str,
+    idle_model: str,
+    lit_model: str,
+) {
+    let path_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(block_id.len() + 36u64)
+    path_b.push_str("assets/enderio/blockstates/")
+    path_b.push_str(block_id)
+    path_b.push_str(".json")
+    let path: str = epb_finish_utf8(move path_b)
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(640u64)
+    b.push_str("{\"variants\":{")
+    epb_push_variant_entry(mut b, "facing=east,lit=false", idle_model, ",\"y\":90", true)
+    epb_push_variant_entry(mut b, "facing=east,lit=true", lit_model, ",\"y\":90", true)
+    epb_push_variant_entry(mut b, "facing=north,lit=false", idle_model, "", true)
+    epb_push_variant_entry(mut b, "facing=north,lit=true", lit_model, "", true)
+    epb_push_variant_entry(mut b, "facing=south,lit=false", idle_model, ",\"y\":180", true)
+    epb_push_variant_entry(mut b, "facing=south,lit=true", lit_model, ",\"y\":180", true)
+    epb_push_variant_entry(mut b, "facing=west,lit=false", idle_model, ",\"y\":270", true)
+    epb_push_variant_entry(mut b, "facing=west,lit=true", lit_model, ",\"y\":270", false)
+    b.push_str("}}")
+    let body: str = epb_finish_utf8(move b)
+    clot.add_asset(path, body)
+}
+
+priv fn epb_add_facing_blockstate(mut clot: pack.ClotBuilder, block_id: str, model: str) {
+    let path_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(block_id.len() + 36u64)
+    path_b.push_str("assets/enderio/blockstates/")
+    path_b.push_str(block_id)
+    path_b.push_str(".json")
+    let path: str = epb_finish_utf8(move path_b)
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64)
+    b.push_str("{\"variants\":{")
+    epb_push_variant_entry(mut b, "facing=east", model, ",\"y\":90", true)
+    epb_push_variant_entry(mut b, "facing=north", model, "", true)
+    epb_push_variant_entry(mut b, "facing=south", model, ",\"y\":180", true)
+    epb_push_variant_entry(mut b, "facing=west", model, ",\"y\":270", false)
+    b.push_str("}}")
+    let body: str = epb_finish_utf8(move b)
+    clot.add_asset(path, body)
+}
+
+priv fn epb_add_machine_blockstates(mut clot: pack.ClotBuilder) {
+    // Core 6 machines: strip `neoforge:composite` `*_combined` wrappers and map
+    // `ContentBridge`'s `facing` + `lit` properties onto verified vanilla base models.
+    epb_add_facing_lit_blockstate(mut clot, "alloy_smelter", "enderio:block/alloy_smelter", "enderio:block/alloy_smelter_active")
+    epb_add_facing_lit_blockstate(mut clot, "sag_mill", "enderio:block/sag_mill", "enderio:block/sag_mill_active")
+    epb_add_facing_lit_blockstate(mut clot, "stirling_generator", "enderio:block/stirling_generator", "enderio:block/stirling_generator_active")
+    epb_add_facing_lit_blockstate(mut clot, "slice_and_splice", "enderio:block/slice_and_splice", "enderio:block/slice_and_splice_active")
+    // `defs.blood` registers `slice_n_splice`; point it at upstream's `slice_and_splice` cube.
+    epb_add_facing_lit_blockstate(mut clot, "slice_n_splice", "enderio:block/slice_and_splice", "enderio:block/slice_and_splice_active")
+    epb_add_facing_lit_blockstate(mut clot, "soul_binder", "enderio:block/soul_binder", "enderio:block/soul_binder_active")
+    clot.add_asset("assets/enderio/blockstates/powered_spawner.json", EPB_POWERED_SPAWNER_BLOCKSTATE)
+
+    // Remaining registered machines whose upstream blockstates point at `*_combined`.
+    // Upstream `wired_charger` ships no `_active` model, so both `lit` states share the base cube.
+    epb_add_facing_lit_blockstate(mut clot, "wired_charger", "enderio:block/wired_charger", "enderio:block/wired_charger")
+    epb_add_facing_blockstate(mut clot, "crafter", "enderio:block/crafter")
+    epb_add_facing_lit_blockstate(mut clot, "painting_machine", "enderio:block/painting_machine", "enderio:block/painting_machine_active")
+    epb_add_facing_lit_blockstate(mut clot, "impulse_hopper", "enderio:block/impulse_hopper", "enderio:block/impulse_hopper_active")
+    epb_add_facing_blockstate(mut clot, "enchanter", "enderio:block/enchanter")
+}
+
+priv fn epb_add_conduit_and_model_overrides(mut clot: pack.ClotBuilder) {
+    // Invisible conduit block model + both upstream (`conduit`) and `defs.blood` (`conduit_bundle`) blockstates.
+    clot.add_asset("assets/enderio/models/block/conduit_empty.json", EPB_CONDUIT_EMPTY_MODEL)
+    epb_add_parent_asset(mut clot, "assets/enderio/models/block/conduit.json", "enderio:block/conduit_empty")
+    clot.add_asset("assets/enderio/blockstates/conduit.json", EPB_CONDUIT_BLOCKSTATE)
+    clot.add_asset("assets/enderio/blockstates/conduit_bundle.json", EPB_CONDUIT_BLOCKSTATE)
+
+    // Block models that use `neoforge:composite` or `endercore:modloaded` in upstream 8.2.
+    epb_add_parent_asset(mut clot, "assets/enderio/models/block/powered_spawner.json", "enderio:block/soul_machine_frame")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/block/powered_spawner_active.json", "enderio:block/soul_machine_frame")
+    clot.add_asset("assets/enderio/models/block/enchanter.json", EPB_ENCHANTER_MODEL)
+    epb_add_parent_asset(mut clot, "assets/enderio/models/block/fluid_tank.json", "enderio:block/fluid_tank_body")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/block/pressurized_fluid_tank.json", "enderio:block/pressurized_fluid_tank_body")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/block/basic_capacitor_bank.json", "enderio:block/basic_capacitor_bank_part")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/block/advanced_capacitor_bank.json", "enderio:block/advanced_capacitor_bank_part")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/block/vibrant_capacitor_bank.json", "enderio:block/vibrant_capacitor_bank_part")
+
+    // Item model aliases and loader-free overrides (`builtin/entity` tanks, `enderio:facades_item`).
+    epb_add_parent_asset(mut clot, "assets/enderio/models/item/slice_n_splice.json", "enderio:block/slice_and_splice")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/item/fluid_tank.json", "enderio:block/fluid_tank_body")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/item/pressurized_fluid_tank.json", "enderio:block/pressurized_fluid_tank_body")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/item/conduit_facade.json", "enderio:block/conduit_facade")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/item/hardened_conduit_facade.json", "enderio:block/hardened_conduit_facade")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/item/transparent_conduit_facade.json", "enderio:block/transparent_conduit_facade")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/item/transparent_hardened_conduit_facade.json", "enderio:block/transparent_hardened_conduit_facade")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/item/empty_soul_vial.json", "enderio:item/soul_vial")
+    epb_add_parent_asset(mut clot, "assets/enderio/models/item/filled_soul_vial.json", "enderio:item/soul_vial_filled")
+}
+
+priv fn epb_add_client_item_def(
+    mut clot: pack.ClotBuilder,
+    item_path: [u8],
+    is_block_item: bool,
+) {
+    let path_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(item_path.len() + 32u64)
+    path_b.push_str("assets/enderio/items/")
+    path_b.push_bytes(item_path)
+    path_b.push_str(".json")
+    let asset_path: str = epb_finish_utf8(move path_b)
+
+    let body_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(item_path.len() + 64u64)
+    body_b.push_str("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"enderio:")
+    if is_block_item {
+        body_b.push_str("block/")
+        if std.bytes.eq(item_path, "slice_n_splice") {
+            body_b.push_str("slice_and_splice")
+        } else {
+            body_b.push_bytes(item_path)
+        }
+    } else {
+        body_b.push_str("item/")
+        body_b.push_bytes(item_path)
+    }
+    body_b.push_str("\"}}")
+    let body: str = epb_finish_utf8(move body_b)
+    clot.add_asset(asset_path, body)
+}
+
+priv fn epb_add_client_item_defs_from_mcnt(mut clot: pack.ClotBuilder, mcnt: [u8]) {
+    let count: u32 = content.count_of(mcnt, content.TBL_ITEM)
+    let i: u32 = 0u32
+    while i < count {
+        match content.item_at(mcnt, i) {
+            .Some(item) => {
+                let full: [u8] = content.read_str(mcnt, item.name_off, item.name_len)
+                // Expected prefix is `"enderio:"` (8 bytes).
+                if full.len() > 8u64 && std.bytes.eq(full[0u64..8u64], "enderio:") {
+                    let rel: [u8] = full[8u64..full.len()]
+                    let is_blk: bool = item.category == content.ITEM_BLOCK_ITEM
+                    epb_add_client_item_def(mut clot, rel, is_blk)
+                }
+            },
+            .None => {},
+        }
+        i += 1u32
+    }
+}
+
+/// Builds a deterministic, BLAKE3-256-sealed companion `.clot` for Ender IO ready
+/// to mount in slot 0 ahead of `enderio_assets.clot` on Minecraft `1.21.1` and `26.1.2`.
+///
+/// Embeds the compiled `MCNT` (and any trailing `MSHP`) content blob from
+/// `build_enderio_content_pack()` into `SECT_CONTENT_DEFS`, a valid `pack.mcmeta`
+/// (`pack_format: 34`), vanilla-safe machine blockstates overriding upstream
+/// `neoforge:composite` `*_combined.json` entries (using `facing` and `lit` to
+/// match `ContentBridge`), invisible `conduit` and `conduit_bundle` blockstates
+/// backed by `conduit_empty.json`, loader-free model overrides for `powered_spawner`,
+/// `enchanter`, fluid tanks, capacitor banks, conduit facades, and `defs.blood`
+/// name aliases, and `26.1.2` `assets/enderio/items/<id>.json` definitions for
+/// every registered item in `TBL_ITEM`.
+///
+/// Zero upstream textures or `lang/en_us.json` files are included so the mounted
+/// `enderio_assets.clot` continues supplying all real Unlicense/CC0 PNGs and
+/// compiled localization without shadowing. Note: fluid buckets and legacy item
+/// IDs not yet mapped to vanilla models still rely on upstream `models/item/*.json`.
+pub fn build_enderio_mcnt_clot() -> Vec<u8> {
+    let mcnt: Vec<u8> = build_enderio_content_pack()
+    let mcnt_view: [u8] = mcnt.view_of()
+
+    let clot: pack.ClotBuilder = pack.ClotBuilder.new()
+    let hooks: u64 = wire.HOOK_SERVER_TICK
+        | wire.HOOK_CLIENT_TICK
+        | wire.HOOK_HUD_2D
+        | wire.HOOK_WORLD_RENDER_INSTANCED
+    let _: u32 = clot.add_mod(EIO_MOD_ID, EPB_MOD_VERSION, EPB_SIDE_BOTH, EPB_MOD_CAPS, hooks)
+    let topo: [u16; 1] = [0u16]
+    clot.set_topo_order(topo)
+
+    clot.add_asset("pack.mcmeta", EPB_PACK_MCMETA)
+    epb_add_machine_blockstates(mut clot)
+    epb_add_conduit_and_model_overrides(mut clot)
+    epb_add_client_item_defs_from_mcnt(mut clot, mcnt_view)
+
+    let elem_count: u32 = EIO_BLOCK_COUNT + EIO_ITEM_COUNT + EIO_FLUID_COUNT
+    clot.set_section_bytes(pack.SECT_CONTENT_DEFS, elem_count, mcnt_view)
+    clot.finish()
+}

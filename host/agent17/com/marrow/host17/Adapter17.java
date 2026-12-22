@@ -43,10 +43,25 @@ public final class Adapter17 implements MarrowBridge.Dispatcher, MarrowBridge17.
     private int prevButtons, readyFrames, lastFrameFog;
     private long frameIdx, serverTick, lastFrameNs, lastWorldFrame;
 
+    /** Pluggable item-to-registry-ID resolver (defaults to 1.7.10 {@code adb.e} / {@code cw.c}). */
+    public interface ItemIdLookup {
+        String idOf(Object item);
+    }
+
     // Telemetry exposed for self-tests.
     public int lastMoveFlags, lastBotKeys;
     public float lastBotYaw, lastBotPitch;
     public boolean quitRequested;
+    public long lastHeldItemHash;
+    public int lastHeldItemCount;
+    public int lastClickedFace = -1;
+    public int lastInteractFlags;
+    public boolean lastInteractCancelled;
+
+    private volatile ItemIdLookup itemIdLookup;
+    private volatile Object itemRegistry;
+    private volatile Method mItemRegName;
+    private volatile boolean itemRegResolved;
 
     // Cached 1.7.10 reflection handles.
     private Field fWidth, fHeight, fWorld, fPlayer, fViewEntity, fScreen, fOptions, fTimer, fFbo, fInGameFocus, fResMgr;
@@ -413,10 +428,71 @@ public final class Adapter17 implements MarrowBridge.Dispatcher, MarrowBridge17.
         applyOut(rt.dispatchIfActive(HOOK_COMMAND_EXEC));
     }
 
+    public void setItemIdLookupForTest(ItemIdLookup lookup) {
+        this.itemIdLookup = lookup;
+    }
+
+    public static boolean isInteractCancelled(int flags) {
+        return (flags & (OUT_CANCEL_EVENT | OUT_CANCEL_INTERACT)) != 0;
+    }
+
+    public static String normalizeResourceId(String id) {
+        if (id == null || id.isEmpty()) {
+            return null;
+        }
+        return id.indexOf(':') < 0 ? ("minecraft:" + id) : id;
+    }
+
+    @Override
+    public int onBlockInteract(Object player, Object world, Object stack, int x, int y, int z, int face) {
+        int defId = readProxyBlockDefId(world, x, y, z);
+        return onBlockInteract(defId, world, new int[] { x, y, z }, player, stack, face);
+    }
+
+    public int onBlockInteract(int defId, Object level, Object pos, Object player, Object stack, int face) {
+        int validFace = (face >= 0 && face <= 5) ? face : -1;
+        int faceBits = validFace >= 0 ? validFace : 0;
+        boolean sneaking = isSneaking(player);
+        int interactFlags = sneaking ? INTERACT_FLAG_SNEAKING : 0;
+
+        syncHeldItem(player, stack);
+        rt.frame.putInt(HF_CLICKED_FACE, validFace);
+        rt.frame.put(HF_TARGET_BLOCK_FACE, (byte) (validFace >= 0 ? validFace : FACE_NONE));
+        rt.frame.putInt(HF_INTERACT_FLAGS, interactFlags);
+        lastClickedFace = validFace;
+        lastInteractFlags = interactFlags;
+
+        long pos64 = packPosArray(pos);
+        int pid = entityId(player) & 0xFF;
+        int dim = readWorldDimId(level) & 7;
+        int mods = pid | (faceBits << 8) | (sneaking ? (1 << 12) : 0) | (dim << 13);
+        rt.pushEvent(EV_BLOCK_INTERACT, mods, (int) pos64, (int) (pos64 >>> 32), defId);
+
+        if ((rt.frame.getLong(OFF_ACTIVE_HOOKS_MASK) & HOOK_BLOCK_INTERACT) == 0L) {
+            lastInteractCancelled = false;
+            return 0;
+        }
+        int cancelMask = OUT_CANCEL_EVENT | OUT_CANCEL_INTERACT;
+        int prevOut = rt.frame.getInt(OFF_OUT_FLAGS);
+        if ((prevOut & cancelMask) != 0) {
+            rt.frame.putInt(OFF_OUT_FLAGS, prevOut & ~cancelMask);
+        }
+        int out = rt.dispatch(HOOK_BLOCK_INTERACT);
+        int postOut = rt.frame.getInt(OFF_OUT_FLAGS);
+        int frameCancel = postOut & cancelMask;
+        if (frameCancel != 0) {
+            rt.frame.putInt(OFF_OUT_FLAGS, postOut & ~frameCancel);
+            out |= frameCancel;
+        }
+        out = applyOut(out);
+        lastInteractCancelled = isInteractCancelled(out);
+        return out;
+    }
+
     @Override
     public int onBlockUse(int defId, Object state, Object level, Object pos, Object player, Object hit, int tag) {
-        int face = (hit instanceof Integer) ? (((Integer) hit).intValue() & 7) : 0;
-        return emitBlock(EV_BLOCK_INTERACT, HOOK_BLOCK_INTERACT, defId, level, pos, player, face);
+        int face = (hit instanceof Integer) ? ((Integer) hit).intValue() : -1;
+        return onBlockInteract(defId, level, pos, player, null, face);
     }
 
     @Override
@@ -430,17 +506,149 @@ public final class Adapter17 implements MarrowBridge.Dispatcher, MarrowBridge17.
     }
 
     private int emitBlock(int kind, long hookBit, int defId, Object level, Object pos, Object player, int face) {
-        long pos64 = 0L;
+        long pos64 = packPosArray(pos);
+        int pid = entityId(player) & 0xFF;
+        int dim = readWorldDimId(level) & 7;
+        rt.pushEvent(kind, pid | ((face & 7) << 8) | (dim << 13), (int) pos64, (int) (pos64 >>> 32), defId);
+        return applyOut(rt.dispatchIfActive(hookBit));
+    }
+
+    private static long packPosArray(Object pos) {
         if (pos instanceof int[]) {
             int[] p = (int[]) pos;
             if (p.length >= 3) {
-                pos64 = packBlockPos(p[0], p[1], p[2]);
+                return packBlockPos(p[0], p[1], p[2]);
             }
         }
-        int pid = entityId(player) & 0xFF;
-        int dim = readWorldDimId(level) & 7;
-        rt.pushEvent(kind, pid | (face << 8) | (dim << 13), (int) pos64, (int) (pos64 >>> 32), defId);
-        return applyOut(rt.dispatchIfActive(hookBit));
+        return 0L;
+    }
+
+    private void syncHeldItem(Object player, Object explicitStack) {
+        int slot = 0;
+        Object stack = explicitStack;
+        if (player != null) {
+            try {
+                Field fInv = findField(player.getClass(), "bm");
+                Object inv = fInv != null ? fInv.get(player) : null;
+                if (inv != null) {
+                    Field fSlot = findField(inv.getClass(), "c");
+                    if (fSlot != null) {
+                        int s = fSlot.getInt(inv);
+                        if (s >= 0 && s <= 8) {
+                            slot = s;
+                        }
+                    }
+                    if (stack == null) {
+                        Method mCur = findMethod0(inv.getClass(), "h");
+                        if (mCur != null) {
+                            stack = mCur.invoke(inv);
+                        }
+                    }
+                }
+                if (stack == null) {
+                    Method mHeld = findMethod0(player.getClass(), "bF");
+                    if (mHeld == null) {
+                        mHeld = findMethod0(player.getClass(), "be");
+                    }
+                    if (mHeld != null) {
+                        stack = mHeld.invoke(player);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        long hash = 0L;
+        int count = 0;
+        if (stack != null) {
+            try {
+                Field fCount = findField(stack.getClass(), "b");
+                int rawCount = fCount != null ? fCount.getInt(stack) : 0;
+                if (rawCount > 0) {
+                    Method mItem = findMethod0(stack.getClass(), "b");
+                    Object item = mItem != null ? mItem.invoke(stack) : null;
+                    if (item != null) {
+                        count = rawCount;
+                        String id = resolveItemId(item);
+                        if (id != null && !id.isEmpty()) {
+                            hash = xxh64(id);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                hash = 0L;
+                count = 0;
+            }
+        }
+        rt.frame.putLong(HF_HELD_ITEM_HASH, hash);
+        rt.frame.putInt(HF_HELD_ITEM_COUNT, count);
+        rt.frame.putInt(HF_HELD_SLOT_FLAGS, slot);
+        lastHeldItemHash = hash;
+        lastHeldItemCount = count;
+    }
+
+    private String resolveItemId(Object item) {
+        if (item == null) {
+            return null;
+        }
+        ItemIdLookup custom = this.itemIdLookup;
+        if (custom != null) {
+            return normalizeResourceId(custom.idOf(item));
+        }
+        try {
+            if (!itemRegResolved) {
+                ClassLoader cl = loader != null ? loader : item.getClass().getClassLoader();
+                if (cl != null) {
+                    Class<?> itemCls = Class.forName("adb", false, cl);
+                    Object reg = itemCls.getField("e").get(null);
+                    if (reg != null) {
+                        this.mItemRegName = reg.getClass().getMethod("c", Object.class);
+                        this.itemRegistry = reg;
+                        this.itemRegResolved = true;
+                    }
+                }
+            }
+            Object reg = this.itemRegistry;
+            Method mName = this.mItemRegName;
+            if (reg != null && mName != null) {
+                Object raw = mName.invoke(reg, item);
+                if (raw instanceof String) {
+                    return normalizeResourceId((String) raw);
+                }
+            }
+        } catch (ClassNotFoundException e) {
+            this.itemRegResolved = true;
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static int readProxyBlockDefId(Object world, int x, int y, int z) {
+        if (world == null) {
+            return 0;
+        }
+        try {
+            Object blk = world.getClass().getMethod("a", int.class, int.class, int.class)
+                .invoke(world, Integer.valueOf(x), Integer.valueOf(y), Integer.valueOf(z));
+            if (blk == null) {
+                return 0;
+            }
+            Field f = findField(blk.getClass(), "marrowDefId");
+            return f != null ? f.getInt(blk) : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static boolean isSneaking(Object player) {
+        if (player == null) {
+            return false;
+        }
+        try {
+            Method m = findMethod0(player.getClass(), "an");
+            return m != null && Boolean.TRUE.equals(m.invoke(player));
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     @Override
@@ -663,6 +871,7 @@ public final class Adapter17 implements MarrowBridge.Dispatcher, MarrowBridge17.
                         rt.frame.putFloat(OFF_PLAYER_FOOD, ((Integer) food).floatValue());
                     }
                 }
+                syncHeldItem(player, null);
             }
         } catch (Throwable ignored) {
         }

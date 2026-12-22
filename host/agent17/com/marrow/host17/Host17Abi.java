@@ -24,6 +24,8 @@ public final class Host17Abi {
     public static final int MC_1_7_10 = 10710;
     public static final int BAKE_ICON_CAP = 256;
     public static final int MAX_ABI_STR_BYTES = 1048576;
+    public static final int MAX_CLOT_SLOTS = 16;
+    public static final int FACE_NONE = 0xFF;
 
     // Host flags (WAVE5_MASTER_ABI 2.2)
     public static final int HOST_FLAG_HEADLESS = 1 << 0;
@@ -35,7 +37,7 @@ public final class Host17Abi {
     public static final int HOST_FLAG_REDUCED_MOTION = 1 << 6;
     public static final int HOST_FLAG_HIGH_CONTRAST = 1 << 7;
 
-    // Out flags (0..10)
+    // Out flags (0..11)
     public static final int OUT_CANCEL_EVENT = 1 << 0;
     public static final int OUT_GRAB_CURSOR = 1 << 1;
     public static final int OUT_UNGRAB_CURSOR = 1 << 2;
@@ -47,6 +49,11 @@ public final class Host17Abi {
     public static final int OUT_MOVEMENT_OVERRIDE = 1 << 8;
     public static final int OUT_BREAK_SPEED_OVERRIDE = 1 << 9;
     public static final int OUT_SET_ANGLES = 1 << 10;
+    public static final int OUT_CANCEL_INTERACT = 1 << 11;
+
+    // Interaction modifier flags (HF_INTERACT_FLAGS)
+    public static final int INTERACT_FLAG_SNEAKING = 1 << 0;
+    public static final int INTERACT_FLAG_OFFHAND = 1 << 1;
 
     // Movement override flags (HF_OUT_MOVE_FLAGS)
     public static final int MOVE_ALLOW_FLIGHT = 1 << 0;
@@ -111,6 +118,12 @@ public final class Host17Abi {
     public static final int HF_BAKE_ICON_COUNT = 0x0D0;
     public static final int HF_BAKE_ICON_CAP = 0x0D2;
     public static final int HF_CFG_GENERATION = 0x0D4;
+    public static final int HF_HELD_ITEM_HASH = 0x0D8;
+    public static final int HF_HELD_ITEM_COUNT = 0x0E0;
+    public static final int HF_CLICKED_FACE = 0x0E4;
+    public static final int HF_PLAYER_INV_ADDR = 0x0E8;
+    public static final int HF_PLAYER_INV_GEN = 0x0F0;
+    public static final int HF_INTERACT_FLAGS = 0x0F4;
 
     // World, Player & Input Snapshot (0x100..0x1FF)
     public static final int OFF_CAM_POS = 0x100;
@@ -166,6 +179,7 @@ public final class Host17Abi {
     public static final int HF_OUT_BREAK_SPEED = 0x3B0;
     public static final int HF_HELD_SLOT_FLAGS = 0x3B4;
     public static final int HF_HELD_STACK = 0x3B8;
+    public static final int HF_HELD_STACK_BYTES = 16;
     public static final int HF_OUT_FOG_RGBA = 0x3C8;
 
     // Telemetry (0x400..0x5FF)

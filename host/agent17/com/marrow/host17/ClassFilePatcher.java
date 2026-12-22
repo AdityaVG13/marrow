@@ -55,6 +55,7 @@ public final class ClassFilePatcher {
 
     public enum Point {
         HEAD,
+        HEAD_VETO,
         TAIL,
         BEFORE_INVOKE,
         AFTER_INVOKE
@@ -64,8 +65,10 @@ public final class ClassFilePatcher {
         public static final Arg ALOAD_0 = new Arg(0x2A, 0);
         public static final Arg ALOAD_1 = new Arg(0x2B, 0);
         public static final Arg ALOAD_2 = new Arg(0x2C, 0);
+        public static final Arg ALOAD_3 = new Arg(0x2D, 0);
         public static final Arg ILOAD_1 = new Arg(0x1B, 0);
         public static final Arg ILOAD_2 = new Arg(0x1C, 0);
+        public static final Arg ILOAD_3 = new Arg(0x1D, 0);
         public static final Arg FLOAD_1 = new Arg(0x23, 0);
         public static final Arg ACONST_NULL = new Arg(0x01, 0);
         public static final Arg FCONST_0 = new Arg(0x0B, 0);
@@ -79,11 +82,30 @@ public final class ClassFilePatcher {
             this.value = value;
         }
 
+        public static Arg aload(int slot) {
+            if (slot < 0 || slot > 255) {
+                throw new IllegalArgumentException("aload slot out of range: " + slot);
+            }
+            return slot <= 3 ? new Arg(0x2A + slot, 0) : new Arg(0x19, slot);
+        }
+
+        public static Arg iload(int slot) {
+            if (slot < 0 || slot > 255) {
+                throw new IllegalArgumentException("iload slot out of range: " + slot);
+            }
+            return slot <= 3 ? new Arg(0x1A + slot, 0) : new Arg(0x15, slot);
+        }
+
         public static Arg intConst(int v) {
             return new Arg(KIND_INT_CONST, v);
         }
 
         void emit(ByteArrayOutputStream out, ConstantPool cp) {
+            if (op == 0x15 || op == 0x19) {
+                out.write(op);
+                out.write(value & 0xFF);
+                return;
+            }
             if (op != KIND_INT_CONST) {
                 out.write(op);
                 return;
@@ -120,6 +142,7 @@ public final class ClassFilePatcher {
         public final String matchDesc;
         public final boolean hasPrevSipush;
         public final int prevSipush;
+        public final boolean vetoReturnTrue;
         public final String targetOwner;
         public final String targetName;
         public final String targetDesc;
@@ -128,7 +151,7 @@ public final class ClassFilePatcher {
         private MethodHook(
                 String methodName, String methodDesc, Point point,
                 String matchOwner, String matchName, String matchDesc,
-                boolean hasPrevSipush, int prevSipush,
+                boolean hasPrevSipush, int prevSipush, boolean vetoReturnTrue,
                 String targetOwner, String targetName, String targetDesc,
                 Arg... args) {
             this.methodName = methodName;
@@ -139,6 +162,7 @@ public final class ClassFilePatcher {
             this.matchDesc = matchDesc;
             this.hasPrevSipush = hasPrevSipush;
             this.prevSipush = prevSipush;
+            this.vetoReturnTrue = vetoReturnTrue;
             this.targetOwner = targetOwner;
             this.targetName = targetName;
             this.targetDesc = targetDesc;
@@ -146,33 +170,42 @@ public final class ClassFilePatcher {
         }
 
         public static MethodHook head(String m, String d, String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.HEAD, null, null, null, false, 0, own, nm, ds, args);
+            return new MethodHook(m, d, Point.HEAD, null, null, null, false, 0, false, own, nm, ds, args);
+        }
+
+        /**
+         * Inserts a {@code HEAD} guard that calls a static boolean/int hook and returns
+         * {@code returnTrueOnVeto} immediately when the hook returns a non-zero value.
+         */
+        public static MethodHook headVeto(
+                String m, String d, String own, String nm, String ds, boolean returnTrueOnVeto, Arg... args) {
+            return new MethodHook(m, d, Point.HEAD_VETO, null, null, null, false, 0, returnTrueOnVeto, own, nm, ds, args);
         }
 
         public static MethodHook tail(String m, String d, String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.TAIL, null, null, null, false, 0, own, nm, ds, args);
+            return new MethodHook(m, d, Point.TAIL, null, null, null, false, 0, false, own, nm, ds, args);
         }
 
         public static MethodHook beforeInvoke(
                 String m, String d, String mo, String mn, String md,
                 String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.BEFORE_INVOKE, mo, mn, md, false, 0, own, nm, ds, args);
+            return new MethodHook(m, d, Point.BEFORE_INVOKE, mo, mn, md, false, 0, false, own, nm, ds, args);
         }
 
         public static MethodHook beforeInvokeWithSipush(
                 String m, String d, String mo, String mn, String md, int sipushVal,
                 String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.BEFORE_INVOKE, mo, mn, md, true, sipushVal, own, nm, ds, args);
+            return new MethodHook(m, d, Point.BEFORE_INVOKE, mo, mn, md, true, sipushVal, false, own, nm, ds, args);
         }
 
         public static MethodHook afterInvoke(
                 String m, String d, String mo, String mn, String md,
                 String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.AFTER_INVOKE, mo, mn, md, false, 0, own, nm, ds, args);
+            return new MethodHook(m, d, Point.AFTER_INVOKE, mo, mn, md, false, 0, false, own, nm, ds, args);
         }
 
         byte[] encodeSnippet(ConstantPool cp) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream(16);
+            ByteArrayOutputStream out = new ByteArrayOutputStream(24);
             for (Arg a : args) {
                 a.emit(out, cp);
             }
@@ -180,6 +213,14 @@ public final class ClassFilePatcher {
             out.write(0xB8);
             out.write((mr >>> 8) & 0xFF);
             out.write(mr & 0xFF);
+            if (point == Point.HEAD_VETO) {
+                // ifeq +5; iconst_1/0; ireturn
+                out.write(0x99);
+                out.write(0x00);
+                out.write(0x05);
+                out.write(vetoReturnTrue ? 0x04 : 0x03);
+                out.write(0xAC);
+            }
             return out.toByteArray();
         }
     }
@@ -252,7 +293,7 @@ public final class ClassFilePatcher {
                     String aName = cp.utf8(aNameIdx);
                     if (!matched.isEmpty() && "Code".equals(aName)) {
                         String thisName = cp.className(thisClass);
-                        byte[] patchedCode = patchCodeAttr(classBytes, pos, aLen, cp, matched, thisName, mFlags, mName, mDesc);
+                        byte[] patchedCode = patchCodeAttr(classBytes, pos, aLen, cp, matched, thisName, mFlags, mName, mDesc, major);
                         if (patchedCode != null) {
                             mdos.writeShort(aNameIdx);
                             mdos.writeInt(patchedCode.length);
@@ -329,7 +370,7 @@ public final class ClassFilePatcher {
 
     private static byte[] patchCodeAttr(
             byte[] b, int base, int attrLen, ConstantPool cp, List<MethodHook> hooks,
-            String thisClassName, int methodFlags, String methodName, String methodDesc)
+            String thisClassName, int methodFlags, String methodName, String methodDesc, int major)
             throws IOException {
         if (attrLen < 12) {
             throw new IllegalArgumentException("truncated Code attribute");
@@ -355,14 +396,23 @@ public final class ClassFilePatcher {
         boolean hasHead = false;
         boolean anyInserted = false;
         int maxExtraStack = 0;
+        List<Integer> headVetoSnippetIdx = null;
 
         for (int i = 0; i < instrs.size(); i++) {
             Instr ins = instrs.get(i);
             validPc[ins.oldPc] = true;
             for (MethodHook h : hooks) {
-                if (h.point == Point.HEAD && i == 0) {
+                if ((h.point == Point.HEAD || h.point == Point.HEAD_VETO) && i == 0) {
                     ins.before.add(h.encodeSnippet(cp));
-                    ins.extraStackBefore = Math.max(ins.extraStackBefore, h.args.length);
+                    if (h.point == Point.HEAD_VETO) {
+                        if (headVetoSnippetIdx == null) {
+                            headVetoSnippetIdx = new ArrayList<Integer>(2);
+                        }
+                        headVetoSnippetIdx.add(Integer.valueOf(ins.before.size() - 1));
+                        ins.extraStackBefore = Math.max(ins.extraStackBefore, Math.max(1, h.args.length));
+                    } else {
+                        ins.extraStackBefore = Math.max(ins.extraStackBefore, h.args.length);
+                    }
                     hasHead = true;
                     anyInserted = true;
                 } else if (h.point == Point.TAIL && isReturn(ins.op)) {
@@ -389,12 +439,21 @@ public final class ClassFilePatcher {
             return null;
         }
 
+        List<Integer> headVetoTargets = Collections.emptyList();
         int cur = 0;
-        for (Instr ins : instrs) {
+        for (int ii = 0; ii < instrs.size(); ii++) {
+            Instr ins = instrs.get(ii);
             ins.newSlotPc = cur;
             slotMap[ins.oldPc] = cur;
-            for (byte[] sn : ins.before) {
+            for (int si = 0; si < ins.before.size(); si++) {
+                byte[] sn = ins.before.get(si);
                 cur += sn.length;
+                if (ii == 0 && headVetoSnippetIdx != null && headVetoSnippetIdx.contains(Integer.valueOf(si))) {
+                    if (headVetoTargets.isEmpty()) {
+                        headVetoTargets = new ArrayList<Integer>(headVetoSnippetIdx.size());
+                    }
+                    headVetoTargets.add(Integer.valueOf(cur));
+                }
             }
             ins.newInstrPc = cur;
             instrMap[ins.oldPc] = cur;
@@ -471,7 +530,28 @@ public final class ClassFilePatcher {
         }
         int subCount = u16(b, pos);
         pos += 2;
-        dos.writeShort(subCount);
+        boolean hasSmt = false;
+        if (!headVetoTargets.isEmpty() && major >= 50) {
+            int scan = pos;
+            for (int s = 0; s < subCount; s++) {
+                if (scan + 6 > end) {
+                    throw new IllegalArgumentException("truncated Code sub-attribute header");
+                }
+                String sn = cp.utf8(u16(b, scan));
+                int sl = u32(b, scan + 2);
+                scan += 6;
+                if (sl < 0 || scan + sl > end) {
+                    throw new IllegalArgumentException("truncated Code sub-attribute body");
+                }
+                if ("StackMapTable".equals(sn)) {
+                    hasSmt = true;
+                    break;
+                }
+                scan += sl;
+            }
+        }
+        boolean emitSyntheticSmt = !headVetoTargets.isEmpty() && major >= 50 && !hasSmt;
+        dos.writeShort(subCount + (emitSyntheticSmt ? 1 : 0));
         for (int s = 0; s < subCount; s++) {
             if (pos + 6 > end) {
                 throw new IllegalArgumentException("truncated Code sub-attribute header");
@@ -497,9 +577,10 @@ public final class ClassFilePatcher {
                 Map<Integer, VerifType> pinnedParams = computePinnedParams(
                     b, codeStart, instrs, hooks, cp, thisClassName, methodFlags, methodName, methodDesc);
                 byte[] remapped = pinnedParams.isEmpty()
-                    ? remapStackMapTable(b, pos, saLen, slotMap, instrMap, validPc, codeLen)
+                    ? remapStackMapTable(b, pos, saLen, slotMap, instrMap, validPc, codeLen, headVetoTargets)
                     : remapStackMapTablePreserving(b, pos, saLen, slotMap, instrMap, validPc, codeLen,
-                        buildEntryLocals(cp, thisClassName, methodFlags, methodName, methodDesc), pinnedParams);
+                        buildEntryLocals(cp, thisClassName, methodFlags, methodName, methodDesc),
+                        pinnedParams, headVetoTargets);
                 dos.writeShort(saNameIdx);
                 dos.writeInt(remapped.length);
                 dos.write(remapped);
@@ -509,6 +590,12 @@ public final class ClassFilePatcher {
                 dos.write(b, pos, saLen);
             }
             pos += saLen;
+        }
+        if (emitSyntheticSmt) {
+            byte[] smt = buildSameFrameStackMapTable(headVetoTargets);
+            dos.writeShort(cp.addUtf8("StackMapTable"));
+            dos.writeInt(smt.length);
+            dos.write(smt);
         }
         dos.flush();
         return attrOut.toByteArray();
@@ -779,21 +866,57 @@ public final class ClassFilePatcher {
         return out.toByteArray();
     }
 
+    private static void writeSameFrame(DataOutputStream dos, int delta) throws IOException {
+        if (delta < 0 || delta > MAX_U2) {
+            throw new IllegalArgumentException("invalid StackMapTable same_frame delta: " + delta);
+        }
+        if (delta <= 63) {
+            dos.writeByte(delta);
+        } else {
+            dos.writeByte(251);
+            dos.writeShort(delta);
+        }
+    }
+
+    private static byte[] buildSameFrameStackMapTable(List<Integer> pcs) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(2 + pcs.size() * 3);
+        DataOutputStream dos = new DataOutputStream(out);
+        dos.writeShort(pcs.size());
+        int prev = -1;
+        for (int i = 0; i < pcs.size(); i++) {
+            int pc = pcs.get(i).intValue();
+            writeSameFrame(dos, prev < 0 ? pc : (pc - prev - 1));
+            prev = pc;
+        }
+        dos.flush();
+        return out.toByteArray();
+    }
+
     private static byte[] remapStackMapTable(
             byte[] b, int pos, int len,
-            int[] slotMap, int[] instrMap, boolean[] validPc, int codeLen) throws IOException {
+            int[] slotMap, int[] instrMap, boolean[] validPc, int codeLen,
+            List<Integer> extraSameFramePcs) throws IOException {
         if (len < 2) {
             throw new IllegalArgumentException("truncated StackMapTable");
         }
         int end = pos + len;
         int numEntries = u16(b, pos);
+        int extraCount = extraSameFramePcs != null ? extraSameFramePcs.size() : 0;
+        if (numEntries + extraCount > MAX_U2) {
+            throw new IllegalArgumentException("StackMapTable entry overflow");
+        }
         int p = pos + 2;
-        ByteArrayOutputStream out = new ByteArrayOutputStream(len + numEntries * 2);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(len + (numEntries + extraCount) * 3);
         DataOutputStream dos = new DataOutputStream(out);
-        dos.writeShort(numEntries);
+        dos.writeShort(numEntries + extraCount);
 
         int prevOld = -1;
         int prevNew = -1;
+        for (int e = 0; e < extraCount; e++) {
+            int pc = extraSameFramePcs.get(e).intValue();
+            writeSameFrame(dos, prevNew < 0 ? pc : (pc - prevNew - 1));
+            prevNew = pc;
+        }
         for (int i = 0; i < numEntries; i++) {
             if (p >= end) {
                 throw new IllegalArgumentException("truncated StackMapTable frame " + i);
@@ -816,7 +939,7 @@ public final class ClassFilePatcher {
 
             int oldOffset = (i == 0) ? oldDelta : (prevOld + oldDelta + 1);
             int newOffset = mapPc(slotMap, validPc, oldOffset, codeLen);
-            int newDelta = (i == 0) ? newOffset : (newOffset - prevNew - 1);
+            int newDelta = (prevNew < 0) ? newOffset : (newOffset - prevNew - 1);
             if (newDelta < 0 || newDelta > MAX_U2) {
                 throw new IllegalArgumentException("invalid remapped StackMapTable delta: " + newDelta);
             }
@@ -1020,7 +1143,7 @@ public final class ClassFilePatcher {
         }
         int readMask = 0;
         for (MethodHook h : hooks) {
-            if (h.point == Point.HEAD) {
+            if (h.point == Point.HEAD || h.point == Point.HEAD_VETO) {
                 continue;
             }
             for (Arg a : h.args) {
@@ -1124,21 +1247,31 @@ public final class ClassFilePatcher {
     private static byte[] remapStackMapTablePreserving(
             byte[] b, int pos, int len,
             int[] slotMap, int[] instrMap, boolean[] validPc, int codeLen,
-            List<VerifType> entryLocals, Map<Integer, VerifType> pinnedParams) throws IOException {
+            List<VerifType> entryLocals, Map<Integer, VerifType> pinnedParams,
+            List<Integer> extraSameFramePcs) throws IOException {
         if (len < 2) {
             throw new IllegalArgumentException("truncated StackMapTable");
         }
         int end = pos + len;
         int numEntries = u16(b, pos);
+        int extraCount = extraSameFramePcs != null ? extraSameFramePcs.size() : 0;
+        if (numEntries + extraCount > MAX_U2) {
+            throw new IllegalArgumentException("StackMapTable entry overflow");
+        }
         int[] pRef = { pos + 2 };
-        ByteArrayOutputStream out = new ByteArrayOutputStream(len + numEntries * 8);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(len + (numEntries + extraCount) * 8);
         DataOutputStream dos = new DataOutputStream(out);
-        dos.writeShort(numEntries);
+        dos.writeShort(numEntries + extraCount);
 
         List<VerifType> origLocals = new ArrayList<VerifType>(entryLocals);
         List<VerifType> emittedLocals = new ArrayList<VerifType>(entryLocals);
         int prevOld = -1;
         int prevNew = -1;
+        for (int e = 0; e < extraCount; e++) {
+            int pc = extraSameFramePcs.get(e).intValue();
+            writeSameFrame(dos, prevNew < 0 ? pc : (pc - prevNew - 1));
+            prevNew = pc;
+        }
 
         for (int i = 0; i < numEntries; i++) {
             if (pRef[0] >= end) {
@@ -1193,7 +1326,7 @@ public final class ClassFilePatcher {
 
             int oldOffset = (i == 0) ? oldDelta : (prevOld + oldDelta + 1);
             int newOffset = mapPc(slotMap, validPc, oldOffset, codeLen);
-            int newDelta = (i == 0) ? newOffset : (newOffset - prevNew - 1);
+            int newDelta = (prevNew < 0) ? newOffset : (newOffset - prevNew - 1);
             if (newDelta < 0 || newDelta > MAX_U2) {
                 throw new IllegalArgumentException("invalid remapped StackMapTable delta: " + newDelta);
             }
@@ -1910,6 +2043,7 @@ public final class ClassFilePatcher {
             "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZI)V");
         int mUse = cb.cp.addMethodref("com/marrow/bridge/MarrowBridge", "onBlockUse",
             "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)I");
+        int mCancel = cb.cp.addMethodref("com/marrow/bridge/MarrowBridge17", "isInteractCancelled", "(I)Z");
 
         // <init>(Lawt;IZI)V
         cb.addMethod(ACC_PUBLIC, "<init>", "(Lawt;IZI)V", 2, 5, new CodeWriter()
@@ -1956,7 +2090,8 @@ public final class ClassFilePatcher {
             .opU1(0x19, 5).opU1(0x15, 6).opU2(0xB8, mIntValOf)
             .opU2(0x11, Host17Abi.MC_1_7_10)
             .opU2(0xB8, mUse)
-            .op(0x04).op(0x7E).op(0xAC).toBytes());
+            .opU2(0xB8, mCancel)
+            .op(0xAC).toBytes());
 
         return cb.build();
     }

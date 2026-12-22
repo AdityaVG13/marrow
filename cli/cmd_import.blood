@@ -378,8 +378,9 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
     }
 
     let out_opt: Option<importer.ImportOutput> = try {
-        .Some(importer.compile_archive_to_clot(
+        .Some(importer.compile_archive_to_clot_for_mc(
             kind,
+            mc_version,
             raw_zip.view_of(),
             IMPORT_MAX_ATLAS_DIM,
             IMPORT_MAX_ENTRIES,
@@ -402,23 +403,17 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
         ""
     }
     let license_path: str = pjoin_os(pparent(out_path), importer.LICENSE_ASSET_PATH)
-    let rep: importer.ImportReport = move out.report
-    // Render the sibling THIRD_PARTY_LICENSES.md from the MC-scoped profile because
-    // importer.compile_archive_to_clot currently stamps upstream_profile(kind) directly.
-    let license_md: str = importer.render_third_party_license(
-        profile,
-        rep.included_total,
-        rep.excluded_count,
-    )
 
     if !fs_write_bytes(out_path, out.clot_bytes.view_of()) {
         import_emit_error(as_json, "failed to write ${out_path}")
         return 1u8
     }
-    if !fs_write_text(license_path, license_md) {
+    if !fs_write_text(license_path, out.license_md) {
         import_emit_error(as_json, "failed to write ${license_path}")
         return 1u8
     }
+
+    let rep: importer.ImportReport = move out.report
 
     if as_json {
         out_line(format_import_report_json(profile, "import", out_path, license_path, b3_hex, rep))
@@ -629,4 +624,91 @@ test "cli_import_mc_version_flag" {
     utf8_b.push_byte(0xC3u8)
     utf8_b.push_byte(0xA9u8)
     assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", bytes_to_str_lossy(utf8_b)]) is .Err
+}
+
+test "cli_import_mc_version_clot_round_trip" {
+    let sha_26: str = "3ec81b9e2ee88ba779144fa45ea249b7d54aeb70"
+    let sha_21: str = "4d278a6351a434d343fbf70d942baeeaf2607536"
+    let zw: zip.ZipWriter = zip.ZipWriter.new()
+    let add_ok: bool = try {
+        zw.add_file("LaserIO-3ec81b9/src/main/resources/assets/laserio/models/item/card_item.json", "{\"parent\":\"item/generated\"}", false)?
+        zw.add_file("LaserIO-3ec81b9/src/generated-client/resources/assets/laserio/lang/en_us.json", "{\"item.laserio.card_item\":\"Item Card\"}", false)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert add_ok
+    let zbytes: Vec<u8> = zip.ZipWriter.finish(move zw)
+
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-import-mc-roundtrip-tmp")
+        try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => () }
+        defer {
+            try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => () }
+        }
+        let dir_26: str = pjoin_os(base, "mc26")
+        let dir_def: str = pjoin_os(base, "def")
+        assert fs_mkdir_all(dir_26)
+        assert fs_mkdir_all(dir_def)
+
+        let zip_path: str = pjoin_os(base, "laserio.zip")
+        assert fs_write_bytes(zip_path, zbytes.view_of())
+
+        let clot_26: str = pjoin_os(dir_26, "laserio.clot")
+        let lic_26_path: str = pjoin_os(dir_26, importer.LICENSE_ASSET_PATH)
+        let rc_26: u8 = cmd_import_assets([
+            "import-assets", "laserio", zip_path.clone(), "-o", clot_26.clone(), "--mc", "26.1.2", "--json",
+        ])
+        assert rc_26 == 0u8
+
+        let raw_26: Vec<u8> = match fs_read_bytes(clot_26) {
+            .Some(b) => move b,
+            .None => {
+                assert false
+                Vec.new<u8>()
+            },
+        }
+        let view_26: [u8] = raw_26.view_of()
+        assert pack.verify_digest(view_26) is .Ok
+        assert pack.mod_count(view_26) == 1u32
+        assert std.bytes.eq(pack.mod_id_slice(view_26, 0u32), "laserio")
+        assert std.bytes.eq(pack.mod_ver_slice(view_26, 0u32), sha_26)
+        let sib_26: str = match fs_read_text(lic_26_path) {
+            .Some(t) => t,
+            .None => "",
+        }
+        assert sib_26.contains("- **Pinned Commit SHA:** `3ec81b9e2ee88ba779144fa45ea249b7d54aeb70`")
+        assert sib_26.contains("https://github.com/Direwolf20-MC/LaserIO/blob/3ec81b9e2ee88ba779144fa45ea249b7d54aeb70/LICENSE.txt")
+        match pack.lookup_asset(view_26, importer.LICENSE_ASSET_PATH) {
+            .Some(emb_26) => assert std.bytes.eq(emb_26, sib_26),
+            .None => assert false,
+        }
+
+        let clot_def: str = pjoin_os(dir_def, "laserio.clot")
+        let lic_def_path: str = pjoin_os(dir_def, importer.LICENSE_ASSET_PATH)
+        let rc_def: u8 = cmd_import_assets([
+            "import-assets", "laserio", zip_path, "-o", clot_def.clone(), "--json",
+        ])
+        assert rc_def == 0u8
+
+        let raw_def: Vec<u8> = match fs_read_bytes(clot_def) {
+            .Some(b) => move b,
+            .None => {
+                assert false
+                Vec.new<u8>()
+            },
+        }
+        let view_def: [u8] = raw_def.view_of()
+        assert pack.verify_digest(view_def) is .Ok
+        assert std.bytes.eq(pack.mod_ver_slice(view_def, 0u32), sha_21)
+        let sib_def: str = match fs_read_text(lic_def_path) {
+            .Some(t) => t,
+            .None => "",
+        }
+        assert sib_def.contains("- **Pinned Commit SHA:** `4d278a6351a434d343fbf70d942baeeaf2607536`")
+        match pack.lookup_asset(view_def, importer.LICENSE_ASSET_PATH) {
+            .Some(emb_def) => assert std.bytes.eq(emb_def, sib_def),
+            .None => assert false,
+        }
+    }
 }

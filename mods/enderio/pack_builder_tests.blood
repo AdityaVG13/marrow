@@ -1,0 +1,637 @@
+namespace enderio
+
+// Unit tests for `mods/enderio/pack_builder.blood`.
+// All private items use the `epb_` / `EPB_` prefix per strict module ownership.
+
+priv const EPB_T_ASSET_STRIDE: u64 = 32u64
+priv const EPB_T_DIGEST_OFF: u64 = 32u64
+priv const EPB_T_DIGEST_LEN: u64 = 32u64
+priv const EPB_T_MAX_JSON_DEPTH: u32 = 32u32
+
+priv fn epb_t_bytes_to_str(raw: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            "<invalid-utf8>"
+        },
+    }
+}
+
+priv fn epb_t_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    if hay.len() < prefix.len() {
+        return false
+    }
+    std.bytes.eq(hay[0u64..prefix.len()], prefix)
+}
+
+priv fn epb_t_ends_with(hay: [u8], suffix: [u8]) -> bool {
+    if hay.len() < suffix.len() {
+        return false
+    }
+    let off: u64 = hay.len() - suffix.len()
+    std.bytes.eq(hay[off..hay.len()], suffix)
+}
+
+priv fn epb_t_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let lim: u64 = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= lim {
+        if std.bytes.eq(hay[i..i + needle.len()], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn epb_t_assert_asset_str(raw: [u8], path: str, expected: str) {
+    match pack.lookup_asset(raw, path) {
+        .Some(got) => assert std.bytes.eq(got, expected),
+        .None => assert false,
+    }
+}
+
+priv fn epb_t_validate_json_value(c: std.json.Cursor, depth: u32) -> bool {
+    if depth > EPB_T_MAX_JSON_DEPTH {
+        return false
+    }
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    match kind {
+        .Null => true,
+        .Bool => try {
+            let _: bool = c.as_bool()?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        },
+        .Number => try {
+            let _: f64 = c.as_f64()?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        },
+        .Str => try {
+            let _: str = c.as_str()?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        },
+        .Array => {
+            let it: std.json.Cursor = c
+            while true {
+                let elem_opt: Option<std.json.Cursor> = try {
+                    it.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                match elem_opt {
+                    .Some(ec) => {
+                        if !epb_t_validate_json_value(ec, depth + 1u32) {
+                            return false
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+        .Object => {
+            let it: std.json.Cursor = c
+            while true {
+                let fld_opt: Option<std.json.Field> = try {
+                    it.next_field()?
+                } catch {
+                    std.json.Bad { .. } => return false,
+                }
+                match fld_opt {
+                    .Some(fld) => {
+                        try {
+                            let _: str = fld.key_str()?
+                        } catch {
+                            std.json.Bad { .. } => return false,
+                        }
+                        if !epb_t_validate_json_value(fld.value, depth + 1u32) {
+                            return false
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn epb_t_is_valid_json_object(raw: [u8]) -> bool {
+    let check: std.json.Cursor = std.json.Cursor.new(raw)
+    let first: bool = try {
+        match check.next_doc()? {
+            .Some(_) => true,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    if !first {
+        return false
+    }
+    let second: bool = try {
+        match check.next_doc()? {
+            .Some(_) => true,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    if second || !check.at_end() {
+        return false
+    }
+    let doc: std.json.Cursor = std.json.Cursor.new(raw)
+    let kind: std.json.Kind = try {
+        doc.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    match kind {
+        .Object => epb_t_validate_json_value(doc, 0u32),
+        _ => false,
+    }
+}
+
+priv fn epb_t_parse_blockstate_ok(raw: [u8]) -> mesh.Blockstate {
+    let src: str = epb_t_bytes_to_str(raw)
+    assert src.len() == raw.len()
+    match (try mesh.parse_blockstate(src)) {
+        .Ok { value } => value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            mesh.Blockstate {
+                is_multipart: false,
+                variants: Vec.new<mesh.BlockstateVariant>(),
+                multipart: Vec.new<mesh.MultipartCase>(),
+            }
+        },
+    }
+}
+
+priv fn epb_t_parse_model_ok(raw: [u8]) -> mesh.BlockModel {
+    let src: str = epb_t_bytes_to_str(raw)
+    assert src.len() == raw.len()
+    match (try mesh.parse_model(src)) {
+        .Ok { value } => value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            mesh.BlockModel {
+                parent: .None,
+                ambient_occlusion: .None,
+                textures: Map.new<str, str>(),
+                has_elements: false,
+                elements: Vec.new<mesh.ModelElement>(),
+            }
+        },
+    }
+}
+
+priv fn epb_t_assert_facing_lit(
+    raw: [u8],
+    bs_path: str,
+    idle_model: str,
+    lit_model: str,
+) {
+    let data: [u8] = match pack.lookup_asset(raw, bs_path) {
+        .Some(d) => d,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let bs: mesh.Blockstate = epb_t_parse_blockstate_ok(data)
+    assert !bs.is_multipart
+    assert bs.variants.len() == 8u64
+
+    let dirs: [str; 4] = ["north", "east", "south", "west"]
+    let rots: [i32; 4] = [0i32, 90i32, 180i32, 270i32]
+    let lits: [str; 2] = ["false", "true"]
+    let di: u64 = 0u64
+    while di < 4u64 {
+        let li: u64 = 0u64
+        while li < 2u64 {
+            let props: Map<str, str> = Map.new<str, str>()
+            props.insert("facing", dirs[di].clone())
+            props.insert("lit", lits[li].clone())
+            let applies: Vec<mesh.VariantApply> = mesh.eval_blockstate(bs, props)
+            assert applies.len() == 1u64
+            let want_model: str = if li == 0u64 { idle_model } else { lit_model }
+            assert applies[0u64].model == want_model
+            assert applies[0u64].x == 0i32
+            assert applies[0u64].y == rots[di]
+            li += 1u64
+        }
+        di += 1u64
+    }
+}
+
+priv fn epb_t_assert_facing_only(raw: [u8], bs_path: str, want_model: str) {
+    let data: [u8] = match pack.lookup_asset(raw, bs_path) {
+        .Some(d) => d,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let bs: mesh.Blockstate = epb_t_parse_blockstate_ok(data)
+    assert !bs.is_multipart
+    assert bs.variants.len() == 4u64
+
+    let dirs: [str; 4] = ["north", "east", "south", "west"]
+    let rots: [i32; 4] = [0i32, 90i32, 180i32, 270i32]
+    let di: u64 = 0u64
+    while di < 4u64 {
+        let props: Map<str, str> = Map.new<str, str>()
+        props.insert("facing", dirs[di].clone())
+        let applies: Vec<mesh.VariantApply> = mesh.eval_blockstate(bs, props)
+        assert applies.len() == 1u64
+        assert applies[0u64].model == want_model
+        assert applies[0u64].x == 0i32
+        assert applies[0u64].y == rots[di]
+        di += 1u64
+    }
+}
+
+test "epb_mcnt_clot_digest_determinism_and_mcnt_section" {
+    let clot_a: Vec<u8> = build_enderio_mcnt_clot()
+    let clot_b: Vec<u8> = build_enderio_mcnt_clot()
+    let raw: [u8] = clot_a.view_of()
+
+    // Determinism, alignment, header, and BLAKE3-256 verification.
+    assert std.bytes.eq(raw, clot_b.view_of())
+    assert raw.len() >= pack.HEADER_BYTES
+    assert raw.len() % 64u64 == 0u64
+    assert pack.total_bytes(raw) == raw.len()
+    assert pack.verify_header(raw).is_ok()
+    assert pack.verify_digest(raw).is_ok()
+
+    // Embedded 32-byte BLAKE3-256 digest at 0x20..0x3F is non-zero.
+    let digest_or: u8 = 0u8
+    let di: u64 = 0u64
+    while di < EPB_T_DIGEST_LEN {
+        digest_or = digest_or | raw[EPB_T_DIGEST_OFF + di]
+        di += 1u64
+    }
+    assert digest_or != 0u8
+
+    // Mod table entry matches Ender IO metadata plus instanced world render hook.
+    assert pack.mod_count(raw) == 1u32
+    assert std.bytes.eq(pack.mod_id_slice(raw, 0u32), EIO_MOD_ID)
+    assert std.bytes.eq(pack.mod_ver_slice(raw, 0u32), "0.1.0")
+    let me: pack.ModEntryView = pack.mod_entry(raw, 0u32)
+    assert me.side == 2u8
+    let want_hooks: u64 = wire.HOOK_SERVER_TICK
+        | wire.HOOK_CLIENT_TICK
+        | wire.HOOK_HUD_2D
+        | wire.HOOK_WORLD_RENDER_INSTANCED
+    assert (me.hooks_mask & want_hooks) == want_hooks
+    assert pack.read_topo_order_at(raw, 0u64) == .Some(0u16)
+
+    // Non-zero MCNT (and any trailing MSHP) matches `build_enderio_content_pack()` verbatim.
+    let mcnt: Vec<u8> = build_enderio_content_pack()
+    let embedded: [u8] = content.clot_content_defs(raw)
+    assert embedded.len() > 0u64
+    assert std.bytes.eq(embedded, mcnt.view_of())
+    assert content.verify_digest(embedded).is_ok()
+    assert content.count_of(embedded, content.TBL_BLOCK) == EIO_BLOCK_COUNT
+    assert content.count_of(embedded, content.TBL_ITEM) == EIO_ITEM_COUNT
+    assert content.count_of(embedded, content.TBL_FLUID) == EIO_FLUID_COUNT
+    assert content.block_shape_count(embedded) == content.block_shape_count(mcnt.view_of())
+    assert pack.section_elem_count(raw, pack.SECT_CONTENT_DEFS)
+        == EIO_BLOCK_COUNT + EIO_ITEM_COUNT + EIO_FLUID_COUNT
+
+    // Single-byte tamper fails BLAKE3 digest verification with `DigestMismatch`.
+    let mid: u64 = clot_b.len() / 2u64
+    clot_b[mid] = clot_b[mid] ^ 0x5Au8
+    match pack.verify_digest(clot_b.view_of()) {
+        .Err { error } => assert error == pack.ClotError.DigestMismatch,
+        .Ok { .. } => assert false,
+    }
+}
+
+test "epb_machine_and_conduit_blockstates_are_vanilla_safe" {
+    let clot: Vec<u8> = build_enderio_mcnt_clot()
+    let raw: [u8] = clot.view_of()
+
+    // Core 6 machines (plus `slice_n_splice` matching `defs.blood`).
+    epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/alloy_smelter.json", "enderio:block/alloy_smelter", "enderio:block/alloy_smelter_active")
+    epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/sag_mill.json", "enderio:block/sag_mill", "enderio:block/sag_mill_active")
+    epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/stirling_generator.json", "enderio:block/stirling_generator", "enderio:block/stirling_generator_active")
+    epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/slice_and_splice.json", "enderio:block/slice_and_splice", "enderio:block/slice_and_splice_active")
+    epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/slice_n_splice.json", "enderio:block/slice_and_splice", "enderio:block/slice_and_splice_active")
+    epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/soul_binder.json", "enderio:block/soul_binder", "enderio:block/soul_binder_active")
+
+    // `powered_spawner` multipart combines `soul_machine_frame` with `powered_spawner_front` / `_front_on`.
+    let ps_raw: [u8] = match pack.lookup_asset(raw, "assets/enderio/blockstates/powered_spawner.json") {
+        .Some(d) => d,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let ps_bs: mesh.Blockstate = epb_t_parse_blockstate_ok(ps_raw)
+    assert ps_bs.is_multipart
+    let dirs: [str; 4] = ["north", "east", "south", "west"]
+    let rots: [i32; 4] = [0i32, 90i32, 180i32, 270i32]
+    let di: u64 = 0u64
+    while di < 4u64 {
+        let li: u64 = 0u64
+        while li < 2u64 {
+            let props: Map<str, str> = Map.new<str, str>()
+            props.insert("facing", dirs[di].clone())
+            props.insert("lit", if li == 0u64 { "false" } else { "true" })
+            let applies: Vec<mesh.VariantApply> = mesh.eval_blockstate(ps_bs, props)
+            assert applies.len() == 2u64
+            let saw_frame: bool = false
+            let saw_front: bool = false
+            let want_front: str = if li == 0u64 {
+                "enderio:block/powered_spawner_front"
+            } else {
+                "enderio:block/powered_spawner_front_on"
+            }
+            let ai: u64 = 0u64
+            while ai < applies.len() {
+                assert applies[ai].y == rots[di]
+                if applies[ai].model == "enderio:block/soul_machine_frame" {
+                    saw_frame = true
+                } else if applies[ai].model == want_front {
+                    saw_front = true
+                }
+                ai += 1u64
+            }
+            assert saw_frame && saw_front
+            li += 1u64
+        }
+        di += 1u64
+    }
+
+    // Remaining `neoforge:composite` machines in `defs.blood`.
+    epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/wired_charger.json", "enderio:block/wired_charger", "enderio:block/wired_charger")
+    epb_t_assert_facing_only(raw, "assets/enderio/blockstates/crafter.json", "enderio:block/crafter")
+    epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/painting_machine.json", "enderio:block/painting_machine", "enderio:block/painting_machine_active")
+    epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/impulse_hopper.json", "enderio:block/impulse_hopper", "enderio:block/impulse_hopper_active")
+    epb_t_assert_facing_only(raw, "assets/enderio/blockstates/enchanter.json", "enderio:block/enchanter")
+
+    // Both `conduit` and `conduit_bundle` point at the empty model with zero baked quads.
+    let c_bs_want: str = "{\"variants\":{\"\":{\"model\":\"enderio:block/conduit_empty\"}}}"
+    epb_t_assert_asset_str(raw, "assets/enderio/blockstates/conduit.json", c_bs_want)
+    epb_t_assert_asset_str(raw, "assets/enderio/blockstates/conduit_bundle.json", c_bs_want)
+    let empty_raw: [u8] = match pack.lookup_asset(raw, "assets/enderio/models/block/conduit_empty.json") {
+        .Some(d) => d,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let empty_model: mesh.BlockModel = epb_t_parse_model_ok(empty_raw)
+    assert empty_model.has_elements
+    assert empty_model.elements.len() == 0u64
+    let particle_tex: str = empty_model.textures.get("particle")?
+    assert particle_tex == "enderio:block/conduit_connector"
+    epb_t_assert_asset_str(raw, "assets/enderio/models/block/conduit.json", "{\"parent\":\"enderio:block/conduit_empty\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/block/powered_spawner.json", "{\"parent\":\"enderio:block/soul_machine_frame\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/block/powered_spawner_active.json", "{\"parent\":\"enderio:block/soul_machine_frame\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/block/fluid_tank.json", "{\"parent\":\"enderio:block/fluid_tank_body\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/block/pressurized_fluid_tank.json", "{\"parent\":\"enderio:block/pressurized_fluid_tank_body\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/block/basic_capacitor_bank.json", "{\"parent\":\"enderio:block/basic_capacitor_bank_part\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/block/advanced_capacitor_bank.json", "{\"parent\":\"enderio:block/advanced_capacitor_bank_part\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/block/vibrant_capacitor_bank.json", "{\"parent\":\"enderio:block/vibrant_capacitor_bank_part\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/item/slice_n_splice.json", "{\"parent\":\"enderio:block/slice_and_splice\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/item/fluid_tank.json", "{\"parent\":\"enderio:block/fluid_tank_body\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/item/pressurized_fluid_tank.json", "{\"parent\":\"enderio:block/pressurized_fluid_tank_body\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/item/conduit_facade.json", "{\"parent\":\"enderio:block/conduit_facade\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/item/hardened_conduit_facade.json", "{\"parent\":\"enderio:block/hardened_conduit_facade\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/item/transparent_conduit_facade.json", "{\"parent\":\"enderio:block/transparent_conduit_facade\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/item/transparent_hardened_conduit_facade.json", "{\"parent\":\"enderio:block/transparent_hardened_conduit_facade\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/item/empty_soul_vial.json", "{\"parent\":\"enderio:item/soul_vial\"}")
+    epb_t_assert_asset_str(raw, "assets/enderio/models/item/filled_soul_vial.json", "{\"parent\":\"enderio:item/soul_vial_filled\"}")
+}
+
+test "epb_client_items_cover_every_registered_item_and_no_shadowing" {
+    let clot: Vec<u8> = build_enderio_mcnt_clot()
+    let raw: [u8] = clot.view_of()
+    let mcnt: [u8] = content.clot_content_defs(raw)
+
+    // Verify `pack.mcmeta` contains `pack.pack_format == 34`.
+    let meta_raw: [u8] = match pack.lookup_asset(raw, "pack.mcmeta") {
+        .Some(d) => d,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert epb_t_is_valid_json_object(meta_raw)
+    let saw_fmt_34: bool = false
+    let doc: std.json.Cursor = std.json.Cursor.new(meta_raw)
+    while true {
+        let f_opt: Option<std.json.Field> = try {
+            doc.next_field()?
+        } catch {
+            std.json.Bad { .. } => {
+                assert false
+                break
+            },
+        }
+        let .Some(fld) = f_opt else { break }
+        if fld.key_eq("pack") {
+            let pcur: std.json.Cursor = fld.value
+            while true {
+                let pf_opt: Option<std.json.Field> = try {
+                    pcur.next_field()?
+                } catch {
+                    std.json.Bad { .. } => {
+                        assert false
+                        break
+                    },
+                }
+                let .Some(pf) = pf_opt else { break }
+                if pf.key_eq("pack_format") {
+                    let v: i64 = try {
+                        pf.value.as_i64()?
+                    } catch {
+                        std.json.Bad { .. } => -1i64,
+                    }
+                    if v == 34i64 {
+                        saw_fmt_34 = true
+                    }
+                }
+            }
+        }
+    }
+    assert saw_fmt_34
+
+    // Every single registered item in `TBL_ITEM` gets a valid `26.1.2` `items/<id>.json`.
+    let item_n: u32 = content.count_of(mcnt, content.TBL_ITEM)
+    assert item_n == EIO_ITEM_COUNT
+    let block_items: u32 = 0u32
+    let standalone_items: u32 = 0u32
+    let i: u32 = 0u32
+    while i < item_n {
+        let item: content.ItemDef = match content.item_at(mcnt, i) {
+            .Some(it) => it,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let full: [u8] = content.read_str(mcnt, item.name_off, item.name_len)
+        assert epb_t_starts_with(full, "enderio:")
+        let rel: [u8] = full[8u64..full.len()]
+        assert rel.len() > 0u64
+
+        let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rel.len() + 32u64)
+        pb.push_str("assets/enderio/items/")
+        pb.push_bytes(rel)
+        pb.push_str(".json")
+        let ap: str = pb.to_str()?
+
+        let wb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rel.len() + 64u64)
+        wb.push_str("{\"model\":{\"type\":\"minecraft:model\",\"model\":\"enderio:")
+        if item.category == content.ITEM_BLOCK_ITEM {
+            block_items += 1u32
+            wb.push_str("block/")
+            if std.bytes.eq(rel, "slice_n_splice") {
+                wb.push_str("slice_and_splice")
+            } else {
+                wb.push_bytes(rel)
+            }
+        } else {
+            standalone_items += 1u32
+            wb.push_str("item/")
+            wb.push_bytes(rel)
+        }
+        wb.push_str("\"}}")
+        let want: str = wb.to_str()?
+        epb_t_assert_asset_str(raw, ap, want)
+        i += 1u32
+    }
+    assert block_items == EIO_BLOCK_ITEM_COUNT
+    assert standalone_items == EIO_STANDALONE_ITEM_COUNT
+
+    // Must not shadow upstream vanilla models, textures, localization, or baked model packs.
+    assert pack.lookup_tex_header(raw, "enderio:block/alloy_smelter_front") is .None
+    assert pack.section_elem_count(raw, pack.SECT_TEX_ATLAS) == 0u32
+    assert content.clot_models_pack(raw).len() == 0u64
+    assert content.clot_localization(raw).len() == 0u64
+    assert pack.lookup_asset(raw, "assets/enderio/lang/en_us.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/alloy_smelter.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/alloy_smelter_active.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/sag_mill.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/stirling_generator.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/slice_and_splice.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/soul_binder.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/soul_machine_frame.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/powered_spawner_front.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/powered_spawner_front_on.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/travel_anchor.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/block/xp_obelisk.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/item/basic_capacitor.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/models/item/yeta_wrench.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/blockstates/xp_obelisk.json") is .None
+    assert pack.lookup_asset(raw, "assets/enderio/blockstates/travel_anchor.json") is .None
+}
+
+test "epb_exhaustive_vfs_scan_valid_json_no_loaders_no_textures" {
+    let clot: Vec<u8> = build_enderio_mcnt_clot()
+    let raw: [u8] = clot.view_of()
+
+    let n: u64 = pack.asset_count(raw).to_u64()
+    // 1 pack.mcmeta + 14 blockstates + 10 block models + 9 item models + 124 client item defs = 158.
+    assert n == 34u64 + EIO_ITEM_COUNT.to_u64()
+
+    let sec: [u8] = pack.section_slice(raw, pack.SECT_ASSET_VFS)
+    let arena: [u8] = pack.section_slice(raw, pack.SECT_DATA_ARENA)
+    assert sec.len() == n * EPB_T_ASSET_STRIDE
+
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let bs_count: u64 = 0u64
+    let bm_count: u64 = 0u64
+    let im_count: u64 = 0u64
+    let item_def_count: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        let p_off: u64 = std.bytes.load_u32_le(sec, 8u64 * n + i * 4u64).to_u64()
+        let p_len: u64 = std.bytes.load_u32_le(sec, 12u64 * n + i * 4u64).to_u64()
+        let d_off: u64 = std.bytes.load_u64_le(sec, 16u64 * n + i * 8u64)
+        let d_len: u64 = std.bytes.load_u32_le(sec, 24u64 * n + i * 4u64).to_u64()
+        assert p_len > 0u64 && p_off + p_len <= arena.len()
+        assert d_len > 0u64 && d_off + d_len <= arena.len()
+
+        let path_b: [u8] = arena[p_off..p_off + p_len]
+        let data_b: [u8] = arena[d_off..d_off + d_len]
+        let path_s: str = epb_t_bytes_to_str(path_b)
+        assert path_s.len() == p_len
+        let already_seen: bool = try {
+            let _ = seen.get(path_s)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+        assert !already_seen
+        seen.insert(move path_s, true)
+
+        // Zero textures, sounds, or language files.
+        assert !epb_t_ends_with(path_b, ".png")
+        assert !epb_t_ends_with(path_b, ".ogg")
+        assert !epb_t_contains(path_b, "/textures/")
+        assert !epb_t_contains(path_b, "/lang/")
+
+        // Zero non-vanilla loader identifiers or `_combined` references anywhere in the pack.
+        assert !epb_t_contains(data_b, "neoforge:")
+        assert !epb_t_contains(data_b, "enderio:conduit")
+        assert !epb_t_contains(data_b, "enderio:io_overlay")
+        assert !epb_t_contains(data_b, "enderio:facades_item")
+        assert !epb_t_contains(data_b, "endercore:")
+        assert !epb_t_contains(data_b, "athena:")
+        assert !epb_t_contains(data_b, "_combined")
+        assert !epb_t_contains(data_b, "\"loader\"")
+        assert !epb_t_contains(data_b, "builtin/entity")
+
+        // Every emitted asset is a single valid JSON object.
+        assert epb_t_is_valid_json_object(data_b)
+
+        if epb_t_starts_with(path_b, "assets/enderio/blockstates/") {
+            let _: mesh.Blockstate = epb_t_parse_blockstate_ok(data_b)
+            bs_count += 1u64
+        } else if epb_t_starts_with(path_b, "assets/enderio/models/block/") {
+            let _: mesh.BlockModel = epb_t_parse_model_ok(data_b)
+            bm_count += 1u64
+        } else if epb_t_starts_with(path_b, "assets/enderio/models/item/") {
+            let _: mesh.BlockModel = epb_t_parse_model_ok(data_b)
+            im_count += 1u64
+        } else if epb_t_starts_with(path_b, "assets/enderio/items/") {
+            item_def_count += 1u64
+        } else {
+            assert std.bytes.eq(path_b, "pack.mcmeta")
+        }
+        i += 1u64
+    }
+
+    assert bs_count == 14u64
+    assert bm_count == 10u64
+    assert im_count == 9u64
+    assert item_def_count == EIO_ITEM_COUNT.to_u64()
+}

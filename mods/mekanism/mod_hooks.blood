@@ -20,6 +20,35 @@ priv const MMH_I16_MIN_I32: i32 = -32_768i32
 priv const MMH_I16_MAX_I32: i32 = 32_767i32
 priv const MMH_I64_MAX_U64: u64 = 9_223_372_036_854_775_807u64
 priv const MMH_COLOR_REDSTONE: u32 = 0xCC1111FFu32
+priv const MMH_COLOR_WATER: u32 = 0x3B82F6FFu32
+priv const MMH_SIDE_CFG_ENERGY_CUBE: u32 = 1u32 << 24u32
+priv const MMH_SEL_DYNAMIC_TANK_BIT: u32 = 0x8000_0000u32
+priv const MMH_QIO_DASHBOARD_ID_BIT: u32 = 0x8000_0000u32
+priv const MMH_POS_XZ_MIN: i32 = -33_554_432i32
+priv const MMH_POS_XZ_MAX: i32 = 33_554_431i32
+priv const MMH_POS_Y_MIN: i32 = -2_048i32
+priv const MMH_POS_Y_MAX: i32 = 2_047i32
+priv const MMH_NS_ANY: u8 = 0u8
+priv const MMH_NS_MEK: u8 = 1u8
+priv const MMH_NS_MEKGEN: u8 = 2u8
+priv const MMH_NS_INVALID: u8 = 3u8
+priv const MMH_SLOT_INPUT: u64 = 0u64
+priv const MMH_SLOT_EXTRA: u64 = 1u64
+priv const MMH_FISSION_CASING: u8 = 0u8
+priv const MMH_FISSION_PORT: u8 = 1u8
+priv const MMH_FISSION_LOGIC: u8 = 2u8
+priv const MMH_MB_FLAG_VALVE: u8 = 1u8 << 7u8
+
+@derive(Copy, Eq)
+priv enum mmh_BlockSpec {
+    Machine { kind: MekMachineKind, tier: Tier, is_factory: bool },
+    EnergyCube { tier: Tier },
+    DynamicTank { is_valve: bool },
+    Fission { variant: u8 },
+    QioDashboard,
+    QioDriveArray,
+    Transmitter { kind: TxKind, tier: TxTier, flags: u8 },
+}
 
 /// Active Mekanism screen currently dispatched by `on_hud_2d`.
 @derive(Copy, Eq)
@@ -520,8 +549,13 @@ priv fn mmh_build_machine_view(st: MekModState, idx: u64) -> MekMachineView {
         ("Tank", 0i64, st.machines.chem_in_cap[idx], 0x3B82F6FFu32)
     }
     let upg: UpgradeCounts = st.machines.upgrades[idx]
+    let title: str = if mmh_is_energy_cube(st.machines, idx) {
+        mmh_energy_cube_title(st.machines.tier[idx])
+    } else {
+        mmh_machine_title(st.machines.kind[idx], st.machines.is_factory[idx])
+    }
     MekMachineView {
-        title: mmh_machine_title(st.machines.kind[idx], st.machines.is_factory[idx]),
+        title: title,
         input_key: in_s.key.bits,
         input_amount: in_s.amount,
         extra_key: ex_s.key.bits,
@@ -981,13 +1015,1286 @@ pub fn MekModState.with_demo() -> MekModState {
     st
 }
 
+priv fn mmh_is_energy_cube(pool: MekMachinePool, idx: u64) -> bool {
+    idx < pool.side_cfg.len() && (pool.side_cfg[idx] & MMH_SIDE_CFG_ENERGY_CUBE) != 0u32
+}
+
+priv fn mmh_energy_cube_title(tier: Tier) -> str {
+    match tier {
+        .Basic => "Basic Energy Cube",
+        .Advanced => "Advanced Energy Cube",
+        .Elite => "Elite Energy Cube",
+        .Ultimate => "Ultimate Energy Cube",
+        .Creative => "Creative Energy Cube",
+    }
+}
+
+priv fn mmh_machine_screen_id(pool: MekMachinePool, idx: u64) -> MekScreenId {
+    if idx == MMH_INDEX_NONE || idx >= pool.kind.len() {
+        return .ElectricMachine
+    }
+    if mmh_is_energy_cube(pool, idx) {
+        return .EnergyCube
+    }
+    match pool.kind[idx] {
+        .MetallurgicInfuser => .MetallurgicInfuser,
+        .ChemicalInfuser => .ChemicalInfuser,
+        .ElectrolyticSeparator => .ElectrolyticSeparator,
+        _ => .ElectricMachine,
+    }
+}
+
+priv fn mmh_build_dynamic_tank_view(st: MekModState, idx: u64) -> MekMachineView {
+    let t_lbl: str = ""
+    let t_amt: i64 = 0i64
+    let t_cap: i64 = DYNAMIC_TANK_MB_PER_BLOCK
+    let t_col: u32 = MMH_COLOR_WATER
+    if idx != MMH_INDEX_NONE && idx < st.multiblocks.tanks.len() {
+        let t: DynamicTank = st.multiblocks.tanks[idx]
+        t_cap = mmh_droplets_to_mb(t.capacity)
+        if t.content_kind == TANK_CONTENT_FLUID && t.content_id != FLUID_EMPTY {
+            t_lbl = mmh_fluid_label(t.content_id)
+            t_amt = mmh_droplets_to_mb(t.amount)
+            t_col = mmh_fluid_color(t.content_id, MMH_COLOR_WATER)
+        } else if t.content_kind == TANK_CONTENT_CHEMICAL && t.content_id != CHEM_EMPTY {
+            t_lbl = mmh_chem_label(t.content_id)
+            t_amt = mmh_droplets_to_mb(t.amount)
+            t_col = mmh_chem_color(t.content_id, MMH_COLOR_REDSTONE)
+        }
+    }
+    MekMachineView {
+        title: "Dynamic Tank",
+        input_key: 0u64,
+        input_amount: 0i64,
+        extra_key: 0u64,
+        extra_amount: 0i64,
+        output_key: 0u64,
+        output_amount: 0i64,
+        progress01: 0.0f32,
+        tank_label: t_lbl,
+        tank_amount: t_amt,
+        tank_cap: t_cap,
+        tank_color_rgba: t_col,
+        tank_is_fluid: true,
+        energy: 0i64,
+        energy_cap: 0i64,
+        side_modes: [kit_vanilla.SIDE_NONE; 6],
+        redstone_mode: st.ui.machine_redstone_mode,
+        side_config_open: false,
+        upgrades_open: false,
+        speed_upgrades: 0u8,
+        energy_upgrades: 0u8,
+        muffling_upgrades: 0u8,
+    }
+}
+
+priv fn mmh_ensure_recipes(mut st: MekModState) {
+    if craft.RecipeIndex.recipe_count(st.recipes) == 0u32 {
+        st.recipes = build_mekanism_recipe_index()
+    }
+}
+
+priv fn mmh_pos_in_graph_bounds(x: i32, y: i32, z: i32) -> bool {
+    x >= MMH_POS_XZ_MIN && x <= MMH_POS_XZ_MAX
+        && y >= MMH_POS_Y_MIN && y <= MMH_POS_Y_MAX
+        && z >= MMH_POS_XZ_MIN && z <= MMH_POS_XZ_MAX
+}
+
+priv fn mmh_bytes_eq(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mmh_has_prefix(a: [u8], prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if a.len() < pb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pb.len() {
+        if a[i] != pb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mmh_has_colon(a: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] == 58u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mmh_split_namespace(raw: [u8]) -> (u8, u64) {
+    if mmh_has_prefix(raw, "mekanism:") {
+        (MMH_NS_MEK, 9u64)
+    } else if mmh_has_prefix(raw, "mekanismgenerators:") {
+        (MMH_NS_MEKGEN, 19u64)
+    } else if mmh_has_colon(raw) {
+        (MMH_NS_INVALID, 0u64)
+    } else {
+        (MMH_NS_ANY, 0u64)
+    }
+}
+
+priv fn mmh_parse_tier_prefix(path: [u8]) -> (Option<Tier>, u64) {
+    if mmh_has_prefix(path, "basic_") {
+        (.Some(.Basic), 6u64)
+    } else if mmh_has_prefix(path, "advanced_") {
+        (.Some(.Advanced), 9u64)
+    } else if mmh_has_prefix(path, "elite_") {
+        (.Some(.Elite), 6u64)
+    } else if mmh_has_prefix(path, "ultimate_") {
+        (.Some(.Ultimate), 9u64)
+    } else if mmh_has_prefix(path, "creative_") {
+        (.Some(.Creative), 9u64)
+    } else {
+        (.None, 0u64)
+    }
+}
+
+priv fn mmh_tier_to_tx_tier(tier: Tier) -> Option<TxTier> {
+    match tier {
+        .Basic => .Some(.Basic),
+        .Advanced => .Some(.Advanced),
+        .Elite => .Some(.Elite),
+        .Ultimate => .Some(.Ultimate),
+        .Creative => .None,
+    }
+}
+
+priv fn mmh_parse_factory_kind(rest: [u8]) -> Option<MekMachineKind> {
+    if mmh_bytes_eq(rest, "smelting_factory") {
+        .Some(.EnergizedSmelter)
+    } else if mmh_bytes_eq(rest, "enriching_factory") {
+        .Some(.EnrichmentChamber)
+    } else if mmh_bytes_eq(rest, "crushing_factory") {
+        .Some(.Crusher)
+    } else if mmh_bytes_eq(rest, "compressing_factory") {
+        .Some(.OsmiumCompressor)
+    } else if mmh_bytes_eq(rest, "combining_factory") {
+        .Some(.Combiner)
+    } else if mmh_bytes_eq(rest, "purifying_factory") {
+        .Some(.PurificationChamber)
+    } else if mmh_bytes_eq(rest, "injecting_factory") {
+        .Some(.ChemicalInjectionChamber)
+    } else if mmh_bytes_eq(rest, "infusing_factory") {
+        .Some(.MetallurgicInfuser)
+    } else if mmh_bytes_eq(rest, "sawing_factory") {
+        .Some(.PrecisionSawmill)
+    } else {
+        .None
+    }
+}
+
+priv fn mmh_parse_tx_kind(rest: [u8]) -> Option<TxKind> {
+    if mmh_bytes_eq(rest, "universal_cable") {
+        .Some(.UniversalCable)
+    } else if mmh_bytes_eq(rest, "mechanical_pipe") {
+        .Some(.MechanicalPipe)
+    } else if mmh_bytes_eq(rest, "pressurized_tube") {
+        .Some(.PressurizedTube)
+    } else if mmh_bytes_eq(rest, "logistical_transporter") {
+        .Some(.LogisticalTransporter)
+    } else if mmh_bytes_eq(rest, "thermodynamic_conductor") {
+        .Some(.ThermodynamicConductor)
+    } else {
+        .None
+    }
+}
+
+priv fn mmh_parse_block(block_id: str) -> Option<mmh_BlockSpec> {
+    let raw: [u8] = block_id
+    let (ns, off): (u8, u64) = mmh_split_namespace(raw)
+    if ns == MMH_NS_INVALID || off >= raw.len() {
+        return .None
+    }
+    let path: [u8] = raw[off..]
+    let allow_mek: bool = ns == MMH_NS_ANY || ns == MMH_NS_MEK
+    let allow_gen: bool = ns == MMH_NS_ANY || ns == MMH_NS_MEKGEN
+
+    if allow_mek {
+        if mmh_bytes_eq(path, "energized_smelter") {
+            return .Some(.Machine { kind: .EnergizedSmelter, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "enrichment_chamber") {
+            return .Some(.Machine { kind: .EnrichmentChamber, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "crusher") {
+            return .Some(.Machine { kind: .Crusher, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "metallurgic_infuser") {
+            return .Some(.Machine { kind: .MetallurgicInfuser, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "purification_chamber") {
+            return .Some(.Machine { kind: .PurificationChamber, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "osmium_compressor") {
+            return .Some(.Machine { kind: .OsmiumCompressor, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "chemical_injection_chamber") {
+            return .Some(.Machine { kind: .ChemicalInjectionChamber, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "combiner") {
+            return .Some(.Machine { kind: .Combiner, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "precision_sawmill") {
+            return .Some(.Machine { kind: .PrecisionSawmill, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "electrolytic_separator") {
+            return .Some(.Machine { kind: .ElectrolyticSeparator, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "rotary_condensentrator") {
+            return .Some(.Machine { kind: .RotaryCondensentrator, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "chemical_oxidizer") {
+            return .Some(.Machine { kind: .ChemicalOxidizer, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "chemical_infuser") {
+            return .Some(.Machine { kind: .ChemicalInfuser, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "chemical_dissolution_chamber") {
+            return .Some(.Machine { kind: .ChemicalDissolution, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "chemical_washer") {
+            return .Some(.Machine { kind: .ChemicalWasher, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "chemical_crystallizer") {
+            return .Some(.Machine { kind: .ChemicalCrystallizer, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "pressurized_reaction_chamber") {
+            return .Some(.Machine { kind: .PressurizedReaction, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "isotopic_centrifuge") {
+            return .Some(.Machine { kind: .IsotopicCentrifuge, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "solar_neutron_activator") {
+            return .Some(.Machine { kind: .SolarNeutronActivator, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "dynamic_tank") {
+            return .Some(.DynamicTank { is_valve: false })
+        } else if mmh_bytes_eq(path, "dynamic_valve") {
+            return .Some(.DynamicTank { is_valve: true })
+        } else if mmh_bytes_eq(path, "qio_dashboard") {
+            return .Some(.QioDashboard)
+        } else if mmh_bytes_eq(path, "qio_drive_array") {
+            return .Some(.QioDriveArray)
+        } else if mmh_bytes_eq(path, "restrictive_transporter") {
+            return .Some(.Transmitter { kind: .LogisticalTransporter, tier: .Basic, flags: TX_FLAG_RESTRICTIVE })
+        } else if mmh_bytes_eq(path, "diversion_transporter") {
+            return .Some(.Transmitter { kind: .LogisticalTransporter, tier: .Basic, flags: TX_FLAG_DIVERSION })
+        }
+
+        let (tier_opt, t_off): (Option<Tier>, u64) = mmh_parse_tier_prefix(path)
+        if tier_opt is .Some(tier) && t_off < path.len() {
+            let rest: [u8] = path[t_off..]
+            if mmh_bytes_eq(rest, "energy_cube") {
+                return .Some(.EnergyCube { tier: tier })
+            }
+            if tier != .Creative {
+                if mmh_parse_factory_kind(rest) is .Some(fkind) {
+                    return .Some(.Machine { kind: fkind, tier: tier, is_factory: true })
+                }
+            }
+            if mmh_tier_to_tx_tier(tier) is .Some(tx_tier) {
+                if mmh_parse_tx_kind(rest) is .Some(tx_kind) {
+                    return .Some(.Transmitter { kind: tx_kind, tier: tx_tier, flags: 0u8 })
+                }
+            }
+        }
+    }
+
+    if allow_gen {
+        if mmh_bytes_eq(path, "heat_generator") {
+            return .Some(.Machine { kind: .HeatGen, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "solar_generator") {
+            return .Some(.Machine { kind: .SolarGen, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "wind_generator") {
+            return .Some(.Machine { kind: .WindGen, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "bio_generator") {
+            return .Some(.Machine { kind: .BioGen, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "gas_burning_generator") {
+            return .Some(.Machine { kind: .GasBurningGen, tier: .Basic, is_factory: false })
+        } else if mmh_bytes_eq(path, "fission_reactor_casing") {
+            return .Some(.Fission { variant: MMH_FISSION_CASING })
+        } else if mmh_bytes_eq(path, "fission_reactor_port") {
+            return .Some(.Fission { variant: MMH_FISSION_PORT })
+        } else if mmh_bytes_eq(path, "fission_reactor_logic_adapter") {
+            return .Some(.Fission { variant: MMH_FISSION_LOGIC })
+        }
+    }
+
+    .None
+}
+
+priv fn mmh_join2(a: str, b: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn mmh_join3(a: str, b: str, c: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    buf.push_str(c)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn mmh_machine_base_id(kind: MekMachineKind) -> (str, str) {
+    match kind {
+        .EnergizedSmelter => (MEK_NS, "energized_smelter"),
+        .EnrichmentChamber => (MEK_NS, "enrichment_chamber"),
+        .Crusher => (MEK_NS, "crusher"),
+        .MetallurgicInfuser => (MEK_NS, "metallurgic_infuser"),
+        .PurificationChamber => (MEK_NS, "purification_chamber"),
+        .OsmiumCompressor => (MEK_NS, "osmium_compressor"),
+        .ChemicalInjectionChamber => (MEK_NS, "chemical_injection_chamber"),
+        .Combiner => (MEK_NS, "combiner"),
+        .PrecisionSawmill => (MEK_NS, "precision_sawmill"),
+        .ElectrolyticSeparator => (MEK_NS, "electrolytic_separator"),
+        .RotaryCondensentrator => (MEK_NS, "rotary_condensentrator"),
+        .ChemicalOxidizer => (MEK_NS, "chemical_oxidizer"),
+        .ChemicalInfuser => (MEK_NS, "chemical_infuser"),
+        .ChemicalDissolution => (MEK_NS, "chemical_dissolution_chamber"),
+        .ChemicalWasher => (MEK_NS, "chemical_washer"),
+        .ChemicalCrystallizer => (MEK_NS, "chemical_crystallizer"),
+        .PressurizedReaction => (MEK_NS, "pressurized_reaction_chamber"),
+        .IsotopicCentrifuge => (MEK_NS, "isotopic_centrifuge"),
+        .SolarNeutronActivator => (MEK_NS, "solar_neutron_activator"),
+        .HeatGen => (MEKGEN_NS, "heat_generator"),
+        .SolarGen => (MEKGEN_NS, "solar_generator"),
+        .WindGen => (MEKGEN_NS, "wind_generator"),
+        .BioGen => (MEKGEN_NS, "bio_generator"),
+        .GasBurningGen => (MEKGEN_NS, "gas_burning_generator"),
+    }
+}
+
+priv fn mmh_factory_type_idx(kind: MekMachineKind) -> u8 {
+    match kind {
+        .EnergizedSmelter => 0u8,
+        .EnrichmentChamber => 1u8,
+        .Crusher => 2u8,
+        .OsmiumCompressor => 3u8,
+        .Combiner => 4u8,
+        .PurificationChamber => 5u8,
+        .ChemicalInjectionChamber => 6u8,
+        .MetallurgicInfuser => 7u8,
+        _ => 8u8,
+    }
+}
+
+priv fn mmh_machine_drop_key(pool: MekMachinePool, idx: u64) -> u64 {
+    let tier: Tier = pool.tier[idx]
+    if mmh_is_energy_cube(pool, idx) {
+        return recipe_mek_key(mmh_join2(tier_name(tier_to_u8(tier)), "_energy_cube"))
+    }
+    let kind: MekMachineKind = pool.kind[idx]
+    if pool.is_factory[idx] {
+        let prefix: str = mmh_join2(tier_name(tier_to_u8(tier)), "_")
+        let suffix: str = mmh_join2(factory_type_name(mmh_factory_type_idx(kind)), "_factory")
+        return recipe_mek_key(mmh_join2(prefix, suffix))
+    }
+    let (ns, path): (str, str) = mmh_machine_base_id(kind)
+    recipe_item_key(ns, path).bits
+}
+
+priv fn mmh_tx_drop_key(kind_raw: u8, tier_raw: u8, flags: u8) -> u64 {
+    if (flags & TX_FLAG_RESTRICTIVE) != 0u8 {
+        return recipe_mek_key("restrictive_transporter")
+    }
+    if (flags & TX_FLAG_DIVERSION) != 0u8 {
+        return recipe_mek_key("diversion_transporter")
+    }
+    recipe_mek_key(mmh_join3(tier_name(tier_raw), "_", transmitter_family_name(kind_raw)))
+}
+
+priv fn mmh_qio_drive_drop_key(tier: QioDriveTier) -> u64 {
+    match tier {
+        .Base => recipe_mek_key("qio_drive_base"),
+        .HyperDense => recipe_mek_key("qio_drive_hyper_dense"),
+        .TimeDilating => recipe_mek_key("qio_drive_time_dilating"),
+        .Supermassive => recipe_mek_key("qio_drive_supermassive"),
+    }
+}
+
+priv fn mmh_push_drop(mut drops: Vec<(u64, i64)>, key: u64, count: i64) {
+    if key == 0u64 || count <= 0i64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < drops.len() {
+        let cur: (u64, i64) = drops[i]
+        if cur.0 == key {
+            drops[i] = (key, thermo.sat_add_i64(cur.1, count))
+            return
+        }
+        i += 1u64
+    }
+    drops.push((key, count))
+}
+
+priv fn mmh_push_inventory_drops(mut drops: Vec<(u64, i64)>, inv: resource.Inventory) {
+    let n: u64 = resource.Inventory.slot_count(inv)
+    let s: u64 = 0u64
+    while s < n {
+        let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+        if !resource.stack_is_empty(st) {
+            mmh_push_drop(mut drops, st.key.bits, st.amount)
+        }
+        s += 1u64
+    }
+}
+
+priv fn mmh_push_upgrade_drops(mut drops: Vec<(u64, i64)>, u: UpgradeCounts) {
+    if u.speed > 0u8 { mmh_push_drop(mut drops, recipe_mek_key("upgrade_speed"), u.speed.to_i64()) }
+    if u.energy > 0u8 { mmh_push_drop(mut drops, recipe_mek_key("upgrade_energy"), u.energy.to_i64()) }
+    if u.gas > 0u8 { mmh_push_drop(mut drops, recipe_mek_key("upgrade_chemical"), u.gas.to_i64()) }
+    if u.filter > 0u8 { mmh_push_drop(mut drops, recipe_mek_key("upgrade_filter"), u.filter.to_i64()) }
+    if u.muffling > 0u8 { mmh_push_drop(mut drops, recipe_mek_key("upgrade_muffling"), u.muffling.to_i64()) }
+    if u.anchor > 0u8 { mmh_push_drop(mut drops, recipe_mek_key("upgrade_anchor"), u.anchor.to_i64()) }
+    if u.stone_gen > 0u8 { mmh_push_drop(mut drops, recipe_mek_key("upgrade_stone_generator"), u.stone_gen.to_i64()) }
+}
+
+priv fn mmh_swap_remove<T>(mut v: Vec<T>, idx: u64) {
+    let n: u64 = v.len()
+    if idx >= n {
+        return
+    }
+    let last: u64 = n - 1u64
+    let tail: T = try { v.pop()? } catch { std.NotFound { .. } => return }
+    if idx < last {
+        v[idx] = move tail
+    }
+}
+
+priv fn mmh_remove_machine_row(mut pool: MekMachinePool, idx: u64) {
+    mmh_swap_remove<MekMachineKind>(mut pool.kind, idx)
+    mmh_swap_remove<Tier>(mut pool.tier, idx)
+    mmh_swap_remove<bool>(mut pool.is_factory, idx)
+    mmh_swap_remove<bool>(mut pool.auto_sort, idx)
+    mmh_swap_remove<UpgradeCounts>(mut pool.upgrades, idx)
+    mmh_swap_remove<u32>(mut pool.side_cfg, idx)
+    mmh_swap_remove<i32>(mut pool.pos_x, idx)
+    mmh_swap_remove<i32>(mut pool.pos_y, idx)
+    mmh_swap_remove<i32>(mut pool.pos_z, idx)
+    mmh_swap_remove<i64>(mut pool.energy, idx)
+    mmh_swap_remove<i64>(mut pool.energy_cap, idx)
+    mmh_swap_remove<u64>(mut pool.fluid_in_key, idx)
+    mmh_swap_remove<i64>(mut pool.fluid_in_mb, idx)
+    mmh_swap_remove<i64>(mut pool.fluid_in_cap, idx)
+    mmh_swap_remove<u64>(mut pool.fluid_out_key, idx)
+    mmh_swap_remove<i64>(mut pool.fluid_out_mb, idx)
+    mmh_swap_remove<i64>(mut pool.fluid_out_cap, idx)
+    mmh_swap_remove<u64>(mut pool.chem_in_key, idx)
+    mmh_swap_remove<i64>(mut pool.chem_in_mb, idx)
+    mmh_swap_remove<i64>(mut pool.chem_in_cap, idx)
+    mmh_swap_remove<u64>(mut pool.chem_in2_key, idx)
+    mmh_swap_remove<i64>(mut pool.chem_in2_mb, idx)
+    mmh_swap_remove<i64>(mut pool.chem_in2_cap, idx)
+    mmh_swap_remove<u64>(mut pool.chem_out_key, idx)
+    mmh_swap_remove<i64>(mut pool.chem_out_mb, idx)
+    mmh_swap_remove<i64>(mut pool.chem_out_cap, idx)
+    mmh_swap_remove<u64>(mut pool.chem_out2_key, idx)
+    mmh_swap_remove<i64>(mut pool.chem_out2_mb, idx)
+    mmh_swap_remove<i64>(mut pool.chem_out2_cap, idx)
+    mmh_swap_remove<FactoryLane>(mut pool.lanes, idx)
+    mmh_swap_remove<resource.Inventory>(mut pool.input_inv, idx)
+    mmh_swap_remove<resource.Inventory>(mut pool.output_inv, idx)
+    mmh_swap_remove<i32>(mut pool.fuel_ticks_rem, idx)
+    mmh_swap_remove<i64>(mut pool.fuel_fe_per_tick, idx)
+    mmh_swap_remove<bool>(mut pool.active, idx)
+}
+
+priv fn mmh_record_contains(rec: MbRecord, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    rec.dim == dim
+        && x >= rec.min_x && x <= rec.max_x
+        && y >= rec.min_y && y <= rec.max_y
+        && z >= rec.min_z && z <= rec.max_z
+}
+
+priv fn mmh_record_to_mb_res(rec: MbRecord) -> graph.MbResult {
+    graph.MbResult {
+        valid: MbRecord.is_formed(rec),
+        min_x: rec.min_x,
+        min_y: rec.min_y,
+        min_z: rec.min_z,
+        max_x: rec.max_x,
+        max_y: rec.max_y,
+        max_z: rec.max_z,
+        volume: rec.volume,
+        interior_vol: rec.interior_vol,
+        valve_count: rec.valve_count,
+        err_code: graph.MB_OK,
+        err_x: 0i32,
+        err_y: 0i32,
+        err_z: 0i32,
+    }
+}
+
+priv fn mmh_update_mb_pool_payload(mut pool: MekMbPool, dim: i32, x: i32, y: i32, z: i32, payload_idx: u32) {
+    if MekMbPool.lookup_block(pool, dim, x, y, z) is .Some(rec_id) {
+        let ru: u64 = rec_id.to_u64()
+        if ru < pool.records.len() {
+            pool.records[ru].payload_idx = payload_idx
+        }
+    }
+}
+
+priv fn mmh_rebuild_mb_pool(mut st: MekModState) {
+    st.mb_pool = MekMbPool.new()
+    let ti: u64 = 0u64
+    while ti < st.multiblocks.tanks.len() {
+        let tank: DynamicTank = st.multiblocks.tanks[ti]
+        let res: graph.MbResult = mmh_record_to_mb_res(tank.record)
+        let pidx: u32 = ti.to_u32()
+        if MekMbPool.register(mut st.mb_pool, .DynamicTank, tank.record.dim, res, pidx) is .Some(rec_id) {
+            if MekMbPool.get(st.mb_pool, rec_id) is .Some(reg) {
+                tank.record.pool_id = reg.pool_id
+            }
+            tank.record.payload_idx = pidx
+            st.multiblocks.tanks[ti] = tank
+        }
+        ti += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < st.multiblocks.fissions.len() {
+        let fis: FissionWrap = st.multiblocks.fissions[fi]
+        let res: graph.MbResult = mmh_record_to_mb_res(fis.record)
+        let pidx: u32 = fi.to_u32()
+        if MekMbPool.register(mut st.mb_pool, .FissionReactor, fis.record.dim, res, pidx) is .Some(rec_id) {
+            if MekMbPool.get(st.mb_pool, rec_id) is .Some(reg) {
+                fis.record.pool_id = reg.pool_id
+            }
+            fis.record.payload_idx = pidx
+            st.multiblocks.fissions[fi] = fis
+        }
+        fi += 1u64
+    }
+}
+
+priv fn mmh_find_machine_at(pool: MekMachinePool, x: i32, y: i32, z: i32) -> u64 {
+    let n: u64 = pool.pos_x.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.pos_x[i] == x && pool.pos_y[i] == y && pool.pos_z[i] == z {
+            return i
+        }
+        i += 1u64
+    }
+    MMH_INDEX_NONE
+}
+
+priv fn mmh_find_tank_at(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> u64 {
+    let n: u64 = st.multiblocks.tanks.len()
+    let i: u64 = 0u64
+    while i < n {
+        if mmh_record_contains(st.multiblocks.tanks[i].record, dim, x, y, z) {
+            return i
+        }
+        i += 1u64
+    }
+    MMH_INDEX_NONE
+}
+
+priv fn mmh_find_fission_at(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> u64 {
+    let n: u64 = st.multiblocks.fissions.len()
+    let i: u64 = 0u64
+    while i < n {
+        if mmh_record_contains(st.multiblocks.fissions[i].record, dim, x, y, z) {
+            return i
+        }
+        i += 1u64
+    }
+    MMH_INDEX_NONE
+}
+
+priv fn mmh_find_qio_at(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> u64 {
+    let n: u64 = st.qio_arrays.len()
+    let i: u64 = 0u64
+    while i < n {
+        if st.qio_arrays[i].dim == dim
+            && st.qio_arrays[i].x == x
+            && st.qio_arrays[i].y == y
+            && st.qio_arrays[i].z == z
+        {
+            return i
+        }
+        i += 1u64
+    }
+    MMH_INDEX_NONE
+}
+
+priv fn mmh_is_occupied(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    if mmh_find_machine_at(st.machines, x, y, z) != MMH_INDEX_NONE {
+        return true
+    }
+    if mmh_find_tank_at(st, dim, x, y, z) != MMH_INDEX_NONE {
+        return true
+    }
+    if mmh_find_fission_at(st, dim, x, y, z) != MMH_INDEX_NONE {
+        return true
+    }
+    if mmh_find_qio_at(st, dim, x, y, z) != MMH_INDEX_NONE {
+        return true
+    }
+    if mmh_pos_in_graph_bounds(x, y, z) {
+        if TransmitterGrid.node_at(st.transmitters, dim, graph.pack_pos(x, y, z)).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mmh_next_qio_id(arrays: [QioDriveArray], is_dashboard: bool) -> u32 {
+    let mask: u32 = ~MMH_QIO_DASHBOARD_ID_BIT
+    let max_low: u32 = 0u32
+    let i: u64 = 0u64
+    while i < arrays.len() {
+        let low: u32 = arrays[i].array_id & mask
+        if low > max_low {
+            max_low = low
+        }
+        i += 1u64
+    }
+    let next_low: u32 = if max_low < mask { max_low + 1u32 } else { 1u32 }
+    if is_dashboard {
+        next_low | MMH_QIO_DASHBOARD_ID_BIT
+    } else {
+        next_low
+    }
+}
+
+priv fn mmh_find_infusion_conversion(recipes: craft.RecipeIndex, item_bits: u64) -> Option<(i64, u64, i64)> {
+    let mtype: u32 = machine_kind_to_u32(.MetallurgicInfuser)
+    let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(recipes, mtype)
+    let i: u64 = lo.to_u64()
+    let end: u64 = hi.to_u64()
+    while i < end {
+        let r_idx: u64 = recipes.machine_recipes[i].to_u64()
+        let r: craft.RecipeDef = recipes.recipes[r_idx]
+        if r.in_len == 1u16 && r.out_len == 1u16 {
+            let ing: craft.Ingredient = recipes.ingredients[r.in_off.to_u64()]
+            if !ing.is_tag && ing.key_or_tag == item_bits && ing.count > 0i64 {
+                let out: craft.Output = recipes.outputs[r.out_off.to_u64()]
+                if out.count > 0i64 && resource.key_kind_raw(resource.key_from_bits(out.key)) == 2u8 {
+                    return .Some((ing.count, out.key, out.count))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mmh_step_live_machines_pre(mut pool: MekMachinePool, recipes: craft.RecipeIndex) {
+    let n: u64 = pool.kind.len()
+    let m: u64 = 0u64
+    while m < n {
+        if !mmh_is_energy_cube(pool, m) && !pool.is_factory[m] && pool.kind[m] == .MetallurgicInfuser {
+            let extra: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], MMH_SLOT_EXTRA)
+            if extra.key.bits != 0u64 && extra.amount > 0i64 {
+                if mmh_find_infusion_conversion(recipes, extra.key.bits) is .Some(conv) {
+                    let (need_in, chem_bits, chem_mb): (i64, u64, i64) = conv
+                    let cur_k: u64 = pool.chem_in_key[m]
+                    let fits_chem: bool = (cur_k == 0u64 || cur_k == chem_bits)
+                        && pool.chem_in_cap[m] - pool.chem_in_mb[m] >= chem_mb
+                    if extra.amount >= need_in && fits_chem {
+                        let _ex: resource.ResourceStack = resource.Inventory.extract_at(
+                            mut pool.input_inv[m],
+                            MMH_SLOT_EXTRA,
+                            need_in,
+                            false,
+                        )
+                        let _ins: i64 = MekMachinePool.insert_chem_in(mut pool, m, chem_bits, chem_mb)
+                    }
+                }
+            }
+        }
+        m += 1u64
+    }
+}
+
+priv fn mmh_step_live_machines_post(mut pool: MekMachinePool) {
+    let n: u64 = pool.kind.len()
+    let m: u64 = 0u64
+    while m < n {
+        if mmh_is_energy_cube(pool, m) {
+            if pool.tier[m] == .Creative {
+                pool.energy[m] = resource.I64_MAX
+            }
+            pool.active[m] = false
+        }
+        m += 1u64
+    }
+}
+
+priv fn mmh_adjust_selected_after_swap(mut st: MekModState, removed: u64, last: u64, flag_bit: u32) {
+    let sel_raw: u32 = st.selected_id & (~flag_bit)
+    let sel: u64 = sel_raw.to_u64()
+    if sel == removed {
+        close_screen(mut st)
+        st.selected_id = 0u32
+    } else if sel == last {
+        st.selected_id = removed.to_u32() | flag_bit
+    }
+}
+
+/// Returns the cataloged `MekScreenId` opened by right-clicking `block_id`, or `.None` for
+/// blocks without a dedicated cataloged screen (such as transmitters, factories, or unknown IDs).
+pub fn block_screen_id(block_id: str) -> Option<MekScreenId> {
+    match mmh_parse_block(block_id) {
+        .Some(.Machine { kind, is_factory, .. }) => {
+            if is_factory {
+                .None
+            } else {
+                match kind {
+                    .MetallurgicInfuser => .Some(.MetallurgicInfuser),
+                    .ChemicalInfuser => .Some(.ChemicalInfuser),
+                    .ElectrolyticSeparator => .Some(.ElectrolyticSeparator),
+                    _ => .Some(.ElectricMachine),
+                }
+            }
+        },
+        .Some(.EnergyCube { .. }) => .Some(.EnergyCube),
+        .Some(.DynamicTank { .. }) => .Some(.DynamicTank),
+        .Some(.Fission { .. }) => .Some(.FissionReactor),
+        .Some(.QioDashboard) => .Some(.QioDashboard),
+        .Some(.QioDriveArray) => .Some(.QioDashboard),
+        _ => .None,
+    }
+}
+
+/// Returns the exact cataloged `MekScreenId` currently open in `st`, or `.None` when closed
+/// or showing a non-cataloged layout (`Factory`, `Turbine`, `Fusion`, or `Miner`).
+pub fn active_screen_id(st: MekModState) -> Option<MekScreenId> {
+    match st.active_screen {
+        .None => .None,
+        .Machine => {
+            if (st.selected_id & MMH_SEL_DYNAMIC_TANK_BIT) != 0u32 {
+                .Some(.DynamicTank)
+            } else {
+                let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
+                .Some(mmh_machine_screen_id(st.machines, idx))
+            }
+        },
+        .Fission => .Some(.FissionReactor),
+        .Qio => .Some(.QioDashboard),
+        _ => .None,
+    }
+}
+
+/// Computes the integer-snapped panel bounds for `screen` centered inside
+/// `viewport_w x viewport_h` using the exact dimensions from `mek_screen_spec`.
+pub fn screen_panel_rect(screen: MekScreenId, viewport_w: i32, viewport_h: i32) -> marrow.Rect {
+    let spec: MekScreenSpec = mek_screen_spec(screen)
+    mek_gui_center_rect(viewport_w, viewport_h, spec.image_width.to_f32(), spec.image_height.to_f32())
+}
+
+/// Returns the dense row index inside `st.machines` at world coordinate `(x, y, z)`, or `.None`.
+/// Note: `MekMachinePool` indexes single-block machines, factories, and energy cubes by `(x, y, z)`.
+pub fn find_machine_at(st: MekModState, x: i32, y: i32, z: i32) -> Option<u64> {
+    let idx: u64 = mmh_find_machine_at(st.machines, x, y, z)
+    if idx == MMH_INDEX_NONE {
+        .None
+    } else {
+        .Some(idx)
+    }
+}
+
+/// Places a Mekanism block identified by `block_id` (bare path such as `"enrichment_chamber"`
+/// or namespaced ID such as `"mekanism:enrichment_chamber"` or `"mekanismgenerators:fission_reactor_port"`)
+/// at `(dim, x, y, z)`, creating its live machine, multiblock, QIO, or transmitter entry.
+///
+/// Automatically populates `st.recipes` with `build_mekanism_recipe_index()` (290 core recipes)
+/// when `st.recipes` is empty. Returns `false` if `block_id` is unknown, uses the wrong namespace,
+/// falls outside `graph.pack_pos` bounds (for multiblocks or transmitters), or the position is occupied.
+pub fn on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let .Some(spec) = mmh_parse_block(block_id) else {
+        return false
+    }
+    if mmh_is_occupied(st, dim, x, y, z) {
+        return false
+    }
+    match spec {
+        .Machine { kind, tier, is_factory } => {
+            mmh_ensure_recipes(mut st)
+            let _idx: u64 = MekMachinePool.add_machine(mut st.machines, kind, tier, is_factory, x, y, z)
+            true
+        },
+        .EnergyCube { tier } => {
+            let cube: EnergyCube = EnergyCube.new(tier)
+            let idx: u64 = MekMachinePool.add_machine(mut st.machines, .SolarNeutronActivator, tier, false, x, y, z)
+            st.machines.side_cfg[idx] = MMH_SIDE_CFG_ENERGY_CUBE
+            st.machines.energy_cap[idx] = cube.capacity
+            st.machines.energy[idx] = cube.energy
+            st.machines.fluid_in_cap[idx] = 0i64
+            st.machines.fluid_out_cap[idx] = 0i64
+            st.machines.chem_in_cap[idx] = 0i64
+            st.machines.chem_in2_cap[idx] = 0i64
+            st.machines.chem_out_cap[idx] = 0i64
+            st.machines.chem_out2_cap[idx] = 0i64
+            true
+        },
+        .DynamicTank { is_valve } => {
+            if !mmh_pos_in_graph_bounds(x, y, z) {
+                return false
+            }
+            let res: graph.MbResult = mmh_make_mb_res(x, y, z, 1u32, 1u32, 1u32, 1u32)
+            let payload_idx: u32 = st.multiblocks.tanks.len().to_u32()
+            let .Some(rec_id) = MekMbPool.register(mut st.mb_pool, .DynamicTank, dim, res, payload_idx) else {
+                return false
+            }
+            let tank: DynamicTank = DynamicTank.new(dim, res)
+            if is_valve {
+                tank.record.flags = tank.record.flags | MMH_MB_FLAG_VALVE
+            }
+            if MekMbPool.get(st.mb_pool, rec_id) is .Some(reg) {
+                tank.record.pool_id = reg.pool_id
+            }
+            tank.record.payload_idx = payload_idx
+            st.multiblocks.tanks.push(tank)
+            true
+        },
+        .Fission { variant } => {
+            if !mmh_pos_in_graph_bounds(x, y, z) {
+                return false
+            }
+            let res: graph.MbResult = mmh_make_mb_res(x, y, z, 1u32, 1u32, 1u32, variant.to_u32())
+            let payload_idx: u32 = st.multiblocks.fissions.len().to_u32()
+            let .Some(rec_id) = MekMbPool.register(mut st.mb_pool, .FissionReactor, dim, res, payload_idx) else {
+                return false
+            }
+            let fis: FissionWrap = FissionWrap.new(dim, res, 1u32, 1u32, thermo.COOLANT_WATER)
+            if MekMbPool.get(st.mb_pool, rec_id) is .Some(reg) {
+                fis.record.pool_id = reg.pool_id
+            }
+            fis.record.payload_idx = payload_idx
+            st.multiblocks.fissions.push(fis)
+            true
+        },
+        .QioDashboard => {
+            let aid: u32 = mmh_next_qio_id(st.qio_arrays.view_of(), true)
+            st.qio_arrays.push(QioDriveArray.new(aid, dim, x, y, z))
+            true
+        },
+        .QioDriveArray => {
+            let aid: u32 = mmh_next_qio_id(st.qio_arrays.view_of(), false)
+            st.qio_arrays.push(QioDriveArray.new(aid, dim, x, y, z))
+            true
+        },
+        .Transmitter { kind, tier, flags } => {
+            if !mmh_pos_in_graph_bounds(x, y, z) {
+                return false
+            }
+            let pos: u64 = graph.pack_pos(x, y, z)
+            TransmitterGrid.place_transmitter_ex(
+                mut st.transmitters,
+                dim,
+                pos,
+                kind,
+                tier,
+                flags,
+                TRANSIT_COLOR_NONE,
+                0u16,
+            ).is_some()
+        },
+    }
+}
+
+/// Handles right-clicking the live Mekanism block at `(dim, x, y, z)`, selecting its entry and
+/// opening its matching 1:1 screen for `on_hud_2d`.
+///
+/// Returns `.Some(screen)` for all 8 cataloged `MekScreenId` screens (`ElectricMachine`,
+/// `MetallurgicInfuser`, `ChemicalInfuser`, `ElectrolyticSeparator`, `EnergyCube`,
+/// `DynamicTank`, `FissionReactor`, `QioDashboard`). Tiered factories set `active_screen`
+/// to `.Factory` and return `.None`. Transmitters and empty coordinates leave `st` unchanged
+/// and return `.None`.
+pub fn on_block_interact(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> Option<MekScreenId> {
+    let midx: u64 = mmh_find_machine_at(st.machines, x, y, z)
+    if midx != MMH_INDEX_NONE {
+        st.selected_id = midx.to_u32()
+        if st.machines.is_factory[midx] {
+            st.active_screen = .Factory
+            return .None
+        }
+        st.active_screen = .Machine
+        return .Some(mmh_machine_screen_id(st.machines, midx))
+    }
+    let tidx: u64 = mmh_find_tank_at(st, dim, x, y, z)
+    if tidx != MMH_INDEX_NONE {
+        st.active_screen = .Machine
+        st.selected_id = tidx.to_u32() | MMH_SEL_DYNAMIC_TANK_BIT
+        return .Some(.DynamicTank)
+    }
+    let fidx: u64 = mmh_find_fission_at(st, dim, x, y, z)
+    if fidx != MMH_INDEX_NONE {
+        st.active_screen = .Fission
+        st.selected_id = fidx.to_u32()
+        return .Some(.FissionReactor)
+    }
+    let qidx: u64 = mmh_find_qio_at(st, dim, x, y, z)
+    if qidx != MMH_INDEX_NONE {
+        st.active_screen = .Qio
+        st.selected_id = qidx.to_u32()
+        return .Some(.QioDashboard)
+    }
+    .None
+}
+
+/// Breaks the live Mekanism block at `(dim, x, y, z)`, removes its machine, multiblock, QIO,
+/// or transmitter entry, updates or closes any open screen referencing it, and returns the exact
+/// coalesced dropped `(item_key, count)` stacks (block item first, followed by stored inventory
+/// items, installed upgrades, and any slotted QIO drives).
+pub fn on_block_break(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> Vec<(u64, i64)> {
+    let drops: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let midx: u64 = mmh_find_machine_at(st.machines, x, y, z)
+    if midx != MMH_INDEX_NONE {
+        mmh_push_drop(mut drops, mmh_machine_drop_key(st.machines, midx), 1i64)
+        mmh_push_inventory_drops(mut drops, st.machines.input_inv[midx])
+        mmh_push_inventory_drops(mut drops, st.machines.output_inv[midx])
+        mmh_push_upgrade_drops(mut drops, st.machines.upgrades[midx])
+        let last: u64 = st.machines.kind.len() - 1u64
+        mmh_remove_machine_row(mut st.machines, midx)
+        let is_mach_open: bool = st.active_screen == .Machine && (st.selected_id & MMH_SEL_DYNAMIC_TANK_BIT) == 0u32
+        if is_mach_open || st.active_screen == .Factory {
+            mmh_adjust_selected_after_swap(mut st, midx, last, 0u32)
+        }
+        return drops
+    }
+    let tidx: u64 = mmh_find_tank_at(st, dim, x, y, z)
+    if tidx != MMH_INDEX_NONE {
+        let tank: DynamicTank = st.multiblocks.tanks[tidx]
+        let key: u64 = if (tank.record.flags & MMH_MB_FLAG_VALVE) != 0u8 {
+            recipe_mek_key("dynamic_valve")
+        } else {
+            recipe_mek_key("dynamic_tank")
+        }
+        mmh_push_drop(mut drops, key, 1i64)
+        let _removed: Option<u32> = MekMbPool.on_block_broken(mut st.mb_pool, dim, x, y, z)
+        let last: u64 = st.multiblocks.tanks.len() - 1u64
+        mmh_swap_remove<DynamicTank>(mut st.multiblocks.tanks, tidx)
+        if tidx < last {
+            let moved: DynamicTank = st.multiblocks.tanks[tidx]
+            moved.record.payload_idx = tidx.to_u32()
+            st.multiblocks.tanks[tidx] = moved
+            mmh_update_mb_pool_payload(mut st.mb_pool, moved.record.dim, moved.record.min_x, moved.record.min_y, moved.record.min_z, tidx.to_u32())
+        }
+        if st.active_screen == .Machine && (st.selected_id & MMH_SEL_DYNAMIC_TANK_BIT) != 0u32 {
+            mmh_adjust_selected_after_swap(mut st, tidx, last, MMH_SEL_DYNAMIC_TANK_BIT)
+        }
+        return drops
+    }
+    let fidx: u64 = mmh_find_fission_at(st, dim, x, y, z)
+    if fidx != MMH_INDEX_NONE {
+        let fis: FissionWrap = st.multiblocks.fissions[fidx]
+        let key: u64 = if fis.record.valve_count == MMH_FISSION_PORT.to_u32() {
+            recipe_mekgen_key("fission_reactor_port")
+        } else if fis.record.valve_count == MMH_FISSION_LOGIC.to_u32() {
+            recipe_mekgen_key("fission_reactor_logic_adapter")
+        } else {
+            recipe_mekgen_key("fission_reactor_casing")
+        }
+        mmh_push_drop(mut drops, key, 1i64)
+        let _removed: Option<u32> = MekMbPool.on_block_broken(mut st.mb_pool, dim, x, y, z)
+        let last: u64 = st.multiblocks.fissions.len() - 1u64
+        mmh_swap_remove<FissionWrap>(mut st.multiblocks.fissions, fidx)
+        if fidx < last {
+            let moved: FissionWrap = st.multiblocks.fissions[fidx]
+            moved.record.payload_idx = fidx.to_u32()
+            st.multiblocks.fissions[fidx] = moved
+            mmh_update_mb_pool_payload(mut st.mb_pool, moved.record.dim, moved.record.min_x, moved.record.min_y, moved.record.min_z, fidx.to_u32())
+        }
+        if st.active_screen == .Fission {
+            mmh_adjust_selected_after_swap(mut st, fidx, last, 0u32)
+        }
+        return drops
+    }
+    let qidx: u64 = mmh_find_qio_at(st, dim, x, y, z)
+    if qidx != MMH_INDEX_NONE {
+        let is_dash: bool = (st.qio_arrays[qidx].array_id & MMH_QIO_DASHBOARD_ID_BIT) != 0u32
+        if is_dash {
+            mmh_push_drop(mut drops, recipe_mek_key("qio_dashboard"), 1i64)
+        } else {
+            mmh_push_drop(mut drops, recipe_mek_key("qio_drive_array"), 1i64)
+            QioManager.unbind_drive_array(mut st.qio, mut st.qio_arrays[qidx])
+            let s: u64 = 0u64
+            while s < QIO_DRIVE_SLOTS {
+                if st.qio_arrays[qidx].slot_occupied[s] {
+                    mmh_push_drop(mut drops, mmh_qio_drive_drop_key(st.qio_arrays[qidx].slot_tier[s]), 1i64)
+                }
+                s += 1u64
+            }
+        }
+        let last: u64 = st.qio_arrays.len() - 1u64
+        mmh_swap_remove<QioDriveArray>(mut st.qio_arrays, qidx)
+        if st.active_screen == .Qio {
+            mmh_adjust_selected_after_swap(mut st, qidx, last, 0u32)
+        }
+        return drops
+    }
+    if mmh_pos_in_graph_bounds(x, y, z) {
+        if TransmitterGrid.node_at(st.transmitters, dim, graph.pack_pos(x, y, z)) is .Some(node) {
+            let nu: u64 = node.to_u64()
+            let key: u64 = mmh_tx_drop_key(
+                st.transmitters.node_kind[nu],
+                st.transmitters.node_tier[nu],
+                st.transmitters.node_flags[nu],
+            )
+            if TransmitterGrid.remove_transmitter(mut st.transmitters, node) {
+                mmh_push_drop(mut drops, key, 1i64)
+            }
+        }
+    }
+    drops
+}
+
+/// Inserts up to `amount` of item `key` into the machine or energy cube at `(x, y, z)`.
+///
+/// Routes infusion reagents (matching `MetallurgicInfuser` item-to-chemical recipes in `st.recipes`,
+/// such as `minecraft:redstone` or `mekanism:enriched_redstone`) into the extra/infusion slot (`1`),
+/// spreads factory inputs across active lanes, and overflows `Combiner` secondary items into slot `1`.
+/// Returns the accepted item count (`0` if not found, invalid item key, or full).
+pub fn insert_machine_item(mut st: MekModState, x: i32, y: i32, z: i32, key: u64, amount: i64) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(key)
+    if !resource.key_is_valid(rk) || resource.key_kind_raw(rk) != 0u8 {
+        return 0i64
+    }
+    let idx: u64 = mmh_find_machine_at(st.machines, x, y, z)
+    if idx == MMH_INDEX_NONE {
+        return 0i64
+    }
+    mmh_ensure_recipes(mut st)
+    if mmh_is_energy_cube(st.machines, idx) {
+        return resource.Inventory.insert_at(mut st.machines.input_inv[idx], MMH_SLOT_INPUT, rk, amount, false)
+    }
+    let is_fac: bool = st.machines.is_factory[idx]
+    let kind: MekMachineKind = st.machines.kind[idx]
+    if !is_fac && kind == .MetallurgicInfuser && mmh_find_infusion_conversion(st.recipes, key).is_some() {
+        return resource.Inventory.insert_at(mut st.machines.input_inv[idx], MMH_SLOT_EXTRA, rk, amount, false)
+    }
+    if is_fac {
+        let lanes: u64 = MekMachinePool.lane_count(st.machines, idx).to_u64()
+        let rem: i64 = amount
+        let s: u64 = 0u64
+        while s < lanes && rem > 0i64 {
+            let cur: resource.ResourceStack = resource.Inventory.get(st.machines.input_inv[idx], s)
+            if cur.key.bits == key {
+                rem -= resource.Inventory.insert_at(mut st.machines.input_inv[idx], s, rk, rem, false)
+            }
+            s += 1u64
+        }
+        s = 0u64
+        while s < lanes && rem > 0i64 {
+            rem -= resource.Inventory.insert_at(mut st.machines.input_inv[idx], s, rk, rem, false)
+            s += 1u64
+        }
+        return amount - rem
+    }
+    let added: i64 = resource.Inventory.insert_at(mut st.machines.input_inv[idx], MMH_SLOT_INPUT, rk, amount, false)
+    if added < amount && kind == .Combiner {
+        added + resource.Inventory.insert_at(mut st.machines.input_inv[idx], MMH_SLOT_EXTRA, rk, amount - added, false)
+    } else {
+        added
+    }
+}
+
+/// Inserts up to `amount` of item `key` directly into input slot `slot` of the machine or
+/// energy cube at `(x, y, z)` (`0` = primary input, `1` = extra/infusion slot).
+pub fn insert_machine_item_at(mut st: MekModState, x: i32, y: i32, z: i32, slot: u64, key: u64, amount: i64) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(key)
+    if !resource.key_is_valid(rk) || resource.key_kind_raw(rk) != 0u8 {
+        return 0i64
+    }
+    let idx: u64 = mmh_find_machine_at(st.machines, x, y, z)
+    if idx == MMH_INDEX_NONE {
+        return 0i64
+    }
+    resource.Inventory.insert_at(mut st.machines.input_inv[idx], slot, rk, amount, false)
+}
+
+/// Extracts up to `max_amount` items from the first non-empty output slot of the machine or
+/// energy cube at `(x, y, z)`, returning `(item_key, count)` or `(0, 0)` when empty.
+pub fn extract_machine_output(mut st: MekModState, x: i32, y: i32, z: i32, max_amount: i64) -> (u64, i64) {
+    if max_amount <= 0i64 {
+        return (0u64, 0i64)
+    }
+    let idx: u64 = mmh_find_machine_at(st.machines, x, y, z)
+    if idx == MMH_INDEX_NONE {
+        return (0u64, 0i64)
+    }
+    let n: u64 = resource.Inventory.slot_count(st.machines.output_inv[idx])
+    let s: u64 = 0u64
+    while s < n {
+        let cur: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[idx], s)
+        if !resource.stack_is_empty(cur) {
+            let taken: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.output_inv[idx], s, max_amount, false)
+            return (taken.key.bits, taken.amount)
+        }
+        s += 1u64
+    }
+    (0u64, 0i64)
+}
+
+/// Inserts up to `amount` FE into the machine, energy cube, or Universal Cable at `(dim, x, y, z)`.
+/// Energy cubes delegate to `EnergyCube.insert` (respecting `energy_cube_rate(tier)`).
+/// Returns accepted FE.
+pub fn insert_block_energy(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32, amount: i64) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let idx: u64 = mmh_find_machine_at(st.machines, x, y, z)
+    if idx != MMH_INDEX_NONE {
+        if mmh_is_energy_cube(st.machines, idx) {
+            let cube: EnergyCube = EnergyCube {
+                tier: st.machines.tier[idx],
+                energy: st.machines.energy[idx],
+                capacity: st.machines.energy_cap[idx],
+                max_rate: energy_cube_rate(st.machines.tier[idx]),
+            }
+            let accepted: i64 = EnergyCube.insert(mut cube, amount, false)
+            st.machines.energy[idx] = cube.energy
+            return accepted
+        }
+        return MekMachinePool.insert_energy(mut st.machines, idx, amount)
+    }
+    if mmh_pos_in_graph_bounds(x, y, z) {
+        if TransmitterGrid.node_at(st.transmitters, dim, graph.pack_pos(x, y, z)) is .Some(node) {
+            if st.transmitters.node_kind[node.to_u64()] == tx_kind_to_u8(.UniversalCable) {
+                let _rebuilt: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+                return TransmitterGrid.insert(mut st.transmitters, node, tx_energy_key(), amount, false)
+            }
+        }
+    }
+    0i64
+}
+
+/// Extracts up to `amount` FE from the machine, energy cube, or Universal Cable at `(dim, x, y, z)`.
+/// Energy cubes delegate to `EnergyCube.extract` (respecting `energy_cube_rate(tier)`).
+/// Returns extracted FE.
+pub fn extract_block_energy(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32, amount: i64) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let idx: u64 = mmh_find_machine_at(st.machines, x, y, z)
+    if idx != MMH_INDEX_NONE {
+        if mmh_is_energy_cube(st.machines, idx) {
+            let cube: EnergyCube = EnergyCube {
+                tier: st.machines.tier[idx],
+                energy: st.machines.energy[idx],
+                capacity: st.machines.energy_cap[idx],
+                max_rate: energy_cube_rate(st.machines.tier[idx]),
+            }
+            let taken: i64 = EnergyCube.extract(mut cube, amount, false)
+            st.machines.energy[idx] = cube.energy
+            return taken
+        }
+        let avail: i64 = st.machines.energy[idx]
+        if avail <= 0i64 {
+            return 0i64
+        }
+        let take: i64 = if amount < avail { amount } else { avail }
+        st.machines.energy[idx] = avail - take
+        return take
+    }
+    if mmh_pos_in_graph_bounds(x, y, z) {
+        if TransmitterGrid.node_at(st.transmitters, dim, graph.pack_pos(x, y, z)) is .Some(node) {
+            if st.transmitters.node_kind[node.to_u64()] == tx_kind_to_u8(.UniversalCable) {
+                let _rebuilt: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+                return TransmitterGrid.extract(mut st.transmitters, node, tx_energy_key(), amount, false)
+            }
+        }
+    }
+    0i64
+}
+
+/// Inserts up to `amount_mb` millibuckets of `fluid_id` into the machine or Dynamic Tank
+/// at `(dim, x, y, z)`, returning accepted millibuckets.
+pub fn insert_block_fluid(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32, fluid_id: u16, amount_mb: i64) -> i64 {
+    if amount_mb <= 0i64 || fluid_id == FLUID_EMPTY {
+        return 0i64
+    }
+    let idx: u64 = mmh_find_machine_at(st.machines, x, y, z)
+    if idx != MMH_INDEX_NONE && !mmh_is_energy_cube(st.machines, idx) {
+        return MekMachinePool.insert_fluid_in(mut st.machines, idx, fluid_key(fluid_id).bits, amount_mb)
+    }
+    let tidx: u64 = mmh_find_tank_at(st, dim, x, y, z)
+    if tidx != MMH_INDEX_NONE {
+        let max_mb: i64 = resource.I64_MAX / MMH_DROPLETS_PER_MB
+        let safe_mb: i64 = if amount_mb > max_mb { max_mb } else { amount_mb }
+        let tank: DynamicTank = st.multiblocks.tanks[tidx]
+        let accepted_drop: i64 = DynamicTank.insert_fluid(mut tank, fluid_id, safe_mb * MMH_DROPLETS_PER_MB)
+        st.multiblocks.tanks[tidx] = tank
+        return accepted_drop / MMH_DROPLETS_PER_MB
+    }
+    0i64
+}
+
+/// Inserts up to `amount_mb` millibuckets of `chem_id` into the machine or Dynamic Tank
+/// at `(dim, x, y, z)`, spilling into `ChemicalInfuser`'s secondary tank when the primary
+/// tank rejects the chemical. Returns accepted millibuckets.
+pub fn insert_block_chemical(mut st: MekModState, dim: i32, x: i32, y: i32, z: i32, chem_id: u16, amount_mb: i64) -> i64 {
+    if amount_mb <= 0i64 || chem_id == CHEM_EMPTY {
+        return 0i64
+    }
+    let idx: u64 = mmh_find_machine_at(st.machines, x, y, z)
+    if idx != MMH_INDEX_NONE && !mmh_is_energy_cube(st.machines, idx) {
+        let ckey: u64 = chemical_key(chem_id).bits
+        let added: i64 = MekMachinePool.insert_chem_in(mut st.machines, idx, ckey, amount_mb)
+        if added == 0i64 && st.machines.kind[idx] == .ChemicalInfuser {
+            return MekMachinePool.insert_chem_in2(mut st.machines, idx, ckey, amount_mb)
+        }
+        return added
+    }
+    let tidx: u64 = mmh_find_tank_at(st, dim, x, y, z)
+    if tidx != MMH_INDEX_NONE {
+        let max_mb: i64 = resource.I64_MAX / MMH_DROPLETS_PER_MB
+        let safe_mb: i64 = if amount_mb > max_mb { max_mb } else { amount_mb }
+        let tank: DynamicTank = st.multiblocks.tanks[tidx]
+        let accepted_drop: i64 = DynamicTank.insert_chemical(mut tank, chem_id, safe_mb * MMH_DROPLETS_PER_MB)
+        st.multiblocks.tanks[tidx] = tank
+        return accepted_drop / MMH_DROPLETS_PER_MB
+    }
+    0i64
+}
+
+/// Flushes dirty transmitter clusters and encodes `st` into a BLAKE3-authenticated `MKSV1` save blob.
+pub fn on_world_save(mut st: MekModState) -> Vec<u8> {
+    let _rebuilt: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    encode_mek_mod_save(st)
+}
+
+/// Atomically restores an authenticated `MKSV1` save blob into `st`, preserving existing recipes
+/// (or populating the 290-recipe core index when empty) and rebuilding spatial multiblock and
+/// transmitter cluster indices on success. Leaves `st` untouched if validation fails.
+pub fn on_world_load(mut st: MekModState, raw: [u8]) -> Result<MekSaveSummary, str> {
+    let summary: MekSaveSummary = match load_mek_mod_save(raw, mut st) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    mmh_ensure_recipes(mut st)
+    mmh_rebuild_mb_pool(mut st)
+    let _rebuilt: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    .Ok(move summary)
+}
+
 /// Opens `scr` as the active Mekanism screen rendered by `on_hud_2d`.
 pub fn open_screen(mut st: MekModState, scr: MekActiveScreen) {
+    if scr != .Machine && (st.selected_id & MMH_SEL_DYNAMIC_TANK_BIT) != 0u32 {
+        st.selected_id = 0u32
+    }
     st.active_screen = scr
 }
 
 /// Closes the active Mekanism screen and dismisses any open frequency popover.
 pub fn close_screen(mut st: MekModState) {
+    if (st.selected_id & MMH_SEL_DYNAMIC_TANK_BIT) != 0u32 {
+        st.selected_id = 0u32
+    }
     st.active_screen = .None
     st.ui.qio_freq_dropdown_open = false
 }
@@ -1009,7 +2316,9 @@ pub fn on_server_tick(mut st: MekModState) {
         )
     }
 
+    mmh_step_live_machines_pre(mut st.machines, st.recipes)
     step_all(mut st.machines, st.recipes, st.env)
+    mmh_step_live_machines_post(mut st.machines)
 
     let mi: u64 = 0u64
     while mi < st.multiblocks.matrices.len() {
@@ -1117,31 +2426,47 @@ pub fn on_hud_2d(mut st: MekModState, mut ctx: ui.UiContext) {
     match st.active_screen {
         .None => {},
         .Machine => {
-            let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
-            let view: MekMachineView = mmh_build_machine_view(st, idx)
-            let act: MekMachineAction = render_machine_gui(
-                mut ctx,
-                th,
-                view,
-                st.ui.player_inv_keys,
-                st.ui.player_inv_amounts,
-            )
-            if act.side_tab_clicked {
-                st.ui.machine_side_config_open = !st.ui.machine_side_config_open
-            }
-            if act.upgrade_tab_clicked {
-                st.ui.machine_upgrades_open = !st.ui.machine_upgrades_open
-            }
-            if act.redstone_clicked {
-                st.ui.machine_redstone_mode = act.redstone_mode
-            }
-            if idx != MMH_INDEX_NONE && act.clicked_side_face >= 0i32 && act.clicked_side_face < 6i32 {
-                let face: u8 = act.clicked_side_face.to_u8()
-                st.machines.side_cfg[idx] = set_side_mode(
-                    st.machines.side_cfg[idx],
-                    face,
-                    mmh_side_mode_from_kit(act.next_side_mode),
+            if (st.selected_id & MMH_SEL_DYNAMIC_TANK_BIT) != 0u32 {
+                let raw_id: u32 = st.selected_id & (~MMH_SEL_DYNAMIC_TANK_BIT)
+                let tidx: u64 = mmh_select_idx(st.multiblocks.tanks.len(), raw_id)
+                let view: MekMachineView = mmh_build_dynamic_tank_view(st, tidx)
+                let _act: MekMachineAction = render_machine_screen_gui(
+                    mut ctx,
+                    th,
+                    .DynamicTank,
+                    view,
+                    st.ui.player_inv_keys,
+                    st.ui.player_inv_amounts,
                 )
+            } else {
+                let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
+                let screen: MekScreenId = mmh_machine_screen_id(st.machines, idx)
+                let view: MekMachineView = mmh_build_machine_view(st, idx)
+                let act: MekMachineAction = render_machine_screen_gui(
+                    mut ctx,
+                    th,
+                    screen,
+                    view,
+                    st.ui.player_inv_keys,
+                    st.ui.player_inv_amounts,
+                )
+                if act.side_tab_clicked {
+                    st.ui.machine_side_config_open = !st.ui.machine_side_config_open
+                }
+                if act.upgrade_tab_clicked {
+                    st.ui.machine_upgrades_open = !st.ui.machine_upgrades_open
+                }
+                if act.redstone_clicked {
+                    st.ui.machine_redstone_mode = act.redstone_mode
+                }
+                if idx != MMH_INDEX_NONE && act.clicked_side_face >= 0i32 && act.clicked_side_face < 6i32 {
+                    let face: u8 = act.clicked_side_face.to_u8()
+                    st.machines.side_cfg[idx] = set_side_mode(
+                        st.machines.side_cfg[idx],
+                        face,
+                        mmh_side_mode_from_kit(act.next_side_mode),
+                    )
+                }
             }
         },
         .Factory => {
@@ -1162,7 +2487,13 @@ pub fn on_hud_2d(mut st: MekModState, mut ctx: ui.UiContext) {
         .Fission => {
             let idx: u64 = mmh_select_idx(st.multiblocks.fissions.len(), st.selected_id)
             let view: MekReactorView = mmh_build_fission_view(st, idx)
-            let act: MekReactorAction = render_fission_gui(mut ctx, th, view)
+            let act: MekReactorAction = render_fission_gui_with_inv(
+                mut ctx,
+                th,
+                view,
+                st.ui.player_inv_keys,
+                st.ui.player_inv_amounts,
+            )
             if act.temp_unit_clicked {
                 st.temp_celsius = act.show_celsius
             }

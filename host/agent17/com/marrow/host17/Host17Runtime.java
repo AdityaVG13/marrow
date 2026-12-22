@@ -3,6 +3,7 @@ package com.marrow.host17;
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.bridge.MarrowNative;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
@@ -10,9 +11,13 @@ import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.CodeSource;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -90,6 +95,7 @@ public final class Host17Runtime {
     private final NativeBackend backend;
     private boolean bound;
     private volatile boolean initialized, clotLoaded;
+    private volatile int mountedClotCount;
     private volatile long lastAsciiHash, lastNonlatinHash;
     private volatile boolean hasAsciiHash, hasNonlatinHash;
     private volatile String lastJarPathSent;
@@ -179,6 +185,8 @@ public final class Host17Runtime {
         frame.putLong(OFF_PACKET_ARENA_ADDR, pa);
         frame.putFloat(OFF_OUT_FOV_SCALE, 1.0f);
         frame.putShort(HF_BAKE_ICON_CAP, (short) BAKE_ICON_CAP);
+        frame.putInt(HF_CLICKED_FACE, -1);
+        frame.put(HF_TARGET_BLOCK_FACE, (byte) FACE_NONE);
 
         if (publishToBridge) {
             MarrowBridge.frameAddr = fa;
@@ -190,30 +198,28 @@ public final class Host17Runtime {
 
         if (this.bound) {
             setConfig("game_dir", this.gameDir.toAbsolutePath().toString());
-            Path clot = findFile(clotProp,
-                this.gameDir.resolve("pack.clot"),
-                this.gameDir.resolve(".marrow").resolve("pack.clot"));
-            if (clot != null) {
-                long t0 = System.nanoTime();
-                String cs = clot.toAbsolutePath().toString();
-                setConfig("clot_path", cs);
-                this.clotLoaded = mmapClot(0, cs) > 0;
-                frame.putLong(OFF_CLOT_MMAP_US, Math.max(1L, (System.nanoTime() - t0) / 1000L));
-            }
+            int mounted = mountClots(clotProp);
             syncHooksMask();
-            System.out.println("[Marrow17] loaded " + dll.getFileName() + " via JNI" + (clotLoaded ? " (+clot)" : ""));
+            System.out.println("[Marrow17] loaded " + dll.getFileName() + " via JNI"
+                + (mounted > 0 ? " (+clot" + (mounted > 1 ? " x" + mounted : "") + ")" : ""));
         }
     }
 
     /** Test-only constructor binding directly to a mock backend without requiring a DLL file on disk. */
     public static Host17Runtime forTesting(Path gameDir, boolean headless, boolean agent, NativeBackend backend) {
+        return forTesting(gameDir, null, headless, agent, backend);
+    }
+
+    /** Test-only constructor binding to a mock backend with an explicit {@code -Dmarrow.clot} value. */
+    public static Host17Runtime forTesting(
+            Path gameDir, String clotProp, boolean headless, boolean agent, NativeBackend backend) {
         try {
             Path marker = gameDir.resolve("mock-marrow.bin");
             if (!Files.exists(marker)) {
                 Files.createDirectories(gameDir);
                 Files.write(marker, new byte[] { 1 });
             }
-            return new Host17Runtime(gameDir, gameDir, marker.toString(), null, headless, agent, backend, false);
+            return new Host17Runtime(gameDir, gameDir, marker.toString(), clotProp, headless, agent, backend, false);
         } catch (IOException e) {
             throw new IllegalStateException("failed to create mock runtime", e);
         }
@@ -254,7 +260,13 @@ public final class Host17Runtime {
     public boolean isBound() { return bound; }
     public boolean isInitialized() { return initialized; }
     public boolean hasClot() { return clotLoaded; }
-    public void setClotLoadedForTest(boolean v) { this.clotLoaded = v; }
+    public int mountedClotCount() { return mountedClotCount; }
+    public void setClotLoadedForTest(boolean v) {
+        this.clotLoaded = v;
+        if (!v) {
+            this.mountedClotCount = 0;
+        }
+    }
 
     public void syncHooksMask() {
         MarrowBridge.activeHooksMask = frame.getLong(OFF_ACTIVE_HOOKS_MASK);
@@ -340,8 +352,82 @@ public final class Host17Runtime {
         }
     }
 
+    /**
+     * Mounts up to {@link Host17Abi#MAX_CLOT_SLOTS} (16) {@code .clot} files from a
+     * {@link File#pathSeparator}-delimited {@code -Dmarrow.clot} property into slots
+     * {@code 0..15}. Falls back to {@code gameDir/pack.clot} or
+     * {@code gameDir/.marrow/pack.clot} only when {@code clotProp} is null or blank.
+     */
+    public int mountClots(String clotProp) {
+        if (!bound) {
+            return 0;
+        }
+        List<String> paths = splitClotPaths(clotProp);
+        if (clotProp == null || clotProp.trim().isEmpty()) {
+            Path def = findFile(null,
+                this.gameDir.resolve("pack.clot"),
+                this.gameDir.resolve(".marrow").resolve("pack.clot"));
+            if (def != null) {
+                paths = Collections.singletonList(def.toString());
+            }
+        }
+        if (paths.isEmpty()) {
+            return 0;
+        }
+        long t0 = System.nanoTime();
+        int slot = 0;
+        for (int i = 0; i < paths.size() && slot < MAX_CLOT_SLOTS; i++) {
+            String seg = paths.get(i);
+            Path p;
+            try {
+                p = Paths.get(seg);
+            } catch (InvalidPathException e) {
+                System.err.println("[Marrow17] invalid clot path: " + seg);
+                continue;
+            }
+            if (!Files.isRegularFile(p)) {
+                System.err.println("[Marrow17] clot not found: " + seg);
+                continue;
+            }
+            String cs = p.toAbsolutePath().toString();
+            if (mmapClot(slot, cs) > 0) {
+                setConfig(slot == 0 ? "clot_path" : ("clot_path." + slot), cs);
+                slot++;
+            } else {
+                System.err.println("[Marrow17] failed to mount clot slot " + slot + ": " + cs);
+            }
+        }
+        if (slot > 0) {
+            this.mountedClotCount = slot;
+            frame.putLong(OFF_CLOT_MMAP_US, Math.max(1L, (System.nanoTime() - t0) / 1000L));
+        }
+        return slot;
+    }
+
+    public static List<String> splitClotPaths(String prop) {
+        return splitClotPaths(prop, File.pathSeparator);
+    }
+
+    static List<String> splitClotPaths(String prop, String sep) {
+        if (prop == null || prop.trim().isEmpty() || sep == null || sep.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<String>();
+        for (int i = 0, j; i <= prop.length() && out.size() < MAX_CLOT_SLOTS; i = j + sep.length()) {
+            j = prop.indexOf(sep, i);
+            if (j < 0) {
+                j = prop.length();
+            }
+            String s = prop.substring(i, j).trim();
+            if (!s.isEmpty()) {
+                out.add(s);
+            }
+        }
+        return Collections.unmodifiableList(out);
+    }
+
     public int mmapClot(int slot, String clotPath) {
-        if (!bound || slot < 0 || slot >= 16 || clotPath == null || clotPath.isEmpty()) {
+        if (!bound || slot < 0 || slot >= MAX_CLOT_SLOTS || clotPath == null || clotPath.isEmpty()) {
             return -1;
         }
         byte[] bytes = clotPath.getBytes(StandardCharsets.UTF_8);

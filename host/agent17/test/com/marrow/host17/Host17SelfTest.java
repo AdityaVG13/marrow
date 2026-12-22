@@ -2,13 +2,19 @@ package com.marrow.host17;
 
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.bridge.MarrowBridge17;
+import com.marrow.bridge.MarrowNative;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
+import java.io.PrintStream;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -47,6 +53,7 @@ public final class Host17SelfTest {
         testPatcherAndLiveExecution();
         testGeneratedSubclasses();
         testRuntimeAndRings(workDir, mcJar);
+        testSplitAndMountClots(workDir);
         testVirtualPack17();
         testContentBridge17();
         testAdapter17(workDir);
@@ -81,6 +88,14 @@ public final class Host17SelfTest {
         check(HF_OUT_FOG_RGBA == 0x3C8, "HF_OUT_FOG_RGBA");
         check(OFF_BLOOD_UBO == 0x600, "OFF_BLOOD_UBO");
         check(OFF_STATUS_LEN == 0xD00 && OFF_STATUS_BUF == 0xD04, "STATUS offsets");
+        check(MAX_CLOT_SLOTS == 16 && FACE_NONE == 0xFF, "MAX_CLOT_SLOTS and FACE_NONE");
+        check(OUT_CANCEL_EVENT == 1 && OUT_CANCEL_INTERACT == (1 << 11), "OUT_CANCEL bits");
+        check(INTERACT_FLAG_SNEAKING == 1 && INTERACT_FLAG_OFFHAND == 2, "INTERACT_FLAG bits");
+        check(HF_HELD_ITEM_HASH == 0x0D8 && HF_HELD_ITEM_COUNT == 0x0E0 && HF_CLICKED_FACE == 0x0E4,
+            "HF_HELD_ITEM / HF_CLICKED_FACE offsets");
+        check(HF_PLAYER_INV_ADDR == 0x0E8 && HF_PLAYER_INV_GEN == 0x0F0 && HF_INTERACT_FLAGS == 0x0F4,
+            "HF_PLAYER_INV / HF_INTERACT_FLAGS offsets");
+        check(HF_HELD_STACK_BYTES == 16, "HF_HELD_STACK_BYTES");
 
         int[] xs = { 0, 1, -1, 123456, -987654, 33554431, -33554432 };
         int[] ys = { 0, 1, -1, 64, 255, 2047, -2048 };
@@ -101,8 +116,15 @@ public final class Host17SelfTest {
 
     public static final class TraceSink {
         public static final StringBuilder LOG = new StringBuilder();
+        public static boolean vetoNext;
+        public static int lastSum;
         public static void mark(int tag) { LOG.append(tag).append(','); }
-        public static void reset() { LOG.setLength(0); }
+        public static boolean guard(Object a, Object b, Object c, int x, int y, int z, int f) {
+            lastSum = x + y + z + f + (a != null ? 1 : 0) + (b != null ? 2 : 0) + (c != null ? 4 : 0);
+            LOG.append(vetoNext ? "V," : "P,");
+            return vetoNext;
+        }
+        public static void reset() { LOG.setLength(0); vetoNext = false; lastSum = 0; }
     }
 
     /** Exercises long/double CP slots, switches, wide iinc, try/catch at PC 0, and StackMapTable promotions. */
@@ -164,6 +186,19 @@ public final class Host17SelfTest {
             x0 += 400; // wide iinc (> 127)
             return x0;
         }
+
+        public static boolean vetoStraight(Object a, Object b, Object c, int x, int y, int z, int f) {
+            TraceSink.mark(20);
+            return false;
+        }
+
+        public static boolean vetoBranched(Object a, Object b, Object c, int x, int y, int z, int f) {
+            TraceSink.mark(21);
+            if (x > 0 && f >= 0) {
+                return false;
+            }
+            return true;
+        }
     }
 
     private static byte[] readClassBytes(Class<?> c) throws Exception {
@@ -203,7 +238,17 @@ public final class Host17SelfTest {
             MethodHook.beforeInvoke("withInvoke", "(I)I", self, "helper", "(I)I", sink, "mark", "(I)V", intConst(10)),
             MethodHook.afterInvoke("withInvoke", "(I)I", self, "helper", "(I)I", sink, "mark", "(I)V", intConst(11)),
             MethodHook.head("wideLoop", "(I)I", sink, "mark", "(I)V", intConst(12)),
-            MethodHook.tail("wideLoop", "(I)I", sink, "mark", "(I)V", intConst(13))
+            MethodHook.tail("wideLoop", "(I)I", sink, "mark", "(I)V", intConst(13)),
+            MethodHook.headVeto("vetoStraight",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;IIII)Z",
+                sink, "guard",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;IIII)Z",
+                true, ALOAD_0, ALOAD_1, ALOAD_2, ILOAD_3, iload(4), iload(5), iload(6)),
+            MethodHook.headVeto("vetoBranched",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;IIII)Z",
+                sink, "guard",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;IIII)Z",
+                true, ALOAD_0, ALOAD_1, ALOAD_2, ILOAD_3, iload(4), iload(5), iload(6))
         );
         byte[] patched = ClassFilePatcher.patch(orig, hooks);
         check(patched != null && patched.length > orig.length, "StressTarget patched");
@@ -244,6 +289,31 @@ public final class Host17SelfTest {
         check("1,2,1,2,3,4,3,4,5,6,5,6,7,8,10,11,10,11,12,13,".equals(TraceSink.LOG.toString()),
             "hook trace exact: " + TraceSink.LOG);
 
+        Method mVs = loaded.getMethod("vetoStraight",
+            Object.class, Object.class, Object.class, int.class, int.class, int.class, int.class);
+        Method mVb = loaded.getMethod("vetoBranched",
+            Object.class, Object.class, Object.class, int.class, int.class, int.class, int.class);
+        TraceSink.reset();
+        TraceSink.vetoNext = true;
+        check(Boolean.TRUE.equals(mVs.invoke(null, "a", null, "c",
+            Integer.valueOf(1), Integer.valueOf(2), Integer.valueOf(3), Integer.valueOf(4))),
+            "vetoStraight returns true on veto");
+        check(TraceSink.lastSum == (1 + 2 + 3 + 4 + 1 + 4), "headVeto forwarded all 7 args");
+        TraceSink.vetoNext = false;
+        check(Boolean.FALSE.equals(mVs.invoke(null, null, null, null,
+            Integer.valueOf(0), Integer.valueOf(0), Integer.valueOf(0), Integer.valueOf(0))),
+            "vetoStraight falls through when not vetoed");
+        TraceSink.vetoNext = true;
+        check(Boolean.TRUE.equals(mVb.invoke(null, null, null, null,
+            Integer.valueOf(5), Integer.valueOf(0), Integer.valueOf(0), Integer.valueOf(2))),
+            "vetoBranched returns true on veto");
+        TraceSink.vetoNext = false;
+        check(Boolean.FALSE.equals(mVb.invoke(null, null, null, null,
+            Integer.valueOf(5), Integer.valueOf(0), Integer.valueOf(0), Integer.valueOf(2))),
+            "vetoBranched runs body when not vetoed");
+        check("V,P,20,V,P,21,".equals(TraceSink.LOG.toString()),
+            "headVeto trace exact: " + TraceSink.LOG);
+
         // No-op when no method matches.
         check(ClassFilePatcher.patch(orig, Collections.singletonList(
             MethodHook.head("doesNotExist", "()V", sink, "mark", "(I)V", intConst(1)))) == null,
@@ -263,23 +333,38 @@ public final class Host17SelfTest {
             int major = ((g[6] & 0xFF) << 8) | (g[7] & 0xFF);
             check(magic == 0xCAFEBABE && major == 52 && g.length > 80, "generated subclass #" + i);
         }
+        String proxyBlkLatin = new String(gens[0], StandardCharsets.ISO_8859_1);
+        check(proxyBlkLatin.contains("isInteractCancelled"), "MarrowProxyBlock17 calls isInteractCancelled");
     }
 
     private static final class MockBackend implements Host17Runtime.NativeBackend {
         private long nextAddr = 0x1000_0007L; // intentionally unaligned to exercise 128B padding
         private final Map<Long, ByteBuffer> bufs = new LinkedHashMap<Long, ByteBuffer>();
         final Map<String, String> configs = new LinkedHashMap<String, String>();
+        final List<String> configLog = new ArrayList<String>();
+        final List<String> mmapLog = new ArrayList<String>();
         final Map<Long, byte[]> queries = new HashMap<Long, byte[]>();
-        int initCalls, shutdownCalls, dispatchCalls, pollCalls, resizeW, resizeH, configCalls;
+        int initCalls, shutdownCalls, dispatchCalls, pollCalls, resizeW, resizeH, configCalls, lastReloadSlot;
         long lastHook, lastGlLoader, lastMmapSlot;
-        String lastMmapPath, lastReloadDll, lastReloadShadow;
+        String lastMmapPath, lastReloadDll, lastReloadShadow, failMmapSuffix;
         int nextDispatchOut;
+        int nextDispatchFrameOut;
+        long nextReloadHooksMask;
+        boolean setReloadHooksMask;
+        ByteBuffer lastFrameBuf;
 
         @Override public boolean loadLibrary(String absPath) { return true; }
         @Override public int abiVersion() { return ABI_VERSION; }
         @Override public int init(long fa, long gl) { initCalls++; lastGlLoader = gl; return 0; }
         @Override public void shutdown() { shutdownCalls++; }
-        @Override public int dispatch(long fa, long hb) { dispatchCalls++; lastHook = hb; return nextDispatchOut; }
+        @Override public int dispatch(long fa, long hb) {
+            dispatchCalls++;
+            lastHook = hb;
+            if (nextDispatchFrameOut != 0 && lastFrameBuf != null) {
+                lastFrameBuf.putInt(OFF_OUT_FLAGS, nextDispatchFrameOut);
+            }
+            return nextDispatchOut;
+        }
         @Override public void onResize(long fa, int w, int h) { resizeW = w; resizeH = h; }
         @Override public int pollControl(long fa) { pollCalls++; return 0; }
         @Override public long directBufferAddress(ByteBuffer b) {
@@ -296,11 +381,19 @@ public final class Host17SelfTest {
         @Override public int mmapClot(int slot, byte[] pathUtf8) {
             lastMmapSlot = slot;
             lastMmapPath = pathUtf8 != null ? new String(pathUtf8, StandardCharsets.UTF_8) : "";
+            mmapLog.add(slot + "=" + lastMmapPath);
+            if (failMmapSuffix != null && lastMmapPath.endsWith(failMmapSuffix)) {
+                return -11;
+            }
             return 4096;
         }
         @Override public int reloadMod(int slot, byte[] dllUtf8, byte[] shadowUtf8) {
+            lastReloadSlot = slot;
             lastReloadDll = dllUtf8 != null ? new String(dllUtf8, StandardCharsets.UTF_8) : "";
             lastReloadShadow = shadowUtf8 != null ? new String(shadowUtf8, StandardCharsets.UTF_8) : "";
+            if (setReloadHooksMask && lastFrameBuf != null) {
+                lastFrameBuf.putLong(OFF_ACTIVE_HOOKS_MASK, nextReloadHooksMask);
+            }
             return 0;
         }
         @Override public int setConfig(byte[] keyUtf8, byte[] valUtf8) {
@@ -308,6 +401,7 @@ public final class Host17SelfTest {
             String k = keyUtf8 != null ? new String(keyUtf8, StandardCharsets.UTF_8) : "";
             String v = valUtf8 != null ? new String(valUtf8, StandardCharsets.UTF_8) : "";
             configs.put(k, v);
+            configLog.add(k + "=" + v);
             return 0;
         }
         @Override public long query(long kind, long arg, long outAddr, long outCap) {
@@ -346,6 +440,39 @@ public final class Host17SelfTest {
         check(rt.mmapClot(-1, "x") == -1 && rt.mmapClot(16, "x") == -1, "mmapClot rejects bad slot");
         check(rt.mmapClot(0, "pack.clot") == 4096 && rt.hasClot(), "mmapClot ok");
         check(rt.reloadMod(0, "a.dll", "shadow") == 0 && "a.dll".equals(mb.lastReloadDll), "reloadMod ok");
+        check(rt.reloadMod(-1, "a.dll", null) == -1 && rt.reloadMod(256, "a.dll", null) == -1, "reloadMod rejects bad slot");
+        check(rt.reloadMod(1, null, null) == -1 && rt.reloadMod(1, "", null) == -1, "reloadMod rejects null/empty dll");
+        mb.lastFrameBuf = rt.frame;
+        mb.setReloadHooksMask = true;
+        mb.nextReloadHooksMask = HOOK_BLOCK_INTERACT | HOOK_HUD_2D;
+        check(rt.reloadMod(7, "b.dll", null) == 0 && mb.lastReloadSlot == 7 && "".equals(mb.lastReloadShadow),
+            "reloadMod null shadow ok");
+        check(MarrowBridge.activeHooksMask == (HOOK_BLOCK_INTERACT | HOOK_HUD_2D), "reloadMod syncs activeHooksMask");
+        mb.setReloadHooksMask = false;
+        rt.frame.putLong(OFF_ACTIVE_HOOKS_MASK, 0L);
+        rt.syncHooksMask();
+        check(rt.mmapClot(0, null) == -1 && rt.mmapClot(0, "") == -1, "mmapClot rejects null/empty path");
+        char[] over = new char[4097];
+        Arrays.fill(over, 'a');
+        String overStr = new String(over);
+        check(rt.mmapClot(0, overStr) == -1, "mmapClot rejects >4096B path");
+        check(rt.setConfig(overStr, "v") == -1, "setConfig rejects >4096B key");
+        check(rt.reloadMod(0, overStr, null) == -1 && rt.reloadMod(0, "a.dll", overStr) == -1,
+            "reloadMod rejects >4096B path");
+        check(rt.frame.getInt(HF_CLICKED_FACE) == -1, "HF_CLICKED_FACE defaults to -1");
+        check((rt.frame.get(HF_TARGET_BLOCK_FACE) & 0xFF) == FACE_NONE, "HF_TARGET_BLOCK_FACE defaults to FACE_NONE");
+
+        // Verify MarrowNative native methods match JNI bridge signatures.
+        try {
+            Method mMmap = MarrowNative.class.getDeclaredMethod("mmapClot", int.class, byte[].class);
+            Method mReload = MarrowNative.class.getDeclaredMethod("reloadMod", int.class, byte[].class, byte[].class);
+            Method mCfg = MarrowNative.class.getDeclaredMethod("setConfig", byte[].class, byte[].class);
+            check(Modifier.isNative(mMmap.getModifiers()) && mMmap.getReturnType() == int.class, "MarrowNative.mmapClot sig");
+            check(Modifier.isNative(mReload.getModifiers()) && mReload.getReturnType() == int.class, "MarrowNative.reloadMod sig");
+            check(Modifier.isNative(mCfg.getModifiers()) && mCfg.getReturnType() == int.class, "MarrowNative.setConfig sig");
+        } catch (NoSuchMethodException e) {
+            check(false, "MarrowNative missing method: " + e);
+        }
 
         mb.queries.put(Long.valueOf((QUERY_ASSET_BYTES << 32) ^ 77L), "hello17".getBytes(StandardCharsets.UTF_8));
         byte[] q = rt.queryBytes(QUERY_ASSET_BYTES, 77L);
@@ -416,6 +543,149 @@ public final class Host17SelfTest {
         check(!rt.isInitialized() && mb.shutdownCalls == 1, "shutdown ok");
     }
 
+    private static void testSplitAndMountClots(Path workDir) throws Exception {
+        String sep = File.pathSeparator;
+        check(Host17Runtime.splitClotPaths(null).isEmpty(), "splitClotPaths null");
+        check(Host17Runtime.splitClotPaths("").isEmpty(), "splitClotPaths empty");
+        check(Host17Runtime.splitClotPaths("   \t  ").isEmpty(), "splitClotPaths blank");
+        check(Host17Runtime.splitClotPaths(sep + sep + "  " + sep).isEmpty(), "splitClotPaths only separators");
+        check(Collections.singletonList("pack.clot").equals(Host17Runtime.splitClotPaths("pack.clot")), "splitClotPaths single");
+        check(Collections.singletonList("pack.clot").equals(Host17Runtime.splitClotPaths("  pack.clot  ")), "splitClotPaths trimmed");
+        check(Arrays.asList("a", "b", "c").equals(Host17Runtime.splitClotPaths("a" + sep + "b" + sep + "c")),
+            "splitClotPaths platform sep");
+        check(Arrays.asList("a", "b").equals(
+            Host17Runtime.splitClotPaths(sep + sep + "  " + sep + "a" + sep + sep + " b " + sep + "  " + sep)),
+            "splitClotPaths skips empty segments");
+        List<String> winExp = Arrays.asList("C:\\foo\\a.clot", "D:\\bar\\b.clot", "E:\\baz\\c.clot");
+        String winList = "C:\\foo\\a.clot; D:\\bar\\b.clot ;;E:\\baz\\c.clot;";
+        check(winExp.equals(Host17Runtime.splitClotPaths(winList, ";")), "splitClotPaths Windows drive letters");
+        if (";".equals(sep)) {
+            check(winExp.equals(Host17Runtime.splitClotPaths(winList)), "splitClotPaths Windows default sep");
+        }
+        List<String> posixExp = Arrays.asList("/opt/a.clot", "/opt/b.clot");
+        String posixList = "/opt/a.clot:: /opt/b.clot :";
+        check(posixExp.equals(Host17Runtime.splitClotPaths(posixList, ":")), "splitClotPaths POSIX sep");
+        if (":".equals(sep)) {
+            check(posixExp.equals(Host17Runtime.splitClotPaths(posixList)), "splitClotPaths POSIX default sep");
+        }
+        StringBuilder sb16 = new StringBuilder();
+        StringBuilder sb20 = new StringBuilder();
+        List<String> sixteen = new ArrayList<String>();
+        for (int i = 0; i < 20; i++) {
+            String p = "p" + i + ".clot";
+            if (i > 0) {
+                sb20.append(sep).append(sep);
+            }
+            sb20.append(p);
+            if (i < 16) {
+                sixteen.add(p);
+                if (i > 0) {
+                    sb16.append(sep);
+                }
+                sb16.append(p);
+            }
+        }
+        check(sixteen.equals(Host17Runtime.splitClotPaths(sb16.toString())), "splitClotPaths exact 16");
+        check(sixteen.equals(Host17Runtime.splitClotPaths(sep + sb20.toString() + sep)), "splitClotPaths caps >16 at 16");
+        check(Host17Runtime.splitClotPaths("a;b", "").isEmpty() && Host17Runtime.splitClotPaths("a;b", null).isEmpty(),
+            "splitClotPaths empty/null sep");
+
+        // Multi-clot mountClots: skips missing/failed segments, retries failed slot, sets clot_path + clot_path.<n>.
+        Path dir = Files.createDirectories(workDir.resolve("multiclot"));
+        Path fa = dir.resolve("a.clot");
+        Path fbad = dir.resolve("bad.clot");
+        Path fc = dir.resolve("c.clot");
+        Path fmiss = dir.resolve("missing.clot");
+        Files.write(fa, new byte[] { 'a' });
+        Files.write(fbad, new byte[] { 'x' });
+        Files.write(fc, new byte[] { 'c' });
+
+        MockBackend mb = new MockBackend();
+        mb.failMmapSuffix = "bad.clot";
+        Host17Runtime rt = Host17Runtime.forTesting(dir, false, false, mb);
+        mb.configLog.clear();
+        mb.mmapLog.clear();
+        PrintStream prevErr = System.err;
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        int mounted;
+        try {
+            System.setErr(new PrintStream(errBuf));
+            mounted = rt.mountClots(fa + sep + fmiss + sep + sep + fbad + sep + fc);
+        } finally {
+            System.setErr(prevErr);
+        }
+        check(mounted == 2 && rt.mountedClotCount() == 2, "mountClots mounted 2 of 4 segments");
+        check(rt.hasClot(), "mountClots sets clotLoaded");
+        check(rt.frame.getLong(OFF_CLOT_MMAP_US) >= 1L, "mountClots records OFF_CLOT_MMAP_US");
+        check(Arrays.asList("0=" + fa.toAbsolutePath(), "1=" + fbad.toAbsolutePath(), "1=" + fc.toAbsolutePath())
+            .equals(mb.mmapLog), "mountClots slot sequence and retry on failed slot");
+        check(Arrays.asList("clot_path=" + fa.toAbsolutePath(), "clot_path.1=" + fc.toAbsolutePath())
+            .equals(mb.configLog), "mountClots setConfig keys for mounted slots only");
+        String errText = new String(errBuf.toByteArray(), StandardCharsets.UTF_8);
+        check(errText.contains("missing.clot") && errText.contains("bad.clot"), "mountClots warns on missing/failed");
+
+        // All failing keeps clotLoaded false and OFF_CLOT_MMAP_US untouched.
+        mb.configLog.clear();
+        mb.mmapLog.clear();
+        rt.setClotLoadedForTest(false);
+        rt.frame.putLong(OFF_CLOT_MMAP_US, 0L);
+        try {
+            System.setErr(new PrintStream(new ByteArrayOutputStream()));
+            mounted = rt.mountClots(fbad.toString());
+        } finally {
+            System.setErr(prevErr);
+        }
+        check(mounted == 0 && !rt.hasClot() && rt.mountedClotCount() == 0
+            && rt.frame.getLong(OFF_CLOT_MMAP_US) == 0L && mb.configLog.isEmpty(),
+            "mountClots all-fail leaves clotLoaded false");
+
+        // Explicit separator-only skips default pack.clot; null/blank falls back to pack.clot.
+        Path fdef = dir.resolve("pack.clot");
+        Files.write(fdef, new byte[] { 'd' });
+        check(rt.mountClots(sep + sep) == 0 && !rt.hasClot(), "separator-only skips default fallback");
+        mb.configLog.clear();
+        check(rt.mountClots(null) == 1 && rt.hasClot()
+            && ("clot_path=" + fdef.toAbsolutePath()).equals(mb.configLog.get(0)),
+            "null fallback mounts gameDir/pack.clot");
+
+        // 18 existing files cap at 16 slots (0..15).
+        StringBuilder sb18 = new StringBuilder();
+        for (int i = 0; i < 18; i++) {
+            Path fp = dir.resolve("slot" + i + ".clot");
+            Files.write(fp, new byte[] { (byte) i });
+            if (i > 0) {
+                sb18.append(sep);
+            }
+            sb18.append(fp.toString());
+        }
+        mb.configLog.clear();
+        mb.mmapLog.clear();
+        rt.setClotLoadedForTest(false);
+        check(rt.mountClots(sb18.toString()) == 16 && rt.mountedClotCount() == 16, "mountClots caps 18 files at 16");
+        check(mb.configLog.size() == 16 && mb.configLog.get(15).startsWith("clot_path.15=")
+            && mb.mmapLog.get(15).startsWith("15="), "last mounted slot is 15");
+
+        // Constructor mounts multi-clot before block/item registration.
+        Path bootDir = Files.createDirectories(workDir.resolve("multiclot-boot"));
+        Path ba = bootDir.resolve("laserio.clot");
+        Path bb = bootDir.resolve("enderio.clot");
+        Files.write(ba, new byte[] { 1 });
+        Files.write(bb, new byte[] { 2 });
+        MockBackend bmb = new MockBackend();
+        Host17Runtime brt = Host17Runtime.forTesting(bootDir, ba + sep + bb, false, false, bmb);
+        check(brt.hasClot() && brt.mountedClotCount() == 2 && bmb.mmapLog.size() == 2,
+            "constructor mounts multi-clot eagerly before registration");
+
+        // Unbound runtime rejects mountClots / mmapClot / setConfig / reloadMod.
+        Path emptyDir = Files.createDirectories(workDir.resolve("unbound"));
+        Host17Runtime unbound = new Host17Runtime(emptyDir, emptyDir, null, null, false, false, new MockBackend(), false);
+        check(!unbound.isBound() && unbound.mountClots(fa.toString()) == 0
+            && unbound.mmapClot(0, fa.toString()) == -1
+            && unbound.setConfig("k", "v") == -1
+            && unbound.reloadMod(0, "a.dll", null) == -1,
+            "unbound runtime is a no-op");
+    }
+
     private static void testVirtualPack17() {
         final Map<Long, byte[]> assets = new HashMap<Long, byte[]>();
         assets.put(Long.valueOf(xxh64("assets/ember/textures/blocks/kiln.png")), new byte[] { 1, 2, 3 });
@@ -451,6 +721,47 @@ public final class Host17SelfTest {
         byte[] directLang = vp.getResourceBytes("raw", "lang/en_US.lang");
         check(directLang != null && "tile.raw.ore.name=Raw Ore\n".equals(new String(directLang, StandardCharsets.UTF_8)),
             "direct .lang passthrough");
+
+        // 1.7.10 plural textures/items/ & textures/blocks/ fallback to 1.13+ singular item/ & block/.
+        byte[] modernItem = new byte[] { 9, 8, 7 };
+        byte[] modernBlock = new byte[] { 6, 5, 4 };
+        byte[] modernMeta = "{\"animation\":{}}".getBytes(StandardCharsets.UTF_8);
+        byte[] colonItem = new byte[] { 3, 3, 3 };
+        byte[] legacyOverride = new byte[] { 1, 1, 1 };
+        byte[] modernShadowed = new byte[] { 2, 2, 2 };
+        assets.put(Long.valueOf(xxh64("assets/laserio/textures/item/laser_wrench.png")), modernItem);
+        assets.put(Long.valueOf(xxh64("assets/laserio/textures/item/cards/card_item.png")), modernItem);
+        assets.put(Long.valueOf(xxh64("assets/laserio/textures/block/laser_node.png")), modernBlock);
+        assets.put(Long.valueOf(xxh64("assets/laserio/textures/block/laser_node.png.mcmeta")), modernMeta);
+        assets.put(Long.valueOf(xxh64("laserio:textures/item/colon_card.png")), colonItem);
+        assets.put(Long.valueOf(xxh64("assets/laserio/textures/items/override.png")), legacyOverride);
+        assets.put(Long.valueOf(xxh64("assets/laserio/textures/item/override.png")), modernShadowed);
+
+        check(vp.resourceExists("laserio", "textures/items/laser_wrench.png"), "items/ -> item/ exists");
+        check(Arrays.equals(modernItem, vp.getResourceBytes("laserio", "textures/items/laser_wrench.png")),
+            "items/ -> item/ bytes");
+        check(Arrays.equals(modernItem, vp.getResourceBytes("laserio", "textures/items/cards/card_item.png")),
+            "nested items/ -> item/ bytes");
+        check(vp.resourceExists("laserio", "textures/blocks/laser_node.png"), "blocks/ -> block/ exists");
+        check(Arrays.equals(modernBlock, vp.getResourceBytes("laserio", "textures/blocks/laser_node.png")),
+            "blocks/ -> block/ bytes");
+        check(Arrays.equals(modernMeta, vp.getResourceBytes("laserio", "textures/blocks/laser_node.png.mcmeta")),
+            "blocks/ -> block/ .mcmeta fallback");
+        check(Arrays.equals(colonItem, vp.getResourceBytes("laserio", "textures/items/colon_card.png")),
+            "items/ -> colon-form item/ fallback");
+        check(Arrays.equals(legacyOverride, vp.getResourceBytes("laserio", "textures/items/override.png")),
+            "direct items/ takes precedence over item/");
+        check(vp.getResourceBytes("laserio", "textures/items/../item/laser_wrench.png") == null,
+            "traversal blocked before texture fallback");
+        check(VirtualPack17.mapLegacyTexturePath("textures/items/x.png").equals("textures/item/x.png"),
+            "mapLegacyTexturePath items");
+        check(VirtualPack17.mapLegacyTexturePath("textures/blocks/x.png").equals("textures/block/x.png"),
+            "mapLegacyTexturePath blocks");
+        check(VirtualPack17.mapLegacyTexturePath("textures/items_extra/x.png") == null
+            && VirtualPack17.mapLegacyTexturePath("textures/entity/x.png") == null
+            && VirtualPack17.mapLegacyTexturePath("textures/items/") == null
+            && VirtualPack17.mapLegacyTexturePath(null) == null,
+            "mapLegacyTexturePath ignores unrelated paths");
     }
 
     private static void testContentBridge17() throws Exception {
@@ -523,6 +834,45 @@ public final class Host17SelfTest {
         check(cb.drainServerTasks(null) == 3 && cb.pendingServerTasks() == 0, "server tasks drained");
     }
 
+    public static final class FakeStack {
+        public final int b;
+        private final Object item;
+        public FakeStack(Object item, int count) { this.item = item; this.b = count; }
+        public Object b() { return item; }
+    }
+
+    public static final class FakeInv {
+        public int c;
+        public FakeStack held;
+        public FakeStack h() { return held; }
+    }
+
+    public static final class FakePlayer {
+        public final int id;
+        public boolean sneaking;
+        public final FakeInv bm = new FakeInv();
+        public FakePlayer(int id) { this.id = id; }
+        public int y() { return id; }
+        public boolean an() { return sneaking; }
+    }
+
+    public static final class FakeProv {
+        public final int i;
+        public FakeProv(int dim) { this.i = dim; }
+    }
+
+    public static final class FakeProxyBlock {
+        public final int marrowDefId;
+        public FakeProxyBlock(int defId) { this.marrowDefId = defId; }
+    }
+
+    public static final class FakeWorld {
+        public final FakeProv t;
+        public Object block;
+        public FakeWorld(int dim, Object block) { this.t = new FakeProv(dim); this.block = block; }
+        public Object a(int x, int y, int z) { return block; }
+    }
+
     private static void testAdapter17(Path workDir) {
         MockBackend mb = new MockBackend();
         Host17Runtime rt = Host17Runtime.forTesting(workDir, false, true, mb);
@@ -563,6 +913,94 @@ public final class Host17SelfTest {
         check(Math.abs(inv[0] - 0.5f) < 1e-5f && Math.abs(inv[5] - 1f / 3f) < 1e-5f
             && Math.abs(inv[12] - (-2.5f)) < 1e-5f && Math.abs(inv[13] - 2f) < 1e-5f, "invert4x4 values");
         check(!Adapter17.invert4x4(new float[16], inv), "invert4x4 rejects singular");
+
+        // Block interact: held-item hash, count, clicked face, sneak flag, defId, and OUT_CANCEL_INTERACT.
+        mb.lastFrameBuf = rt.frame;
+        final Object wrenchItem = new Object();
+        final Object stickItem = new Object();
+        ad.setItemIdLookupForTest(new Adapter17.ItemIdLookup() {
+            @Override public String idOf(Object item) {
+                if (item == wrenchItem) { return "laserio:laser_wrench"; }
+                if (item == stickItem) { return "stick"; }
+                return null;
+            }
+        });
+        FakePlayer fp = new FakePlayer(42);
+        fp.sneaking = true;
+        fp.bm.c = 3;
+        fp.bm.held = new FakeStack(wrenchItem, 1);
+        FakeWorld fw = new FakeWorld(-1, new FakeProxyBlock(17));
+
+        rt.frame.putLong(OFF_ACTIVE_HOOKS_MASK, HOOK_BLOCK_INTERACT);
+        rt.syncHooksMask();
+        mb.nextDispatchOut = OUT_CANCEL_INTERACT;
+        mb.nextDispatchFrameOut = 0;
+        long evIdxBefore = rt.eventRing.getLong(RING_WRITE_OFF);
+        int rc = ad.onBlockInteract(fp, fw, new FakeStack(wrenchItem, 2), 10, 65, -7, 4);
+        check(rc == OUT_CANCEL_INTERACT && ad.lastInteractCancelled, "onBlockInteract returns OUT_CANCEL_INTERACT");
+        check(Adapter17.isInteractCancelled(rc) && MarrowBridge17.isInteractCancelled(rc), "isInteractCancelled true");
+        check(rt.frame.getLong(HF_HELD_ITEM_HASH) == xxh64("laserio:laser_wrench"), "HF_HELD_ITEM_HASH forwarded");
+        check(rt.frame.getInt(HF_HELD_ITEM_COUNT) == 2 && ad.lastHeldItemCount == 2, "HF_HELD_ITEM_COUNT forwarded");
+        check(rt.frame.getInt(HF_HELD_SLOT_FLAGS) == 3, "HF_HELD_SLOT_FLAGS forwarded");
+        check(rt.frame.getInt(HF_CLICKED_FACE) == 4 && ad.lastClickedFace == 4, "HF_CLICKED_FACE forwarded");
+        check((rt.frame.get(HF_TARGET_BLOCK_FACE) & 0xFF) == 4, "HF_TARGET_BLOCK_FACE forwarded");
+        check(rt.frame.getInt(HF_INTERACT_FLAGS) == INTERACT_FLAG_SNEAKING && ad.lastInteractFlags == 1,
+            "HF_INTERACT_FLAGS sneak bit set");
+        check(rt.eventRing.getLong(RING_WRITE_OFF) == evIdxBefore + 1L, "EV_BLOCK_INTERACT pushed");
+        int evOff = RING_DATA_OFF + (int) (evIdxBefore % EVENT_CAP) * EVENT_STRIDE;
+        check((rt.eventRing.getShort(evOff) & 0xFFFF) == EV_BLOCK_INTERACT, "event kind EV_BLOCK_INTERACT");
+        int mods = rt.eventRing.getShort(evOff + 2) & 0xFFFF;
+        check((mods & 0xFF) == 42 && ((mods >>> 8) & 7) == 4 && ((mods >>> 12) & 1) == 1 && ((mods >>> 13) & 7) == 7,
+            "event mods packs pid/face/sneak/dim");
+        long evPos = (rt.eventRing.getInt(evOff + 4) & 0xFFFFFFFFL)
+            | ((rt.eventRing.getInt(evOff + 8) & 0xFFFFFFFFL) << 32);
+        check(unpackX(evPos) == 10 && unpackY(evPos) == 65 && unpackZ(evPos) == -7, "event pos unpacked");
+        check(rt.eventRing.getInt(evOff + 12) == 17, "event defId read from proxy block");
+
+        // Bare ID normalized to minecraft:, reads held stack from player.bm.h() when onBlockUse called, OUT_CANCEL_INTERACT via frame.
+        fp.sneaking = false;
+        fp.bm.c = 0;
+        fp.bm.held = new FakeStack(stickItem, 16);
+        mb.nextDispatchOut = 0;
+        mb.nextDispatchFrameOut = OUT_CANCEL_INTERACT;
+        int rcUse = ad.onBlockUse(9, null, new FakeWorld(0, null), new int[] { 1, 2, 3 }, fp, Integer.valueOf(5), MC_1_7_10);
+        check((rcUse & OUT_CANCEL_INTERACT) != 0 && ad.lastInteractCancelled, "OUT_CANCEL_INTERACT read from OFF_OUT_FLAGS");
+        check((rt.frame.getInt(OFF_OUT_FLAGS) & OUT_CANCEL_INTERACT) == 0, "OFF_OUT_FLAGS OUT_CANCEL_INTERACT cleared");
+        check(rt.frame.getLong(HF_HELD_ITEM_HASH) == xxh64("minecraft:stick"), "bare item id normalized");
+        check(rt.frame.getInt(HF_HELD_ITEM_COUNT) == 16 && rt.frame.getInt(HF_CLICKED_FACE) == 5, "onBlockUse count/face");
+        check(rt.frame.getInt(HF_INTERACT_FLAGS) == 0, "sneak bit cleared");
+
+        // OUT_CANCEL_EVENT cancels; non-cancel flag does not; stale OFF_OUT_FLAGS cleared; empty hand & invalid face reset fields.
+        mb.nextDispatchFrameOut = 0;
+        mb.nextDispatchOut = OUT_CANCEL_EVENT;
+        check(Adapter17.isInteractCancelled(ad.onBlockInteract(null, null, null, 0, 0, 0, 99)), "OUT_CANCEL_EVENT cancels");
+        check(rt.frame.getLong(HF_HELD_ITEM_HASH) == 0L && rt.frame.getInt(HF_HELD_ITEM_COUNT) == 0, "empty hand resets hash/count");
+        check(rt.frame.getInt(HF_CLICKED_FACE) == -1 && (rt.frame.get(HF_TARGET_BLOCK_FACE) & 0xFF) == FACE_NONE,
+            "invalid face writes -1 / FACE_NONE");
+
+        rt.frame.putInt(OFF_OUT_FLAGS, OUT_CANCEL_INTERACT); // stale bit must be cleared before dispatch
+        mb.nextDispatchOut = OUT_DIRTY_CHUNKS;
+        int rcPass = ad.onBlockInteract(null, null, new FakeStack(wrenchItem, 0), 0, 0, 0, -1);
+        check(!Adapter17.isInteractCancelled(rcPass) && !ad.lastInteractCancelled, "non-cancel flag does not cancel");
+        check(rt.frame.getLong(HF_HELD_ITEM_HASH) == 0L && rt.frame.getInt(HF_HELD_ITEM_COUNT) == 0, "zero-count stack resets");
+
+        // MarrowBridge17.onBlockInteract gate and boolean conversion.
+        MarrowBridge17.Hooks17 prevHooks = MarrowBridge17.hooks;
+        try {
+            MarrowBridge17.hooks = ad;
+            mb.nextDispatchOut = OUT_CANCEL_INTERACT;
+            MarrowBridge.activeHooksMask = 0L;
+            check(!MarrowBridge17.onBlockInteract(fp, fw, null, 1, 2, 3, 1), "MarrowBridge17 gated when mask 0");
+            MarrowBridge.activeHooksMask = HOOK_BLOCK_INTERACT;
+            check(MarrowBridge17.onBlockInteract(fp, fw, null, 1, 2, 3, 1), "MarrowBridge17 returns true on OUT_CANCEL_INTERACT");
+            mb.nextDispatchOut = 0;
+            check(!MarrowBridge17.onBlockInteract(fp, fw, null, 1, 2, 3, 1), "MarrowBridge17 returns false on 0");
+        } finally {
+            MarrowBridge17.hooks = prevHooks;
+            MarrowBridge.activeHooksMask = 0L;
+            mb.nextDispatchOut = 0;
+            mb.nextDispatchFrameOut = 0;
+        }
 
         // Lifecycle
         rt.frame.putLong(OFF_ACTIVE_HOOKS_MASK, HOOK_FRAME_BEGIN | HOOK_FRAME_END);

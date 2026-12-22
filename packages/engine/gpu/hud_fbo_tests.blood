@@ -1,0 +1,305 @@
+namespace gpu
+
+// Pure CPU-side unit, boundary, 256-case seeded property, shader-marker, and
+// zero-allocation budget tests for `hud_fbo.blood`. Zero FFI/GL service calls
+// so this file runs cleanly under `caps: []` (BLK-001).
+
+priv const HF_TEST_SEED: u64 = 0x6D61_7272_6F77u64
+priv const HF_TEST_CASES: u64 = 256u64
+
+@overflow(wrap)
+priv fn hf_test_rng_next(mut st: u64) -> u64 {
+    st = st + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = (st ^ (st >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let w: u64 = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    w ^ (w >> 31u64)
+}
+
+priv fn hf_test_pick_dim(mut rng: u64) -> i32 {
+    let r: u64 = hf_test_rng_next(mut rng)
+    let mode: u64 = r & 7u64
+    if mode == 0u64 {
+        std.i32.MIN
+    } else if mode == 1u64 {
+        std.i32.MAX
+    } else if mode == 2u64 {
+        0i32
+    } else if mode == 3u64 {
+        -1i32
+    } else if mode == 4u64 {
+        1i32
+    } else if mode == 5u64 {
+        HUD_FBO_MAX_DIM
+    } else if mode == 6u64 {
+        HUD_FBO_MAX_DIM + 1i32
+    } else {
+        ((r >> 16u64) % 20000u64).to_i32() - 1000i32
+    }
+}
+
+priv fn hf_test_tri_vertex(vid: i32) -> (f32, f32, f32, f32) {
+    let cx: f32 = (vid & 1i32).to_f32()
+    let cy: f32 = ((vid & 2i32) >> 1i32).to_f32()
+    (cx * 2.0f32, cy * 2.0f32, cx * 4.0f32 - 1.0f32, cy * 4.0f32 - 1.0f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hf_zero_alloc_kernel() -> u64 {
+    let h: HudFbo = HudFbo.new()
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let w: i32 = (i.to_i32() * 64i32) + 128i32
+        let hp: i32 = (i.to_i32() * 36i32) + 72i32
+        if hud_fbo_dims_valid(w, hp) {
+            acc = hf_inc_u64(acc)
+        }
+        let cw: i32 = hf_clamp_dim(w - 200i32)
+        let ch: i32 = hf_clamp_dim(hp + 20000i32)
+        if hud_fbo_needs_recreate(h.width, h.height, cw, ch, h.ready) {
+            acc = hf_inc_u64(acc)
+        }
+        h.valid_contents = true
+        HudFbo.invalidate(mut h)
+        if !h.valid_contents {
+            acc = hf_inc_u64(acc)
+        }
+        i += 1u64
+    }
+    acc
+}
+
+test "HudFbo.new starts zeroed, non-ready, and invalid" {
+    let a: HudFbo = HudFbo.new()
+    let b: HudFbo = HudFbo.new()
+    assert a == b
+    assert a.fbo == 0u32
+    assert a.color_tex == 0u32
+    assert a.depth_rbo == 0u32
+    assert a.prog == 0u32
+    assert a.width == 0i32
+    assert a.height == 0i32
+    assert !a.ready
+    assert !a.valid_contents
+    assert a.recreates == 0u64
+    assert a.blits == 0u64
+    assert a.redraws == 0u64
+    assert HUD_FBO_MIN_DIM == 1i32
+    assert HUD_FBO_MAX_DIM == 16384i32
+    assert HUD_FBO_MAX_PIXELS == 64_000_000u64
+}
+
+test "hud_fbo_dims_valid enforces 1..=16384 and 64M pixel cap without overflow" {
+    // Non-positive and extreme values.
+    assert !hud_fbo_dims_valid(0i32, 0i32)
+    assert !hud_fbo_dims_valid(0i32, 1i32)
+    assert !hud_fbo_dims_valid(1i32, 0i32)
+    assert !hud_fbo_dims_valid(-1i32, 1i32)
+    assert !hud_fbo_dims_valid(1i32, -1i32)
+    assert !hud_fbo_dims_valid(-1920i32, -1080i32)
+    assert !hud_fbo_dims_valid(std.i32.MIN, 1i32)
+    assert !hud_fbo_dims_valid(1i32, std.i32.MIN)
+    assert !hud_fbo_dims_valid(std.i32.MIN, std.i32.MIN)
+    assert !hud_fbo_dims_valid(std.i32.MAX, 1i32)
+    assert !hud_fbo_dims_valid(1i32, std.i32.MAX)
+    assert !hud_fbo_dims_valid(std.i32.MAX, std.i32.MAX)
+
+    // Axis bounds.
+    assert hud_fbo_dims_valid(1i32, 1i32)
+    assert hud_fbo_dims_valid(16384i32, 1i32)
+    assert hud_fbo_dims_valid(1i32, 16384i32)
+    assert !hud_fbo_dims_valid(16385i32, 1i32)
+    assert !hud_fbo_dims_valid(1i32, 16385i32)
+
+    // Exact 64,000,000 pixel budget boundaries.
+    assert hud_fbo_dims_valid(8000i32, 8000i32)
+    assert !hud_fbo_dims_valid(8001i32, 8000i32)
+    assert !hud_fbo_dims_valid(8000i32, 8001i32)
+    assert hud_fbo_dims_valid(16000i32, 4000i32)
+    assert !hud_fbo_dims_valid(16000i32, 4001i32)
+    assert hud_fbo_dims_valid(16384i32, 3906i32)
+    assert !hud_fbo_dims_valid(16384i32, 3907i32)
+    assert !hud_fbo_dims_valid(16384i32, 16384i32)
+
+    // Common display resolutions (480p through 8K).
+    assert hud_fbo_dims_valid(854i32, 480i32)
+    assert hud_fbo_dims_valid(1280i32, 720i32)
+    assert hud_fbo_dims_valid(1920i32, 1080i32)
+    assert hud_fbo_dims_valid(2560i32, 1440i32)
+    assert hud_fbo_dims_valid(3840i32, 2160i32)
+    assert hud_fbo_dims_valid(5120i32, 2880i32)
+    assert hud_fbo_dims_valid(7680i32, 4320i32)
+}
+
+test "hf_clamp_dim clamps every i32 into 1..=16384" {
+    assert hf_clamp_dim(std.i32.MIN) == 1i32
+    assert hf_clamp_dim(-500i32) == 1i32
+    assert hf_clamp_dim(0i32) == 1i32
+    assert hf_clamp_dim(1i32) == 1i32
+    assert hf_clamp_dim(1080i32) == 1080i32
+    assert hf_clamp_dim(16384i32) == 16384i32
+    assert hf_clamp_dim(16385i32) == 16384i32
+    assert hf_clamp_dim(std.i32.MAX) == 16384i32
+}
+
+test "hud_fbo_needs_recreate handles readiness, resizing, and invalid requests" {
+    // Invalid requested dimensions never request a recreate.
+    assert !hud_fbo_needs_recreate(0i32, 0i32, 0i32, 0i32, false)
+    assert !hud_fbo_needs_recreate(1920i32, 1080i32, 0i32, 1080i32, true)
+    assert !hud_fbo_needs_recreate(1920i32, 1080i32, -1i32, 1080i32, true)
+    assert !hud_fbo_needs_recreate(1920i32, 1080i32, 16385i32, 1i32, false)
+    assert !hud_fbo_needs_recreate(1920i32, 1080i32, 16384i32, 16384i32, true)
+    assert !hud_fbo_needs_recreate(8000i32, 8000i32, 8001i32, 8000i32, true)
+    assert !hud_fbo_needs_recreate(0i32, 0i32, std.i32.MIN, std.i32.MAX, false)
+
+    // Non-ready FBO always recreates for any valid request, even at matching dims.
+    assert hud_fbo_needs_recreate(0i32, 0i32, 1920i32, 1080i32, false)
+    assert hud_fbo_needs_recreate(1920i32, 1080i32, 1920i32, 1080i32, false)
+    assert hud_fbo_needs_recreate(1i32, 1i32, 1i32, 1i32, false)
+    assert hud_fbo_needs_recreate(8000i32, 8000i32, 8000i32, 8000i32, false)
+
+    // Ready FBO recreates strictly when width or height differs.
+    assert !hud_fbo_needs_recreate(1920i32, 1080i32, 1920i32, 1080i32, true)
+    assert !hud_fbo_needs_recreate(1i32, 1i32, 1i32, 1i32, true)
+    assert !hud_fbo_needs_recreate(8000i32, 8000i32, 8000i32, 8000i32, true)
+    assert hud_fbo_needs_recreate(1920i32, 1080i32, 1921i32, 1080i32, true)
+    assert hud_fbo_needs_recreate(1920i32, 1080i32, 1920i32, 1079i32, true)
+    assert hud_fbo_needs_recreate(1920i32, 1080i32, 1280i32, 720i32, true)
+    assert hud_fbo_needs_recreate(1920i32, 1080i32, 1080i32, 1920i32, true)
+    assert hud_fbo_needs_recreate(0i32, 0i32, 1280i32, 720i32, true)
+    assert hud_fbo_needs_recreate(-1i32, -1i32, 1280i32, 720i32, true)
+}
+
+test "HudFbo.invalidate clears only valid_contents and is idempotent" {
+    let h: HudFbo = HudFbo {
+        fbo: 7u32,
+        color_tex: 11u32,
+        depth_rbo: 13u32,
+        prog: 17u32,
+        width: 1920i32,
+        height: 1080i32,
+        ready: true,
+        valid_contents: true,
+        recreates: 3u64,
+        blits: 120u64,
+        redraws: 6u64,
+    }
+    HudFbo.invalidate(mut h)
+    assert !h.valid_contents
+    assert h.fbo == 7u32
+    assert h.color_tex == 11u32
+    assert h.depth_rbo == 13u32
+    assert h.prog == 17u32
+    assert h.width == 1920i32
+    assert h.height == 1080i32
+    assert h.ready
+    assert h.recreates == 3u64
+    assert h.blits == 120u64
+    assert h.redraws == 6u64
+
+    // Second call is an exact no-op.
+    HudFbo.invalidate(mut h)
+    assert !h.valid_contents
+    assert h.fbo == 7u32 && h.blits == 120u64
+}
+
+test "hf_inc_u64 saturates cleanly at std.u64.MAX" {
+    assert hf_inc_u64(0u64) == 1u64
+    assert hf_inc_u64(41u64) == 42u64
+    assert hf_inc_u64(std.u64.MAX - 1u64) == std.u64.MAX
+    assert hf_inc_u64(std.u64.MAX) == std.u64.MAX
+}
+
+test "VSH_HUD_BLIT and FSH_HUD_BLIT satisfy GLSL 330 core markers and triangle math" {
+    let shaders: [str; 2] = [VSH_HUD_BLIT, FSH_HUD_BLIT]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let src: str = shaders[i]
+        assert src.starts_with("#version 330 core")
+        assert !src.contains("layout(binding")
+        assert !src.contains("/*")
+        assert !src.contains("*/")
+        assert !src.contains("buffer ")
+        i += 1u64
+    }
+
+    assert VSH_HUD_BLIT.contains("gl_VertexID & 1")
+    assert VSH_HUD_BLIT.contains("(gl_VertexID & 2) >> 1")
+    assert VSH_HUD_BLIT.contains("out vec2 vUv;")
+    assert VSH_HUD_BLIT.contains("gl_Position")
+    assert !VSH_HUD_BLIT.contains("layout(location")
+
+    assert FSH_HUD_BLIT.contains("in vec2 vUv;")
+    assert FSH_HUD_BLIT.contains("uniform sampler2D uHudTex;")
+    assert FSH_HUD_BLIT.contains("out vec4 fragColor;")
+    assert FSH_HUD_BLIT.contains("texture(uHudTex, vUv)")
+    assert FSH_HUD_BLIT.contains("0.001")
+    assert FSH_HUD_BLIT.contains("discard;")
+
+    // Verify fullscreen triangle vertices for gl_VertexID = 0, 1, 2.
+    let v0: (f32, f32, f32, f32) = hf_test_tri_vertex(0i32)
+    let v1: (f32, f32, f32, f32) = hf_test_tri_vertex(1i32)
+    let v2: (f32, f32, f32, f32) = hf_test_tri_vertex(2i32)
+    assert v0.0 == 0.0f32 && v0.1 == 0.0f32 && v0.2 == -1.0f32 && v0.3 == -1.0f32
+    assert v1.0 == 2.0f32 && v1.1 == 0.0f32 && v1.2 == 3.0f32 && v1.3 == -1.0f32
+    assert v2.0 == 0.0f32 && v2.1 == 2.0f32 && v2.2 == -1.0f32 && v2.3 == 3.0f32
+
+    // Positive 2D cross product confirms CCW front-facing winding.
+    let cross_z: f32 = (v1.2 - v0.2) * (v2.3 - v0.3) - (v1.3 - v0.3) * (v2.2 - v0.2)
+    assert cross_z > 0.0f32
+
+    // Midpoint of the hypotenuse (v1, v2) sits at NDC (1, 1) with UV (1, 1).
+    assert (v1.2 + v2.2) * 0.5f32 == 1.0f32
+    assert (v1.3 + v2.3) * 0.5f32 == 1.0f32
+    assert (v1.0 + v2.0) * 0.5f32 == 1.0f32
+    assert (v1.1 + v2.1) * 0.5f32 == 1.0f32
+}
+
+test "seeded 256-case property sweep over dims, clamping, and recreate logic" {
+    let rng: u64 = HF_TEST_SEED
+    let i: u64 = 0u64
+    let seen_valid: u64 = 0u64
+    let seen_invalid: u64 = 0u64
+    let seen_recreate: u64 = 0u64
+    while i < HF_TEST_CASES {
+        let cw: i32 = hf_test_pick_dim(mut rng)
+        let ch: i32 = hf_test_pick_dim(mut rng)
+        let rw: i32 = hf_test_pick_dim(mut rng)
+        let rh: i32 = hf_test_pick_dim(mut rng)
+        let ready: bool = (hf_test_rng_next(mut rng) & 1u64) != 0u64
+
+        // Symmetry of hud_fbo_dims_valid.
+        let valid: bool = hud_fbo_dims_valid(rw, rh)
+        assert valid == hud_fbo_dims_valid(rh, rw)
+
+        // Clamped axes always lie within [1, 16384].
+        let clw: i32 = hf_clamp_dim(rw)
+        let clh: i32 = hf_clamp_dim(rh)
+        assert clw >= HUD_FBO_MIN_DIM && clw <= HUD_FBO_MAX_DIM
+        assert clh >= HUD_FBO_MIN_DIM && clh <= HUD_FBO_MAX_DIM
+        if valid {
+            assert clw == rw && clh == rh
+            seen_valid += 1u64
+        } else {
+            seen_invalid += 1u64
+        }
+
+        // Exact specification agreement for hud_fbo_needs_recreate.
+        let expect: bool = valid && (!ready || cw != rw || ch != rh)
+        assert hud_fbo_needs_recreate(cw, ch, rw, rh, ready) == expect
+        assert !hud_fbo_needs_recreate(rw, rh, rw, rh, true)
+        if expect {
+            seen_recreate += 1u64
+        }
+
+        i += 1u64
+    }
+    assert i == HF_TEST_CASES
+    assert seen_valid > 0u64 && seen_invalid > 0u64 && seen_recreate > 0u64
+}
+
+test "pure HudFbo helpers allocate zero heap memory" {
+    // 64 valid (w, hp) + 63 valid clamped (cw <= 3904, 16384; i=63 gives 3960*16384 > 64M) + 64 invalidations.
+    let count: u64 = hf_zero_alloc_kernel()
+    assert count == 191u64
+}

@@ -25,13 +25,20 @@ import static com.marrow.host17.Host17Abi.*;
 /**
  * Pure Java 8 virtual {@code IResourcePack} ({@code bra}) proxy backed by
  * {@code .clot} {@code SECT_ASSET_VFS}. Serves {@code pack.mcmeta} with
- * {@code pack_format: 1} and translates modern {@code lang/*.json} files to
- * Minecraft 1.7.10 {@code key=value} {@code .lang} format on demand.
+ * {@code pack_format: 1}, maps 1.7.10 plural texture lookups
+ * ({@code textures/items/}, {@code textures/blocks/}) to 1.13+ singular paths
+ * ({@code textures/item/}, {@code textures/block/}) when missing, and translates
+ * modern {@code lang/*.json} files to 1.7.10 {@code key=value} {@code .lang}
+ * format on demand.
  */
 public final class VirtualPack17 {
     public static final String PACK_NAME = "marrow:clot";
     public static final byte[] DEFAULT_META =
         "{\"pack\":{\"description\":\"Marrow\",\"pack_format\":1}}".getBytes(StandardCharsets.UTF_8);
+    private static final String PFX_TEX_ITEMS = "textures/items/";
+    private static final String PFX_TEX_BLOCKS = "textures/blocks/";
+    private static final String PFX_TEX_ITEM = "textures/item/";
+    private static final String PFX_TEX_BLOCK = "textures/block/";
 
     public interface AssetLookup {
         byte[] get(long pathHash);
@@ -156,6 +163,13 @@ public final class VirtualPack17 {
         if (direct != null) {
             return direct;
         }
+        String modernTex = mapLegacyTexturePath(path);
+        if (modernTex != null) {
+            byte[] mapped = lookupRaw(domain, modernTex);
+            if (mapped != null) {
+                return mapped;
+            }
+        }
         if (path.startsWith("lang/") && path.endsWith(".lang")) {
             String lower = path.toLowerCase(Locale.ROOT);
             if (!lower.equals(path)) {
@@ -169,6 +183,24 @@ public final class VirtualPack17 {
             if (json != null) {
                 return translateJsonToLang(json);
             }
+        }
+        return null;
+    }
+
+    /**
+     * Maps Minecraft 1.7.10 plural texture directories ({@code textures/items/},
+     * {@code textures/blocks/}) to 1.13+ singular directories ({@code textures/item/},
+     * {@code textures/block/}). Returns {@code null} for all other paths.
+     */
+    public static String mapLegacyTexturePath(String path) {
+        if (path == null) {
+            return null;
+        }
+        if (path.startsWith(PFX_TEX_ITEMS) && path.length() > PFX_TEX_ITEMS.length()) {
+            return PFX_TEX_ITEM + path.substring(PFX_TEX_ITEMS.length());
+        }
+        if (path.startsWith(PFX_TEX_BLOCKS) && path.length() > PFX_TEX_BLOCKS.length()) {
+            return PFX_TEX_BLOCK + path.substring(PFX_TEX_BLOCKS.length());
         }
         return null;
     }

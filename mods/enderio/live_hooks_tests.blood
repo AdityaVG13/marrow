@@ -1,0 +1,849 @@
+namespace enderio
+
+// End-to-end tests for `mods/enderio/live_hooks.blood`:
+// - 4-in-1 conduit placement and merging into a single block
+// - Duplicate/downgrade rejection and in-place tier upgrade refund
+// - Adjacent 4-in-1 bundle auto-connection, wrench-disabled faces, and dye channels
+// - Yeta Wrench shift-right-click single-conduit removal (face and filter mode)
+// - Block-interact screen dispatch matching 1:1 `gui_atlas_map.blood` dims
+// - Real Alloy Smelter smelting across all 9 canonical alloys (plus SAG Mill coal -> powder)
+// - Lossless block-break drops for bundles, machines (with inventories), obelisks,
+//   transceivers, travel anchors, and capacitor banks, plus swap-remove target remapping
+//
+// All private items use the `elh_` / `ELH_` prefix.
+
+priv const ELH_TEST_DIM: i32 = 0i32
+priv const ELH_TEST_VIEW_W: i32 = 640i32
+priv const ELH_TEST_VIEW_H: i32 = 360i32
+
+priv fn elh_test_drop_count(drops: [(u64, i32)], want_key: u64) -> i64 {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < drops.len() {
+        let (k, c): (u64, i32) = drops[i]
+        if k == want_key {
+            total += c.to_i64()
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn elh_test_drop_total_items(drops: [(u64, i32)]) -> i64 {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < drops.len() {
+        let (_, c): (u64, i32) = drops[i]
+        total += c.to_i64()
+        i += 1u64
+    }
+    total
+}
+
+priv fn elh_test_step_ticks(mut st: EnderIoModState, count: u32) {
+    let i: u32 = 0u32
+    while i < count {
+        on_server_tick(mut st)
+        i += 1u32
+    }
+}
+
+priv fn elh_test_render_inst_count(mut st: EnderIoModState) -> u32 {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, ELH_TEST_VIEW_W, ELH_TEST_VIEW_H, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    on_hud_2d(mut st, mut ctx)
+    ui.assemble_layers(mut ctx)
+    ctx.inst_count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn elh_test_zero_alloc_conduit_queries(
+    st: EnderIoModState,
+    bidx: u32,
+    h_energy: u64,
+    h_fluid: u64,
+) -> bool {
+    let a: bool = eio_conduit_from_item_hash(h_energy) is .Some(_)
+    let b: bool = eio_conduit_from_item_hash(h_fluid) is .Some(_)
+    let c: bool = eio_bundle_conduit_count(st, ELH_TEST_DIM, 0i32, 64i32, 0i32) == 2u8
+    let d: bool = !eio_is_face_wrench_disabled(st.conduits, bidx, FACE_EAST, COND_ENERGY)
+    a && b && c && d
+}
+
+test "elh_conduit_hash_roundtrip_and_zero_alloc_queries" {
+    let paths: [str; 10] = [
+        "enderio:energy_conduit",
+        "enderio:enhanced_energy_conduit",
+        "enderio:ender_energy_conduit",
+        "enderio:fluid_conduit",
+        "enderio:pressurized_fluid_conduit",
+        "enderio:ender_fluid_conduit",
+        "enderio:item_conduit",
+        "enderio:enhanced_item_conduit",
+        "enderio:ender_item_conduit",
+        "enderio:redstone_conduit",
+    ]
+    let short_paths: [str; 10] = [
+        "energy_conduit",
+        "enhanced_energy_conduit",
+        "ender_energy_conduit",
+        "fluid_conduit",
+        "pressurized_fluid_conduit",
+        "ender_fluid_conduit",
+        "item_conduit",
+        "enhanced_item_conduit",
+        "ender_item_conduit",
+        "redstone_conduit",
+    ]
+    let expected_ids: [u32; 10] = [
+        ID_ITEM_ENERGY_CONDUIT,
+        ID_ITEM_ENHANCED_ENERGY_CONDUIT,
+        ID_ITEM_ENDER_ENERGY_CONDUIT,
+        ID_ITEM_FLUID_CONDUIT,
+        ID_ITEM_PRESSURIZED_FLUID_CONDUIT,
+        ID_ITEM_ENDER_FLUID_CONDUIT,
+        ID_ITEM_ITEM_CONDUIT,
+        ID_ITEM_ENHANCED_ITEM_CONDUIT,
+        ID_ITEM_ENDER_ITEM_CONDUIT,
+        ID_ITEM_REDSTONE_CONDUIT,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let h: u64 = content.id_hash_full(paths[i])
+        assert h == eio_id(short_paths[i])
+        match eio_conduit_from_item_hash(h) {
+            .Some((ct, tier)) => {
+                assert eio_conduit_item_key(ct, tier) == eio_item_key(expected_ids[i]).bits
+                assert eio_conduit_item_hash(ct, tier) == h
+            },
+            .None => assert false,
+        }
+        i += 1u64
+    }
+    assert eio_conduit_from_item_hash(0u64) is .None
+    assert eio_conduit_from_item_hash(content.id_hash_full("minecraft:stone")) is .None
+    assert eio_conduit_item_key(COND_REDSTONE, COND_TIER_ENHANCED) == 0u64
+    assert eio_conduit_item_key(COND_CHEMICAL, COND_TIER_BASIC) == 0u64
+
+    let st: EnderIoModState = eio_live_state_new()
+    let h_e: u64 = content.id_hash_full("enderio:energy_conduit")
+    let h_f: u64 = content.id_hash_full("enderio:fluid_conduit")
+    let _: EioInteractOutcome = eio_place_conduit_at(mut st, ELH_TEST_DIM, 0i32, 64i32, 0i32, h_e)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, ELH_TEST_DIM, 0i32, 64i32, 0i32, h_f, FACE_UP)
+    match ConduitWorld.bundle_index_at(st.conduits, ELH_TEST_DIM, graph.pack_pos(0i32, 64i32, 0i32)) {
+        .Some(bidx) => assert elh_test_zero_alloc_conduit_queries(st, bidx, h_e, h_f),
+        .None => assert false,
+    }
+}
+
+test "elh_4_in_1_merge_duplicate_reject_and_tier_upgrade" {
+    let st: EnderIoModState = eio_live_state_new()
+    let dim: i32 = ELH_TEST_DIM
+    let x: i32 = 4i32
+    let y: i32 = 64i32
+    let z: i32 = -2i32
+
+    let h_energy: u64 = content.id_hash_full("enderio:energy_conduit")
+    let h_enh_energy: u64 = content.id_hash_full("enderio:enhanced_energy_conduit")
+    let h_ender_energy: u64 = content.id_hash_full("enderio:ender_energy_conduit")
+    let h_fluid: u64 = content.id_hash_full("enderio:fluid_conduit")
+    let h_press_fluid: u64 = content.id_hash_full("enderio:pressurized_fluid_conduit")
+    let h_item: u64 = content.id_hash_full("enderio:item_conduit")
+    let h_redstone: u64 = content.id_hash_full("enderio:redstone_conduit")
+
+    // Merging into an empty coordinate does nothing until a bundle exists.
+    let miss: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_energy, FACE_UP)
+    assert miss == EioInteractOutcome.none()
+    assert ConduitWorld.bundle_count(st.conduits) == 0u32
+
+    // 1. Place basic energy conduit.
+    let o1: EioInteractOutcome = eio_place_conduit_at(mut st, dim, x, y, z, h_energy)
+    assert o1.handled && o1.cancel_vanilla && o1.consume_held == 1i32 && o1.dirty_bundle
+    assert !o1.open_screen && o1.drop_count == 0i32
+    assert ConduitWorld.bundle_count(st.conduits) == 1u32
+    assert eio_bundle_conduit_count(st, dim, x, y, z) == 1u8
+
+    // 2. Merge fluid conduit into the exact same block.
+    let o2: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_fluid, FACE_NORTH)
+    assert o2.handled && o2.cancel_vanilla && o2.consume_held == 1i32 && o2.dirty_bundle
+    assert o2.drop_count == 0i32
+    assert ConduitWorld.bundle_count(st.conduits) == 1u32
+    assert eio_bundle_conduit_count(st, dim, x, y, z) == 2u8
+
+    // 3. Merge item conduit into the exact same block.
+    let o3: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_item, FACE_EAST)
+    assert o3.handled && o3.cancel_vanilla && o3.consume_held == 1i32 && o3.dirty_bundle
+    assert ConduitWorld.bundle_count(st.conduits) == 1u32
+    assert eio_bundle_conduit_count(st, dim, x, y, z) == 3u8
+
+    // 4. Merge redstone conduit into the exact same block.
+    let o4: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_redstone, FACE_WEST)
+    assert o4.handled && o4.cancel_vanilla && o4.consume_held == 1i32 && o4.dirty_bundle
+    assert ConduitWorld.bundle_count(st.conduits) == 1u32
+    assert eio_bundle_conduit_count(st, dim, x, y, z) == 4u8
+
+    // 5. Duplicate conduit of the same tier is rejected with zero consumption.
+    let dup: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_energy, FACE_UP)
+    assert dup.handled && dup.cancel_vanilla && dup.consume_held == 0i32 && !dup.dirty_bundle
+    assert dup.drop_count == 0i32
+    assert eio_bundle_conduit_count(st, dim, x, y, z) == 4u8
+
+    let dup_rs: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_redstone, FACE_UP)
+    assert dup_rs.handled && dup_rs.cancel_vanilla && dup_rs.consume_held == 0i32
+
+    // 6. Upgrade energy -> enhanced_energy refunds 1 basic energy conduit in place.
+    let up1: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_enh_energy, FACE_UP)
+    assert up1.handled && up1.cancel_vanilla && up1.consume_held == 1i32 && up1.dirty_bundle
+    assert up1.drop_count == 1i32
+    assert up1.drop_item_key == eio_item_key(ID_ITEM_ENERGY_CONDUIT).bits
+    assert eio_bundle_conduit_count(st, dim, x, y, z) == 4u8
+
+    // Downgrade enhanced_energy -> energy is rejected.
+    let down: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_energy, FACE_UP)
+    assert down.handled && down.cancel_vanilla && down.consume_held == 0i32 && !down.dirty_bundle
+    assert down.drop_count == 0i32
+
+    // Same-tier enhanced_energy is rejected.
+    let same_enh: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_enh_energy, FACE_UP)
+    assert same_enh.handled && same_enh.cancel_vanilla && same_enh.consume_held == 0i32
+
+    // Upgrade enhanced_energy -> ender_energy refunds 1 enhanced energy conduit.
+    let up2: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_ender_energy, FACE_UP)
+    assert up2.handled && up2.cancel_vanilla && up2.consume_held == 1i32 && up2.dirty_bundle
+    assert up2.drop_count == 1i32
+    assert up2.drop_item_key == eio_item_key(ID_ITEM_ENHANCED_ENERGY_CONDUIT).bits
+
+    // Upgrade fluid -> pressurized_fluid refunds 1 basic fluid conduit.
+    let up_f: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, x, y, z, h_press_fluid, FACE_UP)
+    assert up_f.handled && up_f.cancel_vanilla && up_f.consume_held == 1i32 && up_f.dirty_bundle
+    assert up_f.drop_count == 1i32
+    assert up_f.drop_item_key == eio_item_key(ID_ITEM_FLUID_CONDUIT).bits
+
+    let pos: u64 = graph.pack_pos(x, y, z)
+    match ConduitWorld.bundle_at(st.conduits, dim, pos) {
+        .Some(b) => {
+            assert bundle_type_count(b) == 4u8
+            assert bundle_get_tier(b, COND_ENERGY) == COND_TIER_ENDER
+            assert bundle_get_tier(b, COND_FLUID) == COND_TIER_ENHANCED
+            assert bundle_get_tier(b, COND_ITEM) == COND_TIER_BASIC
+            assert bundle_get_tier(b, COND_REDSTONE) == COND_TIER_BASIC
+        },
+        .None => assert false,
+    }
+}
+
+test "elh_adjacent_4_in_1_bundles_auto_connect_wrench_disable_and_dye_channels" {
+    let st: EnderIoModState = eio_live_state_new()
+    let dim: i32 = ELH_TEST_DIM
+    let h_energy: u64 = content.id_hash_full("enderio:energy_conduit")
+    let h_fluid: u64 = content.id_hash_full("enderio:fluid_conduit")
+    let h_item: u64 = content.id_hash_full("enderio:item_conduit")
+    let h_redstone: u64 = content.id_hash_full("enderio:redstone_conduit")
+
+    // Build full 4-in-1 bundle A at (0, 64, 0) and bundle B at (1, 64, 0).
+    let _: EioInteractOutcome = eio_place_conduit_at(mut st, dim, 0i32, 64i32, 0i32, h_energy)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 0i32, 64i32, 0i32, h_fluid, FACE_UP)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 0i32, 64i32, 0i32, h_item, FACE_UP)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 0i32, 64i32, 0i32, h_redstone, FACE_UP)
+
+    let _: EioInteractOutcome = eio_place_conduit_at(mut st, dim, 1i32, 64i32, 0i32, h_energy)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 1i32, 64i32, 0i32, h_fluid, FACE_UP)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 1i32, 64i32, 0i32, h_item, FACE_UP)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 1i32, 64i32, 0i32, h_redstone, FACE_UP)
+
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    assert ConduitWorld.bundle_count(st.conduits) == 2u32
+
+    let pa: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let pb: u64 = graph.pack_pos(1i32, 64i32, 0i32)
+    let ba: u32 = match ConduitWorld.bundle_index_at(st.conduits, dim, pa) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            0u32
+        },
+    }
+    let bb: u32 = match ConduitWorld.bundle_index_at(st.conduits, dim, pb) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            0u32
+        },
+    }
+
+    // All 4 conduit types are mutually linked EAST <-> WEST in the same component.
+    let t: u8 = 0u8
+    while t < 4u8 {
+        let tu: u64 = t.to_u64()
+        assert (st.conduits.bundles[ba.to_u64()].conn_masks[tu] & graph.dir_bit(FACE_EAST)) != 0u8
+        assert (st.conduits.bundles[bb.to_u64()].conn_masks[tu] & graph.dir_bit(FACE_WEST)) != 0u8
+        assert ConduitWorld.component_of(st.conduits, ba, t) == ConduitWorld.component_of(st.conduits, bb, t)
+        assert ConduitWorld.component_count(st.conduits, t) == 1u32
+        t += 1u8
+    }
+
+    // Wrench-disable A's EAST face for energy: splits energy component only.
+    assert eio_set_face_wrench_disabled(mut st, dim, 0i32, 64i32, 0i32, FACE_EAST, COND_ENERGY, true)
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    assert (st.conduits.bundles[ba.to_u64()].conn_masks[COND_ENERGY.to_u64()] & graph.dir_bit(FACE_EAST)) == 0u8
+    assert (st.conduits.bundles[bb.to_u64()].conn_masks[COND_ENERGY.to_u64()] & graph.dir_bit(FACE_WEST)) == 0u8
+    assert ConduitWorld.component_count(st.conduits, COND_ENERGY) == 2u32
+    assert ConduitWorld.component_count(st.conduits, COND_FLUID) == 1u32
+
+    // Removing energy from B and re-merging it MUST respect A's wrench-disabled EAST face.
+    let _: bool = ConduitWorld.remove_conduit(mut st.conduits, dim, pb, COND_ENERGY)
+    let re: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 1i32, 64i32, 0i32, h_energy, FACE_UP)
+    assert re.handled && re.consume_held == 1i32
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    assert (st.conduits.bundles[ba.to_u64()].conn_masks[COND_ENERGY.to_u64()] & graph.dir_bit(FACE_EAST)) == 0u8
+    assert ConduitWorld.component_count(st.conduits, COND_ENERGY) == 2u32
+
+    // Non-sneaking Yeta Wrench toggle on A's EAST reconnects energy when filtered to energy.
+    st.yeta_wrench_mask = COND_BIT_ENERGY
+    let tog: EioInteractOutcome = eio_try_wrench_at(mut st, dim, 0i32, 64i32, 0i32, FACE_EAST, false)
+    assert tog.handled && tog.cancel_vanilla && tog.drop_count == 0i32 && tog.dirty_bundle
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    assert ConduitWorld.component_count(st.conduits, COND_ENERGY) == 1u32
+    st.yeta_wrench_mask = YETA_MASK_ALL
+
+    // Dye channel isolation: set A's EAST item conduit to channel 3 (B stays channel 0).
+    assert eio_set_face_channel(mut st, dim, 0i32, 64i32, 0i32, FACE_EAST, COND_ITEM, 3u8)
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    assert ConduitWorld.component_count(st.conduits, COND_ITEM) == 2u32
+    assert (st.conduits.bundles[ba.to_u64()].conn_masks[COND_ITEM.to_u64()] & graph.dir_bit(FACE_EAST)) == 0u8
+
+    // Matching channel 3 on B's WEST reconnects item conduits.
+    assert eio_set_face_channel(mut st, dim, 1i32, 64i32, 0i32, FACE_WEST, COND_ITEM, 3u8)
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    assert ConduitWorld.component_count(st.conduits, COND_ITEM) == 1u32
+    assert (st.conduits.bundles[ba.to_u64()].conn_masks[COND_ITEM.to_u64()] & graph.dir_bit(FACE_EAST)) != 0u8
+
+    // Removing B's item conduit and re-merging (default channel 0) stays isolated from A's channel 3.
+    let _: bool = ConduitWorld.remove_conduit(mut st.conduits, dim, pb, COND_ITEM)
+    let re_i: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 1i32, 64i32, 0i32, h_item, FACE_UP)
+    assert re_i.handled && re_i.consume_held == 1i32
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    assert ConduitWorld.component_count(st.conduits, COND_ITEM) == 2u32
+}
+
+test "elh_wrench_removes_single_conduit_and_break_drops_remaining" {
+    let st: EnderIoModState = eio_live_state_new()
+    let dim: i32 = ELH_TEST_DIM
+    let h_energy: u64 = content.id_hash_full("enderio:energy_conduit")
+    let h_enh_energy: u64 = content.id_hash_full("enderio:enhanced_energy_conduit")
+    let h_fluid: u64 = content.id_hash_full("enderio:fluid_conduit")
+    let h_item: u64 = content.id_hash_full("enderio:item_conduit")
+    let h_redstone: u64 = content.id_hash_full("enderio:redstone_conduit")
+    let h_wrench: u64 = content.id_hash_full("enderio:yeta_wrench")
+    let h_bundle: u64 = content.id_hash_full("enderio:conduit_bundle")
+
+    // Place 4-in-1 bundle at (10, 64, 10) with enhanced energy + fluid + item + redstone.
+    let _: EioInteractOutcome = eio_place_conduit_at(mut st, dim, 10i32, 64i32, 10i32, h_enh_energy)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 10i32, 64i32, 10i32, h_fluid, FACE_UP)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 10i32, 64i32, 10i32, h_item, FACE_UP)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 10i32, 64i32, 10i32, h_redstone, FACE_UP)
+    assert eio_bundle_conduit_count(st, dim, 10i32, 64i32, 10i32) == 4u8
+
+    // Filter Yeta Wrench to fluid and shift-right-click via `eio_handle_block_interact`.
+    st.yeta_wrench_mask = COND_BIT_FLUID
+    let w1: EioInteractOutcome = eio_handle_block_interact(
+        mut st,
+        dim,
+        10i32,
+        64i32,
+        10i32,
+        h_bundle,
+        h_wrench,
+        FACE_NORTH,
+        true,
+    )
+    assert w1.handled && w1.cancel_vanilla && w1.consume_held == 0i32 && w1.dirty_bundle
+    assert w1.drop_count == 1i32 && w1.drop_item_key == eio_item_key(ID_ITEM_FLUID_CONDUIT).bits
+    assert eio_bundle_conduit_count(st, dim, 10i32, 64i32, 10i32) == 3u8
+    assert ConduitWorld.bundle_count(st.conduits) == 1u32
+
+    // Shift-right-clicking again while still filtered to absent fluid removes nothing.
+    let w_miss: EioInteractOutcome = eio_try_wrench_at(mut st, dim, 10i32, 64i32, 10i32, FACE_NORTH, true)
+    assert w_miss.handled && w_miss.cancel_vanilla && w_miss.drop_count == 0i32 && !w_miss.dirty_bundle
+    assert eio_bundle_conduit_count(st, dim, 10i32, 64i32, 10i32) == 3u8
+
+    // Breaking the bundle drops the exact remaining 3 conduits and frees the bundle block.
+    let drops: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 10i32, 64i32, 10i32)
+    assert ConduitWorld.bundle_count(st.conduits) == 0u32
+    assert eio_bundle_conduit_count(st, dim, 10i32, 64i32, 10i32) == 0u8
+    assert elh_test_drop_total_items(drops.view_of()) == 3i64
+    assert elh_test_drop_count(drops.view_of(), eio_item_key(ID_ITEM_ENHANCED_ENERGY_CONDUIT).bits) == 1i64
+    assert elh_test_drop_count(drops.view_of(), eio_item_key(ID_ITEM_ITEM_CONDUIT).bits) == 1i64
+    assert elh_test_drop_count(drops.view_of(), eio_item_key(ID_ITEM_REDSTONE_CONDUIT).bits) == 1i64
+    assert elh_test_drop_count(drops.view_of(), eio_item_key(ID_ITEM_FLUID_CONDUIT).bits) == 0i64
+
+    // Face-priority wrenching + removing the very last conduit deletes the whole bundle block.
+    st.yeta_wrench_mask = YETA_MASK_ALL
+    let _: EioInteractOutcome = eio_place_conduit_at(mut st, dim, 20i32, 64i32, 0i32, h_energy)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 20i32, 64i32, 0i32, h_item, FACE_UP)
+    // Neighbor item conduit to the EAST gives `COND_ITEM` an active arm on FACE_EAST only.
+    let _: EioInteractOutcome = eio_place_conduit_at(mut st, dim, 21i32, 64i32, 0i32, h_item)
+    let wf: EioInteractOutcome = eio_try_wrench_at(mut st, dim, 20i32, 64i32, 0i32, FACE_EAST, true)
+    assert wf.drop_count == 1i32 && wf.drop_item_key == eio_item_key(ID_ITEM_ITEM_CONDUIT).bits
+    assert eio_bundle_conduit_count(st, dim, 20i32, 64i32, 0i32) == 1u8
+    assert ConduitWorld.bundle_count(st.conduits) == 2u32
+
+    // Open conduit screen on (20, 64, 0), then wrench off the last conduit -> block removed & screen closed.
+    let _: EioInteractOutcome = eio_handle_block_interact(mut st, dim, 20i32, 64i32, 0i32, 0u64, 0u64, FACE_UP, false)
+    assert st.active_screen == .Conduit
+    let wl: EioInteractOutcome = eio_try_wrench_at(mut st, dim, 20i32, 64i32, 0i32, FACE_UP, true)
+    assert wl.drop_count == 1i32 && wl.drop_item_key == eio_item_key(ID_ITEM_ENERGY_CONDUIT).bits
+    assert eio_bundle_conduit_count(st, dim, 20i32, 64i32, 0i32) == 0u8
+    assert ConduitWorld.bundle_index_at(st.conduits, dim, graph.pack_pos(20i32, 64i32, 0i32)) is .None
+    assert ConduitWorld.bundle_count(st.conduits) == 1u32
+    assert st.active_screen == .None
+}
+
+test "elh_block_interact_opens_exact_screens_with_atlas_dims" {
+    let st: EnderIoModState = EnderIoModState.with_demo()
+    let dim: i32 = 0i32
+
+    // 1. Alloy Smelter (176x208) at (0, 64, 0) - also auto-loads the 53 core recipes.
+    let r_alloy: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, 0i32, 64i32, 0i32, content.id_hash_full("enderio:alloy_smelter"), 0u64, FACE_NORTH, false,
+    )
+    assert r_alloy.handled && r_alloy.cancel_vanilla && r_alloy.open_screen
+    assert st.active_screen == .AlloySmelter
+    assert st.recipes.recipes.len() == 53u64
+    assert eio_screen_dims_for_active(st.active_screen) == (176u16, 208u16)
+    assert elh_test_render_inst_count(mut st) > 0u32
+
+    // 2. SAG Mill (176x208) at (2, 64, 0).
+    let r_sag: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, 2i32, 64i32, 0i32, content.id_hash_full("enderio:sag_mill"), 0u64, FACE_NORTH, false,
+    )
+    assert r_sag.handled && r_sag.open_screen && st.active_screen == .SagMill
+    assert eio_screen_dims_for_active(st.active_screen) == (176u16, 208u16)
+    assert elh_test_render_inst_count(mut st) > 0u32
+
+    // 3. Capacitor Bank (176x166) - generic and tiered paths.
+    let r_cb: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, 3i32, 64i32, 0i32, content.id_hash_full("enderio:capacitor_bank"), 0u64, FACE_UP, false,
+    )
+    assert r_cb.handled && r_cb.open_screen && st.active_screen == .CapBank
+    assert eio_screen_dims_for_active(st.active_screen) == (176u16, 166u16)
+    assert eio_screen_id_for_block(content.id_hash_full("enderio:basic_capacitor_bank")) == .Some(EIO_SCREEN_CAPACITOR_BANK)
+    assert eio_screen_id_for_block(content.id_hash_full("enderio:advanced_capacitor_bank")) == .Some(EIO_SCREEN_CAPACITOR_BANK)
+    assert eio_screen_id_for_block(content.id_hash_full("enderio:vibrant_capacitor_bank")) == .Some(EIO_SCREEN_CAPACITOR_BANK)
+    assert elh_test_render_inst_count(mut st) > 0u32
+
+    // 4. XP Obelisk (176x116) at (4, 64, 0).
+    let r_xp: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, 4i32, 64i32, 0i32, content.id_hash_full("enderio:xp_obelisk"), 0u64, FACE_UP, false,
+    )
+    assert r_xp.handled && r_xp.open_screen && st.active_screen == .XpObelisk
+    assert eio_screen_dims_for_active(st.active_screen) == (176u16, 116u16)
+    assert elh_test_render_inst_count(mut st) > 0u32
+
+    // 5. Conduit (206x195) at (1, 64, 0) - both `enderio:conduit` and `enderio:conduit_bundle`.
+    let r_cond: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, 1i32, 64i32, 0i32, content.id_hash_full("enderio:conduit"), 0u64, FACE_SOUTH, false,
+    )
+    assert r_cond.handled && r_cond.open_screen && st.active_screen == .Conduit
+    assert st.conduit_view.selected_face == FACE_SOUTH
+    assert eio_screen_dims_for_active(st.active_screen) == (206u16, 195u16)
+    assert elh_test_render_inst_count(mut st) > 0u32
+
+    // 6. Dimensional Transceiver (256x256 in gui_atlas_map) at (8, 64, 0).
+    let r_tx: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, 8i32, 64i32, 0i32, content.id_hash_full("enderio:dimensional_transceiver"), 0u64, FACE_UP, false,
+    )
+    assert r_tx.handled && r_tx.open_screen && st.active_screen == .Transceiver
+    assert eio_screen_dims_for_active(st.active_screen) == (256u16, 256u16)
+
+    // 7. Travel Anchor (176x184) at (0, 64, -4) - selects anchor and reports open_screen.
+    let r_ta: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, 0i32, 64i32, -4i32, content.id_hash_full("enderio:travel_anchor"), 0u64, FACE_UP, false,
+    )
+    assert r_ta.handled && r_ta.cancel_vanilla && r_ta.open_screen
+    assert st.selected_block_pos == graph.pack_pos(0i32, 64i32, -4i32)
+    assert st.active_screen == .None
+    assert eio_screen_id_for_block(content.id_hash_full("enderio:travel_anchor")) == .Some(EIO_SCREEN_TRAVEL_ANCHOR)
+    assert eio_screen_dims_for_id(EIO_SCREEN_TRAVEL_ANCHOR) == .Some((176u16, 184u16))
+    assert eio_screen_dims_for_active(.None) == (0u16, 0u16)
+
+    // Sneaking while holding an item on a machine returns unhandled so vanilla can place adjacent.
+    let r_sneak: EioInteractOutcome = eio_handle_block_interact(
+        mut st,
+        dim,
+        0i32,
+        64i32,
+        0i32,
+        content.id_hash_full("enderio:alloy_smelter"),
+        content.id_hash_full("enderio:energy_conduit"),
+        FACE_UP,
+        true,
+    )
+    assert r_sneak == EioInteractOutcome.none()
+}
+
+priv fn elh_test_smelt_alloy(
+    mut st: EnderIoModState,
+    x: i32,
+    y: i32,
+    z: i32,
+    in0: u32,
+    in1: u32,
+    in2: u32,
+    want_out: u32,
+) {
+    let dim: i32 = ELH_TEST_DIM
+    assert eio_machine_insert_input(mut st, dim, x, y, z, 0u64, eio_item_key(in0).bits, 1i64) == 1i64
+    assert eio_machine_insert_input(mut st, dim, x, y, z, 1u64, eio_item_key(in1).bits, 1i64) == 1i64
+    if in2 != 0u32 {
+        assert eio_machine_insert_input(mut st, dim, x, y, z, 2u64, eio_item_key(in2).bits, 1i64) == 1i64
+    }
+    let _: i64 = eio_machine_insert_energy(mut st, dim, x, y, z, 50_000i64)
+    elh_test_step_ticks(mut st, 200u32)
+    let out: resource.ResourceStack = eio_machine_extract_output(mut st, dim, x, y, z, 0u64, 64i64)
+    assert out.key.bits == eio_item_key(want_out).bits
+    assert out.amount == 1i64
+}
+
+test "elh_real_alloy_smelting_all_9_alloys_end_to_end" {
+    let st: EnderIoModState = eio_live_state_new()
+    assert st.recipes.recipes.len() == 53u64
+    let dim: i32 = ELH_TEST_DIM
+    let ax: i32 = 0i32
+    let ay: i32 = 64i32
+    let az: i32 = 0i32
+
+    // Place Alloy Smelter with a Basic Capacitor and open its screen.
+    let .Some(aidx) = eio_place_machine_at(
+        mut st, dim, ax, ay, az, content.id_hash_full("enderio:alloy_smelter"), CapacitorSlot.from_kind(.Basic),
+    ) else {
+        assert false
+        return
+    }
+    assert eio_machine_index_at(st, dim, ax, ay, az) == .Some(aidx)
+    let open_res: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, ax, ay, az, content.id_hash_full("enderio:alloy_smelter"), 0u64, FACE_NORTH, false,
+    )
+    assert open_res.handled && open_res.open_screen && st.active_screen == .AlloySmelter
+
+    // Verify item-hash lookup bridges live Minecraft/Ender IO IDs into RecipeIndex keys.
+    assert eio_item_key_from_hash(content.id_hash_full("minecraft:iron_ingot")) == .Some(eio_item_key(ID_MC_IRON_INGOT).bits)
+    assert eio_item_key_from_hash(content.id_hash_full("enderio:silicon")) == .Some(eio_item_key(ID_ITEM_SILICON).bits)
+    assert eio_item_key_from_hash(content.id_hash_full("enderio:redstone_alloy_ingot")) == .Some(eio_item_key(ID_ITEM_REDSTONE_ALLOY_INGOT).bits)
+
+    // Smelt all 9 canonical alloys via `on_server_tick` against the 53-recipe index.
+    let e_before: i64 = eio_machine_insert_energy(mut st, dim, ax, ay, az, 100_000i64)
+    assert e_before == 100_000i64
+    elh_test_smelt_alloy(mut st, ax, ay, az, ID_MC_COPPER_INGOT, ID_ITEM_SILICON, 0u32, ID_ITEM_COPPER_ALLOY_INGOT)
+    assert st.world.machines.energy[aidx] < 100_000i64
+
+    elh_test_smelt_alloy(mut st, ax, ay, az, ID_MC_REDSTONE, ID_ITEM_SILICON, 0u32, ID_ITEM_REDSTONE_ALLOY_INGOT)
+    elh_test_smelt_alloy(mut st, ax, ay, az, ID_ITEM_COPPER_ALLOY_INGOT, ID_MC_IRON_INGOT, ID_MC_REDSTONE, ID_ITEM_CONDUCTIVE_ALLOY_INGOT)
+    elh_test_smelt_alloy(mut st, ax, ay, az, ID_MC_REDSTONE, ID_MC_GOLD_INGOT, ID_MC_GLOWSTONE_DUST, ID_ITEM_ENERGETIC_ALLOY_INGOT)
+    elh_test_smelt_alloy(mut st, ax, ay, az, ID_ITEM_ENERGETIC_ALLOY_INGOT, ID_MC_ENDER_PEARL, 0u32, ID_ITEM_VIBRANT_ALLOY_INGOT)
+    elh_test_smelt_alloy(mut st, ax, ay, az, ID_MC_IRON_INGOT, ID_ITEM_POWDERED_COAL, ID_MC_OBSIDIAN, ID_ITEM_DARK_STEEL_INGOT)
+    elh_test_smelt_alloy(mut st, ax, ay, az, ID_MC_IRON_INGOT, ID_MC_ENDER_PEARL, 0u32, ID_ITEM_PULSATING_ALLOY_INGOT)
+    elh_test_smelt_alloy(mut st, ax, ay, az, ID_MC_SOUL_SAND, ID_MC_GOLD_INGOT, 0u32, ID_ITEM_SOULARIUM_INGOT)
+    elh_test_smelt_alloy(mut st, ax, ay, az, ID_MC_END_STONE, ID_ITEM_DARK_STEEL_INGOT, ID_MC_OBSIDIAN, ID_ITEM_END_STEEL_INGOT)
+
+    // Without energy, the Alloy Smelter does not finish smelting.
+    st.world.machines.energy[aidx] = 0i64
+    assert eio_machine_insert_input(mut st, dim, ax, ay, az, 0u64, eio_item_key(ID_MC_REDSTONE).bits, 1i64) == 1i64
+    assert eio_machine_insert_input(mut st, dim, ax, ay, az, 1u64, eio_item_key(ID_ITEM_SILICON).bits, 1i64) == 1i64
+    elh_test_step_ticks(mut st, 120u32)
+    assert resource.stack_is_empty(eio_machine_extract_output(mut st, dim, ax, ay, az, 0u64, 64i64))
+    // Supplying energy completes it.
+    let _: i64 = eio_machine_insert_energy(mut st, dim, ax, ay, az, 10_000i64)
+    elh_test_step_ticks(mut st, 120u32)
+    let done: resource.ResourceStack = eio_machine_extract_output(mut st, dim, ax, ay, az, 0u64, 64i64)
+    assert done.key.bits == eio_item_key(ID_ITEM_REDSTONE_ALLOY_INGOT).bits && done.amount == 1i64
+}
+
+test "elh_block_break_machine_inventory_and_swap_remove_safety" {
+    let st: EnderIoModState = eio_live_state_new()
+    let dim: i32 = ELH_TEST_DIM
+
+    // Place Alloy Smelter at (0, 64, 0) and SAG Mill at (2, 64, 0).
+    let .Some(i0) = eio_place_machine_at(
+        mut st, dim, 0i32, 64i32, 0i32, content.id_hash_full("enderio:alloy_smelter"), CapacitorSlot.from_kind(.DoubleLayer),
+    ) else {
+        assert false
+        return
+    }
+    let .Some(i1) = eio_place_machine_at(
+        mut st, dim, 2i32, 64i32, 0i32, content.id_hash_full("enderio:sag_mill"), CapacitorSlot.none(),
+    ) else {
+        assert false
+        return
+    }
+    assert i0 == 0u64 && i1 == 1u64
+    assert eio_machine_set_capacitor(mut st, dim, 2i32, 64i32, 0i32, CapacitorSlot.from_kind(.Octadic))
+
+    // Stock Alloy Smelter with 3 iron ingots and 2 smelted redstone alloys.
+    assert eio_machine_insert_input(mut st, dim, 0i32, 64i32, 0i32, 0u64, eio_item_key(ID_MC_IRON_INGOT).bits, 3i64) == 3i64
+    resource.Inventory.set(
+        mut st.world.machines.out_inv,
+        i0 * MACHINE_OUT_STRIDE,
+        resource.stack_new(eio_item_key(ID_ITEM_REDSTONE_ALLOY_INGOT), 2i64),
+    )
+    // Stock SAG Mill with 5 coal and a flint grinding ball so we verify swap-remove preserves it.
+    assert eio_machine_insert_input(mut st, dim, 2i32, 64i32, 0i32, 0u64, eio_item_key(ID_MC_COAL).bits, 5i64) == 5i64
+    st.world.machines.ball[i1] = GrindingBall.flint()
+
+    // Bind an energy conduit endpoint pointing to i0 (removed) and another to i1 (moved -> 0).
+    let h_e: u64 = content.id_hash_full("enderio:energy_conduit")
+    let _: EioInteractOutcome = eio_place_conduit_at(mut st, dim, 1i32, 64i32, 0i32, h_e)
+    let bidx: u32 = match ConduitWorld.bundle_index_at(st.conduits, dim, graph.pack_pos(1i32, 64i32, 0i32)) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            0u32
+        },
+    }
+    assert ConduitWorld.set_endpoint_with_target(
+        mut st.conduits, bidx, endpoint_new(bidx, FACE_WEST, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32), 0u32,
+    )
+    assert ConduitWorld.set_endpoint_with_target(
+        mut st.conduits, bidx, endpoint_new(bidx, FACE_EAST, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32), 1u32,
+    )
+
+    // Open Alloy Smelter screen, then break it.
+    let _: EioInteractOutcome = eio_handle_block_interact(mut st, dim, 0i32, 64i32, 0i32, 0u64, 0u64, FACE_NORTH, false)
+    assert st.active_screen == .AlloySmelter
+    let d0: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 0i32, 64i32, 0i32)
+    assert st.active_screen == .None
+    assert MachinePool.len(st.world.machines) == 1u64
+    assert eio_machine_index_at(st, dim, 0i32, 64i32, 0i32) is .None
+    assert eio_machine_index_at(st, dim, 2i32, 64i32, 0i32) == .Some(0u64)
+
+    // Verify exact drops from Alloy Smelter.
+    assert elh_test_drop_count(d0.view_of(), eio_item_key(ID_MACHINE_ALLOY_SMELTER).bits) == 1i64
+    assert elh_test_drop_count(d0.view_of(), eio_item_key(ID_CAP_DOUBLE_LAYER).bits) == 1i64
+    assert elh_test_drop_count(d0.view_of(), eio_item_key(ID_MC_IRON_INGOT).bits) == 3i64
+    assert elh_test_drop_count(d0.view_of(), eio_item_key(ID_ITEM_REDSTONE_ALLOY_INGOT).bits) == 2i64
+    assert elh_test_drop_total_items(d0.view_of()) == 7i64
+
+    // Verify SAG Mill survived swap-remove with its exact inventory, ball, and energy conduit target.
+    let sag_in: resource.ResourceStack = MachinePool.get_input(st.world.machines, 0u64, 0u64)
+    assert sag_in.key.bits == eio_item_key(ID_MC_COAL).bits && sag_in.amount == 5i64
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    let seen_west_none: bool = false
+    let seen_east_zero: bool = false
+    let ei: u64 = 0u64
+    while ei < st.conduits.endpoints.len() {
+        if st.conduits.endpoint_alive[ei] != 0u8 && st.conduits.endpoints[ei].cond_type == COND_ENERGY {
+            if st.conduits.endpoints[ei].face == FACE_WEST && st.conduits.endpoint_targets[ei] == 0xFFFF_FFFFu32 {
+                seen_west_none = true
+            }
+            if st.conduits.endpoints[ei].face == FACE_EAST && st.conduits.endpoint_targets[ei] == 0u32 {
+                seen_east_zero = true
+            }
+        }
+        ei += 1u64
+    }
+    assert seen_west_none && seen_east_zero
+
+    // Verify MachinePool saves/decodes cleanly after swap-remove.
+    let blob: Vec<u8> = encode_world_blob(st.world.machines, st.world.banks, false)
+    let dec_res: Result<EnderIoWorld, save.SaveError> = try decode_world_blob(blob.view_of())
+    let decoded_ok: bool = match dec_res {
+        .Ok(w2) => MachinePool.len(w2.machines) == 1u64,
+        .Err(err) => {
+            let _: save.SaveError = err
+            false
+        },
+    }
+    assert decoded_ok
+
+    // Break SAG Mill and verify its block, Octadic capacitor, flint grinding ball, and 5 coal drop.
+    let d1: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 2i32, 64i32, 0i32)
+    assert MachinePool.len(st.world.machines) == 0u64
+    assert elh_test_drop_count(d1.view_of(), eio_item_key(ID_MACHINE_SAG_MILL).bits) == 1i64
+    assert elh_test_drop_count(d1.view_of(), eio_item_key(ID_CAP_OCTADIC).bits) == 1i64
+    assert elh_test_drop_count(d1.view_of(), eio_item_key(ID_BALL_FLINT).bits) == 1i64
+    assert elh_test_drop_count(d1.view_of(), eio_item_key(ID_MC_COAL).bits) == 5i64
+
+    // Breaking a capacitor bank block shrinks a 2-block cluster to 1, then removes it.
+    let ci: u64 = CapacitorBankPool.add(mut st.world.banks, .Vibrant, 2u32, 20_000_000i64)
+    st.active_screen = .CapBank
+    st.selected_index = ci
+    assert eio_break_capacitor_bank_block(mut st, ci) == .Some((eio_item_key(ID_CAPBANK_VIBRANT).bits, 1i32))
+    assert st.world.banks.clusters[ci].block_count == 1u32
+    assert st.world.banks.clusters[ci].capacity == CAPBANK_VIBRANT_CAP
+    assert st.world.banks.clusters[ci].energy == 10_000_000i64
+    assert eio_break_capacitor_bank_block(mut st, ci) == .Some((eio_item_key(ID_CAPBANK_VIBRANT).bits, 1i32))
+    assert st.world.banks.clusters.len() == 0u64
+    assert st.active_screen == .None
+
+    // Breaking an empty coordinate returns zero drops.
+    let empty_drops: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 99i32, 64i32, 99i32)
+    assert empty_drops.len() == 0u64
+}
+
+test "elh_block_break_obelisk_transceiver_anchor_and_bundle_extras" {
+    let st: EnderIoModState = EnderIoModState.with_demo()
+    let dim: i32 = 0i32
+
+    // Aversion obelisk at (6, 64, 0).
+    let d_ob: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 6i32, 64i32, 0i32)
+    assert elh_test_drop_count(d_ob.view_of(), eio_item_key(ID_BLOCK_AVERSION_OBELISK).bits) == 1i64
+    assert st.obelisks.obelisks.len() == 0u64
+
+    // Dimensional transceiver at (8, 64, 0) with a buffered item in send_items.
+    let _: i64 = resource.Inventory.insert_at(
+        mut st.transceivers.nodes[0u64].send_items, 0u64, eio_item_key(ID_MC_GOLD_INGOT), 4i64, false,
+    )
+    let d_tx: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 8i32, 64i32, 0i32)
+    assert elh_test_drop_count(d_tx.view_of(), eio_item_key(ID_BLOCK_DIMENSIONAL_TRANSCEIVER).bits) == 1i64
+    assert elh_test_drop_count(d_tx.view_of(), eio_item_key(ID_MC_GOLD_INGOT).bits) == 4i64
+    assert st.transceivers.nodes.len() == 1u64
+
+    // Travel anchor at (0, 64, -4).
+    let d_ta: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 0i32, 64i32, -4i32)
+    assert elh_test_drop_count(d_ta.view_of(), eio_item_key(ID_BLOCK_TRAVEL_ANCHOR).bits) == 1i64
+    assert st.travel_anchors.len() == 1u64
+
+    // Demo 4-in-1 bundle at (1, 64, 0) has 4 conduits + 2 speed upgrades; also attach a hardened facade.
+    let p0: u64 = graph.pack_pos(1i32, 64i32, 0i32)
+    assert ConduitWorld.set_facade(mut st.conduits, dim, p0, 7u16, FACADE_FLAG_HARDENED)
+    let d_b: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 1i32, 64i32, 0i32)
+    assert elh_test_drop_count(d_b.view_of(), eio_item_key(ID_ITEM_ENDER_ENERGY_CONDUIT).bits) == 1i64
+    assert elh_test_drop_count(d_b.view_of(), eio_item_key(ID_ITEM_PRESSURIZED_FLUID_CONDUIT).bits) == 1i64
+    assert elh_test_drop_count(d_b.view_of(), eio_item_key(ID_ITEM_ENDER_ITEM_CONDUIT).bits) == 1i64
+    assert elh_test_drop_count(d_b.view_of(), eio_item_key(ID_ITEM_REDSTONE_CONDUIT).bits) == 1i64
+    assert elh_test_drop_count(d_b.view_of(), eio_item_key(ID_ITEM_HARDENED_CONDUIT_FACADE).bits) == 1i64
+    assert elh_test_drop_count(d_b.view_of(), eio_item_key(ID_ITEM_EXTRACTION_SPEED_UPGRADE).bits) == 2i64
+}
+test "elh_edge_cases_save_roundtrip_sag_chain_and_interact_guards" {
+    let st: EnderIoModState = eio_live_state_new()
+    let dim: i32 = ELH_TEST_DIM
+    let h_energy: u64 = content.id_hash_full("enderio:energy_conduit")
+    let h_ender_energy: u64 = content.id_hash_full("enderio:ender_energy_conduit")
+    let h_fluid: u64 = content.id_hash_full("enderio:fluid_conduit")
+    let h_conduit: u64 = content.id_hash_full("enderio:conduit")
+    let h_bundle: u64 = content.id_hash_full("enderio:conduit_bundle")
+    let h_alloy: u64 = content.id_hash_full("enderio:alloy_smelter")
+    let h_sag: u64 = content.id_hash_full("enderio:sag_mill")
+
+    // 1. Interacting with an empty `enderio:conduit` while holding energy_conduit creates it,
+    //    then interacting with `enderio:conduit_bundle` while holding fluid_conduit merges it.
+    let c1: EioInteractOutcome = eio_handle_block_interact(mut st, dim, 0i32, 64i32, 0i32, h_conduit, h_energy, FACE_UP, false)
+    assert c1.handled && c1.cancel_vanilla && c1.consume_held == 1i32 && c1.dirty_bundle
+    assert eio_bundle_conduit_count(st, dim, 0i32, 64i32, 0i32) == 1u8
+
+    // Opening the energy-only bundle switches active_tab from default ITEM to ENERGY.
+    let o_en: EioInteractOutcome = eio_handle_block_interact(mut st, dim, 0i32, 64i32, 0i32, 0u64, 0u64, FACE_EAST, false)
+    assert o_en.handled && o_en.open_screen && st.active_screen == .Conduit
+    assert st.conduit_view.active_tab == EIO_GUI_TAB_ENERGY
+    assert st.conduit_view.bundle_mask == (1u8 << EIO_GUI_TAB_ENERGY)
+    assert st.conduit_view.selected_face == FACE_EAST
+
+    // Direct tier skip upgrade energy -> ender_energy refunds 1 basic energy conduit.
+    let skip_up: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 0i32, 64i32, 0i32, h_ender_energy, FACE_UP)
+    assert skip_up.handled && skip_up.consume_held == 1i32 && skip_up.drop_count == 1i32
+    assert skip_up.drop_item_key == eio_item_key(ID_ITEM_ENERGY_CONDUIT).bits
+    assert st.conduit_view.tier == COND_TIER_ENDER
+
+    // Sneaking while holding a conduit on a bundle returns unhandled so the host can place adjacent.
+    let sn: EioInteractOutcome = eio_handle_block_interact(mut st, dim, 0i32, 64i32, 0i32, h_bundle, h_fluid, FACE_EAST, true)
+    assert sn == EioInteractOutcome.none()
+
+    // Non-sneaking merges fluid into the same block.
+    let c2: EioInteractOutcome = eio_handle_block_interact(mut st, dim, 0i32, 64i32, 0i32, h_bundle, h_fluid, FACE_EAST, false)
+    assert c2.handled && c2.consume_held == 1i32 && eio_bundle_conduit_count(st, dim, 0i32, 64i32, 0i32) == 2u8
+
+    // 2. Occupancy guard: machine cannot overwrite conduit, conduit cannot overwrite machine.
+    assert eio_place_machine_at(mut st, dim, 0i32, 64i32, 0i32, h_alloy, CapacitorSlot.from_kind(.Basic)) is .None
+    assert eio_place_machine_at(mut st, dim, 4i32, 64i32, 0i32, h_alloy, CapacitorSlot.from_kind(.Basic)) is .Some(_)
+    assert eio_place_conduit_at(mut st, dim, 4i32, 64i32, 0i32, h_energy) == EioInteractOutcome.none()
+    assert eio_place_machine_at(mut st, dim, 4i32, 64i32, 0i32, h_sag, CapacitorSlot.from_kind(.Basic)) is .None
+
+    // 3. Save/load round-trip preserves wrench-disabled face, disconnected mask, and dye channel.
+    let _: EioInteractOutcome = eio_place_conduit_at(mut st, dim, 1i32, 64i32, 0i32, h_energy)
+    let _: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 1i32, 64i32, 0i32, h_fluid, FACE_UP)
+    assert eio_set_face_wrench_disabled(mut st, dim, 0i32, 64i32, 0i32, FACE_EAST, COND_ENERGY, true)
+    assert eio_set_face_channel(mut st, dim, 0i32, 64i32, 0i32, FACE_EAST, COND_FLUID, 9u8)
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    let cblob: Vec<u8> = encode_conduits(st.conduits, false)
+    let cdec: Result<ConduitWorld, save.SaveError> = try decode_conduits(cblob.view_of())
+    match cdec {
+        .Ok(w2) => {
+            let mut_w2: ConduitWorld = move w2
+            ConduitWorld.on_chunk_loaded(mut mut_w2, dim, 0i32, 0i32, true)
+            let _: bool = ConduitWorld.rebuild_if_dirty(mut mut_w2)
+            let pa: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+            let ba: u32 = match ConduitWorld.bundle_index_at(mut_w2, dim, pa) {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    0u32
+                },
+            }
+            assert eio_is_face_wrench_disabled(mut_w2, ba, FACE_EAST, COND_ENERGY)
+            assert (mut_w2.bundles[ba.to_u64()].conn_masks[COND_ENERGY.to_u64()] & graph.dir_bit(FACE_EAST)) == 0u8
+            assert (mut_w2.bundles[ba.to_u64()].conn_masks[COND_FLUID.to_u64()] & graph.dir_bit(FACE_EAST)) == 0u8
+            assert ConduitWorld.component_count(mut_w2, COND_ENERGY) == 2u32
+            assert ConduitWorld.component_count(mut_w2, COND_FLUID) == 2u32
+            match ConduitWorld.get_endpoint(mut_w2, ba, FACE_EAST, COND_FLUID) {
+                .Some(ep) => assert ep.channel == 9u8,
+                .None => assert false,
+            }
+        },
+        .Err(err) => {
+            let _: save.SaveError = err
+            assert false
+        },
+    }
+
+    // 4. Cap of 4 distinct types: a bundle already holding 4 extra types (4..7) rejects COND_ENERGY.
+    let p_full: u64 = graph.pack_pos(8i32, 64i32, 0i32)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, dim, p_full, COND_CHEMICAL, COND_TIER_BASIC)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, dim, p_full, COND_HEAT, COND_TIER_BASIC)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, dim, p_full, COND_STORAGE, COND_TIER_BASIC)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut st.conduits, dim, p_full, COND_EXTRA, COND_TIER_BASIC)
+    let rej5: EioInteractOutcome = eio_try_merge_conduit_at(mut st, dim, 8i32, 64i32, 0i32, h_energy, FACE_UP)
+    assert rej5.handled && rej5.cancel_vanilla && rej5.consume_held == 0i32 && !rej5.dirty_bundle
+    assert eio_bundle_conduit_count(st, dim, 8i32, 64i32, 0i32) == 4u8
+
+    // 5. Full coal -> SAG Mill -> powdered_coal -> Alloy Smelter -> dark_steel_ingot chain.
+    assert eio_place_machine_at(mut st, dim, 5i32, 64i32, 0i32, h_sag, CapacitorSlot.from_kind(.Basic)) is .Some(_)
+    assert eio_machine_insert_input(mut st, dim, 5i32, 64i32, 0i32, 0u64, eio_item_key(ID_MC_COAL).bits, 1i64) == 1i64
+    let _: i64 = eio_machine_insert_energy(mut st, dim, 5i32, 64i32, 0i32, 50_000i64)
+    elh_test_step_ticks(mut st, 250u32)
+    let powder: resource.ResourceStack = eio_machine_extract_output(mut st, dim, 5i32, 64i32, 0i32, 0u64, 64i64)
+    assert powder.key.bits == eio_item_key(ID_ITEM_POWDERED_COAL).bits && powder.amount >= 1i64
+
+    assert eio_machine_insert_input(mut st, dim, 4i32, 64i32, 0i32, 0u64, eio_item_key(ID_MC_IRON_INGOT).bits, 1i64) == 1i64
+    assert eio_machine_insert_input(mut st, dim, 4i32, 64i32, 0i32, 1u64, powder.key.bits, 1i64) == 1i64
+    assert eio_machine_insert_input(mut st, dim, 4i32, 64i32, 0i32, 2u64, eio_item_key(ID_MC_OBSIDIAN).bits, 1i64) == 1i64
+    let _: i64 = eio_machine_insert_energy(mut st, dim, 4i32, 64i32, 0i32, 50_000i64)
+    elh_test_step_ticks(mut st, 200u32)
+    let ds: resource.ResourceStack = eio_machine_extract_output(mut st, dim, 4i32, 64i32, 0i32, 0u64, 64i64)
+    assert ds.key.bits == eio_item_key(ID_ITEM_DARK_STEEL_INGOT).bits && ds.amount == 1i64
+
+    // 6. Breaking machine 0 while machine 1 (SAG Mill) is open keeps SAG Mill open and remaps selected_index.
+    let _: EioInteractOutcome = eio_handle_block_interact(mut st, dim, 5i32, 64i32, 0i32, 0u64, 0u64, FACE_NORTH, false)
+    assert st.active_screen == .SagMill && st.selected_index == 1u64
+    let _: Vec<(u64, i32)> = eio_handle_block_break(mut st, dim, 4i32, 64i32, 0i32)
+    assert st.active_screen == .SagMill && st.selected_index == 0u64
+
+    // 7. Tiered capacitor bank selection picks matching cluster tier; Transceiver renders > 0, TravelAnchor renders 0.
+    let _: u64 = CapacitorBankPool.add(mut st.world.banks, .Basic, 1u32, 100_000i64)
+    let _: u64 = CapacitorBankPool.add(mut st.world.banks, .Vibrant, 1u32, 5_000_000i64)
+    let _: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, 12i32, 64i32, 0i32, content.id_hash_full("enderio:vibrant_capacitor_bank"), 0u64, FACE_UP, false,
+    )
+    assert st.active_screen == .CapBank && st.selected_index == 1u64
+    let _: EioInteractOutcome = eio_handle_block_interact(
+        mut st, dim, 12i32, 64i32, 0i32, content.id_hash_full("enderio:basic_capacitor_bank"), 0u64, FACE_UP, false,
+    )
+    assert st.active_screen == .CapBank && st.selected_index == 0u64
+
+    let demo: EnderIoModState = EnderIoModState.with_demo()
+    let _: EioInteractOutcome = eio_handle_block_interact(
+        mut demo, dim, 8i32, 64i32, 0i32, content.id_hash_full("enderio:dimensional_transceiver"), 0u64, FACE_UP, false,
+    )
+    assert elh_test_render_inst_count(mut demo) > 0u32
+    let _: EioInteractOutcome = eio_handle_block_interact(mut demo, dim, 0i32, 64i32, -4i32, 0u64, 0u64, FACE_UP, false)
+    assert demo.active_screen == .None && elh_test_render_inst_count(mut demo) == 0u32
+}

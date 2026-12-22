@@ -1,0 +1,1445 @@
+namespace net
+
+/// Maximum number of fields supported in a single `SyncSchema` and `SyncState`.
+/// Matches the 256-bit `dirty_mask: [u64; 4]` (and `DIRTY_FIELD_COUNT`).
+pub const SYNC_MAX_FIELDS: u32 = 256u32
+
+/// Maximum UTF-8 byte length permitted for any `SyncStr` field payload.
+pub const SYNC_MAX_STR_BYTES: u32 = 512u32
+
+/// Fixed `xxh64` domain-separation seed (`"UISYNCV1"`) used for `SyncSchema.schema_hash`.
+pub const SYNC_HASH_SEED: u64 = 0x5549_5359_4E43_5631u64
+
+priv const US_MAX_FIELDS_U16: u16 = 256u16
+priv const US_MAX_FIELDS_U64: u64 = 256u64
+priv const US_MAX_STR_U64: u64 = 512u64
+
+priv const US_KIND_NONE: u8 = 0u8
+priv const US_KIND_BOOL: u8 = 1u8
+priv const US_KIND_I64: u8 = 2u8
+priv const US_KIND_F32: u8 = 3u8
+priv const US_KIND_STR: u8 = 4u8
+priv const US_KIND_STACK: u8 = 5u8
+
+priv const US_ACCESS_SERVER: u8 = 1u8
+priv const US_ACCESS_CLIENT: u8 = 2u8
+
+/// Typed 2-byte handle addressing a `bool` field inside a `SyncSchema`.
+@repr(C)
+@derive(Copy, Eq, Ord, Hash)
+pub struct SyncBool {
+    /// Zero-based field slot index inside the owning `SyncSchema` (`0..SYNC_MAX_FIELDS`).
+    pub id: u16
+}
+
+/// Typed 2-byte handle addressing a signed `i64` field inside a `SyncSchema`.
+@repr(C)
+@derive(Copy, Eq, Ord, Hash)
+pub struct SyncI64 {
+    /// Zero-based field slot index inside the owning `SyncSchema` (`0..SYNC_MAX_FIELDS`).
+    pub id: u16
+}
+
+/// Typed 2-byte handle addressing a finite `f32` field inside a `SyncSchema`.
+@repr(C)
+@derive(Copy, Eq, Ord, Hash)
+pub struct SyncF32 {
+    /// Zero-based field slot index inside the owning `SyncSchema` (`0..SYNC_MAX_FIELDS`).
+    pub id: u16
+}
+
+/// Typed 2-byte handle addressing a UTF-8 string field (up to `SYNC_MAX_STR_BYTES`) in a `SyncSchema`.
+@repr(C)
+@derive(Copy, Eq, Ord, Hash)
+pub struct SyncStr {
+    /// Zero-based field slot index inside the owning `SyncSchema` (`0..SYNC_MAX_FIELDS`).
+    pub id: u16
+}
+
+/// Typed 2-byte handle addressing an inventory or resource stack field inside a `SyncSchema`.
+@repr(C)
+@derive(Copy, Eq, Ord, Hash)
+pub struct SyncStack {
+    /// Zero-based field slot index inside the owning `SyncSchema` (`0..SYNC_MAX_FIELDS`).
+    pub id: u16
+}
+
+/// Packed inventory or resource stack value carried by a `SyncStack` field.
+///
+/// Mirrors `marrow.StackHandle` without coupling Tier-1 `net` to `resource` or `marrow`.
+@derive(Copy, Eq)
+pub struct SyncStackValue {
+    /// Packed 64-bit resource identifier (`0` when empty).
+    pub item_key: u64
+    /// Stack quantity in canonical units (`<= 0` when empty).
+    pub count: i64
+    /// Auxiliary 64-bit scalar payload (durability wear, stored energy, or charge).
+    pub aux: u64
+}
+
+/// Returns an empty `SyncStackValue` (`item_key = 0`, `count = 0`, `aux = 0`).
+pub fn SyncStackValue.empty() -> SyncStackValue {
+    SyncStackValue { item_key: 0u64, count: 0i64, aux: 0u64 }
+}
+
+/// Returns `true` when `v` has an empty `item_key` (`0`) or non-positive `count`.
+pub fn SyncStackValue.is_empty(v: SyncStackValue) -> bool {
+    v.item_key == 0u64 || v.count <= 0i64
+}
+
+/// Client-to-server write permission for a synced UI field.
+///
+/// All default registration helpers assign `ServerOnly` so untrusted clients can never spoof
+/// authoritative machine state unless a field explicitly opts into `ClientWritable`.
+@derive(Copy, Eq)
+pub enum SyncAccess {
+    /// Authoritative on the server only; any C2S action targeting this field is rejected.
+    ServerOnly
+    /// Client may send validated C2S actions when `can_interact` and `screen_rev` match.
+    ClientWritable
+}
+
+/// Returns the strict default `SyncAccess` (`SyncAccess.ServerOnly`).
+pub fn SyncAccess.default() -> SyncAccess {
+    SyncAccess.ServerOnly
+}
+
+/// Wire type discriminant for a single field registered in a `SyncSchema`.
+@derive(Copy, Eq)
+pub enum SyncFieldKind {
+    /// Single-bit boolean (`SyncBool`).
+    Bool
+    /// ZigZag LEB128 signed 64-bit integer (`SyncI64`).
+    I64
+    /// Finite IEEE-754 little-endian 32-bit float (`SyncF32`).
+    F32
+    /// VarInt-length-prefixed UTF-8 string capped at `SYNC_MAX_STR_BYTES` (`SyncStr`).
+    Str
+    /// Packed 3-word resource stack `(item_key, count, aux)` (`SyncStack`).
+    Stack
+}
+
+/// Metadata descriptor for one registered field inside a `SyncSchema`.
+@derive(Copy, Eq)
+pub struct SyncFieldDesc {
+    /// Zero-based field index matching the corresponding typed handle's `id`.
+    pub id: u16
+    /// Value encoding and type discriminant for this field.
+    pub kind: SyncFieldKind
+    /// Client-to-server write policy (`ServerOnly` by default).
+    pub access: SyncAccess
+}
+
+/// Status and error code returned by `SyncSchema`, S2C delta, and C2S action operations.
+@derive(Copy, Eq)
+pub enum SyncErr {
+    /// Operation succeeded and any decoded updates were applied atomically.
+    Ok
+    /// Schema already contains `SYNC_MAX_FIELDS` (`256`) registered fields.
+    SchemaFull
+    /// Packet `schema_hash` (or paired `SyncState`) did not match the expected `SyncSchema`.
+    SchemaMismatch
+    /// Packet `screen_id` did not match the target `SyncState.screen_id`.
+    ScreenMismatch
+    /// Packet `screen_rev` was rejected (`< st.screen_rev` on S2C, or `!= st.screen_rev` on C2S).
+    StaleRevision
+    /// Caller reported `can_interact == false` for the player submitting the C2S action.
+    CannotInteract
+    /// C2S action targeted a `ServerOnly` field.
+    ReadOnlyField
+    /// Field index was out of range (`>= field_count`), or count exceeded `field_count`.
+    InvalidField
+    /// Single S2C delta frame referenced the same field identifier more than once.
+    DuplicateField
+    /// Float payload was `NaN`, `+Inf`, or `-Inf`.
+    NonFiniteFloat
+    /// String payload exceeded `SYNC_MAX_STR_BYTES` (`512` bytes).
+    StringTooLong
+    /// String payload contained invalid UTF-8 bytes.
+    InvalidUtf8
+    /// Input stream ended early or contained an overflowing VarInt.
+    Truncated
+    /// Frame failed structural validation (such as mismatched value kind or incomplete full sync).
+    Malformed
+}
+
+/// Typed value payload carried inside a C2S UI action.
+pub enum SyncValue {
+    /// Boolean payload matching a `SyncBool` field.
+    Bool(bool)
+    /// Signed 64-bit integer payload matching a `SyncI64` field.
+    I64(i64)
+    /// Finite 32-bit float payload matching a `SyncF32` field.
+    F32(f32)
+    /// UTF-8 string payload (up to `SYNC_MAX_STR_BYTES`) matching a `SyncStr` field.
+    Str(str)
+    /// Packed resource stack payload matching a `SyncStack` field.
+    Stack(SyncStackValue)
+}
+
+/// Validated client-to-server action produced by `decode_c2s_action`.
+pub struct SyncAction {
+    /// Target field index (`0..schema.field_count`), verified `ClientWritable`.
+    pub field_id: u16
+    /// Revision verified equal to `SyncState.screen_rev`.
+    pub screen_rev: u32
+    /// Decoded and validated typed payload submitted by the client.
+    pub value: SyncValue
+}
+
+/// Shared, deterministic binary schema describing up to `SYNC_MAX_FIELDS` typed UI fields.
+///
+/// Both client and server build the exact same `SyncSchema` in identical order. `schema_hash` is
+/// updated incrementally using `std.hash.Xxh64` seeded with `SYNC_HASH_SEED` over each field's
+/// `(kind_tag, access_tag, name_byte_len_le, name_utf8_bytes)` so any mismatch rejects cleanly.
+pub struct SyncSchema {
+    /// Number of registered fields (`0..=SYNC_MAX_FIELDS`).
+    pub field_count: u16
+    /// Deterministic 64-bit `xxh64` digest over all registered `(kind, access, name)` tuples.
+    pub schema_hash: u64
+    priv kinds: [u8; 256]
+    priv access: [u8; 256]
+    priv hasher: std.hash.Xxh64
+}
+
+priv fn us_kind_to_tag(kind: SyncFieldKind) -> u8 {
+    match kind {
+        .Bool => US_KIND_BOOL,
+        .I64 => US_KIND_I64,
+        .F32 => US_KIND_F32,
+        .Str => US_KIND_STR,
+        .Stack => US_KIND_STACK,
+    }
+}
+
+priv fn us_tag_to_kind(tag: u8) -> Option<SyncFieldKind> {
+    if tag == US_KIND_BOOL {
+        .Some(SyncFieldKind.Bool)
+    } else if tag == US_KIND_I64 {
+        .Some(SyncFieldKind.I64)
+    } else if tag == US_KIND_F32 {
+        .Some(SyncFieldKind.F32)
+    } else if tag == US_KIND_STR {
+        .Some(SyncFieldKind.Str)
+    } else if tag == US_KIND_STACK {
+        .Some(SyncFieldKind.Stack)
+    } else {
+        .None
+    }
+}
+
+priv fn us_access_to_tag(access: SyncAccess) -> u8 {
+    match access {
+        .ServerOnly => US_ACCESS_SERVER,
+        .ClientWritable => US_ACCESS_CLIENT,
+    }
+}
+
+priv fn us_tag_to_access(tag: u8) -> SyncAccess {
+    if tag == US_ACCESS_CLIENT {
+        SyncAccess.ClientWritable
+    } else {
+        SyncAccess.ServerOnly
+    }
+}
+
+/// Creates an empty `SyncSchema` with zero fields and the canonical seeded `schema_hash`.
+pub fn SyncSchema.new() -> SyncSchema {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(SYNC_HASH_SEED)
+    let digest: u64 = h.finish()
+    SyncSchema {
+        field_count: 0u16,
+        schema_hash: digest,
+        kinds: [US_KIND_NONE; 256],
+        access: [US_ACCESS_SERVER; 256],
+        hasher: h,
+    }
+}
+
+/// Returns the number of fields currently registered in `s` (`0..=SYNC_MAX_FIELDS`).
+pub fn SyncSchema.len(s: SyncSchema) -> u16 {
+    s.field_count
+}
+
+/// Returns `true` when `s` has reached `SYNC_MAX_FIELDS` (`256`).
+pub fn SyncSchema.is_full(s: SyncSchema) -> bool {
+    s.field_count >= US_MAX_FIELDS_U16
+}
+
+/// Returns the deterministic `xxh64` schema digest over all registered `(kind, access, name)` items.
+pub fn SyncSchema.hash(s: SyncSchema) -> u64 {
+    s.schema_hash
+}
+
+/// Returns the descriptor for field `id`, or `.None` if `id >= s.field_count`.
+pub fn SyncSchema.field(s: SyncSchema, id: u16) -> Option<SyncFieldDesc> {
+    if id >= s.field_count {
+        return .None
+    }
+    let idx: u64 = id.to_u64()
+    let kind: SyncFieldKind = us_tag_to_kind(s.kinds[idx])?
+    .Some(SyncFieldDesc {
+        id: id,
+        kind: kind,
+        access: us_tag_to_access(s.access[idx]),
+    })
+}
+
+/// Returns the access policy for field `id`, failing closed to `SyncAccess.ServerOnly` if invalid.
+pub fn SyncSchema.field_access(s: SyncSchema, id: u16) -> SyncAccess {
+    if id >= s.field_count {
+        return SyncAccess.ServerOnly
+    }
+    us_tag_to_access(s.access[id.to_u64()])
+}
+
+priv fn us_register_field(
+    mut s: SyncSchema,
+    kind: SyncFieldKind,
+    access: SyncAccess,
+    name: str
+) -> u16 fails { SyncErr } {
+    if s.field_count >= US_MAX_FIELDS_U16 {
+        fail SyncErr.SchemaFull
+    }
+    let id: u16 = s.field_count
+    let idx: u64 = id.to_u64()
+    let ktag: u8 = us_kind_to_tag(kind)
+    let atag: u8 = us_access_to_tag(access)
+    let raw: [u8] = name
+    let hdr: [u8; 10] = [0u8; 10]
+    hdr[0u64] = ktag
+    hdr[1u64] = atag
+    wire.put_u64_le(mut hdr, 2u64, raw.len())
+    s.hasher.update(hdr)
+    if raw.len() > 0u64 {
+        s.hasher.update(raw)
+    }
+    s.kinds[idx] = ktag
+    s.access[idx] = atag
+    s.field_count = id + 1u16
+    s.schema_hash = s.hasher.finish()
+    id
+}
+
+/// Registers a `bool` field with strict default access (`SyncAccess.ServerOnly`).
+/// Fails with `SyncErr.SchemaFull` when `s` already holds `SYNC_MAX_FIELDS` fields.
+pub fn SyncSchema.add_bool(mut s: SyncSchema, name: str) -> SyncBool fails { SyncErr } {
+    SyncBool { id: us_register_field(mut s, SyncFieldKind.Bool, SyncAccess.ServerOnly, name)? }
+}
+
+/// Registers a `bool` field with an explicit `SyncAccess` policy.
+/// Fails with `SyncErr.SchemaFull` when `s` already holds `SYNC_MAX_FIELDS` fields.
+pub fn SyncSchema.add_bool_with(
+    mut s: SyncSchema,
+    name: str,
+    access: SyncAccess
+) -> SyncBool fails { SyncErr } {
+    SyncBool { id: us_register_field(mut s, SyncFieldKind.Bool, access, name)? }
+}
+
+/// Registers an `i64` field with strict default access (`SyncAccess.ServerOnly`).
+/// Fails with `SyncErr.SchemaFull` when `s` already holds `SYNC_MAX_FIELDS` fields.
+pub fn SyncSchema.add_i64(mut s: SyncSchema, name: str) -> SyncI64 fails { SyncErr } {
+    SyncI64 { id: us_register_field(mut s, SyncFieldKind.I64, SyncAccess.ServerOnly, name)? }
+}
+
+/// Registers an `i64` field with an explicit `SyncAccess` policy.
+/// Fails with `SyncErr.SchemaFull` when `s` already holds `SYNC_MAX_FIELDS` fields.
+pub fn SyncSchema.add_i64_with(
+    mut s: SyncSchema,
+    name: str,
+    access: SyncAccess
+) -> SyncI64 fails { SyncErr } {
+    SyncI64 { id: us_register_field(mut s, SyncFieldKind.I64, access, name)? }
+}
+
+/// Registers a finite `f32` field with strict default access (`SyncAccess.ServerOnly`).
+/// Fails with `SyncErr.SchemaFull` when `s` already holds `SYNC_MAX_FIELDS` fields.
+pub fn SyncSchema.add_f32(mut s: SyncSchema, name: str) -> SyncF32 fails { SyncErr } {
+    SyncF32 { id: us_register_field(mut s, SyncFieldKind.F32, SyncAccess.ServerOnly, name)? }
+}
+
+/// Registers a finite `f32` field with an explicit `SyncAccess` policy.
+/// Fails with `SyncErr.SchemaFull` when `s` already holds `SYNC_MAX_FIELDS` fields.
+pub fn SyncSchema.add_f32_with(
+    mut s: SyncSchema,
+    name: str,
+    access: SyncAccess
+) -> SyncF32 fails { SyncErr } {
+    SyncF32 { id: us_register_field(mut s, SyncFieldKind.F32, access, name)? }
+}
+
+/// Registers a UTF-8 string field (up to `SYNC_MAX_STR_BYTES`) with default `ServerOnly` access.
+/// Fails with `SyncErr.SchemaFull` when `s` already holds `SYNC_MAX_FIELDS` fields.
+pub fn SyncSchema.add_str(mut s: SyncSchema, name: str) -> SyncStr fails { SyncErr } {
+    SyncStr { id: us_register_field(mut s, SyncFieldKind.Str, SyncAccess.ServerOnly, name)? }
+}
+
+/// Registers a UTF-8 string field (up to `SYNC_MAX_STR_BYTES`) with an explicit `SyncAccess` policy.
+/// Fails with `SyncErr.SchemaFull` when `s` already holds `SYNC_MAX_FIELDS` fields.
+pub fn SyncSchema.add_str_with(
+    mut s: SyncSchema,
+    name: str,
+    access: SyncAccess
+) -> SyncStr fails { SyncErr } {
+    SyncStr { id: us_register_field(mut s, SyncFieldKind.Str, access, name)? }
+}
+
+/// Registers a `SyncStackValue` field with strict default access (`SyncAccess.ServerOnly`).
+/// Fails with `SyncErr.SchemaFull` when `s` already holds `SYNC_MAX_FIELDS` fields.
+pub fn SyncSchema.add_stack(mut s: SyncSchema, name: str) -> SyncStack fails { SyncErr } {
+    SyncStack { id: us_register_field(mut s, SyncFieldKind.Stack, SyncAccess.ServerOnly, name)? }
+}
+
+/// Registers a `SyncStackValue` field with an explicit `SyncAccess` policy.
+/// Fails with `SyncErr.SchemaFull` when `s` already holds `SYNC_MAX_FIELDS` fields.
+pub fn SyncSchema.add_stack_with(
+    mut s: SyncSchema,
+    name: str,
+    access: SyncAccess
+) -> SyncStack fails { SyncErr } {
+    SyncStack { id: us_register_field(mut s, SyncFieldKind.Stack, access, name)? }
+}
+
+/// Per-screen typed UI sync state holding flat inline value storage and a 256-bit dirty mask.
+///
+/// String payloads are stored in a single flat backing pool sized `str_count * SYNC_MAX_STR_BYTES`
+/// allocated once in `SyncState.new` (zero heap allocation when a schema has no string fields), so
+/// `set_*`, `encode_s2c_delta`, and `decode_s2c_delta` never allocate per update.
+pub struct SyncState {
+    /// Cached `xxh64` digest copied from the owning `SyncSchema`.
+    pub schema_hash: u64
+    /// Open screen identifier matched against inbound S2C deltas and C2S actions.
+    pub screen_id: u32
+    /// Monotonic revision guarding against stale or replayed packets.
+    pub screen_rev: u32
+    /// Number of active fields copied from the owning `SyncSchema` (`0..=SYNC_MAX_FIELDS`).
+    pub field_count: u16
+    /// 256-bit dirty bitmask covering field indices `0..=255` (bit `id` is `words[id >> 6]`).
+    pub dirty_mask: [u64; 4]
+    priv str_count: u16
+    priv kinds: [u8; 256]
+    priv bools: [u64; 4]
+    priv i64s: [i64; 256]
+    priv f32_bits: [u32; 256]
+    priv stack_keys: [u64; 256]
+    priv stack_counts: [i64; 256]
+    priv stack_aux: [u64; 256]
+    priv str_slot: [u16; 256]
+    priv str_lens: [u16; 256]
+    priv str_data: Vec<u8>
+}
+
+priv fn us_mask_get(mask: [u64; 4], id: u16) -> bool {
+    let w: u64 = (id >> 6u16).to_u64()
+    let b: u64 = (id & 63u16).to_u64()
+    (mask[w] & (1u64 << b)) != 0u64
+}
+
+priv fn us_mask_set(mut mask: [u64; 4], id: u16) {
+    let w: u64 = (id >> 6u16).to_u64()
+    let b: u64 = (id & 63u16).to_u64()
+    mask[w] = mask[w] | (1u64 << b)
+}
+
+priv fn us_mask_clear(mut mask: [u64; 4], id: u16) {
+    let w: u64 = (id >> 6u16).to_u64()
+    let b: u64 = (id & 63u16).to_u64()
+    mask[w] = mask[w] & ~(1u64 << b)
+}
+
+priv fn us_mask_any(mask: [u64; 4]) -> bool {
+    (mask[0u64] | mask[1u64] | mask[2u64] | mask[3u64]) != 0u64
+}
+
+priv fn us_mark_dirty(mut st: SyncState, id: u16) {
+    let w: u64 = (id >> 6u16).to_u64()
+    let b: u64 = (id & 63u16).to_u64()
+    st.dirty_mask[w] = st.dirty_mask[w] | (1u64 << b)
+}
+
+priv fn us_unmark_dirty(mut st: SyncState, id: u16) {
+    let w: u64 = (id >> 6u16).to_u64()
+    let b: u64 = (id & 63u16).to_u64()
+    st.dirty_mask[w] = st.dirty_mask[w] & ~(1u64 << b)
+}
+
+priv fn us_is_dirty_raw(st: SyncState, id: u16) -> bool {
+    let w: u64 = (id >> 6u16).to_u64()
+    let b: u64 = (id & 63u16).to_u64()
+    (st.dirty_mask[w] & (1u64 << b)) != 0u64
+}
+
+priv fn us_clear_dirty_raw(mut st: SyncState) {
+    st.dirty_mask[0u64] = 0u64
+    st.dirty_mask[1u64] = 0u64
+    st.dirty_mask[2u64] = 0u64
+    st.dirty_mask[3u64] = 0u64
+}
+
+priv fn us_bool_get_raw(st: SyncState, id: u16) -> bool {
+    let w: u64 = (id >> 6u16).to_u64()
+    let b: u64 = (id & 63u16).to_u64()
+    (st.bools[w] & (1u64 << b)) != 0u64
+}
+
+priv fn us_bool_set_raw(mut st: SyncState, id: u16, val: bool) {
+    let w: u64 = (id >> 6u16).to_u64()
+    let b: u64 = (id & 63u16).to_u64()
+    if val {
+        st.bools[w] = st.bools[w] | (1u64 << b)
+    } else {
+        st.bools[w] = st.bools[w] & ~(1u64 << b)
+    }
+}
+
+priv fn us_valid_handle(st: SyncState, id: u16, expected_kind: u8) -> bool {
+    id < st.field_count && id < US_MAX_FIELDS_U16 && st.kinds[id.to_u64()] == expected_kind
+}
+
+/// Creates a zero-initialized `SyncState` bound to `schema`, `screen_id`, and `screen_rev`.
+///
+/// All fields start at their zero defaults (`false`, `0`, `0.0`, `""`, empty stack) with a clean
+/// `dirty_mask`. Pass `full_sync = true` to `encode_s2c_delta` to send the initial snapshot.
+pub fn SyncState.new(schema: SyncSchema, screen_id: u32, screen_rev: u32) -> SyncState {
+    let count: u16 = if schema.field_count > US_MAX_FIELDS_U16 {
+        US_MAX_FIELDS_U16
+    } else {
+        schema.field_count
+    }
+    let kinds: [u8; 256] = [US_KIND_NONE; 256]
+    let str_slot: [u16; 256] = [0u16; 256]
+    let str_count: u16 = 0u16
+    let i: u64 = 0u64
+    let n: u64 = count.to_u64()
+    while i < n {
+        let k: u8 = schema.kinds[i]
+        kinds[i] = k
+        if k == US_KIND_STR {
+            str_slot[i] = str_count
+            str_count += 1u16
+        }
+        i += 1u64
+    }
+    let str_data: Vec<u8> = if str_count > 0u16 {
+        Vec.filled<u8>(str_count.to_u64() * US_MAX_STR_U64, 0u8)
+    } else {
+        Vec.new<u8>()
+    }
+    SyncState {
+        schema_hash: schema.schema_hash,
+        screen_id: screen_id,
+        screen_rev: screen_rev,
+        field_count: count,
+        dirty_mask: [0u64, 0u64, 0u64, 0u64],
+        str_count: str_count,
+        kinds: kinds,
+        bools: [0u64, 0u64, 0u64, 0u64],
+        i64s: [0i64; 256],
+        f32_bits: [0u32; 256],
+        stack_keys: [0u64; 256],
+        stack_counts: [0i64; 256],
+        stack_aux: [0u64; 256],
+        str_slot: str_slot,
+        str_lens: [0u16; 256],
+        str_data: move str_data,
+    }
+}
+
+/// Returns `true` if any active field (`0..st.field_count`) is marked dirty.
+pub fn SyncState.has_dirty(st: SyncState) -> bool {
+    if !us_mask_any(st.dirty_mask) {
+        return false
+    }
+    let i: u16 = 0u16
+    let n: u16 = if st.field_count > US_MAX_FIELDS_U16 { US_MAX_FIELDS_U16 } else { st.field_count }
+    while i < n {
+        if us_is_dirty_raw(st, i) {
+            return true
+        }
+        i += 1u16
+    }
+    false
+}
+
+/// Returns `true` when `id` is within `0..st.field_count` and its dirty bit is set.
+pub fn SyncState.is_dirty(st: SyncState, id: u16) -> bool {
+    id < st.field_count && id < US_MAX_FIELDS_U16 && us_is_dirty_raw(st, id)
+}
+
+/// Returns the number of active fields (`0..st.field_count`) currently marked dirty.
+pub fn SyncState.dirty_count(st: SyncState) -> u32 {
+    if !us_mask_any(st.dirty_mask) {
+        return 0u32
+    }
+    let total: u32 = 0u32
+    let i: u16 = 0u16
+    let n: u16 = if st.field_count > US_MAX_FIELDS_U16 { US_MAX_FIELDS_U16 } else { st.field_count }
+    while i < n {
+        if us_is_dirty_raw(st, i) {
+            total += 1u32
+        }
+        i += 1u16
+    }
+    total
+}
+
+/// Clears all 256 dirty bits in `st.dirty_mask`.
+pub fn SyncState.clear_dirty(mut st: SyncState) {
+    us_clear_dirty_raw(mut st)
+}
+
+/// Marks every active field (`0..st.field_count`) dirty.
+pub fn SyncState.mark_all_dirty(mut st: SyncState) {
+    us_clear_dirty_raw(mut st)
+    let i: u16 = 0u16
+    let n: u16 = if st.field_count > US_MAX_FIELDS_U16 { US_MAX_FIELDS_U16 } else { st.field_count }
+    while i < n {
+        us_mark_dirty(mut st, i)
+        i += 1u16
+    }
+}
+
+/// Increments `st.screen_rev` by `1` (saturating at `std.u32.MAX`) and returns the new revision.
+pub fn SyncState.bump_rev(mut st: SyncState) -> u32 {
+    if st.screen_rev < std.u32.MAX {
+        st.screen_rev += 1u32
+    }
+    st.screen_rev
+}
+
+/// Reads the `bool` stored at `h`, returning `false` if `h` does not match this state's schema.
+pub fn SyncState.get_bool(st: SyncState, h: SyncBool) -> bool {
+    if !us_valid_handle(st, h.id, US_KIND_BOOL) {
+        return false
+    }
+    us_bool_get_raw(st, h.id)
+}
+
+/// Writes `val` to `h` and sets its dirty bit only when the value actually changes.
+/// Returns `true` if `st` was updated, or `false` if unchanged or `h` is invalid.
+pub fn SyncState.set_bool(mut st: SyncState, h: SyncBool, val: bool) -> bool {
+    if !us_valid_handle(st, h.id, US_KIND_BOOL) {
+        return false
+    }
+    if us_bool_get_raw(st, h.id) == val {
+        return false
+    }
+    us_bool_set_raw(mut st, h.id, val)
+    us_mark_dirty(mut st, h.id)
+    true
+}
+
+/// Reads the `i64` stored at `h`, returning `0` if `h` does not match this state's schema.
+pub fn SyncState.get_i64(st: SyncState, h: SyncI64) -> i64 {
+    if !us_valid_handle(st, h.id, US_KIND_I64) {
+        return 0i64
+    }
+    st.i64s[h.id.to_u64()]
+}
+
+/// Writes `val` to `h` and sets its dirty bit only when the value actually changes.
+/// Returns `true` if `st` was updated, or `false` if unchanged or `h` is invalid.
+pub fn SyncState.set_i64(mut st: SyncState, h: SyncI64, val: i64) -> bool {
+    if !us_valid_handle(st, h.id, US_KIND_I64) {
+        return false
+    }
+    let idx: u64 = h.id.to_u64()
+    if st.i64s[idx] == val {
+        return false
+    }
+    st.i64s[idx] = val
+    us_mark_dirty(mut st, h.id)
+    true
+}
+
+/// Reads the finite `f32` stored at `h`, returning `0.0` if `h` does not match this state's schema.
+pub fn SyncState.get_f32(st: SyncState, h: SyncF32) -> f32 {
+    if !us_valid_handle(st, h.id, US_KIND_F32) {
+        return 0.0f32
+    }
+    std.f32.from_bits(st.f32_bits[h.id.to_u64()])
+}
+
+/// Writes finite `val` to `h` and sets its dirty bit only when its IEEE-754 bit pattern changes.
+/// Returns `false` without mutating `st` if `val` is non-finite, unchanged, or `h` is invalid.
+pub fn SyncState.set_f32(mut st: SyncState, h: SyncF32, val: f32) -> bool {
+    if !us_valid_handle(st, h.id, US_KIND_F32) || !std.f32.is_finite(val) {
+        return false
+    }
+    let idx: u64 = h.id.to_u64()
+    let bits: u32 = val.to_bits()
+    if st.f32_bits[idx] == bits {
+        return false
+    }
+    st.f32_bits[idx] = bits
+    us_mark_dirty(mut st, h.id)
+    true
+}
+
+/// Borrows the raw UTF-8 bytes stored at `h` with zero heap allocation.
+/// Returns an empty slice if `h` is invalid or empty.
+pub fn SyncState.get_str_bytes(st: SyncState, h: SyncStr) -> [u8] {
+    let view: [u8] = st.str_data.view_of()
+    if !us_valid_handle(st, h.id, US_KIND_STR) {
+        return view[0u64..0u64]
+    }
+    let idx: u64 = h.id.to_u64()
+    let slot: u16 = st.str_slot[idx]
+    let n: u64 = st.str_lens[idx].to_u64()
+    let off: u64 = slot.to_u64() * US_MAX_STR_U64
+    if slot >= st.str_count || n > US_MAX_STR_U64 || off + n > view.len() {
+        return view[0u64..0u64]
+    }
+    view[off..(off + n)]
+}
+
+/// Reads an owned copy of the UTF-8 string stored at `h`, returning `""` if invalid or empty.
+pub fn SyncState.get_str(st: SyncState, h: SyncStr) -> str {
+    let raw: [u8] = st.get_str_bytes(h)
+    if raw.len() == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_slice(raw) ?? ""
+}
+
+/// Writes UTF-8 `val` to `h` and sets its dirty bit only when the byte content actually changes.
+/// Returns `false` without mutating `st` if `val.len() > SYNC_MAX_STR_BYTES`, unchanged, or invalid.
+pub fn SyncState.set_str(mut st: SyncState, h: SyncStr, val: str) -> bool {
+    if !us_valid_handle(st, h.id, US_KIND_STR) {
+        return false
+    }
+    let raw: [u8] = val
+    let n: u64 = raw.len()
+    if n > US_MAX_STR_U64 || !std.bytes.is_valid_utf8(raw) {
+        return false
+    }
+    let idx: u64 = h.id.to_u64()
+    let slot: u16 = st.str_slot[idx]
+    let off: u64 = slot.to_u64() * US_MAX_STR_U64
+    if slot >= st.str_count || off + US_MAX_STR_U64 > st.str_data.len() {
+        return false
+    }
+    let cur_len: u64 = st.str_lens[idx].to_u64()
+    if cur_len == n {
+        let same: bool = true
+        let ci: u64 = 0u64
+        while ci < n {
+            if st.str_data[off + ci] != raw[ci] {
+                same = false
+                break
+            }
+            ci += 1u64
+        }
+        if same {
+            return false
+        }
+    }
+    let wi: u64 = 0u64
+    while wi < n {
+        st.str_data[off + wi] = raw[wi]
+        wi += 1u64
+    }
+    st.str_lens[idx] = n.to_u16()
+    us_mark_dirty(mut st, h.id)
+    true
+}
+
+/// Reads the `SyncStackValue` stored at `h`, returning an empty stack if `h` is invalid.
+pub fn SyncState.get_stack(st: SyncState, h: SyncStack) -> SyncStackValue {
+    if !us_valid_handle(st, h.id, US_KIND_STACK) {
+        return SyncStackValue.empty()
+    }
+    let idx: u64 = h.id.to_u64()
+    SyncStackValue {
+        item_key: st.stack_keys[idx],
+        count: st.stack_counts[idx],
+        aux: st.stack_aux[idx],
+    }
+}
+
+/// Writes `val` to `h` and sets its dirty bit only when at least one stack field changes.
+/// Returns `true` if `st` was updated, or `false` if unchanged or `h` is invalid.
+pub fn SyncState.set_stack(mut st: SyncState, h: SyncStack, val: SyncStackValue) -> bool {
+    if !us_valid_handle(st, h.id, US_KIND_STACK) {
+        return false
+    }
+    let idx: u64 = h.id.to_u64()
+    if st.stack_keys[idx] == val.item_key
+        && st.stack_counts[idx] == val.count
+        && st.stack_aux[idx] == val.aux
+    {
+        return false
+    }
+    st.stack_keys[idx] = val.item_key
+    st.stack_counts[idx] = val.count
+    st.stack_aux[idx] = val.aux
+    us_mark_dirty(mut st, h.id)
+    true
+}
+
+priv fn us_write_u16_le(mut w: BitWriter, v: u16) {
+    let buf: [u8; 2] = [0u8; 2]
+    wire.put_u16_le(mut buf, 0u64, v)
+    w.write_bytes(buf)
+}
+
+priv fn us_write_u32_le(mut w: BitWriter, v: u32) {
+    let buf: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut buf, 0u64, v)
+    w.write_bytes(buf)
+}
+
+priv fn us_write_u64_le(mut w: BitWriter, v: u64) {
+    let buf: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut buf, 0u64, v)
+    w.write_bytes(buf)
+}
+
+priv fn us_read_u16_le(mut r: BitReader) -> u16 fails { NetError } {
+    let buf: [u8; 2] = [0u8; 2]
+    r.read_bytes_into(mut buf)?
+    wire.get_u16_le(buf, 0u64)
+}
+
+priv fn us_read_u32_le(mut r: BitReader) -> u32 fails { NetError } {
+    let buf: [u8; 4] = [0u8; 4]
+    r.read_bytes_into(mut buf)?
+    wire.get_u32_le(buf, 0u64)
+}
+
+priv fn us_read_u64_le(mut r: BitReader) -> u64 fails { NetError } {
+    let buf: [u8; 8] = [0u8; 8]
+    r.read_bytes_into(mut buf)?
+    wire.get_u64_le(buf, 0u64)
+}
+
+priv fn us_write_str_raw(mut w: BitWriter, raw: [u8]) {
+    w.write_var_u32(raw.len().to_u32())
+    if raw.len() > 0u64 {
+        w.write_bytes(raw)
+    }
+}
+
+priv fn us_write_stack_raw(mut w: BitWriter, val: SyncStackValue) {
+    us_write_u64_le(mut w, val.item_key)
+    w.write_var_i64(val.count)
+    w.write_var_u64(val.aux)
+}
+
+priv fn us_write_state_field(st: SyncState, id: u16, mut w: BitWriter) {
+    let idx: u64 = id.to_u64()
+    let kind: u8 = st.kinds[idx]
+    if kind == US_KIND_BOOL {
+        w.write_bit(us_bool_get_raw(st, id))
+    } else if kind == US_KIND_I64 {
+        w.write_var_i64(st.i64s[idx])
+    } else if kind == US_KIND_F32 {
+        let bits: u32 = st.f32_bits[idx]
+        let safe_bits: u32 = if std.f32.is_finite(std.f32.from_bits(bits)) { bits } else { 0u32 }
+        us_write_u32_le(mut w, safe_bits)
+    } else if kind == US_KIND_STR {
+        let raw: [u8] = st.get_str_bytes(SyncStr { id: id })
+        us_write_str_raw(mut w, raw)
+    } else if kind == US_KIND_STACK {
+        us_write_stack_raw(
+            mut w,
+            SyncStackValue {
+                item_key: st.stack_keys[idx],
+                count: st.stack_counts[idx],
+                aux: st.stack_aux[idx],
+            }
+        )
+    }
+}
+
+/// Encodes an S2C delta (or full snapshot when `full_sync == true`) from `st` into `w`.
+///
+/// Wire layout: `(schema_hash: u64, screen_id: u32, screen_rev: u32, full_flag: 1 bit,
+/// changed_count: u16, [id: u16, payload]...)` in ascending field-index order.
+/// Clears `st.dirty_mask` after writing and returns `changed_count`.
+/// Performs zero heap allocations when `w` has sufficient pre-reserved capacity.
+pub fn encode_s2c_delta(mut st: SyncState, full_sync: bool, mut w: BitWriter) -> u32 {
+    let n: u16 = if st.field_count > US_MAX_FIELDS_U16 { US_MAX_FIELDS_U16 } else { st.field_count }
+    let changed: u16 = if full_sync {
+        n
+    } else if !us_mask_any(st.dirty_mask) {
+        0u16
+    } else {
+        let cnt: u16 = 0u16
+        let ci: u16 = 0u16
+        while ci < n {
+            if us_is_dirty_raw(st, ci) {
+                cnt += 1u16
+            }
+            ci += 1u16
+        }
+        cnt
+    }
+
+    us_write_u64_le(mut w, st.schema_hash)
+    us_write_u32_le(mut w, st.screen_id)
+    us_write_u32_le(mut w, st.screen_rev)
+    w.write_bit(full_sync)
+    us_write_u16_le(mut w, changed)
+
+    if changed > 0u16 {
+        let i: u16 = 0u16
+        while i < n {
+            if full_sync || us_is_dirty_raw(st, i) {
+                us_write_u16_le(mut w, i)
+                us_write_state_field(st, i, mut w)
+            }
+            i += 1u16
+        }
+    }
+
+    us_clear_dirty_raw(mut st)
+    changed.to_u32()
+}
+
+priv fn us_net_to_trunc(r: Result<bool, NetError>) -> SyncErr {
+    match r {
+        .Ok(_) => SyncErr.Ok,
+        .Err(_) => SyncErr.Truncated,
+    }
+}
+
+priv fn us_read_str_into_scratch(mut r: BitReader, mut scratch: [u8; 512]) -> Result<u16, SyncErr> {
+    let byte_len: u32 = match try { r.read_var_u32()? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(SyncErr.Truncated),
+    }
+    if byte_len > SYNC_MAX_STR_BYTES {
+        return .Err(SyncErr.StringTooLong)
+    }
+    let n: u64 = byte_len.to_u64()
+    if n == 0u64 {
+        return .Ok(0u16)
+    }
+    let read_res: Result<bool, NetError> = try {
+        r.read_bytes_into(mut scratch[0u64..n])?
+        true
+    }
+    if !(read_res is .Ok(true)) {
+        return .Err(SyncErr.Truncated)
+    }
+    if !std.bytes.is_valid_utf8(scratch[0u64..n]) {
+        return .Err(SyncErr.InvalidUtf8)
+    }
+    .Ok(byte_len.to_u16())
+}
+
+priv fn us_validate_payload(
+    kind: u8,
+    mut r: BitReader,
+    mut scratch: [u8; 512]
+) -> SyncErr {
+    if kind == US_KIND_BOOL {
+        us_net_to_trunc(try {
+            let _: bool = r.read_bit()?
+            true
+        })
+    } else if kind == US_KIND_I64 {
+        us_net_to_trunc(try {
+            let _: i64 = r.read_var_i64()?
+            true
+        })
+    } else if kind == US_KIND_F32 {
+        match try { us_read_u32_le(mut r)? } {
+            .Ok(bits) => {
+                if std.f32.is_finite(std.f32.from_bits(bits)) {
+                    SyncErr.Ok
+                } else {
+                    SyncErr.NonFiniteFloat
+                }
+            }
+            .Err(_) => SyncErr.Truncated,
+        }
+    } else if kind == US_KIND_STR {
+        match us_read_str_into_scratch(mut r, mut scratch) {
+            .Ok(_) => SyncErr.Ok,
+            .Err(e) => e,
+        }
+    } else if kind == US_KIND_STACK {
+        us_net_to_trunc(try {
+            let _: u64 = us_read_u64_le(mut r)?
+            let _: i64 = r.read_var_i64()?
+            let _: u64 = r.read_var_u64()?
+            true
+        })
+    } else {
+        SyncErr.Malformed
+    }
+}
+
+priv fn us_apply_validated_payload(
+    mut st: SyncState,
+    id: u16,
+    mut r: BitReader,
+    mut scratch: [u8; 512]
+) -> bool {
+    let idx: u64 = id.to_u64()
+    let kind: u8 = st.kinds[idx]
+    if kind == US_KIND_BOOL {
+        match try { r.read_bit()? } {
+            .Ok(b) => {
+                us_bool_set_raw(mut st, id, b)
+                true
+            }
+            .Err(_) => false,
+        }
+    } else if kind == US_KIND_I64 {
+        match try { r.read_var_i64()? } {
+            .Ok(v) => {
+                st.i64s[idx] = v
+                true
+            }
+            .Err(_) => false,
+        }
+    } else if kind == US_KIND_F32 {
+        match try { us_read_u32_le(mut r)? } {
+            .Ok(bits) => {
+                st.f32_bits[idx] = bits
+                true
+            }
+            .Err(_) => false,
+        }
+    } else if kind == US_KIND_STR {
+        let byte_len: u64 = match try { r.read_var_u32()? } {
+            .Ok(v) => v.to_u64(),
+            .Err(_) => return false,
+        }
+        let slot: u16 = st.str_slot[idx]
+        let off: u64 = slot.to_u64() * US_MAX_STR_U64
+        if byte_len > US_MAX_STR_U64 || slot >= st.str_count || off + byte_len > st.str_data.len() {
+            return false
+        }
+        if byte_len > 0u64 {
+            let ok: Result<bool, NetError> = try {
+                r.read_bytes_into(mut scratch[0u64..byte_len])?
+                true
+            }
+            if !(ok is .Ok(true)) {
+                return false
+            }
+            let wi: u64 = 0u64
+            while wi < byte_len {
+                st.str_data[off + wi] = scratch[wi]
+                wi += 1u64
+            }
+        }
+        st.str_lens[idx] = byte_len.to_u16()
+        true
+    } else if kind == US_KIND_STACK {
+        let ok: Result<bool, NetError> = try {
+            let key: u64 = us_read_u64_le(mut r)?
+            let cnt: i64 = r.read_var_i64()?
+            let aux: u64 = r.read_var_u64()?
+            st.stack_keys[idx] = key
+            st.stack_counts[idx] = cnt
+            st.stack_aux[idx] = aux
+            true
+        }
+        ok is .Ok(true)
+    } else {
+        false
+    }
+}
+
+/// Atomically validates and applies an S2C delta frame from `r` onto `st`.
+///
+/// Validation runs in a full first pass over a copied `BitReader` cursor before any field of `st`
+/// or `r` is modified: checks `schema_hash`, paired schema/state consistency, `screen_id`,
+/// `screen_rev >= st.screen_rev`, `changed_count <= field_count` (exact match when `full_sync`),
+/// per-field bounds (`id < field_count`), duplicate field IDs, finite `f32`, and UTF-8 /
+/// `SYNC_MAX_STR_BYTES` (`512`) bounds. On any error, `st` and `r` remain completely unchanged.
+/// Clears the dirty bit for each applied field and advances `st.screen_rev` on `SyncErr.Ok`.
+pub fn decode_s2c_delta(schema: SyncSchema, mut st: SyncState, mut r: BitReader) -> SyncErr {
+    let cur: BitReader = r
+    let wire_hash: u64 = match try { us_read_u64_le(mut cur)? } {
+        .Ok(v) => v,
+        .Err(_) => return SyncErr.Truncated,
+    }
+    let wire_screen_id: u32 = match try { us_read_u32_le(mut cur)? } {
+        .Ok(v) => v,
+        .Err(_) => return SyncErr.Truncated,
+    }
+    let wire_screen_rev: u32 = match try { us_read_u32_le(mut cur)? } {
+        .Ok(v) => v,
+        .Err(_) => return SyncErr.Truncated,
+    }
+    let wire_full: bool = match try { cur.read_bit()? } {
+        .Ok(v) => v,
+        .Err(_) => return SyncErr.Truncated,
+    }
+    let changed_count: u16 = match try { us_read_u16_le(mut cur)? } {
+        .Ok(v) => v,
+        .Err(_) => return SyncErr.Truncated,
+    }
+
+    if wire_hash != schema.schema_hash
+        || st.schema_hash != schema.schema_hash
+        || st.field_count != schema.field_count
+        || schema.field_count > US_MAX_FIELDS_U16
+    {
+        return SyncErr.SchemaMismatch
+    }
+    if wire_screen_id != st.screen_id {
+        return SyncErr.ScreenMismatch
+    }
+    if wire_screen_rev < st.screen_rev {
+        return SyncErr.StaleRevision
+    }
+    if changed_count > schema.field_count {
+        return SyncErr.InvalidField
+    }
+    if wire_full && changed_count != schema.field_count {
+        return SyncErr.Malformed
+    }
+
+    let payload_start: BitReader = cur
+    let seen: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let scratch: [u8; 512] = [0u8; 512]
+
+    // Pass 1: validate every entry without mutating `st` or `r`.
+    let vi: u16 = 0u16
+    while vi < changed_count {
+        let id: u16 = match try { us_read_u16_le(mut cur)? } {
+            .Ok(v) => v,
+            .Err(_) => return SyncErr.Truncated,
+        }
+        if id >= schema.field_count {
+            return SyncErr.InvalidField
+        }
+        if us_mask_get(seen, id) {
+            return SyncErr.DuplicateField
+        }
+        us_mask_set(mut seen, id)
+        let idx: u64 = id.to_u64()
+        let kind: u8 = schema.kinds[idx]
+        if st.kinds[idx] != kind {
+            return SyncErr.SchemaMismatch
+        }
+        if kind == US_KIND_STR {
+            let slot: u16 = st.str_slot[idx]
+            let off: u64 = slot.to_u64() * US_MAX_STR_U64
+            if slot >= st.str_count || off + US_MAX_STR_U64 > st.str_data.len() {
+                return SyncErr.Malformed
+            }
+        }
+        let perr: SyncErr = us_validate_payload(kind, mut cur, mut scratch)
+        if perr != SyncErr.Ok {
+            return perr
+        }
+        vi += 1u16
+    }
+
+    // Pass 2: apply all pre-validated entries in order.
+    let ai: u16 = 0u16
+    while ai < changed_count {
+        let id: u16 = match try { us_read_u16_le(mut payload_start)? } {
+            .Ok(v) => v,
+            .Err(_) => return SyncErr.Truncated,
+        }
+        let applied: bool = us_apply_validated_payload(mut st, id, mut payload_start, mut scratch)
+        if !applied {
+            return SyncErr.Malformed
+        }
+        us_unmark_dirty(mut st, id)
+        ai += 1u16
+    }
+
+    st.screen_rev = wire_screen_rev
+    r.byte_pos = cur.byte_pos
+    r.bit_off = cur.bit_off
+    SyncErr.Ok
+}
+
+priv fn us_check_c2s_encode_target(
+    schema: SyncSchema,
+    field_id: u16,
+    expected_kind: u8
+) -> SyncErr {
+    if schema.field_count > US_MAX_FIELDS_U16 {
+        return SyncErr.SchemaMismatch
+    }
+    if field_id >= schema.field_count {
+        return SyncErr.InvalidField
+    }
+    let idx: u64 = field_id.to_u64()
+    if schema.access[idx] != US_ACCESS_CLIENT {
+        return SyncErr.ReadOnlyField
+    }
+    if schema.kinds[idx] != expected_kind {
+        return SyncErr.Malformed
+    }
+    SyncErr.Ok
+}
+
+priv fn us_write_c2s_header(
+    schema_hash: u64,
+    screen_id: u32,
+    screen_rev: u32,
+    field_id: u16,
+    mut w: BitWriter
+) {
+    us_write_u64_le(mut w, schema_hash)
+    us_write_u32_le(mut w, screen_id)
+    us_write_u32_le(mut w, screen_rev)
+    us_write_u16_le(mut w, field_id)
+}
+
+/// Encodes a validated client-to-server `bool` action targeting `h` into `w`.
+/// Leaves `w` untouched on failure (`InvalidField`, `ReadOnlyField`, `Malformed`).
+pub fn encode_c2s_bool(
+    schema: SyncSchema,
+    screen_id: u32,
+    screen_rev: u32,
+    h: SyncBool,
+    val: bool,
+    mut w: BitWriter
+) -> SyncErr {
+    let err: SyncErr = us_check_c2s_encode_target(schema, h.id, US_KIND_BOOL)
+    if err != SyncErr.Ok {
+        return err
+    }
+    us_write_c2s_header(schema.schema_hash, screen_id, screen_rev, h.id, mut w)
+    w.write_bit(val)
+    SyncErr.Ok
+}
+
+/// Encodes a validated client-to-server `i64` action targeting `h` into `w`.
+/// Leaves `w` untouched on failure (`InvalidField`, `ReadOnlyField`, `Malformed`).
+pub fn encode_c2s_i64(
+    schema: SyncSchema,
+    screen_id: u32,
+    screen_rev: u32,
+    h: SyncI64,
+    val: i64,
+    mut w: BitWriter
+) -> SyncErr {
+    let err: SyncErr = us_check_c2s_encode_target(schema, h.id, US_KIND_I64)
+    if err != SyncErr.Ok {
+        return err
+    }
+    us_write_c2s_header(schema.schema_hash, screen_id, screen_rev, h.id, mut w)
+    w.write_var_i64(val)
+    SyncErr.Ok
+}
+
+/// Encodes a validated client-to-server finite `f32` action targeting `h` into `w`.
+/// Leaves `w` untouched on failure (`InvalidField`, `ReadOnlyField`, `NonFiniteFloat`, `Malformed`).
+pub fn encode_c2s_f32(
+    schema: SyncSchema,
+    screen_id: u32,
+    screen_rev: u32,
+    h: SyncF32,
+    val: f32,
+    mut w: BitWriter
+) -> SyncErr {
+    let err: SyncErr = us_check_c2s_encode_target(schema, h.id, US_KIND_F32)
+    if err != SyncErr.Ok {
+        return err
+    }
+    if !std.f32.is_finite(val) {
+        return SyncErr.NonFiniteFloat
+    }
+    us_write_c2s_header(schema.schema_hash, screen_id, screen_rev, h.id, mut w)
+    us_write_u32_le(mut w, val.to_bits())
+    SyncErr.Ok
+}
+
+/// Encodes a validated client-to-server UTF-8 string action targeting `h` into `w`.
+/// Leaves `w` untouched on failure (`InvalidField`, `ReadOnlyField`, `StringTooLong`, `InvalidUtf8`).
+pub fn encode_c2s_str(
+    schema: SyncSchema,
+    screen_id: u32,
+    screen_rev: u32,
+    h: SyncStr,
+    val: str,
+    mut w: BitWriter
+) -> SyncErr {
+    let err: SyncErr = us_check_c2s_encode_target(schema, h.id, US_KIND_STR)
+    if err != SyncErr.Ok {
+        return err
+    }
+    let raw: [u8] = val
+    if raw.len() > US_MAX_STR_U64 {
+        return SyncErr.StringTooLong
+    }
+    if !std.bytes.is_valid_utf8(raw) {
+        return SyncErr.InvalidUtf8
+    }
+    us_write_c2s_header(schema.schema_hash, screen_id, screen_rev, h.id, mut w)
+    us_write_str_raw(mut w, raw)
+    SyncErr.Ok
+}
+
+/// Encodes a validated client-to-server `SyncStackValue` action targeting `h` into `w`.
+/// Leaves `w` untouched on failure (`InvalidField`, `ReadOnlyField`, `Malformed`).
+pub fn encode_c2s_stack(
+    schema: SyncSchema,
+    screen_id: u32,
+    screen_rev: u32,
+    h: SyncStack,
+    val: SyncStackValue,
+    mut w: BitWriter
+) -> SyncErr {
+    let err: SyncErr = us_check_c2s_encode_target(schema, h.id, US_KIND_STACK)
+    if err != SyncErr.Ok {
+        return err
+    }
+    us_write_c2s_header(schema.schema_hash, screen_id, screen_rev, h.id, mut w)
+    us_write_stack_raw(mut w, val)
+    SyncErr.Ok
+}
+
+/// Encodes a dynamic `SyncValue` client-to-server action targeting `field_id` into `w`.
+///
+/// Validates `field_id < schema.field_count`, `SyncAccess.ClientWritable`, matching field kind,
+/// finite `f32`, and UTF-8 / `SYNC_MAX_STR_BYTES` before writing any bytes to `w`.
+pub fn encode_c2s_action(
+    schema: SyncSchema,
+    screen_id: u32,
+    screen_rev: u32,
+    field_id: u16,
+    move val: SyncValue,
+    mut w: BitWriter
+) -> SyncErr {
+    match val {
+        .Bool(b) => encode_c2s_bool(schema, screen_id, screen_rev, SyncBool { id: field_id }, b, mut w),
+        .I64(v) => encode_c2s_i64(schema, screen_id, screen_rev, SyncI64 { id: field_id }, v, mut w),
+        .F32(f) => encode_c2s_f32(schema, screen_id, screen_rev, SyncF32 { id: field_id }, f, mut w),
+        .Str(s) => encode_c2s_str(schema, screen_id, screen_rev, SyncStr { id: field_id }, s, mut w),
+        .Stack(st) => encode_c2s_stack(schema, screen_id, screen_rev, SyncStack { id: field_id }, st, mut w),
+    }
+}
+
+/// Validates and decodes an inbound client-to-server action from `r` against `schema` and `st`.
+///
+/// Enforces checks strictly before decoding the untrusted field payload:
+/// 1. `can_interact == true` (`CannotInteract`),
+/// 2. complete header (`Truncated`),
+/// 3. `schema_hash` matches `schema` and `st` (`SchemaMismatch`),
+/// 4. `screen_id == st.screen_id` (`ScreenMismatch`),
+/// 5. exact `screen_rev == st.screen_rev` (`StaleRevision`),
+/// 6. `field_id < schema.field_count` (`InvalidField`),
+/// 7. `access == SyncAccess.ClientWritable` (`ReadOnlyField`),
+/// 8. bounded, finite, valid-UTF-8 payload decoding.
+///
+/// Never mutates `st`. Leaves `r` unchanged on any error.
+pub fn decode_c2s_action(
+    schema: SyncSchema,
+    st: SyncState,
+    can_interact: bool,
+    mut r: BitReader
+) -> Result<SyncAction, SyncErr> {
+    if !can_interact {
+        return .Err(SyncErr.CannotInteract)
+    }
+    let cur: BitReader = r
+    let wire_hash: u64 = match try { us_read_u64_le(mut cur)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(SyncErr.Truncated),
+    }
+    let wire_screen_id: u32 = match try { us_read_u32_le(mut cur)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(SyncErr.Truncated),
+    }
+    let wire_screen_rev: u32 = match try { us_read_u32_le(mut cur)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(SyncErr.Truncated),
+    }
+    let field_id: u16 = match try { us_read_u16_le(mut cur)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(SyncErr.Truncated),
+    }
+
+    if wire_hash != schema.schema_hash
+        || st.schema_hash != schema.schema_hash
+        || st.field_count != schema.field_count
+        || schema.field_count > US_MAX_FIELDS_U16
+    {
+        return .Err(SyncErr.SchemaMismatch)
+    }
+    if wire_screen_id != st.screen_id {
+        return .Err(SyncErr.ScreenMismatch)
+    }
+    if wire_screen_rev != st.screen_rev {
+        return .Err(SyncErr.StaleRevision)
+    }
+    if field_id >= schema.field_count {
+        return .Err(SyncErr.InvalidField)
+    }
+
+    let idx: u64 = field_id.to_u64()
+    if schema.access[idx] != US_ACCESS_CLIENT {
+        return .Err(SyncErr.ReadOnlyField)
+    }
+
+    let kind: u8 = schema.kinds[idx]
+    if st.kinds[idx] != kind {
+        return .Err(SyncErr.SchemaMismatch)
+    }
+
+    let val: SyncValue = if kind == US_KIND_BOOL {
+        match try { cur.read_bit()? } {
+            .Ok(b) => SyncValue.Bool(b),
+            .Err(_) => return .Err(SyncErr.Truncated),
+        }
+    } else if kind == US_KIND_I64 {
+        match try { cur.read_var_i64()? } {
+            .Ok(v) => SyncValue.I64(v),
+            .Err(_) => return .Err(SyncErr.Truncated),
+        }
+    } else if kind == US_KIND_F32 {
+        let bits: u32 = match try { us_read_u32_le(mut cur)? } {
+            .Ok(v) => v,
+            .Err(_) => return .Err(SyncErr.Truncated),
+        }
+        let f: f32 = std.f32.from_bits(bits)
+        if !std.f32.is_finite(f) {
+            return .Err(SyncErr.NonFiniteFloat)
+        }
+        SyncValue.F32(f)
+    } else if kind == US_KIND_STR {
+        let scratch: [u8; 512] = [0u8; 512]
+        let n_u16: u16 = match us_read_str_into_scratch(mut cur, mut scratch) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        let n: u64 = n_u16.to_u64()
+        let s: str = if n == 0u64 {
+            ""
+        } else {
+            match try { std.text.from_utf8_slice(scratch[0u64..n])? } {
+                .Ok(text) => move text,
+                .Err(_) => return .Err(SyncErr.InvalidUtf8),
+            }
+        }
+        SyncValue.Str(move s)
+    } else if kind == US_KIND_STACK {
+        let st_val: SyncStackValue = match try {
+            let key: u64 = us_read_u64_le(mut cur)?
+            let cnt: i64 = cur.read_var_i64()?
+            let aux: u64 = cur.read_var_u64()?
+            SyncStackValue { item_key: key, count: cnt, aux: aux }
+        } {
+            .Ok(sv) => sv,
+            .Err(_) => return .Err(SyncErr.Truncated),
+        }
+        SyncValue.Stack(st_val)
+    } else {
+        return .Err(SyncErr.Malformed)
+    }
+
+    r.byte_pos = cur.byte_pos
+    r.bit_off = cur.bit_off
+    .Ok(SyncAction {
+        field_id: field_id,
+        screen_rev: wire_screen_rev,
+        value: move val,
+    })
+}

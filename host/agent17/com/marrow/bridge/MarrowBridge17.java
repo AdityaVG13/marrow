@@ -5,6 +5,9 @@ package com.marrow.bridge;
  * the shared {@link MarrowBridge} contract in {@code host/bridge/}.
  */
 public final class MarrowBridge17 {
+    public static final int OUT_CANCEL_EVENT = 1 << 0;
+    public static final int OUT_CANCEL_INTERACT = 1 << 11;
+
     public static volatile Hooks17 hooks;
     private static volatile boolean errorLogged;
 
@@ -17,6 +20,11 @@ public final class MarrowBridge17 {
         void onBeforeDisplayCreate();
         void onChunkLoad(Object chunk);
         void onChunkUnload(Object chunk);
+        default int onBlockInteract(Object player, Object world, Object stack, int x, int y, int z, int face) { return 0; }
+    }
+
+    public static boolean isInteractCancelled(int outFlags) {
+        return (outFlags & (OUT_CANCEL_EVENT | OUT_CANCEL_INTERACT)) != 0;
     }
 
     private MarrowBridge17() {}
@@ -120,6 +128,22 @@ public final class MarrowBridge17 {
                 logOnce(t);
             }
         }
+    }
+
+    public static boolean onBlockInteract(
+            Object player, Object world, Object stack, int x, int y, int z, int face) {
+        if ((MarrowBridge.activeHooksMask & (1L << 22)) == 0L) {
+            return false;
+        }
+        Hooks17 h = hooks;
+        if (h != null) {
+            try {
+                return isInteractCancelled(h.onBlockInteract(player, world, stack, x, y, z, face));
+            } catch (Throwable t) {
+                logOnce(t);
+            }
+        }
+        return false;
     }
 
     private static void logOnce(Throwable t) {

@@ -105,7 +105,7 @@ public final class Host17Verify25 {
                 .orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
             ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(chr));
 
-            // 1. Verify all 9 patched real vanilla 1.7.10 classes + expected injected symbols.
+            // 1. Verify all 10 patched real vanilla 1.7.10 classes + expected injected symbols.
             String[][] targets = {
                 { "bao", "onInit", "onFrameBegin", "onHud", "onFrameEnd", "onTick", "onResize", "onShutdown" },
                 { "blt", "onScreenOverlay", "onWorldPre", "onWorldPost", "onFogColor" },
@@ -115,6 +115,7 @@ public final class Host17Verify25 {
                 { "apx", "onChunkLoad", "onChunkUnload" },
                 { "net/minecraft/server/MinecraftServer", "onServerTick", "onWorldEvent" },
                 { "oi", "onPlayerJoin", "onPlayerLeave" },
+                { "mx", "onBlockInteract" },
                 { "z", "onCommandExec" }
             };
             MarrowAgent17.Transformer17 tr = new MarrowAgent17.Transformer17(null, null, false);

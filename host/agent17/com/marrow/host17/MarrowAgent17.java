@@ -179,6 +179,7 @@ public final class MarrowAgent17 {
                 || "apx".equals(name)
                 || "net/minecraft/server/MinecraftServer".equals(name)
                 || "oi".equals(name)
+                || "mx".equals(name)
                 || "z".equals(name);
         }
 
@@ -271,6 +272,15 @@ public final class MarrowAgent17 {
                 return Arrays.asList(
                     MethodHook.tail("a", "(Lej;Lmw;)V", BRIDGE, "onPlayerJoin", "(Ljava/lang/Object;)V", ALOAD_2),
                     MethodHook.head("e", "(Lmw;)V", BRIDGE, "onPlayerLeave", "(Ljava/lang/Object;)V", ALOAD_1));
+            }
+            if ("mx".equals(name)) {
+                // ItemInWorldManager.activateBlockOrUseItem(EntityPlayer, World, ItemStack, int, int, int, int, float, float, float)Z
+                return Collections.singletonList(
+                    MethodHook.headVeto("a", "(Lyz;Lahb;Ladd;IIIIFFF)Z",
+                        BRIDGE17, "onBlockInteract",
+                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;IIII)Z",
+                        true,
+                        ALOAD_1, ALOAD_2, ALOAD_3, iload(4), iload(5), iload(6), iload(7)));
             }
             if ("z".equals(name)) {
                 // CommandHandler.executeCommand(ICommandSender, String) HEAD

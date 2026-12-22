@@ -1,0 +1,289 @@
+namespace gpu
+
+// Pure CPU-side unit tests for `mdi_terrain.blood`.
+// Zero `sys.SysC` references so this file runs with 0 refusals under `caps: []` (BLK-001).
+
+priv const MT_SENTINEL_BYTE: u8 = 0xA5u8
+
+priv fn mt_assert_decoded_eq(
+    data: [u8],
+    off: u64,
+    count: u32,
+    instance_count: u32,
+    first: u32,
+    base_instance: u32,
+) {
+    match decode_mdi_cmd_le(data, off) {
+        .Some(cmd) => {
+            assert cmd.0 == count
+            assert cmd.1 == instance_count
+            assert cmd.2 == first
+            assert cmd.3 == base_instance
+        },
+        .None => assert false,
+    }
+}
+
+test "mdi backend selection across all 4 prefs and all capability bits" {
+    assert MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX == 1u32
+    assert MSYS_GL_CAP_MDI == 2u32
+    assert MSYS_GL_CAP_BUFFER_STORAGE == 4u32
+    assert MSYS_GL_CAP_SYNC_OBJECTS == 8u32
+    assert MSYS_GL_CAP_MULTI_DRAW_ARRAYS == 16u32
+
+    // Exhaustive check across all 32 combinations of the 5 Phase-1 capability bits.
+    let mask: u32 = 0u32
+    while mask < 32u32 {
+        let has_mdi: bool = (mask & MSYS_GL_CAP_MDI) != 0u32
+        let expected_fast: MdiBackend = if has_mdi { .Indirect43 } else { .MultiDrawFallback41 }
+        assert select_mdi_backend(.Auto, mask) == expected_fast
+        assert select_mdi_backend(.Indirect43, mask) == expected_fast
+        assert select_mdi_backend(.MultiDrawFallback41, mask) == .MultiDrawFallback41
+        assert select_mdi_backend(.Disabled, mask) == .Disabled
+        mask += 1u32
+    }
+
+    // Representative macOS GL 4.1 Core profile (no MDI, no buffer storage).
+    let macos_gl41: u32 = MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX
+        | MSYS_GL_CAP_SYNC_OBJECTS
+        | MSYS_GL_CAP_MULTI_DRAW_ARRAYS
+    assert select_mdi_backend(.Auto, macos_gl41) == .MultiDrawFallback41
+    assert select_mdi_backend(.Indirect43, macos_gl41) == .MultiDrawFallback41
+    assert select_mdi_backend(.MultiDrawFallback41, macos_gl41) == .MultiDrawFallback41
+    assert select_mdi_backend(.Disabled, macos_gl41) == .Disabled
+
+    // Representative desktop GL 4.3+ / 4.4+ masks.
+    let gl43: u32 = macos_gl41 | MSYS_GL_CAP_MDI
+    let gl44: u32 = gl43 | MSYS_GL_CAP_BUFFER_STORAGE
+    assert select_mdi_backend(.Auto, gl43) == .Indirect43
+    assert select_mdi_backend(.Auto, gl44) == .Indirect43
+    assert select_mdi_backend(.Indirect43, gl43) == .Indirect43
+    assert select_mdi_backend(.MultiDrawFallback41, gl44) == .MultiDrawFallback41
+    assert select_mdi_backend(.Disabled, gl44) == .Disabled
+
+    // High/reserved upper bits must not trigger MDI unless bit 1 is set.
+    let all_except_mdi: u32 = 0xFFFF_FFFDu32
+    assert select_mdi_backend(.Auto, all_except_mdi) == .MultiDrawFallback41
+    assert select_mdi_backend(.Indirect43, all_except_mdi) == .MultiDrawFallback41
+    assert select_mdi_backend(.Auto, 1u32 << 31u32) == .MultiDrawFallback41
+    assert select_mdi_backend(.Auto, 0x8000_0002u32) == .Indirect43
+    assert select_mdi_backend(.Auto, 0xFFFF_FFFFu32) == .Indirect43
+    assert select_mdi_backend(.MultiDrawFallback41, 0xFFFF_FFFFu32) == .MultiDrawFallback41
+    assert select_mdi_backend(.Disabled, 0xFFFF_FFFFu32) == .Disabled
+}
+
+test "mdi pass enum matches CHUNK_PASS constants and round-trips" {
+    assert MdiPass.Solid.to_u32() == CHUNK_PASS_SOLID
+    assert MdiPass.Cutout.to_u32() == CHUNK_PASS_CUTOUT
+    assert MdiPass.Translucent.to_u32() == CHUNK_PASS_TRANSLUCENT
+    assert MdiPass.from_u32(0u32) == .Some(.Solid)
+    assert MdiPass.from_u32(1u32) == .Some(.Cutout)
+    assert MdiPass.from_u32(2u32) == .Some(.Translucent)
+    assert MdiPass.from_u32(3u32) is .None
+    assert MdiPass.from_u32(std.u32.MAX) is .None
+}
+
+test "mdi command 16-byte little-endian encode, decode, and bounds" {
+    assert MDI_COMMAND_BYTES == 16u64
+
+    // Exact little-endian byte layout verification.
+    let buf16: [u8; 16] = [0u8; 16]
+    assert encode_mdi_cmd_le(0x0403_0201u32, 0x0807_0605u32, 0x0C0B_0A09u32, 0x100F_0E0Du32, mut buf16, 0u64)
+    let bi: u64 = 0u64
+    while bi < 16u64 {
+        assert buf16[bi] == (bi + 1u64).to_u8()
+        bi += 1u64
+    }
+    mt_assert_decoded_eq(buf16, 0u64, 0x0403_0201u32, 0x0807_0605u32, 0x0C0B_0A09u32, 0x100F_0E0Du32)
+
+    // Extreme u32 values (zero, i32::MAX, i32::MAX + 1, u32::MAX).
+    assert encode_mdi_cmd_le(0u32, 0x7FFF_FFFFu32, 0x8000_0000u32, std.u32.MAX, mut buf16, 0u64)
+    mt_assert_decoded_eq(buf16, 0u64, 0u32, 0x7FFF_FFFFu32, 0x8000_0000u32, std.u32.MAX)
+
+    // Non-zero unaligned offset preserves surrounding sentinel bytes.
+    let padded: [u8; 24] = [MT_SENTINEL_BYTE; 24]
+    assert encode_mdi_cmd_le(4u32, 128u32, 0u32, 4096u32, mut padded, 3u64)
+    assert padded[0] == MT_SENTINEL_BYTE
+    assert padded[1] == MT_SENTINEL_BYTE
+    assert padded[2] == MT_SENTINEL_BYTE
+    assert padded[19] == MT_SENTINEL_BYTE
+    assert padded[23] == MT_SENTINEL_BYTE
+    mt_assert_decoded_eq(padded, 3u64, 4u32, 128u32, 0u32, 4096u32)
+
+    // Packed multi-command stream matching perf_terrain.MdiCommand conventions.
+    let stream: [u8; 48] = [0u8; 48]
+    assert encode_mdi_cmd_le(4u32, 64u32, 0u32, 12u32, mut stream, 0u64)
+    assert encode_mdi_cmd_le(36u32, 1u32, 120u32, 0u32, mut stream, 16u64)
+    assert encode_mdi_cmd_le(0u32, 0u32, 0u32, 0u32, mut stream, 32u64)
+    mt_assert_decoded_eq(stream, 0u64, 4u32, 64u32, 0u32, 12u32)
+    mt_assert_decoded_eq(stream, 16u64, 36u32, 1u32, 120u32, 0u32)
+    mt_assert_decoded_eq(stream, 32u64, 0u32, 0u32, 0u32, 0u32)
+
+    // Short buffers and overflowing offsets fail without mutating output.
+    let short15: [u8; 15] = [MT_SENTINEL_BYTE; 15]
+    assert !encode_mdi_cmd_le(1u32, 2u32, 3u32, 4u32, mut short15, 0u64)
+    assert short15[0] == MT_SENTINEL_BYTE
+    assert short15[14] == MT_SENTINEL_BYTE
+    assert decode_mdi_cmd_le(short15, 0u64) is .None
+
+    let guard16: [u8; 16] = [MT_SENTINEL_BYTE; 16]
+    assert !encode_mdi_cmd_le(1u32, 2u32, 3u32, 4u32, mut guard16, 1u64)
+    assert !encode_mdi_cmd_le(1u32, 2u32, 3u32, 4u32, mut guard16, 16u64)
+    assert !encode_mdi_cmd_le(1u32, 2u32, 3u32, 4u32, mut guard16, std.u64.MAX)
+    assert !encode_mdi_cmd_le(1u32, 2u32, 3u32, 4u32, mut guard16, std.u64.MAX - 15u64)
+    assert !encode_mdi_cmd_le(1u32, 2u32, 3u32, 4u32, mut guard16, std.u64.MAX - 16u64)
+    assert guard16[0] == MT_SENTINEL_BYTE
+    assert guard16[1] == MT_SENTINEL_BYTE
+    assert guard16[15] == MT_SENTINEL_BYTE
+    assert decode_mdi_cmd_le(guard16, 1u64) is .None
+    assert decode_mdi_cmd_le(guard16, 16u64) is .None
+    assert decode_mdi_cmd_le(guard16, std.u64.MAX) is .None
+    assert decode_mdi_cmd_le(guard16, std.u64.MAX - 15u64) is .None
+
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert !encode_mdi_cmd_le(1u32, 1u32, 0u32, 0u32, mut empty.view_of_mut(), 0u64)
+    assert decode_mdi_cmd_le(empty.view_of(), 0u64) is .None
+}
+
+test "mdi command stream validation handles misaligned, short, negative, and overflow cases" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert validate_mdi_cmd_stream(empty.view_of(), 0i32)
+    assert !validate_mdi_cmd_stream(empty.view_of(), 1i32)
+    assert !validate_mdi_cmd_stream(empty.view_of(), -1i32)
+    assert !validate_mdi_cmd_stream(empty.view_of(), std.i32.MIN)
+    assert !validate_mdi_cmd_stream(empty.view_of(), std.i32.MAX)
+
+    // Every non-multiple-of-16 length in 1..64 is rejected even for draw_count = 0.
+    let scratch: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let len: u64 = 0u64
+    while len <= 64u64 {
+        let sub: [u8] = scratch.view_of()[0u64..len]
+        let aligned: bool = (len % 16u64) == 0u64
+        assert validate_mdi_cmd_stream(sub, 0i32) == aligned
+        if !aligned {
+            assert !validate_mdi_cmd_stream(sub, 1i32)
+            assert !validate_mdi_cmd_stream(sub, 2i32)
+        }
+        len += 1u64
+    }
+
+    // Aligned lengths accept 0..=slots (including reusable scratch slices) and reject slots + 1.
+    let one: [u8; 16] = [0u8; 16]
+    assert validate_mdi_cmd_stream(one, 0i32)
+    assert validate_mdi_cmd_stream(one, 1i32)
+    assert !validate_mdi_cmd_stream(one, 2i32)
+
+    let four: [u8; 64] = [0u8; 64]
+    assert validate_mdi_cmd_stream(four, 0i32)
+    assert validate_mdi_cmd_stream(four, 1i32)
+    assert validate_mdi_cmd_stream(four, 2i32)
+    assert validate_mdi_cmd_stream(four, 3i32)
+    assert validate_mdi_cmd_stream(four, 4i32)
+    assert !validate_mdi_cmd_stream(four, 5i32)
+
+    // Negative counts and counts whose multiplication by 16 would overflow i32 or u32.
+    assert !validate_mdi_cmd_stream(four, -1i32)
+    assert !validate_mdi_cmd_stream(four, -16i32)
+    assert !validate_mdi_cmd_stream(four, std.i32.MIN)
+    assert !validate_mdi_cmd_stream(four, 134_217_728i32)
+    assert !validate_mdi_cmd_stream(four, 268_435_456i32)
+    assert !validate_mdi_cmd_stream(four, std.i32.MAX)
+}
+
+test "mdi pipeline defaults and triple-buffer slot wrap" {
+    assert MDI_FRAME_SLOTS == 3u8
+
+    let p: MdiTerrainPipeline = MdiTerrainPipeline.new()
+    assert !p.ready
+    assert p.preferred == .Auto
+    assert p.backend == .Disabled
+    assert p.caps_mask == 0u32
+    assert p.indirect_buf == 0u32
+    assert p.indirect_cap_bytes == 0u64
+    assert p.max_cmds == 0u32
+    assert p.fences[0] == 0u64 && p.fences[1] == 0u64 && p.fences[2] == 0u64
+    assert p.frame_idx == 0u8
+    assert p.fence_timeout_ns == MDI_DEFAULT_FENCE_TIMEOUT_NS
+    assert p.stats == MdiTerrainStats.new()
+    assert p.stats.frames_drawn == 0u64
+    assert p.stats.indirect_calls == 0u64
+    assert p.stats.fallback_calls == 0u64
+    assert p.stats.total_draw_items == 0u64
+    assert p.stats.fence_waits == 0u64
+    assert p.stats.backend_used == .Disabled
+
+    assert MdiTerrainPipeline.with_backend(.Indirect43).preferred == .Indirect43
+    assert MdiTerrainPipeline.with_backend(.MultiDrawFallback41).preferred == .MultiDrawFallback41
+    assert MdiTerrainPipeline.with_backend(.Disabled).preferred == .Disabled
+
+    // Pure slot helper wraps across all 256 u8 values without overflowing at 255.
+    let v: u32 = 0u32
+    while v <= 255u32 {
+        let idx: u8 = v.to_u8()
+        let expected: u8 = ((v + 1u32) % 3u32).to_u8()
+        assert next_mdi_frame_slot(idx) == expected
+        v += 1u32
+    }
+
+    // Pipeline advance_slot cycles 0 -> 1 -> 2 -> 0 repeatedly.
+    let step: u32 = 0u32
+    while step < 12u32 {
+        assert p.current_slot() == (step % 3u32).to_u8()
+        let next: u8 = p.advance_slot()
+        assert next == ((step + 1u32) % 3u32).to_u8()
+        assert p.frame_idx == next
+        step += 1u32
+    }
+
+    // Recovers cleanly if public `frame_idx` is set out of range.
+    p.frame_idx = 3u8
+    assert p.current_slot() == 0u8
+    assert p.advance_slot() == 1u8
+    p.frame_idx = 254u8
+    assert p.current_slot() == 2u8
+    assert p.advance_slot() == 0u8
+    p.frame_idx = 255u8
+    assert p.current_slot() == 0u8
+    assert p.advance_slot() == 1u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mt_zero_alloc_probe(mut p: MdiTerrainPipeline, mut buf: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < 64u32 {
+        let b: MdiBackend = select_mdi_backend(.Auto, i)
+        if b == .Indirect43 {
+            acc += 1u64
+        }
+        let pass_id: u32 = MdiPass.Solid.to_u32()
+        if MdiPass.from_u32(pass_id) is .Some(_) {
+            acc += 1u64
+        }
+        let ok: bool = encode_mdi_cmd_le(4u32, i + 1u32, 0u32, i * 16u32, mut buf, 0u64)
+        if ok && validate_mdi_cmd_stream(buf, 1i32) {
+            if decode_mdi_cmd_le(buf, 0u64) is .Some(cmd) {
+                acc += cmd.0.to_u64()
+            }
+        }
+        if !validate_mdi_cmd_stream(buf, -1i32)
+            && !validate_mdi_cmd_stream(buf, std.i32.MAX)
+            && !validate_mdi_cmd_stream(buf[0u64..15u64], 1i32)
+            && !encode_mdi_cmd_le(1u32, 1u32, 0u32, 0u32, mut buf, std.u64.MAX)
+        {
+            acc += 1u64
+        }
+        acc += p.advance_slot().to_u64()
+        acc += next_mdi_frame_slot(i.to_u8()).to_u64()
+        i += 1u32
+    }
+    acc
+}
+
+test "mdi pure hot-path helpers perform zero heap allocations" {
+    let p: MdiTerrainPipeline = MdiTerrainPipeline.new()
+    let buf: [u8; 32] = [0u8; 32]
+    let res: u64 = mt_zero_alloc_probe(mut p, mut buf)
+    assert res > 0u64
+    assert p.current_slot() == (64u32 % 3u32).to_u8()
+}

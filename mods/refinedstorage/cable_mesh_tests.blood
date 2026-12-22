@@ -1,0 +1,693 @@
+namespace refinedstorage
+
+// Unit, geometry, winding, octahedral-normal, zero-allocation budget, and companion
+// `.clot` verification tests for `mods/refinedstorage/cable_mesh.blood`.
+//
+// All private items use the `rcm_` / `RCM_` prefix to avoid collisions across
+// `namespace refinedstorage`.
+
+priv const RCM_T_EPS: f32 = 1.0e-4f32
+priv const RCM_T_EXPECTED_ASSETS: u32 = 194u32
+
+priv fn rcm_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn rcm_t_snorm16_to_f32(raw: u16) -> f32 {
+    let s: i16 = raw.to_i16()
+    let f: f32 = s.to_i32().to_f32() / 32767.0f32
+    if f < -1.0f32 { -1.0f32 } else if f > 1.0f32 { 1.0f32 } else { f }
+}
+
+// Mirrors GLSL `octDecode(vec2 e)` in `packages/engine/gpu/shaders3d.blood`.
+priv fn rcm_t_oct_decode(ex: f32, ey: f32) -> [f32; 3] {
+    let vx: f32 = ex
+    let vy: f32 = ey
+    let vz: f32 = 1.0f32 - std.f32.abs(ex) - std.f32.abs(ey)
+    if vz < 0.0f32 {
+        let sx: f32 = if vx >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy: f32 = if vy >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let nx: f32 = (1.0f32 - std.f32.abs(vy)) * sx
+        let ny: f32 = (1.0f32 - std.f32.abs(vx)) * sy
+        vx = nx
+        vy = ny
+    }
+    let len_sq: f32 = vx * vx + vy * vy + vz * vz
+    if len_sq > 1.0e-8f32 {
+        let inv: f32 = 1.0f32 / std.f32.sqrt(len_sq)
+        return [vx * inv, vy * inv, vz * inv]
+    }
+    [0.0f32, 1.0f32, 0.0f32]
+}
+
+priv fn rcm_t_read_pos(verts: [u8], vi: u32) -> [f32; 3] {
+    let off: u64 = vi.to_u64() * wire.MESH_VERTEX_BYTES
+    [
+        wire.get_f32_le(verts, off + 0u64),
+        wire.get_f32_le(verts, off + 4u64),
+        wire.get_f32_le(verts, off + 8u64),
+    ]
+}
+
+priv fn rcm_t_read_uv(verts: [u8], vi: u32) -> (u16, u16) {
+    let off: u64 = vi.to_u64() * wire.MESH_VERTEX_BYTES
+    (wire.get_u16_le(verts, off + 20u64), wire.get_u16_le(verts, off + 22u64))
+}
+
+priv fn rcm_t_uv_to_pal(uv_u: u16) -> u8 {
+    let u: f32 = uv_u.to_u32().to_f32() / 65535.0f32
+    let col: f32 = std.f32.floor(u * RS_CABLE_PALETTE_WIDTH.to_f32())
+    if col < 0.0f32 { 0u8 } else { col.to_u32().to_u8() }
+}
+
+priv fn rcm_t_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let last: u64 = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= last {
+        if std.bytes.eq(hay[i..i + needle.len()], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rcm_t_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    if prefix.len() > hay.len() {
+        return false
+    }
+    std.bytes.eq(hay[0u64..prefix.len()], prefix)
+}
+
+priv fn rcm_t_ends_with(hay: [u8], suffix: [u8]) -> bool {
+    if suffix.len() > hay.len() {
+        return false
+    }
+    std.bytes.eq(hay[hay.len() - suffix.len()..hay.len()], suffix)
+}
+
+priv fn rcm_t_validate_json_obj(raw: [u8]) {
+    let ok: bool = try {
+        let root: std.json.Cursor = std.json.Cursor.new(raw)
+        let verify: std.json.Cursor = root
+        verify.skip_value()?
+        let rk: std.json.Kind = root.kind()?
+        verify.at_end() && (rk is .Object)
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+}
+
+priv fn rcm_t_verify_mesh_geometry(verts: [u8], indices: [u32], quads: u32) -> [f32; 6] {
+    let vcount: u32 = quads * 4u32
+    assert verts.len() == vcount.to_u64() * wire.MESH_VERTEX_BYTES
+    assert indices.len() == quads.to_u64() * 6u64
+
+    let min_x: f32 = 2.0f32
+    let min_y: f32 = 2.0f32
+    let min_z: f32 = 2.0f32
+    let max_x: f32 = -1.0f32
+    let max_y: f32 = -1.0f32
+    let max_z: f32 = -1.0f32
+
+    let qi: u32 = 0u32
+    while qi < quads {
+        let ib: u64 = qi.to_u64() * 6u64
+        let i0: u32 = indices[ib + 0u64]
+        let i1: u32 = indices[ib + 1u64]
+        let i2: u32 = indices[ib + 2u64]
+        let i3: u32 = indices[ib + 3u64]
+        let i4: u32 = indices[ib + 4u64]
+        let i5: u32 = indices[ib + 5u64]
+        assert i0 < vcount && i1 < vcount && i2 < vcount && i5 < vcount
+        assert i3 == i0 && i4 == i2
+
+        let p0: [f32; 3] = rcm_t_read_pos(verts, i0)
+        let p1: [f32; 3] = rcm_t_read_pos(verts, i1)
+        let p2: [f32; 3] = rcm_t_read_pos(verts, i2)
+
+        // Geometric outward normal from `(p1 - p0) x (p2 - p0)`.
+        let e1x: f32 = p1[0] - p0[0]
+        let e1y: f32 = p1[1] - p0[1]
+        let e1z: f32 = p1[2] - p0[2]
+        let e2x: f32 = p2[0] - p0[0]
+        let e2y: f32 = p2[1] - p0[1]
+        let e2z: f32 = p2[2] - p0[2]
+        let cx: f32 = e1y * e2z - e1z * e2y
+        let cy: f32 = e1z * e2x - e1x * e2z
+        let cz: f32 = e1x * e2y - e1y * e2x
+        let clen: f32 = std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+        assert clen > 1.0e-5f32
+        let gnx: f32 = cx / clen
+        let gny: f32 = cy / clen
+        let gnz: f32 = cz / clen
+
+        let c_idx: u32 = 0u32
+        while c_idx < 4u32 {
+            let vi: u32 = i0 + c_idx
+            let off: u64 = vi.to_u64() * wire.MESH_VERTEX_BYTES
+            let p: [f32; 3] = rcm_t_read_pos(verts, vi)
+            assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+            assert p[0] >= 0.0f32 && p[0] <= 1.0f32
+            assert p[1] >= 0.0f32 && p[1] <= 1.0f32
+            assert p[2] >= 0.0f32 && p[2] <= 1.0f32
+            if p[0] < min_x { min_x = p[0] }
+            if p[1] < min_y { min_y = p[1] }
+            if p[2] < min_z { min_z = p[2] }
+            if p[0] > max_x { max_x = p[0] }
+            if p[1] > max_y { max_y = p[1] }
+            if p[2] > max_z { max_z = p[2] }
+
+            let nx: f32 = rcm_t_snorm16_to_f32(wire.get_u16_le(verts, off + 12u64))
+            let ny: f32 = rcm_t_snorm16_to_f32(wire.get_u16_le(verts, off + 14u64))
+            let tx: f32 = rcm_t_snorm16_to_f32(wire.get_u16_le(verts, off + 16u64))
+            let ty: f32 = rcm_t_snorm16_to_f32(wire.get_u16_le(verts, off + 18u64))
+            let dn: [f32; 3] = rcm_t_oct_decode(nx, ny)
+            let dt: [f32; 3] = rcm_t_oct_decode(tx, ty)
+            assert rcm_t_approx(dn[0], gnx, RCM_T_EPS)
+            assert rcm_t_approx(dn[1], gny, RCM_T_EPS)
+            assert rcm_t_approx(dn[2], gnz, RCM_T_EPS)
+            let dot_nt: f32 = dn[0] * dt[0] + dn[1] * dt[1] + dn[2] * dt[2]
+            assert rcm_t_approx(dot_nt, 0.0f32, RCM_T_EPS)
+
+            let uv: (u16, u16) = rcm_t_read_uv(verts, vi)
+            assert uv.1 == 32768u16
+            let pal: u8 = rcm_t_uv_to_pal(uv.0)
+            assert pal.to_u32() < RS_CABLE_PALETTE_WIDTH
+            let u_norm: f32 = uv.0.to_u32().to_f32() / 65535.0f32
+            let center: f32 = (pal.to_u32().to_f32() + 0.5f32) / RS_CABLE_PALETTE_WIDTH.to_f32()
+            assert rcm_t_approx(u_norm, center, 1.0e-4f32)
+
+            assert verts[off + 24u64] == 0u8
+            assert verts[off + 25u64] == 0u8
+            assert verts[off + 26u64] == 0u8
+            assert verts[off + 27u64] == 0u8
+            assert verts[off + 28u64] == 255u8
+            assert verts[off + 29u64] == 0u8
+            assert verts[off + 30u64] == 0u8
+            assert verts[off + 31u64] == 0u8
+            c_idx += 1u32
+        }
+        qi += 1u32
+    }
+    [min_x, min_y, min_z, max_x, max_y, max_z]
+}
+
+priv fn rcm_t_assert_asset_str(raw: [u8], path: str, want: str) {
+    match pack.lookup_asset(raw, path) {
+        .Some(got) => assert std.bytes.eq(got, want),
+        .None => assert false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rcm_t_quad_count_no_alloc() -> u64 {
+    let acc: u64 = 0u64
+    let mask: u8 = 0u8
+    while mask < 64u8 {
+        let kind: u8 = 0u8
+        while kind <= RS_PART_KIND_COUNT {
+            let dir: u8 = 0u8
+            while dir < 6u8 {
+                let q: u32 = rs_cable_quad_count(mask, kind, dir)
+                acc += q.to_u64()
+                dir += 1u8
+            }
+            kind += 1u8
+        }
+        mask += 1u8
+    }
+    let pk: u8 = 0u8
+    while pk <= RS_PART_KIND_COUNT {
+        let sh: content.BlockShapeBox = rs_cable_shape_box(pk)
+        acc += sh.max_x.to_u64() + sh.max_z.to_u64()
+        pk += 1u8
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rcm_t_emit_prereserved_no_alloc(mut verts: Vec<u8>, mut indices: Vec<u32>) -> u32 {
+    let total: u32 = 0u32
+    let kind: u8 = 0u8
+    while kind <= RS_PART_KIND_COUNT {
+        verts.clear()
+        indices.clear()
+        total += rs_emit_cable_mesh(RS_CABLE_MASK_ALL, RS_COLOR_RED, kind, 2u8, true, mut verts, mut indices)
+        kind += 1u8
+    }
+    total
+}
+
+test "rs_cable_palette_rgba8 matches 16 dyes, dark chassis, and FSH cyanGlow LED" {
+    let pal: Vec<u8> = rs_cable_palette_rgba8()
+    assert pal.len() == RS_CABLE_PALETTE_BYTES
+    assert pal.len() == 72u64
+
+    let i: u8 = 0u8
+    while i < RS_COLOR_COUNT {
+        let want: u32 = rs_dye_rgba(i)
+        let off: u64 = i.to_u64() * 4u64
+        assert pal[off + 0u64] == ((want >> 24u32) & 0xFFu32).to_u8()
+        assert pal[off + 1u64] == ((want >> 16u32) & 0xFFu32).to_u8()
+        assert pal[off + 2u64] == ((want >> 8u32) & 0xFFu32).to_u8()
+        assert pal[off + 3u64] == 255u8
+        i += 1u8
+    }
+
+    // All 18 texels are opaque and pairwise distinct.
+    let a: u64 = 0u64
+    while a < 18u64 {
+        assert pal[a * 4u64 + 3u64] == 255u8
+        let b: u64 = a + 1u64
+        while b < 18u64 {
+            assert !std.bytes.eq(pal[a * 4u64..a * 4u64 + 4u64], pal[b * 4u64..b * 4u64 + 4u64])
+            b += 1u64
+        }
+        a += 1u64
+    }
+
+    // Index 16: dark chassis (low luminance, opaque).
+    let co: u64 = RS_CABLE_PAL_CHASSIS.to_u64() * 4u64
+    assert pal[co + 0u64] < 80u8 && pal[co + 1u64] < 80u8 && pal[co + 2u64] < 80u8
+
+    // Index 17: glowing active cyan LED hits full `cyanGlow == 1.0` in `FSH_INSTANCED_MESH`.
+    let lo: u64 = RS_CABLE_PAL_LED_ACTIVE.to_u64() * 4u64
+    let r: f32 = pal[lo + 0u64].to_u32().to_f32() / 255.0f32
+    let g: f32 = pal[lo + 1u64].to_u32().to_f32() / 255.0f32
+    let b: f32 = pal[lo + 2u64].to_u32().to_f32() / 255.0f32
+    let max_c: f32 = if b >= g { if b >= r { b } else { r } } else { if g >= r { g } else { r } }
+    let min_c: f32 = if b <= g { if b <= r { b } else { r } } else { if g <= r { g } else { r } }
+    let sat: f32 = (max_c - min_c) / max_c
+    assert b >= 0.98f32 && g >= 0.82f32 && sat >= 0.70f32
+}
+
+test "rs_emit_cable_mesh covers all 64 conn_mask_6 values with exact bounds and oct normals" {
+    let verts: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let verts_hi: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    let indices_hi: Vec<u32> = Vec.with_capacity<u32>(256u64)
+
+    let mask: u8 = 0u8
+    while mask < 64u8 {
+        verts.clear()
+        indices.clear()
+        let arms: u32 = std.u8.popcount(mask).to_u32()
+        let want_quads: u32 = 6u32 + arms * 4u32
+        assert rs_cable_quad_count(mask, RS_PART_NONE, 0u8) == want_quads
+        assert rs_cable_quad_count(mask | 0xC0u8, RS_PART_NONE, 5u8) == want_quads
+
+        let q: u32 = rs_emit_cable_mesh(mask, RS_COLOR_GRAY, RS_PART_NONE, 0u8, false, mut verts, mut indices)
+        assert q == want_quads
+        let bb: [f32; 6] = rcm_t_verify_mesh_geometry(verts.view_of(), indices.view_of(), q)
+
+        let ex_min_x: f32 = if (mask & RS_CABLE_MASK_WEST) != 0u8 { 0.0f32 } else { 0.375f32 }
+        let ex_min_y: f32 = if (mask & RS_CABLE_MASK_DOWN) != 0u8 { 0.0f32 } else { 0.375f32 }
+        let ex_min_z: f32 = if (mask & RS_CABLE_MASK_NORTH) != 0u8 { 0.0f32 } else { 0.375f32 }
+        let ex_max_x: f32 = if (mask & RS_CABLE_MASK_EAST) != 0u8 { 1.0f32 } else { 0.625f32 }
+        let ex_max_y: f32 = if (mask & RS_CABLE_MASK_UP) != 0u8 { 1.0f32 } else { 0.625f32 }
+        let ex_max_z: f32 = if (mask & RS_CABLE_MASK_SOUTH) != 0u8 { 1.0f32 } else { 0.625f32 }
+        assert rcm_t_approx(bb[0], ex_min_x, 1.0e-6f32)
+        assert rcm_t_approx(bb[1], ex_min_y, 1.0e-6f32)
+        assert rcm_t_approx(bb[2], ex_min_z, 1.0e-6f32)
+        assert rcm_t_approx(bb[3], ex_max_x, 1.0e-6f32)
+        assert rcm_t_approx(bb[4], ex_max_y, 1.0e-6f32)
+        assert rcm_t_approx(bb[5], ex_max_z, 1.0e-6f32)
+
+        // Upper bits (`0xC0`) produce byte-identical geometry.
+        verts_hi.clear()
+        indices_hi.clear()
+        let q_hi: u32 = rs_emit_cable_mesh(mask | 0xC0u8, RS_COLOR_GRAY, RS_PART_NONE, 0u8, true, mut verts_hi, mut indices_hi)
+        assert q_hi == q
+        assert std.bytes.eq(verts.view_of(), verts_hi.view_of())
+        mask += 1u8
+    }
+    assert mask == 64u8
+    assert verts.len() == 30u64 * 4u64 * wire.MESH_VERTEX_BYTES
+    assert indices.len() == 30u64 * 6u64
+}
+
+test "rs_emit_cable_mesh supports all 16 dyes and defaults out-of-range dyes to gray" {
+    let all_verts: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(16u64)
+    let base_idx: Vec<u32> = Vec.new<u32>()
+    let dye: u8 = 0u8
+    while dye < RS_COLOR_COUNT {
+        let v: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+        let idx: Vec<u32> = Vec.with_capacity<u32>(256u64)
+        let q: u32 = rs_emit_cable_mesh(RS_CABLE_MASK_NORTH | RS_CABLE_MASK_UP, dye, RS_PART_NONE, 0u8, false, mut v, mut idx)
+        assert q == 14u32
+        let vi: u32 = 0u32
+        while vi < q * 4u32 {
+            let uv: (u16, u16) = rcm_t_read_uv(v.view_of(), vi)
+            assert rcm_t_uv_to_pal(uv.0) == dye
+            assert uv.1 == 32768u16
+            vi += 1u32
+        }
+        if dye == 0u8 {
+            base_idx = move idx
+        } else {
+            assert idx.len() == base_idx.len()
+        }
+        all_verts.push(move v)
+        dye += 1u8
+    }
+
+    // All 16 dye buffers are pairwise distinct.
+    let a: u64 = 0u64
+    while a < 16u64 {
+        let b: u64 = a + 1u64
+        while b < 16u64 {
+            assert !std.bytes.eq(all_verts[a].view_of(), all_verts[b].view_of())
+            b += 1u64
+        }
+        a += 1u64
+    }
+
+    // Out-of-range dye indices (`16`, `255`) match default gray (`7`).
+    let bad16_v: Vec<u8> = Vec.new<u8>()
+    let bad16_i: Vec<u32> = Vec.new<u32>()
+    let _: u32 = rs_emit_cable_mesh(RS_CABLE_MASK_NORTH | RS_CABLE_MASK_UP, 16u8, RS_PART_NONE, 0u8, false, mut bad16_v, mut bad16_i)
+    assert std.bytes.eq(bad16_v.view_of(), all_verts[RS_COLOR_DEFAULT_CABLE.to_u64()].view_of())
+
+    let bad255_v: Vec<u8> = Vec.new<u8>()
+    let bad255_i: Vec<u32> = Vec.new<u32>()
+    let _: u32 = rs_emit_cable_mesh(RS_CABLE_MASK_NORTH | RS_CABLE_MASK_UP, 255u8, RS_PART_NONE, 0u8, false, mut bad255_v, mut bad255_i)
+    assert std.bytes.eq(bad255_v.view_of(), all_verts[RS_COLOR_DEFAULT_CABLE.to_u64()].view_of())
+}
+
+test "rs_emit_cable_mesh covers all 5 bus parts, all 6 directions, and arm suppression" {
+    let part_quads_isolated: [u32; 5] = [0u32; 5]
+    let kind: u8 = RS_PART_IMPORTER
+    while kind <= RS_PART_DESTRUCTOR {
+        let dir: u8 = 0u8
+        while dir < 6u8 {
+            let bit: u8 = 1u8 << dir
+            let v_no_arm: Vec<u8> = Vec.new<u8>()
+            let i_no_arm: Vec<u32> = Vec.new<u32>()
+            let q0: u32 = rs_emit_cable_mesh(0u8, RS_COLOR_LIGHT_BLUE, kind, dir, true, mut v_no_arm, mut i_no_arm)
+            assert q0 == rs_cable_quad_count(0u8, kind, dir)
+            let bb: [f32; 6] = rcm_t_verify_mesh_geometry(v_no_arm.view_of(), i_no_arm.view_of(), q0)
+
+            // Part tip touches the exact face boundary along `dir`.
+            if dir == 0u8 { assert rcm_t_approx(bb[1], 0.0f32, 1.0e-6f32) }
+            else if dir == 1u8 { assert rcm_t_approx(bb[4], 1.0f32, 1.0e-6f32) }
+            else if dir == 2u8 { assert rcm_t_approx(bb[2], 0.0f32, 1.0e-6f32) }
+            else if dir == 3u8 { assert rcm_t_approx(bb[5], 1.0f32, 1.0e-6f32) }
+            else if dir == 4u8 { assert rcm_t_approx(bb[0], 0.0f32, 1.0e-6f32) }
+            else { assert rcm_t_approx(bb[3], 1.0f32, 1.0e-6f32) }
+
+            // Setting `conn_mask_6` on `part_dir` suppresses the duplicate arm byte-identically.
+            let v_with_arm: Vec<u8> = Vec.new<u8>()
+            let i_with_arm: Vec<u32> = Vec.new<u32>()
+            let q1: u32 = rs_emit_cable_mesh(bit, RS_COLOR_LIGHT_BLUE, kind, dir, true, mut v_with_arm, mut i_with_arm)
+            assert q1 == q0
+            assert rs_cable_quad_count(bit, kind, dir) == q0
+            assert std.bytes.eq(v_no_arm.view_of(), v_with_arm.view_of())
+
+            // Full 6-way mask adds exactly 5 arms (`+20` quads over isolated part).
+            let v_full: Vec<u8> = Vec.new<u8>()
+            let i_full: Vec<u32> = Vec.new<u32>()
+            let qf: u32 = rs_emit_cable_mesh(RS_CABLE_MASK_ALL, RS_COLOR_LIGHT_BLUE, kind, dir, false, mut v_full, mut i_full)
+            assert qf == q0 + 20u32
+            assert qf <= RS_CABLE_MAX_QUADS
+            assert rs_cable_quad_count(RS_CABLE_MASK_ALL, kind, dir) == qf
+            let _ = rcm_t_verify_mesh_geometry(v_full.view_of(), i_full.view_of(), qf)
+
+            if dir == 2u8 {
+                part_quads_isolated[(kind - 1u8).to_u64()] = q0
+            }
+            dir += 1u8
+        }
+        kind += 1u8
+    }
+
+    // All 5 bus part kinds have strictly distinct quad counts (and exceed bare core `6`).
+    let a: u64 = 0u64
+    while a < 5u64 {
+        assert part_quads_isolated[a] > 6u32
+        let b: u64 = a + 1u64
+        while b < 5u64 {
+            assert part_quads_isolated[a] != part_quads_isolated[b]
+            b += 1u64
+        }
+        a += 1u64
+    }
+
+    // Invalid `part_kind` / `part_dir` emit a bare cable without panicking.
+    let v_bare: Vec<u8> = Vec.new<u8>()
+    let i_bare: Vec<u32> = Vec.new<u32>()
+    let qb: u32 = rs_emit_cable_mesh(RS_CABLE_MASK_EAST, RS_COLOR_GRAY, RS_PART_NONE, 0u8, false, mut v_bare, mut i_bare)
+    let v_bad: Vec<u8> = Vec.new<u8>()
+    let i_bad: Vec<u32> = Vec.new<u32>()
+    assert rs_emit_cable_mesh(RS_CABLE_MASK_EAST, RS_COLOR_GRAY, 6u8, 2u8, true, mut v_bad, mut i_bad) == qb
+    assert std.bytes.eq(v_bad.view_of(), v_bare.view_of())
+    v_bad.clear()
+    i_bad.clear()
+    assert rs_emit_cable_mesh(RS_CABLE_MASK_EAST, RS_COLOR_GRAY, RS_PART_IMPORTER, 6u8, true, mut v_bad, mut i_bad) == qb
+    assert std.bytes.eq(v_bad.view_of(), v_bare.view_of())
+}
+
+test "rs_emit_cable_mesh swaps active LED palette texel across all 5 parts and dyes" {
+    let sample_dyes: [u8; 4] = [RS_COLOR_WHITE, RS_COLOR_GRAY, RS_COLOR_CYAN, RS_COLOR_BLACK]
+    let kind: u8 = RS_PART_IMPORTER
+    while kind <= RS_PART_DESTRUCTOR {
+        let di: u64 = 0u64
+        while di < 4u64 {
+            let dye: u8 = sample_dyes[di]
+            let v_off: Vec<u8> = Vec.new<u8>()
+            let i_off: Vec<u32> = Vec.new<u32>()
+            let v_on: Vec<u8> = Vec.new<u8>()
+            let i_on: Vec<u32> = Vec.new<u32>()
+            let q_off: u32 = rs_emit_cable_mesh(RS_CABLE_MASK_SOUTH, dye, kind, 2u8, false, mut v_off, mut i_off)
+            let q_on: u32 = rs_emit_cable_mesh(RS_CABLE_MASK_SOUTH, dye, kind, 2u8, true, mut v_on, mut i_on)
+            assert q_off == q_on
+            assert i_off.len() == i_on.len()
+
+            let swapped_verts: u32 = 0u32
+            let dye_verts: u32 = 0u32
+            let vi: u32 = 0u32
+            while vi < q_off * 4u32 {
+                let off: u64 = vi.to_u64() * wire.MESH_VERTEX_BYTES
+                // Positions, normals, tangents, joints, weights are byte-identical.
+                assert std.bytes.eq(v_off[off..off + 20u64], v_on[off..off + 20u64])
+                assert std.bytes.eq(v_off[off + 24u64..off + 32u64], v_on[off + 24u64..off + 32u64])
+                let p_off: u8 = rcm_t_uv_to_pal(rcm_t_read_uv(v_off.view_of(), vi).0)
+                let p_on: u8 = rcm_t_uv_to_pal(rcm_t_read_uv(v_on.view_of(), vi).0)
+                assert p_off != RS_CABLE_PAL_LED_ACTIVE
+                if p_off != p_on {
+                    assert p_off == RS_CABLE_PAL_CHASSIS
+                    assert p_on == RS_CABLE_PAL_LED_ACTIVE
+                    swapped_verts += 1u32
+                } else if p_off == dye {
+                    dye_verts += 1u32
+                }
+                vi += 1u32
+            }
+            assert swapped_verts >= 4u32 && swapped_verts % 4u32 == 0u32
+            assert dye_verts >= 4u32
+            di += 1u64
+        }
+        kind += 1u8
+    }
+
+    // Append into non-empty buffers offsets indices by existing vertex count; misaligned returns 0.
+    let bv: Vec<u8> = Vec.new<u8>()
+    let bi: Vec<u32> = Vec.new<u32>()
+    let q_first: u32 = rs_emit_cable_mesh(0u8, RS_COLOR_RED, RS_PART_NONE, 0u8, false, mut bv, mut bi)
+    let q_second: u32 = rs_emit_cable_mesh(0u8, RS_COLOR_BLUE, RS_PART_NONE, 0u8, false, mut bv, mut bi)
+    assert q_first == 6u32 && q_second == 6u32
+    assert bv.len() == 12u64 * 4u64 * wire.MESH_VERTEX_BYTES
+    assert bi.len() == 72u64
+    assert bi[36u64] == 24u32
+
+    let bad_v: Vec<u8> = Vec.filled<u8>(5u64, 0xAAu8)
+    let bad_i: Vec<u32> = Vec.new<u32>()
+    assert rs_emit_cable_mesh(0u8, RS_COLOR_RED, RS_PART_NONE, 0u8, false, mut bad_v, mut bad_i) == 0u32
+    assert bad_v.len() == 5u64 && bad_i.len() == 0u64
+}
+
+test "rs_cable_quad_count and pre-reserved rs_emit_cable_mesh run with zero heap allocations" {
+    let acc: u64 = rcm_t_quad_count_no_alloc()
+    assert acc > 0u64
+    let verts: Vec<u8> = Vec.with_capacity<u8>(RS_CABLE_MAX_QUADS.to_u64() * 4u64 * wire.MESH_VERTEX_BYTES)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(RS_CABLE_MAX_QUADS.to_u64() * 6u64)
+    let emitted: u32 = rcm_t_emit_prereserved_no_alloc(mut verts, mut indices)
+    // Bare (30) + 5 arms (25) + each part (31, 36, 28, 35, 48) = 333.
+    assert emitted == 30u32 + 56u32 + 61u32 + 53u32 + 60u32 + 73u32
+}
+
+test "build_rs2_mcnt_clot is deterministic, BLAKE3-signed, has MCNT+MSHP, and zero custom codecs" {
+    let clot_a: Vec<u8> = build_rs2_mcnt_clot()
+    let clot_b: Vec<u8> = build_rs2_mcnt_clot()
+    assert std.bytes.eq(clot_a.view_of(), clot_b.view_of())
+
+    let raw: [u8] = clot_a.view_of()
+    assert pack.verify_digest(raw) is .Ok { .. }
+    assert pack.total_bytes(raw) % 64u64 == 0u64
+    assert pack.mod_count(raw) == 1u32
+    assert std.bytes.eq(pack.mod_id_slice(raw, 0u32), RS_MOD_ID)
+    assert pack.asset_count(raw) == RCM_T_EXPECTED_ASSETS
+
+    // Tampering one byte fails BLAKE3 verification.
+    let mid: u64 = clot_b.len() / 2u64
+    clot_b[mid] = clot_b[mid] ^ 0x5Au8
+    match pack.verify_digest(clot_b.view_of()) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == pack.ClotError.DigestMismatch,
+    }
+
+    // Embedded MCNT + MSHP verifies cleanly with all 368 blocks, 425 items, and 130 sub-box shapes.
+    let mcnt: [u8] = content.clot_content_defs(raw)
+    assert content.verify_digest(mcnt) is .Ok { .. }
+    assert (wire.get_u32_le(mcnt, 8u64) & content.CONTENT_FLAG_BLOCK_SHAPES) != 0u32
+    assert content.count_of(mcnt, content.TBL_BLOCK) == RS_BLOCK_COUNT
+    assert content.count_of(mcnt, content.TBL_ITEM) == RS_ITEM_COUNT
+    assert content.block_shape_count(mcnt) == RS_MCNT_SHAPE_COUNT
+
+    let want_air: str = "{\"variants\":{\"\":{\"model\":\"minecraft:block/air\"}}}"
+    let c: u8 = 0u8
+    while c < RS_COLOR_COUNT {
+        let cname: str = rs_color_name(c)
+        let cab: str = rs_dyed_block_path("cable", RS_COLOR_DEFAULT_CABLE, c)
+        assert content.find_block_shape(mcnt, rs_id_hash(cab)) == .Some(content.BlockShapeBox.new(6u8, 6u8, 6u8, 10u8, 10u8, 10u8))
+        rcm_t_assert_asset_str(raw, "assets/refinedstorage/blockstates/${cab}.json", want_air)
+        rcm_t_assert_asset_str(
+            raw,
+            "assets/refinedstorage/items/${cab}.json",
+            "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"refinedstorage:block/cable/core/${cname}\"}}",
+        )
+
+        let imp: str = rs_dyed_block_path("importer", RS_COLOR_DEFAULT_BUS, c)
+        let exp: str = rs_dyed_block_path("exporter", RS_COLOR_DEFAULT_BUS, c)
+        let ext: str = rs_dyed_block_path("external_storage", RS_COLOR_DEFAULT_BUS, c)
+        let con: str = rs_dyed_block_path("constructor", RS_COLOR_DEFAULT_BUS, c)
+        let des: str = rs_dyed_block_path("destructor", RS_COLOR_DEFAULT_BUS, c)
+        rcm_t_assert_asset_str(raw, "assets/refinedstorage/blockstates/${imp}.json", want_air)
+        rcm_t_assert_asset_str(raw, "assets/refinedstorage/blockstates/${exp}.json", want_air)
+        rcm_t_assert_asset_str(raw, "assets/refinedstorage/blockstates/${ext}.json", want_air)
+        rcm_t_assert_asset_str(raw, "assets/refinedstorage/blockstates/${con}.json", want_air)
+        rcm_t_assert_asset_str(raw, "assets/refinedstorage/blockstates/${des}.json", want_air)
+        assert content.find_block_shape(mcnt, rs_id_hash(imp)) == .Some(rs_cable_shape_box(RS_PART_IMPORTER))
+        assert content.find_block_shape(mcnt, rs_id_hash(exp)) == .Some(rs_cable_shape_box(RS_PART_EXPORTER))
+
+        let di: str = rs_dyed_block_path("disk_interface", RS_COLOR_DEFAULT_NETWORK, c)
+        rcm_t_assert_asset_str(
+            raw,
+            "assets/refinedstorage/items/${di}.json",
+            "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"refinedstorage:block/disk_interface/base_${cname}\"}}",
+        )
+        c += 1u8
+    }
+
+    let pg_box: content.BlockShapeBox = content.BlockShapeBox.new(1u8, 0u8, 1u8, 15u8, 14u8, 15u8)
+    let full_cube: content.BlockShapeBox = content.BlockShapeBox.full_cube()
+    assert content.find_block_shape(mcnt, rs_id_hash("portable_grid")) == .Some(pg_box)
+    assert content.find_block_shape(mcnt, rs_id_hash("creative_portable_grid")) == .Some(pg_box)
+    assert content.find_block_shape(mcnt, rs_id_hash("detector")) == .Some(content.BlockShapeBox.new(0u8, 0u8, 0u8, 16u8, 5u8, 16u8))
+    assert content.find_block_shape(mcnt, rs_id_hash("wireless_transmitter")) == .Some(content.BlockShapeBox.new(5u8, 0u8, 5u8, 11u8, 16u8, 11u8))
+    assert content.find_block_shape(mcnt, rs_id_hash("machine_casing")) == .Some(full_cube)
+    assert content.find_block_shape(mcnt, rs_id_hash("disk_drive")) == .Some(full_cube)
+    assert content.find_block_shape(mcnt, rs_id_hash("controller")) == .Some(full_cube)
+    assert content.find_block_shape(mcnt, rs_id_hash("does_not_exist")) is .None
+
+    rcm_t_assert_asset_str(
+        raw,
+        "assets/refinedstorage/items/disk_drive.json",
+        "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"refinedstorage:block/disk_drive/base\"}}",
+    )
+    rcm_t_assert_asset_str(
+        raw,
+        "assets/refinedstorage/items/portable_grid.json",
+        "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"refinedstorage:block/portable_grid/inactive\"}}",
+    )
+    rcm_t_assert_asset_str(
+        raw,
+        "assets/refinedstorage/items/creative_portable_grid.json",
+        "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"refinedstorage:block/portable_grid/inactive\"}}",
+    )
+
+    // Must not shadow upstream textures, block models, lang, or full-cube blockstates.
+    assert pack.lookup_asset(raw, "assets/refinedstorage/blockstates/controller.json") is .None
+    assert pack.lookup_asset(raw, "assets/refinedstorage/blockstates/disk_drive.json") is .None
+    assert pack.lookup_asset(raw, "assets/refinedstorage/blockstates/machine_casing.json") is .None
+    assert pack.lookup_asset(raw, "assets/refinedstorage/lang/en_us.json") is .None
+
+    // Audit every single asset entry inside `SECT_ASSET_VFS` (SoA layout: hashes, path_off, path_len, data_off, data_len).
+    let n: u64 = pack.asset_count(raw).to_u64()
+    let sec: [u8] = pack.section_slice(raw, pack.SECT_ASSET_VFS)
+    let arena: [u8] = pack.section_slice(raw, pack.SECT_DATA_ARENA)
+    assert n * 32u64 == sec.len()
+    let i: u64 = 0u64
+    let item_def_count: u32 = 0u32
+    let blockstate_count: u32 = 0u32
+    let item_model_count: u32 = 0u32
+    while i < n {
+        let p_off: u64 = wire.get_u32_le(sec, 8u64 * n + i * 4u64).to_u64()
+        let p_len: u64 = wire.get_u32_le(sec, 12u64 * n + i * 4u64).to_u64()
+        let d_off: u64 = wire.get_u64_le(sec, 16u64 * n + i * 8u64)
+        let d_len: u64 = wire.get_u32_le(sec, 24u64 * n + i * 4u64).to_u64()
+        let path: [u8] = arena[p_off..p_off + p_len]
+        let body: [u8] = arena[d_off..d_off + d_len]
+
+        // Strict uniqueness against previous entry when hashes match.
+        if i > 0u64 {
+            let h_prev: u64 = wire.get_u64_le(sec, (i - 1u64) * 8u64)
+            let h_cur: u64 = wire.get_u64_le(sec, i * 8u64)
+            assert h_prev <= h_cur
+            if h_prev == h_cur {
+                let pp_off: u64 = wire.get_u32_le(sec, 8u64 * n + (i - 1u64) * 4u64).to_u64()
+                let pp_len: u64 = wire.get_u32_le(sec, 12u64 * n + (i - 1u64) * 4u64).to_u64()
+                assert !std.bytes.eq(arena[pp_off..pp_off + pp_len], path)
+            }
+        }
+
+        assert rcm_t_ends_with(path, ".json")
+        assert !rcm_t_contains(path, "/textures/")
+        assert !rcm_t_contains(path, "/models/block/")
+        assert !rcm_t_contains(path, "/lang/")
+        rcm_t_validate_json_obj(body)
+
+        // Zero custom NeoForge/Fabric/RS2 loader or ItemModels.ID_MAPPER / property codecs.
+        assert !rcm_t_contains(body, "neoforge:")
+        assert !rcm_t_contains(body, "fabric:")
+        assert !rcm_t_contains(body, "\"loader\"")
+        assert !rcm_t_contains(body, "range_dispatch")
+        assert !rcm_t_contains(body, "\"property\"")
+        assert !rcm_t_contains(body, "\"tint\"")
+        assert !rcm_t_contains(body, "refinedstorage:disk_drive")
+        assert !rcm_t_contains(body, "refinedstorage:disk_interface")
+        assert !rcm_t_contains(body, "refinedstorage:portable_grid")
+        assert !rcm_t_contains(body, "refinedstorage:creative_portable_grid")
+        assert !rcm_t_contains(body, "refinedstorage:cable")
+        assert !rcm_t_contains(body, "refinedstorage:pattern")
+        assert !rcm_t_contains(body, "refinedstorage:cover")
+        assert !rcm_t_contains(body, "refinedstorage:hollow_cover")
+        assert !rcm_t_contains(body, "stored_in_controller")
+        assert !rcm_t_contains(body, "network_item")
+
+        if rcm_t_starts_with(path, "assets/refinedstorage/blockstates/") {
+            assert std.bytes.eq(body, want_air)
+            blockstate_count += 1u32
+        } else if rcm_t_starts_with(path, "assets/refinedstorage/items/") {
+            assert rcm_t_contains(body, "\"type\":\"minecraft:model\"")
+            assert rcm_t_contains(body, "\"model\":\"refinedstorage:")
+            item_def_count += 1u32
+        } else if rcm_t_starts_with(path, "assets/refinedstorage/models/item/") {
+            assert rcm_t_contains(body, "\"parent\":\"refinedstorage:")
+            item_model_count += 1u32
+        } else {
+            assert false
+        }
+        i += 1u64
+    }
+    assert blockstate_count == 96u32
+    assert item_def_count == 63u32
+    assert item_model_count == 35u32
+}

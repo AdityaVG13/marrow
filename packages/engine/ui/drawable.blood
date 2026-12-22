@@ -1,0 +1,290 @@
+namespace ui
+
+// Unified lightweight Drawable primitives, DragPayload ghost-drop target helper,
+// and the F3+U widget-bounds debug overlay for Marrow modular UI (`caps: []`).
+
+/// Drag payload kind constant: no active payload kind.
+pub const DRAG_KIND_NONE: u8 = 0u8
+
+/// Drag payload kind constant: item or block stack.
+pub const DRAG_KIND_ITEM: u8 = 1u8
+
+/// Drag payload kind constant: fluid stack.
+pub const DRAG_KIND_FLUID: u8 = 2u8
+
+/// Wildcard `accept_kind` value for `ghost_drop_target` matching any active payload kind.
+pub const DRAG_KIND_ANY: u8 = 0xFFu8
+
+priv const MD_GHOST_DROP_HIGHLIGHT: u32 = 0x4ADE8055u32
+priv const MD_DEBUG_LABEL_BG: u32 = 0x0E1014E6u32
+priv const MD_DEBUG_LABEL_BORDER: u32 = 0xFFFFFFFFu32
+priv const MD_DEBUG_LABEL_TEXT: u32 = 0xFFFFFFFFu32
+priv const MD_DEBUG_LABEL_PAD_X: f32 = 3.0f32
+priv const MD_DEBUG_LABEL_PAD_Y: f32 = 2.0f32
+priv const MD_DEBUG_LABEL_OFFSET: f32 = 6.0f32
+
+/// Unified value-type visual primitive rendered by `draw_drawable` and `draw_drawable_stack`.
+@derive(Copy)
+pub enum Drawable {
+    /// Empty no-op drawable that emits zero instances.
+    None
+    /// Solid pixel-snapped fill rectangle using canonical `0xRRGGBBAA` color `rgba`.
+    Color { rgba: u32 }
+    /// Sharp pixel-snapped border outline using canonical `0xRRGGBBAA` color `rgba` and thickness `px`.
+    Border { rgba: u32, px: u8 }
+    /// Procedural `uKit` atlas 9-slice sprite `sprite_id` tinted by canonical `0xRRGGBBAA` `tint`.
+    NineSlice { sprite_id: u32, tint: u32 }
+    /// Packed `uItem` atlas sprite sub-rectangle `(u, v, w, h)` in texels for `key`, tinted by `tint`.
+    Sprite { key: u64, u: f32, v: f32, w: f32, h: f32, tint: u32 }
+    /// Cached `uItem` atlas icon for `key` tinted by canonical `0xRRGGBBAA` `tint`.
+    Item { key: u64, tint: u32 }
+}
+
+/// Active drag-and-drop payload used for ghost-ingredient drops and carried-stack previews.
+@derive(Copy, Eq)
+pub struct DragPayload {
+    /// `true` while a drag payload is actively carried or previewed.
+    pub active: bool
+    /// Payload kind tag (`DRAG_KIND_NONE`, `DRAG_KIND_ITEM`, `DRAG_KIND_FLUID`, or mod-defined).
+    pub kind: u8
+    /// 64-bit item, block, or fluid key identifying the carried ingredient.
+    pub item_key: u64
+    /// Stack quantity or fluid amount attached to the payload.
+    pub amount: i32
+    /// Optional 64-bit hash of metadata or NBT associated with the payload.
+    pub meta_hash: u64
+    /// Optional 64-bit hash of the display label associated with the payload.
+    pub label_hash: u64
+}
+
+/// Returns an inactive, zero-initialized `DragPayload`.
+pub fn DragPayload.empty() -> DragPayload {
+    DragPayload {
+        active: false
+        kind: DRAG_KIND_NONE
+        item_key: 0u64
+        amount: 0i32
+        meta_hash: 0u64
+        label_hash: 0u64
+    }
+}
+
+/// Sets the active drag-and-drop payload on `ctx` (persists across `begin_frame` calls).
+pub fn set_drag_payload(mut ctx: UiContext, payload: DragPayload) {
+    ctx.drag_payload = payload
+}
+
+/// Clears any active drag-and-drop payload on `ctx`.
+pub fn clear_drag_payload(mut ctx: UiContext) {
+    ctx.drag_payload = DragPayload.empty()
+}
+
+priv fn md_draw_item_icon(mut ctx: UiContext, key: u64, tint: u32, dst: marrow.Rect) {
+    if key == 0u64 || !is_valid_rect(dst) || (tint & 0xFFu32) == 0u32 {
+        return
+    }
+    let sr: marrow.Rect = snap_rect(dst)
+    if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
+        return
+    }
+    if ctx.icon_slots.lookup(key) is .Some(slot_idx) {
+        let (u0, v0, u1, v1): (u16, u16, u16, u16) = item_slot_uv_in(slot_idx, ctx.item_tex_w, ctx.item_tex_h)
+        emit_inst(
+            mut ctx,
+            UiInstance {
+                x: sr.x
+                y: sr.y
+                w: sr.w
+                h: sr.h
+                u0
+                v0
+                u1
+                v1
+                rgba: pack_rgba_le(tint)
+                radius_px: 0u8
+                border_px: 0u8
+                clip_idx: ctx.current_clip
+                flags: FLAG_ITEM_TEX
+                rgba1: 0u32
+                aux0: 0u8
+                aux1: 0u8
+                aux2: 0u8
+                aux3: 0u8
+            },
+        )
+    } else if ctx.missing_icon_set.insert(key) {
+        ctx.missing_icons.push(key)
+    }
+}
+
+/// Renders one `Drawable` primitive into pixel-snapped `dst` on the active Z-layer.
+pub fn draw_drawable(mut ctx: UiContext, d: Drawable, dst: marrow.Rect) {
+    match d {
+        .None => {}
+        .Color { rgba } => rect_fill(mut ctx, dst, rgba, 0u8)
+        .Border { rgba, px } => rect_border(mut ctx, dst, rgba, 0u8, px)
+        .NineSlice { sprite_id, tint } => draw_nine_slice(mut ctx, sprite_id, dst, tint)
+        .Sprite { key, u, v, w, h, tint } => {
+            let _: bool = draw_sprite_subrect(mut ctx, key, u, v, w, h, dst, tint)
+        }
+        .Item { key, tint } => md_draw_item_icon(mut ctx, key, tint, dst)
+    }
+}
+
+/// Renders each `Drawable` in `layers` back-to-front into `dst` on the active Z-layer.
+pub fn draw_drawable_stack(mut ctx: UiContext, layers: [Drawable], dst: marrow.Rect) {
+    let i: u64 = 0u64
+    while i < layers.len() {
+        draw_drawable(mut ctx, layers[i], dst)
+        i += 1u64
+    }
+}
+
+/// Evaluates a ghost-ingredient drop zone at `r` accepting payloads matching `accept_kind`
+/// (or any active payload when `accept_kind == DRAG_KIND_ANY`).
+///
+/// While hovered with a matching active `ctx.drag_payload`, draws a crisp pixel-snapped
+/// translucent green (`#4ADE8055`) highlight and sets `capture_mouse`. On `mouse_released`
+/// while hovered, clears `ctx.drag_payload` and returns `.Some(payload)`.
+pub fn ghost_drop_target(mut ctx: UiContext, id: str, r: marrow.Rect, accept_kind: u8) -> Option<DragPayload> {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let sr: marrow.Rect = snap_rect(r)
+    let payload: DragPayload = ctx.drag_payload
+    let matches: bool = payload.active && (accept_kind == DRAG_KIND_ANY || payload.kind == accept_kind)
+    let hovered: bool = is_hovered(ctx, sr)
+    let active_hover: bool = matches && hovered
+    if active_hover {
+        ctx.capture_mouse = true
+        rect_fill(mut ctx, sr, MD_GHOST_DROP_HIGHLIGHT, 0u8)
+    }
+    let dropped: bool = active_hover && ctx.mouse_released
+    record_node(mut ctx, full_id, marrow.UiRole.Slot, "", 0.0f32, active_hover, dropped, sr)
+    if dropped {
+        ctx.drag_payload = DragPayload.empty()
+        return .Some(payload)
+    }
+    .None
+}
+
+priv fn md_debug_role_color(role: marrow.UiRole) -> u32 {
+    match role {
+        .Panel => 0x38BDF8CCu32,
+        .Tab => 0x818CF8CCu32,
+        .Button => 0x4ADE80CCu32,
+        .Slider => 0xFACC15CCu32,
+        .Toggle => 0xFB923CCCu32,
+        .Text => 0xE2E8F099u32,
+        .Input => 0xF472B6CCu32,
+        .Plot => 0x2DD4BFCCu32,
+        .Slot => 0xC084FCCCu32,
+        .Popover => 0xF87171CCu32,
+        .Tooltip => 0x94A3B899u32,
+        .Region => 0xFDE04788u32,
+    }
+}
+
+priv fn md_f32_to_i32_clamped(v: f32) -> i32 {
+    if !std.f32.is_finite(v) {
+        return 0i32
+    }
+    let rounded: f64 = std.f64.round(v.to_f64())
+    if rounded <= -2147483648.0f64 {
+        std.i32.MIN
+    } else if rounded >= 2147483647.0f64 {
+        std.i32.MAX
+    } else {
+        rounded.to_i32()
+    }
+}
+
+priv fn md_format_debug_label(id: str, b: marrow.Rect) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(id.len() + 48u64)
+    out.push_str(id)
+    out.push_str(" (")
+    push_dec_i32(mut out, md_f32_to_i32_clamped(b.x))
+    out.push_byte(',')
+    push_dec_i32(mut out, md_f32_to_i32_clamped(b.y))
+    out.push_byte(',')
+    push_dec_i32(mut out, md_f32_to_i32_clamped(b.w))
+    out.push_byte(',')
+    push_dec_i32(mut out, md_f32_to_i32_clamped(b.h))
+    out.push_byte(')')
+    finish_utf8(out)
+}
+
+/// When `ctx.debug_bounds` is `true`, draws crisp 1px role-colored outlines around every
+/// recorded `UiNode.bounds` on `LAYER_TOOLTIP` plus a clamped hover label showing the
+/// topmost hovered `node.id` and rounded `(x,y,w,h)` bounds (Marrow's `F3+U` overlay).
+/// Does not append to `ctx.nodes` or `ctx.popover_rects`.
+pub fn emit_debug_bounds_overlay(mut ctx: UiContext) {
+    if !ctx.debug_bounds {
+        return
+    }
+    let n: u64 = ctx.nodes.len()
+    if n == 0u64 {
+        return
+    }
+    let ptr_ok: bool = std.f32.is_finite(ctx.mouse_x) && std.f32.is_finite(ctx.mouse_y)
+    let mx: f32 = ctx.mouse_x
+    let my: f32 = ctx.mouse_y
+    let hovered_idx: i64 = -1i64
+
+    push_layer(mut ctx, LAYER_TOOLTIP)
+    let i: u64 = 0u64
+    while i < n {
+        let b: marrow.Rect = ctx.nodes[i].bounds
+        if is_valid_rect(b) {
+            let col: u32 = md_debug_role_color(ctx.nodes[i].role)
+            rect_border(mut ctx, b, col, 0u8, 1u8)
+            if ptr_ok && md_point_in_rect(mx, my, b) {
+                hovered_idx = i.to_i64()
+            }
+        }
+        i += 1u64
+    }
+
+    if hovered_idx >= 0i64 {
+        let hi: u64 = hovered_idx.to_u64()
+        let hb: marrow.Rect = ctx.nodes[hi].bounds
+        rect_border(mut ctx, hb, MD_DEBUG_LABEL_BORDER, 0u8, 1u8)
+        let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { 0.0f32 }
+        let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { 0.0f32 }
+        if vw > 0.0f32 && vh > 0.0f32 {
+            let label: str = md_format_debug_label(ctx.nodes[hi].id, hb)
+            let tw: f32 = measure_text_ctx(ctx, label, 1.0f32)
+            let box_w: f32 = tw + MD_DEBUG_LABEL_PAD_X * 2.0f32
+            let box_h: f32 = FONT_LINE_H + MD_DEBUG_LABEL_PAD_Y * 2.0f32
+            let screen: layout.Rect = layout.rect(0.0f32, 0.0f32, vw, vh)
+            let placed: layout.Rect = layout.clamp_inside(
+                layout.snap_rect(layout.place_tooltip(
+                    screen,
+                    mx,
+                    my,
+                    box_w,
+                    box_h,
+                    MD_DEBUG_LABEL_OFFSET,
+                )),
+                screen,
+            )
+            let plate: marrow.Rect = marrow.Rect {
+                x: placed.x
+                y: placed.y
+                w: placed.w
+                h: placed.h
+            }
+            if is_valid_rect(plate) {
+                rect_fill(mut ctx, plate, MD_DEBUG_LABEL_BG, 0u8)
+                rect_border(mut ctx, plate, MD_DEBUG_LABEL_BORDER, 0u8, 1u8)
+                draw_text_shadow(
+                    mut ctx,
+                    label,
+                    plate.x + MD_DEBUG_LABEL_PAD_X,
+                    plate.y + MD_DEBUG_LABEL_PAD_Y,
+                    1.0f32,
+                    MD_DEBUG_LABEL_TEXT,
+                )
+            }
+        }
+    }
+    pop_layer(mut ctx)
+}

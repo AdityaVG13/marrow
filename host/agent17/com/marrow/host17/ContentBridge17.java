@@ -164,7 +164,7 @@ public final class ContentBridge17 {
             return cachedPack;
         }
         if (rt == null || !rt.isBound() || !rt.hasClot()) {
-            return cachedPack = EMPTY;
+            return EMPTY;
         }
         try {
             cachedPack = parseMcnt(rt.queryBytes(QUERY_CLOT_SECTION, SECT_CONTENT_DEFS));

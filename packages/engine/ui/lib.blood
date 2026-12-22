@@ -113,6 +113,9 @@ pub const MAX_CLIPS: u64 = 32u64
 /// Maximum UTF-8 byte length of any single string emitted in `encode_tree_json`.
 pub const MAX_TREE_STR_BYTES: u64 = 512u64
 
+/// Maximum number of Unicode codepoints buffered per frame in `UiContext.char_queue`.
+pub const MAX_CHAR_QUEUE: u64 = 16u64
+
 // OpenGL constants used with `sys.SysC`.
 priv const GL_RGBA8: u32 = 0x8058u32
 priv const GL_RGBA: u32 = 0x1908u32
@@ -126,6 +129,7 @@ priv const LAYER_AUX_INIT_BYTES: u64 = 4096u64
 priv const MAX_LAYER_DEPTH: u64 = 16u64
 priv const MAX_CLIP_STACK: u64 = 48u64
 priv const MAX_PLOT_BARS: u64 = 512u64
+priv const MD_POPOVER_INIT_CAP: u64 = 64u64
 
 // ---------------------------------------------------------------------------
 // 40-byte GPU Instance Record
@@ -313,6 +317,30 @@ pub struct UiContext {
     pub mouse_double_clicked: bool
     /// Whether a Shift modifier key is held this frame.
     pub shift_down: bool
+    /// Accumulated horizontal scroll delta for this frame.
+    pub scroll_x: f32
+    /// Whether the primary mouse button transitioned from down to up on this frame.
+    pub mouse_released: bool
+    /// Whether the secondary (right) mouse button transitioned from down to up on this frame.
+    pub right_released: bool
+    /// Whether the primary mouse button was held down during the previous frame.
+    pub prev_mouse_down: bool
+    /// Whether a Control modifier key is held this frame.
+    pub ctrl_down: bool
+    /// Whether an Alt modifier key is held this frame.
+    pub alt_down: bool
+    /// Fixed-capacity FIFO queue of Unicode codepoints received during the current frame.
+    pub char_queue: [u32; 16]
+    /// Number of valid queued codepoints currently stored in `char_queue` (`0..=16`).
+    pub char_count: u8
+    /// When `true`, `emit_debug_bounds_overlay` draws widget bounds outlines on `LAYER_TOOLTIP`.
+    pub debug_bounds: bool
+    /// Active drag-and-drop payload shared across slots and ghost drop targets.
+    pub drag_payload: DragPayload
+    /// Popover hit-blocker rectangles recorded while `current_layer >= LAYER_POPOVER` this frame.
+    pub popover_rects: Vec<marrow.Rect>
+    /// Previous frame's popover hit-blocker rectangles checked by `is_hovered` on lower layers.
+    pub prev_popover_rects: Vec<marrow.Rect>
     /// Concatenated 40-byte `UiInstance` stream produced by `assemble_layers` / `flush_gpu`.
     pub inst_bytes: std.bytes.Bytes
     /// Total number of 40-byte instances emitted across all 5 Z-layers this frame.
@@ -444,6 +472,18 @@ pub fn UiContext.new() -> UiContext {
         mouse_right_clicked: false
         mouse_double_clicked: false
         shift_down: false
+        scroll_x: 0.0f32
+        mouse_released: false
+        right_released: false
+        prev_mouse_down: false
+        ctrl_down: false
+        alt_down: false
+        char_queue: [0u32; 16]
+        char_count: 0u8
+        debug_bounds: false
+        drag_payload: DragPayload.empty()
+        popover_rects: Vec.with_capacity<marrow.Rect>(MD_POPOVER_INIT_CAP)
+        prev_popover_rects: Vec.with_capacity<marrow.Rect>(MD_POPOVER_INIT_CAP)
         inst_bytes: std.bytes.Bytes.with_capacity(UI_INITIAL_VBO_BYTES)
         inst_count: 0u32
         nodes: Vec.new<UiNode>()
@@ -805,12 +845,24 @@ pub fn begin_frame(
     ctx.logical_coords = false
     ctx.mouse_x = mx
     ctx.mouse_y = my
+    ctx.prev_mouse_down = ctx.mouse_down
     ctx.mouse_down = mdown
+    ctx.mouse_released = ctx.prev_mouse_down && !mdown
+    ctx.right_released = false
     ctx.mouse_clicked = mclicked
     ctx.mouse_right_clicked = false
     ctx.mouse_double_clicked = false
     ctx.shift_down = false
+    ctx.ctrl_down = false
+    ctx.alt_down = false
     ctx.scroll_y = if std.f32.is_finite(scroll_y) { scroll_y } else { 0.0f32 }
+    ctx.scroll_x = 0.0f32
+    let cq_i: u64 = 0u64
+    while cq_i < MAX_CHAR_QUEUE {
+        ctx.char_queue[cq_i] = 0u32
+        cq_i += 1u64
+    }
+    ctx.char_count = 0u8
     ctx.owner_mod = ""
     if !mdown {
         ctx.active_id = ""
@@ -846,6 +898,8 @@ pub fn begin_frame(
     ctx.tooltip_active = false
     ctx.tooltip_lines.clear()
     layout.ExclusionSet.clear(mut ctx.excl)
+    std.mem.swap<Vec<marrow.Rect>>(mut ctx.popover_rects, mut ctx.prev_popover_rects)
+    ctx.popover_rects.clear()
     ctx.capture_mouse = false
 
     let root_clip: marrow.Rect = marrow.Rect {
@@ -908,6 +962,63 @@ pub fn set_double_click(mut ctx: UiContext, double_clicked: bool) {
 /// Sets whether a Shift modifier key is held on the current frame.
 pub fn set_shift_down(mut ctx: UiContext, shift_down: bool) {
     ctx.shift_down = shift_down
+}
+
+/// Sets whether the secondary (right) mouse button was released on the current frame.
+pub fn set_right_released(mut ctx: UiContext, right_released: bool) {
+    ctx.right_released = right_released
+}
+
+/// Sets horizontal scroll delta and Control/Alt modifier state for the current frame.
+/// Non-finite `scroll_x` values are sanitized to `0.0`.
+pub fn set_input_ext(mut ctx: UiContext, scroll_x: f32, ctrl: bool, alt: bool) {
+    ctx.scroll_x = if std.f32.is_finite(scroll_x) { scroll_x } else { 0.0f32 }
+    ctx.ctrl_down = ctrl
+    ctx.alt_down = alt
+}
+
+/// Appends one Unicode codepoint to the 16-entry per-frame `char_queue`,
+/// silently dropping entries once full.
+pub fn push_char_input(mut ctx: UiContext, codepoint: u32) {
+    let n: u64 = ctx.char_count.to_u64()
+    if n >= MAX_CHAR_QUEUE {
+        return
+    }
+    ctx.char_queue[n] = codepoint
+    ctx.char_count = (n + 1u64).to_u8()
+}
+
+/// Removes and returns all queued Unicode codepoints from `char_queue` in FIFO order,
+/// clearing the consumed slots and resetting `char_count` to `0`.
+pub fn drain_chars(mut ctx: UiContext) -> Vec<u32> {
+    let raw_n: u64 = ctx.char_count.to_u64()
+    let n: u64 = if raw_n > MAX_CHAR_QUEUE { MAX_CHAR_QUEUE } else { raw_n }
+    if n == 0u64 {
+        ctx.char_count = 0u8
+        return Vec.new<u32>()
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ctx.char_queue[i])
+        ctx.char_queue[i] = 0u32
+        i += 1u64
+    }
+    ctx.char_count = 0u8
+    out
+}
+
+/// Records `r` (clipped to the active scissor) as a next-frame popover occlusion
+/// rectangle when `current_layer >= LAYER_POPOVER`. Ignored on lower layers or for
+/// empty/non-finite rectangles.
+pub fn push_popover_rect(mut ctx: UiContext, r: marrow.Rect) {
+    if ctx.current_layer < LAYER_POPOVER || !is_valid_rect(r) {
+        return
+    }
+    let clipped: marrow.Rect = intersect_rect(r, effective_clip(ctx))
+    if clipped.w > 0.0f32 && clipped.h > 0.0f32 {
+        ctx.popover_rects.push(clipped)
+    }
 }
 
 /// Pushes Z-layer `layer` (`LAYER_BG..=LAYER_TOOLTIP`) onto the layer stack.
@@ -1082,9 +1193,13 @@ pub fn find_node_bounds(ctx: UiContext, id: str) -> Option<marrow.Rect> {
     .None
 }
 
-/// Returns `true` when the pointer lies inside `r` and inside the active clip rect.
+/// Returns `true` when the pointer lies inside `r` and inside the active clip rect,
+/// and is not occluded by a previous-frame popover rectangle while `current_layer < LAYER_POPOVER`.
 pub fn is_hovered(ctx: UiContext, r: marrow.Rect) -> bool {
     if !std.f32.is_finite(ctx.mouse_x) || !std.f32.is_finite(ctx.mouse_y) {
+        return false
+    }
+    if md_is_occluded_by_popover(ctx, ctx.mouse_x, ctx.mouse_y) {
         return false
     }
     let active: marrow.Rect = intersect_rect(r, effective_clip(ctx))
@@ -1200,6 +1315,27 @@ priv fn is_valid_rect(r: marrow.Rect) -> bool {
         && r.h > 0.0f32
         && std.f32.is_finite(r.x + r.w)
         && std.f32.is_finite(r.y + r.h)
+}
+
+priv fn md_point_in_rect(x: f32, y: f32, r: marrow.Rect) -> bool {
+    if !is_valid_rect(r) {
+        return false
+    }
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+priv fn md_is_occluded_by_popover(ctx: UiContext, x: f32, y: f32) -> bool {
+    if ctx.current_layer >= LAYER_POPOVER {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ctx.prev_popover_rects.len() {
+        if md_point_in_rect(x, y, ctx.prev_popover_rects[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 priv fn sanitize_rect(r: marrow.Rect) -> marrow.Rect {
@@ -1343,6 +1479,9 @@ priv fn record_node(
 ) {
     let safe_bounds: marrow.Rect = sanitize_rect(bounds)
     let vis: bool = rect_visible(ctx, safe_bounds)
+    if ctx.current_layer == LAYER_POPOVER && vis {
+        push_popover_rect(mut ctx, safe_bounds)
+    }
     let safe_val: f32 = if std.f32.is_finite(value) { value } else { 0.0f32 }
     ctx.nodes.push(UiNode {
         id: full_id.clone()
