@@ -41,6 +41,7 @@ public final class VirtualPackV2Test {
             testMultiSlotPrecedence();
             testAssetsVsDataNamespacesAndListing();
             testLegacy17PluralFallbackAndMcmeta();
+            testLegacy17ExtendedNestedTextureFallback();
             testTraversalRejection();
             testPackMcmetaSynthesisAndOverride();
             testBinarySearchScaleAndHashCollision();
@@ -296,6 +297,315 @@ public final class VirtualPackV2Test {
         checkStr("ingot-png", vp21.getResource(false, "ember", "textures/item/ingot.png"), "1.21.1 direct singular");
     }
 
+    private static void testLegacy17ExtendedNestedTextureFallback() throws IOException {
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+
+        // Step 1: priority order (front > layer0 > all > ...), #var alias (multi-hop + parent),
+        // skipping higher-priority texture absent from VFS, custom key fallback, minecraft: in VFS.
+        entries.add(entry("assets/demo/models/block/prio_front.json",
+            "{\"parent\":\"minecraft:block/cube\",\"textures\":{\"0\":\"demo:block/t0\",\"particle\":\"demo:block/tp\",\"front\":\"demo:block/tf\",\"all\":\"demo:block/ta\"}}"));
+        entries.add(entry("assets/demo/textures/block/t0.png", "t0"));
+        entries.add(entry("assets/demo/textures/block/tp.png", "tp"));
+        entries.add(entry("assets/demo/textures/block/tf.png", "tf"));
+        entries.add(entry("assets/demo/textures/block/ta.png", "ta"));
+
+        entries.add(entry("assets/demo/models/block/prio_skip_missing.json",
+            "{\"textures\":{\"front\":\"demo:block/nope\",\"layer0\":\"demo:block/tl0\",\"all\":\"demo:block/ta\"}}"));
+        entries.add(entry("assets/demo/textures/block/tl0.png", "tl0"));
+
+        entries.add(entry("assets/demo/models/block/prio_custom.json",
+            "{\"textures\":{\"custom_slot\":\"demo:block/tcustom\"}}"));
+        entries.add(entry("assets/demo/textures/block/tcustom.png", "tcustom"));
+
+        entries.add(entry("assets/demo/models/block/alias_chain.json",
+            "{\"parent\":\"demo:block/alias_parent\",\"textures\":{\"front\":\"#mid\",\"mid\":\"#from_parent\"}}"));
+        entries.add(entry("assets/demo/models/block/alias_parent.json",
+            "{\"textures\":{\"from_parent\":\"demo:block/talias\",\"all\":\"demo:block/ta\"}}"));
+        entries.add(entry("assets/demo/textures/block/talias.png", "talias"));
+
+        entries.add(entry("assets/demo/models/block/alias_cycle.json",
+            "{\"textures\":{\"front\":\"#a\",\"a\":\"#b\",\"b\":\"#front\"}}"));
+
+        // Child overrides parent texture key.
+        entries.add(entry("assets/demo/models/block/child_override.json",
+            "{\"parent\":\"demo:block/parent_base\",\"textures\":{\"front\":\"demo:block/tchild\"}}"));
+        entries.add(entry("assets/demo/models/block/parent_base.json",
+            "{\"textures\":{\"front\":\"demo:block/tparent\"}}"));
+        entries.add(entry("assets/demo/textures/block/tchild.png", "tchild"));
+        entries.add(entry("assets/demo/textures/block/tparent.png", "tparent"));
+
+        // Parent chain exact depth 6 (ok) vs depth 7 (rejected) vs cycle (safe null).
+        entries.add(entry("assets/demo/textures/block/depth6_ok.png", "d6"));
+        entries.add(entry("assets/demo/textures/block/depth7_no.png", "d7"));
+        for (int i = 0; i < 6; i++) {
+            entries.add(entry("assets/demo/models/block/chain6_" + i + ".json",
+                "{\"parent\":\"demo:block/chain6_" + (i + 1) + "\"}"));
+        }
+        entries.add(entry("assets/demo/models/block/chain6_6.json",
+            "{\"textures\":{\"all\":\"demo:block/depth6_ok\"}}"));
+        for (int i = 0; i < 7; i++) {
+            entries.add(entry("assets/demo/models/block/chain7_" + i + ".json",
+                "{\"parent\":\"demo:block/chain7_" + (i + 1) + "\"}"));
+        }
+        entries.add(entry("assets/demo/models/block/chain7_7.json",
+            "{\"textures\":{\"all\":\"demo:block/depth7_no\"}}"));
+        entries.add(entry("assets/demo/models/block/pcyc_a.json", "{\"parent\":\"demo:block/pcyc_b\"}"));
+        entries.add(entry("assets/demo/models/block/pcyc_b.json", "{\"parent\":\"demo:block/pcyc_a\"}"));
+
+        // Cross-namespace minecraft: texture present in VFS (and unqualified default namespace) vs absent.
+        entries.add(entry("assets/demo/models/block/mc_present.json",
+            "{\"textures\":{\"all\":\"minecraft:block/custom_stone\"}}"));
+        entries.add(entry("assets/demo/models/block/mc_unqual.json",
+            "{\"textures\":{\"all\":\"block/custom_stone\"}}"));
+        entries.add(entry("assets/demo/models/block/mc_absent.json",
+            "{\"textures\":{\"all\":\"minecraft:block/not_in_vfs\"}}"));
+        entries.add(entry("assets/minecraft/textures/block/custom_stone.png", "mc-stone"));
+
+        // Unsafe texture reference in model JSON rejected.
+        entries.add(entry("assets/demo/models/block/unsafe_ref.json",
+            "{\"textures\":{\"all\":\"demo:../../secret\"}}"));
+
+        // marrow_fallback model variant (both standalone and overriding custom loader).
+        entries.add(entry("assets/demo/models/marrow_fallback/block/fb_only.json",
+            "{\"textures\":{\"all\":\"demo:block/tfb_only\"}}"));
+        entries.add(entry("assets/demo/textures/block/tfb_only.png", "fb-only"));
+        entries.add(entry("assets/demo/models/block/fb_custom.json",
+            "{\"loader\":\"demo:special\"}"));
+        entries.add(entry("assets/demo/models/marrow_fallback/block/fb_custom.json",
+            "{\"textures\":{\"front\":\"demo:block/tfb_custom\"}}"));
+        entries.add(entry("assets/demo/textures/block/tfb_custom.png", "fb-custom"));
+
+        // Composite children and modloaded else/model/if (reusing normalized model helper).
+        entries.add(entry("assets/demo/models/block/modloaded_blk.json",
+            "{\"loader\":\"endercore:modloaded\",\"if\":{\"textures\":{\"all\":\"demo:block/tparent\"}},\"else\":{\"textures\":{\"all\":\"demo:block/telse\"}}}"));
+        entries.add(entry("assets/demo/textures/block/telse.png", "telse"));
+        entries.add(entry("assets/demo/models/block/plain_children.json",
+            "{\"parent\":\"minecraft:block/block\",\"children\":{\"face\":{\"textures\":{\"front\":\"demo:block/tch\"}}}}"));
+        entries.add(entry("assets/demo/textures/block/tch.png", "tch"));
+
+        // Item model with layer0 and with vanilla overrides.
+        entries.add(entry("assets/demo/models/item/wand.json",
+            "{\"parent\":\"item/generated\",\"textures\":{\"layer0\":\"demo:item/tools/wand_tex\"}}"));
+        entries.add(entry("assets/demo/textures/item/tools/wand_tex.png", "wand-png"));
+        entries.add(entry("assets/demo/models/item/scanner.json",
+            "{\"parent\":\"item/generated\",\"overrides\":[{\"predicate\":{\"demo:on\":0},\"model\":\"demo:item/scanner_off\"}]}"));
+        entries.add(entry("assets/demo/models/item/scanner_off.json",
+            "{\"textures\":{\"layer0\":\"demo:item/scanner/off\"}}"));
+        entries.add(entry("assets/demo/textures/item/scanner/off.png", "scan-off"));
+
+        // Step 2: blockstate variants (first variant, weighted array, skip missing) and multipart.
+        entries.add(entry("assets/demo/blockstates/bs_var.json",
+            "{\"variants\":{\"facing=north\":{\"model\":\"demo:block/bs_first\"},\"facing=south\":{\"model\":\"demo:block/bs_second\"}}}"));
+        entries.add(entry("assets/demo/models/block/bs_first.json",
+            "{\"textures\":{\"all\":\"demo:block/bs1\"}}"));
+        entries.add(entry("assets/demo/models/block/bs_second.json",
+            "{\"textures\":{\"all\":\"demo:block/bs2\"}}"));
+        entries.add(entry("assets/demo/textures/block/bs1.png", "bs1"));
+        entries.add(entry("assets/demo/textures/block/bs2.png", "bs2"));
+
+        entries.add(entry("assets/demo/blockstates/bs_skip_and_arr.json",
+            "{\"variants\":{\"a\":{\"model\":\"demo:block/does_not_exist\"},\"b\":[{\"model\":\"demo:block/bs_second\"}]}}"));
+
+        entries.add(entry("assets/demo/blockstates/bs_multi.json",
+            "{\"multipart\":[{\"apply\":{\"model\":\"demo:block/bs_second\"}},{\"apply\":[{\"model\":\"demo:block/bs_first\"}]}]}"));
+
+        // Step 3: nested directory probes and 16 canonical dyed <color>_<family> prefixes.
+        entries.add(entry("assets/demo/textures/block/nest_prio/front.png", "np-front"));
+        entries.add(entry("assets/demo/textures/block/nest_prio/front_active.png", "np-fa"));
+        entries.add(entry("assets/demo/textures/block/nest_prio/0.png", "np-0"));
+        entries.add(entry("assets/demo/textures/block/nest_zero/0.png", "nz-0"));
+
+        String[] dyes = {
+            "white", "orange", "magenta", "light_blue",
+            "yellow", "lime", "pink", "gray",
+            "light_gray", "cyan", "purple", "blue",
+            "brown", "green", "red", "black"
+        };
+        for (int i = 0; i < dyes.length; i++) {
+            entries.add(entry("assets/demo/textures/block/grid/" + dyes[i] + ".png", "grid-" + dyes[i]));
+        }
+        entries.add(entry("assets/demo/textures/block/lamp/base.png", "lamp-base"));
+        entries.add(entry("assets/demo/textures/block/lamp/front.png", "lamp-front"));
+        entries.add(entry("assets/demo/textures/block/case/all.png", "case-all"));
+        entries.add(entry("assets/demo/textures/block/grid/octarine.png", "grid-octarine"));
+
+        // Step 4: cross-folder fallback for block-items (flat block, model, blockstate, nested, dyed).
+        entries.add(entry("assets/demo/textures/block/flat_blk.png", "flat-blk"));
+        entries.add(entry("assets/demo/models/item/prio_front.json",
+            "{\"textures\":{\"layer0\":\"demo:item/prio_front_icon\"}}"));
+        entries.add(entry("assets/demo/textures/item/prio_front_icon.png", "prio-item-icon"));
+
+        // Block with empty/deferred block model or blockstate-only custom loader uses models/item/<id>.json;
+        // missing block (neither block model nor blockstate) does not.
+        entries.add(entry("assets/demo/models/block/ber_chest.json",
+            "{\"parent\":\"builtin/entity\"}"));
+        entries.add(entry("assets/demo/models/item/ber_chest.json",
+            "{\"textures\":{\"all\":\"demo:block/models/ber_chest\"}}"));
+        entries.add(entry("assets/demo/textures/block/models/ber_chest.png", "ber-chest"));
+        entries.add(entry("assets/demo/blockstates/bs_custom_blk.json",
+            "{\"variants\":{\"\":{\"model\":\"demo:block/custom_loader_only\"}}}"));
+        entries.add(entry("assets/demo/models/block/custom_loader_only.json",
+            "{\"loader\":\"demo:dynamic\"}"));
+        entries.add(entry("assets/demo/models/item/bs_custom_blk.json",
+            "{\"textures\":{\"cable\":\"demo:block/custom_blk_tex\"}}"));
+        entries.add(entry("assets/demo/textures/block/custom_blk_tex.png", "custom-blk-tex"));
+
+        // .png.mcmeta pairing with resolved target ONLY (no orphan/mismatched mcmeta).
+        entries.add(entry("assets/demo/textures/block/anim_blk/front.png", "anim-front"));
+        entries.add(entry("assets/demo/textures/block/anim_blk/front.png.mcmeta", "anim-front-meta"));
+        entries.add(entry("assets/demo/textures/block/static_blk/front.png", "static-front"));
+        entries.add(entry("assets/demo/textures/block/static_blk.png.mcmeta", "orphan-flat-meta"));
+        entries.add(entry("assets/demo/textures/blocks/static_blk.png.mcmeta", "orphan-plural-meta"));
+        entries.add(entry("assets/demo/textures/block/static_blk/active.png", "active-png"));
+        entries.add(entry("assets/demo/textures/block/static_blk/active.png.mcmeta", "active-meta"));
+        entries.add(entry("assets/demo/textures/blocks/exact_static.png", "exact-static"));
+        entries.add(entry("assets/demo/textures/block/exact_static.png", "sing-anim"));
+        entries.add(entry("assets/demo/textures/block/exact_static.png.mcmeta", "sing-anim-meta"));
+        entries.add(entry("assets/demo/models/block/cross_anim.json",
+            "{\"textures\":{\"all\":\"other:liquid/glow\"}}"));
+        entries.add(entry("assets/other/textures/liquid/glow.png", "glow-png"));
+        entries.add(entry("assets/other/textures/liquid/glow.png.mcmeta", "glow-meta"));
+
+        // Malformed JSON model falls through safely to nested probe.
+        entries.add(entry("assets/demo/models/block/bad_json.json", "{not valid json"));
+        entries.add(entry("assets/demo/textures/block/bad_json/base.png", "bad-json-base"));
+
+        VfsSection sec = buildVfsList(entries);
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp17.mountSlot(0, sec.vfs, sec.arena);
+
+        // Step 1 assertions.
+        checkStr("tf", vp17.getResource(false, "demo", "textures/blocks/prio_front.png"), "priority front wins");
+        check(vp17.resourceExists(false, "demo", "textures/blocks/prio_front.png"), "resourceExists via model");
+        checkStr("tl0", vp17.getResource(false, "demo", "textures/blocks/prio_skip_missing.png"), "skip missing front, pick layer0");
+        checkStr("tcustom", vp17.getResource(false, "demo", "textures/blocks/prio_custom.png"), "fallback to first valid custom key");
+        checkStr("talias", vp17.getResource(false, "demo", "textures/blocks/alias_chain.png"), "#var alias resolved across parent");
+        check(vp17.getResource(false, "demo", "textures/blocks/alias_cycle.png") == null, "#var alias cycle returns null");
+        checkStr("tchild", vp17.getResource(false, "demo", "textures/blocks/child_override.png"), "child overrides parent texture");
+        checkStr("d6", vp17.getResource(false, "demo", "textures/blocks/chain6_0.png"), "parent chain depth 6 succeeds");
+        check(vp17.getResource(false, "demo", "textures/blocks/chain7_0.png") == null, "parent chain depth 7 stopped");
+        check(vp17.getResource(false, "demo", "textures/blocks/pcyc_a.png") == null, "parent cycle returns null");
+        checkStr("mc-stone", vp17.getResource(false, "demo", "textures/blocks/mc_present.png"), "minecraft: texture in VFS");
+        checkStr("mc-stone", vp17.getResource(false, "demo", "textures/blocks/mc_unqual.png"), "unqualified texture defaults to minecraft:");
+        check(vp17.getResource(false, "demo", "textures/blocks/mc_absent.png") == null, "minecraft: texture absent from VFS returns null");
+        check(vp17.getResource(false, "demo", "textures/blocks/unsafe_ref.png") == null, "unsafe traversal texture ref rejected");
+        checkStr("fb-only", vp17.getResource(false, "demo", "textures/blocks/fb_only.png"), "standalone marrow_fallback model");
+        checkStr("fb-custom", vp17.getResource(false, "demo", "textures/blocks/fb_custom.png"), "custom loader marrow_fallback model");
+        checkStr("telse", vp17.getResource(false, "demo", "textures/blocks/modloaded_blk.png"), "modloaded prefers else branch");
+        checkStr("tch", vp17.getResource(false, "demo", "textures/blocks/plain_children.png"), "children sub-model texture");
+        checkStr("wand-png", vp17.getResource(false, "demo", "textures/items/wand.png"), "item model layer0");
+        checkStr("scan-off", vp17.getResource(false, "demo", "textures/items/scanner.png"), "item model overrides");
+        checkStr("bad-json-base", vp17.getResource(false, "demo", "textures/blocks/bad_json.png"), "malformed JSON falls through to Step 3");
+        checkStr("ber-chest", vp17.getResource(false, "demo", "textures/blocks/ber_chest.png"), "empty builtin/entity block model uses item model");
+        checkStr("custom-blk-tex", vp17.getResource(false, "demo", "textures/blocks/bs_custom_blk.png"), "blockstate-only custom loader block uses item model");
+        check(vp17.getResource(false, "demo", "textures/blocks/wand.png") == null, "missing block does not resolve to item-only model");
+
+        // Step 2 assertions.
+        checkStr("bs1", vp17.getResource(false, "demo", "textures/blocks/bs_var.png"), "blockstate first variant wins");
+        checkStr("bs2", vp17.getResource(false, "demo", "textures/blocks/bs_skip_and_arr.png"), "blockstate skips missing model and reads array");
+        checkStr("bs2", vp17.getResource(false, "demo", "textures/blocks/bs_multi.png"), "blockstate multipart apply model");
+
+        // Step 3 assertions.
+        checkStr("np-front", vp17.getResource(false, "demo", "textures/blocks/nest_prio.png"), "nested probe front beats front_active and 0");
+        checkStr("nz-0", vp17.getResource(false, "demo", "textures/blocks/nest_zero.png"), "nested probe 0");
+        for (int i = 0; i < dyes.length; i++) {
+            checkStr("grid-" + dyes[i], vp17.getResource(false, "demo", "textures/blocks/" + dyes[i] + "_grid.png"),
+                "dyed 16-prefix probe: " + dyes[i]);
+        }
+        checkStr("lamp-base", vp17.getResource(false, "demo", "textures/blocks/red_lamp.png"), "dyed family base fallback beats front");
+        checkStr("case-all", vp17.getResource(false, "demo", "textures/blocks/light_blue_case.png"), "dyed family all fallback");
+        check(vp17.getResource(false, "demo", "textures/blocks/octarine_grid.png") == null, "non-dye prefix does not match family probe");
+        check(vp17.getResource(false, "demo", "textures/blocks/red_../x.png") == null, "traversal after stripping dye prefix rejected");
+
+        // Step 4 assertions.
+        checkStr("flat-blk", vp17.getResource(false, "demo", "textures/items/flat_blk.png"), "item->block flat texture fallback");
+        checkStr("talias", vp17.getResource(false, "demo", "textures/items/alias_chain.png"), "item->block Step 1 model fallback");
+        checkStr("bs1", vp17.getResource(false, "demo", "textures/items/bs_var.png"), "item->block Step 2 blockstate fallback");
+        checkStr("np-front", vp17.getResource(false, "demo", "textures/items/nest_prio.png"), "item->block Step 3 nested fallback");
+        checkStr("grid-red", vp17.getResource(false, "demo", "textures/items/red_grid.png"), "item->block Step 3 dyed fallback");
+        checkStr("prio-item-icon", vp17.getResource(false, "demo", "textures/items/prio_front.png"), "item model takes precedence over block fallback");
+
+        // .png.mcmeta pairing assertions.
+        checkStr("anim-front-meta", vp17.getResource(false, "demo", "textures/blocks/anim_blk.png.mcmeta"), "mcmeta paired with resolved nested PNG");
+        check(vp17.resourceExists(false, "demo", "textures/blocks/anim_blk.png.mcmeta"), "resourceExists true for paired mcmeta");
+        checkStr("static-front", vp17.getResource(false, "demo", "textures/blocks/static_blk.png"), "static nested PNG resolved");
+        check(vp17.getResource(false, "demo", "textures/blocks/static_blk.png.mcmeta") == null, "static fallback never inherits orphan/mismatched mcmeta");
+        check(!vp17.resourceExists(false, "demo", "textures/blocks/static_blk.png.mcmeta"), "resourceExists false for mismatched mcmeta");
+        checkStr("exact-static", vp17.getResource(false, "demo", "textures/blocks/exact_static.png"), "exact plural PNG wins");
+        check(vp17.getResource(false, "demo", "textures/blocks/exact_static.png.mcmeta") == null, "exact plural PNG does not inherit singular mcmeta");
+        checkStr("glow-meta", vp17.getResource(false, "demo", "textures/blocks/cross_anim.png.mcmeta"), "cross-namespace resolved mcmeta paired");
+        checkStr("anim-front-meta", vp17.getResource(false, "demo", "textures/items/anim_blk.png.mcmeta"), "item->block resolved mcmeta paired");
+
+        // openResource parity check.
+        try (InputStream in = vp17.openResource(false, "demo", "textures/blocks/red_grid.png")) {
+            check(in != null, "openResource extended hit non-null");
+            byte[] buf = new byte[8];
+            checkEq(8, in.read(buf), "openResource extended hit len");
+            checkStr("grid-red", buf, "openResource extended hit content");
+        }
+
+        // Negative & positive cache O(1) reuse + invalidation + bound.
+        vp17.invalidateIndex();
+        checkEq(0, vp17.legacyTextureCacheSize(), "cache cleared on invalidateIndex");
+        checkEq(0, vp17.legacyTextureResolveCount(), "resolve count cleared on invalidateIndex");
+
+        check(vp17.getResource(false, "demo", "textures/blocks/totally_missing.png") == null, "first miss null");
+        checkEq(1, vp17.legacyTextureResolveCount(), "first miss executes resolver once");
+        checkEq(1, vp17.legacyTextureCacheSize(), "first miss stored in cache");
+        check(vp17.getResource(false, "demo", "textures/blocks/totally_missing.png") == null, "repeat getResource miss null");
+        check(!vp17.resourceExists(false, "demo", "textures/blocks/totally_missing.png"), "repeat resourceExists miss false");
+        check(vp17.getResource(false, "demo", "textures/blocks/totally_missing.png.mcmeta") == null, "mcmeta on cached miss null");
+        check(!vp17.resourceExists(false, "demo", "textures/blocks/totally_missing.png.mcmeta"), "resourceExists mcmeta on cached miss false");
+        checkEq(1, vp17.legacyTextureResolveCount(), "negative cache prevents re-resolution");
+
+        checkStr("anim-front", vp17.getResource(false, "demo", "textures/blocks/anim_blk.png"), "first hit resolves");
+        checkEq(2, vp17.legacyTextureResolveCount(), "first hit increments resolver once");
+        checkStr("anim-front", vp17.getResource(false, "demo", "textures/blocks/anim_blk.png"), "repeat hit cached");
+        check(vp17.resourceExists(false, "demo", "textures/blocks/anim_blk.png"), "repeat exists hit cached");
+        checkStr("anim-front-meta", vp17.getResource(false, "demo", "textures/blocks/anim_blk.png.mcmeta"), "mcmeta reuses cached hit");
+        checkEq(2, vp17.legacyTextureResolveCount(), "positive cache prevents re-resolution");
+
+        VfsSection added = buildVfs(entry("assets/demo/textures/block/totally_missing/front.png", "now-present"));
+        vp17.mountSlot(1, added.vfs, added.arena);
+        checkEq(0, vp17.legacyTextureCacheSize(), "mountSlot invalidates legacy texture cache");
+        checkStr("now-present", vp17.getResource(false, "demo", "textures/blocks/totally_missing.png"), "newly mounted texture resolved");
+
+        // Cache size is bounded at 16384 entries.
+        VirtualPackV2 vpBound = new VirtualPackV2(HostAbi.MC_1_7_10);
+        for (int i = 0; i < 16448; i++) {
+            vpBound.resourceExists(false, "demo", "textures/blocks/m_" + i + ".png");
+        }
+        checkEq(16384, vpBound.legacyTextureCacheSize(), "legacy texture cache bounded at 16384");
+
+        // Strict isolation: mcVersion != MC_1_7_10 (even with legacyPluralFallback=true),
+        // MC_1_7_10 with legacyPluralFallback=false, isServerData=true, and getRaw.
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        VirtualPackV2 vp21Forced = new VirtualPackV2(HostAbi.MC_1_21_1, "forced", true);
+        VirtualPackV2 vp26Forced = new VirtualPackV2(HostAbi.MC_26_1_2, "forced", true);
+        VirtualPackV2 vp17Off = new VirtualPackV2(HostAbi.MC_1_7_10, "off", false);
+        VirtualPackV2[] isolated = { vp21, vp26, vp21Forced, vp26Forced, vp17Off };
+        String[] samplePaths = {
+            "textures/blocks/prio_front.png",
+            "textures/blocks/bs_var.png",
+            "textures/blocks/nest_prio.png",
+            "textures/blocks/red_grid.png",
+            "textures/items/flat_blk.png",
+            "textures/items/wand.png",
+            "textures/blocks/anim_blk.png.mcmeta"
+        };
+        for (int i = 0; i < isolated.length; i++) {
+            isolated[i].mountSlot(0, sec.vfs, sec.arena);
+            for (int j = 0; j < samplePaths.length; j++) {
+                check(isolated[i].getResource(false, "demo", samplePaths[j]) == null,
+                    "isolated pack " + i + " getResource null for " + samplePaths[j]);
+                check(!isolated[i].resourceExists(false, "demo", samplePaths[j]),
+                    "isolated pack " + i + " resourceExists false for " + samplePaths[j]);
+            }
+        }
+        check(vp17.getResource(true, "demo", "textures/blocks/prio_front.png") == null, "no extended fallback for data/");
+        check(vp17.getRaw("assets/demo/textures/blocks/prio_front.png") == null, "no extended fallback for getRaw");
+    }
     private static void testTraversalRejection() {
         VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_1_21_1);
         VfsSection sec = buildVfs(

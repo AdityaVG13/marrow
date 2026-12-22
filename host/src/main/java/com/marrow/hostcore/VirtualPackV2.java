@@ -26,6 +26,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
 /**
@@ -104,9 +105,14 @@ public final class VirtualPackV2 {
     private static final String PFX_NEOFORGE = "neoforge/";
     private static final String PFX_FORGE = "forge/";
     private static final String PFX_TRIM = "trim_";
+    private static final String PFX_TEXTURES = "textures/";
+    private static final String PFX_BLOCKSTATES = "blockstates/";
     private static final String PFX_MODELS = "models/";
     private static final String PFX_MODELS_FALLBACK = "models/marrow_fallback/";
     private static final String SFX_JSON = ".json";
+    private static final String SFX_PNG = ".png";
+    private static final String SFX_MCMETA = ".mcmeta";
+    private static final String SFX_PNG_MCMETA = ".png.mcmeta";
     private static final String NS_MINECRAFT = "minecraft";
     private static final String NS_NEOFORGE = "neoforge";
     private static final String NS_FORGE = "forge";
@@ -123,6 +129,27 @@ public final class VirtualPackV2 {
     private static final String PARENT_MC_BLOCK_BASE = "minecraft:block/block";
     private static final String[] PREFERRED_TEXTURE_KEYS = {
         "particle", "all", "frame", "base", "front", "side"
+    };
+    private static final int MAX_LEGACY_MODEL_DEPTH = 6;
+    private static final int MAX_LEGACY_MODEL_VISITS = 64;
+    private static final int MAX_LEGACY_BLOCKSTATE_MODELS = 32;
+    private static final int MAX_LEGACY_TEX_CACHE_ENTRIES = 16384;
+    private static final String LEGACY_TEX_MISS = "";
+    private static final String[] LEGACY_TEXTURE_PRIORITY = {
+        "front", "layer0", "all", "base", "side", "north", "top", "end",
+        "texture", "frame", "particle", "0"
+    };
+    private static final String[] LEGACY_NESTED_BLOCK_PROBES = {
+        "front", "front_active", "inactive", "active", "all", "base", "side", "top", "0"
+    };
+    private static final String[] LEGACY_DYED_FAMILY_FALLBACKS = {
+        "base", "front", "all"
+    };
+    private static final String[] CANONICAL_DYE_PREFIXES = {
+        "white", "orange", "magenta", "light_blue",
+        "yellow", "lime", "pink", "gray",
+        "light_gray", "cyan", "purple", "blue",
+        "brown", "green", "red", "black"
     };
     private static final byte[] MODEL_UNMODIFIED = new byte[0];
 
@@ -670,6 +697,7 @@ public final class VirtualPackV2 {
         }
         String primaryKey = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path;
         Slot[] snap;
+        PublishedSlots pub = null;
         ConcurrentHashMap<String, byte[]> cache;
         if (isServerData) {
             snap = resolveSlotsForRead(true, namespace, path, primaryKey);
@@ -678,9 +706,14 @@ public final class VirtualPackV2 {
             }
             cache = null;
         } else {
-            PublishedSlots pub = publishedSlots;
+            pub = publishedSlots;
             snap = pub.slots;
             cache = pub.modelCache;
+            if (isExtendedLegacyTextureEnabled() && isLegacyPluralTextureMcmeta(path)) {
+                String basePngPath = path.substring(0, path.length() - SFX_MCMETA.length());
+                String targetPngKey = resolveLegacyTextureTargetKey(pub, namespace, basePngPath);
+                return targetPngKey != null ? lookupExactAcrossSlots(snap, targetPngKey + SFX_MCMETA) : null;
+            }
         }
         boolean cacheMatches = cache != null;
         byte[] primaryUtf8 = utf8(primaryKey);
@@ -735,6 +768,10 @@ public final class VirtualPackV2 {
                 }
             }
         }
+        if (!isServerData && isExtendedLegacyTextureEnabled() && isLegacyPluralTexturePng(path)) {
+            String resolvedKey = resolveExtendedLegacyTexture(pub, namespace, path);
+            return resolvedKey != null ? lookupExactAcrossSlots(snap, resolvedKey) : null;
+        }
         return null;
     }
 
@@ -750,9 +787,21 @@ public final class VirtualPackV2 {
             return false;
         }
         String primaryKey = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path;
-        Slot[] snap = resolveSlotsForRead(isServerData, namespace, path, primaryKey);
-        if (snap == null) {
-            return false;
+        Slot[] snap;
+        PublishedSlots pub = null;
+        if (isServerData) {
+            snap = resolveSlotsForRead(true, namespace, path, primaryKey);
+            if (snap == null) {
+                return false;
+            }
+        } else {
+            pub = publishedSlots;
+            snap = pub.slots;
+            if (isExtendedLegacyTextureEnabled() && isLegacyPluralTextureMcmeta(path)) {
+                String basePngPath = path.substring(0, path.length() - SFX_MCMETA.length());
+                String targetPngKey = resolveLegacyTextureTargetKey(pub, namespace, basePngPath);
+                return targetPngKey != null && containsExactAcrossSlots(snap, targetPngKey + SFX_MCMETA);
+            }
         }
         byte[] primaryUtf8 = utf8(primaryKey);
         long primaryHash = Xxh64.hash(primaryUtf8, 0, primaryUtf8.length, 0L);
@@ -795,6 +844,9 @@ public final class VirtualPackV2 {
                     return true;
                 }
             }
+        }
+        if (!isServerData && isExtendedLegacyTextureEnabled() && isLegacyPluralTexturePng(path)) {
+            return resolveExtendedLegacyTexture(pub, namespace, path) != null;
         }
         return false;
     }
@@ -1815,10 +1867,624 @@ public final class VirtualPackV2 {
     private static final class PublishedSlots {
         final Slot[] slots;
         final ConcurrentHashMap<String, byte[]> modelCache = new ConcurrentHashMap<String, byte[]>();
+        final ConcurrentHashMap<String, String> legacyTextureCache = new ConcurrentHashMap<String, String>();
+        final AtomicInteger legacyTextureResolves = new AtomicInteger();
 
         PublishedSlots(Slot[] slots) {
             this.slots = slots;
         }
+    }
+
+    int legacyTextureCacheSize() {
+        return publishedSlots.legacyTextureCache.size();
+    }
+
+    int legacyTextureResolveCount() {
+        return publishedSlots.legacyTextureResolves.get();
+    }
+
+    private boolean isExtendedLegacyTextureEnabled() {
+        return legacyPluralFallback && mcVersion == HostAbi.MC_1_7_10;
+    }
+
+    private static boolean isLegacyPluralTexturePng(String path) {
+        if (!path.endsWith(SFX_PNG)) {
+            return false;
+        }
+        if (path.startsWith(PFX_TEX_BLOCKS)) {
+            return path.length() > PFX_TEX_BLOCKS.length() + SFX_PNG.length();
+        }
+        if (path.startsWith(PFX_TEX_ITEMS)) {
+            return path.length() > PFX_TEX_ITEMS.length() + SFX_PNG.length();
+        }
+        return false;
+    }
+
+    private static boolean isLegacyPluralTextureMcmeta(String path) {
+        if (!path.endsWith(SFX_PNG_MCMETA)) {
+            return false;
+        }
+        if (path.startsWith(PFX_TEX_BLOCKS)) {
+            return path.length() > PFX_TEX_BLOCKS.length() + SFX_PNG_MCMETA.length();
+        }
+        if (path.startsWith(PFX_TEX_ITEMS)) {
+            return path.length() > PFX_TEX_ITEMS.length() + SFX_PNG_MCMETA.length();
+        }
+        return false;
+    }
+
+    private static String resolveLegacyTextureTargetKey(PublishedSlots pub, String namespace, String basePngPath) {
+        String direct = findDirectOrFlatLegacyTextureKey(pub.slots, namespace, basePngPath);
+        if (direct != null) {
+            return direct;
+        }
+        return resolveExtendedLegacyTexture(pub, namespace, basePngPath);
+    }
+
+    private static String findDirectOrFlatLegacyTextureKey(Slot[] snap, String namespace, String basePngPath) {
+        String primaryKey = PFX_ASSETS + namespace + "/" + basePngPath;
+        byte[] primaryUtf8 = utf8(primaryKey);
+        long primaryHash = Xxh64.hash(primaryUtf8, 0, primaryUtf8.length, 0L);
+        String colonKey = namespace + ":" + basePngPath;
+        byte[] colonUtf8 = utf8(colonKey);
+        long colonHash = Xxh64.hash(colonUtf8, 0, colonUtf8.length, 0L);
+        String mapped = mapLegacyTexturePath(basePngPath);
+        String mappedKey = null;
+        byte[] mappedUtf8 = null;
+        long mappedHash = 0L;
+        String mappedColonKey = null;
+        byte[] mappedColonUtf8 = null;
+        long mappedColonHash = 0L;
+        if (mapped != null) {
+            mappedKey = PFX_ASSETS + namespace + "/" + mapped;
+            mappedUtf8 = utf8(mappedKey);
+            mappedHash = Xxh64.hash(mappedUtf8, 0, mappedUtf8.length, 0L);
+            mappedColonKey = namespace + ":" + mapped;
+            mappedColonUtf8 = utf8(mappedColonKey);
+            mappedColonHash = Xxh64.hash(mappedColonUtf8, 0, mappedColonUtf8.length, 0L);
+        }
+        for (int i = 0; i < MAX_SLOTS; i++) {
+            Slot s = snap[i];
+            if (s == null || s.count == 0) {
+                continue;
+            }
+            if (s.contains(primaryUtf8, primaryHash)) {
+                return primaryKey;
+            }
+            if (s.contains(colonUtf8, colonHash)) {
+                return colonKey;
+            }
+            if (mappedUtf8 != null) {
+                if (s.contains(mappedUtf8, mappedHash)) {
+                    return mappedKey;
+                }
+                if (s.contains(mappedColonUtf8, mappedColonHash)) {
+                    return mappedColonKey;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String resolveExtendedLegacyTexture(PublishedSlots pub, String namespace, String basePngPath) {
+        String cacheKey = namespace + ":" + basePngPath;
+        ConcurrentHashMap<String, String> cache = pub.legacyTextureCache;
+        String cached = cache.get(cacheKey);
+        if (cached != null) {
+            return cached.isEmpty() ? null : cached;
+        }
+        pub.legacyTextureResolves.incrementAndGet();
+        String resolved = computeExtendedLegacyTexture(pub, namespace, basePngPath);
+        String stored = resolved != null ? resolved : LEGACY_TEX_MISS;
+        if (cache.size() < MAX_LEGACY_TEX_CACHE_ENTRIES) {
+            String prev = cache.putIfAbsent(cacheKey, stored);
+            if (prev != null) {
+                return prev.isEmpty() ? null : prev;
+            }
+        }
+        return resolved;
+    }
+
+    private static String computeExtendedLegacyTexture(PublishedSlots pub, String ns, String basePngPath) {
+        boolean isBlock;
+        String id;
+        if (basePngPath.startsWith(PFX_TEX_BLOCKS)) {
+            isBlock = true;
+            id = basePngPath.substring(PFX_TEX_BLOCKS.length(), basePngPath.length() - SFX_PNG.length());
+        } else if (basePngPath.startsWith(PFX_TEX_ITEMS)) {
+            isBlock = false;
+            id = basePngPath.substring(PFX_TEX_ITEMS.length(), basePngPath.length() - SFX_PNG.length());
+        } else {
+            return null;
+        }
+        if (id.isEmpty() || !isSafePath(id)) {
+            return null;
+        }
+        int[] budget = new int[] { MAX_LEGACY_MODEL_VISITS };
+        if (isBlock) {
+            return resolveLegacyBlockTexture(pub, ns, id, true, budget);
+        }
+        // Step 1 for items: models/item/<id>.json (and marrow_fallback/item/<id>.json).
+        String hit = resolveLegacyTextureFromModel(pub, ns, "item/" + id, 0, new HashSet<String>(), budget);
+        if (hit != null) {
+            return hit;
+        }
+        // Step 4: cross-folder fallback for block-items.
+        String blockBasePath = PFX_TEX_BLOCKS + id + SFX_PNG;
+        hit = findDirectOrFlatLegacyTextureKey(pub.slots, ns, blockBasePath);
+        if (hit != null) {
+            return hit;
+        }
+        return resolveLegacyBlockTexture(pub, ns, id, false, budget);
+    }
+
+    private static String resolveLegacyBlockTexture(
+        PublishedSlots pub,
+        String ns,
+        String id,
+        boolean allowItemModelFallback,
+        int[] budget
+    ) {
+        // Step 1: model JSON lookup (with marrow_fallback variant and parent chain up to depth 6).
+        String hit = resolveLegacyTextureFromModel(pub, ns, "block/" + id, 0, new HashSet<String>(), budget);
+        if (hit != null) {
+            return hit;
+        }
+        // Step 2: blockstate JSON lookup (variants, then multipart).
+        hit = resolveLegacyTextureFromBlockstate(pub, ns, id, budget);
+        if (hit != null) {
+            return hit;
+        }
+        // Step 3: nested directory probes and 16 canonical dyed <color>_<family> prefixes.
+        hit = probeLegacyNestedBlockTexture(pub.slots, ns, id);
+        if (hit != null) {
+            return hit;
+        }
+        // For blocks whose block model is empty/deferred (such as builtin/entity or nothing),
+        // consult models/item/<id>.json when a block model entry exists.
+        if (allowItemModelFallback
+            && (findCanonicalAssetKey(pub.slots, ns, PFX_MODELS + "block/" + id + SFX_JSON) != null
+                || findCanonicalAssetKey(pub.slots, ns, PFX_BLOCKSTATES + id + SFX_JSON) != null)) {
+            return resolveLegacyTextureFromModel(pub, ns, "item/" + id, 0, new HashSet<String>(), budget);
+        }
+        return null;
+    }
+
+    private static String resolveLegacyTextureFromBlockstate(
+        PublishedSlots pub,
+        String ns,
+        String id,
+        int[] budget
+    ) {
+        if (budget[0] <= 0) {
+            return null;
+        }
+        byte[] raw = lookupCanonicalAcrossSlots(
+            pub.slots,
+            PFX_ASSETS + ns + "/",
+            ns + ":",
+            PFX_BLOCKSTATES + id + SFX_JSON
+        );
+        if (raw == null || raw.length == 0) {
+            return null;
+        }
+        budget[0]--;
+        JsonObj bs = parseJsonObj(raw);
+        if (bs == null) {
+            return null;
+        }
+        LinkedHashSet<String> modelRefs = new LinkedHashSet<String>();
+        JsonObj variants = bs.getObject("variants");
+        if (variants != null) {
+            for (JsonVal v : variants.fields.values()) {
+                collectBlockstateModelRefs(v, modelRefs);
+                if (modelRefs.size() >= MAX_LEGACY_BLOCKSTATE_MODELS) {
+                    break;
+                }
+            }
+        }
+        if (modelRefs.size() < MAX_LEGACY_BLOCKSTATE_MODELS) {
+            JsonArr multipart = bs.getArray("multipart");
+            if (multipart != null) {
+                for (int i = 0; i < multipart.items.size() && modelRefs.size() < MAX_LEGACY_BLOCKSTATE_MODELS; i++) {
+                    JsonVal part = multipart.items.get(i);
+                    if (part instanceof JsonObj) {
+                        collectBlockstateModelRefs(((JsonObj) part).get("apply"), modelRefs);
+                    }
+                }
+            }
+        }
+        for (String ref : modelRefs) {
+            if (budget[0] <= 0) {
+                break;
+            }
+            String hit = resolveLegacyTextureFromModelRef(pub, ref, 0, new HashSet<String>(), budget);
+            if (hit != null) {
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    private static void collectBlockstateModelRefs(JsonVal val, Set<String> out) {
+        if (val == null || out.size() >= MAX_LEGACY_BLOCKSTATE_MODELS) {
+            return;
+        }
+        if (val instanceof JsonObj) {
+            String model = ((JsonObj) val).getString("model");
+            if (model != null && !model.isEmpty()) {
+                out.add(model);
+            }
+        } else if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            for (int i = 0; i < arr.items.size() && out.size() < MAX_LEGACY_BLOCKSTATE_MODELS; i++) {
+                JsonVal item = arr.items.get(i);
+                if (item instanceof JsonObj) {
+                    String model = ((JsonObj) item).getString("model");
+                    if (model != null && !model.isEmpty()) {
+                        out.add(model);
+                    }
+                }
+            }
+        }
+    }
+
+    private static String resolveLegacyTextureFromModelRef(
+        PublishedSlots pub,
+        String ref,
+        int depth,
+        Set<String> visiting,
+        int[] budget
+    ) {
+        if (ref == null || ref.isEmpty()) {
+            return null;
+        }
+        int colon = ref.indexOf(':');
+        String ns = colon < 0 ? NS_MINECRAFT : ref.substring(0, colon);
+        String sub = colon < 0 ? ref : ref.substring(colon + 1);
+        return resolveLegacyTextureFromModel(pub, ns, sub, depth, visiting, budget);
+    }
+
+    private static String resolveLegacyTextureFromModel(
+        PublishedSlots pub,
+        String ns,
+        String modelSub,
+        int depth,
+        Set<String> visiting,
+        int[] budget
+    ) {
+        if (depth > MAX_LEGACY_MODEL_DEPTH || budget[0] <= 0 || !isSafeNamespace(ns) || !isSafePath(modelSub)) {
+            return null;
+        }
+        String hit = resolveLegacyTextureFromModelPath(
+            pub, ns, PFX_MODELS + modelSub + SFX_JSON, depth, visiting, budget
+        );
+        if (hit != null) {
+            return hit;
+        }
+        if (!modelSub.startsWith("marrow_fallback/") && budget[0] > 0) {
+            return resolveLegacyTextureFromModelPath(
+                pub, ns, PFX_MODELS_FALLBACK + modelSub + SFX_JSON, depth, visiting, budget
+            );
+        }
+        return null;
+    }
+
+    private static String resolveLegacyTextureFromModelPath(
+        PublishedSlots pub,
+        String ns,
+        String modelPath,
+        int depth,
+        Set<String> visiting,
+        int[] budget
+    ) {
+        if (depth > MAX_LEGACY_MODEL_DEPTH || budget[0] <= 0) {
+            return null;
+        }
+        String visitKey = ns + ":" + modelPath;
+        if (!visiting.add(visitKey)) {
+            return null;
+        }
+        try {
+            byte[] raw = lookupCanonicalAcrossSlots(pub.slots, PFX_ASSETS + ns + "/", ns + ":", modelPath);
+            if (raw == null || raw.length == 0) {
+                return null;
+            }
+            budget[0]--;
+            byte[] effective = maybeNormalizeClientModel(pub.slots, pub.modelCache, ns, modelPath, raw);
+            JsonObj parsed = parseJsonObj(effective);
+            if (parsed != null) {
+                String hit = resolveLegacyTextureFromModelObj(pub, parsed, depth, visiting, budget);
+                if (hit != null) {
+                    return hit;
+                }
+            }
+            if (effective != raw && budget[0] > 0) {
+                JsonObj rawParsed = parseJsonObj(raw);
+                if (rawParsed != null) {
+                    return resolveLegacyTextureFromModelObj(pub, rawParsed, depth, visiting, budget);
+                }
+            }
+            return null;
+        } finally {
+            visiting.remove(visitKey);
+        }
+    }
+
+    private static JsonObj parseJsonObj(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return null;
+        }
+        String text = decodeStrictUtf8(bytes);
+        if (text == null) {
+            return null;
+        }
+        JsonVal val = new StrictJsonParser(text, MAX_MODEL_JSON_DEPTH).parse();
+        return val instanceof JsonObj ? (JsonObj) val : null;
+    }
+
+    private static final class LegacyModelNode {
+        final JsonObj obj;
+        final int depth;
+
+        LegacyModelNode(JsonObj obj, int depth) {
+            this.obj = obj;
+            this.depth = depth;
+        }
+    }
+
+    private static String resolveLegacyTextureFromModelObj(
+        PublishedSlots pub,
+        JsonObj root,
+        int depth,
+        Set<String> visiting,
+        int[] budget
+    ) {
+        List<LegacyModelNode> chain = new ArrayList<LegacyModelNode>(MAX_LEGACY_MODEL_DEPTH + 1);
+        LinkedHashMap<String, String> mergedTex = new LinkedHashMap<String, String>();
+        collectLegacyParentChain(pub, root, depth, visiting, budget, chain, mergedTex);
+        String hit = pickBestLegacyTexture(pub.slots, mergedTex);
+        if (hit != null) {
+            return hit;
+        }
+        for (int i = chain.size() - 1; i >= 0 && budget[0] > 0; i--) {
+            LegacyModelNode node = chain.get(i);
+            if (node.depth >= MAX_LEGACY_MODEL_DEPTH) {
+                continue;
+            }
+            hit = resolveLegacyTextureFromSubModels(pub, node.obj, node.depth + 1, visiting, budget);
+            if (hit != null) {
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    private static void collectLegacyParentChain(
+        PublishedSlots pub,
+        JsonObj obj,
+        int depth,
+        Set<String> visiting,
+        int[] budget,
+        List<LegacyModelNode> chain,
+        LinkedHashMap<String, String> mergedTex
+    ) {
+        String parent = obj.getString("parent");
+        if (parent != null && !parent.isEmpty() && depth < MAX_LEGACY_MODEL_DEPTH && budget[0] > 0) {
+            int colon = parent.indexOf(':');
+            String pNs = colon < 0 ? NS_MINECRAFT : parent.substring(0, colon);
+            String pSub = colon < 0 ? parent : parent.substring(colon + 1);
+            if (isSafeNamespace(pNs) && isSafePath(pSub)) {
+                String pPath = PFX_MODELS + pSub + SFX_JSON;
+                byte[] pRaw = lookupCanonicalAcrossSlots(pub.slots, PFX_ASSETS + pNs + "/", pNs + ":", pPath);
+                if ((pRaw == null || pRaw.length == 0) && !pSub.startsWith("marrow_fallback/")) {
+                    pPath = PFX_MODELS_FALLBACK + pSub + SFX_JSON;
+                    pRaw = lookupCanonicalAcrossSlots(pub.slots, PFX_ASSETS + pNs + "/", pNs + ":", pPath);
+                }
+                if (pRaw != null && pRaw.length > 0) {
+                    String visitKey = pNs + ":" + pPath;
+                    if (visiting.add(visitKey)) {
+                        try {
+                            budget[0]--;
+                            byte[] pEff = maybeNormalizeClientModel(pub.slots, pub.modelCache, pNs, pPath, pRaw);
+                            JsonObj pObj = parseJsonObj(pEff);
+                            if (pObj == null && pEff != pRaw) {
+                                pObj = parseJsonObj(pRaw);
+                            }
+                            if (pObj != null) {
+                                collectLegacyParentChain(pub, pObj, depth + 1, visiting, budget, chain, mergedTex);
+                            }
+                        } finally {
+                            visiting.remove(visitKey);
+                        }
+                    }
+                }
+            }
+        }
+        JsonObj texObj = obj.getObject("textures");
+        if (texObj != null) {
+            mergedTex.putAll(extractTextures(texObj));
+        }
+        chain.add(new LegacyModelNode(obj, depth));
+    }
+
+    private static String resolveLegacyTextureFromSubModels(
+        PublishedSlots pub,
+        JsonObj obj,
+        int nextDepth,
+        Set<String> visiting,
+        int[] budget
+    ) {
+        if (nextDepth > MAX_LEGACY_MODEL_DEPTH || budget[0] <= 0) {
+            return null;
+        }
+        JsonObj children = obj.getObject("children");
+        if (children != null) {
+            for (JsonVal v : children.fields.values()) {
+                if (budget[0] <= 0) {
+                    return null;
+                }
+                if (v instanceof JsonObj) {
+                    String hit = resolveLegacyTextureFromModelObj(pub, (JsonObj) v, nextDepth, visiting, budget);
+                    if (hit != null) {
+                        return hit;
+                    }
+                }
+            }
+        }
+        String[] branchKeys = { "else", "model", "if" };
+        for (int i = 0; i < branchKeys.length && budget[0] > 0; i++) {
+            JsonVal v = obj.get(branchKeys[i]);
+            if (v instanceof JsonObj) {
+                String hit = resolveLegacyTextureFromModelObj(pub, (JsonObj) v, nextDepth, visiting, budget);
+                if (hit != null) {
+                    return hit;
+                }
+            } else if (v instanceof JsonStr) {
+                String hit = resolveLegacyTextureFromModelRef(pub, ((JsonStr) v).value, nextDepth, visiting, budget);
+                if (hit != null) {
+                    return hit;
+                }
+            }
+        }
+        JsonObj perspectives = obj.getObject("perspectives");
+        if (perspectives != null && budget[0] > 0) {
+            JsonObj gui = perspectives.getObject("gui");
+            if (gui != null) {
+                String hit = resolveLegacyTextureFromModelObj(pub, gui, nextDepth, visiting, budget);
+                if (hit != null) {
+                    return hit;
+                }
+            }
+            for (Map.Entry<String, JsonVal> e : perspectives.fields.entrySet()) {
+                if (budget[0] <= 0) {
+                    return null;
+                }
+                if (!"gui".equals(e.getKey()) && e.getValue() instanceof JsonObj) {
+                    String hit = resolveLegacyTextureFromModelObj(pub, (JsonObj) e.getValue(), nextDepth, visiting, budget);
+                    if (hit != null) {
+                        return hit;
+                    }
+                }
+            }
+        }
+        JsonArr overrides = obj.getArray("overrides");
+        if (overrides != null) {
+            for (int i = 0; i < overrides.items.size() && budget[0] > 0; i++) {
+                JsonVal v = overrides.items.get(i);
+                if (v instanceof JsonObj) {
+                    String modelRef = ((JsonObj) v).getString("model");
+                    if (modelRef != null && !modelRef.isEmpty()) {
+                        String hit = resolveLegacyTextureFromModelRef(pub, modelRef, nextDepth, visiting, budget);
+                        if (hit != null) {
+                            return hit;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String pickBestLegacyTexture(Slot[] snap, Map<String, String> mergedTex) {
+        if (mergedTex.isEmpty()) {
+            return null;
+        }
+        for (int i = 0; i < LEGACY_TEXTURE_PRIORITY.length; i++) {
+            String ref = resolveConcreteTexture(mergedTex, LEGACY_TEXTURE_PRIORITY[i]);
+            String hit = resolveTextureRefInVfs(snap, ref);
+            if (hit != null) {
+                return hit;
+            }
+        }
+        for (String key : mergedTex.keySet()) {
+            String ref = resolveConcreteTexture(mergedTex, key);
+            String hit = resolveTextureRefInVfs(snap, ref);
+            if (hit != null) {
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    private static String resolveTextureRefInVfs(Slot[] snap, String ref) {
+        if (ref == null || ref.isEmpty()) {
+            return null;
+        }
+        int colon = ref.indexOf(':');
+        String ns = colon < 0 ? NS_MINECRAFT : ref.substring(0, colon);
+        String sub = colon < 0 ? ref : ref.substring(colon + 1);
+        if (!isSafeNamespace(ns) || !isSafePath(sub)) {
+            return null;
+        }
+        return findCanonicalAssetKey(snap, ns, PFX_TEXTURES + sub + SFX_PNG);
+    }
+
+    private static String probeLegacyNestedBlockTexture(Slot[] snap, String ns, String id) {
+        String basePrefix = PFX_TEX_BLOCK + id + "/";
+        for (int i = 0; i < LEGACY_NESTED_BLOCK_PROBES.length; i++) {
+            String hit = findCanonicalAssetKey(snap, ns, basePrefix + LEGACY_NESTED_BLOCK_PROBES[i] + SFX_PNG);
+            if (hit != null) {
+                return hit;
+            }
+        }
+        for (int i = 0; i < CANONICAL_DYE_PREFIXES.length; i++) {
+            String dye = CANONICAL_DYE_PREFIXES[i];
+            int pfxLen = dye.length();
+            if (id.length() > pfxLen + 1 && id.startsWith(dye) && id.charAt(pfxLen) == '_') {
+                String family = id.substring(pfxLen + 1);
+                if (!isSafePath(family)) {
+                    break;
+                }
+                String famPrefix = PFX_TEX_BLOCK + family + "/";
+                String hit = findCanonicalAssetKey(snap, ns, famPrefix + dye + SFX_PNG);
+                if (hit != null) {
+                    return hit;
+                }
+                for (int j = 0; j < LEGACY_DYED_FAMILY_FALLBACKS.length; j++) {
+                    hit = findCanonicalAssetKey(snap, ns, famPrefix + LEGACY_DYED_FAMILY_FALLBACKS[j] + SFX_PNG);
+                    if (hit != null) {
+                        return hit;
+                    }
+                }
+                break;
+            }
+        }
+        return null;
+    }
+
+    private static String findCanonicalAssetKey(Slot[] snap, String ns, String rel) {
+        String dirKey = PFX_ASSETS + ns + "/" + rel;
+        byte[] dirUtf8 = utf8(dirKey);
+        long dirHash = Xxh64.hash(dirUtf8, 0, dirUtf8.length, 0L);
+        String colonKey = ns + ":" + rel;
+        byte[] colonUtf8 = utf8(colonKey);
+        long colonHash = Xxh64.hash(colonUtf8, 0, colonUtf8.length, 0L);
+        for (int i = 0; i < MAX_SLOTS; i++) {
+            Slot s = snap[i];
+            if (s == null || s.count == 0) {
+                continue;
+            }
+            if (s.contains(dirUtf8, dirHash)) {
+                return dirKey;
+            }
+            if (s.contains(colonUtf8, colonHash)) {
+                return colonKey;
+            }
+        }
+        return null;
+    }
+
+    private static boolean containsExactAcrossSlots(Slot[] snap, String key) {
+        byte[] keyUtf8 = utf8(key);
+        long keyHash = Xxh64.hash(keyUtf8, 0, keyUtf8.length, 0L);
+        for (int i = 0; i < MAX_SLOTS; i++) {
+            Slot s = snap[i];
+            if (s != null && s.count != 0 && s.contains(keyUtf8, keyHash)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static byte[] maybeNormalizeClientModel(
