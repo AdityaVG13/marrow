@@ -494,6 +494,11 @@ public final class HostCoreAgent {
             return lowerer.cacheKey(internalName, headless);
         }
 
+        /** Returns the stage-, version-, mode-, and loader-scoped {@link TransformCache} key for {@code internalName}. */
+        public String cacheKey(ClassLoader loader, String internalName) {
+            return lowerer.cacheKey(loader, internalName, headless);
+        }
+
         /** Returns the compiled {@link McptLowerer} backing this transformer. */
         public McptLowerer lowerer() {
             return lowerer;
@@ -544,20 +549,21 @@ public final class HostCoreAgent {
                 return null;
             }
             boolean targeted = lowerer.targetsClass(className);
-            String cacheKey = cacheKey(className);
+            String cacheKey = lowerer.cacheKey(loader, className, headless);
             try {
                 byte[] patched;
                 if (targeted) {
                     if (cache != null) {
                         byte[] cached = cache.get(cacheKey, classfileBuffer);
                         if (cached != null) {
+                            lowerer.recordVerifiedRendererType(loader, className, cached);
                             transformedCount.incrementAndGet();
                             return cached;
                         }
                     }
-                    patched = lowerer.transform(className, classfileBuffer);
+                    patched = lowerer.transform(loader, className, classfileBuffer);
                 } else {
-                    McptLowerer.ClassPlan plan = lowerer.lower(className, classfileBuffer);
+                    McptLowerer.ClassPlan plan = lowerer.lower(loader, className, classfileBuffer);
                     if (plan.isEmpty()) {
                         return null;
                     }
@@ -727,6 +733,9 @@ public final class HostCoreAgent {
         private static volatile HostCoreRuntime activeRuntime;
         private static volatile CoreClassTransformer activeTransformer;
         private static volatile ClassFileTransformer activeAdapterTransformer;
+        private static volatile ClassFileTransformer activeDefaultAttributesTransformer;
+        private static volatile com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper activeDefaultAttributesWrapper;
+        private static volatile com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper activePreviousDefaultAttributesWrapper;
         private static volatile Object activeAdapter;
         private static volatile Runnable activeShutdownTask;
         private static volatile Thread activeShutdownHook;
@@ -747,6 +756,11 @@ public final class HostCoreAgent {
         /** Returns the version-specific adapter transformer, or {@code null} when none is active. */
         public static ClassFileTransformer activeAdapterTransformer() {
             return activeAdapterTransformer;
+        }
+
+        /** Returns the eager {@code DefaultAttributes} transformer, or {@code null} when none is active. */
+        public static ClassFileTransformer activeDefaultAttributesTransformer() {
+            return activeDefaultAttributesTransformer;
         }
 
         /** Returns the active version-specific Minecraft adapter, or {@code null} when using the base bridge adapter. */
@@ -775,6 +789,9 @@ public final class HostCoreAgent {
             boolean installed = false;
             ClassFileTransformer registeredAdapterTx = null;
             CoreClassTransformer registeredCoreTx = null;
+            ClassFileTransformer registeredDefaultAttrsTx = null;
+            com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper installedDefaultAttrsWrapper = null;
+            com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper previousDefaultAttrsWrapper = null;
             Runnable adapterCleanup = null;
             try {
             String strictProp = option("marrow.abi.strict", parsedArgs, "abi_strict");
@@ -872,6 +889,13 @@ public final class HostCoreAgent {
                 }
                 inst.addTransformer(transformer, false);
                 registeredCoreTx = transformer;
+                if (hasDefaultAttributesMapping(runtime.symbolTable())) {
+                    previousDefaultAttrsWrapper = com.marrow.bridge.MarrowBridge.defaultAttributesWrapper;
+                    registeredDefaultAttrsTx = ProxyEntityFactory.installDefaultAttributesTransformer(
+                        inst, runtime.symbolTable()
+                    );
+                    installedDefaultAttrsWrapper = com.marrow.bridge.MarrowBridge.defaultAttributesWrapper;
+                }
                 final com.marrow.bridge.VesselRuntime.TerrainDrawHandler terrain21 =
                     new com.marrow.bridge.VesselRuntime.TerrainDrawHandler() {
                         @Override
@@ -989,6 +1013,13 @@ public final class HostCoreAgent {
                 registeredAdapterTx = adapterTransformer;
                 inst.addTransformer(transformer, false);
                 registeredCoreTx = transformer;
+                if (hasDefaultAttributesMapping(runtime.symbolTable())) {
+                    previousDefaultAttrsWrapper = com.marrow.bridge.MarrowBridge.defaultAttributesWrapper;
+                    registeredDefaultAttrsTx = ProxyEntityFactory.installDefaultAttributesTransformer(
+                        inst, runtime.symbolTable()
+                    );
+                    installedDefaultAttrsWrapper = com.marrow.bridge.MarrowBridge.defaultAttributesWrapper;
+                }
                 com.marrow.bridge.VesselRuntime.terrainDrawHandler = terrain26;
                 adapter = adapter26;
             } else if (mcVersion == HostAbi.MC_1_7_10) {
@@ -1100,6 +1131,9 @@ public final class HostCoreAgent {
             activeRuntime = runtime;
             activeTransformer = transformer;
             activeAdapterTransformer = adapterTransformer;
+            activeDefaultAttributesTransformer = registeredDefaultAttrsTx;
+            activeDefaultAttributesWrapper = installedDefaultAttrsWrapper;
+            activePreviousDefaultAttributesWrapper = previousDefaultAttrsWrapper;
             activeAdapter = adapter;
             activeShutdownTask = shutdownTask;
             activeInstrumentation = inst;
@@ -1126,6 +1160,10 @@ public final class HostCoreAgent {
                     clearActiveIfMatching(runtime);
                     removeTransformerSafely(inst, registeredAdapterTx);
                     removeTransformerSafely(inst, registeredCoreTx);
+                    removeTransformerSafely(inst, registeredDefaultAttrsTx);
+                    restoreDefaultAttributesWrapperIfOwned(
+                        installedDefaultAttrsWrapper, previousDefaultAttrsWrapper
+                    );
                     if (adapterCleanup != null) {
                         try {
                             adapterCleanup.run();
@@ -1145,6 +1183,27 @@ public final class HostCoreAgent {
                         }
                     }
                 }
+            }
+        }
+
+        private static boolean hasDefaultAttributesMapping(SymbolTable sym) {
+            if (sym == null) {
+                return false;
+            }
+            String mapped = sym.findClass(ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES);
+            SymbolTable.Entry suppliers = sym.findField(ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS");
+            return mapped != null && !mapped.isEmpty()
+                && suppliers != null && !suppliers.name().isEmpty();
+        }
+
+        private static void restoreDefaultAttributesWrapperIfOwned(
+            com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper installed,
+            com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper previous
+        ) {
+            if (installed != null
+                    && installed != previous
+                    && com.marrow.bridge.MarrowBridge.defaultAttributesWrapper == installed) {
+                com.marrow.bridge.MarrowBridge.setDefaultAttributesWrapper(previous);
             }
         }
 
@@ -1229,6 +1288,9 @@ public final class HostCoreAgent {
                 activeRuntime = null;
                 activeTransformer = null;
                 activeAdapterTransformer = null;
+                activeDefaultAttributesTransformer = null;
+                activeDefaultAttributesWrapper = null;
+                activePreviousDefaultAttributesWrapper = null;
                 activeAdapter = null;
                 activeShutdownTask = null;
                 activeShutdownHook = null;
@@ -1243,9 +1305,17 @@ public final class HostCoreAgent {
             Instrumentation inst = activeInstrumentation;
             ClassFileTransformer adapterTx = activeAdapterTransformer;
             CoreClassTransformer coreTx = activeTransformer;
+            ClassFileTransformer defaultAttrsTx = activeDefaultAttributesTransformer;
+            com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper installedWrapper =
+                activeDefaultAttributesWrapper;
+            com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper previousWrapper =
+                activePreviousDefaultAttributesWrapper;
             activeRuntime = null;
             activeTransformer = null;
             activeAdapterTransformer = null;
+            activeDefaultAttributesTransformer = null;
+            activeDefaultAttributesWrapper = null;
+            activePreviousDefaultAttributesWrapper = null;
             activeAdapter = null;
             activeShutdownTask = null;
             activeShutdownHook = null;
@@ -1264,7 +1334,11 @@ public final class HostCoreAgent {
                 if (coreTx != null) {
                     inst.removeTransformer(coreTx);
                 }
+                if (defaultAttrsTx != null) {
+                    inst.removeTransformer(defaultAttrsTx);
+                }
             }
+            restoreDefaultAttributesWrapperIfOwned(installedWrapper, previousWrapper);
             if (task != null) {
                 task.run();
             }

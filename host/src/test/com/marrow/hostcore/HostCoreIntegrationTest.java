@@ -105,6 +105,8 @@ public final class HostCoreIntegrationTest {
             testConcurrentDualDomainRings(tmpRoot);
             testAgentSelfTest();
             testAgentBootInstall17AndShutdown(tmpRoot);
+            testAgentBootDefaultAttributesTransformer(tmpRoot);
+            testCoreClassTransformerLoaderIsolation(tmpRoot);
             testClientTickPollControlGating(tmpRoot);
             testEnsureServerInitializedAndContentLoaded(tmpRoot);
             testHostFlagsAndCapsComposition(tmpRoot);
@@ -935,6 +937,460 @@ public final class HostCoreIntegrationTest {
         check(HostCoreAgent.Boot.activeAdapterTransformer() == null, "activeAdapterTransformer cleared on shutdown");
         check(removed.contains(adapterTx) && removed.contains(coreTx), "transformers removed on shutdown");
         HostCoreAgent.Boot.shutdown();
+    }
+
+    /** Synthetic {@code DefaultAttributes} holder with a {@code static final} immutable map. */
+    public static final class FakeEagerDefaultAttributes {
+        public static final Map<Object, Object> SUPPLIERS =
+            Collections.<Object, Object>singletonMap("vanilla:pig", "pig_attrs");
+    }
+
+    private static byte[] buildEmptyRcClass(String internalName, boolean withStaticEpochField) {
+        ProxyBlockFactory.ClassWriter8 cw = new ProxyBlockFactory.ClassWriter8(
+            internalName, "java/lang/Object", null, 0x0021
+        );
+        if (withStaticEpochField) {
+            cw.addField(0x0009, "marrow$rendererEpoch", "I");
+        }
+        new ProxyBlockFactory.CodeBuilder8(cw, 0x0001, "<init>", "()V")
+            .aload(0)
+            .invokespecial("java/lang/Object", "<init>", "()V")
+            .vreturn()
+            .finish();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildRcDispatcherClass(
+        String internalName, String argInternal, String typeInternal, String retInternal
+    ) throws IOException {
+        ProxyBlockFactory.ClassWriter8 cw = new ProxyBlockFactory.ClassWriter8(
+            internalName, "java/lang/Object", null, 0x0021
+        );
+        cw.addField(0x0002, "renderers", "Ljava/util/Map;");
+        int mf = cw.cpMemberRef(9, internalName, "renderers", "Ljava/util/Map;");
+        int getTypeMr = cw.cpMemberRef(10, argInternal, "getType", "()L" + typeInternal + ";");
+        int mapGetImr = cw.cpMemberRef(11, "java/util/Map", "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+        int retCls = cw.cpClass(retInternal);
+        int nameIdx = cw.cpUtf8("getRenderer");
+        int descIdx = cw.cpUtf8("(L" + argInternal + ";)L" + retInternal + ";");
+        int codeAttrIdx = cw.cpUtf8("Code");
+        new ProxyBlockFactory.CodeBuilder8(cw, 0x0001, "<init>", "(Ljava/util/Map;)V")
+            .aload(0)
+            .invokespecial("java/lang/Object", "<init>", "()V")
+            .aload(0)
+            .aload(1)
+            .putfield(internalName, "renderers", "Ljava/util/Map;")
+            .vreturn()
+            .finish();
+        // aload_0; getfield mf; aload_1; invokevirtual getType; invokeinterface Map.get 2 0; checkcast ret; areturn
+        byte[] code = new byte[] {
+            0x2A,
+            (byte) 0xB4, (byte) (mf >>> 8), (byte) mf,
+            0x2B,
+            (byte) 0xB6, (byte) (getTypeMr >>> 8), (byte) getTypeMr,
+            (byte) 0xB9, (byte) (mapGetImr >>> 8), (byte) mapGetImr, 2, 0,
+            (byte) 0xC0, (byte) (retCls >>> 8), (byte) retCls,
+            (byte) 0xB0
+        };
+        ByteArrayOutputStream rec = new ByteArrayOutputStream();
+        DataOutputStream d = new DataOutputStream(rec);
+        d.writeShort(0x0001);
+        d.writeShort(nameIdx);
+        d.writeShort(descIdx);
+        d.writeShort(1);
+        d.writeShort(codeAttrIdx);
+        d.writeInt(12 + code.length);
+        d.writeShort(2);
+        d.writeShort(2);
+        d.writeInt(code.length);
+        d.write(code);
+        d.writeShort(0);
+        d.writeShort(0);
+        d.flush();
+        cw.finishMethod(rec.toByteArray());
+        return cw.toByteArray();
+    }
+
+    private static byte[] readOwnClassBytes(Class<?> cls) throws IOException {
+        String resource = cls.getName().replace('.', '/') + ".class";
+        InputStream in = cls.getClassLoader().getResourceAsStream(resource);
+        if (in == null) {
+            throw new IOException("Missing class resource: " + resource);
+        }
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } finally {
+            in.close();
+        }
+    }
+
+    private static Instrumentation recordingInstrumentation(
+        final List<ClassFileTransformer> added,
+        final List<ClassFileTransformer> removed,
+        final int failAtAddIndex
+    ) {
+        return (Instrumentation) Proxy.newProxyInstance(
+            Instrumentation.class.getClassLoader(),
+            new Class<?>[] { Instrumentation.class },
+            new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String name = method.getName();
+                    if ("addTransformer".equals(name) && args != null && args.length >= 1) {
+                        if (failAtAddIndex >= 0 && added.size() == failAtAddIndex) {
+                            throw new IllegalStateException("injected addTransformer failure at " + failAtAddIndex);
+                        }
+                        added.add((ClassFileTransformer) args[0]);
+                        return null;
+                    }
+                    if ("removeTransformer".equals(name) && args != null && args.length == 1) {
+                        removed.add((ClassFileTransformer) args[0]);
+                        return Boolean.TRUE;
+                    }
+                    Class<?> ret = method.getReturnType();
+                    if (ret == boolean.class) {
+                        return Boolean.FALSE;
+                    }
+                    if (ret == int.class) {
+                        return Integer.valueOf(0);
+                    }
+                    if (ret == long.class) {
+                        return Long.valueOf(0L);
+                    }
+                    return null;
+                }
+            }
+        );
+    }
+
+    private static void testAgentBootDefaultAttributesTransformer(Path tmp) throws Exception {
+        ClassLoader parent = HostCoreIntegrationTest.class.getClassLoader();
+        String fakeInternal = FakeEagerDefaultAttributes.class.getName().replace('.', '/');
+        String fakeBinary = FakeEagerDefaultAttributes.class.getName();
+        byte[] fakeRaw = readOwnClassBytes(FakeEagerDefaultAttributes.class);
+
+        Path empty21Map = tmp.resolve("da-empty-21.mvmap");
+        Files.write(empty21Map, buildMvmapWithFields(
+            HostAbi.MC_1_21_1, new String[0][], new String[0][], new String[0][]
+        ));
+        Path classOnly21Map = tmp.resolve("da-class-only-21.mvmap");
+        Files.write(classOnly21Map, buildMvmapWithFields(
+            HostAbi.MC_1_21_1,
+            new String[][] { { ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, fakeInternal } },
+            new String[0][],
+            new String[0][]
+        ));
+        Path mapped21Map = tmp.resolve("da-mapped-21.mvmap");
+        Files.write(mapped21Map, buildMvmapWithFields(
+            HostAbi.MC_1_21_1,
+            new String[][] { { ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, fakeInternal } },
+            new String[][] { { ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS", "SUPPLIERS", "Ljava/util/Map;" } },
+            new String[0][]
+        ));
+        Path mapped26Map = tmp.resolve("da-mapped-26.mvmap");
+        Files.write(mapped26Map, buildMvmapWithFields(
+            HostAbi.MC_26_1_2,
+            new String[][] { { ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, fakeInternal } },
+            new String[][] { { ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS", "SUPPLIERS", "Ljava/util/Map;" } },
+            new String[0][]
+        ));
+        Path mapped17Map = tmp.resolve("da-mapped-17.mvmap");
+        Files.write(mapped17Map, buildMvmapWithFields(
+            HostAbi.MC_1_7_10,
+            new String[][] { { ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, fakeInternal } },
+            new String[][] { { ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS", "SUPPLIERS", "Ljava/util/Map;" } },
+            new String[0][]
+        ));
+
+        String[] managedProps = {
+            "marrow.mc", "marrow.headless", "marrow.server", "marrow.agent",
+            "marrow.dll", "marrow.clot", "marrow.mvmap", "marrow.mcpt", "marrow.cache_dir"
+        };
+        Map<String, String> savedProps = new LinkedHashMap<String, String>();
+        for (int i = 0; i < managedProps.length; i++) {
+            String key = managedProps[i];
+            savedProps.put(key, System.getProperty(key));
+            System.clearProperty(key);
+        }
+        MarrowBridge.DefaultAttributesWrapper savedWrapper = MarrowBridge.defaultAttributesWrapper;
+        final MarrowBridge.DefaultAttributesWrapper sentinelWrapper = new MarrowBridge.DefaultAttributesWrapper() {
+            @Override
+            public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
+                return vanillaSuppliers;
+            }
+        };
+
+        try {
+            // 1. 1.21.1 without DefaultAttributes mapped skips transformer installation.
+            HostCoreAgent.Boot.shutdown();
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            Path gameDir = tmp.resolve("da-game");
+            Files.createDirectories(gameDir);
+            List<ClassFileTransformer> added = new ArrayList<ClassFileTransformer>();
+            List<ClassFileTransformer> removed = new ArrayList<ClassFileTransformer>();
+            System.setProperty("marrow.mvmap", empty21Map.toAbsolutePath().toString());
+            HostCoreAgent.Boot.install(recordingInstrumentation(added, removed, -1), "mc=1.21.1,headless=true", null, gameDir);
+            check(HostCoreAgent.Boot.activeDefaultAttributesTransformer() == null,
+                "1.21.1 unmapped skips eager DefaultAttributes transformer");
+            check(MarrowBridge.defaultAttributesWrapper == null,
+                "1.21.1 unmapped leaves defaultAttributesWrapper null");
+            HostCoreAgent.Boot.shutdown();
+            check(removed.equals(added), "1.21.1 unmapped removes all transformers on shutdown");
+
+            // 2. 1.21.1 with class mapped but SUPPLIERS field absent skips transformer installation.
+            added.clear();
+            removed.clear();
+            System.setProperty("marrow.mvmap", classOnly21Map.toAbsolutePath().toString());
+            HostCoreAgent.Boot.install(recordingInstrumentation(added, removed, -1), "mc=1.21.1,headless=true", null, gameDir);
+            check(HostCoreAgent.Boot.activeDefaultAttributesTransformer() == null,
+                "1.21.1 missing SUPPLIERS field skips eager DefaultAttributes transformer");
+            HostCoreAgent.Boot.shutdown();
+            check(removed.equals(added), "1.21.1 class-only removes all transformers on shutdown");
+
+            // 3. 1.21.1 with DefaultAttributes and SUPPLIERS mapped installs eagerly and wraps before registerEntitiesModern.
+            added.clear();
+            removed.clear();
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            System.setProperty("marrow.mvmap", mapped21Map.toAbsolutePath().toString());
+            HostCoreAgent.Boot.install(recordingInstrumentation(added, removed, -1), "mc=1.21.1,headless=true", null, gameDir);
+            ClassFileTransformer daTx21 = HostCoreAgent.Boot.activeDefaultAttributesTransformer();
+            check(daTx21 != null, "1.21.1 mapped installs eager DefaultAttributes transformer");
+            check(added.contains(daTx21), "1.21.1 eager DefaultAttributes transformer registered on Instrumentation");
+            checkEq(2, added.size(), "1.21.1 mapped registers core and DefaultAttributes transformers");
+            check(added.get(1) == daTx21, "1.21.1 registers DefaultAttributes transformer after core transformer");
+            check(MarrowBridge.defaultAttributesWrapper != null, "1.21.1 installs bridge DefaultAttributes wrapper");
+            byte[] patched21 = daTx21.transform(parent, fakeInternal, null, null, fakeRaw);
+            check(patched21 != null, "1.21.1 eager transformer patches DefaultAttributes before registerEntitiesModern");
+            ProxyEntityFactory.stageDefaultAttributes(
+                Collections.<Object, Object>singletonMap("mod:slime_21", "slime_21_attrs")
+            );
+            Class<?> loaded21 = new ByteArrayClassLoader(parent).define(fakeBinary, patched21);
+            Map<?, ?> suppliers21 = (Map<?, ?>) loaded21.getField("SUPPLIERS").get(null);
+            checkEq("pig_attrs", suppliers21.get("vanilla:pig"), "1.21.1 wrapped SUPPLIERS keeps vanilla entry");
+            checkEq("slime_21_attrs", suppliers21.get("mod:slime_21"), "1.21.1 wrapped SUPPLIERS exposes staged entry");
+            HostCoreAgent.Boot.shutdown();
+            check(HostCoreAgent.Boot.activeDefaultAttributesTransformer() == null,
+                "1.21.1 clears activeDefaultAttributesTransformer on shutdown");
+            check(removed.equals(added), "1.21.1 mapped removes every transformer on shutdown (zero leaks)");
+            check(MarrowBridge.defaultAttributesWrapper == null,
+                "1.21.1 restores defaultAttributesWrapper to null on shutdown");
+
+            // 4. 26.1.2 default identity SymbolTable installs eager transformer and removes it on shutdown.
+            added.clear();
+            removed.clear();
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            System.clearProperty("marrow.mvmap");
+            HostCoreAgent.Boot.install(recordingInstrumentation(added, removed, -1), "mc=26.1.2,headless=true", null, gameDir);
+            ClassFileTransformer daTx26Id = HostCoreAgent.Boot.activeDefaultAttributesTransformer();
+            check(daTx26Id != null, "26.1.2 identity SymbolTable installs eager DefaultAttributes transformer");
+            checkEq(3, added.size(), "26.1.2 identity registers adapter, core, and DefaultAttributes transformers");
+            check(added.get(2) == daTx26Id, "26.1.2 registers DefaultAttributes transformer after core transformer");
+            HostCoreAgent.Boot.shutdown();
+            check(HostCoreAgent.Boot.activeDefaultAttributesTransformer() == null,
+                "26.1.2 identity clears activeDefaultAttributesTransformer on shutdown");
+            check(removed.equals(added), "26.1.2 identity removes every transformer on shutdown (zero leaks)");
+            check(MarrowBridge.defaultAttributesWrapper == null,
+                "26.1.2 identity restores defaultAttributesWrapper to null on shutdown");
+
+            // 5. 26.1.2 explicit MVMAP patches DefaultAttributes eagerly before registerEntitiesModern.
+            added.clear();
+            removed.clear();
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            System.setProperty("marrow.mvmap", mapped26Map.toAbsolutePath().toString());
+            HostCoreAgent.Boot.install(recordingInstrumentation(added, removed, -1), "mc=26.1.2,headless=true", null, gameDir);
+            ClassFileTransformer daTx26 = HostCoreAgent.Boot.activeDefaultAttributesTransformer();
+            check(daTx26 != null, "26.1.2 mapped installs eager DefaultAttributes transformer");
+            byte[] patched26 = daTx26.transform(parent, fakeInternal, null, null, fakeRaw);
+            check(patched26 != null, "26.1.2 eager transformer patches DefaultAttributes before registerEntitiesModern");
+            ProxyEntityFactory.stageDefaultAttributes(
+                Collections.<Object, Object>singletonMap("mod:slime_26", "slime_26_attrs")
+            );
+            Class<?> loaded26 = new ByteArrayClassLoader(parent).define(fakeBinary, patched26);
+            Map<?, ?> suppliers26 = (Map<?, ?>) loaded26.getField("SUPPLIERS").get(null);
+            checkEq("pig_attrs", suppliers26.get("vanilla:pig"), "26.1.2 wrapped SUPPLIERS keeps vanilla entry");
+            checkEq("slime_26_attrs", suppliers26.get("mod:slime_26"), "26.1.2 wrapped SUPPLIERS exposes staged entry");
+            HostCoreAgent.Boot.shutdown();
+            check(removed.equals(added), "26.1.2 mapped removes every transformer on shutdown (zero leaks)");
+
+            // 6. 1.21.1 install failure after registering DefaultAttributes transformer removes it and restores sentinel.
+            added.clear();
+            removed.clear();
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(sentinelWrapper);
+            System.setProperty("marrow.mvmap", mapped21Map.toAbsolutePath().toString());
+            MockBackend failingBackend = new MockBackend() {
+                @Override
+                public synchronized OffHeapRegion allocAligned(long bytes, long align) {
+                    if (bytes == PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES) {
+                        throw new IllegalStateException("injected adapter21 install failure");
+                    }
+                    return super.allocAligned(bytes, align);
+                }
+            };
+            boolean failed21 = false;
+            try {
+                HostCoreAgent.Boot.install(
+                    recordingInstrumentation(added, removed, -1),
+                    "mc=1.21.1,headless=true",
+                    null,
+                    gameDir,
+                    failingBackend
+                );
+            } catch (IllegalStateException expected) {
+                failed21 = true;
+            }
+            check(failed21, "1.21.1 propagates adapter install failure");
+            checkEq(2, added.size(), "1.21.1 registered core and DefaultAttributes transformers before failure");
+            check(removed.equals(added), "1.21.1 install failure removes core and DefaultAttributes transformers");
+            check(HostCoreAgent.Boot.activeDefaultAttributesTransformer() == null,
+                "1.21.1 install failure leaves activeDefaultAttributesTransformer null");
+            check(HostCoreAgent.Boot.activeRuntime() == null, "1.21.1 install failure leaves activeRuntime null");
+            check(MarrowBridge.defaultAttributesWrapper == sentinelWrapper,
+                "1.21.1 install failure restores prior defaultAttributesWrapper");
+
+            // 7. 26.1.2 install failure when addTransformer rejects the DefaultAttributes transformer cleans up prior ones.
+            added.clear();
+            removed.clear();
+            MarrowBridge.setDefaultAttributesWrapper(sentinelWrapper);
+            System.clearProperty("marrow.mvmap");
+            boolean failed26 = false;
+            try {
+                HostCoreAgent.Boot.install(
+                    recordingInstrumentation(added, removed, 2),
+                    "mc=26.1.2,headless=true",
+                    null,
+                    gameDir
+                );
+            } catch (IllegalStateException expected) {
+                failed26 = true;
+            }
+            check(failed26, "26.1.2 propagates DefaultAttributes addTransformer failure");
+            checkEq(2, added.size(), "26.1.2 registered adapter and core transformers before 3rd add failure");
+            check(removed.equals(added), "26.1.2 addTransformer failure removes adapter and core transformers");
+            check(HostCoreAgent.Boot.activeDefaultAttributesTransformer() == null,
+                "26.1.2 addTransformer failure leaves activeDefaultAttributesTransformer null");
+            check(MarrowBridge.defaultAttributesWrapper == sentinelWrapper,
+                "26.1.2 addTransformer failure restores prior defaultAttributesWrapper");
+
+            // 8. 1.7.10 skips eager DefaultAttributes transformer even when explicitly mapped in MVMAP.
+            added.clear();
+            removed.clear();
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            System.setProperty("marrow.mvmap", mapped17Map.toAbsolutePath().toString());
+            HostCoreAgent.Boot.install(recordingInstrumentation(added, removed, -1), "mc=1.7.10,headless=true", null, gameDir);
+            check(HostCoreAgent.Boot.activeDefaultAttributesTransformer() == null,
+                "1.7.10 never installs eager DefaultAttributes transformer");
+            check(MarrowBridge.defaultAttributesWrapper == null,
+                "1.7.10 leaves defaultAttributesWrapper null");
+            checkEq(1, added.size(), "1.7.10 registers only core transformer when no 1.7.10 hook classes are mapped");
+            HostCoreAgent.Boot.shutdown();
+            check(removed.equals(added), "1.7.10 removes all transformers on shutdown");
+        } finally {
+            HostCoreAgent.Boot.shutdown();
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(savedWrapper);
+            for (Map.Entry<String, String> entry : savedProps.entrySet()) {
+                if (entry.getValue() == null) {
+                    System.clearProperty(entry.getKey());
+                } else {
+                    System.setProperty(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+    }
+
+    private static void testCoreClassTransformerLoaderIsolation(Path tmp) throws Exception {
+        String betInt = "fake/rc/BlockEntityType";
+        String beInt = "fake/rc/BlockEntity";
+        String berInt = "fake/rc/BlockEntityRenderer";
+        String berdInt = "fake/rc/BlockEntityRenderDispatcher";
+        byte[] betRaw = buildEmptyRcClass(betInt, false);
+        byte[] betStaticEpochRaw = buildEmptyRcClass(betInt, true);
+        byte[] berdRaw = buildRcDispatcherClass(berdInt, beInt, betInt, berInt);
+        String vesselRt = "com/marrow/bridge/VesselRuntime";
+
+        SymbolTable sym = SymbolTable.parse(buildMvmapWithFields(
+            HostAbi.MC_1_21_1,
+            new String[][] {
+                { "net/minecraft/world/level/block/entity/BlockEntity", beInt },
+                { "net/minecraft/world/level/block/entity/BlockEntityType", betInt },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderer", berInt },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", berdInt }
+            },
+            new String[][] {
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "renderers", "renderers", "Ljava/util/Map;" }
+            },
+            new String[][] {
+                { "net/minecraft/world/level/block/entity/BlockEntity", "getType",
+                  "()Lnet/minecraft/world/level/block/entity/BlockEntityType;", "getType", "()L" + betInt + ";" },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                  "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                  "getRenderer", "(L" + beInt + ";)L" + berInt + ";" }
+            }
+        ));
+        McptPatchReader.PatchTable patches = McptPatchReader.read(buildMcpt(Arrays.asList(
+            new McptSpec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                vesselRt, "getBlockEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                HostAbi.MC_1_21_1, HostAbi.MC_26_1_2, (short) 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                McptPatchReader.PatchKind.REPLACE_FIELD_TABLE),
+            new McptSpec("net/minecraft/world/level/block/entity/BlockEntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                vesselRt, "resolveBlockEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                HostAbi.MC_1_21_1, HostAbi.MC_26_1_2, (short) 100,
+                McptPatchReader.FLAG_CLIENT_ONLY, McptPatchReader.PatchKind.INJECT_CACHED_FIELD)
+        )));
+
+        Path cacheDir = tmp.resolve("coretx-loader-scope");
+        byte[] agentHash = Blake3.hash("loader-scope".getBytes(StandardCharsets.UTF_8));
+        TransformCache cache = new TransformCache(cacheDir, agentHash, sym.imageHash(), new HostDiagRing());
+        HostCoreAgent.CoreClassTransformer tx = new HostCoreAgent.CoreClassTransformer(
+            HostAbi.MC_1_21_1, false, false, sym, patches, cache, new HostDiagRing()
+        );
+
+        ClassLoader parent = HostCoreIntegrationTest.class.getClassLoader();
+        ClassLoader clGood = new ClassLoader(parent) {};
+        ClassLoader clUnverified = new ClassLoader(parent) {};
+        ClassLoader clCachedGood = new ClassLoader(parent) {};
+
+        ClassLoader clConflict = new ClassLoader(parent) {};
+        check(tx.transform(clGood, betInt, null, null, betRaw) != null,
+            "clGood transforms renderer type on shared CoreClassTransformer");
+        check(tx.transform(clConflict, betInt, null, null, betStaticEpochRaw) == null,
+            "clConflict rejects conflicting static-epoch renderer type");
+        check(!tx.cacheKey(clGood, berdInt).equals(tx.cacheKey(clUnverified, berdInt)),
+            "CoreClassTransformer.cacheKey isolates verified and unverified ClassLoaders");
+        byte[] goodBerd = tx.transform(clGood, berdInt, null, null, berdRaw);
+        check(goodBerd != null, "clGood receives inline dispatcher transform despite clConflict");
+        check(tx.transform(clConflict, berdInt, null, null, berdRaw) == null,
+            "clConflict does not hit clGood cached inline dispatcher");
+        check(tx.transform(clUnverified, berdInt, null, null, berdRaw) == null,
+            "unverified ClassLoader does not hit clGood cached inline dispatcher");
+
+        // Warm-cache hit on a fresh ClassLoader records renderer verification for that loader only.
+        check(tx.transform(clCachedGood, betInt, null, null, betRaw) != null,
+            "clCachedGood hits cached renderer type");
+        checkEq(tx.cacheKey(clGood, berdInt), tx.cacheKey(clCachedGood, berdInt),
+            "cached renderer type hit unlocks verified cacheKey for clCachedGood");
+        check(tx.transform(clCachedGood, berdInt, null, null, berdRaw) != null,
+            "clCachedGood receives cached inline dispatcher after verified cache hit");
+        check(tx.transform(clUnverified, berdInt, null, null, berdRaw) == null,
+            "clUnverified remains isolated after clCachedGood cache hit");
+        check(!tx.lowerer().isRendererTypeVerified(null, betInt),
+            "loader-scoped verification never leaks into the null-loader scope");
+        check(tx.transform(null, berdInt, null, null, berdRaw) == null,
+            "null-loader scope stays isolated from verified non-null loaders");
     }
 
     private static void testClientTickPollControlGating(Path tmp) throws InterruptedException {
@@ -2688,7 +3144,7 @@ public final class HostCoreIntegrationTest {
         @Override public synchronized void fillZero(long o, long len) { Arrays.fill(data, (int) o, (int) (o + len), (byte) 0); }
     }
 
-    private static final class MockBackend implements NativeBackend {
+    private static class MockBackend implements NativeBackend {
         interface DispatchCallback {
             int onDispatch(OffHeapRegion frame, long hookBit);
         }
