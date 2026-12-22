@@ -1494,17 +1494,17 @@ test "rs_mtlv_tag_components_omission_ordering_high_id_and_validation" {
     let r_rc0: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_rc0).view_of())
     assert r_rc0 is .Err { error: save.SaveError.BadHeader }
 
-    // 3. Refcount exceeding RRS_MAX_COMPONENT_REFCOUNT (65_537) -> BadHeader.
-    let w_rc_hi: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
-    save.SaveWriter.begin_nested(mut w_rc_hi, RS_MTLV_TAG_COMPONENTS)
-    save.SaveWriter.begin_nested(mut w_rc_hi, 1u16)
-    save.SaveWriter.put_u32(mut w_rc_hi, 1u16, 5u32)
-    save.SaveWriter.put_bytes(mut w_rc_hi, 2u16, raw_a.view_of())
-    save.SaveWriter.put_u32(mut w_rc_hi, 3u16, RRS_MAX_COMPONENT_REFCOUNT + 1u32)
-    save.SaveWriter.end_nested(mut w_rc_hi)
-    save.SaveWriter.end_nested(mut w_rc_hi)
-    let r_rc_hi: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_rc_hi).view_of())
-    assert r_rc_hi is .Err { error: save.SaveError.BadHeader }
+    // 3. Sentinel meta_id 0 (META_ID_EMPTY) -> BadHeader.
+    let w_id0: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_id0, RS_MTLV_TAG_COMPONENTS)
+    save.SaveWriter.begin_nested(mut w_id0, 1u16)
+    save.SaveWriter.put_u32(mut w_id0, 1u16, 0u32)
+    save.SaveWriter.put_bytes(mut w_id0, 2u16, raw_a.view_of())
+    save.SaveWriter.put_u32(mut w_id0, 3u16, 0xFFFF_FFFFu32)
+    save.SaveWriter.end_nested(mut w_id0)
+    save.SaveWriter.end_nested(mut w_id0)
+    let r_id0: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_id0).view_of())
+    assert r_id0 is .Err { error: save.SaveError.BadHeader }
 
     // 4. Invalid MCP1 payload bytes -> BadHeader.
     let w_bad_bytes: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
@@ -1614,4 +1614,78 @@ test "rs_audit_cumulative_decompression_budget_f32_inf_and_constructor_fluid" {
     let p2_raw: Vec<u8> = encode_phase2_with_compress(p2, false)
     let r_p2: Result<Phase2State, save.SaveError> = try decode_phase2(p2_raw.view_of(), RS_PHASE2_DEFAULT_MAX_BYTES)
     assert r_p2 is .Err { error: save.SaveError.DuplicateKey }
+}
+
+priv fn rrs_t_build_single_comp_mtlv(mid: u32, raw: [u8], rc: u32) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w, RS_MTLV_TAG_COMPONENTS)
+    save.SaveWriter.begin_nested(mut w, 1u16)
+    save.SaveWriter.put_u32(mut w, 1u16, mid)
+    save.SaveWriter.put_bytes(mut w, 2u16, raw)
+    save.SaveWriter.put_u32(mut w, 3u16, rc)
+    save.SaveWriter.end_nested(mut w)
+    save.SaveWriter.end_nested(mut w)
+    save.SaveWriter.finish(move w)
+}
+
+test "rs_mtlv_component_refcount_retain_n_o1_huge_and_saturation" {
+    let raw_a: Vec<u8> = rrs_t_make_mcp1("refinedstorage:storage_reference", [0x11u8, 0x22u8])
+    let raw_b: Vec<u8> = rrs_t_make_mcp1("refinedstorage:security_permissions", [0x07u8, 0x00u8, 0x00u8, 0x00u8])
+    let u32_max: u32 = 0xFFFF_FFFFu32
+    let one_b: u32 = 1_000_000_000u32
+
+    // 1. Refcount above the old 65_536 limit (65_537) decodes accurately in O(1).
+    let b_hi: Vec<u8> = rrs_t_build_single_comp_mtlv(7u32, raw_a.view_of(), 65_537u32)
+    let r_hi: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(b_hi.view_of())
+    let .Ok { value: dec_hi } = r_hi else { assert false; return }
+    assert component.ComponentInternTable.refcount(dec_hi.components, 7u32) == 65_537u32
+
+    // 2. Huge refcount (1_000_000_000) decodes in O(1) without hanging, decrements cleanly,
+    //    and round-trips through encode_rs_mtlv without clamping.
+    let b_1b: Vec<u8> = rrs_t_build_single_comp_mtlv(11u32, raw_a.view_of(), one_b)
+    let r_1b: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(b_1b.view_of())
+    let .Ok { value: dec_1b } = r_1b else { assert false; return }
+    assert component.ComponentInternTable.refcount(dec_1b.components, 11u32) == one_b
+    assert component.ComponentInternTable.release(mut dec_1b.components, 11u32)
+    assert component.ComponentInternTable.refcount(dec_1b.components, 11u32) == one_b - 1u32
+    let re_1b_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(dec_1b)
+    let .Ok { value: re_1b } = re_1b_res else { assert false; return }
+    let rt_1b_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(re_1b.view_of())
+    let .Ok { value: rt_1b } = rt_1b_res else { assert false; return }
+    assert component.ComponentInternTable.refcount(rt_1b.components, 11u32) == one_b - 1u32
+
+    // 3. U32_MAX refcount decodes in O(1) without hanging or wrapping, stays saturated on retain_n,
+    //    and round-trips through encode_rs_mtlv.
+    let b_max: Vec<u8> = rrs_t_build_single_comp_mtlv(13u32, raw_b.view_of(), u32_max)
+    let r_max: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(b_max.view_of())
+    let .Ok { value: dec_max } = r_max else { assert false; return }
+    assert component.ComponentInternTable.refcount(dec_max.components, 13u32) == u32_max
+    assert component.ComponentInternTable.retain_n(mut dec_max.components, 13u32, 42u32)
+    assert component.ComponentInternTable.refcount(dec_max.components, 13u32) == u32_max
+    let re_max_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(dec_max)
+    let .Ok { value: re_max } = re_max_res else { assert false; return }
+    let rt_max_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(re_max.view_of())
+    let .Ok { value: rt_max } = rt_max_res else { assert false; return }
+    assert component.ComponentInternTable.refcount(rt_max.components, 13u32) == u32_max
+
+    // 4. rc == 0 and duplicate meta_id are still rejected cleanly in O(1).
+    let r_zero: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(
+        rrs_t_build_single_comp_mtlv(15u32, raw_a.view_of(), 0u32).view_of(),
+    )
+    assert r_zero is .Err { error: save.SaveError.BadHeader }
+    let w_dup: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_dup, RS_MTLV_TAG_COMPONENTS)
+    save.SaveWriter.begin_nested(mut w_dup, 1u16)
+    save.SaveWriter.put_u32(mut w_dup, 1u16, 17u32)
+    save.SaveWriter.put_bytes(mut w_dup, 2u16, raw_a.view_of())
+    save.SaveWriter.put_u32(mut w_dup, 3u16, one_b)
+    save.SaveWriter.end_nested(mut w_dup)
+    save.SaveWriter.begin_nested(mut w_dup, 1u16)
+    save.SaveWriter.put_u32(mut w_dup, 1u16, 17u32)
+    save.SaveWriter.put_bytes(mut w_dup, 2u16, raw_a.view_of())
+    save.SaveWriter.put_u32(mut w_dup, 3u16, u32_max)
+    save.SaveWriter.end_nested(mut w_dup)
+    save.SaveWriter.end_nested(mut w_dup)
+    let r_dup: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_dup).view_of())
+    assert r_dup is .Err { error: save.SaveError.DuplicateKey }
 }
