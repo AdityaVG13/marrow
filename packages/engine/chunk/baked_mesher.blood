@@ -24,14 +24,17 @@ pub const BAKED_POS_MIN: i16 = -512i16
 /// Maximum signed `Q10.6` coordinate representable in `TerrainVertex` (`3583` = `+55.984` blocks).
 pub const BAKED_POS_MAX: i16 = 3583i16
 
-/// Number of terrain render passes (`LAYER_SOLID`, `LAYER_CUTOUT`, `LAYER_TRANSLUCENT`).
-pub const BAKED_PASS_COUNT: u32 = 3u32
+/// Render pass `3`: tripwire geometry (never backface-culled from side views).
+pub const BAKED_PASS_TRIPWIRE: u8 = 3u8
+
+/// Number of terrain render passes (`LAYER_SOLID`, `LAYER_CUTOUT`, `LAYER_TRANSLUCENT`, `BAKED_PASS_TRIPWIRE`).
+pub const BAKED_PASS_COUNT: u32 = 4u32
 
 /// Number of per-section facing buckets (`6` cardinal faces plus `BAKED_BUCKET_UNASSIGNED`).
 pub const BAKED_FACE_BUCKET_COUNT: u32 = 7u32
 
-/// Total `(render_pass, facing_bucket)` slots per section (`3 * 7 = 21`).
-pub const BAKED_TOTAL_BUCKETS: u32 = 21u32
+/// Total `(render_pass, facing_bucket)` slots per section (`4 * 7 = 28`).
+pub const BAKED_TOTAL_BUCKETS: u32 = 28u32
 
 /// Facing bucket `0`: downward (`-Y`), matching `FACE_DOWN`.
 pub const BAKED_BUCKET_DOWN: u8 = FACE_DOWN
@@ -99,7 +102,8 @@ priv const BM_POS_MASK: u32 = 0x0FFFu32
 priv const BM_LIGHT_SUM_MAX: u32 = 60u32
 priv const BM_FACE_MASK_ALL: u8 = 0x7Fu8
 priv const BM_SECTION_EXTENT_F64: f64 = 16.0f64
-priv const BM_BUCKET_COUNT_U64: u64 = 21u64
+priv const BM_PASS_MAX_U8: u8 = BAKED_PASS_TRIPWIRE
+priv const BM_BUCKET_COUNT_U64: u64 = 28u64
 priv const BM_REGION_COUNT_U64: u64 = 256u64
 
 /// Variable-size normalized `[0..=65535]` UV rectangle for one stitched `TextureAtlasSprite`.
@@ -164,7 +168,7 @@ pub struct BakedModelQuad {
     pub tint_index: i8,
     /// Whether Minecraft directional face shading and smooth AO modulate this quad.
     pub shade: bool,
-    /// Render pass (`LAYER_SOLID = 0`, `LAYER_CUTOUT = 1`, `LAYER_TRANSLUCENT = 2`).
+    /// Render pass (`LAYER_SOLID = 0`, `LAYER_CUTOUT = 1`, `LAYER_TRANSLUCENT = 2`, `BAKED_PASS_TRIPWIRE = 3`).
     pub render_pass: u8,
 }
 
@@ -330,10 +334,42 @@ pub fn baked_quad_fluid_top(
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn bm_i16x4_eq(v: [i16; 4]) -> bool {
+    v[0u64] == v[1u64] && v[1u64] == v[2u64] && v[2u64] == v[3u64]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bm_normalize_pass(pass: u8) -> u8 {
+    if pass <= BM_PASS_MAX_U8 { pass } else { LAYER_SOLID }
+}
+
 /// Returns the canonical `0..=6` facing bucket for `q` (`0..=5` matching `FACE_*`,
 /// `BAKED_BUCKET_UNASSIGNED = 6` otherwise), matching `perf_terrain.FacingBucket`.
+///
+/// Unculled quads (`cull_face == BAKED_CULL_NONE`) that vary along their claimed cardinal
+/// `normal_face` axis (such as slanted rails, tilted fluids, or diagonal foliage) and quads
+/// with out-of-range `cull_face` or `normal_face` route to `BAKED_BUCKET_UNASSIGNED` (`6`)
+/// so side views never backface-cull them.
+@budget(max_heap_allocs: 0)
 pub fn baked_facing_bucket(q: BakedModelQuad) -> u8 {
-    if q.normal_face < FACE_COUNT {
+    if q.normal_face >= FACE_COUNT {
+        return BAKED_BUCKET_UNASSIGNED
+    }
+    if q.cull_face >= 0i8 && q.cull_face < 6i8 {
+        return q.normal_face
+    }
+    if q.cull_face != BAKED_CULL_NONE {
+        return BAKED_BUCKET_UNASSIGNED
+    }
+    let aligned: bool = if q.normal_face == FACE_DOWN || q.normal_face == FACE_UP {
+        bm_i16x4_eq(q.y)
+    } else if q.normal_face == FACE_NORTH || q.normal_face == FACE_SOUTH {
+        bm_i16x4_eq(q.z)
+    } else {
+        bm_i16x4_eq(q.x)
+    }
+    if aligned {
         q.normal_face
     } else {
         BAKED_BUCKET_UNASSIGNED
@@ -560,7 +596,7 @@ pub fn terrain_vertex_pack(
     let ls: u32 = std.num.min<u32>((light_sky.to_u32() + 2u32) >> 2u32, BM_LIGHT_SUM_MAX)
     let nf: u32 = std.num.min<u32>(normal_face.to_u32(), BAKED_BUCKET_UNASSIGNED.to_u32())
     let fb: u32 = std.num.min<u32>(facing_bucket.to_u32(), BAKED_BUCKET_UNASSIGNED.to_u32())
-    let rp: u32 = if render_pass <= LAYER_TRANSLUCENT { render_pass.to_u32() } else { LAYER_SOLID.to_u32() }
+    let rp: u32 = bm_normalize_pass(render_pass).to_u32()
     TerrainVertex {
         pos_xy_sec: px | (py << 12u32) | (sid << 24u32),
         pos_z_light_flags: pz | (lb << 12u32) | (ls << 18u32) | (nf << 24u32) | (fb << 27u32) | (rp << 30u32),
@@ -613,7 +649,7 @@ pub fn terrain_vertex_facing_bucket(vert: TerrainVertex) -> u8 {
     ((vert.pos_z_light_flags >> 27u32) & 7u32).to_u8()
 }
 
-/// Unpacks the `render_pass` (`0..=2`) from `vert`.
+/// Unpacks the `render_pass` (`0..=3`) from `vert`.
 pub fn terrain_vertex_render_pass(vert: TerrainVertex) -> u8 {
     ((vert.pos_z_light_flags >> 30u32) & 3u32).to_u8()
 }
@@ -909,7 +945,7 @@ priv fn bm_empty_bucket() -> BakedBucketRange {
 /// Reusable bucket-grouped geometry buffer produced by `mesh_section_baked`.
 ///
 /// Vertices and indices are stored contiguously by bucket index `pass * 7 + facing_bucket`
-/// (`0..21`). Indices reference section-local vertices `0..vertices.len()` so the same
+/// (`0..28`). Indices reference section-local vertices `0..vertices.len()` so the same
 /// index buffer uploads directly into a shared region EBO for `glMultiDrawElementsBaseVertex`
 /// and passes directly into `sort_translucent_indices`.
 pub struct BakedSectionMesh {
@@ -921,7 +957,7 @@ pub struct BakedSectionMesh {
     /// ordered to match buckets `14..21` for direct use with `sort_translucent_indices`.
     pub translucent_quads: Vec<TranslucentQuad>,
     /// Per-bucket vertex/index ranges indexed by `baked_mesh_bucket_index(pass, facing)`.
-    pub buckets: [BakedBucketRange; 21],
+    pub buckets: [BakedBucketRange; 28],
     /// Emitted per-pass quad counts and culled quad count from the last mesh call.
     pub stats: MeshStats,
 }
@@ -932,7 +968,7 @@ pub fn baked_section_mesh_with_capacity(quad_capacity: u64) -> BakedSectionMesh 
         vertices: Vec.with_capacity<TerrainVertex>(quad_capacity * 4u64),
         indices: Vec.with_capacity<u32>(quad_capacity * 6u64),
         translucent_quads: Vec.new<TranslucentQuad>(),
-        buckets: [bm_empty_bucket(); 21],
+        buckets: [bm_empty_bucket(); 28],
         stats: MeshStats { solid: 0u32, cutout: 0u32, translucent: 0u32, culled_faces: 0u32 },
     }
 }
@@ -943,6 +979,7 @@ pub fn baked_section_mesh_new() -> BakedSectionMesh {
 }
 
 /// Clears `mesh` while preserving backing `Vec` capacities.
+@budget(max_heap_allocs: 0)
 pub fn baked_section_mesh_clear(mut mesh: BakedSectionMesh) {
     mesh.vertices.clear()
     mesh.indices.clear()
@@ -955,11 +992,29 @@ pub fn baked_section_mesh_clear(mut mesh: BakedSectionMesh) {
     mesh.stats = MeshStats { solid: 0u32, cutout: 0u32, translucent: 0u32, culled_faces: 0u32 }
 }
 
-/// Returns the flat bucket index `pass * 7 + facing` in `0..21`, clamping invalid values.
+/// Returns the flat bucket index `pass * 7 + facing` in `0..28`, clamping invalid values.
+@budget(max_heap_allocs: 0)
 pub fn baked_mesh_bucket_index(pass: u8, facing: u8) -> u64 {
-    let p: u64 = if pass <= LAYER_TRANSLUCENT { pass.to_u64() } else { LAYER_SOLID.to_u64() }
+    let p: u64 = bm_normalize_pass(pass).to_u64()
     let f: u64 = if facing <= BAKED_BUCKET_UNASSIGNED { facing.to_u64() } else { BAKED_BUCKET_UNASSIGNED.to_u64() }
     p * 7u64 + f
+}
+
+/// Returns the total emitted quad count in `mesh` across all 7 facing buckets for `pass`
+/// (`0..=3`), or `0` when `pass` is out of range.
+@budget(max_heap_allocs: 0)
+pub fn baked_mesh_pass_quad_count(mesh: BakedSectionMesh, pass: u8) -> u32 {
+    if pass > BM_PASS_MAX_U8 {
+        return 0u32
+    }
+    let base: u64 = pass.to_u64() * 7u64
+    let sum: u32 = 0u32
+    let f: u64 = 0u64
+    while f < 7u64 {
+        sum += mesh.buckets[base + f].vertex_count / TERRAIN_VERTS_PER_QUAD
+        f += 1u64
+    }
+    sum
 }
 
 priv fn bm_quad_culled(
@@ -1133,7 +1188,9 @@ priv fn bm_ensure_tquads(mut v: Vec<TranslucentQuad>, target: u64) {
 
 /// Meshes `sec` using baked block models in `table` and variable-rect atlas `sprites`,
 /// writing packed `16`-byte `TerrainVertex` records and `u32` CCW triangle indices grouped
-/// by all `3 passes x 7 facing buckets` (`21` buckets) into `out`.
+/// by all `4 passes x 7 facing buckets` (`28` buckets) into `out`.
+/// `MeshStats` tracks passes `0..=2` (`solid`, `cutout`, `translucent`); query pass `3`
+/// (`BAKED_PASS_TRIPWIRE`) via `out.buckets[21..28]` or `baked_mesh_pass_quad_count`.
 ///
 /// Clears `out` while preserving capacity (zero heap allocation once `out` is pre-sized
 /// via `baked_section_mesh_with_capacity` and `out.translucent_quads` is pre-reserved).
@@ -1159,7 +1216,7 @@ pub fn mesh_section_baked(
     let quads: [BakedModelQuad] = table.quads.view_of()
 
     // Pass 1: count visible quads per (render_pass, facing_bucket).
-    let counts: [u64; 21] = [0u64; 21]
+    let counts: [u64; 28] = [0u64; 28]
     let culled: u32 = 0u32
     let y: u32 = 0u32
     while y < SECTION_SIZE {
@@ -1192,8 +1249,8 @@ pub fn mesh_section_baked(
     }
 
     let max_quads: u64 = BM_INT32_MAX_U64 / 6u64
-    let v_cur: [u32; 21] = [0u32; 21]
-    let i_cur: [u32; 21] = [0u32; 21]
+    let v_cur: [u32; 28] = [0u32; 28]
+    let i_cur: [u32; 28] = [0u32; 28]
     let total_quads: u64 = 0u64
     let solid_q: u32 = 0u32
     let cutout_q: u32 = 0u32
@@ -1221,7 +1278,7 @@ pub fn mesh_section_baked(
             solid_q += c
         } else if b < 14u64 {
             cutout_q += c
-        } else {
+        } else if b < 21u64 {
             trans_q += c
         }
         b += 1u64
@@ -1271,7 +1328,7 @@ pub fn mesh_section_baked(
                     while qi < span.quad_count {
                         let q: BakedModelQuad = quads[(span.quad_start + qi).to_u64()]
                         if !bm_quad_culled(states, opaque, cull_self, cur_i, st, q.cull_face) {
-                            let pass: u8 = if q.render_pass <= LAYER_TRANSLUCENT { q.render_pass } else { LAYER_SOLID }
+                            let pass: u8 = bm_normalize_pass(q.render_pass)
                             let bucket_f: u8 = baked_facing_bucket(q)
                             let bi: u64 = pass.to_u64() * 7u64 + bucket_f.to_u64()
                             let base_v: u32 = v_cur[bi]
@@ -1422,8 +1479,8 @@ priv fn bm_empty_draw() -> RegionBucketDraw {
 
 /// Compact per-slot origin and arena span metadata inside an `8x4x8` `RegionOriginTable`.
 ///
-/// The `3 x 7 = 21` per-bucket draw ranges live in the flat SoA `RegionOriginTable.buckets`
-/// array (`slot * 21 + pass * 7 + facing`) so scanning section origins stays cache-tight.
+/// The `4 x 7 = 28` per-bucket draw ranges live in the flat SoA `RegionOriginTable.buckets`
+/// array (`slot * 28 + pass * 7 + facing`) so scanning section origins stays cache-tight.
 @derive(Copy, Eq)
 pub struct RegionSectionEntry {
     /// World section X coordinate (`block_x / 16`).
@@ -1492,12 +1549,12 @@ pub fn multi_draw_batch_new(draw_capacity: u64) -> MultiDrawBatch {
 /// sub-allocator.
 ///
 /// Tracks each section's `(sx, sy, sz)` origin (uploaded to a `samplerBuffer` or UBO
-/// indexed by `TerrainVertex` `section_id`) and all `3 passes x 7 facing buckets`
+/// indexed by `TerrainVertex` `section_id`) and all `4 passes x 7 facing buckets`
 /// `(first_index, index_count, base_vertex)` slices with zero overlap.
 pub struct RegionOriginTable {
     /// Dense `256`-entry section table indexed by `region_section_slot(sx, sy, sz)`.
     pub entries: Vec<RegionSectionEntry>,
-    /// Flat SoA draw slices (`256 * 21 = 5,376`) indexed by `slot * 21 + pass * 7 + facing`.
+    /// Flat SoA draw slices (`256 * 28 = 7,168`) indexed by `slot * 28 + pass * 7 + facing`.
     pub buckets: Vec<RegionBucketDraw>,
     /// Total vertex capacity of the shared region VBO (clamped to `INT32_MAX`).
     pub vertex_capacity: u32,
@@ -1691,7 +1748,7 @@ priv fn bm_validate_mesh_buckets(mesh: BakedSectionMesh, need_verts: u32, need_i
 }
 
 /// Inserts or replaces section `(sx, sy, sz)` in `tbl`, allocating contiguous non-overlapping
-/// vertex and index spans for `mesh` and populating all `21` `(pass, facing_bucket)` draws.
+/// vertex and index spans for `mesh` and populating all `28` `(pass, facing_bucket)` draws.
 ///
 /// Atomic on failure: if either arena lacks contiguous space (or `mesh` exceeds `INT32_MAX`
 /// or has malformed bucket ranges), any previous entry at the slot is restored untouched and
@@ -1819,6 +1876,7 @@ pub fn region_origin_table_remove(mut tbl: RegionOriginTable, slot: u16) -> bool
 
 /// Returns the `RegionBucketDraw` slice for `(slot, pass, facing)`, or an empty zero
 /// draw when any index is out of range or the table is undersized.
+@budget(max_heap_allocs: 0)
 pub fn region_origin_table_bucket(
     tbl: RegionOriginTable,
     slot: u16,
@@ -1827,7 +1885,7 @@ pub fn region_origin_table_bucket(
 ) -> RegionBucketDraw {
     let slot_i: u64 = slot.to_u64()
     if slot_i >= BM_REGION_COUNT_U64
-        || pass > LAYER_TRANSLUCENT
+        || pass > BM_PASS_MAX_U8
         || facing > BAKED_BUCKET_UNASSIGNED
         || tbl.buckets.len() < BM_REGION_COUNT_U64 * BM_BUCKET_COUNT_U64
     {
@@ -1837,12 +1895,14 @@ pub fn region_origin_table_bucket(
 }
 
 /// Emits parallel `counts`, `byte_offsets` (`first_index * 4`), and `base_vertices` into
-/// `out` for all occupied sections matching `pass` (`0..=2`) and their 7-bit facing mask
+/// `out` for all occupied sections matching `pass` (`0..=3`) and their 7-bit facing mask
 /// in `face_mask_by_slot` (matching `perf_terrain.section_visible_face_mask`).
 ///
 /// Clears `out` while preserving capacity (zero heap allocation when pre-reserved). When
 /// `face_mask_by_slot` is shorter than `slot + 1` (for example empty), all 7 buckets
-/// (`0x7F`) are emitted for that slot. Returns the exact `draw_count` written.
+/// (`0x7F`) are emitted for that slot. For `BAKED_PASS_TRIPWIRE` (`3`), any non-zero
+/// 7-bit slot mask expands to `0x7F` so tripwire is never backface-culled from side views
+/// (while `0` still suppresses the slot). Returns the exact `draw_count` written.
 pub fn region_origin_table_emit_pass(
     tbl: RegionOriginTable,
     pass: u8,
@@ -1852,7 +1912,7 @@ pub fn region_origin_table_emit_pass(
     out.counts.clear()
     out.byte_offsets.clear()
     out.base_vertices.clear()
-    if pass > LAYER_TRANSLUCENT
+    if pass > BM_PASS_MAX_U8
         || tbl.entries.len() < BM_REGION_COUNT_U64
         || tbl.buckets.len() < BM_REGION_COUNT_U64 * BM_BUCKET_COUNT_U64
     {
@@ -1865,7 +1925,8 @@ pub fn region_origin_table_emit_pass(
     while slot < BM_REGION_COUNT_U64 {
         let e: RegionSectionEntry = tbl.entries[slot]
         if e.occupied {
-            let mask: u8 = if slot < mask_len { face_mask_by_slot[slot] } else { BM_FACE_MASK_ALL }
+            let raw_mask: u8 = if slot < mask_len { face_mask_by_slot[slot] & BM_FACE_MASK_ALL } else { BM_FACE_MASK_ALL }
+            let mask: u8 = if pass == BAKED_PASS_TRIPWIRE && raw_mask != 0u8 { BM_FACE_MASK_ALL } else { raw_mask }
             if mask != 0u8 {
                 let row: u64 = slot * BM_BUCKET_COUNT_U64 + pass_base
                 let f: u64 = 0u64

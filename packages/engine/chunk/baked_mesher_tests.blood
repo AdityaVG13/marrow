@@ -918,3 +918,233 @@ test "region_origin_table_pack_origins_local_f32 emits static region-local block
     assert !region_origin_table_pack_origins_local_f32(reg, mut small)
     assert small[0] == 3.5f32 && small[1022] == 3.5f32
 }
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bmt_budget_mesh_and_emit_28(
+    sec: PaddedSection,
+    tbl: BakedModelTable,
+    sprites: [SpriteRect],
+    tints: [u32],
+    opts: BakedMeshOptions,
+    mut out: BakedSectionMesh,
+    reg: RegionOriginTable,
+    masks: [u8],
+    mut batch: MultiDrawBatch,
+) -> u64 {
+    let st: MeshStats = mesh_section_baked(sec, tbl, sprites, tints, opts, mut out)
+    let tw: u32 = baked_mesh_pass_quad_count(out, BAKED_PASS_TRIPWIRE)
+    let d0: u32 = region_origin_table_emit_pass(reg, LAYER_SOLID, masks, mut batch)
+    let d1: u32 = region_origin_table_emit_pass(reg, LAYER_CUTOUT, masks, mut batch)
+    let d2: u32 = region_origin_table_emit_pass(reg, LAYER_TRANSLUCENT, masks, mut batch)
+    let d3: u32 = region_origin_table_emit_pass(reg, BAKED_PASS_TRIPWIRE, masks, mut batch)
+    let _b: RegionBucketDraw = region_origin_table_bucket(reg, 0u16, BAKED_PASS_TRIPWIRE, BAKED_BUCKET_UNASSIGNED)
+    st.solid.to_u64() + st.cutout.to_u64() + st.translucent.to_u64() + tw.to_u64()
+        + d0.to_u64() + d1.to_u64() + d2.to_u64() + d3.to_u64()
+}
+
+test "baked mesher 28 buckets slanted unculled quads and tripwire pass 3 visibility" {
+    assert BAKED_PASS_COUNT == 4u32
+    assert BAKED_FACE_BUCKET_COUNT == 7u32
+    assert BAKED_TOTAL_BUCKETS == 28u32
+    assert BAKED_PASS_TRIPWIRE == 3u8
+    assert BAKED_BUCKET_UNASSIGNED == 6u8
+
+    // Exact pass * 7 + facing mapping across 0..=27 (slot 27 = Tripwire unassigned).
+    let p_chk: u8 = 0u8
+    while p_chk < 4u8 {
+        let f_chk: u8 = 0u8
+        while f_chk < 7u8 {
+            assert baked_mesh_bucket_index(p_chk, f_chk) == p_chk.to_u64() * 7u64 + f_chk.to_u64()
+            f_chk += 1u8
+        }
+        p_chk += 1u8
+    }
+    assert baked_mesh_bucket_index(BAKED_PASS_TRIPWIRE, BAKED_BUCKET_UNASSIGNED) == 27u64
+    // Invalid pass clamps to LAYER_SOLID; invalid facing clamps to BAKED_BUCKET_UNASSIGNED.
+    assert baked_mesh_bucket_index(4u8, FACE_UP) == 1u64
+    assert baked_mesh_bucket_index(BAKED_PASS_TRIPWIRE, 9u8) == 27u64
+
+    // TerrainVertex packs all 4 render passes losslessly in its 2-bit field.
+    let v_tw: TerrainVertex = terrain_vertex_pack(
+        0i16, 0i16, 0i16, 7u16, 0u16, 0u16, TINT_WHITE, 240u8, 240u8,
+        FACE_NORTH, BAKED_BUCKET_UNASSIGNED, BAKED_PASS_TRIPWIRE,
+    )
+    assert terrain_vertex_render_pass(v_tw) == BAKED_PASS_TRIPWIRE
+    assert terrain_vertex_facing_bucket(v_tw) == BAKED_BUCKET_UNASSIGNED
+    assert terrain_vertex_normal_face(v_tw) == FACE_NORTH
+    let v_oob: TerrainVertex = terrain_vertex_pack(
+        0i16, 0i16, 0i16, 0u16, 0u16, 0u16, TINT_WHITE, 0u8, 0u8,
+        FACE_UP, FACE_UP, 4u8,
+    )
+    assert terrain_vertex_render_pass(v_oob) == LAYER_SOLID
+
+    // baked_facing_bucket keeps axis-aligned quads and routes slanted unculled quads to slot 6.
+    let flat_up: BakedModelQuad = baked_quad_box_face(
+        0i16, 0i16, 0i16, 64i16, 32i16, 64i16, FACE_UP, 0u32, BAKED_CULL_NONE, BAKED_TINT_NONE, true, LAYER_SOLID,
+    )
+    assert baked_facing_bucket(flat_up) == FACE_UP
+    let slanted_y: BakedModelQuad = BakedModelQuad {
+        x: [0i16, 0i16, 64i16, 64i16],
+        y: [0i16, 64i16, 64i16, 0i16],
+        z: [0i16, 64i16, 64i16, 0i16],
+        uv: [0u16; 8],
+        sprite_id: 0u32,
+        cull_face: BAKED_CULL_NONE,
+        normal_face: FACE_UP,
+        tint_index: BAKED_TINT_NONE,
+        shade: false,
+        render_pass: LAYER_CUTOUT,
+    }
+    assert baked_facing_bucket(slanted_y) == BAKED_BUCKET_UNASSIGNED
+    let slanted_z: BakedModelQuad = BakedModelQuad {
+        x: [0i16, 64i16, 64i16, 0i16],
+        y: [0i16, 0i16, 64i16, 64i16],
+        z: [0i16, 64i16, 64i16, 0i16],
+        uv: [0u16; 8],
+        sprite_id: 0u32,
+        cull_face: BAKED_CULL_NONE,
+        normal_face: FACE_NORTH,
+        tint_index: BAKED_TINT_NONE,
+        shade: false,
+        render_pass: BAKED_PASS_TRIPWIRE,
+    }
+    assert baked_facing_bucket(slanted_z) == BAKED_BUCKET_UNASSIGNED
+    let slanted_x: BakedModelQuad = BakedModelQuad {
+        x: [0i16, 64i16, 64i16, 0i16],
+        y: [0i16, 0i16, 64i16, 64i16],
+        z: [0i16, 0i16, 64i16, 64i16],
+        uv: [0u16; 8],
+        sprite_id: 0u32,
+        cull_face: BAKED_CULL_NONE,
+        normal_face: FACE_EAST,
+        tint_index: BAKED_TINT_NONE,
+        shade: false,
+        render_pass: LAYER_SOLID,
+    }
+    assert baked_facing_bucket(slanted_x) == BAKED_BUCKET_UNASSIGNED
+    let bad_cull: BakedModelQuad = BakedModelQuad {
+        x: [0i16, 0i16, 64i16, 64i16],
+        y: [32i16, 32i16, 32i16, 32i16],
+        z: [0i16, 64i16, 64i16, 0i16],
+        uv: [0u16; 8],
+        sprite_id: 0u32,
+        cull_face: 7i8,
+        normal_face: FACE_UP,
+        tint_index: BAKED_TINT_NONE,
+        shade: false,
+        render_pass: LAYER_SOLID,
+    }
+    assert baked_facing_bucket(bad_cull) == BAKED_BUCKET_UNASSIGNED
+    let culled_cardinal: BakedModelQuad = baked_quad_box_face(
+        0i16, 0i16, 0i16, 64i16, 64i16, 64i16, FACE_SOUTH, 0u32, FACE_SOUTH.to_i8(), BAKED_TINT_NONE, true, LAYER_SOLID,
+    )
+    assert baked_facing_bucket(culled_cardinal) == FACE_SOUTH
+    assert baked_facing_bucket(baked_quad_cross(0u8, 0u32, BAKED_TINT_NONE, BAKED_PASS_TRIPWIRE)) == BAKED_BUCKET_UNASSIGNED
+
+    // Populate one quad in every single (pass, facing) bucket 0..=27 (slot 6 via slanted unculled quad).
+    let quads_28: Vec<BakedModelQuad> = Vec.with_capacity<BakedModelQuad>(28u64)
+    let p: u8 = 0u8
+    while p < 4u8 {
+        let f: u8 = 0u8
+        while f < 6u8 {
+            quads_28.push(baked_quad_box_face(
+                0i16, 0i16, 0i16, 64i16, 64i16, 64i16, f, 0u32, BAKED_CULL_NONE, BAKED_TINT_NONE, false, p,
+            ))
+            f += 1u8
+        }
+        quads_28.push(BakedModelQuad {
+            x: [0i16, 64i16, 64i16, 0i16],
+            y: [0i16, 0i16, 64i16, 64i16],
+            z: [0i16, 64i16, 64i16, 0i16],
+            uv: [0u16; 8],
+            sprite_id: 0u32,
+            cull_face: BAKED_CULL_NONE,
+            normal_face: FACE_NORTH,
+            tint_index: BAKED_TINT_NONE,
+            shade: false,
+            render_pass: p,
+        })
+        p += 1u8
+    }
+
+    let tbl: BakedModelTable = baked_model_table_new(2u32)
+    assert baked_model_table_set_state(mut tbl, 1u32, quads_28.view_of(), BakedOcclusion.None)
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut pad, 0u8, 15u8)
+    padded_section_set(mut pad, 4u32, 4u32, 4u32, 1u16)
+
+    let sprites: [SpriteRect; 1] = [sprite_rect_full()]
+    let no_tints: [u32] = []
+    let out: BakedSectionMesh = baked_section_mesh_with_capacity(64u64)
+    out.translucent_quads = Vec.with_capacity<TranslucentQuad>(16u64)
+    let st: MeshStats = mesh_section_baked(pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16), mut out)
+
+    assert st.solid == 7u32
+    assert st.cutout == 7u32
+    assert st.translucent == 7u32
+    assert out.translucent_quads.len() == 7u64
+    assert baked_mesh_pass_quad_count(out, LAYER_SOLID) == 7u32
+    assert baked_mesh_pass_quad_count(out, LAYER_CUTOUT) == 7u32
+    assert baked_mesh_pass_quad_count(out, LAYER_TRANSLUCENT) == 7u32
+    assert baked_mesh_pass_quad_count(out, BAKED_PASS_TRIPWIRE) == 7u32
+    assert baked_mesh_pass_quad_count(out, 4u8) == 0u32
+    assert out.vertices.len() == 28u64 * 4u64
+    assert out.indices.len() == 28u64 * 6u64
+
+    let b: u64 = 0u64
+    while b < 28u64 {
+        let r: BakedBucketRange = out.buckets[b]
+        assert r.vertex_count == 4u32
+        assert r.index_count == 6u32
+        assert r.first_vertex == (b * 4u64).to_u32()
+        assert r.first_index == (b * 6u64).to_u32()
+        b += 1u64
+    }
+    let v27: TerrainVertex = out.vertices[out.buckets[27u64].first_vertex.to_u64()]
+    assert terrain_vertex_render_pass(v27) == BAKED_PASS_TRIPWIRE
+    assert terrain_vertex_facing_bucket(v27) == BAKED_BUCKET_UNASSIGNED
+    assert terrain_vertex_normal_face(v27) == FACE_NORTH
+
+    let reg: RegionOriginTable = region_origin_table_new(256u32, 384u32)
+    assert reg.buckets.len() == 256u64 * 28u64
+    assert region_origin_table_upsert(mut reg, 0i32, 0i32, 0i32, out) == .Some(0u16)
+    let pv: u8 = 0u8
+    while pv < 4u8 {
+        let fv: u8 = 0u8
+        while fv < 7u8 {
+            let d: RegionBucketDraw = region_origin_table_bucket(reg, 0u16, pv, fv)
+            assert d.index_count == 6u32
+            assert d.first_index == (pv.to_u32() * 7u32 + fv.to_u32()) * 6u32
+            fv += 1u8
+        }
+        pv += 1u8
+    }
+    assert region_origin_table_bucket(reg, 0u16, 4u8, FACE_UP).index_count == 0u32
+    assert region_origin_table_bucket(reg, 0u16, BAKED_PASS_TRIPWIRE, 7u8).index_count == 0u32
+
+    // Side-view mask keeps West + Unassigned (slot 6) for passes 0..=2, and expands to all 7 for Tripwire.
+    let batch: MultiDrawBatch = multi_draw_batch_new(64u64)
+    let side_mask: [u8; 1] = [(1u8 << BAKED_BUCKET_WEST) | (1u8 << BAKED_BUCKET_UNASSIGNED)]
+    assert region_origin_table_emit_pass(reg, LAYER_SOLID, side_mask, mut batch) == 2u32
+    assert region_origin_table_emit_pass(reg, LAYER_CUTOUT, side_mask, mut batch) == 2u32
+    assert region_origin_table_emit_pass(reg, LAYER_TRANSLUCENT, side_mask, mut batch) == 2u32
+    assert region_origin_table_emit_pass(reg, BAKED_PASS_TRIPWIRE, side_mask, mut batch) == 7u32
+
+    // Zero mask (and bit-7-only garbage mask) still suppresses Tripwire; out-of-range pass yields 0.
+    let zero_mask: [u8; 1] = [0u8]
+    let hi_mask: [u8; 1] = [0x80u8]
+    assert region_origin_table_emit_pass(reg, BAKED_PASS_TRIPWIRE, zero_mask, mut batch) == 0u32
+    assert region_origin_table_emit_pass(reg, BAKED_PASS_TRIPWIRE, hi_mask, mut batch) == 0u32
+    assert region_origin_table_emit_pass(reg, 4u8, side_mask, mut batch) == 0u32
+
+    // Empty mask slice emits all 7 buckets for every pass including Tripwire.
+    let empty_mask: [u8] = []
+    assert region_origin_table_emit_pass(reg, BAKED_PASS_TRIPWIRE, empty_mask, mut batch) == 7u32
+
+    // Zero heap allocation across all 4 passes and 28 buckets when buffers are pre-reserved.
+    let got: u64 = bmt_budget_mesh_and_emit_28(
+        pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16),
+        mut out, reg, side_mask, mut batch,
+    )
+    assert got == 28u64 + 2u64 + 2u64 + 2u64 + 7u64
+}
