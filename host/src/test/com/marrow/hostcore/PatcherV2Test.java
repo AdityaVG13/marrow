@@ -187,6 +187,7 @@ public final class PatcherV2Test {
         testInvertedHeadVeto();
         testHeadFilterIntArgs();
         testCodeTypeAnnotationsRemappedAndUnknownDeclined();
+        testRenderSkySubStagesAndReal1211Jar();
 
         System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
             + " classFileVerified=" + verifiedCount
@@ -2011,6 +2012,7 @@ public final class PatcherV2Test {
         private final Map<String, Integer> mref = new HashMap<String, Integer>();
         private final int thisIdx;
         private final int superIdx;
+        private final List<byte[]> fields = new ArrayList<byte[]>();
         private final List<byte[]> methods = new ArrayList<byte[]>();
 
         MiniClassBuilder(int major, String internalName) {
@@ -2093,6 +2095,31 @@ public final class PatcherV2Test {
             return idx;
         }
 
+        int cpFieldref(String owner, String name, String desc) {
+            int ci = cpClass(owner);
+            int nti = cpNat(name, desc);
+            int idx = nextCp++;
+            cpOut.write(9);
+            cpOut.write((ci >>> 8) & 0xFF);
+            cpOut.write(ci & 0xFF);
+            cpOut.write((nti >>> 8) & 0xFF);
+            cpOut.write(nti & 0xFF);
+            return idx;
+        }
+
+        void addField(int flags, String name, String desc) throws IOException {
+            int ni = cpUtf8(name);
+            int di = cpUtf8(desc);
+            ByteArrayOutputStream fo = new ByteArrayOutputStream(8);
+            DataOutputStream fdos = new DataOutputStream(fo);
+            fdos.writeShort(flags);
+            fdos.writeShort(ni);
+            fdos.writeShort(di);
+            fdos.writeShort(0);
+            fdos.flush();
+            fields.add(fo.toByteArray());
+        }
+
         void addMethod(int flags, String name, String desc, int maxStack, int maxLocals,
                 byte[] code, int[][] exTable, String[] subNames, byte[][] subBodies) throws IOException {
             int nameIdx = cpUtf8(name);
@@ -2151,7 +2178,10 @@ public final class PatcherV2Test {
             dos.writeShort(thisIdx);
             dos.writeShort(superIdx);
             dos.writeShort(0);
-            dos.writeShort(0);
+            dos.writeShort(fields.size());
+            for (byte[] f : fields) {
+                dos.write(f);
+            }
             dos.writeShort(methods.size());
             for (byte[] m : methods) {
                 dos.write(m);
@@ -3400,6 +3430,648 @@ public final class PatcherV2Test {
         check(inspectCode(mixed, "good", "(I)V").codeLen == 6, "sibling method patched (6 B)");
     }
 
+    private static void testRenderSkySubStagesAndReal1211Jar() throws Exception {
+        // 1. Fail-closed guardrails.
+        check(Mc21PatchPlan.patchRenderSkySubStages(null, "renderSky", "()V") == null,
+            "patchRenderSkySubStages(null) returns null");
+        check(Mc21PatchPlan.patchRenderSkySubStages(new byte[10], "renderSky", "()V") == null,
+            "patchRenderSkySubStages(short) returns null");
+        check(Mc21PatchPlan.patchRenderSkySubStages(null, (SymbolTable) null) == null,
+            "patchRenderSkySubStages(null, null SymbolTable) returns null");
+
+        MiniClassBuilder emptyCb = new MiniClassBuilder(52, "com/marrow/hostcore/EmptySkyStub");
+        emptyCb.addMethod(ACC_PUBLIC | ACC_STATIC, "renderSky", "()V", 1, 0,
+            new byte[] { (byte) 0xB1 }, null, null, null);
+        check(Mc21PatchPlan.patchRenderSkySubStages(emptyCb.toBytes(), "renderSky", "()V") == null,
+            "patchRenderSkySubStages declines empty stub without <clinit>");
+
+        // 2. Synthetic major-52 LevelRenderer matching 1.21.1 renderSky control flow + StackMapTable.
+        final String rsCls = "com/mojang/blaze3d/systems/RenderSystem";
+        final String upCls = "com/marrow/hostcore/SkyUploadStub";
+        final String skyCls = "com/marrow/hostcore/SyntheticSkyRenderer";
+        final String skyDesc = "(ZZZZ)V";
+        byte[] rsBytes = buildStubRenderSystem(rsCls);
+        byte[] upBytes = buildStubUploader(upCls);
+        byte[] synthRaw = buildSyntheticSkyRenderer(skyCls, rsCls, upCls, skyDesc, false);
+        byte[] synthRvta = buildSyntheticSkyRenderer(skyCls, rsCls, upCls, skyDesc, true);
+
+        check(Mc21PatchPlan.patchRenderSkySubStages(synthRvta, "renderSky", skyDesc) == null,
+            "patchRenderSkySubStages declines RuntimeVisibleTypeAnnotations on Code");
+        check(Mc21PatchPlan.patchRenderSkySubStages(synthRaw, "missing", skyDesc) == null,
+            "patchRenderSkySubStages returns null for missing method");
+
+        // Build exact ClassPlan for LevelRenderer (2 hooks: HEAD + TAIL onGbufferPhase).
+        String mojangSkyDesc = "(Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;FLnet/minecraft/client/Camera;ZLjava/lang/Runnable;)V";
+        Mc21PatchPlan.ResolvedHook headRh = new Mc21PatchPlan.ResolvedHook(
+            Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "renderSky", mojangSkyDesc,
+            skyCls, "renderSky", skyDesc, false, true,
+            MethodHook.head("renderSky", skyDesc, Mc21PatchPlan.BRIDGE_CLASS, "onGbufferPhase", "(IZ)V",
+                intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), intConst(1))
+        );
+        Mc21PatchPlan.ResolvedHook tailRh = new Mc21PatchPlan.ResolvedHook(
+            Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "renderSky", mojangSkyDesc,
+            skyCls, "renderSky", skyDesc, false, true,
+            MethodHook.tail("renderSky", skyDesc, Mc21PatchPlan.BRIDGE_CLASS, "onGbufferPhase", "(IZ)V",
+                intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), intConst(0))
+        );
+        Mc21PatchPlan.ClassPlan synthPlan = new Mc21PatchPlan.ClassPlan(
+            Mc21PatchPlan.MOJANG_LEVEL_RENDERER, skyCls,
+            Arrays.asList(headRh, tailRh), Collections.<InjectField>emptyList());
+        check(synthPlan.hooks().size() == 2, "LevelRenderer ClassPlan preserves exact 2 renderSky hook count");
+
+        CodeInfo synthOrigInfo = inspectCode(synthRaw, "renderSky", skyDesc);
+        byte[] synthPatched = synthPlan.patch(synthRaw);
+        check(synthPatched != null, "ClassPlan.patch patches synthetic renderSky");
+        CodeInfo synthNewInfo = inspectCode(synthPatched, "renderSky", skyDesc);
+        check(synthNewInfo.codeLen == synthOrigInfo.codeLen + 18 + 42,
+            "synthetic renderSky grew by 18 B (HEAD + 2 TAIL) + 42 B (sub-stages): "
+                + (synthNewInfo.codeLen - synthOrigInfo.codeLen));
+        check(Mc21PatchPlan.patchRenderSkySubStages(synthPatched, "renderSky", skyDesc) == null,
+            "patchRenderSkySubStages is idempotent on synthetic class");
+
+        // Load and execute patched synthetic class under real JVM verifier (JDK 25 and JRE 8).
+        final Map<String, byte[]> defs = new HashMap<String, byte[]>();
+        defs.put(rsCls.replace('/', '.'), rsBytes);
+        defs.put(upCls.replace('/', '.'), upBytes);
+        defs.put(skyCls.replace('/', '.'), synthPatched);
+        ClassLoader skyCl = new ClassLoader(PatcherV2Test.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                if (b != null) {
+                    Class<?> c = findLoadedClass(name);
+                    if (c == null) {
+                        c = defineClass(name, b, 0, b.length);
+                    }
+                    if (resolve) {
+                        resolveClass(c);
+                    }
+                    return c;
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+        Class<?> loadedSky = Class.forName(skyCls.replace('/', '.'), true, skyCl);
+        Object skyInst = loadedSky.getDeclaredConstructor().newInstance();
+        Method renderSkyM = loadedSky.getMethod("renderSky", boolean.class, boolean.class, boolean.class, boolean.class);
+
+        com.marrow.bridge.MarrowBridge.GbufferListener prevGb = com.marrow.bridge.MarrowBridge.gbufferListener;
+        com.marrow.bridge.MarrowBridge.GbufferListener prevDraw = com.marrow.bridge.MarrowBridge.gbufferDrawListener;
+        try {
+            // Zero-error no-op when no listener is attached.
+            com.marrow.bridge.MarrowBridge.gbufferListener = null;
+            com.marrow.bridge.MarrowBridge.gbufferDrawListener = null;
+            long errBefore = com.marrow.bridge.MarrowBridge.errorCount();
+            renderSkyM.invoke(skyInst, Boolean.FALSE, Boolean.TRUE, Boolean.TRUE, Boolean.TRUE);
+            check(com.marrow.bridge.MarrowBridge.errorCount() == errBefore,
+                "patched renderSky is zero-error no-op when gbufferListener == null");
+
+            final List<String> events = new ArrayList<String>();
+            com.marrow.bridge.MarrowBridge.gbufferListener = new com.marrow.bridge.MarrowBridge.GbufferListener() {
+                @Override
+                public void onGbufferPhase(int stage, boolean enter) {
+                    events.add("P:" + stage + ":" + (enter ? 1 : 0));
+                }
+
+                @Override
+                public void onRenderStage(int mcRenderStage) {
+                    events.add("S:" + mcRenderStage);
+                }
+            };
+
+            events.clear();
+            renderSkyM.invoke(skyInst, Boolean.TRUE, Boolean.FALSE, Boolean.FALSE, Boolean.FALSE);
+            check(Arrays.asList("P:11:1", "P:11:0").equals(events),
+                "early return emits only SKYBASIC enter/exit: " + events);
+
+            events.clear();
+            renderSkyM.invoke(skyInst, Boolean.FALSE, Boolean.FALSE, Boolean.FALSE, Boolean.FALSE);
+            check(Arrays.asList("P:11:1", "S:1", "P:12:1", "S:4", "S:5", "P:11:1", "S:-1", "P:11:0").equals(events),
+                "daytime above horizon emits SKY/SKYTEXTURED/SUN/MOON/SKYBASIC/-1: " + events);
+
+            events.clear();
+            renderSkyM.invoke(skyInst, Boolean.FALSE, Boolean.TRUE, Boolean.FALSE, Boolean.FALSE);
+            check(Arrays.asList("P:11:1", "S:1", "S:2", "P:12:1", "S:4", "S:5", "P:11:1", "S:-1", "P:11:0").equals(events),
+                "sunset branch emits SUNSET(2) before SKYTEXTURED: " + events);
+
+            events.clear();
+            renderSkyM.invoke(skyInst, Boolean.FALSE, Boolean.FALSE, Boolean.TRUE, Boolean.FALSE);
+            check(Arrays.asList("P:11:1", "S:1", "P:12:1", "S:4", "S:5", "P:11:1", "S:6", "S:-1", "P:11:0").equals(events),
+                "nighttime branch emits STARS(6) after SKYBASIC restore: " + events);
+
+            events.clear();
+            renderSkyM.invoke(skyInst, Boolean.FALSE, Boolean.TRUE, Boolean.TRUE, Boolean.TRUE);
+            check(Arrays.asList("P:11:1", "S:1", "S:2", "P:12:1", "S:4", "S:5", "P:11:1", "S:6", "S:7", "S:-1", "P:11:0")
+                    .equals(events),
+                "all branches emit full sub-stage sequence including VOID(7): " + events);
+        } finally {
+            com.marrow.bridge.MarrowBridge.gbufferListener = prevGb;
+            com.marrow.bridge.MarrowBridge.gbufferDrawListener = prevDraw;
+        }
+
+        // 3. Real minecraft-1.21.1-client.jar LevelRenderer.renderSky verification (read-only).
+        String prismEnv = System.getenv("MARROW_PRISM_DIR");
+        String appData = System.getenv("APPDATA");
+        Path prism = prismEnv != null && !prismEnv.isEmpty()
+            ? Paths.get(prismEnv)
+            : (appData != null && !appData.isEmpty() ? Paths.get(appData, "PrismLauncher") : null);
+        if (prism == null) {
+            return;
+        }
+        Path jar21 = prism.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+        if (!Files.isRegularFile(jar21)) {
+            return;
+        }
+        try (JarFile jf = new JarFile(jar21.toFile())) {
+            String[] lrTarget = locateLevelRendererRenderSky121(jf);
+            check(lrTarget != null, "located 1.21.1 LevelRenderer.renderSky without hardcoded obfuscated names");
+            if (lrTarget == null) {
+                return;
+            }
+            String lrClass = lrTarget[0];
+            String skyName = lrTarget[1];
+            String realSkyDesc = lrTarget[2];
+            JarEntry je = jf.getJarEntry(lrClass + ".class");
+            check(je != null, "1.21.1 JAR contains LevelRenderer class");
+            if (je == null) {
+                return;
+            }
+            byte[] lrRaw = readJarEntryBytes(jf, je);
+            CodeInfo origInfo = inspectCode(lrRaw, skyName, realSkyDesc);
+            check(origInfo.codeLen == 1122, "real 1.21.1 renderSky original codeLen == 1122 (got " + origInfo.codeLen + ")");
+
+            // Standalone patchRenderSkySubStages + idempotency + ClassFile.verify.
+            byte[] standalone = Mc21PatchPlan.patchRenderSkySubStages(lrRaw, skyName, realSkyDesc);
+            check(standalone != null, "real 1.21.1 renderSky standalone sub-stage patch succeeded");
+            if (standalone != null) {
+                CodeInfo stInfo = inspectCode(standalone, skyName, realSkyDesc);
+                check(stInfo.codeLen == origInfo.codeLen + 42,
+                    "real 1.21.1 renderSky standalone grew by 42 B (got " + (stInfo.codeLen - origInfo.codeLen) + ")");
+                check(Mc21PatchPlan.patchRenderSkySubStages(standalone, skyName, realSkyDesc) == null,
+                    "real 1.21.1 renderSky standalone patch is idempotent");
+                verify25WithJarFallback(
+                    standalone, "real 1.21.1 LevelRenderer renderSky standalone", jar21, prism.resolve("libraries"));
+            }
+
+            // Full ClassPlan.patch (HEAD + TAIL + patchRenderSkySubStages) + idempotency + call sequence.
+            Mc21PatchPlan.ResolvedHook rHead = new Mc21PatchPlan.ResolvedHook(
+                Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "renderSky", mojangSkyDesc,
+                lrClass, skyName, realSkyDesc, false, true,
+                MethodHook.head(skyName, realSkyDesc, Mc21PatchPlan.BRIDGE_CLASS, "onGbufferPhase", "(IZ)V",
+                    intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), intConst(1))
+            );
+            Mc21PatchPlan.ResolvedHook rTail = new Mc21PatchPlan.ResolvedHook(
+                Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "renderSky", mojangSkyDesc,
+                lrClass, skyName, realSkyDesc, false, true,
+                MethodHook.tail(skyName, realSkyDesc, Mc21PatchPlan.BRIDGE_CLASS, "onGbufferPhase", "(IZ)V",
+                    intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), intConst(0))
+            );
+            Mc21PatchPlan.ClassPlan lrPlan = new Mc21PatchPlan.ClassPlan(
+                Mc21PatchPlan.MOJANG_LEVEL_RENDERER, lrClass,
+                Arrays.asList(rHead, rTail), Collections.<InjectField>emptyList());
+            byte[] fullPatched = lrPlan.patch(lrRaw);
+            check(fullPatched != null, "real 1.21.1 LevelRenderer ClassPlan.patch succeeded");
+            if (fullPatched != null) {
+                CodeInfo fpInfo = inspectCode(fullPatched, skyName, realSkyDesc);
+                check(fpInfo.codeLen == origInfo.codeLen + 36 + 42,
+                    "real 1.21.1 renderSky full patch grew by 78 B (got " + (fpInfo.codeLen - origInfo.codeLen) + ")");
+                check(Mc21PatchPlan.patchRenderSkySubStages(fullPatched, skyName, realSkyDesc) == null,
+                    "real 1.21.1 renderSky full patch is idempotent under patchRenderSkySubStages");
+                List<String> calls = extractBridgeSkyCalls(fullPatched, skyName, realSkyDesc);
+                List<String> expected = Arrays.asList(
+                    "P:11:1",
+                    "P:11:0", "P:11:0", "P:11:0", "P:11:0",
+                    "S:1", "S:2", "P:12:1", "S:4", "S:5", "P:11:1", "S:6", "S:7", "S:-1",
+                    "P:11:0"
+                );
+                check(expected.equals(calls),
+                    "real 1.21.1 renderSky exact ordered MarrowBridge calls: " + calls);
+                verifyRealSkyBranchGuards(fullPatched, skyName, realSkyDesc);
+                verify25WithJarFallback(
+                    fullPatched, "real 1.21.1 LevelRenderer ClassPlan.patch", jar21, prism.resolve("libraries"));
+            }
+        }
+    }
+
+    private static byte[] buildStubRenderSystem(String internalName) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        byte[] ret = new byte[] { (byte) 0xB1 };
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "depthMask", "(Z)V", 0, 1, ret, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "setShaderColor", "(FFFF)V", 0, 4, ret, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "enableBlend", "()V", 0, 0, ret, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "setShader", "(Ljava/util/function/Supplier;)V", 0, 1, ret, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "blendFuncSeparate", "()V", 0, 0, ret, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "setShaderTexture", "(ILjava/lang/String;)V", 0, 2, ret, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "disableBlend", "()V", 0, 0, ret, null, null, null);
+        return cb.toBytes();
+    }
+
+    private static byte[] buildStubUploader(String internalName) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "draw", "(Ljava/lang/Object;)V", 0, 1,
+            new byte[] { (byte) 0xB1 }, null, null, null);
+        return cb.toBytes();
+    }
+
+    private static byte[] buildSyntheticSkyRenderer(
+        String cls, String rsCls, String upCls, String skyDesc, boolean attachRvta
+    ) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, cls);
+        int objInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        int sunStr = cb.cpString("textures/environment/sun.png");
+        int moonStr = cb.cpString("textures/environment/moon_phases.png");
+        int sunField = cb.cpFieldref(cls, "SUN_LOC", "Ljava/lang/String;");
+        int moonField = cb.cpFieldref(cls, "MOON_LOC", "Ljava/lang/String;");
+        int mDepth = cb.cpMethodref(rsCls, "depthMask", "(Z)V");
+        int mColor = cb.cpMethodref(rsCls, "setShaderColor", "(FFFF)V");
+        int mEnBlend = cb.cpMethodref(rsCls, "enableBlend", "()V");
+        int mSetShader = cb.cpMethodref(rsCls, "setShader", "(Ljava/util/function/Supplier;)V");
+        int mBlendSep = cb.cpMethodref(rsCls, "blendFuncSeparate", "()V");
+        int mSetTex = cb.cpMethodref(rsCls, "setShaderTexture", "(ILjava/lang/String;)V");
+        int mDisBlend = cb.cpMethodref(rsCls, "disableBlend", "()V");
+        int mDraw = cb.cpMethodref(upCls, "draw", "(Ljava/lang/Object;)V");
+        cb.addField(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "SUN_LOC", "Ljava/lang/String;");
+        cb.addField(ACC_PUBLIC | ACC_STATIC | ACC_FINAL, "MOON_LOC", "Ljava/lang/String;");
+
+        // <init>()V
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { 0x2A, (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit, (byte) 0xB1 },
+            null, null, null);
+
+        // <clinit>()V: ldc_w "moon"; putstatic MOON_LOC; ldc_w "sun"; putstatic SUN_LOC; return
+        ByteArrayOutputStream ci = new ByteArrayOutputStream();
+        ci.write(0x13); ci.write(moonStr >>> 8); ci.write(moonStr);
+        ci.write(0xB3); ci.write(moonField >>> 8); ci.write(moonField);
+        ci.write(0x13); ci.write(sunStr >>> 8); ci.write(sunStr);
+        ci.write(0xB3); ci.write(sunField >>> 8); ci.write(sunField);
+        ci.write(0xB1);
+        cb.addMethod(ACC_STATIC, "<clinit>", "()V", 1, 0, ci.toByteArray(), null, null, null);
+
+        // renderSky(boolean early, boolean sunset, boolean stars, boolean belowHorizon)
+        ByteArrayOutputStream bc = new ByteArrayOutputStream();
+        // 0: iload_1; ifeq +4 -> 5; return
+        bc.write(0x1B);
+        int earlyIfPc = bc.size(); bc.write(0x99); bc.write(0); bc.write(0);
+        bc.write(0xB1);
+        int afterEarlyPc = bc.size();
+        // depthMask(false); enableBlend()
+        bc.write(0x03);
+        bc.write(0xB8); bc.write(mDepth >>> 8); bc.write(mDepth);
+        bc.write(0xB8); bc.write(mEnBlend >>> 8); bc.write(mEnBlend);
+        // if (sunset) { setShader(null); }
+        bc.write(0x1C);
+        int sunsetIfPc = bc.size(); bc.write(0x99); bc.write(0); bc.write(0);
+        bc.write(0x01);
+        bc.write(0xB8); bc.write(mSetShader >>> 8); bc.write(mSetShader);
+        int afterSunsetPc = bc.size();
+        // blendFuncSeparate(); setShader(null); setShaderTexture(0, SUN_LOC); draw(null);
+        bc.write(0xB8); bc.write(mBlendSep >>> 8); bc.write(mBlendSep);
+        bc.write(0x01);
+        bc.write(0xB8); bc.write(mSetShader >>> 8); bc.write(mSetShader);
+        bc.write(0x03);
+        bc.write(0xB2); bc.write(sunField >>> 8); bc.write(sunField);
+        bc.write(0xB8); bc.write(mSetTex >>> 8); bc.write(mSetTex);
+        bc.write(0x01);
+        bc.write(0xB8); bc.write(mDraw >>> 8); bc.write(mDraw);
+        // setShaderTexture(0, MOON_LOC); draw(null);
+        bc.write(0x03);
+        bc.write(0xB2); bc.write(moonField >>> 8); bc.write(moonField);
+        bc.write(0xB8); bc.write(mSetTex >>> 8); bc.write(mSetTex);
+        bc.write(0x01);
+        bc.write(0xB8); bc.write(mDraw >>> 8); bc.write(mDraw);
+        // if (stars > 0) -> iload_3; ifle afterStars { setShaderColor(1,1,1,1); }
+        bc.write(0x1D);
+        int starsIfPc = bc.size(); bc.write(0x9E); bc.write(0); bc.write(0);
+        bc.write(0x0C); bc.write(0x0C); bc.write(0x0C); bc.write(0x0C);
+        bc.write(0xB8); bc.write(mColor >>> 8); bc.write(mColor);
+        int afterStarsPc = bc.size();
+        // disableBlend();
+        bc.write(0xB8); bc.write(mDisBlend >>> 8); bc.write(mDisBlend);
+        // if (belowHorizon) -> (iload 4 -> i2d -> dconst_0 -> dcmpg -> ifge)? Use: iload 4; i2d; dneg; dconst_0; dcmpg; ifge afterVoid
+        bc.write(0x15); bc.write(4);
+        bc.write(0x87); // i2d (1.0 when true, 0.0 when false)
+        bc.write(0x77); // dneg (-1.0 when true, -0.0 when false)
+        bc.write(0x0E); // dconst_0
+        bc.write(0x98); // dcmpg (-1 when true, 0 when false)
+        int voidIfPc = bc.size(); bc.write(0x9C); bc.write(0); bc.write(0);
+        bc.write(0x00); // nop inside void branch
+        int afterVoidPc = bc.size();
+        // depthMask(true); return;
+        bc.write(0x04);
+        bc.write(0xB8); bc.write(mDepth >>> 8); bc.write(mDepth);
+        bc.write(0xB1);
+
+        byte[] code = bc.toByteArray();
+        patchS16(code, earlyIfPc, afterEarlyPc - earlyIfPc);
+        patchS16(code, sunsetIfPc, afterSunsetPc - sunsetIfPc);
+        patchS16(code, starsIfPc, afterStarsPc - starsIfPc);
+        patchS16(code, voidIfPc, afterVoidPc - voidIfPc);
+
+        // StackMapTable: 4 same_frame entries at afterEarlyPc, afterSunsetPc, afterStarsPc, afterVoidPc.
+        int[] targets = { afterEarlyPc, afterSunsetPc, afterStarsPc, afterVoidPc };
+        ByteArrayOutputStream smt = new ByteArrayOutputStream();
+        smt.write(0); smt.write(targets.length);
+        int prev = -1;
+        for (int i = 0; i < targets.length; i++) {
+            int d = i == 0 ? targets[i] : (targets[i] - prev - 1);
+            if (d <= 63) {
+                smt.write(d);
+            } else {
+                smt.write(251); smt.write(d >>> 8); smt.write(d);
+            }
+            prev = targets[i];
+        }
+        String[] subNames = attachRvta
+            ? new String[] { "StackMapTable", "RuntimeVisibleTypeAnnotations" }
+            : new String[] { "StackMapTable" };
+        byte[][] subBodies = attachRvta
+            ? new byte[][] { smt.toByteArray(), new byte[] { 0, 0 } }
+            : new byte[][] { smt.toByteArray() };
+        cb.addMethod(ACC_PUBLIC, "renderSky", skyDesc, 6, 5, code, null, subNames, subBodies);
+        return cb.toBytes();
+    }
+
+    private static void patchS16(byte[] code, int branchPc, int rel) {
+        code[branchPc + 1] = (byte) (rel >>> 8);
+        code[branchPc + 2] = (byte) rel;
+    }
+
+    private static String[] locateLevelRendererRenderSky121(JarFile jf) throws IOException {
+        java.util.Enumeration<JarEntry> en = jf.entries();
+        while (en.hasMoreElements()) {
+            JarEntry je = en.nextElement();
+            String name = je.getName();
+            if (!name.endsWith(".class") || name.indexOf('/') >= 0 || je.getSize() < 16384L) {
+                continue;
+            }
+            byte[] raw = readJarEntryBytes(jf, je);
+            if (raw.length < 24 || u32(raw, 0) != 0xCAFEBABE) {
+                continue;
+            }
+            int cpCount = u16(raw, 8);
+            String[] utf8 = new String[cpCount];
+            int p = 10;
+            boolean hasSun = false;
+            boolean hasMoon = false;
+            for (int i = 1; i < cpCount; i++) {
+                int tag = raw[p++] & 0xFF;
+                if (tag == 1) {
+                    int len = u16(raw, p);
+                    String s = new String(raw, p + 2, len, StandardCharsets.UTF_8);
+                    utf8[i] = s;
+                    if ("textures/environment/sun.png".equals(s)) {
+                        hasSun = true;
+                    } else if ("textures/environment/moon_phases.png".equals(s)) {
+                        hasMoon = true;
+                    }
+                    p += 2 + len;
+                } else if (tag == 5 || tag == 6) {
+                    p += 8;
+                    i++;
+                } else if (tag == 3 || tag == 4 || tag == 9 || tag == 10 || tag == 11 || tag == 12 || tag == 17 || tag == 18) {
+                    p += 4;
+                } else if (tag == 15) {
+                    p += 3;
+                } else {
+                    p += 2;
+                }
+            }
+            if (!hasSun || !hasMoon) {
+                continue;
+            }
+            p += 6;
+            p += 2 + u16(raw, p) * 2;
+            int fc = u16(raw, p);
+            p += 2;
+            for (int i = 0; i < fc; i++) {
+                p += 6;
+                int ac = u16(raw, p);
+                p += 2;
+                for (int a = 0; a < ac; a++) {
+                    p += 6 + u32(raw, p + 2);
+                }
+            }
+            int mc = u16(raw, p);
+            p += 2;
+            String prefix = "(Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;FL";
+            String suffix = ";ZLjava/lang/Runnable;)V";
+            for (int i = 0; i < mc; i++) {
+                String mn = utf8[u16(raw, p + 2)];
+                String md = utf8[u16(raw, p + 4)];
+                int ac = u16(raw, p + 6);
+                p += 8;
+                for (int a = 0; a < ac; a++) {
+                    p += 6 + u32(raw, p + 2);
+                }
+                if (mn != null && md != null && md.startsWith(prefix) && md.endsWith(suffix)) {
+                    return new String[] { name.substring(0, name.length() - 6), mn, md };
+                }
+            }
+        }
+        return null;
+    }
+
+    private static byte[] readJarEntryBytes(JarFile jf, JarEntry je) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(4096, (int) je.getSize()));
+        try (InputStream in = jf.getInputStream(je)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static void verifyRealSkyBranchGuards(byte[] cf, String methodName, String methodDesc) {
+        int cpCount = u16(cf, 8);
+        String[] utf8 = new String[cpCount];
+        int[] clsName = new int[cpCount];
+        int[] mrCls = new int[cpCount];
+        int[] mrNat = new int[cpCount];
+        int[] natName = new int[cpCount];
+        int[] natDesc = new int[cpCount];
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = cf[p++] & 0xFF;
+            if (tag == 1) {
+                int len = u16(cf, p);
+                utf8[i] = new String(cf, p + 2, len, StandardCharsets.UTF_8);
+                p += 2 + len;
+            } else if (tag == 5 || tag == 6) {
+                p += 8;
+                i++;
+            } else if (tag == 7) {
+                clsName[i] = u16(cf, p);
+                p += 2;
+            } else if (tag == 10) {
+                mrCls[i] = u16(cf, p);
+                mrNat[i] = u16(cf, p + 2);
+                p += 4;
+            } else if (tag == 12) {
+                natName[i] = u16(cf, p);
+                natDesc[i] = u16(cf, p + 2);
+                p += 4;
+            } else if (tag == 3 || tag == 4 || tag == 9 || tag == 11 || tag == 17 || tag == 18) {
+                p += 4;
+            } else if (tag == 15) {
+                p += 3;
+            } else {
+                p += 2;
+            }
+        }
+        byte[] code = inspectCode(cf, methodName, methodDesc).codeRaw;
+        int sunsetPc = -1, starsPc = -1, voidPc = -1;
+        int ifnullPc = -1, ifnullTarget = -1;
+        int iflePc = -1, ifleTarget = -1;
+        int ifgePc = -1, ifgeTarget = -1;
+        int disableBlendPc = -1;
+        int prev1 = Integer.MIN_VALUE;
+        int prevOp = -1;
+        int pc = 0;
+        while (pc < code.length) {
+            int op = code[pc] & 0xFF;
+            int len = (op <= 0x0F || (op >= 0x1A && op <= 0x35) || (op >= 0x3B && op <= 0x83)
+                || (op >= 0x85 && op <= 0x98) || (op >= 0xAC && op <= 0xB1)
+                || op == 0xBE || op == 0xBF || op == 0xC2 || op == 0xC3) ? 1
+                : (op == 0x10 || op == 0x12 || (op >= 0x15 && op <= 0x19)
+                    || (op >= 0x36 && op <= 0x3A) || op == 0xA9 || op == 0xBC) ? 2
+                : (op == 0x11 || op == 0x13 || op == 0x14 || op == 0x84
+                    || (op >= 0x99 && op <= 0xA8) || (op >= 0xB2 && op <= 0xB8)
+                    || op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1
+                    || op == 0xC6 || op == 0xC7) ? 3
+                : (op == 0xC5 ? 4 : 5);
+            if (op == 0xC6 && ifnullPc < 0) {
+                ifnullPc = pc;
+                ifnullTarget = pc + (short) u16(code, pc + 1);
+            } else if (op == 0x9E && iflePc < 0) {
+                iflePc = pc;
+                ifleTarget = pc + (short) u16(code, pc + 1);
+            } else if (op == 0x9C && disableBlendPc >= 0 && (prevOp == 0x98 || prevOp == 0x97) && ifgePc < 0) {
+                ifgePc = pc;
+                ifgeTarget = pc + (short) u16(code, pc + 1);
+            } else if (op == 0xB8) {
+                int mr = u16(code, pc + 1);
+                String own = utf8[clsName[mrCls[mr]]];
+                String nm = utf8[natName[mrNat[mr]]];
+                String ds = utf8[natDesc[mrNat[mr]]];
+                if (Mc21PatchPlan.MOJANG_RENDER_SYSTEM.equals(own) && "disableBlend".equals(nm)) {
+                    disableBlendPc = pc;
+                } else if (Mc21PatchPlan.BRIDGE_CLASS.equals(own) && "onRenderStage".equals(nm) && "(I)V".equals(ds)) {
+                    if (prev1 == ShaderGbufferBridge.MC_RENDER_STAGE_SUNSET) {
+                        sunsetPc = pc;
+                    } else if (prev1 == ShaderGbufferBridge.MC_RENDER_STAGE_STARS) {
+                        starsPc = pc;
+                    } else if (prev1 == ShaderGbufferBridge.MC_RENDER_STAGE_VOID) {
+                        voidPc = pc;
+                    }
+                }
+            }
+            prev1 = (op >= 0x02 && op <= 0x08) ? (op - 0x03)
+                : (op == 0x10 ? code[pc + 1] : (op == 0x11 ? (short) u16(code, pc + 1) : Integer.MIN_VALUE));
+            prevOp = op;
+            pc += len;
+        }
+        check(ifnullPc >= 0 && sunsetPc > ifnullPc && sunsetPc < ifnullTarget,
+            "SUNSET(2) strictly inside sunrise ifnull branch (" + ifnullPc + " < " + sunsetPc + " < " + ifnullTarget + ")");
+        check(iflePc >= 0 && starsPc > iflePc && starsPc < ifleTarget,
+            "STARS(6) strictly inside starBrightness ifle branch (" + iflePc + " < " + starsPc + " < " + ifleTarget + ")");
+        check(ifgePc >= 0 && voidPc > ifgePc && voidPc < ifgeTarget,
+            "VOID(7) strictly inside horizon dcmpg/ifge branch (" + ifgePc + " < " + voidPc + " < " + ifgeTarget + ")");
+    }
+
+    private static List<String> extractBridgeSkyCalls(byte[] cf, String methodName, String methodDesc) {
+        int cpCount = u16(cf, 8);
+        String[] utf8 = new String[cpCount];
+        int[] clsName = new int[cpCount];
+        int[] mrCls = new int[cpCount];
+        int[] mrNat = new int[cpCount];
+        int[] natName = new int[cpCount];
+        int[] natDesc = new int[cpCount];
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = cf[p++] & 0xFF;
+            if (tag == 1) {
+                int len = u16(cf, p);
+                utf8[i] = new String(cf, p + 2, len, StandardCharsets.UTF_8);
+                p += 2 + len;
+            } else if (tag == 5 || tag == 6) {
+                p += 8;
+                i++;
+            } else if (tag == 7) {
+                clsName[i] = u16(cf, p);
+                p += 2;
+            } else if (tag == 10) {
+                mrCls[i] = u16(cf, p);
+                mrNat[i] = u16(cf, p + 2);
+                p += 4;
+            } else if (tag == 12) {
+                natName[i] = u16(cf, p);
+                natDesc[i] = u16(cf, p + 2);
+                p += 4;
+            } else if (tag == 3 || tag == 4 || tag == 9 || tag == 11 || tag == 17 || tag == 18) {
+                p += 4;
+            } else if (tag == 15) {
+                p += 3;
+            } else {
+                p += 2;
+            }
+        }
+        CodeInfo info = inspectCode(cf, methodName, methodDesc);
+        byte[] code = info.codeRaw;
+        List<String> out = new ArrayList<String>();
+        int prev2 = Integer.MIN_VALUE;
+        int prev1 = Integer.MIN_VALUE;
+        int pc = 0;
+        while (pc < code.length) {
+            int op = code[pc] & 0xFF;
+            int len;
+            if (op <= 0x0F || (op >= 0x1A && op <= 0x35) || (op >= 0x3B && op <= 0x83)
+                || (op >= 0x85 && op <= 0x98) || (op >= 0xAC && op <= 0xB1)
+                || op == 0xBE || op == 0xBF || op == 0xC2 || op == 0xC3) {
+                len = 1;
+            } else if (op == 0x10 || op == 0x12 || (op >= 0x15 && op <= 0x19)
+                || (op >= 0x36 && op <= 0x3A) || op == 0xA9 || op == 0xBC) {
+                len = 2;
+            } else if (op == 0x11 || op == 0x13 || op == 0x14 || op == 0x84
+                || (op >= 0x99 && op <= 0xA8) || (op >= 0xB2 && op <= 0xB8)
+                || op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1
+                || op == 0xC6 || op == 0xC7) {
+                len = 3;
+            } else if (op == 0xC5) {
+                len = 4;
+            } else {
+                len = 5;
+            }
+            if (op == 0xB8) {
+                int mr = u16(code, pc + 1);
+                String own = utf8[clsName[mrCls[mr]]];
+                String nm = utf8[natName[mrNat[mr]]];
+                String ds = utf8[natDesc[mrNat[mr]]];
+                if (Mc21PatchPlan.BRIDGE_CLASS.equals(own)) {
+                    if ("onGbufferPhase".equals(nm) && "(IZ)V".equals(ds)) {
+                        out.add("P:" + prev2 + ":" + prev1);
+                    } else if ("onRenderStage".equals(nm) && "(I)V".equals(ds)) {
+                        out.add("S:" + prev1);
+                    }
+                }
+            }
+            int pushed = Integer.MIN_VALUE;
+            if (op >= 0x02 && op <= 0x08) {
+                pushed = op - 0x03;
+            } else if (op == 0x10) {
+                pushed = code[pc + 1];
+            } else if (op == 0x11) {
+                pushed = (short) u16(code, pc + 1);
+            }
+            prev2 = prev1;
+            prev1 = pushed;
+            pc += len;
+        }
+        return out;
+    }
+
     private static void collectJars(Path root, List<URL> urls) throws IOException {
         if (!Files.isDirectory(root)) {
             return;
@@ -3431,7 +4103,15 @@ public final class PatcherV2Test {
         if (libsRoot != null) {
             collectJars(libsRoot.resolve("org").resolve("joml"), urls);
             collectJars(libsRoot.resolve("org").resolve("lwjgl"), urls);
+            collectJars(libsRoot.resolve("org").resolve("slf4j"), urls);
+            collectJars(libsRoot.resolve("org").resolve("apache").resolve("commons"), urls);
             collectJars(libsRoot.resolve("com").resolve("google").resolve("guava"), urls);
+            collectJars(libsRoot.resolve("com").resolve("google").resolve("code").resolve("gson"), urls);
+            collectJars(libsRoot.resolve("com").resolve("mojang").resolve("authlib"), urls);
+            collectJars(libsRoot.resolve("com").resolve("mojang").resolve("brigadier"), urls);
+            collectJars(libsRoot.resolve("com").resolve("mojang").resolve("datafixerupper"), urls);
+            collectJars(libsRoot.resolve("it").resolve("unimi").resolve("dsi").resolve("fastutil"), urls);
+            collectJars(libsRoot.resolve("io").resolve("netty"), urls);
         }
         try (URLClassLoader jarCl = new URLClassLoader(urls.toArray(new URL[urls.size()]),
                 PatcherV2Test.class.getClassLoader())) {

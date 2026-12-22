@@ -276,12 +276,25 @@ public final class Mc21PatchPlan {
         private final List<ResolvedHook> hooks;
         private final List<MethodHook> methodHooks;
         private final List<InjectField> injectedFields;
+        private final String skySunField;
+        private final String skyMoonField;
 
         ClassPlan(
             String mojangOwner,
             String runtimeOwner,
             List<ResolvedHook> hooks,
             List<InjectField> injectedFields
+        ) {
+            this(mojangOwner, runtimeOwner, hooks, injectedFields, null, null);
+        }
+
+        ClassPlan(
+            String mojangOwner,
+            String runtimeOwner,
+            List<ResolvedHook> hooks,
+            List<InjectField> injectedFields,
+            String skySunField,
+            String skyMoonField
         ) {
             this.mojangOwner = mojangOwner;
             this.runtimeOwner = runtimeOwner;
@@ -294,6 +307,8 @@ public final class Mc21PatchPlan {
             this.injectedFields = injectedFields == null || injectedFields.isEmpty()
                 ? Collections.<InjectField>emptyList()
                 : Collections.unmodifiableList(new ArrayList<InjectField>(injectedFields));
+            this.skySunField = skySunField;
+            this.skyMoonField = skyMoonField;
         }
 
         public String mojangOwner() { return mojangOwner; }
@@ -361,6 +376,28 @@ public final class Mc21PatchPlan {
                         patched != null ? patched : classBytes, drawRuntimeName);
                     if (wrapped != null) {
                         return wrapped;
+                    }
+                }
+            } else if (MOJANG_LEVEL_RENDERER.equals(mojangOwner)) {
+                String skyRuntimeName = null;
+                String skyRuntimeDesc = null;
+                for (int i = 0; i < hooks.size(); i++) {
+                    ResolvedHook rh = hooks.get(i);
+                    if ("renderSky".equals(rh.mojangMember())
+                        && DESC_RENDER_SKY.equals(rh.mojangDesc())
+                        && GBUFFER_PHASE_METHOD.equals(rh.hook().targetName)
+                        && rh.hook().point == ClassFilePatcherV2.Point.HEAD) {
+                        skyRuntimeName = rh.runtimeMember();
+                        skyRuntimeDesc = rh.runtimeDesc();
+                        break;
+                    }
+                }
+                if (skyRuntimeName != null && skyRuntimeDesc != null) {
+                    byte[] split = patchRenderSkySubStages(
+                        patched != null ? patched : classBytes,
+                        skyRuntimeName, skyRuntimeDesc, skySunField, skyMoonField);
+                    if (split != null) {
+                        return split;
                     }
                 }
             }
@@ -1101,6 +1138,1142 @@ public final class Mc21PatchPlan {
             pc += len;
         }
         return pc == to;
+    }
+
+    private static final String GBUFFER_PHASE_METHOD = "onGbufferPhase";
+    private static final String GBUFFER_PHASE_DESC = "(IZ)V";
+    private static final String RENDER_STAGE_METHOD = "onRenderStage";
+    private static final String RENDER_STAGE_DESC = "(I)V";
+    private static final String SUN_TEXTURE_PATH = "textures/environment/sun.png";
+    private static final String MOON_TEXTURE_PATH = "textures/environment/moon_phases.png";
+    private static final String SUPPLIER_SHADER_DESC = "(Ljava/util/function/Supplier;)V";
+    private static final String DEPTH_MASK_DESC = "(Z)V";
+    private static final String SHADER_COLOR_DESC = "(FFFF)V";
+
+    /**
+     * Convenience wrapper resolving {@code LevelRenderer.renderSky} and optional
+     * {@code SUN_LOCATION}/{@code MOON_LOCATION} fields through {@code symbols}.
+     *
+     * @return patched classfile bytes, or {@code null} when unchanged, already patched, or unmatched.
+     */
+    static byte[] patchRenderSkySubStages(byte[] classBytes, SymbolTable symbols) {
+        if (classBytes == null || symbols == null) {
+            return null;
+        }
+        SymbolTable.Entry sky = symbols.findMethod(MOJANG_LEVEL_RENDERER, "renderSky", DESC_RENDER_SKY);
+        if (sky == null || sky.name() == null || sky.name().isEmpty()) {
+            return null;
+        }
+        String rtDesc = (sky.desc() != null && !sky.desc().isEmpty())
+            ? sky.desc()
+            : remapDescriptorStrict(DESC_RENDER_SKY, symbols);
+        if (rtDesc == null) {
+            return null;
+        }
+        SymbolTable.Entry sunF = symbols.findField(MOJANG_LEVEL_RENDERER, "SUN_LOCATION");
+        SymbolTable.Entry moonF = symbols.findField(MOJANG_LEVEL_RENDERER, "MOON_LOCATION");
+        return patchRenderSkySubStages(
+            classBytes,
+            sky.name(),
+            rtDesc,
+            sunF != null && !sunF.name().isEmpty() ? sunF.name() : null,
+            moonF != null && !moonF.name().isEmpty() ? moonF.name() : null
+        );
+    }
+
+    /**
+     * Idempotently splits Minecraft 1.21.1 {@code LevelRenderer.renderSky} into its canonical
+     * G-buffer stage and {@code MC_RENDER_STAGE_*} sub-stages using unobfuscated
+     * {@code RenderSystem} call boundaries and {@code <clinit>}-discovered sun/moon texture fields.
+     *
+     * @return patched classfile bytes, or {@code null} when absent, already patched, or unmatched.
+     */
+    static byte[] patchRenderSkySubStages(byte[] classBytes, String methodName, String methodDesc) {
+        return patchRenderSkySubStages(classBytes, methodName, methodDesc, null, null);
+    }
+
+    /**
+     * Idempotently inserts {@code MarrowBridge.onRenderStage(int)} and
+     * {@code MarrowBridge.onGbufferPhase(int, boolean)} transitions into {@code LevelRenderer.renderSky}
+     * ({@code SKY}, {@code SUNSET}, {@code SKYTEXTURED} + {@code SUN}, {@code MOON}, return to
+     * {@code SKYBASIC}, {@code STARS}, {@code VOID}, and {@code -1} reset before exit).
+     *
+     * <p>All insertion boundaries are resolved strictly from unobfuscated
+     * {@code com/mojang/blaze3d/systems/RenderSystem} invocations, matching {@code <clinit>} texture
+     * path constants (or explicit {@code SymbolTable} field overrides), and structured control flow.
+     * Fails closed (returns {@code null}) when any anchor is missing or an unsupported Code
+     * sub-attribute is present.
+     */
+    static byte[] patchRenderSkySubStages(
+        byte[] classBytes,
+        String methodName,
+        String methodDesc,
+        String sunFieldOverride,
+        String moonFieldOverride
+    ) {
+        if (classBytes == null || classBytes.length < 24
+            || methodName == null || methodName.isEmpty()
+            || methodDesc == null || methodDesc.isEmpty()) {
+            return null;
+        }
+        if (readU32(classBytes, 0) != 0xCAFEBABE) {
+            throw new IllegalArgumentException("Bad classfile magic");
+        }
+        int origCpCount = readU16(classBytes, 8);
+        if (origCpCount < 1) {
+            throw new IllegalArgumentException("Invalid constant pool count: " + origCpCount);
+        }
+        int cpStart = 10;
+        String[] utf8ByIdx = new String[origCpCount];
+        int[] classNameByIdx = new int[origCpCount];
+        int[] stringUtfByIdx = new int[origCpCount];
+        int[] refClassByIdx = new int[origCpCount];
+        int[] refNatByIdx = new int[origCpCount];
+        int[] refTagByIdx = new int[origCpCount];
+        int[] natNameByIdx = new int[origCpCount];
+        int[] natDescByIdx = new int[origCpCount];
+        int pos = cpStart;
+        for (int i = 1; i < origCpCount; i++) {
+            int tag = classBytes[pos++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    int len = readU16(classBytes, pos);
+                    pos += 2;
+                    utf8ByIdx[i] = new String(classBytes, pos, len, java.nio.charset.StandardCharsets.UTF_8);
+                    pos += len;
+                    break;
+                }
+                case 3:
+                case 4:
+                    pos += 4;
+                    break;
+                case 5:
+                case 6:
+                    pos += 8;
+                    i++;
+                    break;
+                case 7:
+                    classNameByIdx[i] = readU16(classBytes, pos);
+                    pos += 2;
+                    break;
+                case 8:
+                    stringUtfByIdx[i] = readU16(classBytes, pos);
+                    pos += 2;
+                    break;
+                case 9:
+                case 10:
+                case 11:
+                    refTagByIdx[i] = tag;
+                    refClassByIdx[i] = readU16(classBytes, pos);
+                    refNatByIdx[i] = readU16(classBytes, pos + 2);
+                    pos += 4;
+                    break;
+                case 12:
+                    natNameByIdx[i] = readU16(classBytes, pos);
+                    natDescByIdx[i] = readU16(classBytes, pos + 2);
+                    pos += 4;
+                    break;
+                case 15:
+                    pos += 3;
+                    break;
+                case 16:
+                case 19:
+                case 20:
+                    pos += 2;
+                    break;
+                case 17:
+                case 18:
+                    pos += 4;
+                    break;
+                default:
+                    throw new IllegalArgumentException("Unsupported constant pool tag " + tag + " at index " + i);
+            }
+        }
+        int cpEnd = pos;
+        int headerAndFieldsStart = pos;
+        int thisClassIdx = readU16(classBytes, pos + 2);
+        String thisClassName = cpClassName(thisClassIdx, classNameByIdx, utf8ByIdx);
+        if (thisClassName == null || thisClassName.isEmpty()) {
+            return null;
+        }
+        pos += 6; // access_flags, this_class, super_class
+        int ifaceCount = readU16(classBytes, pos);
+        pos += 2 + ifaceCount * 2;
+        int fieldCount = readU16(classBytes, pos);
+        pos += 2;
+        for (int i = 0; i < fieldCount; i++) {
+            pos = skipClassAttributes(classBytes, pos + 6);
+        }
+        int methodsStart = pos;
+        int methodCount = readU16(classBytes, pos);
+        pos += 2;
+
+        // First scan method table to find <clinit> (for sun/moon texture fields) and target renderSky.
+        int clinitCodeBody = -1;
+        int targetMethodIdx = -1;
+        int targetCodeAttrPos = -1;
+        int scan = pos;
+        for (int i = 0; i < methodCount; i++) {
+            int nameIdx = readU16(classBytes, scan + 2);
+            int descIdx = readU16(classBytes, scan + 4);
+            String mName = nameIdx < utf8ByIdx.length ? utf8ByIdx[nameIdx] : null;
+            String mDesc = descIdx < utf8ByIdx.length ? utf8ByIdx[descIdx] : null;
+            int attrCount = readU16(classBytes, scan + 6);
+            int ap = scan + 8;
+            boolean isClinit = "<clinit>".equals(mName) && "()V".equals(mDesc);
+            boolean isTarget = targetMethodIdx < 0 && methodName.equals(mName) && methodDesc.equals(mDesc);
+            for (int a = 0; a < attrCount; a++) {
+                int aNameIdx = readU16(classBytes, ap);
+                int aLen = readU32(classBytes, ap + 2);
+                String aName = aNameIdx < utf8ByIdx.length ? utf8ByIdx[aNameIdx] : null;
+                if ("Code".equals(aName)) {
+                    if (isClinit && clinitCodeBody < 0 && aLen >= 8) {
+                        clinitCodeBody = ap + 6;
+                    } else if (isTarget && targetCodeAttrPos < 0 && aLen >= 8) {
+                        targetMethodIdx = i;
+                        targetCodeAttrPos = ap;
+                    }
+                }
+                ap += 6 + aLen;
+            }
+            scan = ap;
+        }
+        if (targetMethodIdx < 0 || targetCodeAttrPos < 0) {
+            return null;
+        }
+
+        String sunField = sunFieldOverride;
+        String moonField = moonFieldOverride;
+        if ((sunField == null || moonField == null) && clinitCodeBody >= 0) {
+            String[] discovered = findSkyTextureFieldsInClinit(
+                classBytes, clinitCodeBody, thisClassName,
+                utf8ByIdx, classNameByIdx, stringUtfByIdx, refTagByIdx,
+                refClassByIdx, refNatByIdx, natNameByIdx, natDescByIdx
+            );
+            if (sunField == null) {
+                sunField = discovered[0];
+            }
+            if (moonField == null) {
+                moonField = discovered[1];
+            }
+        }
+        if (sunField == null || moonField == null) {
+            return null;
+        }
+
+        // Reuse existing MarrowBridge constant-pool entries when present.
+        int bridgeUtfIdx = -1;
+        int bridgeClsIdx = -1;
+        int phaseMrIdx = -1;
+        int stageMrIdx = -1;
+        for (int i = 1; i < origCpCount; i++) {
+            if (bridgeUtfIdx < 0 && BRIDGE_CLASS.equals(utf8ByIdx[i])) {
+                bridgeUtfIdx = i;
+            }
+            if (bridgeClsIdx < 0 && BRIDGE_CLASS.equals(cpClassName(i, classNameByIdx, utf8ByIdx))) {
+                bridgeClsIdx = i;
+            }
+            if (refTagByIdx[i] == 10) {
+                String own = cpClassName(refClassByIdx[i], classNameByIdx, utf8ByIdx);
+                if (BRIDGE_CLASS.equals(own)) {
+                    int ni = refNatByIdx[i];
+                    String nm = (ni > 0 && ni < natNameByIdx.length) ? utf8ByIdx[natNameByIdx[ni]] : null;
+                    String ds = (ni > 0 && ni < natDescByIdx.length) ? utf8ByIdx[natDescByIdx[ni]] : null;
+                    if (phaseMrIdx < 0 && GBUFFER_PHASE_METHOD.equals(nm) && GBUFFER_PHASE_DESC.equals(ds)) {
+                        phaseMrIdx = i;
+                    } else if (stageMrIdx < 0 && RENDER_STAGE_METHOD.equals(nm) && RENDER_STAGE_DESC.equals(ds)) {
+                        stageMrIdx = i;
+                    }
+                }
+            }
+        }
+
+        int codeBody = targetCodeAttrPos + 6;
+        int codeBodyLen = readU32(classBytes, targetCodeAttrPos + 2);
+        int maxStack = readU16(classBytes, codeBody);
+        int maxLocals = readU16(classBytes, codeBody + 2);
+        int codeLen = readU32(classBytes, codeBody + 4);
+        int codeOff = codeBody + 8;
+        if (codeLen <= 0 || codeLen > codeBodyLen - 8 || maxStack > MAX_U2 - 2) {
+            return null;
+        }
+
+        // Decode instruction stream of renderSky.
+        int[] oldPc = new int[Math.max(16, codeLen / 2)];
+        int[] oldLen = new int[oldPc.length];
+        int[] oldOp = new int[oldPc.length];
+        int instrCount = 0;
+        int pc = 0;
+        while (pc < codeLen) {
+            int op = classBytes[codeOff + pc] & 0xFF;
+            int len = skyInstrLength(classBytes, codeOff, pc, codeLen);
+            if (len <= 0 || pc + len > codeLen) {
+                return null;
+            }
+            if (instrCount == oldPc.length) {
+                int grow = oldPc.length * 2;
+                oldPc = java.util.Arrays.copyOf(oldPc, grow);
+                oldLen = java.util.Arrays.copyOf(oldLen, grow);
+                oldOp = java.util.Arrays.copyOf(oldOp, grow);
+            }
+            oldPc[instrCount] = pc;
+            oldLen[instrCount] = len;
+            oldOp[instrCount] = op;
+            instrCount++;
+            pc += len;
+        }
+
+        // Idempotency: return null if renderSky already calls MarrowBridge.onRenderStage(int).
+        if (stageMrIdx > 0) {
+            for (int i = 0; i < instrCount; i++) {
+                if (oldOp[i] == 0xB8 && readU16(classBytes, codeOff + oldPc[i] + 1) == stageMrIdx) {
+                    return null;
+                }
+            }
+        }
+
+        // Locate all 8 canonical renderSky boundaries in strict control-flow order.
+        int skyIdx = -1;
+        for (int i = 1; i < instrCount; i++) {
+            if (oldOp[i] == 0xB8 && oldOp[i - 1] == 0x03
+                && isMethodRef(classBytes, codeOff + oldPc[i] + 1, MOJANG_RENDER_SYSTEM, "depthMask",
+                    DEPTH_MASK_DESC, refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx,
+                    natNameByIdx, natDescByIdx, utf8ByIdx)) {
+                skyIdx = i;
+                break;
+            }
+        }
+        int enableBlendIdx = findInvokeStaticAfter(
+            classBytes, codeOff, oldPc, oldOp, instrCount, skyIdx + 1,
+            MOJANG_RENDER_SYSTEM, "enableBlend", "()V",
+            refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx);
+        int blendSepIdx = findInvokeStaticAfter(
+            classBytes, codeOff, oldPc, oldOp, instrCount, enableBlendIdx + 1,
+            MOJANG_RENDER_SYSTEM, "blendFuncSeparate", null,
+            refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx);
+        if (skyIdx < 0 || enableBlendIdx < 0 || blendSepIdx < 0) {
+            return null;
+        }
+        int sunsetIdx = findInvokeStaticBetween(
+            classBytes, codeOff, oldPc, oldOp, enableBlendIdx + 1, blendSepIdx,
+            MOJANG_RENDER_SYSTEM, "setShader", SUPPLIER_SHADER_DESC,
+            refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx);
+        int sunIdx = findSetShaderTextureForField(
+            classBytes, codeOff, oldPc, oldOp, instrCount, blendSepIdx + 1,
+            thisClassName, sunField,
+            refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx);
+        int moonIdx = findSetShaderTextureForField(
+            classBytes, codeOff, oldPc, oldOp, instrCount, sunIdx + 1,
+            thisClassName, moonField,
+            refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx);
+        if (sunsetIdx < 0 || sunIdx < 0 || moonIdx < 0) {
+            return null;
+        }
+
+        // Identify the single-argument void static draw call (BufferUploader.drawWithShader) between
+        // sun and moon, then locate its matching invocation right after the moon quad setup.
+        String sunDrawOwner = null;
+        String sunDrawName = null;
+        String sunDrawDesc = null;
+        for (int i = sunIdx + 1; i < moonIdx; i++) {
+            if (oldOp[i] == 0xB8) {
+                int mr = readU16(classBytes, codeOff + oldPc[i] + 1);
+                if (mr > 0 && mr < refTagByIdx.length && refTagByIdx[mr] == 10) {
+                    String own = cpClassName(refClassByIdx[mr], classNameByIdx, utf8ByIdx);
+                    int ni = refNatByIdx[mr];
+                    String nm = (ni > 0 && ni < natNameByIdx.length) ? utf8ByIdx[natNameByIdx[ni]] : null;
+                    String ds = (ni > 0 && ni < natDescByIdx.length) ? utf8ByIdx[natDescByIdx[ni]] : null;
+                    if (own != null && nm != null && ds != null
+                        && !MOJANG_RENDER_SYSTEM.equals(own) && !BRIDGE_CLASS.equals(own)
+                        && ds.startsWith("(L") && ds.endsWith(";)V") && ds.indexOf(';') == ds.length() - 3) {
+                        sunDrawOwner = own;
+                        sunDrawName = nm;
+                        sunDrawDesc = ds;
+                        break;
+                    }
+                }
+            }
+        }
+        int moonDrawIdx = sunDrawOwner == null ? -1 : findInvokeStaticAfter(
+            classBytes, codeOff, oldPc, oldOp, instrCount, moonIdx + 1,
+            sunDrawOwner, sunDrawName, sunDrawDesc,
+            refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx);
+        int disableBlendIdx = moonDrawIdx < 0 ? -1 : findInvokeStaticAfter(
+            classBytes, codeOff, oldPc, oldOp, instrCount, moonDrawIdx + 1,
+            MOJANG_RENDER_SYSTEM, "disableBlend", "()V",
+            refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx);
+        if (moonDrawIdx < 0 || disableBlendIdx < 0) {
+            return null;
+        }
+
+        // Stars branch: ifle skipping past the star draw block, with setShaderColor inside.
+        int starsIdx = -1;
+        for (int i = moonDrawIdx + 1; i < disableBlendIdx; i++) {
+            if (oldOp[i] == 0x9E) { // ifle
+                int skipPc = oldPc[i] + readS16(classBytes, codeOff + oldPc[i] + 1);
+                if (skipPc > oldPc[i] && skipPc <= oldPc[disableBlendIdx]) {
+                    for (int j = i + 1; j < disableBlendIdx && oldPc[j] < skipPc; j++) {
+                        if (oldOp[j] == 0xB8
+                            && isMethodRef(classBytes, codeOff + oldPc[j] + 1, MOJANG_RENDER_SYSTEM,
+                                "setShaderColor", SHADER_COLOR_DESC, refTagByIdx, refClassByIdx,
+                                refNatByIdx, classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx)) {
+                            starsIdx = j;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        int depthMaskTrueIdx = -1;
+        for (int i = disableBlendIdx + 1; i < instrCount; i++) {
+            if (oldOp[i] == 0xB8 && oldOp[i - 1] == 0x04
+                && isMethodRef(classBytes, codeOff + oldPc[i] + 1, MOJANG_RENDER_SYSTEM, "depthMask",
+                    DEPTH_MASK_DESC, refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx,
+                    natNameByIdx, natDescByIdx, utf8ByIdx)) {
+                depthMaskTrueIdx = i;
+                break;
+            }
+        }
+        if (starsIdx < 0 || depthMaskTrueIdx < 0) {
+            return null;
+        }
+
+        // Void disc branch: dcmpg/dcmpl + ifge skipping past the dark lower-hemisphere draw.
+        int voidIdx = -1;
+        for (int i = disableBlendIdx + 1; i < depthMaskTrueIdx; i++) {
+            if (oldOp[i] == 0x9C && (oldOp[i - 1] == 0x98 || oldOp[i - 1] == 0x97)) { // ifge after dcmpg/dcmpl
+                int skipPc = oldPc[i] + readS16(classBytes, codeOff + oldPc[i] + 1);
+                if (skipPc > oldPc[i] && skipPc <= oldPc[depthMaskTrueIdx]) {
+                    voidIdx = i;
+                    break;
+                }
+            }
+        }
+        if (voidIdx < 0) {
+            return null;
+        }
+
+        // Append only the missing MarrowBridge constant-pool entries.
+        java.io.ByteArrayOutputStream cpExtra = new java.io.ByteArrayOutputStream(96);
+        int nextIdx = origCpCount;
+        if (bridgeClsIdx < 0) {
+            if (bridgeUtfIdx < 0) {
+                bridgeUtfIdx = nextIdx++;
+                writeUtf8Cp(cpExtra, BRIDGE_CLASS);
+            }
+            bridgeClsIdx = nextIdx++;
+            cpExtra.write(7);
+            writeU16(cpExtra, bridgeUtfIdx);
+        }
+        if (phaseMrIdx < 0) {
+            int nmIdx = nextIdx++;
+            writeUtf8Cp(cpExtra, GBUFFER_PHASE_METHOD);
+            int dsIdx = nextIdx++;
+            writeUtf8Cp(cpExtra, GBUFFER_PHASE_DESC);
+            int natIdx = nextIdx++;
+            cpExtra.write(12);
+            writeU16(cpExtra, nmIdx);
+            writeU16(cpExtra, dsIdx);
+            phaseMrIdx = nextIdx++;
+            cpExtra.write(10);
+            writeU16(cpExtra, bridgeClsIdx);
+            writeU16(cpExtra, natIdx);
+        }
+        if (stageMrIdx < 0) {
+            int nmIdx = nextIdx++;
+            writeUtf8Cp(cpExtra, RENDER_STAGE_METHOD);
+            int dsIdx = nextIdx++;
+            writeUtf8Cp(cpExtra, RENDER_STAGE_DESC);
+            int natIdx = nextIdx++;
+            cpExtra.write(12);
+            writeU16(cpExtra, nmIdx);
+            writeU16(cpExtra, dsIdx);
+            stageMrIdx = nextIdx++;
+            cpExtra.write(10);
+            writeU16(cpExtra, bridgeClsIdx);
+            writeU16(cpExtra, natIdx);
+        }
+        if (nextIdx > MAX_U2) {
+            return null;
+        }
+
+        byte[][] afterSnippet = new byte[instrCount][];
+        afterSnippet[skyIdx] = encodeRenderStageCall(stageMrIdx, ShaderGbufferBridge.MC_RENDER_STAGE_SKY);
+        afterSnippet[sunsetIdx] = encodeRenderStageCall(stageMrIdx, ShaderGbufferBridge.MC_RENDER_STAGE_SUNSET);
+        afterSnippet[sunIdx] = concatBytes(
+            encodeGbufferPhaseCall(phaseMrIdx, ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED, true),
+            encodeRenderStageCall(stageMrIdx, ShaderGbufferBridge.MC_RENDER_STAGE_SUN)
+        );
+        afterSnippet[moonIdx] = encodeRenderStageCall(stageMrIdx, ShaderGbufferBridge.MC_RENDER_STAGE_MOON);
+        afterSnippet[moonDrawIdx] = encodeGbufferPhaseCall(
+            phaseMrIdx, ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, true);
+        afterSnippet[starsIdx] = encodeRenderStageCall(stageMrIdx, ShaderGbufferBridge.MC_RENDER_STAGE_STARS);
+        afterSnippet[voidIdx] = encodeRenderStageCall(stageMrIdx, ShaderGbufferBridge.MC_RENDER_STAGE_VOID);
+        afterSnippet[depthMaskTrueIdx] = encodeRenderStageCall(stageMrIdx, -1);
+
+        byte[] newCodeBody = rewriteCodeWithAfterSnippets(
+            classBytes, codeBody, codeBodyLen, maxStack + 2, maxLocals,
+            codeOff, codeLen, oldPc, oldLen, oldOp, instrCount, afterSnippet, utf8ByIdx
+        );
+        if (newCodeBody == null) {
+            return null;
+        }
+
+        java.io.ByteArrayOutputStream methodsOut = new java.io.ByteArrayOutputStream(
+            classBytes.length - methodsStart + newCodeBody.length);
+        writeU16(methodsOut, methodCount);
+        int mp = pos;
+        for (int i = 0; i < methodCount; i++) {
+            methodsOut.write(classBytes, mp, 6);
+            int attrCount = readU16(classBytes, mp + 6);
+            writeU16(methodsOut, attrCount);
+            mp += 8;
+            for (int a = 0; a < attrCount; a++) {
+                int aNameIdx = readU16(classBytes, mp);
+                int aLen = readU32(classBytes, mp + 2);
+                if (mp == targetCodeAttrPos) {
+                    writeU16(methodsOut, aNameIdx);
+                    writeU32(methodsOut, newCodeBody.length);
+                    methodsOut.write(newCodeBody, 0, newCodeBody.length);
+                } else {
+                    methodsOut.write(classBytes, mp, 6 + aLen);
+                }
+                mp += 6 + aLen;
+            }
+        }
+        int classAttrsStart = mp;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(
+            classBytes.length + cpExtra.size() + 128);
+        out.write(classBytes, 0, 8);
+        writeU16(out, nextIdx);
+        out.write(classBytes, cpStart, cpEnd - cpStart);
+        byte[] cpExtraBytes = cpExtra.toByteArray();
+        out.write(cpExtraBytes, 0, cpExtraBytes.length);
+        out.write(classBytes, headerAndFieldsStart, methodsStart - headerAndFieldsStart);
+        byte[] methodsBytes = methodsOut.toByteArray();
+        out.write(methodsBytes, 0, methodsBytes.length);
+        out.write(classBytes, classAttrsStart, classBytes.length - classAttrsStart);
+        return out.toByteArray();
+    }
+
+    private static String[] findSkyTextureFieldsInClinit(
+        byte[] b, int codeBody, String thisClassName,
+        String[] utf8ByIdx, int[] classNameByIdx, int[] stringUtfByIdx,
+        int[] refTagByIdx, int[] refClassByIdx, int[] refNatByIdx,
+        int[] natNameByIdx, int[] natDescByIdx
+    ) {
+        String[] out = new String[2];
+        int codeLen = readU32(b, codeBody + 4);
+        int codeOff = codeBody + 8;
+        if (codeLen <= 0 || codeOff + codeLen > b.length) {
+            return out;
+        }
+        int pendingSlot = -1;
+        int stepsSinceLdc = 0;
+        int pc = 0;
+        while (pc < codeLen) {
+            int op = b[codeOff + pc] & 0xFF;
+            int len = skyInstrLength(b, codeOff, pc, codeLen);
+            if (len <= 0 || pc + len > codeLen) {
+                break;
+            }
+            if (op == 0x12 || op == 0x13) { // ldc / ldc_w
+                int idx = op == 0x12 ? (b[codeOff + pc + 1] & 0xFF) : readU16(b, codeOff + pc + 1);
+                String lit = (idx > 0 && idx < stringUtfByIdx.length && stringUtfByIdx[idx] > 0)
+                    ? utf8ByIdx[stringUtfByIdx[idx]] : null;
+                if (SUN_TEXTURE_PATH.equals(lit)) {
+                    pendingSlot = 0;
+                    stepsSinceLdc = 0;
+                } else if (MOON_TEXTURE_PATH.equals(lit)) {
+                    pendingSlot = 1;
+                    stepsSinceLdc = 0;
+                } else {
+                    pendingSlot = -1;
+                }
+            } else if (pendingSlot >= 0) {
+                stepsSinceLdc++;
+                if (op == 0xB3 && stepsSinceLdc <= 3) { // putstatic
+                    int fr = readU16(b, codeOff + pc + 1);
+                    if (fr > 0 && fr < refTagByIdx.length && refTagByIdx[fr] == 9) {
+                        String own = cpClassName(refClassByIdx[fr], classNameByIdx, utf8ByIdx);
+                        int ni = refNatByIdx[fr];
+                        String nm = (ni > 0 && ni < natNameByIdx.length) ? utf8ByIdx[natNameByIdx[ni]] : null;
+                        String ds = (ni > 0 && ni < natDescByIdx.length) ? utf8ByIdx[natDescByIdx[ni]] : null;
+                        if (thisClassName.equals(own) && nm != null && ds != null
+                            && ds.startsWith("L") && ds.endsWith(";")) {
+                            out[pendingSlot] = nm;
+                        }
+                    }
+                    pendingSlot = -1;
+                } else if (op != 0xB8 || stepsSinceLdc > 3) {
+                    pendingSlot = -1;
+                }
+            }
+            pc += len;
+        }
+        return out;
+    }
+
+    private static int findSetShaderTextureForField(
+        byte[] b, int codeOff, int[] oldPc, int[] oldOp, int instrCount, int fromIdx,
+        String thisClassName, String fieldName,
+        int[] refTagByIdx, int[] refClassByIdx, int[] refNatByIdx,
+        int[] classNameByIdx, int[] natNameByIdx, int[] natDescByIdx, String[] utf8ByIdx
+    ) {
+        if (fromIdx < 1 || fieldName == null) {
+            return -1;
+        }
+        for (int i = fromIdx; i < instrCount; i++) {
+            if (oldOp[i] == 0xB8 && oldOp[i - 1] == 0xB2) { // getstatic; invokestatic
+                int fr = readU16(b, codeOff + oldPc[i - 1] + 1);
+                if (fr <= 0 || fr >= refTagByIdx.length || refTagByIdx[fr] != 9) {
+                    continue;
+                }
+                String fOwn = cpClassName(refClassByIdx[fr], classNameByIdx, utf8ByIdx);
+                int fNi = refNatByIdx[fr];
+                String fNm = (fNi > 0 && fNi < natNameByIdx.length) ? utf8ByIdx[natNameByIdx[fNi]] : null;
+                String fDs = (fNi > 0 && fNi < natDescByIdx.length) ? utf8ByIdx[natDescByIdx[fNi]] : null;
+                if (!thisClassName.equals(fOwn) || !fieldName.equals(fNm) || fDs == null) {
+                    continue;
+                }
+                String expectedDesc = "(I" + fDs + ")V";
+                if (isMethodRef(b, codeOff + oldPc[i] + 1, MOJANG_RENDER_SYSTEM, "setShaderTexture",
+                    expectedDesc, refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx,
+                    natNameByIdx, natDescByIdx, utf8ByIdx)) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static int findInvokeStaticAfter(
+        byte[] b, int codeOff, int[] oldPc, int[] oldOp, int instrCount, int fromIdx,
+        String owner, String name, String descOrNull,
+        int[] refTagByIdx, int[] refClassByIdx, int[] refNatByIdx,
+        int[] classNameByIdx, int[] natNameByIdx, int[] natDescByIdx, String[] utf8ByIdx
+    ) {
+        return findInvokeStaticBetween(
+            b, codeOff, oldPc, oldOp, fromIdx, instrCount, owner, name, descOrNull,
+            refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx);
+    }
+
+    private static int findInvokeStaticBetween(
+        byte[] b, int codeOff, int[] oldPc, int[] oldOp, int fromIdx, int toExclusive,
+        String owner, String name, String descOrNull,
+        int[] refTagByIdx, int[] refClassByIdx, int[] refNatByIdx,
+        int[] classNameByIdx, int[] natNameByIdx, int[] natDescByIdx, String[] utf8ByIdx
+    ) {
+        if (fromIdx < 0 || fromIdx >= toExclusive) {
+            return -1;
+        }
+        for (int i = fromIdx; i < toExclusive; i++) {
+            if (oldOp[i] == 0xB8 && isMethodRef(
+                b, codeOff + oldPc[i] + 1, owner, name, descOrNull,
+                refTagByIdx, refClassByIdx, refNatByIdx, classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isMethodRef(
+        byte[] b, int cpIdxOff, String owner, String name, String descOrNull,
+        int[] refTagByIdx, int[] refClassByIdx, int[] refNatByIdx,
+        int[] classNameByIdx, int[] natNameByIdx, int[] natDescByIdx, String[] utf8ByIdx
+    ) {
+        int mr = readU16(b, cpIdxOff);
+        if (mr <= 0 || mr >= refTagByIdx.length || refTagByIdx[mr] != 10) {
+            return false;
+        }
+        String own = cpClassName(refClassByIdx[mr], classNameByIdx, utf8ByIdx);
+        int ni = refNatByIdx[mr];
+        String nm = (ni > 0 && ni < natNameByIdx.length) ? utf8ByIdx[natNameByIdx[ni]] : null;
+        String ds = (ni > 0 && ni < natDescByIdx.length) ? utf8ByIdx[natDescByIdx[ni]] : null;
+        if (!owner.equals(own) || !name.equals(nm) || ds == null) {
+            return false;
+        }
+        return descOrNull == null ? ds.endsWith(")V") : descOrNull.equals(ds);
+    }
+
+    private static String cpClassName(int classIdx, int[] classNameByIdx, String[] utf8ByIdx) {
+        if (classIdx <= 0 || classIdx >= classNameByIdx.length) {
+            return null;
+        }
+        int ni = classNameByIdx[classIdx];
+        return (ni > 0 && ni < utf8ByIdx.length) ? utf8ByIdx[ni] : null;
+    }
+
+    private static byte[] encodeRenderStageCall(int stageMrIdx, int mcRenderStage) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(6);
+        emitPushInt(out, mcRenderStage);
+        out.write(0xB8);
+        writeU16(out, stageMrIdx);
+        return out.toByteArray();
+    }
+
+    private static byte[] encodeGbufferPhaseCall(int phaseMrIdx, int stage, boolean enter) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(8);
+        emitPushInt(out, stage);
+        emitPushInt(out, enter ? 1 : 0);
+        out.write(0xB8);
+        writeU16(out, phaseMrIdx);
+        return out.toByteArray();
+    }
+
+    private static void emitPushInt(java.io.ByteArrayOutputStream out, int v) {
+        if (v >= -1 && v <= 5) {
+            out.write(0x03 + v);
+        } else if (v >= Byte.MIN_VALUE && v <= Byte.MAX_VALUE) {
+            out.write(0x10);
+            out.write(v & 0xFF);
+        } else {
+            out.write(0x11);
+            writeU16(out, v & 0xFFFF);
+        }
+    }
+
+    private static byte[] concatBytes(byte[] a, byte[] b) {
+        byte[] out = new byte[a.length + b.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
+    }
+
+    private static byte[] rewriteCodeWithAfterSnippets(
+        byte[] b, int body, int bodyLen, int newMaxStack, int maxLocals,
+        int codeOff, int codeLen, int[] oldPc, int[] oldLen, int[] oldOp,
+        int instrCount, byte[][] afterSnippet, String[] utf8ByIdx
+    ) {
+        int[] newPc = new int[instrCount];
+        boolean changed = true;
+        int newCodeLen = 0;
+        for (int iter = 0; iter < 8 && changed; iter++) {
+            changed = false;
+            int cur = 0;
+            for (int i = 0; i < instrCount; i++) {
+                if (newPc[i] != cur) {
+                    newPc[i] = cur;
+                    changed = true;
+                }
+                int op = oldOp[i];
+                int rLen = oldLen[i];
+                if (op == 0xAA || op == 0xAB) {
+                    int oldPad = (4 - ((oldPc[i] + 1) & 3)) & 3;
+                    int newPad = (4 - ((cur + 1) & 3)) & 3;
+                    rLen = oldLen[i] - oldPad + newPad;
+                }
+                cur += rLen;
+                byte[] snip = afterSnippet[i];
+                if (snip != null) {
+                    cur += snip.length;
+                }
+            }
+            newCodeLen = cur;
+        }
+        if (changed || newCodeLen <= 0 || newCodeLen >= MAX_U2) {
+            return null;
+        }
+        int[] oldToNew = new int[codeLen + 1];
+        java.util.Arrays.fill(oldToNew, -1);
+        for (int i = 0; i < instrCount; i++) {
+            oldToNew[oldPc[i]] = newPc[i];
+        }
+        oldToNew[codeLen] = newCodeLen;
+
+        java.io.ByteArrayOutputStream codeOut = new java.io.ByteArrayOutputStream(newCodeLen);
+        for (int i = 0; i < instrCount; i++) {
+            int pc = oldPc[i];
+            int len = oldLen[i];
+            int op = oldOp[i];
+            int nPc = newPc[i];
+            if ((op >= 0x99 && op <= 0xA8) || op == 0xC6 || op == 0xC7) {
+                int target = pc + readS16(b, codeOff + pc + 1);
+                if (target < 0 || target >= codeLen || oldToNew[target] < 0) {
+                    return null;
+                }
+                int delta = oldToNew[target] - nPc;
+                if (delta < Short.MIN_VALUE || delta > Short.MAX_VALUE) {
+                    return null;
+                }
+                codeOut.write(op);
+                writeU16(codeOut, delta & 0xFFFF);
+            } else if (op == 0xC8 || op == 0xC9) {
+                int target = pc + readU32(b, codeOff + pc + 1);
+                if (target < 0 || target >= codeLen || oldToNew[target] < 0) {
+                    return null;
+                }
+                codeOut.write(op);
+                writeU32(codeOut, oldToNew[target] - nPc);
+            } else if (op == 0xAA) { // tableswitch
+                int oldPad = (4 - ((pc + 1) & 3)) & 3;
+                int newPad = (4 - ((nPc + 1) & 3)) & 3;
+                int sOff = codeOff + pc + 1 + oldPad;
+                int defTarget = pc + readU32(b, sOff);
+                int low = readU32(b, sOff + 4);
+                int high = readU32(b, sOff + 8);
+                if (defTarget < 0 || defTarget >= codeLen || oldToNew[defTarget] < 0) {
+                    return null;
+                }
+                codeOut.write(op);
+                for (int k = 0; k < newPad; k++) {
+                    codeOut.write(0);
+                }
+                writeU32(codeOut, oldToNew[defTarget] - nPc);
+                writeU32(codeOut, low);
+                writeU32(codeOut, high);
+                int count = high - low + 1;
+                for (int k = 0; k < count; k++) {
+                    int t = pc + readU32(b, sOff + 12 + k * 4);
+                    if (t < 0 || t >= codeLen || oldToNew[t] < 0) {
+                        return null;
+                    }
+                    writeU32(codeOut, oldToNew[t] - nPc);
+                }
+            } else if (op == 0xAB) { // lookupswitch
+                int oldPad = (4 - ((pc + 1) & 3)) & 3;
+                int newPad = (4 - ((nPc + 1) & 3)) & 3;
+                int sOff = codeOff + pc + 1 + oldPad;
+                int defTarget = pc + readU32(b, sOff);
+                int npairs = readU32(b, sOff + 4);
+                if (defTarget < 0 || defTarget >= codeLen || oldToNew[defTarget] < 0) {
+                    return null;
+                }
+                codeOut.write(op);
+                for (int k = 0; k < newPad; k++) {
+                    codeOut.write(0);
+                }
+                writeU32(codeOut, oldToNew[defTarget] - nPc);
+                writeU32(codeOut, npairs);
+                for (int k = 0; k < npairs; k++) {
+                    int match = readU32(b, sOff + 8 + k * 8);
+                    int t = pc + readU32(b, sOff + 12 + k * 8);
+                    if (t < 0 || t >= codeLen || oldToNew[t] < 0) {
+                        return null;
+                    }
+                    writeU32(codeOut, match);
+                    writeU32(codeOut, oldToNew[t] - nPc);
+                }
+            } else {
+                codeOut.write(b, codeOff + pc, len);
+            }
+            byte[] snip = afterSnippet[i];
+            if (snip != null) {
+                codeOut.write(snip, 0, snip.length);
+            }
+        }
+        byte[] newCode = codeOut.toByteArray();
+        if (newCode.length != newCodeLen) {
+            return null;
+        }
+
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(bodyLen + (newCodeLen - codeLen) + 32);
+        writeU16(out, newMaxStack);
+        writeU16(out, maxLocals);
+        writeU32(out, newCodeLen);
+        out.write(newCode, 0, newCodeLen);
+
+        int pos = codeOff + codeLen;
+        int exCount = readU16(b, pos);
+        pos += 2;
+        writeU16(out, exCount);
+        for (int i = 0; i < exCount; i++) {
+            int sp = readU16(b, pos);
+            int ep = readU16(b, pos + 2);
+            int hp = readU16(b, pos + 4);
+            int ct = readU16(b, pos + 6);
+            if (sp > codeLen || ep > codeLen || hp >= codeLen
+                || oldToNew[sp] < 0 || oldToNew[ep] < 0 || oldToNew[hp] < 0) {
+                return null;
+            }
+            writeU16(out, oldToNew[sp]);
+            writeU16(out, oldToNew[ep]);
+            writeU16(out, oldToNew[hp]);
+            writeU16(out, ct);
+            pos += 8;
+        }
+
+        int subCount = readU16(b, pos);
+        pos += 2;
+        writeU16(out, subCount);
+        for (int i = 0; i < subCount; i++) {
+            int aNameIdx = readU16(b, pos);
+            int aLen = readU32(b, pos + 2);
+            int aBody = pos + 6;
+            if (aLen < 0 || aLen > (body + bodyLen) - aBody) {
+                return null;
+            }
+            String aName = aNameIdx < utf8ByIdx.length ? utf8ByIdx[aNameIdx] : null;
+            if ("StackMapTable".equals(aName)) {
+                byte[] remapped = remapStackMapTable(b, aBody, aLen, oldToNew, codeLen);
+                if (remapped == null) {
+                    return null;
+                }
+                writeU16(out, aNameIdx);
+                writeU32(out, remapped.length);
+                out.write(remapped, 0, remapped.length);
+            } else if ("LineNumberTable".equals(aName) && aLen >= 2) {
+                int n = readU16(b, aBody);
+                if (2 + n * 4 != aLen) {
+                    return null;
+                }
+                writeU16(out, aNameIdx);
+                writeU32(out, aLen);
+                writeU16(out, n);
+                for (int k = 0; k < n; k++) {
+                    int sp = readU16(b, aBody + 2 + k * 4);
+                    if (sp > codeLen || oldToNew[sp] < 0) {
+                        return null;
+                    }
+                    writeU16(out, oldToNew[sp]);
+                    writeU16(out, readU16(b, aBody + 4 + k * 4));
+                }
+            } else if (("LocalVariableTable".equals(aName) || "LocalVariableTypeTable".equals(aName)) && aLen >= 2) {
+                int n = readU16(b, aBody);
+                if (2 + n * 10 != aLen) {
+                    return null;
+                }
+                writeU16(out, aNameIdx);
+                writeU32(out, aLen);
+                writeU16(out, n);
+                for (int k = 0; k < n; k++) {
+                    int q = aBody + 2 + k * 10;
+                    int sp = readU16(b, q);
+                    int ln = readU16(b, q + 2);
+                    int ep = sp + ln;
+                    if (sp > codeLen || ep > codeLen || oldToNew[sp] < 0 || oldToNew[ep] < oldToNew[sp]) {
+                        return null;
+                    }
+                    writeU16(out, oldToNew[sp]);
+                    writeU16(out, oldToNew[ep] - oldToNew[sp]);
+                    out.write(b, q + 4, 6);
+                }
+            } else if ("RuntimeVisibleTypeAnnotations".equals(aName)
+                || "RuntimeInvisibleTypeAnnotations".equals(aName)
+                || "CharacterRangeTable".equals(aName)) {
+                return null;
+            } else {
+                out.write(b, pos, 6 + aLen);
+            }
+            pos = aBody + aLen;
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] remapStackMapTable(byte[] b, int aBody, int aLen, int[] oldToNew, int codeLen) {
+        if (aLen < 2) {
+            return null;
+        }
+        int end = aBody + aLen;
+        int count = readU16(b, aBody);
+        int p = aBody + 2;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(aLen + 16);
+        writeU16(out, count);
+        int prevOld = -1;
+        int prevNew = -1;
+        for (int i = 0; i < count; i++) {
+            if (p >= end) {
+                return null;
+            }
+            int tag = b[p++] & 0xFF;
+            int rawDelta;
+            if (tag <= 63) {
+                rawDelta = tag;
+            } else if (tag <= 127) {
+                rawDelta = tag - 64;
+            } else if (tag == 247 || (tag >= 248 && tag <= 255)) {
+                if (p > end - 2) {
+                    return null;
+                }
+                rawDelta = readU16(b, p);
+                p += 2;
+            } else {
+                return null;
+            }
+            int oldOff = (i == 0) ? rawDelta : (prevOld + 1 + rawDelta);
+            if (oldOff < 0 || oldOff >= codeLen || oldToNew[oldOff] < 0) {
+                return null;
+            }
+            int newOff = oldToNew[oldOff];
+            int newDelta = (i == 0) ? newOff : (newOff - prevNew - 1);
+            if (newDelta < 0 || newDelta > MAX_U2) {
+                return null;
+            }
+            if (tag <= 63) {
+                if (newDelta <= 63) {
+                    out.write(newDelta);
+                } else {
+                    out.write(251);
+                    writeU16(out, newDelta);
+                }
+            } else if (tag <= 127) {
+                if (newDelta <= 63) {
+                    out.write(64 + newDelta);
+                } else {
+                    out.write(247);
+                    writeU16(out, newDelta);
+                }
+                p = copyRemappedVerifType(b, p, end, oldToNew, codeLen, out);
+                if (p < 0) {
+                    return null;
+                }
+            } else if (tag == 247) {
+                out.write(247);
+                writeU16(out, newDelta);
+                p = copyRemappedVerifType(b, p, end, oldToNew, codeLen, out);
+                if (p < 0) {
+                    return null;
+                }
+            } else if (tag <= 251) {
+                out.write(tag);
+                writeU16(out, newDelta);
+            } else if (tag <= 254) {
+                out.write(tag);
+                writeU16(out, newDelta);
+                int nLoc = tag - 251;
+                for (int k = 0; k < nLoc; k++) {
+                    p = copyRemappedVerifType(b, p, end, oldToNew, codeLen, out);
+                    if (p < 0) {
+                        return null;
+                    }
+                }
+            } else {
+                out.write(255);
+                writeU16(out, newDelta);
+                if (p > end - 2) {
+                    return null;
+                }
+                int nLoc = readU16(b, p);
+                p += 2;
+                writeU16(out, nLoc);
+                for (int k = 0; k < nLoc; k++) {
+                    p = copyRemappedVerifType(b, p, end, oldToNew, codeLen, out);
+                    if (p < 0) {
+                        return null;
+                    }
+                }
+                if (p > end - 2) {
+                    return null;
+                }
+                int nStk = readU16(b, p);
+                p += 2;
+                writeU16(out, nStk);
+                for (int k = 0; k < nStk; k++) {
+                    p = copyRemappedVerifType(b, p, end, oldToNew, codeLen, out);
+                    if (p < 0) {
+                        return null;
+                    }
+                }
+            }
+            prevOld = oldOff;
+            prevNew = newOff;
+        }
+        return p == end ? out.toByteArray() : null;
+    }
+
+    private static int copyRemappedVerifType(
+        byte[] b, int p, int end, int[] oldToNew, int codeLen, java.io.ByteArrayOutputStream out
+    ) {
+        if (p >= end) {
+            return -1;
+        }
+        int vt = b[p++] & 0xFF;
+        out.write(vt);
+        if (vt <= 6) {
+            return p;
+        }
+        if (vt == 7) {
+            if (p > end - 2) {
+                return -1;
+            }
+            writeU16(out, readU16(b, p));
+            return p + 2;
+        }
+        if (vt == 8) {
+            if (p > end - 2) {
+                return -1;
+            }
+            int off = readU16(b, p);
+            if (off >= codeLen || oldToNew[off] < 0 || oldToNew[off] >= MAX_U2) {
+                return -1;
+            }
+            writeU16(out, oldToNew[off]);
+            return p + 2;
+        }
+        return -1;
+    }
+
+    private static int skyInstrLength(byte[] b, int codeOff, int pc, int codeLen) {
+        int op = b[codeOff + pc] & 0xFF;
+        if (op <= 0x0F || (op >= 0x1A && op <= 0x35) || (op >= 0x3B && op <= 0x83)
+            || (op >= 0x85 && op <= 0x98) || (op >= 0xAC && op <= 0xB1)
+            || op == 0xBE || op == 0xBF || op == 0xC2 || op == 0xC3) {
+            return 1;
+        }
+        if (op == 0x10 || op == 0x12 || (op >= 0x15 && op <= 0x19)
+            || (op >= 0x36 && op <= 0x3A) || op == 0xA9 || op == 0xBC) {
+            return 2;
+        }
+        if (op == 0x11 || op == 0x13 || op == 0x14 || op == 0x84
+            || (op >= 0x99 && op <= 0xA8) || (op >= 0xB2 && op <= 0xB8)
+            || op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1
+            || op == 0xC6 || op == 0xC7) {
+            return 3;
+        }
+        if (op == 0xC5) {
+            return 4;
+        }
+        if (op == 0xB9 || op == 0xBA || op == 0xC8 || op == 0xC9) {
+            return 5;
+        }
+        if (op == 0xAA) { // tableswitch
+            int pad = (4 - ((pc + 1) & 3)) & 3;
+            int off = pc + 1 + pad;
+            if (off > codeLen - 12) {
+                return -1;
+            }
+            int low = readU32(b, codeOff + off + 4);
+            int high = readU32(b, codeOff + off + 8);
+            if (high < low) {
+                return -1;
+            }
+            long count = (long) high - (long) low + 1L;
+            long total = 1L + pad + 12L + count * 4L;
+            return total > codeLen - pc ? -1 : (int) total;
+        }
+        if (op == 0xAB) { // lookupswitch
+            int pad = (4 - ((pc + 1) & 3)) & 3;
+            int off = pc + 1 + pad;
+            if (off > codeLen - 8) {
+                return -1;
+            }
+            int npairs = readU32(b, codeOff + off + 4);
+            if (npairs < 0) {
+                return -1;
+            }
+            long total = 1L + pad + 8L + (long) npairs * 8L;
+            return total > codeLen - pc ? -1 : (int) total;
+        }
+        if (op == 0xC4) { // wide
+            if (pc + 1 >= codeLen) {
+                return -1;
+            }
+            int sub = b[codeOff + pc + 1] & 0xFF;
+            if (sub == 0x84) {
+                return 6;
+            }
+            if ((sub >= 0x15 && sub <= 0x19) || (sub >= 0x36 && sub <= 0x3A) || sub == 0xA9) {
+                return 4;
+            }
+            return -1;
+        }
+        return -1;
+    }
+
+    private static int readS16(byte[] b, int off) {
+        return (short) readU16(b, off);
     }
 
     private static final String WRAP_PACK_METHOD = "wrapPackSources";
@@ -1911,8 +3084,15 @@ public final class Mc21PatchPlan {
         Mc21PatchPlan build(boolean headless) {
             Map<String, ClassPlan> byRt = new LinkedHashMap<String, ClassPlan>(buckets.size() * 2);
             Map<String, ClassPlan> byMj = new LinkedHashMap<String, ClassPlan>(buckets.size() * 2);
+            SymbolTable.Entry sunLoc = symbols.findField(MOJANG_LEVEL_RENDERER, "SUN_LOCATION");
+            SymbolTable.Entry moonLoc = symbols.findField(MOJANG_LEVEL_RENDERER, "MOON_LOCATION");
+            String sunName = (sunLoc != null && sunLoc.name() != null && !sunLoc.name().isEmpty()) ? sunLoc.name() : null;
+            String moonName = (moonLoc != null && moonLoc.name() != null && !moonLoc.name().isEmpty()) ? moonLoc.name() : null;
             for (ClassBucket bucket : buckets.values()) {
-                ClassPlan cp = new ClassPlan(bucket.mojangOwner, bucket.runtimeOwner, bucket.hooks, bucket.fields);
+                boolean isLr = MOJANG_LEVEL_RENDERER.equals(bucket.mojangOwner);
+                ClassPlan cp = isLr
+                    ? new ClassPlan(bucket.mojangOwner, bucket.runtimeOwner, bucket.hooks, bucket.fields, sunName, moonName)
+                    : new ClassPlan(bucket.mojangOwner, bucket.runtimeOwner, bucket.hooks, bucket.fields);
                 byRt.put(cp.runtimeOwner(), cp);
                 byMj.put(cp.mojangOwner(), cp);
             }
