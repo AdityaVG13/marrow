@@ -1087,30 +1087,60 @@ priv fn tt_run_native_e2e(
     }
     let (rr, rr_ms) = tt_run_cmd_env(arts.java, run_args, repo_root, std_store)
     let text: str = rr.stdout.trim().clone()
+    tt_parse_native_e2e_rows(text, rr.stderr, rr.code, cr_ms, rr_ms, opts.require_runtime, mut rows)
+}
+
+priv fn tt_parse_native_e2e_rows(
+    text: str,
+    stderr: str,
+    exit_code: u8,
+    cr_ms: u64,
+    rr_ms: u64,
+    require_runtime: bool,
+    mut rows: Vec<McDriverRow>,
+) {
     if eb_json_is_object(text) {
         let status: str = eb_json_field_str(text, "status") ?? ""
-        if status == "pending_runtime" {
-            let st: str = if opts.require_runtime { "fail" } else { "pending_runtime" }
+        let ok_false: bool = match eb_json_field_bool(text, "ok") {
+            .Some(b) => !b,
+            .None => false,
+        }
+        let checks: Vec<str> = eb_json_field_arr_elems(text, "checks")
+        let has_failed_check: bool = false
+        let pi: u64 = 0u64
+        while pi < checks.len() {
+            let raw_st: str = eb_json_field_str(checks[pi].clone(), "status") ?? "fail"
+            if raw_st == "fail" || (require_runtime && raw_st == "pending_runtime") {
+                has_failed_check = true
+            }
+            pi += 1u64
+        }
+        if status == "pending_runtime" && !has_failed_check && !ok_false && exit_code == 0u8 {
+            let st: str = if require_runtime { "fail" } else { "pending_runtime" }
             rows.push(tt_row("native", "native_ffi", st, cr_ms + rr_ms, "compiled OK (${cr_ms} ms), marrow runtime library not built yet"))
             return
         }
-        let checks: Vec<str> = eb_json_field_arr_elems(text, "checks")
         if checks.len() > 0u64 {
             let ci: u64 = 0u64
             while ci < checks.len() {
                 let cobj: str = checks[ci].clone()
                 let cname: str = eb_json_field_str(cobj, "name") ?? "unknown"
-                let cst: str = eb_json_field_str(cobj, "status") ?? "fail"
+                let raw_st: str = eb_json_field_str(cobj, "status") ?? "fail"
+                let cst: str = if require_runtime && raw_st == "pending_runtime" { "fail" } else { raw_st }
                 let cms: u64 = eb_json_field_u64(cobj, "elapsedMs") ?? 0u64
                 let cdet: str = eb_json_field_str(cobj, "detail") ?? ""
                 rows.push(tt_row("native", "ffi:${cname}", cst, cms, cdet))
                 ci += 1u64
             }
+            if !has_failed_check && (status == "fail" || ok_false || exit_code != 0u8) {
+                let err_msg: str = tt_first_matching_line("${stderr}\n${text}", true)
+                rows.push(tt_row("native", "native_ffi", "fail", rr_ms, "exit=${exit_code} status=${status}: ${err_msg}"))
+            }
             return
         }
     }
-    let err_msg: str = tt_first_matching_line("${rr.stderr}\n${text}", true)
-    rows.push(tt_row("native", "native_ffi", "fail", rr_ms, "exit=${rr.code}: ${err_msg}"))
+    let err_msg: str = tt_first_matching_line("${stderr}\n${text}", true)
+    rows.push(tt_row("native", "native_ffi", "fail", rr_ms, "exit=${exit_code}: ${err_msg}"))
 }
 
 priv fn tt_run_tier2(
@@ -1498,4 +1528,48 @@ test "cli_test_tiers_prop_suite_filter_and_dry_run" {
             assert out_text.contains("\"pass\":1")
         }
     }
+}
+
+test "cli_test_tiers_native_e2e_preserves_early_failures" {
+    // Clean pending_runtime collapses to a single pending_runtime row when exit is 0.
+    let clean_pending: str = "{\"status\":\"pending_runtime\",\"ok\":true,\"dll\":null,\"checks\":[{\"name\":\"host_abi_parity\",\"status\":\"pass\",\"elapsedMs\":1,\"detail\":\"ok\"},{\"name\":\"wire_abi_parity\",\"status\":\"pass\",\"elapsedMs\":2,\"detail\":\"ok\"},{\"name\":\"load_runtime\",\"status\":\"pending_runtime\",\"elapsedMs\":0,\"detail\":\"missing\"}]}"
+    let r_pending: Vec<McDriverRow> = Vec.new<McDriverRow>()
+    tt_parse_native_e2e_rows(clean_pending, "", 0u8, 10u64, 5u64, false, mut r_pending)
+    assert r_pending.len() == 1u64
+    assert r_pending[0u64].scenario == "native_ffi"
+    assert r_pending[0u64].status == "pending_runtime"
+
+    // With require_runtime, pending load_runtime surfaces as fail without losing check rows.
+    let r_req: Vec<McDriverRow> = Vec.new<McDriverRow>()
+    tt_parse_native_e2e_rows(clean_pending, "", 0u8, 10u64, 5u64, true, mut r_req)
+    assert r_req.len() == 3u64
+    assert r_req[2u64].scenario == "ffi:load_runtime"
+    assert r_req[2u64].status == "fail"
+
+    // Failed ABI check alongside missing runtime preserves individual rows and fail status.
+    let abi_fail: str = "{\"status\":\"fail\",\"ok\":false,\"dll\":null,\"checks\":[{\"name\":\"wire_abi_parity\",\"status\":\"fail\",\"elapsedMs\":2,\"detail\":\"mismatch\"},{\"name\":\"load_runtime\",\"status\":\"pending_runtime\",\"elapsedMs\":0,\"detail\":\"missing\"}]}"
+    let r_fail: Vec<McDriverRow> = Vec.new<McDriverRow>()
+    tt_parse_native_e2e_rows(abi_fail, "", 1u8, 10u64, 5u64, false, mut r_fail)
+    assert r_fail.len() == 2u64
+    assert r_fail[0u64].scenario == "ffi:wire_abi_parity"
+    assert r_fail[0u64].status == "fail"
+    assert r_fail[0u64].detail == "mismatch"
+    assert r_fail[1u64].scenario == "ffi:load_runtime"
+    assert r_fail[1u64].status == "pending_runtime"
+
+    // Even if a producer reports pending_runtime with a failing check, keep the check rows.
+    let stale_pending: str = "{\"status\":\"pending_runtime\",\"ok\":true,\"dll\":null,\"checks\":[{\"name\":\"wire_abi_parity\",\"status\":\"fail\",\"elapsedMs\":2,\"detail\":\"bad\"},{\"name\":\"load_runtime\",\"status\":\"pending_runtime\",\"elapsedMs\":0,\"detail\":\"missing\"}]}"
+    let r_stale: Vec<McDriverRow> = Vec.new<McDriverRow>()
+    tt_parse_native_e2e_rows(stale_pending, "", 0u8, 10u64, 5u64, false, mut r_stale)
+    assert r_stale.len() == 2u64
+    assert r_stale[0u64].scenario == "ffi:wire_abi_parity"
+    assert r_stale[0u64].status == "fail"
+
+    // Nonzero exit without an explicit failing check still appends a fail row.
+    let all_pass: str = "{\"status\":\"pass\",\"ok\":true,\"dll\":\"marrow.dll\",\"checks\":[{\"name\":\"wire_abi_parity\",\"status\":\"pass\",\"elapsedMs\":1,\"detail\":\"ok\"}]}"
+    let r_nz: Vec<McDriverRow> = Vec.new<McDriverRow>()
+    tt_parse_native_e2e_rows(all_pass, "crash", 1u8, 10u64, 5u64, false, mut r_nz)
+    assert r_nz.len() == 2u64
+    assert r_nz[1u64].scenario == "native_ffi"
+    assert r_nz[1u64].status == "fail"
 }

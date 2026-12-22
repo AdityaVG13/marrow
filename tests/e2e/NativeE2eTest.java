@@ -24,7 +24,8 @@ import static java.lang.foreign.ValueLayout.*;
  * loopback HTTP/1.1 firewall & endpoints.
  *
  * If `marrow.dll` is not built yet, reports `status: "pending_runtime"` and
- * exits 0 (or exits 2 when `--require-runtime` is passed).
+ * exits 0 unless an earlier ABI check failed (exits 1) or `--require-runtime`
+ * is passed (exits 2).
  */
 public final class NativeE2eTest {
     private static final Arena GLOBAL = Arena.global();
@@ -188,12 +189,16 @@ public final class NativeE2eTest {
     }
 
     public static void main(String[] args) throws Exception {
+        System.exit(runMain(args));
+    }
+
+    private static int runMain(String[] args) throws Exception {
         Path dll = null, clot = null, marrowExe = null, bloodExe = null, stdStore = null, modsDir = null, jsonOut = null;
         String tmpBase = System.getenv("TEMP");
         if (tmpBase == null || tmpBase.isEmpty()) tmpBase = System.getenv("TMP");
         if (tmpBase == null || tmpBase.isEmpty()) tmpBase = System.getenv("TMPDIR");
         if (tmpBase == null || tmpBase.isEmpty()) tmpBase = System.getProperty("java.io.tmpdir");
-        Path workDir = Path.of(tmpBase, "opencode", "marrow-native-e2e");
+        Path workRoot = Path.of(tmpBase, "opencode", "marrow-native-e2e");
         boolean requireRuntime = false;
         boolean compileModsOnly = false;
         boolean asJson = false;
@@ -206,14 +211,14 @@ public final class NativeE2eTest {
                 case "--blood" -> bloodExe = Path.of(args[++i]);
                 case "--std-store" -> stdStore = Path.of(args[++i]);
                 case "--mods-dir" -> modsDir = Path.of(args[++i]);
-                case "--work-dir" -> workDir = Path.of(args[++i]);
+                case "--work-dir" -> workRoot = Path.of(args[++i]);
                 case "--json-out" -> jsonOut = Path.of(args[++i]);
                 case "--require-runtime" -> requireRuntime = true;
                 case "--compile-mods-only" -> compileModsOnly = true;
                 case "--json" -> asJson = true;
                 default -> {
                     System.err.println("Unknown arg: " + args[i]);
-                    System.exit(2);
+                    return 2;
                 }
             }
         }
@@ -226,35 +231,60 @@ public final class NativeE2eTest {
             if (bloodExe == null || !Files.isRegularFile(bloodExe)) {
                 checks.add(new Check("compile_child_mods", "fail", 0, "--blood is required for --compile-mods-only"));
                 emit(checks, "fail", null, asJson, jsonOut);
-                System.exit(1);
+                return 1;
             }
-            Path modsWork = workDir.resolve("child-mods");
-            deleteTree(modsWork);
-            long t0 = System.nanoTime();
+            Path workDir = createRunDir(workRoot);
             try {
-                ChildMods cm = buildChildMods(bloodExe, stdStore, modsWork);
-                checks.add(new Check("compile_child_mods", "pass", msSince(t0),
-                    "built " + cm.v1.getFileName() + " (" + Files.size(cm.v1) + " B), "
-                        + cm.v2.getFileName() + " (" + Files.size(cm.v2) + " B), "
-                        + cm.crashy.getFileName() + " (" + Files.size(cm.crashy) + " B)"));
-                emit(checks, "pass", null, asJson, jsonOut);
-                System.exit(0);
-            } catch (Throwable t) {
-                checks.add(new Check("compile_child_mods", "fail", msSince(t0), t.toString()));
-                emit(checks, "fail", null, asJson, jsonOut);
-                System.exit(1);
+                Path modsWork = workDir.resolve("child-mods");
+                long t0 = System.nanoTime();
+                try {
+                    ChildMods cm = buildChildMods(bloodExe, stdStore, modsWork);
+                    checks.add(new Check("compile_child_mods", "pass", msSince(t0),
+                        "built " + cm.v1.getFileName() + " (" + Files.size(cm.v1) + " B), "
+                            + cm.v2.getFileName() + " (" + Files.size(cm.v2) + " B), "
+                            + cm.crashy.getFileName() + " (" + Files.size(cm.crashy) + " B)"));
+                    boolean failed = hasFailure(checks);
+                    emit(checks, failed ? "fail" : "pass", null, asJson, jsonOut);
+                    return failed ? 1 : 0;
+                } catch (Throwable t) {
+                    checks.add(new Check("compile_child_mods", "fail", msSince(t0), t.toString()));
+                    emit(checks, "fail", null, asJson, jsonOut);
+                    return 1;
+                }
+            } finally {
+                deleteTree(workDir);
             }
         }
 
         if (dll == null || !Files.isRegularFile(dll)) {
+            boolean priorFailed = hasFailure(checks);
             String msg = "native runtime not built yet (" + (dll == null ? libFileName() : dll) + ")";
             checks.add(new Check("load_runtime", requireRuntime ? "fail" : "pending_runtime", 0, msg));
-            String overall = requireRuntime ? "fail" : "pending_runtime";
+            String overall = (priorFailed || requireRuntime) ? "fail" : "pending_runtime";
             emit(checks, overall, dll == null ? null : dll.toString(), asJson, jsonOut);
-            System.exit(requireRuntime ? 2 : 0);
+            return priorFailed ? 1 : (requireRuntime ? 2 : 0);
         }
 
-        deleteTree(workDir);
+        Path workDir = createRunDir(workRoot);
+        try {
+            return runWithRuntime(checks, dll, clot, marrowExe, bloodExe, stdStore, modsDir, workDir, asJson, jsonOut);
+        } finally {
+            deleteTree(workDir);
+        }
+    }
+
+    private static int runWithRuntime(
+        List<Check> checks,
+        Path dll,
+        Path clot,
+        Path marrowExe,
+        Path bloodExe,
+        Path stdStore,
+        Path modsDir,
+        Path workDir,
+        boolean asJson,
+        Path jsonOut
+    ) throws Exception {
         Path gameDir = workDir.resolve("game");
         Path shadowDir = workDir.resolve("shadow");
         Files.createDirectories(gameDir);
@@ -267,8 +297,7 @@ public final class NativeE2eTest {
         } catch (Throwable t) {
             checks.add(new Check("load_runtime", "fail", 0, "FFM bind failed: " + t));
             emit(checks, "fail", dll.toString(), asJson, jsonOut);
-            System.exit(1);
-            return;
+            return 1;
         }
 
         checks.add(checkAbiSymbols(dll, abi.lib));
@@ -553,9 +582,9 @@ public final class NativeE2eTest {
             }
         }
 
-        boolean allOk = checks.stream().noneMatch(c -> "fail".equals(c.status));
-        emit(checks, allOk ? "pass" : "fail", dll.toString(), asJson, jsonOut);
-        System.exit(allOk ? 0 : 1);
+        boolean failed = hasFailure(checks);
+        emit(checks, failed ? "fail" : "pass", dll.toString(), asJson, jsonOut);
+        return failed ? 1 : 0;
     }
 
     private static Check runAgentHttpCheck(Abi abi, MemorySegment frame, Path gameDir) {
@@ -2060,8 +2089,22 @@ public final class NativeE2eTest {
         return os.contains("win") ? "marrow.dll" : os.contains("mac") ? "libmarrow.dylib" : "libmarrow.so";
     }
 
+    private static boolean hasFailure(List<Check> checks) {
+        return checks.stream().anyMatch(c -> "fail".equals(c.status));
+    }
+
+    private static Path createRunDir(Path workRoot) throws IOException {
+        Path base = workRoot.toAbsolutePath().normalize();
+        Files.createDirectories(base);
+        return Files.createTempDirectory(base, "run-");
+    }
+
     private static void deleteTree(Path dir) {
-        if (!Files.exists(dir)) return;
+        if (dir == null || !Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return;
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            try { Files.deleteIfExists(dir); } catch (IOException ignored) {}
+            return;
+        }
         try (var s = Files.walk(dir)) {
             s.sorted(Comparator.reverseOrder()).forEach(p -> {
                 try { Files.deleteIfExists(p); } catch (IOException ignored) {}
@@ -2070,9 +2113,10 @@ public final class NativeE2eTest {
     }
 
     private static void emit(List<Check> checks, String status, String dll, boolean asJson, Path jsonOut) throws IOException {
-        boolean ok = !"fail".equals(status);
+        String effectiveStatus = hasFailure(checks) ? "fail" : status;
+        boolean ok = !"fail".equals(effectiveStatus);
         StringBuilder sb = new StringBuilder();
-        sb.append("{\"status\":\"").append(esc(status)).append("\",\"ok\":").append(ok);
+        sb.append("{\"status\":\"").append(esc(effectiveStatus)).append("\",\"ok\":").append(ok);
         sb.append(",\"dll\":").append(dll == null ? "null" : "\"" + esc(dll) + "\"");
         sb.append(",\"checks\":[");
         for (int i = 0; i < checks.size(); i++) {
@@ -2092,7 +2136,7 @@ public final class NativeE2eTest {
         if (asJson) {
             System.out.println(json);
         } else {
-            System.out.println("[native-e2e] status=" + status + " dll=" + (dll == null ? "none" : dll));
+            System.out.println("[native-e2e] status=" + effectiveStatus + " dll=" + (dll == null ? "none" : dll));
             for (Check c : checks) {
                 System.out.printf("  [%-15s] %-26s (%d ms) - %s%n", c.status.toUpperCase(), c.name, c.elapsedMs, c.detail);
             }

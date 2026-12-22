@@ -692,7 +692,23 @@ async function main() {
 
   const m200 = byFile.get("marrow_200mod.json");
   const bs = byFile.get("bundle_sizes.json");
-  const j10k = byFile.get("java_blockentity_10k.json");
+  const j10kRaw = byFile.get("java_blockentity_10k.json");
+  const j10kCfg = j10kRaw?.config as Record<string, any> | undefined;
+  const j10kValid =
+    j10kRaw?.receipt_type === "java_blockentity_10k" &&
+    j10kCfg?.topology === "demo_factory" &&
+    j10kCfg?.node_count === 10_000 &&
+    j10kCfg?.edge_count === 7_500 &&
+    j10kCfg?.warmup_ticks === 200 &&
+    j10kCfg?.measured_ticks === 1_000 &&
+    j10kCfg?.seed === 0 &&
+    j10kCfg?.checksum_parity_verified === true;
+  const j10k = j10kValid ? j10kRaw : undefined;
+  if (j10kRaw && !j10kValid) {
+    console.warn(
+      `[gen:docs] ignoring non-standard java_blockentity_10k.json (type=${String(j10kRaw.receipt_type ?? "unknown")}, nodes=${String(j10kCfg?.node_count ?? "null")}, edges=${String(j10kCfg?.edge_count ?? "null")}, warmup=${String(j10kCfg?.warmup_ticks ?? "null")}, ticks=${String(j10kCfg?.measured_ticks ?? "null")}, seed=${String(j10kCfg?.seed ?? "null")}).`
+    );
+  }
   const ai = byFile.get("asset_import.json");
   const vp = byFile.get("vessel_ab_parity.json");
 

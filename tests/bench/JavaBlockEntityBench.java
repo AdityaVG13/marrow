@@ -35,6 +35,10 @@ import java.util.Locale;
  *
  * Run directly (Java 21/25):
  *   java.exe tests/bench/JavaBlockEntityBench.java [--nodes 10000] [--edges 7500] [--warmup 200] [--ticks 1000] [--seed 0] [--out path]
+ *
+ * Non-standard parameters require an explicit --out path distinct from
+ * tests/bench/receipts/java_blockentity_10k.json and emit receipt_type
+ * "java_blockentity_custom".
  */
 public final class JavaBlockEntityBench {
 
@@ -54,6 +58,15 @@ public final class JavaBlockEntityBench {
     static final int MAX_ITEM_QTY = 65_535;
 
     static final int DEMO_EDGE_RATE = 16;
+
+    static final int STANDARD_NODES = 10_000;
+    static final int STANDARD_EDGES = 7_500;
+    static final int STANDARD_WARMUP = 200;
+    static final int STANDARD_TICKS = 1_000;
+    static final long STANDARD_SEED = 0L;
+    static final Path DEFAULT_STANDARD_OUT = Path.of("tests", "bench", "receipts", "java_blockentity_10k.json");
+    static final String RECEIPT_TYPE_STANDARD = "java_blockentity_10k";
+    static final String RECEIPT_TYPE_CUSTOM = "java_blockentity_custom";
 
     // Exact Minecraft BlockPos.asLong(x, y, z) bit packing
     static long packBlockPos(int x, int y, int z) {
@@ -421,6 +434,27 @@ public final class JavaBlockEntityBench {
         System.out.println(
                 "Usage: java tests/bench/JavaBlockEntityBench.java "
                         + "[--nodes 10000] [--edges 7500] [--warmup 200] [--ticks 1000] [--seed 0] [--out path]");
+        System.out.println(
+                "Note: custom parameters require --out distinct from " + DEFAULT_STANDARD_OUT + ".");
+    }
+
+    private static boolean isSamePath(Path a, Path b) {
+        Path absA = a.toAbsolutePath().normalize();
+        Path absB = b.toAbsolutePath().normalize();
+        if (absA.equals(absB)) return true;
+        if (Files.exists(absA) && Files.exists(absB)) {
+            try {
+                return Files.isSameFile(absA, absB);
+            } catch (IOException ignored) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isReservedStandardOut(Path outPath) {
+        return isSamePath(outPath, DEFAULT_STANDARD_OUT)
+                || outPath.toAbsolutePath().normalize().endsWith(DEFAULT_STANDARD_OUT);
     }
 
     static String statsToJson(RunStats s, String indent) {
@@ -457,13 +491,13 @@ public final class JavaBlockEntityBench {
     }
 
     static void run(String[] args) throws IOException {
-        int nodeCount = 10_000;
+        int nodeCount = STANDARD_NODES;
         boolean hasRequestedEdges = false;
         int requestedEdges = 0;
-        int warmupTicks = 200;
-        int measuredTicks = 1_000;
-        long seed = 0L;
-        Path outPath = Path.of("tests", "bench", "receipts", "java_blockentity_10k.json");
+        int warmupTicks = STANDARD_WARMUP;
+        int measuredTicks = STANDARD_TICKS;
+        long seed = STANDARD_SEED;
+        Path outPath = null;
 
         for (int i = 0; i < args.length; i++) {
             String flag = args[i];
@@ -480,7 +514,11 @@ public final class JavaBlockEntityBench {
                 case "--warmup" -> warmupTicks = parseIntArg(requireArg(args, ++i, flag), flag);
                 case "--ticks" -> measuredTicks = parseIntArg(requireArg(args, ++i, flag), flag);
                 case "--seed" -> seed = parseLongArg(requireArg(args, ++i, flag), flag);
-                case "--out" -> outPath = Path.of(requireArg(args, ++i, flag)).normalize();
+                case "--out" -> {
+                    String rawOut = requireArg(args, ++i, flag);
+                    if (rawOut.isBlank()) throw new IllegalArgumentException("--out must not be blank");
+                    outPath = Path.of(rawOut).normalize();
+                }
                 default -> throw new IllegalArgumentException("Unknown argument: " + flag);
             }
         }
@@ -494,6 +532,27 @@ public final class JavaBlockEntityBench {
                     "Requested --edges " + requestedEdges + " does not match build_bench_resource_graph("
                             + nodeCount + ") which produces exactly " + expectedEdges + " directed edges");
         }
+
+        boolean isStandardRun = nodeCount == STANDARD_NODES
+                && expectedEdges == STANDARD_EDGES
+                && warmupTicks == STANDARD_WARMUP
+                && measuredTicks == STANDARD_TICKS
+                && seed == STANDARD_SEED;
+        if (isStandardRun) {
+            if (outPath == null) outPath = DEFAULT_STANDARD_OUT;
+        } else {
+            if (outPath == null) {
+                throw new IllegalArgumentException(
+                        "Custom run parameters require --out (default " + DEFAULT_STANDARD_OUT
+                                + " is reserved for the standard 10,000-node baseline)");
+            }
+            if (isReservedStandardOut(outPath)) {
+                throw new IllegalArgumentException(
+                        "Refusing to overwrite reserved standard baseline " + DEFAULT_STANDARD_OUT
+                                + " with a custom run; pass a different --out path");
+            }
+        }
+        String receiptType = isStandardRun ? RECEIPT_TYPE_STANDARD : RECEIPT_TYPE_CUSTOM;
 
         HashMap<Long, BlockEntity> world = HashMap.newHashMap(nodeCount);
         BlockEntity[] all = new BlockEntity[nodeCount];
@@ -568,7 +627,7 @@ public final class JavaBlockEntityBench {
 
         String json = "{\n"
                 + "  \"schema_version\": \"marrow.receipt/1\",\n"
-                + "  \"receipt_type\": \"java_blockentity_10k\",\n"
+                + "  \"receipt_type\": \"" + receiptType + "\",\n"
                 + "  \"generated_at\": " + esc(Instant.now().toString()) + ",\n"
                 + "  \"generator\": \"tests/bench/JavaBlockEntityBench.java\",\n"
                 + "  \"host\": {\n"
