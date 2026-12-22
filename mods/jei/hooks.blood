@@ -82,6 +82,24 @@ pub const JEI_CFG_VISIBLE: str = "jei.visible"
 /// `marrow.Save` config key forcing the overlay visible when no container screen is open (`"1"` or `"0"`).
 pub const JEI_CFG_ALWAYS_SHOW: str = "jei.always_show"
 
+/// `marrow.Core` config key carrying lowercase hex of the live vanilla registry catalog (`VCAT` v1).
+pub const JEI_CFG_VCAT_HEX: str = "ui.vanilla_catalog_vcat_hex"
+
+/// Cross-mod IPC config key requesting JEI to open a specific recipe category (ID or 16-hex hash).
+pub const JEI_CFG_OPEN_CATEGORY: str = "jei.open_category"
+
+/// Cross-mod IPC config key requesting JEI to open recipes (`R`) for an item ID or 16-hex hash.
+pub const JEI_CFG_SHOW_RECIPES: str = "jei.show_recipes"
+
+/// Cross-mod IPC config key requesting JEI to open uses (`U`) for an item ID or 16-hex hash.
+pub const JEI_CFG_SHOW_USES: str = "jei.show_uses"
+
+/// `marrow.Save` config key toggling client-side cheat mode (`"1"` or `"0"`).
+pub const JEI_CFG_CHEAT_MODE: str = "jei.cheat_mode"
+
+/// Secondary S2C network channel carrying `net.JeiTransferResultS2c` replies from machine mods.
+pub const JEI_TRANSFER_RESULT_CHANNEL: str = "marrow:jei_transfer_result"
+
 /// Fixed header byte size of an encoded `JeiLiveSnapshot` (`96` bytes, little-endian).
 pub const JEI_LIVE_SNAPSHOT_HEADER_BYTES: u64 = 96u64
 
@@ -153,6 +171,71 @@ priv const JHK_MAX_STACK_SIZE: i64 = 64i64
 priv const JHK_CMD_MOD_MASK: u8 = marrow.MOD_CTRL | marrow.MOD_ALT | marrow.MOD_SUPER
 priv const JHK_LIVE_HANDLE_CFG_KEY: str = "jei.__live_state_handle"
 priv const JHK_LIVE_BOX_TAG: u64 = 0x4A45_494C_4956_3031u64
+priv const JHK_MAX_CLOT_SECTION_BYTES: i64 = 33_554_432i64
+priv const JHK_TRANSFER_FLASH_MS: u64 = 3_000u64
+priv const JHK_S2C_XFER_BUF_BYTES: u64 = 128u64
+
+/// Returns `true` when `raw_hex` matches the cached `(cached_len, cached_hash)` `VCAT` signature
+/// without performing any heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn jei_vcat_signature_matches(cached_len: u64, cached_hash: u64, raw_hex: [u8]) -> bool {
+    if raw_hex.len() != cached_len {
+        return false
+    }
+    if cached_len == 0u64 {
+        return cached_hash == 0u64
+    }
+    std.hash.xxh64(raw_hex, 0u64) == cached_hash
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_is_hud_idle_hidden(
+    visible: bool,
+    modal_open: bool,
+    config_open: bool,
+    host_screen_open: bool,
+    always_show: bool,
+) -> bool {
+    if modal_open || config_open {
+        return false
+    }
+    if !visible {
+        return true
+    }
+    !host_screen_open && !always_show
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_probe_clot_section_len(section_id: u8) -> i64 needs { marrow.DataV2 } {
+    let probe: [u8; 0] = []
+    marrow.DataV2.read_clot_section(section_id, mut probe)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_clot_section_became_new(section_id: u8, cached_len: i64) -> bool needs { marrow.DataV2 } {
+    let cur: i64 = jhk_probe_clot_section_len(section_id)
+    cur > 0i64 && cur <= JHK_MAX_CLOT_SECTION_BYTES && cur != cached_len
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_clot_sections_changed(mcnt_len: i64, mrc2_len: i64, mloc_len: i64) -> bool needs { marrow.DataV2 } {
+    jhk_clot_section_became_new(content.SECT_CONTENT_DEFS.to_u8(), mcnt_len)
+        || jhk_clot_section_became_new(content.SECT_RECIPE_GRAPH.to_u8(), mrc2_len)
+        || jhk_clot_section_became_new(content.SECT_LOCALIZATION.to_u8(), mloc_len)
+}
+
+priv fn jhk_read_clot_section(section_id: u8) -> Vec<u8> needs { marrow.DataV2 } {
+    let total: i64 = jhk_probe_clot_section_len(section_id)
+    if total <= 0i64 || total > JHK_MAX_CLOT_SECTION_BYTES {
+        return Vec.new<u8>()
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.DataV2.read_clot_section(section_id, mut buf.view_of_mut())
+    if got != total {
+        return Vec.new<u8>()
+    }
+    buf
+}
 
 // Common vanilla and convention tag names attached when hydrating hash-only `MTAG` v1 tables.
 priv const JHK_COMMON_TAG_NAMES: [str; 80] = [
@@ -556,6 +639,71 @@ priv struct JhkLiveBox {
     pub always_show: bool
     /// Queued extended v2 `[+]` recipe transfer packet flushed by `jhk_flush_net_v2`.
     pub pending_transfer_v2: Option<net.JeiTransferC2sV2>
+    /// Interned `MCP1` component patch table backing synthesized vanilla item subtypes.
+    pub component_intern: component.ComponentInternTable
+    /// `true` once a valid `VCAT` v1 vanilla registry catalog has been ingested.
+    pub vcat_loaded: bool
+    /// Byte length of the most recently ingested `ui.vanilla_catalog_vcat_hex` value.
+    pub vcat_hex_len: u64
+    /// `xxh64(..., 0)` digest of the most recently ingested `ui.vanilla_catalog_vcat_hex` value.
+    pub vcat_hex_hash: u64
+    /// Cached byte length of `.clot` section 10 (`MCNT`), or `-1` when absent.
+    pub mcnt_sec_len: i64
+    /// Cached byte length of `.clot` section 11 (`MRC2`), or `-1` when absent.
+    pub mrc2_sec_len: i64
+    /// Cached byte length of `.clot` section 12 (`MMDL`), or `-1` when absent.
+    pub mmdl_sec_len: i64
+    /// Cached byte length of `.clot` section 13 (`MLOC2`), or `-1` when absent.
+    pub mloc_sec_len: i64
+    /// `true` once `VCAT` or `.clot` section 10 `MCNT` hydrated the catalog (exits pinned-asset mode).
+    pub had_live_source: bool
+    /// Queued extended `JUT2` cheat-give requests carrying subtype `meta_id`.
+    pub pending_give_ex: Vec<CheatGiveRequest>
+    /// Recipe ID associated with the most recent `JeiTransferResultS2c` missing-slot flash.
+    pub last_transfer_recipe_id: u32
+    /// Missing input slot bitmask from the most recent `JeiTransferResultS2c`.
+    pub last_transfer_missing_mask: u64
+    /// Missing input slot count from the most recent `JeiTransferResultS2c`.
+    pub last_transfer_missing_count: u8
+    /// Wall-clock millisecond deadline after which the post-transfer red flash clears.
+    pub last_transfer_expire_ms: u64
+    /// `true` while JEI owns an active cross-mod `UiV2` ghost-drag payload from an overlay slot.
+    pub ghost_drag_owned: bool
+    /// `true` when primary mouse button was held during the previous HUD frame.
+    pub ghost_drag_prev_lmb: bool
+}
+
+@derive(Copy, Eq)
+priv struct JhkLiveHydrationInfo {
+    /// `true` when `VCAT` v1 has been hydrated.
+    pub vcat_loaded: bool
+    /// Cached `VCAT` hex byte length.
+    pub vcat_hex_len: u64
+    /// Cached `.clot` section 10 (`MCNT`) byte length (`-1` when absent).
+    pub mcnt_sec_len: i64
+    /// Cached `.clot` section 11 (`MRC2`) byte length (`-1` when absent).
+    pub mrc2_sec_len: i64
+    /// Cached `.clot` section 12 (`MMDL`) byte length (`-1` when absent).
+    pub mmdl_sec_len: i64
+    /// Cached `.clot` section 13 (`MLOC2`) byte length (`-1` when absent).
+    pub mloc_sec_len: i64
+    /// Active screen ID synced from `Core.gui_screen_id()`.
+    pub active_screen_id: u32
+    /// `true` when cheat mode is currently enabled.
+    pub cheat_mode: bool
+}
+
+@derive(Copy, Eq)
+priv struct JhkPopulateMeta {
+    pub had_explicit_mcnt: bool
+    pub had_live_source: bool
+    pub vcat_loaded: bool
+    pub vcat_hex_len: u64
+    pub vcat_hex_hash: u64
+    pub mcnt_sec_len: i64
+    pub mrc2_sec_len: i64
+    pub mmdl_sec_len: i64
+    pub mloc_sec_len: i64
 }
 
 @derive(Copy, Eq)
@@ -642,6 +790,22 @@ priv fn jhk_fresh_box(gen: u64) -> JhkLiveBox {
         had_explicit_mcnt: false
         always_show: false
         pending_transfer_v2: .None
+        component_intern: component.ComponentInternTable.new()
+        vcat_loaded: false
+        vcat_hex_len: 0u64
+        vcat_hex_hash: 0u64
+        mcnt_sec_len: -1i64
+        mrc2_sec_len: -1i64
+        mmdl_sec_len: -1i64
+        mloc_sec_len: -1i64
+        had_live_source: false
+        pending_give_ex: Vec.new<CheatGiveRequest>()
+        last_transfer_recipe_id: 0u32
+        last_transfer_missing_mask: 0u64
+        last_transfer_missing_count: 0u8
+        last_transfer_expire_ms: 0u64
+        ghost_drag_owned: false
+        ghost_drag_prev_lmb: false
     }
 }
 
@@ -864,7 +1028,52 @@ priv fn jhk_clear_loaded_recipes(mut st: JeiRuntimeState) {
     st.categories = RecipeCategoryRegistry.new_extended()
 }
 
-priv fn jhk_ensure_assets_loaded(mut box_val: JhkLiveBox) needs { marrow.Assets, marrow.DataV2, marrow.Save } {
+priv fn jhk_apply_populate_meta(mut box_val: JhkLiveBox, meta: JhkPopulateMeta) {
+    if meta.had_explicit_mcnt {
+        box_val.had_explicit_mcnt = true
+    }
+    if meta.had_live_source {
+        box_val.had_live_source = true
+    }
+    if meta.vcat_loaded {
+        box_val.vcat_loaded = true
+        box_val.vcat_hex_len = meta.vcat_hex_len
+        box_val.vcat_hex_hash = meta.vcat_hex_hash
+    }
+    if meta.mcnt_sec_len > 0i64 {
+        box_val.mcnt_sec_len = meta.mcnt_sec_len
+    }
+    if meta.mrc2_sec_len > 0i64 {
+        box_val.mrc2_sec_len = meta.mrc2_sec_len
+    }
+    if meta.mmdl_sec_len > 0i64 {
+        box_val.mmdl_sec_len = meta.mmdl_sec_len
+    }
+    if meta.mloc_sec_len > 0i64 {
+        box_val.mloc_sec_len = meta.mloc_sec_len
+    }
+}
+
+priv fn jhk_check_live_sources_dirty(
+    box_val: JhkLiveBox,
+    check_vcat: bool,
+) -> bool needs { marrow.Core, marrow.DataV2 } {
+    if jhk_clot_sections_changed(box_val.mcnt_sec_len, box_val.mrc2_sec_len, box_val.mloc_sec_len) {
+        return true
+    }
+    if !check_vcat {
+        return false
+    }
+    let raw_hex: str = marrow.Core.cfg_get_str(JEI_CFG_VCAT_HEX, "")
+    if raw_hex.len() == 0u64 {
+        return false
+    }
+    !jei_vcat_signature_matches(box_val.vcat_hex_len, box_val.vcat_hex_hash, raw_hex)
+}
+
+priv fn jhk_ensure_assets_loaded(
+    mut box_val: JhkLiveBox,
+) needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save } {
     if box_val.assets_loaded {
         return
     }
@@ -872,15 +1081,193 @@ priv fn jhk_ensure_assets_loaded(mut box_val: JhkLiveBox) needs { marrow.Assets,
     if locale.len() > 0u64 {
         box_val.state.locale = move locale
     }
-    let explicit: bool = jhk_populate_from_v2(mut box_val.state, box_val.assets_ever_loaded, box_val.had_explicit_mcnt)
-    if explicit {
-        box_val.had_explicit_mcnt = true
-    }
+    let meta: JhkPopulateMeta = jhk_populate_from_v2(
+        mut box_val.state,
+        mut box_val.component_intern,
+        box_val.assets_ever_loaded,
+        box_val.had_explicit_mcnt,
+        box_val.had_live_source,
+    )
+    jhk_apply_populate_meta(mut box_val, meta)
     box_val.snap.loaded_catalog_count = JeiCatalog.len(box_val.state.catalog)
+    let local_rec: u32 = box_val.state.recipes.recipes.len().to_u32()
+    box_val.snap.loaded_recipe_count = if local_rec > 0u32 {
+        local_rec
+    } else {
+        marrow.DataV2.recipe_count()
+    }
     box_val.assets_loaded = true
     box_val.assets_ever_loaded = true
     box_val.asset_loads += 1u64
     box_val.rows_dirty = false
+}
+
+priv fn jhk_empty_hydration_info() -> JhkLiveHydrationInfo {
+    JhkLiveHydrationInfo {
+        vcat_loaded: false
+        vcat_hex_len: 0u64
+        mcnt_sec_len: -1i64
+        mrc2_sec_len: -1i64
+        mmdl_sec_len: -1i64
+        mloc_sec_len: -1i64
+        active_screen_id: 0u32
+        cheat_mode: false
+    }
+}
+
+priv fn jhk_inspect_live_hydration() -> JhkLiveHydrationInfo needs { marrow.Save } {
+    match jhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: JhkLiveBox = move slot
+            let out: JhkLiveHydrationInfo = JhkLiveHydrationInfo {
+                vcat_loaded: box_val.vcat_loaded
+                vcat_hex_len: box_val.vcat_hex_len
+                mcnt_sec_len: box_val.mcnt_sec_len
+                mrc2_sec_len: box_val.mrc2_sec_len
+                mmdl_sec_len: box_val.mmdl_sec_len
+                mloc_sec_len: box_val.mloc_sec_len
+                active_screen_id: box_val.state.active_screen_id
+                cheat_mode: jh_cheat_enabled(box_val.state)
+            }
+            jhk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => jhk_empty_hydration_info()
+        .Missing => jhk_empty_hydration_info()
+    }
+}
+
+priv fn jhk_inspect_catalog_dedup_ok() -> (u32, bool) needs { marrow.Save } {
+    match jhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: JhkLiveBox = move slot
+            let cat: JeiCatalog = box_val.state.catalog
+            let n: u64 = cat.entries.len()
+            let ok: bool = box_val.state.catalog_ids.len() == n && box_val.state.catalog_keys.len() == n
+            if ok {
+                let seen: Map<u64, bool> = Map.new<u64, bool>()
+                let i: u64 = 0u64
+                while i < n {
+                    let u: IngredientUid = if i < cat.uids.len() {
+                        IngredientUid.canonical(cat.uids[i])
+                    } else {
+                        IngredientUid.item(cat.entries[i].key, component.META_ID_EMPTY)
+                    }
+                    let sk: u64 = IngredientUid.storage_key(u)
+                    if sk == 0u64 || seen.get_view(sk).is_some() {
+                        ok = false
+                        break
+                    }
+                    seen.insert(sk, true)
+                    i += 1u64
+                }
+            }
+            let cnt: u32 = n.to_u32()
+            jhk_release_live_box(handle, persisted, move box_val)
+            (cnt, ok)
+        }
+        .Busy => (0u32, false)
+        .Missing => (0u32, false)
+    }
+}
+
+priv fn jhk_inspect_search_count(query: str) -> u32 needs { marrow.Save } {
+    match jhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: JhkLiveBox = move slot
+            let q: ExtQuery = ExtQuery.parse(query)
+            let matched: Vec<u32> = Vec.new<u32>()
+            ExtQuery.filter_catalog_ext(
+                q,
+                box_val.state.catalog,
+                box_val.state.catalog_colors.view_of(),
+                box_val.state.catalog_tabs.view_of(),
+                box_val.state.catalog_ids.view_of(),
+                mut matched,
+            )
+            let cnt: u32 = matched.len().to_u32()
+            jhk_release_live_box(handle, persisted, move box_val)
+            cnt
+        }
+        .Busy => 0u32
+        .Missing => 0u32
+    }
+}
+
+priv fn jhk_inspect_entry_info(id_str: str) -> Option<(str, str, str, u32)> needs { marrow.Save } {
+    match jhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: JhkLiveBox = move slot
+            let h: u64 = content.canonical_parse_hash(id_str)
+            let found: Option<(str, str, str, u32)> = match jhk_find_catalog_entry(box_val.state.catalog, h) {
+                .Some(ci) => {
+                    let iu: u64 = ci.to_u64()
+                    let nm: str = box_val.state.catalog.entries[iu].name.clone()
+                    let mid: str = box_val.state.catalog.entries[iu].mod_id.clone()
+                    let mn: str = if iu < box_val.state.catalog.mod_names.len() {
+                        box_val.state.catalog.mod_names[iu].clone()
+                    } else {
+                        ""
+                    }
+                    let meta_id: u32 = if iu < box_val.state.catalog.uids.len() {
+                        box_val.state.catalog.uids[iu].meta_id
+                    } else {
+                        0u32
+                    }
+                    .Some((move nm, move mid, move mn, meta_id))
+                }
+                .None => .None
+            }
+            jhk_release_live_box(handle, persisted, move box_val)
+            found
+        }
+        .Busy => .None
+        .Missing => .None
+    }
+}
+
+priv fn jhk_inspect_active_category_hash() -> u64 needs { marrow.Save } {
+    match jhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: JhkLiveBox = move slot
+            let h: u64 = box_val.state.active_category_hash
+            jhk_release_live_box(handle, persisted, move box_val)
+            h
+        }
+        .Busy => 0u64
+        .Missing => 0u64
+    }
+}
+
+priv fn jhk_inspect_missing_flash() -> (u32, u64, u8) needs { marrow.Save } {
+    match jhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: JhkLiveBox = move slot
+            let out: (u32, u64, u8) = (
+                box_val.last_transfer_recipe_id,
+                box_val.last_transfer_missing_mask,
+                box_val.last_transfer_missing_count,
+            )
+            jhk_release_live_box(handle, persisted, move box_val)
+            out
+        }
+        .Busy => (0u32, 0u64, 0u8)
+        .Missing => (0u32, 0u64, 0u8)
+    }
+}
+
+priv fn jhk_inspect_set_search_query(query: str) needs { marrow.Save } {
+    match jhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: JhkLiveBox = move slot
+            set_search_query(mut box_val.state, query)
+            box_val.state.state.page = 0u32
+            jhk_capture_snapshot(box_val.state, mut box_val.snap)
+            jhk_release_live_box(handle, persisted, move box_val)
+        }
+        .Busy => {}
+        .Missing => {}
+    }
 }
 
 priv fn jhk_inspect_hw_counts() -> JhkHwCounts needs { marrow.Save } {
@@ -1294,52 +1681,341 @@ priv fn jhk_populate_catalog_from_datav2_and_vanilla(
     }
 }
 
+priv fn jhk_find_catalog_entry(cat: JeiCatalog, key: u64) -> Option<u32> {
+    if key == 0u64 {
+        return .None
+    }
+    if JeiCatalog.find_by_key(cat, key) is .Some(i) {
+        return .Some(i)
+    }
+    if JeiCatalog.find_by_uid(cat, IngredientUid.fluid(key, component.META_ID_EMPTY)) is .Some(i) {
+        return .Some(i)
+    }
+    JeiCatalog.find_by_uid(cat, IngredientUid.chemical(key, component.META_ID_EMPTY))
+}
+
+priv fn jhk_catalog_id_for_key(st: JeiRuntimeState, key: u64) -> str {
+    match jhk_find_catalog_entry(st.catalog, key) {
+        .Some(ci) => {
+            let iu: u64 = ci.to_u64()
+            if iu < st.catalog_ids.len() && st.catalog_ids[iu].len() > 0u64 {
+                st.catalog_ids[iu].clone()
+            } else if iu < st.catalog.resource_ids.len() {
+                st.catalog.resource_ids[iu].clone()
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn jhk_mcnt_has_entries(mcnt: [u8]) -> bool {
+    if mcnt.len() < 4u64 || std.bytes.load_u32_le(mcnt, 0u64) != content.CONTENT_MAGIC {
+        return false
+    }
+    match content.ContentPackView.open(mcnt) {
+        .Ok(cv) => {
+            let total_defs: u32 = content.ContentPackView.count(cv, content.TBL_ITEM)
+                + content.ContentPackView.count(cv, content.TBL_BLOCK)
+                + content.ContentPackView.count(cv, content.TBL_FLUID)
+                + content.ContentPackView.count(cv, content.TBL_CHEMICAL)
+            total_defs > 0u32
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn jhk_dedup_and_sync_catalog(mut st: JeiRuntimeState) {
+    let n: u64 = st.catalog.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i < st.catalog_keys.len() && i < st.catalog.uids.len() {
+            let u: IngredientUid = st.catalog.uids[i]
+            let ck: content.CanonicalKey = st.catalog_keys[i]
+            if u.meta_id == component.META_ID_EMPTY && ck.id_hash != 0u64 {
+                if ck.kind == content.RES_KIND_FLUID && u.kind != ING_KIND_FLUID {
+                    st.catalog.uids[i] = IngredientUid.fluid(ck.id_hash, component.META_ID_EMPTY)
+                    st.catalog.built = false
+                } else if ck.kind == content.RES_KIND_CHEMICAL && u.kind != ING_KIND_CHEMICAL {
+                    st.catalog.uids[i] = IngredientUid.chemical(ck.id_hash, component.META_ID_EMPTY)
+                    st.catalog.built = false
+                }
+            }
+        }
+        if i < st.catalog_ids.len() && i < st.catalog.resource_ids.len()
+            && st.catalog.resource_ids[i].len() == 0u64 && st.catalog_ids[i].len() > 0u64
+        {
+            st.catalog.resource_ids[i] = st.catalog_ids[i].clone()
+        }
+        if i < st.catalog_tabs.len() && i < st.catalog.creative_tabs.len()
+            && st.catalog.creative_tabs[i].len() == 0u64 && st.catalog_tabs[i].len() > 0u64
+        {
+            st.catalog.creative_tabs[i] = st.catalog_tabs[i].clone()
+        }
+        if i < st.catalog_colors.len() && i < st.catalog.colors.len()
+            && st.catalog.colors[i].len() == 0u64 && st.catalog_colors[i].len() > 0u64
+        {
+            st.catalog.colors[i] = st.catalog_colors[i].clone()
+        }
+        i += 1u64
+    }
+
+    let kept: Vec<u32> = JeiCatalog.deduplicate_by_uid(mut st.catalog)
+    let kn: u64 = kept.len()
+    let new_keys: Vec<content.CanonicalKey> = Vec.with_capacity<content.CanonicalKey>(kn)
+    let new_ids: Vec<str> = Vec.with_capacity<str>(kn)
+    let new_tabs: Vec<str> = Vec.with_capacity<str>(kn)
+    let new_colors: Vec<str> = Vec.with_capacity<str>(kn)
+    let ki: u64 = 0u64
+    while ki < kn {
+        let orig: u64 = kept[ki].to_u64()
+        let u: IngredientUid = if ki < st.catalog.uids.len() {
+            st.catalog.uids[ki]
+        } else {
+            IngredientUid.item(st.catalog.entries[ki].key, component.META_ID_EMPTY)
+        }
+        let ck: content.CanonicalKey = if orig < st.catalog_keys.len() && st.catalog_keys[orig].id_hash != 0u64 {
+            st.catalog_keys[orig]
+        } else if u.kind == ING_KIND_FLUID {
+            content.CanonicalKey.new(content.RES_KIND_FLUID, u.id_hash)
+        } else if u.kind == ING_KIND_CHEMICAL {
+            content.CanonicalKey.new(content.RES_KIND_CHEMICAL, u.id_hash)
+        } else {
+            content.CanonicalKey.new(content.RES_KIND_ITEM, u.id_hash)
+        }
+        new_keys.push(ck)
+        let rid: str = if ki < st.catalog.resource_ids.len() && st.catalog.resource_ids[ki].len() > 0u64 {
+            st.catalog.resource_ids[ki].clone()
+        } else if orig < st.catalog_ids.len() {
+            st.catalog_ids[orig].clone()
+        } else {
+            ""
+        }
+        if ki < st.catalog.resource_ids.len() && st.catalog.resource_ids[ki].len() == 0u64 && rid.len() > 0u64 {
+            st.catalog.resource_ids[ki] = rid.clone()
+        }
+        new_ids.push(move rid)
+        let tab: str = if ki < st.catalog.creative_tabs.len() && st.catalog.creative_tabs[ki].len() > 0u64 {
+            st.catalog.creative_tabs[ki].clone()
+        } else if orig < st.catalog_tabs.len() {
+            st.catalog_tabs[orig].clone()
+        } else {
+            ""
+        }
+        new_tabs.push(move tab)
+        let col: str = if ki < st.catalog.colors.len() && st.catalog.colors[ki].len() > 0u64 {
+            st.catalog.colors[ki].clone()
+        } else if orig < st.catalog_colors.len() {
+            st.catalog_colors[orig].clone()
+        } else {
+            ""
+        }
+        new_colors.push(move col)
+        ki += 1u64
+    }
+    st.catalog_keys = move new_keys
+    st.catalog_ids = move new_ids
+    st.catalog_tabs = move new_tabs
+    st.catalog_colors = move new_colors
+}
+
+priv fn jhk_apply_mloc_overrides(mut st: JeiRuntimeState, mloc_raw: [u8], locale: str) {
+    if mloc_raw.len() == 0u64 {
+        return
+    }
+    let reader_opt: Option<text.Mloc2Reader> = text.Mloc2Reader.open(mloc_raw)
+    let is_dp_mloc: bool = (reader_opt is .None) && datapack.verify_mloc2(mloc_raw)
+    if (reader_opt is .None) && !is_dp_mloc {
+        return
+    }
+    let eff_locale: str = if locale.len() > 0u64 { locale } else { text.MLOC2_DEFAULT_LOCALE }
+    let n: u64 = st.catalog.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let is_plain: bool = i >= st.catalog.uids.len() || st.catalog.uids[i].meta_id == component.META_ID_EMPTY
+        if is_plain && i < st.catalog_ids.len() && st.catalog_ids[i].len() > 0u64 {
+            let (ns, path): (str, str) = jhk_split_ns_path(st.catalog_ids[i])
+            let kind: u8 = if i < st.catalog_keys.len() { st.catalog_keys[i].kind } else { content.RES_KIND_ITEM }
+            let primary: str = if kind == content.RES_KIND_BLOCK {
+                "block"
+            } else if kind == content.RES_KIND_FLUID {
+                "fluid_type"
+            } else if kind == content.RES_KIND_CHEMICAL {
+                "chemical"
+            } else {
+                "item"
+            }
+            let secondary: str = if kind == content.RES_KIND_BLOCK {
+                "item"
+            } else if kind == content.RES_KIND_CHEMICAL {
+                "gas"
+            } else {
+                "block"
+            }
+            let hit: Option<str> = jh_lookup_mloc_key(reader_opt, mloc_raw, is_dp_mloc, eff_locale, "${primary}.${ns}.${path}")
+            let resolved: Option<str> = match hit {
+                .Some(s) => .Some(move s)
+                .None => jh_lookup_mloc_key(reader_opt, mloc_raw, is_dp_mloc, eff_locale, "${secondary}.${ns}.${path}")
+            }
+            if resolved is .Some(disp) {
+                if !std.bytes.eq(st.catalog.entries[i].name, disp) {
+                    st.catalog.entries[i].name = move disp
+                    st.catalog.built = false
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn jhk_scan_datav2_only(mut st: JeiRuntimeState) needs { marrow.DataV2 } {
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    let ei: u64 = 0u64
+    while ei < st.catalog.entries.len() {
+        let ek: u64 = st.catalog.entries[ei].key
+        if ek != 0u64 {
+            seen.insert(ek, true)
+        }
+        ei += 1u64
+    }
+    let empty_vmap: Map<u64, str> = Map.new<u64, str>()
+    jhk_scan_datav2_table(mut st, mut seen, empty_vmap, content.TBL_ITEM.to_u8(), content.RES_KIND_ITEM, "Item")
+    jhk_scan_datav2_table(mut st, mut seen, empty_vmap, content.TBL_BLOCK.to_u8(), content.RES_KIND_BLOCK, "Block")
+    jhk_scan_datav2_table(mut st, mut seen, empty_vmap, content.TBL_FLUID.to_u8(), content.RES_KIND_FLUID, "Fluid")
+    jhk_scan_datav2_table(mut st, mut seen, empty_vmap, content.TBL_CHEMICAL.to_u8(), content.RES_KIND_CHEMICAL, "Chemical")
+}
+
 priv fn jhk_populate_from_v2(
     mut st: JeiRuntimeState,
+    mut intern: component.ComponentInternTable,
     is_reload: bool,
     had_explicit_mcnt: bool,
-) -> bool needs { marrow.Assets, marrow.DataV2, marrow.Save } {
+    prev_had_live_source: bool,
+) -> JhkPopulateMeta needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save } {
+    let meta: JhkPopulateMeta = JhkPopulateMeta {
+        had_explicit_mcnt: false
+        had_live_source: false
+        vcat_loaded: false
+        vcat_hex_len: 0u64
+        vcat_hex_hash: 0u64
+        mcnt_sec_len: -1i64
+        mrc2_sec_len: -1i64
+        mmdl_sec_len: -1i64
+        mloc_sec_len: -1i64
+    }
+
     if is_reload {
         st.mloc_raw.clear()
     }
-    let mloc: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MLOC2_PATH, JEI_SAVE_KEY_MLOC_CACHE)
+
+    // 1. Live vanilla registry catalog (`VCAT` v1 hex in `Core.cfg_get_str`).
+    let vcat_hex: str = marrow.Core.cfg_get_str(JEI_CFG_VCAT_HEX, "")
+    let max_hex: u64 = JHK_MAX_CLOT_SECTION_BYTES.to_u64() * 2u64
+    let vcat_bytes: Vec<u8> = if vcat_hex.len() > 0u64 && vcat_hex.len() <= max_hex {
+        match prim.decode_hex_bytes(vcat_hex) {
+            .Some(b) => move b
+            .None => Vec.new<u8>()
+        }
+    } else {
+        Vec.new<u8>()
+    }
+    let vcat_valid: bool = vcat_bytes.len() > 0u64 && match jvs_validate_vcat(vcat_bytes.view_of()) {
+        .Some(vc) => vc > 0u32
+        .None => false
+    }
+    if vcat_valid {
+        meta.vcat_loaded = true
+        meta.vcat_hex_len = vcat_hex.len()
+        meta.vcat_hex_hash = std.hash.xxh64(vcat_hex, 0u64)
+    }
+
+    // 2. Merged multi-mod `.clot` sections (10 MCNT, 11 MRC2, 12 MMDL probe, 13 MLOC2).
+    let clot_mloc: Vec<u8> = jhk_read_clot_section(content.SECT_LOCALIZATION.to_u8())
+    if clot_mloc.len() > 0u64 {
+        meta.mloc_sec_len = clot_mloc.len().to_i64()
+    }
+    let clot_mcnt: Vec<u8> = jhk_read_clot_section(content.SECT_CONTENT_DEFS.to_u8())
+    if clot_mcnt.len() > 0u64 {
+        meta.mcnt_sec_len = clot_mcnt.len().to_i64()
+    }
+    let clot_mrcp: Vec<u8> = jhk_read_clot_section(content.SECT_RECIPE_GRAPH.to_u8())
+    if clot_mrcp.len() > 0u64 {
+        meta.mrc2_sec_len = clot_mrcp.len().to_i64()
+    }
+    let mmdl_probe: i64 = jhk_probe_clot_section_len(content.SECT_MODELS_PACK.to_u8())
+    if mmdl_probe > 0i64 && mmdl_probe <= JHK_MAX_CLOT_SECTION_BYTES {
+        meta.mmdl_sec_len = mmdl_probe
+    }
+
+    // 3. Staged asset / S2C `Save` caches.
+    let asset_mloc: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MLOC2_PATH, JEI_SAVE_KEY_MLOC_CACHE)
     let loc: str = st.locale.clone()
-    if mloc.len() > 0u64 {
-        let _: bool = jei_load_mloc2(mut st, mloc.view_of(), loc)
+    let has_clot_mcnt: bool = jhk_mcnt_has_entries(clot_mcnt.view_of())
+    let asset_mcnt: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MCNT_PATH, JEI_SAVE_KEY_MCNT_CACHE)
+    let has_asset_mcnt: bool = jhk_mcnt_has_entries(asset_mcnt.view_of())
+    let has_any_live: bool = vcat_valid || has_clot_mcnt
+    let pinned_asset_only: bool = has_asset_mcnt && !has_any_live && !prev_had_live_source
+    meta.had_explicit_mcnt = has_asset_mcnt || has_clot_mcnt
+    meta.had_live_source = has_any_live
+
+    if is_reload && (has_any_live || has_asset_mcnt) {
+        jhk_clear_loaded_catalog(mut st)
+    }
+    if clot_mloc.len() > 0u64 {
+        let _: bool = jei_load_mloc2(mut st, clot_mloc.view_of(), loc)
+    }
+    if asset_mloc.len() > 0u64 {
+        let _: bool = jei_load_mloc2(mut st, asset_mloc.view_of(), loc)
+    }
+    let eff_mloc_view: [u8] = if asset_mloc.len() > 0u64 {
+        asset_mloc.view_of()
+    } else {
+        clot_mloc.view_of()
     }
 
-    let mcnt: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MCNT_PATH, JEI_SAVE_KEY_MCNT_CACHE)
-    let mcnt_has_entries: bool = if mcnt.len() > 0u64 {
-        match content.ContentPackView.open(mcnt.view_of()) {
-            .Ok(cv) => {
-                let total_defs: u32 = content.ContentPackView.count(cv, content.TBL_ITEM)
-                    + content.ContentPackView.count(cv, content.TBL_BLOCK)
-                    + content.ContentPackView.count(cv, content.TBL_FLUID)
-                    + content.ContentPackView.count(cv, content.TBL_CHEMICAL)
-                total_defs > 0u32
-            }
-            .Err(_) => false
+    // 4. Hydrate catalog entries cleanly and deduplicate by `IngredientUid` / `storage_key`.
+    if pinned_asset_only {
+        let _: u32 = jei_populate_catalog_from_mcnt_with_mloc(mut st, asset_mcnt.view_of(), eff_mloc_view, loc)
+    } else if vcat_valid {
+        let _: u32 = jei_ingest_vcat_into_catalog(mut st.catalog, vcat_bytes.view_of())
+        let _: u32 = jei_synthesize_vanilla_subtypes(mut st.catalog, mut intern)
+        if has_clot_mcnt {
+            let _: u32 = jei_populate_catalog_from_mcnt_with_mloc(mut st, clot_mcnt.view_of(), eff_mloc_view, loc)
+        }
+        if has_asset_mcnt {
+            let _: u32 = jei_populate_catalog_from_mcnt_with_mloc(mut st, asset_mcnt.view_of(), eff_mloc_view, loc)
+        }
+        if !has_clot_mcnt && !has_asset_mcnt {
+            jhk_scan_datav2_only(mut st)
         }
     } else {
-        false
-    }
-    if mcnt_has_entries {
-        if is_reload {
-            jhk_clear_loaded_catalog(mut st)
+        if has_clot_mcnt {
+            let _: u32 = jei_populate_catalog_from_mcnt_with_mloc(mut st, clot_mcnt.view_of(), eff_mloc_view, loc)
         }
-        let _: u32 = jei_populate_catalog_from_mcnt_with_mloc(mut st, mcnt.view_of(), mloc.view_of(), loc)
-    } else {
-        // Never wipe an existing catalog when `marrow:jei/mcnt` is absent; hydrate from `DataV2`
-        // and deterministic vanilla synthetic catalog entries instead.
-        jhk_populate_catalog_from_datav2_and_vanilla(mut st, had_explicit_mcnt)
+        if has_asset_mcnt {
+            let _: u32 = jei_populate_catalog_from_mcnt_with_mloc(mut st, asset_mcnt.view_of(), eff_mloc_view, loc)
+        }
+        let skip_fallback: bool = had_explicit_mcnt && !has_clot_mcnt && !has_asset_mcnt && prev_had_live_source
+        jhk_populate_catalog_from_datav2_and_vanilla(mut st, skip_fallback)
+        let _: u32 = jei_synthesize_vanilla_subtypes(mut st.catalog, mut intern)
     }
 
-    if mloc.len() == 0u64 && st.catalog.entries.len() > 0u64 {
+    jhk_dedup_and_sync_catalog(mut st)
+    if clot_mloc.len() > 0u64 {
+        jhk_apply_mloc_overrides(mut st, clot_mloc.view_of(), loc)
+    }
+    if asset_mloc.len() > 0u64 {
+        jhk_apply_mloc_overrides(mut st, asset_mloc.view_of(), loc)
+    }
+
+    if eff_mloc_view.len() == 0u64 && st.catalog.entries.len() > 0u64 {
         let lbuf: [u8; 256] = [0u8; 256]
         let i: u64 = 0u64
         let n: u64 = st.catalog.entries.len()
         while i < n {
-            if i < st.catalog_ids.len() && st.catalog_ids[i].len() > 0u64 {
+            let is_plain: bool = i >= st.catalog.uids.len() || st.catalog.uids[i].meta_id == component.META_ID_EMPTY
+            if is_plain && i < st.catalog_ids.len() && st.catalog_ids[i].len() > 0u64 {
                 let (ns, path): (str, str) = jhk_split_ns_path(st.catalog_ids[i])
                 let kind: u8 = if i < st.catalog_keys.len() { st.catalog_keys[i].kind } else { content.RES_KIND_ITEM }
                 let prefix: str = if kind == content.RES_KIND_BLOCK {
@@ -1365,6 +2041,7 @@ priv fn jhk_populate_from_v2(
         }
     }
 
+    // 5. Tags (`MTAG`).
     if is_reload {
         st.tags = craft.TagStore.new()
         st.mtag_raw.clear()
@@ -1372,18 +2049,26 @@ priv fn jhk_populate_from_v2(
     let mtag: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MTAG_PATH, JEI_SAVE_KEY_MTAG_CACHE)
     if mtag.len() > 0u64 {
         let _: u32 = jei_load_mtag(mut st, mtag.view_of(), JHK_COMMON_TAG_NAMES)
+    } else if !has_clot_mcnt && clot_mcnt.len() >= 4u64 && std.bytes.load_u32_le(clot_mcnt.view_of(), 0u64) == datapack.MTAG_MAGIC {
+        let _: u32 = jei_load_mtag(mut st, clot_mcnt.view_of(), JHK_COMMON_TAG_NAMES)
     }
 
+    // 6. Recipes: 1,320 deterministic vanilla synthetic recipes + compiled `MRC2` (S2C/asset or `.clot` section 11).
     jhk_clear_loaded_recipes(mut st)
     let _: Result<u32, craft.MrcpError> = load_vanilla_synthetic_recipes(mut st)
 
-    let mrcp: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MRCP2_PATH, JEI_SAVE_KEY_MRCP_CACHE)
-    if mrcp.len() > 0u64 {
-        let _: Result<u32, craft.MrcpError> = jei_load_mrcp(mut st, mrcp.view_of())
+    let asset_mrcp: Vec<u8> = jhk_load_asset_or_cache(JEI_ASSET_MRCP2_PATH, JEI_SAVE_KEY_MRCP_CACHE)
+    if asset_mrcp.len() > 0u64 {
+        let r_asset: Result<u32, craft.MrcpError> = jei_load_mrcp(mut st, asset_mrcp.view_of())
+        if r_asset is .Err(_) && clot_mrcp.len() > 0u64 {
+            let _: Result<u32, craft.MrcpError> = jei_load_mrcp(mut st, clot_mrcp.view_of())
+        }
+    } else if clot_mrcp.len() > 0u64 {
+        let _: Result<u32, craft.MrcpError> = jei_load_mrcp(mut st, clot_mrcp.view_of())
     }
 
     jei_rebuild_catalog(mut st)
-    mcnt_has_entries
+    meta
 }
 
 priv fn jhk_release_falling_keys(mut st: JeiRuntimeState, falling: u16, mods: u8, screen_open: bool) {
@@ -1446,15 +2131,187 @@ priv fn jhk_flush_net_v2(mut box_val: JhkLiveBox) -> u32 needs { marrow.Net } {
         }
     }
     let i: u64 = 0u64
+    let ch_util: u64 = marrow.channel_hash(UTILITY_CHANNEL)
     while i < box_val.state.pending_utility.len() {
         let raw: [u8; 36] = UtilityPacket.encode(box_val.state.pending_utility[i])
-        if marrow.Net.send_server(marrow.channel_hash(UTILITY_CHANNEL), raw) {
+        if marrow.Net.send_server(ch_util, raw) {
             sent += 1u32
         }
         i += 1u64
     }
     box_val.state.pending_utility.clear()
+    let gi: u64 = 0u64
+    while gi < box_val.pending_give_ex.len() {
+        let raw_ex: [u8; 32] = encode_cheat_give_packet(box_val.pending_give_ex[gi])
+        if marrow.Net.send_server(ch_util, raw_ex) {
+            sent += 1u32
+        }
+        gi += 1u64
+    }
+    box_val.pending_give_ex.clear()
     sent
+}
+
+priv fn jhk_parse_id_or_hash(raw: str, is_category: bool) -> u64 {
+    let s: str = raw.trim()
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    if n >= 3u64 && n <= 18u64 && s.byte(0u64) == '0' && (s.byte(1u64) == 'x' || s.byte(1u64) == 'X') {
+        let bytes: [u8] = s
+        if prim.parse_hex_u64(bytes[2u64..n]) is .Some(v) {
+            return v
+        }
+    }
+    if n == 16u64 {
+        let bytes: [u8] = s
+        if prim.parse_hex_u64(bytes) is .Some(v) {
+            return v
+        }
+    }
+    if is_category {
+        recipe_type_hash(s)
+    } else {
+        content.canonical_parse_hash(s)
+    }
+}
+
+priv fn jhk_poll_ipc_requests(
+    mut box_val: JhkLiveBox,
+) -> (bool, bool) needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save } {
+    let changed: bool = false
+    let profile_changed: bool = false
+
+    let cat_req: str = marrow.Save.cfg_get(JEI_CFG_OPEN_CATEGORY, "")
+    if cat_req.len() > 0u64 {
+        marrow.Save.cfg_set(JEI_CFG_OPEN_CATEGORY, "")
+        let cat_h: u64 = jhk_parse_id_or_hash(cat_req, true)
+        if cat_h != 0u64 {
+            jhk_ensure_assets_loaded(mut box_val)
+            if jei_open_category(mut box_val.state, cat_h) {
+                box_val.recipe_modal_page = 0u32
+                box_val.last_transfer_missing_mask = 0u64
+                changed = true
+            }
+        }
+    }
+
+    let rec_req: str = marrow.Save.cfg_get(JEI_CFG_SHOW_RECIPES, "")
+    if rec_req.len() > 0u64 {
+        marrow.Save.cfg_set(JEI_CFG_SHOW_RECIPES, "")
+        let key: u64 = jhk_parse_id_or_hash(rec_req, false)
+        if key != 0u64 {
+            jhk_ensure_assets_loaded(mut box_val)
+            if jei_open_recipes_for(mut box_val.state, key) {
+                box_val.recipe_modal_page = 0u32
+                box_val.last_transfer_missing_mask = 0u64
+                jhk_record_lookup_history(mut box_val, key)
+                changed = true
+                profile_changed = true
+            }
+        }
+    }
+
+    let use_req: str = marrow.Save.cfg_get(JEI_CFG_SHOW_USES, "")
+    if use_req.len() > 0u64 {
+        marrow.Save.cfg_set(JEI_CFG_SHOW_USES, "")
+        let key: u64 = jhk_parse_id_or_hash(use_req, false)
+        if key != 0u64 {
+            jhk_ensure_assets_loaded(mut box_val)
+            if jei_open_uses_for(mut box_val.state, key) {
+                box_val.recipe_modal_page = 0u32
+                box_val.last_transfer_missing_mask = 0u64
+                jhk_record_lookup_history(mut box_val, key)
+                changed = true
+                profile_changed = true
+            }
+        }
+    }
+
+    (changed, profile_changed)
+}
+
+priv fn jhk_sync_active_screen_id(mut box_val: JhkLiveBox) -> bool needs { marrow.Core } {
+    let live_open: bool = marrow.Core.gui_screen_open()
+    let live_sid: u32 = marrow.Core.gui_screen_id()
+    if live_open && live_sid != 0u32 {
+        if box_val.state.active_screen_id != live_sid {
+            box_val.state.active_screen_id = live_sid
+            box_val.snap.active_screen_id = live_sid
+        }
+    } else if !live_open && !box_val.snap.screen_open && box_val.state.active_screen_id != 0u32 {
+        box_val.state.active_screen_id = 0u32
+        box_val.snap.active_screen_id = 0u32
+    }
+    live_open || box_val.snap.screen_open
+}
+
+priv fn jhk_close_host_if_no_vanilla_screen(
+    host_screen_open: bool,
+    other_modal_open: bool,
+) needs { marrow.WorldWrite } {
+    if !host_screen_open && !other_modal_open {
+        let _: bool = marrow.WorldWrite.close_screen()
+    }
+}
+
+/// Drops the active cross-mod `marrow.UiV2.drag_payload()` onto ghost filter slot `slot_id`
+/// when its kind matches `accept_kind` (`marrow.DRAG_KIND_*`), sending `net.GhostSetC2s` on
+/// `GHOST_SET_CHANNEL` (`"marrow:ghost_set"`) and clearing the drag payload on success.
+pub fn jei_hooks_try_ghost_drop(
+    slot_id: u16,
+    accept_kind: u8,
+) -> bool needs { marrow.Core, marrow.UiV2, marrow.Net, marrow.Save } {
+    let dp: marrow.DragPayload = marrow.UiV2.drag_payload()
+    if marrow.drag_payload_is_empty(dp) || dp.key == 0u64 {
+        return false
+    }
+    if accept_kind != marrow.DRAG_KIND_ANY && accept_kind != dp.kind {
+        return false
+    }
+    let player_id: u64 = 0u64
+    let screen_id: u32 = marrow.Core.gui_screen_id()
+    let screen_rev: u32 = 0u32
+    match jhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: JhkLiveBox = move slot
+            player_id = box_val.state.active_player_id
+            if screen_id == 0u32 {
+                screen_id = box_val.state.active_screen_id
+            }
+            screen_rev = box_val.state.active_screen_rev
+            box_val.ghost_drag_owned = false
+            jhk_release_live_box(handle, persisted, move box_val)
+        }
+        .Busy => {}
+        .Missing => {}
+    }
+    let amt: i32 = if dp.amount <= 0i64 {
+        1i32
+    } else if dp.amount > 0x7FFF_FFFFi64 {
+        0x7FFF_FFFFi32
+    } else {
+        dp.amount.to_i32()
+    }
+    let pkt: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: player_id
+        screen_id: screen_id
+        screen_rev: screen_rev
+        slot_id: slot_id
+        item_hash: dp.key
+        count: amt
+        meta_id: dp.meta_hash.to_u32()
+    }
+    if jei_encode_ghost_set_packet(pkt) is .Ok(raw) {
+        let sent: bool = marrow.Net.send_server(marrow.channel_hash(GHOST_SET_CHANNEL), raw.view_of())
+        if sent {
+            marrow.UiV2.set_drag_payload(marrow.drag_payload_none())
+        }
+        sent
+    } else {
+        false
+    }
 }
 
 priv fn jhk_fit_count(avail: f32, step: f32) -> u32 {
@@ -1644,10 +2501,12 @@ priv fn jhk_record_lookup_history(mut box_val: JhkLiveBox, key: u64) {
     let item_id: str = ""
     let label: str = ""
     let is_fluid: bool = false
-    if JeiCatalog.find_by_key(box_val.state.catalog, key) is .Some(ci) {
+    if jhk_find_catalog_entry(box_val.state.catalog, key) is .Some(ci) {
         let iu: u64 = ci.to_u64()
-        if iu < box_val.state.catalog_ids.len() {
+        if iu < box_val.state.catalog_ids.len() && box_val.state.catalog_ids[iu].len() > 0u64 {
             item_id = box_val.state.catalog_ids[iu].clone()
+        } else if iu < box_val.state.catalog.resource_ids.len() {
+            item_id = box_val.state.catalog.resource_ids[iu].clone()
         }
         if iu < box_val.state.catalog.entries.len() {
             label = box_val.state.catalog.entries[iu].name.clone()
@@ -1704,11 +2563,20 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
     }
 
     let always_show: bool = jhk_read_always_show(false)
+    let cheat_cfg: str = marrow.Save.cfg_get(JEI_CFG_CHEAT_MODE, "")
+    if cheat_cfg == "1" {
+        st.state.cheat_mode = true
+        st.utility_state.cheat_mode = true
+    } else if cheat_cfg == "0" {
+        st.state.cheat_mode = false
+        st.utility_state.cheat_mode = false
+    }
     snap.dark = st.dark
     snap.bookmarks_visible = st.bookmarks_visible
     snap.last_now_ms = now_ms
     jhk_apply_snapshot(mut st, snap)
-    let had_explicit_mcnt: bool = jhk_populate_from_v2(mut st, false, false)
+    let intern: component.ComponentInternTable = component.ComponentInternTable.new()
+    let pop_meta: JhkPopulateMeta = jhk_populate_from_v2(mut st, mut intern, false, false, false)
     snap.loaded_catalog_count = JeiCatalog.len(st.catalog)
     let local_recipes: u32 = st.recipes.recipes.len().to_u32()
     let host_recipes: u32 = marrow.DataV2.recipe_count()
@@ -1725,6 +2593,7 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
                 box_val.generation = jhk_next_gen(box_val.generation)
             }
             box_val.state = move st
+            box_val.component_intern = move intern
             box_val.prev_keys_mask = snap.prev_keys_mask
             box_val.snap = move snap
             box_val.initialized = true
@@ -1732,7 +2601,16 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
             box_val.world_loaded = loaded_mtlv
             box_val.assets_loaded = true
             box_val.assets_ever_loaded = true
-            box_val.had_explicit_mcnt = had_explicit_mcnt
+            box_val.had_explicit_mcnt = false
+            box_val.had_live_source = false
+            box_val.vcat_loaded = false
+            box_val.vcat_hex_len = 0u64
+            box_val.vcat_hex_hash = 0u64
+            box_val.mcnt_sec_len = -1i64
+            box_val.mrc2_sec_len = -1i64
+            box_val.mmdl_sec_len = -1i64
+            box_val.mloc_sec_len = -1i64
+            jhk_apply_populate_meta(mut box_val, pop_meta)
             box_val.always_show = always_show
             box_val.rows_dirty = false
             box_val.profile_dirty = false
@@ -1747,6 +2625,13 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
             box_val.sort_bookmarks_first = box_val.config.recipe_sort_bookmarks
             box_val.sort_craftable_first = box_val.config.recipe_sort_craftable
             box_val.pending_transfer_v2 = .None
+            box_val.pending_give_ex.clear()
+            box_val.last_transfer_recipe_id = 0u32
+            box_val.last_transfer_missing_mask = 0u64
+            box_val.last_transfer_missing_count = 0u8
+            box_val.last_transfer_expire_ms = 0u64
+            box_val.ghost_drag_owned = false
+            box_val.ghost_drag_prev_lmb = false
             jhk_sync_config_from_state(mut box_val)
             if !persisted {
                 let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
@@ -1796,7 +2681,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
 /// Polls `marrow.Input` for rising-edge JEI keybinds (`Ctrl+O`, `R`, `U`, `A`,
 /// `Backspace`, `F7`, `F9`, `Escape`) and typed Unicode characters against the resident
 /// `std.hot` box in O(1) RAM without per-tick `MTLV` re-encode or snapshot blob writes.
-pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.Save } {
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldWrite, marrow.Save } {
     let now_ms: u64 = marrow.Core.wall_time_ns() / 1_000_000u64
     let _dt: f32 = marrow.Core.dt()
     let mods: u8 = marrow.Input.mods_mask()
@@ -1808,7 +2693,24 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
             defer jhk_release_live_box(handle, persisted, move box_val)
             jhk_ensure_hydrated(mut box_val)
             box_val.client_ticks += 1u64
-            let host_screen_open: bool = marrow.Core.gui_screen_open() || box_val.snap.screen_open
+            let host_screen_open: bool = jhk_sync_active_screen_id(mut box_val)
+            let check_vcat: bool = box_val.state.state.visible || !box_val.vcat_loaded
+            let src_changed: bool = jhk_check_live_sources_dirty(box_val, check_vcat)
+            if src_changed {
+                box_val.assets_loaded = false
+                jhk_ensure_assets_loaded(mut box_val)
+                box_val.snap_dirty = true
+            }
+            let (ipc_changed, ipc_profile_changed): (bool, bool) = jhk_poll_ipc_requests(mut box_val)
+            if ipc_profile_changed {
+                box_val.profile_dirty = true
+                marrow.Save.mark_dirty()
+            }
+            if ipc_changed {
+                box_val.state.last_now_ms = now_ms
+                jhk_capture_snapshot(box_val.state, mut box_val.snap)
+                box_val.snap_dirty = true
+            }
 
             let cur_mask: u16 = jhk_read_keys_mask()
             let rising: u16 = cur_mask & (box_val.prev_keys_mask ^ 0xFFFFu16)
@@ -1821,16 +2723,20 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
             }
 
             if rising == 0u16 && cn == 0u32 {
-                if cur_mask != box_val.prev_keys_mask {
+                let mask_changed: bool = cur_mask != box_val.prev_keys_mask
+                if mask_changed {
                     box_val.state.last_now_ms = now_ms
                     jhk_release_falling_keys(mut box_val.state, falling, mods, host_screen_open)
                     box_val.prev_keys_mask = cur_mask
                     box_val.snap.prev_keys_mask = cur_mask
                     box_val.snap.last_now_ms = now_ms
                     box_val.snap_dirty = true
-                    if !persisted {
-                        let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
+                }
+                if !persisted && (mask_changed || ipc_changed || src_changed) {
+                    if ipc_profile_changed {
+                        let _: bool = jhk_save_profile_blob(box_val.state)
                     }
+                    let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
                 }
                 return
             }
@@ -1903,11 +2809,14 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
                         mods,
                     ) {
                         ConfigScreenState.close_screen(mut box_val.config_screen)
+                        jhk_close_host_if_no_vanilla_screen(host_screen_open, box_val.state.recipe_modal.visible)
                     }
                 } else if box_val.state.active_category_hash != 0u64 || box_val.state.recipe_modal.visible {
                     box_val.state.active_category_hash = 0u64
                     box_val.recipe_modal_page = 0u32
+                    box_val.last_transfer_missing_mask = 0u64
                     close_active_modal(mut box_val.state)
+                    jhk_close_host_if_no_vanilla_screen(host_screen_open, box_val.config_screen.open)
                 } else if box_val.state.key_focus == KeyFocus.TextInput {
                     let _: bool = jei_handle_key(mut box_val.state, marrow.KEY_ESCAPE, mods, true, scr_open, hovered)
                 }
@@ -2057,7 +2966,11 @@ priv fn jhk_build_sdk_overlay_view(
         let detail: str = ""
         if eu < cn {
             label = st.catalog.entries[eu].name.clone()
-            mod_name = st.catalog.entries[eu].mod_id.clone()
+            mod_name = if eu < st.catalog.mod_names.len() && st.catalog.mod_names[eu].len() > 0u64 {
+                st.catalog.mod_names[eu].clone()
+            } else {
+                st.catalog.entries[eu].mod_id.clone()
+            }
             detail = st.catalog.entries[eu].tooltip.clone()
         }
         let gcount: u32 = 1u32
@@ -2073,8 +2986,23 @@ priv fn jhk_build_sdk_overlay_view(
         } else if row.group_index != NO_COLLAPSE_GROUP {
             gopen = true
         }
-        let reg_id: str = if eu < st.catalog_ids.len() { st.catalog_ids[eu].clone() } else { "" }
-        let is_fl: bool = if eu < st.catalog_keys.len() {
+        let reg_id: str = if eu < st.catalog_ids.len() && st.catalog_ids[eu].len() > 0u64 {
+            st.catalog_ids[eu].clone()
+        } else if eu < st.catalog.resource_ids.len() {
+            st.catalog.resource_ids[eu].clone()
+        } else {
+            ""
+        }
+        let meta_h: u64 = if eu < st.catalog.uids.len() {
+            st.catalog.uids[eu].meta_id.to_u64()
+        } else {
+            0u64
+        }
+        let is_fl: bool = if eu < st.catalog.uids.len()
+            && (st.catalog.uids[eu].kind == ING_KIND_FLUID || st.catalog.uids[eu].kind == ING_KIND_CHEMICAL)
+        {
+            true
+        } else if eu < st.catalog_keys.len() {
             let k: u8 = st.catalog_keys[eu].kind
             k == content.RES_KIND_FLUID || k == content.RES_KIND_CHEMICAL
         } else {
@@ -2108,7 +3036,7 @@ priv fn jhk_build_sdk_overlay_view(
             group_expanded: gopen
         })
         item_ids.push(move reg_id)
-        item_meta.push(0u64)
+        item_meta.push(meta_h)
         item_fluid.push(is_fl)
         i += 1u64
     }
@@ -2131,24 +3059,37 @@ priv fn jhk_make_bookmark_entry(
     let reg_id: str = ""
     let label: str = ""
     let mod_name: str = ""
+    let meta_h: u64 = 0u64
     let is_fl: bool = false
-    if JeiCatalog.find_by_key(st.catalog, key) is .Some(ci) {
+    if jhk_find_catalog_entry(st.catalog, key) is .Some(ci) {
         let iu: u64 = ci.to_u64()
-        if iu < st.catalog_ids.len() {
+        if iu < st.catalog_ids.len() && st.catalog_ids[iu].len() > 0u64 {
             reg_id = st.catalog_ids[iu].clone()
+        } else if iu < st.catalog.resource_ids.len() {
+            reg_id = st.catalog.resource_ids[iu].clone()
         }
         if iu < st.catalog.entries.len() {
             label = st.catalog.entries[iu].name.clone()
-            mod_name = st.catalog.entries[iu].mod_id.clone()
+            mod_name = if iu < st.catalog.mod_names.len() && st.catalog.mod_names[iu].len() > 0u64 {
+                st.catalog.mod_names[iu].clone()
+            } else {
+                st.catalog.entries[iu].mod_id.clone()
+            }
         }
-        if iu < st.catalog_keys.len() {
+        if iu < st.catalog.uids.len() {
+            meta_h = st.catalog.uids[iu].meta_id.to_u64()
+            if st.catalog.uids[iu].kind == ING_KIND_FLUID || st.catalog.uids[iu].kind == ING_KIND_CHEMICAL {
+                is_fl = true
+            }
+        }
+        if !is_fl && iu < st.catalog_keys.len() {
             let k: u8 = st.catalog_keys[iu].kind
             is_fl = k == content.RES_KIND_FLUID || k == content.RES_KIND_CHEMICAL
         }
     }
     JeiSdkBookmarkEntry {
         key: key
-        meta_hash: 0u64
+        meta_hash: meta_h
         id: move reg_id
         label: move label
         mod_name: move mod_name
@@ -2464,7 +3405,55 @@ priv fn jhk_build_sdk_card(
         out_kinds.view_of(),
     )
     card.badges = clone_str_vec(badges.items.view_of())
+    let iid_n: u64 = card.inputs.len()
+    let in_ids: Vec<str> = Vec.with_capacity<str>(iid_n)
+    let iik: u64 = 0u64
+    while iik < iid_n {
+        in_ids.push(jhk_catalog_id_for_key(st, card.inputs[iik].key))
+        iik += 1u64
+    }
+    card.input_ids = move in_ids
+    let oid_n: u64 = card.outputs.len()
+    let out_ids: Vec<str> = Vec.with_capacity<str>(oid_n)
+    let oik: u64 = 0u64
+    while oik < oid_n {
+        out_ids.push(jhk_catalog_id_for_key(st, card.outputs[oik].key))
+        oik += 1u64
+    }
+    card.output_ids = move out_ids
     card
+}
+
+priv fn jhk_apply_card_missing_flash(
+    mut card: JeiSdkRecipeCard,
+    flash_recipe_id: u32,
+    flash_mask: u64,
+    flash_count: u8,
+) {
+    if flash_recipe_id != 0u32 && card.recipe_id == flash_recipe_id && flash_mask != 0u64 {
+        card.missing_input_mask = flash_mask
+        card.transfer_missing = flash_count.to_u32()
+        card.flash_missing_inputs = true
+    }
+}
+
+priv fn jhk_populate_modal_icon_ids(st: JeiRuntimeState, mut view: JeiSdkRecipeModalView) {
+    let tn: u64 = view.category_tabs.len()
+    let tids: Vec<str> = Vec.with_capacity<str>(tn)
+    let ti: u64 = 0u64
+    while ti < tn {
+        tids.push(jhk_catalog_id_for_key(st, view.category_tabs[ti].icon_key))
+        ti += 1u64
+    }
+    view.tab_icon_ids = move tids
+    let cn: u64 = view.catalysts.len()
+    let cids: Vec<str> = Vec.with_capacity<str>(cn)
+    let ci: u64 = 0u64
+    while ci < cn {
+        cids.push(jhk_catalog_id_for_key(st, view.catalysts[ci].key))
+        ci += 1u64
+    }
+    view.catalyst_ids = move cids
 }
 
 priv fn jhk_build_sdk_recipe_modal_view(
@@ -2476,6 +3465,9 @@ priv fn jhk_build_sdk_recipe_modal_view(
     vw: f32,
     vh: f32,
     tick: u64,
+    flash_recipe_id: u32,
+    flash_mask: u64,
+    flash_count: u8,
 ) -> JeiSdkRecipeModalView {
     if !st.recipe_modal.visible {
         let hidden: JeiSdkRecipeModalView = JeiSdkRecipeModalView.new()
@@ -2521,6 +3513,7 @@ priv fn jhk_build_sdk_recipe_modal_view(
         view.page = 0u32
         view.recipes_offset = 0u32
         view.total_recipes = view.recipes.len().to_u32()
+        jhk_populate_modal_icon_ids(st, mut view)
         return view
     }
 
@@ -2567,9 +3560,12 @@ priv fn jhk_build_sdk_recipe_modal_view(
     view.recipes_offset = lo.to_u32()
     let ri: u64 = lo
     while ri < hi {
-        view.recipes.push(jhk_build_sdk_card(st, cat_rids[ri], canon_hash, target_key))
+        let built: JeiSdkRecipeCard = jhk_build_sdk_card(st, cat_rids[ri], canon_hash, target_key)
+        jhk_apply_card_missing_flash(mut built, flash_recipe_id, flash_mask, flash_count)
+        view.recipes.push(move built)
         ri += 1u64
     }
+    jhk_populate_modal_icon_ids(st, mut view)
     view
 }
 
@@ -2668,7 +3664,8 @@ priv fn jhk_apply_sdk_action(
     mut box_val: JhkLiveBox,
     act: JeiGuiSdkAction,
     out_query: str,
-) -> (bool, bool) {
+    host_screen_open: bool,
+) -> (bool, bool) needs { marrow.Save, marrow.WorldWrite } {
     let changed: bool = false
     let profile_changed: bool = false
     match act.kind {
@@ -2676,6 +3673,7 @@ priv fn jhk_apply_sdk_action(
         .ShowRecipes => {
             if jei_open_recipes_for(mut box_val.state, act.target_key) {
                 box_val.recipe_modal_page = 0u32
+                box_val.last_transfer_missing_mask = 0u64
                 jhk_record_lookup_history(mut box_val, act.target_key)
                 changed = true
                 profile_changed = true
@@ -2684,6 +3682,7 @@ priv fn jhk_apply_sdk_action(
         .ShowUses => {
             if jei_open_uses_for(mut box_val.state, act.target_key) {
                 box_val.recipe_modal_page = 0u32
+                box_val.last_transfer_missing_mask = 0u64
                 jhk_record_lookup_history(mut box_val, act.target_key)
                 changed = true
                 profile_changed = true
@@ -2692,7 +3691,18 @@ priv fn jhk_apply_sdk_action(
         .CheatItem => {
             if act.target_key != 0u64 {
                 let amt: i64 = if act.max { JHK_MAX_STACK_SIZE } else { 1i64 }
-                jh_queue_utility(mut box_val.state, UtilityAction.GiveItem(act.target_key, amt))
+                if act.meta_hash != 0u64 {
+                    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, act.target_key)
+                    if content.canonical_to_resource_key_bits(ck, 0u32) is .Some(bits) {
+                        let req: CheatGiveRequest = CheatGiveRequest.new(bits, amt, .Inventory)
+                        req.meta_id = act.meta_hash.to_u32()
+                        box_val.pending_give_ex.push(req)
+                    } else {
+                        jh_queue_utility(mut box_val.state, UtilityAction.GiveItem(act.target_key, amt))
+                    }
+                } else {
+                    jh_queue_utility(mut box_val.state, UtilityAction.GiveItem(act.target_key, amt))
+                }
                 changed = true
             }
         }
@@ -2749,12 +3759,20 @@ priv fn jhk_apply_sdk_action(
             }
         }
         .ConfigClick => {
-            if (act.flags & JEI_SDK_ACT_FLAG_CTRL) != 0u16 {
+            let ctrl_shift: u16 = JEI_SDK_ACT_FLAG_CTRL | JEI_SDK_ACT_FLAG_SHIFT
+            if (act.flags & ctrl_shift) == ctrl_shift {
+                let next_cheat: bool = !jh_cheat_enabled(box_val.state)
+                box_val.state.state.cheat_mode = next_cheat
+                box_val.state.utility_state.cheat_mode = next_cheat
+                marrow.Save.cfg_set(JEI_CFG_CHEAT_MODE, if next_cheat { "1" } else { "0" })
+                changed = true
+            } else if (act.flags & JEI_SDK_ACT_FLAG_CTRL) != 0u16 {
                 let _: bool = toggle_edit_mode(mut box_val.state)
                 changed = true
                 profile_changed = true
             } else if box_val.config_screen.open {
                 ConfigScreenState.close_screen(mut box_val.config_screen)
+                jhk_close_host_if_no_vanilla_screen(host_screen_open, box_val.state.recipe_modal.visible)
                 changed = true
             } else {
                 jhk_sync_config_from_state(mut box_val)
@@ -2800,6 +3818,7 @@ priv fn jhk_apply_sdk_action(
             }
             if switched {
                 box_val.recipe_modal_page = 0u32
+                box_val.last_transfer_missing_mask = 0u64
                 changed = true
             }
         }
@@ -2818,6 +3837,7 @@ priv fn jhk_apply_sdk_action(
             if go_back(mut box_val.state.state) {
                 jh_sync_recipe_modal(mut box_val.state)
                 box_val.recipe_modal_page = 0u32
+                box_val.last_transfer_missing_mask = 0u64
                 changed = true
             }
         }
@@ -2833,14 +3853,25 @@ priv fn jhk_apply_sdk_action(
                 } else {
                     box_val.state.active_category_hash
                 }
+                let is_right: bool = (act.flags & JEI_SDK_ACT_FLAG_RIGHT) != 0u16
+                let is_ctrl: bool = (act.flags & JEI_SDK_ACT_FLAG_CTRL) != 0u16
+                let tmode: net.TransferMode = if is_right {
+                    .FillGhostPattern
+                } else if is_ctrl {
+                    .CraftAll
+                } else if act.max {
+                    .CraftStack
+                } else {
+                    .CraftOne
+                }
                 box_val.pending_transfer_v2 = .Some(net.JeiTransferC2sV2 {
                     player_entity_id: box_val.state.active_player_id
                     screen_id: box_val.state.active_screen_id
                     screen_rev: box_val.state.active_screen_rev
                     recipe_id: rid
                     category_hash: cat_h
-                    mode: if act.max { .CraftStack } else { .CraftOne }
-                    allow_partial_ghost: false
+                    mode: tmode
+                    allow_partial_ghost: is_right
                 })
                 changed = true
             }
@@ -2965,6 +3996,8 @@ priv fn jhk_apply_sdk_action(
         .CloseModal => {
             close_active_modal(mut box_val.state)
             box_val.recipe_modal_page = 0u32
+            box_val.last_transfer_missing_mask = 0u64
+            jhk_close_host_if_no_vanilla_screen(host_screen_open, box_val.config_screen.open)
             changed = true
         }
     }
@@ -2977,10 +4010,22 @@ priv fn jhk_render_hud_frame(
     vh: f32,
     cur_tick: u64,
     mods: u8,
-) -> (bool, bool) needs { marrow.UiV2, marrow.Input, marrow.Net, marrow.Save } {
+    host_screen_open: bool,
+) -> (bool, bool) needs { marrow.UiV2, marrow.Input, marrow.Net, marrow.WorldWrite, marrow.Save } {
     if box_val.state.recipe_modal.visible && (mods & marrow.MOD_SHIFT) == 0u8 {
         let _: bool = jei_advance_tag_cycle(mut box_val.state, box_val.state.last_now_ms)
     }
+    let now_ms: u64 = box_val.state.last_now_ms
+    let flash_active: bool = box_val.last_transfer_missing_mask != 0u64
+        && box_val.last_transfer_expire_ms > now_ms
+    if !flash_active && box_val.last_transfer_missing_mask != 0u64 {
+        box_val.last_transfer_missing_mask = 0u64
+        box_val.last_transfer_missing_count = 0u8
+        box_val.last_transfer_recipe_id = 0u32
+    }
+    let flash_rid: u32 = if flash_active { box_val.last_transfer_recipe_id } else { 0u32 }
+    let flash_mask: u64 = if flash_active { box_val.last_transfer_missing_mask } else { 0u64 }
+    let flash_cnt: u8 = if flash_active { box_val.last_transfer_missing_count } else { 0u8 }
     let th: kit_vanilla.VanillaTheme = if box_val.state.dark {
         kit_vanilla.VanillaTheme.dark()
     } else {
@@ -3018,12 +4063,27 @@ priv fn jhk_render_hud_frame(
         vw,
         vh,
         cur_tick,
+        flash_rid,
+        flash_mask,
+        flash_cnt,
     )
     let hl_slots: Vec<JeiSdkHighlightSlot> = jhk_build_sdk_highlight_slots(box_val.state)
     let out_query: str = box_val.state.state.query.clone()
 
+    let drag_before: bool = !marrow.drag_payload_is_empty(marrow.UiV2.drag_payload())
     let act: JeiGuiSdkAction = render_jei_hud_sdk(th, ov_view, bm_view, md_view, hl_slots.view_of(), mut out_query)
-    let (changed, profile_changed): (bool, bool) = jhk_apply_sdk_action(mut box_val, act, out_query)
+    let drag_after: bool = !marrow.drag_payload_is_empty(marrow.UiV2.drag_payload())
+    let lmb_down: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
+    if !drag_before && drag_after && box_val.bookmark_dragging_index < 0i32 && act.kind != .BookmarkReorder {
+        box_val.ghost_drag_owned = true
+    } else if box_val.ghost_drag_owned && !lmb_down && !box_val.ghost_drag_prev_lmb && box_val.bookmark_dragging_index < 0i32 {
+        marrow.UiV2.set_drag_payload(marrow.drag_payload_none())
+        box_val.ghost_drag_owned = false
+    } else if !drag_after {
+        box_val.ghost_drag_owned = false
+    }
+    box_val.ghost_drag_prev_lmb = lmb_down
+    let (changed, profile_changed): (bool, bool) = jhk_apply_sdk_action(mut box_val, act, out_query, host_screen_open)
 
     if ov_pages == 0u32 && box_val.state.state.page != 0u32 {
         box_val.state.state.page = 0u32
@@ -3124,6 +4184,7 @@ priv fn jhk_render_hud_frame(
         }
         if cact.close_requested {
             ConfigScreenState.close_screen(mut box_val.config_screen)
+            jhk_close_host_if_no_vanilla_screen(host_screen_open, box_val.state.recipe_modal.visible)
             changed = true
         }
     }
@@ -3139,7 +4200,7 @@ priv fn jhk_render_hud_frame(
 /// Gated on `marrow.Core.gui_screen_open()` or `snap.screen_open` (unless
 /// `jei.always_show = "1"`, `config_screen.open`, or `recipe_modal.visible`) so it never
 /// covers the bare 3D world HUD while walking around.
-pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.Save } {
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldWrite, marrow.Save } {
     let cur_tick: u64 = marrow.Core.tick()
     let mods: u8 = marrow.Input.mods_mask()
     match jhk_acquire_live_box() {
@@ -3150,18 +4211,49 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
             defer jhk_release_live_box(handle, persisted, move box_val)
             jhk_ensure_hydrated(mut box_val)
             box_val.hud_frames += 1u64
-            if !box_val.state.state.visible {
+            if !box_val.state.state.visible && !box_val.state.recipe_modal.visible && !box_val.config_screen.open {
+                if jhk_clot_sections_changed(box_val.mcnt_sec_len, box_val.mrc2_sec_len, box_val.mloc_sec_len) {
+                    box_val.assets_loaded = false
+                }
                 return
             }
             let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
             if !(vw > 0.0f32) || !(vh > 0.0f32) {
                 return
             }
-            jhk_ensure_assets_loaded(mut box_val)
-            let host_screen_open: bool = marrow.Core.gui_screen_open() || box_val.snap.screen_open
+            let host_screen_open: bool = jhk_sync_active_screen_id(mut box_val)
             let always_show: bool = jhk_read_always_show(box_val.always_show)
             box_val.always_show = always_show
-            if !host_screen_open && !always_show && !box_val.config_screen.open && !box_val.state.recipe_modal.visible {
+            let idle_hidden: bool = jhk_is_hud_idle_hidden(
+                box_val.state.state.visible,
+                box_val.state.recipe_modal.visible,
+                box_val.config_screen.open,
+                host_screen_open,
+                always_show,
+            )
+            if jhk_check_live_sources_dirty(box_val, !idle_hidden || !box_val.vcat_loaded) {
+                box_val.assets_loaded = false
+            }
+            jhk_ensure_assets_loaded(mut box_val)
+            let (ipc_changed, ipc_profile_changed): (bool, bool) = jhk_poll_ipc_requests(mut box_val)
+            if ipc_profile_changed {
+                box_val.profile_dirty = true
+                marrow.Save.mark_dirty()
+            }
+            if ipc_changed {
+                jhk_capture_snapshot(box_val.state, mut box_val.snap)
+                box_val.snap_dirty = true
+                if !persisted {
+                    let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
+                }
+            }
+            if jhk_is_hud_idle_hidden(
+                box_val.state.state.visible,
+                box_val.state.recipe_modal.visible,
+                box_val.config_screen.open,
+                host_screen_open,
+                always_show,
+            ) {
                 return
             }
             box_val.state.last_now_ms = marrow.Core.wall_time_ns() / 1_000_000u64
@@ -3169,7 +4261,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                 refresh_visible_rows(mut box_val.state)
                 box_val.rows_dirty = false
             }
-            let (changed, profile_changed): (bool, bool) = jhk_render_hud_frame(mut box_val, vw, vh, cur_tick, mods)
+            let (changed, profile_changed): (bool, bool) = jhk_render_hud_frame(mut box_val, vw, vh, cur_tick, mods, host_screen_open)
             if profile_changed {
                 box_val.profile_dirty = true
                 marrow.Save.mark_dirty()
@@ -3465,12 +4557,46 @@ pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Wo
     }
 }
 
-priv fn jhk_drain_net_s2c(mut box_val: JhkLiveBox) -> bool needs { marrow.Net, marrow.Save } {
+priv fn jhk_drain_transfer_results_channel(
+    mut box_val: JhkLiveBox,
+    ch: u64,
+    now_ms: u64,
+) -> bool needs { marrow.Net } {
+    let dirty: bool = false
+    let rbuf: [u8; 128] = [0u8; 128]
+    loop {
+        let .Some((_sender, plen)) = marrow.Net.recv(ch, mut rbuf) else { break }
+        if plen == 0u32 || plen.to_u64() > JHK_S2C_XFER_BUF_BYTES {
+            continue
+        }
+        if decode_jei_transfer_result_packet(rbuf[0u64..plen.to_u64()]) is .Some(res) {
+            if res.status == .Ok || res.status == .NoChange || res.missing_mask == 0u64 {
+                box_val.last_transfer_recipe_id = 0u32
+                box_val.last_transfer_missing_mask = 0u64
+                box_val.last_transfer_missing_count = 0u8
+                box_val.last_transfer_expire_ms = 0u64
+            } else {
+                box_val.last_transfer_recipe_id = res.recipe_id
+                box_val.last_transfer_missing_mask = res.missing_mask
+                box_val.last_transfer_missing_count = res.missing_count
+                box_val.last_transfer_expire_ms = now_ms + JHK_TRANSFER_FLASH_MS
+            }
+            box_val.snap.s2c_processed += 1u32
+            dirty = true
+        }
+    }
+    dirty
+}
+
+priv fn jhk_drain_net_s2c(mut box_val: JhkLiveBox, now_ms: u64) -> bool needs { marrow.Net, marrow.Save } {
+    let dirty: bool = jhk_drain_transfer_results_channel(mut box_val, marrow.channel_hash(RECIPE_TRANSFER_CHANNEL), now_ms)
+    if jhk_drain_transfer_results_channel(mut box_val, marrow.channel_hash(JEI_TRANSFER_RESULT_CHANNEL), now_ms) {
+        dirty = true
+    }
     let ch: u64 = marrow.channel_hash(JEI_SYNC_CHANNEL)
     if box_val.s2c_buf.len() < JHK_S2C_BUF_BYTES {
         box_val.s2c_buf = Vec.filled<u8>(JHK_S2C_BUF_BYTES, 0u8)
     }
-    let dirty: bool = false
 
     loop {
         let .Some((_sender, plen)) = marrow.Net.recv(ch, mut box_val.s2c_buf.view_of_mut()) else { break }
@@ -3530,6 +4656,7 @@ priv fn jhk_drain_net_s2c(mut box_val: JhkLiveBox) -> bool needs { marrow.Net, m
 /// directly in the resident `std.hot` box.
 pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
+    let now_ms: u64 = marrow.Core.wall_time_ns() / 1_000_000u64
     match jhk_acquire_live_box() {
         .Busy => {}
         .Missing => {}
@@ -3537,7 +4664,7 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Save } {
             let box_val: JhkLiveBox = move slot
             defer jhk_release_live_box(handle, persisted, move box_val)
             jhk_ensure_hydrated(mut box_val)
-            if jhk_drain_net_s2c(mut box_val) {
+            if jhk_drain_net_s2c(mut box_val, now_ms) {
                 box_val.snap_dirty = true
                 if !persisted {
                     let _: bool = jhk_save_live_snapshot_blob(box_val.snap)

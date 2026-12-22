@@ -159,6 +159,9 @@ pub const DOUBLE_CLICK_WINDOW_MS: u64 = 250u64
 /// trigger a double-click pickup-all cursor gather gesture (`4 px`).
 pub const DOUBLE_CLICK_MAX_DIST_PX: f32 = 4.0f32
 
+/// Minimum vertical scrollbar thumb height in logical pixels (`12 px`).
+pub const MIN_SCROLLBAR_THUMB_PX: f32 = 12.0f32
+
 // OpenGL constants used with `sys.SysC` and `gl_api.GlDispatch`.
 priv const GL_RGBA8: u32 = 0x8058u32
 priv const GL_RGBA: u32 = 0x1908u32
@@ -851,6 +854,12 @@ pub struct UiContext {
     /// Bounded pool of persistent `input.TextEditController` states keyed by qualified widget ID.
     pub text_fields: UiTextFieldState
     priv scroll_offsets: Map<str, f32>
+    priv scroll_drag_key: u64
+    priv scroll_drag_anchor_y: f32
+    priv scroll_drag_start_offset: f32
+    priv focus_order: Vec<str>
+    priv prev_focus_order: Vec<str>
+    priv tab_pending_dir: i8
     priv drag_icon_drawn: bool
     priv slot_clicked_this_frame: bool
     priv double_click_consumed: bool
@@ -1020,6 +1029,12 @@ pub fn UiContext.new() -> UiContext {
         hover_ms: 0u32
         text_fields: UiTextFieldState.new()
         scroll_offsets: Map.new<str, f32>()
+        scroll_drag_key: 0u64
+        scroll_drag_anchor_y: 0.0f32
+        scroll_drag_start_offset: 0.0f32
+        focus_order: Vec.new<str>()
+        prev_focus_order: Vec.new<str>()
+        tab_pending_dir: 0i8
         drag_icon_drawn: false
         slot_clicked_this_frame: false
         double_click_consumed: false
@@ -2248,7 +2263,9 @@ pub fn begin_frame(
     ctx.mouse_down = mdown
     ctx.mouse_released = ctx.prev_mouse_down && !mdown
     ctx.right_released = false
-    if ctx.mouse_clicked && !ctx.slot_clicked_this_frame {
+    if (ctx.mouse_clicked && !ctx.slot_clicked_this_frame)
+        || (mclicked && (!std.f32.is_finite(mx) || !std.f32.is_finite(my)))
+    {
         DoubleClickState.reset(mut ctx.double_click)
     }
     ctx.slot_clicked_this_frame = false
@@ -2278,6 +2295,9 @@ pub fn begin_frame(
     ctx.owner_mod = ""
     if !mdown {
         ctx.active_id = ""
+        ctx.scroll_drag_key = 0u64
+        ctx.scroll_drag_anchor_y = 0.0f32
+        ctx.scroll_drag_start_offset = 0.0f32
     }
     ctx.inst_bytes.clear()
     ctx.inst_count = 0u32
@@ -2322,6 +2342,9 @@ pub fn begin_frame(
     layout.ExclusionSet.clear(mut ctx.excl)
     std.mem.swap<Vec<marrow.Rect>>(mut ctx.popover_rects, mut ctx.prev_popover_rects)
     ctx.popover_rects.clear()
+    std.mem.swap<Vec<str>>(mut ctx.focus_order, mut ctx.prev_focus_order)
+    ctx.focus_order.clear()
+    ctx.tab_pending_dir = 0i8
     ctx.capture_mouse = false
 
     let root_clip: marrow.Rect = marrow.Rect {
@@ -2417,9 +2440,30 @@ pub fn set_double_click(mut ctx: UiContext, double_clicked: bool) {
     ctx.double_clicked = double_clicked
 }
 
+priv fn dc_is_within_window(last_ms: u64, now_ms: u64) -> bool {
+    if now_ms >= last_ms {
+        return (now_ms - last_ms) <= DOUBLE_CLICK_WINDOW_MS
+    }
+    // Allow unsigned u64 wraparound (elapsed = (MAX - last) + 1 + now <= window)
+    // without overflowing addition, while rejecting ordinary backwards clock resets.
+    let wrap_floor: u64 = std.u64.MAX - DOUBLE_CLICK_WINDOW_MS
+    if last_ms >= wrap_floor {
+        let tail: u64 = std.u64.MAX - last_ms
+        let rem_budget: u64 = DOUBLE_CLICK_WINDOW_MS - tail
+        return now_ms < rem_budget
+    }
+    false
+}
+
 /// Supplies the current monotonic frame timestamp in milliseconds for automatic
-/// double-click pickup-all detection in `slot` and `slot_ex`.
+/// double-click pickup-all detection in `slot` and `slot_ex` and cursor blinking.
 pub fn set_frame_time_ms(mut ctx: UiContext, now_ms: u64) {
+    if ctx.double_click.armed
+        && now_ms < ctx.double_click.last_time_ms
+        && !dc_is_within_window(ctx.double_click.last_time_ms, now_ms)
+    {
+        DoubleClickState.reset(mut ctx.double_click)
+    }
     ctx.frame_time_ms = now_ms
     ctx.has_frame_time = true
 }
@@ -2466,8 +2510,9 @@ pub fn DoubleClickState.record_click(
     }
     if st.armed
         && st.last_slot_key == slot_key
-        && now_ms >= st.last_time_ms
-        && (now_ms - st.last_time_ms) <= DOUBLE_CLICK_WINDOW_MS
+        && std.f32.is_finite(st.last_x)
+        && std.f32.is_finite(st.last_y)
+        && dc_is_within_window(st.last_time_ms, now_ms)
     {
         let dx: f64 = std.f64.abs(x.to_f64() - st.last_x.to_f64())
         let dy: f64 = std.f64.abs(y.to_f64() - st.last_y.to_f64())
@@ -2662,7 +2707,8 @@ pub fn DragSplitState.preview_count(st: DragSplitState, slot_id: u32) -> i64 {
     while i < st.slots.len() {
         if st.slots[i].slot_id == slot_id {
             let (delta, _rem): (i64, i64) = drag_split_eval(st, i)
-            return st.slots[i].existing_count + delta
+            let ex: i64 = if st.slots[i].existing_count > 0i64 { st.slots[i].existing_count } else { 0i64 }
+            return ex + delta
         }
         i += 1u64
     }
@@ -2733,7 +2779,7 @@ pub fn DragSplitState.preview_deltas(st: DragSplitState) -> Vec<i64> {
 /// highlight over the snapped interior of `slot_rect` when `slot_id` is currently
 /// visited in an active `DragSplitState`. Returns `true` when a quad was emitted.
 pub fn draw_drag_split_overlay(mut ctx: UiContext, st: DragSplitState, slot_id: u32, slot_rect: marrow.Rect) -> bool {
-    if !st.active || !DragSplitState.contains(st, slot_id) {
+    if !st.active || !is_valid_rect(slot_rect) || !DragSplitState.contains(st, slot_id) {
         return false
     }
     let inner: marrow.Rect = slot_inner_rect(slot_rect)
@@ -3193,7 +3239,7 @@ pub fn pop_clip(mut ctx: UiContext) {
 /// Returns `true` when the pointer hovers any panel/control emitted this frame
 /// or while a slider drag is actively captured.
 pub fn want_capture_mouse(ctx: UiContext) -> bool {
-    ctx.capture_mouse || ctx.active_id.len() > 0u64
+    ctx.capture_mouse || ctx.active_id.len() > 0u64 || ctx.scroll_drag_key != 0u64
 }
 
 /// Sets whether the UI context wants to capture pointer input for the current frame.
@@ -4090,6 +4136,99 @@ pub fn update_scroll_offset(
     st.offset_y
 }
 
+priv fn cancel_scroll_drag_if_owned(mut ctx: UiContext, drag_key: u64, full_id: str) {
+    if drag_key != 0u64 && ctx.scroll_drag_key == drag_key {
+        ctx.scroll_drag_key = 0u64
+        ctx.scroll_drag_anchor_y = 0.0f32
+        ctx.scroll_drag_start_offset = 0.0f32
+        if ctx.active_id == full_id {
+            ctx.active_id = ""
+        }
+    }
+}
+
+/// Handles integer-snapped vertical scrollbar thumb dragging for container `id` inside
+/// usable travel `track`, enforcing `min_thumb_h >= MIN_SCROLLBAR_THUMB_PX` (`12 px`),
+/// keeping the drag alive while `ctx.mouse_down` even outside `track`, releasing cleanly
+/// on mouse-up or when content shrinks to fit, and returning the clamped scroll offset.
+pub fn update_scrollbar_drag(
+    mut ctx: UiContext,
+    id: str,
+    track: marrow.Rect,
+    content_h: f32,
+    viewport_h: f32,
+    min_thumb_h: f32,
+) -> f32 {
+    let clean_ch: f32 = clamp_scroll_value(content_h)
+    let clean_vh: f32 = clamp_scroll_value(viewport_h)
+    let max_off: f32 = max_f32(clean_ch - clean_vh, 0.0f32)
+    let cur_off: f32 = math.clamp_f32(scroll_offset(ctx, id), 0.0f32, max_off)
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    if full_id.len() == 0u64 {
+        set_scroll_offset(mut ctx, id, cur_off)
+        return cur_off
+    }
+    let key_raw: u64 = prim.id_hash_full(full_id)
+    let drag_key: u64 = if key_raw == 0u64 { 1u64 } else { key_raw }
+    let tr: marrow.Rect = snap_rect(track)
+    if !(max_off > 0.0f32) || !(tr.w > 0.0f32) || !(tr.h > 0.0f32) || !(clean_ch > 0.0f32) {
+        cancel_scroll_drag_if_owned(mut ctx, drag_key, full_id)
+        set_scroll_offset(mut ctx, id, cur_off)
+        return cur_off
+    }
+    let req_min: f32 = if std.f32.is_finite(min_thumb_h) && min_thumb_h > MIN_SCROLLBAR_THUMB_PX {
+        min_thumb_h
+    } else {
+        MIN_SCROLLBAR_THUMB_PX
+    }
+    let eff_min: f32 = min_f32(req_min, tr.h)
+    let ratio: f32 = clean_vh / clean_ch
+    let thumb_h: f32 = math.clamp_f32(snap_px(tr.h * ratio), eff_min, tr.h)
+    let travel: f32 = max_f32(tr.h - thumb_h, 0.0f32)
+    if !(travel > 0.0f32) {
+        cancel_scroll_drag_if_owned(mut ctx, drag_key, full_id)
+        set_scroll_offset(mut ctx, id, cur_off)
+        return cur_off
+    }
+    let thumb_y: f32 = snap_px(tr.y + travel * (cur_off / max_off))
+    let thumb_r: marrow.Rect = marrow.Rect { x: tr.x, y: thumb_y, w: tr.w, h: thumb_h }
+    let track_hov: bool = is_hovered(ctx, tr)
+    let thumb_hov: bool = is_hovered(ctx, thumb_r)
+    if track_hov {
+        ctx.capture_mouse = true
+    }
+    if ctx.mouse_clicked
+        && thumb_hov
+        && ctx.scroll_drag_key == 0u64
+        && ctx.active_id.len() == 0u64
+        && std.f32.is_finite(ctx.mouse_y)
+    {
+        ctx.scroll_drag_key = drag_key
+        ctx.scroll_drag_anchor_y = snap_px(ctx.mouse_y)
+        ctx.scroll_drag_start_offset = cur_off
+        ctx.active_id = full_id.clone()
+    } else if ctx.mouse_clicked && ctx.scroll_drag_key == drag_key && ctx.active_id != full_id {
+        ctx.scroll_drag_key = 0u64
+        ctx.scroll_drag_anchor_y = 0.0f32
+        ctx.scroll_drag_start_offset = 0.0f32
+    }
+    if ctx.scroll_drag_key == drag_key {
+        if !ctx.mouse_down {
+            cancel_scroll_drag_if_owned(mut ctx, drag_key, full_id)
+        } else {
+            ctx.capture_mouse = true
+            if std.f32.is_finite(ctx.mouse_y) {
+                let dy: f64 = snap_px(ctx.mouse_y).to_f64() - ctx.scroll_drag_anchor_y.to_f64()
+                let raw_next: f64 = ctx.scroll_drag_start_offset.to_f64() + dy * (max_off.to_f64() / travel.to_f64())
+                let clamped_f: f32 = math.clamp_f64(raw_next, 0.0f64, max_off.to_f64()).to_f32()
+                cur_off = math.clamp_f32(snap_px(clamped_f), 0.0f32, max_off)
+            }
+        }
+    }
+    set_scroll_offset(mut ctx, id, cur_off)
+    cur_off
+}
+
 /// Active clipped scroll-well geometry returned by `begin_scroll_well` and closed
 /// with `end_scroll_well`.
 @derive(Copy)
@@ -4125,7 +4264,7 @@ pub fn begin_scroll_well(
     let zero_r: marrow.Rect = marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
     let sr: marrow.Rect = snap_rect(r)
     if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
-        set_scroll_offset(mut ctx, id, 0.0f32)
+        let _: f32 = update_scrollbar_drag(mut ctx, id, zero_r, 0.0f32, 0.0f32, MIN_SCROLLBAR_THUMB_PX)
         return ScrollWell {
             outer: zero_r
             inner: zero_r
@@ -4154,7 +4293,18 @@ pub fn begin_scroll_well(
     } else {
         zero_r
     }
-    let offset_y: f32 = update_scroll_offset(mut ctx, id, sr, clean_ch, inner_h, step_px)
+    let _: f32 = update_scroll_offset(mut ctx, id, sr, clean_ch, inner_h, step_px)
+    let sb_track: marrow.Rect = if has_sb {
+        marrow.Rect {
+            x: sb_rect.x + s
+            y: sb_rect.y + s
+            w: max_f32(sb_rect.w - s * 2.0f32, 0.0f32)
+            h: max_f32(sb_rect.h - s * 2.0f32, 0.0f32)
+        }
+    } else {
+        zero_r
+    }
+    let offset_y: f32 = update_scrollbar_drag(mut ctx, id, sb_track, clean_ch, inner_h, 15.0f32 * s)
     let max_off: f32 = max_f32(clean_ch - inner_h, 0.0f32)
     let _: u8 = push_clip(mut ctx, inner)
     ScrollWell {
@@ -5711,7 +5861,7 @@ pub fn slot_ex(
         }
     } else {
         let dark: bool = (flags & marrow.SLOT_FLAG_DARK) != 0u8
-        let ev: SlotEvent = item_slot(
+        let ev: SlotEvent = item_slot_impl(
             mut ctx,
             id,
             key,
@@ -5720,6 +5870,8 @@ pub fn slot_ex(
             stack.cooldown01,
             r,
             dark,
+            true,
+            stack.id,
         )
         hovered = ev.hovered
         clicked = ev.clicked
@@ -5729,7 +5881,6 @@ pub fn slot_ex(
         if ctx.nodes.len() > 0u64 {
             let last: u64 = ctx.nodes.len() - 1u64
             ctx.nodes[last].role = marrow.UiRole.Slot
-            ctx.nodes[last].label = stack.id.clone()
             ctx.nodes[last].checked = hovered
         }
         if hovered && publish_hover && occupied {
@@ -5757,6 +5908,7 @@ pub fn slot_ex(
                 }
                 hit
             } else {
+                DoubleClickState.reset(mut ctx.double_click)
                 ctx.slot_clicked_this_frame = true
                 false
             }
@@ -5820,17 +5972,7 @@ pub fn begin_tooltip_rect(mut ctx: UiContext, id: str, w: f32, h: f32) -> marrow
     let th: f32 = if h > 0.0f32 && std.f32.is_finite(h) { h } else { 0.0f32 }
     let ax: f32 = sanitize_anchor(ctx.mouse_x, vw)
     let ay: f32 = sanitize_anchor(ctx.mouse_y, vh)
-    let screen: layout.Rect = layout.rect(0.0f32, 0.0f32, vw, vh)
-    let placed_l: layout.Rect = layout.clamp_inside(
-        layout.snap_rect(layout.place_tooltip(screen, ax, ay, tw, th, TOOLTIP_CURSOR_PAD)),
-        screen,
-    )
-    let placed: marrow.Rect = marrow.Rect {
-        x: placed_l.x
-        y: placed_l.y
-        w: placed_l.w
-        h: placed_l.h
-    }
+    let placed: marrow.Rect = place_tooltip_rect(vw, vh, ax, ay, tw, th)
     ctx.last_tooltip_rect = placed
     let full_id: str = qualify_id(ctx.owner_mod, id)
     record_node(mut ctx, full_id, marrow.UiRole.Tooltip, "", 0.0f32, true, false, placed)

@@ -1112,17 +1112,98 @@ test "gl_api_set_depth_state_uniform_2iv_and_uniform_1fv" {
         let f1: [f32; 3] = [0.25f32, 0.5f32, 2.0f32]
         GlDispatch.uniform_2iv(5i32, i2)
         GlDispatch.uniform_1fv(7i32, f1)
+        // Non-1 truthy values also enable depth test and write mask, and loc == 0 is accepted.
+        let i2_one: [i32; 2] = [7i32, -8i32]
+        let f1_one: [f32; 1] = [1.25f32]
+        GlDispatch.set_depth_state(2i32, -3i32)
+        GlDispatch.uniform_2iv(0i32, i2_one)
+        GlDispatch.uniform_1fv(0i32, f1_one)
+
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
-            assert st.uniform_uploads.len() == 2u64
+            assert st.depth_test_enabled && st.depth_write_mask
+            assert st.uniform_uploads.len() == 4u64
             assert st.uniform_uploads[0u64].kind == MockUniformKind.Int2v
             assert st.uniform_uploads[0u64].loc == 5i32
             assert st.uniform_uploads[0u64].elem_count == 2i32
+            assert st.uniform_uploads[0u64].ints.len() == 4u64
+            assert st.uniform_uploads[0u64].ints[0u64] == 10i32
             assert st.uniform_uploads[0u64].ints[1u64] == -20i32
+            assert st.uniform_uploads[0u64].ints[2u64] == 30i32
+            assert st.uniform_uploads[0u64].ints[3u64] == -40i32
+            assert st.uniform_uploads[0u64].floats.len() == 0u64
             assert st.uniform_uploads[1u64].kind == MockUniformKind.Float1v
             assert st.uniform_uploads[1u64].loc == 7i32
             assert st.uniform_uploads[1u64].elem_count == 3i32
+            assert st.uniform_uploads[1u64].ints.len() == 0u64
+            assert st.uniform_uploads[1u64].floats.len() == 3u64
+            assert st.uniform_uploads[1u64].floats[0u64] == 0.25f32
+            assert st.uniform_uploads[1u64].floats[1u64] == 0.5f32
             assert st.uniform_uploads[1u64].floats[2u64] == 2.0f32
+            assert st.uniform_uploads[2u64].kind == MockUniformKind.Int2v
+            assert st.uniform_uploads[2u64].loc == 0i32
+            assert st.uniform_uploads[2u64].elem_count == 1i32
+            assert st.uniform_uploads[3u64].kind == MockUniformKind.Float1v
+            assert st.uniform_uploads[3u64].loc == 0i32
+            assert st.uniform_uploads[3u64].elem_count == 1i32
+            // Call log records every invocation in order (uninitialized, invalid, and valid).
+            assert st.call_log.len() == 18u64
+            assert st.call_log[0u64] == GlCallTag.SetDepthState
+            assert st.call_log[1u64] == GlCallTag.Uniform2iv
+            assert st.call_log[2u64] == GlCallTag.Uniform1fv
+            assert st.call_log[3u64] == GlCallTag.Init
+            assert st.call_log[4u64] == GlCallTag.SetDepthState
+            assert st.call_log[5u64] == GlCallTag.SaveState
+            assert st.call_log[6u64] == GlCallTag.SetDepthState
+            assert st.call_log[7u64] == GlCallTag.RestoreState
+            assert st.call_log[8u64] == GlCallTag.Uniform2iv
+            assert st.call_log[9u64] == GlCallTag.Uniform2iv
+            assert st.call_log[10u64] == GlCallTag.Uniform2iv
+            assert st.call_log[11u64] == GlCallTag.Uniform1fv
+            assert st.call_log[12u64] == GlCallTag.Uniform1fv
+            assert st.call_log[13u64] == GlCallTag.Uniform2iv
+            assert st.call_log[14u64] == GlCallTag.Uniform1fv
+            assert st.call_log[15u64] == GlCallTag.SetDepthState
+            assert st.call_log[16u64] == GlCallTag.Uniform2iv
+            assert st.call_log[17u64] == GlCallTag.Uniform1fv
         })
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_shared_helpers(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>) -> u64 {
+    let acc: u64 = mock_gl_draw_count(s) + mock_gl_live_count(s)
+    if mock_gl_is_balanced(s) { acc += 1u64 }
+    if mock_gl_is_clean(s) { acc += 2u64 }
+    mock_gl_set_caps(s, GL_CAP_ALL)
+    mock_gl_inject_error(s, GL_NO_ERROR)
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_depth_and_noop_uniforms(empty_i: [i32], empty_f: [f32]) -> u32 needs { GlDispatch } {
+    GlDispatch.set_depth_state(1i32, 0i32)
+    GlDispatch.set_depth_state(0i32, 1i32)
+    GlDispatch.uniform_2iv(-1i32, empty_i)
+    GlDispatch.uniform_1fv(-1i32, empty_f)
+    let _saved: u64 = GlDispatch.cache_calls_saved()
+    let _issued: u64 = GlDispatch.cache_calls_issued()
+    let _err: u32 = GlDispatch.get_error()
+    if GlDispatch.ready() { GlDispatch.caps_mask() } else { 0u32 }
+}
+
+test "gl_api_mock_helpers_and_depth_state_zero_alloc" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        st.call_log = Vec.with_capacity<GlCallTag>(64u64)
+    })
+    assert check_zero_alloc_shared_helpers(s) == 3u64
+    let empty_i: [i32; 0] = []
+    let empty_f: [f32; 0] = []
+    provide { MockGlDispatch(s) } {
+        let caps: u32 = check_zero_alloc_depth_and_noop_uniforms(empty_i, empty_f)
+        assert caps == GL_CAP_ALL
     }
     assert mock_gl_is_clean(s)
     mock_gl_close(move s)

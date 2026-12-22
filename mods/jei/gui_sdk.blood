@@ -537,12 +537,18 @@ pub struct JeiSdkRecipeCard {
     pub transfer_missing: u32
     /// Bitmask of missing input slot indices (`bit i == 1` highlights `inputs[i]` red on `[+]` hover).
     pub missing_input_mask: u64
+    /// When `true`, highlights `missing_input_mask` slots red even without hovering `[+]` (post-transfer feedback).
+    pub flash_missing_inputs: bool
     /// Bitmask of tag-backed input slot indices (`bit i == 1` renders `IconTagBadge`).
     pub input_tag_mask: u64
     /// Input ingredient slots (and tag members for `TagInformation`).
     pub inputs: Vec<JeiRecipeSlot>
+    /// Optional canonical `"namespace:path"` IDs parallel to `inputs` for `ItemView` icon lookup.
+    pub input_ids: Vec<str>
     /// Output ingredient slots.
     pub outputs: Vec<JeiRecipeSlot>
+    /// Optional canonical `"namespace:path"` IDs parallel to `outputs` for `ItemView` icon lookup.
+    pub output_ids: Vec<str>
     /// Input fluid or chemical tanks (supports arbitrarily many gauges for `GenericMachine`).
     pub input_tanks: Vec<JeiRecipeTank>
     /// Output fluid or chemical tanks (supports arbitrarily many gauges for `GenericMachine`).
@@ -582,9 +588,12 @@ pub fn JeiSdkRecipeCard.new(recipe_id: u32, layout: JeiSdkRecipeLayout) -> JeiSd
         transfer_too_large_2x2: false,
         transfer_missing: 0u32,
         missing_input_mask: 0u64,
+        flash_missing_inputs: false,
         input_tag_mask: 0u64,
         inputs: Vec.new<JeiRecipeSlot>(),
+        input_ids: Vec.new<str>(),
         outputs: Vec.new<JeiRecipeSlot>(),
+        output_ids: Vec.new<str>(),
         input_tanks: Vec.new<JeiRecipeTank>(),
         output_tanks: Vec.new<JeiRecipeTank>(),
         info_title: "",
@@ -625,6 +634,10 @@ pub struct JeiSdkRecipeModalView {
     pub recipes: Vec<JeiSdkRecipeCard>
     /// Crafting station / catalyst slots docked along the upper-left side rail.
     pub catalysts: Vec<JeiRecipeSlot>
+    /// Optional canonical `"namespace:path"` IDs parallel to `catalysts` for `ItemView` icon lookup.
+    pub catalyst_ids: Vec<str>
+    /// Optional canonical `"namespace:path"` IDs parallel to `category_tabs` for tab icon `ItemView` lookup.
+    pub tab_icon_ids: Vec<str>
     /// `true` when `Bookmarks First` sorting is active in `RecipeOptionButtons`.
     pub sort_bookmarks_first: bool
     /// `true` when `Craftable First` sorting is active in `RecipeOptionButtons`.
@@ -657,6 +670,8 @@ pub fn JeiSdkRecipeModalView.new() -> JeiSdkRecipeModalView {
         recipes_offset: 0u32,
         recipes: Vec.new<JeiSdkRecipeCard>(),
         catalysts: Vec.new<JeiRecipeSlot>(),
+        catalyst_ids: Vec.new<str>(),
+        tab_icon_ids: Vec.new<str>(),
         sort_bookmarks_first: false,
         sort_craftable_first: false,
         can_go_back: false,
@@ -1046,11 +1061,19 @@ priv fn jsdk_hovered_ingredient_key() -> (bool, u64) needs { marrow.UiV2 } {
 
 priv fn jsdk_make_item_view(key: u64, id: str, meta_hash: u64, count: i64, is_fluid: bool) -> marrow.ItemView {
     let iv: marrow.ItemView = marrow.item_view_empty()
-    iv.key = key
+    let eff_key: u64 = if key != 0u64 {
+        key
+    } else if id.len() > 0u64 {
+        content.canonical_parse_hash(id)
+    } else {
+        0u64
+    }
+    iv.key = eff_key
     iv.id = id.clone()
     iv.nbt_hash = meta_hash
     iv.is_fluid = is_fluid
-    if key != 0u64 || id.len() > 0u64 {
+    iv.glint = meta_hash != 0u64 && !is_fluid && std.bytes.eq(id, "minecraft:enchanted_book")
+    if eff_key != 0u64 || id.len() > 0u64 {
         let clamped_c: i64 = if count <= 0i64 { 1i64 } else { count }
         iv.count_i64 = clamped_c
         iv.count = if clamped_c > 0xFFFF_FFFFi64 { 0xFFFF_FFFFu32 } else { clamped_c.to_u32() }
@@ -1719,6 +1742,16 @@ pub fn render_ingredient_overlay_sdk(
                     let gtxt: str = if item.group_expanded { "-" } else { "${item.group_count}" }
                     jsdk_draw_text("", gtxt, sr.x + 2.0f32, sr.y + 1.0f32, JSDK_GROUP_TEXT, true)
                 }
+                if shov && item.key != 0u64 && item.group_count <= 1u32 && !view.edit_mode && !view.cheat_mode {
+                    if (marrow.Input.mouse_buttons() & 1u32) != 0u32 && marrow.drag_payload_is_empty(marrow.UiV2.drag_payload()) {
+                        marrow.UiV2.set_drag_payload(marrow.DragPayload {
+                            kind: if is_fl { marrow.DRAG_KIND_FLUID } else { marrow.DRAG_KIND_ITEM },
+                            key: iv.key,
+                            meta_hash: mhash,
+                            amount: 1i64,
+                        })
+                    }
+                }
                 if shov {
                     act.hovered_key = item.key
                     if item.label.len() > 0u64 || item.mod_name.len() > 0u64 {
@@ -1851,7 +1884,7 @@ pub fn render_ingredient_overlay_sdk(
         tt.mod_name = ""
         tt.lines.clear()
         tt.lines.push("Click: Open settings")
-        tt.lines.push("Ctrl+Click: Toggle edit/cheat mode")
+        tt.lines.push("Ctrl+Click: Edit mode | Ctrl+Shift+Click: Cheat mode")
     }
     if act.kind == .None && cfg_i.clicked {
         act.kind = .ConfigClick
@@ -2406,6 +2439,7 @@ priv fn jsdk_draw_recipe_slot(
     th: kit_vanilla.VanillaTheme,
     slot_id: str,
     rs: JeiRecipeSlot,
+    reg_id: str,
     bg: JeiSlotBg,
     is_tag: bool,
     frame_r: marrow.Rect,
@@ -2423,7 +2457,7 @@ priv fn jsdk_draw_recipe_slot(
         .Standard => .Some(.Slot),
         .Output => .Some(.OutputSlot),
     }
-    let iv: marrow.ItemView = jsdk_make_item_view(rs.key, "", 0u64, rs.count, false)
+    let iv: marrow.ItemView = jsdk_make_item_view(rs.key, reg_id, 0u64, rs.count, false)
     let (sact, shov): (marrow.SlotAction, bool) = jsdk_draw_slot(
         th, slot_id, bspr, bg == .Output, iv, frame_r, icon_r,
     )
@@ -2545,8 +2579,9 @@ priv fn jsdk_draw_recipe_card(
                     } else {
                         JeiRecipeSlot { key: 0u64, label: "", count: 0i64, reusable: false, chance_bps: 0u16 }
                     }
+                    let out_rid: str = if out_i < card.output_ids.len() { card.output_ids[out_i] } else { "" }
                     jsdk_draw_recipe_slot(
-                        th, "jei.recipe.c${card_idx}.out.${out_i}", rs, ss.bg, false, fr, ir,
+                        th, "jei.recipe.c${card_idx}.out.${out_i}", rs, out_rid, ss.bg, false, fr, ir,
                         card.mod_name, card.recipe_id_str, show_adv, cat_hash, card.recipe_id, mut act, mut tt,
                     )
                     out_i += 1u64
@@ -2564,9 +2599,10 @@ priv fn jsdk_draw_recipe_card(
                     } else {
                         JeiRecipeSlot { key: 0u64, label: "", count: 0i64, reusable: false, chance_bps: 0u16 }
                     }
+                    let in_rid: str = if map_idx < card.input_ids.len() { card.input_ids[map_idx] } else { "" }
                     let is_tag: bool = map_idx < 64u64 && ((card.input_tag_mask >> map_idx) & 1u64) != 0u64
                     jsdk_draw_recipe_slot(
-                        th, "jei.recipe.c${card_idx}.in.${in_i}", rs, ss.bg, is_tag, fr, ir,
+                        th, "jei.recipe.c${card_idx}.in.${in_i}", rs, in_rid, ss.bg, is_tag, fr, ir,
                         card.mod_name, card.recipe_id_str, show_adv, cat_hash, card.recipe_id, mut act, mut tt,
                     )
                     if in_drawn < 16u64 {
@@ -2632,8 +2668,9 @@ priv fn jsdk_draw_recipe_card(
                 let row: u64 = ti / 7u64
                 let sx: f32 = ox + col.to_f32() * 18.0f32
                 let sy: f32 = oy + 20.0f32 + row.to_f32() * 18.0f32
+                let tag_rid: str = if ti < card.input_ids.len() { card.input_ids[ti] } else { "" }
                 jsdk_draw_recipe_slot(
-                    th, "jei.recipe.c${card_idx}.tag.${ti}", card.inputs[ti], .Standard, false,
+                    th, "jei.recipe.c${card_idx}.tag.${ti}", card.inputs[ti], tag_rid, .Standard, false,
                     marrow.rect(sx, sy, 18.0f32, 18.0f32), marrow.rect(sx + 1.0f32, sy + 1.0f32, 16.0f32, 16.0f32),
                     card.mod_name, card.recipe_id_str, show_adv, cat_hash, card.recipe_id, mut act, mut tt,
                 )
@@ -2681,8 +2718,9 @@ priv fn jsdk_draw_recipe_card(
             let fr: marrow.Rect = marrow.rect(sx, sy, 18.0f32, 18.0f32)
             let ir: marrow.Rect = marrow.rect(sx + 1.0f32, sy + 1.0f32, 16.0f32, 16.0f32)
             let is_tag: bool = ii < 64u64 && ((card.input_tag_mask >> ii) & 1u64) != 0u64
+            let gin_rid: str = if ii < card.input_ids.len() { card.input_ids[ii] } else { "" }
             jsdk_draw_recipe_slot(
-                th, "jei.recipe.c${card_idx}.in.${ii}", card.inputs[ii], .Standard, is_tag, fr, ir,
+                th, "jei.recipe.c${card_idx}.in.${ii}", card.inputs[ii], gin_rid, .Standard, is_tag, fr, ir,
                 card.mod_name, card.recipe_id_str, show_adv, cat_hash, card.recipe_id, mut act, mut tt,
             )
             if in_drawn < 16u64 {
@@ -2713,8 +2751,9 @@ priv fn jsdk_draw_recipe_card(
             let row: u64 = oi / out_cols
             let sx: f32 = cur_x + col.to_f32() * 18.0f32
             let sy: f32 = out_y + row.to_f32() * 18.0f32
+            let gout_rid: str = if oi < card.output_ids.len() { card.output_ids[oi] } else { "" }
             jsdk_draw_recipe_slot(
-                th, "jei.recipe.c${card_idx}.out.${oi}", card.outputs[oi], .Standard, false,
+                th, "jei.recipe.c${card_idx}.out.${oi}", card.outputs[oi], gout_rid, .Standard, false,
                 marrow.rect(sx, sy, 18.0f32, 18.0f32), marrow.rect(sx + 1.0f32, sy + 1.0f32, 16.0f32, 16.0f32),
                 card.mod_name, card.recipe_id_str, show_adv, cat_hash, card.recipe_id, mut act, mut tt,
             )
@@ -2812,17 +2851,18 @@ priv fn jsdk_draw_recipe_card(
         let ti: marrow.Interaction = jsdk_draw_icon_btn(
             th, "jei.recipe.c${card_idx}.transfer", "+", .Some(.IconRecipeTransfer), card.transfer_enabled, warn_tint, tr,
         )
-        if ti.hovered || marrow.UiV2.hit_test(tr) {
-            if card.missing_input_mask != 0u64 {
-                let miss_col: u32 = jei_gui_color_rgba(.RecipeTransferMissingSlotHighlight)
-                let mi: u64 = 0u64
-                while mi < in_drawn && mi < 16u64 {
-                    if ((card.missing_input_mask >> mi) & 1u64) != 0u64 {
-                        jsdk_fill_rect(in_rects[mi], miss_col)
-                    }
-                    mi += 1u64
+        let xfer_hov: bool = ti.hovered || marrow.UiV2.hit_test(tr)
+        if card.missing_input_mask != 0u64 && (xfer_hov || card.flash_missing_inputs) {
+            let miss_col: u32 = jei_gui_color_rgba(.RecipeTransferMissingSlotHighlight)
+            let mi: u64 = 0u64
+            while mi < in_drawn && mi < 16u64 {
+                if ((card.missing_input_mask >> mi) & 1u64) != 0u64 {
+                    jsdk_fill_rect(in_rects[mi], miss_col)
                 }
+                mi += 1u64
             }
+        }
+        if xfer_hov {
             tt.active = true
             tt.id = "jei.recipe.tooltip"
             tt.title = "Move items"
@@ -2837,13 +2877,13 @@ priv fn jsdk_draw_recipe_card(
                 tt.lines.push("Shift+Click: Move max stacks")
             }
         }
-        if act.kind == .None && ti.clicked && card.transfer_enabled {
+        if act.kind == .None && (ti.clicked || ti.right_clicked) && card.transfer_enabled {
             act.kind = .TransferRecipe
             act.recipe_id = card.recipe_id
             act.category_hash = cat_hash
             act.index = card_idx
-            act.max = shift
-            act.flags = mflags
+            act.max = shift && !ti.right_clicked
+            act.flags = mflags | (if ti.right_clicked { JEI_SDK_ACT_FLAG_RIGHT } else { 0u16 })
             act.surface = JEI_SDK_SURF_RECIPE_MODAL
         }
         btn_slot += 1i32
@@ -2966,8 +3006,9 @@ pub fn render_recipe_modal_sdk(
                 marrow.UiV2.nine_slice(fb, tr, 1.0f32, false, JSDK_WHITE)
             }
             if tab.icon_key != 0u64 {
+                let tid_str: str = if ti < view.tab_icon_ids.len() { view.tab_icon_ids[ti] } else { "" }
                 marrow.UiV2.item(
-                    "jei.recipe.item.${ti}", jsdk_make_item_view(tab.icon_key, "", 0u64, 1i64, false),
+                    "jei.recipe.item.${ti}", jsdk_make_item_view(tab.icon_key, tid_str, 0u64, 1i64, false),
                     marrow.rect(tx + 4.0f32, ty + 4.0f32, 16.0f32, 16.0f32),
                 )
             } else {
@@ -3089,7 +3130,8 @@ pub fn render_recipe_modal_sdk(
             let sx: f32 = cat_r.x + side_inset + col.to_f32() * 16.0f32
             let sy: f32 = cat_r.y + side_inset + row.to_f32() * 16.0f32
             let sr: marrow.Rect = marrow.rect(sx, sy, 16.0f32, 16.0f32)
-            let iv: marrow.ItemView = jsdk_make_item_view(cs.key, "", 0u64, 1i64, false)
+            let cid_str: str = if ci < view.catalyst_ids.len() { view.catalyst_ids[ci] } else { "" }
+            let iv: marrow.ItemView = jsdk_make_item_view(cs.key, cid_str, 0u64, 1i64, false)
             let (sact, shov): (marrow.SlotAction, bool) = jsdk_draw_slot(
                 th, "jei.recipe.catalyst.${ci}", .Some(.RecipeCatalystSlotBackgroundV2), false, iv, sr, sr,
             )

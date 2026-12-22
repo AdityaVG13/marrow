@@ -36,6 +36,9 @@ pub const TOOLTIP_BORDER_BOTTOM: u32 = 0x28007F50u32
 /// Vanilla Minecraft italic mod-name line color in tooltips (`#5555FF` RGB).
 pub const TOOLTIP_MOD_NAME_COLOR: u32 = 0x5555FFFFu32
 
+/// Maximum logical line width in pixels before tooltip text soft word-wraps (`240 px`).
+pub const TOOLTIP_MAX_LINE_W: f32 = 240.0f32
+
 /// Vanilla Minecraft item durability bar width in logical pixels (`13`).
 pub const DURABILITY_BAR_W: f32 = 13.0f32
 
@@ -76,6 +79,7 @@ priv const TOOLTIP_PAD_Y: f32 = 5.0f32
 priv const TOOLTIP_LINE_GAP: f32 = 2.0f32
 priv const TOOLTIP_TITLE_GAP: f32 = 2.0f32
 priv const TOOLTIP_CURSOR_PAD: f32 = 8.0f32
+priv const TOOLTIP_EDGE_MARGIN_Y: f32 = 4.0f32
 priv const COLOR_WHITE: u32 = 0xFFFFFFFFu32
 priv const COLOR_SLOT_HOVER_LIGHT: u32 = SLOT_OVERLAY_HOVER
 priv const COLOR_SLOT_HOVER_DARK: u32 = SLOT_OVERLAY_HOVER
@@ -165,15 +169,45 @@ pub fn draw_durability_bar(mut ctx: UiContext, slot_rect: marrow.Rect, durabilit
     }
 }
 
-priv fn push_item_count_scaled(mut out: std.bytes.Bytes, mag: u64, unit: u64, suffix: u8) {
+priv fn buf_push_dec_u64(mut buf: [u8; 32], start: u64, v: u64) -> u64 {
+    let pos: u64 = start
+    if pos >= 32u64 {
+        return pos
+    }
+    if v == 0u64 {
+        buf[pos] = 48u8
+        return pos + 1u64
+    }
+    let rev: [u8; 20] = [0u8; 20]
+    let rn: u64 = 0u64
+    let cur: u64 = v
+    while cur > 0u64 && rn < 20u64 {
+        rev[rn] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        rn += 1u64
+    }
+    while rn > 0u64 && pos < 32u64 {
+        rn -= 1u64
+        buf[pos] = rev[rn]
+        pos += 1u64
+    }
+    pos
+}
+
+priv fn buf_push_item_count_scaled(mut buf: [u8; 32], start: u64, mag: u64, unit: u64, suffix: u8) -> u64 {
     let whole: u64 = mag / unit
     let tenths: u64 = (mag % unit) / (unit / 10u64)
-    push_dec_u64(mut out, whole)
-    if tenths > 0u64 {
-        out.push_byte('.')
-        out.push_byte((48u64 + tenths).to_u8())
+    let pos: u64 = buf_push_dec_u64(mut buf, start, whole)
+    if tenths > 0u64 && pos + 2u64 <= 32u64 {
+        buf[pos] = '.'
+        buf[pos + 1u64] = (48u64 + tenths).to_u8()
+        pos += 2u64
     }
-    out.push_byte(suffix)
+    if pos < 32u64 {
+        buf[pos] = suffix
+        pos += 1u64
+    }
+    pos
 }
 
 /// Formats an `i64` item stack count as a compact RS2/AE2-style slot badge using exact
@@ -185,23 +219,29 @@ pub fn format_item_count(count: i64) -> str {
     if count == 0i64 || count == 1i64 {
         return ""
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    let buf: [u8; 32] = [0u8; 32]
+    let len: u64 = 0u64
     let mag: u64 = if count < 0i64 {
-        out.push_byte('-')
+        buf[0u64] = '-'
+        len = 1u64
         (-(count + 1i64)).to_u64() + 1u64
     } else {
         count.to_u64()
     }
-    if mag < 1_000u64 {
-        push_dec_u64(mut out, mag)
+    let end: u64 = if mag < 1_000u64 {
+        buf_push_dec_u64(mut buf, len, mag)
     } else if mag < 1_000_000u64 {
-        push_item_count_scaled(mut out, mag, 1_000u64, 'k')
+        buf_push_item_count_scaled(mut buf, len, mag, 1_000u64, 'k')
     } else if mag < 1_000_000_000u64 {
-        push_item_count_scaled(mut out, mag, 1_000_000u64, 'M')
+        buf_push_item_count_scaled(mut buf, len, mag, 1_000_000u64, 'M')
     } else {
-        push_item_count_scaled(mut out, mag, 1_000_000_000u64, 'G')
+        buf_push_item_count_scaled(mut buf, len, mag, 1_000_000_000u64, 'G')
     }
-    finish_utf8(out)
+    try {
+        std.text.from_utf8_slice(buf[0u64..end])?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
 }
 
 /// Returns the canonical `0xRRGGBBAA` overlay tint for a `SlotHighlight` variant.
@@ -1278,6 +1318,303 @@ pub fn draw_rich_text(
     draw_rich_text_styled(mut ctx, rich, x, y, scale, default_rgba, drop_shadow, false, false)
 }
 
+@derive(Copy)
+priv struct RichWrapRow {
+    pub start: u64
+    pub end: u64
+    pub width: f32
+}
+
+priv fn rich_skip_spaces(parsed: text.RichText, raw: [u8], start_si: u64, start_i: u64) -> (u64, u64) {
+    let n_spans: u64 = parsed.spans.len()
+    let n: u64 = raw.len()
+    let si: u64 = start_si
+    let i: u64 = start_i
+    while si < n_spans {
+        let sp: text.TextSpan = parsed.spans[si]
+        let sp_start: u64 = sp.start.to_u64()
+        let sp_end_raw: u64 = sp_start + sp.len.to_u64()
+        let sp_end: u64 = if sp_end_raw <= n { sp_end_raw } else { n }
+        if i < sp_start {
+            i = sp_start
+        }
+        while i < sp_end && raw[i] == 32u8 {
+            i += 1u64
+        }
+        if i < sp_end {
+            return (si, i)
+        }
+        si += 1u64
+    }
+    (n_spans, n)
+}
+
+priv fn wrap_rich_text_rows(
+    ctx: UiContext,
+    parsed: text.RichText,
+    scale: f32,
+    max_w: f32,
+    base_bold: bool,
+    mut out: Vec<RichWrapRow>,
+) {
+    out.clear()
+    if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
+        return
+    }
+    let raw: [u8] = parsed.plain
+    let n: u64 = raw.len()
+    let n_spans: u64 = parsed.spans.len()
+    if n == 0u64 || n_spans == 0u64 {
+        out.push(RichWrapRow { start: 0u64, end: 0u64, width: 0.0f32 })
+        return
+    }
+    let limit_max: f32 = if std.f32.is_finite(max_w) && max_w > 0.0f32 { max_w } else { 0.0f32 }
+    let row_start: u64 = 0u64
+    let row_w: f32 = 0.0f32
+    let has_break: bool = false
+    let break_pos: u64 = 0u64
+    let break_w: f32 = 0.0f32
+    let break_next_si: u64 = 0u64
+    let break_next_i: u64 = 0u64
+    let ended_with_nl: bool = false
+    let si: u64 = 0u64
+    let i: u64 = parsed.spans[0u64].start.to_u64()
+    while si < n_spans {
+        let sp: text.TextSpan = parsed.spans[si]
+        let sp_start: u64 = sp.start.to_u64()
+        let sp_end_raw: u64 = sp_start + sp.len.to_u64()
+        let sp_end: u64 = if sp_end_raw <= n { sp_end_raw } else { n }
+        if i < sp_start {
+            i = sp_start
+        }
+        if i >= sp_end {
+            si += 1u64
+            continue
+        }
+        let bold: bool = base_bold || (sp.style.flags & text.STYLE_BOLD) != 0u8
+        let extra: f32 = if bold { scale } else { 0.0f32 }
+        let b: u8 = raw[i]
+        if b == 10u8 {
+            out.push(RichWrapRow { start: row_start, end: i, width: row_w })
+            i += 1u64
+            row_start = i
+            row_w = 0.0f32
+            has_break = false
+            ended_with_nl = true
+            continue
+        }
+        if b == 13u8 {
+            i += 1u64
+            continue
+        }
+        ended_with_nl = false
+        let (slot, raw_step): (u32, u64) = decode_utf8_glyph(raw[0u64..sp_end], i)
+        let step: u64 = if raw_step > 0u64 { raw_step } else { 1u64 }
+        let next_i: u64 = if i + step <= sp_end { i + step } else { sp_end }
+        let adv: f32 = glyph_advance_ctx(ctx, slot) * scale + (if slot == 0u32 { 0.0f32 } else { extra })
+        if limit_max > 0.0f32 && i > row_start && row_w + adv > limit_max {
+            if b == 32u8 {
+                out.push(RichWrapRow { start: row_start, end: i, width: row_w })
+                let (nsi, ni): (u64, u64) = rich_skip_spaces(parsed, raw, si, next_i)
+                si = nsi
+                i = ni
+                row_start = ni
+                row_w = 0.0f32
+                has_break = false
+                continue
+            }
+            if has_break {
+                out.push(RichWrapRow { start: row_start, end: break_pos, width: break_w })
+                let (nsi, ni): (u64, u64) = rich_skip_spaces(parsed, raw, break_next_si, break_next_i)
+                si = nsi
+                i = ni
+                row_start = ni
+                row_w = 0.0f32
+                has_break = false
+                continue
+            }
+            out.push(RichWrapRow { start: row_start, end: i, width: row_w })
+            row_start = i
+            row_w = 0.0f32
+            has_break = false
+            continue
+        }
+        if b == 32u8 && i > row_start {
+            has_break = true
+            break_pos = i
+            break_w = row_w
+            break_next_si = si
+            break_next_i = next_i
+        }
+        row_w += adv
+        i = next_i
+    }
+    if row_start < n || ended_with_nl || out.len() == 0u64 {
+        out.push(RichWrapRow { start: row_start, end: n, width: row_w })
+    }
+}
+
+priv fn measure_rich_wrapped_ctx(
+    ctx: UiContext,
+    rich: str,
+    default_rgba: u32,
+    scale: f32,
+    max_w: f32,
+    base_bold: bool,
+) -> (f32, u64) {
+    if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
+        return (0.0f32, 0u64)
+    }
+    let parsed: text.RichText = text.parse_legacy(rich, default_rgba)
+    let rows: Vec<RichWrapRow> = Vec.with_capacity<RichWrapRow>(4u64)
+    wrap_rich_text_rows(ctx, parsed, scale, max_w, base_bold, mut rows)
+    let widest: f32 = 0.0f32
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        if rows[ri].width > widest {
+            widest = rows[ri].width
+        }
+        ri += 1u64
+    }
+    (widest, rows.len())
+}
+
+priv fn draw_rich_text_span_slice(
+    mut ctx: UiContext,
+    raw: [u8],
+    span: text.TextSpan,
+    seg_lo: u64,
+    seg_hi: u64,
+    start_x: f32,
+    pen_y: f32,
+    scale: f32,
+    cell_w: f32,
+    cell_h: f32,
+    drop_shadow: bool,
+    base_bold: bool,
+    base_italic: bool,
+) -> f32 {
+    let fg: u32 = span.style.rgba
+    let fg_packed: u32 = pack_rgba_le(fg)
+    let sh_packed: u32 = pack_rgba_le(mc_shadow_color(fg))
+    let visible_alpha: bool = (fg & 0xFFu32) != 0u32
+    let bold: bool = base_bold || (span.style.flags & text.STYLE_BOLD) != 0u8
+    let italic: bool = base_italic || (span.style.flags & text.STYLE_ITALIC) != 0u8
+    let shear: u8 = if italic { clamp_border_u8(scale) } else { 0u8 }
+    let underline: bool = (span.style.flags & text.STYLE_UNDERLINE) != 0u8
+    let strike: bool = (span.style.flags & text.STYLE_STRIKETHROUGH) != 0u8
+    let obf: bool = (span.style.flags & text.STYLE_OBFUSCATED) != 0u8
+    let pen_x: f32 = start_x
+    let i: u64 = seg_lo
+    while i < seg_hi {
+        let b: u8 = raw[i]
+        if b == 10u8 || b == 13u8 {
+            i += 1u64
+            continue
+        }
+        let (decoded_slot, step): (u32, u64) = decode_utf8_glyph(raw[0u64..seg_hi], i)
+        let slot: u32 = if obf && decoded_slot != 0u32 {
+            1u32 + ((b.to_u32() * 37u32 + i.to_u32() * 17u32) % 94u32)
+        } else {
+            decoded_slot
+        }
+        let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
+        if slot == 0u32 {
+            pen_x += adv
+        } else {
+            if visible_alpha {
+                let (u0, v0, u1, v1): (u16, u16, u16, u16) = active_glyph_uv(ctx, slot)
+                if drop_shadow {
+                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear)
+                    if bold {
+                        emit_glyph_styled(mut ctx, pen_x + scale * 2.0f32, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear)
+                    }
+                }
+                emit_glyph_styled(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear)
+                if bold {
+                    emit_glyph_styled(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear)
+                }
+            }
+            pen_x += adv + (if bold { scale } else { 0.0f32 })
+        }
+        i += if step > 0u64 { step } else { 1u64 }
+    }
+    if visible_alpha && pen_x > start_x {
+        let sw: f32 = pen_x - start_x
+        if underline {
+            let uy: f32 = snap_px(pen_y) + std.f32.floor(cell_h - scale + 0.5f32)
+            rect_fill(mut ctx, marrow.Rect { x: start_x, y: uy, w: sw, h: scale }, fg, 0u8)
+        }
+        if strike {
+            let sy: f32 = snap_px(pen_y) + std.f32.floor((cell_h - scale) * 0.5f32)
+            rect_fill(mut ctx, marrow.Rect { x: start_x, y: sy, w: sw, h: scale }, fg, 0u8)
+        }
+    }
+    pen_x
+}
+
+priv fn draw_rich_text_wrapped(
+    mut ctx: UiContext,
+    rich: str,
+    x: f32,
+    y: f32,
+    scale: f32,
+    default_rgba: u32,
+    drop_shadow: bool,
+    base_bold: bool,
+    base_italic: bool,
+    max_w: f32,
+) -> u64 {
+    if !(scale > 0.0f32) || !std.f32.is_finite(scale) || !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        return 0u64
+    }
+    let parsed: text.RichText = text.parse_legacy(rich, default_rgba)
+    let rows: Vec<RichWrapRow> = Vec.with_capacity<RichWrapRow>(4u64)
+    wrap_rich_text_rows(ctx, parsed, scale, max_w, base_bold, mut rows)
+    let raw: [u8] = parsed.plain
+    let n: u64 = raw.len()
+    let line_h: f32 = FONT_LINE_H * scale
+    let cell_w: f32 = FONT_CELL_W.to_f32() * scale
+    let cell_h: f32 = FONT_CELL_H.to_f32() * scale
+    let start_x: f32 = snap_px(x)
+    let start_y: f32 = snap_px(y)
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        let row: RichWrapRow = rows[ri]
+        let pen_x: f32 = start_x
+        let pen_y: f32 = start_y + ri.to_f32() * line_h
+        let si: u64 = 0u64
+        while si < parsed.spans.len() {
+            let span: text.TextSpan = parsed.spans[si]
+            let sp_lo: u64 = span.start.to_u64()
+            let sp_hi_raw: u64 = sp_lo + span.len.to_u64()
+            let sp_hi: u64 = if sp_hi_raw <= n { sp_hi_raw } else { n }
+            if sp_hi > row.start && sp_lo < row.end {
+                let seg_lo: u64 = if sp_lo > row.start { sp_lo } else { row.start }
+                let seg_hi: u64 = if sp_hi < row.end { sp_hi } else { row.end }
+                pen_x = draw_rich_text_span_slice(
+                    mut ctx,
+                    raw,
+                    span,
+                    seg_lo,
+                    seg_hi,
+                    pen_x,
+                    pen_y,
+                    scale,
+                    cell_w,
+                    cell_h,
+                    drop_shadow,
+                    base_bold,
+                    base_italic,
+                )
+            }
+            si += 1u64
+        }
+        ri += 1u64
+    }
+    rows.len()
+}
+
 priv fn draw_rich_text_styled(
     mut ctx: UiContext,
     rich: str,
@@ -1289,99 +1626,7 @@ priv fn draw_rich_text_styled(
     base_bold: bool,
     base_italic: bool,
 ) {
-    if !(scale > 0.0f32) || !std.f32.is_finite(scale) || !std.f32.is_finite(x) || !std.f32.is_finite(y) {
-        return
-    }
-    let parsed: text.RichText = text.parse_legacy(rich, default_rgba)
-    let raw: [u8] = parsed.plain
-    let line_h: f32 = FONT_LINE_H * scale
-    let cell_w: f32 = FONT_CELL_W.to_f32() * scale
-    let cell_h: f32 = FONT_CELL_H.to_f32() * scale
-    let start_x: f32 = snap_px(x)
-    let pen_x: f32 = start_x
-    let pen_y: f32 = snap_px(y)
-
-    let si: u64 = 0u64
-    while si < parsed.spans.len() {
-        let span: text.TextSpan = parsed.spans[si]
-        let fg: u32 = span.style.rgba
-        let fg_packed: u32 = pack_rgba_le(fg)
-        let sh_packed: u32 = pack_rgba_le(mc_shadow_color(fg))
-        let visible_alpha: bool = (fg & 0xFFu32) != 0u32
-        let bold: bool = base_bold || (span.style.flags & text.STYLE_BOLD) != 0u8
-        let italic: bool = base_italic || (span.style.flags & text.STYLE_ITALIC) != 0u8
-        let shear: u8 = if italic { clamp_border_u8(scale) } else { 0u8 }
-        let underline: bool = (span.style.flags & text.STYLE_UNDERLINE) != 0u8
-        let strike: bool = (span.style.flags & text.STYLE_STRIKETHROUGH) != 0u8
-        let obf: bool = (span.style.flags & text.STYLE_OBFUSCATED) != 0u8
-        let seg_start_x: f32 = pen_x
-
-        let start: u64 = span.start.to_u64()
-        let end: u64 = start + span.len.to_u64()
-        let limit: u64 = if end <= raw.len() { end } else { raw.len() }
-        let i: u64 = start
-        while i < limit {
-            let b: u8 = raw[i]
-            if b == 10u8 {
-                if visible_alpha && pen_x > seg_start_x {
-                    let sw: f32 = pen_x - seg_start_x
-                    if underline {
-                        let uy: f32 = snap_px(pen_y) + std.f32.floor(cell_h - scale + 0.5f32)
-                        rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: uy, w: sw, h: scale }, fg, 0u8)
-                    }
-                    if strike {
-                        let sy: f32 = snap_px(pen_y) + std.f32.floor((cell_h - scale) * 0.5f32)
-                        rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: sy, w: sw, h: scale }, fg, 0u8)
-                    }
-                }
-                pen_x = start_x
-                pen_y += line_h
-                seg_start_x = pen_x
-                i += 1u64
-            } else if b == 13u8 {
-                i += 1u64
-            } else {
-                let (decoded_slot, step): (u32, u64) = decode_utf8_glyph(raw[0u64..limit], i)
-                let slot: u32 = if obf && decoded_slot != 0u32 {
-                    1u32 + ((b.to_u32() * 37u32 + i.to_u32() * 17u32) % 94u32)
-                } else {
-                    decoded_slot
-                }
-                let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
-                if slot == 0u32 {
-                    pen_x += adv
-                } else {
-                    if visible_alpha {
-                        let (u0, v0, u1, v1): (u16, u16, u16, u16) = active_glyph_uv(ctx, slot)
-                        if drop_shadow {
-                            emit_glyph_styled(mut ctx, pen_x + scale, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear)
-                            if bold {
-                                emit_glyph_styled(mut ctx, pen_x + scale * 2.0f32, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed, shear)
-                            }
-                        }
-                        emit_glyph_styled(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear)
-                        if bold {
-                            emit_glyph_styled(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed, shear)
-                        }
-                    }
-                    pen_x += adv + (if bold { scale } else { 0.0f32 })
-                }
-                i += if step > 0u64 { step } else { 1u64 }
-            }
-        }
-        if visible_alpha && pen_x > seg_start_x {
-            let sw: f32 = pen_x - seg_start_x
-            if underline {
-                let uy: f32 = snap_px(pen_y) + std.f32.floor(cell_h - scale + 0.5f32)
-                rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: uy, w: sw, h: scale }, fg, 0u8)
-            }
-            if strike {
-                let sy: f32 = snap_px(pen_y) + std.f32.floor((cell_h - scale) * 0.5f32)
-                rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: sy, w: sw, h: scale }, fg, 0u8)
-            }
-        }
-        si += 1u64
-    }
+    let _: u64 = draw_rich_text_wrapped(mut ctx, rich, x, y, scale, default_rgba, drop_shadow, base_bold, base_italic, 0.0f32)
 }
 
 priv fn draw_item_contents(
@@ -1470,6 +1715,21 @@ pub fn item_slot(
     r: marrow.Rect,
     dark: bool,
 ) -> SlotEvent {
+    item_slot_impl(mut ctx, id, item_key, amount, durability01, cooldown01, r, dark, false, "")
+}
+
+priv fn item_slot_impl(
+    mut ctx: UiContext,
+    id: str,
+    item_key: u64,
+    amount: i64,
+    durability01: f32,
+    cooldown01: f32,
+    r: marrow.Rect,
+    dark: bool,
+    has_label: bool,
+    label_override: str,
+) -> SlotEvent {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let hovered: bool = is_hovered(ctx, sr)
@@ -1505,7 +1765,13 @@ pub fn item_slot(
         }
     }
 
-    let lbl: str = if item_key == 0u64 { "" } else { format_slot_label(item_key, amount) }
+    let lbl: str = if has_label {
+        label_override.clone()
+    } else if item_key == 0u64 {
+        ""
+    } else {
+        format_slot_label(item_key, amount)
+    }
     record_node(
         mut ctx,
         full_id,
@@ -1526,17 +1792,20 @@ pub fn item_slot(
     }
 }
 
-priv fn count_line_breaks(s: str) -> u64 {
-    let raw: [u8] = s
-    let count: u64 = 0u64
-    let i: u64 = 0u64
-    while i < raw.len() {
-        if raw[i] == 10u8 {
-            count += 1u64
-        }
-        i += 1u64
+priv fn place_tooltip_rect(vw: f32, vh: f32, ax: f32, ay: f32, box_w: f32, box_h: f32) -> marrow.Rect {
+    let safe_vw: f32 = if std.f32.is_finite(vw) && vw > 0.0f32 { vw } else { 0.0f32 }
+    let safe_vh: f32 = if std.f32.is_finite(vh) && vh > 0.0f32 { vh } else { 0.0f32 }
+    let margin_y: f32 = if safe_vh > TOOLTIP_EDGE_MARGIN_Y * 2.0f32 {
+        TOOLTIP_EDGE_MARGIN_Y
+    } else {
+        0.0f32
     }
-    count
+    let bounds: layout.Rect = layout.rect(0.0f32, margin_y, safe_vw, safe_vh - margin_y * 2.0f32)
+    let placed: layout.Rect = layout.clamp_inside(
+        layout.snap_rect(layout.place_tooltip(bounds, ax, ay, box_w, box_h, TOOLTIP_CURSOR_PAD)),
+        bounds,
+    )
+    marrow.Rect { x: placed.x, y: placed.y, w: placed.w, h: placed.h }
 }
 
 /// Begins staging a deferred tooltip anchored at the current pointer position.
@@ -1599,43 +1868,34 @@ pub fn end_tooltip(mut ctx: UiContext) {
         return
     }
     let max_w: f32 = 0.0f32
-    let extra_breaks: u64 = 0u64
+    let total_rows: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        let lw: f32 = measure_rich_width_ctx(ctx, ctx.tooltip_lines[i].text, ctx.tooltip_lines[i].rgba, 1.0f32)
+        let (lw, rc): (f32, u64) = measure_rich_wrapped_ctx(
+            ctx,
+            ctx.tooltip_lines[i].text,
+            ctx.tooltip_lines[i].rgba,
+            1.0f32,
+            TOOLTIP_MAX_LINE_W,
+            false,
+        )
         if lw > max_w {
             max_w = lw
         }
-        extra_breaks += count_line_breaks(ctx.tooltip_lines[i].text)
+        total_rows += rc
         i += 1u64
     }
-    let total_rows: u64 = n + extra_breaks
     let title_gap: f32 = if n > 1u64 { TOOLTIP_TITLE_GAP } else { 0.0f32 }
-    let box_w: f32 = max_w + TOOLTIP_PAD_X * 2.0f32
-    let box_h: f32 = total_rows.to_f32() * FONT_LINE_H
-        + (n - 1u64).to_f32() * TOOLTIP_LINE_GAP
-        + title_gap
-        + TOOLTIP_PAD_Y * 2.0f32
+    let box_w: f32 = snap_px(max_w + TOOLTIP_PAD_X * 2.0f32)
+    let box_h: f32 = snap_px(
+        total_rows.to_f32() * FONT_LINE_H
+            + (n - 1u64).to_f32() * TOOLTIP_LINE_GAP
+            + title_gap
+            + TOOLTIP_PAD_Y * 2.0f32,
+    )
     let ax: f32 = sanitize_anchor(ctx.tooltip_anchor_x, vw)
     let ay: f32 = sanitize_anchor(ctx.tooltip_anchor_y, vh)
-    let screen: layout.Rect = layout.rect(0.0f32, 0.0f32, vw, vh)
-    let placed: layout.Rect = layout.clamp_inside(
-        layout.snap_rect(layout.place_tooltip(
-            screen,
-            ax,
-            ay,
-            box_w,
-            box_h,
-            TOOLTIP_CURSOR_PAD,
-        )),
-        screen,
-    )
-    let tr: marrow.Rect = marrow.Rect {
-        x: placed.x
-        y: placed.y
-        w: placed.w
-        h: placed.h
-    }
+    let tr: marrow.Rect = place_tooltip_rect(vw, vh, ax, ay, box_w, box_h)
     ctx.last_tooltip_rect = tr
     if !(tr.w > 0.0f32) || !(tr.h > 0.0f32) {
         ctx.tooltip_lines.clear()
@@ -1654,8 +1914,18 @@ pub fn end_tooltip(mut ctx: UiContext) {
     while li < n {
         let line_text: str = ctx.tooltip_lines[li].text.clone()
         let line_rgba: u32 = ctx.tooltip_lines[li].rgba
-        let sub_rows: u64 = 1u64 + count_line_breaks(line_text)
-        draw_rich_text(mut ctx, line_text, tr.x + TOOLTIP_PAD_X, ty, 1.0f32, line_rgba, true)
+        let sub_rows: u64 = draw_rich_text_wrapped(
+            mut ctx,
+            line_text,
+            tr.x + TOOLTIP_PAD_X,
+            ty,
+            1.0f32,
+            line_rgba,
+            true,
+            false,
+            false,
+            TOOLTIP_MAX_LINE_W,
+        )
         ty += sub_rows.to_f32() * FONT_LINE_H + TOOLTIP_LINE_GAP
         if li == 0u64 && n > 1u64 {
             ty += TOOLTIP_TITLE_GAP
@@ -1742,26 +2012,25 @@ pub fn draw_mc_tooltip(
         return
     }
     let max_w: f32 = 0.0f32
-    let extra_breaks: u64 = 0u64
+    let total_rows: u64 = 0u64
     if has_title {
-        let tw: f32 = measure_rich_width_ctx(ctx, title, COLOR_WHITE, 1.0f32)
+        let (tw, trc): (f32, u64) = measure_rich_wrapped_ctx(ctx, title, COLOR_WHITE, 1.0f32, TOOLTIP_MAX_LINE_W, false)
         if tw > max_w { max_w = tw }
-        extra_breaks += count_line_breaks(title)
+        total_rows += trc
     }
     let i: u64 = 0u64
     while i < lore.len() {
         let col: u32 = if i < lore_colors.len() { lore_colors[i] } else { text.COLOR_GRAY }
-        let lw: f32 = measure_rich_width_ctx(ctx, lore[i], col, 1.0f32)
+        let (lw, lrc): (f32, u64) = measure_rich_wrapped_ctx(ctx, lore[i], col, 1.0f32, TOOLTIP_MAX_LINE_W, false)
         if lw > max_w { max_w = lw }
-        extra_breaks += count_line_breaks(lore[i])
+        total_rows += lrc
         i += 1u64
     }
     if has_mod {
-        let mw: f32 = measure_rich_width_ctx(ctx, mod_name, TOOLTIP_MOD_NAME_COLOR, 1.0f32)
+        let (mw, mrc): (f32, u64) = measure_rich_wrapped_ctx(ctx, mod_name, TOOLTIP_MOD_NAME_COLOR, 1.0f32, TOOLTIP_MAX_LINE_W, false)
         if mw > max_w { max_w = mw }
-        extra_breaks += count_line_breaks(mod_name)
+        total_rows += mrc
     }
-    let total_rows: u64 = n_lines + extra_breaks
     let has_body: bool = lore.len() > 0u64 || has_mod
     let title_gap: f32 = if has_title && has_body { TOOLTIP_TITLE_GAP } else { 0.0f32 }
     let box_w: f32 = snap_px(max_w + TOOLTIP_PAD_X * 2.0f32)
@@ -1773,12 +2042,7 @@ pub fn draw_mc_tooltip(
     )
     let ax: f32 = sanitize_anchor(anchor_x, vw)
     let ay: f32 = sanitize_anchor(anchor_y, vh)
-    let screen: layout.Rect = layout.rect(0.0f32, 0.0f32, vw, vh)
-    let placed: layout.Rect = layout.clamp_inside(
-        layout.snap_rect(layout.place_tooltip(screen, ax, ay, box_w, box_h, TOOLTIP_CURSOR_PAD)),
-        screen,
-    )
-    let tr: marrow.Rect = marrow.Rect { x: placed.x, y: placed.y, w: placed.w, h: placed.h }
+    let tr: marrow.Rect = place_tooltip_rect(vw, vh, ax, ay, box_w, box_h)
     ctx.last_tooltip_rect = tr
     if !(tr.w > 0.0f32) || !(tr.h > 0.0f32) {
         return
@@ -1792,8 +2056,8 @@ pub fn draw_mc_tooltip(
     let tx: f32 = tr.x + TOOLTIP_PAD_X
     let ty: f32 = tr.y + TOOLTIP_PAD_Y
     if has_title {
-        draw_rich_text(mut ctx, title, tx, ty, 1.0f32, COLOR_WHITE, true)
-        ty += (1u64 + count_line_breaks(title)).to_f32() * FONT_LINE_H + TOOLTIP_LINE_GAP
+        let t_rows: u64 = draw_rich_text_wrapped(mut ctx, title, tx, ty, 1.0f32, COLOR_WHITE, true, false, false, TOOLTIP_MAX_LINE_W)
+        ty += t_rows.to_f32() * FONT_LINE_H + TOOLTIP_LINE_GAP
         if has_body {
             ty += TOOLTIP_TITLE_GAP
         }
@@ -1801,12 +2065,12 @@ pub fn draw_mc_tooltip(
     let li: u64 = 0u64
     while li < lore.len() {
         let col: u32 = if li < lore_colors.len() { lore_colors[li] } else { text.COLOR_GRAY }
-        draw_rich_text(mut ctx, lore[li], tx, ty, 1.0f32, col, true)
-        ty += (1u64 + count_line_breaks(lore[li])).to_f32() * FONT_LINE_H + TOOLTIP_LINE_GAP
+        let l_rows: u64 = draw_rich_text_wrapped(mut ctx, lore[li], tx, ty, 1.0f32, col, true, false, false, TOOLTIP_MAX_LINE_W)
+        ty += l_rows.to_f32() * FONT_LINE_H + TOOLTIP_LINE_GAP
         li += 1u64
     }
     if has_mod {
-        draw_rich_text_styled(mut ctx, mod_name, tx, ty, 1.0f32, TOOLTIP_MOD_NAME_COLOR, true, false, true)
+        let _: u64 = draw_rich_text_wrapped(mut ctx, mod_name, tx, ty, 1.0f32, TOOLTIP_MOD_NAME_COLOR, true, false, true, TOOLTIP_MAX_LINE_W)
     }
     pop_layer(mut ctx)
 }

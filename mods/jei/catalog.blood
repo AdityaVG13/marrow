@@ -447,6 +447,197 @@ pub fn JeiCatalog.find_by_key(cat: JeiCatalog, key: u64) -> Option<u32> {
     JeiCatalog.find_by_uid(cat, IngredientUid.item(key, component.META_ID_EMPTY))
 }
 
+/// Returns the canonical human-readable mod display name for namespace `mod_id`
+/// (for example `"enderio"` -> `"Ender IO"`, `"refinedstorage"` -> `"Refined Storage"`).
+pub fn jei_canonical_mod_name(mod_id: str) -> str {
+    if mod_id == "minecraft" {
+        "Minecraft"
+    } else if mod_id == "mekanism" {
+        "Mekanism"
+    } else if mod_id == "enderio" {
+        "Ender IO"
+    } else if mod_id == "refinedstorage" {
+        "Refined Storage"
+    } else if mod_id == "laserio" {
+        "LaserIO"
+    } else if mod_id == "jei" {
+        "Just Enough Items"
+    } else if mod_id == "bloodstream" {
+        "Bloodstream"
+    } else if mod_id == "vessel" {
+        "Vessel"
+    } else if mod_id.len() == 0u64 {
+        ""
+    } else {
+        jh_format_path_title(mod_id)
+    }
+}
+
+priv fn jcat_looks_unlocalized_key(name: str) -> bool {
+    name.len() == 0u64
+        || name.starts_with("item.")
+        || name.starts_with("block.")
+        || name.starts_with("fluid_type.")
+        || name.starts_with("fluid.")
+        || name.starts_with("chemical.")
+        || name.starts_with("gas.")
+}
+
+priv fn jcat_merge_dup_meta(mut out: JeiCatalog, dst: u64, src: JeiCatalog, si: u64) {
+    let sname: str = src.entries[si].name
+    if sname.len() > 0u64 && jcat_looks_unlocalized_key(out.entries[dst].name) && !jcat_looks_unlocalized_key(sname) {
+        out.entries[dst].name = sname.clone()
+    }
+    if out.entries[dst].tooltip.len() == 0u64 && src.entries[si].tooltip.len() > 0u64 {
+        out.entries[dst].tooltip = src.entries[si].tooltip.clone()
+    }
+    if dst < out.resource_ids.len() && si < src.resource_ids.len()
+        && out.resource_ids[dst].len() == 0u64 && src.resource_ids[si].len() > 0u64
+    {
+        out.resource_ids[dst] = src.resource_ids[si].clone()
+    }
+    if dst < out.creative_tabs.len() && si < src.creative_tabs.len()
+        && out.creative_tabs[dst].len() == 0u64 && src.creative_tabs[si].len() > 0u64
+    {
+        out.creative_tabs[dst] = src.creative_tabs[si].clone()
+    }
+    if dst < out.colors.len() && si < src.colors.len()
+        && out.colors[dst].len() == 0u64 && src.colors[si].len() > 0u64
+    {
+        out.colors[dst] = src.colors[si].clone()
+    }
+    if dst < out.max_stacks.len() && si < src.max_stacks.len() && out.max_stacks[dst] == 0u8 {
+        out.max_stacks[dst] = src.max_stacks[si]
+    }
+    if dst < out.armors.len() && si < src.armors.len() && out.armors[dst] == 0u16 {
+        out.armors[dst] = src.armors[si]
+    }
+    if dst < out.durabilities.len() && si < src.durabilities.len() && out.durabilities[dst] == 0u32 {
+        out.durabilities[dst] = src.durabilities[si]
+    }
+    if dst < out.creative_orders.len() && si < src.creative_orders.len()
+        && out.creative_orders[dst] == CREATIVE_ORDER_UNSET
+    {
+        out.creative_orders[dst] = src.creative_orders[si]
+    }
+    let (tlo, thi): (u32, u32) = JeiCatalog.tags_range(src, si.to_u32())
+    let ti: u64 = tlo.to_u64()
+    while ti < thi.to_u64() && ti < src.tags_pool.len() {
+        let _: bool = JeiCatalog.append_tag(mut out, dst.to_u32(), src.tags_pool[ti])
+        ti += 1u64
+    }
+}
+
+/// Deduplicates `cat` in insertion order by canonical `IngredientUid` and `storage_key`,
+/// dropping empty entries (`id_hash == 0`), merging missing metadata and tags from later
+/// duplicates into the kept entry, and normalizing `mod_names` via `jei_canonical_mod_name`.
+///
+/// Returns the original entry indices of every kept entry so callers can compact parallel
+/// tables in lockstep. Marks `cat.built = false` when any entry is removed or modified.
+pub fn JeiCatalog.deduplicate_by_uid(mut cat: JeiCatalog) -> Vec<u32> {
+    let n: u64 = cat.entries.len()
+    let kept: Vec<u32> = Vec.with_capacity<u32>(n)
+    if n == 0u64 {
+        return kept
+    }
+    // Fast check: verify whether any empty key or duplicate storage_key exists.
+    let seen_fast: Map<u64, u32> = Map.new<u64, u32>()
+    let needs_compact: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let u: IngredientUid = if i < cat.uids.len() {
+            IngredientUid.canonical(cat.uids[i])
+        } else {
+            IngredientUid.item(cat.entries[i].key, component.META_ID_EMPTY)
+        }
+        let sk: u64 = IngredientUid.storage_key(u)
+        if sk == 0u64 || seen_fast.get_view(sk).is_some() {
+            needs_compact = true
+            break
+        }
+        seen_fast.insert(sk, i.to_u32())
+        i += 1u64
+    }
+    if !needs_compact {
+        let j: u64 = 0u64
+        while j < n {
+            if j < cat.mod_names.len() {
+                let mid: str = cat.entries[j].mod_id
+                if cat.mod_names[j].len() == 0u64 || std.bytes.eq(cat.mod_names[j], mid) {
+                    let canon_mn: str = jei_canonical_mod_name(mid)
+                    if !std.bytes.eq(cat.mod_names[j], canon_mn) {
+                        cat.mod_names[j] = move canon_mn
+                        cat.built = false
+                    }
+                }
+            }
+            kept.push(j.to_u32())
+            j += 1u64
+        }
+        return kept
+    }
+
+    let out: JeiCatalog = JeiCatalog.with_capacity(n)
+    let seen: Map<u64, u32> = Map.new<u64, u32>()
+    let ri: u64 = 0u64
+    while ri < n {
+        let u: IngredientUid = if ri < cat.uids.len() {
+            IngredientUid.canonical(cat.uids[ri])
+        } else {
+            IngredientUid.item(cat.entries[ri].key, component.META_ID_EMPTY)
+        }
+        let sk: u64 = IngredientUid.storage_key(u)
+        if sk != 0u64 {
+            match seen.lookup(sk) {
+                .Some(prev_idx) => {
+                    jcat_merge_dup_meta(mut out, prev_idx.to_u64(), cat, ri)
+                }
+                .None => {
+                    let (tlo, thi): (u32, u32) = JeiCatalog.tags_range(cat, ri.to_u32())
+                    let tslice: [str] = if tlo <= thi && thi.to_u64() <= cat.tags_pool.len() {
+                        cat.tags_pool.view_of()[tlo.to_u64()..thi.to_u64()]
+                    } else {
+                        cat.tags_pool.view_of()[0u64..0u64]
+                    }
+                    let mid: str = cat.entries[ri].mod_id
+                    let raw_mn: str = if ri < cat.mod_names.len() { cat.mod_names[ri] } else { "" }
+                    let eff_mn: str = if raw_mn.len() == 0u64 || std.bytes.eq(raw_mn, mid) {
+                        jei_canonical_mod_name(mid)
+                    } else {
+                        raw_mn.clone()
+                    }
+                    let meta: CatalogMeta = CatalogMeta {
+                        resource_id: if ri < cat.resource_ids.len() { cat.resource_ids[ri].clone() } else { "" }
+                        mod_name: move eff_mn
+                        creative_tab: if ri < cat.creative_tabs.len() { cat.creative_tabs[ri].clone() } else { "" }
+                        color: if ri < cat.colors.len() { cat.colors[ri].clone() } else { "" }
+                        max_stack: if ri < cat.max_stacks.len() { cat.max_stacks[ri] } else { 0u8 }
+                        armor: if ri < cat.armors.len() { cat.armors[ri] } else { 0u16 }
+                        durability: if ri < cat.durabilities.len() { cat.durabilities[ri] } else { 0u32 }
+                        creative_order: if ri < cat.creative_orders.len() { cat.creative_orders[ri] } else { CREATIVE_ORDER_UNSET }
+                    }
+                    let dst_idx: u32 = JeiCatalog.add_uid_with_meta(
+                        mut out,
+                        u,
+                        cat.entries[ri].name,
+                        mid,
+                        cat.entries[ri].tooltip,
+                        tslice,
+                        cat.entries[ri].hidden,
+                        meta,
+                    )
+                    seen.insert(sk, dst_idx)
+                    kept.push(ri.to_u32())
+                }
+            }
+        }
+        ri += 1u64
+    }
+    out.built = false
+    cat = move out
+    kept
+}
+
 /// Returns the half-open `(start, end)` index range into `cat.tags_pool` for entry `idx`.
 pub fn JeiCatalog.tags_range(cat: JeiCatalog, idx: u32) -> (u32, u32) {
     let iu: u64 = idx.to_u64()
