@@ -119,6 +119,7 @@ priv const MSN_COMP_REC_AUX_BYTES: u64 = 416u64
 priv const MSN_COMP_REC_UTIL_BYTES: u64 = 128u64
 priv const MSN_COMP_REC_MINER_INV_BYTES: u64 = 96u64
 priv const MSN_COMP_REC_MINER_KEY_BYTES: u64 = 16u64
+priv const MSN_COMP_REC_SPILLED_BYTES: u64 = 128u64
 
 priv const MSN_C2S_HEADER_BYTES: u64 = 8u64
 priv const MSN_OP_SET_FISSION_BURN: u8 = 1u8
@@ -930,7 +931,7 @@ priv fn msn_is_known_top_tag(tag: u16) -> bool {
         || (tag >= 10u16 && tag <= 22u16)
         || (tag >= 30u16 && tag <= 36u16)
         || (tag >= 40u16 && tag <= 54u16)
-        || (tag >= 60u16 && tag <= 71u16)
+        || (tag >= 60u16 && tag <= 72u16)
 }
 
 priv fn msn_all_le_6(a: [u8; 6], max_v: u8) -> bool {
@@ -2726,6 +2727,7 @@ priv const MSN_TLV_AUX_MACHINES: u16 = 68u16
 priv const MSN_TLV_UTILITIES: u16 = 69u16
 priv const MSN_TLV_MINER_OUT_INVS: u16 = 70u16
 priv const MSN_TLV_MINER_DROP_KEYS: u16 = 71u16
+priv const MSN_TLV_PENDING_SPILLED: u16 = 72u16
 
 priv const MSN_SLOT_STACK_BYTES: u64 = 20u64
 priv const MSN_ROBIT_AUX_SLOT_COUNT: u64 = 16u64
@@ -3119,7 +3121,83 @@ priv fn msn_encode_companion_pools(
         save.SaveWriter.end_nested(mut w)
     }
 
+    let valid_spilled: u64 = 0u64
+    let sp_n: u64 = st.transmitters.pending_spilled.len()
+    let si: u64 = 0u64
+    while si < sp_n {
+        let stk: resource.ResourceStack = st.transmitters.pending_spilled[si]
+        if resource.key_is_valid(stk.key) && stk.amount > 0i64 {
+            valid_spilled += 1u64
+        }
+        si += 1u64
+    }
+    if valid_spilled > 0u64 {
+        if !msn_try_charge_comp_pool(valid_spilled, MSN_COMP_REC_SPILLED_BYTES, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_PENDING_SPILLED)
+        let pn: u64 = st.transmitters.pending_spilled_pos.len()
+        let i: u64 = 0u64
+        while i < sp_n {
+            let stk: resource.ResourceStack = st.transmitters.pending_spilled[i]
+            if resource.key_is_valid(stk.key) && stk.amount > 0i64 {
+                let pos: world_pool.DimPos = if i < pn {
+                    st.transmitters.pending_spilled_pos[i]
+                } else {
+                    world_pool.DimPos.new(0i32, 0i32, 0i32, 0i32)
+                }
+                save.SaveWriter.begin_nested(mut w, 1u16)
+                save.SaveWriter.put_u64(mut w, 1u16, stk.key.bits)
+                save.SaveWriter.put_i64(mut w, 2u16, stk.amount)
+                save.SaveWriter.put_i64(mut w, 3u16, pos.dim.to_i64())
+                save.SaveWriter.put_i64(mut w, 4u16, pos.x.to_i64())
+                save.SaveWriter.put_i64(mut w, 5u16, pos.y.to_i64())
+                save.SaveWriter.put_i64(mut w, 6u16, pos.z.to_i64())
+                save.SaveWriter.end_nested(mut w)
+            }
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
     true
+}
+
+priv fn msn_lists_within_limit(st: MekModState, max_list: u64) -> bool {
+    st.miners.len() <= max_list
+        && st.assemblicators.len() <= max_list
+        && st.robits.len() <= max_list
+        && st.qio_arrays.len() <= max_list
+        && st.radiation.dim.len() <= max_list
+        && st.radiation.entity_id.len() <= max_list
+        && st.ui.miner_filter_labels.len() <= max_list
+        && st.ui.qio_freq_names.len() <= max_list
+        && st.machines.dim.len() <= max_list
+        && st.machines.redstone_mode.len() <= max_list
+        && st.energy_cubes.cubes.len() <= max_list
+        && st.qio_nodes.kinds.len() <= max_list
+        && st.world_pool.dense_pos.len() <= max_list
+        && st.mb_tank_reserves.len() <= max_list
+        && st.mb_matrix_reserves.len() <= max_list
+        && st.standalone_tanks.len() <= max_list
+        && st.sorters.len() <= max_list
+        && st.entangle_nodes.len() <= max_list
+        && st.chargepads.len() <= max_list
+        && st.tp_blocks.len() <= max_list
+        && st.cardboard_boxes.len() <= max_list
+        && st.robit_aux.len() <= max_list
+        && st.advanced_solars.len() <= max_list
+        && st.lasers.len() <= max_list
+        && st.laser_amplifiers.len() <= max_list
+        && st.laser_tractor_beams.len() <= max_list
+        && st.heaters.len() <= max_list
+        && st.pumps.len() <= max_list
+        && st.bins.len() <= max_list
+        && st.personal_storages.len() <= max_list
+        && st.aux_machines.len() <= max_list
+        && st.utilities.len() <= max_list
+        && st.miner_out_invs.len() <= max_list
+        && st.miner_drop_keys.len() <= max_list
 }
 
 /// Encodes the complete unified `MekModState` (including `world_pool`, `ports`, `energy_cubes`,
@@ -3136,12 +3214,7 @@ pub fn encode_mek_mtlv(st: MekModState) -> Vec<u8> {
 priv fn msn_encode_mek_mtlv(st: MekModState) -> Option<(Vec<u8>, u64)> {
     let max_budget: u64 = MEK_SAVE_MAX_RAW_BYTES.to_u64()
     let max_list: u64 = MEK_SAVE_MAX_LIST_LEN.to_u64()
-    if st.miners.len() > max_list
-        || st.assemblicators.len() > max_list
-        || st.robits.len() > max_list
-        || st.qio_arrays.len() > max_list
-        || st.world_pool.dense_pos.len() > max_list
-    {
+    if !msn_lists_within_limit(st, max_list) {
         return .None
     }
     let sub_budget: u64 = max_budget
@@ -3512,6 +3585,7 @@ priv fn msn_encode_mek_mtlv(st: MekModState) -> Option<(Vec<u8>, u64)> {
         save.SaveWriter.put_i64(mut w, 2u16, st.cardboard_boxes[i].x.to_i64())
         save.SaveWriter.put_i64(mut w, 3u16, st.cardboard_boxes[i].y.to_i64())
         save.SaveWriter.put_i64(mut w, 4u16, st.cardboard_boxes[i].z.to_i64())
+        if st.cardboard_boxes[i].mtlv_bytes.len() > MSN_SAVE_SUB_MAX_BYTES.to_u64() { return .None }
         save.SaveWriter.put_bytes(mut w, 5u16, st.cardboard_boxes[i].mtlv_bytes.view_of())
         save.SaveWriter.end_nested(mut w)
         i += 1u64
@@ -3559,7 +3633,7 @@ priv fn msn_encode_mek_mtlv(st: MekModState) -> Option<(Vec<u8>, u64)> {
     save.SaveWriter.put_i64(mut w, 4u16, st.player_dropper.capacity_mb)
     save.SaveWriter.end_nested(mut w)
 
-    // Optional additive tags (60..=71) for remaining companion pools (omitted when empty).
+    // Optional additive tags (60..=72) for companion pools and pending spilled stacks (omitted when empty).
     if !msn_encode_companion_pools(mut w, st, mut sub_budget, wire_floor) {
         return .None
     }
@@ -3632,7 +3706,7 @@ priv fn msn_build_summary(st: MekModState, schema_version: u32, blake3: [u8; 32]
     }
 }
 
-priv fn msn_relink_handles(mut tmp: MekModState) -> Result<(), str> {
+priv fn msn_relink_handles(mut tmp: MekModState, has_advanced_solars_tag: bool) -> Result<(), str> {
     let seen_mach: Vec<bool> = Vec.filled<bool>(tmp.machines.handles.len(), false)
     let seen_cubes: Vec<bool> = Vec.filled<bool>(tmp.energy_cubes.handles.len(), false)
     let seen_qnodes: Vec<bool> = Vec.filled<bool>(tmp.qio_nodes.handles.len(), false)
@@ -3666,7 +3740,13 @@ priv fn msn_relink_handles(mut tmp: MekModState) -> Result<(), str> {
         if world_pool.WorldPool.handle_of_dense(tmp.world_pool, i.to_u32()) is .Some(h) {
             if i < tmp.world_payload.len() {
                 let pu: u64 = tmp.world_payload[i].to_u64()
-                if pu != none_u64 {
+                if pu == none_u64 {
+                    if has_advanced_solars_tag
+                        && mek_block_kind_from_u16(tmp.world_pool.dense_kind[i]) == .Some(.AdvancedSolarGenerator)
+                    {
+                        return .Err("invalid advanced solar payload")
+                    }
+                } else {
                     if mek_block_kind_from_u16(tmp.world_pool.dense_kind[i]) is .Some(bk) {
                         if bk == .Machine {
                             if pu < tmp.machines.handles.len() {
@@ -3780,9 +3860,16 @@ priv fn msn_relink_handles(mut tmp: MekModState) -> Result<(), str> {
                             }
                         } else if bk == .AdvancedSolarGenerator {
                             if pu < tmp.advanced_solars.len() {
+                                let s: MekAdvancedSolarState = tmp.advanced_solars[pu]
+                                let p: world_pool.DimPos = tmp.world_pool.dense_pos[i]
+                                if has_advanced_solars_tag && (s.dim != p.dim || s.x != p.x || s.y != p.y || s.z != p.z) {
+                                    return .Err("advanced solar pos mismatch")
+                                }
                                 if !msn_claim_payload(mut seen_solars, pu) {
                                     return .Err("duplicate world payload")
                                 }
+                            } else if has_advanced_solars_tag {
+                                return .Err("invalid advanced solar payload")
                             } else {
                                 tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
                             }
@@ -4872,6 +4959,77 @@ priv fn msn_decode_miner_drop_keys(
     .Ok(())
 }
 
+priv fn msn_decode_pending_spilled(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<TxSpilledStack>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad pending spilled") }
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many pending spilled") }
+            match msn_charge_comp_entry(ef, MSN_COMP_REC_SPILLED_BYTES, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad pending spilled rec") }
+            let seen_f: u64 = 0u64
+            let has_key: bool = false
+            let key_bits: u64 = 0u64
+            let has_amt: bool = false
+            let amt: i64 = 0i64
+            let di: i32 = 0i32
+            let xi: i32 = 0i32
+            let yi: i32 = 0i32
+            let zi: i32 = 0i32
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 6u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad pending spilled key") }
+                    key_bits = v
+                    has_key = true
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad pending spilled amount") }
+                    amt = v
+                    has_amt = true
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad pending spilled dim") }
+                    let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad pending spilled dim") }
+                    di = cv
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad pending spilled x") }
+                    let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad pending spilled x") }
+                    xi = cv
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad pending spilled y") }
+                    let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad pending spilled y") }
+                    yi = cv
+                } else if rf.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad pending spilled z") }
+                    let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad pending spilled z") }
+                    zi = cv
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            let key: resource.ResourceKey = resource.key_from_bits(key_bits)
+            if !has_key || !resource.key_is_valid(key) { return .Err("bad pending spilled key") }
+            if !has_amt || amt <= 0i64 { return .Err("bad pending spilled amount") }
+            out.push(TxSpilledStack {
+                stack: resource.stack_new(key, amt),
+                pos: world_pool.DimPos.new(di, xi, yi, zi),
+            })
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
 priv fn msn_decode_companion_tag(
     r: save.SaveReader,
     f: save.SaveField,
@@ -4930,6 +5088,8 @@ priv fn msn_decode_mek_mtlv(
     let has_dims: bool = false
     let mach_rs: Vec<u8> = Vec.new<u8>()
     let has_mach_rs: bool = false
+    let has_advanced_solars_tag: bool = false
+    let decoded_spilled: Vec<TxSpilledStack> = Vec.new<TxSpilledStack>()
     let seen_robits: Set<u64> = Set.new<u64>()
     let seen_rad_chunks: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
     let seen_rad_ents: Set<u64> = Set.new<u64>()
@@ -6157,7 +6317,15 @@ priv fn msn_decode_mek_mtlv(
                 capacity_mb: cap,
             }
         } else if f.tag >= MSN_TLV_ADVANCED_SOLARS && f.tag <= MSN_TLV_MINER_DROP_KEYS {
+            if f.tag == MSN_TLV_ADVANCED_SOLARS {
+                has_advanced_solars_tag = true
+            }
             match msn_decode_companion_tag(r, f, mut tmp, mut budget, mut seen_solars, max_list) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+        } else if f.tag == MSN_TLV_PENDING_SPILLED {
+            match msn_decode_pending_spilled(r, f, mut decoded_spilled, mut budget, max_list) {
                 .Ok { .. } => {},
                 .Err { error } => return .Err(error),
             }
@@ -6179,6 +6347,18 @@ priv fn msn_decode_mek_mtlv(
     }
     if has_mach_rs && mach_rs.len() != tmp.machines.redstone_mode.len() {
         return .Err("machine rs length mismatch")
+    }
+    if tmp.miner_out_invs.len() > tmp.miners.len() {
+        return .Err("too many miner out invs")
+    }
+    if tmp.miner_drop_keys.len() > tmp.miners.len() {
+        return .Err("too many miner drop keys")
+    }
+    let sp_i: u64 = 0u64
+    while sp_i < decoded_spilled.len() {
+        let sp: TxSpilledStack = decoded_spilled[sp_i]
+        TransmitterGrid.push_spilled(mut tmp.transmitters, sp.stack, sp.pos)
+        sp_i += 1u64
     }
     let di_i: u64 = 0u64
     while di_i < dims.len() && di_i < tmp.machines.dim.len() {
@@ -6212,7 +6392,7 @@ priv fn msn_decode_mek_mtlv(
         .Err { error } => return .Err(error),
     }
 
-    match msn_relink_handles(mut tmp) {
+    match msn_relink_handles(mut tmp, has_advanced_solars_tag) {
         .Ok { .. } => {},
         .Err { error } => return .Err(error),
     }

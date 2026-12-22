@@ -70,6 +70,15 @@ priv const MHK_KIND_SECURITY_DESK: u16 = 201u16
 priv const MHK_KIND_OREDICTIONIFICATOR: u16 = 202u16
 priv const MHK_MINER_MAX_FILTERS: u64 = SORTER_MAX_FILTERS
 priv const MHK_MCP_FLAG_WRENCH_TILE: u8 = 0x80u8
+priv const MHK_DROP_MAX_STACK_I64: i64 = 2_147_483_647i64
+priv const MHK_SPILLED_DROPS_PER_TICK_MAX: u32 = 256u32
+priv const MHK_DROP_META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+priv const MHK_DROP_DIM_MIN: i32 = -32_768i32
+priv const MHK_DROP_DIM_MAX: i32 = 32_767i32
+priv const MHK_DROP_XZ_MIN: i32 = -33_554_432i32
+priv const MHK_DROP_XZ_MAX: i32 = 33_554_431i32
+priv const MHK_DROP_Y_MIN: i32 = -2_048i32
+priv const MHK_DROP_Y_MAX: i32 = 2_047i32
 
 /// Held Mekanism tool/item discriminator accepted by `MekLiveState.interact_block_with_item`.
 @derive(Copy, Eq)
@@ -3593,6 +3602,83 @@ pub fn MekLiveState.invalidate_render_cache(mut live: MekLiveState) {
     live.render_last_stats = MekRenderStats.zero()
 }
 
+priv fn mhk_is_droppable_spilled(entry: TxSpilledStack) -> bool {
+    entry.stack.amount > 0i64
+        && resource.key_kind_raw(entry.stack.key) == 0u8
+        && resource.key_id(entry.stack.key) != 0u32
+        && resource.key_meta_hash(entry.stack.key) != MHK_DROP_META_ID_INVALID
+        && entry.pos.dim >= MHK_DROP_DIM_MIN
+        && entry.pos.dim <= MHK_DROP_DIM_MAX
+        && entry.pos.x >= MHK_DROP_XZ_MIN
+        && entry.pos.x <= MHK_DROP_XZ_MAX
+        && entry.pos.y >= MHK_DROP_Y_MIN
+        && entry.pos.y <= MHK_DROP_Y_MAX
+        && entry.pos.z >= MHK_DROP_XZ_MIN
+        && entry.pos.z <= MHK_DROP_XZ_MAX
+}
+
+priv fn mhk_flush_pending_spilled(mut live: MekLiveState) -> (u32, bool) needs { marrow.WorldWrite } {
+    let initial: u64 = live.state.transmitters.pending_spilled.len()
+    if initial == 0u64 {
+        return (0u32, false)
+    }
+    let queued: Vec<TxSpilledStack> = Vec.with_capacity<TxSpilledStack>(initial)
+    let _: u32 = TransmitterGrid.drain_spilled_positioned(mut live.state.transmitters, mut queued)
+    let spawned: u32 = 0u32
+    let discarded: bool = false
+    let ring_full: bool = false
+    let i: u64 = 0u64
+    while i < queued.len() {
+        let entry: TxSpilledStack = queued[i]
+        if !mhk_is_droppable_spilled(entry) {
+            discarded = true
+        } else if ring_full || spawned >= MHK_SPILLED_DROPS_PER_TICK_MAX {
+            TransmitterGrid.push_spilled(mut live.state.transmitters, entry.stack, entry.pos)
+        } else {
+            let rem: i64 = entry.stack.amount
+            let drop_pos: marrow.Vec3d = marrow.Vec3d {
+                x: entry.pos.x.to_f64() + 0.5f64,
+                y: entry.pos.y.to_f64() + 0.5f64,
+                z: entry.pos.z.to_f64() + 0.5f64,
+            }
+            while rem > 0i64 && spawned < MHK_SPILLED_DROPS_PER_TICK_MAX {
+                let chunk: i64 = if rem > MHK_DROP_MAX_STACK_I64 { MHK_DROP_MAX_STACK_I64 } else { rem }
+                let eid: ai.EntityId = marrow.WorldWrite.drop_item(
+                    entry.pos.dim,
+                    drop_pos,
+                    resource.stack_new(entry.stack.key, chunk),
+                )
+                if ai.EntityId.is_null(eid) {
+                    ring_full = true
+                    break
+                }
+                rem -= chunk
+                spawned += 1u32
+            }
+            if rem > 0i64 {
+                TransmitterGrid.push_spilled(
+                    mut live.state.transmitters,
+                    resource.stack_new(entry.stack.key, rem),
+                    entry.pos,
+                )
+            }
+        }
+        i += 1u64
+    }
+    (spawned, spawned > 0u32 || discarded)
+}
+
+/// Drops queued spilled item stacks from `live.state.transmitters` into the world once at their
+/// retained block positions, keeping any undelivered remainder when `WorldWrite.drop_item` returns
+/// null or the per-tick drop cap is reached, and discarding non-item overflow.
+pub fn MekLiveState.flush_pending_spilled(mut live: MekLiveState) -> u32 needs { marrow.WorldWrite } {
+    let (dropped, changed): (u32, bool) = mhk_flush_pending_spilled(mut live)
+    if changed {
+        live.dirty = true
+    }
+    dropped
+}
+
 /// Advances all Mekanism server-side subsystems by one deterministic tick.
 pub fn MekLiveState.tick_server(mut live: MekLiveState) -> u64 {
     mek_on_server_tick(mut live.state)
@@ -6187,10 +6273,16 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Wor
             let live: MekLiveState = move state
             defer mhk_release_live_state(handle, persisted, move live)
             mhk_flush_pending_player_inv(mut live)
+            let prev_spilled: u64 = live.state.transmitters.pending_spilled.len()
             let tick: u64 = MekLiveState.tick_server(mut live)
             let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
             let moved: u32 = MekLiveState.step_port_bus(mut live)
-            if moved > 0u32 {
+            let (dropped, spilled_changed): (u32, bool) = mhk_flush_pending_spilled(mut live)
+            if moved > 0u32
+                || dropped > 0u32
+                || spilled_changed
+                || live.state.transmitters.pending_spilled.len() != prev_spilled
+            {
                 live.dirty = true
                 marrow.Save.mark_dirty()
             }

@@ -572,6 +572,48 @@ priv fn tx_resize_fill_i64(mut v: Vec<i64>, len: u64, fill: i64) {
     }
 }
 
+priv fn tx_resize_fill_u8(mut v: Vec<u8>, len: u64, fill: u8) {
+    v.clear()
+    let i: u64 = 0u64
+    while i < len {
+        v.push(fill)
+        i += 1u64
+    }
+}
+
+priv fn tx_resize_fill_i32(mut v: Vec<i32>, len: u64, fill: i32) {
+    v.clear()
+    let i: u64 = 0u64
+    while i < len {
+        v.push(fill)
+        i += 1u64
+    }
+}
+
+priv fn tx_unpack_dim_pos(dim: i32, packed: u64) -> world_pool.DimPos {
+    let (px, py, pz): (i32, i32, i32) = graph.unpack_pos(packed)
+    world_pool.DimPos.new(dim, px, py, pz)
+}
+
+priv fn tx_sync_spilled_pos_len(mut grid: TransmitterGrid) {
+    let n: u64 = grid.pending_spilled.len()
+    while grid.pending_spilled_pos.len() < n {
+        grid.pending_spilled_pos.push(world_pool.DimPos.new(0i32, 0i32, 0i32, 0i32))
+    }
+    while grid.pending_spilled_pos.len() > n {
+        let _: Option<world_pool.DimPos> = try { .Some(grid.pending_spilled_pos.pop()?) } catch { std.NotFound { .. } => .None }
+    }
+}
+
+/// A spilled transmitter stack paired with the world block coordinate where it overflowed.
+@derive(Copy, Eq)
+pub struct TxSpilledStack {
+    /// Overflow resource stack queued for recovery or world drop.
+    pub stack: resource.ResourceStack
+    /// World block coordinate `(dim, x, y, z)` where the stack spilled.
+    pub pos: world_pool.DimPos
+}
+
 priv fn tx_next_stamp(mut stamp: Vec<u32>, gen: u32, min_len: u64) -> (u32, u32) {
     while stamp.len() < min_len {
         stamp.push(0u32)
@@ -627,6 +669,8 @@ pub struct TransmitterGrid {
     pub node_parked_key: Vec<u64>
     /// Exact overflow stacks spilled when breaking transmitters reduced surviving capacity below `stored`.
     pub pending_spilled: Vec<resource.ResourceStack>
+    /// World block coordinate `(dim, x, y, z)` paired with each entry in `pending_spilled`.
+    pub pending_spilled_pos: Vec<world_pool.DimPos>
     /// `true` when topology, tiers, faces, or chunk states changed since the last rebuild.
     pub dirty: bool
     /// `true` when a rebuild should scan for newly compatible adjacent transmitters to re-link.
@@ -675,6 +719,12 @@ pub struct TransmitterGrid {
     priv scratch_unode_caps: Vec<i64>
     /// Reusable proportional share outputs matching `scratch_unodes`.
     priv scratch_unode_shares: Vec<i64>
+    /// Reusable last-removed node dimension per previous component ID for empty-survivor spills.
+    priv scratch_removed_dim: Vec<i32>
+    /// Reusable last-removed packed block coordinate per previous component ID.
+    priv scratch_removed_pos: Vec<u64>
+    /// Reusable presence flag (`1` when populated) per previous component ID.
+    priv scratch_removed_has_pos: Vec<u8>
 }
 
 /// Allocates a new empty `TransmitterGrid` pre-sized for approximately `initial_cap` transmitters.
@@ -696,6 +746,7 @@ pub fn TransmitterGrid.new(initial_cap: u64) -> TransmitterGrid {
         node_parked_stored: Vec.with_capacity<i64>(initial_cap)
         node_parked_key: Vec.with_capacity<u64>(initial_cap)
         pending_spilled: Vec.new<resource.ResourceStack>()
+        pending_spilled_pos: Vec.new<world_pool.DimPos>()
         dirty: false
         needs_relink: false
         has_blocked_compat: false
@@ -720,6 +771,9 @@ pub fn TransmitterGrid.new(initial_cap: u64) -> TransmitterGrid {
         scratch_unodes: Vec.new<u32>()
         scratch_unode_caps: Vec.new<i64>()
         scratch_unode_shares: Vec.new<i64>()
+        scratch_removed_dim: Vec.new<i32>()
+        scratch_removed_pos: Vec.new<u64>()
+        scratch_removed_has_pos: Vec.new<u8>()
     }
 }
 
@@ -938,11 +992,24 @@ pub fn TransmitterGrid.remove_transmitter(mut grid: TransmitterGrid, node: u32) 
         }
         d += 1u8
     }
+    let prev_comp: u32 = grid.node_prev_comp[nu]
+    if prev_comp != graph.COMP_NONE {
+        let pcu: u64 = prev_comp.to_u64()
+        if pcu < grid.scratch_removed_has_pos.len() {
+            grid.scratch_removed_dim[pcu] = dim
+            grid.scratch_removed_pos[pcu] = pos
+            grid.scratch_removed_has_pos[pcu] = 1u8
+        }
+    }
     if grid.node_parked_stored[nu] > 0i64 {
-        grid.pending_spilled.push(resource.stack_new(
-            resource.key_from_bits(grid.node_parked_key[nu]),
-            grid.node_parked_stored[nu],
-        ))
+        TransmitterGrid.push_spilled(
+            mut grid,
+            resource.stack_new(
+                resource.key_from_bits(grid.node_parked_key[nu]),
+                grid.node_parked_stored[nu],
+            ),
+            tx_unpack_dim_pos(dim, pos),
+        )
     }
     grid.node_kind[nu] = 0u8
     grid.node_tier[nu] = 0u8
@@ -983,10 +1050,19 @@ pub fn TransmitterGrid.set_tier(mut grid: TransmitterGrid, node: u32, tier: TxTi
     grid.node_pull[nu] = tx_pull_rate(kind, tier)
     let parked: i64 = grid.node_parked_stored[nu]
     if parked > new_cap {
-        grid.pending_spilled.push(resource.stack_new(
-            resource.key_from_bits(grid.node_parked_key[nu]),
-            parked - new_cap,
-        ))
+        let sp_pos: world_pool.DimPos = if nu < grid.gm.node_dim.len() && nu < grid.gm.node_pos.len() {
+            tx_unpack_dim_pos(grid.gm.node_dim[nu], grid.gm.node_pos[nu])
+        } else {
+            world_pool.DimPos.new(0i32, 0i32, 0i32, 0i32)
+        }
+        TransmitterGrid.push_spilled(
+            mut grid,
+            resource.stack_new(
+                resource.key_from_bits(grid.node_parked_key[nu]),
+                parked - new_cap,
+            ),
+            sp_pos,
+        )
         grid.node_parked_stored[nu] = new_cap
         if new_cap == 0i64 {
             grid.node_parked_key[nu] = 0u64
@@ -1360,7 +1436,11 @@ pub fn TransmitterGrid.rebuild_if_dirty(mut grid: TransmitterGrid) -> bool {
                         grid.clusters[cid].stored_key = resource.key_from_bits(p_key)
                     }
                     if p_amt > keep {
-                        grid.pending_spilled.push(resource.stack_new(resource.key_from_bits(p_key), p_amt - keep))
+                        TransmitterGrid.push_spilled(
+                            mut grid,
+                            resource.stack_new(resource.key_from_bits(p_key), p_amt - keep),
+                            tx_unpack_dim_pos(grid.gm.node_dim[au], grid.gm.node_pos[au]),
+                        )
                     }
                     grid.node_parked_stored[au] = 0i64
                     grid.node_parked_key[au] = 0u64
@@ -1411,7 +1491,14 @@ pub fn TransmitterGrid.rebuild_if_dirty(mut grid: TransmitterGrid) -> bool {
         if old_cb.stored > 0i64 {
             let surv_cap: i64 = grid.scratch_old_total_cap[oc_i]
             if surv_cap <= 0i64 {
-                grid.pending_spilled.push(resource.stack_new(old_cb.stored_key, old_cb.stored))
+                let sp_pos: world_pool.DimPos = if oc_i < grid.scratch_removed_has_pos.len()
+                    && grid.scratch_removed_has_pos[oc_i] != 0u8
+                {
+                    tx_unpack_dim_pos(grid.scratch_removed_dim[oc_i], grid.scratch_removed_pos[oc_i])
+                } else {
+                    world_pool.DimPos.new(0i32, 0i32, 0i32, 0i32)
+                }
+                TransmitterGrid.push_spilled(mut grid, resource.stack_new(old_cb.stored_key, old_cb.stored), sp_pos)
             } else {
                 let (stamp, next_gen) = tx_next_stamp(mut grid.scratch_cid_stamp, grid.scratch_cid_gen, new_count)
                 grid.scratch_cid_gen = next_gen
@@ -1452,7 +1539,18 @@ pub fn TransmitterGrid.rebuild_if_dirty(mut grid: TransmitterGrid) -> bool {
                     mut grid.scratch_shares,
                 )
                 if spill > 0i64 {
-                    grid.pending_spilled.push(resource.stack_new(old_cb.stored_key, spill))
+                    let anchor: u32 = if grid.scratch_old_head[oc_i] != TX_NODE_NONE {
+                        grid.scratch_old_head[oc_i]
+                    } else {
+                        grid.scratch_old_uhead[oc_i]
+                    }
+                    let sp_pos: world_pool.DimPos = if anchor != TX_NODE_NONE {
+                        let anu: u64 = anchor.to_u64()
+                        tx_unpack_dim_pos(grid.gm.node_dim[anu], grid.gm.node_pos[anu])
+                    } else {
+                        world_pool.DimPos.new(0i32, 0i32, 0i32, 0i32)
+                    }
+                    TransmitterGrid.push_spilled(mut grid, resource.stack_new(old_cb.stored_key, spill), sp_pos)
                 }
 
                 let ti: u64 = 0u64
@@ -1485,7 +1583,13 @@ pub fn TransmitterGrid.rebuild_if_dirty(mut grid: TransmitterGrid) -> bool {
                             mut grid.scratch_unode_shares,
                         )
                         if u_spill > 0i64 {
-                            grid.pending_spilled.push(resource.stack_new(old_cb.stored_key, u_spill))
+                            let sp_pos: world_pool.DimPos = if grid.scratch_unodes.len() > 0u64 {
+                                let u0: u64 = grid.scratch_unodes[0u64].to_u64()
+                                tx_unpack_dim_pos(grid.gm.node_dim[u0], grid.gm.node_pos[u0])
+                            } else {
+                                world_pool.DimPos.new(0i32, 0i32, 0i32, 0i32)
+                            }
+                            TransmitterGrid.push_spilled(mut grid, resource.stack_new(old_cb.stored_key, u_spill), sp_pos)
                         }
                         let ui: u64 = 0u64
                         while ui < grid.scratch_unodes.len() {
@@ -1513,6 +1617,9 @@ pub fn TransmitterGrid.rebuild_if_dirty(mut grid: TransmitterGrid) -> bool {
         pu += 1u64
     }
 
+    tx_resize_fill_i32(mut grid.scratch_removed_dim, new_count, 0i32)
+    tx_resize_fill_u64(mut grid.scratch_removed_pos, new_count, 0u64)
+    tx_resize_fill_u8(mut grid.scratch_removed_has_pos, new_count, 0u8)
     grid.dirty = false
     grid.needs_relink = false
     true
@@ -1641,6 +1748,20 @@ pub fn TransmitterGrid.total_stored(grid: TransmitterGrid) -> i64 {
     resource.sat_add_i64(TransmitterGrid.total_loaded_stored(grid), TransmitterGrid.total_parked_stored(grid))
 }
 
+/// Records a spilled resource `stack` together with its world block coordinate `pos`.
+pub fn TransmitterGrid.push_spilled(
+    mut grid: TransmitterGrid,
+    stack: resource.ResourceStack,
+    pos: world_pool.DimPos,
+) {
+    if stack.amount <= 0i64 || resource.key_is_empty(stack.key) {
+        return
+    }
+    tx_sync_spilled_pos_len(mut grid)
+    grid.pending_spilled.push(stack)
+    grid.pending_spilled_pos.push(pos)
+}
+
 /// Appends all accumulated spilled stacks into `out` and clears `grid.pending_spilled`.
 pub fn TransmitterGrid.drain_spilled(mut grid: TransmitterGrid, mut out: Vec<resource.ResourceStack>) -> u32 {
     let n: u64 = grid.pending_spilled.len()
@@ -1650,6 +1771,29 @@ pub fn TransmitterGrid.drain_spilled(mut grid: TransmitterGrid, mut out: Vec<res
         i += 1u64
     }
     grid.pending_spilled.clear()
+    grid.pending_spilled_pos.clear()
+    n.to_u32()
+}
+
+/// Appends all accumulated spilled stacks with their retained block positions into `out` and clears them.
+pub fn TransmitterGrid.drain_spilled_positioned(
+    mut grid: TransmitterGrid,
+    mut out: Vec<TxSpilledStack>,
+) -> u32 {
+    let n: u64 = grid.pending_spilled.len()
+    let pn: u64 = grid.pending_spilled_pos.len()
+    let i: u64 = 0u64
+    while i < n {
+        let pos: world_pool.DimPos = if i < pn {
+            grid.pending_spilled_pos[i]
+        } else {
+            world_pool.DimPos.new(0i32, 0i32, 0i32, 0i32)
+        }
+        out.push(TxSpilledStack { stack: grid.pending_spilled[i], pos: pos })
+        i += 1u64
+    }
+    grid.pending_spilled.clear()
+    grid.pending_spilled_pos.clear()
     n.to_u32()
 }
 

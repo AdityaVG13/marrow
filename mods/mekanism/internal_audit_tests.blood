@@ -906,3 +906,216 @@ test "miat_tx_compaction_save_budget_and_reset_gpu_unregisters" {
     }
     assert miat_sim_upload_count(gsim) == 0u64
 }
+
+priv layer MiatBudgetDropWorldWrite(
+    budget: std.sync.Shared<std.sync.Mutex<i32>>,
+    drops: std.sync.Shared<std.sync.Mutex<Vec<(i32, f64, f64, f64, u64, i64)>>>,
+): marrow.WorldWrite {
+    fn set_block(_dim: i32, _x: i32, _y: i32, _z: i32, _state_id: u32) {}
+    fn fill_box(_dim: i32, _x0: i32, _y0: i32, _z0: i32, _x1: i32, _y1: i32, _z1: i32, _state_id: u32) {}
+    fn spawn_entity(_def_id: u32, _dim: i32, _pos: marrow.Vec3d, _half_w: f32, _height: f32, _max_hp: f32) -> ai.EntityId {
+        ai.ENTITY_NULL
+    }
+    fn apply_damage(target: ai.EntityId, damage_type: u64, _amount: f32, attacker: ai.EntityId) -> marrow.DamageEvent {
+        marrow.DamageEvent { target: target, attacker: attacker, damage_type: damage_type, amount: 0.0f32, mitigated: 0.0f32, final_damage: 0.0f32, cancelled: true }
+    }
+    fn play_sound(_sound_hash: u64, _voice_id: u64, _dim: i32, _pos: marrow.Vec3d, _volume: f32, _pitch: f32, _flags: u16) {}
+    fn set_player_slot(_player_id: u32, _slot: u16, _stack: marrow.StackHandle) -> bool { false }
+    fn set_carried(_player_id: u32, _stack: marrow.StackHandle) -> bool { false }
+    fn drop_item(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
+        let ok: bool = std.sync.Shared.with_mutex<i32, bool>(budget, |mut b: i32| -> bool {
+            if b > 0i32 {
+                b -= 1i32
+                true
+            } else {
+                false
+            }
+        })
+        if !ok {
+            return ai.ENTITY_NULL
+        }
+        let idx: u64 = std.sync.Shared.with_mutex<Vec<(i32, f64, f64, f64, u64, i64)>, u64>(
+            drops,
+            |mut out: Vec<(i32, f64, f64, f64, u64, i64)>| -> u64 {
+                out.push((dim, pos.x, pos.y, pos.z, stack.key.bits, stack.amount))
+                out.len()
+            },
+        )
+        ai.EntityId { bits: (1u64 << 32u64) | idx }
+    }
+    fn storage_transfer(
+        _dim: i32,
+        _x: i32,
+        _y: i32,
+        _z: i32,
+        _face: u8,
+        _key: resource.ResourceKey,
+        signed_delta: i64,
+        simulate: bool,
+    ) -> marrow.TransferResult {
+        marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    }
+    fn mark_section_dirty(_dim: i32, _sx: i32, _sy: i32, _sz: i32) {}
+    fn open_screen(_player_id: u32, _screen_id: u16, _dim: i32, _x: i32, _y: i32, _z: i32) -> bool { false }
+    fn port_register(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u8, _access: u8, _capacity: i64) -> bool { false }
+    fn port_unregister(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u8) -> bool { false }
+    fn port_insert(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u8, _rh: u64, _mid: u32, _amt: i64, _sim: bool) -> i64 { 0i64 }
+    fn port_extract(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u8, _rh: u64, _mid: u32, _max_amt: i64, _sim: bool) -> i64 { 0i64 }
+    fn port_transfer(_sd: i32, _sx: i32, _sy: i32, _sz: i32, _sf: u8, _dd: i32, _dx: i32, _dy: i32, _dz: i32, _df: u8, _dom: u8, _rh: u64, _mid: u32, _max: i64) -> i64 { 0i64 }
+    fn player_effect(_pid: u64, _eh: u64, _dur: i32, _amp: u8, _amb: bool, _show: bool) -> bool { false }
+    fn port_sync_state(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u8, _rh: u64, _mid: u32, _amt: i64) -> bool { false }
+    fn close_screen() -> bool { false }
+}
+
+test "miat_returned_item_spill_position_persistence_and_drop_once" {
+    let seed: MekLiveState = MekLiveState.new()
+    assert mek_on_block_place(mut seed.state, "mekanism:enrichment_chamber", 0i32, 10i32, 64i32, 5i32)
+    assert mek_on_block_place(mut seed.state, "mekanism:basic_logistical_transporter", 0i32, 11i32, 64i32, 5i32)
+    assert mek_on_block_place(mut seed.state, "mekanism:basic_logistical_transporter", 0i32, 12i32, 64i32, 5i32)
+    assert mek_on_block_place(mut seed.state, "mekanism:enrichment_chamber", 0i32, 13i32, 64i32, 5i32)
+    let _ = TransmitterGrid.rebuild_if_dirty(mut seed.state.transmitters)
+
+    let m_src: u64 = miat_payload_at(seed.state, 0i32, 10i32, 64i32, 5i32).to_u64()
+    let tx_a: u32 = miat_payload_at(seed.state, 0i32, 11i32, 64i32, 5i32)
+    let tx_b: u32 = miat_payload_at(seed.state, 0i32, 12i32, 64i32, 5i32)
+    let m_dst: u64 = miat_payload_at(seed.state, 0i32, 13i32, 64i32, 5i32).to_u64()
+    let k_item: resource.ResourceKey = item_key(501u32)
+    let k_block: resource.ResourceKey = item_key(999u32)
+
+    // Dispatch 5 items from tx_a (west=sender) to tx_b (east=receiver).
+    assert TransitRing.spawn_packet_from(
+        mut seed.state.transit,
+        k_item,
+        5i64,
+        TRANSIT_COLOR_NONE,
+        tx_a,
+        world_pool.FACE_WEST,
+        tx_b,
+        world_pool.FACE_EAST,
+        TRANSIT_Q16_ONE,
+    ).is_some()
+
+    // Fill receiver input completely and leave room for only 2 items in sender output.
+    let di: u64 = 0u64
+    let d_slots: u64 = resource.Inventory.slot_count(seed.state.machines.input_inv[m_dst])
+    while di < d_slots {
+        resource.Inventory.set(mut seed.state.machines.input_inv[m_dst], di, resource.stack_new(k_block, 64i64))
+        di += 1u64
+    }
+    let si: u64 = 0u64
+    let s_slots: u64 = resource.Inventory.slot_count(seed.state.machines.output_inv[m_src])
+    while si < s_slots {
+        if si == 0u64 {
+            resource.Inventory.set(mut seed.state.machines.output_inv[m_src], si, resource.stack_new(k_item, 62i64))
+        } else {
+            resource.Inventory.set(mut seed.state.machines.output_inv[m_src], si, resource.stack_new(k_block, 64i64))
+        }
+        si += 1u64
+    }
+
+    let t: u32 = 0u32
+    while t < 32u32 && seed.state.transmitters.pending_spilled.len() == 0u64 {
+        mek_on_server_tick(mut seed.state)
+        t += 1u32
+    }
+    assert seed.state.transit.active_count == 0u32
+    assert resource.Inventory.count_of(seed.state.machines.output_inv[m_src], k_item, false) == 64i64
+    assert seed.state.transmitters.pending_spilled.len() == 1u64
+    assert seed.state.transmitters.pending_spilled[0u64].key.bits == k_item.bits
+    assert seed.state.transmitters.pending_spilled[0u64].amount == 3i64
+    let expect_pos: world_pool.DimPos = world_pool.DimPos.new(0i32, 11i32, 64i32, 5i32)
+    assert seed.state.transmitters.pending_spilled_pos[0u64] == expect_pos
+
+    // Also ensure flush_pending_spilled retains items when WorldWrite.drop_item returns ENTITY_NULL.
+    let zero_budget = std.sync.Shared.new_mutex<i32>(0i32)
+    defer std.sync.Shared.release_mutex<i32>(move zero_budget)
+    let rec_drops = std.sync.Shared.new_mutex<Vec<(i32, f64, f64, f64, u64, i64)>>(Vec.new<(i32, f64, f64, f64, u64, i64)>())
+    defer std.sync.Shared.release_mutex<Vec<(i32, f64, f64, f64, u64, i64)>>(move rec_drops)
+    provide { MiatBudgetDropWorldWrite(zero_budget, rec_drops) } {
+        assert MekLiveState.flush_pending_spilled(mut seed) == 0u32
+    }
+    assert seed.state.transmitters.pending_spilled.len() == 1u64
+    assert seed.state.transmitters.pending_spilled[0u64].amount == 3i64
+    assert seed.state.transmitters.pending_spilled_pos[0u64] == expect_pos
+
+    // Persist before any live tick delivers it, then reload and verify one drop at exact position.
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert MekLiveState.save_world(mut seed)
+        mek_reset_live_state()
+        on_init()
+        assert on_world_load()
+    }
+    let d0: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
+    assert d0 == 0u64
+
+    provide { marrow.SimHostV2(sim) } {
+        let _: u64 = on_server_tick()
+    }
+    let (d1, dd, dx, dy, dz, dk, da): (u64, i32, f64, f64, f64, u64, i64) =
+        std.sync.Shared.with_mutex<marrow.SimState, (u64, i32, f64, f64, f64, u64, i64)>(
+            sim,
+            |mut s: marrow.SimState| -> (u64, i32, f64, f64, f64, u64, i64) {
+                let it = s.dropped_items[0u64]
+                (s.dropped_items.len(), it.dim, it.pos.x, it.pos.y, it.pos.z, it.stack.key.bits, it.stack.amount)
+            },
+        )
+    assert d1 == 1u64 && dd == 0i32 && dx == 11.5f64 && dy == 64.5f64 && dz == 5.5f64
+    assert dk == k_item.bits && da == 3i64
+
+    // Repeat ticks and save/reload cycles must not duplicate the dropped stack.
+    provide { marrow.SimHostV2(sim) } {
+        let _: u64 = on_server_tick()
+        assert on_world_save()
+        mek_reset_live_state()
+        assert on_world_load()
+        let _: u64 = on_server_tick()
+        on_shutdown()
+    }
+    let d2: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
+    assert d2 == 1u64
+
+    // Non-item spill (energy) is discarded cleanly and oversized stack chunks preserve remainder on backpressure.
+    let live2: MekLiveState = MekLiveState.new()
+    TransmitterGrid.push_spilled(mut live2.state.transmitters, resource.stack_new(tx_energy_key(), 500i64), expect_pos)
+    TransmitterGrid.push_spilled(
+        mut live2.state.transmitters,
+        resource.stack_new(k_item, 2_147_483_647i64 + 5i64),
+        world_pool.DimPos.new(-1i32, 2i32, 30i32, -4i32),
+    )
+    let one_budget = std.sync.Shared.new_mutex<i32>(1i32)
+    defer std.sync.Shared.release_mutex<i32>(move one_budget)
+    provide { MiatBudgetDropWorldWrite(one_budget, rec_drops) } {
+        assert MekLiveState.flush_pending_spilled(mut live2) == 1u32
+    }
+    assert live2.state.transmitters.pending_spilled.len() == 1u64
+    assert live2.state.transmitters.pending_spilled[0u64].amount == 5i64
+    assert live2.state.transmitters.pending_spilled_pos[0u64] == world_pool.DimPos.new(-1i32, 2i32, 30i32, -4i32)
+
+    // Removing the sole loaded transmitter retains its position in pending_spilled_pos.
+    let rg: TransmitterGrid = TransmitterGrid.new(2u64)
+    let .Some(rn) = TransmitterGrid.place_transmitter(mut rg, 0i32, graph.pack_pos(7i32, 65i32, -3i32), .UniversalCable, .Basic) else {
+        assert false
+        return
+    }
+    let _ = TransmitterGrid.rebuild_if_dirty(mut rg)
+    assert TransmitterGrid.insert(mut rg, rn, tx_energy_key(), 100i64, false) == 100i64
+    assert TransmitterGrid.remove_transmitter(mut rg, rn)
+    let _ = TransmitterGrid.rebuild_if_dirty(mut rg)
+    let (rn_drops, r_dim, r_x, r_y, r_z, r_key, r_amt): (u64, i32, f64, f64, f64, u64, i64) =
+        std.sync.Shared.with_mutex<Vec<(i32, f64, f64, f64, u64, i64)>, (u64, i32, f64, f64, f64, u64, i64)>(
+            rec_drops,
+            |mut out: Vec<(i32, f64, f64, f64, u64, i64)>| -> (u64, i32, f64, f64, f64, u64, i64) {
+                let e = out[0u64]
+                (out.len(), e.0, e.1, e.2, e.3, e.4, e.5)
+            },
+        )
+    assert rn_drops == 1u64 && r_dim == -1i32 && r_x == 2.5f64 && r_y == 30.5f64 && r_z == -3.5f64
+    assert r_key == k_item.bits && r_amt == 2_147_483_647i64
+    assert rg.pending_spilled.len() == 1u64 && rg.pending_spilled_pos.len() == 1u64
+    assert rg.pending_spilled_pos[0u64] == world_pool.DimPos.new(0i32, 7i32, 65i32, -3i32)
+    let legacy_out: Vec<resource.ResourceStack> = Vec.new<resource.ResourceStack>()
+    assert TransmitterGrid.drain_spilled(mut rg, mut legacy_out) == 1u32
+    assert rg.pending_spilled.len() == 0u64 && rg.pending_spilled_pos.len() == 0u64
+}
