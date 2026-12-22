@@ -532,7 +532,7 @@ public final class ProxyEntityFactoryTest {
 
     public static final class FakeRegistryImpl implements FakeRegistry {
         private final FakeResKey key;
-        private final Map<Object, Object> map = new LinkedHashMap<Object, Object>();
+        private final Map<Object, Object> map = Collections.synchronizedMap(new LinkedHashMap<Object, Object>());
         @SuppressWarnings("unused")
         private boolean frozen;
         public volatile Runnable onPutEntry;
@@ -3007,8 +3007,9 @@ public final class ProxyEntityFactoryTest {
             eq("cow_attrs", clsB.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
                     "loader B initializes cleanly after binding");
 
-            // 7. Latched concurrent race: wrapper cleared between defer check and post-register queue
-            //    does not probe suppliersField or poison <clinit>.
+            // 7. Latched concurrent race: direct MarrowBridge.setDefaultAttributesWrapper(null)
+            //    mid-registration preserves the registered EntityType and its queued supplier
+            //    without probing suppliersField or poisoning <clinit>.
             ProxyEntityFactory.resetForTest();
             FakeBuiltInRegistries.reset();
             FakeBootstrapGate.reset();
@@ -3061,16 +3062,296 @@ public final class ProxyEntityFactoryTest {
             worker.join(5000L);
             FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
             check(!worker.isAlive() && raceErr.get() == null, "race worker finished cleanly: " + raceErr.get());
-            check(raceOut.get() != null && raceOut.get().length == 0,
-                    "race worker aborted publication after wrapper cleared");
+            check(raceOut.get() != null && raceOut.get().length == 1,
+                    "direct clear race did not orphan registered EntityType");
+            check(!raceOut.get()[0].attributesRegistered,
+                    "direct clear race marks attributesRegistered false until wrapper runs");
+            eq(1, ProxyEntityFactory.registeredEntities().length,
+                    "direct clear race recorded registered entity");
+            check(MarrowBridge.defaultAttributesWrapper == null,
+                    "direct clear race left external null wrapper intact");
             check(hasDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED"),
-                    "race worker recorded REG_ENT_DEFAULT_ATTRS_UNPATCHED");
+                    "direct clear race recorded REG_ENT_DEFAULT_ATTRS_UNPATCHED");
             eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
-                    "race worker did not trigger <clinit> after wrapper cleared");
+                    "direct clear race did not trigger <clinit> after wrapper cleared");
+            // Restoring the wrapper before <clinit> drains the queued deferred supplier.
+            ProxyEntityFactory.createDefaultAttributesTransformer(symRace);
             FakeBootstrapGate.attributesBound.set(true);
             Class<?> raceCls = Class.forName(gatedBin, true, raceLoader);
             eq("cow_attrs", raceCls.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
                     "race class initializes cleanly after binding");
+            check(raceCls.getMethod("getSupplier", Object.class).invoke(null, raceOut.get()[0].entityType) != null,
+                    "direct clear race kept deferred supplier queued for registered EntityType");
+
+            // 8a. Latched deferred wrapper clear: clearDefaultAttributesWrapper waits until
+            //     in-flight registerEntitiesModern finishes registration and supplier handoff,
+            //     while blocking new deferred registrations before they touch the registry.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+            final EntityDef robit2 = new EntityDef(
+                    22, "mekanism:robit_scout", Xxh64.hash("mekanism:robit_scout"), 0, 0,
+                    0.6f, 0.8f, 0.4f, 18.0f, 0.35f, 2.0f, 1.0f, 32, 1, 1, 0, 0);
+            final SymbolTable symDef = buildGatedModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesGated.class, FakeAttributesGated.class, false);
+            ClassFileTransformer txDef = ProxyEntityFactory.createDefaultAttributesTransformer(symDef);
+            final TransformingSingleLoader defLoader = new TransformingSingleLoader(
+                    parent, gatedBin, rawGated, Collections.singletonList(txDef));
+            final CountDownLatch defEntered = new CountDownLatch(1);
+            final CountDownLatch defResume = new CountDownLatch(1);
+            final AtomicReference<RegisteredEntity[]> defOut = new AtomicReference<RegisteredEntity[]>();
+            final AtomicReference<Throwable> defErr = new AtomicReference<Throwable>();
+            FakeBuiltInRegistries.ENTITIES.onPutEntry = new Runnable() {
+                @Override
+                public void run() {
+                    defEntered.countDown();
+                    try {
+                        if (!defResume.await(5L, TimeUnit.SECONDS)) {
+                            defErr.set(new AssertionError("timed out waiting for deferred clear (8a)"));
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        defErr.set(e);
+                    }
+                }
+            };
+            Thread defWorker = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        defOut.set(ProxyEntityFactory.registerEntitiesModern(
+                                MC_1_21_1, symDef, defLoader, Collections.singletonList(robit)));
+                    } catch (Throwable t) {
+                        defErr.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        defEntered.countDown();
+                    }
+                }
+            }, "pef-deferred-clear-8a");
+            defWorker.start();
+            try {
+                check(defEntered.await(5L, TimeUnit.SECONDS), "8a worker reached registry putEntry");
+                ProxyEntityFactory.clearDefaultAttributesWrapper();
+                check(MarrowBridge.defaultAttributesWrapper != null,
+                        "8a wrapper stays active while registration is in flight");
+                // A second registration starting while clear is pending skips before touching registry.
+                RegisteredEntity[] blocked = ProxyEntityFactory.registerEntitiesModern(
+                        MC_1_21_1, symDef, defLoader, Collections.singletonList(robit2));
+                eq(0, blocked.length, "8a new registration skipped while wrapper clear is pending");
+                check(hasDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED"),
+                        "8a skipped registration recorded REG_ENT_DEFAULT_ATTRS_UNPATCHED");
+                eq(0, FakeBuiltInRegistries.ENTITIES.entries().size(),
+                        "8a skipped registration did not insert into registry");
+                // A failed installDefaultAttributesTransformer preserves the pending null clear.
+                Instrumentation throwingInst = (Instrumentation) Proxy.newProxyInstance(
+                        parent, new Class<?>[] { Instrumentation.class }, new InvocationHandler() {
+                            @Override
+                            public Object invoke(Object proxy, Method method, Object[] args) {
+                                if ("addTransformer".equals(method.getName())) {
+                                    throw new IllegalStateException("injected addTransformer failure");
+                                }
+                                return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                            }
+                        });
+                boolean installThrew = false;
+                try {
+                    ProxyEntityFactory.installDefaultAttributesTransformer(throwingInst, symDef);
+                } catch (IllegalStateException expected) {
+                    installThrew = true;
+                }
+                check(installThrew, "8a failed installDefaultAttributesTransformer threw");
+                check(MarrowBridge.defaultAttributesWrapper != null,
+                        "8a wrapper stays active after failed install while registration is in flight");
+            } finally {
+                defResume.countDown();
+            }
+            defWorker.join(5000L);
+            FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
+            check(!defWorker.isAlive() && defErr.get() == null, "8a worker finished cleanly: " + defErr.get());
+            check(MarrowBridge.defaultAttributesWrapper == null,
+                    "8a pending wrapper clear applied once registration finished");
+            check(defOut.get() != null && defOut.get().length == 1,
+                    "8a registration returned 1 registered entity");
+            check(defOut.get()[0].attributesRegistered,
+                    "8a registration completed deferred supplier handoff while wrapper remained active");
+            eq(1, ProxyEntityFactory.registeredEntities().length, "8a registry tracks 1 entity");
+            eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                    "8a did not trigger <clinit> prematurely");
+            ProxyEntityFactory.createDefaultAttributesTransformer(symDef);
+            FakeBootstrapGate.attributesBound.set(true);
+            Class<?> defCls = Class.forName(gatedBin, true, defLoader);
+            check(defCls.getMethod("getSupplier", Object.class).invoke(null, defOut.get()[0].entityType) != null,
+                    "8a queued supplier merged when DefaultAttributes initialized");
+
+            // 8b. Mid-flight <clinit> after clearDefaultAttributesWrapper: deferred wrapper stays
+            //     active so <clinit> wraps SUPPLIERS, worker inserts supplier into the live map,
+            //     and the wrapper clears once the worker exits.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+            final SymbolTable symWrap = buildGatedModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesGated.class, FakeAttributesGated.class, false);
+            ClassFileTransformer txWrap = ProxyEntityFactory.createDefaultAttributesTransformer(symWrap);
+            final TransformingSingleLoader wrapLoader = new TransformingSingleLoader(
+                    parent, gatedBin, rawGated, Collections.singletonList(txWrap));
+            final CountDownLatch wrapEntered = new CountDownLatch(1);
+            final CountDownLatch wrapResume = new CountDownLatch(1);
+            final AtomicReference<RegisteredEntity[]> wrapOut = new AtomicReference<RegisteredEntity[]>();
+            final AtomicReference<Throwable> wrapErr = new AtomicReference<Throwable>();
+            FakeBuiltInRegistries.ENTITIES.onPutEntry = new Runnable() {
+                @Override
+                public void run() {
+                    wrapEntered.countDown();
+                    try {
+                        if (!wrapResume.await(5L, TimeUnit.SECONDS)) {
+                            wrapErr.set(new AssertionError("timed out waiting for deferred clear (8b)"));
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        wrapErr.set(e);
+                    }
+                }
+            };
+            Thread wrapWorker = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        wrapOut.set(ProxyEntityFactory.registerEntitiesModern(
+                                MC_1_21_1, symWrap, wrapLoader, Collections.singletonList(robit)));
+                    } catch (Throwable t) {
+                        wrapErr.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        wrapEntered.countDown();
+                    }
+                }
+            }, "pef-deferred-clear-8b");
+            wrapWorker.start();
+            Class<?> wrapCls;
+            try {
+                check(wrapEntered.await(5L, TimeUnit.SECONDS), "8b worker reached registry putEntry");
+                ProxyEntityFactory.clearDefaultAttributesWrapper();
+                check(MarrowBridge.defaultAttributesWrapper != null,
+                        "8b wrapper stays active while worker is in flight");
+                FakeBootstrapGate.attributesBound.set(true);
+                wrapCls = Class.forName(gatedBin, true, wrapLoader);
+                check(FakeBootstrapGate.defaultAttrsClinitRan.get(), "8b <clinit> ran mid-registration");
+            } finally {
+                wrapResume.countDown();
+            }
+            wrapWorker.join(5000L);
+            FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
+            check(!wrapWorker.isAlive() && wrapErr.get() == null, "8b worker finished cleanly: " + wrapErr.get());
+            check(MarrowBridge.defaultAttributesWrapper == null,
+                    "8b wrapper cleared after worker finished");
+            check(wrapOut.get() != null && wrapOut.get().length == 1,
+                    "8b registration succeeded after mid-flight <clinit>");
+            check(wrapOut.get()[0].attributesRegistered,
+                    "8b attributesRegistered is true");
+            check(wrapCls.getMethod("getSupplier", Object.class).invoke(null, wrapOut.get()[0].entityType) != null,
+                    "8b supplier inserted into live wrapped SUPPLIERS map");
+
+            // 8c. Two overlapping in-flight registrations: wrapper stays active until both finish.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+            final SymbolTable symTwo = buildGatedModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesGated.class, FakeAttributesGated.class, false);
+            ClassFileTransformer txTwo = ProxyEntityFactory.createDefaultAttributesTransformer(symTwo);
+            final TransformingSingleLoader twoLoader = new TransformingSingleLoader(
+                    parent, gatedBin, rawGated, Collections.singletonList(txTwo));
+            Class.forName(gatedBin, false, twoLoader);
+            final CountDownLatch bothEntered = new CountDownLatch(2);
+            final CountDownLatch firstResume = new CountDownLatch(1);
+            final CountDownLatch firstExited = new CountDownLatch(1);
+            final CountDownLatch secondResume = new CountDownLatch(1);
+            final AtomicInteger putSeq = new AtomicInteger(0);
+            final AtomicReference<Throwable> twoErr = new AtomicReference<Throwable>();
+            FakeBuiltInRegistries.ENTITIES.onPutEntry = new Runnable() {
+                @Override
+                public void run() {
+                    int idx = putSeq.getAndIncrement();
+                    bothEntered.countDown();
+                    CountDownLatch gate = (idx == 0) ? firstResume : secondResume;
+                    try {
+                        if (!gate.await(5L, TimeUnit.SECONDS)) {
+                            twoErr.set(new AssertionError("timed out waiting for deferred clear (8c) idx=" + idx));
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        twoErr.set(e);
+                    }
+                }
+            };
+            Thread w1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        ProxyEntityFactory.registerEntitiesModern(
+                                MC_1_21_1, symTwo, twoLoader, Collections.singletonList(robit));
+                    } catch (Throwable t) {
+                        twoErr.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        bothEntered.countDown();
+                        firstExited.countDown();
+                    }
+                }
+            }, "pef-deferred-clear-8c-1");
+            Thread w2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        ProxyEntityFactory.registerEntitiesModern(
+                                MC_1_21_1, symTwo, twoLoader, Collections.singletonList(robit2));
+                    } catch (Throwable t) {
+                        twoErr.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        bothEntered.countDown();
+                        firstExited.countDown();
+                    }
+                }
+            }, "pef-deferred-clear-8c-2");
+            w1.start();
+            w2.start();
+            try {
+                check(bothEntered.await(5L, TimeUnit.SECONDS), "8c both workers reached putEntry");
+                final MarrowBridge.DefaultAttributesWrapper sentinel8c = new MarrowBridge.DefaultAttributesWrapper() {
+                    @Override
+                    public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
+                        return vanillaSuppliers;
+                    }
+                };
+                ProxyEntityFactory.restoreDefaultAttributesWrapper(sentinel8c);
+                check(MarrowBridge.defaultAttributesWrapper != sentinel8c,
+                        "8c wrapper stays active while 2 workers are in flight");
+                firstResume.countDown();
+                check(firstExited.await(5L, TimeUnit.SECONDS), "8c first worker exited");
+                check(MarrowBridge.defaultAttributesWrapper != sentinel8c,
+                        "8c wrapper stays active while 1 worker remains in flight");
+                secondResume.countDown();
+                w1.join(5000L);
+                w2.join(5000L);
+                check(!w1.isAlive() && !w2.isAlive() && twoErr.get() == null,
+                        "8c both workers finished cleanly: " + twoErr.get());
+                check(MarrowBridge.defaultAttributesWrapper == sentinel8c,
+                        "8c wrapper restored to sentinel once both workers finished");
+                eq(2, ProxyEntityFactory.registeredEntities().length, "8c both entities registered");
+            } finally {
+                firstResume.countDown();
+                secondResume.countDown();
+                FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
+            }
         } finally {
             HostCoreAgent.Boot.shutdown();
             ProxyEntityFactory.resetForTest();

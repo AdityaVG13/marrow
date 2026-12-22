@@ -3647,8 +3647,9 @@ public final class HostWorldActions {
      * {@code chunkForceLock} across server calls: keys already in flight stay pending and are
      * drained by the active owner once its current apply completes, so an older flush cannot
      * reverse a newer toggle while distinct keys still flush concurrently. A mid-flush
-     * {@link #clearPendingChunkForces()} or {@link #onWorldUnload()} prevents requeuing and cancels
-     * pre-clear deferred flush requests.
+     * {@link #clearPendingChunkForces()} or {@link #onWorldUnload()} prevents requeuing, cancels
+     * pre-clear deferred flush requests, and prevents the active flush from taking post-clear
+     * follow-up entries against the previous server.
      *
      * @return number of queued chunk force requests applied without error.
      */
@@ -3760,7 +3761,7 @@ public final class HostWorldActions {
                     long curEpoch = pendingChunkForceClearEpoch;
                     boolean[] handedOff = null;
                     int nextCount = 0;
-                    if (completedPass && !pendingChunkForces.isEmpty()) {
+                    if (completedPass && passClearEpoch == curEpoch && !pendingChunkForces.isEmpty()) {
                         for (int i = 0; i < batchSize; i++) {
                             ChunkForceKey key = batchKeys.get(i);
                             InFlightChunkForce inflight = inFlightChunkForces.get(key);

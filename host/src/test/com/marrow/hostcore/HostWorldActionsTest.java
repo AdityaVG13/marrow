@@ -4067,6 +4067,85 @@ public final class HostWorldActionsTest {
             check(ow.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(40, 0))),
                     "case 7b: pass 2 forced (40,0)");
         }
+
+        // 8. A new world's chunk toggle enqueued and flushed after onWorldUnload while the previous
+        //    server's flush is still blocked on the same key must never run on the old server; the
+        //    old flush releases ownership and leaves the new entry pending for the new server's next tick.
+        {
+            final StubModServer srvA = new StubModServer();
+            final StubModServerLevel owA = new StubModServerLevel(StubModLevel.OW);
+            srvA.putLevel(owA);
+            final StubModServer srvB = new StubModServer();
+            final StubModServerLevel owB = new StubModServerLevel(StubModLevel.OW);
+            srvB.putLevel(owB);
+            final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, cl, null);
+            check(act.enqueueChunkForce(ChunkForceCommand.of(0, 60, 0, true)), "case 8: enqueue old world true");
+            final CountDownLatch aEntered = new CountDownLatch(1);
+            final CountDownLatch aResume = new CountDownLatch(1);
+            final AtomicBoolean aPaused = new AtomicBoolean(false);
+            final AtomicInteger aFlushed = new AtomicInteger(-1);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            owA.onForceChunk = new Runnable() {
+                @Override
+                public void run() {
+                    if (aPaused.compareAndSet(false, true)) {
+                        aEntered.countDown();
+                        try {
+                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                                err.set(new AssertionError("timed out resuming Flush A (case 8)"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                    }
+                }
+            };
+            Thread threadA = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        aFlushed.set(act.flushPendingChunkForces(srvA));
+                    } catch (Throwable t) {
+                        err.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        aEntered.countDown();
+                    }
+                }
+            }, "hwa-cf-cross-world-a");
+            threadA.start();
+            try {
+                check(aEntered.await(5L, TimeUnit.SECONDS), "case 8: Flush A paused on old server");
+                act.onWorldUnload();
+                check(act.enqueueChunkForce(ChunkForceCommand.of(0, 60, 0, false)),
+                        "case 8: enqueue new world false for same key");
+                checkEq(0, act.flushPendingChunkForces(srvB),
+                        "case 8: new server flush defers while old server still holds key");
+                checkEq(0, owB.forceCalls, "case 8: new server not yet called while key is in flight");
+            } finally {
+                aResume.countDown();
+            }
+            threadA.join(5000L);
+            owA.onForceChunk = null;
+            check(!threadA.isAlive() && err.get() == null, "case 8: Flush A exited cleanly: " + err.get());
+            checkEq(1, aFlushed.get(), "case 8: old server flushed only its own pre-unload entry");
+            checkEq(1, owA.forceCalls, "case 8: old server did not execute new world's toggle");
+            checkEq(1, owA.forceHistory.size(), "case 8: old server history has single entry");
+            check(owA.forceHistory.get(0).force, "case 8: old server entry remains true");
+            check(owA.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(60, 0))),
+                    "case 8: old server forced set unchanged");
+            checkEq(0, owB.forceCalls, "case 8: new world entry waits for next tick");
+            checkEq(1, act.pendingChunkForceCount(), "case 8: new world entry remains pending");
+            checkEq(1, act.flushPendingChunkForces(srvB), "case 8: next tick applies entry on new server");
+            checkEq(0, act.pendingChunkForceCount(), "case 8: queue empty after new server flush");
+            checkEq(1, owB.forceCalls, "case 8: new server called once");
+            checkEq(1, owB.forceHistory.size(), "case 8: new server history has single entry");
+            check(!owB.forceHistory.get(0).force, "case 8: new server received false toggle");
+            checkEq(1, owA.forceCalls, "case 8: old server untouched after new server flush");
+        }
     }
 
     private static void testEntityLifecycle() throws Exception {

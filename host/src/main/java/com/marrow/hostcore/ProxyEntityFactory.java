@@ -314,6 +314,9 @@ public final class ProxyEntityFactory {
     private static final Map<Object, DeferredEntityAttributes> PENDING_DEFERRED_ATTRIBUTES =
             new LinkedHashMap<Object, DeferredEntityAttributes>();
     private static volatile boolean hasPendingDeferredAttributes;
+    private static int inFlightDeferredEntityRegistrations;
+    private static boolean pendingDefaultAttributesWrapperClear;
+    private static MarrowBridge.DefaultAttributesWrapper pendingDefaultAttributesWrapperReplacement;
     private static final Map<String, RegisteredEnchantment> REGISTERED_ENCHANTS_17_BY_ID =
             new LinkedHashMap<String, RegisteredEnchantment>();
     private static final Set<String> USED_PROXY_CLASS_NAMES_17 = new HashSet<String>();
@@ -773,17 +776,45 @@ public final class ProxyEntityFactory {
      */
     public static ClassFileTransformer installDefaultAttributesTransformer(Instrumentation inst, SymbolTable sym) {
         Objects.requireNonNull(inst, "inst");
-        MarrowBridge.DefaultAttributesWrapper previous = MarrowBridge.defaultAttributesWrapper;
+        Objects.requireNonNull(sym, "sym");
+        MarrowBridge.DefaultAttributesWrapper previous;
+        synchronized (STATE_LOCK) {
+            previous = (pendingDefaultAttributesWrapperClear
+                    && MarrowBridge.defaultAttributesWrapper == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER)
+                    ? pendingDefaultAttributesWrapperReplacement
+                    : MarrowBridge.defaultAttributesWrapper;
+            ensureDefaultAttributesBridgeCallbackLocked();
+        }
         ClassFileTransformer tx = createDefaultAttributesTransformer(sym);
         try {
             inst.addTransformer(tx, false);
         } catch (RuntimeException | Error e) {
-            if (MarrowBridge.defaultAttributesWrapper == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
-                MarrowBridge.setDefaultAttributesWrapper(previous);
-            }
+            restoreDefaultAttributesWrapper(previous);
             throw e;
         }
         return tx;
+    }
+
+    /**
+     * Clears the active {@link MarrowBridge} {@code DefaultAttributes} wrapper if owned by this
+     * factory. While any deferred {@link #registerEntitiesModern} call is in flight, removal waits
+     * until its registration and supplier handoff finish so no registered {@code EntityType} lacks
+     * its queued supplier.
+     */
+    public static void clearDefaultAttributesWrapper() {
+        restoreDefaultAttributesWrapper(null);
+    }
+
+    /**
+     * Replaces the active {@link MarrowBridge} {@code DefaultAttributes} wrapper with
+     * {@code replacement} if owned by this factory, deferring the update while any deferred
+     * {@link #registerEntitiesModern} call is in flight until its registration and supplier
+     * handoff finish.
+     */
+    public static void restoreDefaultAttributesWrapper(MarrowBridge.DefaultAttributesWrapper replacement) {
+        synchronized (STATE_LOCK) {
+            restoreDefaultAttributesWrapperLocked(replacement);
+        }
     }
 
     /**
@@ -1224,265 +1255,287 @@ public final class ProxyEntityFactory {
         synchronized (STATE_LOCK) {
             knownPatched = isPatchedAwaitingClinitLocked(defaultAttrsCls, isFinalSuppliers);
             deferAttributes = knownPatched
+                    && !pendingDefaultAttributesWrapperClear
                     && MarrowBridge.defaultAttributesWrapper == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER;
             knownWrapped = !knownPatched && isWrappedDefaultAttributesLocked(defaultAttrsCls);
-        }
-        if (!deferAttributes) {
-            if (knownPatched) {
-                recordDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED",
-                        "Skipping modern entity registration: DefaultAttributes bridge wrapper is inactive "
-                                + "before class initialization", null);
-                return EMPTY_ENTITIES;
-            }
-            if (!knownWrapped && !isAttributeBootstrapConfirmedBound(sym, builtInCls)) {
-                recordDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED",
-                        "Skipping modern entity registration: DefaultAttributes is not patched or wrapped "
-                                + "and BuiltInRegistries.ATTRIBUTE is not confirmed bound", null);
-                return EMPTY_ENTITIES;
-            }
-            if (!canUpdateStaticMapField(suppliersField, "DefaultAttributes.SUPPLIERS")) {
-                return EMPTY_ENTITIES;
+            if (deferAttributes) {
+                inFlightDeferredEntityRegistrations++;
             }
         }
-
-        IdParser idParser = resolveIdParser(sym, idCls, idMojang);
-        if (idParser == null) {
-            recordDiag("REG_ENT_MISSING_ID_PARSER",
-                    "Skipping modern entity registration: missing " + idMojang + " parser", null);
-            return EMPTY_ENTITIES;
-        }
-
-        RegistryTarget regTarget = resolveRegistryTarget(
-                sym, effectiveLoader, registryCls, entityTypeReg, idCls, idMojang, "ENTITY_TYPE", is26, is26);
-        if (regTarget == null) {
-            recordDiag("REG_ENT_MISSING_REG_METHOD",
-                    "Skipping modern entity registration: missing Registry.register or ResourceKey binding", null);
-            return EMPTY_ENTITIES;
-        }
-
-        Method mOf = resolveOptionalStaticMethod(
-                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "of", DESC_BUILDER_OF, factoryCls, categoryCls);
-        Method mSized = resolveOptionalInstanceMethod(
-                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "sized", DESC_BUILDER_SIZED, float.class, float.class);
-        Method mEyeHeight = resolveOptionalInstanceMethod(
-                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "eyeHeight", DESC_BUILDER_FLOAT, float.class);
-        Method mTracking = resolveOptionalInstanceMethod(
-                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "clientTrackingRange", DESC_BUILDER_INT, int.class);
-        Method mUpdate = resolveOptionalInstanceMethod(
-                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "updateInterval", DESC_BUILDER_INT, int.class);
-        Method mFireImmune = resolveOptionalInstanceMethod(
-                sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "fireImmune", DESC_BUILDER_NOARG);
-        Method mBuild = is26
-                ? resolveOptionalInstanceMethod(sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "build",
-                        DESC_BUILDER_BUILD_26, regTarget.resourceKeyCls)
-                : resolveOptionalInstanceMethod(sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "build",
-                        DESC_BUILDER_BUILD_121, String.class);
-        Method mCreateMobAttrs = resolveOptionalStaticMethod(
-                sym, mobCls, MOJANG_MOB, "createMobAttributes", DESC_CREATE_MOB_ATTRS);
-        Method mAttrBuild = resolveAttrBuilderBuildMethod(sym, attrBuilderCls);
-        if (mOf == null || mSized == null || mBuild == null || mCreateMobAttrs == null || mAttrBuild == null) {
-            recordDiag("REG_ENT_MISSING_BUILDER",
-                    "Skipping modern entity registration: missing builder or createMobAttributes method", null);
-            return EMPTY_ENTITIES;
-        }
-
-        Method factoryCreate = resolveEntityFactoryCreateMethod(sym, factoryCls, entityTypeCls, levelCls);
-        if (factoryCreate == null) {
-            recordDiag("REG_ENT_MISSING_FACTORY_SAM",
-                    "Skipping modern entity registration: missing EntityFactory abstract create method", null);
-            return EMPTY_ENTITIES;
-        }
-
-        final Class<?> proxyMobCls = getOrDefineModernProxyMob(
-                mcVersion, sym, effectiveLoader, mobCls, entityTypeCls, levelCls);
-        if (proxyMobCls == null) {
-            return EMPTY_ENTITIES;
-        }
-        final Constructor<?> proxyMobCtor;
+        boolean wrapperDeactivatedExternally = false;
         try {
-            proxyMobCtor = proxyMobCls.getConstructor(entityTypeCls, levelCls, int.class);
-        } catch (NoSuchMethodException e) {
-            recordDiag("REG_ENT_PROXY_CTOR_FAIL", "Missing ProxyMob 3-arg constructor", e);
-            return EMPTY_ENTITIES;
-        }
-
-        Method mAttrAdd = resolveAttrBuilderAddMethod(sym, attrBuilderCls);
-        if (mAttrAdd == null) {
-            recordDiag("REG_ENT_MISSING_ATTR_ADD",
-                    "AttributeSupplier$Builder.add absent; custom mob stats will keep vanilla defaults", null);
-        }
-        AttributeHolders attrHolders = (!deferAttributes && mAttrAdd != null)
-                ? resolveAttributeHolders(sym, effectiveLoader)
-                : AttributeHolders.EMPTY;
-
-        List<PendingEntity> pending = new ArrayList<PendingEntity>(defs.size());
-        Map<Object, Object> pendingAttrs = new LinkedHashMap<Object, Object>(defs.size());
-        Set<String> seenInBatch = new HashSet<String>();
-        for (int i = 0; i < defs.size(); i++) {
-            EntityDef def = defs.get(i);
-            if (def == null) {
-                continue;
-            }
-            String normId = normalizeResourceId(def.id);
-            if (normId == null || !seenInBatch.add(normId) || isEntityIdRegistered(normId)) {
-                if (normId == null) {
-                    recordDiag("REG_ENT_BAD_ID", "Skipping entity with invalid id: " + def.id, null);
-                }
-                continue;
-            }
-            Object category = resolveMobCategory(sym, categoryCls, def.spawnGroup);
-            if (category == null) {
-                recordDiag("REG_ENT_BAD_CATEGORY",
-                        "Skipping entity " + normId + ": unresolved MobCategory for group " + def.spawnGroup, null);
-                continue;
-            }
-            try {
-                Object idObj = idParser.parse(normId);
-                if (idObj == null) {
-                    recordDiag("REG_ENT_ID_PARSE_NULL", "Skipping entity " + normId + ": id parser returned null", null);
-                    continue;
-                }
-                if (regTarget.containsKey(idObj)) {
-                    continue;
-                }
-                Object factoryProxy = createEntityFactoryProxy(
-                        factoryCls, factoryCreate, proxyMobCtor, def.defId, effectiveLoader);
-                Object builder = mOf.invoke(null, factoryProxy, category);
-                if (builder == null) {
-                    recordDiag("REG_ENT_BUILDER_NULL", "Skipping entity " + normId + ": Builder.of returned null", null);
-                    continue;
-                }
-                builder = invokeFluent(mSized, builder, Float.valueOf(def.width), Float.valueOf(def.height));
-                if (mEyeHeight != null && def.eyeHeight > 0.0f) {
-                    builder = invokeFluent(mEyeHeight, builder, Float.valueOf(def.eyeHeight));
-                }
-                if (mTracking != null && def.trackingRange > 0) {
-                    builder = invokeFluent(mTracking, builder, Integer.valueOf(def.trackingRange));
-                }
-                if (mUpdate != null && def.updateInterval > 0) {
-                    builder = invokeFluent(mUpdate, builder, Integer.valueOf(def.updateInterval));
-                }
-                if (mFireImmune != null && (def.flags & ENT_FIRE_IMMUNE) != 0) {
-                    builder = invokeFluent(mFireImmune, builder);
-                }
-                Object resKey = is26 ? regTarget.createKey(idObj) : null;
-                if (is26 && resKey == null) {
-                    recordDiag("REG_ENT_KEY_NULL", "Skipping entity " + normId + ": ResourceKey.create returned null", null);
-                    continue;
-                }
-                Object built = is26 ? mBuild.invoke(builder, resKey) : mBuild.invoke(builder, normId);
-                if (built == null) {
-                    recordDiag("REG_ENT_BUILD_NULL", "Skipping entity " + normId + ": Builder.build returned null", null);
-                    continue;
-                }
-                Object supplier = null;
-                if (!deferAttributes) {
-                    supplier = buildEntityAttributes(
-                            mCreateMobAttrs, mAttrBuild, mAttrAdd,
-                            attrHolders.maxHp, attrHolders.speed, attrHolders.dmg, attrHolders.armor, def);
-                    if (supplier == null) {
-                        recordDiag("REG_ENT_ATTR_NULL",
-                                "Skipping entity " + normId + ": attribute supplier builder returned null", null);
-                        continue;
-                    }
-                }
-                Object registered = regTarget.register(idObj, resKey, built);
-                Object finalType = registered != null ? registered : built;
-                if (supplier != null) {
-                    pendingAttrs.put(finalType, supplier);
-                }
-                pending.add(new PendingEntity(def, normId, finalType, proxyMobCls, true));
-            } catch (InvocationTargetException e) {
-                rethrowIfError(e.getCause());
-                recordDiag("REG_ENT_INVOKE_FAIL", "Failed registering entity " + normId, e.getCause() != null ? e.getCause() : e);
-            } catch (ReflectiveOperationException | RuntimeException e) {
-                recordDiag("REG_ENT_FAIL", "Failed registering entity " + normId, e);
-            }
-        }
-
-        if (pending.isEmpty()) {
-            return EMPTY_ENTITIES;
-        }
-        if (deferAttributes) {
-            String defaultAttrsInternal = defaultAttrsCls.getName().replace('.', '/');
-            List<DeferredEntityAttributes> deferred =
-                    new ArrayList<DeferredEntityAttributes>(pending.size());
-            for (int i = 0; i < pending.size(); i++) {
-                PendingEntity pe = pending.get(i);
-                deferred.add(new DeferredEntityAttributes(
-                        pe.entityType, pe.def, pe.id, defaultAttrsInternal, suppliersField,
-                        sym, effectiveLoader, mCreateMobAttrs, mAttrBuild, mAttrAdd));
-            }
-            boolean queued;
-            boolean wrappedNow;
-            synchronized (STATE_LOCK) {
-                queued = shouldDeferDefaultAttributesLocked(defaultAttrsCls, isFinalSuppliers);
-                wrappedNow = !queued && isWrappedDefaultAttributesLocked(defaultAttrsCls);
-                if (queued) {
-                    for (int i = 0; i < deferred.size(); i++) {
-                        DeferredEntityAttributes item = deferred.get(i);
-                        if (!PENDING_DEFERRED_ATTRIBUTES.containsKey(item.entityType)) {
-                            PENDING_DEFERRED_ATTRIBUTES.put(item.entityType, item);
-                        }
-                    }
-                    recomputeHasPendingDeferredLocked();
-                }
-            }
-            if (!queued) {
-                if (!wrappedNow && !isAttributeBootstrapConfirmedBound(sym, builtInCls)) {
+            if (!deferAttributes) {
+                if (knownPatched) {
                     recordDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED",
-                            "Aborted entity publication: DefaultAttributes wrapper became inactive before "
-                                    + "initialization and BuiltInRegistries.ATTRIBUTE is not confirmed bound", null);
+                            "Skipping modern entity registration: DefaultAttributes bridge wrapper is inactive "
+                                    + "before class initialization", null);
                     return EMPTY_ENTITIES;
                 }
-                List<DeferredEntityAttributes> retryLater = null;
-                for (int i = 0; i < deferred.size(); i++) {
-                    DeferredEntityAttributes item = deferred.get(i);
-                    DeferredBuildOutcome outcome = buildDeferredSupplier(item);
-                    if (outcome.supplier != null) {
-                        pendingAttrs.put(item.entityType, outcome.supplier);
-                    } else if (outcome.retry) {
-                        item.awaitingExplicitFlush = true;
-                        if (retryLater == null) {
-                            retryLater = new ArrayList<DeferredEntityAttributes>();
-                        }
-                        retryLater.add(item);
-                    }
+                if (!knownWrapped && !isAttributeBootstrapConfirmedBound(sym, builtInCls)) {
+                    recordDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED",
+                            "Skipping modern entity registration: DefaultAttributes is not patched or wrapped "
+                                    + "and BuiltInRegistries.ATTRIBUTE is not confirmed bound", null);
+                    return EMPTY_ENTITIES;
                 }
-                if (!pendingAttrs.isEmpty()) {
-                    MapPutResult putRes = putStaticMapEntries(
-                            suppliersField, pendingAttrs, "DefaultAttributes.SUPPLIERS");
-                    if (!putRes.ok) {
-                        recordDiag("REG_ENT_SUPPLIERS_UPDATE_FAIL",
-                                "Aborted entity publication: DefaultAttributes.SUPPLIERS could not be updated", null);
-                        return EMPTY_ENTITIES;
-                    }
-                }
-                if (retryLater != null && !retryLater.isEmpty()) {
-                    requeueDeferred(retryLater);
+                if (!canUpdateStaticMapField(suppliersField, "DefaultAttributes.SUPPLIERS")) {
+                    return EMPTY_ENTITIES;
                 }
             }
-        } else {
-            MapPutResult putRes = putStaticMapEntries(suppliersField, pendingAttrs, "DefaultAttributes.SUPPLIERS");
-            if (!putRes.ok) {
-                recordDiag("REG_ENT_SUPPLIERS_UPDATE_FAIL",
-                        "Aborted entity publication: DefaultAttributes.SUPPLIERS could not be updated", null);
+
+            IdParser idParser = resolveIdParser(sym, idCls, idMojang);
+            if (idParser == null) {
+                recordDiag("REG_ENT_MISSING_ID_PARSER",
+                        "Skipping modern entity registration: missing " + idMojang + " parser", null);
                 return EMPTY_ENTITIES;
             }
-        }
 
-        RegisteredEntity[] out = new RegisteredEntity[pending.size()];
-        synchronized (STATE_LOCK) {
-            for (int i = 0; i < pending.size(); i++) {
-                PendingEntity pe = pending.get(i);
-                RegisteredEntity re = new RegisteredEntity(
-                        pe.def, pe.id, pe.entityType, pe.proxyClass, -1, pe.hasSupplier);
-                out[i] = re;
-                REGISTERED_ENTITIES_BY_ID.put(re.id, re);
-                REGISTERED_ENTITIES_BY_TYPE.put(re.entityType, re.def);
+            RegistryTarget regTarget = resolveRegistryTarget(
+                    sym, effectiveLoader, registryCls, entityTypeReg, idCls, idMojang, "ENTITY_TYPE", is26, is26);
+            if (regTarget == null) {
+                recordDiag("REG_ENT_MISSING_REG_METHOD",
+                        "Skipping modern entity registration: missing Registry.register or ResourceKey binding", null);
+                return EMPTY_ENTITIES;
+            }
+
+            Method mOf = resolveOptionalStaticMethod(
+                    sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "of", DESC_BUILDER_OF, factoryCls, categoryCls);
+            Method mSized = resolveOptionalInstanceMethod(
+                    sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "sized", DESC_BUILDER_SIZED, float.class, float.class);
+            Method mEyeHeight = resolveOptionalInstanceMethod(
+                    sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "eyeHeight", DESC_BUILDER_FLOAT, float.class);
+            Method mTracking = resolveOptionalInstanceMethod(
+                    sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "clientTrackingRange", DESC_BUILDER_INT, int.class);
+            Method mUpdate = resolveOptionalInstanceMethod(
+                    sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "updateInterval", DESC_BUILDER_INT, int.class);
+            Method mFireImmune = resolveOptionalInstanceMethod(
+                    sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "fireImmune", DESC_BUILDER_NOARG);
+            Method mBuild = is26
+                    ? resolveOptionalInstanceMethod(sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "build",
+                            DESC_BUILDER_BUILD_26, regTarget.resourceKeyCls)
+                    : resolveOptionalInstanceMethod(sym, builderCls, MOJANG_ENTITY_TYPE_BUILDER, "build",
+                            DESC_BUILDER_BUILD_121, String.class);
+            Method mCreateMobAttrs = resolveOptionalStaticMethod(
+                    sym, mobCls, MOJANG_MOB, "createMobAttributes", DESC_CREATE_MOB_ATTRS);
+            Method mAttrBuild = resolveAttrBuilderBuildMethod(sym, attrBuilderCls);
+            if (mOf == null || mSized == null || mBuild == null || mCreateMobAttrs == null || mAttrBuild == null) {
+                recordDiag("REG_ENT_MISSING_BUILDER",
+                        "Skipping modern entity registration: missing builder or createMobAttributes method", null);
+                return EMPTY_ENTITIES;
+            }
+
+            Method factoryCreate = resolveEntityFactoryCreateMethod(sym, factoryCls, entityTypeCls, levelCls);
+            if (factoryCreate == null) {
+                recordDiag("REG_ENT_MISSING_FACTORY_SAM",
+                        "Skipping modern entity registration: missing EntityFactory abstract create method", null);
+                return EMPTY_ENTITIES;
+            }
+
+            final Class<?> proxyMobCls = getOrDefineModernProxyMob(
+                    mcVersion, sym, effectiveLoader, mobCls, entityTypeCls, levelCls);
+            if (proxyMobCls == null) {
+                return EMPTY_ENTITIES;
+            }
+            final Constructor<?> proxyMobCtor;
+            try {
+                proxyMobCtor = proxyMobCls.getConstructor(entityTypeCls, levelCls, int.class);
+            } catch (NoSuchMethodException e) {
+                recordDiag("REG_ENT_PROXY_CTOR_FAIL", "Missing ProxyMob 3-arg constructor", e);
+                return EMPTY_ENTITIES;
+            }
+
+            Method mAttrAdd = resolveAttrBuilderAddMethod(sym, attrBuilderCls);
+            if (mAttrAdd == null) {
+                recordDiag("REG_ENT_MISSING_ATTR_ADD",
+                        "AttributeSupplier$Builder.add absent; custom mob stats will keep vanilla defaults", null);
+            }
+            AttributeHolders attrHolders = (!deferAttributes && mAttrAdd != null)
+                    ? resolveAttributeHolders(sym, effectiveLoader)
+                    : AttributeHolders.EMPTY;
+
+            List<PendingEntity> pending = new ArrayList<PendingEntity>(defs.size());
+            Map<Object, Object> pendingAttrs = new LinkedHashMap<Object, Object>(defs.size());
+            Set<String> seenInBatch = new HashSet<String>();
+            for (int i = 0; i < defs.size(); i++) {
+                EntityDef def = defs.get(i);
+                if (def == null) {
+                    continue;
+                }
+                String normId = normalizeResourceId(def.id);
+                if (normId == null || !seenInBatch.add(normId) || isEntityIdRegistered(normId)) {
+                    if (normId == null) {
+                        recordDiag("REG_ENT_BAD_ID", "Skipping entity with invalid id: " + def.id, null);
+                    }
+                    continue;
+                }
+                Object category = resolveMobCategory(sym, categoryCls, def.spawnGroup);
+                if (category == null) {
+                    recordDiag("REG_ENT_BAD_CATEGORY",
+                            "Skipping entity " + normId + ": unresolved MobCategory for group " + def.spawnGroup, null);
+                    continue;
+                }
+                try {
+                    Object idObj = idParser.parse(normId);
+                    if (idObj == null) {
+                        recordDiag("REG_ENT_ID_PARSE_NULL", "Skipping entity " + normId + ": id parser returned null", null);
+                        continue;
+                    }
+                    if (regTarget.containsKey(idObj)) {
+                        continue;
+                    }
+                    Object factoryProxy = createEntityFactoryProxy(
+                            factoryCls, factoryCreate, proxyMobCtor, def.defId, effectiveLoader);
+                    Object builder = mOf.invoke(null, factoryProxy, category);
+                    if (builder == null) {
+                        recordDiag("REG_ENT_BUILDER_NULL", "Skipping entity " + normId + ": Builder.of returned null", null);
+                        continue;
+                    }
+                    builder = invokeFluent(mSized, builder, Float.valueOf(def.width), Float.valueOf(def.height));
+                    if (mEyeHeight != null && def.eyeHeight > 0.0f) {
+                        builder = invokeFluent(mEyeHeight, builder, Float.valueOf(def.eyeHeight));
+                    }
+                    if (mTracking != null && def.trackingRange > 0) {
+                        builder = invokeFluent(mTracking, builder, Integer.valueOf(def.trackingRange));
+                    }
+                    if (mUpdate != null && def.updateInterval > 0) {
+                        builder = invokeFluent(mUpdate, builder, Integer.valueOf(def.updateInterval));
+                    }
+                    if (mFireImmune != null && (def.flags & ENT_FIRE_IMMUNE) != 0) {
+                        builder = invokeFluent(mFireImmune, builder);
+                    }
+                    Object resKey = is26 ? regTarget.createKey(idObj) : null;
+                    if (is26 && resKey == null) {
+                        recordDiag("REG_ENT_KEY_NULL", "Skipping entity " + normId + ": ResourceKey.create returned null", null);
+                        continue;
+                    }
+                    Object built = is26 ? mBuild.invoke(builder, resKey) : mBuild.invoke(builder, normId);
+                    if (built == null) {
+                        recordDiag("REG_ENT_BUILD_NULL", "Skipping entity " + normId + ": Builder.build returned null", null);
+                        continue;
+                    }
+                    Object supplier = null;
+                    if (!deferAttributes) {
+                        supplier = buildEntityAttributes(
+                                mCreateMobAttrs, mAttrBuild, mAttrAdd,
+                                attrHolders.maxHp, attrHolders.speed, attrHolders.dmg, attrHolders.armor, def);
+                        if (supplier == null) {
+                            recordDiag("REG_ENT_ATTR_NULL",
+                                    "Skipping entity " + normId + ": attribute supplier builder returned null", null);
+                            continue;
+                        }
+                    }
+                    Object registered = regTarget.register(idObj, resKey, built);
+                    Object finalType = registered != null ? registered : built;
+                    if (supplier != null) {
+                        pendingAttrs.put(finalType, supplier);
+                    }
+                    pending.add(new PendingEntity(def, normId, finalType, proxyMobCls, true));
+                } catch (InvocationTargetException e) {
+                    rethrowIfError(e.getCause());
+                    recordDiag("REG_ENT_INVOKE_FAIL", "Failed registering entity " + normId, e.getCause() != null ? e.getCause() : e);
+                } catch (ReflectiveOperationException | RuntimeException e) {
+                    recordDiag("REG_ENT_FAIL", "Failed registering entity " + normId, e);
+                }
+            }
+
+            if (pending.isEmpty()) {
+                return EMPTY_ENTITIES;
+            }
+            if (deferAttributes) {
+                String defaultAttrsInternal = defaultAttrsCls.getName().replace('.', '/');
+                List<DeferredEntityAttributes> deferred =
+                        new ArrayList<DeferredEntityAttributes>(pending.size());
+                for (int i = 0; i < pending.size(); i++) {
+                    PendingEntity pe = pending.get(i);
+                    deferred.add(new DeferredEntityAttributes(
+                            pe.entityType, pe.def, pe.id, defaultAttrsInternal, suppliersField,
+                            sym, effectiveLoader, mCreateMobAttrs, mAttrBuild, mAttrAdd));
+                }
+                boolean queued;
+                boolean wrappedNow;
+                synchronized (STATE_LOCK) {
+                    boolean patchedNow = isPatchedAwaitingClinitLocked(defaultAttrsCls, isFinalSuppliers);
+                    boolean wrapperActive =
+                            MarrowBridge.defaultAttributesWrapper == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER;
+                    queued = patchedNow;
+                    wrapperDeactivatedExternally = patchedNow && !wrapperActive;
+                    wrappedNow = !patchedNow && isWrappedDefaultAttributesLocked(defaultAttrsCls);
+                    if (queued) {
+                        for (int i = 0; i < deferred.size(); i++) {
+                            DeferredEntityAttributes item = deferred.get(i);
+                            if (!PENDING_DEFERRED_ATTRIBUTES.containsKey(item.entityType)) {
+                                PENDING_DEFERRED_ATTRIBUTES.put(item.entityType, item);
+                            }
+                        }
+                        recomputeHasPendingDeferredLocked();
+                    }
+                }
+                if (queued) {
+                    if (wrapperDeactivatedExternally) {
+                        recordDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED",
+                                "DefaultAttributes wrapper was cleared externally mid-registration; "
+                                        + "kept deferred suppliers queued without initializing DefaultAttributes", null);
+                    }
+                } else {
+                    if (!wrappedNow && !isAttributeBootstrapConfirmedBound(sym, builtInCls)) {
+                        recordDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED",
+                                "Aborted entity publication: DefaultAttributes wrapper became inactive before "
+                                        + "initialization and BuiltInRegistries.ATTRIBUTE is not confirmed bound", null);
+                        return EMPTY_ENTITIES;
+                    }
+                    List<DeferredEntityAttributes> retryLater = null;
+                    for (int i = 0; i < deferred.size(); i++) {
+                        DeferredEntityAttributes item = deferred.get(i);
+                        DeferredBuildOutcome outcome = buildDeferredSupplier(item);
+                        if (outcome.supplier != null) {
+                            pendingAttrs.put(item.entityType, outcome.supplier);
+                        } else if (outcome.retry) {
+                            item.awaitingExplicitFlush = true;
+                            if (retryLater == null) {
+                                retryLater = new ArrayList<DeferredEntityAttributes>();
+                            }
+                            retryLater.add(item);
+                        }
+                    }
+                    if (!pendingAttrs.isEmpty()) {
+                        MapPutResult putRes = putStaticMapEntries(
+                                suppliersField, pendingAttrs, "DefaultAttributes.SUPPLIERS");
+                        if (!putRes.ok) {
+                            recordDiag("REG_ENT_SUPPLIERS_UPDATE_FAIL",
+                                    "Aborted entity publication: DefaultAttributes.SUPPLIERS could not be updated", null);
+                            return EMPTY_ENTITIES;
+                        }
+                    }
+                    if (retryLater != null && !retryLater.isEmpty()) {
+                        requeueDeferred(retryLater);
+                    }
+                }
+            } else {
+                MapPutResult putRes = putStaticMapEntries(suppliersField, pendingAttrs, "DefaultAttributes.SUPPLIERS");
+                if (!putRes.ok) {
+                    recordDiag("REG_ENT_SUPPLIERS_UPDATE_FAIL",
+                            "Aborted entity publication: DefaultAttributes.SUPPLIERS could not be updated", null);
+                    return EMPTY_ENTITIES;
+                }
+            }
+
+            RegisteredEntity[] out = new RegisteredEntity[pending.size()];
+            synchronized (STATE_LOCK) {
+                for (int i = 0; i < pending.size(); i++) {
+                    PendingEntity pe = pending.get(i);
+                    RegisteredEntity re = new RegisteredEntity(
+                            pe.def, pe.id, pe.entityType, pe.proxyClass, -1,
+                            pe.hasSupplier && !wrapperDeactivatedExternally);
+                    out[i] = re;
+                    REGISTERED_ENTITIES_BY_ID.put(re.id, re);
+                    REGISTERED_ENTITIES_BY_TYPE.put(re.entityType, re.def);
+                }
+            }
+            return out;
+        } finally {
+            if (deferAttributes) {
+                releaseInFlightDeferredRegistration();
             }
         }
-        return out;
     }
 
     /**
@@ -1896,9 +1949,7 @@ public final class ProxyEntityFactory {
             nextEntityId17 = ENTITY_17_MIN_ID;
             nextUniqueMobSuffix17 = 0;
             nextEffectWireIndex = 0;
-        }
-        if (MarrowBridge.defaultAttributesWrapper == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
-            MarrowBridge.setDefaultAttributesWrapper(null);
+            restoreDefaultAttributesWrapperLocked(null);
         }
     }
 
@@ -4377,14 +4428,6 @@ public final class ProxyEntityFactory {
         return isFinalSuppliers && PATCHED_DIRECT_NAMES_AWAITING_CLINIT.contains(internal);
     }
 
-    private static boolean shouldDeferDefaultAttributesLocked(
-            Class<?> defaultAttrsCls, boolean isFinalSuppliers) {
-        if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
-            return false;
-        }
-        return isPatchedAwaitingClinitLocked(defaultAttrsCls, isFinalSuppliers);
-    }
-
     private static boolean isWrappedDefaultAttributesLocked(Class<?> defaultAttrsCls) {
         return defaultAttrsCls != null && Boolean.TRUE.equals(WRAPPED_DEFAULT_ATTRIBUTES_CLASSES.get(defaultAttrsCls));
     }
@@ -4656,7 +4699,54 @@ public final class ProxyEntityFactory {
     }
 
     private static void ensureDefaultAttributesBridgeCallback() {
+        synchronized (STATE_LOCK) {
+            ensureDefaultAttributesBridgeCallbackLocked();
+        }
+    }
+
+    private static void ensureDefaultAttributesBridgeCallbackLocked() {
+        pendingDefaultAttributesWrapperClear = false;
+        pendingDefaultAttributesWrapperReplacement = null;
         MarrowBridge.setDefaultAttributesWrapper(DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER);
+    }
+
+    private static void restoreDefaultAttributesWrapperLocked(
+            MarrowBridge.DefaultAttributesWrapper replacement) {
+        if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+            pendingDefaultAttributesWrapperClear = false;
+            pendingDefaultAttributesWrapperReplacement = null;
+            return;
+        }
+        if (inFlightDeferredEntityRegistrations > 0) {
+            if (replacement == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+                pendingDefaultAttributesWrapperClear = false;
+                pendingDefaultAttributesWrapperReplacement = null;
+            } else {
+                pendingDefaultAttributesWrapperClear = true;
+                pendingDefaultAttributesWrapperReplacement = replacement;
+            }
+            return;
+        }
+        pendingDefaultAttributesWrapperClear = false;
+        pendingDefaultAttributesWrapperReplacement = null;
+        MarrowBridge.setDefaultAttributesWrapper(replacement);
+    }
+
+    private static void releaseInFlightDeferredRegistration() {
+        synchronized (STATE_LOCK) {
+            if (inFlightDeferredEntityRegistrations > 0) {
+                inFlightDeferredEntityRegistrations--;
+            }
+            if (inFlightDeferredEntityRegistrations == 0 && pendingDefaultAttributesWrapperClear) {
+                MarrowBridge.DefaultAttributesWrapper replacement =
+                        pendingDefaultAttributesWrapperReplacement;
+                pendingDefaultAttributesWrapperClear = false;
+                pendingDefaultAttributesWrapperReplacement = null;
+                if (MarrowBridge.defaultAttributesWrapper == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+                    MarrowBridge.setDefaultAttributesWrapper(replacement);
+                }
+            }
+        }
     }
 
     private static boolean hasDefaultAttributesSymbols(SymbolTable sym) {
