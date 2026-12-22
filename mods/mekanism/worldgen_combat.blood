@@ -1110,3 +1110,489 @@ pub fn step_robit_follow(
         teleported: false
     }
 }
+
+// ---------------------------------------------------------------------------
+// 4. Geiger Counter & Dosimeter live Sievert/h readouts
+// ---------------------------------------------------------------------------
+
+/// Micro-Sieverts per milli-Sievert (`1,000`).
+pub const RAD_USV_PER_MSV: i64 = 1_000i64
+
+/// Micro-Sieverts per Sievert (`1,000,000`).
+pub const RAD_USV_PER_SV: i64 = 1_000_000i64
+
+/// Nano-Sieverts per micro-Sievert (`1,000`).
+pub const RAD_NSV_PER_USV: i64 = 1_000i64
+
+/// Qualitative radiation hazard band shown by Geiger Counter and Dosimeter readouts.
+@derive(Copy, Eq)
+pub enum RadiationSeverity {
+    /// Background level (`< 10 uSv/h` or `< 100 uSv` dose).
+    Safe
+    /// Elevated exposure (`10..1,000 uSv/h` or `100 uSv..100 mSv` dose).
+    Elevated
+    /// Hazardous exposure (`1..100 mSv/h` or `100 mSv..1 Sv` dose).
+    Danger
+    /// Lethal/extreme exposure (`>= 100 mSv/h` or `>= 1 Sv` dose).
+    Extreme
+}
+
+/// Live ambient radiation reading returned by `geiger_read_chunk` / `geiger_read_at`.
+pub struct GeigerReading {
+    /// Ambient chunk radiation rate in micro-Sieverts per hour (`uSv/h`).
+    pub usv_per_hr: i64
+    /// Ambient chunk radiation rate in Sieverts per hour (`Sv/h`).
+    pub sv_per_hr: f64
+    /// Qualitative hazard severity tier.
+    pub severity: RadiationSeverity
+    /// Recommended Geiger click interval in server ticks (`0` = silent).
+    pub click_interval_ticks: u32
+    /// Human-readable ASCII readout (for example `"0.00 uSv/h"`, `"12.50 mSv/h"`, `"1.50 Sv/h"`).
+    pub formatted: str
+}
+
+/// Live cumulative entity dose reading returned by `dosimeter_read_entity`.
+pub struct DosimeterReading {
+    /// Accumulated entity radiation dose in nano-Sieverts (`nSv`).
+    pub dose_nsv: i64
+    /// Accumulated entity radiation dose in Sieverts (`Sv`).
+    pub dose_sv: f64
+    /// Qualitative hazard severity tier.
+    pub severity: RadiationSeverity
+    /// Human-readable ASCII readout (for example `"0 nSv"`, `"4.20 uSv"`, `"1.25 mSv"`).
+    pub formatted: str
+}
+
+priv fn mwc_push_u64_dec(mut b: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        b.push_byte('0')
+        return
+    }
+    let tmp: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let cur: u64 = v
+    while cur > 0u64 && n < 20u64 {
+        tmp[n] = 48u8 + (cur % 10u64).to_u8()
+        cur = cur / 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        b.push_byte(tmp[n])
+    }
+}
+
+priv fn mwc_fmt_fixed2_unit(val_x100: u64, unit: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    let whole: u64 = val_x100 / 100u64
+    let frac: u64 = val_x100 % 100u64
+    mwc_push_u64_dec(mut b, whole)
+    b.push_byte('.')
+    b.push_byte(48u8 + (frac / 10u64).to_u8())
+    b.push_byte(48u8 + (frac % 10u64).to_u8())
+    b.push_byte(' ')
+    b.push_bytes(unit)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Classifies an ambient radiation rate (`uSv/h`) into a `RadiationSeverity` band.
+pub fn radiation_severity_from_rate(usv_per_hr: i64) -> RadiationSeverity {
+    if usv_per_hr < 10i64 {
+        .Safe
+    } else if usv_per_hr < 1_000i64 {
+        .Elevated
+    } else if usv_per_hr < 100_000i64 {
+        .Danger
+    } else {
+        .Extreme
+    }
+}
+
+/// Classifies a cumulative dose (`nSv`) into a `RadiationSeverity` band.
+pub fn radiation_severity_from_dose(dose_nsv: i64) -> RadiationSeverity {
+    if dose_nsv < 100_000i64 {
+        .Safe
+    } else if dose_nsv < 100_000_000i64 {
+        .Elevated
+    } else if dose_nsv < 1_000_000_000i64 {
+        .Danger
+    } else {
+        .Extreme
+    }
+}
+
+/// Formats an ambient radiation rate in `uSv/h` into a compact ASCII string with SI unit.
+pub fn format_radiation_rate(usv_per_hr: i64) -> str {
+    let clean: u64 = if usv_per_hr <= 0i64 { 0u64 } else { usv_per_hr.to_u64() }
+    if clean < 1_000u64 {
+        mwc_fmt_fixed2_unit(clean * 100u64, "uSv/h")
+    } else if clean < 1_000_000u64 {
+        mwc_fmt_fixed2_unit(clean / 10u64, "mSv/h")
+    } else {
+        mwc_fmt_fixed2_unit(clean / 10_000u64, "Sv/h")
+    }
+}
+
+/// Formats a cumulative radiation dose in `nSv` into a compact ASCII string with SI unit.
+pub fn format_radiation_dose(dose_nsv: i64) -> str {
+    let clean: u64 = if dose_nsv <= 0i64 { 0u64 } else { dose_nsv.to_u64() }
+    if clean < 1_000u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        mwc_push_u64_dec(mut b, clean)
+        b.push_bytes(" nSv")
+        std.text.from_utf8_lossy(b.view_of())
+    } else if clean < 1_000_000u64 {
+        mwc_fmt_fixed2_unit(clean / 10u64, "uSv")
+    } else if clean < 1_000_000_000u64 {
+        mwc_fmt_fixed2_unit(clean / 10_000u64, "mSv")
+    } else {
+        mwc_fmt_fixed2_unit(clean / 10_000_000u64, "Sv")
+    }
+}
+
+/// Reads the live ambient radiation level for chunk `(dim, cx, cz)` from `field`.
+pub fn geiger_read_chunk(field: thermo.RadiationField, dim: i32, cx: i32, cz: i32) -> GeigerReading {
+    let raw: i64 = thermo.RadiationField.get_chunk(field, dim, cx, cz)
+    let usv: i64 = if raw < 0i64 { 0i64 } else { raw }
+    let sev: RadiationSeverity = radiation_severity_from_rate(usv)
+    let interval: u32 = if usv == 0i64 {
+        0u32
+    } else if usv < 10i64 {
+        40u32
+    } else if usv < 1_000i64 {
+        16u32
+    } else if usv < 100_000i64 {
+        6u32
+    } else {
+        2u32
+    }
+    GeigerReading {
+        usv_per_hr: usv
+        sv_per_hr: usv.to_f64() / RAD_USV_PER_SV.to_f64()
+        severity: sev
+        click_interval_ticks: interval
+        formatted: format_radiation_rate(usv)
+    }
+}
+
+/// Reads the live ambient radiation level at world block coordinates `(dim, block_x, block_z)`.
+pub fn geiger_read_at(field: thermo.RadiationField, dim: i32, block_x: i32, block_z: i32) -> GeigerReading {
+    geiger_read_chunk(field, dim, graph.block_to_chunk(block_x), graph.block_to_chunk(block_z))
+}
+
+/// Reads the live accumulated radiation dose for `entity_id` from `field`.
+pub fn dosimeter_read_entity(field: thermo.RadiationField, entity_id: u64) -> DosimeterReading {
+    let raw: i64 = thermo.RadiationField.entity_dose(field, entity_id)
+    let nsv: i64 = if raw < 0i64 { 0i64 } else { raw }
+    DosimeterReading {
+        dose_nsv: nsv
+        dose_sv: nsv.to_f64() / 1_000_000_000.0f64
+        severity: radiation_severity_from_dose(nsv)
+        formatted: format_radiation_dose(nsv)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Five-ore HOOK_CHUNK_GEN vein specs & chunk decorator
+// ---------------------------------------------------------------------------
+
+/// The 5 canonical Mekanism Overworld ore minerals (`Tin`, `Osmium`, `Uranium`, `Fluorite`, `Lead`).
+@derive(Copy, Eq)
+pub enum MekOreKind {
+    /// Tin ore (`mekanism:tin_ore` / `deepslate_tin_ore`).
+    Tin
+    /// Osmium ore (`mekanism:osmium_ore` / `deepslate_osmium_ore`).
+    Osmium
+    /// Uranium ore (`mekanism:uranium_ore` / `deepslate_uranium_ore`).
+    Uranium
+    /// Fluorite ore (`mekanism:fluorite_ore` / `deepslate_fluorite_ore`).
+    Fluorite
+    /// Lead ore (`mekanism:lead_ore` / `deepslate_lead_ore`).
+    Lead
+}
+
+/// Summary vein specification for one of the 5 canonical Mekanism ores.
+@derive(Copy, Eq)
+pub struct MekOreVeinSpec {
+    /// Ore mineral kind.
+    pub ore: MekOreKind
+    /// Compact stone-host ore ID (`MEK_ORE_*`).
+    pub stone_ore_id: u16
+    /// Compact deepslate-host ore ID (`MEK_ORE_DEEPSLATE_*`).
+    pub deepslate_ore_id: u16
+    /// Inclusive effective minimum Overworld Y coordinate.
+    pub min_y: i32
+    /// Inclusive effective maximum Overworld Y coordinate.
+    pub max_y: i32
+    /// Maximum vein size in blocks across the ore's generation bands.
+    pub max_vein_size: u8
+    /// Total placement tries per chunk across the ore's generation bands.
+    pub total_count_per_chunk: u8
+    /// Primary distribution shape.
+    pub shape: MekOreShape
+}
+
+/// Exact number of Mekanism mineral ore families (`5`).
+pub const MEK_FIVE_ORE_COUNT: u64 = 5u64
+
+/// Canonical 5-ore Overworld vein specification table (`Tin`, `Osmium`, `Uranium`, `Fluorite`, `Lead`).
+pub const MEK_FIVE_ORE_SPECS: [MekOreVeinSpec; 5] = [
+    MekOreVeinSpec {
+        ore: .Tin
+        stone_ore_id: MEK_ORE_TIN
+        deepslate_ore_id: MEK_ORE_DEEPSLATE_TIN
+        min_y: -32i32
+        max_y: 94i32
+        max_vein_size: 9u8
+        total_count_per_chunk: 26u8
+        shape: .Trapezoid
+    },
+    MekOreVeinSpec {
+        ore: .Osmium
+        stone_ore_id: MEK_ORE_OSMIUM
+        deepslate_ore_id: MEK_ORE_DEEPSLATE_OSMIUM
+        min_y: -64i32
+        max_y: 319i32
+        max_vein_size: 9u8
+        total_count_per_chunk: 79u8
+        shape: .Trapezoid
+    },
+    MekOreVeinSpec {
+        ore: .Uranium
+        stone_ore_id: MEK_ORE_URANIUM
+        deepslate_ore_id: MEK_ORE_DEEPSLATE_URANIUM
+        min_y: -64i32
+        max_y: 8i32
+        max_vein_size: 9u8
+        total_count_per_chunk: 11u8
+        shape: .Trapezoid
+    },
+    MekOreVeinSpec {
+        ore: .Fluorite
+        stone_ore_id: MEK_ORE_FLUORITE
+        deepslate_ore_id: MEK_ORE_DEEPSLATE_FLUORITE
+        min_y: -64i32
+        max_y: 23i32
+        max_vein_size: 13u8
+        total_count_per_chunk: 8u8
+        shape: .Trapezoid
+    },
+    MekOreVeinSpec {
+        ore: .Lead
+        stone_ore_id: MEK_ORE_LEAD
+        deepslate_ore_id: MEK_ORE_DEEPSLATE_LEAD
+        min_y: -40i32
+        max_y: 64i32
+        max_vein_size: 9u8
+        total_count_per_chunk: 8u8
+        shape: .Trapezoid
+    },
+]
+
+/// Single ore block emitted by `mek_chunk_gen_veins` for chunk decoration.
+@derive(Copy, Eq)
+pub struct MekOrePlacementBlock {
+    /// World X coordinate (within `[cx*16, cx*16 + 15]`).
+    pub x: i32
+    /// World Y coordinate (within `[MEK_WORLD_MIN_Y, MEK_WORLD_MAX_Y]`).
+    pub y: i32
+    /// World Z coordinate (within `[cz*16, cz*16 + 15]`).
+    pub z: i32
+    /// Compact ore ID (`MEK_ORE_*`).
+    pub ore_id: u16
+    /// Air-exposure discard chance in basis points (`0..=10000`).
+    pub discard_air_bps: u16
+}
+
+/// Maps a compact `MEK_ORE_*` ID to its deterministic `BLK_ID_*` state ID (`0` if invalid/none).
+pub fn mek_ore_block_state_id(ore_id: u16) -> u32 {
+    if ore_id == MEK_ORE_OSMIUM { BLK_ID_OSMIUM_ORE }
+    else if ore_id == MEK_ORE_DEEPSLATE_OSMIUM { BLK_ID_DEEPSLATE_OSMIUM_ORE }
+    else if ore_id == MEK_ORE_TIN { BLK_ID_TIN_ORE }
+    else if ore_id == MEK_ORE_DEEPSLATE_TIN { BLK_ID_DEEPSLATE_TIN_ORE }
+    else if ore_id == MEK_ORE_LEAD { BLK_ID_LEAD_ORE }
+    else if ore_id == MEK_ORE_DEEPSLATE_LEAD { BLK_ID_DEEPSLATE_LEAD_ORE }
+    else if ore_id == MEK_ORE_URANIUM { BLK_ID_URANIUM_ORE }
+    else if ore_id == MEK_ORE_DEEPSLATE_URANIUM { BLK_ID_DEEPSLATE_URANIUM_ORE }
+    else if ore_id == MEK_ORE_FLUORITE { BLK_ID_FLUORITE_ORE }
+    else if ore_id == MEK_ORE_DEEPSLATE_FLUORITE { BLK_ID_DEEPSLATE_FLUORITE_ORE }
+    else if ore_id == MEK_ORE_SALT { BLK_ID_BLOCK_SALT }
+    else { 0u32 }
+}
+
+/// Converts `ore_id` between its stone and deepslate variants to match the actual host rock block.
+pub fn mek_ore_replace_host(ore_id: u16, is_deepslate_host: bool) -> u16 {
+    if ore_id == MEK_ORE_OSMIUM || ore_id == MEK_ORE_DEEPSLATE_OSMIUM {
+        if is_deepslate_host { MEK_ORE_DEEPSLATE_OSMIUM } else { MEK_ORE_OSMIUM }
+    } else if ore_id == MEK_ORE_TIN || ore_id == MEK_ORE_DEEPSLATE_TIN {
+        if is_deepslate_host { MEK_ORE_DEEPSLATE_TIN } else { MEK_ORE_TIN }
+    } else if ore_id == MEK_ORE_LEAD || ore_id == MEK_ORE_DEEPSLATE_LEAD {
+        if is_deepslate_host { MEK_ORE_DEEPSLATE_LEAD } else { MEK_ORE_LEAD }
+    } else if ore_id == MEK_ORE_URANIUM || ore_id == MEK_ORE_DEEPSLATE_URANIUM {
+        if is_deepslate_host { MEK_ORE_DEEPSLATE_URANIUM } else { MEK_ORE_URANIUM }
+    } else if ore_id == MEK_ORE_FLUORITE || ore_id == MEK_ORE_DEEPSLATE_FLUORITE {
+        if is_deepslate_host { MEK_ORE_DEEPSLATE_FLUORITE } else { MEK_ORE_FLUORITE }
+    } else {
+        ore_id
+    }
+}
+
+/// Returns the `MekOreVeinSpec` for `ore`.
+pub fn mek_five_ore_spec(ore: MekOreKind) -> MekOreVeinSpec {
+    match ore {
+        .Tin => MEK_FIVE_ORE_SPECS[0u64],
+        .Osmium => MEK_FIVE_ORE_SPECS[1u64],
+        .Uranium => MEK_FIVE_ORE_SPECS[2u64],
+        .Fluorite => MEK_FIVE_ORE_SPECS[3u64],
+        .Lead => MEK_FIVE_ORE_SPECS[4u64],
+    }
+}
+
+/// Deterministically emits all 5-ore vein placements falling inside chunk `(cx, cz)` for Overworld (`dim == 0`).
+///
+/// Uses anchor-driven iteration over the 10 ore vein bands of `MEK_ORE_RULES` (Tin, Osmium, Lead,
+/// Uranium, Fluorite) including 1-block neighbor overlap so veins stay seamless across chunk borders.
+/// Returns the number of entries appended to `out`.
+pub fn mek_chunk_gen_veins(
+    seed: u64,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    mut out: Vec<MekOrePlacementBlock>,
+) -> u32 {
+    if dim != 0i32 {
+        return 0u32
+    }
+    let min_wx: i32 = cx * 16i32
+    let max_wx: i32 = min_wx + 15i32
+    let min_wz: i32 = cz * 16i32
+    let max_wz: i32 = min_wz + 15i32
+    let added: u32 = 0u32
+    let ri: u64 = 0u64
+    while ri < MEK_ORE_RULE_COUNT {
+        let rule: MekOreRule = MEK_ORE_RULES[ri]
+        if rule.placement is .Vein && rule.tries_per_chunk > 0u8 {
+            let ncx: i64 = cx.to_i64() - 1i64
+            while ncx <= cx.to_i64() + 1i64 {
+                let ncz: i64 = cz.to_i64() - 1i64
+                while ncz <= cz.to_i64() + 1i64 {
+                    let base: u64 = mwc_chunk_key(seed, rule.salt, ncx, ncz)
+                    let t: u64 = 0u64
+                    let tries: u64 = rule.tries_per_chunk.to_u64()
+                    while t < tries {
+                        let h0: u64 = mwc_mix64(base ^ t)
+                        let h1: u64 = mwc_mix64(h0)
+                        let vy: i32 = mwc_sample_y(rule, h0, h1)
+                        let h2: u64 = mwc_mix64(h1)
+                        let vx: i32 = (ncx * 16i64 + (h2 & 15u64).to_i64()).to_i32()
+                        let vz: i32 = (ncz * 16i64 + ((h2 >> 4u64) & 15u64).to_i64()).to_i32()
+                        if vx + 1i32 >= min_wx && vx - 1i32 <= max_wx
+                            && vz + 1i32 >= min_wz && vz - 1i32 <= max_wz
+                            && vy + 1i32 >= MEK_WORLD_MIN_Y && vy - 1i32 <= MEK_WORLD_MAX_Y
+                        {
+                            let vhash: u64 = h2 >> 8u64
+                            let dy: i32 = -1i32
+                            while dy <= 1i32 {
+                                let wy: i32 = vy + dy
+                                if wy >= MEK_WORLD_MIN_Y && wy <= MEK_WORLD_MAX_Y {
+                                    let dz: i32 = -1i32
+                                    while dz <= 1i32 {
+                                        let wz: i32 = vz + dz
+                                        if wz >= min_wz && wz <= max_wz {
+                                            let dx: i32 = -1i32
+                                            while dx <= 1i32 {
+                                                let wx: i32 = vx + dx
+                                                if wx >= min_wx && wx <= max_wx
+                                                    && mwc_vein_contains(dx, dy, dz, rule.vein_size, vhash)
+                                                {
+                                                    let oid: u16 = mwc_resolve_variant(seed, wx, wy, wz, rule)
+                                                    if oid != MEK_ORE_NONE {
+                                                        out.push(MekOrePlacementBlock {
+                                                            x: wx
+                                                            y: wy
+                                                            z: wz
+                                                            ore_id: oid
+                                                            discard_air_bps: rule.discard_air_bps
+                                                        })
+                                                        added += 1u32
+                                                    }
+                                                }
+                                                dx += 1i32
+                                            }
+                                        }
+                                        dz += 1i32
+                                    }
+                                }
+                                dy += 1i32
+                            }
+                        }
+                        t += 1u64
+                    }
+                    ncz += 1i64
+                }
+                ncx += 1i64
+            }
+        }
+        ri += 1u64
+    }
+    added
+}
+
+priv fn mwc_touches_air(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.get_block(dim, x + 1i32, y, z) == 0u32
+        || marrow.WorldRead.get_block(dim, x - 1i32, y, z) == 0u32
+        || marrow.WorldRead.get_block(dim, x, y + 1i32, z) == 0u32
+        || marrow.WorldRead.get_block(dim, x, y - 1i32, z) == 0u32
+        || marrow.WorldRead.get_block(dim, x, y, z + 1i32) == 0u32
+        || marrow.WorldRead.get_block(dim, x, y, z - 1i32) == 0u32
+}
+
+/// Live `HOOK_CHUNK_GEN` 5-ore vein decorator for chunk `(cx, cz)`.
+///
+/// Replaces `stone_state` with stone ores and `deepslate_state` with deepslate ores, honoring
+/// per-band `discard_air_bps` air-exposure filtering. Returns total ore blocks placed.
+pub fn on_chunk_gen_ores(
+    seed: u64,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    stone_state: u32,
+    deepslate_state: u32,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if dim != 0i32 || (stone_state == 0u32 && deepslate_state == 0u32) {
+        return 0u32
+    }
+    let placements: Vec<MekOrePlacementBlock> = Vec.with_capacity<MekOrePlacementBlock>(256u64)
+    let _: u32 = mek_chunk_gen_veins(seed, dim, cx, cz, mut placements)
+    let placed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < placements.len() {
+        let p: MekOrePlacementBlock = placements[i]
+        let host: u32 = marrow.WorldRead.get_block(dim, p.x, p.y, p.z)
+        let is_stone: bool = stone_state != 0u32 && host == stone_state
+        let is_deep: bool = deepslate_state != 0u32 && host == deepslate_state
+        if is_stone || is_deep {
+            let skip: bool = false
+            if p.discard_air_bps > 0u16 && mwc_touches_air(dim, p.x, p.y, p.z) {
+                if p.discard_air_bps >= 10_000u16 {
+                    skip = true
+                } else {
+                    let h: u64 = mwc_coord_hash(seed, 0x4149_525F_4449_5343u64, p.x, p.y, p.z)
+                    if (h % 10_000u64).to_u16() < p.discard_air_bps {
+                        skip = true
+                    }
+                }
+            }
+            if !skip {
+                let matched_ore: u16 = mek_ore_replace_host(p.ore_id, is_deep)
+                let state_id: u32 = mek_ore_block_state_id(matched_ore)
+                if state_id != 0u32 {
+                    marrow.WorldWrite.set_block(dim, p.x, p.y, p.z, state_id)
+                    placed += 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+    placed
+}

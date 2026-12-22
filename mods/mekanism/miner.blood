@@ -390,11 +390,6 @@ pub fn parse_ascii_i32(raw: str) -> Option<i32> {
     }
 }
 
-priv fn push_u16_le_bytes(mut out: std.bytes.Bytes, v: u16) {
-    out.push_byte((v & 0xFFu16).to_u8())
-    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
-}
-
 /// Encodes `st` (including config, filter states, and queued positions) inside a `save.BlobFrame`.
 pub fn encode_miner_blob(st: MinerState, compress: bool) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -413,8 +408,8 @@ pub fn encode_miner_blob(st: MinerState, compress: bool) -> Vec<u8> {
     push_u8_bool(mut out, st.config.inverse_mode)
     push_u8_bool(mut out, st.config.auto_pull)
     push_u8_bool(mut out, st.config.auto_eject)
-    push_u16_le_bytes(mut out, st.config.min_y.to_u16())
-    push_u16_le_bytes(mut out, st.config.max_y.to_u16())
+    out.push_u16_le(st.config.min_y.to_u16())
+    out.push_u16_le(st.config.max_y.to_u16())
     out.push_u32_le(st.config.replace_state)
     out.push_u32_le(st.scanned_sections)
     out.push_u32_le(st.total_sections)
@@ -537,4 +532,408 @@ pub fn decode_miner_blob(raw: [u8], max_raw_len: u32) -> MinerState fails { save
         sections_scanned_this_tick: scanned_tick,
         config: move cfg,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Logistical Sorter filter list & routing state (MTLV persistence)
+// ---------------------------------------------------------------------------
+
+/// `save.SaveWriter` schema version for `LogisticalSorterState` `MTLV` snapshots.
+pub const SORTER_MTLV_VER: u16 = 1u16
+
+/// Maximum UTF-8 byte length for a `SorterFilter` display label.
+pub const SORTER_LABEL_MAX_BYTES: u64 = 48u64
+
+/// Maximum number of filters held in one `LogisticalSorterState`.
+pub const SORTER_MAX_FILTERS: u64 = 64u64
+
+/// Match predicate kind for a `LogisticalSorter` filter entry.
+@derive(Copy, Eq)
+pub enum SorterFilterKind {
+    /// Matches a single exact item key hash (`0`).
+    ItemStack
+    /// Matches any item carrying the given tag hash (`1`).
+    Tag
+    /// Matches any item whose namespace/mod ID hashes to `key_hash` (`2`).
+    ModId
+}
+
+/// Encodes `kind` as `u8` (`0..=2`).
+pub fn SorterFilterKind.to_u8(kind: SorterFilterKind) -> u8 {
+    match kind {
+        .ItemStack => 0u8,
+        .Tag => 1u8,
+        .ModId => 2u8,
+    }
+}
+
+/// Decodes `SorterFilterKind` from `u8` (`0..=2`).
+pub fn SorterFilterKind.from_u8(raw: u8) -> Option<SorterFilterKind> {
+    if raw == 0u8 {
+        .Some(.ItemStack)
+    } else if raw == 1u8 {
+        .Some(.Tag)
+    } else if raw == 2u8 {
+        .Some(.ModId)
+    } else {
+        .None
+    }
+}
+
+/// Returns a short display prefix for `kind`.
+pub fn SorterFilterKind.label(kind: SorterFilterKind) -> str {
+    match kind {
+        .ItemStack => "Item",
+        .Tag => "Tag",
+        .ModId => "Mod",
+    }
+}
+
+/// Single ordered routing filter inside a `LogisticalSorterState`.
+pub struct SorterFilter {
+    /// Predicate kind (`ItemStack`, `Tag`, or `ModId`).
+    pub kind: SorterFilterKind
+    /// Target item key, tag hash, or mod ID hash.
+    pub key_hash: u64
+    /// Human-readable label shown inside the Sorter list well.
+    pub label: str
+    /// `TransitColor` discriminant (`0..=16`) stamped onto matching outgoing packets.
+    pub color: u8
+    /// When `true`, only pulls if `avail >= min_count` and caps sent count to `max_count`.
+    pub size_mode: bool
+    /// Inclusive minimum stack size in size mode (`1..=64`).
+    pub min_count: u8
+    /// Inclusive maximum stack size in size mode (`min_count..=64`).
+    pub max_count: u8
+    /// When `true`, unmatched/unroutable stacks may fall back to `default_color`.
+    pub allow_default: bool
+    /// `true` while this filter participates in matching.
+    pub enabled: bool
+}
+
+/// Clones a `SorterFilter` into an owned value.
+pub fn SorterFilter.clone_filter(f: SorterFilter) -> SorterFilter {
+    SorterFilter {
+        kind: f.kind
+        key_hash: f.key_hash
+        label: f.label.clone()
+        color: f.color
+        size_mode: f.size_mode
+        min_count: f.min_count
+        max_count: f.max_count
+        allow_default: f.allow_default
+        enabled: f.enabled
+    }
+}
+
+/// Runtime configuration and ordered filter table of a `mekanism:logistical_sorter`.
+pub struct LogisticalSorterState {
+    /// When `true`, pulls at most `1` item per ejection cycle regardless of stack size.
+    pub single_item: bool
+    /// When `true`, rotates filter evaluation starting at `rr_index` on each match.
+    pub round_robin: bool
+    /// When `true`, automatically extracts unmatched items using `default_color`.
+    pub auto_eject: bool
+    /// Default `TransitColor` discriminant (`0..=16`) for unmatched auto-ejected items.
+    pub default_color: u8
+    /// Current round-robin cursor index into `filters`.
+    pub rr_index: u32
+    /// Redstone control mode (`world_pool.REDSTONE_*`).
+    pub redstone_mode: u8
+    /// Ordered list of active routing filters.
+    pub filters: Vec<SorterFilter>
+}
+
+/// Creates a default `LogisticalSorterState` with no filters and all toggles off.
+pub fn LogisticalSorterState.new() -> LogisticalSorterState {
+    LogisticalSorterState {
+        single_item: false
+        round_robin: false
+        auto_eject: false
+        default_color: TRANSIT_COLOR_NONE
+        rr_index: 0u32
+        redstone_mode: world_pool.REDSTONE_IGNORE
+        filters: Vec.new<SorterFilter>()
+    }
+}
+
+priv fn ls_clamp_count(v: u8) -> u8 {
+    if v == 0u8 { 1u8 } else if v > 64u8 { 64u8 } else { v }
+}
+
+priv fn ls_clamp_color(c: u8) -> u8 {
+    if c > TRANSIT_COLOR_MAX { TRANSIT_COLOR_NONE } else { c }
+}
+
+priv fn ls_clamp_label(label: str) -> str {
+    let raw: [u8] = label
+    let n: u64 = if raw.len() > SORTER_LABEL_MAX_BYTES { SORTER_LABEL_MAX_BYTES } else { raw.len() }
+    std.text.from_utf8_lossy(raw[0u64..n])
+}
+
+/// Appends a new filter to `s.filters` (up to `SORTER_MAX_FILTERS`). Returns its index or `.None`.
+pub fn LogisticalSorterState.add_filter(
+    mut s: LogisticalSorterState,
+    kind: SorterFilterKind,
+    key_hash: u64,
+    label: str,
+    color: u8,
+) -> Option<u64> {
+    if key_hash == 0u64 || s.filters.len() >= SORTER_MAX_FILTERS {
+        return .None
+    }
+    let idx: u64 = s.filters.len()
+    s.filters.push(SorterFilter {
+        kind: kind
+        key_hash: key_hash
+        label: ls_clamp_label(label)
+        color: ls_clamp_color(color)
+        size_mode: false
+        min_count: 1u8
+        max_count: 64u8
+        allow_default: false
+        enabled: true
+    })
+    .Some(idx)
+}
+
+/// Removes the filter at `idx`, preserving order. Returns `true` if removed.
+pub fn LogisticalSorterState.remove_filter(mut s: LogisticalSorterState, idx: u64) -> bool {
+    let n: u64 = s.filters.len()
+    if idx >= n {
+        return false
+    }
+    let i: u64 = idx
+    while i + 1u64 < n {
+        s.filters[i] = SorterFilter.clone_filter(s.filters[i + 1u64])
+        i += 1u64
+    }
+    let _: Option<SorterFilter> = try { .Some(s.filters.pop()?) } catch { std.NotFound { .. } => .None }
+    if s.filters.len() == 0u64 {
+        s.rr_index = 0u32
+    } else if s.rr_index.to_u64() >= s.filters.len() {
+        s.rr_index = 0u32
+    }
+    true
+}
+
+/// Moves the filter at `idx` one position earlier in `s.filters`. Returns `true` if moved.
+pub fn LogisticalSorterState.move_filter_up(mut s: LogisticalSorterState, idx: u64) -> bool {
+    if idx == 0u64 || idx >= s.filters.len() {
+        return false
+    }
+    let prev: SorterFilter = SorterFilter.clone_filter(s.filters[idx - 1u64])
+    s.filters[idx - 1u64] = SorterFilter.clone_filter(s.filters[idx])
+    s.filters[idx] = move prev
+    true
+}
+
+/// Moves the filter at `idx` one position later in `s.filters`. Returns `true` if moved.
+pub fn LogisticalSorterState.move_filter_down(mut s: LogisticalSorterState, idx: u64) -> bool {
+    if idx + 1u64 >= s.filters.len() {
+        return false
+    }
+    let next: SorterFilter = SorterFilter.clone_filter(s.filters[idx + 1u64])
+    s.filters[idx + 1u64] = SorterFilter.clone_filter(s.filters[idx])
+    s.filters[idx] = move next
+    true
+}
+
+/// Updates the `TransitColor` (`0..=16`) of filter `idx`.
+pub fn LogisticalSorterState.set_filter_color(mut s: LogisticalSorterState, idx: u64, color: u8) -> bool {
+    if idx >= s.filters.len() {
+        return false
+    }
+    s.filters[idx].color = ls_clamp_color(color)
+    true
+}
+
+/// Configures size-mode gating (`min_count..=max_count`) on filter `idx`.
+pub fn LogisticalSorterState.set_filter_size_mode(
+    mut s: LogisticalSorterState,
+    idx: u64,
+    enabled: bool,
+    min_count: u8,
+    max_count: u8,
+) -> bool {
+    if idx >= s.filters.len() {
+        return false
+    }
+    let lo: u8 = ls_clamp_count(min_count)
+    let hi_raw: u8 = ls_clamp_count(max_count)
+    let hi: u8 = if hi_raw < lo { lo } else { hi_raw }
+    s.filters[idx].size_mode = enabled
+    s.filters[idx].min_count = lo
+    s.filters[idx].max_count = hi
+    true
+}
+
+/// Sets `allow_default` on filter `idx`.
+pub fn LogisticalSorterState.set_filter_allow_default(mut s: LogisticalSorterState, idx: u64, allow: bool) -> bool {
+    if idx >= s.filters.len() {
+        return false
+    }
+    s.filters[idx].allow_default = allow
+    true
+}
+
+/// Cycles `s.default_color` by signed `delta` modulo `TRANSIT_COLOR_COUNT` (`17`).
+pub fn LogisticalSorterState.cycle_default_color(mut s: LogisticalSorterState, delta: i32) -> u8 {
+    let m: i32 = TRANSIT_COLOR_COUNT.to_i32()
+    let cur: i32 = ls_clamp_color(s.default_color).to_i32()
+    let rem: i32 = (cur + delta) % m
+    s.default_color = (if rem < 0i32 { rem + m } else { rem }).to_u8()
+    s.default_color
+}
+
+priv fn ls_filter_matches(f: SorterFilter, item_hash: u64, tag_hashes: [u64], mod_id_hash: u64) -> bool {
+    if !f.enabled || f.key_hash == 0u64 {
+        return false
+    }
+    match f.kind {
+        .ItemStack => f.key_hash == item_hash,
+        .Tag => {
+            let i: u64 = 0u64
+            while i < tag_hashes.len() {
+                if tag_hashes[i] == f.key_hash {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+        .ModId => f.key_hash == mod_id_hash,
+    }
+}
+
+/// Evaluates `s.filters` against a candidate stack and returns `.Some((filter_idx, color, count))`.
+///
+/// `filter_idx` is `>= 0` for a matched filter or `-1` for default `auto_eject` routing.
+/// Advances `s.rr_index` when `s.round_robin` is `true` and a filter matches.
+pub fn LogisticalSorterState.match_item(
+    mut s: LogisticalSorterState,
+    item_hash: u64,
+    tag_hashes: [u64],
+    mod_id_hash: u64,
+    avail_count: i64,
+) -> Option<(i32, u8, i64)> {
+    if item_hash == 0u64 || avail_count <= 0i64 {
+        return .None
+    }
+    let n: u64 = s.filters.len()
+    let start: u64 = if s.round_robin && n > 0u64 { s.rr_index.to_u64() % n } else { 0u64 }
+    let matched_any_allow_default: bool = false
+    let step: u64 = 0u64
+    while step < n {
+        let idx: u64 = (start + step) % n
+        if ls_filter_matches(s.filters[idx], item_hash, tag_hashes, mod_id_hash) {
+            let color: u8 = s.filters[idx].color
+            let sm: bool = s.filters[idx].size_mode
+            let lo: i64 = s.filters[idx].min_count.to_i64()
+            let hi: i64 = s.filters[idx].max_count.to_i64()
+            if s.filters[idx].allow_default {
+                matched_any_allow_default = true
+            }
+            if !sm || avail_count >= lo {
+                let cap: i64 = if sm { hi } else { 64i64 }
+                let mut_cnt: i64 = if avail_count < cap { avail_count } else { cap }
+                let send_cnt: i64 = if s.single_item { 1i64 } else { mut_cnt }
+                if s.round_robin {
+                    s.rr_index = ((idx + 1u64) % n).to_u32()
+                }
+                return .Some((idx.to_i32(), color, send_cnt))
+            }
+        }
+        step += 1u64
+    }
+    if s.auto_eject || matched_any_allow_default {
+        let send_cnt: i64 = if s.single_item { 1i64 } else if avail_count > 64i64 { 64i64 } else { avail_count }
+        .Some((-1i32, ls_clamp_color(s.default_color), send_cnt))
+    } else {
+        .None
+    }
+}
+
+/// Encodes `s` into tagged `MTLV` bytes via `save.SaveWriter`.
+pub fn LogisticalSorterState.encode_mtlv(s: LogisticalSorterState) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(SORTER_MTLV_VER, 192u64)
+    save.SaveWriter.put_bool(mut w, 1u16, s.single_item)
+    save.SaveWriter.put_bool(mut w, 2u16, s.round_robin)
+    save.SaveWriter.put_bool(mut w, 3u16, s.auto_eject)
+    save.SaveWriter.put_u8(mut w, 4u16, ls_clamp_color(s.default_color))
+    save.SaveWriter.put_u32(mut w, 5u16, s.rr_index)
+    save.SaveWriter.put_u8(mut w, 6u16, s.redstone_mode)
+    let i: u64 = 0u64
+    while i < s.filters.len() {
+        save.SaveWriter.begin_nested(mut w, 10u16)
+        save.SaveWriter.put_u8(mut w, 1u16, SorterFilterKind.to_u8(s.filters[i].kind))
+        save.SaveWriter.put_u64(mut w, 2u16, s.filters[i].key_hash)
+        save.SaveWriter.put_str(mut w, 3u16, s.filters[i].label)
+        save.SaveWriter.put_u8(mut w, 4u16, s.filters[i].color)
+        save.SaveWriter.put_bool(mut w, 5u16, s.filters[i].size_mode)
+        save.SaveWriter.put_u8(mut w, 6u16, s.filters[i].min_count)
+        save.SaveWriter.put_u8(mut w, 7u16, s.filters[i].max_count)
+        save.SaveWriter.put_bool(mut w, 8u16, s.filters[i].allow_default)
+        save.SaveWriter.put_bool(mut w, 9u16, s.filters[i].enabled)
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a `LogisticalSorterState` from `MTLV` bytes.
+pub fn LogisticalSorterState.decode_mtlv(raw: [u8]) -> Option<LogisticalSorterState> {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let out: LogisticalSorterState = LogisticalSorterState.new()
+    if save.SaveReader.get_optional_bool(r, 1u16) is .Some(v) { out.single_item = v }
+    if save.SaveReader.get_optional_bool(r, 2u16) is .Some(v) { out.round_robin = v }
+    if save.SaveReader.get_optional_bool(r, 3u16) is .Some(v) { out.auto_eject = v }
+    if save.SaveReader.get_optional_u8(r, 4u16) is .Some(v) { out.default_color = ls_clamp_color(v) }
+    if save.SaveReader.get_optional_u32(r, 5u16) is .Some(v) { out.rr_index = v }
+    if save.SaveReader.get_optional_u8(r, 6u16) is .Some(v) { out.redstone_mode = v }
+    save.SaveReader.rewind(mut r)
+    let done: bool = false
+    while !done {
+        match save.SaveReader.next_field(mut r) {
+            .None => done = true,
+            .Some(field) => {
+                if field.tag == 10u16 && out.filters.len() < SORTER_MAX_FILTERS {
+                    if save.SaveReader.read_nested(r, field) is .Some(nr) {
+                        let kr: u8 = save.SaveReader.get_optional_u8(nr, 1u16) ?? 0u8
+                        let kind: SorterFilterKind = SorterFilterKind.from_u8(kr) ?? .ItemStack
+                        let kh: u64 = save.SaveReader.get_optional_u64(nr, 2u16) ?? 0u64
+                        let lbl: str = ls_clamp_label((save.SaveReader.get_optional_str(nr, 3u16) ?? "").clone())
+                        let col: u8 = ls_clamp_color(save.SaveReader.get_optional_u8(nr, 4u16) ?? 0u8)
+                        let sm: bool = save.SaveReader.get_optional_bool(nr, 5u16) ?? false
+                        let lo: u8 = ls_clamp_count(save.SaveReader.get_optional_u8(nr, 6u16) ?? 1u8)
+                        let hi_r: u8 = ls_clamp_count(save.SaveReader.get_optional_u8(nr, 7u16) ?? 64u8)
+                        let hi: u8 = if hi_r < lo { lo } else { hi_r }
+                        let ad: bool = save.SaveReader.get_optional_bool(nr, 8u16) ?? false
+                        let en: bool = save.SaveReader.get_optional_bool(nr, 9u16) ?? true
+                        if kh != 0u64 {
+                            out.filters.push(SorterFilter {
+                                kind: kind
+                                key_hash: kh
+                                label: move lbl
+                                color: col
+                                size_mode: sm
+                                min_count: lo
+                                max_count: hi
+                                allow_default: ad
+                                enabled: en
+                            })
+                        }
+                    }
+                } else {
+                    save.SaveReader.skip_field(mut r, field)
+                }
+            },
+        }
+    }
+    if out.filters.len() == 0u64 || out.rr_index.to_u64() >= out.filters.len() {
+        out.rr_index = 0u32
+    }
+    .Some(out)
 }

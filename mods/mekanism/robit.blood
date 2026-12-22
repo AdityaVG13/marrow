@@ -582,3 +582,631 @@ pub fn RobitState.decode_blob(raw: [u8], max_bytes: u32) -> RobitState fails { s
         active_goal: active_goal
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live Robit Chargepad spawning/docking and 5-tab auxiliary state
+// ---------------------------------------------------------------------------
+
+/// Default Chargepad internal energy capacity in FE (matches `defs.blood`).
+pub const CHARGEPAD_ENERGY_CAP: i64 = 800_000i64
+
+/// Default Chargepad transfer rate in FE per tick.
+pub const CHARGEPAD_CHARGE_RATE: i64 = 1_000i64
+
+/// Default `TBL_ENTITY` definition ID for `mekanism:robit`.
+pub const ROBIT_ENTITY_DEF_ID: u32 = 1u32
+
+/// Half-width in blocks of a spawned Robit entity bounding box.
+pub const ROBIT_ENTITY_HALF_W: f32 = 0.25f32
+
+/// Height in blocks of a spawned Robit entity bounding box.
+pub const ROBIT_ENTITY_HEIGHT: f32 = 0.5f32
+
+/// Maximum health points of a spawned Robit entity.
+pub const ROBIT_ENTITY_MAX_HP: f32 = 20.0f32
+
+/// Electrical energy consumed per tick while Robit smelts without solid fuel.
+pub const ROBIT_SMELT_ENERGY_PER_TICK: i64 = 10i64
+
+/// Default solid fuel burn time in ticks per fuel unit inside Robit's furnace tab.
+pub const ROBIT_DEFAULT_FUEL_TICKS: i32 = 200i32
+
+/// Total cosmetic Robit skins available (`0..=12`).
+pub const ROBIT_SKIN_COUNT: u8 = 13u8
+
+/// Maximum UTF-8 byte length for a custom Robit name.
+pub const ROBIT_NAME_MAX_BYTES: u64 = 32u64
+
+/// `save.SaveWriter` schema version for `RobitAuxState` `MTLV` snapshots.
+pub const ROBIT_AUX_MTLV_VER: u16 = 1u16
+
+/// Returns the display label for Robit cosmetic `skin_id`.
+pub fn robit_skin_name(skin_id: u8) -> str {
+    let idx: u8 = skin_id % ROBIT_SKIN_COUNT
+    if idx == 0u8 {
+        "Classic"
+    } else if idx == 1u8 {
+        "Allay"
+    } else if idx == 2u8 {
+        "Obsidian"
+    } else if idx == 3u8 {
+        "Glowstone"
+    } else if idx == 4u8 {
+        "Osmium"
+    } else if idx == 5u8 {
+        "Steel"
+    } else if idx == 6u8 {
+        "Bronze"
+    } else if idx == 7u8 {
+        "Copper"
+    } else if idx == 8u8 {
+        "Tin"
+    } else if idx == 9u8 {
+        "Lead"
+    } else if idx == 10u8 {
+        "Uranium"
+    } else if idx == 11u8 {
+        "Polonium"
+    } else {
+        "Antimatter"
+    }
+}
+
+/// Active tab of the 5-tab Robit companion screen.
+@derive(Copy, Eq)
+pub enum RobitTab {
+    /// Main tab (name, skin, go home, follow, drop pickup, FE bar).
+    Main
+    /// Portable 3x3 crafting table tab.
+    Crafting
+    /// 27-slot internal chest inventory tab.
+    Inventory
+    /// Built-in furnace smelting tab.
+    Smelting
+    /// Portable anvil repair tab.
+    Repair
+}
+
+/// Encodes `tab` as `u8` (`0..=4`).
+pub fn RobitTab.to_u8(tab: RobitTab) -> u8 {
+    match tab {
+        .Main => 0u8,
+        .Crafting => 1u8,
+        .Inventory => 2u8,
+        .Smelting => 3u8,
+        .Repair => 4u8,
+    }
+}
+
+/// Decodes `RobitTab` from its `u8` discriminant (`0..=4`).
+pub fn RobitTab.from_u8(raw: u8) -> Option<RobitTab> {
+    if raw == 0u8 {
+        .Some(.Main)
+    } else if raw == 1u8 {
+        .Some(.Crafting)
+    } else if raw == 2u8 {
+        .Some(.Inventory)
+    } else if raw == 3u8 {
+        .Some(.Smelting)
+    } else if raw == 4u8 {
+        .Some(.Repair)
+    } else {
+        .None
+    }
+}
+
+/// Companion UI and 5-tab state paired with a `RobitState` row (keeps `RobitState` layout unchanged).
+pub struct RobitAuxState {
+    /// Custom display name shown on the Main tab and nameplate.
+    pub name: str
+    /// Dimension containing the home Chargepad.
+    pub home_dim: i32
+    /// Dimension currently occupied by the Robit.
+    pub cur_dim: i32
+    /// `true` when the owner enabled Follow mode.
+    pub follow_enabled: bool
+    /// `true` when the owner enabled Drop Pickup mode.
+    pub drop_pickup_enabled: bool
+    /// `true` while resting on its home Chargepad.
+    pub docked: bool
+    /// Active Robit screen tab.
+    pub active_tab: RobitTab
+    /// Furnace input slot stack.
+    pub smelt_input: storage.SlotStack
+    /// Furnace fuel slot stack.
+    pub smelt_fuel: storage.SlotStack
+    /// Furnace output slot stack.
+    pub smelt_output: storage.SlotStack
+    /// Remaining furnace burn ticks.
+    pub burn_time: i32
+    /// Total burn ticks for the active fuel packet (`0` when unlit).
+    pub burn_time_total: i32
+    /// Portable 3x3 crafting grid slots.
+    pub craft_grid: [storage.SlotStack; 9]
+    /// Portable crafting preview output slot.
+    pub craft_output: storage.SlotStack
+    /// Anvil left input slot.
+    pub repair_left: storage.SlotStack
+    /// Anvil right input slot.
+    pub repair_right: storage.SlotStack
+    /// Anvil output preview slot.
+    pub repair_output: storage.SlotStack
+    /// Computed XP level cost shown on the Repair tab (`0` when inactive).
+    pub repair_xp_cost: i32
+}
+
+/// Creates a default `RobitAuxState` named `"Robit"` in `dim`.
+pub fn RobitAuxState.new(dim: i32) -> RobitAuxState {
+    RobitAuxState {
+        name: "Robit"
+        home_dim: dim
+        cur_dim: dim
+        follow_enabled: true
+        drop_pickup_enabled: false
+        docked: true
+        active_tab: .Main
+        smelt_input: storage.SlotStack.empty()
+        smelt_fuel: storage.SlotStack.empty()
+        smelt_output: storage.SlotStack.empty()
+        burn_time: 0i32
+        burn_time_total: 0i32
+        craft_grid: [storage.SlotStack.empty(); 9]
+        craft_output: storage.SlotStack.empty()
+        repair_left: storage.SlotStack.empty()
+        repair_right: storage.SlotStack.empty()
+        repair_output: storage.SlotStack.empty()
+        repair_xp_cost: 0i32
+    }
+}
+
+/// Runtime state of a placed `mekanism:chargepad` block docking and charging a Robit.
+@derive(Copy, Eq)
+pub struct ChargepadState {
+    /// Dimension containing the Chargepad.
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+    /// Stored electrical energy in FE (`0..=energy_cap`).
+    pub energy: i64
+    /// Maximum energy capacity in FE (default `CHARGEPAD_ENERGY_CAP`).
+    pub energy_cap: i64
+    /// Maximum FE transferred to a docked Robit per tick.
+    pub charge_rate: i64
+    /// `true` during ticks when the Chargepad actively transfers energy.
+    pub active: bool
+    /// `true` when a Robit is currently bound/docked on this pad.
+    pub has_robit: bool
+    /// Entity ID bits of the docked Robit (`0` when none).
+    pub docked_entity_bits: u64
+}
+
+/// Creates an empty `ChargepadState` at `(dim, x, y, z)`.
+pub fn ChargepadState.new(dim: i32, x: i32, y: i32, z: i32) -> ChargepadState {
+    ChargepadState {
+        dim: dim
+        x: x
+        y: y
+        z: z
+        energy: 0i64
+        energy_cap: CHARGEPAD_ENERGY_CAP
+        charge_rate: CHARGEPAD_CHARGE_RATE
+        active: false
+        has_robit: false
+        docked_entity_bits: 0u64
+    }
+}
+
+/// Adds up to `amount` FE into `pad`, returning accepted FE.
+pub fn ChargepadState.insert_energy(mut pad: ChargepadState, amount: i64) -> i64 {
+    if amount <= 0i64 || pad.energy >= pad.energy_cap {
+        return 0i64
+    }
+    let room: i64 = pad.energy_cap - pad.energy
+    let add: i64 = if amount < room { amount } else { room }
+    pad.energy += add
+    add
+}
+
+priv fn robit_has_chargepad_at(st: MekModState, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let .Some((bk, _)) = find_block_at(st, dim, x, y, z) else {
+        return false
+    }
+    bk == .Chargepad
+}
+
+/// Pure twin of `robit_spawn_on_chargepad` inserting a new `RobitState` docked on `pad`.
+/// Returns `.None` if no `Chargepad` sits at `pad`'s coordinates or one is already docked.
+pub fn robit_spawn_on_chargepad_pure(
+    mut st: MekModState,
+    mut pad: ChargepadState,
+    entity_id: ai.EntityId,
+    initial_energy: i64,
+) -> Option<u64> {
+    if pad.has_robit || !robit_has_chargepad_at(st, pad.dim, pad.x, pad.y, pad.z) {
+        return .None
+    }
+    let home: RobitPos = robit_pos(
+        pad.x.to_f64() + 0.5f64,
+        pad.y.to_f64() + 0.125f64,
+        pad.z.to_f64() + 0.5f64,
+    )
+    let r: RobitState = RobitState.new(entity_id, home)
+    let clamped: i64 = if initial_energy < 0i64 {
+        0i64
+    } else if initial_energy > r.energy_cap {
+        r.energy_cap
+    } else {
+        initial_energy
+    }
+    r.energy = clamped
+    let idx: u64 = st.robits.len()
+    st.robits.push(move r)
+    pad.has_robit = true
+    pad.docked_entity_bits = entity_id.bits
+    .Some(idx)
+}
+
+/// Spawns a live Robit entity on the `Chargepad` at `pad`'s coordinates via `marrow.WorldWrite`.
+/// Returns `.Some((robit_idx, entity_id))` on success, or `.None` if invalid/occupied.
+pub fn robit_spawn_on_chargepad(
+    mut st: MekModState,
+    mut pad: ChargepadState,
+    initial_energy: i64,
+) -> Option<(u64, ai.EntityId)> needs { marrow.WorldWrite } {
+    if pad.has_robit || !robit_has_chargepad_at(st, pad.dim, pad.x, pad.y, pad.z) {
+        return .None
+    }
+    let spawn_pos: marrow.Vec3d = marrow.Vec3d {
+        x: pad.x.to_f64() + 0.5f64
+        y: pad.y.to_f64() + 0.125f64
+        z: pad.z.to_f64() + 0.5f64
+    }
+    let eid: ai.EntityId = marrow.WorldWrite.spawn_entity(
+        ROBIT_ENTITY_DEF_ID,
+        pad.dim,
+        spawn_pos,
+        ROBIT_ENTITY_HALF_W,
+        ROBIT_ENTITY_HEIGHT,
+        ROBIT_ENTITY_MAX_HP,
+    )
+    let .Some(idx) = robit_spawn_on_chargepad_pure(mut st, mut pad, eid, initial_energy) else {
+        return .None
+    }
+    .Some((idx, eid))
+}
+
+/// Picks up the Robit at `robit_idx` from `st.robits`, returning its preserved stored energy.
+/// Clears `pad.has_robit` if it was docked on `pad`.
+pub fn robit_pickup_from_world(
+    mut st: MekModState,
+    robit_idx: u64,
+    mut pad: ChargepadState,
+) -> Option<i64> {
+    if robit_idx >= st.robits.len() {
+        return .None
+    }
+    let saved_energy: i64 = st.robits[robit_idx].energy
+    let eid_bits: u64 = st.robits[robit_idx].entity_id.bits
+    let _: Option<RobitState> = try { .Some(st.robits.swap_remove(robit_idx)?) } catch { std.NotFound { .. } => .None }
+    if pad.has_robit && pad.docked_entity_bits == eid_bits {
+        pad.has_robit = false
+        pad.docked_entity_bits = 0u64
+        pad.active = false
+    }
+    .Some(saved_energy)
+}
+
+/// Checks whether `r` is resting on `pad` and transfers up to `pad.charge_rate` FE into `r`.
+/// Returns FE transferred this tick.
+pub fn robit_dock_and_charge(
+    mut r: RobitState,
+    mut aux: RobitAuxState,
+    mut pad: ChargepadState,
+) -> i64 {
+    let px: f64 = pad.x.to_f64() + 0.5f64
+    let py: f64 = pad.y.to_f64() + 0.125f64
+    let pz: f64 = pad.z.to_f64() + 0.5f64
+    let arrive_sq: f64 = ROBIT_HOME_ARRIVE_DIST * ROBIT_HOME_ARRIVE_DIST
+    let near: bool = aux.cur_dim == pad.dim && robit_dist_sq(r.pos_x, r.pos_y, r.pos_z, px, py, pz) <= arrive_sq
+    if !near {
+        aux.docked = false
+        if pad.docked_entity_bits == r.entity_id.bits {
+            pad.active = false
+        }
+        return 0i64
+    }
+    aux.docked = true
+    pad.has_robit = true
+    pad.docked_entity_bits = r.entity_id.bits
+    let avail: i64 = if pad.energy < pad.charge_rate { pad.energy } else { pad.charge_rate }
+    let moved: i64 = RobitState.charge(mut r, avail)
+    pad.energy -= moved
+    pad.active = moved > 0i64
+    moved
+}
+
+/// Immediately teleports `r` back to its home Chargepad and docks it (Main tab "Go Home" button).
+pub fn robit_go_home(mut r: RobitState, mut aux: RobitAuxState) {
+    r.pos_x = r.home_x
+    r.pos_y = r.home_y
+    r.pos_z = r.home_z
+    aux.cur_dim = aux.home_dim
+    aux.docked = true
+    r.active_goal = ROBIT_GOAL_RETURN_HOME
+}
+
+/// Reconciles `r.mode` from the independent `follow_enabled` and `drop_pickup_enabled` switches.
+pub fn robit_sync_mode(mut r: RobitState, aux: RobitAuxState) {
+    if aux.drop_pickup_enabled {
+        r.mode = .DropPickup
+    } else if aux.follow_enabled {
+        r.mode = .Follow
+    } else {
+        r.mode = .Inactive
+    }
+}
+
+/// Updates the Follow toggle on `aux` and synchronizes `r.mode`.
+pub fn robit_set_follow(mut r: RobitState, mut aux: RobitAuxState, enabled: bool) {
+    aux.follow_enabled = enabled
+    robit_sync_mode(mut r, aux)
+}
+
+/// Updates the Drop Pickup toggle on `aux` and synchronizes `r.mode`.
+pub fn robit_set_drop_pickup(mut r: RobitState, mut aux: RobitAuxState, enabled: bool) {
+    aux.drop_pickup_enabled = enabled
+    robit_sync_mode(mut r, aux)
+}
+
+/// Renames `aux.name` (trimmed and clamped to `ROBIT_NAME_MAX_BYTES`).
+pub fn robit_rename(mut aux: RobitAuxState, name: str) {
+    let raw: [u8] = name.trim()
+    let n: u64 = if raw.len() > ROBIT_NAME_MAX_BYTES { ROBIT_NAME_MAX_BYTES } else { raw.len() }
+    if n == 0u64 {
+        aux.name = "Robit"
+    } else {
+        aux.name = std.text.from_utf8_lossy(raw[0u64..n])
+    }
+}
+
+/// Cycles `r.skin_id` by signed `delta` modulo `ROBIT_SKIN_COUNT`, returning the new skin ID.
+pub fn robit_cycle_skin(mut r: RobitState, delta: i32) -> u8 {
+    let m: i32 = ROBIT_SKIN_COUNT.to_i32()
+    let cur: i32 = (r.skin_id % ROBIT_SKIN_COUNT).to_i32()
+    let rem: i32 = (cur + delta) % m
+    let next: i32 = if rem < 0i32 { rem + m } else { rem }
+    r.skin_id = next.to_u8()
+    r.skin_id
+}
+
+/// Steps Robit AI, pickup/follow, energy drain, and optional Chargepad docking/charging in one tick.
+pub fn robit_step_live(
+    mut r: RobitState,
+    mut aux: RobitAuxState,
+    mut pad: ChargepadState,
+    has_pad: bool,
+    owner_pos: RobitPos,
+    mut dropped: [DroppedItem],
+    tick: u64,
+) -> RobitStepResult {
+    let res: RobitStepResult = step_robit(mut r, owner_pos, mut dropped, tick)
+    if has_pad {
+        let _: i64 = robit_dock_and_charge(mut r, mut aux, mut pad)
+    } else {
+        aux.docked = res.at_home
+    }
+    res
+}
+
+priv fn robit_find_smelt_output(input_key: u64, recipes: craft.RecipeIndex) -> Option<(u64, i32)> {
+    if input_key == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < recipes.recipes.len() {
+        let rec: craft.RecipeDef = recipes.recipes[i]
+        if rec.kind is .Smelting && rec.in_len > 0u16 && rec.out_len > 0u16 {
+            let ing: craft.Ingredient = recipes.ingredients[rec.in_off.to_u64()]
+            if !ing.is_tag && ing.key_or_tag == input_key && ing.count > 0i64 {
+                let out: craft.Output = recipes.outputs[rec.out_off.to_u64()]
+                if out.key != 0u64 && out.count > 0i64 {
+                    return .Some((out.key, out.count.to_i32()))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Advances Robit's built-in furnace tab by one tick using solid fuel or internal FE.
+/// Returns `true` on the tick a smelted item is produced into `aux.smelt_output`.
+pub fn robit_step_furnace(
+    mut r: RobitState,
+    mut aux: RobitAuxState,
+    recipes: craft.RecipeIndex,
+) -> bool {
+    if storage.SlotStack.is_empty(aux.smelt_input) {
+        r.smelting_progress = 0i32
+        if aux.burn_time > 0i32 {
+            aux.burn_time -= 1i32
+        }
+        return false
+    }
+    let .Some((out_key, out_cnt)) = robit_find_smelt_output(aux.smelt_input.item_hash, recipes) else {
+        r.smelting_progress = 0i32
+        if aux.burn_time > 0i32 {
+            aux.burn_time -= 1i32
+        }
+        return false
+    }
+    let fits: bool = if storage.SlotStack.is_empty(aux.smelt_output) {
+        out_cnt <= 64i32
+    } else {
+        aux.smelt_output.item_hash == out_key
+            && aux.smelt_output.count + out_cnt <= storage.SlotStack.effective_max(aux.smelt_output)
+    }
+    if !fits {
+        r.smelting_progress = 0i32
+        return false
+    }
+    let powered: bool = false
+    if aux.burn_time > 0i32 {
+        aux.burn_time -= 1i32
+        powered = true
+    } else if !storage.SlotStack.is_empty(aux.smelt_fuel) {
+        aux.smelt_fuel.count -= 1i32
+        if aux.smelt_fuel.count <= 0i32 {
+            aux.smelt_fuel = storage.SlotStack.empty()
+        }
+        aux.burn_time = ROBIT_DEFAULT_FUEL_TICKS - 1i32
+        aux.burn_time_total = ROBIT_DEFAULT_FUEL_TICKS
+        powered = true
+    } else if r.energy >= ROBIT_SMELT_ENERGY_PER_TICK {
+        r.energy -= ROBIT_SMELT_ENERGY_PER_TICK
+        powered = true
+    }
+    if !powered {
+        r.smelting_progress = 0i32
+        return false
+    }
+    r.smelting_progress += 1i32
+    if r.smelting_progress >= ROBIT_SMELT_TICKS {
+        r.smelting_progress = 0i32
+        aux.smelt_input.count -= 1i32
+        if aux.smelt_input.count <= 0i32 {
+            aux.smelt_input = storage.SlotStack.empty()
+        }
+        if storage.SlotStack.is_empty(aux.smelt_output) {
+            aux.smelt_output = storage.SlotStack.new(out_key, out_cnt, 64i32, 0u32)
+        } else {
+            aux.smelt_output.count += out_cnt
+        }
+        return true
+    }
+    false
+}
+
+/// Refreshes `aux.craft_output` by matching `aux.craft_grid` against `recipes`.
+/// Returns `true` when a valid `.Shaped` or `.Shapeless` output was produced.
+pub fn robit_update_craft_preview(mut aux: RobitAuxState, recipes: craft.RecipeIndex) -> bool {
+    let keys: [u64; 9] = [0u64; 9]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        keys[i] = if storage.SlotStack.is_empty(aux.craft_grid[i]) { 0u64 } else { aux.craft_grid[i].item_hash }
+        i += 1u64
+    }
+    let probe: FormulaicAssemblicator = FormulaicAssemblicator.new()
+    if !FormulaicAssemblicator.set_formula(mut probe, keys, recipes) {
+        aux.craft_output = storage.SlotStack.empty()
+        return false
+    }
+    let .Some(ridx) = craft.RecipeIndex.find_by_id(recipes, probe.formula_recipe_id) else {
+        aux.craft_output = storage.SlotStack.empty()
+        return false
+    }
+    let rec: craft.RecipeDef = recipes.recipes[ridx.to_u64()]
+    if rec.out_len == 0u16 {
+        aux.craft_output = storage.SlotStack.empty()
+        return false
+    }
+    let out: craft.Output = recipes.outputs[rec.out_off.to_u64()]
+    aux.craft_output = storage.SlotStack.new(out.key, out.count.to_i32(), 64i32, 0u32)
+    true
+}
+
+/// Consumes 1 item from each non-empty cell of `aux.craft_grid` and returns the crafted stack.
+pub fn robit_take_craft_output(mut aux: RobitAuxState, recipes: craft.RecipeIndex) -> storage.SlotStack {
+    if !robit_update_craft_preview(mut aux, recipes) {
+        return storage.SlotStack.empty()
+    }
+    let produced: storage.SlotStack = aux.craft_output
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if !storage.SlotStack.is_empty(aux.craft_grid[i]) {
+            aux.craft_grid[i].count -= 1i32
+            if aux.craft_grid[i].count <= 0i32 {
+                aux.craft_grid[i] = storage.SlotStack.empty()
+            }
+        }
+        i += 1u64
+    }
+    let _: bool = robit_update_craft_preview(mut aux, recipes)
+    produced
+}
+
+/// Computes the anvil repair tab preview `(output, new_damage, xp_cost)`.
+///
+/// Combines remaining durability of matching `left` and `right` items with Minecraft's 12%
+/// bonus (`max_damage * 12 / 100`) and charges `2` XP levels for combining plus `1` for rename.
+pub fn robit_compute_repair(
+    left: storage.SlotStack,
+    right: storage.SlotStack,
+    left_damage: u32,
+    right_damage: u32,
+    max_damage: u32,
+    rename_changed: bool,
+) -> (storage.SlotStack, u32, i32) {
+    if storage.SlotStack.is_empty(left) {
+        return (storage.SlotStack.empty(), 0u32, 0i32)
+    }
+    if storage.SlotStack.is_empty(right) {
+        if rename_changed {
+            return (left, left_damage, 1i32)
+        }
+        return (storage.SlotStack.empty(), left_damage, 0i32)
+    }
+    if left.item_hash != right.item_hash || max_damage == 0u32 || left_damage == 0u32 {
+        return (storage.SlotStack.empty(), left_damage, 0i32)
+    }
+    let rem_l: u32 = if left_damage >= max_damage { 0u32 } else { max_damage - left_damage }
+    let rem_r: u32 = if right_damage >= max_damage { 0u32 } else { max_damage - right_damage }
+    let bonus: u32 = (max_damage.to_u64() * 12u64 / 100u64).to_u32()
+    let combined: u32 = rem_l + rem_r + bonus
+    let new_dmg: u32 = if combined >= max_damage { 0u32 } else { max_damage - combined }
+    let xp: i32 = 2i32 + if rename_changed { 1i32 } else { 0i32 }
+    (storage.SlotStack.new(left.item_hash, 1i32, 1i32, left.meta_id), new_dmg, xp)
+}
+
+/// Encodes `aux` (name, home/cur dim, toggles, active tab, burn counters) into tagged `MTLV`.
+pub fn RobitAuxState.encode_mtlv(aux: RobitAuxState) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(ROBIT_AUX_MTLV_VER, 128u64)
+    save.SaveWriter.put_str(mut w, 1u16, aux.name)
+    save.SaveWriter.put_i64(mut w, 2u16, aux.home_dim.to_i64())
+    save.SaveWriter.put_i64(mut w, 3u16, aux.cur_dim.to_i64())
+    save.SaveWriter.put_bool(mut w, 4u16, aux.follow_enabled)
+    save.SaveWriter.put_bool(mut w, 5u16, aux.drop_pickup_enabled)
+    save.SaveWriter.put_bool(mut w, 6u16, aux.docked)
+    save.SaveWriter.put_u8(mut w, 7u16, RobitTab.to_u8(aux.active_tab))
+    save.SaveWriter.put_i64(mut w, 8u16, aux.burn_time.to_i64())
+    save.SaveWriter.put_i64(mut w, 9u16, aux.burn_time_total.to_i64())
+    save.SaveWriter.put_i64(mut w, 10u16, aux.repair_xp_cost.to_i64())
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a `RobitAuxState` from `MTLV` bytes produced by `RobitAuxState.encode_mtlv`.
+pub fn RobitAuxState.decode_mtlv(raw: [u8]) -> Option<RobitAuxState> {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let out: RobitAuxState = RobitAuxState.new(0i32)
+    if save.SaveReader.get_optional_str(r, 1u16) is .Some(nm) {
+        robit_rename(mut out, nm.clone())
+    }
+    if save.SaveReader.get_optional_i64(r, 2u16) is .Some(v) { out.home_dim = v.to_i32() }
+    if save.SaveReader.get_optional_i64(r, 3u16) is .Some(v) { out.cur_dim = v.to_i32() }
+    if save.SaveReader.get_optional_bool(r, 4u16) is .Some(v) { out.follow_enabled = v }
+    if save.SaveReader.get_optional_bool(r, 5u16) is .Some(v) { out.drop_pickup_enabled = v }
+    if save.SaveReader.get_optional_bool(r, 6u16) is .Some(v) { out.docked = v }
+    if save.SaveReader.get_optional_u8(r, 7u16) is .Some(v) {
+        if RobitTab.from_u8(v) is .Some(t) { out.active_tab = t }
+    }
+    if save.SaveReader.get_optional_i64(r, 8u16) is .Some(v) { out.burn_time = if v < 0i64 { 0i32 } else { v.to_i32() } }
+    if save.SaveReader.get_optional_i64(r, 9u16) is .Some(v) { out.burn_time_total = if v < 0i64 { 0i32 } else { v.to_i32() } }
+    if save.SaveReader.get_optional_i64(r, 10u16) is .Some(v) { out.repair_xp_cost = if v < 0i64 { 0i32 } else { v.to_i32() } }
+    .Some(out)
+}

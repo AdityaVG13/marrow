@@ -640,3 +640,238 @@ pub fn FormulaicAssemblicator.decode_blob(raw: [u8], max_raw_len: u32) -> Formul
         crafts_completed: crafts,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live gameplay actions & CraftingFormula MTLV item state
+// ---------------------------------------------------------------------------
+
+/// Maximum crafts executed in a single `craft_available` invocation.
+pub const ASM_MAX_CRAFT_BATCH: u32 = 4_096u32
+
+/// `save.SaveWriter` schema version for serialized `CraftingFormula` item snapshots.
+pub const ASM_FORMULA_MTLV_VER: u16 = 1u16
+
+priv const ASM_TLV_ENCODED: u16 = 1u16
+priv const ASM_TLV_INVALID: u16 = 2u16
+priv const ASM_TLV_RECIPE_ID: u16 = 3u16
+priv const ASM_TLV_GRID_BASE: u16 = 10u16
+
+/// Portable `mekanism:crafting_formula` item state encoding a 3x3 recipe grid.
+@derive(Eq)
+pub struct CraftingFormula {
+    /// Encoded 3x3 `resource.ResourceKey.bits` pattern (`0` = empty cell).
+    pub grid: [u64; 9],
+    /// `true` once the formula has been encoded from a valid crafting grid.
+    pub encoded: bool,
+    /// `true` if a previously encoded formula no longer matches any indexed recipe.
+    pub invalid: bool,
+    /// Bound `craft.RecipeDef.id` (`ASM_NO_RECIPE` when unencoded or invalid).
+    pub recipe_id: u32,
+}
+
+/// Creates a blank, unencoded `CraftingFormula`.
+pub fn CraftingFormula.empty() -> CraftingFormula {
+    CraftingFormula {
+        grid: [0u64; 9],
+        encoded: false,
+        invalid: false,
+        recipe_id: ASM_NO_RECIPE,
+    }
+}
+
+/// Clears a `CraftingFormula` back to its blank unencoded state.
+pub fn CraftingFormula.clear(mut f: CraftingFormula) {
+    f.grid = [0u64; 9]
+    f.encoded = false
+    f.invalid = false
+    f.recipe_id = ASM_NO_RECIPE
+}
+
+/// Encodes `f` into tagged `MTLV` bytes via `save.SaveWriter`.
+pub fn CraftingFormula.encode_mtlv(f: CraftingFormula) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(ASM_FORMULA_MTLV_VER, 128u64)
+    save.SaveWriter.put_bool(mut w, ASM_TLV_ENCODED, f.encoded)
+    save.SaveWriter.put_bool(mut w, ASM_TLV_INVALID, f.invalid)
+    save.SaveWriter.put_u32(mut w, ASM_TLV_RECIPE_ID, f.recipe_id)
+    let i: u64 = 0u64
+    while i < ASM_GRID_SLOTS {
+        if f.grid[i] != 0u64 {
+            save.SaveWriter.put_u64(mut w, ASM_TLV_GRID_BASE + i.to_u16(), f.grid[i])
+        }
+        i += 1u64
+    }
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a `CraftingFormula` from `MTLV` bytes produced by `CraftingFormula.encode_mtlv`.
+pub fn CraftingFormula.decode_mtlv(raw: [u8]) -> Option<CraftingFormula> {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let out: CraftingFormula = CraftingFormula.empty()
+    let done: bool = false
+    while !done {
+        match save.SaveReader.next_field(mut r) {
+            .None => done = true,
+            .Some(field) => {
+                if field.tag == ASM_TLV_ENCODED {
+                    if save.SaveReader.read_bool(r, field) is .Some(v) {
+                        out.encoded = v
+                    }
+                } else if field.tag == ASM_TLV_INVALID {
+                    if save.SaveReader.read_bool(r, field) is .Some(v) {
+                        out.invalid = v
+                    }
+                } else if field.tag == ASM_TLV_RECIPE_ID {
+                    if save.SaveReader.read_u32(r, field) is .Some(v) {
+                        out.recipe_id = v
+                    }
+                } else if field.tag >= ASM_TLV_GRID_BASE && field.tag < ASM_TLV_GRID_BASE + 9u16 {
+                    let idx: u64 = (field.tag - ASM_TLV_GRID_BASE).to_u64()
+                    if save.SaveReader.read_u64(r, field) is .Some(v) {
+                        out.grid[idx] = v
+                    }
+                } else {
+                    save.SaveReader.skip_field(mut r, field)
+                }
+            },
+        }
+    }
+    .Some(out)
+}
+
+/// Encodes `grid` directly onto `a` and, when a matching recipe exists, binds it.
+pub fn FormulaicAssemblicator.encode_from_grid(
+    mut a: FormulaicAssemblicator,
+    grid: [u64; 9],
+    recipes: craft.RecipeIndex,
+) -> bool {
+    FormulaicAssemblicator.set_formula(mut a, grid, recipes)
+}
+
+/// Writes `a`'s active formula into a blank or existing `CraftingFormula` item.
+/// Returns `false` when `a` has no bound formula.
+pub fn FormulaicAssemblicator.encode_formula_item(
+    a: FormulaicAssemblicator,
+    mut formula: CraftingFormula,
+) -> bool {
+    if !a.has_formula || a.formula_recipe_id == ASM_NO_RECIPE {
+        return false
+    }
+    formula.grid = a.formula_grid
+    formula.encoded = true
+    formula.invalid = false
+    formula.recipe_id = a.formula_recipe_id
+    true
+}
+
+/// Loads `formula` into `a`, validating it against `recipes`. Returns `true` on valid match.
+pub fn FormulaicAssemblicator.load_formula_item(
+    mut a: FormulaicAssemblicator,
+    formula: CraftingFormula,
+    recipes: craft.RecipeIndex,
+) -> bool {
+    if !formula.encoded {
+        FormulaicAssemblicator.clear_formula(mut a)
+        return false
+    }
+    FormulaicAssemblicator.set_formula(mut a, formula.grid, recipes)
+}
+
+/// Executes up to `max_crafts` consecutive crafts (clamped to `ASM_MAX_CRAFT_BATCH`; `0` means max).
+/// Returns the exact number of completed crafts.
+pub fn FormulaicAssemblicator.craft_available(
+    mut a: FormulaicAssemblicator,
+    recipes: craft.RecipeIndex,
+    max_crafts: u32,
+) -> u32 {
+    let limit: u32 = if max_crafts == 0u32 || max_crafts > ASM_MAX_CRAFT_BATCH {
+        ASM_MAX_CRAFT_BATCH
+    } else {
+        max_crafts
+    }
+    let done: u32 = 0u32
+    while done < limit {
+        if !FormulaicAssemblicator.craft_once(mut a, recipes) {
+            break
+        }
+        done += 1u32
+    }
+    done
+}
+
+/// Moves items from the 3x3 crafting grid back into `a.inputs`, returning total items moved.
+pub fn FormulaicAssemblicator.empty_grid(
+    mut a: FormulaicAssemblicator,
+    mut grid_keys: [u64; 9],
+    mut grid_counts: [i32; 9],
+) -> u32 {
+    let moved_total: u32 = 0u32
+    let i: u64 = 0u64
+    while i < ASM_GRID_SLOTS {
+        if grid_keys[i] != 0u64 && grid_counts[i] > 0i32 {
+            let rk: resource.ResourceKey = resource.key_from_bits(grid_keys[i])
+            let inserted: i64 = FormulaicAssemblicator.insert_input(mut a, rk, grid_counts[i].to_i64(), false)
+            if inserted > 0i64 {
+                grid_counts[i] = grid_counts[i] - inserted.to_i32()
+                moved_total += inserted.to_u32()
+                if grid_counts[i] <= 0i32 {
+                    grid_keys[i] = 0u64
+                    grid_counts[i] = 0i32
+                }
+            }
+        }
+        i += 1u64
+    }
+    moved_total
+}
+
+/// Fills empty cells of the 3x3 crafting grid with 1 matching item per encoded formula cell
+/// drawn from `a.inputs`. Returns total items moved into the grid.
+pub fn FormulaicAssemblicator.fill_grid(
+    mut a: FormulaicAssemblicator,
+    mut grid_keys: [u64; 9],
+    mut grid_counts: [i32; 9],
+) -> u32 {
+    if !a.has_formula {
+        return 0u32
+    }
+    let moved_total: u32 = 0u32
+    let i: u64 = 0u64
+    while i < ASM_GRID_SLOTS {
+        let want: u64 = a.formula_grid[i]
+        if want != 0u64 && grid_counts[i] == 0i32 {
+            let taken: i64 = resource.Inventory.extract(mut a.inputs, resource.key_from_bits(want), 1i64, false, false)
+            if taken == 1i64 {
+                grid_keys[i] = want
+                grid_counts[i] = 1i32
+                moved_total += 1u32
+            }
+        }
+        i += 1u64
+    }
+    moved_total
+}
+
+/// Toggles between emptying a non-empty 3x3 crafting grid and filling an empty one from stock.
+/// Returns total items moved.
+pub fn FormulaicAssemblicator.fill_empty_grid(
+    mut a: FormulaicAssemblicator,
+    mut grid_keys: [u64; 9],
+    mut grid_counts: [i32; 9],
+) -> u32 {
+    let any_item: bool = false
+    let i: u64 = 0u64
+    while i < ASM_GRID_SLOTS {
+        if grid_keys[i] != 0u64 && grid_counts[i] > 0i32 {
+            any_item = true
+            break
+        }
+        i += 1u64
+    }
+    if any_item {
+        FormulaicAssemblicator.empty_grid(mut a, mut grid_keys, mut grid_counts)
+    } else {
+        FormulaicAssemblicator.fill_grid(mut a, mut grid_keys, mut grid_counts)
+    }
+}

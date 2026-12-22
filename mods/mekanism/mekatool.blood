@@ -516,3 +516,1511 @@ pub fn MekaToolState.decode_blob(raw: [u8]) -> MekaToolState fails { save.SaveEr
     }
     state
 }
+
+// ---------------------------------------------------------------------------
+// Live MekaTool execution (vein-mine, attack, teleport) & MTLV codec
+// ---------------------------------------------------------------------------
+
+/// Maximum blocks mined per vein for `VEIN_MINING` tiers `0..=4`.
+pub const MEKATOOL_VEIN_LIMITS: [u32; 5] = [0u32, 16u32, 32u32, 64u32, 128u32]
+
+/// Blasting radius in blocks for `BLASTING` tiers `0..=4`.
+pub const MEKATOOL_BLAST_RADII: [u8; 5] = [0u8, 1u8, 2u8, 3u8, 4u8]
+
+/// Hard cap on blocks collected by `mekatool_collect_vein`.
+pub const MEKATOOL_MAX_VEIN_BLOCKS: u32 = 128u32
+
+/// Base energy cost in Joules for a MekaTool teleport (`1,000 J`).
+pub const MEKATOOL_TELEPORT_BASE_COST: i64 = 1_000i64
+
+/// Per-block energy cost in Joules for a MekaTool teleport (`1,000 J/block`).
+pub const MEKATOOL_TELEPORT_PER_BLOCK: i64 = 1_000i64
+
+/// Maximum teleport distance in blocks for the MekaTool Teleportation Unit (`128.0`).
+pub const MEKATOOL_TELEPORT_MAX_RANGE: f32 = 128.0f32
+
+/// `save.SaveWriter` schema version for `MekaToolState` `MTLV` snapshots.
+pub const MEKATOOL_MTLV_VER: u16 = 1u16
+
+/// Returns a short display name for MekaTool module `mod_id`.
+pub fn mekatool_module_name(mod_id: u8) -> str {
+    if mod_id == ENERGY_UNIT {
+        "Energy Unit"
+    } else if mod_id == EXCAVATION_ESCALATION {
+        "Excavation Escalation"
+    } else if mod_id == ATTACK_AMPLIFICATION {
+        "Attack Amplification"
+    } else if mod_id == SILK_TOUCH {
+        "Silk Touch"
+    } else if mod_id == FORTUNE {
+        "Fortune"
+    } else if mod_id == VEIN_MINING {
+        "Vein Mining"
+    } else if mod_id == TELEPORTATION {
+        "Teleportation"
+    } else if mod_id == SHEARING {
+        "Shearing"
+    } else if mod_id == FARMING {
+        "Farming"
+    } else if mod_id == BLASTING {
+        "Blasting"
+    } else if mod_id == COLOR_MODULATION {
+        "Color Modulation"
+    } else {
+        "Unknown Module"
+    }
+}
+
+/// Returns the active vein-mining block limit (`0` when disabled/uninstalled, else `16/32/64/128`).
+pub fn MekaToolState.vein_limit(t: MekaToolState) -> u32 {
+    if !MekaToolState.is_enabled(t, VEIN_MINING) {
+        return 0u32
+    }
+    let lvl: u8 = mt_min_u8(t.modules[VEIN_MINING.to_u64()], 4u8)
+    MEKATOOL_VEIN_LIMITS[lvl.to_u64()]
+}
+
+/// Returns the active blasting radius (`0` when disabled/uninstalled, else `1..=4`).
+pub fn MekaToolState.blast_radius(t: MekaToolState) -> u8 {
+    if !MekaToolState.is_enabled(t, BLASTING) {
+        return 0u8
+    }
+    let lvl: u8 = mt_min_u8(t.modules[BLASTING.to_u64()], 4u8)
+    MEKATOOL_BLAST_RADII[lvl.to_u64()]
+}
+
+/// Returns the energy cost in Joules to mine `blocks` blocks with `t`'s active modules.
+pub fn MekaToolState.mine_energy_cost(t: MekaToolState, blocks: u32) -> i64 {
+    if blocks == 0u32 {
+        return 0i64
+    }
+    let mult: i64 = 1i64
+    if MekaToolState.silk_touch_active(t) {
+        mult = mult * 2i64
+    } else {
+        let fort: u8 = MekaToolState.fortune_level(t)
+        if fort > 0u8 {
+            mult = mult + fort.to_i64()
+        }
+    }
+    if MekaToolState.is_enabled(t, EXCAVATION_ESCALATION) {
+        let lvl: u8 = mt_min_u8(t.mode_excavation, mt_min_u8(t.modules[EXCAVATION_ESCALATION.to_u64()], 4u8))
+        if lvl > 0u8 {
+            mult = mult + lvl.to_i64()
+        }
+    }
+    let per_block: i64 = prim.sat_mul_i64(MEKATOOL_BASE_MINE_COST, mult)
+    prim.sat_mul_i64(per_block, blocks.to_i64())
+}
+
+/// Returns the energy cost in Joules for a MekaTool teleport spanning `dist_blocks`.
+pub fn mekatool_teleport_cost(dist_blocks: i64) -> i64 {
+    let d: i64 = if dist_blocks < 0i64 { 0i64 } else { dist_blocks }
+    prim.sat_add_i64(MEKATOOL_TELEPORT_BASE_COST, prim.sat_mul_i64(d, MEKATOOL_TELEPORT_PER_BLOCK))
+}
+
+/// Outcome returned by `MekaToolState.execute_mine` and `mekatool_execute_vein_mine`.
+@derive(Copy, Eq)
+pub struct MekaToolMineResult {
+    /// Number of blocks successfully mined (`0` if unpowered or invalid target).
+    pub mined_count: u32
+    /// Total Joules consumed during the mining operation.
+    pub energy_used: i64
+    /// `true` when Silk Touch was active for drops.
+    pub silk_touch: bool
+    /// Active Fortune level (`0..=3`) for drops.
+    pub fortune_level: u8
+    /// Effective mining speed used.
+    pub speed: f32
+}
+
+/// Atomically consumes energy to mine `block_count` blocks, reporting active drop modifiers.
+pub fn MekaToolState.execute_mine(mut t: MekaToolState, block_count: u32) -> MekaToolMineResult {
+    let silk: bool = MekaToolState.silk_touch_active(t)
+    let fort: u8 = MekaToolState.fortune_level(t)
+    let spd: f32 = MekaToolState.mining_speed(t)
+    if block_count == 0u32 {
+        return MekaToolMineResult { mined_count: 0u32, energy_used: 0i64, silk_touch: silk, fortune_level: fort, speed: spd }
+    }
+    let cost: i64 = MekaToolState.mine_energy_cost(t, block_count)
+    if !MekaToolState.consume_energy(mut t, cost) {
+        return MekaToolMineResult { mined_count: 0u32, energy_used: 0i64, silk_touch: silk, fortune_level: fort, speed: spd }
+    }
+    MekaToolMineResult {
+        mined_count: block_count
+        energy_used: cost
+        silk_touch: silk
+        fortune_level: fort
+        speed: spd
+    }
+}
+
+priv fn mt_vec_contains_u64(xs: [u64], v: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Collects up to `max_blocks` (capped at `MEKATOOL_MAX_VEIN_BLOCKS`) 26-connected blocks matching
+/// the exact non-air block state at `(dim, origin_x, origin_y, origin_z)` in deterministic BFS order.
+pub fn mekatool_collect_vein(
+    dim: i32,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    max_blocks: u32,
+) -> Vec<(i32, i32, i32)> needs { marrow.WorldRead } {
+    let out: Vec<(i32, i32, i32)> = Vec.new<(i32, i32, i32)>()
+    if max_blocks == 0u32 {
+        return out
+    }
+    let cap: u64 = if max_blocks > MEKATOOL_MAX_VEIN_BLOCKS {
+        MEKATOOL_MAX_VEIN_BLOCKS.to_u64()
+    } else {
+        max_blocks.to_u64()
+    }
+    let target_state: u32 = marrow.WorldRead.get_block(dim, origin_x, origin_y, origin_z)
+    if target_state == 0u32 {
+        return out
+    }
+    let visited: Vec<u64> = Vec.with_capacity<u64>(cap)
+    let start_key: u64 = prim.BlockPos.new(origin_x, origin_y, origin_z).pack_u64()
+    visited.push(start_key)
+    out.push((origin_x, origin_y, origin_z))
+    let head: u64 = 0u64
+    while head < out.len() && out.len() < cap {
+        let (cx, cy, cz): (i32, i32, i32) = out[head]
+        head += 1u64
+        let dy: i32 = -1i32
+        while dy <= 1i32 && out.len() < cap {
+            let dz: i32 = -1i32
+            while dz <= 1i32 && out.len() < cap {
+                let dx: i32 = -1i32
+                while dx <= 1i32 && out.len() < cap {
+                    if !(dx == 0i32 && dy == 0i32 && dz == 0i32) {
+                        let nx: i32 = cx + dx
+                        let ny: i32 = cy + dy
+                        let nz: i32 = cz + dz
+                        let nk: u64 = prim.BlockPos.new(nx, ny, nz).pack_u64()
+                        if !mt_vec_contains_u64(visited.view_of(), nk)
+                            && marrow.WorldRead.get_block(dim, nx, ny, nz) == target_state
+                        {
+                            visited.push(nk)
+                            out.push((nx, ny, nz))
+                        }
+                    }
+                    dx += 1i32
+                }
+                dz += 1i32
+            }
+            dy += 1i32
+        }
+    }
+    out
+}
+
+/// Executes a live single-block or vein-mining harvest at `(dim, x, y, z)`.
+/// Clears mined blocks to air (`0`), marks chunk sections dirty, and consumes energy atomically.
+pub fn mekatool_execute_vein_mine(
+    mut t: MekaToolState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> (MekaToolMineResult, Vec<(i32, i32, i32)>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let limit: u32 = MekaToolState.vein_limit(t)
+    let want: u32 = if limit > 0u32 { limit } else { 1u32 }
+    let coords: Vec<(i32, i32, i32)> = mekatool_collect_vein(dim, x, y, z, want)
+    if coords.len() == 0u64 {
+        let empty_res: MekaToolMineResult = MekaToolState.execute_mine(mut t, 0u32)
+        return (empty_res, coords)
+    }
+    let res: MekaToolMineResult = MekaToolState.execute_mine(mut t, coords.len().to_u32())
+    if res.mined_count == 0u32 {
+        coords.clear()
+        return (res, coords)
+    }
+    let i: u64 = 0u64
+    while i < coords.len() {
+        let (bx, by, bz): (i32, i32, i32) = coords[i]
+        marrow.WorldWrite.set_block(dim, bx, by, bz, 0u32)
+        marrow.WorldWrite.mark_section_dirty(
+            dim,
+            prim.floor_div_i32(bx, 16i32),
+            prim.floor_div_i32(by, 16i32),
+            prim.floor_div_i32(bz, 16i32),
+        )
+        i += 1u64
+    }
+    (res, coords)
+}
+
+/// Outcome returned by `MekaToolState.execute_attack`.
+@derive(Copy)
+pub struct MekaToolAttackResult {
+    /// Final melee damage dealt after cooldown, crit, Strength, and Weakness.
+    pub damage: f32
+    /// Joules deducted for amplified strike (`0` when unpowered or unamplified).
+    pub energy_used: i64
+    /// `true` when Attack Amplification was powered and applied.
+    pub powered: bool
+}
+
+/// Computes melee attack damage and atomically deducts energy when amplified.
+pub fn MekaToolState.execute_attack(
+    mut t: MekaToolState,
+    cooldown01: f32,
+    is_crit: bool,
+    strength_lvl: u32,
+    weakness_lvl: u32,
+) -> MekaToolAttackResult {
+    let amp_on: bool = MekaToolState.is_enabled(t, ATTACK_AMPLIFICATION)
+    let lvl: u8 = if amp_on {
+        mt_min_u8(t.mode_attack, mt_min_u8(t.modules[ATTACK_AMPLIFICATION.to_u64()], 4u8))
+    } else {
+        0u8
+    }
+    let cost: i64 = if lvl > 0u8 {
+        prim.sat_mul_i64(MEKATOOL_BASE_ATTACK_COST, lvl.to_i64())
+    } else {
+        0i64
+    }
+    if cost > 0i64 && t.energy >= cost {
+        let dmg: f32 = MekaToolState.melee_damage(t, cooldown01, is_crit, strength_lvl, weakness_lvl)
+        t.energy -= cost
+        MekaToolAttackResult { damage: dmg, energy_used: cost, powered: true }
+    } else {
+        let base_dmg: f32 = combat.attack_damage(MEKATOOL_BASE_ATTACK, cooldown01, is_crit, 0.0f32, strength_lvl, weakness_lvl, false)
+        MekaToolAttackResult { damage: base_dmg, energy_used: 0i64, powered: false }
+    }
+}
+
+/// Outcome returned by `MekaToolState.execute_teleport` and `mekatool_raycast_teleport`.
+@derive(Copy)
+pub struct MekaToolTeleportResult {
+    /// `true` when the teleport succeeded and energy was deducted.
+    pub ok: bool
+    /// Destination X coordinate.
+    pub dest_x: f64
+    /// Destination Y coordinate.
+    pub dest_y: f64
+    /// Destination Z coordinate.
+    pub dest_z: f64
+    /// Joules deducted (`0` on failure).
+    pub energy_used: i64
+}
+
+/// Attempts a MekaTool Teleportation Unit jump from `(src_x, src_y, src_z)` to `(dst_x, dst_y, dst_z)`.
+pub fn MekaToolState.execute_teleport(
+    mut t: MekaToolState,
+    src_x: f64,
+    src_y: f64,
+    src_z: f64,
+    dst_x: f64,
+    dst_y: f64,
+    dst_z: f64,
+) -> MekaToolTeleportResult {
+    let fail_res: MekaToolTeleportResult = MekaToolTeleportResult {
+        ok: false
+        dest_x: src_x
+        dest_y: src_y
+        dest_z: src_z
+        energy_used: 0i64
+    }
+    if !MekaToolState.is_enabled(t, TELEPORTATION) {
+        return fail_res
+    }
+    if !std.f64.is_finite(src_x) || !std.f64.is_finite(src_y) || !std.f64.is_finite(src_z)
+        || !std.f64.is_finite(dst_x) || !std.f64.is_finite(dst_y) || !std.f64.is_finite(dst_z)
+    {
+        return fail_res
+    }
+    let dx: f64 = dst_x - src_x
+    let dy: f64 = dst_y - src_y
+    let dz: f64 = dst_z - src_z
+    let dist: f64 = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if !std.f64.is_finite(dist) || dist > MEKATOOL_TELEPORT_MAX_RANGE.to_f64() {
+        return fail_res
+    }
+    let dist_blocks: i64 = std.f64.ceil(dist).to_i64()
+    let cost: i64 = mekatool_teleport_cost(dist_blocks)
+    if !MekaToolState.consume_energy(mut t, cost) {
+        return fail_res
+    }
+    MekaToolTeleportResult {
+        ok: true
+        dest_x: dst_x
+        dest_y: dst_y
+        dest_z: dst_z
+        energy_used: cost
+    }
+}
+
+/// Raycasts from `(origin, dir)` up to `MEKATOOL_TELEPORT_MAX_RANGE` and teleports beside the hit face
+/// when 2 vertical air blocks are clear at the landing position.
+pub fn mekatool_raycast_teleport(
+    mut t: MekaToolState,
+    dim: i32,
+    origin: marrow.Vec3d,
+    dir: marrow.Vec3d,
+) -> MekaToolTeleportResult needs { marrow.WorldRead } {
+    let fail_res: MekaToolTeleportResult = MekaToolTeleportResult {
+        ok: false
+        dest_x: origin.x
+        dest_y: origin.y
+        dest_z: origin.z
+        energy_used: 0i64
+    }
+    if !MekaToolState.is_enabled(t, TELEPORTATION) {
+        return fail_res
+    }
+    let .Some(hit) = marrow.WorldRead.raycast(dim, origin, dir, MEKATOOL_TELEPORT_MAX_RANGE) else {
+        return fail_res
+    }
+    let lx: i32 = hit.x + graph.dir_dx(hit.face)
+    let ly: i32 = hit.y + graph.dir_dy(hit.face)
+    let lz: i32 = hit.z + graph.dir_dz(hit.face)
+    if marrow.WorldRead.get_block(dim, lx, ly, lz) != 0u32
+        || marrow.WorldRead.get_block(dim, lx, ly + 1i32, lz) != 0u32
+    {
+        return fail_res
+    }
+    MekaToolState.execute_teleport(
+        mut t,
+        origin.x,
+        origin.y,
+        origin.z,
+        lx.to_f64() + 0.5f64,
+        ly.to_f64(),
+        lz.to_f64() + 0.5f64,
+    )
+}
+
+/// Encodes `t` into tagged `MTLV` bytes via `save.SaveWriter`.
+pub fn MekaToolState.encode_mtlv(t: MekaToolState) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(MEKATOOL_MTLV_VER, 96u64)
+    save.SaveWriter.put_i64(mut w, 1u16, t.energy)
+    save.SaveWriter.put_u16(mut w, 2u16, t.enabled_mask)
+    save.SaveWriter.put_u8(mut w, 3u16, t.mode_excavation)
+    save.SaveWriter.put_u8(mut w, 4u16, t.mode_attack)
+    save.SaveWriter.put_bytes(mut w, 5u16, t.modules)
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a `MekaToolState` from `MTLV` bytes produced by `MekaToolState.encode_mtlv`.
+pub fn MekaToolState.decode_mtlv(raw: [u8]) -> Option<MekaToolState> {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let t: MekaToolState = MekaToolState.new()
+    if save.SaveReader.get_optional_bytes(r, 5u16) is .Some(mb) {
+        let i: u64 = 0u64
+        while i < MEKATOOL_MODULE_SLOTS && i < mb.len() {
+            let cap: u8 = mekatool_module_max_installed(i.to_u8())
+            t.modules[i] = mt_min_u8(mb[i], cap)
+            i += 1u64
+        }
+    }
+    let cap: i64 = MekaToolState.max_energy(t)
+    let en: i64 = save.SaveReader.get_optional_i64(r, 1u16) ?? 0i64
+    t.energy = if en < 0i64 { 0i64 } else if en > cap { cap } else { en }
+    t.enabled_mask = save.SaveReader.get_optional_u16(r, 2u16) ?? 0u16
+    if mt_both_drop_mods_enabled(t) {
+        t.enabled_mask = t.enabled_mask & (~mt_mod_bit(FORTUNE))
+    }
+    t.mode_excavation = mt_min_u8(save.SaveReader.get_optional_u8(r, 3u16) ?? 0u8, t.modules[EXCAVATION_ESCALATION.to_u64()])
+    t.mode_attack = mt_min_u8(save.SaveReader.get_optional_u8(r, 4u16) ?? 0u8, t.modules[ATTACK_AMPLIFICATION.to_u64()])
+    .Some(t)
+}
+
+// ---------------------------------------------------------------------------
+// Cardboard Box (MTLV tile snapshot wrap/unwrap)
+// ---------------------------------------------------------------------------
+
+/// `save.SaveWriter` schema version for `CardboardBox` and `Configurator` wrench `MTLV` snapshots.
+pub const CARDBOARD_MTLV_SCHEMA_VER: u16 = 1u16
+
+priv const CB_TAG_BLOCK_ID: u16 = 1u16
+priv const CB_TAG_KIND: u16 = 2u16
+priv const CB_TAG_FLAGS: u16 = 3u16
+priv const CB_TAG_PORTS_MODES: u16 = 10u16
+priv const CB_TAG_PORTS_MASKS: u16 = 11u16
+priv const CB_TAG_PORTS_CHANS: u16 = 12u16
+priv const CB_TAG_PORTS_WRENCH: u16 = 13u16
+priv const CB_TAG_PORTS_RS: u16 = 14u16
+priv const CB_TAG_PAYLOAD: u16 = 20u16
+
+/// Captured `MTLV` tile snapshot produced by `cardboard_capture_tile_mtlv` or `Configurator` wrench.
+pub struct CardboardSnapshot {
+    /// Canonical `namespace:path` block identifier accepted by `on_block_place`.
+    pub block_id: str
+    /// Original `MekBlockKind` discriminant.
+    pub kind: MekBlockKind
+    /// Original `WorldPool.dense_flags` word.
+    pub flags: u16
+    /// Self-contained `save.SaveWriter` `MTLV` payload preserving block entity contents.
+    pub mtlv_bytes: Vec<u8>
+}
+
+priv fn mt_join2(a: str, b: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    buf.push_bytes(a)
+    buf.push_bytes(b)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn mt_join3(a: str, b: str, c: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    buf.push_bytes(a)
+    buf.push_bytes(b)
+    buf.push_bytes(c)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn mt_machine_base_id(kind: MekMachineKind) -> str {
+    match kind {
+        .EnergizedSmelter => "mekanism:energized_smelter",
+        .EnrichmentChamber => "mekanism:enrichment_chamber",
+        .Crusher => "mekanism:crusher",
+        .MetallurgicInfuser => "mekanism:metallurgic_infuser",
+        .PurificationChamber => "mekanism:purification_chamber",
+        .OsmiumCompressor => "mekanism:osmium_compressor",
+        .ChemicalInjectionChamber => "mekanism:chemical_injection_chamber",
+        .Combiner => "mekanism:combiner",
+        .PrecisionSawmill => "mekanism:precision_sawmill",
+        .ElectrolyticSeparator => "mekanism:electrolytic_separator",
+        .RotaryCondensentrator => "mekanism:rotary_condensentrator",
+        .ChemicalOxidizer => "mekanism:chemical_oxidizer",
+        .ChemicalInfuser => "mekanism:chemical_infuser",
+        .ChemicalDissolution => "mekanism:chemical_dissolution_chamber",
+        .ChemicalWasher => "mekanism:chemical_washer",
+        .ChemicalCrystallizer => "mekanism:chemical_crystallizer",
+        .PressurizedReaction => "mekanism:pressurized_reaction_chamber",
+        .IsotopicCentrifuge => "mekanism:isotopic_centrifuge",
+        .SolarNeutronActivator => "mekanism:solar_neutron_activator",
+        .HeatGen => "mekanismgenerators:heat_generator",
+        .SolarGen => "mekanismgenerators:solar_generator",
+        .WindGen => "mekanismgenerators:wind_generator",
+        .BioGen => "mekanismgenerators:bio_generator",
+        .GasBurningGen => "mekanismgenerators:gas_burning_generator",
+    }
+}
+
+priv fn mt_factory_type_idx(kind: MekMachineKind) -> u8 {
+    match kind {
+        .EnergizedSmelter => 0u8,
+        .EnrichmentChamber => 1u8,
+        .Crusher => 2u8,
+        .OsmiumCompressor => 3u8,
+        .Combiner => 4u8,
+        .PurificationChamber => 5u8,
+        .ChemicalInjectionChamber => 6u8,
+        .MetallurgicInfuser => 7u8,
+        _ => 8u8,
+    }
+}
+
+priv fn mt_block_id_for_row(st: MekModState, bk: MekBlockKind, flags: u16, payload: u32) -> str {
+    let pu: u64 = payload.to_u64()
+    match bk {
+        .Machine => {
+            if pu >= st.machines.kind.len() {
+                return ""
+            }
+            let mk: MekMachineKind = st.machines.kind[pu]
+            let tr: Tier = st.machines.tier[pu]
+            if st.machines.is_factory[pu] {
+                let pfx: str = mt_join3("mekanism:", tier_name(tier_to_u8(tr)), "_")
+                mt_join3(pfx, factory_type_name(mt_factory_type_idx(mk)), "_factory")
+            } else {
+                mt_machine_base_id(mk)
+            }
+        },
+        .EnergyCube => mt_join3("mekanism:", tier_name((flags % 5u16).to_u8()), "_energy_cube"),
+        .FluidTank => mt_join3("mekanism:", tier_name((flags % 5u16).to_u8()), "_fluid_tank"),
+        .ChemicalTank => mt_join3("mekanism:", tier_name((flags % 5u16).to_u8()), "_chemical_tank"),
+        .Bin => mt_join3("mekanism:", tier_name((flags % 5u16).to_u8()), "_bin"),
+        .FormulaicAssemblicator => "mekanism:formulaic_assemblicator",
+        .DigitalMiner => "mekanism:digital_miner",
+        .QioDriveArray => "mekanism:qio_drive_array",
+        .QioDashboard => "mekanism:qio_dashboard",
+        .QioImporter => "mekanism:qio_importer",
+        .QioExporter => "mekanism:qio_exporter",
+        .QioRedstoneAdapter => "mekanism:qio_redstone_adapter",
+        .LogisticalSorter => "mekanism:logistical_sorter",
+        .Teleporter => "mekanism:teleporter",
+        .TeleporterFrame => "mekanism:teleporter_frame",
+        .QuantumEntangloporter => "mekanism:quantum_entangloporter",
+        .Laser => "mekanism:laser",
+        .LaserAmplifier => "mekanism:laser_amplifier",
+        .LaserTractorBeam => "mekanism:laser_tractor_beam",
+        .Chargepad => "mekanism:chargepad",
+        .ModificationStation => "mekanism:modification_station",
+        .Oredictionificator => "mekanism:oredictionificator",
+        .SeismicVibrator => "mekanism:seismic_vibrator",
+        .PaintingMachine => "mekanism:painting_machine",
+        .PigmentExtractor => "mekanism:pigment_extractor",
+        .PigmentMixer => "mekanism:pigment_mixer",
+        .NutritionalLiquifier => "mekanism:nutritional_liquifier",
+        .AntiprotonicNucleosynthesizer => "mekanism:antiprotonic_nucleosynthesizer",
+        .DimensionalStabilizer => "mekanism:dimensional_stabilizer",
+        .SecurityDesk => "mekanism:security_desk",
+        .IndustrialAlarm => "mekanism:industrial_alarm",
+        .PersonalChest => "mekanism:personal_chest",
+        .PersonalBarrel => "mekanism:personal_barrel",
+        .ElectricPump => "mekanism:electric_pump",
+        .FluidicPlenisher => "mekanism:fluidic_plenisher",
+        .ResistiveHeater => "mekanism:resistive_heater",
+        .FuelwoodHeater => "mekanism:fuelwood_heater",
+        .SteelCasing => "mekanism:steel_casing",
+        .DynamicTank => "mekanism:dynamic_tank",
+        .DynamicValve => "mekanism:dynamic_valve",
+        .BoilerCasing => "mekanism:boiler_casing",
+        .BoilerValve => "mekanism:boiler_valve",
+        .PressureDisperser => "mekanism:pressure_disperser",
+        .SuperheatingElement => "mekanism:superheating_element",
+        .InductionCasing => "mekanism:induction_casing",
+        .InductionPort => "mekanism:induction_port",
+        .InductionCell => mt_join3("mekanism:", tier_name((flags % 4u16).to_u8()), "_induction_cell"),
+        .InductionProvider => mt_join3("mekanism:", tier_name((flags % 4u16).to_u8()), "_induction_provider"),
+        .ThermalEvaporationBlock => "mekanism:thermal_evaporation_block",
+        .ThermalEvaporationValve => "mekanism:thermal_evaporation_valve",
+        .ThermalEvaporationController => "mekanism:thermal_evaporation_controller",
+        .StructuralGlass => "mekanism:structural_glass",
+        .ReactorGlass => "mekanismgenerators:reactor_glass",
+        .AdvancedSolarGenerator => "mekanismgenerators:advanced_solar_generator",
+        .RadioactiveWasteBarrel => "mekanism:radioactive_waste_barrel",
+        .Transmitter => {
+            if pu >= st.transmitters.node_kind.len() {
+                return ""
+            }
+            let fl: u8 = st.transmitters.node_flags[pu]
+            if (fl & TX_FLAG_RESTRICTIVE) != 0u8 {
+                "mekanism:restrictive_transporter"
+            } else if (fl & TX_FLAG_DIVERSION) != 0u8 {
+                "mekanism:diversion_transporter"
+            } else {
+                let pfx: str = mt_join3("mekanism:", tier_name(st.transmitters.node_tier[pu]), "_")
+                mt_join2(pfx, transmitter_family_name(st.transmitters.node_kind[pu]))
+            }
+        },
+        _ => "",
+    }
+}
+
+/// Returns `true` when `kind` (or a formed multiblock member) cannot be wrapped in a Cardboard Box.
+pub fn cardboard_is_blacklisted(kind: MekBlockKind, is_formed_multiblock: bool) -> bool {
+    if is_formed_multiblock {
+        return true
+    }
+    match kind {
+        .CardboardBox => true,
+        .RadioactiveWasteBarrel => true,
+        .Ore => true,
+        .DeepslateOre => true,
+        .FissionReactorCasing => true,
+        .FissionReactorPort => true,
+        .FissionReactorLogicAdapter => true,
+        .FissionFuelAssembly => true,
+        .ControlRodAssembly => true,
+        .FusionReactorController => true,
+        .FusionReactorFrame => true,
+        .FusionReactorPort => true,
+        .FusionReactorLogicAdapter => true,
+        .LaserFocusMatrix => true,
+        .SpsCasing => true,
+        .SpsPort => true,
+        .SuperchargedCoil => true,
+        _ => false,
+    }
+}
+
+priv fn mt_encode_machine_payload(pool: MekMachinePool, idx: u64, mut w: save.SaveWriter) {
+    save.SaveWriter.begin_nested(mut w, CB_TAG_PAYLOAD)
+    save.SaveWriter.put_bool(mut w, 1u16, pool.auto_sort[idx])
+    let u: UpgradeCounts = pool.upgrades[idx]
+    let upg_bytes: [u8; 7] = [u.speed, u.energy, u.gas, u.filter, u.muffling, u.anchor, u.stone_gen]
+    save.SaveWriter.put_bytes(mut w, 2u16, upg_bytes)
+    save.SaveWriter.put_u32(mut w, 3u16, pool.side_cfg[idx])
+    save.SaveWriter.put_i64(mut w, 4u16, pool.energy[idx])
+    save.SaveWriter.put_u64(mut w, 5u16, pool.fluid_in_key[idx])
+    save.SaveWriter.put_i64(mut w, 6u16, pool.fluid_in_mb[idx])
+    save.SaveWriter.put_u64(mut w, 7u16, pool.fluid_out_key[idx])
+    save.SaveWriter.put_i64(mut w, 8u16, pool.fluid_out_mb[idx])
+    save.SaveWriter.put_u64(mut w, 9u16, pool.chem_in_key[idx])
+    save.SaveWriter.put_i64(mut w, 10u16, pool.chem_in_mb[idx])
+    save.SaveWriter.put_u64(mut w, 11u16, pool.chem_in2_key[idx])
+    save.SaveWriter.put_i64(mut w, 12u16, pool.chem_in2_mb[idx])
+    save.SaveWriter.put_u64(mut w, 13u16, pool.chem_out_key[idx])
+    save.SaveWriter.put_i64(mut w, 14u16, pool.chem_out_mb[idx])
+    save.SaveWriter.put_u64(mut w, 15u16, pool.chem_out2_key[idx])
+    save.SaveWriter.put_i64(mut w, 16u16, pool.chem_out2_mb[idx])
+    save.SaveWriter.put_i64(mut w, 17u16, pool.fuel_ticks_rem[idx].to_i64())
+    save.SaveWriter.put_i64(mut w, 18u16, pool.fuel_fe_per_tick[idx])
+    save.SaveWriter.put_u8(mut w, 19u16, pool.redstone_mode[idx])
+    let in_b: Vec<u8> = resource.Inventory.serialize_bin(pool.input_inv[idx])
+    save.SaveWriter.put_bytes(mut w, 20u16, in_b.view_of())
+    let out_b: Vec<u8> = resource.Inventory.serialize_bin(pool.output_inv[idx])
+    save.SaveWriter.put_bytes(mut w, 21u16, out_b.view_of())
+    save.SaveWriter.end_nested(mut w)
+}
+
+priv fn mt_decode_machine_payload(pr: save.SaveReader, mut pool: MekMachinePool, idx: u64) {
+    if save.SaveReader.get_optional_bool(pr, 1u16) is .Some(v) { pool.auto_sort[idx] = v }
+    if save.SaveReader.get_optional_bytes(pr, 2u16) is .Some(ub) {
+        if ub.len() >= 7u64 {
+            MekMachinePool.set_upgrades(mut pool, idx, UpgradeCounts {
+                speed: ub[0u64],
+                energy: ub[1u64],
+                gas: ub[2u64],
+                filter: ub[3u64],
+                muffling: ub[4u64],
+                anchor: ub[5u64],
+                stone_gen: ub[6u64],
+            })
+        }
+    }
+    if save.SaveReader.get_optional_u32(pr, 3u16) is .Some(v) { pool.side_cfg[idx] = v }
+    if save.SaveReader.get_optional_i64(pr, 4u16) is .Some(v) {
+        let cap: i64 = pool.energy_cap[idx]
+        pool.energy[idx] = if v < 0i64 { 0i64 } else if v > cap { cap } else { v }
+    }
+    if save.SaveReader.get_optional_u64(pr, 5u16) is .Some(k) { pool.fluid_in_key[idx] = k }
+    if save.SaveReader.get_optional_i64(pr, 6u16) is .Some(v) { pool.fluid_in_mb[idx] = if v < 0i64 { 0i64 } else { v } }
+    if save.SaveReader.get_optional_u64(pr, 7u16) is .Some(k) { pool.fluid_out_key[idx] = k }
+    if save.SaveReader.get_optional_i64(pr, 8u16) is .Some(v) { pool.fluid_out_mb[idx] = if v < 0i64 { 0i64 } else { v } }
+    if save.SaveReader.get_optional_u64(pr, 9u16) is .Some(k) { pool.chem_in_key[idx] = k }
+    if save.SaveReader.get_optional_i64(pr, 10u16) is .Some(v) { pool.chem_in_mb[idx] = if v < 0i64 { 0i64 } else { v } }
+    if save.SaveReader.get_optional_u64(pr, 11u16) is .Some(k) { pool.chem_in2_key[idx] = k }
+    if save.SaveReader.get_optional_i64(pr, 12u16) is .Some(v) { pool.chem_in2_mb[idx] = if v < 0i64 { 0i64 } else { v } }
+    if save.SaveReader.get_optional_u64(pr, 13u16) is .Some(k) { pool.chem_out_key[idx] = k }
+    if save.SaveReader.get_optional_i64(pr, 14u16) is .Some(v) { pool.chem_out_mb[idx] = if v < 0i64 { 0i64 } else { v } }
+    if save.SaveReader.get_optional_u64(pr, 15u16) is .Some(k) { pool.chem_out2_key[idx] = k }
+    if save.SaveReader.get_optional_i64(pr, 16u16) is .Some(v) { pool.chem_out2_mb[idx] = if v < 0i64 { 0i64 } else { v } }
+    if save.SaveReader.get_optional_i64(pr, 17u16) is .Some(v) { pool.fuel_ticks_rem[idx] = if v < 0i64 { 0i32 } else { v.to_i32() } }
+    if save.SaveReader.get_optional_i64(pr, 18u16) is .Some(v) { pool.fuel_fe_per_tick[idx] = if v < 0i64 { 0i64 } else { v } }
+    if save.SaveReader.get_optional_u8(pr, 19u16) is .Some(v) { pool.redstone_mode[idx] = v }
+    if save.SaveReader.get_optional_bytes(pr, 20u16) is .Some(ib) {
+        if resource.Inventory.deserialize_bin(ib) is .Some(inv) {
+            if resource.Inventory.slot_count(inv) == resource.Inventory.slot_count(pool.input_inv[idx]) {
+                pool.input_inv[idx] = move inv
+            }
+        }
+    }
+    if save.SaveReader.get_optional_bytes(pr, 21u16) is .Some(ob) {
+        if resource.Inventory.deserialize_bin(ob) is .Some(inv) {
+            if resource.Inventory.slot_count(inv) == resource.Inventory.slot_count(pool.output_inv[idx]) {
+                pool.output_inv[idx] = move inv
+            }
+        }
+    }
+}
+
+/// Serializes the placed tile at `(dim, x, y, z)` and its `SidePortTable` into an `MTLV` snapshot.
+/// Returns `.None` if absent or blacklisted for Cardboard Box / wrench serialization.
+pub fn cardboard_capture_tile_mtlv(
+    st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<CardboardSnapshot> {
+    let pos: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+    let .Some(h) = world_pool.WorldPool.get_at(st.world_pool, pos) else {
+        return .None
+    }
+    let .Some(dense) = world_pool.WorldPool.dense_of(st.world_pool, h) else {
+        return .None
+    }
+    let du: u64 = dense.to_u64()
+    if du >= st.world_pool.dense_kind.len() || du >= st.world_payload.len() {
+        return .None
+    }
+    let .Some(bk) = mek_block_kind_from_u16(st.world_pool.dense_kind[du]) else {
+        return .None
+    }
+    let flags: u16 = st.world_pool.dense_flags[du]
+    let payload: u32 = st.world_payload[du]
+    let is_formed: bool = world_pool.WorldHandle.is_valid(world_pool.WorldPool.multiblock_root(st.world_pool, h))
+    if cardboard_is_blacklisted(bk, is_formed) {
+        return .None
+    }
+    let block_id: str = mt_block_id_for_row(st, bk, flags, payload)
+    if block_id.len() == 0u64 {
+        return .None
+    }
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(CARDBOARD_MTLV_SCHEMA_VER, 256u64)
+    save.SaveWriter.put_str(mut w, CB_TAG_BLOCK_ID, block_id)
+    save.SaveWriter.put_u16(mut w, CB_TAG_KIND, mek_block_kind_to_u16(bk))
+    save.SaveWriter.put_u16(mut w, CB_TAG_FLAGS, flags)
+    if du < st.ports.modes.len() {
+        save.SaveWriter.put_bytes(mut w, CB_TAG_PORTS_MODES, st.ports.modes[du])
+        save.SaveWriter.put_bytes(mut w, CB_TAG_PORTS_MASKS, st.ports.kind_masks[du])
+        save.SaveWriter.put_bytes(mut w, CB_TAG_PORTS_CHANS, st.ports.channels[du])
+        save.SaveWriter.put_bytes(mut w, CB_TAG_PORTS_WRENCH, st.ports.wrench_disabled[du])
+        save.SaveWriter.put_bytes(mut w, CB_TAG_PORTS_RS, st.ports.redstone_modes[du])
+    }
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.kind.len() {
+        mt_encode_machine_payload(st.machines, pu, mut w)
+    } else if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
+        save.SaveWriter.begin_nested(mut w, CB_TAG_PAYLOAD)
+        save.SaveWriter.put_i64(mut w, 1u16, st.energy_cubes.cubes[pu].energy)
+        save.SaveWriter.put_u32(mut w, 2u16, st.energy_cubes.side_cfg[pu])
+        save.SaveWriter.put_u8(mut w, 3u16, st.energy_cubes.redstone_mode[pu])
+        let cb: Vec<u8> = resource.Inventory.serialize_bin(st.energy_cubes.charge_inv[pu])
+        save.SaveWriter.put_bytes(mut w, 4u16, cb.view_of())
+        save.SaveWriter.end_nested(mut w)
+    } else if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
+        let ab: Vec<u8> = FormulaicAssemblicator.encode_blob(st.assemblicators[pu], false)
+        save.SaveWriter.put_bytes(mut w, CB_TAG_PAYLOAD, ab.view_of())
+    } else if bk == .DigitalMiner && pu < st.miners.len() {
+        let mb: Vec<u8> = encode_miner_blob(st.miners[pu], false)
+        save.SaveWriter.put_bytes(mut w, CB_TAG_PAYLOAD, mb.view_of())
+    }
+    .Some(CardboardSnapshot {
+        block_id: block_id
+        kind: bk
+        flags: flags
+        mtlv_bytes: save.SaveWriter.finish(move w)
+    })
+}
+
+priv fn mt_restore_ports_6(mut dst: [u8; 6], src: [u8]) -> [u8; 6] {
+    let i: u64 = 0u64
+    while i < 6u64 && i < src.len() {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    dst
+}
+
+priv fn mt_decode_asm_res(raw: [u8]) -> Result<FormulaicAssemblicator, save.SaveError> {
+    try {
+        .Ok(FormulaicAssemblicator.decode_blob(raw, 1_048_576u32)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn mt_decode_miner_res(raw: [u8]) -> Result<MinerState, save.SaveError> {
+    try {
+        .Ok(decode_miner_blob(raw, 16_777_216u32)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// Restores a block from `mtlv_bytes` (produced by `cardboard_capture_tile_mtlv`, `cardboard_wrap`,
+/// or `Configurator` wrench) onto `(dim, x, y, z)`. If a `CardboardBox` currently occupies that
+/// position it is removed first; returns `false` if occupied by another block or snapshot invalid.
+pub fn cardboard_unwrap(
+    mut st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    mtlv_bytes: [u8],
+) -> bool {
+    let .Some(r) = save.SaveReader.open(mtlv_bytes) else {
+        return false
+    }
+    let block_id: str = (save.SaveReader.get_optional_str(r, CB_TAG_BLOCK_ID) ?? "").clone()
+    let kind_raw: u16 = save.SaveReader.get_optional_u16(r, CB_TAG_KIND) ?? 0u16
+    if block_id.len() == 0u64 || mek_parse_block(block_id).is_none() {
+        return false
+    }
+    let .Some(bk) = mek_block_kind_from_u16(kind_raw) else {
+        return false
+    }
+    if find_block_at(st, dim, x, y, z) is .Some((existing_bk, _)) {
+        if existing_bk != .CardboardBox {
+            return false
+        }
+        let _: Vec<(u64, i64)> = on_block_break(mut st, dim, x, y, z)
+    }
+    if !on_block_place(mut st, block_id, dim, x, y, z) {
+        return false
+    }
+    let .Some(h) = world_pool.WorldPool.get_at(st.world_pool, world_pool.DimPos.new(dim, x, y, z)) else {
+        return false
+    }
+    let .Some(dense) = world_pool.WorldPool.dense_of(st.world_pool, h) else {
+        return false
+    }
+    let du: u64 = dense.to_u64()
+    if du < st.ports.modes.len() {
+        if save.SaveReader.get_optional_bytes(r, CB_TAG_PORTS_MODES) is .Some(b) {
+            st.ports.modes[du] = mt_restore_ports_6(mut st.ports.modes[du], b)
+        }
+        if save.SaveReader.get_optional_bytes(r, CB_TAG_PORTS_MASKS) is .Some(b) {
+            st.ports.kind_masks[du] = mt_restore_ports_6(mut st.ports.kind_masks[du], b)
+        }
+        if save.SaveReader.get_optional_bytes(r, CB_TAG_PORTS_CHANS) is .Some(b) {
+            st.ports.channels[du] = mt_restore_ports_6(mut st.ports.channels[du], b)
+        }
+        if save.SaveReader.get_optional_bytes(r, CB_TAG_PORTS_WRENCH) is .Some(b) {
+            st.ports.wrench_disabled[du] = mt_restore_ports_6(mut st.ports.wrench_disabled[du], b)
+        }
+        if save.SaveReader.get_optional_bytes(r, CB_TAG_PORTS_RS) is .Some(b) {
+            st.ports.redstone_modes[du] = mt_restore_ports_6(mut st.ports.redstone_modes[du], b)
+        }
+    }
+    let pu: u64 = st.world_payload[du].to_u64()
+    if bk == .Machine && pu < st.machines.kind.len() {
+        if save.SaveReader.get_optional_nested(r, CB_TAG_PAYLOAD) is .Some(pr) {
+            mt_decode_machine_payload(pr, mut st.machines, pu)
+        }
+    } else if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
+        if save.SaveReader.get_optional_nested(r, CB_TAG_PAYLOAD) is .Some(pr) {
+            if save.SaveReader.get_optional_i64(pr, 1u16) is .Some(en) {
+                let cap: i64 = st.energy_cubes.cubes[pu].capacity
+                st.energy_cubes.cubes[pu].energy = if en < 0i64 { 0i64 } else if en > cap { cap } else { en }
+            }
+            if save.SaveReader.get_optional_u32(pr, 2u16) is .Some(sc) {
+                st.energy_cubes.side_cfg[pu] = sc
+            }
+            if save.SaveReader.get_optional_u8(pr, 3u16) is .Some(rs) {
+                st.energy_cubes.redstone_mode[pu] = rs
+            }
+            if save.SaveReader.get_optional_bytes(pr, 4u16) is .Some(cb) {
+                if resource.Inventory.deserialize_bin(cb) is .Some(inv) {
+                    if resource.Inventory.slot_count(inv) == ENERGY_CUBE_INV_SLOTS {
+                        st.energy_cubes.charge_inv[pu] = move inv
+                    }
+                }
+            }
+        }
+    } else if bk == .FormulaicAssemblicator && pu < st.assemblicators.len() {
+        if save.SaveReader.get_optional_bytes(r, CB_TAG_PAYLOAD) is .Some(ab) {
+            match mt_decode_asm_res(ab) {
+                .Ok(asm) => st.assemblicators[pu] = move asm,
+                .Err(_e) => return false,
+            }
+        }
+    } else if bk == .DigitalMiner && pu < st.miners.len() {
+        if save.SaveReader.get_optional_bytes(r, CB_TAG_PAYLOAD) is .Some(mb) {
+            match mt_decode_miner_res(mb) {
+                .Ok(miner) => st.miners[pu] = move miner,
+                .Err(_e) => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Wraps the non-blacklisted block at `(dim, x, y, z)` in a `mekanism:cardboard_box`,
+/// removing the original without spilling contents and returning its serialized `MTLV` snapshot.
+pub fn cardboard_wrap(
+    mut st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<Vec<u8>> {
+    let .Some(snap) = cardboard_capture_tile_mtlv(st, dim, x, y, z) else {
+        return .None
+    }
+    let _: Vec<(u64, i64)> = on_block_break(mut st, dim, x, y, z)
+    let _: bool = on_block_place(mut st, "mekanism:cardboard_box", dim, x, y, z)
+    .Some(snap.mtlv_bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Configurator (8 wrench/config modes)
+// ---------------------------------------------------------------------------
+
+/// Default Configurator energy capacity in FE (matches `defs.blood`).
+pub const CONFIGURATOR_ENERGY_CAP: i64 = 60_000i64
+
+/// Energy cost in FE to toggle or rotate a block face with the Configurator.
+pub const CONFIGURATOR_CONFIG_COST: i64 = 50i64
+
+/// Energy cost in FE to dismantle a block with the Configurator in `Wrench` mode.
+pub const CONFIGURATOR_WRENCH_COST: i64 = 200i64
+
+/// Total number of Configurator operating modes (`8`).
+pub const CONFIGURATOR_MODE_COUNT: u8 = 8u8
+
+/// Sentinel `paint_color` telling `configurator_use_on_block` to leave color unchanged or cycle.
+pub const CONFIGURATOR_COLOR_CYCLE: u8 = 0xFFu8
+
+/// The 8 operating modes cycled by shift-scroll on a Mekanism Configurator.
+@derive(Copy, Eq)
+pub enum ConfiguratorMode {
+    /// Configure Item IO on machines and pull/push/none on Logistical Transporters (`0`).
+    ConfigItems
+    /// Configure Fluid IO on machines and Mechanical Pipes (`1`).
+    ConfigFluids
+    /// Configure Chemical IO on machines and Pressurized Tubes (`2`).
+    ConfigChemicals
+    /// Configure Energy IO on machines and Universal Cables (`3`).
+    ConfigEnergy
+    /// Configure Heat IO on machines and Thermodynamic Conductors (`4`).
+    ConfigHeat
+    /// Clear face IO mode (and transporter paint color) (`5`).
+    Empty
+    /// Rotate horizontal block faces 90 degrees (`6`).
+    Rotate
+    /// Dismantle a single-block tile preserving serialized `MTLV` contents (`7`).
+    Wrench
+}
+
+/// Encodes `mode` as `u8` (`0..=7`).
+pub fn ConfiguratorMode.to_u8(mode: ConfiguratorMode) -> u8 {
+    match mode {
+        .ConfigItems => 0u8,
+        .ConfigFluids => 1u8,
+        .ConfigChemicals => 2u8,
+        .ConfigEnergy => 3u8,
+        .ConfigHeat => 4u8,
+        .Empty => 5u8,
+        .Rotate => 6u8,
+        .Wrench => 7u8,
+    }
+}
+
+/// Decodes `ConfiguratorMode` from `u8` (`0..=7`).
+pub fn ConfiguratorMode.from_u8(raw: u8) -> Option<ConfiguratorMode> {
+    if raw == 0u8 { .Some(.ConfigItems) }
+    else if raw == 1u8 { .Some(.ConfigFluids) }
+    else if raw == 2u8 { .Some(.ConfigChemicals) }
+    else if raw == 3u8 { .Some(.ConfigEnergy) }
+    else if raw == 4u8 { .Some(.ConfigHeat) }
+    else if raw == 5u8 { .Some(.Empty) }
+    else if raw == 6u8 { .Some(.Rotate) }
+    else if raw == 7u8 { .Some(.Wrench) }
+    else { .None }
+}
+
+/// Cycles `mode` by signed `delta` (wrapping cleanly across all 8 modes).
+pub fn ConfiguratorMode.cycle(mode: ConfiguratorMode, delta: i32) -> ConfiguratorMode {
+    let m: i32 = CONFIGURATOR_MODE_COUNT.to_i32()
+    let cur: i32 = ConfiguratorMode.to_u8(mode).to_i32()
+    let rem: i32 = (cur + delta) % m
+    let next: u8 = (if rem < 0i32 { rem + m } else { rem }).to_u8()
+    ConfiguratorMode.from_u8(next) ?? .ConfigItems
+}
+
+/// Returns the `MEK_PORT_MASK_*` bit associated with `Config*` modes (`0` for Empty/Rotate/Wrench).
+pub fn ConfiguratorMode.domain_mask(mode: ConfiguratorMode) -> u8 {
+    match mode {
+        .ConfigItems => MEK_PORT_MASK_ITEM,
+        .ConfigFluids => MEK_PORT_MASK_FLUID,
+        .ConfigChemicals => MEK_PORT_MASK_CHEMICAL,
+        .ConfigEnergy => MEK_PORT_MASK_ENERGY,
+        .ConfigHeat => MEK_PORT_MASK_HEAT,
+        _ => 0u8,
+    }
+}
+
+/// Returns a short display label for `mode`.
+pub fn ConfiguratorMode.label(mode: ConfiguratorMode) -> str {
+    match mode {
+        .ConfigItems => "Config Items",
+        .ConfigFluids => "Config Fluids",
+        .ConfigChemicals => "Config Chemicals",
+        .ConfigEnergy => "Config Energy",
+        .ConfigHeat => "Config Heat",
+        .Empty => "Empty",
+        .Rotate => "Rotate",
+        .Wrench => "Wrench",
+    }
+}
+
+/// Handheld Configurator tool state.
+@derive(Copy, Eq)
+pub struct ConfiguratorState {
+    /// Currently active mode (`0..=7`).
+    pub mode: ConfiguratorMode
+    /// Stored FE (`0..=energy_cap`).
+    pub energy: i64
+    /// Maximum FE capacity (default `CONFIGURATOR_ENERGY_CAP`).
+    pub energy_cap: i64
+}
+
+/// Creates a fully charged `ConfiguratorState` in `ConfigItems` mode.
+pub fn ConfiguratorState.new() -> ConfiguratorState {
+    ConfiguratorState {
+        mode: .ConfigItems
+        energy: CONFIGURATOR_ENERGY_CAP
+        energy_cap: CONFIGURATOR_ENERGY_CAP
+    }
+}
+
+/// Outcome returned by `configurator_use_on_block`.
+pub struct ConfiguratorResult {
+    /// `true` when the target block or transmitter was modified or dismantled.
+    pub changed: bool
+    /// `true` when `Wrench` mode dismantled the block.
+    pub dismantled: bool
+    /// Canonical item drop key (`ResourceKey.bits`) when `dismantled` is `true`.
+    pub drop_key: u64
+    /// Canonical `namespace:path` block ID when `dismantled` is `true`.
+    pub block_id: str
+    /// Serialized `MTLV` tile snapshot preserving contents when `dismantled` is `true`.
+    pub snapshot_mtlv: Vec<u8>
+    /// Updated face mode byte (`TX_FACE_*` or `PortMode.to_u8`).
+    pub new_face_mode: u8
+    /// Updated transporter color byte (`0..=16`).
+    pub new_color: u8
+    /// FE deducted from the Configurator.
+    pub energy_used: i64
+}
+
+priv fn mt_cfg_empty_result() -> ConfiguratorResult {
+    ConfiguratorResult {
+        changed: false
+        dismantled: false
+        drop_key: 0u64
+        block_id: ""
+        snapshot_mtlv: Vec.new<u8>()
+        new_face_mode: 0u8
+        new_color: 0u8
+        energy_used: 0i64
+    }
+}
+
+priv fn mt_next_side_mode_machine(m: SideMode) -> SideMode {
+    match m {
+        .None => .Input,
+        .Input => .Output,
+        .Output => .InputOutput,
+        .InputOutput => .Energy,
+        .Energy => .Extra,
+        .Extra => .None,
+    }
+}
+
+priv fn mt_next_side_mode_cube(m: SideMode) -> SideMode {
+    match m {
+        .None => .Input,
+        .Input => .Output,
+        _ => .None,
+    }
+}
+
+priv fn mt_rotate_arr_6(a: [u8; 6], cw: bool) -> [u8; 6] {
+    let n: u8 = a[world_pool.FACE_NORTH.to_u64()]
+    let s: u8 = a[world_pool.FACE_SOUTH.to_u64()]
+    let w: u8 = a[world_pool.FACE_WEST.to_u64()]
+    let e: u8 = a[world_pool.FACE_EAST.to_u64()]
+    let out: [u8; 6] = a
+    if cw {
+        out[world_pool.FACE_EAST.to_u64()] = n
+        out[world_pool.FACE_SOUTH.to_u64()] = e
+        out[world_pool.FACE_WEST.to_u64()] = s
+        out[world_pool.FACE_NORTH.to_u64()] = w
+    } else {
+        out[world_pool.FACE_WEST.to_u64()] = n
+        out[world_pool.FACE_NORTH.to_u64()] = e
+        out[world_pool.FACE_EAST.to_u64()] = s
+        out[world_pool.FACE_SOUTH.to_u64()] = w
+    }
+    out
+}
+
+priv fn mt_rotate_side_cfg(sc: u32, cw: bool) -> u32 {
+    let n: SideMode = get_side_mode(sc, world_pool.FACE_NORTH)
+    let s: SideMode = get_side_mode(sc, world_pool.FACE_SOUTH)
+    let w: SideMode = get_side_mode(sc, world_pool.FACE_WEST)
+    let e: SideMode = get_side_mode(sc, world_pool.FACE_EAST)
+    let out: u32 = sc
+    if cw {
+        out = set_side_mode(out, world_pool.FACE_EAST, n)
+        out = set_side_mode(out, world_pool.FACE_SOUTH, e)
+        out = set_side_mode(out, world_pool.FACE_WEST, s)
+        out = set_side_mode(out, world_pool.FACE_NORTH, w)
+    } else {
+        out = set_side_mode(out, world_pool.FACE_WEST, n)
+        out = set_side_mode(out, world_pool.FACE_NORTH, e)
+        out = set_side_mode(out, world_pool.FACE_EAST, s)
+        out = set_side_mode(out, world_pool.FACE_SOUTH, w)
+    }
+    out
+}
+
+/// Applies the Configurator in its active mode to `face` of the block at `(dim, x, y, z)`.
+///
+/// Pass `paint_color <= TRANSIT_COLOR_MAX` to explicitly paint a `LogisticalTransporter`, or
+/// `CONFIGURATOR_COLOR_CYCLE` to cycle color when non-sneaking in a `Config*` mode.
+pub fn configurator_use_on_block(
+    mut cfg: ConfiguratorState,
+    mut st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    sneaking: bool,
+    paint_color: u8,
+) -> ConfiguratorResult {
+    let res: ConfiguratorResult = mt_cfg_empty_result()
+    if face >= world_pool.FACE_COUNT {
+        return res
+    }
+    let pos: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+    let .Some(h) = world_pool.WorldPool.get_at(st.world_pool, pos) else {
+        return res
+    }
+    let .Some(dense) = world_pool.WorldPool.dense_of(st.world_pool, h) else {
+        return res
+    }
+    let du: u64 = dense.to_u64()
+    if du >= st.world_pool.dense_kind.len() || du >= st.world_payload.len() {
+        return res
+    }
+    let .Some(bk) = mek_block_kind_from_u16(st.world_pool.dense_kind[du]) else {
+        return res
+    }
+    let payload: u32 = st.world_payload[du]
+    let pu: u64 = payload.to_u64()
+
+    if cfg.mode is .Wrench {
+        if !sneaking || cfg.energy < CONFIGURATOR_WRENCH_COST {
+            return res
+        }
+        let .Some(snap) = cardboard_capture_tile_mtlv(st, dim, x, y, z) else {
+            return res
+        }
+        let drops: Vec<(u64, i64)> = on_block_break(mut st, dim, x, y, z)
+        let dkey: u64 = if drops.len() > 0u64 { drops[0u64].0 } else { 0u64 }
+        cfg.energy -= CONFIGURATOR_WRENCH_COST
+        res.changed = true
+        res.dismantled = true
+        res.drop_key = dkey
+        res.block_id = snap.block_id
+        res.snapshot_mtlv = snap.mtlv_bytes
+        res.energy_used = CONFIGURATOR_WRENCH_COST
+        return res
+    }
+
+    if cfg.energy < CONFIGURATOR_CONFIG_COST {
+        return res
+    }
+
+    if cfg.mode is .Rotate {
+        let cw: bool = !sneaking
+        if du < st.ports.modes.len() {
+            st.ports.modes[du] = mt_rotate_arr_6(st.ports.modes[du], cw)
+            st.ports.kind_masks[du] = mt_rotate_arr_6(st.ports.kind_masks[du], cw)
+            st.ports.channels[du] = mt_rotate_arr_6(st.ports.channels[du], cw)
+            st.ports.wrench_disabled[du] = mt_rotate_arr_6(st.ports.wrench_disabled[du], cw)
+            st.ports.redstone_modes[du] = mt_rotate_arr_6(st.ports.redstone_modes[du], cw)
+        }
+        if bk == .Machine && pu < st.machines.side_cfg.len() {
+            st.machines.side_cfg[pu] = mt_rotate_side_cfg(st.machines.side_cfg[pu], cw)
+        } else if bk == .EnergyCube && pu < st.energy_cubes.side_cfg.len() {
+            st.energy_cubes.side_cfg[pu] = mt_rotate_side_cfg(st.energy_cubes.side_cfg[pu], cw)
+        }
+        cfg.energy -= CONFIGURATOR_CONFIG_COST
+        res.changed = true
+        res.energy_used = CONFIGURATOR_CONFIG_COST
+        return res
+    }
+
+    if cfg.mode is .Empty {
+        if bk == .Transmitter && pu < st.transmitters.node_kind.len() {
+            let _: bool = TransmitterGrid.set_face_mode(mut st.transmitters, payload, face, TX_FACE_NONE)
+            let _: bool = TransmitterGrid.set_color(mut st.transmitters, payload, TRANSIT_COLOR_NONE)
+            let _: bool = world_pool.SidePortTable.set_wrench_disabled(mut st.ports, dense, face, true)
+            res.new_face_mode = TX_FACE_NONE
+            res.new_color = TRANSIT_COLOR_NONE
+        } else if bk == .Machine || bk == .EnergyCube {
+            let _: bool = set_block_side_mode(mut st, dim, x, y, z, face, .None)
+            res.new_face_mode = 0u8
+        } else {
+            let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, face, 0u8, .Disabled)
+            res.new_face_mode = 0u8
+        }
+        cfg.energy -= CONFIGURATOR_CONFIG_COST
+        res.changed = true
+        res.energy_used = CONFIGURATOR_CONFIG_COST
+        return res
+    }
+
+    // ConfigItems..ConfigHeat modes.
+    let mask: u8 = ConfiguratorMode.domain_mask(cfg.mode)
+    if bk == .Transmitter && pu < st.transmitters.node_kind.len() {
+        let is_log: bool = tx_kind_from_u8(st.transmitters.node_kind[pu]) == .Some(.LogisticalTransporter)
+        if !sneaking && is_log {
+            let next_c: u8 = if paint_color <= TRANSIT_COLOR_MAX {
+                paint_color
+            } else {
+                (st.transmitters.node_color[pu] + 1u8) % TRANSIT_COLOR_COUNT
+            }
+            let _: bool = TransmitterGrid.set_color(mut st.transmitters, payload, next_c)
+            res.new_color = next_c
+            res.new_face_mode = TransmitterGrid.face_mode(st.transmitters, payload, face)
+        } else {
+            let cur_m: u8 = TransmitterGrid.face_mode(st.transmitters, payload, face)
+            let next_m: u8 = (cur_m + 1u8) % 4u8
+            let _: bool = TransmitterGrid.set_face_mode(mut st.transmitters, payload, face, next_m)
+            let _: bool = world_pool.SidePortTable.set_wrench_disabled(mut st.ports, dense, face, next_m == TX_FACE_NONE)
+            res.new_face_mode = next_m
+            res.new_color = st.transmitters.node_color[pu]
+        }
+        cfg.energy -= CONFIGURATOR_CONFIG_COST
+        res.changed = true
+        res.energy_used = CONFIGURATOR_CONFIG_COST
+        return res
+    }
+
+    if bk == .Machine && pu < st.machines.side_cfg.len() {
+        let cur: SideMode = get_side_mode(st.machines.side_cfg[pu], face)
+        let next: SideMode = mt_next_side_mode_machine(cur)
+        let _: bool = set_block_side_mode(mut st, dim, x, y, z, face, next)
+        let pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, dense, face)
+        if !(pm is .Disabled) {
+            let cur_mask: u8 = world_pool.SidePortTable.get_kind_mask(st.ports, dense, face)
+            let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, face, cur_mask | mask, pm)
+        }
+        cfg.energy -= CONFIGURATOR_CONFIG_COST
+        res.changed = true
+        res.new_face_mode = world_pool.PortMode.to_u8(pm)
+        res.energy_used = CONFIGURATOR_CONFIG_COST
+        return res
+    }
+
+    if bk == .EnergyCube && pu < st.energy_cubes.side_cfg.len() {
+        let cur: SideMode = get_side_mode(st.energy_cubes.side_cfg[pu], face)
+        let next: SideMode = mt_next_side_mode_cube(cur)
+        let _: bool = set_block_side_mode(mut st, dim, x, y, z, face, next)
+        let pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, dense, face)
+        cfg.energy -= CONFIGURATOR_CONFIG_COST
+        res.changed = true
+        res.new_face_mode = world_pool.PortMode.to_u8(pm)
+        res.energy_used = CONFIGURATOR_CONFIG_COST
+        return res
+    }
+
+    // Generic placed block: cycle SidePortTable mode on `face`.
+    let cur_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, dense, face)
+    let next_pm: world_pool.PortMode = match cur_pm {
+        .Disabled => .Input,
+        .Input => .Output,
+        .Output => .InputOutput,
+        _ => .Disabled,
+    }
+    let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, face, if next_pm is .Disabled { 0u8 } else { mask }, next_pm)
+    cfg.energy -= CONFIGURATOR_CONFIG_COST
+    res.changed = true
+    res.new_face_mode = world_pool.PortMode.to_u8(next_pm)
+    res.energy_used = CONFIGURATOR_CONFIG_COST
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Gauge Dropper (1,000 mB fluid/chemical GUI tank transfer & dump)
+// ---------------------------------------------------------------------------
+
+/// Capacity of a Mekanism Gauge Dropper in millibuckets (`1,000 mB`).
+pub const GAUGE_DROPPER_CAP_MB: i64 = 1_000i64
+
+/// Domain of contents currently held inside a `GaugeDropperState`.
+@derive(Copy, Eq)
+pub enum DropperContentKind {
+    /// Dropper is empty (`amount_mb == 0`).
+    Empty
+    /// Dropper holds a liquid fluid.
+    Fluid
+    /// Dropper holds a unified chemical (gas/infuse/pigment/slurry).
+    Chemical
+}
+
+/// Machine tank slot targeted by a Gauge Dropper GUI click.
+@derive(Copy, Eq)
+pub enum DropperTankTarget {
+    /// Primary fluid input tank.
+    FluidIn
+    /// Primary fluid output tank.
+    FluidOut
+    /// Primary chemical input tank.
+    ChemIn
+    /// Secondary chemical input tank.
+    ChemIn2
+    /// Primary chemical output tank.
+    ChemOut
+    /// Secondary chemical output tank.
+    ChemOut2
+}
+
+/// Interaction action triggered with a Gauge Dropper.
+@derive(Copy, Eq)
+pub enum GaugeDropperAction {
+    /// Push contents from dropper into tank if non-empty; otherwise extract from tank.
+    TransferOrExtract
+    /// Extract contents from tank into dropper.
+    ExtractFromTank
+    /// Dump and discard all contents currently inside the dropper.
+    Dump
+}
+
+/// Handheld Gauge Dropper state holding up to `1,000 mB` of fluid or chemical.
+@derive(Copy, Eq)
+pub struct GaugeDropperState {
+    /// Current content domain (`Empty`, `Fluid`, or `Chemical`).
+    pub content_kind: DropperContentKind
+    /// Stored `resource.ResourceKey.bits` (`0` when empty).
+    pub key: u64
+    /// Stored volume in millibuckets (`0..=capacity_mb`).
+    pub amount_mb: i64
+    /// Maximum volume in millibuckets (default `GAUGE_DROPPER_CAP_MB`).
+    pub capacity_mb: i64
+}
+
+/// Creates an empty `1,000 mB` `GaugeDropperState`.
+pub fn GaugeDropperState.new() -> GaugeDropperState {
+    GaugeDropperState {
+        content_kind: .Empty
+        key: 0u64
+        amount_mb: 0i64
+        capacity_mb: GAUGE_DROPPER_CAP_MB
+    }
+}
+
+/// Outcome returned by `gauge_dropper_interact_tank` and `gauge_dropper_interact_machine`.
+@derive(Copy, Eq)
+pub struct GaugeDropperResult {
+    /// Millibuckets moved between dropper and tank (`0` on no-op or dump).
+    pub moved_mb: i64
+    /// Millibuckets voided by a `Dump` action.
+    pub dumped_mb: i64
+    /// `true` when either the dropper or the target tank changed.
+    pub changed: bool
+}
+
+/// Voids all contents inside `dropper` and returns the dumped millibuckets.
+pub fn gauge_dropper_dump(mut dropper: GaugeDropperState) -> i64 {
+    let prev: i64 = dropper.amount_mb
+    dropper.content_kind = .Empty
+    dropper.key = 0u64
+    dropper.amount_mb = 0i64
+    prev
+}
+
+/// Transfers or dumps fluid/chemical between `dropper` and a single GUI tank with strict conservation.
+pub fn gauge_dropper_interact_tank(
+    mut dropper: GaugeDropperState,
+    is_chemical: bool,
+    mut tank_key: u64,
+    mut tank_mb: i64,
+    tank_cap: i64,
+    action: GaugeDropperAction,
+) -> GaugeDropperResult {
+    if action is .Dump {
+        let dumped: i64 = gauge_dropper_dump(mut dropper)
+        return GaugeDropperResult { moved_mb: 0i64, dumped_mb: dumped, changed: dumped > 0i64 }
+    }
+    let want_kind: DropperContentKind = if is_chemical { .Chemical } else { .Fluid }
+    let try_insert: bool = (action is .TransferOrExtract) && dropper.amount_mb > 0i64
+    if try_insert {
+        if !(dropper.content_kind == want_kind) || dropper.key == 0u64 {
+            return GaugeDropperResult { moved_mb: 0i64, dumped_mb: 0i64, changed: false }
+        }
+        if tank_mb > 0i64 && tank_key != dropper.key {
+            return GaugeDropperResult { moved_mb: 0i64, dumped_mb: 0i64, changed: false }
+        }
+        let room: i64 = if tank_cap > tank_mb { tank_cap - tank_mb } else { 0i64 }
+        let take: i64 = if dropper.amount_mb < room { dropper.amount_mb } else { room }
+        if take <= 0i64 {
+            return GaugeDropperResult { moved_mb: 0i64, dumped_mb: 0i64, changed: false }
+        }
+        tank_key = dropper.key
+        tank_mb += take
+        dropper.amount_mb -= take
+        if dropper.amount_mb == 0i64 {
+            dropper.content_kind = .Empty
+            dropper.key = 0u64
+        }
+        return GaugeDropperResult { moved_mb: take, dumped_mb: 0i64, changed: true }
+    }
+    // Extract from tank into dropper.
+    if tank_mb <= 0i64 || tank_key == 0u64 {
+        return GaugeDropperResult { moved_mb: 0i64, dumped_mb: 0i64, changed: false }
+    }
+    if dropper.amount_mb > 0i64 && (!(dropper.content_kind == want_kind) || dropper.key != tank_key) {
+        return GaugeDropperResult { moved_mb: 0i64, dumped_mb: 0i64, changed: false }
+    }
+    let room: i64 = if dropper.capacity_mb > dropper.amount_mb { dropper.capacity_mb - dropper.amount_mb } else { 0i64 }
+    let take: i64 = if tank_mb < room { tank_mb } else { room }
+    if take <= 0i64 {
+        return GaugeDropperResult { moved_mb: 0i64, dumped_mb: 0i64, changed: false }
+    }
+    dropper.content_kind = want_kind
+    dropper.key = tank_key
+    dropper.amount_mb += take
+    tank_mb -= take
+    if tank_mb == 0i64 {
+        tank_key = 0u64
+    }
+    GaugeDropperResult { moved_mb: take, dumped_mb: 0i64, changed: true }
+}
+
+/// Applies `gauge_dropper_interact_tank` directly to `target` tank on `pool[idx]`.
+pub fn gauge_dropper_interact_machine(
+    mut dropper: GaugeDropperState,
+    mut pool: MekMachinePool,
+    idx: u64,
+    target: DropperTankTarget,
+    action: GaugeDropperAction,
+) -> GaugeDropperResult {
+    if idx >= pool.kind.len() {
+        return GaugeDropperResult { moved_mb: 0i64, dumped_mb: 0i64, changed: false }
+    }
+    match target {
+        .FluidIn => {
+            let k: u64 = pool.fluid_in_key[idx]
+            let v: i64 = pool.fluid_in_mb[idx]
+            let r: GaugeDropperResult = gauge_dropper_interact_tank(mut dropper, false, mut k, mut v, pool.fluid_in_cap[idx], action)
+            pool.fluid_in_key[idx] = k
+            pool.fluid_in_mb[idx] = v
+            r
+        },
+        .FluidOut => {
+            let k: u64 = pool.fluid_out_key[idx]
+            let v: i64 = pool.fluid_out_mb[idx]
+            let r: GaugeDropperResult = gauge_dropper_interact_tank(mut dropper, false, mut k, mut v, pool.fluid_out_cap[idx], action)
+            pool.fluid_out_key[idx] = k
+            pool.fluid_out_mb[idx] = v
+            r
+        },
+        .ChemIn => {
+            let k: u64 = pool.chem_in_key[idx]
+            let v: i64 = pool.chem_in_mb[idx]
+            let r: GaugeDropperResult = gauge_dropper_interact_tank(mut dropper, true, mut k, mut v, pool.chem_in_cap[idx], action)
+            pool.chem_in_key[idx] = k
+            pool.chem_in_mb[idx] = v
+            r
+        },
+        .ChemIn2 => {
+            let k: u64 = pool.chem_in2_key[idx]
+            let v: i64 = pool.chem_in2_mb[idx]
+            let r: GaugeDropperResult = gauge_dropper_interact_tank(mut dropper, true, mut k, mut v, pool.chem_in2_cap[idx], action)
+            pool.chem_in2_key[idx] = k
+            pool.chem_in2_mb[idx] = v
+            r
+        },
+        .ChemOut => {
+            let k: u64 = pool.chem_out_key[idx]
+            let v: i64 = pool.chem_out_mb[idx]
+            let r: GaugeDropperResult = gauge_dropper_interact_tank(mut dropper, true, mut k, mut v, pool.chem_out_cap[idx], action)
+            pool.chem_out_key[idx] = k
+            pool.chem_out_mb[idx] = v
+            r
+        },
+        .ChemOut2 => {
+            let k: u64 = pool.chem_out2_key[idx]
+            let v: i64 = pool.chem_out2_mb[idx]
+            let r: GaugeDropperResult = gauge_dropper_interact_tank(mut dropper, true, mut k, mut v, pool.chem_out2_cap[idx], action)
+            pool.chem_out2_key[idx] = k
+            pool.chem_out2_mb[idx] = v
+            r
+        },
+    }
+}
