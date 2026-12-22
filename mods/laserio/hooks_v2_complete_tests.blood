@@ -973,3 +973,155 @@ test "hooks_v2_complete_modes_priority_round_robin_redstone_and_shutdown_ports" 
     }
     assert marrow.sim_port_get(sim, k_ep).is_none()
 }
+
+priv fn lct_make_fast_card(kind: u8, mode: u8, channel: u8, amt: i64) -> CardConfig {
+    let c: CardConfig = CardConfig.new(kind)
+    c.mode = mode
+    c.channel = channel
+    CardConfig.set_overclockers(mut c, 4u8, DEFAULT_MAX_FE_TICK)
+    c.tick_speed = 1u16
+    c.extract_amt = amt
+    c
+}
+
+test "hooks_v2_complete_portbus_wire_key_parity_fluid_81_and_jei_ipc" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 31u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.0f64, y: 65.0f64, z: 2.0f64 })
+
+    // 1. Canonical fluid unit constants (1 mB = 81, 1 bucket = 81,000, CardFluid 0 OC = 5,000 mB).
+    assert FLUID_UNITS_PER_MB == resource.FLUID_UNITS_PER_MB
+    assert FLUID_UNITS_PER_MB == 81i64
+    assert FLUID_UNITS_PER_BUCKET == resource.FLUID_UNITS_PER_BUCKET
+    assert FLUID_UNITS_PER_BUCKET == 81_000i64
+    assert mb_to_fluid_units(1i64) == 81i64
+    assert mb_to_fluid_units(250i64) == 20_250i64
+    assert card_max_extract(CARD_FLUID, 0u8, DEFAULT_MAX_FE_TICK) == 5_000i64 * 81i64
+
+    // 2. jei.open_category round-trip against JEI's 16-hex parser (`prim.parse_hex_u64`).
+    marrow.sim_set_active_mod_slot(sim, LCT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+        let craft_h: u64 = content.canonical_parse_hash("minecraft:crafting")
+        assert craft_h == std.hash.xxh64("minecraft:crafting", 0u64)
+        lhk_request_jei_category(craft_h)
+        let got_craft: str = marrow.Save.cfg_get(LASERIO_CFG_JEI_OPEN_CATEGORY, "")
+        assert got_craft.len() == 16u64
+        let craft_bytes: [u8] = got_craft
+        assert prim.parse_hex_u64(craft_bytes) == .Some(craft_h)
+
+        // Small hash must zero-pad to 16 lowercase hex digits so JEI's `n == 16` branch triggers.
+        lhk_request_jei_category(0x1Fu64)
+        let got_small: str = marrow.Save.cfg_get(LASERIO_CFG_JEI_OPEN_CATEGORY, "")
+        assert got_small == "000000000000001f"
+        let small_bytes: [u8] = got_small
+        assert prim.parse_hex_u64(small_bytes) == .Some(0x1Fu64)
+
+        // Zero hash is ignored and does not clear an active request.
+        lhk_request_jei_category(0u64)
+        assert marrow.Save.cfg_get(LASERIO_CFG_JEI_OPEN_CATEGORY, "") == "000000000000001f"
+    }
+
+    // 3. PortBus fluid 81 u/mB exact parity (including sub-mB residual 81 + 17 = 98) and
+    //    ResourceKey.bits wire-pair parity (full K + meta <-> base K + meta <-> raw xxh64).
+    let ck_sword: content.CanonicalKey = canonical_item_key("minecraft", "diamond_sword")
+    let meta_ench: u32 = 0x1337u32
+    let meta_other: u32 = 0x9999u32
+    let rk_sword_full: resource.ResourceKey = canonical_key_to_resource(ck_sword, meta_ench)
+    let rk_sword_base: resource.ResourceKey = resource.key_base(rk_sword_full)
+    let h_sword_raw: u64 = ck_sword.id_hash
+    assert rk_sword_full.bits != rk_sword_base.bits
+
+    let rk_water: resource.ResourceKey = canonical_key_to_resource(canonical_fluid_key("minecraft", "water"), 0u32)
+
+    // Node A at (0, 64, 0) <-> Node B at (4, 64, 0).
+    lct_place(sim, pid, 0i32, 0i32, 64i32, 0i32, BLK_LASER_NODE, graph.DIR_UP)
+    lct_place(sim, pid, 0i32, 4i32, 64i32, 0i32, BLK_LASER_NODE, graph.DIR_UP)
+    lct_link_wrench(sim, pid, 0i32, 0i32, 64i32, 0i32, 0i32, 4i32, 64i32, 0i32)
+
+    // Ch 0: Ender IO full+meta (3) + base+meta (2) -> RS2/Mekanism populated full+meta (1) => 6 full+meta.
+    let k_eio_full: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+    let k_leg_base: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 65i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    let k_rs_full: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 5i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    // Ch 0 isolated target: same item with distinct meta_id must stay untouched.
+    let k_iso_meta: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 4i32, 65i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    // Ch 1: raw xxh64 + meta (4) -> filtered empty full+meta (0) => 4 full+meta.
+    let k_raw_src: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM)
+    let k_flt_full: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 4i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM)
+    // Ch 2: full+meta (5) -> populated base+meta (2) => 7 base+meta.
+    let k_full_src2: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ITEM)
+    let k_base_dst2: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 4i32, 64i32, -1i32, mesh.FACE_SOUTH, marrow.PORT_DOMAIN_ITEM)
+    // Ch 3: Fluid exact 1 mB + 17 droplet residual (98) + 1 bucket (81,000) = 81,098 droplets.
+    let k_fl_src: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 1i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_FLUID)
+    let k_fl_dst: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 4i32, 64i32, 1i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_FLUID)
+
+    assert marrow.sim_port_register_full(sim, k_eio_full, LCT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, rk_sword_full.bits, meta_ench, 3i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_leg_base, LCT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, rk_sword_base.bits, meta_ench, 2i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_rs_full, LCT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, rk_sword_full.bits, meta_ench, 1i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_iso_meta, LCT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, canonical_key_to_resource(ck_sword, meta_other).bits, meta_other, 1i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_raw_src, LCT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, h_sword_raw, meta_ench, 4i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_flt_full, LCT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, rk_sword_full.bits, meta_ench, 0i64, 64i64, marrow.PORT_FLAG_FILTERED)
+    assert marrow.sim_port_register_full(sim, k_full_src2, LCT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, rk_sword_full.bits, meta_ench, 5i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_base_dst2, LCT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, rk_sword_base.bits, meta_ench, 2i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_fl_src, LCT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, rk_water.bits, 0u32, 81_098i64, 162_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_fl_dst, LCT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 162_000i64, 0u32)
+
+    marrow.sim_set_active_mod_slot(sim, LCT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        let na: u32 = live_state_node_at(0i32, 0i32, 64i32, 0i32) ?? NODE_NONE
+        let nb: u32 = live_state_node_at(0i32, 4i32, 64i32, 0i32) ?? NODE_NONE
+        assert na != NODE_NONE && nb != NODE_NONE
+
+        assert live_state_set_card(na, graph.DIR_WEST, 0u64, lct_make_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 64i64))
+        assert live_state_set_card(na, graph.DIR_UP, 0u64, lct_make_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 64i64))
+        let ins_iso: CardConfig = lct_make_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 64i64)
+        ins_iso.priority = 100i16
+        assert live_state_set_card(nb, graph.DIR_UP, 0u64, ins_iso)
+        assert live_state_set_card(nb, graph.DIR_EAST, 0u64, lct_make_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 64i64))
+
+        assert live_state_set_card(na, graph.DIR_DOWN, 0u64, lct_make_fast_card(CARD_ITEM, MODE_EXTRACT, 1u8, 64i64))
+        assert live_state_set_card(nb, graph.DIR_DOWN, 0u64, lct_make_fast_card(CARD_ITEM, MODE_INSERT, 1u8, 64i64))
+
+        assert live_state_set_card(na, graph.DIR_NORTH, 0u64, lct_make_fast_card(CARD_ITEM, MODE_EXTRACT, 2u8, 64i64))
+        assert live_state_set_card(nb, graph.DIR_NORTH, 0u64, lct_make_fast_card(CARD_ITEM, MODE_INSERT, 2u8, 64i64))
+
+        // Extract exactly 20,250 droplets (250 mB) per tick on fluid channel 3.
+        assert live_state_set_card(na, graph.DIR_SOUTH, 0u64, lct_make_fast_card(CARD_FLUID, MODE_EXTRACT, 3u8, mb_to_fluid_units(250i64)))
+        assert live_state_set_card(nb, graph.DIR_SOUTH, 0u64, lct_make_fast_card(CARD_FLUID, MODE_INSERT, 3u8, mb_to_fluid_units(250i64)))
+
+        on_server_tick()
+        let .Some(fl_mid) = marrow.sim_port_get(sim, k_fl_dst) else { assert false; return }
+        assert fl_mid.amount == 20_250i64 && fl_mid.resource_hash == rk_water.bits
+
+        on_server_tick()
+        on_server_tick()
+        on_server_tick()
+        on_server_tick()
+        reset_live_state()
+    }
+
+    let .Some(v_eio) = marrow.sim_port_get(sim, k_eio_full) else { assert false; return }
+    let .Some(v_leg) = marrow.sim_port_get(sim, k_leg_base) else { assert false; return }
+    let .Some(v_rs) = marrow.sim_port_get(sim, k_rs_full) else { assert false; return }
+    let .Some(v_iso) = marrow.sim_port_get(sim, k_iso_meta) else { assert false; return }
+    assert v_eio.amount == 0i64 && v_leg.amount == 0i64
+    assert v_rs.amount == 6i64 && v_rs.resource_hash == rk_sword_full.bits && v_rs.meta_id == meta_ench
+    assert v_iso.amount == 1i64 && v_iso.meta_id == meta_other
+
+    let .Some(v_raw) = marrow.sim_port_get(sim, k_raw_src) else { assert false; return }
+    let .Some(v_flt) = marrow.sim_port_get(sim, k_flt_full) else { assert false; return }
+    assert v_raw.amount == 0i64
+    assert v_flt.amount == 4i64 && v_flt.resource_hash == rk_sword_full.bits && v_flt.meta_id == meta_ench
+
+    let .Some(v_fs2) = marrow.sim_port_get(sim, k_full_src2) else { assert false; return }
+    let .Some(v_bd2) = marrow.sim_port_get(sim, k_base_dst2) else { assert false; return }
+    assert v_fs2.amount == 0i64
+    assert v_bd2.amount == 7i64 && v_bd2.resource_hash == rk_sword_base.bits && v_bd2.meta_id == meta_ench
+
+    let .Some(v_fls) = marrow.sim_port_get(sim, k_fl_src) else { assert false; return }
+    let .Some(v_fld) = marrow.sim_port_get(sim, k_fl_dst) else { assert false; return }
+    assert v_fls.amount == 0i64 && v_fld.amount == 81_098i64 && v_fld.resource_hash == rk_water.bits
+}

@@ -808,3 +808,435 @@ test "hooks_events_world_render_reads_live_camera_pose" {
         reset_live_state()
     }
 }
+
+priv fn het_str_contains(hay: str, needle: str) -> bool {
+    let hn: u64 = hay.len()
+    let nn: u64 = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let i: u64 = 0u64
+    let limit: u64 = hn - nn
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < nn {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn het_count_logs_containing(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    needle: str,
+) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.logs.len() {
+            if het_str_contains(st.logs[i].1, needle) {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        count
+    })
+}
+
+priv fn het_drop_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        st.dropped_items.len()
+    })
+}
+
+priv fn het_replace_meta_table(move tbl: component.ComponentInternTable) -> bool needs { marrow.Save } {
+    let h: u64 = het_live_box_handle()
+    if h == 0u64 {
+        return false
+    }
+    match std.hot.try_box_claim<LaserLiveState>(h) {
+        .Claimed { value } => {
+            let st: LaserLiveState = move value
+            st.meta = move tbl
+            let _: Option<LaserLiveState> = std.hot.try_box_put<LaserLiveState>(h, move st)
+            true
+        }
+        .Busy => false,
+        .Invalid => false,
+    }
+}
+
+priv fn het_meta_len() -> u64 needs { marrow.Save } {
+    let h: u64 = het_live_box_handle()
+    if h == 0u64 {
+        return 0u64
+    }
+    match std.hot.try_box_claim<LaserLiveState>(h) {
+        .Claimed { value } => {
+            let n: u64 = value.meta.len()
+            let _: Option<LaserLiveState> = std.hot.try_box_put<LaserLiveState>(h, move value)
+            n
+        }
+        .Busy => 0u64,
+        .Invalid => 0u64,
+    }
+}
+
+priv fn het_pending_drop_count() -> u64 needs { marrow.Save } {
+    let h: u64 = het_live_box_handle()
+    if h == 0u64 {
+        return 0u64
+    }
+    match std.hot.try_box_claim<LaserLiveState>(h) {
+        .Claimed { value } => {
+            let n: u64 = value.pending_drops.len()
+            let _: Option<LaserLiveState> = std.hot.try_box_put<LaserLiveState>(h, move value)
+            n
+        }
+        .Busy => 0u64,
+        .Invalid => 0u64,
+    }
+}
+
+priv fn het_can_encode_node(nid: u32) -> bool needs { marrow.Save } {
+    let h: u64 = het_live_box_handle()
+    if h == 0u64 {
+        return false
+    }
+    match std.hot.try_box_claim<LaserLiveState>(h) {
+        .Claimed { value } => {
+            let ok: bool = can_encode_node_drops(value.world, nid, value.meta)
+            let _: Option<LaserLiveState> = std.hot.try_box_put<LaserLiveState>(h, move value)
+            ok
+        }
+        .Busy => false,
+        .Invalid => false,
+    }
+}
+
+priv layer HetDropQuotaWorldWrite(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    quota: std.sync.Shared<std.sync.Mutex<i64>>,
+): marrow.WorldWrite {
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_block(dim, x, y, z, state_id) }
+    }
+    fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.fill_box(dim, x0, y0, z0, x1, y1, z1, state_id) }
+    }
+    fn spawn_entity(def_id: u32, dim: i32, pos: marrow.Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.spawn_entity(def_id, dim, pos, half_w, height, max_hp) }
+    }
+    fn apply_damage(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId) -> marrow.DamageEvent {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.apply_damage(target, damage_type, amount, attacker) }
+    }
+    fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: marrow.Vec3d, volume: f32, pitch: f32, flags: u16) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags) }
+    }
+    fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_player_slot(player_id, slot, stack) }
+    }
+    fn set_carried(player_id: u32, stack: marrow.StackHandle) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_carried(player_id, stack) }
+    }
+    fn drop_item(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
+        let allow: bool = std.sync.Shared.with_mutex<i64, bool>(quota, |mut q: i64| -> bool {
+            if q > 0i64 {
+                q -= 1i64
+                true
+            } else {
+                false
+            }
+        })
+        if !allow {
+            return ai.ENTITY_NULL
+        }
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.drop_item(dim, pos, stack) }
+    }
+    fn storage_transfer(dim: i32, x: i32, y: i32, z: i32, face: u8, key: resource.ResourceKey, signed_delta: i64, simulate: bool) -> marrow.TransferResult {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate) }
+    }
+    fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.mark_section_dirty(dim, sx, sy, sz) }
+    }
+    fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.open_screen(player_id, screen_id, dim, x, y, z) }
+    }
+    fn port_register(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, access: u8, capacity: i64) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_register(dim, x, y, z, face, domain, access, capacity) }
+    }
+    fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_unregister(dim, x, y, z, face, domain) }
+    }
+    fn port_insert(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, resource_hash: u64, meta_id: u32, amount: i64, simulate: bool) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_insert(dim, x, y, z, face, domain, resource_hash, meta_id, amount, simulate) }
+    }
+    fn port_extract(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, resource_hash: u64, meta_id: u32, max_amount: i64, simulate: bool) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_extract(dim, x, y, z, face, domain, resource_hash, meta_id, max_amount, simulate) }
+    }
+    fn port_transfer(src_dim: i32, sx: i32, sy: i32, sz: i32, sface: u8, dst_dim: i32, dx: i32, dy: i32, dz: i32, dface: u8, domain: u8, resource_hash: u64, meta_id: u32, max_amount: i64) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_transfer(src_dim, sx, sy, sz, sface, dst_dim, dx, dy, dz, dface, domain, resource_hash, meta_id, max_amount) }
+    }
+    fn player_effect(player_entity_id: u64, effect_hash: u64, duration_ticks: i32, amplifier: u8, ambient: bool, show_particles: bool) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.player_effect(player_entity_id, effect_hash, duration_ticks, amplifier, ambient, show_particles) }
+    }
+    fn port_sync_state(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, resource_hash: u64, meta_id: u32, amount: i64) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_sync_state(dim, x, y, z, face, domain, resource_hash, meta_id, amount) }
+    }
+    fn close_screen() -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.close_screen() }
+    }
+}
+
+test "hooks_events_break_node_refuses_when_mcp1_table_full" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 21u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 4.0f64 })
+    let h_node: u64 = mod_block_hash(BLK_LASER_NODE)
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // Place a configured node at (4, 64, 6) and a plain unconfigured node at (8, 64, 6).
+    marrow.sim_set_event_context(sim, het_make_ev(
+        HET_HOOK_BLOCK_PLACE, pid, 0i32, 4i32, 64i32, 6i32, graph.DIR_UP, 0u8, 0u32, h_node, 0u64, 0u32,
+    ))
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, het_make_ev(
+        HET_HOOK_BLOCK_PLACE, pid, 0i32, 8i32, 64i32, 6i32, graph.DIR_UP, 0u8, 0u32, h_node, 0u64, 0u32,
+    ))
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+
+    let nid_cfg: u32 = NODE_NONE
+    let nid_plain: u32 = NODE_NONE
+    provide { marrow.SimHostV2(sim) } {
+        nid_cfg = live_state_node_at(0i32, 4i32, 64i32, 6i32) ?? NODE_NONE
+        nid_plain = live_state_node_at(0i32, 8i32, 64i32, 6i32) ?? NODE_NONE
+        assert nid_cfg != NODE_NONE && nid_plain != NODE_NONE
+
+        let c1: CardConfig = CardConfig.new(CARD_ITEM)
+        c1.mode = MODE_EXTRACT
+        c1.channel = 5u8
+        c1.priority = 12i16
+        assert live_state_set_card(nid_cfg, graph.DIR_UP, 0u64, c1)
+
+        let c2: CardConfig = CardConfig.new(CARD_FLUID)
+        c2.mode = MODE_INSERT
+        c2.channel = 9u8
+        c2.extract_amt = mb_to_fluid_units(250i64)
+        assert live_state_set_card(nid_cfg, graph.DIR_DOWN, 1u64, c2)
+
+        let ft: FilterDef = FilterDef.new(FILTER_TAG)
+        assert FilterDef.add_tag(mut ft, 777u32)
+        assert live_state_set_card_filter(nid_cfg, graph.DIR_UP, 0u64, move ft) != FILTER_NONE_ID
+
+        assert het_set_face_overclockers(nid_cfg, graph.DIR_UP, 2u8)
+
+        // Open screen on the configured node to confirm aborted break keeps it open.
+        marrow.sim_set_event_context(sim, het_make_ev(
+            HET_HOOK_BLOCK_INTERACT, pid, 0i32, 4i32, 64i32, 6i32, graph.DIR_UP, 0u8, 0u32, h_node, 0u64, 0u32,
+        ))
+        on_block_interact()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NODE
+
+        // Cap ComponentInternTable at 1 entry (enough for 1 distinct card, NOT 2).
+        let tiny: component.ComponentInternTable = component.ComponentInternTable.with_limits(1u64, 65536u64)
+        assert het_replace_meta_table(move tiny)
+        assert !het_can_encode_node(nid_cfg)
+        assert het_can_encode_node(nid_plain)
+    }
+
+    // Attempt to break the configured node: must be refused with LASERIO_MCP1_TABLE_FULL.
+    marrow.sim_set_event_context(sim, het_make_ev(
+        HET_HOOK_BLOCK_BREAK, pid, 0i32, 4i32, 64i32, 6i32, graph.DIR_UP, 0u8, 0u32, h_node, 0u64, 0u32,
+    ))
+    provide { marrow.SimHostV2(sim) } {
+        on_block_break()
+        let snap: LaserLiveSnapshot = live_state_snapshot()
+        assert snap.node_count == 2u32
+        assert live_state_node_at(0i32, 4i32, 64i32, 6i32) == .Some(nid_cfg)
+        assert snap.active_screen_kind == LIVE_SCREEN_NODE
+        assert het_meta_len() == 0u64
+        let kept: CardConfig = live_state_get_card(nid_cfg, graph.DIR_UP, 0u64)
+        assert kept.kind == CARD_ITEM && kept.channel == 5u8 && kept.priority == 12i16
+    }
+    assert het_drop_count(sim) == 0u64
+    assert het_count_logs_containing(sim, "LASERIO_MCP1_TABLE_FULL") == 1u64
+
+    // Direct encode_removed_node_drops_checked / lhk_spawn_removed_drops also aborts cleanly when full.
+    let direct_drops: RemovedNodeDrops = RemovedNodeDrops {
+        block_kind: BLK_LASER_NODE.to_u8(),
+        cards: Vec.new<CardConfig>(),
+        face_overclockers: [0u8; 6],
+    }
+    let dc_a: CardConfig = CardConfig.new(CARD_ITEM)
+    dc_a.channel = 3u8
+    let dc_b: CardConfig = CardConfig.new(CARD_ITEM)
+    dc_b.channel = 4u8
+    direct_drops.cards.push(dc_a)
+    direct_drops.cards.push(dc_b)
+    let tiny_direct: component.ComponentInternTable = component.ComponentInternTable.with_limits(1u64, 65536u64)
+    let empty_fp: FilterPool = FilterPool.new()
+    assert encode_removed_node_drops_checked(direct_drops, empty_fp, mut tiny_direct).is_none()
+    assert tiny_direct.len() == 0u64
+
+    provide { marrow.SimHostV2(sim) } {
+        let h: u64 = het_live_box_handle()
+        match std.hot.try_box_claim<LaserLiveState>(h) {
+            .Claimed { value } => {
+                let st: LaserLiveState = move value
+                lhk_spawn_removed_drops(mut st, 0i32, 4i32, 64i32, 6i32, direct_drops)
+                assert st.meta.len() == 0u64
+                let _: Option<LaserLiveState> = std.hot.try_box_put<LaserLiveState>(h, move st)
+            }
+            _ => assert false,
+        }
+    }
+    assert het_drop_count(sim) == 0u64
+    assert het_count_logs_containing(sim, "LASERIO_MCP1_TABLE_FULL") == 2u64
+
+    // Plain node with no configured cards still breaks cleanly while the table is capped.
+    marrow.sim_set_event_context(sim, het_make_ev(
+        HET_HOOK_BLOCK_BREAK, pid, 0i32, 8i32, 64i32, 6i32, graph.DIR_UP, 0u8, 0u32, h_node, 0u64, 0u32,
+    ))
+    provide { marrow.SimHostV2(sim) } {
+        on_block_break()
+        assert live_state_node_at(0i32, 8i32, 64i32, 6i32).is_none()
+    }
+    assert het_sum_drop_amount(sim, canonical_item_key(LASERIO_NS, "laser_node")) == 1i64
+
+    // Once capacity is restored, breaking the configured node succeeds losslessly.
+    provide { marrow.SimHostV2(sim) } {
+        assert het_replace_meta_table(component.ComponentInternTable.new())
+        assert het_can_encode_node(nid_cfg)
+    }
+    marrow.sim_set_event_context(sim, het_make_ev(
+        HET_HOOK_BLOCK_BREAK, pid, 0i32, 4i32, 64i32, 6i32, graph.DIR_UP, 0u8, 0u32, h_node, 0u64, 0u32,
+    ))
+    provide { marrow.SimHostV2(sim) } {
+        on_block_break()
+        assert live_state_node_at(0i32, 4i32, 64i32, 6i32).is_none()
+        assert live_state_snapshot().node_count == 0u32
+    }
+    assert het_sum_drop_amount(sim, canonical_item_key(LASERIO_NS, "laser_node")) == 2i64
+    let .Some((item_mid, item_amt)) = het_find_drop(sim, canonical_item_key(LASERIO_NS, "card_item")) else { assert false; return }
+    assert item_mid != component.META_ID_EMPTY && item_amt == 1i64
+    let .Some((fluid_mid, fluid_amt)) = het_find_drop(sim, canonical_item_key(LASERIO_NS, "card_fluid")) else { assert false; return }
+    assert fluid_mid != component.META_ID_EMPTY && fluid_amt == 1i64
+    assert het_sum_drop_amount(sim, canonical_item_key(LASERIO_NS, "overclocker_node")) == 2i64
+
+    provide { marrow.SimHostV2(sim) } {
+        let .Some(dec_f) = het_verify_mcp1_and_decode_card(fluid_mid, CARD_FLUID) else { assert false; return }
+        assert dec_f.card.extract_amt == 250i64 * resource.FLUID_UNITS_PER_MB
+        reset_live_state()
+    }
+}
+
+test "hooks_events_break_node_queues_and_flushes_drops_when_ring_full" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 22u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 1.0f64 })
+    let h_node: u64 = mod_block_hash(BLK_LASER_NODE)
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    marrow.sim_set_event_context(sim, het_make_ev(
+        HET_HOOK_BLOCK_PLACE, pid, 0i32, 2i32, 64i32, 2i32, graph.DIR_UP, 0u8, 0u32, h_node, 0u64, 0u32,
+    ))
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+
+    provide { marrow.SimHostV2(sim) } {
+        let .Some(nid) = live_state_node_at(0i32, 2i32, 64i32, 2i32) else { assert false; return }
+        let c1: CardConfig = CardConfig.new(CARD_ITEM)
+        c1.mode = MODE_EXTRACT
+        c1.channel = 7u8
+        assert live_state_set_card(nid, graph.DIR_NORTH, 0u64, c1)
+        let c2: CardConfig = CardConfig.new(CARD_ENERGY)
+        assert live_state_set_card(nid, graph.DIR_SOUTH, 0u64, c2)
+        assert het_set_face_overclockers(nid, graph.DIR_NORTH, 3u8)
+        // Save a world snapshot before breaking to confirm on_world_load clears stale pending drops later.
+        on_world_save()
+    }
+
+    // Node break yields 4 stacks: laser_node, card_item, card_energy, overclocker_node (x3).
+    // Allow only 1 drop immediately; remaining 3 must queue without loss and log LASERIO_DROP_RING_FULL.
+    let quota = std.sync.Shared.new_mutex<i64>(1i64)
+    defer std.sync.Shared.release_mutex(move quota)
+    marrow.sim_set_event_context(sim, het_make_ev(
+        HET_HOOK_BLOCK_BREAK, pid, 0i32, 2i32, 64i32, 2i32, graph.DIR_UP, 0u8, 0u32, h_node, 0u64, 0u32,
+    ))
+    provide { marrow.SimHostV2(sim) } {
+        provide { HetDropQuotaWorldWrite(sim, quota) } {
+            on_block_break()
+        }
+        assert het_pending_drop_count() == 3u64
+    }
+    assert het_drop_count(sim) == 1u64
+    assert het_count_logs_containing(sim, "LASERIO_DROP_RING_FULL") == 1u64
+
+    // Next tick: quota 2 flushes exactly 2 more (1 left pending).
+    std.sync.Shared.with_mutex<i64, ()>(quota, |mut q: i64| -> () { q = 2i64 })
+    provide { marrow.SimHostV2(sim) } {
+        provide { HetDropQuotaWorldWrite(sim, quota) } {
+            on_server_tick()
+        }
+        assert het_pending_drop_count() == 1u64
+    }
+    assert het_drop_count(sim) == 3u64
+
+    // Next tick: quota 10 flushes the final stack cleanly.
+    std.sync.Shared.with_mutex<i64, ()>(quota, |mut q: i64| -> () { q = 10i64 })
+    provide { marrow.SimHostV2(sim) } {
+        provide { HetDropQuotaWorldWrite(sim, quota) } {
+            on_server_tick()
+        }
+        assert het_pending_drop_count() == 0u64
+    }
+    assert het_drop_count(sim) == 4u64
+    assert het_sum_drop_amount(sim, canonical_item_key(LASERIO_NS, "laser_node")) == 1i64
+    assert het_sum_drop_amount(sim, canonical_item_key(LASERIO_NS, "overclocker_node")) == 3i64
+    let .Some((cmid, camt)) = het_find_drop(sim, canonical_item_key(LASERIO_NS, "card_item")) else { assert false; return }
+    assert cmid != component.META_ID_EMPTY && camt == 1i64
+    provide { marrow.SimHostV2(sim) } {
+        let .Some(dec) = het_verify_mcp1_and_decode_card(cmid, CARD_ITEM) else { assert false; return }
+        assert dec.card.mode == MODE_EXTRACT && dec.card.channel == 7u8
+
+        // Reload saved node, break with quota 0 so all 4 drops queue, then confirm on_world_load clears them.
+        on_world_load()
+        assert live_state_node_at(0i32, 2i32, 64i32, 2i32).is_some()
+        std.sync.Shared.with_mutex<i64, ()>(quota, |mut q: i64| -> () { q = 0i64 })
+        marrow.sim_set_event_context(sim, het_make_ev(
+            HET_HOOK_BLOCK_BREAK, pid, 0i32, 2i32, 64i32, 2i32, graph.DIR_UP, 0u8, 0u32, h_node, 0u64, 0u32,
+        ))
+        provide { HetDropQuotaWorldWrite(sim, quota) } {
+            on_block_break()
+        }
+        assert het_pending_drop_count() == 4u64
+        on_world_load()
+        assert het_pending_drop_count() == 0u64
+        reset_live_state()
+    }
+}

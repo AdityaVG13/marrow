@@ -127,6 +127,19 @@ priv const LHK_MTAG_HDR_BYTES: u64 = 48u64
 priv const LHK_MTAG_DEF_BYTES: u64 = 16u64
 priv const LHK_MTAG_FLAG_CUSTOM: u32 = 1u32 << 2u32
 priv const LHK_PUSH_MAX_TARGETS: u64 = 64u64
+priv const LHK_PENDING_DROPS_MAX: u64 = 4096u64
+priv const LHK_DROP_SPAWNED: u8 = 0u8
+priv const LHK_DROP_QUEUED: u8 = 1u8
+priv const LHK_DROP_OVERFLOW: u8 = 2u8
+
+@derive(Copy)
+priv struct LhkPendingDrop {
+    pub dim: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub stack: resource.ResourceStack,
+}
 
 @derive(Copy, Eq)
 priv struct LhkTrackedPort {
@@ -460,6 +473,7 @@ pub struct LaserLiveState {
     priv ghost_sets_applied: u64,
     priv port_sync_state_calls: u64,
     priv close_screen_calls: u64,
+    priv pending_drops: Vec<LhkPendingDrop>,
 }
 
 /// Creates a fresh empty `LaserLiveState`.
@@ -551,6 +565,7 @@ pub fn LaserLiveState.new() -> LaserLiveState {
         ghost_sets_applied: 0u64,
         port_sync_state_calls: 0u64,
         close_screen_calls: 0u64,
+        pending_drops: Vec.new<LhkPendingDrop>(),
     }
 }
 
@@ -1345,18 +1360,28 @@ priv fn lhk_port_ctx_lookup_hash(pctx_h: u64, key_bits: u64) -> Option<u64> {
     }
 }
 
+priv fn lhk_port_view_has_identity(pv: marrow.PortView) -> bool {
+    pv.present
+        && pv.resource_hash != 0u64
+        && (pv.amount > 0i64 || (pv.flags & marrow.PORT_FLAG_FILTERED) != 0u32)
+}
+
 priv fn lhk_port_resolve_hash(
     pctx_h: u64,
     kind_u8: u8,
     pv: marrow.PortView,
     key: resource.ResourceKey,
 ) -> u64 {
+    // Adopt an active populated or filtered endpoint's wire hash first so base+meta,
+    // full+meta, and raw-hash peers merge cleanly even when `pctx` recorded another source.
+    if lhk_port_view_has_identity(pv) && lhk_port_hash_matches_key(kind_u8, pv.resource_hash, pv.meta_id, key) {
+        return pv.resource_hash
+    }
     if lhk_port_ctx_lookup_hash(pctx_h, key.bits) is .Some(h) {
         return h
     }
-    if pv.present && pv.resource_hash != 0u64 && lhk_port_hash_matches_key(kind_u8, pv.resource_hash, pv.meta_id, key) {
-        return pv.resource_hash
-    }
+    // Keep base-key fallback on empty/unfiltered endpoints without a `pctx` entry for
+    // compatibility with `mods/laserio/portbus_live_tests.blood`.
     let base: u64 = resource.key_base(key).bits
     if base != 0u64 { base } else { key.bits }
 }
@@ -1548,24 +1573,72 @@ priv fn lhk_v2_storage_transfer(
                 lhk_port_ctx_restore_or_flush(pctx_h, pend)
                 return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: false }
             }
+            let dst_has_id: bool = lhk_port_view_has_identity(pv)
+            let dst_matches: bool = if dst_has_id {
+                lhk_port_hash_matches_key(kind_u8, pv.resource_hash, pv.meta_id, key)
+            } else {
+                true
+            }
+            let dst_hash: u64 = if dst_has_id && dst_matches {
+                pv.resource_hash
+            } else {
+                pend.resource_hash
+            }
             let xfer_want: i64 = if signed_delta < pend.remaining { signed_delta } else { pend.remaining }
-            let raw_t: i64 = marrow.WorldWrite.port_transfer(
-                pend.dim,
-                pend.x,
-                pend.y,
-                pend.z,
-                pend.resolved_face,
-                dim,
-                x,
-                y,
-                z,
-                pv.face,
-                domain,
-                pend.resource_hash,
-                meta_id,
-                xfer_want,
-            )
-            let moved_t: i64 = lhk_clamp_nonneg_le(raw_t, xfer_want)
+            let moved_t: i64 = 0i64
+            if dst_matches && xfer_want > 0i64 {
+                if dst_hash == pend.resource_hash {
+                    let raw_t: i64 = marrow.WorldWrite.port_transfer(
+                        pend.dim,
+                        pend.x,
+                        pend.y,
+                        pend.z,
+                        pend.resolved_face,
+                        dim,
+                        x,
+                        y,
+                        z,
+                        pv.face,
+                        domain,
+                        pend.resource_hash,
+                        meta_id,
+                        xfer_want,
+                    )
+                    moved_t = lhk_clamp_nonneg_le(raw_t, xfer_want)
+                } else {
+                    // Same canonical (ResourceKey, meta_id) with distinct wire hashes (e.g.
+                    // base+meta vs full+meta or raw xxh64): bridge via simulate, extract, insert.
+                    let raw_can_d: i64 = marrow.WorldWrite.port_insert(
+                        dim, x, y, z, pv.face, domain, dst_hash, meta_id, xfer_want, true,
+                    )
+                    let can_d: i64 = lhk_clamp_nonneg_le(raw_can_d, xfer_want)
+                    let took_b: i64 = if can_d > 0i64 {
+                        lhk_clamp_nonneg_le(
+                            marrow.WorldWrite.port_extract(
+                                pend.dim, pend.x, pend.y, pend.z, pend.resolved_face,
+                                domain, pend.resource_hash, meta_id, can_d, false,
+                            ),
+                            can_d,
+                        )
+                    } else {
+                        0i64
+                    }
+                    if took_b > 0i64 {
+                        moved_t = lhk_clamp_nonneg_le(
+                            marrow.WorldWrite.port_insert(
+                                dim, x, y, z, pv.face, domain, dst_hash, meta_id, took_b, false,
+                            ),
+                            took_b,
+                        )
+                        if moved_t < took_b {
+                            let _: i64 = marrow.WorldWrite.port_insert(
+                                pend.dim, pend.x, pend.y, pend.z, pend.resolved_face,
+                                domain, pend.resource_hash, meta_id, took_b - moved_t, false,
+                            )
+                        }
+                    }
+                }
+            }
             let left_pend: i64 = pend.remaining - moved_t
             if left_pend > 0i64 {
                 let next_pend: LhkPendingPortExtract = pend
@@ -1574,9 +1647,9 @@ priv fn lhk_v2_storage_transfer(
                 return marrow.TransferResult { moved: moved_t, remaining: signed_delta - moved_t, simulated: false }
             }
             let extra: i64 = 0i64
-            if signed_delta > moved_t {
+            if dst_matches && signed_delta > moved_t {
                 let rem_ask: i64 = signed_delta - moved_t
-                let raw_ex: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, pv.face, domain, pend.resource_hash, meta_id, rem_ask, false)
+                let raw_ex: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, pv.face, domain, dst_hash, meta_id, rem_ask, false)
                 extra = lhk_clamp_nonneg_le(raw_ex, rem_ask)
             }
             let moved: i64 = moved_t + extra
@@ -3663,6 +3736,7 @@ priv fn lhk_load_world_v2(mut st: LaserLiveState) -> bool needs { marrow.Save } 
             st.world = move loaded
             st.meta = lhk_load_meta_v2()
             st.wrenches.clear()
+            st.pending_drops.clear()
             lhk_close_screen(mut st)
             st.dirty = false
             true
@@ -3880,28 +3954,123 @@ priv fn lhk_sync_active_session_to_world(mut st: LaserLiveState) {
     st.session_dirty = false
 }
 
+priv fn lhk_enqueue_pending_drop(
+    mut st: LaserLiveState,
+    dim: i32,
+    pos: marrow.Vec3d,
+    stack: resource.ResourceStack,
+) -> u8 {
+    if st.pending_drops.len() >= LHK_PENDING_DROPS_MAX {
+        return LHK_DROP_OVERFLOW
+    }
+    st.pending_drops.push(LhkPendingDrop {
+        dim: dim,
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+        stack: stack,
+    })
+    LHK_DROP_QUEUED
+}
+
+priv fn lhk_try_drop_item(
+    mut st: LaserLiveState,
+    dim: i32,
+    pos: marrow.Vec3d,
+    stack: resource.ResourceStack,
+) -> u8 needs { marrow.WorldWrite } {
+    if resource.key_is_empty(stack.key) || stack.amount <= 0i64 {
+        return LHK_DROP_SPAWNED
+    }
+    if st.pending_drops.len() > 0u64 {
+        return lhk_enqueue_pending_drop(mut st, dim, pos, stack)
+    }
+    let eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, stack)
+    if !ai.EntityId.is_null(eid) {
+        LHK_DROP_SPAWNED
+    } else {
+        lhk_enqueue_pending_drop(mut st, dim, pos, stack)
+    }
+}
+
+priv fn lhk_flush_pending_drops(mut st: LaserLiveState) -> u64 needs { marrow.WorldWrite } {
+    let n: u64 = st.pending_drops.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let flushed: u64 = 0u64
+    while flushed < n {
+        let entry: LhkPendingDrop = st.pending_drops[flushed]
+        let pos: marrow.Vec3d = marrow.Vec3d { x: entry.x, y: entry.y, z: entry.z }
+        let eid: ai.EntityId = marrow.WorldWrite.drop_item(entry.dim, pos, entry.stack)
+        if ai.EntityId.is_null(eid) {
+            break
+        }
+        flushed += 1u64
+    }
+    if flushed == 0u64 {
+        return 0u64
+    }
+    if flushed == n {
+        st.pending_drops.clear()
+        return flushed
+    }
+    let rem: u64 = n - flushed
+    let wi: u64 = 0u64
+    while wi < rem {
+        st.pending_drops[wi] = st.pending_drops[flushed + wi]
+        wi += 1u64
+    }
+    while st.pending_drops.len() > rem {
+        let _: Option<LhkPendingDrop> = try {
+            .Some(st.pending_drops.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+    }
+    flushed
+}
+
 priv fn lhk_spawn_removed_drops(
-    filters: FilterPool,
-    mut meta: component.ComponentInternTable,
+    mut st: LaserLiveState,
     dim: i32,
     x: i32,
     y: i32,
     z: i32,
     drops: RemovedNodeDrops,
-) needs { marrow.WorldWrite } {
+) needs { marrow.Core, marrow.WorldWrite } {
+    let .Some(stacks) = encode_removed_node_drops_checked(drops, st.world.filters, mut st.meta) else {
+        marrow.Core.log(
+            marrow.LogLevel.Warn,
+            "LASERIO_MCP1_TABLE_FULL: aborted node drop encoding at (${dim}, ${x}, ${y}, ${z}) to avoid downgrading configured cards",
+        )
+        return
+    }
     let pos: marrow.Vec3d = marrow.Vec3d {
         x: x.to_f64() + 0.5f64,
         y: y.to_f64() + 0.5f64,
         z: z.to_f64() + 0.5f64,
     }
-    let stacks: Vec<storage.SlotStack> = encode_removed_node_drops(drops, filters, mut meta)
+    let queued: u64 = 0u64
+    let overflowed: u64 = 0u64
     let i: u64 = 0u64
     while i < stacks.len() {
         let rstack: resource.ResourceStack = lhk_slot_stack_to_resource(stacks[i])
         if !resource.key_is_empty(rstack.key) && rstack.amount > 0i64 {
-            let _: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, rstack)
+            let status: u8 = lhk_try_drop_item(mut st, dim, pos, rstack)
+            if status == LHK_DROP_QUEUED {
+                queued += 1u64
+            } else if status == LHK_DROP_OVERFLOW {
+                overflowed += 1u64
+            }
         }
         i += 1u64
+    }
+    if queued > 0u64 || overflowed > 0u64 {
+        marrow.Core.log(
+            marrow.LogLevel.Warn,
+            "LASERIO_DROP_RING_FULL: queued=${queued}, overflowed=${overflowed} stack(s) at (${dim}, ${x}, ${y}, ${z})",
+        )
     }
 }
 
@@ -4016,7 +4185,7 @@ priv fn lhk_apply_hud_slot_click_tag(
                     y: sby.to_f64() + 0.5f64,
                     z: sbz.to_f64() + 0.5f64,
                 }
-                let _: ai.EntityId = marrow.WorldWrite.drop_item(sdim, dpos, rstack)
+                let _: u8 = lhk_try_drop_item(mut st, sdim, dpos, rstack)
             }
         }
     }
@@ -4592,6 +4761,13 @@ pub fn on_shutdown() needs {
                     lhk_flush_held_edit_to_player(mut st)
                     lhk_flush_holder_to_player(mut st)
                 }
+                let _: u64 = lhk_flush_pending_drops(mut st)
+                if st.pending_drops.len() > 0u64 {
+                    marrow.Core.log(
+                        marrow.LogLevel.Warn,
+                        "LASERIO_DROP_RING_FULL: ${st.pending_drops.len()} pending drop(s) still undelivered at shutdown",
+                    )
+                }
                 let saved: bool = false
                 if st.dirty {
                     saved = lhk_save_world_v2(mut st)
@@ -4634,6 +4810,7 @@ pub fn on_server_tick() needs {
         .Ready { handle, persisted, state } => {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
+            let _: u64 = lhk_flush_pending_drops(mut st)
             lhk_sync_active_session_to_world(mut st)
             let pctx_h: u64 = if LaserWorld.node_count(st.world) > 0u32 {
                 match std.hot.try_box_new_shared<LhkPortCtx>(LhkPortCtx.new()) {
@@ -4862,10 +5039,15 @@ priv fn lhk_apply_block_break(
     y: i32,
     z: i32,
     block_hash: u64,
-) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if block_hash == 0u64 || laserio_block_kind_from_hash(block_hash).is_some() {
+        let target_node: Option<u32> = if lhk_event_pos_in_bounds(x, y, z) {
+            LaserWorld.node_at_xyz(st.world, dim, x, y, z)
+        } else {
+            .None
+        }
         let evict_open: bool = if st.active_screen_kind != LIVE_SCREEN_NONE {
-            let hit_node: bool = match LaserWorld.node_at_xyz(st.world, dim, x, y, z) {
+            let hit_node: bool = match target_node {
                 .Some(nid) => st.active_node_id == nid,
                 .None => false,
             }
@@ -4879,7 +5061,30 @@ priv fn lhk_apply_block_break(
             false
         }
         if evict_open {
+            lhk_sync_active_session_to_world(mut st)
+        }
+        if target_node is .Some(nid) {
+            if !can_encode_node_drops(st.world, nid, st.meta) {
+                marrow.Core.log(
+                    marrow.LogLevel.Warn,
+                    "LASERIO_MCP1_TABLE_FULL: keeping node ${nid} at (${dim}, ${x}, ${y}, ${z}) intact; component intern table is full",
+                )
+                st.events_processed += 1u64
+                return
+            }
+        }
+        if evict_open {
             lhk_close_screen_live(mut st)
+            if target_node is .Some(nid) {
+                if !can_encode_node_drops(st.world, nid, st.meta) {
+                    marrow.Core.log(
+                        marrow.LogLevel.Warn,
+                        "LASERIO_MCP1_TABLE_FULL: keeping node ${nid} at (${dim}, ${x}, ${y}, ${z}) intact after screen flush; component intern table is full",
+                    )
+                    st.events_processed += 1u64
+                    return
+                }
+            }
         }
         let was_open: bool = st.active_screen_kind != LIVE_SCREEN_NONE
         if st.break_block(pid, dim, x, y, z) is .Some(drops) {
@@ -4889,7 +5094,7 @@ priv fn lhk_apply_block_break(
             }
             lhk_portbus_unregister_at(mut st, dim, x, y, z)
             lhk_redstone_set(dim, x, y, z, 0u8)
-            lhk_spawn_removed_drops(st.world.filters, mut st.meta, dim, x, y, z, drops)
+            lhk_spawn_removed_drops(mut st, dim, x, y, z, drops)
             marrow.Save.mark_dirty()
             marrow.WorldWrite.mark_section_dirty(
                 dim,
@@ -5216,8 +5421,11 @@ pub fn on_block_place() needs {
 /// Hook entrypoint for `HOOK_BLOCK_BREAK`: reads `marrow.Core.event_context()` directly
 /// when `hook_id != 0`, falling back to queued `LASER_EV_CHANNEL_BLOCK_BREAK` mailbox
 /// records only when `hook_id == 0`. Removes broken LaserIO blocks, evicts open sessions,
-/// spawns lossless `MCP1`-encoded drops via `encode_removed_node_drops` and
-/// `WorldWrite.drop_item`, and marks the chunk section and `Save` dirty.
+/// preflights `ComponentInternTable` capacity via `can_encode_node_drops` (logging
+/// `LASERIO_MCP1_TABLE_FULL` and keeping the node intact when full), spawns lossless
+/// `MCP1`-encoded drops via `encode_removed_node_drops_checked` and `WorldWrite.drop_item`
+/// (queueing stacks for retry when `drop_item` returns `ENTITY_NULL`), and marks the chunk
+/// section and `Save` dirty.
 pub fn on_block_break() needs {
     marrow.Core,
     marrow.WorldRead,
@@ -5624,7 +5832,7 @@ priv fn lhk_return_carried_on_close(mut st: LaserLiveState) needs { marrow.World
                 }
                 if rem > 0i64 {
                     let pos: marrow.Vec3d = marrow.Vec3d { x: st.cam_x, y: st.cam_y, z: st.cam_z }
-                    let _: ai.EntityId = marrow.WorldWrite.drop_item(st.active_dim, pos, resource.stack_new(sh.key, rem))
+                    let _: u8 = lhk_try_drop_item(mut st, st.active_dim, pos, resource.stack_new(sh.key, rem))
                 }
                 sess.carried = storage.SlotStack.empty()
                 if marrow.WorldWrite.set_carried(pid, marrow.stack_handle_empty()) {
@@ -6335,7 +6543,12 @@ pub fn on_net_c2s() needs {
                                                 y: sby.to_f64() + 0.5f64,
                                                 z: sbz.to_f64() + 0.5f64,
                                             }
-                                            let _: ai.EntityId = marrow.WorldWrite.drop_item(sdim, dpos, rstack)
+                                            if lhk_try_drop_item(mut st, sdim, dpos, rstack) != LHK_DROP_SPAWNED {
+                                                marrow.Core.log(
+                                                    marrow.LogLevel.Warn,
+                                                    "LASERIO_DROP_RING_FULL: queued c2s slot drop at (${sdim}, ${sbx}, ${sby}, ${sbz}) for retry",
+                                                )
+                                            }
                                         }
                                     }
                                 }
