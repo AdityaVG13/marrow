@@ -25,10 +25,10 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  DEFAULT_VERSIONS,
   findJava25,
   findMarrowDll,
   type McVersion,
-  type Mode121,
   parseVersions,
   runMcDriver,
 } from "./mc_driver.ts";
@@ -236,9 +236,8 @@ function runUnitSuites(strictWorkspace: boolean): ReportRow[] {
         continue;
       }
 
-      // Filter strictly to this package's namespace so sibling reaching tests do not leak in.
-      const filter = `${pkg.name}.`;
-      let res = runCmd([exe, "--db", sharedDb, "test", "-k", filter], {
+      // Target the package path directly so FFI tests are resolved against its own manifest (BLK-001).
+      let res = runCmd([exe, "--db", sharedDb, "test", pkg.rel], {
         cwd: REPO_ROOT,
         env: { BLOOD_STD_STORE: stdStore },
       });
@@ -258,7 +257,7 @@ function runUnitSuites(strictWorkspace: boolean): ReportRow[] {
               join(isoDir, "workspace.blood"),
               `Workspace {\n    members: [${members.map((m) => `"${m.rel}"`).join(", ")}]\n}\n`
             );
-            const isoRes = runCmd([exe, "--db", join(isoDir, "db"), "test", "-k", filter], {
+            const isoRes = runCmd([exe, "--db", join(isoDir, "db"), "test", pkg.rel], {
               cwd: isoDir,
               env: { BLOOD_STD_STORE: stdStore },
             });
@@ -604,13 +603,12 @@ function printMarkdown(rows: ReportRow[]): void {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   let tier: Tier = "fast";
-  let versions: McVersion[] = ["26.1.2", "1.21.1", "1.7.10"];
+  let versions: McVersion[] = [...DEFAULT_VERSIONS];
   let headless = true;
   let updateSnapshots = false;
   let threshold = DEFAULT_THRESHOLD;
   let seed = 20261222;
   let cases = 260;
-  let mode121: Mode121 = "vanilla";
   let requireRuntime = false;
   let requireCli = false;
   let strictWorkspace = false;
@@ -634,13 +632,10 @@ async function main(): Promise<void> {
     else if (a === "--threshold" && args[i + 1]) threshold = Number(args[++i]!);
     else if (a === "--seed" && args[i + 1]) seed = Number.parseInt(args[++i]!, 10) >>> 0;
     else if (a === "--cases" && args[i + 1]) cases = Math.max(12, Number.parseInt(args[++i]!, 10) || 260);
-    else if (a === "--121-mode" && args[i + 1]) {
-      const m = args[++i]!;
-      if (m === "vanilla" || m === "neoforge") mode121 = m;
-    } else if (a === "--require-runtime") requireRuntime = true;
+    else if (a === "--require-runtime") requireRuntime = true;
     else if (a === "--require-cli") requireCli = true;
     else if (a === "--strict-workspace") strictWorkspace = true;
-    else if (a === "--marrow-dll" && args[i + 1]) marrowDllArg = args[++i]!;
+    else if ((a === "--marrow-dll" || a === "--dll") && args[i + 1]) marrowDllArg = args[++i]!;
     else if (a === "--marrow-exe" && args[i + 1]) marrowExeArg = args[++i]!;
     else if (a === "--clot" && args[i + 1]) clotArg = args[++i]!;
     else if (a === "--keep-temp") keepTemp = true;
@@ -742,7 +737,6 @@ async function main(): Promise<void> {
       height: 720,
       timeoutSec: 120,
       dryRun: tier === "fast" || dryRunMc,
-      mode121,
       marrowDll,
       clotPath: clotArg,
       agentJar,
@@ -762,6 +756,7 @@ async function main(): Promise<void> {
     pending_cli: rows.filter((r) => r.status === "pending_cli").length,
     pending_baseline: rows.filter((r) => r.status === "pending_baseline").length,
     pending_wave: rows.filter((r) => r.status === "pending_wave").length,
+    pending_standalone_1_7_10: rows.filter((r) => r.status === "pending_standalone_1_7_10").length,
     dry_run: rows.filter((r) => r.status === "dry_run").length,
     skipped: rows.filter((r) => r.status === "skipped").length,
   };

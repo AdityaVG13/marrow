@@ -15,9 +15,8 @@ By default this runs `--tier fast` and writes `marrow/e2e/report.json` alongside
 | Flag | Default | Purpose |
 |---|---|---|
 | `--tier <tier>` | `fast` | `fast`, `full`, `unit`, `props`, `host`, `native`, or `mc` |
-| `--versions <list>` | `26.1.2,1.21.1,1.7.10` | Comma-separated Minecraft versions for live or dry-run MC checks |
+| `--versions <list>` | `26.1.2,1.21.1` | Comma-separated vanilla Minecraft versions (`1.7.10` reports `pending_standalone_1_7_10`, `BLK-009`) |
 | `--headless` / `--no-headless` | `--headless` | Pass `-Dmarrow.headless=true` (`GLFW_VISIBLE=GLFW_FALSE`, zero focus steal) |
-| `--121-mode <mode>` | `vanilla` | Launch `1.21.1` as `vanilla` or `neoforge` |
 | `--update-snapshots` | off | Record new golden PNGs into `marrow/e2e/snapshots/<mc-ver>/<keyframe>.png` |
 | `--threshold <mae>` | `0.015` | Maximum normalized RGBA MAE (`0.015` = `1.5%`) before a snapshot fails |
 | `--seed <u32>` / `--cases <n>` | `20261222` / `260` | PRNG seed and case count for `prop_suite.ts` |

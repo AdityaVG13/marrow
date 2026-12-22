@@ -77,7 +77,8 @@ public final class HostSelfTest {
                     }
                 }
             }
-            check(clsCount >= 2, "bridge jar has MarrowBridge + MarrowNative");
+            check(clsCount >= 1, "bridge jar has MarrowBridge");
+            check(jf.getJarEntry("com/marrow/bridge/MarrowNative.class") == null, "MarrowNative JNI fallback removed");
         }
     }
 
@@ -126,14 +127,6 @@ public final class HostSelfTest {
         eq(OFF_EVENT_RING_ADDR, 0x068, "OFF_EVENT_RING_ADDR");
         eq(OFF_CMD_RING_ADDR, 0x070, "OFF_CMD_RING_ADDR");
         eq(OFF_PACKET_ARENA_ADDR, 0x078, "OFF_PACKET_ARENA_ADDR");
-        eq(OFF_SODIUM_GBUFFER_FBO, 0x080, "OFF_SODIUM_GBUFFER_FBO");
-        eq(OFF_SODIUM_COLORTEX0, 0x084, "OFF_SODIUM_COLORTEX0");
-        eq(OFF_SODIUM_COLORTEX1, 0x088, "OFF_SODIUM_COLORTEX1");
-        eq(OFF_SODIUM_COLORTEX2, 0x08C, "OFF_SODIUM_COLORTEX2");
-        eq(OFF_SODIUM_DEPTHTEX1, 0x090, "OFF_SODIUM_DEPTHTEX1");
-        eq(OFF_SODIUM_SHADOW_FBO, 0x094, "OFF_SODIUM_SHADOW_FBO");
-        eq(OFF_SODIUM_SHADOW_TEX, 0x098, "OFF_SODIUM_SHADOW_TEX");
-        eq(OFF_SODIUM_HDR_COPY_TEX, 0x09C, "OFF_SODIUM_HDR_COPY_TEX");
         eq(OFF_ACTIVE_PACK_IDX, 0x0A0, "OFF_ACTIVE_PACK_IDX");
         eq(OFF_DRAWER_OPEN, 0x0A4, "OFF_DRAWER_OPEN");
         eq(OFF_CAM_POS, 0x100, "OFF_CAM_POS");
@@ -146,56 +139,36 @@ public final class HostSelfTest {
         eq(OFF_RAIN_STRENGTH, 0x148, "OFF_RAIN_STRENGTH");
         eq(OFF_THUNDER_STRENGTH, 0x14C, "OFF_THUNDER_STRENGTH");
         eq(OFF_DIMENSION_ID, 0x150, "OFF_DIMENSION_ID");
-        eq(OFF_EYE_IN_WATER, 0x154, "OFF_EYE_IN_WATER");
-        eq(OFF_EYE_BLOCK_LIGHT, 0x158, "OFF_EYE_BLOCK_LIGHT");
-        eq(OFF_EYE_SKY_LIGHT, 0x15C, "OFF_EYE_SKY_LIGHT");
-        eq(OFF_NIGHT_VISION, 0x160, "OFF_NIGHT_VISION");
-        eq(OFF_HELD_LIGHT, 0x164, "OFF_HELD_LIGHT");
-        eq(OFF_PLAYER_HEALTH, 0x168, "OFF_PLAYER_HEALTH");
-        eq(OFF_PLAYER_FOOD, 0x16C, "OFF_PLAYER_FOOD");
         eq(OFF_MOUSE_X, 0x170, "OFF_MOUSE_X");
         eq(OFF_MOUSE_Y, 0x174, "OFF_MOUSE_Y");
-        eq(OFF_SCROLL_DX, 0x178, "OFF_SCROLL_DX");
         eq(OFF_SCROLL_DY, 0x17C, "OFF_SCROLL_DY");
         eq(OFF_MOUSE_BUTTONS, 0x180, "OFF_MOUSE_BUTTONS");
         eq(OFF_CURSOR_GRABBED, 0x184, "OFF_CURSOR_GRABBED");
         eq(OFF_MC_SCREEN_OPEN, 0x188, "OFF_MC_SCREEN_OPEN");
-        eq(OFF_CHUNK_DIRTY, 0x18C, "OFF_CHUNK_DIRTY");
         eq(OFF_KEY_BITMAP, 0x190, "OFF_KEY_BITMAP");
-        eq(OFF_PLAYER_BLOCK_POS, 0x1D0, "OFF_PLAYER_BLOCK_POS");
-        eq(OFF_TARGET_BLOCK_ID, 0x1DC, "OFF_TARGET_BLOCK_ID");
         eq(OFF_GBUFFER_MV, 0x200, "OFF_GBUFFER_MV");
         eq(OFF_GBUFFER_PROJ, 0x240, "OFF_GBUFFER_PROJ");
-        eq(OFF_GBUFFER_MV_INV, 0x280, "OFF_GBUFFER_MV_INV");
-        eq(OFF_GBUFFER_PROJ_INV, 0x2C0, "OFF_GBUFFER_PROJ_INV");
-        eq(OFF_FRUSTUM_PLANES, 0x300, "OFF_FRUSTUM_PLANES");
         eq(OFF_OUT_FOV_SCALE, 0x360, "OFF_OUT_FOV_SCALE");
-        eq(OFF_OUT_FREECAM_ACTIVE, 0x364, "OFF_OUT_FREECAM_ACTIVE");
-        eq(OFF_OUT_FREECAM_POS, 0x368, "OFF_OUT_FREECAM_POS");
-        eq(OFF_OUT_FREECAM_YAW_PITCH, 0x380, "OFF_OUT_FREECAM_YAW_PITCH");
         eq(OFF_BOOT_US, 0x400, "OFF_BOOT_US");
         eq(OFF_CLOT_MMAP_US, 0x408, "OFF_CLOT_MMAP_US");
         eq(OFF_DISPATCH_NS, 0x410, "OFF_DISPATCH_NS");
         eq(OFF_GPU_PASS_NS, 0x418, "OFF_GPU_PASS_NS");
         eq(OFF_MOD_COUNT, 0x420, "OFF_MOD_COUNT");
         eq(OFF_QUARANTINED_COUNT, 0x424, "OFF_QUARANTINED_COUNT");
-        eq(OFF_CLOCK_MODE, 0x428, "OFF_CLOCK_MODE");
-        eq(OFF_STEP_REMAINING, 0x42C, "OFF_STEP_REMAINING");
-        eq(OFF_VIRTUAL_TIME_NS, 0x430, "OFF_VIRTUAL_TIME_NS");
         eq(OFF_CONTROL_PORT, 0x438, "OFF_CONTROL_PORT");
         eq(OFF_FPS_EWMA, 0x43C, "OFF_FPS_EWMA");
-        eq(OFF_PER_MOD_US_TOP32, 0x440, "OFF_PER_MOD_US_TOP32");
         eq(OFF_BLOOD_UBO, 0x600, "OFF_BLOOD_UBO");
         eq(BLOOD_UBO_BYTES, 1792, "BLOOD_UBO_BYTES");
         eq(OFF_STATUS_LEN, 0xD00, "OFF_STATUS_LEN");
         eq(OFF_STATUS_BUF, 0xD04, "OFF_STATUS_BUF");
         eq(EVENT_CAP * EVENT_STRIDE + RING_DATA_OFF, EVENT_RING_BYTES, "EventRing total");
         eq(CMD_DATA_BYTES + RING_DATA_OFF, CMD_RING_BYTES, "CmdRing total");
-        eq(MC_1_7_10, 10710, "MC_1_7_10");
         eq(MC_1_21_1, 12101, "MC_1_21_1");
         eq(MC_26_1_2, 260102, "MC_26_1_2");
+        eq(HOST_READY, 64, "HOST_READY");
         eq(HOOK_INIT, 1L, "HOOK_INIT");
-        eq(HOOK_SODIUM_WATER, 1L << 18, "HOOK_SODIUM_WATER");
+        eq(HOOK_HUD_2D, 1L << 6, "HOOK_HUD_2D");
+        eq(HOOK_NET_S2C, 1L << 14, "HOOK_NET_S2C");
     }
 
     private static void testXxh64() {
@@ -224,7 +197,6 @@ public final class HostSelfTest {
         eq(rt.eventRing.get(SHORT_LE, RING_DATA_OFF), EV_KEY, "event kind == EV_KEY");
         eq(rt.eventRing.get(INT_LE, RING_DATA_OFF + 4), 66, "event a == 66");
 
-        // Write CMD_WRAP at end, then CMD_CURSOR at 0
         long wrapAt = CMD_DATA_BYTES - 8L;
         rt.cmdRing.set(LONG_LE, RING_READ_OFF, wrapAt);
         rt.cmdRing.set(SHORT_LE, RING_DATA_OFF + wrapAt, (short) CMD_WRAP);
@@ -247,10 +219,10 @@ public final class HostSelfTest {
             @Override public void onTick(Object mc, int t) {}
             @Override public void onShutdown(Object mc) {}
             @Override public void onResize(Object t, int w, int h) {}
-            @Override public void onFrameBegin(Object mc) {}
-            @Override public void onFrameEnd(Object mc) {}
-            @Override public void onWorldPost(Object t, Object mv, Object p, int tag) { TRACE.add("onWorldPost:" + tag); }
-            @Override public void onHud(Object t, float pt, int tag) { TRACE.add("onHud:" + tag); }
+            @Override public void onFrameBegin(Object mc) { TRACE.add("frameBegin"); }
+            @Override public void onFrameEnd(Object mc) { TRACE.add("frameEnd"); }
+            @Override public void onWorldPost(Object t, Object mv, Object p, int tag) { TRACE.add("worldPost:" + tag); }
+            @Override public void onHud(Object t, float pt, int tag) { TRACE.add("hud:" + tag); }
             @Override public void onServerTick(Object s) {}
             @Override public void onPlayerJoin(Object p) {}
             @Override public void onPlayerLeave(Object p) {}
@@ -273,45 +245,67 @@ public final class HostSelfTest {
         ClassDesc cdSelf = ClassDesc.of(HostSelfTest.class.getName());
         MethodTypeDesc mtdMark = MethodTypeDesc.of(CD_void, CD_String);
 
-        // 1. Synthetic 1.7.10 EntityRenderer: func_78471_a(FJ)V with ldc "hand"
-        byte[] erOrig = cf.build(ClassDesc.ofInternalName("net/minecraft/client/renderer/EntityRenderer"), cb -> {
+        // 1. Synthetic vanilla 1.21.1 fgo: c(Z)V invokes fam.f()V, verifies execution order & cache hit
+        ClassDesc cdFam = ClassDesc.ofInternalName("fam");
+        byte[] famStub = cf.build(cdFam, cb -> {
             cb.withFlags(ClassFile.ACC_PUBLIC);
             cb.withMethodBody("<init>", MTD_void, ClassFile.ACC_PUBLIC, b -> b.aload(0).invokespecial(CD_Object, "<init>", MTD_void).return_());
-            cb.withMethodBody("func_78471_a", MethodTypeDesc.of(CD_void, CD_float, CD_long), ClassFile.ACC_PUBLIC, b -> {
-                b.ldc("world").invokestatic(cdSelf, "mark", mtdMark);
-                b.ldc("hand").invokestatic(cdSelf, "mark", mtdMark);
-                b.ldc("clearDepth").invokestatic(cdSelf, "mark", mtdMark);
+            cb.withMethodBody("f", MTD_void, ClassFile.ACC_PUBLIC, b -> b.ldc("swap121").invokestatic(cdSelf, "mark", mtdMark).return_());
+        });
+        byte[] fgoOrig = cf.build(ClassDesc.ofInternalName("fgo"), cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("<init>", MTD_void, ClassFile.ACC_PUBLIC, b -> b.aload(0).invokespecial(CD_Object, "<init>", MTD_void).return_());
+            cb.withMethodBody("t", MTD_void, ClassFile.ACC_PUBLIC, CodeBuilder::return_);
+            cb.withMethodBody("close", MTD_void, ClassFile.ACC_PUBLIC, CodeBuilder::return_);
+            cb.withMethodBody("c", MethodTypeDesc.of(CD_void, CD_boolean), ClassFile.ACC_PUBLIC, b -> {
+                b.ldc("blit121").invokestatic(cdSelf, "mark", mtdMark);
+                b.new_(cdFam).dup().invokespecial(cdFam, "<init>", MTD_void).invokevirtual(cdFam, "f", MTD_void);
                 b.return_();
             });
-            cb.withMethodBody("func_78480_b", MethodTypeDesc.of(CD_void, CD_float), ClassFile.ACC_PUBLIC, b -> {
-                b.ldc("hudBody").invokestatic(cdSelf, "mark", mtdMark).return_();
+        });
+        byte[] fgoOut1 = tr.transform(null, HostSelfTest.class.getClassLoader(), "fgo", null, null, fgoOrig);
+        check(fgoOut1 != null && verifyWithDummyHierarchy(fgoOut1), "fgo transformed & verified");
+        eq(tr.transformCount.get(), 1, "transformCount == 1 after miss");
+        byte[] fgoOut2 = tr.transform(null, HostSelfTest.class.getClassLoader(), "fgo", null, null, fgoOrig);
+        check(Arrays.equals(fgoOut1, fgoOut2), "cache hit returns identical bytes");
+        eq(tr.transformCount.get(), 1, "transformCount unchanged on cache hit");
+        check(Files.isRegularFile(cacheDir.resolve(String.format("%016x_%d.class", xxh64("fgo"), fgoOrig.length))), "cache file created");
+
+        TRACE.clear();
+        MarrowBridge.activeHooksMask = HOOK_FRAME_BEGIN | HOOK_HUD_2D | HOOK_FRAME_END;
+        var cl = new ClassLoader(HostSelfTest.class.getClassLoader()) {
+            Class<?> def(String n, byte[] b) { return defineClass(n, b, 0, b.length); }
+        };
+        cl.def("fam", famStub);
+        Class<?> fgoCls = cl.def("fgo", fgoOut1);
+        fgoCls.getMethod("c", boolean.class).invoke(fgoCls.getConstructor().newInstance(), true);
+        check(TRACE.equals(List.of("frameBegin", "blit121", "hud:12101", "swap121", "frameEnd")), "fgo.c order: " + TRACE);
+
+        // 2. Synthetic vanilla 26.1.2 Minecraft: <init>, tick, close, runTick, renderFrame
+        ClassDesc cdGc = ClassDesc.ofInternalName("net/minecraft/client/main/GameConfig");
+        ClassDesc cdRs = ClassDesc.ofInternalName("com/mojang/blaze3d/systems/RenderSystem");
+        ClassDesc cdTfc = ClassDesc.ofInternalName("com/mojang/blaze3d/TracyFrameCapture");
+        byte[] mcOrig = cf.build(ClassDesc.ofInternalName("net/minecraft/client/Minecraft"), cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("<init>", MethodTypeDesc.of(CD_void, cdGc), ClassFile.ACC_PUBLIC,
+                b -> b.aload(0).invokespecial(CD_Object, "<init>", MTD_void).return_());
+            cb.withMethodBody("tick", MTD_void, ClassFile.ACC_PUBLIC, CodeBuilder::return_);
+            cb.withMethodBody("close", MTD_void, ClassFile.ACC_PUBLIC, CodeBuilder::return_);
+            cb.withMethodBody("runTick", MethodTypeDesc.of(CD_void, CD_boolean), ClassFile.ACC_PUBLIC, CodeBuilder::return_);
+            cb.withMethodBody("renderFrame", MethodTypeDesc.of(CD_void, CD_boolean), ClassFile.ACC_PUBLIC, b -> {
+                b.aconst_null().invokestatic(cdRs, "flipFrame", MethodTypeDesc.of(CD_void, cdTfc)).return_();
             });
         });
-        byte[] erOut1 = tr.transform(null, HostSelfTest.class.getClassLoader(), "net/minecraft/client/renderer/EntityRenderer", null, null, erOrig);
-        check(erOut1 != null, "EntityRenderer transformed");
-        check(cf.verify(erOut1).isEmpty(), "EntityRenderer passes JVM verification");
-        eq(tr.transformCount.get(), 1, "transformCount == 1 after miss");
+        byte[] mcOut = tr.transform(null, null, "net/minecraft/client/Minecraft", null, null, mcOrig);
+        check(mcOut != null && verifyWithDummyHierarchy(mcOut), "Minecraft 26.1.2 transformed & verified");
+        check(indexOfInvoke(mcOut, "<init>", "com/marrow/bridge/MarrowBridge", "onInit") >= 0, "Minecraft.<init> hooked");
+        check(indexOfInvoke(mcOut, "tick", "com/marrow/bridge/MarrowBridge", "onTick") >= 0, "Minecraft.tick hooked");
+        check(indexOfInvoke(mcOut, "close", "com/marrow/bridge/MarrowBridge", "onShutdown") == 0, "Minecraft.close hooked at @HEAD");
+        check(indexOfInvoke(mcOut, "renderFrame", "com/marrow/bridge/MarrowBridge", "onHud")
+            < indexOfInvoke(mcOut, "renderFrame", "com/mojang/blaze3d/systems/RenderSystem", "flipFrame"),
+            "Minecraft.onHud injected before RenderSystem.flipFrame");
 
-        // Second transform hits cache without calling ClassFile.transformClass
-        byte[] erOut2 = tr.transform(null, HostSelfTest.class.getClassLoader(), "net/minecraft/client/renderer/EntityRenderer", null, null, erOrig);
-        check(Arrays.equals(erOut1, erOut2), "cache hit returns identical bytes");
-        eq(tr.transformCount.get(), 1, "transformCount unchanged on cache hit");
-        Path expectedCache = cacheDir.resolve(String.format("%016x_%d.class", xxh64("net/minecraft/client/renderer/EntityRenderer"), erOrig.length));
-        check(Files.isRegularFile(expectedCache), "cache file created at <hash>_<origLen>.class");
-
-        // Verify exact execution order: world -> onWorldPost:10710 -> hand -> clearDepth
-        TRACE.clear();
-        MarrowBridge.activeHooksMask = HOOK_WORLD_POST | HOOK_HUD_2D;
-        Class<?> erCls = new ClassLoader(HostSelfTest.class.getClassLoader()) {
-            Class<?> def(byte[] b) { return defineClass("net.minecraft.client.renderer.EntityRenderer", b, 0, b.length); }
-        }.def(erOut1);
-        Object er = erCls.getConstructor().newInstance();
-        erCls.getMethod("func_78471_a", float.class, long.class).invoke(er, 0.5f, 0L);
-        erCls.getMethod("func_78480_b", float.class).invoke(er, 0.5f);
-        check(TRACE.equals(List.of("world", "onWorldPost:10710", "hand", "clearDepth", "hudBody", "onHud:10710")),
-            "EntityRenderer execution order: " + TRACE);
-
-        // 2. Synthetic 26.1.2 GameRenderer: resize, renderLevel, render
+        // 3. Synthetic 26.1.2 GameRenderer & RenderTarget
         ClassDesc cdLr = ClassDesc.ofInternalName("net/minecraft/client/renderer/LevelRenderer");
         ClassDesc cdDt = ClassDesc.ofInternalName("net/minecraft/client/DeltaTracker");
         byte[] grOrig = cf.build(ClassDesc.ofInternalName("net/minecraft/client/renderer/GameRenderer"), cb -> {
@@ -319,10 +313,8 @@ public final class HostSelfTest {
             cb.withMethodBody("resize", MethodTypeDesc.of(CD_void, CD_int, CD_int), ClassFile.ACC_PUBLIC, CodeBuilder::return_);
             cb.withMethodBody("renderLevel", MethodTypeDesc.of(CD_void, cdDt), ClassFile.ACC_PUBLIC, b -> {
                 b.aconst_null().invokevirtual(cdLr, "renderLevel", MTD_void);
-                b.ldc("clearDepth26").invokestatic(cdSelf, "mark", mtdMark);
-                b.return_();
+                b.ldc("clearDepth26").invokestatic(cdSelf, "mark", mtdMark).return_();
             });
-            cb.withMethodBody("render", MethodTypeDesc.of(CD_void, cdDt, CD_boolean), ClassFile.ACC_PUBLIC, CodeBuilder::return_);
         });
         byte[] grOut = tr.transform(null, null, "net/minecraft/client/renderer/GameRenderer", null, null, grOrig);
         check(grOut != null && verifyWithDummyHierarchy(grOut), "GameRenderer transformed & verified");
@@ -330,33 +322,18 @@ public final class HostSelfTest {
             < indexOfInvoke(grOut, "renderLevel", HostSelfTest.class.getName().replace('.', '/'), "mark"),
             "GameRenderer.onWorldPost injected before clearDepth");
         check(indexOfInvoke(grOut, "resize", "com/marrow/bridge/MarrowBridge", "onResize") >= 0, "GameRenderer.resize hooked");
-        check(indexOfInvoke(grOut, "render", "com/marrow/bridge/MarrowBridge", "onHud") >= 0, "GameRenderer.render hooked");
 
-        // 3. Synthetic Minecraft: <init>, tick, close
-        ClassDesc cdGc = ClassDesc.ofInternalName("net/minecraft/client/main/GameConfig");
-        byte[] mcOrig = cf.build(ClassDesc.ofInternalName("net/minecraft/client/Minecraft"), cb -> {
-            cb.withFlags(ClassFile.ACC_PUBLIC);
-            cb.withMethodBody("<init>", MethodTypeDesc.of(CD_void, cdGc), ClassFile.ACC_PUBLIC,
-                b -> b.aload(0).invokespecial(CD_Object, "<init>", MTD_void).return_());
-            cb.withMethodBody("tick", MTD_void, ClassFile.ACC_PUBLIC, CodeBuilder::return_);
-            cb.withMethodBody("close", MTD_void, ClassFile.ACC_PUBLIC, CodeBuilder::return_);
-        });
-        byte[] mcOut = tr.transform(null, null, "net/minecraft/client/Minecraft", null, null, mcOrig);
-        check(mcOut != null && verifyWithDummyHierarchy(mcOut), "Minecraft transformed & verified");
-        check(indexOfInvoke(mcOut, "<init>", "com/marrow/bridge/MarrowBridge", "onInit") >= 0, "Minecraft.<init> hooked");
-        check(indexOfInvoke(mcOut, "tick", "com/marrow/bridge/MarrowBridge", "onTick") >= 0, "Minecraft.tick hooked");
-        check(indexOfInvoke(mcOut, "close", "com/marrow/bridge/MarrowBridge", "onShutdown") == 0, "Minecraft.close hooked at @HEAD");
-
-        // 4. Synthetic 1.21.1 LevelRenderer
+        // 4. Synthetic vanilla 1.21.1 gex (LevelRenderer)
         ClassDesc cdMat = ClassDesc.ofInternalName("org/joml/Matrix4f");
-        MethodTypeDesc mtdLr121 = MethodTypeDesc.of(CD_void, cdDt, CD_boolean, CD_Object, CD_Object, CD_Object, cdMat, cdMat);
-        byte[] lrOrig = cf.build(cdLr, cb -> {
+        MethodTypeDesc mtdGex = MethodTypeDesc.of(CD_void, ClassDesc.ofInternalName("fgf"), CD_boolean,
+            ClassDesc.ofInternalName("ffy"), ClassDesc.ofInternalName("ges"), ClassDesc.ofInternalName("gey"), cdMat, cdMat);
+        byte[] gexOrig = cf.build(ClassDesc.ofInternalName("gex"), cb -> {
             cb.withFlags(ClassFile.ACC_PUBLIC);
-            cb.withMethodBody("renderLevel", mtdLr121, ClassFile.ACC_PUBLIC, CodeBuilder::return_);
+            cb.withMethodBody("a", mtdGex, ClassFile.ACC_PUBLIC, CodeBuilder::return_);
         });
-        byte[] lrOut = tr.transform(null, null, "net/minecraft/client/renderer/LevelRenderer", null, null, lrOrig);
-        check(lrOut != null && verifyWithDummyHierarchy(lrOut), "LevelRenderer transformed & verified");
-        check(indexOfInvoke(lrOut, "renderLevel", "com/marrow/bridge/MarrowBridge", "onWorldPost") >= 0, "LevelRenderer.renderLevel hooked");
+        byte[] gexOut = tr.transform(null, null, "gex", null, null, gexOrig);
+        check(gexOut != null && verifyWithDummyHierarchy(gexOut), "gex transformed & verified");
+        check(indexOfInvoke(gexOut, "a", "com/marrow/bridge/MarrowBridge", "onWorldPost") >= 0, "gex.a hooked");
 
         // 5. Synthetic Window headless GLFW_VISIBLE injection
         ClassDesc cdGlfw = ClassDesc.of("org.lwjgl.glfw.GLFW");
@@ -375,6 +352,11 @@ public final class HostSelfTest {
         MarrowAgent.Transformer trWindowed = new MarrowAgent.Transformer(null, null, cacheDir, false);
         check(trWindowed.transform(null, null, "com/mojang/blaze3d/platform/Window", null, null, winOrig) == null,
             "Window untouched when headless=false");
+
+        // 6. Removed third-party/legacy targets are untouched
+        check(tr.transform(null, null, "net/minecraft/client/renderer/EntityRenderer", null, null, new byte[4]) == null, "EntityRenderer untouched");
+        check(tr.transform(null, null, "net/minecraft/client/renderer/LevelRenderer", null, null, new byte[4]) == null, "LevelRenderer untouched");
+        check(tr.transform(null, null, "ges", null, null, new byte[4]) == null, "ges untouched");
     }
 
     private static boolean verifyWithDummyHierarchy(byte[] bytes) {

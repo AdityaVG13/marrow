@@ -1,7 +1,6 @@
 package com.marrow.host;
 
 import com.marrow.bridge.MarrowBridge;
-import com.marrow.bridge.MarrowNative;
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandle;
 import java.nio.charset.StandardCharsets;
@@ -17,7 +16,7 @@ public final class NativeRuntime {
     public final boolean headless, agent;
     public final Path gameDir;
     public final long startNs = System.nanoTime();
-    private boolean ffmBound, jniBound;
+    private boolean bound;
     private volatile boolean initialized, clotLoaded;
     private MethodHandle fnAbi, fnInit, fnShutdown, fnDispatch, fnResize, fnPoll, fnReload, fnMmap, fnQuery, fnSetCfg;
 
@@ -44,12 +43,10 @@ public final class NativeRuntime {
         String libName = libFileName();
         Path dll = findFile(dllProp, agentDir.resolve(libName), gameDir.resolve(".marrow").resolve(libName), gameDir.resolve(libName));
         if (dll == null) { System.out.println("[Marrow] native library not found (" + libName + "); running in passthrough mode"); return; }
-        if (!bindFfm(dll) && !(jniBound = MarrowNative.loadLibrary(dll.toAbsolutePath().toString()))) {
-            System.err.println("[Marrow] failed to bind native library: " + dll); return;
-        }
+        if (!bindFfm(dll)) { System.err.println("[Marrow] failed to bind native library via FFM: " + dll); return; }
         int ver = abiVersion();
         if (ver != ABI_VERSION) {
-            System.err.println("[Marrow] ABI mismatch: host=" + ABI_VERSION + " native=" + ver); ffmBound = jniBound = false; return;
+            System.err.println("[Marrow] ABI mismatch: host=" + ABI_VERSION + " native=" + ver); bound = false; return;
         }
         setConfig((headless ? 1L : 0L) | (agent ? 2L : 0L), "game_dir", gameDir.toAbsolutePath().toString());
         Path clot = findFile(clotProp, gameDir.resolve("pack.clot"), gameDir.resolve(".marrow").resolve("pack.clot"));
@@ -60,7 +57,7 @@ public final class NativeRuntime {
             frame.set(LONG_LE, OFF_CLOT_MMAP_US, Math.max(1L, (System.nanoTime() - t0) / 1000L));
         }
         syncHooksMask();
-        System.out.println("[Marrow] loaded " + dll.getFileName() + " via " + (ffmBound ? "FFM" : "JNI") + (clotLoaded ? " (+clot)" : ""));
+        System.out.println("[Marrow] loaded " + dll.getFileName() + " via FFM" + (clotLoaded ? " (+clot)" : ""));
     }
 
     private boolean bindFfm(Path dll) {
@@ -82,23 +79,23 @@ public final class NativeRuntime {
                 FunctionDescriptor.of(JAVA_LONG, JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_LONG));
             fnSetCfg = lk.downcallHandle(lib.findOrThrow("marrow_set_config"),
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG));
-            return ffmBound = true;
+            return bound = true;
         } catch (Throwable ignored) { return false; }
     }
 
-    public boolean isBound() { return ffmBound || jniBound; }
+    public boolean isBound() { return bound; }
     public boolean isInitialized() { return initialized; }
     public boolean hasClot() { return clotLoaded; }
     public void syncHooksMask() { MarrowBridge.activeHooksMask = frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK); }
 
     public int abiVersion() {
-        try { return ffmBound ? (int) fnAbi.invokeExact() : jniBound ? MarrowNative.abiVersion() : -1; } catch (Throwable t) { return -1; }
+        try { return bound ? (int) fnAbi.invokeExact() : -1; } catch (Throwable t) { return -1; }
     }
 
     public synchronized boolean init(long glLoader) {
-        if (initialized || !isBound()) return initialized;
+        if (initialized || !bound) return initialized;
         try {
-            int rc = ffmBound ? (int) fnInit.invokeExact(frame, glLoader) : MarrowNative.init(frame.address(), glLoader);
+            int rc = (int) fnInit.invokeExact(frame, glLoader);
             initialized = (rc == 0);
             frame.set(LONG_LE, OFF_BOOT_US, (System.nanoTime() - startNs) / 1000L);
             syncHooksMask();
@@ -109,13 +106,13 @@ public final class NativeRuntime {
     public synchronized void shutdown() {
         if (!initialized) return;
         initialized = false; MarrowBridge.activeHooksMask = 0L;
-        try { if (ffmBound) fnShutdown.invokeExact(); else if (jniBound) MarrowNative.shutdown(); } catch (Throwable ignored) {}
+        try { fnShutdown.invokeExact(); } catch (Throwable ignored) {}
     }
 
     public int dispatch(long hookBit) {
         if (!initialized) return 0;
         try {
-            int out = ffmBound ? (int) fnDispatch.invokeExact(frame.address(), hookBit) : MarrowNative.dispatch(frame.address(), hookBit);
+            int out = (int) fnDispatch.invokeExact(frame.address(), hookBit);
             syncHooksMask();
             return out;
         } catch (Throwable t) { return 0; }
@@ -125,46 +122,43 @@ public final class NativeRuntime {
 
     public void onResize(int w, int h) {
         if (!initialized) return;
-        try { if (ffmBound) fnResize.invokeExact(frame, w, h); else MarrowNative.onResize(frame.address(), w, h); syncHooksMask(); } catch (Throwable ignored) {}
+        try { fnResize.invokeExact(frame, w, h); syncHooksMask(); } catch (Throwable ignored) {}
     }
 
     public int pollControl() {
         if (!initialized) return 0;
-        try { int rc = ffmBound ? (int) fnPoll.invokeExact(frame) : MarrowNative.pollControl(frame.address()); syncHooksMask(); return rc; } catch (Throwable t) { return 0; }
+        try { int rc = (int) fnPoll.invokeExact(frame); syncHooksMask(); return rc; } catch (Throwable t) { return 0; }
     }
 
     public int reloadMod(long slot, String dllPath, String shadowDir) {
-        if (!isBound()) return -1;
-        try {
-            int rc = ffmBound ? call2Str(fnReload, slot, dllPath, shadowDir) : MarrowNative.reloadMod(slot, dllPath, shadowDir);
-            syncHooksMask(); return rc;
-        } catch (Throwable t) { return -1; }
+        if (!bound) return -1;
+        try { int rc = call2Str(fnReload, slot, dllPath, shadowDir); syncHooksMask(); return rc; } catch (Throwable t) { return -1; }
     }
 
     public long mmapClot(long slot, String clotPath) {
-        if (!isBound()) return -1L;
-        try {
-            if (!ffmBound) return MarrowNative.mmapClot(slot, clotPath);
-            try (Arena a = Arena.ofConfined()) { MemorySegment ps = copyUtf8(a, clotPath); return (long) fnMmap.invokeExact(slot, ps, ps.byteSize()); }
+        if (!bound) return -1L;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment ps = copyUtf8(a, clotPath);
+            return (long) fnMmap.invokeExact(slot, ps, ps.byteSize());
         } catch (Throwable t) { return -1L; }
     }
 
     public byte[] queryBytes(long kind, long arg) {
-        if (!isBound()) return null;
+        if (!bound) return null;
         try {
-            long need = ffmBound ? (long) fnQuery.invokeExact(kind, arg, MemorySegment.NULL, 0L) : MarrowNative.query(kind, arg, 0L, 0L);
+            long need = (long) fnQuery.invokeExact(kind, arg, MemorySegment.NULL, 0L);
             if (need <= 0L || need > 64L * 1024L * 1024L) return null;
             try (Arena a = Arena.ofConfined()) {
                 MemorySegment buf = a.allocate(need, 1L);
-                long got = ffmBound ? (long) fnQuery.invokeExact(kind, arg, buf, need) : MarrowNative.query(kind, arg, buf.address(), need);
+                long got = (long) fnQuery.invokeExact(kind, arg, buf, need);
                 return got == need ? buf.toArray(JAVA_BYTE) : null;
             }
         } catch (Throwable t) { return null; }
     }
 
     public int setConfig(long flags, String key, String val) {
-        if (!isBound()) return -1;
-        try { return ffmBound ? call2Str(fnSetCfg, flags, key, val) : MarrowNative.setConfig(flags, key, val); } catch (Throwable t) { return -1; }
+        if (!bound) return -1;
+        try { return call2Str(fnSetCfg, flags, key, val); } catch (Throwable t) { return -1; }
     }
 
     private static int call2Str(MethodHandle fn, long first, String s1, String s2) throws Throwable {

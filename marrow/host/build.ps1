@@ -16,7 +16,7 @@ $TestClasses = Join-Path $BuildDir "classes-test"
 New-Item -ItemType Directory -Force -Path $BridgeClasses, (Join-Path $AgentClasses "META-INF"), $TestClasses | Out-Null
 
 # 1. Compile marrow-bridge.jar (--release 8, java.base only)
-$BridgeSrc = Get-ChildItem -Path (Join-Path $HostDir "bridge") -Recurse -Filter "*.java" | Select-Object -ExpandProperty FullName
+$BridgeSrc = @(Get-ChildItem -Path (Join-Path $HostDir "bridge") -Recurse -Filter "*.java" | Select-Object -ExpandProperty FullName)
 & $Javac --release 8 -Xlint:-options -d $BridgeClasses @BridgeSrc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $BridgeJar = Join-Path $BuildDir "marrow-bridge.jar"
@@ -24,7 +24,7 @@ $BridgeJar = Join-Path $BuildDir "marrow-bridge.jar"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 2. Compile marrow-agent.jar (--release 25, embeds META-INF/marrow-bridge.jar)
-$AgentSrc = Get-ChildItem -Path (Join-Path $HostDir "agent") -Recurse -Filter "*.java" | Select-Object -ExpandProperty FullName
+$AgentSrc = @(Get-ChildItem -Path (Join-Path $HostDir "agent") -Recurse -Filter "*.java" | Select-Object -ExpandProperty FullName)
 & $Javac --release 25 -cp $BridgeJar -d $AgentClasses @AgentSrc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item $BridgeJar (Join-Path $AgentClasses "META-INF\marrow-bridge.jar")

@@ -122,11 +122,11 @@ public final class MarrowAgent {
             }
         }
 
+        // Unmodified vanilla Minecraft only: 26.1.2 (Mojang-mapped), 1.21.1 (obfuscated), and dedicated server.
         private boolean isTarget(String n) {
             return switch (n) {
                 case "net/minecraft/client/Minecraft", "net/minecraft/client/renderer/GameRenderer",
-                     "net/minecraft/client/renderer/LevelRenderer", "com/mojang/blaze3d/pipeline/RenderTarget",
-                     "net/minecraft/client/renderer/EntityRenderer", "fgo", "ges", "gex", "ezv",
+                     "com/mojang/blaze3d/pipeline/RenderTarget", "fgo", "ezv", "gex",
                      "net/minecraft/server/MinecraftServer", "net/minecraft/server/players/PlayerList",
                      "net/minecraft/server/network/ServerCommonPacketListenerImpl" -> true;
                 case "com/mojang/blaze3d/platform/Window", "fam" -> headless;
@@ -153,45 +153,41 @@ public final class MarrowAgent {
         private CodeTransform hookFor(String cls, String m, String d) {
             return switch (cls) {
                 case "net/minecraft/client/Minecraft" -> switch (m) {
-                    case "<init>" -> d.equals("(Lnet/minecraft/client/main/GameConfig;)V") ? atRet(b -> callOI(b, "onInit", 0)) : null;
-                    case "tick" -> d.equals("()V") ? atRet(b -> callOI(b, "onTick", 0)) : null;
-                    case "close", "func_71405_e" -> d.equals("()V") ? atHead(b -> callO(b, "onShutdown", 0)) : null;
+                    case "<init>" -> d.equals("(Lnet/minecraft/client/main/GameConfig;)V") ? atRet(b -> callOI(b, "onInit", MC_26_1_2)) : null;
+                    case "tick" -> d.equals("()V") ? atRet(b -> callOI(b, "onTick", MC_26_1_2)) : null;
+                    case "close" -> d.equals("()V") ? atHead(b -> callO(b, "onShutdown", 0)) : null;
                     case "runTick" -> d.equals("(Z)V") ? atBoth(b -> callO(b, "onFrameBegin", 0), b -> callO(b, "onFrameEnd", 0)) : null;
-                    case "func_71384_a" -> d.equals("()V") ? atRet(b -> callOI(b, "onInit", MC_1_7_10)) : null;
-                    case "func_147119_ah" -> d.equals("()V") ? atRet(b -> b.aload(0).iconst_0().iconst_0().invokestatic(CD_BRIDGE, "onResize", MTD_OII)) : null;
-                    case "func_71407_l" -> d.equals("()V") ? atRet(b -> callOI(b, "onTick", MC_1_7_10)) : null;
-                    case "func_71411_J" -> d.equals("()V") ? atBoth(b -> callO(b, "onFrameBegin", 0), b -> callO(b, "onFrameEnd", 0)) : null;
+                    case "renderFrame" -> d.equals("(Z)V") ? beforeInvoke(Opcode.INVOKESTATIC, "com/mojang/blaze3d/systems/RenderSystem", "flipFrame",
+                        b -> b.aload(0).fconst_0().loadConstant(MC_26_1_2).invokestatic(CD_BRIDGE, "onHud", MTD_HUD)) : null;
                     default -> null;
                 };
                 case "net/minecraft/client/renderer/GameRenderer" -> switch (m) {
                     case "resize" -> d.equals("(II)V") ? atRet(b -> b.aload(0).iload(1).iload(2).invokestatic(CD_BRIDGE, "onResize", MTD_OII)) : null;
                     case "renderLevel" -> d.equals("(Lnet/minecraft/client/DeltaTracker;)V") ? afterLevelRender26() : null;
-                    case "render" -> d.equals("(Lnet/minecraft/client/DeltaTracker;Z)V") ? atRet(b -> b.aload(0).fconst_0().iconst_0().invokestatic(CD_BRIDGE, "onHud", MTD_HUD)) : null;
                     default -> null;
                 };
-                case "com/mojang/blaze3d/pipeline/RenderTarget" -> (m.equals("resize") && d.equals("(IIZ)V")) ? atRet(b -> b.aload(0).iload(1).iload(2).invokestatic(CD_BRIDGE, "onResize", MTD_OII)) : null;
-                case "net/minecraft/client/renderer/LevelRenderer" -> (m.equals("renderLevel") && d.endsWith("Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V"))
-                    ? atRet(b -> b.aload(0).aload(6).aload(7).loadConstant(MC_1_21_1).invokestatic(CD_BRIDGE, "onWorldPost", MTD_WORLD)) : null;
+                case "com/mojang/blaze3d/pipeline/RenderTarget" -> (m.equals("resize") && d.equals("(II)V"))
+                    ? atRet(b -> b.aload(0).iload(1).iload(2).invokestatic(CD_BRIDGE, "onResize", MTD_OII)) : null;
                 case "fgo" -> switch (m) {
-                    case "<init>" -> d.equals("(Lfua;)V") ? atRet(b -> callOI(b, "onInit", TAG_1_21_1_VANILLA)) : null;
-                    case "t" -> d.equals("()V") ? atRet(b -> callOI(b, "onTick", TAG_1_21_1_VANILLA)) : null;
+                    case "<init>" -> d.equals("(Lfua;)V") ? atRet(b -> callOI(b, "onInit", MC_1_21_1)) : null;
+                    case "t" -> d.equals("()V") ? atRet(b -> callOI(b, "onTick", MC_1_21_1)) : null;
                     case "close" -> d.equals("()V") ? atHead(b -> callO(b, "onShutdown", 0)) : null;
+                    case "c" -> d.equals("(Z)V") ? frame121() : null;
                     default -> null;
                 };
-                case "ezv" -> (m.equals("a") && d.equals("(IIZ)V")) ? atRet(b -> b.aload(0).iload(1).iload(2).invokestatic(CD_BRIDGE, "onResize", MTD_OII)) : null;
+                case "ezv" -> (m.equals("a") && d.equals("(IIZ)V"))
+                    ? atRet(b -> b.aload(0).iload(1).iload(2).invokestatic(CD_BRIDGE, "onResize", MTD_OII)) : null;
                 case "gex" -> (m.equals("a") && d.equals("(Lfgf;ZLffy;Lges;Lgey;Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V"))
-                    ? atRet(b -> b.aload(0).aload(6).aload(7).loadConstant(TAG_1_21_1_VANILLA).invokestatic(CD_BRIDGE, "onWorldPost", MTD_WORLD)) : null;
-                case "ges" -> (m.equals("a") && d.equals("(Lfgf;Z)V")) ? atRet(b -> b.aload(0).fconst_0().loadConstant(TAG_1_21_1_VANILLA).invokestatic(CD_BRIDGE, "onHud", MTD_HUD)) : null;
-                case "net/minecraft/client/renderer/EntityRenderer" -> switch (m) {
-                    case "func_78471_a" -> d.equals("(FJ)V") ? beforeLdcHand17() : null;
-                    case "func_78480_b" -> d.equals("(F)V") ? atRet(b -> b.aload(0).fload(1).loadConstant(MC_1_7_10).invokestatic(CD_BRIDGE, "onHud", MTD_HUD)) : null;
-                    default -> null;
-                };
-                case "com/mojang/blaze3d/platform/Window", "fam" -> (headless && (m.equals("<init>") || m.equals("createGlfwWindow"))) ? beforeGlfwCreate() : null;
-                case "net/minecraft/server/MinecraftServer" -> (m.equals("tickServer") && d.equals("(Ljava/util/function/BooleanSupplier;)V")) ? atRet(b -> callO(b, "onServerTick", 0)) : null;
+                    ? atRet(b -> b.aload(0).aload(6).aload(7).loadConstant(MC_1_21_1).invokestatic(CD_BRIDGE, "onWorldPost", MTD_WORLD)) : null;
+                case "com/mojang/blaze3d/platform/Window", "fam" -> (headless && (m.equals("<init>") || m.equals("createGlfwWindow")))
+                    ? beforeInvoke(Opcode.INVOKESTATIC, "org/lwjgl/glfw/GLFW", "glfwCreateWindow",
+                        b -> b.loadConstant(0x00020004).iconst_0().invokestatic(CD_GLFW, "glfwWindowHint", MTD_II)) : null;
+                case "net/minecraft/server/MinecraftServer" -> (m.equals("tickServer") && d.equals("(Ljava/util/function/BooleanSupplier;)V"))
+                    ? atRet(b -> callO(b, "onServerTick", 0)) : null;
                 case "net/minecraft/server/players/PlayerList" -> m.equals("placeNewPlayer") ? atRet(b -> callO(b, "onPlayerJoin", 2))
                     : (m.equals("remove") && d.startsWith("(L") && d.endsWith(";)V")) ? atHead(b -> callO(b, "onPlayerLeave", 1)) : null;
-                case "net/minecraft/server/network/ServerCommonPacketListenerImpl" -> m.equals("handleCustomPayload") ? atHead(b -> callO(b, "onNetC2S", 1)) : null;
+                case "net/minecraft/server/network/ServerCommonPacketListenerImpl" -> m.equals("handleCustomPayload")
+                    ? atHead(b -> callO(b, "onNetC2S", 1)) : null;
                 default -> null;
             };
         }
@@ -209,32 +205,33 @@ public final class MarrowAgent {
                 }
             });
         }
+        private static CodeTransform beforeInvoke(Opcode op, String owner, String name, Consumer<CodeBuilder> fn) {
+            return (b, e) -> {
+                if (e instanceof InvokeInstruction i && i.opcode() == op
+                        && owner.equals(i.owner().asInternalName()) && name.equals(i.name().stringValue())) fn.accept(b);
+                b.with(e);
+            };
+        }
+        private static CodeTransform frame121() {
+            return CodeTransform.ofStateful(() -> new CodeTransform() {
+                @Override public void atStart(CodeBuilder b) { callO(b, "onFrameBegin", 0); }
+                @Override public void accept(CodeBuilder b, CodeElement e) {
+                    if (e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKEVIRTUAL
+                            && "fam".equals(i.owner().asInternalName()) && "f".equals(i.name().stringValue()) && "()V".equals(i.type().stringValue()))
+                        b.aload(0).fconst_0().loadConstant(MC_1_21_1).invokestatic(CD_BRIDGE, "onHud", MTD_HUD);
+                    else if (e instanceof ReturnInstruction ri && ri.opcode() == Opcode.RETURN)
+                        callO(b, "onFrameEnd", 0);
+                    b.with(e);
+                }
+            });
+        }
         private static CodeTransform afterLevelRender26() {
             return (b, e) -> {
                 b.with(e);
                 if (e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKEVIRTUAL
                         && "net/minecraft/client/renderer/LevelRenderer".equals(i.owner().asInternalName())
-                        && "renderLevel".equals(i.name().stringValue()) && !i.type().stringValue().endsWith("Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V"))
+                        && "renderLevel".equals(i.name().stringValue()))
                     b.aload(0).aconst_null().aconst_null().loadConstant(MC_26_1_2).invokestatic(CD_BRIDGE, "onWorldPost", MTD_WORLD);
-            };
-        }
-        private static CodeTransform beforeLdcHand17() {
-            return CodeTransform.ofStateful(() -> new CodeTransform() {
-                boolean done;
-                @Override public void accept(CodeBuilder b, CodeElement e) {
-                    if (!done && e instanceof ConstantInstruction.LoadConstantInstruction lc && "hand".equals(lc.constantValue())) {
-                        done = true; b.aload(0).aconst_null().aconst_null().loadConstant(MC_1_7_10).invokestatic(CD_BRIDGE, "onWorldPost", MTD_WORLD);
-                    }
-                    b.with(e);
-                }
-            });
-        }
-        private static CodeTransform beforeGlfwCreate() {
-            return (b, e) -> {
-                if (e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC
-                        && "org/lwjgl/glfw/GLFW".equals(i.owner().asInternalName()) && "glfwCreateWindow".equals(i.name().stringValue()))
-                    b.loadConstant(0x00020004).iconst_0().invokestatic(CD_GLFW, "glfwWindowHint", MTD_II);
-                b.with(e);
             };
         }
     }

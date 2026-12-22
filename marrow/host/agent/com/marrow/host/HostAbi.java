@@ -10,8 +10,8 @@ public final class HostAbi {
     public static final int MAGIC = 0x4D525731, ABI_VERSION = 1;
     public static final long ALIGNMENT = 128L, HOST_FRAME_BYTES = 4096L;
     public static final long EVENT_RING_BYTES = 65536L, CMD_RING_BYTES = 65536L, PACKET_ARENA_BYTES = 262144L;
-    public static final int MC_1_7_10 = 10710, MC_1_21_1 = 12101, MC_26_1_2 = 260102, TAG_1_21_1_VANILLA = -12101;
-    public static final int HOST_HEADLESS = 1, HOST_AGENT = 2, HOST_SODIUM = 4, HOST_SERVER = 8, HOST_MACOS = 16, HOST_CORE_GL = 32;
+    public static final int MC_1_21_1 = 12101, MC_26_1_2 = 260102;
+    public static final int HOST_HEADLESS = 1, HOST_AGENT = 2, HOST_SERVER = 8, HOST_MACOS = 16, HOST_CORE_GL = 32, HOST_READY = 64;
     public static final int OUT_CANCEL_EVENT = 1, OUT_GRAB_CURSOR = 2, OUT_UNGRAB_CURSOR = 4, OUT_DIRTY_CHUNKS = 8;
     public static final int OUT_SCREENSHOT_READY = 16, OUT_QUIT = 32, OUT_CAMERA_OVERRIDE = 64;
 
@@ -25,9 +25,7 @@ public final class HostAbi {
     public static final long OFF_MAIN_FBO_ID = 0x058L, OFF_MAIN_COLOR_TEX = 0x05CL, OFF_MAIN_DEPTH_TEX = 0x060L, OFF_DEPTH_IS_RBO = 0x064L;
     public static final long OFF_EVENT_RING_ADDR = 0x068L, OFF_CMD_RING_ADDR = 0x070L, OFF_PACKET_ARENA_ADDR = 0x078L;
 
-    // Control Granule 1 (0x080..0x0FF)
-    public static final long OFF_SODIUM_GBUFFER_FBO = 0x080L, OFF_SODIUM_COLORTEX0 = 0x084L, OFF_SODIUM_COLORTEX1 = 0x088L, OFF_SODIUM_COLORTEX2 = 0x08CL;
-    public static final long OFF_SODIUM_DEPTHTEX1 = 0x090L, OFF_SODIUM_SHADOW_FBO = 0x094L, OFF_SODIUM_SHADOW_TEX = 0x098L, OFF_SODIUM_HDR_COPY_TEX = 0x09CL;
+    // Control Granule 1 (0x080..0x0FF; 0x080..0x09F reserved in wire ABI)
     public static final long OFF_ACTIVE_PACK_IDX = 0x0A0L, OFF_DRAWER_OPEN = 0x0A4L;
 
     // World, Player & Input Snapshot (0x100..0x1FF)
@@ -64,7 +62,6 @@ public final class HostAbi {
     public static final long HOOK_FRAME_BEGIN = 1L << 4, HOOK_WORLD_POST = 1L << 5, HOOK_HUD_2D = 1L << 6, HOOK_FRAME_END = 1L << 7;
     public static final long HOOK_INPUT = 1L << 8, HOOK_RESIZE = 1L << 9, HOOK_CHUNK_GEN = 1L << 10, HOOK_PLAYER_JOIN = 1L << 11;
     public static final long HOOK_PLAYER_LEAVE = 1L << 12, HOOK_NET_C2S = 1L << 13, HOOK_NET_S2C = 1L << 14;
-    public static final long HOOK_SODIUM_SHADOW = 1L << 15, HOOK_SODIUM_GBUFFER = 1L << 16, HOOK_SODIUM_DEFERRED = 1L << 17, HOOK_SODIUM_WATER = 1L << 18;
 
     public static final ValueLayout.OfShort SHORT_LE = ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
     public static final ValueLayout.OfInt INT_LE = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);

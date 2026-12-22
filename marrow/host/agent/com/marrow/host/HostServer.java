@@ -56,7 +56,7 @@ public final class HostServer {
     private static int detectServerVersion(Object server) {
         try {
             String v = String.valueOf(server.getClass().getMethod("getServerVersion").invoke(server));
-            return v.startsWith("1.21") ? MC_1_21_1 : v.startsWith("1.7") ? MC_1_7_10 : MC_26_1_2;
+            return v.startsWith("1.21") ? MC_1_21_1 : MC_26_1_2;
         } catch (Throwable ignored) { return MC_26_1_2; }
     }
 }

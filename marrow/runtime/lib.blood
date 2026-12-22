@@ -437,8 +437,8 @@ priv fn flush_bridge_outputs(
     out_flags
 }
 
-priv fn maybe_init_gl(mut core: RuntimeCore) needs { sys.SysC, RtC } {
-    if core.gl_attempted {
+priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { sys.SysC, RtC } {
+    if core.gl_attempted || core.gl_ready {
         return
     }
     if (core.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
@@ -447,7 +447,6 @@ priv fn maybe_init_gl(mut core: RuntimeCore) needs { sys.SysC, RtC } {
     if core.gl_loader == 0u64 {
         return
     }
-    core.gl_attempted = true
     let cache_dir: str = if core.game_dir.len() > 0u64 {
         path_join(core.game_dir, ".marrow/shader-cache")
     } else {
@@ -456,10 +455,17 @@ priv fn maybe_init_gl(mut core: RuntimeCore) needs { sys.SysC, RtC } {
     core.gpu = gpu.init_gpu(core.gl_loader, cache_dir)
     core.gl_ready = core.gpu.ready
     if core.gl_ready {
+        core.gl_attempted = true
         let uh: u64 = ui_handle()
         let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
         defer std.hot.box_put<ui.UiContext>(uh, move ctx)
         ui.init_gpu(mut ctx)
+        if !ctx.gpu_ready {
+            agent.record_log(mut core.agent, 2u8, "runtime", "ui.init_gpu failed", "")
+        }
+    } else if final_attempt {
+        core.gl_attempted = true
+        agent.record_log(mut core.agent, 2u8, "runtime", "gpu.init_gpu failed", core.gpu.last_error.clone())
     }
 }
 
@@ -656,6 +662,7 @@ priv fn poll_control_inner(
     mut core: RuntimeCore,
     mut mods: BuiltinMods,
     frame_addr: u64,
+    force_default_fbo: bool,
 ) -> i32 needs { sys.SysC, std.sys.Clock, RtC } {
     if !core.initialized || !core.agent.ready {
         return 0i32
@@ -664,10 +671,21 @@ priv fn poll_control_inner(
         core.frame_addr = frame_addr
         sys.SysC.msys_mem_copy(frame_addr, mut core.frame.bytes)
     }
+    let saved_wrap: u32 = core.gpu.wrap_fbo
+    if force_default_fbo {
+        core.frame.bytes[wire.HF_MAIN_FBO_ID] = 0u8
+        core.frame.bytes[wire.HF_MAIN_FBO_ID + 1u64] = 0u8
+        core.frame.bytes[wire.HF_MAIN_FBO_ID + 2u64] = 0u8
+        core.frame.bytes[wire.HF_MAIN_FBO_ID + 3u64] = 0u8
+        core.gpu.wrap_fbo = 0u32
+    }
     let uh: u64 = ui_handle()
     let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
     let handled: u32 = agent.poll_once(mut core.agent, mut core.frame, mut ctx, mut core.gpu)
     std.hot.box_put<ui.UiContext>(uh, move ctx)
+    if force_default_fbo {
+        core.gpu.wrap_fbo = saved_wrap
+    }
 
     drain_agent_actions(mut core, mut mods)
     if frame_addr != 0u64 {
@@ -747,7 +765,7 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
         let _mounted: i64 = mount_clot_inner(mut core, 0u32, cp_b)
     }
 
-    mods.bloodstream.tier_b_sodium = (core.host_flags & wire.HOST_FLAG_SODIUM) != 0u32
+    mods.bloodstream.tier_b_sodium = false
     load_bcfg(core.game_dir, mut mods.bloodstream)
 
     if core.init_pack >= 0i32 || core.init_knobs.len() > 0u64 {
@@ -890,7 +908,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     let out_flags: u32 = 0u32
 
     if hook_bit == wire.HOOK_FRAME_BEGIN {
-        maybe_init_gl(mut core)
+        maybe_init_gl(mut core, false)
         if builtin_active(core, 2u32) {
             sync_bridge_from_core(core, false, true)
             set_active_mod_id("optic")
@@ -902,7 +920,9 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         }
     } else if hook_bit == wire.HOOK_CLIENT_TICK {
-        let _polled: i32 = poll_control_inner(mut core, mut mods, frame_addr)
+        if !core.gl_ready {
+            let _polled: i32 = poll_control_inner(mut core, mut mods, frame_addr, false)
+        }
         drain_agent_actions(mut core, mut mods)
         sync_bridge_from_core(core, false, false)
 
@@ -953,7 +973,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         }
     } else if hook_bit == wire.HOOK_WORLD_POST {
-        maybe_init_gl(mut core)
+        maybe_init_gl(mut core, false)
         if core.gl_ready && builtin_active(core, 0u32) {
             let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
             let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
@@ -977,6 +997,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             core.agent.mod_last_us[0u64] = elapsed_us(tm, std.sys.Clock.now()).to_u32()
         }
     } else if hook_bit == wire.HOOK_HUD_2D {
+        maybe_init_gl(mut core, true)
         let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
         let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
         let gs: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_GUI_SCALE)
@@ -1033,9 +1054,15 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
 
         if core.gl_ready {
+            sys.SysC.msys_gl_save_state()
+            sys.SysC.msys_gl_bind_fbo(0u32, fbw, fbh)
             let ctx_end: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
             ui.flush_gpu(mut ctx_end)
             std.hot.box_put<ui.UiContext>(uh, move ctx_end)
+            sys.SysC.msys_gl_restore_state()
+        }
+        if core.agent.ready {
+            let _polled: i32 = poll_control_inner(mut core, mut mods, frame_addr, core.gl_ready)
         }
     } else if hook_bit == wire.HOOK_CHUNK_GEN {
         if builtin_active(core, 4u32) {
@@ -1125,7 +1152,7 @@ pub fn rt_poll_control(frame_addr: u64) -> i32 needs { sys.SysC, RtC, std.sys.Cl
     defer std.hot.box_put<RuntimeCore>(ch, move core)
     let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
     defer std.hot.box_put<BuiltinMods>(mh, move mods)
-    poll_control_inner(mut core, mut mods, frame_addr)
+    poll_control_inner(mut core, mut mods, frame_addr, false)
 }
 
 /// Hot-reloads a child `--cdylib --rt-prefix bmod` module into `slot` with state preservation.

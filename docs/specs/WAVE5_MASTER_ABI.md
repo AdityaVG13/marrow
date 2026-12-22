@@ -205,3 +205,12 @@ Every `package.blood` obeys strict integer `Tier(dep) < Tier(pkg)` across Tiers 
    - **6B-6 (`marrow/host` Standalone Vanilla `26.1.2` · `1.21.1` · `host-server` on Java 25 FFM):** `HOST_FLAG_SPLASH_DONE` (`overlay == null`), fix `1.21.1` `fam` transform (`BLK-008`), `MarrowProxyBlock` (`WorldlyContainerHolder`, `0` `BlockEntity`s), 5 entity/gear/effect proxies, virtual `PackResources`, `MarrowChunkGenerator` + `BiomePatch` hooks, frame-0 `uItemSheet` `64×64` baker + `ascii.png` sync, `marrow:raw` Netty + Brigadier, and 64-voice OpenAL loop table *(vanilla `1.7.10` remains tracked under `BLK-009`)*.
 3. **Phase 6C — Flagship Mods, Showcase & Live Vanilla Golden Snapshots (~21 Disjoint Parallel Builders):**
    - **`mekanism` (7 builders `B1..B7`)**, **`enderio` (6 builders `EIO-A..F`, excluding all 5 `.ogg` & non-`en_us` Crowdin)**, **`refinedstorage` + `jei` (6 builders `RS-A..F`, excluding `abego/` & `docs/assets/`)**, and **`showcase` + core mod upgrades (`bloodstream` `uMatLut` + `extra[16..19]`, `probe` `kit_studio` config drawer, `vitals`, `siphon`)** -> headless `marrow e2e` (`splash_done` wait, `401`/`403`, CRC rollback, 3-in-60 trap quarantine, exit `0`), real `/screenshot` golden PNGs (`5x` diff inspected) on standalone vanilla `26.1.2` & `1.21.1` (+ `1.7.10` once `BLK-009` lands), and hardware receipts (`null`/`pending` until measured).
+## Canonical Resource Units (Zero Lossy Inter-Mod Conversions)
+
+| Quantity | Internal Base Unit (`i64`) | Player Display Options (`marrow/text`) |
+|---|---|---|
+| Energy | `1 E` (`1:1` modern FE/RF semantics) | `E`, `FE`, `RF`, `J` (`2.5×` display) with SI prefixes |
+| Fluids & Chemicals | `81,000` units = `1 Bucket` (`1 mB = 81`, `1 bottle = 27,000`, `1 ingot = 9,000`, `1 nugget = 1,000`) | `mB`, `B`, `ingots` |
+| Heat | `1 mK` (milli-Kelvin, `>= 0`, zero `NaN`) | `K`, `°C`, `°F` |
+| Items | `1` item | exact / compact `K/M/B/T` |
+| Redstone | `0..15` across 16 dye channels | numeric / color badge |
