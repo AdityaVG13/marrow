@@ -176,10 +176,28 @@ priv fn import_print_warnings(warnings: Vec<str>) needs { std.sys.Stdio } {
     }
 }
 
-priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+/// Parsed CLI options for `marrow import-assets`.
+pub struct ImportAssetsOptions {
+    /// Upstream mod family kind.
+    pub kind: importer.UpstreamKind
+    /// Path to the input upstream `.zip` archive.
+    pub archive_path: str
+    /// Destination `.clot` path (empty when `--inspect` is set without `-o`).
+    pub out_path: str
+    /// Inspect archive contents without emitting `.clot` or license files.
+    pub inspect_only: bool
+    /// Emit machine-readable JSON output.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Parses and validates `marrow import-assets` CLI arguments (`args[0]` is `"import-assets"`).
+pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, str> {
     let kind_str: str = ""
     let archive_path: str = ""
     let out_path: str = ""
+    let has_out: bool = false
     let inspect_only: bool = false
     let as_json: bool = false
 
@@ -187,11 +205,21 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            out_line(import_usage_line())
-            return 0u8
-        } else if a == "-o" && i + 1u64 < args.len() {
+            return .Ok(ImportAssetsOptions {
+                kind: importer.UpstreamKind.Mekanism,
+                archive_path: "",
+                out_path: "",
+                inspect_only: false,
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "-o" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for -o")
+            }
             i += 1u64
             out_path = args[i].clone()
+            has_out = true
         } else if a == "--inspect" {
             inspect_only = true
         } else if a == "--json" {
@@ -202,36 +230,69 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
             } else if archive_path.len() == 0u64 {
                 archive_path = a
             } else {
-                err_line("error: unexpected argument: ${a}")
-                err_line(import_usage_line())
-                return 2u8
+                return .Err("unexpected argument: ${a}")
             }
         } else {
-            err_line("error: unknown argument: ${a}")
-            err_line(import_usage_line())
-            return 2u8
+            return .Err("unknown argument: ${a}")
         }
         i += 1u64
     }
 
     if kind_str.len() == 0u64 || archive_path.len() == 0u64 {
-        err_line(import_usage_line())
-        return 2u8
+        return .Err(import_usage_line())
     }
 
     let kind: importer.UpstreamKind = match parse_upstream_kind(kind_str) {
         .Some(k) => k,
-        .None => {
-            import_emit_error(as_json, "unknown upstream '${kind_str}' (expected mekanism, enderio, refinedstorage, jei, or laserio)")
+        .None => return .Err("unknown upstream '${kind_str}' (expected mekanism, enderio, refinedstorage, jei, or laserio)"),
+    }
+
+    if !is_safe_cli_file_path(archive_path) {
+        return .Err("unsafe archive path '${archive_path}'")
+    }
+
+    if !inspect_only && !has_out {
+        return .Err("missing -o <out.clot> (or pass --inspect)")
+    }
+    if has_out && !is_safe_cli_file_path(out_path) {
+        return .Err("unsafe output path '${out_path}'")
+    }
+
+    .Ok(ImportAssetsOptions {
+        kind: kind,
+        archive_path: move archive_path,
+        out_path: move out_path,
+        inspect_only: inspect_only,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let want_json: bool = has_flag(args, "--json")
+    let opts: ImportAssetsOptions = match parse_import_assets_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            if want_json {
+                import_emit_error(true, error)
+            } else if error.starts_with("usage:") {
+                err_line(error)
+            } else {
+                err_line("error: ${error}")
+                err_line(import_usage_line())
+            }
             return 2u8
         },
     }
-
-    if !inspect_only && out_path.len() == 0u64 {
-        err_line("error: missing -o <out.clot> (or pass --inspect)")
-        err_line(import_usage_line())
-        return 2u8
+    if opts.show_help {
+        out_line(import_usage_line())
+        return 0u8
     }
+    let kind: importer.UpstreamKind = opts.kind
+    let archive_path: str = move opts.archive_path
+    let out_path: str = move opts.out_path
+    let inspect_only: bool = opts.inspect_only
+    let as_json: bool = opts.as_json
 
     let raw_zip: Vec<u8> = match fs_read_bytes(archive_path) {
         .Some(data) => move data,
@@ -366,4 +427,27 @@ test "cli_import_laserio_paths_and_report_counters" {
         std.json.Bad { .. } => false,
     }
     assert ok
+}
+
+test "cmd_import_path_and_arg_hardening" {
+    assert parse_import_assets_args(["import-assets", "-h"]) is .Ok
+    assert parse_import_assets_args(["import-assets", "--help"]) is .Ok
+    assert parse_import_assets_args(["import-assets", "jei", "in.zip", "-o", "out/jei.clot"]) is .Ok
+    assert parse_import_assets_args(["import-assets", "jei", "in.zip", "--inspect"]) is .Ok
+
+    match parse_import_assets_args(["import-assets", "jei", "in.zip", "-o"]) {
+        .Err { error } => assert error.contains("missing value for -o"),
+        .Ok { .. } => assert false,
+    }
+    assert parse_import_assets_args(["import-assets", "jei", "in.zip", "-o", "-evil.clot"]) is .Err
+    assert parse_import_assets_args(["import-assets", "jei", "in.zip", "-o", ""]) is .Err
+    assert parse_import_assets_args(["import-assets", "jei", "in.zip", "--inspect", "-o", "../x.clot"]) is .Err
+    assert parse_import_assets_args(["import-assets", "jei", "../evil.zip", "-o", "out.clot"]) is .Err
+    assert parse_import_assets_args(["import-assets", "jei", "-evil.zip", "-o", "out.clot"]) is .Err
+    assert parse_import_assets_args(["import-assets", "jei", "\\\\.\\NUL", "--inspect"]) is .Err
+    assert parse_import_assets_args(["import-assets", "jei", "CON.zip", "--inspect"]) is .Err
+    assert parse_import_assets_args(["import-assets", "jei", "in.zip", "-o", "NUL.clot"]) is .Err
+    assert parse_import_assets_args(["import-assets", "jei", "C:rel.zip", "--inspect"]) is .Err
+    assert parse_import_assets_args(["import-assets", "jei", "a\nb.zip", "--inspect"]) is .Err
+    assert parse_import_assets_args(["import-assets", "jei", "in.zip", "-o", "out.clot", "extra"]) is .Err
 }

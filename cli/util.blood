@@ -3,10 +3,11 @@ namespace cli
 // Shared I/O, JSON, base64, path, process, formatting, and sorting helpers.
 
 priv fn out_bytes(data: [u8]) needs { std.sys.Stdio } {
-    try {
+    let _ = try {
         std.sys.Stdio.write_out(data)?
+        true
     } catch {
-        std.sys.IoError { .. } => (),
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -225,10 +226,11 @@ priv fn fs_write_text(p: str, text: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn fs_remove_quiet(p: str) needs { std.sys.Fs } {
-    try {
+    let _ = try {
         std.sys.Fs.remove(p)?
+        true
     } catch {
-        std.sys.IoError { .. } => (),
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -404,41 +406,82 @@ priv fn temp_db_path(tag: str, unique_salt: u64) -> str needs { std.sys.Env } {
     pjoin_os(tmp, name)
 }
 
-priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+priv fn parse_u64_hex_strict(t: str) -> Option<u64> {
+    let n: u64 = t.len()
+    if n < 3u64 || t.byte(0u64) != 48u8 || (t.byte(1u64) != 120u8 && t.byte(1u64) != 88u8) {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    let prev_sep: bool = false
+    let i: u64 = 2u64
+    while i < n {
+        let b: u8 = t.byte(i)
+        if b == 95u8 {
+            if digits == 0u64 || prev_sep {
+                return .None
+            }
+            prev_sep = true
+            i += 1u64
+            continue
+        }
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        if digits >= 16u64 {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+        digits += 1u64
+        prev_sep = false
+        i += 1u64
+    }
+    if digits == 0u64 || prev_sep { .None } else { .Some(acc) }
+}
+
+priv fn parse_u64_dec_opt(s: str) -> Option<u64> {
+    let t: str = s.trim()
+    if !is_all_digits(t) {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_u32_dec_opt(s: str) -> Option<u32> {
+    match parse_u64_dec_opt(s) {
+        .Some(v) => if v > 4294967295u64 { .None } else { .Some(v.to_u32()) },
+        .None => .None,
+    }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
     let t: str = s.trim()
     let n: u64 = t.len()
-    if n > 2u64 && t.byte(0u64) == 48u8 && (t.byte(1u64) == 120u8 || t.byte(1u64) == 88u8) {
-        let acc: u64 = 0u64
-        let i: u64 = 2u64
-        let digits: u64 = 0u64
-        while i < n {
-            let b: u8 = t.byte(i)
-            if b == 95u8 {
-                i += 1u64
-                continue
-            }
-            let d: u64 = if b >= 48u8 && b <= 57u8 {
-                (b - 48u8).to_u64()
-            } else if b >= 97u8 && b <= 102u8 {
-                (b - 87u8).to_u64()
-            } else if b >= 65u8 && b <= 70u8 {
-                (b - 55u8).to_u64()
-            } else {
-                return fallback
-            }
-            if digits >= 16u64 { return fallback }
-            acc = (acc << 4u64) | d
-            digits += 1u64
-            i += 1u64
-        }
-        if digits == 0u64 { fallback } else { acc }
+    if n == 0u64 {
+        return .None
+    }
+    if n >= 2u64 && t.byte(0u64) == 48u8 && (t.byte(1u64) == 120u8 || t.byte(1u64) == 88u8) {
+        parse_u64_hex_strict(t)
     } else {
-        try {
-            std.num.parse_u64(t)?
-        } catch {
-            std.Malformed { .. } => fallback,
-            std.Overflow { .. } => fallback,
-        }
+        parse_u64_dec_opt(t)
+    }
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    match parse_u64_opt(s) {
+        .Some(v) => v,
+        .None => fallback,
     }
 }
 
@@ -720,4 +763,580 @@ priv fn sanitize_ident(raw: str) -> str {
     }
     let s: str = bytes_to_str_lossy(b)
     if s.len() == 0u64 { "my_mod" } else { s }
+}
+
+// ---------------------------------------------------------------------------
+// Strict CLI path validation (shared across capture, arena, import, bench, gen)
+// ---------------------------------------------------------------------------
+
+priv const CLI_MAX_PATH_BYTES: u64 = 4096u64
+priv const CLI_HTTP_MAX_TOKEN_BYTES: u64 = 4096u64
+priv const CLI_HTTP_MAX_TARGET_BYTES: u64 = 8192u64
+
+priv fn cli_ascii_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn cli_path_is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn cli_ascii_eq_ci_bytes(a: [u8], lower_lit: str) -> bool {
+    let b: [u8] = lower_lit
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let c: u8 = a[i]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_windows_reserved_device_seg(seg: [u8]) -> bool {
+    let end: u64 = seg.len()
+    while end > 0u64 && (seg[end - 1u64] == ' ' || seg[end - 1u64] == '.') {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return false
+    }
+    let stem_end: u64 = 0u64
+    while stem_end < end && seg[stem_end] != '.' {
+        stem_end += 1u64
+    }
+    while stem_end > 0u64 && seg[stem_end - 1u64] == ' ' {
+        stem_end -= 1u64
+    }
+    let stem: [u8] = seg[0u64..stem_end]
+    let sn: u64 = stem.len()
+    if sn == 3u64 {
+        return cli_ascii_eq_ci_bytes(stem, "con")
+            || cli_ascii_eq_ci_bytes(stem, "prn")
+            || cli_ascii_eq_ci_bytes(stem, "aux")
+            || cli_ascii_eq_ci_bytes(stem, "nul")
+    }
+    if sn == 4u64 {
+        let last: u8 = stem[3u64]
+        if last >= '1' && last <= '9' {
+            let pfx: [u8] = stem[0u64..3u64]
+            return cli_ascii_eq_ci_bytes(pfx, "com") || cli_ascii_eq_ci_bytes(pfx, "lpt")
+        }
+        return false
+    }
+    if sn == 6u64 {
+        return cli_ascii_eq_ci_bytes(stem, "conin$") || cli_ascii_eq_ci_bytes(stem, "clock$")
+    }
+    if sn == 7u64 {
+        return cli_ascii_eq_ci_bytes(stem, "conout$")
+    }
+    false
+}
+
+priv fn is_windows_reserved_device_name(name: str) -> bool {
+    let raw: [u8] = name
+    is_windows_reserved_device_seg(raw)
+}
+
+priv fn is_safe_cli_path_inner(path: str, allow_dir_forms: bool) -> bool {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if n == 0u64 || n > CLI_MAX_PATH_BYTES {
+        return false
+    }
+    let first: u8 = raw[0u64]
+    if first == '-' || first == '\\' {
+        return false
+    }
+    if first == '/' && n >= 2u64 && raw[1u64] == '/' {
+        return false
+    }
+    let has_drive: bool = false
+    let has_non_space: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+        if c != ' ' {
+            has_non_space = true
+        }
+        if c == ':' {
+            if i == 1u64 && cli_ascii_is_alpha(first) && n >= 3u64 && cli_path_is_sep(raw[2u64]) {
+                has_drive = true
+            } else {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    if !has_non_space {
+        return false
+    }
+    if !allow_dir_forms && cli_path_is_sep(raw[n - 1u64]) {
+        return false
+    }
+    let seg_start: u64 = if has_drive { 3u64 } else { 0u64 }
+    let has_non_empty_seg: bool = false
+    let has_non_dot_seg: bool = false
+    let j: u64 = seg_start
+    while j <= n {
+        let at_sep: bool = j == n || cli_path_is_sep(raw[j])
+        if at_sep {
+            let seg_len: u64 = j - seg_start
+            if seg_len > 0u64 {
+                if seg_len == 2u64 && raw[seg_start] == '.' && raw[seg_start + 1u64] == '.' {
+                    return false
+                }
+                if is_windows_reserved_device_seg(raw[seg_start..j]) {
+                    return false
+                }
+                has_non_empty_seg = true
+                if !(seg_len == 1u64 && raw[seg_start] == '.') {
+                    has_non_dot_seg = true
+                }
+            }
+            seg_start = j + 1u64
+        }
+        j += 1u64
+    }
+    if !has_non_empty_seg {
+        return false
+    }
+    allow_dir_forms || has_non_dot_seg
+}
+
+priv fn is_safe_cli_dir_path(path: str) -> bool {
+    is_safe_cli_path_inner(path, true)
+}
+
+priv fn is_safe_cli_file_path(path: str) -> bool {
+    is_safe_cli_path_inner(path, false)
+}
+
+// ---------------------------------------------------------------------------
+// Strict HTTP/1.1 loopback framing (parity with `packages/agent/agent`)
+// ---------------------------------------------------------------------------
+
+priv fn cli_http_is_tchar(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+        || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+        || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_valid_http_method(method: str) -> bool {
+    let raw: [u8] = method
+    if raw.len() == 0u64 || raw.len() > 32u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if !cli_http_is_tchar(raw[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_valid_http_target(path: str) -> bool {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if n == 0u64 || n > CLI_HTTP_MAX_TARGET_BYTES || raw[0u64] != '/' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 33u8 || c >= 127u8 || c == '#' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_valid_http_bearer_token(token: str) -> bool {
+    let raw: [u8] = token
+    let n: u64 = raw.len()
+    if n == 0u64 || n > CLI_HTTP_MAX_TOKEN_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 33u8 || c > 126u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parameters for a validated HTTP/1.1 loopback request to `marrow/agent`.
+pub struct LocalHttpRequest {
+    /// Loopback TCP port (`1..=65535`).
+    pub port: u32
+    /// Bearer token from `.marrow/control.json` (printable non-whitespace ASCII).
+    pub token: str
+    /// HTTP method token (for example `"GET"` or `"POST"`).
+    pub method: str
+    /// Origin-form request target starting with `'/'` (no whitespace, CTLs, non-ASCII, or `#`).
+    pub path: str
+    /// Raw request body bytes (UTF-8 JSON for `POST`, or empty for `GET`).
+    pub body: str
+}
+
+/// Builds a strict HTTP/1.1 loopback request matching `agent` RFC 9112 framing.
+/// Validates `port` (`1..=65535`), `method` token, origin-form `path` (no whitespace,
+/// control bytes, non-ASCII bytes, or `#`), and printable non-whitespace ASCII bearer `token`.
+/// Always emits strict CRLF (`\r\n`), `Host: 127.0.0.1:<port>`, `Authorization: Bearer <token>`,
+/// `Connection: close`, and exact `Content-Length` for `POST` or any non-empty body.
+pub fn build_strict_http_local_request(spec: LocalHttpRequest) -> Result<Vec<u8>, str> {
+    if spec.port == 0u32 || spec.port > 65535u32 {
+        return .Err("invalid HTTP port ${spec.port} (expected 1..=65535)")
+    }
+    if !is_valid_http_method(spec.method) {
+        return .Err("invalid HTTP method '${spec.method}'")
+    }
+    if !is_valid_http_target(spec.path) {
+        return .Err("invalid HTTP request target")
+    }
+    if !is_valid_http_bearer_token(spec.token) {
+        return .Err("invalid HTTP bearer token (must be printable non-whitespace ASCII)")
+    }
+    let body_raw: [u8] = spec.body
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + spec.path.len() + spec.token.len() + body_raw.len())
+    req.push_str(spec.method)
+    req.push_byte(' ')
+    req.push_str(spec.path)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    req.push_u64(spec.port.to_u64())
+    req.push_str("\r\nAuthorization: Bearer ")
+    req.push_str(spec.token)
+    req.push_str("\r\nConnection: close\r\n")
+    if spec.method == "POST" || body_raw.len() > 0u64 {
+        req.push_str("Content-Type: application/json\r\nContent-Length: ")
+        req.push_u64(body_raw.len())
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if body_raw.len() > 0u64 {
+        req.push_bytes(body_raw)
+    }
+    .Ok(req.into_vec())
+}
+
+priv fn cli_http_find_crlf_end(buf: [u8]) -> Option<(u64, u64)> {
+    let n: u64 = buf.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some((i, i + 4u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cli_http_trim_ows(s: [u8]) -> [u8] {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && (s[a] == ' ' || s[a] == 9u8) {
+        a += 1u64
+    }
+    while b > a && (s[b - 1u64] == ' ' || s[b - 1u64] == 9u8) {
+        b -= 1u64
+    }
+    s[a..b]
+}
+
+priv fn cli_http_parse_dec_u64(s: [u8]) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_strict_http_response(raw: [u8]) -> Result<HttpResp, str> {
+    let (hdr_end, body_start) = match cli_http_find_crlf_end(raw) {
+        .Some(pair) => pair,
+        .None => return .Err("malformed HTTP response (${raw.len()} bytes, missing CRLF header terminator)"),
+    }
+    if hdr_end == 0u64 {
+        return .Err("malformed HTTP response (empty status line)")
+    }
+    let head: [u8] = raw[0u64..hdr_end]
+    let n: u64 = head.len()
+    let pos: u64 = 0u64
+    let line_idx: u64 = 0u64
+    let status: u32 = 0u32
+    let has_cl: bool = false
+    let cl_val: u64 = 0u64
+    while pos <= n {
+        let end: u64 = pos
+        while end < n && head[end] != 13u8 && head[end] != 10u8 {
+            let c: u8 = head[end]
+            if c != 9u8 && (c < 32u8 || c == 127u8) {
+                return .Err("malformed HTTP response (control byte in header)")
+            }
+            end += 1u64
+        }
+        let line: [u8] = head[pos..end]
+        if end < n {
+            if head[end] != 13u8 || end + 1u64 >= n || head[end + 1u64] != 10u8 {
+                return .Err("malformed HTTP response (bare CR or LF in header)")
+            }
+            pos = end + 2u64
+        } else {
+            pos = n + 1u64
+        }
+        if line_idx == 0u64 {
+            if line.len() < 12u64 {
+                return .Err("malformed HTTP status line")
+            }
+            let ver_ok: bool = (cli_ascii_eq_ci_bytes(line[0u64..9u64], "http/1.1 ")
+                || cli_ascii_eq_ci_bytes(line[0u64..9u64], "http/1.0 "))
+                && line[0u64] == 'H' && line[1u64] == 'T' && line[2u64] == 'T' && line[3u64] == 'P'
+            if !ver_ok {
+                return .Err("unsupported HTTP response version")
+            }
+            if line.len() > 12u64 && line[12u64] != ' ' {
+                return .Err("malformed HTTP status line")
+            }
+            let c0: u8 = line[9u64]
+            let c1: u8 = line[10u64]
+            let c2: u8 = line[11u64]
+            if c0 < '1' || c0 > '5' || c1 < '0' || c1 > '9' || c2 < '0' || c2 > '9' {
+                return .Err("invalid HTTP response status code")
+            }
+            status = (c0 - '0').to_u32() * 100u32 + (c1 - '0').to_u32() * 10u32 + (c2 - '0').to_u32()
+        } else {
+            let colon: u64 = 0u64
+            while colon < line.len() && line[colon] != ':' {
+                if !cli_http_is_tchar(line[colon]) {
+                    return .Err("malformed HTTP response header name")
+                }
+                colon += 1u64
+            }
+            if colon == 0u64 || colon == line.len() {
+                return .Err("malformed HTTP response header line")
+            }
+            let name: [u8] = line[0u64..colon]
+            let val: [u8] = cli_http_trim_ows(line[(colon + 1u64)..line.len()])
+            if cli_ascii_eq_ci_bytes(name, "transfer-encoding") {
+                return .Err("unsupported Transfer-Encoding in HTTP response")
+            }
+            if cli_ascii_eq_ci_bytes(name, "content-length") {
+                if has_cl {
+                    return .Err("duplicate Content-Length in HTTP response")
+                }
+                match cli_http_parse_dec_u64(val) {
+                    .Some(v) => {
+                        has_cl = true
+                        cl_val = v
+                    },
+                    .None => return .Err("invalid Content-Length in HTTP response"),
+                }
+            }
+        }
+        line_idx += 1u64
+    }
+    let blen: u64 = raw.len() - body_start
+    if has_cl && cl_val != blen {
+        return .Err("HTTP response Content-Length mismatch (expected ${cl_val}, got ${blen})")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(blen)
+    let k: u64 = 0u64
+    while k < blen {
+        out.push(raw[body_start + k])
+        k += 1u64
+    }
+    .Ok(HttpResp { status: status, body: move out })
+}
+
+priv fn http_local_request_strict(
+    spec: LocalHttpRequest,
+    max_resp: u64,
+    timeout_ms: u32,
+) -> Result<HttpResp, str> needs { sys.SysC } {
+    let port: u32 = spec.port
+    let req: Vec<u8> = match build_strict_http_local_request(spec) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let cap: u64 = if max_resp < 4096u64 { 4096u64 } else { max_resp }
+    let rbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let dst: [u8] = rbuf.slice_mut(0u64, cap)
+    let got: i32 = sys.SysC.msys_http_get_local(port, req.view_of(), mut dst, timeout_ms)
+    if got < 0i32 {
+        if got == -2i32 {
+            return .Err("cannot connect to 127.0.0.1:${port} (is Minecraft running with --agent?)")
+        } else if got == -3i32 {
+            return .Err("failed to send HTTP request to 127.0.0.1:${port}")
+        } else if got == -4i32 {
+            return .Err("timed out waiting for response from 127.0.0.1:${port}")
+        }
+        return .Err("local HTTP error ${got}")
+    }
+    let got_u: u64 = got.to_u64()
+    if got_u > cap {
+        return .Err("malformed HTTP response length")
+    }
+    parse_strict_http_response(rbuf.view_of()[0u64..got_u])
+}
+
+test "util_http_framing_paths_and_hex_parsing" {
+    // Hex and decimal u64/u32 parsing.
+    assert parse_u64_opt("0x6D6172726F77") == .Some(120265299357559u64)
+    assert parse_u64_opt("0X6d61_7272_6f77") == .Some(120265299357559u64)
+    assert parse_u64_opt("0xFFFFFFFFFFFFFFFF") == .Some(0xFFFF_FFFF_FFFF_FFFFu64)
+    assert parse_u64_opt("0") == .Some(0u64)
+    assert parse_u64_opt("42") == .Some(42u64)
+    assert parse_u64_opt("") is .None
+    assert parse_u64_opt("0x") is .None
+    assert parse_u64_opt("0x_") is .None
+    assert parse_u64_opt("0x_1") is .None
+    assert parse_u64_opt("0x1_") is .None
+    assert parse_u64_opt("0x1__2") is .None
+    assert parse_u64_opt("0x10000000000000000") is .None
+    assert parse_u64_opt("0xGG") is .None
+    assert parse_u64_opt("-1") is .None
+    assert parse_u64_opt("+1") is .None
+    assert parse_u32_dec_opt("4294967295") == .Some(4294967295u32)
+    assert parse_u32_dec_opt("4294967296") is .None
+    assert parse_u32_dec_opt("0x10") is .None
+
+    // Path safety for files and directories.
+    assert is_safe_cli_file_path("out/frame.png")
+    assert is_safe_cli_file_path("./out/.raw/clip.mvid")
+    assert is_safe_cli_file_path("C:\\Users\\Marrow\\a.webp")
+    assert is_safe_cli_file_path("C:/Users/Marrow/a..b.png")
+    assert is_safe_cli_dir_path(".")
+    assert is_safe_cli_dir_path("./tmp/gd/")
+    assert !is_safe_cli_file_path(".")
+    assert !is_safe_cli_file_path("out/")
+    assert !is_safe_cli_file_path("")
+    assert !is_safe_cli_file_path("   ")
+    assert !is_safe_cli_file_path("-i")
+    assert !is_safe_cli_dir_path("-flag")
+    assert !is_safe_cli_file_path("../secret.png")
+    assert !is_safe_cli_file_path("a/../b.png")
+    assert !is_safe_cli_file_path("a\\..\\b.png")
+    assert !is_safe_cli_file_path("\\\\.\\NUL")
+    assert !is_safe_cli_file_path("\\\\?\\C:\\a.png")
+    assert !is_safe_cli_file_path("//./NUL")
+    assert !is_safe_cli_file_path("\\\\server\\share\\a.png")
+    assert !is_safe_cli_file_path("//server/share/a.png")
+    assert !is_safe_cli_file_path("http://evil.test/a.mp4")
+    assert !is_safe_cli_file_path("concat:a|b")
+    assert !is_safe_cli_file_path("pipe:0")
+    assert !is_safe_cli_file_path("C:rel.png")
+    assert !is_safe_cli_file_path("C:\\tmp\\a.png:ads")
+    assert !is_safe_cli_file_path("CON")
+    assert !is_safe_cli_file_path("con.png")
+    assert !is_safe_cli_file_path("dir/NUL.webp")
+    assert !is_safe_cli_file_path("dir\\COM1.webm")
+    assert !is_safe_cli_file_path("LPT9")
+    assert !is_safe_cli_file_path("aux.txt")
+    assert !is_safe_cli_file_path("aux ")
+    assert !is_safe_cli_file_path("aux.")
+    assert !is_safe_cli_file_path("aux .txt")
+    assert !is_safe_cli_file_path("CONIN$")
+    assert !is_safe_cli_file_path("CONOUT$")
+    assert !is_safe_cli_dir_path("/")
+    assert !is_safe_cli_dir_path("C:\\")
+    assert !is_safe_cli_file_path("a\nb.png")
+    assert !is_safe_cli_file_path("a\rb.png")
+    assert !is_safe_cli_file_path("a\tb.png")
+
+    let nul_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    nul_bytes.push_byte('a')
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str(".png")
+    assert !is_safe_cli_file_path(bytes_to_str_lossy(nul_bytes))
+
+    // Strict HTTP/1.1 request framing and injection rejection.
+    match build_strict_http_local_request(LocalHttpRequest {
+        port: 41234u32, token: "tok123", method: "POST", path: "/act", body: "{\"type\":\"key\"}",
+    }) {
+        .Ok { value } => {
+            let s: str = slice_to_str_lossy(value.view_of())
+            assert s == "POST /act HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer tok123\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"type\":\"key\"}"
+        },
+        .Err { .. } => assert false,
+    }
+    match build_strict_http_local_request(LocalHttpRequest {
+        port: 8080u32, token: "abc", method: "GET", path: "/state", body: "",
+    }) {
+        .Ok { value } => {
+            let s: str = slice_to_str_lossy(value.view_of())
+            assert s == "GET /state HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nAuthorization: Bearer abc\r\nConnection: close\r\n\r\n"
+        },
+        .Err { .. } => assert false,
+    }
+    // Non-empty body on GET still emits Content-Length.
+    match build_strict_http_local_request(LocalHttpRequest {
+        port: 8080u32, token: "abc", method: "GET", path: "/state", body: "{}",
+    }) {
+        .Ok { value } => {
+            let s: str = slice_to_str_lossy(value.view_of())
+            assert s.contains("Content-Length: 2\r\n\r\n{}")
+        },
+        .Err { .. } => assert false,
+    }
+    assert build_strict_http_local_request(LocalHttpRequest { port: 0u32, token: "abc", method: "GET", path: "/state", body: "" }) is .Err
+    assert build_strict_http_local_request(LocalHttpRequest { port: 70000u32, token: "abc", method: "GET", path: "/state", body: "" }) is .Err
+    assert build_strict_http_local_request(LocalHttpRequest { port: 8080u32, token: "", method: "GET", path: "/state", body: "" }) is .Err
+    match build_strict_http_local_request(LocalHttpRequest { port: 8080u32, token: "secret\r\nX: 1", method: "GET", path: "/state", body: "" }) {
+        .Err { error } => assert !error.contains("secret"),
+        .Ok { .. } => assert false,
+    }
+    assert build_strict_http_local_request(LocalHttpRequest { port: 8080u32, token: "a\nb", method: "GET", path: "/state", body: "" }) is .Err
+    assert build_strict_http_local_request(LocalHttpRequest { port: 8080u32, token: "a b", method: "GET", path: "/state", body: "" }) is .Err
+    assert build_strict_http_local_request(LocalHttpRequest { port: 8080u32, token: "abc", method: "GET", path: "state", body: "" }) is .Err
+    assert build_strict_http_local_request(LocalHttpRequest { port: 8080u32, token: "abc", method: "GET", path: "/state#frag", body: "" }) is .Err
+    assert build_strict_http_local_request(LocalHttpRequest { port: 8080u32, token: "abc", method: "GET", path: "/state HTTP/1.1", body: "" }) is .Err
+    assert build_strict_http_local_request(LocalHttpRequest { port: 8080u32, token: "abc", method: "GET", path: "/state\r\n", body: "" }) is .Err
+    assert build_strict_http_local_request(LocalHttpRequest { port: 8080u32, token: "abc", method: "G ET", path: "/state", body: "" }) is .Err
+
+    // Strict HTTP/1.1 response parsing.
+    let ok_resp: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+    match parse_strict_http_response(ok_resp) {
+        .Ok { value } => assert value.status == 200u32 && value.body.len() == 2u64,
+        .Err { .. } => assert false,
+    }
+    let lf_resp: [u8] = "HTTP/1.1 200 OK\nContent-Length: 2\n\n{}"
+    assert parse_strict_http_response(lf_resp) is .Err
+    let bare_lf: [u8] = "HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\n{}"
+    assert parse_strict_http_response(bare_lf) is .Err
+    let te_resp: [u8] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    assert parse_strict_http_response(te_resp) is .Err
+    let dup_cl: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
+    assert parse_strict_http_response(dup_cl) is .Err
+    let bad_cl: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}"
+    assert parse_strict_http_response(bad_cl) is .Err
 }

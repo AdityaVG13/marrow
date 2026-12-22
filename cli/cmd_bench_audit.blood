@@ -590,51 +590,169 @@ priv fn bench_graph_step(mut g: BenchResourceGraph, ticks: u32) -> u64 {
     transferred
 }
 
-priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, sys.SysC } {
+/// Parsed CLI options for `marrow bench`.
+pub struct BenchOptions {
+    /// Synthetic pack mod count (default `200`, minimum `1`).
+    pub mod_count: u32
+    /// Resource-graph node count (default `10000`, minimum `4`).
+    pub node_count: u32
+    /// Measured tick count (default `1000`, minimum `1`).
+    pub ticks: u32
+    /// Warmup tick count (default `200`).
+    pub warmup: u32
+    /// Deterministic PRNG seed recorded in the receipt (default `0x6D6172726F77`).
+    pub seed: u64
+    /// Optional existing mods directory to fuse instead of generating a synthetic pack.
+    pub pack_dir: str
+    /// Optional output path to write the JSON benchmark receipt.
+    pub out_path: str
+    /// Emit machine-readable JSON output.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Parses and validates `marrow bench` CLI arguments (`args[0]` is `"bench"`).
+pub fn parse_bench_args(args: Vec<str>) -> Result<BenchOptions, str> {
     let mod_count: u32 = 200u32
     let node_count: u32 = 10000u32
     let ticks: u32 = 1000u32
     let warmup: u32 = 200u32
     let bench_seed: u64 = DEFAULT_BENCH_SEED
     let pack_dir: str = ""
+    let has_pack_dir: bool = false
     let out_path: str = ""
+    let has_out: bool = false
     let as_json: bool = false
 
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--mods" && i + 1u64 < args.len() {
+        if a == "-h" || a == "--help" {
+            return .Ok(BenchOptions {
+                mod_count: 200u32,
+                node_count: 10000u32,
+                ticks: 1000u32,
+                warmup: 200u32,
+                seed: DEFAULT_BENCH_SEED,
+                pack_dir: "",
+                out_path: "",
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--mods" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --mods") }
             i += 1u64
-            mod_count = parse_u32_or(args[i], 200u32)
-        } else if a == "--nodes" && i + 1u64 < args.len() {
+            match parse_u32_dec_opt(args[i]) {
+                .Some(v) => {
+                    if v == 0u32 { return .Err("invalid --mods '${args[i]}' (must be >= 1)") }
+                    mod_count = v
+                },
+                .None => return .Err("invalid --mods '${args[i]}' (expected unsigned integer >= 1)"),
+            }
+        } else if a == "--nodes" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --nodes") }
             i += 1u64
-            node_count = parse_u32_or(args[i], 10000u32)
-        } else if a == "--ticks" && i + 1u64 < args.len() {
+            match parse_u32_dec_opt(args[i]) {
+                .Some(v) => {
+                    if v < 4u32 { return .Err("invalid --nodes '${args[i]}' (must be >= 4)") }
+                    node_count = v
+                },
+                .None => return .Err("invalid --nodes '${args[i]}' (expected unsigned integer >= 4)"),
+            }
+        } else if a == "--ticks" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --ticks") }
             i += 1u64
-            ticks = parse_u32_or(args[i], 1000u32)
-        } else if a == "--warmup" && i + 1u64 < args.len() {
+            match parse_u32_dec_opt(args[i]) {
+                .Some(v) => {
+                    if v == 0u32 { return .Err("invalid --ticks '${args[i]}' (must be >= 1)") }
+                    ticks = v
+                },
+                .None => return .Err("invalid --ticks '${args[i]}' (expected unsigned integer >= 1)"),
+            }
+        } else if a == "--warmup" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --warmup") }
             i += 1u64
-            warmup = parse_u32_or(args[i], 200u32)
-        } else if a == "--seed" && i + 1u64 < args.len() {
+            match parse_u32_dec_opt(args[i]) {
+                .Some(v) => { warmup = v },
+                .None => return .Err("invalid --warmup '${args[i]}' (expected unsigned integer)"),
+            }
+        } else if a == "--seed" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --seed") }
             i += 1u64
-            bench_seed = parse_u64_or(args[i], DEFAULT_BENCH_SEED)
-        } else if a == "--pack-dir" && i + 1u64 < args.len() {
+            match parse_u64_opt(args[i]) {
+                .Some(v) => { bench_seed = v },
+                .None => return .Err("invalid --seed '${args[i]}' (expected unsigned 64-bit decimal or 0xHEX)"),
+            }
+        } else if a == "--pack-dir" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --pack-dir") }
             i += 1u64
             pack_dir = args[i].clone()
-        } else if a == "--out" && i + 1u64 < args.len() {
+            has_pack_dir = true
+        } else if a == "--out" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --out") }
             i += 1u64
             out_path = args[i].clone()
+            has_out = true
         } else if a == "--json" {
             as_json = true
         } else {
-            err_line("error: unknown argument: ${a}")
-            return 2u8
+            return .Err("unknown argument '${a}' (run `marrow bench --help`)")
         }
         i += 1u64
     }
-    if mod_count == 0u32 { mod_count = 1u32 }
-    if node_count < 4u32 { node_count = 4u32 }
-    if ticks == 0u32 { ticks = 1u32 }
+    if has_pack_dir && !is_safe_cli_dir_path(pack_dir) {
+        return .Err("unsafe --pack-dir '${pack_dir}'")
+    }
+    if has_out && !is_safe_cli_file_path(out_path) {
+        return .Err("unsafe --out '${out_path}'")
+    }
+    .Ok(BenchOptions {
+        mod_count: mod_count,
+        node_count: node_count,
+        ticks: ticks,
+        warmup: warmup,
+        seed: bench_seed,
+        pack_dir: move pack_dir,
+        out_path: move out_path,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+priv fn bench_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow bench [--mods <N>] [--nodes <N>] [--ticks <N>] [--warmup <N>] [--seed <N|0xHEX>] [--pack-dir <dir>] [--out <file>] [--json]")
+    out_line("  --mods <N>        synthetic mod count >= 1 (default: 200)")
+    out_line("  --nodes <N>       CSR resource-graph node count >= 4 (default: 10000)")
+    out_line("  --ticks <N>       measured ticks >= 1 (default: 1000)")
+    out_line("  --warmup <N>      warmup ticks (default: 200)")
+    out_line("  --seed <N|0xHEX>  64-bit seed recorded in receipt (default: 0x6D6172726F77)")
+    out_line("  --pack-dir <dir>  fuse an existing mods directory instead of a synthetic pack")
+    out_line("  --out <file>      write JSON receipt to file")
+    out_line("  --json            emit JSON receipt to stdout")
+    out_line("  -h, --help        show this help message")
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, sys.SysC } {
+    let opts: BenchOptions = match parse_bench_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        bench_print_usage()
+        return 0u8
+    }
+    let mod_count: u32 = opts.mod_count
+    let node_count: u32 = opts.node_count
+    let ticks: u32 = opts.ticks
+    let warmup: u32 = opts.warmup
+    let bench_seed: u64 = opts.seed
+    let pack_dir: str = move opts.pack_dir
+    let out_path: str = move opts.out_path
+    let as_json: bool = opts.as_json
 
     // 1. Fuse N-mod pack (from `--pack-dir` if supplied and present, else synthetic in-memory).
     let fused: FusedPackSummary = if pack_dir.len() > 0u64 && fs_is_dir(pack_dir) {
@@ -1090,30 +1208,84 @@ pub fn parse_zip_cd(raw: [u8]) -> Option<JarAudit> {
     .Some(out)
 }
 
-priv fn cmd_audit_legacy(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    if args.len() < 2u64 {
-        err_line("usage: marrow audit-legacy <mods-dir> [--json] [--verbose]")
-        return 2u8
-    }
+/// Parsed CLI options for `marrow audit-legacy`.
+pub struct AuditLegacyOptions {
+    /// Directory containing legacy `.jar` files to audit.
+    pub mods_dir: str
+    /// Emit machine-readable JSON output.
+    pub as_json: bool
+    /// Print per-JAR breakdown lines in text mode.
+    pub verbose: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Parses and validates `marrow audit-legacy` CLI arguments (`args[0]` is `"audit-legacy"`).
+pub fn parse_audit_legacy_args(args: Vec<str>) -> Result<AuditLegacyOptions, str> {
     let mods_dir: str = ""
     let as_json: bool = false
     let verbose: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--json" {
+        if a == "-h" || a == "--help" {
+            return .Ok(AuditLegacyOptions {
+                mods_dir: "",
+                as_json: false,
+                verbose: false,
+                show_help: true,
+            })
+        } else if a == "--json" {
             as_json = true
         } else if a == "--verbose" || a == "-v" {
             verbose = true
-        } else if a.len() > 0u64 && a.byte(0u64) != '-' && mods_dir.len() == 0u64 {
-            mods_dir = a
+        } else if a.len() > 0u64 && a.byte(0u64) != '-' {
+            if mods_dir.len() == 0u64 {
+                mods_dir = a
+            } else {
+                return .Err("unexpected argument '${a}' (run `marrow audit-legacy --help`)")
+            }
+        } else {
+            return .Err("unknown argument '${a}' (run `marrow audit-legacy --help`)")
         }
         i += 1u64
     }
     if mods_dir.len() == 0u64 {
-        err_line("error: missing <mods-dir>")
-        return 2u8
+        return .Err("missing <mods-dir> (usage: marrow audit-legacy <mods-dir> [--json] [--verbose])")
     }
+    if !is_safe_cli_dir_path(mods_dir) {
+        return .Err("unsafe <mods-dir> '${mods_dir}'")
+    }
+    .Ok(AuditLegacyOptions {
+        mods_dir: move mods_dir,
+        as_json: as_json,
+        verbose: verbose,
+        show_help: false,
+    })
+}
+
+priv fn audit_legacy_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow audit-legacy <mods-dir> [--json] [--verbose]")
+    out_line("  --json         emit machine-readable JSON output")
+    out_line("  -v, --verbose  print per-JAR stats in text mode")
+    out_line("  -h, --help     show this help message")
+}
+
+priv fn cmd_audit_legacy(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let opts: AuditLegacyOptions = match parse_audit_legacy_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        audit_legacy_print_usage()
+        return 0u8
+    }
+    let mods_dir: str = move opts.mods_dir
+    let as_json: bool = opts.as_json
+    let verbose: bool = opts.verbose
     if !fs_is_dir(mods_dir) {
         err_line("error: directory not found: ${mods_dir}")
         return 1u8
@@ -1270,4 +1442,50 @@ test "bench_resource_graph_parity_and_edges" {
     let checksum: u64 = transferred ^ bench_graph_total_energy(g) ^ bench_graph_total_items(g)
     assert transferred == BENCH_PARITY_TRANSFERRED
     assert checksum == BENCH_PARITY_CHECKSUM
+}
+
+test "cmd_bench_and_audit_arg_hardening" {
+    assert parse_bench_args(["bench", "-h"]) is .Ok
+    assert parse_bench_args(["bench", "--help"]) is .Ok
+    match parse_bench_args(["bench", "--seed", "0x2A", "--warmup", "0", "--mods", "10", "--nodes", "16", "--ticks", "5"]) {
+        .Ok { value } => {
+            assert value.seed == 42u64
+            assert value.warmup == 0u32
+            assert value.mod_count == 10u32
+            assert value.node_count == 16u32
+            assert value.ticks == 5u32
+            assert !value.show_help
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_bench_args(["bench"]) {
+        .Ok { value } => assert value.seed == 0x6D6172726F77u64,
+        .Err { .. } => assert false,
+    }
+    assert parse_bench_args(["bench", "--seed"]) is .Err
+    assert parse_bench_args(["bench", "--seed", "nope"]) is .Err
+    assert parse_bench_args(["bench", "--seed", "0x"]) is .Err
+    assert parse_bench_args(["bench", "--seed", "0x_1"]) is .Err
+    assert parse_bench_args(["bench", "--seed", "0x10000000000000000"]) is .Err
+    assert parse_bench_args(["bench", "--seed", "-1"]) is .Err
+    assert parse_bench_args(["bench", "--mods", "0"]) is .Err
+    assert parse_bench_args(["bench", "--mods", "abc"]) is .Err
+    assert parse_bench_args(["bench", "--nodes", "3"]) is .Err
+    assert parse_bench_args(["bench", "--ticks", "0"]) is .Err
+    assert parse_bench_args(["bench", "--warmup", "-1"]) is .Err
+    assert parse_bench_args(["bench", "--out"]) is .Err
+    assert parse_bench_args(["bench", "--out", "-evil.json"]) is .Err
+    assert parse_bench_args(["bench", "--out", "../evil.json"]) is .Err
+    assert parse_bench_args(["bench", "--pack-dir", "\\\\.\\NUL"]) is .Err
+    assert parse_bench_args(["bench", "--bogus"]) is .Err
+
+    assert parse_audit_legacy_args(["audit-legacy", "-h"]) is .Ok
+    assert parse_audit_legacy_args(["audit-legacy", "--help"]) is .Ok
+    assert parse_audit_legacy_args(["audit-legacy", "mods", "--json", "-v"]) is .Ok
+    assert parse_audit_legacy_args(["audit-legacy"]) is .Err
+    assert parse_audit_legacy_args(["audit-legacy", "--bogus"]) is .Err
+    assert parse_audit_legacy_args(["audit-legacy", "mods", "--bogus"]) is .Err
+    assert parse_audit_legacy_args(["audit-legacy", "mods", "extra"]) is .Err
+    assert parse_audit_legacy_args(["audit-legacy", "../mods"]) is .Err
+    assert parse_audit_legacy_args(["audit-legacy", "CON"]) is .Err
 }

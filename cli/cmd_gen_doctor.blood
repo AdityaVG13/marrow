@@ -3,7 +3,7 @@ namespace cli
 // Subcommands: `gen-pack`, `doctor`, and `tree`.
 
 // ---------------------------------------------------------------------------
-// 16. `marrow gen-pack --count <N> -o <dir> [--seed <N>] [--json]`
+// 16. `marrow gen-pack --count <N> -o <dir> [--seed <N|0xHEX>] [--json]`
 // ---------------------------------------------------------------------------
 
 /// Default deterministic PRNG seed for `marrow gen-pack`: ASCII "marrow" (`0x6D6172726F77` = `120265299357559`).
@@ -379,45 +379,109 @@ priv fn gp_recipe_json(spec: SynthModSpec, r_idx: u32) -> str {
     bytes_to_str_lossy(b)
 }
 
-priv fn cmd_gen_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+/// Parsed CLI options for `marrow gen-pack`.
+pub struct GenPackOptions {
+    /// Number of synthetic mods to generate (default `200`, minimum `1`).
+    pub count: u32
+    /// Output directory where `mods/`, `mods_list.txt`, and `pack_index.json` are written.
+    pub out_dir: str
+    /// Deterministic PRNG seed (default `0x6D6172726F77`).
+    pub seed: u64
+    /// Emit machine-readable JSON output.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Parses and validates `marrow gen-pack` CLI arguments (`args[0]` is `"gen-pack"`).
+pub fn parse_gen_pack_args(args: Vec<str>) -> Result<GenPackOptions, str> {
     let count: u32 = 200u32
     let out_dir: str = ""
+    let has_out: bool = false
     let seed: u64 = DEFAULT_GEN_PACK_SEED
     let as_json: bool = false
 
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--count" && i + 1u64 < args.len() {
+        if a == "-h" || a == "--help" {
+            return .Ok(GenPackOptions {
+                count: 200u32,
+                out_dir: "",
+                seed: DEFAULT_GEN_PACK_SEED,
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--count" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --count") }
             i += 1u64
-            if !is_all_digits(args[i].trim()) {
-                err_line("error: invalid --count value: ${args[i]}")
-                return 2u8
+            match parse_u32_dec_opt(args[i]) {
+                .Some(v) => {
+                    if v == 0u32 { return .Err("invalid --count '${args[i]}' (must be >= 1)") }
+                    count = v
+                },
+                .None => return .Err("invalid --count '${args[i]}' (expected unsigned 32-bit integer >= 1)"),
             }
-            count = parse_u32_or(args[i], 0u32)
-        } else if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
+        } else if a == "-o" || a == "--out" {
+            if i + 1u64 >= args.len() { return .Err("missing value for ${a}") }
             i += 1u64
             out_dir = args[i].clone()
-        } else if a == "--seed" && i + 1u64 < args.len() {
+            has_out = true
+        } else if a == "--seed" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --seed") }
             i += 1u64
-            seed = parse_u64_or(args[i], DEFAULT_GEN_PACK_SEED)
+            match parse_u64_opt(args[i]) {
+                .Some(v) => { seed = v },
+                .None => return .Err("invalid --seed '${args[i]}' (expected unsigned 64-bit decimal or 0xHEX)"),
+            }
         } else if a == "--json" {
             as_json = true
         } else {
-            err_line("usage: marrow gen-pack --count <N> -o <dir> [--seed <N>] [--json]")
-            return 2u8
+            return .Err("unknown argument '${a}' (run `marrow gen-pack --help`)")
         }
         i += 1u64
     }
 
-    if out_dir.len() == 0u64 {
-        err_line("error: -o <dir> is required")
-        return 2u8
+    if !has_out {
+        return .Err("-o <dir> is required")
     }
-    if count == 0u32 {
-        err_line("error: --count must be >= 1")
-        return 2u8
+    if !is_safe_cli_dir_path(out_dir) {
+        return .Err("unsafe output directory '${out_dir}'")
     }
+    .Ok(GenPackOptions {
+        count: count,
+        out_dir: move out_dir,
+        seed: seed,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+priv fn gen_pack_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow gen-pack --count <N> -o <dir> [--seed <N|0xHEX>] [--json]")
+    out_line("  --count <N>       number of synthetic mods >= 1 (default: 200)")
+    out_line("  -o, --out <dir>   destination directory (required)")
+    out_line("  --seed <N|0xHEX>  64-bit deterministic seed (default: 0x6D6172726F77)")
+    out_line("  --json            emit machine-readable JSON output")
+    out_line("  -h, --help        show this help message")
+}
+
+priv fn cmd_gen_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let opts: GenPackOptions = match parse_gen_pack_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        gen_pack_print_usage()
+        return 0u8
+    }
+    let count: u32 = opts.count
+    let out_dir: str = move opts.out_dir
+    let seed: u64 = opts.seed
+    let as_json: bool = opts.as_json
 
     let specs: Vec<SynthModSpec> = gen_pack_plan(count, seed)
     let man_srcs: Vec<str> = Vec.with_capacity<str>(specs.len())
@@ -677,6 +741,57 @@ priv fn pad_right_14(s: str) -> str {
     bytes_to_str_lossy(b)
 }
 
+/// Parsed CLI options for `marrow doctor`.
+pub struct DoctorOptions {
+    /// Minecraft game directory to inspect for artifacts and `.marrow/control.json`.
+    pub game_dir: str
+    /// Emit machine-readable JSON output.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Parses and validates `marrow doctor` CLI arguments (`args[0]` is `"doctor"`).
+pub fn parse_doctor_args(args: Vec<str>, default_gd: str) -> Result<DoctorOptions, str> {
+    let game_dir: str = default_gd.clone()
+    let as_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(DoctorOptions {
+                game_dir: "",
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--game-dir" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --game-dir") }
+            i += 1u64
+            game_dir = args[i].clone()
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            return .Err("unknown argument '${a}' (run `marrow doctor --help`)")
+        }
+        i += 1u64
+    }
+    if !is_safe_cli_dir_path(game_dir) {
+        return .Err("unsafe --game-dir '${game_dir}'")
+    }
+    .Ok(DoctorOptions {
+        game_dir: move game_dir,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+priv fn doctor_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow doctor [--game-dir <dir>] [--json]")
+    out_line("  --game-dir <dir>  game directory holding .marrow/control.json (default: .)")
+    out_line("  --json            emit machine-readable JSON output")
+    out_line("  -h, --help        show this help message")
+}
+
 priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -684,22 +799,19 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
     std.sys.Process,
     sys.SysC,
 } {
-    let game_dir: str = default_game_dir()
-    let as_json: bool = false
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a: str = args[i].clone()
-        if a == "--game-dir" && i + 1u64 < args.len() {
-            i += 1u64
-            game_dir = args[i].clone()
-        } else if a == "--json" {
-            as_json = true
-        } else {
-            err_line("usage: marrow doctor [--game-dir <dir>] [--json]")
+    let opts: DoctorOptions = match parse_doctor_args(args, default_game_dir()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
             return 2u8
-        }
-        i += 1u64
+        },
     }
+    if opts.show_help {
+        doctor_print_usage()
+        return 0u8
+    }
+    let game_dir: str = move opts.game_dir
+    let as_json: bool = opts.as_json
 
     let checks: Vec<DoctorCheck> = Vec.new<DoctorCheck>()
     let ext: str = cdylib_ext()
@@ -843,32 +955,48 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
     } else {
         match fs_read_text(ctrl_path) {
             .Some(raw) => match parse_control_json(raw) {
-                .Some(ci) => match http_local_request(ci.port, ci.token, "GET", "/state", "", 4096u64, 500u32) {
-                    .Ok { value } => {
-                        if value.status == 200u32 {
-                            push_doctor_check(mut checks, DoctorCheck {
-                                name: "control_json"
-                                status: "ok"
-                                detail: "reachable at 127.0.0.1:${ci.port} (HTTP 200)"
-                                fix: ""
-                            })
-                        } else {
+                .Some(ci) => if !is_valid_http_bearer_token(ci.token) {
+                    push_doctor_check(mut checks, DoctorCheck {
+                        name: "control_json"
+                        status: "fail"
+                        detail: "invalid bearer token in ${ctrl_path}"
+                        fix: "remove ${ctrl_path} and restart Minecraft with --agent"
+                    })
+                } else {
+                    let req: LocalHttpRequest = LocalHttpRequest {
+                        port: ci.port,
+                        token: ci.token.clone(),
+                        method: "GET",
+                        path: "/state",
+                        body: "",
+                    }
+                    match http_local_request_strict(req, 4096u64, 500u32) {
+                        .Ok { value } => {
+                            if value.status == 200u32 {
+                                push_doctor_check(mut checks, DoctorCheck {
+                                    name: "control_json"
+                                    status: "ok"
+                                    detail: "reachable at 127.0.0.1:${ci.port} (HTTP 200)"
+                                    fix: ""
+                                })
+                            } else {
+                                push_doctor_check(mut checks, DoctorCheck {
+                                    name: "control_json"
+                                    status: "fail"
+                                    detail: "127.0.0.1:${ci.port} returned HTTP ${value.status}"
+                                    fix: "verify the running --agent instance and ${ctrl_path}"
+                                })
+                            }
+                        },
+                        .Err { .. } => {
                             push_doctor_check(mut checks, DoctorCheck {
                                 name: "control_json"
                                 status: "fail"
-                                detail: "127.0.0.1:${ci.port} returned HTTP ${value.status}"
-                                fix: "verify the running --agent instance and ${ctrl_path}"
+                                detail: "127.0.0.1:${ci.port} unreachable (stale ${ctrl_path})"
+                                fix: "remove stale ${ctrl_path} or restart Minecraft with --agent"
                             })
-                        }
-                    },
-                    .Err { .. } => {
-                        push_doctor_check(mut checks, DoctorCheck {
-                            name: "control_json"
-                            status: "fail"
-                            detail: "127.0.0.1:${ci.port} unreachable (stale ${ctrl_path})"
-                            fix: "remove stale ${ctrl_path} or restart Minecraft with --agent"
-                        })
-                    },
+                        },
+                    }
                 },
                 .None => {
                     push_doctor_check(mut checks, DoctorCheck {
@@ -1009,24 +1137,32 @@ priv fn tree_render_node(
     }
 }
 
+priv fn tree_parse_manifest_opt(src: str) -> Option<manifest.ModManifest> {
+    try {
+        .Some(manifest.parse_manifest(src)?)
+    } catch {
+        manifest.ManifestError.Syntax { .. } => .None,
+        manifest.ManifestError.UnknownCap { .. } => .None,
+        manifest.ManifestError.MissingField { .. } => .None,
+        manifest.ManifestError.MissingDep { .. } => .None,
+        manifest.ManifestError.DuplicateId { .. } => .None,
+        manifest.ManifestError.Cycle { .. } => .None,
+        manifest.ManifestError.HostCapDenied { .. } => .None,
+    }
+}
+
 priv fn tree_try_load_dep_from_dir(
     search_dir: str,
     dep_id: str,
 ) -> Option<manifest.ModManifest> needs { std.sys.Fs } {
-    if !fs_is_dir(search_dir) {
+    if !fs_is_dir(search_dir) || !is_safe_rel_path(dep_id) {
         return .None
     }
     let direct: str = pjoin(pjoin(search_dir, dep_id), "marrow.blood")
     match fs_read_text(direct) {
-        .Some(src) => {
-            try {
-                let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
-                if parsed.id == dep_id {
-                    return .Some(move parsed)
-                }
-            } catch {
-                _ => (),
-            }
+        .Some(src) => match tree_parse_manifest_opt(src) {
+            .Some(parsed) => if parsed.id == dep_id { return .Some(move parsed) },
+            .None => (),
         },
         .None => (),
     }
@@ -1036,15 +1172,9 @@ priv fn tree_try_load_dep_from_dir(
         if subs[si] != dep_id {
             let mp: str = pjoin(pjoin(search_dir, subs[si]), "marrow.blood")
             match fs_read_text(mp) {
-                .Some(src) => {
-                    try {
-                        let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
-                        if parsed.id == dep_id {
-                            return .Some(move parsed)
-                        }
-                    } catch {
-                        _ => (),
-                    }
+                .Some(src) => match tree_parse_manifest_opt(src) {
+                    .Some(parsed) => if parsed.id == dep_id { return .Some(move parsed) },
+                    .None => (),
                 },
                 .None => (),
             }
@@ -1094,22 +1224,68 @@ priv fn tree_resolve_sibling_deps(
     }
 }
 
-priv fn cmd_tree(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+/// Parsed CLI options for `marrow tree`.
+pub struct TreeOptions {
+    /// Optional mods directory (empty selects `mods` when present, else `.`).
+    pub mods_dir: str
+    /// Emit machine-readable JSON output.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Parses and validates `marrow tree` CLI arguments (`args[0]` is `"tree"`).
+pub fn parse_tree_args(args: Vec<str>) -> Result<TreeOptions, str> {
     let mods_dir: str = ""
     let as_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
-        if a == "--json" {
+        if a == "-h" || a == "--help" {
+            return .Ok(TreeOptions {
+                mods_dir: "",
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--json" {
             as_json = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' && mods_dir.len() == 0u64 {
             mods_dir = a
         } else {
-            err_line("usage: marrow tree [mods-dir] [--json]")
-            return 2u8
+            return .Err("unknown argument '${a}' (run `marrow tree --help`)")
         }
         i += 1u64
     }
+    if mods_dir.len() > 0u64 && !is_safe_cli_dir_path(mods_dir) {
+        return .Err("unsafe [mods-dir] '${mods_dir}'")
+    }
+    .Ok(TreeOptions {
+        mods_dir: move mods_dir,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+priv fn tree_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow tree [mods-dir] [--json]")
+    out_line("  --json      emit machine-readable JSON output")
+    out_line("  -h, --help  show this help message")
+}
+
+priv fn cmd_tree(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let opts: TreeOptions = match parse_tree_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        tree_print_usage()
+        return 0u8
+    }
+    let mods_dir: str = move opts.mods_dir
+    let as_json: bool = opts.as_json
 
     if mods_dir.len() == 0u64 {
         if fs_is_dir("mods") {
@@ -1289,4 +1465,48 @@ priv fn cmd_tree(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     topo_buf.push_str(" (${mods.len()} ${mod_word}, ${total_edges} ${edge_word})")
     out_line(bytes_to_str_lossy(topo_buf))
     0u8
+}
+
+test "cmd_gen_doctor_tree_arg_hardening" {
+    assert parse_gen_pack_args(["gen-pack", "-h"]) is .Ok
+    assert parse_gen_pack_args(["gen-pack", "--help"]) is .Ok
+    match parse_gen_pack_args(["gen-pack", "--count", "8", "-o", "tmp/pack", "--seed", "0x2A"]) {
+        .Ok { value } => {
+            assert value.count == 8u32
+            assert value.seed == 42u64
+            assert value.out_dir == "tmp/pack"
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_gen_pack_args(["gen-pack", "-o", "tmp/pack"]) {
+        .Ok { value } => assert value.seed == DEFAULT_GEN_PACK_SEED,
+        .Err { .. } => assert false,
+    }
+    assert parse_gen_pack_args(["gen-pack", "-o", "tmp/pack", "--seed"]) is .Err
+    assert parse_gen_pack_args(["gen-pack", "-o", "tmp/pack", "--seed", "bad"]) is .Err
+    assert parse_gen_pack_args(["gen-pack", "-o", "tmp/pack", "--seed", "0x_1"]) is .Err
+    assert parse_gen_pack_args(["gen-pack", "-o", "tmp/pack", "--count"]) is .Err
+    assert parse_gen_pack_args(["gen-pack", "-o", "tmp/pack", "--count", "0"]) is .Err
+    assert parse_gen_pack_args(["gen-pack", "-o", "tmp/pack", "--count", "4294967296"]) is .Err
+    assert parse_gen_pack_args(["gen-pack", "-o", "-evil"]) is .Err
+    assert parse_gen_pack_args(["gen-pack", "-o", "../evil"]) is .Err
+    assert parse_gen_pack_args(["gen-pack", "-o"]) is .Err
+    assert parse_gen_pack_args(["gen-pack"]) is .Err
+
+    assert parse_doctor_args(["doctor", "-h"], ".") is .Ok
+    assert parse_doctor_args(["doctor", "--help"], ".") is .Ok
+    assert parse_doctor_args(["doctor"], ".") is .Ok
+    assert parse_doctor_args(["doctor", "--game-dir"], ".") is .Err
+    assert parse_doctor_args(["doctor", "--game-dir", "../evil"], ".") is .Err
+    assert parse_doctor_args(["doctor", "--game-dir", "-flag"], ".") is .Err
+    assert parse_doctor_args(["doctor", "--bogus"], ".") is .Err
+
+    assert parse_tree_args(["tree", "-h"]) is .Ok
+    assert parse_tree_args(["tree", "--help"]) is .Ok
+    assert parse_tree_args(["tree"]) is .Ok
+    assert parse_tree_args(["tree", "mods", "--json"]) is .Ok
+    assert parse_tree_args(["tree", "../evil"]) is .Err
+    assert parse_tree_args(["tree", "CON"]) is .Err
+    assert parse_tree_args(["tree", "--bogus"]) is .Err
+    assert parse_tree_args(["tree", "a", "b"]) is .Err
 }

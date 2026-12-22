@@ -1562,7 +1562,7 @@ priv fn try_plan_dag_topo(
                 continue
             }
             let .Some(ov) = guaranteed_out_for(recipes, cand, item_key) else {
-                return if first_r == NO_RECIPE && !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
+                return if q_head == 0u64 && first_r == NO_RECIPE && !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
             }
             if ov > 0i64 {
                 if first_r == NO_RECIPE {
@@ -1603,7 +1603,7 @@ priv fn try_plan_dag_topo(
                     }
                     if found < tmp_keys.len() {
                         let .Some(sv) = checked_add_i64(tmp_qtys[found], ing.count) else {
-                            return if !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
+                            return if q_head == 0u64 && !has_alt { DAG_OVERFLOW } else { DAG_FALLBACK }
                         }
                         tmp_qtys[found] = sv
                     } else {
@@ -1779,6 +1779,77 @@ priv fn try_plan_dag_topo(
     if any_missing { DAG_MISSING } else { DAG_OK }
 }
 
+/// Verifies that executing `st.steps` from `st.reserved` never overflows `i64` in any per-key
+/// buffer balance (and for plans with async processing steps, across any arrival interleaving).
+priv fn plan_replay_fits_i64(st: SolverState, recipes: RecipeIndex) -> bool {
+    let n: u64 = st.keys.len()
+    let live: Vec<i64> = Vec.with_capacity<i64>(n)
+    let gross: Vec<i64> = Vec.with_capacity<i64>(n)
+    let has_processing: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        live.push(st.reserved[i])
+        gross.push(st.reserved[i])
+        i += 1u64
+    }
+    let ps: u64 = 0u64
+    while ps < st.steps.len() {
+        if st.steps[ps].is_processing {
+            has_processing = true
+            break
+        }
+        ps += 1u64
+    }
+    let si: u64 = 0u64
+    while si < st.steps.len() {
+        let stp: CraftStep = st.steps[si]
+        let in_lo: u64 = stp.in_off.to_u64()
+        let in_hi: u64 = in_lo + stp.in_len.to_u64()
+        let pi: u64 = in_lo
+        while pi < in_hi {
+            let entry: (u64, i64) = st.step_inputs[pi]
+            let .Some(slot) = st.key_map.lookup(entry.0) else {
+                return false
+            }
+            let idx: u64 = slot.to_u64()
+            if entry.1 < 0i64 || live[idx] < entry.1 {
+                return false
+            }
+            live[idx] -= entry.1
+            pi += 1u64
+        }
+        let r: RecipeDef = recipes.recipes[stp.recipe_idx.to_u64()]
+        let o_lo: u64 = r.out_off.to_u64()
+        let o_hi: u64 = o_lo + r.out_len.to_u64()
+        let oi: u64 = o_lo
+        while oi < o_hi {
+            let o: Output = recipes.outputs[oi]
+            if o.chance_bps == CHANCE_FULL_BPS && o.count > 0i64 {
+                let .Some(prod) = checked_mul_i64(o.count, stp.count) else {
+                    return false
+                }
+                let .Some(slot) = st.key_map.lookup(o.key) else {
+                    return false
+                }
+                let idx: u64 = slot.to_u64()
+                let .Some(next_v) = checked_add_i64(live[idx], prod) else {
+                    return false
+                }
+                live[idx] = next_v
+                if has_processing {
+                    let .Some(next_g) = checked_add_i64(gross[idx], prod) else {
+                        return false
+                    }
+                    gross[idx] = next_g
+                }
+            }
+            oi += 1u64
+        }
+        si += 1u64
+    }
+    true
+}
+
 priv fn plan_inner(
     solver: AutocraftSolver,
     recipes: RecipeIndex,
@@ -1820,6 +1891,9 @@ priv fn plan_inner(
         return empty_plan(false, CRAFT_ERR_OVERFLOW, st.nodes_visited)
     }
     if dag_res == DAG_OK {
+        if !plan_replay_fits_i64(st, recipes) {
+            return empty_plan(false, CRAFT_ERR_OVERFLOW, st.nodes_visited)
+        }
         let reserved: Vec<(u64, i64)> = collect_positive(st.keys.view_of(), st.reserved.view_of())
         return CraftPlan {
             ok: true
@@ -1863,6 +1937,9 @@ priv fn plan_inner(
         return empty_plan(false, st.abort_err, st.nodes_visited)
     }
     if ok {
+        if !plan_replay_fits_i64(st, recipes) {
+            return empty_plan(false, CRAFT_ERR_OVERFLOW, st.nodes_visited)
+        }
         let reserved: Vec<(u64, i64)> = collect_positive(st.keys.view_of(), st.reserved.view_of())
         return CraftPlan {
             ok: true
@@ -1999,7 +2076,7 @@ priv fn remove_zero_bag(mut bag: Vec<(u64, i64)>) {
 ///
 /// If `plan.ok` is `false`, returns a task in `TaskState.Failed`.
 pub fn CraftTask.from_plan(plan: CraftPlan, target_key: u64, target_count: i64) -> CraftTask {
-    if !plan.ok {
+    if !plan.ok || target_count < 0i64 {
         return CraftTask {
             state: TaskState.Failed
             target_key: target_key
@@ -2028,8 +2105,17 @@ pub fn CraftTask.from_plan(plan: CraftPlan, target_key: u64, target_count: i64) 
     i = 0u64
     while i < plan.reserved_base.len() {
         let e: (u64, i64) = plan.reserved_base[i]
-        if e.1 > 0i64 {
-            add_bag(mut buffer, e.0, e.1)
+        if e.1 < 0i64 || (e.1 > 0i64 && !checked_add_bag(mut buffer, e.0, e.1)) {
+            return CraftTask {
+                state: TaskState.Failed
+                target_key: target_key
+                target_count: target_count
+                steps: Vec.new<CraftStep>()
+                step_inputs: Vec.new<(u64, i64)>()
+                step_state: Vec.new<u8>()
+                buffer: Vec.new<(u64, i64)>()
+                pending_outputs: Vec.new<(u64, i64)>()
+            }
         }
         i += 1u64
     }
@@ -2084,6 +2170,9 @@ priv fn try_consume_resolved(
 ) -> bool {
     let lo: u64 = in_off.to_u64()
     let hi: u64 = lo + in_len.to_u64()
+    if hi > step_inputs.len() {
+        return false
+    }
     let ii: u64 = lo
     while ii < hi {
         let req: (u64, i64) = step_inputs[ii]
@@ -2091,6 +2180,17 @@ priv fn try_consume_resolved(
             return false
         }
         if req.1 > 0i64 {
+            let need_total: i64 = 0i64
+            let jj: u64 = lo
+            while jj < hi {
+                if step_inputs[jj].0 == req.0 && step_inputs[jj].1 > 0i64 {
+                    let .Some(nv) = checked_add_i64(need_total, step_inputs[jj].1) else {
+                        return false
+                    }
+                    need_total = nv
+                }
+                jj += 1u64
+            }
             let found: i64 = 0i64
             let bi: u64 = 0u64
             while bi < buffer.len() {
@@ -2100,7 +2200,7 @@ priv fn try_consume_resolved(
                 }
                 bi += 1u64
             }
-            if found < req.1 {
+            if found < need_total {
                 return false
             }
         }
@@ -2151,14 +2251,18 @@ pub fn CraftTask.step(
         while i < task.steps.len() {
             if task.step_state[i] == STEP_QUEUED {
                 let stp: CraftStep = task.steps[i]
-                let ok: bool = try_consume_resolved(
-                    mut task.buffer,
-                    task.step_inputs.view_of(),
-                    stp.in_off,
-                    stp.in_len,
-                    stp.is_processing,
-                    mut dispatched_out,
-                )
+                let ok: bool = if stp.count > 0i64 && stp.recipe_idx.to_u64() < recipes.recipes.len() {
+                    try_consume_resolved(
+                        mut task.buffer,
+                        task.step_inputs.view_of(),
+                        stp.in_off,
+                        stp.in_len,
+                        stp.is_processing,
+                        mut dispatched_out,
+                    )
+                } else {
+                    false
+                }
                 if ok {
                     let r: RecipeDef = recipes.recipes[stp.recipe_idx.to_u64()]
                     let o_lo: u64 = r.out_off.to_u64()

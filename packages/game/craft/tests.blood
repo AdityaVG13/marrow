@@ -1786,3 +1786,1240 @@ test "autocraft_seeded_marrow_property_250_cases" {
     }
     assert ok_cases > 0u64 && fail_cases > 0u64
 }
+
+// ---------------------------------------------------------------------------
+// 256-case seeded adversarial stress/fuzz suite & hot-path budget checks
+// ---------------------------------------------------------------------------
+
+priv const FUZZ_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn fuzz_checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if a < 0i64 || b < 0i64 {
+        return .None
+    }
+    if a > I64_MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+priv fn fuzz_checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    if a < 0i64 || b < 0i64 {
+        return .None
+    }
+    if a == 0i64 || b == 0i64 {
+        return .Some(0i64)
+    }
+    if a > I64_MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+priv fn fuzz_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > FUZZ_U64_MAX - b {
+        FUZZ_U64_MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn fuzz_pick_adversarial_qty(mut seed: u64, allow_extreme: bool, allow_neg: bool) -> i64 {
+    let r: u64 = rng_range(mut seed, 20u64)
+    if allow_neg && r == 0u64 {
+        return -1i64
+    }
+    if allow_neg && r == 1u64 {
+        return TEST_I64_MIN
+    }
+    if allow_neg && r == 2u64 {
+        return -9i64
+    }
+    if r == 3u64 {
+        return 0i64
+    }
+    if allow_extreme && r == 4u64 {
+        return I64_MAX
+    }
+    if allow_extreme && r == 5u64 {
+        return I64_MAX - 1i64
+    }
+    if allow_extreme && r == 6u64 {
+        return (I64_MAX / 2i64) + 1i64
+    }
+    if allow_extreme && r == 7u64 {
+        return I64_MAX - 3i64
+    }
+    (1u64 + rng_range(mut seed, 4u64)).to_i64()
+}
+
+priv fn fuzz_assert_plans_equal(a: CraftPlan, b: CraftPlan) {
+    assert a.ok == b.ok
+    assert a.err_code == b.err_code
+    assert a.total_energy == b.total_energy
+    assert a.nodes_visited == b.nodes_visited
+    assert a.steps.len() == b.steps.len()
+    let i: u64 = 0u64
+    while i < a.steps.len() {
+        assert a.steps[i] == b.steps[i]
+        i += 1u64
+    }
+    assert a.step_inputs.len() == b.step_inputs.len()
+    i = 0u64
+    while i < a.step_inputs.len() {
+        assert a.step_inputs[i].0 == b.step_inputs[i].0
+        assert a.step_inputs[i].1 == b.step_inputs[i].1
+        i += 1u64
+    }
+    assert a.missing.len() == b.missing.len()
+    i = 0u64
+    while i < a.missing.len() {
+        assert a.missing[i].0 == b.missing[i].0
+        assert a.missing[i].1 == b.missing[i].1
+        i += 1u64
+    }
+    assert a.reserved_base.len() == b.reserved_base.len()
+    i = 0u64
+    while i < a.reserved_base.len() {
+        assert a.reserved_base[i].0 == b.reserved_base[i].0
+        assert a.reserved_base[i].1 == b.reserved_base[i].1
+        i += 1u64
+    }
+}
+
+priv fn fuzz_hall_check(
+    tags: TagStore,
+    tag_ids: [u64],
+    tag_reqs: [i64],
+    pool: [u64],
+) -> bool {
+    let m: u64 = tag_ids.len()
+    if m == 0u64 {
+        return true
+    }
+    let subsets: u64 = 1u64 << m
+    let mask: u64 = 1u64
+    while mask < subsets {
+        let req_sum: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < m {
+            if (mask & (1u64 << ti)) != 0u64 {
+                req_sum = fuzz_sat_add_u64(req_sum, tag_reqs[ti].to_u64())
+            }
+            ti += 1u64
+        }
+        let sup_sum: u64 = 0u64
+        let ki: u64 = 0u64
+        while ki < pool.len() {
+            if pool[ki] > 0u64 {
+                let covered: bool = false
+                let tj: u64 = 0u64
+                while tj < m {
+                    if (mask & (1u64 << tj)) != 0u64 && TagStore.has(tags, tag_ids[tj], ki) {
+                        covered = true
+                        break
+                    }
+                    tj += 1u64
+                }
+                if covered {
+                    sup_sum = fuzz_sat_add_u64(sup_sum, pool[ki])
+                }
+            }
+            ki += 1u64
+        }
+        if sup_sum < req_sum {
+            return false
+        }
+        mask += 1u64
+    }
+    true
+}
+
+priv fn fuzz_verify_ok_plan(
+    idx: RecipeIndex,
+    tags: TagStore,
+    n_items: u64,
+    init_avail: [i64],
+    pure_cat: [bool],
+    plan: CraftPlan,
+    target: u64,
+    want: i64,
+    is_fresh: bool,
+) {
+    assert plan.err_code == CRAFT_OK
+    assert plan.missing.len() == 0u64
+
+    let free: Vec<i64> = Vec.with_capacity<i64>(n_items)
+    let buf: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+    let pending: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+    let i: u64 = 0u64
+    while i < n_items {
+        free.push(init_avail[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < plan.reserved_base.len() {
+        let rk: u64 = plan.reserved_base[i].0
+        let rv: i64 = plan.reserved_base[i].1
+        assert rk < n_items && rv > 0i64 && rv <= free[rk]
+        assert !pure_cat[rk]
+        free[rk] -= rv
+        buf[rk] += rv
+        i += 1u64
+    }
+
+    let expected_energy: i64 = 0i64
+    let si: u64 = 0u64
+    while si < plan.steps.len() {
+        let stp: CraftStep = plan.steps[si]
+        assert stp.count > 0i64
+        assert stp.recipe_idx.to_u64() < idx.recipes.len()
+        let r: RecipeDef = idx.recipes[stp.recipe_idx.to_u64()]
+        assert stp.recipe_id == r.id
+        assert stp.is_processing == is_processing_kind(r.kind)
+
+        // Coalesce recipe ingredients matching solver contract (max for identical reusable, sum for consumed).
+        let ck_key: Vec<u64> = Vec.new<u64>()
+        let ck_tag: Vec<bool> = Vec.new<bool>()
+        let ck_meta: Vec<bool> = Vec.new<bool>()
+        let ck_reu: Vec<bool> = Vec.new<bool>()
+        let ck_cnt: Vec<i64> = Vec.new<i64>()
+        let ii: u64 = r.in_off.to_u64()
+        let i_hi: u64 = ii + r.in_len.to_u64()
+        while ii < i_hi {
+            let ing: Ingredient = idx.ingredients[ii]
+            assert ing.count >= 0i64
+            if ing.count > 0i64 {
+                let found: u64 = ck_key.len()
+                let ci: u64 = 0u64
+                while ci < ck_key.len() {
+                    if ck_key[ci] == ing.key_or_tag
+                        && ck_tag[ci] == ing.is_tag
+                        && ck_meta[ci] == ing.match_meta
+                        && ck_reu[ci] == ing.reusable
+                    {
+                        found = ci
+                        break
+                    }
+                    ci += 1u64
+                }
+                if found < ck_key.len() {
+                    if ing.reusable {
+                        if ing.count > ck_cnt[found] {
+                            ck_cnt[found] = ing.count
+                        }
+                    } else {
+                        let .Some(sv) = fuzz_checked_add_i64(ck_cnt[found], ing.count) else {
+                            assert false
+                            return
+                        }
+                        ck_cnt[found] = sv
+                    }
+                } else {
+                    ck_key.push(ing.key_or_tag)
+                    ck_tag.push(ing.is_tag)
+                    ck_meta.push(ing.match_meta)
+                    ck_reu.push(ing.reusable)
+                    ck_cnt.push(ing.count)
+                }
+            }
+            ii += 1u64
+        }
+
+        // Validate step_inputs strictly sorted, deduped, positive, and within bounds.
+        let in_lo: u64 = stp.in_off.to_u64()
+        let in_hi: u64 = in_lo + stp.in_len.to_u64()
+        assert in_hi <= plan.step_inputs.len()
+        let rem_ins: Vec<u64> = Vec.filled<u64>(n_items, 0u64)
+        let rem_ins_total: i64 = 0i64
+        let pi: u64 = in_lo
+        while pi < in_hi {
+            let ek: u64 = plan.step_inputs[pi].0
+            let ev: i64 = plan.step_inputs[pi].1
+            assert ek < n_items && ev > 0i64
+            if pi > in_lo {
+                assert plan.step_inputs[pi - 1u64].0 < ek
+            }
+            assert buf[ek] >= ev
+            buf[ek] -= ev
+            rem_ins[ek] += ev.to_u64()
+            let .Some(nt) = fuzz_checked_add_i64(rem_ins_total, ev) else {
+                assert false
+                return
+            }
+            rem_ins_total = nt
+            pi += 1u64
+        }
+
+        // Subtract direct consumed ingredients from rem_ins; collect tag consumed & catalysts.
+        let tcons_ids: Vec<u64> = Vec.new<u64>()
+        let tcons_reqs: Vec<i64> = Vec.new<i64>()
+        let tcons_total: i64 = 0i64
+        let tcat_ids: Vec<u64> = Vec.new<u64>()
+        let tcat_reqs: Vec<i64> = Vec.new<i64>()
+        let cat_pool: Vec<u64> = Vec.with_capacity<u64>(n_items)
+        let ki: u64 = 0u64
+        while ki < n_items {
+            cat_pool.push(free[ki].to_u64() + buf[ki].to_u64())
+            ki += 1u64
+        }
+        let ci: u64 = 0u64
+        while ci < ck_key.len() {
+            let k: u64 = ck_key[ci]
+            let cnt: i64 = ck_cnt[ci]
+            if ck_reu[ci] {
+                if ck_tag[ci] {
+                    tcat_ids.push(k)
+                    tcat_reqs.push(cnt)
+                } else {
+                    assert k < n_items && cat_pool[k] >= cnt.to_u64()
+                    cat_pool[k] -= cnt.to_u64()
+                }
+            } else {
+                let .Some(req) = fuzz_checked_mul_i64(cnt, stp.count) else {
+                    assert false
+                    return
+                }
+                if ck_tag[ci] {
+                    tcons_ids.push(k)
+                    tcons_reqs.push(req)
+                    let .Some(nt) = fuzz_checked_add_i64(tcons_total, req) else {
+                        assert false
+                        return
+                    }
+                    tcons_total = nt
+                } else {
+                    assert k < n_items && rem_ins[k] >= req.to_u64()
+                    rem_ins[k] -= req.to_u64()
+                    rem_ins_total -= req
+                }
+            }
+            ci += 1u64
+        }
+        assert rem_ins_total == tcons_total
+        assert fuzz_hall_check(tags, tcons_ids.view_of(), tcons_reqs.view_of(), rem_ins.view_of())
+        assert fuzz_hall_check(tags, tcat_ids.view_of(), tcat_reqs.view_of(), cat_pool.view_of())
+
+        // Add guaranteed outputs strictly without overflow.
+        let oi: u64 = r.out_off.to_u64()
+        let o_hi: u64 = oi + r.out_len.to_u64()
+        while oi < o_hi {
+            let o: Output = idx.outputs[oi]
+            if o.chance_bps == CHANCE_FULL_BPS && o.count > 0i64 {
+                assert o.key < n_items
+                let .Some(prod) = fuzz_checked_mul_i64(o.count, stp.count) else {
+                    assert false
+                    return
+                }
+                let .Some(nb) = fuzz_checked_add_i64(buf[o.key], prod) else {
+                    assert false
+                    return
+                }
+                buf[o.key] = nb
+                if stp.is_processing {
+                    let .Some(np) = fuzz_checked_add_i64(pending[o.key], prod) else {
+                        assert false
+                        return
+                    }
+                    pending[o.key] = np
+                }
+            }
+            oi += 1u64
+        }
+        if r.energy_cost > 0i64 {
+            expected_energy = sat_add_i64(expected_energy, sat_mul_i64(r.energy_cost, stp.count))
+        }
+        si += 1u64
+    }
+
+    assert expected_energy == plan.total_energy
+    assert buf[target] >= want
+    if is_fresh {
+        // When crafting fresh, at least `want` units of `target` came from crafting (or target was produced net).
+        assert plan.steps.len() > 0u64
+    }
+
+    // Pure catalysts remain completely untouched.
+    i = 0u64
+    while i < n_items {
+        if pure_cat[i] {
+            assert free[i] == init_avail[i]
+        }
+        i += 1u64
+    }
+
+    // Full CraftTask parity (including async processing delivery & adversarial on_item_arrived args).
+    let task: CraftTask = CraftTask.from_plan(plan, target, want)
+    assert CraftTask.start(mut task)
+    assert !CraftTask.start(mut task)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let guard: u64 = 0u64
+    while task.state == TaskState.Running && guard < plan.steps.len() + 4u64 {
+        let _: u32 = CraftTask.step(mut task, idx, mut disp)
+        if task.state == TaskState.Running {
+            assert task.pending_outputs.len() > 0u64
+            let pk: u64 = task.pending_outputs[0u64].0
+            let pv: i64 = task.pending_outputs[0u64].1
+            assert CraftTask.on_item_arrived(mut task, pk, 0i64) == 0i64
+            assert CraftTask.on_item_arrived(mut task, pk, -5i64) == 0i64
+            assert CraftTask.on_item_arrived(mut task, pk, TEST_I64_MIN) == 0i64
+            let offer: i64 = if pv < I64_MAX - 7i64 { pv + 7i64 } else { I64_MAX }
+            let acc: i64 = CraftTask.on_item_arrived(mut task, pk, offer)
+            assert acc == pv
+        }
+        guard += 1u64
+    }
+    assert task.state == TaskState.Completed
+    assert CraftTask.pending_total(task) == 0i64
+    assert CraftTask.on_item_arrived(mut task, target, 1i64) == 0i64
+    let outs: Vec<(u64, i64)> = CraftTask.take_outputs(mut task)
+    assert CraftTask.take_outputs(mut task).len() == 0u64
+    assert CraftTask.cancel(mut task).len() == 0u64
+    let out_arr: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+    i = 0u64
+    while i < outs.len() {
+        assert outs[i].0 < n_items && outs[i].1 > 0i64
+        if i > 0u64 {
+            assert outs[i - 1u64].0 < outs[i].0
+        }
+        out_arr[outs[i].0] = outs[i].1
+        i += 1u64
+    }
+    i = 0u64
+    while i < n_items {
+        assert out_arr[i] == buf[i]
+        i += 1u64
+    }
+
+    // Cancel check on Pending task refunds exact reserved_base without duplication.
+    let task_c: CraftTask = CraftTask.from_plan(plan, target, want)
+    let refund: Vec<(u64, i64)> = CraftTask.cancel(mut task_c)
+    assert task_c.state == TaskState.Cancelled
+    assert refund.len() == plan.reserved_base.len()
+    i = 0u64
+    while i < refund.len() {
+        assert refund[i].0 == plan.reserved_base[i].0
+        assert refund[i].1 == plan.reserved_base[i].1
+        i += 1u64
+    }
+    assert CraftTask.cancel(mut task_c).len() == 0u64
+}
+
+test "craft_adversarial_fuzz_256_seeded" {
+    let seed: u64 = MARROW_SEED
+    let ok_count: u64 = 0u64
+    let missing_count: u64 = 0u64
+    let cycle_count: u64 = 0u64
+    let overflow_count: u64 = 0u64
+    let invalid_count: u64 = 0u64
+    let budget_count: u64 = 0u64
+
+    let c: u64 = 0u64
+    while c < 256u64 {
+        let extreme_mode: bool = (c % 4u64) == 0u64
+        let n_items: u64 = 4u64 + rng_range(mut seed, 7u64)
+        let n_tags: u64 = 1u64 + rng_range(mut seed, 3u64)
+        let t_base: u64 = 1000u64
+
+        let tags: TagStore = TagStore.new()
+        let ti: u64 = 0u64
+        while ti < n_tags {
+            let tid: u64 = t_base + ti
+            if rng_range(mut seed, 5u64) != 0u64 {
+                TagStore.add_tag(mut tags, tid)
+            }
+            let mc: u64 = rng_range(mut seed, 4u64)
+            let m: u64 = 0u64
+            while m < mc {
+                TagStore.add_member(mut tags, tid, rng_range(mut seed, n_items))
+                m += 1u64
+            }
+            if rng_range(mut seed, 2u64) == 0u64 {
+                // Includes self-loops, mutual cycles, and dangling child tags.
+                TagStore.add_subtag(mut tags, tid, t_base + rng_range(mut seed, n_tags + 1u64))
+            }
+            ti += 1u64
+        }
+        TagStore.build(mut tags)
+
+        let idx: RecipeIndex = RecipeIndex.new()
+        let ever_consumed: Vec<bool> = Vec.filled<bool>(n_items, false)
+        let ever_catalyst: Vec<bool> = Vec.filled<bool>(n_items, false)
+        let n_rec: u64 = rng_range(mut seed, 14u64)
+        let ri: u64 = 0u64
+        while ri < n_rec {
+            let n_in: u64 = rng_range(mut seed, 4u64)
+            let ins: Vec<Ingredient> = Vec.with_capacity<Ingredient>(n_in)
+            let ii: u64 = 0u64
+            while ii < n_in {
+                let is_t: bool = rng_range(mut seed, 4u64) == 0u64
+                let is_r: bool = rng_range(mut seed, 3u64) == 0u64
+                let mm: bool = rng_range(mut seed, 5u64) == 0u64
+                let kot: u64 = if is_t {
+                    t_base + rng_range(mut seed, n_tags + 1u64)
+                } else {
+                    rng_range(mut seed, n_items)
+                }
+                let cnt: i64 = fuzz_pick_adversarial_qty(mut seed, extreme_mode, extreme_mode)
+                ins.push(Ingredient {
+                    key_or_tag: kot
+                    is_tag: is_t
+                    match_meta: mm
+                    reusable: is_r
+                    count: cnt
+                })
+                ii += 1u64
+            }
+            let n_out: u64 = 1u64 + rng_range(mut seed, 3u64)
+            let outs: Vec<Output> = Vec.with_capacity<Output>(n_out)
+            let oi: u64 = 0u64
+            while oi < n_out {
+                let ok_key: u64 = if oi == 0u64 && rng_range(mut seed, 5u64) == 0u64 && n_in > 0u64 && !ins[0u64].is_tag {
+                    // Explicit self-referential recipe bias.
+                    ins[0u64].key_or_tag
+                } else {
+                    rng_range(mut seed, n_items)
+                }
+                let ocnt: i64 = fuzz_pick_adversarial_qty(mut seed, extreme_mode, extreme_mode)
+                let br: u64 = rng_range(mut seed, 6u64)
+                let bps: u16 = if br <= 2u64 {
+                    CHANCE_FULL_BPS
+                } else if br == 3u64 {
+                    0u16
+                } else if br == 4u64 {
+                    5000u16
+                } else {
+                    10001u16
+                }
+                outs.push(Output.chance(ok_key, ocnt, bps))
+                oi += 1u64
+            }
+            // Track consumed vs catalyst for valid (non-negative-input) recipes.
+            let has_neg_in: bool = false
+            ii = 0u64
+            while ii < ins.len() {
+                if ins[ii].count < 0i64 {
+                    has_neg_in = true
+                    break
+                }
+                ii += 1u64
+            }
+            if !has_neg_in {
+                ii = 0u64
+                while ii < ins.len() {
+                    let ig: Ingredient = ins[ii]
+                    if ig.count > 0i64 {
+                        if ig.is_tag {
+                            let (tl, th): (u32, u32) = TagStore.members_range(tags, ig.key_or_tag)
+                            let mi: u64 = tl.to_u64()
+                            while mi < th.to_u64() {
+                                let mk: u64 = tags.members[mi]
+                                if mk < n_items {
+                                    if ig.reusable { ever_catalyst[mk] = true } else { ever_consumed[mk] = true }
+                                }
+                                mi += 1u64
+                            }
+                        } else if ig.key_or_tag < n_items {
+                            if ig.reusable { ever_catalyst[ig.key_or_tag] = true } else { ever_consumed[ig.key_or_tag] = true }
+                        }
+                    }
+                    ii += 1u64
+                }
+            }
+            let pr: u64 = rng_range(mut seed, 7u64)
+            let prio: i16 = if pr == 0u64 {
+                -32768i16
+            } else if pr == 1u64 {
+                32767i16
+            } else {
+                (pr.to_i64() - 4i64).to_i16()
+            }
+            let er: u64 = rng_range(mut seed, 5u64)
+            let energy: i64 = if er == 0u64 {
+                0i64
+            } else if er == 1u64 {
+                -10i64
+            } else if er == 2u64 {
+                I64_MAX
+            } else {
+                (er * 7u64).to_i64()
+            }
+            let kind: RecipeKind = if rng_range(mut seed, 3u64) == 0u64 {
+                RecipeKind.Processing
+            } else if rng_range(mut seed, 2u64) == 0u64 {
+                RecipeKind.Shaped
+            } else {
+                RecipeKind.Custom
+            }
+            let rid: u32 = if rng_range(mut seed, 6u64) == 0u64 { 1u32 } else { (ri + 1u64).to_u32() }
+            let _: u32 = RecipeIndex.add_recipe(
+                mut idx, rid, kind, (ri % 3u64).to_u32(), 5u32, energy, prio,
+                ins.view_of(), outs.view_of(), "rec_${c}_${ri}",
+            )
+            ri += 1u64
+        }
+        RecipeIndex.build(mut idx)
+
+        let pure_cat: Vec<bool> = Vec.filled<bool>(n_items, false)
+        let ai: u64 = 0u64
+        while ai < n_items {
+            pure_cat[ai] = ever_catalyst[ai] && !ever_consumed[ai]
+            ai += 1u64
+        }
+
+        let avail_vec: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+        let init_avail: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+        let avail_overflow: bool = false
+        let n_av: u64 = rng_range(mut seed, n_items + 3u64)
+        ai = 0u64
+        while ai < n_av {
+            let ak: u64 = rng_range(mut seed, n_items)
+            let av: i64 = fuzz_pick_adversarial_qty(mut seed, extreme_mode, true)
+            avail_vec.push((ak, av))
+            if av > 0i64 && !avail_overflow {
+                match fuzz_checked_add_i64(init_avail[ak], av) {
+                    .Some(nv) => init_avail[ak] = nv
+                    .None => avail_overflow = true
+                }
+            }
+            ai += 1u64
+        }
+
+        let target: u64 = rng_range(mut seed, n_items)
+        // `plan` reserves `target` directly at root when in stock, so don't treat `target` as pure_cat there.
+        let is_fresh: bool = rng_range(mut seed, 2u64) == 0u64
+        if !is_fresh {
+            pure_cat[target] = false
+        }
+        let want: i64 = fuzz_pick_adversarial_qty(mut seed, extreme_mode, true)
+        let br: u64 = rng_range(mut seed, 5u64)
+        let budget: u32 = if br == 0u64 {
+            0u32
+        } else if br == 1u64 {
+            4u32
+        } else if br == 2u64 {
+            64u32
+        } else if br == 3u64 {
+            512u32
+        } else {
+            4096u32
+        }
+        let solver: AutocraftSolver = AutocraftSolver.new(budget)
+        let p1: CraftPlan = if is_fresh {
+            AutocraftSolver.plan_craft(solver, idx, tags, avail_vec.view_of(), target, want)
+        } else {
+            AutocraftSolver.plan(solver, idx, tags, avail_vec.view_of(), target, want)
+        }
+        let p2: CraftPlan = if is_fresh {
+            AutocraftSolver.plan_craft(solver, idx, tags, avail_vec.view_of(), target, want)
+        } else {
+            AutocraftSolver.plan(solver, idx, tags, avail_vec.view_of(), target, want)
+        }
+        fuzz_assert_plans_equal(p1, p2)
+
+        assert p1.nodes_visited <= budget
+        assert p1.total_energy >= 0i64
+        let pi: u64 = 0u64
+        while pi < p1.reserved_base.len() {
+            assert p1.reserved_base[pi].1 > 0i64
+            if pi > 0u64 {
+                assert p1.reserved_base[pi - 1u64].0 < p1.reserved_base[pi].0
+            }
+            if !avail_overflow {
+                assert p1.reserved_base[pi].0 < n_items
+                assert p1.reserved_base[pi].1 <= init_avail[p1.reserved_base[pi].0]
+            }
+            pi += 1u64
+        }
+        pi = 0u64
+        while pi < p1.missing.len() {
+            assert p1.missing[pi].1 > 0i64
+            if pi > 0u64 {
+                assert p1.missing[pi - 1u64].0 < p1.missing[pi].0
+            }
+            pi += 1u64
+        }
+
+        if want < 0i64 {
+            assert !p1.ok && p1.err_code == CRAFT_ERR_INVALID
+            invalid_count += 1u64
+        } else if want == 0i64 {
+            assert p1.ok && p1.err_code == CRAFT_OK && p1.steps.len() == 0u64
+            ok_count += 1u64
+        } else if avail_overflow {
+            assert !p1.ok && p1.err_code == CRAFT_ERR_OVERFLOW
+            overflow_count += 1u64
+        } else if p1.ok {
+            ok_count += 1u64
+            fuzz_verify_ok_plan(
+                idx, tags, n_items, init_avail.view_of(), pure_cat.view_of(), p1, target, want, is_fresh,
+            )
+        } else {
+            assert p1.err_code != CRAFT_OK
+            if p1.err_code == CRAFT_ERR_MISSING {
+                missing_count += 1u64
+            } else if p1.err_code == CRAFT_ERR_CYCLE {
+                cycle_count += 1u64
+            } else if p1.err_code == CRAFT_ERR_OVERFLOW {
+                overflow_count += 1u64
+            } else if p1.err_code == CRAFT_ERR_BUDGET {
+                budget_count += 1u64
+            } else {
+                assert false
+            }
+        }
+
+        // Also fuzz EmcSolver determinism and strict invariants on every 4th graph.
+        if (c % 4u64) == 0u64 {
+            let e1: EmcSolver = EmcSolver.new()
+            let e2: EmcSolver = EmcSolver.new()
+            let ek: u64 = 0u64
+            while ek < n_items {
+                let bv: i64 = fuzz_pick_adversarial_qty(mut seed, true, true)
+                EmcSolver.set_base_value(mut e1, ek, bv)
+                EmcSolver.set_base_value(mut e2, ek, bv)
+                ek += 1u64
+            }
+            let it1: u32 = EmcSolver.solve_with_tags(mut e1, idx, tags, 16u32)
+            let it2: u32 = EmcSolver.solve_with_tags(mut e2, idx, tags, 16u32)
+            assert it1 == it2 && it1 <= 16u32
+            assert e1.keys.len() == e2.keys.len()
+            let ei: u64 = 0u64
+            while ei < e1.keys.len() {
+                assert e1.keys[ei] == e2.keys[ei]
+                assert e1.values[ei] == e2.values[ei] && e1.values[ei] > 0i64
+                if ei > 0u64 {
+                    assert e1.keys[ei - 1u64] < e1.keys[ei]
+                }
+                ei += 1u64
+            }
+        }
+        c += 1u64
+    }
+    assert ok_count > 0u64 && missing_count > 0u64 && overflow_count > 0u64
+    assert invalid_count > 0u64 && budget_count > 0u64 && cycle_count > 0u64
+}
+
+priv fn fuzz_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn fuzz_contains_ci(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hl: u64 = hb.len()
+    let nl: u64 = nb.len()
+    if nl == 0u64 {
+        return true
+    }
+    if hl < nl {
+        return false
+    }
+    let last: u64 = hl - nl
+    let i: u64 = 0u64
+    while i <= last {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < nl {
+            if fuzz_ascii_lower(hb[i + j]) != fuzz_ascii_lower(nb[j]) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "craft_adversarial_regressions_deep_dag_and_trigram" {
+    let tags: TagStore = TagStore.new()
+    let t_tools: u64 = 700u64
+    let hammer: u64 = 1u64
+    let wrench: u64 = 2u64
+    let raw: u64 = 3u64
+    let item_x: u64 = 4u64
+    let item_a: u64 = 5u64
+    let item_b: u64 = 6u64
+    let item_c: u64 = 7u64
+    let item_d: u64 = 8u64
+    TagStore.add_member(mut tags, t_tools, hammer)
+    TagStore.add_member(mut tags, t_tools, wrench)
+    TagStore.build(mut tags)
+
+    // Regression 1: buffered I64_MAX overflow when partial stock + over-produced craft exceeds I64_MAX.
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shaped,
+        [Ingredient.item(raw, 1i64)], [Output.guaranteed(item_x, 4i64)], "quad_x",
+    )
+    // Regression 2: unreached overflowing sub-recipe on already-stocked intermediate `item_b`.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shaped,
+        [Ingredient.item(item_b, 1i64)], [Output.guaranteed(item_a, 1i64)], "b_to_a",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 3u32, RecipeKind.Shaped,
+        [Ingredient.item(raw, I64_MAX), Ingredient.item(raw, 1i64)],
+        [Output.guaranteed(item_b, 1i64)], "ov_in_b",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 4u32, RecipeKind.Shaped,
+        [Ingredient.item(item_d, 1i64)], [Output.guaranteed(item_c, 1i64)], "d_to_c",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 5u32, RecipeKind.Shaped,
+        [Ingredient.item(raw, 1i64)],
+        [Output.guaranteed(item_d, I64_MAX), Output.guaranteed(item_d, 1i64)], "ov_out_d",
+    )
+    // Regression 3: intermediate buffer overflow on multi-step chain (`B` near I64_MAX + craft 10 B -> C).
+    let mid_b: u64 = 9u64
+    let top_c: u64 = 10u64
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 6u32, RecipeKind.Shaped,
+        [Ingredient.item(raw, 1i64)], [Output.guaranteed(mid_b, 10i64)], "mk_mid_b",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 7u32, RecipeKind.Shaped,
+        [Ingredient.item(mid_b, 1i64)], [Output.guaranteed(top_c, 1i64)], "mk_top_c",
+    )
+    // Nested 4-level catalyst borrow & return + self-copying catalyst recipe.
+    let l1: u64 = 11u64
+    let l2: u64 = 12u64
+    let l3: u64 = 13u64
+    let l4: u64 = 14u64
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 8u32, RecipeKind.Shaped,
+        [Ingredient.catalyst(hammer, 1i64), Ingredient.item(raw, 1i64)], [Output.guaranteed(l1, 1i64)], "l1",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 9u32, RecipeKind.Shaped,
+        [Ingredient.catalyst(hammer, 1i64), Ingredient.item(l1, 1i64)], [Output.guaranteed(l2, 1i64)], "l2",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 10u32, RecipeKind.Shaped,
+        [Ingredient.tag_catalyst(t_tools, 1i64), Ingredient.item(l2, 1i64)], [Output.guaranteed(l3, 1i64)], "l3",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 11u32, RecipeKind.Shaped,
+        [Ingredient.catalyst(hammer, 1i64), Ingredient.item(l3, 1i64)], [Output.guaranteed(l4, 1i64)], "l4",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 12u32, RecipeKind.Shaped,
+        [Ingredient.catalyst(hammer, 1i64), Ingredient.item(raw, 2i64)], [Output.guaranteed(hammer, 1i64)], "copy_h",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+
+    // (I64_MAX - 2) + 4 = I64_MAX + 2 must return CRAFT_ERR_OVERFLOW instead of silently losing 2 units.
+    let p_ov1: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(raw, 1i64), (item_x, I64_MAX - 2i64)], item_x, I64_MAX,
+    )
+    assert !p_ov1.ok && p_ov1.err_code == CRAFT_ERR_OVERFLOW
+
+    // Exact boundary (I64_MAX - 4) + 4 = I64_MAX must still succeed cleanly.
+    let p_exact: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(raw, 1i64), (item_x, I64_MAX - 4i64)], item_x, I64_MAX,
+    )
+    assert p_exact.ok && p_exact.err_code == CRAFT_OK
+    let t_exact: CraftTask = CraftTask.from_plan(p_exact, item_x, I64_MAX)
+    assert CraftTask.start(mut t_exact)
+    let d_exact: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let _: u32 = CraftTask.step(mut t_exact, idx, mut d_exact)
+    assert t_exact.state == TaskState.Completed && CraftTask.buffer_of(t_exact, item_x) == I64_MAX
+
+    // Unreached overflowing sub-recipe on stocked intermediate succeeds; when unstocked, returns OVERFLOW.
+    let p_a_ok: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(item_b, 1i64)], item_a, 1i64)
+    assert p_a_ok.ok && CraftPlan.reserved_of(p_a_ok, item_b) == 1i64
+    let p_a_ov: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [], item_a, 1i64)
+    assert !p_a_ov.ok && p_a_ov.err_code == CRAFT_ERR_OVERFLOW
+
+    let p_c_ok: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(item_d, 1i64)], item_c, 1i64)
+    assert p_c_ok.ok && CraftPlan.reserved_of(p_c_ok, item_d) == 1i64
+    let p_c_ov: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [], item_c, 1i64)
+    assert !p_c_ov.ok && p_c_ov.err_code == CRAFT_ERR_OVERFLOW
+
+    // Intermediate buffer overflow (I64_MAX - 1) + 10 > I64_MAX returns CRAFT_ERR_OVERFLOW.
+    let p_mid_ov: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(mid_b, I64_MAX - 1i64), (raw, 1i64)], top_c, I64_MAX,
+    )
+    assert !p_mid_ov.ok && p_mid_ov.err_code == CRAFT_ERR_OVERFLOW
+
+    // 4-level nested catalyst borrow & return uses 1 hammer across all 4 tiers.
+    let p_l4: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(hammer, 1i64), (raw, 1i64)], l4, 1i64)
+    assert p_l4.ok && CraftPlan.reserved_of(p_l4, hammer) == 0i64 && CraftPlan.reserved_of(p_l4, raw) == 1i64
+    let p_copy: CraftPlan = AutocraftSolver.plan_craft(solver, idx, tags, [(hammer, 1i64), (raw, 2i64)], hammer, 1i64)
+    assert p_copy.ok && CraftPlan.reserved_of(p_copy, hammer) == 0i64 && CraftPlan.reserved_of(p_copy, raw) == 2i64
+
+    // Malformed manually-constructed CraftPlan: duplicate step_inputs, OOB indices, negative count.
+    let dup_steps: Vec<CraftStep> = Vec.new<CraftStep>()
+    dup_steps.push(CraftStep {
+        recipe_idx: 0u32, recipe_id: 1u32, output_key: item_x,
+        count: 1i64, is_processing: false, in_off: 0u32, in_len: 2u16,
+    })
+    let dup_ins: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    dup_ins.push((raw, 5i64))
+    dup_ins.push((raw, 5i64))
+    let dup_res: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    dup_res.push((raw, 5i64))
+    let dup_plan: CraftPlan = CraftPlan {
+        ok: true, err_code: CRAFT_OK, steps: move dup_steps, step_inputs: move dup_ins,
+        missing: Vec.new<(u64, i64)>(), reserved_base: move dup_res, total_energy: 0i64, nodes_visited: 0u32,
+    }
+    let dup_task: CraftTask = CraftTask.from_plan(dup_plan, item_x, 1i64)
+    assert CraftTask.start(mut dup_task)
+    assert CraftTask.step(mut dup_task, idx, mut d_exact) == 0u32
+    assert CraftTask.buffer_of(dup_task, raw) == 5i64
+
+    let oob_steps: Vec<CraftStep> = Vec.new<CraftStep>()
+    oob_steps.push(CraftStep {
+        recipe_idx: 999u32, recipe_id: 1u32, output_key: item_x,
+        count: 1i64, is_processing: false, in_off: 0u32, in_len: 0u16,
+    })
+    oob_steps.push(CraftStep {
+        recipe_idx: 0u32, recipe_id: 1u32, output_key: item_x,
+        count: 1i64, is_processing: false, in_off: 0u32, in_len: 5u16,
+    })
+    oob_steps.push(CraftStep {
+        recipe_idx: 0u32, recipe_id: 1u32, output_key: item_x,
+        count: -1i64, is_processing: false, in_off: 0u32, in_len: 0u16,
+    })
+    let oob_plan: CraftPlan = CraftPlan {
+        ok: true, err_code: CRAFT_OK, steps: move oob_steps, step_inputs: Vec.new<(u64, i64)>(),
+        missing: Vec.new<(u64, i64)>(), reserved_base: Vec.new<(u64, i64)>(), total_energy: 0i64, nodes_visited: 0u32,
+    }
+    let oob_task: CraftTask = CraftTask.from_plan(oob_plan, item_x, 1i64)
+    assert CraftTask.start(mut oob_task)
+    assert CraftTask.step(mut oob_task, idx, mut d_exact) == 0u32
+    assert oob_task.state == TaskState.Running
+
+    // Deep 64-tier linear chain + 40-tier diamond DAG (exponent 2^40, fits in i64).
+    let deep: RecipeIndex = RecipeIndex.new()
+    let lv: u64 = 1u64
+    while lv <= 64u64 {
+        let _: u32 = RecipeIndex.add_simple(
+            mut deep, lv.to_u32(), RecipeKind.Shaped,
+            [Ingredient.item(lv - 1u64, 1i64)], [Output.guaranteed(lv, 1i64)], "chain_${lv}",
+        )
+        lv += 1u64
+    }
+    // 40-tier diamond at base 1000..1040.
+    lv = 1u64
+    while lv <= 40u64 {
+        let _: u32 = RecipeIndex.add_simple(
+            mut deep, (1000u64 + lv).to_u32(), RecipeKind.Shaped,
+            [Ingredient.item(1000u64 + lv - 1u64, 2i64)], [Output.guaranteed(1000u64 + lv, 1i64)], "dia_${lv}",
+        )
+        lv += 1u64
+    }
+    // 64-tier diamond at base 2000..2064 overflows i64 cleanly (2^64 > I64_MAX).
+    lv = 1u64
+    while lv <= 64u64 {
+        let _: u32 = RecipeIndex.add_simple(
+            mut deep, (2000u64 + lv).to_u32(), RecipeKind.Shaped,
+            [Ingredient.item(2000u64 + lv - 1u64, 2i64)], [Output.guaranteed(2000u64 + lv, 1i64)], "dia_ov_${lv}",
+        )
+        lv += 1u64
+    }
+    RecipeIndex.build(mut deep)
+    let p_ch: CraftPlan = AutocraftSolver.plan(solver, deep, tags, [(0u64, 3i64)], 64u64, 3i64)
+    assert p_ch.ok && p_ch.steps.len() == 64u64 && CraftPlan.reserved_of(p_ch, 0u64) == 3i64
+    let need_d40: i64 = 1i64 << 40i64
+    let p_d40: CraftPlan = AutocraftSolver.plan(solver, deep, tags, [(1000u64, need_d40)], 1040u64, 1i64)
+    assert p_d40.ok && p_d40.steps.len() == 40u64 && CraftPlan.reserved_of(p_d40, 1000u64) == need_d40
+    let p_d64: CraftPlan = AutocraftSolver.plan(solver, deep, tags, [(2000u64, I64_MAX)], 2064u64, 1i64)
+    assert !p_d64.ok && p_d64.err_code == CRAFT_ERR_OVERFLOW
+
+    // TrigramIndex search edge cases through RecipeIndex.search vs linear oracle (256 queries).
+    let sidx: RecipeIndex = RecipeIndex.new()
+    let sout: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    sout.push(99u32)
+    assert RecipeIndex.search(sidx, "", mut sout) == 0u32 && sout.len() == 0u64
+    let names: [str; 16] = [
+        "", "a", "ab", "abc", "AAAA", "banana", "abc_bcd_cde", "Iron_Ingot",
+        "iron_ingot", "COPPER_GEAR_99", "gold-plate", "mekanism:alloy_infused",
+        "caf\u{00E9}_latte", "CAF\u{00C9}_BREW", "fire_\u{706B}_core", "ab_cd_ef",
+    ]
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let _: u32 = RecipeIndex.add_simple(
+            mut sidx, ni.to_u32(), RecipeKind.Shaped,
+            [Ingredient.item(1u64, 1i64)], [Output.guaranteed(2u64 + ni, 1i64)], names[ni],
+        )
+        ni += 1u64
+    }
+    // Before build(), search_index is still empty.
+    assert RecipeIndex.search(sidx, "iron", mut sout) == 0u32
+    RecipeIndex.build(mut sidx)
+    let queries: [str; 16] = [
+        "", "a", "AB", "abc", "aaa", "aaaa", "aaaaa", "ANA",
+        "abcde", "IRON_INGOT", "alloy", "caf\u{00E9}", "CAF\u{00C9}",
+        "\u{706B}", "zzzz_missing", "ab_cd_ef_extra",
+    ]
+    let seed: u64 = MARROW_SEED ^ 0x54524947u64
+    let qi: u64 = 0u64
+    while qi < 256u64 {
+        let q: str = queries[rng_range(mut seed, queries.len())]
+        sout.clear()
+        sout.push(12345u32)
+        let got_n: u32 = RecipeIndex.search(sidx, q, mut sout)
+        assert got_n.to_u64() == sout.len()
+        let oracle: Vec<u32> = Vec.new<u32>()
+        let ei: u64 = 0u64
+        while ei < names.len() {
+            if fuzz_contains_ci(names[ei], q) {
+                oracle.push(ei.to_u32())
+            }
+            ei += 1u64
+        }
+        assert sout.len() == oracle.len()
+        let k: u64 = 0u64
+        while k < sout.len() {
+            assert sout[k] == oracle[k]
+            k += 1u64
+        }
+        qi += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_craft_lookup_and_insert(
+    tags: TagStore,
+    idx: RecipeIndex,
+    mut ins_idx: RecipeIndex,
+    emc: EmcSolver,
+    plan: CraftPlan,
+    tag_id: u64,
+    in_key: u64,
+    out_key: u64,
+    ins_arr: [Ingredient],
+    out_arr: [Output],
+    mut tag_out: Vec<u64>,
+    mut rec_out: Vec<u32>,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < 32u32 {
+        if TagStore.contains_tag(tags, tag_id) { acc += 1u64 }
+        if TagStore.has(tags, tag_id, in_key) { acc += 1u64 }
+        let (mlo, mhi): (u32, u32) = TagStore.members_range(tags, tag_id)
+        if mhi > mlo { acc += TagStore.member_at(tags, mlo) & 1u64 }
+        acc += TagStore.tags_of_key(tags, in_key, mut tag_out).to_u64()
+        if RecipeIndex.find_by_id(idx, 1u32).is_some() { acc += 1u64 }
+        acc += RecipeIndex.recipes_producing(idx, out_key, mut rec_out).to_u64()
+        acc += RecipeIndex.recipes_using(idx, in_key, tags, mut rec_out).to_u64()
+        acc += RecipeIndex.recipes_for_machine(idx, 0u32, mut rec_out).to_u64()
+        acc += RecipeIndex.search(idx, "iron", mut rec_out).to_u64()
+        if EmcSolver.get(emc, out_key).is_some() { acc += 1u64 }
+        acc += CraftPlan.missing_of(plan, in_key).to_u64()
+        acc += CraftPlan.reserved_of(plan, in_key).to_u64()
+        let _: u32 = RecipeIndex.add_recipe(
+            mut ins_idx, i + 1u32, RecipeKind.Shaped, 0u32, 0u32, 0i64, 0i16,
+            ins_arr, out_arr, "iron_ingot",
+        )
+        i += 1u32
+    }
+    acc
+}
+
+test "craft_hot_path_zero_alloc_budget" {
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, 100u64, 1u64)
+    TagStore.add_member(mut tags, 100u64, 2u64)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shaped,
+        [Ingredient.item(1u64, 1i64)], [Output.guaranteed(10u64, 1i64)], "iron_ingot",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shaped,
+        [Ingredient.tag(100u64, 1i64)], [Output.guaranteed(11u64, 1i64)], "iron_plate",
+    )
+    RecipeIndex.build(mut idx)
+
+    let ins_idx: RecipeIndex = RecipeIndex.new()
+    ins_idx.recipes.reserve(64u64)
+    ins_idx.ingredients.reserve(64u64)
+    ins_idx.outputs.reserve(64u64)
+    ins_idx.names.reserve(64u64)
+
+    let emc: EmcSolver = EmcSolver.new()
+    EmcSolver.set_base_value(mut emc, 1u64, 8i64)
+    let _: u32 = EmcSolver.solve(mut emc, idx, 8u32)
+    let plan: CraftPlan = AutocraftSolver.plan(AutocraftSolver.default(), idx, tags, [(1u64, 2i64)], 10u64, 1i64)
+    let tag_out: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    let rec_out: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    let ins_arr: [Ingredient; 1] = [Ingredient.item(1u64, 1i64)]
+    let out_arr: [Output; 1] = [Output.guaranteed(10u64, 1i64)]
+    let acc: u64 = zero_alloc_craft_lookup_and_insert(
+        tags, idx, mut ins_idx, emc, plan, 100u64, 1u64, 10u64,
+        ins_arr, out_arr, mut tag_out, mut rec_out,
+    )
+    assert acc > 0u64
+    assert ins_idx.recipes.len() == 32u64
+}
+
+test "craft_adversarial_nested_catalyst_backtrack_256_seeded" {
+    let seed: u64 = MARROW_SEED ^ 0x43415441u64
+    let ok_cases: u64 = 0u64
+    let fail_cases: u64 = 0u64
+    let c: u64 = 0u64
+    while c < 256u64 {
+        let n_items: u64 = 8u64
+        let n_tags: u64 = 2u64
+        let t_base: u64 = 2000u64
+        let tags: TagStore = TagStore.new()
+        // Items 0, 1 are tool-like candidates in overlapping tags.
+        TagStore.add_member(mut tags, t_base, 0u64)
+        TagStore.add_member(mut tags, t_base, 1u64)
+        TagStore.add_member(mut tags, t_base + 1u64, 1u64)
+        TagStore.add_member(mut tags, t_base + 1u64, 2u64)
+        if rng_range(mut seed, 2u64) == 0u64 {
+            TagStore.add_subtag(mut tags, t_base + 1u64, t_base)
+        }
+        TagStore.build(mut tags)
+
+        let idx: RecipeIndex = RecipeIndex.new()
+        let rid: u32 = 1u32
+        // Optional recipes producing tools 0 and 1 from raw item 2.
+        if rng_range(mut seed, 2u64) == 0u64 {
+            let _: u32 = RecipeIndex.add_simple(
+                mut idx, rid, RecipeKind.Shaped,
+                [Ingredient.item(2u64, (1u64 + rng_range(mut seed, 2u64)).to_i64())],
+                [Output.guaranteed(0u64, 1i64)], "mk_t0",
+            )
+            rid += 1u32
+        }
+        if rng_range(mut seed, 2u64) == 0u64 {
+            let _: u32 = RecipeIndex.add_simple(
+                mut idx, rid, RecipeKind.Shaped,
+                [Ingredient.item(2u64, 1i64), Ingredient.catalyst(0u64, 1i64)],
+                [Output.guaranteed(1u64, 1i64)], "mk_t1",
+            )
+            rid += 1u32
+        }
+        // Build layered items 3..7 with 2 alternating recipes each and heavy catalyst mixing.
+        let target_k: u64 = 3u64
+        while target_k < n_items {
+            let alt: u64 = 0u64
+            while alt < 2u64 {
+                let ins: Vec<Ingredient> = Vec.new<Ingredient>()
+                let dep: u64 = rng_range(mut seed, target_k)
+                let cat_first: bool = rng_range(mut seed, 2u64) == 0u64
+                let cat_is_tag: bool = rng_range(mut seed, 2u64) == 0u64
+                let cat_ing: Ingredient = if cat_is_tag {
+                    Ingredient.tag_catalyst(t_base + rng_range(mut seed, n_tags), 1i64)
+                } else {
+                    Ingredient.catalyst(rng_range(mut seed, 2u64), 1i64)
+                }
+                let dep_ing: Ingredient = if rng_range(mut seed, 4u64) == 0u64 {
+                    Ingredient.tag(t_base + rng_range(mut seed, n_tags), 1i64)
+                } else {
+                    Ingredient.item(dep, (1u64 + rng_range(mut seed, 2u64)).to_i64())
+                }
+                if cat_first {
+                    ins.push(cat_ing)
+                    ins.push(dep_ing)
+                } else {
+                    ins.push(dep_ing)
+                    ins.push(cat_ing)
+                }
+                if rng_range(mut seed, 3u64) == 0u64 {
+                    ins.push(Ingredient.catalyst(rng_range(mut seed, 2u64), 1i64))
+                }
+                let outs: Vec<Output> = Vec.new<Output>()
+                outs.push(Output.guaranteed(target_k, (1u64 + rng_range(mut seed, 2u64)).to_i64()))
+                if rng_range(mut seed, 4u64) == 0u64 {
+                    outs.push(Output.guaranteed(rng_range(mut seed, 3u64), 1i64))
+                }
+                let prio: i16 = if alt == 0u64 { 10i16 } else { -10i16 }
+                let _: u32 = RecipeIndex.add_recipe(
+                    mut idx, rid, RecipeKind.Shaped, 0u32, 1u32, 3i64, prio,
+                    ins.view_of(), outs.view_of(), "lay_${target_k}_${alt}",
+                )
+                rid += 1u32
+                alt += 1u64
+            }
+            target_k += 1u64
+        }
+        // Optional near-I64_MAX stock on every 8th case.
+        let near_max: bool = (c % 8u64) == 0u64
+        RecipeIndex.build(mut idx)
+
+        let init_avail: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+        let avail_vec: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+        let ai: u64 = 0u64
+        while ai < n_items {
+            let v: i64 = if near_max && ai >= 5u64 && rng_range(mut seed, 2u64) == 0u64 {
+                I64_MAX - rng_range(mut seed, 6u64).to_i64()
+            } else {
+                rng_range(mut seed, 4u64).to_i64()
+            }
+            init_avail[ai] = v
+            if v > 0i64 {
+                avail_vec.push((ai, v))
+            }
+            ai += 1u64
+        }
+        let pure_cat: Vec<bool> = Vec.filled<bool>(n_items, false)
+        let tgt: u64 = 5u64 + rng_range(mut seed, 3u64)
+        let want: i64 = if near_max && rng_range(mut seed, 2u64) == 0u64 {
+            I64_MAX
+        } else {
+            (1u64 + rng_range(mut seed, 3u64)).to_i64()
+        }
+        let is_fresh: bool = rng_range(mut seed, 2u64) == 0u64
+        let solver: AutocraftSolver = AutocraftSolver.new(4096u32)
+        let p1: CraftPlan = if is_fresh {
+            AutocraftSolver.plan_craft(solver, idx, tags, avail_vec.view_of(), tgt, want)
+        } else {
+            AutocraftSolver.plan(solver, idx, tags, avail_vec.view_of(), tgt, want)
+        }
+        let p2: CraftPlan = if is_fresh {
+            AutocraftSolver.plan_craft(solver, idx, tags, avail_vec.view_of(), tgt, want)
+        } else {
+            AutocraftSolver.plan(solver, idx, tags, avail_vec.view_of(), tgt, want)
+        }
+        fuzz_assert_plans_equal(p1, p2)
+        if p1.ok {
+            ok_cases += 1u64
+            fuzz_verify_ok_plan(
+                idx, tags, n_items, init_avail.view_of(), pure_cat.view_of(), p1, tgt, want, is_fresh,
+            )
+        } else {
+            fail_cases += 1u64
+            assert p1.err_code != CRAFT_OK
+        }
+        c += 1u64
+    }
+    assert ok_cases > 0u64 && fail_cases > 0u64
+
+    // CraftTask.from_plan rejects negative target_count, negative reserved_base, and overflowing duplicate reserved_base.
+    let neg_res: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    neg_res.push((1u64, -1i64))
+    let p_neg_res: CraftPlan = CraftPlan {
+        ok: true, err_code: CRAFT_OK, steps: Vec.new<CraftStep>(), step_inputs: Vec.new<(u64, i64)>(),
+        missing: Vec.new<(u64, i64)>(), reserved_base: move neg_res, total_energy: 0i64, nodes_visited: 0u32,
+    }
+    assert CraftTask.from_plan(p_neg_res, 1u64, 1i64).state == TaskState.Failed
+
+    let ov_res: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    ov_res.push((1u64, I64_MAX))
+    ov_res.push((1u64, 1i64))
+    let p_ov_res: CraftPlan = CraftPlan {
+        ok: true, err_code: CRAFT_OK, steps: Vec.new<CraftStep>(), step_inputs: Vec.new<(u64, i64)>(),
+        missing: Vec.new<(u64, i64)>(), reserved_base: move ov_res, total_energy: 0i64, nodes_visited: 0u32,
+    }
+    assert CraftTask.from_plan(p_ov_res, 1u64, 1i64).state == TaskState.Failed
+
+    let p_ok_empty: CraftPlan = empty_plan(true, CRAFT_OK, 0u32)
+    assert CraftTask.from_plan(p_ok_empty, 1u64, -1i64).state == TaskState.Failed
+}

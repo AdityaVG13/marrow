@@ -107,35 +107,9 @@ pub fn parse_arena_seed(raw: str) -> Option<i64> {
         return .None
     }
     if n >= 2u64 && t.byte(0u64) == 48u8 && (t.byte(1u64) == 120u8 || t.byte(1u64) == 88u8) {
-        let acc: u64 = 0u64
-        let digits: u64 = 0u64
-        let i: u64 = 2u64
-        while i < n {
-            let b: u8 = t.byte(i)
-            if b == 95u8 {
-                i += 1u64
-                continue
-            }
-            let d: u64 = if b >= 48u8 && b <= 57u8 {
-                (b - 48u8).to_u64()
-            } else if b >= 97u8 && b <= 102u8 {
-                (b - 87u8).to_u64()
-            } else if b >= 65u8 && b <= 70u8 {
-                (b - 55u8).to_u64()
-            } else {
-                return .None
-            }
-            if digits >= 16u64 {
-                return .None
-            }
-            acc = (acc << 4u64) | d
-            digits += 1u64
-            i += 1u64
-        }
-        if digits == 0u64 {
-            .None
-        } else {
-            .Some(arena_u64_to_i64(acc))
+        match parse_u64_hex_strict(t) {
+            .Some(acc) => .Some(arena_u64_to_i64(acc)),
+            .None => .None,
         }
     } else {
         try {
@@ -148,13 +122,14 @@ pub fn parse_arena_seed(raw: str) -> Option<i64> {
 }
 
 /// Returns `true` when `name` is a safe single-segment world folder name (no path
-/// separators, drive prefix, traversal segment, control bytes, leading dash, or trailing space/dot).
+/// separators, drive prefix, traversal segment, control bytes, leading dash,
+/// trailing space/dot, or Windows reserved device name).
 pub fn is_safe_arena_world_name(name: str) -> bool {
     let n: u64 = name.len()
     if n == 0u64 || n > ARENA_MAX_NAME_LEN {
         return false
     }
-    if name == "." || name == ".." {
+    if name == "." || name == ".." || is_windows_reserved_device_name(name) {
         return false
     }
     let first: u8 = name.byte(0u64)
@@ -264,7 +239,7 @@ pub fn parse_arena_init_args(args: Vec<str>) -> Result<ArenaInitOptions, str> {
         return .Err("missing required option --game-dir <dir>")
     }
     if !is_safe_arena_dir(game_dir) {
-        return .Err("invalid --game-dir '${game_dir}' (contains control bytes or is empty)")
+        return .Err("invalid --game-dir '${game_dir}' (unsafe path)")
     }
     if !is_safe_arena_world_name(name) {
         return .Err("invalid --name '${name}' (must be a safe single-segment world folder name)")
@@ -283,19 +258,7 @@ pub fn parse_arena_init_args(args: Vec<str>) -> Result<ArenaInitOptions, str> {
 }
 
 priv fn is_safe_arena_dir(path: str) -> bool {
-    let n: u64 = path.len()
-    if n == 0u64 {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < n {
-        let c: u8 = path.byte(i)
-        if c == 0u8 || c == 10u8 || c == 13u8 {
-            return false
-        }
-        i += 1u64
-    }
-    true
+    is_safe_cli_dir_path(path)
 }
 
 /// Converts validated `ArenaInitOptions` into a `launcher.ArenaConfig`.
@@ -358,6 +321,7 @@ priv fn arena_print_usage() needs { std.sys.Stdio } {
     out_line("  --day-time <T>             initial time of day in ticks (default: 6000)")
     out_line("  --write-options            overwrite existing <game-dir>/options.txt with silent defaults")
     out_line("  --json                     emit deterministic JSON output")
+    out_line("  -h, --help                 show this help message")
 }
 
 priv fn cmd_arena_init(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
@@ -424,4 +388,31 @@ priv fn cmd_arena_init(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs }
         out_line("initialized arena '${opts.name}' (${opts.version}, seed ${shex}, day_time ${opts.day_time}): ${written_paths.len()} files in ${world_dir}${opt_note}")
     }
     0u8
+}
+
+test "cmd_arena_path_device_and_seed_hardening" {
+    assert parse_arena_seed("0x_") is .None
+    assert parse_arena_seed("0x_1") is .None
+    assert parse_arena_seed("0x1_") is .None
+    assert parse_arena_seed("0x1__2") is .None
+    assert parse_arena_seed("0x6D61_7272_6F77") == .Some(120265299357559i64)
+
+    assert !is_safe_arena_world_name("CON")
+    assert !is_safe_arena_world_name("nul.world")
+    assert !is_safe_arena_world_name("COM1")
+    assert !is_safe_arena_world_name("lpt9")
+    assert is_safe_arena_world_name("marrow_arena")
+
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "-flag"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "../evil"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/../evil"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "\\\\.\\NUL"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "\\\\?\\C:\\tmp"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "C:rel"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/CON"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "/"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/a\tb"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--name", "AUX"]) is .Err
+    assert parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "."]) is .Ok
+    assert parse_arena_init_args(["arena-init", "-h"]) is .Ok
 }

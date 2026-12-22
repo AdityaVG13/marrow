@@ -193,22 +193,12 @@ pub fn parse_capture_requires(raw: str) -> Option<CaptureRequires> {
     }
 }
 
-/// Returns `true` when `path` is safe to pass as an `ffmpeg` input or output argument:
-/// non-empty, does not start with `'-'` (blocking option injection), and contains no NUL, CR, or LF.
+/// Returns `true` when `path` is safe to pass as an `ffmpeg` input or output file argument:
+/// non-empty, no leading `'-'` (blocking option injection), no ASCII control bytes,
+/// no `..` traversal segments, no UNC or Windows device paths/names, no non-drive colons
+/// (blocking `ffmpeg` protocol handlers and NTFS ADS), and not `.`, a trailing slash, or a bare root.
 pub fn is_safe_ffmpeg_path(path: str) -> bool {
-    let n: u64 = path.len()
-    if n == 0u64 || path.byte(0u64) == '-' {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < n {
-        let c: u8 = path.byte(i)
-        if c == 0u8 || c == 10u8 || c == 13u8 {
-            return false
-        }
-        i += 1u64
-    }
-    true
+    is_safe_cli_file_path(path)
 }
 
 /// Returns `true` when `path` is a safe relative file path with no leading separator,
@@ -243,7 +233,7 @@ pub fn is_safe_rel_path(path: str) -> bool {
 
 priv fn cap_is_safe_token(s: str) -> bool {
     let n: u64 = s.len()
-    if n == 0u64 || n > CAPTURE_MAX_TOKEN_LEN {
+    if n == 0u64 || n > CAPTURE_MAX_TOKEN_LEN || s.byte(0u64) == '-' {
         return false
     }
     let i: u64 = 0u64
@@ -262,17 +252,13 @@ priv fn cap_is_safe_token(s: str) -> bool {
 }
 
 priv fn cap_is_safe_http_path(p: str) -> bool {
-    let n: u64 = p.len()
-    if n == 0u64 || p.byte(0u64) != '/' {
+    if !is_valid_http_target(p) {
         return false
     }
+    let n: u64 = p.len()
     let i: u64 = 0u64
-    while i < n {
-        let c: u8 = p.byte(i)
-        if c <= 32u8 || c == 127u8 {
-            return false
-        }
-        if i + 1u64 < n && c == '.' && p.byte(i + 1u64) == '.' {
+    while i + 1u64 < n {
+        if p.byte(i) == '.' && p.byte(i + 1u64) == '.' {
             return false
         }
         i += 1u64
@@ -535,6 +521,9 @@ pub fn parse_capture_plan(raw: str) -> Result<CapturePlan, str> {
         c.str_or("default_out_dir", DEFAULT_CAPTURE_OUT_DIR)?
     } catch {
         std.json.Bad { .. } => return .Err("capture plan has invalid 'default_out_dir'"),
+    }
+    if !is_safe_cli_dir_path(default_out_dir) {
+        return .Err("capture plan has unsafe 'default_out_dir' '${default_out_dir}'")
     }
     let seed: u64 = try {
         c.u64_or("seed", 0x6D6172726F77u64)?
@@ -1655,12 +1644,26 @@ priv fn cap_run_encode_web(
     res
 }
 
+priv fn cap_strip_win_verbatim_prefix(p: str) -> str {
+    let raw: [u8] = p
+    if raw.len() >= 7u64
+        && raw[0u64] == '\\' && raw[1u64] == '\\' && raw[2u64] == '?' && raw[3u64] == '\\'
+        && cli_ascii_is_alpha(raw[4u64])
+        && raw[5u64] == ':'
+        && (raw[6u64] == '\\' || raw[6u64] == '/')
+    {
+        return slice_to_str_lossy(raw[4u64..raw.len()])
+    }
+    p.clone()
+}
+
 priv fn cap_resolve_abs_path(path: str) -> str needs { std.sys.Fs } {
-    try {
+    let resolved: str = try {
         std.sys.Fs.resolve(path)?
     } catch {
         std.sys.IoError { .. } => path.clone(),
     }
+    cap_strip_win_verbatim_prefix(resolved)
 }
 
 priv fn cap_remove_empty_dir_quiet(dir: str) needs { std.sys.Fs } {
@@ -1670,10 +1673,11 @@ priv fn cap_remove_empty_dir_quiet(dir: str) needs { std.sys.Fs } {
     if !fs_list_dir(dir).is_empty() {
         return
     }
-    try {
+    let _ = try {
         std.sys.Fs.remove_tree(dir)?
+        true
     } catch {
-        std.sys.IoError { .. } => (),
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -1681,14 +1685,17 @@ priv fn cap_wait_record_drain(
     ci: ControlInfo,
     expected_file: str,
 ) needs { std.sys.Clock, std.sys.Fs, sys.SysC } {
+    let status_req: LocalHttpRequest = LocalHttpRequest {
+        port: ci.port,
+        token: ci.token.clone(),
+        method: "GET",
+        path: "/record/status",
+        body: "",
+    }
     let attempt: u64 = 0u64
     while attempt < 40u64 {
-        let resp_res: Result<HttpResp, str> = http_local_request(
-            ci.port,
-            ci.token,
-            "GET",
-            "/record/status",
-            "",
+        let resp_res: Result<HttpResp, str> = http_local_request_strict(
+            status_req,
             CAPTURE_TEXT_MAX_RESP,
             5000u32,
         )
@@ -1717,12 +1724,14 @@ priv fn cap_wait_record_drain(
 }
 
 priv fn cap_best_effort_stop_record(ci: ControlInfo) needs { sys.SysC } {
-    let _ = http_local_request(
-        ci.port,
-        ci.token,
-        "POST",
-        "/record/stop",
-        "{}",
+    let _ = http_local_request_strict(
+        LocalHttpRequest {
+            port: ci.port,
+            token: ci.token.clone(),
+            method: "POST",
+            path: "/record/stop",
+            body: "{}",
+        },
         CAPTURE_TEXT_MAX_RESP,
         5000u32,
     )
@@ -1754,7 +1763,11 @@ priv fn cap_execute_entry(
     }
     let record_out: str = if entry.kind == CaptureKind.Video {
         fs_remove_quiet(raw_out)
-        cap_resolve_abs_path(raw_out)
+        let abs_out: str = cap_resolve_abs_path(raw_out)
+        if !is_safe_cli_file_path(abs_out) {
+            return .Err("unsafe resolved recording output path '${abs_out}'")
+        }
+        abs_out
     } else {
         raw_out.clone()
     }
@@ -1763,6 +1776,13 @@ priv fn cap_execute_entry(
     let rec_stopped: bool = false
     let saved_raw: bool = false
     let poster_raw: str = ""
+    let step_req: LocalHttpRequest = LocalHttpRequest {
+        port: ci.port,
+        token: ci.token.clone(),
+        method: "",
+        path: "",
+        body: "",
+    }
 
     let si: u64 = 0u64
     while si < entry.steps.len() {
@@ -1793,7 +1813,10 @@ priv fn cap_execute_entry(
             CAPTURE_DEFAULT_TIMEOUT_MS
         }
 
-        let resp: HttpResp = match http_local_request(ci.port, ci.token, method, path, body, max_resp, timeout_ms) {
+        step_req.method = method.clone()
+        step_req.path = path.clone()
+        step_req.body = move body
+        let resp: HttpResp = match http_local_request_strict(step_req, max_resp, timeout_ms) {
             .Ok { value } => move value,
             .Err { error } => {
                 if rec_started && !rec_stopped {
@@ -1822,9 +1845,13 @@ priv fn cap_execute_entry(
             } catch {
                 std.json.Bad { .. } => "idle",
             }
-            let wait_path: str = if entry.kind == CaptureKind.Video { raw_out.clone() } else { "" }
-            if state == "draining" || state == "recording" || (wait_path.len() > 0u64 && (!fs_exists(wait_path) || fs_file_size(wait_path) == 0u64)) {
-                cap_wait_record_drain(ci, wait_path)
+            let is_video: bool = entry.kind == CaptureKind.Video
+            if state == "draining" || state == "recording" || (is_video && (!fs_exists(raw_out) || fs_file_size(raw_out) == 0u64)) {
+                if is_video {
+                    cap_wait_record_drain(ci, raw_out)
+                } else {
+                    cap_wait_record_drain(ci, "")
+                }
             }
         } else if is_shot {
             if save_role == "poster" {
@@ -1953,6 +1980,7 @@ priv fn cap_print_capture_usage() needs { std.sys.Stdio } {
     out_line("  --audio <path.wav>           mux silent OpenAL Soft WAV into WebM via Opus 96k")
     out_line("  --keep-raw                   retain raw PNG/MVID/MP4 files after encoding")
     out_line("  --json                       emit machine-readable JSON output")
+    out_line("  -h, --help                   show this help message")
     out_line("")
     out_line("headless audio (never plays through host speakers):")
     out_line("  silent default: ALSOFT_DRIVERS=null (options.txt: tutorialStep:none, narrator:0, soundCategory_master:0.0)")
@@ -1966,6 +1994,157 @@ priv fn cap_print_encode_usage() needs { std.sys.Stdio } {
     out_line("  .mvid  validates MVID1 header + CRC-32, decodes PackBits RLE to <out>.tmp.rgba (adds -vf vflip when flip_y)")
     out_line("  audio  with --audio <path.wav>: -i <path.wav> -c:a libopus -b:a 96k -shortest (WebM only)")
     out_line("  tip    capture silently with ALSOFT_DRIVERS=wave ALSOFT_WAVE_OUT=<path.wav> (default ALSOFT_DRIVERS=null)")
+    out_line("  -h, --help  show this help message")
+}
+
+/// Parsed CLI options for `marrow capture-docs`.
+pub struct CaptureDocsOptions {
+    /// Capture plan JSON path.
+    pub plan_path: str
+    /// Destination directory for captured media and `manifest.json`.
+    pub out_dir: str
+    /// Minecraft game directory holding `.marrow/control.json`.
+    pub game_dir: str
+    /// Optional silent OpenAL Soft WAV file to mux into WebM outputs.
+    pub audio_path: str
+    /// Optional guide slug filter.
+    pub slug_filter: str
+    /// Optional capture id filter.
+    pub id_filter: str
+    /// Optional capability tier filter (`core_hud`, `content_bridge`, or `video_record`).
+    pub req_filter: str
+    /// List planned captures without connecting to a running agent.
+    pub do_list: bool
+    /// Encode captured outputs to WebP/VP9 WebM with `ffmpeg`.
+    pub encode_web: bool
+    /// Keep raw intermediate PNG/MVID/MP4 files after encoding.
+    pub keep_raw: bool
+    /// Emit machine-readable JSON output.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Parses and validates `marrow capture-docs` CLI arguments (`args[0]` is `"capture-docs"`).
+pub fn parse_capture_docs_args(args: Vec<str>, default_gd: str) -> Result<CaptureDocsOptions, str> {
+    let plan_path: str = DEFAULT_CAPTURE_PLAN_PATH
+    let out_dir: str = DEFAULT_CAPTURE_OUT_DIR
+    let game_dir: str = default_gd.clone()
+    let has_game_dir: bool = false
+    let audio_path: str = ""
+    let has_audio: bool = false
+    let slug_filter: str = ""
+    let has_slug: bool = false
+    let id_filter: str = ""
+    let has_id: bool = false
+    let req_filter: str = ""
+    let has_req: bool = false
+    let do_list: bool = false
+    let encode_web: bool = false
+    let keep_raw: bool = false
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(CaptureDocsOptions {
+                plan_path: DEFAULT_CAPTURE_PLAN_PATH,
+                out_dir: DEFAULT_CAPTURE_OUT_DIR,
+                game_dir: "",
+                audio_path: "",
+                slug_filter: "",
+                id_filter: "",
+                req_filter: "",
+                do_list: false,
+                encode_web: false,
+                keep_raw: false,
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--list" {
+            do_list = true
+        } else if a == "--encode-webp" || a == "--encode-webm" || a == "--encode" {
+            encode_web = true
+        } else if a == "--keep-raw" {
+            keep_raw = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--slug" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --slug") }
+            i += 1u64
+            slug_filter = args[i].clone()
+            has_slug = true
+        } else if a == "--id" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --id") }
+            i += 1u64
+            id_filter = args[i].clone()
+            has_id = true
+        } else if a == "--requires" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --requires") }
+            i += 1u64
+            req_filter = args[i].clone()
+            has_req = true
+        } else if a == "--plan" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --plan") }
+            i += 1u64
+            plan_path = args[i].clone()
+        } else if a == "--out" || a == "-o" {
+            if i + 1u64 >= args.len() { return .Err("missing value for ${a}") }
+            i += 1u64
+            out_dir = args[i].clone()
+        } else if a == "--game-dir" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --game-dir") }
+            i += 1u64
+            game_dir = args[i].clone()
+            has_game_dir = true
+        } else if a == "--audio" {
+            if i + 1u64 >= args.len() { return .Err("missing value for --audio") }
+            i += 1u64
+            audio_path = args[i].clone()
+            has_audio = true
+        } else {
+            return .Err("unknown option '${a}' (run `marrow capture-docs --help`)")
+        }
+        i += 1u64
+    }
+
+    if has_req && parse_capture_requires(req_filter) is .None {
+        return .Err("invalid --requires '${req_filter}' (expected core_hud, content_bridge, or video_record)")
+    }
+    if has_slug && !cap_is_safe_token(slug_filter) {
+        return .Err("invalid --slug '${slug_filter}'")
+    }
+    if has_id && !cap_is_safe_token(id_filter) {
+        return .Err("invalid --id '${id_filter}'")
+    }
+    if !is_safe_cli_file_path(plan_path) {
+        return .Err("unsafe --plan path '${plan_path}'")
+    }
+    if !is_safe_cli_dir_path(out_dir) {
+        return .Err("unsafe --out directory '${out_dir}'")
+    }
+    if (has_game_dir || !do_list) && !is_safe_cli_dir_path(game_dir) {
+        return .Err("unsafe --game-dir '${game_dir}'")
+    }
+    if has_audio && !is_safe_cli_file_path(audio_path) {
+        return .Err("unsafe --audio path '${audio_path}'")
+    }
+
+    .Ok(CaptureDocsOptions {
+        plan_path: move plan_path,
+        out_dir: move out_dir,
+        game_dir: move game_dir,
+        audio_path: move audio_path,
+        slug_filter: move slug_filter,
+        id_filter: move id_filter,
+        req_filter: move req_filter,
+        do_list: do_list,
+        encode_web: encode_web,
+        keep_raw: keep_raw,
+        as_json: as_json,
+        show_help: false,
+    })
 }
 
 priv fn cmd_capture_docs(args: Vec<str>) -> u8 needs {
@@ -1976,64 +2155,28 @@ priv fn cmd_capture_docs(args: Vec<str>) -> u8 needs {
     std.sys.Process,
     sys.SysC,
 } {
-    let plan_path: str = DEFAULT_CAPTURE_PLAN_PATH
-    let out_dir: str = DEFAULT_CAPTURE_OUT_DIR
-    let game_dir: str = default_game_dir()
-    let audio_path: str = ""
-    let slug_filter: str = ""
-    let id_filter: str = ""
-    let req_filter: str = ""
-    let do_list: bool = false
-    let encode_web: bool = false
-    let keep_raw: bool = false
-    let as_json: bool = false
-
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a: str = args[i].clone()
-        if a == "-h" || a == "--help" {
-            cap_print_capture_usage()
-            return 0u8
-        } else if a == "--list" {
-            do_list = true
-        } else if a == "--encode-webp" || a == "--encode-webm" || a == "--encode" {
-            encode_web = true
-        } else if a == "--keep-raw" {
-            keep_raw = true
-        } else if a == "--json" {
-            as_json = true
-        } else if a == "--slug" && i + 1u64 < args.len() {
-            i += 1u64
-            slug_filter = args[i].clone()
-        } else if a == "--id" && i + 1u64 < args.len() {
-            i += 1u64
-            id_filter = args[i].clone()
-        } else if a == "--requires" && i + 1u64 < args.len() {
-            i += 1u64
-            req_filter = args[i].clone()
-        } else if a == "--plan" && i + 1u64 < args.len() {
-            i += 1u64
-            plan_path = args[i].clone()
-        } else if (a == "--out" || a == "-o") && i + 1u64 < args.len() {
-            i += 1u64
-            out_dir = args[i].clone()
-        } else if a == "--game-dir" && i + 1u64 < args.len() {
-            i += 1u64
-            game_dir = args[i].clone()
-        } else if a == "--audio" && i + 1u64 < args.len() {
-            i += 1u64
-            audio_path = args[i].clone()
-        } else {
-            err_line("error: unknown or incomplete option '${a}' (run `marrow capture-docs --help`)")
+    let opts: CaptureDocsOptions = match parse_capture_docs_args(args, default_game_dir()) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
             return 2u8
-        }
-        i += 1u64
+        },
     }
-
-    if req_filter.len() > 0u64 && parse_capture_requires(req_filter) is .None {
-        err_line("error: invalid --requires '${req_filter}' (expected core_hud, content_bridge, or video_record)")
-        return 2u8
+    if opts.show_help {
+        cap_print_capture_usage()
+        return 0u8
     }
+    let plan_path: str = move opts.plan_path
+    let out_dir: str = move opts.out_dir
+    let game_dir: str = move opts.game_dir
+    let audio_path: str = move opts.audio_path
+    let slug_filter: str = move opts.slug_filter
+    let id_filter: str = move opts.id_filter
+    let req_filter: str = move opts.req_filter
+    let do_list: bool = opts.do_list
+    let encode_web: bool = opts.encode_web
+    let keep_raw: bool = opts.keep_raw
+    let as_json: bool = opts.as_json
 
     let plan_raw: str = match fs_read_text(plan_path) {
         .Some(txt) => move txt,
@@ -2182,6 +2325,10 @@ priv fn cmd_capture_docs(args: Vec<str>) -> u8 needs {
             return 1u8
         },
     }
+    if !is_valid_http_bearer_token(ci.token) {
+        err_line("error: invalid bearer token in ${control_json_path(game_dir)}")
+        return 1u8
+    }
 
     let ffmpeg_bin: str = if encode_web { cap_find_ffmpeg() } else { "" }
     let manifest_path: str = pjoin(out_dir, "manifest.json")
@@ -2275,15 +2422,29 @@ priv fn cmd_capture_docs(args: Vec<str>) -> u8 needs {
     if fail_count == 0u64 { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_encode_web(args: Vec<str>) -> u8 needs {
-    std.sys.Stdio,
-    std.sys.Fs,
-    std.sys.Env,
-    std.sys.Process,
-} {
+/// Parsed CLI options for `marrow encode-web`.
+pub struct EncodeWebOptions {
+    /// Source PNG, MP4, or MVID input path.
+    pub in_path: str
+    /// Destination `.webp` or `.webm` output path.
+    pub out_path: str
+    /// Optional WAV audio track path to mux into `.webm`.
+    pub audio_path: str
+    /// Optional zero-based frame index when extracting a `.webp` poster from `.mvid`.
+    pub frame_opt: Option<u32>
+    /// Emit machine-readable JSON output.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Parses and validates `marrow encode-web` CLI arguments (`args[0]` is `"encode-web"`).
+pub fn parse_encode_web_args(args: Vec<str>) -> Result<EncodeWebOptions, str> {
     let in_path: str = ""
     let out_path: str = ""
+    let has_out: bool = false
     let audio_path: str = ""
+    let has_audio: bool = false
     let frame_opt: Option<u32> = .None
     let as_json: bool = false
 
@@ -2291,63 +2452,115 @@ priv fn cmd_encode_web(args: Vec<str>) -> u8 needs {
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            cap_print_encode_usage()
-            return 0u8
+            return .Ok(EncodeWebOptions {
+                in_path: "",
+                out_path: "",
+                audio_path: "",
+                frame_opt: .None,
+                as_json: false,
+                show_help: true,
+            })
         } else if a == "--json" {
             as_json = true
         } else if a == "-o" || a == "--out" {
             if i + 1u64 >= args.len() {
-                err_line("error: missing value for ${a}")
-                return 2u8
+                return .Err("missing value for ${a}")
             }
             i += 1u64
             out_path = args[i].clone()
+            has_out = true
         } else if a == "--audio" {
             if i + 1u64 >= args.len() {
-                err_line("error: missing value for --audio")
-                return 2u8
+                return .Err("missing value for --audio")
             }
             i += 1u64
             audio_path = args[i].clone()
+            has_audio = true
         } else if a == "--frame" {
             if i + 1u64 >= args.len() {
-                err_line("error: missing value for --frame")
-                return 2u8
+                return .Err("missing value for --frame")
             }
             i += 1u64
             let raw_f: str = args[i].clone()
-            let parsed_f: Option<u64> = try {
-                .Some(std.num.parse_u64(raw_f.trim())?)
-            } catch {
-                std.Malformed { .. } => .None,
-                std.Overflow { .. } => .None,
+            match parse_u32_dec_opt(raw_f) {
+                .Some(v) => { frame_opt = .Some(v) },
+                .None => return .Err("invalid --frame '${raw_f}' (expected non-negative 32-bit integer)"),
             }
-            match parsed_f {
-                .Some(v) => {
-                    if v > 4294967295u64 {
-                        err_line("error: invalid --frame '${raw_f}' (exceeds u32 max)")
-                        return 2u8
-                    }
-                    frame_opt = .Some(v.to_u32())
-                },
-                .None => {
-                    err_line("error: invalid --frame '${raw_f}' (expected non-negative integer)")
-                    return 2u8
-                },
-            }
+        } else if a.len() == 0u64 || a.byte(0u64) == '-' {
+            return .Err("unknown option or leading-dash path '${a}' (run `marrow encode-web --help`)")
         } else if in_path.len() == 0u64 {
             in_path = move a
         } else {
-            err_line("error: unexpected argument '${a}' (run `marrow encode-web --help`)")
-            return 2u8
+            return .Err("unexpected argument '${a}' (run `marrow encode-web --help`)")
         }
         i += 1u64
     }
 
-    if in_path.len() == 0u64 || out_path.len() == 0u64 {
-        cap_print_encode_usage()
-        return 2u8
+    if in_path.len() == 0u64 || !has_out {
+        return .Err("usage: marrow encode-web <in.png|in.mp4|in.mvid> -o <out.webp|out.webm> [--audio <path.wav>] [--frame <idx>] [--json]")
     }
+    if !is_safe_ffmpeg_path(in_path) {
+        return .Err("unsafe input path '${in_path}'")
+    }
+    if !is_safe_ffmpeg_path(out_path) {
+        return .Err("unsafe output path '${out_path}'")
+    }
+    if has_audio && !is_safe_ffmpeg_path(audio_path) {
+        return .Err("unsafe audio path '${audio_path}'")
+    }
+    let lower_out: str = ascii_lower_str(out_path)
+    let is_webp: bool = lower_out.ends_with(".webp")
+    let is_webm: bool = lower_out.ends_with(".webm")
+    if !is_webp && !is_webm {
+        return .Err("unsupported output extension for '${out_path}' (expected .webp or .webm)")
+    }
+    if is_webp && has_audio {
+        return .Err("--audio is only supported for .webm outputs (got '${out_path}')")
+    }
+    if frame_opt is .Some {
+        if !is_mvid_path(in_path) {
+            return .Err("--frame is only supported for .mvid inputs")
+        }
+        if is_webm {
+            return .Err("--frame is only supported for .mvid -> .webp poster extraction")
+        }
+    }
+    .Ok(EncodeWebOptions {
+        in_path: move in_path,
+        out_path: move out_path,
+        audio_path: move audio_path,
+        frame_opt: frame_opt,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+priv fn cmd_encode_web(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} {
+    let opts: EncodeWebOptions = match parse_encode_web_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            if error.starts_with("usage:") {
+                err_line(error)
+            } else {
+                err_line("error: ${error}")
+            }
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        cap_print_encode_usage()
+        return 0u8
+    }
+    let in_path: str = move opts.in_path
+    let out_path: str = move opts.out_path
+    let audio_path: str = move opts.audio_path
+    let frame_opt: Option<u32> = opts.frame_opt
+    let as_json: bool = opts.as_json
 
     let in_sz: u64 = if fs_exists(in_path) { fs_file_size(in_path) } else { 0u64 }
     let ffmpeg_bin: str = cap_find_ffmpeg()
@@ -2361,6 +2574,7 @@ priv fn cmd_encode_web(args: Vec<str>) -> u8 needs {
 
     let out_sz: u64 = fs_file_size(out_path)
     let b3: str = cap_file_blake3_hex(out_path)
+    let b3_short: str = if b3.len() >= 16u64 { b3[0u64..16u64].clone() } else { b3.clone() }
     let pct: f64 = if in_sz > 0u64 {
         (out_sz.to_f64() * 100.0f64) / in_sz.to_f64()
     } else {
@@ -2383,7 +2597,73 @@ priv fn cmd_encode_web(args: Vec<str>) -> u8 needs {
         jb.push_byte('}')
         out_line(bytes_to_str_lossy(jb))
     } else {
-        out_line("encoded ${out_path} (${out_sz} B, ${fmt_f64_2(pct)}% of ${in_sz} B, blake3=${b3[0u64..16u64]})")
+        out_line("encoded ${out_path} (${out_sz} B, ${fmt_f64_2(pct)}% of ${in_sz} B, blake3=${b3_short})")
     }
     0u8
+}
+
+test "cmd_capture_http_path_and_arg_hardening" {
+    // ffmpeg path safety.
+    assert !is_safe_ffmpeg_path("../a.png")
+    assert !is_safe_ffmpeg_path("a/../b.png")
+    assert !is_safe_ffmpeg_path("\\\\.\\NUL")
+    assert !is_safe_ffmpeg_path("\\\\?\\C:\\a.png")
+    assert !is_safe_ffmpeg_path("CON.png")
+    assert !is_safe_ffmpeg_path("dir/NUL.webp")
+    assert !is_safe_ffmpeg_path("http://evil.test/x.mp4")
+    assert !is_safe_ffmpeg_path("concat:a.mp4|b.mp4")
+    assert !is_safe_ffmpeg_path("pipe:0")
+    assert !is_safe_ffmpeg_path("a\tb.png")
+    assert !is_safe_ffmpeg_path(".")
+    assert !is_safe_ffmpeg_path("out/")
+    assert is_safe_ffmpeg_path("C:\\tmp\\clip.mvid")
+
+    // HTTP target and token checks.
+    assert cap_is_safe_http_path("/screenshot?stage=final")
+    assert !cap_is_safe_http_path("/state#frag")
+    assert !cap_is_safe_http_path("/state/../secret")
+    assert !cap_is_safe_http_path("/state\r\nHost: evil")
+    assert !cap_is_safe_token("-leading")
+    assert cap_is_safe_token("first-weapon")
+
+    // Windows verbatim prefix stripping (only for drive roots).
+    assert cap_strip_win_verbatim_prefix("\\\\?\\C:\\tmp\\clip.mvid") == "C:\\tmp\\clip.mvid"
+    assert cap_strip_win_verbatim_prefix("\\\\?\\UNC\\srv\\share\\a") == "\\\\?\\UNC\\srv\\share\\a"
+    assert cap_strip_win_verbatim_prefix("C:\\tmp\\clip.mvid") == "C:\\tmp\\clip.mvid"
+
+    // Plan rejects unsafe default_out_dir.
+    assert parse_capture_plan("{\"default_out_dir\":\"../evil\",\"captures\":[]}") is .Err
+    assert parse_capture_plan("{\"default_out_dir\":\"-flag\",\"captures\":[]}") is .Err
+
+    // capture-docs CLI parsing.
+    assert parse_capture_docs_args(["capture-docs", "-h"], ".") is .Ok
+    assert parse_capture_docs_args(["capture-docs", "--list"], ".") is .Ok
+    assert parse_capture_docs_args(["capture-docs", "--plan"], ".") is .Err
+    assert parse_capture_docs_args(["capture-docs", "--plan", "../evil.json"], ".") is .Err
+    assert parse_capture_docs_args(["capture-docs", "--out", "-evil"], ".") is .Err
+    assert parse_capture_docs_args(["capture-docs", "--out", "../evil"], ".") is .Err
+    assert parse_capture_docs_args(["capture-docs", "--game-dir", "\\\\.\\NUL"], ".") is .Err
+    assert parse_capture_docs_args(["capture-docs", "--audio", "http://evil/a.wav"], ".") is .Err
+    assert parse_capture_docs_args(["capture-docs", "--audio", ""], ".") is .Err
+    assert parse_capture_docs_args(["capture-docs", "--slug", "-bad"], ".") is .Err
+    assert parse_capture_docs_args(["capture-docs", "--requires", ""], ".") is .Err
+
+    // encode-web CLI parsing.
+    assert parse_encode_web_args(["encode-web", "-h"]) is .Ok
+    assert parse_encode_web_args(["encode-web", "a.png", "-o", "b.webp"]) is .Ok
+    assert parse_encode_web_args(["encode-web", "a.mvid", "-o", "b.webp", "--frame", "0"]) is .Ok
+    assert parse_encode_web_args(["encode-web", "-bad.png", "-o", "b.webp"]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.png", "-o", "-bad.webp"]) is .Err
+    assert parse_encode_web_args(["encode-web", "../a.png", "-o", "b.webp"]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.png", "-o", "NUL.webp"]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.mp4", "-o", "b.webm", "--audio", "-bad.wav"]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.mp4", "-o", "b.webm", "--audio", ""]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.png", "-o", "b.webp", "--audio", "s.wav"]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.png", "-o", "b.webp", "--frame", "0"]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.mvid", "-o", "b.webm", "--frame", "0"]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.mvid", "-o", "b.webp", "--frame", "4294967296"]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.mvid", "-o", "b.webp", "--frame", "0x1"]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.png", "-o", "b.jpg"]) is .Err
+    assert parse_encode_web_args(["encode-web", "a.png", "-o"]) is .Err
+    assert parse_encode_web_args(["encode-web", "--bogus"]) is .Err
 }
