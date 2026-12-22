@@ -791,3 +791,86 @@ test "ecnt_equalize_overcap_downgrade_at_most_one_rounding_unit" {
     assert wf2.bundles[g1.to_u64()].fluid_amt == 4_266i64
     assert wf2.bundles[g2.to_u64()].fluid_amt == 4_266i64
 }
+
+test "ecnt_redstone_and_wrench_gated_round_robin_fairness" {
+    let w: ConduitWorld = ConduitWorld.new(4u64)
+    w.use_8212_rates = true
+    ConduitWorld.on_chunk_loaded(mut w, 0i32, 0i32, 0i32, true)
+    let .Some(b0) = ConduitWorld.add_conduit(mut w, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+    let _ = ConduitWorld.add_conduit(mut w, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_REDSTONE, COND_TIER_BASIC)
+    let .Some(b1) = ConduitWorld.add_conduit(mut w, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+    let _ = ConduitWorld.add_conduit(mut w, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_REDSTONE, COND_TIER_BASIC)
+    let .Some(b2) = ConduitWorld.add_conduit(mut w, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+    let .Some(b3) = ConduitWorld.add_conduit(mut w, 0i32, graph.pack_pos(3i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+
+    // Extractor limited to 1 item/tick (8.2.12 rate with downgrade >= 1).
+    assert ConduitWorld.set_endpoint_with_target(
+        mut w, b0, endpoint_new(b0, FACE_DOWN, COND_ITEM, EP_MODE_OUT, 0u8, 0i16, EP_FLAG_RR, 0u8, 0u32), 0u32,
+    )
+    assert ConduitWorld.set_endpoint_downgrade(mut w, b0, FACE_DOWN, COND_ITEM, 1u8)
+
+    // Three equal-priority inserts A, B, C; A requires high redstone on channel 0.
+    assert ConduitWorld.set_endpoint_with_target(
+        mut w, b1, endpoint_new(b1, FACE_DOWN, COND_ITEM, EP_MODE_IN, 0u8, 0i16, ep_rs_flags(EP_RS_HIGH, 0u8), 0u8, 0u32), 1u32,
+    )
+    assert ConduitWorld.set_endpoint_with_target(
+        mut w, b2, endpoint_new(b2, FACE_DOWN, COND_ITEM, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32), 2u32,
+    )
+    assert ConduitWorld.set_endpoint_with_target(
+        mut w, b3, endpoint_new(b3, FACE_DOWN, COND_ITEM, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32), 3u32,
+    )
+
+    let iron: resource.ResourceKey = ecnt_item(42u32)
+    let invs: [resource.Inventory; 4] = [
+        resource.Inventory.new(4u64, 64i64),
+        resource.Inventory.new(4u64, 64i64),
+        resource.Inventory.new(4u64, 64i64),
+        resource.Inventory.new(4u64, 64i64),
+    ]
+    assert resource.Inventory.insert(mut invs[0u64], iron, 12i64, false) == 12i64
+
+    // Without redstone signal, A is gated off; B and C must strictly alternate (B, C, B, C, B, C).
+    let sigs: [u8; 64] = [0u8; 64]
+    let _: u32 = ConduitWorld.tick_redstone(mut w, mut sigs)
+    let t: u64 = 0u64
+    while t < 6u64 {
+        let prev_b: i64 = resource.Inventory.total_amount(invs[2u64])
+        let prev_c: i64 = resource.Inventory.total_amount(invs[3u64])
+        assert ConduitWorld.tick_item_transfers(mut w, mut invs) == 1i64
+        if (t & 1u64) == 0u64 {
+            assert resource.Inventory.total_amount(invs[2u64]) == prev_b + 1i64
+            assert resource.Inventory.total_amount(invs[3u64]) == prev_c
+        } else {
+            assert resource.Inventory.total_amount(invs[2u64]) == prev_b
+            assert resource.Inventory.total_amount(invs[3u64]) == prev_c + 1i64
+        }
+        t += 1u64
+    }
+    assert resource.Inventory.total_amount(invs[1u64]) == 0i64
+    assert resource.Inventory.total_amount(invs[2u64]) == 3i64
+    assert resource.Inventory.total_amount(invs[3u64]) == 3i64
+
+    // Raising redstone signal on channel 0 re-admits A; next 6 items split 2/2/2 across A, B, C.
+    sigs[0u64] = 15u8
+    let _: u32 = ConduitWorld.tick_redstone(mut w, mut sigs)
+    t = 0u64
+    while t < 6u64 {
+        assert ConduitWorld.tick_item_transfers(mut w, mut invs) == 1i64
+        t += 1u64
+    }
+    assert resource.Inventory.total_amount(invs[1u64]) == 2i64
+    assert resource.Inventory.total_amount(invs[2u64]) == 5i64
+    assert resource.Inventory.total_amount(invs[3u64]) == 5i64
+
+    // Wrench-disabling C leaves A and B alternating evenly.
+    assert ConduitWorld.set_face_wrench_disabled(mut w, b3, FACE_DOWN, COND_ITEM, true)
+    assert resource.Inventory.insert(mut invs[0u64], iron, 4i64, false) == 4i64
+    t = 0u64
+    while t < 4u64 {
+        assert ConduitWorld.tick_item_transfers(mut w, mut invs) == 1i64
+        t += 1u64
+    }
+    assert resource.Inventory.total_amount(invs[1u64]) == 4i64
+    assert resource.Inventory.total_amount(invs[2u64]) == 7i64
+    assert resource.Inventory.total_amount(invs[3u64]) == 5i64
+}

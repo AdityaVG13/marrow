@@ -694,3 +694,92 @@ test "egs_slot_item_view_uses_canonical_key_without_synthetic_id" {
         assert saw_out0 && saw_out1 && saw_inv
     })
 }
+
+test "egs_transceiver_dedup_labels_and_private_scope_isolation" {
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let st: EnderIoModState = eio_live_state_new()
+    let ui_st: EioGuiSdkState = EioGuiSdkState.new()
+    let rcache: EioRenderCache = EioRenderCache.new()
+    let dim: i32 = 0i32
+    let iron: resource.ResourceKey = resource.key_new(.Item, 77u32, 0u32)
+
+    assert eio_handle_block_place(mut st, dim, 10i32, 64i32, 10i32, content.id_hash_full("enderio:dimensional_transceiver"))
+    assert eio_handle_block_place(mut st, dim, 20i32, 64i32, 10i32, content.id_hash_full("enderio:dimensional_transceiver"))
+    assert st.transceivers.nodes.len() == 2u64
+    let _: i64 = DimensionalTransceiver.insert_energy(mut st.transceivers.nodes[0u64], 50_000i64)
+    let _: i64 = DimensionalTransceiver.insert_energy(mut st.transceivers.nodes[1u64], 50_000i64)
+
+    // Public receiver on item channel "ore".
+    assert DimensionalTransceiver.add_recv_channel(
+        mut st.transceivers.nodes[1u64],
+        TransceiverChannel.named(.Item, "ore"),
+    )
+
+    // Missing transceiver coordinates must not append a UI label.
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_TRANSCEIVER, dim, 10i32, 64i32, 10i32)
+    st.tx_view.draft_name = "ghost"
+    assert !eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 99i32, 64i32, 99i32, .TransceiverChannelOp { is_send: true, add: true })
+    assert st.tx_view.send_channels.len() == 0u64
+
+    // Over-length channel name (> EIO_MAX_CHANNEL_NAME_BYTES) is rejected cleanly.
+    let long_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(EIO_MAX_CHANNEL_NAME_BYTES + 1u64)
+    let li: u64 = 0u64
+    while li < EIO_MAX_CHANNEL_NAME_BYTES + 1u64 {
+        long_b.push_byte(0x61u8)
+        li += 1u64
+    }
+    st.tx_view.draft_name = std.bytes.to_str(long_b.view_of()) ?? ""
+    assert !eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 10i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: true })
+    assert st.tx_view.send_channels.len() == 0u64
+    assert st.transceivers.nodes[0u64].send_channels.len() == 0u64
+
+    // Player 1 selects Priv and adds item sender "ore" 4,097 times: only one subscription and label.
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 10i32, 64i32, 10i32, .ToggleTransceiverScope { is_private: true })
+    st.tx_view.draft_name = "ore"
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 10i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: true })
+    let rep: u64 = 0u64
+    while rep < 4_096u64 {
+        assert !eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 10i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: true })
+        rep += 1u64
+    }
+    assert st.tx_view.send_channels.len() == 1u64
+    assert st.transceivers.nodes[0u64].send_channels.len() == 1u64
+    assert st.transceivers.nodes[0u64].send_channels[0u64] == scoped_transceiver_channel(.Item, "ore", true, 0u64, 1u64)
+
+    // Resulting world stays loadable through MTLV.
+    let saved: Vec<u8> = encode_eio_mtlv(st)?
+    let reloaded: EnderIoModState = decode_eio_mtlv(saved.view_of())?
+    assert reloaded.tx_view.send_channels.len() == 1u64
+
+    // Private sender must NOT deliver to the powered public receiver.
+    assert resource.Inventory.insert(mut st.transceivers.nodes[0u64].send_items, iron, 4i64, false) == 4i64
+    let stats_pub: TransceiverTickStats = TransceiverNetwork.tick(mut st.transceivers)
+    assert stats_pub.items_moved == 0i64
+    assert resource.Inventory.count_of(st.transceivers.nodes[1u64].recv_items, iron, false) == 0i64
+
+    // Player 2 cannot receive on player 1's private "ore" or remove player 1's private sender.
+    assert eio_live_open_screen(mut host, mut st, 2u64, EIO_SCREEN_TRANSCEIVER, dim, 20i32, 64i32, 10i32)
+    st.tx_view.draft_name = "ore"
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 20i32, 64i32, 10i32, .TransceiverChannelOp { is_send: false, add: true })
+    assert TransceiverNetwork.tick(mut st.transceivers).items_moved == 0i64
+
+    assert eio_live_open_screen(mut host, mut st, 2u64, EIO_SCREEN_TRANSCEIVER, dim, 10i32, 64i32, 10i32)
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 10i32, 64i32, 10i32, .SelectTransceiverRow { is_send: true, row: 0i32 })
+    assert !eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 10i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: false })
+    assert st.transceivers.nodes[0u64].send_channels.len() == 1u64
+    assert st.tx_view.send_channels.len() == 1u64
+
+    // Player 1's own private receiver gets all 4 items.
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_TRANSCEIVER, dim, 20i32, 64i32, 10i32)
+    st.tx_view.draft_name = "ore"
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 20i32, 64i32, 10i32, .TransceiverChannelOp { is_send: false, add: true })
+    assert TransceiverNetwork.tick(mut st.transceivers).items_moved == 4i64
+    assert resource.Inventory.count_of(st.transceivers.nodes[1u64].recv_items, iron, false) == 4i64
+
+    // Player 1 can remove their own private sender through the GUI.
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_TRANSCEIVER, dim, 10i32, 64i32, 10i32)
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 10i32, 64i32, 10i32, .SelectTransceiverRow { is_send: true, row: 0i32 })
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 10i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: false })
+    assert st.transceivers.nodes[0u64].send_channels.len() == 0u64
+    assert st.tx_view.send_channels.len() == 0u64
+}

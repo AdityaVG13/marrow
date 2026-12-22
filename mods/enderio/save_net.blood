@@ -535,19 +535,30 @@ priv fn esn_push_blob(mut out: std.bytes.Bytes, data: [u8]) fails { save.SaveErr
     }
 }
 
-/// Appends a list of bounded UTF-8 strings (`u32` count + per-entry `u32` len + bytes).
-priv fn esn_push_str_list(mut out: std.bytes.Bytes, items: [str]) fails { save.SaveError } {
+/// Validates transceiver UI label count and per-entry UTF-8 byte bounds.
+priv fn esn_check_tx_labels(items: [str]) fails { save.SaveError } {
     let n: u64 = items.len()
     if n > ESN_MAX_TX_LABELS {
         fail save.SaveError.TooLarge
     }
-    out.push_u32_le(n.to_u32())
     let i: u64 = 0u64
     while i < n {
         let raw: [u8] = items[i]
         if raw.len() > EIO_MAX_CHANNEL_NAME_BYTES {
             fail save.SaveError.TooLarge
         }
+        i += 1u64
+    }
+}
+
+/// Appends a list of bounded UTF-8 strings (`u32` count + per-entry `u32` len + bytes).
+priv fn esn_push_str_list(mut out: std.bytes.Bytes, items: [str]) fails { save.SaveError } {
+    esn_check_tx_labels(items)?
+    let n: u64 = items.len()
+    out.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let raw: [u8] = items[i]
         out.push_u32_le(raw.len().to_u32())
         if raw.len() > 0u64 {
             out.push_bytes(raw)
@@ -1247,6 +1258,15 @@ priv const ESN_MC_BUNDLE: u16 = 2u16
 priv const ESN_MC_ENDPOINT: u16 = 3u16
 priv const ESN_MC_FILTER: u16 = 4u16
 priv const ESN_MC_USE_8212: u16 = 5u16
+priv const ESN_MC_CONDUIT_FILTER: u16 = 6u16
+
+// Packed boolean flag bits for serialized `ConduitFilter` payloads.
+priv const ESN_CF_FLAG_BLACKLIST: u8 = 1u8 << 0u8
+priv const ESN_CF_FLAG_STICKY: u8 = 1u8 << 1u8
+priv const ESN_CF_FLAG_MATCH_META: u8 = 1u8 << 2u8
+priv const ESN_CF_FLAG_MATCH_DAMAGE: u8 = 1u8 << 3u8
+priv const ESN_CF_FLAG_EXISTING_LIVE: u8 = 1u8 << 4u8
+priv const ESN_CF_FLAGS_MASK: u8 = 0x1Fu8
 
 // CapBanks section tags.
 priv const ESN_MB_NEXT_ID: u16 = 1u16
@@ -1334,6 +1354,107 @@ priv fn esn_mtlv_write_filter(mut w: save.SaveWriter, tag: u16, flt: resource.Re
     let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
     encode_filter(mut tmp, flt)
     w.put_bytes(tag, tmp.view_of())
+}
+
+priv fn esn_mtlv_write_conduit_filter(
+    mut w: save.SaveWriter,
+    tag: u16,
+    flt: ConduitFilter,
+) fails { save.SaveError } {
+    if flt.key_len > 15u8 || flt.mod_len > 3u8 || flt.ench_len > 5u8 {
+        fail save.SaveError.BadHeader
+    }
+    let klen: u64 = flt.key_len.to_u64()
+    let mlen: u64 = flt.mod_len.to_u64()
+    let elen: u64 = flt.ench_len.to_u64()
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + klen * 20u64 + mlen * 8u64 + elen * 8u64)
+    let flags: u8 = (if flt.blacklist { ESN_CF_FLAG_BLACKLIST } else { 0u8 })
+        | (if flt.sticky { ESN_CF_FLAG_STICKY } else { 0u8 })
+        | (if flt.match_meta { ESN_CF_FLAG_MATCH_META } else { 0u8 })
+        | (if flt.match_damage { ESN_CF_FLAG_MATCH_DAMAGE } else { 0u8 })
+        | (if flt.existing_live { ESN_CF_FLAG_EXISTING_LIVE } else { 0u8 })
+    tmp.push_byte(conduit_filter_kind_to_u8(flt.kind))
+    tmp.push_byte(flags)
+    tmp.push_byte(flt.key_len)
+    tmp.push_byte(flt.mod_len)
+    tmp.push_byte(flt.ench_len)
+    let i: u64 = 0u64
+    while i < klen {
+        tmp.push_u64_le(flt.keys[i])
+        tmp.push_u64_le(flt.counts[i].to_u64())
+        tmp.push_u32_le(flt.slot_damages[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < mlen {
+        tmp.push_u64_le(flt.mod_hashes[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < elen {
+        tmp.push_u64_le(flt.ench_hashes[i])
+        i += 1u64
+    }
+    w.put_bytes(tag, tmp.view_of())
+}
+
+priv fn esn_decode_conduit_filter(raw: [u8]) -> ConduitFilter fails { save.SaveError } {
+    if raw.len() < 5u64 {
+        fail save.SaveError.Truncated
+    }
+    let .Some(kind) = conduit_filter_kind_from_u8(raw[0u64]) else {
+        fail save.SaveError.BadHeader
+    }
+    let flags: u8 = raw[1u64]
+    if (flags & (ESN_CF_FLAGS_MASK ^ 0xFFu8)) != 0u8 {
+        fail save.SaveError.BadHeader
+    }
+    let klen_u8: u8 = raw[2u64]
+    let mlen_u8: u8 = raw[3u64]
+    let elen_u8: u8 = raw[4u64]
+    if klen_u8 > 15u8 || mlen_u8 > 3u8 || elen_u8 > 5u8 {
+        fail save.SaveError.BadHeader
+    }
+    let klen: u64 = klen_u8.to_u64()
+    let mlen: u64 = mlen_u8.to_u64()
+    let elen: u64 = elen_u8.to_u64()
+    let want: u64 = 5u64 + klen * 20u64 + mlen * 8u64 + elen * 8u64
+    if raw.len() < want {
+        fail save.SaveError.Truncated
+    }
+    if raw.len() > want {
+        fail save.SaveError.BadHeader
+    }
+    let flt: ConduitFilter = cn_filter_empty(kind, (flags & ESN_CF_FLAG_BLACKLIST) != 0u8)
+    flt.sticky = (flags & ESN_CF_FLAG_STICKY) != 0u8
+    flt.match_meta = (flags & ESN_CF_FLAG_MATCH_META) != 0u8
+    flt.match_damage = (flags & ESN_CF_FLAG_MATCH_DAMAGE) != 0u8
+    flt.existing_live = (flags & ESN_CF_FLAG_EXISTING_LIVE) != 0u8
+    flt.key_len = klen_u8
+    flt.mod_len = mlen_u8
+    flt.ench_len = elen_u8
+    let pos: u64 = 5u64
+    let i: u64 = 0u64
+    while i < klen {
+        flt.keys[i] = wire.get_u64_le(raw, pos)
+        flt.counts[i] = wire.get_i64_le(raw, pos + 8u64)
+        flt.slot_damages[i] = wire.get_u32_le(raw, pos + 16u64)
+        pos += 20u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < mlen {
+        flt.mod_hashes[i] = wire.get_u64_le(raw, pos)
+        pos += 8u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < elen {
+        flt.ench_hashes[i] = wire.get_u64_le(raw, pos)
+        pos += 8u64
+        i += 1u64
+    }
+    flt
 }
 
 priv fn esn_mtlv_write_machines(mut w: save.SaveWriter, mp: MachinePool) {
@@ -1831,7 +1952,11 @@ priv fn esn_mtlv_decode_machines(mut r: save.SaveReader) -> MachinePool fails { 
     mp
 }
 
-priv fn esn_mtlv_write_conduits(mut w: save.SaveWriter, cw: ConduitWorld, machines: world_pool.WorldPool) {
+priv fn esn_mtlv_write_conduits(
+    mut w: save.SaveWriter,
+    cw: ConduitWorld,
+    machines: world_pool.WorldPool,
+) fails { save.SaveError } {
     w.begin_nested(ESN_MTLV_CONDUITS)
     let ucap: u64 = cw.grids[0u64].unloaded_occ.len()
     let ui: u64 = 0u64
@@ -1913,6 +2038,10 @@ priv fn esn_mtlv_write_conduits(mut w: save.SaveWriter, cw: ConduitWorld, machin
                     if cu < cw.endpoint_downgrade.len() && cw.endpoint_downgrade[cu] != 0u8 {
                         w.put_u8(12u16, cw.endpoint_downgrade[cu])
                     }
+                    let ins_cf: u32 = cn_ep_ext_filter_id(cw, cu)
+                    if ins_cf != 0u32 {
+                        w.put_u32(13u16, ins_cf)
+                    }
                     w.end_nested()
                 }
                 cur = cw.ep_next[cu]
@@ -1921,10 +2050,18 @@ priv fn esn_mtlv_write_conduits(mut w: save.SaveWriter, cw: ConduitWorld, machin
         b += 1u64
     }
 
+    if cw.filters.len() > CN_SAVE_MAX_FILTERS || cw.conduit_filters.len() > CN_SAVE_MAX_FILTERS {
+        fail save.SaveError.TooLarge
+    }
     let fi: u64 = 0u64
     while fi < cw.filters.len() {
         esn_mtlv_write_filter(mut w, ESN_MC_FILTER, cw.filters[fi])
         fi += 1u64
+    }
+    let cfi: u64 = 0u64
+    while cfi < cw.conduit_filters.len() {
+        esn_mtlv_write_conduit_filter(mut w, ESN_MC_CONDUIT_FILTER, cw.conduit_filters[cfi])?
+        cfi += 1u64
     }
     if cw.use_8212_rates {
         w.put_bool(ESN_MC_USE_8212, true)
@@ -2042,6 +2179,7 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
             let ext_ch: u8 = 0u8
             let ext_f: u32 = 0u32
             let ext_cf: u32 = 0u32
+            let ins_cf: u32 = 0u32
             let ep_dg: u8 = 0u8
             while er.next_field() is .Some(ef) {
                 if ef.tag == 1u16 {
@@ -2088,6 +2226,9 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
                 } else if ef.tag == 12u16 {
                     let .Some(v) = er.read_u8(ef) else { fail save.SaveError.BadHeader }
                     ep_dg = if v > COND_MAX_SPEED_UPGRADES { COND_MAX_SPEED_UPGRADES } else { v }
+                } else if ef.tag == 13u16 {
+                    let .Some(v) = er.read_u32(ef) else { fail save.SaveError.BadHeader }
+                    ins_cf = v
                 } else {
                     er.skip_field(ef)
                 }
@@ -2127,19 +2268,56 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
                     }
                     cw.endpoint_downgrade[eu] = ep_dg
                 }
+                if ins_cf != 0u32 {
+                    let _: bool = ConduitWorld.set_endpoint_conduit_filter(
+                        mut cw,
+                        ep.bundle_idx,
+                        ep.face,
+                        ep.cond_type,
+                        ins_cf,
+                    )
+                }
             }
         } else if f.tag == ESN_MC_FILTER {
+            if cw.filters.len() >= CN_SAVE_MAX_FILTERS { fail save.SaveError.TooLarge }
             let .Some(b) = r.read_bytes(f) else { fail save.SaveError.BadHeader }
             let pos: u64 = 0u64
             let flt: resource.ResourceFilter = decode_filter(b, mut pos)?
             if pos != b.len() { fail save.SaveError.BadHeader }
             cw.filters.push(move flt)
+        } else if f.tag == ESN_MC_CONDUIT_FILTER {
+            if cw.conduit_filters.len() >= CN_SAVE_MAX_FILTERS { fail save.SaveError.TooLarge }
+            let .Some(b) = r.read_bytes(f) else { fail save.SaveError.BadHeader }
+            let flt: ConduitFilter = esn_decode_conduit_filter(b)?
+            let _: u32 = ConduitWorld.add_conduit_filter(mut cw, move flt)
         } else if f.tag == ESN_MC_USE_8212 {
             let .Some(v) = r.read_bool(f) else { fail save.SaveError.BadHeader }
             cw.use_8212_rates = v
         } else {
             r.skip_field(f)
         }
+    }
+
+    // Validate legacy and extended 1-based filter IDs for both insert and extract directions.
+    let flt_n: u64 = cw.filters.len()
+    let cflt_n: u64 = cw.conduit_filters.len()
+    let vf_i: u64 = 0u64
+    while vf_i < cw.endpoints.len() {
+        if cw.endpoint_alive[vf_i] != 0u8 {
+            if cw.endpoints[vf_i].filter_id.to_u64() > flt_n {
+                fail save.SaveError.BadHeader
+            }
+            if vf_i < cw.endpoint_extract_filter.len() && cw.endpoint_extract_filter[vf_i].to_u64() > flt_n {
+                fail save.SaveError.BadHeader
+            }
+            if cn_ep_ext_filter_id(cw, vf_i).to_u64() > cflt_n {
+                fail save.SaveError.BadHeader
+            }
+            if vf_i < cw.endpoint_extract_cfilter.len() && cw.endpoint_extract_cfilter[vf_i].to_u64() > cflt_n {
+                fail save.SaveError.BadHeader
+            }
+        }
+        vf_i += 1u64
     }
 
     // Re-link undirected bundle edges where both neighbors' saved conn_masks agree.
@@ -3149,6 +3327,8 @@ pub fn encode_eio_mtlv_with_extras(
     {
         fail save.SaveError.BadHeader
     }
+    esn_check_tx_labels(st.tx_view.send_channels.view_of())?
+    esn_check_tx_labels(st.tx_view.recv_channels.view_of())?
     let w: save.SaveWriter = save.SaveWriter.with_capacity(EIO_MTLV_SCHEMA_VER, 1024u64)
     w.put_u64(ESN_MTLV_TICK, st.tick)
     w.put_u64(ESN_MTLV_RNG, st.rng)
@@ -3177,7 +3357,7 @@ pub fn encode_eio_mtlv_with_extras(
     w.end_nested()
 
     esn_mtlv_write_machines(mut w, st.world.machines)
-    esn_mtlv_write_conduits(mut w, st.conduits, st.world.machines.spatial)
+    esn_mtlv_write_conduits(mut w, st.conduits, st.world.machines.spatial)?
     esn_mtlv_write_capbanks(mut w, st.world.banks)
 
     let ob_blob: Vec<u8> = encode_obelisk_state_blob_impl(st.obelisks, false, false)?

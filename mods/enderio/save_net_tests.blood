@@ -899,3 +899,167 @@ test "eio component refcount decode uses retain_n for 1 100 cap and rejections" 
         )
     assert r_idmax is .Err { error: save.SaveError.BadHeader }
 }
+
+priv fn esn_test_repeat_byte(ch: u8, count: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_byte(ch)
+        i += 1u64
+    }
+    std.bytes.to_str(b.view_of()) ?? ""
+}
+
+test "eio mtlv rejects over-limit tx labels and round-trips conduit filters with id validation" {
+    // 1. Exact tx label count and byte length succeed on MTLV write + read.
+    let st_ok: EnderIoModState = EnderIoModState.new()
+    let i: u64 = 0u64
+    while i < ESN_MAX_TX_LABELS {
+        st_ok.tx_view.send_channels.push("s")
+        i += 1u64
+    }
+    st_ok.tx_view.recv_channels.push(esn_test_repeat_byte(0x72u8, EIO_MAX_CHANNEL_NAME_BYTES))
+    let raw_ok: Vec<u8> = encode_eio_mtlv(st_ok)?
+    let dec_ok: EnderIoModState = decode_eio_mtlv(raw_ok.view_of())?
+    assert dec_ok.tx_view.send_channels.len() == ESN_MAX_TX_LABELS
+    assert dec_ok.tx_view.recv_channels.len() == 1u64
+
+    // 2. Count + 1 or byte limit + 1 fail at write time with TooLarge for both lists.
+    st_ok.tx_view.send_channels.push("x")
+    let r_sc: Result<Vec<u8>, save.SaveError> = try encode_eio_mtlv(st_ok)
+    assert r_sc is .Err { error: save.SaveError.TooLarge }
+
+    let st_rc: EnderIoModState = EnderIoModState.new()
+    i = 0u64
+    while i <= ESN_MAX_TX_LABELS {
+        st_rc.tx_view.recv_channels.push("r")
+        i += 1u64
+    }
+    let r_rc: Result<Vec<u8>, save.SaveError> = try encode_eio_mtlv(st_rc)
+    assert r_rc is .Err { error: save.SaveError.TooLarge }
+
+    let st_sb: EnderIoModState = EnderIoModState.new()
+    st_sb.tx_view.send_channels.push(esn_test_repeat_byte(0x61u8, EIO_MAX_CHANNEL_NAME_BYTES + 1u64))
+    let r_sb: Result<Vec<u8>, save.SaveError> = try encode_eio_mtlv(st_sb)
+    assert r_sb is .Err { error: save.SaveError.TooLarge }
+
+    let st_rb: EnderIoModState = EnderIoModState.new()
+    st_rb.tx_view.recv_channels.push(esn_test_repeat_byte(0x62u8, EIO_MAX_CHANNEL_NAME_BYTES + 1u64))
+    let r_rb: Result<Vec<u8>, save.SaveError> = try encode_eio_mtlv(st_rb)
+    assert r_rb is .Err { error: save.SaveError.TooLarge }
+
+    // 3. Extended ConduitFilter list and insert/extract IDs survive MTLV round-trip.
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let .Some(b0) = ConduitWorld.add_conduit(mut st.conduits, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else {
+        assert false
+        return
+    }
+    let .Some(b1) = ConduitWorld.add_conduit(mut st.conduits, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else {
+        assert false
+        return
+    }
+    let iron: resource.ResourceKey = resource.key_new(.Item, 10u32, 0u32)
+    let copper: resource.ResourceKey = resource.key_new(.Item, 11u32, 0u32)
+    let gold: resource.ResourceKey = resource.key_new(.Item, 12u32, 0u32)
+
+    let f_iron: ConduitFilter = ConduitFilter.basic(false)
+    f_iron.sticky = true
+    assert ConduitFilter.add_key(mut f_iron, iron)
+    let f_lim: ConduitFilter = ConduitFilter.limited()
+    f_lim.match_damage = true
+    assert ConduitFilter.add_limited(mut f_lim, gold, 3i64)
+    f_lim.slot_damages[0u64] = 9u32
+    let f_mod: ConduitFilter = ConduitFilter.mod_filter(true)
+    assert ConduitFilter.add_mod_namespace(mut f_mod, "enderio")
+    let f_ench: ConduitFilter = ConduitFilter.enchantment(false)
+    assert ConduitFilter.add_enchantment(mut f_ench, "minecraft:mending")
+
+    let id_iron: u32 = ConduitWorld.add_conduit_filter(mut st.conduits, move f_iron)
+    let id_lim: u32 = ConduitWorld.add_conduit_filter(mut st.conduits, move f_lim)
+    let id_mod: u32 = ConduitWorld.add_conduit_filter(mut st.conduits, move f_mod)
+    let id_ench: u32 = ConduitWorld.add_conduit_filter(mut st.conduits, move f_ench)
+    assert id_iron == 1u32 && id_lim == 2u32 && id_mod == 3u32 && id_ench == 4u32
+
+    assert ConduitWorld.set_endpoint_with_target(
+        mut st.conduits, b0, endpoint_new(b0, FACE_DOWN, COND_ITEM, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32), 0u32,
+    )
+    assert ConduitWorld.set_endpoint_with_target(
+        mut st.conduits, b1, endpoint_new(b1, FACE_DOWN, COND_ITEM, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32), 1u32,
+    )
+    assert ConduitWorld.set_endpoint_conduit_filter(mut st.conduits, b1, FACE_DOWN, COND_ITEM, id_iron)
+    assert ConduitWorld.set_endpoint_with_target(
+        mut st.conduits, b0, endpoint_new(b0, FACE_UP, COND_ITEM, EP_MODE_BOTH, 1u8, 0i16, 0u8, 0u8, 0u32), 0xFFFF_FFFFu32,
+    )
+    assert ConduitWorld.set_endpoint_dual_conduit_filters(mut st.conduits, b0, FACE_UP, COND_ITEM, id_lim, id_mod)
+
+    let invs_pre: [resource.Inventory; 2] = [
+        resource.Inventory.new(4u64, 64i64),
+        resource.Inventory.new(4u64, 64i64),
+    ]
+    assert resource.Inventory.insert(mut invs_pre[0u64], copper, 2i64, false) == 2i64
+    assert resource.Inventory.insert(mut invs_pre[0u64], iron, 2i64, false) == 2i64
+    assert ConduitWorld.tick_item_transfers(mut st.conduits, mut invs_pre) == 2i64
+    assert resource.Inventory.count_of(invs_pre[1u64], iron, false) == 2i64
+    assert resource.Inventory.count_of(invs_pre[1u64], copper, false) == 0i64
+
+    let tlv: Vec<u8> = encode_eio_mtlv(st)?
+    let dec: EnderIoModState = decode_eio_mtlv(tlv.view_of())?
+    assert dec.conduits.conduit_filters.len() == 4u64
+    assert dec.conduits.has_sticky_filter
+    assert dec.conduits.has_component_filter
+    assert dec.conduits.conduit_filters[1u64].counts[0u64] == 3i64
+    assert dec.conduits.conduit_filters[1u64].slot_damages[0u64] == 9u32
+    assert dec.conduits.conduit_filters[2u64].blacklist
+    assert dec.conduits.conduit_filters[2u64].mod_hashes[0u64] == conduit_mod_hash("enderio")
+    assert dec.conduits.conduit_filters[3u64].ench_hashes[0u64] == conduit_enchant_hash("minecraft:mending")
+
+    let .Some(db0) = ConduitWorld.bundle_index_at(dec.conduits, 0i32, graph.pack_pos(0i32, 64i32, 0i32)) else { assert false; return }
+    let .Some(db1) = ConduitWorld.bundle_index_at(dec.conduits, 0i32, graph.pack_pos(1i32, 64i32, 0i32)) else { assert false; return }
+    assert ConduitWorld.get_endpoint_conduit_filter(dec.conduits, db1, FACE_DOWN, COND_ITEM) == id_iron
+    let .Some(dual) = ConduitWorld.get_endpoint_dual(dec.conduits, db0, FACE_UP, COND_ITEM) else { assert false; return }
+    assert dual.insert_conduit_filter_id == id_lim
+    assert dual.extract_conduit_filter_id == id_mod
+
+    let invs_post: [resource.Inventory; 2] = [
+        resource.Inventory.new(4u64, 64i64),
+        resource.Inventory.new(4u64, 64i64),
+    ]
+    assert resource.Inventory.insert(mut invs_post[0u64], copper, 2i64, false) == 2i64
+    assert resource.Inventory.insert(mut invs_post[0u64], iron, 2i64, false) == 2i64
+    assert ConduitWorld.tick_item_transfers(mut dec.conduits, mut invs_post) == 2i64
+    assert resource.Inventory.count_of(invs_post[1u64], iron, false) == 2i64
+    assert resource.Inventory.count_of(invs_post[1u64], copper, false) == 0i64
+
+    // 4. Out-of-range insert/extract filter IDs (extended and legacy) fail decode with BadHeader.
+    let bad_icf: EnderIoModState = EnderIoModState.new()
+    let .Some(bb0) = ConduitWorld.add_conduit(mut bad_icf.conduits, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_endpoint(mut bad_icf.conduits, bb0, endpoint_new(bb0, FACE_DOWN, COND_ITEM, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32))
+    assert ConduitWorld.set_endpoint_conduit_filter(mut bad_icf.conduits, bb0, FACE_DOWN, COND_ITEM, 9u32)
+    let raw_icf: Vec<u8> = encode_eio_mtlv(bad_icf)?
+    let d_icf: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(raw_icf.view_of())
+    assert d_icf is .Err { error: save.SaveError.BadHeader }
+
+    let bad_ecf: EnderIoModState = EnderIoModState.new()
+    let .Some(bb1) = ConduitWorld.add_conduit(mut bad_ecf.conduits, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_endpoint(mut bad_ecf.conduits, bb1, endpoint_new(bb1, FACE_DOWN, COND_ITEM, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32))
+    assert ConduitWorld.set_endpoint_dual_conduit_filters(mut bad_ecf.conduits, bb1, FACE_DOWN, COND_ITEM, 0u32, 9u32)
+    let raw_ecf: Vec<u8> = encode_eio_mtlv(bad_ecf)?
+    let d_ecf: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(raw_ecf.view_of())
+    assert d_ecf is .Err { error: save.SaveError.BadHeader }
+
+    let bad_if: EnderIoModState = EnderIoModState.new()
+    let .Some(bb2) = ConduitWorld.add_conduit(mut bad_if.conduits, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_endpoint(mut bad_if.conduits, bb2, endpoint_new(bb2, FACE_DOWN, COND_ITEM, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 9u32))
+    let raw_if: Vec<u8> = encode_eio_mtlv(bad_if)?
+    let d_if: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(raw_if.view_of())
+    assert d_if is .Err { error: save.SaveError.BadHeader }
+
+    let bad_ef: EnderIoModState = EnderIoModState.new()
+    let .Some(bb3) = ConduitWorld.add_conduit(mut bad_ef.conduits, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_endpoint(mut bad_ef.conduits, bb3, endpoint_new(bb3, FACE_DOWN, COND_ITEM, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32))
+    assert ConduitWorld.set_endpoint_dual_filters(mut bad_ef.conduits, bb3, FACE_DOWN, COND_ITEM, 0u32, 9u32)
+    let raw_ef: Vec<u8> = encode_eio_mtlv(bad_ef)?
+    let d_ef: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(raw_ef.view_of())
+    assert d_ef is .Err { error: save.SaveError.BadHeader }
+}
