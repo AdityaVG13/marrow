@@ -60,58 +60,73 @@ public final class PatcherV2Test {
     private static final int MC_1_21_1 = 12101;
     private static final int MC_26_1_2 = 260102;
 
-    // Exact 3725-byte MCPT1 v1 table emitted by packages/core/patch.vessel_aot_patch_set().
+    // Exact 4847-byte MCPT1 v1 table emitted by packages/core/patch.vessel_aot_patch_set().
     private static final String VESSEL_MCPT_B64 =
-        "VFBDTQEAAAAPAAAAtQoAAAAAAAAsECUpAAAAACsAAAArAAAAEgAAAD0AAABWAAAAkwAAAB4AAACxAAAADQAAAL4AAABPAAAARS8A"
-        + "AEUvAAAAADQAAQAAAA0BAAA0AAAAQQEAAAgAAABJAQAAYwEAAKwCAAAfAAAAywIAAA8AAADaAgAAJgAAAEUvAABFLwAAZABEAAQA"
-        + "AAAAAwAAOQAAADkDAAALAAAARAMAAGcAAACTAAAAHgAAALEAAAANAAAAqwMAADoAAAAG+AMABvgDAAAANAABAAAA5QMAADEAAAAW"
-        + "BAAABQAAABsEAABCAAAArAIAAB8AAABdBAAACQAAAGYEAAADAAAABvgDAAb4AwDIAEQAAgAAAOUDAAAxAAAAFgQAAAUAAABpBAAA"
-        + "bwAAAKwCAAAfAAAAXQQAAAkAAABmBAAAAwAAAEUvAABFLwAAyABEAAIAAADYBAAANgAAAEEBAAAIAAAADgUAAMwBAACsAgAAHwAA"
-        + "AMsCAAAPAAAA2gIAACYAAAAG+AMABvgDAGQARgAEAAAA2gYAACUAAAD/BgAACgAAAAkHAAAvAAAArAIAAB8AAAA4BwAAEwAAAEsH"
-        + "AAAUAAAABvgDAAb4AwAyAAMABQAAANoGAAAlAAAAXwcAABAAAABvBwAAMQAAAKwCAAAfAAAAoAcAAA0AAABLBwAAFAAAAEUvAABF"
-        + "LwAAMgACAAUAAADaBgAAJQAAAK0HAAAIAAAAtQcAADkAAACsAgAAHwAAAO4HAAAWAAAAtQcAADkAAABFLwAABvgDADIAIgAHAAAA"
-        + "BAgAACUAAAApCAAAFQAAAD4IAAASAAAArAIAAB8AAABQCAAAFQAAAGUIAAA4AAAARS8AAAb4AwBkAAQABgAAAJ0IAAA2AAAAKQgA"
-        + "ABUAAAA+CAAAEgAAAKwCAAAfAAAA0wgAABoAAABlCAAAOAAAAEUvAAAG+AMAZAAEAAYAAADtCAAAMQAAAB4JAAATAAAAMQkAABcA"
-        + "AACsAgAAHwAAAEgJAAAcAAAAZAkAACkAAAAG+AMABvgDAGQAMQADAAAA7QgAADEAAACNCQAAEgAAAJ8JAAASAAAArAIAAB8AAACx"
-        + "CQAAGAAAAMkJAAAkAAAARS8AAEUvAABkADAAAwAAAO0JAAAmAAAAEwoAAAYAAAAZCgAANAAAAKwCAAAfAAAATQoAABAAAADaAgAA"
-        + "JgAAAEUvAAAG+AMAZAACAAQAAABdCgAAKgAAAK0HAAAIAAAAhwoAAC4AAACsAgAAHwAAAE0KAAAQAAAA2gIAACYAAABFLwAABvgD"
-        + "AGQAAAAEAAAAbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvTGV2ZWxSZW5kZXJlcnJlbmRlclNlY3Rpb25MYXllcihMbmV0"
-        + "L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvUmVuZGVyVHlwZTtERERMb3JnL2pvbWwvTWF0cml4NGY7TG9yZy9qb21sL01hdHJp"
-        + "eDRmOylWY29tL21hcnJvdy9icmlkZ2UvTWFycm93QnJpZGdlb25UZXJyYWluRHJhdyhMamF2YS9sYW5nL09iamVjdDtMamF2YS9s"
-        + "YW5nL09iamVjdDtERERMamF2YS9sYW5nL09iamVjdDtMamF2YS9sYW5nL09iamVjdDtJKVpuZXQvbWluZWNyYWZ0L2NsaWVudC9y"
-        + "ZW5kZXJlci9ibG9jay9tb2RlbC9GYWNlQmFrZXJ5YmFrZVF1YWQoTG9yZy9qb21sL1ZlY3RvcjNmO0xvcmcvam9tbC9WZWN0b3Iz"
-        + "ZjtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvYmxvY2svbW9kZWwvQmxvY2tFbGVtZW50RmFjZTtMbmV0L21pbmVjcmFm"
-        + "dC9jbGllbnQvcmVuZGVyZXIvdGV4dHVyZS9UZXh0dXJlQXRsYXNTcHJpdGU7TG5ldC9taW5lY3JhZnQvY29yZS9EaXJlY3Rpb247"
-        + "TG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9Nb2RlbFN0YXRlO0xuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5k"
-        + "ZXJlci9ibG9jay9tb2RlbC9CbG9ja0VsZW1lbnRSb3RhdGlvbjtaKUxuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9ibG9j"
-        + "ay9tb2RlbC9CYWtlZFF1YWQ7Y29tL21hcnJvdy9icmlkZ2UvVmVzc2VsUnVudGltZWludGVybkJha2VkUXVhZChMamF2YS9sYW5n"
-        + "L09iamVjdDspTGphdmEvbGFuZy9PYmplY3Q7bmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvY2h1bmsvQ2h1bmtTZWN0aW9u"
-        + "c1RvUmVuZGVycmVuZGVyR3JvdXAoTG5ldC9taW5lY3JhZnQvY2xpZW50L3JlbmRlcmVyL2NodW5rL0NodW5rU2VjdGlvbkxheWVy"
-        + "R3JvdXA7TGNvbS9tb2phbmcvYmxhemUzZC90ZXh0dXJlcy9HcHVTYW1wbGVyOylWKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xh"
-        + "bmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0kpWm5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9Nb2RlbE1h"
-        + "bmFnZXJhcHBseShMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21vZGVsL01vZGVsTWFuYWdlciRSZWxvYWRTdGF0ZTsp"
-        + "VmVuZFJlbG9hZCgpVihMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21vZGVsL01vZGVsTWFuYWdlciRSZWxvYWRTdGF0"
-        + "ZTtMbmV0L21pbmVjcmFmdC91dGlsL3Byb2ZpbGluZy9Qcm9maWxlckZpbGxlcjspVm5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291"
-        + "cmNlcy9tb2RlbC9jdWJvaWQvRmFjZUJha2VyeShMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21vZGVsL01vZGVsQmFr"
-        + "ZXIkSW50ZXJuZXI7TG9yZy9qb21sL1ZlY3RvcjNmYztMb3JnL2pvbWwvVmVjdG9yM2ZjO0xuZXQvbWluZWNyYWZ0L2NsaWVudC9y"
-        + "ZXNvdXJjZXMvbW9kZWwvY3Vib2lkL0N1Ym9pZEZhY2UkVVZzO0xjb20vbW9qYW5nL21hdGgvUXVhZHJhbnQ7TG5ldC9taW5lY3Jh"
-        + "ZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9nZW9tZXRyeS9CYWtlZFF1YWQkTWF0ZXJpYWxJbmZvO0xuZXQvbWluZWNyYWZ0L2Nv"
-        + "cmUvRGlyZWN0aW9uO0xuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9ibG9jay9kaXNwYXRjaC9Nb2RlbFN0YXRlO0xuZXQv"
-        + "bWluZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvY3Vib2lkL0N1Ym9pZFJvdGF0aW9uOylMbmV0L21pbmVjcmFmdC9jbGll"
-        + "bnQvcmVzb3VyY2VzL21vZGVsL2dlb21ldHJ5L0Jha2VkUXVhZDtuZXQvbWluZWNyYWZ0L3V0aWwvZGF0YWZpeC9EYXRhRml4ZXJz"
-        + "REFUQV9GSVhFUkxjb20vbW9qYW5nL2RhdGFmaXhlcnMvRGF0YUZpeGVyQnVpbGRlciRSZXN1bHQ7bGF6eURhdGFGaXhlclJlc3Vs"
-        + "dCgpTGphdmEvbGFuZy9PYmplY3Q7Y3JlYXRlRml4ZXJVcHBlcigpTGNvbS9tb2phbmcvZGF0YWZpeGVycy9EYXRhRml4ZXJCdWls"
-        + "ZGVyJFJlc3VsdDtsYXp5RGF0YUZpeGVyb3B0aW1pemUoTGphdmEvdXRpbC9TZXQ7KUxqYXZhL3V0aWwvY29uY3VycmVudC9Db21w"
-        + "bGV0YWJsZUZ1dHVyZTtkZWZlckRhdGFGaXhlck9wdGltaXplbmV0L21pbmVjcmFmdC93b3JsZC9lbnRpdHkvRW50aXR5VHlwZW1h"
-        + "cnJvdyRjYWNoZWRSZW5kZXJlckxqYXZhL2xhbmcvT2JqZWN0O3Jlc29sdmVFbnRpdHlSZW5kZXJlcihMamF2YS9sYW5nL09iamVj"
-        + "dDtMamF2YS9sYW5nL09iamVjdDspTGphdmEvbGFuZy9PYmplY3Q7bmV0L21pbmVjcmFmdC93b3JsZC9sZXZlbC9ibG9jay9lbnRp"
-        + "dHkvQmxvY2tFbnRpdHlUeXBlcmVzb2x2ZUJsb2NrRW50aXR5UmVuZGVyZXJuZXQvbWluZWNyYWZ0L3dvcmxkL2xldmVsL2Jsb2Nr"
-        + "L3N0YXRlL1N0YXRlSG9sZGVyaW5pdGlhbGl6ZU5laWdoYm9ycyhbW0xqYXZhL2xhbmcvT2JqZWN0OylWaW5zdGFsbENvbXBhY3RO"
-        + "ZWlnaGJvck1hdHJpeChMamF2YS9sYW5nL09iamVjdDtbW0xqYXZhL2xhbmcvT2JqZWN0OylWcG9wdWxhdGVOZWlnaGJvdXJzKExq"
-        + "YXZhL3V0aWwvTWFwOylWaW5zdGFsbENvbXBhY3ROZWlnaGJvdXJzKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL3V0aWwvTWFwOylW"
-        + "bmV0L21pbmVjcmFmdC93b3JsZC9waHlzL3NoYXBlcy9TaGFwZXNjcmVhdGUoREREREREKUxuZXQvbWluZWNyYWZ0L3dvcmxkL3Bo"
-        + "eXMvc2hhcGVzL1ZveGVsU2hhcGU7aW50ZXJuVm94ZWxTaGFwZW5ldC9taW5lY3JhZnQvd29ybGQvcGh5cy9zaGFwZXMvVm94ZWxT"
-        + "aGFwZSgpTG5ldC9taW5lY3JhZnQvd29ybGQvcGh5cy9zaGFwZXMvVm94ZWxTaGFwZTs=";
+        "VFBDTQEAAAAUAAAA1w0AAAAAAADb3YJYAAAAACsAAAArAAAAEgAAAD0AAABWAAAAkwAAAB4AAACxAAAADQAAAL4AAABPAAAARS8A"
+        + "AEUvAAAAADQAAQAAAA0BAAAqAAAANwEAABIAAABJAQAABAAAAE0BAAAfAAAAbAEAABgAAACEAQAABAAAAEUvAABFLwAAZAAkAAEA"
+        + "AACIAQAAJgAAAK4BAAAGAAAAtAEAADwAAABNAQAAHwAAAPABAAAYAAAACAIAABUAAAAG+AMABvgDAGQAJAABAAAAHQIAADQAAABR"
+        + "AgAACAAAAFkCAABjAQAATQEAAB8AAAC8AwAADwAAAMsDAAAmAAAARS8AAEUvAABkAEQABAAAAPEDAABFAAAANgQAAAsAAABBBAAA"
+        + "dQAAAE0BAAAfAAAAtgQAABwAAADSBAAAOAAAAEUvAAAG+AMAZAA0AAMAAAAKBQAAOQAAAEMFAAALAAAATgUAAGcAAACTAAAAHgAA"
+        + "ALEAAAANAAAAtQUAADoAAAAG+AMABvgDAAAANAABAAAA7wUAADsAAAA2BAAACwAAACoGAABaAAAATQEAAB8AAACEBgAAFwAAANIE"
+        + "AAA4AAAARS8AAAb4AwBkADQAAwAAAO8FAAA7AAAAmwYAAAwAAACnBgAAWAAAAE0BAAAfAAAA/wYAABYAAAAVBwAAKgAAAEUvAAAG"
+        + "+AMAZAAkAAEAAAA/BwAAMQAAAHAHAAAFAAAAdQcAAEIAAABNAQAAHwAAALcHAAAJAAAAwAcAAAMAAAAG+AMABvgDAMgARAACAAAA"
+        + "PwcAADEAAABwBwAABQAAAMMHAABvAAAATQEAAB8AAAC3BwAACQAAAMAHAAADAAAARS8AAEUvAADIAEQAAgAAADIIAAA2AAAAUQIA"
+        + "AAgAAABoCAAAzAEAAE0BAAAfAAAAvAMAAA8AAADLAwAAJgAAAAb4AwAG+AMAZABGAAQAAAA0CgAAJQAAAFkKAAAKAAAAYwoAAC8A"
+        + "AABNAQAAHwAAAJIKAAATAAAApQoAABQAAAAG+AMABvgDADIAAwAFAAAANAoAACUAAAC5CgAAEAAAAMkKAAAxAAAATQEAAB8AAAD6"
+        + "CgAADQAAAKUKAAAUAAAARS8AAEUvAAAyAAIABQAAADQKAAAlAAAABwsAAAgAAAAPCwAAOQAAAE0BAAAfAAAASAsAABYAAAAPCwAA"
+        + "OQAAAEUvAAAG+AMAMgAiAAcAAABeCwAAJQAAAIMLAAAVAAAAmAsAABIAAABNAQAAHwAAAKoLAAAVAAAA0gQAADgAAABFLwAABvgD"
+        + "AGQABAAGAAAAvwsAADYAAACDCwAAFQAAAJgLAAASAAAATQEAAB8AAAD1CwAAGgAAANIEAAA4AAAARS8AAAb4AwBkAAQABgAAAA8M"
+        + "AAAxAAAAQAwAABMAAABTDAAAFwAAAE0BAAAfAAAAagwAABwAAACGDAAAKQAAAAb4AwAG+AMAZAAxAAMAAAAPDAAAMQAAAK8MAAAS"
+        + "AAAAwQwAABIAAABNAQAAHwAAANMMAAAYAAAA6wwAACQAAABFLwAARS8AAGQAMAADAAAADw0AACYAAAA1DQAABgAAADsNAAA0AAAA"
+        + "TQEAAB8AAABvDQAAEAAAAMsDAAAmAAAARS8AAAb4AwBkAAIABAAAAH8NAAAqAAAABwsAAAgAAACpDQAALgAAAE0BAAAfAAAAbw0A"
+        + "ABAAAADLAwAAJgAAAEUvAAAG+AMAZAAAAAQAAABuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9MZXZlbFJlbmRlcmVycmVu"
+        + "ZGVyU2VjdGlvbkxheWVyKExuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9SZW5kZXJUeXBlO0RERExvcmcvam9tbC9NYXRy"
+        + "aXg0ZjtMb3JnL2pvbWwvTWF0cml4NGY7KVZjb20vbWFycm93L2JyaWRnZS9NYXJyb3dCcmlkZ2VvblRlcnJhaW5EcmF3KExqYXZh"
+        + "L2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0RERExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0kpWm5l"
+        + "dC9taW5lY3JhZnQvY2xpZW50L3JlbmRlcmVyL0xpZ2h0VGV4dHVyZXVwZGF0ZUxpZ2h0VGV4dHVyZShGKVZjb20vbWFycm93L2Jy"
+        + "aWRnZS9WZXNzZWxSdW50aW1lc2hvdWxkU2tpcExpZ2h0bWFwVXBkYXRlKEYpWm5ldC9taW5lY3JhZnQvY2xpZW50L3JlbmRlcmVy"
+        + "L0xpZ2h0bWFwcmVuZGVyKExuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9zdGF0ZS9MaWdodG1hcFJlbmRlclN0YXRlOylW"
+        + "c2hvdWxkU2tpcExpZ2h0bWFwUmVuZGVyKExqYXZhL2xhbmcvT2JqZWN0OylabmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIv"
+        + "YmxvY2svbW9kZWwvRmFjZUJha2VyeWJha2VRdWFkKExvcmcvam9tbC9WZWN0b3IzZjtMb3JnL2pvbWwvVmVjdG9yM2Y7TG5ldC9t"
+        + "aW5lY3JhZnQvY2xpZW50L3JlbmRlcmVyL2Jsb2NrL21vZGVsL0Jsb2NrRWxlbWVudEZhY2U7TG5ldC9taW5lY3JhZnQvY2xpZW50"
+        + "L3JlbmRlcmVyL3RleHR1cmUvVGV4dHVyZUF0bGFzU3ByaXRlO0xuZXQvbWluZWNyYWZ0L2NvcmUvRGlyZWN0aW9uO0xuZXQvbWlu"
+        + "ZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvTW9kZWxTdGF0ZTtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvYmxv"
+        + "Y2svbW9kZWwvQmxvY2tFbGVtZW50Um90YXRpb247WilMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvYmxvY2svbW9kZWwv"
+        + "QmFrZWRRdWFkO2ludGVybkJha2VkUXVhZChMamF2YS9sYW5nL09iamVjdDspTGphdmEvbGFuZy9PYmplY3Q7bmV0L21pbmVjcmFm"
+        + "dC9jbGllbnQvcmVuZGVyZXIvYmxvY2tlbnRpdHkvQmxvY2tFbnRpdHlSZW5kZXJEaXNwYXRjaGVyZ2V0UmVuZGVyZXIoTG5ldC9t"
+        + "aW5lY3JhZnQvd29ybGQvbGV2ZWwvYmxvY2svZW50aXR5L0Jsb2NrRW50aXR5OylMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVy"
+        + "ZXIvYmxvY2tlbnRpdHkvQmxvY2tFbnRpdHlSZW5kZXJlcjtnZXRCbG9ja0VudGl0eVJlbmRlcmVyQ2FjaGVkKExqYXZhL2xhbmcv"
+        + "T2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0OylMamF2YS9sYW5nL09iamVjdDtuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9j"
+        + "aHVuay9DaHVua1NlY3Rpb25zVG9SZW5kZXJyZW5kZXJHcm91cChMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvY2h1bmsv"
+        + "Q2h1bmtTZWN0aW9uTGF5ZXJHcm91cDtMY29tL21vamFuZy9ibGF6ZTNkL3RleHR1cmVzL0dwdVNhbXBsZXI7KVYoTGphdmEvbGFu"
+        + "Zy9PYmplY3Q7TGphdmEvbGFuZy9PYmplY3Q7TGphdmEvbGFuZy9PYmplY3Q7SSlabmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVy"
+        + "ZXIvZW50aXR5L0VudGl0eVJlbmRlckRpc3BhdGNoZXIoTG5ldC9taW5lY3JhZnQvd29ybGQvZW50aXR5L0VudGl0eTspTG5ldC9t"
+        + "aW5lY3JhZnQvY2xpZW50L3JlbmRlcmVyL2VudGl0eS9FbnRpdHlSZW5kZXJlcjtnZXRFbnRpdHlSZW5kZXJlckNhY2hlZHNob3Vs"
+        + "ZFJlbmRlcihMbmV0L21pbmVjcmFmdC93b3JsZC9lbnRpdHkvRW50aXR5O0xuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9j"
+        + "dWxsaW5nL0ZydXN0dW07REREKVpzaG91bGRTa2lwRW50aXR5UmVuZGVyKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2Jq"
+        + "ZWN0O0RERClabmV0L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21vZGVsL01vZGVsTWFuYWdlcmFwcGx5KExuZXQvbWluZWNy"
+        + "YWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvTW9kZWxNYW5hZ2VyJFJlbG9hZFN0YXRlOylWZW5kUmVsb2FkKClWKExuZXQvbWlu"
+        + "ZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvTW9kZWxNYW5hZ2VyJFJlbG9hZFN0YXRlO0xuZXQvbWluZWNyYWZ0L3V0aWwv"
+        + "cHJvZmlsaW5nL1Byb2ZpbGVyRmlsbGVyOylWbmV0L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21vZGVsL2N1Ym9pZC9GYWNl"
+        + "QmFrZXJ5KExuZXQvbWluZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvTW9kZWxCYWtlciRJbnRlcm5lcjtMb3JnL2pvbWwv"
+        + "VmVjdG9yM2ZjO0xvcmcvam9tbC9WZWN0b3IzZmM7TG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9jdWJvaWQv"
+        + "Q3Vib2lkRmFjZSRVVnM7TGNvbS9tb2phbmcvbWF0aC9RdWFkcmFudDtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21v"
+        + "ZGVsL2dlb21ldHJ5L0Jha2VkUXVhZCRNYXRlcmlhbEluZm87TG5ldC9taW5lY3JhZnQvY29yZS9EaXJlY3Rpb247TG5ldC9taW5l"
+        + "Y3JhZnQvY2xpZW50L3JlbmRlcmVyL2Jsb2NrL2Rpc3BhdGNoL01vZGVsU3RhdGU7TG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291"
+        + "cmNlcy9tb2RlbC9jdWJvaWQvQ3Vib2lkUm90YXRpb247KUxuZXQvbWluZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvZ2Vv"
+        + "bWV0cnkvQmFrZWRRdWFkO25ldC9taW5lY3JhZnQvdXRpbC9kYXRhZml4L0RhdGFGaXhlcnNEQVRBX0ZJWEVSTGNvbS9tb2phbmcv"
+        + "ZGF0YWZpeGVycy9EYXRhRml4ZXJCdWlsZGVyJFJlc3VsdDtsYXp5RGF0YUZpeGVyUmVzdWx0KClMamF2YS9sYW5nL09iamVjdDtj"
+        + "cmVhdGVGaXhlclVwcGVyKClMY29tL21vamFuZy9kYXRhZml4ZXJzL0RhdGFGaXhlckJ1aWxkZXIkUmVzdWx0O2xhenlEYXRhRml4"
+        + "ZXJvcHRpbWl6ZShMamF2YS91dGlsL1NldDspTGphdmEvdXRpbC9jb25jdXJyZW50L0NvbXBsZXRhYmxlRnV0dXJlO2RlZmVyRGF0"
+        + "YUZpeGVyT3B0aW1pemVuZXQvbWluZWNyYWZ0L3dvcmxkL2VudGl0eS9FbnRpdHlUeXBlbWFycm93JGNhY2hlZFJlbmRlcmVyTGph"
+        + "dmEvbGFuZy9PYmplY3Q7cmVzb2x2ZUVudGl0eVJlbmRlcmVybmV0L21pbmVjcmFmdC93b3JsZC9sZXZlbC9ibG9jay9lbnRpdHkv"
+        + "QmxvY2tFbnRpdHlUeXBlcmVzb2x2ZUJsb2NrRW50aXR5UmVuZGVyZXJuZXQvbWluZWNyYWZ0L3dvcmxkL2xldmVsL2Jsb2NrL3N0"
+        + "YXRlL1N0YXRlSG9sZGVyaW5pdGlhbGl6ZU5laWdoYm9ycyhbW0xqYXZhL2xhbmcvT2JqZWN0OylWaW5zdGFsbENvbXBhY3ROZWln"
+        + "aGJvck1hdHJpeChMamF2YS9sYW5nL09iamVjdDtbW0xqYXZhL2xhbmcvT2JqZWN0OylWcG9wdWxhdGVOZWlnaGJvdXJzKExqYXZh"
+        + "L3V0aWwvTWFwOylWaW5zdGFsbENvbXBhY3ROZWlnaGJvdXJzKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL3V0aWwvTWFwOylWbmV0"
+        + "L21pbmVjcmFmdC93b3JsZC9waHlzL3NoYXBlcy9TaGFwZXNjcmVhdGUoREREREREKUxuZXQvbWluZWNyYWZ0L3dvcmxkL3BoeXMv"
+        + "c2hhcGVzL1ZveGVsU2hhcGU7aW50ZXJuVm94ZWxTaGFwZW5ldC9taW5lY3JhZnQvd29ybGQvcGh5cy9zaGFwZXMvVm94ZWxTaGFw"
+        + "ZSgpTG5ldC9taW5lY3JhZnQvd29ybGQvcGh5cy9zaGFwZXMvVm94ZWxTaGFwZTs=";
 
     private static final String SINK = Sink.class.getName().replace('.', '/');
     private static final String HOOKS = RedirectHelpers.class.getName().replace('.', '/');
@@ -1390,11 +1405,11 @@ public final class PatcherV2Test {
         }
         check(McptPatchReader.verify(blob), "vessel.mcpt verifies");
         PatchTable table = McptPatchReader.read(blob);
-        check(table.size() == 15, "vessel.mcpt has 15 entries (got " + table.size() + ")");
+        check(table.size() == 20, "vessel.mcpt has 20 entries (got " + table.size() + ")");
         check(!table.isEmpty() && table.poolBytes() > 0 && table.poolBytes() < blob.length, "vessel.mcpt pool valid");
         check(table.filterForMc(MC_1_7_10).isEmpty(), "vessel 1.7.10 matches == 0");
-        check(table.filterForMc(MC_1_21_1).size() == 10, "vessel 1.21.1 matches == 10");
-        check(table.filterForMc(MC_26_1_2).size() == 10, "vessel 26.1.2 matches == 10");
+        check(table.filterForMc(MC_1_21_1).size() == 14, "vessel 1.21.1 matches == 14");
+        check(table.filterForMc(MC_26_1_2).size() == 14, "vessel 26.1.2 matches == 14");
         check(table.filterForMc(MC_1_21_1 - 1).isEmpty(), "vessel 12100 matches == 0");
         check(table.filterForMc(MC_26_1_2 + 1).isEmpty(), "vessel 260103 matches == 0");
 
@@ -1427,7 +1442,53 @@ public final class PatcherV2Test {
                 && lr.get(0).priority == 0,
             "LevelRenderer HeadVeto entry exact");
 
-        // All 15 entries live under net/minecraft/ and are strictly sorted.
+        List<PatchEntry> lt121 = table.filterForClass("net/minecraft/client/renderer/LightTexture", MC_1_21_1);
+        check(lt121.size() == 1 && "updateLightTexture".equals(lt121.get(0).member)
+                && "(F)V".equals(lt121.get(0).desc)
+                && lt121.get(0).kind == PatchKind.HEAD_VETO
+                && "com/marrow/bridge/VesselRuntime".equals(lt121.get(0).helperClass)
+                && "shouldSkipLightmapUpdate".equals(lt121.get(0).helperMethod)
+                && "(F)Z".equals(lt121.get(0).helperDesc)
+                && lt121.get(0).flags == (McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS),
+            "LightTexture.updateLightTexture 1.21.1 entry exact");
+
+        List<PatchEntry> lm26 = table.filterForClass("net/minecraft/client/renderer/Lightmap", MC_26_1_2);
+        check(lm26.size() == 1 && "render".equals(lm26.get(0).member)
+                && "(Lnet/minecraft/client/renderer/state/LightmapRenderState;)V".equals(lm26.get(0).desc)
+                && lm26.get(0).kind == PatchKind.HEAD_VETO
+                && "com/marrow/bridge/VesselRuntime".equals(lm26.get(0).helperClass)
+                && "shouldSkipLightmapRender".equals(lm26.get(0).helperMethod)
+                && "(Ljava/lang/Object;)Z".equals(lm26.get(0).helperDesc)
+                && lm26.get(0).flags == (McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS),
+            "Lightmap.render 26.1.2 entry exact");
+
+        List<PatchEntry> erd = table.filterForClass(
+            "net/minecraft/client/renderer/entity/EntityRenderDispatcher", MC_1_21_1);
+        check(erd.size() == 2
+                && "getRenderer".equals(erd.get(0).member)
+                && erd.get(0).kind == PatchKind.REPLACE_FIELD_TABLE
+                && "getEntityRendererCached".equals(erd.get(0).helperMethod)
+                && erd.get(0).flags == (McptPatchReader.FLAG_CLIENT_ONLY
+                    | McptPatchReader.FLAG_PASS_THIS
+                    | McptPatchReader.FLAG_PASS_ARGS)
+                && "shouldRender".equals(erd.get(1).member)
+                && erd.get(1).kind == PatchKind.HEAD_VETO
+                && "shouldSkipEntityRender".equals(erd.get(1).helperMethod)
+                && "(Ljava/lang/Object;Ljava/lang/Object;DDD)Z".equals(erd.get(1).helperDesc)
+                && erd.get(1).flags == (McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS),
+            "EntityRenderDispatcher getRenderer + shouldRender entries exact");
+
+        List<PatchEntry> berd = table.filterForClass(
+            "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", MC_26_1_2);
+        check(berd.size() == 1 && "getRenderer".equals(berd.get(0).member)
+                && berd.get(0).kind == PatchKind.REPLACE_FIELD_TABLE
+                && "getBlockEntityRendererCached".equals(berd.get(0).helperMethod)
+                && berd.get(0).flags == (McptPatchReader.FLAG_CLIENT_ONLY
+                    | McptPatchReader.FLAG_PASS_THIS
+                    | McptPatchReader.FLAG_PASS_ARGS),
+            "BlockEntityRenderDispatcher.getRenderer entry exact");
+
+        // All 20 entries live under net/minecraft/ and are strictly sorted.
         for (PatchEntry e : table.entries()) {
             check(e.owner.startsWith("net/minecraft/"), "Mojang owner: " + e.owner);
             check(e.mcMinUnsigned() <= e.mcMaxUnsigned(), "mc_min <= mc_max");
@@ -2264,7 +2325,7 @@ public final class PatcherV2Test {
             }
         });
 
-        // 6. Exhaustive truncation of real 15-entry Vessel MCPT1 blob (0..len-1) + unknown PatchKind tags 8..255.
+        // 6. Exhaustive truncation of real 20-entry Vessel MCPT1 blob (0..len-1) + unknown PatchKind tags 8..255.
         byte[] golden = Base64.getDecoder().decode(VESSEL_MCPT_B64);
         boolean allTruncRejected = true;
         for (int n = 0; n < golden.length; n++) {

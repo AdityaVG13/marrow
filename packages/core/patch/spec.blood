@@ -230,9 +230,9 @@ pub struct PatchEntry {
 }
 
 /// Returns the built-in verified `Vessel` AOT patch descriptors for zero-FFM
-/// in-JVM memory, startup, renderer-lookup, and terrain-pass optimizations.
+/// in-JVM memory, startup, renderer-lookup, terrain-pass, and render-gate optimizations.
 ///
-/// Covers five optimization groups with strict `1.21.1` and `26.1.2` version ranges:
+/// Covers six optimization groups (20 targets) with strict `1.21.1` and `26.1.2` version ranges:
 /// - `StateHolder` compact shared neighbor tables (`populateNeighbours` on `1.21.1`,
 ///   `initializeNeighbors` on `26.1.2` with `setValueInternal` reader wiring).
 /// - `BakedQuad` (`FaceBakery.bakeQuad`) and `VoxelShape` (`Shapes.create`,
@@ -240,12 +240,17 @@ pub struct PatchEntry {
 ///   tail hooks that purge reload-scoped deduplication pools when resource reload completes.
 /// - `DataFixers` lazy initialization and deferred optimization (`createFixerUpper` on
 ///   `1.21.1`, `DATA_FIXER` on `26.1.2`, and `optimize` across `1.21.1` and `26.1.2`).
-/// - `EntityType` and `BlockEntityType` cached renderer field injection.
+/// - `EntityType` and `BlockEntityType` cached renderer field injection plus
+///   `EntityRenderDispatcher.getRenderer` and `BlockEntityRenderDispatcher.getRenderer`
+///   cached lookup head-returns (`NON_NULL_REF` with `checkcast`).
 /// - Terrain draw head-veto into `MarrowBridge.onTerrainDraw`
 ///   (`LevelRenderer.renderSectionLayer` on `1.21.1`,
 ///   `ChunkSectionsToRender.renderGroup` on `26.1.2`).
+/// - Render-gate head-vetoes into `VesselRuntime`
+///   (`LightTexture.updateLightTexture` on `1.21.1`, `Lightmap.render` on `26.1.2`,
+///   and `EntityRenderDispatcher.shouldRender` across `1.21.1` and `26.1.2`).
 pub fn vessel_aot_patch_set() -> Vec<PatchTarget> {
-    let out: Vec<PatchTarget> = Vec.with_capacity<PatchTarget>(15u64)
+    let out: Vec<PatchTarget> = Vec.with_capacity<PatchTarget>(20u64)
 
     // (a) StateHolder compact shared neighbor table (1.21.1 and 26.1.2).
     out.push(PatchTarget {
@@ -397,7 +402,7 @@ pub fn vessel_aot_patch_set() -> Vec<PatchTarget> {
         flags: PATCH_FLAG_STATIC_TARGET | PATCH_FLAG_OPTIONAL,
     })
 
-    // (d) EntityType and BlockEntityType cached renderer field injection.
+    // (d) EntityType and BlockEntityType cached renderer field injection and cached dispatcher lookups.
     out.push(PatchTarget {
         owner_mojang: "net/minecraft/world/entity/EntityType",
         member_mojang: r"marrow$cachedRenderer",
@@ -423,6 +428,32 @@ pub fn vessel_aot_patch_set() -> Vec<PatchTarget> {
         helper_method: "resolveBlockEntityRenderer",
         helper_desc: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
         flags: PATCH_FLAG_CLIENT_ONLY,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/client/renderer/entity/EntityRenderDispatcher",
+        member_mojang: "getRenderer",
+        desc_mojang: "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: PatchKind.ReplaceFieldTable,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "getEntityRendererCached",
+        helper_desc: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        flags: PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher",
+        member_mojang: "getRenderer",
+        desc_mojang: "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: PatchKind.ReplaceFieldTable,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "getBlockEntityRendererCached",
+        helper_desc: "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        flags: PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS,
     })
 
     // (e) Terrain layer head-veto into MarrowBridge.onTerrainDraw.
@@ -451,6 +482,47 @@ pub fn vessel_aot_patch_set() -> Vec<PatchTarget> {
         helper_method: "onTerrainDraw",
         helper_desc: "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)Z",
         flags: PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS,
+    })
+
+    // (f) Render-gate head-vetoes into VesselRuntime (lightmap update/render and entity cull).
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/client/renderer/LightTexture",
+        member_mojang: "updateLightTexture",
+        desc_mojang: "(F)V",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_1_21_1,
+        priority: 100i16,
+        kind: PatchKind.HeadVeto,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "shouldSkipLightmapUpdate",
+        helper_desc: "(F)Z",
+        flags: PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_ARGS,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/client/renderer/Lightmap",
+        member_mojang: "render",
+        desc_mojang: "(Lnet/minecraft/client/renderer/state/LightmapRenderState;)V",
+        mc_min: wire.MC_26_1_2,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: PatchKind.HeadVeto,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "shouldSkipLightmapRender",
+        helper_desc: "(Ljava/lang/Object;)Z",
+        flags: PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_ARGS,
+    })
+    out.push(PatchTarget {
+        owner_mojang: "net/minecraft/client/renderer/entity/EntityRenderDispatcher",
+        member_mojang: "shouldRender",
+        desc_mojang: "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDD)Z",
+        mc_min: wire.MC_1_21_1,
+        mc_max: wire.MC_26_1_2,
+        priority: 100i16,
+        kind: PatchKind.HeadVeto,
+        helper_class: "com/marrow/bridge/VesselRuntime",
+        helper_method: "shouldSkipEntityRender",
+        helper_desc: "(Ljava/lang/Object;Ljava/lang/Object;DDD)Z",
+        flags: PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_ARGS,
     })
 
     out
