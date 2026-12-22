@@ -115,7 +115,7 @@ priv fn build_sample_tree() -> CmdTree {
     CmdTree.add_child(mut t, craft, item)
     CmdTree.add_child(mut t, item, count)
 
-    // /say <message>                        (perm 0, handler 0 — tests handler_id 0!)
+    // /say <message>                        (perm 0, handler 0 - tests handler_id 0!)
     let say: u32 = CmdTree.add_literal(mut t, "say")
     let msg: u32 = CmdTree.add_arg(mut t, "message", ArgKind.Greedy)
     CmdTree.set_exec(mut t, msg, 0u32)
@@ -757,4 +757,380 @@ test "cmd_fuzz_200_cases_no_panic" {
     assert ok_count + err_count == 200u64
     assert err_count > 0u64
     assert raw_case == 50u64
+}
+
+test "cmd_quoted_escape_edge_cases" {
+    let t: CmdTree = CmdTree.new()
+    let qcmd: u32 = CmdTree.add_literal(mut t, "q")
+    let qarg: u32 = CmdTree.add_arg(mut t, "text", ArgKind.Quoted)
+    CmdTree.set_exec(mut t, qarg, 1u32)
+    let qnext: u32 = CmdTree.add_arg(mut t, "n", ArgKind.Int)
+    CmdTree.set_exec(mut t, qnext, 2u32)
+    CmdTree.add_child(mut t, ROOT_NODE, qcmd)
+    CmdTree.add_child(mut t, qcmd, qarg)
+    CmdTree.add_child(mut t, qarg, qnext)
+
+    // Escaped quote alone, escaped backslash alone, and trailing backslash before close.
+    let r1: ParseResult = parse(t, "/q \"\\\"\"", 0u8)
+    assert r1.ok && r1.handler_id == 1u32
+    match r1.args[0u64] {
+        ParsedArg.Quoted(s) => assert s == "\"",
+        _ => assert false,
+    }
+    let r2: ParseResult = parse(t, "/q \"\\\\\"", 0u8)
+    assert r2.ok
+    match r2.args[0u64] {
+        ParsedArg.Quoted(s) => assert s == "\\",
+        _ => assert false,
+    }
+    let r3: ParseResult = parse(t, "/q \"\\\\\\\\\" 7", 0u8)
+    assert r3.ok && r3.handler_id == 2u32
+    match r3.args[0u64] {
+        ParsedArg.Quoted(s) => assert s == "\\\\",
+        _ => assert false,
+    }
+    match r3.args[1u64] {
+        ParsedArg.Int(n) => assert n == 7i32,
+        _ => assert false,
+    }
+
+    // Multibyte UTF-8 and spaces preserved inside quoted strings.
+    let r_utf: ParseResult = parse(t, "/q \"hello é 中 🚀\"", 0u8)
+    assert r_utf.ok
+    match r_utf.args[0u64] {
+        ParsedArg.Quoted(s) => assert s == "hello é 中 🚀",
+        _ => assert false,
+    }
+
+    // Unterminated quote, dangling backslash before EOF, and escaped closing quote.
+    assert !parse(t, "/q \"", 0u8).ok
+    assert !parse(t, "/q \"\\", 0u8).ok
+    assert !parse(t, "/q \"\\\"", 0u8).ok
+    assert !parse(t, "/q \"\\\\\\\"", 0u8).ok
+    // Unsupported escapes (\n, \t) and embedded quote in unquoted word.
+    assert !parse(t, "/q \"\\n\"", 0u8).ok
+    assert !parse(t, "/q \"\\t\"", 0u8).ok
+    assert !parse(t, "/q foo\"bar", 0u8).ok
+}
+
+test "cmd_coord_and_numeric_overflow_edges" {
+    let t: CmdTree = build_sample_tree()
+
+    // Coordinates: bare ~/^, signed decimals, extremes, and malformed/overflow rejections.
+    let rc_ok: ParseResult = parse(t, "/tp @s ~-0.5 ~+2.5 ^-1.25", 2u8)
+    assert rc_ok.ok
+    let rc_bare: ParseResult = parse(t, "/tp @s ^ ~ ^", 2u8)
+    assert rc_bare.ok
+    assert !parse(t, "/tp @s ~1e309 0 0", 2u8).ok
+    assert !parse(t, "/tp @s ~-1e309 0 0", 2u8).ok
+    assert !parse(t, "/tp @s ~NaN 0 0", 2u8).ok
+    assert !parse(t, "/tp @s ~inf 0 0", 2u8).ok
+    assert !parse(t, "/tp @s ~- 0 0", 2u8).ok
+    assert !parse(t, "/tp @s ^+ 0 0", 2u8).ok
+    assert !parse(t, "/tp @s ~~ 0 0", 2u8).ok
+    assert !parse(t, "/tp @s ^^ 0 0", 2u8).ok
+    assert !parse(t, "/tp @s ^~1 0 0", 2u8).ok
+
+    // BlockPos i32 extremes and overflow.
+    assert parse(t, "/setblock ~2147483647 ^-2147483648 0 minecraft:stone", 2u8).ok
+    assert !parse(t, "/setblock 2147483648 0 0 minecraft:stone", 2u8).ok
+    assert !parse(t, "/setblock -2147483649 0 0 minecraft:stone", 2u8).ok
+    assert !parse(t, "/setblock ~2147483648 0 0 minecraft:stone", 2u8).ok
+    assert !parse(t, "/setblock ^-2147483649 0 0 minecraft:stone", 2u8).ok
+    assert !parse(t, "/setblock ~1.0 0 0 minecraft:stone", 2u8).ok
+
+    // Long overflow (both sides) and signed/leading-zero inputs.
+    assert parse(t, "/seed +42", 4u8).ok
+    assert parse(t, "/seed -0", 4u8).ok
+    assert parse(t, "/seed 000000000000000000001", 4u8).ok
+    assert !parse(t, "/seed -9223372036854775809", 4u8).ok
+    assert !parse(t, "/seed 9223372036854775808", 4u8).ok
+    assert !parse(t, "/seed 999999999999999999999999999", 4u8).ok
+
+    // Unbounded Int edges, exact Long 2^53 bounds, fractional bounds, and NaN/inverted bounds.
+    let bt: CmdTree = CmdTree.new()
+    let ci: u32 = CmdTree.add_literal(mut bt, "i")
+    let ai: u32 = CmdTree.add_arg(mut bt, "v", ArgKind.Int)
+    CmdTree.set_exec(mut bt, ai, 1u32)
+    CmdTree.add_child(mut bt, ROOT_NODE, ci)
+    CmdTree.add_child(mut bt, ci, ai)
+
+    let cl: u32 = CmdTree.add_literal(mut bt, "l")
+    let al: u32 = CmdTree.add_arg(mut bt, "v", ArgKind.Long)
+    CmdTree.set_range(mut bt, al, -9007199254740992.0f64, 9007199254740992.0f64)
+    CmdTree.set_exec(mut bt, al, 2u32)
+    CmdTree.add_child(mut bt, ROOT_NODE, cl)
+    CmdTree.add_child(mut bt, cl, al)
+
+    let clf: u32 = CmdTree.add_literal(mut bt, "lf")
+    let alf: u32 = CmdTree.add_arg(mut bt, "v", ArgKind.Long)
+    CmdTree.set_range(mut bt, alf, 4.5f64, 5.5f64)
+    CmdTree.set_exec(mut bt, alf, 3u32)
+    CmdTree.add_child(mut bt, ROOT_NODE, clf)
+    CmdTree.add_child(mut bt, clf, alf)
+
+    let qnan: f64 = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+    let cn_i: u32 = CmdTree.add_literal(mut bt, "ni")
+    let an_i: u32 = CmdTree.add_arg(mut bt, "v", ArgKind.Int)
+    CmdTree.set_range(mut bt, an_i, qnan, 10.0f64)
+    CmdTree.set_exec(mut bt, an_i, 4u32)
+    CmdTree.add_child(mut bt, ROOT_NODE, cn_i)
+    CmdTree.add_child(mut bt, cn_i, an_i)
+
+    let cn_l: u32 = CmdTree.add_literal(mut bt, "nl")
+    let an_l: u32 = CmdTree.add_arg(mut bt, "v", ArgKind.Long)
+    CmdTree.set_range(mut bt, an_l, 0.0f64, qnan)
+    CmdTree.set_exec(mut bt, an_l, 5u32)
+    CmdTree.add_child(mut bt, ROOT_NODE, cn_l)
+    CmdTree.add_child(mut bt, cn_l, an_l)
+
+    let cn_f: u32 = CmdTree.add_literal(mut bt, "nf")
+    let an_f: u32 = CmdTree.add_arg(mut bt, "v", ArgKind.Float)
+    CmdTree.set_range(mut bt, an_f, qnan, qnan)
+    CmdTree.set_exec(mut bt, an_f, 6u32)
+    CmdTree.add_child(mut bt, ROOT_NODE, cn_f)
+    CmdTree.add_child(mut bt, cn_f, an_f)
+
+    let cn_d: u32 = CmdTree.add_literal(mut bt, "nd")
+    let an_d: u32 = CmdTree.add_arg(mut bt, "v", ArgKind.Double)
+    CmdTree.set_range(mut bt, an_d, 0.0f64, qnan)
+    CmdTree.set_exec(mut bt, an_d, 7u32)
+    CmdTree.add_child(mut bt, ROOT_NODE, cn_d)
+    CmdTree.add_child(mut bt, cn_d, an_d)
+
+    let cinv: u32 = CmdTree.add_literal(mut bt, "inv")
+    let ainv: u32 = CmdTree.add_arg(mut bt, "v", ArgKind.Int)
+    CmdTree.set_range(mut bt, ainv, 10.0f64, 5.0f64)
+    CmdTree.set_exec(mut bt, ainv, 8u32)
+    CmdTree.add_child(mut bt, ROOT_NODE, cinv)
+    CmdTree.add_child(mut bt, cinv, ainv)
+
+    assert parse(bt, "/i 2147483647", 0u8).ok
+    assert parse(bt, "/i -2147483648", 0u8).ok
+    assert parse(bt, "/i +5", 0u8).ok
+    assert parse(bt, "/i -0", 0u8).ok
+    assert parse(bt, "/i 000000000000000000001", 0u8).ok
+    assert !parse(bt, "/i 2147483648", 0u8).ok
+    assert !parse(bt, "/i -2147483649", 0u8).ok
+
+    // Exact i64 vs f64 range checks above 2^53 (2^53 + 1 must NOT round down into range).
+    assert parse(bt, "/l 9007199254740992", 0u8).ok
+    assert parse(bt, "/l -9007199254740992", 0u8).ok
+    assert !parse(bt, "/l 9007199254740993", 0u8).ok
+    assert !parse(bt, "/l -9007199254740993", 0u8).ok
+    assert !parse(bt, "/lf 4", 0u8).ok
+    assert parse(bt, "/lf 5", 0u8).ok
+    assert !parse(bt, "/lf 6", 0u8).ok
+
+    // NaN bounds and inverted bounds reject all inputs.
+    assert !parse(bt, "/ni 5", 0u8).ok
+    assert !parse(bt, "/nl 5", 0u8).ok
+    assert !parse(bt, "/nf 5.0", 0u8).ok
+    assert !parse(bt, "/nd 5.0", 0u8).ok
+    assert !parse(bt, "/inv 7", 0u8).ok
+
+    // Double syntax & non-finite rejection.
+    assert parse(t, "/mek radiation add @p .5", 2u8).ok
+    assert parse(t, "/mek radiation add @p 5.", 2u8).ok
+    assert parse(t, "/mek radiation add @p +2.5", 2u8).ok
+    assert parse(t, "/mek radiation add @p 1e-400", 2u8).ok
+    assert !parse(t, "/mek radiation add @p 1e309", 2u8).ok
+    assert !parse(t, "/mek radiation add @p -1e309", 2u8).ok
+    assert !parse(t, "/mek radiation add @p Infinity", 2u8).ok
+    assert !parse(t, "/mek radiation add @p NaN", 2u8).ok
+}
+
+test "cmd_selector_hardening" {
+    let t: CmdTree = build_sample_tree()
+
+    // Duplicate selector options must be rejected rather than silently overwriting.
+    let rd1: ParseResult = parse(t, "/tp @e[limit=1, limit=2] 0 0 0", 2u8)
+    assert !rd1.ok && rd1.err_msg.contains("duplicate")
+    let rd2: ParseResult = parse(t, "/tp @e[type=cow, type=zombie] 0 0 0", 2u8)
+    assert !rd2.ok && rd2.err_msg.contains("duplicate")
+    let rd3: ParseResult = parse(t, "/tp @e[sort=nearest, sort=random] 0 0 0", 2u8)
+    assert !rd3.ok && rd3.err_msg.contains("duplicate")
+    let rd4: ParseResult = parse(t, "/tp @e[distance=..5, distance=..100] 0 0 0", 2u8)
+    assert !rd4.ok && rd4.err_msg.contains("duplicate")
+
+    // Triple-dot distance ranges rejected; valid boundary ranges accepted.
+    assert !parse(t, "/tp @e[distance=0...5] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[distance=...5] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[distance=1...] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[distance=...] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[distance=1e309] 0 0 0", 2u8).ok
+    assert parse(t, "/tp @e[distance=0..0] 0 0 0", 2u8).ok
+    assert parse(t, "/tp @e[distance=..0] 0 0 0", 2u8).ok
+    assert parse(t, "/tp @e[distance=0..] 0 0 0", 2u8).ok
+
+    // Limit extremes, trailing comma, type edge forms, and trailing characters.
+    assert parse(t, "/tp @e[limit=2147483647] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[limit=2147483648] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[limit=-1] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[limit=99999999999999999999] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[limit=1,] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[type=!] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[type=#] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[type=!#] 0 0 0", 2u8).ok
+    assert parse(t, "/tp @e[type=!#minecraft:undead] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[limit=1]x 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[]x 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @", 2u8).ok
+}
+
+test "cmd_empty_and_tab_completion_edges" {
+    let t: CmdTree = build_sample_tree()
+
+    // Empty, whitespace, double-slash, and empty tree inputs.
+    assert !parse(t, "/   ", 4u8).ok
+    assert !parse(t, "\t/\n", 4u8).ok
+    assert !parse(t, "//mek info", 4u8).ok
+    assert parse(t, "  /  mek info  ", 0u8).ok
+    assert !parse(t, "/say   ", 0u8).ok
+    let empty_tree: CmdTree = CmdTree { nodes: [] }
+    assert !parse(empty_tree, "", 0u8).ok
+    assert suggest(empty_tree, "", 0u8).len() == 0u64
+    assert format_usage(empty_tree, "", 0u8) == ""
+    assert CmdTree.find_root(empty_tree, "mek") is .None
+
+    // Whitespace-only tab completion replaces at end of input.
+    let sw: Vec<Suggestion> = suggest(t, "/   ", 0u8)
+    assert sw.len() == 5u64 && sw[0u64].start == 4u32 && sw[0u64].end == 4u32
+
+    // Tab completion after quoted args with spaces, selectors with spaces, and 3-axis coords.
+    let ct: CmdTree = CmdTree.new()
+    let run: u32 = CmdTree.add_literal(mut ct, "run")
+    let qa: u32 = CmdTree.add_arg(mut ct, "msg", ArgKind.Quoted)
+    let en: u32 = CmdTree.add_arg(mut ct, "opt", ArgKind.Enum)
+    CmdTree.set_enum(mut ct, en, ["beta", "alpha", "alpha", ""])
+    CmdTree.add_child(mut ct, ROOT_NODE, run)
+    CmdTree.add_child(mut ct, run, qa)
+    CmdTree.add_child(mut ct, qa, en)
+
+    let sel_cmd: u32 = CmdTree.add_literal(mut ct, "at")
+    let sel_a: u32 = CmdTree.add_arg(mut ct, "who", ArgKind.Selector)
+    let pos_a: u32 = CmdTree.add_arg(mut ct, "pos", ArgKind.BlockPos)
+    let done: u32 = CmdTree.add_literal(mut ct, "go")
+    CmdTree.add_child(mut ct, ROOT_NODE, sel_cmd)
+    CmdTree.add_child(mut ct, sel_cmd, sel_a)
+    CmdTree.add_child(mut ct, sel_a, pos_a)
+    CmdTree.add_child(mut ct, pos_a, done)
+
+    let sq1: Vec<Suggestion> = suggest(ct, "/run \"hello \\\"world\\\"\" ", 0u8)
+    assert sq1.len() == 2u64 && sq1[0u64].text == "alpha" && sq1[1u64].text == "beta"
+    let sq_no_sp: Vec<Suggestion> = suggest(ct, "/run \"hello world\"", 0u8)
+    assert sq_no_sp.len() == 0u64
+    let sq_unterm: Vec<Suggestion> = suggest(ct, "/run \"hello world", 0u8)
+    assert sq_unterm.len() == 0u64
+
+    let ss_sp: Vec<Suggestion> = suggest(ct, "/at @e[type=cow, limit=1] 1 ~2 ^-3 g", 0u8)
+    assert ss_sp.len() == 1u64 && ss_sp[0u64].text == "go"
+    assert ss_sp[0u64].start == 35u32 && ss_sp[0u64].end == 36u32
+
+    // Diamond DAG deduplicates identical suggestions reached via Int and Double branches.
+    let dt: CmdTree = CmdTree.new()
+    let du: u32 = CmdTree.add_literal(mut dt, "u")
+    let di: u32 = CmdTree.add_arg(mut dt, "i", ArgKind.Int)
+    let dd: u32 = CmdTree.add_arg(mut dt, "d", ArgKind.Double)
+    let shared: u32 = CmdTree.add_literal(mut dt, "px")
+    CmdTree.add_child(mut dt, ROOT_NODE, du)
+    CmdTree.add_child(mut dt, du, di)
+    CmdTree.add_child(mut dt, du, dd)
+    CmdTree.add_child(mut dt, di, shared)
+    CmdTree.add_child(mut dt, dd, shared)
+    let sd: Vec<Suggestion> = suggest(dt, "/u 10 p", 0u8)
+    assert sd.len() == 1u64 && sd[0u64].text == "px"
+
+    // format_error clamps oversized err_len and err_pos.
+    let forged: ParseResult = ParseResult {
+        ok: false,
+        handler_id: NO_HANDLER,
+        args: [],
+        err_pos: 1u32,
+        err_msg: "boom",
+        err_len: std.u32.MAX,
+    }
+    assert format_error("abcd", forged) == "abcd\n ^~~ boom"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hardening_probe(
+    tree: CmdTree,
+    empty: [u8],
+    lit: [u8],
+    dist_ok: [u8],
+    dist_bad_triple: [u8],
+    dist_bad_rev: [u8],
+    type_ok: [u8],
+    type_bad: [u8],
+    int_max: [u8],
+    int_ovf: [u8],
+    coord_ovf: [u8],
+    coord_nan: [u8]
+) -> bool {
+    if scan_literal(empty, 0u64, lit) is .Some(_) {
+        return false
+    }
+    if scan_literal(lit, 0u64, empty) is .Some(_) {
+        return false
+    }
+    if scan_literal(lit, 99u64, lit) is .Some(_) {
+        return false
+    }
+    if scan_ident(empty, 0u64) is .Some(_) {
+        return false
+    }
+    if scan_coord(coord_ovf, 0u64) is .Some(_) || scan_coord(coord_nan, 0u64) is .Some(_) {
+        return false
+    }
+    if scan_block_coord(int_ovf, 0u64) is .Some(_) {
+        return false
+    }
+    if parse_distance_range(dist_ok, 0u64, dist_ok.len()) is .None {
+        return false
+    }
+    if parse_distance_range(dist_bad_triple, 0u64, dist_bad_triple.len()) is .Some(_) {
+        return false
+    }
+    if parse_distance_range(dist_bad_rev, 0u64, dist_bad_rev.len()) is .Some(_) {
+        return false
+    }
+    if !is_valid_type_filter(type_ok, 0u64, type_ok.len()) || is_valid_type_filter(type_bad, 0u64, type_bad.len()) {
+        return false
+    }
+    if parse_i32_ascii(int_max, 0u64, int_max.len()) != .Some(std.i32.MAX) {
+        return false
+    }
+    if parse_i32_ascii(int_ovf, 0u64, int_ovf.len()) is .Some(_) {
+        return false
+    }
+    if bytes_eq_str(lit, std.u64.MAX, "mek") {
+        return false
+    }
+    if !i64_gt_f64(9007199254740993i64, 9007199254740992.0f64) {
+        return false
+    }
+    if !i64_lt_f64(-9007199254740993i64, -9007199254740992.0f64) {
+        return false
+    }
+    CmdTree.node_count(tree) > 1u32 && CmdTree.find_root(tree, "mek") is .Some(_)
+}
+
+test "cmd_zero_alloc_hardening_scanners" {
+    let t: CmdTree = build_sample_tree()
+    let empty: [u8] = ""
+    let lit: [u8] = "mek"
+    let dist_ok: [u8] = "1.5..10"
+    let dist_bad_triple: [u8] = "0...5"
+    let dist_bad_rev: [u8] = "10..2"
+    let type_ok: [u8] = "!#minecraft:undead"
+    let type_bad: [u8] = "a/b:c"
+    let int_max: [u8] = "2147483647"
+    let int_ovf: [u8] = "2147483648"
+    let coord_ovf: [u8] = "~1e309"
+    let coord_nan: [u8] = "^NaN"
+    assert zero_alloc_hardening_probe(
+        t, empty, lit, dist_ok, dist_bad_triple, dist_bad_rev,
+        type_ok, type_bad, int_max, int_ovf, coord_ovf, coord_nan
+    )
 }

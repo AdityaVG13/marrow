@@ -730,3 +730,330 @@ test "region crafted header, version, flags, unsorted, duplicate, and trailing b
     assert (try region_verify_all(base.view_of()[0u64..20u64])) is .Err(.Truncated)
     assert region_count(b"MS") == 0u32
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial hardening regression tests (seed 0x6D6172726F77u64)
+// ---------------------------------------------------------------------------
+
+priv fn reseal_wal_record(mut raw: [u8], pos: u64, plen: u64) {
+    let padded: u64 = align4(plen)
+    let c0: u32 = std.hash.crc32(raw[pos..pos + WAL_CRC_OFF])
+    let c1: u32 = if padded > 0u64 {
+        std.hash.crc32_from(c0, raw[pos + WAL_HEADER_BYTES..pos + WAL_HEADER_BYTES + padded])
+    } else {
+        c0
+    }
+    wire.put_u32_le(mut raw, pos + WAL_CRC_OFF, c1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_save_adversarial_probe(
+    wal_ok: [u8],
+    wal_bad: [u8],
+    reg_ok: [u8],
+    reg_bad_off: [u8],
+    blob_bad_len: [u8],
+) -> u64 {
+    let hits: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < wal_ok.len() {
+        let step: Result<Option<WalSpan>, SaveError> = try wal_next(wal_ok, pos)
+        if step is .Ok(opt) {
+            if opt is .Some(span) {
+                hits += 1u64
+                pos = span.next_off
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if (try wal_next(wal_ok, wal_ok.len())) is .Ok(.None) { hits += 1u64 }
+    if (try wal_next(wal_ok, 0xFFFF_FFFF_FFFF_FFFFu64)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try wal_next(wal_ok[0u64..wal_ok.len() - 1u64], 0u64)) is .Ok(_) { hits += 1u64 }
+    if (try wal_next(wal_bad, 0u64)) is .Err(.BadChecksum) { hits += 1u64 }
+
+    if (try region_get_checked(reg_ok, 10u64)) is .Ok(.Some(_)) { hits += 1u64 }
+    if (try region_get_checked(reg_ok, 99u64)) is .Ok(.None) { hits += 1u64 }
+    if (try region_get_checked(reg_bad_off, 10u64)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try region_verify_all(reg_bad_off)) is .Err(.BadHeader) { hits += 1u64 }
+
+    if (try inspect_blob(blob_bad_len)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try inspect_blob(b"MSAV2\x00\x00\x00")) is .Err(.BadMagic) { hits += 1u64 }
+    hits
+}
+
+test "adversarial blobframe bad-version, huge-length, tamper, and inspect_blob mismatch" {
+    let base: Vec<u8> = encode_blob(0x1234u64, 1u32, b"abcd", false)
+
+    // Bad format magic versions (even with resealed CRC + BLAKE3).
+    let v0: Vec<u8> = clone_vec(base.view_of())
+    v0[4u64] = '0'
+    reseal_blob(mut v0.view_of_mut())
+    assert (try inspect_blob(v0.view_of())) is .Err(.BadMagic)
+    assert (try decode_blob(v0.view_of(), 64u32)) is .Err(.BadMagic)
+
+    let v2: Vec<u8> = clone_vec(base.view_of())
+    v2[4u64] = '2'
+    reseal_blob(mut v2.view_of_mut())
+    assert (try inspect_blob(v2.view_of())) is .Err(.BadMagic)
+    assert (try decode_blob(v2.view_of(), 64u32)) is .Err(.BadMagic)
+
+    let vpad: Vec<u8> = clone_vec(base.view_of())
+    vpad[5u64] = 1u8
+    reseal_blob(mut vpad.view_of_mut())
+    assert (try inspect_blob(vpad.view_of())) is .Err(.BadMagic)
+    assert (try decode_blob(vpad.view_of(), 64u32)) is .Err(.BadMagic)
+
+    // Boundary caller schema_version values round-trip cleanly.
+    let sv0: DecodedBlob = must_decode(encode_blob(1u64, 0u32, b"x", false).view_of(), 16u32)
+    assert sv0.schema_version == 0u32
+    let svmax: DecodedBlob = must_decode(encode_blob(1u64, 0xFFFF_FFFFu32, b"x", false).view_of(), 16u32)
+    assert svmax.schema_version == 0xFFFF_FFFFu32
+
+    // Header-only 72-byte frame declaring stored_len = raw_len = 0xFFFF_FFFF (no OOM).
+    let huge_hdr: Vec<u8> = encode_blob(1u64, 1u32, [], false)
+    wire.put_u32_le(mut huge_hdr.view_of_mut(), 24u64, 0xFFFF_FFFFu32)
+    wire.put_u32_le(mut huge_hdr.view_of_mut(), 28u64, 0xFFFF_FFFFu32)
+    reseal_blob(mut huge_hdr.view_of_mut())
+    assert (try inspect_blob(huge_hdr.view_of())).is_ok()
+    assert (try decode_blob(huge_hdr.view_of(), 0xFFFF_FFFFu32)) is .Err(.Truncated)
+
+    // Uncompressed raw_len != stored_len rejected by both inspect_blob and decode_blob.
+    let bad_len: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u32_le(mut bad_len.view_of_mut(), 24u64, 0xFFFF_FFFFu32)
+    reseal_blob(mut bad_len.view_of_mut())
+    assert (try inspect_blob(bad_len.view_of())) is .Err(.BadHeader)
+    assert (try decode_blob(bad_len.view_of(), 0xFFFF_FFFFu32)) is .Err(.BadHeader)
+
+    // Compressed empty stored stream with raw_len = 0xFFFF_FFFF must not allocate 4 GiB.
+    let empty_cmp: Vec<u8> = write_blob_frame(1u64, 1u32, BLOB_FLAG_DEFLATE, 0xFFFF_FFFFu32, [])
+    assert (try decode_blob(empty_cmp.view_of(), 1024u32)) is .Err(.TooLarge)
+    assert (try decode_blob(empty_cmp.view_of(), 0xFFFF_FFFFu32)) is .Err(.CorruptStream)
+
+    // Valid empty raw DEFLATE [0x03, 0x00] with raw_len = 0 vs raw_len = 1.
+    let ok_z: Vec<u8> = write_blob_frame(1u64, 1u32, BLOB_FLAG_DEFLATE, 0u32, [0x03u8, 0x00u8])
+    let dec_z: DecodedBlob = must_decode(ok_z.view_of(), 0u32)
+    assert dec_z.compressed && dec_z.payload.len() == 0u64
+    let bad_z: Vec<u8> = write_blob_frame(1u64, 1u32, BLOB_FLAG_DEFLATE, 1u32, [0x03u8, 0x00u8])
+    assert (try decode_blob(bad_z.view_of(), 16u32)) is .Err(.CorruptStream)
+
+    // High-ratio compressed bomb rejected before inflation when raw_len > max_raw_len.
+    let zeros: Vec<u8> = Vec.filled<u8>(131_072u64, 0u8)
+    let bomb: Vec<u8> = encode_blob(7u64, 1u32, zeros.view_of(), true)
+    assert bomb.len() < 1024u64
+    assert (try decode_blob(bomb.view_of(), 131_071u32)) is .Err(.TooLarge)
+    assert (try decode_blob(bomb.view_of(), 131_072u32)).is_ok()
+
+    // Empty frame truncation & trailing byte, plus BLAKE3 digest tamper.
+    let empty_frame: Vec<u8> = encode_blob(1u64, 1u32, [], false)
+    assert (try decode_blob(empty_frame.view_of()[0u64..71u64], 0u32)) is .Err(.Truncated)
+    let empty_trail: Vec<u8> = clone_vec(empty_frame.view_of())
+    empty_trail.push(0u8)
+    assert (try decode_blob(empty_trail.view_of(), 0u32)) is .Err(.BadHeader)
+    let bad_sig: Vec<u8> = clone_vec(empty_frame.view_of())
+    bad_sig[BLOB_DIGEST_OFF] = bad_sig[BLOB_DIGEST_OFF] ^ 0x01u8
+    assert (try decode_blob(bad_sig.view_of(), 0u32)) is .Err(.BadChecksum)
+}
+
+test "adversarial wal recovery, non-zero pad with valid crc, zero tail, and align4 boundary" {
+    let log: WalLog = WalLog.new()
+    log.append(1u64, 1u16, b"a")
+    log.append(2u64, 2u16, [])
+    let off2: u64 = log.len()
+    log.append(3u64, 3u16, b"cd")
+    let off3: u64 = log.len()
+    log.append(4u64, 4u16, b"efgh")
+    let base: Vec<u8> = log.into_vec()
+
+    // Non-zero pad byte WITH recomputed CRC-32 still rejected; stops before record 4.
+    let bad_pad: Vec<u8> = clone_vec(base.view_of())
+    bad_pad[off2 + WAL_HEADER_BYTES + 2u64] = 0x55u8
+    reseal_wal_record(mut bad_pad.view_of_mut(), off2, 2u64)
+    let rp: WalReplay = wal_replay(bad_pad.view_of())
+    assert rp.entries.len() == 2u64 && rp.valid_bytes == off2
+    assert rp.has_corruption && !rp.truncated_tail && rp.corrupt_offset == off2
+
+    // All-zero 20-byte tail rejected as corruption (CRC-32 of 16 zero bytes != 0).
+    let ztail: Vec<u8> = clone_vec(base.view_of())
+    let zi: u64 = 0u64
+    while zi < WAL_HEADER_BYTES {
+        ztail.push(0u8)
+        zi += 1u64
+    }
+    let rz: WalReplay = wal_replay(ztail.view_of())
+    assert rz.entries.len() == 4u64 && rz.valid_bytes == base.len()
+    assert rz.has_corruption && !rz.truncated_tail && rz.corrupt_offset == base.len()
+
+    // Truncate-and-resume after a torn tail recovers all intact + newly appended records.
+    let torn: [u8] = base.view_of()[0u64..off3 + 7u64]
+    let rt: WalReplay = wal_replay(torn)
+    assert rt.entries.len() == 3u64 && rt.valid_bytes == off3 && rt.truncated_tail && !rt.has_corruption
+    let resumed: std.bytes.Bytes = std.bytes.Bytes.new()
+    resumed.push_bytes(torn[0u64..rt.valid_bytes])
+    wal_append(mut resumed, 4u64, 4u16, b"resumed")
+    let rr: WalReplay = wal_replay(resumed.view_of())
+    assert rr.entries.len() == 4u64 && !rr.truncated_tail && !rr.has_corruption
+    assert std.bytes.eq(rr.entries[3u64].payload.view_of(), b"resumed")
+
+    // Downward len, kind, and flags bit flips report corruption without skipping record 4.
+    let bad_len_dn: Vec<u8> = clone_vec(base.view_of())
+    bad_len_dn[off2] = 1u8
+    assert wal_replay(bad_len_dn.view_of()).has_corruption
+    assert wal_replay(bad_len_dn.view_of()).entries.len() == 2u64
+
+    let bad_kind: Vec<u8> = clone_vec(base.view_of())
+    bad_kind[off2 + 12u64] = bad_kind[off2 + 12u64] ^ 0x01u8
+    assert wal_replay(bad_kind.view_of()).has_corruption
+
+    let bad_flags: Vec<u8> = clone_vec(base.view_of())
+    bad_flags[off2 + 14u64] = bad_flags[off2 + 14u64] ^ 0x02u8
+    assert wal_replay(bad_flags.view_of()).has_corruption
+
+    // align4 32-bit boundary values (0xFFFF_FFFD..=0xFFFF_FFFF) must not wrap to 0.
+    let lens: [u32; 3] = [0xFFFF_FFFDu32, 0xFFFF_FFFEu32, 0xFFFF_FFFFu32]
+    let li: u64 = 0u64
+    while li < 3u64 {
+        let wrap: Vec<u8> = clone_vec(base.view_of()[0u64..off3])
+        wire.put_u32_le(mut wrap.view_of_mut(), off2, lens[li])
+        let rw: WalReplay = wal_replay(wrap.view_of())
+        assert rw.entries.len() == 2u64 && rw.valid_bytes == off2 && rw.truncated_tail && !rw.has_corruption
+        li += 1u64
+    }
+
+    // wal_compact with seq = 0 and wal_compact_after with u64::MAX.
+    let zlog: WalLog = WalLog.new()
+    zlog.append(0u64, 1u16, b"z")
+    let zrep: WalReplay = wal_replay(zlog.as_bytes())
+    let zc: Vec<u8> = wal_compact(b"s", zrep.entries.view_of())
+    assert wal_replay(zc.view_of()).entries[0u64].seq == 0u64
+    let maxc: Vec<u8> = wal_compact_after(0xFFFF_FFFF_FFFF_FFFFu64, b"s", zrep.entries.view_of())
+    assert wal_replay(maxc.view_of()).entries.len() == 1u64
+}
+
+test "adversarial region overlap, gap, huge count/offset, zero-alloc probe, and seeded fuzz" {
+    let b: RegionBuilder = RegionBuilder.new()
+    b.put(10u64, b"ten")
+    b.put(20u64, b"twenty")
+    let base: Vec<u8> = must_finish_region(move b)
+    let off_base: u64 = REGION_HEADER_BYTES + 16u64
+    let len_base: u64 = REGION_HEADER_BYTES + 32u64
+    let crc_base: u64 = REGION_HEADER_BYTES + 40u64
+
+    // Overlapping entries (both reference off = 0, len = 3) rejected to block O(N*M) CRC DoS.
+    let overlap: Vec<u8> = clone_vec(base.view_of())
+    let crc_ten: u32 = std.hash.crc32(b"ten")
+    wire.put_u64_le(mut overlap.view_of_mut(), off_base + 8u64, 0u64)
+    wire.put_u32_le(mut overlap.view_of_mut(), len_base + 4u64, 3u32)
+    wire.put_u32_le(mut overlap.view_of_mut(), crc_base + 4u64, crc_ten)
+    reseal_region(mut overlap.view_of_mut(), 2u64)
+    assert (try region_verify_all(overlap.view_of())) is .Err(.BadHeader)
+    assert (try RegionStore.from_bytes(move overlap)) is .Err(.BadHeader)
+
+    // Gapped entries (entry 0 len = 2, entry 1 off = 3) rejected.
+    let gapped: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u32_le(mut gapped.view_of_mut(), len_base, 2u32)
+    wire.put_u32_le(mut gapped.view_of_mut(), crc_base, std.hash.crc32(b"te"))
+    reseal_region(mut gapped.view_of_mut(), 2u64)
+    assert (try region_verify_all(gapped.view_of())) is .Err(.BadHeader)
+
+    // Unreferenced trailing byte inside arena rejected.
+    let tail_gap: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u32_le(mut tail_gap.view_of_mut(), len_base + 4u64, 5u32)
+    wire.put_u32_le(mut tail_gap.view_of_mut(), crc_base + 4u64, std.hash.crc32(b"twent"))
+    reseal_region(mut tail_gap.view_of_mut(), 2u64)
+    assert (try region_verify_all(tail_gap.view_of())) is .Err(.BadHeader)
+
+    // Swapped out-of-order arena offsets rejected.
+    let swapped: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u64_le(mut swapped.view_of_mut(), off_base, 3u64)
+    wire.put_u32_le(mut swapped.view_of_mut(), len_base, 6u32)
+    wire.put_u32_le(mut swapped.view_of_mut(), crc_base, std.hash.crc32(b"twenty"))
+    wire.put_u64_le(mut swapped.view_of_mut(), off_base + 8u64, 0u64)
+    wire.put_u32_le(mut swapped.view_of_mut(), len_base + 4u64, 3u32)
+    wire.put_u32_le(mut swapped.view_of_mut(), crc_base + 4u64, crc_ten)
+    reseal_region(mut swapped.view_of_mut(), 2u64)
+    assert (try region_verify_all(swapped.view_of())) is .Err(.BadHeader)
+
+    // Entry offset = u64::MAX rejected without overflow in both region_verify_all and region_get_checked.
+    let bad_off: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u64_le(mut bad_off.view_of_mut(), off_base, 0xFFFF_FFFF_FFFF_FFFFu64)
+    reseal_region(mut bad_off.view_of_mut(), 2u64)
+    assert (try region_verify_all(bad_off.view_of())) is .Err(.BadHeader)
+    assert (try region_get_checked(bad_off.view_of(), 10u64)) is .Err(.BadHeader)
+
+    // Huge count = 0xFFFF_FFFF and non-zero reserved word.
+    let huge_cnt: Vec<u8> = must_finish_region(move RegionBuilder.new())
+    wire.put_u32_le(mut huge_cnt.view_of_mut(), 8u64, 0xFFFF_FFFFu32)
+    reseal_region(mut huge_cnt.view_of_mut(), 0u64)
+    assert (try region_verify_all(huge_cnt.view_of())) is .Err(.BadHeader)
+    wire.put_u64_le(mut huge_cnt.view_of_mut(), 16u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+    reseal_region(mut huge_cnt.view_of_mut(), 0u64)
+    assert (try region_verify_all(huge_cnt.view_of())) is .Err(.Truncated)
+
+    let bad_res: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u32_le(mut bad_res.view_of_mut(), 24u64, 7u32)
+    reseal_region(mut bad_res.view_of_mut(), 2u64)
+    assert (try region_verify_all(bad_res.view_of())) is .Err(.BadHeader)
+
+    // Zero-alloc probe for wal_next, region_get_checked, and inspect_blob rejection.
+    let wlog: WalLog = WalLog.new()
+    wlog.append(1u64, 1u16, b"hi")
+    wlog.append(2u64, 2u16, [])
+    let wal_ok: Vec<u8> = wlog.into_vec()
+    let wal_bad: Vec<u8> = clone_vec(wal_ok.view_of())
+    wal_bad[WAL_CRC_OFF] = wal_bad[WAL_CRC_OFF] ^ 0xFFu8
+    let blob_bad: Vec<u8> = encode_blob(1u64, 1u32, b"abcd", false)
+    wire.put_u32_le(mut blob_bad.view_of_mut(), 24u64, 99u32)
+    reseal_blob(mut blob_bad.view_of_mut())
+    let hits: u64 = zero_alloc_save_adversarial_probe(
+        wal_ok.view_of(),
+        wal_bad.view_of(),
+        base.view_of(),
+        bad_off.view_of(),
+        blob_bad.view_of(),
+    )
+    assert hits == 12u64
+
+    // Seeded mutation fuzz (seed 0x6D6172726F77u64): never traps across BlobFrame, WAL, RegionStore.
+    let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
+    let blob_ok: Vec<u8> = encode_blob(55u64, 2u32, make_repetitive(256u64).view_of(), true)
+    let trial: u64 = 0u64
+    while trial < 256u64 {
+        let mode: u64 = trial & 3u64
+        let sample: Vec<u8> = if mode == 0u64 {
+            clone_vec(blob_ok.view_of())
+        } else if mode == 1u64 {
+            clone_vec(wal_ok.view_of())
+        } else if mode == 2u64 {
+            clone_vec(base.view_of())
+        } else {
+            std.rand.stream_bytes(0x6D6172726F77u64 ^ trial, rng.below(192u64))
+        }
+        if sample.len() > 0u64 {
+            let flips: u64 = 1u64 + rng.below(4u64)
+            let f: u64 = 0u64
+            while f < flips {
+                let idx: u64 = rng.below(sample.len())
+                sample[idx] = sample[idx] ^ (1u64 << rng.below(8u64)).to_u8()
+                f += 1u64
+            }
+        }
+        let end: u64 = if sample.len() > 0u64 && (trial & 7u64) == 0u64 {
+            rng.below(sample.len())
+        } else {
+            sample.len()
+        }
+        let view: [u8] = sample.view_of()[0u64..end]
+        let _ = try inspect_blob(view)
+        let _ = try decode_blob(view, 4096u32)
+        let _ = try wal_next(view, 0u64)
+        let _ = wal_replay(view)
+        let _ = region_count(view)
+        let _ = region_get(view, 10u64)
+        let _ = try region_get_checked(view, 10u64)
+        let _ = try region_verify_all(view)
+        trial += 1u64
+    }
+}

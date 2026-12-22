@@ -157,20 +157,27 @@ priv fn decompress_gzip(raw: [u8], max_raw_bytes: u64) -> Vec<u8> fails { NbtErr
         max_blocks: MAX_DEFLATE_BLOCKS,
         size_hint: compute_inflate_hint(body.len(), max_raw_bytes),
     }
-    let out: Vec<u8> = try {
-        std.compress.deflate.inflate(body, opts)?
-    } catch {
-        _ => fail NbtError.BadCompression,
+    let inf_res: Result<std.compress.deflate.Inflated, std.compress.deflate.Error> =
+        try std.compress.deflate.inflate_consumed(body, opts, std.compress.deflate.WINDOW)
+    let inf: std.compress.deflate.Inflated = match inf_res {
+        .Ok { value } => move value,
+        .Err { error } => match error {
+            .Truncated => fail NbtError.Truncated,
+            _ => fail NbtError.BadCompression,
+        },
     }
-    let actual_crc: u32 = std.hash.crc32_from(0u32, out.view_of())
+    if inf.consumed != body.len() {
+        fail NbtError.BadCompression
+    }
+    let actual_crc: u32 = std.hash.crc32_from(0u32, inf.bytes.view_of())
     if actual_crc != expected_crc {
         fail NbtError.BadChecksum
     }
-    let actual_isize: u32 = (out.len() & 0xFFFF_FFFFu64).to_u32()
+    let actual_isize: u32 = (inf.bytes.len() & 0xFFFF_FFFFu64).to_u32()
     if actual_isize != expected_isize {
         fail NbtError.BadChecksum
     }
-    out
+    move inf.bytes
 }
 
 priv fn decompress_zlib(raw: [u8], max_raw_bytes: u64) -> Vec<u8> fails { NbtError } {
@@ -185,21 +192,29 @@ priv fn decompress_zlib(raw: [u8], max_raw_bytes: u64) -> Vec<u8> fails { NbtErr
     let body_end: u64 = raw.len() - 4u64
     let body: [u8] = raw[2u64..body_end]
     let expected_adler: u32 = read_u32_be(raw, body_end)
+    let window: u64 = 1u64 << ((cmf >> 4u8).to_u64() + 8u64)
     let opts: std.compress.deflate.Options = std.compress.deflate.Options {
         max_out: max_raw_bytes,
         max_blocks: MAX_DEFLATE_BLOCKS,
         size_hint: compute_inflate_hint(body.len(), max_raw_bytes),
     }
-    let out: Vec<u8> = try {
-        std.compress.deflate.inflate(body, opts)?
-    } catch {
-        _ => fail NbtError.BadCompression,
+    let inf_res: Result<std.compress.deflate.Inflated, std.compress.deflate.Error> =
+        try std.compress.deflate.inflate_consumed(body, opts, window)
+    let inf: std.compress.deflate.Inflated = match inf_res {
+        .Ok { value } => move value,
+        .Err { error } => match error {
+            .Truncated => fail NbtError.Truncated,
+            _ => fail NbtError.BadCompression,
+        },
     }
-    let actual_adler: u32 = std.compress.deflate.adler32(out.view_of())
+    if inf.consumed != body.len() {
+        fail NbtError.BadCompression
+    }
+    let actual_adler: u32 = std.compress.deflate.adler32(inf.bytes.view_of())
     if actual_adler != expected_adler {
         fail NbtError.BadChecksum
     }
-    out
+    move inf.bytes
 }
 
 priv fn read_utf8_span(
@@ -448,6 +463,10 @@ priv fn decode_nbt_impl(
         link_child_unchecked(mut doc, parent, name_off, name_len, child_id)
     }
 
+    if pos != total {
+        fail NbtError.InvalidRoot
+    }
+
     doc
 }
 
@@ -462,7 +481,8 @@ pub fn decode_nbt_rootless(raw: [u8], max_depth: u32, max_nodes: u32) -> NbtDoc 
 }
 
 /// Auto-detects gzip (`0x1F 0x8B`), zlib (`0x78 ...` or valid RFC 1950 header), or raw named NBT
-/// (`0x0A`), inflates with a `max_raw_bytes` zip-bomb guard, verifies checksums, and decodes.
+/// (`0x0A`), inflates with a `max_raw_bytes` zip-bomb guard, verifies checksums, rejects trailing
+/// bytes, and decodes.
 pub fn decode_nbt_auto(
     raw: [u8],
     max_raw_bytes: u64,
@@ -499,13 +519,21 @@ priv fn clamp_str_len(len: u64) -> u64 {
     if len > MAX_NBT_STR_LEN { MAX_NBT_STR_LEN } else { len }
 }
 
+priv fn clamp_utf8_len(raw: [u8]) -> u64 {
+    let n: u64 = clamp_str_len(raw.len())
+    while n > 0u64 && n < raw.len() && (raw[n] & 0xC0u8) == 0x80u8 {
+        n -= 1u64
+    }
+    n
+}
+
 priv fn encode_nbt_impl(doc: NbtDoc, mode: RootMode) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_byte(TAG_COMPOUND)
     match mode {
         RootMode.Named => {
             let rraw: [u8] = doc.root_name
-            let rlen: u64 = clamp_str_len(rraw.len())
+            let rlen: u64 = clamp_utf8_len(rraw)
             push_u16_be(mut out, rlen.to_u16())
             if rlen > 0u64 {
                 out.push_bytes(rraw[0u64..rlen])
@@ -545,10 +573,16 @@ priv fn encode_nbt_impl(doc: NbtDoc, mode: RootMode) -> Vec<u8> {
 
         if !is_list {
             out.push_byte(nd.tag)
-            let nlen: u64 = clamp_str_len(ch.name_len.to_u64())
+            let raw_nlen: u64 = ch.name_len.to_u64()
+            let nraw: [u8] = if ch.name_off <= str_pool.len() && raw_nlen <= str_pool.len() - ch.name_off {
+                str_pool[ch.name_off..ch.name_off + raw_nlen]
+            } else {
+                []
+            }
+            let nlen: u64 = clamp_utf8_len(nraw)
             push_u16_be(mut out, nlen.to_u16())
-            if nlen > 0u64 && ch.name_off <= str_pool.len() && nlen <= str_pool.len() - ch.name_off {
-                out.push_bytes(str_pool[ch.name_off..ch.name_off + nlen])
+            if nlen > 0u64 {
+                out.push_bytes(nraw[0u64..nlen])
             }
         }
 
@@ -562,31 +596,49 @@ priv fn encode_nbt_impl(doc: NbtDoc, mode: RootMode) -> Vec<u8> {
             push_u64_be(mut out, nd.data)
         } else if nd.tag == TAG_BYTE_ARRAY {
             let blen: u64 = nd.count.to_u64()
-            out.push_u32_be(nd.count)
-            if blen > 0u64 && nd.data <= byte_pool.len() && blen <= byte_pool.len() - nd.data {
-                out.push_bytes(byte_pool[nd.data..nd.data + blen])
+            if nd.data <= byte_pool.len() && blen <= byte_pool.len() - nd.data {
+                out.push_u32_be(nd.count)
+                if blen > 0u64 {
+                    out.push_bytes(byte_pool[nd.data..nd.data + blen])
+                }
+            } else {
+                out.push_u32_be(0u32)
             }
         } else if nd.tag == TAG_STRING {
-            let slen: u64 = clamp_str_len(nd.count.to_u64())
+            let raw_slen: u64 = nd.count.to_u64()
+            let sraw: [u8] = if nd.data <= str_pool.len() && raw_slen <= str_pool.len() - nd.data {
+                str_pool[nd.data..nd.data + raw_slen]
+            } else {
+                []
+            }
+            let slen: u64 = clamp_utf8_len(sraw)
             push_u16_be(mut out, slen.to_u16())
-            if slen > 0u64 && nd.data <= str_pool.len() && slen <= str_pool.len() - nd.data {
-                out.push_bytes(str_pool[nd.data..nd.data + slen])
+            if slen > 0u64 {
+                out.push_bytes(sraw[0u64..slen])
             }
         } else if nd.tag == TAG_INT_ARRAY {
             let n: u64 = nd.count.to_u64()
-            out.push_u32_be(nd.count)
-            let i: u64 = 0u64
-            while i < n {
-                out.push_u32_be(doc.ints[nd.data + i].to_u32())
-                i += 1u64
+            if nd.data <= doc.ints.len() && n <= doc.ints.len() - nd.data {
+                out.push_u32_be(nd.count)
+                let i: u64 = 0u64
+                while i < n {
+                    out.push_u32_be(doc.ints[nd.data + i].to_u32())
+                    i += 1u64
+                }
+            } else {
+                out.push_u32_be(0u32)
             }
         } else if nd.tag == TAG_LONG_ARRAY {
             let n: u64 = nd.count.to_u64()
-            out.push_u32_be(nd.count)
-            let i: u64 = 0u64
-            while i < n {
-                push_u64_be(mut out, doc.longs[nd.data + i].to_u64())
-                i += 1u64
+            if nd.data <= doc.longs.len() && n <= doc.longs.len() - nd.data {
+                out.push_u32_be(nd.count)
+                let i: u64 = 0u64
+                while i < n {
+                    push_u64_be(mut out, doc.longs[nd.data + i].to_u64())
+                    i += 1u64
+                }
+            } else {
+                out.push_u32_be(0u32)
             }
         } else if nd.tag == TAG_LIST {
             let etag: u8 = if nd.count == 0u32 && nd.elem_tag == TAG_END { TAG_END } else { nd.elem_tag }

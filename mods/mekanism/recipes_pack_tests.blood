@@ -1,0 +1,695 @@
+namespace mekanism
+
+// Tests for `mods/mekanism/recipes_pack.blood`: exact counts, ID uniqueness, shaped pattern
+// uniqueness, alignment with `defs.blood`, lookups, live execution in `MekMachinePool` and
+// `FormulaicAssemblicator`, determinism, and `@budget(max_heap_allocs: 0)` lookup probes.
+
+priv fn mrp_t_count_in_range(idx: craft.RecipeIndex, lo: u32, hi_excl: u32) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < idx.recipes.len() {
+        let rid: u32 = idx.recipes[i].id
+        if rid >= lo && rid < hi_excl {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn mrp_t_assert_produces(idx: craft.RecipeIndex, key: u64, min_count: u32) {
+    let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, key)
+    assert hi - lo >= min_count
+}
+
+priv fn mrp_t_find_recipe_for(idx: craft.RecipeIndex, mtype: u32, out_k: u64) -> Option<craft.RecipeDef> {
+    let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, out_k)
+    let i: u64 = lo.to_u64()
+    let end: u64 = hi.to_u64()
+    while i < end {
+        let r_idx: u64 = idx.out_recipes[i].to_u64()
+        let r: craft.RecipeDef = idx.recipes[r_idx]
+        if r.machine_type == mtype {
+            return .Some(r)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mrp_t_has_ingredient(idx: craft.RecipeIndex, r: craft.RecipeDef, key: u64, min_total: i64) -> bool {
+    let total: i64 = 0i64
+    let i: u64 = r.in_off.to_u64()
+    let end: u64 = i + r.in_len.to_u64()
+    while i < end {
+        let ing: craft.Ingredient = idx.ingredients[i]
+        if ing.key_or_tag == key && ing.count > 0i64 {
+            total += ing.count
+        }
+        i += 1u64
+    }
+    total >= min_total
+}
+
+priv fn mrp_t_has_output(idx: craft.RecipeIndex, r: craft.RecipeDef, key: u64, count: i64, bps: u16) -> bool {
+    let i: u64 = r.out_off.to_u64()
+    let end: u64 = i + r.out_len.to_u64()
+    while i < end {
+        let o: craft.Output = idx.outputs[i]
+        if o.key == key && o.count == count && o.chance_bps == bps {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mrp_t_join2(a: str, b: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn mrp_t_check_item_key(mut seen: Vec<u64>, ns: str, path: str) {
+    let rk: resource.ResourceKey = recipe_item_key(ns, path)
+    assert resource.key_kind(rk) == .Some(.Item)
+    assert resource.key_id(rk) >= 65_536u32
+    assert resource.key_meta_hash(rk) == 0u32
+    seen.push(rk.bits)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrp_t_zero_alloc_lookup_probe(idx: craft.RecipeIndex, mut out: Vec<u32>) -> u64 {
+    let acc: u64 = 0u64
+    if craft.RecipeIndex.find_by_id(idx, MEK_RECIPE_ID_CRUSHER_BASE) is .Some(r0) {
+        acc += r0.to_u64() + 1u64
+    }
+    if craft.RecipeIndex.find_by_id(idx, MEK_RECIPE_ID_INFUSER_BASE) is .Some(r1) {
+        acc += idx.recipes[r1.to_u64()].energy_cost.to_u64()
+    }
+    if craft.RecipeIndex.find_by_id(idx, MEK_RECIPE_ID_GEAR_BASE + 4u32) is .Some(r2) {
+        acc += idx.recipes[r2.to_u64()].in_len.to_u64()
+    }
+    if craft.RecipeIndex.find_by_id(idx, 999_999u32).is_none() {
+        acc += 7u64
+    }
+
+    let k_alloy: u64 = recipe_mek_key("alloy_atomic")
+    let k_steel: u64 = recipe_mek_key("dust_steel")
+    let k_rglass: u64 = recipe_mekgen_key("reactor_glass")
+    let k_planks: u64 = recipe_mc_key("oak_planks")
+    let k_osmium_gas: u64 = chemical_key(CHEM_OSMIUM).bits
+
+    let (p_lo, p_hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, k_alloy)
+    acc += (p_hi - p_lo).to_u64()
+    let (s_lo, s_hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, k_steel)
+    acc += (s_hi - s_lo).to_u64()
+    let (g_lo, g_hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, k_rglass)
+    acc += (g_hi - g_lo).to_u64()
+    let (o_lo, o_hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, k_osmium_gas)
+    acc += (o_hi - o_lo).to_u64()
+
+    let (m_lo, m_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.Crusher))
+    acc += (m_hi - m_lo).to_u64()
+
+    acc += craft.RecipeIndex.recipes_producing(idx, k_planks, mut out).to_u64()
+    acc += craft.RecipeIndex.recipes_for_machine(idx, machine_kind_to_u32(.PrecisionSawmill), mut out).to_u64()
+    acc += craft.RecipeIndex.recipes_for_machine(idx, MEK_RECIPE_MACHINE_CRAFTING, mut out).to_u64()
+    acc
+}
+
+test "mekanism_recipes_exact_counts_and_5x_composition" {
+    let idx: craft.RecipeIndex = build_mekanism_recipe_index()
+    assert craft.RecipeIndex.recipe_count(idx) == MEK_RECIPE_COUNT_CORE_TOTAL
+    assert MEK_RECIPE_COUNT_CORE_TOTAL == 290u32
+
+    // Exact per-machine counts.
+    let (c_lo, c_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.Crusher))
+    let (e_lo, e_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.EnrichmentChamber))
+    let (i_lo, i_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.MetallurgicInfuser))
+    let (s_lo, s_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.PrecisionSawmill))
+    let (b_lo, b_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.Combiner))
+    let (o_lo, o_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.OsmiumCompressor))
+    let (f_lo, f_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.EnergizedSmelter))
+    let (g_lo, g_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, MEK_RECIPE_MACHINE_CRAFTING)
+
+    assert c_hi - c_lo == MEK_RECIPE_COUNT_CRUSHER
+    assert e_hi - e_lo == MEK_RECIPE_COUNT_ENRICHER
+    assert i_hi - i_lo == MEK_RECIPE_COUNT_INFUSER
+    assert s_hi - s_lo == MEK_RECIPE_COUNT_SAWMILL
+    assert b_hi - b_lo == MEK_RECIPE_COUNT_COMBINER
+    assert o_hi - o_lo == MEK_RECIPE_COUNT_COMPRESSOR
+    assert f_hi - f_lo == MEK_RECIPE_COUNT_SMELTING
+    assert g_hi - g_lo == MEK_RECIPE_COUNT_CRAFTING
+
+    // Zero 5x-only machine recipes.
+    let (d_lo, d_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.ChemicalDissolution))
+    let (w_lo, w_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.ChemicalWasher))
+    let (y_lo, y_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.ChemicalCrystallizer))
+    let (j_lo, j_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.ChemicalInjectionChamber))
+    let (p_lo, p_hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(idx, machine_kind_to_u32(.PurificationChamber))
+    assert d_lo == d_hi && w_lo == w_hi && y_lo == y_hi && j_lo == j_hi && p_lo == p_hi
+
+    // Exact per-ID-block counts.
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_CRUSHER_BASE, MEK_RECIPE_ID_CRUSHER_BASE + 1000u32) == MEK_RECIPE_COUNT_CRUSHER
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_ENRICHER_BASE, MEK_RECIPE_ID_ENRICHER_BASE + 1000u32) == MEK_RECIPE_COUNT_ENRICHER
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_INFUSER_BASE, MEK_RECIPE_ID_INFUSER_BASE + 1000u32) == MEK_RECIPE_COUNT_INFUSER
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_SAWMILL_BASE, MEK_RECIPE_ID_SAWMILL_BASE + 1000u32) == MEK_RECIPE_COUNT_SAWMILL
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_COMBINER_BASE, MEK_RECIPE_ID_COMBINER_BASE + 1000u32) == MEK_RECIPE_COUNT_COMBINER
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_COMPRESSOR_BASE, MEK_RECIPE_ID_COMPRESSOR_BASE + 1000u32) == MEK_RECIPE_COUNT_COMPRESSOR
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_SMELTING_BASE, MEK_RECIPE_ID_SMELTING_BASE + 1000u32) == MEK_RECIPE_COUNT_SMELTING
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_CIRCUIT_BASE, MEK_RECIPE_ID_CIRCUIT_BASE + 1000u32) == MEK_RECIPE_COUNT_CIRCUITS
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_INSTALLER_BASE, MEK_RECIPE_ID_INSTALLER_BASE + 1000u32) == MEK_RECIPE_COUNT_INSTALLERS
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_UPGRADE_BASE, MEK_RECIPE_ID_UPGRADE_BASE + 1000u32) == MEK_RECIPE_COUNT_UPGRADES
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_QIO_BASE, MEK_RECIPE_ID_QIO_BASE + 1000u32) == MEK_RECIPE_COUNT_QIO
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_GEAR_BASE, MEK_RECIPE_ID_GEAR_BASE + 1000u32) == MEK_RECIPE_COUNT_GEAR
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_MULTIBLOCK_BASE, MEK_RECIPE_ID_MULTIBLOCK_BASE + 1000u32) == MEK_RECIPE_COUNT_MULTIBLOCK
+    assert mrp_t_count_in_range(idx, MEK_RECIPE_ID_COMPONENT_BASE, MEK_RECIPE_ID_COMPONENT_BASE + 1000u32) == MEK_RECIPE_COUNT_COMPONENTS
+    assert MEK_RECIPE_COUNT_UPGRADES == MEK_UPGRADE_ITEM_COUNT
+
+    // Composes cleanly with `register_ore_5x_recipes` (zero ID collisions).
+    let combined: craft.RecipeIndex = craft.RecipeIndex.new()
+    register_ore_5x_recipes(mut combined, osmium_chain_keys())
+    register_mekanism_core_recipes(mut combined)
+    craft.RecipeIndex.build(mut combined)
+    assert craft.RecipeIndex.recipe_count(combined) == MEK_RECIPE_COUNT_CORE_TOTAL + 8u32
+    assert combined.id_keys.len() == combined.recipes.len()
+}
+
+test "mekanism_recipes_no_duplicate_ids_or_patterns_and_valid_invariants" {
+    let idx: craft.RecipeIndex = build_mekanism_recipe_index()
+    let n: u64 = idx.recipes.len()
+    assert idx.id_keys.len() == n
+
+    let i: u64 = 1u64
+    while i < n {
+        assert idx.id_keys[i - 1u64] < idx.id_keys[i]
+        i += 1u64
+    }
+
+    let smelt_mtype: u32 = machine_kind_to_u32(.EnergizedSmelter)
+    let shaped_indices: Vec<u64> = Vec.new<u64>()
+    i = 0u64
+    while i < n {
+        let r: craft.RecipeDef = idx.recipes[i]
+        assert r.id >= MEK_RECIPE_ID_CRUSHER_BASE
+        assert r.in_len > 0u16 && r.out_len > 0u16
+        assert idx.names[i].len() > 0u64
+        assert craft.RecipeIndex.find_by_id(idx, r.id) == .Some(i.to_u32())
+
+        if r.machine_type == MEK_RECIPE_MACHINE_CRAFTING {
+            assert r.kind == .Shaped
+            assert r.in_len == 9u16
+            assert r.duration_ticks == 0u32 && r.energy_cost == 0i64
+            shaped_indices.push(i)
+        } else {
+            assert r.duration_ticks > 0u32 && r.energy_cost > 0i64
+            if r.machine_type == smelt_mtype {
+                assert r.kind == .Smelting
+            } else {
+                assert r.kind == .Processing
+            }
+        }
+
+        let non_empty_in: u32 = 0u32
+        let ii: u64 = r.in_off.to_u64()
+        let iend: u64 = ii + r.in_len.to_u64()
+        while ii < iend {
+            let ing: craft.Ingredient = idx.ingredients[ii]
+            assert !ing.is_tag
+            if ing.count > 0i64 {
+                assert ing.key_or_tag != 0u64
+                let kind_opt: Option<resource.ResourceKind> = resource.key_kind(resource.key_from_bits(ing.key_or_tag))
+                assert kind_opt == .Some(.Item) || kind_opt == .Some(.Chemical)
+                non_empty_in += 1u32
+            } else {
+                assert ing.key_or_tag == 0u64
+            }
+            ii += 1u64
+        }
+        assert non_empty_in > 0u32
+
+        let oi: u64 = r.out_off.to_u64()
+        let oend: u64 = oi + r.out_len.to_u64()
+        while oi < oend {
+            let o: craft.Output = idx.outputs[oi]
+            assert o.key != 0u64 && o.count > 0i64
+            assert o.chance_bps > 0u16 && o.chance_bps <= craft.CHANCE_FULL_BPS
+            let okind: Option<resource.ResourceKind> = resource.key_kind(resource.key_from_bits(o.key))
+            assert okind == .Some(.Item) || okind == .Some(.Chemical)
+            oi += 1u64
+        }
+        i += 1u64
+    }
+
+    // No two 3x3 shaped recipes share an identical slot pattern.
+    let a: u64 = 0u64
+    while a < shaped_indices.len() {
+        let ra: craft.RecipeDef = idx.recipes[shaped_indices[a]]
+        let b: u64 = a + 1u64
+        while b < shaped_indices.len() {
+            let rb: craft.RecipeDef = idx.recipes[shaped_indices[b]]
+            let same: bool = true
+            let s: u64 = 0u64
+            while s < 9u64 {
+                let ia: craft.Ingredient = idx.ingredients[ra.in_off.to_u64() + s]
+                let ib: craft.Ingredient = idx.ingredients[rb.in_off.to_u64() + s]
+                if ia.key_or_tag != ib.key_or_tag || ia.count != ib.count {
+                    same = false
+                    break
+                }
+                s += 1u64
+            }
+            assert !same
+            b += 1u64
+        }
+        a += 1u64
+    }
+
+    // No two non-crafting recipes for the same machine share identical input key lists.
+    let ma: u64 = 0u64
+    while ma < n {
+        let ra: craft.RecipeDef = idx.recipes[ma]
+        if ra.machine_type != MEK_RECIPE_MACHINE_CRAFTING {
+            let mb: u64 = ma + 1u64
+            while mb < n {
+                let rb: craft.RecipeDef = idx.recipes[mb]
+                if rb.machine_type == ra.machine_type && rb.in_len == ra.in_len {
+                    let same: bool = true
+                    let s: u64 = 0u64
+                    while s < ra.in_len.to_u64() {
+                        if idx.ingredients[ra.in_off.to_u64() + s].key_or_tag
+                            != idx.ingredients[rb.in_off.to_u64() + s].key_or_tag
+                        {
+                            same = false
+                            break
+                        }
+                        s += 1u64
+                    }
+                    assert !same
+                }
+                mb += 1u64
+            }
+        }
+        ma += 1u64
+    }
+
+    // Confirm no 5x ore-processing intermediate appears in this pack.
+    let ores: [str; 7] = ["iron", "gold", "osmium", "copper", "tin", "lead", "uranium"]
+    let oi_i: u64 = 0u64
+    while oi_i < 7u64 {
+        let o: str = ores[oi_i]
+        let (k1_lo, k1_hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, recipe_mek_key(mrp_t_join2("dirty_dust_", o)))
+        let (k2_lo, k2_hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, recipe_mek_key(mrp_t_join2("clump_", o)))
+        let (k3_lo, k3_hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, recipe_mek_key(mrp_t_join2("shard_", o)))
+        let (k4_lo, k4_hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, recipe_mek_key(mrp_t_join2("crystal_", o)))
+        assert k1_lo == k1_hi && k2_lo == k2_hi && k3_lo == k3_hi && k4_lo == k4_hi
+        oi_i += 1u64
+    }
+}
+
+test "mekanism_recipes_defs_alignment_and_key_uniqueness" {
+    let pack_vec: Vec<u8> = build_mekanism_content_pack()
+    let raw: [u8] = pack_vec.view_of()
+    let seen: Vec<u64> = Vec.with_capacity<u64>(256u64)
+
+    let mek_items: [str; 115] = [
+        "dust_iron", "dust_gold", "dust_copper", "dust_osmium", "dust_tin", "dust_lead", "dust_uranium",
+        "dust_bronze", "dust_steel", "dust_refined_obsidian", "dust_netherite", "dust_coal", "dust_charcoal",
+        "dust_diamond", "dust_emerald", "dust_lapis_lazuli", "dust_quartz", "dust_fluorite", "dust_sulfur",
+        "dust_obsidian", "dust_lithium",
+        "ingot_osmium", "ingot_tin", "ingot_lead", "ingot_uranium", "ingot_bronze", "ingot_steel",
+        "ingot_refined_obsidian", "ingot_refined_glowstone",
+        "block_osmium",
+        "raw_osmium", "raw_tin", "raw_lead", "raw_uranium",
+        "osmium_ore", "deepslate_osmium_ore", "tin_ore", "deepslate_tin_ore",
+        "lead_ore", "deepslate_lead_ore", "uranium_ore", "deepslate_uranium_ore",
+        "fluorite_ore", "deepslate_fluorite_ore",
+        "fluorite_gem", "bio_fuel", "sawdust", "yellow_cake_uranium", "dirty_netherite_scrap",
+        "hdpe_pellet", "hdpe_sheet", "polonium_pellet", "plutonium_pellet", "antimatter_pellet",
+        "enriched_carbon", "enriched_redstone", "enriched_diamond", "enriched_obsidian",
+        "enriched_gold", "enriched_tin", "enriched_iron",
+        "alloy_infused", "alloy_reinforced", "alloy_atomic",
+        "basic_control_circuit", "advanced_control_circuit", "elite_control_circuit", "ultimate_control_circuit",
+        "basic_tier_installer", "advanced_tier_installer", "elite_tier_installer", "ultimate_tier_installer",
+        "upgrade_speed", "upgrade_energy", "upgrade_chemical", "upgrade_filter",
+        "upgrade_muffling", "upgrade_anchor", "upgrade_stone_generator", "upgrade_xp_containment",
+        "qio_drive_base", "qio_drive_hyper_dense", "qio_drive_time_dilating", "qio_drive_supermassive",
+        "mekasuit_helmet", "mekasuit_bodyarmor", "mekasuit_pants", "mekasuit_boots", "meka_tool",
+        "atomic_disassembler", "energy_tablet", "teleportation_core", "electrolytic_core", "module_base",
+        "basic_energy_cube", "basic_induction_cell",
+        "steel_casing", "structural_glass", "dynamic_tank", "dynamic_valve",
+        "thermal_evaporation_block", "thermal_evaporation_valve",
+        "induction_casing", "induction_port", "boiler_casing", "boiler_valve",
+        "sps_casing", "sps_port",
+        "metallurgic_infuser", "enrichment_chamber", "crusher", "energized_smelter",
+        "osmium_compressor", "combiner", "precision_sawmill",
+    ]
+    let i: u64 = 0u64
+    while i < 115u64 {
+        let path: str = mek_items[i]
+        assert content.find_item(raw, content.id_hash(MEK_NS, path)).is_some()
+        mrp_t_check_item_key(mut seen, MEK_NS, path)
+        i += 1u64
+    }
+
+    let mekgen_items: [str; 9] = [
+        "reactor_glass", "turbine_casing", "turbine_valve", "turbine_vent",
+        "fission_reactor_casing", "fission_reactor_port",
+        "fusion_reactor_frame", "fusion_reactor_port", "laser_focus_matrix",
+    ]
+    i = 0u64
+    while i < 9u64 {
+        let path: str = mekgen_items[i]
+        assert content.find_item(raw, content.id_hash(MEKGEN_NS, path)).is_some()
+        mrp_t_check_item_key(mut seen, MEKGEN_NS, path)
+        i += 1u64
+    }
+
+    let chems: [u16; 9] = [
+        CHEM_CARBON, CHEM_REDSTONE, CHEM_DIAMOND, CHEM_REFINED_OBSIDIAN,
+        CHEM_GOLD, CHEM_TIN, CHEM_FUNGI, CHEM_BIO, CHEM_OSMIUM,
+    ]
+    i = 0u64
+    while i < 9u64 {
+        let .Some(pair) = chemical_registry_id(chems[i]) else { assert false; return }
+        assert content.find_chemical(raw, content.id_hash(pair.0, pair.1)).is_some()
+        seen.push(chemical_key(chems[i]).bits)
+        i += 1u64
+    }
+
+    // All distinct keys appearing in the built index have no duplicate 28-bit collisions.
+    let mc_items: [str; 96] = [
+        "iron_ingot", "gold_ingot", "copper_ingot", "netherite_ingot", "netherite_scrap",
+        "coal", "charcoal", "diamond", "emerald", "lapis_lazuli", "quartz", "redstone",
+        "gunpowder", "cobblestone", "gravel", "sand", "sandstone", "red_sandstone", "red_sand",
+        "stone", "stone_bricks", "cracked_stone_bricks", "mossy_cobblestone", "mossy_stone_bricks",
+        "blaze_rod", "blaze_powder", "bone", "bone_meal", "white_wool", "string",
+        "glowstone", "glowstone_dust", "clay", "clay_ball", "quartz_block", "prismarine", "prismarine_shard",
+        "wheat", "apple", "potato", "carrot", "sugar_cane", "oak_sapling", "wheat_seeds",
+        "melon_slice", "pumpkin", "baked_potato", "bread",
+        "iron_ore", "deepslate_iron_ore", "raw_iron",
+        "gold_ore", "deepslate_gold_ore", "raw_gold",
+        "copper_ore", "deepslate_copper_ore", "raw_copper",
+        "coal_ore", "deepslate_coal_ore", "diamond_ore", "deepslate_diamond_ore",
+        "emerald_ore", "deepslate_emerald_ore", "redstone_ore", "deepslate_redstone_ore",
+        "lapis_ore", "deepslate_lapis_ore", "nether_quartz_ore", "nether_gold_ore", "ancient_debris",
+        "obsidian", "blackstone", "gilded_blackstone", "dirt", "mycelium", "podzol",
+        "netherrack", "crimson_nylium", "brown_mushroom", "red_mushroom", "cobbled_deepslate", "basalt",
+        "glass", "bucket", "lava_bucket", "furnace", "iron_bars", "redstone_block",
+        "experience_bottle", "netherite_helmet", "netherite_chestplate", "netherite_leggings", "netherite_boots",
+        "stick", "chest", "crafting_table",
+    ]
+    i = 0u64
+    while i < 96u64 {
+        mrp_t_check_item_key(mut seen, MC_NS, mc_items[i])
+        i += 1u64
+    }
+    let mc_wood: [str; 26] = [
+        "oak_log", "spruce_log", "birch_log", "jungle_log", "acacia_log",
+        "dark_oak_log", "mangrove_log", "cherry_log", "crimson_stem", "warped_stem",
+        "oak_planks", "spruce_planks", "birch_planks", "jungle_planks", "acacia_planks",
+        "dark_oak_planks", "mangrove_planks", "cherry_planks", "crimson_planks", "warped_planks",
+        "bookshelf", "book", "jukebox", "note_block", "barrel", "melon",
+    ]
+    i = 0u64
+    while i < 26u64 {
+        mrp_t_check_item_key(mut seen, MC_NS, mc_wood[i])
+        i += 1u64
+    }
+    mrp_t_check_item_key(mut seen, MC_NS, "oak_door")
+    mrp_t_check_item_key(mut seen, MC_NS, "oak_fence_gate")
+    mrp_t_check_item_key(mut seen, MC_NS, "oak_slab")
+
+    seen.sort()
+    i = 1u64
+    while i < seen.len() {
+        assert seen[i - 1u64] < seen[i]
+        i += 1u64
+    }
+
+    // Every input and output key in the built index is accounted for in the verified list above.
+    let idx: craft.RecipeIndex = build_mekanism_recipe_index()
+    assert seen.len() >= idx.in_keys.len() && seen.len() >= idx.out_keys.len()
+    i = 0u64
+    while i < idx.in_keys.len() {
+        let target: u64 = idx.in_keys[i]
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < seen.len() {
+            if seen[j] == target {
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        assert found
+        i += 1u64
+    }
+    i = 0u64
+    while i < idx.out_keys.len() {
+        let target: u64 = idx.out_keys[i]
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < seen.len() {
+            if seen[j] == target {
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        assert found
+        i += 1u64
+    }
+
+    // Disjoint from legacy `osmium_chain_keys()` placeholder item IDs.
+    let ok: OreChainKeys = osmium_chain_keys()
+    assert recipe_mek_key("raw_osmium") != ok.raw_ore
+    assert recipe_mek_key("dust_osmium") != ok.dust
+    assert recipe_mek_key("ingot_osmium") != ok.ingot
+}
+
+test "mekanism_recipes_lookups_and_stoichiometry" {
+    let idx: craft.RecipeIndex = build_mekanism_recipe_index()
+    let inf_m: u32 = machine_kind_to_u32(.MetallurgicInfuser)
+    let cmp_m: u32 = machine_kind_to_u32(.OsmiumCompressor)
+    let saw_m: u32 = machine_kind_to_u32(.PrecisionSawmill)
+    let cmb_m: u32 = machine_kind_to_u32(.Combiner)
+
+    // Alloys and Steel Dust in Metallurgic Infuser.
+    let .Some(r_inf) = mrp_t_find_recipe_for(idx, inf_m, recipe_mek_key("alloy_infused")) else { assert false; return }
+    assert mrp_t_has_ingredient(idx, r_inf, recipe_mc_key("iron_ingot"), 1i64)
+    assert mrp_t_has_ingredient(idx, r_inf, chemical_key(CHEM_REDSTONE).bits, 10i64)
+
+    let .Some(r_rei) = mrp_t_find_recipe_for(idx, inf_m, recipe_mek_key("alloy_reinforced")) else { assert false; return }
+    assert mrp_t_has_ingredient(idx, r_rei, recipe_mek_key("alloy_infused"), 1i64)
+    assert mrp_t_has_ingredient(idx, r_rei, chemical_key(CHEM_DIAMOND).bits, 20i64)
+
+    let .Some(r_ato) = mrp_t_find_recipe_for(idx, inf_m, recipe_mek_key("alloy_atomic")) else { assert false; return }
+    assert mrp_t_has_ingredient(idx, r_ato, recipe_mek_key("alloy_reinforced"), 1i64)
+    assert mrp_t_has_ingredient(idx, r_ato, chemical_key(CHEM_REFINED_OBSIDIAN).bits, 40i64)
+
+    let .Some(r_steel) = mrp_t_find_recipe_for(idx, inf_m, recipe_mek_key("dust_steel")) else { assert false; return }
+    assert mrp_t_has_ingredient(idx, r_steel, recipe_mek_key("enriched_iron"), 1i64)
+    assert mrp_t_has_ingredient(idx, r_steel, chemical_key(CHEM_CARBON).bits, 10i64)
+
+    // Enriched redstone conversion outranks raw redstone by priority.
+    let out: Vec<u32> = Vec.with_capacity<u32>(8u64)
+    assert craft.RecipeIndex.recipes_producing(idx, chemical_key(CHEM_REDSTONE).bits, mut out) == 2u32
+    let top_rs: craft.RecipeDef = idx.recipes[out[0u64].to_u64()]
+    assert mrp_t_has_ingredient(idx, top_rs, recipe_mek_key("enriched_redstone"), 1i64)
+
+    // Osmium Compressor recipes.
+    let .Some(r_robs) = mrp_t_find_recipe_for(idx, cmp_m, recipe_mek_key("ingot_refined_obsidian")) else { assert false; return }
+    assert mrp_t_has_ingredient(idx, r_robs, recipe_mek_key("dust_refined_obsidian"), 1i64)
+    assert mrp_t_has_ingredient(idx, r_robs, chemical_key(CHEM_OSMIUM).bits, 200i64)
+    assert mrp_t_find_recipe_for(idx, cmp_m, recipe_mek_key("ingot_refined_glowstone")).is_some()
+
+    // Precision Sawmill secondary sawdust output.
+    let .Some(r_oak) = mrp_t_find_recipe_for(idx, saw_m, recipe_mc_key("birch_planks")) else { assert false; return }
+    assert mrp_t_has_output(idx, r_oak, recipe_mc_key("birch_planks"), 6i64, craft.CHANCE_FULL_BPS)
+    assert mrp_t_has_output(idx, r_oak, recipe_mek_key("sawdust"), 1i64, 2500u16)
+
+    // Combiner dual-input recipe.
+    let .Some(r_deb) = mrp_t_find_recipe_for(idx, cmb_m, recipe_mc_key("ancient_debris")) else { assert false; return }
+    assert mrp_t_has_ingredient(idx, r_deb, recipe_mc_key("netherite_scrap"), 2i64)
+    assert mrp_t_has_ingredient(idx, r_deb, recipe_mc_key("basalt"), 1i64)
+
+    // All 4 control circuits and 4 tier installers via `tier_name`.
+    let t: u8 = 0u8
+    while t < 4u8 {
+        let tn: str = tier_name(t)
+        let circ_key: u64 = recipe_mek_key(mrp_t_join2(tn, "_control_circuit"))
+        let inst_key: u64 = recipe_mek_key(mrp_t_join2(tn, "_tier_installer"))
+        if t == 0u8 {
+            assert mrp_t_find_recipe_for(idx, inf_m, circ_key).is_some()
+        } else {
+            assert mrp_t_find_recipe_for(idx, MEK_RECIPE_MACHINE_CRAFTING, circ_key).is_some()
+        }
+        assert mrp_t_find_recipe_for(idx, MEK_RECIPE_MACHINE_CRAFTING, inst_key).is_some()
+        t += 1u8
+    }
+
+    // All 8 upgrades, 4 QIO drives, MekaSuit + MekaTool, and key multiblock casings/glass.
+    let must_exist: [u64; 27] = [
+        recipe_mek_key("upgrade_speed"),
+        recipe_mek_key("upgrade_energy"),
+        recipe_mek_key("upgrade_chemical"),
+        recipe_mek_key("upgrade_filter"),
+        recipe_mek_key("upgrade_muffling"),
+        recipe_mek_key("upgrade_anchor"),
+        recipe_mek_key("upgrade_stone_generator"),
+        recipe_mek_key("upgrade_xp_containment"),
+        recipe_mek_key("qio_drive_base"),
+        recipe_mek_key("qio_drive_hyper_dense"),
+        recipe_mek_key("qio_drive_time_dilating"),
+        recipe_mek_key("qio_drive_supermassive"),
+        recipe_mek_key("mekasuit_helmet"),
+        recipe_mek_key("mekasuit_bodyarmor"),
+        recipe_mek_key("mekasuit_pants"),
+        recipe_mek_key("mekasuit_boots"),
+        recipe_mek_key("meka_tool"),
+        recipe_mek_key("steel_casing"),
+        recipe_mek_key("structural_glass"),
+        recipe_mekgen_key("reactor_glass"),
+        recipe_mek_key("dynamic_tank"),
+        recipe_mek_key("thermal_evaporation_block"),
+        recipe_mek_key("induction_casing"),
+        recipe_mek_key("boiler_casing"),
+        recipe_mek_key("sps_casing"),
+        recipe_mekgen_key("turbine_casing"),
+        recipe_mekgen_key("fission_reactor_casing"),
+    ]
+    let mi: u64 = 0u64
+    while mi < 27u64 {
+        mrp_t_assert_produces(idx, must_exist[mi], 1u32)
+        mi += 1u64
+    }
+    mrp_t_assert_produces(idx, recipe_mekgen_key("fusion_reactor_frame"), 1u32)
+
+    // Reverse input lookup (`recipes_using`) finds consumers of alloy_infused and CHEM_REDSTONE.
+    let empty_tags: craft.TagStore = craft.TagStore.new()
+    let uses: Vec<u32> = Vec.new<u32>()
+    assert craft.RecipeIndex.recipes_using(idx, recipe_mek_key("alloy_infused"), empty_tags, mut uses) >= 12u32
+    assert craft.RecipeIndex.recipes_using(idx, chemical_key(CHEM_REDSTONE).bits, empty_tags, mut uses) == 2u32
+
+    // Trigram search works case-insensitively.
+    let hits: Vec<u32> = Vec.new<u32>()
+    assert craft.RecipeIndex.search(idx, "MEKASUIT", mut hits) == 4u32
+    assert craft.RecipeIndex.search(idx, "qio_drive", mut hits) == 4u32
+    assert craft.RecipeIndex.search(idx, "no_such_recipe_xyz", mut hits) == 0u32
+}
+
+test "mekanism_recipes_live_machine_and_assemblicator_execution" {
+    let idx: craft.RecipeIndex = build_mekanism_recipe_index()
+    let pool: MekMachinePool = MekMachinePool.new()
+    let env: MekEnv = MekEnv.default()
+
+    // Metallurgic Infuser: iron_ingot + 10 mB redstone -> alloy_infused.
+    let m_inf: u64 = MekMachinePool.add_machine(mut pool, .MetallurgicInfuser, .Basic, false, 0i32, 64i32, 0i32)
+    let _: i64 = MekMachinePool.insert_energy(mut pool, m_inf, 100_000i64)
+    let _: i64 = MekMachinePool.insert_chem_in(mut pool, m_inf, chemical_key(CHEM_REDSTONE).bits, 10i64)
+    let _: i64 = resource.Inventory.insert_at(mut pool.input_inv[m_inf], 0u64, recipe_item_key(MC_NS, "iron_ingot"), 1i64, false)
+
+    // Energized Smelter: dust_steel -> ingot_steel.
+    let m_sml: u64 = MekMachinePool.add_machine(mut pool, .EnergizedSmelter, .Basic, false, 1i32, 64i32, 0i32)
+    let _: i64 = MekMachinePool.insert_energy(mut pool, m_sml, 100_000i64)
+    let _: i64 = resource.Inventory.insert_at(mut pool.input_inv[m_sml], 0u64, recipe_item_key(MEK_NS, "dust_steel"), 1i64, false)
+
+    // Osmium Compressor: dust_refined_obsidian + 200 mB osmium -> ingot_refined_obsidian.
+    let m_cmp: u64 = MekMachinePool.add_machine(mut pool, .OsmiumCompressor, .Basic, false, 2i32, 64i32, 0i32)
+    let _: i64 = MekMachinePool.insert_energy(mut pool, m_cmp, 100_000i64)
+    let _: i64 = MekMachinePool.insert_chem_in(mut pool, m_cmp, chemical_key(CHEM_OSMIUM).bits, 200i64)
+    let _: i64 = resource.Inventory.insert_at(mut pool.input_inv[m_cmp], 0u64, recipe_item_key(MEK_NS, "dust_refined_obsidian"), 1i64, false)
+
+    let tick: u32 = 0u32
+    while tick < 200u32 {
+        step_all(mut pool, idx, env)
+        tick += 1u32
+    }
+
+    assert resource.Inventory.count_of(pool.output_inv[m_inf], recipe_item_key(MEK_NS, "alloy_infused"), false) == 1i64
+    assert resource.Inventory.count_of(pool.output_inv[m_sml], recipe_item_key(MEK_NS, "ingot_steel"), false) == 1i64
+    assert resource.Inventory.count_of(pool.output_inv[m_cmp], recipe_item_key(MEK_NS, "ingot_refined_obsidian"), false) == 1i64
+
+    // Formulaic Assemblicator: steel_casing (4 steel + 4 glass + 1 osmium).
+    let steel: u64 = recipe_mek_key("ingot_steel")
+    let glass: u64 = recipe_mc_key("glass")
+    let osmium: u64 = recipe_mek_key("ingot_osmium")
+    let grid: [u64; 9] = [steel, glass, steel, glass, osmium, glass, steel, glass, steel]
+    let asm: FormulaicAssemblicator = FormulaicAssemblicator.new()
+    let _: i64 = FormulaicAssemblicator.insert_energy(mut asm, 10_000i64)
+    assert FormulaicAssemblicator.set_formula(mut asm, grid, idx)
+    assert asm.formula_recipe_id == MEK_RECIPE_ID_MULTIBLOCK_BASE
+    let _: i64 = FormulaicAssemblicator.insert_input(mut asm, recipe_item_key(MEK_NS, "ingot_steel"), 4i64, false)
+    let _: i64 = FormulaicAssemblicator.insert_input(mut asm, recipe_item_key(MC_NS, "glass"), 4i64, false)
+    let _: i64 = FormulaicAssemblicator.insert_input(mut asm, recipe_item_key(MEK_NS, "ingot_osmium"), 1i64, false)
+    assert FormulaicAssemblicator.craft_once(mut asm, idx)
+    assert resource.Inventory.count_of(asm.outputs, recipe_item_key(MEK_NS, "steel_casing"), false) == 1i64
+}
+
+test "mekanism_recipes_determinism_and_zero_alloc_lookup" {
+    let a: craft.RecipeIndex = build_mekanism_recipe_index()
+    let b: craft.RecipeIndex = build_mekanism_recipe_index()
+
+    assert a.recipes.len() == b.recipes.len()
+    assert a.ingredients.len() == b.ingredients.len()
+    assert a.outputs.len() == b.outputs.len()
+    assert a.names.len() == b.names.len()
+    assert a.out_keys.len() == b.out_keys.len()
+    assert a.out_offs.len() == b.out_offs.len()
+    assert a.out_recipes.len() == b.out_recipes.len()
+    assert a.in_keys.len() == b.in_keys.len()
+    assert a.in_offs.len() == b.in_offs.len()
+    assert a.in_recipes.len() == b.in_recipes.len()
+    assert a.machine_keys.len() == b.machine_keys.len()
+    assert a.machine_offs.len() == b.machine_offs.len()
+    assert a.machine_recipes.len() == b.machine_recipes.len()
+    assert a.id_keys.len() == b.id_keys.len()
+    assert a.id_indices.len() == b.id_indices.len()
+
+    let i: u64 = 0u64
+    while i < a.recipes.len() {
+        assert a.recipes[i] == b.recipes[i]
+        assert std.bytes.eq(a.names[i], b.names[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.ingredients.len() {
+        assert a.ingredients[i] == b.ingredients[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.outputs.len() {
+        assert a.outputs[i] == b.outputs[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.out_recipes.len() {
+        assert a.out_recipes[i] == b.out_recipes[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.in_recipes.len() {
+        assert a.in_recipes[i] == b.in_recipes[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.machine_recipes.len() {
+        assert a.machine_recipes[i] == b.machine_recipes[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.id_keys.len() {
+        assert a.id_keys[i] == b.id_keys[i]
+        assert a.id_indices[i] == b.id_indices[i]
+        i += 1u64
+    }
+
+    // Zero-allocation lookup probe (pre-reserved output buffer).
+    let scratch: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let acc1: u64 = mrp_t_zero_alloc_lookup_probe(a, mut scratch)
+    let acc2: u64 = mrp_t_zero_alloc_lookup_probe(b, mut scratch)
+    assert acc1 > 0u64 && acc1 == acc2
+}

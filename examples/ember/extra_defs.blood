@@ -1,0 +1,951 @@
+namespace ember
+
+// Procedural 16x16 RGBA8 textures, declarative content definitions, non-cube
+// MSHP block shapes, and signed `.clot` builders for the remaining Ember blocks
+// and items (`ember:ember_core`, `ember:ember_relay`, `ember:ember_tank`, and
+// `ember:cinder_portal`).
+
+/// Registry path for the cycle-safe Ember Relay redstone block (`ember:ember_relay`).
+pub const BLOCK_EMBER_RELAY: str = "ember_relay"
+
+/// Registry path for the Molten Ember fluid tank block (`ember:ember_tank`).
+pub const BLOCK_EMBER_TANK: str = "ember_tank"
+
+/// Registry path for the Cinder Wastes portal interior block (`ember:cinder_portal`).
+pub const BLOCK_CINDER_PORTAL: str = "cinder_portal"
+
+/// Registry path for the Ember Core bonus-drop item (`ember:ember_core`).
+pub const ITEM_EMBER_CORE: str = "ember_core"
+
+/// Default Cinder Portal vortex tint (`0xRRGGBBAA`, vivid molten orange).
+pub const DEFAULT_PORTAL_TINT_RGBA: u32 = 0xFF5A1AFFu32
+
+/// Alternate Cinder Portal vortex tint (`0xRRGGBBAA`, luminous ash-violet).
+pub const VIOLET_PORTAL_TINT_RGBA: u32 = 0xA838E8FFu32
+
+priv const EED_MOD_VERSION: str = "0.1.0"
+priv const EED_OVERLAY_MOD_ID: str = "ember_extra"
+priv const EED_SIDE_BOTH: u8 = 2u8
+priv const EED_GRID_DIM: u64 = 16u64
+
+priv fn eed_clamp_u8(v: i32) -> u8 {
+    if v <= 0i32 {
+        0u8
+    } else if v >= 255i32 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+priv fn eed_pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    (r.to_u32() << 24u32) | (g.to_u32() << 16u32) | (b.to_u32() << 8u32) | a.to_u32()
+}
+
+priv fn eed_lerp_u8(a: u8, b: u8, num: i32, den: i32) -> u8 {
+    let ai: i32 = a.to_i32()
+    let bi: i32 = b.to_i32()
+    eed_clamp_u8(ai + ((bi - ai) * num) / den)
+}
+
+priv fn eed_lerp_rgba(c0: u32, c1: u32, num: i32, den: i32) -> u32 {
+    let r: u8 = eed_lerp_u8(((c0 >> 24u32) & 0xFFu32).to_u8(), ((c1 >> 24u32) & 0xFFu32).to_u8(), num, den)
+    let g: u8 = eed_lerp_u8(((c0 >> 16u32) & 0xFFu32).to_u8(), ((c1 >> 16u32) & 0xFFu32).to_u8(), num, den)
+    let b: u8 = eed_lerp_u8(((c0 >> 8u32) & 0xFFu32).to_u8(), ((c1 >> 8u32) & 0xFFu32).to_u8(), num, den)
+    let a: u8 = (c0 & 0xFFu32).to_u8()
+    eed_pack_rgba(r, g, b, a)
+}
+
+priv fn eed_glow_stop(base_rgba: u32, stop: u32) -> u32 {
+    let a: u8 = (base_rgba & 0xFFu32).to_u8()
+    let deep: u32 = eed_pack_rgba(14u8, 8u8, 18u8, a)
+    let hot: u32 = eed_pack_rgba(255u8, 246u8, 224u8, a)
+    let core: u32 = eed_pack_rgba(255u8, 255u8, 255u8, a)
+    if stop == 0u32 {
+        eed_lerp_rgba(base_rgba, deep, 68i32, 100i32)
+    } else if stop == 1u32 {
+        eed_lerp_rgba(base_rgba, deep, 38i32, 100i32)
+    } else if stop == 2u32 {
+        eed_lerp_rgba(base_rgba, deep, 14i32, 100i32)
+    } else if stop == 3u32 {
+        base_rgba
+    } else if stop == 4u32 {
+        eed_lerp_rgba(base_rgba, hot, 46i32, 100i32)
+    } else {
+        eed_lerp_rgba(base_rgba, core, 78i32, 100i32)
+    }
+}
+
+priv fn eed_scale_alpha(rgba: u32, weight: u32) -> u32 {
+    let base_a: u32 = rgba & 0xFFu32
+    let scaled: u32 = (base_a * weight + 127u32) / 255u32
+    let out_a: u32 = if scaled > 255u32 { 255u32 } else { scaled }
+    (rgba & 0xFFFF_FF00u32) | out_a
+}
+
+@overflow(wrap)
+priv fn eed_hash2(x: u32, y: u32, seed: u32) -> u32 {
+    let h: u32 = seed ^ (x * 0x9E37_79B1u32) ^ (y * 0x85EB_CA77u32)
+    h = (h ^ (h >> 15u32)) * 0x2C1B_3C6Du32
+    h = (h ^ (h >> 12u32)) * 0x297A_2D39u32
+    h ^ (h >> 15u32)
+}
+
+priv fn eed_jitter_rgba(rgba: u32, x: u32, y: u32, amp: i32, seed: u32) -> u32 {
+    let a: u8 = (rgba & 0xFFu32).to_u8()
+    if a == 0u8 || amp <= 0i32 {
+        return rgba
+    }
+    let span: u32 = (amp * 2i32 + 1i32).to_u32()
+    let delta: i32 = (eed_hash2(x, y, seed) % span).to_i32() - amp
+    let r: u8 = eed_clamp_u8(((rgba >> 24u32) & 0xFFu32).to_i32() + delta)
+    let g: u8 = eed_clamp_u8(((rgba >> 16u32) & 0xFFu32).to_i32() + delta)
+    let b: u8 = eed_clamp_u8(((rgba >> 8u32) & 0xFFu32).to_i32() + delta)
+    eed_pack_rgba(r, g, b, a)
+}
+
+priv fn eed_char_idx(ch: u8) -> u64 {
+    if ch == '.' || ch == '0' {
+        0u64
+    } else if ch >= '1' && ch <= '9' {
+        (ch - '0').to_u64()
+    } else if ch >= 'a' && ch <= 'f' {
+        (10u8 + (ch - 'a')).to_u64()
+    } else {
+        0u64
+    }
+}
+
+priv fn eed_push_rgba(mut out: std.bytes.Bytes, rgba: u32) {
+    out.push_byte(((rgba >> 24u32) & 0xFFu32).to_u8())
+    out.push_byte(((rgba >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((rgba >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((rgba & 0xFFu32).to_u8())
+}
+
+priv fn eed_render_sprite(
+    rows: [str; 16],
+    pal: [u32; 16],
+    grain_mask: u32,
+    grain_amp: i32,
+    seed: u32,
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ASSET_TEX_BYTES)
+    let y: u64 = 0u64
+    while y < EED_GRID_DIM {
+        let row_bytes: [u8] = rows[y]
+        let x: u64 = 0u64
+        while x < EED_GRID_DIM {
+            let ch: u8 = if x < row_bytes.len() { row_bytes[x] } else { '.' }
+            let idx: u64 = eed_char_idx(ch)
+            let px: u32 = pal[idx]
+            let bit: u32 = 1u32 << idx.to_u32()
+            if (grain_mask & bit) != 0u32 {
+                px = eed_jitter_rgba(px, x.to_u32(), y.to_u32(), grain_amp, seed)
+            }
+            eed_push_rgba(mut out, px)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Returns the canonical `XXH64` content hash for `ember:ember_relay`.
+pub fn ember_relay_id() -> u64 {
+    content.id_hash(MOD_ID, BLOCK_EMBER_RELAY)
+}
+
+/// Returns the canonical `XXH64` content hash for `ember:ember_tank`.
+pub fn ember_tank_id() -> u64 {
+    content.id_hash(MOD_ID, BLOCK_EMBER_TANK)
+}
+
+/// Returns the canonical `XXH64` content hash for `ember:cinder_portal`.
+pub fn cinder_portal_id() -> u64 {
+    content.id_hash(MOD_ID, BLOCK_CINDER_PORTAL)
+}
+
+/// Returns the canonical `XXH64` content hash for `ember:ember_core`.
+pub fn ember_core_id() -> u64 {
+    content.id_hash(MOD_ID, ITEM_EMBER_CORE)
+}
+
+/// Returns the non-cube `MSHP` collision and outline box for `ember:pedestal` (`2,0,2..14,16,14`).
+pub fn pedestal_shape_box() -> content.BlockShapeBox {
+    content.BlockShapeBox.new(2u8, 0u8, 2u8, 14u8, 16u8, 14u8)
+}
+
+/// Returns the non-cube `MSHP` collision and outline box for `ember:ember_relay` (`0,0,0..16,4,16`).
+pub fn ember_relay_shape_box() -> content.BlockShapeBox {
+    content.BlockShapeBox.new(0u8, 0u8, 0u8, 16u8, 4u8, 16u8)
+}
+
+/// Returns the non-cube `MSHP` collision and outline box for `ember:ember_tank` (`1,0,1..15,16,15`).
+pub fn ember_tank_shape_box() -> content.BlockShapeBox {
+    content.BlockShapeBox.new(1u8, 0u8, 1u8, 15u8, 16u8, 15u8)
+}
+
+/// Generates the 16x16 RGBA8 item sprite for `ember:ember_core`:
+/// a radiant crimson-amber crystal heart clasped inside a dark steel and bronze ring.
+pub fn tex_ember_core() -> Vec<u8> {
+    let pal: [u32; 16] = [
+        0x00000000u32, // 0 / . : transparent
+        0x110E18FFu32, // 1: crisp dark obsidian outline
+        0x262938FFu32, // 2: dark forged steel collar
+        0x3E4359FFu32, // 3: mid forged steel
+        0x636B8AFFu32, // 4: light steel bevel
+        0x95A0C4FFu32, // 5: steel specular glint
+        0x5A3A1EFFu32, // 6: deep bronze prong shadow
+        0x9C6B32FFu32, // 7: mid bronze prong
+        0xDCA64AFFu32, // 8: gold-bronze prong highlight
+        0x7A0E22FFu32, // 9: deep ruby rim
+        0xB81632FFu32, // a: rich crimson facet
+        0xDC1F3AFFu32, // b: vivid crimson ember
+        0xFF6B1AFFu32, // c: blazing orange facet
+        0xFFBC33FFu32, // d: warm amber gold
+        0xFFF09EFFu32, // e: pale cream-gold heart
+        0xFFFBE6FFu32, // f: incandescent white-hot core
+    ]
+    let rows: [str; 16] = [
+        "......1111......",
+        ".....187781.....",
+        "...1117667111...",
+        "..154319913451..",
+        "..1429abba9241..",
+        ".1819bcddcb9181.",
+        "1879bceffecb9781",
+        "1769bdffffdb9671",
+        "1769bcffffcb9671",
+        "1879bceffecb9781",
+        ".1619abccba9161.",
+        "..13299aa99231..",
+        "..123219912321..",
+        "...1117667111...",
+        ".....167761.....",
+        "......1111......",
+    ]
+    eed_render_sprite(rows, pal, 0x0000u32, 0i32, 0x434F_5245u32)
+}
+
+priv fn eed_relay_rows() -> [str; 16] {
+    [
+        "5555557997555554",
+        "5464327ab7234642",
+        "5403218bc8123042",
+        "5321108bc8011232",
+        "5321227ab7221232",
+        "5210200880020122",
+        "7788709bc9078877",
+        "9abbb8ceec8bbba9",
+        "9abbb8dffd8bbba9",
+        "7788709ab9078877",
+        "5210200880020122",
+        "5321227ab7221232",
+        "5321108bc8011232",
+        "5403218bc8123042",
+        "5464327ab7234642",
+        "2202227997222021",
+    ]
+}
+
+priv fn eed_relay_palette(powered: bool) -> [u32; 16] {
+    if powered {
+        [
+            0x0E0F14FFu32, // 0: deepest recess / socket seam
+            0x181A22FFu32, // 1: dark wrought iron
+            0x252834FFu32, // 2: slate base dark
+            0x343948FFu32, // 3: slate base mid
+            0x474E61FFu32, // 4: slate bevel light
+            0x5E6780FFu32, // 5: top-left outer bevel
+            0x828DABFFu32, // 6: bright corner bolt glint
+            0x4F1922FFu32, // 7: warm trace bounce dark
+            0x7D1B28FFu32, // 8: warm trace bounce edge
+            0xA8142EFFu32, // 9: deep energized trace
+            0xDC1F3AFFu32, // a: vivid crimson signal trace
+            0xFF641AFFu32, // b: bright orange trace core
+            0xFFA62BFFu32, // c: amber relay lens
+            0xFFD95EFFu32, // d: golden relay lens
+            0xFFF2A6FFu32, // e: hot lens core
+            0xFFFCE0FFu32, // f: white-hot center spark
+        ]
+    } else {
+        [
+            0x0E0F14FFu32, // 0: deepest recess / socket seam
+            0x181A22FFu32, // 1: dark wrought iron
+            0x252834FFu32, // 2: slate base dark
+            0x343948FFu32, // 3: slate base mid
+            0x474E61FFu32, // 4: slate bevel light
+            0x5E6780FFu32, // 5: top-left outer bevel
+            0x828DABFFu32, // 6: bright corner bolt glint
+            0x1D1A22FFu32, // 7: recessed channel shade
+            0x28222CFFu32, // 8: recessed channel edge
+            0x331F25FFu32, // 9: dormant maroon wire dark
+            0x44242BFFu32, // a: dormant maroon wire mid
+            0x572B32FFu32, // b: dormant copper-ruby wire
+            0x3E2329FFu32, // c: cold lens shadow
+            0x4D2A31FFu32, // d: cold lens mid
+            0x61353CFFu32, // e: cold lens bevel
+            0x734148FFu32, // f: subtle dormant glint
+        ]
+    }
+}
+
+/// Generates the 16x16 RGBA8 unpowered texture for `ember:ember_relay`.
+pub fn tex_ember_relay_off() -> Vec<u8> {
+    eed_render_sprite(eed_relay_rows(), eed_relay_palette(false), 0x001Cu32, 3i32, 0x524C_5931u32)
+}
+
+/// Generates the 16x16 RGBA8 powered texture for `ember:ember_relay`,
+/// sharing the exact outer slate frame and corner bolts with `tex_ember_relay_off`.
+pub fn tex_ember_relay_on() -> Vec<u8> {
+    eed_render_sprite(eed_relay_rows(), eed_relay_palette(true), 0x001Cu32, 3i32, 0x524C_5931u32)
+}
+
+/// Generates the 16x16 RGBA8 riveted side texture for `ember:ember_tank`,
+/// showing a cast-iron frame, dark volcanic sight glass with specular streak,
+/// graduation ticks, and a glowing Molten Ember reservoir.
+pub fn tex_ember_tank_side() -> Vec<u8> {
+    let pal: [u32; 16] = [
+        0x0E0F14FFu32, // 0: deepest frame recess
+        0x181A22FFu32, // 1: dark wrought iron
+        0x242833FFu32, // 2: cast iron dark
+        0x323746FFu32, // 3: cast iron mid
+        0x434A5CFFu32, // 4: cast iron light
+        0x586178FFu32, // 5: iron top-left bevel
+        0x8A95B2FFu32, // 6: rivet glint / graduation tick
+        0x151A26FFu32, // 7: dark volcanic glass interior
+        0x29384EFFu32, // 8: glass reflection mid
+        0x6B8AA8FFu32, // 9: crisp glass specular streak
+        0x821124FFu32, // a: deep molten ember trough
+        0xC81E2BFFu32, // b: crimson molten ember
+        0xF55A1AFFu32, // c: bright orange molten ember
+        0xFFA828FFu32, // d: amber molten swirl
+        0xFFE26AFFu32, // e: glowing golden meniscus
+        0xFFF8CCFFu32, // f: bright meniscus highlight
+    ]
+    let rows: [str; 16] = [
+        "5555555555555554",
+        "5464444444444642",
+        "5400000000000042",
+        "5307788777777032",
+        "5307898777777032",
+        "5308987777776032",
+        "5308877777777032",
+        "5307777777777032",
+        "530efeffffef6032",
+        "530dceddddcdd032",
+        "530cbccddccbc032",
+        "530babbccbab6032",
+        "530abaabbbaba032",
+        "5400000000000042",
+        "5464444444444642",
+        "2202222222222021",
+    ]
+    eed_render_sprite(rows, pal, 0x001Cu32, 3i32, 0x544E_4B31u32)
+}
+
+/// Generates the 16x16 RGBA8 top and bottom cap texture for `ember:ember_tank`,
+/// featuring a riveted cast-iron collar around a recessed bronze fluid valve port.
+pub fn tex_ember_tank_top() -> Vec<u8> {
+    let pal: [u32; 16] = [
+        0x0E0F14FFu32, // 0: deepest port recess
+        0x181A22FFu32, // 1: dark wrought iron
+        0x242833FFu32, // 2: cast iron dark
+        0x323746FFu32, // 3: cast iron mid
+        0x434A5CFFu32, // 4: cast iron light
+        0x586178FFu32, // 5: iron bevel highlight
+        0x8A95B2FFu32, // 6: bright corner rivet glint
+        0x4E3219FFu32, // 7: dark bronze ring shadow
+        0x7D5229FFu32, // 8: mid bronze ring
+        0xB07A3CFFu32, // 9: light bronze ring bevel
+        0xE0AE58FFu32, // a: bronze specular glint
+        0x8C1426FFu32, // b: deep ember port glow
+        0xDC2238FFu32, // c: vivid crimson glow
+        0xFF6B1AFFu32, // d: blazing orange core
+        0xFFC845FFu32, // e: bright amber center
+        0xFFF6C2FFu32, // f: hot center glint
+    ]
+    let rows: [str; 16] = [
+        "5555555555555554",
+        "5464333333334642",
+        "5403227887223042",
+        "5322789aa9872232",
+        "53279a0110a97232",
+        "5378a01bc10a8732",
+        "537901bdeb109732",
+        "538a1bdeedb1a832",
+        "538a1bdffdb1a832",
+        "537901bccb109732",
+        "5378a01bb10a8732",
+        "53279a0110a97232",
+        "5322789aa9872232",
+        "5403227887223042",
+        "5464333333334642",
+        "2202222222222021",
+    ]
+    eed_render_sprite(rows, pal, 0x001Cu32, 3i32, 0x544E_4B32u32)
+}
+
+/// Generates a seamless 16x16 RGBA8 swirling vortex texture for `ember:cinder_portal`,
+/// tinted across a 6-stop emissive ramp from `tint_rgba` with scaled semi-translucent alpha.
+pub fn tex_cinder_portal(tint_rgba: u32) -> Vec<u8> {
+    let c0: u32 = eed_scale_alpha(eed_glow_stop(tint_rgba, 0u32), 188u32)
+    let c1: u32 = eed_scale_alpha(eed_glow_stop(tint_rgba, 1u32), 206u32)
+    let c2: u32 = eed_scale_alpha(eed_glow_stop(tint_rgba, 2u32), 222u32)
+    let c3: u32 = eed_scale_alpha(eed_glow_stop(tint_rgba, 3u32), 236u32)
+    let c4: u32 = eed_scale_alpha(eed_glow_stop(tint_rgba, 4u32), 248u32)
+    let c5: u32 = eed_scale_alpha(eed_glow_stop(tint_rgba, 5u32), 255u32)
+    let pal: [u32; 16] = [
+        c0, c1, c2, c3, c4, c5,
+        c0, c0, c0, c0, c0, c0, c0, c0, c0, c0,
+    ]
+    let rows: [str; 16] = [
+        "0123321001234321",
+        "1234432112345432",
+        "2345432223454321",
+        "2343211234432100",
+        "1221001234321012",
+        "0110123443210123",
+        "1222345543211234",
+        "2334554322122343",
+        "3445432101233432",
+        "2343210123443211",
+        "1232101234543210",
+        "0121012345432100",
+        "0111234433210112",
+        "1223454321001223",
+        "2344543210122332",
+        "1234321001233210",
+    ]
+    eed_render_sprite(rows, pal, 0x001Eu32, 3i32, 0x5052_544Cu32)
+}
+
+/// Builds the declarative `BlockDef` for `ember:ember_relay`
+/// (`STATE_POWERED | STATE_WATERLOGGED`, sub-box shape `0,0,0..16,4,16`).
+pub fn ember_relay_block_def() -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 1.5f32
+        blast_res: 4.0f32
+        light_level: 4u8
+        min_tool_tier: 1u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_CUTOUT
+        flags: content.BLK_REQUIRES_TOOL
+            | content.BLK_SUB_BOX_SHAPE
+            | content.BLK_EMITS_REDSTONE
+            | content.BLK_WATERLOGGABLE
+        state_bits: content.STATE_POWERED | content.STATE_WATERLOGGED
+        model_id: 5u32
+        loot_table_id: 5u32
+        map_color: 0x5E2832FFu32
+    }
+}
+
+/// Builds the declarative `BlockDef` for `ember:ember_tank`
+/// (`STATE_WATERLOGGED`, sub-box shape `1,0,1..15,16,15`, light level `10`).
+pub fn ember_tank_block_def() -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 2.5f32
+        blast_res: 6.0f32
+        light_level: 10u8
+        min_tool_tier: 1u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_CUTOUT
+        flags: content.BLK_REQUIRES_TOOL
+            | content.BLK_SUB_BOX_SHAPE
+            | content.BLK_WATERLOGGABLE
+        state_bits: content.STATE_WATERLOGGED
+        model_id: 6u32
+        loot_table_id: 6u32
+        map_color: 0xD85A20FFu32
+    }
+}
+
+/// Builds the declarative `BlockDef` for `ember:cinder_portal`
+/// (translucent glowing portal interior, light level `11`).
+pub fn cinder_portal_block_def() -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: -1.0f32
+        blast_res: 3600000.0f32
+        light_level: 11u8
+        min_tool_tier: 0u8
+        tool_kind_mask: 0u16
+        render_layer: content.RENDER_TRANSLUCENT
+        flags: content.BLK_REPLACEABLE | content.BLK_TICKLESS
+        state_bits: 0u16
+        model_id: 7u32
+        loot_table_id: 0u32
+        map_color: 0xFF5A1AFFu32
+    }
+}
+
+/// Builds the declarative `ItemDef` for `ember:ember_core`
+/// (rare fireproof crafting and bonus-drop item with glint).
+pub fn ember_core_item_def() -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 64u16
+        durability: 0u32
+        rarity: content.RARITY_RARE
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 0.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: content.ITEM_FIREPROOF | content.ITEM_GLINT
+        block_id: 0u32
+        model_id: 14u32
+        tab_id: 1u32
+    }
+}
+
+/// Registers the 3 remaining Ember blocks (`ember:ember_relay`, `ember:ember_tank`,
+/// `ember:cinder_portal`), the `ember:ember_core` item, and the 3 non-cube `MSHP`
+/// shapes (`ember:pedestal` via `with_shape_box` when present, `ember:ember_relay`,
+/// and `ember:ember_tank`).
+pub fn register_ember_extra_content(mut b: content.ContentPackBuilder) {
+    content.ContentPackBuilder.add_block_with_shape(
+        mut b,
+        MOD_ID,
+        BLOCK_EMBER_RELAY,
+        ember_relay_block_def(),
+        ember_relay_shape_box(),
+    )
+    content.ContentPackBuilder.add_block_with_shape(
+        mut b,
+        MOD_ID,
+        BLOCK_EMBER_TANK,
+        ember_tank_block_def(),
+        ember_tank_shape_box(),
+    )
+    content.ContentPackBuilder.add_block(mut b, MOD_ID, BLOCK_CINDER_PORTAL, cinder_portal_block_def())
+    content.ContentPackBuilder.add_item(mut b, MOD_ID, ITEM_EMBER_CORE, ember_core_item_def())
+    let _: bool = content.ContentPackBuilder.with_shape_box(
+        mut b,
+        MOD_ID,
+        BLOCK_PEDESTAL,
+        pedestal_shape_box(),
+    )
+}
+
+priv fn eed_block_item_def(block_id: u32, model_id: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 64u16
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_BLOCK_ITEM
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 0.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: block_id
+        model_id: model_id
+        tab_id: 1u32
+    }
+}
+
+priv fn eed_add_extra_block_items(mut b: content.ContentPackBuilder, base_block_id: u32) {
+    content.ContentPackBuilder.add_item(
+        mut b,
+        MOD_ID,
+        BLOCK_EMBER_RELAY,
+        eed_block_item_def(base_block_id, 5u32),
+    )
+    content.ContentPackBuilder.add_item(
+        mut b,
+        MOD_ID,
+        BLOCK_EMBER_TANK,
+        eed_block_item_def(base_block_id + 1u32, 6u32),
+    )
+    content.ContentPackBuilder.add_item(
+        mut b,
+        MOD_ID,
+        BLOCK_CINDER_PORTAL,
+        eed_block_item_def(base_block_id + 2u32, 7u32),
+    )
+}
+
+priv fn eed_register_base_pack_content(mut b: content.ContentPackBuilder, fluid_tint: u32) {
+    register_content(mut b)
+    content.ContentPackBuilder.add_block(mut b, MOD_ID, "ember_bricks", content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: 2.5f32
+        blast_res: 6.0f32
+        light_level: 0u8
+        min_tool_tier: 1u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_SOLID
+        flags: content.BLK_REQUIRES_TOOL | content.BLK_OPAQUE | content.BLK_TICKLESS
+        state_bits: 0u16
+        model_id: 4u32
+        loot_table_id: 4u32
+        map_color: 0x382D3DFFu32
+    })
+    content.ContentPackBuilder.add_item(mut b, MOD_ID, "ember_pickaxe", content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 1u16
+        durability: 1561u32
+        rarity: content.RARITY_RARE
+        category: content.ITEM_TOOL
+        attack_dmg: 5.0f32
+        attack_speed: 1.2f32
+        mining_speed: 8.5f32
+        harvest_tier: 3u8
+        enchantability: 14u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: content.ITEM_FIREPROOF
+        block_id: 0u32
+        model_id: 12u32
+        tab_id: 1u32
+    })
+    content.ContentPackBuilder.add_item(mut b, MOD_ID, "ember_chestplate", content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 1u16
+        durability: 528u32
+        rarity: content.RARITY_RARE
+        category: content.ITEM_ARMOR
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 0.0f32
+        harvest_tier: 0u8
+        enchantability: 12u16
+        armor_slot: content.ARMOR_CHEST
+        armor_pts: 8.0f32
+        toughness: 2.5f32
+        knockback_res: 0.05f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: content.ITEM_FIREPROOF
+        block_id: 0u32
+        model_id: 13u32
+        tab_id: 1u32
+    })
+    content.ContentPackBuilder.add_item(mut b, MOD_ID, BLOCK_PEDESTAL, eed_block_item_def(0u32, 1u32))
+    content.ContentPackBuilder.add_item(mut b, MOD_ID, BLOCK_FORGE, eed_block_item_def(1u32, 2u32))
+    content.ContentPackBuilder.add_item(mut b, MOD_ID, BLOCK_EMBERITE_ORE, eed_block_item_def(2u32, 3u32))
+    content.ContentPackBuilder.add_item(mut b, MOD_ID, "ember_bricks", eed_block_item_def(3u32, 4u32))
+    content.ContentPackBuilder.add_fluid(mut b, MOD_ID, "molten_ember", content.FluidDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        color_rgba: fluid_tint
+        density: 3000i32
+        viscosity: 4000u32
+        temp_mk: 1300000u32
+        luminosity: 15u8
+        is_gas: false
+        flags: 0u32
+        block_id: 0u32
+        bucket_id: 0u32
+        tex_still_id: 0u32
+        tex_flow_id: 0u32
+    })
+}
+
+priv fn eed_pack_mcmeta_json(desc: str) -> str {
+    "{\"pack\":{\"pack_format\":34,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"description\":\"${desc}\"}}"
+}
+
+priv fn eed_lang_extra_json() -> str {
+    "{\"block.ember.ember_relay\":\"Ember Relay\",\"block.ember.ember_tank\":\"Ember Tank\",\"block.ember.cinder_portal\":\"Cinder Portal\",\"item.ember.ember_core\":\"Ember Core\"}"
+}
+
+priv fn eed_lang_full_json() -> str {
+    "{\"block.ember.pedestal\":\"Ember Pedestal\",\"block.ember.forge\":\"Ember Forge\",\"block.ember.emberite_ore\":\"Emberite Ore\",\"block.ember.ember_bricks\":\"Ember Bricks\",\"block.ember.molten_ember\":\"Molten Ember\",\"block.ember.ember_relay\":\"Ember Relay\",\"block.ember.ember_tank\":\"Ember Tank\",\"block.ember.cinder_portal\":\"Cinder Portal\",\"fluid.ember.molten_ember\":\"Molten Ember\",\"fluid_type.ember.molten_ember\":\"Molten Ember\",\"item.ember.blade\":\"Ember Blade\",\"item.ember.ingot\":\"Emberite Ingot\",\"item.ember.ember_pickaxe\":\"Ember Pickaxe\",\"item.ember.ember_chestplate\":\"Ember Chestplate\",\"item.ember.ember_core\":\"Ember Core\",\"entity.ember.cinder_wisp\":\"Cinder Wisp\",\"itemGroup.ember.main\":\"Ember\"}"
+}
+
+priv fn eed_model_cube_all(tex: str) -> str {
+    "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"${tex}\"}}"
+}
+
+priv fn eed_model_orientable(top_tex: str, front_tex: str, side_tex: str) -> str {
+    "{\"parent\":\"minecraft:block/orientable\",\"textures\":{\"top\":\"${top_tex}\",\"front\":\"${front_tex}\",\"side\":\"${side_tex}\"}}"
+}
+
+priv fn eed_model_item_layer(parent: str, tex: str) -> str {
+    "{\"parent\":\"${parent}\",\"textures\":{\"layer0\":\"${tex}\"}}"
+}
+
+priv fn eed_model_item_block(block_model: str) -> str {
+    "{\"parent\":\"${block_model}\"}"
+}
+
+priv fn eed_client_item_def(item_model: str) -> str {
+    "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"${item_model}\"}}"
+}
+
+priv fn eed_blockstate_single(block_model: str) -> str {
+    "{\"variants\":{\"\":{\"model\":\"${block_model}\"}}}"
+}
+
+priv fn eed_blockstate_forge() -> str {
+    "{\"variants\":{\"facing=north,lit=false\":{\"model\":\"ember:block/forge\"},\"facing=east,lit=false\":{\"model\":\"ember:block/forge\",\"y\":90},\"facing=south,lit=false\":{\"model\":\"ember:block/forge\",\"y\":180},\"facing=west,lit=false\":{\"model\":\"ember:block/forge\",\"y\":270},\"facing=north,lit=true\":{\"model\":\"ember:block/forge_on\"},\"facing=east,lit=true\":{\"model\":\"ember:block/forge_on\",\"y\":90},\"facing=south,lit=true\":{\"model\":\"ember:block/forge_on\",\"y\":180},\"facing=west,lit=true\":{\"model\":\"ember:block/forge_on\",\"y\":270}}}"
+}
+
+priv fn eed_blockstate_relay() -> str {
+    "{\"variants\":{\"powered=false,waterlogged=false\":{\"model\":\"ember:block/ember_relay\"},\"powered=false,waterlogged=true\":{\"model\":\"ember:block/ember_relay\"},\"powered=true,waterlogged=false\":{\"model\":\"ember:block/ember_relay_on\"},\"powered=true,waterlogged=true\":{\"model\":\"ember:block/ember_relay_on\"}}}"
+}
+
+priv fn eed_blockstate_tank() -> str {
+    "{\"variants\":{\"waterlogged=false\":{\"model\":\"ember:block/ember_tank\"},\"waterlogged=true\":{\"model\":\"ember:block/ember_tank\"}}}"
+}
+
+priv fn eed_model_pedestal() -> str {
+    "{\"parent\":\"minecraft:block/block\",\"textures\":{\"end\":\"ember:block/pedestal_top\",\"side\":\"ember:block/pedestal\",\"particle\":\"ember:block/pedestal\"},\"elements\":[{\"from\":[2,0,2],\"to\":[14,3,14],\"faces\":{\"down\":{\"uv\":[0,0,16,16],\"texture\":\"#end\",\"cullface\":\"down\"},\"up\":{\"uv\":[0,0,16,16],\"texture\":\"#end\"},\"north\":{\"uv\":[0,13,16,16],\"texture\":\"#side\"},\"south\":{\"uv\":[0,13,16,16],\"texture\":\"#side\"},\"west\":{\"uv\":[0,13,16,16],\"texture\":\"#side\"},\"east\":{\"uv\":[0,13,16,16],\"texture\":\"#side\"}}},{\"from\":[4,3,4],\"to\":[12,13,12],\"faces\":{\"north\":{\"uv\":[4,3,12,13],\"texture\":\"#side\"},\"south\":{\"uv\":[4,3,12,13],\"texture\":\"#side\"},\"west\":{\"uv\":[4,3,12,13],\"texture\":\"#side\"},\"east\":{\"uv\":[4,3,12,13],\"texture\":\"#side\"}}},{\"from\":[2,13,2],\"to\":[14,16,14],\"faces\":{\"down\":{\"uv\":[0,0,16,16],\"texture\":\"#end\"},\"up\":{\"uv\":[0,0,16,16],\"texture\":\"#end\",\"cullface\":\"up\"},\"north\":{\"uv\":[0,0,16,3],\"texture\":\"#side\"},\"south\":{\"uv\":[0,0,16,3],\"texture\":\"#side\"},\"west\":{\"uv\":[0,0,16,3],\"texture\":\"#side\"},\"east\":{\"uv\":[0,0,16,3],\"texture\":\"#side\"}}}]}"
+}
+
+priv fn eed_model_relay(tex: str, lit: bool) -> str {
+    let shade: str = if lit { "false" } else { "true" }
+    "{\"parent\":\"minecraft:block/block\",\"textures\":{\"all\":\"${tex}\",\"particle\":\"${tex}\"},\"elements\":[{\"from\":[0,0,0],\"to\":[16,3,16],\"faces\":{\"down\":{\"uv\":[0,0,16,16],\"texture\":\"#all\",\"cullface\":\"down\"},\"up\":{\"uv\":[0,0,16,16],\"texture\":\"#all\"},\"north\":{\"uv\":[0,13,16,16],\"texture\":\"#all\"},\"south\":{\"uv\":[0,13,16,16],\"texture\":\"#all\"},\"west\":{\"uv\":[0,13,16,16],\"texture\":\"#all\"},\"east\":{\"uv\":[0,13,16,16],\"texture\":\"#all\"}}},{\"from\":[5,3,5],\"to\":[11,4,11],\"shade\":${shade},\"faces\":{\"up\":{\"uv\":[5,5,11,11],\"texture\":\"#all\"},\"north\":{\"uv\":[5,10,11,11],\"texture\":\"#all\"},\"south\":{\"uv\":[5,10,11,11],\"texture\":\"#all\"},\"west\":{\"uv\":[5,10,11,11],\"texture\":\"#all\"},\"east\":{\"uv\":[5,10,11,11],\"texture\":\"#all\"}}}]}"
+}
+
+priv fn eed_model_tank() -> str {
+    "{\"parent\":\"minecraft:block/block\",\"textures\":{\"end\":\"ember:block/ember_tank_top\",\"side\":\"ember:block/ember_tank_side\",\"particle\":\"ember:block/ember_tank_side\"},\"elements\":[{\"from\":[1,0,1],\"to\":[15,16,15],\"faces\":{\"down\":{\"uv\":[0,0,16,16],\"texture\":\"#end\",\"cullface\":\"down\"},\"up\":{\"uv\":[0,0,16,16],\"texture\":\"#end\",\"cullface\":\"up\"},\"north\":{\"uv\":[0,0,16,16],\"texture\":\"#side\"},\"south\":{\"uv\":[0,0,16,16],\"texture\":\"#side\"},\"west\":{\"uv\":[0,0,16,16],\"texture\":\"#side\"},\"east\":{\"uv\":[0,0,16,16],\"texture\":\"#side\"}}}]}"
+}
+
+priv fn eed_model_cinder_portal() -> str {
+    "{\"parent\":\"minecraft:block/block\",\"textures\":{\"all\":\"ember:block/cinder_portal\",\"particle\":\"ember:block/cinder_portal\"},\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"shade\":false,\"faces\":{\"down\":{\"uv\":[0,0,16,16],\"texture\":\"#all\",\"cullface\":\"down\"},\"up\":{\"uv\":[0,0,16,16],\"texture\":\"#all\",\"cullface\":\"up\"},\"north\":{\"uv\":[0,0,16,16],\"texture\":\"#all\",\"cullface\":\"north\"},\"south\":{\"uv\":[0,0,16,16],\"texture\":\"#all\",\"cullface\":\"south\"},\"west\":{\"uv\":[0,0,16,16],\"texture\":\"#all\",\"cullface\":\"west\"},\"east\":{\"uv\":[0,0,16,16],\"texture\":\"#all\",\"cullface\":\"east\"}}}]}"
+}
+
+priv fn eed_add_png(mut clot: pack.ClotBuilder, path: str, rgba: Vec<u8>) {
+    let png: Vec<u8> = image.encode_png_rgba8(ASSET_TEX_SIZE, ASSET_TEX_SIZE, rgba.view_of(), false)
+    clot.add_asset(path, png.view_of())
+}
+
+priv fn eed_add_extra_assets(mut clot: pack.ClotBuilder, portal_tint: u32) {
+    // Procedural 16x16 RGBA8 PNG textures.
+    eed_add_png(mut clot, "assets/ember/textures/item/ember_core.png", tex_ember_core())
+    eed_add_png(mut clot, "assets/ember/textures/block/ember_relay_off.png", tex_ember_relay_off())
+    eed_add_png(mut clot, "assets/ember/textures/block/ember_relay_on.png", tex_ember_relay_on())
+    eed_add_png(mut clot, "assets/ember/textures/block/ember_tank_side.png", tex_ember_tank_side())
+    eed_add_png(mut clot, "assets/ember/textures/block/ember_tank_top.png", tex_ember_tank_top())
+    eed_add_png(mut clot, "assets/ember/textures/block/cinder_portal.png", tex_cinder_portal(portal_tint))
+
+    // Block models.
+    clot.add_asset(
+        "assets/ember/models/block/ember_relay.json",
+        eed_model_relay("ember:block/ember_relay_off", false),
+    )
+    clot.add_asset(
+        "assets/ember/models/block/ember_relay_on.json",
+        eed_model_relay("ember:block/ember_relay_on", true),
+    )
+    clot.add_asset("assets/ember/models/block/ember_tank.json", eed_model_tank())
+    clot.add_asset("assets/ember/models/block/cinder_portal.json", eed_model_cinder_portal())
+
+    // Blockstates.
+    clot.add_asset("assets/ember/blockstates/ember_relay.json", eed_blockstate_relay())
+    clot.add_asset("assets/ember/blockstates/ember_tank.json", eed_blockstate_tank())
+    clot.add_asset(
+        "assets/ember/blockstates/cinder_portal.json",
+        eed_blockstate_single("ember:block/cinder_portal"),
+    )
+
+    // Item models (1.21.1 and base models for 26.1.2).
+    clot.add_asset(
+        "assets/ember/models/item/ember_core.json",
+        eed_model_item_layer("minecraft:item/generated", "ember:item/ember_core"),
+    )
+    clot.add_asset(
+        "assets/ember/models/item/ember_relay.json",
+        eed_model_item_block("ember:block/ember_relay"),
+    )
+    clot.add_asset(
+        "assets/ember/models/item/ember_tank.json",
+        eed_model_item_block("ember:block/ember_tank"),
+    )
+    clot.add_asset(
+        "assets/ember/models/item/cinder_portal.json",
+        eed_model_item_block("ember:block/cinder_portal"),
+    )
+
+    // Client item definitions (1.21.4+ / 26.1.2).
+    clot.add_asset("assets/ember/items/ember_core.json", eed_client_item_def("ember:item/ember_core"))
+    clot.add_asset("assets/ember/items/ember_relay.json", eed_client_item_def("ember:item/ember_relay"))
+    clot.add_asset("assets/ember/items/ember_tank.json", eed_client_item_def("ember:item/ember_tank"))
+    clot.add_asset("assets/ember/items/cinder_portal.json", eed_client_item_def("ember:item/cinder_portal"))
+}
+
+priv fn eed_attach_lang_and_mcnt(
+    mut clot: pack.ClotBuilder,
+    lang_json: str,
+    mcnt_count: u32,
+    mcnt: [u8],
+) {
+    clot.add_asset("assets/ember/lang/en_us.json", lang_json)
+    let mloc: Vec<u8> = text.parse_mc_lang_json(lang_json).finish()
+    let mloc_count: u32 = text.locale_count(mloc.view_of())
+    clot.set_section_bytes(pack.SECT_LOCALIZATION, mloc_count, mloc.view_of())
+    clot.set_section_bytes(pack.SECT_CONTENT_DEFS, mcnt_count, mcnt)
+}
+
+/// Packs the 4 extra Ember entries (`ember:ember_core`, `ember:ember_relay`,
+/// `ember:ember_tank`, `ember:cinder_portal`) into a standalone BLAKE3-verified
+/// `.clot` slot-1 overlay image containing PNGs, block models, blockstates,
+/// item models, `26.1.2` client `items/*.json`, `pack.mcmeta`, `en_us.json`,
+/// compiled `MLOC` (`SECT_LOCALIZATION` `13`), and `MCNT`+`MSHP`
+/// (`SECT_CONTENT_DEFS` `10`).
+///
+/// Note: `clot_slots_locate_section` returns the first mounted slot containing a
+/// given section index, so use `build_ember_full_clot` when loading Ember in a
+/// single `.clot` slot with all 7 blocks, 12 items, and all 3 `MSHP` shapes.
+pub fn build_ember_extra_clot() -> Vec<u8> {
+    let clot: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _: u32 = clot.add_mod(EED_OVERLAY_MOD_ID, EED_MOD_VERSION, EED_SIDE_BOTH, 0u64, 0u64)
+    let topo: [u16; 1] = [0u16]
+    clot.set_topo_order(topo)
+
+    clot.add_asset("pack.mcmeta", eed_pack_mcmeta_json("Ember extra overlay assets for Marrow"))
+    eed_add_extra_assets(mut clot, DEFAULT_PORTAL_TINT_RGBA)
+
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_ember_extra_content(mut b)
+    eed_add_extra_block_items(mut b, 0u32)
+    let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move b)
+
+    eed_attach_lang_and_mcnt(mut clot, eed_lang_extra_json(), 7u32, mcnt.view_of())
+    clot.finish()
+}
+
+/// Packs the complete Ember mod asset and content catalog into a single
+/// BLAKE3-verified `.clot` image containing all 20 procedural 16x16 RGBA8 PNGs,
+/// all block models (including sculpted non-cube `elements` for `pedestal`,
+/// `ember_relay`, `ember_tank`, and `cinder_portal`), blockstates, item models,
+/// `26.1.2` client `items/*.json`, `pack.mcmeta`, `en_us.json`, compiled `MLOC`
+/// (`17` entries), and `MCNT`+`MSHP` (`7` blocks, `12` items, `1` fluid,
+/// `1` entity, and `3` non-cube shapes).
+pub fn build_ember_full_clot(blade_glow: u32, fluid_tint: u32) -> Vec<u8> {
+    let clot: pack.ClotBuilder = pack.ClotBuilder.new()
+    let _: u32 = clot.add_mod(MOD_ID, EED_MOD_VERSION, EED_SIDE_BOTH, 0u64, 0u64)
+    let topo: [u16; 1] = [0u16]
+    clot.set_topo_order(topo)
+
+    clot.add_asset("pack.mcmeta", eed_pack_mcmeta_json("Ember procedural assets for Marrow"))
+
+    // Base procedural 16x16 RGBA8 PNG textures (14).
+    eed_add_png(mut clot, "assets/ember/textures/block/pedestal.png", tex_pedestal())
+    eed_add_png(mut clot, "assets/ember/textures/block/pedestal_top.png", tex_pedestal_top())
+    eed_add_png(mut clot, "assets/ember/textures/block/forge_front_off.png", tex_forge_front_off())
+    eed_add_png(mut clot, "assets/ember/textures/block/forge_front_on.png", tex_forge_front_on())
+    eed_add_png(mut clot, "assets/ember/textures/block/forge_side.png", tex_forge_side())
+    eed_add_png(mut clot, "assets/ember/textures/block/forge_top.png", tex_forge_top())
+    eed_add_png(mut clot, "assets/ember/textures/block/emberite_ore.png", tex_emberite_ore())
+    eed_add_png(mut clot, "assets/ember/textures/block/ember_bricks.png", tex_ember_bricks())
+    eed_add_png(mut clot, "assets/ember/textures/block/molten_ember.png", tex_molten_ember(fluid_tint))
+    eed_add_png(mut clot, "assets/ember/textures/item/ember_blade.png", tex_ember_blade(blade_glow))
+    eed_add_png(mut clot, "assets/ember/textures/item/ember_pickaxe.png", tex_ember_pickaxe())
+    eed_add_png(mut clot, "assets/ember/textures/item/ember_ingot.png", tex_ember_ingot())
+    eed_add_png(mut clot, "assets/ember/textures/item/ember_chestplate.png", tex_ember_chestplate())
+    eed_add_png(mut clot, "assets/ember/textures/entity/cinder_wisp.png", tex_cinder_wisp())
+
+    // Base block models (6), upgrading pedestal to sculpted 2,0,2..14,16,14 geometry.
+    clot.add_asset("assets/ember/models/block/pedestal.json", eed_model_pedestal())
+    clot.add_asset(
+        "assets/ember/models/block/forge.json",
+        eed_model_orientable("ember:block/forge_top", "ember:block/forge_front_off", "ember:block/forge_side"),
+    )
+    clot.add_asset(
+        "assets/ember/models/block/forge_on.json",
+        eed_model_orientable("ember:block/forge_top", "ember:block/forge_front_on", "ember:block/forge_side"),
+    )
+    clot.add_asset("assets/ember/models/block/emberite_ore.json", eed_model_cube_all("ember:block/emberite_ore"))
+    clot.add_asset("assets/ember/models/block/ember_bricks.json", eed_model_cube_all("ember:block/ember_bricks"))
+    clot.add_asset("assets/ember/models/block/molten_ember.json", eed_model_cube_all("ember:block/molten_ember"))
+
+    // Base blockstates (5).
+    clot.add_asset("assets/ember/blockstates/pedestal.json", eed_blockstate_single("ember:block/pedestal"))
+    clot.add_asset("assets/ember/blockstates/forge.json", eed_blockstate_forge())
+    clot.add_asset("assets/ember/blockstates/emberite_ore.json", eed_blockstate_single("ember:block/emberite_ore"))
+    clot.add_asset("assets/ember/blockstates/ember_bricks.json", eed_blockstate_single("ember:block/ember_bricks"))
+    clot.add_asset("assets/ember/blockstates/molten_ember.json", eed_blockstate_single("ember:block/molten_ember"))
+
+    // Base item models (8).
+    clot.add_asset(
+        "assets/ember/models/item/blade.json",
+        eed_model_item_layer("minecraft:item/handheld", "ember:item/ember_blade"),
+    )
+    clot.add_asset(
+        "assets/ember/models/item/ingot.json",
+        eed_model_item_layer("minecraft:item/generated", "ember:item/ember_ingot"),
+    )
+    clot.add_asset(
+        "assets/ember/models/item/ember_pickaxe.json",
+        eed_model_item_layer("minecraft:item/handheld", "ember:item/ember_pickaxe"),
+    )
+    clot.add_asset(
+        "assets/ember/models/item/ember_chestplate.json",
+        eed_model_item_layer("minecraft:item/generated", "ember:item/ember_chestplate"),
+    )
+    clot.add_asset("assets/ember/models/item/pedestal.json", eed_model_item_block("ember:block/pedestal"))
+    clot.add_asset("assets/ember/models/item/forge.json", eed_model_item_block("ember:block/forge"))
+    clot.add_asset("assets/ember/models/item/emberite_ore.json", eed_model_item_block("ember:block/emberite_ore"))
+    clot.add_asset("assets/ember/models/item/ember_bricks.json", eed_model_item_block("ember:block/ember_bricks"))
+
+    // Base client item definitions (8).
+    clot.add_asset("assets/ember/items/blade.json", eed_client_item_def("ember:item/blade"))
+    clot.add_asset("assets/ember/items/ingot.json", eed_client_item_def("ember:item/ingot"))
+    clot.add_asset("assets/ember/items/ember_pickaxe.json", eed_client_item_def("ember:item/ember_pickaxe"))
+    clot.add_asset("assets/ember/items/ember_chestplate.json", eed_client_item_def("ember:item/ember_chestplate"))
+    clot.add_asset("assets/ember/items/pedestal.json", eed_client_item_def("ember:item/pedestal"))
+    clot.add_asset("assets/ember/items/forge.json", eed_client_item_def("ember:item/forge"))
+    clot.add_asset("assets/ember/items/emberite_ore.json", eed_client_item_def("ember:item/emberite_ore"))
+    clot.add_asset("assets/ember/items/ember_bricks.json", eed_client_item_def("ember:item/ember_bricks"))
+
+    // Extra PNGs (6), block models (4), blockstates (3), item models (4), client items (4).
+    eed_add_extra_assets(mut clot, DEFAULT_PORTAL_TINT_RGBA)
+
+    // Full MCNT + MSHP content definitions (7 blocks + 12 items + 1 fluid + 1 entity = 21).
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    eed_register_base_pack_content(mut b, fluid_tint)
+    register_ember_extra_content(mut b)
+    eed_add_extra_block_items(mut b, 4u32)
+    let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move b)
+
+    eed_attach_lang_and_mcnt(mut clot, eed_lang_full_json(), 21u32, mcnt.view_of())
+    clot.finish()
+}

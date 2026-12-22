@@ -598,7 +598,7 @@ priv fn parse_distance_range(raw: [u8], start: u64, end: u64) -> Option<(Option<
         .Some(dp) => {
             let has_lo: bool = dp > start
             let has_hi: bool = dp + 2u64 < end
-            if !has_lo && !has_hi {
+            if (!has_lo && !has_hi) || (has_hi && raw[dp + 2u64] == '.') {
                 return .None
             }
             let lo: Option<f64> = .None
@@ -668,6 +668,10 @@ priv fn parse_selector(input: str, pos: u64) -> ArgParseOutcome {
     let sort: str = ""
     let min_dist: Option<f64> = .None
     let max_dist: Option<f64> = .None
+    let seen_type: bool = false
+    let seen_limit: bool = false
+    let seen_sort: bool = false
+    let seen_dist: bool = false
     if i < n && raw[i] == '[' {
         let open_pos: u64 = i
         i += 1u64
@@ -706,29 +710,45 @@ priv fn parse_selector(input: str, pos: u64) -> ArgParseOutcome {
                 }
                 let key: str = safe_slice(input, key_start, key_end)
                 if key == "type" {
+                    if seen_type {
+                        return ArgParseOutcome.Failed(key_start, key_end - key_start, PRIO_BAD_ARG, "duplicate selector option")
+                    }
                     if !is_valid_type_filter(raw, val_start, val_end) {
                         return ArgParseOutcome.Failed(val_start, val_end - val_start, PRIO_BAD_ARG, "invalid selector type filter")
                     }
+                    seen_type = true
                     type_filter = safe_slice(input, val_start, val_end)
                 } else if key == "limit" {
+                    if seen_limit {
+                        return ArgParseOutcome.Failed(key_start, key_end - key_start, PRIO_BAD_ARG, "duplicate selector option")
+                    }
                     match parse_i32_ascii(raw, val_start, val_end) {
                         .Some(lv) => {
                             if lv < 1i32 {
                                 return ArgParseOutcome.Failed(val_start, val_end - val_start, PRIO_RANGE, "selector limit must be at least 1")
                             }
+                            seen_limit = true
                             limit = .Some(lv.to_u32())
                         },
                         .None => return ArgParseOutcome.Failed(val_start, val_end - val_start, PRIO_BAD_ARG, "invalid selector limit"),
                     }
                 } else if key == "sort" {
+                    if seen_sort {
+                        return ArgParseOutcome.Failed(key_start, key_end - key_start, PRIO_BAD_ARG, "duplicate selector option")
+                    }
                     let sv: str = safe_slice(input, val_start, val_end)
                     if sv != "nearest" && sv != "furthest" && sv != "random" && sv != "arbitrary" {
                         return ArgParseOutcome.Failed(val_start, val_end - val_start, PRIO_BAD_ARG, "invalid selector sort (expected nearest, furthest, random, or arbitrary)")
                     }
+                    seen_sort = true
                     sort = move sv
                 } else if key == "distance" {
+                    if seen_dist {
+                        return ArgParseOutcome.Failed(key_start, key_end - key_start, PRIO_BAD_ARG, "duplicate selector option")
+                    }
                     match parse_distance_range(raw, val_start, val_end) {
                         .Some((lo, hi)) => {
+                            seen_dist = true
                             min_dist = lo
                             max_dist = hi
                         },
@@ -829,6 +849,31 @@ priv fn enum_err_msg(choices: [str]) -> str {
     finish_utf8(b)
 }
 
+/// Returns `true` if exact signed 64-bit integer `v` is strictly less than non-`NaN` `bound`.
+priv fn i64_lt_f64(v: i64, bound: f64) -> bool {
+    if bound >= 9223372036854775808.0f64 {
+        return true
+    }
+    if bound <= -9223372036854775808.0f64 {
+        return false
+    }
+    v < std.f64.ceil(bound).to_i64()
+}
+
+/// Returns `true` if exact signed 64-bit integer `v` is strictly greater than non-`NaN` `bound`.
+priv fn i64_gt_f64(v: i64, bound: f64) -> bool {
+    if bound >= 9223372036854775808.0f64 {
+        return false
+    }
+    if bound < -9223372036854775808.0f64 {
+        return true
+    }
+    if bound == -9223372036854775808.0f64 {
+        return v > std.i64.MIN
+    }
+    v > std.f64.floor(bound).to_i64()
+}
+
 /// Attempts to parse a single non-literal node argument at `pos` (caller guarantees `pos < input.len()`).
 priv fn parse_one_arg(node: CmdNode, input: str, pos: u64) -> ArgParseOutcome {
     let raw: [u8] = input
@@ -857,6 +902,9 @@ priv fn parse_one_arg(node: CmdNode, input: str, pos: u64) -> ArgParseOutcome {
                 std.Overflow { .. } => return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "integer out of 32-bit range"),
                 std.Malformed { .. } => return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected integer"),
             }
+            if std.f64.is_nan(node.min_num) || std.f64.is_nan(node.max_num) {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "invalid numeric range")
+            }
             let vf: f64 = v.to_f64()
             if vf < node.min_num {
                 return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value below minimum")
@@ -878,11 +926,13 @@ priv fn parse_one_arg(node: CmdNode, input: str, pos: u64) -> ArgParseOutcome {
                 std.Overflow { .. } => return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "integer out of 64-bit range"),
                 std.Malformed { .. } => return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected 64-bit integer"),
             }
-            let vf: f64 = v.to_f64()
-            if vf < node.min_num {
+            if std.f64.is_nan(node.min_num) || std.f64.is_nan(node.max_num) {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "invalid numeric range")
+            }
+            if i64_lt_f64(v, node.min_num) {
                 return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value below minimum")
             }
-            if vf > node.max_num {
+            if i64_gt_f64(v, node.max_num) {
                 return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value above maximum")
             }
             ArgParseOutcome.Matched(ParsedArg.Long(v), end)
@@ -900,6 +950,9 @@ priv fn parse_one_arg(node: CmdNode, input: str, pos: u64) -> ArgParseOutcome {
             }
             if !std.f32.is_finite(v) {
                 return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "float out of finite range")
+            }
+            if std.f64.is_nan(node.min_num) || std.f64.is_nan(node.max_num) {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "invalid numeric range")
             }
             let vf: f64 = v.to_f64()
             if vf < node.min_num {
@@ -923,6 +976,9 @@ priv fn parse_one_arg(node: CmdNode, input: str, pos: u64) -> ArgParseOutcome {
             }
             if !std.f64.is_finite(v) {
                 return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "number out of finite range")
+            }
+            if std.f64.is_nan(node.min_num) || std.f64.is_nan(node.max_num) {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "invalid numeric range")
             }
             if v < node.min_num {
                 return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value below minimum")
@@ -1157,7 +1213,9 @@ pub fn format_error(input: str, res: ParseResult) -> str {
         i += 1u64
     }
     b.push_byte('^')
-    let span: u64 = res.err_len.to_u64()
+    let max_span: u64 = n - spaces
+    let raw_span: u64 = res.err_len.to_u64()
+    let span: u64 = if raw_span > max_span { max_span } else { raw_span }
     let j: u64 = 1u64
     while j < span {
         b.push_byte('~')

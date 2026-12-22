@@ -439,17 +439,21 @@ pub fn BitReader.read_bytes_into(mut r: BitReader, mut dst: [u8]) fails { NetErr
 
 /// Decodes an unsigned LEB128 `u32` (at most 5 bytes).
 /// Fails with `NetError.Eof` on truncation or `NetError.Overflow` on a 5th byte `>= 0x10`.
+/// Leaves `r` unchanged on failure.
 pub fn BitReader.read_var_u32(mut r: BitReader) -> u32 fails { NetError } {
+    let cur: BitReader = r
     let result: u32 = 0u32
     let shift: u32 = 0u32
     let count: u8 = 0u8
     while count < 5u8 {
-        let b: u8 = read_raw_byte(mut r)?
+        let b: u8 = read_raw_byte(mut cur)?
         if count == 4u8 && b >= 0x10u8 {
             fail NetError.Overflow
         }
         result = result | ((b & 0x7Fu8).to_u32() << shift)
         if (b & 0x80u8) == 0u8 {
+            r.byte_pos = cur.byte_pos
+            r.bit_off = cur.bit_off
             return result
         }
         shift += 7u32
@@ -460,17 +464,21 @@ pub fn BitReader.read_var_u32(mut r: BitReader) -> u32 fails { NetError } {
 
 /// Decodes an unsigned LEB128 `u64` (at most 10 bytes).
 /// Fails with `NetError.Eof` on truncation or `NetError.Overflow` on a 10th byte `>= 0x02`.
+/// Leaves `r` unchanged on failure.
 pub fn BitReader.read_var_u64(mut r: BitReader) -> u64 fails { NetError } {
+    let cur: BitReader = r
     let result: u64 = 0u64
     let shift: u64 = 0u64
     let count: u8 = 0u8
     while count < 10u8 {
-        let b: u8 = read_raw_byte(mut r)?
+        let b: u8 = read_raw_byte(mut cur)?
         if count == 9u8 && b >= 0x02u8 {
             fail NetError.Overflow
         }
         result = result | ((b & 0x7Fu8).to_u64() << shift)
         if (b & 0x80u8) == 0u8 {
+            r.byte_pos = cur.byte_pos
+            r.bit_off = cur.bit_off
             return result
         }
         shift += 7u64
@@ -479,18 +487,19 @@ pub fn BitReader.read_var_u64(mut r: BitReader) -> u64 fails { NetError } {
     fail NetError.Overflow
 }
 
-/// Decodes a ZigZag-mapped signed LEB128 `i32`.
+/// Decodes a ZigZag-mapped signed LEB128 `i32`. Leaves `r` unchanged on failure.
 pub fn BitReader.read_var_i32(mut r: BitReader) -> i32 fails { NetError } {
     zigzag_decode_i32(r.read_var_u32()?)
 }
 
-/// Decodes a ZigZag-mapped signed LEB128 `i64`.
+/// Decodes a ZigZag-mapped signed LEB128 `i64`. Leaves `r` unchanged on failure.
 pub fn BitReader.read_var_i64(mut r: BitReader) -> i64 fails { NetError } {
     zigzag_decode_i64(r.read_var_u64()?)
 }
 
 /// Decodes a `bits`-bit quantized `f32` (`1 <= bits <= 32`) mapped back into `[lo, hi]`.
 /// Fails with `NetError.Overflow` for invalid `bits` or bounds, or `NetError.Eof` on truncation.
+/// Leaves `r` unchanged on failure.
 pub fn BitReader.read_quant_f32(
     mut r: BitReader,
     lo: f32,
@@ -514,32 +523,40 @@ pub fn BitReader.read_quant_f32(
 /// Reads a VarInt-length-prefixed UTF-8 string capped at `max_bytes`.
 /// Checks `max_bytes` before allocating and validates remaining bytes before decoding UTF-8.
 /// Fails with `NetError.TooLong`, `NetError.Eof`, `NetError.Overflow`, or `NetError.BadUtf8`.
+/// Leaves `r` unchanged on failure.
 pub fn BitReader.read_str(mut r: BitReader, max_bytes: u32) -> str fails { NetError } {
-    let byte_len: u64 = r.read_var_u32()?.to_u64()
+    let cur: BitReader = r
+    let byte_len: u64 = cur.read_var_u32()?.to_u64()
     if byte_len > max_bytes.to_u64() {
         fail NetError.TooLong
     }
-    if byte_len > r.remaining_bytes() {
+    if byte_len > cur.remaining_bytes() {
         fail NetError.Eof
     }
     if byte_len == 0u64 {
+        r.byte_pos = cur.byte_pos
+        r.bit_off = cur.bit_off
         return ""
     }
-    if r.bit_off == 0u8 {
-        let start: u64 = r.byte_pos
+    let out: str = if cur.bit_off == 0u8 {
+        let start: u64 = cur.byte_pos
         let end: u64 = start + byte_len
-        r.byte_pos = end
-        return try {
-            std.text.from_utf8_slice(r.data[start..end])?
+        cur.byte_pos = end
+        try {
+            std.text.from_utf8_slice(cur.data[start..end])?
+        } catch {
+            std.Malformed { .. } => fail NetError.BadUtf8,
+        }
+    } else {
+        let tmp: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+        cur.read_bytes_into(mut tmp.view_of_mut())?
+        try {
+            std.text.from_utf8_slice(tmp.view_of())?
         } catch {
             std.Malformed { .. } => fail NetError.BadUtf8,
         }
     }
-    let tmp: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
-    r.read_bytes_into(mut tmp.view_of_mut())?
-    try {
-        std.text.from_utf8_slice(tmp.view_of())?
-    } catch {
-        std.Malformed { .. } => fail NetError.BadUtf8,
-    }
+    r.byte_pos = cur.byte_pos
+    r.bit_off = cur.bit_off
+    out
 }
