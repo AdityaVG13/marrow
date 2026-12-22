@@ -21,12 +21,16 @@
 typedef SRWLOCK msys_wp_mutex_t;
 typedef CONDITION_VARIABLE msys_wp_cond_t;
 typedef HANDLE msys_wp_thread_t;
+#define MSYS_WP_MUTEX_INIT SRWLOCK_INIT
+#define MSYS_WP_COND_INIT CONDITION_VARIABLE_INIT
 #else
 #include <pthread.h>
 #include <unistd.h>
 typedef pthread_mutex_t msys_wp_mutex_t;
 typedef pthread_cond_t msys_wp_cond_t;
 typedef pthread_t msys_wp_thread_t;
+#define MSYS_WP_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define MSYS_WP_COND_INIT PTHREAD_COND_INITIALIZER
 #endif
 
 _Static_assert(
@@ -46,12 +50,25 @@ _Static_assert(
     "MsysWpHandle must fit in a 64-bit FFI register"
 );
 
+#define MSYS_WP_SLOT_BITS 10u
+#define MSYS_WP_MAX_POOLS (1u << MSYS_WP_SLOT_BITS)
+#define MSYS_WP_SLOT_MASK (MSYS_WP_MAX_POOLS - 1u)
+#define MSYS_WP_ALIGN_BITS 3u
+#define MSYS_WP_ALIGN_MASK (((uintptr_t)1u << MSYS_WP_ALIGN_BITS) - (uintptr_t)1u)
+#define MSYS_WP_GEN_SHIFT (MSYS_WP_SLOT_BITS + MSYS_WP_ALIGN_BITS)
+#define MSYS_WP_GEN_MASK ((uintptr_t)UINTPTR_MAX >> MSYS_WP_GEN_SHIFT)
+
+_Static_assert(
+    sizeof(uintptr_t) * 8u > MSYS_WP_GEN_SHIFT + 8u,
+    "uintptr_t too narrow for generation-tagged worker pool handle"
+);
+
 typedef struct MsysWpTask {
     void (*fn)(void *);
     void *arg;
 } MsysWpTask;
 
-struct MsysWp {
+struct MsysWpPool {
     msys_wp_mutex_t lock;
     msys_wp_cond_t cv_work;
     msys_wp_cond_t cv_idle;
@@ -66,12 +83,64 @@ struct MsysWp {
     uint32_t worker_count;
     int stopping;
     int discarding;
+    // Protected by g_wp_reg_lock: pins held by blocking operations (drain).
+    uint64_t pins;
+    int destroying;
     msys_wp_thread_t workers[MSYS_WP_MAX_THREADS];
 };
 
-static _Thread_local const struct MsysWp *g_tls_current_pool = NULL;
+typedef struct MsysWpSlot {
+    struct MsysWpPool *pool;
+    uintptr_t gen;
+    int reserved;
+} MsysWpSlot;
 
-static int msys_wp_sync_init(struct MsysWp *p) {
+// Lock ordering: g_wp_reg_lock -> p->lock. Never hold g_wp_reg_lock across
+// blocking waits (cv_wait or thread join) or task execution.
+static msys_wp_mutex_t g_wp_reg_lock = MSYS_WP_MUTEX_INIT;
+static msys_wp_cond_t g_wp_reg_cv = MSYS_WP_COND_INIT;
+static MsysWpSlot g_wp_slots[MSYS_WP_MAX_POOLS];
+static size_t g_wp_next_slot = 0u;
+
+static _Thread_local const struct MsysWpPool *g_tls_current_pool = NULL;
+
+static uintptr_t msys_wp_next_gen(uintptr_t gen) {
+    uintptr_t next = (gen + (uintptr_t)1u) & MSYS_WP_GEN_MASK;
+    return next == (uintptr_t)0u ? (uintptr_t)1u : next;
+}
+
+static MsysWpHandle msys_wp_encode_handle(size_t idx, uintptr_t gen) {
+    uintptr_t raw = ((gen << MSYS_WP_SLOT_BITS) | (uintptr_t)idx) << MSYS_WP_ALIGN_BITS;
+    return (MsysWpHandle)raw;
+}
+
+static int msys_wp_decode_handle(MsysWpHandle h, size_t *idx_out, uintptr_t *gen_out) {
+    if (!h) {
+        return 0;
+    }
+    uintptr_t raw = (uintptr_t)h;
+    if ((raw & MSYS_WP_ALIGN_MASK) != (uintptr_t)0u) {
+        return 0;
+    }
+    uintptr_t shifted = raw >> MSYS_WP_ALIGN_BITS;
+    size_t idx = (size_t)(shifted & (uintptr_t)MSYS_WP_SLOT_MASK);
+    uintptr_t gen = shifted >> MSYS_WP_SLOT_BITS;
+    if (gen == (uintptr_t)0u) {
+        return 0;
+    }
+    *idx_out = idx;
+    *gen_out = gen;
+    return 1;
+}
+
+static struct MsysWpPool *msys_wp_lookup_locked(size_t idx, uintptr_t gen) {
+    if (g_wp_slots[idx].gen == gen) {
+        return g_wp_slots[idx].pool;
+    }
+    return NULL;
+}
+
+static int msys_wp_sync_init(struct MsysWpPool *p) {
 #ifdef _WIN32
     InitializeSRWLock(&p->lock);
     InitializeConditionVariable(&p->cv_work);
@@ -94,7 +163,7 @@ static int msys_wp_sync_init(struct MsysWp *p) {
 #endif
 }
 
-static void msys_wp_sync_destroy(struct MsysWp *p) {
+static void msys_wp_sync_destroy(struct MsysWpPool *p) {
 #ifdef _WIN32
     (void)p;
 #else
@@ -178,7 +247,35 @@ static uint32_t msys_wp_clamp_u32(uint32_t value, uint32_t lo, uint32_t hi) {
     return value;
 }
 
-static void msys_wp_run_worker(struct MsysWp *p) {
+static struct MsysWpPool *msys_wp_pin(MsysWpHandle h) {
+    size_t idx = 0u;
+    uintptr_t gen = 0u;
+    if (!msys_wp_decode_handle(h, &idx, &gen)) {
+        return NULL;
+    }
+    msys_wp_lock(&g_wp_reg_lock);
+    struct MsysWpPool *p = msys_wp_lookup_locked(idx, gen);
+    if (p) {
+        if (p->pins < UINT64_MAX) {
+            p->pins++;
+        } else {
+            p = NULL;
+        }
+    }
+    msys_wp_unlock(&g_wp_reg_lock);
+    return p;
+}
+
+static void msys_wp_unpin(struct MsysWpPool *p) {
+    msys_wp_lock(&g_wp_reg_lock);
+    p->pins--;
+    if (p->pins == 0u && p->destroying) {
+        msys_wp_cv_wake_all(&g_wp_reg_cv);
+    }
+    msys_wp_unlock(&g_wp_reg_lock);
+}
+
+static void msys_wp_run_worker(struct MsysWpPool *p) {
     g_tls_current_pool = p;
     msys_wp_lock(&p->lock);
     for (;;) {
@@ -215,17 +312,17 @@ static void msys_wp_run_worker(struct MsysWp *p) {
 
 #ifdef _WIN32
 static unsigned __stdcall msys_wp_thread_entry(void *arg) {
-    msys_wp_run_worker((struct MsysWp *)arg);
+    msys_wp_run_worker((struct MsysWpPool *)arg);
     return 0u;
 }
 #else
 static void *msys_wp_thread_entry(void *arg) {
-    msys_wp_run_worker((struct MsysWp *)arg);
+    msys_wp_run_worker((struct MsysWpPool *)arg);
     return NULL;
 }
 #endif
 
-static void msys_wp_join_range(struct MsysWp *p, uint32_t count) {
+static void msys_wp_join_range(struct MsysWpPool *p, uint32_t count) {
     for (uint32_t i = 0u; i < count; i++) {
 #ifdef _WIN32
         (void)WaitForSingleObject(p->workers[i], INFINITE);
@@ -242,18 +339,43 @@ MsysWpHandle msys_wp_create(uint32_t thread_count, uint32_t queue_cap) {
     n_threads = msys_wp_clamp_u32(n_threads, MSYS_WP_MIN_THREADS, MSYS_WP_MAX_THREADS);
     uint32_t cap = msys_wp_clamp_u32(queue_cap, MSYS_WP_MIN_QUEUE_CAP, MSYS_WP_MAX_QUEUE_CAP);
 
-    struct MsysWp *p = (struct MsysWp *)calloc(1u, sizeof(*p));
+    size_t slot_idx = MSYS_WP_MAX_POOLS;
+    msys_wp_lock(&g_wp_reg_lock);
+    for (size_t probe = 0u; probe < MSYS_WP_MAX_POOLS; probe++) {
+        size_t i = (g_wp_next_slot + probe) & (size_t)MSYS_WP_SLOT_MASK;
+        if (!g_wp_slots[i].reserved && g_wp_slots[i].pool == NULL) {
+            g_wp_slots[i].reserved = 1;
+            g_wp_next_slot = (i + 1u) & (size_t)MSYS_WP_SLOT_MASK;
+            slot_idx = i;
+            break;
+        }
+    }
+    msys_wp_unlock(&g_wp_reg_lock);
+    if (slot_idx == MSYS_WP_MAX_POOLS) {
+        return NULL;
+    }
+
+    struct MsysWpPool *p = (struct MsysWpPool *)calloc(1u, sizeof(*p));
     if (!p) {
+        msys_wp_lock(&g_wp_reg_lock);
+        g_wp_slots[slot_idx].reserved = 0;
+        msys_wp_unlock(&g_wp_reg_lock);
         return NULL;
     }
     p->queue = (MsysWpTask *)calloc((size_t)cap, sizeof(*p->queue));
     if (!p->queue) {
         free(p);
+        msys_wp_lock(&g_wp_reg_lock);
+        g_wp_slots[slot_idx].reserved = 0;
+        msys_wp_unlock(&g_wp_reg_lock);
         return NULL;
     }
     if (!msys_wp_sync_init(p)) {
         free(p->queue);
         free(p);
+        msys_wp_lock(&g_wp_reg_lock);
+        g_wp_slots[slot_idx].reserved = 0;
+        msys_wp_unlock(&g_wp_reg_lock);
         return NULL;
     }
 
@@ -286,24 +408,44 @@ MsysWpHandle msys_wp_create(uint32_t thread_count, uint32_t queue_cap) {
         msys_wp_sync_destroy(p);
         free(p->queue);
         free(p);
+        msys_wp_lock(&g_wp_reg_lock);
+        g_wp_slots[slot_idx].reserved = 0;
+        msys_wp_unlock(&g_wp_reg_lock);
         return NULL;
     }
 
-    return p;
+    msys_wp_lock(&g_wp_reg_lock);
+    uintptr_t gen = g_wp_slots[slot_idx].gen;
+    if (gen == (uintptr_t)0u) {
+        gen = (uintptr_t)1u;
+        g_wp_slots[slot_idx].gen = gen;
+    }
+    g_wp_slots[slot_idx].pool = p;
+    msys_wp_unlock(&g_wp_reg_lock);
+    return msys_wp_encode_handle(slot_idx, gen);
 }
 
 int32_t msys_wp_submit(MsysWpHandle h, void (*fn)(void *), void *arg) {
-    if (!h || !fn) {
+    size_t idx = 0u;
+    uintptr_t gen = 0u;
+    if (!fn || !msys_wp_decode_handle(h, &idx, &gen)) {
         return MSYS_WP_ERR_INVALID;
     }
-    struct MsysWp *p = h;
+    msys_wp_lock(&g_wp_reg_lock);
+    struct MsysWpPool *p = msys_wp_lookup_locked(idx, gen);
+    if (!p) {
+        msys_wp_unlock(&g_wp_reg_lock);
+        return MSYS_WP_ERR_INVALID;
+    }
     msys_wp_lock(&p->lock);
     if (p->stopping) {
         msys_wp_unlock(&p->lock);
+        msys_wp_unlock(&g_wp_reg_lock);
         return MSYS_WP_ERR_INVALID;
     }
     if (p->queued >= p->queue_cap) {
         msys_wp_unlock(&p->lock);
+        msys_wp_unlock(&g_wp_reg_lock);
         return MSYS_WP_ERR_FULL;
     }
     p->queue[p->tail].fn = fn;
@@ -317,14 +459,19 @@ int32_t msys_wp_submit(MsysWpHandle h, void (*fn)(void *), void *arg) {
         msys_wp_cv_wake_one(&p->cv_work);
     }
     msys_wp_unlock(&p->lock);
+    msys_wp_unlock(&g_wp_reg_lock);
     return MSYS_WP_OK;
 }
 
 int32_t msys_wp_drain(MsysWpHandle h) {
-    if (!h || g_tls_current_pool == h) {
+    struct MsysWpPool *p = msys_wp_pin(h);
+    if (!p) {
         return MSYS_WP_ERR_INVALID;
     }
-    struct MsysWp *p = h;
+    if (g_tls_current_pool == p) {
+        msys_wp_unpin(p);
+        return MSYS_WP_ERR_INVALID;
+    }
     msys_wp_lock(&p->lock);
     if (p->queued > 0u || p->active > 0u) {
         p->drain_waiters++;
@@ -332,38 +479,66 @@ int32_t msys_wp_drain(MsysWpHandle h) {
             msys_wp_cv_wait(&p->cv_idle, &p->lock);
         }
         p->drain_waiters--;
-        if (p->drain_waiters == 0u && p->stopping) {
-            msys_wp_cv_wake_all(&p->cv_idle);
-        }
     }
     int32_t rc = p->discarding ? MSYS_WP_ERR_INVALID : MSYS_WP_OK;
     msys_wp_unlock(&p->lock);
+    msys_wp_unpin(p);
     return rc;
 }
 
 uint32_t msys_wp_pending(MsysWpHandle h) {
-    if (!h) {
+    size_t idx = 0u;
+    uintptr_t gen = 0u;
+    if (!msys_wp_decode_handle(h, &idx, &gen)) {
         return 0u;
     }
-    struct MsysWp *p = h;
+    msys_wp_lock(&g_wp_reg_lock);
+    struct MsysWpPool *p = msys_wp_lookup_locked(idx, gen);
+    if (!p) {
+        msys_wp_unlock(&g_wp_reg_lock);
+        return 0u;
+    }
     msys_wp_lock(&p->lock);
     uint32_t pending = p->queued + p->active;
     msys_wp_unlock(&p->lock);
+    msys_wp_unlock(&g_wp_reg_lock);
     return pending;
 }
 
 uint32_t msys_wp_worker_count(MsysWpHandle h) {
-    if (!h) {
+    size_t idx = 0u;
+    uintptr_t gen = 0u;
+    if (!msys_wp_decode_handle(h, &idx, &gen)) {
         return 0u;
     }
-    return h->worker_count;
+    msys_wp_lock(&g_wp_reg_lock);
+    struct MsysWpPool *p = msys_wp_lookup_locked(idx, gen);
+    uint32_t count = p ? p->worker_count : 0u;
+    msys_wp_unlock(&g_wp_reg_lock);
+    return count;
 }
 
 void msys_wp_destroy(MsysWpHandle h, int32_t drain_first) {
-    if (!h || g_tls_current_pool == h) {
+    size_t idx = 0u;
+    uintptr_t gen = 0u;
+    if (!msys_wp_decode_handle(h, &idx, &gen)) {
         return;
     }
-    struct MsysWp *p = h;
+    struct MsysWpPool *p = NULL;
+    msys_wp_lock(&g_wp_reg_lock);
+    struct MsysWpPool *cand = msys_wp_lookup_locked(idx, gen);
+    if (cand && g_tls_current_pool != cand) {
+        p = cand;
+        p->destroying = 1;
+        g_wp_slots[idx].pool = NULL;
+        g_wp_slots[idx].reserved = 0;
+        g_wp_slots[idx].gen = msys_wp_next_gen(gen);
+    }
+    msys_wp_unlock(&g_wp_reg_lock);
+    if (!p) {
+        return;
+    }
+
     msys_wp_lock(&p->lock);
     p->stopping = 1;
     if (drain_first == 0) {
@@ -380,11 +555,12 @@ void msys_wp_destroy(MsysWpHandle h, int32_t drain_first) {
 
     msys_wp_join_range(p, p->worker_count);
 
-    msys_wp_lock(&p->lock);
-    while (p->drain_waiters > 0u) {
-        msys_wp_cv_wait(&p->cv_idle, &p->lock);
+    // Wait for every pinned drain call to unlock p->lock and drop its pin.
+    msys_wp_lock(&g_wp_reg_lock);
+    while (p->pins > 0u) {
+        msys_wp_cv_wait(&g_wp_reg_cv, &g_wp_reg_lock);
     }
-    msys_wp_unlock(&p->lock);
+    msys_wp_unlock(&g_wp_reg_lock);
 
     msys_wp_sync_destroy(p);
     free(p->queue);

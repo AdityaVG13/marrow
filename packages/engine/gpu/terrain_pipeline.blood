@@ -637,6 +637,80 @@ priv fn vtp_parked_remove_world(mut parked: Vec<VtpParkedSection>, dim: i32) {
     }
 }
 
+priv fn vtp_deferred_swap_remove(mut list: Vec<VtpDeferredJob>, idx: u64) {
+    let last_idx: u64 = list.len() - 1u64
+    let fallback: VtpDeferredJob = VtpDeferredJob {
+        key: chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32),
+        generation: 0u64,
+        immediate: false,
+    }
+    let last_val: VtpDeferredJob = try {
+        list.pop()?
+    } catch {
+        std.NotFound { .. } => fallback,
+    }
+    if idx < last_idx {
+        list[idx] = last_val
+    }
+}
+
+priv fn vtp_deferred_upsert(
+    mut list: Vec<VtpDeferredJob>,
+    key: chunk.SectionKey,
+    generation: u64,
+    immediate: bool,
+) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key {
+            list[i].generation = generation
+            list[i].immediate = immediate
+            return
+        }
+        i += 1u64
+    }
+    list.push(VtpDeferredJob {
+        key: key,
+        generation: generation,
+        immediate: immediate,
+    })
+}
+
+priv fn vtp_deferred_remove_key(mut list: Vec<VtpDeferredJob>, key: chunk.SectionKey) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key {
+            vtp_deferred_swap_remove(mut list, i)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn vtp_deferred_remove_chunk(mut list: Vec<VtpDeferredJob>, dim: i32, cx: i32, cz: i32) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let k: chunk.SectionKey = list[i].key
+        if k.dim == dim && k.sx == cx && k.sz == cz {
+            vtp_deferred_swap_remove(mut list, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn vtp_deferred_remove_world(mut list: Vec<VtpDeferredJob>, dim: i32) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key.dim == dim {
+            vtp_deferred_swap_remove(mut list, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn vtp_refund_async_budget(mut budget: chunk.UploadBudget, bytes: u64) {
     budget.used_async_bytes = prim.sat_sub_u64(budget.used_async_bytes, bytes)
@@ -1251,6 +1325,8 @@ pub struct VesselTerrainPipeline {
     priv raw_sections: VtpRawSectionStore,
     /// Oversized async raw sections parked outside `scheduler` until data, pack, or budget changes.
     priv parked_oversized: Vec<VtpParkedSection>,
+    /// Raw sections parked outside `scheduler` after region-capacity exhaustion until a region frees or their target region exists.
+    priv parked_region: Vec<VtpDeferredJob>,
     /// Reusable scratch list of jobs deferred until the end of `rebuild_and_upload_mmdl2_budgeted`.
     priv retry_jobs: Vec<VtpDeferredJob>,
     /// Mirror of `scheduler`'s last camera section X coordinate for `rebuild_and_upload_mmdl2_budgeted`.
@@ -1637,6 +1713,7 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         mmdl2_table: chunk.BlockModelTable.new(),
         raw_sections: vtp_raw_store_new(),
         parked_oversized: Vec.new<VtpParkedSection>(),
+        parked_region: Vec.new<VtpDeferredJob>(),
         retry_jobs: Vec.new<VtpDeferredJob>(),
         cam_sx: 0i32,
         cam_sy: 0i32,
@@ -1703,8 +1780,11 @@ priv fn vtp_destroy_region_gpu(mut reg: VesselRegionSlot) needs { gl_api.GlDispa
     reg.tl_ebo_cap_quads = 0u32
 }
 
-priv fn vtp_reset_region_slot(mut reg: VesselRegionSlot, cfg: TerrainPipelineConfig) needs { gl_api.GlDispatch } {
-    vtp_destroy_region_gpu(mut reg)
+priv fn vtp_reset_region_slot_cpu(mut reg: VesselRegionSlot, cfg: TerrainPipelineConfig) {
+    // Preserve any live GPU VBO handle so destroy() or next slot reuse deletes it on a GL thread.
+    if reg.arena.gpu_buf != 0u32 && reg.region_vbo == 0u32 {
+        reg.region_vbo = reg.arena.gpu_buf
+    }
     reg.active = false
     reg.dim = 0i32
     reg.region_x = 0i32
@@ -1748,6 +1828,11 @@ priv fn vtp_reset_region_slot(mut reg: VesselRegionSlot, cfg: TerrainPipelineCon
         b += 1u64
     }
     reg.tl_quads.clear()
+}
+
+priv fn vtp_reset_region_slot(mut reg: VesselRegionSlot, cfg: TerrainPipelineConfig) needs { gl_api.GlDispatch } {
+    vtp_destroy_region_gpu(mut reg)
+    vtp_reset_region_slot_cpu(mut reg, cfg)
 }
 
 priv fn vtp_query_uniform_locs(prog: u32) -> VtpUniformLocs needs { gl_api.GlDispatch } {
@@ -1860,6 +1945,7 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
     pipe.scheduler = chunk.MeshScheduler.new(cfg.max_sections)
     vtp_raw_clear(mut pipe.raw_sections)
     pipe.parked_oversized.clear()
+    pipe.parked_region.clear()
     pipe.retry_jobs.clear()
     pipe.cam_sx = 0i32
     pipe.cam_sy = 0i32
@@ -1962,6 +2048,37 @@ priv fn vtp_unpark_oversized(mut pipe: VesselTerrainPipeline, force_all: bool) {
     }
 }
 
+priv fn vtp_region_capacity_available(pipe: VesselTerrainPipeline, key: chunk.SectionKey) -> bool {
+    if pipe.active_region_count.to_u64() < pipe.regions.len()
+        || pipe.regions.len() < pipe.config.max_regions
+    {
+        return true
+    }
+    let rc: (i32, i32, i32) = region_coord_for_section(key.sx, key.sy, key.sz)
+    let rkey: u64 = pack_region_key(rc.0, rc.1, rc.2)
+    vtp_find_region(pipe.regions.view_of(), key.dim, rkey) != VTP_REGION_NONE
+}
+
+priv fn vtp_unpark_region_waiters(mut pipe: VesselTerrainPipeline) {
+    if pipe.parked_region.is_empty() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < pipe.parked_region.len() {
+        let entry: VtpDeferredJob = pipe.parked_region[i]
+        let cur_gen: u64 = pipe.scheduler.generation_of(entry.key)
+        let still_staged: bool = vtp_raw_find(pipe.raw_sections, entry.key) != VTP_RAW_NONE
+        if !still_staged || cur_gen != entry.generation {
+            vtp_deferred_swap_remove(mut pipe.parked_region, i)
+        } else if vtp_region_capacity_available(pipe, entry.key) {
+            vtp_deferred_swap_remove(mut pipe.parked_region, i)
+            vtp_retire_and_requeue_job(mut pipe.scheduler, entry.key, entry.generation, entry.immediate)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
 priv fn vtp_mark_raw_neighbors_dirty(
     mut pipe: VesselTerrainPipeline,
     key: chunk.SectionKey,
@@ -2000,6 +2117,7 @@ priv fn vtp_mark_raw_neighbors_dirty(
                                     && pipe.scheduler.contains(nb_key)
                                 {
                                     vtp_parked_remove_key(mut pipe.parked_oversized, nb_key)
+                                    let _: bool = vtp_deferred_remove_key(mut pipe.parked_region, nb_key)
                                     let _: u64 = VesselTerrainPipeline.ingest_section_data(
                                         mut pipe,
                                         nb_key,
@@ -2032,12 +2150,47 @@ pub fn VesselTerrainPipeline.set_mmdl2_pack(
     }
 }
 
-/// Clears any attached `MMDL2` custom-model pack so subsequent `rebuild_and_upload_budgeted`
-/// calls use the standard `chunk.mesh_section_fast` path.
+/// Clears any attached `MMDL2` custom-model pack and invalidates resident meshes so stale
+/// geometry is no longer drawn.
+///
+/// Preserves existing region GPU buffer handles for deletion on the next region upload or
+/// `destroy` call so callers outside a GL context can clear the pack without leaking handles.
+/// Any staged raw sections are marked dirty so installing a new pack rebuilds them.
 pub fn VesselTerrainPipeline.clear_mmdl2_pack(mut pipe: VesselTerrainPipeline) {
     pipe.mmdl2_pack = chunk.Mmdl2Pack.new()
     pipe.mmdl2_flags_lut.clear()
     pipe.mmdl2_table = chunk.BlockModelTable.new()
+    let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
+    let ri: u64 = 0u64
+    while ri < pipe.regions.len() {
+        if pipe.regions[ri].active {
+            vtp_reset_region_slot_cpu(mut pipe.regions[ri], cfg)
+        }
+        ri += 1u64
+    }
+    pipe.active_region_count = 0u32
+    pipe.active_sections = 0u32
+    let gi: u64 = 0u64
+    while gi < pipe.cull_grid_total {
+        pipe.grid_vis_masks[gi] = CAVE_VIS_ALL
+        pipe.grid_section_flags[gi] = 0u8
+        gi += 1u64
+    }
+    pipe.cull_grid_total = 0u64
+    pipe.cull_grid_dense = false
+    pipe.grid_bypass_count = 0u64
+    pipe.cull_grid_dirty = true
+    pipe.stats.vram_used_bytes = 0u64
+    pipe.stats.vram_cap_bytes = 0u64
+    pipe.parked_oversized.clear()
+    pipe.parked_region.clear()
+    let n_raw: u64 = pipe.raw_sections.entries.len()
+    let si: u64 = 0u64
+    while si < n_raw {
+        let key: chunk.SectionKey = pipe.raw_sections.entries[si].key
+        let _: u64 = VesselTerrainPipeline.ingest_section_data(mut pipe, key, false)
+        si += 1u64
+    }
 }
 
 /// Returns `true` when a non-empty `MMDL2` custom-model pack is currently attached to `pipe`.
@@ -2338,6 +2491,7 @@ pub fn VesselTerrainPipeline.ingest_section_mc17_raw(
     pipe.mmdl2_flags_lut = move flags_lut
     if gen > 0u64 {
         vtp_parked_remove_key(mut pipe.parked_oversized, key)
+        let _: bool = vtp_deferred_remove_key(mut pipe.parked_region, key)
         let halo_mask: u32 = vtp_raw_upsert(
             mut pipe.raw_sections,
             key,
@@ -2462,6 +2616,7 @@ pub fn VesselTerrainPipeline.ingest_section_mc21_raw(
     pipe.mmdl2_flags_lut = move flags_lut
     if gen > 0u64 {
         vtp_parked_remove_key(mut pipe.parked_oversized, key)
+        let _: bool = vtp_deferred_remove_key(mut pipe.parked_region, key)
         let halo_mask: u32 = vtp_raw_upsert(
             mut pipe.raw_sections,
             key,
@@ -3395,6 +3550,14 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
         return (false, 0u64, 0u32, 0u32, false)
     }
     let ru: u64 = ri.to_u64()
+    if pipe.regions[ru].arena.gpu_buf == 0u32
+        && (pipe.regions[ru].region_vbo != 0u32
+            || pipe.regions[ru].region_vao != 0u32
+            || pipe.regions[ru].origin_ubo != 0u32
+            || pipe.regions[ru].tl_ebo != 0u32)
+    {
+        vtp_destroy_region_gpu(mut pipe.regions[ru])
+    }
     let total_quads: u32 = scratch.total_quads
     let mask_clean: u64 = vis_mask_36 & CAVE_VIS_ALL
 
@@ -3774,6 +3937,7 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
         return 0u32
     }
     vtp_unpark_oversized(mut pipe, false)
+    vtp_unpark_region_waiters(mut pipe)
     if pipe.scheduler.stats.queued_immediate == 0u64 && pipe.scheduler.stats.queued_async == 0u64 {
         return 0u32
     }
@@ -3923,11 +4087,16 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
                 vtp_refund_async_budget(mut pipe.budget, bytes)
             }
             if !cres.4 && pipe.scheduler.generation_of(job.key) == job.generation {
-                retry_jobs.push(VtpDeferredJob {
-                    key: job.key,
-                    generation: job.generation,
-                    immediate: job.immediate,
-                })
+                if !vtp_region_capacity_available(pipe, job.key) {
+                    vtp_retire_parked_job(mut pipe.scheduler, job.key, job.generation)
+                    vtp_deferred_upsert(mut pipe.parked_region, job.key, job.generation, job.immediate)
+                } else {
+                    retry_jobs.push(VtpDeferredJob {
+                        key: job.key,
+                        generation: job.generation,
+                        immediate: job.immediate,
+                    })
+                }
             }
         }
     }
@@ -3951,6 +4120,84 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
     rebuilt
 }
 
+/// Evicts a single section `(dim, sx, sy, sz)` without touching other sections in the same
+/// chunk column. Removes its raw staged data, scheduler entry, parked entries, and uploaded
+/// mesh, deletes the owning region GPU buffers if the region becomes empty, dirties any of the
+/// 26 touching neighbor sections affected by the removed boundary halo, and refreshes the cull
+/// grid and VRAM counters. Returns `true` if any state was removed for the section.
+pub fn VesselTerrainPipeline.on_section_unload(
+    mut pipe: VesselTerrainPipeline,
+    dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+) -> bool needs { gl_api.GlDispatch } {
+    let key: chunk.SectionKey = chunk.SectionKey.new(dim, sx, sy, sz)
+    let sched_removed: bool = chunk.on_section_unload(mut pipe.scheduler, key)
+    let prev_po: u64 = pipe.parked_oversized.len()
+    vtp_parked_remove_key(mut pipe.parked_oversized, key)
+    let po_removed: bool = pipe.parked_oversized.len() < prev_po
+    let pr_removed: bool = vtp_deferred_remove_key(mut pipe.parked_region, key)
+
+    let raw_removed: bool = false
+    let halo_mask: u32 = 0u32
+    let raw_idx: u64 = vtp_raw_find(pipe.raw_sections, key)
+    if raw_idx != VTP_RAW_NONE {
+        halo_mask = vtp_raw_entry_nonzero_halo_mask(pipe.raw_sections.entries[raw_idx])
+        vtp_raw_swap_remove(mut pipe.raw_sections, raw_idx)
+        if pipe.raw_sections.entries.is_empty() {
+            pipe.raw_sections.buckets.clear()
+        } else {
+            vtp_raw_rehash(mut pipe.raw_sections, pipe.raw_sections.buckets.len())
+        }
+        raw_removed = true
+    }
+    if halo_mask != 0u32 && !pipe.raw_sections.entries.is_empty() {
+        vtp_mark_raw_neighbors_dirty(mut pipe, key, halo_mask, false, true)
+    }
+
+    let mesh_removed: bool = false
+    let freed_region: bool = false
+    let rc: (i32, i32, i32) = region_coord_for_section(sx, sy, sz)
+    let rkey: u64 = pack_region_key(rc.0, rc.1, rc.2)
+    let ri: u32 = vtp_find_region(pipe.regions.view_of(), dim, rkey)
+    if ri != VTP_REGION_NONE {
+        if vtp_checked_section_slot(sx, sy, sz) is .Some(slot_u8) {
+            let ru: u64 = ri.to_u64()
+            let slot: u64 = slot_u8.to_u64()
+            if pipe.regions[ru].sec_tracked[slot] || pipe.regions[ru].sec_has_mesh[slot] {
+                let active_sec: u32 = pipe.active_sections
+                let _: bool = vtp_free_section_mesh(mut pipe.regions[ru], slot, mut active_sec)
+                pipe.active_sections = active_sec
+                if pipe.regions[ru].sec_tracked[slot] {
+                    vtp_region_clear_tracked(mut pipe.regions[ru], slot)
+                }
+                mesh_removed = true
+            }
+            if pipe.regions[ru].tracked_sections == 0u32 && pipe.regions[ru].active_mesh_count == 0u32 {
+                let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
+                vtp_reset_region_slot(mut pipe.regions[ru], cfg)
+                if pipe.active_region_count > 0u32 {
+                    pipe.active_region_count -= 1u32
+                }
+                freed_region = true
+            }
+        }
+    }
+
+    if mesh_removed || sched_removed {
+        pipe.cull_grid_dirty = true
+        if pipe.cull_grid_dim == dim {
+            vtp_rebuild_cull_grid(mut pipe, dim)
+        }
+        vtp_sync_vram_stats(mut pipe)
+    }
+    if freed_region {
+        vtp_unpark_region_waiters(mut pipe)
+    }
+    mesh_removed || sched_removed || raw_removed || po_removed || pr_removed
+}
+
 /// Drops all scheduler entries for chunk column `(dim, cx, cz)`, frees every `RegionArena`
 /// slice in that column, deletes now-empty region GPU buffers (`0` leaked handles), and
 /// clears matching CaveGraph visibility entries. Returns the number of tracked sections removed.
@@ -3962,6 +4209,7 @@ pub fn VesselTerrainPipeline.on_chunk_unload(
 ) -> u32 needs { gl_api.GlDispatch } {
     let sched_removed: u32 = chunk.on_chunk_unload(mut pipe.scheduler, dim, cx, cz)
     vtp_parked_remove_chunk(mut pipe.parked_oversized, dim, cx, cz)
+    vtp_deferred_remove_chunk(mut pipe.parked_region, dim, cx, cz)
     let removed_halos: Vec<VtpRemovedSectionHalo> = Vec.new<VtpRemovedSectionHalo>()
     let raw_removed: u32 = vtp_raw_remove_chunk(
         mut pipe.raw_sections,
@@ -3989,6 +4237,7 @@ pub fn VesselTerrainPipeline.on_chunk_unload(
     let lx: u64 = prim.floor_mod_i32(cx, VTP_REGION_DIM_X).to_u64()
     let lz: u64 = prim.floor_mod_i32(cz, VTP_REGION_DIM_Z).to_u64()
     let removed: u32 = 0u32
+    let freed_region: bool = false
     let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
 
     let ri: u64 = 0u64
@@ -4015,6 +4264,7 @@ pub fn VesselTerrainPipeline.on_chunk_unload(
                 if pipe.active_region_count > 0u32 {
                     pipe.active_region_count -= 1u32
                 }
+                freed_region = true
             }
         }
         ri += 1u64
@@ -4026,6 +4276,9 @@ pub fn VesselTerrainPipeline.on_chunk_unload(
             vtp_rebuild_cull_grid(mut pipe, dim)
         }
         vtp_sync_vram_stats(mut pipe)
+    }
+    if freed_region {
+        vtp_unpark_region_waiters(mut pipe)
     }
     if removed > 0u32 {
         removed
@@ -4045,8 +4298,10 @@ pub fn VesselTerrainPipeline.on_world_unload(
 ) -> u32 needs { gl_api.GlDispatch } {
     let sched_removed: u32 = chunk.on_world_unload(mut pipe.scheduler, dim)
     vtp_parked_remove_world(mut pipe.parked_oversized, dim)
+    vtp_deferred_remove_world(mut pipe.parked_region, dim)
     let raw_removed: u32 = vtp_raw_remove_world(mut pipe.raw_sections, dim)
     let removed: u32 = 0u32
+    let freed_region: bool = false
     let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
 
     let ri: u64 = 0u64
@@ -4063,6 +4318,7 @@ pub fn VesselTerrainPipeline.on_world_unload(
             if pipe.active_region_count > 0u32 {
                 pipe.active_region_count -= 1u32
             }
+            freed_region = true
         }
         ri += 1u64
     }
@@ -4080,6 +4336,9 @@ pub fn VesselTerrainPipeline.on_world_unload(
     }
     pipe.cull_grid_dirty = true
     vtp_sync_vram_stats(mut pipe)
+    if freed_region {
+        vtp_unpark_region_waiters(mut pipe)
+    }
     if removed > 0u32 {
         removed
     } else if sched_removed > 0u32 {

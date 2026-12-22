@@ -397,10 +397,38 @@ int32_t msys_ipc_listen(uint32_t requested_port) {
     return (int32_t)port;
 }
 
-/* Returns 1 if buf[0..len] holds a complete HTTP message (sets *total_out),
- * 0 if incomplete, -1 if malformed, -2 if oversized relative to max_cap. */
+static int msys_http_is_digit(uint8_t c) {
+    return c >= (uint8_t)'0' && c <= (uint8_t)'9';
+}
+
+// Validates RFC 9112 status-line: "HTTP/" DIGIT "." DIGIT SP 3DIGIT [ SP reason-phrase ].
+static int msys_http_valid_status_line(const uint8_t *buf, size_t len) {
+    if (len < 12u) return 0;
+    if (memcmp(buf, "HTTP/", 5u) != 0) return 0;
+    if (!msys_http_is_digit(buf[5]) || buf[6] != (uint8_t)'.' || !msys_http_is_digit(buf[7])) {
+        return 0;
+    }
+    if (buf[8] != (uint8_t)' ') return 0;
+    if (!msys_http_is_digit(buf[9]) || !msys_http_is_digit(buf[10]) || !msys_http_is_digit(buf[11])) {
+        return 0;
+    }
+    if (len == 12u) return 1;
+    if (buf[12] != (uint8_t)' ') return 0;
+    for (size_t i = 13u; i < len; i++) {
+        uint8_t c = buf[i];
+        if ((c < 0x20u && c != (uint8_t)'\t') || c == 0x7Fu) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Returns 1 if buf[0..len] holds a complete HTTP message (sets *total_out),
+// 0 if incomplete, -1 if malformed, -2 if oversized relative to max_cap.
+// When is_response is non-zero, validates the HTTP response status line.
 static int msys_http_complete(
-    const uint8_t *buf, size_t len, size_t max_cap, size_t *total_out, int *has_cl_out
+    const uint8_t *buf, size_t len, size_t max_cap, int is_response,
+    size_t *total_out, int *has_cl_out
 ) {
     if (has_cl_out) *has_cl_out = 0;
     if (!buf || !total_out) return -1;
@@ -425,6 +453,7 @@ static int msys_http_complete(
         first_end++;
     }
     if (first_end == 0u || first_end + 2u > hdr_end) return -1;
+    if (is_response && !msys_http_valid_status_line(buf, first_end)) return -1;
 
     size_t content_len = 0u;
     int seen_cl = 0;
@@ -647,7 +676,7 @@ static int32_t msys_drain_client_locked(
     }
 
     size_t total = 0u;
-    int st = msys_http_complete(c->buf, c->len, effective_cap, &total, NULL);
+    int st = msys_http_complete(c->buf, c->len, effective_cap, 0, &total, NULL);
     if (st == -2 || (st == 1 && total > req_len)) {
         msys_queue_reject_locked(
             i, MSYS_HTTP_413, sizeof(MSYS_HTTP_413) - 1u, rejects, nrejects, reject_cap
@@ -870,7 +899,7 @@ int32_t msys_http_get_local(
             recv_intr = 0;
             last_total = 0u;
             last_has_cl = 0;
-            last_st = msys_http_complete(resp_out, got, resp_len, &last_total, &last_has_cl);
+            last_st = msys_http_complete(resp_out, got, resp_len, 1, &last_total, &last_has_cl);
             if (last_st < 0) {
                 (void)msys_closesock(s);
                 return -5;
@@ -972,7 +1001,7 @@ int32_t msys_http_get_local(
     if (!eof || got == 0u) return -5;
     last_total = 0u;
     last_has_cl = 0;
-    last_st = msys_http_complete(resp_out, got, resp_len, &last_total, &last_has_cl);
+    last_st = msys_http_complete(resp_out, got, resp_len, 1, &last_total, &last_has_cl);
     if (last_st != 1) return -5;
     return msys_clamp_i32(last_has_cl ? last_total : got);
 }

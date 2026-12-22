@@ -27,19 +27,23 @@
 #define MSYS_JNICALL
 #endif
 
-/* Note: In standard C jni.h, native methods take `JNIEnv *env` where
- * `JNIEnv` is `const struct JNINativeInterface_ *`. Here `JNIEnv` is
- * kept as the single pointer passed in register 0 and accepted as uint64_t
- * from the Blood @export forwarding shims across all 64-bit ABIs (on Windows
- * x64, JNICALL / __stdcall is identical to the standard C calling convention). */
-typedef void *JNIEnv;
-typedef void *jobject;
-typedef void *jbyteArray;
-typedef int64_t jlong;
-typedef int32_t jint;
+// Matches standard C jni.h / jni_md.h without requiring JDK headers.
+// Native methods receive JNIEnv *env in register 0 (passed as uint64_t from
+// Blood @export forwarding shims across all 64-bit ABIs).
+struct JNINativeInterface_;
+typedef const struct JNINativeInterface_ *JNIEnv;
+struct _jobject;
+typedef struct _jobject *jobject;
+typedef jobject jarray;
+typedef jarray jbyteArray;
+#ifdef _WIN32
+typedef long jint;
+#else
+typedef int jint;
+#endif
 typedef jint jsize;
-typedef int8_t jbyte;
-typedef uint8_t jboolean;
+typedef signed char jbyte;
+typedef unsigned char jboolean;
 
 /* Standard JNI version constants and JNINativeInterface_ function-table slot
  * indices. Slot 4 is GetVersion (JNI 1.1+); slot 16 is ExceptionDescribe and
@@ -59,14 +63,14 @@ typedef uint8_t jboolean;
 #define MSYS_JNI_MAX_KEY_BYTES 4096u
 #define MSYS_JNI_MAX_VAL_BYTES (5u * 1024u * 1024u)
 
-typedef jint (MSYS_JNICALL *msys_jni_env_get_version_fn)(JNIEnv env);
-typedef void (MSYS_JNICALL *msys_jni_env_exception_clear_fn)(JNIEnv env);
-typedef jsize (MSYS_JNICALL *msys_jni_env_get_array_len_fn)(JNIEnv env, jbyteArray arr);
+typedef jint (MSYS_JNICALL *msys_jni_env_get_version_fn)(JNIEnv *env);
+typedef void (MSYS_JNICALL *msys_jni_env_exception_clear_fn)(JNIEnv *env);
+typedef jsize (MSYS_JNICALL *msys_jni_env_get_array_len_fn)(JNIEnv *env, jarray arr);
 typedef void (MSYS_JNICALL *msys_jni_env_get_byte_region_fn)(
-    JNIEnv env, jbyteArray arr, jsize start, jsize len, jbyte *buf
+    JNIEnv *env, jbyteArray arr, jsize start, jsize len, jbyte *buf
 );
-typedef jboolean (MSYS_JNICALL *msys_jni_env_exception_check_fn)(JNIEnv env);
-typedef void *(MSYS_JNICALL *msys_jni_env_get_direct_addr_fn)(JNIEnv env, jobject buf);
+typedef jboolean (MSYS_JNICALL *msys_jni_env_exception_check_fn)(JNIEnv *env);
+typedef void *(MSYS_JNICALL *msys_jni_env_get_direct_addr_fn)(JNIEnv *env, jobject buf);
 
 typedef int32_t (*msys_jni_abi_version_fn)(void);
 typedef int32_t (*msys_jni_init_fn)(uint64_t frame_addr, uint64_t gl_loader);
@@ -90,8 +94,11 @@ typedef int32_t (*msys_jni_set_config_fn)(
 _Static_assert(sizeof(void (*)(void)) == sizeof(uintptr_t), "function pointer size mismatch");
 _Static_assert(sizeof(void *) == sizeof(uintptr_t), "object pointer size mismatch");
 _Static_assert(sizeof(uintptr_t) <= sizeof(uint64_t), "pointer wider than uint64_t");
+_Static_assert(sizeof(jint) == 4, "jint size mismatch");
 _Static_assert(sizeof(jbyte) == 1, "jbyte size mismatch");
 _Static_assert(sizeof(jboolean) == 1, "jboolean size mismatch");
+_Static_assert(sizeof(JNIEnv *) == sizeof(uintptr_t), "JNIEnv pointer size mismatch");
+_Static_assert(sizeof(jobject) == sizeof(uintptr_t), "jobject pointer size mismatch");
 
 typedef struct MsysJniCbs {
     msys_jni_abi_version_fn abi_version;
@@ -337,7 +344,7 @@ static void msys_jni_snapshot(MsysJniCbs *cbs_out, MsysJniExtCbs *ext_out, uint6
     msys_jni_wrunlock();
 }
 
-static int msys_jni_load_fn(JNIEnv env, size_t idx, void *dst, size_t dst_size) {
+static int msys_jni_load_fn(JNIEnv *env, size_t idx, void *dst, size_t dst_size) {
     typedef void (*msys_generic_fn)(void);
     if (!env || !dst || dst_size != sizeof(msys_generic_fn)) return 0;
     if (idx > SIZE_MAX / sizeof(msys_generic_fn)) return 0;
@@ -351,7 +358,7 @@ static int msys_jni_load_fn(JNIEnv env, size_t idx, void *dst, size_t dst_size) 
     return 1;
 }
 
-static jint msys_jni_get_version(JNIEnv env) {
+static jint msys_jni_get_version(JNIEnv *env) {
     msys_jni_env_get_version_fn get_ver = NULL;
     if (!msys_jni_load_fn(env, MSYS_JNI_IDX_GET_VERSION, &get_ver, sizeof(get_ver))) {
         return 0;
@@ -362,7 +369,7 @@ static jint msys_jni_get_version(JNIEnv env) {
 /* Validates JNI version >= min_version and preloads ExceptionCheck/ExceptionClear
  * before any potentially throwing JNI call, because GetVersion is not permitted
  * while a JNI exception is pending. Returns 1 on success, 0 on failure. */
-static int msys_jni_prepare_exc(JNIEnv env, jint min_version, MsysJniExcOps *ops) {
+static int msys_jni_prepare_exc(JNIEnv *env, jint min_version, MsysJniExcOps *ops) {
     if (!env || !ops) return 0;
     memset(ops, 0, sizeof(*ops));
     if (min_version < MSYS_JNI_VERSION_1_2) min_version = MSYS_JNI_VERSION_1_2;
@@ -377,7 +384,7 @@ static int msys_jni_prepare_exc(JNIEnv env, jint min_version, MsysJniExcOps *ops
 /* Checks and clears any pending JNI exception using preloaded JNI 1.2+ hooks
  * only (never calls GetVersion). Returns 1 if an exception was pending or if
  * ops is invalid (fail closed), 0 if clear. */
-static int msys_jni_clear_exception(JNIEnv env, const MsysJniExcOps *ops) {
+static int msys_jni_clear_exception(JNIEnv *env, const MsysJniExcOps *ops) {
     if (!env || !ops || !ops->check) return 1;
     if (!ops->check(env)) return 0;
     if (ops->clear) {
@@ -391,7 +398,7 @@ static int msys_jni_clear_exception(JNIEnv env, const MsysJniExcOps *ops) {
  * or empty and allow_empty is non-zero, writes (0, 0) and returns 0.
  * Caller must pass *out_heap to free() after use. */
 static int msys_jni_copy_bytes(
-    JNIEnv env,
+    JNIEnv *env,
     const MsysJniExcOps *exc_ops,
     jbyteArray arr,
     size_t max_len,
@@ -584,7 +591,7 @@ int32_t msys_jni_last_trap(uint64_t env_raw, uint64_t cls_raw) {
  * the trap from the preceding runtime call. */
 int64_t msys_jni_direct_buffer_address(uint64_t env_raw, uint64_t cls_raw, uint64_t buf_raw) {
     (void)cls_raw;
-    JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
+    JNIEnv *env = (JNIEnv *)msys_jni_ptr(env_raw);
     jobject buf = (jobject)msys_jni_ptr(buf_raw);
     if (!env || !buf) return 0;
     MsysJniExcOps exc_ops;
@@ -602,7 +609,7 @@ int64_t msys_jni_direct_buffer_address(uint64_t env_raw, uint64_t cls_raw, uint6
 int32_t msys_jni_mmap_clot(uint64_t env_raw, uint64_t cls_raw, int32_t slot, uint64_t path_utf8_raw) {
     (void)cls_raw;
     msys_jni_clear_trap();
-    JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
+    JNIEnv *env = (JNIEnv *)msys_jni_ptr(env_raw);
     jbyteArray path_utf8 = (jbyteArray)msys_jni_ptr(path_utf8_raw);
     if (!env || slot < 0 || !path_utf8) return -1;
     MsysJniCbs cbs;
@@ -638,7 +645,7 @@ int32_t msys_jni_reload_mod(
 ) {
     (void)cls_raw;
     msys_jni_clear_trap();
-    JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
+    JNIEnv *env = (JNIEnv *)msys_jni_ptr(env_raw);
     jbyteArray dll_utf8 = (jbyteArray)msys_jni_ptr(dll_utf8_raw);
     jbyteArray shadow_utf8 = (jbyteArray)msys_jni_ptr(shadow_utf8_raw);
     if (!env || slot < 0 || !dll_utf8 || (shadow_utf8_raw != 0u && !shadow_utf8)) return -1;
@@ -685,7 +692,7 @@ int32_t msys_jni_set_config_flags(
 ) {
     (void)cls_raw;
     msys_jni_clear_trap();
-    JNIEnv env = (JNIEnv)msys_jni_ptr(env_raw);
+    JNIEnv *env = (JNIEnv *)msys_jni_ptr(env_raw);
     jbyteArray key_utf8 = (jbyteArray)msys_jni_ptr(key_utf8_raw);
     jbyteArray val_utf8 = (jbyteArray)msys_jni_ptr(val_utf8_raw);
     if (!env || !key_utf8 || (val_utf8_raw != 0u && !val_utf8)) return -1;

@@ -25,9 +25,11 @@ extern "C" {
 #define MSYS_WP_ERR_INVALID (-1)
 #define MSYS_WP_ERR_FULL (-2)
 
-/* Opaque handle to a worker pool instance. NULL indicates an invalid handle.
- * On 64-bit targets this matches pointer width (u64 across the Blood FFI ABI).
- */
+// Opaque, generation-tagged handle to a worker pool instance.
+// NULL indicates an invalid handle. Handles are never dereferenced by callers
+// and are validated against an internal registry lock so stale handles racing
+// with msys_wp_destroy fail closed (-1 or 0) without touching freed memory.
+// On 64-bit targets this matches pointer width (u64 across the Blood FFI ABI).
 typedef struct MsysWp *MsysWpHandle;
 
 /* Creates a worker pool with a bounded FIFO task ring.

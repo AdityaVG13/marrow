@@ -547,7 +547,8 @@ static int msys_pid_is_alive(uint64_t pid) {
 
 static int msys_copy_file_posix_excl(const char *src, const char *dst, int *exists_out) {
     if (exists_out) *exists_out = 0;
-    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    // O_NONBLOCK prevents blocking forever on a FIFO with no writer before fstat rejects it.
+    int in_fd = open(src, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (in_fd < 0) return 0;
     struct stat in_st;
     if (fstat(in_fd, &in_st) != 0 || !S_ISREG(in_st.st_mode)) {
