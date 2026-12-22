@@ -526,7 +526,7 @@ test "ember_v2_slash_particles_respect_color_and_zero_alloc_tick" {
         }
         let ba = s.particle_draws[0u64]
         let bb = s.particle_draws[1u64]
-        if ba.blend != particle.BLEND_ADDITIVE || bb.blend != particle.BLEND_ADDITIVE {
+        if ba.blend != GPU_PARTICLE_BLEND_ADDITIVE || bb.blend != GPU_PARTICLE_BLEND_ADDITIVE {
             return false
         }
         if ba.instances_32b.len() != cnt_a.to_u64() * 32u64 || bb.instances_32b.len() != cnt_b.to_u64() * 32u64 {
@@ -1766,4 +1766,119 @@ test "ember_v2_forge_energy_paid_conservation_and_fluid_refill_demand" {
         let s3: EmberLiveSnapshot = live_state_snapshot()
         assert s3.smelted_total == 3u64 && s3.forge_fluid_mb == 20i64 && s3.forge_energy == 0i64
     }
+}
+
+priv fn v2_encode_legacy_forge(forge: EmberForge) -> Vec<u8> {
+    let inv_bytes: Vec<u8> = resource.Inventory.serialize_bin(forge.inv)
+    let inv_len: u64 = inv_bytes.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + inv_len)
+    buf.push_u32_le(FORGE_PAYLOAD_MAGIC)
+    buf.push_u32_le(forge.machine_type)
+    buf.push_u32_le(forge.active_recipe.to_u32())
+    buf.push_u32_le(forge.progress)
+    buf.push_u32_le(forge.total_ticks)
+    buf.push_u64_le(forge.energy_rate.to_u64())
+    buf.push_u32_le(inv_len.to_u32())
+    buf.push_bytes(inv_bytes.view_of())
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    save.encode_blob(FORGE_SCHEMA_HASH, FORGE_SCHEMA_VERSION, payload.view_of(), true)
+}
+
+test "ember_v2_legacy_forge_decode_infers_energy_paid_from_ratio" {
+    let recipes: craft.RecipeIndex = build_recipe_index()
+
+    // 1. Legacy frame at tick 50/200 infers 400 E and finishes at 1,600 E total (1,200 E remaining).
+    let f200: EmberForge = EmberForge.new()
+    f200.active_recipe = 0i32
+    f200.progress = 50u32
+    f200.total_ticks = 200u32
+    let _: i64 = EmberForge.insert_input(mut f200, emberite_ore_key(), 1i64)
+    let _: i64 = EmberForge.insert_energy(mut f200, 1_200i64)
+    let raw200: Vec<u8> = v2_encode_legacy_forge(f200)
+    let dec200: EmberForge = match (try EmberForge.decode(raw200.view_of())) {
+        .Ok { value } => value,
+        .Err { .. } => {
+            assert false
+            EmberForge.new()
+        },
+    }
+    assert dec200.energy_paid == 400i64 && dec200.progress == 50u32 && dec200.total_ticks == 200u32
+    let i200: u32 = 0u32
+    while i200 < 149u32 {
+        assert EmberForge.tick(mut dec200, recipes) == ForgeTick.Working
+        i200 += 1u32
+    }
+    assert EmberForge.tick(mut dec200, recipes) == ForgeTick.Completed
+    assert EmberForge.energy_stored(dec200) == 0i64 && dec200.energy_paid == 0i64
+    assert EmberForge.output_stack(dec200).amount == 1i64
+
+    // 2. Legacy frame at tick 20/40 infers 800 E and finishes at 1,600 E total (800 E remaining).
+    let f40: EmberForge = EmberForge.new()
+    f40.active_recipe = 0i32
+    f40.progress = 20u32
+    f40.total_ticks = 40u32
+    let _: i64 = EmberForge.insert_input(mut f40, emberite_ore_key(), 1i64)
+    let _: i64 = EmberForge.insert_energy(mut f40, 800i64)
+    let raw40: Vec<u8> = v2_encode_legacy_forge(f40)
+    let dec40: EmberForge = match (try EmberForge.decode(raw40.view_of())) {
+        .Ok { value } => value,
+        .Err { .. } => {
+            assert false
+            EmberForge.new()
+        },
+    }
+    assert dec40.energy_paid == 800i64 && dec40.progress == 20u32 && dec40.total_ticks == 40u32
+    let i40: u32 = 0u32
+    while i40 < 19u32 {
+        assert EmberForge.tick(mut dec40, recipes) == ForgeTick.Working
+        i40 += 1u32
+    }
+    assert EmberForge.tick(mut dec40, recipes) == ForgeTick.Completed
+    assert EmberForge.energy_stored(dec40) == 0i64 && dec40.energy_paid == 0i64
+    assert EmberForge.output_stack(dec40).amount == 1i64
+
+    // 3. Non-divisible tick 2/3 matches floor(1600 * 2 / 3) = 1066 E and finishes on tick 3 with 534 E.
+    let f3: EmberForge = EmberForge.new()
+    f3.active_recipe = 0i32
+    f3.progress = 2u32
+    f3.total_ticks = 3u32
+    let _: i64 = EmberForge.insert_input(mut f3, emberite_ore_key(), 1i64)
+    let _: i64 = EmberForge.insert_energy(mut f3, 534i64)
+    let raw3: Vec<u8> = v2_encode_legacy_forge(f3)
+    let dec3: EmberForge = match (try EmberForge.decode(raw3.view_of())) {
+        .Ok { value } => value,
+        .Err { .. } => {
+            assert false
+            EmberForge.new()
+        },
+    }
+    assert dec3.energy_paid == tick_energy_need(FORGE_SMELT_ENERGY, 0u32, 3u32) + tick_energy_need(FORGE_SMELT_ENERGY, 1u32, 3u32)
+    assert dec3.energy_paid == 1_066i64
+    assert EmberForge.tick(mut dec3, recipes) == ForgeTick.Completed
+    assert EmberForge.energy_stored(dec3) == 0i64 && EmberForge.output_stack(dec3).amount == 1i64
+
+    // 4. New frame with explicit 8-byte trailer keeps its recorded energy_paid (not ratio).
+    let f_new: EmberForge = EmberForge.new()
+    f_new.active_recipe = 0i32
+    f_new.progress = 50u32
+    f_new.total_ticks = 200u32
+    f_new.energy_paid = 900i64
+    let raw_new: Vec<u8> = EmberForge.encode(f_new)
+    let dec_new: EmberForge = match (try EmberForge.decode(raw_new.view_of())) {
+        .Ok { value } => value,
+        .Err { .. } => {
+            assert false
+            EmberForge.new()
+        },
+    }
+    assert dec_new.energy_paid == 900i64
+
+    // 5. Direct helper edge cases: zero ticks, zero progress, clamping, and overflow safety.
+    assert infer_legacy_energy_paid(FORGE_SMELT_ENERGY, 50u32, 0u32) == 0i64
+    assert infer_legacy_energy_paid(FORGE_SMELT_ENERGY, 0u32, 200u32) == 0i64
+    assert infer_legacy_energy_paid(FORGE_SMELT_ENERGY, 250u32, 200u32) == FORGE_SMELT_ENERGY
+    assert infer_legacy_energy_paid(0i64, 50u32, 200u32) == 0i64
+    assert infer_legacy_energy_paid(-100i64, 50u32, 200u32) == 0i64
+    assert infer_legacy_energy_paid(std.i64.MAX, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32) == std.i64.MAX
+    assert infer_legacy_energy_paid(std.i64.MAX, 0xFFFF_FFFEu32, 0xFFFF_FFFFu32) == std.i64.MAX - (std.i64.MAX / 0xFFFF_FFFFi64) - 1i64
 }

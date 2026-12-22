@@ -1954,3 +1954,52 @@ test "elh_capacitor_bank_and_machine_energy_meta_roundtrip" {
     assert eio_restore_placed_energy_from_meta(mut st, host.components, dim, 30i32, 64i32, 0i32, max_meta) == st.world.machines.energy_cap[mi3]
     assert st.world.machines.energy[mi3] == st.world.machines.energy_cap[mi3]
 }
+
+test "elh_capbank_break_fails_closed_when_component_table_full" {
+    let st: EnderIoModState = eio_live_state_new()
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    host.components = component.ComponentInternTable.with_limits(0u64, 0u64)
+    let dim: i32 = 0i32
+    let p_single: world_pool.DimPos = world_pool.DimPos.new(dim, 0i32, 64i32, 0i32)
+
+    // 1. Charged 1,000 FE bank fails closed on both eio_break_capacitor_bank_with_meta and
+    // eio_live_break_block without dropping a plain bank, losing FE, or evicting open screens.
+    let .Some(_) = eio_place_capacitor_bank_at(mut st, dim, 0i32, 64i32, 0i32, .Basic, 1_000i64) else { assert false; return }
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_CAPACITOR_BANK, dim, 0i32, 64i32, 0i32)
+
+    assert eio_break_capacitor_bank_with_meta(mut st, mut host.components, dim, 0i32, 64i32, 0i32).is_none()
+    let .Some(cs0) = CapacitorBankPool.cluster_index_at(st.world.banks, p_single) else { assert false; return }
+    assert st.world.banks.clusters[cs0].energy == 1_000i64
+    assert component.ComponentInternTable.len(host.components) == 0u64
+
+    let (drops_fail, evicted_fail): (Vec<(u64, i32)>, u32) = eio_live_break_block(mut host, mut st, dim, 0i32, 64i32, 0i32)
+    assert drops_fail.len() == 0u64 && evicted_fail == 0u32
+    let .Some(cs1) = CapacitorBankPool.cluster_index_at(st.world.banks, p_single) else { assert false; return }
+    assert st.world.banks.clusters[cs1].energy == 1_000i64
+    assert !net.ScreenSessionTable.is_empty(host.base.sessions)
+
+    // 2. A 3-block multiblock holding 1,000 FE fails closed without splitting or losing FE.
+    let .Some(_) = eio_place_capacitor_bank_at(mut st, dim, 10i32, 64i32, 0i32, .Basic, 400i64) else { assert false; return }
+    let .Some(_) = eio_place_capacitor_bank_at(mut st, dim, 11i32, 64i32, 0i32, .Basic, 300i64) else { assert false; return }
+    let .Some(_) = eio_place_capacitor_bank_at(mut st, dim, 12i32, 64i32, 0i32, .Basic, 300i64) else { assert false; return }
+    let (mb_fail, _): (Vec<(u64, i32)>, u32) = eio_live_break_block(mut host, mut st, dim, 11i32, 64i32, 0i32)
+    assert mb_fail.len() == 0u64
+    assert CapacitorBankPool.cluster_block_count_at(st.world.banks, world_pool.DimPos.new(dim, 11i32, 64i32, 0i32)) == 3u32
+    assert CapacitorBankPool.total_energy(st.world.banks) == 2_000i64
+
+    // 3. A 0 FE bank needs no patch and still breaks cleanly with an empty-limit table.
+    let .Some(_) = eio_place_capacitor_bank_at(mut st, dim, 20i32, 64i32, 0i32, .Basic, 0i64) else { assert false; return }
+    let (drops_zero, _): (Vec<(u64, i32)>, u32) = eio_live_break_block(mut host, mut st, dim, 20i32, 64i32, 0i32)
+    assert drops_zero.len() == 1u64
+    assert resource.key_meta_hash(resource.key_from_bits(drops_zero[0u64].0)) == component.META_ID_EMPTY
+
+    // 4. Once capacity is available, breaking the 1,000 FE bank succeeds and preserves exact FE.
+    host.components = component.ComponentInternTable.new()
+    let (drops_ok, evicted_ok): (Vec<(u64, i32)>, u32) = eio_live_break_block(mut host, mut st, dim, 0i32, 64i32, 0i32)
+    assert drops_ok.len() == 1u64 && evicted_ok == 1u32
+    let mid: u32 = resource.key_meta_hash(resource.key_from_bits(drops_ok[0u64].0))
+    assert mid != component.META_ID_EMPTY
+    assert eio_read_energy_meta(host.components, mid) == 1_000i64
+    let .Some(cr) = eio_place_capacitor_bank_with_meta(mut st, host.components, dim, 0i32, 64i32, 0i32, .Basic, mid) else { assert false; return }
+    assert st.world.banks.clusters[cr].energy == 1_000i64
+}

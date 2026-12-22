@@ -745,3 +745,97 @@ test "eiat_missing_world_load_drains_gpu_handles_and_fe_survives_break_place" {
     marrow.sim_set_event_context(sim, marrow.event_context_empty())
     provide { marrow.SimHostV2(sim) } { on_shutdown() }
 }
+
+test "eiat_on_block_break_capbank_fails_closed_when_component_table_full" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { marrow.SimHostV2(sim) } { on_init() }
+
+    assert hv2_place(sim, 30i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    assert hv2_place(sim, 40i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    let h_box: u64 = hv2_read_box_handle(sim)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(cidx) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 30i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+                assert false
+                return
+            }
+            bv.live.state.world.banks.clusters[cidx].energy = 1_000i64
+            bv.live.host.components = component.ComponentInternTable.with_limits(0u64, 0u64)
+            bv.live.dirty = false
+            bv.last_item_meta = 0u32
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.dropped_items.clear()
+    })
+
+    // Breaking the 1,000 FE bank fails closed: returns false, drops nothing, keeps bank and 1,000 FE.
+    assert !hv2_break(sim, 30i32, 64i32, 0i32)
+    let drop_n_fail: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.dropped_items.len()
+    })
+    assert drop_n_fail == 0u64
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(cidx) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 30i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+                assert false
+                return
+            }
+            assert bv.live.state.world.banks.clusters[cidx].energy == 1_000i64
+            assert !bv.live.dirty && bv.last_item_meta == 0u32
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // Breaking the 0 FE bank still succeeds with with_limits(0, 0) and drops 1 plain bank.
+    assert hv2_break(sim, 40i32, 64i32, 0i32)
+    let (z_n, z_meta): (u64, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u32)>(sim, |mut s: marrow.SimState| -> (u64, u32) {
+        (s.dropped_items.len(), resource.key_meta_hash(s.dropped_items[0u64].stack.key))
+    })
+    assert z_n == 1u64 && z_meta == 0u32
+
+    // Restoring component table capacity allows the single unified break path to drop 1,000 FE intact.
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            bv.live.host.components = component.ComponentInternTable.new()
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.dropped_items.clear()
+    })
+    assert hv2_break(sim, 30i32, 64i32, 0i32)
+    let (ok_n, ok_meta): (u64, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u32)>(sim, |mut s: marrow.SimState| -> (u64, u32) {
+        (s.dropped_items.len(), resource.key_meta_hash(s.dropped_items[0u64].stack.key))
+    })
+    assert ok_n == 1u64 && ok_meta != 0u32
+    let h_cb_blk: u64 = content.id_hash_full("enderio:basic_capacitor_bank")
+    marrow.sim_set_event_context(sim, hv2_ev(HV2_HOOK_PLACE, 0i32, 31i32, 64i32, 0i32, FACE_UP, HV2_PID, h_cb_blk, 0u64, ok_meta, 0u32))
+    assert provide { marrow.SimHostV2(sim) } { on_block_place() }
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.last_item_meta == ok_meta
+            let .Some(cidx) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 31i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+                assert false
+                return
+            }
+            assert bv.live.state.world.banks.clusters[cidx].energy == 1_000i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    marrow.sim_set_event_context(sim, marrow.event_context_empty())
+    provide { marrow.SimHostV2(sim) } { on_shutdown() }
+}
