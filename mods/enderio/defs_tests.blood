@@ -1,0 +1,532 @@
+namespace enderio
+
+priv fn ed_approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn ed_expect_block(raw: [u8], path: str, full_name: str, expected_id: u32) -> content.BlockDef {
+    match content.find_block(raw, eio_id(path)) {
+        .Some(b) => {
+            assert b.model_id == expected_id
+            assert b.loot_table_id == expected_id
+            let name: [u8] = content.read_str(raw, b.name_off, b.name_len)
+            assert std.slice.eq(name, full_name)
+            b
+        }
+        .None => {
+            assert false
+            content.BlockDef {
+                id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+                hardness: 0.0f32, blast_res: 0.0f32, light_level: 0u8,
+                min_tool_tier: 0u8, tool_kind_mask: 0u16, render_layer: 0u8,
+                flags: 0u32, state_bits: 0u16, model_id: 0u32,
+                loot_table_id: 0u32, map_color: 0u32,
+            }
+        }
+    }
+}
+
+priv fn ed_expect_item(raw: [u8], path: str, full_name: str) -> content.ItemDef {
+    match content.find_item(raw, eio_id(path)) {
+        .Some(it) => {
+            let name: [u8] = content.read_str(raw, it.name_off, it.name_len)
+            assert std.slice.eq(name, full_name)
+            it
+        }
+        .None => {
+            assert false
+            content.ItemDef {
+                id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+                max_stack: 0u16, durability: 0u32, rarity: 0u8, category: 0u8,
+                attack_dmg: 0.0f32, attack_speed: 0.0f32, mining_speed: 0.0f32,
+                harvest_tier: 0u8, enchantability: 0u16, armor_slot: 0u8,
+                armor_pts: 0.0f32, toughness: 0.0f32, knockback_res: 0.0f32,
+                energy_cap: 0u64, nutrition: 0u16, saturation: 0.0f32,
+                flags: 0u32, block_id: 0u32, model_id: 0u32, tab_id: 0u32,
+            }
+        }
+    }
+}
+
+priv fn ed_expect_fluid(raw: [u8], path: str, full_name: str) -> content.FluidDef {
+    match content.find_fluid(raw, eio_id(path)) {
+        .Some(fl) => {
+            let name: [u8] = content.read_str(raw, fl.name_off, fl.name_len)
+            assert std.slice.eq(name, full_name)
+            fl
+        }
+        .None => {
+            assert false
+            content.FluidDef {
+                id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+                color_rgba: 0u32, density: 0i32, viscosity: 0u32,
+                temp_mk: 0u32, luminosity: 0u8, is_gas: false,
+                flags: 0u32, block_id: 0u32, bucket_id: 0u32,
+                tex_still_id: 0u32, tex_flow_id: 0u32,
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ed_zero_alloc_lookup_probe(raw: [u8], lt: content.LootTable) -> u64 {
+    let acc: u64 = 0u64
+    if content.verify_digest(raw).is_ok() { acc += 1u64 }
+    if content.find_block(raw, eio_id("alloy_smelter")) is .Some(b) {
+        acc += b.model_id.to_u64()
+    }
+    if content.find_block(raw, eio_id("conduit_bundle")) is .Some(cb) {
+        acc += cb.flags.to_u64()
+    }
+    if content.find_item(raw, eio_id("yeta_wrench")) is .Some(it) {
+        acc += it.max_stack.to_u64()
+    }
+    if content.find_item(raw, eio_id("dark_steel_sword")) is .Some(sw) {
+        acc += sw.durability.to_u64()
+    }
+    if content.find_fluid(raw, eio_id("xp_juice")) is .Some(fl) {
+        acc += fl.bucket_id.to_u64()
+    }
+    let out_ids: [u32; 4] = [0u32; 4]
+    let out_cnt: [u32; 4] = [0u32; 4]
+    let n: u32 = content.roll_loot(lt, 12345u64, 0u8, false, 0.0f32, 0.0f32, mut out_ids, mut out_cnt)
+    acc + n.to_u64() + out_ids[0u64].to_u64()
+}
+
+test "enderio_defs_pack_digest_determinism_and_counts" {
+    let p1: Vec<u8> = build_enderio_content_pack()
+    let p2: Vec<u8> = build_enderio_content_pack()
+    let raw: [u8] = p1.view_of()
+    assert raw.len() > content.CONTENT_HEADER_AND_DIR_BYTES
+    assert std.slice.eq(raw, p2.view_of())
+
+    // Reversed registration order must produce byte-identical MCNT output.
+    let rev_b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_enderio_meta(mut rev_b)
+    register_enderio_fluids(mut rev_b)
+    register_enderio_items(mut rev_b)
+    register_enderio_blocks(mut rev_b)
+    let p_rev: Vec<u8> = content.ContentPackBuilder.finish(move rev_b)
+    assert std.slice.eq(raw, p_rev.view_of())
+
+    assert wire.get_u32_le(raw, 0u64) == content.CONTENT_MAGIC
+    assert content.verify_header(raw) is .Ok(_)
+    assert content.verify_digest(raw) is .Ok(_)
+    assert content.ContentPackView.open(raw) is .Ok(_)
+
+    assert content.count_of(raw, content.TBL_BLOCK) == EIO_BLOCK_COUNT
+    assert content.count_of(raw, content.TBL_ITEM) == EIO_ITEM_COUNT
+    assert content.count_of(raw, content.TBL_FLUID) == EIO_FLUID_COUNT
+    assert content.count_of(raw, content.TBL_CREATIVE_TAB) == EIO_CREATIVE_TAB_COUNT
+    assert content.count_of(raw, content.TBL_SOUND) == EIO_SOUND_COUNT
+    assert content.count_of(raw, content.TBL_STATE_PROP) == EIO_STATE_PROP_COUNT
+    assert EIO_BLOCK_COUNT == 46u32
+    assert EIO_BLOCK_ITEM_COUNT == 45u32
+    assert EIO_STANDALONE_ITEM_COUNT == 79u32
+    assert EIO_ITEM_COUNT == 124u32
+    assert EIO_FLUID_COUNT == 11u32
+
+    // Verify all block, item, and fluid id_hashes are strictly increasing (no duplicate hashes).
+    let bi: u32 = 1u32
+    while bi < EIO_BLOCK_COUNT {
+        match (content.block_at(raw, bi - 1u32), content.block_at(raw, bi)) {
+            (.Some(a), .Some(c)) => assert a.id_hash < c.id_hash
+            _ => assert false
+        }
+        bi += 1u32
+    }
+    let ii: u32 = 1u32
+    while ii < EIO_ITEM_COUNT {
+        match (content.item_at(raw, ii - 1u32), content.item_at(raw, ii)) {
+            (.Some(a), .Some(c)) => assert a.id_hash < c.id_hash
+            _ => assert false
+        }
+        ii += 1u32
+    }
+    let fi: u32 = 1u32
+    while fi < EIO_FLUID_COUNT {
+        match (content.fluid_at(raw, fi - 1u32), content.fluid_at(raw, fi)) {
+            (.Some(a), .Some(c)) => assert a.id_hash < c.id_hash
+            _ => assert false
+        }
+        fi += 1u32
+    }
+
+    // Flipping one payload byte must invalidate BLAKE3 digest.
+    p2[raw.len() - 1u64] = p2[raw.len() - 1u64] ^ 0xFFu8
+    assert content.verify_digest(p2.view_of()) is .Err(_)
+    assert content.find_block(raw, eio_id("nonexistent_machine")) is .None
+}
+
+test "enderio_defs_all_blocks_and_properties" {
+    let pack: Vec<u8> = build_enderio_content_pack()
+    let raw: [u8] = pack.view_of()
+
+    // All 15 core machines from `ids.blood`.
+    let sm: content.BlockDef = ed_expect_block(raw, "alloy_smelter", "enderio:alloy_smelter", ID_MACHINE_ALLOY_SMELTER)
+    assert (sm.state_bits & (content.STATE_FACING | content.STATE_LIT)) != 0u16
+    assert (sm.flags & content.BLK_OPAQUE) != 0u32
+    let _ = ed_expect_block(raw, "sag_mill", "enderio:sag_mill", ID_MACHINE_SAG_MILL)
+    let _ = ed_expect_block(raw, "stirling_generator", "enderio:stirling_generator", ID_MACHINE_STIRLING_GENERATOR)
+    let _ = ed_expect_block(raw, "slice_n_splice", "enderio:slice_n_splice", ID_MACHINE_SLICE_N_SPLICE)
+    let _ = ed_expect_block(raw, "soul_binder", "enderio:soul_binder", ID_MACHINE_SOUL_BINDER)
+    let _ = ed_expect_block(raw, "enchanter", "enderio:enchanter", ID_MACHINE_ENCHANTER)
+    let _ = ed_expect_block(raw, "powered_spawner", "enderio:powered_spawner", ID_MACHINE_POWERED_SPAWNER)
+    let ft: content.BlockDef = ed_expect_block(raw, "fluid_tank", "enderio:fluid_tank", ID_MACHINE_FLUID_TANK)
+    assert ft.render_layer == content.RENDER_TRANSLUCENT
+    let _ = ed_expect_block(raw, "vacuum_chest", "enderio:vacuum_chest", ID_MACHINE_VACUUM_CHEST)
+    let _ = ed_expect_block(raw, "xp_vacuum", "enderio:xp_vacuum", ID_MACHINE_XP_VACUUM)
+    let _ = ed_expect_block(raw, "wired_charger", "enderio:wired_charger", ID_MACHINE_WIRED_CHARGER)
+    let _ = ed_expect_block(raw, "crafter", "enderio:crafter", ID_MACHINE_CRAFTER)
+    let _ = ed_expect_block(raw, "painting_machine", "enderio:painting_machine", ID_MACHINE_PAINTING_MACHINE)
+    let _ = ed_expect_block(raw, "pressurized_fluid_tank", "enderio:pressurized_fluid_tank", ID_MACHINE_PRESSURIZED_FLUID_TANK)
+
+    // All 6 obelisks (`xp_obelisk` is shared with `ID_MACHINE_XP_OBELISK`).
+    let xpo: content.BlockDef = ed_expect_block(raw, "xp_obelisk", "enderio:xp_obelisk", ID_MACHINE_XP_OBELISK)
+    assert (xpo.flags & content.BLK_SUB_BOX_SHAPE) != 0u32
+    let _ = ed_expect_block(raw, "weather_obelisk", "enderio:weather_obelisk", ID_BLOCK_WEATHER_OBELISK)
+    let _ = ed_expect_block(raw, "aversion_obelisk", "enderio:aversion_obelisk", ID_BLOCK_AVERSION_OBELISK)
+    let _ = ed_expect_block(raw, "inhibitor_obelisk", "enderio:inhibitor_obelisk", ID_BLOCK_INHIBITOR_OBELISK)
+    let _ = ed_expect_block(raw, "relocator_obelisk", "enderio:relocator_obelisk", ID_BLOCK_RELOCATOR_OBELISK)
+    let _ = ed_expect_block(raw, "attractor_obelisk", "enderio:attractor_obelisk", ID_BLOCK_ATTRACTOR_OBELISK)
+
+    // 3 capacitor banks.
+    let cb1: content.BlockDef = ed_expect_block(raw, "basic_capacitor_bank", "enderio:basic_capacitor_bank", ID_CAPBANK_BASIC)
+    assert (cb1.flags & content.BLK_EMITS_REDSTONE) != 0u32
+    let _ = ed_expect_block(raw, "activated_capacitor_bank", "enderio:activated_capacitor_bank", ID_CAPBANK_ACTIVATED)
+    let cb3: content.BlockDef = ed_expect_block(raw, "vibrant_capacitor_bank", "enderio:vibrant_capacitor_bank", ID_CAPBANK_VIBRANT)
+    assert cb3.blast_res > cb1.blast_res
+
+    // 4 photovoltaic cells.
+    let pv1: content.BlockDef = ed_expect_block(raw, "simple_photovoltaic_cell", "enderio:simple_photovoltaic_cell", ID_PV_SIMPLE)
+    assert (pv1.flags & content.BLK_SUB_BOX_SHAPE) != 0u32
+    let _ = ed_expect_block(raw, "basic_photovoltaic_cell", "enderio:basic_photovoltaic_cell", ID_PV_BASIC)
+    let _ = ed_expect_block(raw, "advanced_photovoltaic_cell", "enderio:advanced_photovoltaic_cell", ID_PV_ADVANCED)
+    let _ = ed_expect_block(raw, "vibrant_photovoltaic_cell", "enderio:vibrant_photovoltaic_cell", ID_PV_VIBRANT)
+
+    // Bundled conduit block (no standalone block item).
+    let cb: content.BlockDef = ed_expect_block(raw, "conduit_bundle", "enderio:conduit_bundle", ID_BLOCK_CONDUIT_BUNDLE)
+    assert (cb.flags & content.BLK_SUB_BOX_SHAPE) != 0u32
+    assert (cb.flags & content.BLK_WATERLOGGABLE) != 0u32
+    assert (cb.flags & content.BLK_EMITS_REDSTONE) != 0u32
+    assert content.find_item(raw, eio_id("conduit_bundle")) is .None
+
+    // Utility blocks.
+    let _ = ed_expect_block(raw, "impulse_hopper", "enderio:impulse_hopper", ID_BLOCK_IMPULSE_HOPPER)
+    let _ = ed_expect_block(raw, "travel_anchor", "enderio:travel_anchor", ID_BLOCK_TRAVEL_ANCHOR)
+    let dt: content.BlockDef = ed_expect_block(raw, "dimensional_transceiver", "enderio:dimensional_transceiver", ID_BLOCK_DIMENSIONAL_TRANSCEIVER)
+    assert dt.light_level == 6u8
+
+    // 6 fused quartz and clear glass variants.
+    let fq: content.BlockDef = ed_expect_block(raw, "fused_quartz", "enderio:fused_quartz", ID_BLOCK_FUSED_QUARTZ)
+    let efq: content.BlockDef = ed_expect_block(raw, "enlightened_fused_quartz", "enderio:enlightened_fused_quartz", ID_BLOCK_ENLIGHTENED_FUSED_QUARTZ)
+    let dfq: content.BlockDef = ed_expect_block(raw, "dark_fused_quartz", "enderio:dark_fused_quartz", ID_BLOCK_DARK_FUSED_QUARTZ)
+    let cg: content.BlockDef = ed_expect_block(raw, "clear_glass", "enderio:clear_glass", ID_BLOCK_CLEAR_GLASS)
+    let ecg: content.BlockDef = ed_expect_block(raw, "enlightened_clear_glass", "enderio:enlightened_clear_glass", ID_BLOCK_ENLIGHTENED_CLEAR_GLASS)
+    let dcg: content.BlockDef = ed_expect_block(raw, "dark_clear_glass", "enderio:dark_clear_glass", ID_BLOCK_DARK_CLEAR_GLASS)
+    assert ed_approx_f32(fq.blast_res, EIO_FUSED_QUARTZ_BLAST_RES, 0.001f32)
+    assert fq.blast_res > cg.blast_res * 100.0f32
+    assert fq.render_layer == content.RENDER_TRANSLUCENT && cg.render_layer == content.RENDER_TRANSLUCENT
+    assert efq.light_level == 15u8 && ecg.light_level == 15u8
+    assert fq.light_level == 0u8 && cg.light_level == 0u8
+    assert (dfq.flags & content.BLK_OPAQUE) != 0u32 && (dcg.flags & content.BLK_OPAQUE) != 0u32
+    assert (fq.flags & content.BLK_OPAQUE) == 0u32 && (cg.flags & content.BLK_OPAQUE) == 0u32
+
+    // 9 alloy blocks.
+    let _ = ed_expect_block(raw, "copper_alloy_block", "enderio:copper_alloy_block", ID_BLOCK_COPPER_ALLOY)
+    let _ = ed_expect_block(raw, "energetic_alloy_block", "enderio:energetic_alloy_block", ID_BLOCK_ENERGETIC_ALLOY)
+    let _ = ed_expect_block(raw, "vibrant_alloy_block", "enderio:vibrant_alloy_block", ID_BLOCK_VIBRANT_ALLOY)
+    let ra: content.BlockDef = ed_expect_block(raw, "redstone_alloy_block", "enderio:redstone_alloy_block", ID_BLOCK_REDSTONE_ALLOY)
+    assert (ra.flags & content.BLK_EMITS_REDSTONE) != 0u32
+    let _ = ed_expect_block(raw, "conductive_alloy_block", "enderio:conductive_alloy_block", ID_BLOCK_CONDUCTIVE_ALLOY)
+    let _ = ed_expect_block(raw, "pulsating_alloy_block", "enderio:pulsating_alloy_block", ID_BLOCK_PULSATING_ALLOY)
+    let _ = ed_expect_block(raw, "dark_steel_block", "enderio:dark_steel_block", ID_BLOCK_DARK_STEEL)
+    let _ = ed_expect_block(raw, "soularium_block", "enderio:soularium_block", ID_BLOCK_SOULARIUM)
+    let _ = ed_expect_block(raw, "end_steel_block", "enderio:end_steel_block", ID_BLOCK_END_STEEL)
+
+    // Spot-check paired block item.
+    let sm_item: content.ItemDef = ed_expect_item(raw, "alloy_smelter", "enderio:alloy_smelter")
+    assert sm_item.category == content.ITEM_BLOCK_ITEM
+    assert sm_item.block_id == ID_MACHINE_ALLOY_SMELTER
+}
+
+test "enderio_defs_items_fluids_and_meta" {
+    let pack: Vec<u8> = build_enderio_content_pack()
+    let raw: [u8] = pack.view_of()
+
+    // 10 core conduit items + 4 facades + speed upgrade.
+    let _ = ed_expect_item(raw, "energy_conduit", "enderio:energy_conduit")
+    let _ = ed_expect_item(raw, "enhanced_energy_conduit", "enderio:enhanced_energy_conduit")
+    let _ = ed_expect_item(raw, "ender_energy_conduit", "enderio:ender_energy_conduit")
+    let _ = ed_expect_item(raw, "fluid_conduit", "enderio:fluid_conduit")
+    let _ = ed_expect_item(raw, "pressurized_fluid_conduit", "enderio:pressurized_fluid_conduit")
+    let _ = ed_expect_item(raw, "ender_fluid_conduit", "enderio:ender_fluid_conduit")
+    let _ = ed_expect_item(raw, "item_conduit", "enderio:item_conduit")
+    let _ = ed_expect_item(raw, "enhanced_item_conduit", "enderio:enhanced_item_conduit")
+    let _ = ed_expect_item(raw, "ender_item_conduit", "enderio:ender_item_conduit")
+    let _ = ed_expect_item(raw, "redstone_conduit", "enderio:redstone_conduit")
+    let _ = ed_expect_item(raw, "conduit_facade", "enderio:conduit_facade")
+    let _ = ed_expect_item(raw, "hardened_conduit_facade", "enderio:hardened_conduit_facade")
+    let _ = ed_expect_item(raw, "transparent_conduit_facade", "enderio:transparent_conduit_facade")
+    let _ = ed_expect_item(raw, "transparent_hardened_conduit_facade", "enderio:transparent_hardened_conduit_facade")
+    let spd: content.ItemDef = ed_expect_item(raw, "extraction_speed_upgrade", "enderio:extraction_speed_upgrade")
+    assert spd.max_stack == COND_MAX_SPEED_UPGRADES.to_u16()
+
+    // 4 capacitors.
+    let c1: content.ItemDef = ed_expect_item(raw, "basic_capacitor", "enderio:basic_capacitor")
+    let c2: content.ItemDef = ed_expect_item(raw, "double_layer_capacitor", "enderio:double_layer_capacitor")
+    let c3: content.ItemDef = ed_expect_item(raw, "octadic_capacitor", "enderio:octadic_capacitor")
+    let c4: content.ItemDef = ed_expect_item(raw, "loot_capacitor", "enderio:loot_capacitor")
+    assert c1.category == content.ITEM_UPGRADE && c2.category == content.ITEM_UPGRADE
+    assert c3.rarity == content.RARITY_RARE
+    assert c4.max_stack == 1u16 && (c4.flags & content.ITEM_GLINT) != 0u32
+
+    // 4 grinding balls matching `GrindingBall` durabilities.
+    assert ed_expect_item(raw, "flint_grinding_ball", "enderio:flint_grinding_ball").durability == 24_000u32
+    assert ed_expect_item(raw, "dark_steel_grinding_ball", "enderio:dark_steel_grinding_ball").durability == 125_000u32
+    assert ed_expect_item(raw, "end_steel_grinding_ball", "enderio:end_steel_grinding_ball").durability == 75_000u32
+    assert ed_expect_item(raw, "soularium_grinding_ball", "enderio:soularium_grinding_ball").durability == 80_000u32
+
+    // 5 filters.
+    let _ = ed_expect_item(raw, "basic_item_filter", "enderio:basic_item_filter")
+    let _ = ed_expect_item(raw, "advanced_item_filter", "enderio:advanced_item_filter")
+    let _ = ed_expect_item(raw, "big_item_filter", "enderio:big_item_filter")
+    let _ = ed_expect_item(raw, "big_advanced_item_filter", "enderio:big_advanced_item_filter")
+    let _ = ed_expect_item(raw, "basic_fluid_filter", "enderio:basic_fluid_filter")
+
+    // 9 ingots + 9 nuggets + grains/powders.
+    let ingots: [str; 9] = [
+        "copper_alloy_ingot", "energetic_alloy_ingot", "vibrant_alloy_ingot",
+        "redstone_alloy_ingot", "conductive_alloy_ingot", "pulsating_alloy_ingot",
+        "dark_steel_ingot", "soularium_ingot", "end_steel_ingot",
+    ]
+    let nuggets: [str; 9] = [
+        "copper_alloy_nugget", "energetic_alloy_nugget", "vibrant_alloy_nugget",
+        "redstone_alloy_nugget", "conductive_alloy_nugget", "pulsating_alloy_nugget",
+        "dark_steel_nugget", "soularium_nugget", "end_steel_nugget",
+    ]
+    let k: u64 = 0u64
+    while k < 9u64 {
+        match content.find_item(raw, eio_id(ingots[k])) {
+            .Some(it) => assert it.max_stack == 64u16 && it.category == content.ITEM_PLAIN
+            .None => assert false
+        }
+        match content.find_item(raw, eio_id(nuggets[k])) {
+            .Some(it) => assert it.max_stack == 64u16 && it.category == content.ITEM_PLAIN
+            .None => assert false
+        }
+        k += 1u64
+    }
+    let goi: content.ItemDef = ed_expect_item(raw, "grains_of_infinity", "enderio:grains_of_infinity")
+    assert (goi.flags & content.ITEM_FIREPROOF) != 0u32
+    let _ = ed_expect_item(raw, "pulsating_powder", "enderio:pulsating_powder")
+    let _ = ed_expect_item(raw, "vibrant_powder", "enderio:vibrant_powder")
+    let _ = ed_expect_item(raw, "prescient_powder", "enderio:prescient_powder")
+    let _ = ed_expect_item(raw, "ender_crystal_powder", "enderio:ender_crystal_powder")
+    let _ = ed_expect_item(raw, "conduit_binder", "enderio:conduit_binder")
+    let _ = ed_expect_item(raw, "silicon", "enderio:silicon")
+
+    // Tools, staves, and soul vials.
+    let yw: content.ItemDef = ed_expect_item(raw, "yeta_wrench", "enderio:yeta_wrench")
+    assert yw.max_stack == 1u16 && yw.category == content.ITEM_TOOL
+    let _ = ed_expect_item(raw, "conduit_probe", "enderio:conduit_probe")
+    let sot: content.ItemDef = ed_expect_item(raw, "staff_of_travelling", "enderio:staff_of_travelling")
+    assert sot.energy_cap == EIO_STAFF_ENERGY_CAP && sot.rarity == content.RARITY_RARE
+    let _ = ed_expect_item(raw, "staff_of_levity", "enderio:staff_of_levity")
+    let sv_e: content.ItemDef = ed_expect_item(raw, "empty_soul_vial", "enderio:empty_soul_vial")
+    let sv_f: content.ItemDef = ed_expect_item(raw, "filled_soul_vial", "enderio:filled_soul_vial")
+    assert sv_e.max_stack == 16u16 && sv_f.max_stack == 1u16 && (sv_f.flags & content.ITEM_GLINT) != 0u32
+
+    // Dark Steel armor (total 20 armor points) and 5 tools.
+    let helm: content.ItemDef = ed_expect_item(raw, "dark_steel_helmet", "enderio:dark_steel_helmet")
+    let chest: content.ItemDef = ed_expect_item(raw, "dark_steel_chestplate", "enderio:dark_steel_chestplate")
+    let legs: content.ItemDef = ed_expect_item(raw, "dark_steel_leggings", "enderio:dark_steel_leggings")
+    let boots: content.ItemDef = ed_expect_item(raw, "dark_steel_boots", "enderio:dark_steel_boots")
+    assert helm.armor_slot == content.ARMOR_HEAD && chest.armor_slot == content.ARMOR_CHEST
+    assert legs.armor_slot == content.ARMOR_LEGS && boots.armor_slot == content.ARMOR_FEET
+    assert ed_approx_f32(helm.armor_pts + chest.armor_pts + legs.armor_pts + boots.armor_pts, 20.0f32, 0.001f32)
+    assert helm.energy_cap == EIO_DARK_STEEL_ENERGY_CAP
+
+    let sword: content.ItemDef = ed_expect_item(raw, "dark_steel_sword", "enderio:dark_steel_sword")
+    let pick: content.ItemDef = ed_expect_item(raw, "dark_steel_pickaxe", "enderio:dark_steel_pickaxe")
+    let axe: content.ItemDef = ed_expect_item(raw, "dark_steel_axe", "enderio:dark_steel_axe")
+    let shears: content.ItemDef = ed_expect_item(raw, "dark_steel_shears", "enderio:dark_steel_shears")
+    let bow: content.ItemDef = ed_expect_item(raw, "dark_steel_bow", "enderio:dark_steel_bow")
+    assert sword.category == content.ITEM_WEAPON && sword.durability == 1561u32
+    assert pick.category == content.ITEM_TOOL && pick.harvest_tier == combat.TIER_DIAMOND
+    assert axe.category == content.ITEM_TOOL && shears.category == content.ITEM_TOOL
+    assert bow.category == content.ITEM_BOW
+
+    // All 11 fluids and their bucket IDs.
+    let _ = ed_expect_fluid(raw, "nutrient_distillation", "enderio:nutrient_distillation")
+    let _ = ed_expect_fluid(raw, "dew_of_the_void", "enderio:dew_of_the_void")
+    let vol: content.FluidDef = ed_expect_fluid(raw, "vapor_of_levity", "enderio:vapor_of_levity")
+    assert vol.is_gas && vol.density < 0i32
+    let _ = ed_expect_fluid(raw, "hootch", "enderio:hootch")
+    let _ = ed_expect_fluid(raw, "rocket_fuel", "enderio:rocket_fuel")
+    let fw: content.FluidDef = ed_expect_fluid(raw, "fire_water", "enderio:fire_water")
+    assert fw.temp_mk == 1_300_000u32 && fw.luminosity == 5u8
+    let xp: content.FluidDef = ed_expect_fluid(raw, "xp_juice", "enderio:xp_juice")
+    assert xp.bucket_id == ID_ITEM_XP_BUCKET && xp.luminosity == 10u8
+    let ls: content.FluidDef = ed_expect_fluid(raw, "liquid_sunshine", "enderio:liquid_sunshine")
+    assert ls.luminosity == 15u8
+    let _ = ed_expect_fluid(raw, "liquid_darkness", "enderio:liquid_darkness")
+    let _ = ed_expect_fluid(raw, "cloud_seed", "enderio:cloud_seed")
+    let _ = ed_expect_fluid(raw, "cloud_seed_concentrated", "enderio:cloud_seed_concentrated")
+
+    // Every registered fluid bucket_id matches an ITEM_BUCKET item in TBL_ITEM.
+    let fl_paths: [str; 11] = [
+        "nutrient_distillation", "dew_of_the_void", "vapor_of_levity", "hootch",
+        "rocket_fuel", "fire_water", "xp_juice", "liquid_sunshine",
+        "liquid_darkness", "cloud_seed", "cloud_seed_concentrated",
+    ]
+    let bk_paths: [str; 11] = [
+        "nutrient_distillation_bucket", "dew_of_the_void_bucket", "vapor_of_levity_bucket",
+        "hootch_bucket", "rocket_fuel_bucket", "fire_water_bucket", "xp_juice_bucket",
+        "liquid_sunshine_bucket", "liquid_darkness_bucket", "cloud_seed_bucket",
+        "cloud_seed_concentrated_bucket",
+    ]
+    let fb: u64 = 0u64
+    while fb < 11u64 {
+        match (content.find_fluid(raw, eio_id(fl_paths[fb])), content.find_item(raw, eio_id(bk_paths[fb]))) {
+            (.Some(fl), .Some(bk)) => {
+                assert bk.category == content.ITEM_BUCKET && bk.max_stack == 1u16
+                assert fl.bucket_id > 0u32 && bk.model_id == 3000u32 + fl.bucket_id
+            }
+            _ => assert false
+        }
+        fb += 1u64
+    }
+
+    // Sound events match `sound_name` from `sounds.blood`.
+    let sound_ids: [SoundId; 5] = [.SagMill, .AlloySmelter, .Generator, .WrenchClick, .ZlogicZap]
+    let si: u64 = 0u64
+    while si < 5u64 {
+        let full: str = sound_name(sound_ids[si])
+        assert content.find_sound(raw, content.id_hash_full(full)) is .Some(_)
+        si += 1u64
+    }
+    assert content.find_creative_tab(raw, eio_id("machines")) is .Some(_)
+    assert content.find_state_prop(raw, eio_id("io_mode")) is .Some(_)
+}
+
+test "enderio_defs_loot_tables_and_zero_alloc_hot_probe" {
+    let pack: Vec<u8> = build_enderio_content_pack()
+    let raw: [u8] = pack.view_of()
+    let tables: Vec<EnderIoLootTable> = build_enderio_loot_tables()
+    assert tables.len() == EIO_LOOT_TABLE_COUNT.to_u64()
+    assert enderio_loot_table(999_999u32) is .None
+
+    // Every loot table entry has a unique ID matching enderio_loot_table().
+    let ti: u64 = 0u64
+    while ti < tables.len() {
+        let tid: u32 = tables[ti].id
+        match enderio_loot_table(tid) {
+            .Some(lt) => assert lt.pools.len() == tables[ti].table.pools.len()
+            .None => assert false
+        }
+        let tj: u64 = ti + 1u64
+        while tj < tables.len() {
+            assert tables[tj].id != tid
+            tj += 1u64
+        }
+        ti += 1u64
+    }
+
+    // Every registered block's loot_table_id must resolve.
+    let i: u32 = 0u32
+    while i < EIO_BLOCK_COUNT {
+        match content.block_at(raw, i) {
+            .Some(b) => {
+                assert b.loot_table_id > 0u32
+                assert enderio_loot_table(b.loot_table_id) is .Some(_)
+            }
+            .None => assert false
+        }
+        i += 1u32
+    }
+
+    // Machine drops itself without explosion; conduit bundle yields 0 static drops.
+    let out_ids: [u32; 4] = [0u32; 4]
+    let out_cnt: [u32; 4] = [0u32; 4]
+    let sm_lt: content.LootTable = match enderio_loot_table(ID_MACHINE_ALLOY_SMELTER) {
+        .Some(lt) => lt
+        .None => {
+            assert false
+            content.LootTable.new()
+        }
+    }
+    let n_sm: u32 = content.roll_loot(sm_lt, 77u64, 0u8, false, 0.0f32, 0.0f32, mut out_ids, mut out_cnt)
+    assert n_sm == 1u32 && out_ids[0u64] == ID_MACHINE_ALLOY_SMELTER && out_cnt[0u64] == 1u32
+
+    let cb_lt: content.LootTable = match enderio_loot_table(ID_BLOCK_CONDUIT_BUNDLE) {
+        .Some(lt) => lt
+        .None => {
+            assert false
+            content.LootTable.new()
+        }
+    }
+    assert content.roll_loot(cb_lt, 77u64, 0u8, false, 0.0f32, 0.0f32, mut out_ids, mut out_cnt) == 0u32
+
+    // Fused quartz survives a massive explosion; clear glass decays across 200 seeds.
+    let fq_lt: content.LootTable = match enderio_loot_table(ID_BLOCK_FUSED_QUARTZ) {
+        .Some(lt) => lt
+        .None => {
+            assert false
+            content.LootTable.new()
+        }
+    }
+    let cg_lt: content.LootTable = match enderio_loot_table(ID_BLOCK_CLEAR_GLASS) {
+        .Some(lt) => lt
+        .None => {
+            assert false
+            content.LootTable.new()
+        }
+    }
+    let fq_hits: u32 = 0u32
+    let cg_hits: u32 = 0u32
+    let s: u64 = 1u64
+    while s <= 200u64 {
+        fq_hits += content.roll_loot(fq_lt, s, 0u8, false, 0.0f32, 100.0f32, mut out_ids, mut out_cnt)
+        cg_hits += content.roll_loot(cg_lt, s, 0u8, false, 0.0f32, 100.0f32, mut out_ids, mut out_cnt)
+        s += 1u64
+    }
+    assert fq_hits == 200u32
+    assert cg_hits < 20u32
+
+    // Bonus dungeon capacitor and grains of infinity tables roll deterministically.
+    let cap_lt: content.LootTable = match enderio_loot_table(ID_LOOT_DUNGEON_CAPACITOR) {
+        .Some(lt) => lt
+        .None => {
+            assert false
+            content.LootTable.new()
+        }
+    }
+    let inf_lt: content.LootTable = match enderio_loot_table(ID_LOOT_GRAINS_OF_INFINITY) {
+        .Some(lt) => lt
+        .None => {
+            assert false
+            content.LootTable.new()
+        }
+    }
+    let cap_hits: u32 = 0u32
+    let inf_hits: u32 = 0u32
+    s = 100u64
+    while s < 500u64 {
+        if content.roll_loot(cap_lt, s, 0u8, false, 0.0f32, 0.0f32, mut out_ids, mut out_cnt) > 0u32 {
+            assert out_ids[0u64] == ID_CAP_LOOT
+            cap_hits += 1u32
+        }
+        if content.roll_loot(inf_lt, s, 0u8, false, 0.0f32, 0.0f32, mut out_ids, mut out_cnt) > 0u32 {
+            assert out_ids[0u64] == ID_ITEM_GRAINS_OF_INFINITY
+            inf_hits += 1u32
+        }
+        s += 1u64
+    }
+    assert cap_hits > 80u32 && cap_hits < 220u32
+    assert inf_hits > 140u32 && inf_hits < 260u32
+
+    // Zero-allocation lookup + digest + loot roll check.
+    let probe: u64 = ed_zero_alloc_lookup_probe(raw, sm_lt)
+    assert probe > 1561u64
+}

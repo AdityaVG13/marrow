@@ -1,0 +1,205 @@
+namespace ember
+
+// Forge particle and procedural audio sample:
+// 40-spark additive burst with configurable spark_rgba, synthesized metallic
+// anvil clang, seamless 2.0 s forge ambient hum, and PCM16 WAV encoding.
+
+/// Number of additive sparks emitted per forge burst.
+pub const SPARK_BURST_COUNT: u32 = 40u32
+
+/// Default amber spawn tint of each forge spark (0xRRGGBBAA).
+pub const SPARK_COLOR_START: u32 = 0xFF6B2BFFu32
+
+/// Default amber fade-out tint of each forge spark (0xRRGGBBAA).
+pub const SPARK_COLOR_END: u32 = 0xFACC1500u32
+
+/// Alternate jade spawn tint for same-seed color swap (0xRRGGBBAA).
+pub const SPARK_COLOR_JADE_START: u32 = 0x4ADE80FFu32
+
+/// Alternate jade fade-out tint for same-seed color swap (0xRRGGBBAA).
+pub const SPARK_COLOR_JADE_END: u32 = 0x16A34A00u32
+
+/// Default fundamental pitch of the metallic anvil clang in Hz.
+pub const CLANG_BASE_HZ: f32 = 620.0f32
+
+/// Alternate raised pitch of the metallic anvil clang in Hz.
+pub const CLANG_HIGH_HZ: f32 = 980.0f32
+
+/// Default fundamental pitch of the looping forge ambient hum in Hz.
+pub const HUM_BASE_HZ: f32 = 60.0f32
+
+/// Alternate raised pitch of the looping forge ambient hum in Hz.
+pub const HUM_HIGH_HZ: f32 = 90.0f32
+
+/// Duration in seconds of the seamless looping forge ambient hum.
+pub const HUM_DURATION_S: f32 = 2.0f32
+
+/// Sample count for a 0.35 s clang at `audio.DEFAULT_SAMPLE_RATE` (22,050 Hz).
+pub const CLANG_SAMPLES: u64 = 7_718u64
+
+/// Exact sample count for a 2.0 s hum at `audio.DEFAULT_SAMPLE_RATE` (22,050 Hz).
+pub const HUM_SAMPLES: u64 = 44_100u64
+
+priv fn ef_safe_hz(pitch_hz: f32, fallback_hz: f32, sr_f: f32) -> f32 {
+    if !std.f32.is_finite(pitch_hz) || !(pitch_hz > 0.0f32) {
+        return fallback_hz
+    }
+    math.clamp_f32(pitch_hz, 20.0f32, sr_f * 0.25f32)
+}
+
+/// Builds the ring `EmitterDef` for the 40-spark additive forge burst.
+pub fn forge_spark_emitter(spark_rgba: u32, fade_rgba: u32) -> particle.EmitterDef {
+    let def: particle.EmitterDef = particle.EmitterDef.default()
+    def.shape = particle.EmitterShape.Ring
+    def.radius = 0.45f32
+    def.speed_min = 1.8f32
+    def.speed_max = 3.6f32
+    def.vel_y = 2.2f32
+    def.gravity = 9.0f32
+    def.drag = 1.2f32
+    def.life_min = 0.30f32
+    def.life_max = 0.65f32
+    def.size_start = 0.18f32
+    def.size_end = 0.02f32
+    def.col_start = spark_rgba
+    def.col_end = fade_rgba
+    def.blend = particle.BlendKind.Additive
+    def.emissive = 255u8
+    def
+}
+
+/// Emits 40 fullbright additive sparks from a rising ring at `(x, y, z)` with `spark_rgba`.
+pub fn spawn_forge_burst_with_color(
+    mut pool: particle.ParticlePool,
+    x: f64,
+    y: f64,
+    z: f64,
+    spark_rgba: u32,
+    fade_rgba: u32,
+    mut rng: u64,
+) -> u32 {
+    let def: particle.EmitterDef = forge_spark_emitter(spark_rgba, fade_rgba)
+    particle.emit_burst(mut pool, def, x, y, z, SPARK_BURST_COUNT, mut rng)
+}
+
+/// Emits 40 fullbright additive amber sparks from a rising ring at `(x, y, z)`.
+pub fn spawn_forge_burst(
+    mut pool: particle.ParticlePool,
+    x: f64,
+    y: f64,
+    z: f64,
+    mut rng: u64,
+) -> u32 {
+    spawn_forge_burst_with_color(
+        mut pool,
+        x,
+        y,
+        z,
+        SPARK_COLOR_START,
+        SPARK_COLOR_END,
+        mut rng,
+    )
+}
+
+/// Packs all alive additive forge sparks into camera-relative 32-byte GPU records.
+pub fn pack_forge_sparks(
+    pool: particle.ParticlePool,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mut out_bytes: [u8],
+) -> u32 {
+    particle.pack_instances(pool, cam_x, cam_y, cam_z, particle.BLEND_ADDITIVE, mut out_bytes)
+}
+
+/// Synthesizes a clean-room metallic anvil clang at `pitch_hz` with zero audio asset files.
+pub fn synth_anvil_clang(pitch_hz: f32, seed: u64) -> audio.AudioClip {
+    let sr: u32 = audio.DEFAULT_SAMPLE_RATE
+    let sr_f: f32 = sr.to_f32()
+    let base_hz: f32 = ef_safe_hz(pitch_hz, CLANG_BASE_HZ, sr_f)
+    let samples: Vec<f32> = Vec.with_capacity<f32>(CLANG_SAMPLES)
+    let rng: u64 = seed
+    let bp_freq: f32 = math.clamp_f32(base_hz * 1.6f32, 80.0f32, sr_f * 0.45f32)
+    let bp: audio.Biquad = audio.Biquad.bandpass(sr_f, bp_freq, 2.8f32)
+    let ring_env: audio.Adsr = audio.Adsr {
+        attack_s: 0.001f32
+        decay_s: 0.26f32
+        sustain: 0.0f32
+        release_s: 0.08f32
+    }
+    let hit_env: audio.Adsr = audio.Adsr {
+        attack_s: 0.0005f32
+        decay_s: 0.012f32
+        sustain: 0.0f32
+        release_s: 0.006f32
+    }
+    let i: u64 = 0u64
+    while i < CLANG_SAMPLES {
+        let t: f32 = i.to_f32() / sr_f
+        let p0: f32 = t * base_hz
+        let p1: f32 = t * base_hz * 1.49f32
+        let p2: f32 = t * base_hz * 2.71f32
+        let ring: f32 = audio.osc_sample(audio.OscKind.Sine, p0, mut rng) * 0.55f32
+            + audio.osc_sample(audio.OscKind.Sine, p1, mut rng) * 0.30f32
+            + audio.osc_sample(audio.OscKind.Triangle, p2, mut rng) * 0.18f32
+        let noise: f32 = audio.osc_sample(audio.OscKind.Noise, 0.0f32, mut rng)
+        let clack: f32 = audio.Biquad.process(mut bp, noise)
+        let g_ring: f32 = audio.adsr_gain(ring_env, t, 0.27f32)
+        let g_hit: f32 = audio.adsr_gain(hit_env, t, 0.012f32)
+        samples.push(audio.soft_clip((ring * g_ring + clack * g_hit * 0.6f32) * 1.3f32))
+        i += 1u64
+    }
+    let view: [f32] = samples.view_of_mut()
+    audio.normalize_peak(mut view, 0.85f32)
+    audio.AudioClip { sample_rate: sr, channels: 1u16, samples: move samples }
+}
+
+/// Synthesizes a seamless 2.0-second ambient forge hum loop at `pitch_hz`.
+pub fn synth_forge_hum(pitch_hz: f32) -> audio.AudioClip {
+    audio.synth_machine_hum(audio.DEFAULT_SAMPLE_RATE, HUM_DURATION_S, pitch_hz)
+}
+
+/// Synthesizes and encodes the metallic anvil clang as a PCM16 WAV byte buffer.
+pub fn encode_anvil_clang_wav(pitch_hz: f32, seed: u64) -> Vec<u8> {
+    let clip: audio.AudioClip = synth_anvil_clang(pitch_hz, seed)
+    audio.encode_wav_pcm16(clip)
+}
+
+/// Synthesizes and encodes the 2.0-second ambient forge hum as a PCM16 WAV byte buffer.
+pub fn encode_forge_hum_wav(pitch_hz: f32) -> Vec<u8> {
+    let clip: audio.AudioClip = synth_forge_hum(pitch_hz)
+    audio.encode_wav_pcm16(clip)
+}
+
+/// Registers the forge spark particle (tinted `spark_rgba`) and anvil clang sound into `pack`.
+pub fn register_effects_with_color(mut pack: content.ContentPackBuilder, spark_rgba: u32) {
+    let pdef: content.ParticleDef = content.ParticleDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        color_rgba: spark_rgba
+        size: 0.18f32
+        gravity: 9.0f32
+        lifetime_ticks: 13u16
+        tex_id: 1u32
+        flags: 1u32
+    }
+    let sdef: content.SoundDef = content.SoundDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        subtitle_off: 0u32
+        subtitle_len: 0u32
+        volume: 0.9f32
+        pitch: 1.0f32
+        range: 24.0f32
+        flags: 0u32
+    }
+    content.ContentPackBuilder.add_particle(mut pack, "ember", "forge_spark", pdef)
+    content.ContentPackBuilder.add_sound(mut pack, "ember", "anvil_clang", "subtitles.ember.clang", sdef)
+}
+
+/// Registers the default forge spark particle and anvil clang sound into `pack`.
+pub fn register_effects(mut pack: content.ContentPackBuilder) {
+    register_effects_with_color(mut pack, SPARK_COLOR_START)
+}

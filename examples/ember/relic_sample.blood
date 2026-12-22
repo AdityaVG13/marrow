@@ -1,0 +1,147 @@
+namespace ember
+
+// Four-bone Ember Relic animation sample:
+// anim.Skeleton hierarchy, Bedrock 1.8.0 JSON clip, compiled expr Molang
+// wing curve, and configurable RING_SPEED playback multiplier.
+
+/// Default playback speed multiplier for the rune ring clip.
+pub const RING_SPEED: f32 = 1.0f32
+
+/// Doubled playback speed multiplier for side-by-side comparison.
+pub const RING_SPEED_FAST: f32 = 2.0f32
+
+/// Molang curve driving symmetrical wing roll in degrees (`math.sin` takes degrees).
+pub const WING_EXPR_SRC: str = "math.sin(query.anim_time * 360) * 15"
+
+/// Number of bones in the Ember Relic rig.
+pub const RELIC_BONES: u64 = 4u64
+
+/// Root bone index.
+pub const BONE_ROOT: u64 = 0u64
+
+/// Spinning rune ring bone index.
+pub const BONE_RING: u64 = 1u64
+
+/// Left wing bone index.
+pub const BONE_WING_L: u64 = 2u64
+
+/// Right wing bone index.
+pub const BONE_WING_R: u64 = 3u64
+
+/// Embedded Bedrock 1.8.0 idle animation clip for the Ember Relic (2.0 s loop).
+pub const RELIC_IDLE_ANIM_JSON: str = "{\"format_version\":\"1.8.0\",\"animations\":{\"animation.ember_relic.idle\":{\"loop\":true,\"animation_length\":2.0,\"bones\":{\"root\":{\"position\":{\"0.0\":{\"post\":[0,0.0,0],\"lerp_mode\":\"catmullrom\"},\"1.0\":{\"post\":[0,0.18,0],\"lerp_mode\":\"catmullrom\"},\"2.0\":[0,0.0,0]}},\"rune_ring\":{\"rotation\":{\"0.0\":[0,0,0],\"0.5\":[0,90,0],\"1.0\":[0,180,0],\"1.5\":[0,270,0],\"2.0\":[0,360,0]}}}}}}"
+
+priv const RL_QUERY_ANIM_TIME: str = "query.anim_time"
+
+priv fn rl_make_bone(name: str, parent: i16, px: f32, py: f32, pz: f32) -> anim.BoneDef {
+    anim.BoneDef {
+        name_hash: anim.hash_name(name)
+        parent: parent
+        pivot_x: px
+        pivot_y: py
+        pivot_z: pz
+        bind_rot: anim.quat_identity()
+        bind_scale: (1.0f32, 1.0f32, 1.0f32)
+    }
+}
+
+priv fn rl_sanitize_speed(speed: f32) -> f32 {
+    if std.f32.is_finite(speed) { speed } else { RING_SPEED }
+}
+
+/// Reusable runtime animation state for one Ember Relic instance.
+pub struct RelicRig {
+    /// Hierarchy where every parent index precedes its children.
+    pub skel: anim.Skeleton
+    /// Parsed Bedrock animation clips.
+    pub clips: Vec<anim.AnimClip>
+    /// Active clip playback cursor and speed multiplier.
+    pub player: anim.AnimPlayer
+    /// Scratch pose buffer used during crossfade blending.
+    pub scratch: anim.Pose
+    /// Evaluated local pose for the current frame.
+    pub pose: anim.Pose
+    /// Compiled Molang bytecode for the bobbing wing angle.
+    pub wing_expr: expr.Program
+}
+
+/// Builds the 4-bone Ember Relic skeleton (`root`, `rune_ring`, `wing_left`, `wing_right`).
+pub fn relic_skeleton() -> anim.Skeleton {
+    let bones: Vec<anim.BoneDef> = Vec.with_capacity<anim.BoneDef>(RELIC_BONES)
+    bones.push(rl_make_bone("root", -1i16, 0.0f32, 0.5f32, 0.0f32))
+    bones.push(rl_make_bone("rune_ring", 0i16, 0.0f32, 0.5f32, 0.0f32))
+    bones.push(rl_make_bone("wing_left", 0i16, -0.35f32, 0.6f32, 0.0f32))
+    bones.push(rl_make_bone("wing_right", 0i16, 0.35f32, 0.6f32, 0.0f32))
+    anim.Skeleton { bones: move bones }
+}
+
+/// Compiles `WING_EXPR_SRC` once into reusable Molang bytecode.
+pub fn compile_wing_expr() -> expr.Program fails { expr.ExprError } {
+    expr.compile(WING_EXPR_SRC)?
+}
+
+/// Evaluates a compiled wing Molang program at `anim_time_s` (returns degrees).
+pub fn eval_wing_deg(wing_expr: expr.Program, anim_time_s: f64) -> f64 fails { expr.ExprError } {
+    let vars: [expr.VarBinding; 1] = [
+        expr.VarBinding.new(RL_QUERY_ANIM_TIME, anim_time_s),
+    ]
+    expr.eval(wing_expr, vars, expr.DEFAULT_MAX_STEPS)?
+}
+
+/// Parses `anim_json`, attaches `wing_expr`, and initializes playback at `ring_speed`.
+pub fn create_relic_rig_with_speed(
+    anim_json: str,
+    move wing_expr: expr.Program,
+    ring_speed: f32,
+) -> RelicRig fails { anim.AnimError } {
+    let skel: anim.Skeleton = relic_skeleton()
+    let clips: Vec<anim.AnimClip> = anim.parse_bedrock_animations(anim_json)?
+    let player: anim.AnimPlayer = anim.AnimPlayer.new()
+    player.speed = rl_sanitize_speed(ring_speed)
+    anim.AnimPlayer.play(mut player, 0i32, 0.0f32)
+    let scratch: anim.Pose = anim.pose_bind(skel)
+    let pose: anim.Pose = anim.pose_bind(skel)
+    RelicRig {
+        skel: move skel
+        clips: move clips
+        player: move player
+        scratch: move scratch
+        pose: move pose
+        wing_expr: move wing_expr
+    }
+}
+
+/// Parses `anim_json` and attaches `wing_expr` at the default `RING_SPEED`.
+pub fn create_relic_rig(
+    anim_json: str,
+    move wing_expr: expr.Program,
+) -> RelicRig fails { anim.AnimError } {
+    create_relic_rig_with_speed(anim_json, move wing_expr, RING_SPEED)?
+}
+
+/// Updates the playback speed multiplier on an active `RelicRig`.
+pub fn set_relic_ring_speed(mut rig: RelicRig, ring_speed: f32) {
+    rig.player.speed = rl_sanitize_speed(ring_speed)
+}
+
+/// Advances `rig` by `dt_s` seconds, applies the Molang wing roll, and writes
+/// up to 4 affine bone matrices into `out_mats`. Zero heap allocations.
+pub fn step_relic_rig(
+    mut rig: RelicRig,
+    dt_s: f32,
+    mut out_mats: [anim.Mat3x4],
+) -> u32 fails { expr.ExprError } {
+    anim.AnimPlayer.advance(mut rig.player, dt_s)
+    anim.sample_player(
+        rig.skel,
+        rig.clips.view_of(),
+        rig.player,
+        mut rig.scratch,
+        mut rig.pose,
+    )
+    let deg: f64 = eval_wing_deg(rig.wing_expr, rig.player.cur_time.to_f64())?
+    let rad: f32 = deg.to_f32() * math.DEG_TO_RAD
+    rig.pose.rot[BONE_WING_L] = anim.quat_from_euler_zyx(0.0f32, 0.0f32, rad)
+    rig.pose.rot[BONE_WING_R] = anim.quat_from_euler_zyx(0.0f32, 0.0f32, -rad)
+    anim.solve_world_palette(rig.skel, rig.pose, mut out_mats)
+}

@@ -1,0 +1,725 @@
+namespace ember
+
+priv const WT_SEED: u64 = 42u64
+
+priv fn wt_approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn wt_approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= eps
+}
+
+priv fn wt_mat_finite(m: anim.Mat3x4) -> bool {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if !std.f32.is_finite(m.r0[i]) || !std.f32.is_finite(m.r1[i]) || !std.f32.is_finite(m.r2[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wt_mat_close(a: anim.Mat3x4, b: anim.Mat3x4, eps: f32) -> bool {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if !wt_approx_f32(a.r0[i], b.r0[i], eps)
+            || !wt_approx_f32(a.r1[i], b.r1[i], eps)
+            || !wt_approx_f32(a.r2[i], b.r2[i], eps)
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wt_must_build_shrine() -> schematic.Schematic {
+    match (try build_ember_shrine()) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            schematic.Schematic {
+                width: 0u16
+                height: 0u16
+                length: 0u16
+                offset_x: 0i32
+                offset_y: 0i32
+                offset_z: 0i32
+                palette: Vec.new<str>()
+                blocks: Vec.new<u16>()
+                data_version: 0i32
+            }
+        }
+    }
+}
+
+priv fn wt_count_chunk_state(work: worldgen.ChunkWork, state_id: u32) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < work.voxels.len() {
+        if work.voxels[i] == state_id {
+            total += 1u64
+        }
+        i += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < work.overflow.len() {
+        if work.overflow[oi].state_id == state_id {
+            total += 1u64
+        }
+        oi += 1u64
+    }
+    total
+}
+
+priv fn wt_count_schem_state(s: schematic.Schematic, target: str) -> u64 {
+    let count: u64 = 0u64
+    let y: u16 = 0u16
+    while y < s.height {
+        let z: u16 = 0u16
+        while z < s.length {
+            let x: u16 = 0u16
+            while x < s.width {
+                if schematic.Schematic.state_at(s, x, y, z) == target {
+                    count += 1u64
+                }
+                x += 1u16
+            }
+            z += 1u16
+        }
+        y += 1u16
+    }
+    count
+}
+
+priv fn wt_must_compile_wing() -> expr.Program {
+    match (try compile_wing_expr()) {
+        .Ok(p) => p
+        .Err(_) => {
+            assert false
+            expr.Program.constant(0.0f64)
+        }
+    }
+}
+
+priv fn wt_must_create_rig(speed: f32) -> RelicRig {
+    let prog: expr.Program = wt_must_compile_wing()
+    match (try create_relic_rig_with_speed(RELIC_IDLE_ANIM_JSON, move prog, speed)) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            let empty_skel: anim.Skeleton = anim.Skeleton { bones: Vec.new<anim.BoneDef>() }
+            RelicRig {
+                skel: move empty_skel
+                clips: Vec.new<anim.AnimClip>()
+                player: anim.AnimPlayer.new()
+                scratch: anim.Pose {
+                    pos: Vec.new<[f32; 3]>()
+                    rot: Vec.new<anim.Quat>()
+                    scale: Vec.new<[f32; 3]>()
+                }
+                pose: anim.Pose {
+                    pos: Vec.new<[f32; 3]>()
+                    rot: Vec.new<anim.Quat>()
+                    scale: Vec.new<[f32; 3]>()
+                }
+                wing_expr: expr.Program.constant(0.0f64)
+            }
+        }
+    }
+}
+
+priv fn wt_must_step_rig(mut rig: RelicRig, dt_s: f32, mut mats: [anim.Mat3x4]) -> u32 {
+    match (try step_relic_rig(mut rig, dt_s, mut mats)) {
+        .Ok(n) => n
+        .Err(_) => {
+            assert false
+            0u32
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wt_budget_roll_loot(table: content.LootTable, seed: u64, mut ids: [u32; 8], mut counts: [u32; 8]) -> u32 {
+    roll_shrine_loot(table, seed, mut ids, mut counts)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wt_budget_step_relic(mut rig: RelicRig, dt_s: f32, mut mats: [anim.Mat3x4; 4]) -> u32 {
+    match (try step_relic_rig(mut rig, dt_s, mut mats)) {
+        .Ok(n) => n
+        .Err(_) => 0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wt_budget_burst_and_pack(
+    mut pool: particle.ParticlePool,
+    mut out_bytes: [u8; 2048],
+    mut rng: u64,
+) -> (u32, u32) {
+    let n: u32 = spawn_forge_burst(mut pool, 0.0f64, 65.0f64, 2.0f64, mut rng)
+    particle.ParticlePool.step(mut pool, 0.05f32)
+    let packed: u32 = pack_forge_sparks(pool, 0.0f64, 65.0f64, 0.0f64, mut out_bytes)
+    (n, packed)
+}
+
+priv fn wt_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wt_samples_equal(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i].to_bits() != b[i].to_bits() { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wt_clip_peak_and_valid(clip: audio.AudioClip, want_sr: u32) -> f32 {
+    assert clip.sample_rate == want_sr
+    assert clip.channels == 1u16
+    let peak: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < clip.samples.len() {
+        let s: f32 = clip.samples[i]
+        assert std.f32.is_finite(s)
+        assert s >= -1.0f32 && s <= 1.0f32
+        let a: f32 = std.f32.abs(s)
+        if a > peak { peak = a }
+        i += 1u64
+    }
+    peak
+}
+
+priv fn wt_has_riff_wave(raw: [u8]) -> bool {
+    if raw.len() < audio.WAV_HEADER_BYTES { return false }
+    raw[0u64] == 0x52u8
+        && raw[1u64] == 0x49u8
+        && raw[2u64] == 0x46u8
+        && raw[3u64] == 0x46u8
+        && raw[8u64] == 0x57u8
+        && raw[9u64] == 0x41u8
+        && raw[10u64] == 0x56u8
+        && raw[11u64] == 0x45u8
+}
+
+// ---------------------------------------------------------------------------
+// 1. Ember Shrine structure tests
+// ---------------------------------------------------------------------------
+
+test "world_shrine_geometry_sponge_save_roundtrip_and_rotate_90" {
+    let shrine: schematic.Schematic = wt_must_build_shrine()
+    assert shrine.width == 7u16 && shrine.height == 5u16 && shrine.length == 7u16
+    assert schematic.Schematic.voxel_count(shrine) == 245u64
+
+    let mossy_n: u64 = wt_count_schem_state(shrine, SHRINE_BLOCK_MOSSY)
+    let ember_n: u64 = wt_count_schem_state(shrine, SHRINE_BLOCK_EMBER)
+    let brick_n: u64 = wt_count_schem_state(shrine, SHRINE_BLOCK_BRICK)
+    let lantern_n: u64 = wt_count_schem_state(shrine, SHRINE_BLOCK_LANTERN)
+    let chest_n: u64 = wt_count_schem_state(shrine, SHRINE_BLOCK_CHEST)
+    assert mossy_n > 0u64
+    assert ember_n > 0u64
+    assert brick_n > 0u64
+    assert lantern_n == 3u64
+    assert chest_n == 1u64
+    let non_air: u64 = schematic.Schematic.non_air_count(shrine)
+    assert non_air == mossy_n + ember_n + brick_n + lantern_n + chest_n
+    assert schematic.Schematic.state_at(shrine, 3u16, 2u16, 3u16) == SHRINE_BLOCK_CHEST
+
+    // Sponge v2 direct round-trip.
+    let sponge: Vec<u8> = encode_shrine_sponge(shrine)
+    let dec_sponge: schematic.Schematic = match (try load_shrine(sponge.view_of())) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            wt_must_build_shrine()
+        }
+    }
+    assert schematic.Schematic.diff_count(shrine, dec_sponge) == 0u64
+
+    // Authenticated save blob round-trip (compressed and uncompressed).
+    let blob_c: Vec<u8> = encode_shrine_blob(shrine, true)
+    let blob_u: Vec<u8> = encode_shrine_blob(shrine, false)
+    let from_c: schematic.Schematic = match (try decode_shrine_blob(blob_c.view_of())) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            wt_must_build_shrine()
+        }
+    }
+    let from_u: schematic.Schematic = match (try decode_shrine_blob(blob_u.view_of())) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            wt_must_build_shrine()
+        }
+    }
+    assert schematic.Schematic.diff_count(shrine, from_c) == 0u64
+    assert schematic.Schematic.diff_count(shrine, from_u) == 0u64
+
+    // Default attach_shrine helper succeeds with the encoded Sponge v2 payload.
+    let def_cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(WT_SEED)
+    assert (try attach_shrine(mut def_cfg, sponge.view_of())) is .Ok(_)
+    assert def_cfg.structures.len() == 1u64
+
+    // Wrong schema hash, wrong version, and corrupted bytes fail save blob decode.
+    let bad_schema: Vec<u8> = save.encode_blob(SHRINE_SCHEMA_HASH ^ 1u64, SHRINE_SCHEMA_VERSION, sponge.view_of(), false)
+    assert (try decode_shrine_blob(bad_schema.view_of())) is .Err(ShrineBlobError.Save(save.SaveError.BadHeader))
+    let bad_ver: Vec<u8> = save.encode_blob(SHRINE_SCHEMA_HASH, SHRINE_SCHEMA_VERSION + 1u32, sponge.view_of(), false)
+    assert (try decode_shrine_blob(bad_ver.view_of())) is .Err(ShrineBlobError.Save(save.SaveError.UnsupportedVersion))
+    let last_idx: u64 = blob_c.len() - 1u64
+    blob_c[last_idx] = blob_c[last_idx] ^ 0xFFu8
+    assert (try decode_shrine_blob(blob_c.view_of())) is .Err(_)
+
+    // 90-degree rotation preserves block counts, moves asymmetric features, and returns after 4 turns.
+    let rot90: schematic.Schematic = match (try load_shrine_rotated(sponge.view_of(), SHRINE_ROT_90)) {
+        .Ok(s) => s
+        .Err(_) => {
+            assert false
+            wt_must_build_shrine()
+        }
+    }
+    assert rot90.width == 7u16 && rot90.height == 5u16 && rot90.length == 7u16
+    assert schematic.Schematic.non_air_count(rot90) == non_air
+    assert schematic.Schematic.diff_count(shrine, rot90) > 0u64
+    // North lintel (2, 3, 1) maps to (6 - 1, 3, 2) = (5, 3, 2); NE lantern (5, 4, 1) maps to (5, 4, 5).
+    assert schematic.Schematic.state_at(rot90, 5u16, 3u16, 2u16) == SHRINE_BLOCK_EMBER
+    assert schematic.Schematic.state_at(rot90, 5u16, 4u16, 5u16) == SHRINE_BLOCK_LANTERN
+    assert schematic.Schematic.state_at(rot90, 1u16, 4u16, 5u16) == schematic.AIR_STATE
+    assert schematic.Schematic.state_at(rot90, 3u16, 2u16, 3u16) == SHRINE_BLOCK_CHEST
+
+    let rot360: schematic.Schematic = schematic.Schematic.rotate_y(
+        schematic.Schematic.rotate_y(schematic.Schematic.rotate_y(rot90, 1i32), 1i32),
+        1i32,
+    )
+    assert schematic.Schematic.diff_count(shrine, rot360) == 0u64
+}
+
+test "world_shrine_same_seed_42_lantern_swap_worldgen_and_loot" {
+    let shrine: schematic.Schematic = wt_must_build_shrine()
+    let non_air: u64 = schematic.Schematic.non_air_count(shrine)
+
+    // Generate identical chunk (0, 0) at seed 42 with standard lantern vs soul lantern.
+    let cfg_warm: worldgen.GenConfig = worldgen.preset_overworld_demo(WT_SEED)
+    attach_shrine_with(mut cfg_warm, shrine, SHRINE_ROT_STEPS, STATE_LANTERN, 1i32, 0i32, SHRINE_DEFAULT_SALT)
+    let work_warm: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg_warm.min_y, cfg_warm.height)
+    worldgen.ChunkWork.reset(mut work_warm, 0i32, 0i32, WT_SEED)
+    worldgen.generate_chunk_full(mut work_warm, cfg_warm)
+
+    let cfg_soul: worldgen.GenConfig = worldgen.preset_overworld_demo(WT_SEED)
+    attach_shrine_with(mut cfg_soul, shrine, SHRINE_ROT_STEPS, STATE_SOUL_LANTERN, 1i32, 0i32, SHRINE_DEFAULT_SALT)
+    let work_soul: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg_soul.min_y, cfg_soul.height)
+    worldgen.ChunkWork.reset(mut work_soul, 0i32, 0i32, WT_SEED)
+    worldgen.generate_chunk_full(mut work_soul, cfg_soul)
+
+    assert wt_count_chunk_state(work_warm, STATE_LANTERN) == 3u64
+    assert wt_count_chunk_state(work_warm, STATE_SOUL_LANTERN) == 0u64
+    assert wt_count_chunk_state(work_soul, STATE_LANTERN) == 0u64
+    assert wt_count_chunk_state(work_soul, STATE_SOUL_LANTERN) == 3u64
+    assert wt_count_chunk_state(work_warm, STATE_CHEST) == 1u64
+    assert wt_count_chunk_state(work_soul, STATE_CHEST) == 1u64
+
+    // Every single voxel across the chunk and overflow halo matches except the 3 swapped lanterns.
+    assert work_warm.voxels.len() == work_soul.voxels.len()
+    let swapped_in: u64 = 0u64
+    let vi: u64 = 0u64
+    while vi < work_warm.voxels.len() {
+        let a: u32 = work_warm.voxels[vi]
+        let b: u32 = work_soul.voxels[vi]
+        if a != b {
+            assert a == STATE_LANTERN && b == STATE_SOUL_LANTERN
+            swapped_in += 1u64
+        }
+        vi += 1u64
+    }
+    assert work_warm.overflow.len() == work_soul.overflow.len()
+    let swapped_ov: u64 = 0u64
+    let oi: u64 = 0u64
+    while oi < work_warm.overflow.len() {
+        let oa: worldgen.OverflowVoxel = work_warm.overflow[oi]
+        let ob: worldgen.OverflowVoxel = work_soul.overflow[oi]
+        assert oa.dx == ob.dx && oa.y == ob.y && oa.dz == ob.dz && oa.flags == ob.flags
+        if oa.state_id != ob.state_id {
+            assert oa.state_id == STATE_LANTERN && ob.state_id == STATE_SOUL_LANTERN
+            swapped_ov += 1u64
+        }
+        oi += 1u64
+    }
+    assert swapped_in + swapped_ov == 3u64
+
+    // Also confirm rotated stamp crossing chunk edge populates overflow halo cleanly + chest stamp.
+    let rot90: schematic.Schematic = schematic.Schematic.rotate_y(shrine, SHRINE_ROT_90)
+    let pmap: Vec<u32> = map_shrine_palette(rot90.palette.view_of())
+    let edge_work: worldgen.ChunkWork = worldgen.ChunkWork.new(0i16, 128u16)
+    let placed: u64 = worldgen.stamp_schematic(
+        mut edge_work, rot90, pmap.view_of(), 2i32, 64i32, 12i32, true, worldgen.STATE_AIR,
+    )
+    assert placed == non_air
+    assert edge_work.overflow.len() > 0u64
+    stamp_shrine_chest(mut edge_work, -1i32, 66i32, 15i32, 16u32, 64u32)
+    assert edge_work.block_entities.len() == 1u64
+    assert edge_work.block_entities[0u64].state_pal == STATE_CHEST.to_u16()
+
+    // Deterministic loot table rolls at seed 42 (zero heap allocations).
+    let table: content.LootTable = shrine_loot_table()
+    let ids_a: [u32; 8] = [0u32; 8]
+    let cnt_a: [u32; 8] = [0u32; 8]
+    let ids_b: [u32; 8] = [0u32; 8]
+    let cnt_b: [u32; 8] = [0u32; 8]
+    let ra: u32 = wt_budget_roll_loot(table, WT_SEED, mut ids_a, mut cnt_a)
+    let rb: u32 = wt_budget_roll_loot(table, WT_SEED, mut ids_b, mut cnt_b)
+    assert ra == rb && ra >= 2u32 && ra <= 3u32
+    let ri: u64 = 0u64
+    while ri < ra.to_u64() {
+        assert ids_a[ri] == ids_b[ri] && cnt_a[ri] == cnt_b[ri]
+        let is_ingot: bool = ids_a[ri] == LOOT_EMBER_INGOT && cnt_a[ri] >= 1u32 && cnt_a[ri] <= 4u32
+        let is_ore: bool = ids_a[ri] == LOOT_EMBERITE_ORE && cnt_a[ri] >= 2u32 && cnt_a[ri] <= 6u32
+        assert is_ingot || is_ore
+        ri += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Cinder Wastes dimension and portal tests
+// ---------------------------------------------------------------------------
+
+test "world_dimension_cinder_wastes_fog_swap_and_floating_isles_seed_42" {
+    let dim: content.DimensionDef = cinder_dimension_def()
+    assert dim.min_y == 0i32 && dim.height == 128u32
+    assert wt_approx_f64(dim.coord_scale, 4.0f64, 0.0001f64)
+    assert dim.fixed_time == 18000i64
+    assert (dim.flags & content.DIM_ULTRAWARM) != 0u32
+    let (min_y, height): (i16, u16) = worldgen.dimension_bounds(dim)
+    assert min_y == 0i16 && height == 128u16
+
+    // Same-seed fog_rgba swap inside fused MCNT content pack.
+    let pack_rust: Vec<u8> = build_cinder_content_pack(CINDER_FOG_RGBA)
+    let pack_violet: Vec<u8> = build_cinder_content_pack(CINDER_FOG_VIOLET_RGBA)
+    assert (content.verify_digest(pack_rust.view_of())) is .Ok(_)
+    assert (content.verify_digest(pack_violet.view_of())) is .Ok(_)
+
+    let id: u64 = cinder_dimension_id()
+    let .Some(b_rust) = content.find_biome(pack_rust.view_of(), id) else {
+        assert false
+        return
+    }
+    let .Some(b_violet) = content.find_biome(pack_violet.view_of(), id) else {
+        assert false
+        return
+    }
+    assert b_rust.fog_rgba == CINDER_FOG_RGBA
+    assert b_violet.fog_rgba == CINDER_FOG_VIOLET_RGBA
+    assert b_rust.fog_rgba != b_violet.fog_rgba
+    assert b_rust.sky_rgba == b_violet.sky_rgba
+    assert b_rust.water_rgba == b_violet.water_rgba
+    assert b_rust.foliage_rgba == b_violet.foliage_rgba
+    assert b_rust.grass_rgba == b_violet.grass_rgba
+    assert wt_approx_f32(b_rust.temperature, b_violet.temperature, 0.0001f32)
+    assert wt_approx_f32(b_rust.humidity, b_violet.humidity, 0.0001f32)
+
+    let .Some(d_rust) = content.find_dimension(pack_rust.view_of(), id) else {
+        assert false
+        return
+    }
+    let .Some(d_violet) = content.find_dimension(pack_violet.view_of(), id) else {
+        assert false
+        return
+    }
+    assert wt_approx_f64(d_rust.coord_scale, 4.0f64, 0.0001f64)
+    assert wt_approx_f64(d_violet.coord_scale, 4.0f64, 0.0001f64)
+
+    // Floating-isles terrain is strictly deterministic at seed 42 and unaffected by fog_rgba.
+    let cfg_a: worldgen.GenConfig = cinder_gen_config(WT_SEED)
+    assert cfg_a.trees.len() == 0u64
+    assert cfg_a.dim_hash == id
+    let work_a: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg_a.min_y, cfg_a.height)
+    worldgen.ChunkWork.reset(mut work_a, 0i32, 0i32, WT_SEED)
+    worldgen.generate_chunk_full(mut work_a, cfg_a)
+
+    let cfg_b: worldgen.GenConfig = cinder_gen_config(WT_SEED)
+    let work_b: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg_b.min_y, cfg_b.height)
+    worldgen.ChunkWork.reset(mut work_b, 0i32, 0i32, WT_SEED)
+    worldgen.generate_chunk_full(mut work_b, cfg_b)
+
+    let dig_a: [u8; 32] = worldgen.ChunkWork.blake3_digest(work_a)
+    let dig_b: [u8; 32] = worldgen.ChunkWork.blake3_digest(work_b)
+    assert wt_bytes_equal(dig_a, dig_b)
+    // Open void at bottom and top of floating-isles preset.
+    assert worldgen.ChunkWork.get(work_a, 8i32, 0i32, 8i32) == worldgen.STATE_AIR
+    assert worldgen.ChunkWork.get(work_a, 8i32, 127i32, 8i32) == worldgen.STATE_AIR
+}
+
+test "world_dimension_portal_4_to_1_scaling_frame_match_and_rider_timer" {
+    let spec: portal.PortalSpec = cinder_portal_spec()
+    assert spec.require_corners
+    assert spec.charge_ticks == CINDER_PORTAL_CHARGE_TICKS
+    assert spec.cooldown_ticks == CINDER_PORTAL_COOLDOWN_TICKS
+
+    // Overworld (800, -400) -> Cinder Wastes (200, -100) and back.
+    let (cx, cz): (f64, f64) = to_cinder_coords(800.0f64, -400.0f64)
+    assert wt_approx_f64(cx, 200.0f64, 0.0001f64)
+    assert wt_approx_f64(cz, -100.0f64, 0.0001f64)
+    let (ox, oz): (f64, f64) = from_cinder_coords(cx, cz)
+    assert wt_approx_f64(ox, 800.0f64, 0.0001f64)
+    assert wt_approx_f64(oz, -400.0f64, 0.0001f64)
+
+    // 4x5 frame enclosing a hollow 2x3 interior matches with corners, rejects without corners.
+    let valid_grid: Vec<u8> = build_cinder_portal_slice(2u32, 3u32, true)
+    let m_ok: portal.PortalMatch = match_cinder_portal_slice(valid_grid.view_of(), 4u32, 5u32, 1u32, 1u32, portal.Axis.X)
+    assert m_ok.valid && m_ok.width == 2u8 && m_ok.height == 3u8
+
+    let no_corner_grid: Vec<u8> = build_cinder_portal_slice(2u32, 3u32, false)
+    let m_bad: portal.PortalMatch = match_cinder_portal_slice(no_corner_grid.view_of(), 4u32, 5u32, 1u32, 1u32, portal.Axis.X)
+    assert !m_bad.valid
+
+    // Direct chunk-slice portal match on a 4x5 frame placed along Axis.X at z = 6.
+    let work: worldgen.ChunkWork = worldgen.ChunkWork.new(0i16, 128u16)
+    let dy: i32 = 0i32
+    while dy < 5i32 {
+        let dx: i32 = 0i32
+        while dx < 4i32 {
+            if dx == 0i32 || dx == 3i32 || dy == 0i32 || dy == 4i32 {
+                worldgen.ChunkWork.set(mut work, 4i32 + dx, 64i32 + dy, 6i32, STATE_CINDER_FRAME)
+            }
+            dx += 1i32
+        }
+        dy += 1i32
+    }
+    let m_chunk: portal.PortalMatch = match_cinder_portal_in_chunk(work, 5i32, 65i32, 6i32, STATE_CINDER_FRAME, portal.Axis.X)
+    assert m_chunk.valid && m_chunk.width == 2u8 && m_chunk.height == 3u8
+
+    // PortalCache insert and rider 60-tick charge + cooldown.
+    let cache: portal.PortalCache = portal.PortalCache.new()
+    let rec: portal.PortalRecord = portal.PortalRecord {
+        id: 1u32
+        spec_id: PORTAL_ID_CINDER
+        dim: DIM_CINDER_WASTES
+        axis: portal.Axis.X
+        x: 200i32
+        y: 64i32
+        z: -100i32
+        width: 2u8
+        height: 3u8
+    }
+    assert portal.PortalCache.insert(mut cache, rec)
+    assert portal.PortalCache.len(cache) == 1u64
+
+    let rider: portal.PortalRider = portal.PortalRider.new()
+    let t: u16 = 0u16
+    while t + 1u16 < CINDER_PORTAL_CHARGE_TICKS {
+        assert !step_cinder_rider(mut rider, true, CinderRiderMode.Survival)
+        t += 1u16
+    }
+    assert step_cinder_rider(mut rider, true, CinderRiderMode.Survival)
+    assert rider.cooldown == CINDER_PORTAL_COOLDOWN_TICKS
+    assert !step_cinder_rider(mut rider, true, CinderRiderMode.Survival)
+
+    let creative: portal.PortalRider = portal.PortalRider.new()
+    assert step_cinder_rider(mut creative, true, CinderRiderMode.Creative)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Ember Relic animation tests
+// ---------------------------------------------------------------------------
+
+test "world_relic_skeleton_molang_and_ring_speed_swap" {
+    let skel: anim.Skeleton = relic_skeleton()
+    assert skel.bones.len() == RELIC_BONES
+    assert anim.skeleton_is_valid(skel)
+    assert skel.bones[BONE_ROOT].parent == -1i16
+    assert skel.bones[BONE_RING].parent == 0i16
+    assert skel.bones[BONE_WING_L].parent == 0i16
+    assert skel.bones[BONE_WING_R].parent == 0i16
+    assert anim.skeleton_find_bone(skel, anim.hash_name("rune_ring")) is .Some(1u32)
+
+    // Bedrock 1.8.0 JSON clip parses cleanly with 2 tracks (root position, rune_ring rotation).
+    let rig_1x: RelicRig = wt_must_create_rig(RING_SPEED)
+    assert rig_1x.clips.len() == 1u64
+    assert wt_approx_f32(rig_1x.clips[0u64].length_s, 2.0f32, 0.0001f32)
+    assert rig_1x.clips[0u64].loop_mode == anim.LoopMode.Loop
+    assert rig_1x.clips[0u64].tracks.len() == 2u64
+
+    // Molang expression: math.sin(query.anim_time * 360) * 15 (degrees).
+    let prog: expr.Program = wt_must_compile_wing()
+    let v0: f64 = match (try eval_wing_deg(prog, 0.0f64)) { .Ok(v) => v, .Err(_) => { assert false; 99.0f64 } }
+    let v25: f64 = match (try eval_wing_deg(prog, 0.25f64)) { .Ok(v) => v, .Err(_) => { assert false; 99.0f64 } }
+    let v50: f64 = match (try eval_wing_deg(prog, 0.5f64)) { .Ok(v) => v, .Err(_) => { assert false; 99.0f64 } }
+    let v75: f64 = match (try eval_wing_deg(prog, 0.75f64)) { .Ok(v) => v, .Err(_) => { assert false; 99.0f64 } }
+    assert wt_approx_f64(v0, 0.0f64, 0.0001f64)
+    assert wt_approx_f64(v25, 15.0f64, 0.0001f64)
+    assert wt_approx_f64(v50, 0.0f64, 0.0001f64)
+    assert wt_approx_f64(v75, -15.0f64, 0.0001f64)
+
+    // Symmetrical opposite wing rolls at t = 0.25 s.
+    let rig_sym: RelicRig = wt_must_create_rig(RING_SPEED)
+    let mats_sym: [anim.Mat3x4; 4] = [anim.mat3x4_identity(); 4]
+    let written_sym: u32 = wt_must_step_rig(mut rig_sym, 0.25f32, mut mats_sym)
+    assert written_sym == 4u32
+    assert wt_approx_f32(rig_sym.pose.rot[BONE_WING_L].z, -rig_sym.pose.rot[BONE_WING_R].z, 0.0001f32)
+    assert std.f32.abs(rig_sym.pose.rot[BONE_WING_L].z) > 0.1f32
+
+    // Same-seed ring_speed swap: 1.0x vs 2.0x over 0.5 s.
+    // 1.0x reaches 0.5 s (90 deg yaw), 2.0x reaches 1.0 s (180 deg yaw) matching 1.0x at 1.0 s.
+    let rig_2x: RelicRig = wt_must_create_rig(RING_SPEED_FAST)
+    let rig_1x_ref: RelicRig = wt_must_create_rig(RING_SPEED)
+    let mats_1x: [anim.Mat3x4; 4] = [anim.mat3x4_identity(); 4]
+    let mats_2x: [anim.Mat3x4; 4] = [anim.mat3x4_identity(); 4]
+    let mats_ref: [anim.Mat3x4; 4] = [anim.mat3x4_identity(); 4]
+
+    let n1: u32 = wt_budget_step_relic(mut rig_1x, 0.5f32, mut mats_1x)
+    let n2: u32 = wt_budget_step_relic(mut rig_2x, 0.5f32, mut mats_2x)
+    let nr: u32 = wt_budget_step_relic(mut rig_1x_ref, 1.0f32, mut mats_ref)
+    assert n1 == 4u32 && n2 == 4u32 && nr == 4u32
+    assert wt_approx_f32(rig_1x.player.cur_time, 0.5f32, 0.0001f32)
+    assert wt_approx_f32(rig_2x.player.cur_time, 1.0f32, 0.0001f32)
+
+    let bi: u64 = 0u64
+    while bi < RELIC_BONES {
+        assert wt_mat_finite(mats_1x[bi])
+        assert wt_mat_finite(mats_2x[bi])
+        bi += 1u64
+    }
+    assert !wt_mat_close(mats_1x[BONE_RING], mats_2x[BONE_RING], 0.01f32)
+    assert wt_mat_close(mats_2x[BONE_RING], mats_ref[BONE_RING], 0.001f32)
+
+    // Default create_relic_rig and set_relic_ring_speed update live playback speed.
+    let dyn_rig: RelicRig = match (try create_relic_rig(RELIC_IDLE_ANIM_JSON, wt_must_compile_wing())) {
+        .Ok(r) => r
+        .Err(_) => { assert false; wt_must_create_rig(RING_SPEED) }
+    }
+    assert wt_approx_f32(dyn_rig.player.speed, RING_SPEED, 0.0001f32)
+    set_relic_ring_speed(mut dyn_rig, RING_SPEED_FAST)
+    let dyn_mats: [anim.Mat3x4; 4] = [anim.mat3x4_identity(); 4]
+    assert wt_must_step_rig(mut dyn_rig, 0.5f32, mut dyn_mats) == 4u32
+    assert wt_mat_close(dyn_mats[BONE_RING], mats_2x[BONE_RING], 0.0001f32)
+
+    // Invalid JSON and invalid Molang fail cleanly.
+    let bad_prog: expr.Program = wt_must_compile_wing()
+    assert (try create_relic_rig("{bad json", move bad_prog)) is .Err(_)
+    assert (try expr.compile("math.sin(")) is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Effects (particles and procedural audio) tests
+// ---------------------------------------------------------------------------
+
+test "world_effects_40_sparks_same_seed_42_color_swap_and_gpu_pack" {
+    let pool_amber: particle.ParticlePool = particle.ParticlePool.new(64u32)
+    let rng_a: u64 = WT_SEED
+    let buf_a: [u8; 2048] = [0u8; 2048]
+    let (na, pa): (u32, u32) = wt_budget_burst_and_pack(mut pool_amber, mut buf_a, mut rng_a)
+    assert na == SPARK_BURST_COUNT && pa == SPARK_BURST_COUNT
+
+    let pool_jade: particle.ParticlePool = particle.ParticlePool.new(64u32)
+    let rng_j: u64 = WT_SEED
+    let nj: u32 = spawn_forge_burst_with_color(
+        mut pool_jade,
+        0.0f64,
+        65.0f64,
+        2.0f64,
+        SPARK_COLOR_JADE_START,
+        SPARK_COLOR_JADE_END,
+        mut rng_j,
+    )
+    assert nj == SPARK_BURST_COUNT
+    assert rng_a == rng_j
+    particle.ParticlePool.step(mut pool_jade, 0.05f32)
+    let buf_j: [u8; 2048] = [0u8; 2048]
+    let pj: u32 = pack_forge_sparks(pool_jade, 0.0f64, 65.0f64, 0.0f64, mut buf_j)
+    assert pj == SPARK_BURST_COUNT
+
+    // Identical physics arcs and sizes across all 40 sparks; only color changes.
+    let i: u64 = 0u64
+    while i < SPARK_BURST_COUNT.to_u64() {
+        assert pool_amber.blend[i] == particle.BLEND_ADDITIVE
+        assert pool_amber.emissive[i] == 255u8
+        assert pool_amber.px[i].to_bits() == pool_jade.px[i].to_bits()
+        assert pool_amber.py[i].to_bits() == pool_jade.py[i].to_bits()
+        assert pool_amber.pz[i].to_bits() == pool_jade.pz[i].to_bits()
+        assert pool_amber.vx[i].to_bits() == pool_jade.vx[i].to_bits()
+        assert pool_amber.vy[i].to_bits() == pool_jade.vy[i].to_bits()
+        assert pool_amber.vz[i].to_bits() == pool_jade.vz[i].to_bits()
+        assert pool_amber.col_start[i] == SPARK_COLOR_START
+        assert pool_jade.col_start[i] == SPARK_COLOR_JADE_START
+
+        let off: u64 = i * particle.PARTICLE_INSTANCE_BYTES
+        let .Some(ia) = particle.read_instance_le(buf_a, off) else { assert false; return }
+        let .Some(ij) = particle.read_instance_le(buf_j, off) else { assert false; return }
+        assert ia.rel_x.to_bits() == ij.rel_x.to_bits()
+        assert ia.rel_y.to_bits() == ij.rel_y.to_bits()
+        assert ia.rel_z.to_bits() == ij.rel_z.to_bits()
+        assert ia.size.to_bits() == ij.size.to_bits()
+        assert ia.rgba_le != ij.rgba_le
+        assert ia.emissive == 255u8 && ia.blend == particle.BLEND_ADDITIVE
+        i += 1u64
+    }
+
+    // ContentPackBuilder registers forge_spark with configurable spark_rgba and anvil_clang.
+    let builder: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_effects_with_color(mut builder, SPARK_COLOR_JADE_START)
+    let raw: Vec<u8> = content.ContentPackBuilder.finish(move builder)
+    let .Some(pdef) = content.find_particle(raw.view_of(), content.id_hash("ember", "forge_spark")) else {
+        assert false
+        return
+    }
+    assert pdef.color_rgba == SPARK_COLOR_JADE_START
+    assert content.find_sound(raw.view_of(), content.id_hash("ember", "anvil_clang")) is .Some(_)
+}
+
+test "world_effects_anvil_clang_forge_hum_wav_and_pitch_swap" {
+    let clang_a: audio.AudioClip = synth_anvil_clang(CLANG_BASE_HZ, WT_SEED)
+    let clang_b: audio.AudioClip = synth_anvil_clang(CLANG_BASE_HZ, WT_SEED)
+    assert clang_a.samples.len() == CLANG_SAMPLES
+    assert wt_samples_equal(clang_a.samples.view_of(), clang_b.samples.view_of())
+    let peak_clang: f32 = wt_clip_peak_and_valid(clang_a, audio.DEFAULT_SAMPLE_RATE)
+    assert wt_approx_f32(peak_clang, 0.85f32, 0.01f32)
+
+    let wav_clang: Vec<u8> = encode_anvil_clang_wav(CLANG_BASE_HZ, WT_SEED)
+    assert wav_clang.len() == audio.WAV_HEADER_BYTES + CLANG_SAMPLES * 2u64
+    assert wt_has_riff_wave(wav_clang.view_of())
+    let dec_clang: audio.AudioClip = match (try audio.decode_wav_pcm16(wav_clang.view_of())) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            audio.AudioClip { sample_rate: 0u32, channels: 0u16, samples: Vec.new<f32>() }
+        }
+    }
+    assert dec_clang.sample_rate == audio.DEFAULT_SAMPLE_RATE
+    assert dec_clang.channels == 1u16
+    assert dec_clang.samples.len() == CLANG_SAMPLES
+
+    let clang_hi: audio.AudioClip = synth_anvil_clang(CLANG_HIGH_HZ, WT_SEED)
+    assert clang_hi.samples.len() == CLANG_SAMPLES
+    assert !wt_samples_equal(clang_a.samples.view_of(), clang_hi.samples.view_of())
+    let clang_fallback: audio.AudioClip = synth_anvil_clang(-10.0f32, WT_SEED)
+    assert wt_samples_equal(clang_a.samples.view_of(), clang_fallback.samples.view_of())
+
+    // Seamless 2.0 s forge hum loop at 60 Hz vs 90 Hz.
+    let hum_a: audio.AudioClip = synth_forge_hum(HUM_BASE_HZ)
+    let hum_b: audio.AudioClip = synth_forge_hum(HUM_BASE_HZ)
+    assert hum_a.samples.len() == HUM_SAMPLES
+    assert wt_samples_equal(hum_a.samples.view_of(), hum_b.samples.view_of())
+    let peak_hum: f32 = wt_clip_peak_and_valid(hum_a, audio.DEFAULT_SAMPLE_RATE)
+    assert peak_hum > 0.1f32
+    let seam: f32 = std.f32.abs(hum_a.samples[0u64] - hum_a.samples[HUM_SAMPLES - 1u64])
+    assert seam < 1.0e-5f32
+
+    let wav_hum: Vec<u8> = encode_forge_hum_wav(HUM_BASE_HZ)
+    assert wav_hum.len() == audio.WAV_HEADER_BYTES + HUM_SAMPLES * 2u64
+    assert wt_has_riff_wave(wav_hum.view_of())
+
+    let hum_hi: audio.AudioClip = synth_forge_hum(HUM_HIGH_HZ)
+    assert hum_hi.samples.len() == HUM_SAMPLES
+    assert !wt_samples_equal(hum_a.samples.view_of(), hum_hi.samples.view_of())
+}

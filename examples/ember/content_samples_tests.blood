@@ -1,0 +1,525 @@
+namespace ember
+
+// Deterministic tests for the four Ember content guide samples (`gear_sample`,
+// `fluids_sample`, `enchant_sample`, and `recipes_sample`).
+
+priv const CT_SEED_BASE: u64 = 42u64
+priv const CT_LOOT_ROLLS: u64 = 1000u64
+
+priv fn ct_approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn ct_sum_rolls(table: content.LootTable, fortune: u8, silk: bool, target_id: u32) -> u64 {
+    let ids: [u32; 8] = [0u32; 8]
+    let cnts: [u32; 8] = [0u32; 8]
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < CT_LOOT_ROLLS {
+        let n: u32 = content.roll_loot(
+            table,
+            CT_SEED_BASE + i,
+            fortune,
+            silk,
+            0.0f32,
+            0.0f32,
+            mut ids,
+            mut cnts,
+        )
+        let j: u32 = 0u32
+        while j < n {
+            if target_id == 0u32 || ids[j.to_u64()] == target_id {
+                total += cnts[j.to_u64()].to_u64()
+            }
+            j += 1u32
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn ct_run_burn_ticks(mut target: combat.EffectMap, ticks: u32) -> f32 {
+    let total: f32 = 0.0f32
+    let t: u32 = 1u32
+    while t <= ticks {
+        total += step_burn(mut target, t)
+        t += 1u32
+    }
+    total
+}
+
+priv fn ct_open_pack(raw: [u8]) -> content.ContentPackView {
+    match content.ContentPackView.open(raw) {
+        .Ok { value } => value
+        .Err { .. } => {
+            assert false
+            content.ContentPackView {
+                total_bytes: 0u64
+                str_pool_off: 0u32
+                str_pool_len: 0u32
+                tab_off: [0u32; 16]
+                tab_count: [0u32; 16]
+                tab_stride: [0u32; 16]
+            }
+        }
+    }
+}
+
+priv fn ct_vec_contains_u32(xs: Vec<u32>, needle: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ct_budget_gear_hot(stored_e: u64, ratio: f32) -> (combat.MitigationResult, i32, u32) {
+    let hit: combat.MitigationResult = absorb_hit_with_ratio(10.0f32, stored_e, ratio)
+    let ticks: i32 = mine_ticks(50.0f32, combat.TIER_DIAMOND, 5u32)
+    let wear: u32 = pickaxe_wear(100u32, 3u32, CT_SEED_BASE)
+    (hit, ticks, wear)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ct_budget_scorch_hot(
+    blade: combat.EnchantSet,
+    mut target: combat.EffectMap,
+    amp: u8,
+) -> (bool, f32) {
+    let applied: bool = apply_scorch_with_amp(blade, mut target, amp)
+    let dmg: f32 = step_burn(mut target, BURN_TICK_INTERVAL)
+    (applied, dmg)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ct_budget_tank_hot(
+    mut tank: resource.Inventory,
+    key: resource.ResourceKey,
+) -> (i64, i64) {
+    let ins: i64 = fill_tank(mut tank, SLOT_LIQUID, key, UNITS_PER_NUGGET, false)
+    let out: resource.ResourceStack = drain_tank(mut tank, SLOT_LIQUID, UNITS_PER_NUGGET, false)
+    (ins, out.amount)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ct_budget_loot_hot(
+    table: content.LootTable,
+    mut ids: [u32; 8],
+    mut cnts: [u32; 8],
+) -> u32 {
+    content.roll_loot(table, CT_SEED_BASE, 2u8, false, 0.0f32, 0.0f32, mut ids, mut cnts)
+}
+
+test "ct_gear_pack_roundtrip_and_defs" {
+    let builder: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_gear(mut builder)
+    let raw: Vec<u8> = content.ContentPackBuilder.finish(move builder)
+    let view: content.ContentPackView = ct_open_pack(raw)
+    assert content.ContentPackView.count(view, content.TBL_ITEM) == 2u32
+
+    let pick_hash: u64 = content.id_hash("ember", ITEM_EMBER_PICKAXE)
+    match content.find_item(raw, pick_hash) {
+        .Some(def) => {
+            assert def.durability == PICKAXE_DURABILITY
+            assert def.harvest_tier == combat.TIER_DIAMOND
+            assert ct_approx_f32(def.mining_speed, 9.0f32, 0.0001f32)
+            assert ct_approx_f32(def.attack_dmg, 5.0f32, 0.0001f32)
+            assert def.category == content.ITEM_TOOL
+            assert def.armor_slot == content.ARMOR_NONE
+            assert def.energy_cap == 0u64
+            assert (def.flags & content.ITEM_FIREPROOF) != 0u32
+        }
+        .None => assert false
+    }
+
+    let chest_hash: u64 = content.id_hash("ember", ITEM_EMBER_CHESTPLATE)
+    match content.find_item(raw, chest_hash) {
+        .Some(def) => {
+            assert def.durability == CHEST_DURABILITY
+            assert ct_approx_f32(def.armor_pts, 8.0f32, 0.0001f32)
+            assert ct_approx_f32(def.toughness, 2.0f32, 0.0001f32)
+            assert def.category == content.ITEM_ARMOR
+            assert def.armor_slot == content.ARMOR_CHEST
+            assert def.energy_cap == 100_000u64
+            assert (def.flags & content.ITEM_FIREPROOF) != 0u32
+        }
+        .None => assert false
+    }
+}
+
+test "ct_gear_mining_and_unbreaking_determinism" {
+    assert combat.can_harvest(
+        combat.TOOL_PICKAXE,
+        combat.TIER_DIAMOND,
+        combat.TOOL_PICKAXE,
+        combat.TIER_DIAMOND,
+        true,
+    )
+    assert !combat.can_harvest(
+        combat.TOOL_PICKAXE,
+        combat.TIER_DIAMOND,
+        combat.TOOL_PICKAXE,
+        combat.TIER_NETHERITE,
+        true,
+    )
+
+    assert mine_ticks(3.0f32, combat.TIER_IRON, 0u32) == 10i32
+    assert mine_ticks(50.0f32, combat.TIER_DIAMOND, 0u32) == 167i32
+    assert mine_ticks(50.0f32, combat.TIER_DIAMOND, 5u32) == 43i32
+    assert mine_ticks(-1.0f32, combat.TIER_WOOD, 0u32) == -1i32
+
+    let plain: u32 = pickaxe_wear(400u32, 0u32, CT_SEED_BASE)
+    let unb3: u32 = pickaxe_wear(400u32, 3u32, CT_SEED_BASE)
+    let replay: u32 = pickaxe_wear(400u32, 3u32, CT_SEED_BASE)
+    assert plain == 400u32
+    assert unb3 < 150u32
+    assert unb3 == replay
+}
+
+test "ct_gear_shield_ratio_ab_tweak_and_depletion" {
+    let bare: combat.MitigationResult = absorb_hit(10.0f32, 0u64)
+    assert bare.energy_consumed_fe == 0u64
+    assert ct_approx_f32(bare.final_hp_dmg, 8.4f32, 0.001f32)
+
+    let half: combat.MitigationResult = absorb_hit(10.0f32, CHEST_ENERGY_CAP)
+    let half_explicit: combat.MitigationResult = absorb_hit_with_ratio(
+        10.0f32,
+        CHEST_ENERGY_CAP,
+        SHIELD_RATIO,
+    )
+    assert half.energy_consumed_fe == 1050u64
+    assert ct_approx_f32(half.final_hp_dmg, 4.2f32, 0.001f32)
+    assert half_explicit.energy_consumed_fe == half.energy_consumed_fe
+    assert ct_approx_f32(half_explicit.final_hp_dmg, half.final_hp_dmg, 0.0001f32)
+
+    // Same-hit A/B tweak: raising shield_ratio from 0.50 to 0.75 halves HP loss.
+    let high: combat.MitigationResult = absorb_hit_with_ratio(
+        10.0f32,
+        CHEST_ENERGY_CAP,
+        SHIELD_RATIO_HIGH,
+    )
+    assert high.energy_consumed_fe == 1576u64
+    assert ct_approx_f32(high.final_hp_dmg, 2.1f32, 0.001f32)
+    assert high.final_hp_dmg < half.final_hp_dmg
+    assert high.energy_consumed_fe > half.energy_consumed_fe
+
+    // Partial battery caps absorption cleanly without underflow.
+    let partial: combat.MitigationResult = absorb_hit_with_ratio(10.0f32, 500u64, SHIELD_RATIO_HIGH)
+    assert partial.energy_consumed_fe == 500u64
+    assert ct_approx_f32(partial.final_hp_dmg, 6.4f32, 0.001f32)
+
+    // Over-capacity input clamps to CHEST_ENERGY_CAP.
+    let over: combat.MitigationResult = absorb_hit_with_ratio(10000.0f32, CHEST_ENERGY_CAP + 50_000u64, 1.0f32)
+    assert over.energy_consumed_fe <= CHEST_ENERGY_CAP
+}
+
+test "ct_gear_modular_tool_builder_stats_and_traits" {
+    let stats: combat.ModularToolStats = build_modular_pickaxe()
+    assert stats.durability == 2000u32
+    assert ct_approx_f32(stats.mining_speed, 9.9f32, 0.001f32)
+    assert ct_approx_f32(stats.attack_dmg, 5.0f32, 0.001f32)
+    assert stats.harvest_tier == combat.TIER_DIAMOND
+    assert stats.modifier_slots == combat.DEFAULT_MODIFIER_SLOTS + 1u32
+    assert stats.overslime == 250u32
+    assert stats.overslime_cap == 250u32
+    assert stats.reinforce_lvl == 2u32
+    assert stats.trait_count == 3u8
+    assert combat.ModularToolStats.has_trait(stats, TRAIT_SEARING)
+    assert combat.ModularToolStats.has_trait(stats, TRAIT_BLAZING)
+    assert combat.ModularToolStats.has_trait(stats, TRAIT_STEADY)
+    assert !combat.ModularToolStats.has_trait(stats, 999u32)
+
+    let after_pair = combat.absorb_overslime_damage(stats, 100u32)
+    let after: combat.ModularToolStats = after_pair.0
+    let leftover: u32 = after_pair.1
+    assert after.overslime == 150u32
+    assert leftover == 0u32
+}
+
+test "ct_fluids_pack_roundtrip_and_tint_ab_tweak" {
+    let b_orange: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_fluids(mut b_orange)
+    let raw_orange: Vec<u8> = content.ContentPackBuilder.finish(move b_orange)
+    let view_orange: content.ContentPackView = ct_open_pack(raw_orange)
+    assert content.ContentPackView.count(view_orange, content.TBL_FLUID) == 1u32
+    assert content.ContentPackView.count(view_orange, content.TBL_CHEMICAL) == 1u32
+
+    let b_cyan: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_fluids_with_tint(mut b_cyan, MOLTEN_TINT_CYAN)
+    let raw_cyan: Vec<u8> = content.ContentPackBuilder.finish(move b_cyan)
+    let view_cyan: content.ContentPackView = ct_open_pack(raw_cyan)
+    assert content.ContentPackView.count(view_cyan, content.TBL_FLUID) == 1u32
+
+    let fluid_hash: u64 = content.id_hash("ember", FLUID_MOLTEN_EMBER)
+    let orange_def: content.FluidDef = match content.find_fluid(raw_orange, fluid_hash) {
+        .Some(d) => d
+        .None => {
+            assert false
+            molten_ember_def()
+        }
+    }
+    let cyan_def: content.FluidDef = match content.find_fluid(raw_cyan, fluid_hash) {
+        .Some(d) => d
+        .None => {
+            assert false
+            molten_ember_def()
+        }
+    }
+    assert orange_def.color_rgba == 0xFF5A1FFFu32
+    assert cyan_def.color_rgba == 0x22D3EEFFu32
+    assert orange_def.color_rgba != cyan_def.color_rgba
+    assert orange_def.temp_mk == 1_300_000u32
+    assert cyan_def.temp_mk == orange_def.temp_mk
+    assert orange_def.luminosity == 15u8
+    assert !orange_def.is_gas
+
+    let chem_hash: u64 = content.id_hash("ember", CHEM_ASH_STEAM)
+    match content.find_chemical(raw_orange, chem_hash) {
+        .Some(c) => {
+            assert c.color_rgba == ASH_STEAM_TINT
+            assert c.kind == content.CHEM_GAS
+            assert ct_approx_f32(c.coolant_heat_cap, 1.85f32, 0.001f32)
+        }
+        .None => assert false
+    }
+}
+
+test "ct_fluids_zero_drift_fill_drain_and_isolation" {
+    assert UNITS_PER_BUCKET == 81_000i64
+    assert 1000i64 * UNITS_PER_MB == UNITS_PER_BUCKET
+    assert 81i64 * UNITS_PER_NUGGET == UNITS_PER_BUCKET
+    assert 9i64 * UNITS_PER_INGOT == UNITS_PER_BUCKET
+    assert 3i64 * UNITS_PER_BOTTLE == UNITS_PER_BUCKET
+    assert TANK_CAP_UNITS == 1_296_000i64
+
+    let tank: resource.Inventory = new_ember_tank()
+    let molten: resource.ResourceKey = molten_ember_key()
+    let steam: resource.ResourceKey = ash_steam_key()
+
+    // Melt 81 nuggets into one exact bucket, then drain 3 bottles to exact zero.
+    let i: u32 = 0u32
+    while i < 81u32 {
+        assert fill_tank(mut tank, SLOT_LIQUID, molten, UNITS_PER_NUGGET, false) == UNITS_PER_NUGGET
+        i += 1u32
+    }
+    assert resource.Inventory.count_of(tank, molten, false) == UNITS_PER_BUCKET
+
+    let b: u32 = 0u32
+    while b < 3u32 {
+        let out: resource.ResourceStack = drain_tank(mut tank, SLOT_LIQUID, UNITS_PER_BOTTLE, false)
+        assert out.amount == UNITS_PER_BOTTLE
+        assert out.key == molten
+        b += 1u32
+    }
+    assert resource.Inventory.count_of(tank, molten, false) == 0i64
+
+    // Negative and zero operations leave revision and counts untouched.
+    let rev_before: u64 = tank.revision
+    assert fill_tank(mut tank, SLOT_LIQUID, molten, -50i64, false) == 0i64
+    assert fill_tank(mut tank, SLOT_LIQUID, molten, 0i64, false) == 0i64
+    assert drain_tank(mut tank, SLOT_LIQUID, -50i64, false).amount == 0i64
+    assert tank.revision == rev_before
+
+    // Dry-run simulate clamps at 16 buckets without mutating.
+    let twenty_buckets: i64 = 20i64 * UNITS_PER_BUCKET
+    assert fill_tank(mut tank, SLOT_GAS, steam, twenty_buckets, true) == TANK_CAP_UNITS
+    assert resource.Inventory.count_of(tank, steam, false) == 0i64
+    assert tank.revision == rev_before
+
+    // Real fill clamps at 16 buckets; gas slot rejects liquid while occupied.
+    assert fill_tank(mut tank, SLOT_GAS, steam, twenty_buckets, false) == TANK_CAP_UNITS
+    assert resource.Inventory.count_of(tank, molten, false) == 0i64
+    assert fill_tank(mut tank, SLOT_GAS, molten, UNITS_PER_BUCKET, false) == 0i64
+    assert drain_tank(mut tank, SLOT_GAS, UNITS_PER_BUCKET, true).amount == UNITS_PER_BUCKET
+    assert resource.Inventory.count_of(tank, steam, false) == TANK_CAP_UNITS
+}
+
+test "ct_enchant_pack_roundtrip_and_fire_aspect_conflict" {
+    let builder: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_scorch(mut builder)
+    let raw: Vec<u8> = content.ContentPackBuilder.finish(move builder)
+    let view: content.ContentPackView = ct_open_pack(raw)
+    assert content.ContentPackView.count(view, content.TBL_ENCHANTMENT) == 1u32
+    assert content.ContentPackView.count(view, content.TBL_EFFECT) == 1u32
+
+    match content.find_enchantment(raw, content.id_hash("ember", ENCH_NAME_SCORCHING)) {
+        .Some(e) => {
+            assert e.min_level == 1u8
+            assert e.max_level == 3u8
+            assert e.target_mask == content.TOOL_SWORD
+        }
+        .None => assert false
+    }
+    match content.find_effect(raw, content.id_hash("ember", EFF_NAME_ASHEN_BURN)) {
+        .Some(eff) => {
+            assert eff.category == content.EFF_HARMFUL
+            assert !eff.is_instant
+            assert eff.tick_interval == BURN_TICK_INTERVAL
+        }
+        .None => assert false
+    }
+
+    let blade: combat.EnchantSet = enchant_blade(2u32)
+    let fire_book: combat.EnchantSet = combat.EnchantSet.new()
+    let _: bool = combat.EnchantSet.set_level(mut fire_book, combat.ENCH_FIRE_ASPECT, 1u32)
+    assert combat.EnchantSet.conflicts(blade, fire_book, scorching_conflicts())
+    assert combat.EnchantSet.conflicts(fire_book, blade, scorching_conflicts())
+
+    let sharp_book: combat.EnchantSet = combat.EnchantSet.new()
+    let _: bool = combat.EnchantSet.set_level(mut sharp_book, combat.ENCH_SHARPNESS, 5u32)
+    assert !combat.EnchantSet.conflicts(blade, sharp_book, scorching_conflicts())
+
+    let plain: combat.EnchantSet = combat.EnchantSet.new()
+    let target: combat.EffectMap = combat.EffectMap.new()
+    assert !apply_scorch_on_hit(plain, mut target)
+    assert combat.EffectMap.count(target) == 0u32
+}
+
+test "ct_enchant_burn_ticks_expiry_and_amp_ab_tweak" {
+    let blade: combat.EnchantSet = enchant_blade(2u32)
+
+    // Baseline: burn_amp = 0 (level I, 1.5 HP every 20 ticks over 120 ticks = 9.0 HP).
+    let target_a: combat.EffectMap = combat.EffectMap.new()
+    assert apply_scorch_on_hit(blade, mut target_a)
+    assert combat.EffectMap.get_amp(target_a, EFF_ASHEN_BURN) == .Some(BURN_AMPLIFIER)
+    let dmg_a: f32 = ct_run_burn_ticks(mut target_a, 120u32)
+    assert ct_approx_f32(dmg_a, 9.0f32, 0.001f32)
+    assert combat.EffectMap.count(target_a) == 0u32
+
+    // Same-hit A/B tweak: burn_amp = 2 (level III, 4.5 HP every 20 ticks = 27.0 HP).
+    let target_b: combat.EffectMap = combat.EffectMap.new()
+    assert apply_scorch_with_amp(blade, mut target_b, BURN_AMPLIFIER_HIGH)
+    assert combat.EffectMap.get_amp(target_b, EFF_ASHEN_BURN) == .Some(BURN_AMPLIFIER_HIGH)
+    let dmg_b: f32 = ct_run_burn_ticks(mut target_b, 120u32)
+    assert ct_approx_f32(dmg_b, 27.0f32, 0.001f32)
+    assert combat.EffectMap.count(target_b) == 0u32
+    assert ct_approx_f32(dmg_b, dmg_a * 3.0f32, 0.001f32)
+
+    // Tick 0 does not emit a pulse before the first interval elapses.
+    let target_zero: combat.EffectMap = combat.EffectMap.new()
+    assert apply_scorch_on_hit(blade, mut target_zero)
+    assert ct_approx_f32(step_burn(mut target_zero, 0u32), 0.0f32, 0.0001f32)
+
+    // Curable effect clears cleanly via milk equivalent.
+    assert apply_scorch_on_hit(blade, mut target_a)
+    assert combat.EffectMap.clear_curable(mut target_a) == 1u32
+    assert combat.EffectMap.count(target_a) == 0u32
+}
+
+test "ct_recipes_tags_reverse_lookup_and_search" {
+    let tags: craft.TagStore = build_tags()
+    let idx: craft.RecipeIndex = build_recipes()
+    let out: Vec<u32> = Vec.new<u32>()
+
+    let ingot_bits: u64 = item_key(SAMPLE_ITEM_INGOT).bits
+    let iron_bits: u64 = item_key(SAMPLE_ITEM_IRON_INGOT).bits
+    let stick_bits: u64 = item_key(SAMPLE_ITEM_STICK).bits
+
+    assert craft.TagStore.has(tags, tag_ingots_id(), ingot_bits)
+    assert craft.TagStore.has(tags, tag_ingots_id(), iron_bits)
+    assert !craft.TagStore.has(tags, tag_ingots_id(), stick_bits)
+    assert craft.TagStore.has(tags, tag_ember_ingots_id(), ingot_bits)
+    assert !craft.TagStore.has(tags, tag_ember_ingots_id(), iron_bits)
+
+    assert craft.RecipeIndex.recipe_count(idx) == 3u32
+    assert craft.RecipeIndex.recipes_producing(idx, ingot_bits, mut out) == 1u32
+    assert craft.RecipeIndex.recipes_producing(idx, item_key(SAMPLE_ITEM_PICKAXE).bits, mut out) == 1u32
+    assert craft.RecipeIndex.recipes_producing(idx, item_key(SAMPLE_ITEM_FRAME).bits, mut out) == 1u32
+
+    assert craft.RecipeIndex.recipes_using(idx, iron_bits, tags, mut out) == 1u32
+    assert craft.RecipeIndex.recipes_using(idx, ingot_bits, tags, mut out) == 2u32
+
+    let found: u32 = craft.RecipeIndex.search(idx, "frame", mut out)
+    assert found >= 1u32
+    match craft.RecipeIndex.find_by_id(idx, RECIPE_TAG_FRAME) {
+        .Some(slot) => assert ct_vec_contains_u32(out, slot)
+        .None => assert false
+    }
+}
+
+test "ct_recipes_loot_1000_roll_determinism_and_bonus_ab_tweak" {
+    let base_table: content.LootTable = build_ore_loot()
+    let base: u64 = ct_sum_rolls(base_table, 0u8, false, 0u32)
+    let replay: u64 = ct_sum_rolls(base_table, 0u8, false, 0u32)
+    let fortune3: u64 = ct_sum_rolls(base_table, 3u8, false, 0u32)
+    let silk_ores: u64 = ct_sum_rolls(base_table, 0u8, true, SAMPLE_ITEM_ORE)
+    let silk_total: u64 = ct_sum_rolls(base_table, 0u8, true, 0u32)
+
+    assert base == replay
+    assert base >= CT_LOOT_ROLLS
+    assert fortune3 > base
+    assert silk_ores == CT_LOOT_ROLLS
+    assert silk_total == CT_LOOT_ROLLS
+    assert ct_sum_rolls(base_table, 0u8, false, SAMPLE_ITEM_CORE) == 0u64
+
+    // Same-seed A/B tweak: raising bonus_chance_bps from 0 to 2500 keeps base drops identical
+    // and adds ~25% bonus Ember Core drops (~250 / 1000), while Silk Touch still suppresses them.
+    let bonus_table: content.LootTable = build_ore_loot_with_bonus(BONUS_CORE_CHANCE_HIGH_BPS)
+    let base_raw: u64 = ct_sum_rolls(base_table, 0u8, false, SAMPLE_ITEM_RAW_EMBERITE)
+    let base_dust: u64 = ct_sum_rolls(base_table, 0u8, false, SAMPLE_ITEM_DUST)
+    let bonus_raw: u64 = ct_sum_rolls(bonus_table, 0u8, false, SAMPLE_ITEM_RAW_EMBERITE)
+    let bonus_dust: u64 = ct_sum_rolls(bonus_table, 0u8, false, SAMPLE_ITEM_DUST)
+    let bonus_cores: u64 = ct_sum_rolls(bonus_table, 0u8, false, SAMPLE_ITEM_CORE)
+    let bonus_cores_replay: u64 = ct_sum_rolls(bonus_table, 0u8, false, SAMPLE_ITEM_CORE)
+
+    assert bonus_raw == base_raw
+    assert bonus_dust == base_dust
+    assert bonus_cores == bonus_cores_replay
+
+    // Verify exact per-seed identity for Pool 0 across all 1,000 seeds.
+    let a_ids: [u32; 8] = [0u32; 8]
+    let a_cnts: [u32; 8] = [0u32; 8]
+    let b_ids: [u32; 8] = [0u32; 8]
+    let b_cnts: [u32; 8] = [0u32; 8]
+    let si: u64 = 0u64
+    while si < CT_LOOT_ROLLS {
+        let seed: u64 = CT_SEED_BASE + si
+        let na: u32 = content.roll_loot(base_table, seed, 0u8, false, 0.0f32, 0.0f32, mut a_ids, mut a_cnts)
+        let nb: u32 = content.roll_loot(bonus_table, seed, 0u8, false, 0.0f32, 0.0f32, mut b_ids, mut b_cnts)
+        assert na == 1u32
+        assert nb == 1u32 || nb == 2u32
+        assert b_ids[0u64] == a_ids[0u64]
+        assert b_cnts[0u64] == a_cnts[0u64]
+        if nb == 2u32 {
+            assert b_ids[1u64] == SAMPLE_ITEM_CORE
+            assert b_cnts[1u64] == 1u32
+        }
+        si += 1u64
+    }
+    assert bonus_cores >= 180u64 && bonus_cores <= 320u64
+    assert ct_sum_rolls(bonus_table, 0u8, true, SAMPLE_ITEM_CORE) == 0u64
+    assert ct_sum_rolls(bonus_table, 0u8, true, SAMPLE_ITEM_ORE) == CT_LOOT_ROLLS
+
+    // Values above 10000 bps clamp to guaranteed drops (1000 / 1000).
+    let always_table: content.LootTable = build_ore_loot_with_bonus(15_000u16)
+    assert ct_sum_rolls(always_table, 0u8, false, SAMPLE_ITEM_CORE) == CT_LOOT_ROLLS
+}
+
+test "ct_content_samples_zero_alloc_hot_paths" {
+    let gear_out = ct_budget_gear_hot(CHEST_ENERGY_CAP, SHIELD_RATIO)
+    assert gear_out.0.energy_consumed_fe == 1050u64
+    assert gear_out.1 == 43i32
+    assert gear_out.2 <= 100u32
+
+    let blade: combat.EnchantSet = enchant_blade(2u32)
+    let target: combat.EffectMap = combat.EffectMap.new()
+    let scorch_out = ct_budget_scorch_hot(blade, mut target, BURN_AMPLIFIER)
+    assert scorch_out.0
+    assert ct_approx_f32(scorch_out.1, 1.5f32, 0.001f32)
+
+    let tank: resource.Inventory = new_ember_tank()
+    let molten: resource.ResourceKey = molten_ember_key()
+    let tank_out = ct_budget_tank_hot(mut tank, molten)
+    assert tank_out.0 == UNITS_PER_NUGGET
+    assert tank_out.1 == UNITS_PER_NUGGET
+
+    let table: content.LootTable = build_ore_loot_with_bonus(BONUS_CORE_CHANCE_HIGH_BPS)
+    let ids: [u32; 8] = [0u32; 8]
+    let cnts: [u32; 8] = [0u32; 8]
+    let n: u32 = ct_budget_loot_hot(table, mut ids, mut cnts)
+    assert n >= 1u32
+}

@@ -1,0 +1,516 @@
+namespace refinedstorage
+
+// Unit, determinism, uniqueness, loot table, and zero-allocation lookup tests for
+// `mods/refinedstorage/defs.blood`.
+
+priv fn rd_test_has_u32(xs: [u32], needle: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rd_test_has_prefix(s: [u8], prefix: [u8]) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    std.slice.eq(s[0u64..prefix.len()], prefix)
+}
+
+priv fn rd_test_expect_block(raw: [u8], path: str) -> content.BlockDef {
+    let h: u64 = rs_id_hash(path)
+    match content.find_block(raw, h) {
+        .Some(bd) => {
+            let full: str = "refinedstorage:${path}"
+            let stored: [u8] = content.read_str(raw, bd.name_off, bd.name_len)
+            assert std.slice.eq(stored, full)
+            assert bd.id_hash == h
+            bd
+        },
+        .None => {
+            assert false
+            content.BlockDef {
+                id_hash: 0u64
+                name_off: 0u32
+                name_len: 0u32
+                hardness: 0.0f32
+                blast_res: 0.0f32
+                light_level: 0u8
+                min_tool_tier: 0u8
+                tool_kind_mask: 0u16
+                render_layer: 0u8
+                flags: 0u32
+                state_bits: 0u16
+                model_id: 0u32
+                loot_table_id: 0u32
+                map_color: 0u32
+            }
+        },
+    }
+}
+
+priv fn rd_test_expect_item(raw: [u8], path: str) -> content.ItemDef {
+    let h: u64 = rs_id_hash(path)
+    match content.find_item(raw, h) {
+        .Some(it) => {
+            let full: str = "refinedstorage:${path}"
+            let stored: [u8] = content.read_str(raw, it.name_off, it.name_len)
+            assert std.slice.eq(stored, full)
+            assert it.id_hash == h
+            it
+        },
+        .None => {
+            assert false
+            content.ItemDef {
+                id_hash: 0u64
+                name_off: 0u32
+                name_len: 0u32
+                max_stack: 0u16
+                durability: 0u32
+                rarity: 0u8
+                category: 0u8
+                attack_dmg: 0.0f32
+                attack_speed: 0.0f32
+                mining_speed: 0.0f32
+                harvest_tier: 0u8
+                enchantability: 0u16
+                armor_slot: 0u8
+                armor_pts: 0.0f32
+                toughness: 0.0f32
+                knockback_res: 0.0f32
+                energy_cap: 0u64
+                nutrition: 0u16
+                saturation: 0.0f32
+                flags: 0u32
+                block_id: 0u32
+                model_id: 0u32
+                tab_id: 0u32
+            }
+        },
+    }
+}
+
+priv fn rd_test_check_dyed_family(raw: [u8], family: str, base_id: u32, default_color: u8) {
+    let prefixed_default: str = "${rs_color_name(default_color)}_${family}"
+    assert content.find_block(raw, rs_id_hash(prefixed_default)) is .None
+    assert content.find_item(raw, rs_id_hash(prefixed_default)) is .None
+
+    let color: u8 = 0u8
+    while color < RS_COLOR_COUNT {
+        let path: str = rs_dyed_block_path(family, default_color, color)
+        let key: u32 = rs_block_key(base_id, color)
+        let bd: content.BlockDef = rd_test_expect_block(raw, path)
+        assert bd.model_id == key
+        assert bd.loot_table_id == key
+        assert bd.map_color != 0u32
+
+        let it: content.ItemDef = rd_test_expect_item(raw, path)
+        assert it.category == content.ITEM_BLOCK_ITEM
+        assert it.block_id == key
+        assert it.model_id == key
+        if color == default_color {
+            assert path == family
+            assert it.tab_id == RS_TAB_GENERAL
+        } else {
+            assert it.tab_id == RS_TAB_COLORED
+        }
+        color += 1u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rd_test_zero_alloc_probe(raw: [u8], blk_hash: u64, itm_hash: u64, lt: content.LootTable) -> u64 {
+    let acc: u64 = 0u64
+    if content.verify_digest(raw).is_ok() {
+        acc += 1u64
+    }
+    if content.find_block(raw, blk_hash) is .Some(bd) {
+        acc += bd.loot_table_id.to_u64()
+        acc += content.read_str(raw, bd.name_off, bd.name_len).len()
+    }
+    if content.find_item(raw, itm_hash) is .Some(it) {
+        acc += it.energy_cap
+        acc += content.read_str(raw, it.name_off, it.name_len).len()
+    }
+    let out_ids: [u32; 4] = [0u32; 4]
+    let out_cnts: [u32; 4] = [0u32; 4]
+    let n: u32 = content.roll_loot(lt, 99u64, 0u8, false, 0.0f32, 0.0f32, mut out_ids, mut out_cnts)
+    acc += n.to_u64()
+    if n > 0u32 {
+        acc += out_ids[0u64].to_u64() + out_cnts[0u64].to_u64()
+    }
+    acc
+}
+
+test "rs_defs_pack_counts_digest_and_determinism" {
+    let raw_a: Vec<u8> = build_rs_content_pack()
+    let raw_b: Vec<u8> = build_rs_content_pack()
+    assert std.slice.eq(raw_a.view_of(), raw_b.view_of())
+
+    let bytes: [u8] = raw_a.view_of()
+    assert bytes.len() > content.CONTENT_HEADER_AND_DIR_BYTES
+    assert wire.get_u32_le(bytes, 0u64) == content.CONTENT_MAGIC
+    assert wire.get_u32_le(bytes, 4u64) == content.CONTENT_VERSION
+    assert content.verify_header(bytes).is_ok()
+    assert content.verify_digest(bytes).is_ok()
+    assert content.ContentPackView.open(bytes) is .Ok(_)
+
+    assert content.count_of(bytes, content.TBL_BLOCK) == RS_BLOCK_COUNT
+    assert content.count_of(bytes, content.TBL_BLOCK) == 368u32
+    assert content.count_of(bytes, content.TBL_ITEM) == RS_ITEM_COUNT
+    assert content.count_of(bytes, content.TBL_ITEM) == 425u32
+    assert content.count_of(bytes, content.TBL_CREATIVE_TAB) == RS_CREATIVE_TAB_COUNT
+    assert content.count_of(bytes, content.TBL_SOUND) == RS_SOUND_COUNT
+    assert content.count_of(bytes, content.TBL_STATE_PROP) == RS_STATE_PROP_COUNT
+
+    // Flipping any payload byte invalidates the BLAKE3-256 digest.
+    let corrupted: Vec<u8> = raw_b
+    let tail: u64 = corrupted.len() - 1u64
+    corrupted[tail] = corrupted[tail] ^ 0x5Au8
+    match content.verify_digest(corrupted.view_of()) {
+        .Err { error } => assert error == content.ContentError.DigestMismatch,
+        .Ok { .. } => assert false,
+    }
+}
+
+test "rs_defs_all_368_blocks_unique_and_named" {
+    let raw: Vec<u8> = build_rs_content_pack()
+    let bytes: [u8] = raw.view_of()
+    let bcount: u32 = content.count_of(bytes, content.TBL_BLOCK)
+    assert bcount == 368u32
+
+    let seen_models: Vec<u32> = Vec.with_capacity<u32>(368u64)
+    let seen_loots: Vec<u32> = Vec.with_capacity<u32>(368u64)
+    let prev_hash: u64 = 0u64
+    let i: u32 = 0u32
+    while i < bcount {
+        match content.block_at(bytes, i) {
+            .Some(bd) => {
+                if i > 0u32 {
+                    assert bd.id_hash > prev_hash
+                }
+                prev_hash = bd.id_hash
+                let name: [u8] = content.read_str(bytes, bd.name_off, bd.name_len)
+                assert rd_test_has_prefix(name, "refinedstorage:")
+                assert bd.model_id != 0u32
+                assert bd.loot_table_id != 0u32
+                assert !rd_test_has_u32(seen_models.view_of(), bd.model_id)
+                assert !rd_test_has_u32(seen_loots.view_of(), bd.loot_table_id)
+                seen_models.push(bd.model_id)
+                seen_loots.push(bd.loot_table_id)
+                assert rs_loot_table_for_id(bd.loot_table_id) is .Some(_)
+            },
+            .None => assert false,
+        }
+        i += 1u32
+    }
+
+    let icount: u32 = content.count_of(bytes, content.TBL_ITEM)
+    assert icount == 425u32
+    let seen_item_models: Vec<u32> = Vec.with_capacity<u32>(425u64)
+    let block_items: u32 = 0u32
+    let pure_items: u32 = 0u32
+    prev_hash = 0u64
+    i = 0u32
+    while i < icount {
+        match content.item_at(bytes, i) {
+            .Some(it) => {
+                if i > 0u32 {
+                    assert it.id_hash > prev_hash
+                }
+                prev_hash = it.id_hash
+                let name: [u8] = content.read_str(bytes, it.name_off, it.name_len)
+                assert rd_test_has_prefix(name, "refinedstorage:")
+                assert it.model_id != 0u32
+                assert !rd_test_has_u32(seen_item_models.view_of(), it.model_id)
+                seen_item_models.push(it.model_id)
+                if it.category == content.ITEM_BLOCK_ITEM {
+                    assert it.block_id != 0u32
+                    assert rd_test_has_u32(seen_models.view_of(), it.block_id)
+                    block_items += 1u32
+                } else {
+                    assert it.block_id == 0u32
+                    pure_items += 1u32
+                }
+            },
+            .None => assert false,
+        }
+        i += 1u32
+    }
+    assert block_items == 368u32
+    assert pure_items == 57u32
+}
+
+test "rs_defs_all_22_dyed_families_and_16_uncolored_blocks" {
+    let raw: Vec<u8> = build_rs_content_pack()
+    let bytes: [u8] = raw.view_of()
+    let d_net: u8 = RS_COLOR_DEFAULT_NETWORK
+
+    rd_test_check_dyed_family(bytes, "cable", RS_CABLE, RS_COLOR_DEFAULT_CABLE)
+    rd_test_check_dyed_family(bytes, "controller", RS_CONTROLLER, d_net)
+    rd_test_check_dyed_family(bytes, "creative_controller", RS_CREATIVE_CONTROLLER, d_net)
+    rd_test_check_dyed_family(bytes, "grid", RS_GRID, d_net)
+    rd_test_check_dyed_family(bytes, "crafting_grid", RS_CRAFTING_GRID, d_net)
+    rd_test_check_dyed_family(bytes, "pattern_grid", RS_PATTERN_GRID, d_net)
+    rd_test_check_dyed_family(bytes, "importer", RS_IMPORTER, d_net)
+    rd_test_check_dyed_family(bytes, "exporter", RS_EXPORTER, d_net)
+    rd_test_check_dyed_family(bytes, "external_storage", RS_EXTERNAL_STORAGE, d_net)
+    rd_test_check_dyed_family(bytes, "detector", RS_DETECTOR, d_net)
+    rd_test_check_dyed_family(bytes, "constructor", RS_CONSTRUCTOR, d_net)
+    rd_test_check_dyed_family(bytes, "destructor", RS_DESTRUCTOR, d_net)
+    rd_test_check_dyed_family(bytes, "wireless_transmitter", RS_WIRELESS_TRANSMITTER, d_net)
+    rd_test_check_dyed_family(bytes, "network_receiver", RS_NETWORK_RECEIVER, d_net)
+    rd_test_check_dyed_family(bytes, "network_transmitter", RS_NETWORK_TRANSMITTER, d_net)
+    rd_test_check_dyed_family(bytes, "security_manager", RS_SECURITY_MANAGER, d_net)
+    rd_test_check_dyed_family(bytes, "relay", RS_RELAY, d_net)
+    rd_test_check_dyed_family(bytes, "disk_interface", RS_DISK_INTERFACE, d_net)
+    rd_test_check_dyed_family(bytes, "autocrafter", RS_CRAFTER, d_net)
+    rd_test_check_dyed_family(bytes, "autocrafter_manager", RS_AUTOCRAFTER_MANAGER, d_net)
+    rd_test_check_dyed_family(bytes, "autocrafting_monitor", RS_AUTOCRAFTING_MONITOR, d_net)
+    rd_test_check_dyed_family(bytes, "network_monitor", RS_NETWORK_MONITOR, d_net)
+
+    // Distinct default-color rule: cable defaults to gray, devices default to light_blue.
+    let _ = rd_test_expect_block(bytes, "light_blue_cable")
+    let _ = rd_test_expect_block(bytes, "gray_controller")
+    let _ = rd_test_expect_block(bytes, "red_autocrafter")
+
+    let uncolored: [str; 16] = [
+        "machine_casing",
+        "disk_drive",
+        "interface",
+        "storage_monitor",
+        "portable_grid",
+        "creative_portable_grid",
+        "1k_storage_block",
+        "4k_storage_block",
+        "16k_storage_block",
+        "64k_storage_block",
+        "creative_storage_block",
+        "64b_fluid_storage_block",
+        "256b_fluid_storage_block",
+        "1024b_fluid_storage_block",
+        "4096b_fluid_storage_block",
+        "creative_fluid_storage_block",
+    ]
+    let i: u64 = 0u64
+    while i < uncolored.len() {
+        let p: str = uncolored[i]
+        let bd: content.BlockDef = rd_test_expect_block(bytes, p)
+        assert rs_dyed_color(bd.model_id) == 0u8
+        let it: content.ItemDef = rd_test_expect_item(bytes, p)
+        assert it.category == content.ITEM_BLOCK_ITEM
+        assert it.tab_id == RS_TAB_GENERAL
+        i += 1u64
+    }
+
+    // Spot-check block flags and states.
+    let cable: content.BlockDef = rd_test_expect_block(bytes, "cable")
+    assert (cable.flags & content.BLK_TICKLESS) != 0u32
+    assert (cable.flags & content.BLK_WATERLOGGABLE) != 0u32
+    assert (cable.flags & content.BLK_SUB_BOX_SHAPE) != 0u32
+    assert cable.render_layer == content.RENDER_CUTOUT
+
+    let detector: content.BlockDef = rd_test_expect_block(bytes, "detector")
+    assert (detector.flags & content.BLK_EMITS_REDSTONE) != 0u32
+
+    let casing: content.BlockDef = rd_test_expect_block(bytes, "machine_casing")
+    let casing_mask: u32 = content.BLK_OPAQUE | content.BLK_REQUIRES_TOOL | content.BLK_TICKLESS
+    assert (casing.flags & casing_mask) == casing_mask
+    assert casing.tool_kind_mask == content.TOOL_PICKAXE
+
+    let grid: content.BlockDef = rd_test_expect_block(bytes, "grid")
+    assert grid.state_bits == (content.STATE_FACING | content.STATE_LIT)
+
+    let ctrl_item: content.ItemDef = rd_test_expect_item(bytes, "controller")
+    assert ctrl_item.max_stack == 1u16
+    assert ctrl_item.energy_cap == RS_CONTROLLER_DEFAULT_CAPACITY.to_u64()
+
+    let cre_ctrl_item: content.ItemDef = rd_test_expect_item(bytes, "creative_controller")
+    assert cre_ctrl_item.rarity == content.RARITY_EPIC
+    assert (cre_ctrl_item.flags & content.ITEM_GLINT) != 0u32
+
+    let pgrid_item: content.ItemDef = rd_test_expect_item(bytes, "portable_grid")
+    assert pgrid_item.max_stack == 1u16
+    assert pgrid_item.energy_cap == RS_HANDHELD_ENERGY_CAPACITY
+}
+
+test "rs_defs_key_items_tabs_sounds_and_state_props" {
+    let raw: Vec<u8> = build_rs_content_pack()
+    let bytes: [u8] = raw.view_of()
+
+    let disks: [str; 10] = [
+        "1k_storage_disk",
+        "4k_storage_disk",
+        "16k_storage_disk",
+        "64k_storage_disk",
+        "creative_storage_disk",
+        "64b_fluid_storage_disk",
+        "256b_fluid_storage_disk",
+        "1024b_fluid_storage_disk",
+        "4096b_fluid_storage_disk",
+        "creative_fluid_storage_disk",
+    ]
+    let i: u64 = 0u64
+    while i < disks.len() {
+        let it: content.ItemDef = rd_test_expect_item(bytes, disks[i])
+        assert it.category == content.ITEM_DISK
+        assert it.max_stack == 1u16
+        i += 1u64
+    }
+    let cre_disk: content.ItemDef = rd_test_expect_item(bytes, "creative_storage_disk")
+    assert cre_disk.rarity == content.RARITY_EPIC
+    assert (cre_disk.flags & content.ITEM_GLINT) != 0u32
+    let cre_fdisk: content.ItemDef = rd_test_expect_item(bytes, "creative_fluid_storage_disk")
+    assert cre_fdisk.rarity == content.RARITY_EPIC
+
+    let parts_and_mats: [str; 24] = [
+        "storage_housing",
+        "1k_storage_part",
+        "4k_storage_part",
+        "16k_storage_part",
+        "64k_storage_part",
+        "64b_fluid_storage_part",
+        "256b_fluid_storage_part",
+        "1024b_fluid_storage_part",
+        "4096b_fluid_storage_part",
+        "silicon",
+        "processor_binding",
+        "quartz_enriched_iron",
+        "quartz_enriched_copper",
+        "raw_basic_processor",
+        "raw_improved_processor",
+        "raw_advanced_processor",
+        "basic_processor",
+        "improved_processor",
+        "advanced_processor",
+        "construction_core",
+        "destruction_core",
+        "pattern",
+        "cover",
+        "hollow_cover",
+    ]
+    i = 0u64
+    while i < parts_and_mats.len() {
+        let it: content.ItemDef = rd_test_expect_item(bytes, parts_and_mats[i])
+        assert it.category == content.ITEM_PLAIN
+        assert it.max_stack == 64u16
+        i += 1u64
+    }
+
+    let upgrades: [str; 11] = [
+        "upgrade",
+        "speed_upgrade",
+        "stack_upgrade",
+        "fortune_1_upgrade",
+        "fortune_2_upgrade",
+        "fortune_3_upgrade",
+        "silk_touch_upgrade",
+        "regulator_upgrade",
+        "autocrafting_upgrade",
+        "range_upgrade",
+        "creative_range_upgrade",
+    ]
+    i = 0u64
+    while i < upgrades.len() {
+        let it: content.ItemDef = rd_test_expect_item(bytes, upgrades[i])
+        assert it.category == content.ITEM_UPGRADE
+        assert it.max_stack == 64u16
+        i += 1u64
+    }
+    assert rd_test_expect_item(bytes, "creative_range_upgrade").rarity == content.RARITY_EPIC
+
+    let cards: [str; 4] = [
+        "configuration_card",
+        "network_card",
+        "security_card",
+        "fallback_security_card",
+    ]
+    i = 0u64
+    while i < cards.len() {
+        let it: content.ItemDef = rd_test_expect_item(bytes, cards[i])
+        assert it.max_stack == 1u16
+        i += 1u64
+    }
+
+    let wrench: content.ItemDef = rd_test_expect_item(bytes, "wrench")
+    assert wrench.category == content.ITEM_TOOL
+    assert wrench.max_stack == 1u16
+
+    let wg: content.ItemDef = rd_test_expect_item(bytes, "wireless_grid")
+    assert wg.category == content.ITEM_TOOL && wg.max_stack == 1u16
+    assert wg.energy_cap == RS_HANDHELD_ENERGY_CAPACITY
+    assert rd_test_expect_item(bytes, "creative_wireless_grid").rarity == content.RARITY_EPIC
+    assert rd_test_expect_item(bytes, "wireless_autocrafting_monitor").energy_cap == RS_HANDHELD_ENERGY_CAPACITY
+    assert rd_test_expect_item(bytes, "creative_wireless_autocrafting_monitor").rarity == content.RARITY_EPIC
+    assert rd_test_expect_item(bytes, "wireless_network_monitor").energy_cap == RS_HANDHELD_ENERGY_CAPACITY
+    assert rd_test_expect_item(bytes, "creative_wireless_network_monitor").rarity == content.RARITY_EPIC
+    assert (rd_test_expect_item(bytes, "debug_stick").flags & content.ITEM_GLINT) != 0u32
+
+    assert content.find_creative_tab(bytes, rs_id_hash("general")) is .Some(_)
+    assert content.find_creative_tab(bytes, rs_id_hash("colored")) is .Some(_)
+    assert content.find_sound(bytes, rs_id_hash("wrench")) is .Some(_)
+    assert content.find_state_prop(bytes, rs_id_hash("active")) is .Some(_)
+    assert content.find_state_prop(bytes, rs_id_hash("direction")) is .Some(_)
+    assert content.find_state_prop(bytes, rs_id_hash("energy_type")) is .Some(_)
+    assert content.find_state_prop(bytes, rs_id_hash("waterlogged")) is .Some(_)
+    assert content.find_block(bytes, rs_id_hash("nonexistent_block")) is .None
+}
+
+test "rs_defs_loot_tables_and_zero_alloc_probe" {
+    let raw: Vec<u8> = build_rs_content_pack()
+    let bytes: [u8] = raw.view_of()
+    let tables: Vec<RsBlockLoot> = build_rs_loot_tables()
+    assert tables.len() == RS_LOOT_TABLE_COUNT.to_u64()
+    assert tables.len() == 368u64
+
+    let out_ids: [u32; 4] = [0u32; 4]
+    let out_cnts: [u32; 4] = [0u32; 4]
+    let i: u64 = 0u64
+    while i < tables.len() {
+        let tid: u32 = tables[i].loot_table_id
+        let bh: u64 = tables[i].block_hash
+        match content.find_block(bytes, bh) {
+            .Some(bd) => assert bd.loot_table_id == tid,
+            .None => assert false,
+        }
+        let n: u32 = content.roll_loot(
+            tables[i].table,
+            12345u64 + i,
+            0u8,
+            false,
+            0.0f32,
+            0.0f32,
+            mut out_ids,
+            mut out_cnts,
+        )
+        assert n == 1u32
+        assert out_ids[0u64] == tid
+        assert out_cnts[0u64] == 1u32
+        i += 1u64
+    }
+
+    // Explosion decay drops some rolls when radius > 1.0.
+    let casing_lt: content.LootTable = rs_block_loot_table(RS_MACHINE_CASING, 0u8)
+    let survived: u32 = 0u32
+    let s: u64 = 0u64
+    while s < 64u64 {
+        survived += content.roll_loot(casing_lt, 1000u64 + s, 0u8, false, 0.0f32, 4.0f32, mut out_ids, mut out_cnts)
+        s += 1u64
+    }
+    assert survived > 0u32 && survived < 64u32
+
+    // Invalid loot table identifiers are rejected.
+    assert rs_loot_table_for_id(0u32) is .None
+    assert rs_loot_table_for_id(rs_block_key(29u32, 0u8)) is .None
+    assert rs_loot_table_for_id(rs_block_key(40u32, 0u8)) is .None
+    assert rs_loot_table_for_id(rs_block_key(RS_MACHINE_CASING, 1u8)) is .None
+    assert rs_loot_table_for_id(rs_block_key(RS_DISK_DRIVE, RS_COLOR_RED)) is .None
+    assert rs_loot_table_for_id(rs_block_key(RS_CABLE, RS_COLOR_BLUE)) is .Some(_)
+
+    let acc: u64 = rd_test_zero_alloc_probe(bytes, rs_id_hash("controller"), rs_id_hash("wireless_grid"), casing_lt)
+    assert acc > RS_HANDHELD_ENERGY_CAPACITY
+}

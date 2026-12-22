@@ -1,0 +1,348 @@
+namespace ember
+
+// Programmatic ruined Ember Shrine structure sample (7x5x7):
+// Sponge v2 + authenticated save blob round-trip, 90-degree rotation,
+// configurable lantern palette swap, worldgen placement, and loot table.
+
+/// Width of the programmatic ruined Ember Shrine schematic along X.
+pub const SHRINE_WIDTH: u16 = 7u16
+
+/// Height of the programmatic ruined Ember Shrine schematic along Y.
+pub const SHRINE_HEIGHT: u16 = 5u16
+
+/// Length of the programmatic ruined Ember Shrine schematic along Z.
+pub const SHRINE_LENGTH: u16 = 7u16
+
+/// Default Minecraft DataVersion stamped onto encoded shrine schematics (1.21.1).
+pub const SHRINE_DATA_VERSION: i32 = 3953i32
+
+/// Default quarter-turns around Y (0 = 0 deg, 1 = 90 deg, 2 = 180 deg, 3 = 270 deg).
+pub const SHRINE_ROT_STEPS: i32 = 0i32
+
+/// Quarter-turn constant for a clockwise 90-degree rotation around +Y.
+pub const SHRINE_ROT_90: i32 = 1i32
+
+/// Runtime block state ID for a standard warm lantern.
+pub const STATE_LANTERN: u32 = 100u32
+
+/// Runtime block state ID for a soul lantern.
+pub const STATE_SOUL_LANTERN: u32 = 101u32
+
+/// Runtime block state ID for the shrine loot chest.
+pub const STATE_CHEST: u32 = 102u32
+
+/// Runtime block state ID for mossy stone bricks.
+pub const STATE_MOSSY_BRICKS: u32 = 103u32
+
+/// Runtime block state ID for Ember bricks.
+pub const STATE_EMBER_BRICKS: u32 = 104u32
+
+/// Active lantern placed on shrine pillars. Swap to `STATE_SOUL_LANTERN` to re-tint.
+pub const SHRINE_LANTERN_ID: u32 = STATE_LANTERN
+
+/// Maximum voxel count allowed when decoding a shrine schematic.
+pub const SHRINE_MAX_VOXELS: u64 = 65_536u64
+
+/// Item ID for an ember ingot in the shrine loot table.
+pub const LOOT_EMBER_INGOT: u32 = 201u32
+
+/// Item ID for emberite ore in the shrine loot table.
+pub const LOOT_EMBERITE_ORE: u32 = 202u32
+
+/// Default chunk spacing for worldgen shrine placement.
+pub const SHRINE_DEFAULT_SPACING: i32 = 8i32
+
+/// Default chunk separation for worldgen shrine placement.
+pub const SHRINE_DEFAULT_SEPARATION: i32 = 3i32
+
+/// Default deterministic placement salt for the Ember Shrine.
+pub const SHRINE_DEFAULT_SALT: u64 = 0xE3B3_0001u64
+
+/// Canonical blockstate string for stone bricks.
+pub const SHRINE_BLOCK_BRICK: str = "minecraft:stone_bricks"
+
+/// Canonical blockstate string for mossy stone bricks.
+pub const SHRINE_BLOCK_MOSSY: str = "minecraft:mossy_stone_bricks"
+
+/// Canonical blockstate string for Ember bricks.
+pub const SHRINE_BLOCK_EMBER: str = "ember:ember_bricks"
+
+/// Canonical blockstate string for the shrine pillar lantern.
+pub const SHRINE_BLOCK_LANTERN: str = "minecraft:lantern"
+
+/// Canonical blockstate string for the central shrine loot chest.
+pub const SHRINE_BLOCK_CHEST: str = "minecraft:chest"
+
+/// Outer `save.encode_blob` schema hash for persisted Ember Shrine schematics ("EMBSHR01").
+pub const SHRINE_SCHEMA_HASH: u64 = 0x454D_4253_4852_3031u64
+
+/// Outer `save.encode_blob` schema version for persisted Ember Shrine schematics.
+pub const SHRINE_SCHEMA_VERSION: u32 = 1u32
+
+/// Maximum uncompressed Sponge v2 byte length accepted from a saved shrine blob.
+pub const SHRINE_MAX_BLOB_BYTES: u32 = 131_072u32
+
+priv fn sh_map_state(name: str, lantern_state: u32) -> u32 {
+    if name == schematic.AIR_STATE { return worldgen.STATE_AIR }
+    if name == SHRINE_BLOCK_BRICK { return worldgen.STATE_STONE }
+    if name == SHRINE_BLOCK_MOSSY { return STATE_MOSSY_BRICKS }
+    if name == SHRINE_BLOCK_EMBER { return STATE_EMBER_BRICKS }
+    if name == SHRINE_BLOCK_LANTERN { return lantern_state }
+    if name == SHRINE_BLOCK_CHEST { return STATE_CHEST }
+    worldgen.STATE_ISLE_STONE
+}
+
+priv fn sh_is_ruined_floor_gap(x: u16, z: u16) -> bool {
+    let outer_x: bool = x == 0u16 || x == 6u16
+    let outer_z: bool = z == 0u16 || z == 6u16
+    if outer_x && outer_z { return true }
+    if x == 6u16 && z == 5u16 { return true }
+    if x == 5u16 && z == 6u16 { return true }
+    false
+}
+
+priv fn sh_floor_palette_idx(x: u16, z: u16, brick: u16, mossy: u16, ember: u16) -> u16 {
+    let in_inner: bool = x >= 2u16 && x <= 4u16 && z >= 2u16 && z <= 4u16
+    if in_inner {
+        let on_ring_corner: bool = (x == 2u16 || x == 4u16) && (z == 2u16 || z == 4u16)
+        if on_ring_corner { return mossy }
+        return ember
+    }
+    if ((x + z) & 1u16) == 0u16 { mossy } else { brick }
+}
+
+priv fn sh_set_pillar(
+    mut s: schematic.Schematic,
+    x: u16,
+    z: u16,
+    mid: u16,
+    ember: u16,
+    lantern: u16,
+    intact: bool,
+) {
+    schematic.Schematic.set(mut s, x, 1u16, z, ember)
+    schematic.Schematic.set(mut s, x, 2u16, z, mid)
+    if intact {
+        schematic.Schematic.set(mut s, x, 3u16, z, ember)
+        schematic.Schematic.set(mut s, x, 4u16, z, lantern)
+    }
+}
+
+/// Builds the programmatic 7x5x7 ruined Ember Shrine with mossy bricks,
+/// ember bricks, three intact lantern pillars, one collapsed pillar, a north
+/// lintel beam, and a central loot chest.
+pub fn build_ember_shrine() -> schematic.Schematic fails { schematic.SchemError } {
+    let s: schematic.Schematic = schematic.Schematic.new(SHRINE_WIDTH, SHRINE_HEIGHT, SHRINE_LENGTH)?
+    s.data_version = SHRINE_DATA_VERSION
+    let brick: u16 = schematic.Schematic.intern_state(mut s, SHRINE_BLOCK_BRICK)?
+    let mossy: u16 = schematic.Schematic.intern_state(mut s, SHRINE_BLOCK_MOSSY)?
+    let ember: u16 = schematic.Schematic.intern_state(mut s, SHRINE_BLOCK_EMBER)?
+    let lantern: u16 = schematic.Schematic.intern_state(mut s, SHRINE_BLOCK_LANTERN)?
+    let chest: u16 = schematic.Schematic.intern_state(mut s, SHRINE_BLOCK_CHEST)?
+
+    let z: u16 = 0u16
+    while z < SHRINE_LENGTH {
+        let x: u16 = 0u16
+        while x < SHRINE_WIDTH {
+            if !sh_is_ruined_floor_gap(x, z) {
+                let idx: u16 = sh_floor_palette_idx(x, z, brick, mossy, ember)
+                schematic.Schematic.set(mut s, x, 0u16, z, idx)
+            }
+            x += 1u16
+        }
+        z += 1u16
+    }
+
+    // Three intact lantern pillars and one broken SE pillar for asymmetric ruins.
+    sh_set_pillar(mut s, 1u16, 1u16, mossy, ember, lantern, true)
+    sh_set_pillar(mut s, 5u16, 1u16, brick, ember, lantern, true)
+    sh_set_pillar(mut s, 1u16, 5u16, mossy, ember, lantern, true)
+    sh_set_pillar(mut s, 5u16, 5u16, mossy, ember, lantern, false)
+
+    // Partial ruined lintel beam along the north side (z = 1, y = 3).
+    schematic.Schematic.set(mut s, 2u16, 3u16, 1u16, ember)
+    schematic.Schematic.set(mut s, 3u16, 3u16, 1u16, mossy)
+    schematic.Schematic.set(mut s, 4u16, 3u16, 1u16, ember)
+
+    // Central altar plinth and loot chest.
+    schematic.Schematic.set(mut s, 3u16, 1u16, 3u16, ember)
+    schematic.Schematic.set(mut s, 3u16, 2u16, 3u16, chest)
+    s
+}
+
+/// Decodes a `.schem` or `.nbt` buffer and rotates it clockwise by `rot_steps` quarter-turns.
+pub fn load_shrine_rotated(raw: [u8], rot_steps: i32) -> schematic.Schematic fails { schematic.SchemError } {
+    let base: schematic.Schematic = schematic.decode_schematic_auto(raw, SHRINE_MAX_VOXELS)?
+    schematic.Schematic.rotate_y(base, rot_steps)
+}
+
+/// Decodes a `.schem` or `.nbt` buffer and rotates it by `SHRINE_ROT_STEPS`.
+pub fn load_shrine(raw: [u8]) -> schematic.Schematic fails { schematic.SchemError } {
+    load_shrine_rotated(raw, SHRINE_ROT_STEPS)?
+}
+
+/// Maps every schematic palette entry to a runtime `u32` block state ID using `lantern_state`.
+pub fn map_shrine_palette_with(palette: [str], lantern_state: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(palette.len())
+    let i: u64 = 0u64
+    while i < palette.len() {
+        out.push(sh_map_state(palette[i], lantern_state))
+        i += 1u64
+    }
+    out
+}
+
+/// Maps every schematic palette entry to a runtime `u32` block state ID using `SHRINE_LANTERN_ID`.
+pub fn map_shrine_palette(palette: [str]) -> Vec<u32> {
+    map_shrine_palette_with(palette, SHRINE_LANTERN_ID)
+}
+
+/// Attaches a rotated Ember Shrine with configurable lantern state and spacing to `cfg`.
+pub fn attach_shrine_with(
+    mut cfg: worldgen.GenConfig,
+    schem: schematic.Schematic,
+    rot_steps: i32,
+    lantern_state: u32,
+    spacing_chunks: i32,
+    separation_chunks: i32,
+    salt: u64,
+) {
+    let rotated: schematic.Schematic = schematic.Schematic.rotate_y(schem, rot_steps)
+    let pmap: Vec<u32> = map_shrine_palette_with(rotated.palette.view_of(), lantern_state)
+    cfg.structures.push(worldgen.StructurePlacement {
+        schem: move rotated
+        palette_map: move pmap
+        spacing_chunks: spacing_chunks
+        separation_chunks: separation_chunks
+        biome_filter: -1i32
+        y_offset: 0i16
+        anchor_surface: true
+        skip_air: true
+        salt: salt
+    })
+}
+
+/// Decodes an Ember Shrine schematic and attaches it to `cfg` with default placement rules.
+pub fn attach_shrine(
+    mut cfg: worldgen.GenConfig,
+    raw: [u8],
+) fails { schematic.SchemError } {
+    let schem: schematic.Schematic = load_shrine(raw)?
+    let pmap: Vec<u32> = map_shrine_palette(schem.palette.view_of())
+    cfg.structures.push(worldgen.StructurePlacement {
+        schem: move schem
+        palette_map: move pmap
+        spacing_chunks: SHRINE_DEFAULT_SPACING
+        separation_chunks: SHRINE_DEFAULT_SEPARATION
+        biome_filter: -1i32
+        y_offset: 0i16
+        anchor_surface: true
+        skip_air: true
+        salt: SHRINE_DEFAULT_SALT
+    })
+}
+
+/// Records the shrine chest block-entity stamp at `(wx, wy, wz)`.
+pub fn stamp_shrine_chest(
+    mut work: worldgen.ChunkWork,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    nbt_off: u32,
+    nbt_len: u32,
+) {
+    work.block_entities.push(worldgen.BlockEntityStamp {
+        x: wx
+        y: wy
+        z: wz
+        clot_nbt_off: nbt_off
+        clot_nbt_len: nbt_len
+        state_pal: STATE_CHEST.to_u16()
+        pad: 0u16
+    })
+}
+
+/// Builds the deterministic loot table rolled when opening the shrine chest.
+pub fn shrine_loot_table() -> content.LootTable {
+    let table: content.LootTable = content.LootTable.new()
+    let entries: [content.LootEntry; 2] = [
+        content.LootEntry {
+            item_id: LOOT_EMBER_INGOT
+            weight: 3u32
+            min_count: 1u32
+            max_count: 4u32
+            flags: 0u32
+            chance_bps: content.LOOT_CHANCE_ALWAYS
+        },
+        content.LootEntry {
+            item_id: LOOT_EMBERITE_ORE
+            weight: 5u32
+            min_count: 2u32
+            max_count: 6u32
+            flags: 0u32
+            chance_bps: content.LOOT_CHANCE_ALWAYS
+        },
+    ]
+    content.LootTable.add_pool(mut table, 2u32, 3u32, 0.0f32, entries)
+    table
+}
+
+/// Rolls `table` deterministically for a shrine chest using `seed`.
+pub fn roll_shrine_loot(
+    table: content.LootTable,
+    seed: u64,
+    mut out_ids: [u32],
+    mut out_counts: [u32],
+) -> u32 {
+    content.roll_loot(table, seed, 0u8, false, 0.0f32, 0.0f32, mut out_ids, mut out_counts)
+}
+
+/// Encodes `schem` as uncompressed Sponge v2 `.schem` NBT bytes.
+pub fn encode_shrine_sponge(schem: schematic.Schematic) -> Vec<u8> {
+    schematic.encode_sponge_v2(schem)
+}
+
+/// Encodes `schem` as Sponge v2 wrapped in an authenticated `save` blob frame.
+pub fn encode_shrine_blob(schem: schematic.Schematic, compress: bool) -> Vec<u8> {
+    let sponge: Vec<u8> = schematic.encode_sponge_v2(schem)
+    save.encode_blob(SHRINE_SCHEMA_HASH, SHRINE_SCHEMA_VERSION, sponge.view_of(), compress)
+}
+
+/// Verifies a `save` blob frame's header, schema, version, and integrity,
+/// returning the raw Sponge v2 payload bytes.
+pub fn decode_shrine_sponge_payload(raw: [u8]) -> Vec<u8> fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, SHRINE_MAX_BLOB_BYTES)?
+    if blob.schema_hash != SHRINE_SCHEMA_HASH {
+        fail save.SaveError.BadHeader
+    }
+    if blob.schema_version != SHRINE_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    blob.payload
+}
+
+/// Error returned when decoding a persisted shrine `save` blob fails.
+@derive(Copy, Eq)
+pub enum ShrineBlobError {
+    /// Outer `save` envelope failed framing, checksum, schema, or version validation.
+    Save(save.SaveError)
+    /// Inner Sponge v2 payload failed schematic validation or exceeded `SHRINE_MAX_VOXELS`.
+    Schem(schematic.SchemError)
+}
+
+/// Decodes and verifies a shrine previously persisted with `encode_shrine_blob`.
+pub fn decode_shrine_blob(raw: [u8]) -> schematic.Schematic fails { ShrineBlobError } {
+    let blob_res: Result<Vec<u8>, save.SaveError> = try decode_shrine_sponge_payload(raw)
+    let payload: Vec<u8> = match blob_res {
+        .Ok(bytes) => bytes
+        .Err(err) => fail ShrineBlobError.Save(err)
+    }
+    let schem_res: Result<schematic.Schematic, schematic.SchemError> = try schematic.decode_sponge(
+        payload.view_of(),
+        SHRINE_MAX_VOXELS,
+    )
+    match schem_res {
+        .Ok(schem) => schem
+        .Err(err) => fail ShrineBlobError.Schem(err)
+    }
+}
