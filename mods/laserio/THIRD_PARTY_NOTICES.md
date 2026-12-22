@@ -4,8 +4,15 @@ This package is an **unofficial, clean-room Marrow port** inspired by **LaserIO*
 (`Direwolf20-MC/LaserIO`). It is not endorsed by or affiliated with Direwolf20,
 ErrorMikey, or Direwolf20-MC.
 
+See `LICENSE` in this folder for the preserved upstream MIT license text alongside
+Marrow's clean-room code notice (repository root `LICENSE`).
+
 ## Upstream Pinned References
 
+- Repository: `https://github.com/Direwolf20-MC/LaserIO`
+- Audited `1.21.1` release JAR: `laserio-1.9.11.jar` (`META-INF/neoforge.mods.toml`:
+  `license="MIT (https://github.com/Direwolf20-MC/LaserIO/blob/main/LICENSE.txt)"`,
+  `modId="laserio"`, `version="1.9.11"`)
 - Branch `main`: commit `4d278a6351a434d343fbf70d942baeeaf2607536` (`v1.9.11`,
   `2024-09-16`, Minecraft `1.21.1`)
 - Branch `26.1`: commit `3ec81b9e2ee88ba779144fa45ea249b7d54aeb70` (`v1.10.2`,

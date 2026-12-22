@@ -111,6 +111,9 @@ priv const LHK_PLAYER_INV_SLOTS: u16 = 36u16
 priv const LHK_EV_FLAG_SNEAKING: u32 = 1u32 << 0u32
 priv const LHK_EV_FLAG_OFFHAND: u32 = 1u32 << 1u32
 priv const LHK_EV_FLAG_COPY_NODE: u32 = 1u32 << 2u32
+// Read only on HOOK_BLOCK_BREAK (LHK_EV_FLAG_COPY_NODE is read only on HOOK_ITEM_ACTION);
+// matches mods/refinedstorage/hooks.blood RHK_EV_FLAG_CREATIVE (4u32).
+priv const LHK_EV_FLAG_CREATIVE: u32 = 1u32 << 2u32
 priv const LHK_POS_XZ_MIN: i32 = -33_554_432i32
 priv const LHK_POS_XZ_MAX: i32 = 33_554_431i32
 priv const LHK_POS_Y_MIN: i32 = -2048i32
@@ -5674,6 +5677,20 @@ priv fn lhk_apply_block_place(
     st.events_processed += 1u64
 }
 
+priv fn lhk_drops_has_contents(drops: RemovedNodeDrops) -> bool {
+    if drops.cards.len() > 0u64 {
+        return true
+    }
+    let f: u64 = 0u64
+    while f < FACE_COUNT {
+        if clamp_node_oc(drops.face_overclockers[f]) > 0u8 {
+            return true
+        }
+        f += 1u64
+    }
+    false
+}
+
 priv fn lhk_apply_block_break(
     mut st: LaserLiveState,
     pid: u32,
@@ -5682,6 +5699,8 @@ priv fn lhk_apply_block_break(
     y: i32,
     z: i32,
     block_hash: u64,
+    creative: bool,
+    is_live_event: bool,
 ) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if block_hash == 0u64 || laserio_block_kind_from_hash(block_hash).is_some() {
         let target_node: Option<u32> = if lhk_event_pos_in_bounds(x, y, z) {
@@ -5706,26 +5725,36 @@ priv fn lhk_apply_block_break(
         if evict_open {
             lhk_sync_active_session_to_world(mut st)
         }
-        if target_node is .Some(nid) {
-            if !can_encode_node_drops(st.world, nid, st.meta) {
-                marrow.Core.log(
-                    marrow.LogLevel.Warn,
-                    "LASERIO_MCP1_TABLE_FULL: keeping node ${nid} at (${dim}, ${x}, ${y}, ${z}) intact; component intern table is full",
-                )
-                st.events_processed += 1u64
-                return
-            }
-        }
-        if evict_open {
-            lhk_close_screen_live(mut st)
+        if !creative {
             if target_node is .Some(nid) {
                 if !can_encode_node_drops(st.world, nid, st.meta) {
                     marrow.Core.log(
                         marrow.LogLevel.Warn,
-                        "LASERIO_MCP1_TABLE_FULL: keeping node ${nid} at (${dim}, ${x}, ${y}, ${z}) intact after screen flush; component intern table is full",
+                        "LASERIO_MCP1_TABLE_FULL: keeping node ${nid} at (${dim}, ${x}, ${y}, ${z}) intact; component intern table is full",
                     )
+                    if is_live_event {
+                        marrow.Core.cancel_event()
+                    }
                     st.events_processed += 1u64
                     return
+                }
+            }
+        }
+        if evict_open {
+            lhk_close_screen_live(mut st)
+            if !creative {
+                if target_node is .Some(nid) {
+                    if !can_encode_node_drops(st.world, nid, st.meta) {
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "LASERIO_MCP1_TABLE_FULL: keeping node ${nid} at (${dim}, ${x}, ${y}, ${z}) intact after screen flush; component intern table is full",
+                        )
+                        if is_live_event {
+                            marrow.Core.cancel_event()
+                        }
+                        st.events_processed += 1u64
+                        return
+                    }
                 }
             }
         }
@@ -5737,7 +5766,17 @@ priv fn lhk_apply_block_break(
             }
             lhk_portbus_unregister_at(mut st, dim, x, y, z)
             lhk_redstone_set(dim, x, y, z, 0u8)
-            lhk_spawn_removed_drops(mut st, dim, x, y, z, drops)
+            // Vanilla block loot tables own the bare self-block drop (1x Survival, 0x Creative).
+            // Only spawn LaserIO-owned internal contents (installed cards and node overclockers)
+            // by clearing block_kind, and suppress all drops when breaking in Creative mode.
+            if !creative && lhk_drops_has_contents(drops) {
+                let content_drops: RemovedNodeDrops = RemovedNodeDrops {
+                    block_kind: 0u8,
+                    cards: move drops.cards,
+                    face_overclockers: drops.face_overclockers,
+                }
+                lhk_spawn_removed_drops(mut st, dim, x, y, z, content_drops)
+            }
             marrow.Save.mark_dirty()
             marrow.WorldWrite.mark_section_dirty(
                 dim,
@@ -6052,11 +6091,13 @@ pub fn on_block_place() needs {
 /// Hook entrypoint for `HOOK_BLOCK_BREAK`: reads `marrow.Core.event_context()` directly
 /// when `hook_id != 0`, falling back to queued `LASER_EV_CHANNEL_BLOCK_BREAK` mailbox
 /// records only when `hook_id == 0`. Removes broken LaserIO blocks, evicts open sessions,
-/// preflights `ComponentInternTable` capacity via `can_encode_node_drops` (logging
-/// `LASERIO_MCP1_TABLE_FULL` and keeping the node intact when full), spawns lossless
-/// `MCP1`-encoded drops via `encode_removed_node_drops_checked` and `WorldWrite.drop_item`
-/// (queueing stacks for retry when `drop_item` returns `ENTITY_NULL`), and marks the chunk
-/// section and `Save` dirty.
+/// preflights `ComponentInternTable` capacity via `can_encode_node_drops` when not in
+/// Creative mode (logging `LASERIO_MCP1_TABLE_FULL`, cancelling the live break event, and
+/// keeping the node intact when full), spawns lossless `MCP1`-encoded internal content drops
+/// (installed cards and node overclockers, omitting the bare self-block drop already owned by
+/// vanilla block loot tables, and suppressing all drops when `LHK_EV_FLAG_CREATIVE` is set)
+/// via `encode_removed_node_drops_checked` and `WorldWrite.drop_item` (queueing stacks for
+/// retry when `drop_item` returns `ENTITY_NULL`), and marks the chunk section and `Save` dirty.
 pub fn on_block_break() needs {
     marrow.Core,
     marrow.WorldRead,
@@ -6072,7 +6113,18 @@ pub fn on_block_break() needs {
             let _tick: u64 = marrow.Core.tick()
             let ev: marrow.EventContext = marrow.Core.event_context()
             if ev.hook_id != 0u16 {
-                lhk_apply_block_break(mut st, ev.player_id, ev.dim, ev.x, ev.y, ev.z, ev.block_hash)
+                let creative: bool = (ev.flags & LHK_EV_FLAG_CREATIVE) != 0u32
+                lhk_apply_block_break(
+                    mut st,
+                    ev.player_id,
+                    ev.dim,
+                    ev.x,
+                    ev.y,
+                    ev.z,
+                    ev.block_hash,
+                    creative,
+                    true,
+                )
                 return
             }
             let ch: u64 = marrow.channel_hash(LASER_EV_CHANNEL_BLOCK_BREAK)
@@ -6086,7 +6138,7 @@ pub fn on_block_break() needs {
                 if n >= LASER_EV_BLOCK_BREAK_BYTES && n <= buf.len() {
                     if decode_block_break_event(buf[0u64..n]) is .Some(msg) {
                         let pid: u32 = if msg.player_id != 0u32 { msg.player_id } else { sender_id }
-                        lhk_apply_block_break(mut st, pid, msg.dim, msg.x, msg.y, msg.z, 0u64)
+                        lhk_apply_block_break(mut st, pid, msg.dim, msg.x, msg.y, msg.z, 0u64, false, false)
                     }
                 }
                 processed += 1u64
@@ -6259,16 +6311,20 @@ pub fn on_item_action() needs {
     }
 }
 
-/// Hook entrypoint for `HOOK_CHUNK_LOAD`: drains `LASER_EV_CHANNEL_CHUNK_LOAD` events and
-/// wakes all LaserIO blocks inside each loaded chunk via `LaserWorld.set_chunk_loaded`.
-pub fn on_chunk_load() needs { marrow.Core, marrow.Net, marrow.Save } {
+priv fn lhk_apply_chunk_hook(channel_name: str, loaded: bool) needs { marrow.Core, marrow.Net, marrow.Save } {
     match lhk_acquire_live_state() {
         .Busy => {}
         .Ready { handle, persisted, state } => {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
             let _tick: u64 = marrow.Core.tick()
-            let ch: u64 = marrow.channel_hash(LASER_EV_CHANNEL_CHUNK_LOAD)
+            let ev: marrow.EventContext = marrow.Core.event_context()
+            if ev.hook_id != 0u16 {
+                LaserWorld.set_chunk_loaded(mut st.world, ev.dim, ev.cx, ev.cz, loaded)
+                st.events_processed += 1u64
+                return
+            }
+            let ch: u64 = marrow.channel_hash(channel_name)
             let buf: [u8; 16] = [0u8; 16]
             let processed: u64 = 0u64
             while processed < LHK_MAX_EVENTS_PER_HOOK {
@@ -6276,8 +6332,8 @@ pub fn on_chunk_load() needs { marrow.Core, marrow.Net, marrow.Save } {
                     break
                 }
                 if n_u32.to_u64() >= LASER_EV_CHUNK_BYTES {
-                    if decode_chunk_event(buf[0u64..LASER_EV_CHUNK_BYTES]) is .Some(ev) {
-                        LaserWorld.set_chunk_loaded(mut st.world, ev.dim, ev.cx, ev.cz, true)
+                    if decode_chunk_event(buf[0u64..LASER_EV_CHUNK_BYTES]) is .Some(msg) {
+                        LaserWorld.set_chunk_loaded(mut st.world, msg.dim, msg.cx, msg.cz, loaded)
                         st.events_processed += 1u64
                     }
                 }
@@ -6287,32 +6343,20 @@ pub fn on_chunk_load() needs { marrow.Core, marrow.Net, marrow.Save } {
     }
 }
 
-/// Hook entrypoint for `HOOK_CHUNK_UNLOAD`: drains `LASER_EV_CHANNEL_CHUNK_UNLOAD` events
-/// and sleeps all LaserIO blocks inside each unloaded chunk while preserving links.
+/// Hook entrypoint for `HOOK_CHUNK_LOAD`: reads `marrow.Core.event_context()` directly
+/// when `hook_id != 0`, falling back to queued `LASER_EV_CHANNEL_CHUNK_LOAD` mailbox
+/// records only when `hook_id == 0`. Wakes all LaserIO blocks inside each loaded chunk
+/// via `LaserWorld.set_chunk_loaded`.
+pub fn on_chunk_load() needs { marrow.Core, marrow.Net, marrow.Save } {
+    lhk_apply_chunk_hook(LASER_EV_CHANNEL_CHUNK_LOAD, true)
+}
+
+/// Hook entrypoint for `HOOK_CHUNK_UNLOAD`: reads `marrow.Core.event_context()` directly
+/// when `hook_id != 0`, falling back to queued `LASER_EV_CHANNEL_CHUNK_UNLOAD` mailbox
+/// records only when `hook_id == 0`. Sleeps all LaserIO blocks inside each unloaded chunk
+/// while preserving links via `LaserWorld.set_chunk_loaded`.
 pub fn on_chunk_unload() needs { marrow.Core, marrow.Net, marrow.Save } {
-    match lhk_acquire_live_state() {
-        .Busy => {}
-        .Ready { handle, persisted, state } => {
-            let st: LaserLiveState = move state
-            defer lhk_release_live_state(handle, persisted, move st)
-            let _tick: u64 = marrow.Core.tick()
-            let ch: u64 = marrow.channel_hash(LASER_EV_CHANNEL_CHUNK_UNLOAD)
-            let buf: [u8; 16] = [0u8; 16]
-            let processed: u64 = 0u64
-            while processed < LHK_MAX_EVENTS_PER_HOOK {
-                let .Some((_, n_u32)) = marrow.Net.recv(ch, mut buf) else {
-                    break
-                }
-                if n_u32.to_u64() >= LASER_EV_CHUNK_BYTES {
-                    if decode_chunk_event(buf[0u64..LASER_EV_CHUNK_BYTES]) is .Some(ev) {
-                        LaserWorld.set_chunk_loaded(mut st.world, ev.dim, ev.cx, ev.cz, false)
-                        st.events_processed += 1u64
-                    }
-                }
-                processed += 1u64
-            }
-        }
-    }
+    lhk_apply_chunk_hook(LASER_EV_CHANNEL_CHUNK_UNLOAD, false)
 }
 
 /// Hook entrypoint for `HOOK_WORLD_LOAD`: unregisters tracked `PortBus` endpoints, releases

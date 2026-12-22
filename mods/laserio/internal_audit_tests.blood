@@ -3429,3 +3429,354 @@ test "lia_world_helpers_preserve_inline_metadata_and_validate_refs" {
         on_shutdown()
     }
 }
+
+priv const LIA_HOOK_BLOCK_PLACE: u16 = 20u16
+priv const LIA_HOOK_BLOCK_BREAK: u16 = 21u16
+priv const LIA_HOOK_CHUNK_LOAD: u16 = 23u16
+priv const LIA_HOOK_CHUNK_UNLOAD: u16 = 24u16
+
+priv fn lia_is_wrench_bound(pid: u32) -> bool needs { marrow.Save } {
+    match lhk_acquire_live_state() {
+        .Ready { handle, persisted, state } => {
+            let st: LaserLiveState = move state
+            let bound: bool = lhk_take_wrench(mut st.wrenches, pid).has_bound
+            lhk_release_live_state(handle, persisted, move st)
+            bound
+        }
+        .Busy => false,
+    }
+}
+
+priv fn lia_make_chunk_ev(hook_id: u16, dim: i32, cx: i32, cz: i32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = hook_id
+    ev.dim = dim
+    ev.cx = cx
+    ev.cz = cz
+    ev
+}
+
+priv fn lia_sum_sim_drops(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item_name: str) -> i64 {
+    let base_bits: u64 = canonical_key_to_resource(canonical_item_key(LASERIO_NS, item_name), 0u32).bits
+    std.sync.Shared.with_mutex<marrow.SimState, i64>(s, |mut st: marrow.SimState| -> i64 {
+        let total: i64 = 0i64
+        let i: u64 = 0u64
+        while i < st.dropped_items.len() {
+            let d: marrow.DroppedItem = st.dropped_items[i]
+            if resource.key_base(d.stack.key).bits == base_bits {
+                total += d.stack.amount
+            }
+            i += 1u64
+        }
+        total
+    })
+}
+
+priv fn lia_clear_sim_drops(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| -> () {
+        st.dropped_items.clear()
+    })
+}
+
+priv fn lia_sim_drop_len(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+        st.dropped_items.len()
+    })
+}
+
+priv fn lia_set_face_oc(node_id: u32, face: u8, count: u8) -> bool needs { marrow.Save } {
+    match lhk_acquire_live_state() {
+        .Ready { handle, persisted, state } => {
+            let st: LaserLiveState = move state
+            let ok: bool = LaserWorld.set_face_overclockers(mut st.world, node_id, face, count)
+            lhk_release_live_state(handle, persisted, move st)
+            ok
+        }
+        .Busy => false,
+    }
+}
+
+test "lia_chunk_hooks_read_event_context_and_gate_mailbox_fallback" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 41u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let h_adv: u64 = mod_block_hash(BLK_LASER_CONNECTOR_ADV)
+    let h_node: u64 = mod_block_hash(BLK_LASER_NODE)
+    let h_wrench: u64 = mod_item_hash(ITEM_LASER_WRENCH)
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // Place nodes across positive, negative, and cross-dimension chunks:
+    // ow_neg: dim 0, (-20, 64, 52) -> chunk (-2, 3)
+    // ow_other: dim 0, (4, 64, 4) -> chunk (0, 0)
+    // ne_neg: dim -1, (80, 64, -50) -> chunk (5, -4)
+    let mut_place: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_PLACE, pid, 0i32, -20i32, 64i32, 52i32, graph.DIR_UP, 0u32, 0u64)
+    mut_place.block_hash = h_adv
+    marrow.sim_set_event_context(sim, mut_place)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+
+    mut_place.dim = 0i32
+    mut_place.x = 4i32
+    mut_place.z = 4i32
+    mut_place.block_hash = h_node
+    marrow.sim_set_event_context(sim, mut_place)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+
+    mut_place.dim = -1i32
+    mut_place.x = 80i32
+    mut_place.z = -50i32
+    mut_place.block_hash = h_adv
+    marrow.sim_set_event_context(sim, mut_place)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+
+    // Pair ow_neg and ne_neg with the wrench to verify links survive chunk unload/reload.
+    let ev_bind: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_INTERACT, pid, 0i32, -20i32, 64i32, 52i32, graph.DIR_UP, LIA_FLAG_SNEAKING, h_wrench)
+    marrow.sim_set_event_context(sim, ev_bind)
+    provide { marrow.SimHostV2(sim) } { on_block_interact() }
+    let ev_link: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_INTERACT, pid, -1i32, 80i32, 64i32, -50i32, graph.DIR_UP, 0u32, h_wrench)
+    marrow.sim_set_event_context(sim, ev_link)
+    provide { marrow.SimHostV2(sim) } { on_block_interact() }
+
+    let nid_ow_neg: u32 = NODE_NONE
+    let nid_ow_other: u32 = NODE_NONE
+    let nid_ne_neg: u32 = NODE_NONE
+    provide { marrow.SimHostV2(sim) } {
+        nid_ow_neg = live_state_node_at(0i32, -20i32, 64i32, 52i32) ?? NODE_NONE
+        nid_ow_other = live_state_node_at(0i32, 4i32, 64i32, 4i32) ?? NODE_NONE
+        nid_ne_neg = live_state_node_at(-1i32, 80i32, 64i32, -50i32) ?? NODE_NONE
+        assert nid_ow_neg != NODE_NONE && nid_ow_other != NODE_NONE && nid_ne_neg != NODE_NONE
+        assert live_state_is_node_loaded(nid_ow_neg)
+        assert live_state_is_node_loaded(nid_ow_other)
+        assert live_state_is_node_loaded(nid_ne_neg)
+        assert live_state_snapshot().link_count == 1u32
+    }
+
+    // Queue a mailbox chunk-unload for ow_other (0, 0, 0); it must be ignored while hook_id != 0.
+    let ch_un: u64 = marrow.channel_hash(LASER_EV_CHANNEL_CHUNK_UNLOAD)
+    let ch_ld: u64 = marrow.channel_hash(LASER_EV_CHANNEL_CHUNK_LOAD)
+    marrow.sim_push_packet(sim, ch_un, 0u32, encode_chunk_event(LaserChunkEvent { dim: 0i32, cx: 0i32, cz: 0i32 }))
+
+    // Unload Overworld chunk (-2, 3) via live EventContext.
+    marrow.sim_set_event_context(sim, lia_make_chunk_ev(LIA_HOOK_CHUNK_UNLOAD, 0i32, -2i32, 3i32))
+    provide { marrow.SimHostV2(sim) } {
+        let before_ev: u64 = live_state_snapshot().events_processed
+        on_chunk_unload()
+        assert live_state_snapshot().events_processed == before_ev + 1u64
+        assert !live_state_is_node_loaded(nid_ow_neg)
+        assert live_state_is_node_loaded(nid_ow_other)
+        assert live_state_is_node_loaded(nid_ne_neg)
+        assert live_state_snapshot().link_count == 1u32
+    }
+
+    // Unload same (cx, cz) in Nether and verify it does not wake/touch Overworld; then unload Nether (5, -4).
+    marrow.sim_set_event_context(sim, lia_make_chunk_ev(LIA_HOOK_CHUNK_LOAD, -1i32, -2i32, 3i32))
+    provide { marrow.SimHostV2(sim) } {
+        on_chunk_load()
+        assert !live_state_is_node_loaded(nid_ow_neg)
+    }
+    marrow.sim_set_event_context(sim, lia_make_chunk_ev(LIA_HOOK_CHUNK_UNLOAD, -1i32, 5i32, -4i32))
+    provide { marrow.SimHostV2(sim) } {
+        on_chunk_unload()
+        assert !live_state_is_node_loaded(nid_ne_neg)
+        assert live_state_is_node_loaded(nid_ow_other)
+        assert live_state_snapshot().link_count == 1u32
+    }
+
+    // Reload both via EventContext while queueing a mailbox load for ow_other.
+    marrow.sim_set_event_context(sim, lia_make_chunk_ev(LIA_HOOK_CHUNK_LOAD, 0i32, -2i32, 3i32))
+    provide { marrow.SimHostV2(sim) } { on_chunk_load() }
+    marrow.sim_set_event_context(sim, lia_make_chunk_ev(LIA_HOOK_CHUNK_LOAD, -1i32, 5i32, -4i32))
+    provide { marrow.SimHostV2(sim) } {
+        on_chunk_load()
+        assert live_state_is_node_loaded(nid_ow_neg)
+        assert live_state_is_node_loaded(nid_ne_neg)
+        assert live_state_snapshot().link_count == 1u32
+    }
+
+    // Clear EventContext (hook_id == 0): the earlier queued mailbox unload for ow_other now runs.
+    marrow.sim_set_event_context(sim, marrow.event_context_empty())
+    provide { marrow.SimHostV2(sim) } {
+        on_chunk_unload()
+        assert !live_state_is_node_loaded(nid_ow_other)
+    }
+    marrow.sim_push_packet(sim, ch_ld, 0u32, encode_chunk_event(LaserChunkEvent { dim: 0i32, cx: 0i32, cz: 0i32 }))
+    provide { marrow.SimHostV2(sim) } {
+        on_chunk_load()
+        assert live_state_is_node_loaded(nid_ow_other)
+        reset_live_state()
+    }
+}
+
+test "lia_block_break_dedups_self_block_and_guards_creative_and_meta_full" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 42u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let h_node: u64 = mod_block_hash(BLK_LASER_NODE)
+    let h_conn: u64 = mod_block_hash(BLK_LASER_CONNECTOR)
+    let h_adv: u64 = mod_block_hash(BLK_LASER_CONNECTOR_ADV)
+    let h_wrench: u64 = mod_item_hash(ITEM_LASER_WRENCH)
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // 1. Survival break of empty laser_node, laser_connector, and laser_connector_advanced
+    // emits 0 mod drops (vanilla block loot tables own the bare self-block drop).
+    let ev_p: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_PLACE, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_UP, 0u32, 0u64)
+    ev_p.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+    ev_p.x = 2i32
+    ev_p.block_hash = h_conn
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+    ev_p.x = 4i32
+    ev_p.block_hash = h_adv
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+
+    let ev_b: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_BREAK, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_UP, 0u32, 0u64)
+    ev_b.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } { on_block_break() }
+    ev_b.x = 2i32
+    ev_b.block_hash = h_conn
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } { on_block_break() }
+    ev_b.x = 4i32
+    ev_b.block_hash = h_adv
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_break()
+        assert live_state_snapshot().node_count == 0u32
+    }
+    assert lia_sim_drop_len(sim) == 0u64
+    assert lia_sum_sim_drops(sim, "laser_node") == 0i64
+    assert lia_sum_sim_drops(sim, "laser_connector") == 0i64
+    assert lia_sum_sim_drops(sim, "laser_connector_advanced") == 0i64
+
+    // 2. Survival break of configured node drops only internal contents (cards + overclockers),
+    // never a duplicate laser_node block.
+    ev_p.x = 10i32
+    ev_p.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+    ev_p.x = 12i32
+    ev_p.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+    provide { marrow.SimHostV2(sim) } {
+        let .Some(nid_s) = live_state_node_at(0i32, 10i32, 64i32, 0i32) else { assert false; return }
+        let c: CardConfig = CardConfig.new(CARD_ITEM)
+        c.mode = MODE_EXTRACT
+        c.channel = 6u8
+        assert live_state_set_card(nid_s, graph.DIR_NORTH, 0u64, c)
+        assert lia_set_face_oc(nid_s, graph.DIR_EAST, 4u8)
+
+        // Mailbox path on empty node at (12, 64, 0) must also emit 0 self-block drops.
+        let .Some(nid_m) = live_state_node_at(0i32, 12i32, 64i32, 0i32) else { assert false; return }
+        let ce: CardConfig = CardConfig.new(CARD_ENERGY)
+        assert live_state_set_card(nid_m, graph.DIR_DOWN, 0u64, ce)
+    }
+    ev_b.x = 10i32
+    ev_b.flags = 0u32
+    ev_b.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } { on_block_break() }
+    assert lia_sum_sim_drops(sim, "laser_node") == 0i64
+    assert lia_sum_sim_drops(sim, "card_item") == 1i64
+    assert lia_sum_sim_drops(sim, "overclocker_node") == 4i64
+
+    // Mailbox fallback (hook_id == 0) also omits self-block drop and drops only installed card.
+    lia_clear_sim_drops(sim)
+    let ch_brk: u64 = marrow.channel_hash(LASER_EV_CHANNEL_BLOCK_BREAK)
+    marrow.sim_push_packet(sim, ch_brk, pid, encode_block_break_event(LaserBlockBreakEvent {
+        player_id: pid, dim: 0i32, x: 12i32, y: 64i32, z: 0i32,
+    }))
+    marrow.sim_set_event_context(sim, marrow.event_context_empty())
+    provide { marrow.SimHostV2(sim) } { on_block_break() }
+    assert lia_sum_sim_drops(sim, "laser_node") == 0i64
+    assert lia_sum_sim_drops(sim, "card_energy") == 1i64
+
+    // 3. Survival break with full MCP1 intern table cancels the live event and keeps the node intact;
+    // Creative break (LHK_EV_FLAG_CREATIVE) bypasses encoding, drops 0 items, and removes the node
+    // along with evicting its open screen and clearing stale wrench bindings.
+    lia_clear_sim_drops(sim)
+    ev_p.x = 20i32
+    ev_p.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+    provide { marrow.SimHostV2(sim) } {
+        let .Some(nid_c) = live_state_node_at(0i32, 20i32, 64i32, 0i32) else { assert false; return }
+        let c1: CardConfig = CardConfig.new(CARD_FLUID)
+        c1.mode = MODE_EXTRACT
+        c1.channel = 13u8
+        assert live_state_set_card(nid_c, graph.DIR_UP, 0u64, c1)
+        assert lia_set_face_oc(nid_c, graph.DIR_UP, 3u8)
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                st.meta = component.ComponentInternTable.with_limits(0u64, 0u64)
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+    }
+    // Bind wrench and open node screen on (20, 64, 0).
+    let ev_w: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_INTERACT, pid, 0i32, 20i32, 64i32, 0i32, graph.DIR_UP, LIA_FLAG_SNEAKING, h_wrench)
+    marrow.sim_set_event_context(sim, ev_w)
+    provide { marrow.SimHostV2(sim) } { on_block_interact() }
+    let ev_open: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_INTERACT, pid, 0i32, 20i32, 64i32, 0i32, graph.DIR_UP, 0u32, 0u64)
+    marrow.sim_set_event_context(sim, ev_open)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_interact()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NODE
+    }
+
+    // Survival break fails closed and calls Core.cancel_event().
+    marrow.sim_set_event_cancelled(sim, false)
+    ev_b.x = 20i32
+    ev_b.flags = 0u32
+    ev_b.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_break()
+        assert live_state_node_at(0i32, 20i32, 64i32, 0i32).is_some()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NODE
+    }
+    assert marrow.sim_event_cancelled(sim)
+    assert lia_sim_drop_len(sim) == 0u64
+
+    // Creative break removes the node, evicts the screen, drops 0 items, and does not cancel.
+    marrow.sim_set_event_cancelled(sim, false)
+    ev_b.flags = LHK_EV_FLAG_CREATIVE
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_break()
+        assert live_state_node_at(0i32, 20i32, 64i32, 0i32).is_none()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NONE
+        assert !lia_is_wrench_bound(pid)
+        reset_live_state()
+    }
+    assert !marrow.sim_event_cancelled(sim)
+    assert lia_sim_drop_len(sim) == 0u64
+
+    // 4. Existing pub encode_removed_node_drops_checked contract remains unchanged (includes block_kind).
+    let d: RemovedNodeDrops = RemovedNodeDrops {
+        block_kind: BLK_LASER_NODE.to_u8(),
+        cards: Vec.new<CardConfig>(),
+        face_overclockers: [0u8; 6],
+    }
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let fp: FilterPool = FilterPool.new()
+    let .Some(encoded) = encode_removed_node_drops_checked(d, fp, mut meta) else { assert false; return }
+    assert encoded.len() == 1u64 && encoded[0u64].item_hash == h_node
+}
