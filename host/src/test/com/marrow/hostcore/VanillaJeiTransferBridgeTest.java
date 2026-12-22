@@ -94,6 +94,9 @@ public final class VanillaJeiTransferBridgeTest {
         run("utilityWireCodecJut2", new TestBody() {
             @Override public void run() { testUtilityWireCodecJut2(); }
         });
+        run("utilityJut2TargetDispatchAndRejections", new TestBody() {
+            @Override public void run() { testUtilityJut2TargetDispatchAndRejections(); }
+        });
         run("gridTooLargeZeroMutation", new TestBody() {
             @Override public void run() { testGridTooLargeZeroMutation(); }
         });
@@ -443,6 +446,12 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(UtilityAction.GIVE_ITEM, req.action, "jut1 action");
         checkEq(ITEM_DIAMOND, req.itemHash, "jut1 itemHash");
         checkEq(16, req.count, "jut1 count");
+        checkEq(VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM, req.giveKind, "jut1 default giveKind");
+        checkEq(VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM, req.giveKind(), "jut1 default giveKind()");
+        checkEq(CheatGiveTarget.INVENTORY, req.giveTarget, "jut1 default giveTarget");
+        checkEq(CheatGiveTarget.INVENTORY, req.giveTarget(), "jut1 default giveTarget()");
+        checkEq(VanillaJeiTransferBridge.UTILITY_NO_HOTBAR_SLOT, req.giveHotbarSlot, "jut1 default hotbarSlot");
+        checkEq(VanillaJeiTransferBridge.UTILITY_NO_HOTBAR_SLOT, req.giveHotbarSlot(), "jut1 default hotbarSlot()");
 
         byte[] jup = new byte[36];
         Xxh64.putLe32(jup, 0, VanillaJeiTransferBridge.UTILITY_PKT_MAGIC);
@@ -663,6 +672,24 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(1, VanillaJeiTransferBridge.UTILITY_GIVE_EX_VERSION, "jut2 version constant");
         checkEq(32, VanillaJeiTransferBridge.UTILITY_GIVE_EX_BYTES, "jut2 length constant");
         checkEq(9, VanillaJeiTransferBridge.UTILITY_HOTBAR_SLOTS, "jut2 hotbar slots constant");
+        checkEq(-1, VanillaJeiTransferBridge.UTILITY_NO_HOTBAR_SLOT, "jut2 no-hotbar-slot sentinel");
+        checkEq(0, VanillaJeiTransferBridge.UTILITY_GIVE_TARGET_INVENTORY, "jut2 target inventory constant");
+        checkEq(1, VanillaJeiTransferBridge.UTILITY_GIVE_TARGET_CURSOR, "jut2 target cursor constant");
+        checkEq(2, VanillaJeiTransferBridge.UTILITY_GIVE_TARGET_HOTBAR_SLOT, "jut2 target hotbar constant");
+        checkEq(2, VanillaJeiTransferBridge.UTILITY_GIVE_TARGET_MAX, "jut2 target max constant");
+        checkEq(0, VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM, "jut2 kind item constant");
+        checkEq(1, VanillaJeiTransferBridge.UTILITY_GIVE_KIND_BLOCK, "jut2 kind block constant");
+        checkEq(2, VanillaJeiTransferBridge.UTILITY_GIVE_KIND_FLUID, "jut2 kind fluid constant");
+        checkEq(3, VanillaJeiTransferBridge.UTILITY_GIVE_KIND_CHEMICAL, "jut2 kind chemical constant");
+        checkEq(4, VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ENERGY, "jut2 kind energy constant");
+        checkEq(5, VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ENTITY, "jut2 kind entity constant");
+        checkEq(6, VanillaJeiTransferBridge.UTILITY_GIVE_KIND_BIOME, "jut2 kind biome constant");
+        checkEq(255, VanillaJeiTransferBridge.UTILITY_GIVE_KIND_MAX, "jut2 kind max constant");
+        check(!VanillaJeiTransferBridge.isValidGiveKind(-1), "isValidGiveKind rejects -1");
+        check(VanillaJeiTransferBridge.isValidGiveKind(0), "isValidGiveKind accepts 0");
+        check(VanillaJeiTransferBridge.isValidGiveKind(6), "isValidGiveKind accepts 6");
+        check(VanillaJeiTransferBridge.isValidGiveKind(255), "isValidGiveKind accepts 255");
+        check(!VanillaJeiTransferBridge.isValidGiveKind(256), "isValidGiveKind rejects 256");
 
         checkEq(CheatGiveTarget.INVENTORY, CheatGiveTarget.fromCode(0), "target 0");
         checkEq(CheatGiveTarget.MOUSE_PICKUP, CheatGiveTarget.fromCode(1), "target 1");
@@ -705,24 +732,46 @@ public final class VanillaJeiTransferBridgeTest {
         check(decCur.toString().contains("MOUSE_PICKUP"), "jut2 toString target");
         check(!decCur.equals(decInv), "jut2 distinct requests unequal");
 
-        // UtilityRequest.decodeJut2 and executeUtility gate parity.
+        // UtilityRequest.decodeJut2 preserves kind, target, and hotbarSlot, and does not fall back to inventory.
+        UtilityRequest projInv = UtilityRequest.decodeJut2(rawInv, 0, 32);
+        checkEq(255, projInv.giveKind, "jut2 inv decoded kind");
+        checkEq(CheatGiveTarget.INVENTORY, projInv.giveTarget, "jut2 inv decoded target");
+        checkEq(VanillaJeiTransferBridge.UTILITY_NO_HOTBAR_SLOT, projInv.giveHotbarSlot, "jut2 inv decoded hotbarSlot");
+        FakeUtilityOps opInv = new FakeUtilityOps(true, false);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
+            VanillaJeiTransferBridge.executeUtility(opInv, projInv, true).statusCode,
+            "jut2 inventory allowed for OP on basic ops");
+        checkEq(1, opInv.mutations, "jut2 inventory mutated once");
+
         UtilityRequest proj = UtilityRequest.decodeJut2(framed, 5, 32);
         checkEq(UtilityAction.GIVE_ITEM, proj.action, "jut2 projected action");
         checkEq(ITEM_DIAMOND, proj.itemHash, "jut2 projected itemHash");
         checkEq(1, proj.count, "jut2 projected count");
         checkEq(555, proj.metaId, "jut2 projected metaId");
+        checkEq(1, proj.giveKind, "jut2 projected kind");
+        checkEq(CheatGiveTarget.MOUSE_PICKUP, proj.giveTarget, "jut2 projected target");
+        checkEq(VanillaJeiTransferBridge.UTILITY_NO_HOTBAR_SLOT, proj.giveHotbarSlot, "jut2 projected hotbarSlot");
+        FakeUtilityOps survCur = new FakeUtilityOps(false, false);
         checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN,
-            VanillaJeiTransferBridge.executeUtility(new FakeUtilityOps(false, false), proj, true).statusCode,
+            VanillaJeiTransferBridge.executeUtility(survCur, proj, true).statusCode,
             "jut2 denied for non-OP survival");
-        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
-            VanillaJeiTransferBridge.executeUtility(new FakeUtilityOps(true, false), proj, true).statusCode,
-            "jut2 allowed for OP");
+        checkEq(0, survCur.mutations, "jut2 denied non-OP zero mutations");
+        FakeUtilityOps opBasicCur = new FakeUtilityOps(true, false);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE,
+            VanillaJeiTransferBridge.executeUtility(opBasicCur, proj, true).statusCode,
+            "jut2 cursor rejected on ops without cursor support");
+        checkEq(0, opBasicCur.mutations, "jut2 unsupported cursor zero inventory mutations");
 
         // HotbarSlot 0..8 and MAX_GIVE_COUNT boundary.
         for (int slot = 0; slot < 9; slot++) {
             int cnt = (slot == 8) ? VanillaJeiTransferBridge.MAX_GIVE_COUNT : (slot + 1);
             CheatGiveRequest hb = new CheatGiveRequest(slot, ITEM_STICK, slot * 17, cnt, CheatGiveTarget.HOTBAR_SLOT, slot);
-            checkEq(hb, CheatGiveRequest.decode(hb.encode()), "jut2 hotbar slot " + slot);
+            byte[] hbRaw = hb.encode();
+            checkEq(hb, CheatGiveRequest.decode(hbRaw), "jut2 hotbar slot " + slot);
+            UtilityRequest hbReq = UtilityRequest.decodeJut2(hbRaw, 0, 32);
+            checkEq(slot, hbReq.giveKind, "jut2 decodeJut2 hotbar kind " + slot);
+            checkEq(CheatGiveTarget.HOTBAR_SLOT, hbReq.giveTarget, "jut2 decodeJut2 hotbar target " + slot);
+            checkEq(slot, hbReq.giveHotbarSlot, "jut2 decodeJut2 hotbar slot " + slot);
         }
 
         // Null and slice-bounds rejections.
@@ -769,19 +818,24 @@ public final class VanillaJeiTransferBridgeTest {
             }
         }
 
-        // Invalid target tags and hotbar slots.
+        // Invalid target tags and hotbar slots (both CheatGiveRequest.decode and UtilityRequest.decodeJut2).
         for (int badTag : new int[] { 3, 0xFF }) {
             final byte[] bad = buildRawJut2(0x4A555432, 1, badTag, 0, 0, 0, ITEM_DIAMOND, 1L);
             expectIAE("jut2 target tag " + badTag, () -> CheatGiveRequest.decode(bad));
+            expectIAE("decodeJut2 target tag " + badTag, () -> UtilityRequest.decodeJut2(bad, 0, 32));
         }
-        expectIAE("jut2 inv nonzero slot", () -> CheatGiveRequest.decode(
-            buildRawJut2(0x4A555432, 1, 0, 1, 0, 0, ITEM_DIAMOND, 1L)));
-        expectIAE("jut2 cursor nonzero slot", () -> CheatGiveRequest.decode(
-            buildRawJut2(0x4A555432, 1, 1, 0xFF, 0, 0, ITEM_DIAMOND, 1L)));
-        expectIAE("jut2 hotbar slot 9", () -> CheatGiveRequest.decode(
-            buildRawJut2(0x4A555432, 1, 2, 9, 0, 0, ITEM_DIAMOND, 1L)));
-        expectIAE("jut2 hotbar slot 255", () -> CheatGiveRequest.decode(
-            buildRawJut2(0x4A555432, 1, 2, 0xFF, 0, 0, ITEM_DIAMOND, 1L)));
+        final byte[] invBadSlot = buildRawJut2(0x4A555432, 1, 0, 1, 0, 0, ITEM_DIAMOND, 1L);
+        final byte[] curBadSlot = buildRawJut2(0x4A555432, 1, 1, 0xFF, 0, 0, ITEM_DIAMOND, 1L);
+        final byte[] hbSlot9 = buildRawJut2(0x4A555432, 1, 2, 9, 0, 0, ITEM_DIAMOND, 1L);
+        final byte[] hbSlot255 = buildRawJut2(0x4A555432, 1, 2, 0xFF, 0, 0, ITEM_DIAMOND, 1L);
+        expectIAE("jut2 inv nonzero slot", () -> CheatGiveRequest.decode(invBadSlot));
+        expectIAE("decodeJut2 inv nonzero slot", () -> UtilityRequest.decodeJut2(invBadSlot, 0, 32));
+        expectIAE("jut2 cursor nonzero slot", () -> CheatGiveRequest.decode(curBadSlot));
+        expectIAE("decodeJut2 cursor nonzero slot", () -> UtilityRequest.decodeJut2(curBadSlot, 0, 32));
+        expectIAE("jut2 hotbar slot 9", () -> CheatGiveRequest.decode(hbSlot9));
+        expectIAE("decodeJut2 hotbar slot 9", () -> UtilityRequest.decodeJut2(hbSlot9, 0, 32));
+        expectIAE("jut2 hotbar slot 255", () -> CheatGiveRequest.decode(hbSlot255));
+        expectIAE("decodeJut2 hotbar slot 255", () -> UtilityRequest.decodeJut2(hbSlot255, 0, 32));
 
         // Zero key and invalid counts (including i64.MIN, 2305, and upper-32-bit overflow).
         checkEq(2304, VanillaJeiTransferBridge.MAX_GIVE_COUNT, "max give count is 36 * 64");
@@ -833,6 +887,170 @@ public final class VanillaJeiTransferBridgeTest {
         expectIAE("jut2 ctor inv slot 1", () -> new CheatGiveRequest(0, ITEM_DIAMOND, 0, 1, CheatGiveTarget.INVENTORY, 1));
         expectIAE("jut2 ctor hotbar -1", () -> new CheatGiveRequest(0, ITEM_DIAMOND, 0, 1, CheatGiveTarget.HOTBAR_SLOT, -1));
         expectIAE("jut2 ctor hotbar 9", () -> new CheatGiveRequest(0, ITEM_DIAMOND, 0, 1, CheatGiveTarget.HOTBAR_SLOT, 9));
+    }
+
+    private static void testUtilityJut2TargetDispatchAndRejections() {
+        // 1. INVENTORY target through TargetedUtilityOps preserves kind and touches only inventory.
+        byte[] invRaw = new CheatGiveRequest(
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_BLOCK,
+            ITEM_COBBLE, 42, 64, CheatGiveTarget.INVENTORY, 0
+        ).encode();
+        UtilityRequest invReq = UtilityRequest.decodeJut2(invRaw, 0, invRaw.length);
+        TargetedUtilityOps op = new TargetedUtilityOps(true, false);
+        UtilityResult invRes = VanillaJeiTransferBridge.executeUtility(op, invReq, true);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK, invRes.statusCode, "targeted inv ok");
+        checkEq(1, op.invCalls, "targeted inv call count");
+        checkEq(0, op.cursorCalls, "targeted inv zero cursor calls");
+        checkEq(0, op.hotbarCalls, "targeted inv zero hotbar calls");
+        checkEq(VanillaJeiTransferBridge.UTILITY_GIVE_KIND_BLOCK, op.lastKind, "targeted inv kind");
+        checkEq(ITEM_COBBLE, op.lastHash, "targeted inv hash");
+        checkEq(64, op.lastCount, "targeted inv count");
+        checkEq(42, op.lastMeta, "targeted inv meta");
+
+        // 2. CURSOR target (supported): routes strictly to giveToCursor, never giveItem.
+        byte[] curRaw = new CheatGiveRequest(
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM,
+            ITEM_DIAMOND, 19, 16, CheatGiveTarget.MOUSE_PICKUP, 0
+        ).encode();
+        UtilityRequest curReq = UtilityRequest.decodeJut2(curRaw, 0, curRaw.length);
+        TargetedUtilityOps opCur = new TargetedUtilityOps(true, false);
+        UtilityResult curRes = VanillaJeiTransferBridge.executeUtility(opCur, curReq, true);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK, curRes.statusCode, "targeted cursor ok");
+        checkEq(0, opCur.invCalls, "targeted cursor zero inv calls");
+        checkEq(1, opCur.cursorCalls, "targeted cursor call count");
+        checkEq(0, opCur.hotbarCalls, "targeted cursor zero hotbar calls");
+        checkEq(VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM, opCur.lastKind, "targeted cursor kind");
+        checkEq(ITEM_DIAMOND, opCur.lastHash, "targeted cursor hash");
+        checkEq(16, opCur.lastCount, "targeted cursor count");
+        checkEq(19, opCur.lastMeta, "targeted cursor meta");
+
+        // 2b. CURSOR target (unsupported default UtilityOps): rejects with 503 and zero inventory mutations.
+        FakeUtilityOps basicCur = new FakeUtilityOps(true, false);
+        UtilityResult basicCurRes = VanillaJeiTransferBridge.executeUtility(basicCur, curReq, true);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE, basicCurRes.statusCode, "unsupported cursor 503");
+        check(basicCurRes.message != null && basicCurRes.message.contains("cursor"), "unsupported cursor message");
+        checkEq(0, basicCur.mutations, "unsupported cursor zero mutations");
+
+        // 2c. CURSOR target when ops returns false: no fallback to giveItem.
+        TargetedUtilityOps failCur = new TargetedUtilityOps(true, false);
+        failCur.allowCursor = false;
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE,
+            VanillaJeiTransferBridge.executeUtility(failCur, curReq, true).statusCode,
+            "failing cursor 503");
+        checkEq(1, failCur.cursorCalls, "failing cursor attempted once");
+        checkEq(0, failCur.invCalls, "failing cursor never falls back to inv");
+
+        // 3. HOTBAR_SLOT 0 and 8 (supported and unsupported).
+        for (int slot : new int[] { 0, 8 }) {
+            int kind = slot == 0 ? VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM : VanillaJeiTransferBridge.UTILITY_GIVE_KIND_FLUID;
+            byte[] hbRaw = new CheatGiveRequest(
+                kind, ITEM_STICK, 100 + slot, slot + 1, CheatGiveTarget.HOTBAR_SLOT, slot
+            ).encode();
+            UtilityRequest hbReq = UtilityRequest.decodeJut2(hbRaw, 0, hbRaw.length);
+            TargetedUtilityOps opHb = new TargetedUtilityOps(true, false);
+            UtilityResult hbRes = VanillaJeiTransferBridge.executeUtility(opHb, hbReq, true);
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK, hbRes.statusCode, "targeted hotbar " + slot + " ok");
+            checkEq(0, opHb.invCalls, "targeted hotbar " + slot + " zero inv calls");
+            checkEq(0, opHb.cursorCalls, "targeted hotbar " + slot + " zero cursor calls");
+            checkEq(1, opHb.hotbarCalls, "targeted hotbar " + slot + " call count");
+            checkEq(kind, opHb.lastKind, "targeted hotbar " + slot + " kind");
+            checkEq(slot, opHb.lastSlot, "targeted hotbar " + slot + " slot");
+            checkEq(ITEM_STICK, opHb.lastHash, "targeted hotbar " + slot + " hash");
+            checkEq(slot + 1, opHb.lastCount, "targeted hotbar " + slot + " count");
+            checkEq(100 + slot, opHb.lastMeta, "targeted hotbar " + slot + " meta");
+
+            FakeUtilityOps basicHb = new FakeUtilityOps(true, false);
+            UtilityResult basicHbRes = VanillaJeiTransferBridge.executeUtility(basicHb, hbReq, true);
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE, basicHbRes.statusCode, "unsupported hotbar " + slot + " 503");
+            check(basicHbRes.message != null && basicHbRes.message.contains("hotbar"), "unsupported hotbar message");
+            checkEq(0, basicHb.mutations, "unsupported hotbar " + slot + " zero mutations");
+
+            TargetedUtilityOps failHb = new TargetedUtilityOps(true, false);
+            failHb.allowHotbar = false;
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE,
+                VanillaJeiTransferBridge.executeUtility(failHb, hbReq, true).statusCode,
+                "failing hotbar " + slot + " 503");
+            checkEq(1, failHb.hotbarCalls, "failing hotbar attempted once");
+            checkEq(0, failHb.invCalls, "failing hotbar never falls back to inv");
+        }
+
+        // 4. Default kind-bearing forwarding calls 3-arg giveToCursor and 4-arg giveToHotbarSlot overrides.
+        LegacyTargetOverrideOps legacy = new LegacyTargetOverrideOps(true, false);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
+            VanillaJeiTransferBridge.executeUtility(legacy, curReq, true).statusCode,
+            "3-arg cursor override forwarded");
+        checkEq(1, legacy.cursorCalls, "3-arg cursor override called");
+        checkEq(0, legacy.invCalls, "3-arg cursor override zero inv");
+        UtilityRequest hb4 = UtilityRequest.giveItem(
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_CHEMICAL, ITEM_COAL, 3, 7, CheatGiveTarget.HOTBAR_SLOT, 4);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
+            VanillaJeiTransferBridge.executeUtility(legacy, hb4, true).statusCode,
+            "4-arg hotbar override forwarded");
+        checkEq(1, legacy.hotbarCalls, "4-arg hotbar override called");
+        checkEq(4, legacy.lastSlot, "4-arg hotbar override slot");
+        checkEq(0, legacy.invCalls, "4-arg hotbar override zero inv");
+
+        // 5. Permission gating applies to cursor and hotbar targets before any mutation.
+        TargetedUtilityOps surv = new TargetedUtilityOps(false, false);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN,
+            VanillaJeiTransferBridge.executeUtility(surv, curReq, true).statusCode,
+            "survival cursor denied 403");
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN,
+            VanillaJeiTransferBridge.executeUtility(surv, hb4, true).statusCode,
+            "survival hotbar denied 403");
+        checkEq(0, surv.invCalls + surv.cursorCalls + surv.hotbarCalls, "survival zero mutations");
+        TargetedUtilityOps creative = new TargetedUtilityOps(false, true);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
+            VanillaJeiTransferBridge.executeUtility(creative, curReq, true).statusCode,
+            "creative cursor allowed 200");
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
+            VanillaJeiTransferBridge.executeUtility(creative, hb4, true).statusCode,
+            "creative hotbar allowed 200");
+        TargetedUtilityOps cheatOff = new TargetedUtilityOps(true, true);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN,
+            VanillaJeiTransferBridge.executeUtility(cheatOff, curReq, false).statusCode,
+            "cheatOff cursor denied 403");
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN,
+            VanillaJeiTransferBridge.executeUtility(cheatOff, hb4, false).statusCode,
+            "cheatOff hotbar denied 403");
+        checkEq(0, cheatOff.invCalls + cheatOff.cursorCalls + cheatOff.hotbarCalls, "cheatOff zero mutations");
+
+        // 6. Invalid UtilityRequest parameters rejected with 400 before inventory mutation.
+        UtilityRequest[] invalidReqs = new UtilityRequest[] {
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.HOTBAR_SLOT, -1),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 9),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.HOTBAR_SLOT, Integer.MAX_VALUE),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.INVENTORY, 0),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.INVENTORY, 1),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.MOUSE_PICKUP, 0),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.MOUSE_PICKUP, 2),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, null, -1),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.fromCode(3), -1),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.fromCode(-1), -1),
+            UtilityRequest.giveItem(-1, ITEM_DIAMOND, 1, 0, CheatGiveTarget.INVENTORY, -1),
+            UtilityRequest.giveItem(256, ITEM_DIAMOND, 1, 0, CheatGiveTarget.INVENTORY, -1),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 0, 0, CheatGiveTarget.INVENTORY, -1),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, VanillaJeiTransferBridge.MAX_GIVE_COUNT + 1, 0, CheatGiveTarget.INVENTORY, -1),
+            UtilityRequest.giveItem(0, 0L, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 0)
+        };
+        TargetedUtilityOps opInvalid = new TargetedUtilityOps(true, true);
+        for (int i = 0; i < invalidReqs.length; i++) {
+            UtilityResult r = VanillaJeiTransferBridge.executeUtility(opInvalid, invalidReqs[i], true);
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_BAD_REQUEST, r.statusCode, "invalid req[" + i + "] 400");
+        }
+        checkEq(0, opInvalid.invCalls + opInvalid.cursorCalls + opInvalid.hotbarCalls, "invalid reqs zero mutations");
+
+        // 7. JUT1 3-arg factory and wire packet compatibility.
+        UtilityRequest j1Factory = UtilityRequest.giveItem(ITEM_IRON_ORE, 12, 3);
+        checkEq(VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM, j1Factory.giveKind, "j1 factory kind");
+        checkEq(CheatGiveTarget.INVENTORY, j1Factory.giveTarget, "j1 factory target");
+        checkEq(VanillaJeiTransferBridge.UTILITY_NO_HOTBAR_SLOT, j1Factory.giveHotbarSlot, "j1 factory slot");
+        TargetedUtilityOps opJ1 = new TargetedUtilityOps(true, false);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
+            VanillaJeiTransferBridge.executeUtility(opJ1, j1Factory, true).statusCode,
+            "j1 factory executes ok");
+        checkEq(1, opJ1.invCalls, "j1 factory routed to inventory");
+        checkEq(0, opJ1.cursorCalls + opJ1.hotbarCalls, "j1 factory zero cursor/hotbar calls");
     }
 
     // -----------------------------------------------------------------------
@@ -1610,7 +1828,9 @@ public final class VanillaJeiTransferBridgeTest {
 
     public static final class MockModInv {
         public final List<MockModStack> added = new ArrayList<MockModStack>();
+        public final MockModStack[] slots = new MockModStack[36];
         public boolean add(MockModStack s) { added.add(s); return true; }
+        public void setItem(int slot, MockModStack s) { slots[slot] = s; }
     }
 
     public static final class MockModFood {
@@ -1804,6 +2024,55 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(20, (int) player.health, "health=20");
         checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.feed()).statusCode, "feed");
         checkEq(20, player.food.level, "food=20");
+
+        // Modern JUT2 cursor and hotbar placement via ReflectiveUtilityOps.
+        int addedBefore = player.inv.added.size();
+        int broadcastsBefore = menu.broadcasts;
+        byte[] modCurPkt = new CheatGiveRequest(0, ITEM_PEARL, 0, 20, CheatGiveTarget.MOUSE_PICKUP, 0).encode();
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.decodeJut2(modCurPkt, 0, 32)).statusCode,
+            "modern reflective cursor give ok");
+        checkEq("minecraft:ender_pearl", menu.carried.id, "modern cursor item set");
+        checkEq(16, menu.carried.count, "modern cursor clamped to maxStack 16");
+        checkEq(broadcastsBefore + 1, menu.broadcasts, "modern cursor broadcast");
+        checkEq(addedBefore, player.inv.added.size(), "modern cursor did not mutate inv.added");
+
+        // Missing menu fails closed on cursor give without falling back to inv.added.
+        ReflectiveUtilityOps uopsNoMenu = new ReflectiveUtilityOps(handles, player, null, resolver, diag);
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uopsNoMenu, UtilityRequest.decodeJut2(modCurPkt, 0, 32)).statusCode,
+            "modern reflective cursor without menu 503");
+        checkEq(addedBefore, player.inv.added.size(), "modern cursor without menu did not mutate inv.added");
+
+        // Unbound Inventory.setItem fails closed on hotbar give without falling back to inv.added.
+        byte[] modHb0Pkt = new CheatGiveRequest(0, ITEM_PEARL, 0, 20, CheatGiveTarget.HOTBAR_SLOT, 0).encode();
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.decodeJut2(modHb0Pkt, 0, 32)).statusCode,
+            "modern reflective hotbar without setItem 503");
+        checkEq(addedBefore, player.inv.added.size(), "modern unbound hotbar did not mutate inv.added");
+
+        // With Inventory.setItem bound, hotbar 0 and 8 write directly and clamp to maxStack.
+        SymbolTable symWithSet = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, Arrays.asList(
+            clsEntry("net/minecraft/world/item/ItemStack", cStk),
+            clsEntry("net/minecraft/world/entity/Entity", cPl),
+            clsEntry("net/minecraft/world/entity/player/Player", cPl),
+            clsEntry("net/minecraft/world/entity/player/Inventory", cInv),
+            mthEntry("net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"),
+            mthEntry("net/minecraft/world/entity/Entity", "hasPermissions", "(I)Z", "hasPermissions", "(I)Z"),
+            mthEntry("net/minecraft/world/entity/player/Player", "getInventory", "()Lnet/minecraft/world/entity/player/Inventory;", "getInventory", "()L" + cInv + ";"),
+            mthEntry("net/minecraft/world/entity/player/Inventory", "add", "(Lnet/minecraft/world/item/ItemStack;)Z", "add", "(L" + cStk + ";)Z"),
+            mthEntry("net/minecraft/world/entity/player/Inventory", "setItem", "(ILnet/minecraft/world/item/ItemStack;)V", "setItem", "(IL" + cStk + ";)V")
+        )));
+        ReflectiveHandles handlesWithSet = ReflectiveHandles.bind(symWithSet, VanillaJeiTransferBridgeTest.class.getClassLoader(),
+            MethodHandles.publicLookup(), diag);
+        ReflectiveUtilityOps uopsSet = new ReflectiveUtilityOps(handlesWithSet, player, menu, resolver, diag);
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uopsSet, UtilityRequest.decodeJut2(modHb0Pkt, 0, 32)).statusCode,
+            "modern reflective hotbar 0 ok");
+        checkEq(16, player.inv.slots[0].count, "modern hotbar 0 clamped to 16");
+        byte[] modHb8Pkt = new CheatGiveRequest(0, ITEM_PEARL, 0, 1, CheatGiveTarget.HOTBAR_SLOT, 8).encode();
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uopsSet, UtilityRequest.decodeJut2(modHb8Pkt, 0, 32)).statusCode,
+            "modern reflective hotbar 8 ok");
+        checkEq(1, player.inv.slots[8].count, "modern hotbar 8 set to 1");
+        check(!uopsSet.giveToHotbarSlot(-1, ITEM_PEARL, 1, 0), "modern direct hotbar -1 false");
+        check(!uopsSet.giveToHotbarSlot(9, ITEM_PEARL, 1, 0), "modern direct hotbar 9 false");
+        checkEq(addedBefore, player.inv.added.size(), "modern hotbar writes did not mutate inv.added");
     }
 
     public static final class Mock17Stack {
@@ -1842,11 +2111,20 @@ public final class VanillaJeiTransferBridgeTest {
         public void detectAndSendChanges() { detected++; }
     }
 
-    public static final class Mock17Inv {
+    public interface Mock17IInventory {
+        void setInventorySlotContents(int slot, Mock17Stack s);
+        void markDirty();
+    }
+
+    public static final class Mock17Inv implements Mock17IInventory {
         public Mock17Stack cursor;
         public final List<Mock17Stack> added = new ArrayList<Mock17Stack>();
+        public final Mock17Stack[] slots = new Mock17Stack[36];
+        public int dirtyCount;
         public void setItemStack(Mock17Stack s) { this.cursor = s; }
         public boolean addItemStackToInventory(Mock17Stack s) { added.add(s); return true; }
+        @Override public void setInventorySlotContents(int slot, Mock17Stack s) { slots[slot] = s; }
+        @Override public void markDirty() { dirtyCount++; }
     }
 
     public static final class Mock17Caps {
@@ -1964,6 +2242,12 @@ public final class VanillaJeiTransferBridgeTest {
         ItemIdentityResolver resolver = new ItemIdentityResolver() {
             @Override public long itemHash(Object s) { return Xxh64.hash(((Mock17Stack) s).id); }
             @Override public int metaId(Object s) { return ((Mock17Stack) s).dmg; }
+            @Override public Object createStack(long itemHash, int count, int meta) {
+                if (itemHash == ITEM_DIAMOND) {
+                    return new Mock17Stack("minecraft:diamond", count, 64, meta, null);
+                }
+                return null;
+            }
         };
         ReflectiveMenuOps mops = new ReflectiveMenuOps(h, cont, pl, resolver, 0, null);
         TransferResult res = VanillaJeiTransferBridge.executeTransfer(
@@ -1992,6 +2276,48 @@ public final class VanillaJeiTransferBridgeTest {
         check(pl.world.info.raining && pl.world.info.thundering, "1.7 raining & thundering");
         checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.feed()).statusCode, "1.7 feed");
         checkEq(20, pl.food.level, "1.7 food=20");
+
+        // 1.7.10 JUT2 cursor and hotbar placement via ReflectiveUtilityOps.
+        int lAddedBefore = pl.inventory.added.size();
+        byte[] lCurPkt = new CheatGiveRequest(0, ITEM_DIAMOND, 2, 200, CheatGiveTarget.MOUSE_PICKUP, 0).encode();
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.decodeJut2(lCurPkt, 0, 32)).statusCode,
+            "1.7 reflective cursor give ok");
+        checkEq(64, pl.inventory.cursor.stackSize, "1.7 cursor clamped to 64");
+        checkEq(2, pl.inventory.cursor.dmg, "1.7 cursor meta preserved");
+        checkEq(lAddedBefore, pl.inventory.added.size(), "1.7 cursor did not mutate added");
+
+        // Unbound IInventory.setInventorySlotContents fails closed on hotbar give.
+        byte[] lHb0Pkt = new CheatGiveRequest(0, ITEM_DIAMOND, 0, 5, CheatGiveTarget.HOTBAR_SLOT, 0).encode();
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.decodeJut2(lHb0Pkt, 0, 32)).statusCode,
+            "1.7 reflective hotbar without IInventory 503");
+        checkEq(lAddedBefore, pl.inventory.added.size(), "1.7 unbound hotbar did not mutate added");
+
+        String cIInv = Mock17IInventory.class.getName().replace('.', '/');
+        SymbolTable sym17Set = SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, Arrays.asList(
+            clsEntry("net/minecraft/item/ItemStack", cStk),
+            clsEntry("net/minecraft/entity/player/EntityPlayer", cPl),
+            clsEntry("net/minecraft/entity/player/EntityPlayerMP", cPl),
+            clsEntry("net/minecraft/entity/player/InventoryPlayer", cInv),
+            clsEntry("net/minecraft/inventory/IInventory", cIInv),
+            fldEntry("net/minecraft/entity/player/EntityPlayer", "inventory", "inventory", "L" + cInv + ";"),
+            mthEntry("net/minecraft/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"),
+            mthEntry("net/minecraft/entity/player/EntityPlayerMP", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z"),
+            mthEntry("net/minecraft/inventory/IInventory", "setInventorySlotContents", "(ILnet/minecraft/item/ItemStack;)V", "setInventorySlotContents", "(IL" + cStk + ";)V"),
+            mthEntry("net/minecraft/inventory/IInventory", "markDirty", "()V", "markDirty", "()V")
+        )));
+        ReflectiveHandles h17Set = ReflectiveHandles.bind(sym17Set, VanillaJeiTransferBridgeTest.class.getClassLoader(),
+            MethodHandles.publicLookup(), null);
+        ReflectiveUtilityOps uops17Set = new ReflectiveUtilityOps(h17Set, pl, cont, resolver, null);
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops17Set, UtilityRequest.decodeJut2(lHb0Pkt, 0, 32)).statusCode,
+            "1.7 reflective hotbar 0 ok");
+        checkEq(5, pl.inventory.slots[0].stackSize, "1.7 hotbar 0 set to 5");
+        byte[] lHb8Pkt = new CheatGiveRequest(0, ITEM_DIAMOND, 4, 128, CheatGiveTarget.HOTBAR_SLOT, 8).encode();
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uops17Set, UtilityRequest.decodeJut2(lHb8Pkt, 0, 32)).statusCode,
+            "1.7 reflective hotbar 8 ok");
+        checkEq(64, pl.inventory.slots[8].stackSize, "1.7 hotbar 8 clamped to 64");
+        checkEq(4, pl.inventory.slots[8].dmg, "1.7 hotbar 8 meta preserved");
+        checkEq(2, pl.inventory.dirtyCount, "1.7 markDirty called twice");
+        checkEq(lAddedBefore, pl.inventory.added.size(), "1.7 hotbar writes did not mutate added");
     }
 
     // -----------------------------------------------------------------------
@@ -2142,6 +2468,99 @@ public final class VanillaJeiTransferBridgeTest {
         @Override public boolean setGamemode(int gm) { mutations++; return true; }
         @Override public boolean heal() { mutations++; return true; }
         @Override public boolean feed() { mutations++; return true; }
+    }
+
+    private static final class TargetedUtilityOps implements UtilityOps {
+        private final boolean op;
+        private final boolean creative;
+        boolean allowCursor = true;
+        boolean allowHotbar = true;
+        int invCalls;
+        int cursorCalls;
+        int hotbarCalls;
+        int lastKind = -1;
+        int lastSlot = -1;
+        long lastHash;
+        int lastCount;
+        int lastMeta;
+
+        TargetedUtilityOps(boolean op, boolean creative) {
+            this.op = op;
+            this.creative = creative;
+        }
+
+        @Override public boolean hasPermission(int level) { return op && level <= 2; }
+        @Override public boolean isCreative() { return creative; }
+        @Override public boolean trashCursor() { return true; }
+        @Override public boolean giveItem(long h, int c, int m) {
+            throw new AssertionError("Expected 4-arg giveItem override to be invoked");
+        }
+        @Override public boolean giveItem(int kind, long h, int c, int m) {
+            invCalls++;
+            lastKind = kind;
+            lastSlot = -1;
+            lastHash = h;
+            lastCount = c;
+            lastMeta = m;
+            return true;
+        }
+        @Override public boolean giveToCursor(int kind, long h, int c, int m) {
+            cursorCalls++;
+            lastKind = kind;
+            lastSlot = -1;
+            lastHash = h;
+            lastCount = c;
+            lastMeta = m;
+            return allowCursor;
+        }
+        @Override public boolean giveToHotbarSlot(int kind, int slot, long h, int c, int m) {
+            hotbarCalls++;
+            lastKind = kind;
+            lastSlot = slot;
+            lastHash = h;
+            lastCount = c;
+            lastMeta = m;
+            return allowHotbar;
+        }
+        @Override public long getDayTime() { return 0L; }
+        @Override public boolean setDayTime(long t) { return true; }
+        @Override public boolean isRaining() { return false; }
+        @Override public boolean setWeather(WeatherKind w, int d) { return true; }
+        @Override public boolean setGamemode(int gm) { return true; }
+        @Override public boolean heal() { return true; }
+        @Override public boolean feed() { return true; }
+    }
+
+    private static final class LegacyTargetOverrideOps implements UtilityOps {
+        private final boolean op;
+        private final boolean creative;
+        int invCalls;
+        int cursorCalls;
+        int hotbarCalls;
+        int lastSlot = -1;
+
+        LegacyTargetOverrideOps(boolean op, boolean creative) {
+            this.op = op;
+            this.creative = creative;
+        }
+
+        @Override public boolean hasPermission(int level) { return op && level <= 2; }
+        @Override public boolean isCreative() { return creative; }
+        @Override public boolean trashCursor() { return true; }
+        @Override public boolean giveItem(long h, int c, int m) { invCalls++; return true; }
+        @Override public boolean giveToCursor(long h, int c, int m) { cursorCalls++; return true; }
+        @Override public boolean giveToHotbarSlot(int slot, long h, int c, int m) {
+            hotbarCalls++;
+            lastSlot = slot;
+            return true;
+        }
+        @Override public long getDayTime() { return 0L; }
+        @Override public boolean setDayTime(long t) { return true; }
+        @Override public boolean isRaining() { return false; }
+        @Override public boolean setWeather(WeatherKind w, int d) { return true; }
+        @Override public boolean setGamemode(int gm) { return true; }
+        @Override public boolean heal() { return true; }
+        @Override public boolean feed() { return true; }
     }
 
     private static final class RawEntry {

@@ -110,6 +110,32 @@ public final class VanillaJeiTransferBridge {
     public static final int UTILITY_GIVE_EX_BYTES = 32;
     /** Number of player hotbar slots ({@code 0..8}) addressed by {@code JUT2} hotbar placement. */
     public static final int UTILITY_HOTBAR_SLOTS = 9;
+    /** Sentinel hotbar slot index on {@link UtilityRequest} when no hotbar slot is targeted. */
+    public static final int UTILITY_NO_HOTBAR_SLOT = -1;
+    /** Wire target tag for inserting a {@code JUT2} grant into player inventory ({@code UT_TARGET_INVENTORY}). */
+    public static final int UTILITY_GIVE_TARGET_INVENTORY = 0;
+    /** Wire target tag for placing a {@code JUT2} grant onto the player's carried cursor ({@code UT_TARGET_MOUSE_PICKUP}). */
+    public static final int UTILITY_GIVE_TARGET_CURSOR = 1;
+    /** Wire target tag for placing a {@code JUT2} grant into hotbar slot {@code 0..8} ({@code UT_TARGET_HOTBAR}). */
+    public static final int UTILITY_GIVE_TARGET_HOTBAR_SLOT = 2;
+    /** Highest valid {@code JUT2} target wire tag ({@code 0..2}). */
+    public static final int UTILITY_GIVE_TARGET_MAX = UTILITY_GIVE_TARGET_HOTBAR_SLOT;
+    /** Default {@code JUT2} resource kind tag for items ({@code 0}, matching {@code content.RES_KIND_ITEM}). */
+    public static final int UTILITY_GIVE_KIND_ITEM = 0;
+    /** {@code JUT2} resource kind tag for blocks ({@code 1}, matching {@code content.RES_KIND_BLOCK}). */
+    public static final int UTILITY_GIVE_KIND_BLOCK = 1;
+    /** {@code JUT2} resource kind tag for fluids ({@code 2}, matching {@code content.RES_KIND_FLUID}). */
+    public static final int UTILITY_GIVE_KIND_FLUID = 2;
+    /** {@code JUT2} resource kind tag for chemicals ({@code 3}, matching {@code content.RES_KIND_CHEMICAL}). */
+    public static final int UTILITY_GIVE_KIND_CHEMICAL = 3;
+    /** {@code JUT2} resource kind tag for energy ({@code 4}, matching {@code content.RES_KIND_ENERGY}). */
+    public static final int UTILITY_GIVE_KIND_ENERGY = 4;
+    /** {@code JUT2} resource kind tag for entities ({@code 5}, matching {@code content.RES_KIND_ENTITY}). */
+    public static final int UTILITY_GIVE_KIND_ENTITY = 5;
+    /** {@code JUT2} resource kind tag for biomes ({@code 6}, matching {@code content.RES_KIND_BIOME}). */
+    public static final int UTILITY_GIVE_KIND_BIOME = 6;
+    /** Maximum unsigned wire value for the {@code JUT2} resource kind byte ({@code 0..255}). */
+    public static final int UTILITY_GIVE_KIND_MAX = 0xFF;
 
     /** Minimum vanilla operator permission level required for utility actions. */
     public static final int REQUIRED_OP_LEVEL = 2;
@@ -213,6 +239,7 @@ public final class VanillaJeiTransferBridge {
 
     // Canonical internal JVM names for legacy Minecraft (1.7.10 MCP).
     private static final String MCP17_CONTAINER = "net/minecraft/inventory/Container";
+    private static final String MCP17_IINVENTORY = "net/minecraft/inventory/IInventory";
     private static final String MCP17_SLOT = "net/minecraft/inventory/Slot";
     private static final String MCP17_ITEM_STACK = "net/minecraft/item/ItemStack";
     private static final String MCP17_ITEM = "net/minecraft/item/Item";
@@ -2549,7 +2576,7 @@ public final class VanillaJeiTransferBridge {
     public enum UtilityAction {
         /** Clears the stack currently carried on the player's cursor (OP >= 2 or Creative). */
         TRASH_CURSOR(true),
-        /** Grants an item stack to the player's inventory (OP >= 2 or Creative). */
+        /** Grants an item stack to the player's inventory, cursor, or hotbar slot (OP >= 2 or Creative). */
         GIVE_ITEM(true),
         /** Advances world time to a target time-of-day (OP >= 2 only). */
         SET_TIME(false),
@@ -2606,6 +2633,23 @@ public final class VanillaJeiTransferBridge {
         public final WeatherKind weather;
         public final int weatherDurationTicks;
         public final int gameMode;
+        /**
+         * Resource kind discriminator ({@code 0..255}) for {@link UtilityAction#GIVE_ITEM};
+         * defaults to {@link #UTILITY_GIVE_KIND_ITEM} ({@code 0}) for {@code JUT1} and other actions.
+         */
+        public final int giveKind;
+        /**
+         * Placement target for {@link UtilityAction#GIVE_ITEM}; defaults to
+         * {@link CheatGiveTarget#INVENTORY} for {@code JUT1} and other actions, or {@code null}
+         * when an unknown target was supplied.
+         */
+        public final CheatGiveTarget giveTarget;
+        /**
+         * Hotbar slot index ({@code 0..8}) when {@link #giveTarget} is
+         * {@link CheatGiveTarget#HOTBAR_SLOT}; {@link #UTILITY_NO_HOTBAR_SLOT} ({@code -1})
+         * otherwise (including {@code JUT1} and other actions).
+         */
+        public final int giveHotbarSlot;
 
         private UtilityRequest(
             UtilityAction action,
@@ -2617,6 +2661,25 @@ public final class VanillaJeiTransferBridge {
             int weatherDurationTicks,
             int gameMode
         ) {
+            this(
+                action, itemHash, count, metaId, timeOfDay, weather, weatherDurationTicks, gameMode,
+                UTILITY_GIVE_KIND_ITEM, CheatGiveTarget.INVENTORY, UTILITY_NO_HOTBAR_SLOT
+            );
+        }
+
+        private UtilityRequest(
+            UtilityAction action,
+            long itemHash,
+            int count,
+            int metaId,
+            long timeOfDay,
+            WeatherKind weather,
+            int weatherDurationTicks,
+            int gameMode,
+            int giveKind,
+            CheatGiveTarget giveTarget,
+            int giveHotbarSlot
+        ) {
             this.action = action;
             this.itemHash = itemHash;
             this.count = count;
@@ -2625,6 +2688,24 @@ public final class VanillaJeiTransferBridge {
             this.weather = weather;
             this.weatherDurationTicks = weatherDurationTicks;
             this.gameMode = gameMode;
+            this.giveKind = giveKind;
+            this.giveTarget = giveTarget;
+            this.giveHotbarSlot = giveHotbarSlot;
+        }
+
+        /** Returns the {@code JUT2} resource kind discriminator ({@code 0..255}). */
+        public int giveKind() {
+            return giveKind;
+        }
+
+        /** Returns the {@code JUT2} placement target, or {@code null} if unknown/unset. */
+        public CheatGiveTarget giveTarget() {
+            return giveTarget;
+        }
+
+        /** Returns the {@code JUT2} hotbar slot ({@code 0..8}), or {@link #UTILITY_NO_HOTBAR_SLOT} ({@code -1}). */
+        public int giveHotbarSlot() {
+            return giveHotbarSlot;
         }
 
         public static UtilityRequest trashCursor() {
@@ -2633,6 +2714,28 @@ public final class VanillaJeiTransferBridge {
 
         public static UtilityRequest giveItem(long itemHash, int count, int metaId) {
             return new UtilityRequest(UtilityAction.GIVE_ITEM, itemHash, count, metaId, 0L, null, 0, -1);
+        }
+
+        /**
+         * Builds a {@link UtilityAction#GIVE_ITEM} request with explicit {@code JUT2} placement metadata.
+         *
+         * <p>{@code hotbarSlot} must be in {@code 0..8} when {@code target} is
+         * {@link CheatGiveTarget#HOTBAR_SLOT}, and {@link #UTILITY_NO_HOTBAR_SLOT} ({@code -1})
+         * otherwise. Invalid parameters are rejected with {@link #UTILITY_STATUS_BAD_REQUEST}
+         * by {@link #executeUtility} before any authorization or inventory mutation.
+         */
+        public static UtilityRequest giveItem(
+            int kind,
+            long itemHash,
+            int count,
+            int metaId,
+            CheatGiveTarget target,
+            int hotbarSlot
+        ) {
+            return new UtilityRequest(
+                UtilityAction.GIVE_ITEM, itemHash, count, metaId, 0L, null, 0, -1,
+                kind, target, hotbarSlot
+            );
         }
 
         public static UtilityRequest setTime(long timeOfDay) {
@@ -2723,13 +2826,11 @@ public final class VanillaJeiTransferBridge {
 
         /**
          * Decodes a 32-byte {@code JUT2} extended cheat-give packet into a
-         * {@link UtilityRequest}, preserving {@code key}, {@code count}, and {@code metaId}.
+         * {@link UtilityRequest}, preserving {@code key}, {@code count}, {@code metaId},
+         * {@code kind}, {@code target}, and {@code hotbarSlot} (using
+         * {@link #UTILITY_NO_HOTBAR_SLOT} for non-hotbar targets).
          *
-         * <p>The {@link UtilityRequest} projection drops {@code kind}, {@code target}, and
-         * {@code hotbarSlot}. Callers that preserve placement must call
-         * {@link CheatGiveRequest#decode(byte[], int, int)} directly.
-         *
-         * @throws IllegalArgumentException if framing, target, reserved bytes, key, or count are invalid.
+         * @throws IllegalArgumentException if framing, target, reserved bytes, hotbar slot, key, or count are invalid.
          */
         public static UtilityRequest decodeJut2(byte[] src, int off, int len) {
             return CheatGiveRequest.decode(src, off, len).toUtilityRequest();
@@ -2739,11 +2840,11 @@ public final class VanillaJeiTransferBridge {
     /** Placement destination carried by a 32-byte {@code JUT2} {@link CheatGiveRequest}. */
     public enum CheatGiveTarget {
         /** Insert into the player's inventory slots (tag {@code 0}). */
-        INVENTORY(0),
+        INVENTORY(UTILITY_GIVE_TARGET_INVENTORY),
         /** Place directly onto the player's carried cursor stack (tag {@code 1}). */
-        MOUSE_PICKUP(1),
+        MOUSE_PICKUP(UTILITY_GIVE_TARGET_CURSOR),
         /** Place directly into hotbar slot {@code 0..8} (tag {@code 2}). */
-        HOTBAR_SLOT(2);
+        HOTBAR_SLOT(UTILITY_GIVE_TARGET_HOTBAR_SLOT);
 
         private final int code;
 
@@ -2759,11 +2860,11 @@ public final class VanillaJeiTransferBridge {
         /** Decodes a canonical wire tag ({@code 0..2}), returning {@code null} when invalid. */
         public static CheatGiveTarget fromCode(int raw) {
             switch (raw) {
-                case 0:
+                case UTILITY_GIVE_TARGET_INVENTORY:
                     return INVENTORY;
-                case 1:
+                case UTILITY_GIVE_TARGET_CURSOR:
                     return MOUSE_PICKUP;
-                case 2:
+                case UTILITY_GIVE_TARGET_HOTBAR_SLOT:
                     return HOTBAR_SLOT;
                 default:
                     return null;
@@ -2800,7 +2901,7 @@ public final class VanillaJeiTransferBridge {
 
         /** Constructs a validated {@code JUT2} extended cheat-give request. */
         public CheatGiveRequest(int kind, long key, int metaId, int count, CheatGiveTarget target, int hotbarSlot) {
-            if ((kind & ~0xFF) != 0) {
+            if (!isValidGiveKind(kind)) {
                 throw new IllegalArgumentException("Invalid JUT2 kind: " + kind);
             }
             if (key == 0L) {
@@ -2833,12 +2934,14 @@ public final class VanillaJeiTransferBridge {
         }
 
         /**
-         * Projects this request to {@link UtilityRequest#giveItem(long, int, int)},
-         * preserving {@code key}, {@code count}, and {@code metaId}. Placement metadata
-         * ({@code kind}, {@code target}, {@code hotbarSlot}) remains on this record.
+         * Converts this request to a {@link UtilityRequest}, preserving {@code kind},
+         * {@code key}, {@code count}, {@code metaId}, {@code target}, and {@code hotbarSlot}
+         * (normalized to {@link #UTILITY_NO_HOTBAR_SLOT} when {@code target} is not
+         * {@link CheatGiveTarget#HOTBAR_SLOT}).
          */
         public UtilityRequest toUtilityRequest() {
-            return UtilityRequest.giveItem(key, count, metaId);
+            int slot = (target == CheatGiveTarget.HOTBAR_SLOT) ? hotbarSlot : UTILITY_NO_HOTBAR_SLOT;
+            return UtilityRequest.giveItem(kind, key, count, metaId, target, slot);
         }
 
         /** Encodes this 32-byte little-endian {@code JUT2} packet into a fresh array. */
@@ -3024,6 +3127,59 @@ public final class VanillaJeiTransferBridge {
 
         boolean giveItem(long itemHash, int count, int metaId);
 
+        /**
+         * Grants an item stack to the player's inventory with an explicit {@code JUT2}
+         * resource kind discriminator ({@code 0..255}).
+         *
+         * <p>The default implementation delegates to {@link #giveItem(long, int, int)}.
+         */
+        default boolean giveItem(int kind, long itemHash, int count, int metaId) {
+            return giveItem(itemHash, count, metaId);
+        }
+
+        /**
+         * Places an item stack directly onto the player's carried cursor stack
+         * ({@link CheatGiveTarget#MOUSE_PICKUP}).
+         *
+         * <p>Returns {@code false} by default so implementations that do not support cursor
+         * placement reject the request without mutating player inventory.
+         */
+        default boolean giveToCursor(long itemHash, int count, int metaId) {
+            return false;
+        }
+
+        /**
+         * Places an item stack directly onto the player's carried cursor stack with an
+         * explicit {@code JUT2} resource kind discriminator ({@code 0..255}).
+         *
+         * <p>The default implementation delegates to {@link #giveToCursor(long, int, int)}.
+         */
+        default boolean giveToCursor(int kind, long itemHash, int count, int metaId) {
+            return giveToCursor(itemHash, count, metaId);
+        }
+
+        /**
+         * Places an item stack directly into hotbar slot {@code hotbarSlot} ({@code 0..8},
+         * {@link CheatGiveTarget#HOTBAR_SLOT}).
+         *
+         * <p>Returns {@code false} by default so implementations that do not support direct
+         * hotbar placement reject the request without mutating player inventory.
+         */
+        default boolean giveToHotbarSlot(int hotbarSlot, long itemHash, int count, int metaId) {
+            return false;
+        }
+
+        /**
+         * Places an item stack directly into hotbar slot {@code hotbarSlot} ({@code 0..8})
+         * with an explicit {@code JUT2} resource kind discriminator ({@code 0..255}).
+         *
+         * <p>The default implementation delegates to
+         * {@link #giveToHotbarSlot(int, long, int, int)}.
+         */
+        default boolean giveToHotbarSlot(int kind, int hotbarSlot, long itemHash, int count, int metaId) {
+            return giveToHotbarSlot(hotbarSlot, itemHash, count, metaId);
+        }
+
         long getDayTime();
 
         boolean setDayTime(long worldTimeTicks);
@@ -3109,8 +3265,7 @@ public final class VanillaJeiTransferBridge {
                 ok = ops.trashCursor();
                 break;
             case GIVE_ITEM:
-                ok = ops.giveItem(req.itemHash, req.count, req.metaId);
-                break;
+                return executeGiveItem(ops, req);
             case SET_TIME:
                 long nextTick = nextForwardWorldTime(ops.getDayTime(), req.timeOfDay);
                 ok = ops.setDayTime(nextTick);
@@ -3140,12 +3295,52 @@ public final class VanillaJeiTransferBridge {
             : new UtilityResult(UTILITY_STATUS_UNAVAILABLE, action, "Host utility operation unavailable or failed");
     }
 
+    private static UtilityResult executeGiveItem(UtilityOps ops, UtilityRequest req) {
+        CheatGiveTarget target = req.giveTarget;
+        if (target == CheatGiveTarget.INVENTORY) {
+            boolean ok = ops.giveItem(req.giveKind, req.itemHash, req.count, req.metaId);
+            return ok
+                ? new UtilityResult(UTILITY_STATUS_OK, UtilityAction.GIVE_ITEM, "OK")
+                : new UtilityResult(UTILITY_STATUS_UNAVAILABLE, UtilityAction.GIVE_ITEM,
+                    "Host utility operation unavailable or failed");
+        }
+        if (target == CheatGiveTarget.MOUSE_PICKUP) {
+            boolean ok = ops.giveToCursor(req.giveKind, req.itemHash, req.count, req.metaId);
+            return ok
+                ? new UtilityResult(UTILITY_STATUS_OK, UtilityAction.GIVE_ITEM, "OK")
+                : new UtilityResult(UTILITY_STATUS_UNAVAILABLE, UtilityAction.GIVE_ITEM,
+                    "Unsupported or unavailable give target: cursor");
+        }
+        if (target == CheatGiveTarget.HOTBAR_SLOT) {
+            if (req.giveHotbarSlot < 0 || req.giveHotbarSlot >= UTILITY_HOTBAR_SLOTS) {
+                return new UtilityResult(UTILITY_STATUS_BAD_REQUEST, UtilityAction.GIVE_ITEM,
+                    "GiveItem hotbarSlot must be in [0.." + (UTILITY_HOTBAR_SLOTS - 1) + "]");
+            }
+            boolean ok = ops.giveToHotbarSlot(
+                req.giveKind, req.giveHotbarSlot, req.itemHash, req.count, req.metaId);
+            return ok
+                ? new UtilityResult(UTILITY_STATUS_OK, UtilityAction.GIVE_ITEM, "OK")
+                : new UtilityResult(UTILITY_STATUS_UNAVAILABLE, UtilityAction.GIVE_ITEM,
+                    "Unsupported or unavailable give target: hotbar slot " + req.giveHotbarSlot);
+        }
+        return new UtilityResult(UTILITY_STATUS_BAD_REQUEST, UtilityAction.GIVE_ITEM,
+            "Unsupported give target: " + target);
+    }
+
     /**
      * Returns {@code true} when a full-width signed 64-bit give count falls inside
      * {@code [1..MAX_GIVE_COUNT]} ({@code 1..2304}), checked before narrowing to {@code int}.
      */
     public static boolean isValidGiveCount(long rawCount) {
         return rawCount >= 1L && rawCount <= MAX_GIVE_COUNT;
+    }
+
+    /**
+     * Returns {@code true} when a {@code JUT2} resource kind discriminator fits in the
+     * unsigned wire byte range {@code [0..UTILITY_GIVE_KIND_MAX]} ({@code 0..255}).
+     */
+    public static boolean isValidGiveKind(int kind) {
+        return (kind & ~UTILITY_GIVE_KIND_MAX) == 0;
     }
 
     private static String validateUtilityParams(UtilityRequest req) {
@@ -3156,6 +3351,20 @@ public final class VanillaJeiTransferBridge {
                 }
                 if (!isValidGiveCount(req.count)) {
                     return "GiveItem count must be in [1.." + MAX_GIVE_COUNT + "]";
+                }
+                if (!isValidGiveKind(req.giveKind)) {
+                    return "GiveItem kind must be in [0.." + UTILITY_GIVE_KIND_MAX + "]";
+                }
+                if (req.giveTarget == null) {
+                    return "GiveItem requires a valid CheatGiveTarget";
+                }
+                if (req.giveTarget == CheatGiveTarget.HOTBAR_SLOT) {
+                    if (req.giveHotbarSlot < 0 || req.giveHotbarSlot >= UTILITY_HOTBAR_SLOTS) {
+                        return "GiveItem hotbarSlot must be in [0.." + (UTILITY_HOTBAR_SLOTS - 1) + "]";
+                    }
+                } else if (req.giveHotbarSlot != UTILITY_NO_HOTBAR_SLOT) {
+                    return "GiveItem hotbarSlot must be " + UTILITY_NO_HOTBAR_SLOT
+                        + " for target " + req.giveTarget;
                 }
                 return null;
             case SET_TIME:
@@ -3244,6 +3453,8 @@ public final class VanillaJeiTransferBridge {
         final MethodHandle abilitiesInstabuildGetter;
         final MethodHandle playerGetInventory;
         final MethodHandle invAddStack;
+        final MethodHandle invSetItem;
+        final MethodHandle invMarkDirty17;
         final MethodHandle invSetItemStack17;
         final MethodHandle playerLevel;
         final MethodHandle levelGetDayTime;
@@ -3338,6 +3549,10 @@ public final class VanillaJeiTransferBridge {
                     MCP17_ENTITY_PLAYER, "inventory", false);
                 this.invAddStack = optMethod(symbols, loader, lookup, diag,
                     MCP17_INVENTORY_PLAYER, "addItemStackToInventory", "(L" + MCP17_ITEM_STACK + ";)Z", false);
+                this.invSetItem = optMethod(symbols, loader, lookup, diag,
+                    MCP17_IINVENTORY, "setInventorySlotContents", "(IL" + MCP17_ITEM_STACK + ";)V", false);
+                this.invMarkDirty17 = optMethod(symbols, loader, lookup, diag,
+                    MCP17_IINVENTORY, "markDirty", "()V", false);
                 this.invSetItemStack17 = optMethod(symbols, loader, lookup, diag,
                     MCP17_INVENTORY_PLAYER, "setItemStack", "(L" + MCP17_ITEM_STACK + ";)V", false);
                 this.playerLevel = optMethod(symbols, loader, lookup, diag,
@@ -3469,6 +3684,9 @@ public final class VanillaJeiTransferBridge {
                     MOJ_PLAYER, "getInventory", "()L" + MOJ_INVENTORY + ";", false);
                 this.invAddStack = optMethod(symbols, loader, lookup, diag,
                     MOJ_INVENTORY, "add", "(L" + MOJ_ITEM_STACK + ";)Z", false);
+                this.invSetItem = optMethod(symbols, loader, lookup, diag,
+                    MOJ_INVENTORY, "setItem", "(IL" + MOJ_ITEM_STACK + ";)V", false);
+                this.invMarkDirty17 = null;
                 this.invSetItemStack17 = null;
                 MethodHandle lvl = optMethod(symbols, loader, lookup, diag,
                     MOJ_SERVER_PLAYER, "serverLevel", "()L" + MOJ_SERVER_LEVEL + ";", false);
@@ -3990,6 +4208,83 @@ public final class VanillaJeiTransferBridge {
                 warn(diag, "VXFER_GIVE_ITEM", "giveItem failed: " + t);
                 return false;
             }
+        }
+
+        @Override
+        public boolean giveToCursor(long itemHash, int count, int metaId) {
+            if (resolver == null || itemHash == 0L || !isValidGiveCount(count)) {
+                return false;
+            }
+            try {
+                if (handles.legacy17) {
+                    if (handles.playerGetInventory == null || handles.invSetItemStack17 == null) {
+                        return false;
+                    }
+                    Object inv = handles.playerGetInventory.invoke(player);
+                    if (inv == null) {
+                        return false;
+                    }
+                    Object stack = createClampedSingleStack(itemHash, count, metaId);
+                    if (stack == null) {
+                        return false;
+                    }
+                    handles.invSetItemStack17.invoke(inv, stack);
+                } else {
+                    if (menu == null || handles.menuSetCarried == null) {
+                        return false;
+                    }
+                    Object stack = createClampedSingleStack(itemHash, count, metaId);
+                    if (stack == null) {
+                        return false;
+                    }
+                    handles.menuSetCarried.invoke(menu, stack);
+                }
+                broadcastIfPossible();
+                return true;
+            } catch (Throwable t) {
+                rethrowIfError(t);
+                warn(diag, "VXFER_GIVE_CURSOR", "giveToCursor failed: " + t);
+                return false;
+            }
+        }
+
+        @Override
+        public boolean giveToHotbarSlot(int hotbarSlot, long itemHash, int count, int metaId) {
+            if (resolver == null || hotbarSlot < 0 || hotbarSlot >= UTILITY_HOTBAR_SLOTS
+                || itemHash == 0L || !isValidGiveCount(count)
+                || handles.playerGetInventory == null || handles.invSetItem == null) {
+                return false;
+            }
+            try {
+                Object inv = handles.playerGetInventory.invoke(player);
+                if (inv == null) {
+                    return false;
+                }
+                Object stack = createClampedSingleStack(itemHash, count, metaId);
+                if (stack == null) {
+                    return false;
+                }
+                handles.invSetItem.invoke(inv, hotbarSlot, stack);
+                if (handles.invMarkDirty17 != null) {
+                    handles.invMarkDirty17.invoke(inv);
+                }
+                broadcastIfPossible();
+                return true;
+            } catch (Throwable t) {
+                rethrowIfError(t);
+                warn(diag, "VXFER_GIVE_HOTBAR", "giveToHotbarSlot failed: " + t);
+                return false;
+            }
+        }
+
+        private Object createClampedSingleStack(long itemHash, int count, int metaId) {
+            Object probe = resolver.createStack(itemHash, 1, metaId);
+            if (probe == null) {
+                return null;
+            }
+            int maxStack = handles.readStackMax(probe, diag);
+            int grant = Math.min(count, maxStack);
+            return grant == 1 ? probe : resolver.createStack(itemHash, grant, metaId);
         }
 
         @Override
