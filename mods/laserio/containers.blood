@@ -478,24 +478,84 @@ pub fn new_filter_session(
     s
 }
 
-/// Copies the 15 `GhostFilter` slots from `s` into `fdef`, preserving canonical 64-bit item
-/// hashes, `meta_id: u32`, and counting-filter target counts without consuming real items.
-pub fn sync_filter_session_to_def(s: storage.ContainerSession, mut fdef: FilterDef, res_kind: u8) {
-    let i: u64 = 0u64
-    while i < FILTER_SLOT_COUNT {
-        let st: storage.SlotStack = s.get_slot(FILTER_SLOT_GHOST_START + i.to_u16())
-        if storage.SlotStack.is_empty(st) {
-            FilterDef.clear_slot(mut fdef, i)
-        } else {
-            let ck: content.CanonicalKey = content.CanonicalKey.new(res_kind, st.item_hash)
-            let _: bool = FilterDef.set_canonical_slot(mut fdef, i, ck, st.meta_id, st.count.to_i64())
-        }
-        i += 1u64
+priv fn lc_key_is_fluid(key: resource.ResourceKey) -> bool {
+    resource.key_kind(key) is .Some(.Fluid)
+}
+
+priv fn lc_filter_display_count(raw_amount: i64, is_fluid: bool, cap: i32) -> i32 {
+    let eff_cap: i32 = if cap <= 0i32 { 1i32 } else { cap }
+    if raw_amount <= 0i64 {
+        return 1i32
+    }
+    let disp: i64 = if is_fluid { fluid_units_to_mb(raw_amount) } else { raw_amount }
+    if disp <= 0i64 {
+        1i32
+    } else if disp > eff_cap.to_i64() {
+        eff_cap
+    } else {
+        disp.to_i32()
     }
 }
 
-/// Loads `fdef`'s 15 ghost slots into `s`'s `GhostFilter` slots (`0..15`).
-pub fn load_filter_def_into_session(fdef: FilterDef, mut s: storage.ContainerSession) {
+priv fn lc_filter_sync_cap(st_max_stack: i32, res_kind: u8) -> i32 {
+    let kind_cap: i32 = filter_count_max_for_kind(res_kind)
+    if st_max_stack == FILTER_COUNT_GHOST_MAX && kind_cap > FILTER_COUNT_GHOST_MAX {
+        FILTER_COUNT_GHOST_MAX
+    } else {
+        kind_cap
+    }
+}
+
+priv fn lc_filter_key_matches_res_kind(key: resource.ResourceKey, res_kind: u8) -> bool {
+    match content.canonical_kind_to_resource_kind(res_kind) {
+        .Some(rk) => resource.key_kind_raw(key) == rk,
+        .None => false,
+    }
+}
+
+priv fn lc_sync_filter_ghost_slot(
+    mut fdef: FilterDef,
+    slot: u64,
+    st: storage.SlotStack,
+    res_kind: u8,
+) -> bool {
+    let prev: FilterSlotEntry = fdef.slots[slot]
+    let prev_ch: u64 = fdef.canonical_hashes[slot]
+    let prev_live: bool = !resource.key_is_empty(prev.key)
+    let is_legacy_same: bool = prev_live && prev_ch == 0u64 && st.item_hash == prev.key.bits
+    let is_canonical_same: bool = prev_live
+        && prev_ch != 0u64
+        && st.item_hash == prev_ch
+        && st.meta_id == resource.key_meta_hash(prev.key)
+        && lc_filter_key_matches_res_kind(prev.key, res_kind)
+    let is_fluid: bool = res_kind == content.RES_KIND_FLUID
+    let cap: i32 = lc_filter_sync_cap(st.max_stack, res_kind)
+    let next_amount: i64 = if (is_legacy_same || is_canonical_same)
+        && st.count == lc_filter_display_count(prev.amount, is_fluid, cap)
+    {
+        prev.amount
+    } else if is_fluid {
+        mb_to_fluid_units(st.count.to_i64())
+    } else {
+        st.count.to_i64()
+    }
+    if is_legacy_same {
+        let _: bool = FilterDef.set_slot(mut fdef, slot, prev.key, next_amount)
+        true
+    } else {
+        let ck: content.CanonicalKey = content.CanonicalKey.new(res_kind, st.item_hash)
+        let _: bool = FilterDef.set_canonical_slot(mut fdef, slot, ck, st.meta_id, next_amount)
+        false
+    }
+}
+
+priv fn lc_load_filter_def_into_session(
+    fdef: FilterDef,
+    mut s: storage.ContainerSession,
+    use_explicit_kind: bool,
+    res_kind: u8,
+    cap: i32,
+) {
     let i: u64 = 0u64
     while i < FILTER_SLOT_COUNT {
         let entry: FilterSlotEntry = fdef.slots[i]
@@ -507,19 +567,41 @@ pub fn load_filter_def_into_session(fdef: FilterDef, mut s: storage.ContainerSes
         if hash == 0u64 || resource.key_is_empty(entry.key) {
             let _: bool = s.set_slot(FILTER_SLOT_GHOST_START + i.to_u16(), storage.SlotStack.empty())
         } else {
-            let cnt: i32 = if entry.amount <= 0i64 {
-                1i32
-            } else if entry.amount > FILTER_COUNT_GHOST_MAX.to_i64() {
-                FILTER_COUNT_GHOST_MAX
+            let is_fluid: bool = if use_explicit_kind {
+                res_kind == content.RES_KIND_FLUID
             } else {
-                entry.amount.to_i32()
+                lc_key_is_fluid(entry.key)
             }
-            let st: storage.SlotStack = storage.SlotStack.new(hash, cnt, FILTER_COUNT_GHOST_MAX, resource.key_meta_hash(entry.key))
+            let cnt: i32 = lc_filter_display_count(entry.amount, is_fluid, cap)
+            let st: storage.SlotStack = storage.SlotStack.new(hash, cnt, cap, resource.key_meta_hash(entry.key))
             let _: bool = s.set_slot(FILTER_SLOT_GHOST_START + i.to_u16(), st)
         }
         i += 1u64
     }
     s.clear_dirty()
+}
+
+/// Copies the 15 `GhostFilter` slots from `s` into `fdef`, preserving canonical 64-bit item
+/// hashes, `meta_id: u32`, legacy packed `ResourceKey`s whose bits remain unchanged, and
+/// unchanged raw counting-filter targets (converting edited `RES_KIND_FLUID` mB counts via
+/// `mb_to_fluid_units`) without consuming real items.
+pub fn sync_filter_session_to_def(s: storage.ContainerSession, mut fdef: FilterDef, res_kind: u8) {
+    let i: u64 = 0u64
+    while i < FILTER_SLOT_COUNT {
+        let st: storage.SlotStack = s.get_slot(FILTER_SLOT_GHOST_START + i.to_u16())
+        if storage.SlotStack.is_empty(st) {
+            FilterDef.clear_slot(mut fdef, i)
+        } else {
+            let _: bool = lc_sync_filter_ghost_slot(mut fdef, i, st, res_kind)
+        }
+        i += 1u64
+    }
+}
+
+/// Loads `fdef`'s 15 ghost slots into `s`'s `GhostFilter` slots (`0..15`), converting fluid
+/// targets to millibuckets before clamping to `FILTER_COUNT_GHOST_MAX`.
+pub fn load_filter_def_into_session(fdef: FilterDef, mut s: storage.ContainerSession) {
+    lc_load_filter_def_into_session(fdef, mut s, false, 0u8, FILTER_COUNT_GHOST_MAX)
 }
 
 /// Creates a fresh 51-slot `storage.ContainerSession` for standalone `HolderScreen`
@@ -604,36 +686,15 @@ pub fn new_filter_session_for_resource(
     s
 }
 
-/// Loads `fdef`'s 15 ghost slots into `s`'s `GhostFilter` slots (`0..15`), clamping amounts
-/// to `filter_count_max_for_kind(res_kind)`.
+/// Loads `fdef`'s 15 ghost slots into `s`'s `GhostFilter` slots (`0..15`), converting
+/// `RES_KIND_FLUID` targets to millibuckets before clamping to `filter_count_max_for_kind(res_kind)`.
 pub fn load_filter_def_into_session_for_resource(
     fdef: FilterDef,
     mut s: storage.ContainerSession,
     res_kind: u8,
 ) {
     let cap: i32 = filter_count_max_for_kind(res_kind)
-    let i: u64 = 0u64
-    while i < FILTER_SLOT_COUNT {
-        let entry: FilterSlotEntry = fdef.slots[i]
-        let hash: u64 = if fdef.canonical_hashes[i] != 0u64 {
-            fdef.canonical_hashes[i]
-        } else {
-            entry.key.bits
-        }
-        if hash == 0u64 || resource.key_is_empty(entry.key) {
-            let _: bool = s.set_slot(FILTER_SLOT_GHOST_START + i.to_u16(), storage.SlotStack.empty())
-        } else {
-            let cnt: i32 = if entry.amount <= 0i64 {
-                1i32
-            } else {
-                clamp_filter_count(entry.amount, res_kind)
-            }
-            let st: storage.SlotStack = storage.SlotStack.new(hash, cnt, cap, resource.key_meta_hash(entry.key))
-            let _: bool = s.set_slot(FILTER_SLOT_GHOST_START + i.to_u16(), st)
-        }
-        i += 1u64
-    }
-    s.clear_dirty()
+    lc_load_filter_def_into_session(fdef, mut s, true, res_kind, cap)
 }
 
 /// Adjusts a `FilterCount` ghost slot by `delta` without creating or destroying real items,
@@ -1679,9 +1740,9 @@ pub fn open_node_session_with_meta(
     s
 }
 
-/// Synchronizes a `LaserNodeScreen` session back into `(node, face)` of `w`, decoding full
-/// `MCP1` `COMP_KEY_CARD_DATA` payloads from `meta` whenever present so moving or swapping
-/// cards across slots preserves settings, embedded filters, and `OverclockerCard`s.
+/// Synchronizes a `LaserNodeScreen` session back into `(node, face)` of `w`, decoding every
+/// occupied card slot through `decode_card_into_pool` so moving or swapping cards preserves
+/// settings, embedded filters, and `OverclockerCard`s while blank cards reset to default.
 pub fn sync_node_session_to_world_with_meta(
     s: storage.ContainerSession,
     mut w: LaserWorld,
@@ -1702,33 +1763,18 @@ pub fn sync_node_session_to_world_with_meta(
         }
         if kind == CARD_EMPTY {
             let _: CardConfig = LaserWorld.remove_card(mut w, node, face, i)
-        } else if meta_has_card_data(meta, st.meta_id) {
-            match decode_card_into_pool(meta, st.meta_id, kind, mut w.filters) {
+        } else {
+            let target: CardConfig = match decode_card_into_pool(meta, st.meta_id, kind, mut w.filters) {
                 .Some(decoded) => {
                     if decoded.kind == kind {
-                        let _: bool = LaserWorld.set_card(mut w, node, face, i, decoded)
+                        decoded
                     } else {
-                        let _: bool = LaserWorld.set_card(mut w, node, face, i, CardConfig.new(kind))
+                        CardConfig.new(kind)
                     }
                 },
-                .None => {
-                    let _: bool = LaserWorld.set_card(mut w, node, face, i, CardConfig.new(kind))
-                },
+                .None => CardConfig.new(kind),
             }
-        } else {
-            let existing: CardConfig = LaserWorld.get_card(w, node, face, i)
-            if existing.kind == kind {
-                if st.meta_id != component.META_ID_EMPTY && existing.filter_id != st.meta_id {
-                    existing.filter_id = st.meta_id
-                    let _: bool = LaserWorld.set_card(mut w, node, face, i, existing)
-                }
-            } else {
-                let fresh: CardConfig = CardConfig.new(kind)
-                if st.meta_id != component.META_ID_EMPTY {
-                    fresh.filter_id = st.meta_id
-                }
-                let _: bool = LaserWorld.set_card(mut w, node, face, i, fresh)
-            }
+            let _: bool = LaserWorld.set_card(mut w, node, face, i, target)
         }
         i += 1u64
     }
@@ -1936,14 +1982,20 @@ pub fn sync_filter_session_to_def_with_catalog(
         if storage.SlotStack.is_empty(st) {
             FilterDef.clear_slot(mut fdef, i)
         } else {
-            let ck: content.CanonicalKey = content.CanonicalKey.new(res_kind, st.item_hash)
-            let _: bool = FilterDef.set_canonical_slot(mut fdef, i, ck, st.meta_id, st.count.to_i64())
+            let retained_legacy: bool = lc_sync_filter_ghost_slot(mut fdef, i, st, res_kind)
             if fdef.kind == FILTER_MOD {
-                let rk: resource.ResourceKey = canonical_key_to_resource(ck, 0u32)
-                let mid: u16 = ResourceCatalog.mod_of(cat, rk)
-                if mid == 0u16 {
-                    // Also check direct ResourceKey lookup when item_hash already carries raw bits.
-                    mid = ResourceCatalog.mod_of(cat, resource.key_from_bits(st.item_hash))
+                let mid: u16 = if retained_legacy {
+                    ResourceCatalog.mod_of(cat, fdef.slots[i].key)
+                } else {
+                    let ck: content.CanonicalKey = content.CanonicalKey.new(res_kind, st.item_hash)
+                    let rk: resource.ResourceKey = canonical_key_to_resource(ck, 0u32)
+                    let found: u16 = ResourceCatalog.mod_of(cat, rk)
+                    if found == 0u16 {
+                        // Also check direct ResourceKey lookup when item_hash already carries raw bits.
+                        ResourceCatalog.mod_of(cat, resource.key_from_bits(st.item_hash))
+                    } else {
+                        found
+                    }
                 }
                 let _: bool = FilterDef.set_mod_slot(mut fdef, i, mid)
             }
@@ -1966,8 +2018,7 @@ pub fn sync_filter_session_to_def_with_mods(
         if storage.SlotStack.is_empty(st) {
             FilterDef.clear_slot(mut fdef, i)
         } else {
-            let ck: content.CanonicalKey = content.CanonicalKey.new(res_kind, st.item_hash)
-            let _: bool = FilterDef.set_canonical_slot(mut fdef, i, ck, st.meta_id, st.count.to_i64())
+            let _: bool = lc_sync_filter_ghost_slot(mut fdef, i, st, res_kind)
             if fdef.kind == FILTER_MOD {
                 let _: bool = FilterDef.set_mod_slot(mut fdef, i, slot_mod_ids[i])
             }
