@@ -1,15 +1,15 @@
 # Marrow Architectural Contract
 
-> **Authoritative Snapshot (synced against `85e14f9`, with `834d186` receipt/CLI notes; supersedes older inline Wave 1 identifiers below):**
+> **Authoritative Snapshot (synced against `96d15ba`; supersedes older inline Wave 1 identifiers below):**
 > - **Domain:** `https://marrowmc.com` (Cloudflare Workers Assets, active zone).
 > - **Standalone vanilla only:** Marrow targets unmodified vanilla Minecraft `1.21.1` and `26.1.2` via Java 25 `java.lang.classfile.ClassFile` and FFM (`Linker.Option.critical(false)`). Zero Forge, NeoForge, Fabric, Quilt, Sodium, Iris, Mixin, ASM, or LWJGL3ify hooks or fallbacks exist in Marrow. Pure vanilla `1.7.10` is tracked under `BLK-009`.
 > - **Canonical ABI & Wave 5-7 lock:** See `site/docs/specs/WAVE5_MASTER_ABI.md` for expanded `.clot` slots `0..15`, `HOOK_*` `0..39`, `CMD_*` `1..25` (including `CMD_SELECT_HOTBAR = 25`), `QUERY_*` `1..12` (including `QUERY_ASSET_LIST = 9`, `QUERY_MODEL_QUADS = 10`), `OUT_SET_ANGLES = 1 << 10`, `MarrowProxyBlock` `stateBits`, `MVID1` recording format, `ALSOFT_DRIVERS=null` / `wave` silent audio policy, and canonical seed `0x6D6172726F77` (`120265299357559`).
-> - **Current workspace (Proposal A layout):** `64` Blood packages in root `workspace.blood`, `244` dependency edges, `0` cycles, `0` upward deps (verified at `85e14f9`; `cli/cmd_new_check.blood` permits the single acyclic intra-Tier-5 mod edge `bloodstream -> probe`; `834d186` adds `video` and `launcher` deps to `cli`, bringing edges to `246`).
+> - **Current workspace (Proposal A layout):** `63` Blood packages in root `workspace.blood`, `254` dependency edges, `0` cycles, `0` upward deps (verified via `marrow check .` at `96d15ba`; legacy `packages/game/sim` deleted and `BLK-012` closed, with `TrigramIndex` and `ascii_lower` moved to Tier-0 `packages/core/text`; `cli/cmd_new_check.blood` permits the single acyclic intra-Tier-5 mod edge `bloodstream -> probe`).
 > - **Top-level directories:** `packages/{core,game,engine,agent,sdk,runtime}`, `kits/{vanilla,studio}`, `cli`, `mods/*` (`bloodstream` plus 5 ported mods: `mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio`), `examples/*` (`ember`, `showcase`, `vitals`, `optic`, `probe`, `siphon`), `host`, `site` (`site/docs/specs/`, `site/docs/ledgers/`), and `tests` (`tests/e2e/`, `tests/bench/receipts/`).
 > - **Public vocabulary:** `Marrow` (loader, CLI `marrow`, SDK `namespace marrow`, 10-function C ABI `marrow_*`), `Bloodstream` (first-party shader mod), `.marrow` (single mod), `.clot` (fused `mmap` pack image), `marrow.blood` (manifest), and `marrow.lock` (lockfile).
-> - **5-service SDK (`packages/sdk`, package `marrow`, `namespace marrow`):** `Host`, `Ui`, `Gpu`, `World`, and `Data`, plus `< 10 ms` zero-JVM `SimHost` (see `WAVE5_MASTER_ABI.md` Section 5; legacy Wave-1 `sim` facade remains at Tier 0 pending `BLK-012`).
+> - **5-service SDK (`packages/sdk`, package `marrow`, `namespace marrow`):** `Host`, `Ui`, `Gpu`, `World`, and `Data`, plus `< 10 ms` zero-JVM `SimHost` (see `WAVE5_MASTER_ABI.md` Section 5; legacy Wave-1 `packages/game/sim` is deleted and `BLK-012` is closed).
 > - **Hard security rule:** Never mention internal model IDs, codenames, or early-access/embargoed model names in any file, comment, doc, or page.
-> - **Media & receipts (`BLK-010`):** Public captures on `marrowmc.com` must come from standalone Marrow on unmodified vanilla Minecraft; receipts live in `tests/bench/receipts/`.
+> - **Media & receipts (`BLK-010`):** Public captures on `marrowmc.com` must come from standalone Marrow on unmodified vanilla Minecraft. All `45/45` live standalone `26.1.2` docs captures are complete (`30` WebP stills + `15` fixed-step VP9 WebM videos, with Opus audio on `first-effects`; `0` pending in `tests/e2e/capture_plan.json`, `f48d81c` / `1920545`). Receipts live in `tests/bench/receipts/`.
 **Marrow** is a bare-metal, zero-pass-the-parcel Minecraft mod loader, capability-safe mod SDK, fused pack compiler, agent-first headless driver, and public documentation site written in **Blood**. One native core (`marrow.dll` / `libmarrow.dylib` / `libmarrow.so`) and one razor-thin Java host adapter (`graft`) run the exact same Blood mods across **Minecraft `1.7.10`, `1.21.1`, and `26.1.2`** on **Windows (`x86_64`), macOS (`arm64`), and Linux (`x86_64`)**.
 
 ---
@@ -52,12 +52,12 @@ Every Blood file in this repository MUST compile cleanly without edits on both t
 
 ### 1.2 Compiler-Verified Repository & Workspace Layout
 
-Root `workspace.blood` explicitly enumerates **`64` Blood packages** under Proposal A layout (no `../` members and no Windows symlinks):
+Root `workspace.blood` explicitly enumerates **`63` Blood packages** under Proposal A layout (no `../` members and no Windows symlinks; legacy `packages/game/sim` deleted in `96d15ba`, `BLK-012` closed):
 
 | Group | Count | Workspace Members |
 |---|---:|---|
 | `packages/core/*` | `14` | `bcfg`, `diag`, `expr`, `http`, `image`, `manifest`, `math`, `nbt`, `pack`, `save`, `semver`, `text`, `wire`, `zip` |
-| `packages/game/*` | `16` | `ai`, `cmd`, `combat`, `content`, `craft`, `graph`, `net`, `noise`, `portal`, `progress`, `resource`, `schematic`, `sim`, `storage`, `thermo`, `worldgen` |
+| `packages/game/*` | `15` | `ai`, `cmd`, `combat`, `content`, `craft`, `graph`, `net`, `noise`, `portal`, `progress`, `resource`, `schematic`, `storage`, `thermo`, `worldgen` |
 | `packages/engine/*` | `12` | `anim`, `audio`, `chunk`, `font`, `gpu`, `input`, `layout`, `mesh`, `particle`, `sys`, `theme`, `ui` |
 | `packages/agent/*` | `5` | `agent`, `bot`, `importer`, `launcher`, `video` |
 | `packages/sdk`, `packages/runtime` | `2` | `packages/sdk` (`marrow`), `packages/runtime` (`runtime`) |
@@ -65,17 +65,17 @@ Root `workspace.blood` explicitly enumerates **`64` Blood packages** under Propo
 | `cli` | `1` | `cli` (`marrow` / `marrow.exe`) |
 | `mods/*` | `6` | `bloodstream`, `mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio` |
 | `examples/*` | `6` | `ember`, `showcase`, `vitals`, `optic`, `probe`, `siphon` |
-| **Total** | **`64`** | **`244` edges, `0` cycles, `0` upward deps** (at `85e14f9`; `246` edges at `834d186`) |
+| **Total** | **`63`** | **`254` edges, `0` cycles, `0` upward deps** (verified via `marrow check .` at `96d15ba`) |
 
 Non-Blood directories sit alongside the Blood workspace: `host/` (Java 25 standalone vanilla agent and `--release 8` bootstrap bridge), `site/` (React + TypeScript + Vite SSR frontend for `marrowmc.com`, plus `site/docs/`), and `tests/` (`tests/e2e/`, `tests/bench/`).
 
 ### 1.3 Strict-DAG Package Matrix (`Tier(dep) < Tier(pkg)`)
 
-`cli/cmd_new_check.blood::package_tier` enforces strict `Tier(dep) < Tier(pkg)` across Tiers `0..4` and `6`, forbids upward dependencies out of Tier `5` and non-mod intra-Tier-5 edges, and runs 3-color DFS over intra-Tier-5 mod edges. At `85e14f9`: **`64` packages, `244` edges, `0` cycles, `0` upward deps** (one acyclic intra-Tier-5 mod edge: `bloodstream -> probe`). In `834d186`, `cli` (Tier 4) adds `video` (Tier 1) and `launcher` (Tier 1), keeping `0` cycles and `0` upward deps at `246` edges.
+`cli/cmd_new_check.blood::package_tier` enforces strict `Tier(dep) < Tier(pkg)` across Tiers `0..4` and `6`, forbids upward dependencies out of Tier `5` and non-mod intra-Tier-5 edges, and runs 3-color DFS over intra-Tier-5 mod edges. At `96d15ba`: **`63` packages, `254` edges, `0` cycles, `0` upward deps** (one acyclic intra-Tier-5 mod edge: `bloodstream -> probe`).
 
 | Tier | Count | Packages (`package.blood` name; `caps: []` unless noted) |
 |---:|---:|---|
-| **0** | `21` | `wire`, `pack`, `math`, `image`, `sim`, `sys` (C11 `SysC` `msys_*`), `resource`, `graph`, `thermo`, `nbt`, `text`, `cmd`, `semver`, `audio`, `font`, `zip`, `input`, `expr`, `theme`, `http`, `bcfg` |
+| **0** | `20` | `wire`, `pack`, `math`, `image`, `sys` (C11 `SysC` `msys_*`), `resource`, `graph`, `thermo`, `nbt`, `text` (includes `TrigramIndex` + `ascii_lower`), `cmd`, `semver`, `audio`, `font`, `zip`, `input`, `expr`, `theme`, `http`, `bcfg` |
 | **1** | `18` | `manifest`, `save`, `craft`, `layout`, `mesh`, `content`, `combat`, `ai`, `net`, `noise`, `anim`, `schematic`, `particle`, `diag`, `portal`, `chunk`, `video`, `launcher` |
 | **2** | `7` | `marrow` (`packages/sdk`), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu` |
 | **3** | `1` | `ui` |
@@ -86,7 +86,7 @@ Non-Blood directories sit alongside the Blood workspace: `host/` (Java 25 standa
 
 > **Note on Blood `package.blood` `caps` vs `marrow.blood` engine `caps`:** Every Tier 5 mod sets `caps: []` in `package.blood` (except `bloodstream`, which declares `test_caps: [.Fs]` for tests only) and declares Minecraft engine capabilities (`[.Hud]`, `[.Machine, .Hud, .Net]`, etc.) in `marrow.blood`, enforced statically by `manifest` when generating `generated_dispatch.blood`.
 >
-> **Note on historical Sections 2-4 below:** Sections 2, 3, and 4 retain the original Wave 1 baseline wire/symbol notes (earlier names `plasma`, `clot`, `heme`, `ichor`, `sanguine`, `sinew`, `aorta`, `tissue`, `triage`, `valve`, `graft` map to `wire`, `pack`, `manifest`, `math`/`image`, `sim`, `sys`, `gpu`, `ui`, `agent`, `runtime`, `host`). For authoritative current ABI slots `0..15`, `CMD_*` `1..25`, `QUERY_*` `1..12`, `OUT_*` `0..10`, `MarrowProxyBlock` `stateBits`, `MVID1`, and the 5-service SDK, use `site/docs/specs/WAVE5_MASTER_ABI.md`.
+> **Note on historical Sections 2-4 below:** Sections 2, 3, and 4 retain the original Wave 1 baseline wire/symbol notes (earlier names `plasma`, `clot`, `heme`, `ichor`, `sanguine`, `sinew`, `aorta`, `tissue`, `triage`, `valve`, `graft` map to `wire`, `pack`, `manifest`, `math`/`image`, deleted `sim`, `sys`, `gpu`, `ui`, `agent`, `runtime`, `host`; `TrigramIndex` moved to Tier-0 `packages/core/text` and `MachineWorld` was replaced by `graph`, `resource`, and `noise`). For authoritative current ABI slots `0..15`, `CMD_*` `1..25`, `QUERY_*` `1..12`, `OUT_*` `0..10`, `MarrowProxyBlock` `stateBits`, `MVID1`, and the 5-service SDK, use `site/docs/specs/WAVE5_MASTER_ABI.md`.
 
 ---
 
@@ -597,13 +597,14 @@ pub fn poll_once(mut srv: AgentServer, mut frame: wire.HostFrame, ui: ui.UiConte
 
 ### 5.2 `cli` (`marrow.exe` / `marrow`)
 
-Single native Blood binary (`cli/`) exposing `21` subcommands at `85e14f9` and `22` subcommands at `834d186` (adding `arena-init` and `.mvid` input decoding in `encode-web` / `capture-docs`). Global flags: `-V`, `--version`, `-h`, `--help`.
+Single native Blood binary (`cli/`) exposing `23` subcommands at `96d15ba` (added `arena-init` and `.mvid` decoding in `834d186`, and `prop` in `378ded2`). Global flags: `-V`, `--version`, `-h`, `--help`.
 
 | Command | Synopsis & Purpose |
 |---|---|
 | `new` | `new <mod-id> [--dir <p>] [--ui\|--gpu\|--world]` - scaffold a starter Blood mod. |
 | `check` | `check [workspace-root] [--blood] [--json]` - verify strict `Tier(dep) < Tier(pkg)` DAG and mod acyclicity. |
 | `test` | `test [mod-dir] [args...]` - run `blood test` with an isolated `--db`. |
+| `prop` | `prop [--seed <N\|0xHEX>] [--cases <N>] [--json]` - run `6` deterministic SplitMix64 property-based test suites (`pack`, `manifest`, `image`, `video`, `launcher`, `zip`; defaults: seed `0x6D6172726F77`, `100` cases/suite; added in `378ded2`). |
 | `build` | `build <mod-dir> [--dev\|--release] [-o <out>]` - build a hot-reloadable `--cdylib` mod (`--rt-prefix bmod`). |
 | `fuse` | `fuse <mods-dir> -o <out.clot> [opts]` - pack manifests and assets into a `.clot` image. |
 | `inspect` | `inspect <file.clot> [--json]` - `mmap`, verify BLAKE3-256, and print mods plus all 16 sections (`0..15`). |
@@ -661,13 +662,13 @@ Single native Blood binary (`cli/`) exposing `21` subcommands at `85e14f9` and `
 - **`examples/vitals` (`caps: [.Hud]`):** Top-left FPS telemetry strip, sparkline, and boot/mod timings (`F6`).
 - **`examples/optic` (`caps: [.Render, .Input]`):** Scroll-adjustable zoom (`C`) and detached freecam (`F7`).
 - **`examples/probe` (`caps: [.Host, .Hud, .Input]`):** Live mod inspector, capability badges, trap log, and hot-reload/toggle controls (`F8`).
-- **`examples/siphon` (`caps: [.Gen, .Machine, .Hud, .Net]`, `side: .Both`):** Logistics and worldgen sample mod backed by `sim.MachineWorld`.
+- **`examples/siphon` (`caps: [.Gen, .Machine, .Hud, .Net]`, `side: .Both`):** Logistics and worldgen sample mod backed by `graph`, `resource`, and `noise` (migrated off deleted `sim` in `060870b`).
 
 ### 6.2 Public Website (`site/`)
 - **Stack:** Standalone **Bun + Vite 8 + React 19 + TypeScript + vanilla CSS + static SSR prerender** (`site/scripts/prerender.tsx`). Zero Tailwind, zero chart libraries, zero router packages, custom Blood syntax highlighter. Palette: `#070707` obsidian canvas, `#161616`/`#242424` surfaces, `#dc1f3a` crimson accent, `Geist` + `Geist Mono`.
 - **Interactive Surfaces & Routes:**
   - `/` (Landing): Hero WebGL2 voxel shader hairline comparator docked to an interactive **200-Mod Boot Race** (`pack.clot` `mmap` vs legacy JAR/Mixin scan), **Hot-Reload & 3-Strike Trap Firewall Toy**, **9-Hop Pass-the-Parcel vs 1-Beam Zero-Parcel Architecture Diagram**, **Capability Firewall Playground** (`caps: []` live checker), receipt-backed **`BenchPanel`** (reading real JSON receipts from `marrow/bench/receipts/`: RTX 5070 Ti + Apple M4 Air + 200-mod boot + `siphon` 10k-node SoA tick + bundle size vs Fabric/NeoForge), and **MC x OS x Mode Install Matrix** (`1.7.10` / `1.21.1` / `26.1.2` x `Win` / `macOS` / `Linux` x `Prism` / `CLI` / `Agent MCP`).
-  - `/docs` (6 handwritten guides: Quickstart, First Mod in 60s, Capability Model & `.clot` Architecture, Porting Graphics & Tech Mods, Headless Agent Driver & MCP, Multi-Version `1.7.10`->`26.1.2` Guide).
+  - `/docs` (`28` guides backed by `25` demo stages and `45/45` live standalone `26.1.2` captures: `30` WebP stills + `15` VP9 WebM videos, `0` pending).
   - `/api` (Auto-generated SDK reference produced by `bun run site/scripts/gen_docs.ts` parsing `///` doc comments and `pub service`/`pub struct`/`pub fn` signatures directly from `marrow/sdk/*.blood`).
   - `/playground` (Interactive manifest/capability/dispatch explorer showing live `heme` fused `generated_dispatch.blood` codegen and `.clot` section inspector).
 

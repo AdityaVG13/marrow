@@ -4,6 +4,8 @@
 
 **Re-audit summary (commit `85e14f9`):** Across all **64 workspace packages** (`458` `.blood` files, `241,067` lines) plus root `workspace.blood` and `tests/e2e/prop_test.blood` (`460` tracked `.blood` files, `241,850` lines), the mandatory source-code breaking diff is **14 sites across 5 `.blood` files**: **13** `std.sys` layer/call sites across 4 files plus **1** `@budget` `=` to `:` normalization in 1 file. Adding **2** manifest updates (`workspace.blood` toolchain pin and `examples/probe/package.blood` `unloaded` normalization) and **1** user-facing `marrow skill` idiom section (`cli/cmd_new_check.blood:1102-1112`) brings the full atomic cutover to **17 edit sites across 8 files** (plus 7 optional comment-only version notes). **Zero new breaking sites** were introduced across `+102,356 / -6,942` lines added between the prior audit (`b8bc0bb`, 259 `.blood` files under `marrow/**`) and `85e14f9` (`85e14f953bd5d2973f29efd52c69a1ed3038b79f`); only paths and line numbers shifted after the `5519be4` layout reorganization and Wave 5-8 additions. *(Note: the prior revision's headline reported "12 call/layer sites across 4 source files" while listing the exact same 13 sites (`2 + 1 + 1 + 5 + 4 = 13`); this revision corrects that arithmetic to 13 call/layer sites, 14 total source-code breaking sites.)*
 
+**Status update (`96d15ba`):** Workspace member count is now **`63`** (`packages/game/sim` deleted in `96d15ba`, `BLK-012` closed), strictly below the old 64-member compiler seed cap. Two cutover items are **already fixed**: `R4` (`packages/core/pack/lib.blood:1244` `@budget` `=` -> `:`, landed in `3e4546d`, squashed from `bd93987`) and `M2` (`examples/probe/package.blood:4` `batches` -> `unloaded`, landed in `15d7ac8`). Remaining mandatory source-code breaks drop from `14` across `5` files to **`13` across `4` files** (`R1..R3`, re-checked via `git grep`), and remaining atomic cutover edits drop from `17` across `8` files to **`15` across `6` files** (`R1..R3` + `M1` + `C1`).
+
 | Host | Current Baseline | Target Archive (`v0.0.18`) | Published SHA-256 |
 |---|---|---|---|
 | `vps` (`linux-x86_64`) | Unpinned / `0.0.13` | `blood-0.0.18-linux-x86_64.tar.gz` | `ec2498ae0e45470468e45f95a1bf99252517fa20f1eee1e14602387c369d0101` |
@@ -79,14 +81,14 @@ Audited against `v0.0.18` `std.sig`, `pkg.sig`, `UPGRADE.md`, `api-diff.txt`, `v
 | `BLD-004` | **Partial** | K2 (`query-v2`, `.blood/store-main`) auto-syncs without `blood load .` and locks `owner` via non-blocking `ReadNonBlockNoFollow` + `flock` (`compiler/store_v2/open_session_lock_tests.blood`), but parallel writers on one checkout still contend on one store lock. | Drop `--db` for interactive single-process runs; **keep** isolated `--db <temp>` for parallel multi-package `marrow` subprocesses and agent swarms. |
 | `BLD-005` | **Mostly** *(2 of 3 fixed)* | K2 `blood test` links package `ffi` for `extern service` tests (`compiler/drive/test_run/runner_ffi_tests.blood`, `#5554` repeatable `-k`/`--exact`/`-x`), and `blood check <dir>/` works directly (`windows.yml`: `blood check std/ compiler/ pkg/`). `blood build` still takes `<pkg>.main` or `<pkg> --cdylib`. | Close `-k` FFI and `check <dir>` items; use `blood check` / `blood check <dir>/` and `blood test -k`; keep `blood build cli.main` / `blood build <pkg> --cdylib`. |
 | `BLD-006` | **No** *(by design)* | `compiler/drive_core/workspace/discover.blood` (`pkg_member_escapes`) and `ReparsePoint` checks intentionally refuse `../` members and symlinked/junctioned directories. | Keep `workspace.blood` at repo root and full-copy temp dirs in `tests/e2e/prop_test.blood`. |
-| `BLD-007` | **No** | `compiler/drive_core/workspace/manifest/parse.blood` (`PackageManifest`) still requires `unloaded: [...]` or `batches` `exclude` for data-only `.blood` files. | Standardize `examples/probe/package.blood:4` on `unloaded: ["examples/probe/marrow.blood"]` (matching the other 13 mod/kit/example manifests). |
+| `BLD-007` | **No** | `compiler/drive_core/workspace/manifest/parse.blood` (`PackageManifest`) still requires `unloaded: [...]` or `batches` `exclude` for data-only `.blood` files. | **Done (`15d7ac8`):** `examples/probe/package.blood:4` now uses `unloaded: ["examples/probe/marrow.blood"]` (`14/14` mod/kit/example manifests aligned). |
 | `BLD-008` | **Yes** | Option 1B visibility (`language.md`, `compiler/check/sealed_field_tests.blood`, `std.meta.Field.private`): `priv` struct fields are `(pkg, ns)`-constructible inside same-namespace methods while sealed outside (`sealed_field_write`). | Close `BLD-008`; tighten internal struct fields in `packages/core/pack` back to `priv`. |
 | `BLD-009` | **No** | `std.sync.Shared.with_mutex` retains second-class inline callback escape bounds (`compiler/own/sig/ceiling.blood`). | Keep intermediate buffer copy in `packages/sdk/sim_host.blood` (`SimHost.recv`, `SimHost.asset`). |
-| `BLD-010` | **Partial** | `compiler/syntax/parse/attr.blood:12` accepts only `Punct.Colon` (`:`) for named attribute keys, and `compiler/eval/budget_tests.blood` wires `@budget` on `test` in VM runs, though `perf.md` still advises `priv fn` wrappers for native inlining fidelity. | Normalize `packages/core/pack/lib.blood:1244` (`=` -> `:`); keep `priv fn` `@budget(max_heap_allocs: 0)` wrappers. |
+| `BLD-010` | **Partial** | `compiler/syntax/parse/attr.blood:12` accepts only `Punct.Colon` (`:`) for named attribute keys, and `compiler/eval/budget_tests.blood` wires `@budget` on `test` in VM runs, though `perf.md` still advises `priv fn` wrappers for native inlining fidelity. | **`R4` fixed (`3e4546d`, squashed from `bd93987`):** `packages/core/pack/lib.blood` (was line `1244`, now `1326`) uses `:`; keep `priv fn` `@budget(max_heap_allocs: 0)` wrappers. |
 | `BLD-011` | **Partial** | `Keyword.Region` stays reserved in binding position (`token/kinds.blood`), while `words.blood` allows `.region` in member position (`WordPosition.Member`) and `r#region` escaped identifiers. | Keep `crop_region` / `r#region` (7 existing `r#region` sites) for local/method names (`provide { std.mem.Arena }` replaces `region` blocks). |
 | `BLD-012` | **No** | `compiler/syntax/parse/item.blood` (`item_fn`) still parses `parse_needs_row` strictly before `parse_fails_row`. | Keep `needs { ... } fails { ... }` signature order. |
 | `BLD-013` | **Yes** | `compiler/eval/interp_const.blood` implements blob-backed `@include_bytes` constants (embedded in native builds; linked-BIR VM eval reports `Gap` on blob consts). | Close `BLD-013`; adopt `@include_bytes` for built-in GLSL shaders, pixel font atlases, and `marrow skill` templates. |
-| `BLD-014` | **Partial** *(SIMD yes; `std140` no)* | `0.0.18` `std.simd` ships full `f32x2`/`f32x4`/`f32x8` (`load_slice`, `store_slice`, `fma`, `sqrt`, `min`, `max`, `clamp`, `reduce_*`, `select`). `pkg/abi/shader_decl.blood` emits WGSL, HLSL, Metal, and C, not OpenGL GLSL `std140`. | Adopt `std.simd.f32x4`/`f32x8` in `packages/core/math` & `packages/game/sim`; keep `UBO_*` `std140` offsets in `packages/core/wire` until `Dialect.GlslStd140` lands. |
+| `BLD-014` | **Partial** *(SIMD yes; `std140` no)* | `0.0.18` `std.simd` ships full `f32x2`/`f32x4`/`f32x8` (`load_slice`, `store_slice`, `fma`, `sqrt`, `min`, `max`, `clamp`, `reduce_*`, `select`). `pkg/abi/shader_decl.blood` emits WGSL, HLSL, Metal, and C, not OpenGL GLSL `std140`. | Adopt `std.simd.f32x4`/`f32x8` in `packages/core/math` & `packages/game/graph` SoA loops (`packages/game/sim` deleted in `96d15ba`); keep `UBO_*` `std140` offsets in `packages/core/wire` until `Dialect.GlslStd140` lands. |
 | `BLD-015` | **No** | `RuleId.BoolParamFlag` remains enabled at `Severity.Advice` (`compiler/lint/types.blood`), exiting `0` (`blood lint` fails only on `Severity.Warning`) and supporting `LintConfig.allowed`. | Keep open as low-priority style tuning (or replace 2-bool flags with enums). |
 | `BLD-016` | **Mostly** *(3 of 4 fixed)* | `0.0.18` adds `blood profile --static --cdylib PKG` & `--asm --cdylib --fn SYM PKG` (`cookbook.md`), static BIR alloc-witness propagation (`compiler/emit/budget_audit.blood`), and 2-arg MSVC `_setjmp` (`llvm.frameaddress.p0` in `llvm_cdylib_embed.blood`) + per-export arena scratch reset. | Adopt `blood profile --static --cdylib runtime` in `marrow bench`; narrow `BLD-016` to foreign-thread slab retention controls. |
 | `BLD-017` | **No** | Bitfields exist only inside `tools/blood-bindgen` C AST lowering, not as a user `@bitfield(u64)` attribute. | Keep manual bit-packing helpers on `ResourceKey` and `BlockPos`. |
@@ -119,30 +121,31 @@ Every tracked `.blood` file in the repository (`git ls-files '*.blood'` = `460`)
 | `tests/e2e/prop_test.blood` (standalone template) | 0 | 1 | 715 | 6 |
 | **Grand total scanned** | **64** | **460** | **241,850** | **819** |
 
+*(Update at `96d15ba`: `packages/game/sim` was deleted and `BLK-012` closed. `workspace.blood` now lists **`63`** workspace members: `48` `packages/`, `2` `kits/`, `6` `mods/`, `6` `examples/`, `1` `cli/`.)*
+
 ### 3.1 Exact Breaking-Site Table (Grouped by Rule)
 
 #### Rollup by Rule
 
-| Rule | Category | Severity | Sites | Distinct Files |
+| Rule | Category | Severity / Status | Remaining Sites | Distinct Files |
 |---|---|---|---:|---:|
 | `R1` | `std.sys.SystemNet` -> `std.sys.Net.Live` (`v0.0.18`) | Mandatory (compile break) | 3 | 2 |
 | `R2` | `std.sys.SystemRandom` -> `std.sys.Random.Live` (`v0.0.14..0.0.18`) | Mandatory (compile break) | 6 | 4 |
 | `R3` | `std.sys.Net.connect(u32, u16, ...)` -> `SocketAddr` (`#6435`) | Mandatory (compile break) | 4 | 1 |
 | *Subtotal* | *`std.sys` layer & call breaks (`R1..R3`)* | *Mandatory* | **13** | **4** |
-| `R4` | `@budget(key = val)` -> `@budget(key: val)` (`attr.blood:12`) | Mandatory (parse/attr break) | 1 | 1 |
-| **Total** | **Mandatory source-code breaking sites (`R1..R4`)** | **Mandatory** | **14** | **5** |
+| `R4` | `@budget(key = val)` -> `@budget(key: val)` (`attr.blood:12`) | **Already fixed** (`3e4546d`, squashed from `bd93987`; was 1) | 0 | 0 |
+| **Total** | **Remaining mandatory source-code breaking sites (`R1..R3`)** | **Mandatory** | **13** | **4** |
 | `M1` | Root `workspace.blood` toolchain pin (`"0.0.18"`) | Cutover manifest | 1 | 1 |
-| `M2` | `examples/probe/package.blood` `batches` exclude -> `unloaded` | Cutover hygiene | 1 | 1 |
+| `M2` | `examples/probe/package.blood` `batches` exclude -> `unloaded` | **Already fixed** (`15d7ac8`; was 1) | 0 | 0 |
 | `C1` | `cli/cmd_new_check.blood` `marrow skill` idiom text | Cutover template | 1 | 1 |
-| **Cutover total** | **All atomic cutover edits (`R1..R4` + `M1..M2` + `C1`)** | **Cutover** | **17** | **8** |
-| `N1` | Comment-only `0.0.12` / `0.0.13` references | Optional (non-breaking) | 7 | 7 |
+| **Cutover total** | **Remaining atomic cutover edits (`R1..R3` + `M1` + `C1`)** | **Cutover** | **15** | **6** |
+| `N1` | Comment-only `0.0.12` / `0.0.13` references | Optional (non-breaking; `85e14f9` count) | 7 | 7 |
 
-The 5 distinct source files containing mandatory breaking sites (`R1..R4`) are:
+The **4** distinct source files still containing mandatory breaking sites (`R1..R3`) are (`packages/core/pack/lib.blood` is already fixed):
 - `cli/main.blood` (2 sites: 1 `R1`, 1 `R2`)
 - `packages/agent/agent/tests.blood` (9 sites: 2 `R1`, 3 `R2`, 4 `R3`)
 - `packages/runtime/lib.blood` (1 site: 1 `R2`)
 - `packages/runtime/tests.blood` (1 site: 1 `R2`)
-- `packages/core/pack/lib.blood` (1 site: 1 `R4`)
 
 #### `R1`: Retired `std.sys.SystemNet` Layer (3 sites, 2 files)
 
@@ -160,7 +163,7 @@ The 5 distinct source files containing mandatory breaking sites (`R1..R4`) are:
 | 5 | `packages/agent/agent/tests.blood:713` | `agent` | `std.sys.SystemRandom,` | `std.sys.Random.Live,` | `marrow/agent/tests.blood:713` |
 | 6 | `packages/agent/agent/tests.blood:889` | `agent` | `std.sys.SystemRandom,` | `std.sys.Random.Live,` | `marrow/agent/tests.blood:889` |
 | 7 | `packages/agent/agent/tests.blood:923` | `agent` | `std.sys.SystemRandom,` | `std.sys.Random.Live,` | `marrow/agent/tests.blood:923` |
-| 8 | `packages/runtime/lib.blood:1626` | `runtime` | `std.sys.SystemRandom,` *(in `@export("marrow_init")`)* | `std.sys.Random.Live,` | `marrow/runtime/lib.blood:1350` |
+| 8 | `packages/runtime/lib.blood:2168` *(was `1626`)* | `runtime` | `std.sys.SystemRandom,` *(in `@export("marrow_init")`)* | `std.sys.Random.Live,` | `marrow/runtime/lib.blood:1350` |
 | 9 | `packages/runtime/tests.blood:186` | `runtime` | `std.sys.SystemRandom,` | `std.sys.Random.Live,` | `marrow/runtime/tests.blood:140` |
 
 *(Optional simplification in `cli/main.blood`: lines `8-14` can stay as explicit layers with `Net.Live`/`Random.Live`, or collapse into `std.sys.Host,` while keeping `sys.SysC,` on line `15`.)*
@@ -185,20 +188,20 @@ In `v0.0.18`, `std.sys.Net.connect(addr: std.sys.SocketAddr, timeout: Option<std
 | 12 | `packages/agent/agent/tests.blood:815` | `agent` | `std.sys.Net.connect(0x7f000001u32, srv.port.to_u16(), .None)?` | `std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.port.to_u16()), .None)?` | `marrow/agent/tests.blood:815` |
 | 13 | `packages/agent/agent/tests.blood:985` | `agent` | `std.sys.Net.connect(0x7f000001u32, live.port.to_u16(), .None)?` | `std.sys.Net.connect(std.sys.SocketAddr.localhost(live.port.to_u16()), .None)?` | `marrow/agent/tests.blood:985` |
 
-#### `R4`: `@budget` Named-Argument Separator (`=` -> `:`, 1 site, 1 file)
+#### `R4`: `@budget` Named-Argument Separator (`=` -> `:`) - **Already Fixed**
 
-In `v0.0.18`, `compiler/syntax/parse/attr.blood:12` parses named attribute keys strictly with `Punct.Colon` (`:`). Out of `111` `@budget` annotations in source code (all on `priv fn`), `110` already use `:` and `1` uses `=`.
+In `v0.0.18`, `compiler/syntax/parse/attr.blood:12` parses named attribute keys strictly with `Punct.Colon` (`:`). The single remaining `=` site at `85e14f9` (`packages/core/pack/lib.blood:1244`, now line `1326`) was fixed in `3e4546d` (squashed from `bd93987`). At `96d15ba`, all `169/169` `@budget(...)` attribute lines use `:` (`0` remaining `=` sites).
 
-| # | `file:line` | Package | Current Code | Replacement (`0.0.18`) | Prior Audit Ref (`b8bc0bb`) |
+| # | `file:line` | Package | Status | Replacement (`0.0.18`) | Prior Audit Ref (`b8bc0bb`) |
 |---:|---|---|---|---|---|
-| 14 | `packages/core/pack/lib.blood:1244` | `pack` | `@budget(max_heap_allocs = 0)` | `@budget(max_heap_allocs: 0)` | `marrow/pack/lib.blood:1172` |
+| 14 | `packages/core/pack/lib.blood:1244` *(now `1326`)* | `pack` | **Already fixed** (`3e4546d`, squashed from `bd93987`) | `@budget(max_heap_allocs: 0)` | `marrow/pack/lib.blood:1172` |
 
-#### Manifest & Cutover Companion Edits (`M1..M2`, `C1`: 3 sites, 3 files)
+#### Manifest & Cutover Companion Edits (`M1`, `C1`: 2 remaining sites, 2 files; `M2` already fixed)
 
 | Rule | `file:line` | Package / Scope | Required Cutover Change | Prior Audit Ref (`b8bc0bb`) |
 |---|---|---|---|---|
 | `M1` | `workspace.blood:1` | root | Add `toolchain: "0.0.18"` to root `Workspace { ... }` (`WorkspaceManifest.toolchain`, root-only, no leading `v`). | `workspace.blood` |
-| `M2` | `examples/probe/package.blood:4` | `probe` | Replace `batches: [Batch { name: "probe", include: ["examples/probe/*.blood"], exclude: ["examples/probe/marrow.blood"] }]` with `unloaded: ["examples/probe/marrow.blood"]` (only remaining manifest of 14 not on `unloaded`). | `marrow/mods/probe/package.blood` |
+| `M2` | `examples/probe/package.blood:4` | `probe` | **Already fixed (`15d7ac8`):** Replaced `batches` exclude with `unloaded: ["examples/probe/marrow.blood"]` (`14/14` mod/kit/example manifests now use `unloaded`). | `marrow/mods/probe/package.blood` |
 | `C1` | `cli/cmd_new_check.blood:1102-1112` | `cli` | Update `## 3. Blood 0.0.12 / 0.0.13 Idioms` header and bullets to `Blood 0.0.18` (`Vec.try_pop`, `Vec.zeroed_u8`, `Bytes.into_str`, `Net.Live` / `Random.Live`; keep the Windows `FreeLibrary` ban and parallel `--db` note). | `marrow/cli/cmd_new_check.blood:949-959` |
 
 #### `N1`: Optional Comment-Only `0.0.12` / `0.0.13` References (7 sites, 7 files, non-breaking)
@@ -219,14 +222,14 @@ These are doc/line comments only and do not block `0.0.18` compilation:
 - **Zero-hit breaking rules across all 460 `.blood` files:**
   - Language/syntax: `0` `let mut`, `0` `copy struct`/`copy enum`, `0` `recur(`, `0` unescaped `region` (all `7` hits are `r#region`), `0` `/* */` in code (all `60` raw matches are inside strings or `//` comments), `0` `::`, `0` `as <prim>` casts, `0` `@derive(Clone)` (only `Copy`, `Eq`, `Hash`, `Ord`), `0` `fails` before `needs`, `0` other `@attr(... = ...)` (only `@budget`, `@derive`, `@export`, `@overflow(wrap)`, `@repr(C)` are used), `0` `str`/`[T]`/`Vec` `.len` field accesses (all `56` `.len` hits are struct fields such as `std.sys.Stat.len`, `std.text.Decoded.len`, and Marrow span/ring/record fields).
   - Stdlib & `pkg/*`: `0` `std.test.expect_trap*` (`#5486`), `0` legacy `std.test` layers (`FixedClock`, `StepClock`, `MemEnv`, `MemSignals`, `*Stdio`, `*TlsRoots`, `TestPoll`, `SimPoll`, `*FakeProcess`, `FixedRandom`), `0` `std.text.to_bytes`, `0` `OrderedMap`/`SecureMap`/`BTreeMap` (all `63` `.lookup(` calls target `std.Map.lookup`, which remains live in `0.0.18`, or Marrow's own `MbPool`/`ItemIconAtlas`/`PacketRouter`), `0` `std.Log`/`std.log`, `0` `cli.OutBuf`/`cli.Color`/`cli.*` outside Marrow's own `cli` package, `0` `bind.derive.slice_len`, `0` `Mutex.is_held_by_current_thread`, `0` `std.os.{value,put}_u*`/`change`/`no_event`, `0` `std.sys.{advise_file,set_file_nocache}`/`UnixPeer`, `0` `std.tasks.fiber_spawn`, `0` `std.env.get`, `0` `r#requires`/`requires`, `0` `Secret.wipe_with`, `0` `std.meta.Field`, `0` `std.ffi`/`std.Unsafe`/`std.os.Libc`, `0` `dbg(`, `0` custom `layer` implementations of `std.sys.*`, `0` `Shared`/`Mutex`/`Atomic` type shadowing (`#5763`), `0` `Grant.pin` (`#5579`), `0` `toolchain` in member manifests, `0` stale `marrow/` paths in `package.blood`, and `0` `source: .Blood`/`.Git` external dependencies (all `pkg/*` breaking changes have zero exposure).
-  - CLI driver & `marrow.blood`: `13` of `14` mod/kit/example `package.blood` files already use `unloaded` (only `examples/probe/package.blood` remains). `cli/cmd_new_check.blood` invokes only live `0.0.18` `blood` verbs and flags (`check`, `test`, `build`, `--no-color`, `--db`, `--cdylib`, `--rt-prefix`, `--release`, `--dev`, `-o`).
+  - CLI driver & `marrow.blood`: `14` of `14` mod/kit/example `package.blood` files now use `unloaded` (`examples/probe/package.blood` updated in `15d7ac8`). `cli/cmd_new_check.blood` invokes only live `0.0.18` `blood` verbs and flags (`check`, `test`, `build`, `--no-color`, `--db`, `--cdylib`, `--rt-prefix`, `--release`, `--dev`, `-o`).
 - **Non-breaking style note (brace closures):** The workspace has `197` pipe-style closure/function-type matches (`|x|`, `|A| -> B`). Legacy pipe syntax still parses in `v0.0.18`; migrating to canonical `{ x => ... }` / `A -> B` is optional post-cutover cleanup.
 - **Two operational watch-items for `0.0.18`:**
-  1. **64-package workspace boundary:** `workspace.blood` currently lists exactly `64` members. The old compiler seed hit a 64-package cap (worked around in `anomalyco/blood-private` CI Stage 1 by excluding `apps/`, while Stage 2 restores the full tree). Confirm the first `blood 0.0.18 check` loads all 64 members cleanly before adding a 65th package.
-  2. **`WIDE_TEST_RUN_CAP` (500 tests):** In `0.0.18`, `blood test` without exact targets refuses runs exceeding `500` tests unless `--all-reaching` or `BLOOD_TEST_ALL_REACHING=1` is set. Marrow now has **813** `test` blocks across the 64 workspace members (largest single package: `mods/mekanism` with `52`), so per-package `blood test <member>` passes directly while bare `blood test` / `marrow test` requires `--all-reaching`.
+  1. **64-package workspace boundary (now `63`):** `workspace.blood` now lists **`63`** members (after deleting `packages/game/sim` in `96d15ba`, closing `BLK-012`), strictly below the old 64-member compiler seed cap (worked around in `anomalyco/blood-private` CI Stage 1 by excluding `apps/`, while Stage 2 restores the full tree). Still confirm `blood 0.0.18 check` loads cleanly before adding a 65th member later.
+  2. **`WIDE_TEST_RUN_CAP` (500 tests):** In `0.0.18`, `blood test` without exact targets refuses runs exceeding `500` tests unless `--all-reaching` or `BLOOD_TEST_ALL_REACHING=1` is set. Marrow has **1,111** `test` blocks across the **63** workspace members at `96d15ba` (up from `813` across `64` at `85e14f9`; largest single package: `mods/mekanism` with `78`), so per-package `blood test <member>` passes directly while bare `blood test` / `marrow test` requires `--all-reaching`.
 
 ### 3.3 High-Leverage `0.0.18` Wins to Adopt Post-Cutover
-- **Vectorized math, simulation & search (`std.simd`):** Vectorize `packages/core/math` (`Mat4`, frustum culling), `packages/game/sim` SoA ticks, and `TrigramIndex` / `TagDef` bitset scans using `std.simd.{f32x4, f32x8, u32x8, u8x32}` (`load_slice`, `store_slice`, `fma`, `boolx8.bitmask`).
+- **Vectorized math, simulation & search (`std.simd`):** Vectorize `packages/core/math` (`Mat4`, frustum culling), `packages/game/graph` SoA ticks, and `TrigramIndex` (`packages/core/text`) / `TagDef` bitset scans using `std.simd.{f32x4, f32x8, u32x8, u8x32}` (`load_slice`, `store_slice`, `fma`, `boolx8.bitmask`).
 - **SoA derives, `f16` & `test_deps`:** Evaluate `@derive(std.SoA)` (`BLD-023`), `f16` bitcast/cast intrinsics (`BLD-025`), and `test_deps` in `package.blood` (`BLD-033`) to move test-only dependencies out of production `deps`.
 - **Stdlib codecs & hardware checksums:** Adopt `std.compress.{gzip, deflate, zstd}` level/`*_into`/scratch helpers in `packages/core/nbt` (`.mca` / `.litematic`), `packages/core/zip`, and `packages/core/image`, `std.hash.crc32c` in `packages/core/save/wal.blood`, and intrinsic `std.bytes.{load,store}_u{16,32,64}_le` in `packages/core/wire` / `packages/core/pack`.
 - **Compile-time assets, first-party `pkg/*` & `--cdylib` profiling:** Embed built-in GLSL shaders, fonts, and `SKILL.md` via `@include_bytes`; add `blood profile --static --cdylib runtime` to `marrow bench`; evaluate `pkg/uint` (`U128`/`U256`), `pkg/config` (`Snapshot.get<T>`), `pkg/http` (`Router` + `WsConn`), and `pkg/ui` (`UI-5`) where they delete custom code without adding capabilities to Tier 0 packages.
@@ -273,7 +276,7 @@ tar -xzf "/tmp/blood-018/blood-0.0.18-${OS_ARCH}.tar.gz" --strip-components=1 -C
 | No `FreeLibrary` on Windows `--cdylib` (`dynload.c` ring) | Still process-pinned in `std/rt/win32.blood` (`BLD-001`) | **Keep strictly enforced** |
 | Private `--db <temp>` on concurrent `blood` runs | K2 `store-v2` still locks one `owner` per store (`BLD-004`) | **Keep for parallel builds/swarms** |
 
-- Apply the **17 cutover edits** in section 3.1 (`14` mandatory source-code breaking sites + `2` manifest updates + `1` `marrow skill` idiom block) in one atomic commit so `air`, `vps`, and `adais` switch together with zero dual-syntax shims (optionally updating the 7 comment-only `N1` notes in the same commit or separately).
+- Apply the **15 remaining cutover edits** in section 3.1 (`13` mandatory source-code breaking sites + `1` manifest update `M1` + `1` `marrow skill` idiom block `C1`; `R4` and `M2` are already fixed) in one atomic commit so `air`, `vps`, and `adais` switch together with zero dual-syntax shims (optionally updating the comment-only `N1` notes in the same commit or separately).
 - Update `site/docs/specs/MARROW_ARCHITECTURE.md` section 0: drop the `0.0.12`-only bans on `Vec.{try_pop,try_remove,zeroed_u8}` and `Bytes.into_str`, update `BLOOD_STD_STORE` guidance, and retain the language-level rules (`let` mutable by default, no `/* */`, no `as` casts, `.Some`/`.None`, `BLD-001` Windows `FreeLibrary` retirement ring, and parallel `--db` isolation).
 - Update `site/docs/ledgers/BLOOD_FEEDBACK.md` to close `BLD-003`, `BLD-008`, `BLD-013`, `BLD-020`, `BLD-023`, `BLD-025`, and `BLD-033`, and record `0.0.18` progress on `BLD-001`, `BLD-004`, `BLD-005`, `BLD-010`, `BLD-014`, and `BLD-016`.
-- Verify end-to-end across `adais`, `air`, and `vps`: `blood check packages/ kits/ mods/ examples/ cli/`, `blood test <member>` across all 64 workspace members (or `blood test --all-reaching` since `813 > 500`), `blood build cli.main`, and `blood build runtime --cdylib` (`marrow.dll` / `libmarrow.dylib` / `libmarrow.so`), then push and merge.
+- Verify end-to-end across `adais`, `air`, and `vps`: `blood check packages/ kits/ mods/ examples/ cli/`, `blood test <member>` across all 63 workspace members (or `blood test --all-reaching` since `1,111 > 500`), `blood build cli.main`, and `blood build runtime --cdylib` (`marrow.dll` / `libmarrow.dylib` / `libmarrow.so`), then push and merge.
