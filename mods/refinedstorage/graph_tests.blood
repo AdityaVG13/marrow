@@ -1247,3 +1247,112 @@ test "rs_exporter_autocraft_outputs_and_refunds_stay_scoped_to_exporter_network"
     assert w.storage.disks[0u64].access_mode == storage.ACCESS_BOTH
     assert w.storage.disks[1u64].access_mode == storage.ACCESS_EXTRACT_ONLY
 }
+
+test "rs_decode_rebuilds_graph_for_immediate_scoped_cancel_and_rejects_occupied_ext_mount" {
+    let log_k: resource.ResourceKey = gt_ik(743u32)
+    let plank_k: resource.ResourceKey = gt_ik(744u32)
+    let nb: [craft.Output; 1] = gt_no_byp()
+
+    let w: RsWorld = RsWorld.new()
+    let invs: [resource.Inventory; 2] = [
+        resource.Inventory.new(4u64, 64i64),
+        resource.Inventory.new(4u64, 64i64),
+    ]
+
+    // Component A: higher-priority writable disk (priority 100) and an extract-only storage block.
+    let _: u32 = RsNodePool.add_creative_controller(mut w.nodes, 0i32, 0i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let drv_a: u32 = RsNodePool.add_disk_drive(mut w.nodes, 0i32, 1i32, 0i32, 0i32)
+    assert RsWorld.mount_drive_disk(mut w, drv_a, 0u64, storage.StorageDisk.item(943u64, 4u64, 64i64))
+    assert RsWorld.set_disk_priority(mut w, drv_a, 0u64, 100i32)
+    let .Some(sb_a) = RsNodePool.add_storage_block(mut w.nodes, 0i32, 1i32, 1i32, 0i32, RS_ITEM_STORAGE_BLOCK_1K) else { assert false; return }
+    assert RsWorld.mount_storage_block(mut w, sb_a, storage.StorageDisk.item(944u64, 1u64, 64i64))
+    assert RsWorld.set_storage_block_access(mut w, sb_a, storage.ACCESS_EXTRACT_ONLY)
+
+    // Component B: disconnected lower-priority disk (priority 0) with 2 logs, crafter, and autocraft exporter.
+    let _: u32 = RsNodePool.add_creative_controller(mut w.nodes, 0i32, 20i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let drv_b: u32 = RsNodePool.add_disk_drive(mut w.nodes, 0i32, 21i32, 0i32, 0i32)
+    let disk_b: storage.StorageDisk = storage.StorageDisk.item(945u64, 4u64, 64i64)
+    assert storage.StorageDisk.insert(mut disk_b, log_k, 2i64, false).stored == 2i64
+    assert RsWorld.mount_drive_disk(mut w, drv_b, 0u64, move disk_b)
+    assert RsWorld.set_disk_priority(mut w, drv_b, 0u64, 0i32)
+    let crf_b: u32 = RsNodePool.add_crafter(mut w.nodes, 0i32, 22i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    assert encode_pattern_tab_to_crafter(
+        mut w, crf_b, 0u64, 943u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(log_k.bits, 1i64)],
+        [craft.Output.guaranteed(plank_k.bits, 4i64)],
+        nb[0u64..0u64], "planks_943",
+    )
+    let exp_b: u32 = RsNodePool.add_exporter(mut w.nodes, 0i32, 23i32, 0i32, 0i32, RS_COLOR_GRAY, 1u32)
+    let up_b: UpgradeSet = UpgradeSet.empty()
+    up_b.autocraft = true
+    assert RsNodePool.set_upgrades(mut w.nodes, exp_b, up_b)
+    let flt_b: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut flt_b, plank_k)
+    assert RsNodePool.set_exporter_filter(mut w.nodes, exp_b, move flt_b)
+
+    // Without scoped tasks, both decoders preserve graph_enforced == false.
+    let unscoped_bin: Vec<u8> = RsWorld.encode_state(w)
+    let .Ok(ub) = (try RsWorld.decode_state(unscoped_bin.view_of(), 4_194_304u32)) else { assert false; return }
+    assert !ub.graph_enforced && ub.task_scope_nodes.is_empty()
+    let sw_u: save.SaveWriter = save.SaveWriter.new(1u16)
+    encode_rs_world_mtlv(mut sw_u, w)
+    let unscoped_mtlv: Vec<u8> = sw_u.finish()
+    let .Some(sr_u) = save.SaveReader.open(unscoped_mtlv.view_of()) else { assert false; return }
+    let .Ok(um) = (try decode_rs_world_mtlv(sr_u, 4_194_304u32)) else { assert false; return }
+    assert !um.graph_enforced && um.task_scope_nodes.is_empty()
+
+    // Start the scoped exporter autocraft on B.
+    RsWorld.rebuild_network_graph(mut w)
+    assert RsWorld.step_controller_energy(mut w)
+    assert RsWorld.rebuild_network_patterns(mut w) == 1u32
+    assert RsWorld.step_io_nodes(mut w, mut invs) == 0i64
+    assert w.active_tasks.len() == 1u64 && w.task_scope_nodes.len() == 1u64
+    let tid: u32 = w.task_ids[0u64]
+    assert storage.StorageDisk.get(w.storage.disks[2u64], log_k) == 1i64
+
+    // 1. Immediate cancel_autocraft after RsWorld.decode_state (no explicit rebuild) refunds B, not A.
+    let bin_raw: Vec<u8> = RsWorld.encode_state(w)
+    let .Ok(wb) = (try RsWorld.decode_state(bin_raw.view_of(), 4_194_304u32)) else { assert false; return }
+    assert wb.graph_enforced && wb.task_scope_nodes.len() == 1u64
+    assert RsWorld.cancel_autocraft(mut wb, tid)
+    assert storage.StorageDisk.get(wb.storage.disks[0u64], log_k) == 0i64
+    assert storage.StorageDisk.get(wb.storage.disks[2u64], log_k) == 2i64
+    assert wb.task_scope_nodes.is_empty()
+    assert wb.storage.disks[0u64].access_mode == storage.ACCESS_BOTH
+    assert wb.storage.disks[1u64].access_mode == storage.ACCESS_EXTRACT_ONLY
+
+    // 2. Immediate cancel_autocraft after decode_rs_world_mtlv (no explicit rebuild) refunds B, not A.
+    let sw: save.SaveWriter = save.SaveWriter.new(1u16)
+    encode_rs_world_mtlv(mut sw, w)
+    let mtlv_raw: Vec<u8> = sw.finish()
+    let .Some(sr) = save.SaveReader.open(mtlv_raw.view_of()) else { assert false; return }
+    let .Ok(wm) = (try decode_rs_world_mtlv(sr, 4_194_304u32)) else { assert false; return }
+    assert wm.graph_enforced && wm.task_scope_nodes.len() == 1u64
+    assert RsWorld.cancel_autocraft(mut wm, tid)
+    assert storage.StorageDisk.get(wm.storage.disks[0u64], log_k) == 0i64
+    assert storage.StorageDisk.get(wm.storage.disks[2u64], log_k) == 2i64
+    assert wm.task_scope_nodes.is_empty()
+    assert wm.storage.disks[0u64].access_mode == storage.ACCESS_BOTH
+    assert wm.storage.disks[1u64].access_mode == storage.ACCESS_EXTRACT_ONLY
+
+    // 3. RsWorld.mount_external_storage on an occupied cable cell returns .None without mounting.
+    let we: RsWorld = RsWorld.new()
+    let cable_nid: u32 = RsNodePool.add_cable(mut we.nodes, 0i32, 5i32, 6i32, 7i32, RS_COLOR_GRAY)
+    assert cable_nid != RS_NO_NODE
+    let ext_inv: resource.Inventory = resource.Inventory.new(4u64, 64i64)
+    let _ = resource.Inventory.insert(mut ext_inv, log_k, 10i64, false)
+    let prev_nodes: u64 = we.nodes.kinds.len()
+    let prev_ext_nodes: u64 = we.nodes.ext_node.len()
+    let prev_ext_sources: u64 = we.storage.ext_sources.len()
+    let prev_next_seq: u32 = we.storage.next_mount_seq
+    let prev_total: i64 = storage.StorageNetwork.get(we.storage, log_k)
+    assert RsWorld.mount_external_storage(
+        mut we, 0i32, 5i32, 6i32, 7i32, RS_COLOR_GRAY, 77u32, 3u32, 10i32, storage.ACCESS_BOTH, ext_inv,
+    ) is .None
+    assert we.nodes.kinds.len() == prev_nodes
+    assert we.nodes.ext_node.len() == prev_ext_nodes
+    assert we.storage.ext_sources.len() == prev_ext_sources
+    assert we.storage.next_mount_seq == prev_next_seq
+    assert storage.StorageNetwork.get(we.storage, log_k) == prev_total
+    assert RsNodePool.find_at(we.nodes, 0i32, 5i32, 6i32, 7i32) == .Some(cable_nid)
+}

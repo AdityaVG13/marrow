@@ -7194,6 +7194,105 @@ test "world_post recompiles dimension-only folder pack without root final shader
     assert gl_api.mock_gl_is_clean(s)
 }
 
+test "world_post restarts saved dimension-only folder pack via autoscan and direct path" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh_nether: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0, 0.2, 0.0, 1.0); }\n"
+    let fsh_ow: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(0.1, 0.8, 0.2, 1.0); }\n"
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 320i32
+    g.height = 180i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+
+    provide { gl_api.MockGlDispatch(s), std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("game/shaderpacks/DimOnlyFolder/shaders/world0")?
+        std.sys.Fs.make_dir_all("game/shaderpacks/DimOnlyFolder/shaders/world-1")?
+        std.sys.Fs.write_atomic("game/shaderpacks/DimOnlyFolder/shaders/world0/final.vsh", vsh)?
+        std.sys.Fs.write_atomic("game/shaderpacks/DimOnlyFolder/shaders/world0/final.fsh", fsh_ow)?
+        std.sys.Fs.write_atomic("game/shaderpacks/DimOnlyFolder/shaders/world-1/final.vsh", vsh)?
+        std.sys.Fs.write_atomic("game/shaderpacks/DimOnlyFolder/shaders/world-1/final.fsh", fsh_nether)?
+
+        std.sys.Fs.make_dir_all("game/shaderpacks/NetherOnlyFolder/shaders/world-1")?
+        std.sys.Fs.write_atomic("game/shaderpacks/NetherOnlyFolder/shaders/world-1/final.vsh", vsh)?
+        std.sys.Fs.write_atomic("game/shaderpacks/NetherOnlyFolder/shaders/world-1/final.fsh", fsh_nether)?
+
+        std.sys.Fs.make_dir_all("game/shaderpacks/EmptyShaders/shaders")?
+        std.sys.Fs.write_atomic("game/shaderpacks/EmptyShaders/shaders/notes.txt", "not a shader")?
+
+        std.sys.Fs.make_dir_all("external/CustomDimFolder/shaders/world0")?
+        std.sys.Fs.make_dir_all("external/CustomDimFolder/shaders/world-1")?
+        std.sys.Fs.write_atomic("external/CustomDimFolder/shaders/world0/final.vsh", vsh)?
+        std.sys.Fs.write_atomic("external/CustomDimFolder/shaders/world0/final.fsh", fsh_ow)?
+        std.sys.Fs.write_atomic("external/CustomDimFolder/shaders/world-1/final.vsh", vsh)?
+        std.sys.Fs.write_atomic("external/CustomDimFolder/shaders/world-1/final.fsh", fsh_nether)?
+
+        // 1. Overworld restart with saved ID and empty registry discovers and activates DimOnlyFolder.
+        let st_ow: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        gpu.decode_config(mut st_ow, "source_kind=external_zip_pack\nzip_pack_id=dimonlyfolder\n")
+        assert st_ow.pending_zip_pack_id == "dimonlyfolder"
+        st_ow.cached_game_dir = "game"
+        st_ow.pending_shaderpacks_scan = true
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, 0i32)
+        let _ = sh_legacy_on_world_post(mut st_ow, mut g, frame, 0u32, 100u32, 101u32)
+        assert st_ow.has_scanned_once
+        assert st_ow.zip_packs.len() == 1u64
+        assert st_ow.zip_packs[0u64].id == "dimonlyfolder"
+        assert st_ow.active_zip_pack == .Some(0u32)
+        assert st_ow.pending_zip_pack_id.is_empty()
+        assert st_ow.pass_rt.ready && st_ow.last_pack_error.is_empty()
+        assert pl_active_compiled_dim(st_ow) == 0i32
+        assert pl_active_final_frag_path(st_ow) == "shaders/world0/final.fsh"
+        gpu.destroy(mut st_ow)
+
+        // 2. Nether restart discovers NetherOnlyFolder as well as DimOnlyFolder using the frame dimension.
+        let st_n: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        gpu.decode_config(mut st_n, "source_kind=external_zip_pack\nzip_pack_id=netheronlyfolder\n")
+        st_n.cached_game_dir = "game"
+        st_n.pending_shaderpacks_scan = true
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, -1i32)
+        let _ = sh_legacy_on_world_post(mut st_n, mut g, frame, 0u32, 100u32, 101u32)
+        assert st_n.zip_packs.len() == 2u64
+        assert st_n.active_zip_pack == .Some(1u32)
+        assert st_n.zip_packs[1u64].id == "netheronlyfolder"
+        assert st_n.pass_rt.ready && st_n.last_pack_error.is_empty()
+        assert pl_active_compiled_dim(st_n) == -1i32
+        assert pl_active_final_frag_path(st_n) == "shaders/world-1/final.fsh"
+        gpu.destroy(mut st_n)
+
+        // 3. Unresolved direct folder path (with trailing separator) compiles via the folder compiler.
+        let st_dir: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        st_dir.has_scanned_once = true
+        st_dir.pending_zip_pack_id = "external/CustomDimFolder/"
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, 0i32)
+        let _ = sh_legacy_on_world_post(mut st_dir, mut g, frame, 0u32, 100u32, 101u32)
+        assert st_dir.zip_packs.len() == 1u64
+        assert st_dir.zip_packs[0u64].id == "customdimfolder"
+        assert st_dir.active_zip_pack == .Some(0u32)
+        assert st_dir.pass_rt.ready && st_dir.last_pack_error.is_empty()
+        assert pl_active_compiled_dim(st_dir) == 0i32
+        assert pl_active_final_frag_path(st_dir) == "shaders/world0/final.fsh"
+        gpu.destroy(mut st_dir)
+
+        // 4. Direct autoscan in Overworld does not poison NetherOnlyFolder for a later Nether scan.
+        let st_scan: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        assert bs_autoscan_shaderpacks_dir(mut st_scan, "game") == 1u32
+        assert st_scan.zip_packs.len() == 1u64 && st_scan.zip_packs[0u64].id == "dimonlyfolder"
+        assert bs_autoscan_shaderpacks_dir(mut st_scan, "game") == 0u32
+        let sf: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf.dimension_id = -1i32
+        let pkt: [u8; 992] = pl_build_msfu_packet(sf)
+        assert gpu.pr_apply_msfu_bytes(mut st_scan.pass_rt, pkt)
+        assert bs_autoscan_shaderpacks_dir(mut st_scan, "game") == 1u32
+        assert st_scan.zip_packs.len() == 2u64 && st_scan.zip_packs[1u64].id == "netheronlyfolder"
+        gpu.destroy(mut st_scan)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
 test "world_post preserves mc_version, os_tag, and upgrade_cfg across dimension recompile" {
     let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
     let props: str = "#if MC_VERSION == 10710 && defined(MC_OS_WINDOWS)\nif.win17 = true\n#else\nif.win17 = false\n#endif\n"
