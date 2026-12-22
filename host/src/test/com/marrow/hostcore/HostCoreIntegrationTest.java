@@ -1,21 +1,29 @@
 package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
+import com.marrow.hostcore.ClassFilePatcherV2.Arg;
+import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
+import com.marrow.hostcore.ClassFilePatcherV2.Point;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
+import java.lang.reflect.Array;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
@@ -23,16 +31,22 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.stream.Stream;
 import java.util.zip.CRC32;
 
 /**
@@ -106,6 +120,7 @@ public final class HostCoreIntegrationTest {
             testWorldIdMapCorruptFilePreservation(tmpRoot);
             testPlayerInvHighBitMetaIdAndPortListener();
             testMarrowBridgeAdditiveTrampolines();
+            testMc17AndMc26CommandCombatPayloadHooks();
             System.out.println("[HostCoreIntegrationTest] ALL PASS (" + checks + " checks)");
         } finally {
             deleteRecursive(tmpRoot);
@@ -3281,6 +3296,804 @@ public final class HostCoreIntegrationTest {
         }
         check(!MarrowBridge.isShaderDisableOldLighting(),
             "shaderDisableOldLighting restored to false in finally");
+    }
+
+    private static final String[] MC_1710_VERIFY_LIBS = {
+        "org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar",
+        "org/lwjgl/lwjgl/lwjgl_util/2.9.4-nightly-20150209/lwjgl_util-2.9.4-nightly-20150209.jar",
+        "com/google/guava/guava/17.0/guava-17.0.jar",
+        "com/google/guava/guava/15.0/guava-15.0.jar",
+        "com/google/code/gson/gson/2.2.4/gson-2.2.4.jar",
+        "io/netty/netty-all/4.0.10.Final/netty-all-4.0.10.Final.jar",
+        "com/mojang/netty/1.8.8/netty-1.8.8.jar",
+        "com/mojang/authlib/1.5.21/authlib-1.5.21.jar",
+        "com/mojang/realms/1.3.5/realms-1.3.5.jar",
+        "org/apache/logging/log4j/log4j-api/2.0-beta9-fixed/log4j-api-2.0-beta9-fixed.jar",
+        "org/apache/logging/log4j/log4j-core/2.0-beta9-fixed/log4j-core-2.0-beta9-fixed.jar",
+        "commons-io/commons-io/2.4/commons-io-2.4.jar",
+        "org/apache/commons/commons-lang3/3.1/commons-lang3-3.1.jar",
+        "commons-codec/commons-codec/1.9/commons-codec-1.9.jar",
+        "commons-compress/commons-compress/1.8.1/commons-compress-1.8.1.jar",
+        "org/apache/commons/commons-compress/1.8.1/commons-compress-1.8.1.jar",
+        "net/sf/trove4j/trove4j/3.0.3/trove4j-3.0.3.jar",
+        "java3d/vecmath/1.3.1/vecmath-1.3.1.jar",
+        "com/ibm/icu/icu4j-core-mojang/51.2/icu4j-core-mojang-51.2.jar",
+        "net/sf/jopt-simple/jopt-simple/4.5/jopt-simple-4.5.jar",
+        "tv/twitch/twitch/5.16/twitch-5.16.jar",
+        "com/paulscode/codecjorbis/20101023/codecjorbis-20101023.jar",
+        "com/paulscode/codecwav/20101023/codecwav-20101023.jar",
+        "com/paulscode/libraryjavasound/20101123/libraryjavasound-20101123.jar",
+        "com/paulscode/librarylwjglopenal/20100824/librarylwjglopenal-20100824.jar",
+        "com/paulscode/soundsystem/20120107/soundsystem-20120107.jar"
+    };
+
+    private static void testMc17AndMc26CommandCombatPayloadHooks() throws Exception {
+        // 1. Mc17PatchPlan hook contracts, auxHooks() isolation, and executable bytecode semantics.
+        final String synthInternal = "com/marrow/hostcore/SynthMc17HookTarget";
+        final String synthBinary = synthInternal.replace('/', '.');
+        String[][] baseClasses = new String[][] {
+            { Mc17PatchPlan.MC_COMMAND_HANDLER, synthInternal },
+            { Mc17PatchPlan.MC_ENTITY_LIVING_BASE, synthInternal },
+            { Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER, synthInternal }
+        };
+        String[][] baseMethods = new String[][] {
+            {
+                Mc17PatchPlan.MC_COMMAND_HANDLER, "executeCommand",
+                "(Lnet/minecraft/command/ICommandSender;Ljava/lang/String;)I",
+                "execCmd", "(Ljava/lang/Object;Ljava/lang/String;)I"
+            },
+            {
+                Mc17PatchPlan.MC_ENTITY_LIVING_BASE, "attackEntityFrom",
+                "(Lnet/minecraft/util/DamageSource;F)Z",
+                "hurt17", "(Ljava/lang/Object;F)Z"
+            },
+            {
+                Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER, "processVanilla250Packet",
+                "(Lnet/minecraft/network/play/client/C17PacketCustomPayload;)V",
+                "recvC2s", "(Ljava/lang/Object;)V"
+            }
+        };
+        SymbolTable baseSym17 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, baseClasses, baseMethods));
+        HostDiagRing diag17 = new HostDiagRing();
+        Mc17PatchPlan basePlan17 = Mc17PatchPlan.resolve(baseSym17, false, false, diag17);
+        check(!basePlan17.resolvedClasses().containsKey(Mc17PatchPlan.MC_ENTITY_LIVING_BASE),
+            "Mc17PatchPlan keeps EntityLivingBase outside tracked resolvedClasses()");
+        check(!basePlan17.resolvedClasses().containsKey(Mc17PatchPlan.MC_NET_HANDLER_PLAY_CLIENT),
+            "Mc17PatchPlan keeps NetHandlerPlayClient outside tracked resolvedClasses()");
+        checkEq(1, basePlan17.auxHooks().size(), "client Mc17PatchPlan exposes 1 auxHooks() entry");
+        check(!basePlan17.auxHooks().get(0).isResolved(),
+            "S3F aux hook stays unresolved when NetHandlerPlayClient is absent");
+        check(hasDiagCode(diag17, "MC17_HOOK_AUX_UNMAPPED"),
+            "unresolved S3F aux hook records MC17_HOOK_AUX_UNMAPPED diagnostic");
+        for (Mc17PatchPlan.HookSpec u : basePlan17.optionalUnresolved()) {
+            check(!"net.handleCustomPayload".equals(u.id),
+                "S3F aux hook does not enter optionalUnresolved()");
+        }
+        Mc17PatchPlan serverBasePlan17 = Mc17PatchPlan.resolve(baseSym17, false, true, new HostDiagRing());
+        checkEq(0, serverBasePlan17.auxHooks().size(),
+            "dedicated-server Mc17PatchPlan omits client-only auxHooks()");
+
+        Mc17PatchPlan.HookSpec cmdSpec17 = findMc17Spec(basePlan17.allSpecs(), "cmd.executeCommand");
+        check(cmdSpec17 != null && cmdSpec17.isResolved() && !cmdSpec17.clientOnly && !cmdSpec17.optional,
+            "cmd.executeCommand resolved as required shared hook");
+        MethodHook cmdHook17 = cmdSpec17.methodHook;
+        check(cmdHook17.point == Point.HEAD_VETO && cmdHook17.vetoReturnTrue && !cmdHook17.invertVeto,
+            "cmd.executeCommand is HEAD_VETO with returnTrueOnVeto=true");
+        checkEq(Mc17PatchPlan.BRIDGE_CLASS, cmdHook17.targetOwner, "cmd.executeCommand targets MarrowBridge");
+        checkEq("onCommandExecVeto", cmdHook17.targetName, "cmd.executeCommand calls onCommandExecVeto");
+        checkEq("(Ljava/lang/Object;Ljava/lang/String;)Z", cmdHook17.targetDesc,
+            "cmd.executeCommand descriptor matches onCommandExecVeto");
+        checkEq(2, cmdHook17.args.length, "cmd.executeCommand passes 2 args");
+        check(cmdHook17.args[0] == Arg.ALOAD_1 && cmdHook17.args[1] == Arg.ALOAD_2,
+            "cmd.executeCommand passes ALOAD_1, ALOAD_2");
+
+        Mc17PatchPlan.HookSpec dmgSpec17 = findMc17Spec(basePlan17.allSpecs(), "entity.living.attackEntityFrom");
+        check(dmgSpec17 != null && dmgSpec17.isResolved() && !dmgSpec17.clientOnly && !dmgSpec17.optional,
+            "entity.living.attackEntityFrom resolved as required shared hook");
+        MethodHook dmgHook17 = dmgSpec17.methodHook;
+        check(dmgHook17.point == Point.HEAD_VETO && !dmgHook17.vetoReturnTrue && !dmgHook17.invertVeto,
+            "entity.living.attackEntityFrom is HEAD_VETO returning false on veto");
+        checkEq(Mc17PatchPlan.BRIDGE_CLASS, dmgHook17.targetOwner, "attackEntityFrom targets MarrowBridge");
+        checkEq("onCombatDamage", dmgHook17.targetName, "attackEntityFrom calls onCombatDamage");
+        checkEq("(Ljava/lang/Object;Ljava/lang/Object;F)Z", dmgHook17.targetDesc,
+            "attackEntityFrom descriptor matches onCombatDamage");
+        checkEq(3, dmgHook17.args.length, "attackEntityFrom passes 3 args");
+        check(dmgHook17.args[0] == Arg.ALOAD_0
+                && dmgHook17.args[1] == Arg.ALOAD_1
+                && dmgHook17.args[2] == Arg.FLOAD_2,
+            "attackEntityFrom passes ALOAD_0, ALOAD_1, FLOAD_2");
+
+        Mc17PatchPlan.HookSpec c2sSpec17 = findMc17Spec(basePlan17.allSpecs(), "net.processVanilla250Packet");
+        check(c2sSpec17 != null && c2sSpec17.isResolved() && !c2sSpec17.clientOnly && c2sSpec17.optional,
+            "net.processVanilla250Packet resolved as optional shared hook");
+        MethodHook c2sHook17 = c2sSpec17.methodHook;
+        check(c2sHook17.point == Point.HEAD, "net.processVanilla250Packet is HEAD");
+        checkEq(Mc17PatchPlan.BRIDGE_CLASS, c2sHook17.targetOwner, "processVanilla250Packet targets MarrowBridge");
+        checkEq("onCustomPayloadC2sWithHandler", c2sHook17.targetName,
+            "processVanilla250Packet calls onCustomPayloadC2sWithHandler");
+        checkEq("(Ljava/lang/Object;Ljava/lang/Object;)V", c2sHook17.targetDesc,
+            "processVanilla250Packet descriptor matches onCustomPayloadC2sWithHandler");
+        checkEq(2, c2sHook17.args.length, "processVanilla250Packet passes 2 args");
+        check(c2sHook17.args[0] == Arg.ALOAD_0 && c2sHook17.args[1] == Arg.ALOAD_1,
+            "processVanilla250Packet passes ALOAD_0, ALOAD_1");
+
+        // Extended 1.7.10 MVMAP with NetHandlerPlayClient.handleCustomPayload activates auxHooks().
+        String[][] extClasses = new String[][] {
+            { Mc17PatchPlan.MC_COMMAND_HANDLER, synthInternal },
+            { Mc17PatchPlan.MC_ENTITY_LIVING_BASE, synthInternal },
+            { Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER, synthInternal },
+            { Mc17PatchPlan.MC_NET_HANDLER_PLAY_CLIENT, synthInternal }
+        };
+        String[][] extMethods = new String[][] {
+            baseMethods[0],
+            baseMethods[1],
+            baseMethods[2],
+            {
+                Mc17PatchPlan.MC_NET_HANDLER_PLAY_CLIENT, "handleCustomPayload",
+                "(Lnet/minecraft/network/play/server/S3FPacketCustomPayload;)V",
+                "recvS2c", "(Ljava/lang/Object;)V"
+            }
+        };
+        SymbolTable extSym17 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, extClasses, extMethods));
+        Mc17PatchPlan extPlan17 = Mc17PatchPlan.resolve(extSym17, false, false, new HostDiagRing());
+        checkEq(basePlan17.allSpecs().size(), extPlan17.allSpecs().size(),
+            "resolved aux hook does not alter allSpecs() size");
+        checkEq(basePlan17.totalResolvedHooks() + 1, extPlan17.totalResolvedHooks(),
+            "resolved aux hook increments totalResolvedHooks() by 1");
+        Mc17PatchPlan.HookSpec s3fSpec = extPlan17.auxHooks().get(0);
+        check(s3fSpec.isResolved() && "net.handleCustomPayload".equals(s3fSpec.id),
+            "S3F aux hook resolves when NetHandlerPlayClient is mapped");
+        check(s3fSpec.methodHook.point == Point.HEAD
+                && "onCustomPayloadS2c17".equals(s3fSpec.methodHook.targetName)
+                && "(Ljava/lang/Object;Ljava/lang/Object;)V".equals(s3fSpec.methodHook.targetDesc)
+                && s3fSpec.methodHook.args.length == 2
+                && s3fSpec.methodHook.args[0] == Arg.ALOAD_0
+                && s3fSpec.methodHook.args[1] == Arg.ALOAD_1,
+            "S3F aux hook targets MarrowBridge.onCustomPayloadS2c17(ALOAD_0, ALOAD_1)");
+
+        // Execute patched synthetic 1.7.10 class to confirm veto return values and handler forwarding.
+        byte[] rawSynth17 = buildSynthMc17HookTarget(synthInternal);
+        byte[] patchedSynth17 = extPlan17.patchClass(synthInternal, rawSynth17);
+        check(patchedSynth17 != null && patchedSynth17.length > rawSynth17.length,
+            "patched synthetic 1.7.10 hook target class");
+        final long prevMask = MarrowBridge.activeHooksMask;
+        final MarrowBridge.Dispatcher prevDispatcher = MarrowBridge.dispatcher;
+        try {
+            final AtomicBoolean vetoCmd = new AtomicBoolean(false);
+            final AtomicBoolean vetoDmg = new AtomicBoolean(false);
+            final AtomicReference<Object> seenCmdSrc = new AtomicReference<Object>();
+            final AtomicReference<String> seenCmd = new AtomicReference<String>();
+            final AtomicReference<Object> seenVictim = new AtomicReference<Object>();
+            final AtomicReference<Object> seenDmgSrc = new AtomicReference<Object>();
+            final float[] seenAmt = new float[1];
+            final AtomicReference<Object> seenC2sHandler = new AtomicReference<Object>();
+            final AtomicReference<Object> seenC2sPkt = new AtomicReference<Object>();
+            final AtomicReference<Object> seenS2cHandler = new AtomicReference<Object>();
+            final AtomicReference<Object> seenS2cPkt = new AtomicReference<Object>();
+            MarrowBridge.activeHooksMask = MarrowBridge.HOOK_COMMAND_EXEC_BIT | MarrowBridge.HOOK_COMBAT_DAMAGE_BIT;
+            MarrowBridge.dispatcher = new NoOpBridgeDispatcher() {
+                @Override
+                public boolean onCommandExecVeto(Object source, String command) {
+                    seenCmdSrc.set(source);
+                    seenCmd.set(command);
+                    return vetoCmd.get();
+                }
+
+                @Override
+                public boolean onCombatDamage(Object victim, Object damageSource, float amount) {
+                    seenVictim.set(victim);
+                    seenDmgSrc.set(damageSource);
+                    seenAmt[0] = amount;
+                    return vetoDmg.get();
+                }
+
+                @Override
+                public void onCustomPayloadC2sWithHandler(Object handler, Object packet) {
+                    seenC2sHandler.set(handler);
+                    seenC2sPkt.set(packet);
+                }
+
+                @Override
+                public void onCustomPayloadS2c17(Object handler, Object packet) {
+                    seenS2cHandler.set(handler);
+                    seenS2cPkt.set(packet);
+                }
+            };
+            Class<?> synthCls = defineOneClass(synthBinary, patchedSynth17);
+            Object inst = synthCls.getConstructor().newInstance();
+            Method mExec = synthCls.getMethod("execCmd", Object.class, String.class);
+            Method mHurt = synthCls.getMethod("hurt17", Object.class, float.class);
+            Method mC2s = synthCls.getMethod("recvC2s", Object.class);
+            Method mS2c = synthCls.getMethod("recvS2c", Object.class);
+
+            Object sender = new Object();
+            Object dmgSrc = new Object();
+            Object pktC2s = new Object();
+            Object pktS2c = new Object();
+
+            checkEq(42, ((Integer) mExec.invoke(inst, sender, "/vanilla")).intValue(),
+                "unvetoed executeCommand falls through to body (42)");
+            check(seenCmdSrc.get() == sender && "/vanilla".equals(seenCmd.get()),
+                "executeCommand forwarded sender and command");
+            vetoCmd.set(true);
+            checkEq(1, ((Integer) mExec.invoke(inst, sender, "/modcmd")).intValue(),
+                "vetoed executeCommand returns 1 (iconst_1; ireturn)");
+
+            check(Boolean.TRUE.equals(mHurt.invoke(inst, dmgSrc, Float.valueOf(6.5f))),
+                "unvetoed attackEntityFrom falls through to body (true)");
+            check(seenVictim.get() == inst && seenDmgSrc.get() == dmgSrc,
+                "attackEntityFrom forwarded victim and damageSource");
+            checkEq(6.5d, seenAmt[0], "attackEntityFrom forwarded float amount");
+            vetoDmg.set(true);
+            check(Boolean.FALSE.equals(mHurt.invoke(inst, dmgSrc, Float.valueOf(6.5f))),
+                "vetoed attackEntityFrom returns false");
+
+            mC2s.invoke(inst, pktC2s);
+            check(seenC2sHandler.get() == inst && seenC2sPkt.get() == pktC2s,
+                "processVanilla250Packet forwarded handler (this) and packet");
+            mS2c.invoke(inst, pktS2c);
+            check(seenS2cHandler.get() == inst && seenS2cPkt.get() == pktS2c,
+                "handleCustomPayload aux hook forwarded handler (this) and packet");
+        } finally {
+            MarrowBridge.activeHooksMask = prevMask;
+            MarrowBridge.dispatcher = prevDispatcher;
+        }
+
+        // 2. Mc26PatchPlan command-veto and combat-damage hook contracts (outside ALL_SPECS).
+        checkEq(54, Mc26PatchPlan.allSpecs().size(), "Mc26PatchPlan ALL_SPECS count stays 54");
+        MethodHook legacyCmd26 = Mc26PatchPlan.commandsHook();
+        check(legacyCmd26.point == Point.HEAD
+                && "performPrefixedCommand".equals(legacyCmd26.methodName)
+                && "onCommandExec".equals(legacyCmd26.targetName),
+            "Mc26PatchPlan.commandsHook() preserves legacy performPrefixedCommand descriptor");
+
+        MethodHook cmdVeto26 = Mc26PatchPlan.commandVetoHook();
+        check(cmdVeto26.point == Point.HEAD_VETO && !cmdVeto26.vetoReturnTrue && !cmdVeto26.invertVeto,
+            "Mc26PatchPlan.commandVetoHook() is HEAD_VETO");
+        checkEq("performCommand", cmdVeto26.methodName, "commandVetoHook targets performCommand");
+        checkEq(Mc26PatchPlan.DESC_PERFORM_COMMAND, cmdVeto26.methodDesc, "commandVetoHook descriptor");
+        checkEq(Mc26PatchPlan.BRIDGE_OWNER, cmdVeto26.targetOwner, "commandVetoHook targets MarrowBridge");
+        checkEq("onCommandExecVeto", cmdVeto26.targetName, "commandVetoHook calls onCommandExecVeto");
+        checkEq("(Ljava/lang/Object;Ljava/lang/String;)Z", cmdVeto26.targetDesc, "commandVetoHook targetDesc");
+        check(cmdVeto26.args.length == 2
+                && cmdVeto26.args[0] == Arg.ALOAD_1
+                && cmdVeto26.args[1] == Arg.ALOAD_2,
+            "commandVetoHook passes ALOAD_1, ALOAD_2");
+
+        MethodHook dmg26 = Mc26PatchPlan.combatDamageHook();
+        check(dmg26.point == Point.HEAD_VETO && !dmg26.vetoReturnTrue && !dmg26.invertVeto,
+            "Mc26PatchPlan.combatDamageHook() is HEAD_VETO returning false on veto");
+        checkEq("hurtServer", dmg26.methodName, "combatDamageHook targets hurtServer");
+        checkEq(Mc26PatchPlan.DESC_HURT_SERVER, dmg26.methodDesc, "combatDamageHook descriptor");
+        checkEq(Mc26PatchPlan.BRIDGE_OWNER, dmg26.targetOwner, "combatDamageHook targets MarrowBridge");
+        checkEq("onCombatDamageServer", dmg26.targetName, "combatDamageHook calls onCombatDamageServer");
+        checkEq("(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;F)Z", dmg26.targetDesc,
+            "combatDamageHook targetDesc");
+        check(dmg26.args.length == 4
+                && dmg26.args[0] == Arg.ALOAD_0
+                && dmg26.args[1] == Arg.ALOAD_1
+                && dmg26.args[2] == Arg.ALOAD_2
+                && dmg26.args[3] == Arg.FLOAD_3,
+            "combatDamageHook passes ALOAD_0, ALOAD_1, ALOAD_2, FLOAD_3");
+
+        List<MethodHook> combo26 = Mc26PatchPlan.combatAndCommandHooks();
+        checkEq(2, combo26.size(), "combatAndCommandHooks() returns 2 hooks");
+        check(Mc26PatchPlan.isCombatOrCommandHook(cmdVeto26), "isCombatOrCommandHook matches commandVetoHook");
+        check(Mc26PatchPlan.isCombatOrCommandHook(dmg26), "isCombatOrCommandHook matches combatDamageHook");
+        check(!Mc26PatchPlan.isCombatOrCommandHook(null), "isCombatOrCommandHook rejects null");
+        check(!Mc26PatchPlan.isCombatOrCommandHook(legacyCmd26), "isCombatOrCommandHook rejects legacy HEAD hook");
+
+        boolean[] bools = new boolean[] { false, true };
+        for (int di = 0; di < bools.length; di++) {
+            for (int hi = 0; hi < bools.length; hi++) {
+                for (int bi = 0; bi < bools.length; bi++) {
+                    List<MethodHook> hs = Mc26PatchPlan.hooksFor(
+                        Mc26PatchPlan.CLS_COMMANDS, bools[di], bools[hi], bools[bi]);
+                    checkEq(1, hs.size(),
+                        "Commands has 1 active hook (no performPrefixedCommand double-fire)");
+                    check(hs.get(0) == cmdVeto26,
+                        "Commands active hook is commandVetoHook in all modes");
+                }
+            }
+        }
+        check(Mc26PatchPlan.isTargetClass(Mc26PatchPlan.CLS_COMMANDS, false)
+                && Mc26PatchPlan.isTargetClass(Mc26PatchPlan.CLS_COMMANDS, true),
+            "Commands targeted in both client and dedicated-server modes");
+
+        // 3. Real PrismLauncher JAR patching + JDK 24+ ClassFile.of().verify() (0 VerifyErrors).
+        Path prism = discoverPrismLauncherRoot();
+        if (prism == null || !Files.isDirectory(prism)) {
+            System.out.println("[HostCoreIntegrationTest] note: PrismLauncher dir not found; skipping real-JAR hook verify");
+            return;
+        }
+        Path libsDir = prism.resolve("libraries");
+        Path jar17 = libsDir.resolve("com/mojang/minecraft/1.7.10/minecraft-1.7.10-client.jar");
+        if (Files.isRegularFile(jar17)) {
+            SymbolTable real17 = loadBuiltin17SymbolTable();
+            if (real17 != null) {
+                Mc17PatchPlan plan17 = Mc17PatchPlan.resolve(real17, false, false, new HostDiagRing());
+                plan17.assertRequiredResolved();
+                checkEq(16, plan17.resolvedClasses().size(),
+                    "real 1.7.10 plan keeps exactly 16 tracked classes");
+
+                String[] mojangTargets = new String[] {
+                    Mc17PatchPlan.MC_COMMAND_HANDLER,
+                    Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER,
+                    Mc17PatchPlan.MC_ENTITY_LIVING_BASE
+                };
+                String[] expectedRefs = new String[] {
+                    Mc17PatchPlan.BRIDGE_CLASS + ".onCommandExecVeto(Ljava/lang/Object;Ljava/lang/String;)Z",
+                    Mc17PatchPlan.BRIDGE_CLASS + ".onCustomPayloadC2sWithHandler(Ljava/lang/Object;Ljava/lang/Object;)V",
+                    Mc17PatchPlan.BRIDGE_CLASS + ".onCombatDamage(Ljava/lang/Object;Ljava/lang/Object;F)Z"
+                };
+
+                List<URL> urls17 = new ArrayList<URL>();
+                urls17.add(jar17.toUri().toURL());
+                if (Files.isDirectory(libsDir)) {
+                    for (int i = 0; i < MC_1710_VERIFY_LIBS.length; i++) {
+                        Path dep = libsDir.resolve(MC_1710_VERIFY_LIBS[i]);
+                        if (Files.isRegularFile(dep)) {
+                            urls17.add(dep.toUri().toURL());
+                        }
+                    }
+                }
+                try (JarFile jf17 = new JarFile(jar17.toFile());
+                     URLClassLoader ucl17 = new URLClassLoader(
+                         urls17.toArray(new URL[0]), HostCoreIntegrationTest.class.getClassLoader())) {
+                    ClassFileVerifier ver17 = ClassFileVerifier.create(ucl17, false);
+                    for (int i = 0; i < mojangTargets.length; i++) {
+                        String mojang = mojangTargets[i];
+                        String runtime = real17.findClass(mojang);
+                        check(runtime != null && !runtime.isEmpty(), "real 1.7.10 maps " + mojang);
+                        byte[] orig = readJarEntryBytes(jf17, runtime + ".class");
+                        check(orig != null, "real 1.7.10 JAR contains " + mojang);
+                        byte[] patched = plan17.patchClass(runtime, orig);
+                        check(patched != null && patched.length > orig.length,
+                            "real 1.7.10 patched " + mojang);
+                        Set<String> refs = readMethodRefs(patched);
+                        check(refs.contains(expectedRefs[i]),
+                            "real 1.7.10 " + mojang + " references " + expectedRefs[i]);
+                        if (ver17 != null) {
+                            List<VerifyError> errs = ver17.verify(patched);
+                            check(errs.isEmpty(),
+                                "ClassFile.verify(1.7.10 " + mojang + ") 0 errors" + formatFirstVerifyError(errs));
+                        }
+                    }
+                }
+            }
+        }
+
+        Path jar26 = libsDir.resolve("com/mojang/minecraft/26.1.2/minecraft-26.1.2-client.jar");
+        if (Files.isRegularFile(jar26)) {
+            List<URL> urls26 = new ArrayList<URL>();
+            urls26.add(jar26.toUri().toURL());
+            if (Files.isDirectory(libsDir)) {
+                final List<Path> extra = new ArrayList<Path>();
+                try (Stream<Path> walk = Files.walk(libsDir)) {
+                    walk.forEach(new java.util.function.Consumer<Path>() {
+                        @Override
+                        public void accept(Path p) {
+                            if (!Files.isRegularFile(p)) {
+                                return;
+                            }
+                            String rel = libsDir.relativize(p).toString().replace('\\', '/');
+                            if (rel.endsWith(".jar")
+                                && !rel.contains("-natives-")
+                                && !rel.startsWith("com/mojang/minecraft/")
+                                && !rel.startsWith("net/minecraftforge/")
+                                && !rel.startsWith("net/fabricmc/")
+                                && !rel.startsWith("org/lwjgl/lwjgl/")) {
+                                extra.add(p);
+                            }
+                        }
+                    });
+                }
+                Collections.sort(extra, Collections.reverseOrder());
+                for (int i = 0; i < extra.size(); i++) {
+                    urls26.add(extra.get(i).toUri().toURL());
+                }
+            }
+            try (JarFile jf26 = new JarFile(jar26.toFile());
+                 URLClassLoader ucl26 = new URLClassLoader(
+                     urls26.toArray(new URL[0]), HostCoreIntegrationTest.class.getClassLoader())) {
+                ClassFileVerifier ver26 = ClassFileVerifier.create(ucl26, true);
+
+                byte[] cmdOrig = readJarEntryBytes(jf26, Mc26PatchPlan.CLS_COMMANDS + ".class");
+                check(cmdOrig != null, "real 26.1.2 JAR contains Commands");
+                byte[] cmdPatched = Mc26PatchPlan.patchClass(Mc26PatchPlan.CLS_COMMANDS, cmdOrig, false, false, false);
+                byte[] cmdBridge = Mc26PatchPlan.patchClass(Mc26PatchPlan.CLS_COMMANDS, cmdOrig, true, false, true);
+                check(cmdPatched != null && cmdBridge != null, "real 26.1.2 Commands patched in direct and bridge modes");
+                String cmdRef = Mc26PatchPlan.BRIDGE_OWNER + ".onCommandExecVeto(Ljava/lang/Object;Ljava/lang/String;)Z";
+                check(readMethodRefs(cmdPatched).contains(cmdRef), "26.1.2 Commands direct references onCommandExecVeto");
+                check(readMethodRefs(cmdBridge).contains(cmdRef), "26.1.2 Commands bridge references onCommandExecVeto");
+                if (ver26 != null) {
+                    List<VerifyError> errs = ver26.verify(cmdPatched);
+                    check(errs.isEmpty(), "ClassFile.verify(26.1.2 Commands) 0 errors" + formatFirstVerifyError(errs));
+                    List<VerifyError> bErrs = ver26.verify(cmdBridge);
+                    check(bErrs.isEmpty(), "ClassFile.verify(26.1.2 Commands bridge) 0 errors" + formatFirstVerifyError(bErrs));
+                }
+
+                byte[] livOrig = readJarEntryBytes(jf26, Mc26PatchPlan.CLS_LIVING_ENTITY + ".class");
+                check(livOrig != null, "real 26.1.2 JAR contains LivingEntity");
+                byte[] livPatched = ClassFilePatcherV2.patch(
+                    livOrig, Collections.singletonList(Mc26PatchPlan.combatDamageHook()));
+                check(livPatched != null && livPatched.length > livOrig.length,
+                    "real 26.1.2 LivingEntity patched with combatDamageHook");
+                String livRef = Mc26PatchPlan.BRIDGE_OWNER
+                    + ".onCombatDamageServer(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;F)Z";
+                check(readMethodRefs(livPatched).contains(livRef),
+                    "26.1.2 LivingEntity references onCombatDamageServer");
+                if (ver26 != null) {
+                    List<VerifyError> errs = ver26.verify(livPatched);
+                    check(errs.isEmpty(),
+                        "ClassFile.verify(26.1.2 LivingEntity) 0 errors" + formatFirstVerifyError(errs));
+                }
+            }
+        }
+    }
+
+    private static Mc17PatchPlan.HookSpec findMc17Spec(List<Mc17PatchPlan.HookSpec> specs, String id) {
+        for (int i = 0; i < specs.size(); i++) {
+            Mc17PatchPlan.HookSpec s = specs.get(i);
+            if (id.equals(s.id)) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    private static Class<?> defineOneClass(final String binaryName, final byte[] bytes) throws ClassNotFoundException {
+        ClassLoader cl = new ClassLoader(HostCoreIntegrationTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (binaryName.equals(name)) {
+                    return defineClass(name, bytes, 0, bytes.length);
+                }
+                return super.findClass(name);
+            }
+        };
+        return cl.loadClass(binaryName);
+    }
+
+    private static byte[] buildSynthMc17HookTarget(String internalName) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        DataOutputStream d = new DataOutputStream(bos);
+        d.writeInt(0xCAFEBABE);
+        d.writeShort(0);
+        d.writeShort(52);
+        d.writeShort(19);
+        d.writeByte(1); d.writeUTF(internalName);                                       // 1
+        d.writeByte(7); d.writeShort(1);                                                // 2
+        d.writeByte(1); d.writeUTF("java/lang/Object");                                 // 3
+        d.writeByte(7); d.writeShort(3);                                                // 4
+        d.writeByte(1); d.writeUTF("<init>");                                           // 5
+        d.writeByte(1); d.writeUTF("()V");                                              // 6
+        d.writeByte(12); d.writeShort(5); d.writeShort(6);                              // 7
+        d.writeByte(10); d.writeShort(4); d.writeShort(7);                              // 8
+        d.writeByte(1); d.writeUTF("Code");                                             // 9
+        d.writeByte(1); d.writeUTF("execCmd");                                          // 10
+        d.writeByte(1); d.writeUTF("(Ljava/lang/Object;Ljava/lang/String;)I");          // 11
+        d.writeByte(1); d.writeUTF("hurt17");                                           // 12
+        d.writeByte(1); d.writeUTF("(Ljava/lang/Object;F)Z");                           // 13
+        d.writeByte(1); d.writeUTF("recvC2s");                                          // 14
+        d.writeByte(1); d.writeUTF("(Ljava/lang/Object;)V");                            // 15
+        d.writeByte(1); d.writeUTF("recvS2c");                                          // 16
+        d.writeByte(1); d.writeUTF("unused");                                           // 17
+        d.writeByte(1); d.writeUTF("unused2");                                          // 18
+        d.writeShort(0x0021); // public super
+        d.writeShort(2);
+        d.writeShort(4);
+        d.writeShort(0); // interfaces
+        d.writeShort(0); // fields
+        d.writeShort(5); // methods
+        writeSimpleMethod(d, 0x0001, 5, 6, 9, 1, 1, new byte[] { 0x2A, (byte) 0xB7, 0x00, 0x08, (byte) 0xB1 });
+        writeSimpleMethod(d, 0x0001, 10, 11, 9, 1, 3, new byte[] { 0x10, 42, (byte) 0xAC });
+        writeSimpleMethod(d, 0x0001, 12, 13, 9, 1, 3, new byte[] { 0x04, (byte) 0xAC });
+        writeSimpleMethod(d, 0x0001, 14, 15, 9, 0, 2, new byte[] { (byte) 0xB1 });
+        writeSimpleMethod(d, 0x0001, 16, 15, 9, 0, 2, new byte[] { (byte) 0xB1 });
+        d.writeShort(0); // attrs
+        d.flush();
+        return bos.toByteArray();
+    }
+
+    private static void writeSimpleMethod(
+        DataOutputStream d,
+        int access,
+        int nameIdx,
+        int descIdx,
+        int codeAttrIdx,
+        int maxStack,
+        int maxLocals,
+        byte[] code
+    ) throws IOException {
+        d.writeShort(access);
+        d.writeShort(nameIdx);
+        d.writeShort(descIdx);
+        d.writeShort(1);
+        d.writeShort(codeAttrIdx);
+        d.writeInt(12 + code.length);
+        d.writeShort(maxStack);
+        d.writeShort(maxLocals);
+        d.writeInt(code.length);
+        d.write(code);
+        d.writeShort(0);
+        d.writeShort(0);
+    }
+
+    private static Path discoverPrismLauncherRoot() {
+        String env = System.getenv("MARROW_PRISM_DIR");
+        if (env != null && !env.trim().isEmpty()) {
+            return Paths.get(env.trim());
+        }
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("win")) {
+            String appData = System.getenv("APPDATA");
+            if (appData != null && !appData.trim().isEmpty()) {
+                return Paths.get(appData.trim(), "PrismLauncher");
+            }
+        } else {
+            String home = System.getenv("HOME");
+            if (home == null || home.trim().isEmpty()) {
+                home = System.getProperty("user.home", "");
+            }
+            if (!home.trim().isEmpty()) {
+                return os.contains("mac")
+                    ? Paths.get(home.trim(), "Library", "Application Support", "PrismLauncher")
+                    : Paths.get(home.trim(), ".local", "share", "PrismLauncher");
+            }
+        }
+        return null;
+    }
+
+    private static SymbolTable loadBuiltin17SymbolTable() throws IOException {
+        String prop = System.getProperty("marrow.mvmap.1710");
+        if (prop == null || prop.trim().isEmpty()) {
+            prop = System.getenv("MARROW_MVMAP_1710");
+        }
+        if (prop != null && !prop.trim().isEmpty()) {
+            Path p = Paths.get(prop.trim());
+            if (Files.isRegularFile(p)) {
+                return SymbolTable.parse(Files.readAllBytes(p));
+            }
+        }
+        Path cur = Paths.get("").toAbsolutePath().normalize();
+        Path builtin = null;
+        for (int depth = 0; depth < 6 && cur != null; depth++) {
+            Path cand = cur.resolve("packages").resolve("core").resolve("mappings").resolve("builtin.blood");
+            if (Files.isRegularFile(cand)) {
+                builtin = cand;
+                break;
+            }
+            cur = cur.getParent();
+        }
+        if (builtin == null) {
+            return null;
+        }
+        List<String[]> classes = new ArrayList<String[]>();
+        List<String[]> fields = new ArrayList<String[]>();
+        List<String[]> methods = new ArrayList<String[]>();
+        boolean in17 = false;
+        List<String> lines = Files.readAllLines(builtin, StandardCharsets.UTF_8);
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i).trim();
+            if (!in17) {
+                if (line.startsWith("pub fn builtin_builder_1_7_10(")) {
+                    in17 = true;
+                }
+                continue;
+            }
+            if ("}".equals(line)) {
+                break;
+            }
+            if (line.startsWith("rc(mut b,")) {
+                String[] parts = extractBloodStrings(line);
+                if (parts.length == 2) {
+                    classes.add(parts);
+                }
+            } else if (line.startsWith("rf(mut b,")) {
+                String[] parts = extractBloodStrings(line);
+                if (parts.length == 4) {
+                    fields.add(parts);
+                }
+            } else if (line.startsWith("rm(mut b,")) {
+                String[] parts = extractBloodStrings(line);
+                if (parts.length == 5) {
+                    methods.add(parts);
+                }
+            }
+        }
+        return SymbolTable.parse(buildMvmapWithFields(
+            HostAbi.MC_1_7_10,
+            classes.toArray(new String[0][]),
+            fields.toArray(new String[0][]),
+            methods.toArray(new String[0][])
+        ));
+    }
+
+    private static String[] extractBloodStrings(String line) {
+        List<String> out = new ArrayList<String>(6);
+        int n = line.length();
+        int i = 0;
+        while (i < n) {
+            if (line.charAt(i) != '"') {
+                i++;
+                continue;
+            }
+            i++;
+            StringBuilder sb = new StringBuilder();
+            while (i < n && line.charAt(i) != '"') {
+                char c = line.charAt(i);
+                if (c == '\\' && i + 1 < n) {
+                    sb.append(line.charAt(i + 1));
+                    i += 2;
+                } else {
+                    sb.append(c);
+                    i++;
+                }
+            }
+            if (i < n && line.charAt(i) == '"') {
+                i++;
+                out.add(sb.toString().replace("$$", "$"));
+            }
+        }
+        return out.toArray(new String[0]);
+    }
+
+    private static byte[] readJarEntryBytes(JarFile jf, String entryName) throws IOException {
+        JarEntry je = jf.getJarEntry(entryName);
+        if (je == null) {
+            return null;
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(1024, (int) je.getSize()));
+        byte[] buf = new byte[8192];
+        try (InputStream in = jf.getInputStream(je)) {
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static Set<String> readMethodRefs(byte[] cf) {
+        int cpCount = ((cf[8] & 0xFF) << 8) | (cf[9] & 0xFF);
+        String[] utf8 = new String[cpCount];
+        int[] clsNameIdx = new int[cpCount];
+        int[] natNameIdx = new int[cpCount];
+        int[] natDescIdx = new int[cpCount];
+        int[] refClsIdx = new int[cpCount];
+        int[] refNatIdx = new int[cpCount];
+        int pos = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = cf[pos++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    int len = ((cf[pos] & 0xFF) << 8) | (cf[pos + 1] & 0xFF);
+                    pos += 2;
+                    utf8[i] = new String(cf, pos, len, StandardCharsets.UTF_8);
+                    pos += len;
+                    break;
+                }
+                case 3:
+                case 4:
+                case 17:
+                case 18:
+                    pos += 4;
+                    break;
+                case 5:
+                case 6:
+                    pos += 8;
+                    i++;
+                    break;
+                case 7:
+                    clsNameIdx[i] = ((cf[pos] & 0xFF) << 8) | (cf[pos + 1] & 0xFF);
+                    pos += 2;
+                    break;
+                case 8:
+                case 16:
+                case 19:
+                case 20:
+                    pos += 2;
+                    break;
+                case 9:
+                case 11:
+                    pos += 4;
+                    break;
+                case 10:
+                    refClsIdx[i] = ((cf[pos] & 0xFF) << 8) | (cf[pos + 1] & 0xFF);
+                    refNatIdx[i] = ((cf[pos + 2] & 0xFF) << 8) | (cf[pos + 3] & 0xFF);
+                    pos += 4;
+                    break;
+                case 12:
+                    natNameIdx[i] = ((cf[pos] & 0xFF) << 8) | (cf[pos + 1] & 0xFF);
+                    natDescIdx[i] = ((cf[pos + 2] & 0xFF) << 8) | (cf[pos + 3] & 0xFF);
+                    pos += 4;
+                    break;
+                case 15:
+                    pos += 3;
+                    break;
+                default:
+                    throw new IllegalArgumentException("Unexpected constant pool tag " + tag + " at index " + i);
+            }
+        }
+        Set<String> refs = new HashSet<String>();
+        for (int i = 1; i < cpCount; i++) {
+            if (refClsIdx[i] != 0 && refNatIdx[i] != 0) {
+                String owner = utf8[clsNameIdx[refClsIdx[i]]];
+                String name = utf8[natNameIdx[refNatIdx[i]]];
+                String desc = utf8[natDescIdx[refNatIdx[i]]];
+                if (owner != null && name != null && desc != null) {
+                    refs.add(owner + "." + name + desc);
+                }
+            }
+        }
+        return refs;
+    }
+
+    private static String formatFirstVerifyError(List<VerifyError> errs) {
+        if (errs == null || errs.isEmpty()) {
+            return "";
+        }
+        return ": " + errs.get(0);
+    }
+
+    private static final class ClassFileVerifier {
+        private final Object classFile;
+        private final Method verifyMethod;
+
+        private ClassFileVerifier(Object classFile, Method verifyMethod) {
+            this.classFile = classFile;
+            this.verifyMethod = verifyMethod;
+        }
+
+        static ClassFileVerifier create(ClassLoader resolverLoader, boolean fallbackToObject) throws Exception {
+            Class<?> cfCls;
+            try {
+                cfCls = Class.forName("java.lang.classfile.ClassFile");
+            } catch (ClassNotFoundException e) {
+                String spec = System.getProperty("java.specification.version", "8");
+                if (!spec.startsWith("1.") && Integer.parseInt(spec) >= 24) {
+                    throw new IllegalStateException("JDK " + spec + " missing ClassFile API", e);
+                }
+                return null;
+            }
+            Class<?> chrCls = Class.forName("java.lang.classfile.ClassHierarchyResolver");
+            Class<?> optCls = Class.forName("java.lang.classfile.ClassFile$Option");
+            Class<?> chrOptCls = Class.forName("java.lang.classfile.ClassFile$ClassHierarchyResolverOption");
+            Object resLoader = chrCls.getMethod("ofResourceParsing", ClassLoader.class).invoke(null, resolverLoader);
+            Object defRes = chrCls.getMethod("defaultResolver").invoke(null);
+            Object combined = chrCls.getMethod("orElse", chrCls).invoke(resLoader, defRes);
+            if (fallbackToObject) {
+                Class<?> cdCls = Class.forName("java.lang.constant.ClassDesc");
+                Class<?> chiCls = Class.forName("java.lang.classfile.ClassHierarchyResolver$ClassHierarchyInfo");
+                Object cdObject = cdCls.getMethod("of", String.class).invoke(null, "java.lang.Object");
+                final Object objInfo = chiCls.getMethod("ofClass", cdCls).invoke(null, cdObject);
+                Object fallback = Proxy.newProxyInstance(
+                    chrCls.getClassLoader(),
+                    new Class<?>[] { chrCls },
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) {
+                            if ("getClassInfo".equals(method.getName())) {
+                                return objInfo;
+                            }
+                            return null;
+                        }
+                    });
+                combined = chrCls.getMethod("orElse", chrCls).invoke(combined, fallback);
+            }
+            Object opt = chrOptCls.getMethod("of", chrCls).invoke(null, combined);
+            Object optArr = Array.newInstance(optCls, 1);
+            Array.set(optArr, 0, opt);
+            Object cf = cfCls.getMethod("of", optArr.getClass()).invoke(null, optArr);
+            Method vm = cfCls.getMethod("verify", byte[].class);
+            return new ClassFileVerifier(cf, vm);
+        }
+
+        @SuppressWarnings("unchecked")
+        List<VerifyError> verify(byte[] bytes) throws Exception {
+            return (List<VerifyError>) verifyMethod.invoke(classFile, new Object[] { bytes });
+        }
     }
 
     private static void deleteRecursive(Path root) throws IOException {

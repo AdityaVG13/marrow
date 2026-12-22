@@ -76,6 +76,11 @@ public final class Mc17PatchPlan {
         "net/minecraft/world/gen/ChunkProviderServer";
     /** Canonical Mojang internal name for {@code CommandHandler}. */
     public static final String MC_COMMAND_HANDLER = "net/minecraft/command/CommandHandler";
+    /** Canonical Mojang internal name for {@code EntityLivingBase}. */
+    public static final String MC_ENTITY_LIVING_BASE = "net/minecraft/entity/EntityLivingBase";
+    /** Canonical Mojang internal name for {@code NetHandlerPlayClient}. */
+    public static final String MC_NET_HANDLER_PLAY_CLIENT =
+        "net/minecraft/client/network/NetHandlerPlayClient";
 
     private static final String LWJGL_DISPLAY = "org/lwjgl/opengl/Display";
     private static final String LWJGL_GL11 = "org/lwjgl/opengl/GL11";
@@ -235,6 +240,7 @@ public final class Mc17PatchPlan {
     private final List<HookSpec> allSpecs;
     private final List<HookSpec> requiredUnresolved;
     private final List<HookSpec> optionalUnresolved;
+    private final List<HookSpec> auxHooks;
     private final int totalResolvedHooks;
 
     private Mc17PatchPlan(
@@ -248,6 +254,7 @@ public final class Mc17PatchPlan {
         List<HookSpec> allSpecs,
         List<HookSpec> requiredUnresolved,
         List<HookSpec> optionalUnresolved,
+        List<HookSpec> auxHooks,
         int totalResolvedHooks
     ) {
         this.symbols = symbols;
@@ -260,6 +267,7 @@ public final class Mc17PatchPlan {
         this.allSpecs = allSpecs;
         this.requiredUnresolved = requiredUnresolved;
         this.optionalUnresolved = optionalUnresolved;
+        this.auxHooks = auxHooks;
         this.totalResolvedHooks = totalResolvedHooks;
     }
 
@@ -330,6 +338,28 @@ public final class Mc17PatchPlan {
             }
         }
 
+        List<HookBlueprint> auxBlueprints = buildAuxBlueprints();
+        List<HookSpec> auxSpecs = new ArrayList<HookSpec>(auxBlueprints.size());
+        for (int i = 0; i < auxBlueprints.size(); i++) {
+            HookBlueprint bp = auxBlueprints.get(i);
+            if (dedicatedServer && bp.clientOnly) {
+                continue;
+            }
+            HookSpec spec = resolveBlueprint(symbols, bp);
+            auxSpecs.add(spec);
+            if (spec.isResolved()) {
+                List<MethodHook> bucket = byOwner.get(spec.runtimeOwner);
+                if (bucket == null) {
+                    bucket = new ArrayList<MethodHook>(2);
+                    byOwner.put(spec.runtimeOwner, bucket);
+                }
+                bucket.add(spec.methodHook);
+                resolvedCount++;
+            } else if (diag != null) {
+                diag.info("MC17_HOOK_AUX_UNMAPPED", spec.toString());
+            }
+        }
+
         Map<String, List<MethodHook>> frozenHooks = new LinkedHashMap<String, List<MethodHook>>(byOwner.size() * 2);
         for (Map.Entry<String, List<MethodHook>> e : byOwner.entrySet()) {
             frozenHooks.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
@@ -347,6 +377,7 @@ public final class Mc17PatchPlan {
             Collections.unmodifiableList(specs),
             Collections.unmodifiableList(reqMiss),
             Collections.unmodifiableList(optMiss),
+            Collections.unmodifiableList(auxSpecs),
             resolvedCount
         );
     }
@@ -644,13 +675,23 @@ public final class Mc17PatchPlan {
             Arg.ALOAD_1, Arg.ALOAD_2, Arg.ALOAD_3,
             Arg.iload(4), Arg.iload(5), Arg.iload(6), Arg.iload(7)));
 
-        // 10. CommandHandler executeCommand.
-        list.add(head(
+        // 10. CommandHandler executeCommand (head veto returning 1 when handled to suppress
+        // CommandNotFoundException).
+        list.add(headVeto(
             "cmd.executeCommand", MC_COMMAND_HANDLER, "executeCommand",
             "(Lnet/minecraft/command/ICommandSender;Ljava/lang/String;)I",
-            false, false,
-            "onCommandExec", "(Ljava/lang/Object;Ljava/lang/String;I)V",
-            Arg.ALOAD_1, Arg.ALOAD_2, Arg.intConst(HostAbi.MC_1_7_10)));
+            false, false, true,
+            "onCommandExecVeto", "(Ljava/lang/Object;Ljava/lang/String;)Z",
+            Arg.ALOAD_1, Arg.ALOAD_2));
+
+        // 10b. EntityLivingBase attackEntityFrom (head veto returning false when cancelled).
+        // Kept outside TRACKED_CLASSES so resolvedClasses().size() stays 16 (matching MC_INTEGRATED_SERVER).
+        list.add(headVeto(
+            "entity.living.attackEntityFrom", MC_ENTITY_LIVING_BASE, "attackEntityFrom",
+            "(Lnet/minecraft/util/DamageSource;F)Z",
+            false, false, false,
+            "onCombatDamage", "(Ljava/lang/Object;Ljava/lang/Object;F)Z",
+            Arg.ALOAD_0, Arg.ALOAD_1, Arg.FLOAD_2));
 
         // 11. Optional overlay hooks (activated when an extended 1.7.10 MVMAP supplies these methods).
         list.add(head(
@@ -675,8 +716,8 @@ public final class Mc17PatchPlan {
         list.add(head(
             "net.processVanilla250Packet", MC_NET_HANDLER_PLAY_SERVER, "processVanilla250Packet",
             "(Lnet/minecraft/network/play/client/C17PacketCustomPayload;)V", false, true,
-            "onNetC2S", "(Ljava/lang/Object;)V",
-            Arg.ALOAD_1));
+            "onCustomPayloadC2sWithHandler", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            Arg.ALOAD_0, Arg.ALOAD_1));
 
         // 12. Optional G-buffer stage hooks (single volatile null check when shaders are off).
         list.add(head(
@@ -729,6 +770,19 @@ public final class Mc17PatchPlan {
             "onTooltip17Tail", "(Ljava/lang/Object;)V",
             Arg.ALOAD_0));
 
+        return list;
+    }
+
+    private static List<HookBlueprint> buildAuxBlueprints() {
+        List<HookBlueprint> list = new ArrayList<HookBlueprint>(1);
+        // Client S3FPacketCustomPayload reception. Kept in auxHooks() (outside allSpecs(),
+        // optionalUnresolved(), and TRACKED_CLASSES) because NetHandlerPlayClient is not yet
+        // present in builtin 1.7.10 mappings; activates automatically when supplied in MVMAP.
+        list.add(head(
+            "net.handleCustomPayload", MC_NET_HANDLER_PLAY_CLIENT, "handleCustomPayload",
+            "(Lnet/minecraft/network/play/server/S3FPacketCustomPayload;)V", true, true,
+            "onCustomPayloadS2c17", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            Arg.ALOAD_0, Arg.ALOAD_1));
         return list;
     }
 
@@ -872,6 +926,16 @@ public final class Mc17PatchPlan {
     /** Returns all unresolved optional hooks (informative only). */
     public List<HookSpec> optionalUnresolved() {
         return optionalUnresolved;
+    }
+
+    /**
+     * Returns evaluated auxiliary {@link HookSpec} entries kept outside {@link #allSpecs()} and
+     * {@link #optionalUnresolved()} (excluding client-only entries in dedicated-server mode).
+     * Resolved auxiliary hooks are also installed into {@link #hooksFor(String)} and
+     * {@link #targetRuntimeClasses()}.
+     */
+    public List<HookSpec> auxHooks() {
+        return auxHooks;
     }
 
     /** Returns {@code true} when every required hook for this mode resolved cleanly. */

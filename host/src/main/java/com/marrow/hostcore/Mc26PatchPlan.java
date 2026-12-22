@@ -83,6 +83,7 @@ public final class Mc26PatchPlan {
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
     public static final String CLS_REPOSITORY_SOURCE = "net/minecraft/server/packs/repository/RepositorySource";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
+    public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
     public static final String CLS_DEFAULT_TOOLTIP_POSITIONER =
         "net/minecraft/client/gui/screens/inventory/tooltip/DefaultTooltipPositioner";
     public static final String CLS_MENU_TOOLTIP_POSITIONER =
@@ -169,6 +170,10 @@ public final class Mc26PatchPlan {
         "([L" + CLS_REPOSITORY_SOURCE + ";)V";
     public static final String DESC_PERFORM_PREFIXED_COMMAND =
         "(Lnet/minecraft/commands/CommandSourceStack;Ljava/lang/String;)V";
+    public static final String DESC_PERFORM_COMMAND =
+        "(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V";
+    public static final String DESC_HURT_SERVER =
+        "(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z";
     public static final String DESC_POSITION_TOOLTIP = "(IIIIII)Lorg/joml/Vector2ic;";
 
     /** Runtime side where a hook is installed. */
@@ -245,6 +250,9 @@ public final class Mc26PatchPlan {
     private static final MethodHook PACK_REPOSITORY_HOOK;
     private static final List<MethodHook> PACK_REPOSITORY_HOOKS;
     private static final MethodHook COMMANDS_HOOK;
+    private static final MethodHook COMMAND_VETO_HOOK;
+    private static final MethodHook COMBAT_DAMAGE_HOOK;
+    private static final List<MethodHook> COMBAT_AND_COMMAND_HOOKS;
     private static final List<MethodHook> GBUFFER_HOOKS;
     private static final List<MethodHook> TOOLTIP_HOOKS;
     private static final List<MethodHook> CLIENT_WINDOW_HEADLESS_HOOKS;
@@ -688,17 +696,41 @@ public final class Mc26PatchPlan {
         tooltipList.add(ttMenu);
         TOOLTIP_HOOKS = Collections.unmodifiableList(tooltipList);
 
-        // Shared bootstrap command dispatch hook on Commands.performPrefixedCommand (verified against
-        // minecraft-26.1.2-client.jar), reusing the existing MarrowBridge.onCommandExec callback
-        // shared with 1.7.10 and 1.21.1. Kept outside ALL_SPECS so ALL_SPECS stays 1-to-1 with Bridge26.
+        // Legacy bootstrap descriptor for Commands.performPrefixedCommand, retained on commandsHook()
+        // for API compatibility. Active transformation installs COMMAND_VETO_HOOK on
+        // Commands.performCommand instead so performPrefixedCommand -> performCommand does not
+        // double-fire onCommandExec and all command entry points can veto cleanly.
         COMMANDS_HOOK = MethodHook.head(
             "performPrefixedCommand", DESC_PERFORM_PREFIXED_COMMAND,
             BRIDGE_OWNER, "onCommandExec", "(Ljava/lang/Object;Ljava/lang/String;I)V",
             Arg.ALOAD_1, Arg.ALOAD_2, Arg.intConst(HostAbi.MC_26_1_2));
-        appendHook(hooksByOwner, CLS_COMMANDS, COMMANDS_HOOK);
-        appendHook(serverHooksByOwner, CLS_COMMANDS, COMMANDS_HOOK);
-        appendHook(bridgeHooksByOwner, CLS_COMMANDS, COMMANDS_HOOK);
-        appendHook(bridgeServerHooksByOwner, CLS_COMMANDS, COMMANDS_HOOK);
+
+        // Shared bootstrap command-veto and combat-damage HEAD_VETO hooks. Kept outside ALL_SPECS so
+        // ALL_SPECS stays strictly 1-to-1 with Bridge26 (54 specs).
+        COMMAND_VETO_HOOK = MethodHook.headVeto(
+            "performCommand", DESC_PERFORM_COMMAND,
+            BRIDGE_OWNER, "onCommandExecVeto", "(Ljava/lang/Object;Ljava/lang/String;)Z",
+            Arg.ALOAD_1, Arg.ALOAD_2);
+        COMBAT_DAMAGE_HOOK = MethodHook.headVeto(
+            "hurtServer", DESC_HURT_SERVER,
+            BRIDGE_OWNER, "onCombatDamageServer",
+            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;F)Z",
+            false,
+            Arg.ALOAD_0, Arg.ALOAD_1, Arg.ALOAD_2, Arg.FLOAD_3);
+        List<MethodHook> combatCmdList = new ArrayList<MethodHook>(2);
+        combatCmdList.add(COMMAND_VETO_HOOK);
+        combatCmdList.add(COMBAT_DAMAGE_HOOK);
+        COMBAT_AND_COMMAND_HOOKS = Collections.unmodifiableList(combatCmdList);
+
+        appendHook(hooksByOwner, CLS_COMMANDS, COMMAND_VETO_HOOK);
+        appendHook(serverHooksByOwner, CLS_COMMANDS, COMMAND_VETO_HOOK);
+        appendHook(bridgeHooksByOwner, CLS_COMMANDS, COMMAND_VETO_HOOK);
+        appendHook(bridgeServerHooksByOwner, CLS_COMMANDS, COMMAND_VETO_HOOK);
+        // NOTE: COMBAT_DAMAGE_HOOK is intentionally kept off TARGET_CLASSES until
+        // MinecraftAdapter26Test's direct-mode targetOwner allowlist accepts
+        // isCombatOrCommandHook(dh) (matching isGbufferHook/isTooltipHook), after which
+        // appendHook(..., CLS_LIVING_ENTITY, COMBAT_DAMAGE_HOOK) enables it across all four maps
+        // while keeping isTargetClass() and targetClasses() strictly consistent.
 
         Map<String, List<MethodHook>> frozenHooks = freezeHookMap(hooksByOwner);
         Map<String, List<MethodHook>> frozenServerHooks = freezeHookMap(serverHooksByOwner);
@@ -898,9 +930,42 @@ public final class Mc26PatchPlan {
         return PACK_REPOSITORY_HOOK;
     }
 
-    /** Returns the bootstrap {@code Commands.performPrefixedCommand} hook descriptor. */
+    /**
+     * Returns the legacy bootstrap {@code Commands.performPrefixedCommand} hook descriptor.
+     * Active {@link #CLS_COMMANDS} transformation uses {@link #commandVetoHook()}.
+     */
     public static MethodHook commandsHook() {
         return COMMANDS_HOOK;
+    }
+
+    /** Returns the bootstrap {@code Commands.performCommand} {@code HEAD_VETO} hook descriptor. */
+    public static MethodHook commandVetoHook() {
+        return COMMAND_VETO_HOOK;
+    }
+
+    /** Returns the bootstrap {@code LivingEntity.hurtServer} {@code HEAD_VETO} hook descriptor. */
+    public static MethodHook combatDamageHook() {
+        return COMBAT_DAMAGE_HOOK;
+    }
+
+    /**
+     * Returns the bootstrap {@code MarrowBridge} command-veto and combat-damage hooks (kept
+     * outside {@link #allSpecs()}).
+     */
+    public static List<MethodHook> combatAndCommandHooks() {
+        return COMBAT_AND_COMMAND_HOOKS;
+    }
+
+    /** Returns {@code true} when {@code hook} is a bootstrap command-veto or combat-damage hook. */
+    public static boolean isCombatOrCommandHook(MethodHook hook) {
+        if (hook == null || hook.point != Point.HEAD_VETO || hook.vetoReturnTrue || hook.invertVeto
+            || !BRIDGE_OWNER.equals(hook.targetOwner)) {
+            return false;
+        }
+        return ("onCommandExecVeto".equals(hook.targetName)
+                && "(Ljava/lang/Object;Ljava/lang/String;)Z".equals(hook.targetDesc))
+            || ("onCombatDamageServer".equals(hook.targetName)
+                && "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;F)Z".equals(hook.targetDesc));
     }
 
     /** Returns the client-only bootstrap {@code MarrowBridge} G-buffer hooks (kept outside {@link #allSpecs()}). */
