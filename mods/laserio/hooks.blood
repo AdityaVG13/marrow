@@ -49,6 +49,12 @@ pub const LASER_EV_CHANNEL_CHUNK_LOAD: str = "laserio:ev_chunk_load"
 pub const LASER_EV_CHANNEL_CHUNK_UNLOAD: str = "laserio:ev_chunk_unload"
 /// SDK v2 channel name carrying fixed-size `LaserSlotActionPkt` (`20 B`) container clicks.
 pub const LASER_NET_CHANNEL_SLOT: str = "laserio:slot_action"
+/// Canonical JEI ghost-slot assignment C2S channel name (`"marrow:ghost_set"`).
+pub const LASER_NET_CHANNEL_GHOST_SET: str = "marrow:ghost_set"
+/// Shared `marrow.Save` config key signaling JEI to open a recipe category (`16`-hex hash).
+pub const LASERIO_CFG_JEI_OPEN_CATEGORY: str = "jei.open_category"
+/// `marrow.Save` blob key storing interned `MCP1` component patches (`"LIOMET01"`).
+pub const LASERIO_SAVE_KEY_META: u64 = 0x4C49_4F4D_4554_3031u64
 
 /// Serialized byte length of `LaserBlockPlaceEvent`.
 pub const LASER_EV_BLOCK_PLACE_BYTES: u64 = 28u64
@@ -106,6 +112,40 @@ priv const LHK_POS_XZ_MIN: i32 = -33_554_432i32
 priv const LHK_POS_XZ_MAX: i32 = 33_554_431i32
 priv const LHK_POS_Y_MIN: i32 = -2048i32
 priv const LHK_POS_Y_MAX: i32 = 2047i32
+priv const LHK_GHOST_SET_OPCODE: u8 = 8u8
+priv const LHK_GHOST_SET_BYTES: u64 = 35u64
+priv const LHK_SLOT_NONE: u16 = 0xFFFFu16
+priv const LHK_HELD_NONE: u8 = 0u8
+priv const LHK_HELD_CARD: u8 = 1u8
+priv const LHK_HELD_FILTER: u8 = 2u8
+priv const LHK_HELD_HOLDER: u8 = 3u8
+priv const LHK_META_MAGIC: u32 = 0x314D_4F4Cu32
+priv const LHK_META_HDR_BYTES: u64 = 8u64
+priv const LHK_META_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const LHK_MAX_CLOT_SECTION_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const LHK_MTAG_HDR_BYTES: u64 = 48u64
+priv const LHK_MTAG_DEF_BYTES: u64 = 16u64
+priv const LHK_MTAG_FLAG_CUSTOM: u32 = 1u32 << 2u32
+priv const LHK_PUSH_MAX_TARGETS: u64 = 64u64
+
+@derive(Copy, Eq)
+priv struct LhkTrackedPort {
+    pub key: marrow.PortEndpointKey,
+    pub access: u8,
+    pub capacity: i64,
+    pub seen_epoch: u64,
+}
+
+@derive(Copy, Eq)
+priv struct LhkGhostSetPkt {
+    pub player_entity_id: u64,
+    pub screen_id: u32,
+    pub screen_rev: u32,
+    pub slot_id: u16,
+    pub item_hash: u64,
+    pub count: i32,
+    pub meta_id: u32,
+}
 
 /// Per-player pending `LaserWrench` coordinate binding stored inside `LaserLiveState`.
 @derive(Copy, Eq)
@@ -397,6 +437,29 @@ pub struct LaserLiveState {
     pub last_render_stats: LioRenderStats,
     /// Cumulative number of `lio_submit_world_render` invocations from `on_world_render_instanced`.
     pub render_calls: u64,
+    priv synced_inv: [marrow.StackHandle; 36],
+    priv synced_inv_pid: u32,
+    priv synced_inv_valid: bool,
+    priv synced_carried: marrow.StackHandle,
+    priv synced_carried_valid: bool,
+    priv held_edit_slot: u16,
+    priv held_edit_kind: u8,
+    priv held_edit_item_id: u32,
+    priv held_edit_dirty: bool,
+    priv holder_slot: u16,
+    priv holder_uuid_lo: u64,
+    priv holder_uuid_hi: u64,
+    priv holder_dirty: bool,
+    priv tracked_ports: Vec<LhkTrackedPort>,
+    priv port_sync_epoch: u64,
+    priv recipes: craft.RecipeIndex,
+    priv recipe_tags: craft.TagStore,
+    priv mtag_raw: Vec<u8>,
+    priv clot_tags_hydrated: bool,
+    priv clot_recipes_hydrated: bool,
+    priv ghost_sets_applied: u64,
+    priv port_sync_state_calls: u64,
+    priv close_screen_calls: u64,
 }
 
 /// Creates a fresh empty `LaserLiveState`.
@@ -465,6 +528,29 @@ pub fn LaserLiveState.new() -> LaserLiveState {
         render_cache: .None,
         last_render_stats: LioRenderStats.zero(),
         render_calls: 0u64,
+        synced_inv: [marrow.stack_handle_empty(); 36],
+        synced_inv_pid: 0u32,
+        synced_inv_valid: false,
+        synced_carried: marrow.stack_handle_empty(),
+        synced_carried_valid: false,
+        held_edit_slot: LHK_SLOT_NONE,
+        held_edit_kind: LHK_HELD_NONE,
+        held_edit_item_id: 0u32,
+        held_edit_dirty: false,
+        holder_slot: LHK_SLOT_NONE,
+        holder_uuid_lo: 0u64,
+        holder_uuid_hi: 0u64,
+        holder_dirty: false,
+        tracked_ports: Vec.new<LhkTrackedPort>(),
+        port_sync_epoch: 0u64,
+        recipes: craft.RecipeIndex.new(),
+        recipe_tags: craft.TagStore.new(),
+        mtag_raw: Vec.new<u8>(),
+        clot_tags_hydrated: false,
+        clot_recipes_hydrated: false,
+        ghost_sets_applied: 0u64,
+        port_sync_state_calls: 0u64,
+        close_screen_calls: 0u64,
     }
 }
 
@@ -1786,7 +1872,7 @@ priv layer LaserWorldV2(pctx_h: u64): marrow.World needs {
     }
     fn close_screen(player_id: u32) -> bool {
         let _p: u32 = player_id
-        false
+        marrow.WorldWrite.close_screen()
     }
     fn entity_spawn(
         def_id: u32,
@@ -1890,6 +1976,18 @@ priv fn lhk_clear_wrenches_at(mut wrenches: Vec<PlayerWrenchEntry>, dim: i32, po
     }
 }
 
+priv fn lhk_stack_handle_eq(a: marrow.StackHandle, b: marrow.StackHandle) -> bool {
+    let ae: bool = marrow.stack_handle_is_empty(a)
+    let be: bool = marrow.stack_handle_is_empty(b)
+    if ae && be {
+        return true
+    }
+    if ae || be {
+        return false
+    }
+    a.key.bits == b.key.bits && a.amount == b.amount && a.aux_val == b.aux_val
+}
+
 priv fn lhk_close_screen(mut st: LaserLiveState) {
     st.active_screen_kind = LIVE_SCREEN_NONE
     st.active_session = .None
@@ -1900,6 +1998,208 @@ priv fn lhk_close_screen(mut st: LaserLiveState) {
     st.active_card_stack_count = 1u8
     st.active_filter_from_card = false
     st.conn_from_node = false
+    st.synced_inv_valid = false
+    st.synced_inv_pid = 0u32
+    st.synced_carried = marrow.stack_handle_empty()
+    st.synced_carried_valid = false
+    st.held_edit_slot = LHK_SLOT_NONE
+    st.held_edit_kind = LHK_HELD_NONE
+    st.held_edit_item_id = 0u32
+    st.held_edit_dirty = false
+    st.holder_slot = LHK_SLOT_NONE
+    st.holder_dirty = false
+}
+
+priv fn lhk_find_player_item_slot(
+    player_id: u32,
+    preferred_hotbar: u8,
+    item_id: u32,
+) -> u16 needs { marrow.WorldRead } {
+    if player_id == 0u32 || item_id == 0u32 {
+        return LHK_SLOT_NONE
+    }
+    if preferred_hotbar < 9u8 {
+        let hs: u16 = preferred_hotbar.to_u16()
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, hs)
+        if !marrow.stack_handle_is_empty(sh)
+            && sh.amount == 1i64
+            && laserio_item_id_from_resource_key(sh.key) == .Some(item_id)
+        {
+            return hs
+        }
+    }
+    let osh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, LASERIO_PLAYER_OFFHAND_SLOT)
+    if !marrow.stack_handle_is_empty(osh)
+        && osh.amount == 1i64
+        && laserio_item_id_from_resource_key(osh.key) == .Some(item_id)
+    {
+        return LASERIO_PLAYER_OFFHAND_SLOT
+    }
+    let s: u16 = 0u16
+    while s < LASERIO_PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+        if !marrow.stack_handle_is_empty(sh)
+            && sh.amount == 1i64
+            && laserio_item_id_from_resource_key(sh.key) == .Some(item_id)
+        {
+            return s
+        }
+        s += 1u16
+    }
+    LHK_SLOT_NONE
+}
+
+priv fn lhk_verify_player_item_slot(
+    player_id: u32,
+    slot: u16,
+    item_id: u32,
+) -> u16 needs { marrow.WorldRead } {
+    if player_id == 0u32 || slot == LHK_SLOT_NONE || item_id == 0u32 {
+        return LHK_SLOT_NONE
+    }
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    if !marrow.stack_handle_is_empty(sh)
+        && sh.amount == 1i64
+        && laserio_item_id_from_resource_key(sh.key) == .Some(item_id)
+    {
+        slot
+    } else {
+        LHK_SLOT_NONE
+    }
+}
+
+priv fn lhk_write_item_meta_to_slot(
+    mut st: LaserLiveState,
+    pid: u32,
+    slot: u16,
+    item_id: u32,
+    new_mid: u32,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if pid == 0u32 || slot == LHK_SLOT_NONE || item_id == 0u32 {
+        return false
+    }
+    let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot)
+    if marrow.stack_handle_is_empty(cur)
+        || cur.amount != 1i64
+        || laserio_item_id_from_resource_key(cur.key) != .Some(item_id)
+    {
+        return false
+    }
+    if resource_key_meta_id(cur.key) == new_mid {
+        return false
+    }
+    let next_sh: marrow.StackHandle = marrow.StackHandle {
+        key: mod_item_resource_key(item_id, new_mid),
+        amount: 1i64,
+        aux_val: new_mid.to_u64(),
+    }
+    if marrow.WorldWrite.set_player_slot(pid, slot, next_sh) {
+        if slot < LASERIO_PLAYER_INV_SLOTS && st.synced_inv_valid && st.synced_inv_pid == pid {
+            st.synced_inv[slot.to_u64()] = next_sh
+        }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn lhk_flush_holder_to_player(mut st: LaserLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !st.holder_dirty {
+        return
+    }
+    let pid: u32 = lhk_resolve_player_id(st.active_player_id) ?? st.active_player_id
+    let slot: u16 = if st.holder_slot != LHK_SLOT_NONE {
+        lhk_verify_player_item_slot(pid, st.holder_slot, ITEM_CARD_HOLDER)
+    } else {
+        lhk_find_player_item_slot(pid, st.selected_hotbar, ITEM_CARD_HOLDER)
+    }
+    if slot == LHK_SLOT_NONE {
+        slot = lhk_find_player_item_slot(pid, st.selected_hotbar, ITEM_CARD_HOLDER)
+    }
+    let slot_mids: [u32; 15] = [component.META_ID_EMPTY; 15]
+    let i: u64 = 0u64
+    while i < CARD_HOLDER_SLOTS {
+        let hs: HolderSlot = st.holder.slots[i]
+        let ck: u8 = if hs.item_id != 0u32 && hs.count > 0u8 {
+            card_kind_from_item_hash(mod_item_hash(hs.item_id))
+        } else {
+            CARD_EMPTY
+        }
+        if ck != CARD_EMPTY && st.holder_card_configs[i].kind == ck {
+            let smid: u32 = encode_card_component(mut st.meta, st.holder_card_configs[i], st.world.filters) ?? component.META_ID_EMPTY
+            slot_mids[i] = smid
+            st.holder.slots[i].config_hash = smid.to_u64()
+        } else if hs.item_id != 0u32 && hs.count > 0u8 {
+            let mid32: u32 = (hs.config_hash & 0xFFFF_FFFFu64).to_u32()
+            if mid32 != component.META_ID_EMPTY && st.meta.contains(mid32) {
+                slot_mids[i] = mid32
+            }
+        }
+        i += 1u64
+    }
+    if slot != LHK_SLOT_NONE {
+        st.holder_slot = slot
+        let taken_holder: CardHolder = std.mem.replace<CardHolder>(mut st.holder, CardHolder.new())
+        let hd: HolderItemData = HolderItemData {
+            holder: move taken_holder,
+            slot_meta_ids: slot_mids,
+            uuid_lo: st.holder_uuid_lo,
+            uuid_hi: st.holder_uuid_hi,
+        }
+        let hmid: u32 = encode_holder_component(mut st.meta, hd) ?? component.META_ID_EMPTY
+        st.holder = move hd.holder
+        let _: bool = lhk_write_item_meta_to_slot(mut st, pid, slot, ITEM_CARD_HOLDER, hmid)
+    }
+    st.holder_dirty = false
+}
+
+priv fn lhk_flush_held_edit_to_player(mut st: LaserLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !st.held_edit_dirty || st.held_edit_kind == LHK_HELD_NONE {
+        return
+    }
+    if st.held_edit_kind == LHK_HELD_HOLDER {
+        st.holder_dirty = true
+        lhk_flush_holder_to_player(mut st)
+        st.held_edit_dirty = false
+        return
+    }
+    let pid: u32 = lhk_resolve_player_id(st.active_player_id) ?? st.active_player_id
+    if st.held_edit_slot != LHK_SLOT_NONE && pid != 0u32 {
+        if st.held_edit_kind == LHK_HELD_CARD {
+            let cmid: u32 = encode_card_component(mut st.meta, st.active_card_config, st.world.filters) ?? component.META_ID_EMPTY
+            let _: bool = lhk_write_item_meta_to_slot(mut st, pid, st.held_edit_slot, st.held_edit_item_id, cmid)
+        } else if st.held_edit_kind == LHK_HELD_FILTER {
+            let fmid: u32 = encode_filter_component(mut st.meta, st.active_filter_def) ?? component.META_ID_EMPTY
+            let _: bool = lhk_write_item_meta_to_slot(mut st, pid, st.held_edit_slot, st.held_edit_item_id, fmid)
+        }
+    }
+    st.held_edit_dirty = false
+}
+
+priv fn lhk_close_screen_live(mut st: LaserLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.active_screen_kind == LIVE_SCREEN_NONE {
+        return
+    }
+    lhk_sync_active_session_to_world(mut st)
+    lhk_return_carried_on_close(mut st)
+    lhk_flush_held_edit_to_player(mut st)
+    lhk_flush_holder_to_player(mut st)
+    lhk_close_screen(mut st)
+    let _: bool = marrow.WorldWrite.close_screen()
+    st.close_screen_calls += 1u64
+}
+
+priv fn lhk_request_jei_category(category_hash: u64) needs { marrow.Save } {
+    if category_hash != 0u64 {
+        marrow.Save.cfg_set(LASERIO_CFG_JEI_OPEN_CATEGORY, std.text.fmt_hex_u64(category_hash, 16u64))
+    }
+}
+
+priv fn lhk_release_render_cache(mut st: LaserLiveState) needs { marrow.GpuV2 } {
+    let cache_opt: Option<LioRenderCache> = std.mem.replace<Option<LioRenderCache>>(mut st.render_cache, .None)
+    if cache_opt is .Some(cache) {
+        LioRenderCache.release_gpu_handles(mut cache)
+    }
 }
 
 priv fn lhk_poll_camera_blob(mut st: LaserLiveState) -> bool needs { marrow.Save } {
@@ -1971,35 +2271,86 @@ priv fn lhk_session_holder_start(screen_kind: u8) -> Option<u16> {
     }
 }
 
+priv fn lhk_pull_player_inv_snapshot(
+    mut st: LaserLiveState,
+    player_id: u32,
+) needs { marrow.WorldRead } {
+    let inv_slot: u16 = 0u16
+    while inv_slot < LASERIO_PLAYER_INV_SLOTS {
+        st.synced_inv[inv_slot.to_u64()] = marrow.WorldRead.player_slot_get(player_id, inv_slot)
+        inv_slot += 1u16
+    }
+    st.synced_inv_pid = player_id
+    st.synced_inv_valid = true
+}
+
 priv fn lhk_pull_player_inv_into_session(
+    mut st: LaserLiveState,
     player_id: u32,
     mut sess: storage.ContainerSession,
     start: u16,
 ) needs { marrow.WorldRead } {
+    lhk_pull_player_inv_snapshot(mut st, player_id)
     let i: u16 = 0u16
     while i < LASERIO_PLAYER_INV_SLOTS {
         let inv_slot: u16 = laserio_session_inv_to_player_slot(i)
-        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, inv_slot)
+        let sh: marrow.StackHandle = st.synced_inv[inv_slot.to_u64()]
         let ss: storage.SlotStack = laserio_stack_handle_to_slot(sh)
-        let _: bool = sess.set_slot(start + i, ss)
+        if sess.get_slot(start + i) != ss {
+            let _: bool = sess.set_slot(start + i, ss)
+        }
         i += 1u16
     }
 }
 
-priv fn lhk_push_player_inv_from_session(
+priv fn lhk_push_player_inv_diff(
+    mut st: LaserLiveState,
     player_id: u32,
     sess: storage.ContainerSession,
     start: u16,
-) needs { marrow.WorldWrite } {
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let have_snap: bool = st.synced_inv_valid && st.synced_inv_pid == player_id
     let i: u16 = 0u16
     while i < LASERIO_PLAYER_INV_SLOTS {
         let inv_slot: u16 = laserio_session_inv_to_player_slot(i)
-        let ss: storage.SlotStack = sess.get_slot(start + i)
-        let sh: marrow.StackHandle = laserio_slot_to_stack_handle(ss)
-        let _: bool = marrow.WorldWrite.set_player_slot(player_id, inv_slot, sh)
+        let next_ss: storage.SlotStack = sess.get_slot(start + i)
+        let prev_sh: marrow.StackHandle = if have_snap {
+            st.synced_inv[inv_slot.to_u64()]
+        } else {
+            marrow.WorldRead.player_slot_get(player_id, inv_slot)
+        }
+        let prev_ss: storage.SlotStack = laserio_stack_handle_to_slot(prev_sh)
+        if prev_ss != next_ss {
+            let next_sh: marrow.StackHandle = laserio_slot_to_stack_handle(next_ss)
+            if marrow.WorldWrite.set_player_slot(player_id, inv_slot, next_sh) {
+                st.synced_inv[inv_slot.to_u64()] = if marrow.stack_handle_is_empty(next_sh) {
+                    marrow.stack_handle_empty()
+                } else {
+                    next_sh
+                }
+            }
+        }
         i += 1u16
     }
-    let _: bool = marrow.WorldWrite.set_carried(player_id, laserio_slot_to_stack_handle(sess.carried))
+    st.synced_inv_pid = player_id
+    st.synced_inv_valid = true
+    let raw_c: marrow.StackHandle = laserio_slot_to_stack_handle(sess.carried)
+    let norm_c: marrow.StackHandle = if marrow.stack_handle_is_empty(raw_c) {
+        marrow.stack_handle_empty()
+    } else {
+        raw_c
+    }
+    let prev_c: marrow.StackHandle = if st.synced_carried_valid {
+        st.synced_carried
+    } else {
+        marrow.stack_handle_empty()
+    }
+    if !lhk_stack_handle_eq(prev_c, norm_c) {
+        if marrow.WorldWrite.set_carried(player_id, norm_c) {
+            st.synced_carried = norm_c
+            st.synced_carried_valid = true
+        }
+    }
 }
 
 priv fn lhk_pull_holder_into_session(
@@ -2023,15 +2374,18 @@ priv fn lhk_pull_holder_into_session(
 priv fn lhk_push_holder_from_session(
     sess: storage.ContainerSession,
     start: u16,
-    mut holder: CardHolder,
-) {
+    mut st: LaserLiveState,
+) -> bool {
     let all_full: bool = true
+    let changed: bool = false
     let i: u64 = 0u64
     while i < CARD_HOLDER_SLOTS {
+        let prev: HolderSlot = st.holder.slots[i]
         let ss: storage.SlotStack = sess.get_slot(start + i.to_u16())
+        let next_hs: HolderSlot = holder_slot_empty()
         if storage.SlotStack.is_empty(ss) {
-            holder.slots[i] = holder_slot_empty()
             all_full = false
+            st.holder_card_configs[i] = CardConfig.empty()
         } else {
             match mod_item_id_from_hash(ss.item_hash) {
                 .Some(id) => {
@@ -2042,20 +2396,47 @@ priv fn lhk_push_holder_from_session(
                     } else {
                         ss.count.to_u8()
                     }
-                    holder.slots[i] = HolderSlot { item_id: id, count: c, config_hash: ss.meta_id.to_u64() }
+                    next_hs = HolderSlot { item_id: id, count: c, config_hash: ss.meta_id.to_u64() }
+                    let ck: u8 = card_kind_from_item_hash(ss.item_hash)
+                    if ck == CARD_EMPTY {
+                        st.holder_card_configs[i] = CardConfig.empty()
+                    } else if prev.item_id != id || prev.config_hash != ss.meta_id.to_u64() || st.holder_card_configs[i].kind != ck {
+                        if ss.meta_id != component.META_ID_EMPTY {
+                            let has_cd: bool = match st.meta.lookup_patch(ss.meta_id) {
+                                .Some(pt) => pt.has_key(COMP_KEY_CARD_DATA),
+                                .None => false,
+                            }
+                            if has_cd {
+                                if decode_card_into_pool(st.meta, ss.meta_id, ck, mut st.world.filters) is .Some(dc) {
+                                    st.holder_card_configs[i] = dc
+                                } else {
+                                    st.holder_card_configs[i] = CardConfig.new(ck)
+                                }
+                            } else if st.holder_card_configs[i].kind != ck {
+                                st.holder_card_configs[i] = CardConfig.new(ck)
+                            }
+                        } else if prev.item_id != id || st.holder_card_configs[i].kind != ck {
+                            st.holder_card_configs[i] = CardConfig.new(ck)
+                        }
+                    }
                     if c < CARD_HOLDER_MAX_STACK {
                         all_full = false
                     }
                 }
                 .None => {
-                    holder.slots[i] = holder_slot_empty()
                     all_full = false
+                    st.holder_card_configs[i] = CardConfig.empty()
                 }
             }
         }
+        if prev.item_id != next_hs.item_id || prev.count != next_hs.count || prev.config_hash != next_hs.config_hash {
+            changed = true
+        }
+        st.holder.slots[i] = next_hs
         i += 1u64
     }
-    holder.full_cached = all_full
+    st.holder.full_cached = all_full
+    changed
 }
 
 priv fn lhk_set_holder_slots_enabled(mut sess: storage.ContainerSession, start: u16, enabled: bool) {
@@ -2079,11 +2460,16 @@ priv fn lhk_sync_session_inputs(mut st: LaserLiveState) needs { marrow.WorldRead
     if lhk_resolve_player_id(st.active_player_id) is .Some(pid) {
         st.active_player_id = pid
         st.holder_docked = laserio_player_has_card_holder(pid)
+        if st.holder_docked && st.holder_slot == LHK_SLOT_NONE {
+            st.holder_slot = lhk_find_player_item_slot(pid, st.selected_hotbar, ITEM_CARD_HOLDER)
+        }
         let use_holder: bool = st.active_screen_kind == LIVE_SCREEN_HOLDER || st.holder_docked
         let sess_opt: Option<storage.ContainerSession> = std.mem.replace<Option<storage.ContainerSession>>(mut st.active_session, .None)
         if sess_opt is .Some(sess) {
             if pstart_opt is .Some(ps) {
-                lhk_pull_player_inv_into_session(pid, mut sess, ps)
+                lhk_pull_player_inv_into_session(mut st, pid, mut sess, ps)
+            } else {
+                lhk_pull_player_inv_snapshot(mut st, pid)
             }
             if hstart_opt is .Some(hs) {
                 lhk_set_holder_slots_enabled(mut sess, hs, use_holder)
@@ -2092,6 +2478,8 @@ priv fn lhk_sync_session_inputs(mut st: LaserLiveState) needs { marrow.WorldRead
                 }
             }
             st.active_session = .Some(move sess)
+        } else {
+            lhk_pull_player_inv_snapshot(mut st, pid)
         }
     } else if hstart_opt is .Some(hs) {
         let use_holder: bool = st.active_screen_kind == LIVE_SCREEN_HOLDER || st.holder_docked
@@ -2479,34 +2867,87 @@ priv fn lhk_count_dots(s: str) -> u8 {
     d
 }
 
+priv fn lhk_rows_has_tag_cand(rows: [LioFilterListRow], tid: u32) -> bool {
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].is_candidate && rows[i].tag_id == tid {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lhk_append_catalog_tag_cands(
+    cat: ResourceCatalog,
+    fdef: FilterDef,
+    base_bits: u64,
+    mut rows: Vec<LioFilterListRow>,
+) {
+    if base_bits == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < cat.occ.len() {
+        if cat.occ[i] != 0u8 && cat.keys[i] == base_bits {
+            let eidx: u64 = cat.vals[i].to_u64()
+            if eidx < cat.entry_tags.len() {
+                let ti: u64 = 0u64
+                while ti < cat.entry_tags[eidx].len() {
+                    let tid: u32 = cat.entry_tags[eidx][ti]
+                    if !lhk_rows_has_tag_cand(rows.view_of(), tid) {
+                        let is_saved: bool = lhk_catalog_has_tag_in_vec(fdef.tags.view_of(), tid)
+                        rows.push(LioFilterListRow {
+                            label: "#tag:${tid}",
+                            preview: "Tag #${tid}",
+                            tag_id: tid,
+                            is_candidate: true,
+                            saved: is_saved,
+                            depth: 0u8,
+                        })
+                    }
+                    ti += 1u64
+                }
+            }
+            break
+        }
+        i += 1u64
+    }
+}
+
 priv fn lhk_build_filter_rows(st: LaserLiveState, fdef: FilterDef) -> Vec<LioFilterListRow> {
     let rows: Vec<LioFilterListRow> = Vec.new<LioFilterListRow>()
     if fdef.kind == FILTER_TAG {
         if st.filter_inspect_hash != 0u64 {
-            let inspect_base: u64 = resource.key_base(laserio_slot_to_stack_handle(storage.SlotStack.new(st.filter_inspect_hash, 1i32, 1i32, 0u32)).key).bits
-            let i: u64 = 0u64
-            while i < st.world.catalog.occ.len() {
-                if st.world.catalog.occ[i] != 0u8 && st.world.catalog.keys[i] == inspect_base {
-                    let eidx: u64 = st.world.catalog.vals[i].to_u64()
-                    if eidx < st.world.catalog.entry_tags.len() {
-                        let ti: u64 = 0u64
-                        while ti < st.world.catalog.entry_tags[eidx].len() {
-                            let tid: u32 = st.world.catalog.entry_tags[eidx][ti]
-                            let is_saved: bool = lhk_catalog_has_tag_in_vec(fdef.tags.view_of(), tid)
-                            rows.push(LioFilterListRow {
-                                label: "#tag:${tid}",
-                                preview: "Tag #${tid}",
-                                tag_id: tid,
-                                is_candidate: true,
-                                saved: is_saved,
-                                depth: 0u8,
-                            })
-                            ti += 1u64
-                        }
+            let raw_base: u64 = resource.key_base(laserio_slot_to_stack_handle(storage.SlotStack.new(st.filter_inspect_hash, 1i32, 1i32, 0u32)).key).bits
+            lhk_append_catalog_tag_cands(st.world.catalog, fdef, raw_base, mut rows)
+            let canon_item: u64 = resource.key_base(canonical_key_to_resource(content.CanonicalKey.new(content.RES_KIND_ITEM, st.filter_inspect_hash), 0u32)).bits
+            if canon_item != raw_base {
+                lhk_append_catalog_tag_cands(st.world.catalog, fdef, canon_item, mut rows)
+            }
+            if st.mtag_raw.len() > 0u64 {
+                let mcands: Vec<TagCandidate> = collect_filter_tag_candidates_mtag(
+                    fdef,
+                    st.mtag_raw.view_of(),
+                    st.filter_inspect_hash,
+                    0u64,
+                    0u64,
+                )
+                let mi: u64 = 0u64
+                while mi < mcands.len() {
+                    let tid: u32 = mcands[mi].tag_id
+                    if !lhk_rows_has_tag_cand(rows.view_of(), tid) {
+                        rows.push(LioFilterListRow {
+                            label: "#tag:${tid}",
+                            preview: "Tag #${tid}",
+                            tag_id: tid,
+                            is_candidate: true,
+                            saved: mcands[mi].selected,
+                            depth: 0u8,
+                        })
                     }
-                    break
+                    mi += 1u64
                 }
-                i += 1u64
             }
         }
         let si: u64 = 0u64
@@ -2653,6 +3094,11 @@ priv fn lhk_apply_card_field(mut st: LaserLiveState, field: u32, aux: u8, delta:
         c.rs_threshold = aux & 0x0Fu8
     }
     lhk_set_active_card(mut st, c)
+    if st.active_card_from_holder {
+        st.holder_dirty = true
+    } else if st.active_node_id == NODE_NONE && st.held_edit_kind == LHK_HELD_CARD {
+        st.held_edit_dirty = true
+    }
     st.dirty = true
     marrow.Save.mark_dirty()
     if !st.active_card_from_holder && st.active_node_id != NODE_NONE && LaserWorld.is_alive(st.world, st.active_node_id) {
@@ -2900,6 +3346,11 @@ priv fn lhk_apply_filter_action(
     }
     lhk_put_active_filter(mut st, in_pool, fid, move fdef)
     if changed {
+        if st.active_card_from_holder {
+            st.holder_dirty = true
+        } else if st.held_edit_kind == LHK_HELD_CARD || st.held_edit_kind == LHK_HELD_FILTER {
+            st.held_edit_dirty = true
+        }
         st.dirty = true
         marrow.Save.mark_dirty()
     }
@@ -2956,6 +3407,222 @@ priv fn lhk_slot_stack_to_resource(slot: storage.SlotStack) -> resource.Resource
     resource.stack_new(rk, slot.count.to_i64())
 }
 
+priv fn lhk_save_meta_v2(meta: component.ComponentInternTable) needs { marrow.Save } {
+    let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(meta)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LHK_META_HDR_BYTES + ids.len() * 32u64)
+    buf.push_u32_le(LHK_META_MAGIC)
+    buf.push_u32_le(0u32)
+    let written: u32 = 0u32
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let mid: u32 = ids[i]
+        if component.ComponentInternTable.lookup_by_id(meta, mid) is .Some(raw) {
+            let need: u64 = 8u64 + raw.len()
+            if need <= LHK_META_MAX_BYTES && buf.len() <= LHK_META_MAX_BYTES - need {
+                buf.push_u32_le(mid)
+                buf.push_u32_le(raw.len().to_u32())
+                buf.push_bytes(raw)
+                written += 1u32
+            }
+        }
+        i += 1u64
+    }
+    let out: Vec<u8> = buf.into_vec()
+    if out.len() >= LHK_META_HDR_BYTES {
+        wire.put_u32_le(mut out.view_of_mut(), 4u64, written)
+    }
+    let _: bool = marrow.Save.save_blob(LASERIO_SAVE_KEY_META, out.view_of())
+}
+
+priv fn lhk_load_meta_v2() -> component.ComponentInternTable needs { marrow.Save } {
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Save.load_blob(LASERIO_SAVE_KEY_META, mut empty)
+    if total < LHK_META_HDR_BYTES.to_i64() || total.to_u64() > LHK_META_MAX_BYTES {
+        return tbl
+    }
+    let need: u64 = total.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let got: i64 = marrow.Save.load_blob(LASERIO_SAVE_KEY_META, mut buf.view_of_mut())
+    if got != total {
+        return tbl
+    }
+    let raw: [u8] = buf.view_of()
+    if wire.get_u32_le(raw, 0u64) != LHK_META_MAGIC {
+        return tbl
+    }
+    let cnt: u32 = wire.get_u32_le(raw, 4u64)
+    let pos: u64 = LHK_META_HDR_BYTES
+    let i: u32 = 0u32
+    while i < cnt && need - pos >= 8u64 {
+        let mid: u32 = wire.get_u32_le(raw, pos)
+        let blen: u64 = wire.get_u32_le(raw, pos + 4u64).to_u64()
+        pos += 8u64
+        if blen > need - pos {
+            break
+        }
+        if mid != component.META_ID_EMPTY && blen > 0u64 {
+            let _: bool = component.ComponentInternTable.insert_with_id(mut tbl, mid, raw[pos..(pos + blen)])
+        }
+        pos += blen
+        i += 1u32
+    }
+    tbl
+}
+
+priv fn lhk_read_clot_section_bytes(section_id: u8) -> Option<Vec<u8>> needs { marrow.DataV2 } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.DataV2.read_clot_section(section_id, mut empty)
+    if total <= 0i64 || total.to_u64() > LHK_MAX_CLOT_SECTION_BYTES {
+        return .None
+    }
+    let need: u64 = total.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let got: i64 = marrow.DataV2.read_clot_section(section_id, mut buf.view_of_mut())
+    if got != total {
+        return .None
+    }
+    .Some(move buf)
+}
+
+priv fn lhk_load_mtag_into(
+    mtag: [u8],
+    mut tags: craft.TagStore,
+    mut cat: ResourceCatalog,
+) -> bool {
+    let n: u64 = mtag.len()
+    if n < LHK_MTAG_HDR_BYTES {
+        return false
+    }
+    if wire.get_u32_le(mtag, 0u64) != LASER_MTAG_MAGIC || wire.get_u32_le(mtag, 4u64) != 1u32 {
+        return false
+    }
+    let tag_n: u64 = wire.get_u32_le(mtag, 8u64).to_u64()
+    let mem_n: u64 = wire.get_u32_le(mtag, 12u64).to_u64()
+    if tag_n > (n - LHK_MTAG_HDR_BYTES) / LHK_MTAG_DEF_BYTES {
+        return false
+    }
+    let members_base: u64 = LHK_MTAG_HDR_BYTES + tag_n * LHK_MTAG_DEF_BYTES
+    if mem_n > (n - members_base) / 8u64 {
+        return false
+    }
+    let flags: u32 = wire.get_u32_le(mtag, 40u64)
+    let k: u8 = 0u8
+    while k <= LASER_MTAG_KIND_CUSTOM {
+        let start: u64 = wire.get_u32_le(mtag, 16u64 + k.to_u64() * 4u64).to_u64()
+        let end: u64 = if k < LASER_MTAG_KIND_CUSTOM {
+            wire.get_u32_le(mtag, 16u64 + (k.to_u64() + 1u64) * 4u64).to_u64()
+        } else if (flags & LHK_MTAG_FLAG_CUSTOM) != 0u32 {
+            wire.get_u32_le(mtag, 44u64).to_u64()
+        } else {
+            start
+        }
+        let res_kind: u8 = if k == LASER_MTAG_KIND_BLOCK {
+            content.RES_KIND_BLOCK
+        } else if k == LASER_MTAG_KIND_ITEM {
+            content.RES_KIND_ITEM
+        } else if k == LASER_MTAG_KIND_FLUID {
+            content.RES_KIND_FLUID
+        } else if k == LASER_MTAG_KIND_CUSTOM {
+            content.RES_KIND_CHEMICAL
+        } else {
+            0xFFu8
+        }
+        if start <= end && end <= tag_n && res_kind != 0xFFu8 {
+            let ti: u64 = start
+            while ti < end {
+                let doff: u64 = LHK_MTAG_HDR_BYTES + ti * LHK_MTAG_DEF_BYTES
+                let th: u64 = wire.get_u64_le(mtag, doff)
+                let moff: u64 = wire.get_u32_le(mtag, doff + 8u64).to_u64()
+                let mlen: u64 = wire.get_u32_le(mtag, doff + 12u64).to_u64()
+                if th != 0u64 && moff <= mem_n && mlen <= mem_n - moff {
+                    let tid: u32 = tag_hash_to_filter_id(th)
+                    let j: u64 = 0u64
+                    while j < mlen {
+                        let mh: u64 = wire.get_u64_le(mtag, members_base + (moff + j) * 8u64)
+                        if mh != 0u64 {
+                            let ck: content.CanonicalKey = content.CanonicalKey.new(res_kind, mh)
+                            let rk: resource.ResourceKey = canonical_key_to_resource(ck, 0u32)
+                            if resource.key_is_valid(rk) {
+                                craft.TagStore.add_member(mut tags, th, rk.bits)
+                                ResourceCatalog.add_tag(mut cat, rk, tid)
+                            }
+                        }
+                        j += 1u64
+                    }
+                }
+                ti += 1u64
+            }
+        }
+        k += 1u8
+    }
+    craft.TagStore.build(mut tags)
+    true
+}
+
+priv fn lhk_hydrate_clot_data(mut st: LaserLiveState) needs { marrow.DataV2 } {
+    let base_tags: craft.TagStore = build_laserio_recipe_tags()
+    if lhk_read_clot_section_bytes(content.SECT_CONTENT_DEFS.to_u8()) is .Some(s10) {
+        if s10.len() >= 4u64 {
+            let magic: u32 = wire.get_u32_le(s10.view_of(), 0u64)
+            if magic == LASER_MTAG_MAGIC {
+                if lhk_load_mtag_into(s10.view_of(), mut base_tags, mut st.world.catalog) {
+                    st.mtag_raw = move s10
+                    st.clot_tags_hydrated = true
+                }
+            } else if magic == content.CONTENT_MAGIC && s10.len() > st.content_def_bytes.to_u64() {
+                st.content_def_bytes = s10.len().to_u32()
+            }
+        }
+    } else if st.mtag_raw.len() >= LHK_MTAG_HDR_BYTES {
+        let _: bool = lhk_load_mtag_into(st.mtag_raw.view_of(), mut base_tags, mut st.world.catalog)
+    }
+    st.recipe_tags = move base_tags
+
+    if lhk_read_clot_section_bytes(content.SECT_RECIPE_GRAPH.to_u8()) is .Some(s11) {
+        if s11.len() >= 4u64 {
+            let next_idx: craft.RecipeIndex = craft.RecipeIndex.new()
+            if craft.mrcp_load_any_into(s11.view_of(), mut next_idx) is .Ok(_) {
+                let cnt: u32 = craft.RecipeIndex.recipe_count(next_idx)
+                if cnt > 0u32 {
+                    st.recipes = move next_idx
+                    st.recipe_count = cnt
+                    st.clot_recipes_hydrated = true
+                }
+            }
+        }
+    }
+    if craft.RecipeIndex.recipe_count(st.recipes) == 0u32 {
+        st.recipes = build_laserio_recipes_tagged()
+        st.recipe_count = craft.RecipeIndex.recipe_count(st.recipes)
+    }
+}
+
+priv fn lhk_republish_loaded_redstone(w: LaserWorld) needs { marrow.WorldWrite, marrow.Save } {
+    let slots: u64 = graph.GridManager.slot_count(w.grid).to_u64()
+    let ni: u64 = 0u64
+    while ni < slots {
+        let nid: u32 = ni.to_u32()
+        if LaserWorld.is_alive(w, nid) && LaserWorld.is_loaded(w, nid) {
+            let max_rs: u8 = 0u8
+            let f: u64 = 0u64
+            while f < FACE_COUNT {
+                let fv: u8 = w.face_rs_out[ni][f] & 0x0Fu8
+                if fv > max_rs {
+                    max_rs = fv
+                }
+                f += 1u64
+            }
+            if max_rs > 0u8 {
+                let ndim: i32 = w.grid.node_dim[ni]
+                let (nx, ny, nz) = graph.unpack_pos(w.grid.node_pos[ni])
+                lhk_redstone_set(ndim, nx, ny, nz, max_rs)
+            }
+        }
+        ni += 1u64
+    }
+}
+
 priv fn lhk_save_world_v2(mut st: LaserLiveState) -> bool needs { marrow.Save } {
     let blob: Vec<u8> = encode_laserio_envelope(st.world, true)
     if blob.len() == 0u64 {
@@ -2964,6 +3631,7 @@ priv fn lhk_save_world_v2(mut st: LaserLiveState) -> bool needs { marrow.Save } 
     let key: u64 = save.world_save_schema_hash(MOD_ID)
     let ok: bool = marrow.Save.save_blob(key, blob.view_of())
     if ok {
+        lhk_save_meta_v2(st.meta)
         st.dirty = false
     }
     ok
@@ -2993,6 +3661,7 @@ priv fn lhk_load_world_v2(mut st: LaserLiveState) -> bool needs { marrow.Save } 
             let loaded: LaserWorld = move w
             let _: bool = LaserWorld.rebuild_if_dirty(mut loaded)
             st.world = move loaded
+            st.meta = lhk_load_meta_v2()
             st.wrenches.clear()
             lhk_close_screen(mut st)
             st.dirty = false
@@ -3116,11 +3785,35 @@ priv fn lhk_sync_active_session_to_world(mut st: LaserLiveState) {
     let sess_opt: Option<storage.ContainerSession> = std.mem.replace<Option<storage.ContainerSession>>(mut st.active_session, .None)
     if sess_opt is .Some(sess) {
         if kind == LIVE_SCREEN_NODE {
-            if st.active_node_id != NODE_NONE {
+            if st.active_node_id != NODE_NONE && LaserWorld.is_alive(st.world, st.active_node_id) {
+                let si: u64 = 0u64
+                while si < SLOTS_PER_FACE {
+                    let cs: storage.SlotStack = sess.get_slot(NODE_SLOT_CARD_START + si.to_u16())
+                    if !storage.SlotStack.is_empty(cs) && cs.meta_id != component.META_ID_EMPTY {
+                        let ck: u8 = card_kind_from_item_hash(cs.item_hash)
+                        let existing: CardConfig = LaserWorld.get_card(st.world, st.active_node_id, st.active_face, si)
+                        if ck != CARD_EMPTY && existing.kind != ck {
+                            let has_cd: bool = match st.meta.lookup_patch(cs.meta_id) {
+                                .Some(pt) => pt.has_key(COMP_KEY_CARD_DATA),
+                                .None => false,
+                            }
+                            if has_cd {
+                                if decode_card_into_pool(st.meta, cs.meta_id, ck, mut st.world.filters) is .Some(dc) {
+                                    let _: bool = LaserWorld.set_card(mut st.world, st.active_node_id, st.active_face, si, dc)
+                                    let norm_cs: storage.SlotStack = storage.SlotStack.new(cs.item_hash, cs.count, cs.max_stack, dc.filter_id)
+                                    let _: bool = sess.set_slot(NODE_SLOT_CARD_START + si.to_u16(), norm_cs)
+                                }
+                            }
+                        }
+                    }
+                    si += 1u64
+                }
                 sync_node_session_to_world(sess, mut st.world, st.active_node_id, st.active_face)
             }
             if st.holder_docked {
-                lhk_push_holder_from_session(sess, NODE_SLOT_HOLDER_START, mut st.holder)
+                if lhk_push_holder_from_session(sess, NODE_SLOT_HOLDER_START, mut st) {
+                    st.holder_dirty = true
+                }
             }
         } else if kind == LIVE_SCREEN_CARD {
             if !st.active_card_stack_locked {
@@ -3129,29 +3822,58 @@ priv fn lhk_sync_active_session_to_world(mut st: LaserLiveState) {
                     let fkind: u8 = sync_card_session_to_config(sess, mut card, st.world.max_fe_tick)
                     if fkind != FILTER_NONE {
                         let f_st: storage.SlotStack = sess.get_slot(CARD_SLOT_FILTER)
-                        let keep: bool = f_st.meta_id != FILTER_NONE_ID
-                            && f_st.meta_id.to_u64() < st.world.filters.items.len()
-                            && st.world.filters.items[f_st.meta_id.to_u64()].kind == fkind
-                        if keep {
-                            card.filter_id = f_st.meta_id
-                        } else if card.filter_id == FILTER_NONE_ID
-                            || card.filter_id.to_u64() >= st.world.filters.items.len()
-                            || st.world.filters.items[card.filter_id.to_u64()].kind != fkind
-                        {
-                            let new_fid: u32 = FilterPool.insert(mut st.world.filters, FilterDef.new(fkind))
-                            card.filter_id = new_fid
-                            let upd_st: storage.SlotStack = storage.SlotStack.new(f_st.item_hash, f_st.count, f_st.max_stack, new_fid)
-                            let _: bool = sess.set_slot(CARD_SLOT_FILTER, upd_st)
+                        let hydrated_mcp: bool = false
+                        if f_st.meta_id != component.META_ID_EMPTY {
+                            let has_fd: bool = match st.meta.lookup_patch(f_st.meta_id) {
+                                .Some(pt) => pt.has_key(COMP_KEY_FILTER_DATA),
+                                .None => false,
+                            }
+                            if has_fd {
+                                if decode_filter_component(st.meta, f_st.meta_id, fkind) is .Some(df) {
+                                    if df.kind == fkind {
+                                        let new_fid: u32 = FilterPool.insert(mut st.world.filters, move df)
+                                        card.filter_id = new_fid
+                                        let upd_st: storage.SlotStack = storage.SlotStack.new(f_st.item_hash, f_st.count, f_st.max_stack, new_fid)
+                                        let _: bool = sess.set_slot(CARD_SLOT_FILTER, upd_st)
+                                        hydrated_mcp = true
+                                    }
+                                }
+                            }
+                        }
+                        if !hydrated_mcp {
+                            let keep: bool = f_st.meta_id != FILTER_NONE_ID
+                                && f_st.meta_id.to_u64() < st.world.filters.items.len()
+                                && st.world.filters.items[f_st.meta_id.to_u64()].kind == fkind
+                            if keep {
+                                card.filter_id = f_st.meta_id
+                            } else if card.filter_id == FILTER_NONE_ID
+                                || card.filter_id.to_u64() >= st.world.filters.items.len()
+                                || st.world.filters.items[card.filter_id.to_u64()].kind != fkind
+                            {
+                                let new_fid: u32 = FilterPool.insert(mut st.world.filters, FilterDef.new(fkind))
+                                card.filter_id = new_fid
+                                let upd_st: storage.SlotStack = storage.SlotStack.new(f_st.item_hash, f_st.count, f_st.max_stack, new_fid)
+                                let _: bool = sess.set_slot(CARD_SLOT_FILTER, upd_st)
+                            }
                         }
                     }
                     lhk_set_active_card(mut st, card)
+                    if st.active_card_from_holder {
+                        st.holder_dirty = true
+                    } else if st.active_node_id == NODE_NONE && st.held_edit_kind == LHK_HELD_CARD {
+                        st.held_edit_dirty = true
+                    }
                 }
             }
             if st.holder_docked {
-                lhk_push_holder_from_session(sess, CARD_SLOT_HOLDER_START, mut st.holder)
+                if lhk_push_holder_from_session(sess, CARD_SLOT_HOLDER_START, mut st) {
+                    st.holder_dirty = true
+                }
             }
         } else if kind == LIVE_SCREEN_HOLDER {
-            lhk_push_holder_from_session(sess, HOLDER_SLOT_START, mut st.holder)
+            if lhk_push_holder_from_session(sess, HOLDER_SLOT_START, mut st) {
+                st.holder_dirty = true
+            }
         }
         st.active_session = .Some(move sess)
     }
@@ -3274,7 +3996,7 @@ priv fn lhk_apply_hud_slot_click_tag(
     if changed {
         if lhk_resolve_player_id(st.active_player_id) is .Some(pid) {
             if lhk_session_player_start(st.active_screen_kind) is .Some(ps) {
-                lhk_push_player_inv_from_session(pid, sess, ps)
+                lhk_push_player_inv_diff(mut st, pid, sess, ps)
             }
         }
     }
@@ -3282,6 +4004,8 @@ priv fn lhk_apply_hud_slot_click_tag(
     if changed {
         st.session_dirty = true
         lhk_sync_active_session_to_world(mut st)
+        lhk_flush_held_edit_to_player(mut st)
+        lhk_flush_holder_to_player(mut st)
         st.dirty = true
         marrow.Save.mark_dirty()
         if !storage.SlotStack.is_empty(dropped) {
@@ -3482,8 +4206,346 @@ pub fn LaserLiveState.load_world_state(mut st: LaserLiveState) -> bool needs { m
 // 0-Argument SDK v2 Lifecycle Hook Entrypoints
 // ---------------------------------------------------------------------------
 
+priv fn lhk_node_face_energy_push_cap(w: LaserWorld, nid: u32, face: u8) -> i64 {
+    let nu: u64 = nid.to_u64()
+    if !LaserWorld.is_alive(w, nid)
+        || !LaserWorld.is_loaded(w, nid)
+        || nu >= w.node_kind.len()
+        || w.node_kind[nu] != BLK_LASER_NODE.to_u8()
+        || face >= graph.DIR_COUNT
+        || LaserWorld.is_face_wrench_disabled(w, nid, face)
+    {
+        return 0i64
+    }
+    let cap: i64 = 0i64
+    let s: u64 = 0u64
+    while s < SLOTS_PER_FACE {
+        let c: CardConfig = LaserWorld.get_card(w, nid, face, s)
+        if c.kind == CARD_ENERGY && c.mode == MODE_EXTRACT && c.enabled != 0u8 && c.extract_amt > 0i64 {
+            cap = resource.sat_add_i64(cap, c.extract_amt)
+        }
+        s += 1u64
+    }
+    cap
+}
+
+priv fn lhk_tracked_port_find(ports: [LhkTrackedPort], key: marrow.PortEndpointKey) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ports.len() {
+        if ports[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn lhk_portbus_unregister_at(
+    mut st: LaserLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < st.tracked_ports.len() {
+        let k: marrow.PortEndpointKey = st.tracked_ports[i].key
+        if k.dim == dim && k.x == x && k.y == y && k.z == z {
+            let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
+            let _: Option<LhkTrackedPort> = try {
+                .Some(st.tracked_ports.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn lhk_portbus_unregister_all(mut st: LaserLiveState) needs { marrow.WorldWrite } {
+    while st.tracked_ports.len() > 0u64 {
+        let last: u64 = st.tracked_ports.len() - 1u64
+        let k: marrow.PortEndpointKey = st.tracked_ports[last].key
+        let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
+        let _: Option<LhkTrackedPort> = try {
+            .Some(st.tracked_ports.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+    }
+}
+
+priv fn lhk_portbus_sync_node_ports(mut st: LaserLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let next_ep: u64 = if st.port_sync_epoch == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        let ri: u64 = 0u64
+        while ri < st.tracked_ports.len() {
+            st.tracked_ports[ri].seen_epoch = 0u64
+            ri += 1u64
+        }
+        1u64
+    } else {
+        st.port_sync_epoch + 1u64
+    }
+    st.port_sync_epoch = next_ep
+
+    let slots: u64 = graph.GridManager.slot_count(st.world.grid).to_u64()
+    let ni: u64 = 0u64
+    while ni < slots {
+        let nid: u32 = ni.to_u32()
+        if LaserWorld.is_alive(st.world, nid)
+            && LaserWorld.is_loaded(st.world, nid)
+            && ni < st.world.node_kind.len()
+            && st.world.node_kind[ni] == BLK_LASER_NODE.to_u8()
+        {
+            let ndim: i32 = st.world.grid.node_dim[ni]
+            let (nx, ny, nz) = graph.unpack_pos(st.world.grid.node_pos[ni])
+            let f: u8 = 0u8
+            while f < graph.DIR_COUNT {
+                let cap: i64 = lhk_node_face_energy_push_cap(st.world, nid, f)
+                if cap > 0i64 {
+                    let key: marrow.PortEndpointKey = marrow.port_endpoint_key(ndim, nx, ny, nz, f, marrow.PORT_DOMAIN_ENERGY)
+                    match lhk_tracked_port_find(st.tracked_ports.view_of(), key) {
+                        .Some(idx) => {
+                            st.tracked_ports[idx].seen_epoch = next_ep
+                            if st.tracked_ports[idx].capacity != cap || st.tracked_ports[idx].access != marrow.PORT_ACCESS_INSERT {
+                                let pv: marrow.PortView = lhk_query_port_endpoint(ndim, nx, ny, nz, f, marrow.PORT_DOMAIN_ENERGY)
+                                if !pv.present || pv.amount <= 0i64 {
+                                    if marrow.WorldWrite.port_register(ndim, nx, ny, nz, f, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, cap) {
+                                        st.tracked_ports[idx].access = marrow.PORT_ACCESS_INSERT
+                                        st.tracked_ports[idx].capacity = cap
+                                    }
+                                }
+                            }
+                        }
+                        .None => {
+                            if marrow.WorldWrite.port_register(ndim, nx, ny, nz, f, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, cap) {
+                                st.tracked_ports.push(LhkTrackedPort {
+                                    key: key,
+                                    access: marrow.PORT_ACCESS_INSERT,
+                                    capacity: cap,
+                                    seen_epoch: next_ep,
+                                })
+                            }
+                        }
+                    }
+                }
+                f += 1u8
+            }
+        }
+        ni += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < st.tracked_ports.len() {
+        if st.tracked_ports[i].seen_epoch != next_ep {
+            let k: marrow.PortEndpointKey = st.tracked_ports[i].key
+            let pv: marrow.PortView = lhk_query_port_endpoint(k.dim, k.x, k.y, k.z, k.face, k.domain)
+            let node_gone: bool = LaserWorld.node_at_xyz(st.world, k.dim, k.x, k.y, k.z).is_none()
+            if !pv.present || pv.amount <= 0i64 || node_gone {
+                let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
+                let _: Option<LhkTrackedPort> = try {
+                    .Some(st.tracked_ports.swap_remove(i)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+            } else {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn lhk_portbus_drain_energy_push_ports(
+    mut st: LaserLiveState,
+) -> (i64, u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let n_ports: u64 = st.tracked_ports.len()
+    if n_ports == 0u64 {
+        return (0i64, 0u32)
+    }
+    let ek: resource.ResourceKey = energy_key()
+    let total_moved: i64 = 0i64
+    let total_xfers: u32 = 0u32
+    let pi: u64 = 0u64
+    while pi < n_ports {
+        let k: marrow.PortEndpointKey = st.tracked_ports[pi].key
+        if k.domain == marrow.PORT_DOMAIN_ENERGY {
+            let pv_src: marrow.PortView = lhk_query_port_endpoint(k.dim, k.x, k.y, k.z, k.face, marrow.PORT_DOMAIN_ENERGY)
+            if pv_src.present && pv_src.amount > 0i64 {
+                if LaserWorld.node_at_xyz(st.world, k.dim, k.x, k.y, k.z) is .Some(nid) {
+                    let cid: u32 = graph.GridManager.component_of(st.world.grid, nid)
+                    if cid != graph.COMP_NONE && LaserWorld.is_loaded(st.world, nid) {
+                        let avail: i64 = pv_src.amount
+                        let src_hash: u64 = if pv_src.resource_hash != 0u64 { pv_src.resource_hash } else { ek.bits }
+                        let s: u64 = 0u64
+                        while s < SLOTS_PER_FACE && avail > 0i64 {
+                            let c: CardConfig = LaserWorld.get_card(st.world, nid, k.face, s)
+                            if c.kind == CARD_ENERGY && c.mode == MODE_EXTRACT && c.enabled != 0u8 && c.extract_amt > 0i64 {
+                                let budget: i64 = if avail < c.extract_amt { avail } else { c.extract_amt }
+                                let t_dim: [i32; 64] = [0i32; 64]
+                                let t_x: [i32; 64] = [0i32; 64]
+                                let t_y: [i32; 64] = [0i32; 64]
+                                let t_z: [i32; 64] = [0i32; 64]
+                                let t_side: [u8; 64] = [0u8; 64]
+                                let t_prio: [i16; 64] = [0i16; 64]
+                                let t_lim: [u8; 64] = [100u8; 64]
+                                let t_len: u64 = 0u64
+                                let slots: u64 = graph.GridManager.slot_count(st.world.grid).to_u64()
+                                let dni: u64 = 0u64
+                                while dni < slots && t_len < LHK_PUSH_MAX_TARGETS {
+                                    let dnid: u32 = dni.to_u32()
+                                    if LaserWorld.is_alive(st.world, dnid)
+                                        && LaserWorld.is_loaded(st.world, dnid)
+                                        && graph.GridManager.component_of(st.world.grid, dnid) == cid
+                                        && dni < st.world.node_kind.len()
+                                        && st.world.node_kind[dni] == BLK_LASER_NODE.to_u8()
+                                    {
+                                        let ddim: i32 = st.world.grid.node_dim[dni]
+                                        let dpos: u64 = st.world.grid.node_pos[dni]
+                                        let df: u8 = 0u8
+                                        while df < graph.DIR_COUNT && t_len < LHK_PUSH_MAX_TARGETS {
+                                            if !(dnid == nid && df == k.face) && !LaserWorld.is_face_wrench_disabled(st.world, dnid, df) {
+                                                let ds: u64 = 0u64
+                                                while ds < SLOTS_PER_FACE && t_len < LHK_PUSH_MAX_TARGETS {
+                                                    let dc: CardConfig = LaserWorld.get_card(st.world, dnid, df, ds)
+                                                    if dc.kind == CARD_ENERGY
+                                                        && (dc.mode == MODE_INSERT || dc.mode == MODE_STOCK)
+                                                        && dc.enabled != 0u8
+                                                        && dc.channel == c.channel
+                                                    {
+                                                        let (tx, ty, tz) = graph.unpack_pos(graph.offset_pos(dpos, df))
+                                                        t_dim[t_len] = ddim
+                                                        t_x[t_len] = tx
+                                                        t_y[t_len] = ty
+                                                        t_z[t_len] = tz
+                                                        t_side[t_len] = CardConfig.effective_target_side(dc, df)
+                                                        t_prio[t_len] = dc.priority
+                                                        t_lim[t_len] = if dc.insert_limit_pct > 100u8 { 100u8 } else { dc.insert_limit_pct }
+                                                        t_len += 1u64
+                                                    }
+                                                    ds += 1u64
+                                                }
+                                            }
+                                            df += 1u8
+                                        }
+                                    }
+                                    dni += 1u64
+                                }
+                                let used: [bool; 64] = [false; 64]
+                                let pass: u64 = 0u64
+                                while pass < t_len && budget > 0i64 && avail > 0i64 {
+                                    let best: u64 = LHK_PUSH_MAX_TARGETS
+                                    let ti: u64 = 0u64
+                                    while ti < t_len {
+                                        if !used[ti] {
+                                            if best == LHK_PUSH_MAX_TARGETS || t_prio[ti] > t_prio[best] {
+                                                best = ti
+                                            }
+                                        }
+                                        ti += 1u64
+                                    }
+                                    if best == LHK_PUSH_MAX_TARGETS {
+                                        break
+                                    }
+                                    used[best] = true
+                                    let ask: i64 = if budget < avail { budget } else { avail }
+                                    let pv_dst: marrow.PortView = lhk_query_port_endpoint(
+                                        t_dim[best],
+                                        t_x[best],
+                                        t_y[best],
+                                        t_z[best],
+                                        t_side[best],
+                                        marrow.PORT_DOMAIN_ENERGY,
+                                    )
+                                    if pv_dst.present && pv_dst.capacity > 0i64 && t_lim[best] < 100u8 {
+                                        let max_fill: i64 = (pv_dst.capacity / 100i64) * t_lim[best].to_i64()
+                                            + ((pv_dst.capacity % 100i64) * t_lim[best].to_i64()) / 100i64
+                                        let room: i64 = if max_fill > pv_dst.amount { max_fill - pv_dst.amount } else { 0i64 }
+                                        if room < ask {
+                                            ask = room
+                                        }
+                                    }
+                                    if ask > 0i64 {
+                                        let can: i64 = if pv_dst.present {
+                                            let rhash: u64 = if pv_dst.resource_hash != 0u64 { pv_dst.resource_hash } else { src_hash }
+                                            lhk_clamp_nonneg_le(
+                                                marrow.WorldWrite.port_insert(
+                                                    t_dim[best], t_x[best], t_y[best], t_z[best],
+                                                    pv_dst.face, marrow.PORT_DOMAIN_ENERGY, rhash, 0u32, ask, true,
+                                                ),
+                                                ask,
+                                            )
+                                        } else {
+                                            lhk_clamp_nonneg_le(
+                                                marrow.WorldWrite.storage_transfer(
+                                                    t_dim[best], t_x[best], t_y[best], t_z[best],
+                                                    t_side[best], ek, ask, true,
+                                                ).moved,
+                                                ask,
+                                            )
+                                        }
+                                        if can > 0i64 {
+                                            let rem_after: i64 = avail - can
+                                            let pub_hash: u64 = if rem_after > 0i64 { src_hash } else { 0u64 }
+                                            if marrow.WorldWrite.port_sync_state(
+                                                k.dim, k.x, k.y, k.z, k.face, marrow.PORT_DOMAIN_ENERGY,
+                                                pub_hash, 0u32, rem_after,
+                                            ) {
+                                                st.port_sync_state_calls += 1u64
+                                                let got: i64 = if pv_dst.present {
+                                                    let rhash: u64 = if pv_dst.resource_hash != 0u64 { pv_dst.resource_hash } else { src_hash }
+                                                    lhk_clamp_nonneg_le(
+                                                        marrow.WorldWrite.port_insert(
+                                                            t_dim[best], t_x[best], t_y[best], t_z[best],
+                                                            pv_dst.face, marrow.PORT_DOMAIN_ENERGY, rhash, 0u32, can, false,
+                                                        ),
+                                                        can,
+                                                    )
+                                                } else {
+                                                    lhk_clamp_nonneg_le(
+                                                        marrow.WorldWrite.storage_transfer(
+                                                            t_dim[best], t_x[best], t_y[best], t_z[best],
+                                                            t_side[best], ek, can, false,
+                                                        ).moved,
+                                                        can,
+                                                    )
+                                                }
+                                                if got < can {
+                                                    let restored: i64 = avail - got
+                                                    let _: bool = marrow.WorldWrite.port_sync_state(
+                                                        k.dim, k.x, k.y, k.z, k.face, marrow.PORT_DOMAIN_ENERGY,
+                                                        if restored > 0i64 { src_hash } else { 0u64 }, 0u32, restored,
+                                                    )
+                                                    st.port_sync_state_calls += 1u64
+                                                }
+                                                if got > 0i64 {
+                                                    avail -= got
+                                                    budget -= got
+                                                    total_moved = resource.sat_add_i64(total_moved, got)
+                                                    total_xfers += 1u32
+                                                }
+                                            }
+                                        }
+                                    }
+                                    pass += 1u64
+                                }
+                            }
+                            s += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        pi += 1u64
+    }
+    (total_moved, total_xfers)
+}
+
 /// Hook entrypoint for `HOOK_INIT`: allocates and initializes the live `LaserLiveState`,
-/// validates `MCNT` content definitions and compiled LaserIO recipes, and logs startup.
+/// hydrates `.clot` tags (`MTAG`) and recipes (`MRC2`) via `marrow.DataV2.read_clot_section`,
+/// validates `MCNT` content definitions, and logs startup.
 pub fn on_init() needs { marrow.Core, marrow.Save, marrow.DataV2 } {
     match lhk_acquire_live_state() {
         .Busy => {
@@ -3494,11 +4556,10 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.DataV2 } {
             defer lhk_release_live_state(handle, persisted, move st)
             if !st.initialized {
                 let defs: Vec<u8> = build_content_defs()
-                let recipes: craft.RecipeIndex = build_laserio_recipes()
                 st.content_def_bytes = defs.len().to_u32()
-                st.recipe_count = craft.RecipeIndex.recipe_count(recipes)
                 st.initialized = true
             }
+            lhk_hydrate_clot_data(mut st)
             let mc: u32 = marrow.Core.mc_code()
             let host_recipes: u32 = marrow.DataV2.recipe_count()
             marrow.Core.log(
@@ -3509,20 +4570,35 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.DataV2 } {
     }
 }
 
-/// Hook entrypoint for `HOOK_SHUTDOWN`: flushes unsaved `MTLV` world state if dirty,
-/// closes any open screen, logs shutdown, and drops the live state box.
-pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
+/// Hook entrypoint for `HOOK_SHUTDOWN`: flushes active screens, carried cursor, and held-item
+/// `MCP1` edits, saves unsaved `MTLV` + `MCP1` state if dirty, unregisters tracked `PortBus`
+/// endpoints, releases GPU mesh handles, logs shutdown, and drops the live state box.
+pub fn on_shutdown() needs {
+    marrow.Core,
+    marrow.WorldRead,
+    marrow.WorldWrite,
+    marrow.GpuV2,
+    marrow.Save,
+} {
     let h: u64 = lhk_load_handle()
     if h != 0u64 {
         match std.hot.try_box_claim<LaserLiveState>(h) {
             .Claimed { value } => {
                 let st: LaserLiveState = move value
+                if st.active_screen_kind != LIVE_SCREEN_NONE {
+                    lhk_close_screen_live(mut st)
+                } else {
+                    lhk_sync_active_session_to_world(mut st)
+                    lhk_flush_held_edit_to_player(mut st)
+                    lhk_flush_holder_to_player(mut st)
+                }
                 let saved: bool = false
                 if st.dirty {
                     saved = lhk_save_world_v2(mut st)
                 }
                 let nodes: u32 = LaserWorld.node_count(st.world)
-                lhk_close_screen(mut st)
+                lhk_portbus_unregister_all(mut st)
+                lhk_release_render_cache(mut st)
                 let _: Option<LaserLiveState> = std.hot.try_box_put<LaserLiveState>(h, move st)
                 reset_live_state()
                 marrow.Core.log(
@@ -3574,8 +4650,11 @@ pub fn on_server_tick() needs {
                 lhk_port_ctx_flush(pctx_h)
                 let _: bool = std.hot.try_box_drop<LhkPortCtx>(pctx_h)
             }
+            lhk_portbus_sync_node_ports(mut st)
+            let (push_moved, push_xfers): (i64, u32) = lhk_portbus_drain_energy_push_ports(mut st)
             st.total_units_moved = resource.sat_add_i64(st.total_units_moved, stats.units_moved)
-            if stats.transfers_done > 0u32 || stats.redstone_faces_changed > 0u32 || stats.rebuilt {
+            st.total_units_moved = resource.sat_add_i64(st.total_units_moved, push_moved)
+            if stats.transfers_done > 0u32 || push_xfers > 0u32 || stats.redstone_faces_changed > 0u32 || stats.rebuilt {
                 st.dirty = true
                 marrow.Save.mark_dirty()
             }
@@ -3599,7 +4678,7 @@ pub fn on_server_tick() needs {
 /// Hook entrypoint for `HOOK_CLIENT_TICK`: samples `marrow.Input` cursor/key/button state,
 /// closes active screens on Escape rising edge, advances client animation time, and
 /// tracks whether a player is holding `laserio:laser_wrench`.
-pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.WorldRead, marrow.Save } {
+pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     match lhk_acquire_live_state() {
         .Busy => {}
         .Ready { handle, persisted, state } => {
@@ -3621,7 +4700,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.WorldRead, mar
             st.cursor_y = my
             let esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
             if esc && !st.prev_esc_down && st.active_screen_kind != LIVE_SCREEN_NONE {
-                lhk_close_screen(mut st)
+                lhk_close_screen_live(mut st)
             }
             st.prev_esc_down = esc
             st.prev_mouse_buttons = marrow.Input.mouse_buttons()
@@ -3722,6 +4801,8 @@ priv fn lhk_hydrate_holder_from_meta(mut st: LaserLiveState, meta_id: u32) {
     }
     if decode_holder_component(mut st.meta, meta_id) is .Some(hd) {
         st.holder = hd.holder
+        st.holder_uuid_lo = hd.uuid_lo
+        st.holder_uuid_hi = hd.uuid_hi
         let hi: u64 = 0u64
         while hi < CARD_HOLDER_SLOTS {
             let smid: u32 = hd.slot_meta_ids[hi]
@@ -3781,9 +4862,33 @@ priv fn lhk_apply_block_break(
     y: i32,
     z: i32,
     block_hash: u64,
-) needs { marrow.WorldWrite, marrow.Save } {
+) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if block_hash == 0u64 || laserio_block_kind_from_hash(block_hash).is_some() {
+        let evict_open: bool = if st.active_screen_kind != LIVE_SCREEN_NONE {
+            let hit_node: bool = match LaserWorld.node_at_xyz(st.world, dim, x, y, z) {
+                .Some(nid) => st.active_node_id == nid,
+                .None => false,
+            }
+            let hit_sess: bool = if st.active_session is .Some(s_ref) {
+                s_ref.dim == dim && s_ref.bx == x && s_ref.by == y && s_ref.bz == z
+            } else {
+                false
+            }
+            hit_node || hit_sess
+        } else {
+            false
+        }
+        if evict_open {
+            lhk_close_screen_live(mut st)
+        }
+        let was_open: bool = st.active_screen_kind != LIVE_SCREEN_NONE
         if st.break_block(pid, dim, x, y, z) is .Some(drops) {
+            if was_open && st.active_screen_kind == LIVE_SCREEN_NONE {
+                let _: bool = marrow.WorldWrite.close_screen()
+                st.close_screen_calls += 1u64
+            }
+            lhk_portbus_unregister_at(mut st, dim, x, y, z)
+            lhk_redstone_set(dim, x, y, z, 0u8)
             lhk_spawn_removed_drops(st.world.filters, mut st.meta, dim, x, y, z, drops)
             marrow.Save.mark_dirty()
             marrow.WorldWrite.mark_section_dirty(
@@ -3853,11 +4958,23 @@ priv fn lhk_apply_block_interact(
             sneaking,
         )
         if out.open_node_screen {
+            lhk_flush_held_edit_to_player(mut st)
+            lhk_flush_holder_to_player(mut st)
+            st.held_edit_kind = LHK_HELD_NONE
+            st.held_edit_slot = LHK_SLOT_NONE
+            st.held_edit_item_id = 0u32
+            st.held_edit_dirty = false
             st.active_dim = dim
             st.active_player_id = pid
             lhk_sync_session_inputs(mut st)
             let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_NODE.to_u16(), dim, x, y, z)
         } else if out.open_connector_screen {
+            lhk_flush_held_edit_to_player(mut st)
+            lhk_flush_holder_to_player(mut st)
+            st.held_edit_kind = LHK_HELD_NONE
+            st.held_edit_slot = LHK_SLOT_NONE
+            st.held_edit_item_id = 0u32
+            st.held_edit_dirty = false
             st.active_dim = dim
             st.active_player_id = pid
             lhk_seed_connector_draft(mut st, out.node_id, false)
@@ -3891,6 +5008,7 @@ priv fn lhk_apply_item_action(
     in_air: bool,
     copy_node: bool,
     card_slot: u8,
+    source_slot: u16,
 ) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net, marrow.Save } {
     let face: u8 = if raw_face < graph.DIR_COUNT { raw_face } else { graph.DIR_DOWN }
     let pos_valid: bool = lhk_event_pos_in_bounds(x, y, z)
@@ -3965,20 +5083,41 @@ priv fn lhk_apply_item_action(
             }
         }
     } else if held_item_hash == mod_item_hash(ITEM_CARD_HOLDER) {
+        let vslot: u16 = lhk_verify_player_item_slot(pid, source_slot, ITEM_CARD_HOLDER)
         if sneaking {
+            lhk_hydrate_holder_from_meta(mut st, held_meta_id)
             let active: bool = CardHolder.toggle_active(mut st.holder)
+            if vslot != LHK_SLOT_NONE {
+                st.active_player_id = pid
+                st.holder_slot = vslot
+                st.holder_dirty = true
+                lhk_flush_holder_to_player(mut st)
+            }
+            st.dirty = true
+            marrow.Save.mark_dirty()
             let pkt: LaserS2cPacket = .HolderState(S2cHolderStatePkt {
                 active: active,
                 full_cached: st.holder.full_cached,
             })
             lhk_send_s2c_player(mut st, pid, pkt)
         } else {
+            lhk_flush_held_edit_to_player(mut st)
+            lhk_flush_holder_to_player(mut st)
             lhk_hydrate_holder_from_meta(mut st, held_meta_id)
             lhk_open_holder_screen_live(mut st, pid)
+            st.holder_slot = vslot
+            st.held_edit_slot = vslot
+            st.held_edit_kind = if vslot != LHK_SLOT_NONE { LHK_HELD_HOLDER } else { LHK_HELD_NONE }
+            st.held_edit_item_id = ITEM_CARD_HOLDER
+            st.held_edit_dirty = false
             let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_HOLDER.to_u16(), dim, x, y, z)
         }
     } else if card_kind_from_item_hash(held_item_hash) != CARD_EMPTY {
+        lhk_flush_held_edit_to_player(mut st)
+        lhk_flush_holder_to_player(mut st)
         let ck: u8 = card_kind_from_item_hash(held_item_hash)
+        let ciid: u32 = card_item_id_for_kind(ck)
+        let vslot: u16 = lhk_verify_player_item_slot(pid, source_slot, ciid)
         st.active_card_config = CardConfig.new(ck)
         if held_meta_id != component.META_ID_EMPTY {
             if decode_card_into_pool(st.meta, held_meta_id, ck, mut st.world.filters) is .Some(decoded_card) {
@@ -3986,9 +5125,17 @@ priv fn lhk_apply_item_action(
             }
         }
         let _: bool = lhk_open_card_screen_live(mut st, false, NODE_NONE, face, 0u8, 1u8, pid)
+        st.held_edit_slot = vslot
+        st.held_edit_kind = if vslot != LHK_SLOT_NONE { LHK_HELD_CARD } else { LHK_HELD_NONE }
+        st.held_edit_item_id = ciid
+        st.held_edit_dirty = false
         let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_CARD.to_u16(), dim, x, y, z)
     } else if filter_kind_from_item_hash(held_item_hash) != FILTER_NONE {
+        lhk_flush_held_edit_to_player(mut st)
+        lhk_flush_holder_to_player(mut st)
         let fk: u8 = filter_kind_from_item_hash(held_item_hash)
+        let fiid: u32 = filter_item_id_for_kind(fk)
+        let vslot: u16 = lhk_verify_player_item_slot(pid, source_slot, fiid)
         let _: bool = lhk_open_filter_screen_live(mut st, FILTER_NONE_ID, fk, false, pid)
         if held_meta_id != component.META_ID_EMPTY {
             if decode_filter_component(st.meta, held_meta_id, fk) is .Some(decoded_flt) {
@@ -3997,6 +5144,10 @@ priv fn lhk_apply_item_action(
                 }
             }
         }
+        st.held_edit_slot = vslot
+        st.held_edit_kind = if vslot != LHK_SLOT_NONE { LHK_HELD_FILTER } else { LHK_HELD_NONE }
+        st.held_edit_item_id = fiid
+        st.held_edit_dirty = false
         let _: bool = marrow.WorldWrite.open_screen(pid, SCREEN_ID_FILTER.to_u16(), dim, x, y, z)
     }
     st.events_processed += 1u64
@@ -4069,6 +5220,7 @@ pub fn on_block_place() needs {
 /// `WorldWrite.drop_item`, and marks the chunk section and `Save` dirty.
 pub fn on_block_break() needs {
     marrow.Core,
+    marrow.WorldRead,
     marrow.WorldWrite,
     marrow.Net,
     marrow.Save,
@@ -4200,6 +5352,14 @@ pub fn on_item_action() needs {
                     && LaserWorld.node_at_xyz(st.world, ev.dim, ev.x, ev.y, ev.z).is_some()
                 let in_air: bool = ev.face >= graph.DIR_COUNT
                     || (!has_node_at && ev.block_hash == 0u64 && ev.block_state_id == 0u32)
+                let is_off: bool = ev.hand != 0u8 || (ev.flags & LHK_EV_FLAG_OFFHAND) != 0u32
+                let src_slot: u16 = if is_off {
+                    LASERIO_PLAYER_OFFHAND_SLOT
+                } else if st.selected_hotbar < 9u8 {
+                    st.selected_hotbar.to_u16()
+                } else {
+                    0u16
+                }
                 lhk_apply_item_action(
                     mut st,
                     pid,
@@ -4214,6 +5374,7 @@ pub fn on_item_action() needs {
                     in_air,
                     copy_node,
                     0u8,
+                    src_slot,
                 )
                 return
             }
@@ -4231,6 +5392,10 @@ pub fn on_item_action() needs {
                         let sneaking: bool = (msg.flags & ITEM_ACT_FLAG_SNEAKING) != 0u8
                         let in_air: bool = (msg.flags & ITEM_ACT_FLAG_IN_AIR) != 0u8
                         let copy_node: bool = (msg.flags & ITEM_ACT_FLAG_COPY_NODE) != 0u8
+                        let mslot: u16 = match mod_item_id_from_hash(msg.held_item_hash) {
+                            .Some(miid) => lhk_find_player_item_slot(pid, st.selected_hotbar, miid),
+                            .None => LHK_SLOT_NONE,
+                        }
                         lhk_apply_item_action(
                             mut st,
                             pid,
@@ -4245,6 +5410,7 @@ pub fn on_item_action() needs {
                             in_air,
                             copy_node,
                             msg.card_slot,
+                            mslot,
                         )
                     }
                 }
@@ -4310,15 +5476,35 @@ pub fn on_chunk_unload() needs { marrow.Core, marrow.Net, marrow.Save } {
     }
 }
 
-/// Hook entrypoint for `HOOK_WORLD_LOAD`: decodes the compressed `WorldSaveEnvelope`
-/// wrapping `MTLV` v1 from `marrow.Save.load_blob` into the live `LaserLiveState`.
-pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+/// Hook entrypoint for `HOOK_WORLD_LOAD`: unregisters tracked `PortBus` endpoints, releases
+/// cached GPU mesh handles, decodes the compressed `WorldSaveEnvelope` wrapping `MTLV` v1 and
+/// `MCP1` interned component patches, republishes active redstone outputs, and re-hydrates
+/// `.clot` tags and recipes via `marrow.DataV2.read_clot_section`.
+pub fn on_world_load() needs {
+    marrow.Core,
+    marrow.WorldWrite,
+    marrow.GpuV2,
+    marrow.DataV2,
+    marrow.Save,
+} {
     match lhk_acquire_live_state() {
         .Busy => {}
         .Ready { handle, persisted, state } => {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
+            let was_open: bool = st.active_screen_kind != LIVE_SCREEN_NONE
+            lhk_portbus_unregister_all(mut st)
+            lhk_release_render_cache(mut st)
             let ok: bool = lhk_load_world_v2(mut st)
+            if was_open {
+                lhk_close_screen(mut st)
+                let _: bool = marrow.WorldWrite.close_screen()
+                st.close_screen_calls += 1u64
+            }
+            if ok {
+                lhk_republish_loaded_redstone(st.world)
+            }
+            lhk_hydrate_clot_data(mut st)
             if ok {
                 let nodes: u32 = LaserWorld.node_count(st.world)
                 let links: u32 = LaserWorld.link_count(st.world)
@@ -4430,6 +5616,9 @@ priv fn lhk_return_carried_on_close(mut st: LaserLiveState) needs { marrow.World
                 let slot: u16 = 0u16
                 while slot < LASERIO_PLAYER_INV_SLOTS && rem > 0i64 {
                     let tr: marrow.TransferResult = laserio_player_inv_transfer(pid, slot, sh.key, rem, false)
+                    if tr.moved > 0i64 && st.synced_inv_valid && st.synced_inv_pid == pid {
+                        st.synced_inv[slot.to_u64()] = marrow.WorldRead.player_slot_get(pid, slot)
+                    }
                     rem -= tr.moved
                     slot += 1u16
                 }
@@ -4438,7 +5627,10 @@ priv fn lhk_return_carried_on_close(mut st: LaserLiveState) needs { marrow.World
                     let _: ai.EntityId = marrow.WorldWrite.drop_item(st.active_dim, pos, resource.stack_new(sh.key, rem))
                 }
                 sess.carried = storage.SlotStack.empty()
-                let _: bool = marrow.WorldWrite.set_carried(pid, marrow.stack_handle_empty())
+                if marrow.WorldWrite.set_carried(pid, marrow.stack_handle_empty()) {
+                    st.synced_carried = marrow.stack_handle_empty()
+                    st.synced_carried_valid = true
+                }
             }
             st.active_session = .Some(move sess)
         }
@@ -4468,7 +5660,16 @@ pub fn on_hud_2d() needs {
             let (vw, _) = marrow.UiV2.viewport()
             let screen_w: f32 = if vw > 0.0f32 { vw } else { 427.0f32 }
 
-            if st.active_screen_kind != LIVE_SCREEN_NONE && st.active_screen_kind != LIVE_SCREEN_CONNECTOR {
+            let esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+            if esc && !st.prev_esc_down && st.active_screen_kind != LIVE_SCREEN_NONE {
+                st.prev_esc_down = true
+                lhk_close_screen_live(mut st)
+                return
+            }
+            if !esc && st.prev_esc_down {
+                st.prev_esc_down = false
+            }
+            if st.active_screen_kind != LIVE_SCREEN_NONE {
                 lhk_sync_session_inputs(mut st)
             }
             let carried: storage.SlotStack = if st.active_session is .Some(s_ref) { s_ref.carried } else { storage.SlotStack.empty() }
@@ -4557,9 +5758,9 @@ pub fn on_hud_2d() needs {
                     inp,
                 )
                 if act.kind == .Close {
-                    lhk_sync_active_session_to_world(mut st)
-                    lhk_return_carried_on_close(mut st)
-                    lhk_close_screen(mut st)
+                    lhk_close_screen_live(mut st)
+                } else if act.kind == .OpenJeiCategory {
+                    lhk_request_jei_category(act.key_bits)
                 } else if act.kind == .SelectFace {
                     lhk_sync_active_session_to_world(mut st)
                     let _: bool = lhk_open_node_screen_live(mut st, st.active_node_id, act.aux, st.active_player_id)
@@ -4578,6 +5779,8 @@ pub fn on_hud_2d() needs {
                     }
                 } else if act.kind == .ToggleHolderAutoPull {
                     st.holder.active = act.aux != 0u8
+                    st.holder_dirty = true
+                    lhk_flush_holder_to_player(mut st)
                     st.dirty = true
                     marrow.Save.mark_dirty()
                 } else if act.kind == .SlotClick {
@@ -4643,9 +5846,9 @@ pub fn on_hud_2d() needs {
                     inp,
                 )
                 if act.kind == .Close {
-                    lhk_sync_active_session_to_world(mut st)
-                    lhk_return_carried_on_close(mut st)
-                    lhk_close_screen(mut st)
+                    lhk_close_screen_live(mut st)
+                } else if act.kind == .OpenJeiCategory {
+                    lhk_request_jei_category(act.key_bits)
                 } else if act.kind == .BackToNode {
                     lhk_sync_active_session_to_world(mut st)
                     let _: bool = lhk_open_node_screen_live(mut st, st.active_node_id, st.active_face, st.active_player_id)
@@ -4661,12 +5864,18 @@ pub fn on_hud_2d() needs {
                     let _: bool = lhk_open_card_screen_live(mut st, true, st.active_node_id, st.active_face, act.index.to_u8(), act.meta_id.to_u8(), st.active_player_id)
                 } else if act.kind == .CardChanged {
                     lhk_apply_card_field(mut st, act.index, act.aux, act.delta)
+                    lhk_flush_held_edit_to_player(mut st)
+                    lhk_flush_holder_to_player(mut st)
                 } else if act.kind == .FilterGhostOp || act.kind == .FilterGhostDrop || act.kind == .FilterToggleFlag {
                     let res_k: u8 = if card.kind == CARD_FLUID { content.RES_KIND_FLUID } else if card.kind == CARD_CHEMICAL { content.RES_KIND_CHEMICAL } else { content.RES_KIND_ITEM }
                     let empty_rows: [LioFilterListRow; 0] = []
                     lhk_apply_filter_action(mut st, act, empty_rows, carried, is_fluid, is_mb, res_k)
+                    lhk_flush_held_edit_to_player(mut st)
+                    lhk_flush_holder_to_player(mut st)
                 } else if act.kind == .ToggleHolderAutoPull {
                     st.holder.active = act.aux != 0u8
+                    st.holder_dirty = true
+                    lhk_flush_holder_to_player(mut st)
                     st.dirty = true
                     marrow.Save.mark_dirty()
                 } else if act.kind == .SlotClick {
@@ -4717,14 +5926,17 @@ pub fn on_hud_2d() needs {
                 )
                 st.filter_input_text = fview.input_text.clone()
                 if act.kind == .Close {
-                    lhk_return_carried_on_close(mut st)
-                    lhk_close_screen(mut st)
+                    lhk_close_screen_live(mut st)
+                } else if act.kind == .OpenJeiCategory {
+                    lhk_request_jei_category(act.key_bits)
                 } else if act.kind == .BackToCard {
                     let _: bool = lhk_open_card_screen_live(mut st, st.active_card_from_holder, st.active_node_id, st.active_face, st.active_card_slot, st.active_card_stack_count, st.active_player_id)
                 } else if act.kind == .SlotClick {
                     lhk_apply_hud_slot_click_tag(mut st, act.index.to_i32(), act.aux, act.delta.to_i32())
                 } else if act.kind != .None {
                     lhk_apply_filter_action(mut st, act, rows.view_of(), carried, is_fluid, is_mb, res_k)
+                    lhk_flush_held_edit_to_player(mut st)
+                    lhk_flush_holder_to_player(mut st)
                 }
             } else if st.active_screen_kind == LIVE_SCREEN_CONNECTOR {
                 let nid: u32 = st.active_node_id
@@ -4764,7 +5976,9 @@ pub fn on_hud_2d() needs {
                 st.conn_wrench_a = cview.wrench_alpha
                 st.conn_hex_input = cview.hex_input.clone()
                 if act.kind == .Close {
-                    lhk_close_screen(mut st)
+                    lhk_close_screen_live(mut st)
+                } else if act.kind == .OpenJeiCategory {
+                    lhk_request_jei_category(act.key_bits)
                 } else if act.kind == .BackToNode {
                     let _: bool = lhk_open_node_screen_live(mut st, nid, st.active_face, st.active_player_id)
                 } else if act.kind == .ColorApply || act.kind == .ColorDefault {
@@ -4819,11 +6033,13 @@ pub fn on_hud_2d() needs {
                     inp,
                 )
                 if act.kind == .Close {
-                    lhk_sync_active_session_to_world(mut st)
-                    lhk_return_carried_on_close(mut st)
-                    lhk_close_screen(mut st)
+                    lhk_close_screen_live(mut st)
+                } else if act.kind == .OpenJeiCategory {
+                    lhk_request_jei_category(act.key_bits)
                 } else if act.kind == .ToggleHolderAutoPull {
                     st.holder.active = act.aux != 0u8
+                    st.holder_dirty = true
+                    lhk_flush_holder_to_player(mut st)
                     st.dirty = true
                     marrow.Save.mark_dirty()
                 } else if act.kind == .OpenCard {
@@ -4855,6 +6071,134 @@ pub fn on_hud_2d() needs {
             }
         }
     }
+}
+
+priv fn lhk_decode_ghost_set_c2s(raw: [u8]) -> Option<LhkGhostSetPkt> {
+    if raw.len() != LHK_GHOST_SET_BYTES || raw[0u64] != LHK_GHOST_SET_OPCODE {
+        return .None
+    }
+    let cnt: i32 = wire.get_u32_le(raw, 27u64).to_i32()
+    if cnt < 0i32 {
+        return .None
+    }
+    .Some(LhkGhostSetPkt {
+        player_entity_id: wire.get_u64_le(raw, 1u64),
+        screen_id: wire.get_u32_le(raw, 9u64),
+        screen_rev: wire.get_u32_le(raw, 13u64),
+        slot_id: wire.get_u16_le(raw, 17u64),
+        item_hash: wire.get_u64_le(raw, 19u64),
+        count: cnt,
+        meta_id: wire.get_u32_le(raw, 31u64),
+    })
+}
+
+priv fn lhk_apply_ghost_set_c2s(
+    mut st: LaserLiveState,
+    sender_id: u32,
+    pkt: LhkGhostSetPkt,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if sender_id != 0u32 && pkt.player_entity_id != sender_id.to_u64() {
+        return false
+    }
+    let kind: u8 = st.active_screen_kind
+    let screen_ok: bool = if kind == LIVE_SCREEN_FILTER {
+        pkt.screen_id == SCREEN_ID_FILTER || pkt.screen_id == 0u32
+    } else if kind == LIVE_SCREEN_CARD {
+        (pkt.screen_id == SCREEN_ID_CARD || pkt.screen_id == 0u32)
+            && lhk_get_active_card(st).filter_id != FILTER_NONE_ID
+    } else {
+        false
+    }
+    if !screen_ok {
+        return false
+    }
+    if st.active_session is .Some(s_ref) {
+        if sender_id != 0u32 && s_ref.player_entity_id != 0u64 && s_ref.player_entity_id != sender_id.to_u64() {
+            return false
+        }
+        if pkt.screen_rev != 0u32 && s_ref.screen_rev != pkt.screen_rev {
+            return false
+        }
+    }
+    let parent_c: CardConfig = if kind == LIVE_SCREEN_CARD || st.active_filter_from_card {
+        lhk_get_active_card(st)
+    } else {
+        CardConfig.empty()
+    }
+    let is_fluid: bool = parent_c.kind == CARD_FLUID
+    let res_k: u8 = if parent_c.kind == CARD_FLUID {
+        content.RES_KIND_FLUID
+    } else if parent_c.kind == CARD_CHEMICAL {
+        content.RES_KIND_CHEMICAL
+    } else {
+        content.RES_KIND_ITEM
+    }
+    let (in_pool, fid, fdef): (bool, u32, FilterDef) = lhk_take_active_filter(mut st)
+    let applied: bool = false
+    let fkind: u8 = fdef.kind
+    if fkind == FILTER_BASIC || fkind == FILTER_COUNT || fkind == FILTER_MOD {
+        let su: u64 = pkt.slot_id.to_u64()
+        if su < FILTER_SLOT_COUNT {
+            if pkt.item_hash == 0u64 || (fkind == FILTER_COUNT && pkt.count == 0i32) {
+                FilterDef.clear_slot(mut fdef, su)
+            } else {
+                lhk_set_filter_ghost(mut fdef, st.world.catalog, su, pkt.item_hash, pkt.meta_id, pkt.count.to_i64(), is_fluid, res_k)
+            }
+            if kind == LIVE_SCREEN_FILTER {
+                let s_opt: Option<storage.ContainerSession> = std.mem.replace<Option<storage.ContainerSession>>(mut st.active_session, .None)
+                if s_opt is .Some(sess) {
+                    let gstack: storage.SlotStack = if pkt.item_hash == 0u64 || (fkind == FILTER_COUNT && pkt.count == 0i32) {
+                        storage.SlotStack.empty()
+                    } else {
+                        let c_i32: i32 = if pkt.count > 0i32 { pkt.count } else { 1i32 }
+                        let cap_i32: i32 = if fkind == FILTER_COUNT { FILTER_COUNT_GHOST_MAX } else { 1i32 }
+                        storage.SlotStack.new(pkt.item_hash, c_i32, cap_i32, pkt.meta_id)
+                    }
+                    let _: bool = sess.set_slot(FILTER_SLOT_GHOST_START + pkt.slot_id, gstack)
+                    st.active_session = .Some(move sess)
+                }
+            }
+            applied = true
+        }
+    } else if fkind == FILTER_TAG || fkind == FILTER_NBT {
+        if pkt.slot_id == FILTER_SLOT_INSPECT || (kind == LIVE_SCREEN_FILTER && pkt.slot_id == 0u16) {
+            if pkt.item_hash == 0u64 {
+                st.filter_inspect_hash = 0u64
+                st.filter_inspect_meta_id = 0u32
+            } else {
+                st.filter_inspect_hash = pkt.item_hash
+                st.filter_inspect_meta_id = pkt.meta_id
+            }
+            if kind == LIVE_SCREEN_FILTER {
+                let s_opt: Option<storage.ContainerSession> = std.mem.replace<Option<storage.ContainerSession>>(mut st.active_session, .None)
+                if s_opt is .Some(sess) {
+                    let istack: storage.SlotStack = if pkt.item_hash == 0u64 {
+                        storage.SlotStack.empty()
+                    } else {
+                        storage.SlotStack.new(pkt.item_hash, 1i32, 1i32, pkt.meta_id)
+                    }
+                    let _: bool = sess.set_slot(FILTER_SLOT_INSPECT, istack)
+                    st.active_session = .Some(move sess)
+                }
+            }
+            applied = true
+        }
+    }
+    lhk_put_active_filter(mut st, in_pool, fid, move fdef)
+    if applied {
+        if st.active_card_from_holder {
+            st.holder_dirty = true
+        } else if st.held_edit_kind == LHK_HELD_CARD || st.held_edit_kind == LHK_HELD_FILTER {
+            st.held_edit_dirty = true
+        }
+        lhk_flush_held_edit_to_player(mut st)
+        lhk_flush_holder_to_player(mut st)
+        st.dirty = true
+        st.c2s_applied_count += 1u64
+        st.ghost_sets_applied += 1u64
+        marrow.Save.mark_dirty()
+    }
+    applied
 }
 
 /// Hook entrypoint for `HOOK_NET_C2S`: drains `LASER_NET_CHANNEL_C2S` packets
@@ -4967,10 +6311,19 @@ pub fn on_net_c2s() needs {
                                         dropped = cres.dropped
                                     }
                                 }
+                                if applied {
+                                    if lhk_resolve_player_id(sender_id) is .Some(pid) {
+                                        if lhk_session_player_start(st.active_screen_kind) is .Some(ps) {
+                                            lhk_push_player_inv_diff(mut st, pid, sess, ps)
+                                        }
+                                    }
+                                }
                                 st.active_session = .Some(move sess)
                                 if applied {
                                     st.session_dirty = true
                                     lhk_sync_active_session_to_world(mut st)
+                                    lhk_flush_held_edit_to_player(mut st)
+                                    lhk_flush_holder_to_player(mut st)
                                     st.dirty = true
                                     st.c2s_applied_count += 1u64
                                     marrow.Save.mark_dirty()
@@ -4991,6 +6344,22 @@ pub fn on_net_c2s() needs {
                     }
                 }
                 scount += 1u64
+            }
+
+            let ch_ghost: u64 = marrow.channel_hash(LASER_NET_CHANNEL_GHOST_SET)
+            let gbuf: [u8; 40] = [0u8; 40]
+            let gcount: u64 = 0u64
+            while gcount < LHK_MAX_PACKETS_PER_HOOK {
+                let .Some((sender_id, total_u32)) = marrow.Net.recv(ch_ghost, mut gbuf) else {
+                    break
+                }
+                let total: u64 = total_u32.to_u64()
+                if total == LHK_GHOST_SET_BYTES {
+                    if lhk_decode_ghost_set_c2s(gbuf[0u64..total]) is .Some(gpkt) {
+                        let _: bool = lhk_apply_ghost_set_c2s(mut st, sender_id, gpkt)
+                    }
+                }
+                gcount += 1u64
             }
         }
     }
@@ -5398,5 +6767,52 @@ pub fn live_state_player_inv_transfer(
 } {
     provide { LaserWorldV2(0u64) } {
         marrow.World.player_inv_transfer(player_id, slot, key, signed_delta, simulate)
+    }
+}
+
+/// Executes one stage of `laserio:cardclear` (`recipe_id` `21..=25`) against the hydrated
+/// live `RecipeIndex` and `ComponentInternTable`, returning `.None` if invalid or absent.
+pub fn live_state_apply_cardclear(recipe_id: u32, input: storage.SlotStack) -> Option<CardClearStep> needs { marrow.Save } {
+    if !recipe_is_cardclear(recipe_id) {
+        return .None
+    }
+    match lhk_acquire_live_state() {
+        .Busy => .None,
+        .Ready { handle, persisted, state } => {
+            let st: LaserLiveState = move state
+            defer lhk_release_live_state(handle, persisted, move st)
+            if craft.RecipeIndex.recipe_count(st.recipes) == 0u32 {
+                return .None
+            }
+            if craft.RecipeIndex.find_by_id(st.recipes, recipe_id).is_none() {
+                return .None
+            }
+            apply_card_clear_recipe_for_stack(recipe_id, input, mut st.meta)
+        }
+    }
+}
+
+/// Returns the number of `PortBus` endpoints currently registered and tracked by LaserIO.
+pub fn live_state_tracked_port_count() -> u64 needs { marrow.Save } {
+    match lhk_acquire_live_state() {
+        .Busy => 0u64,
+        .Ready { handle, persisted, state } => {
+            let st: LaserLiveState = move state
+            defer lhk_release_live_state(handle, persisted, move st)
+            st.tracked_ports.len()
+        }
+    }
+}
+
+/// Returns `(tags_hydrated, recipes_hydrated)` indicating whether `.clot` sections `10` (`MTAG`)
+/// and `11` (`MRC2`) were loaded via `marrow.DataV2.read_clot_section`.
+pub fn live_state_clot_hydrated() -> (bool, bool) needs { marrow.Save } {
+    match lhk_acquire_live_state() {
+        .Busy => (false, false),
+        .Ready { handle, persisted, state } => {
+            let st: LaserLiveState = move state
+            defer lhk_release_live_state(handle, persisted, move st)
+            (st.clot_tags_hydrated, st.clot_recipes_hydrated)
+        }
     }
 }
