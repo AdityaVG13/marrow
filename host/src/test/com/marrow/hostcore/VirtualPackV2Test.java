@@ -55,6 +55,7 @@ public final class VirtualPackV2Test {
             testMc26UvAtlasParticleAndOverrides();
             testMc26VanillaRenameAliases();
             testLegacy17VanillaClasspathFallback();
+            testLegacy17BlockFallbackVanillaMapAndSoundsFilter();
             testServerDataRecipeAdvancementLootDeferral();
             testMc26UnresolvedTexturesBuiltinEntityAndPrefilters();
             testAuditV22RegressionsAndAdditions();
@@ -394,21 +395,21 @@ public final class VirtualPackV2Test {
         entries.add(entry("assets/demo/textures/block/tchild.png", "tchild"));
         entries.add(entry("assets/demo/textures/block/tparent.png", "tparent"));
 
-        // Parent chain exact depth 6 (ok) vs depth 7 (rejected) vs cycle (safe null).
-        entries.add(entry("assets/demo/textures/block/depth6_ok.png", "d6"));
-        entries.add(entry("assets/demo/textures/block/depth7_no.png", "d7"));
-        for (int i = 0; i < 6; i++) {
-            entries.add(entry("assets/demo/models/block/chain6_" + i + ".json",
-                "{\"parent\":\"demo:block/chain6_" + (i + 1) + "\"}"));
+        // Parent chain exact depth 16 (ok) vs depth 17 (rejected) vs cycle (safe null).
+        entries.add(entry("assets/demo/textures/block/depth16_ok.png", "d16"));
+        entries.add(entry("assets/demo/textures/block/depth17_no.png", "d17"));
+        for (int i = 0; i < 16; i++) {
+            entries.add(entry("assets/demo/models/block/chain16_" + i + ".json",
+                "{\"parent\":\"demo:block/chain16_" + (i + 1) + "\"}"));
         }
-        entries.add(entry("assets/demo/models/block/chain6_6.json",
-            "{\"textures\":{\"all\":\"demo:block/depth6_ok\"}}"));
-        for (int i = 0; i < 7; i++) {
-            entries.add(entry("assets/demo/models/block/chain7_" + i + ".json",
-                "{\"parent\":\"demo:block/chain7_" + (i + 1) + "\"}"));
+        entries.add(entry("assets/demo/models/block/chain16_16.json",
+            "{\"textures\":{\"all\":\"demo:block/depth16_ok\"}}"));
+        for (int i = 0; i < 17; i++) {
+            entries.add(entry("assets/demo/models/block/chain17_" + i + ".json",
+                "{\"parent\":\"demo:block/chain17_" + (i + 1) + "\"}"));
         }
-        entries.add(entry("assets/demo/models/block/chain7_7.json",
-            "{\"textures\":{\"all\":\"demo:block/depth7_no\"}}"));
+        entries.add(entry("assets/demo/models/block/chain17_17.json",
+            "{\"textures\":{\"all\":\"demo:block/depth17_no\"}}"));
         entries.add(entry("assets/demo/models/block/pcyc_a.json", "{\"parent\":\"demo:block/pcyc_b\"}"));
         entries.add(entry("assets/demo/models/block/pcyc_b.json", "{\"parent\":\"demo:block/pcyc_a\"}"));
 
@@ -542,8 +543,8 @@ public final class VirtualPackV2Test {
         checkStr("talias", vp17.getResource(false, "demo", "textures/blocks/alias_chain.png"), "#var alias resolved across parent");
         check(vp17.getResource(false, "demo", "textures/blocks/alias_cycle.png") == null, "#var alias cycle returns null");
         checkStr("tchild", vp17.getResource(false, "demo", "textures/blocks/child_override.png"), "child overrides parent texture");
-        checkStr("d6", vp17.getResource(false, "demo", "textures/blocks/chain6_0.png"), "parent chain depth 6 succeeds");
-        check(vp17.getResource(false, "demo", "textures/blocks/chain7_0.png") == null, "parent chain depth 7 stopped");
+        checkStr("d16", vp17.getResource(false, "demo", "textures/blocks/chain16_0.png"), "parent chain depth 16 succeeds");
+        check(vp17.getResource(false, "demo", "textures/blocks/chain17_0.png") == null, "parent chain depth 17 stopped");
         check(vp17.getResource(false, "demo", "textures/blocks/pcyc_a.png") == null, "parent cycle returns null");
         checkStr("mc-stone", vp17.getResource(false, "demo", "textures/blocks/mc_present.png"), "minecraft: texture in VFS");
         checkStr("mc-stone", vp17.getResource(false, "demo", "textures/blocks/mc_unqual.png"), "unqualified texture defaults to minecraft:");
@@ -1790,6 +1791,433 @@ public final class VirtualPackV2Test {
         }
     }
 
+
+
+    private static void testLegacy17BlockFallbackVanillaMapAndSoundsFilter() throws Exception {
+        // 1. Direct 1.21.1 -> 1.7.10 vanilla block icon mapping (plus rejection of templates and bad IDs).
+        VirtualPackV2 empty17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        String[][] directCases = {
+            { "minecraft:block/oak_planks", "planks_oak" },
+            { "minecraft:spruce_planks", "planks_spruce" },
+            { "birch_planks", "planks_birch" },
+            { "block/jungle_planks", "planks_jungle" },
+            { "minecraft:block/acacia_planks", "planks_acacia" },
+            { "minecraft:block/dark_oak_planks", "planks_big_oak" },
+            { "minecraft:block/mangrove_planks", "planks_acacia" },
+            { "minecraft:block/cherry_planks", "planks_jungle" },
+            { "minecraft:block/bamboo_planks", "planks_birch" },
+            { "minecraft:block/crimson_planks", "planks_big_oak" },
+            { "minecraft:block/warped_planks", "planks_spruce" },
+            { "minecraft:block/stone", "stone" },
+            { "minecraft:block/cobblestone", "cobblestone" },
+            { "minecraft:block/lever", "lever" },
+            { "minecraft:block/lever_on", "lever" },
+            { "minecraft:block/polished_blackstone", "stone" },
+            { "minecraft:block/crafting_table", "crafting_table_front" },
+            { "minecraft:block/oak_trapdoor", "trapdoor" },
+            { "minecraft:block/oak_trapdoor_bottom", "trapdoor" },
+            { "minecraft:block/iron_trapdoor", "iron_block" },
+            { "minecraft:block/heavy_weighted_pressure_plate", "iron_block" },
+            { "minecraft:block/light_weighted_pressure_plate", "gold_block" },
+            { "minecraft:block/stone_bricks", "stonebrick" },
+            { "minecraft:block/stone_brick_stairs_inner", "stonebrick" },
+            { "minecraft:block/light_gray_wool", "wool_colored_silver" },
+            { "minecraft:block/fire_0", "fire_layer_0" },
+            { "minecraft:block/fire_floor1", "fire_layer_1" },
+            { "minecraft:block/skull", "soul_sand" }
+        };
+        for (int i = 0; i < directCases.length; i++) {
+            checkEq(directCases[i][1], empty17.resolveLegacy17VanillaTextureName(directCases[i][0]),
+                "direct 1.7.10 vanilla icon for " + directCases[i][0]);
+        }
+        String[] nullDirectCases = {
+            null, "", ":stone", "minecraft:block/cube_all", "minecraft:block/block",
+            "minecraft:block/orientable", "minecraft:block/template_pressure_plate_up",
+            "minecraft:block/not_a_real_block", "minecraft:../escape", "../bad:stone", "demo:../x"
+        };
+        for (int i = 0; i < nullDirectCases.length; i++) {
+            check(empty17.resolveLegacy17VanillaTextureName(nullDirectCases[i]) == null,
+                "null 1.7.10 vanilla icon for " + nullDirectCases[i]);
+        }
+
+        // 2. Deterministic blockstate/model/painted_block resolution covering all 34 1.7.10 log cases,
+        //    plus blockstate -> model -> parent -> #ref chains, priority (lever/up/bottom), depth-16 bound,
+        //    cycles, and painted_block mounted parent cycle safety.
+        String[][] paintedCases = {
+            { "painted_crafting_table", "minecraft:crafting_table", "crafting_table_front" },
+            { "painted_fence", "minecraft:oak_fence", "planks_oak" },
+            { "painted_fence_gate", "minecraft:oak_fence_gate", "planks_oak" },
+            { "painted_glowstone", "minecraft:glowstone", "glowstone" },
+            { "painted_redstone_block", "minecraft:redstone_block", "redstone_block" },
+            { "painted_sand", "minecraft:sand", "sand" },
+            { "painted_slab", "minecraft:oak_slab", "planks_oak" },
+            { "painted_stairs", "minecraft:oak_stairs", "planks_oak" },
+            { "painted_trapdoor", "minecraft:oak_trapdoor", "trapdoor" },
+            { "painted_travel_anchor", "minecraft:dirt", "dirt" },
+            { "painted_wall", "minecraft:cobblestone_wall", "cobblestone" },
+            { "painted_wooden_pressure_plate", "minecraft:oak_pressure_plate", "planks_oak" }
+        };
+        String[] leverNames = {
+            "resetting_lever_five", "resetting_lever_five_inv",
+            "resetting_lever_sixty", "resetting_lever_sixty_inv",
+            "resetting_lever_ten", "resetting_lever_ten_inv",
+            "resetting_lever_thirty", "resetting_lever_thirty_inv",
+            "resetting_lever_three_hundred", "resetting_lever_three_hundred_inv"
+        };
+        String[][] plateCases = {
+            { "silent_acacia_pressure_plate", "minecraft:block/acacia_pressure_plate", "planks_acacia" },
+            { "silent_birch_pressure_plate", "minecraft:block/birch_pressure_plate", "planks_birch" },
+            { "silent_crimson_pressure_plate", "minecraft:block/crimson_pressure_plate", "planks_big_oak" },
+            { "silent_dark_oak_pressure_plate", "minecraft:block/dark_oak_pressure_plate", "planks_big_oak" },
+            { "silent_heavy_weighted_pressure_plate", "minecraft:block/heavy_weighted_pressure_plate", "iron_block" },
+            { "silent_jungle_pressure_plate", "minecraft:block/jungle_pressure_plate", "planks_jungle" },
+            { "silent_light_weighted_pressure_plate", "minecraft:block/light_weighted_pressure_plate", "gold_block" },
+            { "silent_oak_pressure_plate", "minecraft:block/oak_pressure_plate", "planks_oak" },
+            { "silent_polished_blackstone_pressure_plate", "minecraft:block/polished_blackstone_pressure_plate", "stone" },
+            { "silent_spruce_pressure_plate", "minecraft:block/spruce_pressure_plate", "planks_spruce" },
+            { "silent_stone_pressure_plate", "minecraft:block/stone_pressure_plate", "stone" },
+            { "silent_warped_pressure_plate", "minecraft:block/warped_pressure_plate", "planks_spruce" }
+        };
+
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        for (int i = 0; i < paintedCases.length; i++) {
+            String name = paintedCases[i][0];
+            entries.add(entry("assets/enderio/blockstates/" + name + ".json",
+                "{\"variants\":{\"\":{\"model\":\"enderio:block/" + name + "\"}}}"));
+            entries.add(entry("assets/enderio/models/block/" + name + ".json",
+                "{\"loader\":\"enderio:painted_block\",\"reference\":\"" + paintedCases[i][1] + "\"}"));
+        }
+        for (int i = 0; i < leverNames.length; i++) {
+            entries.add(entry("assets/enderio/blockstates/" + leverNames[i] + ".json",
+                "{\"variants\":{\"powered=false\":{\"model\":\"minecraft:block/lever\"},\"powered=true\":{\"model\":\"minecraft:block/lever_on\"}}}"));
+        }
+        for (int i = 0; i < plateCases.length; i++) {
+            entries.add(entry("assets/enderio/blockstates/" + plateCases[i][0] + ".json",
+                "{\"variants\":{\"powered=false\":{\"model\":\"" + plateCases[i][1] + "\"},\"powered=true\":{\"model\":\"" + plateCases[i][1] + "_down\"}}}"));
+        }
+
+        // Cross-namespace VFS texture via blockstate -> model -> parent -> #ref (16-hop #ref + 16-hop parent).
+        entries.add(entry("assets/demo/blockstates/ref_deep.json",
+            "{\"variants\":{\"\":{\"model\":\"demo:block/vp16_0\"}}}"));
+        for (int i = 0; i < 16; i++) {
+            entries.add(entry("assets/demo/models/block/vp16_" + i + ".json",
+                "{\"parent\":\"demo:block/vp16_" + (i + 1) + "\"}"));
+        }
+        StringBuilder refTex = new StringBuilder("{\"textures\":{\"all\":\"#r0\"");
+        for (int i = 0; i < 15; i++) {
+            refTex.append(",\"r").append(i).append("\":\"#r").append(i + 1).append("\"");
+        }
+        refTex.append(",\"r15\":\"othermod:block/shared\"}}");
+        entries.add(entry("assets/demo/models/block/vp16_16.json", refTex.toString()));
+        entries.add(entry("assets/othermod/textures/block/shared.png", "cross-ns-shared"));
+
+        // Depth-16 vs depth-17 vanilla model resolution + 2-node parent cycle + painted_block cycle.
+        for (int i = 0; i < 16; i++) {
+            entries.add(entry("assets/demo/models/block/van16_" + i + ".json",
+                "{\"parent\":\"demo:block/van16_" + (i + 1) + "\"}"));
+        }
+        entries.add(entry("assets/demo/models/block/van16_16.json",
+            "{\"parent\":\"minecraft:block/dark_oak_pressure_plate\"}"));
+        for (int i = 0; i < 17; i++) {
+            entries.add(entry("assets/demo/models/block/van17_" + i + ".json",
+                "{\"parent\":\"demo:block/van17_" + (i + 1) + "\"}"));
+        }
+        entries.add(entry("assets/demo/models/block/van17_17.json",
+            "{\"parent\":\"minecraft:block/dark_oak_pressure_plate\"}"));
+        entries.add(entry("assets/demo/models/block/vcyc_a.json", "{\"parent\":\"demo:block/vcyc_b\"}"));
+        entries.add(entry("assets/demo/models/block/vcyc_b.json", "{\"parent\":\"demo:block/vcyc_a\"}"));
+
+        // Lever key beats particle; painted_block with explicit textures keeps mod texture;
+        // painted_block referencing mounted cyclic minecraft model stays safe.
+        entries.add(entry("assets/demo/models/block/lever_prio.json",
+            "{\"textures\":{\"particle\":\"minecraft:block/cobblestone\",\"lever\":\"minecraft:block/lever\"}}"));
+        entries.add(entry("assets/demo/models/block/painted_textured.json",
+            "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:sand\",\"textures\":{\"all\":\"demo:block/own\"}}"));
+        entries.add(entry("assets/demo/textures/block/own.png", "own-mod-tex"));
+        entries.add(entry("assets/demo/textures/block/direct_own.png", "direct-own-tex"));
+        entries.add(entry("assets/demo/models/block/painted_cyc.json",
+            "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:gravel\"}"));
+        entries.add(entry("assets/minecraft/models/block/gravel.json",
+            "{\"parent\":\"demo:block/painted_cyc\"}"));
+
+        // sounds.json fixtures (5 missing oggs with .wav siblings, mixed event, event refs, valid-only, malformed).
+        String eioSoundsRaw = "{"
+            + "\"item.wrench_click\":{\"subtitle\":\"sub.wc\",\"sounds\":[{\"name\":\"enderio:item/wrench_click\",\"volume\":0.8,\"pitch\":1.0,\"stream\":false}]},"
+            + "\"machine.alloy_smelter\":{\"subtitle\":\"sub.as\",\"sounds\":[{\"name\":\"enderio:machine/alloy_smelter\",\"volume\":0.55,\"pitch\":1.0,\"stream\":false}]},"
+            + "\"machine.generator\":{\"subtitle\":\"sub.gen\",\"sounds\":[{\"name\":\"enderio:machine/generator\",\"volume\":0.65,\"pitch\":1.0,\"stream\":false}]},"
+            + "\"machine.sag_mill\":{\"subtitle\":\"sub.sm\",\"sounds\":[{\"name\":\"enderio:machine/sag_mill\",\"volume\":0.6,\"pitch\":1.0,\"stream\":false}]},"
+            + "\"machine.zlogic_zap\":{\"subtitle\":\"sub.zz\",\"sounds\":[{\"name\":\"enderio:machine/zlogic_zap\",\"volume\":0.7,\"pitch\":1.0,\"stream\":false}]}"
+            + "}";
+        entries.add(entry("assets/enderio/sounds.json", eioSoundsRaw));
+        entries.add(entry("assets/enderio/sounds/item/wrench_click.wav", "RIFF-wc"));
+        entries.add(entry("assets/enderio/sounds/machine/alloy_smelter.wav", "RIFF-as"));
+        entries.add(entry("assets/enderio/sounds/machine/generator.wav", "RIFF-gen"));
+        entries.add(entry("assets/enderio/sounds/machine/sag_mill.wav", "RIFF-sm"));
+        entries.add(entry("assets/enderio/sounds/machine/zlogic_zap.wav", "RIFF-zz"));
+
+        String mixSoundsRaw = "{"
+            + "\"ev.fwd_alias\":{\"sounds\":[{\"name\":\"ev.only_missing\",\"type\":\"event\"}]},"
+            + "\"ev.only_missing\":{\"sounds\":[\"demo:missing_a\",\"missing_unqual\"]},"
+            + "\"ev.empty\":{\"sounds\":[]},"
+            + "\"ev.mixed\":{\"subtitle\":\"sub.m\",\"sounds\":["
+            + "\"demo:missing_b\","
+            + "\"minecraft:../escape\","
+            + "\"minecraft:random/click\","
+            + "{\"name\":\":random/pop\",\"volume\":0.5},"
+            + "\"present_unqual\","
+            + "{\"name\":\"demo:present_qual\",\"pitch\":1.25},"
+            + "{\"name\":\"demo:cross_slot\",\"stream\":true}"
+            + "]},"
+            + "\"ev.valid_alias\":{\"sounds\":[{\"name\":\"demo:ev.mixed\",\"type\":\"event\"},{\"name\":\"minecraft:ui.button.click\",\"type\":\"event\"}]},"
+            + "\"ev.late\":{\"sounds\":[\"demo:added_later\"]}"
+            + "}";
+        entries.add(entry("assets/demo/sounds.json", mixSoundsRaw));
+        entries.add(entry("assets/demo/sounds/present_unqual.ogg", "OggS-1"));
+        entries.add(entry("assets/demo/sounds/present_qual.ogg", "OggS-2"));
+        String okOnlySoundsRaw = "{  \"ev.ok\": { \"sounds\": [\"okmod:hum\"] }  }";
+        entries.add(entry("assets/okmod/sounds.json", okOnlySoundsRaw));
+        entries.add(entry("assets/okmod/sounds/hum.ogg", "OggS-ok"));
+        String badSoundsRaw = "{not-json";
+        entries.add(entry("assets/badmod/sounds.json", badSoundsRaw));
+
+        VfsSection slot0 = buildVfsList(entries);
+        VfsSection slot1 = buildVfs(entry("assets/demo/sounds/cross_slot.ogg", "OggS-3"));
+        VfsSection slot2 = buildVfs(entry("assets/demo/sounds/added_later.ogg", "OggS-4"));
+
+        // Prepare temp classpath directory with all referenced 1.7.10 vanilla block textures.
+        Path tmpDir = Files.createTempDirectory("vp2-mc17-34-");
+        Path blocksDir = tmpDir.resolve("assets/minecraft/textures/blocks");
+        Files.createDirectories(blocksDir);
+        Set<String> cpIcons = new LinkedHashSet<String>(Arrays.asList(
+            "crafting_table_front", "planks_oak", "glowstone", "redstone_block", "sand",
+            "trapdoor", "dirt", "cobblestone", "lever", "planks_acacia", "planks_birch",
+            "planks_big_oak", "iron_block", "planks_jungle", "gold_block", "stone",
+            "planks_spruce", "gravel"
+        ));
+        for (String icon : cpIcons) {
+            Files.write(blocksDir.resolve(icon + ".png"), ("cp-" + icon).getBytes(StandardCharsets.UTF_8));
+        }
+
+        ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+        try (java.net.URLClassLoader cpLoader = new java.net.URLClassLoader(
+            new java.net.URL[] { tmpDir.toUri().toURL() }, prevTccl
+        )) {
+            Thread.currentThread().setContextClassLoader(cpLoader);
+            VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+            VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+            VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+            vp17.mountSlot(0, slot0.vfs, slot0.arena);
+            vp17.mountSlot(1, slot1.vfs, slot1.arena);
+            vp21.mountSlot(0, slot0.vfs, slot0.arena);
+            vp26.mountSlot(0, slot0.vfs, slot0.arena);
+
+            // Verify all 34/34 block textures via both helper and getResource/resourceExists.
+            for (int i = 0; i < paintedCases.length; i++) {
+                String name = paintedCases[i][0];
+                String want = paintedCases[i][2];
+                checkEq(want, vp17.resolveLegacy17VanillaTextureName("enderio:" + name), "helper painted " + name);
+                check(vp17.resourceExists(false, "enderio", "textures/blocks/" + name + ".png"), "exists painted " + name);
+                checkStr("cp-" + want, vp17.getResource(false, "enderio", "textures/blocks/" + name + ".png"), "bytes painted " + name);
+            }
+            for (int i = 0; i < leverNames.length; i++) {
+                String name = leverNames[i];
+                checkEq("lever", vp17.resolveLegacy17VanillaTextureName("enderio:" + name), "helper lever " + name);
+                checkStr("cp-lever", vp17.getResource(false, "enderio", "textures/blocks/" + name + ".png"), "bytes lever " + name);
+            }
+            for (int i = 0; i < plateCases.length; i++) {
+                String name = plateCases[i][0];
+                String want = plateCases[i][2];
+                checkEq(want, vp17.resolveLegacy17VanillaTextureName("enderio:" + name), "helper plate " + name);
+                checkStr("cp-" + want, vp17.getResource(false, "enderio", "textures/blocks/" + name + ".png"), "bytes plate " + name);
+            }
+
+            // Cross-namespace VFS hit, depth-16 vs depth-17, cycles, priority, mod-owned texture suppression.
+            checkStr("cross-ns-shared", vp17.getResource(false, "demo", "textures/blocks/ref_deep.png"),
+                "16-hop parent + 16-hop #ref resolves cross-namespace VFS PNG");
+            check(vp17.resolveLegacy17VanillaTextureName("demo:ref_deep") == null,
+                "block with cross-namespace VFS PNG returns null vanilla name");
+            checkEq("planks_big_oak", vp17.resolveLegacy17VanillaTextureName("demo:van16_0"), "depth-16 vanilla parent succeeds");
+            checkStr("cp-planks_big_oak", vp17.getResource(false, "demo", "textures/blocks/van16_0.png"), "depth-16 vanilla bytes");
+            check(vp17.resolveLegacy17VanillaTextureName("demo:van17_0") == null, "depth-17 vanilla parent stopped");
+            check(vp17.getResource(false, "demo", "textures/blocks/van17_0.png") == null, "depth-17 vanilla bytes stopped");
+            check(vp17.resolveLegacy17VanillaTextureName("demo:vcyc_a") == null, "parent cycle safe null");
+            check(vp17.getResource(false, "demo", "textures/blocks/vcyc_a.png") == null, "parent cycle bytes safe null");
+            checkEq("lever", vp17.resolveLegacy17VanillaTextureName("demo:lever_prio"), "lever texture key beats particle");
+            checkStr("own-mod-tex", vp17.getResource(false, "demo", "textures/blocks/painted_textured.png"), "textured painted_block keeps mod tex");
+            check(vp17.resolveLegacy17VanillaTextureName("demo:painted_textured") == null, "textured painted_block helper null");
+            check(vp17.resolveLegacy17VanillaTextureName("demo:direct_own") == null, "direct mod texture helper null");
+            checkEq("gravel", vp17.resolveLegacy17VanillaTextureName("demo:painted_cyc"), "cyclic mounted painted_block terminates safely");
+            checkStr("{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:sand\"}",
+                vp17.getResource(false, "enderio", "models/block/painted_sand.json"),
+                "1.7.10 served painted_sand model JSON stays untouched");
+            checkStr("{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:sand\"}",
+                vp21.getResource(false, "enderio", "models/block/painted_sand.json"),
+                "1.21.1 served painted_sand model JSON stays untouched");
+
+            // 3. sounds.json filtering on 1.7.10.
+            check(vp17.resourceExists(false, "enderio", "sounds.json"), "1.7.10 enderio sounds.json still exists");
+            checkStr("{}", vp17.getResource(false, "enderio", "sounds.json"), "1.7.10 strips all 5 wav-only enderio sounds");
+            checkStr(eioSoundsRaw, vp17.getRaw("assets/enderio/sounds.json"), "1.7.10 getRaw keeps original enderio sounds.json");
+            checkStr(eioSoundsRaw, vp21.getResource(false, "enderio", "sounds.json"), "1.21.1 sounds.json untouched");
+            checkStr(eioSoundsRaw, vp26.getResource(false, "enderio", "sounds.json"), "26.1.2 sounds.json untouched");
+            final Map<String, String> listedEio = new LinkedHashMap<String, String>();
+            vp17.listResources(false, "enderio", "sounds.json", new BiConsumer<String, byte[]>() {
+                @Override
+                public void accept(String rel, byte[] data) {
+                    listedEio.put(rel, new String(data, StandardCharsets.UTF_8));
+                }
+            });
+            checkEq("{}", listedEio.get("sounds.json"), "1.7.10 listResources filters sounds.json");
+
+            String mixOut = new String(vp17.getResource(false, "demo", "sounds.json"), StandardCharsets.UTF_8);
+            check(!mixOut.contains("ev.fwd_alias"), "dropped forward event alias: " + mixOut);
+            check(!mixOut.contains("ev.only_missing"), "dropped all-missing event: " + mixOut);
+            check(!mixOut.contains("ev.empty"), "dropped empty event: " + mixOut);
+            check(!mixOut.contains("ev.late"), "dropped late-mounted missing event: " + mixOut);
+            check(!mixOut.contains("missing_b"), "dropped missing_b: " + mixOut);
+            check(!mixOut.contains("escape"), "dropped unsafe minecraft traversal: " + mixOut);
+            check(mixOut.contains("\"subtitle\":\"sub.m\""), "kept subtitle: " + mixOut);
+            check(mixOut.contains("\"minecraft:random/click\""), "kept minecraft sound string: " + mixOut);
+            check(mixOut.contains("\":random/pop\""), "kept leading-colon minecraft sound: " + mixOut);
+            check(mixOut.contains("\"present_unqual\""), "kept unqualified same-namespace ogg: " + mixOut);
+            check(mixOut.contains("\"demo:present_qual\""), "kept qualified ogg: " + mixOut);
+            check(mixOut.contains("\"demo:cross_slot\""), "kept cross-slot ogg: " + mixOut);
+            check(mixOut.contains("ev.valid_alias"), "kept valid event alias: " + mixOut);
+            check(mixOut.contains("minecraft:ui.button.click"), "kept minecraft event alias: " + mixOut);
+            checkStr(okOnlySoundsRaw, vp17.getResource(false, "okmod", "sounds.json"), "valid-only sounds.json preserved byte-for-byte");
+            checkStr(badSoundsRaw, vp17.getResource(false, "badmod", "sounds.json"), "malformed sounds.json preserved byte-for-byte");
+
+            // Mounting a slot that supplies added_later.ogg invalidates the sounds.json filter cache.
+            vp17.mountSlot(2, slot2.vfs, slot2.arena);
+            String mixAfter = new String(vp17.getResource(false, "demo", "sounds.json"), StandardCharsets.UTF_8);
+            check(mixAfter.contains("ev.late"), "mountSlot invalidates legacy sounds.json cache: " + mixAfter);
+        } finally {
+            Thread.currentThread().setContextClassLoader(prevTccl);
+            for (String icon : cpIcons) {
+                Files.deleteIfExists(blocksDir.resolve(icon + ".png"));
+            }
+            Files.deleteIfExists(blocksDir);
+            Files.deleteIfExists(tmpDir.resolve("assets/minecraft/textures"));
+            Files.deleteIfExists(tmpDir.resolve("assets/minecraft"));
+            Files.deleteIfExists(tmpDir.resolve("assets"));
+            Files.deleteIfExists(tmpDir);
+        }
+
+        // 4. Optional read-only probe against enderio-8.2.12-beta.jar and vanilla 1.7.10 client JAR (no hardcoded user paths).
+        probeOptionalLegacy17UpstreamEnderio(paintedCases, leverNames, plateCases);
+    }
+
+    private static void probeOptionalLegacy17UpstreamEnderio(
+        String[][] paintedCases,
+        String[] leverNames,
+        String[][] plateCases
+    ) throws Exception {
+        String override = System.getProperty("marrow.upstream.jars.dir");
+        Path upDir = (override != null && !override.trim().isEmpty())
+            ? Paths.get(override.trim())
+            : Paths.get(System.getProperty("java.io.tmpdir", ""), "opencode", "live-all17-v2", "upstream");
+        Path eioJar = upDir.resolve("enderio-8.2.12-beta.jar");
+        if (!Files.isRegularFile(eioJar)) {
+            System.out.println("[VirtualPackV2Test] legacy 1.7.10 enderio jar probe skipped (not present)");
+            return;
+        }
+        List<RawEntry> jarEntries = new ArrayList<RawEntry>();
+        try (ZipFile zf = new ZipFile(eioJar.toFile())) {
+            Enumeration<? extends ZipEntry> en = zf.entries();
+            while (en.hasMoreElements()) {
+                ZipEntry ze = en.nextElement();
+                if (ze.isDirectory()) {
+                    continue;
+                }
+                String name = ze.getName();
+                if (!VirtualPackV2.isSafeKey(name) || ze.getSize() < 0 || ze.getSize() > 4 * 1024 * 1024) {
+                    continue;
+                }
+                if (name.startsWith("assets/enderio/blockstates/") && name.endsWith(".json")
+                    || name.startsWith("assets/enderio/models/") && name.endsWith(".json")) {
+                    byte[] data = readZipEntryBounded(zf, ze, 4 * 1024 * 1024);
+                    jarEntries.add(entryRaw(name.getBytes(StandardCharsets.UTF_8), data));
+                } else if (name.startsWith("assets/enderio/textures/") && name.endsWith(".png")) {
+                    jarEntries.add(entryRaw(name.getBytes(StandardCharsets.UTF_8), new byte[] { (byte) 0x89, 'P', 'N', 'G' }));
+                }
+            }
+        }
+        VfsSection sec = buildVfsList(jarEntries);
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp17.mountSlot(0, sec.vfs, sec.arena);
+
+        List<String> all34 = new ArrayList<String>(34);
+        for (int i = 0; i < paintedCases.length; i++) {
+            all34.add(paintedCases[i][0]);
+        }
+        for (int i = 0; i < leverNames.length; i++) {
+            all34.add(leverNames[i]);
+        }
+        for (int i = 0; i < plateCases.length; i++) {
+            all34.add(plateCases[i][0]);
+        }
+        checkEq(34, all34.size(), "probe 34 block count");
+
+        Path prismDir = locatePrismDir();
+        Path mc17Jar = prismDir != null
+            ? prismDir.resolve("libraries").resolve("com").resolve("mojang")
+                .resolve("minecraft").resolve("1.7.10").resolve("minecraft-1.7.10-client.jar")
+            : null;
+        if (mc17Jar != null && Files.isRegularFile(mc17Jar)) {
+            Set<String> vanilla17Icons = new LinkedHashSet<String>();
+            try (ZipFile mcZf = new ZipFile(mc17Jar.toFile())) {
+                Enumeration<? extends ZipEntry> en = mcZf.entries();
+                while (en.hasMoreElements()) {
+                    String n = en.nextElement().getName();
+                    if (n.startsWith("assets/minecraft/textures/blocks/") && n.endsWith(".png")) {
+                        vanilla17Icons.add(n.substring("assets/minecraft/textures/blocks/".length(), n.length() - 4));
+                    }
+                }
+            }
+            ClassLoader prev = Thread.currentThread().getContextClassLoader();
+            try (java.net.URLClassLoader mcLoader = new java.net.URLClassLoader(
+                new java.net.URL[] { mc17Jar.toUri().toURL() }, prev
+            )) {
+                Thread.currentThread().setContextClassLoader(mcLoader);
+                for (int i = 0; i < all34.size(); i++) {
+                    String name = all34.get(i);
+                    String icon = vp17.resolveLegacy17VanillaTextureName("enderio:" + name);
+                    check(icon != null && vanilla17Icons.contains(icon),
+                        "upstream probe valid 1.7.10 icon for " + name + ": " + icon);
+                    byte[] png = vp17.getResource(false, "enderio", "textures/blocks/" + name + ".png");
+                    check(png != null && png.length > 8 && png[0] == (byte) 0x89 && png[1] == 'P',
+                        "upstream probe PNG bytes for " + name);
+                }
+            } finally {
+                Thread.currentThread().setContextClassLoader(prev);
+            }
+            System.out.println("[VirtualPackV2Test] legacy 1.7.10 upstream enderio probe: 34/34 resolved to real 1.7.10 PNGs");
+        } else {
+            for (int i = 0; i < all34.size(); i++) {
+                String name = all34.get(i);
+                check(vp17.resolveLegacy17VanillaTextureName("enderio:" + name) != null,
+                    "upstream probe icon non-null for " + name);
+            }
+            System.out.println("[VirtualPackV2Test] legacy 1.7.10 upstream enderio probe: 34/34 mapped (1.7.10 jar absent)");
+        }
+    }
+
+    private static byte[] readZipEntryBounded(ZipFile zf, ZipEntry ze, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int total = 0;
+        try (InputStream in = zf.getInputStream(ze)) {
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > maxBytes - total) {
+                    throw new IOException("zip entry exceeds limit: " + ze.getName());
+                }
+                out.write(buf, 0, n);
+                total += n;
+            }
+        }
+        return out.toByteArray();
+    }
 
     private static byte[] buildMcntWithEnchantments(ProxyEntityFactory.EnchantmentDef... defs) {
         final int[] strides = {

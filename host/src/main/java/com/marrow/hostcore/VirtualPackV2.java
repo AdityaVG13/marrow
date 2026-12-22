@@ -315,9 +315,6 @@ public final class VirtualPackV2 {
     private static final String TEX_MC_ITEM_STICK = "minecraft:item/stick";
     private static final String TEX_MC_BLOCK_STONE = "minecraft:block/stone";
     private static final String REL17_BUCKET_EMPTY = "textures/items/bucket_empty.png";
-    private static final String REL17_FIRE_LAYER_0 = "textures/blocks/fire_layer_0.png";
-    private static final String REL17_FIRE_LAYER_1 = "textures/blocks/fire_layer_1.png";
-    private static final String REL17_SOUL_SAND = "textures/blocks/soul_sand.png";
     private static final String TEX_ENDERIO_CONDUIT_BINDER_BLOCK = "enderio:block/conduit_binder";
     private static final String TEX_ENDERIO_CONDUIT_BINDER_ITEM = "enderio:item/conduit_binder";
     private static final byte[] SYNTH_NEOFORGE_BUCKET_MODEL = utf8(
@@ -348,15 +345,35 @@ public final class VirtualPackV2 {
     private static final String KEY_MC_CUSTOM_DATA = "minecraft:custom_data";
     private static final String KEY_COMPONENTS = "components";
     private static final String KEY_PREDICATES = "predicates";
-    private static final int MAX_LEGACY_MODEL_DEPTH = 6;
+    private static final int MAX_LEGACY_MODEL_DEPTH = 16;
     private static final int MAX_LEGACY_MODEL_VISITS = 64;
     private static final int MAX_LEGACY_BLOCKSTATE_MODELS = 32;
     private static final int MAX_LEGACY_TEX_CACHE_ENTRIES = 16384;
+    private static final int MAX_LEGACY_SOUNDS_CACHE_ENTRIES = 1024;
+    private static final String PATH_SOUNDS_JSON = "sounds.json";
+    private static final String PFX_SOUNDS = "sounds/";
+    private static final String SFX_OGG = ".ogg";
+    private static final String SOUND_TYPE_FILE = "file";
+    private static final String SOUND_TYPE_EVENT = "event";
     private static final String LEGACY_TEX_MISS = "";
     private static final String[] LEGACY_TEXTURE_PRIORITY = {
         "front", "layer0", "all", "base", "side", "north", "top", "end",
-        "texture", "frame", "particle", "0"
+        "texture", "frame", "lever", "up", "bottom", "particle", "0"
     };
+    private static final String[] LEGACY_TRAPDOOR_SUFFIXES = {
+        "_trapdoor_bottom", "_trapdoor_top", "_trapdoor_open", "_trapdoor"
+    };
+    private static final String[] LEGACY_SHAPE_SUFFIXES = {
+        "_pressure_plate_down", "_pressure_plate",
+        "_fence_gate_wall_open", "_fence_gate_wall", "_fence_gate_open", "_fence_gate",
+        "_fence_post", "_fence_side", "_fence_inventory", "_fence",
+        "_wall_side_tall", "_wall_post", "_wall_side", "_wall_inventory", "_wall",
+        "_stairs_inner", "_stairs_outer", "_stairs",
+        "_slab_top", "_slab",
+        "_button_pressed", "_button_inventory", "_button"
+    };
+    private static final Map<String, String> LEGACY_VANILLA_WOOD_PLANKS = buildLegacyVanillaWoodPlanks();
+    private static final Map<String, String> LEGACY_VANILLA_BLOCK_ICONS = buildLegacyVanillaBlockIcons();
     private static final String[] LEGACY_NESTED_BLOCK_PROBES = {
         "front", "front_active", "inactive", "active", "all", "base", "side", "top", "0"
     };
@@ -553,6 +570,65 @@ public final class VirtualPackV2 {
         }
         if (path.startsWith(PFX_TEX_BLOCKS) && path.length() > PFX_TEX_BLOCKS.length()) {
             return PFX_TEX_BLOCK + path.substring(PFX_TEX_BLOCKS.length());
+        }
+        return null;
+    }
+
+    /**
+     * Resolves a normalized block identifier (such as {@code "minecraft:block/oak_planks"},
+     * {@code "minecraft:oak_planks"}, or a mod block id whose model/blockstate references a
+     * vanilla block or texture) to its Minecraft 1.7.10 vanilla {@code IIconRegister} block
+     * texture name (such as {@code "planks_oak"}).
+     *
+     * <p>For non-{@code minecraft} block identifiers, returns {@code null} whenever the mounted
+     * VFS already provides a matching block or fluid texture so mod-owned textures stay in use.
+     * Also returns {@code null} for unsafe identifiers or unrecognized targets.
+     */
+    public String resolveLegacy17VanillaTextureName(String normBlockId) {
+        if (normBlockId == null || normBlockId.isEmpty()) {
+            return null;
+        }
+        int colon = normBlockId.indexOf(':');
+        if (colon == 0) {
+            return null;
+        }
+        String ns = colon < 0 ? NS_MINECRAFT : normBlockId.substring(0, colon);
+        String id = colon < 0 ? normBlockId : normBlockId.substring(colon + 1);
+        if (!isSafeNamespace(ns) || !isSafePath(id)) {
+            return null;
+        }
+        if (NS_MINECRAFT.equals(ns)) {
+            String sub = id.startsWith(PFX_SPRITE_BLOCK) ? id.substring(PFX_SPRITE_BLOCK.length()) : id;
+            if (!isSafePath(sub)) {
+                return null;
+            }
+            String icon = mapModernVanillaBlockTo17IconName(sub);
+            if (icon != null) {
+                return icon;
+            }
+            return mapModernVanillaModelTo17BlockIconName(PFX_SPRITE_BLOCK + sub);
+        }
+        PublishedSlots pub = publishedSlots;
+        String basePngPath = PFX_TEX_BLOCKS + id + SFX_PNG;
+        if (findDirectOrFlatLegacyTexture(pub.slots, ns, basePngPath) != null
+            || computeExtendedLegacyTexture(pub, ns, basePngPath) != null
+            || probeLegacyBlockFluidInVfs(pub.slots, ns, id) != null) {
+            return null;
+        }
+        LinkedHashSet<String> vanillaTexRefs = new LinkedHashSet<String>();
+        LinkedHashSet<String> vanillaModelRefs = new LinkedHashSet<String>();
+        collectLegacyVanillaCandidates(pub, ns, id, true, vanillaTexRefs, vanillaModelRefs);
+        for (String sub : vanillaTexRefs) {
+            String icon = mapModernVanillaTextureTo17BlockIconName(sub);
+            if (icon != null) {
+                return icon;
+            }
+        }
+        for (String sub : vanillaModelRefs) {
+            String icon = mapModernVanillaModelTo17BlockIconName(sub);
+            if (icon != null) {
+                return icon;
+            }
         }
         return null;
     }
@@ -1024,12 +1100,12 @@ public final class VirtualPackV2 {
             }
             byte[] hit = s.lookup(primaryUtf8, primaryHash);
             if (hit != null) {
-                return isServerData ? hit : maybeNormalizeClientModel(pub, mcVersion, namespace, path, hit);
+                return isServerData ? hit : maybeTransformClientAsset(pub, mcVersion, namespace, path, hit);
             }
             if (!isServerData) {
                 hit = s.lookup(colonUtf8, colonHash);
                 if (hit != null) {
-                    return maybeNormalizeClientModel(pub, mcVersion, namespace, path, hit);
+                    return maybeTransformClientAsset(pub, mcVersion, namespace, path, hit);
                 }
                 if (tryMapped) {
                     hit = s.lookup(mappedUtf8, mappedHash);
@@ -1285,7 +1361,7 @@ public final class VirtualPackV2 {
             } else {
                 data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
                 if (data != null) {
-                    data = maybeNormalizeClientModel(pub, mcVersion, namespace, rel, data);
+                    data = maybeTransformClientAsset(pub, mcVersion, namespace, rel, data);
                 }
             }
             if (data != null) {
@@ -5272,6 +5348,7 @@ public final class VirtualPackV2 {
     private static final class PublishedSlots {
         final Slot[] slots;
         final ConcurrentHashMap<String, byte[]> modelCache = new ConcurrentHashMap<String, byte[]>();
+        final ConcurrentHashMap<String, byte[]> legacySoundsJsonCache = new ConcurrentHashMap<String, byte[]>();
         final Object modelEdgeLock = new Object();
         final Map<String, String> committedModelEdges = new HashMap<String, String>();
         final ConcurrentHashMap<LegacyCacheKey, LegacyTextureHit> legacyTextureCache =
@@ -5647,19 +5724,7 @@ public final class VirtualPackV2 {
         }
         LinkedHashSet<String> vanillaTexRefs = new LinkedHashSet<String>();
         LinkedHashSet<String> vanillaModelRefs = new LinkedHashSet<String>();
-        int[] budget = new int[] { MAX_LEGACY_MODEL_VISITS };
-        if (isBlock) {
-            collectLegacyVanillaFromModel(pub, ns, "block/" + id, 0, new HashSet<String>(), budget, vanillaTexRefs, vanillaModelRefs);
-            collectLegacyVanillaFromBlockstate(pub, ns, id, budget, vanillaTexRefs, vanillaModelRefs);
-            if (findCanonicalAssetKey(pub.slots, ns, PFX_MODELS + "block/" + id + SFX_JSON) != null
-                || findCanonicalAssetKey(pub.slots, ns, PFX_BLOCKSTATES + id + SFX_JSON) != null) {
-                collectLegacyVanillaFromModel(pub, ns, "item/" + id, 0, new HashSet<String>(), budget, vanillaTexRefs, vanillaModelRefs);
-            }
-        } else {
-            collectLegacyVanillaFromModel(pub, ns, "item/" + id, 0, new HashSet<String>(), budget, vanillaTexRefs, vanillaModelRefs);
-            collectLegacyVanillaFromModel(pub, ns, "block/" + id, 0, new HashSet<String>(), budget, vanillaTexRefs, vanillaModelRefs);
-            collectLegacyVanillaFromBlockstate(pub, ns, id, budget, vanillaTexRefs, vanillaModelRefs);
-        }
+        collectLegacyVanillaCandidates(pub, ns, id, isBlock, vanillaTexRefs, vanillaModelRefs);
         for (String sub : vanillaTexRefs) {
             String rel17 = mapModernVanillaTextureTo17(sub);
             if (rel17 != null) {
@@ -5722,6 +5787,29 @@ public final class VirtualPackV2 {
             return hit;
         }
         return findCanonicalAssetKey(snap, ns, PFX_TEX_BLOCK + id + "_still" + SFX_PNG);
+    }
+
+    private static void collectLegacyVanillaCandidates(
+        PublishedSlots pub,
+        String ns,
+        String id,
+        boolean isBlock,
+        Set<String> vanillaTexRefs,
+        Set<String> vanillaModelRefs
+    ) {
+        int[] budget = new int[] { MAX_LEGACY_MODEL_VISITS };
+        if (isBlock) {
+            collectLegacyVanillaFromModel(pub, ns, "block/" + id, 0, new HashSet<String>(), budget, vanillaTexRefs, vanillaModelRefs);
+            collectLegacyVanillaFromBlockstate(pub, ns, id, budget, vanillaTexRefs, vanillaModelRefs);
+            if (findCanonicalAssetKey(pub.slots, ns, PFX_MODELS + "block/" + id + SFX_JSON) != null
+                || findCanonicalAssetKey(pub.slots, ns, PFX_BLOCKSTATES + id + SFX_JSON) != null) {
+                collectLegacyVanillaFromModel(pub, ns, "item/" + id, 0, new HashSet<String>(), budget, vanillaTexRefs, vanillaModelRefs);
+            }
+        } else {
+            collectLegacyVanillaFromModel(pub, ns, "item/" + id, 0, new HashSet<String>(), budget, vanillaTexRefs, vanillaModelRefs);
+            collectLegacyVanillaFromModel(pub, ns, "block/" + id, 0, new HashSet<String>(), budget, vanillaTexRefs, vanillaModelRefs);
+            collectLegacyVanillaFromBlockstate(pub, ns, id, budget, vanillaTexRefs, vanillaModelRefs);
+        }
     }
 
     private static void collectLegacyVanillaFromBlockstate(
@@ -5823,13 +5911,18 @@ public final class VirtualPackV2 {
             List<LegacyModelNode> chain = new ArrayList<LegacyModelNode>(MAX_LEGACY_MODEL_DEPTH + 1);
             collectLegacyParentChain(pub, obj, depth, visiting, budget, chain, merged);
             for (int i = 0; i < LEGACY_TEXTURE_PRIORITY.length; i++) {
-                addVanillaTexCandidate(resolveConcreteTexture(merged, LEGACY_TEXTURE_PRIORITY[i]), outTex);
+                addVanillaTexCandidate(resolveConcreteTexture(merged, LEGACY_TEXTURE_PRIORITY[i], MAX_LEGACY_MODEL_DEPTH), outTex);
             }
             for (String key : merged.keySet()) {
-                addVanillaTexCandidate(resolveConcreteTexture(merged, key), outTex);
+                addVanillaTexCandidate(resolveConcreteTexture(merged, key, MAX_LEGACY_MODEL_DEPTH), outTex);
             }
             for (int i = chain.size() - 1; i >= 0; i--) {
-                String parent = chain.get(i).obj.getString("parent");
+                JsonObj nodeObj = chain.get(i).obj;
+                String parent = nodeObj.getString("parent");
+                String paintedParent = extractPaintedBlockParent(nodeObj, parent);
+                if (paintedParent != null) {
+                    parent = paintedParent;
+                }
                 String vSub = vanillaSubPath(parent);
                 if (vSub != null && isSafePath(vSub)) {
                     outModels.add(vSub);
@@ -5854,14 +5947,10 @@ public final class VirtualPackV2 {
         if ("item/bucket".equals(sub)) {
             return REL17_BUCKET_EMPTY;
         }
-        if ("block/fire_0".equals(sub)) {
-            return REL17_FIRE_LAYER_0;
-        }
-        if ("block/fire_1".equals(sub)) {
-            return REL17_FIRE_LAYER_1;
-        }
         if (sub.startsWith(PFX_SPRITE_BLOCK)) {
-            return PFX_TEX_BLOCKS + sub.substring(PFX_SPRITE_BLOCK.length()) + SFX_PNG;
+            String stem = sub.substring(PFX_SPRITE_BLOCK.length());
+            String mapped = mapModernVanillaBlockTo17IconName(stem);
+            return PFX_TEX_BLOCKS + (mapped != null ? mapped : stem) + SFX_PNG;
         }
         if (sub.startsWith(PFX_SPRITE_ITEM)) {
             return PFX_TEX_ITEMS + sub.substring(PFX_SPRITE_ITEM.length()) + SFX_PNG;
@@ -5869,17 +5958,292 @@ public final class VirtualPackV2 {
         return PFX_TEXTURES + sub + SFX_PNG;
     }
 
-    private static String mapModernVanillaModelTo17Texture(String sub) {
+    private static String mapModernVanillaTextureTo17BlockIconName(String sub) {
+        if (sub == null || !sub.startsWith(PFX_SPRITE_BLOCK)) {
+            return null;
+        }
+        return mapModernVanillaBlockTo17IconName(sub.substring(PFX_SPRITE_BLOCK.length()));
+    }
+
+    private static String mapModernVanillaModelTo17BlockIconName(String sub) {
         if (sub == null || sub.isEmpty()) {
             return null;
         }
         if ("block/skull".equals(sub) || "item/template_skull".equals(sub)) {
-            return REL17_SOUL_SAND;
+            return "soul_sand";
         }
         if (sub.startsWith("block/fire_")) {
-            return sub.endsWith("1") ? REL17_FIRE_LAYER_1 : REL17_FIRE_LAYER_0;
+            return sub.endsWith("1") ? "fire_layer_1" : "fire_layer_0";
+        }
+        if (sub.startsWith(PFX_SPRITE_BLOCK)) {
+            return mapModernVanillaBlockTo17IconName(sub.substring(PFX_SPRITE_BLOCK.length()));
         }
         return null;
+    }
+
+    private static String mapModernVanillaModelTo17Texture(String sub) {
+        String icon = mapModernVanillaModelTo17BlockIconName(sub);
+        return icon != null ? (PFX_TEX_BLOCKS + icon + SFX_PNG) : null;
+    }
+
+    private static String mapModernVanillaBlockTo17IconName(String stem) {
+        if (stem == null || stem.isEmpty() || !isSafePath(stem)) {
+            return null;
+        }
+        String direct = LEGACY_VANILLA_BLOCK_ICONS.get(stem);
+        if (direct != null) {
+            return direct;
+        }
+        String dyed = mapDyedVanillaBlockTo17IconName(stem);
+        if (dyed != null) {
+            return dyed;
+        }
+        for (int i = 0; i < LEGACY_TRAPDOOR_SUFFIXES.length; i++) {
+            String sfx = LEGACY_TRAPDOOR_SUFFIXES[i];
+            if (stem.length() > sfx.length() && stem.endsWith(sfx)) {
+                String base = stem.substring(0, stem.length() - sfx.length());
+                if ("iron".equals(base)) {
+                    return "iron_block";
+                }
+                if (LEGACY_VANILLA_WOOD_PLANKS.containsKey(base)) {
+                    return "trapdoor";
+                }
+                return null;
+            }
+        }
+        for (int i = 0; i < LEGACY_SHAPE_SUFFIXES.length; i++) {
+            String sfx = LEGACY_SHAPE_SUFFIXES[i];
+            if (stem.length() > sfx.length() && stem.endsWith(sfx)) {
+                String base = stem.substring(0, stem.length() - sfx.length());
+                String planks = LEGACY_VANILLA_WOOD_PLANKS.get(base);
+                if (planks != null) {
+                    return planks;
+                }
+                String baseIcon = LEGACY_VANILLA_BLOCK_ICONS.get(base);
+                if (baseIcon != null) {
+                    return baseIcon;
+                }
+                return mapDyedVanillaBlockTo17IconName(base);
+            }
+        }
+        return null;
+    }
+
+    private static String mapDyedVanillaBlockTo17IconName(String stem) {
+        for (int i = 0; i < CANONICAL_DYE_PREFIXES.length; i++) {
+            String dye = CANONICAL_DYE_PREFIXES[i];
+            int pfxLen = dye.length();
+            if (stem.length() > pfxLen + 1 && stem.startsWith(dye) && stem.charAt(pfxLen) == '_') {
+                String tail = stem.substring(pfxLen + 1);
+                String dye17 = "light_gray".equals(dye) ? "silver" : dye;
+                if ("wool".equals(tail)) {
+                    return "wool_colored_" + dye17;
+                }
+                if ("stained_glass".equals(tail)) {
+                    return "glass_" + dye17;
+                }
+                if ("terracotta".equals(tail) || "concrete".equals(tail)) {
+                    return "hardened_clay_stained_" + dye17;
+                }
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static Map<String, String> buildLegacyVanillaWoodPlanks() {
+        Map<String, String> m = new HashMap<String, String>();
+        m.put("oak", "planks_oak");
+        m.put("spruce", "planks_spruce");
+        m.put("birch", "planks_birch");
+        m.put("jungle", "planks_jungle");
+        m.put("acacia", "planks_acacia");
+        m.put("dark_oak", "planks_big_oak");
+        m.put("mangrove", "planks_acacia");
+        m.put("cherry", "planks_jungle");
+        m.put("bamboo", "planks_birch");
+        m.put("crimson", "planks_big_oak");
+        m.put("warped", "planks_spruce");
+        m.put("pale_oak", "planks_birch");
+        return Collections.unmodifiableMap(m);
+    }
+
+    private static Map<String, String> buildLegacyVanillaBlockIcons() {
+        Map<String, String> m = new HashMap<String, String>();
+        m.put("oak_planks", "planks_oak");
+        m.put("spruce_planks", "planks_spruce");
+        m.put("birch_planks", "planks_birch");
+        m.put("jungle_planks", "planks_jungle");
+        m.put("acacia_planks", "planks_acacia");
+        m.put("dark_oak_planks", "planks_big_oak");
+        m.put("mangrove_planks", "planks_acacia");
+        m.put("cherry_planks", "planks_jungle");
+        m.put("bamboo_planks", "planks_birch");
+        m.put("crimson_planks", "planks_big_oak");
+        m.put("warped_planks", "planks_spruce");
+        m.put("pale_oak_planks", "planks_birch");
+        m.put("bamboo_mosaic", "planks_birch");
+        String[][] woodRenames = {
+            { "oak", "oak" }, { "spruce", "spruce" }, { "birch", "birch" },
+            { "jungle", "jungle" }, { "acacia", "acacia" }, { "dark_oak", "big_oak" }
+        };
+        for (int i = 0; i < woodRenames.length; i++) {
+            m.put(woodRenames[i][0] + "_log", "log_" + woodRenames[i][1]);
+            m.put(woodRenames[i][0] + "_log_top", "log_" + woodRenames[i][1] + "_top");
+            m.put(woodRenames[i][0] + "_leaves", "leaves_" + woodRenames[i][1]);
+        }
+        m.put("stone", "stone");
+        m.put("smooth_stone", "stone_slab_top");
+        m.put("stone_slab", "stone_slab_top");
+        m.put("stone_slab_top", "stone_slab_top");
+        m.put("smooth_stone_slab", "stone_slab_top");
+        m.put("smooth_stone_slab_top", "stone_slab_top");
+        m.put("petrified_oak_slab", "planks_oak");
+        m.put("petrified_oak_slab_top", "planks_oak");
+        m.put("cobblestone", "cobblestone");
+        m.put("mossy_cobblestone", "cobblestone_mossy");
+        m.put("stone_bricks", "stonebrick");
+        m.put("stone_brick", "stonebrick");
+        m.put("mossy_stone_bricks", "stonebrick_mossy");
+        m.put("mossy_stone_brick", "stonebrick_mossy");
+        m.put("cracked_stone_bricks", "stonebrick_cracked");
+        m.put("chiseled_stone_bricks", "stonebrick_carved");
+        m.put("bricks", "brick");
+        m.put("brick", "brick");
+        m.put("nether_bricks", "nether_brick");
+        m.put("nether_brick", "nether_brick");
+        m.put("red_nether_bricks", "nether_brick");
+        m.put("red_nether_brick", "nether_brick");
+        m.put("end_stone", "end_stone");
+        m.put("end_stone_bricks", "end_stone");
+        m.put("end_stone_brick", "end_stone");
+        m.put("sandstone", "sandstone_normal");
+        m.put("smooth_sandstone", "sandstone_top");
+        m.put("cut_sandstone", "sandstone_smooth");
+        m.put("chiseled_sandstone", "sandstone_carved");
+        m.put("red_sandstone", "red_sand");
+        m.put("smooth_red_sandstone", "red_sand");
+        m.put("cut_red_sandstone", "red_sand");
+        m.put("quartz_block", "quartz_block_side");
+        m.put("quartz", "quartz_block_side");
+        m.put("smooth_quartz", "quartz_block_bottom");
+        m.put("granite", "stone");
+        m.put("polished_granite", "stone");
+        m.put("diorite", "stone");
+        m.put("polished_diorite", "stone");
+        m.put("andesite", "stone");
+        m.put("polished_andesite", "stone");
+        m.put("blackstone", "stone");
+        m.put("polished_blackstone", "stone");
+        m.put("polished_blackstone_bricks", "stone");
+        m.put("polished_blackstone_brick", "stone");
+        m.put("cracked_polished_blackstone_bricks", "stone");
+        m.put("chiseled_polished_blackstone", "stone");
+        m.put("deepslate", "stone");
+        m.put("cobbled_deepslate", "cobblestone");
+        m.put("polished_deepslate", "stone");
+        m.put("deepslate_bricks", "stone");
+        m.put("deepslate_brick", "stone");
+        m.put("deepslate_tiles", "stone");
+        m.put("deepslate_tile", "stone");
+        m.put("tuff", "stone");
+        m.put("polished_tuff", "stone");
+        m.put("tuff_bricks", "stone");
+        m.put("tuff_brick", "stone");
+        m.put("basalt", "stone");
+        m.put("smooth_basalt", "stone");
+        m.put("polished_basalt", "stone");
+        m.put("bedrock", "bedrock");
+        m.put("obsidian", "obsidian");
+        m.put("crying_obsidian", "obsidian");
+        m.put("netherrack", "netherrack");
+        m.put("soul_sand", "soul_sand");
+        m.put("soul_soil", "soul_sand");
+        m.put("glowstone", "glowstone");
+        m.put("gravel", "gravel");
+        m.put("sand", "sand");
+        m.put("red_sand", "red_sand");
+        m.put("dirt", "dirt");
+        m.put("coarse_dirt", "dirt");
+        m.put("rooted_dirt", "dirt");
+        m.put("grass_block", "grass_top");
+        m.put("grass_block_top", "grass_top");
+        m.put("grass_block_side", "grass_side");
+        m.put("mycelium", "mycelium_top");
+        m.put("podzol", "dirt_podzol_top");
+        m.put("clay", "clay");
+        m.put("snow", "snow");
+        m.put("snow_block", "snow");
+        m.put("ice", "ice");
+        m.put("packed_ice", "ice_packed");
+        m.put("blue_ice", "ice_packed");
+        m.put("sponge", "sponge");
+        m.put("glass", "glass");
+        m.put("terracotta", "hardened_clay");
+        m.put("iron_block", "iron_block");
+        m.put("gold_block", "gold_block");
+        m.put("diamond_block", "diamond_block");
+        m.put("emerald_block", "emerald_block");
+        m.put("lapis_block", "lapis_block");
+        m.put("redstone_block", "redstone_block");
+        m.put("coal_block", "coal_block");
+        m.put("netherite_block", "coal_block");
+        m.put("iron_bars", "iron_bars");
+        m.put("bookshelf", "bookshelf");
+        m.put("crafting_table", "crafting_table_front");
+        m.put("furnace", "furnace_front_off");
+        m.put("furnace_on", "furnace_front_on");
+        m.put("lever", "lever");
+        m.put("lever_on", "lever");
+        m.put("torch", "torch_on");
+        m.put("wall_torch", "torch_on");
+        m.put("redstone_torch", "redstone_torch_on");
+        m.put("redstone_torch_off", "redstone_torch_off");
+        m.put("redstone_lamp", "redstone_lamp_off");
+        m.put("redstone_lamp_on", "redstone_lamp_on");
+        m.put("anvil", "anvil_base");
+        m.put("hopper", "hopper_outside");
+        m.put("beacon", "beacon");
+        m.put("piston", "piston_side");
+        m.put("sticky_piston", "piston_top_sticky");
+        m.put("tnt", "tnt_side");
+        m.put("ladder", "ladder");
+        m.put("cobweb", "web");
+        m.put("note_block", "noteblock");
+        m.put("jukebox", "jukebox_side");
+        m.put("chest", "planks_oak");
+        m.put("ender_chest", "obsidian");
+        m.put("spawner", "mob_spawner");
+        m.put("enchanting_table", "enchanting_table_top");
+        m.put("end_portal_frame", "endframe_top");
+        m.put("cauldron", "cauldron_side");
+        m.put("brewing_stand", "brewing_stand");
+        m.put("hay_block", "hay_block_side");
+        m.put("pumpkin", "pumpkin_face_off");
+        m.put("carved_pumpkin", "pumpkin_face_off");
+        m.put("jack_o_lantern", "pumpkin_face_on");
+        m.put("melon", "melon_side");
+        m.put("oak_door", "door_wood_lower");
+        m.put("iron_door", "door_iron_lower");
+        m.put("heavy_weighted_pressure_plate", "iron_block");
+        m.put("heavy_weighted_pressure_plate_down", "iron_block");
+        m.put("light_weighted_pressure_plate", "gold_block");
+        m.put("light_weighted_pressure_plate_down", "gold_block");
+        m.put("fire_0", "fire_layer_0");
+        m.put("fire_1", "fire_layer_1");
+        m.put("water", "water_still");
+        m.put("water_still", "water_still");
+        m.put("water_flow", "water_flow");
+        m.put("lava", "lava_still");
+        m.put("lava_still", "lava_still");
+        m.put("lava_flow", "lava_flow");
+        m.put("skull", "soul_sand");
+        m.put("skeleton_skull", "soul_sand");
+        m.put("wither_skeleton_skull", "soul_sand");
+        m.put("zombie_head", "soul_sand");
+        m.put("player_head", "soul_sand");
+        m.put("creeper_head", "soul_sand");
+        return Collections.unmodifiableMap(m);
     }
 
     private static LegacyTextureHit resolveLegacyVanillaTextureRel(Slot[] snap, String rel17, ClassLoader tccl) {
@@ -5937,7 +6301,7 @@ public final class VirtualPackV2 {
         boolean allowItemModelFallback,
         int[] budget
     ) {
-        // Step 1: model JSON lookup (with marrow_fallback variant and parent chain up to depth 6).
+        // Step 1: model JSON lookup (with marrow_fallback variant and parent chain up to depth 16).
         String hit = resolveLegacyTextureFromModel(pub, ns, "block/" + id, 0, new HashSet<String>(), budget);
         if (hit != null) {
             return hit;
@@ -6182,6 +6546,10 @@ public final class VirtualPackV2 {
         LinkedHashMap<String, String> mergedTex
     ) {
         String parent = obj.getString("parent");
+        String paintedParent = extractPaintedBlockParent(obj, parent);
+        if (paintedParent != null) {
+            parent = paintedParent;
+        }
         if (parent != null && !parent.isEmpty() && depth < MAX_LEGACY_MODEL_DEPTH && budget[0] > 0) {
             int colon = parent.indexOf(':');
             String pNs = colon < 0 ? NS_MINECRAFT : parent.substring(0, colon);
@@ -6303,14 +6671,14 @@ public final class VirtualPackV2 {
             return null;
         }
         for (int i = 0; i < LEGACY_TEXTURE_PRIORITY.length; i++) {
-            String ref = resolveConcreteTexture(mergedTex, LEGACY_TEXTURE_PRIORITY[i]);
+            String ref = resolveConcreteTexture(mergedTex, LEGACY_TEXTURE_PRIORITY[i], MAX_LEGACY_MODEL_DEPTH);
             String hit = resolveTextureRefInVfs(snap, ref);
             if (hit != null) {
                 return hit;
             }
         }
         for (String key : mergedTex.keySet()) {
-            String ref = resolveConcreteTexture(mergedTex, key);
+            String ref = resolveConcreteTexture(mergedTex, key, MAX_LEGACY_MODEL_DEPTH);
             String hit = resolveTextureRefInVfs(snap, ref);
             if (hit != null) {
                 return hit;
@@ -6416,6 +6784,182 @@ public final class VirtualPackV2 {
         return false;
     }
 
+
+    private static byte[] maybeTransformClientAsset(
+        PublishedSlots pub,
+        int mcVersion,
+        String namespace,
+        String path,
+        byte[] raw
+    ) {
+        if (mcVersion == HostAbi.MC_1_7_10 && PATH_SOUNDS_JSON.equals(path)) {
+            return maybeFilterLegacySoundsJson(pub, namespace, raw);
+        }
+        return maybeNormalizeClientModel(pub, mcVersion, namespace, path, raw);
+    }
+
+    /**
+     * Strips sound entries referencing missing {@code sounds/*.ogg} files from served
+     * {@code assets/<namespace>/sounds.json} payloads on Minecraft 1.7.10 while leaving
+     * {@link #getRaw(String)}, valid {@code minecraft:*} references, and events that retain
+     * at least one valid entry intact.
+     */
+    private static byte[] maybeFilterLegacySoundsJson(PublishedSlots pub, String namespace, byte[] raw) {
+        if (raw == null || raw.length == 0 || !isSafeNamespace(namespace)) {
+            return raw;
+        }
+        ConcurrentHashMap<String, byte[]> cache = pub.legacySoundsJsonCache;
+        byte[] cached = cache.get(namespace);
+        if (cached != null) {
+            return cached == MODEL_UNMODIFIED ? raw : cached.clone();
+        }
+        byte[] filtered = filterLegacySoundsJson(pub.slots, namespace, raw);
+        if (cache.size() < MAX_LEGACY_SOUNDS_CACHE_ENTRIES) {
+            cache.putIfAbsent(namespace, filtered != null ? filtered : MODEL_UNMODIFIED);
+        }
+        return filtered != null ? filtered.clone() : raw;
+    }
+
+    private static byte[] filterLegacySoundsJson(Slot[] snap, String namespace, byte[] raw) {
+        JsonObj root = parseJsonObj(raw);
+        if (root == null || root.fields.isEmpty()) {
+            return null;
+        }
+        LinkedHashMap<String, JsonObj> keptEvents = new LinkedHashMap<String, JsonObj>();
+        LinkedHashMap<String, List<JsonVal>> keptSounds = new LinkedHashMap<String, List<JsonVal>>();
+        LinkedHashMap<String, JsonVal> passthrough = new LinkedHashMap<String, JsonVal>();
+        Set<String> droppedEvents = new HashSet<String>();
+        boolean changed = false;
+
+        for (Map.Entry<String, JsonVal> e : root.fields.entrySet()) {
+            String eventKey = e.getKey();
+            JsonVal val = e.getValue();
+            if (!(val instanceof JsonObj)) {
+                passthrough.put(eventKey, val);
+                continue;
+            }
+            JsonObj evObj = (JsonObj) val;
+            JsonVal soundsVal = evObj.get("sounds");
+            if (!(soundsVal instanceof JsonArr)) {
+                passthrough.put(eventKey, val);
+                continue;
+            }
+            JsonArr soundsArr = (JsonArr) soundsVal;
+            List<JsonVal> kept = new ArrayList<JsonVal>(soundsArr.items.size());
+            for (int i = 0; i < soundsArr.items.size(); i++) {
+                JsonVal item = soundsArr.items.get(i);
+                if (isLegacySoundEntryValid(snap, namespace, item, droppedEvents)) {
+                    kept.add(item);
+                } else {
+                    changed = true;
+                }
+            }
+            if (kept.isEmpty()) {
+                changed = true;
+                droppedEvents.add(namespace + ":" + eventKey);
+            } else {
+                keptEvents.put(eventKey, evObj);
+                keptSounds.put(eventKey, kept);
+            }
+        }
+
+        if (!changed) {
+            return null;
+        }
+        if (!droppedEvents.isEmpty() && !keptSounds.isEmpty()) {
+            boolean progress = true;
+            while (progress) {
+                progress = false;
+                Iterator<Map.Entry<String, List<JsonVal>>> it = keptSounds.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<String, List<JsonVal>> e = it.next();
+                    List<JsonVal> list = e.getValue();
+                    for (int i = list.size() - 1; i >= 0; i--) {
+                        if (!isLegacySoundEntryValid(snap, namespace, list.get(i), droppedEvents)) {
+                            list.remove(i);
+                        }
+                    }
+                    if (list.isEmpty()) {
+                        String evKey = e.getKey();
+                        it.remove();
+                        keptEvents.remove(evKey);
+                        droppedEvents.add(namespace + ":" + evKey);
+                        progress = true;
+                    }
+                }
+            }
+        }
+
+        JsonObj out = new JsonObj();
+        for (Map.Entry<String, JsonVal> e : root.fields.entrySet()) {
+            String eventKey = e.getKey();
+            if (passthrough.containsKey(eventKey)) {
+                out.put(eventKey, passthrough.get(eventKey));
+                continue;
+            }
+            JsonObj origEv = keptEvents.get(eventKey);
+            if (origEv == null) {
+                continue;
+            }
+            List<JsonVal> list = keptSounds.get(eventKey);
+            JsonArr newArr = new JsonArr();
+            for (int i = 0; i < list.size(); i++) {
+                newArr.add(list.get(i));
+            }
+            JsonObj newEv = new JsonObj();
+            for (Map.Entry<String, JsonVal> fe : origEv.fields.entrySet()) {
+                newEv.put(fe.getKey(), "sounds".equals(fe.getKey()) ? newArr : fe.getValue());
+            }
+            out.put(eventKey, newEv);
+        }
+        return serializeJson(out);
+    }
+
+    private static boolean isLegacySoundEntryValid(
+        Slot[] snap,
+        String defaultNamespace,
+        JsonVal item,
+        Set<String> droppedEvents
+    ) {
+        String name;
+        String type = SOUND_TYPE_FILE;
+        if (item instanceof JsonStr) {
+            name = ((JsonStr) item).value;
+        } else if (item instanceof JsonObj) {
+            JsonObj obj = (JsonObj) item;
+            name = obj.getString("name");
+            JsonVal typeVal = obj.get("type");
+            if (typeVal != null) {
+                if (!(typeVal instanceof JsonStr)) {
+                    return false;
+                }
+                type = ((JsonStr) typeVal).value;
+            }
+        } else {
+            return false;
+        }
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        // Minecraft 1.7.10 SoundHandler resolves unqualified names in sounds.json against the
+        // owning sounds.json domain, and a leading ':' against "minecraft".
+        int colon = name.indexOf(':');
+        String sNs = colon < 0 ? defaultNamespace : (colon == 0 ? NS_MINECRAFT : name.substring(0, colon));
+        String sSub = colon < 0 ? name : name.substring(colon + 1);
+        if (!isSafeNamespace(sNs) || !isSafePath(sSub)) {
+            return false;
+        }
+        if (SOUND_TYPE_EVENT.equals(type)) {
+            return !droppedEvents.contains(sNs + ":" + sSub);
+        }
+        if (!SOUND_TYPE_FILE.equals(type)) {
+            return false;
+        }
+        if (NS_MINECRAFT.equals(sNs)) {
+            return true;
+        }
+        return containsCanonicalAcrossSlots(snap, PFX_ASSETS + sNs + "/", sNs + ":", PFX_SOUNDS + sSub + SFX_OGG);
+    }
 
     private static byte[] maybeNormalizeClientModel(
         PublishedSlots pub,
@@ -8644,9 +9188,13 @@ public final class VirtualPackV2 {
     }
 
     private static String resolveConcreteTexture(Map<String, String> tex, String key) {
+        return resolveConcreteTexture(tex, key, MAX_MODEL_FLATTEN_DEPTH);
+    }
+
+    private static String resolveConcreteTexture(Map<String, String> tex, String key, int maxHops) {
         String cur = tex.get(key);
         int hops = 0;
-        while (cur != null && cur.startsWith("#") && cur.length() > 1 && hops < MAX_MODEL_FLATTEN_DEPTH) {
+        while (cur != null && cur.startsWith("#") && cur.length() > 1 && hops < maxHops) {
             cur = tex.get(cur.substring(1));
             hops++;
         }
