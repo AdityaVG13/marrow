@@ -881,3 +881,774 @@ test "report reconciles total_entries across merged lang tags data_maps skipped 
     assert out.report.excluded_count == 1u32
     assert out.report.included_total + out.report.excluded_count + out.report.skipped_non_asset + out.report.merged_duplicate_entries == out.report.total_entries
 }
+
+// Adversarial hardening and seeded fuzz regression tests (seed 0x6D6172726F77u64).
+
+priv fn assert_report_reconciles(rep: ImportReport) {
+    let cat_sum: u64 = rep.included_textures.to_u64()
+        + rep.included_models.to_u64()
+        + rep.included_blockstates.to_u64()
+        + rep.included_recipes.to_u64()
+        + rep.included_langs.to_u64()
+        + rep.included_tags.to_u64()
+        + rep.included_sounds.to_u64()
+        + rep.included_other.to_u64()
+    assert cat_sum == rep.included_total.to_u64()
+    let total_sum: u64 = rep.included_total.to_u64()
+        + rep.excluded_count.to_u64()
+        + rep.skipped_non_asset.to_u64()
+        + rep.merged_duplicate_entries.to_u64()
+        + rep.failed_pngs.to_u64()
+    assert total_sum == rep.total_entries.to_u64()
+}
+
+priv fn verify_clot_ok(raw: [u8]) {
+    match pack.verify_digest(raw) {
+        .Ok { value } => { let _ = value },
+        .Err { error } => {
+            let _ = error
+            assert false
+        },
+    }
+}
+
+priv fn kind_from_idx(idx: u64) -> UpstreamKind {
+    let m: u64 = idx % 5u64
+    if m == 0u64 {
+        .Mekanism
+    } else if m == 1u64 {
+        .EnderIo
+    } else if m == 2u64 {
+        .RefinedStorage
+    } else if m == 3u64 {
+        .Jei
+    } else {
+        .LaserIo
+    }
+}
+
+priv fn utf8_from_parts(head: [u8], mid: [u8], tail: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len() + mid.len() + tail.len())
+    b.push_bytes(head)
+    b.push_bytes(mid)
+    b.push_bytes(tail)
+    match try_slice_to_str(b.view_of()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn raw_from_parts(head: [u8], mid: [u8], tail: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len() + mid.len() + tail.len())
+    b.push_bytes(head)
+    b.push_bytes(mid)
+    b.push_bytes(tail)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn patch_zip_cd_name(mut raw_zip: Vec<u8>, needle: [u8], replacement: [u8]) {
+    assert needle.len() == replacement.len()
+    let cd_sig: [u8] = [0x50u8, 0x4Bu8, 0x01u8, 0x02u8]
+    let cd_off: u64 = match find_subslice(raw_zip.view_of(), cd_sig) {
+        .Some(pos) => pos,
+        .None => {
+            assert false
+            0u64
+        },
+    }
+    let rel: u64 = match find_subslice(raw_zip.view_of()[cd_off..raw_zip.len()], needle) {
+        .Some(pos) => pos,
+        .None => {
+            assert false
+            0u64
+        },
+    }
+    let at: u64 = cd_off + rel
+    let i: u64 = 0u64
+    while i < replacement.len() {
+        raw_zip[at + i] = replacement[i]
+        i += 1u64
+    }
+}
+
+priv fn make_nested_tag_json(total_containers: u64) -> Vec<u8> {
+    // Root `{` + `values` `[` = 2 containers; add `total_containers - 2` inner `[`.
+    let inner: u64 = if total_containers > 2u64 { total_containers - 2u64 } else { 0u64 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner * 2u64 + 16u64)
+    b.push_str("{\"values\":[")
+    let i: u64 = 0u64
+    while i < inner {
+        b.push_byte('[')
+        i += 1u64
+    }
+    b.push_byte('1')
+    i = 0u64
+    while i < inner {
+        b.push_byte(']')
+        i += 1u64
+    }
+    b.push_str("]}")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_nested_datamap_json(total_containers: u64, leaf: str) -> Vec<u8> {
+    // Root `{` + `values` `{` = 2 containers; add `total_containers - 2` inner `{"k":...}`.
+    let inner: u64 = if total_containers > 2u64 { total_containers - 2u64 } else { 0u64 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner * 6u64 + 32u64)
+    b.push_str("{\"values\":{\"a\":")
+    let i: u64 = 0u64
+    while i < inner {
+        b.push_str("{\"k\":")
+        i += 1u64
+    }
+    b.push_str(leaf)
+    i = 0u64
+    while i < inner {
+        b.push_byte('}')
+        i += 1u64
+    }
+    b.push_str("}}")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_nested_array_bytes(depth: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(depth * 2u64 + 2u64)
+    let i: u64 = 0u64
+    while i < depth {
+        b.push_byte('[')
+        i += 1u64
+    }
+    b.push_byte('0')
+    i = 0u64
+    while i < depth {
+        b.push_byte(']')
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "policy rejects path normalization bypasses casing and homoglyphs" {
+    // Mixed-case denied extensions across upstreams.
+    assert classify_path(.Mekanism, "assets/mekanism/Bad.CLASS") == .Excluded
+    assert classify_path(.Mekanism, "assets/mekanism/Bad.ClAsS") == .Excluded
+    assert classify_path(.Mekanism, "assets/mekanism/lib.JAR") == .Excluded
+    assert classify_path(.Mekanism, "assets/mekanism/lib.JaR") == .Excluded
+    assert classify_path(.Mekanism, "assets/mekanism/Mod.JaVa") == .Excluded
+    assert classify_path(.EnderIo, "assets/enderio/sounds/grind.OGG") == .Excluded
+    assert classify_path(.EnderIo, "assets/enderio/sounds/grind.OgG") == .Excluded
+    assert classify_path(.EnderIo, "assets/enderio/Sounds.Json") == .Excluded
+    assert classify_path(.EnderIo, "assets/enderio/sOuNdS.jSoN") == .Excluded
+    assert classify_path(.EnderIo, "assets/enderio/sub/SOUNDS.JSON") == .Excluded
+    assert classify_path(.EnderIo, "assets/enderio/LANG/FR_FR.JSON") == .Excluded
+    assert is_path_allowed(.Mekanism, "assets/mekanism/sounds/tile/hum.OGG")
+    assert is_path_allowed(.Mekanism, "assets/mekanism/SOUNDS.JSON")
+
+    // Separators, dot segments, double slashes, trailing slashes, colons, trailing dot/space, DEL.
+    let bad_excluded: [str; 14] = [
+        "assets\\mekanism\\models\\a.json",
+        "assets/mekanism\\models/a.json",
+        "./assets/mekanism/models/a.json",
+        "assets/./mekanism/models/a.json",
+        "assets/mekanism/models/a.json/.",
+        "assets//mekanism/models/a.json",
+        "assets/mekanism//models/a.json",
+        "assets/mekanism/models/a.json//",
+        "/",
+        "1:/assets/mekanism/models/a.json",
+        "assets/mekanism/evil.class:safe.json",
+        "assets/mekanism/Bad.class.",
+        "assets/enderio/sounds.json ",
+        "assets/mekanism/dir./a.json",
+    ]
+    let i: u64 = 0u64
+    while i < 14u64 {
+        assert classify_path(.Mekanism, bad_excluded[i]) == .Excluded
+        assert classify_path(.EnderIo, bad_excluded[i]) == .Excluded
+        assert normalize_resource_path(bad_excluded[i]).is_none()
+        i += 1u64
+    }
+    assert classify_path(.Mekanism, utf8_from_parts("assets/mekanism/", [0x7Fu8], ".json")) == .Excluded
+
+    // Trailing single slash is a directory entry: never allowed and never normalized.
+    let dir_paths: [str; 4] = [
+        "assets/mekanism/models/a.json/",
+        "assets/enderio/sounds.json/",
+        "assets/enderio/sounds/a.ogg/",
+        "assets/mekanism/Bad.class/",
+    ]
+    i = 0u64
+    while i < 4u64 {
+        assert !is_path_allowed(.EnderIo, dir_paths[i])
+        assert !is_path_allowed(.Mekanism, dir_paths[i])
+        assert normalize_resource_path(dir_paths[i]).is_none()
+        i += 1u64
+    }
+
+    // Unicode homoglyphs, fullwidth punctuation, bidi override, zero-width space, C1 controls.
+    // Cyrillic `o` (U+043E = D0 BE), `a` (U+0430 = D0 B0), `e` (U+0435 = D0 B5), `i` (U+0456 = D1 96),
+    // Cyrillic `O` (U+041E = D0 9E), `E` (U+0415 = D0 95), long-s (U+017F = C5 BF),
+    // fullwidth solidus (U+FF0F = EF BC 8F), fullwidth dot (U+FF0E = EF BC 8E),
+    // RLO bidi override (U+202E = E2 80 AE), ZWSP (U+200B = E2 80 8B), C1 (U+0085 = C2 85).
+    assert classify_path(.EnderIo, utf8_from_parts("assets/enderio/s", [0xD0u8, 0xBEu8], "unds.json")) == .Excluded
+    assert classify_path(.EnderIo, utf8_from_parts("assets/enderio/", [0xC5u8, 0xBFu8], "ounds.json")) == .Excluded
+    assert classify_path(.EnderIo, utf8_from_parts("assets/enderio/sounds/a.", [0xD0u8, 0xBEu8], "gg")) == .Excluded
+    assert classify_path(.EnderIo, utf8_from_parts("assets/enderio/textures/gui/I", [0xD0u8, 0x9Eu8], "ConfigWidget.png")) == .Excluded
+    assert classify_path(.EnderIo, utf8_from_parts("assets/enderio/l", [0xD0u8, 0xB0u8], "ng/fr_fr.json")) == .Excluded
+    assert classify_path(.Mekanism, utf8_from_parts("assets/mekanism/textures/l", [0xD0u8, 0xBEu8], "go.png")) == .Excluded
+    assert classify_path(.Mekanism, utf8_from_parts("assets/mekanism/sh", [0xD0u8, 0xB0u8], "ders/core/mekasuit.json")) == .Excluded
+    assert classify_path(.Mekanism, utf8_from_parts("assets/mekanism/Bad.cl", [0xD0u8, 0xB0u8], "ss")) == .Excluded
+    assert classify_path(.Mekanism, utf8_from_parts("M", [0xD0u8, 0x95u8], "TA-INF/assets/mekanism/models/a.json")) == .Excluded
+    assert classify_path(.Mekanism, utf8_from_parts("src/t", [0xD0u8, 0xB5u8], "st/resources/assets/mekanism/models/a.json")) == .Excluded
+    assert classify_path(.LaserIo, utf8_from_parts("assets/laserio/textures/gu", [0xD1u8, 0x96u8], "/laser_node.png")) == .Excluded
+    assert classify_path(.RefinedStorage, utf8_from_parts("d", [0xD0u8, 0xBEu8], "cs/assets/refinedstorage/models/a.json")) == .Excluded
+    assert classify_path(.Mekanism, utf8_from_parts("assets/mekanism/a", [0xEFu8, 0xBCu8, 0x8Fu8], "b.json")) == .Excluded
+    assert classify_path(.Mekanism, utf8_from_parts("assets/mekanism/", [0xEFu8, 0xBCu8, 0x8Eu8, 0xEFu8, 0xBCu8, 0x8Eu8], "/b.json")) == .Excluded
+    assert classify_path(.Mekanism, utf8_from_parts("assets/mekanism/a", [0xE2u8, 0x80u8, 0xAEu8], "gnp.json")) == .Excluded
+    assert classify_path(.Mekanism, utf8_from_parts("assets/mekanism/a", [0xE2u8, 0x80u8, 0x8Bu8], ".json")) == .Excluded
+    assert classify_path(.Mekanism, utf8_from_parts("assets/mekanism/a", [0xC2u8, 0x85u8], ".json")) == .Excluded
+    assert normalize_resource_path(utf8_from_parts("assets/enderio/s", [0xD0u8, 0xBEu8], "unds.json")).is_none()
+
+    // LaserIO repeated-subpath prefix bypasses must be rejected.
+    assert classify_path(.LaserIo, "textures/gui/buttons/assets/laserio/textures/gui/laser_node.png") == .Excluded
+    assert classify_path(.LaserIo, "src/textures/gui/buttons/res/assets/laserio/TEXTURES/GUI/itemcard.png") == .Excluded
+    assert classify_path(.LaserIo, "data/minecraft/recipe/data/minecraft/tags/block/mineable/pickaxe.json") == .Excluded
+    assert classify_path(.LaserIo, "data/minecraft/tags/x/data/minecraft/recipe/foo.json") == .Excluded
+}
+
+test "wrapper stripping cannot strip denied root directories and casing classifies asset kind" {
+    let denied_roots: [str; 8] = [
+        "java/assets/mekanism/models/a.json",
+        "test/assets/mekanism/models/a.json",
+        "unit-test/assets/mekanism/models/a.json",
+        "integration/assets/mekanism/models/a.json",
+        "shaders/core/assets/mekanism/models/a.json",
+        "computer_help/assets/mekanism/models/a.json",
+        "ioconfig/assets/enderio/models/a.json",
+        "patchouli_books/assets/laserio/models/a.json",
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let k: UpstreamKind = if i == 6u64 { .EnderIo } else if i == 7u64 { .LaserIo } else { .Mekanism }
+        let w: zip.ZipWriter = zip.ZipWriter.new()
+        w.add_file(denied_roots[i], "{}", false)?
+        let z: Vec<u8> = w.finish()
+        let rep: ImportReport = inspect_archive(k, z.view_of(), 8u32, 4096u64)?
+        assert rep.included_total == 0u32
+        assert rep.excluded_count == 1u32
+        assert_report_reconciles(rep)
+        i += 1u64
+    }
+
+    // Mekanism uppercase SOUNDS.JSON is counted under included_sounds (not included_other);
+    // EnderIo uppercase SOUNDS.JSON and .OGG are excluded.
+    let wm: zip.ZipWriter = zip.ZipWriter.new()
+    wm.add_file("Mekanism-sha/assets/mekanism/SOUNDS.JSON", "{}", false)?
+    wm.add_file("Mekanism-sha/assets/mekanism/sounds/tile/hum.OGG", "OggS", false)?
+    wm.add_file("Mekanism-sha/assets/mekanism/LANG/EN_US.JSON", "{\"k\":\"v\"}", false)?
+    let out_m: ImportOutput = compile_archive_to_clot(.Mekanism, wm.finish().view_of(), 64u32, 16u32, 4096u64)?
+    assert out_m.report.included_sounds == 2u32
+    assert out_m.report.included_langs == 1u32
+    assert out_m.report.included_other == 0u32
+    assert out_m.report.included_total == 3u32
+    assert_report_reconciles(out_m.report)
+    match text.locale_get(content.clot_localization(out_m.clot_bytes.view_of()), "k") {
+        .Some(v) => assert std.bytes.eq(v, "v"),
+        .None => assert false,
+    }
+
+    // Patched raw ZIP with backslash, double slash, dot segment, trailing slash, and homoglyph.
+    let wp: zip.ZipWriter = zip.ZipWriter.new()
+    wp.add_file("EnderIO-sha/assets/enderio/models/ok0.json", "{}", false)?
+    wp.add_file("EnderIO-sha/assets/enderio/models/p1a.json", "SEC-BS", false)?
+    wp.add_file("EnderIO-sha/assets/enderio/models/p2a.json", "SEC-DS", false)?
+    wp.add_file("EnderIO-sha/assets/enderio/models/p3a.json", "SEC-DOT", false)?
+    wp.add_file("EnderIO-sha/assets/enderio/sounds.json1", "SEC-DIR", false)?
+    wp.add_file("EnderIO-sha/assets/enderio/sXXunds.json", "SEC-HOM", false)?
+    let rz: Vec<u8> = wp.finish()
+    patch_zip_cd_name(mut rz, "EnderIO-sha/assets/enderio/models/p1a.json", "EnderIO-sha/assets\\enderio/models/p1a.json")
+    patch_zip_cd_name(mut rz, "EnderIO-sha/assets/enderio/models/p2a.json", "EnderIO-sha/assets//nderio/models/p2a.json")
+    patch_zip_cd_name(mut rz, "EnderIO-sha/assets/enderio/models/p3a.json", "EnderIO-sha/./sets/enderio/models/p3a.json")
+    patch_zip_cd_name(mut rz, "EnderIO-sha/assets/enderio/sounds.json1", "EnderIO-sha/assets/enderio/sounds.json/")
+    let hom_rep: Vec<u8> = raw_from_parts("EnderIO-sha/assets/enderio/s", [0xD0u8, 0xBEu8], "unds.json")
+    patch_zip_cd_name(mut rz, "EnderIO-sha/assets/enderio/sXXunds.json", hom_rep.view_of())
+    let out_e: ImportOutput = compile_archive_to_clot(.EnderIo, rz.view_of(), 64u32, 16u32, 4096u64)?
+    assert out_e.report.included_models == 1u32
+    assert out_e.report.included_total == 1u32
+    assert out_e.report.excluded_count == 4u32
+    assert out_e.report.skipped_non_asset == 1u32
+    assert_report_reconciles(out_e.report)
+    assert !contains_bytes(out_e.clot_bytes.view_of(), "SEC-")
+}
+
+test "json merge enforces depth 64 boundary and rejects trailing garbage" {
+    // Exact depth 64 tag is accepted; depth 65, 129, and 300 are rejected with warnings.
+    let d64: Vec<u8> = make_nested_tag_json(64u64)
+    let d65: Vec<u8> = make_nested_tag_json(65u64)
+    let d129: Vec<u8> = make_nested_tag_json(129u64)
+    let d300: Vec<u8> = make_nested_tag_json(300u64)
+
+    let w_ok: zip.ZipWriter = zip.ZipWriter.new()
+    w_ok.add_file("src/main/resources/data/mekanism/tags/item/d64.json", d64.view_of(), false)?
+    w_ok.add_file("src/generated/resources/data/mekanism/tags/item/d64.json", "{\"values\":[\"mekanism:ok\"]}", false)?
+    let out_ok: ImportOutput = compile_archive_to_clot(.Mekanism, w_ok.finish().view_of(), 64u32, 16u32, 65536u64)?
+    assert !has_warning_containing(out_ok.report.warnings.view_of(), "malformed duplicate JSON")
+    assert_report_reconciles(out_ok.report)
+    match pack.lookup_asset(out_ok.clot_bytes.view_of(), "data/mekanism/tags/item/d64.json") {
+        .Some(t) => assert contains_bytes(t, "mekanism:ok") && contains_bytes(t, "[1]"),
+        .None => assert false,
+    }
+
+    let w_bad: zip.ZipWriter = zip.ZipWriter.new()
+    w_bad.add_file("a/src/main/resources/data/mekanism/tags/item/bomb.json", "{\"values\":[\"mekanism:safe\"]}", false)?
+    w_bad.add_file("b/src/main/resources/data/mekanism/tags/item/bomb.json", d65.view_of(), false)?
+    w_bad.add_file("c/src/main/resources/data/mekanism/tags/item/bomb.json", d129.view_of(), false)?
+    w_bad.add_file("d/src/main/resources/data/mekanism/tags/item/bomb.json", d300.view_of(), false)?
+    // Depth-80 bomb hidden inside `"replace"` field.
+    let rep_bomb: Vec<u8> = raw_from_parts("{\"replace\":", make_nested_array_bytes(80u64).view_of(), ",\"values\":[\"mekanism:evil\"]}")
+    w_bad.add_file("e/src/main/resources/data/mekanism/tags/item/bomb.json", rep_bomb.view_of(), false)?
+    // Trailing garbage with replace:true must be skipped without clearing safe values.
+    w_bad.add_file("f/src/generated/resources/data/mekanism/tags/item/bomb.json", "{\"replace\":true,\"values\":[\"mekanism:evil\"]} trailing", false)?
+    // Invalid UTF-8 in tag JSON must be skipped.
+    let utf8_bomb: Vec<u8> = raw_from_parts("{\"replace\":true,\"values\":[\"a", [0xFFu8], "\"]}")
+    w_bad.add_file("g/src/generated/resources/data/mekanism/tags/item/bomb.json", utf8_bomb.view_of(), false)?
+    let out_bad: ImportOutput = compile_archive_to_clot(.Mekanism, w_bad.finish().view_of(), 64u32, 32u32, 65536u64)?
+    assert_report_reconciles(out_bad.report)
+    assert out_bad.report.merged_duplicate_entries == 6u32
+    assert has_warning_containing(out_bad.report.warnings.view_of(), "b/src/main/resources/data/mekanism/tags/item/bomb.json")
+    assert has_warning_containing(out_bad.report.warnings.view_of(), "e/src/main/resources/data/mekanism/tags/item/bomb.json")
+    assert has_warning_containing(out_bad.report.warnings.view_of(), "f/src/generated/resources/data/mekanism/tags/item/bomb.json")
+    assert has_warning_containing(out_bad.report.warnings.view_of(), "g/src/generated/resources/data/mekanism/tags/item/bomb.json")
+    match pack.lookup_asset(out_bad.clot_bytes.view_of(), "data/mekanism/tags/item/bomb.json") {
+        .Some(t) => assert std.bytes.eq(t, "{\"values\":[\"mekanism:safe\"]}"),
+        .None => assert false,
+    }
+
+    // Data map exact depth 64 merges cleanly with accurate starting depth; depth 65 is skipped.
+    let dm64_a: Vec<u8> = make_nested_datamap_json(64u64, "1")
+    let dm64_b: Vec<u8> = make_nested_datamap_json(64u64, "2")
+    let dm65: Vec<u8> = make_nested_datamap_json(65u64, "9")
+    let wdm: zip.ZipWriter = zip.ZipWriter.new()
+    wdm.add_file("a/src/main/resources/data/mekanism/data_maps/item/m.json", dm64_a.view_of(), false)?
+    wdm.add_file("b/src/main/resources/data/mekanism/data_maps/item/m.json", dm64_b.view_of(), false)?
+    wdm.add_file("c/src/generated/resources/data/mekanism/data_maps/item/m.json", dm65.view_of(), false)?
+    let out_dm: ImportOutput = compile_archive_to_clot(.Mekanism, wdm.finish().view_of(), 64u32, 16u32, 65536u64)?
+    assert_report_reconciles(out_dm.report)
+    match pack.lookup_asset(out_dm.clot_bytes.view_of(), "data/mekanism/data_maps/item/m.json") {
+        .Some(d) => assert contains_bytes(d, ":2}") && !contains_bytes(d, ":9}"),
+        .None => assert false,
+    }
+
+    // Brackets inside a JSON string literal do NOT count toward nesting depth.
+    let str_brackets: Vec<u8> = raw_from_parts("{\"k\":\"", make_nested_array_bytes(100u64).view_of(), "\"}")
+    assert is_valid_json_object(str_brackets.view_of())
+    assert !is_valid_json_object(d65.view_of())
+    assert is_valid_json_object(d64.view_of())
+    assert !is_valid_json_object("{\"a\":\"1\"} junk")
+}
+
+test "en_us json rejects invalid utf8 keys values trailing garbage and deep bombs" {
+    let bad_val: Vec<u8> = raw_from_parts("{\"k\":\"", [0xFFu8, 0xFEu8], "\"}")
+    let bad_key: Vec<u8> = raw_from_parts("{\"", [0xC0u8, 0xAFu8], "\":\"v\"}")
+    let bad_sur: Vec<u8> = raw_from_parts("{\"k\":\"", [0xEDu8, 0xA0u8, 0x80u8], "\"}")
+    let bad_trunc: Vec<u8> = raw_from_parts("{\"k\":\"", [0xE2u8, 0x82u8], "\"}")
+    let bad_hi: Vec<u8> = raw_from_parts("{\"k\":\"", [0xF4u8, 0x90u8, 0x80u8, 0x80u8], "\"}")
+    let deep_lang: Vec<u8> = raw_from_parts("{\"k\":\"v\",\"b\":", make_nested_array_bytes(70u64).view_of(), "}")
+    let trailing_lang: str = "{\"k\":\"v\"} GARBAGE"
+
+    // Single invalid/malformed en_us.json files never enter SECT_LOCALIZATION and emit warnings.
+    let w1: zip.ZipWriter = zip.ZipWriter.new()
+    w1.add_file("assets/enderio/lang/en_us.json", bad_key.view_of(), false)?
+    let o1: ImportOutput = compile_archive_to_clot(.EnderIo, w1.finish().view_of(), 64u32, 8u32, 4096u64)?
+    assert text.locale_count(content.clot_localization(o1.clot_bytes.view_of())) == 0u32
+    assert has_warning_containing(o1.report.warnings.view_of(), "non-UTF-8")
+    assert_report_reconciles(o1.report)
+
+    let w2: zip.ZipWriter = zip.ZipWriter.new()
+    w2.add_file("assets/enderio/lang/en_us.json", trailing_lang, false)?
+    let o2: ImportOutput = compile_archive_to_clot(.EnderIo, w2.finish().view_of(), 64u32, 8u32, 4096u64)?
+    assert text.locale_count(content.clot_localization(o2.clot_bytes.view_of())) == 0u32
+    assert has_warning_containing(o2.report.warnings.view_of(), "malformed lang")
+    assert_report_reconciles(o2.report)
+
+    let w3: zip.ZipWriter = zip.ZipWriter.new()
+    w3.add_file("assets/enderio/lang/en_us.json", deep_lang.view_of(), false)?
+    let o3: ImportOutput = compile_archive_to_clot(.EnderIo, w3.finish().view_of(), 64u32, 8u32, 4096u64)?
+    assert text.locale_count(content.clot_localization(o3.clot_bytes.view_of())) == 0u32
+    assert has_warning_containing(o3.report.warnings.view_of(), "malformed lang")
+    assert_report_reconciles(o3.report)
+
+    // Duplicate merge skips every invalid UTF-8 / malformed / deep sibling and preserves valid BOM file.
+    let bom_good: Vec<u8> = raw_from_parts([0xEFu8, 0xBBu8, 0xBFu8], "{\"keep\":\"yes\"}", "")
+    let wm: zip.ZipWriter = zip.ZipWriter.new()
+    wm.add_file("a/src/main/resources/assets/enderio/lang/en_us.json", bom_good.view_of(), false)?
+    wm.add_file("b/src/main/resources/assets/enderio/lang/en_us.json", bad_val.view_of(), false)?
+    wm.add_file("c/src/main/resources/assets/enderio/lang/en_us.json", bad_key.view_of(), false)?
+    wm.add_file("d/src/main/resources/assets/enderio/lang/en_us.json", bad_sur.view_of(), false)?
+    wm.add_file("e/src/main/resources/assets/enderio/lang/en_us.json", bad_trunc.view_of(), false)?
+    wm.add_file("f/src/main/resources/assets/enderio/lang/en_us.json", bad_hi.view_of(), false)?
+    wm.add_file("g/src/generated/resources/assets/enderio/lang/en_us.json", trailing_lang, false)?
+    wm.add_file("h/src/generated/resources/assets/enderio/lang/en_us.json", deep_lang.view_of(), false)?
+    let om: ImportOutput = compile_archive_to_clot(.EnderIo, wm.finish().view_of(), 64u32, 32u32, 16384u64)?
+    assert_report_reconciles(om.report)
+    assert om.report.merged_duplicate_entries == 7u32
+    let loc: [u8] = content.clot_localization(om.clot_bytes.view_of())
+    assert text.locale_count(loc) == 1u32
+    match text.locale_get(loc, "keep") {
+        .Some(v) => assert std.bytes.eq(v, "yes"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(om.clot_bytes.view_of(), "assets/enderio/lang/en_us.json") {
+        .Some(vfs) => assert std.bytes.eq(vfs, "{\"keep\":\"yes\"}"),
+        .None => assert false,
+    }
+
+    // All-invalid duplicate lang emits warnings and 0 locale entries without trapping.
+    let wa: zip.ZipWriter = zip.ZipWriter.new()
+    wa.add_file("a/assets/enderio/lang/en_us.json", bad_val.view_of(), false)?
+    wa.add_file("b/assets/enderio/lang/en_us.json", bad_key.view_of(), false)?
+    let oa: ImportOutput = compile_archive_to_clot(.EnderIo, wa.finish().view_of(), 64u32, 8u32, 4096u64)?
+    assert text.locale_count(content.clot_localization(oa.clot_bytes.view_of())) == 0u32
+    assert has_warning_containing(oa.report.warnings.view_of(), "non-UTF-8")
+    assert_report_reconciles(oa.report)
+
+    // Unpaired UTF-16 surrogate escape yields strictly valid UTF-8 (replaced per RFC 8259) without trapping.
+    let ws: zip.ZipWriter = zip.ZipWriter.new()
+    ws.add_file("assets/enderio/lang/en_us.json", "{\"s\":\"\\uD800\"}", false)?
+    let os: ImportOutput = compile_archive_to_clot(.EnderIo, ws.finish().view_of(), 64u32, 8u32, 4096u64)?
+    let sloc: [u8] = content.clot_localization(os.clot_bytes.view_of())
+    match text.locale_get(sloc, "s") {
+        .Some(v) => assert std.bytes.is_valid_utf8(v),
+        .None => (),
+    }
+    assert_report_reconciles(os.report)
+}
+
+test "tag replace true ordering edge cases and shape reset" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    // 1. Earlier main replace:true + later generated additive -> keeps both and preserves replace:true.
+    w.add_file("src/main/resources/data/mekanism/tags/item/t1.json", "{\"replace\":true,\"values\":[\"a:1\"]}", false)?
+    w.add_file("src/generated/resources/data/mekanism/tags/item/t1.json", "{\"replace\":false,\"values\":[\"a:2\"]}", false)?
+
+    // 2. Generated replace:true overrides main even though `generated` sorts before `main`.
+    w.add_file("src/generated/resources/data/mekanism/tags/item/t2.json", "{\"replace\":true,\"values\":[\"a:gen\"]}", false)?
+    w.add_file("src/main/resources/data/mekanism/tags/item/t2.json", "{\"replace\":true,\"values\":[\"a:main\"]}", false)?
+
+    // 3. 3-file middle replace:true drops first, keeps second and third.
+    w.add_file("a/src/main/resources/data/mekanism/tags/item/t3.json", "{\"values\":[\"a:1\"]}", false)?
+    w.add_file("b/src/main/resources/data/mekanism/tags/item/t3.json", "{\"values\":[\"a:2\"],\"replace\":true}", false)?
+    w.add_file("c/src/main/resources/data/mekanism/tags/item/t3.json", "{\"values\":[\"a:3\"]}", false)?
+
+    // 4. replace:true clears stale extra keys (such as NeoForge `remove`).
+    w.add_file("src/main/resources/data/mekanism/tags/item/t4.json", "{\"values\":[\"a:old\"],\"remove\":[\"a:stale\"]}", false)?
+    w.add_file("src/generated/resources/data/mekanism/tags/item/t4.json", "{\"replace\":true,\"values\":[\"a:new\"]}", false)?
+
+    // 5. replace:true switching values from object to array resets saw_obj and keeps new array.
+    w.add_file("src/main/resources/data/mekanism/tags/item/t5.json", "{\"values\":{\"a:1\":10}}", false)?
+    w.add_file("src/generated/resources/data/mekanism/tags/item/t5.json", "{\"replace\":true,\"values\":[\"a:2\"]}", false)?
+
+    // 6. replace:true with empty values and missing values.
+    w.add_file("src/main/resources/data/mekanism/tags/item/t6.json", "{\"values\":[\"a:1\"]}", false)?
+    w.add_file("src/generated/resources/data/mekanism/tags/item/t6.json", "{\"replace\":true}", false)?
+
+    // 7. Non-boolean `"replace": "true"` is rejected without replacing; duplicate `"values"` is last-write-wins.
+    w.add_file("a/src/main/resources/data/mekanism/tags/item/t7.json", "{\"values\":[\"a:first\"],\"values\":[\"a:kept\"]}", false)?
+    w.add_file("b/src/generated/resources/data/mekanism/tags/item/t7.json", "{\"replace\":\"true\",\"values\":[\"a:bad\"]}", false)?
+
+    let out: ImportOutput = compile_archive_to_clot(.Mekanism, w.finish().view_of(), 64u32, 32u32, 65536u64)?
+    assert_report_reconciles(out.report)
+    let raw: [u8] = out.clot_bytes.view_of()
+    match pack.lookup_asset(raw, "data/mekanism/tags/item/t1.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:1\",\"a:2\"]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(raw, "data/mekanism/tags/item/t2.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:gen\"]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(raw, "data/mekanism/tags/item/t3.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:2\",\"a:3\"]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(raw, "data/mekanism/tags/item/t4.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:new\"]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(raw, "data/mekanism/tags/item/t5.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[\"a:2\"]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(raw, "data/mekanism/tags/item/t6.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"replace\":true,\"values\":[]}"),
+        .None => assert false,
+    }
+    match pack.lookup_asset(raw, "data/mekanism/tags/item/t7.json") {
+        .Some(v) => assert std.bytes.eq(v, "{\"values\":[\"a:kept\"]}"),
+        .None => assert false,
+    }
+    // Duplicate replace key in merge_json_value_additive: last-write-wins (`false` does not replace).
+    let mv: str = merge_json_value_additive("{\"old\":1}", "{\"replace\":true,\"replace\":false,\"new\":2}", 0u64)
+    assert contains_bytes(mv, "\"old\":1") && contains_bytes(mv, "\"new\":2")
+}
+
+test "atlas zero sprite multipage overflow and max_atlas_dim edge cases" {
+    // 1. Completely empty 0-entry archive (with max_total_uncomp = 0).
+    let we: zip.ZipWriter = zip.ZipWriter.new()
+    let oe: ImportOutput = compile_archive_to_clot(.Jei, we.finish().view_of(), 64u32, 0u32, 0u64)?
+    assert oe.report.total_entries == 0u32
+    assert oe.report.atlas_w == 0u32 && oe.report.atlas_h == 0u32
+    assert pack.lookup_asset(oe.clot_bytes.view_of(), ATLAS_PNG_PATH).is_none()
+    assert pack.lookup_asset(oe.clot_bytes.view_of(), ATLAS_MANIFEST_PATH).is_none()
+    assert pack.lookup_asset(oe.clot_bytes.view_of(), LICENSE_ASSET_PATH).is_some()
+    verify_clot_ok(oe.clot_bytes.view_of())
+    assert_report_reconciles(oe.report)
+
+    // 2. All-corrupt PNG archive -> 0 sprites after decode failures, reconciles with failed_pngs.
+    let wc: zip.ZipWriter = zip.ZipWriter.new()
+    wc.add_file("assets/jei/textures/gui/bad1.png", "nope", false)?
+    wc.add_file("assets/jei/textures/gui/bad2.png", [0x89u8, 0x50u8, 0x4Eu8, 0x47u8], false)?
+    let oc: ImportOutput = compile_archive_to_clot(.Jei, wc.finish().view_of(), 64u32, 8u32, 4096u64)?
+    assert oc.report.included_textures == 0u32
+    assert oc.report.included_total == 0u32
+    assert oc.report.failed_pngs == 2u32
+    assert oc.report.atlas_w == 0u32 && oc.report.atlas_h == 0u32
+    assert pack.lookup_asset(oc.clot_bytes.view_of(), ATLAS_MANIFEST_PATH).is_none()
+    assert_report_reconciles(oc.report)
+
+    // 3. max_atlas_dim = 0 forces all eligible sprites into SECT_TEX_ATLAS overflow while keeping standalone.
+    let s1: Vec<u8> = make_compressed_solid_png(1u32, 1u32, 9u8, 8u8, 7u8, 255u8)
+    let big: Vec<u8> = make_compressed_solid_png(260u32, 4u32, 1u8, 2u8, 3u8, 255u8)
+    let w0: zip.ZipWriter = zip.ZipWriter.new()
+    w0.add_file("assets/jei/textures/gui/tiny.png", s1.view_of(), false)?
+    w0.add_file("assets/jei/textures/gui/wide.png", big.view_of(), false)?
+    let o0: ImportOutput = compile_archive_to_clot(.Jei, w0.finish().view_of(), 0u32, 8u32, 65536u64)?
+    assert o0.report.included_textures == 2u32
+    assert o0.report.atlas_w == 0u32 && o0.report.atlas_h == 0u32
+    assert pack.lookup_tex_header(o0.clot_bytes.view_of(), "assets/jei/textures/gui/tiny.png").is_some()
+    assert pack.lookup_asset(o0.clot_bytes.view_of(), "assets/jei/textures/gui/wide.png").is_some()
+    assert pack.lookup_asset(o0.clot_bytes.view_of(), ATLAS_MANIFEST_PATH).is_some()
+    assert_report_reconciles(o0.report)
+
+    // 4. max_atlas_dim = 1 with two 1x1 sprites produces 2 valid 1x1 pages.
+    let w1: zip.ZipWriter = zip.ZipWriter.new()
+    w1.add_file("assets/jei/textures/gui/a.png", s1.view_of(), false)?
+    w1.add_file("assets/jei/textures/gui/b.png", s1.view_of(), false)?
+    let o1: ImportOutput = compile_archive_to_clot(.Jei, w1.finish().view_of(), 1u32, 8u32, 4096u64)?
+    assert o1.report.atlas_w == 1u32 && o1.report.atlas_h == 1u32
+    assert load_atlas_page_rgba8(o1.clot_bytes.view_of(), "marrow/atlas_0.png").is_some()
+    assert load_atlas_page_rgba8(o1.clot_bytes.view_of(), "marrow/atlas_1.png").is_some()
+    assert_report_reconciles(o1.report)
+
+    // 5. Mixed overflow (20x20 > 16) + multi-page (16x16, 14x14) + standalone (260x4) at max_atlas_dim = 16.
+    let s14: Vec<u8> = make_compressed_solid_png(14u32, 14u32, 200u8, 10u8, 10u8, 255u8)
+    let s16: Vec<u8> = make_compressed_solid_png(16u32, 16u32, 10u8, 200u8, 10u8, 255u8)
+    let s20: Vec<u8> = make_compressed_solid_png(20u32, 20u32, 10u8, 10u8, 200u8, 255u8)
+    let wmix: zip.ZipWriter = zip.ZipWriter.new()
+    wmix.add_file("assets/jei/textures/gui/p14.png", s14.view_of(), false)?
+    wmix.add_file("assets/jei/textures/gui/p16.png", s16.view_of(), false)?
+    wmix.add_file("assets/jei/textures/gui/ov20.png", s20.view_of(), false)?
+    wmix.add_file("assets/jei/textures/gui/st.png", big.view_of(), false)?
+    let omix: ImportOutput = compile_archive_to_clot(.Jei, wmix.finish().view_of(), 16u32, 16u32, 65536u64)?
+    assert omix.report.included_textures == 4u32
+    assert omix.report.failed_pngs == 0u32
+    assert load_atlas_page_rgba8(omix.clot_bytes.view_of(), "marrow/atlas_0.png").is_some()
+    assert load_atlas_page_rgba8(omix.clot_bytes.view_of(), "marrow/atlas_1.png").is_some()
+    assert pack.lookup_tex_header(omix.clot_bytes.view_of(), "assets/jei/textures/gui/ov20.png").is_some()
+    assert pack.lookup_asset(omix.clot_bytes.view_of(), "assets/jei/textures/gui/st.png").is_some()
+    assert_report_reconciles(omix.report)
+
+    // 6. Non-power-of-two max_atlas_dim = 17 with 17x17 sprite and huge max_atlas_dim = u32::MAX (clamped).
+    let s17: Vec<u8> = make_compressed_solid_png(17u32, 17u32, 50u8, 60u8, 70u8, 255u8)
+    let wn: zip.ZipWriter = zip.ZipWriter.new()
+    wn.add_file("assets/jei/textures/gui/p17.png", s17.view_of(), false)?
+    let zn: Vec<u8> = wn.finish()
+    let on17: ImportOutput = compile_archive_to_clot(.Jei, zn.view_of(), 17u32, 8u32, 65536u64)?
+    assert on17.report.atlas_w == 17u32 && on17.report.atlas_h == 17u32
+    assert load_atlas_page_rgba8(on17.clot_bytes.view_of(), ATLAS_PNG_PATH).is_some()
+    let omax: ImportOutput = compile_archive_to_clot(.Jei, zn.view_of(), std.u32.MAX, 8u32, 65536u64)?
+    assert omax.report.atlas_w > 0u32 && omax.report.atlas_w <= 4096u32
+    assert load_atlas_page_rgba8(omax.clot_bytes.view_of(), ATLAS_PNG_PATH).is_some()
+}
+
+test "seeded fuzz path safety report reconciliation and raw zip resilience" {
+    let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
+    let tokens: [str; 12] = [
+        "assets", "data", "mekanism", "enderio", "models", "textures",
+        "sounds", "lang", "..", ".", "a\\b", "c:d",
+    ]
+    let exts: [str; 8] = [".png", ".json", ".OGG", ".CLASS", ".JAR", ".mcmeta", ".lang", "/"]
+
+    // 1. Path fuzzer: 200 random composite paths never trap and enforce safety invariants.
+    let p_trial: u64 = 0u64
+    while p_trial < 200u64 {
+        let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let segs: u64 = 1u64 + rng.below(5u64)
+        let si: u64 = 0u64
+        while si < segs {
+            if si > 0u64 {
+                pb.push_byte('/')
+            }
+            if rng.below(8u64) == 0u64 {
+                pb.push_byte('/')
+            }
+            pb.push_str(tokens[rng.below(12u64)])
+            if rng.below(6u64) == 0u64 {
+                pb.push_bytes([0xD0u8, 0xBEu8])
+            }
+            si += 1u64
+        }
+        pb.push_str(exts[rng.below(8u64)])
+        let path_str: str = bytes_to_str_lossy(pb)
+        let k: UpstreamKind = kind_from_idx(p_trial)
+        let v: PathVerdict = classify_path(k, path_str)
+        if v == .Allowed {
+            assert is_safe_import_path(path_str)
+            assert normalize_resource_path(path_str).is_some()
+            let raw_p: [u8] = path_str
+            assert raw_p.len() > 0u64 && raw_p[raw_p.len() - 1u64] != '/'
+        }
+        p_trial += 1u64
+    }
+
+    // 2. Archive fuzzer: 60 mixed archives reconcile inspect and compile reports and verify digests.
+    let png_ok: Vec<u8> = make_compressed_solid_png(4u32, 4u32, 12u8, 34u8, 56u8, 255u8)
+    let bad_utf8: Vec<u8> = raw_from_parts("{\"k\":\"", [0xFFu8], "\"}")
+    let deep_tag: Vec<u8> = make_nested_tag_json(66u64)
+    let trial: u64 = 0u64
+    while trial < 60u64 {
+        let k: UpstreamKind = kind_from_idx(trial)
+        let ns: str = upstream_profile(k).id
+        let w: zip.ZipWriter = zip.ZipWriter.new()
+        let count: u64 = rng.below(12u64)
+        let ei: u64 = 0u64
+        while ei < count {
+            let slot: u64 = rng.below(9u64)
+            let name_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+            if rng.below(2u64) == 0u64 {
+                name_b.push_str("m")
+                push_u64_dec(mut name_b, ei)
+                name_b.push_str("/src/main/resources/")
+            } else {
+                name_b.push_str("g")
+                push_u64_dec(mut name_b, ei)
+                name_b.push_str("/src/generated/resources/")
+            }
+            if slot == 0u64 {
+                name_b.push_str("assets/")
+                name_b.push_str(ns)
+                name_b.push_str("/textures/t")
+                push_u64_dec(mut name_b, rng.below(3u64))
+                name_b.push_str(".png")
+                w.add_file(bytes_to_str_lossy(name_b), png_ok.view_of(), false)?
+            } else if slot == 1u64 {
+                name_b.push_str("assets/")
+                name_b.push_str(ns)
+                name_b.push_str("/textures/bad")
+                push_u64_dec(mut name_b, rng.below(2u64))
+                name_b.push_str(".png")
+                w.add_file(bytes_to_str_lossy(name_b), "not-png", false)?
+            } else if slot == 2u64 {
+                name_b.push_str("assets/")
+                name_b.push_str(ns)
+                name_b.push_str("/models/m")
+                push_u64_dec(mut name_b, rng.below(2u64))
+                name_b.push_str(".json")
+                w.add_file(bytes_to_str_lossy(name_b), "{}", false)?
+            } else if slot == 3u64 {
+                name_b.push_str("assets/")
+                name_b.push_str(ns)
+                name_b.push_str("/lang/en_us.json")
+                if rng.below(3u64) == 0u64 {
+                    w.add_file(bytes_to_str_lossy(name_b), bad_utf8.view_of(), false)?
+                } else {
+                    w.add_file(bytes_to_str_lossy(name_b), "{\"a\":\"1\"}", false)?
+                }
+            } else if slot == 4u64 {
+                name_b.push_str("data/")
+                name_b.push_str(ns)
+                name_b.push_str("/tags/item/x.json")
+                let pick: u64 = rng.below(4u64)
+                if pick == 0u64 {
+                    w.add_file(bytes_to_str_lossy(name_b), "{\"values\":[\"m:a\"]}", false)?
+                } else if pick == 1u64 {
+                    w.add_file(bytes_to_str_lossy(name_b), "{\"replace\":true,\"values\":[\"m:b\"]}", false)?
+                } else if pick == 2u64 {
+                    w.add_file(bytes_to_str_lossy(name_b), deep_tag.view_of(), false)?
+                } else {
+                    w.add_file(bytes_to_str_lossy(name_b), "{\"values\":[\"m:c\"]} junk", false)?
+                }
+            } else if slot == 5u64 {
+                name_b.push_str("assets/")
+                name_b.push_str(ns)
+                name_b.push_str("/Bad.CLASS")
+                w.add_file(bytes_to_str_lossy(name_b), "FORBIDDEN-CLASS", false)?
+            } else if slot == 6u64 {
+                name_b.push_str("README.md")
+                w.add_file(bytes_to_str_lossy(name_b), "readme", false)?
+            } else if slot == 7u64 {
+                name_b.push_str("assets/")
+                name_b.push_str(ns)
+                name_b.push_str("/SOUNDS.JSON")
+                w.add_file(bytes_to_str_lossy(name_b), "{}", false)?
+            } else {
+                name_b.push_str("data/")
+                name_b.push_str(ns)
+                name_b.push_str("/data_maps/item/d.json")
+                w.add_file(bytes_to_str_lossy(name_b), "{\"values\":{\"k\":1}}", false)?
+            }
+            ei += 1u64
+        }
+        let z: Vec<u8> = w.finish()
+        let max_dim: u32 = match rng.below(4u64) {
+            0u64 => 0u32,
+            1u64 => 2u32,
+            2u64 => 8u32,
+            _ => 32u32,
+        }
+        let insp: ImportReport = inspect_archive(k, z.view_of(), 64u32, 1_048_576u64)?
+        assert_report_reconciles(insp)
+        assert insp.failed_pngs == 0u32
+        let out: ImportOutput = compile_archive_to_clot(k, z.view_of(), max_dim, 64u32, 1_048_576u64)?
+        assert_report_reconciles(out.report)
+        assert out.report.total_entries == insp.total_entries
+        assert out.report.excluded_count == insp.excluded_count
+        assert out.report.skipped_non_asset == insp.skipped_non_asset
+        assert out.report.merged_duplicate_entries == insp.merged_duplicate_entries
+        assert out.report.included_total + out.report.failed_pngs == insp.included_total
+        assert !contains_bytes(out.clot_bytes.view_of(), "FORBIDDEN-CLASS")
+        verify_clot_ok(out.clot_bytes.view_of())
+        if trial % 10u64 == 0u64 {
+            let out_rep: ImportOutput = compile_archive_to_clot(k, z.view_of(), max_dim, 64u32, 1_048_576u64)?
+            assert std.bytes.eq(out.clot_bytes.view_of(), out_rep.clot_bytes.view_of())
+        }
+        trial += 1u64
+    }
+
+    // 3. Raw random/mutated bytes never trap in inspect_archive or compile_archive_to_clot.
+    let m_trial: u64 = 0u64
+    while m_trial < 100u64 {
+        let rlen: u64 = 1u64 + rng.below(191u64)
+        let junk: Vec<u8> = std.rand.stream_bytes(0x6D6172726F77u64 ^ m_trial, rlen)
+        let k: UpstreamKind = kind_from_idx(m_trial)
+        let _r1: Option<ImportReport> = try {
+            .Some(inspect_archive(k, junk.view_of(), 16u32, 4096u64)?)
+        } catch {
+            e => {
+                let _ = e
+                .None
+            },
+        }
+        let _r2: Option<ImportOutput> = try {
+            .Some(compile_archive_to_clot(k, junk.view_of(), 16u32, 16u32, 4096u64)?)
+        } catch {
+            e => {
+                let _ = e
+                .None
+            },
+        }
+        m_trial += 1u64
+    }
+    assert p_trial == 200u64 && trial == 60u64 && m_trial == 100u64
+}

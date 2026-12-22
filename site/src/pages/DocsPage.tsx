@@ -86,7 +86,7 @@ function renderBlock(block: DocBlock, idx: number) {
       );
     case "files":
       return (
-        <div key={idx} className="doc-files" aria-label={block.filesTitle ? `Files in ${block.filesTitle}` : "File layout"}>
+        <div key={idx} className="doc-files" role="group" aria-label={block.filesTitle ? `Files in ${block.filesTitle}` : "File layout"}>
           {block.filesTitle && <div className="doc-files-bar mono">{block.filesTitle}</div>}
           <ul className="doc-files-list">
             {(block.files ?? []).map((entry, i) => (
@@ -174,6 +174,7 @@ export function DocsPage({ slug }: { slug?: string }) {
           className="mobile-rail-toggle"
           aria-expanded={navOpen}
           aria-controls="docs-sidebar-nav"
+          aria-label={`Documentation menu, current page ${doc.group} ${doc.short}`}
           onClick={() => setNavOpen((v) => !v)}
         >
           <span className="mobile-rail-left">
@@ -184,21 +185,25 @@ export function DocsPage({ slug }: { slug?: string }) {
           </span>
           <IconChevron size={13} className="mobile-rail-chev" />
         </button>
-        <nav id="docs-sidebar-nav" className="docs-nav">
+        <nav id="docs-sidebar-nav" className="docs-nav" aria-label="Documentation guides">
           {groups.map((group) => (
             <div key={group} className="docs-group">
               <div className="docs-group-lbl">{group}</div>
-              {DOC_PAGES.filter((d) => d.group === group).map((page) => (
-                <Link
-                  key={page.slug}
-                  href={`/docs/${page.slug}`}
-                  className="docs-link"
-                  data-active={page.slug === doc.slug}
-                  onClick={() => setNavOpen(false)}
-                >
-                  {page.short}
-                </Link>
-              ))}
+              {DOC_PAGES.filter((d) => d.group === group).map((page) => {
+                const isActive = page.slug === doc.slug;
+                return (
+                  <Link
+                    key={page.slug}
+                    href={`/docs/${page.slug}`}
+                    className="docs-link"
+                    data-active={isActive}
+                    aria-current={isActive ? "page" : undefined}
+                    onClick={() => setNavOpen(false)}
+                  >
+                    {page.short}
+                  </Link>
+                );
+              })}
             </div>
           ))}
         </nav>

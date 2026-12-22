@@ -11,11 +11,11 @@ import java.util.HashMap;
 import java.util.Locale;
 
 /**
- * Honest, 1:1 Java BlockEntity baseline matching `packages/game/sim/machine.blood`:
- *   - Exact topology of `sim.build_demo_factory(node_count)`: repeating 4-node
+ * Honest, 1:1 Java BlockEntity baseline matching `cli/cmd_bench_audit.blood` (`BenchResourceGraph`):
+ *   - Exact topology of `build_bench_resource_graph(node_count)`: repeating 4-node
  *     `Extractor -> Conduit -> Smelter -> Tank` lanes laid out on a compact grid
  *     (for 10,000 nodes: 2,500 lanes, 2,500 of each kind, 7,500 directed edges).
- *   - Exact 3-phase tick semantics of `MachineWorld.tick_step`:
+ *   - Exact 3-phase tick semantics of `bench_graph_step`:
  *       1. Extractors generate up to `rate` energy and `rate` raw output items.
  *       2. Directed edges transfer up to `edge_rate` energy (Smelters retain energy)
  *          and compatible items `src -> dst` in edge order.
@@ -62,7 +62,7 @@ public final class JavaBlockEntityBench {
                 | ((long) y & 0xFFFL);
     }
 
-    // Exact edge count produced by sim.build_demo_factory(nodeCount)
+    // Exact edge count produced by build_bench_resource_graph(nodeCount)
     static int demoFactoryEdgeCount(int nodeCount) {
         if (nodeCount <= 1) return 0;
         int fullLanes = nodeCount / 4;
@@ -276,8 +276,8 @@ public final class JavaBlockEntityBench {
             this.minUs = sorted[0] / 1000.0;
             this.maxUs = sorted[n - 1] / 1000.0;
             this.totalMs = sumNs / 1_000_000.0;
-            this.nodesPerSec = nodes / (this.avgUs * 1e-6);
-            this.edgesPerSec = edges / (this.avgUs * 1e-6);
+            this.nodesPerSec = this.avgUs > 0.0 ? nodes / (this.avgUs * 1e-6) : 0.0;
+            this.edgesPerSec = this.avgUs > 0.0 ? edges / (this.avgUs * 1e-6) : 0.0;
             this.bytesAllocated = bytesAlloc;
             this.bytesAllocatedPerTick = bytesAlloc >= 0 ? (bytesAlloc / (double) n) : -1.0;
             this.gcCountDelta = gcCount;
@@ -372,7 +372,55 @@ public final class JavaBlockEntityBench {
 
     static String esc(String s) {
         if (s == null) return "null";
-        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        StringBuilder sb = new StringBuilder(s.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\\' -> sb.append("\\\\");
+                case '"' -> sb.append("\\\"");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+                    else sb.append(c);
+                }
+            }
+        }
+        sb.append('"');
+        return sb.toString();
+    }
+
+    static String requireArg(String[] args, int valueIndex, String flag) {
+        if (valueIndex >= args.length) {
+            throw new IllegalArgumentException("Missing value for " + flag);
+        }
+        return args[valueIndex];
+    }
+
+    static int parseIntArg(String raw, String flag) {
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid integer for " + flag + ": " + raw, e);
+        }
+    }
+
+    static long parseLongArg(String raw, String flag) {
+        try {
+            return Long.parseLong(raw);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid integer for " + flag + ": " + raw, e);
+        }
+    }
+
+    static void printUsage() {
+        System.out.println(
+                "Usage: java tests/bench/JavaBlockEntityBench.java "
+                        + "[--nodes 10000] [--edges 7500] [--warmup 200] [--ticks 1000] [--seed 0] [--out path]");
     }
 
     static String statsToJson(RunStats s, String indent) {
@@ -396,23 +444,44 @@ public final class JavaBlockEntityBench {
                 + indent + "}";
     }
 
-    public static void main(String[] args) throws IOException {
+    public static void main(String[] args) {
+        try {
+            run(args);
+        } catch (IllegalArgumentException e) {
+            System.err.println("[JavaBlockEntityBench] ERROR: " + e.getMessage());
+            System.exit(2);
+        } catch (IOException | IllegalStateException e) {
+            System.err.println("[JavaBlockEntityBench] ERROR: " + e.getMessage());
+            System.exit(1);
+        }
+    }
+
+    static void run(String[] args) throws IOException {
         int nodeCount = 10_000;
-        int requestedEdges = -1;
+        boolean hasRequestedEdges = false;
+        int requestedEdges = 0;
         int warmupTicks = 200;
         int measuredTicks = 1_000;
         long seed = 0L;
         Path outPath = Path.of("tests", "bench", "receipts", "java_blockentity_10k.json");
 
         for (int i = 0; i < args.length; i++) {
-            switch (args[i]) {
-                case "--nodes" -> nodeCount = Integer.parseInt(args[++i]);
-                case "--edges" -> requestedEdges = Integer.parseInt(args[++i]);
-                case "--warmup" -> warmupTicks = Integer.parseInt(args[++i]);
-                case "--ticks" -> measuredTicks = Integer.parseInt(args[++i]);
-                case "--seed" -> seed = Long.parseLong(args[++i]);
-                case "--out" -> outPath = Path.of(args[++i]);
-                default -> throw new IllegalArgumentException("Unknown argument: " + args[i]);
+            String flag = args[i];
+            switch (flag) {
+                case "-h", "--help" -> {
+                    printUsage();
+                    return;
+                }
+                case "--nodes" -> nodeCount = parseIntArg(requireArg(args, ++i, flag), flag);
+                case "--edges" -> {
+                    hasRequestedEdges = true;
+                    requestedEdges = parseIntArg(requireArg(args, ++i, flag), flag);
+                }
+                case "--warmup" -> warmupTicks = parseIntArg(requireArg(args, ++i, flag), flag);
+                case "--ticks" -> measuredTicks = parseIntArg(requireArg(args, ++i, flag), flag);
+                case "--seed" -> seed = parseLongArg(requireArg(args, ++i, flag), flag);
+                case "--out" -> outPath = Path.of(requireArg(args, ++i, flag)).normalize();
+                default -> throw new IllegalArgumentException("Unknown argument: " + flag);
             }
         }
         if (nodeCount < 1) throw new IllegalArgumentException("--nodes must be >= 1");
@@ -420,20 +489,20 @@ public final class JavaBlockEntityBench {
         if (measuredTicks < 1) throw new IllegalArgumentException("--ticks must be >= 1");
 
         int expectedEdges = demoFactoryEdgeCount(nodeCount);
-        if (requestedEdges >= 0 && requestedEdges != expectedEdges) {
+        if (hasRequestedEdges && requestedEdges != expectedEdges) {
             throw new IllegalArgumentException(
-                    "Requested --edges " + requestedEdges + " does not match sim.build_demo_factory("
+                    "Requested --edges " + requestedEdges + " does not match build_bench_resource_graph("
                             + nodeCount + ") which produces exactly " + expectedEdges + " directed edges");
         }
 
-        HashMap<Long, BlockEntity> world = new HashMap<>(nodeCount * 2);
+        HashMap<Long, BlockEntity> world = HashMap.newHashMap(nodeCount);
         BlockEntity[] all = new BlockEntity[nodeCount];
         int nExtractor = 0;
         int nConduit = 0;
         int nSmelter = 0;
         int nTank = 0;
 
-        // Exact sim.build_demo_factory(nodeCount) coordinates, kinds, capacities, and rates.
+        // Exact build_bench_resource_graph(nodeCount) coordinates, kinds, capacities, and rates.
         for (int i = 0; i < nodeCount; i++) {
             int lane = i / 4;
             int stage = i % 4;
@@ -462,7 +531,7 @@ public final class JavaBlockEntityBench {
             }
         }
 
-        // Exact sim.build_demo_factory(nodeCount) edges: j -> j + 1 for stage < 3, rate = 16.
+        // Exact build_bench_resource_graph(nodeCount) edges: j -> j + 1 for stage < 3, rate = 16.
         int edgeCount = 0;
         for (int j = 0; j < nodeCount; j++) {
             int stage = j % 4;
@@ -512,7 +581,7 @@ public final class JavaBlockEntityBench {
                 + "  },\n"
                 + "  \"config\": {\n"
                 + "    \"topology\": \"demo_factory\",\n"
-                + "    \"topology_source\": \"packages/game/sim/machine.blood::build_demo_factory\",\n"
+                + "    \"topology_source\": \"cli/cmd_bench_audit.blood::BenchResourceGraph\",\n"
                 + "    \"node_count\": " + nodeCount + ",\n"
                 + "    \"edge_count\": " + edgeCount + ",\n"
                 + "    \"breakdown\": { \"extractor\": " + nExtractor + ", \"conduit\": " + nConduit
@@ -526,8 +595,8 @@ public final class JavaBlockEntityBench {
                 + "    \"checksum_parity_verified\": " + parityOk + "\n"
                 + "  },\n"
                 + "  \"notes\": [\n"
-                + "    \"Topology, coordinates, capacities, rates, edge order, 3-phase tick semantics, warmup behavior (no reset), and checksum formula match packages/game/sim/machine.blood build_demo_factory and marrow bench identically.\",\n"
-                + "    \"build_demo_factory is strictly deterministic without a PRNG; --seed defaults to 0 for schema parity.\",\n"
+                + "    \"Topology, coordinates, capacities, rates, edge order, 3-phase tick semantics, warmup behavior (no reset), and checksum formula match cli/cmd_bench_audit.blood BenchResourceGraph (build_bench_resource_graph / bench_graph_step) and marrow bench identically.\",\n"
+                + "    \"build_bench_resource_graph is strictly deterministic without a PRNG; --seed defaults to 0 for schema parity.\",\n"
                 + "    \"Primary mode (hashmap_blockentity) models standard Minecraft/Forge/Fabric LevelChunk.blockEntities ticking with packed BlockPos HashMap neighbor lookups.\",\n"
                 + "    \"Secondary mode (direct_ref_oop) caches direct BlockEntity[] neighbor references (zero HashMap.get or Long boxing) over contiguous node order and verifies identical checksum.\",\n"
                 + "    \"Top-level avg_us_per_tick, p95_us, bytes_allocated, and nodes_per_sec mirror hashmap_blockentity.\"\n"

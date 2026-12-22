@@ -41,8 +41,8 @@ export function ApiPage() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
-      const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT");
-      if (!typing && e.key === "/") {
+      const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
+      if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "/") {
         e.preventDefault();
         inputRef.current?.focus();
       }
@@ -51,8 +51,20 @@ export function ApiPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  useEffect(() => {
+    if (!pkgOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPkgOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pkgOpen]);
+
+  const trimmedQuery = query.trim();
+  const hasQuery = trimmedQuery.length > 0;
+
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = trimmedQuery.toLowerCase();
     return API_ITEMS.filter((item) => {
       if (pkg !== "all" && !q && item.pkg !== pkg) return false;
       if (kind !== "all" && item.kind !== kind) return false;
@@ -70,9 +82,10 @@ export function ApiPage() {
       }
       return false;
     });
-  }, [query, kind, pkg]);
+  }, [trimmedQuery, kind, pkg]);
 
   const activePkgMeta = API_PACKAGES.find((p) => p.pkg === pkg);
+  const activePkgLabel = hasQuery || pkg === "all" ? "All packages" : pkg;
   const visible = filtered.slice(0, 120);
 
   return (
@@ -96,12 +109,12 @@ export function ApiPage() {
             onChange={(e) => setQuery(e.target.value)}
             aria-label="Search API symbols"
           />
-          <span className="api-search-kbd">
+          <span className="api-search-kbd" aria-hidden="true">
             <Keycap>/</Keycap>
           </span>
         </div>
 
-        <div className="tabs" role="tablist" aria-label="Symbol kind">
+        <div className="tabs" role="tablist" aria-label="Filter by symbol kind">
           {KINDS.map((k) => (
             <button
               key={k.id}
@@ -125,21 +138,28 @@ export function ApiPage() {
             className="mobile-rail-toggle"
             aria-expanded={pkgOpen}
             aria-controls="api-pkg-nav"
+            aria-label={
+              hasQuery
+                ? "Package menu, searching all packages"
+                : `Package menu, selected ${activePkgLabel}`
+            }
             onClick={() => setPkgOpen((v) => !v)}
           >
             <span className="mobile-rail-left">
               <IconMenu size={15} />
               <span className="mobile-rail-group">Package</span>
               <span className="mobile-rail-sep" aria-hidden="true">/</span>
-              <span className="mobile-rail-cur mono">{pkg === "all" ? "All packages" : pkg}</span>
+              <span className="mobile-rail-cur mono">{activePkgLabel}</span>
             </span>
             <IconChevron size={13} className="mobile-rail-chev" />
           </button>
-          <div id="api-pkg-nav" className="api-pkg-list">
+          <div id="api-pkg-nav" className="api-pkg-list" role="group" aria-label="Filter by package">
             <button
               type="button"
               className="api-pkg-btn"
-              data-active={pkg === "all" && !query}
+              data-active={pkg === "all" && !hasQuery}
+              aria-pressed={pkg === "all" && !hasQuery}
+              aria-label={`All packages, ${API_ITEMS.length} symbols`}
               onClick={() => {
                 setPkg("all");
                 setQuery("");
@@ -149,27 +169,32 @@ export function ApiPage() {
               <span>All packages</span>
               <span className="mono tnum api-pkg-count">{API_ITEMS.length}</span>
             </button>
-            {API_PACKAGES.map((p) => (
-              <button
-                key={p.pkg}
-                type="button"
-                className="api-pkg-btn"
-                data-active={pkg === p.pkg && !query}
-                onClick={() => {
-                  setPkg(p.pkg);
-                  setQuery("");
-                  setPkgOpen(false);
-                }}
-              >
-                <span className="mono">{p.pkg}</span>
-                <span className="mono tnum api-pkg-count">{p.count}</span>
-              </button>
-            ))}
+            {API_PACKAGES.map((p) => {
+              const isSelected = pkg === p.pkg && !hasQuery;
+              return (
+                <button
+                  key={p.pkg}
+                  type="button"
+                  className="api-pkg-btn"
+                  data-active={isSelected}
+                  aria-pressed={isSelected}
+                  aria-label={`${p.pkg}, ${p.count} ${p.count === 1 ? "symbol" : "symbols"}`}
+                  onClick={() => {
+                    setPkg(p.pkg);
+                    setQuery("");
+                    setPkgOpen(false);
+                  }}
+                >
+                  <span className="mono">{p.pkg}</span>
+                  <span className="mono tnum api-pkg-count">{p.count}</span>
+                </button>
+              );
+            })}
           </div>
         </aside>
 
         <div className="api-cards">
-          {activePkgMeta && !query && (
+          {activePkgMeta && !hasQuery && (
             <div className="bench api-pkg-banner">
               <div>
                 <div className="api-pkg-banner-row">
@@ -178,7 +203,11 @@ export function ApiPage() {
                 </div>
                 <div className="api-pkg-banner-desc">{activePkgMeta.summary}</div>
               </div>
-              <span className="mono tnum api-pkg-count">{filtered.length} shown</span>
+              <span className="mono tnum api-pkg-count">
+                {visible.length < filtered.length
+                  ? `${visible.length} of ${filtered.length} shown`
+                  : `${filtered.length} shown`}
+              </span>
             </div>
           )}
 
@@ -186,16 +215,19 @@ export function ApiPage() {
             <div className="bench api-empty">No symbols match that filter.</div>
           ) : (
             visible.map((item) => {
-              const hasManyMethods = (item.methods?.length ?? 0) > 6;
+              const totalMethods = item.methods?.length ?? 0;
+              const hasManyMethods = totalMethods > 6;
               const isExpanded = expanded[item.id] ?? false;
+              const cardId = encodeURIComponent(item.id);
+              const methodsId = `${cardId}-methods`;
               const methods = item.methods
-                ? hasManyMethods && !isExpanded && !query
+                ? hasManyMethods && !isExpanded && !hasQuery
                   ? item.methods.slice(0, 6)
                   : item.methods
                 : undefined;
 
               return (
-                <section key={item.id} id={encodeURIComponent(item.id)} className="api-card">
+                <section key={item.id} id={cardId} className="api-card">
                   <div className="api-card-head">
                     <div className="api-card-sig">
                       {item.attrs.length > 0 && (
@@ -218,7 +250,7 @@ export function ApiPage() {
                   {item.doc && <p className="api-card-doc"><InlineDoc text={item.doc} /></p>}
 
                   {methods && methods.length > 0 && (
-                    <div className="api-members">
+                    <div id={methodsId} className="api-members">
                       {methods.map((m) => (
                         <div key={m.name} className="api-member">
                           <div className="api-member-sig">
@@ -228,16 +260,23 @@ export function ApiPage() {
                           {m.doc && <div className="api-member-doc"><InlineDoc text={m.doc} /></div>}
                         </div>
                       ))}
-                      {hasManyMethods && !query && (
+                      {hasManyMethods && !hasQuery && (
                         <div className="api-more-row">
                           <button
                             type="button"
                             className="whisper"
+                            aria-expanded={isExpanded}
+                            aria-controls={methodsId}
+                            aria-label={
+                              isExpanded
+                                ? `Show fewer methods for ${item.name}`
+                                : `Show all ${totalMethods} methods for ${item.name}`
+                            }
                             onClick={() => setExpanded((e) => ({ ...e, [item.id]: !isExpanded }))}
                           >
                             {isExpanded
                               ? "Show fewer methods"
-                              : `Show all ${item.methods?.length} methods`}
+                              : `Show all ${totalMethods} methods`}
                           </button>
                         </div>
                       )}

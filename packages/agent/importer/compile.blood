@@ -5,6 +5,9 @@ namespace importer
 // counted and never read or written into the resulting `.clot` image.
 
 priv const ATLAS_PNG_DEFLATE_LEVEL: u8 = 4u8
+// Cap each packed atlas page at 4096x4096 (16M pixels) so oversized `max_atlas_dim`
+// values never overflow `u32`/`u64` or emit PNGs beyond `image`'s 64M-pixel decode cap.
+priv const MAX_ATLAS_PAGE_DIM: u32 = 4096u32
 
 /// Compiled output produced by `compile_archive_to_clot`.
 pub struct ImportOutput {
@@ -373,7 +376,12 @@ priv fn pack_sprites_multipage(
     if n == 0u64 {
         return
     }
-    if max_atlas_dim == 0u32 {
+    let eff_max_dim: u32 = if max_atlas_dim > MAX_ATLAS_PAGE_DIM {
+        MAX_ATLAS_PAGE_DIM
+    } else {
+        max_atlas_dim
+    }
+    if eff_max_dim == 0u32 {
         let i: u64 = 0u64
         while i < n {
             overflow.push(specs[i].id.to_u64())
@@ -385,12 +393,12 @@ priv fn pack_sprites_multipage(
     // Fast path: fit everything into one page (retrying without padding/extrude for exact-fit edges).
     let used_padding: u32 = ATLAS_PADDING
     let used_extrude: u32 = ATLAS_EXTRUDE
-    let single_opt: Option<mesh.PackedAtlas> = match try_auto_pack(specs, ATLAS_PADDING, ATLAS_EXTRUDE, max_atlas_dim) {
+    let single_opt: Option<mesh.PackedAtlas> = match try_auto_pack(specs, ATLAS_PADDING, ATLAS_EXTRUDE, eff_max_dim) {
         .Some(p) => .Some(move p),
         .None => {
             used_padding = 0u32
             used_extrude = 0u32
-            try_auto_pack(specs, 0u32, 0u32, max_atlas_dim)
+            try_auto_pack(specs, 0u32, 0u32, eff_max_dim)
         },
     }
     match single_opt {
@@ -409,7 +417,7 @@ priv fn pack_sprites_multipage(
     let order: Vec<u64> = sort_spec_indices_desc(specs)
     let placed: Vec<bool> = Vec.filled<bool>(n, false)
     let remaining: u64 = n
-    let max64: u64 = max_atlas_dim.to_u64()
+    let max64: u64 = eff_max_dim.to_u64()
     let ext2: u64 = ATLAS_EXTRUDE.to_u64() * 2u64
 
     let oi: u64 = 0u64
@@ -438,7 +446,7 @@ priv fn pack_sprites_multipage(
             pad = 0u32
             ext = 0u32
         }
-        let bin: mesh.MaxRectsBin = match try_new_maxrects(max_atlas_dim, max_atlas_dim, pad, ext) {
+        let bin: mesh.MaxRectsBin = match try_new_maxrects(eff_max_dim, eff_max_dim, pad, ext) {
             .Some(b) => move b,
             .None => {
                 placed[seed_oi] = true
@@ -471,11 +479,11 @@ priv fn pack_sprites_multipage(
             overflow.push(seed.id.to_u64())
             continue
         }
-        let shrunk: mesh.PackedAtlas = match try_auto_pack(page_specs.view_of(), pad, ext, max_atlas_dim) {
+        let shrunk: mesh.PackedAtlas = match try_auto_pack(page_specs.view_of(), pad, ext, eff_max_dim) {
             .Some(p) => move p,
             .None => mesh.PackedAtlas {
-                width: max_atlas_dim,
-                height: max_atlas_dim,
+                width: eff_max_dim,
+                height: eff_max_dim,
                 rects: move page_rects,
             },
         }
@@ -700,13 +708,17 @@ pub fn compile_archive_to_clot(
                     match try_slice_to_str(data.view_of()) {
                         .None => report.warnings.push(concat_two("skipped non-UTF-8 lang: ", canon)),
                         .Some(src) => {
-                            let part_bytes: Vec<u8> = if is_en_json {
-                                text.parse_mc_lang_json(src).finish()
+                            if is_en_json && !is_valid_json_object(data.view_of()) {
+                                report.warnings.push(concat_two("skipped malformed lang: ", canon))
                             } else {
-                                text.parse_mc_lang_17(src).finish()
+                                let part_bytes: Vec<u8> = if is_en_json {
+                                    text.parse_mc_lang_json(src).finish()
+                                } else {
+                                    text.parse_mc_lang_17(src).finish()
+                                }
+                                let added: u32 = merge_mloc_into(mut locale, part_bytes.view_of())
+                                locale_entries_merged += added.to_u64()
                             }
-                            let added: u32 = merge_mloc_into(mut locale, part_bytes.view_of())
-                            locale_entries_merged += added.to_u64()
                         },
                     }
                 }

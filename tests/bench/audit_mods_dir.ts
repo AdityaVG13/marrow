@@ -11,19 +11,26 @@
  *   bun tests/bench/audit_mods_dir.ts [--dir <label>=<path> | <path>]... [--all-prism] [--recursive] [--out <jsonPath>]
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { inflateRawSync } from "node:zlib";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const DEFAULT_OUT = join(import.meta.dir, "receipts", "legacy_tax_audit.json");
 const DEFAULT_PRISM = process.env.PRISM_ROOT
   ? resolve(process.env.PRISM_ROOT)
-  : join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "PrismLauncher");
+  : process.platform === "win32"
+    ? join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "PrismLauncher")
+    : process.platform === "darwin"
+      ? join(homedir(), "Library", "Application Support", "PrismLauncher")
+      : join(homedir(), ".local", "share", "PrismLauncher");
 
 const MAX_INFLATE_BYTES = 4 * 1024 * 1024;
+const MAX_WALK_DEPTH = 32;
 const td = new TextDecoder("utf-8", { fatal: false });
+
+class CliError extends Error {}
 
 interface TargetDir {
   label: string;
@@ -38,7 +45,51 @@ interface CliArgs {
   outPath: string;
 }
 
-function parseArgs(argv: string[]): CliArgs {
+function nextArg(argv: string[], index: number, flag: string): string {
+  const val = argv[index + 1];
+  if (val === undefined) throw new CliError(`Missing value for ${flag}`);
+  if (val.includes("\0")) throw new CliError(`NUL byte not allowed in ${flag}`);
+  return val;
+}
+
+function formatPortableRef(p: string): string {
+  const abs = resolve(p);
+  const relRepo = relative(REPO_ROOT, abs);
+  if (relRepo !== "" && relRepo !== ".." && !relRepo.startsWith(`..${sep}`) && !isAbsolute(relRepo)) {
+    return relRepo.replace(/\\/g, "/");
+  }
+  const relHome = relative(homedir(), abs);
+  if (relHome !== "" && relHome !== ".." && !relHome.startsWith(`..${sep}`) && !isAbsolute(relHome)) {
+    return `~/${relHome.replace(/\\/g, "/")}`;
+  }
+  return basename(abs) || abs.replace(/\\/g, "/");
+}
+
+function parseDirTarget(val: string): TargetDir {
+  if (!val.trim()) throw new CliError("--dir value must not be empty");
+  const eq = val.indexOf("=");
+  const prefix = eq > 0 ? val.slice(0, eq) : "";
+  if (eq > 0 && !prefix.includes("\\") && !prefix.includes("/") && !prefix.includes(":")) {
+    const rawDir = val.slice(eq + 1);
+    if (!rawDir.trim()) throw new CliError(`Missing directory path after '=' in --dir ${val}`);
+    const dir = resolve(rawDir);
+    return { label: prefix, dir, sourceRef: prefix };
+  }
+  const dir = resolve(val);
+  return {
+    label: basename(resolve(dir, "..")) || basename(dir),
+    dir,
+    sourceRef: formatPortableRef(dir),
+  };
+}
+
+function printUsage(): void {
+  console.log(
+    "Usage: bun tests/bench/audit_mods_dir.ts [--dir <label>=<path> | <path>]... [--all-prism] [--recursive] [--out <jsonPath>]"
+  );
+}
+
+function parseArgs(argv: string[]): CliArgs | null {
   const targets: TargetDir[] = [];
   let allPrism = false;
   let recursive = false;
@@ -46,23 +97,21 @@ function parseArgs(argv: string[]): CliArgs {
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--dir" && argv[i + 1]) {
-      const val = argv[++i];
-      const eq = val.indexOf("=");
-      if (eq > 0 && !val.slice(0, eq).includes("\\") && !val.slice(0, eq).includes("/")) {
-        const label = val.slice(0, eq);
-        const dir = resolve(val.slice(eq + 1));
-        targets.push({ label, dir, sourceRef: label });
-      } else {
-        const dir = resolve(val);
-        targets.push({ label: basename(resolve(dir, "..")) || basename(dir), dir, sourceRef: dir });
-      }
+    if (a === "-h" || a === "--help") {
+      printUsage();
+      return null;
+    } else if (a === "--dir") {
+      targets.push(parseDirTarget(nextArg(argv, i++, a)));
     } else if (a === "--all-prism") {
       allPrism = true;
     } else if (a === "--recursive") {
       recursive = true;
-    } else if (a === "--out" && argv[i + 1]) {
-      outPath = resolve(argv[++i]);
+    } else if (a === "--out") {
+      const raw = nextArg(argv, i++, a);
+      if (!raw.trim()) throw new CliError("--out path must not be empty");
+      outPath = resolve(raw);
+    } else {
+      throw new CliError(`Unknown argument: ${a}`);
     }
   }
   return { targets, allPrism, recursive, outPath };
@@ -147,14 +196,30 @@ function parseZipEntries(buf: Uint8Array): { entries: ZipEntry[]; error?: string
     dv.getUint32(eocdOff - 20, true) === 0x07064b50
   ) {
     const z64Off = readU64(dv, eocdOff - 12);
-    if (z64Off + 56 <= len && dv.getUint32(z64Off, true) === 0x06064b50) {
+    if (
+      Number.isSafeInteger(z64Off) &&
+      z64Off >= 0 &&
+      z64Off <= len - 56 &&
+      dv.getUint32(z64Off, true) === 0x06064b50
+    ) {
       totalEntries = readU64(dv, z64Off + 32);
       cdSize = readU64(dv, z64Off + 40);
       cdOffset = readU64(dv, z64Off + 48);
     }
   }
 
-  if (cdOffset + cdSize > len) return { entries: [], error: "central_dir_out_of_bounds" };
+  if (
+    !Number.isSafeInteger(totalEntries) ||
+    !Number.isSafeInteger(cdOffset) ||
+    !Number.isSafeInteger(cdSize) ||
+    totalEntries < 0 ||
+    cdOffset < 0 ||
+    cdSize < 0 ||
+    cdOffset > len ||
+    cdSize > len - cdOffset
+  ) {
+    return { entries: [], error: "central_dir_out_of_bounds" };
+  }
 
   const entries: ZipEntry[] = [];
   let pos = cdOffset;
@@ -172,6 +237,10 @@ function parseZipEntries(buf: Uint8Array): { entries: ZipEntry[]; error?: string
     let localOff = dv.getUint32(pos + 42, true);
 
     const nameStart = pos + 46;
+    const nextPos = nameStart + nameLen + extraLen + commentLen;
+    if (nextPos > cdEnd) {
+      return { entries, error: `truncated_cd_entry_at_${pos}` };
+    }
     const name = td.decode(buf.subarray(nameStart, nameStart + nameLen));
 
     // Parse ZIP64 extra field (tag 0x0001) if needed
@@ -181,6 +250,7 @@ function parseZipEntries(buf: Uint8Array): { entries: ZipEntry[]; error?: string
       while (ex + 4 <= exEnd) {
         const tag = dv.getUint16(ex, true);
         const sz = dv.getUint16(ex + 2, true);
+        if (sz > exEnd - (ex + 4)) break;
         let cur = ex + 4;
         if (tag === 0x0001) {
           if (uncompSize === 0xffffffff && cur + 8 <= ex + 4 + sz) {
@@ -208,28 +278,36 @@ function parseZipEntries(buf: Uint8Array): { entries: ZipEntry[]; error?: string
       uncompressedSize: uncompSize,
       localHeaderOffset: localOff,
     });
-    pos = nameStart + nameLen + extraLen + commentLen;
+    pos = nextPos;
   }
 
   return { entries };
 }
 
 function readZipEntryBytes(buf: Uint8Array, entry: ZipEntry): Uint8Array | null {
-  if (entry.uncompressedSize > MAX_INFLATE_BYTES) return null;
+  if (
+    !Number.isSafeInteger(entry.uncompressedSize) ||
+    !Number.isSafeInteger(entry.compressedSize) ||
+    !Number.isSafeInteger(entry.localHeaderOffset) ||
+    entry.uncompressedSize < 0 ||
+    entry.compressedSize < 0 ||
+    entry.uncompressedSize > MAX_INFLATE_BYTES
+  ) {
+    return null;
+  }
   const off = entry.localHeaderOffset;
-  if (off + 30 > buf.byteLength) return null;
+  if (off < 0 || off > buf.byteLength - 30) return null;
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   if (dv.getUint32(off, true) !== 0x04034b50) return null;
   const nameLen = dv.getUint16(off + 26, true);
   const extraLen = dv.getUint16(off + 28, true);
   const dataStart = off + 30 + nameLen + extraLen;
-  const dataEnd = dataStart + entry.compressedSize;
-  if (dataEnd > buf.byteLength) return null;
-  const slice = buf.subarray(dataStart, dataEnd);
-  if (entry.method === 0) return slice;
+  if (dataStart > buf.byteLength || entry.compressedSize > buf.byteLength - dataStart) return null;
+  const slice = buf.subarray(dataStart, dataStart + entry.compressedSize);
+  if (entry.method === 0) return slice.byteLength <= MAX_INFLATE_BYTES ? slice : null;
   if (entry.method === 8) {
     try {
-      const out = inflateRawSync(slice);
+      const out = inflateRawSync(slice, { maxOutputLength: MAX_INFLATE_BYTES });
       return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
     } catch {
       return null;
@@ -302,11 +380,21 @@ function parseTomlMods(text: string): { modId: string | null; version: string | 
 
 function auditJar(filePath: string) {
   const fileName = basename(filePath);
-  const jarBytes = statSync(filePath).size;
-  const raw = readFileSync(filePath);
-  const buf = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  let jarBytes = 0;
+  let buf: Uint8Array = new Uint8Array(0);
+  let readError: string | undefined;
+  try {
+    jarBytes = statSync(filePath).size;
+    const raw = readFileSync(filePath);
+    buf = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    readError = code ? `read_failed:${code}` : "read_failed";
+  }
 
-  const { entries, error } = parseZipEntries(buf);
+  const { entries, error } = readError
+    ? { entries: [] as ZipEntry[], error: readError }
+    : parseZipEntries(buf);
   const byName = new Map<string, ZipEntry>();
   for (const e of entries) byName.set(e.name, e);
 
@@ -563,6 +651,7 @@ function collectJars(dir: string, recursive: boolean): { jars: string[]; disable
   const jars: string[] = [];
   let disabled = 0;
   function walk(cur: string, depth: number) {
+    if (depth > MAX_WALK_DEPTH) return;
     for (const ent of readdirSync(cur, { withFileTypes: true })) {
       const fp = join(cur, ent.name);
       if (ent.isDirectory() && recursive) {
@@ -580,7 +669,13 @@ function collectJars(dir: string, recursive: boolean): { jars: string[]; disable
 }
 
 function auditDirectory(target: TargetDir, recursive: boolean) {
-  if (!existsSync(target.dir)) {
+  let isDir = false;
+  try {
+    isDir = statSync(target.dir).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) {
     return { label: target.label, source_ref: target.sourceRef, present: false };
   }
   const t0 = performance.now();
@@ -659,6 +754,7 @@ function fmtMiB(b: number): string {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (!args) return;
   const targets = args.targets.length > 0 ? args.targets : defaultPrismTargets(args.allPrism);
 
   const audits = targets.map((t) => auditDirectory(t, args.recursive));
@@ -677,6 +773,7 @@ async function main() {
     audits,
   };
 
+  mkdirSync(dirname(args.outPath), { recursive: true });
   await Bun.write(args.outPath, JSON.stringify(receipt, null, 2) + "\n");
   console.log(`[audit_mods_dir] wrote ${relative(REPO_ROOT, args.outPath).replace(/\\/g, "/")}`);
   for (const a of audits) {
@@ -695,6 +792,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("[audit_mods_dir] ERROR:", err);
-  process.exit(1);
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`[audit_mods_dir] ERROR: ${msg}`);
+  process.exit(err instanceof CliError ? 2 : 1);
 });

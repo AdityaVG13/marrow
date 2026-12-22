@@ -965,7 +965,7 @@ marrow drive logs --since 0`,
       { type: "h2", id: "code", text: "2. Write the height curve and ore check" },
       {
         type: "p",
-        text: "Seed `noise.Xoroshiro128pp` from `marrow.Sim.seed()` for terrain. Evaluate a flat `DensityGraph` with a caller-owned scratch array for 3D ore pockets, with zero heap allocations per chunk.",
+        text: "Seed `noise.Xoroshiro128pp` from `marrow.World.seed()` for terrain. Evaluate a flat `DensityGraph` with a caller-owned scratch array for 3D ore pockets, with zero heap allocations per chunk.",
       },
       {
         type: "code",
@@ -973,7 +973,7 @@ marrow drive logs --since 0`,
         label: "ember/worldgen.blood",
         code: `namespace ember
 
-/// Numeric block ID emitted for Emberite ore inside \`marrow.Sim.emit_ore\`.
+/// Numeric block ID emitted for Emberite ore inside \`marrow.World.emit_ore\`.
 pub const BLOCK_EMBERITE_ORE: u16 = 401u16
 /// Density threshold (lower = larger, more frequent veins).
 pub const VEIN_THRESHOLD: f64 = 0.62f64

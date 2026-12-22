@@ -11,14 +11,21 @@
  * Verifies topological solvability (Kahn's algorithm) and exact DAG depth before exiting.
  *
  * Usage:
- *   bun tests/bench/gen_200_mods.ts --out <dir> [--count 200] [--seed 20261222] [--dep-format dep|spec|string] [--clean]
+ *   bun tests/bench/gen_200_mods.ts --out <dir> [--count 200] [--seed 0x6D6172726F77] [--dep-format dep|spec|string] [--clean]
  */
 
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+
+const REPO_ROOT = resolve(import.meta.dir, "..", "..");
+// Canonical Marrow 64-bit seed: ASCII "marrow" (0x6D6172726F77 = 120265299357559).
+const CANONICAL_SEED = 0x6d6172726f77;
 
 type Category = "content_recipe" | "active_tick" | "hud_render" | "lazy_conditional";
 type DepFormat = "spec" | "dep" | "string";
+
+class CliError extends Error {}
 
 interface CliArgs {
   outDir: string;
@@ -28,33 +35,125 @@ interface CliArgs {
   clean: boolean;
 }
 
-function parseArgs(argv: string[]): CliArgs {
+function nextArg(argv: string[], index: number, flag: string): string {
+  const val = argv[index + 1];
+  if (val === undefined) throw new CliError(`Missing value for ${flag}`);
+  if (val.includes("\0")) throw new CliError(`NUL byte not allowed in ${flag}`);
+  return val;
+}
+
+function parseSeed(raw: string): number {
+  const cleaned = raw.trim().replace(/_/g, "");
+  let parsed: number;
+  if (/^0x[0-9a-f]+$/i.test(cleaned)) {
+    parsed = Number.parseInt(cleaned.slice(2), 16);
+  } else if (/^\d+$/.test(cleaned)) {
+    parsed = Number.parseInt(cleaned, 10);
+  } else {
+    throw new CliError(`Invalid --seed value: ${raw}`);
+  }
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new CliError(`Seed out of safe integer range [0, ${Number.MAX_SAFE_INTEGER}]: ${raw}`);
+  }
+  return parsed;
+}
+
+function formatSeedHex(seed: number): string {
+  return `0x${seed.toString(16).toUpperCase()}`;
+}
+
+function foldSeed32(seed: number): number {
+  return (Math.floor(seed / 0x100000000) ^ seed) >>> 0;
+}
+
+function cmpAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function normalizeForCompare(p: string): string {
+  const resolved = resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isSameOrAncestor(candidate: string, target: string): boolean {
+  const c = normalizeForCompare(candidate);
+  const t = normalizeForCompare(target);
+  if (c === t) return true;
+  const rel = relative(c, t);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function assertSafeCleanTarget(outDir: string): void {
+  const resolved = resolve(outDir);
+  if (parse(resolved).root === resolved) {
+    throw new CliError(`Refusing --clean on filesystem root: ${resolved}`);
+  }
+  if (normalizeForCompare(resolved) === normalizeForCompare(tmpdir())) {
+    throw new CliError(`Refusing --clean on system temp directory: ${resolved}`);
+  }
+  const protectedDirs = [
+    { label: "home directory", path: homedir() },
+    { label: "repository root", path: REPO_ROOT },
+    { label: "current working directory", path: process.cwd() },
+  ];
+  for (const entry of protectedDirs) {
+    if (isSameOrAncestor(resolved, entry.path)) {
+      throw new CliError(`Refusing --clean on ${entry.label} or its ancestor: ${resolved}`);
+    }
+  }
+}
+
+function printUsage(): void {
+  console.log(
+    "Usage: bun tests/bench/gen_200_mods.ts --out <dir> [--count 200] [--seed 0x6D6172726F77] [--dep-format dep|spec|string] [--clean]"
+  );
+}
+
+function parseArgs(argv: string[]): CliArgs | null {
   let outDir = "";
   let count = 200;
-  let seed = 20261222;
+  let seed = CANONICAL_SEED;
   let depFormat: DepFormat = "dep";
   let clean = false;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--out" && argv[i + 1]) outDir = resolve(argv[++i]);
-    else if (a === "--count" && argv[i + 1]) count = Math.max(1, Number.parseInt(argv[++i], 10) || 200);
-    else if (a === "--seed" && argv[i + 1]) seed = Number.parseInt(argv[++i], 10) >>> 0;
-    else if (a === "--dep-format" && argv[i + 1]) {
-      const f = argv[++i];
+    if (a === "-h" || a === "--help") {
+      printUsage();
+      return null;
+    } else if (a === "--out") {
+      const raw = nextArg(argv, i++, a);
+      if (!raw.trim()) throw new CliError("--out path must not be empty");
+      outDir = resolve(raw);
+    } else if (a === "--count") {
+      const raw = nextArg(argv, i++, a).trim();
+      if (!/^\d+$/.test(raw)) throw new CliError(`Invalid --count value: ${raw}`);
+      const parsed = Number.parseInt(raw, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 1) {
+        throw new CliError(`--count must be >= 1: ${raw}`);
+      }
+      count = parsed;
+    } else if (a === "--seed") {
+      seed = parseSeed(nextArg(argv, i++, a));
+    } else if (a === "--dep-format") {
+      const f = nextArg(argv, i++, a);
       if (f === "spec" || f === "dep" || f === "string") depFormat = f;
-    } else if (a === "--clean") clean = true;
+      else throw new CliError(`Invalid --dep-format value (expected dep|spec|string): ${f}`);
+    } else if (a === "--clean") {
+      clean = true;
+    } else {
+      throw new CliError(`Unknown argument: ${a}`);
+    }
   }
   if (!outDir) {
-    console.error("ERROR: --out <dir> is required.");
-    process.exit(2);
+    throw new CliError("--out <dir> is required.");
   }
   return { outDir, count, seed, depFormat, clean };
 }
 
-// Deterministic Mulberry32 PRNG
+// Deterministic Mulberry32 PRNG (folds full 53-bit safe seed into 32-bit state; identity for u32)
 function makeRng(seed: number) {
-  let s = seed >>> 0;
+  let s = foldSeed32(seed);
   return () => {
     s = (s + 0x6d2b79f5) >>> 0;
     let t = Math.imul(s ^ (s >>> 15), 1 | s);
@@ -205,7 +304,7 @@ function kahnTopoVerify(mods: SynthMod[]): { order: string[]; maxDepth: number }
   // Deterministic lex-smallest Kahn queue
   const ready: number[] = [];
   for (let i = 0; i < mods.length; i++) if (indeg[i] === 0) ready.push(i);
-  ready.sort((a, b) => mods[a].id.localeCompare(mods[b].id));
+  ready.sort((a, b) => cmpAscii(mods[a].id, mods[b].id));
 
   const depth = new Int32Array(mods.length);
   depth.fill(1);
@@ -223,7 +322,7 @@ function kahnTopoVerify(mods: SynthMod[]): { order: string[]; maxDepth: number }
         let hi = ready.length;
         while (lo < hi) {
           const mid = (lo + hi) >>> 1;
-          if (mods[ready[mid]].id.localeCompare(mods[v].id) < 0) lo = mid + 1;
+          if (cmpAscii(mods[ready[mid]].id, mods[v].id) < 0) lo = mid + 1;
           else hi = mid;
         }
         ready.splice(lo, 0, v);
@@ -241,9 +340,11 @@ function kahnTopoVerify(mods: SynthMod[]): { order: string[]; maxDepth: number }
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (!args) return;
   const rng = makeRng(args.seed);
 
   if (args.clean) {
+    assertSafeCleanTarget(args.outDir);
     rmSync(args.outDir, { recursive: true, force: true });
   }
   mkdirSync(join(args.outDir, "mods"), { recursive: true });
@@ -363,7 +464,7 @@ function main() {
 
     const depIds = Array.from(chosen)
       .map((idx) => mods[idx])
-      .sort((a, b) => a.id.localeCompare(b.id));
+      .sort((a, b) => cmpAscii(a.id, b.id));
     m.deps = depIds.map((d) => ({ id: d.id, req: `^0.1.0` }));
     totalEdges += m.deps.length;
   }
@@ -437,6 +538,7 @@ function main() {
     schema_version: "marrow.synth_pack/1",
     generated_at: new Date().toISOString(),
     seed: args.seed,
+    seed_hex: formatSeedHex(args.seed),
     dep_format: args.depFormat,
     mod_count: mods.length,
     category_counts: counts,
@@ -461,4 +563,10 @@ function main() {
   );
 }
 
-main();
+try {
+  main();
+} catch (err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`[gen_200_mods] ERROR: ${msg}`);
+  process.exit(err instanceof CliError ? 2 : 1);
+}

@@ -124,14 +124,16 @@ ${arms}
 
           <div className="pg-sect-body">
             <div className="clot-map" role="tablist" aria-label=".clot sections">
-              <div className="clot-seg is-header" style={{ width: "2.2%" }} title="Header 64 B + Directory 256 B" />
+              <div className="clot-seg is-header" style={{ width: "2.2%" }} title="Header 64 B + Directory 256 B" aria-hidden="true" />
               {CLOT_SECTIONS.map((s) => (
                 <button
                   key={s.id}
+                  id={`clot-tab-${s.id}`}
                   type="button"
                   role="tab"
                   className="clot-seg"
                   aria-selected={sectId === s.id}
+                  aria-controls={`clot-panel-${s.id}`}
                   data-active={sectId === s.id}
                   style={{ flexGrow: Math.max(12, Math.sqrt(s.bytes)) }}
                   title={`${s.name} (${(s.bytes / 1024).toFixed(1)} KiB)`}
@@ -141,12 +143,13 @@ ${arms}
               ))}
             </div>
 
-            <div className="whispers">
+            <div className="whispers" role="group" aria-label=".clot section shortcuts">
               {CLOT_SECTIONS.map((s) => (
                 <button
                   key={s.id}
                   type="button"
                   className="whisper mono"
+                  aria-pressed={sectId === s.id}
                   data-active={sectId === s.id}
                   onClick={() => setSectId(s.id)}
                 >
@@ -161,6 +164,9 @@ ${arms}
                 return (
                   <div
                     key={s.id}
+                    id={`clot-panel-${s.id}`}
+                    role="tabpanel"
+                    aria-labelledby={`clot-tab-${s.id}`}
                     className={`pg-sect-detail ${isCur ? "" : "is-hidden"}`}
                     aria-hidden={!isCur || undefined}
                   >
@@ -171,7 +177,7 @@ ${arms}
                         <StatusTag tone="ink">{s.elems}</StatusTag>
                       </div>
                       <span className="mono tnum pg-bar-meta">
-                        {s.bytes.toLocaleString()} B ({((s.bytes / totalBytes) * 100).toFixed(1)}%)
+                        {s.bytes.toLocaleString("en-US")} B ({((s.bytes / totalBytes) * 100).toFixed(1)}%)
                       </span>
                     </div>
                     <ShareBar pct={(s.bytes / totalBytes) * 100} />
@@ -204,7 +210,7 @@ ${arms}
             <div className="pg-editor-left">
               <div className="code-bar">
                 <span className="code-lang">marrow.blood</span>
-                <button type="button" className="whisper" onClick={() => setManifest(INITIAL_MANIFEST)}>
+                <button type="button" className="whisper" aria-label="Reset manifest to default" onClick={() => setManifest(INITIAL_MANIFEST)}>
                   Reset
                 </button>
               </div>
@@ -217,18 +223,22 @@ ${arms}
               />
               <div className="pg-hooks">
                 <div className="pg-hooks-lbl">Subscribed hooks</div>
-                <div className="whispers">
-                  {HOOK_DEFS.map((h) => (
-                    <button
-                      key={h.id}
-                      type="button"
-                      className="whisper"
-                      data-active={hooks.includes(h.id)}
-                      onClick={() => toggleHook(h.id)}
-                    >
-                      {h.label}
-                    </button>
-                  ))}
+                <div className="whispers" role="group" aria-label="Subscribed hooks">
+                  {HOOK_DEFS.map((h) => {
+                    const isActive = hooks.includes(h.id);
+                    return (
+                      <button
+                        key={h.id}
+                        type="button"
+                        className="whisper"
+                        aria-pressed={isActive}
+                        data-active={isActive}
+                        onClick={() => toggleHook(h.id)}
+                      >
+                        {h.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>

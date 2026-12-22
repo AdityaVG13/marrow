@@ -140,8 +140,32 @@ priv fn serialize_mloc_as_lang(raw: [u8], is_json: bool) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv fn json_within_depth(body: [u8], max_depth: u64) -> bool {
+    if max_depth == 0u64 {
+        return false
+    }
+    let start: u64 = std.json.skip_ws(body, 0u64)
+    if start >= body.len() {
+        return false
+    }
+    let base_depth: u64 = if max_depth < std.json.MAX_DEPTH {
+        std.json.MAX_DEPTH - max_depth
+    } else {
+        0u64
+    }
+    try {
+        std.json.check_depth_at(body, start, base_depth)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
 priv fn is_valid_json_object(raw: [u8]) -> bool {
     let body: [u8] = strip_utf8_bom(raw)
+    if !std.bytes.is_valid_utf8(body) || !json_within_depth(body, MAX_JSON_MERGE_DEPTH) {
+        return false
+    }
     let c: std.json.Cursor = std.json.Cursor.new(body)
     let kind: std.json.Kind = try {
         c.kind()?
@@ -152,8 +176,8 @@ priv fn is_valid_json_object(raw: [u8]) -> bool {
         return false
     }
     try {
-        let _r: [u8] = c.raw()?
-        true
+        c.skip_value()?
+        c.at_end()
     } catch {
         std.json.Bad { .. } => false,
     }
@@ -240,13 +264,16 @@ priv fn kv_set(mut keys: Vec<str>, mut hashes: Vec<u64>, mut vals: Vec<str>, mov
 }
 
 priv fn canonicalize_json(cur: std.json.Cursor, depth: u64, mut out: std.bytes.Bytes) -> bool {
-    if depth >= MAX_JSON_MERGE_DEPTH {
+    if depth > MAX_JSON_MERGE_DEPTH {
         return false
     }
     let kind: std.json.Kind = try {
         cur.kind()?
     } catch {
         std.json.Bad { .. } => return false,
+    }
+    if ((kind is .Array) || (kind is .Object)) && depth >= MAX_JSON_MERGE_DEPTH {
+        return false
     }
     match kind {
         .Null => {
@@ -362,6 +389,9 @@ priv fn push_unique_str(mut items: Vec<str>, mut hashes: Vec<u64>, move val: str
 }
 
 priv fn collect_array_canon(cur: std.json.Cursor, depth: u64, mut items: Vec<str>, mut hashes: Vec<u64>) -> bool {
+    if depth >= MAX_JSON_MERGE_DEPTH {
+        return false
+    }
     let it: std.json.Cursor = cur
     loop {
         let el_opt: Option<std.json.Cursor> = try {
@@ -468,8 +498,8 @@ priv fn merge_json_value_additive(old_raw: str, new_raw: str, depth: u64) -> str
                         return new_raw.clone()
                     }
                     let vs: str = bytes_to_str_lossy(vb)
-                    if std.bytes.eq(k, "replace") && std.bytes.eq(vs, "true") {
-                        has_replace_true = true
+                    if std.bytes.eq(k, "replace") {
+                        has_replace_true = std.bytes.eq(vs, "true")
                     }
                     kv_set(mut new_keys, mut new_hashes, mut new_vals, move k, move vs)
                 },
@@ -555,6 +585,11 @@ priv fn merge_tag_or_datamap_json(
     let fi: u64 = 0u64
     while fi < files.len() {
         let body: [u8] = strip_utf8_bom(files[fi].view_of())
+        if !std.bytes.is_valid_utf8(body) || !json_within_depth(body, MAX_JSON_MERGE_DEPTH) {
+            warnings.push(concat_two("skipped malformed duplicate JSON: ", paths[fi]))
+            fi += 1u64
+            continue
+        }
         let root: std.json.Cursor = std.json.Cursor.new(body)
         let root_ok: bool = try {
             root.kind()? is .Object
@@ -612,8 +647,10 @@ priv fn merge_tag_or_datamap_json(
                             let rk: std.json.Kind = f.value.kind()?
                             if rk is .Bool {
                                 file_replace = f.value.as_bool()?
+                                true
+                            } else {
+                                false
                             }
-                            true
                         } catch {
                             std.json.Bad { .. } => false,
                         }
@@ -622,6 +659,13 @@ priv fn merge_tag_or_datamap_json(
                             break
                         }
                     } else if std.bytes.eq(k, "values") {
+                        f_arr_items.clear()
+                        f_arr_hashes.clear()
+                        f_obj_keys.clear()
+                        f_obj_hashes.clear()
+                        f_obj_vals.clear()
+                        f_has_arr = false
+                        f_has_obj = false
                         let vk_opt: Option<std.json.Kind> = try {
                             .Some(f.value.kind()?)
                         } catch {
@@ -700,6 +744,9 @@ priv fn merge_tag_or_datamap_json(
             }
         }
 
+        if file_ok && !it.at_end() {
+            file_ok = false
+        }
         if !file_ok {
             warnings.push(concat_two("skipped malformed duplicate JSON: ", paths[fi]))
             fi += 1u64
@@ -713,6 +760,11 @@ priv fn merge_tag_or_datamap_json(
             obj_keys.clear()
             obj_hashes.clear()
             obj_vals.clear()
+            extra_keys.clear()
+            extra_hashes.clear()
+            extra_vals.clear()
+            saw_arr = false
+            saw_obj = false
             out_replace = true
         }
         if f_has_arr {
@@ -733,7 +785,7 @@ priv fn merge_tag_or_datamap_json(
                 match kv_find(obj_keys.view_of(), obj_hashes.view_of(), ek, eh) {
                     .Some(idx) => {
                         if is_data_map {
-                            let merged_ov: str = merge_json_value_additive(obj_vals[idx], f_obj_vals[oi], 0u64)
+                            let merged_ov: str = merge_json_value_additive(obj_vals[idx], f_obj_vals[oi], 2u64)
                             obj_vals[idx] = move merged_ov
                         } else {
                             obj_vals[idx] = f_obj_vals[oi].clone()
@@ -754,7 +806,7 @@ priv fn merge_tag_or_datamap_json(
             let xh: u64 = f_extra_hashes[xi]
             match kv_find(extra_keys.view_of(), extra_hashes.view_of(), xk, xh) {
                 .Some(idx) => {
-                    let merged_xv: str = merge_json_value_additive(extra_vals[idx], f_extra_vals[xi], 0u64)
+                    let merged_xv: str = merge_json_value_additive(extra_vals[idx], f_extra_vals[xi], 1u64)
                     extra_vals[idx] = move merged_xv
                 },
                 .None => {

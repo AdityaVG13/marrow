@@ -10,15 +10,23 @@
  *   bun tests/bench/extract_baselines.ts [--out <receiptsDir>] [--prism <prismRoot>] [--preserve-marrow]
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const DEFAULT_OUT = join(import.meta.dir, "receipts");
+// Canonical Marrow 64-bit seed: ASCII "marrow" (0x6D6172726F77 = 120265299357559).
+const CANONICAL_SEED = 0x6d6172726f77;
 const DEFAULT_PRISM = process.env.PRISM_ROOT
   ? resolve(process.env.PRISM_ROOT)
-  : join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "PrismLauncher");
+  : process.platform === "win32"
+    ? join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "PrismLauncher")
+    : process.platform === "darwin"
+      ? join(homedir(), "Library", "Application Support", "PrismLauncher")
+      : join(homedir(), ".local", "share", "PrismLauncher");
+
+class CliError extends Error {}
 
 interface CliArgs {
   outDir: string;
@@ -26,15 +34,38 @@ interface CliArgs {
   preserveMarrow: boolean;
 }
 
-function parseArgs(argv: string[]): CliArgs {
+function nextArg(argv: string[], index: number, flag: string): string {
+  const val = argv[index + 1];
+  if (val === undefined) throw new CliError(`Missing value for ${flag}`);
+  if (val.includes("\0")) throw new CliError(`NUL byte not allowed in ${flag}`);
+  if (!val.trim()) throw new CliError(`${flag} value must not be empty`);
+  return val;
+}
+
+function printUsage(): void {
+  console.log(
+    "Usage: bun tests/bench/extract_baselines.ts [--out <receiptsDir>] [--prism <prismRoot>] [--preserve-marrow]"
+  );
+}
+
+function parseArgs(argv: string[]): CliArgs | null {
   let outDir = DEFAULT_OUT;
   let prismRoot = DEFAULT_PRISM;
   let preserveMarrow = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--out" && argv[i + 1]) outDir = resolve(argv[++i]);
-    else if (a === "--prism" && argv[i + 1]) prismRoot = resolve(argv[++i]);
-    else if (a === "--preserve-marrow") preserveMarrow = true;
+    if (a === "-h" || a === "--help") {
+      printUsage();
+      return null;
+    } else if (a === "--out") {
+      outDir = resolve(nextArg(argv, i++, a));
+    } else if (a === "--prism") {
+      prismRoot = resolve(nextArg(argv, i++, a));
+    } else if (a === "--preserve-marrow") {
+      preserveMarrow = true;
+    } else {
+      throw new CliError(`Unknown argument: ${a}`);
+    }
   }
   return { outDir, prismRoot, preserveMarrow };
 }
@@ -53,13 +84,64 @@ function safeStatSize(p: string): number | null {
   }
 }
 
+function isRecord(v: unknown): v is Record<string, any> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isPathInside(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function readTextIfExists(p: string): string | null {
+  if (!existsSync(p)) return null;
+  try {
+    return readFileSync(p, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function safeSha256(absPath: string): string | null {
+  try {
+    const data = readFileSync(absPath);
+    return new Bun.CryptoHasher("sha256").update(data).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
 function readJsonIfExists<T = any>(p: string): T | null {
   if (!existsSync(p)) return null;
   try {
     return JSON.parse(readFileSync(p, "utf8")) as T;
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[extract_baselines] WARN: ignoring unreadable JSON ${p}: ${msg}`);
     return null;
   }
+}
+
+function readExistingReceipt(p: string, preserve: boolean): Record<string, any> | null {
+  if (!preserve || !existsSync(p)) return null;
+  let raw: string;
+  try {
+    raw = readFileSync(p, "utf8");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Cannot read existing receipt ${p} while --preserve-marrow is set: ${msg}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Cannot parse existing receipt ${p} while --preserve-marrow is set: ${msg}`);
+  }
+  if (!isRecord(parsed)) {
+    throw new Error(`Existing receipt ${p} must be a JSON object`);
+  }
+  return parsed;
 }
 
 function mean(xs: number[]): number | null {
@@ -171,7 +253,8 @@ function scanModsDir(dir: string): DirScan | null {
       if (ent.isDirectory()) {
         walkSub(fp, bucket);
       } else if (ent.isFile() && ent.name.toLowerCase().endsWith(".jar")) {
-        const sz = statSync(fp).size;
+        const sz = safeStatSize(fp);
+        if (sz === null) continue;
         bucket.jar_count++;
         bucket.jar_bytes += sz;
         out.recursive_jar_count++;
@@ -188,7 +271,8 @@ function scanModsDir(dir: string): DirScan | null {
       out.subdirs[ent.name] = bucket;
     } else if (ent.isFile()) {
       const lower = ent.name.toLowerCase();
-      const sz = statSync(fp).size;
+      const sz = safeStatSize(fp);
+      if (sz === null) continue;
       if (lower.endsWith(".jar")) {
         out.top_level_jar_count++;
         out.top_level_jar_bytes += sz;
@@ -212,8 +296,10 @@ function scanFlatFiles(dir: string): { file_count: number; total_bytes: number }
   let total_bytes = 0;
   for (const ent of readdirSync(dir, { withFileTypes: true })) {
     if (ent.isFile()) {
+      const sz = safeStatSize(join(dir, ent.name));
+      if (sz === null) continue;
       file_count++;
-      total_bytes += statSync(join(dir, ent.name)).size;
+      total_bytes += sz;
     }
   }
   return { file_count, total_bytes };
@@ -419,11 +505,13 @@ function parsePrismLogs(logDir: string) {
   }
 
   // For MC 1.7.10 FML instances, fml-client-latest.log starts earlier and contains Bar Finished.
-  if (hasLatest) {
-    inspectLines(readFileSync(latestPath, "utf8").split(/\r?\n/), true);
+  const latestText = hasLatest ? readTextIfExists(latestPath) : null;
+  if (latestText !== null) {
+    inspectLines(latestText.split(/\r?\n/), true);
   }
-  if (hasFml) {
-    const fmlLines = readFileSync(fmlPath, "utf8").split(/\r?\n/);
+  const fmlText = hasFml ? readTextIfExists(fmlPath) : null;
+  if (fmlText !== null) {
+    const fmlLines = fmlText.split(/\r?\n/);
     // Capture earlier start timestamp if fml log precedes latest.log
     let fmlFirstTs: ParsedTs | null = null;
     for (let i = 0; i < Math.min(20, fmlLines.length); i++) {
@@ -503,7 +591,8 @@ function parsePrismLogs(logDir: string) {
   };
 }
 
-function buildPrismStartupReceipt(prismRoot: string) {
+function buildPrismStartupReceipt(prismRoot: string, existingPath: string, preserve: boolean) {
+  const existing = readExistingReceipt(existingPath, preserve);
   const targetInstances = [
     "Bloodstream 1.21.1",
     "Distantly Optimized",
@@ -512,6 +601,9 @@ function buildPrismStartupReceipt(prismRoot: string) {
     "Enigmatica2Expert-1.93a",
   ];
   const instancesRoot = join(prismRoot, "instances");
+  if (preserve && existing && !existsSync(instancesRoot)) {
+    return existing;
+  }
   const instances: any[] = [];
 
   for (const name of targetInstances) {
@@ -570,6 +662,7 @@ function buildPrismStartupReceipt(prismRoot: string) {
   }
 
   return {
+    ...(existing ?? {}),
     ...baseMeta("prism_startup"),
     notes: [
       "Read-only extraction from local PrismLauncher instances.",
@@ -604,14 +697,15 @@ const PACK_DISPLAY: Record<string, string> = {
 };
 
 function readGpuFromLog(logPath: string): { renderer: string | null; gl_version: string | null } {
-  if (!existsSync(logPath)) return { renderer: null, gl_version: null };
-  const txt = readFileSync(logPath, "utf8");
+  const txt = readTextIfExists(logPath);
+  if (txt === null) return { renderer: null, gl_version: null };
   const r = /OpenGL Renderer:\s*(.+)/.exec(txt);
   const v = /OpenGL Version:\s*(.+)/.exec(txt);
   return { renderer: r ? r[1].trim() : null, gl_version: v ? v[1].trim() : null };
 }
 
-function buildRtx5070TiReceipt() {
+function buildRtx5070TiReceipt(existingPath: string, preserve: boolean) {
+  const existing = readExistingReceipt(existingPath, preserve);
   const outRoot = join(REPO_ROOT, "bench", "mc-run", "out");
   const runSpecs = [
     { key: "bs_1920x1080_rd12", relDir: "sanity", mode: "bloodstream", reqW: 1920, reqH: 1080, rd: 12, logName: "sanity.log" },
@@ -624,7 +718,9 @@ function buildRtx5070TiReceipt() {
     { key: "iris_3440x1440_rd32", relDir: "adais-bench/iris3440_32", mode: "iris", reqW: 3440, reqH: 1440, rd: 32, logName: "run.log" },
   ];
 
+  const existingRuns = preserve && isRecord(existing?.runs) ? existing.runs : null;
   const runs: Record<string, any> = {};
+  let freshRunCount = 0;
   let gpuInfo = { renderer: null as string | null, gl_version: null as string | null };
 
   for (const spec of runSpecs) {
@@ -632,9 +728,10 @@ function buildRtx5070TiReceipt() {
     const summaryPath = join(dir, "summary.json");
     const summary = readJsonIfExists<any>(summaryPath);
     if (!summary) {
-      runs[spec.key] = null;
+      runs[spec.key] = existingRuns && existingRuns[spec.key] !== undefined ? existingRuns[spec.key] : null;
       continue;
     }
+    freshRunCount++;
     if (!gpuInfo.renderer) {
       gpuInfo = readGpuFromLog(join(dir, spec.logName));
     }
@@ -738,12 +835,18 @@ function buildRtx5070TiReceipt() {
     };
   }
 
+  if (freshRunCount === 0 && preserve && existing) {
+    return existing;
+  }
+
+  const existingHw = preserve && isRecord(existing?.hardware) ? existing.hardware : null;
   return {
+    ...(existing ?? {}),
     ...baseMeta("rtx5070ti_fps"),
     hardware: {
       machine: "adais (Windows 11 x86_64)",
-      gpu: gpuInfo.renderer ?? "NVIDIA GeForce RTX 5070 Ti",
-      gl_version: gpuInfo.gl_version,
+      gpu: gpuInfo.renderer ?? existingHw?.gpu ?? "NVIDIA GeForce RTX 5070 Ti",
+      gl_version: gpuInfo.gl_version ?? existingHw?.gl_version ?? null,
       mc_version: "1.21.1",
       loader: "NeoForge",
       protocol_source: "bench/bench_adais.ps1",
@@ -771,9 +874,20 @@ function buildRtx5070TiReceipt() {
 // 3. Apple M4 Air FPS receipt (bench/combined-30.json + BENCHMARK_REPORT.md + air run)
 // ---------------------------------------------------------------------------
 
-function buildM4AirReceipt() {
+function buildM4AirReceipt(existingPath: string, preserve: boolean) {
+  const existing = readExistingReceipt(existingPath, preserve);
   const combPath = join(REPO_ROOT, "bench", "combined-30.json");
-  const comb = readJsonIfExists<any[]>(combPath) ?? [];
+  const hasCombFile = existsSync(combPath);
+  const comb = hasCombFile ? readJsonIfExists<any[]>(combPath) ?? [] : [];
+  if (
+    !hasCombFile &&
+    preserve &&
+    existing &&
+    isRecord(existing.retina_2560x1664_top30) &&
+    existing.retina_2560x1664_top30.computed_from_disk === true
+  ) {
+    return existing;
+  }
 
   const ok = comb.filter((p) => p.iris_status === "OK");
   const fail = comb.filter((p) => p.iris_status === "FAIL");
@@ -803,6 +917,7 @@ function buildM4AirReceipt() {
   const irOkMean = mean(irOkAvg);
 
   return {
+    ...(existing ?? {}),
     ...baseMeta("m4_air_fps"),
     hardware: {
       machine: "Apple MacBook Air 13-inch (Mac16,12), fanless",
@@ -939,7 +1054,7 @@ function buildM4AirReceipt() {
 // 4. Bundle sizes receipt (measured directly from disk)
 // ---------------------------------------------------------------------------
 
-function mavenCoordToRelPath(coord: string): string {
+function mavenCoordToRelPath(coord: string): string | null {
   // group:artifact:version[:classifier][@ext]
   let ext = "jar";
   let core = coord;
@@ -949,6 +1064,7 @@ function mavenCoordToRelPath(coord: string): string {
     core = core.slice(0, at);
   }
   const parts = core.split(":");
+  if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2] || !ext) return null;
   const group = parts[0].replace(/\./g, "/");
   const artifact = parts[1];
   const version = parts[2];
@@ -967,8 +1083,12 @@ function measureMetaLibraries(prismRoot: string, metaRel: string) {
   const items: { name: string; bytes: number | null }[] = [];
 
   for (const lib of meta.libraries ?? []) {
-    const rel = lib.downloads?.artifact?.path ?? mavenCoordToRelPath(lib.name);
-    const sz = safeStatSize(join(libRoot, ...rel.split("/")));
+    if (!isRecord(lib) || typeof lib.name !== "string") continue;
+    const rawRel = typeof lib.downloads?.artifact?.path === "string"
+      ? lib.downloads.artifact.path
+      : mavenCoordToRelPath(lib.name);
+    const candidate = rawRel ? join(libRoot, ...rawRel.split("/")) : null;
+    const sz = candidate && isPathInside(libRoot, candidate) ? safeStatSize(candidate) : null;
     items.push({ name: lib.name, bytes: sz });
     if (sz !== null) {
       totalBytes += sz;
@@ -994,23 +1114,36 @@ function pickModFiles(modsDir: string, patterns: { key: string; re: RegExp }[]) 
   const out: Record<string, { file: string; bytes: number } | null> = {};
   for (const { key, re } of patterns) {
     const match = files.find((f) => re.test(f));
-    out[key] = match ? { file: match, bytes: statSync(join(modsDir, match)).size } : null;
+    const sz = match ? safeStatSize(join(modsDir, match)) : null;
+    out[key] = match && sz !== null ? { file: match, bytes: sz } : null;
   }
   return out;
 }
 
-function findFirstExisting(candidates: string[]): { path: string; bytes: number } | null {
+interface FoundArtifact {
+  path: string;
+  abs: string;
+  bytes: number;
+}
+
+function findFirstExisting(candidates: string[]): FoundArtifact | null {
   for (const rel of candidates) {
     const abs = join(REPO_ROOT, ...rel.split("/"));
     const sz = safeStatSize(abs);
-    if (sz !== null) return { path: rel, bytes: sz };
+    if (sz !== null) return { path: rel, abs, bytes: sz };
   }
   return null;
 }
 
-function buildBundleSizesReceipt(prismRoot: string) {
+function buildBundleSizesReceipt(prismRoot: string, existingPath: string, preserve: boolean) {
+  const existing = readExistingReceipt(existingPath, preserve);
   const libRoot = join(prismRoot, "libraries");
   const instRoot = join(prismRoot, "instances");
+  const existingLoaders = preserve && isRecord(existing?.loaders) ? existing.loaders : null;
+  const existingShaderTop30 = preserve && isRecord(existing?.shader_packs_top30) ? existing.shader_packs_top30 : null;
+  const existingStacks = preserve && isRecord(existing?.representative_stacks) ? existing.representative_stacks : null;
+  const existingRepMods = preserve && isRecord(existing?.representative_mods) ? existing.representative_mods : null;
+  const existingArtifacts = preserve && isRecord(existing?.marrow_artifacts) ? existing.marrow_artifacts : null;
 
   const fabricLoader = measureMetaLibraries(prismRoot, "net.fabricmc.fabric-loader/0.19.3.json");
   const neoforgeLoader = measureMetaLibraries(prismRoot, "net.neoforged/21.1.250.json");
@@ -1029,26 +1162,56 @@ function buildBundleSizesReceipt(prismRoot: string) {
 
   // Modrinth top-30 shader metrics
   const zipMetricsPath = join(REPO_ROOT, "docs", "specs", "modrinth-zip-metrics.json");
-  const zipMetrics = readJsonIfExists<any[]>(zipMetricsPath) ?? [];
-  const top30Compressed = zipMetrics.reduce((s, z) => s + (z.zip_bytes ?? 0), 0);
-  const top30Uncompressed = zipMetrics.reduce((s, z) => s + (z.uncompressed_bytes ?? 0), 0);
-  const top30Files = zipMetrics.reduce((s, z) => s + (z.total_files ?? 0), 0);
-  const top30Glsl = zipMetrics.reduce((s, z) => s + (z.glsl_files ?? 0), 0);
+  const hasZipMetrics = existsSync(zipMetricsPath);
+  const zipMetrics = hasZipMetrics ? readJsonIfExists<any[]>(zipMetricsPath) ?? [] : [];
+  const keepExistingZipMetrics = !hasZipMetrics && existingShaderTop30 !== null;
+  const top30Count = keepExistingZipMetrics
+    ? Number(existingShaderTop30.modrinth_zip_count ?? 0)
+    : zipMetrics.length;
+  const top30Compressed = keepExistingZipMetrics
+    ? Number(existingShaderTop30.modrinth_compressed_bytes ?? 0)
+    : zipMetrics.reduce((s, z) => s + (z.zip_bytes ?? 0), 0);
+  const top30Uncompressed = keepExistingZipMetrics
+    ? Number(existingShaderTop30.modrinth_uncompressed_bytes ?? 0)
+    : zipMetrics.reduce((s, z) => s + (z.uncompressed_bytes ?? 0), 0);
+  const top30Files = keepExistingZipMetrics
+    ? Number(existingShaderTop30.modrinth_total_files ?? 0)
+    : zipMetrics.reduce((s, z) => s + (z.total_files ?? 0), 0);
+  const top30Glsl = keepExistingZipMetrics
+    ? Number(existingShaderTop30.modrinth_glsl_files ?? 0)
+    : zipMetrics.reduce((s, z) => s + (z.glsl_files ?? 0), 0);
 
   // Raw shaders/*.blood on disk
   const shadersDir = join(REPO_ROOT, "shaders");
-  const bloodFiles = existsSync(shadersDir)
+  const hasShadersDir = existsSync(shadersDir);
+  const bloodFiles = hasShadersDir
     ? readdirSync(shadersDir).filter((f) => f.endsWith(".blood"))
     : [];
-  const bloodRawBytes = bloodFiles.reduce((s, f) => s + statSync(join(shadersDir, f)).size, 0);
+  const keepExistingBloodShaders = !hasShadersDir && existingShaderTop30 !== null;
+  const bloodFileCount = keepExistingBloodShaders
+    ? Number(existingShaderTop30.bloodstream_raw_blood_count ?? 0)
+    : bloodFiles.length;
+  const bloodRawBytes = keepExistingBloodShaders
+    ? Number(existingShaderTop30.bloodstream_raw_blood_bytes_disk ?? 0)
+    : bloodFiles.reduce((s, f) => s + (safeStatSize(join(shadersDir, f)) ?? 0), 0);
 
   // Existing dist/ artifacts
   const distDir = join(REPO_ROOT, "dist");
+  const hasDistDir = existsSync(distDir);
   const distFiles: Record<string, number> = {};
-  if (existsSync(distDir)) {
+  if (hasDistDir) {
     for (const ent of readdirSync(distDir, { withFileTypes: true })) {
-      if (ent.isFile()) distFiles[ent.name] = statSync(join(distDir, ent.name)).size;
+      if (ent.isFile()) {
+        const sz = safeStatSize(join(distDir, ent.name));
+        if (sz !== null) distFiles[ent.name] = sz;
+      }
     }
+  } else if (
+    preserve &&
+    isRecord(existing?.bloodstream_existing_dist) &&
+    Object.keys(existing.bloodstream_existing_dist).length > 0
+  ) {
+    Object.assign(distFiles, existing.bloodstream_existing_dist);
   }
 
   // bench/all-mods NeoForge 1.21.1 Iris + Sodium
@@ -1106,7 +1269,10 @@ function buildBundleSizesReceipt(prismRoot: string) {
   if (existsSync(atmModsDir)) {
     atmTop5 = readdirSync(atmModsDir)
       .filter((f) => f.toLowerCase().endsWith(".jar"))
-      .map((f) => ({ file: f, bytes: statSync(join(atmModsDir, f)).size }))
+      .flatMap((f) => {
+        const sz = safeStatSize(join(atmModsDir, f));
+        return sz !== null ? [{ file: f, bytes: sz }] : [];
+      })
       .sort((a, b) => b.bytes - a.bytes)
       .slice(0, 5);
   }
@@ -1138,7 +1304,7 @@ function buildBundleSizesReceipt(prismRoot: string) {
       "target/release/marrow.exe",
     ]) ??
     (installedMarrowExeBytes !== null
-      ? { path: "~/.local/bin/marrow.exe", bytes: installedMarrowExeBytes }
+      ? { path: "~/.local/bin/marrow.exe", abs: installedMarrowExePath, bytes: installedMarrowExeBytes }
       : null);
   const marrowBridge = findFirstExisting([
     "dist/marrow-bridge.jar",
@@ -1155,80 +1321,170 @@ function buildBundleSizesReceipt(prismRoot: string) {
     "build/pack.clot",
   ]);
 
-  function artifactEntry(found: { path: string; bytes: number } | null) {
-    return found
-      ? { status: "measured", path: found.path, bytes: found.bytes }
-      : { status: "pending_build", path: null, bytes: null };
+  function artifactEntry(found: FoundArtifact | null, key: string) {
+    const existingEntry = existingArtifacts && isRecord(existingArtifacts[key]) ? existingArtifacts[key] : null;
+    if (found) {
+      const sha256 = safeSha256(found.abs);
+      return sha256
+        ? { status: "measured", path: found.path, bytes: found.bytes, sha256 }
+        : { status: "measured", path: found.path, bytes: found.bytes };
+    }
+    if (preserve && existingEntry?.status === "measured") {
+      return existingEntry;
+    }
+    return { status: "pending_build", path: null, bytes: null };
   }
 
-  const shadersZipBytes = distFiles["bloodstream-shaders-30.zip"] ?? null;
-  const fabricCorePlusApi =
-    fabricLoader && doPicked?.fabric_api
-      ? fabricLoader.total_bytes + doPicked.fabric_api.bytes
+  const marrowDllEntry = artifactEntry(marrowDll, "marrow_dll");
+  const marrowDylibEntry = artifactEntry(marrowDylib, "libmarrow_dylib");
+  const marrowExeEntry = artifactEntry(marrowExe, "marrow_exe");
+  const marrowBridgeEntry = artifactEntry(marrowBridge, "marrow_bridge_jar");
+  const marrowAgentEntry = artifactEntry(marrowAgent, "marrow_agent_jar");
+  const packClotEntry = artifactEntry(packClot, "pack_clot");
+
+  const existingShadersZipEntry =
+    existingArtifacts && isRecord(existingArtifacts.bloodstream_shaders_30_zip)
+      ? existingArtifacts.bloodstream_shaders_30_zip
       : null;
-  const fabricShaderStack =
-    fabricCorePlusApi !== null && doPicked?.iris && doPicked?.sodium
-      ? fabricCorePlusApi + doPicked.iris.bytes + doPicked.sodium.bytes
+  const shadersZipBytes =
+    distFiles["bloodstream-shaders-30.zip"] ??
+    (preserve && typeof existingShaderTop30?.bloodstream_shaders_30_zip_bytes === "number"
+      ? existingShaderTop30.bloodstream_shaders_30_zip_bytes
+      : null);
+  const effectiveAllMods =
+    allMods ?? (existingStacks && isRecord(existingStacks.neoforge_1_21_1_bench_mods)
+      ? existingStacks.neoforge_1_21_1_bench_mods
+      : null);
+
+  const hasLibRoot = existsSync(libRoot);
+  const hasInstRoot = existsSync(instRoot);
+  const fabricEntry = fabricLoader
+    ? {
+        declared_count: fabricLoader.declared_count,
+        found_count: fabricLoader.found_count,
+        missing_count: fabricLoader.missing_count,
+        runtime_libraries_bytes: fabricLoader.total_bytes,
+        items: fabricLoader.items,
+      }
+    : !hasLibRoot && existingLoaders
+      ? existingLoaders.fabric_0_19_3 ?? null
       : null;
-  const neoforgeRuntimePlusUniversal =
+  const neoforgeRuntimePlusUniversalRaw =
     neoforgeLoader && neoforgeUniversal !== null
       ? neoforgeLoader.total_bytes + neoforgeUniversal
       : null;
+  const neoforgeEntry = neoforgeLoader
+    ? {
+        declared_count: neoforgeLoader.declared_count,
+        found_count: neoforgeLoader.found_count,
+        missing_count: neoforgeLoader.missing_count,
+        runtime_libraries_bytes: neoforgeLoader.total_bytes,
+        universal_jar_bytes: neoforgeUniversal,
+        client_jar_bytes: neoforgeClient,
+        installer_jar_bytes: neoforgeInstaller,
+        runtime_plus_universal_bytes: neoforgeRuntimePlusUniversalRaw,
+      }
+    : !hasLibRoot && existingLoaders
+      ? existingLoaders.neoforge_21_1_250 ?? null
+      : null;
+  const cleanroomEntry =
+    cleanroomJar !== null || hasLibRoot || !existingLoaders?.cleanroom_0_6_11_alpha
+      ? { core_jar_bytes: cleanroomJar }
+      : existingLoaders.cleanroom_0_6_11_alpha;
+
+  const repMods =
+    !hasInstRoot && existingRepMods
+      ? existingRepMods
+      : {
+          distantly_optimized_26_1_2: {
+            total_active_jars: doScan?.top_level_jar_count ?? null,
+            total_active_bytes: doScan?.top_level_jar_bytes ?? null,
+            total_disabled_jars: doScan?.top_level_disabled_count ?? null,
+            total_disabled_bytes: doScan?.top_level_disabled_bytes ?? null,
+            selected: doPicked,
+          },
+          atm10sky_1_21_1: {
+            total_active_jars: atmScan?.top_level_jar_count ?? null,
+            total_active_bytes: atmScan?.top_level_jar_bytes ?? null,
+            top5_largest: atmTop5,
+            selected: atmPicked,
+          },
+          bloodstream_1_21_1: {
+            total_active_jars: bsScan?.top_level_jar_count ?? null,
+            total_active_bytes: bsScan?.top_level_jar_bytes ?? null,
+          },
+          enigmatica2expert_1_12_2: {
+            top_level_jars: e2eScan?.top_level_jar_count ?? null,
+            top_level_bytes: e2eScan?.top_level_jar_bytes ?? null,
+            recursive_jars: e2eScan?.recursive_jar_count ?? null,
+            recursive_bytes: e2eScan?.recursive_jar_bytes ?? null,
+          },
+          ie_expert_gtnh_1_7_10: {
+            top_level_jars: gtnhScan?.top_level_jar_count ?? null,
+            top_level_bytes: gtnhScan?.top_level_jar_bytes ?? null,
+            recursive_jars: gtnhScan?.recursive_jar_count ?? null,
+            recursive_bytes: gtnhScan?.recursive_jar_bytes ?? null,
+          },
+        };
+
+  const effectiveDoPicked = repMods.distantly_optimized_26_1_2?.selected ?? null;
+  const fabricCorePlusApi =
+    typeof fabricEntry?.runtime_libraries_bytes === "number" &&
+    typeof effectiveDoPicked?.fabric_api?.bytes === "number"
+      ? fabricEntry.runtime_libraries_bytes + effectiveDoPicked.fabric_api.bytes
+      : null;
+  const fabricShaderStack =
+    fabricCorePlusApi !== null &&
+    typeof effectiveDoPicked?.iris?.bytes === "number" &&
+    typeof effectiveDoPicked?.sodium?.bytes === "number"
+      ? fabricCorePlusApi + effectiveDoPicked.iris.bytes + effectiveDoPicked.sodium.bytes
+      : null;
+  const neoforgeRuntimePlusUniversal =
+    typeof neoforgeEntry?.runtime_plus_universal_bytes === "number"
+      ? neoforgeEntry.runtime_plus_universal_bytes
+      : null;
   const neoforgeShaderStack =
-    neoforgeRuntimePlusUniversal !== null && allMods?.iris && allMods?.sodium
-      ? neoforgeRuntimePlusUniversal + allMods.iris.bytes + allMods.sodium.bytes
+    neoforgeRuntimePlusUniversal !== null &&
+    typeof effectiveAllMods?.iris?.bytes === "number" &&
+    typeof effectiveAllMods?.sodium?.bytes === "number"
+      ? neoforgeRuntimePlusUniversal + effectiveAllMods.iris.bytes + effectiveAllMods.sodium.bytes
       : null;
   const marrowRuntimeCoreBytes =
-    marrowDll && marrowBridge && marrowAgent
-      ? marrowDll.bytes + marrowBridge.bytes + marrowAgent.bytes
+    typeof marrowDllEntry.bytes === "number" &&
+    typeof marrowBridgeEntry.bytes === "number" &&
+    typeof marrowAgentEntry.bytes === "number"
+      ? marrowDllEntry.bytes + marrowBridgeEntry.bytes + marrowAgentEntry.bytes
       : null;
   const marrowWithClotBytes =
-    marrowRuntimeCoreBytes !== null && packClot
-      ? marrowRuntimeCoreBytes + packClot.bytes
+    marrowRuntimeCoreBytes !== null && typeof packClotEntry.bytes === "number"
+      ? marrowRuntimeCoreBytes + packClotEntry.bytes
       : null;
 
+  const defaultNotes = [
+    "All byte counts are measured directly from disk using exact bytes (1 KiB = 1,024 B, 1 MiB = 1,048,576 B).",
+    "NeoForge runtime_libraries excludes the installer JAR (reported separately) so download comparisons do not double-count.",
+    "Marrow runtime/agent/clot entries report status='pending_build' until compiled or fused; re-running extract_baselines.ts auto-populates exact byte sizes.",
+    "Current v4 shaders/*.blood raw sum on disk may differ slightly from the Dec 21 v3 BENCHMARK_REPORT.md total (122,971 B); both are recorded.",
+  ];
+
   return {
+    ...(existing ?? {}),
     ...baseMeta("bundle_sizes"),
-    notes: [
-      "All byte counts are measured directly from disk using exact bytes (1 KiB = 1,024 B, 1 MiB = 1,048,576 B).",
-      "NeoForge runtime_libraries excludes the installer JAR (reported separately) so download comparisons do not double-count.",
-      "Marrow runtime/agent/clot entries report status='pending_build' until compiled or fused; re-running extract_baselines.ts auto-populates exact byte sizes.",
-      "Current v4 shaders/*.blood raw sum on disk may differ slightly from the Dec 21 v3 BENCHMARK_REPORT.md total (122,971 B); both are recorded.",
-    ],
+    ...(preserve && existing?.repo_head !== undefined ? { repo_head: existing.repo_head } : {}),
+    notes: preserve && Array.isArray(existing?.notes) && existing.notes.length > 0 ? existing.notes : defaultNotes,
     loaders: {
-      fabric_0_19_3: fabricLoader
-        ? {
-            declared_count: fabricLoader.declared_count,
-            found_count: fabricLoader.found_count,
-            missing_count: fabricLoader.missing_count,
-            runtime_libraries_bytes: fabricLoader.total_bytes,
-            items: fabricLoader.items,
-          }
-        : null,
-      neoforge_21_1_250: neoforgeLoader
-        ? {
-            declared_count: neoforgeLoader.declared_count,
-            found_count: neoforgeLoader.found_count,
-            missing_count: neoforgeLoader.missing_count,
-            runtime_libraries_bytes: neoforgeLoader.total_bytes,
-            universal_jar_bytes: neoforgeUniversal,
-            client_jar_bytes: neoforgeClient,
-            installer_jar_bytes: neoforgeInstaller,
-            runtime_plus_universal_bytes: neoforgeRuntimePlusUniversal,
-          }
-        : null,
-      cleanroom_0_6_11_alpha: {
-        core_jar_bytes: cleanroomJar,
-      },
+      fabric_0_19_3: fabricEntry,
+      neoforge_21_1_250: neoforgeEntry,
+      cleanroom_0_6_11_alpha: cleanroomEntry,
     },
     shader_packs_top30: {
       source_file: relRepo(zipMetricsPath),
-      modrinth_zip_count: zipMetrics.length,
+      modrinth_zip_count: top30Count,
       modrinth_compressed_bytes: top30Compressed,
       modrinth_uncompressed_bytes: top30Uncompressed,
       modrinth_total_files: top30Files,
       modrinth_glsl_files: top30Glsl,
-      bloodstream_raw_blood_count: bloodFiles.length,
+      bloodstream_raw_blood_count: bloodFileCount,
       bloodstream_raw_blood_bytes_disk: bloodRawBytes,
       bloodstream_raw_blood_bytes_v3_report: 122971,
       bloodstream_shaders_30_zip_bytes: shadersZipBytes,
@@ -1240,54 +1496,26 @@ function buildBundleSizesReceipt(prismRoot: string) {
         bloodRawBytes ? round(top30Uncompressed / bloodRawBytes, 1) : null,
     },
     representative_stacks: {
-      neoforge_1_21_1_bench_mods: allMods,
+      neoforge_1_21_1_bench_mods: effectiveAllMods,
       fabric_0_19_3_plus_api_bytes: fabricCorePlusApi,
       fabric_26_1_2_loader_api_iris_sodium_bytes: fabricShaderStack,
       neoforge_21_1_250_loader_iris_sodium_bytes: neoforgeShaderStack,
     },
-    representative_mods: {
-      distantly_optimized_26_1_2: {
-        total_active_jars: doScan?.top_level_jar_count ?? null,
-        total_active_bytes: doScan?.top_level_jar_bytes ?? null,
-        total_disabled_jars: doScan?.top_level_disabled_count ?? null,
-        total_disabled_bytes: doScan?.top_level_disabled_bytes ?? null,
-        selected: doPicked,
-      },
-      atm10sky_1_21_1: {
-        total_active_jars: atmScan?.top_level_jar_count ?? null,
-        total_active_bytes: atmScan?.top_level_jar_bytes ?? null,
-        top5_largest: atmTop5,
-        selected: atmPicked,
-      },
-      bloodstream_1_21_1: {
-        total_active_jars: bsScan?.top_level_jar_count ?? null,
-        total_active_bytes: bsScan?.top_level_jar_bytes ?? null,
-      },
-      enigmatica2expert_1_12_2: {
-        top_level_jars: e2eScan?.top_level_jar_count ?? null,
-        top_level_bytes: e2eScan?.top_level_jar_bytes ?? null,
-        recursive_jars: e2eScan?.recursive_jar_count ?? null,
-        recursive_bytes: e2eScan?.recursive_jar_bytes ?? null,
-      },
-      ie_expert_gtnh_1_7_10: {
-        top_level_jars: gtnhScan?.top_level_jar_count ?? null,
-        top_level_bytes: gtnhScan?.top_level_jar_bytes ?? null,
-        recursive_jars: gtnhScan?.recursive_jar_count ?? null,
-        recursive_bytes: gtnhScan?.recursive_jar_bytes ?? null,
-      },
-    },
+    representative_mods: repMods,
     bloodstream_existing_dist: distFiles,
     marrow_artifacts: {
-      marrow_dll: artifactEntry(marrowDll),
-      libmarrow_dylib: artifactEntry(marrowDylib),
-      marrow_exe: artifactEntry(marrowExe),
-      marrow_bridge_jar: artifactEntry(marrowBridge),
-      marrow_agent_jar: artifactEntry(marrowAgent),
-      pack_clot: artifactEntry(packClot),
+      marrow_dll: marrowDllEntry,
+      libmarrow_dylib: marrowDylibEntry,
+      marrow_exe: marrowExeEntry,
+      marrow_bridge_jar: marrowBridgeEntry,
+      marrow_agent_jar: marrowAgentEntry,
+      pack_clot: packClotEntry,
       bloodstream_shaders_30_zip:
         shadersZipBytes !== null
           ? { status: "measured", path: "dist/bloodstream-shaders-30.zip", bytes: shadersZipBytes }
-          : { status: "missing", path: null, bytes: null },
+          : preserve && existingShadersZipEntry?.status === "measured"
+            ? existingShadersZipEntry
+            : { status: "missing", path: null, bytes: null },
       runtime_core_win_bytes: marrowRuntimeCoreBytes,
       runtime_plus_clot_win_bytes: marrowWithClotBytes,
     },
@@ -1317,19 +1545,28 @@ function buildBundleSizesReceipt(prismRoot: string) {
 // ---------------------------------------------------------------------------
 
 function detectBloodVersion(): string | null {
-  const localBlood = join(REPO_ROOT, ".toolchain", "blood-win", "bin", "blood.exe");
-  if (!existsSync(localBlood)) return null;
-  try {
-    const proc = Bun.spawnSync([localBlood, "--version"], { stdout: "pipe", stderr: "pipe" });
-    const txt = new TextDecoder().decode(proc.stdout).trim();
-    return txt || null;
-  } catch {
-    return null;
+  const envBlood = process.env.MARROW_BLOOD ? resolve(process.env.MARROW_BLOOD) : null;
+  const candidates = [
+    envBlood,
+    process.platform === "win32"
+      ? join(REPO_ROOT, ".toolchain", "blood-win", "bin", "blood.exe")
+      : join(REPO_ROOT, ".toolchain", "blood", "blood"),
+  ].filter((p): p is string => Boolean(p && existsSync(p)));
+  for (const bin of candidates) {
+    try {
+      const proc = Bun.spawnSync([bin, "--version"], { stdout: "pipe", stderr: "pipe" });
+      if (proc.exitCode !== 0) continue;
+      const txt = new TextDecoder().decode(proc.stdout).trim();
+      if (txt) return txt;
+    } catch {
+      continue;
+    }
   }
+  return null;
 }
 
 function buildMarrow200ModReceipt(existingPath: string, preserve: boolean) {
-  const existing = preserve ? readJsonIfExists<any>(existingPath) : null;
+  const existing = readExistingReceipt(existingPath, preserve);
 
   const defaultSynthetic = {
     status: "pending_fuse",
@@ -1370,30 +1607,67 @@ function buildMarrow200ModReceipt(existingPath: string, preserve: boolean) {
     java_baseline_ref: "java_blockentity_10k.json",
   };
 
+  const meta = baseMeta("marrow_200mod");
+  const existingTc = preserve && isRecord(existing?.toolchain_baselines) ? existing.toolchain_baselines : {};
+  const detectedBlood = detectBloodVersion();
+  const toolchainBaselines = {
+    ...existingTc,
+    source_status: "verified_pre_wave1_spike",
+    blood_version_detected:
+      detectedBlood ?? (typeof existingTc.blood_version_detected === "string" ? existingTc.blood_version_detected : null),
+    dll_build_cold_s: 0.99,
+    dll_build_incremental_dev_ms: 315,
+    java25_ffm_critical_ns_per_call: { min: 13.32, max: 17.04 },
+    java21_lwjgl_jni_invoke_pppi_ns_per_call: 22.16,
+    mmap_1mib_us: 18.22,
+  };
+  const syntheticPack =
+    preserve && existing?.synthetic_pack_200?.status === "measured"
+      ? existing.synthetic_pack_200
+      : defaultSynthetic;
+  const siphon10k =
+    preserve && existing?.siphon_10k_soa?.status === "measured"
+      ? existing.siphon_10k_soa
+      : defaultSiphon;
+  const hasMeasured =
+    preserve &&
+    existing !== null &&
+    (existing.synthetic_pack_200?.status === "measured" || existing.siphon_10k_soa?.status === "measured");
+  const seed =
+    preserve && typeof existing?.seed === "number" && Number.isFinite(existing.seed)
+      ? existing.seed
+      : CANONICAL_SEED;
+
+  if (hasMeasured) {
+    return {
+      ...existing,
+      schema_version: meta.schema_version,
+      receipt_type: meta.receipt_type,
+      seed,
+      host: isRecord(existing.host) ? existing.host : meta.host,
+      toolchain_baselines: toolchainBaselines,
+      synthetic_pack_200: syntheticPack,
+      siphon_10k_soa: siphon10k,
+    };
+  }
+
   return {
-    ...baseMeta("marrow_200mod"),
+    ...(existing ?? {}),
+    ...meta,
+    ...(preserve && existing?.repo_head !== undefined ? { repo_head: existing.repo_head } : {}),
+    seed,
+    ...(preserve && existing?.marrow_cli !== undefined ? { marrow_cli: existing.marrow_cli } : {}),
     notes: [
       "toolchain_baselines holds verified pre-Wave-1 spike measurements on adais (blood 0.0.12).",
       "synthetic_pack_200 and siphon_10k_soa remain status='pending_fuse' until Wave 3/4 builds marrow.exe and runs `marrow bench --mods 200`.",
       "Passing --preserve-marrow keeps previously populated measured Wave 4 fields intact when refreshing toolchain metadata.",
     ],
-    toolchain_baselines: {
-      source_status: "verified_pre_wave1_spike",
-      blood_version_detected: detectBloodVersion(),
-      dll_build_cold_s: 0.99,
-      dll_build_incremental_dev_ms: 315,
-      java25_ffm_critical_ns_per_call: { min: 13.32, max: 17.04 },
-      java21_lwjgl_jni_invoke_pppi_ns_per_call: 22.16,
-      mmap_1mib_us: 18.22,
-    },
-    synthetic_pack_200:
-      existing?.synthetic_pack_200?.status === "measured"
-        ? existing.synthetic_pack_200
-        : defaultSynthetic,
-    siphon_10k_soa:
-      existing?.siphon_10k_soa?.status === "measured"
-        ? existing.siphon_10k_soa
-        : defaultSiphon,
+    toolchain_baselines: toolchainBaselines,
+    synthetic_pack_200: syntheticPack,
+    siphon_10k_soa: siphon10k,
+    ...(preserve && existing?.trigram_1k !== undefined ? { trigram_1k: existing.trigram_1k } : {}),
+    ...(preserve && existing?.trial_summary !== undefined ? { trial_summary: existing.trial_summary } : {}),
+    ...(preserve && existing?.runs !== undefined ? { runs: existing.runs } : {}),
   };
 }
 
@@ -1405,21 +1679,23 @@ async function writeReceipt(outDir: string, name: string, data: unknown) {
   const fp = join(outDir, name);
   const text = JSON.stringify(data, null, 2) + "\n";
   await Bun.write(fp, text);
-  console.log(`  wrote ${relRepo(fp)} (${text.length} B)`);
+  console.log(`  wrote ${relRepo(fp)} (${Buffer.byteLength(text, "utf8")} B)`);
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (!args) return;
   console.log(`[extract_baselines] repo=${REPO_ROOT}`);
   console.log(`[extract_baselines] prism=${args.prismRoot} (read-only)`);
   console.log(`[extract_baselines] out=${args.outDir}`);
 
-  const prism = buildPrismStartupReceipt(args.prismRoot);
-  const rtx = buildRtx5070TiReceipt();
-  const m4 = buildM4AirReceipt();
-  const bundles = buildBundleSizesReceipt(args.prismRoot);
+  const prism = buildPrismStartupReceipt(args.prismRoot, join(args.outDir, "prism_startup.json"), args.preserveMarrow);
+  const rtx = buildRtx5070TiReceipt(join(args.outDir, "rtx5070ti_fps.json"), args.preserveMarrow);
+  const m4 = buildM4AirReceipt(join(args.outDir, "m4_air_fps.json"), args.preserveMarrow);
+  const bundles = buildBundleSizesReceipt(args.prismRoot, join(args.outDir, "bundle_sizes.json"), args.preserveMarrow);
   const m200 = buildMarrow200ModReceipt(join(args.outDir, "marrow_200mod.json"), args.preserveMarrow);
 
+  mkdirSync(args.outDir, { recursive: true });
   await writeReceipt(args.outDir, "prism_startup.json", prism);
   await writeReceipt(args.outDir, "rtx5070ti_fps.json", rtx);
   await writeReceipt(args.outDir, "m4_air_fps.json", m4);
@@ -1430,6 +1706,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("[extract_baselines] ERROR:", err);
-  process.exit(1);
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`[extract_baselines] ERROR: ${msg}`);
+  process.exit(err instanceof CliError ? 2 : 1);
 });
