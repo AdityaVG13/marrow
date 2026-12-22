@@ -1401,6 +1401,28 @@ public final class CrossLangWireTest {
         checkEq(1L, countOccurrences(javaAbiExt, "public static final long HF_OUT_RIGHT_EXCL_X"),
             "C7 emit_java_host_abi extended schema HF_OUT_RIGHT_EXCL_X count (no duplicate)");
 
+        String bloodAbiOcc = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_occ.txt")), StandardCharsets.UTF_8);
+        String javaAbiOcc = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_occ.txt")), StandardCharsets.UTF_8);
+        checkEq(0L, countOccurrences(bloodAbiOcc, "HF_OUT_RIGHT_EXCL_X"),
+            "C7 emit_blood_abi suppresses HF_OUT_RIGHT_EXCL_X when 0x3F8 (4 B) is occupied");
+        checkEq(0L, countOccurrences(javaAbiOcc, "HF_OUT_RIGHT_EXCL_X"),
+            "C7 emit_java_host_abi suppresses HF_OUT_RIGHT_EXCL_X when 0x3F8 (4 B) is occupied");
+        checkEq(1L, countOccurrences(bloodAbiOcc, "pub const HF_OTHER"),
+            "C7 emit_blood_abi emits HF_OTHER at 0x3F8");
+        checkEq(1L, countOccurrences(javaAbiOcc, "public static final long HF_OTHER"),
+            "C7 emit_java_host_abi emits HF_OTHER at 0x3F8");
+
+        String bloodAbiPart = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_part.txt")), StandardCharsets.UTF_8);
+        String javaAbiPart = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_part.txt")), StandardCharsets.UTF_8);
+        checkEq(0L, countOccurrences(bloodAbiPart, "HF_OUT_RIGHT_EXCL_X"),
+            "C7 emit_blood_abi suppresses HF_OUT_RIGHT_EXCL_X on partial overlap at 0x3F6 (4 B)");
+        checkEq(0L, countOccurrences(javaAbiPart, "HF_OUT_RIGHT_EXCL_X"),
+            "C7 emit_java_host_abi suppresses HF_OUT_RIGHT_EXCL_X on partial overlap at 0x3F6 (4 B)");
+        checkEq(1L, countOccurrences(bloodAbiPart, "pub const HF_OTHER_PART"),
+            "C7 emit_blood_abi emits HF_OTHER_PART at 0x3F6");
+        checkEq(1L, countOccurrences(javaAbiPart, "public static final long HF_OTHER_PART"),
+            "C7 emit_java_host_abi emits HF_OTHER_PART at 0x3F6");
+
         byte[] mouseBlood = Files.readAllBytes(ioDir.resolve("c7_mouse_blood.bin"));
         byte[] mouseRt = Files.readAllBytes(ioDir.resolve("c7_mouse_rt.bin"));
         checkBytesEq("C7 CMD_SYNTH_MOUSE (3 x 16 B) Blood vs Java", mouseBlood, fx.synthMouseJavaBytes);
@@ -2201,6 +2223,22 @@ public final class CrossLangWireTest {
         s.append("    let aj_ext_s: str = wire.emit_java_host_abi(ext7)\n");
         s.append("    let aj_ext_b: [u8] = aj_ext_s\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_ext.txt\", aj_ext_b)?\n");
+        s.append("    let ext7_occ: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("    ext7_occ.fields.push(wire.AbiFieldSpec { name: \"HF_OTHER\", offset: 0x3F8u32, size: 4u32, ty: .I32, domain: .Client, since_abi: 2u16, doc: \"other: i32 (extended schema occupying 0x3F8..0x3FB).\" })\n");
+        s.append("    let ab_occ_s: str = wire.emit_blood_abi(ext7_occ)\n");
+        s.append("    let ab_occ_b: [u8] = ab_occ_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_blood_occ.txt\", ab_occ_b)?\n");
+        s.append("    let aj_occ_s: str = wire.emit_java_host_abi(ext7_occ)\n");
+        s.append("    let aj_occ_b: [u8] = aj_occ_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_occ.txt\", aj_occ_b)?\n");
+        s.append("    let ext7_part: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("    ext7_part.fields.push(wire.AbiFieldSpec { name: \"HF_OTHER_PART\", offset: 0x3F6u32, size: 4u32, ty: .Bytes, domain: .Client, since_abi: 2u16, doc: \"other_part: [u8; 4] (partial overlap with 0x3F8..0x3FB).\" })\n");
+        s.append("    let ab_part_s: str = wire.emit_blood_abi(ext7_part)\n");
+        s.append("    let ab_part_b: [u8] = ab_part_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_blood_part.txt\", ab_part_b)?\n");
+        s.append("    let aj_part_s: str = wire.emit_java_host_abi(ext7_part)\n");
+        s.append("    let aj_part_b: [u8] = aj_part_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_part.txt\", aj_part_b)?\n");
         s.append("    let mb_all: [u8; 48] = [0xAAu8; 48]\n");
         s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: 128.0f32, y: 256.5f32, button: 0u8, action: 1u8, flags: 0u32 }, mut mb_all[0u64..16u64])\n");
         s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: std.f32.from_bits(0x8000_0000u32), y: -12.5f32, button: 1u8, action: 0u8, flags: 0xA55A0001u32 }, mut mb_all[16u64..32u64])\n");
