@@ -25,12 +25,31 @@ priv fn write_active_mask(frame_addr: u64, mask: u64) needs { sys.SysC } {
     }
 }
 
+priv fn write_fog_override(mut core: RuntimeCore, frame_addr: u64) needs { sys.SysC } {
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_OUT_FOG_RGBA, core.fog_override_rgba)
+    if frame_addr != 0u64 {
+        raw_write_u32(frame_addr + wire.HF_OUT_FOG_RGBA, core.fog_override_rgba)
+    }
+}
+
+priv fn refresh_active_hooks_if_init(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    if !core.initialized {
+        return
+    }
+    let bh: u64 = bridge_handle()
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    core.active_hooks_mask = compute_active_hooks(core, b.mods)
+    std.hot.box_put<HostBridge>(bh, move b)
+    write_active_mask(core.frame_addr, core.active_hooks_mask)
+}
+
 priv fn write_telemetry_fields(
-    core: RuntimeCore,
+    mut core: RuntimeCore,
     frame_addr: u64,
     out_flags: u32,
     dispatch_ns: u64,
 ) needs { sys.SysC } {
+    write_fog_override(mut core, frame_addr)
     if frame_addr == 0u64 {
         return
     }
@@ -872,7 +891,7 @@ priv fn poll_control_inner(
     if frame_addr != 0u64 {
         let cur_out: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_OUT_FLAGS)
         let final_out: u32 = if core.agent.quit_requested { cur_out | wire.OUT_QUIT } else { cur_out }
-        write_telemetry_fields(core, frame_addr, final_out, 0u64)
+        write_telemetry_fields(mut core, frame_addr, final_out, 0u64)
     }
     handled.to_i32()
 }
@@ -941,6 +960,10 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core.bot_hotbar_key = 0u32
     core.prev_target_block_id = 0u32
     core.frame_begin_ns = 0u64
+    core.demo_white_tex = 0u32
+    core.demo_relic_mesh_id = 0u32
+    core.demo_wisp_mesh_id = 0u32
+    core.ember_scene_frame = 0u32
     mods.ember_inited = false
     gpu.BeamRenderer.clear(mut core.beams)
     gpu.BeamRenderer.clear(mut core.beams_alpha)
@@ -1032,7 +1055,7 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
         raw_write_u64(frame_addr + wire.HF_CLOT_MMAP_US, core.clot_mmap_us)
     }
     raw_write_f32(frame_addr + wire.HF_OUT_FOV_SCALE, 1.0f32)
-    write_telemetry_fields(core, frame_addr, 0u32, 0u64)
+    write_telemetry_fields(mut core, frame_addr, 0u32, 0u64)
     0i32
 }
 
@@ -1062,6 +1085,9 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
         save_bcfg(core.game_dir, mut mods.bloodstream)
     }
     if core.gl_ready {
+        if core.demo_white_tex != 0u32 {
+            sys.SysC.msys_gl_delete_tex2d(core.demo_white_tex)
+        }
         bloodstream.destroy(mut mods.bloodstream)
         ui.destroy_gpu(mut ctx)
         gpu.BeamRenderer.destroy(mut core.beams)
@@ -1099,6 +1125,10 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core.bot_hotbar_key = 0u32
     core.prev_target_block_id = 0u32
     core.frame_begin_ns = 0u64
+    core.demo_white_tex = 0u32
+    core.demo_relic_mesh_id = 0u32
+    core.demo_wisp_mesh_id = 0u32
+    core.ember_scene_frame = 0u32
     mods.ember_inited = false
     if core.frame_addr != 0u64 {
         write_active_mask(core.frame_addr, 0u64)
@@ -1179,6 +1209,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let _polled: i32 = poll_control_inner(mut core, mut mods, frame_addr, false)
         }
         drain_agent_actions(mut core, mut mods)
+        write_fog_override(mut core, frame_addr)
         drain_world_actions(mut core)
         out_flags = out_flags | step_bot_controller(mut core, frame_addr)
         sync_bridge_from_core(core, false, false)
@@ -1272,6 +1303,10 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             record_mod_timing(mut core, LASERIO_MOD_SLOT, tm, std.sys.Clock.now(), true)
             core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
         }
+        let has_ember_demo: bool = core.ember_scene_kind != EMBER_SCENE_NONE
+        if has_ember_demo && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+            core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
+        }
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
@@ -1279,7 +1314,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             || gpu.BeamRenderer.count(core.beams_alpha) > 0u32
         let has_meshes: bool = gpu.MeshRenderer.count(core.meshes) > 0u32
         let has_particles: bool = queued_particle_count(core) > 0u32
-        if core.gl_ready && (has_beams || has_meshes || has_particles) {
+        if core.gl_ready && (has_beams || has_meshes || has_particles || has_ember_demo) {
             let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
             let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
             let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
@@ -1307,11 +1342,29 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     fbh,
                 )
             }
+            if has_ember_demo {
+                emit_ember_demo_scene(mut core)
+                if gpu.MeshRenderer.count(core.meshes) > 0u32 {
+                    let demo_mesh_tex: u32 = if core.demo_white_tex != 0u32 { core.demo_white_tex } else { atlas_tex }
+                    gpu.MeshRenderer.flush(
+                        mut core.meshes,
+                        core.gpu.ubo_buf,
+                        0u32,
+                        demo_mesh_tex,
+                        0u32,
+                        lightmap_tex,
+                        draw_fbo,
+                        fbw,
+                        fbh,
+                    )
+                }
+            }
             if has_beams {
                 gpu.BeamRenderer.flush(mut core.beams_alpha, core.gpu.ubo_buf, draw_fbo, fbw, fbh, false)
                 gpu.BeamRenderer.flush(mut core.beams, core.gpu.ubo_buf, draw_fbo, fbw, fbh, true)
             }
-            if has_particles {
+            let draw_particles: bool = has_particles || queued_particle_count(core) > 0u32
+            if draw_particles {
                 let cut_n: u32 = (core.particle_cutout.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
                 if cut_n > 0u32 {
                     gpu.ParticleRenderer.flush_bucket(
@@ -1342,19 +1395,36 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 }
                 let add_n: u32 = (core.particle_additive.len() / gpu.PARTICLE_INSTANCE_BYTES).to_u32()
                 if add_n > 0u32 {
+                    let use_demo_tex: bool = has_ember_demo && core.demo_white_tex != 0u32
+                    let add_tex: u32 = if use_demo_tex { core.demo_white_tex } else { atlas_tex }
+                    let prev_cols: u32 = core.particles.atlas_cols
+                    let prev_rows: u32 = core.particles.atlas_rows
+                    if use_demo_tex && (prev_cols != 1u32 || prev_rows != 1u32) {
+                        gpu.ParticleRenderer.set_atlas_grid(mut core.particles, 1u32, 1u32)
+                    }
                     gpu.ParticleRenderer.flush_bucket(
                         mut core.particles,
                         core.particle_additive.view_of(),
                         add_n,
                         gpu.PARTICLE_BLEND_ADDITIVE,
                         core.gpu.ubo_buf,
-                        atlas_tex,
+                        add_tex,
                         draw_fbo,
                         fbw,
                         fbh,
                     )
+                    if use_demo_tex && (prev_cols != 1u32 || prev_rows != 1u32) {
+                        gpu.ParticleRenderer.set_atlas_grid(mut core.particles, prev_cols, prev_rows)
+                    }
                 }
                 clear_particle_queues(mut core)
+            }
+            if has_ember_demo && core.ember_scene_t_override < 0.0f32 {
+                if core.ember_scene_frame < 0xFFFF_FFFFu32 {
+                    core.ember_scene_frame += 1u32
+                } else {
+                    core.ember_scene_frame = 0u32
+                }
             }
         } else {
             if has_beams {
@@ -1513,6 +1583,23 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 overlay_open = true
             }
         }
+        if core.demo_hud_kind != DEMO_HUD_NONE {
+            set_active_mod_id("demo")
+            set_ui_owner("demo")
+            let ctx_demo: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            render_demo_hud_overlay(mut ctx_demo, core)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_demo)
+            if core.ember_scene_kind == EMBER_SCENE_NONE
+                && core.ember_scene_t_override < 0.0f32
+                && demo_hud_is_animated(core.demo_hud_kind)
+            {
+                if core.ember_scene_frame < 0xFFFF_FFFFu32 {
+                    core.ember_scene_frame += 1u32
+                } else {
+                    core.ember_scene_frame = 0u32
+                }
+            }
+        }
 
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
@@ -1583,7 +1670,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
 
     let t_end: u64 = std.sys.Clock.now()
     let dispatch_ns: u64 = if t_end > t_start { t_end - t_start } else { 0u64 }
-    write_telemetry_fields(core, frame_addr, out_flags, dispatch_ns)
+    write_telemetry_fields(mut core, frame_addr, out_flags, dispatch_ns)
     out_flags
 }
 
@@ -1937,6 +2024,63 @@ priv fn apply_config_inner(
         } else {
             return -2i32
         }
+    } else if key == "fog.rgba" {
+        let .Some(rgba) = parse_demo_hex_rgba(val) else {
+            return -2i32
+        }
+        core.fog_override_rgba = rgba
+        write_fog_override(mut core, if core.initialized { core.frame_addr } else { 0u64 })
+    } else if key == "ember.scene" {
+        let .Some(kind) = parse_ember_scene_kind(val) else {
+            return -2i32
+        }
+        core.ember_scene_kind = kind
+        core.ember_scene_frame = 0u32
+        refresh_active_hooks_if_init(mut core)
+    } else if key == "ember.scene_color" {
+        let .Some(rgba) = parse_demo_hex_rgba(val) else {
+            return -2i32
+        }
+        core.ember_scene_color = rgba
+    } else if key == "ember.scene_param" {
+        let .Some(p) = parse_demo_f32(val) else {
+            return -2i32
+        }
+        core.ember_scene_param = p
+    } else if key == "ember.scene_pos" {
+        let .Some((px, py, pz)) = parse_demo_vec3(val) else {
+            return -2i32
+        }
+        core.ember_scene_x = px
+        core.ember_scene_y = py
+        core.ember_scene_z = pz
+    } else if key == "ember.scene_fps" {
+        let .Some(fps) = parse_demo_f32(val) else {
+            return -2i32
+        }
+        if !(fps > 0.0f32) {
+            return -2i32
+        }
+        core.ember_scene_fps = fps
+    } else if key == "ember.scene_t" {
+        let t: str = val.trim()
+        if t.len() == 0u64 {
+            core.ember_scene_t_override = -1.0f32
+        } else {
+            let .Some(ts) = parse_demo_f32(t) else {
+                return -2i32
+            }
+            core.ember_scene_t_override = ts
+        }
+    } else if key == "demo.hud" {
+        let .Some(kind) = parse_demo_hud_kind(val) else {
+            return -2i32
+        }
+        core.demo_hud_kind = kind
+        if core.ember_scene_kind == EMBER_SCENE_NONE && demo_hud_is_animated(kind) {
+            core.ember_scene_frame = 0u32
+        }
+        refresh_active_hooks_if_init(mut core)
     } else if key.starts_with("knob.") && key.len() > 5u64 {
         let kname: str = key[5u64..key.len()].clone()
         let kv: f32 = try {

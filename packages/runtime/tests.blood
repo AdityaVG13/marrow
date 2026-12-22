@@ -538,6 +538,9 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         // Verify queued POST /config updates drain on HOOK_CLIENT_TICK and update active hooks.
         test_verify_pending_config_drain_singleton(f_addr)
 
+        // Verify fog.rgba, ember.scene*, and demo.hud overlays (radius_px == 0) plus headless clearing.
+        test_verify_demo_scenes_and_hud_singleton(f_addr)
+
         // Verify multi-slot .clot mounting (0..15), slot-0 tie precedence, and config keys.
         test_verify_multi_slot_clot_singleton(base_dir)?
 
@@ -550,6 +553,7 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert queued_particle_count(core_shut) == 0u32
         assert core_shut.particles.staging.len() == 0u64
         assert !core_shut.meshes.ready && !core_shut.particles.ready
+        assert core_shut.demo_white_tex == 0u32 && core_shut.demo_relic_mesh_id == 0u32 && core_shut.demo_wisp_mesh_id == 0u32
         assert core_shut.clot_addr == 0u64 && core_shut.clot_len == 0u64
         let csi: u64 = 0u64
         while csi < MAX_MMAP_SLOTS.to_u64() {
@@ -1660,4 +1664,284 @@ test "multi_slot_clot_helpers_precedence_and_dedup" {
             .None => assert false,
         }
     }
+}
+
+priv fn test_hud_all_zero_radius(ctx: ui.UiContext) -> bool {
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    if raw.len() < n * ui.UI_INSTANCE_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i * ui.UI_INSTANCE_BYTES + 28u64] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn test_hud_snapshot_sharp(f_addr: u64) -> (u32, u64, bool) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let _flags: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+    let uh: u64 = ui_handle()
+    let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    ui.assemble_layers(mut ctx)
+    let count: u32 = ctx.inst_count
+    let digest: u64 = std.hash.xxh64(ctx.inst_bytes.view_of(), 0u64)
+    let sharp: bool = test_hud_all_zero_radius(ctx)
+    std.hot.box_put<ui.UiContext>(uh, move ctx)
+    (count, digest, sharp)
+}
+
+priv fn test_verify_demo_scenes_and_hud_singleton(f_addr: u64) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let bh: u64 = bridge_handle()
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+
+    // Defaults remain inert until explicitly configured.
+    assert raw_read_u32(f_addr + wire.HF_OUT_FOG_RGBA) == 0u32
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_RENDER_INSTANCED) == 0u64
+
+    // Fog override config parsing, validation, and sync into HostFrame + core.frame.bytes.
+    assert test_set_cfg(0u64, "fog.rgba", "not-a-color") == -2i32
+    assert test_set_cfg(0u64, "fog.rgba", "0x1234") == -2i32
+    assert test_set_cfg(0u64, "fog.rgba", "0x8F2D1AFF") == 0i32
+    assert raw_read_u32(f_addr + wire.HF_OUT_FOG_RGBA) == 0x8F2D1AFFu32
+    let _tf1: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+    assert raw_read_u32(f_addr + wire.HF_OUT_FOG_RGBA) == 0x8F2D1AFFu32
+    let cf1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert cf1.fog_override_rgba == 0x8F2D1AFFu32
+    assert wire.get_u32_le(cf1.frame.bytes, wire.HF_OUT_FOG_RGBA) == 0x8F2D1AFFu32
+    // Verify pending POST /config queue updates fog.rgba on HOOK_CLIENT_TICK.
+    cf1.agent.pending_configs.push(agent.ConfigUpdate { key: "fog.rgba", value: "#4B1D52FF" })
+    std.hot.box_put<RuntimeCore>(ch, move cf1)
+    let _tf2: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+    assert raw_read_u32(f_addr + wire.HF_OUT_FOG_RGBA) == 0x4B1D52FFu32
+    assert test_set_cfg(0u64, "fog.rgba", "11223344") == 0i32
+    assert raw_read_u32(f_addr + wire.HF_OUT_FOG_RGBA) == 0x11223344u32
+    assert test_set_cfg(0u64, "fog.rgba", "0") == 0i32
+    let _tf3: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+    assert raw_read_u32(f_addr + wire.HF_OUT_FOG_RGBA) == 0u32
+
+    // Ember 3D demo scene config keys and HOOK_WORLD_RENDER_INSTANCED activation.
+    assert test_set_cfg(0u64, "ember.scene", "dragon") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_color", "zz") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_param", "nan-val") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_pos", "1,2") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_fps", "0") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_fps", "-30") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_t", "nope") == -2i32
+
+    let ce0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    ce0.ember_scene_frame = 42u32
+    std.hot.box_put<RuntimeCore>(ch, move ce0)
+
+    assert test_set_cfg(0u64, "ember.scene", "relic") == 0i32
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+    assert test_set_cfg(0u64, "ember.scene_color", "#38BDF8FF") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_param", "2.0") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_pos", "1.5, 64.0, -3.25") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_fps", "30.0") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_t", "0.25") == 0i32
+
+    let ce1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert ce1.ember_scene_kind == EMBER_SCENE_RELIC
+    assert ce1.ember_scene_frame == 0u32
+    assert ce1.ember_scene_color == 0x38BDF8FFu32
+    assert ce1.ember_scene_param == 2.0f32
+    assert ce1.ember_scene_x == 1.5f64 && ce1.ember_scene_y == 64.0f64 && ce1.ember_scene_z == -3.25f64
+    assert ce1.ember_scene_fps == 30.0f32
+    assert ce1.ember_scene_t_override == 0.25f32
+    // Server host flag suppresses HOOK_WORLD_RENDER_INSTANCED activation.
+    let saved_hflags: u32 = ce1.host_flags
+    ce1.host_flags = saved_hflags | wire.HOST_FLAG_SERVER
+    let bsrv: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let srv_mask: u64 = compute_active_hooks(ce1, bsrv.mods)
+    std.hot.box_put<HostBridge>(bh, move bsrv)
+    assert (srv_mask & wire.HOOK_WORLD_RENDER_INSTANCED) == 0u64
+    ce1.host_flags = saved_hflags
+    std.hot.box_put<RuntimeCore>(ch, move ce1)
+
+    assert test_set_cfg(0u64, "ember.scene_t", "") == 0i32
+    let ce2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert ce2.ember_scene_t_override < 0.0f32
+    std.hot.box_put<RuntimeCore>(ch, move ce2)
+
+    // Headless HOOK_WORLD_RENDER_INSTANCED clears queued particles and does not allocate GL handles.
+    assert test_set_cfg(0u64, "ember.scene", "sparks") == 0i32
+    let ce3: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let raw_pts: Vec<u8> = ember.pack_forge_spark_particles(0.10f32, 0xF97316FFu32, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    assert raw_pts.len() >= gpu.PARTICLE_INSTANCE_BYTES
+    let pi: u64 = 0u64
+    while pi < raw_pts.len() {
+        ce3.particle_additive.push(raw_pts[pi])
+        ce3.particles.staging.push(raw_pts[pi])
+        pi += 1u64
+    }
+    assert queued_particle_count(ce3) > 0u32
+    std.hot.box_put<RuntimeCore>(ch, move ce3)
+
+    let _wr: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_RENDER_INSTANCED) != 0u64
+    let ce4: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert queued_particle_count(ce4) == 0u32
+    assert ce4.particles.staging.len() == 0u64
+    assert ce4.demo_white_tex == 0u32
+    assert ce4.demo_relic_mesh_id == 0u32
+    assert ce4.demo_wisp_mesh_id == 0u32
+    std.hot.box_put<RuntimeCore>(ch, move ce4)
+
+    assert test_set_cfg(0u64, "ember.scene", "none") == 0i32
+    assert (raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) & wire.HOOK_WORLD_RENDER_INSTANCED) == 0u64
+
+    // Isolate UI output by temporarily disabling built-in slots 0..5.
+    let saved_enabled: [bool; 6] = [false; 6]
+    let c_iso: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let si: u64 = 0u64
+    while si < 6u64 {
+        saved_enabled[si] = c_iso.agent.mod_enabled[si]
+        c_iso.agent.mod_enabled[si] = false
+        si += 1u64
+    }
+    let b_iso: HostBridge = std.hot.box_take<HostBridge>(bh)
+    sync_mod_tables(mut c_iso, mut b_iso)
+    c_iso.active_hooks_mask = compute_active_hooks(c_iso, b_iso.mods)
+    std.hot.box_put<HostBridge>(bh, move b_iso)
+    write_active_mask(f_addr, c_iso.active_hooks_mask)
+    std.hot.box_put<RuntimeCore>(ch, move c_iso)
+
+    // Invalid demo.hud is rejected and default "none" emits zero instances.
+    assert test_set_cfg(0u64, "demo.hud", "unknown_plate") == -2i32
+    let (n_none, _d_none, _s_none) = test_hud_snapshot_sharp(f_addr)
+    assert n_none == 0u32
+
+    // Every single demo.hud mode emits non-zero instances with strictly radius_px == 0.
+    let hud_modes: [str; 17] = [
+        "coords", "toast", "kiln_bad", "kiln_ok",
+        "config_a", "config_b",
+        "tank_fill", "tank_orange", "tank_cyan",
+        "machine_slow", "machine_fast",
+        "save_v1", "save_v2", "sync_ok", "sync_rej", "cmd_a", "cmd_b",
+    ]
+    let digests: [u64; 17] = [0u64; 17]
+    let hi: u64 = 0u64
+    while hi < 17u64 {
+        assert test_set_cfg(0u64, "demo.hud", hud_modes[hi]) == 0i32
+        let (cnt, dig, sharp) = test_hud_snapshot_sharp(f_addr)
+        assert cnt > 0u32
+        assert sharp
+        digests[hi] = dig
+        hi += 1u64
+    }
+    assert digests[2u64] != digests[3u64]
+    assert digests[4u64] != digests[5u64]
+    assert digests[7u64] != digests[8u64]
+    assert digests[11u64] != digests[12u64]
+    assert digests[13u64] != digests[14u64]
+    assert digests[15u64] != digests[16u64]
+
+    // coords reflects live HF_CAM_POS updates.
+    assert test_set_cfg(0u64, "demo.hud", "coords") == 0i32
+    raw_write_f64(f_addr + wire.HF_CAM_POS, 12.5f64)
+    raw_write_f64(f_addr + wire.HF_CAM_POS + 8u64, 64.0f64)
+    raw_write_f64(f_addr + wire.HF_CAM_POS + 16u64, -8.2f64)
+    let (_nc0, dc0, sc0) = test_hud_snapshot_sharp(f_addr)
+    assert sc0
+    raw_write_f64(f_addr + wire.HF_CAM_POS, -100.0f64)
+    let (_nc1, dc1, _sc1) = test_hud_snapshot_sharp(f_addr)
+    assert dc0 != dc1
+    raw_write_f64(f_addr + wire.HF_CAM_POS, 0.0f64)
+    raw_write_f64(f_addr + wire.HF_CAM_POS + 8u64, 0.0f64)
+    raw_write_f64(f_addr + wire.HF_CAM_POS + 16u64, 0.0f64)
+
+    // Animated machine_slow advances ember_scene_frame across HUD frames when ember.scene is none.
+    assert test_set_cfg(0u64, "demo.hud", "machine_slow") == 0i32
+    let (_nm0, dm0, _sm0) = test_hud_snapshot_sharp(f_addr)
+    let (_nm1, dm1, _sm1) = test_hud_snapshot_sharp(f_addr)
+    assert dm0 != dm1
+    let cm: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert cm.ember_scene_frame == 2u32
+    std.hot.box_put<RuntimeCore>(ch, move cm)
+
+    // Resetting demo.hud to "none" drops UI emission back to zero.
+    assert test_set_cfg(0u64, "demo.hud", "none") == 0i32
+    let (n_after, _d_after, _s_after) = test_hud_snapshot_sharp(f_addr)
+    assert n_after == 0u32
+
+    // Restore default config values and slots 0..5.
+    assert test_set_cfg(0u64, "ember.scene_color", "0xDC1F3AFF") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_param", "1.0") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_pos", "0,0,0") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_fps", "60.0") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_t", "") == 0i32
+    let cr: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let ri: u64 = 0u64
+    while ri < 6u64 {
+        cr.agent.mod_enabled[ri] = saved_enabled[ri]
+        ri += 1u64
+    }
+    let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+    sync_mod_tables(mut cr, mut br)
+    cr.active_hooks_mask = compute_active_hooks(cr, br.mods)
+    std.hot.box_put<HostBridge>(bh, move br)
+    write_active_mask(f_addr, cr.active_hooks_mask)
+    std.hot.box_put<RuntimeCore>(ch, move cr)
+}
+
+test "demo_config_parsers_accept_valid_and_reject_invalid" {
+    assert parse_demo_hex_rgba("0") is .Some(0u32)
+    assert parse_demo_hex_rgba("0x8F2D1AFF") is .Some(0x8F2D1AFFu32)
+    assert parse_demo_hex_rgba("0X4b1d52ff") is .Some(0x4B1D52FFu32)
+    assert parse_demo_hex_rgba("#DC1F3AFF") is .Some(0xDC1F3AFFu32)
+    assert parse_demo_hex_rgba("  22D3EEFF ") is .Some(0x22D3EEFFu32)
+    assert parse_demo_hex_rgba("") is .None
+    assert parse_demo_hex_rgba("0x123") is .None
+    assert parse_demo_hex_rgba("#123456789") is .None
+    assert parse_demo_hex_rgba("GGGGGGGG") is .None
+
+    match parse_demo_f32("1.5") {
+        .Some(v) => assert v == 1.5f32,
+        .None => assert false,
+    }
+    match parse_demo_f32(" -0.25 ") {
+        .Some(v) => assert v == -0.25f32,
+        .None => assert false,
+    }
+    assert parse_demo_f32("") is .None
+    assert parse_demo_f32("abc") is .None
+
+    match parse_demo_vec3(" 1.0, -2.5 , 3.25 ") {
+        .Some((x, y, z)) => assert x == 1.0f64 && y == -2.5f64 && z == 3.25f64,
+        .None => assert false,
+    }
+    assert parse_demo_vec3("1,2") is .None
+    assert parse_demo_vec3("1,2,3,4") is .None
+    assert parse_demo_vec3("1,bad,3") is .None
+
+    assert parse_ember_scene_kind("none") is .Some(EMBER_SCENE_NONE)
+    assert parse_ember_scene_kind("") is .Some(EMBER_SCENE_NONE)
+    assert parse_ember_scene_kind("relic") is .Some(EMBER_SCENE_RELIC)
+    assert parse_ember_scene_kind("wisp") is .Some(EMBER_SCENE_WISP)
+    assert parse_ember_scene_kind("slash") is .Some(EMBER_SCENE_SLASH)
+    assert parse_ember_scene_kind("sparks") is .Some(EMBER_SCENE_SPARKS)
+    assert parse_ember_scene_kind("burn") is .Some(EMBER_SCENE_BURN)
+    assert parse_ember_scene_kind("other") is .None
+
+    assert parse_demo_hud_kind("none") is .Some(DEMO_HUD_NONE)
+    assert parse_demo_hud_kind("") is .Some(DEMO_HUD_NONE)
+    assert parse_demo_hud_kind("coords") is .Some(DEMO_HUD_COORDS)
+    assert parse_demo_hud_kind("toast") is .Some(DEMO_HUD_TOAST)
+    assert parse_demo_hud_kind("tank_orange") is .Some(DEMO_HUD_TANK_ORANGE)
+    assert parse_demo_hud_kind("cmd_b") is .Some(DEMO_HUD_CMD_B)
+    assert parse_demo_hud_kind("nope") is .None
 }
