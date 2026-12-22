@@ -8607,28 +8607,137 @@ pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.D
     }
 }
 
-priv fn rhk_ensure_render_atlas(mut box_val: RhkLiveBox) needs { marrow.Assets } {
-    if box_val.atlas_loaded {
-        return
+priv enum RhkAssetRead {
+    Missing,
+    Invalid,
+    Found(Vec<u8>),
+}
+
+priv fn rhk_read_asset_bounded(path: str, max_bytes: u64) -> RhkAssetRead needs { marrow.Assets } {
+    let path_hash: u64 = marrow.channel_hash(path)
+    if !marrow.Assets.asset_exists(path_hash) {
+        return RhkAssetRead.Missing
     }
-    let path_hash: u64 = marrow.channel_hash(RS_ATLAS_MANIFEST_PATH)
-    let buf: Vec<u8> = Vec.filled<u8>(RHK_ATLAS_INITIAL_BUF, 0u8)
+    let init_cap: u64 = if RHK_ATLAS_INITIAL_BUF < max_bytes { RHK_ATLAS_INITIAL_BUF } else { max_bytes }
+    if init_cap == 0u64 {
+        return RhkAssetRead.Invalid
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(init_cap, 0u8)
     let total: i64 = marrow.Assets.read_asset(path_hash, mut buf.view_of_mut())
-    if total <= 0i64 || total.to_u64() > RHK_ATLAS_MAX_BYTES {
-        return
+    if total < 0i64 {
+        return RhkAssetRead.Missing
+    }
+    if total == 0i64 || total.to_u64() > max_bytes {
+        return RhkAssetRead.Invalid
     }
     let need: u64 = total.to_u64()
     if need > buf.len() {
         let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
         let got: i64 = marrow.Assets.read_asset(path_hash, mut big.view_of_mut())
         if got != total {
-            return
+            return RhkAssetRead.Invalid
         }
         buf = move big
+    } else if need < buf.len() {
+        buf.truncate(need)
     }
-    if RsAtlasUvs.from_manifest_json(buf.view_of()[0u64..need]) is .Some(parsed) {
-        box_val.render_atlas = move parsed
-        box_val.atlas_loaded = true
+    RhkAssetRead.Found(move buf)
+}
+
+priv fn rhk_try_upload_atlas_png(path: str, max_bytes: u64) -> u32 needs { marrow.Assets, marrow.GpuV2 } {
+    match rhk_read_asset_bounded(path, max_bytes) {
+        .Found(png_bytes) => {
+            let dec_opt: Option<image.RgbaImage> = try {
+                .Some(image.decode_png_rgba8(png_bytes.view_of())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match dec_opt {
+                .Some(img) => {
+                    let expected: u64 = img.width.to_u64() * img.height.to_u64() * 4u64
+                    if img.width == 0u32 || img.height == 0u32 || img.pixels.len() != expected {
+                        0u32
+                    } else {
+                        marrow.GpuV2.texture_upload_rgba8(img.width, img.height, img.pixels.view_of(), 0u32)
+                    }
+                },
+                .None => 0u32,
+            }
+        },
+        .Missing => 0u32,
+        .Invalid => 0u32,
+    }
+}
+
+priv fn rhk_ensure_render_atlas(mut box_val: RhkLiveBox) needs { marrow.Assets, marrow.GpuV2 } {
+    let max_bytes: u64 = if RHK_ATLAS_MAX_BYTES < marrow.BMOD_MAX_RESP_BYTES - 12u64 {
+        RHK_ATLAS_MAX_BYTES
+    } else {
+        marrow.BMOD_MAX_RESP_BYTES - 12u64
+    }
+    if !box_val.atlas_loaded {
+        let from_mod: bool = false
+        let loaded_opt: Option<RsAtlasUvs> = match rhk_read_asset_bounded(RS_MOD_ATLAS_MANIFEST_PATH, max_bytes) {
+            .Found(raw) => {
+                from_mod = true
+                RsAtlasUvs.from_manifest_json(raw.view_of())
+            },
+            .Invalid => .None,
+            .Missing => {
+                let sh_hash: u64 = marrow.channel_hash(RS_ATLAS_MANIFEST_PATH)
+                let probe: [u8; 1] = [0u8; 1]
+                let sh_total: i64 = if marrow.Assets.asset_exists(sh_hash) {
+                    marrow.Assets.read_asset(sh_hash, mut probe)
+                } else {
+                    -1i64
+                }
+                if sh_total <= 0i64 || sh_total.to_u64() == box_val.render_cache.atlas_shared_rejected_len {
+                    .None
+                } else {
+                    match rhk_read_asset_bounded(RS_ATLAS_MANIFEST_PATH, max_bytes) {
+                        .Found(raw) => match RsAtlasUvs.from_manifest_json(raw.view_of()) {
+                            .Some(parsed) => {
+                                if RsAtlasUvs.has_refinedstorage_sprites(parsed) {
+                                    box_val.render_cache.atlas_shared_rejected_len = 0u64
+                                    .Some(move parsed)
+                                } else {
+                                    box_val.render_cache.atlas_shared_rejected_len = sh_total.to_u64()
+                                    .None
+                                }
+                            },
+                            .None => {
+                                box_val.render_cache.atlas_shared_rejected_len = sh_total.to_u64()
+                                .None
+                            },
+                        },
+                        .Invalid => {
+                            box_val.render_cache.atlas_shared_rejected_len = sh_total.to_u64()
+                            .None
+                        },
+                        .Missing => .None,
+                    }
+                }
+            },
+        }
+        if loaded_opt is .Some(parsed) {
+            box_val.render_atlas = move parsed
+            box_val.atlas_loaded = true
+            box_val.render_cache.atlas_from_mod_scope = from_mod
+            box_val.render_cache.atlas_tex_attempted = false
+        }
+    }
+    if box_val.atlas_loaded && !box_val.render_cache.atlas_tex_attempted {
+        box_val.render_cache.atlas_tex_attempted = true
+        let tid: u32 = if box_val.render_cache.atlas_from_mod_scope {
+            let t0: u32 = rhk_try_upload_atlas_png("marrow/refinedstorage/atlas_main.png", max_bytes)
+            if t0 != 0u32 { t0 } else { rhk_try_upload_atlas_png("marrow/refinedstorage/atlas_0.png", max_bytes) }
+        } else {
+            let t0: u32 = rhk_try_upload_atlas_png("marrow/atlas_main.png", max_bytes)
+            if t0 != 0u32 { t0 } else { rhk_try_upload_atlas_png("marrow/atlas_0.png", max_bytes) }
+        }
+        if tid != 0u32 {
+            rrl_set_atlas_texture(mut box_val.render_cache, tid)
+        }
     }
 }
 
@@ -8649,6 +8758,9 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
             if !rhk_ensure_world_hydrated_data(mut box_val) || !box_val.has_world || box_val.state.world.nodes.alive.len() == 0u64 {
                 RsRenderCache.clear(mut box_val.render_cache)
                 RsRenderCache.release_gpu_handles(mut box_val.render_cache)
+                box_val.atlas_loaded = false
+                box_val.render_atlas = RsAtlasUvs.new()
+                box_val.render_cache.atlas_shared_rejected_len = 0u64
                 box_val.last_render_stats = RsRenderStats.zero()
                 return 0u32
             }
