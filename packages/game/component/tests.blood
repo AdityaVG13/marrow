@@ -1381,3 +1381,110 @@ test "intern_table_retain_n_saturating_and_zero_alloc" {
     assert zero_alloc_retain_n_probe(mut tbl, id3, 777u32)
     assert tbl.refcount(id3) == U32_MAX
 }
+
+test "component_intern_blood_range_isolation_exhaustion_and_wrap_safety" {
+    assert BLOOD_META_ID_MIN == 0x8000_0000u32
+    assert BLOOD_META_ID_MAX == 0xFFFF_FFFEu32
+
+    let b1: Vec<u8> = ct_damage_bytes(201i32)
+    let b2: Vec<u8> = ct_damage_bytes(202i32)
+    let b3: Vec<u8> = ct_damage_bytes(203i32)
+    let b4: Vec<u8> = ct_damage_bytes(204i32)
+    let b5: Vec<u8> = ct_damage_bytes(205i32)
+
+    // Default constructor keeps starting at 1u32.
+    let def_tbl: ComponentInternTable = ComponentInternTable.new()
+    assert def_tbl.intern_canonical(b1.view_of()) == .Some(1u32)
+    assert def_tbl.intern_canonical(b2.view_of()) == .Some(2u32)
+
+    // Blood-range constructor uses default limits and allocates strictly from 0x8000_0000.
+    let tbl: ComponentInternTable = ComponentInternTable.new_blood_range()
+    assert tbl.is_empty()
+    assert tbl.max_entries() == DEFAULT_MAX_ENTRIES
+    assert tbl.max_bytes() == DEFAULT_MAX_BYTES
+    assert tbl.intern_canonical(empty_patch_bytes().view_of()) == .Some(META_ID_EMPTY)
+    assert tbl.intern_canonical(b1.view_of()) == .Some(BLOOD_META_ID_MIN)
+    assert tbl.intern_canonical(b2.view_of()) == .Some(0x8000_0001u32)
+    assert tbl.intern_canonical(b3.view_of()) == .Some(0x8000_0002u32)
+
+    // Lowest-ID-first reuse remains inside the Blood range.
+    assert tbl.release(0x8000_0001u32)
+    assert tbl.release(BLOOD_META_ID_MIN)
+    assert tbl.intern_canonical(b4.view_of()) == .Some(BLOOD_META_ID_MIN)
+    assert tbl.intern_canonical(b5.view_of()) == .Some(0x8000_0001u32)
+
+    // Importing JVM-range peer IDs stays allowed and releasing them never leaks into local allocation.
+    let b_j1: Vec<u8> = ct_damage_bytes(210i32)
+    let b_j2: Vec<u8> = ct_damage_bytes(211i32)
+    let b_after: Vec<u8> = ct_damage_bytes(212i32)
+    assert !tbl.insert_with_id(META_ID_EMPTY, b_j1.view_of())
+    assert !tbl.insert_with_id(0xFFFF_FFFFu32, b_j1.view_of())
+    assert tbl.insert_with_id(1u32, b_j1.view_of())
+    assert tbl.insert_with_id(0x7FFF_FFFFu32, b_j2.view_of())
+    assert tbl.release(1u32)
+    assert tbl.release(0x7FFF_FFFFu32)
+    assert tbl.free_ids.len() == 0u64
+    let .Some(next_local) = tbl.intern_canonical(b_after.view_of()) else { assert false; return }
+    assert next_local == 0x8000_0003u32
+    assert next_local >= BLOOD_META_ID_MIN && next_local <= BLOOD_META_ID_MAX
+
+    // Out-of-range IDs injected into free_ids are dropped by prune_free_ids and skipped by alloc_meta_id.
+    heap_push_u32(mut tbl.free_ids, 0u32)
+    heap_push_u32(mut tbl.free_ids, 1u32)
+    heap_push_u32(mut tbl.free_ids, 0x7FFF_FFFFu32)
+    heap_push_u32(mut tbl.free_ids, 0xFFFF_FFFFu32)
+    let b_skip: Vec<u8> = ct_damage_bytes(213i32)
+    assert tbl.intern_canonical(b_skip.view_of()) == .Some(0x8000_0004u32)
+    heap_push_u32(mut tbl.free_ids, 7u32)
+    heap_push_u32(mut tbl.free_ids, 0xFFFF_FFFFu32)
+    prune_free_ids(mut tbl)
+    assert tbl.free_ids.len() == 0u64
+
+    // Exhaustion at BLOOD_META_ID_MAX (0xFFFF_FFFE) fails closed without wrapping or returning 0xFFFF_FFFF.
+    let exh: ComponentInternTable = ComponentInternTable.new_blood_range()
+    exh.next_id = BLOOD_META_ID_MAX - 1u32
+    assert exh.intern_canonical(b1.view_of()) == .Some(0xFFFF_FFFDu32)
+    assert exh.intern_canonical(b2.view_of()) == .Some(BLOOD_META_ID_MAX)
+    assert exh.next_id == 0xFFFF_FFFFu32
+    assert exh.intern_canonical(b3.view_of()).is_none()
+    assert exh.next_id == 0xFFFF_FFFFu32
+    assert exh.len() == 2u64
+    // Deduplication hit still succeeds while exhausted.
+    assert exh.intern_canonical(b2.view_of()) == .Some(BLOOD_META_ID_MAX)
+    assert exh.refcount(BLOOD_META_ID_MAX) == 2u32
+    // Releasing 0xFFFF_FFFE returns it to the reuse heap without overflowing next_id.
+    assert exh.release(BLOOD_META_ID_MAX)
+    assert exh.release(BLOOD_META_ID_MAX)
+    assert !exh.contains(BLOOD_META_ID_MAX)
+    assert exh.intern_canonical(b3.view_of()) == .Some(BLOOD_META_ID_MAX)
+    assert exh.intern_canonical(b4.view_of()).is_none()
+    assert exh.next_id == 0xFFFF_FFFFu32
+
+    // insert_with_id at BLOOD_META_ID_MAX skips cleanly and fails closed without wrapping on both constructors.
+    let collide_b: ComponentInternTable = ComponentInternTable.new_blood_range()
+    collide_b.next_id = BLOOD_META_ID_MAX
+    assert collide_b.insert_with_id(BLOOD_META_ID_MAX, b1.view_of())
+    assert collide_b.next_id == BLOOD_META_ID_MAX
+    assert collide_b.intern_canonical(b2.view_of()).is_none()
+    assert collide_b.next_id == 0xFFFF_FFFFu32
+    assert collide_b.release(BLOOD_META_ID_MAX)
+    assert collide_b.intern_canonical(b2.view_of()) == .Some(BLOOD_META_ID_MAX)
+
+    let collide_d: ComponentInternTable = ComponentInternTable.new()
+    collide_d.next_id = BLOOD_META_ID_MAX
+    assert collide_d.insert_with_id(BLOOD_META_ID_MAX, b1.view_of())
+    assert collide_d.intern_canonical(b2.view_of()).is_none()
+    assert collide_d.next_id == 0xFFFF_FFFFu32
+
+    // Free-ID churn on new_blood_range stays bounded by allocated span (not raw next_id offset).
+    let churn: ComponentInternTable = ComponentInternTable.new_blood_range()
+    assert churn.intern_canonical(b1.view_of()) == .Some(BLOOD_META_ID_MIN)
+    assert churn.release(BLOOD_META_ID_MIN)
+    let ci: u32 = 0u32
+    while ci < 300u32 {
+        assert churn.insert_with_id(BLOOD_META_ID_MIN, b1.view_of())
+        assert churn.release(BLOOD_META_ID_MIN)
+        ci += 1u32
+    }
+    assert churn.free_ids.len() <= 1u64 + FREE_ID_PRUNE_SLACK
+}

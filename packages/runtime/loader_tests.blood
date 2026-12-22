@@ -5542,9 +5542,42 @@ priv fn lt_make_ci_req(meta_id: u32, body: [u8]) -> Vec<u8> {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn lt_zero_alloc_ci_rejects(
+    slot: u32,
+    in_ptr: u64,
+    in_len: u32,
+    p_out: u64,
+    uh: u64,
+    bh: u64,
+) -> bool needs { sys.SysC } {
+    let sentinel: [u8; 1] = [0xFFu8]
+    sys.SysC.msys_mem_write(p_out, sentinel)
+    let rc: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_WORLD_WRITE,
+        abi_vtable.SVC_ALL_MASK,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_WW_COMPONENT_INTERN,
+        in_ptr,
+        in_len,
+        p_out,
+        1u32,
+        uh,
+        bh,
+    )
+    let got: [u8; 1] = [0xFFu8]
+    sys.SysC.msys_mem_copy(p_out, mut got)
+    rc == 1i32 && got[0u64] == 0u8
+}
+
+@budget(max_heap_allocs: 0)
 priv fn lt_zero_alloc_drops_and_ci_dispatch(
     slot: u32,
     p_zero_id: u64,
+    p_jvm_lo_id: u64,
+    p_jvm_hi_id: u64,
+    p_jvm_big_hdr: u64,
     p_inv_id: u64,
     p_empty: u64,
     p_over_hdr: u64,
@@ -5559,11 +5592,14 @@ priv fn lt_zero_alloc_drops_and_ci_dispatch(
     let caps: u64 = abi_vtable.SVC_ALL_MASK
     let act: u32 = BMOD_SLOT_FLAG_ACTIVE
     let r_sup: i32 = svc_dispatch_with_handles(abi_vtable.SVC_CORE, caps, act, 0u64, slot, marrow.OP_CORE_SUPPRESS_VANILLA_DROPS, 0u64, 0u32, 0u64, 0u32, uh, bh)
-    let r_z: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, act, 0u64, slot, marrow.OP_WW_COMPONENT_INTERN, p_zero_id, 12u32, p_out, 1u32, uh, bh)
-    let r_inv: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, act, 0u64, slot, marrow.OP_WW_COMPONENT_INTERN, p_inv_id, 12u32, p_out, 1u32, uh, bh)
-    let r_emp: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, act, 0u64, slot, marrow.OP_WW_COMPONENT_INTERN, p_empty, 8u32, p_out, 1u32, uh, bh)
+    let rej_z: bool = lt_zero_alloc_ci_rejects(slot, p_zero_id, 12u32, p_out, uh, bh)
+    let rej_jlo: bool = lt_zero_alloc_ci_rejects(slot, p_jvm_lo_id, 12u32, p_out, uh, bh)
+    let rej_jhi: bool = lt_zero_alloc_ci_rejects(slot, p_jvm_hi_id, 12u32, p_out, uh, bh)
+    let rej_jbig: bool = lt_zero_alloc_ci_rejects(slot, p_jvm_big_hdr, 308u32, p_out, uh, bh)
+    let rej_inv: bool = lt_zero_alloc_ci_rejects(slot, p_inv_id, 12u32, p_out, uh, bh)
+    let rej_emp: bool = lt_zero_alloc_ci_rejects(slot, p_empty, 8u32, p_out, uh, bh)
     let over_in_len: u32 = (marrow.CMD_COMPONENT_INTERN_MAX_BYTES + 9u64).to_u32()
-    let r_ov: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, act, 0u64, slot, marrow.OP_WW_COMPONENT_INTERN, p_over_hdr, over_in_len, p_out, 1u32, uh, bh)
+    let rej_ov: bool = lt_zero_alloc_ci_rejects(slot, p_over_hdr, over_in_len, p_out, uh, bh)
     let r_s16: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, act, 0u64, slot, marrow.OP_WW_COMPONENT_INTERN, p_ok_16, 24u32, p_out, 1u32, uh, bh)
     let r_s256: i32 = svc_dispatch_with_handles(abi_vtable.SVC_WORLD_WRITE, caps, act, 0u64, slot, marrow.OP_WW_COMPONENT_INTERN, p_ok_256, 264u32, p_out, 1u32, uh, bh)
     let r_bf: i32 = if expect_ok_live {
@@ -5575,10 +5611,13 @@ priv fn lt_zero_alloc_drops_and_ci_dispatch(
     sys.SysC.msys_mem_copy(p_out, mut b_out)
     let last_ok: bool = if expect_ok_live { b_out[0u64] == 1u8 } else { b_out[0u64] == 0u8 }
     r_sup == abi_vtable.SVC_ERR_OK
-        && r_z == 1i32
-        && r_inv == 1i32
-        && r_emp == 1i32
-        && r_ov == 1i32
+        && rej_z
+        && rej_jlo
+        && rej_jhi
+        && rej_jbig
+        && rej_inv
+        && rej_emp
+        && rej_ov
         && r_s16 == 1i32
         && r_s256 == 1i32
         && r_bf == 1i32
@@ -5681,11 +5720,17 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_COMPONENT_INTERN, ok_req.view_of(), mut empty) == abi_vtable.SVC_ERR_TOO_SMALL
         assert svc_dispatch_checked(abi_vtable.SVC_WORLD_WRITE, abi_vtable.SVC_BIT_WORLD_WRITE, BMOD_SLOT_FLAG_ACTIVE, 0u64, slot, marrow.OP_WW_COMPONENT_INTERN, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNSUPPORTED
 
+        assert marrow.COMPONENT_BLOOD_META_ID_MIN == 0x8000_0000u32
+        assert marrow.COMPONENT_BLOOD_META_ID_MAX == 0xFFFF_FFFEu32
         let z_req: Vec<u8> = lt_make_ci_req(0u32, mcp1)
+        let jlo_req: Vec<u8> = lt_make_ci_req(1u32, mcp1)
+        let jhi_req: Vec<u8> = lt_make_ci_req(0x7FFF_FFFFu32, mcp1)
         let inv_req: Vec<u8> = lt_make_ci_req(0xFFFF_FFFFu32, mcp1)
         let emp_req: Vec<u8> = lt_make_ci_req(0x8000_0001u32, empty)
         let over_req: Vec<u8> = lt_make_ci_req(0x8000_0001u32, Vec.filled<u8>(marrow.CMD_COMPONENT_INTERN_MAX_BYTES + 1u64, 0x77u8).view_of())
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_COMPONENT_INTERN, z_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_COMPONENT_INTERN, jlo_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_COMPONENT_INTERN, jhi_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_COMPONENT_INTERN, inv_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_COMPONENT_INTERN, emp_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
         assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot, marrow.OP_WW_COMPONENT_INTERN, over_req.view_of(), mut out1) == 1i32 && out1[0u64] == 0u8
@@ -5762,6 +5807,9 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         let blob_256: Vec<u8> = Vec.filled<u8>(256u64, 0x5Cu8)
         let req_256: Vec<u8> = lt_make_ci_req(0x8000_00BBu32, blob_256.view_of())
         let p_z: u64 = RtC.mrt_alloc_zero(12u64)
+        let p_jlo: u64 = RtC.mrt_alloc_zero(12u64)
+        let p_jhi: u64 = RtC.mrt_alloc_zero(12u64)
+        let p_jbig: u64 = RtC.mrt_alloc_zero(8u64)
         let p_inv: u64 = RtC.mrt_alloc_zero(12u64)
         let p_emp: u64 = RtC.mrt_alloc_zero(8u64)
         let p_ov: u64 = RtC.mrt_alloc_zero(8u64)
@@ -5770,6 +5818,9 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         let p_bf: u64 = RtC.mrt_alloc_zero(8u64)
         let p_out: u64 = RtC.mrt_alloc_zero(4u64)
         defer RtC.mrt_free(p_z)
+        defer RtC.mrt_free(p_jlo)
+        defer RtC.mrt_free(p_jhi)
+        defer RtC.mrt_free(p_jbig)
         defer RtC.mrt_free(p_inv)
         defer RtC.mrt_free(p_emp)
         defer RtC.mrt_free(p_ov)
@@ -5779,17 +5830,23 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         defer RtC.mrt_free(p_out)
         raw_write_u32(p_z, 0u32)
         raw_write_u32(p_z + 4u64, 4u32)
+        raw_write_u32(p_jlo, 1u32)
+        raw_write_u32(p_jlo + 4u64, 4u32)
+        raw_write_u32(p_jhi, 0x7FFF_FFFFu32)
+        raw_write_u32(p_jhi + 4u64, 4u32)
+        raw_write_u32(p_jbig, 0x7FFF_FFFFu32)
+        raw_write_u32(p_jbig + 4u64, 300u32)
         raw_write_u32(p_inv, 0xFFFF_FFFFu32)
         raw_write_u32(p_inv + 4u64, 4u32)
-        raw_write_u32(p_emp, 1u32)
+        raw_write_u32(p_emp, 0x8000_0001u32)
         raw_write_u32(p_emp + 4u64, 0u32)
-        raw_write_u32(p_ov, 1u32)
+        raw_write_u32(p_ov, 0x8000_0001u32)
         raw_write_u32(p_ov + 4u64, (marrow.CMD_COMPONENT_INTERN_MAX_BYTES + 1u64).to_u32())
         sys.SysC.msys_mem_write(p_ok16, ok_req.view_of())
         sys.SysC.msys_mem_write(p_ok256, req_256.view_of())
         raw_write_u32(p_bf, 0x8000_9999u32)
         raw_write_u32(p_bf + 4u64, 300u32)
-        assert lt_zero_alloc_drops_and_ci_dispatch(slot, p_z, p_inv, p_emp, p_ov, p_ok16, p_ok256, p_bf, p_out, uh, bh, true)
+        assert lt_zero_alloc_drops_and_ci_dispatch(slot, p_z, p_jlo, p_jhi, p_jbig, p_inv, p_emp, p_ov, p_ok16, p_ok256, p_bf, p_out, uh, bh, true)
 
         // 5. Ring-full retention for component_interns, chunk_forces, clipboard, and chats.
         let tiny: u64 = lt_alloc_ring(64u64)
@@ -5798,22 +5855,32 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         b_ret.ring_routes.is_dual = true
         b_ret.ring_routes.server_cmd = tiny
         b_ret.ring_routes.client_cmd = tiny
-        assert rt_stage_pending_component_intern(mut b_ret, 10u32, mcp1)
-        assert rt_stage_pending_component_intern(mut b_ret, 11u32, mcp1)
-        assert rt_stage_pending_component_intern(mut b_ret, 12u32, mcp1)
+        // Staging and direct push reject 0, JVM-reserved IDs (1..=0x7FFF_FFFF), and sentinel 0xFFFF_FFFF.
+        assert !rt_stage_pending_component_intern(mut b_ret, 0u32, mcp1)
+        assert !rt_stage_pending_component_intern(mut b_ret, 1u32, mcp1)
+        assert !rt_stage_pending_component_intern(mut b_ret, 0x7FFF_FFFFu32, mcp1)
+        assert !rt_stage_pending_component_intern(mut b_ret, 0xFFFF_FFFFu32, mcp1)
+        assert !rt_push_component_intern(b_ret, 0u32, mcp1)
+        assert !rt_push_component_intern(b_ret, 1u32, mcp1)
+        assert !rt_push_component_intern(b_ret, 0x7FFF_FFFFu32, mcp1)
+        assert !rt_push_component_intern(b_ret, 0xFFFF_FFFFu32, mcp1)
+        assert b_ret.pending_component_interns.len() == 0u64 && dual_ring_peek_len(tiny) == DUAL_RING_EMPTY
+        assert rt_stage_pending_component_intern(mut b_ret, marrow.COMPONENT_BLOOD_META_ID_MIN, mcp1)
+        assert rt_stage_pending_component_intern(mut b_ret, 0x8000_000Bu32, mcp1)
+        assert rt_stage_pending_component_intern(mut b_ret, marrow.COMPONENT_BLOOD_META_ID_MAX, mcp1)
         // Each CMD_COMPONENT_INTERN record = 4 B prefix + 8 B CmdHeader + 16 B hdr + 16 B payload = 44 B (1 fits in 64 B).
         assert rt_flush_pending_component_interns(mut b_ret) == 1u64
         assert b_ret.pending_component_interns.len() == 2u64 && b_ret.pending_component_intern_bytes == 32u64
-        assert dual_ring_cmd_pop(tiny, mut pop_ci) is .Some((34u16, 0u16, 32u32)) && wire.get_u32_le(pop_ci, 0u64) == 10u32
+        assert dual_ring_cmd_pop(tiny, mut pop_ci) is .Some((34u16, 0u16, 32u32)) && wire.get_u32_le(pop_ci, 0u64) == marrow.COMPONENT_BLOOD_META_ID_MIN
         assert rt_flush_pending_component_interns(mut b_ret) == 1u64
-        assert dual_ring_cmd_pop(tiny, mut pop_ci) is .Some((34u16, 0u16, 32u32)) && wire.get_u32_le(pop_ci, 0u64) == 11u32
+        assert dual_ring_cmd_pop(tiny, mut pop_ci) is .Some((34u16, 0u16, 32u32)) && wire.get_u32_le(pop_ci, 0u64) == 0x8000_000Bu32
         assert rt_flush_pending_component_interns(mut b_ret) == 1u64 && b_ret.pending_component_interns.len() == 0u64 && b_ret.pending_component_intern_bytes == 0u64
-        assert dual_ring_cmd_pop(tiny, mut pop_ci) is .Some((34u16, 0u16, 32u32)) && wire.get_u32_le(pop_ci, 0u64) == 12u32
+        assert dual_ring_cmd_pop(tiny, mut pop_ci) is .Some((34u16, 0u16, 32u32)) && wire.get_u32_le(pop_ci, 0u64) == marrow.COMPONENT_BLOOD_META_ID_MAX
 
         // Live push returns false when ring cannot fit record (fail closed).
-        assert rt_stage_pending_component_intern(mut b_ret, 13u32, mcp1)
+        assert rt_stage_pending_component_intern(mut b_ret, 0x8000_000Du32, mcp1)
         assert rt_flush_pending_component_interns(mut b_ret) == 1u64
-        assert !rt_push_component_intern(b_ret, 14u32, mcp1)
+        assert !rt_push_component_intern(b_ret, 0x8000_000Eu32, mcp1)
         assert dual_ring_cmd_pop(tiny, mut pop_ci).is_some()
 
         // rt_flush_pending_chunk_forces encoding + unbound retention + ring-full FIFO retention.
@@ -5869,13 +5936,13 @@ test "sdk_v2_suppress_drops_component_intern_and_flush_helpers" {
         let b_cap: HostBridge = HostBridge.new()
         let ci: u32 = 0u32
         while ci.to_u64() < marrow.COMPONENT_INTERN_MAX_PENDING {
-            assert rt_stage_pending_component_intern(mut b_cap, 1u32 + ci, [0x11u8])
+            assert rt_stage_pending_component_intern(mut b_cap, marrow.COMPONENT_BLOOD_META_ID_MIN + ci, [0x11u8])
             ci += 1u32
         }
         assert b_cap.pending_component_interns.len() == marrow.COMPONENT_INTERN_MAX_PENDING
-        assert !rt_stage_pending_component_intern(mut b_cap, 99999u32, [0x11u8])
+        assert !rt_stage_pending_component_intern(mut b_cap, marrow.COMPONENT_BLOOD_META_ID_MIN + 99999u32, [0x11u8])
         std.hot.box_put<HostBridge>(bh, move b_cap)
-        assert lt_zero_alloc_drops_and_ci_dispatch(slot, p_z, p_inv, p_emp, p_ov, p_ok16, p_ok256, p_bf, p_out, uh, bh, false)
+        assert lt_zero_alloc_drops_and_ci_dispatch(slot, p_z, p_jlo, p_jhi, p_jbig, p_inv, p_emp, p_ov, p_ok16, p_ok256, p_bf, p_out, uh, bh, false)
 
         // reset_all_bridge_slot_states clears staged interns and sim state.
         let b_pre: HostBridge = std.hot.box_take<HostBridge>(bh)

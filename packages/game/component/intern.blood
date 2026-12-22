@@ -19,6 +19,12 @@ pub const DEFAULT_MAX_ENTRIES: u64 = 65536u64
 /// Default maximum total canonical payload bytes stored across live entries (`16 MiB`).
 pub const DEFAULT_MAX_BYTES: u64 = 16_777_216u64
 
+/// Lowest Blood-originated `meta_id` allocated by `ComponentInternTable.new_blood_range` (`0x8000_0000`).
+pub const BLOOD_META_ID_MIN: u32 = 0x8000_0000u32
+
+/// Highest Blood-originated `meta_id` allocated by `ComponentInternTable.new_blood_range` (`0xFFFF_FFFE`).
+pub const BLOOD_META_ID_MAX: u32 = 0xFFFF_FFFEu32
+
 /// Little-endian magic word `"MCD1"` (`[0x4D, 0x43, 0x44, 0x31]`) for delta frames.
 pub const DELTA_MAGIC: u32 = 0x3144434Du32
 
@@ -193,6 +199,8 @@ pub struct ComponentInternTable {
     priv by_id: Vec<u32>
     priv free_slots: Vec<u32>
     priv free_ids: Vec<u32>
+    priv min_id: u32
+    priv max_id: u32
     priv next_id: u32
     priv content_tombs: u64
     priv id_tombs: u64
@@ -208,11 +216,47 @@ pub fn ComponentInternTable.new() -> ComponentInternTable {
     ComponentInternTable.with_limits(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES)
 }
 
+/// Creates an empty `ComponentInternTable` with default entry and byte limits
+/// (`DEFAULT_MAX_ENTRIES`, `DEFAULT_MAX_BYTES`) that allocates local IDs strictly
+/// inside `[BLOOD_META_ID_MIN ..= BLOOD_META_ID_MAX]` (`0x8000_0000..=0xFFFF_FFFE`).
+///
+/// Peer IDs imported outside this range via `insert_with_id` or `apply_intern_delta`
+/// stay tracked without entering the local reuse heap when released. Once all IDs up
+/// to `BLOOD_META_ID_MAX` are exhausted and no freed IDs remain, new local allocations
+/// fail closed by returning `.None` instead of wrapping to `0`, the JVM range, or
+/// `0xFFFF_FFFF`.
+pub fn ComponentInternTable.new_blood_range() -> ComponentInternTable {
+    with_limits_in_range(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_BYTES, BLOOD_META_ID_MIN, BLOOD_META_ID_MAX)
+}
+
 /// Creates an empty `ComponentInternTable` enforcing `max_entries` and `max_bytes`.
 pub fn ComponentInternTable.with_limits(max_entries: u64, max_bytes: u64) -> ComponentInternTable {
+    with_limits_in_range(max_entries, max_bytes, 1u32, BLOOD_META_ID_MAX)
+}
+
+priv fn with_limits_in_range(
+    max_entries: u64,
+    max_bytes: u64,
+    min_id: u32,
+    max_id: u32,
+) -> ComponentInternTable {
     let eb: [u8; 12] = [0u8; 12]
     write_empty_header(mut eb)
     let eh: u64 = std.hash.xxh64(eb, 0u64)
+    let lo: u32 = if min_id == META_ID_EMPTY {
+        1u32
+    } else if min_id >= U32_MAX {
+        BLOOD_META_ID_MAX
+    } else {
+        min_id
+    }
+    let hi: u32 = if max_id >= U32_MAX {
+        BLOOD_META_ID_MAX
+    } else if max_id < lo {
+        lo
+    } else {
+        max_id
+    }
     let clamped_entries: u64 = if max_entries > HARD_MAX_ENTRIES { HARD_MAX_ENTRIES } else { max_entries }
     ComponentInternTable {
         arena: std.bytes.Bytes.new(),
@@ -227,7 +271,9 @@ pub fn ComponentInternTable.with_limits(max_entries: u64, max_bytes: u64) -> Com
         by_id: Vec.filled<u32>(INITIAL_TABLE_CAP, BUCKET_EMPTY),
         free_slots: Vec.new<u32>(),
         free_ids: Vec.new<u32>(),
-        next_id: 1u32,
+        min_id: lo,
+        max_id: hi,
+        next_id: lo,
         content_tombs: 0u64,
         id_tombs: 0u64,
         live_count: 0u64,
@@ -366,7 +412,7 @@ priv fn prune_free_ids(mut t: ComponentInternTable) {
     let i: u64 = 0u64
     while i < t.free_ids.len() {
         let cand: u32 = t.free_ids[i]
-        if cand != META_ID_EMPTY && cand < t.next_id && cand != prev {
+        if cand >= t.min_id && cand <= t.max_id && cand < t.next_id && cand != prev {
             if find_id_entry(t, cand).is_none() {
                 cleaned.push(cand)
             }
@@ -383,11 +429,11 @@ priv fn alloc_meta_id(mut t: ComponentInternTable) -> Option<u32> {
         let .Some(cand) = heap_pop_u32(mut t.free_ids) else {
             break
         }
-        if cand != META_ID_EMPTY && cand < t.next_id && find_id_entry(t, cand).is_none() {
+        if cand >= t.min_id && cand <= t.max_id && cand < t.next_id && find_id_entry(t, cand).is_none() {
             return .Some(cand)
         }
     }
-    while t.next_id < U32_MAX {
+    while t.next_id <= t.max_id {
         let cand: u32 = t.next_id
         t.next_id += 1u32
         if find_id_entry(t, cand).is_none() {
@@ -805,9 +851,10 @@ pub fn ComponentInternTable.release(mut t: ComponentInternTable, meta_id: u32) -
     t.entry_ref[e] = 0u32
     t.free_slots.push(e.to_u32())
 
-    if meta_id < t.next_id {
+    if meta_id >= t.min_id && meta_id <= t.max_id && meta_id < t.next_id {
         heap_push_u32(mut t.free_ids, meta_id)
-        let id_bound: u64 = if t.max_entries < t.next_id.to_u64() { t.max_entries } else { t.next_id.to_u64() }
+        let span: u64 = t.next_id.to_u64() - t.min_id.to_u64()
+        let id_bound: u64 = if t.max_entries < span { t.max_entries } else { span }
         if t.free_ids.len() > id_bound + FREE_ID_PRUNE_SLACK {
             prune_free_ids(mut t)
         }
