@@ -312,6 +312,8 @@ export const VALID_STATE_FIELDS: ReadonlySet<string> = new Set([
   "splash_done",
   "recording",
   "tracing",
+  "in_world",
+  "abi_schema_hash",
   "mc_version",
   "active_pack",
   "dim",
@@ -320,6 +322,7 @@ export const VALID_STATE_FIELDS: ReadonlySet<string> = new Set([
   "trap_count",
   "frame",
   "active_job_id",
+  "dropped_commands",
 ]);
 const CASE_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const MOD_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
