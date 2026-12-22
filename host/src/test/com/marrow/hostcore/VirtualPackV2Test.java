@@ -50,6 +50,9 @@ public final class VirtualPackV2Test {
             testClientModelNormalizationAndFallbacks();
             testMc26UvAtlasParticleAndOverrides();
             testMc26VanillaRenameAliases();
+            testLegacy17VanillaClasspathFallback();
+            testServerDataRecipeAdvancementLootDeferral();
+            testMc26UnresolvedTexturesBuiltinEntityAndPrefilters();
             testProxyBlockNoOcclusion();
 
             testChunkIngestHeaderAndLayout(backend);
@@ -839,7 +842,7 @@ public final class VirtualPackV2Test {
 
     private static void testOffHeapSlotAndClotFileMount(NativeBackend backend) throws IOException {
         VfsSection sec = buildVfs(
-            entry("assets/off/models/item/gem.json", "{\"parent\":\"item/generated\"}"),
+            entry("assets/off/models/item/gem.json", "{\"parent\":\"item/generated\",\"textures\":{\"layer0\":\"off:item/gem\"}}"),
             entry("data/off/recipes/gem.json", "{\"type\":\"crafting_shapeless\"}")
         );
         OffHeapRegion vfsReg = backend.allocAligned(sec.vfs.length, 64L);
@@ -849,7 +852,7 @@ public final class VirtualPackV2Test {
 
         VirtualPackV2 vpOff = new VirtualPackV2(HostAbi.MC_26_1_2);
         vpOff.mountSlot(0, vfsReg, arenaReg);
-        checkStr("{\"parent\":\"item/generated\"}", vpOff.getResource(false, "off", "models/item/gem.json"), "off-heap asset");
+        checkStr("{\"parent\":\"item/generated\",\"textures\":{\"layer0\":\"off:item/gem\"}}", vpOff.getResource(false, "off", "models/item/gem.json"), "off-heap asset");
         checkStr("{\"type\":\"crafting_shapeless\"}", vpOff.getResource(true, "off", "recipes/gem.json"), "off-heap data");
         checkEq(setOf("off"), vpOff.getNamespaces(false), "off-heap client ns");
         checkEq(setOf("off"), vpOff.getNamespaces(true), "off-heap server ns");
@@ -858,7 +861,7 @@ public final class VirtualPackV2Test {
         byte[] clot = buildClotImage(sec.vfs, sec.count, sec.arena);
         VirtualPackV2 vpImg = new VirtualPackV2(HostAbi.MC_1_21_1);
         vpImg.mountClotImage(0, clot, true);
-        checkStr("{\"parent\":\"item/generated\"}", vpImg.getResource(false, "off", "models/item/gem.json"), "clot image asset");
+        checkStr("{\"parent\":\"item/generated\",\"textures\":{\"layer0\":\"off:item/gem\"}}", vpImg.getResource(false, "off", "models/item/gem.json"), "clot image asset");
 
         Path tmpDir = Files.createTempDirectory("marrow-vpack-v2-test-");
         Path clotFile = tmpDir.resolve("pack.clot");
@@ -1412,6 +1415,7 @@ public final class VirtualPackV2Test {
             entry("assets/demo/models/item/base_with_p.json", parentWithParticle),
             entry("assets/demo/models/item/blue_part.json", childInheritsParticle),
             entry("assets/demo/models/block/cube_all.json", cubeAllNoParticle),
+            entry("assets/demo/models/block/ctrl_off.json", cubeAllNoParticle),
             entry("assets/demo/models/item/ctrl.json", overridesOnly),
             entry("assets/minecraft/atlases/blocks.json", existingBlocksAtlas)
         );
@@ -1670,6 +1674,371 @@ public final class VirtualPackV2Test {
         checkStr(customChain, empty26.getResource(false, "minecraft", "models/block/chain.json"), "26.1.2 explicit block/chain override wins");
     }
 
+    private static void testLegacy17VanillaClasspathFallback() throws Exception {
+        Path tmpDir = Files.createTempDirectory("vp2-mc17-cp-");
+        Path bucketFile = tmpDir.resolve("assets/minecraft/textures/items/bucket_empty.png");
+        Path stickFile = tmpDir.resolve("assets/minecraft/textures/items/stick.png");
+        Path waterFile = tmpDir.resolve("assets/minecraft/textures/blocks/water_still.png");
+        Path waterMeta = tmpDir.resolve("assets/minecraft/textures/blocks/water_still.png.mcmeta");
+        Path fireFile = tmpDir.resolve("assets/minecraft/textures/blocks/fire_layer_0.png");
+        Path fireMeta = tmpDir.resolve("assets/minecraft/textures/blocks/fire_layer_0.png.mcmeta");
+        Path soulSandFile = tmpDir.resolve("assets/minecraft/textures/blocks/soul_sand.png");
+        Files.createDirectories(bucketFile.getParent());
+        Files.createDirectories(waterFile.getParent());
+        Files.write(bucketFile, "cp-bucket-empty".getBytes(StandardCharsets.UTF_8));
+        Files.write(stickFile, "cp-stick".getBytes(StandardCharsets.UTF_8));
+        Files.write(waterFile, "cp-water-still".getBytes(StandardCharsets.UTF_8));
+        Files.write(waterMeta, "cp-water-meta".getBytes(StandardCharsets.UTF_8));
+        Files.write(fireFile, "cp-fire-0".getBytes(StandardCharsets.UTF_8));
+        Files.write(fireMeta, "cp-fire-meta".getBytes(StandardCharsets.UTF_8));
+        Files.write(soulSandFile, "cp-soul-sand".getBytes(StandardCharsets.UTF_8));
+
+        VfsSection modSlot = buildVfs(
+            entry("assets/mek/models/item/brine_bucket.json", "{\"parent\":\"neoforge:item/bucket\",\"fluid\":\"mek:brine\",\"loader\":\"neoforge:fluid_container\"}"),
+            entry("assets/mek/models/block/heavy_water.json", "{\"textures\":{\"particle\":\"minecraft:block/water_still\"}}"),
+            entry("assets/rs/models/item/debug_stick.json", "{\"parent\":\"item/generated\",\"textures\":{\"layer0\":\"minecraft:item/stick\"}}"),
+            entry("assets/eio/blockstates/cold_fire.json", "{\"multipart\":[{\"apply\":[{\"model\":\"eio:block/fire_floor0\"}]}]}"),
+            entry("assets/eio/models/block/fire_floor0.json", "{\"parent\":\"minecraft:block/fire_floor0\"}"),
+            entry("assets/eio/blockstates/enderman_head.json", "{\"variants\":{\"\":{\"model\":\"minecraft:block/skull\"}}}"),
+            entry("assets/eio/blockstates/wall_enderman_head.json", "{\"variants\":{\"\":{\"model\":\"minecraft:block/skull\"}}}"),
+            entry("assets/eio/textures/items/brine_bucket.png.mcmeta", "orphan-mod-meta"),
+            entry("assets/mek/textures/items/brine_bucket.png.mcmeta", "orphan-mek-bucket-meta"),
+            entry("assets/mek/textures/fluid/oil.png", "mod-fluid-oil")
+        );
+
+        ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+        try (java.net.URLClassLoader cpLoader = new java.net.URLClassLoader(
+            new java.net.URL[] { tmpDir.toUri().toURL() },
+            prevTccl
+        )) {
+            Thread.currentThread().setContextClassLoader(cpLoader);
+            VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+            vp17.mountSlot(0, modSlot.vfs, modSlot.arena);
+
+            checkStr("cp-bucket-empty", vp17.getResource(false, "mek", "textures/items/brine_bucket.png"), "1.7.10 fluid_container bucket -> classpath bucket_empty");
+            check(vp17.resourceExists(false, "mek", "textures/items/brine_bucket.png"), "1.7.10 bucket exists via classpath");
+            check(vp17.getResource(false, "mek", "textures/items/brine_bucket.png.mcmeta") == null, "1.7.10 classpath bucket never inherits orphan clot mcmeta");
+            check(!vp17.resourceExists(false, "mek", "textures/items/brine_bucket.png.mcmeta"), "1.7.10 classpath bucket mcmeta resourceExists false");
+
+            // Model-less *_bucket.png checks textures/fluid/<stem>.png first, then bucket_empty.png.
+            checkStr("mod-fluid-oil", vp17.getResource(false, "mek", "textures/items/oil_bucket.png"), "1.7.10 model-less bucket uses textures/fluid/<stem>.png");
+            checkStr("cp-bucket-empty", vp17.getResource(false, "mek", "textures/items/unknown_bucket.png"), "1.7.10 model-less bucket falls back to bucket_empty");
+
+            // Animated vanilla water_still and fire_layer_0 carry their matching classpath .png.mcmeta.
+            checkStr("cp-water-still", vp17.getResource(false, "mek", "textures/blocks/heavy_water.png"), "1.7.10 heavy_water -> water_still");
+            checkStr("cp-water-meta", vp17.getResource(false, "mek", "textures/blocks/heavy_water.png.mcmeta"), "1.7.10 heavy_water mcmeta paired from classpath");
+            check(vp17.resourceExists(false, "mek", "textures/blocks/heavy_water.png.mcmeta"), "1.7.10 heavy_water mcmeta exists");
+            checkStr("cp-fire-0", vp17.getResource(false, "eio", "textures/blocks/cold_fire.png"), "1.7.10 cold_fire -> fire_layer_0");
+            checkStr("cp-fire-meta", vp17.getResource(false, "eio", "textures/blocks/cold_fire.png.mcmeta"), "1.7.10 cold_fire mcmeta paired from classpath");
+
+            checkStr("cp-stick", vp17.getResource(false, "rs", "textures/items/debug_stick.png"), "1.7.10 debug_stick -> stick");
+            check(vp17.getResource(false, "rs", "textures/items/debug_stick.png.mcmeta") == null, "1.7.10 debug_stick has no mcmeta");
+            checkStr("cp-soul-sand", vp17.getResource(false, "eio", "textures/blocks/enderman_head.png"), "1.7.10 enderman_head -> soul_sand");
+            checkStr("cp-soul-sand", vp17.getResource(false, "eio", "textures/blocks/wall_enderman_head.png"), "1.7.10 wall_enderman_head -> soul_sand");
+
+            // Direct minecraft: lookups are never proxied onto classpath.
+            check(vp17.getResource(false, "minecraft", "textures/items/bucket_empty.png") == null, "1.7.10 minecraft namespace not proxied to classpath");
+            // getRaw() and modern MC versions remain untouched.
+            check(vp17.getRaw("assets/mek/textures/items/brine_bucket.png") == null, "1.7.10 getRaw untouched");
+            VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+            vp21.mountSlot(0, modSlot.vfs, modSlot.arena);
+            check(vp21.getResource(false, "mek", "textures/items/brine_bucket.png") == null, "1.21.1 ignores legacy classpath fallback");
+
+            // Explicit clot minecraft: texture overrides classpath and stays isolated from classpath mcmeta.
+            VfsSection mcOverride = buildVfs(
+                entry("assets/minecraft/textures/blocks/water_still.png", "clot-water-static")
+            );
+            vp17.mountSlot(1, mcOverride.vfs, mcOverride.arena);
+            checkStr("clot-water-static", vp17.getResource(false, "mek", "textures/blocks/heavy_water.png"), "clot minecraft texture overrides classpath");
+            check(vp17.getResource(false, "mek", "textures/blocks/heavy_water.png.mcmeta") == null, "clot static minecraft texture does not inherit classpath mcmeta");
+        } finally {
+            Thread.currentThread().setContextClassLoader(prevTccl);
+            Files.deleteIfExists(soulSandFile);
+            Files.deleteIfExists(fireMeta);
+            Files.deleteIfExists(fireFile);
+            Files.deleteIfExists(waterMeta);
+            Files.deleteIfExists(waterFile);
+            Files.deleteIfExists(stickFile);
+            Files.deleteIfExists(bucketFile);
+            Files.deleteIfExists(bucketFile.getParent());
+            Files.deleteIfExists(waterFile.getParent());
+            Files.deleteIfExists(tmpDir.resolve("assets/minecraft/textures"));
+            Files.deleteIfExists(tmpDir.resolve("assets/minecraft"));
+            Files.deleteIfExists(tmpDir.resolve("assets"));
+            Files.deleteIfExists(tmpDir);
+        }
+    }
+
+    private static byte[] buildMinimalMcnt(String... itemIds) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[itemIds.length];
+        int[] lens = new int[itemIds.length];
+        for (int i = 0; i < itemIds.length; i++) {
+            byte[] b = itemIds[i].getBytes(StandardCharsets.UTF_8);
+            offs[i] = pool.size();
+            lens[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int itemOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int itemBytes = itemIds.length * ItemDef88.STRIDE;
+        int poolOff = itemOff + itemBytes;
+        int total = poolOff + poolBytes.length;
+        byte[] mcnt = new byte[total];
+        Xxh64.putLe32(mcnt, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(mcnt, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(mcnt, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(mcnt, 16, total);
+        Xxh64.putLe32(mcnt, 24, poolOff);
+        Xxh64.putLe32(mcnt, 28, poolBytes.length);
+        int dirBase = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, dirBase, itemOff);
+        Xxh64.putLe32(mcnt, dirBase + 4, itemIds.length);
+        Xxh64.putLe32(mcnt, dirBase + 8, ItemDef88.STRIDE);
+        for (int i = 0; i < itemIds.length; i++) {
+            int rec = itemOff + i * ItemDef88.STRIDE;
+            HostCoreRuntime.putLe64(mcnt, rec + ItemDef88.OFF_ID_HASH, Xxh64.hash(itemIds[i]));
+            Xxh64.putLe32(mcnt, rec + ItemDef88.OFF_NAME_OFF, offs[i]);
+            Xxh64.putLe32(mcnt, rec + ItemDef88.OFF_NAME_LEN, lens[i]);
+            mcnt[rec + ItemDef88.OFF_MAX_STACK] = 64;
+        }
+        System.arraycopy(poolBytes, 0, mcnt, poolOff, poolBytes.length);
+        return mcnt;
+    }
+
+    private static byte[] buildClotImageWithMcnt(byte[] vfs, int vfsCount, byte[] arena, byte[] mcnt) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] header = new byte[HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES];
+        out.write(header, 0, header.length);
+        int[] offGran = new int[16];
+        int[] elems = new int[16];
+        long[] lens = new long[16];
+        pad64(out);
+        offGran[VirtualPackV2.SECT_ASSET_VFS] = out.size() >>> 6;
+        elems[VirtualPackV2.SECT_ASSET_VFS] = vfsCount;
+        lens[VirtualPackV2.SECT_ASSET_VFS] = vfs.length;
+        out.write(vfs, 0, vfs.length);
+        pad64(out);
+        offGran[VirtualPackV2.SECT_DATA_ARENA] = out.size() >>> 6;
+        elems[VirtualPackV2.SECT_DATA_ARENA] = arena.length;
+        lens[VirtualPackV2.SECT_DATA_ARENA] = arena.length;
+        out.write(arena, 0, arena.length);
+        pad64(out);
+        offGran[HostCoreRuntime.SECT_CONTENT_DEFS] = out.size() >>> 6;
+        elems[HostCoreRuntime.SECT_CONTENT_DEFS] = 1;
+        lens[HostCoreRuntime.SECT_CONTENT_DEFS] = mcnt.length;
+        out.write(mcnt, 0, mcnt.length);
+        pad64(out);
+        byte[] img = out.toByteArray();
+        System.arraycopy("CLOTIMG1".getBytes(StandardCharsets.US_ASCII), 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        Xxh64.putLe32(img, 12, 1);
+        HostCoreRuntime.putLe64(img, 16, img.length);
+        Xxh64.putLe32(img, 24, 0);
+        Xxh64.putLe32(img, 28, HostCoreRuntime.SECT_CONTENT_DEFS + 1);
+        for (int i = 0; i < 16; i++) {
+            int base = HostCoreRuntime.CLOT_HEADER_BYTES + i * 16;
+            Xxh64.putLe32(img, base, offGran[i]);
+            Xxh64.putLe32(img, base + 4, elems[i]);
+            HostCoreRuntime.putLe64(img, base + 8, lens[i]);
+        }
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(img, 0, 32);
+        h.update(img, HostCoreRuntime.CLOT_HEADER_BYTES, img.length - HostCoreRuntime.CLOT_HEADER_BYTES);
+        System.arraycopy(h.digest(), 0, img, 32, 32);
+        return img;
+    }
+
+    private static void testServerDataRecipeAdvancementLootDeferral() {
+        String rObjValid = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:iron_ingot\"}},\"result\":{\"id\":\"mymod:gear\",\"count\":1}}";
+        String rStrValid = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"A\"],\"key\":{\"A\":\"#c:ingots/steel\"},\"result\":{\"id\":\"mymod:gear\",\"count\":1}}";
+        String rStrMissTag = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"A\"],\"key\":{\"A\":\"#c:ingots/missing\"},\"result\":{\"id\":\"mymod:gear\",\"count\":1}}";
+        String rCustomType = "{\"type\":\"mymod:crushing\",\"ingredient\":{\"item\":\"minecraft:iron_ingot\"},\"result\":{\"id\":\"mymod:gear\"}}";
+        String rUnkItem = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"mymod:unregistered_item\"],\"result\":{\"id\":\"mymod:gear\"}}";
+        String rNfCond = "{\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"}],\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"mymod:gear\"}}";
+        String rMcNs = "{\"type\":\"mymod:custom_override\"}";
+        String aValid = "{\"parent\":\"mymod:root\",\"criteria\":{\"got\":{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"mymod:gear\"}]}}}}";
+        String aCustomTrig = "{\"criteria\":{\"auto\":{\"trigger\":\"mymod:logged_in\"}}}";
+        String aCustomPred = "{\"criteria\":{\"x\":{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"predicates\":{\"mymod:full\":{}}}]}}}}";
+        String aUnkItem = "{\"criteria\":{\"x\":{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"mymod:unregistered_item\"}]}}}}";
+        String aMissTag = "{\"criteria\":{\"x\":{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"#c:ingots/missing\"}]}}}}";
+        String lValid = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1.0,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"mymod:gear\"}]}]}";
+        String lUnkItem = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1.0,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"mymod:unregistered_item\"}]}]}";
+        String lCustomFn = "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1.0,\"functions\":[{\"function\":\"mymod:copy_nbt\"}]}]}";
+        String tagSteel = "{\"values\":[\"mymod:gear\"]}";
+
+        VfsSection vfs = buildVfs(
+            entry("data/c/tags/item/ingots/steel.json", tagSteel),
+            entry("data/mymod/recipe/obj_valid.json", rObjValid),
+            entry("data/mymod/recipe/str_valid.json", rStrValid),
+            entry("data/mymod/recipe/str_miss_tag.json", rStrMissTag),
+            entry("data/mymod/recipe/custom_type.json", rCustomType),
+            entry("data/mymod/recipe/unk_item.json", rUnkItem),
+            entry("data/mymod/recipe/nf_cond.json", rNfCond),
+            entry("data/minecraft/recipe/mc_override.json", rMcNs),
+            entry("data/mymod/advancement/valid.json", aValid),
+            entry("data/mymod/advancement/custom_trig.json", aCustomTrig),
+            entry("data/mymod/advancement/custom_pred.json", aCustomPred),
+            entry("data/mymod/advancement/unk_item.json", aUnkItem),
+            entry("data/mymod/advancement/miss_tag.json", aMissTag),
+            entry("data/mymod/loot_table/valid.json", lValid),
+            entry("data/mymod/loot_table/unk_item.json", lUnkItem),
+            entry("data/mymod/loot_table/custom_fn.json", lCustomFn)
+        );
+        byte[] mcnt = buildMinimalMcnt("mymod:gear");
+        byte[] clot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, mcnt);
+
+        // 1.21.1 keeps object-ingredient recipe, defers string-ingredient recipes + custom/unknown entries.
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21.mountClotImage(0, clot, true);
+        checkStr(rObjValid, vp21.getResource(true, "mymod", "recipe/obj_valid.json"), "1.21.1 valid object recipe kept");
+        check(vp21.getResource(true, "mymod", "recipe/str_valid.json") == null, "1.21.1 string-ingredient recipe deferred");
+        check(vp21.getResource(true, "mymod", "recipe/str_miss_tag.json") == null, "1.21.1 string-ingredient missing-tag deferred");
+        check(vp21.getResource(true, "mymod", "recipe/custom_type.json") == null, "1.21.1 custom recipe type deferred");
+        check(vp21.getResource(true, "mymod", "recipe/unk_item.json") == null, "1.21.1 unknown-item recipe deferred");
+        check(vp21.getResource(true, "mymod", "recipe/nf_cond.json") == null, "1.21.1 neoforge:conditions recipe deferred");
+        checkStr(rMcNs, vp21.getResource(true, "minecraft", "recipe/mc_override.json"), "minecraft namespace recipe not deferred");
+        checkStr(aValid, vp21.getResource(true, "mymod", "advancement/valid.json"), "1.21.1 valid advancement kept");
+        check(vp21.getResource(true, "mymod", "advancement/custom_trig.json") == null, "1.21.1 custom trigger advancement deferred");
+        check(vp21.getResource(true, "mymod", "advancement/custom_pred.json") == null, "1.21.1 custom predicate advancement deferred");
+        check(vp21.getResource(true, "mymod", "advancement/unk_item.json") == null, "1.21.1 unknown-item advancement deferred");
+        checkStr(aMissTag, vp21.getResource(true, "mymod", "advancement/miss_tag.json"), "1.21.1 missing tag advancement kept");
+        checkStr(lValid, vp21.getResource(true, "mymod", "loot_table/valid.json"), "1.21.1 valid loot_table kept");
+        check(vp21.getResource(true, "mymod", "loot_table/unk_item.json") == null, "1.21.1 unknown-item loot_table deferred");
+        check(vp21.getResource(true, "mymod", "loot_table/custom_fn.json") == null, "1.21.1 custom function loot_table deferred");
+        checkEq(10, vp21.deferredServerDataCount(), "1.21.1 deferred count = 5 recipe + 3 adv + 2 loot");
+        // getRaw() stays 100% untouched.
+        checkStr(rCustomType, vp21.getRaw("data/mymod/recipe/custom_type.json"), "getRaw keeps deferred recipe");
+        checkStr(lUnkItem, vp21.getRaw("data/mymod/loot_table/unk_item.json"), "getRaw keeps deferred loot_table");
+        checkStr(aCustomTrig, vp21.getRaw("data/mymod/advancement/custom_trig.json"), "getRaw keeps deferred advancement");
+
+        // 26.1.2 keeps string-ingredient recipe with present tag, defers legacy object-ingredient + missing-tag.
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp26.mountClotImage(0, clot, true);
+        checkStr(rStrValid, vp26.getResource(true, "mymod", "recipe/str_valid.json"), "26.1.2 valid string recipe kept");
+        check(vp26.getResource(true, "mymod", "recipe/obj_valid.json") == null, "26.1.2 legacy object recipe deferred");
+        check(vp26.getResource(true, "mymod", "recipe/str_miss_tag.json") == null, "26.1.2 missing-tag recipe deferred");
+        check(vp26.getResource(true, "mymod", "advancement/miss_tag.json") == null, "26.1.2 missing-tag advancement deferred");
+        checkStr(aValid, vp26.getResource(true, "mymod", "advancement/valid.json"), "26.1.2 valid advancement kept");
+        checkStr(lValid, vp26.getResource(true, "mymod", "loot_table/valid.json"), "26.1.2 valid loot_table kept");
+        checkEq(11, vp26.deferredServerDataCount(), "26.1.2 deferred count = 5 recipe + 4 adv + 2 loot");
+    }
+
+    private static void testMc26UnresolvedTexturesBuiltinEntityAndPrefilters() {
+        String cubeAllWithEl = "{\"parent\":\"block/cube_all\",\"textures\":{\"particle\":\"demo:block/p\",\"0\":\"demo:block/a\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"north\":{\"texture\":\"#0\"}}}]}";
+        String laserConn = "{\"textures\":{\"0\":\"demo:block/lc\",\"particle\":\"demo:block/lc\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"north\":{\"texture\":\"#0\"},\"up\":{\"texture\":\"#missing\"}}}]}";
+        String pvCell = "{\"parent\":\"block/block\",\"textures\":{\"particle\":\"#panel\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,1,16],\"faces\":{\"up\":{\"texture\":\"#panel\"},\"north\":{\"texture\":\"#side\"}}}]}";
+        String cableBase = "{\"parent\":\"block/block\","
+            + "\"elements\":[{\"from\":[6,6,6],\"to\":[10,10,10],\"faces\":{\"north\":{\"texture\":\"#cable\"}}}]}";
+        String itemProxy = "{\"parent\":\"minecraft:item/generated\"}";
+        String paintedSand = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:sand\"}";
+        String paintedTrap = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:oak_trapdoor\"}";
+        String paintedFence = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:oak_fence\"}";
+        String dataBased = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:block/qio_unlit\"}";
+        String qioUnlit = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/p\"}}";
+        String objLeft = "{\"loader\":\"neoforge:obj\",\"model\":\"demo:models/entity/tool_left.obj\"}";
+        String toolFb = "{\"textures\":{\"particle\":\"demo:block/p\"}}";
+        // Bonus: texture path containing "particle" must still trigger particle injection.
+        String particleDust = "{\"parent\":\"block/block\",\"textures\":{\"all\":\"demo:block/particle_dust\"}}";
+        // Bonus: mutual overrides-only cycle a -> b -> a, and a2 -> b2 (cycle) + valid c.
+        String ovA = "{\"parent\":\"minecraft:item/generated\",\"overrides\":[{\"predicate\":{\"s\":0},\"model\":\"demo:item/ov_b\"}]}";
+        String ovB = "{\"parent\":\"minecraft:item/generated\",\"overrides\":[{\"predicate\":{\"s\":0},\"model\":\"demo:item/ov_a\"}]}";
+        String ovSkip = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/missing_model\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/ov_a\"},"
+            + "{\"predicate\":{\"s\":2},\"model\":\"demo:block/qio_unlit\"}]}";
+        // Bonus: escaped slashes in parent-only pressure plate and block texture item\/chain.
+        String escParent = "{\"parent\":\"minecraft:item\\/oak_pressure_plate\"}";
+        String escBlockTex = "{\"textures\":{\"particle\":\"demo:block/p\",\"link\":\"item\\/chain\"}}";
+
+        VfsSection vfs = buildVfs(
+            entry("assets/demo/textures/block/cable/part_border.png", "border-png"),
+            entry("assets/demo/models/block/chargepad.json", cubeAllWithEl),
+            entry("assets/demo/models/block/laser_conn.json", laserConn),
+            entry("assets/demo/models/item/pv_cell.json", pvCell),
+            entry("assets/demo/models/item/cable/base.json", cableBase),
+            entry("assets/demo/models/item/item_proxy.json", itemProxy),
+            entry("assets/demo/models/block/painted_sand.json", paintedSand),
+            entry("assets/demo/models/block/painted_trap.json", paintedTrap),
+            entry("assets/demo/models/block/painted_fence.json", paintedFence),
+            entry("assets/demo/models/block/qio.json", dataBased),
+            entry("assets/demo/models/block/qio_unlit.json", qioUnlit),
+            entry("assets/demo/models/item/tool_left.json", objLeft),
+            entry("assets/demo/models/marrow_fallback/item/tool.json", toolFb),
+            entry("assets/demo/models/block/particle_dust.json", particleDust),
+            entry("assets/demo/models/item/ov_a.json", ovA),
+            entry("assets/demo/models/item/ov_b.json", ovB),
+            entry("assets/demo/models/item/ov_skip.json", ovSkip),
+            entry("assets/demo/models/item/esc_pp.json", escParent),
+            entry("assets/demo/models/block/esc_chain.json", escBlockTex)
+        );
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp26.mountSlot(0, vfs.vfs, vfs.arena);
+        vp21.mountSlot(0, vfs.vfs, vfs.arena);
+        vp17.mountSlot(0, vfs.vfs, vfs.arena);
+
+        // 1.21.1 and 1.7.10 remain untouched byte-for-byte.
+        checkStr(cubeAllWithEl, vp21.getResource(false, "demo", "models/block/chargepad.json"), "1.21.1 chargepad untouched");
+        checkStr(cubeAllWithEl, vp17.getResource(false, "demo", "models/block/chargepad.json"), "1.7.10 chargepad untouched");
+        checkStr(paintedSand, vp21.getResource(false, "demo", "models/block/painted_sand.json"), "1.21.1 painted_sand untouched");
+        checkStr(escParent, vp21.getResource(false, "demo", "models/item/esc_pp.json"), "1.21.1 esc_pp untouched");
+        checkStr(particleDust, vp21.getResource(false, "demo", "models/block/particle_dust.json"), "1.21.1 particle_dust untouched");
+
+        // 26.1.2 checks.
+        String cpOut = new String(vp26.getResource(false, "demo", "models/block/chargepad.json"), StandardCharsets.UTF_8);
+        check(cpOut.contains("\"parent\":\"minecraft:block/block\""), "26.1.2 cube_all with elements reparented to block/block: " + cpOut);
+        String lcOut = new String(vp26.getResource(false, "demo", "models/block/laser_conn.json"), StandardCharsets.UTF_8);
+        check(lcOut.contains("\"missing\":\"demo:block/lc\""), "26.1.2 #missing resolved from pickBestTexture: " + lcOut);
+        String pvOut = new String(vp26.getResource(false, "demo", "models/item/pv_cell.json"), StandardCharsets.UTF_8);
+        check(pvOut.contains("\"particle\":\"#panel\"") && pvOut.contains("\"panel\":\"minecraft:block/stone\"") && pvOut.contains("\"side\":\"minecraft:block/stone\""),
+            "26.1.2 pv_cell defines missing #panel/#side while keeping particle alias: " + pvOut);
+        String cbOut = new String(vp26.getResource(false, "demo", "models/item/cable/base.json"), StandardCharsets.UTF_8);
+        check(cbOut.contains("\"cable\":\"demo:block/cable/part_border\"") && cbOut.contains("\"particle\":\"demo:block/cable/part_border\""),
+            "26.1.2 cable/base defines #cable and particle from VFS probe: " + cbOut);
+        checkStr("{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/stick\"}}",
+            vp26.getResource(false, "demo", "models/item/item_proxy.json"), "26.1.2 bare item/generated gets layer0");
+        checkStr("{\"parent\":\"minecraft:block/sand\"}", vp26.getResource(false, "demo", "models/block/painted_sand.json"), "26.1.2 painted_sand -> minecraft:block/sand");
+        checkStr("{\"parent\":\"minecraft:block/oak_trapdoor_bottom\"}", vp26.getResource(false, "demo", "models/block/painted_trap.json"), "26.1.2 painted_trapdoor -> _bottom");
+        checkStr("{\"parent\":\"minecraft:block/oak_fence_post\"}", vp26.getResource(false, "demo", "models/block/painted_fence.json"), "26.1.2 painted_fence -> _post");
+        checkStr("{\"parent\":\"demo:block/qio_unlit\"}", vp26.getResource(false, "demo", "models/block/qio.json"), "26.1.2 data_based -> no_data parent");
+        checkStr(toolFb, vp26.getResource(false, "demo", "models/item/tool_left.json"), "26.1.2 _left obj uses base marrow_fallback");
+
+        // Particle prefilter with "particle_dust" path.
+        String pdOut = new String(vp26.getResource(false, "demo", "models/block/particle_dust.json"), StandardCharsets.UTF_8);
+        check(pdOut.contains("\"particle\":\"demo:block/particle_dust\""), "26.1.2 particle_dust path does not suppress particle injection: " + pdOut);
+
+        // Overrides cycle safety.
+        checkStr(ovA, vp26.getResource(false, "demo", "models/item/ov_a.json"), "26.1.2 mutual overrides cycle ov_a skipped");
+        checkStr(ovB, vp26.getResource(false, "demo", "models/item/ov_b.json"), "26.1.2 mutual overrides cycle ov_b skipped");
+        String skipOut = new String(vp26.getResource(false, "demo", "models/item/ov_skip.json"), StandardCharsets.UTF_8);
+        check(skipOut.contains("\"parent\":\"demo:block/qio_unlit\""), "26.1.2 overrides skips missing & cyclic candidate to pick valid target: " + skipOut);
+
+        // Escaped slashes in parent and block texture (plus blocks.json atlas).
+        checkStr("{\"parent\":\"minecraft:block/oak_pressure_plate\"}",
+            vp26.getResource(false, "demo", "models/item/esc_pp.json"), "26.1.2 escaped slash item\\/oak_pressure_plate remapped");
+        checkStr("{\"textures\":{\"particle\":\"demo:block/p\",\"link\":\"minecraft:block/marrow_item_alias/iron_chain\"}}",
+            vp26.getResource(false, "demo", "models/block/esc_chain.json"), "26.1.2 escaped slash item\\/chain remapped and aliased");
+        byte[] atlasBytes = vp26.getResource(false, "minecraft", "atlases/blocks.json");
+        check(atlasBytes != null && new String(atlasBytes, StandardCharsets.UTF_8).contains("minecraft:block/marrow_item_alias/iron_chain"),
+            "26.1.2 collectBlockAtlasItemAliases catches escaped slash item\\/chain");
+
+        // Direct minecraft:models/builtin/entity.json synthesis on 26.1.2+ without adding minecraft namespace.
+        VirtualPackV2 empty26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        VirtualPackV2 empty21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        check(empty26.getNamespaces(false).isEmpty(), "26.1.2 builtin/entity does not add minecraft namespace");
+        check(empty26.resourceExists(false, "minecraft", "models/builtin/entity.json"), "26.1.2 builtin/entity exists");
+        checkStr("{\"textures\":{\"particle\":\"minecraft:block/stone\"}}",
+            empty26.getResource(false, "minecraft", "models/builtin/entity.json"), "26.1.2 builtin/entity synthesized");
+        check(!empty26.resourceExists(true, "minecraft", "models/builtin/entity.json"), "26.1.2 builtin/entity absent on server data");
+        check(empty26.getRaw("assets/minecraft/models/builtin/entity.json") == null, "26.1.2 builtin/entity getRaw null");
+        check(!empty21.resourceExists(false, "minecraft", "models/builtin/entity.json"), "1.21.1 builtin/entity absent");
+        check(empty21.getResource(false, "minecraft", "models/builtin/entity.json") == null, "1.21.1 builtin/entity null");
+    }
     public static class TestOccProps {
         public boolean canOcclude = true;
         public TestOccProps noOcclusion() {
