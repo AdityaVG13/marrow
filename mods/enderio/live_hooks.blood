@@ -222,7 +222,8 @@ pub fn eio_fluid_key_canonical(ns: str, path: str, meta_id: u32) -> Option<u64> 
     content.canonical_to_resource_key_bits(content.CanonicalKey.fluid(ns, path), meta_id)
 }
 
-/// Lowest Blood-range `meta_id` reserved for Ender IO (`0x9000_0000`).
+/// Lowest Blood-range `meta_id` reserved for Ender IO (`0x9000_0000`), disjoint from
+/// unpartitioned/legacy IDs (`0x8000_0000..=0x8FFF_FFFF`) and LaserIO (`0xA000_0000..=0xA0FF_FFFF`).
 pub const EIO_BLOOD_META_ID_MIN: u32 = 0x9000_0000u32
 
 /// Highest Blood-range `meta_id` reserved for Ender IO (`0x90FF_FFFF`).
@@ -361,6 +362,39 @@ priv fn elh_nbt_skip_payload(
     false
 }
 
+// Compares an NBT MUTF-8 field name against a non-NUL ASCII key in unsigned
+// standard UTF-8 order, decoding MUTF-8 NUL (0xC0 0x80) as 0x00 to match host
+// canonical compound ordering.
+priv fn elh_cmp_mutf8_key_vs_ascii(mutf8: [u8], ascii: [u8]) -> i32 {
+    let ni: u64 = 0u64
+    let ai: u64 = 0u64
+    while ni < mutf8.len() && ai < ascii.len() {
+        let b: u8 = mutf8[ni]
+        let nb: u8 = if b == 0xC0u8 && ni + 1u64 < mutf8.len() && mutf8[ni + 1u64] == 0x80u8 {
+            ni += 2u64
+            0u8
+        } else {
+            ni += 1u64
+            b
+        }
+        let ab: u8 = ascii[ai]
+        ai += 1u64
+        if nb < ab {
+            return -1i32
+        }
+        if nb > ab {
+            return 1i32
+        }
+    }
+    if ni < mutf8.len() {
+        1i32
+    } else if ai < ascii.len() {
+        -1i32
+    } else {
+        0i32
+    }
+}
+
 priv fn elh_nbt_find_eio_field(
     raw: [u8],
     mut entry_start: u64,
@@ -368,12 +402,14 @@ priv fn elh_nbt_find_eio_field(
     mut data_off: u64,
     mut data_len: u64,
     mut only_field: bool,
+    mut insert_pos: u64,
 ) -> u8 {
     entry_start = 0u64
     entry_end = 0u64
     data_off = 0u64
     data_len = 0u64
     only_field = false
+    insert_pos = 0u64
     if raw.len() < 4u64 || raw[0u64] != 10u8 {
         return ELH_NBT_INVALID
     }
@@ -385,6 +421,7 @@ priv fn elh_nbt_find_eio_field(
     let nodes: u32 = 1u32
     let target: [u8] = ELH_CUSTOM_DATA_MCP1_KEY
     let found: bool = false
+    let found_insert: bool = false
     let field_count: u64 = 0u64
     loop {
         if pos >= raw.len() {
@@ -396,6 +433,9 @@ priv fn elh_nbt_find_eio_field(
         if tid == 0u8 {
             if pos != raw.len() {
                 return ELH_NBT_INVALID
+            }
+            if !found_insert {
+                insert_pos = fstart
             }
             break
         }
@@ -410,6 +450,10 @@ priv fn elh_nbt_find_eio_field(
         let name: [u8] = raw[pos..pos + nlen]
         pos += nlen
         field_count += 1u64
+        if !found_insert && elh_cmp_mutf8_key_vs_ascii(name, target) > 0i32 {
+            insert_pos = fstart
+            found_insert = true
+        }
         if std.bytes.eq(name, target) {
             if found || tid != 7u8 || raw.len() - pos < 4u64 {
                 return ELH_NBT_INVALID
@@ -486,7 +530,16 @@ priv fn elh_encode_custom_data_nbt(inner: [u8], existing: Option<[u8]>) -> Optio
             let doff: u64 = 0u64
             let dlen: u64 = 0u64
             let only_field: bool = false
-            let st: u8 = elh_nbt_find_eio_field(cd_raw, mut fstart, mut fend, mut doff, mut dlen, mut only_field)
+            let insert_pos: u64 = 0u64
+            let st: u8 = elh_nbt_find_eio_field(
+                cd_raw,
+                mut fstart,
+                mut fend,
+                mut doff,
+                mut dlen,
+                mut only_field,
+                mut insert_pos,
+            )
             if st == ELH_NBT_INVALID {
                 return .None
             }
@@ -496,20 +549,30 @@ priv fn elh_encode_custom_data_nbt(inner: [u8], existing: Option<[u8]>) -> Optio
                     return .None
                 }
                 let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_len + field_len)
-                buf.push_bytes(cd_raw[0u64..fstart])
-                elh_push_nbt_byte_array_field(mut buf, key_bytes, inner)
-                buf.push_bytes(cd_raw[fend..cd_raw.len()])
+                if insert_pos < fstart {
+                    buf.push_bytes(cd_raw[0u64..insert_pos])
+                    elh_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+                    buf.push_bytes(cd_raw[insert_pos..fstart])
+                    buf.push_bytes(cd_raw[fend..cd_raw.len()])
+                } else if insert_pos > fend {
+                    buf.push_bytes(cd_raw[0u64..fstart])
+                    buf.push_bytes(cd_raw[fend..insert_pos])
+                    elh_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+                    buf.push_bytes(cd_raw[insert_pos..cd_raw.len()])
+                } else {
+                    buf.push_bytes(cd_raw[0u64..fstart])
+                    elh_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+                    buf.push_bytes(cd_raw[fend..cd_raw.len()])
+                }
                 .Some(std.bytes.Bytes.into_vec(move buf))
             } else {
                 if field_len > component.MAX_PAYLOAD_BYTES - cd_raw.len() {
                     return .None
                 }
-                let end_idx: u64 = cd_raw.len() - 1u64
                 let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cd_raw.len() + field_len)
-                buf.push_bytes(cd_raw[0u64..end_idx])
+                buf.push_bytes(cd_raw[0u64..insert_pos])
                 elh_push_nbt_byte_array_field(mut buf, key_bytes, inner)
-                let end_b: [u8; 1] = [0u8]
-                buf.push_bytes(end_b)
+                buf.push_bytes(cd_raw[insert_pos..cd_raw.len()])
                 .Some(std.bytes.Bytes.into_vec(move buf))
             }
         },
@@ -548,6 +611,7 @@ pub fn eio_is_owned_mcp1(raw: [u8]) -> bool {
             let doff: u64 = 0u64
             let dlen: u64 = 0u64
             let only_field: bool = false
+            let insert_pos: u64 = 0u64
             if elh_nbt_find_eio_field(
                 patch.entries[i].payload.view_of(),
                 mut fstart,
@@ -555,6 +619,7 @@ pub fn eio_is_owned_mcp1(raw: [u8]) -> bool {
                 mut doff,
                 mut dlen,
                 mut only_field,
+                mut insert_pos,
             ) == ELH_NBT_FOUND {
                 return true
             }
@@ -586,7 +651,8 @@ pub fn eio_decode_host_mcp1(raw: [u8]) -> Option<Vec<u8>> {
     let doff: u64 = 0u64
     let dlen: u64 = 0u64
     let only_field: bool = false
-    let st: u8 = elh_nbt_find_eio_field(cd_raw, mut fstart, mut fend, mut doff, mut dlen, mut only_field)
+    let insert_pos: u64 = 0u64
+    let st: u8 = elh_nbt_find_eio_field(cd_raw, mut fstart, mut fend, mut doff, mut dlen, mut only_field, mut insert_pos)
     if st == ELH_NBT_ABSENT {
         return .Some(elh_clone_bytes(raw))
     }

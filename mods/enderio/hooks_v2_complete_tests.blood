@@ -3462,3 +3462,195 @@ test "hv2_capbank_drop_full_cancels_and_custom_data_wrap_disjoint_range" {
     }
     provide { marrow.SimHostV2(s) } { on_shutdown() }
 }
+
+priv fn hv2_build_int_compound(keys: [[u8]]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([10u8, 0u8, 0u8])
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: [u8] = keys[i]
+        b.push_byte(3u8)
+        b.push_byte(((k.len() >> 8u64) & 0xFFu64).to_u8())
+        b.push_byte((k.len() & 0xFFu64).to_u8())
+        b.push_bytes(k)
+        b.push_u32_be((i + 1u64).to_u32())
+        i += 1u64
+    }
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn hv2_nbt_top_level_keys(raw: [u8]) -> Option<Vec<Vec<u8>>> {
+    if raw.len() < 4u64 || raw[0u64] != 10u8 {
+        return .None
+    }
+    let rlen: u64 = elh_be_u16(raw, 1u64).to_u64()
+    if rlen > raw.len() - 3u64 {
+        return .None
+    }
+    let pos: u64 = 3u64 + rlen
+    let nodes: u32 = 1u32
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    loop {
+        if pos >= raw.len() {
+            return .None
+        }
+        let tid: u8 = raw[pos]
+        pos += 1u64
+        if tid == 0u8 {
+            if pos != raw.len() {
+                return .None
+            }
+            break
+        }
+        if raw.len() - pos < 2u64 {
+            return .None
+        }
+        let nlen: u64 = elh_be_u16(raw, pos).to_u64()
+        pos += 2u64
+        if nlen > raw.len() - pos {
+            return .None
+        }
+        out.push(elh_clone_bytes(raw[pos..pos + nlen]))
+        pos += nlen
+        if !elh_nbt_skip_payload(raw, tid, mut pos, 1u32, mut nodes) {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+priv fn hv2_assert_keys_eq(got: [Vec<u8>], want: [[u8]]) {
+    assert got.len() == want.len()
+    let i: u64 = 0u64
+    while i < want.len() {
+        assert std.bytes.eq(got[i].view_of(), want[i])
+        i += 1u64
+    }
+}
+
+priv fn hv2_make_fe_patch(v: i64) -> Vec<u8> {
+    let b: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut b, 0u64, v)
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p, EIO_COMP_KEY_ENERGY, b)
+    component.encode_patch_checked(p) ?? Vec.new<u8>()
+}
+
+test "hv2_custom_data_wrapper_utf8_order_and_partition_boundaries" {
+    let fe_b: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut fe_b, 0u64, 5_555i64)
+    let inner_p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut inner_p, EIO_COMP_KEY_ENERGY, fe_b)
+    let .Some(inner_raw) = component.encode_patch_checked(inner_p) else { assert false; return }
+    let wkey: [u8] = "marrow_eio_mcp1"
+    let ka: [u8] = "a"
+    let kz: [u8] = "z"
+    let kpre: [u8] = "marrow_eio_mcp"
+    let kext: [u8] = "marrow_eio_mcp1a"
+    let nul_m: [u8] = [0xC0u8, 0x80u8]
+    let eacute: [u8] = [0xC3u8, 0xA9u8]
+
+    let cases_in: [Vec<[u8]>; 6] = [
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(kz); move v },
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(ka); v.push(kz); move v },
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(ka); move v },
+        Vec.new<[u8]>(),
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(nul_m); v.push(kz); move v },
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(kpre); v.push(kext); v.push(eacute); move v },
+    ]
+    let cases_out: [Vec<[u8]>; 6] = [
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(wkey); v.push(kz); move v },
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(ka); v.push(wkey); v.push(kz); move v },
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(ka); v.push(wkey); move v },
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(wkey); move v },
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(nul_m); v.push(wkey); v.push(kz); move v },
+        { let v: Vec<[u8]> = Vec.new<[u8]>(); v.push(kpre); v.push(wkey); v.push(kext); v.push(eacute); move v },
+    ]
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let cd: Vec<u8> = hv2_build_int_compound(cases_in[ci].view_of())
+        let orig: component.ComponentPatch = component.ComponentPatch.new()
+        component.ComponentPatch.set_key(mut orig, component.KEY_CUSTOM_DATA, cd.view_of())
+        component.ComponentPatch.set_key(mut orig, EIO_COMP_KEY_ENERGY, fe_b)
+        let .Some(orig_raw) = component.encode_patch_checked(orig) else { assert false; return }
+        let .Some(wire_raw) = eio_encode_host_safe_mcp1(orig_raw.view_of()) else { assert false; return }
+        let .Some(wire_p) = component.decode_patch(wire_raw.view_of()) else { assert false; return }
+        let .Some(wire_cd) = component.ComponentPatch.get_payload(wire_p, component.KEY_CUSTOM_DATA) else { assert false; return }
+        let .Some(wire_keys) = hv2_nbt_top_level_keys(wire_cd) else { assert false; return }
+        hv2_assert_keys_eq(wire_keys.view_of(), cases_out[ci].view_of())
+        let .Some(rt) = eio_decode_host_mcp1(wire_raw.view_of()) else { assert false; return }
+        if cases_in[ci].len() == 0u64 {
+            assert std.bytes.eq(rt.view_of(), inner_raw.view_of())
+        } else {
+            assert std.bytes.eq(rt.view_of(), orig_raw.view_of())
+        }
+        ci += 1u64
+    }
+
+    // Replacing an out-of-order existing wrapper relocates it into sorted position.
+    let uns: std.bytes.Bytes = std.bytes.Bytes.new()
+    uns.push_bytes([10u8, 0u8, 0u8, 3u8, 0u8, 1u8, 0x7Au8, 0u8, 0u8, 0u8, 1u8])
+    elh_push_nbt_byte_array_field(mut uns, wkey, [9u8])
+    uns.push_byte(0u8)
+    let .Some(rep) = elh_encode_custom_data_nbt(inner_raw.view_of(), .Some(uns.view_of())) else { assert false; return }
+    let .Some(rep_keys) = hv2_nbt_top_level_keys(rep.view_of()) else { assert false; return }
+    hv2_assert_keys_eq(rep_keys.view_of(), [wkey, kz])
+
+    // Owned entries outside Ender IO's partition (0x8FFF_FFFF, 0xA000_0000, 0xB000_0000) migrate
+    // on load while foreign non-owned entries at 0xA000_0001 and 0xB000_0001 remain untouched.
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s) } {
+        reset_eio_live_state()
+        on_init()
+    }
+    let e1: Vec<u8> = hv2_make_fe_patch(101i64)
+    let e2: Vec<u8> = hv2_make_fe_patch(202i64)
+    let e3: Vec<u8> = hv2_make_fe_patch(303i64)
+    let pf1: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut pf1, component.KEY_DAMAGE, component.encode_i32_payload(41i32).view_of())
+    let .Some(for1) = component.encode_patch_checked(pf1) else { assert false; return }
+    let pf2: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut pf2, component.KEY_DAMAGE, component.encode_i32_payload(42i32).view_of())
+    let .Some(for2) = component.encode_patch_checked(pf2) else { assert false; return }
+
+    let h1: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h1) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 0x8FFF_FFFFu32, e1.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 0xA000_0000u32, e2.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 0xB000_0000u32, e3.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 0xA000_0001u32, for1.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 0xB000_0001u32, for2.view_of())
+            bv.live.dirty = true
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h1, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert on_world_save()
+        reset_eio_live_state()
+        assert on_world_load()
+    }
+    let h2: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert !component.ComponentInternTable.contains(bv.live.host.components, 0x8FFF_FFFFu32)
+            assert !component.ComponentInternTable.contains(bv.live.host.components, 0xA000_0000u32)
+            assert !component.ComponentInternTable.contains(bv.live.host.components, 0xB000_0000u32)
+            assert component.ComponentInternTable.contains(bv.live.host.components, 0xA000_0001u32)
+            assert component.ComponentInternTable.contains(bv.live.host.components, 0xB000_0001u32)
+            let .Some(m1) = component.ComponentInternTable.lookup_id_by_bytes(bv.live.host.components, e1.view_of()) else { assert false; return }
+            let .Some(m2) = component.ComponentInternTable.lookup_id_by_bytes(bv.live.host.components, e2.view_of()) else { assert false; return }
+            let .Some(m3) = component.ComponentInternTable.lookup_id_by_bytes(bv.live.host.components, e3.view_of()) else { assert false; return }
+            assert ehk_is_eio_blood_id(m1) && ehk_is_eio_blood_id(m2) && ehk_is_eio_blood_id(m3)
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } { on_shutdown() }
+}

@@ -157,6 +157,11 @@ function DemoWipeViewport({
     endDrag(e.currentTarget, e.pointerId);
   };
 
+  const onLostPointerCapture = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
+    onPointerCancel(e);
+  };
+
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "ArrowLeft" || e.key === "[") {
       e.preventDefault();
@@ -190,7 +195,7 @@ function DemoWipeViewport({
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerCancel}
-        onLostPointerCapture={onPointerCancel}
+        onLostPointerCapture={onLostPointerCapture}
         onKeyDown={onKeyDown}
       >
         {kind === "video" ? (

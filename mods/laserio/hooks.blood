@@ -2276,6 +2276,8 @@ priv fn lhk_stack_handle_meta_id(sh: marrow.StackHandle) -> u32 {
     }
 }
 
+// Disjoint 16M-ID Blood-range partition reserved for LaserIO (Ender IO uses
+// 0x9000_0000..=0x90FF_FFFF; 0x8000_0000..=0x8FFF_FFFF stays unpartitioned/legacy).
 priv const LIO_BLOOD_META_ID_MIN: u32 = 0xA000_0000u32
 priv const LIO_BLOOD_META_ID_MAX: u32 = 0xA0FF_FFFFu32
 priv const LHK_CUSTOM_DATA_MCP1_KEY: str = "marrow_lio_mcp1"
@@ -2403,6 +2405,39 @@ priv fn lhk_nbt_skip_payload(
     false
 }
 
+// Compares an NBT MUTF-8 field name against a non-NUL ASCII key in unsigned
+// standard UTF-8 order, decoding MUTF-8 NUL (0xC0 0x80) as 0x00 to match host
+// canonical compound ordering.
+priv fn lhk_cmp_mutf8_key_vs_ascii(mutf8: [u8], ascii: [u8]) -> i32 {
+    let ni: u64 = 0u64
+    let ai: u64 = 0u64
+    while ni < mutf8.len() && ai < ascii.len() {
+        let b: u8 = mutf8[ni]
+        let nb: u8 = if b == 0xC0u8 && ni + 1u64 < mutf8.len() && mutf8[ni + 1u64] == 0x80u8 {
+            ni += 2u64
+            0u8
+        } else {
+            ni += 1u64
+            b
+        }
+        let ab: u8 = ascii[ai]
+        ai += 1u64
+        if nb < ab {
+            return -1i32
+        }
+        if nb > ab {
+            return 1i32
+        }
+    }
+    if ni < mutf8.len() {
+        1i32
+    } else if ai < ascii.len() {
+        -1i32
+    } else {
+        0i32
+    }
+}
+
 priv fn lhk_nbt_find_lio_field(
     raw: [u8],
     mut entry_start: u64,
@@ -2410,12 +2445,14 @@ priv fn lhk_nbt_find_lio_field(
     mut data_off: u64,
     mut data_len: u64,
     mut only_field: bool,
+    mut insert_pos: u64,
 ) -> u8 {
     entry_start = 0u64
     entry_end = 0u64
     data_off = 0u64
     data_len = 0u64
     only_field = false
+    insert_pos = 0u64
     if raw.len() < 4u64 || raw[0u64] != 10u8 {
         return LHK_NBT_INVALID
     }
@@ -2427,6 +2464,7 @@ priv fn lhk_nbt_find_lio_field(
     let nodes: u32 = 1u32
     let target: [u8] = LHK_CUSTOM_DATA_MCP1_KEY
     let found: bool = false
+    let found_insert: bool = false
     let field_count: u64 = 0u64
     loop {
         if pos >= raw.len() {
@@ -2438,6 +2476,9 @@ priv fn lhk_nbt_find_lio_field(
         if tid == 0u8 {
             if pos != raw.len() {
                 return LHK_NBT_INVALID
+            }
+            if !found_insert {
+                insert_pos = fstart
             }
             break
         }
@@ -2452,6 +2493,10 @@ priv fn lhk_nbt_find_lio_field(
         let name: [u8] = raw[pos..pos + nlen]
         pos += nlen
         field_count += 1u64
+        if !found_insert && lhk_cmp_mutf8_key_vs_ascii(name, target) > 0i32 {
+            insert_pos = fstart
+            found_insert = true
+        }
         if std.bytes.eq(name, target) {
             if found || tid != 7u8 || raw.len() - pos < 4u64 {
                 return LHK_NBT_INVALID
@@ -2528,7 +2573,16 @@ priv fn lhk_encode_custom_data_nbt(inner: [u8], existing: Option<[u8]>) -> Optio
             let doff: u64 = 0u64
             let dlen: u64 = 0u64
             let only_field: bool = false
-            let st: u8 = lhk_nbt_find_lio_field(cd_raw, mut fstart, mut fend, mut doff, mut dlen, mut only_field)
+            let insert_pos: u64 = 0u64
+            let st: u8 = lhk_nbt_find_lio_field(
+                cd_raw,
+                mut fstart,
+                mut fend,
+                mut doff,
+                mut dlen,
+                mut only_field,
+                mut insert_pos,
+            )
             if st == LHK_NBT_INVALID {
                 return .None
             }
@@ -2538,20 +2592,30 @@ priv fn lhk_encode_custom_data_nbt(inner: [u8], existing: Option<[u8]>) -> Optio
                     return .None
                 }
                 let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_len + field_len)
-                buf.push_bytes(cd_raw[0u64..fstart])
-                lhk_push_nbt_byte_array_field(mut buf, key_bytes, inner)
-                buf.push_bytes(cd_raw[fend..cd_raw.len()])
+                if insert_pos < fstart {
+                    buf.push_bytes(cd_raw[0u64..insert_pos])
+                    lhk_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+                    buf.push_bytes(cd_raw[insert_pos..fstart])
+                    buf.push_bytes(cd_raw[fend..cd_raw.len()])
+                } else if insert_pos > fend {
+                    buf.push_bytes(cd_raw[0u64..fstart])
+                    buf.push_bytes(cd_raw[fend..insert_pos])
+                    lhk_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+                    buf.push_bytes(cd_raw[insert_pos..cd_raw.len()])
+                } else {
+                    buf.push_bytes(cd_raw[0u64..fstart])
+                    lhk_push_nbt_byte_array_field(mut buf, key_bytes, inner)
+                    buf.push_bytes(cd_raw[fend..cd_raw.len()])
+                }
                 .Some(buf.into_vec())
             } else {
                 if field_len > component.MAX_PAYLOAD_BYTES - cd_raw.len() {
                     return .None
                 }
-                let end_idx: u64 = cd_raw.len() - 1u64
                 let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cd_raw.len() + field_len)
-                buf.push_bytes(cd_raw[0u64..end_idx])
+                buf.push_bytes(cd_raw[0u64..insert_pos])
                 lhk_push_nbt_byte_array_field(mut buf, key_bytes, inner)
-                let end_b: [u8; 1] = [0u8]
-                buf.push_bytes(end_b)
+                buf.push_bytes(cd_raw[insert_pos..cd_raw.len()])
                 .Some(buf.into_vec())
             }
         },
@@ -2588,6 +2652,7 @@ priv fn lhk_is_laserio_owned_mcp1(raw: [u8]) -> bool {
             let doff: u64 = 0u64
             let dlen: u64 = 0u64
             let only_field: bool = false
+            let insert_pos: u64 = 0u64
             if lhk_nbt_find_lio_field(
                 patch.entries[i].payload.view_of(),
                 mut fstart,
@@ -2595,6 +2660,7 @@ priv fn lhk_is_laserio_owned_mcp1(raw: [u8]) -> bool {
                 mut doff,
                 mut dlen,
                 mut only_field,
+                mut insert_pos,
             ) == LHK_NBT_FOUND {
                 return true
             }
@@ -2623,7 +2689,8 @@ priv fn lhk_decode_host_mcp1_to_lio(raw: [u8]) -> Option<Vec<u8>> {
     let doff: u64 = 0u64
     let dlen: u64 = 0u64
     let only_field: bool = false
-    let st: u8 = lhk_nbt_find_lio_field(cd_raw, mut fstart, mut fend, mut doff, mut dlen, mut only_field)
+    let insert_pos: u64 = 0u64
+    let st: u8 = lhk_nbt_find_lio_field(cd_raw, mut fstart, mut fend, mut doff, mut dlen, mut only_field, mut insert_pos)
     if st == LHK_NBT_ABSENT {
         return .Some(lhk_copy_bytes_vec(raw))
     }
@@ -2787,6 +2854,7 @@ priv fn lhk_prepare_unwrapped_view(
     let doff: u64 = 0u64
     let dlen: u64 = 0u64
     let only_field: bool = false
+    let insert_pos: u64 = 0u64
     let st: u8 = lhk_nbt_find_lio_field(
         patch.entries[cd_idx].payload.view_of(),
         mut fstart,
@@ -2794,6 +2862,7 @@ priv fn lhk_prepare_unwrapped_view(
         mut doff,
         mut dlen,
         mut only_field,
+        mut insert_pos,
     )
     if st == LHK_NBT_ABSENT {
         return .Direct
@@ -2886,15 +2955,21 @@ priv fn lhk_alloc_mod_meta_id(
     meta: component.ComponentInternTable,
     mut next_id: u32,
 ) -> Option<u32> {
-    if next_id < LIO_BLOOD_META_ID_MIN {
-        next_id = LIO_BLOOD_META_ID_MIN
+    let span: u32 = LIO_BLOOD_META_ID_MAX - LIO_BLOOD_META_ID_MIN + 1u32
+    let start_off: u32 = if next_id >= LIO_BLOOD_META_ID_MIN && next_id <= LIO_BLOOD_META_ID_MAX {
+        next_id - LIO_BLOOD_META_ID_MIN
+    } else {
+        0u32
     }
-    while next_id <= LIO_BLOOD_META_ID_MAX {
-        let cand: u32 = next_id
-        next_id = if cand == LIO_BLOOD_META_ID_MAX { 0xFFFF_FFFFu32 } else { cand + 1u32 }
+    let tried: u32 = 0u32
+    while tried < span {
+        let off: u32 = (start_off + tried) % span
+        let cand: u32 = LIO_BLOOD_META_ID_MIN + off
         if !component.ComponentInternTable.contains(meta, cand) {
+            next_id = LIO_BLOOD_META_ID_MIN + ((off + 1u32) % span)
             return .Some(cand)
         }
+        tried += 1u32
     }
     .None
 }
@@ -3136,6 +3211,288 @@ priv struct LhkCompEntry {
     pub id: u32,
     pub rc: u32,
     pub raw: Vec<u8>,
+    pub owned: bool,
+}
+
+priv enum LhkRewriteRes {
+    Unchanged,
+    Changed { bytes: Vec<u8> },
+    Invalid,
+}
+
+priv const LHK_REWRITE_MAX_DEPTH: u32 = 8u32
+
+priv fn lhk_empty_comp_entry() -> LhkCompEntry {
+    LhkCompEntry { id: 0u32, rc: 0u32, raw: Vec.new<u8>(), owned: false }
+}
+
+priv fn lhk_add_remap_entry(mut remap: Map<u32, u32>, mut keys: Vec<u32>, old_id: u32, new_id: u32) {
+    if remap.lookup(old_id).is_none() {
+        keys.push(old_id)
+    }
+    remap.insert(old_id, new_id)
+}
+
+priv fn lhk_is_filter_bearing_comp_key(key: str) -> bool {
+    key == COMP_KEY_FILTER_DATA
+        || key == COMP_KEY_CARD_DATA
+        || key == COMP_KEY_HOLDER_DATA
+        || key == COMP_KEY_CLONER_DATA
+}
+
+priv fn lhk_rewrite_filter_payload(pl: [u8], remap: Map<u32, u32>) -> LhkRewriteRes {
+    let .Some((fdef_raw, end)) = lc_read_filter_payload(pl, 0u64) else {
+        return .Invalid
+    }
+    if end != pl.len() {
+        return .Invalid
+    }
+    let fdef: FilterDef = move fdef_raw
+    if !lhk_remap_filter_def(mut fdef, remap) {
+        return .Unchanged
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pl.len())
+    lc_write_filter_payload(fdef, mut buf)
+    let out: Vec<u8> = buf.into_vec()
+    if std.bytes.eq(out.view_of(), pl) {
+        .Unchanged
+    } else {
+        .Changed { bytes: move out }
+    }
+}
+
+priv fn lhk_rewrite_card_payload(pl: [u8], remap: Map<u32, u32>) -> LhkRewriteRes {
+    let .Some((data_raw, end)) = lc_read_card_inline_bytes(pl, 0u64) else {
+        return .Invalid
+    }
+    let card: CardConfig = data_raw.card
+    if end != pl.len() || CardConfig.is_empty(card) {
+        return .Invalid
+    }
+    let .Some(fdef_raw) = data_raw.filter else {
+        return .Unchanged
+    }
+    let fdef: FilterDef = move fdef_raw
+    if !card_supports_filter(card.kind) || fdef.kind == FILTER_NONE {
+        return .Unchanged
+    }
+    if !lhk_remap_filter_def(mut fdef, remap) {
+        return .Unchanged
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pl.len())
+    lc_write_card_inline_bytes(card, .Some(move fdef), mut buf)
+    let out: Vec<u8> = buf.into_vec()
+    if std.bytes.eq(out.view_of(), pl) {
+        .Unchanged
+    } else {
+        .Changed { bytes: move out }
+    }
+}
+
+priv fn lhk_rewrite_cloner_payload(pl: [u8], remap: Map<u32, u32>) -> LhkRewriteRes {
+    let tmp: component.ComponentInternTable = component.ComponentInternTable.new()
+    let in_patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut in_patch, COMP_KEY_CLONER_DATA, pl)
+    let .Some(tid) = component.ComponentInternTable.intern_patch(mut tmp, in_patch) else {
+        return .Invalid
+    }
+    let .Some(cdata_raw) = decode_cloner_component(tmp, tid) else {
+        return .Invalid
+    }
+    let cdata: ClonerItemData = move cdata_raw
+    let changed: bool = false
+    if cdata.cloner.has_card
+        && card_supports_filter(cdata.cloner.card_snap.kind)
+        && cdata.cloner.filter_snap.kind != FILTER_NONE
+    {
+        if lhk_remap_filter_def(mut cdata.cloner.filter_snap, remap) {
+            changed = true
+        }
+    }
+    if cdata.face.valid {
+        let fi: u64 = 1u64
+        while fi < cdata.face.filters.items.len() {
+            if lhk_remap_filter_def(mut cdata.face.filters.items[fi], remap) {
+                changed = true
+            }
+            fi += 1u64
+        }
+    }
+    if cdata.cloner.has_node {
+        let fi: u64 = 1u64
+        while fi < cdata.cloner.node_filters.items.len() {
+            if lhk_remap_filter_def(mut cdata.cloner.node_filters.items[fi], remap) {
+                changed = true
+            }
+            fi += 1u64
+        }
+    }
+    if !changed {
+        return .Unchanged
+    }
+    let tmp2: component.ComponentInternTable = component.ComponentInternTable.new()
+    let .Some(tid2) = encode_cloner_component(mut tmp2, cdata) else {
+        return .Invalid
+    }
+    let .Some(out_patch) = component.ComponentInternTable.lookup_patch(tmp2, tid2) else {
+        return .Invalid
+    }
+    let .Some(out_pl) = component.ComponentPatch.get_payload(out_patch, COMP_KEY_CLONER_DATA) else {
+        return .Invalid
+    }
+    if std.bytes.eq(out_pl, pl) {
+        .Unchanged
+    } else {
+        .Changed { bytes: lhk_copy_bytes_vec(out_pl) }
+    }
+}
+
+priv fn lhk_rewrite_holder_payload(pl: [u8], remap: Map<u32, u32>, depth: u32) -> LhkRewriteRes {
+    if depth >= LHK_REWRITE_MAX_DEPTH || pl.len() < 20u64 || pl[0u64] != LC_COMP_VER {
+        return .Invalid
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pl.len())
+    buf.push_bytes(pl[0u64..20u64])
+    let pos: u64 = 20u64
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < CARD_HOLDER_SLOTS {
+        if pl.len() - pos < 20u64 {
+            return .Invalid
+        }
+        let item_id: u32 = wire.get_u32_le(pl, pos)
+        let count: u8 = pl[pos + 4u64]
+        let cfg_hash: u64 = wire.get_u64_le(pl, pos + 8u64)
+        let nlen: u64 = wire.get_u32_le(pl, pos + 16u64).to_u64()
+        let hdr_start: u64 = pos
+        pos += 20u64
+        if pl.len() - pos < nlen {
+            return .Invalid
+        }
+        let nested: [u8] = pl[pos..pos + nlen]
+        pos += nlen
+        let new_cfg_hash: u64 = cfg_hash
+        if item_id != 0u32 && count > 0u8 && (cfg_hash >> 32u64) == 0u64 {
+            let cmid: u32 = (cfg_hash & 0xFFFF_FFFFu64).to_u32()
+            if cmid != component.META_ID_EMPTY {
+                if remap.lookup(cmid) is .Some(ncmid) {
+                    if ncmid != cmid {
+                        new_cfg_hash = ncmid.to_u64()
+                        changed = true
+                    }
+                }
+            }
+        }
+        let repl_opt: Option<Vec<u8>> = .None
+        if nlen > 0u64 && item_id != 0u32 && count > 0u8 && lhk_is_laserio_owned_mcp1(nested) {
+            let .Some(unw) = lhk_decode_host_mcp1_to_lio(nested) else {
+                return .Invalid
+            }
+            let unwrapped_changed: bool = !std.bytes.eq(unw.view_of(), nested)
+            match lhk_rewrite_mcp1_bytes(unw.view_of(), remap, depth + 1u32) {
+                .Invalid => return .Invalid,
+                .Changed { bytes } => {
+                    if bytes.len() > component.MAX_PAYLOAD_BYTES {
+                        return .Invalid
+                    }
+                    repl_opt = .Some(move bytes)
+                    changed = true
+                },
+                .Unchanged => {
+                    if unwrapped_changed {
+                        repl_opt = .Some(move unw)
+                        changed = true
+                    }
+                },
+            }
+        }
+        buf.push_bytes(pl[hdr_start..hdr_start + 8u64])
+        buf.push_u64_le(new_cfg_hash)
+        match move repl_opt {
+            .Some(nb) => {
+                buf.push_u32_le(nb.len().to_u32())
+                buf.push_bytes(nb.view_of())
+            },
+            .None => {
+                buf.push_u32_le(nlen.to_u32())
+                if nlen > 0u64 {
+                    buf.push_bytes(nested)
+                }
+            },
+        }
+        i += 1u64
+    }
+    if pos != pl.len() {
+        return .Invalid
+    }
+    if !changed {
+        return .Unchanged
+    }
+    let out: Vec<u8> = buf.into_vec()
+    if out.len() > component.MAX_PAYLOAD_BYTES {
+        return .Invalid
+    }
+    if std.bytes.eq(out.view_of(), pl) {
+        .Unchanged
+    } else {
+        .Changed { bytes: move out }
+    }
+}
+
+priv fn lhk_rewrite_mcp1_bytes(raw: [u8], remap: Map<u32, u32>, depth: u32) -> LhkRewriteRes {
+    let .Some(patch) = component.decode_patch(raw) else {
+        return .Invalid
+    }
+    let has_target: bool = false
+    let i0: u64 = 0u64
+    while i0 < patch.entries.len() {
+        if !patch.entries[i0].removed && lhk_is_filter_bearing_comp_key(patch.entries[i0].key_id) {
+            has_target = true
+            break
+        }
+        i0 += 1u64
+    }
+    if !has_target {
+        return .Unchanged
+    }
+    let out_patch: component.ComponentPatch = component.ComponentPatch.new()
+    let any_changed: bool = false
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        let k: str = patch.entries[i].key_id
+        if !patch.entries[i].removed && lhk_is_filter_bearing_comp_key(k) {
+            let pl: [u8] = patch.entries[i].payload.view_of()
+            let res: LhkRewriteRes = if k == COMP_KEY_FILTER_DATA {
+                lhk_rewrite_filter_payload(pl, remap)
+            } else if k == COMP_KEY_CARD_DATA {
+                lhk_rewrite_card_payload(pl, remap)
+            } else if k == COMP_KEY_HOLDER_DATA {
+                lhk_rewrite_holder_payload(pl, remap, depth)
+            } else {
+                lhk_rewrite_cloner_payload(pl, remap)
+            }
+            match move res {
+                .Invalid => return .Invalid,
+                .Unchanged => {
+                    out_patch.entries.push(component.ComponentEntry.clone_entry(patch.entries[i]))
+                },
+                .Changed { bytes } => {
+                    component.ComponentPatch.set_key(mut out_patch, k, bytes.view_of())
+                    any_changed = true
+                },
+            }
+        } else {
+            out_patch.entries.push(component.ComponentEntry.clone_entry(patch.entries[i]))
+        }
+        i += 1u64
+    }
+    if !any_changed {
+        return .Unchanged
+    }
+    match component.encode_patch_checked(out_patch) {
+        .Some(enc) => .Changed { bytes: move enc },
+        .None => .Invalid,
+    }
 }
 
 priv fn lhk_migrate_loaded_meta(
@@ -3175,7 +3532,7 @@ priv fn lhk_migrate_loaded_meta(
         } else {
             lhk_copy_bytes_vec(raw)
         }
-        let entry: LhkCompEntry = LhkCompEntry { id: mid, rc: rc, raw: move canon }
+        let entry: LhkCompEntry = LhkCompEntry { id: mid, rc: rc, raw: move canon, owned: owned }
         if owned && !lhk_is_lio_blood_id(mid) {
             move_list.push(move entry)
         } else {
@@ -3183,51 +3540,180 @@ priv fn lhk_migrate_loaded_meta(
         }
         i += 1u64
     }
+    let cur_entries: Vec<LhkCompEntry> = Vec.with_capacity<LhkCompEntry>(keep.len() + move_list.len())
+    let id_to_idx: Map<u32, u64> = Map.new<u32, u64>()
+    let out_remap_keys: Vec<u32> = Vec.new<u32>()
     i = 0u64
     while i < keep.len() {
-        let mid: u32 = keep[i].id
-        let rv: [u8] = keep[i].raw.view_of()
+        let ke: LhkCompEntry = std.mem.replace<LhkCompEntry>(mut keep[i], lhk_empty_comp_entry())
+        let mid: u32 = ke.id
         if lhk_is_lio_blood_id(mid) && out_next_id <= mid {
-            out_next_id = if mid == LIO_BLOOD_META_ID_MAX { 0xFFFF_FFFFu32 } else { mid + 1u32 }
+            out_next_id = if mid == LIO_BLOOD_META_ID_MAX { LIO_BLOOD_META_ID_MIN } else { mid + 1u32 }
         }
-        if component.ComponentInternTable.lookup_id_by_bytes(dst, rv) is .Some(existing) {
-            if !component.ComponentInternTable.retain_n(mut dst, existing, keep[i].rc) {
+        if component.ComponentInternTable.lookup_id_by_bytes(dst, ke.raw.view_of()) is .Some(existing) {
+            if !component.ComponentInternTable.retain_n(mut dst, existing, ke.rc) {
                 return .None
             }
-            out_remap.insert(mid, existing)
+            let .Some(eidx) = id_to_idx.lookup(existing) else {
+                return .None
+            }
+            if cur_entries[eidx].rc > 0xFFFF_FFFFu32 - ke.rc {
+                return .None
+            }
+            cur_entries[eidx].rc += ke.rc
+            lhk_add_remap_entry(mut out_remap, mut out_remap_keys, mid, existing)
             out_migrated = true
-        } else if !lhk_insert_exact_rc(mut dst, mid, rv, keep[i].rc) {
-            return .None
+        } else {
+            if !lhk_insert_exact_rc(mut dst, mid, ke.raw.view_of(), ke.rc) {
+                return .None
+            }
+            id_to_idx.insert(mid, cur_entries.len())
+            cur_entries.push(move ke)
         }
         i += 1u64
     }
     i = 0u64
     while i < move_list.len() {
-        let old_mid: u32 = move_list[i].id
-        let rv: [u8] = move_list[i].raw.view_of()
-        let new_mid: u32 = match component.ComponentInternTable.lookup_id_by_bytes(dst, rv) {
+        let me: LhkCompEntry = std.mem.replace<LhkCompEntry>(mut move_list[i], lhk_empty_comp_entry())
+        let old_mid: u32 = me.id
+        let new_mid: u32 = match component.ComponentInternTable.lookup_id_by_bytes(dst, me.raw.view_of()) {
             .Some(existing) => {
                 if !lhk_is_lio_blood_id(existing) {
                     return .None
                 }
-                if !component.ComponentInternTable.retain_n(mut dst, existing, move_list[i].rc) {
+                if !component.ComponentInternTable.retain_n(mut dst, existing, me.rc) {
                     return .None
                 }
+                let .Some(eidx) = id_to_idx.lookup(existing) else {
+                    return .None
+                }
+                if cur_entries[eidx].rc > 0xFFFF_FFFFu32 - me.rc {
+                    return .None
+                }
+                cur_entries[eidx].rc += me.rc
                 existing
             },
             .None => {
                 let .Some(cand) = lhk_alloc_mod_meta_id(dst, mut out_next_id) else {
                     return .None
                 }
-                if !lhk_insert_exact_rc(mut dst, cand, rv, move_list[i].rc) {
+                if !lhk_insert_exact_rc(mut dst, cand, me.raw.view_of(), me.rc) {
                     return .None
                 }
+                me.id = cand
+                id_to_idx.insert(cand, cur_entries.len())
+                cur_entries.push(move me)
                 cand
             },
         }
-        out_remap.insert(old_mid, new_mid)
+        lhk_add_remap_entry(mut out_remap, mut out_remap_keys, old_mid, new_mid)
         out_migrated = true
         i += 1u64
+    }
+    // Rewrite embedded filter keys inside saved LaserIO component payloads (standalone filters,
+    // inline card filters, holders, and cloners), deduplicating to a fixed point if remapping
+    // makes two distinct entries byte-identical.
+    if out_remap_keys.len() > 0u64 {
+        let step_remap: Map<u32, u32> = Map.new<u32, u32>()
+        let step_keys: Vec<u32> = Vec.with_capacity<u32>(out_remap_keys.len())
+        let sk_i: u64 = 0u64
+        while sk_i < out_remap_keys.len() {
+            let k: u32 = out_remap_keys[sk_i]
+            if out_remap.lookup(k) is .Some(v) {
+                step_remap.insert(k, v)
+                step_keys.push(k)
+            }
+            sk_i += 1u64
+        }
+        let max_rounds: u64 = cur_entries.len() + 1u64
+        let round: u64 = 0u64
+        while step_keys.len() > 0u64 && round < max_rounds {
+            let any_changed: bool = false
+            let ei: u64 = 0u64
+            while ei < cur_entries.len() {
+                if cur_entries[ei].owned {
+                    match lhk_rewrite_mcp1_bytes(cur_entries[ei].raw.view_of(), step_remap, 0u32) {
+                        .Invalid => return .None,
+                        .Unchanged => {},
+                        .Changed { bytes } => {
+                            cur_entries[ei].raw = move bytes
+                            any_changed = true
+                        },
+                    }
+                }
+                ei += 1u64
+            }
+            if !any_changed {
+                step_keys.clear()
+                break
+            }
+            out_migrated = true
+            let next_dst: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+            let next_entries: Vec<LhkCompEntry> = Vec.with_capacity<LhkCompEntry>(cur_entries.len())
+            let next_idx: Map<u32, u64> = Map.new<u32, u64>()
+            let merge_remap: Map<u32, u32> = Map.new<u32, u32>()
+            let merge_keys: Vec<u32> = Vec.new<u32>()
+            ei = 0u64
+            while ei < cur_entries.len() {
+                let ce: LhkCompEntry = std.mem.replace<LhkCompEntry>(mut cur_entries[ei], lhk_empty_comp_entry())
+                if component.ComponentInternTable.lookup_id_by_bytes(next_dst, ce.raw.view_of()) is .Some(existing) {
+                    if ce.owned && !lhk_is_lio_blood_id(existing) {
+                        return .None
+                    }
+                    if !component.ComponentInternTable.retain_n(mut next_dst, existing, ce.rc) {
+                        return .None
+                    }
+                    let .Some(eidx) = next_idx.lookup(existing) else {
+                        return .None
+                    }
+                    if next_entries[eidx].rc > 0xFFFF_FFFFu32 - ce.rc {
+                        return .None
+                    }
+                    next_entries[eidx].rc += ce.rc
+                    merge_remap.insert(ce.id, existing)
+                    merge_keys.push(ce.id)
+                } else {
+                    if !lhk_insert_exact_rc(mut next_dst, ce.id, ce.raw.view_of(), ce.rc) {
+                        return .None
+                    }
+                    next_idx.insert(ce.id, next_entries.len())
+                    next_entries.push(move ce)
+                }
+                ei += 1u64
+            }
+            dst = move next_dst
+            cur_entries = move next_entries
+            if merge_keys.len() == 0u64 {
+                step_keys.clear()
+                break
+            }
+            let ki: u64 = 0u64
+            while ki < out_remap_keys.len() {
+                let ok: u32 = out_remap_keys[ki]
+                if out_remap.lookup(ok) is .Some(cur_v) {
+                    if merge_remap.lookup(cur_v) is .Some(new_v) {
+                        out_remap.insert(ok, new_v)
+                    }
+                }
+                ki += 1u64
+            }
+            let mi: u64 = 0u64
+            while mi < merge_keys.len() {
+                let mk: u32 = merge_keys[mi]
+                if lhk_sorted_contains_u32(ids.view_of(), mk) && out_remap.lookup(mk).is_none() {
+                    if merge_remap.lookup(mk) is .Some(mv) {
+                        lhk_add_remap_entry(mut out_remap, mut out_remap_keys, mk, mv)
+                    }
+                }
+                mi += 1u64
+            }
+            step_remap = move merge_remap
+            step_keys = move merge_keys
+            round += 1u64
+        }
+        if step_keys.len() > 0u64 {
+            return .None
+        }
     }
     if out_remap.len() > 0u64 {
         let _: bool = lhk_remap_world_refs(mut w, out_remap)
@@ -12320,7 +12806,32 @@ pub fn live_state_apply_cardclear(recipe_id: u32, input: storage.SlotStack) -> O
             if craft.RecipeIndex.find_by_id(st.recipes, recipe_id).is_none() {
                 return .None
             }
-            match apply_card_clear_recipe_for_stack(recipe_id, input, mut st.meta) {
+            if storage.SlotStack.is_empty(input) || input.count != 1i32 {
+                return .None
+            }
+            let kind: u8 = card_kind_from_item_hash(input.item_hash)
+            if kind == CARD_EMPTY {
+                return .None
+            }
+            let .Some(expected) = nbtclear_recipe_for_card(kind) else {
+                return .None
+            }
+            if expected != recipe_id {
+                return .None
+            }
+            let card_data_opt: Option<CardItemData> = match lhk_prepare_unwrapped_view(st.meta, input.meta_id) {
+                .Invalid => .None,
+                .Direct => decode_card_component(st.meta, input.meta_id, kind),
+                .Wrapped { table, id } => decode_card_component(table, id, kind),
+            }
+            let .Some(data) = card_data_opt else {
+                return .None
+            }
+            let card: CardConfig = data.card
+            if card.kind != kind {
+                return .None
+            }
+            match apply_card_clear_step(card, data.filter, mut st.meta) {
                 .Some(step) => {
                     let out_step: CardClearStep = move step
                     let batch_remap: Map<u32, u32> = Map.new<u32, u32>()

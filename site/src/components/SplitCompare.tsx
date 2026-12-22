@@ -249,6 +249,11 @@ export function SplitCompare({
     endDrag(e.currentTarget, e.pointerId);
   };
 
+  const onLostPointerCapture = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
+    onPointerCancel(e);
+  };
+
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (!active) return;
     const step = e.shiftKey ? 10 : 4;
@@ -295,7 +300,7 @@ export function SplitCompare({
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerCancel}
-      onLostPointerCapture={onPointerCancel}
+      onLostPointerCapture={onLostPointerCapture}
       onKeyDown={onKeyDown}
     >
       {isSplitMedia(left)
