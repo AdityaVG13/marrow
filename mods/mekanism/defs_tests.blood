@@ -1,0 +1,680 @@
+namespace mekanism
+
+// Unit, determinism, uniqueness, O(log N) lookup, loot-table, and `@budget(max_heap_allocs: 0)`
+// tests for `mods/mekanism/defs.blood`.
+
+priv fn md_t_str_eq(a: [u8], b: str) -> bool {
+    std.bytes.eq(a, b)
+}
+
+priv fn md_t_join2(a: str, b: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn md_t_join3(a: str, b: str, c: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    buf.push_str(c)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn md_t_assert_block_and_item(raw: [u8], ns: str, path: str) -> (content.BlockDef, content.ItemDef) {
+    let h: u64 = content.id_hash(ns, path)
+    let full: str = md_t_join3(ns, ":", path)
+    let .Some(bd) = content.find_block(raw, h) else {
+        assert false
+        return (
+            content.BlockDef {
+                id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+                hardness: 0.0f32, blast_res: 0.0f32, light_level: 0u8,
+                min_tool_tier: 0u8, tool_kind_mask: 0u16, render_layer: 0u8,
+                flags: 0u32, state_bits: 0u16, model_id: 0u32,
+                loot_table_id: 0u32, map_color: 0u32,
+            },
+            content.ItemDef {
+                id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+                max_stack: 0u16, durability: 0u32, rarity: 0u8, category: 0u8,
+                attack_dmg: 0.0f32, attack_speed: 0.0f32, mining_speed: 0.0f32,
+                harvest_tier: 0u8, enchantability: 0u16, armor_slot: 0u8,
+                armor_pts: 0.0f32, toughness: 0.0f32, knockback_res: 0.0f32,
+                energy_cap: 0u64, nutrition: 0u16, saturation: 0.0f32,
+                flags: 0u32, block_id: 0u32, model_id: 0u32, tab_id: 0u32,
+            },
+        )
+    }
+    assert md_t_str_eq(content.read_str(raw, bd.name_off, bd.name_len), full)
+    let .Some(id) = content.find_item(raw, h) else {
+        assert false
+        return (bd, content.ItemDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+            max_stack: 0u16, durability: 0u32, rarity: 0u8, category: 0u8,
+            attack_dmg: 0.0f32, attack_speed: 0.0f32, mining_speed: 0.0f32,
+            harvest_tier: 0u8, enchantability: 0u16, armor_slot: 0u8,
+            armor_pts: 0.0f32, toughness: 0.0f32, knockback_res: 0.0f32,
+            energy_cap: 0u64, nutrition: 0u16, saturation: 0.0f32,
+            flags: 0u32, block_id: 0u32, model_id: 0u32, tab_id: 0u32,
+        })
+    }
+    assert id.category == content.ITEM_BLOCK_ITEM
+    assert id.block_id == bd.model_id
+    assert md_t_str_eq(content.read_str(raw, id.name_off, id.name_len), full)
+    (bd, id)
+}
+
+priv fn md_t_assert_item(raw: [u8], ns: str, path: str) -> content.ItemDef {
+    let h: u64 = content.id_hash(ns, path)
+    let full: str = md_t_join3(ns, ":", path)
+    let .Some(id) = content.find_item(raw, h) else {
+        assert false
+        return content.ItemDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+            max_stack: 0u16, durability: 0u32, rarity: 0u8, category: 0u8,
+            attack_dmg: 0.0f32, attack_speed: 0.0f32, mining_speed: 0.0f32,
+            harvest_tier: 0u8, enchantability: 0u16, armor_slot: 0u8,
+            armor_pts: 0.0f32, toughness: 0.0f32, knockback_res: 0.0f32,
+            energy_cap: 0u64, nutrition: 0u16, saturation: 0.0f32,
+            flags: 0u32, block_id: 0u32, model_id: 0u32, tab_id: 0u32,
+        }
+    }
+    assert md_t_str_eq(content.read_str(raw, id.name_off, id.name_len), full)
+    id
+}
+
+priv fn md_t_assert_strict_hashes(raw: [u8], table_idx: u64) {
+    let cnt: u32 = content.count_of(raw, table_idx)
+    if cnt <= 1u32 {
+        return
+    }
+    let prev: u64 = 0u64
+    let i: u32 = 0u32
+    while i < cnt {
+        let cur: u64 = if table_idx == content.TBL_BLOCK {
+            match content.block_at(raw, i) { .Some(r) => r.id_hash, .None => 0u64 }
+        } else if table_idx == content.TBL_ITEM {
+            match content.item_at(raw, i) { .Some(r) => r.id_hash, .None => 0u64 }
+        } else if table_idx == content.TBL_FLUID {
+            match content.fluid_at(raw, i) { .Some(r) => r.id_hash, .None => 0u64 }
+        } else if table_idx == content.TBL_CHEMICAL {
+            match content.chemical_at(raw, i) { .Some(r) => r.id_hash, .None => 0u64 }
+        } else {
+            match content.entity_at(raw, i) { .Some(r) => r.id_hash, .None => 0u64 }
+        }
+        if i > 0u32 {
+            assert prev < cur
+        }
+        prev = cur
+        i += 1u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn md_t_zero_alloc_lookup_probe(raw: [u8], ore_lt: content.LootTable) -> u64 {
+    let acc: u64 = 0u64
+    if content.verify_header(raw).is_ok() { acc += 1u64 }
+    if content.verify_digest(raw).is_ok() { acc += 2u64 }
+    if content.ContentPackView.open(raw) is .Ok(v) {
+        acc += v.count(content.TBL_BLOCK).to_u64()
+        acc += v.count(content.TBL_ITEM).to_u64()
+        acc += v.count(content.TBL_CHEMICAL).to_u64()
+        acc += v.count(content.TBL_FLUID).to_u64()
+    }
+    if content.find_block(raw, content.id_hash(MEK_NS, "enrichment_chamber")) is .Some(bd) {
+        acc += bd.model_id.to_u64()
+        acc += content.read_str(raw, bd.name_off, bd.name_len).len()
+    }
+    if content.find_block(raw, content.id_hash(MEK_NS, "ultimate_smelting_factory")) is .Some(fb) {
+        acc += fb.loot_table_id.to_u64()
+    }
+    if content.find_block(raw, content.id_hash(MEKGEN_NS, "fission_reactor_casing")) is .Some(rb) {
+        acc += rb.model_id.to_u64()
+    }
+    if content.find_item(raw, content.id_hash(MEK_NS, "meka_tool")) is .Some(mt) {
+        acc += mt.energy_cap
+    }
+    if content.find_item(raw, content.id_hash(MEK_NS, "mekasuit_bodyarmor")) is .Some(ms) {
+        acc += ms.energy_cap
+    }
+    if content.find_chemical(raw, content.id_hash(MEK_NS, "polonium")) is .Some(ch) {
+        acc += ch.color_rgba.to_u64()
+    }
+    if content.find_fluid(raw, content.id_hash(MEKGEN_NS, "fusion_fuel")) is .Some(fl) {
+        acc += fl.bucket_id.to_u64()
+    }
+    if content.find_entity(raw, content.id_hash(MEK_NS, "robit")) is .Some(en) {
+        acc += en.model_id.to_u64()
+    }
+    if content.find_damage_type(raw, content.id_hash(MEK_NS, "radiation")) is .Some(dt) {
+        acc += dt.flags.to_u64()
+    }
+    if content.find_creative_tab(raw, content.id_hash(MEK_NS, "mekanism")) is .Some(ct) {
+        acc += ct.icon_item_id.to_u64()
+    }
+    if content.find_state_prop(raw, content.id_hash(MEK_NS, "tier")) is .Some(sp) {
+        acc += sp.value_count.to_u64()
+    }
+    let cid: u16 = 1u16
+    while cid <= 48u16 {
+        if chemical_registry_id(cid) is .Some(pair) {
+            if content.find_index(raw, content.TBL_CHEMICAL, content.id_hash(pair.0, pair.1)) is .Some(idx) {
+                acc += idx.to_u64() + 1u64
+            }
+        }
+        cid += 1u16
+    }
+    let fid: u16 = 3u16
+    while fid <= 24u16 {
+        if fluid_registry_id(fid) is .Some(pair) {
+            if content.find_index(raw, content.TBL_FLUID, content.id_hash(pair.0, pair.1)) is .Some(idx) {
+                acc += idx.to_u64() + 1u64
+            }
+        }
+        fid += 1u16
+    }
+    let ids: [u32; 4] = [0u32; 4]
+    let cnts: [u32; 4] = [0u32; 4]
+    let n: u32 = content.roll_loot(ore_lt, 987654321u64, 3u8, false, 0.0f32, 0.0f32, mut ids, mut cnts)
+    acc += n.to_u64()
+    if n > 0u32 {
+        acc += ids[0u64].to_u64() + cnts[0u64].to_u64()
+    }
+    acc
+}
+
+test "mekanism_defs_digest_determinism_and_uniqueness" {
+    let pack_a: Vec<u8> = build_mekanism_content_pack()
+    let pack_b: Vec<u8> = build_mekanism_content_pack()
+    assert pack_a.len() > content.CONTENT_HEADER_AND_DIR_BYTES
+    assert std.bytes.eq(pack_a, pack_b)
+
+    assert content.verify_header(pack_a).is_ok()
+    assert content.verify_digest(pack_a).is_ok()
+
+    // Exact table counts.
+    assert content.count_of(pack_a, content.TBL_BLOCK) == MEK_BLOCK_DEF_COUNT
+    assert content.count_of(pack_a, content.TBL_CHEMICAL) == MEK_CHEMICAL_DEF_COUNT
+    assert content.count_of(pack_a, content.TBL_FLUID) == MEK_FLUID_DEF_COUNT
+    assert content.count_of(pack_a, content.TBL_ENTITY) == MEK_ENTITY_DEF_COUNT
+    assert content.count_of(pack_a, content.TBL_DAMAGE_TYPE) == 3u32
+    assert content.count_of(pack_a, content.TBL_CREATIVE_TAB) == 2u32
+    assert content.count_of(pack_a, content.TBL_STATE_PROP) == 3u32
+    assert content.count_of(pack_a, content.TBL_ITEM) == MEK_ITEM_DEF_COUNT
+
+    // Strictly ascending sorted id_hash arrays (zero duplicates, zero hash collisions).
+    md_t_assert_strict_hashes(pack_a, content.TBL_BLOCK)
+    md_t_assert_strict_hashes(pack_a, content.TBL_ITEM)
+    md_t_assert_strict_hashes(pack_a, content.TBL_FLUID)
+    md_t_assert_strict_hashes(pack_a, content.TBL_CHEMICAL)
+    md_t_assert_strict_hashes(pack_a, content.TBL_ENTITY)
+
+    // Digest tampering detection.
+    let mid: u64 = content.CONTENT_HEADER_AND_DIR_BYTES + 16u64
+    pack_b[mid] = pack_b[mid] ^ 0xFFu8
+    match content.verify_digest(pack_b) {
+        .Err(.DigestMismatch) => {}
+        _ => assert false
+    }
+
+    // Missing ID returns None.
+    assert content.find_block(pack_a, content.id_hash(MEK_NS, "does_not_exist")).is_none()
+    assert content.find_chemical(pack_a, content.id_hash(MEK_NS, "unobtainium")).is_none()
+}
+
+test "mekanism_defs_48_chemicals_and_22_fluids" {
+    let pack: Vec<u8> = build_mekanism_content_pack()
+    assert chemical_registry_id(CHEM_EMPTY).is_none()
+    assert chemical_registry_id(49u16).is_none()
+
+    let cid: u16 = 1u16
+    while cid <= 48u16 {
+        let .Some(pair) = chemical_registry_id(cid) else {
+            assert false
+            break
+        }
+        let .Some(meta) = lookup_chemical(cid) else {
+            assert false
+            break
+        }
+        let .Some(cd) = content.find_chemical(pack, content.id_hash(pair.0, pair.1)) else {
+            assert false
+            break
+        }
+        assert cd.color_rgba == meta.color_rgba
+        assert cd.fuel_burn_ticks == meta.burn_ticks.to_u32()
+        assert cd.energy_per_mb == meta.fuel_energy
+        assert cd.flags == meta.flags.to_u32()
+        assert md_t_str_eq(content.read_str(pack, cd.name_off, cd.name_len), md_t_join3(pair.0, ":", pair.1))
+        cid += 1u16
+    }
+
+    // Spot-check key chemical properties.
+    let .Some(pol) = content.find_chemical(pack, content.id_hash(MEK_NS, "polonium")) else {
+        assert false
+        return
+    }
+    assert pol.radioactivity_usv == 50_000.0f32
+    assert (pol.flags & CHEM_FLAG_RADIOACTIVE.to_u32()) != 0u32
+    let .Some(dt) = content.find_chemical(pack, content.id_hash(MEKGEN_NS, "fusion_fuel")) else {
+        assert false
+        return
+    }
+    assert dt.kind == content.CHEM_GAS
+    assert dt.energy_per_mb == 400_000u64
+
+    // All 22 fluids (18 mekanism + 4 mekanismgenerators), paired with fluid block + bucket.
+    assert fluid_registry_id(FLUID_EMPTY).is_none()
+    assert fluid_registry_id(FLUID_WATER).is_none()
+    assert fluid_registry_id(FLUID_LAVA).is_none()
+    assert fluid_registry_id(25u16).is_none()
+
+    let main_count: u32 = 0u32
+    let gen_count: u32 = 0u32
+    let fid: u16 = 3u16
+    while fid <= 24u16 {
+        let .Some(pair) = fluid_registry_id(fid) else {
+            assert false
+            break
+        }
+        if std.bytes.eq(pair.0, MEK_NS) { main_count += 1u32 }
+        else if std.bytes.eq(pair.0, MEKGEN_NS) { gen_count += 1u32 }
+
+        let h: u64 = content.id_hash(pair.0, pair.1)
+        let .Some(fl) = content.find_fluid(pack, h) else {
+            assert false
+            break
+        }
+        assert md_t_str_eq(content.read_str(pack, fl.name_off, fl.name_len), md_t_join3(pair.0, ":", pair.1))
+        assert fl.block_id != 0u32
+        assert fl.bucket_id != 0u32
+        assert fl.tex_still_id != 0u32
+        assert fl.tex_flow_id != 0u32
+
+        let .Some(fblk) = content.find_block(pack, h) else {
+            assert false
+            break
+        }
+        assert (fblk.flags & content.BLK_REPLACEABLE) != 0u32
+        assert fblk.loot_table_id == LOOT_NONE
+
+        let bkt: content.ItemDef = md_t_assert_item(pack, pair.0, md_t_join2(pair.1, "_bucket"))
+        assert bkt.category == content.ITEM_BUCKET
+        assert bkt.max_stack == 1u16
+        assert bkt.model_id == fl.bucket_id
+
+        fid += 1u16
+    }
+    assert main_count == 18u32
+    assert gen_count == 4u32
+
+    let .Some(steam) = content.find_fluid(pack, content.id_hash(MEK_NS, "steam")) else {
+        assert false
+        return
+    }
+    assert steam.is_gas
+    let .Some(bio) = content.find_fluid(pack, content.id_hash(MEKGEN_NS, "bioethanol")) else {
+        assert false
+        return
+    }
+    assert !bio.is_gas
+}
+
+test "mekanism_defs_ores_transmitters_factories_and_multiblocks" {
+    let pack: Vec<u8> = build_mekanism_content_pack()
+
+    // 10 ores (5 stone + 5 deepslate) with exact BLK_ID_* and LOOT_* links.
+    let ores: [str; 10] = [
+        "osmium_ore", "deepslate_osmium_ore",
+        "tin_ore", "deepslate_tin_ore",
+        "lead_ore", "deepslate_lead_ore",
+        "uranium_ore", "deepslate_uranium_ore",
+        "fluorite_ore", "deepslate_fluorite_ore",
+    ]
+    let ore_loots: [u32; 10] = [
+        LOOT_OSMIUM_ORE, LOOT_DEEPSLATE_OSMIUM_ORE,
+        LOOT_TIN_ORE, LOOT_DEEPSLATE_TIN_ORE,
+        LOOT_LEAD_ORE, LOOT_DEEPSLATE_LEAD_ORE,
+        LOOT_URANIUM_ORE, LOOT_DEEPSLATE_URANIUM_ORE,
+        LOOT_FLUORITE_ORE, LOOT_DEEPSLATE_FLUORITE_ORE,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let pair = md_t_assert_block_and_item(pack, MEK_NS, ores[i])
+        assert pair.0.model_id == i.to_u32() + 1u32
+        assert pair.0.loot_table_id == ore_loots[i]
+        i += 1u64
+    }
+    let salt_pair = md_t_assert_block_and_item(pack, MEK_NS, "block_salt")
+    assert salt_pair.0.model_id == BLK_ID_BLOCK_SALT
+    assert salt_pair.0.loot_table_id == LOOT_SALT_BLOCK
+
+    // 5 transmitters x 4 tiers + restrictive & diversion.
+    let k: u8 = 0u8
+    while k < TX_KIND_COUNT {
+        let t: u8 = 0u8
+        while t < TX_TIER_COUNT {
+            let p: str = md_t_join3(tier_name(t), "_", transmitter_family_name(k))
+            let pair = md_t_assert_block_and_item(pack, MEK_NS, p)
+            assert (pair.0.flags & content.BLK_SUB_BOX_SHAPE) != 0u32
+            assert (pair.0.flags & content.BLK_TICKLESS) != 0u32
+            t += 1u8
+        }
+        k += 1u8
+    }
+    let _rt = md_t_assert_block_and_item(pack, MEK_NS, "restrictive_transporter")
+    let _dt = md_t_assert_block_and_item(pack, MEK_NS, "diversion_transporter")
+
+    // 4 factory tiers x 9 types = 36 factories.
+    let ti: u8 = 0u8
+    while ti < 4u8 {
+        let ft: u8 = 0u8
+        while ft < 9u8 {
+            let p: str = md_t_join2(md_t_join2(tier_name(ti), "_"), md_t_join2(factory_type_name(ft), "_factory"))
+            let pair = md_t_assert_block_and_item(pack, MEK_NS, p)
+            assert (pair.0.state_bits & content.STATE_TIER) != 0u16
+            assert pair.1.energy_cap > 0u64
+            ft += 1u8
+        }
+        ti += 1u8
+    }
+
+    // All 8 multiblocks (representative + controller/valve blocks across both namespaces).
+    let mb_main: [str; 14] = [
+        "dynamic_tank", "dynamic_valve",
+        "thermal_evaporation_block", "thermal_evaporation_valve", "thermal_evaporation_controller",
+        "induction_casing", "induction_port", "basic_induction_cell", "ultimate_induction_provider",
+        "boiler_casing", "boiler_valve", "pressure_disperser", "superheating_element",
+        "sps_casing",
+    ]
+    i = 0u64
+    while i < 14u64 {
+        let _m = md_t_assert_block_and_item(pack, MEK_NS, mb_main[i])
+        i += 1u64
+    }
+    let _sp2 = md_t_assert_block_and_item(pack, MEK_NS, "sps_port")
+    let _sp3 = md_t_assert_block_and_item(pack, MEK_NS, "supercharged_coil")
+
+    let mb_gen: [str; 18] = [
+        "turbine_casing", "turbine_valve", "turbine_vent", "turbine_rotor",
+        "rotational_complex", "electromagnetic_coil", "saturating_condenser",
+        "fission_reactor_casing", "fission_reactor_port", "fission_reactor_logic_adapter",
+        "fission_fuel_assembly", "control_rod_assembly",
+        "fusion_reactor_controller", "fusion_reactor_frame", "fusion_reactor_port",
+        "fusion_reactor_logic_adapter", "laser_focus_matrix", "reactor_glass",
+    ]
+    i = 0u64
+    while i < 18u64 {
+        let _g = md_t_assert_block_and_item(pack, MEKGEN_NS, mb_gen[i])
+        i += 1u64
+    }
+
+    // Standalone generators and tiered energy cubes.
+    let _hg = md_t_assert_block_and_item(pack, MEKGEN_NS, "heat_generator")
+    let _wg = md_t_assert_block_and_item(pack, MEKGEN_NS, "wind_generator")
+    let _gbg = md_t_assert_block_and_item(pack, MEKGEN_NS, "gas_burning_generator")
+    let uec = md_t_assert_block_and_item(pack, MEK_NS, "ultimate_energy_cube")
+    assert uec.1.energy_cap == energy_cube_cap(.Ultimate).to_u64()
+    let cec = md_t_assert_block_and_item(pack, MEK_NS, "creative_energy_cube")
+    assert cec.1.rarity == content.RARITY_EPIC
+}
+
+test "mekanism_defs_upgrades_mekasuit_mekatool_and_robit" {
+    let pack: Vec<u8> = build_mekanism_content_pack()
+
+    // 8 machine upgrades.
+    let upgs: [str; 8] = [
+        "upgrade_speed", "upgrade_energy", "upgrade_chemical", "upgrade_filter",
+        "upgrade_muffling", "upgrade_anchor", "upgrade_stone_generator", "upgrade_xp_containment",
+    ]
+    let upg_stacks: [u16; 8] = [8u16, 8u16, 8u16, 1u16, 4u16, 1u16, 1u16, 1u16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let u: content.ItemDef = md_t_assert_item(pack, MEK_NS, upgs[i])
+        assert u.category == content.ITEM_UPGRADE
+        assert u.max_stack == upg_stacks[i]
+        i += 1u64
+    }
+
+    // MekaSuit 4 pieces.
+    let helm: content.ItemDef = md_t_assert_item(pack, MEK_NS, "mekasuit_helmet")
+    let body: content.ItemDef = md_t_assert_item(pack, MEK_NS, "mekasuit_bodyarmor")
+    let legs: content.ItemDef = md_t_assert_item(pack, MEK_NS, "mekasuit_pants")
+    let boots: content.ItemDef = md_t_assert_item(pack, MEK_NS, "mekasuit_boots")
+    assert helm.armor_slot == content.ARMOR_HEAD && helm.armor_pts == 3.0f32
+    assert body.armor_slot == content.ARMOR_CHEST && body.armor_pts == 8.0f32
+    assert legs.armor_slot == content.ARMOR_LEGS && legs.armor_pts == 6.0f32
+    assert boots.armor_slot == content.ARMOR_FEET && boots.armor_pts == 3.0f32
+    assert body.energy_cap == MEKASUIT_BASE_CAP_FE.to_u64()
+    assert body.rarity == content.RARITY_EPIC
+    assert (body.flags & content.ITEM_FIREPROOF) != 0u32
+
+    // MekaTool.
+    let mt: content.ItemDef = md_t_assert_item(pack, MEK_NS, "meka_tool")
+    assert mt.category == content.ITEM_TOOL
+    assert mt.max_stack == 1u16
+    assert mt.energy_cap == MEKATOOL_BASE_ENERGY_CAP.to_u64()
+    assert mt.rarity == content.RARITY_EPIC
+    assert (mt.flags & content.ITEM_FIREPROOF) != 0u32
+
+    // Core modules, QIO drives, alloys, and generator items.
+    let _me: content.ItemDef = md_t_assert_item(pack, MEK_NS, "module_energy_unit")
+    let _mg: content.ItemDef = md_t_assert_item(pack, MEKGEN_NS, "module_geothermal_generator_unit")
+    let _ms: content.ItemDef = md_t_assert_item(pack, MEKGEN_NS, "module_solar_recharging_unit")
+    let _hh: content.ItemDef = md_t_assert_item(pack, MEKGEN_NS, "hohlraum")
+    let qd: content.ItemDef = md_t_assert_item(pack, MEK_NS, "qio_drive_supermassive")
+    assert qd.category == content.ITEM_DISK
+    let anti: content.ItemDef = md_t_assert_item(pack, MEK_NS, "antimatter_pellet")
+    assert (anti.flags & content.ITEM_GLINT) != 0u32
+
+    // Robit entity + Robit item.
+    let .Some(robit_ent) = content.find_entity(pack, content.id_hash(MEK_NS, "robit")) else {
+        assert false
+        return
+    }
+    assert md_t_str_eq(content.read_str(pack, robit_ent.name_off, robit_ent.name_len), "mekanism:robit")
+    assert robit_ent.max_hp == 20.0f32
+    assert (robit_ent.flags & content.ENT_FIRE_IMMUNE) != 0u32
+    assert (robit_ent.flags & content.ENT_SAVEABLE) != 0u32
+    let robit_itm: content.ItemDef = md_t_assert_item(pack, MEK_NS, "robit")
+    assert robit_itm.energy_cap == ROBIT_DEFAULT_ENERGY_CAP.to_u64()
+    assert robit_itm.max_stack == 1u16
+}
+
+test "mekanism_defs_loot_tables_silk_fortune_and_salt" {
+    assert build_mekanism_loot_table(LOOT_NONE).is_none()
+    assert build_mekanism_loot_table(999_999u32).is_none()
+
+    let .Some(os_lt) = build_mekanism_loot_table(LOOT_OSMIUM_ORE) else {
+        assert false
+        return
+    }
+    let ids: [u32; 4] = [0u32; 4]
+    let cnts: [u32; 4] = [0u32; 4]
+
+    // Normal harvest -> exactly 1 raw osmium.
+    let n1: u32 = content.roll_loot(os_lt, 42u64, 0u8, false, 0.0f32, 0.0f32, mut ids, mut cnts)
+    assert n1 == 1u32
+    assert ids[0u64] == DROP_ID_RAW_OSMIUM
+    assert cnts[0u64] == 1u32
+
+    // Silk Touch harvest -> exactly 1 osmium ore block (even with Fortune III).
+    let n2: u32 = content.roll_loot(os_lt, 42u64, 3u8, true, 0.0f32, 0.0f32, mut ids, mut cnts)
+    assert n2 == 1u32
+    assert ids[0u64] == BLK_ID_OSMIUM_ORE
+    assert cnts[0u64] == 1u32
+
+    // Fortune III increases total drops across 64 deterministic seeds.
+    let total_f3: u32 = 0u32
+    let s: u64 = 1u64
+    while s <= 64u64 {
+        let nf: u32 = content.roll_loot(os_lt, s * 17u64, 3u8, false, 0.0f32, 0.0f32, mut ids, mut cnts)
+        assert nf == 1u32
+        assert ids[0u64] == DROP_ID_RAW_OSMIUM
+        assert cnts[0u64] >= 1u32 && cnts[0u64] <= 4u32
+        total_f3 += cnts[0u64]
+        s += 1u64
+    }
+    assert total_f3 > 64u32
+
+    // Fluorite ore -> 2..=4 gems without Fortune, or ore block with Silk Touch.
+    let .Some(fl_lt) = build_mekanism_loot_table(LOOT_DEEPSLATE_FLUORITE_ORE) else {
+        assert false
+        return
+    }
+    let saw_2: bool = false
+    let saw_4: bool = false
+    s = 1u64
+    while s <= 64u64 {
+        let nfl: u32 = content.roll_loot(fl_lt, s * 31u64, 0u8, false, 0.0f32, 0.0f32, mut ids, mut cnts)
+        assert nfl == 1u32
+        assert ids[0u64] == DROP_ID_FLUORITE_GEM
+        assert cnts[0u64] >= 2u32 && cnts[0u64] <= 4u32
+        if cnts[0u64] == 2u32 { saw_2 = true }
+        if cnts[0u64] == 4u32 { saw_4 = true }
+        s += 1u64
+    }
+    assert saw_2 && saw_4
+    let nfl_silk: u32 = content.roll_loot(fl_lt, 7u64, 0u8, true, 0.0f32, 0.0f32, mut ids, mut cnts)
+    assert nfl_silk == 1u32 && ids[0u64] == BLK_ID_DEEPSLATE_FLUORITE_ORE
+
+    // Salt block -> 4 salt, or block_salt on Silk Touch.
+    let .Some(salt_lt) = build_mekanism_loot_table(LOOT_SALT_BLOCK) else {
+        assert false
+        return
+    }
+    let ns1: u32 = content.roll_loot(salt_lt, 11u64, 0u8, false, 0.0f32, 0.0f32, mut ids, mut cnts)
+    assert ns1 == 1u32 && ids[0u64] == DROP_ID_SALT && cnts[0u64] == 4u32
+    let ns2: u32 = content.roll_loot(salt_lt, 11u64, 0u8, true, 0.0f32, 0.0f32, mut ids, mut cnts)
+    assert ns2 == 1u32 && ids[0u64] == BLK_ID_BLOCK_SALT && cnts[0u64] == 1u32
+
+    // Robit loot table + self-drop block loot table.
+    let .Some(rb_lt) = build_mekanism_loot_table(LOOT_ROBIT) else {
+        assert false
+        return
+    }
+    let nr: u32 = content.roll_loot(rb_lt, 1u64, 0u8, false, 0.0f32, 10.0f32, mut ids, mut cnts)
+    assert nr == 1u32 && ids[0u64] == DROP_ID_ROBIT && cnts[0u64] == 1u32
+
+    let .Some(self_lt) = build_mekanism_loot_table(42u32) else {
+        assert false
+        return
+    }
+    let nself: u32 = content.roll_loot(self_lt, 1u64, 0u8, false, 0.0f32, 0.0f32, mut ids, mut cnts)
+    assert nself == 1u32 && ids[0u64] == 42u32 && cnts[0u64] == 1u32
+}
+
+test "mekanism_defs_core_machines_metadata_and_every_block_loot" {
+    let pack: Vec<u8> = build_mekanism_content_pack()
+
+    // Every single one of the 19 core processing and 5x ore-chain machines.
+    let machines: [str; 19] = [
+        "energized_smelter", "enrichment_chamber", "crusher", "metallurgic_infuser",
+        "purification_chamber", "osmium_compressor", "chemical_injection_chamber",
+        "combiner", "precision_sawmill", "electrolytic_separator", "rotary_condensentrator",
+        "chemical_oxidizer", "chemical_infuser", "chemical_dissolution_chamber",
+        "chemical_washer", "chemical_crystallizer", "pressurized_reaction_chamber",
+        "isotopic_centrifuge", "solar_neutron_activator",
+    ]
+    let i: u64 = 0u64
+    while i < 19u64 {
+        let _p = md_t_assert_block_and_item(pack, MEK_NS, machines[i])
+        i += 1u64
+    }
+
+    // Key utility, QIO, laser, teleporter, and mining blocks.
+    let utils: [str; 14] = [
+        "digital_miner", "quantum_entangloporter", "teleporter", "teleporter_frame",
+        "logistical_sorter", "modification_station", "antiprotonic_nucleosynthesizer",
+        "cardboard_box", "radioactive_waste_barrel", "qio_drive_array", "qio_dashboard",
+        "qio_importer", "qio_exporter", "qio_redstone_adapter",
+    ]
+    i = 0u64
+    while i < 14u64 {
+        let _p = md_t_assert_block_and_item(pack, MEK_NS, utils[i])
+        i += 1u64
+    }
+
+    // All 5 tiers x 4 storage families and all 4 induction cell/provider tiers.
+    let ti: u8 = 0u8
+    while ti < 5u8 {
+        let tn: str = tier_name(ti)
+        let _a = md_t_assert_block_and_item(pack, MEK_NS, md_t_join2(tn, "_energy_cube"))
+        let _b = md_t_assert_block_and_item(pack, MEK_NS, md_t_join2(tn, "_fluid_tank"))
+        let _c = md_t_assert_block_and_item(pack, MEK_NS, md_t_join2(tn, "_chemical_tank"))
+        let _d = md_t_assert_block_and_item(pack, MEK_NS, md_t_join2(tn, "_bin"))
+        if ti < 4u8 {
+            let _ic = md_t_assert_block_and_item(pack, MEK_NS, md_t_join2(tn, "_induction_cell"))
+            let _ip = md_t_assert_block_and_item(pack, MEK_NS, md_t_join2(tn, "_induction_provider"))
+        }
+        ti += 1u8
+    }
+
+    // All 6 standalone generators.
+    let gens: [str; 6] = [
+        "heat_generator", "solar_generator", "advanced_solar_generator",
+        "wind_generator", "bio_generator", "gas_burning_generator",
+    ]
+    i = 0u64
+    while i < 6u64 {
+        let _g = md_t_assert_block_and_item(pack, MEKGEN_NS, gens[i])
+        i += 1u64
+    }
+
+    // Entities, damage types, creative tabs, and block-state properties.
+    assert content.find_entity(pack, content.id_hash(MEK_NS, "flame")).is_some()
+    assert content.find_damage_type(pack, content.id_hash(MEK_NS, "radiation")).is_some()
+    assert content.find_damage_type(pack, content.id_hash(MEK_NS, "laser")).is_some()
+    assert content.find_damage_type(pack, content.id_hash(MEK_NS, "sps")).is_some()
+    let .Some(tab_main) = content.find_creative_tab(pack, content.id_hash(MEK_NS, "mekanism")) else {
+        assert false
+        return
+    }
+    let .Some(tab_gen) = content.find_creative_tab(pack, content.id_hash(MEKGEN_NS, "mekanismgenerators")) else {
+        assert false
+        return
+    }
+    assert tab_main.icon_item_id != 0u32 && tab_gen.icon_item_id != 0u32
+    assert content.find_state_prop(pack, content.id_hash(MEK_NS, "facing")).is_some()
+    assert content.find_state_prop(pack, content.id_hash(MEK_NS, "active")).is_some()
+    let .Some(tier_prop) = content.find_state_prop(pack, content.id_hash(MEK_NS, "tier")) else {
+        assert false
+        return
+    }
+    assert tier_prop.value_count == 5u16
+    assert md_t_str_eq(content.read_str(pack, tier_prop.values_off, tier_prop.values_len), "basic,advanced,elite,ultimate,creative")
+
+    // Every single block in TBL_BLOCK maps cleanly to a valid loot table (placeable) or LOOT_NONE (fluid).
+    let total_blk: u32 = content.count_of(pack, content.TBL_BLOCK)
+    let placeable: u32 = 0u32
+    let fluid_blks: u32 = 0u32
+    let bi: u32 = 0u32
+    while bi < total_blk {
+        let .Some(bd) = content.block_at(pack, bi) else {
+            assert false
+            break
+        }
+        if (bd.flags & content.BLK_REPLACEABLE) != 0u32 {
+            assert bd.loot_table_id == LOOT_NONE
+            fluid_blks += 1u32
+        } else {
+            assert bd.loot_table_id != LOOT_NONE
+            assert build_mekanism_loot_table(bd.loot_table_id).is_some()
+            placeable += 1u32
+        }
+        bi += 1u32
+    }
+    assert placeable == MEK_PLACEABLE_BLOCK_COUNT
+    assert fluid_blks == MEK_FLUID_DEF_COUNT
+}
+
+test "mekanism_defs_zero_alloc_lookup_budget" {
+    let pack: Vec<u8> = build_mekanism_content_pack()
+    let .Some(ore_lt) = build_mekanism_loot_table(LOOT_OSMIUM_ORE) else {
+        assert false
+        return
+    }
+    let sum: u64 = md_t_zero_alloc_lookup_probe(pack, ore_lt)
+    assert sum > 32_000_000u64
+}

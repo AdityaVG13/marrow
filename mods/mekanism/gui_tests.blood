@@ -1,0 +1,604 @@
+namespace mekanism
+
+// Tests for `mods/mekanism/gui.blood`: all 7 Mekanism screens in Light and Dark
+// themes, strict `radius_px == 0` 40-byte instance verification, semantic UiNode
+// and exclusion-rect assertions, interaction checks, O(1) QIO virtual scroll,
+// `@budget(max_heap_allocs: 0)` hot-path wrapper, and edge-value fuzzing.
+
+priv fn mgt_read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn mgt_read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(mgt_read_u32_le(raw, off))
+}
+
+priv fn mgt_is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.abs(v - std.f32.round(v)) <= 0.0001f32
+}
+
+priv fn mgt_assert_sharp_instances(mut ctx: ui.UiContext) {
+    ui.assemble_layers(mut ctx)
+    let count: u64 = ctx.inst_count.to_u64()
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert raw.len() == count * 40u64
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * 40u64
+        let radius_px: u8 = raw[base + 28u64]
+        assert radius_px == 0u8
+        let flags: u8 = raw[base + 31u64]
+        let x: f32 = mgt_read_f32_le(raw, base)
+        let y: f32 = mgt_read_f32_le(raw, base + 4u64)
+        let w: f32 = mgt_read_f32_le(raw, base + 8u64)
+        let h: f32 = mgt_read_f32_le(raw, base + 12u64)
+        assert std.f32.is_finite(x) && std.f32.is_finite(y)
+        assert std.f32.is_finite(w) && std.f32.is_finite(h)
+        if (flags & ui.FLAG_GLYPH) == 0u8 {
+            assert mgt_is_whole_px(x)
+            assert mgt_is_whole_px(y)
+        }
+        i += 1u64
+    }
+}
+
+priv fn mgt_has_node(ctx: ui.UiContext, id: str) -> bool {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mgt_node_label(ctx: ui.UiContext, id: str) -> str {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return ctx.nodes[i].label.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn mgt_node_role_is(ctx: ui.UiContext, id: str, role: marrow.UiRole) -> bool {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return ctx.nodes[i].role == role
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mgt_str_contains(hay: str, needle: str) -> bool {
+    mek_gui_matches_query(hay, needle)
+}
+
+priv fn mgt_sample_machine(side_open: bool, upg_open: bool) -> MekMachineView {
+    MekMachineView {
+        title: "Metallurgic Infuser",
+        input_key: 101u64,
+        input_amount: 32i64,
+        extra_key: 202u64,
+        extra_amount: 16i64,
+        output_key: 303u64,
+        output_amount: 8i64,
+        progress01: 0.45f32,
+        tank_label: "Redstone",
+        tank_amount: 400i64,
+        tank_cap: 1_000i64,
+        tank_color_rgba: 0xCC1111FFu32,
+        tank_is_fluid: true,
+        energy: 12_000i64,
+        energy_cap: 20_000i64,
+        side_modes: [kit_vanilla.SIDE_IN, kit_vanilla.SIDE_NONE, kit_vanilla.SIDE_NONE, kit_vanilla.SIDE_OUT, kit_vanilla.SIDE_ENERGY, kit_vanilla.SIDE_BOTH],
+        redstone_mode: kit_vanilla.REDSTONE_IGNORE,
+        side_config_open: side_open,
+        upgrades_open: upg_open,
+        speed_upgrades: 4u8,
+        energy_upgrades: 6u8,
+        muffling_upgrades: 2u8,
+    }
+}
+
+priv fn mgt_sample_factory(lanes: u8, auto_sort: bool) -> MekFactoryView {
+    MekFactoryView {
+        title: "Smelting Factory",
+        lanes: lanes,
+        input_keys: [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64],
+        input_amounts: [64i64, 32i64, 16i64, 8i64, 4i64, 2i64, 1i64, 12i64, 24i64],
+        output_keys: [11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64, 19u64],
+        output_amounts: [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64],
+        lane_progress01: [0.0f32, 0.1f32, 0.25f32, 0.4f32, 0.5f32, 0.65f32, 0.8f32, 0.9f32, 1.0f32],
+        extra_key: 50u64,
+        extra_amount: 10i64,
+        energy: 45_000i64,
+        energy_cap: 100_000i64,
+        auto_sort: auto_sort,
+        redstone_mode: kit_vanilla.REDSTONE_HIGH,
+    }
+}
+
+priv fn mgt_sample_fission(active: bool, show_c: bool) -> MekReactorView {
+    let v: MekReactorView = MekReactorView.empty("Fission Reactor")
+    v.active = active
+    v.show_celsius = show_c
+    v.casing_temp_mk = 623_150i64
+    v.burn_rate_mb_t = 4.5f32
+    v.max_burn_rate_mb_t = 20.0f32
+    v.coolant_label = "Water"
+    v.coolant_amount = 80_000i64
+    v.coolant_cap = 100_000i64
+    v.heated_label = "Steam"
+    v.heated_amount = 25_000i64
+    v.heated_cap = 100_000i64
+    v.fuel_amount = 5_000i64
+    v.fuel_cap = 10_000i64
+    v.waste_amount = 1_200i64
+    v.waste_cap = 10_000i64
+    v.damage_pct = 12.5f32
+    v
+}
+
+priv fn mgt_sample_fusion(ignited: bool) -> MekReactorView {
+    let v: MekReactorView = MekReactorView.empty("Fusion Reactor")
+    v.ignited = ignited
+    v.plasma_temp_mk = 150_000_000_000i64
+    v.casing_temp_mk = 42_500_000_000i64
+    v.injection_rate = 16u8
+    v.deuterium_amount = 1_000i64
+    v.deuterium_cap = 2_000i64
+    v.tritium_amount = 900i64
+    v.tritium_cap = 2_000i64
+    v.dt_fuel_amount = 500i64
+    v.dt_fuel_cap = 1_000i64
+    v.water_amount = 400_000i64
+    v.water_cap = 1_000_000i64
+    v.steam_amount = 250_000i64
+    v.steam_cap = 1_000_000i64
+    v.energy = 50_000_000i64
+    v.energy_cap = 100_000_000i64
+    v
+}
+
+priv fn mgt_sample_turbine(vent: u8) -> MekTurbineView {
+    MekTurbineView {
+        title: "Industrial Turbine",
+        steam_amount: 500_000i64,
+        steam_cap: 1_000_000i64,
+        energy: 2_500_000i64,
+        energy_cap: 16_000_000i64,
+        rpm: 1_800i64,
+        max_rpm: 3_600i64,
+        energy_per_tick: 42_000i64,
+        flow_rate_mb_t: 12_500i64,
+        max_flow_rate_mb_t: 64_000i64,
+        vent_mode: vent,
+        blades: 12u32,
+        coils: 6u32,
+        vents: 24u32,
+    }
+}
+
+priv fn mgt_sample_miner(running: bool) -> MekMinerView {
+    MekMinerView {
+        title: "Digital Miner",
+        running: running,
+        mined_count: 1_240i64,
+        to_mine_count: 3_760i64,
+        radius: 16u8,
+        min_y: -64i32,
+        max_y: 128i32,
+        radius_text: "",
+        min_y_text: "",
+        max_y_text: "",
+        silk_touch: false,
+        inverse_mode: false,
+        auto_pull: true,
+        auto_eject: true,
+        energy: 150_000i64,
+        energy_cap: 200_000i64,
+        energy_per_tick: 1_200i64,
+        redstone_mode: kit_vanilla.REDSTONE_IGNORE,
+        filter_scroll_y: 0.0f32,
+        selected_filter: 0i32,
+    }
+}
+
+priv fn mgt_sample_qio(dropdown: bool, vtotal: u32, query: str) -> MekQioView {
+    MekQioView {
+        title: "QIO Dashboard",
+        search_query: query.clone(),
+        frequency: "Main",
+        frequency_public: false,
+        scroll_y: 0.0f32,
+        item_count: 250_000i64,
+        item_capacity: 16_000_000_000i64,
+        type_count: 142i64,
+        type_capacity: 8_192i64,
+        sort_mode: MEK_GUI_SORT_NAME,
+        sort_desc: false,
+        freq_dropdown_open: dropdown,
+        virtual_total: vtotal,
+    }
+}
+
+test "mek_gui_all_7_screens_light_and_dark_sharp_instances" {
+    let modes: [theme.ThemeMode; 2] = [theme.ThemeMode.Light, theme.ThemeMode.Dark]
+    let inv_k: [u64; 2] = [10u64, 20u64]
+    let inv_a: [i64; 2] = [64i64, 1i64]
+    let filters: [str; 3] = ["forge:ores/iron", "forge:ores/osmium", "minecraft:diamond_ore"]
+    let entries: [MekQioEntry; 3] = [
+        MekQioEntry { item_key: 1u64, amount: 64i64 },
+        MekQioEntry { item_key: 2u64, amount: 12_500i64 },
+        MekQioEntry { item_key: 3u64, amount: 1_500_000i64 },
+    ]
+    let freqs: [str; 2] = ["Main", "Ore"]
+
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(modes[mi])
+
+        // 1. Single machine with both drawers open.
+        let c1: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut c1, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut c1, "mekanism")
+        let _a1: MekMachineAction = render_machine_gui(mut c1, th, mgt_sample_machine(true, true), inv_k, inv_a)
+        assert ui.exclusions(c1).count >= 5u32
+        assert mgt_has_node(c1, "mod:mekanism/mek_machine_panel")
+        assert mgt_has_node(c1, "mod:mekanism/mek_machine_input")
+        assert mgt_has_node(c1, "mod:mekanism/mek_machine_extra")
+        assert mgt_has_node(c1, "mod:mekanism/mek_machine_output")
+        assert mgt_has_node(c1, "mod:mekanism/mek_machine_tank")
+        assert mgt_has_node(c1, "mod:mekanism/mek_machine_energy")
+        assert mgt_has_node(c1, "mod:mekanism/mek_machine_redstone")
+        assert mgt_has_node(c1, "mod:mekanism/mek_machine_sides_top")
+        assert mgt_has_node(c1, "mod:mekanism/mek_machine_upg_speed")
+        assert mgt_has_node(c1, "mod:mekanism/inv_0")
+        assert mgt_has_node(c1, "mod:mekanism/inv_35")
+        mgt_assert_sharp_instances(mut c1)
+        assert c1.inst_count > 100u32
+
+        // 2. Factory (3, 5, 7, 9 lanes).
+        let lane_list: [u8; 4] = [3u8, 5u8, 7u8, 9u8]
+        let li: u64 = 0u64
+        while li < 4u64 {
+            let cf: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame(mut cf, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            let af: MekFactoryAction = render_factory_gui(mut cf, th, mgt_sample_factory(lane_list[li], true), inv_k, inv_a)
+            assert af.rendered_lanes == lane_list[li]
+            assert ui.exclusions(cf).count >= 1u32
+            assert mgt_node_role_is(cf, "mek_factory_autosort", marrow.UiRole.Toggle)
+            assert mgt_has_node(cf, "mek_factory_prog_0")
+            if lane_list[li] == 9u8 {
+                assert mgt_has_node(cf, "mek_factory_prog_8")
+                assert af.panel_rect.w > MEK_GUI_MACHINE_W
+            } else {
+                assert !mgt_has_node(cf, "mek_factory_prog_8")
+            }
+            mgt_assert_sharp_instances(mut cf)
+            assert cf.inst_count > 100u32
+            li += 1u64
+        }
+
+        // 3. Fission reactor.
+        let c3: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut c3, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        let _a3: MekReactorAction = render_fission_gui(mut c3, th, mgt_sample_fission(false, false))
+        assert ui.exclusions(c3).count >= 1u32
+        assert mgt_has_node(c3, "mek_fission_coolant")
+        assert mgt_has_node(c3, "mek_fission_fuel")
+        assert mgt_has_node(c3, "mek_fission_heated")
+        assert mgt_has_node(c3, "mek_fission_waste")
+        assert mgt_node_role_is(c3, "mek_fission_burn_slider", marrow.UiRole.Slider)
+        assert mgt_has_node(c3, "mek_fission_activate")
+        assert mgt_has_node(c3, "mek_fission_scram")
+        let t_lbl: str = mgt_node_label(c3, "mek_fission_temp")
+        assert mgt_str_contains(t_lbl, "K") && mgt_str_contains(t_lbl, "C")
+        mgt_assert_sharp_instances(mut c3)
+        assert c3.inst_count > 80u32
+
+        // 4. Industrial turbine.
+        let c4: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut c4, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        let _a4: MekTurbineAction = render_turbine_gui(mut c4, th, mgt_sample_turbine(MEK_GUI_VENT_IDLE))
+        assert ui.exclusions(c4).count >= 1u32
+        assert mgt_has_node(c4, "mek_turbine_steam")
+        assert mgt_has_node(c4, "mek_turbine_energy")
+        assert mgt_str_contains(mgt_node_label(c4, "mek_turbine_prod"), "E/t")
+        assert mgt_has_node(c4, "mek_turbine_vent_btn")
+        mgt_assert_sharp_instances(mut c4)
+        assert c4.inst_count > 60u32
+
+        // 5. Fusion reactor.
+        let c5: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut c5, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        let _a5: MekFusionAction = render_fusion_gui(mut c5, th, mgt_sample_fusion(true))
+        assert ui.exclusions(c5).count >= 1u32
+        assert mgt_node_label(c5, "mek_fusion_ignition") == "IGNITED"
+        assert mgt_has_node(c5, "mek_fusion_deuterium")
+        assert mgt_has_node(c5, "mek_fusion_tritium")
+        assert mgt_has_node(c5, "mek_fusion_dt")
+        assert mgt_has_node(c5, "mek_fusion_water")
+        assert mgt_has_node(c5, "mek_fusion_steam")
+        assert mgt_has_node(c5, "mek_fusion_plasma_temp")
+        assert mgt_has_node(c5, "mek_fusion_case_temp")
+        assert mgt_node_role_is(c5, "mek_fusion_inj_slider", marrow.UiRole.Slider)
+        mgt_assert_sharp_instances(mut c5)
+        assert c5.inst_count > 80u32
+
+        // 6. Digital miner.
+        let c6: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut c6, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        let _a6: MekMinerAction = render_miner_gui(mut c6, th, mgt_sample_miner(false), filters)
+        assert ui.exclusions(c6).count >= 1u32
+        assert mgt_has_node(c6, "mek_miner_mined")
+        assert mgt_has_node(c6, "mek_miner_to_mine")
+        assert mgt_node_role_is(c6, "mek_miner_radius_input", marrow.UiRole.Input)
+        assert mgt_node_role_is(c6, "mek_miner_miny_input", marrow.UiRole.Input)
+        assert mgt_node_role_is(c6, "mek_miner_maxy_input", marrow.UiRole.Input)
+        assert mgt_has_node(c6, "mek_miner_start")
+        assert mgt_has_node(c6, "mek_miner_stop")
+        assert mgt_has_node(c6, "mek_miner_reset")
+        assert mgt_node_role_is(c6, "mek_miner_silk", marrow.UiRole.Toggle)
+        assert mgt_node_role_is(c6, "mek_miner_inverse", marrow.UiRole.Toggle)
+        assert mgt_node_role_is(c6, "mek_miner_autopull", marrow.UiRole.Toggle)
+        assert mgt_node_role_is(c6, "mek_miner_autoeject", marrow.UiRole.Toggle)
+        assert mgt_has_node(c6, "mek_miner_energy")
+        assert mgt_has_node(c6, "mek_miner_filter_0")
+        mgt_assert_sharp_instances(mut c6)
+        assert c6.inst_count > 100u32
+
+        // 7. QIO dashboard (with popover dropdown open and query active).
+        let c7: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut c7, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        let _a7: MekQioAction = render_qio_gui(mut c7, th, mgt_sample_qio(true, 0u32, "iron"), entries, freqs, inv_k, inv_a)
+        assert ui.exclusions(c7).count >= 2u32
+        assert mgt_node_role_is(c7, "mek_qio_search", marrow.UiRole.Input)
+        assert mgt_has_node(c7, "mek_qio_search_clear")
+        assert mgt_has_node(c7, "mek_qio_freq_opt_0")
+        assert mgt_has_node(c7, "mek_qio_items_bar")
+        assert mgt_has_node(c7, "mek_qio_types_bar")
+        assert mgt_has_node(c7, "mek_qio_slot_0")
+        assert mgt_has_node(c7, "inv_35")
+        assert ui.layer_inst_count(c7, ui.LAYER_POPOVER) > 0u32
+        mgt_assert_sharp_instances(mut c7)
+        assert c7.inst_count > 150u32
+
+        mi += 1u64
+    }
+    assert mi == 2u64
+}
+
+test "mek_gui_interactions_and_qio_virtual_scroll_o1" {
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let inv_k: [u64] = []
+    let inv_a: [i64] = []
+
+    // Probe machine button bounds then click redstone & top face & upgrade tab.
+    let probe: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut probe, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _pa: MekMachineAction = render_machine_gui(mut probe, th, mgt_sample_machine(true, false), inv_k, inv_a)
+    let .Some(rs_r) = ui.find_node_bounds(probe, "mek_machine_redstone") else {
+        assert false
+        return
+    }
+    let .Some(top_r) = ui.find_node_bounds(probe, "mek_machine_sides_top") else {
+        assert false
+        return
+    }
+
+    let c_rs: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut c_rs, 640i32, 360i32, 1.0f32, rs_r.x + 5.0f32, rs_r.y + 5.0f32, true, true, 0.0f32)
+    let a_rs: MekMachineAction = render_machine_gui(mut c_rs, th, mgt_sample_machine(true, false), inv_k, inv_a)
+    assert a_rs.redstone_clicked
+    assert a_rs.redstone_mode == kit_vanilla.REDSTONE_HIGH
+
+    let c_top: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut c_top, 640i32, 360i32, 1.0f32, top_r.x + 5.0f32, top_r.y + 5.0f32, true, true, 0.0f32)
+    let a_top: MekMachineAction = render_machine_gui(mut c_top, th, mgt_sample_machine(true, false), inv_k, inv_a)
+    assert a_top.clicked_side_face == kit_vanilla.FACE_TOP
+    assert a_top.next_side_mode == kit_vanilla.SIDE_OUT
+
+    // Factory Auto-Sort checkbox toggle.
+    let cf: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut cf, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _af0: MekFactoryAction = render_factory_gui(mut cf, th, mgt_sample_factory(5u8, false), inv_k, inv_a)
+    let .Some(as_r) = ui.find_node_bounds(cf, "mek_factory_autosort") else {
+        assert false
+        return
+    }
+    ui.begin_frame(mut cf, 640i32, 360i32, 1.0f32, as_r.x + 4.0f32, as_r.y + 4.0f32, true, true, 0.0f32)
+    let af1: MekFactoryAction = render_factory_gui(mut cf, th, mgt_sample_factory(5u8, false), inv_k, inv_a)
+    assert af1.auto_sort && af1.auto_sort_changed
+
+    // Fission ACTIVATE, SCRAM, burn rate +, and K/C toggle.
+    let c3: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut c3, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _a30: MekReactorAction = render_fission_gui(mut c3, th, mgt_sample_fission(false, false))
+    let .Some(act_r) = ui.find_node_bounds(c3, "mek_fission_activate") else { assert false; return }
+    let .Some(inc_r) = ui.find_node_bounds(c3, "mek_fission_burn_inc") else { assert false; return }
+    let .Some(unit_r) = ui.find_node_bounds(c3, "mek_fission_temp_unit") else { assert false; return }
+
+    ui.begin_frame(mut c3, 640i32, 360i32, 1.0f32, act_r.x + 6.0f32, act_r.y + 6.0f32, true, true, 0.0f32)
+    let a31: MekReactorAction = render_fission_gui(mut c3, th, mgt_sample_fission(false, false))
+    assert a31.activate_clicked && !a31.scram_clicked
+
+    ui.begin_frame(mut c3, 640i32, 360i32, 1.0f32, inc_r.x + 6.0f32, inc_r.y + 6.0f32, true, true, 0.0f32)
+    let a32: MekReactorAction = render_fission_gui(mut c3, th, mgt_sample_fission(false, false))
+    assert a32.burn_rate_changed && a32.burn_rate_mb_t > 4.5f32
+
+    ui.begin_frame(mut c3, 640i32, 360i32, 1.0f32, unit_r.x + 6.0f32, unit_r.y + 6.0f32, true, true, 0.0f32)
+    let a33: MekReactorAction = render_fission_gui(mut c3, th, mgt_sample_fission(false, false))
+    assert a33.temp_unit_clicked && a33.show_celsius
+
+    // Turbine vent mode cycle.
+    let c4: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut c4, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _a40: MekTurbineAction = render_turbine_gui(mut c4, th, mgt_sample_turbine(MEK_GUI_VENT_DUMP_EXCESS))
+    let .Some(vent_r) = ui.find_node_bounds(c4, "mek_turbine_vent_btn") else { assert false; return }
+    ui.begin_frame(mut c4, 640i32, 360i32, 1.0f32, vent_r.x + 10.0f32, vent_r.y + 6.0f32, true, true, 0.0f32)
+    let a41: MekTurbineAction = render_turbine_gui(mut c4, th, mgt_sample_turbine(MEK_GUI_VENT_DUMP_EXCESS))
+    assert a41.vent_clicked && a41.vent_mode == MEK_GUI_VENT_DUMPING
+
+    // Fusion injection rate + and clamp at 98.
+    let c5: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut c5, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _a50: MekFusionAction = render_fusion_gui(mut c5, th, mgt_sample_fusion(false))
+    let .Some(fin_r) = ui.find_node_bounds(c5, "mek_fusion_inj_inc") else { assert false; return }
+    ui.begin_frame(mut c5, 640i32, 360i32, 1.0f32, fin_r.x + 6.0f32, fin_r.y + 6.0f32, true, true, 0.0f32)
+    let a51: MekFusionAction = render_fusion_gui(mut c5, th, mgt_sample_fusion(false))
+    assert a51.injection_rate_changed && a51.injection_rate == 18u8
+
+    // Miner start button & silk touch checkbox.
+    let c6: ui.UiContext = ui.UiContext.new()
+    let filters: [str; 1] = ["minecraft:iron_ore"]
+    ui.begin_frame(mut c6, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _a60: MekMinerAction = render_miner_gui(mut c6, th, mgt_sample_miner(false), filters)
+    let .Some(silk_r) = ui.find_node_bounds(c6, "mek_miner_silk") else { assert false; return }
+    ui.begin_frame(mut c6, 640i32, 360i32, 1.0f32, silk_r.x + 4.0f32, silk_r.y + 4.0f32, true, true, 0.0f32)
+    let a61: MekMinerAction = render_miner_gui(mut c6, th, mgt_sample_miner(false), filters)
+    assert a61.silk_touch
+
+    // QIO O(1) virtual scroll across 1,000,000 virtual entries (only visible + overscan emitted).
+    let cq: ui.UiContext = ui.UiContext.new()
+    let empty_entries: [MekQioEntry] = []
+    let empty_freqs: [str] = []
+    let qv: MekQioView = mgt_sample_qio(false, 1_000_000u32, "")
+    qv.scroll_y = 50_000.0f32
+    ui.begin_frame(mut cq, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let aq: MekQioAction = render_qio_gui(mut cq, th, qv, empty_entries, empty_freqs, inv_k, inv_a)
+    let emitted: u32 = aq.visible_end - aq.visible_first
+    assert aq.visible_first > 20_000u32
+    assert emitted > 0u32 && emitted <= 63u32
+    mgt_assert_sharp_instances(mut cq)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mgt_zero_alloc_hot_helpers(label: str, query: str) -> (u8, u8, u8, i64, f32, bool, u32) {
+    let l: u8 = mek_gui_normalize_lanes(6u8)
+    let r: u8 = mek_gui_clamp_injection_rate(120u8)
+    let v: u8 = mek_gui_next_vent_mode(MEK_GUI_VENT_DUMPING)
+    let c: i64 = mek_gui_mk_to_celsius(373_150i64)
+    let (fw, _fh): (f32, f32) = mek_gui_factory_panel_size(9u8)
+    let _cr: marrow.Rect = mek_gui_center_rect(1280i32, 720i32, fw, MEK_GUI_FACTORY_H)
+    let m: bool = mek_gui_matches_query(label, query)
+    let vr: layout.VirtualRange = layout.compute_virtual_grid(1_000_000u32, 9u32, 18.0f32, 18.0f32, 0.0f32, 0.0f32, 72.0f32, 900.0f32, 1u32)
+    (l, r, v, c, fw, m, vr.end_item - vr.first_item)
+}
+
+test "mek_gui_zero_alloc_hot_helpers_budget" {
+    let (l, r, v, c, fw, m, vis): (u8, u8, u8, i64, f32, bool, u32) = mgt_zero_alloc_hot_helpers("Osmium Ingot", "OSMIUM")
+    assert l == 7u8
+    assert r == 98u8
+    assert v == MEK_GUI_VENT_IDLE
+    assert c == 100i64
+    assert fw == 214.0f32
+    assert m
+    assert vis > 0u32 && vis <= 63u32
+    assert mek_gui_normalize_lanes(0u8) == 3u8
+    assert mek_gui_normalize_lanes(255u8) == 9u8
+    assert mek_gui_mk_to_celsius(std.i64.MIN) == -273i64
+    assert mek_gui_mk_to_celsius(std.i64.MAX) > 0i64
+}
+
+test "mek_gui_edge_values_zero_panic" {
+    let nan: f32 = std.f32.NAN
+    let inf: f32 = std.f32.INFINITY
+    let ninf: f32 = std.f32.NEG_INFINITY
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.high_contrast()
+    let empty_u64: [u64] = []
+    let empty_i64: [i64] = []
+    let empty_str: [str] = []
+    let empty_qio: [MekQioEntry] = []
+
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 0i32, -20i32, nan, inf, ninf, true, true, nan)
+
+    let mv: MekMachineView = mgt_sample_machine(true, true)
+    mv.title = ""
+    mv.input_amount = std.i64.MIN
+    mv.output_amount = std.i64.MAX
+    mv.progress01 = nan
+    mv.tank_amount = std.i64.MIN
+    mv.tank_cap = -5i64
+    mv.energy = std.i64.MAX
+    mv.energy_cap = 0i64
+    mv.side_modes = [255u8, 99u8, 5u8, 0u8, 128u8, 7u8]
+    mv.redstone_mode = 255u8
+    mv.speed_upgrades = 255u8
+    let _am: MekMachineAction = render_machine_gui(mut ctx, th, mv, empty_u64, empty_i64)
+    mgt_assert_sharp_instances(mut ctx)
+
+    ui.begin_frame(mut ctx, 10i32, 10i32, 0.0f32, nan, nan, false, false, inf)
+    let fv: MekFactoryView = mgt_sample_factory(0u8, false)
+    fv.lanes = 255u8
+    fv.lane_progress01 = [nan, inf, ninf, -10.0f32, 99.0f32, -0.0f32, 0.5f32, 1.0f32, 0.0f32]
+    fv.energy = std.i64.MIN
+    fv.energy_cap = std.i64.MIN
+    let af: MekFactoryAction = render_factory_gui(mut ctx, th, fv, empty_u64, empty_i64)
+    assert af.rendered_lanes == 9u8
+    mgt_assert_sharp_instances(mut ctx)
+
+    ui.begin_frame(mut ctx, 16000i32, 16000i32, 4.0f32, 0.0f32, 0.0f32, false, false, ninf)
+    let rv: MekReactorView = MekReactorView.empty("")
+    rv.casing_temp_mk = std.i64.MIN
+    rv.plasma_temp_mk = std.i64.MAX
+    rv.burn_rate_mb_t = inf
+    rv.max_burn_rate_mb_t = nan
+    rv.damage_pct = nan
+    rv.coolant_amount = std.i64.MAX
+    rv.coolant_cap = std.i64.MIN
+    rv.injection_rate = 255u8
+    let ar: MekReactorAction = render_fission_gui(mut ctx, th, rv)
+    assert ar.burn_rate_mb_t == 0.0f32
+    let afu: MekFusionAction = render_fusion_gui(mut ctx, th, rv)
+    assert afu.injection_rate == 98u8
+    mgt_assert_sharp_instances(mut ctx)
+
+    ui.begin_frame(mut ctx, 320i32, 240i32, -2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let tv: MekTurbineView = mgt_sample_turbine(255u8)
+    tv.steam_amount = std.i64.MIN
+    tv.steam_cap = 0i64
+    tv.energy = std.i64.MAX
+    tv.energy_cap = -1i64
+    tv.rpm = std.i64.MIN
+    tv.max_rpm = std.i64.MIN
+    tv.energy_per_tick = std.i64.MIN
+    tv.flow_rate_mb_t = std.i64.MAX
+    tv.max_flow_rate_mb_t = 0i64
+    let _at: MekTurbineAction = render_turbine_gui(mut ctx, th, tv)
+    mgt_assert_sharp_instances(mut ctx)
+
+    ui.begin_frame(mut ctx, 320i32, 240i32, 1.0f32, 0.0f32, 0.0f32, false, false, nan)
+    let mnv: MekMinerView = mgt_sample_miner(true)
+    mnv.mined_count = std.i64.MAX
+    mnv.to_mine_count = std.i64.MAX
+    mnv.radius = 0u8
+    mnv.min_y = std.i32.MIN
+    mnv.max_y = std.i32.MAX
+    mnv.filter_scroll_y = ninf
+    mnv.selected_filter = std.i32.MAX
+    let amn: MekMinerAction = render_miner_gui(mut ctx, th, mnv, empty_str)
+    assert amn.radius == 1u8
+    mgt_assert_sharp_instances(mut ctx)
+
+    ui.begin_frame(mut ctx, 320i32, 240i32, 1.0f32, 0.0f32, 0.0f32, false, false, inf)
+    let qv: MekQioView = mgt_sample_qio(true, std.u32.MAX, "")
+    qv.scroll_y = inf
+    qv.item_count = std.i64.MIN
+    qv.item_capacity = 0i64
+    qv.type_count = std.i64.MAX
+    qv.type_capacity = -1i64
+    qv.sort_mode = 200u8
+    let _aq: MekQioAction = render_qio_gui(mut ctx, th, qv, empty_qio, empty_str, empty_u64, empty_i64)
+    mgt_assert_sharp_instances(mut ctx)
+}
