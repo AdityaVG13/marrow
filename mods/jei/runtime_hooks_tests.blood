@@ -863,10 +863,10 @@ test "jei_mcnt_populate_and_build_jei_clot" {
     assert me.caps_mask == JEI_MOD_CAPS_MASK
     assert me.hooks_mask == JEI_MOD_HOOKS_MASK
 
-    // Section 10 (SECT_CONTENT_DEFS): 5 sorted KeybindDefs + valid inner MCNT BLAKE3 digest.
+    // Section 10 (SECT_CONTENT_DEFS): 40 sorted KeybindDefs + valid inner MCNT BLAKE3 digest.
     let s10_base: u64 = 64u64 + 10u64 * 16u64
     let s10_off: u64 = std.bytes.load_u32_le(raw, s10_base).to_u64() << 6u64
-    assert std.bytes.load_u32_le(raw, s10_base + 4u64) == 5u32
+    assert std.bytes.load_u32_le(raw, s10_base + 4u64) == JEI_MCNT_KEYBIND_COUNT
     let s10_len: u64 = std.bytes.load_u64_le(raw, s10_base + 8u64)
     let inner: [u8] = raw[s10_off..s10_off + s10_len]
     assert std.bytes.load_u32_le(inner, 0u64) == 0x4D434E54u32
@@ -877,13 +877,17 @@ test "jei_mcnt_populate_and_build_jei_clot" {
 
     let kb_dir: u64 = 64u64 + 13u64 * 16u64
     let kb_off: u64 = std.bytes.load_u32_le(inner, kb_dir).to_u64()
-    assert std.bytes.load_u32_le(inner, kb_dir + 4u64) == 5u32
+    assert std.bytes.load_u32_le(inner, kb_dir + 4u64) == JEI_MCNT_KEYBIND_COUNT
     assert std.bytes.load_u32_le(inner, kb_dir + 8u64) == 32u32
     let pool_off: u64 = std.bytes.load_u32_le(inner, 24u64).to_u64()
     let prev_h: u64 = 0u64
     let saw_ctrl_o: bool = false
+    let saw_r: bool = false
+    let saw_u: bool = false
+    let saw_a: bool = false
+    let saw_bs: bool = false
     let ki: u64 = 0u64
-    while ki < 5u64 {
+    while ki < JEI_MCNT_KEYBIND_COUNT.to_u64() {
         let at: u64 = kb_off + ki * 32u64
         let h: u64 = std.bytes.load_u64_le(inner, at)
         if ki > 0u64 {
@@ -903,14 +907,28 @@ test "jei_mcnt_populate_and_build_jei_clot" {
             assert dm == 2u16
             assert ctx == 3u8
             saw_ctrl_o = true
-        } else {
+        } else if dk == 82u16 {
             assert dm == 0u16
             assert ctx == 1u8
-            assert dk == 82u16 || dk == 85u16 || dk == 65u16 || dk == 259u16
+            saw_r = true
+        } else if dk == 85u16 {
+            assert dm == 0u16
+            assert ctx == 1u8
+            saw_u = true
+        } else if dk == 65u16 {
+            assert dm == 0u16
+            assert ctx == 1u8
+            saw_a = true
+        } else if dk == 259u16 {
+            assert dm == 0u16
+            assert ctx == 1u8
+            saw_bs = true
+        } else {
+            assert ctx <= 3u8
         }
         ki += 1u64
     }
-    assert saw_ctrl_o
+    assert saw_ctrl_o && saw_r && saw_u && saw_a && saw_bs
 
     // Keybinds-only inner MCNT imports 0 catalog entries cleanly without failing.
     assert jei_populate_catalog_from_mcnt(mut st, inner) == 0u32
@@ -1078,12 +1096,12 @@ test "jei_sdk_v2_zero_arg_hooks_lifecycle_under_simhost_v2" {
     provide { marrow.SimHostV2(sim) } {
         reset_jei_live_state()
 
-        // 1. on_init reads MCNT from marrow.Assets and falls back to DataV2.recipe_count.
+        // 1. on_init reads MCNT from marrow.Assets and loads the 1,320 vanilla synthetic recipes.
         on_init()
         let s0: JeiLiveSnapshot = jei_load_live_snapshot()
         assert s0.visible
         assert s0.loaded_catalog_count == 5u32
-        assert s0.loaded_recipe_count == 77u32
+        assert s0.loaded_recipe_count == JEI_VANILLA_ALL_COUNT.to_u32()
         assert s0.last_now_ms == 1500u64
         assert marrow.Save.cfg_get(JEI_CFG_VISIBLE, "") == "1"
         assert marrow.Save.cfg_get(JEI_CFG_DARK_THEME, "") == "0"
@@ -1106,15 +1124,16 @@ test "jei_sdk_v2_zero_arg_hooks_lifecycle_under_simhost_v2" {
         on_client_tick()
         assert !jei_load_live_snapshot().visible
 
-        // Hidden HUD emits zero nine-slice draws and zero surfaces.
+        // Hidden HUD emits zero surfaces, nine-slice draws, and sprite draws.
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
             s.surfaces.clear()
             s.nine_slice_draws.clear()
+            s.sprite_draws.clear()
             s.exclusions.clear()
         })
         on_hud_2d()
         let hidden_draws: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
-            s.surfaces.len() + s.nine_slice_draws.len()
+            s.surfaces.len() + s.nine_slice_draws.len() + s.sprite_draws.len()
         })
         assert hidden_draws == 0u64
 
@@ -1172,6 +1191,7 @@ test "jei_sdk_v2_zero_arg_hooks_lifecycle_under_simhost_v2" {
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
             s.surfaces.clear()
             s.nine_slice_draws.clear()
+            s.sprite_draws.clear()
             s.exclusions.clear()
             s.tree.clear()
         })
@@ -1185,7 +1205,7 @@ test "jei_sdk_v2_zero_arg_hooks_lifecycle_under_simhost_v2" {
                 }
                 i += 1u64
             }
-            sharp && s.nine_slice_draws.len() > 0u64 && s.exclusions.len() >= 2u64
+            sharp && (s.nine_slice_draws.len() + s.sprite_draws.len()) > 0u64 && s.exclusions.len() >= 2u64
         })
         assert hud_ok
 
