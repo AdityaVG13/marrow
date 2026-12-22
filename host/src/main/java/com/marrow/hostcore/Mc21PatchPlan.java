@@ -101,12 +101,14 @@ public final class Mc21PatchPlan {
     public static final String MOJANG_RESOURCE_MANAGER =
         "net/minecraft/server/packs/resources/ResourceManager";
     public static final String MOJANG_GL_STATE_MANAGER = "com/mojang/blaze3d/platform/GlStateManager";
+    public static final String MOJANG_RENDER_SYSTEM = "com/mojang/blaze3d/systems/RenderSystem";
     public static final String MOJANG_DEFAULT_TOOLTIP_POSITIONER =
         "net/minecraft/client/gui/screens/inventory/tooltip/DefaultTooltipPositioner";
     public static final String MOJANG_MENU_TOOLTIP_POSITIONER =
         "net/minecraft/client/gui/screens/inventory/tooltip/MenuTooltipPositioner";
 
     private static final String DESC_POSITION_TOOLTIP = "(IIIIII)Lorg/joml/Vector2ic;";
+    private static final String DESC_DRAW_ELEMENTS = "(IIIJ)V";
 
     private static final String DESC_MINECRAFT_INIT = "(L" + MOJANG_GAME_CONFIG + ";)V";
     private static final String DESC_RENDER_LEVEL =
@@ -338,7 +340,31 @@ public final class Mc21PatchPlan {
                 }
                 return changed ? cur : null;
             }
-            return ClassFilePatcherV2.patch(classBytes, methodHooks, injectedFields);
+            byte[] patched = ClassFilePatcherV2.patch(classBytes, methodHooks, injectedFields);
+            if (MOJANG_GL_STATE_MANAGER.equals(mojangOwner)) {
+                String drawRuntimeName = null;
+                boolean hasDrawHead = false;
+                boolean hasDrawTail = false;
+                for (int i = 0; i < hooks.size(); i++) {
+                    ResolvedHook rh = hooks.get(i);
+                    if ("_drawElements".equals(rh.mojangMember()) && DESC_DRAW_ELEMENTS.equals(rh.mojangDesc())) {
+                        drawRuntimeName = rh.runtimeMember();
+                        if ("onBeforeDraw".equals(rh.hook().targetName)) {
+                            hasDrawHead = true;
+                        } else if ("onAfterDraw".equals(rh.hook().targetName)) {
+                            hasDrawTail = true;
+                        }
+                    }
+                }
+                if (hasDrawHead && hasDrawTail && drawRuntimeName != null) {
+                    byte[] wrapped = patchDrawElementsFinally(
+                        patched != null ? patched : classBytes, drawRuntimeName);
+                    if (wrapped != null) {
+                        return wrapped;
+                    }
+                }
+            }
+            return patched;
         }
 
         @Override
@@ -501,8 +527,11 @@ public final class Mc21PatchPlan {
             BRIDGE_CLASS, "onFrameEnd", "(Ljava/lang/Object;)V", Arg.ALOAD_0);
 
         // 2. LevelRenderer: renderLevel, renderSectionLayer (HEAD_VETO), setSectionDirty.
-        // Hold G-buffer FBO redirection across renderLevel (releasing strictly before onWorldPost).
-        b.head(false, true, MOJANG_LEVEL_RENDERER, "renderLevel", DESC_RENDER_LEVEL,
+        // Start G-buffer FBO redirection immediately after vanilla's initial fog-color clear
+        // (RenderSystem.clear) so untouched auxiliary attachments keep their zero clear,
+        // releasing strictly before onWorldPost.
+        b.afterInvokeRaw(false, true, MOJANG_LEVEL_RENDERER, "renderLevel", DESC_RENDER_LEVEL,
+            MOJANG_RENDER_SYSTEM, "clear", "(IZ)V",
             BRIDGE_CLASS, "onRenderLevelBegin", "()V");
         b.tail(true, true, MOJANG_LEVEL_RENDERER, "renderLevel", DESC_RENDER_LEVEL,
             BRIDGE_CLASS, "onWorldRenderInstanced", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)V",
@@ -728,6 +757,352 @@ public final class Mc21PatchPlan {
     public PlanTransformer toClassFileTransformer(TransformCache cache, HostDiagRing diag) {
         return new PlanTransformer(this, cache, diag);
     }
+    private static final String JAVA_LANG_THROWABLE = "java/lang/Throwable";
+    private static final String DRAW_BEFORE_METHOD = "onBeforeDraw";
+    private static final String DRAW_AFTER_METHOD = "onAfterDraw";
+    private static final String DRAW_HOOK_DESC = "()V";
+
+    /**
+     * Appends an idempotent catch-all exception handler to a patched static
+     * {@code GlStateManager._drawElements(IIIJ)V} method so {@code MarrowBridge.onAfterDraw()}
+     * executes on exceptional exits as well as normal returns.
+     *
+     * <p>Expects {@link ClassFilePatcherV2} to have already inserted {@code onBeforeDraw()} at
+     * PC 0 and {@code onAfterDraw()} immediately before the single trailing {@code return}.
+     * Returns {@code null} when the method is absent, already has an exception handler, or does
+     * not match the straight-line, non-mutating bytecode layout.
+     */
+    static byte[] patchDrawElementsFinally(byte[] classBytes, String methodName) {
+        if (classBytes == null || classBytes.length < 24 || methodName == null || methodName.isEmpty()) {
+            return null;
+        }
+        if (readU32(classBytes, 0) != 0xCAFEBABE) {
+            throw new IllegalArgumentException("Bad classfile magic");
+        }
+        int major = readU16(classBytes, 6);
+        int origCpCount = readU16(classBytes, 8);
+        if (origCpCount < 1) {
+            throw new IllegalArgumentException("Invalid constant pool count: " + origCpCount);
+        }
+        int cpStart = 10;
+        String[] utf8ByIdx = new String[origCpCount];
+        int[] classNameByIdx = new int[origCpCount];
+        int[] mrClassByIdx = new int[origCpCount];
+        int[] mrNatByIdx = new int[origCpCount];
+        int[] natNameByIdx = new int[origCpCount];
+        int[] natDescByIdx = new int[origCpCount];
+        int pos = cpStart;
+        int throwableUtfIdx = -1;
+        int smtUtfIdx = -1;
+        for (int i = 1; i < origCpCount; i++) {
+            int tag = classBytes[pos++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    int len = readU16(classBytes, pos);
+                    pos += 2;
+                    String s = new String(classBytes, pos, len, java.nio.charset.StandardCharsets.UTF_8);
+                    utf8ByIdx[i] = s;
+                    if (throwableUtfIdx < 0 && JAVA_LANG_THROWABLE.equals(s)) {
+                        throwableUtfIdx = i;
+                    } else if (smtUtfIdx < 0 && "StackMapTable".equals(s)) {
+                        smtUtfIdx = i;
+                    }
+                    pos += len;
+                    break;
+                }
+                case 3:
+                case 4:
+                    pos += 4;
+                    break;
+                case 5:
+                case 6:
+                    pos += 8;
+                    i++;
+                    break;
+                case 7:
+                    classNameByIdx[i] = readU16(classBytes, pos);
+                    pos += 2;
+                    break;
+                case 8:
+                case 16:
+                case 19:
+                case 20:
+                    pos += 2;
+                    break;
+                case 10:
+                    mrClassByIdx[i] = readU16(classBytes, pos);
+                    mrNatByIdx[i] = readU16(classBytes, pos + 2);
+                    pos += 4;
+                    break;
+                case 9:
+                case 11:
+                case 17:
+                case 18:
+                    pos += 4;
+                    break;
+                case 12:
+                    natNameByIdx[i] = readU16(classBytes, pos);
+                    natDescByIdx[i] = readU16(classBytes, pos + 2);
+                    pos += 4;
+                    break;
+                case 15:
+                    pos += 3;
+                    break;
+                default:
+                    throw new IllegalArgumentException("Unsupported constant pool tag " + tag + " at index " + i);
+            }
+        }
+        int cpEnd = pos;
+        int beforeMrIdx = -1;
+        int afterMrIdx = -1;
+        int throwableClsIdx = -1;
+        for (int i = 1; i < origCpCount; i++) {
+            int ci = classNameByIdx[i];
+            if (throwableClsIdx < 0 && ci > 0 && ci < origCpCount && JAVA_LANG_THROWABLE.equals(utf8ByIdx[ci])) {
+                throwableClsIdx = i;
+            }
+            int mc = mrClassByIdx[i];
+            int mn = mrNatByIdx[i];
+            if (mc > 0 && mc < origCpCount && mn > 0 && mn < origCpCount) {
+                int mci = classNameByIdx[mc];
+                int mni = natNameByIdx[mn];
+                int mdi = natDescByIdx[mn];
+                String own = (mci > 0 && mci < origCpCount) ? utf8ByIdx[mci] : null;
+                String nm = (mni > 0 && mni < origCpCount) ? utf8ByIdx[mni] : null;
+                String ds = (mdi > 0 && mdi < origCpCount) ? utf8ByIdx[mdi] : null;
+                if (BRIDGE_CLASS.equals(own) && DRAW_HOOK_DESC.equals(ds)) {
+                    if (beforeMrIdx < 0 && DRAW_BEFORE_METHOD.equals(nm)) {
+                        beforeMrIdx = i;
+                    } else if (afterMrIdx < 0 && DRAW_AFTER_METHOD.equals(nm)) {
+                        afterMrIdx = i;
+                    }
+                }
+            }
+        }
+        if (beforeMrIdx < 0 || afterMrIdx < 0) {
+            return null;
+        }
+        boolean needStackMap = major >= 50;
+        java.io.ByteArrayOutputStream cpExtra = new java.io.ByteArrayOutputStream(64);
+        int nextIdx = origCpCount;
+        if (needStackMap) {
+            if (origCpCount > MAX_U2 - 3) {
+                return null;
+            }
+            if (throwableClsIdx < 0) {
+                if (throwableUtfIdx < 0) {
+                    throwableUtfIdx = nextIdx++;
+                    writeUtf8Cp(cpExtra, JAVA_LANG_THROWABLE);
+                }
+                throwableClsIdx = nextIdx++;
+                cpExtra.write(7);
+                writeU16(cpExtra, throwableUtfIdx);
+            }
+            if (smtUtfIdx < 0) {
+                smtUtfIdx = nextIdx++;
+                writeUtf8Cp(cpExtra, "StackMapTable");
+            }
+        }
+
+        int headerAndFieldsStart = pos;
+        pos += 6;
+        int ifCount = readU16(classBytes, pos);
+        pos += 2 + ifCount * 2;
+        int fieldCount = readU16(classBytes, pos);
+        pos += 2;
+        for (int i = 0; i < fieldCount; i++) {
+            pos += 6;
+            pos = skipClassAttributes(classBytes, pos);
+        }
+        int methodsStart = pos;
+        int methodCount = readU16(classBytes, pos);
+        pos += 2;
+        java.io.ByteArrayOutputStream methodsOut =
+            new java.io.ByteArrayOutputStream(classBytes.length - methodsStart + 48);
+        writeU16(methodsOut, methodCount);
+        boolean modified = false;
+        for (int i = 0; i < methodCount; i++) {
+            int mStart = pos;
+            int accessFlags = readU16(classBytes, pos);
+            int mNameIdx = readU16(classBytes, pos + 2);
+            int mDescIdx = readU16(classBytes, pos + 4);
+            int attrCount = readU16(classBytes, pos + 6);
+            String mName = mNameIdx < origCpCount ? utf8ByIdx[mNameIdx] : null;
+            String mDesc = mDescIdx < origCpCount ? utf8ByIdx[mDescIdx] : null;
+            boolean match = (accessFlags & 0x0008) != 0
+                && methodName.equals(mName) && DESC_DRAW_ELEMENTS.equals(mDesc);
+            if (!match) {
+                pos = skipClassAttributes(classBytes, pos + 6);
+                methodsOut.write(classBytes, mStart, pos - mStart);
+                continue;
+            }
+            methodsOut.write(classBytes, mStart, 8);
+            pos += 8;
+            for (int a = 0; a < attrCount; a++) {
+                int aNameIdx = readU16(classBytes, pos);
+                int aLen = readU32(classBytes, pos + 2);
+                int aBody = pos + 6;
+                String aName = aNameIdx < origCpCount ? utf8ByIdx[aNameIdx] : null;
+                if ("Code".equals(aName)) {
+                    byte[] rewritten = appendDrawFinallyToCode(
+                        classBytes, aBody, aLen, beforeMrIdx, afterMrIdx,
+                        needStackMap, smtUtfIdx, throwableClsIdx, utf8ByIdx);
+                    if (rewritten != null) {
+                        writeU16(methodsOut, aNameIdx);
+                        writeU32(methodsOut, rewritten.length);
+                        methodsOut.write(rewritten, 0, rewritten.length);
+                        modified = true;
+                    } else {
+                        methodsOut.write(classBytes, pos, 6 + aLen);
+                    }
+                } else {
+                    methodsOut.write(classBytes, pos, 6 + aLen);
+                }
+                pos = aBody + aLen;
+            }
+        }
+        if (!modified) {
+            return null;
+        }
+        int classAttrsStart = pos;
+        java.io.ByteArrayOutputStream out =
+            new java.io.ByteArrayOutputStream(classBytes.length + cpExtra.size() + 48);
+        out.write(classBytes, 0, 8);
+        writeU16(out, nextIdx);
+        out.write(classBytes, cpStart, cpEnd - cpStart);
+        byte[] cpExtraBytes = cpExtra.toByteArray();
+        out.write(cpExtraBytes, 0, cpExtraBytes.length);
+        out.write(classBytes, headerAndFieldsStart, methodsStart - headerAndFieldsStart);
+        byte[] methodsBytes = methodsOut.toByteArray();
+        out.write(methodsBytes, 0, methodsBytes.length);
+        out.write(classBytes, classAttrsStart, classBytes.length - classAttrsStart);
+        return out.toByteArray();
+    }
+
+    private static byte[] appendDrawFinallyToCode(
+        byte[] b, int body, int bodyLen,
+        int beforeMrIdx, int afterMrIdx,
+        boolean needStackMap, int smtUtfIdx, int throwableClsIdx,
+        String[] utf8ByIdx
+    ) {
+        if (bodyLen < 12) {
+            return null;
+        }
+        int maxStack = readU16(b, body);
+        int maxLocals = readU16(b, body + 2);
+        int codeLen = readU32(b, body + 4);
+        int codeOff = body + 8;
+        // Need strictly non-empty body between invokestatic onBeforeDraw (3 B) and
+        // trailing invokestatic onAfterDraw + return (4 B).
+        if (codeLen <= 7 || codeLen > bodyLen - 12) {
+            return null;
+        }
+        if ((b[codeOff] & 0xFF) != 0xB8 || readU16(b, codeOff + 1) != beforeMrIdx) {
+            return null;
+        }
+        int tryStart = 3;
+        int tryEnd = codeLen - 4;
+        if ((b[codeOff + tryEnd] & 0xFF) != 0xB8
+            || readU16(b, codeOff + tryEnd + 1) != afterMrIdx
+            || (b[codeOff + codeLen - 1] & 0xFF) != 0xB1) {
+            return null;
+        }
+        int exPos = codeOff + codeLen;
+        int exCount = readU16(b, exPos);
+        if (exCount != 0) {
+            return null;
+        }
+        int subPos = exPos + 2;
+        int subCount = readU16(b, subPos);
+        int scan = subPos + 2;
+        for (int s = 0; s < subCount; s++) {
+            int sNameIdx = readU16(b, scan);
+            int sLen = readU32(b, scan + 2);
+            if (sNameIdx < utf8ByIdx.length && "StackMapTable".equals(utf8ByIdx[sNameIdx])) {
+                return null;
+            }
+            scan += 6 + sLen;
+        }
+        if (!isStraightLineNoLocalStore(b, codeOff, tryStart, tryEnd)) {
+            return null;
+        }
+        int exSlot = Math.max(maxLocals, 5);
+        if (exSlot >= MAX_U2) {
+            return null;
+        }
+        byte[] handler;
+        if (exSlot <= 255) {
+            handler = new byte[] {
+                (byte) 0x3A, (byte) exSlot,
+                (byte) 0xB8, (byte) ((afterMrIdx >>> 8) & 0xFF), (byte) (afterMrIdx & 0xFF),
+                (byte) 0x19, (byte) exSlot,
+                (byte) 0xBF
+            };
+        } else {
+            handler = new byte[] {
+                (byte) 0xC4, (byte) 0x3A, (byte) ((exSlot >>> 8) & 0xFF), (byte) (exSlot & 0xFF),
+                (byte) 0xB8, (byte) ((afterMrIdx >>> 8) & 0xFF), (byte) (afterMrIdx & 0xFF),
+                (byte) 0xC4, (byte) 0x19, (byte) ((exSlot >>> 8) & 0xFF), (byte) (exSlot & 0xFF),
+                (byte) 0xBF
+            };
+        }
+        if (codeLen > MAX_U2 - handler.length) {
+            return null;
+        }
+        int handlerPc = codeLen;
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(bodyLen + handler.length + 24);
+        writeU16(out, Math.max(maxStack, 1));
+        writeU16(out, exSlot + 1);
+        writeU32(out, codeLen + handler.length);
+        out.write(b, codeOff, codeLen);
+        out.write(handler, 0, handler.length);
+        writeU16(out, 1);
+        writeU16(out, tryStart);
+        writeU16(out, tryEnd);
+        writeU16(out, handlerPc);
+        writeU16(out, 0);
+        writeU16(out, subCount + (needStackMap ? 1 : 0));
+        out.write(b, subPos + 2, body + bodyLen - (subPos + 2));
+        if (needStackMap) {
+            int smtLen = handlerPc <= 63 ? 6 : 8;
+            writeU16(out, smtUtfIdx);
+            writeU32(out, smtLen);
+            writeU16(out, 1);
+            if (handlerPc <= 63) {
+                out.write(64 + handlerPc);
+            } else {
+                out.write(247);
+                writeU16(out, handlerPc);
+            }
+            out.write(7);
+            writeU16(out, throwableClsIdx);
+        }
+        return out.toByteArray();
+    }
+
+    private static boolean isStraightLineNoLocalStore(byte[] b, int codeOff, int from, int to) {
+        int pc = from;
+        while (pc < to) {
+            int op = b[codeOff + pc] & 0xFF;
+            int len;
+            if (op <= 0x0F || (op >= 0x1A && op <= 0x35) || (op >= 0x4F && op <= 0x83)
+                || (op >= 0x85 && op <= 0x98) || op == 0xBE || op == 0xBF || op == 0xC2 || op == 0xC3) {
+                len = 1;
+            } else if (op == 0x10 || op == 0x12 || (op >= 0x15 && op <= 0x19) || op == 0xBC) {
+                len = 2;
+            } else if (op == 0x11 || op == 0x13 || op == 0x14 || (op >= 0xB2 && op <= 0xB8)
+                || op == 0xBB || op == 0xBD || op == 0xC0 || op == 0xC1) {
+                len = 3;
+            } else if (op == 0xB9 || op == 0xBA) {
+                len = 5;
+            } else {
+                return false;
+            }
+            pc += len;
+        }
+        return pc == to;
+    }
+
     private static final String WRAP_PACK_METHOD = "wrapPackSources";
     private static final String WRAP_PACK_DESC = "([Ljava/lang/Object;I)[Ljava/lang/Object;";
     private static final int PACK_PROLOGUE_LEN = 12;
@@ -1430,6 +1805,25 @@ public final class Mc21PatchPlan {
             if (rm != null) {
                 add(owner, member, desc, rm, required, clientOnly,
                     MethodHook.beforeInvoke(
+                        rm.runtimeName, rm.runtimeDesc,
+                        matchOwner, matchName, matchDesc,
+                        targetOwner, targetName, targetDesc, args));
+            }
+        }
+
+        void afterInvokeRaw(
+            boolean required, boolean clientOnly,
+            String owner, String member, String desc,
+            String matchOwner, String matchName, String matchDesc,
+            String targetOwner, String targetName, String targetDesc, Arg... args
+        ) {
+            if (skip(clientOnly)) {
+                return;
+            }
+            ResolvedMethod rm = resolveMethod(required, clientOnly, owner, member, desc);
+            if (rm != null) {
+                add(owner, member, desc, rm, required, clientOnly,
+                    MethodHook.afterInvoke(
                         rm.runtimeName, rm.runtimeDesc,
                         matchOwner, matchName, matchDesc,
                         targetOwner, targetName, targetDesc, args));

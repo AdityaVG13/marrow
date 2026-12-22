@@ -96,7 +96,9 @@ public final class ProxyFactoryTest {
             testEnumCacheScopedByClassLoader();
             testClientRenderLayers(verifier);
             testDefaultBlockStateRegistration(verifier);
+            testExplicitMbspDefaultOverridesStateBits(verifier);
             testAxisPlacementFromClickedFace();
+            testMc21PatchPlanGbufferHooks(verifier);
         } finally {
             resetAll();
         }
@@ -2552,6 +2554,419 @@ public final class ProxyFactoryTest {
                 "1.7.10 applyDefaultBlockState is a clean no-op");
         eq(0, ProxyBlockFactory.onBlockPlaced17(201, null, 0, 0, 0, 1, 0f, 0f, 0f, 0),
                 "1.7.10 onBlockPlaced17 preserves metadata 0 for STATE_AXIS");
+    }
+
+    private static void testExplicitMbspDefaultOverridesStateBits(Verifier24 verifier) throws Exception {
+        resetAll();
+        try {
+            // Regression for 555e7bb: explicit MBSP defaults win over builtin STATE_* flags
+            // regardless of boolean value ordering or whether StateDefinition.any() starts true or false.
+            final DefProp litTrueFirst = DefProp.boolProp("lit");
+            final DefProp litFalseFirst = new DefProp("lit", new String[] { "false", "true" },
+                    new Comparable<?>[] { Boolean.FALSE, Boolean.TRUE });
+            final DefProp poweredFalseFirst = new DefProp("powered", new String[] { "false", "true" },
+                    new Comparable<?>[] { Boolean.FALSE, Boolean.TRUE });
+            final DefProp waterloggedFalseFirst = new DefProp("waterlogged", new String[] { "false", "true" },
+                    new Comparable<?>[] { Boolean.FALSE, Boolean.TRUE });
+            final DefProp facing6 = new DefProp("facing",
+                    new String[] { "down", "up", "north", "south", "west", "east" },
+                    new Comparable<?>[] { FakeDirection.DOWN, FakeDirection.UP, FakeDirection.NORTH,
+                            FakeDirection.SOUTH, FakeDirection.WEST, FakeDirection.EAST });
+            final DefProp facing4 = new DefProp("facing",
+                    new String[] { "north", "south", "west", "east" },
+                    new Comparable<?>[] { FakeDirection.NORTH, FakeDirection.SOUTH, FakeDirection.WEST,
+                            FakeDirection.EAST });
+            final boolean[] useFalseFirstLit = new boolean[] { false };
+            ProxyBlockFactory.setPropertyResolver(new PropertyResolver() {
+                @Override
+                public Object resolve(StatePropDef def, int versionTag) {
+                    if ("lit".equals(def.propertyName)) {
+                        return useFalseFirstLit[0] ? litFalseFirst : litTrueFirst;
+                    }
+                    if ("powered".equals(def.propertyName)) {
+                        return poweredFalseFirst;
+                    }
+                    if ("waterlogged".equals(def.propertyName)) {
+                        return waterloggedFalseFirst;
+                    }
+                    if ("facing".equals(def.propertyName)) {
+                        return def.valueCount <= 4 ? facing4 : facing6;
+                    }
+                    return null;
+                }
+            });
+
+            ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                    220, ProxyBlockFactory.STATE_LIT, 0,
+                    new StatePropDef[] {
+                        new StatePropDef(0, 1L, "test:lit", "lit", ProxyBlockFactory.PROP_BOOL, 1, 2,
+                                (short) 0, 1, new String[] { "false", "true" }),
+                    }, "test:lit_override", ProxyBlockFactory.RENDER_SOLID));
+            ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                    221,
+                    ProxyBlockFactory.STATE_LIT | ProxyBlockFactory.STATE_POWERED
+                            | ProxyBlockFactory.STATE_WATERLOGGED | ProxyBlockFactory.STATE_FACING_6,
+                    ProxyBlockFactory.BLK_WATERLOGGABLE,
+                    new StatePropDef[] {
+                        new StatePropDef(0, 1L, "test:lit", "lit", ProxyBlockFactory.PROP_BOOL, 1, 2,
+                                (short) 0, 1, new String[] { "false", "true" }),
+                        new StatePropDef(1, 2L, "test:powered", "powered", ProxyBlockFactory.PROP_BOOL, 1, 2,
+                                (short) 0, 1, new String[] { "false", "true" }),
+                        new StatePropDef(2, 3L, "test:waterlogged", "waterlogged", ProxyBlockFactory.PROP_BOOL, 1, 2,
+                                (short) 0, 1, new String[] { "false", "true" }),
+                        new StatePropDef(3, 4L, "test:facing", "facing", ProxyBlockFactory.PROP_DIR, 3, 6,
+                                (short) 0, 3, new String[] { "down", "up", "north", "south", "west", "east" }),
+                    }, "test:all_builtin_overrides", ProxyBlockFactory.RENDER_SOLID));
+            ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                    222, ProxyBlockFactory.STATE_FACING, 0,
+                    new StatePropDef[] {
+                        new StatePropDef(0, 1L, "test:facing", "facing", ProxyBlockFactory.PROP_DIR, 2, 4,
+                                (short) 0, 3, new String[] { "north", "south", "west", "east" }),
+                    }, "test:facing4_override", ProxyBlockFactory.RENDER_SOLID));
+
+            BlockSymbols syms26 = syntheticBlockSymbols(MC_26_1_2).toBuilder()
+                    .block(DefBlock26.class.getName())
+                    .blockState(DefState.class.getName())
+                    .stateBuilder(DefBuilder26.class.getName())
+                    .build();
+            byte[] bytes26 = ProxyBlockFactory.generate(BlockSpec.builder(MC_26_1_2)
+                    .className("com/marrow/generated/DefOverrideBlock_26")
+                    .symbols(syms26)
+                    .build());
+            verify(verifier, "DefOverrideBlock_26", bytes26);
+            Class<?> cls26 = ProxyBlockFactory.defineClass(
+                    ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.DefOverrideBlock_26", bytes26);
+
+            // Vanilla BooleanProperty ordering (true, false): any() starts true, explicit lit=true kept without extra register.
+            useFalseFirstLit[0] = false;
+            ProxyBlockFactory.beginBlockInit(220);
+            DefBlock26 litKeep;
+            try {
+                litKeep = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                        .newInstance(new FakeBlockProps(), Integer.valueOf(220));
+            } finally {
+                ProxyBlockFactory.endBlockInit();
+            }
+            check(Boolean.TRUE.equals(litKeep.defaultBlockState().get("lit")),
+                    "26.1.2 explicit MBSP lit=true wins over STATE_LIT when any() seeds true");
+            eq(0, litKeep.registerCalls, "26.1.2 unchanged explicit lit=true skips redundant registerDefaultState");
+            check(!ProxyBlockFactory.applyDefaultBlockState(litKeep, 220, MC_26_1_2, SymbolTable.identity(MC_26_1_2)),
+                    "26.1.2 direct applyDefaultBlockState is idempotent on explicit lit=true");
+            check(Boolean.TRUE.equals(litKeep.defaultBlockState().get("lit")),
+                    "26.1.2 direct applyDefaultBlockState does not revert explicit lit=true to false");
+
+            // Reversed ordering (false, true): any() starts false, explicit lit=true promotes default state.
+            useFalseFirstLit[0] = true;
+            DefBlock26 litFlip = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                    .newInstance(new FakeBlockProps(), Integer.valueOf(220));
+            check(Boolean.TRUE.equals(litFlip.defaultBlockState().get("lit")),
+                    "26.1.2 explicit MBSP lit=true wins over STATE_LIT when any() seeds false");
+            eq(1, litFlip.registerCalls, "26.1.2 flipped explicit lit=true registers default state once");
+
+            // If an external caller overwrites lit back to false, applyDefaultBlockState restores explicit lit=true.
+            litFlip.registerDefaultState(litFlip.defaultBlockState().setValue(litFalseFirst, Boolean.FALSE));
+            check(Boolean.FALSE.equals(litFlip.defaultBlockState().get("lit")), "setup clobbered lit to false");
+            check(ProxyBlockFactory.applyDefaultBlockState(litFlip, 220, MC_26_1_2, SymbolTable.identity(MC_26_1_2)),
+                    "26.1.2 applyDefaultBlockState restores clobbered explicit lit=true");
+            check(Boolean.TRUE.equals(litFlip.defaultBlockState().get("lit")),
+                    "26.1.2 restored explicit lit=true after external clobber");
+
+            DefBlock26 allOv = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                    .newInstance(new FakeBlockProps(), Integer.valueOf(221));
+            check(Boolean.TRUE.equals(allOv.defaultBlockState().get("lit")), "26.1.2 override lit -> true");
+            check(Boolean.TRUE.equals(allOv.defaultBlockState().get("powered")), "26.1.2 override powered -> true");
+            check(Boolean.TRUE.equals(allOv.defaultBlockState().get("waterlogged")), "26.1.2 override waterlogged -> true");
+            check(allOv.defaultBlockState().get("facing") == FakeDirection.SOUTH, "26.1.2 override facing6 -> SOUTH");
+
+            DefBlock26 f4Ov = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                    .newInstance(new FakeBlockProps(), Integer.valueOf(222));
+            check(f4Ov.defaultBlockState().get("facing") == FakeDirection.EAST, "26.1.2 override facing4 -> EAST");
+
+            // Obfuscated SymbolTable-mapped 1.21.1 matches the same explicit-override semantics.
+            String blk121Int = DefBlock121.class.getName().replace('.', '/');
+            String st121Int = DefState121.class.getName().replace('.', '/');
+            String bld121Int = DefBuilder121.class.getName().replace('.', '/');
+            String prop121Int = DefProp121.class.getName().replace('.', '/');
+            SymbolTable sym121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/world/level/block/Block", blk121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/BlockState", st121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/StateDefinition$Builder", bld121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/Property", prop121Int, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("M\tnet/minecraft/world/level/block/Block\tdefaultBlockState\t()Lnet/minecraft/world/level/block/state/BlockState;",
+                            "getDef", "()L" + st121Int + ";", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/Block\tregisterDefaultState\t(Lnet/minecraft/world/level/block/state/BlockState;)V",
+                            "putDef", "(L" + st121Int + ";)V", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\thasProperty\t(Lnet/minecraft/world/level/block/state/properties/Property;)Z",
+                            "hasP", "(L" + prop121Int + ";)Z", SymbolTable.KIND_METHOD),
+                    new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\tsetValue\t(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                            "setP", "(L" + prop121Int + ";Ljava/lang/Comparable;)Ljava/lang/Object;", SymbolTable.KIND_METHOD)
+            )));
+            final DefProp121 lit121 = new DefProp121("lit", new String[] { "false", "true" },
+                    new Comparable<?>[] { Boolean.FALSE, Boolean.TRUE }, true);
+            ProxyBlockFactory.setPropertyResolver(new PropertyResolver() {
+                @Override
+                public Object resolve(StatePropDef def, int versionTag) {
+                    return "lit".equals(def.propertyName) ? lit121 : null;
+                }
+            });
+            BlockSymbols syms121 = BlockSymbols.forVersion(MC_1_21_1, sym121).toBuilder()
+                    .blockProperties(FakeBlockProps.class.getName())
+                    .blockPos(FakeBlockPos.class.getName())
+                    .blockGetter(FakeBlockGetter.class.getName())
+                    .levelAccessor(FakeLevelAccessor.class.getName())
+                    .level(FakeLevel.class.getName())
+                    .serverLevel(FakeServerLevel.class.getName())
+                    .collisionContext(FakeCollisionContext.class.getName())
+                    .voxelShape(FakeVoxelShape.class.getName())
+                    .blockPlaceContext(FakePlaceContext.class.getName())
+                    .fluidState(FakeFluidState.class.getName())
+                    .worldlyContainer(FakeWorldlyContainer.class.getName())
+                    .worldlyContainerHolder(FakeWorldlyContainerHolder121.class.getName())
+                    .simpleWaterloggedBlock(FakeSimpleWaterloggedBlock.class.getName())
+                    .direction(FakeDirection.class.getName())
+                    .player(FakePlayer.class.getName())
+                    .livingEntity(FakeLivingEntity.class.getName())
+                    .itemStack(FakeItemStack.class.getName())
+                    .interactionHand(FakeInteractionHand.class.getName())
+                    .blockHitResult(FakeBlockHitResult.class.getName())
+                    .interactionResult(FakeInteractionResult.class.getName())
+                    .itemInteractionResult(FakeItemInteractionResult.class.getName())
+                    .build();
+            byte[] bytes121 = ProxyBlockFactory.generate(BlockSpec.builder(MC_1_21_1)
+                    .className("com/marrow/generated/DefOverrideBlock_121")
+                    .symbols(syms121)
+                    .build());
+            verify(verifier, "DefOverrideBlock_121", bytes121);
+            Class<?> cls121 = ProxyBlockFactory.defineClass(
+                    ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.DefOverrideBlock_121", bytes121);
+            DefBlock121 blk121 = (DefBlock121) cls121.getConstructor(FakeBlockProps.class, int.class)
+                    .newInstance(new FakeBlockProps(), Integer.valueOf(220));
+            check(Boolean.TRUE.equals(blk121.getDef().get("lit")),
+                    "1.21.1 explicit MBSP lit=true wins over STATE_LIT");
+            check(!ProxyBlockFactory.applyDefaultBlockState(blk121, 220, MC_1_21_1, sym121),
+                    "1.21.1 direct applyDefaultBlockState is idempotent on explicit lit=true");
+        } finally {
+            resetAll();
+        }
+    }
+
+    private static void testMc21PatchPlanGbufferHooks(Verifier24 verifier) throws Exception {
+        // 1. Verify onRenderLevelBegin attaches AFTER RenderSystem.clear(int, boolean), not at HEAD.
+        Mc21PatchPlan idPlan = Mc21PatchPlan.resolve(SymbolTable.identity(MC_26_1_2), false, false, null);
+        check(idPlan.unresolvedRequired().isEmpty(), "Mc21PatchPlan identity 0 unresolved required");
+        check(idPlan.unresolvedOptional().isEmpty(), "Mc21PatchPlan identity 0 unresolved optional");
+        Mc21PatchPlan.ClassPlan lrPlan = idPlan.classPlanByMojang(Mc21PatchPlan.MOJANG_LEVEL_RENDERER);
+        check(lrPlan != null, "Mc21PatchPlan targets LevelRenderer");
+        boolean foundBeginAfterClear = false;
+        boolean foundEndTail = false;
+        if (lrPlan != null) {
+            for (Mc21PatchPlan.ResolvedHook rh : lrPlan.hooks()) {
+                MethodHook h = rh.hook();
+                if ("onRenderLevelBegin".equals(h.targetName)) {
+                    check(h.point == ClassFilePatcherV2.Point.AFTER_INVOKE,
+                            "onRenderLevelBegin must be AFTER_INVOKE (not HEAD), got " + h.point);
+                    eq(Mc21PatchPlan.MOJANG_RENDER_SYSTEM, h.matchOwner,
+                            "onRenderLevelBegin matches RenderSystem");
+                    eq("clear", h.matchName, "onRenderLevelBegin matches clear");
+                    eq("(IZ)V", h.matchDesc, "onRenderLevelBegin matches (IZ)V");
+                    foundBeginAfterClear = true;
+                } else if ("onRenderLevelEnd".equals(h.targetName)) {
+                    check(h.point == ClassFilePatcherV2.Point.TAIL, "onRenderLevelEnd is TAIL");
+                    foundEndTail = true;
+                }
+            }
+        }
+        check(foundBeginAfterClear, "LevelRenderer has onRenderLevelBegin after RenderSystem.clear");
+        check(foundEndTail, "LevelRenderer has onRenderLevelEnd tail");
+
+        // 2. Execute patched synthetic LevelRenderer and GlStateManager (normal + throw).
+        String lrName = "com/marrow/generated/SynthLevelRenderer21";
+        String glName = "com/marrow/generated/SynthGlStateManager21";
+        String traceInt = SynthGbufferTrace.class.getName().replace('.', '/');
+        String lrDesc = "(Ljava/lang/Object;ZLjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;"
+                + "Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V";
+
+        ClassWriter8 lrCw = new ClassWriter8(lrName, "java/lang/Object", null,
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        lrCw.method(ClassWriter8.ACC_PUBLIC, "<init>", "()V")
+                .aload(0).invokespecial("java/lang/Object", "<init>", "()V").vreturn().finish();
+        lrCw.method(ClassWriter8.ACC_PUBLIC, "renderLevel", lrDesc)
+                .ldcString("before").invokestatic(traceInt, "log", "(Ljava/lang/String;)V")
+                .iconst(16640).iconst(0)
+                .invokestatic(Mc21PatchPlan.MOJANG_RENDER_SYSTEM, "clear", "(IZ)V")
+                .ldcString("after").invokestatic(traceInt, "log", "(Ljava/lang/String;)V")
+                .vreturn().finish();
+        byte[] rawLr = lrCw.toByteArray();
+
+        ClassWriter8 glCw = new ClassWriter8(glName, "java/lang/Object", null,
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        glCw.method(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_STATIC, "_drawElements", "(IIIJ)V")
+                .iload(0).iload(1).iload(2)
+                .invokestatic(traceInt, "draw", "(III)V")
+                .vreturn().finish();
+        byte[] rawGl = glCw.toByteArray();
+
+        ClassWriter8 rsCw = new ClassWriter8(Mc21PatchPlan.MOJANG_RENDER_SYSTEM, "java/lang/Object", null,
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        rsCw.method(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_STATIC, "clear", "(IZ)V")
+                .iload(0).iload(1)
+                .invokestatic(traceInt, "clear", "(IZ)V")
+                .vreturn().finish();
+        final byte[] rawRs = rsCw.toByteArray();
+
+        ClassWriter8 matCw = new ClassWriter8("org/joml/Matrix4f", "java/lang/Object", null,
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        matCw.method(ClassWriter8.ACC_PUBLIC, "<init>", "()V")
+                .aload(0).invokespecial("java/lang/Object", "<init>", "()V").vreturn().finish();
+        final byte[] rawMat = matCw.toByteArray();
+
+        SymbolTable synSym = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\t" + Mc21PatchPlan.MOJANG_LEVEL_RENDERER, lrName, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\t" + Mc21PatchPlan.MOJANG_DELTA_TRACKER, "java/lang/Object", "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\t" + Mc21PatchPlan.MOJANG_CAMERA, "java/lang/Object", "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\t" + Mc21PatchPlan.MOJANG_GAME_RENDERER, "java/lang/Object", "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\t" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "java/lang/Object", "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\t" + Mc21PatchPlan.MOJANG_LEVEL_RENDERER + "\trenderLevel\t"
+                        + "(L" + Mc21PatchPlan.MOJANG_DELTA_TRACKER + ";ZL" + Mc21PatchPlan.MOJANG_CAMERA
+                        + ";L" + Mc21PatchPlan.MOJANG_GAME_RENDERER + ";L" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE
+                        + ";Lorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V",
+                        "renderLevel", lrDesc, SymbolTable.KIND_METHOD),
+                new MvEntry("C\t" + Mc21PatchPlan.MOJANG_GL_STATE_MANAGER, glName, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\t" + Mc21PatchPlan.MOJANG_GL_STATE_MANAGER + "\t_drawElements\t(IIIJ)V",
+                        "_drawElements", "(IIIJ)V", SymbolTable.KIND_METHOD)
+        )));
+        Mc21PatchPlan synPlan = Mc21PatchPlan.resolve(synSym, false, false, null);
+        final byte[] patchedLr = synPlan.patch(lrName, rawLr);
+        final byte[] patchedGl = synPlan.patch(glName, rawGl);
+        check(patchedLr != null && patchedLr.length > rawLr.length, "synthetic LevelRenderer patched");
+        check(patchedGl != null && patchedGl.length > rawGl.length, "synthetic GlStateManager patched");
+        check(Mc21PatchPlan.patchDrawElementsFinally(patchedGl, "_drawElements") == null,
+                "patchDrawElementsFinally is idempotent on already-wrapped class");
+        verify(verifier, "SynthLevelRenderer21", patchedLr);
+        verify(verifier, "SynthGlStateManager21", patchedGl);
+
+        final Map<String, byte[]> defs = new HashMap<String, byte[]>();
+        defs.put(lrName.replace('/', '.'), patchedLr);
+        defs.put(glName.replace('/', '.'), patchedGl);
+        defs.put(Mc21PatchPlan.MOJANG_RENDER_SYSTEM.replace('/', '.'), rawRs);
+        defs.put("org.joml.Matrix4f", rawMat);
+        ClassLoader cl = new ClassLoader(ProxyFactoryTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                if (b != null) {
+                    return defineClass(name, b, 0, b.length);
+                }
+                return super.findClass(name);
+            }
+        };
+
+        MarrowBridge.GbufferListener prevListener = MarrowBridge.gbufferListener;
+        boolean prevIntercept = MarrowBridge.gbufferInterceptActive;
+        boolean prevSwapped = MarrowBridge.gbufferDrawSwapped;
+        boolean prevLock = MarrowBridge.gbufferFboLockActive;
+        boolean prevScoped = MarrowBridge.gbufferDrawScopedSwap;
+        MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
+        MarrowBridge.dispatcher = null;
+        MarrowBridge.resetErrorsForTest();
+        SynthGbufferTrace.reset();
+        try {
+            MarrowBridge.setGbufferListener(new MarrowBridge.GbufferListener() {
+                @Override
+                public void onRenderLevelBegin() {
+                    MarrowBridge.gbufferFboLockActive = true;
+                    SynthGbufferTrace.log("onRenderLevelBegin");
+                }
+                @Override
+                public void onRenderLevelEnd() {
+                    MarrowBridge.gbufferFboLockActive = false;
+                    SynthGbufferTrace.log("onRenderLevelEnd");
+                }
+                @Override
+                public void onBeforeDraw() {
+                    MarrowBridge.gbufferDrawSwapped = true;
+                    SynthGbufferTrace.log("onBeforeDraw");
+                }
+                @Override
+                public void onAfterDraw() {
+                    MarrowBridge.gbufferDrawSwapped = false;
+                    SynthGbufferTrace.log("onAfterDraw");
+                }
+            });
+
+            Class<?> lrCls = cl.loadClass(lrName.replace('/', '.'));
+            Object lrInst = lrCls.getConstructor().newInstance();
+            Class<?> matCls = cl.loadClass("org.joml.Matrix4f");
+            Method mRender = lrCls.getMethod("renderLevel", Object.class, boolean.class,
+                    Object.class, Object.class, Object.class, matCls, matCls);
+            mRender.invoke(lrInst, null, Boolean.FALSE, null, null, null, null, null);
+            eq("[before, clear:16640:false, onRenderLevelBegin, after, onRenderLevelEnd]",
+                    SynthGbufferTrace.EVENTS.toString(),
+                    "onRenderLevelBegin runs immediately after RenderSystem.clear and before post-clear code");
+
+            Class<?> glCls = cl.loadClass(glName.replace('/', '.'));
+            Method mDraw = glCls.getMethod("_drawElements", int.class, int.class, int.class, long.class);
+            MarrowBridge.gbufferInterceptActive = true;
+
+            SynthGbufferTrace.reset();
+            mDraw.invoke(null, Integer.valueOf(4), Integer.valueOf(36), Integer.valueOf(5125), Long.valueOf(0L));
+            eq("[onBeforeDraw, draw:4:36:5125, onAfterDraw]",
+                    SynthGbufferTrace.EVENTS.toString(),
+                    "_drawElements normal return runs onBeforeDraw -> draw -> onAfterDraw");
+            check(!MarrowBridge.gbufferDrawSwapped, "gbufferDrawSwapped cleared after normal draw");
+
+            SynthGbufferTrace.reset();
+            SynthGbufferTrace.failNext = new IllegalStateException("draw boom");
+            Throwable caught = null;
+            try {
+                mDraw.invoke(null, Integer.valueOf(4), Integer.valueOf(12), Integer.valueOf(5125), Long.valueOf(0L));
+            } catch (java.lang.reflect.InvocationTargetException ite) {
+                caught = ite.getCause();
+            }
+            check(caught instanceof IllegalStateException && "draw boom".equals(caught.getMessage()),
+                    "_drawElements exception propagates unchanged");
+            eq("[onBeforeDraw, draw:4:12:5125, onAfterDraw]",
+                    SynthGbufferTrace.EVENTS.toString(),
+                    "_drawElements exceptional exit still invokes onAfterDraw via finally handler");
+            check(!MarrowBridge.gbufferDrawSwapped, "gbufferDrawSwapped cleared after throwing draw");
+            eq(0L, MarrowBridge.errorCount(), "zero MarrowBridge errors during Mc21PatchPlan gbuffer hook test");
+        } finally {
+            SynthGbufferTrace.reset();
+            MarrowBridge.setGbufferListener(prevListener);
+            MarrowBridge.gbufferInterceptActive = prevIntercept;
+            MarrowBridge.gbufferDrawSwapped = prevSwapped;
+            MarrowBridge.gbufferFboLockActive = prevLock;
+            MarrowBridge.gbufferDrawScopedSwap = prevScoped;
+            MarrowBridge.dispatcher = prevDisp;
+            MarrowBridge.resetErrorsForTest();
+        }
+    }
+
+    public static final class SynthGbufferTrace {
+        static final List<String> EVENTS = new ArrayList<String>();
+        static RuntimeException failNext;
+
+        static void reset() {
+            EVENTS.clear();
+            failNext = null;
+        }
+
+        public static void log(String msg) {
+            EVENTS.add(msg);
+        }
+
+        public static void clear(int mask, boolean checkError) {
+            EVENTS.add("clear:" + mask + ":" + checkError);
+        }
+
+        public static void draw(int mode, int count, int type) {
+            EVENTS.add("draw:" + mode + ":" + count + ":" + type);
+            RuntimeException ex = failNext;
+            if (ex != null) {
+                failNext = null;
+                throw ex;
+            }
+        }
     }
 
     private static void testAxisPlacementFromClickedFace() throws Exception {
