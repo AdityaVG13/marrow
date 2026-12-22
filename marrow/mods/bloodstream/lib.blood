@@ -1,0 +1,969 @@
+namespace bloodstream
+
+// Bloodstream — Marrow's flagship Tier A universal shader engine mod (Minecraft
+// 1.7.10, 1.21.1, and 26.1.2) with Tier B Sodium 0.6.13 host detection, 31
+// instant-swap built-in presets (zero shader recompilation, zero-alloc UBO
+// packing), hairline sweep transitions with 120 ms hover-dwell preview, and the
+// unified right-docked `B` drawer (`Packs` · `Knobs` · `FX` · `Mods`).
+
+/// Width of the right-docked `B` drawer in logical GUI points.
+pub const DRAWER_WIDTH: f32 = 308.0f32
+
+/// Hover dwell duration in seconds (`120 ms`) before triggering a live preview sweep.
+pub const HOVER_DWELL_SEC: f32 = 0.120f32
+
+/// Maximum number of pack rows rendered simultaneously in the `Packs` tab.
+pub const VISIBLE_PACK_ROWS: i32 = 14i32
+
+/// Transition mode: instant 1-frame snap with no sweep.
+pub const TRANS_INSTANT: u8 = 0u8
+/// Transition mode: crisp vertical left-to-right hairline wipe.
+pub const TRANS_WIPE: u8 = 1u8
+/// Transition mode: 14-degree architectural diagonal hairline wipe.
+pub const TRANS_DIAGONAL: u8 = 2u8
+/// Transition mode: expanding circular iris hairline from screen center.
+pub const TRANS_IRIS: u8 = 3u8
+/// Transition mode: twin vertical curtains opening outward from center.
+pub const TRANS_CURTAIN: u8 = 4u8
+/// Transition mode: smooth linear-space crossfade with no seam.
+pub const TRANS_FADE: u8 = 5u8
+
+priv const DRAWER_MARGIN: f32 = 12.0f32
+priv const HEADER_H: f32 = 32.0f32
+priv const TAB_H: f32 = 24.0f32
+priv const PAD: f32 = 8.0f32
+priv const DEFAULT_VIEW_W: f32 = 1280.0f32
+priv const DEFAULT_VIEW_H: f32 = 720.0f32
+priv const NO_FRAME: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// Active tab displayed inside Bloodstream's right-docked `B` drawer.
+@derive(Copy, Eq)
+pub enum DrawerTab {
+    /// Filterable 31-preset shader picker with 120 ms hover-dwell live preview.
+    Packs
+    /// Six multiplicative grading and atmosphere sliders plus `Reset`.
+    Knobs
+    /// Feature toggles, hover sweep toggle, and transition style/speed controls.
+    Fx
+    /// Embedded `probe` live mod inspector, capability firewall, and hot-reload list.
+    Mods
+}
+
+/// Complete client-side runtime, shader-program, UBO, and `B` drawer state.
+pub struct BloodstreamState {
+    /// Currently rendered shader preset index (`0..30`, may differ during hover preview).
+    pub active_pack: u32
+    /// Last user-committed shader preset index persisted to `marrow.bcfg`.
+    pub committed_pack: u32
+    /// Preset index currently beneath the cursor, or `-1` when none is hovered.
+    pub hover_pack: i32
+    /// Accumulated cursor dwell seconds over `hover_pack`.
+    pub hover_dwell_sec: f32
+    /// Whether the right-docked `B` drawer is currently visible.
+    pub drawer_open: bool
+    /// Currently selected `B` drawer tab.
+    pub tab: DrawerTab
+    /// Current filter query in the `Packs` tab search input.
+    pub search: str
+    /// Index of the first visible matching pack row in the scrollable list.
+    pub scroll_offset: i32
+    /// User exposure multiplier (`0.25..3.0`, default `1.0`).
+    pub exposure_mul: f32
+    /// User bloom intensity multiplier (`0.0..3.0`, default `1.0`).
+    pub bloom_mul: f32
+    /// User saturation multiplier (`0.0..2.5`, default `1.0`).
+    pub sat_mul: f32
+    /// User fog density multiplier (`0.0..3.0`, default `1.0`).
+    pub fog_mul: f32
+    /// User cloud density multiplier (`0.0..2.5`, default `1.0`).
+    pub clouds_mul: f32
+    /// User ambient occlusion strength multiplier (`0.0..2.5`, default `1.0`).
+    pub ao_mul: f32
+    /// Enables the 6-level Karis Kawase bloom chain when `true`.
+    pub fx_bloom: bool
+    /// Enables analytical sky FBM clouds when `true`.
+    pub fx_clouds: bool
+    /// Enables radial screen-space sun shafts / godrays when `true`.
+    pub fx_godrays: bool
+    /// Enables subtle display-space edge vignette when `true`.
+    pub fx_vignette: bool
+    /// Active transition style (`0..5`, default `1` = Wipe).
+    pub transition_mode: u8
+    /// Active transition duration in milliseconds (`150..900`, default `420`).
+    pub transition_ms: f32
+    /// Enables 120 ms hover-dwell live sweep previews in the `Packs` tab.
+    pub hover_preview: bool
+    /// Timing and mode state for the active hairline sweep transition.
+    pub transition: gpu.TransitionState
+    /// Compiled OpenGL program handle for `FSH_COMPOSITE` (`0` if uncompiled).
+    pub prog_composite: u32
+    /// Compiled OpenGL program handle for `FSH_BLOOM_DOWN` (`0` if uncompiled).
+    pub prog_bloom_down: u32
+    /// Compiled OpenGL program handle for `FSH_BLOOM_UP` (`0` if uncompiled).
+    pub prog_bloom_up: u32
+    /// Compiled OpenGL program handle for `FSH_FINAL` (`0` if uncompiled).
+    pub prog_final: u32
+    /// Compiled OpenGL program handle for `FSH_TRANSITION` (`0` if uncompiled).
+    pub prog_trans: u32
+    /// `true` once all five Tier A OpenGL shader programs have compiled cleanly.
+    pub programs_ready: bool
+    /// Embedded `probe` state driving the `Mods` tab of the `B` drawer.
+    pub probe_state: probe.ProbeState
+    /// Pre-allocated `1,792`-byte `std140` `BloodUbo` staging buffer (zero-alloc packing).
+    pub ubo_buf: [u8; 1792]
+    /// `true` when persistent settings have changed since the last config flush.
+    pub dirty_config: bool
+    /// `true` when the host reports `wire.HOST_FLAG_SODIUM` (Tier B `1.21.1` hooks).
+    pub tier_b_sodium: bool
+    priv prev_pack: u32
+    priv trans_progress: f32
+    priv pending_gpu_retarget: bool
+    priv prev_to_pack: u32
+    priv last_hover_preview: i32
+    priv last_stepped_frame: u64
+}
+
+/// Creates a fresh `BloodstreamState` initialized to preset `1` (`Complementary Reimagined`),
+/// unit knob multipliers, all FX enabled, Wipe (`420 ms`) transitions, and a closed drawer.
+pub fn BloodstreamState.new() -> BloodstreamState {
+    BloodstreamState {
+        active_pack: 1u32,
+        committed_pack: 1u32,
+        hover_pack: -1i32,
+        hover_dwell_sec: 0.0f32,
+        drawer_open: false,
+        tab: DrawerTab.Packs,
+        search: "",
+        scroll_offset: 0i32,
+        exposure_mul: 1.0f32,
+        bloom_mul: 1.0f32,
+        sat_mul: 1.0f32,
+        fog_mul: 1.0f32,
+        clouds_mul: 1.0f32,
+        ao_mul: 1.0f32,
+        fx_bloom: true,
+        fx_clouds: true,
+        fx_godrays: true,
+        fx_vignette: true,
+        transition_mode: TRANS_WIPE,
+        transition_ms: 420.0f32,
+        hover_preview: true,
+        transition: gpu.TransitionState.new(),
+        prog_composite: 0u32,
+        prog_bloom_down: 0u32,
+        prog_bloom_up: 0u32,
+        prog_final: 0u32,
+        prog_trans: 0u32,
+        programs_ready: false,
+        probe_state: probe.ProbeState.new(),
+        ubo_buf: [0u8; 1792],
+        dirty_config: false,
+        tier_b_sodium: false,
+        prev_pack: 1u32,
+        trans_progress: 1.0f32,
+        pending_gpu_retarget: false,
+        prev_to_pack: 1u32,
+        last_hover_preview: -1i32,
+        last_stepped_frame: NO_FRAME,
+    }
+}
+
+/// Returns the human-readable label for transition mode `mode` (`0..5`).
+pub fn transition_mode_name(mode: u8) -> str {
+    match mode {
+        0u8 => "Instant",
+        1u8 => "Wipe",
+        2u8 => "Diagonal",
+        3u8 => "Iris",
+        4u8 => "Curtain",
+        5u8 => "Fade",
+        _ => "Wipe",
+    }
+}
+
+/// Switches the active shader preset in pure logic without touching OpenGL handles.
+/// Zero heap allocations; safe to call from `on_hud` and `SimHost` tests.
+pub fn select_pack_logical(mut st: BloodstreamState, idx: u32, commit: bool, instant: bool) {
+    let target: u32 = clamp_pack_idx(idx)
+    if commit {
+        if st.committed_pack != target {
+            st.dirty_config = true
+        }
+        st.committed_pack = target
+    }
+    if target == st.active_pack {
+        return
+    }
+    let prev: u32 = st.active_pack
+    st.prev_pack = prev
+    st.active_pack = target
+    let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
+    let dur: f32 = st.transition_ms / 1000.0f32
+    if st.transition.active && mode != 0u32 && dur > 0.0f32 {
+        st.prev_to_pack = st.transition.to_pack
+        st.pending_gpu_retarget = true
+    } else {
+        st.pending_gpu_retarget = false
+    }
+    gpu.start_transition(mut st.transition, prev, target, dur, mode)
+    st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
+}
+
+/// Switches the active shader preset and seamlessly retargets any in-flight GPU
+/// transition sweep via `gpu.retarget_transition`. Marks `dirty_config` when `commit`
+/// changes `committed_pack`.
+pub fn select_pack(
+    mut st: BloodstreamState,
+    mut g: gpu.GpuPipeline,
+    idx: u32,
+    commit: bool,
+    instant: bool,
+) needs { sys.SysC } {
+    let target: u32 = clamp_pack_idx(idx)
+    if commit {
+        if st.committed_pack != target {
+            st.dirty_config = true
+        }
+        st.committed_pack = target
+    }
+    if target == st.active_pack {
+        return
+    }
+    let prev: u32 = st.active_pack
+    st.prev_pack = prev
+    st.active_pack = target
+    let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
+    let dur: f32 = st.transition_ms / 1000.0f32
+    st.pending_gpu_retarget = false
+    if st.transition.active {
+        gpu.retarget_transition(mut st.transition, mut g, target, dur, mode)
+    } else {
+        gpu.start_transition(mut st.transition, prev, target, dur, mode)
+    }
+    st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
+}
+
+/// Sets a named floating-point knob (`"exposure"`, `"bloom"`, `"saturation"`, `"fog"`,
+/// `"clouds"`, `"ao"`, `"transition_ms"`, `"transition_mode"`), clamping `val` into its
+/// valid range and marking `dirty_config = true`. Returns `false` for unknown keys or
+/// non-finite values.
+pub fn set_knob(mut st: BloodstreamState, name: str, val: f32) -> bool {
+    if !std.f32.is_finite(val) {
+        return false
+    }
+    if name == "exposure" {
+        st.exposure_mul = clamp_exposure(val)
+    } else if name == "bloom" {
+        st.bloom_mul = clamp_bloom(val)
+    } else if name == "saturation" {
+        st.sat_mul = clamp_sat(val)
+    } else if name == "fog" {
+        st.fog_mul = clamp_fog(val)
+    } else if name == "clouds" {
+        st.clouds_mul = clamp_clouds(val)
+    } else if name == "ao" {
+        st.ao_mul = clamp_ao(val)
+    } else if name == "transition_ms" {
+        st.transition_ms = clamp_transition_ms(val)
+    } else if name == "transition_mode" {
+        let clamped: f32 = math.clamp_f32(val, 0.0f32, 5.0f32)
+        st.transition_mode = std.f32.floor(clamped + 0.5f32).to_u8()
+    } else {
+        return false
+    }
+    st.dirty_config = true
+    true
+}
+
+priv fn put_vec4(mut buf: [u8], off: u64, x: f32, y: f32, z: f32, w: f32) {
+    wire.put_f32_le(mut buf, off, x)
+    wire.put_f32_le(mut buf, off + 4u64, y)
+    wire.put_f32_le(mut buf, off + 8u64, z)
+    wire.put_f32_le(mut buf, off + 12u64, w)
+}
+
+priv fn mat4_nonzero(src: [u8], off: u64) -> bool {
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if src[off + i] != 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn copy_mat4_if_nonzero(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64) {
+    if mat4_nonzero(src, src_off) {
+        let i: u64 = 0u64
+        while i < 64u64 {
+            dst[dst_off + i] = src[src_off + i]
+            i += 1u64
+        }
+    }
+}
+
+/// Populates `st.ubo_buf` (`1,792` bytes, `std140` `BloodUbo`) at exact `wire.UBO_*`
+/// offsets from `frame_bytes` (`HostFrame`) and the active `PackParams` multiplied by
+/// user knob overrides. Performs zero heap allocations.
+pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
+    let flen: u64 = frame_bytes.len()
+    if flen >= wire.UBO_OFFSET + wire.UBO_BYTES {
+        let i: u64 = 0u64
+        while i < wire.UBO_BYTES {
+            st.ubo_buf[i] = frame_bytes[wire.UBO_OFFSET + i]
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < wire.UBO_BYTES {
+            st.ubo_buf[i] = 0u8
+            i += 1u64
+        }
+    }
+
+    if flen >= wire.HF_HOST_FLAGS + 4u64 {
+        let flags: u32 = wire.get_u32_le(frame_bytes, wire.HF_HOST_FLAGS)
+        st.tier_b_sodium = (flags & wire.HOST_FLAG_SODIUM) != 0u32
+    }
+
+    // HostFrame orders matrices (MV, PROJ, MV_INV, PROJ_INV); BloodUbo orders (MV, MV_INV, PROJ, PROJ_INV).
+    if flen >= wire.HF_GBUFFER_PROJ_INV + 64u64 {
+        copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_MV, mut st.ubo_buf, wire.UBO_GBUFFER_MV)
+        copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_MV_INV, mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
+        copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ)
+        copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ_INV, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
+    }
+
+    let fb_w: f32 = if flen >= wire.HF_FB_WIDTH + 4u64 {
+        let w: i32 = wire.get_i32_le(frame_bytes, wire.HF_FB_WIDTH)
+        if w > 0i32 { w.to_f32() } else { DEFAULT_VIEW_W }
+    } else {
+        DEFAULT_VIEW_W
+    }
+    let fb_h: f32 = if flen >= wire.HF_FB_HEIGHT + 4u64 {
+        let h: i32 = wire.get_i32_le(frame_bytes, wire.HF_FB_HEIGHT)
+        if h > 0i32 { h.to_f32() } else { DEFAULT_VIEW_H }
+    } else {
+        DEFAULT_VIEW_H
+    }
+    let dt_sec: f32 = if flen >= wire.HF_DT_SEC + 4u64 {
+        let d: f32 = wire.get_f32_le(frame_bytes, wire.HF_DT_SEC)
+        if std.f32.is_finite(d) && d > 0.0f32 { d } else { 1.0f32 / 60.0f32 }
+    } else {
+        1.0f32 / 60.0f32
+    }
+    let frame_idx: u64 = if flen >= wire.HF_FRAME_INDEX + 8u64 {
+        wire.get_u64_le(frame_bytes, wire.HF_FRAME_INDEX)
+    } else {
+        0u64
+    }
+    let clock_mode: u32 = if flen >= wire.HF_CLOCK_MODE + 4u64 {
+        wire.get_u32_le(frame_bytes, wire.HF_CLOCK_MODE)
+    } else {
+        0u32
+    }
+    let time_ns: u64 = if clock_mode == 1u32 && flen >= wire.HF_VIRTUAL_TIME_NS + 8u64 {
+        wire.get_u64_le(frame_bytes, wire.HF_VIRTUAL_TIME_NS)
+    } else if flen >= wire.HF_WALL_TIME_NS + 8u64 {
+        wire.get_u64_le(frame_bytes, wire.HF_WALL_TIME_NS)
+    } else {
+        0u64
+    }
+    let time_sec: f32 = ((time_ns % 86_400_000_000_000u64).to_f64() * 1.0e-9f64).to_f32()
+
+    let cam_x: f32 = if flen >= wire.HF_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_CAM_POS).to_f32() } else { 0.0f32 }
+    let cam_y: f32 = if flen >= wire.HF_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 8u64).to_f32() } else { 64.0f32 }
+    let cam_z: f32 = if flen >= wire.HF_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 16u64).to_f32() } else { 0.0f32 }
+    let pcam_x: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS).to_f32() } else { cam_x }
+    let pcam_y: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS + 8u64).to_f32() } else { cam_y }
+    let pcam_z: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS + 16u64).to_f32() } else { cam_z }
+
+    let world_ticks: i64 = if flen >= wire.HF_WORLD_TIME_TICKS + 8u64 { wire.get_i64_le(frame_bytes, wire.HF_WORLD_TIME_TICKS) } else { 6000i64 }
+    let day_rem: i64 = ((world_ticks % 24000i64) + 24000i64) % 24000i64
+    let time01: f32 = day_rem.to_f32() / 24000.0f32
+    let rain: f32 = if flen >= wire.HF_RAIN_STRENGTH + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_RAIN_STRENGTH)) } else { 0.0f32 }
+    let thunder: f32 = if flen >= wire.HF_THUNDER_STRENGTH + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_THUNDER_STRENGTH)) } else { 0.0f32 }
+    let dim_id: f32 = if flen >= wire.HF_DIMENSION_ID + 4u64 { wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID).to_f32() } else { 0.0f32 }
+    let eye_water: f32 = if flen >= wire.HF_EYE_IN_WATER + 4u64 && wire.get_u32_le(frame_bytes, wire.HF_EYE_IN_WATER) != 0u32 { 1.0f32 } else { 0.0f32 }
+    let night_vis: f32 = if flen >= wire.HF_NIGHT_VISION + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_NIGHT_VISION)) } else { 0.0f32 }
+    let held_light: f32 = if flen >= wire.HF_HELD_LIGHT + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_HELD_LIGHT)) } else { 0.0f32 }
+
+    let sun_angle: f32 = if flen >= wire.HF_SUN_ANGLE_RAD + 4u64 {
+        let a: f32 = wire.get_f32_le(frame_bytes, wire.HF_SUN_ANGLE_RAD)
+        if std.f32.is_finite(a) { a } else { (time01 - 0.25f32) * math.TAU }
+    } else {
+        (time01 - 0.25f32) * math.TAU
+    }
+    let sx_raw: f32 = -std.f32.sin(sun_angle)
+    let sy_raw: f32 = std.f32.cos(sun_angle)
+    let sz_raw: f32 = 0.14f32
+    let slen: f32 = std.f32.sqrt(sx_raw * sx_raw + sy_raw * sy_raw + sz_raw * sz_raw)
+    let inv_slen: f32 = if slen > 1.0e-5f32 { 1.0f32 / slen } else { 1.0f32 }
+    let sx: f32 = sx_raw * inv_slen
+    let sy: f32 = sy_raw * inv_slen
+    let sz: f32 = sz_raw * inv_slen
+    let is_day: f32 = math.smoothstep(-0.12f32, 0.12f32, sy)
+
+    // Derive near/far clip planes from gbufferProjection when valid.
+    let near_p: f32 = 0.05f32
+    let far_p: f32 = 384.0f32
+    let p10: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ + 40u64)
+    let p14: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ + 56u64)
+    if std.f32.is_finite(p10) && std.f32.is_finite(p14) && std.f32.abs(p10 - 1.0f32) > 1.0e-5f32 && std.f32.abs(p10 + 1.0f32) > 1.0e-5f32 {
+        let cand_n: f32 = p14 / (p10 - 1.0f32)
+        let cand_f: f32 = p14 / (p10 + 1.0f32)
+        if cand_n > 0.001f32 && cand_f > cand_n + 1.0f32 && cand_f < 100000.0f32 {
+            near_p = cand_n
+            far_p = cand_f
+        }
+    }
+
+    // Project sun direction to screen UV for radial godray shafts.
+    let sun_u: f32 = 0.5f32
+    let sun_v: f32 = 0.7f32
+    let sun_vis: f32 = 0.0f32
+    let mv0: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
+    let mv5: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 20u64)
+    let mv10: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 40u64)
+    let p0: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
+    let p5: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ + 20u64)
+    if (std.f32.abs(mv0) + std.f32.abs(mv5) + std.f32.abs(mv10)) > 1.0e-4f32 && std.f32.abs(p0) > 1.0e-4f32 && std.f32.abs(p5) > 1.0e-4f32 {
+        let mv1: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 4u64)
+        let mv2: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 8u64)
+        let mv4: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 16u64)
+        let mv6: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 24u64)
+        let mv8: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 32u64)
+        let mv9: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 36u64)
+        let vx: f32 = mv0 * sx + mv4 * sy + mv8 * sz
+        let vy: f32 = mv1 * sx + mv5 * sy + mv9 * sz
+        let vz: f32 = mv2 * sx + mv6 * sy + mv10 * sz
+        if vz < -0.05f32 && sy > -0.10f32 {
+            let cw: f32 = -vz
+            sun_u = ((p0 * vx) / cw) * 0.5f32 + 0.5f32
+            sun_v = ((p5 * vy) / cw) * 0.5f32 + 0.5f32
+            sun_vis = math.clamp01(-vz) * math.smoothstep(-0.10f32, 0.12f32, sy)
+        }
+    } else if sy > -0.10f32 {
+        sun_u = 0.5f32 + sx * 0.35f32
+        sun_v = 0.5f32 + sy * 0.35f32
+        sun_vis = math.smoothstep(-0.10f32, 0.15f32, sy) * 0.65f32
+    }
+
+    put_vec4(mut st.ubo_buf, wire.UBO_CAMERA_POS, cam_x, cam_y, cam_z, time_sec)
+    put_vec4(mut st.ubo_buf, wire.UBO_PREV_CAMERA_POS, pcam_x, pcam_y, pcam_z, dt_sec)
+    put_vec4(mut st.ubo_buf, wire.UBO_SCREEN_SIZE, fb_w, fb_h, 1.0f32 / fb_w, 1.0f32 / fb_h)
+    put_vec4(mut st.ubo_buf, wire.UBO_CLIP_PLANES, near_p, far_p, fb_w / fb_h, (frame_idx % 16_777_216u64).to_f32())
+    put_vec4(mut st.ubo_buf, wire.UBO_SUN_DIR_WORLD, sx, sy, sz, sy)
+    if sy >= 0.0f32 {
+        put_vec4(mut st.ubo_buf, wire.UBO_SHADOW_LIGHT_DIR_WORLD, sx, sy, sz, is_day)
+    } else {
+        put_vec4(mut st.ubo_buf, wire.UBO_SHADOW_LIGHT_DIR_WORLD, -sx, -sy, -sz, is_day)
+    }
+    put_vec4(mut st.ubo_buf, wire.UBO_SUN_SCREEN, sun_u, sun_v, sun_vis, sun_angle)
+    put_vec4(mut st.ubo_buf, wire.UBO_WORLD_STATE, time01, rain, rain, dim_id)
+    put_vec4(mut st.ubo_buf, wire.UBO_PLAYER_STATE, eye_water, night_vis, thunder, held_light)
+
+    let blood_mode: f32 = if st.active_pack == 0u32 { 0.0f32 } else { 1.0f32 }
+    put_vec4(mut st.ubo_buf, wire.UBO_CTRL, st.active_pack.to_f32(), st.prev_pack.to_f32(), 0.0f32, blood_mode)
+    put_vec4(mut st.ubo_buf, wire.UBO_SPLIT, -1.0f32, st.active_pack.to_f32(), 0.0f32, 0.0f32)
+
+    let max_rad: f32 = std.f32.sqrt(fb_w * fb_w + fb_h * fb_h) * 0.5f32
+    let progress: f32 = if st.transition.active { math.clamp01(st.trans_progress) } else { 1.0f32 }
+    put_vec4(mut st.ubo_buf, wire.UBO_TRANS, progress, st.transition.mode.to_f32(), max_rad, 1.5f32)
+    put_vec4(mut st.ubo_buf, wire.UBO_TRANS_RIM, 0.863f32, 0.122f32, 0.227f32, 0.45f32)
+    put_vec4(
+        mut st.ubo_buf,
+        wire.UBO_FX,
+        if st.fx_bloom { 1.0f32 } else { 0.0f32 },
+        if st.fx_clouds { 1.0f32 } else { 0.0f32 },
+        if st.fx_godrays { 1.0f32 } else { 0.0f32 },
+        if st.fx_vignette { 1.0f32 } else { 0.0f32 },
+    )
+
+    let p: PackParams = pack_params(st.active_pack)
+    let eff_exposure: f32 = p.exposure * st.exposure_mul
+    let eff_bloom: f32 = p.bloom_strength * st.bloom_mul
+    let eff_sat: f32 = p.sat * st.sat_mul
+    let eff_fog: f32 = p.fog_density * st.fog_mul
+    let eff_clouds: f32 = p.cloud_density * st.clouds_mul
+    let eff_ao: f32 = p.ao_strength * st.ao_mul
+
+    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 0u64 * 16u64, p.sun_r, p.sun_g, p.sun_b, 1.0f32)
+    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 1u64 * 16u64, 0.66f32, 0.77f32, 1.0f32, 0.42f32)
+    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 2u64 * 16u64, p.shadow_boost, eff_ao, p.godray_strength, eff_clouds)
+    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 3u64 * 16u64, p.warmth, p.grade_lift, p.grade_gamma, p.grade_gain)
+    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 4u64 * 16u64, p.sky_r, p.sky_g, p.sky_b, 1.0f32)
+    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 5u64 * 16u64, p.fog_r, p.fog_g, p.fog_b, eff_clouds)
+    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 6u64 * 16u64, p.fog_r, p.fog_g, p.fog_b, eff_fog)
+    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 9u64 * 16u64, p.water_tint_r, p.water_tint_g, p.water_tint_b, 1.0f32)
+    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 14u64 * 16u64, eff_exposure, p.bloom_threshold, eff_bloom, 0.0f32)
+    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 15u64 * 16u64, p.contrast, eff_sat, p.vignette, p.tonemap_mode.to_f32())
+    put_vec4(mut st.ubo_buf, wire.UBO_STYLE + 3u64 * 16u64, 0.0f32, 0.0f32, 0.0f32, p.tonemap_mode.to_f32())
+}
+
+/// Loads from disk cache or compiles the five Tier A OpenGL 3.3 Core shader programs.
+/// Safe to call repeatedly; no-op once all five handles are ready or while `g` is unready.
+pub fn ensure_programs(
+    mut st: BloodstreamState,
+    mut g: gpu.GpuPipeline,
+) needs { sys.SysC, std.sys.Fs } {
+    if st.programs_ready || !g.ready {
+        return
+    }
+    if st.prog_composite == 0u32 {
+        st.prog_composite = gpu.load_or_compile_program(mut g, "bs_comp", VSH_FULLSCREEN, FSH_COMPOSITE)
+    }
+    if st.prog_bloom_down == 0u32 {
+        st.prog_bloom_down = gpu.load_or_compile_program(mut g, "bs_bdown", VSH_FULLSCREEN, FSH_BLOOM_DOWN)
+    }
+    if st.prog_bloom_up == 0u32 {
+        st.prog_bloom_up = gpu.load_or_compile_program(mut g, "bs_bup", VSH_FULLSCREEN, FSH_BLOOM_UP)
+    }
+    if st.prog_final == 0u32 {
+        st.prog_final = gpu.load_or_compile_program(mut g, "bs_final", VSH_FULLSCREEN, FSH_FINAL)
+    }
+    if st.prog_trans == 0u32 {
+        st.prog_trans = gpu.load_or_compile_program(mut g, "bs_trans", VSH_FULLSCREEN, FSH_TRANSITION)
+    }
+    st.programs_ready = st.prog_composite != 0u32
+        && st.prog_bloom_down != 0u32
+        && st.prog_bloom_up != 0u32
+        && st.prog_final != 0u32
+        && st.prog_trans != 0u32
+}
+
+priv fn clear_hover_and_revert(mut st: BloodstreamState) {
+    st.hover_pack = -1i32
+    st.hover_dwell_sec = 0.0f32
+    st.last_hover_preview = -1i32
+    if st.active_pack != st.committed_pack {
+        select_pack_logical(mut st, st.committed_pack, false, false)
+    }
+}
+
+/// Handles `KEY_B` drawer toggle, `KEY_ESCAPE` dismissal, uncommitted hover-preview
+/// reversion on close, cursor grab synchronization, and active transition stepping.
+pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
+    if marrow.Host.tapped(marrow.KEY_B) {
+        st.drawer_open = !st.drawer_open
+        if !st.drawer_open {
+            clear_hover_and_revert(mut st)
+        }
+        marrow.Host.cursor(!st.drawer_open)
+    } else if st.drawer_open && marrow.Host.tapped(marrow.KEY_ESCAPE) {
+        st.drawer_open = false
+        clear_hover_and_revert(mut st)
+        marrow.Host.cursor(true)
+    }
+
+    let frame_id: u64 = marrow.Host.frame()
+    if st.transition.active {
+        if st.last_stepped_frame != frame_id {
+            st.trans_progress = gpu.step_transition(mut st.transition, marrow.Host.dt())
+            st.last_stepped_frame = frame_id
+        }
+    } else {
+        st.trans_progress = 1.0f32
+    }
+}
+
+/// Executes Bloodstream's Tier A post-world pass: ensures programs, flushes any queued
+/// mid-sweep retarget, steps the active transition, packs and uploads `BloodUbo`, and
+/// calls `gpu.run_tier_a_composite`. Skips cleanly when preset `0` (`Off`) is idle.
+pub fn on_world_post(
+    mut st: BloodstreamState,
+    mut g: gpu.GpuPipeline,
+    frame_bytes: [u8],
+    main_fbo: u32,
+    main_color: u32,
+    main_depth: u32,
+) -> u64 needs { sys.SysC, std.sys.Fs } {
+    if st.pending_gpu_retarget {
+        st.pending_gpu_retarget = false
+        if st.transition.active {
+            let target: u32 = st.transition.to_pack
+            let dur: f32 = st.transition.duration
+            let mode: u32 = st.transition.mode
+            if st.prev_to_pack != target {
+                st.transition.to_pack = st.prev_to_pack
+            }
+            gpu.retarget_transition(mut st.transition, mut g, target, dur, mode)
+            st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
+        }
+    }
+
+    if st.active_pack == 0u32 && !st.transition.active {
+        return g.last_gpu_ns
+    }
+
+    ensure_programs(mut st, mut g)
+
+    let has_frame_id: bool = frame_bytes.len() >= wire.HF_FRAME_INDEX + 8u64
+    let frame_id: u64 = if has_frame_id { wire.get_u64_le(frame_bytes, wire.HF_FRAME_INDEX) } else { NO_FRAME }
+    let dt: f32 = if frame_bytes.len() >= wire.HF_DT_SEC + 4u64 {
+        wire.get_f32_le(frame_bytes, wire.HF_DT_SEC)
+    } else {
+        1.0f32 / 60.0f32
+    }
+    if st.transition.active {
+        if !has_frame_id || st.last_stepped_frame != frame_id {
+            st.trans_progress = gpu.step_transition(mut st.transition, dt)
+            if has_frame_id {
+                st.last_stepped_frame = frame_id
+            }
+        }
+    } else {
+        st.trans_progress = 1.0f32
+    }
+
+    pack_ubo(mut st, frame_bytes)
+    gpu.upload_blood_ubo(mut g, st.ubo_buf, gpu.BLOOD_UBO_SLOT)
+    gpu.run_tier_a_composite(
+        mut g,
+        main_fbo,
+        main_color,
+        main_depth,
+        st.prog_composite,
+        st.prog_bloom_down,
+        st.prog_bloom_up,
+        st.prog_final,
+        st.prog_trans,
+        st.trans_progress,
+    )
+}
+
+priv fn contains_icase(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hb.len() {
+        return false
+    }
+    let start: u64 = 0u64
+    let limit: u64 = hb.len() - nlen
+    while start <= limit {
+        let j: u64 = 0u64
+        while j < nlen && ascii_lower_byte(hb[start + j]) == ascii_lower_byte(nb[j]) {
+            j += 1u64
+        }
+        if j == nlen {
+            return true
+        }
+        start += 1u64
+    }
+    false
+}
+
+priv fn pt_in_rect(px: f32, py: f32, r: marrow.Rect) -> bool {
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui, marrow.Gpu } {
+    let x: f32 = area.x
+    let y: f32 = area.y
+    let w: f32 = area.w
+
+    let prev_search: str = st.search.clone()
+    let next_search: str = marrow.Ui.input("bloodstream.packs.search", st.search, marrow.rect(x, y, w, 24.0f32))
+    st.search = next_search
+    if st.search != prev_search {
+        st.scroll_offset = 0i32
+    }
+    let query: str = st.search.trim()
+    y += 30.0f32
+
+    let matches: [u32; 31] = [0u32; 31]
+    let match_count: i32 = 0i32
+    let i: u32 = 0u32
+    while i < PACK_COUNT {
+        if contains_icase(pack_name(i), query) || contains_icase(pack_id(i), query) || contains_icase(pack_group(i), query) {
+            matches[match_count.to_u64()] = i
+            match_count += 1i32
+        }
+        i += 1u32
+    }
+
+    let scroll: f32 = marrow.Host.scroll()
+    if scroll > 0.01f32 {
+        st.scroll_offset -= 1i32
+    } else if scroll < -0.01f32 {
+        st.scroll_offset += 1i32
+    }
+    let max_scroll: i32 = if match_count > VISIBLE_PACK_ROWS { match_count - VISIBLE_PACK_ROWS } else { 0i32 }
+    if st.scroll_offset < 0i32 {
+        st.scroll_offset = 0i32
+    } else if st.scroll_offset > max_scroll {
+        st.scroll_offset = max_scroll
+    }
+
+    let ptr: (f32, f32) = marrow.Host.pointer()
+    let mx: f32 = ptr.0
+    let my: f32 = ptr.1
+    let hovered_idx: i32 = -1i32
+    let clicked_any: bool = false
+
+    let visible: i32 = if match_count - st.scroll_offset < VISIBLE_PACK_ROWS {
+        match_count - st.scroll_offset
+    } else {
+        VISIBLE_PACK_ROWS
+    }
+    let r: i32 = 0i32
+    while r < visible {
+        let pidx: u32 = matches[(st.scroll_offset + r).to_u64()]
+        let row_rect: marrow.Rect = marrow.rect(x, y, w, ui.ROW_H - 2.0f32)
+        if pt_in_rect(mx, my, row_rect) {
+            hovered_idx = pidx.to_i32()
+        }
+        let is_committed: bool = pidx == st.committed_pack
+        let is_active: bool = pidx == st.active_pack
+        let prefix: str = if is_committed { "● " } else if is_active { "◐ " } else { "  " }
+        let label: str = "${prefix}${pack_name(pidx)}"
+        let slug: str = pack_id(pidx)
+        if marrow.Ui.button("bloodstream.pack.${slug}", label, row_rect) {
+            select_pack_logical(mut st, pidx, true, false)
+            marrow.Gpu.set_pack(pidx, st.transition_mode == TRANS_INSTANT)
+            st.hover_pack = pidx.to_i32()
+            st.hover_dwell_sec = 0.0f32
+            st.last_hover_preview = pidx.to_i32()
+            clicked_any = true
+        }
+        y += ui.ROW_H
+        r += 1i32
+    }
+
+    if visible == 0i32 {
+        marrow.Ui.text("bloodstream.packs.empty", "No matching packs", x, y + 6.0f32, ui.COLOR_TEXT_MUTED)
+        y += ui.ROW_H
+    }
+
+    if st.hover_preview && !clicked_any {
+        let dt: f32 = marrow.Host.dt()
+        let step_dt: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 0.0f32 }
+        if hovered_idx >= 0i32 {
+            if hovered_idx == st.hover_pack {
+                st.hover_dwell_sec += step_dt
+            } else {
+                st.hover_pack = hovered_idx
+                st.hover_dwell_sec = step_dt
+            }
+            if st.hover_dwell_sec >= HOVER_DWELL_SEC && hovered_idx != st.last_hover_preview {
+                let target: u32 = hovered_idx.to_u32()
+                st.last_hover_preview = hovered_idx
+                if target != st.active_pack {
+                    select_pack_logical(mut st, target, false, false)
+                    marrow.Gpu.set_pack(target, st.transition_mode == TRANS_INSTANT)
+                }
+            }
+        } else {
+            st.hover_pack = -1i32
+            st.hover_dwell_sec = 0.0f32
+            st.last_hover_preview = -1i32
+        }
+    }
+
+    let status_y: f32 = y + 4.0f32
+    if st.active_pack != st.committed_pack {
+        marrow.Ui.text("bloodstream.packs.status", "Preview: ${pack_name(st.active_pack)}", x, status_y, ui.COLOR_CRIMSON)
+    } else {
+        marrow.Ui.text("bloodstream.packs.status", "${match_count} packs · ${pack_group(st.active_pack)}", x, status_y, ui.COLOR_TEXT_SEC)
+    }
+}
+
+priv fn knob_changed(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) > 0.0001f32
+}
+
+priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Ui, marrow.Gpu } {
+    let x: f32 = area.x
+    let y: f32 = area.y + 4.0f32
+    let w: f32 = area.w
+
+    let exp: f32 = marrow.Ui.slider("bloodstream.knob.exposure", "Exposure", st.exposure_mul, 0.25f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if knob_changed(exp, st.exposure_mul) {
+        st.exposure_mul = clamp_exposure(exp)
+        st.dirty_config = true
+        marrow.Gpu.set_knob("exposure", st.exposure_mul)
+    }
+    y += ui.ROW_H + 4.0f32
+
+    let bloom: f32 = marrow.Ui.slider("bloodstream.knob.bloom", "Bloom", st.bloom_mul, 0.0f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if knob_changed(bloom, st.bloom_mul) {
+        st.bloom_mul = clamp_bloom(bloom)
+        st.dirty_config = true
+        marrow.Gpu.set_knob("bloom", st.bloom_mul)
+    }
+    y += ui.ROW_H + 4.0f32
+
+    let sat: f32 = marrow.Ui.slider("bloodstream.knob.saturation", "Saturation", st.sat_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if knob_changed(sat, st.sat_mul) {
+        st.sat_mul = clamp_sat(sat)
+        st.dirty_config = true
+        marrow.Gpu.set_knob("saturation", st.sat_mul)
+    }
+    y += ui.ROW_H + 4.0f32
+
+    let fog: f32 = marrow.Ui.slider("bloodstream.knob.fog", "Fog", st.fog_mul, 0.0f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if knob_changed(fog, st.fog_mul) {
+        st.fog_mul = clamp_fog(fog)
+        st.dirty_config = true
+        marrow.Gpu.set_knob("fog", st.fog_mul)
+    }
+    y += ui.ROW_H + 4.0f32
+
+    let clouds: f32 = marrow.Ui.slider("bloodstream.knob.clouds", "Clouds", st.clouds_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if knob_changed(clouds, st.clouds_mul) {
+        st.clouds_mul = clamp_clouds(clouds)
+        st.dirty_config = true
+        marrow.Gpu.set_knob("clouds", st.clouds_mul)
+    }
+    y += ui.ROW_H + 4.0f32
+
+    let ao: f32 = marrow.Ui.slider("bloodstream.knob.ao", "AO", st.ao_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if knob_changed(ao, st.ao_mul) {
+        st.ao_mul = clamp_ao(ao)
+        st.dirty_config = true
+        marrow.Gpu.set_knob("ao", st.ao_mul)
+    }
+    y += ui.ROW_H + 10.0f32
+
+    if marrow.Ui.button("bloodstream.knob.reset", "Reset", marrow.rect(x, y, w, ui.ROW_H - 2.0f32)) {
+        st.exposure_mul = 1.0f32
+        st.bloom_mul = 1.0f32
+        st.sat_mul = 1.0f32
+        st.fog_mul = 1.0f32
+        st.clouds_mul = 1.0f32
+        st.ao_mul = 1.0f32
+        st.dirty_config = true
+        marrow.Gpu.set_knob("exposure", 1.0f32)
+        marrow.Gpu.set_knob("bloom", 1.0f32)
+        marrow.Gpu.set_knob("saturation", 1.0f32)
+        marrow.Gpu.set_knob("fog", 1.0f32)
+        marrow.Gpu.set_knob("clouds", 1.0f32)
+        marrow.Gpu.set_knob("ao", 1.0f32)
+    }
+}
+
+priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Ui, marrow.Gpu } {
+    let x: f32 = area.x
+    let y: f32 = area.y + 4.0f32
+    let w: f32 = area.w
+
+    let b: bool = marrow.Ui.toggle("bloodstream.fx.bloom", "Bloom", st.fx_bloom, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if b != st.fx_bloom { st.fx_bloom = b; st.dirty_config = true }
+    y += ui.ROW_H + 2.0f32
+
+    let c: bool = marrow.Ui.toggle("bloodstream.fx.clouds", "Clouds", st.fx_clouds, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if c != st.fx_clouds { st.fx_clouds = c; st.dirty_config = true }
+    y += ui.ROW_H + 2.0f32
+
+    let gr: bool = marrow.Ui.toggle("bloodstream.fx.godrays", "Godrays", st.fx_godrays, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if gr != st.fx_godrays { st.fx_godrays = gr; st.dirty_config = true }
+    y += ui.ROW_H + 2.0f32
+
+    let v: bool = marrow.Ui.toggle("bloodstream.fx.vignette", "Vignette", st.fx_vignette, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if v != st.fx_vignette { st.fx_vignette = v; st.dirty_config = true }
+    y += ui.ROW_H + 8.0f32
+
+    let hp: bool = marrow.Ui.toggle("bloodstream.fx.hover_preview", "Hover sweep", st.hover_preview, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if hp != st.hover_preview {
+        st.hover_preview = hp
+        st.dirty_config = true
+        if !hp {
+            clear_hover_and_revert(mut st)
+        }
+    }
+    y += ui.ROW_H + 8.0f32
+
+    let mode_label: str = "Transition: ${transition_mode_name(st.transition_mode)}"
+    if marrow.Ui.button("bloodstream.fx.transition", mode_label, marrow.rect(x, y, w, ui.ROW_H - 2.0f32)) {
+        st.transition_mode = (st.transition_mode + 1u8) % 6u8
+        st.dirty_config = true
+        marrow.Gpu.set_knob("transition_mode", st.transition_mode.to_f32())
+    }
+    y += ui.ROW_H + 6.0f32
+
+    let ms: f32 = marrow.Ui.slider("bloodstream.fx.speed", "Speed (ms)", st.transition_ms, 150.0f32, 900.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    if knob_changed(ms, st.transition_ms) {
+        st.transition_ms = clamp_transition_ms(ms)
+        st.dirty_config = true
+        marrow.Gpu.set_knob("transition_ms", st.transition_ms)
+    }
+}
+
+/// Renders the unified right-docked `308pt` `oc-2` `B` drawer (`Packs` · `Knobs` ·
+/// `FX` · `Mods`) via `marrow.Ui` while `st.drawer_open` is `true`.
+pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.Gpu } {
+    if !st.drawer_open {
+        return
+    }
+    let vp: (i32, i32) = marrow.Gpu.viewport()
+    let vw: f32 = if vp.0 > 0i32 { vp.0.to_f32() } else { DEFAULT_VIEW_W }
+    let vh: f32 = if vp.1 > 0i32 { vp.1.to_f32() } else { DEFAULT_VIEW_H }
+    let px: f32 = if vw > DRAWER_WIDTH + DRAWER_MARGIN * 2.0f32 {
+        vw - DRAWER_WIDTH - DRAWER_MARGIN
+    } else {
+        DRAWER_MARGIN
+    }
+    let ph: f32 = if vh > 240.0f32 { vh - DRAWER_MARGIN * 2.0f32 } else { 240.0f32 }
+
+    if !marrow.Ui.panel("bloodstream.drawer", "Bloodstream", marrow.rect(px, DRAWER_MARGIN, DRAWER_WIDTH, ph)) {
+        st.drawer_open = false
+        clear_hover_and_revert(mut st)
+        marrow.Host.cursor(true)
+        return
+    }
+
+    let inner_x: f32 = px + PAD
+    let inner_w: f32 = DRAWER_WIDTH - PAD * 2.0f32
+    let tab_y: f32 = DRAWER_MARGIN + HEADER_H
+    let gap: f32 = 4.0f32
+    let tab_w: f32 = (inner_w - gap * 3.0f32) / 4.0f32
+
+    let prev_tab: DrawerTab = st.tab
+    if marrow.Ui.tab("bloodstream.tab.packs", "Packs", st.tab == DrawerTab.Packs, marrow.rect(inner_x, tab_y, tab_w, TAB_H)) {
+        st.tab = DrawerTab.Packs
+    }
+    if marrow.Ui.tab("bloodstream.tab.knobs", "Knobs", st.tab == DrawerTab.Knobs, marrow.rect(inner_x + (tab_w + gap), tab_y, tab_w, TAB_H)) {
+        st.tab = DrawerTab.Knobs
+    }
+    if marrow.Ui.tab("bloodstream.tab.fx", "FX", st.tab == DrawerTab.Fx, marrow.rect(inner_x + (tab_w + gap) * 2.0f32, tab_y, tab_w, TAB_H)) {
+        st.tab = DrawerTab.Fx
+    }
+    if marrow.Ui.tab("bloodstream.tab.mods", "Mods", st.tab == DrawerTab.Mods, marrow.rect(inner_x + (tab_w + gap) * 3.0f32, tab_y, tab_w, TAB_H)) {
+        st.tab = DrawerTab.Mods
+    }
+    if prev_tab == DrawerTab.Packs && st.tab != DrawerTab.Packs {
+        clear_hover_and_revert(mut st)
+    }
+
+    let content_y: f32 = tab_y + TAB_H + 8.0f32
+    let content_h: f32 = if ph > HEADER_H + TAB_H + 16.0f32 { ph - HEADER_H - TAB_H - 16.0f32 } else { 120.0f32 }
+    let content_area: marrow.Rect = marrow.rect(inner_x, content_y, inner_w, content_h)
+
+    match st.tab {
+        DrawerTab.Packs => render_packs_tab(mut st, content_area),
+        DrawerTab.Knobs => render_knobs_tab(mut st, content_area),
+        DrawerTab.Fx => render_fx_tab(mut st, content_area),
+        DrawerTab.Mods => probe.render_mods_tab(mut st.probe_state, content_area),
+    }
+}
+
+/// Deletes all compiled OpenGL shader programs owned by `st` and resets handles to `0`.
+/// Safe to call multiple times or before `ensure_programs`.
+pub fn destroy(mut st: BloodstreamState) needs { sys.SysC } {
+    if st.prog_composite != 0u32 { sys.SysC.msys_gl_delete_program(st.prog_composite) }
+    if st.prog_bloom_down != 0u32 { sys.SysC.msys_gl_delete_program(st.prog_bloom_down) }
+    if st.prog_bloom_up != 0u32 { sys.SysC.msys_gl_delete_program(st.prog_bloom_up) }
+    if st.prog_final != 0u32 { sys.SysC.msys_gl_delete_program(st.prog_final) }
+    if st.prog_trans != 0u32 { sys.SysC.msys_gl_delete_program(st.prog_trans) }
+    st.prog_composite = 0u32
+    st.prog_bloom_down = 0u32
+    st.prog_bloom_up = 0u32
+    st.prog_final = 0u32
+    st.prog_trans = 0u32
+    st.programs_ready = false
+}

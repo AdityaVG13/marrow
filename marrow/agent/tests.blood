@@ -1,0 +1,1024 @@
+namespace agent
+
+priv const TEST_TOKEN: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn make_frame() -> wire.HostFrame {
+    let f: wire.HostFrame = wire.HostFrame { bytes: [0u8; 4096] }
+    wire.host_frame_init(mut f.bytes, wire.MC_1_21_1, wire.HOST_FLAG_AGENT | wire.HOST_FLAG_HEADLESS)
+    f
+}
+
+priv fn make_req(method: str, target: str, port: u32, token: str, extra_hdrs: str, body: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + target.len() + extra_hdrs.len() + body.len())
+    b.push_str(method)
+    b.push_byte(' ')
+    b.push_str(target)
+    b.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    push_dec_u64(mut b, port.to_u64())
+    b.push_str("\r\nAuthorization: Bearer ")
+    b.push_str(token)
+    b.push_str("\r\n")
+    if extra_hdrs.len() > 0u64 {
+        b.push_str(extra_hdrs)
+    }
+    if body.len() > 0u64 {
+        b.push_str("Content-Type: application/json\r\nContent-Length: ")
+        push_dec_u64(mut b, body.len())
+        b.push_str("\r\n")
+    }
+    b.push_str("\r\n")
+    if body.len() > 0u64 {
+        b.push_str(body)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn split_resp(raw: [u8]) -> (u16, str, str) {
+    let .Some((hdr_end, body_start)) = find_header_end(raw) else {
+        return (0u16, "", "")
+    }
+    let hdr: [u8] = raw[0u64..hdr_end]
+    let i: u64 = 0u64
+    while i < hdr.len() && hdr[i] != ' ' { i += 1u64 }
+    while i < hdr.len() && hdr[i] == ' ' { i += 1u64 }
+    let code: u16 = 0u16
+    if i + 3u64 <= hdr.len() {
+        code = ((hdr[i] - '0').to_u16() * 100u16)
+            + ((hdr[i + 1u64] - '0').to_u16() * 10u16)
+            + (hdr[i + 2u64] - '0').to_u16()
+    }
+    let hdr_s: str = std.text.from_utf8_lossy(hdr)
+    let body_s: str = std.text.from_utf8_lossy(raw[body_start..raw.len()])
+    (code, hdr_s, body_s)
+}
+
+priv fn is_lower_hex_64(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let c: u8 = b[i]
+        let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let d: f64 = a - b
+    if d < 0.0f64 { (0.0f64 - d) <= eps } else { d <= eps }
+}
+
+priv fn close_sock_ok(move fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn remove_tree_ok(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn tcp_exchange(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    mut gpu_ctx: gpu.GpuPipeline,
+    req: [u8],
+) -> Vec<u8> needs { sys.SysC, std.sys.Clock, std.sys.Net } {
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(0x7f000001u32, srv.port.to_u16(), .None)?
+    } catch {
+        std.sys.IoError { .. } => return Vec.new<u8>(),
+    }
+    let sent_ok: bool = try {
+        std.sys.Net.send(fd, req)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !sent_ok {
+        let _c: bool = close_sock_ok(move fd)
+        return Vec.new<u8>()
+    }
+    let tries: u32 = 0u32
+    while tries < 200u32 {
+        let n: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+        if n > 0u32 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+        tries += 1u32
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let reading: bool = true
+    while reading {
+        let got: u64 = try {
+            std.sys.Net.recv_upto(fd, mut out, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            reading = false
+        }
+    }
+    assert close_sock_ok(move fd)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "check_auth_headers enforces host, csrf headers, and constant-time bearer token" {
+    let p: u32 = 41234u32
+    let ok_ip: str = "Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(ok_ip, TEST_TOKEN, p) == 200u16
+    assert validate_request_headers(ok_ip, TEST_TOKEN, p) == 200u16
+
+    let ok_lh: str = "Host: localhost:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(ok_lh, TEST_TOKEN, p) == 200u16
+
+    let ok_case: str = "hOsT: LOCALHOST:41234\r\nauthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(ok_case, TEST_TOKEN, p) == 200u16
+
+    let ok_with_rl: str = "GET /state HTTP/1.1\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n\r\nOrigin: https://evil.example\r\n"
+    assert check_auth_headers(ok_with_rl, TEST_TOKEN, p) == 200u16
+
+    // Wrong / missing / prefix / suffix / case-mismatched bearer -> 401
+    let wrong: str = "Host: 127.0.0.1:41234\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde0\r\n"
+    assert check_auth_headers(wrong, TEST_TOKEN, p) == 401u16
+
+    let missing_auth: str = "Host: 127.0.0.1:41234\r\n"
+    assert check_auth_headers(missing_auth, TEST_TOKEN, p) == 401u16
+
+    let prefix_tok: str = "Host: 127.0.0.1:41234\r\nAuthorization: Bearer 0123456789abcdef\r\n"
+    assert check_auth_headers(prefix_tok, TEST_TOKEN, p) == 401u16
+
+    let suffix_tok: str = "Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}x\r\n"
+    assert check_auth_headers(suffix_tok, TEST_TOKEN, p) == 401u16
+
+    let lower_scheme: str = "Host: 127.0.0.1:41234\r\nAuthorization: bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(lower_scheme, TEST_TOKEN, p) == 401u16
+
+    let dup_auth: str = "Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(dup_auth, TEST_TOKEN, p) == 401u16
+
+    let empty_expected: str = "Host: 127.0.0.1:41234\r\nAuthorization: Bearer \r\n"
+    assert check_auth_headers(empty_expected, "", p) == 401u16
+
+    // Origin / Sec-Fetch-Site -> 403
+    let with_origin: str = "Host: 127.0.0.1:41234\r\nOrigin: https://evil.com\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(with_origin, TEST_TOKEN, p) == 403u16
+
+    let with_origin_lc: str = "Host: 127.0.0.1:41234\r\norigin: null\r\n"
+    assert check_auth_headers(with_origin_lc, TEST_TOKEN, p) == 403u16
+
+    let with_sfs: str = "Host: 127.0.0.1:41234\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(with_sfs, TEST_TOKEN, p) == 403u16
+
+    let with_sfs_lc: str = "Host: 127.0.0.1:41234\r\nsec-fetch-site: same-origin\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(with_sfs_lc, TEST_TOKEN, p) == 403u16
+
+    // Invalid / missing / duplicate Host -> 403
+    let evil_host: str = "Host: evil.com\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(evil_host, TEST_TOKEN, p) == 403u16
+
+    let wrong_port: str = "Host: 127.0.0.1:41235\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(wrong_port, TEST_TOKEN, p) == 403u16
+
+    let no_port: str = "Host: 127.0.0.1\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(no_port, TEST_TOKEN, p) == 403u16
+
+    let no_host: str = "Authorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(no_host, TEST_TOKEN, p) == 403u16
+
+    let dup_host: str = "Host: 127.0.0.1:41234\r\nHost: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(dup_host, TEST_TOKEN, p) == 403u16
+
+    let space_before_colon: str = "Host : 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+    assert check_auth_headers(space_before_colon, TEST_TOKEN, p) == 403u16
+}
+
+test "record_mod_trap 3-in-60 sliding window, boundary, frame-0, and clear" {
+    let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 40000u32)
+
+    // Frame-0 single trap must not spuriously quarantine against zero-initialized slots.
+    assert !record_mod_trap(mut srv, 0u32, 0u64, "m0", "t1")
+    assert !is_mod_quarantined(srv, 0u32)
+    assert srv.mod_enabled[0u64]
+    assert !record_mod_trap(mut srv, 0u32, 0u64, "m0", "t2")
+    assert !is_mod_quarantined(srv, 0u32)
+    assert record_mod_trap(mut srv, 0u32, 0u64, "m0", "t3")
+    assert is_mod_quarantined(srv, 0u32)
+    assert !srv.mod_enabled[0u64]
+    assert srv.traps.quarantined_count == 1u32
+    assert srv.traps.total_traps == 3u32
+    assert srv.logs.len() == 1u64
+    assert srv.logs[0u64].level == 2u8
+    assert srv.logs[0u64].mod_id == "m0"
+    assert srv.logs[0u64].trap_msg == "t3"
+
+    // Repeated trap on already-quarantined slot stays true without double-counting quarantined_count.
+    assert record_mod_trap(mut srv, 0u32, 1u64, "m0", "t4")
+    assert srv.traps.quarantined_count == 1u32
+    assert srv.traps.total_traps == 4u32
+    assert srv.traps.counts[0u64] == 4u32
+    assert srv.logs.len() == 1u64
+
+    // Exact 60-frame inclusive boundary: 10, 40, 70 -> 70 - 10 == 60 -> quarantine.
+    assert !record_mod_trap(mut srv, 1u32, 10u64, "m1", "a")
+    assert !record_mod_trap(mut srv, 1u32, 40u64, "m1", "b")
+    assert record_mod_trap(mut srv, 1u32, 70u64, "m1", "c")
+    assert srv.traps.quarantined_count == 2u32
+
+    // Spaced > 60 frames apart: 10, 40, 71 -> 61 > 60 -> NOT quarantined.
+    assert !record_mod_trap(mut srv, 2u32, 10u64, "m2", "a")
+    assert !record_mod_trap(mut srv, 2u32, 40u64, "m2", "b")
+    assert !record_mod_trap(mut srv, 2u32, 71u64, "m2", "c")
+    assert !is_mod_quarantined(srv, 2u32)
+    // Next trap at frame 100 -> window [40, 71, 100], 100 - 40 == 60 -> quarantined!
+    assert record_mod_trap(mut srv, 2u32, 100u64, "m2", "d")
+    assert is_mod_quarantined(srv, 2u32)
+    assert srv.traps.quarantined_count == 3u32
+
+    // Widely spaced traps (100 frames apart) never quarantine.
+    assert !record_mod_trap(mut srv, 3u32, 100u64, "m3", "a")
+    assert !record_mod_trap(mut srv, 3u32, 200u64, "m3", "b")
+    assert !record_mod_trap(mut srv, 3u32, 300u64, "m3", "c")
+    assert !record_mod_trap(mut srv, 3u32, 400u64, "m3", "d")
+    assert !is_mod_quarantined(srv, 3u32)
+
+    // Out-of-range slot is safely ignored.
+    assert !record_mod_trap(mut srv, 256u32, 1u64, "bad", "oob")
+    assert !is_mod_quarantined(srv, 256u32)
+
+    // Clear resets quarantine and sliding window.
+    clear_mod_quarantine(mut srv, 1u32)
+    assert !is_mod_quarantined(srv, 1u32)
+    assert srv.mod_enabled[1u64]
+    assert srv.traps.quarantined_count == 2u32
+    assert !record_mod_trap(mut srv, 1u32, 71u64, "m1", "after_reload")
+    assert !is_mod_quarantined(srv, 1u32)
+}
+
+test "record_log ring wrap past 512 and JSON escaping" {
+    provide { sys.SysC, std.sys.SystemClock } {
+        let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 40001u32)
+        let i: u64 = 0u64
+        while i < 600u64 {
+            record_log(mut srv, (i % 3u64).to_u8(), "mod", "line", "")
+            i += 1u64
+        }
+        assert srv.logs.len() == MAX_LOGS
+        assert srv.next_log_seq == 601u64
+
+        // Add one entry containing quotes, backslash, newline, tab, and control byte.
+        let special: str = "say \"hi\" \\ line\n\t\r"
+        record_log(mut srv, 2u8, "m\"1", special, "trap\\x")
+        assert srv.next_log_seq == 602u64
+
+        let frame: wire.HostFrame = make_frame()
+        let ui_ctx: ui.UiContext = ui.UiContext.new()
+        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+
+        // Full ring starts at seq 90 (601 - 512 + 1 = 90).
+        let req_all: Vec<u8> = make_req("GET", "/logs", 40001u32, TEST_TOKEN, "", "")
+        let .Some(resp_all) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, req_all.view_of()) else {
+            assert false
+            return
+        }
+        let (st, _h, body) = split_resp(resp_all.view_of())
+        assert st == 200u16
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        let ok: bool = try {
+            let nseq: u64 = c.field("next_seq")?.as_u64()?
+            let ents: std.json.Cursor = c.field("entries")?
+            let first_seq: u64 = ents.index(0u64)?.field("seq")?.as_u64()?
+            let last: std.json.Cursor = ents.index(511u64)?
+            let last_seq: u64 = last.field("seq")?.as_u64()?
+            let last_msg: str = last.field("msg")?.as_str()?
+            let last_mod: str = last.field("mod_id")?.as_str()?
+            let last_trap: str = last.field("trap_msg")?.as_str()?
+            nseq == 602u64 && first_seq == 90u64 && last_seq == 601u64
+                && last_msg == special && last_mod == "m\"1" && last_trap == "trap\\x"
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert ok
+
+        // `?since=600` returns only 600 and 601.
+        let req_since: Vec<u8> = make_req("GET", "/logs?since=600", 40001u32, TEST_TOKEN, "", "")
+        let .Some(resp_since) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, req_since.view_of()) else {
+            assert false
+            return
+        }
+        let (st2, _h2, body2) = split_resp(resp_since.view_of())
+        assert st2 == 200u16
+        let c2: std.json.Cursor = std.json.Cursor.new(body2)
+        let ok2: bool = try {
+            let ents: std.json.Cursor = c2.field("entries")?
+            let s0: u64 = ents.index(0u64)?.field("seq")?.as_u64()?
+            let s1: u64 = ents.index(1u64)?.field("seq")?.as_u64()?
+            s0 == 600u64 && s1 == 601u64
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert ok2
+
+        // Bad query parameter returns 400.
+        let req_bad: Vec<u8> = make_req("GET", "/logs?since=abc", 40001u32, TEST_TOKEN, "", "")
+        let .Some(resp_bad) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, req_bad.view_of()) else {
+            assert false
+            return
+        }
+        let (st3, _h3, _b3) = split_resp(resp_bad.view_of())
+        assert st3 == 400u16
+    }
+}
+
+test "query, region, and key name parsing" {
+    assert find_query_param("stage=world&region=1,2,3,4", "stage") == .Some("world")
+    assert find_query_param("stage=world&region=1,2,3,4", "region") == .Some("1,2,3,4")
+    assert find_query_param("since=42", "since") == .Some("42")
+    assert find_query_param("empty=", "empty") == .Some("")
+    assert find_query_param("a=1&b=2", "c") is .None
+    assert find_query_param("", "a") is .None
+
+    assert parse_region_param("10,20,300,200") == .Some((10i32, 20i32, 300i32, 200i32))
+    assert parse_region_param("0%2C0%2C640%2C480") == .Some((0i32, 0i32, 640i32, 480i32))
+    assert parse_region_param("10,20,0,200") is .None
+    assert parse_region_param("10,20,300,0") is .None
+    assert parse_region_param("-1,20,300,200") is .None
+    assert parse_region_param("10,20,300") is .None
+    assert parse_region_param("10,20,300,200,5") is .None
+    assert parse_region_param("10,20,abc,200") is .None
+
+    assert parse_key_name("KeyB") == .Some(66u32)
+    assert parse_key_name("KeyZ") == .Some(90u32)
+    assert parse_key_name("Digit5") == .Some(53u32)
+    assert parse_key_name("Escape") == .Some(256u32)
+    assert parse_key_name("Enter") == .Some(257u32)
+    assert parse_key_name("Space") == .Some(32u32)
+    assert parse_key_name("F6") == .Some(295u32)
+    assert parse_key_name("F7") == .Some(296u32)
+    assert parse_key_name("F8") == .Some(297u32)
+    assert parse_key_name("F9") == .Some(298u32)
+    assert parse_key_name("F12") == .Some(301u32)
+    assert parse_key_name("a") == .Some(65u32)
+    assert parse_key_name("NotAKey") is .None
+    assert parse_key_name("F13") is .None
+}
+
+priv fn send_act(
+    mut s: AgentServer,
+    mut f: wire.HostFrame,
+    mut u: ui.UiContext,
+    mut g: gpu.GpuPipeline,
+    body: str,
+) -> u16 needs { sys.SysC, std.sys.Clock } {
+    let req: Vec<u8> = make_req("POST", "/act", 40002u32, TEST_TOKEN, "", body)
+    let .Some(resp) = dispatch_http_request(mut s, mut f, mut u, mut g, 0i32, req.view_of()) else {
+        return 0u16
+    }
+    let (st, _h, _b) = split_resp(resp.view_of())
+    st
+}
+
+test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
+    provide { sys.SysC, std.sys.SystemClock } {
+        let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 40002u32)
+        let frame: wire.HostFrame = make_frame()
+        let ui_ctx: ui.UiContext = ui.UiContext.new()
+        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+
+        // Prime UI tree with a button, slider, text input, and toggle.
+        ui.begin_frame(mut ui_ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ui_ctx, "probe")
+        let r0: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 100.0f32, 28.0f32)
+        let _b0: bool = ui.button(mut ui_ctx, "go", "Go", r0)
+        let _s0: f32 = ui.slider(mut ui_ctx, "exp", "Exposure", 0.2f32, 0.0f32, 2.0f32, r0)
+        let _t0: str = ui.input(mut ui_ctx, "note", "old", r0)
+        let _g0: bool = ui.toggle(mut ui_ctx, "flag", "Flag", false, r0)
+
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"key\",\"code\":66,\"action\":\"tap\"}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"key\",\"key\":\"Escape\",\"action\":\"down\"}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"key\",\"key\":\"F6\",\"action\":\"up\"}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"click\",\"id\":\"mod:probe/go\"}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"slider\",\"id\":\"mod:probe/exp\",\"value\":1.25}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"text\",\"id\":\"mod:probe/note\",\"value\":\"hello\"}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"toggle\",\"id\":\"mod:probe/flag\",\"checked\":true}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"pack\",\"index\":3,\"instant\":true}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"knob\",\"name\":\"exposure\",\"value\":1.5}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"cmd\",\"text\":\"time set 12250\"}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"clock\",\"mode\":\"step\",\"steps\":4}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":2,\"path\":\"/tmp/m.dll\"}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_toggle\",\"slot\":1,\"enabled\":false}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"quit\"}") == 200u16
+
+        // Verify UI injections take effect on the next UI frame.
+        ui.begin_frame(mut ui_ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ui_ctx, "probe")
+        assert ui.button(mut ui_ctx, "go", "Go", r0)
+        let sv: f32 = ui.slider(mut ui_ctx, "exp", "Exposure", 0.2f32, 0.0f32, 2.0f32, r0)
+        assert approx_eq(sv.to_f64(), 1.25f64, 0.001f64)
+        assert ui.input(mut ui_ctx, "note", "old", r0) == "hello"
+        assert ui.toggle(mut ui_ctx, "flag", "Flag", false, r0)
+
+        // Verify idempotent toggle when already matching desired checked state.
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"toggle\",\"id\":\"mod:probe/flag\",\"checked\":true}") == 200u16
+        ui.begin_frame(mut ui_ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ui_ctx, "probe")
+        assert ui.toggle(mut ui_ctx, "flag", "Flag", true, r0)
+
+        // Verify drained queues & frame flags.
+        let keys: Vec<(u32, u8)> = take_pending_keys(mut srv)
+        assert keys.len() == 4u64
+        assert keys[0u64] == (66u32, KEY_ACTION_DOWN)
+        assert keys[1u64] == (66u32, KEY_ACTION_UP)
+        assert keys[2u64] == (256u32, KEY_ACTION_DOWN)
+        assert keys[3u64] == (295u32, KEY_ACTION_UP)
+        assert take_pending_keys(mut srv).is_empty()
+
+        let reloads: Vec<PendingReload> = take_pending_reloads(mut srv)
+        assert reloads.len() == 1u64
+        assert reloads[0u64].slot == 2u32
+        assert reloads[0u64].path == "/tmp/m.dll"
+        assert take_pending_reloads(mut srv).is_empty()
+
+        let toggles: Vec<(u32, bool)> = take_pending_toggles(mut srv)
+        assert toggles.len() == 1u64
+        assert toggles[0u64] == (1u32, false)
+        assert take_pending_toggles(mut srv).is_empty()
+
+        let cmds: Vec<str> = take_pending_cmds(mut srv)
+        assert cmds.len() == 1u64
+        assert cmds[0u64] == "time set 12250"
+        assert take_pending_cmds(mut srv).is_empty()
+
+        let knobs: Vec<(str, f32)> = take_pending_knobs(mut srv)
+        assert knobs.len() == 1u64
+        assert knobs[0u64].0 == "exposure"
+        assert approx_eq(knobs[0u64].1.to_f64(), 1.5f64, 0.001f64)
+        assert take_pending_knobs(mut srv).is_empty()
+
+        assert srv.pending_pack == 3i32
+        assert srv.pending_pack_instant
+        assert take_pending_pack(mut srv) == .Some((3u32, true))
+        assert srv.pending_pack == -1i32
+
+        assert srv.clock_mode == .Step
+        assert srv.step_budget == 4u32
+        assert wire.get_u32_le(frame.bytes, wire.HF_CLOCK_MODE) == wire.CLOCK_MODE_STEP
+        assert wire.get_u32_le(frame.bytes, wire.HF_STEP_REMAINING) == 4u32
+
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"clock\",\"mode\":\"wall\"}") == 200u16
+        assert srv.clock_mode == .Wall
+        assert srv.step_budget == 0u32
+
+        assert srv.quit_requested
+        assert (wire.get_u32_le(frame.bytes, wire.HF_OUT_FLAGS) & wire.OUT_QUIT) != 0u32
+
+        // Malformed / invalid actions -> 400.
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"unknown\"}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"key\"}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"key\",\"code\":66,\"action\":\"hold\"}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"click\",\"id\":\"\"}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"slider\",\"id\":\"x\"}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":256}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_toggle\",\"slot\":0}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"clock\"}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"clock\",\"mode\":\"warp\"}") == 400u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"quit\"} trailing") == 400u16
+    }
+}
+
+test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bodies" {
+    provide { sys.SysC, std.sys.SystemClock } {
+        let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40003u32)
+        set_boot_metrics(mut srv, 1234u64, 56u64, 98765u64, 2u32)
+        srv.mod_last_us[0u64] = 42u32
+        srv.mod_last_us[1u64] = 17u32
+        srv.mod_ids.push("bloodstream")
+        srv.mod_ids.push("vitals")
+        srv.fps_ewma = 144.5f32
+        srv.last_frame_ms = 6.92f32
+
+        let frame: wire.HostFrame = make_frame()
+        wire.put_u32_le(mut frame.bytes, wire.HF_MC_VERSION_ID, wire.MC_26_1_2)
+        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 77u64)
+        wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, 0.008f32)
+        wire.put_i32_le(mut frame.bytes, wire.HF_FB_WIDTH, 1920i32)
+        wire.put_i32_le(mut frame.bytes, wire.HF_FB_HEIGHT, 1080i32)
+        wire.put_f64_le(mut frame.bytes, wire.HF_CAM_POS, -12.5f64)
+        wire.put_f64_le(mut frame.bytes, wire.HF_CAM_POS + 8u64, 64.25f64)
+        wire.put_f64_le(mut frame.bytes, wire.HF_CAM_POS + 16u64, 300.0f64)
+        wire.put_f32_le(mut frame.bytes, wire.HF_CAM_YAW, 90.0f32)
+        wire.put_f32_le(mut frame.bytes, wire.HF_CAM_PITCH, -15.5f32)
+        wire.put_f32_le(mut frame.bytes, wire.HF_CAM_ROLL, 0.0f32)
+        wire.put_i32_le(mut frame.bytes, wire.HF_DIMENSION_ID, -1i32)
+        wire.put_i64_le(mut frame.bytes, wire.HF_WORLD_TIME_TICKS, 12250i64)
+        wire.put_u32_le(mut frame.bytes, wire.HF_ACTIVE_PACK_IDX, 2u32)
+        wire.put_u64_le(mut frame.bytes, wire.HF_GPU_PASS_NS, 2500000u64)
+
+        let ui_ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ui_ctx, 1920i32, 1080i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ui_ctx, "bloodstream")
+        let _p: bool = ui.panel(mut ui_ctx, "panel", "Bloodstream", marrow.rect(0.0f32, 0.0f32, 200.0f32, 100.0f32))
+
+        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+        gpu_ctx.programs_cached = 5u32
+        gpu_ctx.programs_compiled = 2u32
+
+        // GET /state
+        let r_state: Vec<u8> = make_req("GET", "/state", 40003u32, TEST_TOKEN, "", "")
+        let .Some(b_state) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_state.view_of()) else {
+            assert false
+            return
+        }
+        let (st, _hs, js) = split_resp(b_state.view_of())
+        assert st == 200u16
+        let cs: std.json.Cursor = std.json.Cursor.new(js)
+        let state_ok: bool = try {
+            cs.field("protocol")?.as_u64()? == 1u64
+                && cs.field("mc_version")?.as_str()? == "26.1.2"
+                && cs.field("mc_code")?.as_u64()? == 260102u64
+                && cs.field("frame")?.as_u64()? == 77u64
+                && cs.field("boot_us")?.as_u64()? == 1234u64
+                && cs.field("clot_mmap_us")?.as_u64()? == 56u64
+                && cs.field("mod_count")?.as_u64()? == 2u64
+                && cs.field("trap_count")?.as_u64()? == 0u64
+                && cs.field("quarantined_count")?.as_u64()? == 0u64
+                && cs.field("clock_mode")?.as_str()? == "wall"
+                && cs.field("viewport")?.index(0u64)?.as_u64()? == 1920u64
+                && cs.field("viewport")?.index(1u64)?.as_u64()? == 1080u64
+                && approx_eq(cs.field("pos")?.index(0u64)?.as_f64()?, -12.5f64, 0.001f64)
+                && approx_eq(cs.field("angles")?.index(1u64)?.as_f64()?, -15.5f64, 0.001f64)
+                && approx_eq(cs.field("gpu_ms")?.as_f64()?, 2.5f64, 0.001f64)
+                && cs.field("dim")?.as_i64()? == -1i64
+                && cs.field("world_time")?.as_i64()? == 12250i64
+                && cs.field("active_pack")?.as_u64()? == 2u64
+                && !cs.field("quit_requested")?.as_bool()?
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert state_ok
+
+        // GET /tree
+        let r_tree: Vec<u8> = make_req("GET", "/tree", 40003u32, TEST_TOKEN, "", "")
+        let .Some(b_tree) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_tree.view_of()) else {
+            assert false
+            return
+        }
+        let (st_t, _ht, jt) = split_resp(b_tree.view_of())
+        assert st_t == 200u16
+        assert jt.contains("mod:bloodstream/panel")
+
+        // GET /bench
+        let r_bench: Vec<u8> = make_req("GET", "/bench", 40003u32, TEST_TOKEN, "", "")
+        let .Some(b_bench) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bench.view_of()) else {
+            assert false
+            return
+        }
+        let (st_b, _hb, jb) = split_resp(b_bench.view_of())
+        assert st_b == 200u16
+        let cb: std.json.Cursor = std.json.Cursor.new(jb)
+        let bench_ok: bool = try {
+            cb.field("clot_bytes")?.as_u64()? == 98765u64
+                && cb.field("programs_cached")?.as_u64()? == 5u64
+                && cb.field("programs_compiled")?.as_u64()? == 2u64
+                && cb.field("mods")?.index(0u64)?.field("last_us")?.as_u64()? == 42u64
+                && cb.field("mods")?.index(1u64)?.field("enabled")?.as_bool()?
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert bench_ok
+
+        // GET /screenshot without GL -> 503; invalid stage/region -> 400
+        let r_shot: Vec<u8> = make_req("GET", "/screenshot?stage=world&region=0%2C0%2C64%2C64", 40003u32, TEST_TOKEN, "", "")
+        let .Some(b_shot) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_shot.view_of()) else {
+            assert false
+            return
+        }
+        let (st_s, _hsh, jsh) = split_resp(b_shot.view_of())
+        assert st_s == 503u16
+        assert jsh == "{\"error\":\"gpu_unavailable\"}"
+
+        let r_bad_stage: Vec<u8> = make_req("GET", "/screenshot?stage=shadow", 40003u32, TEST_TOKEN, "", "")
+        let .Some(b_bs) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bad_stage.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_bs.view_of()).0 == 400u16
+
+        let r_bad_reg: Vec<u8> = make_req("GET", "/screenshot?region=1,2,0,4", 40003u32, TEST_TOKEN, "", "")
+        let .Some(b_br) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bad_reg.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_br.view_of()).0 == 400u16
+
+        // Immediate POST /wait (frames: 0, existing tree_has, matching state_eq, idle)
+        let r_w0: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"frames\":0}")
+        let .Some(b_w0) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_w0.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_w0.view_of()).2 == "{\"ok\":true,\"frame\":77}"
+
+        let r_wt: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"tree_has\":\"mod:bloodstream/panel\"}")
+        let .Some(b_wt) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_wt.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_wt.view_of()).0 == 200u16
+
+        let r_ws: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"state_eq\":{\"field\":\"active_pack\",\"value\":2}}")
+        let .Some(b_ws) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_ws.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_ws.view_of()).0 == 200u16
+
+        let r_wi: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"idle\":true}")
+        let .Some(b_wi) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_wi.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(b_wi.view_of()).0 == 200u16
+
+        // Wait queue overflow (8 queued, 9th returns 503).
+        let wi: i32 = 0i32
+        while wi < 8i32 {
+            let rw: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"frames\":10,\"timeout_ms\":5000}")
+            assert dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, wi, rw.view_of()) is .None
+            wi += 1i32
+        }
+        let rw9: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"frames\":10,\"timeout_ms\":5000}")
+        let .Some(bw9) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 8i32, rw9.view_of()) else {
+            assert false
+            return
+        }
+        assert split_resp(bw9.view_of()).0 == 503u16
+
+        // Bad wait -> 400, unknown path -> 404, wrong method -> 405, Origin -> 403 exact JSON, Host -> 403 exact JSON.
+        let r_badw: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{}")
+        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_badw.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 400u16
+
+        let r_404: Vec<u8> = make_req("GET", "/nope", 40003u32, TEST_TOKEN, "", "")
+        let (s404, _h404, b404) = split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_404.view_of()).unwrap_or(Vec.new<u8>()).view_of())
+        assert s404 == 404u16
+        assert b404 == "{\"error\":\"not_found\"}"
+
+        let r_405: Vec<u8> = make_req("GET", "/act", 40003u32, TEST_TOKEN, "", "")
+        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_405.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 405u16
+
+        let r_org: Vec<u8> = make_req("GET", "/state", 40003u32, TEST_TOKEN, "Origin: https://evil.com\r\n", "")
+        let (so, _ho, bo) = split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_org.view_of()).unwrap_or(Vec.new<u8>()).view_of())
+        assert so == 403u16
+        assert bo == "{\"error\":\"cross_origin_forbidden\"}"
+
+        let r_eh: [u8] = "GET /state HTTP/1.1\r\nHost: evil.com\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n"
+        let (se, _he, be) = split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_eh).unwrap_or(Vec.new<u8>()).view_of())
+        assert se == 403u16
+        assert be == "{\"error\":\"invalid_host\"}"
+    }
+}
+
+test "live start_server, control.json, loopback HTTP/1.1 round-trip, async wait, and stop_server" {
+    provide {
+        sys.SysC,
+        std.sys.SystemFs,
+        std.sys.SystemRandom,
+        std.sys.SystemClock,
+        std.sys.SystemNet,
+    } {
+        let tmp_dir: str = "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\agent-test"
+        let _pre: bool = remove_tree_ok(tmp_dir)
+
+        // Invalid port hint (> 65535) falls back cleanly to OS-assigned ephemeral port.
+        let srv: AgentServer = start_server(tmp_dir, "1.21.1", 99999u32)
+        assert srv.ready
+        assert srv.port > 0u32 && srv.port <= 65535u32
+        assert srv.pid > 0u32
+        assert is_lower_hex_64(srv.token)
+
+        let cpath: str = control_json_path(tmp_dir)
+        let .Some(ctrl_text) = read_text_opt(cpath) else {
+            assert false
+            stop_server(mut srv)
+            return
+        }
+        let cc: std.json.Cursor = std.json.Cursor.new(ctrl_text)
+        let ctrl_ok: bool = try {
+            cc.field("protocol")?.as_u64()? == 1u64
+                && cc.field("pid")?.as_u64()? > 0u64
+                && cc.field("port")?.as_u64()? == srv.port.to_u64()
+                && cc.field("token")?.as_str()? == srv.token
+                && cc.field("mc_version")?.as_str()? == "1.21.1"
+                && cc.field("started_ns")?.as_u64()? > 0u64
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert ctrl_ok
+
+        let frame: wire.HostFrame = make_frame()
+        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 10u64)
+        let ui_ctx: ui.UiContext = ui.UiContext.new()
+        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+
+        // Idle poll returns 0 immediately.
+        assert poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+
+        // Live TCP GET /state with valid token -> 200.
+        let r_ok: Vec<u8> = make_req("GET", "/state", srv.port, srv.token, "", "")
+        let resp_ok: Vec<u8> = tcp_exchange(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, r_ok.view_of())
+        let (st_ok, hdr_ok, body_ok) = split_resp(resp_ok.view_of())
+        assert st_ok == 200u16
+        assert hdr_ok.contains("Content-Type: application/json")
+        assert body_ok.contains("\"mc_version\":\"1.21.1\"")
+        assert body_ok.contains("\"frame\":10")
+
+        // Live TCP GET /state with wrong token -> 401.
+        let r_401: Vec<u8> = make_req("GET", "/state", srv.port, "deadbeef", "", "")
+        let resp_401: Vec<u8> = tcp_exchange(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, r_401.view_of())
+        assert split_resp(resp_401.view_of()).0 == 401u16
+
+        // Live TCP GET /state with Origin header -> 403.
+        let r_403: Vec<u8> = make_req("GET", "/state", srv.port, srv.token, "Origin: http://evil.local\r\n", "")
+        let resp_403: Vec<u8> = tcp_exchange(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, r_403.view_of())
+        assert split_resp(resp_403.view_of()).0 == 403u16
+
+        // Live TCP async POST /wait {"frames":3} stays parked until frame 13, then returns 200.
+        let wfd: std.os.Fd = try {
+            std.sys.Net.connect(0x7f000001u32, srv.port.to_u16(), .None)?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                stop_server(mut srv)
+                return
+            },
+        }
+        let wreq: Vec<u8> = make_req("POST", "/wait", srv.port, srv.token, "", "{\"frames\":3,\"timeout_ms\":5000}")
+        let _ws: bool = try { std.sys.Net.send(wfd, wreq.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let pt: u32 = 0u32
+        while pt < 200u32 {
+            if poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) > 0u32 { break }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+            pt += 1u32
+        }
+        assert pt < 200u32
+        // Still waiting at frames 11 and 12 (non-blocking!).
+        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 11u64)
+        assert poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 12u64)
+        assert poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+        let avail_before: u64 = try { std.sys.Net.readable(wfd)? } catch { std.sys.IoError { .. } => 0u64 }
+        assert avail_before == 0u64
+        // At frame 13, poll_once resolves and closes the waiting client with 200.
+        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 13u64)
+        let _r13: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+        let wout: std.bytes.Bytes = std.bytes.Bytes.new()
+        let wread: bool = true
+        while wread {
+            let gn: u64 = try { std.sys.Net.recv_upto(wfd, mut wout, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if gn == 0u64 { wread = false }
+        }
+        assert close_sock_ok(move wfd)
+        let (wst, _wh, wb) = split_resp(wout.view_of())
+        assert wst == 200u16
+        assert wb == "{\"ok\":true,\"frame\":13}"
+
+        // Live TCP POST /wait timeout -> 408 {"timeout":true}.
+        let tfd: std.os.Fd = try {
+            std.sys.Net.connect(0x7f000001u32, srv.port.to_u16(), .None)?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                stop_server(mut srv)
+                return
+            },
+        }
+        let treq: Vec<u8> = make_req("POST", "/wait", srv.port, srv.token, "", "{\"frames\":999,\"timeout_ms\":15}")
+        let _ts: bool = try { std.sys.Net.send(tfd, treq.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let tt: u32 = 0u32
+        while tt < 200u32 {
+            if poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) > 0u32 { break }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+            tt += 1u32
+        }
+        std.sys.Clock.sleep(std.time.millis(25i64))
+        let _rt: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+        let tout: std.bytes.Bytes = std.bytes.Bytes.new()
+        let tread: bool = true
+        while tread {
+            let gn: u64 = try { std.sys.Net.recv_upto(tfd, mut tout, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if gn == 0u64 { tread = false }
+        }
+        assert close_sock_ok(move tfd)
+        let (tst, _th, tb) = split_resp(tout.view_of())
+        assert tst == 408u16
+        assert tb == "{\"timeout\":true}"
+
+        // Also exercise msys_http_get_local delivering a request before poll_once drains it.
+        let r_quit: Vec<u8> = make_req("POST", "/act", srv.port, srv.token, "", "{\"type\":\"quit\"}")
+        let lresp: [u8; 64] = [0u8; 64]
+        let _lrc: i32 = sys.SysC.msys_http_get_local(srv.port, r_quit.view_of(), mut lresp, 30u32)
+        let drained: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+        assert drained == 1u32
+        assert srv.quit_requested
+
+        // stop_server closes listener and removes control.json.
+        stop_server(mut srv)
+        assert !srv.ready
+        let still_there: bool = try { std.sys.Fs.exists(cpath)? } catch { std.sys.IoError { .. } => true }
+        assert !still_there
+
+        assert remove_tree_ok(tmp_dir)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_idle_poll_and_trap_check(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    mut gpu_ctx: gpu.GpuPipeline,
+) -> (u32, bool, bool) needs { sys.SysC, std.sys.Clock } {
+    let n: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+    let q0: bool = is_mod_quarantined(srv, 0u32)
+    let t1: bool = record_mod_trap(mut srv, 5u32, 100u64, "m5", "trap")
+    (n, q0, t1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_record_trap_sample(mut tracker: TrapTracker, frame_idx: u64) -> bool {
+    record_trap_sample(mut tracker, 7u32, frame_idx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_auth_check(hdrs: str, tok: str, port: u32) -> u16 {
+    check_auth_headers(hdrs, tok, port)
+}
+
+test "zero-heap-alloc hot idle poll, quarantine check, and trap recording" {
+    provide {
+        sys.SysC,
+        std.sys.SystemFs,
+        std.sys.SystemRandom,
+        std.sys.SystemClock,
+    } {
+        let tmp_dir: str = "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\agent-test-budget"
+        let _pre: bool = remove_tree_ok(tmp_dir)
+
+        let srv: AgentServer = start_server(tmp_dir, "1.21.1", 0u32)
+        assert srv.ready
+        let frame: wire.HostFrame = make_frame()
+        let ui_ctx: ui.UiContext = ui.UiContext.new()
+        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+
+        let (n, q0, t1) = hot_idle_poll_and_trap_check(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+        assert n == 0u32
+        assert !q0
+        assert !t1
+        assert srv.traps.counts[5u64] == 1u32
+
+        let tr: TrapTracker = TrapTracker.new()
+        assert !hot_record_trap_sample(mut tr, 10u64)
+        assert !hot_record_trap_sample(mut tr, 20u64)
+        assert hot_record_trap_sample(mut tr, 30u64)
+
+        let hdrs: str = "Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+        assert hot_auth_check(hdrs, TEST_TOKEN, 41234u32) == 200u16
+
+        stop_server(mut srv)
+        assert remove_tree_ok(tmp_dir)
+    }
+}
+test "edge cases: NaN state floats, escaped Windows reload path, action defaults, and async tree_has wait" {
+    provide {
+        sys.SysC,
+        std.sys.SystemFs,
+        std.sys.SystemRandom,
+        std.sys.SystemClock,
+        std.sys.SystemNet,
+    } {
+        let srv: AgentServer = new_offline("", "1.7.10", TEST_TOKEN, 40004u32)
+        let frame: wire.HostFrame = make_frame()
+        wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, 0.0f32 / 0.0f32)
+        wire.put_f32_le(mut frame.bytes, wire.HF_FPS_EWMA, 1.0f32 / 0.0f32)
+        wire.put_f64_le(mut frame.bytes, wire.HF_CAM_POS, -1.0f64 / 0.0f64)
+        let ui_ctx: ui.UiContext = ui.UiContext.new()
+        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+
+        let rs: Vec<u8> = make_req("GET", "/state", 40004u32, TEST_TOKEN, "", "")
+        let .Some(bs) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, rs.view_of()) else {
+            assert false
+            return
+        }
+        let (st, _hs, js) = split_resp(bs.view_of())
+        assert st == 200u16
+        let cs: std.json.Cursor = std.json.Cursor.new(js)
+        let finite_ok: bool = try {
+            cs.field("dt")?.as_f64()? == 0.0f64
+                && cs.field("fps")?.as_f64()? == 0.0f64
+                && cs.field("pos")?.index(0u64)?.as_f64()? == 0.0f64
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert finite_ok
+
+        // Escaped Windows path in mod_reload, text fallback field, default instant=false, default path="", negative knob.
+        let r1: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"mod_reload\",\"slot\":0,\"path\":\"C:\\\\mods\\\\foo.dll\"}")
+        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r1.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        let r2: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"mod_reload\",\"slot\":1}")
+        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r2.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        let r3: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"pack\",\"index\":5}")
+        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r3.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        let r4: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"knob\",\"name\":\"bias\",\"value\":-0.75}")
+        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r4.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        let r5: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"text\",\"id\":\"box\",\"text\":\"via_text\"}")
+        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r5.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        let r6: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"clock\",\"steps\":2}")
+        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r6.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+
+        let rels: Vec<PendingReload> = take_pending_reloads(mut srv)
+        assert rels.len() == 2u64
+        assert rels[0u64].path == "C:\\mods\\foo.dll"
+        assert rels[1u64].path == ""
+        assert take_pending_pack(mut srv) == .Some((5u32, false))
+        let knobs: Vec<(str, f32)> = take_pending_knobs(mut srv)
+        assert knobs.len() == 1u64
+        assert approx_eq(knobs[0u64].1.to_f64(), -0.75f64, 0.001f64)
+        assert srv.step_budget == 2u32
+
+        ui.begin_frame(mut ui_ctx, 320i32, 240i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        assert ui.input(mut ui_ctx, "box", "", marrow.rect(0.0f32, 0.0f32, 80.0f32, 24.0f32)) == "via_text"
+
+        // Live async tree_has wait resolves when widget appears on a subsequent frame.
+        let tmp_dir: str = "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\agent-test-tree"
+        let _pre: bool = remove_tree_ok(tmp_dir)
+        let live: AgentServer = start_server(tmp_dir, "1.7.10", 0u32)
+        assert live.ready
+        let fd: std.os.Fd = try {
+            std.sys.Net.connect(0x7f000001u32, live.port.to_u16(), .None)?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                stop_server(mut live)
+                return
+            },
+        }
+        let wreq: Vec<u8> = make_req("POST", "/wait", live.port, live.token, "", "{\"tree_has\":\"mod:vitals/hud\",\"timeout_ms\":5000}")
+        let _ws: bool = try { std.sys.Net.send(fd, wreq.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let pt: u32 = 0u32
+        while pt < 200u32 {
+            if poll_once(mut live, mut frame, mut ui_ctx, mut gpu_ctx) > 0u32 { break }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+            pt += 1u32
+        }
+        assert pt < 200u32
+        let avail0: u64 = try { std.sys.Net.readable(fd)? } catch { std.sys.IoError { .. } => 0u64 }
+        assert avail0 == 0u64
+
+        // Emit the awaited widget and advance frame.
+        ui.begin_frame(mut ui_ctx, 320i32, 240i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ui_ctx, "vitals")
+        let _p: bool = ui.panel(mut ui_ctx, "hud", "Vitals", marrow.rect(0.0f32, 0.0f32, 100.0f32, 50.0f32))
+        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 42u64)
+        let _p2: u32 = poll_once(mut live, mut frame, mut ui_ctx, mut gpu_ctx)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let rd: bool = true
+        while rd {
+            let gn: u64 = try { std.sys.Net.recv_upto(fd, mut out, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if gn == 0u64 { rd = false }
+        }
+        assert close_sock_ok(move fd)
+        let (wst, _wh, wb) = split_resp(out.view_of())
+        assert wst == 200u16
+        assert wb == "{\"ok\":true,\"frame\":42}"
+        stop_server(mut live)
+        assert remove_tree_ok(tmp_dir)
+    }
+}

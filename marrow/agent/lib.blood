@@ -1,0 +1,2431 @@
+namespace agent
+
+// Loopback-only, zero-focus-stealing HTTP/1.1 headless control server and
+// 3-in-60 mod trap quarantine engine for Marrow (`triage`).
+//
+// `package.blood` declares `caps: []` so callers (`runtime`, `tests`) supply
+// `sys.SysC`, `std.sys.Fs`, `std.sys.Random`, and `std.sys.Clock`. No helper in
+// this module ever invokes `provide`.
+
+// ---------------------------------------------------------------------------
+// Public Constants & Types
+// ---------------------------------------------------------------------------
+
+/// Wire protocol version published in `control.json` and `GET /state`.
+pub const PROTOCOL_VERSION: u32 = 1u32
+
+/// Maximum number of log entries retained in the in-memory ring buffer.
+pub const MAX_LOGS: u64 = 512u64
+
+/// Maximum number of tracked mod slots (`0..255`).
+pub const MAX_SLOTS: u64 = 256u64
+
+/// Maximum number of concurrent asynchronous `POST /wait` clients.
+pub const MAX_WAITS: u64 = 8u64
+
+/// Maximum raw HTTP request size buffered per poll (matches `MSYS_IPC_BUF_CAP`).
+pub const MAX_REQ_BYTES: u64 = 65536u64
+
+/// Maximum queued HTTP requests drained during a single `poll_once` call.
+pub const MAX_POLLS_PER_FRAME: u32 = 16u32
+
+/// Inclusive frame window over which `TRAP_QUARANTINE_COUNT` traps trigger quarantine.
+pub const TRAP_WINDOW_FRAMES: u64 = 60u64
+
+/// Number of traps within `TRAP_WINDOW_FRAMES` required to quarantine a mod slot.
+pub const TRAP_QUARANTINE_COUNT: u32 = 3u32
+
+/// Default `POST /wait` timeout in milliseconds when omitted by the client.
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5000u64
+
+/// Upper bound on `POST /wait` timeout in milliseconds (10 minutes, prevents ns overflow).
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 600000u64
+
+/// Virtual key action code representing key release in `pending_keys`.
+pub const KEY_ACTION_UP: u8 = 0u8
+
+/// Virtual key action code representing key press in `pending_keys`.
+pub const KEY_ACTION_DOWN: u8 = 1u8
+
+/// Maximum UTF-8 byte length written for any single escaped log string.
+priv const MAX_LOG_STR_BYTES: u64 = 1024u64
+
+/// Simulation clock progression policy exposed to `runtime` and `GET /state`.
+@derive(Copy, Eq)
+pub enum ClockMode {
+    /// Advance frames using real monotonic wall-clock deltas.
+    Wall,
+    /// Advance only while `step_budget > 0`, consuming one step per frame.
+    Step,
+}
+
+/// Predicate kind monitored by an asynchronous `POST /wait` registration.
+@derive(Copy, Eq)
+pub enum WaitKind {
+    /// Complete once `frame_index >= target_frame`.
+    Frames,
+    /// Complete once `ui.find_node_bounds(ui_ctx, target_id)` returns `.Some`.
+    TreeHas,
+    /// Complete once the named `GET /state` scalar equals `expected_val`.
+    StateEq,
+    /// Complete once no pending actions remain queued on `AgentServer`.
+    Idle,
+}
+
+/// Single structured log entry stored inside `AgentServer.logs`.
+pub struct LogEntry {
+    /// Monotonically increasing sequence number starting at `1`.
+    pub seq: u64
+    /// Severity level (`0` = info, `1` = warn, `2` = error/trap).
+    pub level: u8
+    /// Originating mod identifier, or `"runtime"` / `"agent"` for core logs.
+    pub mod_id: str
+    /// Human-readable log message.
+    pub msg: str
+    /// Optional trap diagnostic message captured from a guarded mod call.
+    pub trap_msg: str
+}
+
+/// Per-slot sliding-window trap tracker implementing the 3-in-60 quarantine rule.
+@derive(Eq)
+pub struct TrapTracker {
+    /// Ring of the last three trap frame indices recorded for each slot.
+    pub frames: [[u64; 3]; 256]
+    /// Next ring write position (`0..3`) for each slot.
+    pub head: [u8; 256]
+    /// Number of traps stored in the active window (`0..3`) since boot or quarantine clear.
+    pub seen: [u8; 256]
+    /// Lifetime trap count recorded for each slot.
+    pub counts: [u32; 256]
+    /// `true` while the corresponding slot is quarantined.
+    pub quarantined: [bool; 256]
+    /// Total lifetime trap count across all slots.
+    pub total_traps: u32
+    /// Current number of quarantined slots.
+    pub quarantined_count: u32
+}
+
+/// Queued mod hot-reload instruction emitted by `POST /act` (`type: "mod_reload"`).
+pub struct PendingReload {
+    /// Target mod slot index (`0..255`).
+    pub slot: u32
+    /// Optional path to the rebuilt dynamic library (`""` reloads the existing path).
+    pub path: str
+}
+
+/// Asynchronous `POST /wait` request parked without blocking the render loop.
+pub struct PendingWait {
+    /// Native IPC client slot ID awaiting a response from `msys_ipc_send_resp`.
+    pub client_id: i32
+    /// Predicate evaluated on each `poll_once` call.
+    pub kind: WaitKind
+    /// Target frame index for `WaitKind.Frames`.
+    pub target_frame: u64
+    /// Qualified UI node ID (`TreeHas`) or state field name (`StateEq`).
+    pub target_id: str
+    /// Expected formatted scalar value for `WaitKind.StateEq`.
+    pub expected_val: str
+    /// Monotonic `std.sys.Clock.now()` deadline in nanoseconds (`408` once reached).
+    pub deadline_ns: u64
+    /// `true` while this wait entry is actively waiting on a live client.
+    pub active: bool
+}
+
+/// Parsed virtual action decoded from a `POST /act` JSON payload.
+pub enum AgentAction {
+    /// Virtual key input (`action`: `0` = up, `1` = down, `2` = tap).
+    Key(u32, u8),
+    /// Virtual UI click routed to `ui.inject_click`.
+    Click(str),
+    /// Virtual UI slider update routed to `ui.inject_slider`.
+    Slider(str, f32),
+    /// Virtual UI text input update routed to `ui.inject_text`.
+    Text(str, str),
+    /// Virtual UI toggle (`checked`: `.Some(b)` makes it idempotent against live tree).
+    Toggle(str, Option<bool>),
+    /// Active shader pack selection request (`index`, `instant`).
+    Pack(u32, bool),
+    /// Shader/runtime scalar knob adjustment (`name`, `value`).
+    Knob(str, f32),
+    /// Slash command queued for host `CmdRing` execution.
+    Cmd(str),
+    /// Virtual clock mode and/or step budget update.
+    Clock(Option<ClockMode>, Option<u32>),
+    /// Dynamic mod reload request for `(slot, path)`.
+    ModReload(u32, str),
+    /// Enable/disable toggle for a mod slot `(slot, enabled)`.
+    ModToggle(u32, bool),
+    /// Clean client shutdown request.
+    Quit,
+}
+
+/// Live headless HTTP/1.1 agent server, security context, telemetry, and quarantine state.
+pub struct AgentServer {
+    /// `true` while bound on `127.0.0.1:port` with `control.json` published.
+    pub ready: bool
+    /// Bound loopback TCP port (`0` when offline).
+    pub port: u32
+    /// 64-character lowercase hex 256-bit bearer authentication token.
+    pub token: str
+    /// Minecraft game directory containing `.marrow/control.json`.
+    pub game_dir: str
+    /// Minecraft version string (for example `"1.21.1"`).
+    pub mc_ver: str
+    /// Current operating system process ID (truncated to `u32`).
+    pub pid: u32
+    /// Active clock progression mode (`Wall` or `Step`).
+    pub clock_mode: ClockMode
+    /// Remaining frames to advance while `clock_mode == ClockMode.Step`.
+    pub step_budget: u32
+    /// Measured Marrow bootstrap latency in microseconds.
+    pub boot_us: u64
+    /// Measured `.clot` memory-map latency in microseconds.
+    pub clot_mmap_us: u64
+    /// Count of loaded mods reported by `runtime`.
+    pub mod_count: u32
+    /// Circular ring buffer of structured log entries (bounded to `MAX_LOGS`).
+    pub logs: Vec<LogEntry>
+    /// Sequence number assigned to the next log entry appended (`1`-based).
+    pub next_log_seq: u64
+    /// Per-slot 3-in-60 trap tracking and quarantine table.
+    pub traps: TrapTracker
+    /// Per-slot enabled flag (`false` when toggled off or quarantined).
+    pub mod_enabled: [bool; 256]
+    /// Most recent per-slot execution time in microseconds.
+    pub mod_last_us: [u32; 256]
+    /// Optional registered mod identifiers indexed by slot.
+    pub mod_ids: Vec<str>
+    /// Queued hot-reload commands drained by `runtime`.
+    pub pending_reloads: Vec<PendingReload>
+    /// Queued virtual key events `(glfw_code, action)` drained by `runtime`.
+    pub pending_keys: Vec<(u32, u8)>
+    /// Queued host console commands drained by `runtime`.
+    pub pending_cmds: Vec<str>
+    /// `true` once `POST /act` `{"type":"quit"}` has been accepted.
+    pub quit_requested: bool
+    /// Asynchronous `POST /wait` slots (at most `MAX_WAITS` active concurrently).
+    pub waits: Vec<PendingWait>
+    /// Pre-allocated scratch buffer reused across `msys_ipc_poll_req` calls (zero idle allocs).
+    pub req_buf: Vec<u8>
+    /// Exponentially weighted moving average FPS reported on `/state` and `/bench`.
+    pub fps_ewma: f32
+    /// Most recent GPU pass duration in nanoseconds.
+    pub last_gpu_ns: u64
+    /// Most recent full frame time in milliseconds.
+    pub last_frame_ms: f32
+    /// Currently active shader pack index.
+    pub active_pack: u32
+    /// Size of the mapped `.clot` archive in bytes.
+    pub clot_bytes: u64
+    /// Queued shader pack switch index (`-1` when no switch is pending).
+    pub pending_pack: i32
+    /// `true` when the queued shader pack switch should bypass transitions.
+    pub pending_pack_instant: bool
+    /// Queued scalar knob updates `(name, value)` drained by `runtime`.
+    pub pending_knobs: Vec<(str, f32)>
+    /// Queued mod slot enable/disable updates `(slot, enabled)` drained by `runtime`.
+    pub pending_toggles: Vec<(u32, bool)>
+    /// Index of the oldest entry in `logs` once `logs.len() == MAX_LOGS`.
+    priv log_head: u64
+    /// Number of entries in `waits` with `active == true` (fast zero-alloc idle check).
+    priv active_wait_count: u32
+    /// Scratch 4-byte buffer receiving the little-endian client slot ID from `msys_ipc_poll_req`.
+    priv cid_buf: [u8; 4]
+}
+
+// ---------------------------------------------------------------------------
+// Internal Formatting, Parsing & Path Helpers
+// ---------------------------------------------------------------------------
+
+/// Internal security check result codes for `inspect_auth_headers`.
+priv const AUTH_OK: u8 = 0u8
+priv const AUTH_UNAUTHORIZED: u8 = 1u8
+priv const AUTH_CROSS_ORIGIN: u8 = 2u8
+priv const AUTH_INVALID_HOST: u8 = 3u8
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    let v: u8 = nib & 0x0Fu8
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn eq_ascii_icase(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn eq_str_bytes(s: str, b: [u8]) -> bool {
+    let sb: [u8] = s
+    eq_bytes(sb, b)
+}
+
+priv fn eq_str_bytes_icase(s: str, b: [u8]) -> bool {
+    let sb: [u8] = s
+    eq_ascii_icase(sb, b)
+}
+
+priv fn starts_with_bytes(hay: [u8], prefix: [u8]) -> bool {
+    if hay.len() < prefix.len() {
+        return false
+    }
+    eq_bytes(hay[0u64..prefix.len()], prefix)
+}
+
+priv fn trim_ows(s: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi: u64 = s.len()
+    while lo < hi && (s[lo] == 32u8 || s[lo] == 9u8) {
+        lo += 1u64
+    }
+    while hi > lo && (s[hi - 1u64] == 32u8 || s[hi - 1u64] == 9u8) {
+        hi -= 1u64
+    }
+    s[lo..hi]
+}
+
+priv fn finish_utf8(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+priv fn utf8_floor(raw: [u8], max_len: u64) -> u64 {
+    if raw.len() <= max_len {
+        return raw.len()
+    }
+    let end: u64 = max_len
+    while end > 0u64 && (raw[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str, max_len: u64) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    let limit: u64 = utf8_floor(raw, max_len)
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = raw[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn push_dec_u64(mut out: std.bytes.Bytes, val: u64) {
+    if val == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v: u64 = val
+    while v > 0u64 {
+        buf[n] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(buf[n])
+    }
+}
+
+priv fn push_dec_i64(mut out: std.bytes.Bytes, val: i64) {
+    if val < 0i64 {
+        out.push_byte('-')
+        let mag: u64 = if val == (-9223372036854775807i64 - 1i64) {
+            9223372036854775808u64
+        } else {
+            (0i64 - val).to_u64()
+        }
+        push_dec_u64(mut out, mag)
+    } else {
+        push_dec_u64(mut out, val.to_u64())
+    }
+}
+
+priv fn push_fixed_f64(mut out: std.bytes.Bytes, val: f64) {
+    if !std.f64.is_finite(val) || val == 0.0f64 {
+        out.push_byte('0')
+        return
+    }
+    let neg: bool = val < 0.0f64
+    let mag: f64 = if neg { 0.0f64 - val } else { val }
+    if mag >= 1.0e15f64 {
+        if neg {
+            out.push_byte('-')
+        }
+        out.push_str("1000000000000000")
+        return
+    }
+    let whole: u64 = std.f64.floor(mag).to_u64()
+    let rem: f64 = mag - whole.to_f64()
+    let frac: u64 = std.f64.floor(rem * 10000.0f64 + 0.5f64).to_u64()
+    if frac >= 10000u64 {
+        whole += 1u64
+        frac = 0u64
+    }
+    if whole == 0u64 && frac == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    if neg {
+        out.push_byte('-')
+    }
+    push_dec_u64(mut out, whole)
+    if frac > 0u64 {
+        out.push_byte('.')
+        let d0: u8 = (48u64 + (frac / 1000u64)).to_u8()
+        let d1: u8 = (48u64 + ((frac / 100u64) % 10u64)).to_u8()
+        let d2: u8 = (48u64 + ((frac / 10u64) % 10u64)).to_u8()
+        let d3: u8 = (48u64 + (frac % 10u64)).to_u8()
+        out.push_byte(d0)
+        if d3 != '0' || d2 != '0' || d1 != '0' {
+            out.push_byte(d1)
+        }
+        if d3 != '0' || d2 != '0' {
+            out.push_byte(d2)
+        }
+        if d3 != '0' {
+            out.push_byte(d3)
+        }
+    }
+}
+
+priv fn push_fixed_f32(mut out: std.bytes.Bytes, val: f32) {
+    if !std.f32.is_finite(val) {
+        out.push_byte('0')
+        return
+    }
+    push_fixed_f64(mut out, val.to_f64())
+}
+
+priv fn parse_u64_ascii(s: [u8]) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_i32_nonneg_ascii(s: [u8]) -> Option<i32> {
+    let .Some(v) = parse_u64_ascii(s) else {
+        return .None
+    }
+    if v > 2147483647u64 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+priv fn join_path(a: str, b: str) -> str {
+    if a.len() == 0u64 {
+        return b.clone()
+    }
+    let ab: [u8] = a
+    let end: u64 = ab.len()
+    while end > 0u64 && (ab[end - 1u64] == '/' || ab[end - 1u64] == '\\') {
+        end -= 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end + 1u64 + b.len())
+    if end > 0u64 {
+        out.push_bytes(ab[0u64..end])
+    } else {
+        out.push_byte(ab[0u64])
+        out.push_str(b)
+        return finish_utf8(out)
+    }
+    out.push_byte('/')
+    out.push_str(b)
+    finish_utf8(out)
+}
+
+/// Returns the canonical `<game_dir>/.marrow` directory path.
+pub fn marrow_dir_path(game_dir: str) -> str {
+    join_path(game_dir, ".marrow")
+}
+
+/// Returns the canonical `<game_dir>/.marrow/control.json` file path.
+pub fn control_json_path(game_dir: str) -> str {
+    join_path(marrow_dir_path(game_dir), "control.json")
+}
+
+priv fn encode_hex_lower(raw: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        out.push_byte(hex_digit_lower(b >> 4u8))
+        out.push_byte(hex_digit_lower(b & 0x0Fu8))
+        i += 1u64
+    }
+    finish_utf8(out)
+}
+
+priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_control_atomic(dir: str, path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let mk_ok: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mk_ok {
+        return false
+    }
+    // Prefer an exclusive sibling temp file created with POSIX mode 0600 (`384`).
+    let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed("control.json")
+    let tmp_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 48u64)
+    tmp_b.push_str(path)
+    tmp_b.push_str(".tmp.")
+    push_dec_i64(mut tmp_b, seed_pid.to_i64())
+    tmp_b.push_byte('.')
+    push_dec_u64(mut tmp_b, seed_nonce)
+    let tmp_path: str = finish_utf8(tmp_b)
+    let staged_ok: bool = try {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(tmp_path),
+            std.sys.OpenHow.CreateNew,
+            384u32,
+        )?
+        let wrote: bool = try {
+            std.sys.Fs.write_all(fd, data)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let closed: bool = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote || !closed {
+            let _cleaned: bool = try_remove_file(tmp_path)
+            false
+        } else {
+            try {
+                std.sys.Fs.rename(tmp_path, path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    let _cleaned: bool = try_remove_file(tmp_path)
+                    false
+                },
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if staged_ok {
+        return true
+    }
+    // Fallback to `std.sys.Fs.write_atomic` (for example on virtual/in-memory filesystems).
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10u8 + (b - 'a'))
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10u8 + (b - 'A'))
+    } else {
+        .None
+    }
+}
+
+priv fn url_decode_query(raw: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '%' && i + 2u64 < raw.len() {
+            match hex_val(raw[i + 1u64]) {
+                .Some(hi) => match hex_val(raw[i + 2u64]) {
+                    .Some(lo) => {
+                        out.push_byte((hi << 4u8) | lo)
+                        i += 3u64
+                        continue
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+        out.push_byte(if b == '+' { 32u8 } else { b })
+        i += 1u64
+    }
+    out
+}
+
+/// Looks up the first query parameter matching `key` inside `query` (without leading `'?'`).
+/// Returns the raw (still percent-encoded) value slice when present.
+pub fn find_query_param(query: str, key: str) -> Option<str> {
+    let qb: [u8] = query
+    let kb: [u8] = key
+    match find_query_param_bytes(qb, kb) {
+        .Some(v) => .Some(std.text.from_utf8_lossy(v)),
+        .None => .None,
+    }
+}
+
+priv fn find_query_param_bytes(qb: [u8], kb: [u8]) -> Option<[u8]> {
+    let n: u64 = qb.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = pos
+        while end < n && qb[end] != '&' {
+            end += 1u64
+        }
+        let seg: [u8] = qb[pos..end]
+        let eq_pos: u64 = 0u64
+        while eq_pos < seg.len() && seg[eq_pos] != '=' {
+            eq_pos += 1u64
+        }
+        if eq_bytes(seg[0u64..eq_pos], kb) {
+            if eq_pos < seg.len() {
+                return .Some(seg[(eq_pos + 1u64)..seg.len()])
+            }
+            return .Some(seg[seg.len()..seg.len()])
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    .None
+}
+
+/// Parses a `region` query value of the form `"x,y,w,h"` (accepting `%2C` commas) into
+/// non-negative `(x, y)` and strictly positive `(w, h)` pixel coordinates.
+pub fn parse_region_param(raw: str) -> Option<(i32, i32, i32, i32)> {
+    let rb: [u8] = raw
+    let dec: std.bytes.Bytes = url_decode_query(rb)
+    let s: [u8] = dec.view_of()
+    let parts: [i32; 4] = [0i32; 4]
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let n: u64 = s.len()
+    while pos <= n && count < 4u64 {
+        let end: u64 = pos
+        while end < n && s[end] != ',' {
+            end += 1u64
+        }
+        let .Some(v) = parse_i32_nonneg_ascii(s[pos..end]) else {
+            return .None
+        }
+        parts[count] = v
+        count += 1u64
+        if end == n {
+            pos = n + 1u64
+            break
+        }
+        pos = end + 1u64
+    }
+    if count != 4u64 || pos <= n {
+        return .None
+    }
+    if parts[2u64] <= 0i32 || parts[3u64] <= 0i32 {
+        return .None
+    }
+    .Some((parts[0u64], parts[1u64], parts[2u64], parts[3u64]))
+}
+
+/// Maps a DOM/web or shorthand key name (for example `"KeyB"`, `"Escape"`, `"F6"`, `"Space"`)
+/// to its standard GLFW key code.
+pub fn parse_key_name(name: str) -> Option<u32> {
+    let b: [u8] = name
+    if b.len() == 1u64 {
+        let c: u8 = b[0u64]
+        if c >= 'a' && c <= 'z' {
+            return .Some((c - 32u8).to_u32())
+        }
+        if c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == ' ' {
+            return .Some(c.to_u32())
+        }
+    }
+    if b.len() == 4u64 && b[0u64] == 'K' && b[1u64] == 'e' && b[2u64] == 'y' {
+        let c: u8 = b[3u64]
+        if c >= 'A' && c <= 'Z' {
+            return .Some(c.to_u32())
+        }
+        if c >= 'a' && c <= 'z' {
+            return .Some((c - 32u8).to_u32())
+        }
+    }
+    if b.len() == 6u64
+        && b[0u64] == 'D' && b[1u64] == 'i' && b[2u64] == 'g'
+        && b[3u64] == 'i' && b[4u64] == 't'
+    {
+        let c: u8 = b[5u64]
+        if c >= '0' && c <= '9' {
+            return .Some(c.to_u32())
+        }
+    }
+    if b.len() >= 2u64 && b.len() <= 3u64 && (b[0u64] == 'F' || b[0u64] == 'f') {
+        match parse_u64_ascii(b[1u64..b.len()]) {
+            .Some(fn_num) => {
+                if fn_num >= 1u64 && fn_num <= 12u64 {
+                    return .Some((289u64 + fn_num).to_u32())
+                }
+            },
+            .None => (),
+        }
+    }
+    if name == "Space" { return .Some(32u32) }
+    if name == "Escape" || name == "Esc" { return .Some(256u32) }
+    if name == "Enter" || name == "Return" { return .Some(257u32) }
+    if name == "Tab" { return .Some(258u32) }
+    if name == "Backspace" { return .Some(259u32) }
+    if name == "Insert" { return .Some(260u32) }
+    if name == "Delete" { return .Some(261u32) }
+    if name == "ArrowRight" || name == "Right" { return .Some(262u32) }
+    if name == "ArrowLeft" || name == "Left" { return .Some(263u32) }
+    if name == "ArrowDown" || name == "Down" { return .Some(264u32) }
+    if name == "ArrowUp" || name == "Up" { return .Some(265u32) }
+    if name == "PageUp" { return .Some(266u32) }
+    if name == "PageDown" { return .Some(267u32) }
+    if name == "Home" { return .Some(268u32) }
+    if name == "End" { return .Some(269u32) }
+    if name == "ShiftLeft" || name == "LeftShift" { return .Some(340u32) }
+    if name == "ControlLeft" || name == "LeftControl" { return .Some(341u32) }
+    if name == "AltLeft" || name == "LeftAlt" { return .Some(342u32) }
+    if name == "SuperLeft" || name == "MetaLeft" { return .Some(343u32) }
+    if name == "ShiftRight" || name == "RightShift" { return .Some(344u32) }
+    if name == "ControlRight" || name == "RightControl" { return .Some(345u32) }
+    if name == "AltRight" || name == "RightAlt" { return .Some(346u32) }
+    if name == "SuperRight" || name == "MetaRight" { return .Some(347u32) }
+    if name == "Minus" { return .Some(45u32) }
+    if name == "Equal" { return .Some(61u32) }
+    if name == "BracketLeft" { return .Some(91u32) }
+    if name == "BracketRight" { return .Some(93u32) }
+    if name == "Backslash" { return .Some(92u32) }
+    if name == "Semicolon" { return .Some(59u32) }
+    if name == "Quote" { return .Some(39u32) }
+    if name == "Backquote" { return .Some(96u32) }
+    if name == "Comma" { return .Some(44u32) }
+    if name == "Period" { return .Some(46u32) }
+    if name == "Slash" { return .Some(47u32) }
+    .None
+}
+
+priv fn clock_mode_name(mode: ClockMode) -> str {
+    match mode {
+        .Wall => "wall",
+        .Step => "step",
+    }
+}
+
+priv fn clock_mode_code(mode: ClockMode) -> u32 {
+    match mode {
+        .Wall => wire.CLOCK_MODE_WALL,
+        .Step => wire.CLOCK_MODE_STEP,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle & State Hooks
+// ---------------------------------------------------------------------------
+
+/// Creates an empty, zeroed `TrapTracker` with no recorded traps or quarantines.
+pub fn TrapTracker.new() -> TrapTracker {
+    TrapTracker {
+        frames: [[0u64; 3]; 256],
+        head: [0u8; 256],
+        seen: [0u8; 256],
+        counts: [0u32; 256],
+        quarantined: [false; 256],
+        total_traps: 0u32,
+        quarantined_count: 0u32,
+    }
+}
+
+/// Constructs an initialized, unbound `AgentServer` (no socket opened, no file written).
+/// Pre-allocates `req_buf`, `logs`, and `waits` so steady-state idle polling allocates zero bytes.
+pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentServer {
+    AgentServer {
+        ready: false,
+        port: port,
+        token: token.clone(),
+        game_dir: game_dir.clone(),
+        mc_ver: mc_ver.clone(),
+        pid: 0u32,
+        clock_mode: .Wall,
+        step_budget: 0u32,
+        boot_us: 0u64,
+        clot_mmap_us: 0u64,
+        mod_count: 0u32,
+        logs: Vec.with_capacity<LogEntry>(MAX_LOGS),
+        next_log_seq: 1u64,
+        traps: TrapTracker.new(),
+        mod_enabled: [true; 256],
+        mod_last_us: [0u32; 256],
+        mod_ids: Vec.new<str>(),
+        pending_reloads: Vec.new<PendingReload>(),
+        pending_keys: Vec.new<(u32, u8)>(),
+        pending_cmds: Vec.new<str>(),
+        quit_requested: false,
+        waits: Vec.with_capacity<PendingWait>(MAX_WAITS),
+        req_buf: Vec.filled<u8>(MAX_REQ_BYTES, 0u8),
+        fps_ewma: 0.0f32,
+        last_gpu_ns: 0u64,
+        last_frame_ms: 0.0f32,
+        active_pack: 0u32,
+        clot_bytes: 0u64,
+        pending_pack: -1i32,
+        pending_pack_instant: false,
+        pending_knobs: Vec.new<(str, f32)>(),
+        pending_toggles: Vec.new<(u32, bool)>(),
+        log_head: 0u64,
+        active_wait_count: 0u32,
+        cid_buf: [0u8; 4],
+    }
+}
+
+/// Generates a 256-bit CSPRNG bearer token, binds the loopback HTTP/1.1 listener on
+/// `127.0.0.1:port_hint` (falling back to an OS-assigned ephemeral port when `port_hint != 0`
+/// cannot bind), and atomically writes `<game_dir>/.marrow/control.json`.
+///
+/// Fails closed with `ready == false` if CSPRNG generation, socket binding, or writing
+/// `control.json` fails.
+pub fn start_server(
+    game_dir: str,
+    mc_ver: str,
+    port_hint: u32,
+) -> AgentServer needs { sys.SysC, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let rand_bytes: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => return new_offline(game_dir, mc_ver, "", 0u32),
+    }
+    if rand_bytes.len() != 32u64 {
+        return new_offline(game_dir, mc_ver, "", 0u32)
+    }
+    let token: str = encode_hex_lower(rand_bytes.view_of())
+
+    let bound: i32 = sys.SysC.msys_ipc_listen(port_hint)
+    if bound <= 0i32 && port_hint != 0u32 {
+        bound = sys.SysC.msys_ipc_listen(0u32)
+    }
+    if bound <= 0i32 || bound > 65535i32 {
+        sys.SysC.msys_ipc_close()
+        return new_offline(game_dir, mc_ver, "", 0u32)
+    }
+    let port: u32 = bound.to_u32()
+    let pid_u64: u64 = sys.SysC.msys_pid()
+    let started_ns: u64 = std.sys.Clock.now()
+
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + mc_ver.len())
+    body.push_str("{\"protocol\":")
+    push_dec_u64(mut body, PROTOCOL_VERSION.to_u64())
+    body.push_str(",\"pid\":")
+    push_dec_u64(mut body, pid_u64)
+    body.push_str(",\"port\":")
+    push_dec_u64(mut body, port.to_u64())
+    body.push_str(",\"token\":")
+    push_json_str(mut body, token, 128u64)
+    body.push_str(",\"mc_version\":")
+    push_json_str(mut body, mc_ver, 128u64)
+    body.push_str(",\"started_ns\":")
+    push_dec_u64(mut body, started_ns)
+    body.push_byte('}')
+
+    let dir: str = marrow_dir_path(game_dir)
+    let path: str = control_json_path(game_dir)
+    if !write_control_atomic(dir, path, body.view_of()) {
+        sys.SysC.msys_ipc_close()
+        return new_offline(game_dir, mc_ver, "", 0u32)
+    }
+
+    let srv: AgentServer = new_offline(game_dir, mc_ver, token, port)
+    srv.ready = true
+    srv.pid = (pid_u64 & 0xFFFFFFFFu64).to_u32()
+    srv
+}
+
+/// Closes the loopback IPC listener (and all parked clients), removes `control.json`,
+/// and clears active wait entries. Safe to call on an already-stopped server.
+pub fn stop_server(mut srv: AgentServer) needs { sys.SysC, std.sys.Fs } {
+    if srv.ready {
+        sys.SysC.msys_ipc_close()
+    }
+    srv.ready = false
+    srv.port = 0u32
+    srv.waits.clear()
+    srv.active_wait_count = 0u32
+    if srv.game_dir.len() > 0u64 {
+        let path: str = control_json_path(srv.game_dir)
+        let _removed: bool = try_remove_file(path)
+    }
+}
+
+/// Records bootstrap timing, `.clot` size, and loaded mod count reported on `/state` and `/bench`.
+pub fn set_boot_metrics(
+    mut srv: AgentServer,
+    boot_us: u64,
+    clot_mmap_us: u64,
+    clot_bytes: u64,
+    mod_count: u32,
+) {
+    srv.boot_us = boot_us
+    srv.clot_mmap_us = clot_mmap_us
+    srv.clot_bytes = clot_bytes
+    srv.mod_count = if mod_count.to_u64() > MAX_SLOTS { MAX_SLOTS.to_u32() } else { mod_count }
+}
+
+/// Appends a structured log entry to the bounded `MAX_LOGS` (512) circular ring buffer.
+pub fn record_log(mut srv: AgentServer, level: u8, mod_id: str, msg: str, trap_msg: str) {
+    let entry: LogEntry = LogEntry {
+        seq: srv.next_log_seq,
+        level: level,
+        mod_id: mod_id.clone(),
+        msg: msg.clone(),
+        trap_msg: trap_msg.clone(),
+    }
+    srv.next_log_seq += 1u64
+    if srv.logs.len() < MAX_LOGS {
+        srv.logs.push(move entry)
+    } else {
+        srv.logs[srv.log_head] = move entry
+        srv.log_head = (srv.log_head + 1u64) % MAX_LOGS
+    }
+}
+
+/// Records a mod trap on `slot` at `frame_idx` without logging. Returns `true` when `slot`
+/// newly transitions into quarantine (3 traps within `TRAP_WINDOW_FRAMES` inclusive).
+pub fn record_trap_sample(mut tracker: TrapTracker, slot: u32, frame_idx: u64) -> bool {
+    let s: u64 = slot.to_u64()
+    if s >= MAX_SLOTS {
+        return false
+    }
+    if tracker.counts[s] < 0xFFFFFFFFu32 {
+        tracker.counts[s] += 1u32
+    }
+    if tracker.total_traps < 0xFFFFFFFFu32 {
+        tracker.total_traps += 1u32
+    }
+    if tracker.quarantined[s] {
+        return false
+    }
+    let h: u64 = tracker.head[s].to_u64()
+    tracker.frames[s][h] = frame_idx
+    let next_h: u64 = (h + 1u64) % 3u64
+    tracker.head[s] = next_h.to_u8()
+    if tracker.seen[s] < 3u8 {
+        tracker.seen[s] += 1u8
+    }
+    if tracker.seen[s] >= 3u8 {
+        // After writing `h` and advancing `next_h`, `next_h` points to the oldest of the 3 traps.
+        let oldest: u64 = tracker.frames[s][next_h]
+        if frame_idx >= oldest && (frame_idx - oldest) <= TRAP_WINDOW_FRAMES {
+            tracker.quarantined[s] = true
+            tracker.quarantined_count += 1u32
+            return true
+        }
+    }
+    false
+}
+
+/// Records a trap for `slot` at `frame_idx`. When 3 traps occur within `TRAP_WINDOW_FRAMES`
+/// (60) frames, marks `slot` quarantined, sets `mod_enabled[slot] = false`, increments
+/// `quarantined_count`, emits a level-2 log entry, and returns `true`.
+///
+/// Returns `true` immediately when `slot` is already quarantined without double-counting
+/// `quarantined_count`, and returns `false` for out-of-range slots (`>= MAX_SLOTS`).
+pub fn record_mod_trap(
+    mut srv: AgentServer,
+    slot: u32,
+    frame_idx: u64,
+    mod_id: str,
+    trap_msg: str,
+) -> bool {
+    let s: u64 = slot.to_u64()
+    if s >= MAX_SLOTS {
+        return false
+    }
+    let was_q: bool = srv.traps.quarantined[s]
+    let newly_q: bool = record_trap_sample(mut srv.traps, slot, frame_idx)
+    if newly_q {
+        srv.mod_enabled[s] = false
+        record_log(mut srv, 2u8, mod_id, "mod quarantined after 3 traps in 60 frames", trap_msg)
+        return true
+    }
+    was_q
+}
+
+/// Clears the quarantine flag and recent 3-trap window for `slot` (for example after a
+/// successful hot reload) and decrements `quarantined_count` when it was quarantined.
+pub fn clear_mod_quarantine(mut srv: AgentServer, slot: u32) {
+    let s: u64 = slot.to_u64()
+    if s >= MAX_SLOTS {
+        return
+    }
+    if srv.traps.quarantined[s] {
+        srv.traps.quarantined[s] = false
+        if srv.traps.quarantined_count > 0u32 {
+            srv.traps.quarantined_count -= 1u32
+        }
+    }
+    srv.traps.frames[s] = [0u64, 0u64, 0u64]
+    srv.traps.head[s] = 0u8
+    srv.traps.seen[s] = 0u8
+    srv.mod_enabled[s] = true
+}
+
+/// Returns `true` when `slot` is in range and currently quarantined.
+pub fn is_mod_quarantined(srv: AgentServer, slot: u32) -> bool {
+    let s: u64 = slot.to_u64()
+    if s >= MAX_SLOTS {
+        return false
+    }
+    srv.traps.quarantined[s]
+}
+
+/// Drains and returns all queued `PendingReload` requests.
+pub fn take_pending_reloads(mut srv: AgentServer) -> Vec<PendingReload> {
+    let out: Vec<PendingReload> = move srv.pending_reloads
+    srv.pending_reloads = Vec.new<PendingReload>()
+    out
+}
+
+/// Drains and returns all queued `(slot, enabled)` mod toggle requests.
+pub fn take_pending_toggles(mut srv: AgentServer) -> Vec<(u32, bool)> {
+    let out: Vec<(u32, bool)> = move srv.pending_toggles
+    srv.pending_toggles = Vec.new<(u32, bool)>()
+    out
+}
+
+/// Drains and returns all queued virtual `(glfw_code, action)` key events.
+pub fn take_pending_keys(mut srv: AgentServer) -> Vec<(u32, u8)> {
+    let out: Vec<(u32, u8)> = move srv.pending_keys
+    srv.pending_keys = Vec.new<(u32, u8)>()
+    out
+}
+
+/// Drains and returns all queued host console command strings.
+pub fn take_pending_cmds(mut srv: AgentServer) -> Vec<str> {
+    let out: Vec<str> = move srv.pending_cmds
+    srv.pending_cmds = Vec.new<str>()
+    out
+}
+
+/// Drains and returns all queued `(name, value)` scalar knob updates.
+pub fn take_pending_knobs(mut srv: AgentServer) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = move srv.pending_knobs
+    srv.pending_knobs = Vec.new<(str, f32)>()
+    out
+}
+
+/// Consumes any pending shader pack switch, returning `.Some((index, instant))` or `.None`.
+pub fn take_pending_pack(mut srv: AgentServer) -> Option<(u32, bool)> {
+    if srv.pending_pack < 0i32 {
+        return .None
+    }
+    let idx: u32 = srv.pending_pack.to_u32()
+    let inst: bool = srv.pending_pack_instant
+    srv.pending_pack = -1i32
+    srv.pending_pack_instant = false
+    .Some((idx, inst))
+}
+
+// ---------------------------------------------------------------------------
+// Strict HTTP/1.1 Security Firewall
+// ---------------------------------------------------------------------------
+
+priv fn host_matches_loopback(val: [u8], port: u32) -> bool {
+    if port == 0u32 || port > 65535u32 {
+        return false
+    }
+    // Format `port` into a tiny stack buffer (1..5 ASCII digits, zero allocations).
+    let pbuf: [u8; 5] = [0u8; 5]
+    let plen: u64 = 0u64
+    let pv: u32 = port
+    let rev: [u8; 5] = [0u8; 5]
+    while pv > 0u32 {
+        rev[plen] = (48u32 + (pv % 10u32)).to_u8()
+        pv = pv / 10u32
+        plen += 1u64
+    }
+    let k: u64 = 0u64
+    while k < plen {
+        pbuf[k] = rev[plen - 1u64 - k]
+        k += 1u64
+    }
+    let port_slice: [u8] = pbuf[0u64..plen]
+    let p_ip: [u8] = "127.0.0.1:"
+    if val.len() == p_ip.len() + plen
+        && eq_bytes(val[0u64..p_ip.len()], p_ip)
+        && eq_bytes(val[p_ip.len()..val.len()], port_slice)
+    {
+        return true
+    }
+    let p_lh: [u8] = "localhost:"
+    if val.len() == p_lh.len() + plen
+        && eq_ascii_icase(val[0u64..p_lh.len()], p_lh)
+        && eq_bytes(val[p_lh.len()..val.len()], port_slice)
+    {
+        return true
+    }
+    false
+}
+
+priv fn line_looks_like_request_line(line: [u8]) -> bool {
+    let needle: [u8] = " HTTP/"
+    if line.len() < needle.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + needle.len() <= line.len() {
+        if eq_bytes(line[i..(i + needle.len())], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn inspect_auth_headers(raw_headers: [u8], expected_token: [u8], port: u32) -> u8 {
+    let n: u64 = raw_headers.len()
+    let pos: u64 = 0u64
+    let host_count: u32 = 0u32
+    let host_ok: bool = false
+    let auth_count: u32 = 0u32
+    let auth_ok: bool = false
+    let line_idx: u64 = 0u64
+    let bearer_prefix: [u8] = "Bearer "
+
+    while pos < n {
+        let end: u64 = pos
+        while end < n && raw_headers[end] != 10u8 && raw_headers[end] != 13u8 {
+            end += 1u64
+        }
+        let line: [u8] = raw_headers[pos..end]
+        // Advance past `\r\n`, `\n`, or `\r`.
+        if end < n && raw_headers[end] == 13u8 && end + 1u64 < n && raw_headers[end + 1u64] == 10u8 {
+            pos = end + 2u64
+        } else if end < n {
+            pos = end + 1u64
+        } else {
+            pos = n
+        }
+        if line.len() == 0u64 {
+            // Blank line terminates the HTTP header block; stop so body lines are not scanned.
+            break
+        }
+        let colon: u64 = 0u64
+        while colon < line.len() && line[colon] != ':' {
+            colon += 1u64
+        }
+        if colon == line.len() {
+            if line_idx == 0u64 && line_looks_like_request_line(line) {
+                line_idx += 1u64
+                continue
+            }
+            return AUTH_INVALID_HOST
+        }
+        let name: [u8] = line[0u64..colon]
+        // Reject whitespace inside/after header name (RFC 9112 smuggling protection).
+        let wi: u64 = 0u64
+        while wi < name.len() {
+            if name[wi] == 32u8 || name[wi] == 9u8 {
+                return AUTH_INVALID_HOST
+            }
+            wi += 1u64
+        }
+        let val: [u8] = trim_ows(line[(colon + 1u64)..line.len()])
+
+        if eq_str_bytes_icase("origin", name) || eq_str_bytes_icase("sec-fetch-site", name) {
+            return AUTH_CROSS_ORIGIN
+        }
+        if eq_str_bytes_icase("host", name) {
+            host_count += 1u32
+            host_ok = host_matches_loopback(val, port)
+        } else if eq_str_bytes_icase("authorization", name) {
+            auth_count += 1u32
+            if expected_token.len() > 0u64 && starts_with_bytes(val, bearer_prefix) {
+                let supplied: [u8] = val[bearer_prefix.len()..val.len()]
+                auth_ok = std.crypto.ct_eq(supplied, expected_token)
+            } else {
+                auth_ok = false
+            }
+        }
+        line_idx += 1u64
+    }
+
+    if host_count != 1u32 || !host_ok {
+        return AUTH_INVALID_HOST
+    }
+    if expected_token.len() == 0u64 || auth_count != 1u32 || !auth_ok {
+        return AUTH_UNAUTHORIZED
+    }
+    AUTH_OK
+}
+
+/// Validates HTTP/1.1 request headers against Marrow's loopback security firewall.
+///
+/// - Rejects any `Origin` or `Sec-Fetch-Site` header (case-insensitive) with `403`.
+/// - Requires exactly one `Host` header equal to `127.0.0.1:<port>` or `localhost:<port>`,
+///   returning `403` otherwise.
+/// - Requires exactly one `Authorization: Bearer <token>` header matching `expected_token`
+///   via constant-time comparison (`std.crypto.ct_eq`), returning `401` otherwise.
+/// - Returns `200` when all checks pass.
+pub fn check_auth_headers(raw_headers: str, expected_token: str, port: u32) -> u16 {
+    let hb: [u8] = raw_headers
+    let tb: [u8] = expected_token
+    let code: u8 = inspect_auth_headers(hb, tb, port)
+    if code == AUTH_OK {
+        200u16
+    } else if code == AUTH_UNAUTHORIZED {
+        401u16
+    } else {
+        403u16
+    }
+}
+
+/// Alias matching the security firewall contract for inspecting raw request header text.
+pub fn validate_request_headers(raw_headers: str, expected_token: str, port: u32) -> u16 {
+    check_auth_headers(raw_headers, expected_token, port)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Framing & JSON Action Parsing
+// ---------------------------------------------------------------------------
+
+priv fn status_reason(code: u16) -> str {
+    if code == 200u16 { return "OK" }
+    if code == 400u16 { return "Bad Request" }
+    if code == 401u16 { return "Unauthorized" }
+    if code == 403u16 { return "Forbidden" }
+    if code == 404u16 { return "Not Found" }
+    if code == 405u16 { return "Method Not Allowed" }
+    if code == 408u16 { return "Request Timeout" }
+    if code == 503u16 { return "Service Unavailable" }
+    "Error"
+}
+
+priv fn build_http_response(code: u16, content_type: str, body: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + content_type.len() + body.len())
+    out.push_str("HTTP/1.1 ")
+    push_dec_u64(mut out, code.to_u64())
+    out.push_byte(' ')
+    out.push_str(status_reason(code))
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    push_dec_u64(mut out, body.len())
+    out.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    if body.len() > 0u64 {
+        out.push_bytes(body)
+    }
+    out
+}
+
+priv fn build_json_response(code: u16, body: str) -> std.bytes.Bytes {
+    let raw: [u8] = body
+    build_http_response(code, "application/json", raw)
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    let n: u64 = buf.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some((i, i + 4u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn json_object_is_complete(body: [u8]) -> bool {
+    let start: u64 = 0u64
+    while start < body.len() && is_ws(body[start]) {
+        start += 1u64
+    }
+    if start >= body.len() || body[start] != '{' {
+        return false
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    try {
+        let raw_val: [u8] = c.raw()?
+        let i: u64 = start + raw_val.len()
+        while i < body.len() {
+            if !is_ws(body[i]) {
+                return false
+            }
+            i += 1u64
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Parses a `POST /act` JSON body into a strongly typed `AgentAction` via `std.json.Cursor`.
+/// Returns `.None` when the JSON is malformed, contains trailing non-whitespace bytes,
+/// specifies an unknown action type, or fails validation.
+pub fn parse_action_json(body: str) -> Option<AgentAction> {
+    let raw: [u8] = body
+    parse_action_bytes(raw)
+}
+
+priv fn parse_action_bytes(raw: [u8]) -> Option<AgentAction> {
+    if !json_object_is_complete(raw) {
+        return .None
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let kind: str = try {
+        c.field("type")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+
+    if kind == "key" {
+        let has_code: Option<std.json.Cursor> = try {
+            c.opt_field("code")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let code: u32 = match has_code {
+            .Some(cc) => {
+                let cv: u64 = try { cc.as_u64()? } catch { std.json.Bad { .. } => return .None }
+                if cv == 0u64 || cv >= 65536u64 {
+                    return .None
+                }
+                cv.to_u32()
+            },
+            .None => {
+                let kname: str = try {
+                    c.field("key")?.as_str()?
+                } catch {
+                    std.json.Bad { .. } => return .None,
+                }
+                let .Some(mapped) = parse_key_name(kname) else {
+                    return .None
+                }
+                mapped
+            },
+        }
+        let act_opt: Option<std.json.Cursor> = try {
+            c.opt_field("action")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let act_code: u8 = match act_opt {
+            .None => 2u8,
+            .Some(ac) => {
+                let aname: str = try { ac.as_str()? } catch { std.json.Bad { .. } => return .None }
+                if aname == "tap" {
+                    2u8
+                } else if aname == "down" {
+                    KEY_ACTION_DOWN
+                } else if aname == "up" {
+                    KEY_ACTION_UP
+                } else {
+                    return .None
+                }
+            },
+        }
+        return .Some(.Key(code, act_code))
+    }
+
+    if kind == "click" {
+        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        if id.len() == 0u64 { return .None }
+        return .Some(.Click(move id))
+    }
+
+    if kind == "slider" {
+        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        if id.len() == 0u64 { return .None }
+        let val: f64 = try { c.field("value")?.as_f64()? } catch { std.json.Bad { .. } => return .None }
+        if !std.f64.is_finite(val) { return .None }
+        return .Some(.Slider(move id, val.to_f32()))
+    }
+
+    if kind == "text" {
+        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        if id.len() == 0u64 { return .None }
+        let val_opt: Option<std.json.Cursor> = try {
+            c.opt_field("value")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let val: str = match val_opt {
+            .Some(vc) => try { vc.as_str()? } catch { std.json.Bad { .. } => return .None },
+            .None => try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .None },
+        }
+        return .Some(.Text(move id, move val))
+    }
+
+    if kind == "toggle" {
+        let id: str = try { c.field("id")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        if id.len() == 0u64 { return .None }
+        let chk_opt: Option<std.json.Cursor> = try {
+            c.opt_field("checked")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let checked: Option<bool> = match chk_opt {
+            .None => .None,
+            .Some(cc) => {
+                let bv: bool = try { cc.as_bool()? } catch { std.json.Bad { .. } => return .None }
+                .Some(bv)
+            },
+        }
+        return .Some(.Toggle(move id, checked))
+    }
+
+    if kind == "pack" {
+        let idx: u64 = try { c.field("index")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        if idx > 2147483647u64 { return .None }
+        let inst_opt: Option<std.json.Cursor> = try {
+            c.opt_field("instant")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let instant: bool = match inst_opt {
+            .None => false,
+            .Some(ic) => try { ic.as_bool()? } catch { std.json.Bad { .. } => return .None },
+        }
+        return .Some(.Pack(idx.to_u32(), instant))
+    }
+
+    if kind == "knob" {
+        let name: str = try { c.field("name")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        if name.len() == 0u64 { return .None }
+        let val: f64 = try { c.field("value")?.as_f64()? } catch { std.json.Bad { .. } => return .None }
+        if !std.f64.is_finite(val) { return .None }
+        return .Some(.Knob(move name, val.to_f32()))
+    }
+
+    if kind == "cmd" {
+        let text: str = try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        if text.len() == 0u64 { return .None }
+        return .Some(.Cmd(move text))
+    }
+
+    if kind == "clock" {
+        let mode_opt: Option<std.json.Cursor> = try {
+            c.opt_field("mode")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let mode: Option<ClockMode> = match mode_opt {
+            .None => .None,
+            .Some(mc) => {
+                let mname: str = try { mc.as_str()? } catch { std.json.Bad { .. } => return .None }
+                if mname == "wall" {
+                    .Some(.Wall)
+                } else if mname == "step" {
+                    .Some(.Step)
+                } else {
+                    return .None
+                }
+            },
+        }
+        let steps_opt: Option<std.json.Cursor> = try {
+            c.opt_field("steps")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let steps: Option<u32> = match steps_opt {
+            .None => .None,
+            .Some(sc) => {
+                let sv: u64 = try { sc.as_u64()? } catch { std.json.Bad { .. } => return .None }
+                if sv > 1000000u64 { return .None }
+                .Some(sv.to_u32())
+            },
+        }
+        if mode is .None && steps is .None {
+            return .None
+        }
+        return .Some(.Clock(mode, steps))
+    }
+
+    if kind == "mod_reload" {
+        let slot: u64 = try { c.field("slot")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        if slot >= MAX_SLOTS { return .None }
+        let path_opt: Option<std.json.Cursor> = try {
+            c.opt_field("path")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let path: str = match path_opt {
+            .None => "",
+            .Some(pc) => try { pc.as_str()? } catch { std.json.Bad { .. } => return .None },
+        }
+        return .Some(.ModReload(slot.to_u32(), move path))
+    }
+
+    if kind == "mod_toggle" {
+        let slot: u64 = try { c.field("slot")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+        if slot >= MAX_SLOTS { return .None }
+        let enabled: bool = try { c.field("enabled")?.as_bool()? } catch { std.json.Bad { .. } => return .None }
+        return .Some(.ModToggle(slot.to_u32(), enabled))
+    }
+
+    if kind == "quit" {
+        return .Some(.Quit)
+    }
+
+    .None
+}
+
+/// Applies a parsed `AgentAction` to `srv`, `frame`, and `ui_ctx`.
+pub fn apply_action(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    move act: AgentAction,
+) {
+    match act {
+        .Key(code, act_code) => {
+            if act_code == 2u8 {
+                srv.pending_keys.push((code, KEY_ACTION_DOWN))
+                srv.pending_keys.push((code, KEY_ACTION_UP))
+            } else {
+                srv.pending_keys.push((code, act_code))
+            }
+        },
+        .Click(id) => {
+            ui.inject_click(mut ui_ctx, id)
+        },
+        .Slider(id, val) => {
+            ui.inject_slider(mut ui_ctx, id, val)
+        },
+        .Text(id, val) => {
+            ui.inject_text(mut ui_ctx, id, val)
+        },
+        .Toggle(id, desired) => {
+            let should_click: bool = match desired {
+                .None => true,
+                .Some(want) => {
+                    let found_diff: bool = true
+                    let i: u64 = 0u64
+                    while i < ui_ctx.nodes.len() {
+                        if ui_ctx.nodes[i].id == id {
+                            found_diff = ui_ctx.nodes[i].checked != want
+                            break
+                        }
+                        i += 1u64
+                    }
+                    found_diff
+                },
+            }
+            if should_click {
+                ui.inject_click(mut ui_ctx, id)
+            }
+        },
+        .Pack(idx, instant) => {
+            srv.pending_pack = idx.to_i32()
+            srv.pending_pack_instant = instant
+        },
+        .Knob(name, val) => {
+            srv.pending_knobs.push((move name, val))
+        },
+        .Cmd(text) => {
+            srv.pending_cmds.push(move text)
+        },
+        .Clock(mode_opt, steps_opt) => {
+            match mode_opt {
+                .Some(m) => {
+                    srv.clock_mode = m
+                    if m == .Wall && steps_opt is .None {
+                        srv.step_budget = 0u32
+                    }
+                },
+                .None => (),
+            }
+            match steps_opt {
+                .Some(s) => {
+                    srv.step_budget = s
+                },
+                .None => (),
+            }
+            wire.put_u32_le(mut frame.bytes, wire.HF_CLOCK_MODE, clock_mode_code(srv.clock_mode))
+            wire.put_u32_le(mut frame.bytes, wire.HF_STEP_REMAINING, srv.step_budget)
+        },
+        .ModReload(slot, path) => {
+            srv.pending_reloads.push(PendingReload { slot: slot, path: move path })
+        },
+        .ModToggle(slot, enabled) => {
+            srv.pending_toggles.push((slot, enabled))
+        },
+        .Quit => {
+            srv.quit_requested = true
+            let flags: u32 = wire.get_u32_le(frame.bytes, wire.HF_OUT_FLAGS)
+            wire.put_u32_le(mut frame.bytes, wire.HF_OUT_FLAGS, flags | wire.OUT_QUIT)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint Encoders & Wait Evaluation
+// ---------------------------------------------------------------------------
+
+priv fn effective_fps(srv: AgentServer, frame: wire.HostFrame) -> f32 {
+    let f_fps: f32 = wire.get_f32_le(frame.bytes, wire.HF_FPS_EWMA)
+    if f_fps > 0.0f32 && std.f32.is_finite(f_fps) {
+        f_fps
+    } else if std.f32.is_finite(srv.fps_ewma) {
+        srv.fps_ewma
+    } else {
+        0.0f32
+    }
+}
+
+priv fn effective_gpu_ns(srv: AgentServer, frame: wire.HostFrame, gpu_ctx: gpu.GpuPipeline) -> u64 {
+    if gpu_ctx.last_gpu_ns > 0u64 {
+        gpu_ctx.last_gpu_ns
+    } else {
+        let f_ns: u64 = wire.get_u64_le(frame.bytes, wire.HF_GPU_PASS_NS)
+        if f_ns > 0u64 { f_ns } else { srv.last_gpu_ns }
+    }
+}
+
+priv fn effective_active_pack(srv: AgentServer, frame: wire.HostFrame) -> u32 {
+    let f_pack: u32 = wire.get_u32_le(frame.bytes, wire.HF_ACTIVE_PACK_IDX)
+    if f_pack != 0u32 { f_pack } else { srv.active_pack }
+}
+
+priv fn encode_state_json(srv: AgentServer, frame: wire.HostFrame, gpu_ctx: gpu.GpuPipeline) -> str {
+    let mc_code: u32 = wire.get_u32_le(frame.bytes, wire.HF_MC_VERSION_ID)
+    let frame_idx: u64 = wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX)
+    let dt: f32 = wire.get_f32_le(frame.bytes, wire.HF_DT_SEC)
+    let fps: f32 = effective_fps(srv, frame)
+    let gpu_ms: f64 = effective_gpu_ns(srv, frame, gpu_ctx).to_f64() / 1000000.0f64
+    let fb_w: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_WIDTH)
+    let fb_h: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_HEIGHT)
+    let cx: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS)
+    let cy: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 8u64)
+    let cz: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 16u64)
+    let yaw: f32 = wire.get_f32_le(frame.bytes, wire.HF_CAM_YAW)
+    let pitch: f32 = wire.get_f32_le(frame.bytes, wire.HF_CAM_PITCH)
+    let roll: f32 = wire.get_f32_le(frame.bytes, wire.HF_CAM_ROLL)
+    let dim: i32 = wire.get_i32_le(frame.bytes, wire.HF_DIMENSION_ID)
+    let world_time: i64 = wire.get_i64_le(frame.bytes, wire.HF_WORLD_TIME_TICKS)
+    let active_pack: u32 = effective_active_pack(srv, frame)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"protocol\":")
+    push_dec_u64(mut out, PROTOCOL_VERSION.to_u64())
+    out.push_str(",\"mc_version\":")
+    push_json_str(mut out, srv.mc_ver, 128u64)
+    out.push_str(",\"mc_code\":")
+    push_dec_u64(mut out, mc_code.to_u64())
+    out.push_str(",\"frame\":")
+    push_dec_u64(mut out, frame_idx)
+    out.push_str(",\"dt\":")
+    push_fixed_f32(mut out, dt)
+    out.push_str(",\"fps\":")
+    push_fixed_f32(mut out, fps)
+    out.push_str(",\"gpu_ms\":")
+    push_fixed_f64(mut out, gpu_ms)
+    out.push_str(",\"boot_us\":")
+    push_dec_u64(mut out, srv.boot_us)
+    out.push_str(",\"clot_mmap_us\":")
+    push_dec_u64(mut out, srv.clot_mmap_us)
+    out.push_str(",\"mod_count\":")
+    push_dec_u64(mut out, srv.mod_count.to_u64())
+    out.push_str(",\"trap_count\":")
+    push_dec_u64(mut out, srv.traps.total_traps.to_u64())
+    out.push_str(",\"quarantined_count\":")
+    push_dec_u64(mut out, srv.traps.quarantined_count.to_u64())
+    out.push_str(",\"clock_mode\":\"")
+    out.push_str(clock_mode_name(srv.clock_mode))
+    out.push_str("\",\"viewport\":[")
+    push_dec_i64(mut out, fb_w.to_i64())
+    out.push_byte(',')
+    push_dec_i64(mut out, fb_h.to_i64())
+    out.push_str("],\"pos\":[")
+    push_fixed_f64(mut out, cx)
+    out.push_byte(',')
+    push_fixed_f64(mut out, cy)
+    out.push_byte(',')
+    push_fixed_f64(mut out, cz)
+    out.push_str("],\"angles\":[")
+    push_fixed_f32(mut out, yaw)
+    out.push_byte(',')
+    push_fixed_f32(mut out, pitch)
+    out.push_byte(',')
+    push_fixed_f32(mut out, roll)
+    out.push_str("],\"dim\":")
+    push_dec_i64(mut out, dim.to_i64())
+    out.push_str(",\"world_time\":")
+    push_dec_i64(mut out, world_time)
+    out.push_str(",\"active_pack\":")
+    push_dec_u64(mut out, active_pack.to_u64())
+    out.push_str(",\"quit_requested\":")
+    out.push_str(if srv.quit_requested { "true" } else { "false" })
+    out.push_byte('}')
+    finish_utf8(out)
+}
+
+priv fn encode_bench_json(srv: AgentServer, frame: wire.HostFrame, gpu_ctx: gpu.GpuPipeline) -> str {
+    let dt: f32 = wire.get_f32_le(frame.bytes, wire.HF_DT_SEC)
+    let fps: f32 = effective_fps(srv, frame)
+    let frame_ms: f32 = if srv.last_frame_ms > 0.0f32 && std.f32.is_finite(srv.last_frame_ms) {
+        srv.last_frame_ms
+    } else if dt > 0.0f32 && std.f32.is_finite(dt) {
+        dt * 1000.0f32
+    } else {
+        0.0f32
+    }
+    let gpu_ms: f64 = effective_gpu_ns(srv, frame, gpu_ctx).to_f64() / 1000000.0f64
+    let base_count: u64 = if srv.mod_ids.len() > srv.mod_count.to_u64() {
+        srv.mod_ids.len()
+    } else {
+        srv.mod_count.to_u64()
+    }
+    let capped_base: u64 = if base_count > MAX_SLOTS { MAX_SLOTS } else { base_count }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + capped_base * 80u64)
+    out.push_str("{\"boot_us\":")
+    push_dec_u64(mut out, srv.boot_us)
+    out.push_str(",\"clot_mmap_us\":")
+    push_dec_u64(mut out, srv.clot_mmap_us)
+    out.push_str(",\"clot_bytes\":")
+    push_dec_u64(mut out, srv.clot_bytes)
+    out.push_str(",\"fps\":")
+    push_fixed_f32(mut out, fps)
+    out.push_str(",\"frame_ms\":")
+    push_fixed_f32(mut out, frame_ms)
+    out.push_str(",\"gpu_ms\":")
+    push_fixed_f64(mut out, gpu_ms)
+    out.push_str(",\"programs_cached\":")
+    push_dec_u64(mut out, gpu_ctx.programs_cached.to_u64())
+    out.push_str(",\"programs_compiled\":")
+    push_dec_u64(mut out, gpu_ctx.programs_compiled.to_u64())
+    out.push_str(",\"mods\":[")
+    let emitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < MAX_SLOTS {
+        let interesting: bool = i < capped_base
+            || srv.traps.counts[i] > 0u32
+            || srv.traps.quarantined[i]
+            || !srv.mod_enabled[i]
+            || srv.mod_last_us[i] > 0u32
+        if interesting {
+            if emitted > 0u64 {
+                out.push_byte(',')
+            }
+            out.push_str("{\"slot\":")
+            push_dec_u64(mut out, i)
+            if i < srv.mod_ids.len() && srv.mod_ids[i].len() > 0u64 {
+                out.push_str(",\"id\":")
+                push_json_str(mut out, srv.mod_ids[i], 128u64)
+            }
+            out.push_str(",\"enabled\":")
+            out.push_str(if srv.mod_enabled[i] { "true" } else { "false" })
+            out.push_str(",\"last_us\":")
+            push_dec_u64(mut out, srv.mod_last_us[i].to_u64())
+            out.push_str(",\"traps\":")
+            push_dec_u64(mut out, srv.traps.counts[i].to_u64())
+            out.push_str(",\"quarantined\":")
+            out.push_str(if srv.traps.quarantined[i] { "true" } else { "false" })
+            out.push_byte('}')
+            emitted += 1u64
+        }
+        i += 1u64
+    }
+    out.push_str("]}")
+    finish_utf8(out)
+}
+
+priv fn encode_logs_json(srv: AgentServer, since: u64) -> str {
+    let n: u64 = srv.logs.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + n * 48u64)
+    out.push_str("{\"next_seq\":")
+    push_dec_u64(mut out, srv.next_log_seq)
+    out.push_str(",\"entries\":[")
+    let start: u64 = if n < MAX_LOGS { 0u64 } else { srv.log_head }
+    let emitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let idx: u64 = (start + i) % n
+        let entry: LogEntry = srv.logs[idx]
+        if entry.seq >= since {
+            if emitted > 0u64 {
+                out.push_byte(',')
+            }
+            out.push_str("{\"seq\":")
+            push_dec_u64(mut out, entry.seq)
+            out.push_str(",\"level\":")
+            push_dec_u64(mut out, entry.level.to_u64())
+            out.push_str(",\"mod_id\":")
+            push_json_str(mut out, entry.mod_id, MAX_LOG_STR_BYTES)
+            out.push_str(",\"msg\":")
+            push_json_str(mut out, entry.msg, MAX_LOG_STR_BYTES)
+            out.push_str(",\"trap_msg\":")
+            push_json_str(mut out, entry.trap_msg, MAX_LOG_STR_BYTES)
+            out.push_byte('}')
+            emitted += 1u64
+        }
+        i += 1u64
+    }
+    out.push_str("]}")
+    finish_utf8(out)
+}
+
+priv fn encode_wait_ok_json(frame_idx: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("{\"ok\":true,\"frame\":")
+    push_dec_u64(mut out, frame_idx)
+    out.push_byte('}')
+    finish_utf8(out)
+}
+
+priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, expected: str) -> bool {
+    if field == "clock_mode" {
+        return clock_mode_name(srv.clock_mode) == expected
+    }
+    if field == "quit_requested" {
+        let cur: str = if srv.quit_requested { "true" } else { "false" }
+        return cur == expected
+    }
+    if field == "mc_version" {
+        return srv.mc_ver == expected
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    if field == "active_pack" {
+        push_dec_u64(mut buf, effective_active_pack(srv, frame).to_u64())
+    } else if field == "dim" {
+        push_dec_i64(mut buf, wire.get_i32_le(frame.bytes, wire.HF_DIMENSION_ID).to_i64())
+    } else if field == "mod_count" {
+        push_dec_u64(mut buf, srv.mod_count.to_u64())
+    } else if field == "quarantined_count" {
+        push_dec_u64(mut buf, srv.traps.quarantined_count.to_u64())
+    } else if field == "trap_count" {
+        push_dec_u64(mut buf, srv.traps.total_traps.to_u64())
+    } else if field == "frame" {
+        push_dec_u64(mut buf, wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX))
+    } else {
+        return false
+    }
+    finish_utf8(buf) == expected
+}
+
+priv fn is_server_idle(srv: AgentServer) -> bool {
+    srv.pending_reloads.is_empty()
+        && srv.pending_toggles.is_empty()
+        && srv.pending_keys.is_empty()
+        && srv.pending_cmds.is_empty()
+        && srv.pending_knobs.is_empty()
+        && srv.pending_pack < 0i32
+}
+
+priv fn wait_is_satisfied(
+    srv: AgentServer,
+    frame: wire.HostFrame,
+    ui_ctx: ui.UiContext,
+    w: PendingWait,
+    cur_frame: u64,
+) -> bool {
+    match w.kind {
+        .Frames => cur_frame >= w.target_frame,
+        .TreeHas => ui.find_node_bounds(ui_ctx, w.target_id) is .Some,
+        .StateEq => state_field_equals(srv, frame, w.target_id, w.expected_val),
+        .Idle => is_server_idle(srv),
+    }
+}
+
+priv fn drain_waits(
+    mut srv: AgentServer,
+    frame: wire.HostFrame,
+    ui_ctx: ui.UiContext,
+    now_ns: u64,
+) needs { sys.SysC } {
+    let cur_frame: u64 = wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX)
+    let i: u64 = 0u64
+    while i < srv.waits.len() {
+        if srv.waits[i].active {
+            let satisfied: bool = wait_is_satisfied(srv, frame, ui_ctx, srv.waits[i], cur_frame)
+            if satisfied {
+                let cid: i32 = srv.waits[i].client_id
+                let resp: std.bytes.Bytes = build_json_response(200u16, encode_wait_ok_json(cur_frame))
+                let _sent: i32 = sys.SysC.msys_ipc_send_resp(cid, resp.view_of())
+                srv.waits[i].active = false
+                if srv.active_wait_count > 0u32 {
+                    srv.active_wait_count -= 1u32
+                }
+            } else if now_ns >= srv.waits[i].deadline_ns {
+                let cid: i32 = srv.waits[i].client_id
+                let resp: std.bytes.Bytes = build_json_response(408u16, "{\"timeout\":true}")
+                let _sent: i32 = sys.SysC.msys_ipc_send_resp(cid, resp.view_of())
+                srv.waits[i].active = false
+                if srv.active_wait_count > 0u32 {
+                    srv.active_wait_count -= 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn queue_wait(mut srv: AgentServer, move w: PendingWait) -> bool {
+    if srv.active_wait_count.to_u64() >= MAX_WAITS {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < srv.waits.len() {
+        if !srv.waits[i].active {
+            srv.waits[i] = move w
+            srv.active_wait_count += 1u32
+            return true
+        }
+        i += 1u64
+    }
+    if srv.waits.len() < MAX_WAITS {
+        srv.waits.push(move w)
+        srv.active_wait_count += 1u32
+        return true
+    }
+    false
+}
+
+priv fn handle_wait_request(
+    mut srv: AgentServer,
+    frame: wire.HostFrame,
+    ui_ctx: ui.UiContext,
+    client_id: i32,
+    body: [u8],
+) -> Option<std.bytes.Bytes> needs { std.sys.Clock } {
+    if !json_object_is_complete(body) {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let timeout_opt: Option<std.json.Cursor> = try {
+        c.opt_field("timeout_ms")?
+    } catch {
+        std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+    }
+    let timeout_ms: u64 = match timeout_opt {
+        .None => DEFAULT_WAIT_TIMEOUT_MS,
+        .Some(tc) => {
+            let tv: u64 = try {
+                tc.as_u64()?
+            } catch {
+                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+            }
+            if tv > MAX_WAIT_TIMEOUT_MS { MAX_WAIT_TIMEOUT_MS } else { tv }
+        },
+    }
+
+    let cur_frame: u64 = wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX)
+    let now_ns: u64 = std.sys.Clock.now()
+    let delta_ns: u64 = timeout_ms * 1000000u64
+    let deadline_ns: u64 = if now_ns > 18446744073709551615u64 - delta_ns {
+        18446744073709551615u64
+    } else {
+        now_ns + delta_ns
+    }
+
+    let frames_opt: Option<std.json.Cursor> = try {
+        c.opt_field("frames")?
+    } catch {
+        std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+    }
+    match frames_opt {
+        .Some(fc) => {
+            let delta: u64 = try {
+                fc.as_u64()?
+            } catch {
+                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+            }
+            if delta == 0u64 {
+                return .Some(build_json_response(200u16, encode_wait_ok_json(cur_frame)))
+            }
+            let target: u64 = if cur_frame > 18446744073709551615u64 - delta {
+                18446744073709551615u64
+            } else {
+                cur_frame + delta
+            }
+            let pw: PendingWait = PendingWait {
+                client_id: client_id,
+                kind: .Frames,
+                target_frame: target,
+                target_id: "",
+                expected_val: "",
+                deadline_ns: deadline_ns,
+                active: true,
+            }
+            if queue_wait(mut srv, move pw) {
+                return .None
+            }
+            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+        },
+        .None => (),
+    }
+
+    let tree_opt: Option<std.json.Cursor> = try {
+        c.opt_field("tree_has")?
+    } catch {
+        std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+    }
+    match tree_opt {
+        .Some(tc) => {
+            let nid: str = try {
+                tc.as_str()?
+            } catch {
+                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+            }
+            if nid.len() == 0u64 {
+                return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
+            }
+            if ui.find_node_bounds(ui_ctx, nid) is .Some {
+                return .Some(build_json_response(200u16, encode_wait_ok_json(cur_frame)))
+            }
+            let pw: PendingWait = PendingWait {
+                client_id: client_id,
+                kind: .TreeHas,
+                target_frame: 0u64,
+                target_id: move nid,
+                expected_val: "",
+                deadline_ns: deadline_ns,
+                active: true,
+            }
+            if queue_wait(mut srv, move pw) {
+                return .None
+            }
+            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+        },
+        .None => (),
+    }
+
+    let seq_opt: Option<std.json.Cursor> = try {
+        c.opt_field("state_eq")?
+    } catch {
+        std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+    }
+    match seq_opt {
+        .Some(sc) => {
+            let fname: str = try {
+                sc.field("field")?.as_str()?
+            } catch {
+                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+            }
+            let fval: str = try {
+                let vc: std.json.Cursor = sc.field("value")?
+                match vc.kind()? {
+                    .Str => vc.as_str()?,
+                    _ => std.text.from_utf8_lossy(vc.raw()?),
+                }
+            } catch {
+                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+            }
+            if fname.len() == 0u64 {
+                return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
+            }
+            if state_field_equals(srv, frame, fname, fval) {
+                return .Some(build_json_response(200u16, encode_wait_ok_json(cur_frame)))
+            }
+            let pw: PendingWait = PendingWait {
+                client_id: client_id,
+                kind: .StateEq,
+                target_frame: 0u64,
+                target_id: move fname,
+                expected_val: move fval,
+                deadline_ns: deadline_ns,
+                active: true,
+            }
+            if queue_wait(mut srv, move pw) {
+                return .None
+            }
+            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+        },
+        .None => (),
+    }
+
+    let idle_opt: Option<std.json.Cursor> = try {
+        c.opt_field("idle")?
+    } catch {
+        std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+    }
+    match idle_opt {
+        .Some(ic) => {
+            let want_idle: bool = try {
+                ic.as_bool()?
+            } catch {
+                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+            }
+            if !want_idle {
+                return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
+            }
+            if is_server_idle(srv) {
+                return .Some(build_json_response(200u16, encode_wait_ok_json(cur_frame)))
+            }
+            let pw: PendingWait = PendingWait {
+                client_id: client_id,
+                kind: .Idle,
+                target_frame: 0u64,
+                target_id: "",
+                expected_val: "",
+                deadline_ns: deadline_ns,
+                active: true,
+            }
+            if queue_wait(mut srv, move pw) {
+                return .None
+            }
+            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+        },
+        .None => (),
+    }
+
+    .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
+}
+
+priv fn handle_screenshot_request(
+    frame: wire.HostFrame,
+    mut gpu_ctx: gpu.GpuPipeline,
+    query: [u8],
+) -> std.bytes.Bytes needs { sys.SysC } {
+    let default_stage: [u8] = "final"
+    let stage_key: [u8] = "stage"
+    let stage_raw: [u8] = match find_query_param_bytes(query, stage_key) {
+        .Some(v) => v,
+        .None => default_stage,
+    }
+    let stage_dec: std.bytes.Bytes = url_decode_query(stage_raw)
+    let stage: [u8] = if stage_dec.len() == 0u64 { default_stage } else { stage_dec.view_of() }
+    let is_final: bool = eq_str_bytes("final", stage)
+    let is_world: bool = eq_str_bytes("world", stage)
+    let is_ui: bool = eq_str_bytes("ui", stage)
+    if !is_final && !is_world && !is_ui {
+        return build_json_response(400u16, "{\"error\":\"bad_stage\"}")
+    }
+
+    let main_fbo: u32 = wire.get_u32_le(frame.bytes, wire.HF_MAIN_FBO_ID)
+    if main_fbo == 0u32 && gpu_ctx.wrap_fbo != 0u32 {
+        main_fbo = gpu_ctx.wrap_fbo
+    }
+    let fbo: u32 = if is_world && gpu_ctx.snapshot_fbo != 0u32 {
+        gpu_ctx.snapshot_fbo
+    } else {
+        main_fbo
+    }
+
+    let fb_w: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_WIDTH)
+    let fb_h: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_HEIGHT)
+    if fb_w <= 0i32 { fb_w = gpu_ctx.width }
+    if fb_h <= 0i32 { fb_h = gpu_ctx.height }
+
+    let rx: i32 = 0i32
+    let ry: i32 = 0i32
+    let rw: i32 = fb_w
+    let rh: i32 = fb_h
+
+    let reg_key: [u8] = "region"
+    match find_query_param_bytes(query, reg_key) {
+        .Some(rv) => {
+            if rv.len() > 0u64 {
+                let rstr: str = std.text.from_utf8_lossy(rv)
+                match parse_region_param(rstr) {
+                    .Some((px, py, pw, ph)) => {
+                        rx = px
+                        ry = py
+                        rw = pw
+                        rh = ph
+                    },
+                    .None => return build_json_response(400u16, "{\"error\":\"bad_region\"}"),
+                }
+            }
+        },
+        .None => (),
+    }
+
+    let png: Vec<u8> = gpu.capture_png(mut gpu_ctx, fbo, rx, ry, rw, rh)
+    if png.is_empty() {
+        return build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}")
+    }
+    build_http_response(200u16, "image/png", png.view_of())
+}
+
+/// Processes a single complete raw HTTP/1.1 request against `srv`, `frame`, `ui_ctx`, and
+/// `gpu_ctx`. Returns `.Some(response_bytes)` for immediate responses, or `.None` when a
+/// `POST /wait` request was parked asynchronously for `client_id`.
+pub fn dispatch_http_request(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    mut gpu_ctx: gpu.GpuPipeline,
+    client_id: i32,
+    raw_req: [u8],
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Clock } {
+    match dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, client_id, raw_req) {
+        .Some(b) => .Some(std.bytes.Bytes.into_vec(move b)),
+        .None => .None,
+    }
+}
+
+priv fn dispatch_http_bytes(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    mut gpu_ctx: gpu.GpuPipeline,
+    client_id: i32,
+    raw_req: [u8],
+) -> Option<std.bytes.Bytes> needs { sys.SysC, std.sys.Clock } {
+    let .Some((hdr_end, body_start)) = find_header_end(raw_req) else {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
+    }
+    let head: [u8] = raw_req[0u64..hdr_end]
+    let body: [u8] = raw_req[body_start..raw_req.len()]
+
+    // Parse request line: `<METHOD> <TARGET> <VERSION>`
+    let rl_end: u64 = 0u64
+    while rl_end < head.len() && head[rl_end] != 13u8 && head[rl_end] != 10u8 {
+        rl_end += 1u64
+    }
+    let req_line: [u8] = head[0u64..rl_end]
+    let sp1: u64 = 0u64
+    while sp1 < req_line.len() && req_line[sp1] != 32u8 {
+        sp1 += 1u64
+    }
+    if sp1 == 0u64 || sp1 >= req_line.len() {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
+    }
+    let sp2: u64 = sp1 + 1u64
+    while sp2 < req_line.len() && req_line[sp2] != 32u8 {
+        sp2 += 1u64
+    }
+    if sp2 == sp1 + 1u64 || sp2 >= req_line.len() {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
+    }
+    let method: [u8] = req_line[0u64..sp1]
+    let target: [u8] = req_line[(sp1 + 1u64)..sp2]
+    let version: [u8] = req_line[(sp2 + 1u64)..req_line.len()]
+    if !eq_str_bytes("HTTP/1.1", version) && !eq_str_bytes("HTTP/1.0", version) {
+        return .Some(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
+    }
+
+    // Extract headers block after request line and run the firewall before routing.
+    let hdr_start: u64 = if rl_end + 1u64 < head.len() && head[rl_end] == 13u8 && head[rl_end + 1u64] == 10u8 {
+        rl_end + 2u64
+    } else if rl_end < head.len() {
+        rl_end + 1u64
+    } else {
+        head.len()
+    }
+    let hdr_slice: [u8] = head[hdr_start..head.len()]
+    let tok_bytes: [u8] = srv.token
+    let auth_rc: u8 = inspect_auth_headers(hdr_slice, tok_bytes, srv.port)
+    if auth_rc == AUTH_CROSS_ORIGIN {
+        return .Some(build_json_response(403u16, "{\"error\":\"cross_origin_forbidden\"}"))
+    }
+    if auth_rc == AUTH_INVALID_HOST {
+        return .Some(build_json_response(403u16, "{\"error\":\"invalid_host\"}"))
+    }
+    if auth_rc != AUTH_OK {
+        return .Some(build_json_response(401u16, "{\"error\":\"unauthorized\"}"))
+    }
+
+    // Split `<target>` into `<path>` and `<query>`.
+    let qpos: u64 = 0u64
+    while qpos < target.len() && target[qpos] != '?' {
+        qpos += 1u64
+    }
+    let path: [u8] = target[0u64..qpos]
+    let query: [u8] = if qpos < target.len() {
+        target[(qpos + 1u64)..target.len()]
+    } else {
+        target[target.len()..target.len()]
+    }
+
+    let is_get: bool = eq_str_bytes("GET", method)
+    let is_post: bool = eq_str_bytes("POST", method)
+
+    if eq_str_bytes("/state", path) {
+        if !is_get { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Some(build_json_response(200u16, encode_state_json(srv, frame, gpu_ctx)))
+    }
+    if eq_str_bytes("/tree", path) {
+        if !is_get { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Some(build_json_response(200u16, ui.encode_tree_json(ui_ctx)))
+    }
+    if eq_str_bytes("/act", path) {
+        if !is_post { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        match parse_action_bytes(body) {
+            .Some(act) => {
+                apply_action(mut srv, mut frame, mut ui_ctx, move act)
+                return .Some(build_json_response(200u16, "{\"ok\":true}"))
+            },
+            .None => return .Some(build_json_response(400u16, "{\"error\":\"bad_action\"}")),
+        }
+    }
+    if eq_str_bytes("/wait", path) {
+        if !is_post { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return handle_wait_request(mut srv, frame, ui_ctx, client_id, body)
+    }
+    if eq_str_bytes("/screenshot", path) {
+        if !is_get { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Some(handle_screenshot_request(frame, mut gpu_ctx, query))
+    }
+    if eq_str_bytes("/bench", path) {
+        if !is_get { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Some(build_json_response(200u16, encode_bench_json(srv, frame, gpu_ctx)))
+    }
+    if eq_str_bytes("/logs", path) {
+        if !is_get { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        let since_key: [u8] = "since"
+        let since: u64 = match find_query_param_bytes(query, since_key) {
+            .None => 0u64,
+            .Some(sv) => {
+                if sv.len() == 0u64 {
+                    0u64
+                } else {
+                    match parse_u64_ascii(sv) {
+                        .Some(v) => v,
+                        .None => return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}")),
+                    }
+                }
+            },
+        }
+        return .Some(build_json_response(200u16, encode_logs_json(srv, since)))
+    }
+
+    .Some(build_json_response(404u16, "{\"error\":\"not_found\"}"))
+}
+
+priv fn sync_frame_telemetry(srv: AgentServer, mut frame: wire.HostFrame) {
+    wire.put_u32_le(mut frame.bytes, wire.HF_TRAP_COUNT, srv.traps.total_traps)
+    wire.put_u32_le(mut frame.bytes, wire.HF_QUARANTINED_COUNT, srv.traps.quarantined_count)
+    wire.put_u32_le(mut frame.bytes, wire.HF_CONTROL_PORT, srv.port)
+    wire.put_u32_le(mut frame.bytes, wire.HF_CLOCK_MODE, clock_mode_code(srv.clock_mode))
+    wire.put_u32_le(mut frame.bytes, wire.HF_STEP_REMAINING, srv.step_budget)
+    if srv.quit_requested {
+        let flags: u32 = wire.get_u32_le(frame.bytes, wire.HF_OUT_FLAGS)
+        wire.put_u32_le(mut frame.bytes, wire.HF_OUT_FLAGS, flags | wire.OUT_QUIT)
+    }
+}
+
+/// Evaluates parked `POST /wait` requests and polls up to `MAX_POLLS_PER_FRAME` (16) queued
+/// HTTP/1.1 requests from the non-blocking loopback listener.
+///
+/// Never blocks and performs zero heap allocations when no waits are active and no request
+/// is ready. Returns the number of HTTP requests polled during this call.
+pub fn poll_once(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    mut gpu_ctx: gpu.GpuPipeline,
+) -> u32 needs { sys.SysC, std.sys.Clock } {
+    if !srv.ready {
+        return 0u32
+    }
+    sync_frame_telemetry(srv, mut frame)
+    if srv.active_wait_count > 0u32 {
+        let now_ns: u64 = std.sys.Clock.now()
+        drain_waits(mut srv, frame, ui_ctx, now_ns)
+    }
+
+    let handled: u32 = 0u32
+    while handled < MAX_POLLS_PER_FRAME {
+        let got: i32 = sys.SysC.msys_ipc_poll_req(mut srv.cid_buf, mut srv.req_buf.view_of_mut())
+        if got <= 0i32 {
+            break
+        }
+        let client_id: i32 = srv.cid_buf[0u64].to_i32()
+            | (srv.cid_buf[1u64].to_i32() << 8i32)
+            | (srv.cid_buf[2u64].to_i32() << 16i32)
+            | (srv.cid_buf[3u64].to_i32() << 24i32)
+        let req_len: u64 = got.to_u64()
+        let clamped_len: u64 = if req_len > srv.req_buf.len() { srv.req_buf.len() } else { req_len }
+        let raw_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(clamped_len)
+        raw_copy.push_bytes(srv.req_buf.view_of()[0u64..clamped_len])
+        match dispatch_http_bytes(
+            mut srv,
+            mut frame,
+            mut ui_ctx,
+            mut gpu_ctx,
+            client_id,
+            raw_copy.view_of(),
+        ) {
+            .Some(resp) => {
+                let _sent: i32 = sys.SysC.msys_ipc_send_resp(client_id, resp.view_of())
+            },
+            .None => (),
+        }
+        handled += 1u32
+    }
+    handled
+}

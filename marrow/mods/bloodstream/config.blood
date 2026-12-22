@@ -1,0 +1,215 @@
+namespace bloodstream
+
+// Instant persistent key=value configuration codec (`marrow.bcfg`).
+// Encodes the committed preset (never an uncommitted hover preview), knob
+// multipliers, FX toggles, and transition preferences, and safely ignores
+// unknown, blank, comment, or malformed lines while clamping all values.
+
+priv fn clamp_exposure(v: f32) -> f32 { math.clamp_f32(v, 0.25f32, 3.0f32) }
+priv fn clamp_bloom(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 3.0f32) }
+priv fn clamp_sat(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 2.5f32) }
+priv fn clamp_fog(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 3.0f32) }
+priv fn clamp_clouds(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 2.5f32) }
+priv fn clamp_ao(v: f32) -> f32 { math.clamp_f32(v, 0.0f32, 2.5f32) }
+priv fn clamp_transition_ms(v: f32) -> f32 { math.clamp_f32(v, 150.0f32, 900.0f32) }
+
+priv fn clamp_pack_idx(idx: u32) -> u32 {
+    if idx >= PACK_COUNT { PACK_COUNT - 1u32 } else { idx }
+}
+
+priv fn push_f32_fixed4(mut b: std.bytes.Bytes, raw: f32) {
+    let v: f64 = if std.f32.is_finite(raw) { raw.to_f64() } else { 0.0f64 }
+    let neg: bool = v < 0.0f64
+    let mag: f64 = if neg { -v } else { v }
+    let scaled: u64 = std.f64.floor(mag * 10000.0f64 + 0.5f64).to_u64()
+    if neg && scaled > 0u64 {
+        b.push_byte('-')
+    }
+    let whole: u64 = scaled / 10000u64
+    let frac: u64 = scaled % 10000u64
+    b.push_u64(whole)
+    b.push_byte('.')
+    let zero: u64 = 48u64
+    b.push_byte((zero + ((frac / 1000u64) % 10u64)).to_u8())
+    b.push_byte((zero + ((frac / 100u64) % 10u64)).to_u8())
+    b.push_byte((zero + ((frac / 10u64) % 10u64)).to_u8())
+    b.push_byte((zero + (frac % 10u64)).to_u8())
+}
+
+priv fn push_kv_u64(mut b: std.bytes.Bytes, key: str, val: u64) {
+    b.push_str(key)
+    b.push_byte('=')
+    b.push_u64(val)
+    b.push_byte('\n')
+}
+
+priv fn push_kv_f32(mut b: std.bytes.Bytes, key: str, val: f32) {
+    b.push_str(key)
+    b.push_byte('=')
+    push_f32_fixed4(mut b, val)
+    b.push_byte('\n')
+}
+
+priv fn push_kv_bool(mut b: std.bytes.Bytes, key: str, val: bool) {
+    b.push_str(key)
+    b.push_byte('=')
+    if val { b.push_str("true") } else { b.push_str("false") }
+    b.push_byte('\n')
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn eq_icase_lower(a: str, lower_b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = lower_b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        if ascii_lower_byte(ba[i]) != bb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_bool_opt(raw: str) -> Option<bool> {
+    if eq_icase_lower(raw, "true") || eq_icase_lower(raw, "1") || eq_icase_lower(raw, "yes") || eq_icase_lower(raw, "on") {
+        .Some(true)
+    } else if eq_icase_lower(raw, "false") || eq_icase_lower(raw, "0") || eq_icase_lower(raw, "no") || eq_icase_lower(raw, "off") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_finite_f32_opt(raw: str) -> Option<f32> {
+    let v: f32 = try {
+        std.num.parse_f32(raw)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if std.f32.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn parse_u64_opt(raw: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Encodes `st`'s persistent settings into canonical `marrow.bcfg` `key=value` text.
+/// Writes `st.committed_pack` as `active_pack` so uncommitted hover previews are not saved.
+pub fn encode_config(st: BloodstreamState) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64)
+    b.push_str("# Bloodstream config (marrow.bcfg)\n")
+    push_kv_u64(mut b, "active_pack", clamp_pack_idx(st.committed_pack).to_u64())
+    push_kv_f32(mut b, "exposure_mul", clamp_exposure(st.exposure_mul))
+    push_kv_f32(mut b, "bloom_mul", clamp_bloom(st.bloom_mul))
+    push_kv_f32(mut b, "sat_mul", clamp_sat(st.sat_mul))
+    push_kv_f32(mut b, "fog_mul", clamp_fog(st.fog_mul))
+    push_kv_f32(mut b, "clouds_mul", clamp_clouds(st.clouds_mul))
+    push_kv_f32(mut b, "ao_mul", clamp_ao(st.ao_mul))
+    let mode_u64: u64 = if st.transition_mode > TRANS_FADE { TRANS_FADE.to_u64() } else { st.transition_mode.to_u64() }
+    push_kv_u64(mut b, "transition_mode", mode_u64)
+    push_kv_f32(mut b, "transition_ms", clamp_transition_ms(st.transition_ms))
+    push_kv_bool(mut b, "hover_preview", st.hover_preview)
+    push_kv_bool(mut b, "fx_bloom", st.fx_bloom)
+    push_kv_bool(mut b, "fx_clouds", st.fx_clouds)
+    push_kv_bool(mut b, "fx_godrays", st.fx_godrays)
+    push_kv_bool(mut b, "fx_vignette", st.fx_vignette)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Parses `marrow.bcfg` `key=value` lines into `st`, clamping every recognized field
+/// to its valid range and safely ignoring blank, comment, unknown, or malformed lines.
+pub fn decode_config(mut st: BloodstreamState, src: str) {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && raw[pos] != '\n' {
+            pos += 1u64
+        }
+        let end: u64 = pos
+        if pos < n && raw[pos] == '\n' {
+            pos += 1u64
+        }
+        if end > start && raw[end - 1u64] == '\r' {
+            end -= 1u64
+        }
+        let line: str = src[start..end].trim()
+        let lb: [u8] = line
+        if lb.len() == 0u64 || lb[0u64] == '#' {
+            continue
+        }
+        if lb.len() >= 2u64 && lb[0u64] == '/' && lb[1u64] == '/' {
+            continue
+        }
+        let eq_pos: u64 = lb.len()
+        let k: u64 = 0u64
+        while k < lb.len() {
+            if lb[k] == '=' {
+                eq_pos = k
+                break
+            }
+            k += 1u64
+        }
+        if eq_pos == lb.len() {
+            continue
+        }
+        let key: str = line[0u64..eq_pos].trim()
+        let val: str = line[eq_pos + 1u64..lb.len()].trim()
+        if key.is_empty() || val.is_empty() {
+            continue
+        }
+
+        if key == "active_pack" {
+            if parse_u64_opt(val) is .Some(v) {
+                let capped: u32 = if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() }
+                st.active_pack = capped
+                st.committed_pack = capped
+                st.prev_pack = capped
+                st.transition = gpu.TransitionState.new()
+                st.trans_progress = 1.0f32
+                st.pending_gpu_retarget = false
+            }
+        } else if key == "exposure_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.exposure_mul = clamp_exposure(v) }
+        } else if key == "bloom_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.bloom_mul = clamp_bloom(v) }
+        } else if key == "sat_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.sat_mul = clamp_sat(v) }
+        } else if key == "fog_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.fog_mul = clamp_fog(v) }
+        } else if key == "clouds_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.clouds_mul = clamp_clouds(v) }
+        } else if key == "ao_mul" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.ao_mul = clamp_ao(v) }
+        } else if key == "transition_mode" {
+            if parse_u64_opt(val) is .Some(v) {
+                st.transition_mode = if v > TRANS_FADE.to_u64() { TRANS_FADE } else { v.to_u8() }
+            }
+        } else if key == "transition_ms" {
+            if parse_finite_f32_opt(val) is .Some(v) { st.transition_ms = clamp_transition_ms(v) }
+        } else if key == "hover_preview" {
+            if parse_bool_opt(val) is .Some(v) { st.hover_preview = v }
+        } else if key == "fx_bloom" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_bloom = v }
+        } else if key == "fx_clouds" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_clouds = v }
+        } else if key == "fx_godrays" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_godrays = v }
+        } else if key == "fx_vignette" {
+            if parse_bool_opt(val) is .Some(v) { st.fx_vignette = v }
+        }
+    }
+}
