@@ -678,7 +678,7 @@ test "compat conditional mc macro defaults and idempotency" {
     let src: str = "#version 120\n#ifdef MC_NORMAL_MAP\n#endif\n#if MC_VERSION >= 11800\n#endif\nvoid main() { float q = MC_RENDER_QUALITY * MC_HAND_DEPTH; }\n"
     let r1: UpgradeResult = upgrade_to_core(src, .Fragment, tc_opts(330u16, true, false))
     assert r1.source.contains("#ifndef MC_VERSION\n#define MC_VERSION 12101\n#endif\n")
-    assert r1.source.contains("#ifndef MC_NORMAL_MAP\n#define MC_NORMAL_MAP\n#endif\n")
+    assert !r1.source.contains("#define MC_NORMAL_MAP")
     assert r1.source.contains("#ifndef MC_RENDER_QUALITY\n#define MC_RENDER_QUALITY 1.0\n#endif\n")
     assert r1.source.contains("#ifndef MC_HAND_DEPTH\n#define MC_HAND_DEPTH 0.125\n#endif\n")
     assert !r1.source.contains("MC_SPECULAR_MAP")
@@ -687,6 +687,45 @@ test "compat conditional mc macro defaults and idempotency" {
     let r2: UpgradeResult = upgrade_to_core(r1.source, .Fragment, tc_opts(330u16, true, false))
     assert !r2.changed
     assert r2.source == r1.source
+}
+
+test "compat pbr map macros opt-in and unconditional samplers preserved" {
+    let src: str = "#version 120\nuniform sampler2D normals;\nuniform sampler2D specular;\nvarying vec2 uv;\nvoid main() {\n    vec4 s = texture2D(specular, uv);\n#if defined WORLD && defined MC_NORMAL_MAP\n    vec4 n = texture2D(normals, uv);\n    gl_FragData[0] = n + s;\n#else\n    gl_FragData[0] = s;\n#endif\n#ifdef MC_SPECULAR_MAP\n    gl_FragData[0].a = 1.0;\n#endif\n}\n"
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // Default upgrade leaves MC_NORMAL_MAP and MC_SPECULAR_MAP undefined while keeping both samplers valid.
+    let def_r: UpgradeResult = upgrade_to_core(src, .Fragment, opts)
+    assert !def_r.source.contains("#define MC_NORMAL_MAP")
+    assert !def_r.source.contains("#define MC_SPECULAR_MAP")
+    assert def_r.source.contains("uniform sampler2D normals;")
+    assert def_r.source.contains("uniform sampler2D specular;")
+    assert def_r.source.contains("texture(specular, uv)")
+    assert def_r.source.contains("texture(normals, uv)")
+    assert !upgrade_to_core(def_r.source, .Fragment, opts).changed
+
+    // Opt-in normal map only emits MC_NORMAL_MAP (not MC_SPECULAR_MAP) and stays idempotent.
+    let n_only: PbrMapMacros = PbrMapMacros { normal_map: true, specular_map: false }
+    let nr1: UpgradeResult = upgrade_to_core_with_pbr(src, .Fragment, opts, .Block, n_only)
+    assert nr1.source.contains("#ifndef MC_NORMAL_MAP\n#define MC_NORMAL_MAP\n#endif\n")
+    assert !nr1.source.contains("#define MC_SPECULAR_MAP")
+    assert !upgrade_to_core_with_pbr(nr1.source, .Fragment, opts, .Block, n_only).changed
+
+    // Opt-in both emits both macros only when referenced and stays idempotent.
+    let both: PbrMapMacros = PbrMapMacros { normal_map: true, specular_map: true }
+    let br1: UpgradeResult = upgrade_to_core_with_pbr(src, .Fragment, opts, .Block, both)
+    assert br1.source.contains("#ifndef MC_NORMAL_MAP\n#define MC_NORMAL_MAP\n#endif\n")
+    assert br1.source.contains("#ifndef MC_SPECULAR_MAP\n#define MC_SPECULAR_MAP\n#endif\n")
+    assert !upgrade_to_core_with_pbr(br1.source, .Fragment, opts, .Block, both).changed
+
+    // Unreferenced PBR macros are not injected even when enabled.
+    let plain: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    let pr: UpgradeResult = upgrade_to_core_with_pbr(plain, .Fragment, opts, .Block, both)
+    assert !pr.source.contains("MC_NORMAL_MAP")
+    assert !pr.source.contains("MC_SPECULAR_MAP")
+
+    // Zero-macro helper matches default behavior.
+    let zr: UpgradeResult = upgrade_to_core_with_pbr(src, .Fragment, opts, .Block, PbrMapMacros.none())
+    assert zr.source == def_r.source
 }
 
 test "compat inject_alpha_test handles funcs leading block comments and idempotency" {

@@ -66,6 +66,11 @@ public final class ShaderGbufferBridgeTest {
         testUniformCacheInvalidationOnProgramIdReuseAndCrossPackReset();
         testShadowGeometryFlagSeparationAndRecycledFboAndUnwind();
         testSkippedShadowStageVanillaProgramPassthrough();
+        testDefaultPbrFallbackTexturesAndActiveUnitRestore();
+        testAtlasSizeUniformCachingAndEntityThreshold();
+        testSkyVoidSkirtDrawOnceStateRestoreAndRelease();
+        testStageAlphaTestRefLiveOverridePreservation();
+        testLwjgl3AndLwjgl2AuxBindings();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1223,7 +1228,7 @@ public final class ShaderGbufferBridgeTest {
 
         // Live per-draw updates while terrain is active upload immediately with 0 extra lookups.
         int lookupsAfterFirstBind = gl.uniformLookupCount;
-        checkEq(6, lookupsAfterFirstBind - lookupsBeforeTerrain, "6 uniform lookups on first bind of prog 104");
+        checkEq(9, lookupsAfterFirstBind - lookupsBeforeTerrain, "9 uniform lookups on first bind of prog 104");
         bridge.setChunkOffset(Float.NaN, 12.0f, Float.POSITIVE_INFINITY);
         checkNear(0.0f, gl.lastVec3[0], 0.0f, "NaN chunkOffset x -> 0");
         checkNear(12.0f, gl.lastVec3[1], 0.0f, "live chunkOffset y");
@@ -1275,7 +1280,7 @@ public final class ShaderGbufferBridgeTest {
 
         bridge.invalidateUniformLocationCache();
         bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
-        checkEq(lookupsAfterFirstBind + 6, gl.uniformLookupCount, "invalidate forces re-query");
+        checkEq(lookupsAfterFirstBind + 9, gl.uniformLookupCount, "invalidate forces re-query");
         bridge.endStage();
 
         // Program 105 resolves marrow_TextureMatrix[0] fallback and entityId=2026.
@@ -5563,6 +5568,770 @@ public final class ShaderGbufferBridgeTest {
             }
             return ShaderGbufferBridge.GL_NONE;
         }
+    }
+
+    private static final class PbrAtlasSkyGl extends FakeExtendedGl {
+        int activeTex = ShaderGbufferBridge.GL_TEXTURE0;
+        final Map<Integer, Integer> boundTexByUnit = new HashMap<Integer, Integer>();
+        final Map<Integer, byte[]> texPixels = new HashMap<Integer, byte[]>();
+        final Map<Integer, int[]> texDims = new HashMap<Integer, int[]>();
+        final Map<Integer, Map<Integer, Integer>> texParams = new HashMap<Integer, Map<Integer, Integer>>();
+        final Map<Integer, int[]> ivec2Uploads = new HashMap<Integer, int[]>();
+        final List<Integer> deletedTextures = new ArrayList<Integer>();
+        final List<Integer> deletedVaos = new ArrayList<Integer>();
+        final List<Integer> deletedVbos = new ArrayList<Integer>();
+        boolean extendedEnabled = true;
+        int nextTex = 500;
+        int nextVao = 700;
+        int nextVbo = 800;
+        int genTexCalls;
+        int genVaoCalls;
+        int genVboCalls;
+        int texLevelQueries;
+        int ivec2UploadCount;
+        int drawArraysCount;
+        int lastDrawMode;
+        int lastDrawCount;
+        int drawProgram;
+        int drawRenderStage = -1;
+        boolean drawDepthMask;
+        boolean drawCullFace;
+        boolean drawBlend;
+        int drawVao;
+        int boundVao;
+        int boundArrayBuf;
+        boolean cullFaceEnabled;
+        boolean blendEnabled;
+        boolean lastTexImageDirect;
+        int lastTexImageInternalFmt;
+        boolean lastBufferDirect;
+        byte[] lastVboBytes;
+        int failGenTexOnCall = -1;
+        int failTexImageOnCall = -1;
+        int texImageCalls;
+        int failGenVboOnCall = -1;
+        int renderStageUniformLoc = -1;
+
+        void bindExternalTex(int unit, int texId, int w, int h) {
+            boundTexByUnit.put(Integer.valueOf(unit), Integer.valueOf(texId));
+            texDims.put(Integer.valueOf(texId), new int[] { w, h });
+        }
+
+        int boundTexAt(int unit) {
+            Integer v = boundTexByUnit.get(Integer.valueOf(unit));
+            return v != null ? v.intValue() : 0;
+        }
+
+        @Override
+        public boolean hasExtendedGlOps() {
+            return extendedEnabled;
+        }
+
+        @Override
+        public void activeTexture(int textureUnit) {
+            super.activeTexture(textureUnit);
+            activeTex = textureUnit;
+        }
+
+        @Override
+        public void bindTexture2D(int texture) {
+            super.bindTexture2D(texture);
+            boundTexByUnit.put(Integer.valueOf(activeTex - ShaderGbufferBridge.GL_TEXTURE0), Integer.valueOf(texture));
+        }
+
+        @Override
+        public int genTexture() {
+            genTexCalls++;
+            if (failGenTexOnCall == genTexCalls || nextTex <= 0) {
+                return 0;
+            }
+            return nextTex++;
+        }
+
+        @Override
+        public void deleteTexture(int texture) {
+            deletedTextures.add(Integer.valueOf(texture));
+        }
+
+        @Override
+        public void texImage2D(
+                int target, int level, int internalFormat, int width, int height,
+                int format, int type, ByteBuffer pixels) {
+            texImageCalls++;
+            if (failTexImageOnCall == texImageCalls) {
+                throw new RuntimeException("simulated texImage2D failure");
+            }
+            lastTexImageDirect = pixels != null && pixels.isDirect();
+            lastTexImageInternalFmt = internalFormat;
+            int cur = boundTexAt(activeTex - ShaderGbufferBridge.GL_TEXTURE0);
+            if (pixels != null) {
+                byte[] copy = new byte[pixels.remaining()];
+                ByteBuffer dup = pixels.duplicate();
+                dup.get(copy);
+                texPixels.put(Integer.valueOf(cur), copy);
+            }
+            texDims.put(Integer.valueOf(cur), new int[] { width, height });
+        }
+
+        @Override
+        public void texParameteri(int target, int pname, int param) {
+            int cur = boundTexAt(activeTex - ShaderGbufferBridge.GL_TEXTURE0);
+            Map<Integer, Integer> map = texParams.get(Integer.valueOf(cur));
+            if (map == null) {
+                map = new HashMap<Integer, Integer>();
+                texParams.put(Integer.valueOf(cur), map);
+            }
+            map.put(Integer.valueOf(pname), Integer.valueOf(param));
+        }
+
+        @Override
+        public int getTexLevelParameteri(int target, int level, int pname) {
+            texLevelQueries++;
+            int cur = boundTexAt(activeTex - ShaderGbufferBridge.GL_TEXTURE0);
+            int[] d = texDims.get(Integer.valueOf(cur));
+            if (d == null) {
+                return 0;
+            }
+            if (pname == ShaderGbufferBridge.GL_TEXTURE_WIDTH) {
+                return d[0];
+            }
+            if (pname == ShaderGbufferBridge.GL_TEXTURE_HEIGHT) {
+                return d[1];
+            }
+            return 0;
+        }
+
+        @Override
+        public void uniform2i(int location, int v0, int v1) {
+            ivec2UploadCount++;
+            ivec2Uploads.put(Integer.valueOf(location), new int[] { v0, v1 });
+        }
+
+        @Override
+        public void setGlCapEnabled(int cap, boolean enabled) {
+            if (cap == ShaderGbufferBridge.GL_CULL_FACE) {
+                cullFaceEnabled = enabled;
+            } else if (cap == ShaderGbufferBridge.GL_BLEND) {
+                blendEnabled = enabled;
+            } else {
+                super.setGlCapEnabled(cap, enabled);
+            }
+        }
+
+        @Override
+        public boolean isGlCapEnabled(int cap) {
+            if (cap == ShaderGbufferBridge.GL_CULL_FACE) {
+                return cullFaceEnabled;
+            }
+            if (cap == ShaderGbufferBridge.GL_BLEND) {
+                return blendEnabled;
+            }
+            return super.isGlCapEnabled(cap);
+        }
+
+        @Override
+        public int getGlInteger(int pname) {
+            if (pname == ShaderGbufferBridge.GL_ACTIVE_TEXTURE) {
+                return activeTex;
+            }
+            if (pname == ShaderGbufferBridge.GL_TEXTURE_BINDING_2D) {
+                return boundTexAt(activeTex - ShaderGbufferBridge.GL_TEXTURE0);
+            }
+            if (pname == ShaderGbufferBridge.GL_VERTEX_ARRAY_BINDING) {
+                return boundVao;
+            }
+            if (pname == ShaderGbufferBridge.GL_ARRAY_BUFFER_BINDING) {
+                return boundArrayBuf;
+            }
+            return super.getGlInteger(pname);
+        }
+
+        @Override
+        public int genVertexArray() {
+            genVaoCalls++;
+            if (nextVao <= 0) {
+                return 0;
+            }
+            return nextVao++;
+        }
+
+        @Override
+        public void deleteVertexArray(int vao) {
+            deletedVaos.add(Integer.valueOf(vao));
+        }
+
+        @Override
+        public void bindVertexArray(int vao) {
+            boundVao = vao;
+        }
+
+        @Override
+        public int genBuffer() {
+            genVboCalls++;
+            if (failGenVboOnCall == genVboCalls || nextVbo <= 0) {
+                return 0;
+            }
+            return nextVbo++;
+        }
+
+        @Override
+        public void deleteBuffer(int buffer) {
+            deletedVbos.add(Integer.valueOf(buffer));
+        }
+
+        @Override
+        public void bindBuffer(int target, int buffer) {
+            if (target == ShaderGbufferBridge.GL_ARRAY_BUFFER) {
+                boundArrayBuf = buffer;
+            }
+        }
+
+        @Override
+        public void bufferData(int target, ByteBuffer data, int usage) {
+            lastBufferDirect = data != null && data.isDirect();
+            if (data != null) {
+                byte[] copy = new byte[data.remaining()];
+                data.duplicate().get(copy);
+                lastVboBytes = copy;
+            }
+        }
+
+        @Override
+        public void drawArrays(int mode, int first, int count) {
+            drawArraysCount++;
+            lastDrawMode = mode;
+            lastDrawCount = count;
+            drawProgram = boundProgram;
+            drawDepthMask = depthMask;
+            drawCullFace = cullFaceEnabled;
+            drawBlend = blendEnabled;
+            drawVao = boundVao;
+            if (renderStageUniformLoc >= 0) {
+                Integer rs = intUploads.get(Integer.valueOf(renderStageUniformLoc));
+                drawRenderStage = rs != null ? rs.intValue() : -1;
+            }
+        }
+    }
+
+    public static final class FakeLwjgl3Aux {
+        static int activeTex = ShaderGbufferBridge.GL_TEXTURE0;
+        static int nextTex = 30;
+        static int nextVao = 40;
+        static int nextBuf = 50;
+        static int deletedTex;
+        static int deletedVao;
+        static int deletedBuf;
+        static int lastUni2iLoc;
+        static int lastUni2i0;
+        static int lastUni2i1;
+        static int lastTexImgW;
+        static int lastTexImgFmt;
+        static int lastTexParam;
+        static int drawCalls;
+        static boolean lastDepthMask = true;
+
+        static void reset() {
+            activeTex = ShaderGbufferBridge.GL_TEXTURE0;
+            nextTex = 30; nextVao = 40; nextBuf = 50;
+            deletedTex = 0; deletedVao = 0; deletedBuf = 0;
+            lastUni2iLoc = -1; lastUni2i0 = 0; lastUni2i1 = 0;
+            lastTexImgW = 0; lastTexImgFmt = 0; lastTexParam = 0;
+            drawCalls = 0; lastDepthMask = true;
+        }
+
+        public static void glBindFramebuffer(int t, int f) { }
+        public static void glBlitFramebuffer(int a, int b, int c, int d, int e, int f, int g, int h, int m, int fl) { }
+        public static void glDrawBuffers(int[] b) { }
+        public static void glUseProgram(int p) { }
+        public static void glViewport(int x, int y, int w, int h) { }
+        public static void glActiveTexture(int u) { activeTex = u; }
+        public static void glBindTexture(int t, int tex) { }
+        public static int glGetInteger(int p) { return p == ShaderGbufferBridge.GL_ACTIVE_TEXTURE ? activeTex : 0; }
+        public static void glGetIntegerv(int p, int[] o) { }
+        public static void glClear(int m) { }
+        public static void glDepthMask(boolean f) { lastDepthMask = f; }
+        public static boolean glGetBoolean(int p) { return lastDepthMask; }
+        public static int glGenTextures() { return nextTex++; }
+        public static void glDeleteTextures(int t) { deletedTex = t; }
+        public static void glTexImage2D(int t, int l, int inf, int w, int h, int b, int f, int ty, ByteBuffer px) {
+            lastTexImgW = w;
+            lastTexImgFmt = inf;
+        }
+        public static void glTexParameteri(int t, int p, int v) { lastTexParam = v; }
+        public static void glGetTexLevelParameteriv(int t, int l, int p, int[] out) {
+            out[0] = (p == ShaderGbufferBridge.GL_TEXTURE_WIDTH) ? 1024 : 512;
+        }
+        public static void glUniform2i(int loc, int v0, int v1) {
+            lastUni2iLoc = loc; lastUni2i0 = v0; lastUni2i1 = v1;
+        }
+        public static int glGenVertexArrays() { return nextVao++; }
+        public static void glDeleteVertexArrays(int v) { deletedVao = v; }
+        public static void glBindVertexArray(int v) { }
+        public static int glGenBuffers() { return nextBuf++; }
+        public static void glDeleteBuffers(int b) { deletedBuf = b; }
+        public static void glBindBuffer(int t, int b) { }
+        public static void glBufferData(int t, ByteBuffer d, int u) { }
+        public static void glEnableVertexAttribArray(int i) { }
+        public static void glVertexAttribPointer(int i, int s, int t, boolean n, int st, long o) { }
+        public static void glDrawArrays(int m, int f, int c) { drawCalls++; }
+    }
+
+    public static final class FakeLwjgl2Aux {
+        static int activeTex = ShaderGbufferBridge.GL_TEXTURE0 + 1;
+        static int nextTex = 60;
+        static int deletedTex;
+        static int lastUni2i0;
+        static int lastUni2i1;
+
+        static void reset() {
+            activeTex = ShaderGbufferBridge.GL_TEXTURE0 + 1;
+            nextTex = 60; deletedTex = 0; lastUni2i0 = 0; lastUni2i1 = 0;
+        }
+
+        public static void glDrawBuffers(IntBuffer b) { }
+        public static void glUseProgram(int p) { }
+        public static void glViewport(int x, int y, int w, int h) { }
+        public static void glActiveTexture(int u) { activeTex = u; }
+        public static void glBindTexture(int t, int tex) { }
+        public static int glGetInteger(int p) { return p == ShaderGbufferBridge.GL_ACTIVE_TEXTURE ? activeTex : 0; }
+        public static void glGetInteger(int p, IntBuffer o) { }
+        public static int glGenTextures() { return nextTex++; }
+        public static void glDeleteTextures(int t) { deletedTex = t; }
+        public static void glTexImage2D(int t, int l, int inf, int w, int h, int b, int f, int ty, ByteBuffer px) { }
+        public static void glTexParameteri(int t, int p, int v) { }
+        public static int glGetTexLevelParameteri(int t, int l, int p) {
+            return (p == ShaderGbufferBridge.GL_TEXTURE_WIDTH) ? 512 : 256;
+        }
+        public static void glUniform2i(int loc, int v0, int v1) { lastUni2i0 = v0; lastUni2i1 = v1; }
+    }
+
+    private static void testDefaultPbrFallbackTexturesAndActiveUnitRestore() {
+        checkEq(3, ShaderGbufferBridge.DEFAULT_NORMAL_TEX_UNIT, "DEFAULT_NORMAL_TEX_UNIT is 3");
+        checkEq(31, ShaderGbufferBridge.DEFAULT_SPECULAR_TEX_UNIT, "DEFAULT_SPECULAR_TEX_UNIT is 31");
+
+        PbrAtlasSkyGl gl = new PbrAtlasSkyGl();
+        gl.bindExternalTex(0, 77, 1024, 1024);
+        gl.activeTex = ShaderGbufferBridge.GL_TEXTURE0 + 2;
+        gl.setUniformLocation(104, "normals", 40);
+        gl.setUniformLocation(104, "specular", 41);
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.configureFramebuffers(10, 0, 0, 1024);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setEnabled(true);
+
+        checkEq(0, bridge.getOwnedDefaultNormalTex(), "no default normal tex before first bind");
+        checkEq(0, bridge.getOwnedDefaultSpecularTex(), "no default specular tex before first bind");
+
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(2, gl.genTexCalls, "two default PBR textures allocated lazily");
+        int nTex = bridge.getOwnedDefaultNormalTex();
+        int sTex = bridge.getOwnedDefaultSpecularTex();
+        check(nTex == 500 && sTex == 501, "owned PBR texture IDs cached");
+        check(gl.lastTexImageDirect, "texImage2D received direct ByteBuffer");
+        checkEq(ShaderGbufferBridge.GL_RGBA8, gl.lastTexImageInternalFmt, "GL_RGBA8 internal format");
+        byte[] nPx = gl.texPixels.get(Integer.valueOf(nTex));
+        byte[] sPx = gl.texPixels.get(Integer.valueOf(sTex));
+        checkEq((byte) 128, nPx[0], "default normal R=128");
+        checkEq((byte) 128, nPx[1], "default normal G=128");
+        checkEq((byte) 255, nPx[2], "default normal B=255");
+        checkEq((byte) 255, nPx[3], "default normal A=255");
+        checkEq((byte) 0, sPx[0], "default specular R=0");
+        checkEq((byte) 0, sPx[1], "default specular G=0");
+        checkEq((byte) 0, sPx[2], "default specular B=0");
+        checkEq((byte) 0, sPx[3], "default specular A=0");
+        checkEq(ShaderGbufferBridge.GL_NEAREST,
+                gl.texParams.get(Integer.valueOf(nTex)).get(Integer.valueOf(ShaderGbufferBridge.GL_TEXTURE_MIN_FILTER)).intValue(),
+                "default normal min filter NEAREST");
+        checkEq(ShaderGbufferBridge.GL_CLAMP_TO_EDGE,
+                gl.texParams.get(Integer.valueOf(nTex)).get(Integer.valueOf(ShaderGbufferBridge.GL_TEXTURE_WRAP_S)).intValue(),
+                "default normal wrap S CLAMP_TO_EDGE");
+        checkEq(0,
+                gl.texParams.get(Integer.valueOf(nTex)).get(Integer.valueOf(ShaderGbufferBridge.GL_TEXTURE_MAX_LEVEL)).intValue(),
+                "default normal max level 0");
+        checkEq(nTex, gl.boundTexAt(ShaderGbufferBridge.DEFAULT_NORMAL_TEX_UNIT), "normal tex bound on unit 3");
+        checkEq(sTex, gl.boundTexAt(ShaderGbufferBridge.DEFAULT_SPECULAR_TEX_UNIT), "specular tex bound on unit 31");
+        checkEq(77, gl.boundTexAt(0), "unit 0 albedo untouched");
+        checkEq(ShaderGbufferBridge.DEFAULT_NORMAL_TEX_UNIT, gl.intUploads.get(Integer.valueOf(40)).intValue(), "normals uniform -> 3");
+        checkEq(ShaderGbufferBridge.DEFAULT_SPECULAR_TEX_UNIT, gl.intUploads.get(Integer.valueOf(41)).intValue(), "specular uniform -> 31");
+        checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 2, gl.activeTex, "GL_ACTIVE_TEXTURE restored after PBR bind");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // Draw-scoped mode reuses existing textures and restores GL_ACTIVE_TEXTURE.
+        gl.intUploads.clear();
+        gl.boundTexByUnit.put(Integer.valueOf(3), Integer.valueOf(0));
+        gl.boundTexByUnit.put(Integer.valueOf(31), Integer.valueOf(0));
+        gl.activeTex = ShaderGbufferBridge.GL_TEXTURE0 + 1;
+        bridge.setDrawScopedSwap(true);
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.onBeforeDraw();
+        checkEq(2, gl.genTexCalls, "PBR textures reused in draw-scoped mode");
+        checkEq(nTex, gl.boundTexAt(3), "normal tex rebound on unit 3");
+        checkEq(sTex, gl.boundTexAt(31), "specular tex rebound on unit 31");
+        checkEq(3, gl.intUploads.get(Integer.valueOf(40)).intValue(), "draw-scoped normals -> 3");
+        checkEq(31, gl.intUploads.get(Integer.valueOf(41)).intValue(), "draw-scoped specular -> 31");
+        checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 1, gl.activeTex, "GL_ACTIVE_TEXTURE restored in draw-scoped mode");
+        bridge.onAfterDraw();
+        bridge.endStage();
+        bridge.endFrame();
+
+        // releaseGlResources deletes both textures once and is idempotent.
+        bridge.releaseGlResources();
+        checkEq(0, bridge.getOwnedDefaultNormalTex(), "normal tex cleared after release");
+        checkEq(0, bridge.getOwnedDefaultSpecularTex(), "specular tex cleared after release");
+        checkEq(2, gl.deletedTextures.size(), "both PBR textures deleted");
+        bridge.releaseGlResources();
+        checkEq(2, gl.deletedTextures.size(), "second release is idempotent");
+
+        // Unsupported genTexture() fails once without spamming or issuing uniform1i.
+        PbrAtlasSkyGl noGen = new PbrAtlasSkyGl();
+        noGen.nextTex = 0;
+        noGen.setUniformLocation(104, "specular", 41);
+        ShaderGbufferBridge noGenBridge = new ShaderGbufferBridge(noGen);
+        noGenBridge.setDrawScopedSwap(false);
+        noGenBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        noGenBridge.setEnabled(true);
+        noGenBridge.beginFrame();
+        noGenBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        noGenBridge.endStage();
+        noGenBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        noGenBridge.endStage();
+        noGenBridge.endFrame();
+        checkEq(1, noGen.genTexCalls, "genTexture not spammed after returning 0");
+        check(!noGen.intUploads.containsKey(Integer.valueOf(41)), "no specular uniform upload without texture");
+
+        // Partial allocation failure cleans up the first texture and restores active unit.
+        PbrAtlasSkyGl failSecond = new PbrAtlasSkyGl();
+        failSecond.failTexImageOnCall = 2;
+        failSecond.activeTex = ShaderGbufferBridge.GL_TEXTURE0 + 2;
+        failSecond.setUniformLocation(104, "normals", 40);
+        ShaderGbufferBridge failBridge = new ShaderGbufferBridge(failSecond);
+        failBridge.setDrawScopedSwap(false);
+        failBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        failBridge.setEnabled(true);
+        failBridge.beginFrame();
+        failBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        failBridge.endStage();
+        failBridge.endFrame();
+        checkEq(0, failBridge.getOwnedDefaultNormalTex(), "failed pair leaves normal tex 0");
+        checkEq(0, failBridge.getOwnedDefaultSpecularTex(), "failed pair leaves specular tex 0");
+        checkEq(2, failSecond.deletedTextures.size(), "both partial textures deleted on throw");
+        checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 2, failSecond.activeTex, "active unit restored on throw");
+    }
+
+    private static void testAtlasSizeUniformCachingAndEntityThreshold() {
+        PbrAtlasSkyGl gl = new PbrAtlasSkyGl();
+        gl.setUniformLocation(104, "atlasSize", 60);
+        gl.setUniformLocation(105, "atlasSize", 61);
+        gl.bindExternalTex(0, 11, 1024, 1024);
+        gl.activeTex = ShaderGbufferBridge.GL_TEXTURE0 + 2;
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, 105);
+        bridge.setEnabled(true);
+
+        // Legacy mode: 1024x1024 block atlas -> (1024, 1024), active texture restored.
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        int[] got = gl.ivec2Uploads.get(Integer.valueOf(60));
+        checkEq(1024, got[0], "legacy atlasSize.x=1024");
+        checkEq(1024, got[1], "legacy atlasSize.y=1024");
+        checkEq(2, gl.texLevelQueries, "queried width and height once");
+        checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 2, gl.activeTex, "active unit restored after atlas query");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // Draw-scoped mode: draw 1 uses cached 1024x1024 (0 new queries), draw 2 swaps only unit 0 to 64x64 mob skin.
+        bridge.setDrawScopedSwap(true);
+        gl.ivec2UploadCount = 0;
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES);
+        bridge.onBeforeDraw();
+        got = gl.ivec2Uploads.get(Integer.valueOf(61));
+        checkEq(1024, got[0], "draw-scoped item atlasSize.x=1024");
+        checkEq(2, gl.texLevelQueries, "1024x1024 served from texture dimension cache");
+        checkEq(1, gl.ivec2UploadCount, "uploaded once for item");
+        bridge.onAfterDraw();
+
+        // Same texture, dirty == 0 -> skipped upload.
+        bridge.onBeforeDraw();
+        checkEq(1, gl.ivec2UploadCount, "unchanged atlas skips redundant uniform2i");
+        bridge.onAfterDraw();
+
+        // Swap to 64x64 mob skin with dirty == 0 -> (0, 0).
+        gl.bindExternalTex(0, 12, 64, 64);
+        bridge.onBeforeDraw();
+        got = gl.ivec2Uploads.get(Integer.valueOf(61));
+        checkEq(0, got[0], "64x64 mob skin atlasSize.x=0");
+        checkEq(0, got[1], "64x64 mob skin atlasSize.y=0");
+        checkEq(4, gl.texLevelQueries, "queried mob skin once");
+        checkEq(2, gl.ivec2UploadCount, "uploaded (0, 0) on mob skin swap");
+        bridge.onAfterDraw();
+
+        // Threshold check: 255x256 -> (0, 0), 256x128 -> (256, 128).
+        gl.bindExternalTex(0, 13, 255, 256);
+        bridge.onBeforeDraw();
+        checkEq(0, gl.ivec2Uploads.get(Integer.valueOf(61))[0], "255 width -> 0");
+        bridge.onAfterDraw();
+        gl.bindExternalTex(0, 14, 256, 128);
+        bridge.onBeforeDraw();
+        got = gl.ivec2Uploads.get(Integer.valueOf(61));
+        checkEq(256, got[0], "256 width -> 256");
+        checkEq(128, got[1], "256x128 height -> 128");
+        bridge.onAfterDraw();
+
+        // Swap back to cached 1024x1024 -> 0 new getTexLevelParameteri queries.
+        int qBefore = gl.texLevelQueries;
+        gl.bindExternalTex(0, 11, 1024, 1024);
+        bridge.onBeforeDraw();
+        checkEq(1024, gl.ivec2Uploads.get(Integer.valueOf(61))[0], "back to 1024 from cache");
+        checkEq(qBefore, gl.texLevelQueries, "cache hit on swap back");
+        bridge.onAfterDraw();
+        bridge.endStage();
+        bridge.endFrame();
+
+        // invalidateAllPackCaches clears cached dimensions for recycled texture ID 11.
+        bridge.invalidateAllPackCaches();
+        gl.bindExternalTex(0, 11, 2048, 1024);
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.onBeforeDraw();
+        got = gl.ivec2Uploads.get(Integer.valueOf(60));
+        checkEq(2048, got[0], "recycled texture re-queried after invalidateAllPackCaches");
+        checkEq(1024, got[1], "recycled texture height=1024");
+        checkEq(qBefore + 2, gl.texLevelQueries, "re-queried width and height after invalidation");
+        bridge.onAfterDraw();
+        bridge.endStage();
+        bridge.endFrame();
+    }
+
+    private static void testSkyVoidSkirtDrawOnceStateRestoreAndRelease() {
+        PbrAtlasSkyGl gl = new PbrAtlasSkyGl();
+        gl.setUniformLocation(11, "ModelViewMat", 1);
+        gl.setUniformLocation(11, "ProjMat", 2);
+        gl.setUniformLocation(101, "renderStage", 50);
+        gl.renderStageUniformLoc = 50;
+        gl.depthMask = true;
+        gl.cullFaceEnabled = true;
+        gl.blendEnabled = true;
+        gl.boundVao = 99;
+        gl.boundArrayBuf = 88;
+        gl.boundProgram = 11;
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(true);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        bridge.setEnabled(true);
+
+        boolean prevDrawSwapped = MarrowBridge.gbufferDrawSwapped;
+        try {
+            bridge.beginFrame();
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+            bridge.interceptUseProgram(11);
+            float[] id = new float[16];
+            ShaderGbufferBridge.setIdentity4x4(id);
+            bridge.onGlUniformMatrix4fv(1, false, FloatBuffer.wrap(id));
+            bridge.onGlUniformMatrix4fv(2, false, FloatBuffer.wrap(id));
+            bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_SKY);
+
+            bridge.onBeforeDraw();
+            checkEq(0, gl.drawArraysCount, "void skirt not drawn before sky disc completes");
+            bridge.onAfterDraw();
+            checkEq(1, gl.drawArraysCount, "void skirt drawn once on onAfterDraw");
+            checkEq(ShaderGbufferBridge.GL_TRIANGLES, gl.lastDrawMode, "GL_TRIANGLES mode");
+            checkEq(72, gl.lastDrawCount, "72 vertices (8 skirt quads + 8 cap tris)");
+            checkEq(101, gl.drawProgram, "drawn with active gbuffers_skybasic program");
+            checkEq(11, gl.boundProgram, "vanilla program restored after void skirt draw");
+            checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_VOID, gl.drawRenderStage, "renderStage was VOID during draw");
+            checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SKY, gl.intUploads.get(Integer.valueOf(50)).intValue(), "renderStage restored to SKY");
+            check(!gl.drawDepthMask, "depthMask was false during void skirt draw");
+            check(!gl.drawCullFace, "GL_CULL_FACE was disabled during void skirt draw");
+            check(!gl.drawBlend, "GL_BLEND was disabled during void skirt draw");
+            check(gl.depthMask, "depthMask restored");
+            check(gl.cullFaceEnabled, "GL_CULL_FACE restored");
+            check(gl.blendEnabled, "GL_BLEND restored");
+            checkEq(99, gl.boundVao, "previous VAO restored");
+            checkEq(88, gl.boundArrayBuf, "previous ARRAY_BUFFER restored");
+            checkEq(700, bridge.getOwnedSkyVoidVao(), "VAO cached");
+            checkEq(800, bridge.getOwnedSkyVoidVbo(), "VBO cached");
+            checkEq(700, gl.drawVao, "bound owned VAO during draw");
+            check(gl.lastBufferDirect && gl.lastVboBytes.length == 72 * 7 * 4, "VBO is direct 2016-byte buffer");
+            FloatBuffer fb = ByteBuffer.wrap(gl.lastVboBytes).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            for (int v = 0; v < 72; v++) {
+                float x = fb.get(); float y = fb.get(); float z = fb.get();
+                float r = fb.get(); float g = fb.get(); float b = fb.get(); float a = fb.get();
+                check(Float.isFinite(x) && Float.isFinite(y) && Float.isFinite(z), "finite vertex pos");
+                check(r == 0.0f && g == 0.0f && b == 0.0f && a == 1.0f, "vertex color (0,0,0,1)");
+            }
+
+            // Second sky draw in same frame skips duplicate void skirt.
+            bridge.onBeforeDraw();
+            bridge.onAfterDraw();
+            checkEq(1, gl.drawArraysCount, "void skirt skipped on second draw in same frame");
+            bridge.endStage();
+            bridge.endFrame();
+
+            // Next frame draws once reusing the cached VAO/VBO.
+            bridge.beginFrame();
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+            bridge.interceptUseProgram(11);
+            bridge.onGlUniformMatrix4fv(1, false, FloatBuffer.wrap(id));
+            bridge.onGlUniformMatrix4fv(2, false, FloatBuffer.wrap(id));
+            bridge.onBeforeDraw();
+            bridge.onAfterDraw();
+            checkEq(2, gl.drawArraysCount, "void skirt drawn once on frame 2");
+            checkEq(1, gl.genVaoCalls, "VAO reused across frames");
+            checkEq(1, gl.genVboCalls, "VBO reused across frames");
+            bridge.endStage();
+            bridge.endFrame();
+
+            // Legacy mode draws on endStage before restoring vanilla program.
+            bridge.setDrawScopedSwap(false);
+            bridge.beginFrame();
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+            checkEq(2, gl.drawArraysCount, "legacy mode waits for endStage");
+            bridge.endStage();
+            checkEq(3, gl.drawArraysCount, "legacy mode draws void skirt in endStage");
+            checkEq(101, gl.drawProgram, "legacy draw used gbuffers_skybasic");
+            bridge.endFrame();
+
+            // Release deletes VAO and VBO once and is idempotent.
+            bridge.releaseGlResources();
+            checkEq(0, bridge.getOwnedSkyVoidVao(), "VAO cleared on release");
+            checkEq(0, bridge.getOwnedSkyVoidVbo(), "VBO cleared on release");
+            checkEq(1, gl.deletedVaos.size(), "VAO deleted once");
+            checkEq(1, gl.deletedVbos.size(), "VBO deleted once");
+            bridge.releaseGlResources();
+            checkEq(1, gl.deletedVaos.size(), "VAO release idempotent");
+        } finally {
+            MarrowBridge.setGbufferDrawSwapped(prevDrawSwapped);
+        }
+
+        // Without extended GL ops, void skirt does not allocate or draw (avoids writing depth without depthMask).
+        PbrAtlasSkyGl noExt = new PbrAtlasSkyGl();
+        noExt.extendedEnabled = false;
+        ShaderGbufferBridge noExtBridge = new ShaderGbufferBridge(noExt);
+        noExtBridge.setDrawScopedSwap(false);
+        noExtBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        noExtBridge.setEnabled(true);
+        noExtBridge.beginFrame();
+        noExtBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        noExtBridge.endStage();
+        noExtBridge.endFrame();
+        checkEq(0, noExt.genVaoCalls, "no VAO without extended GL ops");
+        checkEq(0, noExt.drawArraysCount, "no draw without extended GL ops");
+    }
+
+    private static void testStageAlphaTestRefLiveOverridePreservation() {
+        PbrAtlasSkyGl gl = new PbrAtlasSkyGl();
+        gl.setUniformLocation(115, "alphaTestRef", 70);
+        gl.setUniformLocation(123, "alphaTestRef", 71);
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK, 115);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 123);
+        bridge.setEnabled(true);
+
+        float[] refs = new float[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        Arrays.fill(refs, Float.NaN);
+        refs[ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK] = 0.004f;
+        refs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 0.0001f;
+        bridge.setStageAlphaTestRefs(refs);
+        checkNear(0.004f, bridge.getStageAlphaTestRef(ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK), 1.0e-6f, "getter damagedblock");
+
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK);
+        checkNear(0.004f, gl.floatUploads.get(Integer.valueOf(70)).floatValue(), 1.0e-6f, "damagedblock uses 0.004 override");
+
+        // Live setAlphaTestRef(0.1f) must NOT overwrite active stage's explicit 0.004f override.
+        bridge.setAlphaTestRef(0.1f);
+        checkNear(0.1f, bridge.getAlphaTestRef(), 0.0f, "uniforms default updated to 0.1");
+        checkNear(0.004f, gl.floatUploads.get(Integer.valueOf(70)).floatValue(), 1.0e-6f, "live override preserved over 0.1 default");
+
+        // Updating active stage override uploads immediately in legacy mode.
+        bridge.setStageAlphaTestRef(ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK, 0.2f);
+        checkNear(0.2f, gl.floatUploads.get(Integer.valueOf(70)).floatValue(), 1.0e-6f, "live setStageAlphaTestRef uploaded");
+
+        // Clearing overrides falls back to 0.1 default immediately.
+        bridge.clearStageAlphaTestRefs();
+        check(Float.isNaN(bridge.getStageAlphaTestRef(ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK)), "cleared override is NaN");
+        checkNear(0.1f, gl.floatUploads.get(Integer.valueOf(70)).floatValue(), 1.0e-6f, "fallback to 0.1 after clear");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // Draw-scoped mode also preserves 0.0001 on water over setAlphaTestRef(0.0f).
+        bridge.setDrawScopedSwap(true);
+        bridge.setStageAlphaTestRefs(refs);
+        bridge.setAlphaTestRef(0.0f);
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        bridge.onBeforeDraw();
+        checkNear(0.0001f, gl.floatUploads.get(Integer.valueOf(71)).floatValue(), 1.0e-7f, "draw-scoped water preserves 0.0001");
+        bridge.onAfterDraw();
+        bridge.endStage();
+        bridge.endFrame();
+    }
+
+    private static void testLwjgl3AndLwjgl2AuxBindings() {
+        HostDiagRing diag = new HostDiagRing();
+        FakeLwjgl3Aux.reset();
+        Lwjgl3GlCallbacks cb3 = Lwjgl3GlCallbacks.bindFromClasses(
+                FakeLwjgl3Aux.class, FakeLwjgl3Aux.class, FakeLwjgl3Aux.class,
+                FakeLwjgl3Aux.class, FakeLwjgl3Aux.class, null, diag);
+        check(cb3 != null, "LWJGL3 aux bound");
+        int t3 = cb3.genTexture();
+        checkEq(30, t3, "LWJGL3 genTexture");
+        ByteBuffer px = ByteBuffer.allocateDirect(4);
+        cb3.texImage2D(ShaderGbufferBridge.GL_TEXTURE_2D, 0, ShaderGbufferBridge.GL_RGBA8, 1, 1,
+                ShaderGbufferBridge.GL_RGBA, ShaderGbufferBridge.GL_UNSIGNED_BYTE, px);
+        checkEq(1, FakeLwjgl3Aux.lastTexImgW, "LWJGL3 texImage2D width");
+        checkEq(ShaderGbufferBridge.GL_RGBA8, FakeLwjgl3Aux.lastTexImgFmt, "LWJGL3 texImage2D format");
+        cb3.texParameteri(ShaderGbufferBridge.GL_TEXTURE_2D, ShaderGbufferBridge.GL_TEXTURE_MIN_FILTER, ShaderGbufferBridge.GL_NEAREST);
+        checkEq(ShaderGbufferBridge.GL_NEAREST, FakeLwjgl3Aux.lastTexParam, "LWJGL3 texParameteri");
+        checkEq(1024, cb3.getTexLevelParameteri(ShaderGbufferBridge.GL_TEXTURE_2D, 0, ShaderGbufferBridge.GL_TEXTURE_WIDTH), "LWJGL3 getTexLevelParameteriv width fallback");
+        checkEq(512, cb3.getTexLevelParameteri(ShaderGbufferBridge.GL_TEXTURE_2D, 0, ShaderGbufferBridge.GL_TEXTURE_HEIGHT), "LWJGL3 getTexLevelParameteriv height fallback");
+        cb3.uniform2i(9, 1024, 512);
+        checkEq(9, FakeLwjgl3Aux.lastUni2iLoc, "LWJGL3 uniform2i loc");
+        checkEq(1024, FakeLwjgl3Aux.lastUni2i0, "LWJGL3 uniform2i v0");
+        checkEq(512, FakeLwjgl3Aux.lastUni2i1, "LWJGL3 uniform2i v1");
+        cb3.deleteTexture(t3);
+        checkEq(30, FakeLwjgl3Aux.deletedTex, "LWJGL3 deleteTexture");
+        int vao3 = cb3.genVertexArray();
+        int vbo3 = cb3.genBuffer();
+        checkEq(40, vao3, "LWJGL3 genVertexArray");
+        checkEq(50, vbo3, "LWJGL3 genBuffer");
+        cb3.bindVertexArray(vao3);
+        cb3.bindBuffer(ShaderGbufferBridge.GL_ARRAY_BUFFER, vbo3);
+        cb3.bufferData(ShaderGbufferBridge.GL_ARRAY_BUFFER, px, ShaderGbufferBridge.GL_STATIC_DRAW);
+        cb3.enableVertexAttribArray(0);
+        cb3.vertexAttribPointer(0, 3, ShaderGbufferBridge.GL_FLOAT, false, 28, 0L);
+        cb3.drawArrays(ShaderGbufferBridge.GL_TRIANGLES, 0, 72);
+        checkEq(1, FakeLwjgl3Aux.drawCalls, "LWJGL3 drawArrays");
+        cb3.deleteVertexArray(vao3);
+        cb3.deleteBuffer(vbo3);
+        checkEq(40, FakeLwjgl3Aux.deletedVao, "LWJGL3 deleteVertexArray");
+        checkEq(50, FakeLwjgl3Aux.deletedBuf, "LWJGL3 deleteBuffer");
+
+        FakeLwjgl2Aux.reset();
+        Lwjgl2GlCallbacks cb2 = Lwjgl2GlCallbacks.bindFromClasses(
+                FakeLwjgl2Aux.class, FakeLwjgl2Aux.class, FakeLwjgl2Aux.class,
+                null, FakeLwjgl2Ext.class, FakeLwjgl2Ext.class, diag);
+        check(cb2 != null, "LWJGL2 aux bound");
+        checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 1, cb2.getGlInteger(ShaderGbufferBridge.GL_ACTIVE_TEXTURE), "LWJGL2 getGlInteger");
+        int t2 = cb2.genTexture();
+        checkEq(60, t2, "LWJGL2 genTexture");
+        checkEq(512, cb2.getTexLevelParameteri(ShaderGbufferBridge.GL_TEXTURE_2D, 0, ShaderGbufferBridge.GL_TEXTURE_WIDTH), "LWJGL2 getTexLevelParameteri width");
+        cb2.uniform2i(4, 512, 256);
+        checkEq(512, FakeLwjgl2Aux.lastUni2i0, "LWJGL2 uniform2i v0");
+        checkEq(256, FakeLwjgl2Aux.lastUni2i1, "LWJGL2 uniform2i v1");
+        cb2.deleteTexture(t2);
+        checkEq(60, FakeLwjgl2Aux.deletedTex, "LWJGL2 deleteTexture");
     }
 
     private static void check(boolean cond, String msg) {
