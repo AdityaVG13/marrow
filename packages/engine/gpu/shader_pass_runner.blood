@@ -1937,6 +1937,9 @@ pub struct PrGeomLayoutVariant {
     priv proj_alias_loc: i32
     priv cu_range_start: u32
     priv cu_range_len: u32
+    priv loc_region_camera_rel: i32
+    priv loc_region_origin: i32
+    priv loc_render_stage: i32
 }
 
 /// Internal shader-host helper `PrCuState` exported for workspace callers.
@@ -4725,6 +4728,14 @@ priv fn pr_ensure_geom_layout_variant(
         cui += 1u64
     }
     let v_cu_len: u32 = rt.pass_cu_locs.len().to_u32() - v_cu_start
+    let loc_rel: i32 = -1i32
+    let loc_org: i32 = -1i32
+    if req_layout == .TerrainVertex20 {
+        gl_api.GlDispatch.bind_ubo_block(vprog, "RegionChunkOffsets", TERRAIN_ORIGIN_UBO_SLOT)
+        loc_rel = gl_api.GlDispatch.query_uniform_loc(vprog, "u_RegionCameraRel")
+        loc_org = gl_api.GlDispatch.query_uniform_loc(vprog, "u_RegionOrigin")
+    }
+    let loc_rs: i32 = gl_api.GlDispatch.query_uniform_loc(vprog, "renderStage")
     rt.geom_layout_variants.push(PrGeomLayoutVariant {
         source_pass_index: pidx_u32,
         layout: req_layout,
@@ -4735,6 +4746,9 @@ priv fn pr_ensure_geom_layout_variant(
         proj_alias_loc: v_proj_alias,
         cu_range_start: v_cu_start,
         cu_range_len: v_cu_len,
+        loc_region_camera_rel: loc_rel,
+        loc_region_origin: loc_org,
+        loc_render_stage: loc_rs,
     })
     .Linked(rt.geom_layout_variants.len() - 1u64)
 }
@@ -6803,6 +6817,155 @@ pub fn pr_bind_stage_pass_with_pool(
     true
 }
 
+
+/// Lazily compiles and binds the `TerrainVertex20` MDI geometry variant for `stage`.
+/// Returns `(bound, loc_region_camera_rel, loc_region_origin, uses_pack_blend, newly_linked)`.
+/// Caller owns any surrounding `save_state`/`restore_state` scope.
+pub fn pr_bind_tv20_stage_pass_with_pool(
+    mut rt: ShaderPassRuntime,
+    pool: TargetPool,
+    r: ShaderPassReadiness,
+    gbuffer_fbo: u32,
+    view_w: u32,
+    view_h: u32,
+    pack: CompiledZipPack,
+    stage: str,
+    default_alpha_ref: f32,
+    render_stage_id: i32,
+) -> (bool, i32, i32, bool, bool) needs { gl_api.GlDispatch } {
+    let fail: (bool, i32, i32, bool, bool) = (false, -1i32, -1i32, false, false)
+    if !r.ready || !r.gbuffers_enabled || !r.gbuffer_ready || !gl_api.GlDispatch.ready() {
+        return fail
+    }
+    let found: Option<u64> = .None
+    let si_scan: u64 = 0u64
+    while si_scan < rt.passes.len() {
+        if rt.passes[si_scan].stage == stage && rt.passes[si_scan].program != 0u32 {
+            found = .Some(si_scan)
+            break
+        }
+        si_scan += 1u64
+    }
+    if found.is_none() {
+        found = pr_resolve_linked_geom_pass(rt.passes, stage)
+    }
+    let .Some(i) = found else {
+        return fail
+    }
+    let pidx_u32: u32 = i.to_u32()
+    let newly_linked: bool = false
+    let vi_opt: Option<u64> = pr_find_geom_layout_variant(rt.geom_layout_variants, pidx_u32, .TerrainVertex20)
+    if vi_opt.is_none() {
+        if pr_has_variant_key(rt.failed_geom_layout_variants, pidx_u32, .TerrainVertex20) {
+            return fail
+        }
+        let cus: Vec<PrCustomUniform> = std.mem.replace<Vec<PrCustomUniform>>(
+            mut rt.custom_uniforms,
+            Vec.new<PrCustomUniform>(),
+        )
+        let decl_buf: Vec<DeclaredSampler> = Vec.new<DeclaredSampler>()
+        let chk_keys: Vec<(u32, glsl.GbufferVertexLayout)> = Vec.new<(u32, glsl.GbufferVertexLayout)>()
+        let wants_noise: bool = false
+        let need_std: bool = false
+        let gf: u32 = 0u32
+        let res: PrVariantResult = pr_ensure_geom_layout_variant(
+            mut rt,
+            pack,
+            i,
+            stage,
+            .TerrainVertex20,
+            rt.shadow_hardware_filtering,
+            cus.view_of(),
+            mut decl_buf,
+            mut chk_keys,
+            mut wants_noise,
+            mut need_std,
+            mut gf,
+        )
+        rt.custom_uniforms = move cus
+        match res {
+            .Linked(vi) => {
+                vi_opt = .Some(vi)
+                newly_linked = true
+                rt.msfu_geom_uploaded = false
+            },
+            .ReuseParent | .Failed => return fail,
+        }
+    }
+    let .Some(vi) = vi_opt else {
+        return fail
+    }
+    let bind_prog: u32 = rt.geom_layout_variants[vi].program
+    if bind_prog == 0u32 {
+        return fail
+    }
+    let alpha_loc: i32 = rt.geom_layout_variants[vi].uniform_locs.loc_alpha_test_ref
+    let loc_rel: i32 = rt.geom_layout_variants[vi].loc_region_camera_rel
+    let loc_org: i32 = rt.geom_layout_variants[vi].loc_region_origin
+    let loc_rs: i32 = rt.geom_layout_variants[vi].loc_render_stage
+    if newly_linked {
+        // Return early so caller can re-upload current-frame geometry uniforms before binding.
+        return (false, loc_rel, loc_org, false, true)
+    }
+    let is_shadow: bool = rt.passes[i].kind == .Shadow
+    let is_translucent: bool = !is_shadow && pr_is_translucent_water_stage(stage)
+    if !pr_run_bind_preamble(rt, pool, r.ready, r.gbuffers_enabled, r.gbuffer_ready, view_w, view_h, is_shadow, is_translucent) {
+        return fail
+    }
+    let plan: PassBindingPlan = copy_pass_binding_plan(rt.passes[i].bindings)
+    let stage_fbo: u32 = if rt.passes[i].fbo != 0u32 {
+        rt.passes[i].fbo
+    } else if rt.passes[i].kind == .Gbuffers {
+        gbuffer_fbo
+    } else {
+        0u32
+    }
+    if stage_fbo != 0u32 {
+        let bw: i32 = if rt.passes[i].target_w > 0u32 { rt.passes[i].target_w.to_i32() } else { view_w.to_i32() }
+        let bh: i32 = if rt.passes[i].target_h > 0u32 { rt.passes[i].target_h.to_i32() } else { view_h.to_i32() }
+        gl_api.GlDispatch.bind_fbo(stage_fbo, bw, bh)
+    }
+    TargetPool.bind_pass_reads_gpu(pool, plan, 0u32)
+    bind_pass_custom_and_noise_reads(rt, i)
+    let active_mask: u8 = if pool.allocated_shadow_mask != 0u8 { 0x0Fu8 } else { 0u8 }
+    let active_layout: Vec<u32> = Vec.new<u32>()
+    bind_aux_pass_reads(
+        pool,
+        plan,
+        rt.passes[i].shadow_raw_mask,
+        rt.passes[i].shadow_pcf_mask,
+        rt.passes[i].layout_shadow_units.view_of(),
+        rt.shadow_sampler_raw,
+        rt.shadow_sampler_pcf,
+        mut active_mask,
+        mut active_layout,
+    )
+    gl_api.GlDispatch.use_program(bind_prog)
+    if alpha_loc >= 0i32 {
+        let ref_v: f32 = if i < rt.pass_has_alpha_ref.len() && rt.pass_has_alpha_ref[i] {
+            rt.pass_alpha_ref[i]
+        } else {
+            default_alpha_ref
+        }
+        upload_cached_uniform_1f(alpha_loc, pr_sanitize_finite_f32(ref_v, default_alpha_ref))
+    }
+    if loc_rs >= 0i32 && render_stage_id >= 0i32 {
+        let rs_v: [i32; 1] = [render_stage_id]
+        gl_api.GlDispatch.uniform_1iv(loc_rs, rs_v)
+    }
+    let uses_pack_blend: bool = rt.passes[i].blend.is_some() || rt.passes[i].buffer_blends.len() > 0u64
+    if rt.passes[i].blend is .Some(bl) {
+        if bl.enabled {
+            gl_api.GlDispatch.set_blend(1i32, bl.src_rgb.to_u32(), bl.dst_rgb.to_u32(), bl.src_alpha.to_u32(), bl.dst_alpha.to_u32())
+        } else {
+            gl_api.GlDispatch.set_blend(0i32, 0u32, 0u32, 0u32, 0u32)
+        }
+    }
+    if rt.passes[i].buffer_blends.len() > 0u64 {
+        apply_buffer_blends(rt.passes[i].buffer_blends.view_of())
+    }
+    (true, loc_rel, loc_org, uses_pack_blend, false)
+}
 
 /// Binds geometry stage `stage` on `rt` for live rendering.
 pub fn ShaderPassRuntime.bind_stage_pass(rt: ShaderPassRuntime, stage: str) -> bool needs { gl_api.GlDispatch } {

@@ -355,6 +355,10 @@ public final class MinecraftAdapter21
     private final short[] paletteScratch = new short[ChunkIngestBridge.MAX_INDIRECT_PALETTE_LEN];
     private final short[] uniformPaletteScratch1 = new short[1];
     private final int[] lightFillScratch = new int[1];
+    private final int[] biomesScratch = new int[ChunkIngestBridge.BIOME_COUNT];
+    private volatile Object vesselMmdl2BiomeLevel;
+    private Object cachedBiomeRegistryLevel;
+    private Object cachedBiomeRegistry;
     private final long[] dirtyDedupKeys = new long[DIRTY_DEDUP_SIZE];
     private int dirtyDedupCount;
     private final double[] camPosScratch = new double[3];
@@ -1016,6 +1020,9 @@ public final class MinecraftAdapter21
         marrowScreenId = 0;
         pendingMarrowScreenWorldClose = false;
         lastObservedClientLevel = null;
+        vesselMmdl2BiomeLevel = null;
+        cachedBiomeRegistryLevel = null;
+        cachedBiomeRegistry = null;
         reloadOverlayActive = false;
         creativeTabsSyncedConn = null;
         cachedEyeBlockPos = null;
@@ -1303,6 +1310,9 @@ public final class MinecraftAdapter21
         marrowScreenId = 0;
         pendingMarrowScreenWorldClose = false;
         lastObservedClientLevel = null;
+        vesselMmdl2BiomeLevel = null;
+        cachedBiomeRegistryLevel = null;
+        cachedBiomeRegistry = null;
         reloadOverlayActive = false;
         creativeTabsSyncedConn = null;
         cachedEyeBlockPos = null;
@@ -1506,18 +1516,28 @@ public final class MinecraftAdapter21
         int versionTag
     ) {
         ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
-        if (inShadowPass || (gb != null && gb.isInShadowPass())) {
+        boolean isShadow = inShadowPass || (gb != null && gb.isInShadowPass());
+        boolean gbEnabled = gb != null && gb.isEnabled();
+        boolean shaderActive = gbEnabled || runtime.isShaderPackActive();
+        boolean shadedMdi = shaderActive && gbEnabled && VesselConfigBridge.isShadedMdiEnabled();
+        if (isShadow && !shadedMdi) {
             return false;
         }
-        boolean gbEnabled = gb != null && gb.isEnabled();
-        if (gbEnabled) {
+        if (gbEnabled && !isShadow) {
+            if (Double.isFinite(camX) && Double.isFinite(camY) && Double.isFinite(camZ)) {
+                RenderFrameSync rfs = runtime.renderFrameSync();
+                if (camX != rfs.getCamX() || camY != rfs.getCamY() || camZ != rfs.getCamZ()) {
+                    rfs.setCamera(camX, camY, camZ, rfs.getYaw(), rfs.getPitch());
+                }
+            }
             syncWorldMatrices(frustumMat, projMat);
             runtime.flushRenderToHostFrame();
             runtime.syncShaderUniforms();
         }
-        maybeRunShadowPass(levelRenderer, camX, camY, camZ, frustumMat, projMat);
-        // Phase 1 shaderpack bypass: keep active shader packs on vanilla geometry + sidecar pipeline.
-        if (gbEnabled || runtime.isShaderPackActive()) {
+        if (!isShadow) {
+            maybeRunShadowPass(levelRenderer, camX, camY, camZ, frustumMat, projMat);
+        }
+        if (shaderActive && !shadedMdi) {
             return false;
         }
         if (!runtime.isVesselTerrainDrawActive()) {
@@ -1528,27 +1548,41 @@ public final class MinecraftAdapter21
         if (passBit == 0 || passBit == HostAbi.TERRAIN_PASS_BIT_TRIPWIRE) {
             return false;
         }
-        if (Double.isFinite(camX) && Double.isFinite(camY) && Double.isFinite(camZ)) {
-            RenderFrameSync rfs = runtime.renderFrameSync();
-            if (camX != rfs.getCamX() || camY != rfs.getCamY() || camZ != rfs.getCamZ()) {
-                rfs.setCamera(camX, camY, camZ, rfs.getYaw(), rfs.getPitch());
+        if (!isShadow) {
+            if (Double.isFinite(camX) && Double.isFinite(camY) && Double.isFinite(camZ)) {
+                RenderFrameSync rfs = runtime.renderFrameSync();
+                if (camX != rfs.getCamX() || camY != rfs.getCamY() || camZ != rfs.getCamZ()) {
+                    rfs.setCamera(camX, camY, camZ, rfs.getYaw(), rfs.getPitch());
+                }
+            }
+            if (!gbEnabled) {
+                syncWorldMatrices(frustumMat, projMat);
+                runtime.flushRenderToHostFrame();
             }
         }
-        syncWorldMatrices(frustumMat, projMat);
-        runtime.flushRenderToHostFrame();
         OffHeapRegion frame = runtime.hostFrame();
         if (frame == null) {
             return false;
         }
-        syncTerrainFogToHostFrame(hnd, frame);
-        frame.putByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK, (byte) passBit);
+        if (!shaderActive) {
+            syncTerrainFogToHostFrame(hnd, frame);
+        }
+        int wireReq = isShadow ? (passBit | 0x20) : passBit;
+        frame.putByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK, (byte) wireReq);
         int out;
         try {
             out = runtime.dispatchIfActive(HostAbi.HOOK_TERRAIN_DRAW);
         } finally {
             frame.putByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK, (byte) 0);
         }
-        return HostCoreRuntime.didTerrainPassDraw(frame, out, passBit);
+        if (isShadow) {
+            return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        }
+        boolean drew = HostCoreRuntime.didTerrainPassDraw(frame, out, passBit);
+        if (drew && shadedMdi) {
+            runtime.markShadedTerrainPassDispatched(passBit);
+        }
+        return drew;
     }
 
     private void clearCachedTerrainRenderTypes() {
@@ -1941,8 +1975,32 @@ public final class MinecraftAdapter21
             return;
         }
         SymbolTable sym = this.handles != null ? this.handles.symbols : runtime.symbolTable();
+        Handles hnd = this.handles;
+        Object mc = this.minecraftInstance;
+        Object blockColors = null;
+        Object level = null;
+        if (mc != null && hnd != null) {
+            if (hnd.mMcGetBlockColors != null) {
+                try {
+                    blockColors = hnd.mMcGetBlockColors.invoke(mc);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) throw (VirtualMachineError) t;
+                }
+            }
+            if (hnd.gMcLevel != null) {
+                try {
+                    level = hnd.gMcLevel.invoke(mc);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) throw (VirtualMachineError) t;
+                }
+            }
+        }
+        List<Object> biomes = resolveBiomeList21(hnd, level);
         boolean[] prevOpaque = runtime.vesselOpaqueByState();
-        if (runtime.exportAndPublishVesselMmdl2(HostAbi.MC_1_21_1, sym, cl, mm, diag)) {
+        if (runtime.exportAndPublishVesselMmdl2(HostAbi.MC_1_21_1, sym, cl, mm, blockColors, biomes, diag)) {
+            if (level != null && !biomes.isEmpty()) {
+                this.vesselMmdl2BiomeLevel = level;
+            }
             boolean[] nextOpaque = runtime.vesselOpaqueByState();
             VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
             if (opLookup != null && prevOpaque != nextOpaque) {
@@ -3507,6 +3565,12 @@ public final class MinecraftAdapter21
             boolean allowIngest = terrainDrawActive && !runtime.isDedicatedServer() && clientSide;
             if (kind == HostAbi.EV_CHUNK_LOAD) {
                 if (allowIngest) {
+                    if (level != null && level != this.vesselMmdl2BiomeLevel && runtime.isVesselTerrainDrawActive()
+                        && resolveBiomeRegistry21(hnd, level) != null) {
+                        this.vesselMmdl2BiomeLevel = level;
+                        exportVesselMmdl2IfReady(level.getClass().getClassLoader(), null);
+                    }
+                    resetDirtySectionDedup();
                     ingestChunk(hnd, level, chunkOrPos, dim, cx, cz);
                 }
             } else if (kind == HostAbi.EV_CHUNK_UNLOAD) {
@@ -11804,10 +11868,10 @@ public final class MinecraftAdapter21
             return null;
         }
         if (hnd.mDataLayerIsHomogenous != null && (boolean) hnd.mDataLayerIsHomogenous.invoke(layer)) {
-            if (hnd.gDataLayerDefaultValue != null) {
-                outFill[0] = ((int) hnd.gDataLayerDefaultValue.invoke(layer)) & 0xF;
-            } else if (hnd.mDataLayerGet != null) {
+            if (hnd.mDataLayerGet != null) {
                 outFill[0] = ((int) hnd.mDataLayerGet.invoke(layer, 0, 0, 0)) & 0xF;
+            } else if (hnd.gDataLayerDefaultValue != null) {
+                outFill[0] = ((int) hnd.gDataLayerDefaultValue.invoke(layer)) & 0xF;
             }
             return null;
         }
@@ -11891,34 +11955,131 @@ public final class MinecraftAdapter21
                         + " got=" + (rawLongs != null ? rawLongs.length : -1));
                 return;
             }
+            int[] biomes64 = readSectionBiomes64Locked(hnd, section);
             int flags = ChunkIngestBridge.packFlags(
-                playerEdit, skyArr != null, blkArr != null, skyFill, blkFill, false);
+                playerEdit, skyArr != null, blkArr != null, skyFill, blkFill, biomes64 != null);
             if (bpe <= ChunkIngestBridge.MAX_INDIRECT_BPE
                 && (hnd.clsGlobalPalette == null || !hnd.clsGlobalPalette.isInstance(palette))) {
                 int palSize = readPaletteIntoScratch(hnd, palette, bpe);
                 if (palSize <= 0) {
                     if (ChunkIngestBridge.writeUniform(ring, dim, sx, sy, sz, gen, playerEdit, 0,
-                        skyFill, blkFill, skyArr, blkArr, null)) {
+                        skyFill, blkFill, skyArr, blkArr, biomes64)) {
                         chunkSectionsIngested++;
                     }
                     recordUniformOpacity21Locked(dim, sx, sy, sz, 0);
                     return;
                 }
                 if (ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, bpe, flags,
-                    dim, sx, sy, sz, gen, paletteScratch, palSize, rawLongs, expectedLongs, skyArr, blkArr, null)) {
+                    dim, sx, sy, sz, gen, paletteScratch, palSize, rawLongs, expectedLongs, skyArr, blkArr, biomes64)) {
                     chunkSectionsIngested++;
                 }
                 recordSectionOpacity21Locked(dim, sx, sy, sz, ChunkIngestBridge.OP_INDIRECT_PALETTED, bpe,
                     paletteScratch, palSize, rawLongs, expectedLongs);
             } else if (bpe >= ChunkIngestBridge.MIN_DIRECT_BPE) {
                 if (ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe, flags,
-                    dim, sx, sy, sz, gen, null, 0, rawLongs, expectedLongs, skyArr, blkArr, null)) {
+                    dim, sx, sy, sz, gen, null, 0, rawLongs, expectedLongs, skyArr, blkArr, biomes64)) {
                     chunkSectionsIngested++;
                 }
                 recordSectionOpacity21Locked(dim, sx, sy, sz, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe,
                     null, 0, rawLongs, expectedLongs);
             }
         }
+    }
+
+    private Object resolveBiomeRegistry21(Handles hnd, Object level) {
+        if (hnd == null || level == null) {
+            return null;
+        }
+        if (level == this.cachedBiomeRegistryLevel && this.cachedBiomeRegistry != null) {
+            return this.cachedBiomeRegistry;
+        }
+        if (hnd.mLevelRegistryAccess == null || hnd.mRegAccessRegistry == null || hnd.gRegistriesBiome == null) {
+            return null;
+        }
+        try {
+            Object ra = hnd.mLevelRegistryAccess.invoke(level);
+            Object key = hnd.gRegistriesBiome.invoke();
+            if (ra == null || key == null) {
+                return null;
+            }
+            Object optObj = hnd.mRegAccessRegistry.invoke(ra, key);
+            if (optObj instanceof java.util.Optional<?>) {
+                java.util.Optional<?> opt = (java.util.Optional<?>) optObj;
+                if (opt.isPresent()) {
+                    Object reg = opt.get();
+                    this.cachedBiomeRegistryLevel = level;
+                    this.cachedBiomeRegistry = reg;
+                    return reg;
+                }
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) throw (VirtualMachineError) t;
+        }
+        return null;
+    }
+
+    private List<Object> resolveBiomeList21(Handles hnd, Object level) {
+        Object reg = resolveBiomeRegistry21(hnd, level);
+        if (reg == null || hnd.mIdMapSize == null || hnd.mIdMapById == null) {
+            return Collections.emptyList();
+        }
+        try {
+            int size = (int) hnd.mIdMapSize.invoke(reg);
+            if (size <= 0 || size > 4096) {
+                return Collections.emptyList();
+            }
+            List<Object> out = new ArrayList<Object>(size);
+            for (int i = 0; i < size; i++) {
+                out.add(hnd.mIdMapById.invoke(reg, i));
+            }
+            return out;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) throw (VirtualMachineError) t;
+        }
+        return Collections.emptyList();
+    }
+
+    private int[] readSectionBiomes64Locked(Handles hnd, Object section) {
+        Object reg = this.cachedBiomeRegistry;
+        if (reg == null || section == null || hnd == null
+            || hnd.mSectionGetBiomes == null || hnd.mPalRoGet == null
+            || hnd.mHolderValue == null || hnd.mIdMapGetId == null) {
+            return null;
+        }
+        try {
+            Object bpc = hnd.mSectionGetBiomes.invoke(section);
+            if (bpc == null) {
+                return null;
+            }
+            if (hnd.gPcData != null && hnd.mPcDataStorage != null && hnd.mBitStorageGetBits != null
+                && hnd.clsPalettedContainer != null && hnd.clsPalettedContainer.isInstance(bpc)) {
+                Object bd = hnd.gPcData.invoke(bpc);
+                if (bd != null) {
+                    Object bs = hnd.mPcDataStorage.invoke(bd);
+                    if (bs != null && (int) hnd.mBitStorageGetBits.invoke(bs) == 0) {
+                        Object holder = hnd.mPalRoGet.invoke(bpc, 0, 0, 0);
+                        Object biome = holder != null ? hnd.mHolderValue.invoke(holder) : null;
+                        int id = biome != null ? (int) hnd.mIdMapGetId.invoke(reg, biome) : 0;
+                        Arrays.fill(biomesScratch, Math.max(0, id));
+                        return biomesScratch;
+                    }
+                }
+            }
+            for (int qy = 0; qy < 4; qy++) {
+                for (int qz = 0; qz < 4; qz++) {
+                    for (int qx = 0; qx < 4; qx++) {
+                        Object holder = hnd.mPalRoGet.invoke(bpc, qx, qy, qz);
+                        Object biome = holder != null ? hnd.mHolderValue.invoke(holder) : null;
+                        int id = biome != null ? (int) hnd.mIdMapGetId.invoke(reg, biome) : 0;
+                        biomesScratch[(qy << 4) | (qz << 2) | qx] = Math.max(0, id);
+                    }
+                }
+            }
+            return biomesScratch;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) throw (VirtualMachineError) t;
+        }
+        return null;
     }
 
     private void recordUniformOpacity21Locked(int dim, int sx, int sy, int sz, int stateId) {
@@ -12755,6 +12916,15 @@ public final class MinecraftAdapter21
         final MethodHandle mHeightPairB;
         final MethodHandle mSectionHasOnlyAir;
         final MethodHandle mSectionGetStates;
+        final MethodHandle mSectionGetBiomes;
+        final Class<?> clsPalettedContainer;
+        final MethodHandle mPalRoGet;
+        final MethodHandle mHolderValue;
+        final MethodHandle mLevelRegistryAccess;
+        final MethodHandle mRegAccessRegistry;
+        final MethodHandle gRegistriesBiome;
+        final MethodHandle mIdMapSize;
+        final MethodHandle mMcGetBlockColors;
         final MethodHandle gPcData;
         final MethodHandle mPcDataStorage;
         final MethodHandle mPcDataPalette;
@@ -13468,6 +13638,21 @@ public final class MinecraftAdapter21
             mDataLayerIsEmpty = a.bindMethod(cl, s, dl, "isEmpty", "()Z", false);
             mDataLayerIsHomogenous = a.bindMethod(cl, s, dl, "isDefinitelyHomogenous", "()Z", false);
             mDataLayerGet = a.bindMethod(cl, s, dl, "get", "(III)I", false);
+            mSectionGetBiomes = a.bindMethod(cl, s, lcs, "getBiomes",
+                "()Lnet/minecraft/world/level/chunk/PalettedContainerRO;", false);
+            clsPalettedContainer = a.resolveClass(cl, s, "net/minecraft/world/level/chunk/PalettedContainer");
+            mPalRoGet = a.bindMethod(cl, s, "net/minecraft/world/level/chunk/PalettedContainerRO", "get",
+                "(III)Ljava/lang/Object;", false);
+            mHolderValue = a.bindMethod(cl, s, "net/minecraft/core/Holder", "value",
+                "()Ljava/lang/Object;", false);
+            mLevelRegistryAccess = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "registryAccess",
+                "()Lnet/minecraft/core/RegistryAccess;", false);
+            mRegAccessRegistry = a.bindMethod(cl, s, "net/minecraft/core/RegistryAccess", "registry",
+                "(Lnet/minecraft/resources/ResourceKey;)Ljava/util/Optional;", false);
+            gRegistriesBiome = a.bindFieldGetter(cl, s, "net/minecraft/core/registries/Registries", "BIOME", true);
+            mIdMapSize = a.bindMethod(cl, s, "net/minecraft/core/IdMap", "size", "()I", false);
+            mMcGetBlockColors = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getBlockColors",
+                "()L" + MOJANG_BLOCK_COLORS + ";", false);
             gBlockStateRegistry = a.bindFieldGetter(cl, s, MOJANG_BLOCK, "BLOCK_STATE_REGISTRY", true);
             mIdMapGetId = a.bindMethod(cl, s, MOJANG_ID_MAP, "getId", "(Ljava/lang/Object;)I", false);
             MethodHandle imSize = a.bindMethod(cl, s, "net/minecraft/core/IdMapper", "size", "()I", false);

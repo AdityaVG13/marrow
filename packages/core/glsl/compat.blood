@@ -115,6 +115,10 @@ pub enum GbufferVertexLayout {
     /// `2=UV2 vec2`, `3=Color`, `4=Normal`, `9=UV1 vec2`) using float `vec2` lightmap/overlay
     /// attributes and no `chunkOffset` addition on `gl_Vertex`.
     LegacyGl,
+    /// Packed 20-byte `TerrainVertex20` MDI layout (`0=uvec4 aPos`, `1=vec4 aColor`,
+    /// `2=vec2 aUv0`, `3=uvec4 aMeta`, optional `5=vec4 mc_Entity`) with `RegionChunkOffsets`
+    /// std140 UBO and `u_RegionCameraRel` (GLSL 330/410 core safe, zero `layout(binding)`).
+    TerrainVertex20,
 }
 
 /// Resolved disjoint vertex attribute slot table and semantics for one `GbufferVertexLayout`.
@@ -133,6 +137,7 @@ priv struct CompatAttrSlots {
     priv fog_coord: u32,
     priv int_uv: bool,
     priv uses_chunk_offset: bool,
+    priv is_tv20: bool,
 }
 
 /// Returns the disjoint `0..=10` attribute slot mapping and flags for `layout`.
@@ -152,6 +157,7 @@ priv fn compat_layout_slots(layout: GbufferVertexLayout) -> CompatAttrSlots {
             fog_coord: 10u32,
             int_uv: true,
             uses_chunk_offset: true,
+            is_tv20: false,
         },
         .PositionColorTexLightmap => CompatAttrSlots {
             pos: 0u32,
@@ -167,6 +173,7 @@ priv fn compat_layout_slots(layout: GbufferVertexLayout) -> CompatAttrSlots {
             fog_coord: 10u32,
             int_uv: true,
             uses_chunk_offset: false,
+            is_tv20: false,
         },
         .NewEntity => CompatAttrSlots {
             pos: 0u32,
@@ -182,6 +189,7 @@ priv fn compat_layout_slots(layout: GbufferVertexLayout) -> CompatAttrSlots {
             fog_coord: 10u32,
             int_uv: true,
             uses_chunk_offset: false,
+            is_tv20: false,
         },
         .Particle | .SkyTextured => CompatAttrSlots {
             pos: 0u32,
@@ -197,6 +205,7 @@ priv fn compat_layout_slots(layout: GbufferVertexLayout) -> CompatAttrSlots {
             fog_coord: 10u32,
             int_uv: true,
             uses_chunk_offset: false,
+            is_tv20: false,
         },
         .Clouds => CompatAttrSlots {
             pos: 0u32,
@@ -212,6 +221,7 @@ priv fn compat_layout_slots(layout: GbufferVertexLayout) -> CompatAttrSlots {
             fog_coord: 10u32,
             int_uv: true,
             uses_chunk_offset: false,
+            is_tv20: false,
         },
         .SkyBasic => CompatAttrSlots {
             pos: 0u32,
@@ -227,6 +237,7 @@ priv fn compat_layout_slots(layout: GbufferVertexLayout) -> CompatAttrSlots {
             fog_coord: 10u32,
             int_uv: true,
             uses_chunk_offset: false,
+            is_tv20: false,
         },
         .Lines => CompatAttrSlots {
             pos: 0u32,
@@ -242,6 +253,7 @@ priv fn compat_layout_slots(layout: GbufferVertexLayout) -> CompatAttrSlots {
             fog_coord: 10u32,
             int_uv: true,
             uses_chunk_offset: false,
+            is_tv20: false,
         },
         .PositionTexLightmapColor => CompatAttrSlots {
             pos: 0u32,
@@ -257,6 +269,7 @@ priv fn compat_layout_slots(layout: GbufferVertexLayout) -> CompatAttrSlots {
             fog_coord: 10u32,
             int_uv: true,
             uses_chunk_offset: false,
+            is_tv20: false,
         },
         .LegacyGl => CompatAttrSlots {
             pos: GLSL_ATTR_LOC_POSITION,
@@ -272,6 +285,23 @@ priv fn compat_layout_slots(layout: GbufferVertexLayout) -> CompatAttrSlots {
             fog_coord: GLSL_ATTR_LOC_FOG_COORD,
             int_uv: false,
             uses_chunk_offset: false,
+            is_tv20: false,
+        },
+        .TerrainVertex20 => CompatAttrSlots {
+            pos: 0u32,
+            color: 1u32,
+            uv0: 2u32,
+            lightmap: 3u32,
+            normal: 4u32,
+            mc_entity: 5u32,
+            mc_mid_tex: 6u32,
+            at_tangent: 7u32,
+            at_mid_block: 8u32,
+            uv1: 9u32,
+            fog_coord: 10u32,
+            int_uv: true,
+            uses_chunk_offset: true,
+            is_tv20: true,
         },
     }
 }
@@ -2261,6 +2291,10 @@ priv fn compat_try_rewrite_ftransform(
     if st.is_fullscreen_pass {
         st.need_quad_pos = true
         st.body.push_str("(marrow_mvp * vec4(marrow_QuadPos, 0.0, 1.0))")
+    } else if st.slots.is_tv20 {
+        st.need_pos = true
+        st.need_chunk_offset = true
+        st.body.push_str("(marrow_mvp * vec4(marrow_tv20_local_pos() + marrow_tv20_chunk_offset(), 1.0))")
     } else {
         st.need_pos = true
         if st.slots.uses_chunk_offset {
@@ -2465,6 +2499,10 @@ priv fn compat_layout_has_location(raw: [u8], ident_end: u64, full_end: u64) -> 
 /// shadows `chunkOffset` (for both synthesized and explicitly declared globals).
 priv fn compat_push_chunk_offset_ref(allow_layout: bool, mut st: CompatState) {
     st.need_chunk_offset = true
+    if st.stage is .Vertex && st.slots.is_tv20 && !st.is_fullscreen_pass {
+        st.body.push_str("marrow_tv20_chunk_offset()")
+        return
+    }
     let shadowed: bool = (st.cur_fn_local_mask & CD_CHUNK_OFFSET) != 0u32
         || (!allow_layout && (st.local_decl_mask & CD_CHUNK_OFFSET) != 0u32)
     if shadowed {
@@ -2513,6 +2551,11 @@ priv fn compat_ends_with_type_token(body: [u8]) -> bool {
 priv fn compat_push_safe_tangent_ref(allow_layout: bool, mut st: CompatState) {
     st.need_safe_tangent = true
     st.body.push_str("marrow_safe_tangent(at_tangent, ")
+    if st.stage is .Vertex && st.slots.is_tv20 {
+        st.need_normal = true
+        st.body.push_str("marrow_tv20_normal())")
+        return
+    }
     let va_kept: bool = (st.decl_attr_flags & CA_VA_NORMAL_VEC3) != 0u8
         && (st.alias_attr_to_synth_mask & (1u16 << 4u16)) == 0u16
     let marrow_kept: bool = (st.decl_attr_flags & CA_MARROW_NORMAL_VEC3) != 0u8
@@ -2578,6 +2621,21 @@ priv fn compat_reset_stmt_decl(mut st: CompatState) {
 priv fn compat_should_elide_vertex_attr(st: CompatState, var_id: [u8], ty_id: [u8]) -> bool {
     if st.is_fullscreen_pass {
         return false
+    }
+    if st.slots.is_tv20 {
+        if compat_bytes_eq(var_id, "vaPosition")
+            || compat_bytes_eq(var_id, "aPosition")
+            || compat_bytes_eq(var_id, "marrow_Vertex")
+            || compat_bytes_eq(var_id, "vaUV2")
+            || compat_bytes_eq(var_id, "aLightmap")
+            || compat_bytes_eq(var_id, "marrow_MultiTexCoord1")
+            || compat_bytes_eq(var_id, "marrow_MultiTexCoord2")
+            || compat_bytes_eq(var_id, "vaNormal")
+            || compat_bytes_eq(var_id, "aNormal")
+            || compat_bytes_eq(var_id, "marrow_Normal")
+        {
+            return true
+        }
     }
     let int_uv: bool = st.slots.int_uv
     if int_uv {
@@ -2848,6 +2906,50 @@ priv fn compat_try_elide_layout_vertex_attr(
 }
 
 /// Rewrites a single identifier token `raw[start..ident_end]` and returns the next byte offset.
+priv fn compat_try_elide_tv20_uniform_chunk_offset(
+    raw: [u8],
+    ident_end: u64,
+    full_end: u64,
+    mut st: CompatState,
+) -> Option<u64> {
+    let q: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
+    while q < full_end {
+        let qe: u64 = scan_ident_end(raw, q, full_end)
+        if qe == q {
+            return .None
+        }
+        if compat_is_precision_qualifier(raw[q..qe]) {
+            q = compat_skip_ws_comments(raw, qe, full_end)
+        } else {
+            break
+        }
+    }
+    let te: u64 = scan_ident_end(raw, q, full_end)
+    if te == q || !compat_bytes_eq(raw[q..te], "vec3") {
+        return .None
+    }
+    let ns: u64 = compat_skip_ws_comments(raw, te, full_end)
+    let ne: u64 = scan_ident_end(raw, ns, full_end)
+    if ne == ns || !compat_bytes_eq(raw[ns..ne], "chunkOffset") {
+        return .None
+    }
+    let semi: u64 = compat_skip_ws_comments(raw, ne, full_end)
+    if semi >= full_end || raw[semi] != CC_SEMI {
+        return .None
+    }
+    st.body.push_byte(CH_SLASH)
+    st.body.push_byte(CH_STAR)
+    st.body.push_str(" marrow-compat: tv20 chunkOffset ")
+    st.body.push_byte(CH_STAR)
+    st.body.push_byte(CH_SLASH)
+    compat_reset_stmt_decl(mut st)
+    .Some(semi + 1u64)
+}
+
+priv fn compat_is_tv20_shadowed(st: CompatState, allow_layout: bool, bit: u32) -> bool {
+    (st.cur_fn_local_mask & bit) != 0u32 || (!allow_layout && (st.local_decl_mask & bit) != 0u32)
+}
+
 priv fn compat_rewrite_ident(
     raw: [u8],
     start: u64,
@@ -2864,6 +2966,11 @@ priv fn compat_rewrite_ident(
     }
 
     if allow_layout && compat_bytes_eq(id, "uniform") {
+        if st.stage is .Vertex && st.slots.is_tv20 && !st.is_fullscreen_pass && st.paren_depth == 0u32 && st.brace_depth == 0u32 {
+            if compat_try_elide_tv20_uniform_chunk_offset(raw, ident_end, full_end, mut st) is .Some(next_p) {
+                return next_p
+            }
+        }
         st.in_uniform_decl = true
         st.body.push_bytes(id)
         return ident_end
@@ -3018,6 +3125,81 @@ priv fn compat_rewrite_ident(
             }
             if compat_bytes_eq(id, "out") {
                 st.saw_layout_location = false
+            }
+            if st.slots.is_tv20 && !st.is_fullscreen_pass {
+                if compat_bytes_eq(id, "gl_Vertex")
+                    || (compat_bytes_eq(id, "marrow_Vertex") && !compat_is_tv20_shadowed(st, allow_layout, CD_MARROW_VERTEX))
+                {
+                    st.need_pos = true
+                    st.need_chunk_offset = true
+                    st.body.push_str("vec4(marrow_tv20_local_pos() + marrow_tv20_chunk_offset(), 1.0)")
+                    return ident_end
+                }
+                if (compat_bytes_eq(id, "vaPosition") && !compat_is_tv20_shadowed(st, allow_layout, CD_VA_POSITION))
+                    || (compat_bytes_eq(id, "aPosition") && !st.in_type_decl)
+                {
+                    st.need_pos = true
+                    st.body.push_str("marrow_tv20_local_pos()")
+                    return ident_end
+                }
+                if compat_bytes_eq(id, "chunkOffset")
+                    && !st.in_uniform_decl
+                    && !compat_is_tv20_shadowed(st, allow_layout, CD_CHUNK_OFFSET)
+                {
+                    st.need_chunk_offset = true
+                    st.body.push_str("marrow_tv20_chunk_offset()")
+                    return ident_end
+                }
+                if compat_bytes_eq(id, "marrow_MultiTexCoord1") && !compat_is_tv20_shadowed(st, allow_layout, CD_MARROW_UV1) {
+                    st.need_lightmap = true
+                    if st.uv_decl.muv1_float != 0u8 {
+                        compat_push_uv_float_expr(st.uv_decl.muv1_float, "marrow_tv20_lightmap()", mut st.body)
+                    } else {
+                        st.body.push_str("vec4(vec2(marrow_tv20_lightmap()), 0.0, 1.0)")
+                    }
+                    return ident_end
+                }
+                if compat_bytes_eq(id, "marrow_MultiTexCoord2") && !compat_is_tv20_shadowed(st, allow_layout, CD_MARROW_UV2) {
+                    st.need_lightmap = true
+                    if st.uv_decl.muv2_float != 0u8 {
+                        compat_push_uv_float_expr(st.uv_decl.muv2_float, "marrow_tv20_lightmap()", mut st.body)
+                    } else {
+                        st.body.push_str("vec4(vec2(marrow_tv20_lightmap()), 0.0, 1.0)")
+                    }
+                    return ident_end
+                }
+                if compat_bytes_eq(id, "gl_MultiTexCoord1") || compat_bytes_eq(id, "gl_MultiTexCoord2") {
+                    st.need_lightmap = true
+                    st.body.push_str("vec4(vec2(marrow_tv20_lightmap()), 0.0, 1.0)")
+                    return ident_end
+                }
+                if compat_bytes_eq(id, "vaUV2") && !compat_is_tv20_shadowed(st, allow_layout, CD_VA_UV2) {
+                    st.need_lightmap = true
+                    if st.uv_decl.vauv2_float != 0u8 {
+                        compat_push_uv_float_expr(st.uv_decl.vauv2_float, "marrow_tv20_lightmap()", mut st.body)
+                    } else {
+                        st.body.push_str("marrow_tv20_lightmap()")
+                    }
+                    return ident_end
+                }
+                if compat_bytes_eq(id, "aLightmap") && !compat_is_tv20_shadowed(st, allow_layout, CD_A_LIGHTMAP) {
+                    st.need_lightmap = true
+                    if st.uv_decl.alightmap_float != 0u8 {
+                        compat_push_uv_float_expr(st.uv_decl.alightmap_float, "marrow_tv20_lightmap()", mut st.body)
+                    } else {
+                        st.body.push_str("marrow_tv20_lightmap()")
+                    }
+                    return ident_end
+                }
+                if compat_bytes_eq(id, "gl_Normal")
+                    || (compat_bytes_eq(id, "vaNormal") && !compat_is_tv20_shadowed(st, allow_layout, CD_VA_NORMAL))
+                    || (compat_bytes_eq(id, "aNormal") && !compat_is_tv20_shadowed(st, allow_layout, CD_A_NORMAL))
+                    || (compat_bytes_eq(id, "marrow_Normal") && !compat_is_tv20_shadowed(st, allow_layout, CD_MARROW_NORMAL))
+                {
+                    st.need_normal = true
+                    st.body.push_str("marrow_tv20_normal()")
+                    return ident_end
+                }
             }
             if compat_bytes_eq(id, "gl_Vertex")
                 || (compat_bytes_eq(id, "marrow_Vertex") && compat_is_undeclared(st, allow_layout, CD_MARROW_VERTEX))
@@ -3762,19 +3944,40 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
             d.push_str("#define marrow_QuadPos vec2(float((gl_VertexID & 1) * 2), float(gl_VertexID & 2))\n")
         }
         let uv_int_ty: str = if st.slots.int_uv { "ivec2" } else { "vec2" }
-        if st.need_pos {
+        if st.slots.is_tv20 {
+            if st.need_pos {
+                compat_push_attr_decl(mut d, st.slots.pos, "uvec4", "marrow_tv20_pos")
+            }
+            if st.need_pos || st.need_chunk_offset || st.need_lightmap || st.need_normal {
+                compat_push_attr_decl(mut d, st.slots.lightmap, "uvec4", "marrow_tv20_meta")
+            }
+            if st.need_pos || st.need_chunk_offset {
+                d.push_str("layout(std140) uniform RegionChunkOffsets { vec4 u_RegionChunkOffsets[256]; };\n")
+                d.push_str("uniform vec4 u_RegionCameraRel;\n")
+                d.push_str("vec3 marrow_tv20_chunk_offset() { return u_RegionCameraRel.xyz + u_RegionChunkOffsets[marrow_tv20_meta.w & 0xFFu].xyz; }\n")
+            }
+            if st.need_pos {
+                d.push_str("vec3 marrow_tv20_local_pos() { return vec3(marrow_tv20_pos.xyz) * (1.0 / 2048.0) - vec3(8.0); }\n")
+            }
+            if st.need_lightmap {
+                d.push_str("ivec2 marrow_tv20_lightmap() { return ivec2(marrow_tv20_meta.xy); }\n")
+            }
+            if st.need_normal {
+                d.push_str("vec3 marrow_tv20_normal() { uint marrow_f = marrow_tv20_meta.z & 7u; if (marrow_f == 0u) return vec3(0.0, -1.0, 0.0); if (marrow_f == 2u) return vec3(0.0, 0.0, -1.0); if (marrow_f == 3u) return vec3(0.0, 0.0, 1.0); if (marrow_f == 4u) return vec3(-1.0, 0.0, 0.0); if (marrow_f == 5u) return vec3(1.0, 0.0, 0.0); return vec3(0.0, 1.0, 0.0); }\n")
+            }
+        } else if st.need_pos {
             compat_push_attr_decl(mut d, st.slots.pos, "vec3", "aPosition")
         }
         if st.need_uv {
             compat_push_attr_decl(mut d, st.slots.uv0, "vec2", "aUv")
         }
-        if st.need_lightmap && !st.uv_decl.alightmap_int {
+        if !st.slots.is_tv20 && st.need_lightmap && !st.uv_decl.alightmap_int {
             compat_push_attr_decl(mut d, st.slots.lightmap, uv_int_ty, "aLightmap")
         }
         if st.need_color {
             compat_push_attr_decl(mut d, st.slots.color, "vec4", "aColor")
         }
-        if st.need_normal && (st.global_decl_mask & CD_A_NORMAL) == 0u32 {
+        if !st.slots.is_tv20 && st.need_normal && (st.global_decl_mask & CD_A_NORMAL) == 0u32 {
             compat_push_attr_decl(mut d, st.slots.normal, "vec3", "aNormal")
         }
         if st.need_safe_tangent && (st.global_decl_mask & CD_SAFE_TANGENT) == 0u32 {
@@ -3813,7 +4016,11 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
     if st.need_current_item_id && (st.global_decl_mask & CD_CURRENT_ITEM_ID) == 0u32 {
         d.push_str("uniform int currentRenderedItemId;\n")
     }
-    if st.need_chunk_offset && (st.global_decl_mask & CD_CHUNK_OFFSET) == 0u32 {
+    if st.stage is .Vertex && st.slots.is_tv20 && !st.is_fullscreen_pass {
+        if st.need_chunk_offset_reader {
+            d.push_str("vec3 marrow_read_chunk_offset() { return marrow_tv20_chunk_offset(); }\n")
+        }
+    } else if st.need_chunk_offset && (st.global_decl_mask & CD_CHUNK_OFFSET) == 0u32 {
         d.push_str("uniform vec3 chunkOffset;\n")
         if st.need_chunk_offset_reader {
             d.push_str("vec3 marrow_read_chunk_offset() { return chunkOffset; }\n")

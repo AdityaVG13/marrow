@@ -2908,11 +2908,15 @@ priv fn rt_gl_aux_apply_pending_mmdl2(mut aux: RtGlAux, mut tp: gpu.VesselTerrai
     if aux.pending_mmdl2_bytes.len() == 0u64 {
         return
     }
-    let _ok: bool = gpu.VesselTerrainPipeline.set_mmdl2_bytes_with_crc32(
+    let had_prev: bool = gpu.VesselTerrainPipeline.has_mmdl2_pack(tp)
+    let ok: bool = gpu.VesselTerrainPipeline.set_mmdl2_bytes_with_crc32(
         mut tp,
         aux.pending_mmdl2_bytes.view_of(),
         aux.pending_mmdl2_crc32,
     )
+    if ok && had_prev {
+        gpu.VesselTerrainPipeline.requeue_staged_sections(mut tp)
+    }
     aux.pending_mmdl2_bytes.clear()
     aux.pending_mmdl2_crc32 = 0u32
 }
@@ -2943,7 +2947,11 @@ priv fn rt_gl_aux_stage_mmdl2_bytes(move raw: Vec<u8>, expected_crc32: u32) -> b
         )
         let ok: bool = false
         if opt is .Some(tp) {
+            let had_prev_s: bool = gpu.VesselTerrainPipeline.has_mmdl2_pack(tp)
             ok = gpu.VesselTerrainPipeline.set_mmdl2_bytes_with_crc32(mut tp, raw.view_of(), expected_crc32)
+            if ok && had_prev_s && gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) {
+                gpu.VesselTerrainPipeline.requeue_staged_sections(mut tp)
+            }
             if ok && !gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) {
                 rt_gl_aux_clear_pending_terrain_ops(mut aux)
                 aux.terrain_pending_clear = true
@@ -3018,13 +3026,20 @@ priv fn rt_gl_aux_ensure_terrain_pipe_ready(mut aux: RtGlAux) -> bool needs { gl
         return false
     }
     let use_mdi: bool = (gl_api.GlDispatch.caps_mask() & gl_api.GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT) != 0u32
-    let tp: gpu.VesselTerrainPipeline = gpu.VesselTerrainPipeline.new()
+    let tp_cfg: gpu.TerrainPipelineConfig = gpu.TerrainPipelineConfig.default()
+    tp_cfg.max_sections = 20_480u64
+    tp_cfg.max_regions = 192u64
+    tp_cfg.region_initial_bytes = 524_240u32
+    tp_cfg.region_max_bytes = 33_554_400u32
+    tp_cfg.max_cmds = 65_536u64
+    let tp: gpu.VesselTerrainPipeline = gpu.VesselTerrainPipeline.with_config(tp_cfg)
     if !gpu.VesselTerrainPipeline.init(mut tp, use_mdi) {
         aux.terrain_pipe_init_failed = true
         aux.terrain_pending_resync = false
         rt_gl_aux_clear_pending_terrain_ops(mut aux)
         return false
     }
+    tp.override_single_pass_encode = true
     rt_gl_aux_apply_pending_mmdl2(mut aux, mut tp)
     aux.terrain_pipe = .Some(move tp)
     true
@@ -4068,6 +4083,12 @@ priv fn rt_gl_aux_render_terrain_passes(
     let total_draws: u32 = 0u32
     if opt is .Some(tp) {
         if rt_terrain_pipe_has_resident(tp) && gl_api.GlDispatch.ready() {
+            tp.shader_pack_override = false
+            tp.override_preserve_state = false
+            tp.override_use_pack_blend = false
+            tp.override_depth_write_translucent = true
+            tp.override_region_camera_rel_loc = -1i32
+            tp.override_region_origin_loc = -1i32
             rt_gl_aux_render_one_terrain_pass(
                 mut tp,
                 req_mask,
@@ -4147,6 +4168,128 @@ priv fn rt_gl_aux_render_terrain_passes(
         aux.terrain_drawn_pass_mask_frame = prev_frame_mask | drawn_mask
     }
     (drawn_mask, total_draws, prev_frame_mask)
+}
+
+priv fn rt_gl_aux_terrain_sync_entity_lut(epoch: u32, lut: [u16]) needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.terrain_pipe.is_none() {
+        return
+    }
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
+    )
+    if opt is .Some(tp) {
+        let _: bool = gpu.VesselTerrainPipeline.set_block_entity_lut(mut tp, epoch, lut)
+        aux.terrain_pipe = .Some(move tp)
+    }
+}
+
+priv fn rt_gl_aux_terrain_clear_entity_lut() needs { gl_api.GlDispatch, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.terrain_pipe.is_none() {
+        return
+    }
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
+    )
+    if opt is .Some(tp) {
+        if tp.emit_mc_entity && gl_api.GlDispatch.ready() {
+            gpu.VesselTerrainPipeline.clear_block_entity_lut(mut tp)
+        }
+        aux.terrain_pipe = .Some(move tp)
+    }
+}
+
+priv fn rt_gl_aux_terrain_prev_frame_mask() -> u32 needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return 0u32
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    let m: u32 = aux.terrain_drawn_pass_mask_frame
+    std.hot.box_put<RtGlAux>(h, move aux)
+    m
+}
+
+priv fn rt_gl_aux_render_one_terrain_pass_shaded(
+    pass: gpu.TerrainRenderPass,
+    wire_bit: u32,
+    record_frame_mask: bool,
+    dim: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    frustum: math.Frustum,
+    mv_mat: math.M4,
+    proj_mat: math.M4,
+    fog_params: gpu.TerrainFogParams,
+    atlas_tex: u32,
+    lightmap_tex: u32,
+    loc_rel: i32,
+    loc_org: i32,
+    uses_pack_blend: bool,
+) -> u32 needs { gl_api.GlDispatch, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return 0u32
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.terrain_pending_clear || aux.terrain_pipe.is_none() {
+        return 0u32
+    }
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
+    )
+    let draws: u32 = 0u32
+    if opt is .Some(tp) {
+        if rt_terrain_pipe_has_resident(tp) && gl_api.GlDispatch.ready() {
+            tp.shader_pack_override = true
+            tp.override_preserve_state = true
+            tp.override_use_pack_blend = uses_pack_blend
+            tp.override_depth_write_translucent = true
+            tp.override_region_camera_rel_loc = loc_rel
+            tp.override_region_origin_loc = loc_org
+            let stats: gpu.TerrainPipelineStats = gpu.VesselTerrainPipeline.render_pass_with_textures(
+                mut tp,
+                pass,
+                dim,
+                cam_x,
+                cam_y,
+                cam_z,
+                frustum,
+                mv_mat,
+                proj_mat,
+                fog_params,
+                atlas_tex,
+                lightmap_tex,
+            )
+            tp.shader_pack_override = false
+            tp.override_preserve_state = false
+            tp.override_use_pack_blend = false
+            tp.override_region_camera_rel_loc = -1i32
+            tp.override_region_origin_loc = -1i32
+            draws = stats.draw_calls
+        }
+        aux.terrain_pipe = .Some(move tp)
+    }
+    if draws > 0u32 && record_frame_mask {
+        aux.terrain_drawn_pass_mask_frame = aux.terrain_drawn_pass_mask_frame | wire_bit
+    }
+    draws
 }
 
 priv const RT_KEY_F1: u32 = 290u32

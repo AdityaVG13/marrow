@@ -4597,6 +4597,20 @@ public final class HostCoreRuntime {
         Object modelManager,
         HostDiagRing diag
     ) {
+        return exportAndPublishVesselMmdl2(
+            targetMcVersion, sym, loader, modelManager, null, Collections.emptyList(), diag
+        );
+    }
+
+    boolean exportAndPublishVesselMmdl2(
+        int targetMcVersion,
+        SymbolTable sym,
+        ClassLoader loader,
+        Object modelManager,
+        Object blockColors,
+        java.util.List<?> biomes,
+        HostDiagRing diag
+    ) {
         if (shutdownDone || dedicatedServer || !initialized || sym == null) {
             return false;
         }
@@ -4609,6 +4623,7 @@ public final class HostCoreRuntime {
             return false;
         }
         HostDiagRing log = diag != null ? diag : this.diagRing;
+        java.util.List<?> safeBiomes = biomes != null ? biomes : Collections.emptyList();
         synchronized (vesselMmdl2Lock) {
             if (shutdownDone || !initialized || !b.isBound()) {
                 return false;
@@ -4616,7 +4631,7 @@ public final class HostCoreRuntime {
             try {
                 VesselMmdl2Exporter.ReflectiveModelExportSource src =
                     VesselMmdl2Exporter.ReflectiveModelExportSource.createIfReady(
-                        targetMcVersion, sym, loader, modelManager, Collections.emptyList(), log
+                        targetMcVersion, sym, loader, modelManager, blockColors, safeBiomes, log
                     );
                 if (src == null || !src.hasRequiredBindings() || src.stateCount() <= 0) {
                     return false;
@@ -7399,6 +7414,23 @@ public final class HostCoreRuntime {
     /** Returns {@code true} when native terrain MDI draw dispatch ({@link HostAbi#HOOK_VESSEL_TERRAIN_DRAW}) is active. */
     boolean isVesselTerrainDrawActive() {
         return (activeHooksMask & HostAbi.HOOK_VESSEL_TERRAIN_DRAW) != 0L;
+    }
+
+    /** Keeps host-side G-buffer/deferred frame flags aligned when native shaded MDI draws a terrain layer. */
+    void markShadedTerrainPassDispatched(int passBit) {
+        if (shutdownDone || !gbufferBridge.isEnabled()) {
+            return;
+        }
+        if (gbufferBridge.getCurrentStage() != ShaderGbufferBridge.STAGE_NONE && !gbufferBridge.isInShadowPass()) {
+            gbufferBridge.endStage();
+        }
+        if (!gbufferBridge.isInShadowPass()) {
+            worldGbufferDispatchedThisFrame = true;
+            if ((passBit & HostAbi.TERRAIN_PASS_BIT_TRANSLUCENT) != 0) {
+                worldDeferredDispatchedThisFrame = true;
+            }
+        }
+        syncGbufferInterceptActive();
     }
 
     /**
