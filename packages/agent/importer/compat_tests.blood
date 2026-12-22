@@ -493,3 +493,167 @@ test "compat softens non-minecraft tag entries to optional across namespaces and
         .None => assert false,
     }
 }
+
+priv fn ct_with_bom(body: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    out.push_byte(0xEFu8)
+    out.push_byte(0xBBu8)
+    out.push_byte(0xBFu8)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "compat soften_tag_json_entries handles BOM, replace, nested objects, escapes, and duplicates" {
+    // UTF-8 BOM + modded entry strips BOM and emits valid softened JSON.
+    let bom_mod: Vec<u8> = ct_with_bom("{\"values\":[\"enderio:a\"]}")
+    let .Some(s_bom) = soften_tag_json_entries(bom_mod.view_of(), false) else {
+        assert false
+        return
+    }
+    assert is_valid_json_object(s_bom.view_of())
+    assert std.bytes.eq(s_bom.view_of(), "{\"values\":[{\"id\":\"enderio:a\",\"required\":false}]}")
+
+    // UTF-8 BOM + leading ASCII whitespace + modded entry.
+    let bom_ws: Vec<u8> = ct_with_bom("  \n\t { \"values\" : [ \"enderio:b\" ] } ")
+    let .Some(s_bom_ws) = soften_tag_json_entries(bom_ws.view_of(), false) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(s_bom_ws.view_of(), "{\"values\":[{\"id\":\"enderio:b\",\"required\":false}]}")
+
+    // UTF-8 BOM + vanilla-only entry returns .None (original bytes preserved verbatim).
+    let bom_van: Vec<u8> = ct_with_bom("{\"values\":[\"minecraft:sand\"]}")
+    assert soften_tag_json_entries(bom_van.view_of(), false).is_none()
+
+    // Escaped quotes, backslashes, nested objects with required:false, replace:true, and duplicates.
+    let tricky: str = "{\"replace\":true,\"k\\\"1\":\"v\\\"2\",\"values\":[{\"required\":false,\"id\":\"enderio:a\\\"b\"},\"enderio:a\\\"b\",\"enderio:dup\\\\x\",\"enderio:dup\\\\x\",{\"id\":\"other:opt\",\"required\":false,\"meta\":{\"b\":2,\"a\":\"q\\\"w\"}},\"minecraft:sand\"]}"
+    let .Some(s_tricky) = soften_tag_json_entries(tricky, false) else {
+        assert false
+        return
+    }
+    assert is_valid_json_object(s_tricky.view_of())
+    assert std.bytes.eq(
+        s_tricky.view_of(),
+        "{\"k\\\"1\":\"v\\\"2\",\"replace\":true,\"values\":[{\"id\":\"enderio:a\\\"b\",\"required\":false},{\"id\":\"enderio:dup\\\\x\",\"required\":false},{\"id\":\"other:opt\",\"meta\":{\"a\":\"q\\\"w\",\"b\":2},\"required\":false},\"minecraft:sand\"]}",
+    )
+
+    // Unicode-escaped key (`\u0076alues`) and colon (`\u003a`) normalize and soften cleanly.
+    let uni: str = "{\"\\u0076alues\":[\"enderio\\u003apainted_sand\"]}"
+    let .Some(s_uni) = soften_tag_json_entries(uni, false) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(s_uni.view_of(), "{\"values\":[{\"id\":\"enderio:painted_sand\",\"required\":false}]}")
+
+    // Duplicate `values` keys follow last-write-wins without emitting invalid JSON.
+    let dup_last_van: str = "{\"values\":[\"enderio:a\"],\"values\":[\"minecraft:sand\"]}"
+    assert soften_tag_json_entries(dup_last_van, false).is_none()
+    let dup_last_mod: str = "{\"values\":[\"minecraft:sand\"],\"values\":[\"enderio:a\"]}"
+    let .Some(s_dlm) = soften_tag_json_entries(dup_last_mod, false) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(s_dlm.view_of(), "{\"values\":[{\"id\":\"enderio:a\",\"required\":false}]}")
+
+    // Sorted output orders entries deterministically and preserves explicit required:true objects.
+    let req_and_bare: str = "{\"values\":[\"enderio:b\",{\"id\":\"enderio:a\",\"required\":true},\"enderio:a\",\"enderio:a\"]}"
+    let .Some(s_sorted) = soften_tag_json_entries(req_and_bare, true) else {
+        assert false
+        return
+    }
+    assert is_valid_json_object(s_sorted.view_of())
+    assert std.bytes.eq(
+        s_sorted.view_of(),
+        "{\"values\":[{\"id\":\"enderio:a\",\"required\":false},{\"id\":\"enderio:a\",\"required\":true},{\"id\":\"enderio:b\",\"required\":false}]}",
+    )
+}
+
+test "compat importer rejects leading slash, backslash, traversal, and zip-bomb limits" {
+    let p: ImportPolicy = ct_unwrap_policy("mod_id = demo\nlicense = MIT\nallowed_asset_ns = demo\nallowed_data_ns = demo\n")
+
+    // Raw ZIP entries with leading `/`, `\`, and `..` are excluded without reading payload bytes.
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("assets/demo/models/ok.json", "{\"ok\":true}", false)?
+    w.add_file("assets/demo/models/slash.json", "SLASH-SECRET", false)?
+    w.add_file("assets/demo/models/bslsh.json", "BSLSH-SECRET", false)?
+    w.add_file("assets/demo/models/dotdt.json", "DOTDT-SECRET", false)?
+    let raw: Vec<u8> = w.finish()
+    let cd_sig: [u8] = [0x50u8, 0x4Bu8, 0x01u8, 0x02u8]
+    let .Some(cd_off) = find_subslice(raw.view_of(), cd_sig) else {
+        assert false
+        return
+    }
+    let .Some(r_sl) = find_subslice(raw.view_of()[cd_off..raw.len()], "assets/demo/models/slash.json") else {
+        assert false
+        return
+    }
+    raw[cd_off + r_sl] = '/'
+    let .Some(r_bs) = find_subslice(raw.view_of()[cd_off..raw.len()], "assets/demo/models/bslsh.json") else {
+        assert false
+        return
+    }
+    raw[cd_off + r_bs + 6u64] = '\\'
+    let .Some(r_dd) = find_subslice(raw.view_of()[cd_off..raw.len()], "assets/demo/models/dotdt.json") else {
+        assert false
+        return
+    }
+    raw[cd_off + r_dd + 19u64] = '.'
+    raw[cd_off + r_dd + 20u64] = '.'
+    raw[cd_off + r_dd + 21u64] = '/'
+
+    let out: ImportOutput = compile_archive_with_policy(p, "1.21.1", raw.view_of(), 64u32, 32u32, 65536u64)?
+    assert_report_reconciles(out.report)
+    assert out.report.included_models == 1u32
+    assert out.report.excluded_count == 3u32
+    assert !contains_bytes(out.clot_bytes.view_of(), "SLASH-SECRET")
+    assert !contains_bytes(out.clot_bytes.view_of(), "BSLSH-SECRET")
+    assert !contains_bytes(out.clot_bytes.view_of(), "DOTDT-SECRET")
+
+    // High-ratio DEFLATE payload (> DEFAULT_MAX_RATIO = 100) fails with ZipBomb even below max_total_uncomp.
+    let zeros: Vec<u8> = Vec.filled<u8>(200_000u64, 0u8)
+    let wb: zip.ZipWriter = zip.ZipWriter.new()
+    wb.add_file("assets/demo/models/bomb.json", zeros.view_of(), true)?
+    let z_bomb: Vec<u8> = wb.finish()
+    let bomb_rejected: bool = try {
+        let _ = compile_archive_with_policy(p, "1.21.1", z_bomb.view_of(), 64u32, 32u32, 1_048_576u64)?
+        false
+    } catch {
+        err => err == zip.ZipError.ZipBomb,
+    }
+    assert bomb_rejected
+
+    // Single-archive and multi-JAR aggregate max_total_uncomp and max_entries limits fail closed.
+    let payload_a: Vec<u8> = Vec.filled<u8>(2048u64, 'a')
+    let payload_b: Vec<u8> = Vec.filled<u8>(2048u64, 'b')
+    let wa: zip.ZipWriter = zip.ZipWriter.new()
+    wa.add_file("assets/demo/models/a.json", payload_a.view_of(), false)?
+    let za: Vec<u8> = wa.finish()
+    let wc: zip.ZipWriter = zip.ZipWriter.new()
+    wc.add_file("assets/demo/models/b.json", payload_b.view_of(), false)?
+    let zb: Vec<u8> = wc.finish()
+
+    let single_over: bool = try {
+        let _ = compile_archive_with_policy(p, "1.21.1", za.view_of(), 64u32, 32u32, 1024u64)?
+        false
+    } catch {
+        err => err == zip.ZipError.ZipBomb,
+    }
+    assert single_over
+
+    let pair: Vec<Vec<u8>> = [clone_bytes_vec(za.view_of()), clone_bytes_vec(zb.view_of())]
+    let multi_over_bytes: bool = try {
+        let _ = import_multi_jars_with_policy(p, "1.21.1", pair.view_of(), 64u32, 32u32, 3000u64, ImportCompileOptions.defaults())?
+        false
+    } catch {
+        err => err == zip.ZipError.ZipBomb,
+    }
+    assert multi_over_bytes
+
+    let multi_over_entries: bool = try {
+        let _ = import_multi_jars_with_policy(p, "1.21.1", pair.view_of(), 64u32, 1u32, 65536u64, ImportCompileOptions.defaults())?
+        false
+    } catch {
+        err => err == zip.ZipError.TooManyEntries,
+    }
+    assert multi_over_entries
+}

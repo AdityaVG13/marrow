@@ -800,3 +800,79 @@ test "MeshScheduler retires matching dispatched stale generation when newer gene
     assert !sched.is_in_flight(k)
     assert sched.quad_count_of(k) == 20u32
 }
+
+test "unpack_section_mc17 and mc21 reject edge bpe, palette_len, sky light, and tail OOB" {
+    let sec: PaddedSection18 = PaddedSection18.new()
+    unpack_section_single_val(mut sec, MST_STONE, MST_STONE_FLAGS, 0x3Au8, TINT_WHITE)
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let flags: [u8; 4] = [0u8, MST_STONE_FLAGS, MST_WATER_FLAGS, MST_STONE_FLAGS]
+    let big_pal: [u16; 32] = [0u16; 32]
+    let dummy: Vec<u64> = Vec.filled<u64>(1024u64, 0u64)
+
+    // Invalid bpe values (0, 1, 2, 3, 16, 255) leave dst untouched.
+    let bad_bpes: [u8; 6] = [0u8, 1u8, 2u8, 3u8, 16u8, 255u8]
+    let bi: u64 = 0u64
+    while bi < 6u64 {
+        assert !unpack_section_mc21(
+            mut sec, bad_bpes[bi], dummy.view_of(), 4u32, big_pal, flags,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32,
+        )
+        bi += 1u64
+    }
+
+    // palette_len > (1 << bpe) rejected even when palette_lut is large enough (bpe=4 -> max 16).
+    assert !unpack_section_mc21(
+        mut sec, 4u8, dummy.view_of(), 17u32, big_pal, flags,
+        empty_u8, empty_u8, 0u8, 0u8, empty_u32,
+    )
+
+    // Truncated sky_light_2048 (2047 bytes) rejected without mutation.
+    let short_sky: Vec<u8> = Vec.filled<u8>(2047u64, 0u8)
+    assert !unpack_section_mc21(
+        mut sec, 4u8, dummy.view_of(), 4u32, big_pal, flags,
+        empty_u8, short_sky.view_of(), 0u8, 0u8, empty_u32,
+    )
+
+    // OOB index placed strictly in the last voxel (4095) of bpe=5 tail word (word 341, lane 3).
+    let tail_oob: Vec<u64> = Vec.filled<u64>(342u64, 0u64)
+    tail_oob[341u64] = 4u64 << 15u64
+    assert !unpack_section_mc21(
+        mut sec, 5u8, tail_oob.view_of(), 4u32, big_pal, flags,
+        empty_u8, empty_u8, 0u8, 0u8, empty_u32,
+    )
+    assert sec.non_air_count == 4096u16
+    assert sec.get_block_id(7i32, 7i32, 7i32) == MST_STONE
+
+    // Unused tail lanes (4..11) and high padding bits (60..63) in bpe=5 are ignored.
+    let tail_pad: Vec<u64> = Vec.filled<u64>(342u64, 0xF000_0000_0000_0000u64)
+    tail_pad[341u64] = 0xFFFF_FFFF_FFF0_0000u64
+    assert unpack_section_mc21(
+        mut sec, 5u8, tail_pad.view_of(), 1u32, big_pal, flags,
+        empty_u8, empty_u8, 0u8, 0u8, empty_u32,
+    )
+    assert sec.non_air_count == 0u16
+
+    // unpack_section_mc17: truncated add_opt (2047 B) rejects; oversized raw maps to 0 air.
+    let lsb: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let meta: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let bl: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let sl: Vec<u8> = Vec.filled<u8>(2048u64, 0xFFu8)
+    let short_add: Vec<u8> = Vec.filled<u8>(2047u64, 0u8)
+    let pal17: [u16; 2] = [0u16, MST_STONE]
+    lsb[0u64] = 0u8
+    meta[0u64] = 0x10u8
+    lsb[2u64] = 5u8
+    assert !unpack_section_mc17(
+        mut sec, lsb.view_of(), meta.view_of(), short_add.view_of(),
+        bl.view_of(), sl.view_of(), pal17, flags, empty_u32,
+    )
+    assert unpack_section_mc17(
+        mut sec, lsb.view_of(), meta.view_of(), empty_u8,
+        bl.view_of(), sl.view_of(), pal17, flags, empty_u32,
+    )
+    assert sec.get_block_id(0i32, 0i32, 0i32) == 0u16
+    assert sec.get_block_id(1i32, 0i32, 0i32) == MST_STONE
+    assert sec.get_block_id(2i32, 0i32, 0i32) == 0u16
+    assert sec.non_air_count == 1u16
+}

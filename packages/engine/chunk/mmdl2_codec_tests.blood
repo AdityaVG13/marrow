@@ -695,3 +695,87 @@ test "emit_mmdl2_state_quads emits cross flower and culled slab under @budget(ma
     assert emit_mmdl2_state_quads(mp, 3u32, sec, 16u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, mut scratch) == 0u32
     assert emit_mmdl2_state_quads(mp, 99u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, mut scratch) == 0u32
 }
+
+test "mmdl2 overflow boundaries, crafted layout offsets, zero-weight, and zero-quad states" {
+    // 1. Exact u32::MAX overflow across state*16 + variant*10 + quad*56 + biome*12 + 32.
+    let hdr: Vec<u8> = Vec.filled<u8>(MMDL2_HEADER_BYTES, 0u8)
+    let _ = prim.write_u32_le(mut hdr.view_of_mut(), 0u64, MMDL2_MAGIC)
+    let _ = prim.write_u32_le(mut hdr.view_of_mut(), 4u64, MMDL2_VERSION)
+    // variant_count * 10 > u32::MAX.
+    let _ = prim.write_u32_le(mut hdr.view_of_mut(), 16u64, 0x1999_999Au32)
+    assert mmdl2_parse_layout(hdr.view_of()) == .Err(Mmdl2Error.SizeOverflow)
+    // biome_count * 12 > u32::MAX.
+    let _ = prim.write_u32_le(mut hdr.view_of_mut(), 16u64, 0u32)
+    let _ = prim.write_u32_le(mut hdr.view_of_mut(), 24u64, 0x1555_5556u32)
+    assert mmdl2_parse_layout(hdr.view_of()) == .Err(Mmdl2Error.SizeOverflow)
+    // Combined sum: 32 + 0x0FFF_FFFD*16 + 2*10 + 0*56 + 0*12 = 0xFFFF_FFE4 (fits), + 28 -> 0x1_0000_0000 (overflows).
+    let _ = prim.write_u32_le(mut hdr.view_of_mut(), 24u64, 0u32)
+    let _ = prim.write_u32_le(mut hdr.view_of_mut(), 12u64, 0x0FFF_FFFEu32)
+    let _ = prim.write_u32_le(mut hdr.view_of_mut(), 20u64, 1u32)
+    assert mmdl2_parse_layout(hdr.view_of()) == .Err(Mmdl2Error.SizeOverflow)
+
+    // 2. Crafted Mmdl2Layout with overflowing u64 table offsets returns .None instead of trapping.
+    let bad_lay: Mmdl2Layout = Mmdl2Layout {
+        header: Mmdl2Header {
+            version: MMDL2_VERSION,
+            flags: 0u32,
+            state_count: 2u32,
+            variant_count: 2u32,
+            quad_count: 2u32,
+            biome_count: 2u32,
+            total_bytes: MMDL2_HEADER_BYTES.to_u32(),
+        },
+        states_off: std.u64.MAX,
+        variants_off: std.u64.MAX - 4u64,
+        quads_off: std.u64.MAX - 10u64,
+        biomes_off: std.u64.MAX - 2u64,
+    }
+    assert mmdl2_read_state_at(hdr.view_of(), bad_lay, 1u32).is_none()
+    assert mmdl2_read_variant_at(hdr.view_of(), bad_lay, 1u32).is_none()
+    assert mmdl2_read_quad_at(hdr.view_of(), bad_lay, 1u32).is_none()
+    assert mmdl2_read_biome_at(hdr.view_of(), bad_lay, 1u32).is_none()
+    assert mmdl2_read_state_at(hdr.view_of(), bad_lay, 0u32).is_none()
+
+    // 3. Zero-quad states (0 variants, 0-quad random zero-weight variants, 0-quad multipart).
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    pack.variants.push(Mmdl2Variant.new(0u16, 0u32, 0u16, 0u8))
+    pack.variants.push(Mmdl2Variant.new(0u16, 0u32, 0u16, 0u8))
+    // State 0: 0 variants.
+    pack.states.push(Mmdl2StateEntry.new(0u32, 0u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    // State 1: 2 variants, both weight 0 and quad_count 0, RANDOM_VARIANT.
+    pack.states.push(Mmdl2StateEntry.new(0u32, 2u16, FAST_PASS_CUTOUT, MMDL2_STATE_RANDOM_VARIANT, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    // State 2: 2 variants, both quad_count 0, MULTIPART.
+    pack.states.push(Mmdl2StateEntry.new(0u32, 2u16, FAST_PASS_TRANSLUCENT, MMDL2_STATE_MULTIPART, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+
+    let raw: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let lay: Mmdl2Layout = match mmdl2_validate(raw.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            bad_lay
+        },
+    }
+    assert mmdl2_decode(raw.view_of()) is .Ok(_)
+    assert mmdl2_state_max_quads(pack, 0u32) == 0u32
+    assert mmdl2_state_max_quads(pack, 1u32) == 0u32
+    assert mmdl2_state_max_quads(pack, 2u32) == 0u32
+    assert mmdl2_select_variant_index(pack.variants.view_of(), pack.states[0u64], 0i32, 0i32, 0i32).is_none()
+    assert mmdl2_select_variant_index(pack.variants.view_of(), pack.states[1u64], 3i32, 4i32, 5i32) == .Some(0u32)
+
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let scratch: MesherScratch = MesherScratch.with_quad_capacity(4u64)
+    let biome: Mmdl2BiomeColor = Mmdl2BiomeColor.white()
+    let s: u32 = 0u32
+    while s < 3u32 {
+        assert emit_mmdl2_state_quads(pack, s, sec, 1u32, 2u32, 3u32, 1i32, 2i32, 3i32, biome, 0u16, mut scratch) == 0u32
+        assert emit_mmdl2_raw_state_quads(raw.view_of(), lay, s, sec, 1u32, 2u32, 3u32, 1i32, 2i32, 3i32, biome, 0u16, mut scratch) == 0u32
+        s += 1u32
+    }
+    assert scratch.total_quads == 0u32
+}
