@@ -229,6 +229,7 @@ public final class VanillaJeiTransferBridge {
     private static final String MOJ_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
     private static final String MOJ_PLAYER = "net/minecraft/world/entity/player/Player";
     private static final String MOJ_SERVER_PLAYER = "net/minecraft/server/level/ServerPlayer";
+    private static final String MOJ_CONTAINER = "net/minecraft/world/Container";
     private static final String MOJ_INVENTORY = "net/minecraft/world/entity/player/Inventory";
     private static final String MOJ_ABILITIES = "net/minecraft/world/entity/player/Abilities";
     private static final String MOJ_FOOD_DATA = "net/minecraft/world/food/FoodData";
@@ -236,6 +237,9 @@ public final class VanillaJeiTransferBridge {
     private static final String MOJ_SERVER_LEVEL = "net/minecraft/server/level/ServerLevel";
     private static final String MOJ_GAME_TYPE = "net/minecraft/world/level/GameType";
     private static final String MOJ_CMD_SOURCE = "net/minecraft/commands/CommandSourceStack";
+    private static final String MOJ_PERMISSION = "net/minecraft/server/permissions/Permission";
+    private static final String MOJ_PERMISSION_SET = "net/minecraft/server/permissions/PermissionSet";
+    private static final String MOJ_PERMISSIONS = "net/minecraft/server/permissions/Permissions";
 
     // Canonical internal JVM names for legacy Minecraft (1.7.10 MCP).
     private static final String MCP17_CONTAINER = "net/minecraft/inventory/Container";
@@ -3131,9 +3135,14 @@ public final class VanillaJeiTransferBridge {
          * Grants an item stack to the player's inventory with an explicit {@code JUT2}
          * resource kind discriminator ({@code 0..255}).
          *
-         * <p>The default implementation delegates to {@link #giveItem(long, int, int)}.
+         * <p>The default implementation delegates to {@link #giveItem(long, int, int)} only when
+         * {@code kind == }{@link #UTILITY_GIVE_KIND_ITEM}; other kinds (including blocks, fluids,
+         * and chemicals) return {@code false} unless explicitly overridden.
          */
         default boolean giveItem(int kind, long itemHash, int count, int metaId) {
+            if (kind != UTILITY_GIVE_KIND_ITEM) {
+                return false;
+            }
             return giveItem(itemHash, count, metaId);
         }
 
@@ -3152,9 +3161,14 @@ public final class VanillaJeiTransferBridge {
          * Places an item stack directly onto the player's carried cursor stack with an
          * explicit {@code JUT2} resource kind discriminator ({@code 0..255}).
          *
-         * <p>The default implementation delegates to {@link #giveToCursor(long, int, int)}.
+         * <p>The default implementation delegates to {@link #giveToCursor(long, int, int)} only
+         * when {@code kind == }{@link #UTILITY_GIVE_KIND_ITEM}; other kinds return {@code false}
+         * unless explicitly overridden.
          */
         default boolean giveToCursor(int kind, long itemHash, int count, int metaId) {
+            if (kind != UTILITY_GIVE_KIND_ITEM) {
+                return false;
+            }
             return giveToCursor(itemHash, count, metaId);
         }
 
@@ -3174,9 +3188,14 @@ public final class VanillaJeiTransferBridge {
          * with an explicit {@code JUT2} resource kind discriminator ({@code 0..255}).
          *
          * <p>The default implementation delegates to
-         * {@link #giveToHotbarSlot(int, long, int, int)}.
+         * {@link #giveToHotbarSlot(int, long, int, int)} only when
+         * {@code kind == }{@link #UTILITY_GIVE_KIND_ITEM}; other kinds return {@code false}
+         * unless explicitly overridden.
          */
         default boolean giveToHotbarSlot(int kind, int hotbarSlot, long itemHash, int count, int metaId) {
+            if (kind != UTILITY_GIVE_KIND_ITEM) {
+                return false;
+            }
             return giveToHotbarSlot(hotbarSlot, itemHash, count, metaId);
         }
 
@@ -3447,15 +3466,25 @@ public final class VanillaJeiTransferBridge {
         final MethodHandle playerHasPermissions;
         final MethodHandle playerCreateCommandSource;
         final MethodHandle cmdSourceHasPermission;
+        final MethodHandle playerPermissions;
+        final MethodHandle cmdSourcePermissions;
+        final MethodHandle permissionSetHas;
+        final Object permCommandsModerator;
+        final Object permCommandsGamemaster;
+        final Object permCommandsAdmin;
+        final Object permCommandsOwner;
         final MethodHandle playerCanUseCmd17;
         final MethodHandle playerIsCreative;
         final MethodHandle playerCapabilitiesGetter;
         final MethodHandle abilitiesInstabuildGetter;
         final MethodHandle playerGetInventory;
         final MethodHandle invAddStack;
+        final MethodHandle invGetItem;
         final MethodHandle invSetItem;
-        final MethodHandle invMarkDirty17;
+        final MethodHandle invSetChanged;
+        final MethodHandle invGetItemStack17;
         final MethodHandle invSetItemStack17;
+        final MethodHandle playerUpdateHeldItem17;
         final MethodHandle playerLevel;
         final MethodHandle levelGetDayTime;
         final MethodHandle levelSetDayTime;
@@ -3538,6 +3567,13 @@ public final class VanillaJeiTransferBridge {
                 this.playerHasPermissions = null;
                 this.playerCreateCommandSource = null;
                 this.cmdSourceHasPermission = null;
+                this.playerPermissions = null;
+                this.cmdSourcePermissions = null;
+                this.permissionSetHas = null;
+                this.permCommandsModerator = null;
+                this.permCommandsGamemaster = null;
+                this.permCommandsAdmin = null;
+                this.permCommandsOwner = null;
                 this.playerCanUseCmd17 = optMethod(symbols, loader, lookup, diag,
                     MCP17_ENTITY_PLAYER_MP, "canCommandSenderUseCommand", "(ILjava/lang/String;)Z", false);
                 this.playerIsCreative = null;
@@ -3549,12 +3585,23 @@ public final class VanillaJeiTransferBridge {
                     MCP17_ENTITY_PLAYER, "inventory", false);
                 this.invAddStack = optMethod(symbols, loader, lookup, diag,
                     MCP17_INVENTORY_PLAYER, "addItemStackToInventory", "(L" + MCP17_ITEM_STACK + ";)Z", false);
+                this.invGetItem = optMethod(symbols, loader, lookup, diag,
+                    MCP17_IINVENTORY, "getStackInSlot", "(I)L" + MCP17_ITEM_STACK + ";", false);
                 this.invSetItem = optMethod(symbols, loader, lookup, diag,
                     MCP17_IINVENTORY, "setInventorySlotContents", "(IL" + MCP17_ITEM_STACK + ";)V", false);
-                this.invMarkDirty17 = optMethod(symbols, loader, lookup, diag,
+                this.invSetChanged = optMethod(symbols, loader, lookup, diag,
                     MCP17_IINVENTORY, "markDirty", "()V", false);
+                MethodHandle getCursor17 = optMethod(symbols, loader, lookup, diag,
+                    MCP17_INVENTORY_PLAYER, "getItemStack", "()L" + MCP17_ITEM_STACK + ";", false);
+                if (getCursor17 == null) {
+                    getCursor17 = optFieldGetter(symbols, loader, lookup, diag,
+                        MCP17_INVENTORY_PLAYER, "itemStack", false);
+                }
+                this.invGetItemStack17 = getCursor17;
                 this.invSetItemStack17 = optMethod(symbols, loader, lookup, diag,
                     MCP17_INVENTORY_PLAYER, "setItemStack", "(L" + MCP17_ITEM_STACK + ";)V", false);
+                this.playerUpdateHeldItem17 = optMethod(symbols, loader, lookup, diag,
+                    MCP17_ENTITY_PLAYER_MP, "updateHeldItem", "()V", false);
                 this.playerLevel = optMethod(symbols, loader, lookup, diag,
                     MCP17_ENTITY_PLAYER_MP, "getServerForPlayer", "()L" + MCP17_WORLD_SERVER + ";", false);
                 this.levelGetDayTime = optMethod(symbols, loader, lookup, diag,
@@ -3673,6 +3720,52 @@ public final class VanillaJeiTransferBridge {
                     MOJ_SERVER_PLAYER, "createCommandSourceStack", "()L" + MOJ_CMD_SOURCE + ";", false);
                 this.cmdSourceHasPermission = optMethod(symbols, loader, lookup, diag,
                     MOJ_CMD_SOURCE, "hasPermission", "(I)Z", false);
+                boolean hasIntPerm = this.playerHasPermissions != null
+                    || (this.playerCreateCommandSource != null && this.cmdSourceHasPermission != null);
+                if (!hasIntPerm) {
+                    String permSetRet = "()L" + MOJ_PERMISSION_SET + ";";
+                    MethodHandle pPerms = optMethod(symbols, loader, lookup, diag,
+                        MOJ_PLAYER, "permissions", permSetRet, false);
+                    if (pPerms == null) {
+                        pPerms = optMethod(symbols, loader, lookup, diag,
+                            MOJ_SERVER_PLAYER, "permissions", permSetRet, false);
+                    }
+                    this.playerPermissions = pPerms;
+                    this.cmdSourcePermissions = optMethod(symbols, loader, lookup, diag,
+                        MOJ_CMD_SOURCE, "permissions", permSetRet, false);
+                    this.permissionSetHas = (pPerms != null
+                        || (this.playerCreateCommandSource != null && this.cmdSourcePermissions != null))
+                        ? optMethod(symbols, loader, lookup, diag,
+                            MOJ_PERMISSION_SET, "hasPermission", "(L" + MOJ_PERMISSION + ";)Z", false)
+                        : null;
+                    if (this.permissionSetHas != null) {
+                        this.permCommandsModerator = readStaticValue(
+                            optFieldGetter(symbols, loader, lookup, diag, MOJ_PERMISSIONS, "COMMANDS_MODERATOR", true),
+                            diag, "VXFER_PERM_MOD");
+                        this.permCommandsGamemaster = readStaticValue(
+                            optFieldGetter(symbols, loader, lookup, diag, MOJ_PERMISSIONS, "COMMANDS_GAMEMASTER", true),
+                            diag, "VXFER_PERM_GM");
+                        this.permCommandsAdmin = readStaticValue(
+                            optFieldGetter(symbols, loader, lookup, diag, MOJ_PERMISSIONS, "COMMANDS_ADMIN", true),
+                            diag, "VXFER_PERM_ADMIN");
+                        this.permCommandsOwner = readStaticValue(
+                            optFieldGetter(symbols, loader, lookup, diag, MOJ_PERMISSIONS, "COMMANDS_OWNER", true),
+                            diag, "VXFER_PERM_OWNER");
+                    } else {
+                        this.permCommandsModerator = null;
+                        this.permCommandsGamemaster = null;
+                        this.permCommandsAdmin = null;
+                        this.permCommandsOwner = null;
+                    }
+                } else {
+                    this.playerPermissions = null;
+                    this.cmdSourcePermissions = null;
+                    this.permissionSetHas = null;
+                    this.permCommandsModerator = null;
+                    this.permCommandsGamemaster = null;
+                    this.permCommandsAdmin = null;
+                    this.permCommandsOwner = null;
+                }
                 this.playerCanUseCmd17 = null;
                 this.playerIsCreative = optMethod(symbols, loader, lookup, diag,
                     MOJ_PLAYER, "isCreative", "()Z", false);
@@ -3684,10 +3777,20 @@ public final class VanillaJeiTransferBridge {
                     MOJ_PLAYER, "getInventory", "()L" + MOJ_INVENTORY + ";", false);
                 this.invAddStack = optMethod(symbols, loader, lookup, diag,
                     MOJ_INVENTORY, "add", "(L" + MOJ_ITEM_STACK + ";)Z", false);
+                MethodHandle getItem = optMethod(symbols, loader, lookup, diag,
+                    MOJ_INVENTORY, "getItem", "(I)L" + MOJ_ITEM_STACK + ";", false);
+                if (getItem == null) {
+                    getItem = optMethod(symbols, loader, lookup, diag,
+                        MOJ_CONTAINER, "getItem", "(I)L" + MOJ_ITEM_STACK + ";", false);
+                }
+                this.invGetItem = getItem;
                 this.invSetItem = optMethod(symbols, loader, lookup, diag,
                     MOJ_INVENTORY, "setItem", "(IL" + MOJ_ITEM_STACK + ";)V", false);
-                this.invMarkDirty17 = null;
+                this.invSetChanged = optMethod(symbols, loader, lookup, diag,
+                    MOJ_CONTAINER, "setChanged", "()V", false);
+                this.invGetItemStack17 = null;
                 this.invSetItemStack17 = null;
+                this.playerUpdateHeldItem17 = null;
                 MethodHandle lvl = optMethod(symbols, loader, lookup, diag,
                     MOJ_SERVER_PLAYER, "serverLevel", "()L" + MOJ_SERVER_LEVEL + ";", false);
                 if (lvl == null) {
@@ -3786,6 +3889,39 @@ public final class VanillaJeiTransferBridge {
                 }
             }
             return DEFAULT_MAX_STACK;
+        }
+
+        int readStrictStackMax(Object stack, HostDiagRing diag) {
+            if (stack == null || stackGetMaxStackSize == null) {
+                return -1;
+            }
+            try {
+                int m = (Integer) stackGetMaxStackSize.invoke(stack);
+                if (m > 0) {
+                    return m;
+                }
+                warn(diag, "VXFER_STACK_MAX", "getMaxStackSize returned non-positive limit: " + m);
+                return -1;
+            } catch (Throwable t) {
+                rethrowIfError(t);
+                warn(diag, "VXFER_STACK_MAX", "getMaxStackSize failed: " + t);
+                return -1;
+            }
+        }
+
+        Object permissionForLevel(int level) {
+            switch (level) {
+                case 1:
+                    return permCommandsModerator;
+                case 2:
+                    return permCommandsGamemaster;
+                case 3:
+                    return permCommandsAdmin;
+                case 4:
+                    return permCommandsOwner;
+                default:
+                    return null;
+            }
         }
     }
 
@@ -4103,6 +4239,34 @@ public final class VanillaJeiTransferBridge {
                     warn(diag, "VXFER_PERM_SRC", "CommandSourceStack.hasPermission failed (denying): " + t);
                 }
             }
+            if (handles.permissionSetHas != null) {
+                Object required = handles.permissionForLevel(level);
+                if (required == null) {
+                    return false;
+                }
+                if (handles.playerPermissions != null) {
+                    try {
+                        Object perms = handles.playerPermissions.invoke(player);
+                        return perms != null && (Boolean) handles.permissionSetHas.invoke(perms, required);
+                    } catch (Throwable t) {
+                        rethrowIfError(t);
+                        warn(diag, "VXFER_PERM_SET", "permissions() failed (denying): " + t);
+                        return false;
+                    }
+                }
+                if (handles.playerCreateCommandSource != null && handles.cmdSourcePermissions != null) {
+                    try {
+                        Object src = handles.playerCreateCommandSource.invoke(player);
+                        if (src != null) {
+                            Object perms = handles.cmdSourcePermissions.invoke(src);
+                            return perms != null && (Boolean) handles.permissionSetHas.invoke(perms, required);
+                        }
+                    } catch (Throwable t) {
+                        rethrowIfError(t);
+                        warn(diag, "VXFER_PERM_SRC_SET", "CommandSourceStack.permissions() failed (denying): " + t);
+                    }
+                }
+            }
             return false;
         }
 
@@ -4157,6 +4321,16 @@ public final class VanillaJeiTransferBridge {
                         return false;
                     }
                     handles.invSetItemStack17.invoke(inv, (Object) null);
+                    if (handles.playerUpdateHeldItem17 != null
+                        && handles.playerUpdateHeldItem17.type().parameterType(0).isInstance(player)) {
+                        try {
+                            handles.playerUpdateHeldItem17.invoke(player);
+                        } catch (Throwable syncErr) {
+                            rethrowIfError(syncErr);
+                            warn(diag, "VXFER_TRASH_CURSOR_SYNC_17",
+                                "updateHeldItem after trashCursor failed: " + syncErr);
+                        }
+                    }
                 } else {
                     if (menu == null || handles.menuSetCarried == null || handles.emptyStack == null) {
                         return false;
@@ -4174,7 +4348,12 @@ public final class VanillaJeiTransferBridge {
 
         @Override
         public boolean giveItem(long itemHash, int count, int metaId) {
-            if (resolver == null || handles.playerGetInventory == null || handles.invAddStack == null) {
+            if (resolver == null || itemHash == 0L || !isValidGiveCount(count)
+                || handles.playerGetInventory == null || handles.invAddStack == null) {
+                return false;
+            }
+            if (count > 1 && handles.stackGetMaxStackSize == null) {
+                warn(diag, "VXFER_STACK_MAX_MISSING", "getMaxStackSize unbound for multi-item grant");
                 return false;
             }
             try {
@@ -4186,11 +4365,17 @@ public final class VanillaJeiTransferBridge {
                 if (probe == null) {
                     return false;
                 }
-                int maxStack = handles.readStackMax(probe, diag);
+                int maxStack = 1;
+                if (count > 1) {
+                    maxStack = handles.readStrictStackMax(probe, diag);
+                    if (maxStack <= 0) {
+                        return false;
+                    }
+                }
                 int rem = count;
                 while (rem > 0) {
                     int chunk = Math.min(rem, maxStack);
-                    Object stack = resolver.createStack(itemHash, chunk, metaId);
+                    Object stack = (count == 1 && rem == 1) ? probe : resolver.createStack(itemHash, chunk, metaId);
                     if (stack == null) {
                         return false;
                     }
@@ -4217,7 +4402,9 @@ public final class VanillaJeiTransferBridge {
             }
             try {
                 if (handles.legacy17) {
-                    if (handles.playerGetInventory == null || handles.invSetItemStack17 == null) {
+                    if (handles.playerGetInventory == null || handles.invSetItemStack17 == null
+                        || handles.playerUpdateHeldItem17 == null
+                        || !handles.playerUpdateHeldItem17.type().parameterType(0).isInstance(player)) {
                         return false;
                     }
                     Object inv = handles.playerGetInventory.invoke(player);
@@ -4228,7 +4415,25 @@ public final class VanillaJeiTransferBridge {
                     if (stack == null) {
                         return false;
                     }
+                    boolean canRestore = handles.invGetItemStack17 != null;
+                    Object prev = canRestore ? handles.invGetItemStack17.invoke(inv) : null;
                     handles.invSetItemStack17.invoke(inv, stack);
+                    try {
+                        handles.playerUpdateHeldItem17.invoke(player);
+                    } catch (Throwable syncErr) {
+                        rethrowIfError(syncErr);
+                        warn(diag, "VXFER_GIVE_CURSOR_SYNC_17", "updateHeldItem failed: " + syncErr);
+                        if (canRestore) {
+                            try {
+                                handles.invSetItemStack17.invoke(inv, prev);
+                            } catch (Throwable restoreErr) {
+                                rethrowIfError(restoreErr);
+                                error(diag, "VXFER_GIVE_CURSOR_ROLLBACK_17",
+                                    "Failed restoring 1.7.10 cursor stack: " + restoreErr);
+                            }
+                        }
+                        return false;
+                    }
                 } else {
                     if (menu == null || handles.menuSetCarried == null) {
                         return false;
@@ -4252,21 +4457,34 @@ public final class VanillaJeiTransferBridge {
         public boolean giveToHotbarSlot(int hotbarSlot, long itemHash, int count, int metaId) {
             if (resolver == null || hotbarSlot < 0 || hotbarSlot >= UTILITY_HOTBAR_SLOTS
                 || itemHash == 0L || !isValidGiveCount(count)
-                || handles.playerGetInventory == null || handles.invSetItem == null) {
+                || handles.playerGetInventory == null || handles.invGetItem == null
+                || handles.invSetItem == null || handles.invSetChanged == null) {
                 return false;
             }
             try {
                 Object inv = handles.playerGetInventory.invoke(player);
-                if (inv == null) {
+                if (inv == null || !handles.invSetChanged.type().parameterType(0).isInstance(inv)) {
                     return false;
                 }
                 Object stack = createClampedSingleStack(itemHash, count, metaId);
                 if (stack == null) {
                     return false;
                 }
+                Object prev = handles.invGetItem.invoke(inv, hotbarSlot);
                 handles.invSetItem.invoke(inv, hotbarSlot, stack);
-                if (handles.invMarkDirty17 != null) {
-                    handles.invMarkDirty17.invoke(inv);
+                try {
+                    handles.invSetChanged.invoke(inv);
+                } catch (Throwable notifyErr) {
+                    rethrowIfError(notifyErr);
+                    warn(diag, "VXFER_GIVE_HOTBAR_NOTIFY", "Inventory change notification failed: " + notifyErr);
+                    try {
+                        handles.invSetItem.invoke(inv, hotbarSlot, prev);
+                    } catch (Throwable restoreErr) {
+                        rethrowIfError(restoreErr);
+                        error(diag, "VXFER_GIVE_HOTBAR_ROLLBACK",
+                            "Failed restoring hotbar slot " + hotbarSlot + ": " + restoreErr);
+                    }
+                    return false;
                 }
                 broadcastIfPossible();
                 return true;
@@ -4278,11 +4496,21 @@ public final class VanillaJeiTransferBridge {
         }
 
         private Object createClampedSingleStack(long itemHash, int count, int metaId) {
+            if (count > 1 && handles.stackGetMaxStackSize == null) {
+                warn(diag, "VXFER_STACK_MAX_MISSING", "getMaxStackSize unbound for multi-item direct grant");
+                return null;
+            }
             Object probe = resolver.createStack(itemHash, 1, metaId);
             if (probe == null) {
                 return null;
             }
-            int maxStack = handles.readStackMax(probe, diag);
+            if (count == 1) {
+                return probe;
+            }
+            int maxStack = handles.readStrictStackMax(probe, diag);
+            if (maxStack <= 0) {
+                return null;
+            }
             int grant = Math.min(count, maxStack);
             return grant == 1 ? probe : resolver.createStack(itemHash, grant, metaId);
         }
@@ -4610,7 +4838,8 @@ public final class VanillaJeiTransferBridge {
                 }
             }
             return null;
-        } catch (ReflectiveOperationException | SecurityException | IllegalArgumentException | LinkageError ex) {
+        } catch (ReflectiveOperationException | SecurityException | IllegalArgumentException
+            | TypeNotPresentException | LinkageError ex) {
             return null;
         }
     }

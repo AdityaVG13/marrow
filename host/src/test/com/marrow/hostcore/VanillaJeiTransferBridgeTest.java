@@ -139,6 +139,9 @@ public final class VanillaJeiTransferBridgeTest {
         run("reflectiveLegacy17Adapter", new TestBody() {
             @Override public void run() throws Exception { testReflectiveLegacy17Adapter(); }
         });
+        run("reflectiveJut2HardeningAnd26Permissions", new TestBody() {
+            @Override public void run() throws Exception { testReflectiveJut2HardeningAnd26Permissions(); }
+        });
         run("payloadFactoryBytecodeVerify", new TestBody() {
             @Override public void run() throws Exception { testPayloadFactoryBytecodeVerify(); }
         });
@@ -738,10 +741,23 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(CheatGiveTarget.INVENTORY, projInv.giveTarget, "jut2 inv decoded target");
         checkEq(VanillaJeiTransferBridge.UTILITY_NO_HOTBAR_SLOT, projInv.giveHotbarSlot, "jut2 inv decoded hotbarSlot");
         FakeUtilityOps opInv = new FakeUtilityOps(true, false);
-        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE,
             VanillaJeiTransferBridge.executeUtility(opInv, projInv, true).statusCode,
-            "jut2 inventory allowed for OP on basic ops");
-        checkEq(1, opInv.mutations, "jut2 inventory mutated once");
+            "jut2 non-item kind 255 rejected on basic ops");
+        checkEq(0, opInv.mutations, "jut2 non-item kind 255 zero mutations on basic ops");
+        TargetedUtilityOps awareInv = new TargetedUtilityOps(true, false);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
+            VanillaJeiTransferBridge.executeUtility(awareInv, projInv, true).statusCode,
+            "jut2 kind 255 allowed on kind-aware ops");
+        checkEq(255, awareInv.lastKind, "jut2 kind-aware ops saw kind 255");
+        byte[] rawItemInv = new CheatGiveRequest(
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM, ITEM_DIAMOND, highBitMeta, 32,
+            CheatGiveTarget.INVENTORY, 0).encode();
+        UtilityRequest projItemInv = UtilityRequest.decodeJut2(rawItemInv, 0, 32);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
+            VanillaJeiTransferBridge.executeUtility(opInv, projItemInv, true).statusCode,
+            "jut2 ITEM inventory allowed for OP on basic ops");
+        checkEq(1, opInv.mutations, "jut2 ITEM inventory mutated once");
 
         UtilityRequest proj = UtilityRequest.decodeJut2(framed, 5, 32);
         checkEq(UtilityAction.GIVE_ITEM, proj.action, "jut2 projected action");
@@ -960,7 +976,10 @@ public final class VanillaJeiTransferBridgeTest {
             checkEq(100 + slot, opHb.lastMeta, "targeted hotbar " + slot + " meta");
 
             FakeUtilityOps basicHb = new FakeUtilityOps(true, false);
-            UtilityResult basicHbRes = VanillaJeiTransferBridge.executeUtility(basicHb, hbReq, true);
+            UtilityRequest hbItemReq = UtilityRequest.giveItem(
+                VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM, ITEM_STICK, 100 + slot, slot + 1,
+                CheatGiveTarget.HOTBAR_SLOT, slot);
+            UtilityResult basicHbRes = VanillaJeiTransferBridge.executeUtility(basicHb, hbItemReq, true);
             checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE, basicHbRes.statusCode, "unsupported hotbar " + slot + " 503");
             check(basicHbRes.message != null && basicHbRes.message.contains("hotbar"), "unsupported hotbar message");
             checkEq(0, basicHb.mutations, "unsupported hotbar " + slot + " zero mutations");
@@ -974,21 +993,62 @@ public final class VanillaJeiTransferBridgeTest {
             checkEq(0, failHb.invCalls, "failing hotbar never falls back to inv");
         }
 
-        // 4. Default kind-bearing forwarding calls 3-arg giveToCursor and 4-arg giveToHotbarSlot overrides.
+        // 4. Default kind-bearing forwarding delegates only ITEM (0) and rejects non-item kinds.
         LegacyTargetOverrideOps legacy = new LegacyTargetOverrideOps(true, false);
+        UtilityRequest invItem = UtilityRequest.giveItem(
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM, ITEM_COAL, 1, 2, CheatGiveTarget.INVENTORY, -1);
+        checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
+            VanillaJeiTransferBridge.executeUtility(legacy, invItem, true).statusCode,
+            "3-arg inv override forwarded for ITEM");
+        checkEq(1, legacy.invCalls, "3-arg inv override called");
         checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
             VanillaJeiTransferBridge.executeUtility(legacy, curReq, true).statusCode,
-            "3-arg cursor override forwarded");
+            "3-arg cursor override forwarded for ITEM");
         checkEq(1, legacy.cursorCalls, "3-arg cursor override called");
-        checkEq(0, legacy.invCalls, "3-arg cursor override zero inv");
-        UtilityRequest hb4 = UtilityRequest.giveItem(
-            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_CHEMICAL, ITEM_COAL, 3, 7, CheatGiveTarget.HOTBAR_SLOT, 4);
+        checkEq(1, legacy.invCalls, "3-arg cursor override did not call inv");
+        UtilityRequest hb4Item = UtilityRequest.giveItem(
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ITEM, ITEM_COAL, 3, 7, CheatGiveTarget.HOTBAR_SLOT, 4);
         checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_OK,
-            VanillaJeiTransferBridge.executeUtility(legacy, hb4, true).statusCode,
-            "4-arg hotbar override forwarded");
+            VanillaJeiTransferBridge.executeUtility(legacy, hb4Item, true).statusCode,
+            "4-arg hotbar override forwarded for ITEM");
         checkEq(1, legacy.hotbarCalls, "4-arg hotbar override called");
         checkEq(4, legacy.lastSlot, "4-arg hotbar override slot");
-        checkEq(0, legacy.invCalls, "4-arg hotbar override zero inv");
+        checkEq(1, legacy.invCalls, "4-arg hotbar override did not call inv");
+
+        int[] nonItemKinds = new int[] {
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_BLOCK,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_FLUID,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_CHEMICAL,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ENERGY,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ENTITY,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_BIOME,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_MAX
+        };
+        LegacyTargetOverrideOps legacyReject = new LegacyTargetOverrideOps(true, true);
+        FakeUtilityOps basicReject = new FakeUtilityOps(true, true);
+        for (int k : nonItemKinds) {
+            UtilityRequest rInv = UtilityRequest.giveItem(k, ITEM_COAL, 1, 0, CheatGiveTarget.INVENTORY, -1);
+            UtilityRequest rCur = UtilityRequest.giveItem(k, ITEM_COAL, 1, 0, CheatGiveTarget.MOUSE_PICKUP, -1);
+            UtilityRequest rHb = UtilityRequest.giveItem(k, ITEM_COAL, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 4);
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE,
+                VanillaJeiTransferBridge.executeUtility(legacyReject, rInv, true).statusCode,
+                "kind-blind inv rejects kind " + k);
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE,
+                VanillaJeiTransferBridge.executeUtility(legacyReject, rCur, true).statusCode,
+                "kind-blind cursor rejects kind " + k);
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE,
+                VanillaJeiTransferBridge.executeUtility(legacyReject, rHb, true).statusCode,
+                "kind-blind hotbar rejects kind " + k);
+            checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE,
+                VanillaJeiTransferBridge.executeUtility(basicReject, rInv, true).statusCode,
+                "basic inv rejects kind " + k);
+        }
+        checkEq(0, legacyReject.invCalls + legacyReject.cursorCalls + legacyReject.hotbarCalls,
+            "kind-blind non-item rejections perform zero calls");
+        checkEq(0, basicReject.mutations, "basic non-item rejections perform zero mutations");
+
+        UtilityRequest hb4 = UtilityRequest.giveItem(
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_CHEMICAL, ITEM_COAL, 3, 7, CheatGiveTarget.HOTBAR_SLOT, 4);
 
         // 5. Permission gating applies to cursor and hotbar targets before any mutation.
         TargetedUtilityOps surv = new TargetedUtilityOps(false, false);
@@ -1784,10 +1844,17 @@ public final class VanillaJeiTransferBridgeTest {
             this.nbt = nbt;
         }
 
+        public boolean throwOnGetMaxStack;
+
         public boolean isEmpty() { return count <= 0 || this == EMPTY; }
         public int getCount() { return count; }
         public void setCount(int c) { this.count = c; }
-        public int getMaxStackSize() { return maxStack; }
+        public int getMaxStackSize() {
+            if (throwOnGetMaxStack) {
+                throw new IllegalStateException("Injected getMaxStackSize failure");
+            }
+            return maxStack;
+        }
         public MockModStack copy() { return new MockModStack(id, count, maxStack, nbt); }
         public static boolean isSameItemSameComponents(MockModStack a, MockModStack b) {
             return a.id.equals(b.id) && a.nbt.equals(b.nbt);
@@ -1826,11 +1893,25 @@ public final class VanillaJeiTransferBridgeTest {
         public void broadcastChanges() { broadcasts++; }
     }
 
-    public static final class MockModInv {
+    public interface MockModContainer {
+        MockModStack getItem(int slot);
+        void setChanged();
+    }
+
+    public static final class MockModInv implements MockModContainer {
         public final List<MockModStack> added = new ArrayList<MockModStack>();
         public final MockModStack[] slots = new MockModStack[36];
+        public int changedCount;
+        public boolean throwOnSetChanged;
         public boolean add(MockModStack s) { added.add(s); return true; }
+        @Override public MockModStack getItem(int slot) { return slots[slot]; }
         public void setItem(int slot, MockModStack s) { slots[slot] = s; }
+        @Override public void setChanged() {
+            changedCount++;
+            if (throwOnSetChanged) {
+                throw new IllegalStateException("Injected setChanged failure");
+            }
+        }
     }
 
     public static final class MockModFood {
@@ -2048,28 +2129,40 @@ public final class VanillaJeiTransferBridgeTest {
             "modern reflective hotbar without setItem 503");
         checkEq(addedBefore, player.inv.added.size(), "modern unbound hotbar did not mutate inv.added");
 
-        // With Inventory.setItem bound, hotbar 0 and 8 write directly and clamp to maxStack.
+        // With Inventory.setItem, getItem, and Container.setChanged bound, hotbar 0 and 8 write, notify, and broadcast.
+        String cCont = iname(MockModContainer.class);
         SymbolTable symWithSet = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, Arrays.asList(
+            clsEntry("net/minecraft/world/inventory/AbstractContainerMenu", cMenu),
             clsEntry("net/minecraft/world/item/ItemStack", cStk),
             clsEntry("net/minecraft/world/entity/Entity", cPl),
             clsEntry("net/minecraft/world/entity/player/Player", cPl),
             clsEntry("net/minecraft/world/entity/player/Inventory", cInv),
+            clsEntry("net/minecraft/world/Container", cCont),
+            mthEntry("net/minecraft/world/inventory/AbstractContainerMenu", "broadcastChanges", "()V", "broadcastChanges", "()V"),
             mthEntry("net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"),
             mthEntry("net/minecraft/world/entity/Entity", "hasPermissions", "(I)Z", "hasPermissions", "(I)Z"),
             mthEntry("net/minecraft/world/entity/player/Player", "getInventory", "()Lnet/minecraft/world/entity/player/Inventory;", "getInventory", "()L" + cInv + ";"),
             mthEntry("net/minecraft/world/entity/player/Inventory", "add", "(Lnet/minecraft/world/item/ItemStack;)Z", "add", "(L" + cStk + ";)Z"),
-            mthEntry("net/minecraft/world/entity/player/Inventory", "setItem", "(ILnet/minecraft/world/item/ItemStack;)V", "setItem", "(IL" + cStk + ";)V")
+            mthEntry("net/minecraft/world/entity/player/Inventory", "getItem", "(I)Lnet/minecraft/world/item/ItemStack;", "getItem", "(I)L" + cStk + ";"),
+            mthEntry("net/minecraft/world/entity/player/Inventory", "setItem", "(ILnet/minecraft/world/item/ItemStack;)V", "setItem", "(IL" + cStk + ";)V"),
+            mthEntry("net/minecraft/world/Container", "setChanged", "()V", "setChanged", "()V")
         )));
         ReflectiveHandles handlesWithSet = ReflectiveHandles.bind(symWithSet, VanillaJeiTransferBridgeTest.class.getClassLoader(),
             MethodHandles.publicLookup(), diag);
         ReflectiveUtilityOps uopsSet = new ReflectiveUtilityOps(handlesWithSet, player, menu, resolver, diag);
+        int changedBefore = player.inv.changedCount;
+        int hbBroadcastsBefore = menu.broadcasts;
         checkEq(200, VanillaJeiTransferBridge.executeUtility(uopsSet, UtilityRequest.decodeJut2(modHb0Pkt, 0, 32)).statusCode,
             "modern reflective hotbar 0 ok");
         checkEq(16, player.inv.slots[0].count, "modern hotbar 0 clamped to 16");
+        checkEq(changedBefore + 1, player.inv.changedCount, "modern hotbar 0 called setChanged");
+        checkEq(hbBroadcastsBefore + 1, menu.broadcasts, "modern hotbar 0 called broadcastChanges");
         byte[] modHb8Pkt = new CheatGiveRequest(0, ITEM_PEARL, 0, 1, CheatGiveTarget.HOTBAR_SLOT, 8).encode();
         checkEq(200, VanillaJeiTransferBridge.executeUtility(uopsSet, UtilityRequest.decodeJut2(modHb8Pkt, 0, 32)).statusCode,
             "modern reflective hotbar 8 ok");
         checkEq(1, player.inv.slots[8].count, "modern hotbar 8 set to 1");
+        checkEq(changedBefore + 2, player.inv.changedCount, "modern hotbar 8 called setChanged");
+        checkEq(hbBroadcastsBefore + 2, menu.broadcasts, "modern hotbar 8 called broadcastChanges");
         check(!uopsSet.giveToHotbarSlot(-1, ITEM_PEARL, 1, 0), "modern direct hotbar -1 false");
         check(!uopsSet.giveToHotbarSlot(9, ITEM_PEARL, 1, 0), "modern direct hotbar 9 false");
         checkEq(addedBefore, player.inv.added.size(), "modern hotbar writes did not mutate inv.added");
@@ -2084,7 +2177,13 @@ public final class VanillaJeiTransferBridgeTest {
         public Mock17Stack(String id, int stackSize, int maxStack, int dmg, String tag) {
             this.id = id; this.stackSize = stackSize; this.maxStack = maxStack; this.dmg = dmg; this.tag = tag;
         }
-        public int getMaxStackSize() { return maxStack; }
+        public boolean throwOnGetMaxStack;
+        public int getMaxStackSize() {
+            if (throwOnGetMaxStack) {
+                throw new IllegalStateException("Injected 1.7 getMaxStackSize failure");
+            }
+            return maxStack;
+        }
         public Mock17Stack copy() { return new Mock17Stack(id, stackSize, maxStack, dmg, tag); }
         public boolean isItemEqual(Mock17Stack o) { return id.equals(o.id) && dmg == o.dmg; }
         public static boolean areItemStackTagsEqual(Mock17Stack a, Mock17Stack b) { return Objects.equals(a.tag, b.tag); }
@@ -2112,6 +2211,7 @@ public final class VanillaJeiTransferBridgeTest {
     }
 
     public interface Mock17IInventory {
+        Mock17Stack getStackInSlot(int slot);
         void setInventorySlotContents(int slot, Mock17Stack s);
         void markDirty();
     }
@@ -2121,10 +2221,18 @@ public final class VanillaJeiTransferBridgeTest {
         public final List<Mock17Stack> added = new ArrayList<Mock17Stack>();
         public final Mock17Stack[] slots = new Mock17Stack[36];
         public int dirtyCount;
+        public boolean throwOnMarkDirty;
+        public Mock17Stack getItemStack() { return cursor; }
         public void setItemStack(Mock17Stack s) { this.cursor = s; }
         public boolean addItemStackToInventory(Mock17Stack s) { added.add(s); return true; }
+        @Override public Mock17Stack getStackInSlot(int slot) { return slots[slot]; }
         @Override public void setInventorySlotContents(int slot, Mock17Stack s) { slots[slot] = s; }
-        @Override public void markDirty() { dirtyCount++; }
+        @Override public void markDirty() {
+            dirtyCount++;
+            if (throwOnMarkDirty) {
+                throw new IllegalStateException("Injected markDirty failure");
+            }
+        }
     }
 
     public static final class Mock17Caps {
@@ -2165,7 +2273,17 @@ public final class VanillaJeiTransferBridgeTest {
         public final Mock17Food food = new Mock17Food();
         public final Mock17World world = new Mock17World();
         public float health = 3.0f;
+        public int heldItemUpdates;
+        public Mock17Stack lastSyncedCursor;
+        public boolean throwOnUpdateHeldItem;
         public boolean canCommandSenderUseCommand(int lvl, String cmd) { return opLevel >= lvl; }
+        public void updateHeldItem() {
+            heldItemUpdates++;
+            if (throwOnUpdateHeldItem) {
+                throw new IllegalStateException("Injected updateHeldItem failure");
+            }
+            lastSyncedCursor = inventory.cursor;
+        }
         public Mock17World getServerForPlayer() { return world; }
         public float getMaxHealth() { return 20.0f; }
         public void setHealth(float h) { this.health = h; }
@@ -2200,6 +2318,7 @@ public final class VanillaJeiTransferBridgeTest {
             fldEntry("net/minecraft/inventory/Container", "inventorySlots", "inventorySlots", "Ljava/util/List;"),
             fldEntry("net/minecraft/item/ItemStack", "stackSize", "stackSize", "I"),
             fldEntry("net/minecraft/entity/player/EntityPlayer", "inventory", "inventory", "L" + cInv + ";"),
+            fldEntry("net/minecraft/entity/player/InventoryPlayer", "itemStack", "cursor", "L" + cStk + ";"),
             fldEntry("net/minecraft/entity/player/EntityPlayer", "capabilities", "capabilities", "L" + cCaps + ";"),
             fldEntry("net/minecraft/entity/player/PlayerCapabilities", "isCreativeMode", "isCreativeMode", "Z"),
             mthEntry("net/minecraft/inventory/Container", "detectAndSendChanges", "()V", "detectAndSendChanges", "()V"),
@@ -2214,6 +2333,7 @@ public final class VanillaJeiTransferBridgeTest {
             mthEntry("net/minecraft/item/ItemStack", "isItemEqual", "(Lnet/minecraft/item/ItemStack;)Z", "isItemEqual", "(L" + cStk + ";)Z"),
             mthEntry("net/minecraft/item/ItemStack", "areItemStackTagsEqual", "(Lnet/minecraft/item/ItemStack;Lnet/minecraft/item/ItemStack;)Z", "areItemStackTagsEqual", "(L" + cStk + ";L" + cStk + ";)Z"),
             mthEntry("net/minecraft/entity/player/EntityPlayerMP", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z"),
+            mthEntry("net/minecraft/entity/player/EntityPlayerMP", "updateHeldItem", "()V", "updateHeldItem", "()V"),
             mthEntry("net/minecraft/entity/player/InventoryPlayer", "setItemStack", "(Lnet/minecraft/item/ItemStack;)V", "setItemStack", "(L" + cStk + ";)V"),
             mthEntry("net/minecraft/entity/player/InventoryPlayer", "addItemStackToInventory", "(Lnet/minecraft/item/ItemStack;)Z", "addItemStackToInventory", "(L" + cStk + ";)Z"),
             mthEntry("net/minecraft/entity/player/EntityPlayerMP", "getServerForPlayer", "()Lnet/minecraft/world/WorldServer;", "getServerForPlayer", "()L" + cWorld + ";"),
@@ -2267,9 +2387,12 @@ public final class VanillaJeiTransferBridgeTest {
         ReflectiveUtilityOps uops = new ReflectiveUtilityOps(h, pl, cont, resolver, null);
         pl.inventory.cursor = new Mock17Stack("minecraft:dirt", 3, 64, 0, null);
         checkEq(403, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.trashCursor()).statusCode, "1.7 non-OP denied");
+        pl.lastSyncedCursor = pl.inventory.cursor;
         pl.capabilities.isCreativeMode = true;
         checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.trashCursor()).statusCode, "1.7 creative trash ok");
         checkEq(null, pl.inventory.cursor, "1.7 cursor cleared to null");
+        checkEq(1, pl.heldItemUpdates, "1.7 trashCursor invoked updateHeldItem");
+        checkEq(null, pl.lastSyncedCursor, "1.7 trashCursor synced null cursor");
         checkEq(403, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.setTime(0L)).statusCode, "1.7 creative setTime denied");
         pl.opLevel = 2;
         checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.setWeather(WeatherKind.THUNDER, 300)).statusCode, "1.7 thunder");
@@ -2279,11 +2402,14 @@ public final class VanillaJeiTransferBridgeTest {
 
         // 1.7.10 JUT2 cursor and hotbar placement via ReflectiveUtilityOps.
         int lAddedBefore = pl.inventory.added.size();
+        int heldBefore = pl.heldItemUpdates;
         byte[] lCurPkt = new CheatGiveRequest(0, ITEM_DIAMOND, 2, 200, CheatGiveTarget.MOUSE_PICKUP, 0).encode();
         checkEq(200, VanillaJeiTransferBridge.executeUtility(uops, UtilityRequest.decodeJut2(lCurPkt, 0, 32)).statusCode,
             "1.7 reflective cursor give ok");
         checkEq(64, pl.inventory.cursor.stackSize, "1.7 cursor clamped to 64");
         checkEq(2, pl.inventory.cursor.dmg, "1.7 cursor meta preserved");
+        checkEq(heldBefore + 1, pl.heldItemUpdates, "1.7 cursor give invoked updateHeldItem");
+        check(pl.lastSyncedCursor == pl.inventory.cursor, "1.7 cursor synced to match server cursor");
         checkEq(lAddedBefore, pl.inventory.added.size(), "1.7 cursor did not mutate added");
 
         // Unbound IInventory.setInventorySlotContents fails closed on hotbar give.
@@ -2294,30 +2420,771 @@ public final class VanillaJeiTransferBridgeTest {
 
         String cIInv = Mock17IInventory.class.getName().replace('.', '/');
         SymbolTable sym17Set = SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, Arrays.asList(
+            clsEntry("net/minecraft/inventory/Container", cCont),
             clsEntry("net/minecraft/item/ItemStack", cStk),
             clsEntry("net/minecraft/entity/player/EntityPlayer", cPl),
             clsEntry("net/minecraft/entity/player/EntityPlayerMP", cPl),
             clsEntry("net/minecraft/entity/player/InventoryPlayer", cInv),
             clsEntry("net/minecraft/inventory/IInventory", cIInv),
             fldEntry("net/minecraft/entity/player/EntityPlayer", "inventory", "inventory", "L" + cInv + ";"),
+            mthEntry("net/minecraft/inventory/Container", "detectAndSendChanges", "()V", "detectAndSendChanges", "()V"),
             mthEntry("net/minecraft/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"),
             mthEntry("net/minecraft/entity/player/EntityPlayerMP", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z"),
+            mthEntry("net/minecraft/inventory/IInventory", "getStackInSlot", "(I)Lnet/minecraft/item/ItemStack;", "getStackInSlot", "(I)L" + cStk + ";"),
             mthEntry("net/minecraft/inventory/IInventory", "setInventorySlotContents", "(ILnet/minecraft/item/ItemStack;)V", "setInventorySlotContents", "(IL" + cStk + ";)V"),
             mthEntry("net/minecraft/inventory/IInventory", "markDirty", "()V", "markDirty", "()V")
         )));
         ReflectiveHandles h17Set = ReflectiveHandles.bind(sym17Set, VanillaJeiTransferBridgeTest.class.getClassLoader(),
             MethodHandles.publicLookup(), null);
         ReflectiveUtilityOps uops17Set = new ReflectiveUtilityOps(h17Set, pl, cont, resolver, null);
+        int detectedBefore = cont.detected;
         checkEq(200, VanillaJeiTransferBridge.executeUtility(uops17Set, UtilityRequest.decodeJut2(lHb0Pkt, 0, 32)).statusCode,
             "1.7 reflective hotbar 0 ok");
         checkEq(5, pl.inventory.slots[0].stackSize, "1.7 hotbar 0 set to 5");
+        checkEq(detectedBefore + 1, cont.detected, "1.7 hotbar 0 called detectAndSendChanges");
         byte[] lHb8Pkt = new CheatGiveRequest(0, ITEM_DIAMOND, 4, 128, CheatGiveTarget.HOTBAR_SLOT, 8).encode();
         checkEq(200, VanillaJeiTransferBridge.executeUtility(uops17Set, UtilityRequest.decodeJut2(lHb8Pkt, 0, 32)).statusCode,
             "1.7 reflective hotbar 8 ok");
         checkEq(64, pl.inventory.slots[8].stackSize, "1.7 hotbar 8 clamped to 64");
         checkEq(4, pl.inventory.slots[8].dmg, "1.7 hotbar 8 meta preserved");
         checkEq(2, pl.inventory.dirtyCount, "1.7 markDirty called twice");
+        checkEq(detectedBefore + 2, cont.detected, "1.7 hotbar 8 called detectAndSendChanges");
         checkEq(lAddedBefore, pl.inventory.added.size(), "1.7 hotbar writes did not mutate added");
+    }
+
+    public interface Mock26Perm {
+        int level();
+    }
+
+    public static final class Mock26CmdLevelPerm implements Mock26Perm {
+        private final int lvl;
+        public Mock26CmdLevelPerm(int lvl) { this.lvl = lvl; }
+        @Override public int level() { return lvl; }
+    }
+
+    public static final class Mock26Perms {
+        public static final Mock26Perm COMMANDS_MODERATOR = new Mock26CmdLevelPerm(1);
+        public static final Mock26Perm COMMANDS_GAMEMASTER = new Mock26CmdLevelPerm(2);
+        public static final Mock26Perm COMMANDS_ADMIN = new Mock26CmdLevelPerm(3);
+        public static final Mock26Perm COMMANDS_OWNER = new Mock26CmdLevelPerm(4);
+    }
+
+    public static final class Mock26PermsEmpty {
+    }
+
+    public interface Mock26PermSet {
+        boolean hasPermission(Mock26Perm perm);
+    }
+
+    public static final class Mock26LevelPermSet implements Mock26PermSet {
+        public int level;
+        public boolean throwOnCheck;
+        public Mock26LevelPermSet(int level) { this.level = level; }
+        @Override public boolean hasPermission(Mock26Perm perm) {
+            if (throwOnCheck) {
+                throw new IllegalStateException("Injected PermissionSet.hasPermission failure");
+            }
+            return perm != null && level >= perm.level();
+        }
+    }
+
+    public static final class Mock26CmdSource {
+        public Mock26PermSet perms;
+        public Mock26CmdSource(Mock26PermSet perms) { this.perms = perms; }
+        public Mock26PermSet permissions() { return perms; }
+    }
+
+    public static final class Mock26Player {
+        public Mock26PermSet perms;
+        public boolean throwOnPermissions;
+        public boolean creative;
+        public final MockModInv inv = new MockModInv();
+        public final MockModLevel level = new MockModLevel();
+        public Mock26PermSet permissions() {
+            if (throwOnPermissions) {
+                throw new IllegalStateException("Injected Player.permissions failure");
+            }
+            return perms;
+        }
+        public boolean isCreative() { return creative; }
+        public MockModInv getInventory() { return inv; }
+        public MockModLevel serverLevel() { return level; }
+    }
+
+    public static final class Mock26CmdSourceOnlyPlayer {
+        public Mock26CmdSource source;
+        public boolean creative;
+        public final MockModInv inv = new MockModInv();
+        public Mock26CmdSource createCommandSourceStack() { return source; }
+        public boolean isCreative() { return creative; }
+        public MockModInv getInventory() { return inv; }
+    }
+
+    public interface Mock26ItemInstance {
+        default int maxStack() { return 16; }
+    }
+
+    public static final class Mock26Stack implements Mock26ItemInstance {
+        public final int count;
+        public final int cap;
+        public Mock26Stack(int count, int cap) { this.count = count; this.cap = cap; }
+        @Override public int maxStack() { return cap; }
+    }
+
+    public static final class Mock26InvStack implements Mock26ContainerStack {
+        public final Mock26Stack[] slots = new Mock26Stack[36];
+        public int changedCount;
+        @Override public Mock26Stack getItem(int slot) { return slots[slot]; }
+        public void setItem(int slot, Mock26Stack s) { slots[slot] = s; }
+        @Override public void setChanged() { changedCount++; }
+    }
+
+    public interface Mock26ContainerStack {
+        Mock26Stack getItem(int slot);
+        void setChanged();
+    }
+
+    public static final class Mock26PlayerInst {
+        public Mock26PermSet perms;
+        public final Mock26InvStack inv = new Mock26InvStack();
+        public Mock26PermSet permissions() { return perms; }
+        public Mock26InvStack getInventory() { return inv; }
+    }
+
+    private static List<RawEntry> modernHotbarBaseEntries(
+        boolean includeMaxStack,
+        boolean includeGetItem,
+        boolean useContainerGetItem,
+        boolean includeSetChanged,
+        boolean includeMenu
+    ) {
+        String cMenu = iname(MockModMenu.class);
+        String cStk = iname(MockModStack.class);
+        String cPl = iname(MockModPlayer.class);
+        String cInv = iname(MockModInv.class);
+        String cCont = iname(MockModContainer.class);
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        entries.add(clsEntry("net/minecraft/world/item/ItemStack", cStk));
+        entries.add(clsEntry("net/minecraft/world/entity/Entity", cPl));
+        entries.add(clsEntry("net/minecraft/world/entity/player/Player", cPl));
+        entries.add(clsEntry("net/minecraft/world/entity/player/Inventory", cInv));
+        entries.add(mthEntry("net/minecraft/world/entity/Entity", "hasPermissions", "(I)Z", "hasPermissions", "(I)Z"));
+        entries.add(mthEntry("net/minecraft/world/entity/player/Player", "getInventory",
+            "()Lnet/minecraft/world/entity/player/Inventory;", "getInventory", "()L" + cInv + ";"));
+        entries.add(mthEntry("net/minecraft/world/entity/player/Inventory", "add",
+            "(Lnet/minecraft/world/item/ItemStack;)Z", "add", "(L" + cStk + ";)Z"));
+        entries.add(mthEntry("net/minecraft/world/entity/player/Inventory", "setItem",
+            "(ILnet/minecraft/world/item/ItemStack;)V", "setItem", "(IL" + cStk + ";)V"));
+        if (includeMaxStack) {
+            entries.add(mthEntry("net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"));
+        }
+        if (includeSetChanged || useContainerGetItem) {
+            entries.add(clsEntry("net/minecraft/world/Container", cCont));
+        }
+        if (includeGetItem) {
+            String owner = useContainerGetItem ? "net/minecraft/world/Container" : "net/minecraft/world/entity/player/Inventory";
+            entries.add(mthEntry(owner, "getItem", "(I)Lnet/minecraft/world/item/ItemStack;", "getItem", "(I)L" + cStk + ";"));
+        }
+        if (includeSetChanged) {
+            entries.add(mthEntry("net/minecraft/world/Container", "setChanged", "()V", "setChanged", "()V"));
+        }
+        if (includeMenu) {
+            entries.add(clsEntry("net/minecraft/world/inventory/AbstractContainerMenu", cMenu));
+            entries.add(mthEntry("net/minecraft/world/inventory/AbstractContainerMenu", "setCarried",
+                "(Lnet/minecraft/world/item/ItemStack;)V", "setCarried", "(L" + cStk + ";)V"));
+            entries.add(mthEntry("net/minecraft/world/inventory/AbstractContainerMenu", "broadcastChanges",
+                "()V", "broadcastChanges", "()V"));
+        }
+        return entries;
+    }
+
+    private static List<RawEntry> legacy17Entries(
+        boolean includeMaxStack,
+        boolean includeUpdateHeld,
+        boolean includeCursorField,
+        boolean includeCursorGetter,
+        boolean includeGetSlot,
+        boolean includeMarkDirty
+    ) {
+        String cCont = iname(Mock17Container.class);
+        String cStk = iname(Mock17Stack.class);
+        String cPl = iname(Mock17Player.class);
+        String cInv = iname(Mock17Inv.class);
+        String cIInv = iname(Mock17IInventory.class);
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        entries.add(clsEntry("net/minecraft/inventory/Container", cCont));
+        entries.add(clsEntry("net/minecraft/item/ItemStack", cStk));
+        entries.add(clsEntry("net/minecraft/entity/player/EntityPlayer", cPl));
+        entries.add(clsEntry("net/minecraft/entity/player/EntityPlayerMP", cPl));
+        entries.add(clsEntry("net/minecraft/entity/player/InventoryPlayer", cInv));
+        entries.add(clsEntry("net/minecraft/inventory/IInventory", cIInv));
+        entries.add(fldEntry("net/minecraft/entity/player/EntityPlayer", "inventory", "inventory", "L" + cInv + ";"));
+        if (includeCursorField) {
+            entries.add(fldEntry("net/minecraft/entity/player/InventoryPlayer", "itemStack", "cursor", "L" + cStk + ";"));
+        }
+        if (includeCursorGetter) {
+            entries.add(mthEntry("net/minecraft/entity/player/InventoryPlayer", "getItemStack",
+                "()Lnet/minecraft/item/ItemStack;", "getItemStack", "()L" + cStk + ";"));
+        }
+        entries.add(mthEntry("net/minecraft/inventory/Container", "detectAndSendChanges",
+            "()V", "detectAndSendChanges", "()V"));
+        entries.add(mthEntry("net/minecraft/entity/player/EntityPlayerMP", "canCommandSenderUseCommand",
+            "(ILjava/lang/String;)Z", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z"));
+        entries.add(mthEntry("net/minecraft/entity/player/InventoryPlayer", "addItemStackToInventory",
+            "(Lnet/minecraft/item/ItemStack;)Z", "addItemStackToInventory", "(L" + cStk + ";)Z"));
+        entries.add(mthEntry("net/minecraft/entity/player/InventoryPlayer", "setItemStack",
+            "(Lnet/minecraft/item/ItemStack;)V", "setItemStack", "(L" + cStk + ";)V"));
+        entries.add(mthEntry("net/minecraft/inventory/IInventory", "setInventorySlotContents",
+            "(ILnet/minecraft/item/ItemStack;)V", "setInventorySlotContents", "(IL" + cStk + ";)V"));
+        if (includeMaxStack) {
+            entries.add(mthEntry("net/minecraft/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"));
+        }
+        if (includeUpdateHeld) {
+            entries.add(mthEntry("net/minecraft/entity/player/EntityPlayerMP", "updateHeldItem",
+                "()V", "updateHeldItem", "()V"));
+        }
+        if (includeGetSlot) {
+            entries.add(mthEntry("net/minecraft/inventory/IInventory", "getStackInSlot",
+                "(I)Lnet/minecraft/item/ItemStack;", "getStackInSlot", "(I)L" + cStk + ";"));
+        }
+        if (includeMarkDirty) {
+            entries.add(mthEntry("net/minecraft/inventory/IInventory", "markDirty", "()V", "markDirty", "()V"));
+        }
+        return entries;
+    }
+
+    private static void testReflectiveJut2HardeningAnd26Permissions() throws Exception {
+        ClassLoader cl = VanillaJeiTransferBridgeTest.class.getClassLoader();
+        MethodHandles.Lookup lkp = MethodHandles.publicLookup();
+        HostDiagRing diag = new HostDiagRing();
+
+        // 1. Modern reflective: non-item kinds fail closed (503, zero resolver calls, zero writes) on all 3 targets.
+        final int[] modCreateCalls = new int[1];
+        final int[] modPearlCap = new int[] { 16 };
+        final boolean[] modThrowCap = new boolean[1];
+        ItemIdentityResolver modRes = new ItemIdentityResolver() {
+            @Override public long itemHash(Object s) { return Xxh64.hash(((MockModStack) s).id); }
+            @Override public int metaId(Object s) { return 0; }
+            @Override public Object createStack(long h, int count, int meta) {
+                modCreateCalls[0]++;
+                if (h == ITEM_PEARL) {
+                    MockModStack st = new MockModStack("minecraft:ender_pearl", count, modPearlCap[0], "");
+                    st.throwOnGetMaxStack = modThrowCap[0];
+                    return st;
+                }
+                return null;
+            }
+        };
+        ReflectiveHandles hModFull = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1,
+                modernHotbarBaseEntries(true, true, false, true, true))), cl, lkp, diag);
+        MockModPlayer mp = new MockModPlayer();
+        mp.permLevel = 2;
+        MockModMenu mm = new MockModMenu(46);
+        ReflectiveUtilityOps uMod = new ReflectiveUtilityOps(hModFull, mp, mm, modRes, diag);
+
+        int[] nonItemKinds = new int[] {
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_BLOCK,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_FLUID,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_CHEMICAL,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ENERGY,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_ENTITY,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_BIOME,
+            VanillaJeiTransferBridge.UTILITY_GIVE_KIND_MAX
+        };
+        for (int k : nonItemKinds) {
+            checkEq(503, VanillaJeiTransferBridge.executeUtility(uMod,
+                UtilityRequest.giveItem(k, ITEM_PEARL, 1, 0, CheatGiveTarget.INVENTORY, -1)).statusCode,
+                "modern inv rejects kind " + k);
+            checkEq(503, VanillaJeiTransferBridge.executeUtility(uMod,
+                UtilityRequest.giveItem(k, ITEM_PEARL, 1, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+                "modern cursor rejects kind " + k);
+            checkEq(503, VanillaJeiTransferBridge.executeUtility(uMod,
+                UtilityRequest.giveItem(k, ITEM_PEARL, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+                "modern hotbar rejects kind " + k);
+        }
+        checkEq(0, modCreateCalls[0], "modern non-item never calls createStack");
+        checkEq(0, mp.inv.added.size(), "modern non-item zero inv adds");
+        check(mm.carried.isEmpty(), "modern non-item cursor untouched");
+        check(mp.inv.slots[0] == null, "modern non-item hotbar untouched");
+        checkEq(0, mp.inv.changedCount, "modern non-item zero setChanged");
+        checkEq(0, mm.broadcasts, "modern non-item zero broadcasts");
+
+        // 2. Modern reflective: missing setChanged / getItem fail closed; throwing setChanged restores old slot.
+        ReflectiveHandles hModNoChanged = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1,
+                modernHotbarBaseEntries(true, true, false, false, true))), cl, lkp, diag);
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(
+            new ReflectiveUtilityOps(hModNoChanged, mp, mm, modRes, diag),
+            UtilityRequest.giveItem(0, ITEM_PEARL, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+            "modern hotbar without Container.setChanged 503");
+        check(mp.inv.slots[0] == null, "modern missing setChanged leaves slot untouched");
+
+        ReflectiveHandles hModNoGet = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1,
+                modernHotbarBaseEntries(true, false, false, true, true))), cl, lkp, diag);
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(
+            new ReflectiveUtilityOps(hModNoGet, mp, mm, modRes, diag),
+            UtilityRequest.giveItem(0, ITEM_PEARL, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+            "modern hotbar without getItem 503");
+        check(mp.inv.slots[0] == null, "modern missing getItem leaves slot untouched");
+
+        // Container.getItem fallback when Inventory.getItem is omitted succeeds.
+        ReflectiveHandles hModContGet = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1,
+                modernHotbarBaseEntries(true, true, true, true, true))), cl, lkp, diag);
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(
+            new ReflectiveUtilityOps(hModContGet, mp, mm, modRes, diag),
+            UtilityRequest.giveItem(0, ITEM_PEARL, 3, 0, CheatGiveTarget.HOTBAR_SLOT, 1)).statusCode,
+            "modern hotbar with Container.getItem fallback 200");
+        checkEq(3, mp.inv.slots[1].count, "modern Container.getItem fallback wrote slot 1");
+
+        // Throwing setChanged restores empty slot to null and occupied slot to prior stack.
+        mp.inv.throwOnSetChanged = true;
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uMod,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 2, 0, CheatGiveTarget.HOTBAR_SLOT, 2)).statusCode,
+            "modern hotbar throwing setChanged on empty slot 503");
+        check(mp.inv.slots[2] == null, "modern empty slot restored after setChanged throw");
+        MockModStack priorDirt = new MockModStack("minecraft:dirt", 9, 64, "");
+        mp.inv.slots[2] = priorDirt;
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uMod,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 2, 0, CheatGiveTarget.HOTBAR_SLOT, 2)).statusCode,
+            "modern hotbar throwing setChanged on occupied slot 503");
+        check(mp.inv.slots[2] == priorDirt, "modern occupied slot restored after setChanged throw");
+        mp.inv.throwOnSetChanged = false;
+
+        // 3. Modern reflective: occupied cursor and occupied hotbar replace without merging or returning old stack.
+        int addedBeforeReplace = mp.inv.added.size();
+        mm.carried = new MockModStack("minecraft:dirt", 4, 64, "");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uMod,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 5, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+            "modern occupied cursor replaced");
+        checkEq("minecraft:ender_pearl", mm.carried.id, "modern occupied cursor new item");
+        checkEq(5, mm.carried.count, "modern occupied cursor exact count");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uMod,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 6, 0, CheatGiveTarget.HOTBAR_SLOT, 2)).statusCode,
+            "modern occupied hotbar replaced");
+        checkEq("minecraft:ender_pearl", mp.inv.slots[2].id, "modern occupied hotbar new item");
+        checkEq(6, mp.inv.slots[2].count, "modern occupied hotbar exact count");
+        checkEq(addedBeforeReplace, mp.inv.added.size(), "modern occupied replacement did not return old stack");
+
+        // 4. Modern reflective: missing, throwing, and non-positive getMaxStackSize fail closed for multi-item grants.
+        ReflectiveHandles hModNoMax = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1,
+                modernHotbarBaseEntries(false, true, false, true, true))), cl, lkp, diag);
+        MockModPlayer mpNoMax = new MockModPlayer();
+        mpNoMax.permLevel = 2;
+        MockModMenu mmNoMax = new MockModMenu(46);
+        ReflectiveUtilityOps uModNoMax = new ReflectiveUtilityOps(hModNoMax, mpNoMax, mmNoMax, modRes, diag);
+        int createsBeforeNoMax = modCreateCalls[0];
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uModNoMax,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 20, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+            "modern missing maxStack rejects multi-item hotbar 503");
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uModNoMax,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 20, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+            "modern missing maxStack rejects multi-item cursor 503");
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uModNoMax,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 20, 0, CheatGiveTarget.INVENTORY, -1)).statusCode,
+            "modern missing maxStack rejects multi-item inv 503");
+        checkEq(createsBeforeNoMax, modCreateCalls[0], "modern missing maxStack fails before createStack");
+        check(mpNoMax.inv.slots[0] == null && mmNoMax.carried.isEmpty() && mpNoMax.inv.added.isEmpty(),
+            "modern missing maxStack zero mutations");
+        checkEq(0, mpNoMax.inv.changedCount, "modern missing maxStack zero setChanged");
+        checkEq(0, mmNoMax.broadcasts, "modern missing maxStack zero broadcasts");
+
+        // Single-item grant succeeds even when getMaxStackSize is unbound.
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uModNoMax,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+            "modern missing maxStack allows count 1 hotbar");
+        checkEq(1, mpNoMax.inv.slots[0].count, "modern count 1 hotbar");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uModNoMax,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 1, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+            "modern missing maxStack allows count 1 cursor");
+        checkEq(1, mmNoMax.carried.count, "modern count 1 cursor");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uModNoMax,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 1, 0, CheatGiveTarget.INVENTORY, -1)).statusCode,
+            "modern missing maxStack allows count 1 inv");
+
+        // Throwing getMaxStackSize and non-positive maxStack (0, -3) fail closed without mutation.
+        mpNoMax.inv.slots[3] = null;
+        modThrowCap[0] = true;
+        int chBeforeThrow = mp.inv.changedCount;
+        int bcBeforeThrow = mm.broadcasts;
+        int addBeforeThrow = mp.inv.added.size();
+        MockModStack curBeforeThrow = mm.carried;
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uMod,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 20, 0, CheatGiveTarget.HOTBAR_SLOT, 3)).statusCode,
+            "modern throwing maxStack hotbar 503");
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uMod,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 20, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+            "modern throwing maxStack cursor 503");
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(uMod,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 20, 0, CheatGiveTarget.INVENTORY, -1)).statusCode,
+            "modern throwing maxStack inv 503");
+        check(mp.inv.slots[3] == null && mm.carried == curBeforeThrow && mp.inv.added.size() == addBeforeThrow,
+            "modern throwing maxStack zero mutations");
+        checkEq(chBeforeThrow, mp.inv.changedCount, "modern throwing maxStack zero setChanged");
+        checkEq(bcBeforeThrow, mm.broadcasts, "modern throwing maxStack zero broadcasts");
+        modThrowCap[0] = false;
+
+        for (int badCap : new int[] { 0, -3 }) {
+            modPearlCap[0] = badCap;
+            checkEq(503, VanillaJeiTransferBridge.executeUtility(uMod,
+                UtilityRequest.giveItem(0, ITEM_PEARL, 20, 0, CheatGiveTarget.HOTBAR_SLOT, 3)).statusCode,
+                "modern cap " + badCap + " hotbar 503");
+            checkEq(503, VanillaJeiTransferBridge.executeUtility(uMod,
+                UtilityRequest.giveItem(0, ITEM_PEARL, 20, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+                "modern cap " + badCap + " cursor 503");
+            check(mp.inv.slots[3] == null && mm.carried == curBeforeThrow, "modern bad cap zero mutations");
+        }
+        modPearlCap[0] = 1;
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uMod,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 5, 0, CheatGiveTarget.HOTBAR_SLOT, 3)).statusCode,
+            "modern cap 1 clamped 200");
+        checkEq(1, mp.inv.slots[3].count, "modern cap 1 clamped to 1");
+        modPearlCap[0] = 16;
+
+        // 5. Legacy 1.7.10 reflective: non-item kinds, cursor sync requirements/rollback, markDirty requirements/rollback, maxStack.
+        final int[] lCreateCalls = new int[1];
+        final int[] lCap = new int[] { 16 };
+        final boolean[] lThrowCap = new boolean[1];
+        ItemIdentityResolver lRes = new ItemIdentityResolver() {
+            @Override public long itemHash(Object s) { return Xxh64.hash(((Mock17Stack) s).id); }
+            @Override public int metaId(Object s) { return ((Mock17Stack) s).dmg; }
+            @Override public Object createStack(long h, int count, int meta) {
+                lCreateCalls[0]++;
+                if (h == ITEM_DIAMOND) {
+                    Mock17Stack st = new Mock17Stack("minecraft:diamond", count, lCap[0], meta, null);
+                    st.throwOnGetMaxStack = lThrowCap[0];
+                    return st;
+                }
+                return null;
+            }
+        };
+        ReflectiveHandles h17Full = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+                legacy17Entries(true, true, true, false, true, true))), cl, lkp, diag);
+        Mock17Player lp = new Mock17Player();
+        lp.opLevel = 2;
+        Mock17Container lc = new Mock17Container(46);
+        ReflectiveUtilityOps u17 = new ReflectiveUtilityOps(h17Full, lp, lc, lRes, diag);
+
+        for (int k : nonItemKinds) {
+            checkEq(503, VanillaJeiTransferBridge.executeUtility(u17,
+                UtilityRequest.giveItem(k, ITEM_DIAMOND, 1, 0, CheatGiveTarget.INVENTORY, -1)).statusCode,
+                "1.7 inv rejects kind " + k);
+            checkEq(503, VanillaJeiTransferBridge.executeUtility(u17,
+                UtilityRequest.giveItem(k, ITEM_DIAMOND, 1, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+                "1.7 cursor rejects kind " + k);
+            checkEq(503, VanillaJeiTransferBridge.executeUtility(u17,
+                UtilityRequest.giveItem(k, ITEM_DIAMOND, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+                "1.7 hotbar rejects kind " + k);
+        }
+        checkEq(0, lCreateCalls[0], "1.7 non-item never calls createStack");
+        check(lp.inventory.cursor == null && lp.inventory.slots[0] == null && lp.inventory.added.isEmpty(),
+            "1.7 non-item zero mutations");
+
+        // Missing updateHeldItem fails closed before writing cursor.
+        Mock17Stack prevCursor = new Mock17Stack("minecraft:dirt", 3, 64, 0, null);
+        lp.inventory.cursor = prevCursor;
+        ReflectiveHandles h17NoSync = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+                legacy17Entries(true, false, true, false, true, true))), cl, lkp, diag);
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(
+            new ReflectiveUtilityOps(h17NoSync, lp, lc, lRes, diag),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+            "1.7 cursor without updateHeldItem 503");
+        check(lp.inventory.cursor == prevCursor, "1.7 missing updateHeldItem leaves cursor untouched");
+        checkEq(0, lp.heldItemUpdates, "1.7 missing updateHeldItem zero sync calls");
+
+        // Throwing updateHeldItem restores previous cursor (both via itemStack field and getItemStack method).
+        lp.throwOnUpdateHeldItem = true;
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(u17,
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 4, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+            "1.7 cursor throwing updateHeldItem 503 (field)");
+        check(lp.inventory.cursor == prevCursor, "1.7 cursor restored via itemStack field");
+        ReflectiveHandles h17Getter = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+                legacy17Entries(true, true, false, true, true, true))), cl, lkp, diag);
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(
+            new ReflectiveUtilityOps(h17Getter, lp, lc, lRes, diag),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 4, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+            "1.7 cursor throwing updateHeldItem 503 (getter)");
+        check(lp.inventory.cursor == prevCursor, "1.7 cursor restored via getItemStack getter");
+        lp.throwOnUpdateHeldItem = false;
+
+        // Successful 1.7.10 cursor grant with null menu still invokes updateHeldItem and replaces occupied cursor.
+        int lHeldBefore = lp.heldItemUpdates;
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(
+            new ReflectiveUtilityOps(h17Full, lp, null, lRes, diag),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 20, 1, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+            "1.7 cursor with null menu ok");
+        checkEq(16, lp.inventory.cursor.stackSize, "1.7 cursor clamped to 16");
+        checkEq(lHeldBefore + 1, lp.heldItemUpdates, "1.7 cursor invoked updateHeldItem");
+        check(lp.lastSyncedCursor == lp.inventory.cursor, "1.7 cursor packet stack matches server");
+        checkEq(0, lp.inventory.added.size(), "1.7 occupied cursor replacement did not return old stack");
+
+        // 1.7.10 hotbar missing markDirty / getStackInSlot fail closed; throwing markDirty restores old slot.
+        ReflectiveHandles h17NoDirty = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+                legacy17Entries(true, true, true, false, true, false))), cl, lkp, diag);
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(
+            new ReflectiveUtilityOps(h17NoDirty, lp, lc, lRes, diag),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+            "1.7 hotbar without markDirty 503");
+        check(lp.inventory.slots[0] == null, "1.7 missing markDirty leaves slot untouched");
+
+        ReflectiveHandles h17NoGetSlot = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+                legacy17Entries(true, true, true, false, false, true))), cl, lkp, diag);
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(
+            new ReflectiveUtilityOps(h17NoGetSlot, lp, lc, lRes, diag),
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+            "1.7 hotbar without getStackInSlot 503");
+        check(lp.inventory.slots[0] == null, "1.7 missing getStackInSlot leaves slot untouched");
+
+        lp.inventory.throwOnMarkDirty = true;
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(u17,
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 2, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+            "1.7 hotbar throwing markDirty on empty slot 503");
+        check(lp.inventory.slots[0] == null, "1.7 empty slot restored after markDirty throw");
+        Mock17Stack prior17 = new Mock17Stack("minecraft:dirt", 7, 64, 0, null);
+        lp.inventory.slots[0] = prior17;
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(u17,
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 2, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+            "1.7 hotbar throwing markDirty on occupied slot 503");
+        check(lp.inventory.slots[0] == prior17, "1.7 occupied slot restored after markDirty throw");
+        lp.inventory.throwOnMarkDirty = false;
+
+        // 1.7.10 occupied hotbar replacement.
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(u17,
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 5, 0, CheatGiveTarget.HOTBAR_SLOT, 0)).statusCode,
+            "1.7 occupied hotbar replaced");
+        checkEq("minecraft:diamond", lp.inventory.slots[0].id, "1.7 occupied hotbar new item");
+        checkEq(5, lp.inventory.slots[0].stackSize, "1.7 occupied hotbar count");
+        checkEq(0, lp.inventory.added.size(), "1.7 occupied hotbar replacement did not return old stack");
+
+        // 1.7.10 missing / throwing / zero maxStack.
+        ReflectiveHandles h17NoMax = ReflectiveHandles.bind(
+            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+                legacy17Entries(false, true, true, false, true, true))), cl, lkp, diag);
+        ReflectiveUtilityOps u17NoMax = new ReflectiveUtilityOps(h17NoMax, lp, lc, lRes, diag);
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(u17NoMax,
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 20, 0, CheatGiveTarget.HOTBAR_SLOT, 5)).statusCode,
+            "1.7 missing maxStack rejects multi-item hotbar");
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(u17NoMax,
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 20, 0, CheatGiveTarget.MOUSE_PICKUP, -1)).statusCode,
+            "1.7 missing maxStack rejects multi-item cursor");
+        check(lp.inventory.slots[5] == null, "1.7 missing maxStack hotbar untouched");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(u17NoMax,
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 1, 0, CheatGiveTarget.HOTBAR_SLOT, 5)).statusCode,
+            "1.7 missing maxStack allows count 1");
+        lThrowCap[0] = true;
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(u17,
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 20, 0, CheatGiveTarget.HOTBAR_SLOT, 6)).statusCode,
+            "1.7 throwing maxStack rejects multi-item hotbar");
+        check(lp.inventory.slots[6] == null, "1.7 throwing maxStack untouched");
+        lThrowCap[0] = false;
+        lCap[0] = 0;
+        checkEq(503, VanillaJeiTransferBridge.executeUtility(u17,
+            UtilityRequest.giveItem(0, ITEM_DIAMOND, 20, 0, CheatGiveTarget.HOTBAR_SLOT, 6)).statusCode,
+            "1.7 zero maxStack rejects multi-item hotbar");
+        lCap[0] = 16;
+
+        // 6. Minecraft 26.1.2 PermissionSet authorization (no integer hasPermissions/hasPermission methods).
+        String cMenu = iname(MockModMenu.class);
+        String cStk = iname(MockModStack.class);
+        String cInv = iname(MockModInv.class);
+        String cCont = iname(MockModContainer.class);
+        String cLvl = iname(MockModLevel.class);
+        String cPl26 = iname(Mock26Player.class);
+        String cPerm = iname(Mock26Perm.class);
+        String cPermSet = iname(Mock26PermSet.class);
+        String cPerms = iname(Mock26Perms.class);
+
+        SymbolTable sym26 = SymbolTable.parse(buildMvmap(SymbolTable.MC_26_1_2, Arrays.asList(
+            clsEntry("net/minecraft/world/inventory/AbstractContainerMenu", cMenu),
+            clsEntry("net/minecraft/world/item/ItemStack", cStk),
+            clsEntry("net/minecraft/world/entity/player/Player", cPl26),
+            clsEntry("net/minecraft/server/level/ServerPlayer", cPl26),
+            clsEntry("net/minecraft/world/entity/player/Inventory", cInv),
+            clsEntry("net/minecraft/world/Container", cCont),
+            clsEntry("net/minecraft/world/level/Level", cLvl),
+            clsEntry("net/minecraft/server/level/ServerLevel", cLvl),
+            clsEntry("net/minecraft/server/permissions/Permission", cPerm),
+            clsEntry("net/minecraft/server/permissions/PermissionSet", cPermSet),
+            clsEntry("net/minecraft/server/permissions/Permissions", cPerms),
+            fldEntry("net/minecraft/server/permissions/Permissions", "COMMANDS_MODERATOR", "COMMANDS_MODERATOR", "L" + cPerm + ";"),
+            fldEntry("net/minecraft/server/permissions/Permissions", "COMMANDS_GAMEMASTER", "COMMANDS_GAMEMASTER", "L" + cPerm + ";"),
+            fldEntry("net/minecraft/server/permissions/Permissions", "COMMANDS_ADMIN", "COMMANDS_ADMIN", "L" + cPerm + ";"),
+            fldEntry("net/minecraft/server/permissions/Permissions", "COMMANDS_OWNER", "COMMANDS_OWNER", "L" + cPerm + ";"),
+            mthEntry("net/minecraft/world/entity/player/Player", "permissions",
+                "()Lnet/minecraft/server/permissions/PermissionSet;", "permissions", "()L" + cPermSet + ";"),
+            mthEntry("net/minecraft/server/permissions/PermissionSet", "hasPermission",
+                "(Lnet/minecraft/server/permissions/Permission;)Z", "hasPermission", "(L" + cPerm + ";)Z"),
+            mthEntry("net/minecraft/world/entity/player/Player", "isCreative", "()Z", "isCreative", "()Z"),
+            mthEntry("net/minecraft/world/entity/player/Player", "getInventory",
+                "()Lnet/minecraft/world/entity/player/Inventory;", "getInventory", "()L" + cInv + ";"),
+            mthEntry("net/minecraft/world/inventory/AbstractContainerMenu", "broadcastChanges",
+                "()V", "broadcastChanges", "()V"),
+            mthEntry("net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"),
+            mthEntry("net/minecraft/world/entity/player/Inventory", "getItem",
+                "(I)Lnet/minecraft/world/item/ItemStack;", "getItem", "(I)L" + cStk + ";"),
+            mthEntry("net/minecraft/world/entity/player/Inventory", "setItem",
+                "(ILnet/minecraft/world/item/ItemStack;)V", "setItem", "(IL" + cStk + ";)V"),
+            mthEntry("net/minecraft/world/Container", "setChanged", "()V", "setChanged", "()V"),
+            mthEntry("net/minecraft/server/level/ServerPlayer", "serverLevel",
+                "()Lnet/minecraft/server/level/ServerLevel;", "serverLevel", "()L" + cLvl + ";"),
+            mthEntry("net/minecraft/world/level/Level", "getDayTime", "()J", "getDayTime", "()J"),
+            mthEntry("net/minecraft/server/level/ServerLevel", "setDayTime", "(J)V", "setDayTime", "(J)V")
+        )));
+        ReflectiveHandles h26 = ReflectiveHandles.bind(sym26, cl, lkp, diag);
+        Mock26Player p26 = new Mock26Player();
+        Mock26LevelPermSet ps26 = new Mock26LevelPermSet(0);
+        p26.perms = ps26;
+        MockModMenu m26 = new MockModMenu(46);
+        ReflectiveUtilityOps u26 = new ReflectiveUtilityOps(h26, p26, m26, modRes, diag);
+
+        // Survival non-operator (level 0 and level 1): denied 403.
+        UtilityRequest hb26 = UtilityRequest.giveItem(0, ITEM_PEARL, 20, 0, CheatGiveTarget.HOTBAR_SLOT, 0);
+        check(!u26.hasPermission(2), "26.1.2 level 0 denies hasPermission(2)");
+        check(!u26.hasPermission(1), "26.1.2 level 0 denies hasPermission(1)");
+        checkEq(403, VanillaJeiTransferBridge.executeUtility(u26, hb26).statusCode, "26.1.2 survival level 0 hotbar 403");
+        checkEq(403, VanillaJeiTransferBridge.executeUtility(u26, UtilityRequest.setTime(6000L)).statusCode,
+            "26.1.2 survival level 0 setTime 403");
+        check(p26.inv.slots[0] == null, "26.1.2 denied hotbar untouched");
+
+        ps26.level = 1;
+        check(u26.hasPermission(1), "26.1.2 level 1 allows hasPermission(1)");
+        check(!u26.hasPermission(2), "26.1.2 level 1 denies hasPermission(2)");
+        checkEq(403, VanillaJeiTransferBridge.executeUtility(u26, hb26).statusCode, "26.1.2 survival level 1 hotbar 403");
+
+        // Creative non-operator allowed for hotbar give, denied for setTime.
+        p26.creative = true;
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(u26, hb26).statusCode, "26.1.2 creative non-OP hotbar 200");
+        checkEq(403, VanillaJeiTransferBridge.executeUtility(u26, UtilityRequest.setTime(6000L)).statusCode,
+            "26.1.2 creative non-OP setTime 403");
+        p26.creative = false;
+        p26.inv.slots[0] = null;
+
+        // Survival level-2 operator (COMMANDS_GAMEMASTER): authorized for hotbar give and setTime.
+        ps26.level = 2;
+        check(u26.hasPermission(2), "26.1.2 level 2 allows hasPermission(2)");
+        check(!u26.hasPermission(3), "26.1.2 level 2 denies hasPermission(3)");
+        int ch26 = p26.inv.changedCount;
+        int bc26 = m26.broadcasts;
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(u26, hb26).statusCode, "26.1.2 survival OP level 2 hotbar 200");
+        checkEq(16, p26.inv.slots[0].count, "26.1.2 hotbar clamped to 16");
+        checkEq(ch26 + 1, p26.inv.changedCount, "26.1.2 hotbar incremented setChanged");
+        checkEq(bc26 + 1, m26.broadcasts, "26.1.2 hotbar incremented broadcastChanges");
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(u26, UtilityRequest.setTime(6000L)).statusCode,
+            "26.1.2 survival OP level 2 setTime 200");
+
+        // Level 3/4 and out-of-range levels.
+        ps26.level = 4;
+        check(u26.hasPermission(3) && u26.hasPermission(4), "26.1.2 level 4 allows 3 and 4");
+        check(!u26.hasPermission(5) && !u26.hasPermission(0) && !u26.hasPermission(-1),
+            "26.1.2 out-of-range permission levels fail closed");
+
+        // Null PermissionSet, throwing permissions(), throwing hasPermission() all fail closed.
+        ps26.throwOnCheck = true;
+        checkEq(403, VanillaJeiTransferBridge.executeUtility(u26, hb26).statusCode, "26.1.2 throwing hasPermission 403");
+        ps26.throwOnCheck = false;
+        p26.perms = null;
+        checkEq(403, VanillaJeiTransferBridge.executeUtility(u26, hb26).statusCode, "26.1.2 null permissions 403");
+        p26.throwOnPermissions = true;
+        checkEq(403, VanillaJeiTransferBridge.executeUtility(u26, hb26).statusCode, "26.1.2 throwing permissions() 403");
+        p26.throwOnPermissions = false;
+        p26.perms = ps26;
+
+        // Missing COMMANDS_GAMEMASTER fails closed.
+        SymbolTable sym26NoGm = SymbolTable.parse(buildMvmap(SymbolTable.MC_26_1_2, Arrays.asList(
+            clsEntry("net/minecraft/world/entity/player/Player", cPl26),
+            clsEntry("net/minecraft/server/level/ServerPlayer", cPl26),
+            clsEntry("net/minecraft/server/permissions/Permission", cPerm),
+            clsEntry("net/minecraft/server/permissions/PermissionSet", cPermSet),
+            clsEntry("net/minecraft/server/permissions/Permissions", iname(Mock26PermsEmpty.class)),
+            mthEntry("net/minecraft/world/entity/player/Player", "permissions",
+                "()Lnet/minecraft/server/permissions/PermissionSet;", "permissions", "()L" + cPermSet + ";"),
+            mthEntry("net/minecraft/server/permissions/PermissionSet", "hasPermission",
+                "(Lnet/minecraft/server/permissions/Permission;)Z", "hasPermission", "(L" + cPerm + ";)Z")
+        )));
+        check(!new ReflectiveUtilityOps(ReflectiveHandles.bind(sym26NoGm, cl, lkp, diag), p26, m26, modRes, diag).hasPermission(2),
+            "26.1.2 missing COMMANDS_GAMEMASTER fails closed");
+
+        // CommandSourceStack.permissions() fallback when Player.permissions() is absent.
+        String cPlSrc = iname(Mock26CmdSourceOnlyPlayer.class);
+        String cSrc = iname(Mock26CmdSource.class);
+        SymbolTable sym26Src = SymbolTable.parse(buildMvmap(SymbolTable.MC_26_1_2, Arrays.asList(
+            clsEntry("net/minecraft/world/entity/player/Player", cPlSrc),
+            clsEntry("net/minecraft/server/level/ServerPlayer", cPlSrc),
+            clsEntry("net/minecraft/commands/CommandSourceStack", cSrc),
+            clsEntry("net/minecraft/server/permissions/Permission", cPerm),
+            clsEntry("net/minecraft/server/permissions/PermissionSet", cPermSet),
+            clsEntry("net/minecraft/server/permissions/Permissions", cPerms),
+            fldEntry("net/minecraft/server/permissions/Permissions", "COMMANDS_GAMEMASTER", "COMMANDS_GAMEMASTER", "L" + cPerm + ";"),
+            mthEntry("net/minecraft/server/level/ServerPlayer", "createCommandSourceStack",
+                "()Lnet/minecraft/commands/CommandSourceStack;", "createCommandSourceStack", "()L" + cSrc + ";"),
+            mthEntry("net/minecraft/commands/CommandSourceStack", "permissions",
+                "()Lnet/minecraft/server/permissions/PermissionSet;", "permissions", "()L" + cPermSet + ";"),
+            mthEntry("net/minecraft/server/permissions/PermissionSet", "hasPermission",
+                "(Lnet/minecraft/server/permissions/Permission;)Z", "hasPermission", "(L" + cPerm + ";)Z")
+        )));
+        Mock26CmdSourceOnlyPlayer pSrc = new Mock26CmdSourceOnlyPlayer();
+        ReflectiveHandles h26Src = ReflectiveHandles.bind(sym26Src, cl, lkp, diag);
+        pSrc.source = new Mock26CmdSource(new Mock26LevelPermSet(1));
+        check(!new ReflectiveUtilityOps(h26Src, pSrc, m26, modRes, diag).hasPermission(2),
+            "26.1.2 CommandSourceStack level 1 denied");
+        pSrc.source = new Mock26CmdSource(new Mock26LevelPermSet(2));
+        check(new ReflectiveUtilityOps(h26Src, pSrc, m26, modRes, diag).hasPermission(2),
+            "26.1.2 CommandSourceStack level 2 allowed");
+
+        // 26.1.2 ItemInstance.getMaxStackSize fallback (when ItemStack lacks getMaxStackSize directly).
+        String cStkInst = iname(Mock26Stack.class);
+        String cInst = iname(Mock26ItemInstance.class);
+        String cInvInst = iname(Mock26InvStack.class);
+        String cContInst = iname(Mock26ContainerStack.class);
+        String cPlInst = iname(Mock26PlayerInst.class);
+        SymbolTable sym26Inst = SymbolTable.parse(buildMvmap(SymbolTable.MC_26_1_2, Arrays.asList(
+            clsEntry("net/minecraft/world/item/ItemStack", cStkInst),
+            clsEntry("net/minecraft/world/item/ItemInstance", cInst),
+            clsEntry("net/minecraft/world/entity/player/Inventory", cInvInst),
+            clsEntry("net/minecraft/world/Container", cContInst),
+            clsEntry("net/minecraft/world/entity/player/Player", cPlInst),
+            clsEntry("net/minecraft/server/level/ServerPlayer", cPlInst),
+            clsEntry("net/minecraft/server/permissions/Permission", cPerm),
+            clsEntry("net/minecraft/server/permissions/PermissionSet", cPermSet),
+            clsEntry("net/minecraft/server/permissions/Permissions", cPerms),
+            fldEntry("net/minecraft/server/permissions/Permissions", "COMMANDS_GAMEMASTER", "COMMANDS_GAMEMASTER", "L" + cPerm + ";"),
+            mthEntry("net/minecraft/world/entity/player/Player", "permissions",
+                "()Lnet/minecraft/server/permissions/PermissionSet;", "permissions", "()L" + cPermSet + ";"),
+            mthEntry("net/minecraft/server/permissions/PermissionSet", "hasPermission",
+                "(Lnet/minecraft/server/permissions/Permission;)Z", "hasPermission", "(L" + cPerm + ";)Z"),
+            mthEntry("net/minecraft/world/entity/player/Player", "getInventory",
+                "()Lnet/minecraft/world/entity/player/Inventory;", "getInventory", "()L" + cInvInst + ";"),
+            mthEntry("net/minecraft/world/entity/player/Inventory", "getItem",
+                "(I)Lnet/minecraft/world/item/ItemStack;", "getItem", "(I)L" + cStkInst + ";"),
+            mthEntry("net/minecraft/world/entity/player/Inventory", "setItem",
+                "(ILnet/minecraft/world/item/ItemStack;)V", "setItem", "(IL" + cStkInst + ";)V"),
+            mthEntry("net/minecraft/world/Container", "setChanged", "()V", "setChanged", "()V"),
+            mthEntry("net/minecraft/world/item/ItemInstance", "getMaxStackSize", "()I", "maxStack", "()I")
+        )));
+        Mock26PlayerInst pInst = new Mock26PlayerInst();
+        pInst.perms = new Mock26LevelPermSet(2);
+        ItemIdentityResolver instRes = new ItemIdentityResolver() {
+            @Override public long itemHash(Object s) { return ITEM_PEARL; }
+            @Override public int metaId(Object s) { return 0; }
+            @Override public Object createStack(long h, int count, int meta) {
+                return h == ITEM_PEARL ? new Mock26Stack(count, 16) : null;
+            }
+        };
+        ReflectiveUtilityOps uInst = new ReflectiveUtilityOps(
+            ReflectiveHandles.bind(sym26Inst, cl, lkp, diag), pInst, null, instRes, diag);
+        checkEq(200, VanillaJeiTransferBridge.executeUtility(uInst,
+            UtilityRequest.giveItem(0, ITEM_PEARL, 20, 0, CheatGiveTarget.HOTBAR_SLOT, 4)).statusCode,
+            "26.1.2 ItemInstance.getMaxStackSize hotbar 200");
+        checkEq(16, pInst.inv.slots[4].count, "26.1.2 ItemInstance.getMaxStackSize clamped to 16");
+        checkEq(1, pInst.inv.changedCount, "26.1.2 ItemInstance hotbar incremented setChanged");
     }
 
     // -----------------------------------------------------------------------
