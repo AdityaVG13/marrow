@@ -1,0 +1,1218 @@
+namespace layout
+
+// ModularUI2-inspired pure constraint, zero-alloc flex, grid, scroll, drag,
+// and pagination primitives (caps: [], integer-pixel snapped, NaN/Inf safe).
+//
+// Reuse notes:
+// - `Rect`, `Edges`, `rect`, `rect_zero`, `inset`, `expand`, `contains`,
+//   `clamp_inside`, and `snap_rect` come from `rect.blood`.
+// - `UNBOUNDED` comes from `flex.blood`.
+// - `grid_cell_rect` and `scrollbar_thumb` come from `grid.blood`. Because
+//   `layout.grid_cell_rect` already exists with a 9-argument signature used
+//   across mods, the `GridSpec` helper is exported as `grid_spec_cell_rect`
+//   and `GridSpec.cell_rect`.
+
+// Note: `rect.blood` names the existing 4-side inset type `Edges` (Blood has no
+// plain `type` alias without a `where` refinement), so `Edges` is reused directly.
+
+priv const MC_MAX_COORD: f32 = 1.0e30f32
+priv const MC_MAX_COORD_64: f64 = 1.0e30f64
+priv const MC_FLEX_MAX_ITERS: u64 = 256u64
+
+priv fn mc_no_neg_zero(x: f32) -> f32 {
+    if x == 0.0f32 { 0.0f32 } else { x }
+}
+
+priv fn mc_coord(x: f32) -> f32 {
+    let f: f32 = finite_or_f32(x, 0.0f32)
+    mc_no_neg_zero(math.clamp_f32(f, -MC_MAX_COORD, MC_MAX_COORD))
+}
+
+priv fn mc_nonneg(x: f32) -> f32 {
+    let f: f32 = finite_or_f32(x, 0.0f32)
+    mc_no_neg_zero(math.clamp_f32(f, 0.0f32, MC_MAX_COORD))
+}
+
+priv fn mc_max_bound(max_v: f32, lo: f32) -> f32 {
+    if std.f32.is_nan(max_v) {
+        return max_f32(lo, MC_MAX_COORD)
+    }
+    if max_v > MC_MAX_COORD {
+        return max_f32(lo, MC_MAX_COORD)
+    }
+    let hi: f32 = if max_v < 0.0f32 { 0.0f32 } else { max_v }
+    mc_no_neg_zero(if hi < lo { lo } else { hi })
+}
+
+priv fn mc_clamp_f64_to_f32(v: f64) -> f32 {
+    if !(v == v) {
+        return 0.0f32
+    }
+    let c: f64 = math.clamp_f64(v, -MC_MAX_COORD_64, MC_MAX_COORD_64)
+    mc_no_neg_zero(c.to_f32())
+}
+
+priv fn mc_min_f64(a: f64, b: f64) -> f64 {
+    if a <= b { a } else { b }
+}
+
+priv fn mc_max_f64(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { b }
+}
+
+priv fn mc_clean_edges(e: Edges) -> Edges {
+    edges(
+        mc_nonneg(e.top),
+        mc_nonneg(e.right),
+        mc_nonneg(e.bottom),
+        mc_nonneg(e.left),
+    )
+}
+
+priv fn mc_clean_rect(r: Rect) -> Rect {
+    rect(mc_coord(r.x), mc_coord(r.y), mc_nonneg(r.w), mc_nonneg(r.h))
+}
+
+priv fn mc_is_finite_rect(r: Rect) -> bool {
+    std.f32.is_finite(r.x)
+        && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w)
+        && std.f32.is_finite(r.h)
+}
+
+priv fn mc_snap_safe(r: Rect) -> Rect {
+    let clean: Rect = mc_clean_rect(r)
+    let s: Rect = snap_rect(clean)
+    rect(
+        mc_coord(s.x),
+        mc_coord(s.y),
+        mc_nonneg(s.w),
+        mc_nonneg(s.h),
+    )
+}
+
+priv fn mc_snap_origin_size(r: Rect) -> Rect {
+    let clean: Rect = mc_clean_rect(r)
+    rect(
+        mc_coord(std.f32.round(clean.x)),
+        mc_coord(std.f32.round(clean.y)),
+        mc_nonneg(std.f32.round(clean.w)),
+        mc_nonneg(std.f32.round(clean.h)),
+    )
+}
+
+priv fn mc_clamp_snapped(r: Rect, snapped_bounds: Rect) -> Rect {
+    let c: Rect = clamp_inside(mc_snap_origin_size(r), snapped_bounds)
+    rect(
+        mc_coord(c.x),
+        mc_coord(c.y),
+        mc_nonneg(c.w),
+        mc_nonneg(c.h),
+    )
+}
+
+/// Linear single-axis measure evaluated as `px + rel * parent_extent`.
+@derive(Copy)
+pub struct Measure {
+    /// Fixed component in logical GUI pixels.
+    pub px: f32
+    /// Parent-relative fraction (for example `0.5` is half of the parent extent).
+    pub rel: f32
+}
+
+/// Constructs a fixed-pixel `Measure`.
+pub fn Measure.px(px: f32) -> Measure {
+    Measure { px: px, rel: 0.0f32 }
+}
+
+/// Constructs a parent-relative `Measure` (`0.0..=1.0`).
+pub fn Measure.rel(rel: f32) -> Measure {
+    Measure { px: 0.0f32, rel: rel }
+}
+
+/// Constructs a combined pixel and parent-relative `Measure`.
+pub fn Measure.px_rel(px: f32, rel: f32) -> Measure {
+    Measure { px: px, rel: rel }
+}
+
+priv fn mc_eval_measure(m: Measure, extent: f64) -> f64 {
+    let px: f64 = finite_or_f32(m.px, 0.0f32).to_f64()
+    let rel: f64 = finite_or_f32(m.rel, 0.0f32).to_f64()
+    math.clamp_f64(px + rel * extent, -MC_MAX_COORD_64, MC_MAX_COORD_64)
+}
+
+/// Declarative, single-node constraint specification inspired by ModularUI2 resizers.
+/// All builder methods return an updated copy without mutating the original value.
+@derive(Copy)
+pub struct Constraint {
+    /// Optional offset from the inset parent's left edge.
+    pub left: Option<Measure>
+    /// Optional offset inward from the inset parent's right edge.
+    pub right: Option<Measure>
+    /// Optional offset from the inset parent's top edge.
+    pub top: Option<Measure>
+    /// Optional offset inward from the inset parent's bottom edge.
+    pub bottom: Option<Measure>
+    /// Optional explicit width (overridden when both `left` and `right` stretch).
+    pub width: Option<Measure>
+    /// Optional explicit height (overridden when both `top` and `bottom` stretch).
+    pub height: Option<Measure>
+    /// When `true`, centers horizontally inside the available span.
+    pub center_x: bool
+    /// When `true`, centers vertically inside the available span.
+    pub center_y: bool
+    /// Minimum resolved width in logical pixels (wins over `max_w`).
+    pub min_w: f32
+    /// Maximum resolved width in logical pixels (`UNBOUNDED` for none).
+    pub max_w: f32
+    /// Minimum resolved height in logical pixels (wins over `max_h`).
+    pub min_h: f32
+    /// Maximum resolved height in logical pixels (`UNBOUNDED` for none).
+    pub max_h: f32
+    /// Outer margin inset from the parent rectangle before solving anchors.
+    pub margin: Edges
+    /// Optional aspect ratio (`width / height`) when finite and strictly positive.
+    pub aspect: f32
+}
+
+/// Returns an unconstrained `Constraint` with zero margins and `UNBOUNDED` max sizes.
+pub fn Constraint.new() -> Constraint {
+    Constraint {
+        left: .None
+        right: .None
+        top: .None
+        bottom: .None
+        width: .None
+        height: .None
+        center_x: false
+        center_y: false
+        min_w: 0.0f32
+        max_w: UNBOUNDED
+        min_h: 0.0f32
+        max_h: UNBOUNDED
+        margin: edges_zero()
+        aspect: 0.0f32
+    }
+}
+
+/// Sets the left edge anchor to `px` logical pixels and clears `center_x`.
+pub fn Constraint.left(c: Constraint, px: f32) -> Constraint {
+    let out: Constraint = c
+    out.left = .Some(Measure.px(px))
+    out.center_x = false
+    out
+}
+
+/// Sets the right edge anchor to `px` logical pixels and clears `center_x`.
+pub fn Constraint.right(c: Constraint, px: f32) -> Constraint {
+    let out: Constraint = c
+    out.right = .Some(Measure.px(px))
+    out.center_x = false
+    out
+}
+
+/// Sets the top edge anchor to `px` logical pixels and clears `center_y`.
+pub fn Constraint.top(c: Constraint, px: f32) -> Constraint {
+    let out: Constraint = c
+    out.top = .Some(Measure.px(px))
+    out.center_y = false
+    out
+}
+
+/// Sets the bottom edge anchor to `px` logical pixels and clears `center_y`.
+pub fn Constraint.bottom(c: Constraint, px: f32) -> Constraint {
+    let out: Constraint = c
+    out.bottom = .Some(Measure.px(px))
+    out.center_y = false
+    out
+}
+
+/// Sets the left edge anchor to `t` times the inset parent width and clears `center_x`.
+pub fn Constraint.left_rel(c: Constraint, t: f32) -> Constraint {
+    let out: Constraint = c
+    out.left = .Some(Measure.rel(t))
+    out.center_x = false
+    out
+}
+
+/// Sets the right edge anchor to `t` times the inset parent width and clears `center_x`.
+pub fn Constraint.right_rel(c: Constraint, t: f32) -> Constraint {
+    let out: Constraint = c
+    out.right = .Some(Measure.rel(t))
+    out.center_x = false
+    out
+}
+
+/// Sets the top edge anchor to `t` times the inset parent height and clears `center_y`.
+pub fn Constraint.top_rel(c: Constraint, t: f32) -> Constraint {
+    let out: Constraint = c
+    out.top = .Some(Measure.rel(t))
+    out.center_y = false
+    out
+}
+
+/// Sets the bottom edge anchor to `t` times the inset parent height and clears `center_y`.
+pub fn Constraint.bottom_rel(c: Constraint, t: f32) -> Constraint {
+    let out: Constraint = c
+    out.bottom = .Some(Measure.rel(t))
+    out.center_y = false
+    out
+}
+
+/// Sets both fixed width and height in logical pixels.
+pub fn Constraint.size(c: Constraint, w: f32, h: f32) -> Constraint {
+    let out: Constraint = c
+    out.width = .Some(Measure.px(w))
+    out.height = .Some(Measure.px(h))
+    out
+}
+
+/// Sets fixed width in logical pixels.
+pub fn Constraint.width(c: Constraint, w: f32) -> Constraint {
+    let out: Constraint = c
+    out.width = .Some(Measure.px(w))
+    out
+}
+
+/// Sets fixed height in logical pixels.
+pub fn Constraint.height(c: Constraint, h: f32) -> Constraint {
+    let out: Constraint = c
+    out.height = .Some(Measure.px(h))
+    out
+}
+
+/// Sets width to `t` times the inset parent width.
+pub fn Constraint.width_rel(c: Constraint, t: f32) -> Constraint {
+    let out: Constraint = c
+    out.width = .Some(Measure.rel(t))
+    out
+}
+
+/// Sets height to `t` times the inset parent height.
+pub fn Constraint.height_rel(c: Constraint, t: f32) -> Constraint {
+    let out: Constraint = c
+    out.height = .Some(Measure.rel(t))
+    out
+}
+
+/// Pins all four edges to `0.0` pixels so the rect stretches to fill the inset parent.
+/// Preserves `margin`, size clamps, and `aspect`.
+pub fn Constraint.fill(c: Constraint) -> Constraint {
+    let out: Constraint = c
+    out.left = .Some(Measure.px(0.0f32))
+    out.right = .Some(Measure.px(0.0f32))
+    out.top = .Some(Measure.px(0.0f32))
+    out.bottom = .Some(Measure.px(0.0f32))
+    out.width = .None
+    out.height = .None
+    out.center_x = false
+    out.center_y = false
+    out
+}
+
+/// Enables horizontal centering inside the inset parent (or between `left` and `right`).
+pub fn Constraint.center_x(c: Constraint) -> Constraint {
+    let out: Constraint = c
+    out.center_x = true
+    out
+}
+
+/// Enables vertical centering inside the inset parent (or between `top` and `bottom`).
+pub fn Constraint.center_y(c: Constraint) -> Constraint {
+    let out: Constraint = c
+    out.center_y = true
+    out
+}
+
+/// Enables both horizontal and vertical centering.
+pub fn Constraint.center(c: Constraint) -> Constraint {
+    let out: Constraint = c
+    out.center_x = true
+    out.center_y = true
+    out
+}
+
+/// Sets uniform outer margin on all four sides to `px` logical pixels.
+pub fn Constraint.inset(c: Constraint, px: f32) -> Constraint {
+    let out: Constraint = c
+    out.margin = edges_all(px)
+    out
+}
+
+/// Sets explicit per-side outer `margin`.
+pub fn Constraint.margin(c: Constraint, m: Edges) -> Constraint {
+    let out: Constraint = c
+    out.margin = m
+    out
+}
+
+/// Sets the target aspect ratio (`width / height`). Non-positive or non-finite values disable it.
+pub fn Constraint.aspect(c: Constraint, ratio: f32) -> Constraint {
+    let out: Constraint = c
+    out.aspect = ratio
+    out
+}
+
+/// Sets minimum and maximum width and height bounds in logical pixels.
+pub fn Constraint.clamp_size(
+    c: Constraint,
+    min_w: f32,
+    min_h: f32,
+    max_w: f32,
+    max_h: f32,
+) -> Constraint {
+    let out: Constraint = c
+    out.min_w = min_w
+    out.min_h = min_h
+    out.max_w = max_w
+    out.max_h = max_h
+    out
+}
+
+priv fn mc_clamp_snapped_dim(snapped: f32, raw_dim: f64, lo: f32, hi: f32, keep_int_raw: bool) -> f32 {
+    let d: f32 = snapped
+    if keep_int_raw && raw_dim >= 0.0f64 && raw_dim <= MC_MAX_COORD_64 {
+        let r: f64 = std.f64.round(raw_dim)
+        if r == raw_dim {
+            d = mc_no_neg_zero(r.to_f32())
+        }
+    }
+    let ceil_lo: f32 = std.f32.ceil(lo)
+    let floor_hi: f32 = std.f32.floor(hi)
+    if ceil_lo <= floor_hi {
+        d = math.clamp_f32(d, ceil_lo, floor_hi)
+    } else if lo == hi {
+        d = mc_no_neg_zero(std.f32.round(lo))
+    }
+    mc_nonneg(d)
+}
+
+/// Solves `c` against `parent` and returns an exact integer-pixel-snapped `Rect`.
+/// Supports `left + right` and `top + bottom` stretching, relative `0..1` anchors,
+/// `center_x` / `center_y`, `aspect`, `min`/`max` clamping, and `NaN`/`Inf` sanitization.
+/// When both opposite edges are set alongside `width` or `height`, edge stretching wins.
+pub fn solve_constraint(parent: Rect, c: Constraint) -> Rect {
+    let clean_parent: Rect = mc_clean_rect(parent)
+    let clean_margin: Edges = mc_clean_edges(c.margin)
+    let inner: Rect = inset(clean_parent, clean_margin)
+    let ix: f64 = inner.x.to_f64()
+    let iy: f64 = inner.y.to_f64()
+    let iw: f64 = inner.w.to_f64()
+    let ih: f64 = inner.h.to_f64()
+
+    let has_l: bool = c.left is .Some(_)
+    let has_r: bool = c.right is .Some(_)
+    let has_t: bool = c.top is .Some(_)
+    let has_b: bool = c.bottom is .Some(_)
+    let has_w: bool = c.width is .Some(_)
+    let has_h: bool = c.height is .Some(_)
+    let stretch_x: bool = has_l && has_r
+    let stretch_y: bool = has_t && has_b
+
+    let l_val: f64 = match c.left {
+        .Some(m) => mc_eval_measure(m, iw)
+        .None => 0.0f64
+    }
+    let r_val: f64 = match c.right {
+        .Some(m) => mc_eval_measure(m, iw)
+        .None => 0.0f64
+    }
+    let t_val: f64 = match c.top {
+        .Some(m) => mc_eval_measure(m, ih)
+        .None => 0.0f64
+    }
+    let b_val: f64 = match c.bottom {
+        .Some(m) => mc_eval_measure(m, ih)
+        .None => 0.0f64
+    }
+
+    let min_w: f32 = mc_nonneg(c.min_w)
+    let max_w: f32 = mc_max_bound(c.max_w, min_w)
+    let min_h: f32 = mc_nonneg(c.min_h)
+    let max_h: f32 = mc_max_bound(c.max_h, min_h)
+
+    let raw_w: f64 = if stretch_x {
+        mc_max_f64(0.0f64, iw - l_val - r_val)
+    } else {
+        match c.width {
+            .Some(m) => mc_max_f64(0.0f64, mc_eval_measure(m, iw))
+            .None => 0.0f64
+        }
+    }
+    let raw_h: f64 = if stretch_y {
+        mc_max_f64(0.0f64, ih - t_val - b_val)
+    } else {
+        match c.height {
+            .Some(m) => mc_max_f64(0.0f64, mc_eval_measure(m, ih))
+            .None => 0.0f64
+        }
+    }
+
+    let w: f64 = math.clamp_f64(raw_w, min_w.to_f64(), max_w.to_f64())
+    let h: f64 = math.clamp_f64(raw_h, min_h.to_f64(), max_h.to_f64())
+
+    if std.f32.is_finite(c.aspect) && c.aspect > 0.0f32 {
+        let ar: f64 = c.aspect.to_f64()
+        let w_known: bool = stretch_x || has_w
+        let h_known: bool = stretch_y || has_h
+        if w_known && !h_known {
+            h = math.clamp_f64(w / ar, min_h.to_f64(), max_h.to_f64())
+        } else if h_known && !w_known {
+            w = math.clamp_f64(h * ar, min_w.to_f64(), max_w.to_f64())
+        } else if w_known && h_known && w > 0.0f64 && h > 0.0f64 {
+            let max_w_from_h: f64 = h * ar
+            if w > max_w_from_h {
+                w = max_w_from_h
+            } else {
+                h = w / ar
+            }
+            w = math.clamp_f64(w, min_w.to_f64(), max_w.to_f64())
+            h = math.clamp_f64(h, min_h.to_f64(), max_h.to_f64())
+        }
+    }
+
+    let x: f64 = if stretch_x {
+        if c.center_x {
+            ix + l_val + ((iw - l_val - r_val) - w) * 0.5f64
+        } else {
+            ix + l_val
+        }
+    } else if c.center_x {
+        ix + (iw - w) * 0.5f64
+    } else if has_l {
+        ix + l_val
+    } else if has_r {
+        ix + iw - r_val - w
+    } else {
+        ix
+    }
+
+    let y: f64 = if stretch_y {
+        if c.center_y {
+            iy + t_val + ((ih - t_val - b_val) - h) * 0.5f64
+        } else {
+            iy + t_val
+        }
+    } else if c.center_y {
+        iy + (ih - h) * 0.5f64
+    } else if has_t {
+        iy + t_val
+    } else if has_b {
+        iy + ih - b_val - h
+    } else {
+        iy
+    }
+
+    let snapped: Rect = mc_snap_safe(rect(
+        mc_clamp_f64_to_f32(x),
+        mc_clamp_f64_to_f32(y),
+        mc_clamp_f64_to_f32(mc_max_f64(0.0f64, w)),
+        mc_clamp_f64_to_f32(mc_max_f64(0.0f64, h)),
+    ))
+    let fixed_w: bool = !stretch_x && match c.width {
+        .Some(m) => finite_or_f32(m.rel, 0.0f32) == 0.0f32
+        .None => false
+    }
+    let fixed_h: bool = !stretch_y && match c.height {
+        .Some(m) => finite_or_f32(m.rel, 0.0f32) == 0.0f32
+        .None => false
+    }
+    rect(
+        snapped.x,
+        snapped.y,
+        mc_clamp_snapped_dim(snapped.w, w, min_w, max_w, fixed_w),
+        mc_clamp_snapped_dim(snapped.h, h, min_h, max_h, fixed_h),
+    )
+}
+
+/// Returns the smallest integer-pixel-snapped `Rect` enclosing every non-empty finite
+/// rectangle in `rects`, expanded outward by `pad`.
+/// Returns `rect_zero()` when `rects` contains no non-empty finite rectangles.
+pub fn cover_children(rects: [Rect], pad: Edges) -> Rect {
+    let found: bool = false
+    let min_x: f64 = 0.0f64
+    let min_y: f64 = 0.0f64
+    let max_x: f64 = 0.0f64
+    let max_y: f64 = 0.0f64
+    let i: u64 = 0u64
+    let n: u64 = rects.len()
+    while i < n {
+        let r: Rect = rects[i]
+        if mc_is_finite_rect(r) && r.w > 0.0f32 && r.h > 0.0f32 {
+            let x0: f64 = math.clamp_f64(r.x.to_f64(), -MC_MAX_COORD_64, MC_MAX_COORD_64)
+            let y0: f64 = math.clamp_f64(r.y.to_f64(), -MC_MAX_COORD_64, MC_MAX_COORD_64)
+            let x1: f64 = math.clamp_f64(x0 + math.clamp_f64(r.w.to_f64(), 0.0f64, MC_MAX_COORD_64), -MC_MAX_COORD_64, MC_MAX_COORD_64)
+            let y1: f64 = math.clamp_f64(y0 + math.clamp_f64(r.h.to_f64(), 0.0f64, MC_MAX_COORD_64), -MC_MAX_COORD_64, MC_MAX_COORD_64)
+            if !found {
+                min_x = x0
+                min_y = y0
+                max_x = x1
+                max_y = y1
+                found = true
+            } else {
+                min_x = mc_min_f64(min_x, x0)
+                min_y = mc_min_f64(min_y, y0)
+                max_x = mc_max_f64(max_x, x1)
+                max_y = mc_max_f64(max_y, y1)
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        return rect_zero()
+    }
+    let clean_pad: Edges = mc_clean_edges(pad)
+    let bx: f32 = mc_clamp_f64_to_f32(min_x)
+    let by: f32 = mc_clamp_f64_to_f32(min_y)
+    let bw: f32 = mc_clamp_f64_to_f32(mc_max_f64(0.0f64, max_x - min_x))
+    let bh: f32 = mc_clamp_f64_to_f32(mc_max_f64(0.0f64, max_y - min_y))
+    mc_snap_safe(expand(rect(bx, by, bw, bh), clean_pad))
+}
+
+/// Main-axis item distribution for `FlexSpec`.
+@derive(Copy, Eq)
+pub enum FlexJustify {
+    /// Pack items against the leading edge.
+    Start
+    /// Center items inside remaining positive main-axis space.
+    Center
+    /// Pack items against the trailing edge.
+    End
+    /// Distribute remaining positive space evenly between consecutive items.
+    SpaceBetween
+    /// Distribute remaining positive space evenly before, between, and after items.
+    SpaceEvenly
+}
+
+/// Cross-axis item alignment for `FlexSpec`.
+@derive(Copy, Eq)
+pub enum FlexAlign {
+    /// Align each item to the cross-axis start edge.
+    Start
+    /// Center each item along the cross axis.
+    Center
+    /// Align each item to the cross-axis end edge.
+    End
+    /// Stretch each item across the full inset cross-axis extent.
+    Stretch
+}
+
+/// Configuration for single-line zero-allocation flex layout.
+@derive(Copy)
+pub struct FlexSpec {
+    /// Main-axis distribution of items.
+    pub justify: FlexJustify
+    /// Cross-axis alignment of items.
+    pub align: FlexAlign
+    /// Minimum spacing in logical pixels between consecutive items.
+    pub gap: f32
+    /// Inner padding between the container bounds and laid-out items.
+    pub pad: Edges
+}
+
+/// Returns a default `FlexSpec` (`Start`, `Stretch`, `gap = 0`, zero padding).
+pub fn FlexSpec.new() -> FlexSpec {
+    FlexSpec {
+        justify: FlexJustify.Start
+        align: FlexAlign.Stretch
+        gap: 0.0f32
+        pad: edges_zero()
+    }
+}
+
+/// Single item input for `solve_flex_row` and `solve_flex_col`.
+@derive(Copy)
+pub struct FlexItem {
+    /// Initial main-axis size in logical pixels before distributing free space.
+    pub basis: f32
+    /// Non-negative weight for absorbing positive remaining main-axis space (`0.0` stays fixed).
+    pub grow: f32
+    /// Minimum main-axis size in logical pixels (wins over `max_px`).
+    pub min_px: f32
+    /// Maximum main-axis size in logical pixels (`UNBOUNDED` for none).
+    pub max_px: f32
+    /// Preferred cross-axis size in logical pixels (ignored when `FlexAlign.Stretch`).
+    pub cross: f32
+}
+
+/// Constructs a fixed-size `FlexItem` (`grow = 0`, `min_px = 0`, `max_px = UNBOUNDED`).
+pub fn FlexItem.fixed(basis: f32, cross: f32) -> FlexItem {
+    FlexItem {
+        basis: basis
+        grow: 0.0f32
+        min_px: 0.0f32
+        max_px: UNBOUNDED
+        cross: cross
+    }
+}
+
+/// Constructs a growing `FlexItem` (`min_px = 0`, `max_px = UNBOUNDED`).
+pub fn FlexItem.flex(basis: f32, grow: f32, cross: f32) -> FlexItem {
+    FlexItem {
+        basis: basis
+        grow: grow
+        min_px: 0.0f32
+        max_px: UNBOUNDED
+        cross: cross
+    }
+}
+
+priv fn mc_solve_flex(
+    bounds: Rect,
+    spec: FlexSpec,
+    items: [FlexItem],
+    mut out: [Rect],
+    is_row: bool,
+) -> u64 {
+    let n: u64 = min_u64(items.len(), out.len())
+    if n == 0u64 {
+        return 0u64
+    }
+    let clean_bounds: Rect = mc_clean_rect(bounds)
+    let clean_pad: Edges = mc_clean_edges(spec.pad)
+    let inner: Rect = inset(clean_bounds, clean_pad)
+    let gap: f64 = mc_nonneg(spec.gap).to_f64()
+    let inner_main: f64 = if is_row { inner.w.to_f64() } else { inner.h.to_f64() }
+    let inner_cross: f64 = if is_row { inner.h.to_f64() } else { inner.w.to_f64() }
+    let total_gap: f64 = if n > 1u64 { gap * (n - 1u64).to_f64() } else { 0.0f64 }
+
+    // Scratch layout inside caller-owned `out[i]` for zero heap allocations:
+    // x = sanitized grow, y = clamped initial basis, w = resolved main size, h = frozen (0/1).
+    let base_sum: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < n {
+        let it: FlexItem = items[i]
+        let lo: f32 = mc_nonneg(it.min_px)
+        let hi: f32 = mc_max_bound(it.max_px, lo)
+        let base: f32 = math.clamp_f32(mc_nonneg(it.basis), lo, hi)
+        let g: f32 = mc_nonneg(it.grow)
+        let frozen: f32 = if !(g > 0.0f32) || base >= hi { 1.0f32 } else { 0.0f32 }
+        out[i] = rect(g, base, base, frozen)
+        base_sum += base.to_f64()
+        i += 1u64
+    }
+
+    let initial_free: f64 = inner_main - total_gap - base_sum
+    if initial_free > 0.0f64 {
+        let max_iters: u64 = min_u64(n, MC_FLEX_MAX_ITERS)
+        let iter: u64 = 0u64
+        while iter < max_iters {
+            let used_frozen: f64 = 0.0f64
+            let used_active_base: f64 = 0.0f64
+            let total_grow: f64 = 0.0f64
+            let active: u64 = 0u64
+            i = 0u64
+            while i < n {
+                if out[i].h != 0.0f32 {
+                    used_frozen += out[i].w.to_f64()
+                } else {
+                    used_active_base += out[i].y.to_f64()
+                    total_grow += out[i].x.to_f64()
+                    active += 1u64
+                }
+                i += 1u64
+            }
+            let rem_free: f64 = inner_main - total_gap - used_frozen - used_active_base
+            if active == 0u64 || !(total_grow > 0.0f64) || !(rem_free > 0.0f64) {
+                break
+            }
+            let dist_free: f64 = if total_grow < 1.0f64 {
+                mc_min_f64(rem_free, initial_free * total_grow)
+            } else {
+                rem_free
+            }
+            let any_frozen: bool = false
+            i = 0u64
+            while i < n {
+                if out[i].h == 0.0f32 {
+                    let it: FlexItem = items[i]
+                    let lo: f32 = mc_nonneg(it.min_px)
+                    let hi: f32 = mc_max_bound(it.max_px, lo)
+                    let share: f64 = dist_free * (out[i].x.to_f64() / total_grow)
+                    let target: f64 = out[i].y.to_f64() + share
+                    if target >= hi.to_f64() {
+                        out[i].w = hi
+                        out[i].h = 1.0f32
+                        any_frozen = true
+                    } else if target <= lo.to_f64() {
+                        out[i].w = lo
+                        out[i].h = 1.0f32
+                        any_frozen = true
+                    } else {
+                        out[i].w = mc_clamp_f64_to_f32(target)
+                    }
+                }
+                i += 1u64
+            }
+            if !any_frozen {
+                break
+            }
+            iter += 1u64
+        }
+    }
+
+    let used_main: f64 = total_gap
+    i = 0u64
+    while i < n {
+        used_main += out[i].w.to_f64()
+        i += 1u64
+    }
+    let pos_free: f64 = mc_max_f64(0.0f64, inner_main - used_main)
+    let lead: f64 = match spec.justify {
+        FlexJustify.Start => 0.0f64
+        FlexJustify.Center => pos_free * 0.5f64
+        FlexJustify.End => pos_free
+        FlexJustify.SpaceBetween => 0.0f64
+        FlexJustify.SpaceEvenly => pos_free / (n + 1u64).to_f64()
+    }
+    let step_gap: f64 = match spec.justify {
+        FlexJustify.Start => gap
+        FlexJustify.Center => gap
+        FlexJustify.End => gap
+        FlexJustify.SpaceBetween => if n > 1u64 { gap + pos_free / (n - 1u64).to_f64() } else { gap }
+        FlexJustify.SpaceEvenly => gap + pos_free / (n + 1u64).to_f64()
+    }
+
+    let main_origin: f64 = if is_row { inner.x.to_f64() } else { inner.y.to_f64() }
+    let cross_origin: f64 = if is_row { inner.y.to_f64() } else { inner.x.to_f64() }
+    let cursor: f64 = main_origin + lead
+
+    i = 0u64
+    while i < n {
+        let main_sz: f64 = out[i].w.to_f64()
+        let raw_cross: f64 = mc_nonneg(items[i].cross).to_f64()
+        let cross_sz: f64 = match spec.align {
+            FlexAlign.Stretch => inner_cross
+            _ => raw_cross
+        }
+        let cross_pos: f64 = match spec.align {
+            FlexAlign.Start => cross_origin
+            FlexAlign.Stretch => cross_origin
+            FlexAlign.Center => cross_origin + (inner_cross - cross_sz) * 0.5f64
+            FlexAlign.End => cross_origin + (inner_cross - cross_sz)
+        }
+        let raw_r: Rect = if is_row {
+            rect(
+                mc_clamp_f64_to_f32(cursor),
+                mc_clamp_f64_to_f32(cross_pos),
+                mc_clamp_f64_to_f32(main_sz),
+                mc_clamp_f64_to_f32(cross_sz),
+            )
+        } else {
+            rect(
+                mc_clamp_f64_to_f32(cross_pos),
+                mc_clamp_f64_to_f32(cursor),
+                mc_clamp_f64_to_f32(cross_sz),
+                mc_clamp_f64_to_f32(main_sz),
+            )
+        }
+        out[i] = mc_snap_safe(raw_r)
+        cursor += main_sz + step_gap
+        i += 1u64
+    }
+    n
+}
+
+/// Solves a horizontal flex row into caller-owned `out` with zero heap allocations.
+/// Returns the number of rectangles written (`min(items.len(), out.len())`).
+pub fn solve_flex_row(bounds: Rect, spec: FlexSpec, items: [FlexItem], mut out: [Rect]) -> u64 {
+    mc_solve_flex(bounds, spec, items, mut out, true)
+}
+
+/// Solves a vertical flex column into caller-owned `out` with zero heap allocations.
+/// Returns the number of rectangles written (`min(items.len(), out.len())`).
+pub fn solve_flex_col(bounds: Rect, spec: FlexSpec, items: [FlexItem], mut out: [Rect]) -> u64 {
+    mc_solve_flex(bounds, spec, items, mut out, false)
+}
+
+/// Uniform grid layout descriptor for card grids, player inventories, and ingredient lists.
+@derive(Copy)
+pub struct GridSpec {
+    /// Number of columns per row (values of `0` are treated as `1`).
+    pub cols: u32
+    /// Width of each cell in logical pixels.
+    pub cell_w: f32
+    /// Height of each cell in logical pixels.
+    pub cell_h: f32
+    /// Horizontal gap between adjacent cells in logical pixels.
+    pub gap_x: f32
+    /// Vertical gap between adjacent rows in logical pixels.
+    pub gap_y: f32
+    /// Outer padding between the grid container bounds and the first cell.
+    pub pad: Edges
+}
+
+/// Constructs a `GridSpec` with zero gaps and zero padding.
+pub fn GridSpec.new(cols: u32, cell_w: f32, cell_h: f32) -> GridSpec {
+    GridSpec {
+        cols: cols
+        cell_w: cell_w
+        cell_h: cell_h
+        gap_x: 0.0f32
+        gap_y: 0.0f32
+        pad: edges_zero()
+    }
+}
+
+/// Returns the integer-pixel-snapped `Rect` for item `idx` inside `bounds` using `spec`.
+/// Delegates to `layout.grid_cell_rect` (which already occupies the 9-arg name in `grid.blood`).
+pub fn grid_spec_cell_rect(bounds: Rect, spec: GridSpec, idx: u32) -> Rect {
+    let cb: Rect = mc_clean_rect(bounds)
+    let cp: Edges = mc_clean_edges(spec.pad)
+    let ox: f32 = mc_clamp_f64_to_f32(cb.x.to_f64() + cp.left.to_f64())
+    let oy: f32 = mc_clamp_f64_to_f32(cb.y.to_f64() + cp.top.to_f64())
+    let raw: Rect = grid_cell_rect(
+        ox,
+        oy,
+        idx,
+        spec.cols,
+        mc_nonneg(spec.cell_w),
+        mc_nonneg(spec.cell_h),
+        mc_nonneg(spec.gap_x),
+        mc_nonneg(spec.gap_y),
+        0.0f32,
+    )
+    mc_snap_origin_size(raw)
+}
+
+/// Returns the integer-pixel-snapped `Rect` for item `idx` inside `bounds`.
+pub fn GridSpec.cell_rect(spec: GridSpec, bounds: Rect, idx: u32) -> Rect {
+    grid_spec_cell_rect(bounds, spec, idx)
+}
+
+/// Derived vertical scrollbar metrics for a `ScrollState` and track rectangle.
+@derive(Copy)
+pub struct ScrollGeom {
+    /// Maximum valid vertical scroll offset (`max(0, content_h - viewport_h)`).
+    pub max_offset: f32
+    /// Normalized scroll progress in `[0.0, 1.0]` (`0.0` when not scrollable).
+    pub ratio: f32
+    /// `true` when `content_h > viewport_h`.
+    pub scrollable: bool
+    /// Integer-pixel-snapped scrollbar thumb clamped inside the snapped track.
+    pub thumb: Rect
+}
+
+/// Pure vertical scroll state (zero heap allocations, `NaN`/`Inf` safe).
+@derive(Copy)
+pub struct ScrollState {
+    /// Current vertical scroll offset in logical pixels (`0.0..=max_offset`).
+    pub offset_y: f32
+    /// Total scrollable content height in logical pixels.
+    pub content_h: f32
+    /// Visible viewport height in logical pixels.
+    pub viewport_h: f32
+    /// Scroll distance in logical pixels per unit wheel step.
+    pub step_px: f32
+}
+
+/// Constructs a `ScrollState` positioned at `offset_y = 0.0` with sanitized extents.
+pub fn ScrollState.new(content_h: f32, viewport_h: f32, step_px: f32) -> ScrollState {
+    ScrollState {
+        offset_y: 0.0f32
+        content_h: mc_nonneg(content_h)
+        viewport_h: mc_nonneg(viewport_h)
+        step_px: mc_nonneg(step_px)
+    }
+}
+
+/// Returns the maximum valid scroll offset (`max(0, content_h - viewport_h)`).
+pub fn ScrollState.max_offset(s: ScrollState) -> f32 {
+    let ch: f64 = mc_nonneg(s.content_h).to_f64()
+    let vh: f64 = mc_nonneg(s.viewport_h).to_f64()
+    mc_clamp_f64_to_f32(mc_max_f64(0.0f64, ch - vh))
+}
+
+/// Sanitizes `content_h`, `viewport_h`, `step_px`, and clamps `offset_y` to `[0, max_offset]`.
+pub fn ScrollState.clamp(mut s: ScrollState) {
+    s.content_h = mc_nonneg(s.content_h)
+    s.viewport_h = mc_nonneg(s.viewport_h)
+    s.step_px = mc_nonneg(s.step_px)
+    let max_off: f32 = ScrollState.max_offset(s)
+    if !std.f32.is_finite(s.offset_y) {
+        if s.offset_y > 0.0f32 {
+            s.offset_y = max_off
+        } else {
+            s.offset_y = 0.0f32
+        }
+    } else {
+        s.offset_y = mc_no_neg_zero(math.clamp_f32(s.offset_y, 0.0f32, max_off))
+    }
+}
+
+/// Applies a mouse wheel delta matching Minecraft/GLFW conventions (positive scrolls up,
+/// decreasing `offset_y`; negative scrolls down, increasing `offset_y`).
+/// Non-finite `delta` values leave `offset_y` unchanged after clamping.
+pub fn ScrollState.wheel(mut s: ScrollState, delta: f32) {
+    ScrollState.clamp(mut s)
+    if std.f32.is_finite(delta) {
+        let next: f64 = s.offset_y.to_f64() - delta.to_f64() * s.step_px.to_f64()
+        let max_off: f64 = ScrollState.max_offset(s).to_f64()
+        s.offset_y = mc_no_neg_zero(math.clamp_f64(next, 0.0f64, max_off).to_f32())
+    }
+}
+
+/// Adjusts `offset_y` minimally so the vertical interval `[y, y + h]` is visible.
+/// When `h > viewport_h`, pins the start `y` into view. Non-finite `y` is ignored.
+pub fn ScrollState.scroll_to_make_visible(mut s: ScrollState, y: f32, h: f32) {
+    ScrollState.clamp(mut s)
+    if !std.f32.is_finite(y) {
+        return
+    }
+    let iy: f64 = math.clamp_f64(y.to_f64(), -MC_MAX_COORD_64, MC_MAX_COORD_64)
+    let ih: f64 = mc_nonneg(h).to_f64()
+    let vh: f64 = s.viewport_h.to_f64()
+    let off: f64 = s.offset_y.to_f64()
+    if iy < off {
+        off = iy
+    } else if iy + ih > off + vh {
+        off = iy + ih - vh
+        if off > iy {
+            off = iy
+        }
+    }
+    let max_off: f64 = ScrollState.max_offset(s).to_f64()
+    s.offset_y = mc_no_neg_zero(math.clamp_f64(off, 0.0f64, max_off).to_f32())
+}
+
+/// Computes the integer-pixel-snapped scrollbar thumb inside `track_rect`, reusing
+/// `scrollbar_thumb` and clamping the result inside the snapped track.
+pub fn ScrollState.thumb_rect(s: ScrollState, track_rect: Rect, min_thumb_h: f32) -> Rect {
+    let clean_track: Rect = mc_snap_safe(track_rect)
+    let ch: f32 = mc_nonneg(s.content_h)
+    let vh: f32 = mc_nonneg(s.viewport_h)
+    let max_off: f32 = ScrollState.max_offset(s)
+    let off: f32 = if !std.f32.is_finite(s.offset_y) {
+        if s.offset_y > 0.0f32 { max_off } else { 0.0f32 }
+    } else {
+        math.clamp_f32(s.offset_y, 0.0f32, max_off)
+    }
+    let raw: Rect = scrollbar_thumb(clean_track, vh, ch, off, mc_nonneg(min_thumb_h))
+    mc_clamp_snapped(raw, clean_track)
+}
+
+/// Returns the combined `ScrollGeom` metrics and snapped thumb for `track_rect`.
+pub fn ScrollState.geom(s: ScrollState, track_rect: Rect, min_thumb_h: f32) -> ScrollGeom {
+    let max_off: f32 = ScrollState.max_offset(s)
+    let scrollable: bool = max_off > 0.0f32
+    let off: f32 = if !std.f32.is_finite(s.offset_y) {
+        if s.offset_y > 0.0f32 { max_off } else { 0.0f32 }
+    } else {
+        math.clamp_f32(s.offset_y, 0.0f32, max_off)
+    }
+    let ratio: f32 = if scrollable {
+        mc_no_neg_zero(math.clamp_f64(off.to_f64() / max_off.to_f64(), 0.0f64, 1.0f64).to_f32())
+    } else {
+        0.0f32
+    }
+    ScrollGeom {
+        max_offset: max_off
+        ratio: ratio
+        scrollable: scrollable
+        thumb: ScrollState.thumb_rect(s, track_rect, min_thumb_h)
+    }
+}
+
+priv fn mc_scroll_drag_thumb(
+    mut s: ScrollState,
+    track_rect: Rect,
+    min_thumb_h: f32,
+    mouse_y: f32,
+    grab_offset: f32,
+) {
+    ScrollState.clamp(mut s)
+    if !std.f32.is_finite(mouse_y) || !std.f32.is_finite(grab_offset) {
+        return
+    }
+    let max_off: f64 = ScrollState.max_offset(s).to_f64()
+    if !(max_off > 0.0f64) {
+        s.offset_y = 0.0f32
+        return
+    }
+    let clean_track: Rect = mc_snap_safe(track_rect)
+    let th: Rect = scrollbar_thumb(clean_track, s.viewport_h, s.content_h, s.offset_y, mc_nonneg(min_thumb_h))
+    let travel: f64 = clean_track.h.to_f64() - th.h.to_f64()
+    if !(travel > 0.0f64) {
+        return
+    }
+    let desired_top: f64 = mouse_y.to_f64() - grab_offset.to_f64() - clean_track.y.to_f64()
+    let t: f64 = math.clamp_f64(desired_top / travel, 0.0f64, 1.0f64)
+    s.offset_y = mc_no_neg_zero(math.clamp_f64(t * max_off, 0.0f64, max_off).to_f32())
+}
+
+/// Updates `offset_y` from a scrollbar thumb drag at pointer `mouse_y` with `grab_offset`
+/// measured from the thumb's top edge (using proportional thumb height, `min_thumb_h = 0`).
+pub fn ScrollState.drag_thumb(
+    mut s: ScrollState,
+    track_rect: Rect,
+    mouse_y: f32,
+    grab_offset: f32,
+) {
+    mc_scroll_drag_thumb(mut s, track_rect, 0.0f32, mouse_y, grab_offset)
+}
+
+/// Updates `offset_y` from a scrollbar thumb drag using an explicit `min_thumb_h`.
+pub fn ScrollState.drag_thumb_with_min(
+    mut s: ScrollState,
+    track_rect: Rect,
+    min_thumb_h: f32,
+    mouse_y: f32,
+    grab_offset: f32,
+) {
+    mc_scroll_drag_thumb(mut s, track_rect, min_thumb_h, mouse_y, grab_offset)
+}
+
+/// Per-frame interaction outcome returned by `DraggablePanel.update`.
+@derive(Copy, Eq)
+pub enum DragOutcome {
+    /// Panel is not being dragged.
+    Idle
+    /// Dragging started on this frame inside the handle rectangle.
+    Started
+    /// Panel moved to a new snapped position while dragged.
+    Moved
+    /// Dragging stayed active without changing the snapped position.
+    Held
+    /// Dragging stopped on this frame because the mouse button was released.
+    Ended
+}
+
+/// Draggable floating panel whose rectangle is integer-snapped and clamped to its viewport.
+@derive(Copy)
+pub struct DraggablePanel {
+    /// Top-left X coordinate in logical pixels.
+    pub x: f32
+    /// Top-left Y coordinate in logical pixels.
+    pub y: f32
+    /// Panel width in logical pixels.
+    pub w: f32
+    /// Panel height in logical pixels.
+    pub h: f32
+    /// `true` while a drag gesture is active.
+    pub dragging: bool
+    /// Pointer X offset from `x` captured when the drag began.
+    pub grab_dx: f32
+    /// Pointer Y offset from `y` captured when the drag began.
+    pub grab_dy: f32
+}
+
+/// Constructs an idle `DraggablePanel` at `(x, y)` with size `(w, h)`.
+pub fn DraggablePanel.new(x: f32, y: f32, w: f32, h: f32) -> DraggablePanel {
+    let r: Rect = mc_snap_origin_size(rect(x, y, w, h))
+    DraggablePanel {
+        x: r.x
+        y: r.y
+        w: r.w
+        h: r.h
+        dragging: false
+        grab_dx: 0.0f32
+        grab_dy: 0.0f32
+    }
+}
+
+/// Returns the panel's current `Rect`.
+pub fn DraggablePanel.rect(p: DraggablePanel) -> Rect {
+    Rect { x: p.x, y: p.y, w: p.w, h: p.h }
+}
+
+/// Advances drag state for one frame, snapping the panel to whole pixels and clamping it
+/// wholly inside the snapped `viewport`.
+pub fn DraggablePanel.update(
+    mut p: DraggablePanel,
+    viewport: Rect,
+    handle_rect: Rect,
+    mx: f32,
+    my: f32,
+    mdown: bool,
+    mclicked: bool,
+) -> DragOutcome {
+    let vp: Rect = mc_snap_safe(viewport)
+    let cur: Rect = mc_clamp_snapped(rect(p.x, p.y, p.w, p.h), vp)
+    let prev_x: f32 = cur.x
+    let prev_y: f32 = cur.y
+    p.x = cur.x
+    p.y = cur.y
+    p.w = cur.w
+    p.h = cur.h
+
+    let mouse_ok: bool = std.f32.is_finite(mx) && std.f32.is_finite(my)
+    if !p.dragging {
+        if mclicked && mdown && mouse_ok {
+            let handle: Rect = mc_clean_rect(handle_rect)
+            if contains(handle, mx, my) {
+                p.dragging = true
+                p.grab_dx = mc_clamp_f64_to_f32(mx.to_f64() - p.x.to_f64())
+                p.grab_dy = mc_clamp_f64_to_f32(my.to_f64() - p.y.to_f64())
+                return DragOutcome.Started
+            }
+        }
+        return DragOutcome.Idle
+    }
+
+    if !mdown {
+        p.dragging = false
+        return DragOutcome.Ended
+    }
+
+    if mouse_ok {
+        let gdx: f64 = finite_or_f32(p.grab_dx, 0.0f32).to_f64()
+        let gdy: f64 = finite_or_f32(p.grab_dy, 0.0f32).to_f64()
+        let nx: f32 = mc_clamp_f64_to_f32(mx.to_f64() - gdx)
+        let ny: f32 = mc_clamp_f64_to_f32(my.to_f64() - gdy)
+        let next: Rect = mc_clamp_snapped(rect(nx, ny, p.w, p.h), vp)
+        p.x = next.x
+        p.y = next.y
+        p.w = next.w
+        p.h = next.h
+    }
+    if p.x != prev_x || p.y != prev_y {
+        DragOutcome.Moved
+    } else {
+        DragOutcome.Held
+    }
+}
+
+/// Zero-based pagination cursor clamped to `[0, count - 1]` (or `0` when `count == 0`).
+@derive(Copy, Eq)
+pub struct PagedState {
+    /// Zero-based active page index (`0` when `count == 0`).
+    pub page: u32
+    /// Total number of pages (`0` when empty).
+    pub count: u32
+}
+
+/// Constructs a `PagedState` starting on page `0` with `count` total pages.
+pub fn PagedState.new(count: u32) -> PagedState {
+    PagedState { page: 0u32, count: count }
+}
+
+/// Clamps `page` into the valid range for `count`.
+pub fn PagedState.clamp(mut p: PagedState) {
+    if p.count == 0u32 {
+        p.page = 0u32
+    } else if p.page >= p.count {
+        p.page = p.count - 1u32
+    }
+}
+
+/// Sets `page` to `i` and clamps it into the valid range for `count`.
+pub fn PagedState.set(mut p: PagedState, i: u32) {
+    p.page = i
+    PagedState.clamp(mut p)
+}
+
+/// Advances to the next page, saturating at `count - 1` (or `0` when `count == 0`).
+pub fn PagedState.next(mut p: PagedState) {
+    PagedState.clamp(mut p)
+    if p.count > 0u32 && p.page < p.count - 1u32 {
+        p.page += 1u32
+    }
+}
+
+/// Moves to the previous page, saturating at `0`.
+pub fn PagedState.prev(mut p: PagedState) {
+    PagedState.clamp(mut p)
+    if p.page > 0u32 {
+        p.page -= 1u32
+    }
+}
