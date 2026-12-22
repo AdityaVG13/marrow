@@ -33,6 +33,7 @@ public final class CreativeTabBridgeTest {
         testKeybindRegister1211AndCap();
         testKeybindRegister2612();
         testKeybindRegister1710();
+        testKeybindMouseButtons1710();
         testKeybindDecodeMcnt();
         testKeybindFailClosedAndVmePropagation();
         System.out.println("[CreativeTabBridgeTest] PASS (" + passed + " checks)");
@@ -663,6 +664,59 @@ public final class CreativeTabBridgeTest {
             "1.7.10 readCurrentKeyCode rebound LWJGL2 A -> GLFW 65");
         checkEq(0, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, settings.as[4], syms),
             "1.7.10 readCurrentKeyCode unbound -> 0");
+    }
+
+    private static void testKeybindMouseButtons1710() throws Exception {
+        FakeKeyBinding17.resetState();
+        FakeSettings17 settings = new FakeSettings17(new FakeKeyBinding17[0]);
+        SymbolTable syms = buildKeybindSyms17(true);
+        ClassLoader cl = CreativeTabBridgeTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+
+        List<HostKeybindBridge.KeybindSpec> specs = new ArrayList<HostKeybindBridge.KeybindSpec>();
+        for (int button = 1; button <= 8; button++) {
+            specs.add(new HostKeybindBridge.KeybindSpec("jei:mouse_" + button, "JEI", button, 0, 1));
+        }
+        specs.add(new HostKeybindBridge.KeybindSpec("jei:mouse_0", "JEI", 0, 0, 1));
+        specs.add(new HostKeybindBridge.KeybindSpec("jei:mouse_9", "JEI", 9, 0, 1));
+        specs.add(new HostKeybindBridge.KeybindSpec("jei:mouse_neg1", "JEI", -1, 0, 1));
+        specs.add(new HostKeybindBridge.KeybindSpec("jei:mouse_neg100", "JEI", -100, 0, 1));
+
+        int added = HostKeybindBridge.registerKeybinds(HostAbi.MC_1_7_10, settings, specs, syms, cl, diag);
+        checkEq(12, added, "1.7.10 registers all 8 mouse buttons plus 4 boundary specs");
+        checkEq(12, settings.as.length, "1.7.10 keyBindings length is 12");
+        checkEq(1, FakeKeyBinding17.resetCalls, "1.7.10 resetKeyBindingArrayAndHash called once for mouse specs");
+
+        for (int button = 1; button <= 8; button++) {
+            int expectedLwjgl = button - 101;
+            checkEq(expectedLwjgl, settings.as[button - 1].i(),
+                "1.7.10 mouse button " + button + " -> LWJGL2 " + expectedLwjgl);
+            checkEq(button, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, settings.as[button - 1], syms),
+                "1.7.10 readCurrentKeyCode LWJGL2 " + expectedLwjgl + " -> mouse button " + button);
+            checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(button),
+                "glfwToLwjgl2Key stays keyboard-only for mouse button " + button);
+            checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(expectedLwjgl),
+                "lwjgl2ToGlfwKey stays keyboard-only for LWJGL2 " + expectedLwjgl);
+        }
+
+        checkEq(0, settings.as[8].i(), "1.7.10 code 0 registers as unbound 0");
+        checkEq(0, settings.as[9].i(), "1.7.10 code 9 registers as unbound 0");
+        checkEq(0, settings.as[10].i(), "1.7.10 code -1 registers as unbound 0");
+        checkEq(0, settings.as[11].i(), "1.7.10 code -100 registers as unbound 0");
+
+        FakeKeyBinding17 probe = new FakeKeyBinding17("key.jei.probe", 0, "JEI");
+        int[] invalidCodes = new int[] { 0, -101, -92, -1, Integer.MIN_VALUE };
+        for (int i = 0; i < invalidCodes.length; i++) {
+            probe.code = invalidCodes[i];
+            checkEq(0, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, probe, syms),
+                "1.7.10 readCurrentKeyCode " + invalidCodes[i] + " -> 0");
+        }
+        probe.code = -99;
+        checkEq(2, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, probe, syms),
+            "1.7.10 readCurrentKeyCode rebound right-click -99 -> 2");
+        probe.code = 0x1E;
+        checkEq(65, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_7_10, probe, syms),
+            "1.7.10 readCurrentKeyCode rebound keyboard A -> 65");
     }
 
     private static void testKeybindDecodeMcnt() {

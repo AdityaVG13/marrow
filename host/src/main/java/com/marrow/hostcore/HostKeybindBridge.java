@@ -65,6 +65,8 @@ public final class HostKeybindBridge {
     private static final int GLFW_KEY_UNKNOWN = -1;
     private static final int GLFW_KEY_MIN = 32;
     private static final int MARROW_MOUSE_MAX = 8;
+    private static final int LWJGL2_MOUSE_BASE = -100;
+    private static final int LWJGL2_MOUSE_MAX = LWJGL2_MOUSE_BASE + MARROW_MOUSE_MAX - 1;
     private static final int GLFW_TABLE_SIZE = 350;
     private static final int LWJGL2_TABLE_SIZE = 256;
 
@@ -314,8 +316,9 @@ public final class HostKeybindBridge {
      * ({@code 1.21.1} / {@code 26.1.2}) or {@code KeyBinding} ({@code 1.7.10}) instance.
      *
      * <p>Returns a GLFW key code ({@code >= 32}), a 1-based Marrow mouse code ({@code 1..8}) when
-     * {@code InputConstants$Type.MOUSE} is bound and mapped, or {@code 0} ({@link #KEY_UNBOUND})
-     * when unbound, unmapped, or missing required {@link SymbolTable} entries.
+     * {@code InputConstants$Type.MOUSE} is bound and mapped (or a {@code 1.7.10} LWJGL 2 mouse
+     * code {@code -100..-93} is bound), or {@code 0} ({@link #KEY_UNBOUND}) when unbound,
+     * unmapped, or missing required {@link SymbolTable} entries.
      */
     public static int readCurrentKeyCode(int mcVersion, Object keyMapping, SymbolTable symbols) {
         return readCurrentKeyCode(mcVersion, keyMapping, symbols, null);
@@ -349,7 +352,7 @@ public final class HostKeybindBridge {
                     return KEY_UNBOUND;
                 }
                 int lwjgl = (Integer) getCode.invoke(keyMapping);
-                return lwjgl2ToGlfwKey(lwjgl);
+                return decodeLwjgl2Binding(lwjgl);
             }
             if (mcVersion == HostAbi.MC_1_21_1 || mcVersion >= HostAbi.MC_26_1_2) {
                 Class<?> clsKm = loadMappedClass(symbols, M_KEY_MAPPING, cl);
@@ -441,7 +444,7 @@ public final class HostKeybindBridge {
             List<Object> created = new ArrayList<Object>(toAdd.size());
             for (int i = 0; i < toAdd.size(); i++) {
                 KeybindSpec spec = toAdd.get(i);
-                int lwjglKey = glfwToLwjgl2Key(spec.glfwKey);
+                int lwjglKey = encodeLwjgl2Binding(spec.glfwKey);
                 created.add(ctor.invoke(spec.translationKey, lwjglKey, spec.category));
             }
             if (!appendAndAssign(bindingsField, settings, existing, created, diag)) {
@@ -455,6 +458,20 @@ public final class HostKeybindBridge {
             warn(diag, DIAG_WARN, "Failed registering 1.7.10 keybinds: " + t);
             return 0;
         }
+    }
+
+    private static int encodeLwjgl2Binding(int code) {
+        if (code >= 1 && code <= MARROW_MOUSE_MAX) {
+            return LWJGL2_MOUSE_BASE + (code - 1);
+        }
+        return glfwToLwjgl2Key(code);
+    }
+
+    private static int decodeLwjgl2Binding(int lwjgl) {
+        if (lwjgl >= LWJGL2_MOUSE_BASE && lwjgl <= LWJGL2_MOUSE_MAX) {
+            return (lwjgl - LWJGL2_MOUSE_BASE) + 1;
+        }
+        return lwjgl2ToGlfwKey(lwjgl);
     }
 
     // -----------------------------------------------------------------------
