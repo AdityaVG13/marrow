@@ -17,9 +17,15 @@ import com.marrow.hostcore.ShaderShadowPassDriver.ShadowDrawBundle;
 import com.marrow.hostcore.ShaderShadowPassDriver.ShadowDrawCallback;
 import com.marrow.hostcore.ShaderShadowPassDriver.ShadowGl;
 import com.marrow.hostcore.ShaderShadowPassDriver.ShadowTarget;
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Method;
 import java.lang.ref.ReferenceQueue;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -28,6 +34,7 @@ import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -42,6 +49,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Pure Java 8 standalone test suite for {@link ShaderShadowPassDriver}
@@ -82,6 +93,8 @@ public final class ShaderShadowPassDriverTest {
         testNativeShaderBridgeReview8236Regressions();
         testNativeShaderBridgeMultiRuntimeAutoPopulateAndDestinationDedup();
         testNativeShaderBridgeConcurrentPushAndCallbackInvalidation();
+        testExecute21MatrixReuseOrderAndStateHygiene();
+        testRealMc21JarAndLwjgl3CoreBindProbe();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
 
@@ -3207,6 +3220,780 @@ public final class ShaderShadowPassDriverTest {
         final float[] borderColor = new float[4];
     }
 
+
+    // -----------------------------------------------------------------------
+    // 7. 1.21.1 execute21 Matrix4f reuse, GL_BLEND hygiene, VME & fail-closed
+    // -----------------------------------------------------------------------
+
+    private static SymbolTable buildMc21Table(
+            Class<?> levelRendererCls,
+            String renderLayerName,
+            Class<?> matCls,
+            boolean includeSolid,
+            boolean includeCutoutMipped,
+            boolean includeCutout,
+            boolean includeTranslucent) throws IOException {
+        List<RawSym> syms = new ArrayList<RawSym>();
+        addClass(syms, ChunkDrawFactory.MC21_LEVEL_RENDERER, levelRendererCls);
+        addClass(syms, ChunkDrawFactory.MC21_RENDER_TYPE, FakeRenderType21.class);
+        String rtDesc = "()L" + internalName(FakeRenderType21.class) + ";";
+        String matDesc = "L" + internalName(matCls) + ";";
+        if (renderLayerName != null) {
+            addMethod(syms, ChunkDrawFactory.MC21_LEVEL_RENDERER,
+                    ChunkDrawFactory.MC21_RENDER_SECTION_LAYER,
+                    ChunkDrawFactory.MC21_RENDER_SECTION_LAYER_DESC,
+                    renderLayerName,
+                    "(L" + internalName(FakeRenderType21.class) + ";DDD" + matDesc + matDesc + ")V");
+        }
+        if (includeSolid) {
+            addMethod(syms, ChunkDrawFactory.MC21_RENDER_TYPE, "solid",
+                    "()L" + ChunkDrawFactory.MC21_RENDER_TYPE + ";", "mSolid", rtDesc);
+        }
+        if (includeCutoutMipped) {
+            addMethod(syms, ChunkDrawFactory.MC21_RENDER_TYPE, "cutoutMipped",
+                    "()L" + ChunkDrawFactory.MC21_RENDER_TYPE + ";", "mCutMip", rtDesc);
+        }
+        if (includeCutout) {
+            addMethod(syms, ChunkDrawFactory.MC21_RENDER_TYPE, "cutout",
+                    "()L" + ChunkDrawFactory.MC21_RENDER_TYPE + ";", "mCut", rtDesc);
+        }
+        if (includeTranslucent) {
+            addMethod(syms, ChunkDrawFactory.MC21_RENDER_TYPE, "translucent",
+                    "()L" + ChunkDrawFactory.MC21_RENDER_TYPE + ";", "mTrans", rtDesc);
+        }
+        return SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, syms));
+    }
+
+    private static float[] makePatternMat4(float base, float step) {
+        float[] m = new float[16];
+        for (int i = 0; i < 16; i++) {
+            m[i] = base + step * i;
+        }
+        return m;
+    }
+
+    private static void checkMat4Eq(float[] expected, float[] actual, String label) {
+        check(actual != null && actual.length >= 16, label + " non-null length >= 16");
+        for (int i = 0; i < 16; i++) {
+            checkNear(expected[i], actual[i], 1.0e-6, label + "[" + i + "]");
+        }
+    }
+
+    private static boolean hasDiagCode(HostDiagRing diag, HostDiagRing.Severity severity, String code) {
+        for (HostDiagRing.Entry entry : diag.snapshot()) {
+            if (entry.severity() == severity && code.equals(entry.code())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void testExecute21MatrixReuseOrderAndStateHygiene() throws Exception {
+        ClassLoader cl = ShaderShadowPassDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        final FakeShadowGl gl = new FakeShadowGl();
+        gl.drawFbo = 7;
+        gl.readFbo = 8;
+        gl.currentProgram = 19;
+        gl.viewport[0] = 4; gl.viewport[1] = 6; gl.viewport[2] = 1600; gl.viewport[3] = 900;
+        gl.cullFaceEnabled = true;
+        gl.cullFaceMode = ShaderShadowPassDriver.GL_BACK;
+        gl.depthTestEnabled = false;
+        gl.depthMask = false;
+        gl.depthFunc = 0x0201;
+        gl.polyOffsetEnabled = false;
+        gl.polyOffsetFactor = 1.25f;
+        gl.polyOffsetUnits = -0.5f;
+        gl.colorMask[0] = true; gl.colorMask[1] = false; gl.colorMask[2] = true; gl.colorMask[3] = false;
+        gl.blendEnabled = true;
+
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_SOLID, 51);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_CUTOUT, 52);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_WATER, 54);
+        bridge.setEnabled(true);
+        bridge.getUniforms().setCameraPosition(12.5, 70.25, -8.75);
+        bridge.getUniforms().sunAngle = 0.25f;
+
+        SymbolTable tab = buildMc21Table(
+                FakeJomlLevelRenderer21.class, "obfRenderLayer", FakeJomlMat4.class,
+                true, true, true, true);
+        FakeJomlMat4.allocCount = 0;
+        final Mc21ChunkDrawer drawer = ChunkDrawFactory.bind21(tab, cl, diag);
+        check(drawer != null, "execute21: bind21 succeeded");
+        check(drawer.hasMatrixSetter(), "execute21: hasMatrixSetter is true");
+        checkEq(0, FakeJomlMat4.allocCount, "execute21: bind21 allocates 0 Matrix4f objects");
+
+        final ShaderShadowPassDriver driver = new ShaderShadowPassDriver(diag);
+        final FakeJomlLevelRenderer21 lr = new FakeJomlLevelRenderer21();
+        final float[] mv1 = makePatternMat4(1.0f, 0.5f);
+        final float[] pr1 = makePatternMat4(-4.0f, 0.25f);
+        final float[] mv1Copy = Arrays.copyOf(mv1, 16);
+        final float[] pr1Copy = Arrays.copyOf(pr1, 16);
+
+        // 1. shadowFbo == 0: fail-closed with zero GL calls, zero Matrix4f allocs, state untouched.
+        int callsBeforeZero = gl.totalCalls;
+        check(!driver.execute21(bridge, gl, drawer, lr, 12.5, 70.25, -8.75, mv1, pr1, null, false),
+                "execute21: shadowFbo == 0 returns false");
+        checkEq(callsBeforeZero, gl.totalCalls, "execute21: shadowFbo == 0 performs 0 GL calls");
+        checkEq(0, FakeJomlMat4.allocCount, "execute21: shadowFbo == 0 allocates 0 Matrix4f objects");
+        check(gl.blendEnabled, "execute21: shadowFbo == 0 preserves GL_BLEND");
+
+        // 2. includeTranslucent = false: solid -> cutoutMipped -> cutout, GL_BLEND disabled inside and restored.
+        check(driver.ensureTarget(gl, 1024), "execute21: ensureTarget 1024");
+        final int shadowFbo = driver.target().shadowFbo();
+        final boolean[] sawBlendDisabledInSolid = new boolean[] { false };
+        final boolean[] sawReenterFalse = new boolean[] { false };
+        lr.onDraw = new Runnable() {
+            @Override public void run() {
+                if (lr.layers.size() == 1) {
+                    sawBlendDisabledInSolid[0] = !gl.blendEnabled;
+                    // Re-entrant call must return false and preserve outer pass active fields.
+                    sawReenterFalse[0] = !drawer.execute21(
+                            driver, bridge, gl, lr, 0.0, 0.0, 0.0, mv1, pr1, null, false);
+                    // Mutate caller arrays and passed Matrix4f; subsequent layers must still see mv1Copy/pr1Copy.
+                    mv1[0] = 999.0f;
+                    pr1[15] = -999.0f;
+                    lr.mvRefs.get(0).data[3] = 777.0f;
+                    lr.prRefs.get(0).data[7] = -777.0f;
+                }
+            }
+        };
+        check(driver.execute21(bridge, gl, drawer, lr, 12.5, 70.25, -8.75, mv1, pr1, null, false),
+                "execute21: 3-layer pass succeeded");
+        checkEq(Arrays.asList("solid", "cutoutMipped", "cutout"), lr.layers,
+                "execute21: exact solid -> cutoutMipped -> cutout order");
+        check(sawBlendDisabledInSolid[0], "execute21: GL_BLEND disabled during shadow pass");
+        check(sawReenterFalse[0], "execute21: re-entrant execute21 returns false cleanly");
+        checkEq(2, FakeJomlMat4.allocCount, "execute21: exactly 2 Matrix4f instances allocated");
+        FakeJomlMat4 mvRef0 = lr.mvRefs.get(0);
+        FakeJomlMat4 prRef0 = lr.prRefs.get(0);
+        check(mvRef0 != prRef0, "execute21: distinct reusable MV and Proj Matrix4f instances");
+        for (int i = 0; i < 3; i++) {
+            check(lr.mvRefs.get(i) == mvRef0, "execute21: MV Matrix4f reused on layer " + i);
+            check(lr.prRefs.get(i) == prRef0, "execute21: Proj Matrix4f reused on layer " + i);
+            checkNear(12.5, lr.camXs.get(i).doubleValue(), 0.0, "execute21: camX layer " + i);
+            checkNear(70.25, lr.camYs.get(i).doubleValue(), 0.0, "execute21: camY layer " + i);
+            checkNear(-8.75, lr.camZs.get(i).doubleValue(), 0.0, "execute21: camZ layer " + i);
+            checkMat4Eq(mv1Copy, lr.mvSnapshots.get(i), "execute21: MV column-major layer " + i);
+            checkMat4Eq(pr1Copy, lr.prSnapshots.get(i), "execute21: Proj column-major layer " + i);
+        }
+        check(gl.blendEnabled, "execute21: GL_BLEND restored to true");
+        checkEq(7, gl.drawFbo, "execute21: drawFbo restored");
+        checkEq(8, gl.readFbo, "execute21: readFbo restored");
+        checkEq(19, gl.currentProgram, "execute21: program restored");
+        checkEq(1600, gl.viewport[2], "execute21: viewport w restored");
+        checkEq(900, gl.viewport[3], "execute21: viewport h restored");
+        check(gl.cullFaceEnabled, "execute21: GL_CULL_FACE restored");
+        check(!gl.depthTestEnabled, "execute21: GL_DEPTH_TEST restored");
+        check(!gl.depthMask, "execute21: GL_DEPTH_WRITEMASK restored");
+        check(!gl.polyOffsetEnabled, "execute21: GL_POLYGON_OFFSET_FILL restored");
+        check(gl.colorMask[0] && !gl.colorMask[1] && gl.colorMask[2] && !gl.colorMask[3],
+                "execute21: GL_COLOR_WRITEMASK restored");
+
+        // 3. Frame 2 with caller-array mutation inside solid + 10-arg default (includes translucent)
+        //    + blitLeavesDstBound verifying shadowFbo stays bound for translucent + GL_BLEND false -> restored false.
+        final float[] mv2 = makePatternMat4(10.0f, -0.25f);
+        final float[] pr2 = makePatternMat4(0.125f, 0.125f);
+        final float[] mv2Expected = Arrays.copyOf(mv2, 16);
+        final float[] pr2Expected = Arrays.copyOf(pr2, 16);
+        lr.reset();
+        gl.events.clear();
+        gl.blendEnabled = false;
+        gl.blitLeavesDstBound = true;
+        final int[] fboInWater = new int[] { -1 };
+        lr.onDraw = new Runnable() {
+            @Override public void run() {
+                String layer = lr.layers.get(lr.layers.size() - 1);
+                gl.events.add("LAYER:" + layer);
+                if ("solid".equals(layer)) {
+                    mv2[0] = -1234.0f;
+                    pr2[0] = -5678.0f;
+                    gl.enable(ShaderShadowPassDriver.GL_BLEND);
+                } else if ("translucent".equals(layer)) {
+                    fboInWater[0] = gl.drawFbo;
+                }
+            }
+        };
+        try {
+            check(drawer.execute21(driver, bridge, gl, lr, 1.0, 2.0, 3.0, mv2, pr2, null),
+                    "execute21: 4-layer default pass succeeded");
+        } finally {
+            gl.blitLeavesDstBound = false;
+        }
+        checkEq(Arrays.asList("solid", "cutoutMipped", "cutout", "translucent"), lr.layers,
+                "execute21: 4-layer order");
+        int idxCut = gl.events.indexOf("LAYER:cutout");
+        int idxBlit = gl.events.indexOf("BLIT_DEPTH:" + shadowFbo + "->" + driver.target().shadowDepthCopyFbo() + ":1024");
+        int idxTrans = gl.events.indexOf("LAYER:translucent");
+        check(idxCut >= 0 && idxCut < idxBlit && idxBlit < idxTrans,
+                "execute21: depth blit runs strictly between cutout and translucent");
+        checkEq(shadowFbo, fboInWater[0], "execute21: shadowFbo rebound for translucent after blitDepth");
+        checkEq(2, FakeJomlMat4.allocCount, "execute21: 0 new Matrix4f allocations on frame 2");
+        check(lr.mvRefs.get(3) == mvRef0 && lr.prRefs.get(3) == prRef0,
+                "execute21: Matrix4f instances reused across frame 2");
+        checkMat4Eq(mv2Expected, lr.mvSnapshots.get(1), "execute21: caller MV array mutation isolated");
+        checkMat4Eq(pr2Expected, lr.prSnapshots.get(1), "execute21: caller Proj array mutation isolated");
+        check(!gl.blendEnabled, "execute21: GL_BLEND restored to false after callback enabled it");
+
+        // 4. execute21 with null arrays reads ShadowCamera matrices computed in beginShadowPass.
+        lr.reset();
+        check(drawer.execute21(driver, bridge, gl, lr, 5.0, 6.0, 7.0, null, null, null, false),
+                "execute21: null matrices read ShadowCamera");
+        float[] camMv = new float[16];
+        float[] camPr = new float[16];
+        driver.camera().copyViewMatrix(camMv);
+        driver.camera().copyProjectionMatrix(camPr);
+        checkMat4Eq(camMv, lr.mvSnapshots.get(0), "execute21: null MV uses ShadowCamera view");
+        checkMat4Eq(camPr, lr.prSnapshots.get(0), "execute21: null Proj uses ShadowCamera proj");
+        checkEq(2, FakeJomlMat4.allocCount, "execute21: null matrices allocate 0 new Matrix4f instances");
+
+        // 5. Existing execute(Object, Object) substitutes shadow matrices when caller passes player
+        //    gbufferModelView/gbufferProjection, without mutating caller matrices; custom matrices pass through.
+        float[] playerMvArr = makePatternMat4(0.5f, 0.1f);
+        float[] playerPrArr = makePatternMat4(2.0f, 0.05f);
+        bridge.getUniforms().setGbufferModelView(playerMvArr);
+        bridge.getUniforms().setGbufferProjection(playerPrArr);
+        FakeJomlMat4 playerMv = new FakeJomlMat4().set(playerMvArr);
+        FakeJomlMat4 playerPr = new FakeJomlMat4().set(playerPrArr);
+        int allocAfterPlayer = FakeJomlMat4.allocCount;
+        lr.reset();
+        check(drawer.execute(driver, bridge, gl, lr, 1.0, 2.0, 3.0, playerMv, playerPr, null),
+                "execute: player matrices pass succeeded");
+        check(lr.mvRefs.get(0) == mvRef0 && lr.prRefs.get(0) == prRef0,
+                "execute: player gbuffer matrices replaced with reused shadow Matrix4f instances");
+        driver.camera().copyViewMatrix(camMv);
+        driver.camera().copyProjectionMatrix(camPr);
+        checkMat4Eq(camMv, lr.mvSnapshots.get(0), "execute: replaced MV matches ShadowCamera");
+        checkMat4Eq(camPr, lr.prSnapshots.get(0), "execute: replaced Proj matches ShadowCamera");
+        checkMat4Eq(playerMvArr, playerMv.data, "execute: caller player MV never mutated");
+        checkMat4Eq(playerPrArr, playerPr.data, "execute: caller player Proj never mutated");
+        checkEq(allocAfterPlayer, FakeJomlMat4.allocCount, "execute: substitution allocated 0 Matrix4f objects");
+
+        FakeJomlMat4 customMv = new FakeJomlMat4().set(mv1Copy);
+        FakeJomlMat4 customPr = new FakeJomlMat4().set(pr1Copy);
+        lr.reset();
+        check(drawer.execute(driver, bridge, gl, lr, 1.0, 2.0, 3.0, customMv, customPr, null),
+                "execute: custom matrices pass succeeded");
+        check(lr.mvRefs.get(0) == customMv && lr.prRefs.get(0) == customPr,
+                "execute: custom non-gbuffer matrices passed through untouched");
+
+        // 6. Short arrays rejected, null drawer returns false with 0 GL calls, drawer without setter fails closed.
+        expectThrows(IllegalArgumentException.class, new Runnable() {
+            @Override public void run() {
+                drawer.execute21(driver, bridge, gl, lr, 0.0, 0.0, 0.0, new float[15], pr1Copy, null);
+            }
+        }, "execute21: short shadowModelView throws IllegalArgumentException");
+        expectThrows(IllegalArgumentException.class, new Runnable() {
+            @Override public void run() {
+                drawer.execute21(driver, bridge, gl, lr, 0.0, 0.0, 0.0, mv1Copy, new float[15], null);
+            }
+        }, "execute21: short shadowProjection throws IllegalArgumentException");
+        int beforeNullDrawer = gl.totalCalls;
+        check(!driver.execute21(bridge, gl, null, lr, 0.0, 0.0, 0.0, mv1Copy, pr1Copy, null),
+                "driver.execute21: null drawer returns false");
+        checkEq(beforeNullDrawer, gl.totalCalls, "driver.execute21: null drawer makes 0 GL calls");
+
+        SymbolTable noSetterTab = buildMc21Table(
+                FakeLevelRenderer21.class, "obfRenderLayer", FakeMat4.class,
+                true, true, true, true);
+        Mc21ChunkDrawer noSetterDrawer = ChunkDrawFactory.bind21(noSetterTab, cl, diag);
+        check(noSetterDrawer != null && !noSetterDrawer.hasMatrixSetter(),
+                "bind21: FakeMat4 has no matrix setter");
+        int beforeNoSetter = gl.totalCalls;
+        check(!noSetterDrawer.execute21(driver, bridge, gl, new FakeLevelRenderer21(),
+                0.0, 0.0, 0.0, mv1Copy, pr1Copy, null),
+                "execute21: missing matrix setter returns false");
+        checkEq(beforeNoSetter, gl.totalCalls, "execute21: missing matrix setter makes 0 GL calls");
+        check(hasDiagCode(diag, HostDiagRing.Severity.WARN, "SHADOW_MC21_MATRIX_UNAVAILABLE"),
+                "execute21: missing matrix setter logs WARN");
+
+        // 7. Mid-draw RuntimeException restores all GL state including GL_BLEND.
+        lr.reset();
+        gl.blendEnabled = true;
+        lr.onDraw = new Runnable() {
+            @Override public void run() {
+                if (lr.layers.size() == 2) {
+                    gl.bindFramebuffer(ShaderShadowPassDriver.GL_FRAMEBUFFER, 99);
+                    gl.viewport(1, 2, 3, 4);
+                    gl.disable(ShaderShadowPassDriver.GL_DEPTH_TEST);
+                    gl.depthMask(false);
+                    gl.enable(ShaderShadowPassDriver.GL_CULL_FACE);
+                    gl.disable(ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL);
+                    gl.colorMask(false, false, false, false);
+                    gl.disable(ShaderShadowPassDriver.GL_BLEND);
+                    throw new IllegalStateException("cutoutMipped fail");
+                }
+            }
+        };
+        RuntimeException caught = null;
+        try {
+            drawer.execute21(driver, bridge, gl, lr, 0.0, 0.0, 0.0, mv1Copy, pr1Copy, null, false);
+        } catch (RuntimeException e) {
+            caught = e;
+        }
+        check(caught instanceof IllegalStateException, "execute21: RuntimeException propagated");
+        checkEq("cutoutMipped fail", caught != null ? caught.getMessage() : null,
+                "execute21: RuntimeException message preserved");
+        checkEq(Arrays.asList("solid", "cutoutMipped"), lr.layers,
+                "execute21: cutout skipped after cutoutMipped throws");
+        check(!driver.isInShadowPass() && !bridge.isInShadowPass(),
+                "execute21: shadow pass flags cleared after exception");
+        checkEq(0, bridge.getBypassDepth(), "execute21: bypassDepth 0 after exception");
+        checkEq(7, gl.drawFbo, "execute21: drawFbo restored after exception");
+        checkEq(8, gl.readFbo, "execute21: readFbo restored after exception");
+        checkEq(1600, gl.viewport[2], "execute21: viewport w restored after exception");
+        checkEq(900, gl.viewport[3], "execute21: viewport h restored after exception");
+        check(!gl.depthTestEnabled, "execute21: GL_DEPTH_TEST restored after exception");
+        check(!gl.depthMask, "execute21: GL_DEPTH_WRITEMASK restored after exception");
+        check(gl.cullFaceEnabled, "execute21: GL_CULL_FACE restored after exception");
+        check(!gl.polyOffsetEnabled, "execute21: GL_POLYGON_OFFSET_FILL restored after exception");
+        check(gl.colorMask[0] && !gl.colorMask[1] && gl.colorMask[2] && !gl.colorMask[3],
+                "execute21: GL_COLOR_WRITEMASK restored after exception");
+        check(gl.blendEnabled, "execute21: GL_BLEND restored after exception");
+
+        // 8. VirtualMachineError propagates unmodified in both execute21 and executeShadowPass.
+        final VirtualMachineError simVme1 = new VirtualMachineError("sim-vme-21") {
+            private static final long serialVersionUID = 1L;
+        };
+        lr.reset();
+        lr.onDraw = new Runnable() {
+            @Override public void run() {
+                throw simVme1;
+            }
+        };
+        VirtualMachineError caughtVme1 = null;
+        try {
+            drawer.execute21(driver, bridge, gl, lr, 0.0, 0.0, 0.0, mv1Copy, pr1Copy, null, false);
+        } catch (VirtualMachineError e) {
+            caughtVme1 = e;
+        }
+        check(caughtVme1 == simVme1, "execute21: VirtualMachineError rethrown unmodified");
+        check(!driver.isInShadowPass() && !bridge.isInShadowPass(),
+                "execute21: shadow pass flags cleared after VME");
+        checkEq(0, bridge.getBypassDepth(), "execute21: bypassDepth 0 after VME");
+        checkEq(7, gl.drawFbo, "execute21: drawFbo restored after VME");
+        check(gl.blendEnabled, "execute21: GL_BLEND restored after VME");
+
+        final VirtualMachineError simVme2 = new VirtualMachineError("sim-vme-direct") {
+            private static final long serialVersionUID = 1L;
+        };
+        VirtualMachineError caughtVme2 = null;
+        try {
+            driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera camera) {
+                    throw simVme2;
+                }
+            }, null, null, null);
+        } catch (VirtualMachineError e) {
+            caughtVme2 = e;
+        }
+        check(caughtVme2 == simVme2, "executeShadowPass: VirtualMachineError rethrown unmodified");
+        check(!driver.isInShadowPass(), "executeShadowPass: inShadowPass cleared after VME");
+
+        // 9. Missing / mismatched symbols fail closed returning null.
+        HostDiagRing missDiag = new HostDiagRing();
+        check(ChunkDrawFactory.bind21(null, cl, missDiag) == null, "bind21: null symbols -> null");
+        check(ChunkDrawFactory.bind21(tab, null, missDiag) == null, "bind21: null loader -> null");
+        SymbolTable noRenderMethod = buildMc21Table(
+                FakeJomlLevelRenderer21.class, null, FakeJomlMat4.class, true, true, true, true);
+        check(ChunkDrawFactory.bind21(noRenderMethod, cl, missDiag) == null,
+                "bind21: missing renderSectionLayer -> null");
+        SymbolTable noGetters = buildMc21Table(
+                FakeJomlLevelRenderer21.class, "obfRenderLayer", FakeJomlMat4.class, false, false, false, false);
+        check(ChunkDrawFactory.bind21(noGetters, cl, missDiag) == null,
+                "bind21: missing all RenderType getters -> null");
+        check(hasDiagCode(missDiag, HostDiagRing.Severity.WARN, "SHADOW_MC21_NO_RENDERTYPES"),
+                "bind21: missing getters logs WARN");
+        // Instance method mapped as static renderType getter or static method mapped as instance renderSectionLayer.
+        SymbolTable badStaticRender = buildMc21Table(
+                FakeJomlLevelRenderer21.class, "staticWrongLayer", FakeJomlMat4.class, true, false, false, false);
+        check(ChunkDrawFactory.bind21(badStaticRender, cl, missDiag) == null,
+                "bind21: static renderSectionLayer -> null");
+        // Opaque + cutout only (no translucent getter) binds and executes 3 layers cleanly.
+        SymbolTable threeOnlyTab = buildMc21Table(
+                FakeJomlLevelRenderer21.class, "obfRenderLayer", FakeJomlMat4.class, true, true, true, false);
+        Mc21ChunkDrawer threeOnly = ChunkDrawFactory.bind21(threeOnlyTab, cl, diag);
+        check(threeOnly != null, "bind21: 3-getter table binds");
+        lr.reset();
+        check(threeOnly.execute21(driver, bridge, gl, lr, 0.0, 0.0, 0.0, mv1Copy, pr1Copy, null),
+                "execute21: 3-getter drawer executes cleanly");
+        checkEq(Arrays.asList("solid", "cutoutMipped", "cutout"), lr.layers,
+                "execute21: 3-getter drawer emits solid, cutoutMipped, cutout");
+
+        driver.destroyTarget(gl);
+    }
+
+    private static Path findRepoRootForMappings() {
+        Path cur = Paths.get("").toAbsolutePath();
+        for (int i = 0; i < 8 && cur != null; i++) {
+            if (Files.isRegularFile(cur.resolve("packages").resolve("core").resolve("mappings").resolve("builtin.blood"))) {
+                return cur;
+            }
+            cur = cur.getParent();
+        }
+        return null;
+    }
+
+    private static Path findPrismDirForProbe() {
+        String env = System.getenv("MARROW_PRISM_DIR");
+        if (env != null && !env.trim().isEmpty()) {
+            Path p = Paths.get(env.trim());
+            if (Files.isDirectory(p)) { return p; }
+        }
+        String appData = System.getenv("APPDATA");
+        if (appData != null && !appData.trim().isEmpty()) {
+            Path p = Paths.get(appData.trim()).resolve("PrismLauncher");
+            if (Files.isDirectory(p)) { return p; }
+        }
+        String home = System.getenv("HOME");
+        if (home == null || home.trim().isEmpty()) {
+            home = System.getProperty("user.home");
+        }
+        if (home != null && !home.trim().isEmpty()) {
+            Path h = Paths.get(home.trim());
+            Path[] candidates = new Path[] {
+                h.resolve(".local").resolve("share").resolve("PrismLauncher"),
+                h.resolve("Library").resolve("Application Support").resolve("PrismLauncher"),
+                h.resolve("AppData").resolve("Roaming").resolve("PrismLauncher"),
+            };
+            for (int i = 0; i < candidates.length; i++) {
+                if (Files.isDirectory(candidates[i])) { return candidates[i]; }
+            }
+        }
+        return null;
+    }
+
+    private static String extractBuiltinClass(String section, String mojang) {
+        Matcher m = Pattern.compile(
+                "rc\\(mut b, \"" + Pattern.quote(mojang) + "\", \"([^\"]+)\"\\)").matcher(section);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static String[] extractBuiltinMethod(String section, String mojangOwner, String name, String desc) {
+        Matcher m = Pattern.compile(
+                "rm\\(mut b, \"" + Pattern.quote(mojangOwner) + "\", \"" + Pattern.quote(name)
+                        + "\", \"" + Pattern.quote(desc) + "\", \"([^\"]+)\", \"([^\"]+)\"\\)")
+                .matcher(section);
+        return m.find() ? new String[] { m.group(1), m.group(2) } : null;
+    }
+
+    private static final class ClassMembersProbe {
+        final Map<String, Integer> fields = new HashMap<String, Integer>();
+        final Map<String, Integer> methods = new HashMap<String, Integer>();
+    }
+
+    private static ClassMembersProbe inspectClassFileMembers(JarFile jf, String internalClassName) throws IOException {
+        JarEntry je = jf.getJarEntry(internalClassName + ".class");
+        if (je == null) {
+            return null;
+        }
+        try (InputStream raw = jf.getInputStream(je);
+                DataInputStream in = new DataInputStream(new BufferedInputStream(raw))) {
+            int magic = in.readInt();
+            if (magic != 0xCAFEBABE) {
+                throw new IOException("Invalid classfile magic for " + internalClassName);
+            }
+            in.readUnsignedShort(); // minor
+            in.readUnsignedShort(); // major
+            int cpCount = in.readUnsignedShort();
+            String[] utf8 = new String[cpCount];
+            for (int i = 1; i < cpCount; i++) {
+                int tag = in.readUnsignedByte();
+                switch (tag) {
+                    case 1: utf8[i] = in.readUTF(); break;
+                    case 3: case 4: case 9: case 10: case 11: case 12: case 17: case 18:
+                        skipFully(in, 4); break;
+                    case 5: case 6:
+                        skipFully(in, 8); i++; break;
+                    case 7: case 8: case 16: case 19: case 20:
+                        skipFully(in, 2); break;
+                    case 15:
+                        skipFully(in, 3); break;
+                    default:
+                        throw new IOException("Unsupported constant pool tag " + tag + " in " + internalClassName);
+                }
+            }
+            in.readUnsignedShort(); // access_flags
+            in.readUnsignedShort(); // this_class
+            in.readUnsignedShort(); // super_class
+            int ifaces = in.readUnsignedShort();
+            skipFully(in, ifaces * 2);
+            ClassMembersProbe out = new ClassMembersProbe();
+            int fieldCount = in.readUnsignedShort();
+            for (int i = 0; i < fieldCount; i++) {
+                int acc = in.readUnsignedShort();
+                String name = utf8[in.readUnsignedShort()];
+                String desc = utf8[in.readUnsignedShort()];
+                out.fields.put(name + ":" + desc, Integer.valueOf(acc));
+                skipAttributes(in);
+            }
+            int methodCount = in.readUnsignedShort();
+            for (int i = 0; i < methodCount; i++) {
+                int acc = in.readUnsignedShort();
+                String name = utf8[in.readUnsignedShort()];
+                String desc = utf8[in.readUnsignedShort()];
+                out.methods.put(name + desc, Integer.valueOf(acc));
+                skipAttributes(in);
+            }
+            return out;
+        }
+    }
+
+    private static void skipAttributes(DataInputStream in) throws IOException {
+        int count = in.readUnsignedShort();
+        for (int i = 0; i < count; i++) {
+            in.readUnsignedShort(); // name_index
+            int len = in.readInt();
+            skipFully(in, len);
+        }
+    }
+
+    private static void skipFully(DataInputStream in, int bytes) throws IOException {
+        int remaining = bytes;
+        while (remaining > 0) {
+            int skipped = in.skipBytes(remaining);
+            if (skipped <= 0) {
+                if (in.read() < 0) {
+                    throw new IOException("Unexpected EOF skipping " + remaining + " bytes");
+                }
+                remaining--;
+            } else {
+                remaining -= skipped;
+            }
+        }
+    }
+
+    private static void testRealMc21JarAndLwjgl3CoreBindProbe() throws Exception {
+        HostDiagRing diag = new HostDiagRing();
+        ClassLoader empty = new ClassLoader(null) {};
+        check(Lwjgl3ShadowGl.bind(HostAbi.MC_1_21_1, empty, diag) == null,
+                "probe: Lwjgl3ShadowGl.bind(MC_1_21_1) absent -> null");
+        check(Lwjgl3ShadowGl.bind(HostAbi.MC_26_1_2, empty, diag) == null,
+                "probe: Lwjgl3ShadowGl.bind(MC_26_1_2) absent -> null");
+        check(hasDiagCode(diag, HostDiagRing.Severity.INFO, "SHADOW_LWJGL3_UNAVAILABLE"),
+                "probe: Lwjgl3ShadowGl absent logs INFO");
+
+        Path prism = findPrismDirForProbe();
+        if (prism == null) {
+            System.out.println("[ShaderShadowPassDriverTest] SKIP real JAR probe: PrismLauncher dir not found");
+            return;
+        }
+        Path libs = prism.resolve("libraries");
+
+        // 1. Verify 1.21.1 LevelRenderer.renderSectionLayer + RenderType getters against builtin.blood & real JAR.
+        Path repo = findRepoRootForMappings();
+        Path jar21 = libs.resolve("com").resolve("mojang").resolve("minecraft")
+                .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+        if (repo != null && Files.isRegularFile(jar21)) {
+            String builtinText = new String(
+                    Files.readAllBytes(repo.resolve("packages").resolve("core").resolve("mappings").resolve("builtin.blood")),
+                    StandardCharsets.UTF_8);
+            int start21 = builtinText.indexOf("pub fn builtin_builder_1_21_1()");
+            int end21 = builtinText.indexOf("pub fn builtin_builder_26_1_2()");
+            check(start21 >= 0 && end21 > start21, "probe: located 1.21.1 section in builtin.blood");
+            String sec21 = builtinText.substring(start21, end21);
+            String lrObf = extractBuiltinClass(sec21, ChunkDrawFactory.MC21_LEVEL_RENDERER);
+            String rtObf = extractBuiltinClass(sec21, ChunkDrawFactory.MC21_RENDER_TYPE);
+            check(lrObf != null && rtObf != null, "probe: 1.21.1 LevelRenderer and RenderType mapped");
+            String[] rsl = extractBuiltinMethod(sec21, ChunkDrawFactory.MC21_LEVEL_RENDERER,
+                    ChunkDrawFactory.MC21_RENDER_SECTION_LAYER, ChunkDrawFactory.MC21_RENDER_SECTION_LAYER_DESC);
+            check(rsl != null, "probe: 1.21.1 renderSectionLayer mapped");
+            String rtDescMoj = "()L" + ChunkDrawFactory.MC21_RENDER_TYPE + ";";
+            String[] solid = extractBuiltinMethod(sec21, ChunkDrawFactory.MC21_RENDER_TYPE, "solid", rtDescMoj);
+            String[] cutMip = extractBuiltinMethod(sec21, ChunkDrawFactory.MC21_RENDER_TYPE, "cutoutMipped", rtDescMoj);
+            String[] cut = extractBuiltinMethod(sec21, ChunkDrawFactory.MC21_RENDER_TYPE, "cutout", rtDescMoj);
+            String[] trans = extractBuiltinMethod(sec21, ChunkDrawFactory.MC21_RENDER_TYPE, "translucent", rtDescMoj);
+            check(solid != null && cutMip != null && cut != null && trans != null,
+                    "probe: 1.21.1 all 4 RenderType getters mapped");
+            try (JarFile jf = new JarFile(jar21.toFile())) {
+                ClassMembersProbe lrProbe = inspectClassFileMembers(jf, lrObf);
+                check(lrProbe != null, "probe: 1.21.1 LevelRenderer class present in JAR");
+                Integer rslAcc = lrProbe.methods.get(rsl[0] + rsl[1]);
+                check(rslAcc != null, "probe: 1.21.1 renderSectionLayer exact descriptor present");
+                check((rslAcc.intValue() & 0x0002) != 0 && (rslAcc.intValue() & 0x0008) == 0,
+                        "probe: 1.21.1 renderSectionLayer is private non-static");
+
+                ClassMembersProbe rtProbe = inspectClassFileMembers(jf, rtObf);
+                check(rtProbe != null, "probe: 1.21.1 RenderType class present in JAR");
+                String[][] getters = new String[][] { solid, cutMip, cut, trans };
+                for (int i = 0; i < getters.length; i++) {
+                    Integer acc = rtProbe.methods.get(getters[i][0] + getters[i][1]);
+                    check(acc != null && (acc.intValue() & 0x0009) == 0x0009,
+                            "probe: 1.21.1 RenderType getter #" + i + " is public static");
+                }
+            }
+        }
+
+        // 2. Verify 26.1.2 ChunkSectionsToRender.renderGroup & ChunkSectionLayerGroup if JAR is present.
+        Path jar26 = libs.resolve("com").resolve("mojang").resolve("minecraft")
+                .resolve("26.1.2").resolve("minecraft-26.1.2-client.jar");
+        if (Files.isRegularFile(jar26)) {
+            try (JarFile jf = new JarFile(jar26.toFile())) {
+                ClassMembersProbe csProbe = inspectClassFileMembers(jf, ChunkDrawFactory.MC26_CHUNK_SECTIONS_TO_RENDER);
+                check(csProbe != null, "probe: 26.1.2 ChunkSectionsToRender present in JAR");
+                Integer rgAcc = csProbe.methods.get(
+                        ChunkDrawFactory.MC26_RENDER_GROUP + ChunkDrawFactory.MC26_RENDER_GROUP_DESC);
+                check(rgAcc != null && (rgAcc.intValue() & 0x0001) != 0 && (rgAcc.intValue() & 0x0008) == 0,
+                        "probe: 26.1.2 ChunkSectionsToRender.renderGroup is public non-static");
+                ClassMembersProbe grpProbe = inspectClassFileMembers(jf, ChunkDrawFactory.MC26_CHUNK_SECTION_LAYER_GROUP);
+                check(grpProbe != null, "probe: 26.1.2 ChunkSectionLayerGroup present in JAR");
+                String grpDesc = "L" + ChunkDrawFactory.MC26_CHUNK_SECTION_LAYER_GROUP + ";";
+                check(grpProbe.fields.containsKey("OPAQUE:" + grpDesc),
+                        "probe: 26.1.2 ChunkSectionLayerGroup.OPAQUE present");
+                check(grpProbe.fields.containsKey("TRANSLUCENT:" + grpDesc),
+                        "probe: 26.1.2 ChunkSectionLayerGroup.TRANSLUCENT present");
+            }
+        }
+
+        // 3. Real org.joml.Matrix4f binding & zero-alloc reuse via ChunkDrawFactory.bind21 + execute21.
+        Path jomlJar = libs.resolve("org").resolve("joml").resolve("joml").resolve("1.10.5").resolve("joml-1.10.5.jar");
+        if (Files.isRegularFile(jomlJar)) {
+            // Avoid JOML 1.10.5 MemUtilUnsafe triggering a JDK 25 sun.misc.Unsafe deprecation warning.
+            String prevNoUnsafe = System.getProperty("joml.nounsafe");
+            System.setProperty("joml.nounsafe", "true");
+            try (URLClassLoader jomlCl = new URLClassLoader(
+                    new URL[] { jomlJar.toUri().toURL() },
+                    ShaderShadowPassDriverTest.class.getClassLoader())) {
+                SymbolTable tab = buildMc21Table(
+                        FakeObjMatLevelRenderer21.class, "obfRenderLayer", Object.class,
+                        true, true, true, false);
+                Mc21ChunkDrawer drawer = ChunkDrawFactory.bind21(tab, jomlCl, diag);
+                check(drawer != null && drawer.hasMatrixSetter(),
+                        "probe: bind21 bound real org.joml.Matrix4f ctor/set/get");
+                FakeShadowGl gl = new FakeShadowGl();
+                ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+                bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+                bridge.setEnabled(true);
+                ShaderShadowPassDriver driver = new ShaderShadowPassDriver(diag);
+                driver.ensureTarget(gl, 512);
+                FakeObjMatLevelRenderer21 lr = new FakeObjMatLevelRenderer21();
+                float[] mv = makePatternMat4(-2.0f, 0.75f);
+                float[] pr = makePatternMat4(3.0f, -0.125f);
+                check(driver.execute21(bridge, gl, drawer, lr, 1.0, 2.0, 3.0, mv, pr, null, false),
+                        "probe: execute21 with real org.joml.Matrix4f succeeded");
+                checkEq(Arrays.asList("solid", "cutoutMipped", "cutout"), lr.layers,
+                        "probe: real JOML execute21 layer order");
+                Object mvObj = lr.mvRefs.get(0);
+                Object prObj = lr.prRefs.get(0);
+                checkEq(ChunkDrawFactory.JOML_MATRIX4F, mvObj.getClass().getName(),
+                        "probe: runtime class is org.joml.Matrix4f");
+                check(mvObj != prObj && lr.mvRefs.get(1) == mvObj && lr.mvRefs.get(2) == mvObj
+                        && lr.prRefs.get(1) == prObj && lr.prRefs.get(2) == prObj,
+                        "probe: real org.joml.Matrix4f instances reused across layers");
+                Method getM = mvObj.getClass().getMethod("get", float[].class);
+                float[] gotMv = new float[16];
+                float[] gotPr = new float[16];
+                getM.invoke(mvObj, new Object[] { gotMv });
+                getM.invoke(prObj, new Object[] { gotPr });
+                checkMat4Eq(mv, gotMv, "probe: real org.joml.Matrix4f MV column-major values");
+                checkMat4Eq(pr, gotPr, "probe: real org.joml.Matrix4f Proj column-major values");
+                driver.destroyTarget(gl);
+            } finally {
+                if (prevNoUnsafe == null) {
+                    System.clearProperty("joml.nounsafe");
+                } else {
+                    System.setProperty("joml.nounsafe", prevNoUnsafe);
+                }
+            }
+        }
+
+        // 4. Real LWJGL 3 core-profile (GL11C..GL30C) MethodHandle bind for both MC_1_21_1 and MC_26_1_2.
+        Path lwjglGlJar = libs.resolve("org").resolve("lwjgl").resolve("lwjgl-opengl")
+                .resolve("3.3.3").resolve("lwjgl-opengl-3.3.3.jar");
+        if (Files.isRegularFile(lwjglGlJar)) {
+            List<URL> urls = new ArrayList<URL>();
+            urls.add(lwjglGlJar.toUri().toURL());
+            Path lwjglCoreJar = libs.resolve("org").resolve("lwjgl").resolve("lwjgl")
+                    .resolve("3.3.3").resolve("lwjgl-3.3.3.jar");
+            if (Files.isRegularFile(lwjglCoreJar)) {
+                urls.add(lwjglCoreJar.toUri().toURL());
+            }
+            try (URLClassLoader lwjglCl = new URLClassLoader(urls.toArray(new URL[0]), null)) {
+                check(Lwjgl3ShadowGl.bind(HostAbi.MC_1_21_1, lwjglCl, diag) != null,
+                        "probe: Lwjgl3ShadowGl.bind(MC_1_21_1) succeeded against real LWJGL 3.3.3");
+                check(Lwjgl3ShadowGl.bind(HostAbi.MC_26_1_2, lwjglCl, diag) != null,
+                        "probe: Lwjgl3ShadowGl.bind(MC_26_1_2) succeeded against real LWJGL 3.3.3");
+            }
+        }
+    }
+
+    public static final class FakeJomlMat4 {
+        static int allocCount;
+        final float[] data = new float[16];
+        public FakeJomlMat4() {
+            allocCount++;
+        }
+        public FakeJomlMat4 set(float[] m) {
+            System.arraycopy(m, 0, data, 0, 16);
+            return this;
+        }
+        public float[] get(float[] dst) {
+            System.arraycopy(data, 0, dst, 0, 16);
+            return dst;
+        }
+    }
+
+    public static final class FakeJomlLevelRenderer21 {
+        final List<String> layers = new ArrayList<String>();
+        final List<Double> camXs = new ArrayList<Double>();
+        final List<Double> camYs = new ArrayList<Double>();
+        final List<Double> camZs = new ArrayList<Double>();
+        final List<FakeJomlMat4> mvRefs = new ArrayList<FakeJomlMat4>();
+        final List<FakeJomlMat4> prRefs = new ArrayList<FakeJomlMat4>();
+        final List<float[]> mvSnapshots = new ArrayList<float[]>();
+        final List<float[]> prSnapshots = new ArrayList<float[]>();
+        Runnable onDraw;
+
+        void reset() {
+            layers.clear();
+            camXs.clear();
+            camYs.clear();
+            camZs.clear();
+            mvRefs.clear();
+            prRefs.clear();
+            mvSnapshots.clear();
+            prSnapshots.clear();
+            onDraw = null;
+        }
+
+        @SuppressWarnings("unused")
+        private void obfRenderLayer(
+                FakeRenderType21 rt, double x, double y, double z, FakeJomlMat4 mv, FakeJomlMat4 pr) {
+            layers.add(rt.name);
+            camXs.add(Double.valueOf(x));
+            camYs.add(Double.valueOf(y));
+            camZs.add(Double.valueOf(z));
+            mvRefs.add(mv);
+            prRefs.add(pr);
+            mvSnapshots.add(Arrays.copyOf(mv.data, 16));
+            prSnapshots.add(Arrays.copyOf(pr.data, 16));
+            if (onDraw != null) {
+                onDraw.run();
+            }
+        }
+
+        @SuppressWarnings("unused")
+        private static void staticWrongLayer(
+                FakeRenderType21 rt, double x, double y, double z, FakeJomlMat4 mv, FakeJomlMat4 pr) {
+        }
+    }
+
+    public static final class FakeObjMatLevelRenderer21 {
+        final List<String> layers = new ArrayList<String>();
+        final List<Object> mvRefs = new ArrayList<Object>();
+        final List<Object> prRefs = new ArrayList<Object>();
+
+        @SuppressWarnings("unused")
+        private void obfRenderLayer(
+                FakeRenderType21 rt, double x, double y, double z, Object mv, Object pr) {
+            layers.add(rt.name);
+            mvRefs.add(mv);
+            prRefs.add(pr);
+        }
+    }
+
     private static final class FakeShadowGl implements ShadowGl {
         int nextFbo = 1;
         int nextTex = 1;
@@ -3223,6 +4010,7 @@ public final class ShaderShadowPassDriverTest {
         final int[] viewport = new int[4];
         boolean cullFaceEnabled;
         int cullFaceMode = ShaderShadowPassDriver.GL_BACK;
+        boolean blendEnabled;
         boolean depthTestEnabled;
         boolean depthMask = true;
         int depthFunc = 0x0201;
@@ -3246,6 +4034,7 @@ public final class ShaderShadowPassDriverTest {
         int throwOnClearDepthCall;
         RuntimeException throwOnScissorEnable;
         int blitCount;
+        boolean blitLeavesDstBound;
         int totalCalls;
 
         int fboStatusOverride = ShaderShadowPassDriver.GL_FRAMEBUFFER_COMPLETE;
@@ -3288,6 +4077,10 @@ public final class ShaderShadowPassDriverTest {
         @Override public void blitDepth(int sf, int df, int sw, int sh, int dw, int dh) {
             totalCalls++;
             blitCount++;
+            if (blitLeavesDstBound) {
+                readFbo = sf;
+                drawFbo = df;
+            }
             events.add("BLIT_DEPTH:" + sf + "->" + df + ":" + sw);
         }
         @Override public int getBoundFramebuffer() { totalCalls++; return drawFbo; }
@@ -3401,6 +4194,7 @@ public final class ShaderShadowPassDriverTest {
         @Override public boolean isEnabled(int cap) {
             totalCalls++;
             if (cap == ShaderShadowPassDriver.GL_CULL_FACE) { return cullFaceEnabled; }
+            if (cap == ShaderShadowPassDriver.GL_BLEND) { return blendEnabled; }
             if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { return depthTestEnabled; }
             if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { return polyOffsetEnabled; }
             if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { return scissorEnabled; }
@@ -3409,6 +4203,7 @@ public final class ShaderShadowPassDriverTest {
         @Override public void enable(int cap) {
             totalCalls++;
             if (cap == ShaderShadowPassDriver.GL_CULL_FACE) { cullFaceEnabled = true; }
+            else if (cap == ShaderShadowPassDriver.GL_BLEND) { blendEnabled = true; }
             else if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { depthTestEnabled = true; }
             else if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { polyOffsetEnabled = true; }
             else if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) {
@@ -3421,6 +4216,7 @@ public final class ShaderShadowPassDriverTest {
         @Override public void disable(int cap) {
             totalCalls++;
             if (cap == ShaderShadowPassDriver.GL_CULL_FACE) { cullFaceEnabled = false; }
+            else if (cap == ShaderShadowPassDriver.GL_BLEND) { blendEnabled = false; }
             else if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { depthTestEnabled = false; }
             else if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { polyOffsetEnabled = false; }
             else if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { scissorEnabled = false; }

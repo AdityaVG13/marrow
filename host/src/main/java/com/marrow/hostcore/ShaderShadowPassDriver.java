@@ -8,7 +8,9 @@ import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.invoke.WrongMethodTypeException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
@@ -64,6 +66,7 @@ public final class ShaderShadowPassDriver {
     public static final int GL_DEPTH_CLEAR_VALUE = 0x0B73;
     public static final int GL_DEPTH_FUNC = 0x0B74;
     public static final int GL_VIEWPORT = ShaderGbufferBridge.GL_VIEWPORT;
+    public static final int GL_BLEND = 0x0BE2;
     public static final int GL_SCISSOR_TEST = 0x0C11;
     public static final int GL_COLOR_CLEAR_VALUE = 0x0C22;
     public static final int GL_COLOR_WRITEMASK = 0x0C23;
@@ -375,8 +378,8 @@ public final class ShaderShadowPassDriver {
      * {@link #shadowPassInterval()}.
      *
      * <p>Every saved host GL binding (read/draw FBO, active program, viewport, cull face and mode,
-     * depth test/mask/func, polygon offset enable/factor/units, and color write mask) is restored
-     * inside {@code finally} even when a draw callback throws.
+     * depth test/mask/func, blend enable, polygon offset enable/factor/units, and color write mask)
+     * is restored inside {@code finally} even when a draw callback throws.
      *
      * @return {@code true} when the shadow pass executed and completed; {@code false} when bypassed.
      */
@@ -417,6 +420,7 @@ public final class ShaderShadowPassDriver {
         final boolean savedDepthTestEnabled = gl.isEnabled(GL_DEPTH_TEST);
         final boolean savedDepthMask = gl.getBoolean(GL_DEPTH_WRITEMASK);
         final int savedDepthFunc = gl.getInteger(GL_DEPTH_FUNC);
+        final boolean savedBlendEnabled = gl.isEnabled(GL_BLEND);
         final boolean savedPolyOffsetEnabled = gl.isEnabled(GL_POLYGON_OFFSET_FILL);
         final float savedPolyOffsetFactor = gl.getFloat(GL_POLYGON_OFFSET_FACTOR);
         final float savedPolyOffsetUnits = gl.getFloat(GL_POLYGON_OFFSET_UNITS);
@@ -456,6 +460,7 @@ public final class ShaderShadowPassDriver {
                 gl.depthMask(true);
                 gl.enable(GL_DEPTH_TEST);
                 gl.depthFunc(GL_LEQUAL);
+                gl.disable(GL_BLEND);
                 if (cullingEnabled) {
                     gl.enable(GL_CULL_FACE);
                     gl.cullFace(cullFaceMode);
@@ -484,6 +489,9 @@ public final class ShaderShadowPassDriver {
                 try {
                     gl.blitDepth(shadowFbo, depthCopyFbo, resolution, resolution, resolution, resolution);
                     shadowTex1CopyCount++;
+                    if (drawWater != null && gl.getBoundFramebuffer() != shadowFbo) {
+                        bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, shadowFbo);
+                    }
                 } finally {
                     bridge.endBypass();
                 }
@@ -537,6 +545,12 @@ public final class ShaderShadowPassDriver {
                     restoreFailure = recordRestoreFailure(
                             diag, "executeShadowPass.cullState", primaryFailure, restoreFailure, t);
                 }
+                try {
+                    setCap(gl, GL_BLEND, savedBlendEnabled);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.blendState", primaryFailure, restoreFailure, t);
+                }
                 if (savedHasViewport) {
                     try {
                         gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
@@ -559,16 +573,59 @@ public final class ShaderShadowPassDriver {
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
                             diag, "executeShadowPass.bindFramebuffer", primaryFailure, restoreFailure, t);
-                } finally {
-                    inShadowPass = false;
                 }
             } finally {
+                inShadowPass = false;
                 bridge.endBypass();
             }
             if (primaryFailure == null && restoreFailure != null) {
                 throw rethrowUnchecked(restoreFailure);
             }
         }
+    }
+
+    /**
+     * Executes a Minecraft 1.21.1 shadow pass using {@code drawer} and column-major 4x4
+     * {@code shadowModelView} and {@code shadowProjection} arrays written into two reused
+     * {@code org.joml.Matrix4f} instances with zero per-frame allocations. Returns {@code false}
+     * when {@code drawer} is {@code null}, matrix setters are unavailable, or the pass is bypassed.
+     */
+    public boolean execute21(
+            ShaderGbufferBridge bridge,
+            ShadowGl gl,
+            Mc21ChunkDrawer drawer,
+            Object levelRenderer,
+            double camX, double camY, double camZ,
+            float[] shadowModelView,
+            float[] shadowProjection,
+            ShadowDrawCallback drawEntities) {
+        if (drawer == null) {
+            return false;
+        }
+        return drawer.execute21(this, bridge, gl, levelRenderer, camX, camY, camZ,
+                shadowModelView, shadowProjection, drawEntities, true);
+    }
+
+    /**
+     * Executes a Minecraft 1.21.1 shadow pass using {@code drawer}, optionally omitting the
+     * {@code translucent} ({@link ShaderGbufferBridge#STAGE_SHADOW_WATER}) layer when
+     * {@code includeTranslucent} is {@code false}.
+     */
+    public boolean execute21(
+            ShaderGbufferBridge bridge,
+            ShadowGl gl,
+            Mc21ChunkDrawer drawer,
+            Object levelRenderer,
+            double camX, double camY, double camZ,
+            float[] shadowModelView,
+            float[] shadowProjection,
+            ShadowDrawCallback drawEntities,
+            boolean includeTranslucent) {
+        if (drawer == null) {
+            return false;
+        }
+        return drawer.execute21(this, bridge, gl, levelRenderer, camX, camY, camZ,
+                shadowModelView, shadowProjection, drawEntities, includeTranslucent);
     }
 
     private void runStage(ShaderGbufferBridge bridge, int stage, ShadowDrawCallback callback) {
@@ -1485,22 +1542,24 @@ public final class ShaderShadowPassDriver {
         }
 
         /**
-         * Binds LWJGL 3 entry points from {@code loader}, attaching optional
+         * Binds LWJGL 3 core-profile entry points ({@code org.lwjgl.opengl.GL11C} through
+         * {@code GL30C}, falling back to {@code GL11} through {@code GL30}) from {@code loader}
+         * for both {@link HostAbi#MC_1_21_1} and {@link HostAbi#MC_26_1_2}, attaching optional
          * {@link ManagedGlStateSync} only when {@code mcVersion >= HostAbi.MC_26_1_2}.
          */
         public static Lwjgl3ShadowGl bind(int mcVersion, ClassLoader loader, HostDiagRing diag) {
             ClassLoader cl = loader != null ? loader : ShaderShadowPassDriver.class.getClassLoader();
-            try {
-                Class<?> gl11 = Class.forName("org.lwjgl.opengl.GL11", false, cl);
-                Class<?> gl13 = Class.forName("org.lwjgl.opengl.GL13", false, cl);
-                Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
-                Class<?> gl30 = Class.forName("org.lwjgl.opengl.GL30", false, cl);
-                ManagedGlStateSync sync = ShaderGbufferBridge.bindManagedGlStateSync(mcVersion, cl, diag);
-                return bindFromClasses(gl11, gl13, gl20, gl30, sync, diag);
-            } catch (ClassNotFoundException | LinkageError e) {
-                logInfo(diag, "SHADOW_LWJGL3_UNAVAILABLE", "LWJGL 3 OpenGL classes unavailable: " + e);
+            Class<?> gl11 = loadClassPair("org.lwjgl.opengl.GL11C", "org.lwjgl.opengl.GL11", cl);
+            Class<?> gl13 = loadClassPair("org.lwjgl.opengl.GL13C", "org.lwjgl.opengl.GL13", cl);
+            Class<?> gl20 = loadClassPair("org.lwjgl.opengl.GL20C", "org.lwjgl.opengl.GL20", cl);
+            Class<?> gl30 = loadClassPair("org.lwjgl.opengl.GL30C", "org.lwjgl.opengl.GL30", cl);
+            if (gl11 == null || gl13 == null || gl20 == null || gl30 == null) {
+                logInfo(diag, "SHADOW_LWJGL3_UNAVAILABLE",
+                        "LWJGL 3 OpenGL classes unavailable (mcVersion=" + mcVersion + ")");
                 return null;
             }
+            ManagedGlStateSync sync = ShaderGbufferBridge.bindManagedGlStateSync(mcVersion, cl, diag);
+            return bindFromClasses(gl11, gl13, gl20, gl30, sync, diag);
         }
 
         static Lwjgl3ShadowGl bindFromClasses(
@@ -2082,6 +2141,7 @@ public final class ShaderShadowPassDriver {
         public static final String MC21_RENDER_SECTION_LAYER = "renderSectionLayer";
         public static final String MC21_RENDER_SECTION_LAYER_DESC =
                 "(Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V";
+        public static final String JOML_MATRIX4F = "org.joml.Matrix4f";
 
         public static final String MC26_CHUNK_SECTIONS_TO_RENDER =
                 "net/minecraft/client/renderer/chunk/ChunkSectionsToRender";
@@ -2106,15 +2166,22 @@ public final class ShaderShadowPassDriver {
             if (raw == null) {
                 return null;
             }
-            MethodHandle adapted = raw.asType(
-                    MethodType.methodType(void.class, Object.class, int.class, double.class));
+            MethodHandle adapted = adaptHandle(
+                    raw, MethodType.methodType(void.class, Object.class, int.class, double.class),
+                    MC17_RENDER_GLOBAL + "." + MC17_RENDER_ALL_RENDER_LISTS, diag);
+            if (adapted == null) {
+                return null;
+            }
             return new Mc17ChunkDrawer(adapted, diag);
         }
 
         /**
-         * Binds Minecraft 1.21.1 {@code LevelRenderer.renderSectionLayer} and the static
+         * Binds Minecraft 1.21.1 {@code LevelRenderer.renderSectionLayer} (private instance method
+         * taking {@code (RenderType, double, double, double, Matrix4f, Matrix4f)V}), the static
          * {@code RenderType} getters {@code solid}, {@code cutoutMipped}, {@code cutout}, and
-         * {@code translucent}.
+         * {@code translucent}, and optional cached {@code org.joml.Matrix4f} constructor,
+         * {@code set(float[])}, and {@code get(float[])} {@link MethodHandle}s for zero-allocation
+         * shadow matrix submission via {@link Mc21ChunkDrawer#execute21}.
          */
         public static Mc21ChunkDrawer bind21(SymbolTable symbols, ClassLoader loader, HostDiagRing diag) {
             if (symbols == null || loader == null) {
@@ -2126,36 +2193,92 @@ public final class ShaderShadowPassDriver {
             if (raw == null) {
                 return null;
             }
+            MethodHandle adapted = adaptHandle(
+                    raw,
+                    MethodType.methodType(
+                            void.class,
+                            Object.class, Object.class,
+                            double.class, double.class, double.class,
+                            Object.class, Object.class),
+                    MC21_LEVEL_RENDERER + "." + MC21_RENDER_SECTION_LAYER,
+                    diag);
+            if (adapted == null) {
+                return null;
+            }
             String rtGetterDesc = "()L" + MC21_RENDER_TYPE + ";";
-            MethodHandle solid = bindAccessibleMethod(symbols, loader, MC21_RENDER_TYPE, "solid", rtGetterDesc, true, diag);
-            MethodHandle cutoutMipped = bindAccessibleMethod(
-                    symbols, loader, MC21_RENDER_TYPE, "cutoutMipped", rtGetterDesc, true, diag);
-            MethodHandle cutout = bindAccessibleMethod(symbols, loader, MC21_RENDER_TYPE, "cutout", rtGetterDesc, true, diag);
-            MethodHandle translucent = bindAccessibleMethod(
-                    symbols, loader, MC21_RENDER_TYPE, "translucent", rtGetterDesc, true, diag);
+            MethodHandle solid = adaptSupplier(
+                    bindAccessibleMethod(symbols, loader, MC21_RENDER_TYPE, "solid", rtGetterDesc, true, diag));
+            MethodHandle cutoutMipped = adaptSupplier(
+                    bindAccessibleMethod(symbols, loader, MC21_RENDER_TYPE, "cutoutMipped", rtGetterDesc, true, diag));
+            MethodHandle cutout = adaptSupplier(
+                    bindAccessibleMethod(symbols, loader, MC21_RENDER_TYPE, "cutout", rtGetterDesc, true, diag));
+            MethodHandle translucent = adaptSupplier(
+                    bindAccessibleMethod(symbols, loader, MC21_RENDER_TYPE, "translucent", rtGetterDesc, true, diag));
             if (solid == null && cutoutMipped == null && cutout == null && translucent == null) {
                 logWarn(diag, "SHADOW_MC21_NO_RENDERTYPES",
                         "LevelRenderer.renderSectionLayer bound but no RenderType getters resolved");
                 return null;
             }
-            MethodHandle adapted = raw.asType(MethodType.methodType(
-                    void.class,
-                    Object.class, Object.class,
-                    double.class, double.class, double.class,
-                    Object.class, Object.class));
+            Class<?> p5 = raw.type().parameterType(5);
+            Class<?> p6 = raw.type().parameterType(6);
+            Class<?> matrixType = null;
+            if (p5 == p6 && p5 != Object.class
+                    && !p5.isInterface() && !Modifier.isAbstract(p5.getModifiers())) {
+                matrixType = p5;
+            } else if (p5 == Object.class && p6 == Object.class) {
+                matrixType = loadClassOptional(JOML_MATRIX4F, loader);
+            }
+            MethodHandle matrixCtor = null;
+            MethodHandle matrixSetter = null;
+            MethodHandle matrixGetter = null;
+            if (matrixType != null) {
+                MethodHandles.Lookup pub = MethodHandles.publicLookup();
+                MethodHandle rawCtor = findConstructorOptional(pub, matrixType, MethodType.methodType(void.class));
+                MethodHandle rawSet = findVirtualOptional(
+                        pub, matrixType, "set", MethodType.methodType(matrixType, float[].class));
+                if (rawSet == null) {
+                    rawSet = findVirtualOptional(
+                            pub, matrixType, "set", MethodType.methodType(void.class, float[].class));
+                }
+                if (rawCtor != null && rawSet != null) {
+                    matrixCtor = rawCtor.asType(MethodType.methodType(Object.class));
+                    matrixSetter = rawSet.asType(MethodType.methodType(void.class, Object.class, float[].class));
+                    MethodHandle rawGet = findVirtualOptional(
+                            pub, matrixType, "get", MethodType.methodType(float[].class, float[].class));
+                    if (rawGet != null) {
+                        matrixGetter = rawGet.asType(
+                                MethodType.methodType(float[].class, Object.class, float[].class));
+                    }
+                } else {
+                    if (JOML_MATRIX4F.equals(matrixType.getName())) {
+                        logInfo(diag, "SHADOW_MC21_MATRIX_UNAVAILABLE",
+                                "org.joml.Matrix4f default constructor or set(float[]) unavailable");
+                    }
+                    matrixType = null;
+                }
+            }
             return new Mc21ChunkDrawer(
                     adapted,
-                    adaptSupplier(solid),
-                    adaptSupplier(cutoutMipped),
-                    adaptSupplier(cutout),
-                    adaptSupplier(translucent),
+                    solid,
+                    cutoutMipped,
+                    cutout,
+                    translucent,
+                    matrixType,
+                    matrixCtor,
+                    matrixSetter,
+                    matrixGetter,
                     diag);
         }
 
         /**
-         * Binds Minecraft 26.1.2 {@code ChunkSectionsToRender.renderGroup} and resolves the
+         * Binds Minecraft 26.1.2 {@code ChunkSectionsToRender.renderGroup} (which opens a Blaze3D
+         * {@code RenderPass} against {@code group.outputTarget()} and submits
+         * {@code drawMultipleIndexed} using {@code DynamicUniforms$ChunkSectionInfo} baked by
+         * {@code LevelRenderer.prepareChunkRenders(Matrix4fc)}) and resolves the
          * {@code ChunkSectionLayerGroup} enum constants ({@code OPAQUE}, {@code TRANSLUCENT},
-         * optional {@code CUTOUT}, optional {@code TRIPWIRE}).
+         * optional {@code CUTOUT}, optional {@code TRIPWIRE}). On vanilla 26.1.2,
+         * {@code ChunkSectionLayerGroup} defines {@code OPAQUE} ({@code SOLID} + {@code CUTOUT})
+         * and {@code TRANSLUCENT} ({@code TRANSLUCENT}).
          */
         public static Mc26ChunkDrawer bind26(SymbolTable symbols, ClassLoader loader, HostDiagRing diag) {
             if (symbols == null || loader == null) {
@@ -2190,13 +2313,35 @@ public final class ShaderShadowPassDriver {
                         "ChunkSectionLayerGroup enum constants OPAQUE/CUTOUT/TRANSLUCENT not found");
                 return null;
             }
-            MethodHandle adapted = raw.asType(
-                    MethodType.methodType(void.class, Object.class, Object.class, Object.class));
+            MethodHandle adapted = adaptHandle(
+                    raw, MethodType.methodType(void.class, Object.class, Object.class, Object.class),
+                    MC26_CHUNK_SECTIONS_TO_RENDER + "." + MC26_RENDER_GROUP, diag);
+            if (adapted == null) {
+                return null;
+            }
             return new Mc26ChunkDrawer(adapted, opaque, cutout, translucent, tripwire, diag);
         }
 
         private static MethodHandle adaptSupplier(MethodHandle mh) {
-            return mh != null ? mh.asType(MethodType.methodType(Object.class)) : null;
+            if (mh == null) {
+                return null;
+            }
+            try {
+                return mh.asType(MethodType.methodType(Object.class));
+            } catch (WrongMethodTypeException e) {
+                return null;
+            }
+        }
+
+        private static MethodHandle adaptHandle(
+                MethodHandle raw, MethodType target, String label, HostDiagRing diag) {
+            try {
+                return raw.asType(target);
+            } catch (WrongMethodTypeException e) {
+                logInfo(diag, "SHADOW_METHOD_BIND_FAIL",
+                        "Incompatible descriptor adapting " + label + " (" + raw.type() + " -> " + target + "): " + e);
+                return null;
+            }
         }
 
         private static Object findEnumByName(Object[] constants, String name) {
@@ -2236,11 +2381,15 @@ public final class ShaderShadowPassDriver {
                 String obfDesc = entry.desc().isEmpty() ? desc : entry.desc();
                 try {
                     Class<?> cls = Class.forName(obfOwner.replace('/', '.'), false, loader);
-                    Class<?>[] params = MethodType.fromMethodDescriptorString(obfDesc, loader).parameterArray();
+                    MethodType expectedType = MethodType.fromMethodDescriptorString(obfDesc, loader);
+                    Class<?>[] params = expectedType.parameterArray();
                     Method m = findDeclaredMethodHierarchy(cls, obfName, params);
-                    if (m == null) {
+                    if (m == null
+                            || Modifier.isStatic(m.getModifiers()) != isStatic
+                            || m.getReturnType() != expectedType.returnType()) {
                         logInfo(diag, "SHADOW_METHOD_MISSING",
-                                "Shadow method not found " + obfOwner + "." + obfName + obfDesc + ": " + firstErr);
+                                "Shadow method not found or mismatched " + obfOwner + "." + obfName + obfDesc
+                                        + ": " + firstErr);
                         return null;
                     }
                     m.setAccessible(true);
@@ -2467,6 +2616,7 @@ public final class ShaderShadowPassDriver {
             try {
                 renderAllRenderLists.invokeExact(renderGlobal, pass, partialTick);
             } catch (Throwable t) {
+                primary = t;
                 primary = wrapInvokeFailure(diag, "MC17.renderAllRenderLists", t);
                 throw rethrowUnchecked(primary);
             } finally {
@@ -2538,8 +2688,16 @@ public final class ShaderShadowPassDriver {
         private final MethodHandle cutoutMippedGetter;
         private final MethodHandle cutoutGetter;
         private final MethodHandle translucentGetter;
+        private final Class<?> matrixType;
+        private final MethodHandle matrixCtor;
+        private final MethodHandle matrixSetter;
+        private final MethodHandle matrixGetter;
         private final HostDiagRing diag;
         private final int[] interceptScope = new int[4];
+        private final float[] shadowMvScratch = new float[16];
+        private final float[] shadowProjScratch = new float[16];
+        private final float[] probeMvScratch = new float[16];
+        private final float[] probeProjScratch = new float[16];
 
         private Object solidLayer;
         private Object cutoutMippedLayer;
@@ -2547,13 +2705,22 @@ public final class ShaderShadowPassDriver {
         private Object translucentLayer;
         private boolean layersResolved;
 
+        // Reused org.joml.Matrix4f instances (allocated at most once per drawer for zero per-frame allocation).
+        private Object reusableModelViewMatrix;
+        private Object reusableProjectionMatrix;
+
         private Object activeLevelRenderer;
         private Object activeFrustumMatrix;
         private Object activeProjectionMatrix;
+        private Object resolvedFrustumMatrix;
+        private Object resolvedProjectionMatrix;
         private double activeCamX;
         private double activeCamY;
         private double activeCamZ;
         private boolean activeUseExplicitCam;
+        private boolean activeUseShadowArrays;
+        private boolean activeHasExplicitMvArray;
+        private boolean activeHasExplicitProjArray;
         private ShaderGbufferBridge activeBridge;
         private ShadowGl activeGl;
         private int activeShadowFbo;
@@ -2563,31 +2730,50 @@ public final class ShaderShadowPassDriver {
         private final ShadowDrawCallback reusableOpaque = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
                 activeStage = ShaderGbufferBridge.STAGE_SHADOW_SOLID;
-                drawOpaque(activeLevelRenderer,
-                        activeUseExplicitCam ? activeCamX : camera.cameraX(),
-                        activeUseExplicitCam ? activeCamY : camera.cameraY(),
-                        activeUseExplicitCam ? activeCamZ : camera.cameraZ(),
-                        activeFrustumMatrix, activeProjectionMatrix);
+                ensureLayersResolved();
+                if (solidLayer == null) {
+                    return;
+                }
+                resolveLayerMatrices(camera);
+                double cx = activeUseExplicitCam ? activeCamX : camera.cameraX();
+                double cy = activeUseExplicitCam ? activeCamY : camera.cameraY();
+                double cz = activeUseExplicitCam ? activeCamZ : camera.cameraZ();
+                drawLayer(activeLevelRenderer, solidLayer, cx, cy, cz,
+                        resolvedFrustumMatrix, resolvedProjectionMatrix);
             }
         };
         private final ShadowDrawCallback reusableCutout = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
                 activeStage = ShaderGbufferBridge.STAGE_SHADOW_CUTOUT;
-                drawCutout(activeLevelRenderer,
-                        activeUseExplicitCam ? activeCamX : camera.cameraX(),
-                        activeUseExplicitCam ? activeCamY : camera.cameraY(),
-                        activeUseExplicitCam ? activeCamZ : camera.cameraZ(),
-                        activeFrustumMatrix, activeProjectionMatrix);
+                ensureLayersResolved();
+                double cx = activeUseExplicitCam ? activeCamX : camera.cameraX();
+                double cy = activeUseExplicitCam ? activeCamY : camera.cameraY();
+                double cz = activeUseExplicitCam ? activeCamZ : camera.cameraZ();
+                if (cutoutMippedLayer != null) {
+                    resolveLayerMatrices(camera);
+                    drawLayer(activeLevelRenderer, cutoutMippedLayer, cx, cy, cz,
+                            resolvedFrustumMatrix, resolvedProjectionMatrix);
+                }
+                if (cutoutLayer != null) {
+                    resolveLayerMatrices(camera);
+                    drawLayer(activeLevelRenderer, cutoutLayer, cx, cy, cz,
+                            resolvedFrustumMatrix, resolvedProjectionMatrix);
+                }
             }
         };
         private final ShadowDrawCallback reusableWater = new ShadowDrawCallback() {
             @Override public void draw(ShadowCamera camera) {
                 activeStage = ShaderGbufferBridge.STAGE_SHADOW_WATER;
-                drawWater(activeLevelRenderer,
-                        activeUseExplicitCam ? activeCamX : camera.cameraX(),
-                        activeUseExplicitCam ? activeCamY : camera.cameraY(),
-                        activeUseExplicitCam ? activeCamZ : camera.cameraZ(),
-                        activeFrustumMatrix, activeProjectionMatrix);
+                ensureLayersResolved();
+                if (translucentLayer == null) {
+                    return;
+                }
+                resolveLayerMatrices(camera);
+                double cx = activeUseExplicitCam ? activeCamX : camera.cameraX();
+                double cy = activeUseExplicitCam ? activeCamY : camera.cameraY();
+                double cz = activeUseExplicitCam ? activeCamZ : camera.cameraZ();
+                drawLayer(activeLevelRenderer, translucentLayer, cx, cy, cz,
+                        resolvedFrustumMatrix, resolvedProjectionMatrix);
             }
         };
 
@@ -2598,23 +2784,142 @@ public final class ShaderShadowPassDriver {
                 MethodHandle cutoutGetter,
                 MethodHandle translucentGetter,
                 HostDiagRing diag) {
+            this(renderSectionLayer, solidGetter, cutoutMippedGetter, cutoutGetter, translucentGetter,
+                    null, null, null, null, diag);
+        }
+
+        Mc21ChunkDrawer(
+                MethodHandle renderSectionLayer,
+                MethodHandle solidGetter,
+                MethodHandle cutoutMippedGetter,
+                MethodHandle cutoutGetter,
+                MethodHandle translucentGetter,
+                Class<?> matrixType,
+                MethodHandle matrixCtor,
+                MethodHandle matrixSetter,
+                MethodHandle matrixGetter,
+                HostDiagRing diag) {
             this.renderSectionLayer = renderSectionLayer;
             this.solidGetter = solidGetter;
             this.cutoutMippedGetter = cutoutMippedGetter;
             this.cutoutGetter = cutoutGetter;
             this.translucentGetter = translucentGetter;
+            this.matrixType = matrixType;
+            this.matrixCtor = matrixCtor;
+            this.matrixSetter = matrixSetter;
+            this.matrixGetter = matrixGetter;
             this.diag = diag;
+        }
+
+        /**
+         * Returns {@code true} when cached {@code Matrix4f} constructor and {@code set(float[])}
+         * handles are available for {@link #execute21} and zero-allocation shadow matrix updates.
+         */
+        public boolean hasMatrixSetter() {
+            return matrixCtor != null && matrixSetter != null;
         }
 
         private void ensureLayersResolved() {
             if (layersResolved) {
                 return;
             }
-            layersResolved = true;
             solidLayer = invokeGetter(solidGetter, "RenderType.solid");
             cutoutMippedLayer = invokeGetter(cutoutMippedGetter, "RenderType.cutoutMipped");
             cutoutLayer = invokeGetter(cutoutGetter, "RenderType.cutout");
             translucentLayer = invokeGetter(translucentGetter, "RenderType.translucent");
+            layersResolved = true;
+        }
+
+        private void ensureReusableMatrices() {
+            if (reusableModelViewMatrix != null && reusableProjectionMatrix != null) {
+                return;
+            }
+            try {
+                Object mv = matrixCtor.invokeExact();
+                Object pr = matrixCtor.invokeExact();
+                this.reusableModelViewMatrix = mv;
+                this.reusableProjectionMatrix = pr;
+            } catch (Throwable t) {
+                throw wrapInvokeFailure(diag, "MC21.Matrix4f.<init>", t);
+            }
+        }
+
+        private void populateReusableMatrix(Object target, float[] values, String label) {
+            try {
+                matrixSetter.invokeExact(target, values);
+            } catch (Throwable t) {
+                throw wrapInvokeFailure(diag, label, t);
+            }
+        }
+
+        private boolean matchesMatrix(Object mat, float[] scratch, float[] expected) {
+            if (matrixGetter == null || mat == null || expected == null || expected.length < 16) {
+                return false;
+            }
+            try {
+                float[] out = (float[]) matrixGetter.invokeExact(mat, scratch);
+                if (out == null) {
+                    return false;
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logWarn(diag, "SHADOW_MC21_MATRIX_READ_FAIL", "Matrix4f.get(float[]) failed: " + t);
+                return false;
+            }
+            for (int i = 0; i < 16; i++) {
+                if (!(Math.abs(scratch[i] - expected[i]) <= 1.0e-6f)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void resolveLayerMatrices(ShadowCamera camera) {
+            if (activeUseShadowArrays) {
+                ensureReusableMatrices();
+                if (!activeHasExplicitMvArray && camera != null) {
+                    camera.copyViewMatrix(shadowMvScratch);
+                }
+                if (!activeHasExplicitProjArray && camera != null) {
+                    camera.copyProjectionMatrix(shadowProjScratch);
+                }
+                populateReusableMatrix(reusableModelViewMatrix, shadowMvScratch, "MC21.Matrix4f.setModelView");
+                populateReusableMatrix(reusableProjectionMatrix, shadowProjScratch, "MC21.Matrix4f.setProjection");
+                resolvedFrustumMatrix = reusableModelViewMatrix;
+                resolvedProjectionMatrix = reusableProjectionMatrix;
+                return;
+            }
+            Object mv = activeFrustumMatrix;
+            Object pr = activeProjectionMatrix;
+            if (hasMatrixSetter() && camera != null && camera.isValid()) {
+                boolean replaceBoth = false;
+                if (mv != null && pr != null && matrixGetter != null && activeBridge != null
+                        && matrixType != null && matrixType.isInstance(mv) && matrixType.isInstance(pr)) {
+                    ShaderFrameUniforms u = activeBridge.getUniforms();
+                    replaceBoth = u != null && u.hasPopulatedMatrices()
+                            && matchesMatrix(mv, probeMvScratch, u.gbufferModelView)
+                            && matchesMatrix(pr, probeProjScratch, u.gbufferProjection);
+                }
+                if (replaceBoth || mv == null || pr == null) {
+                    ensureReusableMatrices();
+                    if (replaceBoth || mv == null) {
+                        camera.copyViewMatrix(shadowMvScratch);
+                        populateReusableMatrix(
+                                reusableModelViewMatrix, shadowMvScratch, "MC21.Matrix4f.setModelView");
+                        mv = reusableModelViewMatrix;
+                    }
+                    if (replaceBoth || pr == null) {
+                        camera.copyProjectionMatrix(shadowProjScratch);
+                        populateReusableMatrix(
+                                reusableProjectionMatrix, shadowProjScratch, "MC21.Matrix4f.setProjection");
+                        pr = reusableProjectionMatrix;
+                    }
+                }
+            }
+            resolvedFrustumMatrix = mv;
+            resolvedProjectionMatrix = pr;
         }
 
         private Object invokeGetter(MethodHandle getter, String label) {
@@ -2687,6 +2992,7 @@ public final class ShaderShadowPassDriver {
                 renderSectionLayer.invokeExact(
                         levelRenderer, renderType, camX, camY, camZ, frustumMatrix, projectionMatrix);
             } catch (Throwable t) {
+                primary = t;
                 primary = wrapInvokeFailure(diag, "MC21.renderSectionLayer", t);
                 throw rethrowUnchecked(primary);
             } finally {
@@ -2763,7 +3069,7 @@ public final class ShaderShadowPassDriver {
                 Object projectionMatrix,
                 ShadowDrawCallback drawEntities) {
             return executeInternal(driver, bridge, gl, levelRenderer, 0.0, 0.0, 0.0, false,
-                    frustumMatrix, projectionMatrix, drawEntities);
+                    frustumMatrix, projectionMatrix, false, null, null, drawEntities, true);
         }
 
         /** Executes a shadow pass using reusable callbacks and explicit camera coordinates. */
@@ -2777,7 +3083,64 @@ public final class ShaderShadowPassDriver {
                 Object projectionMatrix,
                 ShadowDrawCallback drawEntities) {
             return executeInternal(driver, bridge, gl, levelRenderer, camX, camY, camZ, true,
-                    frustumMatrix, projectionMatrix, drawEntities);
+                    frustumMatrix, projectionMatrix, false, null, null, drawEntities, true);
+        }
+
+        /**
+         * Executes a 1.21.1 shadow pass ({@code solid}, {@code cutoutMipped}, {@code cutout},
+         * optional entities, and {@code translucent} after the {@code shadowtex0 -> shadowtex1}
+         * copy) using column-major 4x4 {@code shadowModelView} and {@code shadowProjection} arrays
+         * written into two reused {@code org.joml.Matrix4f} instances via cached
+         * {@link MethodHandle}s (zero per-frame allocations). Passing {@code null} for either
+         * matrix reads the corresponding matrix computed on {@link ShadowCamera}. Returns
+         * {@code false} without invoking GL when {@link #hasMatrixSetter()} is {@code false} or
+         * the pass is bypassed.
+         */
+        public boolean execute21(
+                ShaderShadowPassDriver driver,
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                Object levelRenderer,
+                double camX, double camY, double camZ,
+                float[] shadowModelView,
+                float[] shadowProjection,
+                ShadowDrawCallback drawEntities) {
+            return execute21(driver, bridge, gl, levelRenderer, camX, camY, camZ,
+                    shadowModelView, shadowProjection, drawEntities, true);
+        }
+
+        /**
+         * Executes a 1.21.1 shadow pass using reused {@code org.joml.Matrix4f} instances populated
+         * from {@code shadowModelView} and {@code shadowProjection}. When
+         * {@code includeTranslucent} is {@code false}, only {@code solid}, {@code cutoutMipped},
+         * and {@code cutout} (plus optional {@code drawEntities}) are submitted.
+         */
+        public boolean execute21(
+                ShaderShadowPassDriver driver,
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                Object levelRenderer,
+                double camX, double camY, double camZ,
+                float[] shadowModelView,
+                float[] shadowProjection,
+                ShadowDrawCallback drawEntities,
+                boolean includeTranslucent) {
+            if (shadowModelView != null && shadowModelView.length < 16) {
+                throw new IllegalArgumentException("shadowModelView must have length >= 16");
+            }
+            if (shadowProjection != null && shadowProjection.length < 16) {
+                throw new IllegalArgumentException("shadowProjection must have length >= 16");
+            }
+            if (driver == null || levelRenderer == null) {
+                return false;
+            }
+            if (!hasMatrixSetter()) {
+                logWarn(diag, "SHADOW_MC21_MATRIX_UNAVAILABLE",
+                        "execute21 skipped: cached Matrix4f constructor/set(float[]) unavailable");
+                return false;
+            }
+            return executeInternal(driver, bridge, gl, levelRenderer, camX, camY, camZ, true,
+                    null, null, true, shadowModelView, shadowProjection, drawEntities, includeTranslucent);
         }
 
         private boolean executeInternal(
@@ -2789,8 +3152,16 @@ public final class ShaderShadowPassDriver {
                 boolean useExplicitCam,
                 Object frustumMatrix,
                 Object projectionMatrix,
-                ShadowDrawCallback drawEntities) {
+                boolean useShadowArrays,
+                float[] shadowModelView,
+                float[] shadowProjection,
+                ShadowDrawCallback drawEntities,
+                boolean includeTranslucent) {
             if (driver == null || levelRenderer == null) {
+                return false;
+            }
+            if (driver.isInShadowPass()) {
+                logWarn(diag, "SHADOW_PASS_REENTRANT", "Mc21ChunkDrawer.execute ignored re-entrant invocation");
                 return false;
             }
             this.activeLevelRenderer = levelRenderer;
@@ -2800,19 +3171,45 @@ public final class ShaderShadowPassDriver {
             this.activeUseExplicitCam = useExplicitCam;
             this.activeFrustumMatrix = frustumMatrix;
             this.activeProjectionMatrix = projectionMatrix;
+            this.resolvedFrustumMatrix = null;
+            this.resolvedProjectionMatrix = null;
+            this.activeUseShadowArrays = useShadowArrays;
+            this.activeHasExplicitMvArray = false;
+            this.activeHasExplicitProjArray = false;
+            if (useShadowArrays) {
+                if (shadowModelView != null) {
+                    System.arraycopy(shadowModelView, 0, shadowMvScratch, 0, 16);
+                    this.activeHasExplicitMvArray = true;
+                }
+                if (shadowProjection != null) {
+                    System.arraycopy(shadowProjection, 0, shadowProjScratch, 0, 16);
+                    this.activeHasExplicitProjArray = true;
+                }
+            }
             this.activeBridge = bridge;
             this.activeGl = gl;
             this.activeShadowFbo = driver.activeShadowFbo();
             this.activeShadowRes = driver.activeShadowResolution();
             this.activeStage = ShaderGbufferBridge.STAGE_SHADOW;
             try {
-                return driver.executeShadowPass(
-                        bridge, gl, reusableOpaque, reusableCutout, drawEntities, reusableWater);
+                ShadowDrawCallback opaqueCb = solidGetter != null ? reusableOpaque : null;
+                ShadowDrawCallback cutoutCb = (cutoutMippedGetter != null || cutoutGetter != null)
+                        ? reusableCutout
+                        : null;
+                ShadowDrawCallback waterCb = (includeTranslucent && translucentGetter != null)
+                        ? reusableWater
+                        : null;
+                return driver.executeShadowPass(bridge, gl, opaqueCb, cutoutCb, drawEntities, waterCb);
             } finally {
                 this.activeLevelRenderer = null;
                 this.activeFrustumMatrix = null;
                 this.activeProjectionMatrix = null;
+                this.resolvedFrustumMatrix = null;
+                this.resolvedProjectionMatrix = null;
                 this.activeUseExplicitCam = false;
+                this.activeUseShadowArrays = false;
+                this.activeHasExplicitMvArray = false;
+                this.activeHasExplicitProjArray = false;
                 this.activeBridge = null;
                 this.activeGl = null;
                 this.activeShadowFbo = 0;
@@ -2934,6 +3331,7 @@ public final class ShaderShadowPassDriver {
             try {
                 renderGroup.invokeExact(sectionsToRender, group, sampler);
             } catch (Throwable t) {
+                primary = t;
                 primary = wrapInvokeFailure(diag, "MC26.renderGroup", t);
                 throw rethrowUnchecked(primary);
             } finally {
@@ -3201,6 +3599,29 @@ public final class ShaderShadowPassDriver {
         try {
             return Class.forName(name, false, loader);
         } catch (ClassNotFoundException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static Class<?> loadClassPair(String primary, String fallback, ClassLoader loader) {
+        Class<?> cls = loadClassOptional(primary, loader);
+        return cls != null ? cls : loadClassOptional(fallback, loader);
+    }
+
+    private static MethodHandle findConstructorOptional(
+            MethodHandles.Lookup lookup, Class<?> owner, MethodType type) {
+        try {
+            return lookup.findConstructor(owner, type);
+        } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static MethodHandle findVirtualOptional(
+            MethodHandles.Lookup lookup, Class<?> owner, String name, MethodType type) {
+        try {
+            return lookup.findVirtual(owner, name, type);
+        } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
             return null;
         }
     }
