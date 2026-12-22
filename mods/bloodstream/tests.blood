@@ -381,7 +381,7 @@ test "SimHost B drawer lifecycle, pack click, 120ms hover-dwell preview, and Esc
     marrow.sim_close(move sim)
 }
 
-test "SimHost Knobs, FX, and Mods tabs drive state and delegate to probe" {
+test "SimHost Knobs, FX, and Mods tabs drive state without an embedded inspector" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.viewport_w = 1280i32
@@ -444,13 +444,13 @@ test "SimHost Knobs, FX, and Mods tabs drive state and delegate to probe" {
     assert !tree_has(sim, "bloodstream.pack.off")
     assert tree_has(sim, "bloodstream.pack.pastel-shaders")
 
-    // Switch to Mods tab and confirm probe.render_mods_tab emits nodes.
+    // Switch to Mods tab and confirm standalone summary and empty-state nodes render.
     marrow.sim_advance_frame(sim)
     marrow.sim_click(sim, "bloodstream.tab.mods")
     provide { marrow.SimHost(sim) } { on_hud(mut st) }
     assert st.tab == DrawerTab.Mods
-    assert tree_has(sim, "probe.summary")
-    assert tree_has(sim, "probe.mod.vitals.id")
+    assert tree_label(sim, "bloodstream.mods.summary") == "1 mod loaded"
+    assert tree_label(sim, "bloodstream.mods.empty") == "No mod inspector embedded"
 
     marrow.sim_close(move sim)
 }
@@ -648,13 +648,15 @@ test "on_hud_ui renders full recessed well and returns Mods content rect" {
     assert ctx_label(ctx, "mod:bloodstream/bloodstream.packs.empty") == "No matching presets"
     assert ctx_label(ctx, "mod:bloodstream/bloodstream.packs.status") == "0 presets · stylized"
     st.search = ""
-    // Switching to Mods tab renders probe inspector directly into ctx.
+    // Switching to Mods tab renders standalone summary and empty state directly into ctx.
     st.tab = DrawerTab.Mods
     ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
     ui.set_owner_mod(mut ctx, "bloodstream")
     let area1: Option<marrow.Rect> = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
     assert area1 is .None
-    assert ui.find_node_bounds(ctx, "mod:bloodstream/probe.summary") is .Some(_)
+    assert ctx_label(ctx, "mod:bloodstream/bloodstream.mods.summary") == "0 mods loaded"
+    assert ctx_label(ctx, "mod:bloodstream/bloodstream.mods.empty") == "No mod inspector embedded"
+    assert ui.find_node_bounds(ctx, "mod:bloodstream/bloodstream.mods.summary") is .Some(_)
     marrow.sim_close(move sim)
 }
 
@@ -4922,4 +4924,32 @@ test "apply_host_zip_config directly rejects raw ASCII control bytes before trim
     assert st.active_zip_pack == .Some(1u32) && st.committed_zip_pack == .Some(1u32)
     assert apply_host_zip_config(mut st, "")
     assert st.active_zip_pack.is_none() && st.committed_zip_pack.is_none()
+}
+
+test "bs_flush_host_logs drains pending logs without tick side effects" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let st: BloodstreamState = BloodstreamState.new()
+    sim_v2_set_cfg(sim, "bloodstream.pack", "2")
+
+    // Empty queue is a no-op and does not trigger boot scan or host config sync.
+    provide { marrow.SimHost(sim) } { bs_flush_host_logs(mut st) }
+    assert sim_v2_take_log_msgs(sim).len() == 0u64
+    assert !st.did_boot_scan
+    assert st.active_pack == 0u32
+
+    // Queued entries drain once and leave host config and drawer state untouched.
+    bs_as_push_log(mut st, BS_AS_LOG_INFO, "bloodstream: activated zip pack 'demo'")
+    provide { marrow.SimHost(sim) } { bs_flush_host_logs(mut st) }
+    let flushed: Vec<str> = sim_v2_take_log_msgs(sim)
+    assert flushed.len() == 1u64
+    assert flushed[0u64] == "bloodstream: activated zip pack 'demo'"
+    assert st.pending_logs.len() == 0u64
+    assert !st.did_boot_scan
+    assert st.active_pack == 0u32
+    assert !st.drawer_open
+
+    // A second flush after draining emits nothing.
+    provide { marrow.SimHost(sim) } { bs_flush_host_logs(mut st) }
+    assert sim_v2_take_log_msgs(sim).len() == 0u64
 }

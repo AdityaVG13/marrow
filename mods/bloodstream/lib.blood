@@ -64,7 +64,7 @@ pub enum DrawerTab {
     Knobs
     /// Feature toggles, hover sweep toggle, and transition style/speed controls.
     Fx
-    /// Embedded `probe` live mod inspector, capability firewall, and hot-reload list.
+    /// Loaded-mod summary and empty state when no separate inspector is embedded.
     Mods
 }
 
@@ -126,8 +126,6 @@ pub struct BloodstreamState {
     pub prog_trans: u32
     /// `true` once all five Tier A OpenGL shader programs have compiled cleanly.
     pub programs_ready: bool
-    /// Embedded `probe` state driving the `Mods` tab of the `B` drawer.
-    pub probe_state: probe.ProbeState
     /// Pre-allocated `1,792`-byte `std140` `BloodUbo` staging buffer (zero-alloc packing).
     pub ubo_buf: [u8; 1792]
     /// `true` when persistent settings have changed since the last config flush.
@@ -221,7 +219,6 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         prog_final: 0u32,
         prog_trans: 0u32,
         programs_ready: false,
-        probe_state: probe.ProbeState.new(),
         ubo_buf: [0u8; 1792],
         dirty_config: false,
         splash_done: false,
@@ -1778,6 +1775,13 @@ priv fn bs_as_flush_host_logs(mut st: BloodstreamState) needs { marrow.Host } {
     }
 }
 
+/// Synchronizes pending state-change log entries and drains `st.pending_logs`
+/// to `marrow.Host.log` without reading host config, scheduling scans, or
+/// advancing transitions.
+pub fn bs_flush_host_logs(mut st: BloodstreamState) needs { marrow.Host } {
+    bs_as_flush_host_logs(mut st)
+}
+
 priv fn bs_as_flush_core_logs(mut st: BloodstreamState) needs { marrow.Core } {
     bs_as_sync_state_logs(mut st)
     if st.pending_logs.len() == 0u64 {
@@ -3125,6 +3129,16 @@ priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marro
     }
 }
 
+priv fn render_mods_tab(area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+    if !bs_rect_is_finite(area) {
+        return
+    }
+    let count: u32 = marrow.Host.mod_count()
+    let summary: str = if count == 1u32 { "1 mod loaded" } else { "${count} mods loaded" }
+    marrow.Ui.text("bloodstream.mods.summary", summary, area.x, area.y + 4.0f32, ui.COLOR_TEXT_SEC)
+    marrow.Ui.text("bloodstream.mods.empty", "No mod inspector embedded", area.x, area.y + 26.0f32, ui.COLOR_TEXT_MUTED)
+}
+
 /// Renders the unified right-docked `B` drawer (`Packs` · `Knobs` ·
 /// `FX` · `Mods`) via `marrow.Ui` while `st.drawer_open` is `true`.
 pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.Gpu } {
@@ -3182,7 +3196,7 @@ pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.G
         DrawerTab.Packs => render_packs_tab(mut st, content_area),
         DrawerTab.Knobs => render_knobs_tab(mut st, content_area),
         DrawerTab.Fx => render_fx_tab(mut st, content_area),
-        DrawerTab.Mods => probe.render_mods_tab(mut st.probe_state, content_area),
+        DrawerTab.Mods => render_mods_tab(content_area),
     }
     bs_as_flush_host_logs(mut st)
 }
@@ -3671,10 +3685,40 @@ priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: 
     }
 }
 
+priv fn render_mods_tab_ui(mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+    if !bs_rect_is_finite(area) {
+        return
+    }
+    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let x: f32 = std.f32.floor(area.x)
+    let y: f32 = std.f32.floor(area.y + s)
+    let w: f32 = if area.w > 0.0f32 { std.f32.floor(area.w) } else { 0.0f32 }
+    let h: f32 = if area.h > s { std.f32.floor(area.h - s) } else { 0.0f32 }
+    let count: u32 = marrow.Host.mod_count()
+    let summary_full: str = if count == 1u32 { "1 mod loaded" } else { "${count} mods loaded" }
+    let summary_h: f32 = 11.0f32 * s
+    let summary_w: f32 = if w > s * 2.0f32 { w - s * 2.0f32 } else { 0.0f32 }
+    let summary_shown: str = ui.truncate_text(summary_full, summary_w, s)
+    ui.draw_text_shadow(mut ctx, summary_shown, x + s, y, s, 0xA8B0BEFFu32)
+    ui.record_text_node(mut ctx, "bloodstream.mods.summary", summary_full, marrow.rect(x, y, w, summary_h))
+
+    let well_y: f32 = y + summary_h + s * 3.0f32
+    let well_h: f32 = if y + h > well_y + 24.0f32 * s { y + h - well_y } else { 24.0f32 * s }
+    ui.inset_well(mut ctx, marrow.rect(x, well_y, w, well_h))
+
+    let inner_x: f32 = x + s * 4.0f32
+    let inner_y: f32 = well_y + s * 5.0f32
+    let inner_w: f32 = if w > s * 8.0f32 { w - s * 8.0f32 } else { 0.0f32 }
+    let empty_full: str = "No mod inspector embedded"
+    let empty_shown: str = ui.truncate_text(empty_full, inner_w, s)
+    ui.draw_text_shadow(mut ctx, empty_shown, inner_x, inner_y, s, 0x7A808EFFu32)
+    ui.record_text_node(mut ctx, "bloodstream.mods.empty", empty_full, marrow.rect(inner_x, inner_y, inner_w, ui.FONT_LINE_H * s))
+}
+
 /// Renders the Minecraft-native right-docked `B` drawer directly onto `ui.UiContext`
 /// with a beveled 9-slice panel, physically fused beveled tabs, EditBox search with
 /// placeholder, single recessed pack well with borderless rows, and chunky scrollbar.
-/// Renders the embedded `Mods` tab directly via `probe.render_mods_tab_ui` and
+/// Renders the `Mods` tab summary and empty state directly onto `ui.UiContext` and
 /// returns `None` (reserved for external `marrow.Ui` fallback callers).
 pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marrow.Rect> needs { marrow.Host, marrow.Gpu } {
     if !st.drawer_open || host_hud_suppressed() {
@@ -3812,7 +3856,7 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
         DrawerTab.Packs => render_packs_tab_ui(mut st, mut ctx, content_area),
         DrawerTab.Knobs => render_knobs_tab_ui(mut st, mut ctx, content_area),
         DrawerTab.Fx => render_fx_tab_ui(mut st, mut ctx, content_area),
-        DrawerTab.Mods => probe.render_mods_tab_ui(mut st.probe_state, mut ctx, content_area),
+        DrawerTab.Mods => render_mods_tab_ui(mut ctx, content_area),
     }
     ui.pop_layer(mut ctx)
     bs_as_flush_host_logs(mut st)
