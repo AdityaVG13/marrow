@@ -222,7 +222,7 @@ export function DemoStage({ demo }: { demo: DemoSpec }) {
           {isPending ? (
             <PendingSlot kind={demo.kind} label={label} />
           ) : demo.kind === "video" ? (
-            <video src={mediaSrc} poster={demo.poster} width={1280} height={720} controls playsInline muted={muted} loop preload="metadata" />
+            <video src={mediaSrc} poster={demo.poster} width={1280} height={720} controls playsInline muted loop preload="metadata" />
           ) : (
             <img src={mediaSrc} alt={demo.alt ?? label} width={1280} height={720} loading="lazy" />
           )}

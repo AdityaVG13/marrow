@@ -1,0 +1,786 @@
+namespace enderio
+
+// Zero-allocation 4-in-1 conduit bundle 3D `MeshInstance` emission (with Yeta
+// Wrench layer masking, 16-dye connector plates, and opaque/transparent facade
+// visibility) and Staff of Travelling angle-based anchor lock / blink solver.
+//
+// `mods/enderio/package.blood` does not depend on `gpu`, so exact 64-byte
+// little-endian `MeshInstance` records (`wire.MESH_INSTANCE_BYTES`, matching
+// `gpu.write_mesh_instance_rel_le` and `marrow.MeshInstance`) are packed
+// directly via `wire`. All private items use the `ebr_` / `EBR_` prefix.
+
+/// Exact serialized byte stride of one packed `MeshInstance` record (`64 B`).
+pub const BUNDLE_INSTANCE_BYTES: u64 = wire.MESH_INSTANCE_BYTES
+
+/// Worst-case number of `MeshInstance` records emitted for a single bundle
+/// (`8` cores + `48` arms + `48` connector plates + `1` transparent facade shell).
+pub const BUNDLE_MAX_INSTANCES: u32 = 105u32
+
+/// First `MeshInstance.meta[3]` part tag reserved for face connector plates
+/// (`128 + cond_type * 6 + face`, disjoint from cores `0..7`, arms `8..55`,
+/// and `FACADE_SHAPE_TAG = 64`).
+pub const BUNDLE_PLATE_TAG_BASE: u16 = 128u16
+
+/// Sentinel part tag returned when `connector_plate_tag` receives out-of-range indices.
+pub const BUNDLE_TAG_INVALID: u16 = 0xFFFFu16
+
+/// Alpha byte (`0..255`) applied to translucent `FACADE_FLAG_TRANSPARENT` shells.
+pub const BUNDLE_FACADE_ALPHA_TRANSPARENT: u8 = 0x55u8
+
+/// Default Staff of Travelling aim-cone half-angle in degrees (`10.0 deg`).
+pub const STAFF_DEFAULT_CONE_DEG: f64 = 10.0f64
+
+/// Cosine of `STAFF_DEFAULT_CONE_DEG` (`cos(10 deg)`).
+pub const STAFF_DEFAULT_CONE_COS: f64 = 0.984807753012208f64
+
+priv const EBR_DEG_TO_RAD: f64 = std.f64.PI / 180.0f64
+priv const EBR_DIST_EPS_SQ: f64 = 1.0e-12f64
+priv const EBR_COS_TIE_EPS: f64 = 1.0e-12f64
+priv const EBR_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+priv const EBR_PLATE_THICKNESS_PX: f32 = 0.75f32
+priv const EBR_PLATE_U_PAD_PX: f32 = 0.125f32
+priv const EBR_PLATE_V_PAD_PX: f32 = 0.25f32
+priv const EBR_DEFAULT_LIGHT: u8 = 240u8
+priv const EBR_DEFAULT_AO: u8 = 255u8
+priv const EBR_EMISSIVE_ENERGY: u8 = 48u8
+priv const EBR_EMISSIVE_REDSTONE: u8 = 32u8
+priv const EBR_EMISSIVE_PLATE_IN: u8 = 32u8
+priv const EBR_EMISSIVE_PLATE_OUT: u8 = 64u8
+priv const EBR_EMISSIVE_PLATE_BOTH: u8 = 96u8
+priv const EBR_FACADE_RGB_STANDARD: u32 = 0xB8B8B800u32
+priv const EBR_FACADE_RGB_HARDENED: u32 = 0x6E737B00u32
+priv const EBR_FACADE_RGB_GLASS: u32 = 0xD6EEF800u32
+priv const EBR_FACADE_RGB_GLASS_HARDENED: u32 = 0x8FA8B500u32
+
+/// Resolution outcome produced by `solve_staff_blink_target`.
+@derive(Copy, Eq)
+pub enum StaffBlinkKind {
+    /// No teleportation occurs (non-finite input, zero range, or blocked immediately ahead).
+    None,
+    /// Locked onto an accessible `TravelAnchor` inside the aim cone.
+    Anchor,
+    /// Free-space blink along the look ray, clamped before any obstruction.
+    Blink,
+}
+
+/// Resolved destination produced by `solve_staff_blink_target`.
+///
+/// For `StaffBlinkKind.Anchor`, `(x, y, z)` is the standing center atop the anchor
+/// block `(ax + 0.5, ay + 1.0, az + 0.5)` and `distance` is the Euclidean distance
+/// from the eye origin to the anchor center `(ax + 0.5, ay + 0.5, az + 0.5)`.
+@derive(Copy)
+pub struct StaffBlinkTarget {
+    /// Resolution outcome (`.None`, `.Anchor`, or `.Blink`).
+    pub kind: StaffBlinkKind
+    /// Matched `TravelAnchor.id` when `kind == .Anchor`, otherwise `0`.
+    pub anchor_id: u32
+    /// Destination world X coordinate.
+    pub x: f64
+    /// Destination world Y coordinate.
+    pub y: f64
+    /// Destination world Z coordinate.
+    pub z: f64
+    /// Euclidean travel distance in blocks (`>= 0.0`).
+    pub distance: f64
+}
+
+/// Converts a canonical `0xRRGGBBAA` color into little-endian `0xAABBGGRR` so
+/// serialized bytes hold `[r, g, b, a]` for normalized `GL_UNSIGNED_BYTE` attributes.
+pub fn bundle_pack_rgba_le(rgba: u32) -> u32 {
+    let r: u32 = (rgba >> 24u32) & 0xFFu32
+    let g: u32 = (rgba >> 16u32) & 0xFFu32
+    let b: u32 = (rgba >> 8u32) & 0xFFu32
+    let a: u32 = rgba & 0xFFu32
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+/// Returns the canonical `0xRRGGBBAA` tint for `cond_type` (`0..7`) and 2-bit `tier` (`0..3`).
+pub fn conduit_type_rgba(cond_type: u8, tier: u8) -> u32 {
+    let t: u8 = tier & 3u8
+    if cond_type == COND_ENERGY {
+        if t == COND_TIER_BASIC {
+            0xE57A1AFFu32
+        } else if t == COND_TIER_ENHANCED {
+            0xF5B82EFFu32
+        } else if t == COND_TIER_ENDER {
+            0x2AD68EFFu32
+        } else {
+            0x4CF5B8FFu32
+        }
+    } else if cond_type == COND_FLUID {
+        if t == COND_TIER_BASIC {
+            0x5AA9E6FFu32
+        } else if t == COND_TIER_ENHANCED {
+            0x2B7DE9FFu32
+        } else if t == COND_TIER_ENDER {
+            0x16B8A8FFu32
+        } else {
+            0x4DEEE0FFu32
+        }
+    } else if cond_type == COND_ITEM {
+        if t == COND_TIER_BASIC {
+            0x9A9EA6FFu32
+        } else if t == COND_TIER_ENHANCED {
+            0xB8BDC7FFu32
+        } else if t == COND_TIER_ENDER {
+            0x6E8B74FFu32
+        } else {
+            0xD0D8E2FFu32
+        }
+    } else if cond_type == COND_REDSTONE {
+        0xC92A2AFFu32
+    } else if cond_type == COND_CHEMICAL {
+        0x6BD968FFu32
+    } else if cond_type == COND_HEAT {
+        0xE8590CFFu32
+    } else if cond_type == COND_STORAGE {
+        0x4C6EF5FFu32
+    } else if cond_type == COND_EXTRA {
+        0x9C36B5FFu32
+    } else {
+        0xFFFFFFFFu32
+    }
+}
+
+/// Returns the canonical `0xRRGGBBAA` tint for a facade shell with `facade_flags` (`FACADE_FLAG_*`).
+///
+/// Opaque facades carry alpha `0xFF`; transparent facades carry `BUNDLE_FACADE_ALPHA_TRANSPARENT`.
+pub fn facade_tint_rgba(facade_flags: u8) -> u32 {
+    let hardened: bool = (facade_flags & FACADE_FLAG_HARDENED) != 0u8
+    let transparent: bool = (facade_flags & FACADE_FLAG_TRANSPARENT) != 0u8
+    if transparent {
+        let rgb: u32 = if hardened { EBR_FACADE_RGB_GLASS_HARDENED } else { EBR_FACADE_RGB_GLASS }
+        rgb | BUNDLE_FACADE_ALPHA_TRANSPARENT.to_u32()
+    } else {
+        let rgb: u32 = if hardened { EBR_FACADE_RGB_HARDENED } else { EBR_FACADE_RGB_STANDARD }
+        rgb | 0xFFu32
+    }
+}
+
+/// Returns the `MeshInstance.meta[3]` part tag (`128..175`) for the connector plate
+/// of `cond_type` (`0..7`) on `face` (`0..5`), or `BUNDLE_TAG_INVALID` if out of range.
+pub fn connector_plate_tag(cond_type: u8, face: u8) -> u16 {
+    if cond_type >= COND_TYPE_COUNT || face >= graph.DIR_COUNT {
+        return BUNDLE_TAG_INVALID
+    }
+    BUNDLE_PLATE_TAG_BASE + cond_type.to_u16() * 6u16 + face.to_u16()
+}
+
+priv fn ebr_arm_lane_u_min(lane_u: u8) -> f32 {
+    if lane_u == 0u8 {
+        4.25f32
+    } else if lane_u == 1u8 {
+        6.25f32
+    } else if lane_u == 2u8 {
+        8.25f32
+    } else {
+        10.25f32
+    }
+}
+
+/// Returns the block-space `mesh.Aabb` for the outer 16-dye connector plate of
+/// `cond_type` (`0..7`) on `face` (`0..5`), flush against the outer block surface.
+///
+/// All 48 plates occupy pairwise-disjoint dyadic pixel rectangles strictly inside
+/// `[0, 16]^3` so adjacent conduits and faces never z-fight or overlap.
+pub fn connector_plate_aabb(cond_type: u8, face: u8) -> mesh.Aabb {
+    if cond_type >= COND_TYPE_COUNT || face >= graph.DIR_COUNT {
+        return mesh.zero_aabb()
+    }
+    let u0: f32 = ebr_arm_lane_u_min(cond_type & 3u8)
+    let pu0: f32 = u0 - EBR_PLATE_U_PAD_PX
+    let pu1: f32 = u0 + 1.5f32 + EBR_PLATE_U_PAD_PX
+    let v0: f32 = if (cond_type & 4u8) == 0u8 { 4.5f32 } else { 9.0f32 }
+    let pv0: f32 = v0 - EBR_PLATE_V_PAD_PX
+    let pv1: f32 = v0 + 2.5f32 + EBR_PLATE_V_PAD_PX
+    let far0: f32 = 16.0f32 - EBR_PLATE_THICKNESS_PX
+    let tag: u16 = connector_plate_tag(cond_type, face)
+
+    if face == graph.DIR_DOWN {
+        mesh.aabb_pixels(pu0, 0.0f32, pv0, pu1, EBR_PLATE_THICKNESS_PX, pv1, tag)
+    } else if face == graph.DIR_UP {
+        mesh.aabb_pixels(pu0, far0, pv0, pu1, 16.0f32, pv1, tag)
+    } else if face == graph.DIR_NORTH {
+        mesh.aabb_pixels(pu0, pv0, 0.0f32, pu1, pv1, EBR_PLATE_THICKNESS_PX, tag)
+    } else if face == graph.DIR_SOUTH {
+        mesh.aabb_pixels(pu0, pv0, far0, pu1, pv1, 16.0f32, tag)
+    } else if face == graph.DIR_WEST {
+        mesh.aabb_pixels(0.0f32, pv0, pu0, EBR_PLATE_THICKNESS_PX, pv1, pu1, tag)
+    } else {
+        mesh.aabb_pixels(far0, pv0, pu0, 16.0f32, pv1, pu1, tag)
+    }
+}
+
+/// Decodes one `64 B` little-endian `marrow.MeshInstance` from `bytes` starting at
+/// byte offset `off`, or returns `.None` if fewer than 64 bytes remain.
+pub fn read_bundle_mesh_instance_le(bytes: [u8], off: u64) -> Option<marrow.MeshInstance> {
+    if off > bytes.len() || bytes.len() - off < BUNDLE_INSTANCE_BYTES {
+        return .None
+    }
+    .Some(marrow.MeshInstance {
+        rel_pos_sx: [
+            wire.get_f32_le(bytes, off + 0u64),
+            wire.get_f32_le(bytes, off + 4u64),
+            wire.get_f32_le(bytes, off + 8u64),
+            wire.get_f32_le(bytes, off + 12u64),
+        ],
+        quat: [
+            wire.get_f32_le(bytes, off + 16u64),
+            wire.get_f32_le(bytes, off + 20u64),
+            wire.get_f32_le(bytes, off + 24u64),
+            wire.get_f32_le(bytes, off + 28u64),
+        ],
+        scale_yz: [
+            wire.get_f32_le(bytes, off + 32u64),
+            wire.get_f32_le(bytes, off + 36u64),
+        ],
+        uv_rect: [
+            wire.get_u16_le(bytes, off + 40u64),
+            wire.get_u16_le(bytes, off + 42u64),
+            wire.get_u16_le(bytes, off + 44u64),
+            wire.get_u16_le(bytes, off + 46u64),
+        ],
+        rgba_le: wire.get_u32_le(bytes, off + 48u64),
+        light_mat: [
+            bytes[off + 52u64],
+            bytes[off + 53u64],
+            bytes[off + 54u64],
+            bytes[off + 55u64],
+        ],
+        meta: [
+            wire.get_u16_le(bytes, off + 56u64),
+            wire.get_u16_le(bytes, off + 58u64),
+            wire.get_u16_le(bytes, off + 60u64),
+            wire.get_u16_le(bytes, off + 62u64),
+        ],
+    })
+}
+
+priv fn ebr_conduit_emissive(cond_type: u8) -> u8 {
+    if cond_type == COND_ENERGY {
+        EBR_EMISSIVE_ENERGY
+    } else if cond_type == COND_REDSTONE {
+        EBR_EMISSIVE_REDSTONE
+    } else {
+        0u8
+    }
+}
+
+priv fn ebr_plate_emissive(mode: u8) -> u8 {
+    if mode == EP_MODE_IN {
+        EBR_EMISSIVE_PLATE_IN
+    } else if mode == EP_MODE_OUT {
+        EBR_EMISSIVE_PLATE_OUT
+    } else if mode == EP_MODE_BOTH {
+        EBR_EMISSIVE_PLATE_BOTH
+    } else {
+        0u8
+    }
+}
+
+priv fn ebr_try_emit_aabb(
+    mut out: [u8],
+    mut count: u32,
+    max_count: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    box_aabb: mesh.Aabb,
+    rgba: u32,
+    emissive: u8,
+    part_tag: u16,
+) {
+    if count >= max_count {
+        return
+    }
+    let off: u64 = count.to_u64() * BUNDLE_INSTANCE_BYTES
+    let lcx: f64 = (box_aabb.min_x.to_f64() + box_aabb.max_x.to_f64()) * 0.5f64
+    let lcy: f64 = (box_aabb.min_y.to_f64() + box_aabb.max_y.to_f64()) * 0.5f64
+    let lcz: f64 = (box_aabb.min_z.to_f64() + box_aabb.max_z.to_f64()) * 0.5f64
+    // Subtract camera origin in f64 before adding the [0, 1] local box center so
+    // distant block coordinates stay jitter-free when narrowed to f32.
+    let rx: f32 = ((bx.to_f64() - cam_x) + lcx).to_f32()
+    let ry: f32 = ((by.to_f64() - cam_y) + lcy).to_f32()
+    let rz: f32 = ((bz.to_f64() - cam_z) + lcz).to_f32()
+    let sx: f32 = box_aabb.max_x - box_aabb.min_x
+    let sy: f32 = box_aabb.max_y - box_aabb.min_y
+    let sz: f32 = box_aabb.max_z - box_aabb.min_z
+
+    wire.put_f32_le(mut out, off + 0u64, rx)
+    wire.put_f32_le(mut out, off + 4u64, ry)
+    wire.put_f32_le(mut out, off + 8u64, rz)
+    wire.put_f32_le(mut out, off + 12u64, sx)
+    wire.put_f32_le(mut out, off + 16u64, 0.0f32)
+    wire.put_f32_le(mut out, off + 20u64, 0.0f32)
+    wire.put_f32_le(mut out, off + 24u64, 0.0f32)
+    wire.put_f32_le(mut out, off + 28u64, 1.0f32)
+    wire.put_f32_le(mut out, off + 32u64, sy)
+    wire.put_f32_le(mut out, off + 36u64, sz)
+    wire.put_u16_le(mut out, off + 40u64, 0u16)
+    wire.put_u16_le(mut out, off + 42u64, 0u16)
+    wire.put_u16_le(mut out, off + 44u64, 65535u16)
+    wire.put_u16_le(mut out, off + 46u64, 65535u16)
+    wire.put_u32_le(mut out, off + 48u64, bundle_pack_rgba_le(rgba))
+    out[off + 52u64] = EBR_DEFAULT_LIGHT
+    out[off + 53u64] = EBR_DEFAULT_LIGHT
+    out[off + 54u64] = emissive
+    out[off + 55u64] = EBR_DEFAULT_AO
+    wire.put_u16_le(mut out, off + 56u64, 0u16)
+    wire.put_u16_le(mut out, off + 58u64, 0u16)
+    wire.put_u16_le(mut out, off + 60u64, 0u16)
+    wire.put_u16_le(mut out, off + 62u64, part_tag)
+    count += 1u32
+}
+
+/// Translates every alive, loaded `ConduitBundle` in `world` matching `dim` into
+/// tightly packed `64 B` little-endian camera-relative `MeshInstance` records
+/// targeting a centered `[-0.5, 0.5]^3` unit cube mesh.
+///
+/// Behavior:
+/// - Performs zero heap allocations and stops cleanly when `out` cannot hold
+///   another `64 B` record. Returns `0` if any camera coordinate is non-finite.
+/// - Subtracts `(cam_x, cam_y, cam_z)` from each block coordinate in `f64` before
+///   narrowing to `f32`.
+/// - Opaque facade bundles (`facade_skin_id != 0` without `FACADE_FLAG_TRANSPARENT`)
+///   emit only the single `1x1x1` facade cube (`FACADE_SHAPE_TAG`) and skip internal
+///   conduits and connector plates unless `yeta_active` is `true`.
+/// - Transparent facade bundles emit visible internal conduits plus a translucent
+///   `1x1x1` facade shell when `yeta_active` is `false`.
+/// - When `yeta_active` is `true`, facade shells are hidden so internal conduits
+///   matching `yeta_wrench_mask` are exposed directly.
+/// - Internal conduit cores, arms, and active `FaceConduitEndpoint` 16-dye connector
+///   plates (`dye_channel_rgba`) are emitted only when `(yeta_wrench_mask & (1 << t)) != 0`.
+/// - Stores the sub-box part tag (`0..7` core, `8..55` arm, `64` facade, `128..175`
+///   connector plate) in `meta[3]` (leaving `meta[1] = 0` so `uMatLut` stays neutral).
+///
+/// Returns the number of `64 B` `MeshInstance` records written into `out`.
+pub fn emit_conduit_bundle_instances(
+    mut out: [u8],
+    world: ConduitWorld,
+    dim: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    yeta_wrench_mask: u8,
+    yeta_active: bool,
+) -> u32 {
+    if !std.f64.is_finite(cam_x) || !std.f64.is_finite(cam_y) || !std.f64.is_finite(cam_z) {
+        return 0u32
+    }
+    let cap_u64: u64 = out.len() / BUNDLE_INSTANCE_BYTES
+    if cap_u64 == 0u64 {
+        return 0u32
+    }
+    let max_count: u32 = if cap_u64 > EBR_U32_MAX_U64 {
+        EBR_U32_MAX_U64.to_u32()
+    } else {
+        cap_u64.to_u32()
+    }
+
+    let count: u32 = 0u32
+    let nb: u64 = world.bundles.len()
+    let bi: u64 = 0u64
+    while bi < nb {
+        if count >= max_count {
+            return count
+        }
+        let b: ConduitBundle = world.bundles[bi]
+        if bundle_is_loaded(b) && b.dim == dim && b.type_mask != 0u8 {
+            let (bx, by, bz) = graph.unpack_pos(b.pos)
+            let has_facade: bool = b.facade_skin_id != 0u16
+            let transparent_facade: bool = has_facade && (b.facade_flags & FACADE_FLAG_TRANSPARENT) != 0u8
+            let yeta_xray: bool = yeta_active || transparent_facade
+            let shape: mesh.VoxelShape = build_bundle_shape(b, yeta_xray)
+
+            let sc: u64 = shape.count.to_u64()
+            let si: u64 = 0u64
+            while si < sc && count < max_count {
+                let part: mesh.Aabb = shape.boxes[si]
+                if part.tag == FACADE_SHAPE_TAG {
+                    ebr_try_emit_aabb(
+                        mut out,
+                        mut count,
+                        max_count,
+                        bx,
+                        by,
+                        bz,
+                        cam_x,
+                        cam_y,
+                        cam_z,
+                        part,
+                        facade_tint_rgba(b.facade_flags),
+                        0u8,
+                        FACADE_SHAPE_TAG,
+                    )
+                } else if shape_tag_cond_type(part.tag) is .Some(ct) {
+                    if (yeta_wrench_mask & cond_type_bit(ct)) != 0u8 {
+                        let tier: u8 = bundle_get_tier(b, ct)
+                        ebr_try_emit_aabb(
+                            mut out,
+                            mut count,
+                            max_count,
+                            bx,
+                            by,
+                            bz,
+                            cam_x,
+                            cam_y,
+                            cam_z,
+                            part,
+                            conduit_type_rgba(ct, tier),
+                            ebr_conduit_emissive(ct),
+                            part.tag,
+                        )
+                        if count < max_count {
+                            if shape_tag_face(part.tag) is .Some(face) {
+                                if (b.end_masks[ct.to_u64()] & graph.dir_bit(face)) != 0u8 {
+                                    if ConduitWorld.get_endpoint(world, bi.to_u32(), face, ct) is .Some(ep) {
+                                        if ep.mode != EP_MODE_NONE {
+                                            let plate: mesh.Aabb = connector_plate_aabb(ct, face)
+                                            ebr_try_emit_aabb(
+                                                mut out,
+                                                mut count,
+                                                max_count,
+                                                bx,
+                                                by,
+                                                bz,
+                                                cam_x,
+                                                cam_y,
+                                                cam_z,
+                                                plate,
+                                                dye_channel_rgba(ep.channel),
+                                                ebr_plate_emissive(ep.mode),
+                                                plate.tag,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                si += 1u64
+            }
+
+            if transparent_facade && !yeta_active && count < max_count {
+                let shell: mesh.Aabb = mesh.aabb(
+                    0.0f32,
+                    0.0f32,
+                    0.0f32,
+                    1.0f32,
+                    1.0f32,
+                    1.0f32,
+                    FACADE_SHAPE_TAG,
+                )
+                ebr_try_emit_aabb(
+                    mut out,
+                    mut count,
+                    max_count,
+                    bx,
+                    by,
+                    bz,
+                    cam_x,
+                    cam_y,
+                    cam_z,
+                    shell,
+                    facade_tint_rgba(b.facade_flags),
+                    0u8,
+                    FACADE_SHAPE_TAG,
+                )
+            }
+        }
+        bi += 1u64
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Staff of Travelling Anchor Raycast & Blink Solver
+// ---------------------------------------------------------------------------
+
+/// Converts Minecraft `(yaw_deg, pitch_deg)` into a unit-length forward vector
+/// `(dx, dy, dz)` matching `yaw = 0 -> +Z`, `yaw = 90 -> -X`, `pitch = -90 -> +Y`.
+///
+/// Clamps `pitch_deg` to `[-90.0, 90.0]`. Returns `.None` if either angle is non-finite.
+pub fn look_dir_from_angles(yaw_deg: f64, pitch_deg: f64) -> Option<(f64, f64, f64)> {
+    if !std.f64.is_finite(yaw_deg) || !std.f64.is_finite(pitch_deg) {
+        return .None
+    }
+    let cpitch: f64 = std.num.clamp<f64>(pitch_deg, -90.0f64, 90.0f64)
+    let yr: f64 = yaw_deg * EBR_DEG_TO_RAD
+    let pr: f64 = cpitch * EBR_DEG_TO_RAD
+    let cp: f64 = std.f64.cos(pr)
+    let dx: f64 = -std.f64.sin(yr) * cp
+    let dy: f64 = -std.f64.sin(pr)
+    let dz: f64 = std.f64.cos(yr) * cp
+    let len_sq: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(len_sq) || len_sq <= EBR_DIST_EPS_SQ {
+        return .None
+    }
+    let inv_len: f64 = 1.0f64 / std.f64.sqrt(len_sq)
+    .Some((dx * inv_len, dy * inv_len, dz * inv_len))
+}
+
+/// Finds the closest-aligned visible `.Public` `TravelAnchor` inside `STAFF_DEFAULT_CONE_DEG`
+/// and within `max_dist` blocks of `(eye_x, eye_y, eye_z)` along `(yaw_deg, pitch_deg)`.
+///
+/// Zero-allocation and `NaN`/non-finite-safe. Private and protected anchors are skipped
+/// because no player identity is provided; use `find_travel_anchor_target_for_player`
+/// when filtering by dimension, owner UUID, passcode, or a custom cone cosine.
+/// Ties within `1e-12` cosine are broken by shorter squared distance, then smaller `id`.
+pub fn find_travel_anchor_target(
+    anchors: [TravelAnchor],
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    max_dist: f64,
+) -> Option<u32> {
+    if !std.f64.is_finite(eye_x)
+        || !std.f64.is_finite(eye_y)
+        || !std.f64.is_finite(eye_z)
+        || !std.f64.is_finite(max_dist)
+        || max_dist <= 0.0f64
+    {
+        return .None
+    }
+    let .Some((ndx, ndy, ndz)) = look_dir_from_angles(yaw_deg, pitch_deg) else {
+        return .None
+    }
+    let max_dist_sq: f64 = max_dist * max_dist
+
+    let found: bool = false
+    let best_id: u32 = 0u32
+    let best_cos: f64 = -2.0f64
+    let best_dist_sq: f64 = max_dist_sq
+
+    let i: u64 = 0u64
+    let n: u64 = anchors.len()
+    while i < n {
+        if anchors[i].visible && anchors[i].access == .Public {
+            let vx: f64 = (anchors[i].x.to_f64() + 0.5f64) - eye_x
+            let vy: f64 = (anchors[i].y.to_f64() + 0.5f64) - eye_y
+            let vz: f64 = (anchors[i].z.to_f64() + 0.5f64) - eye_z
+            let dist_sq: f64 = vx * vx + vy * vy + vz * vz
+            if std.f64.is_finite(dist_sq) && dist_sq > EBR_DIST_EPS_SQ && dist_sq <= max_dist_sq {
+                let dot: f64 = vx * ndx + vy * ndy + vz * ndz
+                if dot >= 0.0f64 {
+                    let raw_cos: f64 = dot / std.f64.sqrt(dist_sq)
+                    let cos_val: f64 = std.num.clamp<f64>(raw_cos, -1.0f64, 1.0f64)
+                    if cos_val >= STAFF_DEFAULT_CONE_COS {
+                        let aid: u32 = anchors[i].id
+                        let better: bool = if !found {
+                            true
+                        } else if cos_val > best_cos + EBR_COS_TIE_EPS {
+                            true
+                        } else if std.f64.abs(cos_val - best_cos) <= EBR_COS_TIE_EPS {
+                            dist_sq < best_dist_sq || (dist_sq == best_dist_sq && aid < best_id)
+                        } else {
+                            false
+                        }
+                        if better {
+                            found = true
+                            best_id = aid
+                            best_cos = cos_val
+                            best_dist_sq = dist_sq
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if found {
+        .Some(best_id)
+    } else {
+        .None
+    }
+}
+
+/// Finds the best visible `TravelAnchor` in `dim` accessible to `(player_hi, player_lo)`
+/// (with optional `has_passcode` authorization for `.Protected` anchors) within
+/// `max_dist` blocks and `cos(angle) >= max_angle_cos` along `(yaw_deg, pitch_deg)`.
+///
+/// Zero-allocation and `NaN`/non-finite-safe. Delegates cone scoring and tie-breaking
+/// to `find_aimed_anchor_for_player`.
+pub fn find_travel_anchor_target_for_player(
+    anchors: [TravelAnchor],
+    dim: i32,
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    max_dist: f64,
+    max_angle_cos: f64,
+    player_hi: u64,
+    player_lo: u64,
+    has_passcode: bool,
+) -> Option<u32> {
+    let .Some((dx, dy, dz)) = look_dir_from_angles(yaw_deg, pitch_deg) else {
+        return .None
+    }
+    find_aimed_anchor_for_player(
+        anchors,
+        dim,
+        eye_x,
+        eye_y,
+        eye_z,
+        dx,
+        dy,
+        dz,
+        max_dist,
+        max_angle_cos,
+        player_hi,
+        player_lo,
+        has_passcode,
+    )
+}
+
+priv fn ebr_blink_none(x: f64, y: f64, z: f64) -> StaffBlinkTarget {
+    StaffBlinkTarget {
+        kind: .None,
+        anchor_id: 0u32,
+        x: x,
+        y: y,
+        z: z,
+        distance: 0.0f64,
+    }
+}
+
+priv fn ebr_anchor_allowed(
+    anchors: [TravelAnchor],
+    idx: u64,
+    player_hi: u64,
+    player_lo: u64,
+    has_passcode: bool,
+) -> bool {
+    match anchors[idx].access {
+        .Public => true,
+        .Protected => (anchors[idx].owner_hi == player_hi && anchors[idx].owner_lo == player_lo) || has_passcode,
+        .Private => anchors[idx].owner_hi == player_hi && anchors[idx].owner_lo == player_lo,
+    }
+}
+
+/// Resolves a Staff of Travelling activation from `(eye_x, eye_y, eye_z)` looking along
+/// `(yaw_deg, pitch_deg)` inside `dim`.
+///
+/// 1. Rejects any non-finite pose, angle, range, or `max_angle_cos`, or `NaN`/`-inf` `hit_dist`
+///    (returning `.None` at `(0, 0, 0)` without leaking non-finite coordinates; `+inf` is allowed).
+/// 2. Attempts an anchor lock via `find_aimed_anchor_for_player` within `max_anchor_dist`
+///    and `max_angle_cos`, enforcing visibility, dimension, and private/protected ownership
+///    (anchors lock through solid walls, matching Ender IO). On hit, lands at the center
+///    atop the anchor block `(ax + 0.5, ay + 1.0, az + 0.5)`.
+/// 3. Otherwise resolves a free-space blink along the look ray via `compute_blink_target`
+///    up to `max_blink_dist`, backing off `TRAVEL_BLINK_BACKOFF` (`0.5`) blocks before an
+///    obstruction at `hit_dist` (`+inf` or `>= max_blink_dist` means unobstructed).
+///    Returns `.None` at `(eye_x, eye_y, eye_z)` when blocked within backoff or when
+///    `max_blink_dist <= 0`.
+pub fn solve_staff_blink_target(
+    anchors: [TravelAnchor],
+    dim: i32,
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    max_anchor_dist: f64,
+    max_blink_dist: f64,
+    hit_dist: f64,
+    max_angle_cos: f64,
+    player_hi: u64,
+    player_lo: u64,
+    has_passcode: bool,
+) -> StaffBlinkTarget {
+    if !std.f64.is_finite(eye_x)
+        || !std.f64.is_finite(eye_y)
+        || !std.f64.is_finite(eye_z)
+        || !std.f64.is_finite(max_anchor_dist)
+        || !std.f64.is_finite(max_blink_dist)
+        || !std.f64.is_finite(max_angle_cos)
+        || (!std.f64.is_finite(hit_dist) && !(hit_dist > 0.0f64))
+    {
+        return ebr_blink_none(0.0f64, 0.0f64, 0.0f64)
+    }
+    let .Some((dx, dy, dz)) = look_dir_from_angles(yaw_deg, pitch_deg) else {
+        return ebr_blink_none(0.0f64, 0.0f64, 0.0f64)
+    }
+
+    if max_anchor_dist > 0.0f64 {
+        let locked: Option<u32> = find_aimed_anchor_for_player(
+            anchors,
+            dim,
+            eye_x,
+            eye_y,
+            eye_z,
+            dx,
+            dy,
+            dz,
+            max_anchor_dist,
+            max_angle_cos,
+            player_hi,
+            player_lo,
+            has_passcode,
+        )
+        if locked is .Some(aid) {
+            let i: u64 = 0u64
+            let n: u64 = anchors.len()
+            while i < n {
+                if anchors[i].id == aid
+                    && anchors[i].dim == dim
+                    && anchors[i].visible
+                    && ebr_anchor_allowed(anchors, i, player_hi, player_lo, has_passcode)
+                {
+                    let ax: f64 = anchors[i].x.to_f64() + 0.5f64
+                    let ay: f64 = anchors[i].y.to_f64() + 0.5f64
+                    let az: f64 = anchors[i].z.to_f64() + 0.5f64
+                    let vx: f64 = ax - eye_x
+                    let vy: f64 = ay - eye_y
+                    let vz: f64 = az - eye_z
+                    let dist: f64 = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+                    return StaffBlinkTarget {
+                        kind: .Anchor,
+                        anchor_id: aid,
+                        x: ax,
+                        y: anchors[i].y.to_f64() + 1.0f64,
+                        z: az,
+                        distance: dist,
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    if max_blink_dist <= 0.0f64 || hit_dist <= 0.0f64 {
+        return ebr_blink_none(eye_x, eye_y, eye_z)
+    }
+    let travel: f64 = if hit_dist < max_blink_dist {
+        if hit_dist > TRAVEL_BLINK_BACKOFF {
+            hit_dist - TRAVEL_BLINK_BACKOFF
+        } else {
+            0.0f64
+        }
+    } else {
+        max_blink_dist
+    }
+    if travel <= 0.0f64 {
+        return ebr_blink_none(eye_x, eye_y, eye_z)
+    }
+    let (bx, by, bz) = compute_blink_target(eye_x, eye_y, eye_z, dx, dy, dz, max_blink_dist, hit_dist)
+    if !std.f64.is_finite(bx) || !std.f64.is_finite(by) || !std.f64.is_finite(bz) {
+        return ebr_blink_none(0.0f64, 0.0f64, 0.0f64)
+    }
+    StaffBlinkTarget {
+        kind: .Blink,
+        anchor_id: 0u32,
+        x: bx,
+        y: by,
+        z: bz,
+        distance: travel,
+    }
+}
