@@ -9473,12 +9473,14 @@ test "v13_rt_shader_state_and_hook_world_gbuffer" {
             }
             std.hot.box_put<BuiltinMods>(mh, move m0)
 
-            // HOOK_WORLD_GBUFFER must NOT bind or mark gbuffers when gbuffers_enabled == false.
+            // HOOK_WORLD_GBUFFER must NOT begin or mark gbuffers when gbuffers_enabled == false.
+            let upd0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.UpdateBuffer)
             let use0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.UseProgram)
             assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UpdateBuffer) == upd0
             assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UseProgram) == use0
 
-            // HOOK_WORLD_GBUFFER must NOT bind or mark gbuffers when gbuffer_ready == false.
+            // HOOK_WORLD_GBUFFER must NOT begin or mark gbuffers when gbuffer_ready == false.
             let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
             m1.bloodstream.pass_rt.gbuffers_enabled = true
             m1.bloodstream.pass_rt.gbuffer_ready = false
@@ -9488,10 +9490,12 @@ test "v13_rt_shader_state_and_hook_world_gbuffer" {
             assert wire.get_i32_le(w_nr, wire.SHADER_STATE_OFF_GBUFFER_FBO) == 0i32
             std.hot.box_put<BuiltinMods>(mh, move m1)
             assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UpdateBuffer) == upd0
             assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UseProgram) == use0
 
             // With both gbuffers_enabled and gbuffer_ready true, high bits stay masked,
-            // SUPPRESS_CLOUDS and geometry handles/stages are exported, and HOOK_WORLD_GBUFFER binds.
+            // SUPPRESS_CLOUDS and geometry handles/stages are exported, and HOOK_WORLD_GBUFFER
+            // runs begin_gbuffer_frame (uniform sync + preamble) without binding terrain.
             let m2: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
             m2.bloodstream.pass_rt.gbuffers_enabled = true
             m2.bloodstream.pass_rt.gbuffer_ready = true
@@ -9508,8 +9512,9 @@ test "v13_rt_shader_state_and_hook_world_gbuffer" {
             std.hot.box_put<BuiltinMods>(mh, move m2)
 
             assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
-            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UseProgram) > use0
-            // Confirm host_gbuffers_bound was set (WORLD_POST skips host color seeding when bound).
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UpdateBuffer) > upd0
+            // Mark geometry drawn via bloodstream.geom_drawn (WORLD_POST skips host color seeding when bound).
+            assert test_set_cfg(0u64, "bloodstream.geom_drawn", "1") == 0i32
             let m3: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
             m3.bloodstream.pass_rt.last_seeded_color = true
             std.hot.box_put<BuiltinMods>(mh, move m3)
@@ -10358,10 +10363,14 @@ test "v28_rt_gbuffer_stage_mapping_depthtex1_copy_and_comp_only" {
             assert p_shadow > 0u32 && p_basic > 0u32 && p_tex > 0u32 && p_tex_lit > 0u32
             assert p_terrain > 0u32 && p_water > 0u32 && p_sky > 0u32 && p_ent > 0u32
 
-            assert rt_resolve_gbuffer_stage_program(m1.bloodstream.pass_rt, "hand_water") == p_water
+            // Inherited stages with distinct vertex layouts link distinct non-zero variant handles.
+            let p_hand_water: u32 = rt_resolve_gbuffer_stage_program(m1.bloodstream.pass_rt, "hand_water")
+            assert p_hand_water > 0u32 && p_hand_water != p_water
             assert rt_resolve_gbuffer_stage_program(m1.bloodstream.pass_rt, "translucent") == p_water
-            assert rt_resolve_gbuffer_stage_program(m1.bloodstream.pass_rt, "block") == p_terrain
-            assert rt_resolve_gbuffer_stage_program(m1.bloodstream.pass_rt, "damagedblock") == p_terrain
+            let p_block: u32 = rt_resolve_gbuffer_stage_program(m1.bloodstream.pass_rt, "block")
+            assert p_block > 0u32 && p_block != p_terrain
+            let p_damaged: u32 = rt_resolve_gbuffer_stage_program(m1.bloodstream.pass_rt, "damagedblock")
+            assert p_damaged > 0u32 && p_damaged != p_terrain
             assert rt_resolve_gbuffer_stage_program(m1.bloodstream.pass_rt, "hand") == p_tex_lit
             assert rt_resolve_gbuffer_stage_program(m1.bloodstream.pass_rt, "item") == p_tex_lit
             assert rt_resolve_gbuffer_stage_program(m1.bloodstream.pass_rt, "weather") == p_tex_lit
@@ -10427,15 +10436,18 @@ test "v28_rt_gbuffer_stage_mapping_depthtex1_copy_and_comp_only" {
             std.hot.box_put<BuiltinMods>(mh, move m_on)
             assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
 
-            // HOOK_WORLD_GBUFFER syncs frame & binds; HOOK_WORLD_TRANSLUCENT copies depthtex0 -> depthtex1 once (no double blit).
+            // HOOK_WORLD_GBUFFER syncs frame & runs begin_gbuffer_frame once per frame (no late duplicate clear/bind).
             let upd_gb0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.UpdateBuffer)
-            let use_gb0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.UseProgram)
+            let clr_gb0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.ClearDepth)
             let blit_gb0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.BlitDepth)
             assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
             assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UpdateBuffer) > upd_gb0
-            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UseProgram) > use_gb0
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.ClearDepth) > clr_gb0
             assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.BlitDepth) == blit_gb0
             assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1_FBO) == d1_fbo_real
+            let calls_gb_dup: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            assert test_w6_mock_call_len(mock) == calls_gb_dup
 
             // First HOOK_WORLD_TRANSLUCENT copies depthtex0 -> depthtex1; second in same frame skips duplicate blit.
             let blit1: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.BlitDepth)
@@ -10795,5 +10807,675 @@ test "v28_rt_a7ff_font_restore_rollback_and_ascii_gpu_fallback" {
             std.hot.box_put<RuntimeCore>(ch, move core)
             assert gl_api.mock_gl_is_clean(mock)
         }
+    }
+}
+
+priv struct V41CmdSeen {
+    pub hook_bit: u64
+    pub ev: marrow.EventContext
+    pub cmd_text: str
+}
+
+priv struct V41MockDynState {
+    pub slot: u32
+    pub seen: Vec<V41CmdSeen>
+    pub reload_count: u32
+}
+
+priv layer V41MockDyn(sh: u64): ReloadDyn needs { RtC } {
+    fn is_loaded(slot: u32) -> i32 {
+        let st: V41MockDynState = std.hot.box_take<V41MockDynState>(sh)
+        let ok: bool = slot == st.slot
+        std.hot.box_put<V41MockDynState>(sh, move st)
+        if ok { 1i32 } else { 0i32 }
+    }
+    fn load_slot_ex(
+        _slot: u32,
+        _dll_bytes: [u8],
+        _shadow_bytes: [u8],
+        _expected_abi: i64,
+        _init_op: u64,
+        _init_a0: u64,
+        _init_a1: u64,
+        mut trap_out: [u8],
+    ) -> i32 {
+        mock_write_trap(mut trap_out, "")
+        -1i32
+    }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ev: marrow.EventContext = b.current_event
+        let cmd: str = b.current_command_text.clone()
+        std.hot.box_put<HostBridge>(bh, move b)
+
+        let st: V41MockDynState = std.hot.box_take<V41MockDynState>(sh)
+        if slot == st.slot {
+            if a1 == wire.HOOK_CONFIG_RELOAD {
+                st.reload_count += 1u32
+            } else {
+                st.seen.push(V41CmdSeen { hook_bit: a1, ev: ev, cmd_text: move cmd })
+            }
+        }
+        std.hot.box_put<V41MockDynState>(sh, move st)
+        0i64
+    }
+    fn retire_slot(_slot: u32) {}
+}
+
+priv fn v41_write_m4_offheap(f_addr: u64, off: u64, m: math.M4) needs { sys.SysC } {
+    let tmp: [u8; 64] = [0u8; 64]
+    math.m4_write_le(m, mut tmp, 0u64)
+    sys.SysC.msys_mem_write(f_addr + off, tmp)
+}
+
+test "v41_rt_bloodstream_default_mask_and_shadowed_shader_host" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            // 1. Built-in bloodstream default hook mask includes HOOK_WORLD_TRANSLUCENT.
+            let metas: Vec<ModMeta> = default_mod_metas()
+            assert metas[0u64].id == "bloodstream"
+            assert (metas[0u64].hooks_mask & wire.HOOK_WORLD_TRANSLUCENT) != 0u64
+            assert (metas[0u64].hooks_mask & wire.HOOK_WORLD_GBUFFER) != 0u64
+            assert (metas[0u64].hooks_mask & wire.HOOK_WORLD_SHADOW) != 0u64
+            assert (metas[0u64].hooks_mask & wire.HOOK_WORLD_POST) != 0u64
+
+            let dir: str = test_temp_subdir("v41-rt-shadow-bs")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let p_sh: str = path_join(path_join(path_join(dir, "shaderpacks"), "bliss_test"), "shaders")
+            std.sys.Fs.make_dir_all(p_sh)?
+            std.sys.Fs.write_atomic(path_join(p_sh, "final.vsh"), "#version 330 core\nvoid main() {}\n")?
+            std.sys.Fs.write_atomic(path_join(p_sh, "final.fsh"), "#version 330 core\nvoid main() {}\n")?
+
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            let _m0: u32 = pack.ClotBuilder.add_mod(mut cb, "enderio", "1.0.0", 2u8, manifest.CAP_HUD, wire.HOOK_HUD_2D)
+            let _m1: u32 = pack.ClotBuilder.add_mod(mut cb, "bloodstream", "0.1.0", 0u8, manifest.CAP_RENDER, wire.HOOK_HUD_2D | wire.HOOK_CONFIG_RELOAD)
+            let img: Vec<u8> = pack.ClotBuilder.finish(move cb)
+            let img_addr: u64 = test_alloc_copy(img.view_of())
+            defer RtC.mrt_free(img_addr)
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 640u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 360u32)
+            raw_write_f32(f_addr + wire.HF_GUI_SCALE, 1.0f32)
+
+            rt_shutdown()
+            ensure_slots()
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let m_clr: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_clr.bloodstream = bloodstream.BloodstreamState.new()
+            std.hot.box_put<BuiltinMods>(mh, move m_clr)
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                let mh_d: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_d != 0u64 {
+                    let md: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_d)
+                    md.bloodstream.active_zip_pack = .None
+                    md.bloodstream.committed_zip_pack = .None
+                    md.bloodstream.pending_zip_pack_id = ""
+                    md.bloodstream.active_pack = 0u32
+                    md.bloodstream.drawer_open = false
+                    md.bloodstream.zip_packs.clear()
+                    std.hot.box_put<BuiltinMods>(mh_d, move md)
+                }
+                rt_shutdown()
+            }
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let dslot: u64 = BUILTIN_MOD_COUNT.to_u64()
+
+            // Disabling unshadowed slot 0 turns off shader host backend.
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert rt_bloodstream_shader_host_active(c0)
+            c0.agent.mod_enabled[0u64] = false
+            assert !rt_bloodstream_shader_host_active(c0)
+            c0.agent.mod_enabled[0u64] = true
+
+            // Mount fused clot containing bloodstream: shadows slot 0, yet keeps shader host active.
+            c0.clot_addrs[0u64] = img_addr
+            c0.clot_lens[0u64] = img.len()
+            c0.loader.slots[dslot].active = true
+            c0.loader.slots[dslot].enabled = true
+            c0.loader.slots[dslot].quarantined = false
+            c0.loader.slots[dslot].dyn_slot = BUILTIN_MOD_COUNT
+            c0.loader.slots[dslot].hooks_mask = wire.HOOK_HUD_2D | wire.HOOK_CONFIG_RELOAD
+            c0.loader.active_hooks_mask = loader_active_hooks_mask(c0.loader)
+            c0.agent.mod_enabled[dslot] = true
+            rt_gl_aux_set_clot_bmod(0u32, BUILTIN_MOD_COUNT, "all2", true)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            sync_clot_mod_tables(mut c0, mut b0)
+            assert rt_gl_aux_is_builtin_shadowed(0u32)
+            assert !c0.agent.mod_enabled[0u64]
+            assert !builtin_active(c0, 0u32)
+            assert rt_bloodstream_shader_host_active(c0)
+            let mask_sh: u64 = rt_compute_active_hooks(c0, b0.mods)
+            assert (mask_sh & wire.HOOK_WORLD_TRANSLUCENT) != 0u64
+            assert (mask_sh & wire.HOOK_WORLD_GBUFFER) != 0u64
+            assert (mask_sh & wire.HOOK_WORLD_POST) != 0u64
+            assert (mask_sh & wire.HOOK_CLIENT_TICK) != 0u64
+            c0.active_hooks_mask = mask_sh
+            let bs_slot: u64 = dslot + 1u64
+            assert c0.agent.mod_ids[bs_slot] == "bloodstream"
+            // Simulate game_dir arriving while shadowed and verify autoscan runs on tick without KEY_B opening legacy drawer.
+            c0.game_dir = dir.clone()
+            c0.shadow_bs_scanned = false
+            c0.keys_tapped_tick = bitmap_set(mut c0.keys_tapped_tick, marrow.KEY_B, true)
+            b0.config.insert("game_dir", dir.clone())
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let _tk: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert !m1.bloodstream.drawer_open
+            assert bloodstream.zip_pack_count(m1.bloodstream) == 1u32
+            // Legacy HUD must not double-render even if drawer_open is set manually while shadowed.
+            m1.bloodstream.drawer_open = true
+            m1.vitals.visible = false
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+            let c_ui: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_ui.ui_icons_dirty = false
+            c_ui.agent.ready = false
+            std.hot.box_put<RuntimeCore>(ch, move c_ui)
+            let _h_hud: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let uh: u64 = ui_handle()
+            let ctx_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ctx_u.nodes.len() == 0u64
+            std.hot.box_put<ui.UiContext>(uh, move ctx_u)
+
+            // Sync bloodstream.zip_pack, bloodstream.gbuffers_enabled, and bloodstream.pack while shadowed.
+            assert test_set_cfg(0u64, "bloodstream.zip_pack", "bliss_test") == 0i32
+            assert test_set_cfg(0u64, "bloodstream.gbuffers_enabled", "true") == 0i32
+            let m2: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m2.bloodstream.active_zip_pack.is_some()
+            assert m2.bloodstream.pass_rt.gbuffers_enabled
+            // Unsafe control characters must not clear active zip pack.
+            std.hot.box_put<BuiltinMods>(mh, move m2)
+            assert test_set_cfg(0u64, "bloodstream.zip_pack", "bad\npack") == 0i32
+            let m3: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m3.bloodstream.active_zip_pack.is_some()
+            std.hot.box_put<BuiltinMods>(mh, move m3)
+            assert test_set_cfg(0u64, "bloodstream.zip_pack", "") == 0i32
+            assert test_set_cfg(0u64, "bloodstream.pack", "1") == 0i32
+            let m4: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m4.bloodstream.active_zip_pack.is_none()
+            assert m4.bloodstream.active_pack == 1u32
+            std.hot.box_put<BuiltinMods>(mh, move m4)
+
+            // rt_cfg_would_change distinguishes unchanged vs modified config values.
+            assert !rt_cfg_would_change("bloodstream.pack", "1")
+            assert rt_cfg_would_change("bloodstream.pack", "2")
+            assert rt_cfg_would_change("bloodstream.new_key", "x")
+
+            // HOOK_CONFIG_RELOAD dispatches to subscribed dynamic mod.
+            let sh: u64 = std.hot.box_new<V41MockDynState>(V41MockDynState {
+                slot: BUILTIN_MOD_COUNT,
+                seen: Vec.new<V41CmdSeen>(),
+                reload_count: 0u32,
+            })
+            let c_rl: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            provide { V41MockDyn(sh) } {
+                rt_dispatch_config_reload_with(mut c_rl)
+            }
+            let st_rl: V41MockDynState = std.hot.box_take<V41MockDynState>(sh)
+            assert st_rl.reload_count == 1u32
+            std.hot.box_put<V41MockDynState>(sh, move st_rl)
+
+            // Disabling sibling bloodstream slot or owning base slot disables shader host backend.
+            c_rl.agent.mod_enabled[bs_slot] = false
+            assert !rt_bloodstream_shader_host_active(c_rl)
+            c_rl.agent.mod_enabled[bs_slot] = true
+            assert rt_bloodstream_shader_host_active(c_rl)
+            c_rl.loader.slots[dslot].enabled = false
+            assert !rt_bloodstream_shader_host_active(c_rl)
+            c_rl.loader.slots[dslot].enabled = true
+            c_rl.loader.slots[dslot].quarantined = true
+            assert !rt_bloodstream_shader_host_active(c_rl)
+            std.hot.box_put<RuntimeCore>(ch, move c_rl)
+        }
+    }
+}
+
+test "v41_rt_empty_hud_2d_zero_gl_and_poll_control_throttle" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 800u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 600u32)
+            raw_write_f32(f_addr + wire.HF_GUI_SCALE, 1.0f32)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert test_set_cfg(0u64, "hud.hidden", "0") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let uh: u64 = ui_handle()
+
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m0.bloodstream.drawer_open = false
+            m0.vitals.visible = false
+            m0.siphon.hud_open = false
+            m0.ember.hud_open = false
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c0.ui_icons_dirty = false
+            c0.agent.ready = false
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            // Warm GL once, then verify empty HOOK_HUD_2D with hud.hidden=0 skips save/bind/restore and writes 0 excl_x.
+            let _h_warm: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let ctx_w: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            ctx_w.font_dirty = false
+            assert ctx_w.inst_count_48 == 0u32
+            assert !ui.has_pending_gpu_work(ctx_w)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_w)
+
+            raw_write_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X, 555u32)
+            let calls0: u64 = test_w6_mock_call_len(mock)
+            let saves0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState)
+            let fbos0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.BindFbo)
+            let rests0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.RestoreState)
+            let _h_empty: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState) == saves0
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.BindFbo) == fbos0
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.RestoreState) == rests0
+            assert test_w6_mock_call_len(mock) == calls0
+            assert raw_read_u32(f_addr + wire.HF_OUT_RIGHT_EXCL_X) == 0u32
+
+            // poll_control_inner 20 Hz (50 ms) idle throttle & bypass rules.
+            let probe_dir: str = test_temp_subdir("v41-idle-poll")
+            let cp: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let mp: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            cp.game_dir = probe_dir
+            cp.agent.ready = true
+            assert !cp.has_polled_control
+
+            raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 1u64)
+            raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_000_000_000u64)
+            assert poll_control_inner(mut cp, mut mp, f_addr, false) == 0i32
+            assert cp.has_polled_control && cp.last_control_poll_ns == 1_000_000_000u64
+
+            // Within 50 ms on frame_index > 0: throttled.
+            raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 2u64)
+            raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_010_000_000u64)
+            assert poll_control_inner(mut cp, mut mp, f_addr, false) == 0i32
+            assert cp.last_control_poll_ns == 1_000_000_000u64
+
+            // frame_index == 0 always polls immediately.
+            raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 0u64)
+            raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_015_000_000u64)
+            assert poll_control_inner(mut cp, mut mp, f_addr, false) == 0i32
+            assert cp.last_control_poll_ns == 1_015_000_000u64
+
+            // Pending config/command bypasses throttle immediately and drains.
+            cp.agent.pending_configs.push(agent.ConfigUpdate { key: "v41.ping", value: "ok" })
+            raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 3u64)
+            raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_020_000_000u64)
+            assert poll_control_inner(mut cp, mut mp, f_addr, false) == 0i32
+            assert cp.last_control_poll_ns == 1_020_000_000u64
+            assert cp.agent.pending_configs.len() == 0u64
+
+            // Active capture bypasses throttle immediately.
+            cp.mvid.active = true
+            cp.agent.rec.state = video.RecordState.Recording
+            raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 4u64)
+            raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_025_000_000u64)
+            assert poll_control_inner(mut cp, mut mp, f_addr, false) == 0i32
+            assert cp.last_control_poll_ns == 1_025_000_000u64
+            cp.mvid.active = false
+            cp.agent.rec.state = video.RecordState.Idle
+
+            // 1 ns short of 50 ms stays throttled; exact 50 ms boundary polls.
+            raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 5u64)
+            raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_074_999_999u64)
+            assert poll_control_inner(mut cp, mut mp, f_addr, false) == 0i32
+            assert cp.last_control_poll_ns == 1_025_000_000u64
+            raw_write_u64(f_addr + wire.HF_FRAME_INDEX, 6u64)
+            raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 1_075_000_000u64)
+            assert poll_control_inner(mut cp, mut mp, f_addr, false) == 0i32
+            assert cp.last_control_poll_ns == 1_075_000_000u64
+
+            cp.agent.ready = false
+            cp.game_dir = ""
+            std.hot.box_put<BuiltinMods>(mh, move mp)
+            std.hot.box_put<RuntimeCore>(ch, move cp)
+        }
+    }
+}
+
+test "v41_rt_command_exec_event_and_text_decode" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { LiveGlDispatch } {
+            assert rt_server_event_kind_for_hook(wire.HOOK_COMMAND_EXEC) == wire.EV_COMMAND_EXEC
+            assert wire.EV_COMMAND_EXEC == 14u16
+
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, 0x0000_0001_0000_0009u64)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            c0.dyn_hooks[slot.to_u64()] = wire.HOOK_COMMAND_EXEC
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new<V41MockDynState>(V41MockDynState {
+                slot: slot,
+                seen: Vec.new<V41CmdSeen>(),
+                reload_count: 0u32,
+            })
+
+            // 1. Ring EV_COMMAND_EXEC supplies ev.a as player_id and HF_STATUS_DATA supplies command text.
+            let cmd1: [u8] = "/tp 1 2 3"
+            raw_write_u32(f_addr + wire.HF_STATUS_LEN, cmd1.len().to_u32())
+            sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, cmd1)
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_COMMAND_EXEC,
+                mods: 0u16,
+                a: 77i32,
+                b: 0x1234i32,
+                c: wire.HF_STATUS_DATA.to_u32(),
+            })
+            provide { V41MockDyn(sh) } {
+                let _r1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMMAND_EXEC)
+            }
+
+            // 2. Fallback without ring event uses HF_COMBAT_LOOT_ACTOR when non-zero, and clamps > 764 B cleanly.
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, 0x0000_0005_0000_0099u64)
+            let big: Vec<u8> = Vec.filled<u8>(wire.STATUS_MAX_BYTES, 'a')
+            // Put a 2-byte UTF-8 lead byte at index 763 so clamping to 764 trims to 763 valid bytes.
+            big[wire.STATUS_MAX_BYTES - 1u64] = 0xC3u8
+            raw_write_u32(f_addr + wire.HF_STATUS_LEN, 9999u32)
+            sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, big.view_of())
+            provide { V41MockDyn(sh) } {
+                let _r2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMMAND_EXEC)
+            }
+
+            // 3. Invalid non-truncated UTF-8 yields empty string.
+            let bad: [u8; 3] = ['/', 0xFFu8, 'x']
+            raw_write_u32(f_addr + wire.HF_STATUS_LEN, 3u32)
+            sys.SysC.msys_mem_write(f_addr + wire.HF_STATUS_DATA, bad)
+            provide { V41MockDyn(sh) } {
+                let _r3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMMAND_EXEC)
+            }
+
+            // After dispatch, current_event and current_command_text are cleared.
+            let ba: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert ba.current_event == marrow.event_context_empty()
+            assert ba.current_command_text.len() == 0u64
+            std.hot.box_put<HostBridge>(bh, move ba)
+
+            let st: V41MockDynState = std.hot.box_take<V41MockDynState>(sh)
+            assert st.seen.len() == 3u64
+            assert st.seen[0u64].hook_bit == wire.HOOK_COMMAND_EXEC
+            assert st.seen[0u64].ev.hook_id == 39u16
+            assert st.seen[0u64].ev.player_id == 77u32
+            assert st.seen[0u64].ev.block_state_id == 0x1234u32
+            assert st.seen[0u64].ev.meta_id == wire.HF_STATUS_DATA.to_u32()
+            assert st.seen[0u64].cmd_text == "/tp 1 2 3"
+
+            assert st.seen[1u64].ev.hook_id == 39u16
+            assert st.seen[1u64].ev.player_id == 0x99u32
+            let raw2: [u8] = st.seen[1u64].cmd_text
+            assert raw2.len() == wire.STATUS_MAX_BYTES - 1u64
+            assert std.bytes.is_valid_utf8(raw2)
+
+            assert st.seen[2u64].cmd_text.len() == 0u64
+            std.hot.box_put<V41MockDynState>(sh, move st)
+        }
+    }
+}
+
+test "v41_rt_gbuffer_geom_drawn_and_msfu_identity_camera_merge" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("v41-rt-msfu-gb")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let sh_dir: str = path_join(dir, "shaders")
+            std.sys.Fs.make_dir_all(sh_dir)?
+            let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+            let fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_terrain.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_terrain.fsh"), fsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_skybasic.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_skybasic.fsh"), fsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.fsh"), fsh)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 320u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 240u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_COLOR_TEX, 11u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_DEPTH_TEX, 12u32)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                let mh_d: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_d != 0u64 {
+                    let md: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_d)
+                    md.bloodstream.active_zip_pack = .None
+                    md.bloodstream.committed_zip_pack = .None
+                    md.bloodstream.zip_packs.clear()
+                    std.hot.box_put<BuiltinMods>(mh_d, move md)
+                }
+                rt_shutdown()
+            }
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c_gl: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            maybe_init_gl(mut c_gl, false)
+            assert c_gl.gl_ready
+            std.hot.box_put<RuntimeCore>(ch, move c_gl)
+
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m0.bloodstream = bloodstream.BloodstreamState.new()
+            bloodstream.pr_set_gbuffers_enabled(mut m0.bloodstream.pass_rt, true)
+            let act = bloodstream.activate_shaderpack_path_gpu(
+                mut m0.bloodstream,
+                "v41-gb-pack",
+                dir,
+                0i32,
+                bloodstream.ShaderPackOptions.new(),
+                bloodstream.CoreUpgradeConfig.default_330(),
+                320u32,
+                240u32,
+            )
+            assert act is .Ok(_)
+            assert bloodstream.pr_ensure_gbuffer_targets(mut m0.bloodstream.pass_rt)
+            assert m0.bloodstream.pass_rt.gbuffer_ready
+            let iris_ubo: u32 = m0.bloodstream.pass_rt.pool.iris_ubo
+            assert iris_ubo != 0u32
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+
+            // QUERY_SHADER_STAGE_FBOS (15) returns 108 B (27 * u32 LE) with slot 0 always 0,
+            // and 108 zero bytes when gbuffers_enabled is false.
+            assert rt_query(wire.QUERY_SHADER_STAGE_FBOS, 0u64, 0u64, 0u64) == wire.SHADER_STAGE_FBOS_BYTES.to_i64()
+            let m_q: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            let saved_fbo0: u32 = m_q.bloodstream.pass_rt.stage_fbos[0u64]
+            let saved_fbo11: u32 = m_q.bloodstream.pass_rt.stage_fbos[11u64]
+            let saved_fbo14: u32 = m_q.bloodstream.pass_rt.stage_fbos[14u64]
+            m_q.bloodstream.pass_rt.stage_fbos[0u64] = 999u32
+            m_q.bloodstream.pass_rt.stage_fbos[11u64] = 44u32
+            m_q.bloodstream.pass_rt.stage_fbos[14u64] = 55u32
+            std.hot.box_put<BuiltinMods>(mh, move m_q)
+            let qf_on: Vec<u8> = test_bytes_query(QUERY_SHADER_STAGE_FBOS, 0u64)
+            assert qf_on.len() == 108u64
+            assert wire.get_u32_le(qf_on.view_of(), 0u64) == 0u32
+            assert wire.get_u32_le(qf_on.view_of(), 11u64 * 4u64) == 44u32
+            assert wire.get_u32_le(qf_on.view_of(), 14u64 * 4u64) == 55u32
+            let m_q2: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_q2.bloodstream.pass_rt.gbuffers_enabled = false
+            std.hot.box_put<BuiltinMods>(mh, move m_q2)
+            let qf_off: Vec<u8> = test_bytes_query(QUERY_SHADER_STAGE_FBOS, 0u64)
+            assert qf_off.len() == 108u64
+            assert wire.get_u32_le(qf_off.view_of(), 11u64 * 4u64) == 0u32
+            assert wire.get_u32_le(qf_off.view_of(), 14u64 * 4u64) == 0u32
+            let m_q3: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_q3.bloodstream.pass_rt.gbuffers_enabled = true
+            m_q3.bloodstream.pass_rt.stage_fbos[0u64] = saved_fbo0
+            m_q3.bloodstream.pass_rt.stage_fbos[11u64] = saved_fbo11
+            m_q3.bloodstream.pass_rt.stage_fbos[14u64] = saved_fbo14
+            std.hot.box_put<BuiltinMods>(mh, move m_q3)
+
+            // Frame 1 (before any WORLD_POST): identity-camera MSFU must merge current HostFrame perspective proj_a.
+            let proj_a: math.M4 = math.m4_perspective(1.1f32, 320.0f32 / 240.0f32, 0.05f32, 256.0f32)
+            let mv_a: math.M4 = math.m4_identity()
+            mv_a.m[12] = 5.0f32
+            v41_write_m4_offheap(f_addr, wire.HF_GBUFFER_PROJ, proj_a)
+            v41_write_m4_offheap(f_addr, wire.HF_GBUFFER_MV, mv_a)
+            let msfu1: str = test_w9_build_msfu_hex(6000i32, -1i32, 3i32, 12.5f64)
+            assert test_set_cfg(0u64, "shader.msfu_hex", msfu1) == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+
+            let ubo1: Vec<u8> = gl_api.mock_gl_read_buffer(mock, iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+            assert ubo1.len() == gpu.IRIS_UBO_BYTES
+            let got_proj1: math.M4 = math.m4_read_le(ubo1.view_of(), gpu.IRIS_UBO_OFF_GBUFFER_PROJECTION)
+            assert std.f32.abs(got_proj1.m[0] - proj_a.m[0]) < 1.0e-4f32
+            assert std.f32.abs(got_proj1.m[5] - proj_a.m[5]) < 1.0e-4f32
+            assert wire.get_i32_le(ubo1.view_of(), gpu.IRIS_UBO_OFF_WORLD_TIME) == 6000i32
+
+            // Duplicate HOOK_WORLD_GBUFFER in same frame emits 0 GL calls.
+            let c_dup0: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            assert test_w6_mock_call_len(mock) == c_dup0
+
+            // Mark-only bloodstream.geom_drawn rejects invalid input and emits 0 GL calls on "1".
+            assert test_set_cfg(0u64, "bloodstream.geom_drawn", "maybe") == -2i32
+            let c_mk0: u64 = test_w6_mock_call_len(mock)
+            assert test_set_cfg(0u64, "bloodstream.geom_drawn", "1") == 0i32
+            assert test_w6_mock_call_len(mock) == c_mk0
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+            let m_after1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert !m_after1.bloodstream.pass_rt.last_seeded_color
+            std.hot.box_put<BuiltinMods>(mh, move m_after1)
+
+            // Frame 2: identity-camera MSFU must merge frame 2's proj_b, NOT stale proj_a cached at WORLD_POST.
+            let proj_b: math.M4 = math.m4_perspective(1.5f32, 320.0f32 / 240.0f32, 0.1f32, 128.0f32)
+            assert std.f32.abs(proj_b.m[5] - proj_a.m[5]) > 0.1f32
+            v41_write_m4_offheap(f_addr, wire.HF_GBUFFER_PROJ, proj_b)
+            let msfu2: str = test_w9_build_msfu_hex(7500i32, 0i32, 1i32, 42.0f64)
+            assert test_set_cfg(0u64, "shader.msfu_hex", msfu2) == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            let ubo2: Vec<u8> = gl_api.mock_gl_read_buffer(mock, iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+            let got_proj2: math.M4 = math.m4_read_le(ubo2.view_of(), gpu.IRIS_UBO_OFF_GBUFFER_PROJECTION)
+            assert std.f32.abs(got_proj2.m[5] - proj_b.m[5]) < 1.0e-4f32
+            assert wire.get_i32_le(ubo2.view_of(), gpu.IRIS_UBO_OFF_WORLD_TIME) == 7500i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+
+            // Frame 3: calling bloodstream.geom_drawn="1" before HOOK_WORLD_GBUFFER suppresses late clear (0 GL calls).
+            let c_late0: u64 = test_w6_mock_call_len(mock)
+            assert test_set_cfg(0u64, "bloodstream.geom_drawn", "1") == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            assert test_w6_mock_call_len(mock) == c_late0
+            assert test_set_cfg(0u64, "bloodstream.geom_drawn", "0") == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+            assert gl_api.mock_gl_is_balanced(mock)
+        }
+    }
+}
+
+test "v41_rt_mounted_clot_font_include_replace" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let uh: u64 = ui_handle()
+        let prev_ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        let root_json: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}"
+        let root_b: [u8] = root_json
+        let inc4: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\"\\uE000\":4}}]}"
+        let inc9: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\"\\uE000\":9}}]}"
+        let inc4_b: [u8] = inc4
+        let inc9_b: [u8] = inc9
+
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb, MC_FONT_DEFAULT_VFS_PATH, root_b)
+        let clot_raw: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        let clot_addr: u64 = test_alloc_copy(clot_raw.view_of())
+        defer RtC.mrt_free(clot_addr)
+
+        let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        let prev_json: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_default_json, Vec.new<u8>())
+        let prev_addr: u64 = core.clot_addrs[0u64]
+        let prev_len: u64 = core.clot_lens[0u64]
+        let prev_gen: u64 = core.clot_gens[0u64]
+        core.clot_addrs[0u64] = clot_addr
+        core.clot_lens[0u64] = clot_raw.len()
+        core.clot_gens[0u64] = 0u64
+        let mods: BuiltinMods = BuiltinMods.new()
+
+        // Root comes only from mounted .clot (core.mc_font_default_json is empty).
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc4_b, false)) == 0i32
+        apply_pending_mc_fonts(core)
+        let c1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert c1.use_unicode_atlas && ui.measure_utf8(c1.font_bridge, "\u{E000}", false) == 4i32
+        std.hot.box_put<ui.UiContext>(uh, move c1)
+
+        // Replacing include re-reads mounted root and updates glyph advance to 9.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc9_b, false)) == 0i32
+        let c2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert c2.use_unicode_atlas && ui.measure_utf8(c2.font_bridge, "\u{E000}", false) == 9i32
+        std.hot.box_put<ui.UiContext>(uh, move c2)
+
+        // Clearing include disables Unicode; restoring inc4 brings advance 4 back.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "") == 0i32
+        let c3: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert !c3.use_unicode_atlas
+        std.hot.box_put<ui.UiContext>(uh, move c3)
+
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc4_b, false)) == 0i32
+        let c4: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert c4.use_unicode_atlas && ui.measure_utf8(c4.font_bridge, "\u{E000}", false) == 4i32
+        std.hot.box_put<ui.UiContext>(uh, move prev_ctx)
+
+        core.clot_addrs[0u64] = prev_addr
+        core.clot_lens[0u64] = prev_len
+        core.clot_gens[0u64] = prev_gen
+        core.mc_font_default_json = move prev_json
+        std.hot.box_put<RuntimeCore>(ch, move core)
     }
 }

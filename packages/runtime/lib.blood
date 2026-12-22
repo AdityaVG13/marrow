@@ -12,6 +12,8 @@ priv const I32_MAX_U32: u32 = 0x7FFF_FFFFu32
 priv const RT_SERVER_EVENT_DRAIN_LIMIT: u32 = 4096u32
 priv const RT_MAX_BLOCK_EVENTS_PER_TICK: u32 = 64u32
 priv const CFG_SHADER_MSFU_HEX: str = "shader.msfu_hex"
+priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
+priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
 
 /// Query opcode `14`: alias of `wire.QUERY_SHADER_STATE` returning the packed 124-byte
 /// little-endian active Bloodstream G-buffer and shadow state snapshot (`enabled: u8`,
@@ -21,6 +23,13 @@ pub const QUERY_SHADER_STATE: u64 = wire.QUERY_SHADER_STATE
 
 /// Byte length of the packed `QUERY_SHADER_STATE` response buffer (`124` bytes).
 pub const QUERY_SHADER_STATE_BYTES: u64 = wire.SHADER_STATE_WIRE_BYTES
+
+/// Query opcode `15`: alias of `wire.QUERY_SHADER_STAGE_FBOS` returning the packed 108-byte
+/// little-endian `stage_fbos[27]: u32` table from `bloodstream.pr_export_stage_fbos`.
+pub const QUERY_SHADER_STAGE_FBOS: u64 = wire.QUERY_SHADER_STAGE_FBOS
+
+/// Byte length of the packed `QUERY_SHADER_STAGE_FBOS` response buffer (`108` bytes).
+pub const QUERY_SHADER_STAGE_FBOS_BYTES: u64 = wire.SHADER_STAGE_FBOS_BYTES
 
 priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
     let base: i32 = if px > 0i32 { px } else { 1i32 }
@@ -839,7 +848,7 @@ priv fn sync_clot_mod_tables_locked(mut core: RuntimeCore) needs { sys.SysC, RtC
     if bh != 0u64 {
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         sync_clot_mod_tables(mut core, mut b)
-        core.active_hooks_mask = compute_active_hooks(core, b.mods)
+        core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
         std.hot.box_put<HostBridge>(bh, move b)
     }
     if core.frame_addr != 0u64 {
@@ -995,7 +1004,7 @@ priv fn try_load_clot_bmod_post_init_with_dyn(
             sync_loader_mods_into_tables(mut core, mut b)
             sync_clot_mod_tables(mut core, mut b)
             flush_pending_logs_from_bridge(mut core, mut b)
-            core.active_hooks_mask = compute_active_hooks(core, b.mods)
+            core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
             std.hot.box_put<HostBridge>(bh, move b)
         }
         write_active_mask(core.frame_addr, core.active_hooks_mask)
@@ -1223,6 +1232,8 @@ priv fn rt_server_event_kind_for_hook(hook_bit: u64) -> u16 {
         wire.EV_CHUNK_LOAD
     } else if hook_bit == wire.HOOK_CHUNK_UNLOAD {
         wire.EV_CHUNK_UNLOAD
+    } else if hook_bit == wire.HOOK_COMMAND_EXEC {
+        wire.EV_COMMAND_EXEC
     } else {
         0u16
     }
@@ -1245,6 +1256,12 @@ priv fn rt_u32_bits_to_i32(v: u32) -> i32 {
     let tmp: [u8; 4] = [0u8; 4]
     wire.put_u32_le(mut tmp, 0u64, v)
     wire.get_i32_le(tmp, 0u64)
+}
+
+priv fn rt_i32_bits_to_u32(v: i32) -> u32 {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    wire.get_u32_le(tmp, 0u64)
 }
 
 priv fn rt_unpack_pos64(pos64: u64) -> (i32, i32, i32) {
@@ -1396,6 +1413,22 @@ priv fn rt_decode_server_event(
         ctx.z = rt_u32_bits_to_i32(ev.c)
         return (0u64, ctx)
     }
+    if ev.kind == wire.EV_COMMAND_EXEC {
+        ctx.hook_id = rt_hook_bit_to_id(wire.HOOK_COMMAND_EXEC)
+        let sender_bits: u32 = rt_i32_bits_to_u32(ev.a)
+        if sender_bits != 0u32 {
+            ctx.player_id = sender_bits
+        } else {
+            let actor: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR)
+            if actor != 0u64 {
+                ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
+            }
+        }
+        ctx.flags = ev.mods.to_u32()
+        ctx.block_state_id = rt_i32_bits_to_u32(ev.b)
+        ctx.meta_id = ev.c
+        return (wire.HOOK_COMMAND_EXEC, ctx)
+    }
     (0u64, marrow.event_context_empty())
 }
 
@@ -1462,8 +1495,27 @@ priv fn rt_event_from_frame(
         if ctx.flags == 0u32 && mb_flags != 0u32 {
             ctx.flags = mb_flags
         }
+    } else if hook_bit == wire.HOOK_COMMAND_EXEC {
+        let actor: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR)
+        if actor != 0u64 {
+            ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
+        }
     }
     ctx
+}
+
+priv fn rt_decode_command_text_from_frame(frame_bytes: [u8]) -> str {
+    if frame_bytes.len() < wire.HOST_FRAME_BYTES {
+        return ""
+    }
+    let raw_len: u64 = wire.get_u32_le(frame_bytes, wire.HF_STATUS_LEN).to_u64()
+    let was_truncated: bool = raw_len > wire.STATUS_MAX_BYTES
+    let raw: [u8] = wire.host_status_read(frame_bytes)
+    let valid_n: u64 = svc_utf8_clamped_len(raw, was_truncated)
+    if valid_n == 0u64 {
+        return ""
+    }
+    bytes_to_str(raw[0u64..valid_n])
 }
 
 priv fn rt_set_bridge_current_event(ev: marrow.EventContext) needs { RtC } {
@@ -1473,6 +1525,16 @@ priv fn rt_set_bridge_current_event(ev: marrow.EventContext) needs { RtC } {
     }
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     b.current_event = ev
+    std.hot.box_put<HostBridge>(bh, move b)
+}
+
+priv fn rt_set_bridge_current_command_text(move cmd_text: str) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    b.current_command_text = move cmd_text
     std.hot.box_put<HostBridge>(bh, move b)
 }
 
@@ -1535,6 +1597,8 @@ priv fn rt_refresh_inv_on_delta(mut core: RuntimeCore) needs { sys.SysC, RtC } {
 // 4 is SLOT_AGENT_MOUSE_MIRROR, 6 is SLOT_GL_AUX, 7 is SLOT_WORKER_POOL).
 priv const SLOT_RUNTIME_FLAGS: u32 = 5u32
 priv const RT_FLAG_DEPTHTEX1_COPIED: u64 = 1u64 << 0u64
+priv const RT_FLAG_GBUFFER_BEGUN: u64 = 1u64 << 1u64
+priv const RT_FLAG_GEOM_DRAWN: u64 = 1u64 << 2u64
 
 priv const RT_STAGE_ID_NONE: u32 = 0u32
 priv const RT_STAGE_ID_SHADOW: u32 = 1u32
@@ -1571,6 +1635,15 @@ priv fn rt_get_runtime_flag(bit: u64) -> bool needs { RtC } {
 priv fn rt_set_runtime_flag(bit: u64, on: bool) needs { RtC } {
     let cur: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
     let next: u64 = if on { cur | bit } else { cur & (~bit) }
+    if next != cur {
+        RtC.mrt_slot_set(SLOT_RUNTIME_FLAGS, next)
+    }
+}
+
+priv fn rt_reset_gbuffer_frame_flags() needs { RtC } {
+    let cur: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
+    let mask: u64 = RT_FLAG_DEPTHTEX1_COPIED | RT_FLAG_GBUFFER_BEGUN | RT_FLAG_GEOM_DRAWN
+    let next: u64 = cur & (~mask)
     if next != cur {
         RtC.mrt_slot_set(SLOT_RUNTIME_FLAGS, next)
     }
@@ -1733,7 +1806,137 @@ priv fn rt_bloodstream_gbuffer_active(core: RuntimeCore, bs: bloodstream.Bloodst
         && bs.pass_rt.gbuffers_enabled
         && bs.pass_rt.gbuffer_ready
         && core.gl_ready
-        && builtin_active(core, 0u32)
+        && rt_bloodstream_shader_host_active(core)
+}
+
+priv fn rt_m4_is_finite(m: math.M4) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(m.m[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rt_is_identity_mat4(m: math.M4) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let expected: f32 = if (i % 5u64) == 0u64 { 1.0f32 } else { 0.0f32 }
+        if !std.f32.is_finite(m.m[i]) || std.f32.abs(m.m[i] - expected) > 1.0e-5f32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rt_is_zero_mat4(m: math.M4) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(m.m[i]) || std.f32.abs(m.m[i]) > 1.0e-5f32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rt_v3_is_zero(v: math.V3) -> bool {
+    std.f32.abs(v.x) <= 1.0e-6f32 && std.f32.abs(v.y) <= 1.0e-6f32 && std.f32.abs(v.z) <= 1.0e-6f32
+}
+
+priv fn rt_msfu_has_identity_camera(mf: gpu.StdUniformFrame) -> bool {
+    let proj_unpop: bool = rt_is_identity_mat4(mf.gbuffer_projection) || rt_is_zero_mat4(mf.gbuffer_projection)
+    let mv_unpop: bool = rt_is_identity_mat4(mf.gbuffer_model_view) || rt_is_zero_mat4(mf.gbuffer_model_view)
+    proj_unpop && mv_unpop
+}
+
+priv fn rt_iris_has_valid_perspective(u: gpu.IrisUniformBlock) -> bool {
+    rt_m4_is_finite(u.gbuffer_projection) && gpu.extract_perspective_near_far(u.gbuffer_projection).is_some()
+}
+
+priv fn rt_merge_host_iris_over_msfu(mut mf: gpu.StdUniformFrame, host: gpu.IrisUniformBlock) {
+    mf.gbuffer_model_view = host.gbuffer_model_view
+    mf.gbuffer_model_view_inverse = host.gbuffer_model_view_inverse
+    mf.gbuffer_projection = host.gbuffer_projection
+    mf.gbuffer_projection_inverse = host.gbuffer_projection_inverse
+    if rt_is_identity_mat4(mf.gbuffer_previous_model_view) || rt_is_zero_mat4(mf.gbuffer_previous_model_view) {
+        mf.gbuffer_previous_model_view = host.gbuffer_previous_model_view
+    }
+    if rt_is_identity_mat4(mf.gbuffer_previous_projection) || rt_is_zero_mat4(mf.gbuffer_previous_projection) {
+        mf.gbuffer_previous_projection = host.gbuffer_previous_projection
+    }
+    mf.near = host.near
+    mf.far = host.far
+    mf.fog_start = host.fog_start
+    mf.fog_end = host.fog_end
+    if rt_v3_is_zero(mf.camera_position) && !rt_v3_is_zero(host.camera_position) {
+        mf.camera_position = host.camera_position
+        mf.camera_position_f64 = [
+            host.camera_position.x.to_f64(),
+            host.camera_position.y.to_f64(),
+            host.camera_position.z.to_f64(),
+        ]
+    }
+    if rt_v3_is_zero(mf.previous_camera_position) && !rt_v3_is_zero(host.previous_camera_position) {
+        mf.previous_camera_position = host.previous_camera_position
+        mf.previous_camera_position_f64 = [
+            host.previous_camera_position.x.to_f64(),
+            host.previous_camera_position.y.to_f64(),
+            host.previous_camera_position.z.to_f64(),
+        ]
+    }
+    if mf.world_time == 0i32 && mf.world_day == 0i32 && (host.world_time != 0i32 || host.world_day != 0i32) {
+        mf.world_time = host.world_time
+        mf.world_day = host.world_day
+    }
+    if mf.eye_brightness[0] == 0i32 && mf.eye_brightness[1] == 0i32 {
+        mf.eye_brightness = [host.eye_brightness[0], host.eye_brightness[1]]
+    }
+    if mf.eye_brightness_smooth[0] == 0i32 && mf.eye_brightness_smooth[1] == 0i32 {
+        mf.eye_brightness_smooth = [host.eye_brightness_smooth[0], host.eye_brightness_smooth[1]]
+    }
+    if mf.rain_strength == 0.0f32 && host.rain_strength != 0.0f32 {
+        mf.rain_strength = host.rain_strength
+    }
+    if mf.wetness == 0.0f32 && host.wetness != 0.0f32 {
+        mf.wetness = host.wetness
+    }
+    if mf.eye_altitude == 0.0f32 && host.eye_altitude != 0.0f32 {
+        mf.eye_altitude = host.eye_altitude
+    }
+    if mf.is_eye_in_water == 0i32 && host.is_eye_in_water != 0i32 {
+        mf.is_eye_in_water = host.is_eye_in_water
+    }
+    if mf.night_vision == 0.0f32 && host.night_vision != 0.0f32 {
+        mf.night_vision = host.night_vision
+    }
+    if mf.blindness == 0.0f32 && host.blindness != 0.0f32 {
+        mf.blindness = host.blindness
+    }
+    if mf.darkness_factor == 0.0f32 && host.darkness_factor != 0.0f32 {
+        mf.darkness_factor = host.darkness_factor
+    }
+    if rt_v3_is_zero(mf.fog_color) && !rt_v3_is_zero(host.fog_color) {
+        mf.fog_color = host.fog_color
+    }
+    if rt_v3_is_zero(mf.sky_color) && !rt_v3_is_zero(host.sky_color) {
+        mf.sky_color = host.sky_color
+    }
+    if mf.sun_angle == 0.0f32 && mf.shadow_angle == 0.0f32 {
+        mf.sun_position = host.sun_position
+        mf.moon_position = host.moon_position
+        mf.shadow_light_position = host.shadow_light_position
+        mf.up_position = host.up_position
+    }
+    if !std.f32.is_finite(mf.view_width) || mf.view_width <= 0.0f32 {
+        mf.view_width = host.view_width
+    }
+    if !std.f32.is_finite(mf.view_height) || mf.view_height <= 0.0f32 {
+        mf.view_height = host.view_height
+    }
 }
 
 priv fn rt_sync_bloodstream_geometry_frame(
@@ -1741,17 +1944,43 @@ priv fn rt_sync_bloodstream_geometry_frame(
     frame_bytes: [u8],
 ) needs { gl_api.GlDispatch } {
     bloodstream.pack_ubo(mut bs, frame_bytes)
-    if bloodstream.bs_has_pending_msfu(bs) {
-        let pending: [u8; 992] = bloodstream.bs_pending_msfu_bytes(bs)
-        if bloodstream.pr_apply_msfu_bytes_gpu(mut bs.pass_rt, pending) {
-            return
-        }
-    }
     let iris: gpu.IrisUniformBlock = bloodstream.build_iris_uniforms_from_frame(
         frame_bytes,
         bs.pass_rt.view_w,
         bs.pass_rt.view_h,
     )
+    if bloodstream.bs_has_pending_msfu(bs) {
+        let pending: [u8; 992] = bloodstream.bs_pending_msfu_bytes(bs)
+        if gpu.parse_msfu_uniforms(pending) is .Some((mf, _dim_id)) {
+            if rt_msfu_has_identity_camera(mf) && rt_iris_has_valid_perspective(iris) {
+                let merged_f: gpu.StdUniformFrame = move mf
+                let had_zero_cam: bool = rt_v3_is_zero(merged_f.camera_position)
+                let had_zero_prev_cam: bool = rt_v3_is_zero(merged_f.previous_camera_position)
+                rt_merge_host_iris_over_msfu(mut merged_f, iris)
+                let merged_raw: [u8; 992] = pending
+                if gpu.pack_std_uniform_frame_std140(
+                    merged_f,
+                    mut merged_raw[gpu.MSFU_OFF_STD_UBO..gpu.MSFU_OFF_EXT_BASE],
+                ) {
+                    if had_zero_cam && !rt_v3_is_zero(iris.camera_position) {
+                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_CAMERA_POS_F64, iris.camera_position.x.to_f64())
+                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_CAMERA_POS_F64 + 8u64, iris.camera_position.y.to_f64())
+                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_CAMERA_POS_F64 + 16u64, iris.camera_position.z.to_f64())
+                    }
+                    if had_zero_prev_cam && !rt_v3_is_zero(iris.previous_camera_position) {
+                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64, iris.previous_camera_position.x.to_f64())
+                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64 + 8u64, iris.previous_camera_position.y.to_f64())
+                        wire.put_f64_le(mut merged_raw, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64 + 16u64, iris.previous_camera_position.z.to_f64())
+                    }
+                    if bloodstream.pr_apply_msfu_bytes_gpu(mut bs.pass_rt, merged_raw) {
+                        return
+                    }
+                }
+            } else if bloodstream.pr_apply_msfu_bytes_gpu(mut bs.pass_rt, pending) {
+                return
+            }
+        }
+    }
     let std_frame: gpu.StdUniformFrame = gpu.StdUniformFrame.from_iris(iris)
     let id: math.M4 = math.m4_identity()
     let tex_mats: [math.M4; 8] = [
@@ -2183,7 +2412,7 @@ priv fn clear_failed_reload_slot(
             b.mods[idx].hooks_mask = 0u64
         }
         sync_mod_tables(mut core, mut b)
-        core.active_hooks_mask = compute_active_hooks(core, b.mods)
+        core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
         write_active_mask(core.frame_addr, core.active_hooks_mask)
     }
 }
@@ -2305,7 +2534,7 @@ priv fn reload_slot_with_dyn(
         if slot >= BUILTIN_MOD_COUNT && idx < b.mods.len() {
             b.mods[idx].hooks_mask = hmask
         }
-        core.active_hooks_mask = compute_active_hooks(core, b.mods)
+        core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
         write_active_mask(core.frame_addr, core.active_hooks_mask)
     }
     0i32
@@ -2620,12 +2849,20 @@ priv fn drain_agent_actions(
 
     let configs: Vec<agent.ConfigUpdate> = agent.take_pending_configs(mut core.agent)
     let cfg_i: u64 = 0u64
+    let any_cfg_reload: bool = false
     while cfg_i < configs.len() {
         let ck: str = configs[cfg_i].key.clone()
         let cv: str = configs[cfg_i].value.clone()
+        let want_reload: bool = core.initialized
+            && ck != CFG_SHADER_MSFU_HEX
+            && ck != CFG_BLOODSTREAM_GEOM_DRAWN
+            && rt_cfg_would_change(ck, cv)
         let rc: i32 = apply_config_inner(mut core, mut mods, 0u64, move ck, move cv)
         if rc == 0i32 {
             mask_dirty = true
+            if want_reload {
+                any_cfg_reload = true
+            }
         }
         cfg_i += 1u64
     }
@@ -2635,8 +2872,11 @@ priv fn drain_agent_actions(
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         defer std.hot.box_put<HostBridge>(bh, move b)
         sync_mod_tables(mut core, mut b)
-        core.active_hooks_mask = compute_active_hooks(core, b.mods)
+        core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
         write_active_mask(core.frame_addr, core.active_hooks_mask)
+    }
+    if any_cfg_reload {
+        rt_dispatch_config_reload(mut core)
     }
     all_cmds_ok
 }
@@ -2921,6 +3161,282 @@ priv fn builtin_active(core: RuntimeCore, slot: u32) -> bool needs { sys.SysC, R
         && !rt_gl_aux_is_builtin_shadowed(slot)
 }
 
+priv fn rt_slot_is_enabled_and_unquarantined(core: RuntimeCore, slot: u32) -> bool {
+    if slot >= MAX_MOD_SLOTS || agent.is_mod_quarantined(core.agent, slot) {
+        return false
+    }
+    let idx: u64 = slot.to_u64()
+    if idx < core.loader.slots.len() {
+        if core.loader.slots[idx].quarantined {
+            return false
+        }
+        if core.loader.slots[idx].active {
+            return core.loader.slots[idx].enabled
+        }
+    }
+    core.agent.mod_enabled[idx]
+}
+
+// Returns true when either built-in slot 0 bloodstream is active, or slot 0 is shadowed
+// by a mounted dynamic/fused bloodstream mod that is currently enabled and unquarantined
+// (along with its owning fused/clot bmod slot, if any).
+priv fn rt_bloodstream_shader_host_active(core: RuntimeCore) -> bool needs { sys.SysC, RtC } {
+    if builtin_active(core, 0u32) {
+        return true
+    }
+    if !rt_gl_aux_is_builtin_shadowed(0u32) || agent.is_mod_quarantined(core.agent, 0u32) {
+        return false
+    }
+    let n: u64 = core.agent.mod_ids.len()
+    let lim: u64 = if n > MAX_MOD_SLOTS.to_u64() { MAX_MOD_SLOTS.to_u64() } else { n }
+    let h_aux: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    let s: u64 = BUILTIN_MOD_COUNT.to_u64()
+    while s < lim {
+        if core.agent.mod_ids[s] == "bloodstream" {
+            let slot_u: u32 = s.to_u32()
+            if rt_slot_is_enabled_and_unquarantined(core, slot_u) {
+                let ok_owner: bool = if core.loader.parent_slot[s] != 0u16 {
+                    rt_slot_is_enabled_and_unquarantined(core, (core.loader.parent_slot[s] - 1u16).to_u32())
+                } else if h_aux != 0u64 {
+                    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h_aux)
+                    let owner_cs: u8 = aux.clot_meta_owner[s]
+                    let owner_bmod: u32 = if owner_cs != RT_CLOT_META_NONE && owner_cs.to_u32() < MAX_MMAP_SLOTS {
+                        aux.clot_bmod_slot[owner_cs.to_u64()]
+                    } else {
+                        MAX_MOD_SLOTS
+                    }
+                    std.hot.box_put<RtGlAux>(h_aux, move aux)
+                    if owner_bmod < MAX_MOD_SLOTS {
+                        rt_slot_is_enabled_and_unquarantined(core, owner_bmod)
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+                if ok_owner {
+                    return true
+                }
+            }
+        }
+        s += 1u64
+    }
+    false
+}
+
+priv fn rt_compute_active_hooks(core: RuntimeCore, mods_meta: Vec<ModMeta>) -> u64 needs { sys.SysC, RtC } {
+    let mask: u64 = compute_active_hooks(core, mods_meta)
+    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && rt_bloodstream_shader_host_active(core) {
+        mask | wire.HOOK_WORLD_SHADOW
+            | wire.HOOK_WORLD_GBUFFER
+            | wire.HOOK_WORLD_TRANSLUCENT
+            | wire.HOOK_WORLD_POST
+            | wire.HOOK_CLIENT_TICK
+    } else {
+        mask
+    }
+}
+
+priv fn rt_sync_shadowed_bloodstream_cfg(
+    mut core: RuntimeCore,
+    mut mods: BuiltinMods,
+    b: HostBridge,
+) {
+    let raw_gb: str = match b.config.lookup("bloodstream.gbuffers_enabled") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    if raw_gb != core.shadow_bs_last_gbuf_cfg {
+        core.shadow_bs_last_gbuf_cfg = raw_gb.clone()
+        let want_gb: bool = if raw_gb.len() == 0u64 {
+            false
+        } else {
+            parse_bool_cfg(raw_gb) ?? mods.bloodstream.pass_rt.gbuffers_enabled
+        }
+        let changed_gb: bool = mods.bloodstream.pass_rt.gbuffers_enabled != want_gb
+        bloodstream.pr_set_gbuffers_enabled(mut mods.bloodstream.pass_rt, want_gb)
+        if changed_gb && mods.bloodstream.pass_rt.ready {
+            core.shadow_bs_gbuf_dirty = true
+        }
+    }
+
+    let raw_zip: str = match b.config.lookup("bloodstream.zip_pack") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    if raw_zip != core.shadow_bs_last_zip_cfg {
+        core.shadow_bs_last_zip_cfg = raw_zip.clone()
+        if !has_ctrl_char(raw_zip) && !has_nul_byte(raw_zip) {
+            let _changed_zip: bool = bloodstream.apply_host_zip_config(mut mods.bloodstream, raw_zip.clone())
+        }
+    }
+
+    let raw_pack: str = match b.config.lookup("bloodstream.pack") {
+        .Some(v) if v.trim().len() > 0u64 => v.trim().clone(),
+        _ => match b.config.lookup("pack") {
+            .Some(v) => v.trim().clone(),
+            .None => "",
+        },
+    }
+    if raw_pack != core.shadow_bs_last_pack_cfg {
+        core.shadow_bs_last_pack_cfg = raw_pack.clone()
+        if raw_zip.len() == 0u64
+            || (mods.bloodstream.active_zip_pack.is_none() && mods.bloodstream.pending_zip_pack_id.is_empty())
+        {
+            if parse_u32_strict(raw_pack) is .Some(pidx) {
+                let pcnt: u32 = bloodstream.pack_count()
+                let safe_p: u32 = if pcnt > 0u32 && pidx >= pcnt { pcnt - 1u32 } else { pidx }
+                if safe_p != 0u32
+                    || (mods.bloodstream.active_zip_pack.is_none() && mods.bloodstream.pending_zip_pack_id.is_empty())
+                {
+                    let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
+                    apply_pack_and_knobs(mut core, mut mods, safe_p.to_i32(), true, empty_k)
+                }
+            }
+        }
+    }
+}
+
+priv fn rt_sync_shadowed_bloodstream_tick(
+    mut core: RuntimeCore,
+    mut mods: BuiltinMods,
+    bh: u64,
+) needs { sys.SysC, std.sys.Fs, RtC } {
+    let need_scan: bool = (!core.shadow_bs_scanned || bloodstream.has_pending_shaderpacks_scan(mods.bloodstream))
+        && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+    if need_scan && bh != 0u64 {
+        let b_s: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let has_gdir: bool = if core.game_dir.len() > 0u64 {
+            if b_s.config.lookup("game_dir").is_none() {
+                b_s.config.insert("game_dir", core.game_dir.clone())
+            }
+            true
+        } else {
+            match b_s.config.lookup("game_dir") {
+                .Some(v) => v.trim().len() > 0u64,
+                .None => false,
+            }
+        }
+        std.hot.box_put<HostBridge>(bh, move b_s)
+        if has_gdir {
+            provide { RuntimeHost(bh) } {
+                let _scanned: u32 = bloodstream.bs_autoscan_host_shaderpacks(mut mods.bloodstream)
+            }
+            core.shadow_bs_scanned = true
+        }
+    }
+    if bh != 0u64 {
+        let b_c: HostBridge = std.hot.box_take<HostBridge>(bh)
+        rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b_c)
+        flush_pending_logs_from_bridge(mut core, mut b_c)
+        std.hot.box_put<HostBridge>(bh, move b_c)
+    }
+}
+
+priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, RtC, ReloadDyn } {
+    if !core.initialized || !has_subscribed_dyn_mods_with(core, wire.HOOK_CONFIG_RELOAD) {
+        return
+    }
+    let hook_bit: u64 = wire.HOOK_CONFIG_RELOAD
+    let frame_addr: u64 = core.frame_addr
+    let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    let trap_ns: u64 = core.frame_begin_ns
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let q_before: u32 = core.loader.quarantined_count
+    let mask_dirty: bool = false
+    clear_dynamic_mod_context(hook_bit)
+
+    if (core.loader.active_hooks_mask & hook_bit) != 0u64 {
+        let ln: u64 = core.loader.slots.len()
+        let li: u64 = 0u64
+        while li < ln {
+            if core.loader.slots[li].active
+                && core.loader.slots[li].enabled
+                && !core.loader.slots[li].quarantined
+                && (core.loader.slots[li].hooks_mask & hook_bit) != 0u64
+            {
+                let slot_u: u32 = li.to_u32()
+                let dslot: u32 = core.loader.slots[li].dyn_slot
+                let mid: str = prepare_dynamic_mod_context(core, slot_u, hook_bit)
+                trap_buf[0u64] = 0u8
+                let _rc: i64 = ReloadDyn.call(dslot, wire.BMOD_OP_DISPATCH, frame_addr, hook_bit, mut trap_buf)
+                clear_dynamic_mod_context(hook_bit)
+                if trap_buf[0u64] != 0u8 {
+                    let msg: str = cbuf_to_str(trap_buf)
+                    core.last_error = msg.clone()
+                    let _q: bool = record_slot_trap(mut core.loader, slot_u, trap_ns, msg)
+                    let _aq: bool = agent.record_mod_trap(mut core.agent, slot_u, frame_idx, mid, msg)
+                }
+            }
+            li += 1u64
+        }
+    }
+    if core.loader.quarantined_count != q_before {
+        mask_dirty = true
+    }
+
+    let slot: u32 = 0u32
+    while slot < MAX_MOD_SLOTS {
+        let idx: u64 = slot.to_u64()
+        if !loader_slot_active_or_quarantined(core.loader, slot)
+            && (core.dyn_hooks[idx] & hook_bit) != 0u64
+            && core.agent.mod_enabled[idx]
+            && !agent.is_mod_quarantined(core.agent, slot)
+            && ReloadDyn.is_loaded(slot) != 0i32
+        {
+            let mid: str = prepare_dynamic_mod_context(core, slot, hook_bit)
+            trap_buf[0u64] = 0u8
+            let _rc: i64 = ReloadDyn.call(slot, wire.BMOD_OP_DISPATCH, frame_addr, hook_bit, mut trap_buf)
+            clear_dynamic_mod_context(hook_bit)
+            if trap_buf[0u64] != 0u8 {
+                let msg: str = cbuf_to_str(trap_buf)
+                core.last_error = msg.clone()
+                if agent.record_mod_trap(mut core.agent, slot, frame_idx, mid, msg) {
+                    mask_dirty = true
+                }
+            }
+        }
+        slot += 1u32
+    }
+
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        flush_pending_logs_from_bridge(mut core, mut b)
+        if mask_dirty {
+            sync_loader_mods_into_tables(mut core, mut b)
+            core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
+            if frame_addr != 0u64 {
+                write_active_mask(frame_addr, core.active_hooks_mask)
+            }
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+    }
+}
+
+priv fn rt_cfg_would_change(key: str, val: str) -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return true
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let changed: bool = match b.config.lookup(key) {
+        .Some(prev) => prev != val,
+        .None => true,
+    }
+    std.hot.box_put<HostBridge>(bh, move b)
+    changed
+}
+
+priv fn rt_dispatch_config_reload(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    if !core.initialized {
+        return
+    }
+    provide { LiveReloadDyn } {
+        rt_dispatch_config_reload_with(mut core)
+    }
+}
+
 priv fn has_subscribed_dyn_mods_with(core: RuntimeCore, hook_bit: u64) -> bool needs { ReloadDyn } {
     if hook_bit == 0u64 {
         return false
@@ -3048,7 +3564,7 @@ priv fn dispatch_dynamic_mods_with(
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         defer std.hot.box_put<HostBridge>(bh, move b)
         sync_loader_mods_into_tables(mut core, mut b)
-        core.active_hooks_mask = compute_active_hooks(core, b.mods)
+        core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
     }
     out_flags
 }
@@ -3670,7 +4186,7 @@ priv fn try_load_mc_default_font_json(core: RuntimeCore, mut ctx: ui.UiContext, 
     rt_font_apply_staged(core, mut ctx, RT_FONT_INC_KEEP, empty, json_bytes)
 }
 
-priv fn try_load_clot_default_font_json(core: RuntimeCore, mut ctx: ui.UiContext) needs { sys.SysC } {
+priv fn rt_read_clot_default_font_json(core: RuntimeCore) -> Vec<u8> needs { sys.SysC } {
     let path_hash: u64 = std.hash.xxh64(MC_FONT_DEFAULT_VFS_PATH, 0u64)
     let s: u64 = 0u64
     while s < MAX_MMAP_SLOTS.to_u64() {
@@ -3690,14 +4206,34 @@ priv fn try_load_clot_default_font_json(core: RuntimeCore, mut ctx: ui.UiContext
                             true
                         }
                         if ok {
-                            let _loaded: bool = try_load_mc_default_font_json(core, mut ctx, buf.view_of())
-                            return
+                            return buf
                         }
                     }
                 }
             }
         }
         s += 1u64
+    }
+    Vec.new<u8>()
+}
+
+priv fn rt_font_apply_include_staged(
+    core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    inc_op: u8,
+    inc_bytes: [u8],
+) -> bool needs { sys.SysC } {
+    if core.mc_font_default_json.len() > 0u64 {
+        return rt_font_apply_staged(core, mut ctx, inc_op, inc_bytes, core.mc_font_default_json.view_of())
+    }
+    let mounted: Vec<u8> = rt_read_clot_default_font_json(core)
+    rt_font_apply_staged(core, mut ctx, inc_op, inc_bytes, mounted.view_of())
+}
+
+priv fn try_load_clot_default_font_json(core: RuntimeCore, mut ctx: ui.UiContext) needs { sys.SysC } {
+    let buf: Vec<u8> = rt_read_clot_default_font_json(core)
+    if buf.len() > 0u64 {
+        let _loaded: bool = try_load_mc_default_font_json(core, mut ctx, buf.view_of())
     }
 }
 
@@ -4954,6 +5490,30 @@ priv fn write_query_bytes(data: [u8], out_ptr: u64, out_len: u64) -> i64 needs {
     n.to_i64()
 }
 
+priv fn rt_agent_has_pending_work(a: agent.AgentServer) -> bool {
+    if a.pending_cmds.len() > 0u64
+        || a.pending_keys.len() > 0u64
+        || a.pending_mouse.len() > 0u64
+        || a.pending_reloads.len() > 0u64
+        || a.pending_knobs.len() > 0u64
+        || a.pending_toggles.len() > 0u64
+        || a.pending_world_actions.len() > 0u64
+        || a.pending_configs.len() > 0u64
+        || a.pending_pack >= 0i32
+        || a.quit_requested
+    {
+        return true
+    }
+    let wi: u64 = 0u64
+    while wi < a.waits.len() {
+        if a.waits[wi].active {
+            return true
+        }
+        wi += 1u64
+    }
+    false
+}
+
 priv fn poll_control_inner(
     mut core: RuntimeCore,
     mut mods: BuiltinMods,
@@ -4969,6 +5529,29 @@ priv fn poll_control_inner(
     if !core.agent.ready {
         return 0i32
     }
+    let frame_idx: u64 = if frame_addr != 0u64 {
+        raw_read_u64(frame_addr + wire.HF_FRAME_INDEX)
+    } else {
+        wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    }
+    let frame_time_ns: u64 = if frame_addr != 0u64 {
+        raw_read_u64(frame_addr + wire.HF_WALL_TIME_NS)
+    } else {
+        wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
+    }
+    let now_ns: u64 = if frame_time_ns != 0u64 { frame_time_ns } else { std.sys.Clock.now() }
+    let capture_active: bool = video.RecordSession.is_active(core.agent.rec) || core.mvid.active
+    if core.has_polled_control
+        && frame_idx != 0u64
+        && !capture_active
+        && !rt_agent_has_pending_work(core.agent)
+        && now_ns >= core.last_control_poll_ns
+        && (now_ns - core.last_control_poll_ns) < RT_POLL_CONTROL_IDLE_INTERVAL_NS
+    {
+        return 0i32
+    }
+    core.last_control_poll_ns = now_ns
+    core.has_polled_control = true
     if frame_addr != 0u64 {
         core.frame_addr = frame_addr
         sys.SysC.msys_mem_copy(frame_addr, mut core.frame.bytes)
@@ -5089,6 +5672,13 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core.bot_hotbar_key = 0u32
     core.prev_target_block_id = 0u32
     core.frame_begin_ns = 0u64
+    core.last_control_poll_ns = 0u64
+    core.has_polled_control = false
+    core.shadow_bs_last_zip_cfg = ""
+    core.shadow_bs_last_gbuf_cfg = ""
+    core.shadow_bs_last_pack_cfg = ""
+    core.shadow_bs_gbuf_dirty = false
+    core.shadow_bs_scanned = false
     mods.ember_inited = false
     gpu.BeamRenderer.clear(mut core.beams)
     gpu.BeamRenderer.clear(mut core.beams_alpha)
@@ -5193,15 +5783,16 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         .None => DEFAULT_WORKER_THREADS,
     }
     let _wp_ok: bool = worker_pool_init(wp_threads)
-    core.active_hooks_mask = compute_active_hooks(core, b.mods)
+    core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
     if core.ember_enabled && builtin_active(core, EMBER_MOD_SLOT) {
         std.hot.box_put<HostBridge>(bh, move b)
         ensure_ember_init(mut mods, bh)
         b = std.hot.box_take<HostBridge>(bh)
     }
+    let shader_host_on: bool = rt_bloodstream_shader_host_active(core)
     if core.game_dir.len() > 0u64
         && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
-        && builtin_active(core, 0u32)
+        && shader_host_on
     {
         if b.config.lookup("game_dir").is_none() {
             b.config.insert("game_dir", core.game_dir.clone())
@@ -5210,8 +5801,12 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
         provide { RuntimeHost(bh) } {
             let _scanned_packs: u32 = bloodstream.bs_autoscan_host_shaderpacks(mut mods.bloodstream)
         }
+        core.shadow_bs_scanned = true
         b = std.hot.box_take<HostBridge>(bh)
         flush_pending_logs_from_bridge(mut core, mut b)
+    }
+    if shader_host_on && !builtin_active(core, 0u32) {
+        rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b)
     }
     apply_pending_mc_fonts(core)
     core.ui_icons_dirty = true
@@ -5318,6 +5913,13 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     core.local_player_entity_id = 0u64
     core.inv = RtInvState.new()
     core.pending_server_events.clear()
+    core.last_control_poll_ns = 0u64
+    core.has_polled_control = false
+    core.shadow_bs_last_zip_cfg = ""
+    core.shadow_bs_last_gbuf_cfg = ""
+    core.shadow_bs_last_pack_cfg = ""
+    core.shadow_bs_gbuf_dirty = false
+    core.shadow_bs_scanned = false
     mods.ember_inited = false
     if core.frame_addr != 0u64 {
         if clear_shader_frame {
@@ -5368,6 +5970,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.active_mod_slot = NO_ACTIVE_MOD_SLOT
     b.partial_tick = 0.0f32
     b.current_event = marrow.event_context_empty()
+    b.current_command_text = ""
     b.screen_open = false
     b.active_screen_id = 0u32
     b.mods = default_mod_metas()
@@ -5450,7 +6053,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     let dyn_dispatched: bool = false
 
     if hook_bit == wire.HOOK_FRAME_BEGIN {
-        rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
+        rt_reset_gbuffer_frame_flags()
         core.frame_begin_ns = t_start
         core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
@@ -5507,6 +6110,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 }
             }
             record_mod_timing(mut core, 0u32, tm, std.sys.Clock.now(), false)
+        } else if rt_bloodstream_shader_host_active(core) {
+            rt_sync_shadowed_bloodstream_tick(mut core, mut mods, bh)
         }
         if builtin_active(core, 1u32) {
             set_active_mod_id("vitals")
@@ -5584,10 +6189,20 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                             ran_srv = true
                         }
                         rt_set_bridge_current_event(ev_ctx)
+                        if sev.kind == wire.EV_COMMAND_EXEC {
+                            rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
+                        }
                         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, ev_hook)
+                        if sev.kind == wire.EV_COMMAND_EXEC {
+                            rt_set_bridge_current_command_text("")
+                        }
                         rt_set_bridge_current_event(marrow.event_context_empty())
                     } else {
                         rt_set_bridge_current_event(ev_ctx)
+                        if sev.kind == wire.EV_COMMAND_EXEC {
+                            rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
+                            rt_set_bridge_current_command_text("")
+                        }
                         rt_set_bridge_current_event(marrow.event_context_empty())
                     }
                 }
@@ -5787,12 +6402,11 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
     } else if hook_bit == wire.HOOK_WORLD_GBUFFER {
         if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {
-            rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
-            if rt_resolve_gbuffer_stage_program(mods.bloodstream.pass_rt, "gbuffers_terrain") != 0u32 {
+            if !rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
+                rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
                 rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
-                if rt_bind_gbuffer_stage_id(mods.bloodstream.pass_rt, RT_STAGE_ID_GBUFFERS_TERRAIN) {
-                    bloodstream.PassGraphRuntime.mark_gbuffers_bound(mut mods.bloodstream.pass_rt)
-                }
+                let _begun: bool = bloodstream.PassGraphRuntime.begin_gbuffer_frame(mut mods.bloodstream.pass_rt)
+                rt_set_runtime_flag(RT_FLAG_GBUFFER_BEGUN, true)
             }
         }
     } else if hook_bit == wire.HOOK_WORLD_DEFERRED {
@@ -5813,7 +6427,13 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
     } else if hook_bit == wire.HOOK_WORLD_POST {
         maybe_init_gl(mut core, false)
-        if core.gl_ready && builtin_active(core, 0u32) && bloodstream_world_post_active(mods.bloodstream) {
+        if core.gl_ready && rt_bloodstream_shader_host_active(core) && bloodstream_world_post_active(mods.bloodstream) {
+            if core.shadow_bs_gbuf_dirty && mods.bloodstream.pass_rt.ready {
+                core.shadow_bs_gbuf_dirty = false
+                if mods.bloodstream.pass_rt.gbuffers_enabled {
+                    let _: bool = bloodstream.pr_ensure_gbuffer_targets(mut mods.bloodstream.pass_rt)
+                }
+            }
             let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
             let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
             let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
@@ -5845,7 +6465,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         } else {
             core.agent.last_gpu_ns = 0u64
         }
-        rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
+        rt_reset_gbuffer_frame_flags()
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_HUD_2D {
         maybe_init_gl(mut core, true)
@@ -6044,8 +6664,11 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     ui.has_pending_gpu_work(ctx_end)
                 }
                 let need_video: bool = video.RecordSession.is_active(core.agent.rec) || core.mvid.active
+                let has_inst_48: bool = ctx_end.gpu_ready && ctx_end.inst_count_48 > 0u32
                 let ui_drew: bool = false
-                if need_icons || need_ui_gl || need_video {
+                // Skip save_state/bind_fbo/restore_state completely on empty HUD frames
+                // (inst_count_48 == 0 and no icon bake, capture, or pending UI GPU work).
+                if has_inst_48 || need_icons || need_ui_gl || need_video {
                     gl_api.GlDispatch.save_state()
                     if need_icons {
                         let _baked_icons: u32 = rt_gl_aux_drain_icons(core, mut ctx_end)
@@ -6136,14 +6759,25 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         if core.agent.ready && (want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_BREAK) {
             rt_push_block_update_event(mut core.agent, want_kind == wire.EV_BLOCK_PLACE, ev_ctx)
         }
+        let is_cmd_exec: bool = want_kind == wire.EV_COMMAND_EXEC
         if has_subscribed_dyn_mods_with(core, hook_bit) {
             sync_bridge_from_core(mut core, true, false, frame_addr)
             rt_set_bridge_current_event(ev_ctx)
+            if is_cmd_exec {
+                rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
+            }
             out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+            if is_cmd_exec {
+                rt_set_bridge_current_command_text("")
+            }
             rt_set_bridge_current_event(marrow.event_context_empty())
             out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         } else {
             rt_set_bridge_current_event(ev_ctx)
+            if is_cmd_exec {
+                rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
+                rt_set_bridge_current_command_text("")
+            }
             rt_set_bridge_current_event(marrow.event_context_empty())
         }
         dyn_dispatched = true
@@ -7116,6 +7750,26 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         let buf: [u8; 124] = rt_encode_shader_state(mods.bloodstream)
         std.hot.box_put<BuiltinMods>(mh, move mods)
         write_query_bytes(buf, out_ptr, out_len)
+    } else if kind == wire.QUERY_SHADER_STAGE_FBOS {
+        let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+        let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+        let active: bool = mods.bloodstream.active_zip_pack.is_some()
+            && mods.bloodstream.pass_rt.ready
+            && mods.bloodstream.pass_rt.gbuffers_enabled
+            && mods.bloodstream.pass_rt.gbuffer_ready
+        let fbos: [u32; 27] = if active {
+            bloodstream.pr_export_stage_fbos(mods.bloodstream.pass_rt)
+        } else {
+            [0u32; 27]
+        }
+        std.hot.box_put<BuiltinMods>(mh, move mods)
+        let buf: [u8; 108] = [0u8; 108]
+        let fi: u64 = 1u64
+        while fi < wire.SHADER_STAGE_FBOS_COUNT {
+            wire.put_u32_le(mut buf, fi * 4u64, fbos[fi])
+            fi += 1u64
+        }
+        write_query_bytes(buf, out_ptr, out_len)
     } else {
         -1i64
     }
@@ -7136,6 +7790,7 @@ priv fn apply_config_inner(
             return -2i32
         }
         core.game_dir = val.clone()
+        core.shadow_bs_scanned = false
         core.config_flags = core.config_flags | (flags & 0xFFFF_FFFFu64).to_u32()
     } else if key == "world_dir" {
         if has_ctrl_char(val) || val.len() > MAX_FS_PATH_BYTES {
@@ -7189,7 +7844,7 @@ priv fn apply_config_inner(
             return -2i32
         }
         core.agent_port_hint = p
-    } else if key == "pack" {
+    } else if key == "pack" || key == "bloodstream.pack" {
         let .Some(p) = parse_u32_strict(val.trim()) else {
             return -2i32
         }
@@ -7197,6 +7852,7 @@ priv fn apply_config_inner(
             return -2i32
         }
         if core.initialized {
+            core.shadow_bs_last_pack_cfg = val.trim().clone()
             let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
             apply_pack_and_knobs(mut core, mut mods, p.to_i32(), flags != 0u64, empty_k)
         } else {
@@ -7212,7 +7868,7 @@ priv fn apply_config_inner(
             let bh_e: u64 = bridge_handle()
             let b_e: HostBridge = std.hot.box_take<HostBridge>(bh_e)
             sync_mod_tables(mut core, mut b_e)
-            core.active_hooks_mask = compute_active_hooks(core, b_e.mods)
+            core.active_hooks_mask = rt_compute_active_hooks(core, b_e.mods)
             std.hot.box_put<HostBridge>(bh_e, move b_e)
             write_active_mask(core.frame_addr, core.active_hooks_mask)
             if on && builtin_active(core, EMBER_MOD_SLOT) {
@@ -7231,7 +7887,7 @@ priv fn apply_config_inner(
             let bh_s: u64 = bridge_handle()
             let b_s: HostBridge = std.hot.box_take<HostBridge>(bh_s)
             sync_mod_tables(mut core, mut b_s)
-            core.active_hooks_mask = compute_active_hooks(core, b_s.mods)
+            core.active_hooks_mask = rt_compute_active_hooks(core, b_s.mods)
             std.hot.box_put<HostBridge>(bh_s, move b_s)
             write_active_mask(core.frame_addr, core.active_hooks_mask)
         }
@@ -7269,7 +7925,7 @@ priv fn apply_config_inner(
             let bh_l: u64 = bridge_handle()
             let b_l: HostBridge = std.hot.box_take<HostBridge>(bh_l)
             sync_mod_tables(mut core, mut b_l)
-            core.active_hooks_mask = compute_active_hooks(core, b_l.mods)
+            core.active_hooks_mask = rt_compute_active_hooks(core, b_l.mods)
             std.hot.box_put<HostBridge>(bh_l, move b_l)
             write_active_mask(core.frame_addr, core.active_hooks_mask)
         }
@@ -7285,6 +7941,15 @@ priv fn apply_config_inner(
             let _bs_ok: bool = bloodstream.bs_apply_msfu_config_hex(mut mods.bloodstream, val)
         }
         return rc
+    } else if key == CFG_BLOODSTREAM_GEOM_DRAWN {
+        let .Some(drawn) = parse_bool_cfg(val) else {
+            return -2i32
+        }
+        rt_set_runtime_flag(RT_FLAG_GEOM_DRAWN, drawn)
+        if drawn {
+            bloodstream.PassGraphRuntime.mark_gbuffers_bound(mut mods.bloodstream.pass_rt)
+        }
+        return 0i32
     } else if key == "fog.rgba" {
         let .Some(rgba) = parse_hex_rgba(val) else {
             return -2i32
@@ -7353,12 +8018,11 @@ priv fn apply_config_inner(
             if uh_f != 0u64 {
                 let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
                 let empty: [u8; 0] = []
-                let ok_clr: bool = rt_font_apply_staged(
+                let ok_clr: bool = rt_font_apply_include_staged(
                     core,
                     mut ctx_f,
                     RT_FONT_INC_CLEAR,
                     empty,
-                    core.mc_font_default_json.view_of(),
                 )
                 std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
                 if !ok_clr {
@@ -7372,12 +8036,11 @@ priv fn apply_config_inner(
             let uh_f: u64 = ui_handle()
             if uh_f != 0u64 {
                 let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
-                let ok_inc: bool = rt_font_apply_staged(
+                let ok_inc: bool = rt_font_apply_include_staged(
                     core,
                     mut ctx_f,
                     RT_FONT_INC_SET,
                     json_bytes.view_of(),
-                    core.mc_font_default_json.view_of(),
                 )
                 std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
                 if !ok_inc {
@@ -7450,10 +8113,17 @@ priv fn apply_config_inner(
         }
     }
 
+    let is_bs_cfg_key: bool = key == "bloodstream.zip_pack"
+        || key == "bloodstream.gbuffers_enabled"
+        || key == "bloodstream.pack"
+        || key == "pack"
     let bh: u64 = bridge_handle()
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
     b.config.insert(key, val)
+    if is_bs_cfg_key && core.initialized && !builtin_active(core, 0u32) && rt_bloodstream_shader_host_active(core) {
+        rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b)
+    }
     0i32
 }
 
@@ -7534,7 +8204,15 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
     defer std.hot.box_put<RuntimeCore>(ch, move core)
     let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
     defer std.hot.box_put<BuiltinMods>(mh, move mods)
-    apply_config_inner(mut core, mut mods, flags, move key, move val)
+    let want_reload: bool = core.initialized
+        && key != CFG_SHADER_MSFU_HEX
+        && key != CFG_BLOODSTREAM_GEOM_DRAWN
+        && rt_cfg_would_change(key, val)
+    let rc: i32 = apply_config_inner(mut core, mut mods, flags, move key, move val)
+    if rc == 0i32 && want_reload {
+        rt_dispatch_config_reload(mut core)
+    }
+    rc
 }
 
 // ---------------------------------------------------------------------------
