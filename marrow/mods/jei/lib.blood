@@ -1,0 +1,269 @@
+namespace jei
+
+// Inspired by mezz/JustEnoughItems (MIT); unofficial Marrow port.
+// Clean-room, zero-capability ingredient index, bookmark rail, recipe/use browser,
+// exclusion-aware virtual-scroll overlay, and `[+]` recipe-transfer planner.
+
+/// Contract version for the `jei` mod package.
+pub const JEI_VERSION: u32 = 1u32
+
+/// Network channel name used to send `[+]` recipe transfer packets to compatible grids and machines.
+pub const RECIPE_TRANSFER_CHANNEL: str = "marrow:recipe_transfer"
+
+/// Outer `save.encode_blob` schema fingerprint for persisted bookmark lists (`"JEIBMK01"`).
+pub const BOOKMARK_SCHEMA_HASH: u64 = 0x4A45_4942_4D4B_3031u64
+
+/// Schema version stored inside persisted bookmark blobs.
+pub const BOOKMARK_SCHEMA_VERSION: u32 = 1u32
+
+/// Little-endian payload magic for persisted bookmark lists (`"JBMK"`).
+pub const BOOKMARK_MAGIC: u32 = 0x4A424D4Bu32
+
+/// Maximum decoded bookmark payload size in bytes (`8`-byte header + `65,536` `u64` keys).
+pub const MAX_BOOKMARK_BLOB_BYTES: u32 = 524296u32
+
+/// Maximum number of `RecipeView` entries retained by `HistoryStack`.
+pub const HISTORY_CAPACITY: u32 = 32u32
+
+/// Little-endian header magic for `"marrow:recipe_transfer"` packets (`"JRT1"`).
+pub const TRANSFER_MAGIC: u32 = 0x4A525431u32
+
+/// Wire protocol version for `"marrow:recipe_transfer"` packets.
+pub const TRANSFER_VERSION: u16 = 1u16
+
+/// Fixed header byte size of an encoded `TransferPlan` packet.
+pub const TRANSFER_HEADER_BYTES: u64 = 32u64
+
+/// Fixed byte size of each encoded `TransferMove` record inside a transfer packet.
+pub const TRANSFER_MOVE_BYTES: u64 = 24u64
+
+/// Maximum number of slot-to-slot moves accepted in a single transfer packet.
+pub const MAX_TRANSFER_MOVES: u32 = 1024u32
+
+/// Maximum number of recipe batches planned when `max_craft` is `true` (`Shift` + click `[+]`).
+pub const MAX_BATCH_CRAFTS: u32 = 64u32
+
+/// Default keybind category label registered in `input.KeybindRegistry`.
+pub const BIND_CATEGORY: str = "JEI"
+
+/// Keybind identifier for viewing recipes producing the hovered item (`R`).
+pub const BIND_RECIPES: str = "jei.show_recipes"
+
+/// Keybind identifier for viewing recipes using the hovered item (`U`).
+pub const BIND_USES: str = "jei.show_uses"
+
+/// Keybind identifier for toggling the hovered item in the bookmark rail (`A`).
+pub const BIND_BOOKMARK: str = "jei.toggle_bookmark"
+
+/// Keybind identifier for toggling overlay visibility (`Ctrl+O`).
+pub const BIND_TOGGLE_OVERLAY: str = "jei.toggle_overlay"
+
+/// Keybind identifier for stepping backward in recipe view history (`Backspace`).
+pub const BIND_HISTORY_BACK: str = "jei.history_back"
+
+priv fn to_marrow_rect(r: layout.Rect) -> marrow.Rect {
+    marrow.rect(r.x, r.y, r.w, r.h)
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    if a < 0i64 || b < 0i64 {
+        return .None
+    }
+    if a == 0i64 || b == 0i64 {
+        return .Some(0i64)
+    }
+    if a > resource.I64_MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let hlen: u64 = hb.len()
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if hlen < nlen {
+        return false
+    }
+    let last: u64 = hlen - nlen
+    let n0: u8 = sim.ascii_lower(nb[0u64])
+    let i: u64 = 0u64
+    while i <= last {
+        if sim.ascii_lower(hb[i]) == n0 {
+            let j: u64 = 1u64
+            let ok: bool = true
+            while j < nlen {
+                if sim.ascii_lower(hb[i + j]) != sim.ascii_lower(nb[j]) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn truncate_u32_vec(mut v: Vec<u32>, keep: u64) {
+    while v.len() > keep {
+        let _: u32 = try { v.pop()? } catch { std.NotFound { .. } => 0u32 }
+    }
+}
+
+priv fn truncate_u64_vec(mut v: Vec<u64>, keep: u64) {
+    while v.len() > keep {
+        let _: u64 = try { v.pop()? } catch { std.NotFound { .. } => 0u64 }
+    }
+}
+
+priv fn intersect_sorted_u32(mut dst: Vec<u32>, src: [u32]) {
+    let alen: u64 = dst.len()
+    let blen: u64 = src.len()
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let w: u64 = 0u64
+    while ia < alen && ib < blen {
+        let va: u32 = dst[ia]
+        let vb: u32 = src[ib]
+        if va == vb {
+            dst[w] = va
+            w += 1u64
+            ia += 1u64
+            ib += 1u64
+        } else if va < vb {
+            ia += 1u64
+        } else {
+            ib += 1u64
+        }
+    }
+    truncate_u32_vec(mut dst, w)
+}
+
+priv fn mark_seen_and_push(mut seen: Vec<u64>, mut out: Vec<u32>, id: u32) {
+    let idx: u64 = id.to_u64()
+    let word: u64 = idx >> 6u64
+    let bit: u64 = 1u64 << (idx & 63u64)
+    if (seen[word] & bit) == 0u64 {
+        seen[word] = seen[word] | bit
+        out.push(id)
+    }
+}
+
+priv fn bsearch_u64(keys: [u64], target: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let v: u64 = keys[mid]
+        if v == target {
+            return .Some(mid)
+        } else if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn pair_u64_u32_lt(ka: u64, va: u32, kb: u64, vb: u32) -> bool {
+    if ka != kb { ka < kb } else { va < vb }
+}
+
+priv fn sort_pairs_u64_u32(mut keys: Vec<u64>, mut vals: Vec<u32>) {
+    let n: u64 = keys.len()
+    if n <= 1u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    loop {
+        if start == 0u64 {
+            break
+        }
+        start -= 1u64
+        let root: u64 = start
+        loop {
+            let left: u64 = root * 2u64 + 1u64
+            if left >= n {
+                break
+            }
+            let best: u64 = root
+            if pair_u64_u32_lt(keys[best], vals[best], keys[left], vals[left]) {
+                best = left
+            }
+            let right: u64 = left + 1u64
+            if right < n && pair_u64_u32_lt(keys[best], vals[best], keys[right], vals[right]) {
+                best = right
+            }
+            if best == root {
+                break
+            }
+            let tk: u64 = keys[root]
+            let tv: u32 = vals[root]
+            keys[root] = keys[best]
+            vals[root] = vals[best]
+            keys[best] = tk
+            vals[best] = tv
+            root = best
+        }
+    }
+    let end: u64 = n - 1u64
+    while end > 0u64 {
+        let tk: u64 = keys[0u64]
+        let tv: u32 = vals[0u64]
+        keys[0u64] = keys[end]
+        vals[0u64] = vals[end]
+        keys[end] = tk
+        vals[end] = tv
+        let root: u64 = 0u64
+        loop {
+            let left: u64 = root * 2u64 + 1u64
+            if left >= end {
+                break
+            }
+            let best: u64 = root
+            if pair_u64_u32_lt(keys[best], vals[best], keys[left], vals[left]) {
+                best = left
+            }
+            let right: u64 = left + 1u64
+            if right < end && pair_u64_u32_lt(keys[best], vals[best], keys[right], vals[right]) {
+                best = right
+            }
+            if best == root {
+                break
+            }
+            let sk: u64 = keys[root]
+            let sv: u32 = vals[root]
+            keys[root] = keys[best]
+            vals[root] = vals[best]
+            keys[best] = sk
+            vals[best] = sv
+            root = best
+        }
+        end -= 1u64
+    }
+}
+
+priv fn clone_u32_vec(src: Vec<u32>) -> Vec<u32> {
+    let n: u64 = src.len()
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
