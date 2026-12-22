@@ -8894,3 +8894,286 @@ test "w9_int1_state_telemetry_events_and_icon_resolver" {
         }
     }
 }
+
+test "v11_ui_4k_empty_hud_skips_gl_and_keeps_tree_mouse_and_font_uploads_clean" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 640u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 360u32)
+            raw_write_f32(f_addr + wire.HF_GUI_SCALE, 1.0f32)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let uh: u64 = ui_handle()
+
+            // Isolate HUD: keep bloodstream (slot 0) and vitals (slot 1) enabled; disable other built-in HUD overlays.
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let mi: u64 = 2u64
+            while mi < 6u64 {
+                c0.agent.mod_enabled[mi] = false
+                mi += 1u64
+            }
+            c0.showcase_enabled = false
+            c0.ui_icons_dirty = false
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m0.vitals.visible = false
+            m0.bloodstream.drawer_open = true
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+
+            // Warm GL and initial font upload, then draw one non-empty frame with drawer open.
+            let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let saves_open0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState)
+            let restores_open0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.RestoreState)
+            let fbo_open0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.BindFbo)
+            let upd_open0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.UpdateBuffer)
+            let draws_open0: u64 = gl_api.mock_gl_draw_count(mock)
+            let _h_open: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState) > saves_open0
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.RestoreState) > restores_open0
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.BindFbo) > fbo_open0
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UpdateBuffer) > upd_open0
+            assert gl_api.mock_gl_draw_count(mock) > draws_open0
+            assert gl_api.mock_gl_is_balanced(mock)
+
+            let ctx_open: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ctx_open.nodes.len() > 0u64
+            std.hot.box_put<ui.UiContext>(uh, move ctx_open)
+
+            // Close drawer so HUD emits 0 draws. Empty frame must issue 0 GL calls and clear GET /tree.
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m1.bloodstream.drawer_open = false
+            m1.vitals.visible = false
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+
+            let len0: u64 = test_w6_mock_call_len(mock)
+            let saves0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState)
+            let restores0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.RestoreState)
+            let fbo0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.BindFbo)
+            let upd0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.UpdateBuffer)
+            let draws0: u64 = gl_api.mock_gl_draw_count(mock)
+            let _h_empty: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState) == saves0
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.RestoreState) == restores0
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.BindFbo) == fbo0
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UpdateBuffer) == upd0
+            assert gl_api.mock_gl_draw_count(mock) == draws0
+            assert test_w6_mock_call_len(mock) == len0
+
+            let ctx_empty: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ctx_empty.nodes.len() == 0u64
+            let tree_json: str = ui.encode_tree_json(ctx_empty)
+            assert tree_json.contains("\"nodes\":[]")
+            assert ctx_empty.last_uploaded_bytes_48 == 0u64
+            std.hot.box_put<ui.UiContext>(uh, move ctx_empty)
+
+            // Agent virtual mouse click edge is still consumed on CPU during an empty HUD frame with 0 GL calls.
+            let click_ev: [agent.PendingMouse; 1] = [agent.PendingMouse {
+                x: 44.0f32,
+                y: 28.0f32,
+                button: 0u8,
+                action: agent.MOUSE_ACTION_DOWN,
+            }]
+            rt_gl_aux_record_agent_mouse(click_ev)
+            let len_m0: u64 = test_w6_mock_call_len(mock)
+            let _h_mouse: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            assert test_w6_mock_call_len(mock) == len_m0
+            let ah_m: u64 = rt_gl_aux_handle()
+            assert ah_m != 0u64
+            let am: RtGlAux = std.hot.box_take<RtGlAux>(ah_m)
+            assert am.agent_mouse.active && am.agent_mouse.left_down && !am.agent_mouse.left_clicked
+            std.hot.box_put<RtGlAux>(ah_m, move am)
+
+            // A pending font upload still flushes on the first frame it becomes dirty, then returns to 0 GL calls.
+            let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let font_px: Vec<u8> = Vec.filled<u8>(128u64 * 128u64 * 4u64, 255u8)
+            assert ui.load_mc_font_ascii(mut ctx_f, font_px.view_of(), 128u32, 128u32)
+            assert ctx_f.font_dirty
+            assert ui.has_pending_gpu_work(ctx_f)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_f)
+
+            let up_font0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.UploadTex2dArrayLayer)
+            let fbo_font0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.BindFbo)
+            let draws_font0: u64 = gl_api.mock_gl_draw_count(mock)
+            let _h_font: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UploadTex2dArrayLayer) == up_font0 + 1u64
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.BindFbo) == fbo_font0
+            assert gl_api.mock_gl_draw_count(mock) == draws_font0
+            assert gl_api.mock_gl_is_balanced(mock)
+
+            let ctx_f2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert !ctx_f2.font_dirty && !ui.has_pending_gpu_work(ctx_f2)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_f2)
+
+            let len_after_font: u64 = test_w6_mock_call_len(mock)
+            let _h_idle2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            assert test_w6_mock_call_len(mock) == len_after_font
+
+            // Idle poll_control_inner with game_dir set and no pending reloads returns 0 without blocking.
+            let c_p: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let m_p: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            let saved_gd: str = c_p.game_dir.clone()
+            let saved_ready: bool = c_p.agent.ready
+            c_p.game_dir = "C:\\marrow\\idle-probe"
+            c_p.agent.ready = true
+            let len_p0: u64 = test_w6_mock_call_len(mock)
+            assert poll_control_inner(mut c_p, mut m_p, f_addr, false) == 0i32
+            assert test_w6_mock_call_len(mock) == len_p0
+            c_p.game_dir = move saved_gd
+            c_p.agent.ready = saved_ready
+            std.hot.box_put<BuiltinMods>(mh, move m_p)
+            std.hot.box_put<RuntimeCore>(ch, move c_p)
+
+            // Re-opening drawer restores normal save/bind/upload/draw/restore cycle.
+            let m2: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m2.bloodstream.drawer_open = true
+            std.hot.box_put<BuiltinMods>(mh, move m2)
+            let saves_re0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState)
+            let fbo_re0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.BindFbo)
+            let draws_re0: u64 = gl_api.mock_gl_draw_count(mock)
+            let _h_re: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState) > saves_re0
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.BindFbo) > fbo_re0
+            assert gl_api.mock_gl_draw_count(mock) > draws_re0
+            assert gl_api.mock_gl_is_balanced(mock)
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "v11_ui_4k_preload_limit_and_array_atlas_migration_preserve_icons_and_sprites" {
+    assert ui.ITEM_ATLAS_SLOTS == 4096u16
+    assert ui_preload_icon_limit() == UI_PRELOAD_MAX_ICONS
+    assert ui_preload_icon_limit() == 2048u32
+
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 640u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 360u32)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let uh: u64 = ui_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let mi: u64 = 0u64
+            while mi < 6u64 {
+                c0.agent.mod_enabled[mi] = false
+                mi += 1u64
+            }
+            c0.showcase_enabled = false
+            c0.ui_icons_dirty = false
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m0.vitals.visible = false
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+
+            let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+
+            // Queue owned vanilla-style icons (plus an alias sharing slot 0) with no packed GUI sprites.
+            let k_apple: u64 = content.id_hash_full("minecraft:apple")
+            let k_alias: u64 = content.id_hash_full("minecraft:apple_alias")
+            let k_diamond: u64 = content.id_hash_full("minecraft:diamond")
+            let px: [u8; 4] = [0x44u8, 0x88u8, 0xCCu8, 0xFFu8]
+            let ctx0: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let s0: i32 = ui.queue_item_icon_rgba8(mut ctx0, k_apple, px, 1u32, 1u32)
+            assert s0 == 0i32
+            ui.register_icon_slot(mut ctx0, k_alias, s0.to_u16())
+            assert ui.queue_item_icon_rgba8(mut ctx0, k_diamond, px, 1u32, 1u32) == 1i32
+            assert ctx0.item_tex_owned
+            assert !ui.has_packed_sprites(ctx0)
+            assert rt_gl_aux_can_bind_array_atlas(ctx0, 99u32)
+            std.hot.box_put<ui.UiContext>(uh, move ctx0)
+
+            // HOOK_HUD_2D migrates the owned icons into the 16-layer 4096-slot uItemArray and keeps it bound.
+            let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let ah: u64 = rt_gl_aux_handle()
+            assert ah != 0u64
+            let a1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let arr_tex: u32 = a1.icon_atlas.tex_array
+            assert a1.icon_atlas.gpu_ready && arr_tex != 0u32 && a1.icon_atlas.capacity == 4096u16
+            assert a1.icon_atlas.used == 2u16
+            assert !gpu.ItemIconAtlas.has_pending_bakes(a1.icon_atlas)
+            std.hot.box_put<RtGlAux>(ah, move a1)
+
+            let ctx1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ctx1.item_array_tex == arr_tex
+            assert !ctx1.item_tex_owned
+            assert !ui.has_pending_item_uploads(ctx1)
+            let uv_apple: Option<ui.ItemIconUv> = ui.lookup_item_icon_uv_layer(ctx1, k_apple)
+            let uv_alias: Option<ui.ItemIconUv> = ui.lookup_item_icon_uv_layer(ctx1, k_alias)
+            assert uv_apple is .Some(_)
+            assert uv_apple == uv_alias
+            assert ui.lookup_item_icon_uv_layer(ctx1, k_diamond) is .Some(_)
+            std.hot.box_put<ui.UiContext>(uh, move ctx1)
+
+            // Following empty HUD frame after migration issues 0 GL calls.
+            let len_idle0: u64 = test_w6_mock_call_len(mock)
+            let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            assert test_w6_mock_call_len(mock) == len_idle0
+
+            // Already-flushed owned icon migrates from CPU shadow layer and retires the old owned texture cleanly.
+            let k_emerald: u64 = content.id_hash_full("minecraft:emerald")
+            let ctx_fl: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ui.queue_item_icon_rgba8(mut ctx_fl, k_emerald, px, 1u32, 1u32) == 0i32
+            assert ctx_fl.item_tex_owned
+            ui.flush_gpu_gl(mut ctx_fl)
+            let owned_tex: u32 = ctx_fl.item_array_tex
+            assert ctx_fl.item_array_owned && owned_tex != 0u32 && !ui.has_pending_item_uploads(ctx_fl)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_fl)
+
+            let _h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let ctx_fl2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ctx_fl2.item_array_tex == arr_tex && !ctx_fl2.item_tex_owned && !ctx_fl2.item_array_owned
+            assert ui.lookup_item_icon_uv_layer(ctx_fl2, k_emerald) is .Some(_)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_fl2)
+
+            // When a GUI sprite is packed, or an external 2D texture is bound, rt_gl_aux_can_bind_array_atlas returns false.
+            let ctx_spr: ui.UiContext = ui.UiContext.new()
+            ui.init_gpu_gl(mut ctx_spr)
+            assert ui.queue_sprite_rgba8(mut ctx_spr, 0x777u64, px, 1u32, 1u32)
+            assert ui.queue_item_icon_rgba8(mut ctx_spr, 0x8001u64, px, 1u32, 1u32) == 0i32
+            assert ui.has_packed_sprites(ctx_spr)
+            assert !rt_gl_aux_can_bind_array_atlas(ctx_spr, arr_tex)
+            // Flushing layer 0 first allocates 1 layer; adding slot 256 grows to 2 layers and re-uploads layer 0 + 1.
+            ui.flush_gpu_gl(mut ctx_spr)
+            let up_grow0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.UploadTex2dArrayLayer)
+            let fi: u16 = 1u16
+            while fi < 256u16 {
+                ui.register_icon_slot(mut ctx_spr, 0x9000u64 + fi.to_u64(), fi)
+                fi += 1u16
+            }
+            assert ui.queue_item_icon_rgba8(mut ctx_spr, 0x8002u64, px, 1u32, 1u32) == 256i32
+            ui.flush_gpu_gl(mut ctx_spr)
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.UploadTex2dArrayLayer) == up_grow0 + 2u64
+            ui.destroy_gpu_gl(mut ctx_spr)
+
+            let ctx_ext: ui.UiContext = ui.UiContext.new()
+            ui.set_item_tex(mut ctx_ext, 55u32, 1u32)
+            assert !rt_gl_aux_can_bind_array_atlas(ctx_ext, arr_tex)
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}

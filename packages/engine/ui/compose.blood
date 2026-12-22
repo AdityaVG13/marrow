@@ -9,20 +9,30 @@ namespace ui
 /// Width and height of the shared `uItem` icon atlas sheet in texels (`1024x1024`).
 pub const ITEM_ATLAS_DIM: u32 = 1024u32
 
-/// Number of icon cell columns in the `uItem` sheet (`16` cells of `64x64` px).
+/// Number of icon cell columns in layer `0` of the `uItem` sheet (`16` cells of `64x64` px).
 pub const ITEM_ATLAS_COLS: u32 = 16u32
 
-/// Number of icon cell rows in the `uItem` sheet (`16` cells of `64x64` px).
+/// Number of icon cell rows in layer `0` of the `uItem` sheet (`16` cells of `64x64` px).
 pub const ITEM_ATLAS_ROWS: u32 = 16u32
 
-/// Total number of addressable icon slots in the `uItem` sheet (`256`).
-pub const ITEM_ATLAS_SLOTS: u16 = 256u16
+/// Total number of addressable `64x64` icon slots in the owned `uItem` atlas (`4096`).
+/// Slots `0..256` occupy the top-left `1024x1024` region of layer `0` alongside
+/// shelf-packed GUI sprites; slots `256..4096` fill `32x32` grids across lazily
+/// allocated `2048x2048` array layers `1..=4`.
+pub const ITEM_ATLAS_SLOTS: u16 = 4096u16
 
 /// Width and height of one fixed item icon slot cell inside `uItem` in texels (`64`).
 pub const ITEM_ICON_CELL: u32 = 64u32
 
 /// Width and height of the runtime-owned `uItem` atlas in texels (`2048x2048`).
 pub const OWNED_ITEM_ATLAS_DIM: i32 = 2048i32
+
+priv const ITEM_ATLAS_LAYER0_SLOTS: u16 = 256u16
+priv const ITEM_ATLAS_SLOT_WORDS: u64 = 64u64
+priv const OWNED_ITEM_ATLAS_EXTRA_COLS: u32 = 32u32
+priv const OWNED_ITEM_ATLAS_EXTRA_SLOTS: u32 = 1024u32
+priv const OWNED_ITEM_ATLAS_MAX_LAYERS: i32 = 5i32
+priv const ITEM_PENDING_SLOT_SPRITE: u16 = 0xFFFFu16
 
 /// Vanilla Minecraft tooltip semi-transparent interior fill (`#F0100010` ARGB).
 pub const TOOLTIP_BG: u32 = 0x100010F0u32
@@ -289,20 +299,51 @@ pub fn draw_slot_highlight(mut ctx: UiContext, slot_rect: marrow.Rect, kind: Slo
     }
 }
 
-priv fn item_slot_uv_in(slot_idx: u16, tex_w: i32, tex_h: i32) -> (u16, u16, u16, u16) {
-    let idx: u32 = (slot_idx % ITEM_ATLAS_SLOTS).to_u32()
-    let col: u32 = idx % ITEM_ATLAS_COLS
-    let row: u32 = idx / ITEM_ATLAS_COLS
-    let dw: u32 = if tex_w > 0i32 { tex_w.to_u32() } else { ITEM_ATLAS_DIM }
-    let dh: u32 = if tex_h > 0i32 { tex_h.to_u32() } else { ITEM_ATLAS_DIM }
-    let x0: u32 = col * ITEM_ICON_CELL
-    let y0: u32 = row * ITEM_ICON_CELL
+priv fn item_slot_owned_rect(slot_idx: u16) -> (u8, u32, u32) {
+    let idx: u16 = slot_idx % ITEM_ATLAS_SLOTS
+    if idx < ITEM_ATLAS_LAYER0_SLOTS {
+        let col: u32 = idx.to_u32() % ITEM_ATLAS_COLS
+        let row: u32 = idx.to_u32() / ITEM_ATLAS_COLS
+        (0u8, col * ITEM_ICON_CELL, row * ITEM_ICON_CELL)
+    } else {
+        let rem: u32 = (idx - ITEM_ATLAS_LAYER0_SLOTS).to_u32()
+        let layer: u8 = (1u32 + (rem / OWNED_ITEM_ATLAS_EXTRA_SLOTS)).to_u8()
+        let in_layer: u32 = rem % OWNED_ITEM_ATLAS_EXTRA_SLOTS
+        let col: u32 = in_layer % OWNED_ITEM_ATLAS_EXTRA_COLS
+        let row: u32 = in_layer / OWNED_ITEM_ATLAS_EXTRA_COLS
+        (layer, col * ITEM_ICON_CELL, row * ITEM_ICON_CELL)
+    }
+}
+
+priv fn item_slot_layer_uv_in(slot_idx: u16, tex_w: i32, tex_h: i32) -> (u8, u16, u16, u16, u16) {
+    let (layer, x0, y0): (u8, u32, u32) = item_slot_owned_rect(slot_idx)
+    let fallback_dim: u32 = if layer == 0u8 { ITEM_ATLAS_DIM } else { OWNED_ITEM_ATLAS_DIM.to_u32() }
+    let dw: u32 = if layer == 0u8 && tex_w > 0i32 {
+        tex_w.to_u32()
+    } else if layer > 0u8 && tex_w >= OWNED_ITEM_ATLAS_DIM {
+        tex_w.to_u32()
+    } else {
+        fallback_dim
+    }
+    let dh: u32 = if layer == 0u8 && tex_h > 0i32 {
+        tex_h.to_u32()
+    } else if layer > 0u8 && tex_h >= OWNED_ITEM_ATLAS_DIM {
+        tex_h.to_u32()
+    } else {
+        fallback_dim
+    }
     (
+        layer,
         norm_uv_u16(x0, dw),
         norm_uv_u16(y0, dh),
         norm_uv_u16(x0 + ITEM_ICON_CELL, dw),
         norm_uv_u16(y0 + ITEM_ICON_CELL, dh),
     )
+}
+
+priv fn item_slot_uv_in(slot_idx: u16, tex_w: i32, tex_h: i32) -> (u16, u16, u16, u16) {
+    let (_layer, u0, v0, u1, v1): (u8, u16, u16, u16, u16) = item_slot_layer_uv_in(slot_idx, tex_w, tex_h)
+    (u0, v0, u1, v1)
 }
 
 priv fn format_slot_label(item_key: u64, amount: i64) -> str {
@@ -407,6 +448,34 @@ priv fn measure_rich_width(rich: str, default_rgba: u32, scale: f32) -> f32 {
     max_w
 }
 
+priv fn item_slot_is_used(ctx: UiContext, slot: u16) -> bool {
+    let wi: u64 = (slot >> 6u16).to_u64()
+    if wi >= ctx.item_slot_used.len() {
+        return false
+    }
+    let mask: u64 = 1u64 << (slot & 63u16).to_u64()
+    (ctx.item_slot_used[wi] & mask) != 0u64
+}
+
+priv fn item_slot_set_used(mut ctx: UiContext, slot: u16) {
+    if ctx.item_slot_used.len() < ITEM_ATLAS_SLOT_WORDS {
+        ctx.item_slot_used = Vec.filled<u64>(ITEM_ATLAS_SLOT_WORDS, 0u64)
+    }
+    let wi: u64 = (slot >> 6u16).to_u64()
+    if wi < ctx.item_slot_used.len() {
+        let mask: u64 = 1u64 << (slot & 63u16).to_u64()
+        ctx.item_slot_used[wi] = ctx.item_slot_used[wi] | mask
+    }
+}
+
+priv fn record_item_icon_key(mut ctx: UiContext, item_key: u64, slot_idx: u16) {
+    if ctx.icon_slots.lookup(item_key) is .Some(prev) && prev == slot_idx {
+        return
+    }
+    ctx.icon_slots.insert(item_key, slot_idx)
+    ctx.item_icon_keys.push((item_key, slot_idx))
+}
+
 priv fn reset_sprite_atlas(mut ctx: UiContext) {
     ctx.sprite_map.clear()
     ctx.sprite_entries.clear()
@@ -417,11 +486,13 @@ priv fn reset_sprite_atlas(mut ctx: UiContext) {
     ctx.shelf_b_y = 1024u16
     ctx.shelf_b_row_h = 0u16
     ctx.item_pending_uploads.clear()
+    ctx.item_pending_layers.clear()
+    ctx.item_pending_slots.clear()
 }
 
 priv fn ensure_owned_item_atlas_logical(mut ctx: UiContext) {
     if !ctx.item_tex_owned {
-        let had_external: bool = ctx.item_tex != 0u32
+        let had_external: bool = ctx.item_tex != 0u32 || (ctx.item_array_tex != 0u32 && !ctx.item_array_owned)
         ctx.item_tex_owned = true
         ctx.item_tex = 0u32
         ctx.item_tex_w = OWNED_ITEM_ATLAS_DIM
@@ -430,6 +501,7 @@ priv fn ensure_owned_item_atlas_logical(mut ctx: UiContext) {
         ctx.item_tex_alloc_h = 0i32
         if had_external {
             clear_icon_cache(mut ctx)
+            clear_item_icon_uv_layers(mut ctx)
             reset_sprite_atlas(mut ctx)
         }
     }
@@ -461,19 +533,111 @@ pub fn register_icon_slot(mut ctx: UiContext, item_key: u64, slot_idx: u16) {
     if item_key == 0u64 || slot_idx >= ITEM_ATLAS_SLOTS {
         return
     }
-    ctx.icon_slots.insert(item_key, slot_idx)
-    ctx.item_slot_used[slot_idx.to_u64()] = true
+    record_item_icon_key(mut ctx, item_key, slot_idx)
+    item_slot_set_used(mut ctx, slot_idx)
+    let (layer, _x, _y): (u8, u32, u32) = item_slot_owned_rect(slot_idx)
+    if layer > ctx.item_max_slot_layer {
+        ctx.item_max_slot_layer = layer
+    }
 }
 
 /// Clears all cached `item_key -> slot_idx` entries from `ctx`.
 pub fn clear_icon_cache(mut ctx: UiContext) {
     ctx.icon_slots.clear()
+    ctx.item_icon_keys.clear()
     ctx.item_next_slot = 0u16
+    ctx.item_max_slot_layer = 0u8
     let i: u64 = 0u64
-    while i < 256u64 {
-        ctx.item_slot_used[i] = false
+    while i < ctx.item_slot_used.len() {
+        ctx.item_slot_used[i] = 0u64
         i += 1u64
     }
+}
+
+/// Returns `true` when `ctx` has at least one shelf-packed GUI sprite in its owned atlas.
+pub fn has_packed_sprites(ctx: UiContext) -> bool {
+    ctx.sprite_entries.len() > 0u64
+}
+
+/// Returns `true` when `ctx` has queued item icon or GUI sprite uploads awaiting GPU flush.
+pub fn has_pending_item_uploads(ctx: UiContext) -> bool {
+    ctx.item_pending_uploads.len() > 0u64
+}
+
+/// Returns all live `(item_key, slot_idx)` pairs currently registered in `ctx.icon_slots`.
+pub fn owned_icon_slot_pairs(ctx: UiContext) -> Vec<(u64, u16)> {
+    let out: Vec<(u64, u16)> = Vec.with_capacity<(u64, u16)>(ctx.icon_slots.len())
+    let i: u64 = 0u64
+    while i < ctx.item_icon_keys.len() {
+        let (k, s): (u64, u16) = ctx.item_icon_keys[i]
+        if ctx.icon_slots.lookup(k) is .Some(cur) && cur == s {
+            out.push((k, s))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Builds a `slot_idx -> item_pending_uploads` index table (`-1` when absent) for O(1)
+/// reads via `read_owned_icon_rgba8` during owned-to-array atlas migration.
+pub fn build_owned_icon_pending_map(ctx: UiContext) -> Vec<i32> {
+    let map: Vec<i32> = Vec.filled<i32>(ITEM_ATLAS_SLOTS.to_u64(), -1i32)
+    let i: u64 = 0u64
+    while i < ctx.item_pending_slots.len() && i < ctx.item_pending_uploads.len() {
+        let slot: u16 = ctx.item_pending_slots[i]
+        if slot < ITEM_ATLAS_SLOTS {
+            map[slot.to_u64()] = i.to_i32()
+        }
+        i += 1u64
+    }
+    map
+}
+
+/// Copies the `64x64` RGBA8 tile for owned icon `slot_idx` into `dst` (at least
+/// `16,384` bytes), checking queued uploads via `pending_map` first and then the
+/// retained CPU shadow layer. Returns `false` when no tile pixels are available.
+pub fn read_owned_icon_rgba8(ctx: UiContext, slot_idx: u16, pending_map: [i32], mut dst: [u8]) -> bool {
+    let cell: u64 = ITEM_ICON_CELL.to_u64()
+    let need: u64 = cell * cell * 4u64
+    if slot_idx >= ITEM_ATLAS_SLOTS || dst.len() < need {
+        return false
+    }
+    let su: u64 = slot_idx.to_u64()
+    if su < pending_map.len() && pending_map[su] >= 0i32 {
+        let pidx: u64 = pending_map[su].to_u64()
+        if pidx < ctx.item_pending_uploads.len() && ctx.item_pending_uploads[pidx].pixels.len() >= need {
+            let src: [u8] = std.Vec.view_of(ctx.item_pending_uploads[pidx].pixels)
+            let bi: u64 = 0u64
+            while bi < need {
+                dst[bi] = src[bi]
+                bi += 1u64
+            }
+            return true
+        }
+    }
+    let (layer, x_px, y_px): (u8, u32, u32) = item_slot_owned_rect(slot_idx)
+    let lu: u64 = layer.to_u64()
+    let dim: u64 = OWNED_ITEM_ATLAS_DIM.to_u64()
+    let layer_bytes: u64 = dim * dim * 4u64
+    if lu < ctx.item_array_cpu_layers.len() && ctx.item_array_cpu_layers[lu].len() >= layer_bytes {
+        let src: [u8] = std.Vec.view_of(ctx.item_array_cpu_layers[lu])
+        let row_bytes: u64 = cell * 4u64
+        let stride: u64 = dim * 4u64
+        let base_x: u64 = x_px.to_u64() * 4u64
+        let row: u64 = 0u64
+        while row < cell {
+            let src_off: u64 = (y_px.to_u64() + row) * stride + base_x
+            let dst_off: u64 = row * row_bytes
+            let col: u64 = 0u64
+            while col < row_bytes {
+                dst[dst_off + col] = src[src_off + col]
+                col += 1u64
+            }
+            row += 1u64
+        }
+        return true
+    }
+    false
 }
 
 priv fn scale_rgba8_nn(rgba: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
@@ -500,10 +664,10 @@ priv fn scale_rgba8_nn(rgba: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u3
     out.into_vec()
 }
 
-/// Allocates (or returns the existing) `64x64` icon slot (`0..255`) in the owned
-/// `2048x2048` `uItem` atlas for `item_key`, nearest-neighbor scales `rgba` (`w x h`)
-/// into `64x64`, registers `item_key -> slot`, and queues the upload for `flush_gpu`.
-/// Returns `-1` when inputs are invalid or all 256 icon slots are occupied.
+/// Allocates (or returns the existing) `64x64` icon slot (`0..ITEM_ATLAS_SLOTS`) in the
+/// owned multi-layer `2048x2048` `uItem` atlas for `item_key`, nearest-neighbor scales
+/// `rgba` (`w x h`) into `64x64`, registers `item_key -> slot`, and queues the upload
+/// for `flush_gpu`. Returns `-1` when inputs are invalid or all slots are occupied.
 pub fn queue_item_icon_rgba8(mut ctx: UiContext, item_key: u64, rgba: [u8], w: u32, h: u32) -> i32 {
     if item_key == 0u64 || w == 0u32 || h == 0u32 || w > 1024u32 || h > 1024u32 {
         return -1i32
@@ -520,7 +684,14 @@ pub fn queue_item_icon_rgba8(mut ctx: UiContext, item_key: u64, rgba: [u8], w: u
     let checked: u16 = 0u16
     while checked < ITEM_ATLAS_SLOTS {
         let s: u16 = (scan + checked) % ITEM_ATLAS_SLOTS
-        if !ctx.item_slot_used[s.to_u64()] {
+        if (s & 63u16) == 0u16 && (ITEM_ATLAS_SLOTS - checked) >= 64u16 {
+            let wi: u64 = (s >> 6u16).to_u64()
+            if wi < ctx.item_slot_used.len() && ctx.item_slot_used[wi] == std.u64.MAX {
+                checked += 64u16
+                continue
+            }
+        }
+        if !item_slot_is_used(ctx, s) {
             found = s.to_i32()
             break
         }
@@ -530,19 +701,23 @@ pub fn queue_item_icon_rgba8(mut ctx: UiContext, item_key: u64, rgba: [u8], w: u
         return -1i32
     }
     let slot: u16 = found.to_u16()
-    ctx.item_slot_used[slot.to_u64()] = true
+    item_slot_set_used(mut ctx, slot)
     ctx.item_next_slot = (slot + 1u16) % ITEM_ATLAS_SLOTS
-    ctx.icon_slots.insert(item_key, slot)
+    record_item_icon_key(mut ctx, item_key, slot)
     let tile: Vec<u8> = scale_rgba8_nn(rgba, w, h, ITEM_ICON_CELL, ITEM_ICON_CELL)
-    let col: u32 = slot.to_u32() % ITEM_ATLAS_COLS
-    let row: u32 = slot.to_u32() / ITEM_ATLAS_COLS
+    let (layer, x_px, y_px): (u8, u32, u32) = item_slot_owned_rect(slot)
+    if layer > ctx.item_max_slot_layer {
+        ctx.item_max_slot_layer = layer
+    }
     ctx.item_pending_uploads.push(PendingTexUpload {
-        x: (col * ITEM_ICON_CELL).to_i32()
-        y: (row * ITEM_ICON_CELL).to_i32()
+        x: x_px.to_i32()
+        y: y_px.to_i32()
         w: ITEM_ICON_CELL.to_i32()
         h: ITEM_ICON_CELL.to_i32()
         pixels: move tile
     })
+    ctx.item_pending_layers.push(layer)
+    ctx.item_pending_slots.push(slot)
     found
 }
 
@@ -641,6 +816,8 @@ pub fn queue_sprite_rgba8(mut ctx: UiContext, sprite_key: u64, rgba: [u8], w: u3
                 h: h.to_i32()
                 pixels: move pixels
             })
+            ctx.item_pending_layers.push(0u8)
+            ctx.item_pending_slots.push(ITEM_PENDING_SLOT_SPRITE)
             return true
         }
         return false
@@ -663,6 +840,8 @@ pub fn queue_sprite_rgba8(mut ctx: UiContext, sprite_key: u64, rgba: [u8], w: u3
             h: h.to_i32()
             pixels: move pixels
         })
+        ctx.item_pending_layers.push(0u8)
+        ctx.item_pending_slots.push(ITEM_PENDING_SLOT_SPRITE)
         true
     } else {
         false

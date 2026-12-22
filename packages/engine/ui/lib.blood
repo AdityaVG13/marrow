@@ -791,7 +791,9 @@ pub struct UiContext {
     priv item_tex_alloc_h: i32
     priv retired_item_tex: u32
     priv item_next_slot: u16
-    priv item_slot_used: [bool; 256]
+    priv item_slot_used: Vec<u64>
+    priv item_icon_keys: Vec<(u64, u16)>
+    priv item_max_slot_layer: u8
     priv sprite_map: Map<u64, u32>
     priv sprite_entries: Vec<SpriteEntry>
     priv shelf_a_x: u16
@@ -801,6 +803,8 @@ pub struct UiContext {
     priv shelf_b_y: u16
     priv shelf_b_row_h: u16
     priv item_pending_uploads: Vec<PendingTexUpload>
+    priv item_pending_layers: Vec<u8>
+    priv item_pending_slots: Vec<u16>
     priv item_array_alloc_w: i32
     priv item_array_alloc_h: i32
     priv item_array_alloc_layers: i32
@@ -808,7 +812,7 @@ pub struct UiContext {
     priv synced_legacy_item_tex: u32
     priv synced_legacy_item_gen: u32
     priv font_array_cpu_layer0: Vec<u8>
-    priv item_array_cpu_layer0: Vec<u8>
+    priv item_array_cpu_layers: Vec<Vec<u8>>
     priv layer_bg: std.bytes.Bytes
     priv layer_base: std.bytes.Bytes
     priv layer_popover: std.bytes.Bytes
@@ -967,7 +971,9 @@ pub fn UiContext.new() -> UiContext {
         item_tex_alloc_h: 0i32
         retired_item_tex: 0u32
         item_next_slot: 0u16
-        item_slot_used: [false; 256]
+        item_slot_used: Vec.new<u64>()
+        item_icon_keys: Vec.new<(u64, u16)>()
+        item_max_slot_layer: 0u8
         sprite_map: Map.new<u64, u32>()
         sprite_entries: Vec.new<SpriteEntry>()
         shelf_a_x: 1024u16
@@ -977,6 +983,8 @@ pub fn UiContext.new() -> UiContext {
         shelf_b_y: 1024u16
         shelf_b_row_h: 0u16
         item_pending_uploads: Vec.new<PendingTexUpload>()
+        item_pending_layers: Vec.new<u8>()
+        item_pending_slots: Vec.new<u16>()
         item_array_alloc_w: 0i32
         item_array_alloc_h: 0i32
         item_array_alloc_layers: 0i32
@@ -984,7 +992,7 @@ pub fn UiContext.new() -> UiContext {
         synced_legacy_item_tex: 0u32
         synced_legacy_item_gen: 0u32
         font_array_cpu_layer0: Vec.new<u8>()
-        item_array_cpu_layer0: Vec.new<u8>()
+        item_array_cpu_layers: Vec.new<Vec<u8>>()
         layer_bg: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
         layer_base: std.bytes.Bytes.with_capacity(LAYER_BASE_INIT_BYTES)
         layer_popover: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
@@ -1110,7 +1118,7 @@ priv fn flush_retired_item_textures_gl(mut ctx: UiContext) needs { gl_api.GlDisp
             ctx.item_array_alloc_w = 0i32
             ctx.item_array_alloc_h = 0i32
             ctx.item_array_alloc_layers = 0i32
-            ctx.item_array_cpu_layer0.clear()
+            ctx.item_array_cpu_layers.clear()
         }
         gl_api.GlDispatch.delete_tex2d(rt)
     }
@@ -1242,7 +1250,7 @@ pub fn set_item_array_tex(mut ctx: UiContext, tex_array: u32, gen: u32) {
     ctx.item_array_alloc_h = 0i32
     ctx.item_array_alloc_layers = 0i32
     ctx.synced_legacy_item_tex = 0u32
-    ctx.item_array_cpu_layer0.clear()
+    ctx.item_array_cpu_layers.clear()
     if gen != ctx.item_sheet_gen {
         ctx.item_sheet_gen = gen
         clear_icon_cache(mut ctx)
@@ -1355,7 +1363,7 @@ pub fn draw_item_icon_uv_layer(mut ctx: UiContext, key: u64, tint: u32, dst: mar
         return true
     }
     if ctx.icon_slots.lookup(key) is .Some(slot_idx) {
-        let (u0, v0, u1, v1): (u16, u16, u16, u16) = item_slot_uv_in(slot_idx, ctx.item_tex_w, ctx.item_tex_h)
+        let (layer, u0, v0, u1, v1): (u8, u16, u16, u16, u16) = item_slot_layer_uv_in(slot_idx, ctx.item_tex_w, ctx.item_tex_h)
         emit_inst_layer(
             mut ctx,
             UiInstance {
@@ -1376,9 +1384,9 @@ pub fn draw_item_icon_uv_layer(mut ctx: UiContext, key: u64, tint: u32, dst: mar
                 aux0: 0u8
                 aux1: 0u8
                 aux2: 0u8
-                aux3: 0u8
+                aux3: layer
             },
-            0u8,
+            layer,
         )
         return true
     }
@@ -1536,17 +1544,41 @@ pub fn init_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
     flush_pending_textures_gl(mut ctx)
 }
 
+priv fn owned_item_atlas_needed_layers(ctx: UiContext) -> i32 {
+    let need: i32 = ctx.item_max_slot_layer.to_i32() + 1i32
+    let i: u64 = 0u64
+    while i < ctx.item_pending_layers.len() {
+        let l: i32 = ctx.item_pending_layers[i].to_i32() + 1i32
+        if l > need {
+            need = l
+        }
+        i += 1u64
+    }
+    if ctx.item_array_owned && ctx.item_array_alloc_layers > need {
+        need = ctx.item_array_alloc_layers
+    }
+    if need < 1i32 {
+        1i32
+    } else if need > OWNED_ITEM_ATLAS_MAX_LAYERS {
+        OWNED_ITEM_ATLAS_MAX_LAYERS
+    } else {
+        need
+    }
+}
+
 /// Ensures the runtime-owned `2048x2048` `GL_NEAREST` item atlas exists on the GPU
-/// through `gl_api.GlDispatch` when `ctx.gpu_ready` is `true`, allocating a single-layer
-/// `GL_TEXTURE_2D_ARRAY` (`uItemArray`) when `ctx.use_48b_gpu` is `true` without deleting
-/// any previously bound external texture. Returns `true` when the owned GPU texture is ready.
+/// through `gl_api.GlDispatch` when `ctx.gpu_ready` is `true`, allocating enough
+/// `GL_TEXTURE_2D_ARRAY` layers (`1..=5`) for `uItemArray` to cover every queued or
+/// registered icon slot without deleting any previously bound external texture.
+/// Returns `true` when the owned GPU texture is ready.
 pub fn ensure_owned_item_atlas_gl(mut ctx: UiContext) -> bool needs { gl_api.GlDispatch } {
     ensure_owned_item_atlas_logical(mut ctx)
     if !ctx.gpu_ready {
         return false
     }
     flush_retired_item_textures_gl(mut ctx)
-    if !ensure_owned_item_array_gl(mut ctx, OWNED_ITEM_ATLAS_DIM, OWNED_ITEM_ATLAS_DIM, 1i32) {
+    let need_layers: i32 = owned_item_atlas_needed_layers(ctx)
+    if !ensure_owned_item_array_gl(mut ctx, OWNED_ITEM_ATLAS_DIM, OWNED_ITEM_ATLAS_DIM, need_layers) {
         ctx.item_tex_alloc_w = 0i32
         ctx.item_tex_alloc_h = 0i32
         return false
@@ -1711,45 +1743,80 @@ priv fn flush_pending_textures_gl(mut ctx: UiContext) needs { gl_api.GlDispatch 
     }
 
     if ctx.item_pending_uploads.len() > 0u64 {
+        let prev_tex: u32 = ctx.item_array_tex
+        let prev_layers: i32 = if ctx.item_array_owned { ctx.item_array_alloc_layers } else { 0i32 }
         if ensure_owned_item_atlas_gl(mut ctx) {
             let dim: i32 = OWNED_ITEM_ATLAS_DIM
             let need_item: u64 = dim.to_u64() * dim.to_u64() * 4u64
-            if ctx.item_array_cpu_layer0.len() < need_item {
-                ctx.item_array_cpu_layer0 = Vec.filled<u8>(need_item, 0u8)
+            let alloc_layers_u64: u64 = ctx.item_array_alloc_layers.to_u64()
+            let pending: Vec<PendingTexUpload> = std.mem.replace<Vec<PendingTexUpload>>(
+                mut ctx.item_pending_uploads,
+                Vec.new<PendingTexUpload>(),
+            )
+            let pending_layers: Vec<u8> = std.mem.replace<Vec<u8>>(
+                mut ctx.item_pending_layers,
+                Vec.new<u8>(),
+            )
+            ctx.item_pending_slots.clear()
+            while ctx.item_array_cpu_layers.len() < alloc_layers_u64 {
+                ctx.item_array_cpu_layers.push(Vec.new<u8>())
             }
-            let patched_item: bool = false
+            let dirty_mask: u32 = 0u32
+            if ctx.item_array_tex != prev_tex && prev_layers > 0i32 {
+                let pl: u64 = 0u64
+                while pl < prev_layers.to_u64() && pl < ctx.item_array_cpu_layers.len() {
+                    if ctx.item_array_cpu_layers[pl].len() >= need_item {
+                        dirty_mask = dirty_mask | (1u32 << pl.to_u32())
+                    }
+                    pl += 1u64
+                }
+            }
             let ui_idx: u64 = 0u64
-            while ui_idx < ctx.item_pending_uploads.len() {
-                let ux: i32 = ctx.item_pending_uploads[ui_idx].x
-                let uy: i32 = ctx.item_pending_uploads[ui_idx].y
-                let uw: i32 = ctx.item_pending_uploads[ui_idx].w
-                let uh: i32 = ctx.item_pending_uploads[ui_idx].h
-                if blit_rgba_subrect(
-                    mut ctx.item_array_cpu_layer0.view_of_mut(),
-                    dim,
-                    dim,
-                    ux,
-                    uy,
-                    uw,
-                    uh,
-                    std.Vec.view_of(ctx.item_pending_uploads[ui_idx].pixels),
-                ) {
-                    patched_item = true
+            while ui_idx < pending.len() {
+                let layer_u8: u8 = if ui_idx < pending_layers.len() {
+                    pending_layers[ui_idx]
+                } else {
+                    0u8
+                }
+                let layer_u64: u64 = layer_u8.to_u64()
+                if layer_u64 < alloc_layers_u64 {
+                    if ctx.item_array_cpu_layers[layer_u64].len() < need_item {
+                        ctx.item_array_cpu_layers[layer_u64] = Vec.filled<u8>(need_item, 0u8)
+                    }
+                    let ux: i32 = pending[ui_idx].x
+                    let uy: i32 = pending[ui_idx].y
+                    let uw: i32 = pending[ui_idx].w
+                    let uh: i32 = pending[ui_idx].h
+                    if blit_rgba_subrect(
+                        mut ctx.item_array_cpu_layers[layer_u64].view_of_mut(),
+                        dim,
+                        dim,
+                        ux,
+                        uy,
+                        uw,
+                        uh,
+                        std.Vec.view_of(pending[ui_idx].pixels),
+                    ) {
+                        dirty_mask = dirty_mask | (1u32 << layer_u8.to_u32())
+                    }
                 }
                 ui_idx += 1u64
             }
-            if patched_item {
-                gl_api.GlDispatch.upload_tex2d_array_layer(
-                    ctx.item_array_tex,
-                    0i32,
-                    dim,
-                    dim,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    std.Vec.view_of(ctx.item_array_cpu_layer0)[0u64..need_item],
-                )
+            let ul: u64 = 0u64
+            while ul < alloc_layers_u64 {
+                if (dirty_mask & (1u32 << ul.to_u32())) != 0u32 && ctx.item_array_cpu_layers[ul].len() >= need_item {
+                    gl_api.GlDispatch.upload_tex2d_array_layer(
+                        ctx.item_array_tex,
+                        ul.to_i32(),
+                        dim,
+                        dim,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        std.Vec.view_of(ctx.item_array_cpu_layers[ul])[0u64..need_item],
+                    )
+                }
+                ul += 1u64
             }
-            ctx.item_pending_uploads.clear()
         }
     } else if ctx.item_tex != 0u32
         && !ctx.item_tex_owned
@@ -1831,7 +1898,7 @@ pub fn destroy_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
     ctx.last_bound_item_array_tex = 0u32
     ctx.synced_legacy_item_tex = 0u32
     ctx.synced_legacy_item_gen = 0u32
-    ctx.item_array_cpu_layer0.clear()
+    ctx.item_array_cpu_layers.clear()
     if was_owned || was_array_owned {
         clear_icon_cache(mut ctx)
         clear_item_icon_uv_layers(mut ctx)
@@ -1958,7 +2025,7 @@ pub fn ensure_owned_item_atlas(mut ctx: UiContext) -> bool needs { sys.SysC } {
             ctx.item_array_alloc_w = 0i32
             ctx.item_array_alloc_h = 0i32
             ctx.item_array_alloc_layers = 0i32
-            ctx.item_array_cpu_layer0.clear()
+            ctx.item_array_cpu_layers.clear()
         }
         sys.SysC.msys_gl_delete_tex2d(rt)
     }
@@ -1971,16 +2038,17 @@ pub fn ensure_owned_item_atlas(mut ctx: UiContext) -> bool needs { sys.SysC } {
         sys.SysC.msys_gl_delete_tex2d(rta)
     }
     if ctx.use_48b_gpu {
+        let need_layers: i32 = owned_item_atlas_needed_layers(ctx)
         if !ctx.item_array_owned
             || ctx.item_array_tex == 0u32
             || ctx.item_array_alloc_w != OWNED_ITEM_ATLAS_DIM
             || ctx.item_array_alloc_h != OWNED_ITEM_ATLAS_DIM
-            || ctx.item_array_alloc_layers != 1i32
+            || ctx.item_array_alloc_layers != need_layers
         {
             let new_arr: u32 = sys.SysC.msys_gl_create_tex2d_array(
                 OWNED_ITEM_ATLAS_DIM,
                 OWNED_ITEM_ATLAS_DIM,
-                1i32,
+                need_layers,
                 1i32,
             )
             if new_arr == 0u32 {
@@ -1998,7 +2066,7 @@ pub fn ensure_owned_item_atlas(mut ctx: UiContext) -> bool needs { sys.SysC } {
             ctx.item_array_owned = true
             ctx.item_array_alloc_w = OWNED_ITEM_ATLAS_DIM
             ctx.item_array_alloc_h = OWNED_ITEM_ATLAS_DIM
-            ctx.item_array_alloc_layers = 1i32
+            ctx.item_array_alloc_layers = need_layers
         }
         if ctx.item_tex != 0u32 && ctx.item_tex != ctx.item_array_tex {
             sys.SysC.msys_gl_delete_tex2d(ctx.item_tex)
@@ -2119,21 +2187,40 @@ priv fn flush_pending_textures(mut ctx: UiContext) needs { sys.SysC } {
         if ensure_owned_item_atlas(mut ctx) {
             let ui_idx: u64 = 0u64
             while ui_idx < ctx.item_pending_uploads.len() {
+                let layer_u8: u8 = if ui_idx < ctx.item_pending_layers.len() {
+                    ctx.item_pending_layers[ui_idx]
+                } else {
+                    0u8
+                }
                 let ux: i32 = ctx.item_pending_uploads[ui_idx].x
                 let uy: i32 = ctx.item_pending_uploads[ui_idx].y
                 let uw: i32 = ctx.item_pending_uploads[ui_idx].w
                 let uh: i32 = ctx.item_pending_uploads[ui_idx].h
-                sys.SysC.msys_gl_upload_sub_tex2d(
-                    ctx.item_tex,
-                    ux,
-                    uy,
-                    uw,
-                    uh,
-                    std.Vec.view_of(ctx.item_pending_uploads[ui_idx].pixels),
-                )
+                if ctx.use_48b_gpu && ctx.item_array_owned && ctx.item_array_tex != 0u32 {
+                    let _rc: i32 = sys.SysC.msys_gl_upload_tex2d_array_layer(
+                        ctx.item_array_tex,
+                        layer_u8.to_i32(),
+                        ux,
+                        uy,
+                        uw,
+                        uh,
+                        std.Vec.view_of(ctx.item_pending_uploads[ui_idx].pixels),
+                    )
+                } else if layer_u8 == 0u8 {
+                    sys.SysC.msys_gl_upload_sub_tex2d(
+                        ctx.item_tex,
+                        ux,
+                        uy,
+                        uw,
+                        uh,
+                        std.Vec.view_of(ctx.item_pending_uploads[ui_idx].pixels),
+                    )
+                }
                 ui_idx += 1u64
             }
             ctx.item_pending_uploads.clear()
+            ctx.item_pending_layers.clear()
+            ctx.item_pending_slots.clear()
         }
     }
 }
@@ -2203,7 +2290,7 @@ pub fn destroy_gpu(mut ctx: UiContext) needs { sys.SysC } {
     ctx.last_bound_item_array_tex = 0u32
     ctx.synced_legacy_item_tex = 0u32
     ctx.synced_legacy_item_gen = 0u32
-    ctx.item_array_cpu_layer0.clear()
+    ctx.item_array_cpu_layers.clear()
     if was_owned || was_array_owned {
         clear_icon_cache(mut ctx)
         clear_item_icon_uv_layers(mut ctx)
@@ -5245,6 +5332,53 @@ priv fn clip_uniform_name(idx: u64) -> str {
     }
 }
 
+/// Returns `true` when `ctx` has queued UI instances, an active deferred tooltip,
+/// or an un-drawn drag icon awaiting assembly and draw submission.
+pub fn has_pending_draws(ctx: UiContext) -> bool {
+    ctx.inst_count > 0u32
+        || ctx.inst_count_48 > 0u32
+        || ctx.tooltip_active
+        || (ctx.drag_payload.active && !ctx.drag_icon_drawn)
+}
+
+/// Returns `true` when `flush_gpu_gl` will issue at least one OpenGL command on `ctx`
+/// (queued draws, retired textures awaiting deletion, pending font or item-atlas
+/// uploads, or an unsynced legacy external `GL_TEXTURE_2D` item sheet).
+pub fn has_pending_gpu_work(ctx: UiContext) -> bool {
+    if !ctx.gpu_ready {
+        return false
+    }
+    if has_pending_draws(ctx) {
+        return true
+    }
+    if ctx.retired_item_tex != 0u32 || ctx.retired_item_array_tex != 0u32 {
+        return true
+    }
+    if ctx.use_unicode_atlas {
+        let udim: i32 = FONT_BRIDGE_PAGE_SIZE.to_i32()
+        let ulayers: i32 = FONT_BRIDGE_MAX_PAGES.to_i32()
+        if ctx.font_array_tex == 0u32
+            || ctx.font_array_w != udim
+            || ctx.font_array_h != udim
+            || ctx.font_array_layers < ulayers
+        {
+            return true
+        }
+        if font_dirty_mask(ctx.font_bridge) != 0u32 {
+            return true
+        }
+    } else if ctx.font_dirty {
+        return true
+    }
+    if ctx.item_pending_uploads.len() > 0u64 {
+        return true
+    }
+    ctx.item_tex != 0u32
+        && !ctx.item_tex_owned
+        && (ctx.item_array_tex == 0u32 || ctx.item_array_owned)
+        && (ctx.synced_legacy_item_tex != ctx.item_tex || ctx.synced_legacy_item_gen != ctx.item_sheet_gen)
+}
+
 /// Concatenates all 5 Z-layer 48-byte `UiInstance48` buffers via `assemble_layers_48`,
 /// flushes pending texture-array uploads, uploads exact `count * 48` bytes into the
 /// streaming VBO, updates `uViewport` using its cached link-time uniform location (zero
@@ -5255,7 +5389,7 @@ priv fn clip_uniform_name(idx: u64) -> str {
 /// Binds `uKit` (`GL_TEXTURE_2D`) on unit `1` and routes `uFontArray` (unit `0`) and
 /// `uItemArray` (unit `2`) through `bind_tex2d_array_gl` (never `bind_tex2d`).
 pub fn flush_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
-    if ctx.inst_count > 0u32 || ctx.inst_count_48 > 0u32 || ctx.tooltip_active || (ctx.drag_payload.active && !ctx.drag_icon_drawn) {
+    if has_pending_draws(ctx) {
         assemble_layers_48(mut ctx)
         ctx.inst_count = ctx.inst_count_48
     }

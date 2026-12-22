@@ -2143,18 +2143,20 @@ priv fn drain_agent_actions(
     }
 
     let reloads: Vec<agent.PendingReload> = agent.take_pending_reloads(mut core.agent)
-    let ri: u64 = 0u64
-    let sd: str = default_shadow_dir(core.game_dir)
-    let sd_bytes: [u8] = sd
-    while ri < reloads.len() {
-        let r_slot: u32 = reloads[ri].slot
-        let r_path: str = reloads[ri].path.clone()
-        if r_path.len() > 0u64 && is_safe_path_str(r_path, MAX_FS_PATH_BYTES) {
-            let p_bytes: [u8] = r_path
-            let _rc: i32 = reload_slot_inner(mut core, r_slot, p_bytes, sd_bytes)
-            mask_dirty = true
+    if reloads.len() > 0u64 {
+        let sd: str = default_shadow_dir(core.game_dir)
+        let sd_bytes: [u8] = sd
+        let ri: u64 = 0u64
+        while ri < reloads.len() {
+            let r_slot: u32 = reloads[ri].slot
+            let r_path: str = reloads[ri].path.clone()
+            if r_path.len() > 0u64 && is_safe_path_str(r_path, MAX_FS_PATH_BYTES) {
+                let p_bytes: [u8] = r_path
+                let _rc: i32 = reload_slot_inner(mut core, r_slot, p_bytes, sd_bytes)
+                mask_dirty = true
+            }
+            ri += 1u64
         }
-        ri += 1u64
     }
 
     let pack_opt: Option<(u32, bool)> = agent.take_pending_pack(mut core.agent)
@@ -3519,8 +3521,8 @@ priv fn preload_classify_vfs_path(
     } else if p.starts_with("assets/ember/textures/item/")
         || p.starts_with("assets/laserio/textures/item/")
     {
-        // Keep external .clot mod icons out of the 256-slot owned atlas so uItemArray (4096 slots)
-        // stays bound and gpu.IconVfsIndex / IconResolveSession bakes them on demand.
+        // Keep external .clot mod icons out of the preload atlas so gpu.IconVfsIndex and
+        // IconResolveSession bake them on demand into uItemArray (4096 slots).
         extra_items.push(move p)
     } else if is_extra_gui_sprite_path(p) {
         extra_sprites.push(move p)
@@ -3863,7 +3865,7 @@ pub fn preload_ui_icons(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sy
     if jar_arch is .Some(arch) && icon_count < max_icons {
         preload_vanilla_jar_scan(mut ctx, jar_raw, arch, mut icon_count, max_icons)
     }
-    if core.gl_ready && (icon_count > 0u32 || sprite_count > 0u32) {
+    if core.gl_ready && !ctx.use_48b_gpu && (icon_count > 0u32 || sprite_count > 0u32) {
         let _atlas_ok: bool = ui.ensure_owned_item_atlas(mut ctx)
     }
 }
@@ -5090,14 +5092,43 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
 
         if core.gl_ready {
-            gl_api.GlDispatch.save_state()
             let ctx_end: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
             let need_font_warn: bool = !ctx_end.mc_font_loaded
-            let _baked_icons: u32 = rt_gl_aux_drain_icons(core, mut ctx_end)
-            gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
-            ui.flush_gpu_gl(mut ctx_end)
-            let ui_drew: bool = ctx_end.gpu_ready && ctx_end.inst_count > 0u32
-            std.hot.box_put<ui.UiContext>(uh, move ctx_end)
+            let need_icons: bool = rt_gl_aux_prepare_icon_work(core, mut ctx_end)
+            let need_ui_gl: bool = ui.has_pending_gpu_work(ctx_end)
+            let need_video: bool = video.RecordSession.is_active(core.agent.rec) || core.mvid.active
+            let ui_drew: bool = false
+            if need_icons || need_ui_gl || need_video {
+                gl_api.GlDispatch.save_state()
+                if need_icons {
+                    let _baked_icons: u32 = rt_gl_aux_drain_icons(core, mut ctx_end)
+                }
+                if (ctx_end.gpu_ready && ui.has_pending_draws(ctx_end)) || need_video {
+                    gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
+                }
+                if need_ui_gl || ui.has_pending_gpu_work(ctx_end) {
+                    ui.flush_gpu_gl(mut ctx_end)
+                } else {
+                    if ui.has_pending_draws(ctx_end) {
+                        ui.assemble_layers_48(mut ctx_end)
+                        ctx_end.inst_count = ctx_end.inst_count_48
+                    }
+                    ctx_end.last_uploaded_bytes_48 = 0u64
+                }
+                ui_drew = ctx_end.gpu_ready && ctx_end.inst_count > 0u32
+                std.hot.box_put<ui.UiContext>(uh, move ctx_end)
+                if need_video {
+                    mvid_capture_gl_frame(mut core, fbw, fbh)
+                }
+                gl_api.GlDispatch.restore_state()
+            } else {
+                if ui.has_pending_draws(ctx_end) {
+                    ui.assemble_layers_48(mut ctx_end)
+                    ctx_end.inst_count = ctx_end.inst_count_48
+                }
+                ctx_end.last_uploaded_bytes_48 = 0u64
+                std.hot.box_put<ui.UiContext>(uh, move ctx_end)
+            }
             if need_font_warn && rt_gl_aux_take_mc_font_warn() {
                 agent.record_log(
                     mut core.agent,
@@ -5110,10 +5141,6 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             if ui_drew {
                 agent.record_draw_calls(mut core.agent, 1u32)
             }
-            if video.RecordSession.is_active(core.agent.rec) || core.mvid.active {
-                mvid_capture_gl_frame(mut core, fbw, fbh)
-            }
-            gl_api.GlDispatch.restore_state()
         } else if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
             mvid_finalize(mut core)
         }

@@ -723,6 +723,10 @@ priv struct RtGlAux {
     pub msfu_skip_count: u64
     /// Cached `mc_screen_open` value pushed to `agent.set_extra_state_json` (`0` = unset, `1` = false, `2` = true).
     pub cached_mc_screen_open: u8
+    /// Guards against retrying an un-migratable owned `icon_slots` table on idle frames.
+    pub icon_migrate_blocked: bool
+    pub icon_migrate_blocked_slots: u64
+    pub icon_migrate_blocked_gen: u32
 }
 
 priv fn rt_gl_aux_empty_labels() -> Vec<str> {
@@ -772,6 +776,9 @@ priv fn RtGlAux.new() -> RtGlAux {
         msfu_apply_count: 0u64,
         msfu_skip_count: 0u64,
         cached_mc_screen_open: 0u8,
+        icon_migrate_blocked: false,
+        icon_migrate_blocked_slots: 0u64,
+        icon_migrate_blocked_gen: 0u32,
     }
 }
 
@@ -830,6 +837,9 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.msfu_apply_count = 0u64
     aux.msfu_skip_count = 0u64
     aux.cached_mc_screen_open = 0u8
+    aux.icon_migrate_blocked = false
+    aux.icon_migrate_blocked_slots = 0u64
+    aux.icon_migrate_blocked_gen = 0u32
 }
 
 priv fn rt_gl_aux_destroy_gpu() needs { gl_api.GlDispatch, RtC } {
@@ -866,6 +876,9 @@ priv fn rt_gl_aux_invalidate_icons() needs { RtC } {
     gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
     gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
     aux.mmdl_dirty = true
+    aux.icon_migrate_blocked = false
+    aux.icon_migrate_blocked_slots = 0u64
+    aux.icon_migrate_blocked_gen = 0u32
 }
 
 priv fn rt_gl_aux_invalidate_hud_fbo() needs { RtC } {
@@ -2030,10 +2043,182 @@ priv fn rt_gl_aux_publish_fbo_icon(
 }
 
 priv fn rt_gl_aux_can_bind_array_atlas(ctx: ui.UiContext, tex_array: u32) -> bool {
-    if ctx.item_tex_owned || ctx.item_array_owned || ctx.icon_slots.len() > 0u64 || ctx.item_tex != 0u32 {
+    if ui.has_packed_sprites(ctx) {
         return false
     }
-    ctx.item_array_tex == 0u32 || ctx.item_array_tex == tex_array
+    if !ctx.item_tex_owned && (ctx.item_tex != 0u32 || ctx.icon_slots.len() > 0u64) {
+        return false
+    }
+    if ctx.item_array_owned && !ctx.item_tex_owned {
+        return false
+    }
+    ctx.item_array_tex == 0u32 || ctx.item_array_tex == tex_array || ctx.item_array_owned
+}
+
+priv fn rt_gl_aux_wants_owned_icon_migration(ctx: ui.UiContext) -> bool {
+    ctx.item_tex_owned && !ui.has_packed_sprites(ctx) && ctx.icon_slots.len() > 0u64
+}
+
+priv fn rt_gl_aux_migrate_is_blocked(aux: RtGlAux, ctx: ui.UiContext) -> bool {
+    aux.icon_migrate_blocked
+        && aux.icon_migrate_blocked_slots == ctx.icon_slots.len()
+        && aux.icon_migrate_blocked_gen == ctx.item_sheet_gen
+        && !ui.has_pending_item_uploads(ctx)
+}
+
+priv fn rt_gl_aux_sync_icon_invalidation(mut aux: RtGlAux, core: RuntimeCore, src_atlas_tex: u32) {
+    if src_atlas_tex != 0u32 && aux.last_terrain_atlas_tex != src_atlas_tex {
+        if aux.last_terrain_atlas_tex != 0u32 || aux.icon_atlas.used > 0u16 {
+            gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
+        }
+        aux.last_terrain_atlas_tex = src_atlas_tex
+    }
+    if !rt_gl_aux_slots_match(aux, core) {
+        aux.mmdl_dirty = true
+        gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
+        if aux.icon_atlas.used > 0u16 {
+            gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
+        }
+    }
+}
+
+priv fn rt_gl_aux_migrate_owned_icons_to_array(
+    mut aux: RtGlAux,
+    mut ctx: ui.UiContext,
+) -> bool needs { sys.SysC, gl_api.GlDispatch } {
+    if !aux.icon_atlas.gpu_ready || aux.icon_atlas.tex_array == 0u32 || !rt_gl_aux_wants_owned_icon_migration(ctx) {
+        return false
+    }
+    let pairs: Vec<(u64, u16)> = ui.owned_icon_slot_pairs(ctx)
+    if pairs.len() != ctx.icon_slots.len() {
+        aux.icon_migrate_blocked = true
+        aux.icon_migrate_blocked_slots = ctx.icon_slots.len()
+        aux.icon_migrate_blocked_gen = ctx.item_sheet_gen
+        return false
+    }
+    let cap_u64: u64 = aux.icon_atlas.capacity.to_u64()
+    if cap_u64 == 0u64 {
+        return false
+    }
+    let slots_total: u64 = ui.ITEM_ATLAS_SLOTS.to_u64()
+    let slot_seen: Vec<bool> = Vec.filled<bool>(slots_total, false)
+    let unique_slots: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        let s: u64 = pairs[pi].1.to_u64()
+        if s >= slots_total {
+            return false
+        }
+        if !slot_seen[s] {
+            slot_seen[s] = true
+            unique_slots += 1u64
+        }
+        pi += 1u64
+    }
+    if unique_slots > cap_u64 {
+        aux.icon_migrate_blocked = true
+        aux.icon_migrate_blocked_slots = ctx.icon_slots.len()
+        aux.icon_migrate_blocked_gen = ctx.item_sheet_gen
+        return false
+    }
+    let pending_map: Vec<i32> = ui.build_owned_icon_pending_map(ctx)
+    let empty_uv: ui.ItemIconUv = ui.ItemIconUv { layer: 0u8, u0: 0u16, v0: 0u16, u1: 0u16, v1: 0u16 }
+    let slot_done: Vec<bool> = Vec.filled<bool>(slots_total, false)
+    let slot_uv: Vec<ui.ItemIconUv> = Vec.filled<ui.ItemIconUv>(slots_total, empty_uv)
+    let inserted_keys: Vec<u64> = Vec.with_capacity<u64>(unique_slots)
+    let need_bytes: u64 = (ui.ITEM_ICON_CELL * ui.ITEM_ICON_CELL * 4u32).to_u64()
+    if aux.tile_scratch.len() < need_bytes {
+        aux.tile_scratch = Vec.filled<u8>(need_bytes, 0u8)
+    }
+    let tile_buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut aux.tile_scratch, Vec.new<u8>())
+    let ok: bool = true
+    let ui_i: u64 = 0u64
+    while ui_i < pairs.len() {
+        let (key, slot): (u64, u16) = pairs[ui_i]
+        let su: u64 = slot.to_u64()
+        if !slot_done[su] {
+            if !ui.read_owned_icon_rgba8(ctx, slot, pending_map.view_of(), mut tile_buf.view_of_mut()) {
+                ok = false
+                break
+            }
+            let (entry, was_hit): (gpu.IconAtlasEntry, bool) = gpu.ItemIconAtlas.touch_entry(mut aux.icon_atlas, key)
+            let uploaded: bool = rt_gl_aux_upload_tile_to_array(aux, entry, key, tile_buf.view_of()[0u64..need_bytes])
+            gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, entry.slot)
+            if !uploaded {
+                if !was_hit {
+                    let _rm: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, key)
+                }
+                ok = false
+                break
+            }
+            if !was_hit {
+                inserted_keys.push(key)
+            }
+            let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(entry, aux.icon_atlas.grid)
+            slot_uv[su] = ui.ItemIconUv { layer: entry.tex_layer, u0, v0, u1, v1 }
+            slot_done[su] = true
+        }
+        ui_i += 1u64
+    }
+    aux.tile_scratch = move tile_buf
+    if !ok {
+        let ri: u64 = 0u64
+        while ri < inserted_keys.len() {
+            let _rm: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, inserted_keys[ri])
+            ri += 1u64
+        }
+        aux.icon_migrate_blocked = true
+        aux.icon_migrate_blocked_slots = ctx.icon_slots.len()
+        aux.icon_migrate_blocked_gen = ctx.item_sheet_gen
+        return false
+    }
+    let gen: u32 = rt_gl_aux_next_ui_gen(ctx.item_sheet_gen, aux.icon_atlas.generation)
+    ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, gen)
+    let reg_i: u64 = 0u64
+    while reg_i < pairs.len() {
+        let (key, slot): (u64, u16) = pairs[reg_i]
+        let uv: ui.ItemIconUv = slot_uv[slot.to_u64()]
+        ui.register_item_icon_uv_layer(mut ctx, key, uv.layer, uv.u0, uv.v0, uv.u1, uv.v1)
+        reg_i += 1u64
+    }
+    aux.icon_migrate_blocked = false
+    aux.icon_migrate_blocked_slots = 0u64
+    aux.icon_migrate_blocked_gen = 0u32
+    true
+}
+
+priv fn rt_gl_aux_prepare_icon_work(core: RuntimeCore, mut ctx: ui.UiContext) -> bool needs { RtC } {
+    if !core.gl_ready {
+        return false
+    }
+    let has_missing: bool = ctx.missing_icons.len() > 0u64
+    let wants_migrate: bool = rt_gl_aux_wants_owned_icon_migration(ctx)
+    let existing_h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if existing_h == 0u64 {
+        return has_missing || wants_migrate
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(existing_h)
+    defer std.hot.box_put<RtGlAux>(existing_h, move aux)
+    aux.last_baked_count = 0u32
+    let src_atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
+    rt_gl_aux_sync_icon_invalidation(mut aux, core, src_atlas_tex)
+    let can_migrate: bool = wants_migrate && !rt_gl_aux_migrate_is_blocked(aux, ctx)
+    let atlas_ready: bool = aux.icon_atlas.gpu_ready && aux.icon_atlas.tex_array != 0u32
+    if atlas_ready
+        && !can_migrate
+        && !wants_migrate
+        && rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
+        && (!aux.icon_atlas_bound || aux.icon_sheet_gen != aux.icon_atlas.generation)
+    {
+        let gen: u32 = rt_gl_aux_next_ui_gen(ctx.item_sheet_gen, aux.icon_atlas.generation)
+        ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, gen)
+        aux.icon_atlas_bound = true
+        aux.icon_sheet_gen = aux.icon_atlas.generation
+    }
+    has_missing
+        || can_migrate
+        || gpu.IconBaker.pending_count(aux.icon_baker) > 0u32
+        || gpu.ItemIconAtlas.has_pending_bakes(aux.icon_atlas)
 }
 
 priv fn rt_gl_aux_next_ui_gen(ctx_gen: u32, atlas_gen: u32) -> u32 {
@@ -2081,9 +2266,10 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         return 0u32
     }
     let has_missing: bool = ctx.missing_icons.len() > 0u64
+    let wants_migrate: bool = rt_gl_aux_wants_owned_icon_migration(ctx)
     let src_atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
     let existing_h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
-    if existing_h == 0u64 && !has_missing {
+    if existing_h == 0u64 && !has_missing && !wants_migrate {
         return 0u32
     }
     let h: u64 = if existing_h != 0u64 { existing_h } else { rt_gl_aux_ensure_slot() }
@@ -2091,22 +2277,11 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
     defer std.hot.box_put<RtGlAux>(h, move aux)
     aux.last_baked_count = 0u32
 
-    if src_atlas_tex != 0u32 && aux.last_terrain_atlas_tex != src_atlas_tex {
-        if aux.last_terrain_atlas_tex != 0u32 || aux.icon_atlas.used > 0u16 {
-            gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
-        }
-        aux.last_terrain_atlas_tex = src_atlas_tex
-    }
-    if !rt_gl_aux_slots_match(aux, core) {
-        aux.mmdl_dirty = true
-        gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
-        if aux.icon_atlas.used > 0u16 {
-            gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
-        }
-    }
+    rt_gl_aux_sync_icon_invalidation(mut aux, core, src_atlas_tex)
+    let can_migrate: bool = wants_migrate && !rt_gl_aux_migrate_is_blocked(aux, ctx)
 
     let atlas_ready: bool = aux.icon_atlas.gpu_ready && aux.icon_atlas.tex_array != 0u32
-    let use_array_before: bool = atlas_ready && rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
+    let use_array_before: bool = atlas_ready && !wants_migrate && rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
     if use_array_before && (!aux.icon_atlas_bound || aux.icon_sheet_gen != aux.icon_atlas.generation) {
         let gen: u32 = rt_gl_aux_next_ui_gen(ctx.item_sheet_gen, aux.icon_atlas.generation)
         ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, gen)
@@ -2115,6 +2290,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
     }
 
     if !has_missing
+        && !can_migrate
         && gpu.IconBaker.pending_count(aux.icon_baker) == 0u32
         && !gpu.ItemIconAtlas.has_pending_bakes(aux.icon_atlas)
     {
@@ -2136,7 +2312,14 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
     }
 
     let use_array: bool = rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
-    if use_array
+    if use_array && wants_migrate {
+        if can_migrate && rt_gl_aux_migrate_owned_icons_to_array(mut aux, mut ctx) {
+            aux.icon_atlas_bound = true
+            aux.icon_sheet_gen = aux.icon_atlas.generation
+        } else {
+            use_array = false
+        }
+    } else if use_array
         && (!aux.icon_atlas_bound
             || aux.icon_sheet_gen != aux.icon_atlas.generation
             || ctx.item_array_tex != aux.icon_atlas.tex_array)
