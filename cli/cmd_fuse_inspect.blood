@@ -333,7 +333,148 @@ priv fn fuse_load_mod_dir(
     }
 }
 
+priv fn fuse_load_initial_mods(
+    mods_dir: str,
+    mut mods: Vec<manifest.ModManifest>,
+    mut mod_dirs: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if fs_exists(pjoin(mods_dir, "marrow.blood")) {
+        return fuse_load_mod_dir(mods_dir, mut mods, mut mod_dirs)
+    }
+    let subdirs: Vec<str> = fs_list_subdirs_sorted(mods_dir)
+    let i: u64 = 0u64
+    while i < subdirs.len() {
+        let mdir: str = pjoin(mods_dir, subdirs[i])
+        if fs_exists(pjoin(mdir, "marrow.blood")) {
+            match fuse_load_mod_dir(mdir, mut mods, mut mod_dirs) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn fuse_dir_provides_id(cand_dir: str, dep_id: str) -> bool needs { std.sys.Fs } {
+    let .Some(src) = fs_read_text(pjoin(cand_dir, "marrow.blood")) else {
+        return false
+    }
+    match tree_parse_manifest_opt(src) {
+        .Some(parsed) => parsed.id == dep_id || str_vec_contains(parsed.provides, dep_id),
+        .None => false,
+    }
+}
+
+priv fn fuse_index_workspace_manifests(sdk_root: str, mut id_to_dir: Map<str, str>) needs { std.sys.Fs } {
+    let .Some(ws_raw) = fs_read_text(pjoin(sdk_root, "workspace.blood")) else {
+        return
+    }
+    let members: Vec<str> = doc_parse_workspace_members(strip_utf8_bom(ws_raw))
+    members.sort()
+    let i: u64 = 0u64
+    while i < members.len() {
+        let mrel: str = doc_normalize_path(members[i])
+        if is_confined_rel_file_path(mrel) {
+            let cand_dir: str = pjoin(sdk_root, mrel)
+            if fs_read_text(pjoin(cand_dir, "marrow.blood")) is .Some(src) {
+                if tree_parse_manifest_opt(src) is .Some(parsed) {
+                    if parsed.id.len() > 0u64 && id_to_dir.lookup(parsed.id) is .None {
+                        id_to_dir.insert(parsed.id.clone(), cand_dir.clone())
+                    }
+                    let pi: u64 = 0u64
+                    while pi < parsed.provides.len() {
+                        let tok: str = parsed.provides[pi]
+                        if tok.len() > 0u64 && id_to_dir.lookup(tok) is .None {
+                            id_to_dir.insert(tok.clone(), cand_dir.clone())
+                        }
+                        pi += 1u64
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn fuse_resolve_sdk_manifest_deps(
+    sdk_root: str,
+    mut mods: Vec<manifest.ModManifest>,
+    mut mod_dirs: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if sdk_root.len() == 0u64 {
+        return .Ok(())
+    }
+    let have_ids: Map<str, bool> = Map.new<str, bool>()
+    let init_i: u64 = 0u64
+    while init_i < mods.len() {
+        have_ids.insert(mods[init_i].id.clone(), true)
+        let pi: u64 = 0u64
+        while pi < mods[init_i].provides.len() {
+            have_ids.insert(mods[init_i].provides[pi].clone(), true)
+            pi += 1u64
+        }
+        init_i += 1u64
+    }
+
+    let ws_indexed: bool = false
+    let ws_id_to_dir: Map<str, str> = Map.new<str, str>()
+    let mi: u64 = 0u64
+    while mi < mods.len() {
+        let deps_n: u64 = mods[mi].deps.len()
+        let di: u64 = 0u64
+        while di < deps_n {
+            let dep_id: str = mods[mi].deps[di].id.clone()
+            if have_ids.lookup(dep_id) is .None && manifest.is_safe_pkg_id(dep_id) && dep_id.starts_with("marrow/") {
+                let rel: str = dep_id[7u64..dep_id.len()].clone()
+                let matched_dir: str = ""
+                if is_confined_rel_file_path(rel) {
+                    let direct_dir: str = pjoin(sdk_root, rel)
+                    if fs_exists(pjoin(direct_dir, "marrow.blood")) && fuse_dir_provides_id(direct_dir, dep_id) {
+                        matched_dir = move direct_dir
+                    }
+                }
+                if matched_dir.len() == 0u64 {
+                    if !ws_indexed {
+                        ws_indexed = true
+                        fuse_index_workspace_manifests(sdk_root, mut ws_id_to_dir)
+                    }
+                    if ws_id_to_dir.lookup(dep_id) is .Some(found_dir) {
+                        matched_dir = found_dir.clone()
+                    }
+                }
+                if matched_dir.len() > 0u64 {
+                    match fuse_load_mod_dir(matched_dir, mut mods, mut mod_dirs) {
+                        .Ok { .. } => {
+                            let added_idx: u64 = mods.len() - 1u64
+                            have_ids.insert(mods[added_idx].id.clone(), true)
+                            let pi: u64 = 0u64
+                            while pi < mods[added_idx].provides.len() {
+                                have_ids.insert(mods[added_idx].provides[pi].clone(), true)
+                                pi += 1u64
+                            }
+                        },
+                        .Err { error } => return .Err(move error),
+                    }
+                }
+            }
+            di += 1u64
+        }
+        mi += 1u64
+    }
+    .Ok(())
+}
+
 priv fn fuse_mods_from_dir_opts(mods_dir: str, allow_host_caps: bool, include_c_tags: bool) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
+    fuse_mods_from_dir_with_sdk(mods_dir, "", allow_host_caps, include_c_tags)
+}
+
+priv fn fuse_mods_from_dir_with_sdk(
+    mods_dir: str,
+    sdk_root: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
     if !fs_is_dir(mods_dir) {
         return empty_fuse_run_err("mods directory not found: ${mods_dir}")
     }
@@ -342,25 +483,13 @@ priv fn fuse_mods_from_dir_opts(mods_dir: str, allow_host_caps: bool, include_c_
     let mod_dirs: Vec<str> = Vec.new<str>()
 
     let t_parse0: u64 = std.sys.Clock.now()
-    let direct_mp: str = pjoin(mods_dir, "marrow.blood")
-    if fs_exists(direct_mp) {
-        match fuse_load_mod_dir(mods_dir, mut mods, mut mod_dirs) {
-            .Ok { .. } => (),
-            .Err { error } => return empty_fuse_run_err(error),
-        }
-    } else {
-        let subdirs: Vec<str> = fs_list_subdirs_sorted(mods_dir)
-        let i: u64 = 0u64
-        while i < subdirs.len() {
-            let mdir: str = pjoin(mods_dir, subdirs[i])
-            if fs_exists(pjoin(mdir, "marrow.blood")) {
-                match fuse_load_mod_dir(mdir, mut mods, mut mod_dirs) {
-                    .Ok { .. } => (),
-                    .Err { error } => return empty_fuse_run_err(error),
-                }
-            }
-            i += 1u64
-        }
+    match fuse_load_initial_mods(mods_dir, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return empty_fuse_run_err(error),
+    }
+    match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return empty_fuse_run_err(error),
     }
     let parse_ns: u64 = std.sys.Clock.now() - t_parse0
 
@@ -689,15 +818,12 @@ priv fn nonzero_u32(v: u32) -> u32 {
     if v == 0u32 { 1u32 } else { v }
 }
 
-priv fn fuse_workspace_dir(out_clot: str, lockfile_text: str, mc_ver: str) -> str needs { std.sys.Env } {
-    let out_dir: str = pparent(out_clot)
+priv fn fuse_workspace_dir(lockfile_text: str, mc_ver: str, salt: u64) -> str needs { std.sys.Env } {
     let key: str = lockfile_text.clone()
     key.push("|mc=")
     key.push(mc_ver)
-    let h: u64 = std.hash.xxh64(key, prim.CANONICAL_SEED)
-    let hex: str = ""
-    hex.push_hex_u64(h, 16u64)
-    pjoin_os(pjoin_os(out_dir, ".marrow-fuse"), hex)
+    let h: u64 = std.hash.xxh64(key, prim.CANONICAL_SEED) ^ salt
+    temp_stage_dir("fuse", h)
 }
 
 priv fn gen_fused_pack_package(mod_pkg_names: Vec<str>) -> str {
@@ -753,7 +879,9 @@ priv fn emit_and_build_fused_bmod(
     release: bool,
 ) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     fs_remove_tree_quiet(ws_dir)
-    let staged: StagedWorkspace = match stage_sdk_and_mods_workspace(ws_dir, sdk_root, stage_mod_dirs) {
+    let ws_cleanup: str = ws_dir.clone()
+    defer fs_remove_tree_quiet(ws_cleanup)
+    let staged: StagedWorkspace = match stage_sdk_and_mods_workspace_for_fuse(ws_dir, sdk_root, stage_mod_dirs) {
         .Ok { value } => move value,
         .Err { error } => return .Err(move error),
     }
@@ -807,9 +935,7 @@ priv fn emit_and_build_fused_bmod(
 
     let abs_blood: str = resolve_abs_path(find_blood_exe())
     let salt: u64 = std.hash.xxh64(abs_ws, prim.CANONICAL_SEED) ^ std.sys.Clock.now()
-    let db_name: str = "db-fuse-"
-    db_name.push_hex_u64(salt, 16u64)
-    let db: str = pjoin_os(std.sys.temp_dir(), db_name)
+    let db: str = temp_db_path("fuse", salt)
     let db_cleanup: str = db.clone()
     defer fs_remove_tree_quiet(db_cleanup)
 
@@ -856,6 +982,21 @@ pub fn assemble_compiled_clot(
     include_c_tags: bool,
     bmod_bytes: [u8],
 ) -> Result<FuseRunResult, str> needs { std.sys.Fs, std.sys.Clock } {
+    let sdk_root: str = match find_sdk_workspace_ancestor(mods_dir) {
+        .Some(ws) => move ws,
+        .None => "",
+    }
+    assemble_compiled_clot_with_sdk(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, bmod_bytes)
+}
+
+priv fn assemble_compiled_clot_with_sdk(
+    mods_dir: str,
+    mc_ver: str,
+    sdk_root: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    bmod_bytes: [u8],
+) -> Result<FuseRunResult, str> needs { std.sys.Fs, std.sys.Clock } {
     let .Some(mc_code) = fuse_mc_code(mc_ver) else {
         return .Err("unsupported --mc version '${mc_ver}' (expected 1.7.10, 1.21.1, or 26.1.2)")
     }
@@ -867,25 +1008,13 @@ pub fn assemble_compiled_clot(
     let mod_dirs: Vec<str> = Vec.new<str>()
 
     let t_parse0: u64 = std.sys.Clock.now()
-    let direct_mp: str = pjoin(mods_dir, "marrow.blood")
-    if fs_exists(direct_mp) {
-        match fuse_load_mod_dir(mods_dir, mut mods, mut mod_dirs) {
-            .Ok { .. } => (),
-            .Err { error } => return .Err(move error),
-        }
-    } else {
-        let subdirs: Vec<str> = fs_list_subdirs_sorted(mods_dir)
-        let i: u64 = 0u64
-        while i < subdirs.len() {
-            let mdir: str = pjoin(mods_dir, subdirs[i])
-            if fs_exists(pjoin(mdir, "marrow.blood")) {
-                match fuse_load_mod_dir(mdir, mut mods, mut mod_dirs) {
-                    .Ok { .. } => (),
-                    .Err { error } => return .Err(move error),
-                }
-            }
-            i += 1u64
-        }
+    match fuse_load_initial_mods(mods_dir, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
     }
     let parse_ns: u64 = std.sys.Clock.now() - t_parse0
 
@@ -1073,7 +1202,6 @@ pub fn assemble_compiled_clot(
 
 priv fn fuse_compile_mods_dir(
     mods_dir: str,
-    out_clot: str,
     mc_ver: str,
     sdk_dir: str,
     allow_host_caps: bool,
@@ -1089,27 +1217,20 @@ priv fn fuse_compile_mods_dir(
     }
     let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
     let mod_dirs: Vec<str> = Vec.new<str>()
-    if fs_exists(pjoin(mods_dir, "marrow.blood")) {
-        match fuse_load_mod_dir(mods_dir, mut mods, mut mod_dirs) {
-            .Ok { .. } => (),
-            .Err { error } => return empty_fuse_run_err(error),
-        }
-    } else {
-        let subdirs: Vec<str> = fs_list_subdirs_sorted(mods_dir)
-        let i: u64 = 0u64
-        while i < subdirs.len() {
-            let mdir: str = pjoin(mods_dir, subdirs[i])
-            if fs_exists(pjoin(mdir, "marrow.blood")) {
-                match fuse_load_mod_dir(mdir, mut mods, mut mod_dirs) {
-                    .Ok { .. } => (),
-                    .Err { error } => return empty_fuse_run_err(error),
-                }
-            }
-            i += 1u64
-        }
+    match fuse_load_initial_mods(mods_dir, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return empty_fuse_run_err(error),
     }
     if mods.len() == 0u64 {
         return empty_fuse_run_err("no marrow.blood found in ${mods_dir} or its immediate subdirectories")
+    }
+    let sdk_root: str = match resolve_sdk_root(sdk_dir, mods_dir) {
+        .Ok { value } => move value,
+        .Err { error } => return empty_fuse_run_err(error),
+    }
+    match fuse_resolve_sdk_manifest_deps(sdk_root, mut mods, mut mod_dirs) {
+        .Ok { .. } => (),
+        .Err { error } => return empty_fuse_run_err(error),
     }
     let allowed_caps: u64 = if allow_host_caps { manifest.CAP_HOST_MASK } else { 0u64 }
     let solved: manifest.ResolvedPackV2 = match manifest.solve_pack_v2(mods, mc_ver, allowed_caps) {
@@ -1123,10 +1244,6 @@ priv fn fuse_compile_mods_dir(
     }
     match validate_fused_bmod_header(pack_id, solved.union_hooks_mask, solved.union_caps_mask) {
         .Ok { .. } => (),
-        .Err { error } => return empty_fuse_run_err(error),
-    }
-    let sdk_root: str = match resolve_sdk_root(sdk_dir, mods_dir) {
-        .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
     }
 
@@ -1146,7 +1263,7 @@ priv fn fuse_compile_mods_dir(
     }
 
     let dispatch_v2: str = manifest.emit_fused_dispatch_v2_ordered(mods, solved.order.view_of())
-    let ws_dir: str = fuse_workspace_dir(out_clot, solved.lockfile, mc_ver)
+    let ws_dir: str = fuse_workspace_dir(solved.lockfile, mc_ver, t_fuse0)
     let t_compile0: u64 = std.sys.Clock.now()
     let bmod_bytes: Vec<u8> = match emit_and_build_fused_bmod(
         ws_dir,
@@ -1163,7 +1280,7 @@ priv fn fuse_compile_mods_dir(
         .Err { error } => return empty_fuse_run_err(error),
     }
     let compile_ns: u64 = std.sys.Clock.now() - t_compile0
-    match assemble_compiled_clot(mods_dir, mc_ver, allow_host_caps, include_c_tags, bmod_bytes.view_of()) {
+    match assemble_compiled_clot_with_sdk(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, bmod_bytes.view_of()) {
         .Ok { value } => {
             let out_res: FuseRunResult = move value
             out_res.summary.build_ns += compile_ns
@@ -1192,8 +1309,10 @@ priv fn format_fuse_json(
     } else {
         jb.push_str(",\"lock\":")
         json_push_str(mut jb, lock_path)
-        jb.push_str(",\"dispatch\":")
-        json_push_str(mut jb, dispatch_path)
+        if dispatch_path.len() > 0u64 {
+            jb.push_str(",\"dispatch\":")
+            json_push_str(mut jb, dispatch_path)
+        }
     }
     jb.push_str(",\"mods\":")
     jb.push_u64(res.mod_count)
@@ -1307,20 +1426,41 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             return 2u8
         }
         let out_dir: str = pparent(out_clot)
+        let out_dir_eff: str = if out_dir.len() == 0u64 { "." } else { out_dir.clone() }
         if lock_path.len() == 0u64 {
             lock_path = pjoin_os(out_dir, "marrow.lock")
         }
         if dispatch_path.len() == 0u64 {
-            dispatch_path = pjoin_os(out_dir, "generated_dispatch.blood")
+            let out_in_mod: bool = compile_mode
+                && (fs_exists(pjoin(out_dir_eff, "package.blood"))
+                    || fs_exists(pjoin(out_dir_eff, "marrow.blood"))
+                    || rel_dir_from_root(resolve_abs_path(out_dir_eff), resolve_abs_path(mods_dir)).is_some())
+            if !out_in_mod {
+                dispatch_path = pjoin_os(out_dir, "generated_dispatch.blood")
+            }
         }
     }
 
     let run: FuseRunResult = if c_tags_only {
         build_c_tags_only_clot()
     } else if compile_mode {
-        fuse_compile_mods_dir(mods_dir, out_clot, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode)
+        fuse_compile_mods_dir(mods_dir, mc_ver, sdk_dir, allow_host, include_c_tags, release_mode)
     } else {
-        fuse_mods_from_dir_opts(mods_dir, allow_host, include_c_tags)
+        let opt_sdk: str = if sdk_dir.len() > 0u64 {
+            match resolve_sdk_root(sdk_dir, mods_dir) {
+                .Ok { value } => move value,
+                .Err { error } => {
+                    err_line("error: ${error}")
+                    return 1u8
+                },
+            }
+        } else {
+            match resolve_sdk_root("", mods_dir) {
+                .Ok { value } => move value,
+                .Err { .. } => "",
+            }
+        }
+        fuse_mods_from_dir_with_sdk(mods_dir, opt_sdk, allow_host, include_c_tags)
     }
     let res: FusedPackSummary = move run.summary
     let c_tag_count: u64 = run.c_tag_count
@@ -1337,7 +1477,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             err_line("error: failed to write ${lock_path}")
             return 1u8
         }
-        if !fs_write_text(dispatch_path, res.dispatch_text) {
+        if dispatch_path.len() > 0u64 && !fs_write_text(dispatch_path, res.dispatch_text) {
             err_line("error: failed to write ${dispatch_path}")
             return 1u8
         }
@@ -1364,13 +1504,17 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             out_line("  hooks:    ${hooks_hex}  caps: ${caps_hex}")
             out_line("  c_tags:   ${c_tag_count}")
             out_line("  lock:     ${lock_path}")
-            out_line("  dispatch: ${dispatch_path}")
+            if dispatch_path.len() > 0u64 {
+                out_line("  dispatch: ${dispatch_path}")
+            }
         } else {
             out_line("fused ${res.mod_count} mods, ${res.asset_count} assets -> ${out_clot} (${res.clot_bytes} B, blake3 ${short_b3}..)")
             out_line("  time:     ${fmt_f64_3(total_ms)} ms (${fmt_f64_2(total_us)} us)")
             out_line("  hooks:    ${hooks_hex}  caps: ${caps_hex}")
             out_line("  lock:     ${lock_path}")
-            out_line("  dispatch: ${dispatch_path}")
+            if dispatch_path.len() > 0u64 {
+                out_line("  dispatch: ${dispatch_path}")
+            }
         }
     }
     0u8
@@ -2045,5 +2189,56 @@ test "cli_fuse_bin_tables_dir_and_compiled_sections" {
             "Mod {\n    id: \"beta\"\n    name: \"Beta\"\n    version: \"1.2.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
         )
         assert assemble_compiled_clot(brk_pack, "1.21.1", false, false, fake_bmod) is .Err { .. }
+
+        // Workspace-backed marrow/<rel> kit dependencies resolve transitively and keep output clean.
+        let ws: str = pjoin(base, "kit_ws")
+        let rels: Vec<str> = sdk_stage_rel_dirs()
+        let ws_members: Vec<str> = Vec.new<str>()
+        let ri: u64 = 0u64
+        while ri < rels.len() {
+            assert fs_write_text(pjoin(pjoin(ws, rels[ri]), "package.blood"), "Package { name: \"k_${ri}\" caps: [] }\n")
+            ws_members.push(rels[ri].clone())
+            ri += 1u64
+        }
+        assert fs_write_text(
+            pjoin(ws, "kits/vanilla/marrow.blood"),
+            "Kit {\n    id: \"marrow/kits/vanilla\"\n    name: \"Vanilla\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: [.Hud]\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(ws, "kits/studio/marrow.blood"),
+            "Kit {\n    id: \"marrow/kits/studio\"\n    name: \"Studio\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: [.Hud]\n    hooks: []\n    deps: [\"marrow/kits/vanilla\"]\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(ws, "packages/extra_kit/marrow.blood"),
+            "Kit {\n    id: \"marrow/custom_kit\"\n    name: \"Custom\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        let sc_dir: str = pjoin(ws, "examples/sc")
+        assert fs_write_text(
+            pjoin(sc_dir, "marrow.blood"),
+            "Mod {\n    id: \"sc\"\n    name: \"SC\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: [.Hud]\n    hooks: [.Hud2d]\n    deps: [\"marrow/kits/studio\", \"marrow/custom_kit\"]\n}\n",
+        )
+        ws_members.push("kits/vanilla")
+        ws_members.push("kits/studio")
+        ws_members.push("packages/extra_kit")
+        ws_members.push("examples/sc")
+        assert write_workspace_blood(ws, ws_members)
+
+        match assemble_compiled_clot_with_sdk(sc_dir, "1.21.1", ws, false, false, fake_bmod) {
+            .Ok { value } => {
+                assert value.summary.mod_count == 4u64
+                assert value.summary.lock_text.contains("marrow/kits/vanilla")
+                assert value.summary.lock_text.contains("marrow/kits/studio")
+                assert value.summary.lock_text.contains("marrow/custom_kit")
+                assert !fs_exists(pjoin(sc_dir, ".marrow-fuse"))
+            },
+            .Err { error } => {
+                let _e: str = error
+                assert false
+            },
+        }
+        // Workspace dir helper places staging under OS temp_dir, not next to mod.
+        let staged_ws: str = fuse_workspace_dir("lock", "1.21.1", 42u64)
+        assert staged_ws.contains("marrow-stage-fuse-")
+        assert !staged_ws.contains(".marrow-fuse")
     }
 }
