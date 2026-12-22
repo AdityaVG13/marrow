@@ -158,11 +158,20 @@ priv fn v2_axis(pos_key: u32, neg_key: u32) -> f32 needs { marrow.Input } {
 }
 
 priv fn v2_scroll_zoom(base_zoom: f32, dy: f32, zmin: f32, zmax: f32) -> f32 {
+    let safe_base: f32 = if std.f32.is_finite(base_zoom) {
+        math.clamp_f32(base_zoom, zmin, zmax)
+    } else {
+        math.clamp_f32(V2_ZOOM_DEFAULT, zmin, zmax)
+    }
     if dy == 0.0f32 || !std.f32.is_finite(dy) {
-        return math.clamp_f32(base_zoom, zmin, zmax)
+        return safe_base
     }
     let scale: f32 = std.f32.pow(V2_ZOOM_SCROLL_STEP, math.clamp_f32(dy, -64.0f32, 64.0f32))
-    math.clamp_f32(base_zoom * scale, zmin, zmax)
+    if !std.f32.is_finite(scale) || !(scale > 0.0f32) {
+        return safe_base
+    }
+    let scaled: f32 = safe_base * scale
+    if std.f32.is_finite(scaled) { math.clamp_f32(scaled, zmin, zmax) } else { zmax }
 }
 
 /// Returns `wire.OUT_CAMERA_OVERRIDE` when `st` requests either detached freecam
@@ -194,9 +203,16 @@ pub fn on_frame_v2(
     yaw: f32,
     pitch: f32,
 ) -> u32 needs { marrow.Core, marrow.Input, marrow.GpuV2 } {
-    let dt: f32 = marrow.Core.dt()
+    let raw_dt: f32 = marrow.Core.dt()
+    let dt: f32 = if std.f32.is_finite(raw_dt) && raw_dt > 0.0f32 { raw_dt } else { 0.0f32 }
     let zmin: f32 = if std.f32.is_finite(st.zoom_min) && st.zoom_min > 0.0f32 { st.zoom_min } else { V2_ZOOM_MIN }
-    let zmax: f32 = if std.f32.is_finite(st.zoom_max) && st.zoom_max >= zmin { st.zoom_max } else { V2_ZOOM_MAX }
+    let zmax: f32 = if std.f32.is_finite(st.zoom_max) && st.zoom_max >= zmin {
+        st.zoom_max
+    } else if V2_ZOOM_MAX >= zmin {
+        V2_ZOOM_MAX
+    } else {
+        zmin
+    }
 
     let zooming: bool = marrow.Input.key_down(marrow.KEY_C)
     if zooming {
@@ -204,13 +220,20 @@ pub fn on_frame_v2(
         st.zoom_target = v2_scroll_zoom(st.zoom_target, dy, zmin, zmax)
     }
     let goal: f32 = if zooming { math.clamp_f32(st.zoom_target, zmin, zmax) } else { 1.0f32 }
-    st.zoom_current = math.damp_exp(st.zoom_current, goal, V2_ZOOM_DAMP_RATE, dt)
-    let safe_zoom: f32 = if std.f32.is_finite(st.zoom_current) && st.zoom_current > 0.0f32 {
+    let cur_zoom: f32 = if std.f32.is_finite(st.zoom_current) && st.zoom_current > 0.0f32 {
         st.zoom_current
     } else {
         1.0f32
     }
-    marrow.GpuV2.set_fov(1.0f32 / safe_zoom)
+    let damped: f32 = math.damp_exp(cur_zoom, goal, V2_ZOOM_DAMP_RATE, dt)
+    let safe_zoom: f32 = if std.f32.is_finite(damped) && damped > 0.0f32 {
+        damped
+    } else {
+        1.0f32
+    }
+    st.zoom_current = safe_zoom
+    let fov: f32 = 1.0f32 / safe_zoom
+    marrow.GpuV2.set_fov(if std.f32.is_finite(fov) && fov > 0.0f32 { fov } else { 1.0f32 })
 
     let was_active: bool = st.freecam || st.block_player_move
     let f7_down: bool = marrow.Input.key_down(marrow.KEY_F7)
@@ -219,20 +242,29 @@ pub fn on_frame_v2(
     if f7_tapped {
         st.freecam = !st.freecam
         if st.freecam {
-            st.fc_x = if std.f64.is_finite(anchor_x) { anchor_x } else { 0.0f64 }
-            st.fc_y = if std.f64.is_finite(anchor_y) { anchor_y } else { 0.0f64 }
-            st.fc_z = if std.f64.is_finite(anchor_z) { anchor_z } else { 0.0f64 }
+            st.fc_x = sanitize_f64_or(anchor_x, 0.0f64)
+            st.fc_y = sanitize_f64_or(anchor_y, 0.0f64)
+            st.fc_z = sanitize_f64_or(anchor_z, 0.0f64)
         }
     }
     st.block_player_move = st.freecam
     if st.freecam {
+        st.fc_x = sanitize_f64_or(st.fc_x, 0.0f64)
+        st.fc_y = sanitize_f64_or(st.fc_y, 0.0f64)
+        st.fc_z = sanitize_f64_or(st.fc_z, 0.0f64)
         if std.f32.is_finite(yaw) {
             st.fc_yaw = yaw
+        } else if !std.f32.is_finite(st.fc_yaw) {
+            st.fc_yaw = 0.0f32
         }
         if std.f32.is_finite(pitch) {
             st.fc_pitch = math.clamp_f32(pitch, -V2_PITCH_LIMIT_DEG, V2_PITCH_LIMIT_DEG)
+        } else if !std.f32.is_finite(st.fc_pitch) {
+            st.fc_pitch = 0.0f32
+        } else {
+            st.fc_pitch = math.clamp_f32(st.fc_pitch, -V2_PITCH_LIMIT_DEG, V2_PITCH_LIMIT_DEG)
         }
-        if dt > 0.0f32 && std.f32.is_finite(dt) {
+        if dt > 0.0f32 {
             let fwd: f32 = v2_axis(marrow.KEY_W, marrow.KEY_S)
             let right: f32 = v2_axis(marrow.KEY_D, marrow.KEY_A)
             let up: f32 = v2_axis(marrow.KEY_SPACE, marrow.KEY_LEFT_CONTROL)
@@ -247,14 +279,28 @@ pub fn on_frame_v2(
             let cy: f32 = std.f32.cos(yaw_rad)
             let mult: f32 = if marrow.Input.key_down(marrow.KEY_LEFT_SHIFT) { V2_FREECAM_SPRINT } else { 1.0f32 }
             let speed: f32 = if std.f32.is_finite(st.fc_speed) && st.fc_speed >= 0.0f32 { st.fc_speed } else { 0.0f32 }
-            let step: f64 = (speed * mult * dt).to_f64()
-            st.fc_x += (-sy * fwd - cy * right).to_f64() * step
-            st.fc_y += up.to_f64() * step
-            st.fc_z += (cy * fwd - sy * right).to_f64() * step
+            let step: f64 = speed.to_f64() * mult.to_f64() * dt.to_f64()
+            if std.f64.is_finite(step) {
+                let nx: f64 = st.fc_x + (-sy * fwd - cy * right).to_f64() * step
+                let ny: f64 = st.fc_y + up.to_f64() * step
+                let nz: f64 = st.fc_z + (cy * fwd - sy * right).to_f64() * step
+                if std.f64.is_finite(nx) { st.fc_x = nx }
+                if std.f64.is_finite(ny) { st.fc_y = ny }
+                if std.f64.is_finite(nz) { st.fc_z = nz }
+            }
         }
     }
     if st.freecam || was_active {
-        marrow.GpuV2.set_camera(st.freecam, st.fc_x, st.fc_y, st.fc_z, st.fc_yaw, st.fc_pitch)
+        let out_x: f64 = sanitize_f64_or(st.fc_x, 0.0f64)
+        let out_y: f64 = sanitize_f64_or(st.fc_y, 0.0f64)
+        let out_z: f64 = sanitize_f64_or(st.fc_z, 0.0f64)
+        let out_yaw: f32 = if std.f32.is_finite(st.fc_yaw) { st.fc_yaw } else { 0.0f32 }
+        let out_pitch: f32 = if std.f32.is_finite(st.fc_pitch) {
+            math.clamp_f32(st.fc_pitch, -V2_PITCH_LIMIT_DEG, V2_PITCH_LIMIT_DEG)
+        } else {
+            0.0f32
+        }
+        marrow.GpuV2.set_camera(st.freecam, out_x, out_y, out_z, out_yaw, out_pitch)
     }
     camera_out_flags(st)
 }

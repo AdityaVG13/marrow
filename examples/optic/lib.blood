@@ -69,13 +69,23 @@ priv fn axis(pos_key: u32, neg_key: u32) -> f32 needs { marrow.Host } {
     p - n
 }
 
+priv fn sanitize_f64_or(v: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { fallback }
+}
+
 priv fn sync_look_angles(mut st: OpticState) needs { marrow.Host } {
     let (yaw, pitch): (f32, f32) = marrow.Host.angles()
     if std.f32.is_finite(yaw) {
         st.fc_yaw = yaw
+    } else if !std.f32.is_finite(st.fc_yaw) {
+        st.fc_yaw = 0.0f32
     }
     if std.f32.is_finite(pitch) {
         st.fc_pitch = math.clamp_f32(pitch, -PITCH_LIMIT_DEG, PITCH_LIMIT_DEG)
+    } else if !std.f32.is_finite(st.fc_pitch) {
+        st.fc_pitch = 0.0f32
+    } else {
+        st.fc_pitch = math.clamp_f32(st.fc_pitch, -PITCH_LIMIT_DEG, PITCH_LIMIT_DEG)
     }
 }
 
@@ -88,34 +98,65 @@ priv fn sync_look_angles(mut st: OpticState) needs { marrow.Host } {
 /// to clear `wire.OUT_CAMERA_OVERRIDE`. Idle frames leave `Gpu.set_camera` untouched so
 /// other overrides sharing `HF_OUT_FREECAM_YAW_PITCH` (such as `OUT_SET_ANGLES`) stay intact.
 pub fn on_frame(mut st: OpticState) needs { marrow.Host, marrow.Gpu } {
-    let dt: f32 = marrow.Host.dt()
+    let raw_dt: f32 = marrow.Host.dt()
+    let dt: f32 = if std.f32.is_finite(raw_dt) && raw_dt > 0.0f32 { raw_dt } else { 0.0f32 }
+    let zmin: f32 = if std.f32.is_finite(st.zoom_min) && st.zoom_min > 0.0f32 { st.zoom_min } else { 1.5f32 }
+    let zmax: f32 = if std.f32.is_finite(st.zoom_max) && st.zoom_max >= zmin {
+        st.zoom_max
+    } else if 20.0f32 >= zmin {
+        20.0f32
+    } else {
+        zmin
+    }
+    let base_target: f32 = if std.f32.is_finite(st.zoom_target) {
+        math.clamp_f32(st.zoom_target, zmin, zmax)
+    } else {
+        math.clamp_f32(4.0f32, zmin, zmax)
+    }
+    let cur_zoom: f32 = if std.f32.is_finite(st.zoom_current) && st.zoom_current > 0.0f32 {
+        st.zoom_current
+    } else {
+        1.0f32
+    }
     let zooming: bool = marrow.Host.key(marrow.KEY_C)
     if zooming {
         let dy: f32 = marrow.Host.scroll()
         if dy != 0.0f32 && std.f32.is_finite(dy) {
             let scale: f32 = std.f32.pow(ZOOM_SCROLL_STEP, math.clamp_f32(dy, -64.0f32, 64.0f32))
-            st.zoom_target = math.clamp_f32(st.zoom_target * scale, st.zoom_min, st.zoom_max)
+            if std.f32.is_finite(scale) && scale > 0.0f32 {
+                let scaled: f32 = base_target * scale
+                st.zoom_target = if std.f32.is_finite(scaled) { math.clamp_f32(scaled, zmin, zmax) } else { zmax }
+            } else {
+                st.zoom_target = base_target
+            }
+        } else {
+            st.zoom_target = base_target
         }
     }
-    let goal: f32 = if zooming { math.clamp_f32(st.zoom_target, st.zoom_min, st.zoom_max) } else { 1.0f32 }
-    st.zoom_current = math.damp_exp(st.zoom_current, goal, ZOOM_DAMP_RATE, dt)
-    marrow.Gpu.set_fov(1.0f32 / st.zoom_current)
+    let goal: f32 = if zooming { math.clamp_f32(st.zoom_target, zmin, zmax) } else { 1.0f32 }
+    let damped: f32 = math.damp_exp(cur_zoom, goal, ZOOM_DAMP_RATE, dt)
+    st.zoom_current = if std.f32.is_finite(damped) && damped > 0.0f32 { damped } else { 1.0f32 }
+    let fov: f32 = 1.0f32 / st.zoom_current
+    marrow.Gpu.set_fov(if std.f32.is_finite(fov) && fov > 0.0f32 { fov } else { 1.0f32 })
 
     let was_active: bool = st.freecam || st.block_player_move
     if marrow.Host.tapped(marrow.KEY_F7) {
         st.freecam = !st.freecam
         if st.freecam {
             let pos: marrow.Vec3d = marrow.Host.pos()
-            st.fc_x = if std.f64.is_finite(pos.x) { pos.x } else { 0.0f64 }
-            st.fc_y = if std.f64.is_finite(pos.y) { pos.y } else { 0.0f64 }
-            st.fc_z = if std.f64.is_finite(pos.z) { pos.z } else { 0.0f64 }
+            st.fc_x = sanitize_f64_or(pos.x, 0.0f64)
+            st.fc_y = sanitize_f64_or(pos.y, 0.0f64)
+            st.fc_z = sanitize_f64_or(pos.z, 0.0f64)
             sync_look_angles(mut st)
         }
     }
     st.block_player_move = st.freecam
     if st.freecam {
+        st.fc_x = sanitize_f64_or(st.fc_x, 0.0f64)
+        st.fc_y = sanitize_f64_or(st.fc_y, 0.0f64)
+        st.fc_z = sanitize_f64_or(st.fc_z, 0.0f64)
         sync_look_angles(mut st)
-        if dt > 0.0f32 && std.f32.is_finite(dt) {
+        if dt > 0.0f32 {
             let fwd: f32 = axis(marrow.KEY_W, marrow.KEY_S)
             let right: f32 = axis(marrow.KEY_D, marrow.KEY_A)
             let up: f32 = axis(marrow.KEY_SPACE, marrow.KEY_LEFT_CONTROL)
@@ -129,14 +170,29 @@ pub fn on_frame(mut st: OpticState) needs { marrow.Host, marrow.Gpu } {
             let sy: f32 = std.f32.sin(yaw_rad)
             let cy: f32 = std.f32.cos(yaw_rad)
             let mult: f32 = if marrow.Host.key(marrow.KEY_LEFT_SHIFT) { FREECAM_SPRINT } else { 1.0f32 }
-            let step: f64 = (st.fc_speed * mult * dt).to_f64()
-            st.fc_x += (-sy * fwd - cy * right).to_f64() * step
-            st.fc_y += up.to_f64() * step
-            st.fc_z += (cy * fwd - sy * right).to_f64() * step
+            let speed: f32 = if std.f32.is_finite(st.fc_speed) && st.fc_speed >= 0.0f32 { st.fc_speed } else { 0.0f32 }
+            let step: f64 = speed.to_f64() * mult.to_f64() * dt.to_f64()
+            if std.f64.is_finite(step) {
+                let nx: f64 = st.fc_x + (-sy * fwd - cy * right).to_f64() * step
+                let ny: f64 = st.fc_y + up.to_f64() * step
+                let nz: f64 = st.fc_z + (cy * fwd - sy * right).to_f64() * step
+                if std.f64.is_finite(nx) { st.fc_x = nx }
+                if std.f64.is_finite(ny) { st.fc_y = ny }
+                if std.f64.is_finite(nz) { st.fc_z = nz }
+            }
         }
     }
     if st.freecam || was_active {
-        marrow.Gpu.set_camera(st.freecam, st.fc_x, st.fc_y, st.fc_z, st.fc_yaw, st.fc_pitch)
+        let out_x: f64 = sanitize_f64_or(st.fc_x, 0.0f64)
+        let out_y: f64 = sanitize_f64_or(st.fc_y, 0.0f64)
+        let out_z: f64 = sanitize_f64_or(st.fc_z, 0.0f64)
+        let out_yaw: f32 = if std.f32.is_finite(st.fc_yaw) { st.fc_yaw } else { 0.0f32 }
+        let out_pitch: f32 = if std.f32.is_finite(st.fc_pitch) {
+            math.clamp_f32(st.fc_pitch, -PITCH_LIMIT_DEG, PITCH_LIMIT_DEG)
+        } else {
+            0.0f32
+        }
+        marrow.Gpu.set_camera(st.freecam, out_x, out_y, out_z, out_yaw, out_pitch)
     }
 }
 
@@ -564,4 +620,45 @@ test "optic_on_frame_zero_alloc" {
     let buf: [u8; 57] = [0u8; 57]
     assert budgeted_codec(st, mut buf)
     marrow.sim_close(move sim)
+}
+
+test "optic_non_finite_guards_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let st: OpticState = OpticState {
+        zoom_target: std.f32.NAN
+        zoom_current: std.f32.INFINITY
+        zoom_min: -2.0f32
+        zoom_max: std.f32.NAN
+        freecam: true
+        fc_x: std.f64.NAN
+        fc_y: std.f64.INFINITY
+        fc_z: -std.f64.INFINITY
+        fc_yaw: std.f32.NAN
+        fc_pitch: std.f32.INFINITY
+        fc_speed: std.f32.INFINITY
+        block_player_move: true
+    }
+    set_dt(sim, std.f32.NAN)
+    set_scroll(sim, std.f32.INFINITY)
+    set_pose(sim, std.f64.NAN, std.f64.INFINITY, 0.0f64, std.f32.NAN, std.f32.INFINITY)
+    set_key(sim, marrow.KEY_C, true)
+    set_key(sim, marrow.KEY_W, true)
+    provide { marrow.SimHost(sim) } { budgeted_on_frame(mut st) }
+    assert std.f32.is_finite(st.zoom_target) && st.zoom_target == 4.0f32
+    assert std.f32.is_finite(st.zoom_current) && st.zoom_current == 1.0f32
+    assert std.f64.is_finite(st.fc_x) && std.f64.is_finite(st.fc_y) && std.f64.is_finite(st.fc_z)
+    assert std.f32.is_finite(st.fc_yaw) && std.f32.is_finite(st.fc_pitch)
+
+    // Huge finite dt * speed must not overflow freecam position or FOV.
+    st.fc_speed = 1.0e38f32
+    set_dt(sim, 1.0e38f32)
+    set_key(sim, marrow.KEY_LEFT_SHIFT, true)
+    provide { marrow.SimHost(sim) } { budgeted_on_frame(mut st) }
+    let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        std.f32.is_finite(s.fov_scale) && s.fov_scale > 0.0f32
+            && std.f64.is_finite(s.camera_pos.x) && std.f64.is_finite(s.camera_pos.y) && std.f64.is_finite(s.camera_pos.z)
+            && std.f32.is_finite(s.camera_yaw) && std.f32.is_finite(s.camera_pitch)
+    })
+    assert ok
 }

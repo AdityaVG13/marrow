@@ -39,6 +39,10 @@ pub struct ShowcaseTelemetrySummary {
     pub frame_ms: f32
 }
 
+priv fn v2_hud_suppressed() -> bool needs { marrow.Core } {
+    parse_bool_cfg(marrow.Core.cfg_get_str(HUD_HIDDEN_CFG_KEY, ""))
+}
+
 priv fn v2_is_populated_mod(info: marrow.ModInfo) -> bool {
     info.enabled
         || info.caps_mask != 0u64
@@ -115,7 +119,8 @@ pub fn sample_core_telemetry_v2() -> ShowcaseTelemetrySummary needs { marrow.Cor
         slot += 1u32
     }
     let dt: f32 = marrow.Core.dt()
-    let frame_ms: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { dt * 1000.0f32 } else { 0.0f32 }
+    let raw_ms: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { dt * 1000.0f32 } else { 0.0f32 }
+    let frame_ms: f32 = if std.f32.is_finite(raw_ms) { raw_ms } else { 0.0f32 }
     ShowcaseTelemetrySummary {
         mod_count
         total_us
@@ -137,6 +142,9 @@ pub fn sync_core_telemetry_v2(mut st: ShowcaseState) -> ShowcaseTelemetrySummary
 }
 
 priv fn v2_draw_sparkline(id: str, samples: [f32], r: marrow.Rect) needs { marrow.UiV2 } {
+    if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y) || !std.f32.is_finite(r.w) || !std.f32.is_finite(r.h) {
+        return
+    }
     let sr: marrow.Rect = marrow.rect(v2_snap_px(r.x), v2_snap_px(r.y), v2_snap_px(r.w), v2_snap_px(r.h))
     marrow.UiV2.surface(sr, v2_style(V2_COL_WELL_BG, V2_COL_WELL_BORDER))
     let ix: f32 = sr.x + 2.0f32
@@ -162,8 +170,10 @@ priv fn v2_draw_sparkline(id: str, samples: [f32], r: marrow.Rect) needs { marro
             let next_bx: f32 = ix + (((bi + 1u64) * iw_px) / bars).to_f32()
             let bw: f32 = next_bx - bx
             if bw > 0.0f32 {
-                let ratio: f32 = samples[s_idx] / (max_v * 1.1f32)
-                let clamped_r: f32 = if ratio < 0.0f32 { 0.0f32 } else if ratio > 1.0f32 { 1.0f32 } else { ratio }
+                let raw_s: f32 = samples[s_idx]
+                let safe_s: f64 = if std.f32.is_finite(raw_s) && raw_s > 0.0f32 { raw_s.to_f64() } else { 0.0f64 }
+                let ratio: f32 = (safe_s / (max_v.to_f64() * 1.1f64)).to_f32()
+                let clamped_r: f32 = if !std.f32.is_finite(ratio) || ratio < 0.0f32 { 0.0f32 } else if ratio > 1.0f32 { 1.0f32 } else { ratio }
                 let raw_bh: f32 = v2_snap_px(clamped_r * ih)
                 let bh: f32 = if raw_bh < 1.0f32 { 1.0f32 } else if raw_bh > ih { ih } else { raw_bh }
                 marrow.UiV2.surface(marrow.rect(bx, iy + ih - bh, bw, bh), v2_style(V2_COL_ACCENT, 0u32))
@@ -178,7 +188,7 @@ priv fn v2_draw_sparkline(id: str, samples: [f32], r: marrow.Rect) needs { marro
 /// telemetry counters via `marrow.UiV2`. Reports honest `--` until live
 /// telemetry has recorded a non-zero `last_us`.
 pub fn render_hud_v2(mut st: ShowcaseState) needs { marrow.Core, marrow.UiV2 } {
-    if !st.open {
+    if !st.open || v2_hud_suppressed() {
         return
     }
     let sum: ShowcaseTelemetrySummary = if st.telemetry_live {
@@ -187,7 +197,7 @@ pub fn render_hud_v2(mut st: ShowcaseState) needs { marrow.Core, marrow.UiV2 } {
         ShowcaseTelemetrySummary { mod_count: 0u32, total_us: 0u64, traps: 0u32, host_caps: 0u32, frame_ms: 0.0f32 }
     }
     let (raw_vw, _raw_vh): (f32, f32) = marrow.UiV2.viewport()
-    let vw: f32 = if raw_vw > 0.0f32 { raw_vw } else { DEFAULT_HUD_W }
+    let vw: f32 = if std.f32.is_finite(raw_vw) && raw_vw > 0.0f32 { raw_vw } else { DEFAULT_HUD_W }
     let dw: f32 = 220.0f32
     let dx: f32 = v2_snap_px(if vw > dw + 16.0f32 { vw - dw - 8.0f32 } else { 8.0f32 })
     let dy: f32 = 8.0f32
@@ -197,9 +207,9 @@ pub fn render_hud_v2(mut st: ShowcaseState) needs { marrow.Core, marrow.UiV2 } {
 
     marrow.UiV2.glyph_run("showcase.title", "Marrow Inspector", dx + 8.0f32, dy + 8.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
     let ms_label: str = if st.telemetry_live { v2_fmt_total_us(sum.total_us) } else { "--" }
-    let mods_label: str = "${sum.mod_count} mods | ${ms_label}"
+    let mods_label: str = "${sum.mod_count} mods \u{00B7} ${ms_label}"
     marrow.UiV2.glyph_run("showcase.pill.ms", mods_label, dx + 8.0f32, dy + 24.0f32, 0u8, 1.0f32, V2_COL_SEC, marrow.GLYPH_FLAG_SHADOW)
-    let traps_label: str = "${sum.traps} traps | ${sum.host_caps} host"
+    let traps_label: str = "${sum.traps} traps \u{00B7} ${sum.host_caps} host"
     let traps_col: u32 = if sum.traps > 0u32 { V2_COL_TRAP } else if sum.host_caps > 0u32 { V2_COL_WARN } else { V2_COL_SEC }
     marrow.UiV2.glyph_run("showcase.pill.traps", traps_label, dx + 8.0f32, dy + 38.0f32, 0u8, 1.0f32, traps_col, marrow.GLYPH_FLAG_SHADOW)
     let frame_label: str = "frame ${v2_fmt_ms_tenths(sum.frame_ms)}"
@@ -406,6 +416,9 @@ pub fn on_shutdown() needs { marrow.Core } {
 /// Anchors `ShowcaseState` in a resident `std.hot` shared box via `marrow.Core.state_handle_get`
 /// / `state_handle_set` so the rolling frame-time sparkline accumulates across frames.
 pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2 } {
+    if v2_hud_suppressed() {
+        return
+    }
     match shk_acquire_live_box() {
         .Busy => return,
         .Ready { handle, persisted, slot } => {

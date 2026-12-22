@@ -38,6 +38,10 @@ pub struct ProbeState {
     pub search: str
 }
 
+/// Configuration key hiding the HUD when Minecraft `hideGui` (`F1`) is active
+/// (`"1"` / `"true"` / `"on"` / `"yes"`, default `false`).
+pub const HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+
 /// Number of statically fused built-in runtime mod slots (`0..7`).
 pub const BUILTIN_MOD_COUNT: u32 = 8u32
 
@@ -67,8 +71,34 @@ priv fn snap_px(v: f32) -> f32 {
     if std.f32.is_finite(v) { std.f32.floor(v + 0.5f32) } else { 0.0f32 }
 }
 
+priv fn rect_is_finite(r: marrow.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+}
+
 priv fn to_ascii_lower(c: u8) -> u8 {
     if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn eq_ascii_icase(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if to_ascii_lower(a[i]) != to_ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+priv fn parse_bool_cfg(raw: str) -> bool {
+    if raw.len() == 0u64 { return false }
+    let trimmed: str = raw.trim()
+    let b: [u8] = trimmed
+    trimmed == "1"
+        || eq_ascii_icase(b, "true")
+        || eq_ascii_icase(b, "on")
+        || eq_ascii_icase(b, "yes")
+}
+
+priv fn host_hud_suppressed() -> bool needs { marrow.Host } {
+    parse_bool_cfg(marrow.Host.cfg(HUD_HIDDEN_CFG_KEY, ""))
 }
 
 priv fn contains_ascii_icase(haystack: str, needle: str) -> bool {
@@ -117,6 +147,7 @@ pub fn on_tick(mut st: ProbeState) needs { marrow.Host } {
 
 /// Renders the mod inspector body inside `area` (reusable in Bloodstream's `Mods` tab).
 pub fn render_mods_tab(mut st: ProbeState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+    if !rect_is_finite(area) { return }
     let count: u32 = marrow.Host.mod_count()
     let host_caps: u32 = 0u32
     let traps: u32 = 0u32
@@ -199,10 +230,12 @@ pub fn render_mods_tab(mut st: ProbeState, area: marrow.Rect) needs { marrow.Hos
 
 /// Renders the standalone right-docked `308pt` Probe drawer while `st.open` is `true`.
 pub fn on_hud(mut st: ProbeState) needs { marrow.Host, marrow.Ui } {
-    if !st.open { return }
+    if !st.open || host_hud_suppressed() { return }
     // Probe omits `.Render` and cannot call `Gpu.viewport()`; read optional logical bounds.
-    let vw: f32 = marrow.cfg_f32("ui.viewport_w", DEFAULT_VIEW_W)
-    let vh: f32 = marrow.cfg_f32("ui.viewport_h", DEFAULT_VIEW_H)
+    let raw_vw: f32 = marrow.cfg_f32("ui.viewport_w", DEFAULT_VIEW_W)
+    let raw_vh: f32 = marrow.cfg_f32("ui.viewport_h", DEFAULT_VIEW_H)
+    let vw: f32 = if std.f32.is_finite(raw_vw) && raw_vw > 0.0f32 { raw_vw } else { DEFAULT_VIEW_W }
+    let vh: f32 = if std.f32.is_finite(raw_vh) && raw_vh > 0.0f32 { raw_vh } else { DEFAULT_VIEW_H }
     let px: f32 = snap_px(if vw > PANEL_W + PANEL_MARGIN * 2.0f32 { vw - PANEL_W - PANEL_MARGIN } else { PANEL_MARGIN })
     let ph: f32 = snap_px(if vh > 160.0f32 { vh - PANEL_MARGIN - PANEL_BOTTOM_MARGIN } else { 160.0f32 })
     if marrow.Ui.panel("probe.drawer", "Probe", marrow.rect(px, PANEL_MARGIN, PANEL_W, ph)) {
@@ -375,7 +408,7 @@ pub fn render_mods_tab_ui(mut st: ProbeState, mut ctx: ui.UiContext, area: marro
 
 /// Renders the standalone right-docked `F8` Probe drawer directly onto `ui.UiContext`.
 pub fn on_hud_ui(mut st: ProbeState, mut ctx: ui.UiContext) needs { marrow.Host } {
-    if !st.open { return }
+    if !st.open || host_hud_suppressed() { return }
     let s: f32 = ui.ui_scale(ctx)
     let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { DEFAULT_VIEW_W }
     let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { DEFAULT_VIEW_H }
@@ -730,4 +763,44 @@ test "probe_hud_ui_sharp_radius_and_integer_snap" {
         assert_ctx_sharp_and_snapped(mut ctx)
     }
     marrow.sim_close(move sim)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_suppressed_probe_hud(mut st: ProbeState, mut ctx: ui.UiContext) needs { marrow.Host, marrow.Ui } {
+    on_hud(mut st)
+    on_hud_ui(mut st, mut ctx)
+}
+
+test "probe_honors_hud_hidden_cfg_zero_alloc_and_non_finite_area" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    seed_sample_mods(sim)
+    let st: ProbeState = ProbeState.new()
+    st.open = true
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let truthy: [str; 5] = ["1", "true", "TRUE", "on", "yes"]
+    for i in 0u64..5u64 {
+        let v: str = truthy[i]
+        marrow.sim_advance_frame(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), v.clone())
+        })
+        ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        provide { marrow.SimHost(sim) } { zero_alloc_suppressed_probe_hud(mut st, mut ctx) }
+        ui.assemble_layers_48(mut ctx)
+        assert st.open && ctx.nodes.len() == 0u64 && ctx.inst_count_48 == 0u32
+        assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.tree.len() }) == 0u64
+    }
+
+    // Clearing hud.hidden restores drawing; non-finite render_mods_tab area is a no-op.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+    })
+    provide { marrow.SimHost(sim) } {
+        render_mods_tab(mut st, marrow.rect(std.f32.NAN, 0.0f32, 300.0f32, 200.0f32))
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.tree.len() }) == 0u64
+    provide { marrow.SimHost(sim) } { on_hud(mut st) }
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.tree.len() }) > 0u64
 }
