@@ -181,8 +181,11 @@ public final class HostCoreRuntime {
     /** Flag bit on {@link HostAbi#CMD_PORT_MIRROR_SYNC} requesting removal when {@code slot_count == 0}. */
     public static final int PORT_SYNC_FLAG_REMOVE = 1 << 0;
 
-    /** Elapsed HUD silence threshold (500 ms) before {@link #onClientTick} falls back to {@code pollControl}. */
+    /** Elapsed HUD silence threshold (500 ms) before {@link #onClientTick} falls back to {@code pollControl} when minimized. */
     public static final long HUD_POLL_FALLBACK_NANOS = 500_000_000L;
+
+    /** Extended HUD silence threshold (5 s) before {@link #onClientTick} falls back to {@code pollControl} on a visible framebuffer. */
+    public static final long HUD_POLL_ACTIVE_FALLBACK_NANOS = 5_000_000_000L;
 
     /** Default {@link TransformCache} stage tag when callers do not specify a transformer stage. */
     public static final String CACHE_STAGE_DEFAULT = "default";
@@ -413,6 +416,9 @@ public final class HostCoreRuntime {
         ByteBuffer.wrap(clientFrameScratch).order(ByteOrder.LITTLE_ENDIAN);
     private final byte[] clientCmdScratch = new byte[SCRATCH_CMD_BYTES];
     private final byte[] serverCmdScratch = new byte[SCRATCH_CMD_BYTES];
+    private final Set<Integer> batchRejectedMetaIds = new HashSet<Integer>();
+    private boolean batchCorruptComponentIntern;
+    private int serverCmdDrainDepth;
     private final byte[] serverEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
     private final byte[] cmdEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
     private final Object diagDrainLock = new Object();
@@ -468,6 +474,7 @@ public final class HostCoreRuntime {
 
     private volatile long lastHudPollNanos;
     private volatile boolean hudActive;
+    private volatile boolean framebufferMinimized;
     private volatile boolean contentLoaded;
     private volatile boolean hasContentDefs;
 
@@ -3167,6 +3174,10 @@ public final class HostCoreRuntime {
 
     /** Returns {@code true} when {@link #onClientTick} may invoke {@code backend.pollControl}. */
     private boolean shouldPollControlOnClientTick() {
+        return shouldPollControlOnClientTick(System.nanoTime());
+    }
+
+    boolean shouldPollControlOnClientTick(long nowNanos) {
         if (dedicatedServer) {
             return true;
         }
@@ -3176,7 +3187,25 @@ public final class HostCoreRuntime {
         if (mcVersion == HostAbi.MC_1_7_10) {
             return false;
         }
-        return (System.nanoTime() - lastHudPollNanos) > HUD_POLL_FALLBACK_NANOS;
+        long elapsed = nowNanos - lastHudPollNanos;
+        if (elapsed <= HUD_POLL_FALLBACK_NANOS) {
+            return false;
+        }
+        if (isFramebufferMinimizedForHudPoll()) {
+            return true;
+        }
+        return elapsed > HUD_POLL_ACTIVE_FALLBACK_NANOS;
+    }
+
+    private boolean isFramebufferMinimizedForHudPoll() {
+        if (framebufferMinimized) {
+            return true;
+        }
+        OffHeapRegion frame = this.hostFrame;
+        return frame == null
+            || frame.address() == 0L
+            || frame.getInt(HostAbi.HF_FB_WIDTH) <= 0
+            || frame.getInt(HostAbi.HF_FB_HEIGHT) <= 0;
     }
 
     private int dispatchClientHookWithDimension(long hookBit) {
@@ -3335,7 +3364,9 @@ public final class HostCoreRuntime {
 
     /** Notifies the runtime and native backend of a framebuffer resize on the client/render thread. */
     public void onResize(Object target, int width, int height) {
-        if (width > 0 && height > 0) {
+        boolean minimized = (width <= 0 || height <= 0);
+        framebufferMinimized = minimized;
+        if (!minimized) {
             hostFrame.putInt(HostAbi.HF_FB_WIDTH, width);
             hostFrame.putInt(HostAbi.HF_FB_HEIGHT, height);
         }
@@ -4446,6 +4477,7 @@ public final class HostCoreRuntime {
         activeHooksMask = 0L;
         hudActive = false;
         lastHudPollNanos = 0L;
+        framebufferMinimized = false;
         activeScreenOpen = false;
         activeScreenPlayer = 0;
         activeScreenId = 0;
@@ -4835,20 +4867,63 @@ public final class HostCoreRuntime {
     /** Drains pending commands from {@code rings.serverCmd} (server thread only). */
     public int drainServerCommands() {
         int processed = 0;
-        while (processed < MAX_DRAIN_PER_CALL) {
-            int peek = rings.serverCmd.peekLength();
-            if (peek < 0) {
-                break;
+        boolean rootDrain = (serverCmdDrainDepth == 0);
+        serverCmdDrainDepth++;
+        if (rootDrain) {
+            clearBatchMetaPoison();
+        }
+        try {
+            while (processed < MAX_DRAIN_PER_CALL) {
+                int peek = rings.serverCmd.peekLength();
+                if (peek < 0) {
+                    break;
+                }
+                byte[] buf = peek <= serverCmdScratch.length ? serverCmdScratch : new byte[peek];
+                int len = rings.serverCmd.tryPop(buf, 0, buf.length);
+                if (len < 0) {
+                    break;
+                }
+                processed++;
+                dispatchServerCommandRecord(buf, len);
             }
-            byte[] buf = peek <= serverCmdScratch.length ? serverCmdScratch : new byte[peek];
-            int len = rings.serverCmd.tryPop(buf, 0, buf.length);
-            if (len < 0) {
-                break;
+        } finally {
+            serverCmdDrainDepth--;
+            if (rootDrain) {
+                clearBatchMetaPoison();
             }
-            processed++;
-            dispatchServerCommandRecord(buf, len);
         }
         return processed;
+    }
+
+    private void clearBatchMetaPoison() {
+        batchCorruptComponentIntern = false;
+        if (!batchRejectedMetaIds.isEmpty()) {
+            batchRejectedMetaIds.clear();
+        }
+    }
+
+    private void poisonBatchMetaId(int metaId) {
+        if (metaId != ComponentInternBridge.META_ID_EMPTY) {
+            batchRejectedMetaIds.add(Integer.valueOf(metaId));
+        }
+    }
+
+    private void poisonShortComponentIntern(byte[] buf, int payloadOff, int availableBytes) {
+        if (availableBytes < 4) {
+            batchCorruptComponentIntern = true;
+        } else {
+            poisonBatchMetaId(Xxh64.le32(buf, payloadOff));
+        }
+    }
+
+    private boolean hasBatchMetaPoison() {
+        return batchCorruptComponentIntern || !batchRejectedMetaIds.isEmpty();
+    }
+
+    boolean isMetaIdPoisonedInBatch(int metaId) {
+        return metaId != ComponentInternBridge.META_ID_EMPTY
+            && (batchCorruptComponentIntern
+                || (!batchRejectedMetaIds.isEmpty() && batchRejectedMetaIds.contains(Integer.valueOf(metaId))));
     }
 
     /** Drains pending commands from {@code rings.clientCmd} (client/render thread only). */
@@ -4872,6 +4947,9 @@ public final class HostCoreRuntime {
 
     private void dispatchServerCommandRecord(byte[] buf, int len) {
         if (len < HostAbi.CMD_HEADER_BYTES) {
+            if (len < 2 || readU16Le(buf, 0) == HostAbi.CMD_COMPONENT_INTERN) {
+                batchCorruptComponentIntern = true;
+            }
             diagRing.warn("CMD_TRUNCATED", "Server command record truncated: len=" + len);
             return;
         }
@@ -4881,18 +4959,25 @@ public final class HostCoreRuntime {
         if (opcode == HostAbi.CMD_WRAP) {
             return;
         }
-        if (payloadLenLong > len - HostAbi.CMD_HEADER_BYTES) {
+        int payloadOff = (int) HostAbi.CMD_HEADER_BYTES;
+        int availablePayload = len - payloadOff;
+        if (payloadLenLong > availablePayload) {
+            if (opcode == HostAbi.CMD_COMPONENT_INTERN) {
+                poisonShortComponentIntern(buf, payloadOff, availablePayload);
+            }
             diagRing.warn(
                 "CMD_BAD_LENGTH",
                 "Server command opcode=" + opcode + " declared payload=" + payloadLenLong
-                    + " but record only has " + (len - HostAbi.CMD_HEADER_BYTES) + " bytes"
+                    + " but record only has " + availablePayload + " bytes"
             );
             return;
         }
-        int payloadOff = (int) HostAbi.CMD_HEADER_BYTES;
         int payloadLen = (int) payloadLenLong;
         int minBytes = HostAbi.cmdMinPayloadBytes(opcode);
         if (payloadLen < minBytes) {
+            if (opcode == HostAbi.CMD_COMPONENT_INTERN) {
+                poisonShortComponentIntern(buf, payloadOff, payloadLen);
+            }
             diagRing.warn(
                 "CMD_SHORT_PAYLOAD",
                 "Server command opcode=" + opcode + " payload=" + payloadLen + " < min=" + minBytes
@@ -4912,6 +4997,26 @@ public final class HostCoreRuntime {
                     break;
                 case HostAbi.CMD_PORT_MIRROR_SYNC:
                     handlePortMirrorSyncCommand(flags, buf, payloadOff, payloadLen);
+                    break;
+                case HostAbi.CMD_DROP_ITEMS:
+                    if (hasBatchMetaPoison() && hasPoisonedDropItemsMeta(buf, payloadOff, payloadLen)) {
+                        break;
+                    }
+                    forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
+                    break;
+                case HostAbi.CMD_STORAGE_TRANSFER:
+                    if (hasBatchMetaPoison()
+                        && payloadLen >= VanillaPortBusBridge.CMD_STORAGE_TRANSFER_HEADER_BYTES) {
+                        int metaId = Xxh64.le32(buf, payloadOff + 20);
+                        if (isMetaIdPoisonedInBatch(metaId)) {
+                            diagRing.warn(
+                                "CMD_STORAGE_TRANSFER_POISONED_META",
+                                "Rejected CMD_STORAGE_TRANSFER metaId=0x" + Integer.toHexString(metaId)
+                            );
+                            break;
+                        }
+                    }
+                    forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
                     break;
                 case HostAbi.CMD_NET_SEND: {
                     drainJeiC2sPackets();
@@ -4936,10 +5041,7 @@ public final class HostCoreRuntime {
                     break;
                 default:
                     if (isKnownCommandOpcode(opcode)) {
-                        ServerCommandListener listener = serverCommandListener;
-                        if (listener == null || !listener.onServerCommand(opcode, flags, buf, payloadOff, payloadLen)) {
-                            diagRing.info("CMD_SERVER_UNHANDLED", "Unhandled server command opcode=" + opcode);
-                        }
+                        forwardToServerCommandListener(opcode, flags, buf, payloadOff, payloadLen);
                     } else {
                         diagRing.warn("CMD_UNKNOWN_OPCODE", "Unknown server command opcode=" + opcode);
                     }
@@ -4953,12 +5055,62 @@ public final class HostCoreRuntime {
         }
     }
 
+    private void forwardToServerCommandListener(int opcode, int flags, byte[] buf, int payloadOff, int payloadLen) {
+        ServerCommandListener listener = serverCommandListener;
+        if (listener == null || !listener.onServerCommand(opcode, flags, buf, payloadOff, payloadLen)) {
+            diagRing.info("CMD_SERVER_UNHANDLED", "Unhandled server command opcode=" + opcode);
+        }
+    }
+
+    private boolean hasPoisonedDropItemsMeta(byte[] buf, int off, int len) {
+        if (len < HostWorldActions.CMD_DROP_ITEMS_HEADER_BYTES) {
+            return false;
+        }
+        int count = readU16Le(buf, off + 2);
+        long required = (long) HostWorldActions.CMD_DROP_ITEMS_HEADER_BYTES
+            + (long) count * (long) HostWorldActions.CMD_DROP_ITEMS_ENTRY_BYTES;
+        if (len != required) {
+            return false;
+        }
+        for (int i = 0; i < count; i++) {
+            int base = off + HostWorldActions.CMD_DROP_ITEMS_HEADER_BYTES
+                + i * HostWorldActions.CMD_DROP_ITEMS_ENTRY_BYTES;
+            int metaId = HostWorldActions.unpackMetaId(Xxh64.le64(buf, base));
+            if (isMetaIdPoisonedInBatch(metaId)) {
+                diagRing.warn(
+                    "CMD_DROP_POISONED_META",
+                    "Rejected CMD_DROP_ITEMS index=" + i + " metaId=0x" + Integer.toHexString(metaId)
+                );
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void handlePlayerInventoryCommand(int opcode, byte[] buf, int off, int len) {
-        if (len < PlayerInvSync.CMD_SET_CARRIED_BYTES) {
+        int expectedLen = opcode == HostAbi.CMD_SET_PLAYER_SLOT
+            ? PlayerInvSync.CMD_SET_PLAYER_SLOT_BYTES
+            : (opcode == HostAbi.CMD_SET_CARRIED
+                ? PlayerInvSync.CMD_SET_CARRIED_BYTES
+                : PlayerInvSync.CMD_DROP_ITEM_BYTES);
+        if (len != expectedLen) {
             diagRing.warn("CMD_INV_REJECTED", "opcode=" + opcode + " reason=INVALID_PAYLOAD_LENGTH");
             return;
         }
         long cmdPlayerId = Xxh64.le64(buf, off + 16);
+        if (hasBatchMetaPoison()) {
+            int amount = opcode == HostAbi.CMD_SET_PLAYER_SLOT ? Xxh64.le32(buf, off + 4) : Xxh64.le32(buf, off);
+            long itemHash = Xxh64.le64(buf, off + 8);
+            int metaId = opcode == HostAbi.CMD_SET_PLAYER_SLOT ? Xxh64.le32(buf, off + 24) : Xxh64.le32(buf, off + 4);
+            if (amount > 0 && itemHash != 0L && isMetaIdPoisonedInBatch(metaId)) {
+                diagRing.warn(
+                    "CMD_INV_REJECTED",
+                    "opcode=" + opcode + " player=" + cmdPlayerId
+                        + " reason=POISONED_META_ID metaId=0x" + Integer.toHexString(metaId)
+                );
+                return;
+            }
+        }
         PlayerInvSync.ValidatedCommand validated = playerInvSync.validateCommandForTrackedPlayer(
             opcode,
             cmdPlayerId,
@@ -4990,14 +5142,21 @@ public final class HostCoreRuntime {
     }
 
     private void handleComponentInternCommand(byte[] buf, int off, int len) {
-        if (len < CMD_COMPONENT_INTERN_HEADER_BYTES) {
+        if (len < 4) {
+            batchCorruptComponentIntern = true;
             diagRing.warn("CMD_COMPONENT_BAD_LEN", "CMD_COMPONENT_INTERN too short: " + len);
             return;
         }
         int metaId = Xxh64.le32(buf, off);
+        if (len < CMD_COMPONENT_INTERN_HEADER_BYTES) {
+            poisonBatchMetaId(metaId);
+            diagRing.warn("CMD_COMPONENT_BAD_LEN", "CMD_COMPONENT_INTERN too short: " + len);
+            return;
+        }
         int codecFlags = Xxh64.le32(buf, off + 4);
         long expectedHash = Xxh64.le64(buf, off + 8);
         if (codecFlags != 0) {
+            poisonBatchMetaId(metaId);
             diagRing.warn("CMD_COMPONENT_BAD_FLAGS", "Unsupported codec_flags=0x" + Integer.toHexString(codecFlags));
             return;
         }
@@ -5005,6 +5164,7 @@ public final class HostCoreRuntime {
         int compLen = len - CMD_COMPONENT_INTERN_HEADER_BYTES;
         long actualHash = Xxh64.hash(buf, compOff, compLen, 0L);
         if (actualHash != expectedHash) {
+            poisonBatchMetaId(metaId);
             diagRing.warn(
                 "CMD_COMPONENT_HASH_MISMATCH",
                 "metaId=0x" + Integer.toHexString(metaId)
@@ -5013,7 +5173,23 @@ public final class HostCoreRuntime {
             );
             return;
         }
-        if (!componentBridge.insertWithId(metaId, buf, compOff, compLen)) {
+        if (metaId == ComponentInternBridge.META_ID_EMPTY || metaId == ComponentInternBridge.META_ID_INVALID) {
+            poisonBatchMetaId(metaId);
+            diagRing.warn(
+                "CMD_COMPONENT_INTERN_REJECTED",
+                "ComponentInternBridge rejected metaId=0x" + Integer.toHexString(metaId) + " len=" + compLen
+            );
+            return;
+        }
+        boolean inserted = false;
+        try {
+            inserted = componentBridge.insertWithId(metaId, buf, compOff, compLen);
+        } finally {
+            if (!inserted) {
+                poisonBatchMetaId(metaId);
+            }
+        }
+        if (!inserted) {
             diagRing.warn(
                 "CMD_COMPONENT_INTERN_REJECTED",
                 "ComponentInternBridge rejected metaId=0x" + Integer.toHexString(metaId) + " len=" + compLen
@@ -5050,6 +5226,26 @@ public final class HostCoreRuntime {
         if (slotCount == 0 && (flags & PORT_SYNC_FLAG_REMOVE) != 0) {
             portStore.removePort(dim, x, y, z, face);
             return;
+        }
+        if (hasBatchMetaPoison()) {
+            int slotsBase = off + CMD_PORT_MIRROR_HEADER_BYTES;
+            for (int i = 0; i < slotCount; i++) {
+                int slotOff = slotsBase + i * PortMirrorContainer.PORT_SLOT_LE_BYTES;
+                int slotFlags = Xxh64.le32(buf, slotOff + 4);
+                long amount = Xxh64.le64(buf, slotOff + 16);
+                boolean filtered = (slotFlags & PortMirrorContainer.PORT_SLOT_FILTERED) != 0;
+                if (amount > 0L || filtered) {
+                    int metaId = Xxh64.le32(buf, slotOff + 32);
+                    if (isMetaIdPoisonedInBatch(metaId)) {
+                        diagRing.warn(
+                            "CMD_PORT_MIRROR_POISONED_META",
+                            "dim=" + dim + " face=" + face + " slot=" + i
+                                + " metaId=0x" + Integer.toHexString(metaId)
+                        );
+                        return;
+                    }
+                }
+            }
         }
         PortMirrorContainer updated = portStore.syncPortFromLe(
             dim, x, y, z, face, 0, buf, off + CMD_PORT_MIRROR_HEADER_BYTES, slotCount
@@ -5564,6 +5760,7 @@ public final class HostCoreRuntime {
             }
         }
         ShaderGbufferBridge.computeVanillaLightmapTextureMatrix(shaderLightmapMatScratch, 0);
+        gbufferBridge.setPackWaterEntityId(this.packWaterEntityId);
         gbufferBridge.setTextureMatrix(1, shaderLightmapMatScratch);
         gbufferBridge.setEnabled(true);
         syncGbufferUniformsFromHostFrameLocked(0.0f);
@@ -5886,7 +6083,11 @@ public final class HostCoreRuntime {
     }
 
     int packWaterEntityId() { return packWaterEntityId; }
-    void setPackWaterEntityId(int id) { this.packWaterEntityId = Math.max(0, id); }
+    void setPackWaterEntityId(int id) {
+        int next = Math.max(0, id);
+        this.packWaterEntityId = next;
+        gbufferBridge.setPackWaterEntityId(next);
+    }
     int packLavaEntityId() { return packLavaEntityId; }
     void setPackLavaEntityId(int id) { this.packLavaEntityId = Math.max(0, id); }
     int blockMapEpoch() { return blockMapEpoch; }
@@ -5928,6 +6129,7 @@ public final class HostCoreRuntime {
             packLavaEntityId = 0;
             blockMapEpoch = 0;
             packBlockRuleCount = 0;
+            gbufferBridge.setPackWaterEntityId(0);
             hasShaderPackMeta = true;
             return false;
         }
@@ -5945,6 +6147,7 @@ public final class HostCoreRuntime {
         packLavaEntityId = Math.max(0, Xxh64.le32(shaderPackMetaBytesScratch, 4));
         blockMapEpoch = Xxh64.le32(shaderPackMetaBytesScratch, 8);
         packBlockRuleCount = Math.max(0, Xxh64.le32(shaderPackMetaBytesScratch, 12));
+        gbufferBridge.setPackWaterEntityId(packWaterEntityId);
         hasShaderPackMeta = true;
         return true;
     }
@@ -5954,6 +6157,7 @@ public final class HostCoreRuntime {
         packLavaEntityId = 0;
         blockMapEpoch = 0;
         packBlockRuleCount = 0;
+        gbufferBridge.setPackWaterEntityId(0);
         hasShaderPackMeta = false;
         lastShaderPackMetaApplyCount = Long.MIN_VALUE;
     }
@@ -6296,6 +6500,10 @@ public final class HostCoreRuntime {
 
     void setGbufferGlCallbacksForTest(ShaderGbufferBridge.GlCallbacks callbacks) {
         gbufferGl.setDelegateForTest(callbacks);
+    }
+
+    void setLastHudPollNanosForTest(long nanos) {
+        this.lastHudPollNanos = nanos;
     }
 
     private void disableGbufferBridgeLocked(boolean resetGl, boolean clearFrame) {
@@ -8699,6 +8907,14 @@ public final class HostCoreRuntime {
             ShaderGbufferBridge.GlCallbacks d = delegate;
             if (d != null) {
                 d.vertexAttribPointer(index, size, type, normalized, stride, pointerOffset);
+            }
+        }
+
+        @Override
+        public void vertexAttrib4f(int index, float x, float y, float z, float w) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.vertexAttrib4f(index, x, y, z, w);
             }
         }
 

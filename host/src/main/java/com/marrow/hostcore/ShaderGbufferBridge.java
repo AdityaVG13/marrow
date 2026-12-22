@@ -468,6 +468,8 @@ public final class ShaderGbufferBridge {
     private final float[] textureMatrices = new float[TEXTURE_MATRIX_FLOATS];
     private final float[] chunkOffset = new float[3];
     private int entityId = -1;
+    private volatile int packWaterEntityId;
+    private boolean waterEntityAttribActive;
     private int renderStageOverride = -1;
     private int layerRenderStage = -1;
 
@@ -1542,6 +1544,14 @@ public final class ShaderGbufferBridge {
             } else if (hasRenderLevelSavedFbo) {
                 endRenderLevel();
             }
+            if (waterEntityAttribActive) {
+                bypassDepth++;
+                try {
+                    rethrowIfPresent(restoreWaterEntityAttribIfNeeded("disable", null));
+                } finally {
+                    bypassDepth--;
+                }
+            }
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
@@ -1589,6 +1599,7 @@ public final class ShaderGbufferBridge {
         gbufferClearedThisFrame = false;
         drawsInGbuffer = 0L;
         drawSwapped = false;
+        waterEntityAttribActive = false;
         savedDrawVanillaProgram = 0;
         lastVanillaProgram = 0;
         prevVanillaProgram = 0;
@@ -2000,6 +2011,7 @@ public final class ShaderGbufferBridge {
     private void clearDisabledPackState() {
         Arrays.fill(this.stageAlphaTestRef, Float.NaN);
         this.entityId = -1;
+        this.packWaterEntityId = 0;
         Arrays.fill(this.uniforms.entityColor, 0.0f);
         this.renderStageOverride = -1;
         this.layerRenderStage = -1;
@@ -2283,6 +2295,20 @@ public final class ShaderGbufferBridge {
     /** Returns the active per-draw {@code entityId} ({@code -1} when unset). */
     public int getEntityId() {
         return this.entityId;
+    }
+
+    /**
+     * Sets the active shaderpack's unsigned 16-bit {@code mc_Entity} ID used as the
+     * generic vertex attribute fallback at {@link #ATTR_LOC_MC_ENTITY} during water stages.
+     * Negative values clamp to {@code 0}; values are masked to {@code 0..65535}.
+     */
+    public void setPackWaterEntityId(int entityId) {
+        this.packWaterEntityId = entityId > 0 ? (entityId & 0xFFFF) : 0;
+    }
+
+    /** Returns the active shaderpack's unsigned 16-bit water {@code mc_Entity} ID ({@code 0} when unset). */
+    public int getPackWaterEntityId() {
+        return this.packWaterEntityId;
     }
 
     /**
@@ -4184,6 +4210,7 @@ public final class ShaderGbufferBridge {
                         firstError = recordRestoreFailure("endShadowPass.viewport", firstError, t);
                     }
                 }
+                firstError = restoreWaterEntityAttribIfNeeded("endShadowPass", firstError);
                 firstError = restoreDrawSwappedIfNeeded("endShadowPass", firstError);
                 if (!isEffectiveDrawScopedSwap()) {
                     try {
@@ -4367,6 +4394,7 @@ public final class ShaderGbufferBridge {
             boolean changedProgram = false;
             boolean uploadedGbufferUniforms = false;
             boolean activatedRenderLevelLock = false;
+            boolean prevWaterAttribActive = this.waterEntityAttribActive;
 
             boolean prevHasFrameStageFbo = hasSavedFrameStageFbo;
             int prevFrameStageDraw = savedFrameStageDrawFbo;
@@ -4527,6 +4555,18 @@ public final class ShaderGbufferBridge {
                     }
                 }
 
+                int waterId = this.packWaterEntityId & 0xFFFF;
+                boolean wantWaterAttrib = !skipResolvedZero
+                        && waterId != 0
+                        && (isTranslucentWaterStage(stage) || stage == STAGE_SHADOW_WATER);
+                if (wantWaterAttrib) {
+                    gl.vertexAttrib4f(ATTR_LOC_MC_ENTITY, (float) waterId, 0.0f, 0.0f, 0.0f);
+                    waterEntityAttribActive = true;
+                } else if (waterEntityAttribActive) {
+                    gl.vertexAttrib4f(ATTR_LOC_MC_ENTITY, 0.0f, 0.0f, 0.0f, 0.0f);
+                    waterEntityAttribActive = false;
+                }
+
                 int stageFbo = targetStageFbo > 0 ? targetStageFbo : 0;
                 stageFboBound = (stageFbo > 0);
                 if (drawScoped) {
@@ -4569,6 +4609,9 @@ public final class ShaderGbufferBridge {
                         currentStage = prevStage;
                     }
                     throw (VirtualMachineError) t;
+                }
+                if (!prevWaterAttribActive && waterEntityAttribActive) {
+                    restoreWaterEntityAttribIfNeeded("beginStage", t);
                 }
                 if (this.renderStageOverride != prevRenderStageOverride
                         || this.layerRenderStage != prevLayerRenderStage) {
@@ -4697,16 +4740,19 @@ public final class ShaderGbufferBridge {
         try {
             if (inShadowPass) {
                 if (currentStage == STAGE_SHADOW) {
+                    firstError = restoreWaterEntityAttribIfNeeded("endStage.shadowRoot", firstError);
                     resetRenderStages();
                     if (!isEffectiveDrawScopedSwap() && activeStageProgram > 0
                             && currentProgram == activeStageProgram) {
                         uploadRenderStageIfDirty(activeStageProgram, STAGE_SHADOW);
                     }
+                    rethrowIfPresent(firstError);
                     return;
                 }
                 int shadowRoot = resolveProgramId(STAGE_SHADOW, stagePrograms);
                 int targetProg = shadowRoot > 0 ? shadowRoot : savedShadowProgram;
                 try {
+                    firstError = restoreWaterEntityAttribIfNeeded("endStage.shadow", firstError);
                     firstError = restoreDrawSwappedIfNeeded("endStage.shadow", firstError);
                     resetChunkOffset();
                     resetRenderStages();
@@ -4756,6 +4802,7 @@ public final class ShaderGbufferBridge {
             }
             boolean restoredDefaultDrawBufs = false;
             try {
+                firstError = restoreWaterEntityAttribIfNeeded("endStage", firstError);
                 firstError = restoreDrawSwappedIfNeeded("endStage", firstError);
                 if (!isEffectiveDrawScopedSwap()) {
                     if (savedStageProgram != currentProgram) {
@@ -4895,6 +4942,7 @@ public final class ShaderGbufferBridge {
                         firstError = recordRestoreFailure("endFrame.endRenderLevel", firstError, t);
                     }
                 }
+                firstError = restoreWaterEntityAttribIfNeeded("endFrame", firstError);
                 firstError = restoreDrawSwappedIfNeeded("endFrame", firstError);
                 if (!isEffectiveDrawScopedSwap()) {
                     try {
@@ -5161,6 +5209,21 @@ public final class ShaderGbufferBridge {
         } finally {
             drawSwapped = false;
             BridgeHook.setDrawSwapped(false);
+        }
+        return err;
+    }
+
+    private Throwable restoreWaterEntityAttribIfNeeded(String site, Throwable firstError) {
+        if (!waterEntityAttribActive) {
+            return firstError;
+        }
+        Throwable err = firstError;
+        try {
+            gl.vertexAttrib4f(ATTR_LOC_MC_ENTITY, 0.0f, 0.0f, 0.0f, 0.0f);
+        } catch (Throwable t) {
+            err = recordRestoreFailure(site + ".vertexAttrib4f", err, t);
+        } finally {
+            waterEntityAttribActive = false;
         }
         return err;
     }
@@ -7142,6 +7205,10 @@ public final class ShaderGbufferBridge {
                 int index, int size, int type, boolean normalized, int stride, long pointerOffset) {
         }
 
+        /** Sets a constant 4-float generic vertex attribute ({@code glVertexAttrib4f}). */
+        default void vertexAttrib4f(int index, float x, float y, float z, float w) {
+        }
+
         /** Draws primitives from enabled array data ({@code glDrawArrays}). */
         default void drawArrays(int mode, int first, int count) {
         }
@@ -7171,6 +7238,7 @@ public final class ShaderGbufferBridge {
         final MethodHandle glBufferData;
         final MethodHandle glEnableVertexAttribArray;
         final MethodHandle glVertexAttribPointer;
+        final MethodHandle glVertexAttrib4f;
         final MethodHandle glDrawArrays;
         final MethodHandle coreIsEnabledi;
         final MethodHandle coreEnablei;
@@ -7203,6 +7271,7 @@ public final class ShaderGbufferBridge {
                 MethodHandle glBufferData,
                 MethodHandle glEnableVertexAttribArray,
                 MethodHandle glVertexAttribPointer,
+                MethodHandle glVertexAttrib4f,
                 MethodHandle glDrawArrays,
                 MethodHandle coreIsEnabledi,
                 MethodHandle coreEnablei,
@@ -7230,6 +7299,7 @@ public final class ShaderGbufferBridge {
             this.glBufferData = glBufferData;
             this.glEnableVertexAttribArray = glEnableVertexAttribArray;
             this.glVertexAttribPointer = glVertexAttribPointer;
+            this.glVertexAttrib4f = glVertexAttrib4f;
             this.glDrawArrays = glDrawArrays;
             this.coreIsEnabledi = coreIsEnabledi;
             this.coreEnablei = coreEnablei;
@@ -7292,6 +7362,9 @@ public final class ShaderGbufferBridge {
                     pub, gl20, "glVertexAttribPointer",
                     MethodType.methodType(
                             void.class, int.class, int.class, int.class, boolean.class, int.class, long.class));
+            MethodHandle attr4f = findStaticOptional(
+                    pub, gl20, "glVertexAttrib4f",
+                    MethodType.methodType(void.class, int.class, float.class, float.class, float.class, float.class));
             MethodHandle drawArr = findStaticOptional(pub, gl11, "glDrawArrays", voidInt3);
             MethodHandle cIs = gl30 != null ? findStaticOptional(pub, gl30, "glIsEnabledi", IDX_QUERY_TYPE) : null;
             MethodHandle cEn = gl30 != null ? findStaticOptional(pub, gl30, "glEnablei", IDX_TOGGLE_TYPE) : null;
@@ -7346,7 +7419,7 @@ public final class ShaderGbufferBridge {
             }
             return new AuxGlHandles(
                     uni2i, genTex, delTex, texImg, texParam, pixelStore, texLvlI, texLvlIv,
-                    genVao, delVao, bindVao, genBuf, delBuf, bindBuf, bufData, enAttr, attrPtr, drawArr,
+                    genVao, delVao, bindVao, genBuf, delBuf, bindBuf, bufData, enAttr, attrPtr, attr4f, drawArr,
                     cIs, cEn, cDis, eIs, eEn, eDis, getCaps, coreCap, extCap);
         }
 
@@ -7436,6 +7509,17 @@ public final class ShaderGbufferBridge {
                 glBindBuffer.invokeExact(target, buffer);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, prefix + ".glBindBuffer", t);
+            }
+        }
+
+        void vertexAttrib4f(int index, float x, float y, float z, float w, HostDiagRing diag, String prefix) {
+            if (glVertexAttrib4f == null || index < 0) {
+                return;
+            }
+            try {
+                glVertexAttrib4f.invokeExact(index, x, y, z, w);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, prefix + ".glVertexAttrib4f", t);
             }
         }
 
@@ -8758,6 +8842,11 @@ public final class ShaderGbufferBridge {
         }
 
         @Override
+        public void vertexAttrib4f(int index, float x, float y, float z, float w) {
+            aux.vertexAttrib4f(index, x, y, z, w, diag, "LWJGL3");
+        }
+
+        @Override
         public void drawArrays(int mode, int first, int count) {
             if (aux.glDrawArrays == null) {
                 return;
@@ -9475,6 +9564,11 @@ public final class ShaderGbufferBridge {
         @Override
         public int getTexLevelParameteri(int target, int level, int pname) {
             return aux.getTexLevelParameteri(target, level, pname, diag, "LWJGL2");
+        }
+
+        @Override
+        public void vertexAttrib4f(int index, float x, float y, float z, float w) {
+            aux.vertexAttrib4f(index, x, y, z, w, diag, "LWJGL2");
         }
     }
 

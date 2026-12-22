@@ -71,6 +71,7 @@ public final class HostCoreRuntimeTest {
             testTeardownComponentClearDedupResetPreWaterDeferredAndLocalBroadcast(tmp);
             testLazyGbufferGlForwardingReloadAtlasAndChunkIngestDiscard(tmp);
             testShaderPackMetaRemotePayloadAndDestroyDropGuard(tmp);
+            testWaterEntitySyncClientTickPollGuardAndBatchMetaPoison(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1491,6 +1492,7 @@ public final class HostCoreRuntimeTest {
         final List<Long> dispatchedHooks = new CopyOnWriteArrayList<Long>();
         final AtomicInteger setConfigCalls = new AtomicInteger();
         final AtomicInteger lastTrapCalls = new AtomicInteger();
+        final AtomicInteger pollControlCalls = new AtomicInteger();
         volatile int nextDispatchRc;
         volatile int nextTrapCode;
         volatile long hooksMask;
@@ -1541,7 +1543,7 @@ public final class HostCoreRuntimeTest {
             }
             return nextDispatchRc;
         }
-        @Override public int pollControl(long frameAddr) { return 0; }
+        @Override public int pollControl(long frameAddr) { pollControlCalls.incrementAndGet(); return 0; }
         @Override public void onResize(long frameAddr, int width, int height) {}
         @Override public long mmapClot(long slot, String clotPath) { return 4096L; }
         @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
@@ -4656,9 +4658,10 @@ public final class HostCoreRuntimeTest {
             lazy.bufferData(ShaderGbufferBridge.GL_ARRAY_BUFFER, ByteBuffer.allocateDirect(4), ShaderGbufferBridge.GL_STATIC_DRAW);
             lazy.enableVertexAttribArray(0);
             lazy.vertexAttribPointer(0, 3, ShaderGbufferBridge.GL_FLOAT, false, 12, 0L);
+            lazy.vertexAttrib4f(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, 32000.0f, 0.0f, 0.0f, 0.0f);
             lazy.drawArrays(ShaderGbufferBridge.GL_TRIANGLES, 0, 3);
 
-            final int[] hits = new int[20];
+            final int[] hits = new int[21];
             rt.setGbufferGlCallbacksForTest(new StubGl() {
                 @Override public void uniform2i(int loc, int v0, int v1) { hits[0] = loc + v0 + v1; }
                 @Override public boolean supportsIndexedGlCaps() { hits[1]++; return true; }
@@ -4679,6 +4682,7 @@ public final class HostCoreRuntimeTest {
                 @Override public void bufferData(int t, ByteBuffer d, int u) { hits[16] = d.remaining(); }
                 @Override public void enableVertexAttribArray(int i) { hits[17] = i + 1; }
                 @Override public void vertexAttribPointer(int i, int s, int t, boolean n, int st, long o) { hits[18] = st; }
+                @Override public void vertexAttrib4f(int i, float x, float y, float z, float w) { hits[20] = i * 100000 + (int) x; }
                 @Override public void drawArrays(int m, int f, int c) { hits[19] = c; }
             });
             ByteBuffer bb = ByteBuffer.allocateDirect(4);
@@ -4703,6 +4707,7 @@ public final class HostCoreRuntimeTest {
             lazy.bufferData(ShaderGbufferBridge.GL_ARRAY_BUFFER, bb, ShaderGbufferBridge.GL_STATIC_DRAW);
             lazy.enableVertexAttribArray(2);
             lazy.vertexAttribPointer(2, 3, ShaderGbufferBridge.GL_FLOAT, false, 28, 0L);
+            lazy.vertexAttrib4f(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, 40000.0f, 0.0f, 0.0f, 0.0f);
             lazy.drawArrays(ShaderGbufferBridge.GL_TRIANGLES, 0, 72);
             checkEq(6, hits[0], "uniform2i forwarded");
             checkEq(1, hits[1], "supportsIndexedGlCaps forwarded");
@@ -4724,6 +4729,7 @@ public final class HostCoreRuntimeTest {
             checkEq(3, hits[17], "enableVertexAttribArray forwarded");
             checkEq(28, hits[18], "vertexAttribPointer forwarded");
             checkEq(72, hits[19], "drawArrays forwarded");
+            checkEq(540000, hits[20], "vertexAttrib4f forwarded");
         } finally {
             rt.shutdown();
         }
@@ -5006,6 +5012,7 @@ public final class HostCoreRuntimeTest {
             b.shaderPackMetaResponse = meta;
             check(rt.pollShaderPackMeta(), "pollShaderPackMeta succeeds with 16 B payload");
             checkEq(32000, rt.packWaterEntityId(), "packWaterEntityId == 32000");
+            checkEq(32000, rt.gbufferBridge().getPackWaterEntityId(), "gbufferBridge packWaterEntityId == 32000");
             checkEq(10068, rt.packLavaEntityId(), "packLavaEntityId == 10068");
             checkEq(7, rt.blockMapEpoch(), "blockMapEpoch == 7");
             checkEq(412, rt.packBlockRuleCount(), "packBlockRuleCount == 412");
@@ -5017,6 +5024,7 @@ public final class HostCoreRuntimeTest {
             Xxh64.putLe32(meta, 12, -9);
             check(rt.pollShaderPackMeta(), "pollShaderPackMeta clamps negative IDs");
             checkEq(0, rt.packWaterEntityId(), "negative waterId clamped to 0");
+            checkEq(0, rt.gbufferBridge().getPackWaterEntityId(), "gbufferBridge negative waterId clamped to 0");
             checkEq(0, rt.packLavaEntityId(), "negative lavaId clamped to 0");
             checkEq(8, rt.blockMapEpoch(), "blockMapEpoch == 8");
             checkEq(0, rt.packBlockRuleCount(), "negative ruleCount clamped to 0");
@@ -5024,12 +5032,14 @@ public final class HostCoreRuntimeTest {
             rt.setPackWaterEntityId(20000);
             rt.setBlockMapEpoch(12);
             checkEq(20000, rt.packWaterEntityId(), "setPackWaterEntityId applied");
+            checkEq(20000, rt.gbufferBridge().getPackWaterEntityId(), "gbufferBridge setPackWaterEntityId applied");
             checkEq(12, rt.blockMapEpoch(), "setBlockMapEpoch applied");
 
             // Bad length warns and clears.
             b.shaderPackMetaResponse = new byte[5];
             check(!rt.pollShaderPackMeta(), "pollShaderPackMeta rejects 5 B payload");
             checkEq(0, rt.packWaterEntityId(), "bad length clears packWaterEntityId");
+            checkEq(0, rt.gbufferBridge().getPackWaterEntityId(), "gbufferBridge bad length clears packWaterEntityId");
             checkEq(0, rt.blockMapEpoch(), "bad length clears blockMapEpoch");
 
             // 3. Registered net channels & MAX_CHANNELS cap.
@@ -5127,6 +5137,325 @@ public final class HostCoreRuntimeTest {
             check(!rt.shouldSuppressPlayerDestroyDrops(lvlA, pos1), "onServerTick clears leaked destroy scope");
         } finally {
             rt.shutdown();
+        }
+    }
+    private static byte[] encodeStorageTransferPayload(
+        int dim, int x, int y, int z, int face, int modeFlags, int metaId, long delta, String itemId
+    ) {
+        byte[] idBytes = itemId.getBytes(StandardCharsets.UTF_8);
+        byte[] out = new byte[VanillaPortBusBridge.CMD_STORAGE_TRANSFER_HEADER_BYTES + idBytes.length];
+        Xxh64.putLe32(out, 0, dim);
+        Xxh64.putLe32(out, 4, x);
+        Xxh64.putLe32(out, 8, y);
+        Xxh64.putLe32(out, 12, z);
+        out[16] = (byte) face;
+        out[17] = (byte) modeFlags;
+        out[18] = (byte) (idBytes.length & 0xFF);
+        out[19] = (byte) ((idBytes.length >>> 8) & 0xFF);
+        Xxh64.putLe32(out, 20, metaId);
+        Xxh64.putLe32(out, 24, (int) delta);
+        Xxh64.putLe32(out, 28, (int) (delta >>> 32));
+        System.arraycopy(idBytes, 0, out, VanillaPortBusBridge.CMD_STORAGE_TRANSFER_HEADER_BYTES, idBytes.length);
+        return out;
+    }
+
+    private static void testWaterEntitySyncClientTickPollGuardAndBatchMetaPoison(Path tmp) throws Exception {
+        // 1. Shader state sync forwards packWaterEntityId to gbufferBridge and clears on rc <= 0 / disable.
+        MockBackend bShader = new MockBackend();
+        HostCoreRuntime rtShader = new HostCoreRuntime(
+            bShader, tmp.resolve("water-sync"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtShader.setGbufferGlCallbacksForTest(new StubGl());
+            rtShader.init(0x1234L);
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 66;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 67;
+            byte[] gbufState = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            NativeShaderBridge.ShaderState.encode(
+                true, HostAbi.SHADER_STATE_FLAG_GBUFFERS, 1024, 12, 0, 0, progs, gbufState, 0);
+            bShader.shaderStateResponse = gbufState;
+
+            byte[] meta = new byte[HostAbi.SHADER_PACK_META_BYTES];
+            Xxh64.putLe32(meta, 0, 40000);
+            Xxh64.putLe32(meta, 8, 3);
+            bShader.shaderPackMetaResponse = meta;
+
+            rtShader.onFrameBegin(null);
+            rtShader.onShaderFrameBegin(rtShader.hostFrame().address());
+            checkEq(40000, rtShader.packWaterEntityId(), "runtime packWaterEntityId synced to 40000");
+            checkEq(40000, rtShader.gbufferBridge().getPackWaterEntityId(), "gbufferBridge packWaterEntityId synced to 40000");
+            rtShader.onShaderFrameEnd();
+
+            bShader.shaderPackMetaResponse = null;
+            check(!rtShader.pollShaderPackMeta(), "pollShaderPackMeta returns false when cleared");
+            checkEq(0, rtShader.gbufferBridge().getPackWaterEntityId(), "gbufferBridge packWaterEntityId cleared on rc=0");
+
+            Xxh64.putLe32(meta, 0, 32000);
+            bShader.shaderPackMetaResponse = meta;
+            check(rtShader.pollShaderPackMeta(), "pollShaderPackMeta restores 32000");
+            checkEq(32000, rtShader.gbufferBridge().getPackWaterEntityId(), "gbufferBridge packWaterEntityId is 32000");
+
+            rtShader.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0, 0);
+            checkEq(0, rtShader.packWaterEntityId(), "disable clears runtime packWaterEntityId");
+            checkEq(0, rtShader.gbufferBridge().getPackWaterEntityId(), "disable clears gbufferBridge packWaterEntityId");
+        } finally {
+            rtShader.shutdown();
+        }
+
+        // 2. shouldPollControlOnClientTick avoids mid-frame >500 ms polls on visible framebuffers.
+        checkEq(500_000_000L, HostCoreRuntime.HUD_POLL_FALLBACK_NANOS, "HUD_POLL_FALLBACK_NANOS stays 500 ms");
+        checkEq(5_000_000_000L, HostCoreRuntime.HUD_POLL_ACTIVE_FALLBACK_NANOS, "HUD_POLL_ACTIVE_FALLBACK_NANOS is 5 s");
+        MockBackend b21 = new MockBackend();
+        b21.hooksMask = HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_HUD_2D | HostAbi.HOOK_FRAME_BEGIN;
+        HostCoreRuntime rt21 = new HostCoreRuntime(b21, tmp.resolve("tick-21"), HostAbi.MC_1_21_1, true, true, false);
+        try {
+            rt21.init();
+            check(rt21.shouldPollControlOnClientTick(System.nanoTime()), "pre-HUD tick polls control");
+            rt21.onClientTick();
+            checkEq(1, b21.pollControlCalls.get(), "pre-HUD onClientTick calls pollControl");
+
+            rt21.onResize(null, 1280, 720);
+            rt21.onHud2d(0.5f);
+            long t0 = rt21.lastHudPollNanos();
+            check(!rt21.shouldPollControlOnClientTick(t0 + 100_000_000L), "100 ms after HUD skips poll");
+            check(!rt21.shouldPollControlOnClientTick(t0 + 500_000_000L), "500 ms exact boundary skips poll");
+            check(!rt21.shouldPollControlOnClientTick(t0 + 600_000_000L), "600 ms slow frame on 1280x720 skips poll");
+            check(!rt21.shouldPollControlOnClientTick(t0 + 4_999_000_000L), "4.999 s on 1280x720 still skips poll");
+            check(rt21.shouldPollControlOnClientTick(t0 + 5_000_000_001L), ">5 s HUD silence falls back to poll");
+
+            // End-to-end onClientTick mid-frame with 600 ms elapsed skips pollControl.
+            rt21.onFrameBegin(null);
+            rt21.setLastHudPollNanosForTest(System.nanoTime() - 600_000_000L);
+            rt21.onClientTick();
+            checkEq(1, b21.pollControlCalls.get(), "mid-frame onClientTick after 600 ms does not pollControl");
+
+            // End-to-end onClientTick after >5 s silence falls back to pollControl.
+            rt21.setLastHudPollNanosForTest(System.nanoTime() - 5_100_000_000L);
+            rt21.onClientTick();
+            checkEq(2, b21.pollControlCalls.get(), "onClientTick after >5 s silence falls back to pollControl");
+            rt21.onFrameEnd(null);
+
+            // Minimized via onResize(0, 0) falls back at >500 ms even though HF_FB_WIDTH kept 1280.
+            rt21.onHud2d(0.5f);
+            long t1 = rt21.lastHudPollNanos();
+            rt21.onResize(null, 0, 0);
+            check(rt21.shouldPollControlOnClientTick(t1 + 600_000_000L), "minimized 0x0 falls back after 500 ms");
+            rt21.onResize(null, 1280, 720);
+            check(!rt21.shouldPollControlOnClientTick(t1 + 600_000_000L), "restored 1280x720 suppresses 600 ms poll");
+
+            // Zero-sized hostFrame without onResize falls back at >500 ms.
+            rt21.hostFrame().putInt(HostAbi.HF_FB_WIDTH, 0);
+            check(rt21.shouldPollControlOnClientTick(t1 + 600_000_000L), "zero HF_FB_WIDTH falls back after 500 ms");
+        } finally {
+            rt21.shutdown();
+        }
+
+        // Dedicated server always polls; 1.7.10 stays suppressed after onHud2d even past 5 s.
+        MockBackend bSrv = new MockBackend();
+        bSrv.hooksMask = HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_HUD_2D;
+        HostCoreRuntime rtSrv = new HostCoreRuntime(bSrv, tmp.resolve("tick-srv"), HostAbi.MC_1_21_1, true, true, true);
+        MockBackend b17 = new MockBackend();
+        b17.hooksMask = HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_HUD_2D;
+        HostCoreRuntime rt17 = new HostCoreRuntime(b17, tmp.resolve("tick-17"), HostAbi.MC_1_7_10, true, true, false);
+        try {
+            rtSrv.init();
+            rtSrv.onResize(null, 1280, 720);
+            rtSrv.onHud2d(0.5f);
+            check(rtSrv.shouldPollControlOnClientTick(rtSrv.lastHudPollNanos()), "dedicated server always polls");
+
+            rt17.init();
+            rt17.onHud2d(0.5f);
+            check(!rt17.shouldPollControlOnClientTick(rt17.lastHudPollNanos() + 10_000_000_000L),
+                "1.7.10 stays suppressed past 5 s once hudActive");
+        } finally {
+            rtSrv.shutdown();
+            rt17.shutdown();
+        }
+
+        // 3. Batch-scoped fail-closed meta_id poisoning in drainServerCommands().
+        MockBackend bCmd = new MockBackend();
+        HostCoreRuntime rtCmd = new HostCoreRuntime(bCmd, tmp.resolve("meta-poison"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rtCmd.init(0L);
+            long playerId = 77L;
+            check(rtCmd.playerInvSync().registerPlayer(playerId), "register player 77");
+            long itemHash = Xxh64.hash("minecraft:diamond_sword");
+            long posBad1 = WorldEventGate.packBlockPos(1, 64, 1);
+            long posBad2 = WorldEventGate.packBlockPos(2, 64, 2);
+            long posGood = WorldEventGate.packBlockPos(3, 64, 3);
+            long posEmpty = WorldEventGate.packBlockPos(4, 64, 4);
+
+            int metaA = 0x80000101;
+            int metaGood = 0x80000202;
+            byte[] canonA = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present(
+                    ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(1))));
+            byte[] canonB = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present(
+                    ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(2))));
+            byte[] canonGood = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present(
+                    ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(3))));
+            check(rtCmd.componentBridge().insertWithId(metaA, canonA, 0, canonA.length), "pin metaA -> canonA");
+            check(rtCmd.componentBridge().insertWithId(metaGood, canonGood, 0, canonGood.length), "pin metaGood");
+
+            final List<PlayerInvSync.ValidatedCommand> invApplied = new ArrayList<PlayerInvSync.ValidatedCommand>();
+            final List<Integer> forwardedOpcodes = new ArrayList<Integer>();
+            final List<Integer> forwardedMetaIds = new ArrayList<Integer>();
+            rtCmd.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                @Override
+                public boolean onApplyInventoryCommand(PlayerInvSync.ValidatedCommand command) {
+                    invApplied.add(command);
+                    return true;
+                }
+                @Override
+                public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    forwardedOpcodes.add(Integer.valueOf(opcode));
+                    if (opcode == HostAbi.CMD_DROP_ITEMS && length >= HostWorldActions.CMD_DROP_ITEMS_HEADER_BYTES + 16) {
+                        forwardedMetaIds.add(Integer.valueOf(HostWorldActions.unpackMetaId(Xxh64.le64(payload, offset + 16))));
+                    } else if (opcode == HostAbi.CMD_STORAGE_TRANSFER && length >= VanillaPortBusBridge.CMD_STORAGE_TRANSFER_HEADER_BYTES) {
+                        forwardedMetaIds.add(Integer.valueOf(Xxh64.le32(payload, offset + 20)));
+                    }
+                    return true;
+                }
+            });
+
+            // Batch 1: conflicting CMD_COMPONENT_INTERN(metaA, canonB), followed by idempotent re-intern (must stay poisoned).
+            byte[] conflict = HostCoreRuntime.encodeComponentInternPayload(metaA, 0, canonB);
+            byte[] reintern = HostCoreRuntime.encodeComponentInternPayload(metaA, 0, canonA);
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_COMPONENT_INTERN, 0, conflict, 0, conflict.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_COMPONENT_INTERN, 0, reintern, 0, reintern.length));
+
+            byte[] slotBad = PlayerInvSync.encodeSetPlayerSlotCmd(0, 1, itemHash, playerId, metaA);
+            byte[] carryBad = PlayerInvSync.encodeSetCarriedCmd(1, metaA, itemHash, playerId);
+            byte[] dropItemBad = PlayerInvSync.encodeDropItemCmd(1, metaA, itemHash, playerId);
+            byte[] dropItemsMixed = HostWorldActions.encodeDropItems(
+                0, 0, 1, 64, 1,
+                new long[] { HostWorldActions.packItemKey(itemHash, metaGood), HostWorldActions.packItemKey(itemHash, metaA) },
+                new long[] { 1L, 1L });
+            byte[] portBadFilled = HostCoreRuntime.encodePortMirrorSyncPayload(
+                0, PortMirrorContainer.FACE_UP, PortMirrorContainer.PORT_KIND_ITEM, posBad1, 1L,
+                new PortMirrorContainer.Slot[] {
+                    PortMirrorContainer.Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, itemHash, 4L, 64L, metaA)
+                });
+            byte[] portBadFiltered = HostCoreRuntime.encodePortMirrorSyncPayload(
+                0, PortMirrorContainer.FACE_UP, PortMirrorContainer.PORT_KIND_ITEM, posBad2, 1L,
+                new PortMirrorContainer.Slot[] {
+                    new PortMirrorContainer.Slot(0, PortMirrorContainer.PORT_KIND_ITEM, PortMirrorContainer.PORT_DIR_BOTH,
+                        PortMirrorContainer.PORT_SLOT_FILTERED, itemHash, 0L, 64L, metaA, 0)
+                });
+            byte[] portEmptyUnfiltered = HostCoreRuntime.encodePortMirrorSyncPayload(
+                0, PortMirrorContainer.FACE_UP, PortMirrorContainer.PORT_KIND_ITEM, posEmpty, 1L,
+                new PortMirrorContainer.Slot[] {
+                    new PortMirrorContainer.Slot(0, PortMirrorContainer.PORT_KIND_ITEM, PortMirrorContainer.PORT_DIR_BOTH,
+                        0, itemHash, 0L, 64L, metaA, 0)
+                });
+            byte[] xferBad = encodeStorageTransferPayload(0, 1, 64, 1, 0, 0, metaA, 5L, "minecraft:diamond_sword");
+
+            byte[] slotGood = PlayerInvSync.encodeSetPlayerSlotCmd(1, 1, itemHash, playerId, metaGood);
+            byte[] slotPlain = PlayerInvSync.encodeSetPlayerSlotCmd(2, 1, itemHash, playerId, 0);
+            byte[] dropItemsGood = HostWorldActions.encodeDropItems(
+                0, 0, 3, 64, 3, HostWorldActions.packItemKey(itemHash, metaGood), 2L);
+            byte[] xferGood = encodeStorageTransferPayload(0, 3, 64, 3, 0, 0, metaGood, 3L, "minecraft:diamond_sword");
+            byte[] portGood = HostCoreRuntime.encodePortMirrorSyncPayload(
+                0, PortMirrorContainer.FACE_UP, PortMirrorContainer.PORT_KIND_ITEM, posGood, 1L,
+                new PortMirrorContainer.Slot[] {
+                    PortMirrorContainer.Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, itemHash, 2L, 64L, metaGood)
+                });
+
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slotBad, 0, slotBad.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_CARRIED, 0, carryBad, 0, carryBad.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_DROP_ITEM, 0, dropItemBad, 0, dropItemBad.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_DROP_ITEMS, 0, dropItemsMixed, 0, dropItemsMixed.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PORT_MIRROR_SYNC, 0, portBadFilled, 0, portBadFilled.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PORT_MIRROR_SYNC, 0, portBadFiltered, 0, portBadFiltered.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PORT_MIRROR_SYNC, 0, portEmptyUnfiltered, 0, portEmptyUnfiltered.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_STORAGE_TRANSFER, 0, xferBad, 0, xferBad.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slotGood, 0, slotGood.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slotPlain, 0, slotPlain.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_DROP_ITEMS, 0, dropItemsGood, 0, dropItemsGood.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_STORAGE_TRANSFER, 0, xferGood, 0, xferGood.length));
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_PORT_MIRROR_SYNC, 0, portGood, 0, portGood.length));
+
+            rtCmd.drainServerCommands();
+            check(rtCmd.playerInvSync().getSlot(playerId, 0).isEmpty(), "poisoned CMD_SET_PLAYER_SLOT rejected");
+            check(rtCmd.playerInvSync().getCarried(playerId).isEmpty(), "poisoned CMD_SET_CARRIED rejected");
+            checkEq(metaGood, rtCmd.playerInvSync().getSlot(playerId, 1).metaId(), "unrelated metaGood slot accepted");
+            checkEq(0, rtCmd.playerInvSync().getSlot(playerId, 2).metaId(), "plain meta=0 slot accepted");
+            checkEq(1, rtCmd.playerInvSync().getSlot(playerId, 2).count(), "plain meta=0 slot populated");
+            checkEq(2, invApplied.size(), "only 2 unrelated inventory commands accepted (drop/slot/carry for metaA rejected)");
+            checkEq(2, forwardedOpcodes.size(), "only good CMD_DROP_ITEMS and CMD_STORAGE_TRANSFER forwarded");
+            checkEq(HostAbi.CMD_DROP_ITEMS, forwardedOpcodes.get(0).intValue(), "forwarded good CMD_DROP_ITEMS");
+            checkEq(HostAbi.CMD_STORAGE_TRANSFER, forwardedOpcodes.get(1).intValue(), "forwarded good CMD_STORAGE_TRANSFER");
+            checkEq(metaGood, forwardedMetaIds.get(0).intValue(), "forwarded drop carried metaGood");
+            checkEq(metaGood, forwardedMetaIds.get(1).intValue(), "forwarded transfer carried metaGood");
+            check(rtCmd.portStore().getPort(0, 1, 64, 1, PortMirrorContainer.FACE_UP) == null, "poisoned filled port sync rejected");
+            check(rtCmd.portStore().getPort(0, 2, 64, 2, PortMirrorContainer.FACE_UP) == null, "poisoned filtered port sync rejected");
+            check(rtCmd.portStore().getPort(0, 4, 64, 4, PortMirrorContainer.FACE_UP) != null, "empty unfiltered port sync allowed");
+            check(rtCmd.portStore().getPort(0, 3, 64, 3, PortMirrorContainer.FACE_UP) != null, "unrelated metaGood port sync allowed");
+            check(hasDiag(rtCmd.diagnostics(), HostDiagRing.Severity.WARN, "CMD_INV_REJECTED"), "diag CMD_INV_REJECTED emitted");
+            check(hasDiag(rtCmd.diagnostics(), HostDiagRing.Severity.WARN, "CMD_DROP_POISONED_META"), "diag CMD_DROP_POISONED_META emitted");
+            check(hasDiag(rtCmd.diagnostics(), HostDiagRing.Severity.WARN, "CMD_PORT_MIRROR_POISONED_META"), "diag CMD_PORT_MIRROR_POISONED_META emitted");
+            check(hasDiag(rtCmd.diagnostics(), HostDiagRing.Severity.WARN, "CMD_STORAGE_TRANSFER_POISONED_META"), "diag CMD_STORAGE_TRANSFER_POISONED_META emitted");
+            check(!rtCmd.isMetaIdPoisonedInBatch(metaA), "poison cleared after drainServerCommands returns");
+
+            // Batch 2: next batch accepts metaA cleanly.
+            invApplied.clear();
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slotBad, 0, slotBad.length));
+            rtCmd.drainServerCommands();
+            checkEq(metaA, rtCmd.playerInvSync().getSlot(playerId, 0).metaId(), "next batch accepts previously poisoned metaA");
+            checkEq(1, invApplied.size(), "next batch applied metaA slot");
+
+            // Batch 3: bad codecFlags, bad hash, and 8-byte short payload each poison only metaA.
+            byte[] badFlags = HostCoreRuntime.encodeComponentInternPayload(metaA, 1, canonA);
+            byte[] badHash = HostCoreRuntime.encodeComponentInternPayload(metaA, 0, canonA);
+            badHash[8] ^= 0x55;
+            byte[] short8 = new byte[8];
+            Xxh64.putLe32(short8, 0, metaA);
+            byte[][] singleMetaFailures = new byte[][] { badFlags, badHash, short8 };
+            for (int i = 0; i < singleMetaFailures.length; i++) {
+                invApplied.clear();
+                byte[] fail = singleMetaFailures[i];
+                byte[] slotA = PlayerInvSync.encodeSetPlayerSlotCmd(3 + i, 1, itemHash, playerId, metaA);
+                byte[] slotG = PlayerInvSync.encodeSetPlayerSlotCmd(6 + i, 1, itemHash, playerId, metaGood);
+                rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_COMPONENT_INTERN, 0, fail, 0, fail.length));
+                rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slotA, 0, slotA.length));
+                rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slotG, 0, slotG.length));
+                rtCmd.drainServerCommands();
+                check(rtCmd.playerInvSync().getSlot(playerId, 3 + i).isEmpty(), "failure case " + i + " poisons metaA");
+                checkEq(metaGood, rtCmd.playerInvSync().getSlot(playerId, 6 + i).metaId(), "failure case " + i + " allows metaGood");
+                checkEq(1, invApplied.size(), "failure case " + i + " applies only metaGood");
+            }
+
+            // Batch 4: <4 B CMD_COMPONENT_INTERN taints all non-zero metaIds in batch, leaving meta=0 and clears allowed.
+            byte[] trunc2 = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_COMPONENT_INTERN, 0, new byte[] { 1, 2 }, 0, 2);
+            byte[] declaredFull = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_COMPONENT_INTERN, 0, canonA, 0, canonA.length);
+            byte[] overrun2 = Arrays.copyOf(declaredFull, (int) HostAbi.CMD_HEADER_BYTES + 2);
+            byte[] hdrTrunc = Arrays.copyOf(declaredFull, 6);
+            byte[][] corruptRecords = new byte[][] { trunc2, overrun2, hdrTrunc };
+            for (int i = 0; i < corruptRecords.length; i++) {
+                invApplied.clear();
+                byte[] slotG = PlayerInvSync.encodeSetPlayerSlotCmd(10 + i, 1, itemHash, playerId, metaGood);
+                byte[] slot0 = PlayerInvSync.encodeSetPlayerSlotCmd(13 + i, 1, itemHash, playerId, 0);
+                byte[] slotClear = PlayerInvSync.encodeSetPlayerSlotCmd(13 + i, 0, 0L, playerId, metaGood);
+                rtCmd.rings().serverCmd.tryPush(corruptRecords[i]);
+                rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slotG, 0, slotG.length));
+                rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slot0, 0, slot0.length));
+                rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slotClear, 0, slotClear.length));
+                rtCmd.drainServerCommands();
+                check(rtCmd.playerInvSync().getSlot(playerId, 10 + i).isEmpty(), "corrupt case " + i + " rejects non-zero metaGood");
+                check(rtCmd.playerInvSync().getSlot(playerId, 13 + i).isEmpty(), "corrupt case " + i + " allowed clear after plain write");
+                checkEq(2, invApplied.size(), "corrupt case " + i + " allowed plain meta=0 write and slot clear only");
+            }
+
+            // Batch 5: next batch recovers cleanly after <4 B corrupt intern.
+            invApplied.clear();
+            byte[] slotRecover = PlayerInvSync.encodeSetPlayerSlotCmd(16, 1, itemHash, playerId, metaGood);
+            rtCmd.rings().serverCmd.tryPush(HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_PLAYER_SLOT, 0, slotRecover, 0, slotRecover.length));
+            rtCmd.drainServerCommands();
+            checkEq(metaGood, rtCmd.playerInvSync().getSlot(playerId, 16).metaId(), "next batch recovers after corrupt intern");
+        } finally {
+            rtCmd.shutdown();
         }
     }
 

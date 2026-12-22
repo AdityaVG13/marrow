@@ -75,6 +75,7 @@ public final class ShaderGbufferBridgeTest {
         testDefaultPbrFallbackUnpackStateSaveResetAndRestore();
         testAtlasSizeInvalidateTextureDimensionCacheOffThread();
         testSkyVoidSkirtIndexedBlendSaveDisableRestoreAndFallback();
+        testPackWaterEntityAttribSetRestoreAndDisable();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -2329,6 +2330,9 @@ public final class ShaderGbufferBridgeTest {
         final float[] lastVec3 = new float[3];
         int lastVec4Loc = -1;
         final float[] lastVec4 = new float[4];
+        int vertexAttribCalls;
+        int lastAttribIndex = -1;
+        final float[] lastAttrib = new float[4];
 
         void setUniformLocation(int program, String name, int location) {
             uniformLocations.put(program + ":" + name, Integer.valueOf(location));
@@ -2533,6 +2537,18 @@ public final class ShaderGbufferBridgeTest {
             lastVec4[1] = y;
             lastVec4[2] = z;
             lastVec4[3] = w;
+        }
+
+        @Override
+        public void vertexAttrib4f(int index, float x, float y, float z, float w) {
+            noteThread();
+            totalCalls++;
+            vertexAttribCalls++;
+            lastAttribIndex = index;
+            lastAttrib[0] = x;
+            lastAttrib[1] = y;
+            lastAttrib[2] = z;
+            lastAttrib[3] = w;
         }
     }
 
@@ -5963,6 +5979,8 @@ public final class ShaderGbufferBridgeTest {
         static int lastPixelStoreParam;
         static int lastBindBufTarget;
         static int lastBindBuf;
+        static int lastAttrIdx = -1;
+        static final float[] lastAttr = new float[4];
         static final boolean[] idxBlend = new boolean[4];
 
         static void reset() {
@@ -5974,6 +5992,7 @@ public final class ShaderGbufferBridgeTest {
             drawCalls = 0; lastDepthMask = true;
             lastPixelStorePname = 0; lastPixelStoreParam = 0;
             lastBindBufTarget = 0; lastBindBuf = 0;
+            lastAttrIdx = -1; Arrays.fill(lastAttr, 0.0f);
             Arrays.fill(idxBlend, false);
         }
 
@@ -6012,6 +6031,9 @@ public final class ShaderGbufferBridgeTest {
         public static void glBufferData(int t, ByteBuffer d, int u) { }
         public static void glEnableVertexAttribArray(int i) { }
         public static void glVertexAttribPointer(int i, int s, int t, boolean n, int st, long o) { }
+        public static void glVertexAttrib4f(int i, float x, float y, float z, float w) {
+            lastAttrIdx = i; lastAttr[0] = x; lastAttr[1] = y; lastAttr[2] = z; lastAttr[3] = w;
+        }
         public static void glDrawArrays(int m, int f, int c) { drawCalls++; }
         public static boolean glIsEnabledi(int cap, int idx) { return idxBlend[idx]; }
         public static void glEnablei(int cap, int idx) { idxBlend[idx] = true; }
@@ -6035,6 +6057,8 @@ public final class ShaderGbufferBridgeTest {
         static int lastPixelStoreParam;
         static int lastBindBufTarget;
         static int lastBindBuf;
+        static int lastAttrIdx = -1;
+        static final float[] lastAttr = new float[4];
         static final boolean[] extIdxBlend = new boolean[4];
 
         static void reset() {
@@ -6042,6 +6066,7 @@ public final class ShaderGbufferBridgeTest {
             nextTex = 60; deletedTex = 0; lastUni2i0 = 0; lastUni2i1 = 0;
             lastPixelStorePname = 0; lastPixelStoreParam = 0;
             lastBindBufTarget = 0; lastBindBuf = 0;
+            lastAttrIdx = -1; Arrays.fill(lastAttr, 0.0f);
             Arrays.fill(extIdxBlend, false);
         }
 
@@ -6062,6 +6087,9 @@ public final class ShaderGbufferBridgeTest {
         public static void glUniform2i(int loc, int v0, int v1) { lastUni2i0 = v0; lastUni2i1 = v1; }
         public static void glPixelStorei(int p, int v) { lastPixelStorePname = p; lastPixelStoreParam = v; }
         public static void glBindBuffer(int t, int b) { lastBindBufTarget = t; lastBindBuf = b; }
+        public static void glVertexAttrib4f(int i, float x, float y, float z, float w) {
+            lastAttrIdx = i; lastAttr[0] = x; lastAttr[1] = y; lastAttr[2] = z; lastAttr[3] = w;
+        }
         public static boolean glIsEnabledIndexedEXT(int cap, int idx) { return extIdxBlend[idx]; }
         public static void glEnableIndexedEXT(int cap, int idx) { extIdxBlend[idx] = true; }
         public static void glDisableIndexedEXT(int cap, int idx) { extIdxBlend[idx] = false; }
@@ -6483,6 +6511,9 @@ public final class ShaderGbufferBridgeTest {
         cb3.bufferData(ShaderGbufferBridge.GL_ARRAY_BUFFER, px, ShaderGbufferBridge.GL_STATIC_DRAW);
         cb3.enableVertexAttribArray(0);
         cb3.vertexAttribPointer(0, 3, ShaderGbufferBridge.GL_FLOAT, false, 28, 0L);
+        cb3.vertexAttrib4f(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, 32000.0f, 0.0f, 0.0f, 0.0f);
+        checkEq(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, FakeLwjgl3Aux.lastAttrIdx, "LWJGL3 vertexAttrib4f index");
+        checkNear(32000.0f, FakeLwjgl3Aux.lastAttr[0], 0.0f, "LWJGL3 vertexAttrib4f x");
         cb3.drawArrays(ShaderGbufferBridge.GL_TRIANGLES, 0, 72);
         checkEq(1, FakeLwjgl3Aux.drawCalls, "LWJGL3 drawArrays");
         cb3.deleteVertexArray(vao3);
@@ -6531,6 +6562,9 @@ public final class ShaderGbufferBridgeTest {
             check(!cb2.isGlCapEnabledIndexed(ShaderGbufferBridge.GL_BLEND, 1), "LWJGL2 EXT disablei/isEnabledi");
             cb2.uniform2i(4, 512, 256);
             checkEq(512, FakeLwjgl2Aux.lastUni2i0, "LWJGL2 uniform2i v0");
+            cb2.vertexAttrib4f(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, 40000.0f, 0.0f, 0.0f, 0.0f);
+            checkEq(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, FakeLwjgl2Aux.lastAttrIdx, "LWJGL2 vertexAttrib4f index");
+            checkNear(40000.0f, FakeLwjgl2Aux.lastAttr[0], 0.0f, "LWJGL2 vertexAttrib4f x");
             checkEq(256, FakeLwjgl2Aux.lastUni2i1, "LWJGL2 uniform2i v1");
             cb2.deleteTexture(t2);
             checkEq(60, FakeLwjgl2Aux.deletedTex, "LWJGL2 deleteTexture");
@@ -6928,6 +6962,134 @@ public final class ShaderGbufferBridgeTest {
         check(wideFailGl.indexedBlend[0] && wideFailGl.indexedBlend[64] && !wideFailGl.indexedBlend[65],
                 "wide MRT blend state preserved when indexed query throws");
         checkEq(11, wideFailGl.boundProgram, "stage program restored when wide MRT indexed query throws");
+    }
+    private static void testPackWaterEntityAttribSetRestoreAndDisable() {
+        FakeGl gl = new FakeGl();
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.configureFramebuffers(10, 11, 12, 1024);
+        int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        progs[ShaderGbufferBridge.STAGE_SHADOW] = 101;
+        progs[ShaderGbufferBridge.STAGE_SHADOW_WATER] = 102;
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 201;
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 202;
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER] = 203;
+        bridge.setStagePrograms(progs);
+        bridge.setEnabled(true);
+
+        // Default 0 emits nothing on water stage; negative clamps to 0.
+        checkEq(0, bridge.getPackWaterEntityId(), "default packWaterEntityId is 0");
+        bridge.setPackWaterEntityId(-7);
+        checkEq(0, bridge.getPackWaterEntityId(), "negative packWaterEntityId clamps to 0");
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        bridge.endStage();
+        checkEq(0, gl.vertexAttribCalls, "water stage emits no vertexAttrib4f when packWaterEntityId is 0");
+
+        // 32000 on gbuffers_water and restore to (0, 0, 0, 0) on endStage.
+        bridge.setPackWaterEntityId(32000);
+        checkEq(32000, bridge.getPackWaterEntityId(), "packWaterEntityId set to 32000");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(0, gl.vertexAttribCalls, "terrain stage emits no vertexAttrib4f");
+        bridge.endStage();
+
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkEq(1, gl.vertexAttribCalls, "water stage calls vertexAttrib4f once");
+        checkEq(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, gl.lastAttribIndex, "attrib index is 5");
+        checkNear(32000.0f, gl.lastAttrib[0], 0.0f, "water attrib x is 32000");
+        checkNear(0.0f, gl.lastAttrib[1], 0.0f, "water attrib y is 0");
+        checkNear(0.0f, gl.lastAttrib[2], 0.0f, "water attrib z is 0");
+        checkNear(0.0f, gl.lastAttrib[3], 0.0f, "water attrib w is 0");
+
+        bridge.endStage();
+        checkEq(2, gl.vertexAttribCalls, "endStage restores vertexAttrib4f");
+        checkEq(ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, gl.lastAttribIndex, "restore attrib index is 5");
+        checkNear(0.0f, gl.lastAttrib[0], 0.0f, "restore attrib x is 0");
+        checkNear(0.0f, gl.lastAttrib[1], 0.0f, "restore attrib y is 0");
+        checkNear(0.0f, gl.lastAttrib[2], 0.0f, "restore attrib z is 0");
+        checkNear(0.0f, gl.lastAttrib[3], 0.0f, "restore attrib w is 0");
+
+        // Direct transition from water to non-water stage restores immediately.
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER);
+        checkEq(3, gl.vertexAttribCalls, "hand_water sets vertexAttrib4f");
+        checkNear(32000.0f, gl.lastAttrib[0], 0.0f, "hand_water attrib x is 32000");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(4, gl.vertexAttribCalls, "direct water-to-terrain transition restores vertexAttrib4f");
+        checkNear(0.0f, gl.lastAttrib[0], 0.0f, "direct transition restores x to 0");
+        bridge.endStage();
+        checkEq(4, gl.vertexAttribCalls, "endStage on terrain does not duplicate restore");
+
+        // Unsigned 16-bit IDs > 32767 stay positive and never sign-extend.
+        bridge.setPackWaterEntityId(40000);
+        checkEq(40000, bridge.getPackWaterEntityId(), "packWaterEntityId preserves 40000");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkNear(40000.0f, gl.lastAttrib[0], 0.0f, "unsigned 40000 passed as positive float");
+        // endFrame without endStage restores (0, 0, 0, 0).
+        bridge.endFrame();
+        checkNear(0.0f, gl.lastAttrib[0], 0.0f, "endFrame restores water attrib x to 0");
+        int callsAfterFrame = gl.vertexAttribCalls;
+
+        bridge.setPackWaterEntityId(0xFFFF);
+        checkEq(65535, bridge.getPackWaterEntityId(), "packWaterEntityId preserves 65535");
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkNear(65535.0f, gl.lastAttrib[0], 0.0f, "unsigned 65535 passed as positive float");
+        bridge.endStage();
+        checkNear(0.0f, gl.lastAttrib[0], 0.0f, "endStage restores 65535 to 0");
+        bridge.endFrame();
+        checkEq(callsAfterFrame + 2, gl.vertexAttribCalls, "set + restore is exactly 2 calls");
+
+        // Shadow pass: endStage and endShadowPass both restore.
+        bridge.setPackWaterEntityId(40000);
+        check(bridge.beginShadowPass(), "beginShadowPass succeeds");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_SHADOW_WATER);
+        checkNear(40000.0f, gl.lastAttrib[0], 0.0f, "shadow_water sets attrib x to 40000");
+        bridge.endStage();
+        checkNear(0.0f, gl.lastAttrib[0], 0.0f, "endStage inside shadow pass restores x to 0");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_SHADOW_WATER);
+        checkNear(40000.0f, gl.lastAttrib[0], 0.0f, "shadow_water re-sets attrib x to 40000");
+        bridge.endShadowPass();
+        checkNear(0.0f, gl.lastAttrib[0], 0.0f, "endShadowPass without endStage restores x to 0");
+
+        // Fully-resolved skipped water stage (program 0) emits nothing.
+        int[] resolvedProgs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        resolvedProgs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 201;
+        bridge.setStagePrograms(resolvedProgs, true);
+        bridge.setPackWaterEntityId(32000);
+        int callsBeforeSkip = gl.vertexAttribCalls;
+        bridge.beginFrame();
+        checkEq(0, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "skipped resolved water stage returns 0");
+        checkEq(callsBeforeSkip, gl.vertexAttribCalls, "skipped resolved water stage emits no vertexAttrib4f");
+        bridge.endFrame();
+
+        // Rollback when drawBuffers throws leaves vertexAttrib4f untouched.
+        bridge.setStagePrograms(progs, false);
+        bridge.setStageDrawBuffers(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, new int[] { ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 });
+        bridge.setPackWaterEntityId(32000);
+        gl.throwOnDrawBuffers = true;
+        int callsBeforeThrow = gl.vertexAttribCalls;
+        boolean threw = false;
+        try {
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        } catch (RuntimeException expected) {
+            threw = true;
+        } finally {
+            gl.throwOnDrawBuffers = false;
+            bridge.setStageDrawBuffers(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, null);
+        }
+        check(threw, "drawBuffers exception propagated");
+        checkEq(callsBeforeThrow, gl.vertexAttribCalls, "failed beginStage did not dirty vertexAttrib4f");
+
+        // Disabling while inside water stage restores (0, 0, 0, 0) and clears packWaterEntityId.
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkNear(32000.0f, gl.lastAttrib[0], 0.0f, "water stage active before disable");
+        bridge.setEnabled(false);
+        checkNear(0.0f, gl.lastAttrib[0], 0.0f, "setEnabled(false) restores water attrib x to 0");
+        checkEq(0, bridge.getPackWaterEntityId(), "setEnabled(false) clears packWaterEntityId");
+        int callsAfterDisable = gl.vertexAttribCalls;
+        bridge.endStage();
+        bridge.endFrame();
+        checkEq(callsAfterDisable, gl.vertexAttribCalls, "post-disable end calls emit no extra restore");
     }
 
     private static void check(boolean cond, String msg) {
