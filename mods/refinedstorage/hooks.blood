@@ -87,6 +87,45 @@ pub const RS_SAVE_KEY_RENDER_CAM: u64 = 0x5253_484B_4341_4D31u64
 /// `marrow.Save` config key storing the active numeric screen ID (`"0"` when closed).
 pub const RS_CFG_ACTIVE_SCREEN: str = "refinedstorage.active_screen"
 
+/// `marrow.Save` config key updated with a monotonic counter when `focus_search_bar` triggers.
+pub const RS_CFG_FOCUS_SEARCH: str = "refinedstorage.focus_search"
+
+/// Default GLFW key code for the `open_wireless_grid` keybind (`G`).
+pub const RS_KEY_OPEN_WIRELESS_GRID: u32 = marrow.KEY_G
+
+/// Default GLFW key code for the `open_portable_grid` keybind (`V`).
+pub const RS_KEY_OPEN_PORTABLE_GRID: u32 = marrow.KEY_V
+
+/// Default GLFW key code for the `open_wireless_autocrafting_monitor` keybind (`K`).
+pub const RS_KEY_OPEN_WIRELESS_AUTOCRAFTING_MONITOR: u32 = marrow.KEY_K
+
+/// Default GLFW key code for the `focus_search_bar` keybind (`Tab`).
+pub const RS_KEY_FOCUS_SEARCH_BAR: u32 = marrow.KEY_TAB
+
+/// Default GLFW key code for `clear_crafting_grid_matrix_to_network` (`Ctrl+X`).
+pub const RS_KEY_CLEAR_MATRIX_TO_NETWORK: u32 = marrow.KEY_X
+
+/// Default GLFW key code for `clear_crafting_grid_matrix_to_inventory` (`Ctrl+Shift+X`).
+pub const RS_KEY_CLEAR_MATRIX_TO_INVENTORY: u32 = marrow.KEY_X
+
+/// Rising-edge keybind bit for `open_wireless_grid`.
+pub const RS_KEY_BIT_WIRELESS_GRID: u8 = 1u8 << 0u8
+
+/// Rising-edge keybind bit for `open_portable_grid`.
+pub const RS_KEY_BIT_PORTABLE_GRID: u8 = 1u8 << 1u8
+
+/// Rising-edge keybind bit for `open_wireless_autocrafting_monitor`.
+pub const RS_KEY_BIT_WIRELESS_MONITOR: u8 = 1u8 << 2u8
+
+/// Rising-edge keybind bit for `focus_search_bar`.
+pub const RS_KEY_BIT_FOCUS_SEARCH: u8 = 1u8 << 3u8
+
+/// Rising-edge keybind bit for `clear_crafting_grid_matrix_to_network`.
+pub const RS_KEY_BIT_CLEAR_NET: u8 = 1u8 << 4u8
+
+/// Rising-edge keybind bit for `clear_crafting_grid_matrix_to_inventory`.
+pub const RS_KEY_BIT_CLEAR_INV: u8 = 1u8 << 5u8
+
 priv const RHK_HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
 
 /// Exact encoded byte length of `RsChunkEvent` (`20` bytes, little-endian).
@@ -132,6 +171,7 @@ priv const RHK_PLAYER_OFFHAND_SLOT: u16 = 40u16
 priv const RHK_NO_PLAYER_SLOT: u16 = 0xFFFFu16
 priv const RHK_CLOT_SEC_CONTENT: u8 = 10u8
 priv const RHK_CLOT_SEC_RECIPES: u8 = 11u8
+priv const RHK_CLOT_SEC_LOCALIZATION: u8 = 13u8
 priv const RHK_CLOT_MAX_BYTES: u64 = 32u64 * 1024u64 * 1024u64
 priv const RHK_MTAG_MAGIC: u32 = 0x4741_544Du32
 priv const RHK_MTAG_VERSION: u32 = 1u32
@@ -139,6 +179,11 @@ priv const RHK_MTAG_HEADER_BYTES: u64 = 48u64
 priv const RHK_MTAG_DEF_BYTES: u64 = 16u64
 priv const RHK_JEI_PKT_BUF: u64 = 64u64
 priv const RHK_EV_FLAG_CREATIVE: u32 = 4u32
+priv const RHK_HAND_INVENTORY: u8 = 2u8
+priv const RHK_KEY_BIT_X_RAW: u8 = 1u8 << 6u8
+priv const RHK_CMD_MOD_MASK: u8 = marrow.MOD_CTRL | marrow.MOD_ALT | marrow.MOD_SUPER
+priv const RHK_PLAYER_TOTAL_SLOTS: u16 = 36u16
+priv const RHK_I32_MAX_I64: i64 = 2_147_483_647i64
 
 /// Returns the 13 hook callback names in ascending `wire.HOOK_*` bit order for
 /// `manifest.emit_bmod_entry_shim("refinedstorage", RS_BMOD_HOOKS_MASK, RS_BMOD_CAPS_MASK, ...)`.
@@ -1581,9 +1626,163 @@ pub fn rs_hooks_block_place(
     rhk_place_block(mut st, dim, x, y, z, block_hash, 0u8, false, 0u32)
 }
 
+priv fn rhk_is_storage_block_id(base_id: u32) -> bool {
+    base_id >= RS_ITEM_STORAGE_BLOCK_1K && base_id <= RS_CREATIVE_FLUID_STORAGE_BLOCK
+}
+
+priv fn rhk_stash_break_disks(mut st: RsLiveState, mut disks: Vec<storage.StorageDisk>) {
+    while disks.len() > 0u64 {
+        let popped: Option<storage.StorageDisk> = try {
+            .Some(disks.pop()?)
+        } catch {
+            std.NotFound { .. } => Option<storage.StorageDisk>.None,
+        }
+        if popped is .Some(d) {
+            let dup: bool = false
+            if d.uuid_hi != 0u64 || d.uuid_lo != 0u64 {
+                let hi: u64 = 0u64
+                while hi < st.held_disks.len() {
+                    if st.held_disks[hi].uuid_hi == d.uuid_hi && st.held_disks[hi].uuid_lo == d.uuid_lo {
+                        dup = true
+                        break
+                    }
+                    hi += 1u64
+                }
+            }
+            if !dup {
+                st.held_disks.push(move d)
+            }
+        }
+    }
+}
+
+priv fn rhk_drop_preserved_item(
+    dim: i32,
+    pos: marrow.Vec3d,
+    stack: resource.ResourceStack,
+    meta_id: u32,
+) needs { marrow.WorldWrite } {
+    if resource.stack_is_empty(stack) {
+        return
+    }
+    let eff_meta: u32 = if meta_id != 0u32 { meta_id } else { resource.key_meta_hash(stack.key) }
+    let drop_key: resource.ResourceKey = if resource.key_kind_raw(stack.key) == 0u8 {
+        let id28: u32 = resource.key_id(stack.key)
+        if id28 >= RS_ITEM_DISK_1K && id28 <= RS_HOLLOW_COVER {
+            let ck: content.CanonicalKey = rs_canonical_item_key(id28)
+            if !content.CanonicalKey.is_empty(ck) {
+                rs_canonical_to_resource_key(ck, eff_meta)
+            } else {
+                resource.key_with_meta(stack.key, eff_meta)
+            }
+        } else {
+            resource.key_with_meta(stack.key, eff_meta)
+        }
+    } else {
+        stack.key
+    }
+    let _eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(drop_key, stack.amount))
+}
+
+priv fn rhk_drop_preserved_disk(
+    dim: i32,
+    pos: marrow.Vec3d,
+    disk: storage.StorageDisk,
+    meta_id: u32,
+) needs { marrow.WorldWrite } {
+    let did: u32 = rs_disk_item_id(disk)
+    let dck: content.CanonicalKey = rs_canonical_item_key(did)
+    let dk: resource.ResourceKey = if !content.CanonicalKey.is_empty(dck) {
+        rs_canonical_to_resource_key(dck, meta_id)
+    } else {
+        resource.key_with_meta(rs_disk_drop_key(disk), meta_id)
+    }
+    let _eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(dk, 1i64))
+}
+
+priv fn rhk_release_creative_break_metas(mut st: RsLiveState, res: RsBlockBreakResult, is_storage_block: bool) {
+    if res.block_meta_id != component.META_ID_EMPTY && !is_storage_block {
+        let _: bool = component.ComponentInternTable.release(mut st.components, res.block_meta_id)
+    }
+    let di: u64 = 0u64
+    while di < res.disk_meta_ids.len() {
+        let dmid: u32 = res.disk_meta_ids[di]
+        if dmid != component.META_ID_EMPTY {
+            let _: bool = component.ComponentInternTable.release(mut st.components, dmid)
+        }
+        di += 1u64
+    }
+    if res.block_base_id == RS_CRAFTER || res.block_base_id == RS_SECURITY_MANAGER {
+        let block_base: u64 = rs_canonical_to_resource_key(res.block_canonical_key, 0u32).bits
+        let skipped_block: bool = false
+        let i: u64 = 0u64
+        while i < res.items.len() && i < res.item_meta_ids.len() {
+            if !skipped_block && resource.key_base(res.items[i].key).bits == block_base {
+                skipped_block = true
+            } else {
+                let imid: u32 = res.item_meta_ids[i]
+                if imid != component.META_ID_EMPTY {
+                    let _: bool = component.ComponentInternTable.release(mut st.components, imid)
+                }
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn rhk_block_break_impl(
+    mut st: RsLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    emit_drops: bool,
+) -> RsBlockBreakResult needs { marrow.WorldWrite, marrow.Save } {
+    let res: RsBlockBreakResult = rs_handle_block_break(mut st, dim, x, y, z)
+    if res.broken {
+        RsWorld.rebuild_network_graph(mut st.world)
+        let is_storage_block: bool = rhk_is_storage_block_id(res.block_base_id)
+        if emit_drops {
+            let drop_pos: marrow.Vec3d = marrow.Vec3d {
+                x: x.to_f64() + 0.5f64
+                y: y.to_f64() + 0.5f64
+                z: z.to_f64() + 0.5f64
+            }
+            // Note: vanilla block loot suppression awaits a wire drop-suppression flag and
+            // host-side mirroring of mod-local MCP1 IDs awaits an SDK v2 CMD_COMPONENT_INTERN opcode.
+            let i: u64 = 0u64
+            while i < res.items.len() {
+                let meta: u32 = if i < res.item_meta_ids.len() { res.item_meta_ids[i] } else { 0u32 }
+                rhk_drop_preserved_item(dim, drop_pos, res.items[i], meta)
+                i += 1u64
+            }
+            // StorageBlock drops only its block item carrying block_meta_id, not a separate loose disk.
+            if !is_storage_block {
+                let di: u64 = 0u64
+                while di < res.disks.len() {
+                    let dmeta: u32 = if di < res.disk_meta_ids.len() { res.disk_meta_ids[di] } else { 0u32 }
+                    rhk_drop_preserved_disk(dim, drop_pos, res.disks[di], dmeta)
+                    di += 1u64
+                }
+            }
+            // Retain unmounted StorageDisk contents in st.held_disks keyed by their persistent UUID
+            // so re-inserting a dropped disk or re-placing a StorageBlock restores all stored items.
+            rhk_stash_break_disks(mut st, mut res.disks)
+        } else {
+            rhk_release_creative_break_metas(mut st, res, is_storage_block)
+        }
+        marrow.WorldWrite.mark_section_dirty(dim, rhk_chunk_coord(x), rhk_chunk_coord(y), rhk_chunk_coord(z))
+        marrow.Save.mark_dirty()
+    }
+    res
+}
+
 /// Breaks the Refined Storage block at `(dim, x, y, z)`, drops all returned items and unmounted
-/// storage disks into the world via `marrow.WorldWrite.drop_item`, evicts open screen watchers,
-/// rebuilds the network graph, and marks the chunk section and world save dirty on success.
+/// storage disks into the world via `marrow.WorldWrite.drop_item` while preserving their `MCP1`
+/// `meta_id`s (`item_meta_ids`, `disk_meta_ids`, `block_meta_id`), stashes unmounted `StorageDisk`
+/// contents into `st.held_disks` so re-insertion or `StorageBlock` re-placement restores stored
+/// items, evicts open screen watchers, rebuilds the network graph, and marks the chunk section
+/// and world save dirty on success.
 pub fn rs_hooks_block_break(
     mut st: RsLiveState,
     dim: i32,
@@ -1591,29 +1790,7 @@ pub fn rs_hooks_block_break(
     y: i32,
     z: i32,
 ) -> RsBlockBreakResult needs { marrow.WorldWrite, marrow.Save } {
-    let res: RsBlockBreakResult = rs_handle_block_break(mut st, dim, x, y, z)
-    if res.broken {
-        RsWorld.rebuild_network_graph(mut st.world)
-        let drop_pos: marrow.Vec3d = marrow.Vec3d {
-            x: x.to_f64() + 0.5f64
-            y: y.to_f64() + 0.5f64
-            z: z.to_f64() + 0.5f64
-        }
-        let i: u64 = 0u64
-        while i < res.items.len() {
-            let _eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, drop_pos, res.items[i])
-            i += 1u64
-        }
-        let di: u64 = 0u64
-        while di < res.disks.len() {
-            let dk: resource.ResourceKey = rs_disk_drop_key(res.disks[di])
-            let _eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, drop_pos, resource.stack_new(dk, 1i64))
-            di += 1u64
-        }
-        marrow.WorldWrite.mark_section_dirty(dim, rhk_chunk_coord(x), rhk_chunk_coord(y), rhk_chunk_coord(z))
-        marrow.Save.mark_dirty()
-    }
-    res
+    rhk_block_break_impl(mut st, dim, x, y, z, true)
 }
 
 /// Handles a reach-checked player right-click on `(dim, x, y, z)`, opening the matching screen
@@ -2072,18 +2249,51 @@ priv fn rhk_ensure_clot_data_loaded(mut box_val: RhkLiveBox) needs { marrow.Data
             }
         }
     }
-    if !box_val.tags_loaded {
+    if !box_val.tags_loaded || !box_val.state.rlh_mcnt_meta_loaded {
         let hdr: [u8; 4] = [0u8; 4]
         let total: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_CONTENT, mut hdr)
-        if total >= RHK_MTAG_HEADER_BYTES.to_i64()
-            && total.to_u64() <= RHK_CLOT_MAX_BYTES
-            && wire.get_u32_le(hdr, 0u64) == RHK_MTAG_MAGIC
-        {
-            let need: u64 = total.to_u64()
-            let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
-            let got: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_CONTENT, mut buf.view_of_mut())
-            if got == total && rhk_load_mtag_into(buf.view_of(), mut box_val.state.world.tags) {
-                box_val.tags_loaded = true
+        if total >= 4i64 && total.to_u64() <= RHK_CLOT_MAX_BYTES {
+            let magic: u32 = wire.get_u32_le(hdr, 0u64)
+            if !box_val.tags_loaded
+                && magic == RHK_MTAG_MAGIC
+                && total >= RHK_MTAG_HEADER_BYTES.to_i64()
+            {
+                let need: u64 = total.to_u64()
+                let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+                let got: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_CONTENT, mut buf.view_of_mut())
+                if got == total && rhk_load_mtag_into(buf.view_of(), mut box_val.state.world.tags) {
+                    box_val.tags_loaded = true
+                }
+            } else if !box_val.state.rlh_mcnt_meta_loaded && magic == content.CONTENT_MAGIC {
+                let need: u64 = total.to_u64()
+                let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+                let got: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_CONTENT, mut buf.view_of_mut())
+                if got == total {
+                    let mloc: Vec<u8> = Vec.new<u8>()
+                    let loc_probe: [u8; 1] = [0u8; 1]
+                    let loc_total: i64 = marrow.DataV2.read_clot_section(
+                        RHK_CLOT_SEC_LOCALIZATION,
+                        mut loc_probe[0u64..0u64],
+                    )
+                    if loc_total > 0i64 && loc_total.to_u64() <= RHK_CLOT_MAX_BYTES {
+                        let loc_need: u64 = loc_total.to_u64()
+                        let loc_buf: Vec<u8> = Vec.filled<u8>(loc_need, 0u8)
+                        let loc_got: i64 = marrow.DataV2.read_clot_section(
+                            RHK_CLOT_SEC_LOCALIZATION,
+                            mut loc_buf.view_of_mut(),
+                        )
+                        if loc_got == loc_total {
+                            mloc = move loc_buf
+                        }
+                    }
+                    let _: u32 = RsGridMetaTable.load_mcnt(
+                        mut box_val.state.grid.meta,
+                        buf.view_of(),
+                        mloc.view_of(),
+                        "en_us",
+                    )
+                    box_val.state.rlh_mcnt_meta_loaded = true
+                }
             }
         }
     }
@@ -2121,12 +2331,15 @@ priv fn rhk_slot_matches_handheld(
     if marrow.stack_handle_is_empty(sh) {
         return .None
     }
-    let base_match: bool = sh.key.bits == item_hash
+    let is_raw: bool = sh.key.bits == item_hash
+    let base_match: bool = is_raw
         || (folded_base != 0u64 && resource.key_base(sh.key).bits == folded_base)
     if !base_match {
         return .None
     }
-    let sh_meta: u32 = if resource.key_is_valid(sh.key) && resource.key_meta_hash(sh.key) != 0u32 {
+    let sh_meta: u32 = if is_raw {
+        (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    } else if resource.key_is_valid(sh.key) && resource.key_meta_hash(sh.key) != 0u32 {
         resource.key_meta_hash(sh.key)
     } else {
         (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
@@ -2151,6 +2364,14 @@ priv fn rhk_find_player_handheld_slot(
         content.CanonicalKey.new(content.RES_KIND_ITEM, item_hash),
         0u32,
     ) ?? 0u64
+    if hand == RHK_HAND_INVENTORY {
+        if preferred_slot < RHK_PLAYER_TOTAL_SLOTS || preferred_slot == RHK_PLAYER_OFFHAND_SLOT {
+            if rhk_slot_matches_handheld(pid, preferred_slot, item_hash, folded_base, expected_meta) is .Some(sh) {
+                return .Some((preferred_slot, sh))
+            }
+        }
+        return .None
+    }
     let start: u16 = if hand == 1u8 { RHK_PLAYER_OFFHAND_SLOT } else { 0u16 }
     let end: u16 = if hand == 1u8 { RHK_PLAYER_OFFHAND_SLOT + 1u16 } else { RHK_PLAYER_HOTBAR_SLOTS }
     if preferred_slot >= start && preferred_slot < end {
@@ -2194,7 +2415,7 @@ priv fn rhk_update_player_handheld_meta(
     let .Some((slot, sh)) = rhk_find_player_handheld_slot(pid, hand, item_hash, old_meta, preferred_slot) else {
         return .None
     }
-    let next_key: resource.ResourceKey = if resource.key_is_valid(sh.key) {
+    let next_key: resource.ResourceKey = if sh.key.bits != item_hash && resource.key_is_valid(sh.key) {
         resource.key_with_meta(sh.key, new_meta)
     } else {
         sh.key
@@ -2327,16 +2548,7 @@ priv fn rhk_handle_wrench_action(
         if was_iface {
             let _: bool = rhk_rescue_interface_port_at(mut box_val.state.world, ctx.target_dim, ctx.tx, ctx.ty, ctx.tz)
         }
-        while wres.dismantle.disks.len() > 0u64 {
-            let popped: Option<storage.StorageDisk> = try {
-                .Some(wres.dismantle.disks.pop()?)
-            } catch {
-                std.NotFound { .. } => Option<storage.StorageDisk>.None,
-            }
-            if popped is .Some(d) {
-                box_val.state.held_disks.push(move d)
-            }
-        }
+        rhk_stash_break_disks(mut box_val.state, mut wres.dismantle.disks)
         let drop_pos: marrow.Vec3d = marrow.Vec3d {
             x: ctx.tx.to_f64() + 0.5f64
             y: ctx.ty.to_f64() + 0.5f64
@@ -2344,7 +2556,8 @@ priv fn rhk_handle_wrench_action(
         }
         let i: u64 = 0u64
         while i < wres.dismantle.items.len() {
-            let _eid: ai.EntityId = marrow.WorldWrite.drop_item(ctx.target_dim, drop_pos, wres.dismantle.items[i])
+            let meta: u32 = if i < wres.dismantle.item_meta_ids.len() { wres.dismantle.item_meta_ids[i] } else { 0u32 }
+            rhk_drop_preserved_item(ctx.target_dim, drop_pos, wres.dismantle.items[i], meta)
             i += 1u64
         }
         RsWorld.rebuild_network_graph(mut box_val.state.world)
@@ -2450,10 +2663,295 @@ priv fn rhk_update_cached_sync(msg: RsSyncMsg) needs { marrow.Save } {
     }
 }
 
+priv fn rhk_read_keybinds_mask(mods: u8) -> u8 needs { marrow.Input } {
+    let m: u8 = 0u8
+    let no_cmd: bool = (mods & RHK_CMD_MOD_MASK) == 0u8
+    let shift: bool = (mods & marrow.MOD_SHIFT) != 0u8
+    let ctrl: bool = (mods & marrow.MOD_CTRL) != 0u8
+    let no_alt_super: bool = (mods & (marrow.MOD_ALT | marrow.MOD_SUPER)) == 0u8
+    if no_cmd && !shift {
+        if marrow.Input.key_down(RS_KEY_OPEN_WIRELESS_GRID) {
+            m = m | RS_KEY_BIT_WIRELESS_GRID
+        }
+        if marrow.Input.key_down(RS_KEY_OPEN_PORTABLE_GRID) {
+            m = m | RS_KEY_BIT_PORTABLE_GRID
+        }
+        if marrow.Input.key_down(RS_KEY_OPEN_WIRELESS_AUTOCRAFTING_MONITOR) {
+            m = m | RS_KEY_BIT_WIRELESS_MONITOR
+        }
+    }
+    if no_cmd && marrow.Input.key_down(RS_KEY_FOCUS_SEARCH_BAR) {
+        m = m | RS_KEY_BIT_FOCUS_SEARCH
+    }
+    let x_net_down: bool = marrow.Input.key_down(RS_KEY_CLEAR_MATRIX_TO_NETWORK)
+    let x_inv_down: bool = if RS_KEY_CLEAR_MATRIX_TO_INVENTORY == RS_KEY_CLEAR_MATRIX_TO_NETWORK {
+        x_net_down
+    } else {
+        marrow.Input.key_down(RS_KEY_CLEAR_MATRIX_TO_INVENTORY)
+    }
+    if x_net_down || x_inv_down {
+        m = m | RHK_KEY_BIT_X_RAW
+    }
+    if ctrl && !shift && no_alt_super && x_net_down {
+        m = m | RS_KEY_BIT_CLEAR_NET
+    }
+    if ctrl && shift && no_alt_super && x_inv_down {
+        m = m | RS_KEY_BIT_CLEAR_INV
+    }
+    m
+}
+
+priv fn rhk_resolve_local_player_id(st: RsLiveState) -> u32 needs { marrow.WorldRead } {
+    let local: u32 = st.local_session_player_id.to_u32()
+    if local != 0u32 && rhk_host_has_player(local) {
+        return local
+    }
+    let ids: [u32; 256] = [0u32; 256]
+    let n: u32 = marrow.WorldRead.player_list(mut ids)
+    if n > 0u32 { ids[0u64] } else { 0u32 }
+}
+
+priv fn rhk_match_slot_candidate(sh: marrow.StackHandle, cand_hash: u64) -> Option<(u64, u32)> {
+    if cand_hash == 0u64 || marrow.stack_handle_is_empty(sh) {
+        return .None
+    }
+    if sh.key.bits == cand_hash {
+        return .Some((cand_hash, (sh.aux_val & 0xFFFF_FFFFu64).to_u32()))
+    }
+    let folded_base: u64 = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_ITEM, cand_hash),
+        0u32,
+    ) ?? 0u64
+    if folded_base != 0u64 && resource.key_base(sh.key).bits == folded_base {
+        let meta: u32 = if resource.key_meta_hash(sh.key) != 0u32 {
+            resource.key_meta_hash(sh.key)
+        } else {
+            (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+        }
+        return .Some((cand_hash, meta))
+    }
+    .None
+}
+
+priv fn rhk_find_wireless_slot_for_hashes(
+    pid: u32,
+    hashes: [u64; 4],
+    count: u64,
+) -> Option<(u16, u64, u32)> needs { marrow.WorldRead } {
+    // Scan hotbar 0..9, offhand 40, then main inventory 9..35.
+    let order_idx: u16 = 0u16
+    while order_idx <= RHK_PLAYER_TOTAL_SLOTS {
+        let slot: u16 = if order_idx < RHK_PLAYER_HOTBAR_SLOTS {
+            order_idx
+        } else if order_idx == RHK_PLAYER_HOTBAR_SLOTS {
+            RHK_PLAYER_OFFHAND_SLOT
+        } else {
+            order_idx - 1u16
+        }
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot)
+        if !marrow.stack_handle_is_empty(sh) {
+            let hi: u64 = 0u64
+            while hi < count {
+                if rhk_match_slot_candidate(sh, hashes[hi]) is .Some((h, mid)) {
+                    return .Some((slot, h, mid))
+                }
+                hi += 1u64
+            }
+        }
+        order_idx += 1u16
+    }
+    .None
+}
+
+priv fn rhk_open_handheld_keybind(
+    mut box_val: RhkLiveBox,
+    kind: u8,
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if !rhk_ensure_world_hydrated(mut box_val) {
+        return false
+    }
+    let pid: u32 = rhk_resolve_local_player_id(box_val.state)
+    if pid == 0u32 {
+        return false
+    }
+    let hashes: [u64; 4] = [0u64; 4]
+    let count: u64 = 0u64
+    if kind == 0u8 {
+        hashes[0u64] = content.canonical_parse_hash("refinedstorage:creative_wireless_crafting_grid")
+        hashes[1u64] = content.canonical_parse_hash("refinedstorage:wireless_crafting_grid")
+        hashes[2u64] = rs_canonical_item_key(RS_CREATIVE_WIRELESS_GRID).id_hash
+        hashes[3u64] = rs_canonical_item_key(RS_WIRELESS_GRID).id_hash
+        count = 4u64
+    } else if kind == 1u8 {
+        hashes[0u64] = rs_canonical_block_item_key(RS_CREATIVE_PORTABLE_GRID, 0u8).id_hash
+        hashes[1u64] = rs_canonical_block_item_key(RS_PORTABLE_GRID, 0u8).id_hash
+        count = 2u64
+    } else {
+        hashes[0u64] = rs_canonical_item_key(RS_CREATIVE_WIRELESS_AUTOCRAFTING_MONITOR).id_hash
+        hashes[1u64] = rs_canonical_item_key(RS_WIRELESS_AUTOCRAFTING_MONITOR).id_hash
+        count = 2u64
+    }
+    let .Some((slot, item_hash, meta_id)) = rhk_find_wireless_slot_for_hashes(pid, hashes, count) else {
+        return false
+    }
+    let actor: u64 = pid.to_u64()
+    let prev_local_pid: u64 = box_val.state.local_session_player_id
+    if box_val.state.active_screen == RsActiveScreen.None && box_val.state.session_players.len() == 0u64 {
+        box_val.state.local_session_player_id = actor
+    }
+    let hand: u8 = if slot == RHK_PLAYER_OFFHAND_SLOT {
+        1u8
+    } else if slot < RHK_PLAYER_HOTBAR_SLOTS {
+        0u8
+    } else {
+        RHK_HAND_INVENTORY
+    }
+    let (pdim, px, py, pz): (i32, f64, f64, f64) = rhk_event_player_pos(box_val.state)
+    let frame: [u8; 1600] = [0u8; 1600]
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_ACTOR, actor)
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_HASH, item_hash)
+    frame[wire.HF_COMBAT_LOOT_FLAGS] = 0u8
+    wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, pdim)
+    wire.put_u64_le(mut frame, wire.HF_PLAYER_BLOCK_POS, marrow.pack_block_pos(px.to_i32(), py.to_i32(), pz.to_i32()))
+    let (mres, staged_open): (RsHandheldMetaActionResult, Option<RlhStagedHandheldOpen>) =
+        rlh_dispatch_hook_item_action_staged(mut box_val.state, mut frame, meta_id)
+    let effective_meta: u32 = if mres.meta_changed { mres.new_meta_id } else { meta_id }
+    let meta_committed: bool = false
+    if mres.meta_changed {
+        let updated_slot: Option<u16> = rhk_update_player_handheld_meta(
+            pid,
+            hand,
+            item_hash,
+            meta_id,
+            mres.new_meta_id,
+            slot,
+        )
+        meta_committed = updated_slot.is_some()
+        let _: bool = rs_finish_handheld_meta_transition(
+            mut box_val.state.components,
+            meta_id,
+            mres.new_meta_id,
+            meta_committed,
+        )
+        if !meta_committed {
+            box_val.state.local_session_player_id = prev_local_pid
+            return false
+        }
+    }
+    match staged_open {
+        .Some(so) => rlh_commit_staged_handheld_open(mut box_val.state, move so),
+        .None => {},
+    }
+    if mres.base.opened_screen_id != 0u32 {
+        box_val.ui_state.overlay = RsGuiSdkOverlay.None
+        if mres.base.opened_screen_id == RS_SCREEN_PORTABLE_GRID {
+            box_val.active_handheld_pid = pid
+            box_val.active_handheld_hand = hand
+            box_val.active_handheld_item_hash = item_hash
+            box_val.active_handheld_meta_id = effective_meta
+            box_val.active_handheld_is_portable = true
+            box_val.active_handheld_slot = slot
+        } else {
+            box_val.active_handheld_is_portable = false
+            box_val.active_handheld_slot = RHK_NO_PLAYER_SLOT
+        }
+        let _: bool = marrow.WorldWrite.open_screen(
+            pid,
+            mres.base.opened_screen_id.to_u16(),
+            pdim,
+            px.to_i32(),
+            py.to_i32(),
+            pz.to_i32(),
+        )
+    }
+    let opened_or_changed: bool = mres.base.handled
+        && (mres.base.opened_screen_id != 0u32 || meta_committed || mres.base.action_res == RS_ACTION_RES_SUCCESS)
+    if opened_or_changed {
+        box_val.has_world = true
+        box_val.world_status = RhkWorldStatus.Loaded
+        box_val.dirty = true
+        marrow.Save.mark_dirty()
+        rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
+    } else {
+        box_val.state.local_session_player_id = prev_local_pid
+    }
+    opened_or_changed
+}
+
+priv fn rhk_handle_keybind_focus_search(mut box_val: RhkLiveBox) -> bool needs { marrow.Save } {
+    if box_val.ui_state.overlay != RsGuiSdkOverlay.None {
+        return false
+    }
+    let scr: RsActiveScreen = box_val.state.active_screen
+    if scr != RsActiveScreen.Grid
+        && scr != RsActiveScreen.PortableGrid
+        && scr != RsActiveScreen.AutocrafterManager
+    {
+        return false
+    }
+    if scr == RsActiveScreen.Grid {
+        box_val.state.grid_search_mode = match box_val.state.grid_search_mode {
+            .Normal => RsSearchMode.NormalAuto,
+            .NormalAuto => RsSearchMode.Normal,
+            .Synced => RsSearchMode.SyncedAuto,
+            .SyncedAuto => RsSearchMode.Synced,
+        }
+    }
+    let next_seq: u32 = if box_val.state.rlh_focus_search_seq == 0xFFFF_FFFFu32 {
+        1u32
+    } else {
+        box_val.state.rlh_focus_search_seq + 1u32
+    }
+    box_val.state.rlh_focus_search_seq = next_seq
+    marrow.Save.cfg_set(RS_CFG_FOCUS_SEARCH, "${next_seq}")
+    box_val.dirty = true
+    marrow.Save.mark_dirty()
+    true
+}
+
+priv fn rhk_handle_keybind_clear_grid(
+    mut box_val: RhkLiveBox,
+    network_first: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    if box_val.ui_state.overlay != RsGuiSdkOverlay.None || box_val.state.active_screen != RsActiveScreen.Grid {
+        return false
+    }
+    if box_val.state.grid_kind != RsGridKind.Crafting && box_val.state.grid_kind != RsGridKind.Pattern {
+        return false
+    }
+    let pid: u32 = box_val.state.local_session_player_id.to_u32()
+    let has_player: bool = rhk_host_has_player(pid)
+    let pulled_inv: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
+    let pulled_raw: [marrow.StackHandle; 36] = [marrow.stack_handle_empty(); 36]
+    if has_player {
+        rhk_pull_player_inv(pid, mut box_val.state, mut pulled_inv, mut pulled_raw)
+        rs_sync_active_session_from_player_inv(mut box_val.state)
+    }
+    let ok: bool = if network_first {
+        rs_clear_active_grid(mut box_val.state)
+    } else {
+        rs_clear_active_grid_to_inventory(mut box_val.state)
+    }
+    let synced: bool = if has_player {
+        rhk_push_player_inv_deltas(pid, mut box_val.state, pulled_inv, pulled_raw)
+    } else {
+        false
+    }
+    if ok || synced {
+        box_val.dirty = true
+        marrow.Save.mark_dirty()
+        rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
+    }
+    ok || synced
+}
+
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_CLIENT_TICK`.
 /// Drains `RS_CHANNEL_SYNC`, dismisses an open RS2 screen on `KEY_ESCAPE` rising edge
-/// (calling `marrow.WorldWrite.close_screen`), and caches the newest 24-byte `RsSyncMsg`
-/// under `RS_SAVE_KEY_CLIENT_SYNC`.
+/// (calling `marrow.WorldWrite.close_screen`), polls all 6 Refined Storage keybinds on
+/// rising edges (`open_wireless_grid`, `open_portable_grid`, `open_wireless_autocrafting_monitor`,
+/// `focus_search_bar`, `clear_crafting_grid_matrix_to_network`, and
+/// `clear_crafting_grid_matrix_to_inventory`) with zero heap allocations when idle, and caches
+/// the newest 24-byte `RsSyncMsg` under `RS_SAVE_KEY_CLIENT_SYNC`.
 pub fn on_client_tick() -> bool needs {
     marrow.Core,
     marrow.Input,
@@ -2463,8 +2961,9 @@ pub fn on_client_tick() -> bool needs {
     marrow.Save,
 } {
     let _tick: u64 = marrow.Core.tick()
-    let _mods: u8 = marrow.Input.mods_mask()
+    let mods: u8 = marrow.Input.mods_mask()
     let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let keys_mask: u8 = rhk_read_keybinds_mask(mods)
     let ch: u64 = marrow.channel_hash(RS_CHANNEL_SYNC)
     let buf: [u8; 24] = [0u8; 24]
     let latest: [u8; 24] = [0u8; 24]
@@ -2492,21 +2991,50 @@ pub fn on_client_tick() -> bool needs {
         let _: bool = marrow.Save.save_blob(RS_SAVE_KEY_CLIENT_SYNC, latest)
         changed = true
     }
-    let cfg: str = marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "0")
-    if esc_down || (cfg.len() > 0u64 && cfg != "0") {
-        match rhk_try_claim_existing() {
-            .Ready { handle, persisted, slot } => {
-                let box_val: RhkLiveBox = move slot
-                let esc_pressed: bool = esc_down && !box_val.prev_esc_down
-                box_val.prev_esc_down = esc_down
-                if esc_pressed && rhk_close_active_screen(mut box_val) {
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            if !esc_down && keys_mask == 0u8 && !box_val.prev_esc_down && box_val.state.rlh_prev_keys_mask == 0u8 {
+                rhk_release_live_box(handle, persisted, move box_val)
+                return changed
+            }
+            let esc_pressed: bool = esc_down && !box_val.prev_esc_down
+            let prev_mask: u8 = box_val.state.rlh_prev_keys_mask
+            let pressed: u8 = keys_mask & (0xFFu8 ^ prev_mask)
+            if (prev_mask & RHK_KEY_BIT_X_RAW) != 0u8 {
+                pressed = pressed & (0xFFu8 ^ (RS_KEY_BIT_CLEAR_NET | RS_KEY_BIT_CLEAR_INV))
+            }
+            box_val.prev_esc_down = esc_down
+            box_val.state.rlh_prev_keys_mask = keys_mask
+            if esc_pressed {
+                if rhk_close_active_screen(mut box_val) {
                     changed = true
                 }
-                rhk_release_live_box(handle, persisted, move box_val)
+            } else if (pressed & (0xFFu8 ^ RHK_KEY_BIT_X_RAW)) != 0u8 {
+                let rs_open: bool = rs_gui_sdk_active_screen_id(box_val.state, box_val.ui_state) != 0u16
+                if rs_open {
+                    if (pressed & RS_KEY_BIT_FOCUS_SEARCH) != 0u8 && rhk_handle_keybind_focus_search(mut box_val) {
+                        changed = true
+                    }
+                    if (pressed & RS_KEY_BIT_CLEAR_NET) != 0u8 && rhk_handle_keybind_clear_grid(mut box_val, true) {
+                        changed = true
+                    } else if (pressed & RS_KEY_BIT_CLEAR_INV) != 0u8 && rhk_handle_keybind_clear_grid(mut box_val, false) {
+                        changed = true
+                    }
+                } else if !marrow.Core.gui_screen_open() {
+                    if (pressed & RS_KEY_BIT_WIRELESS_GRID) != 0u8 && rhk_open_handheld_keybind(mut box_val, 0u8) {
+                        changed = true
+                    } else if (pressed & RS_KEY_BIT_PORTABLE_GRID) != 0u8 && rhk_open_handheld_keybind(mut box_val, 1u8) {
+                        changed = true
+                    } else if (pressed & RS_KEY_BIT_WIRELESS_MONITOR) != 0u8 && rhk_open_handheld_keybind(mut box_val, 2u8) {
+                        changed = true
+                    }
+                }
             }
-            .Busy => {}
-            .Missing => {}
+            rhk_release_live_box(handle, persisted, move box_val)
         }
+        .Busy => {}
+        .Missing => {}
     }
     changed
 }
@@ -2564,48 +3092,156 @@ priv fn rhk_host_has_player(player_id: u32) -> bool needs { marrow.WorldRead } {
     false
 }
 
-priv fn rhk_stack_handle_to_resource(sh: marrow.StackHandle) -> resource.ResourceStack {
-    if marrow.stack_handle_is_empty(sh) {
-        return resource.stack_empty()
+priv fn rhk_is_raw_host_hash(meta: RsGridMetaTable, sh: marrow.StackHandle) -> bool {
+    let bits: u64 = sh.key.bits
+    if bits == 0u64 {
+        return false
     }
-    let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
-    if resource.key_is_valid(sh.key) {
-        let meta: u32 = if resource.key_meta_hash(sh.key) != 0u32 {
-            resource.key_meta_hash(sh.key)
-        } else {
-            aux_meta
-        }
-        return resource.stack_new(resource.key_with_meta(sh.key, meta), sh.amount)
+    // Live Minecraft player inventory slots hold items; any non-zero top nibble (1..15) is a raw
+    // 64-bit xxh64 hash whose high nibble happened to be non-zero, not a Fluid/Chemical ResourceKey.
+    if resource.key_kind_raw(sh.key) != 0u8 {
+        return true
     }
-    // Fold raw 64-bit canonical hashes whose top nibble exceeds KIND_COUNT so occupancy is
-    // tracked inside `resource.Inventory` without overwriting untouched host slots on push.
-    let ck: content.CanonicalKey = content.CanonicalKey { kind: content.RES_KIND_ITEM, id_hash: sh.key.bits }
-    match content.canonical_to_resource_key_bits(ck, aux_meta) {
-        .Some(bits) => resource.stack_new(resource.key_from_bits(bits), sh.amount),
-        .None => resource.stack_empty(),
+    let low32: u32 = resource.key_meta_hash(sh.key)
+    let aux32: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if low32 != aux32 {
+        return true
     }
+    RsGridMetaTable.resolve_key_by_hash(meta, bits).is_some()
 }
 
-priv fn rhk_resource_to_stack_handle(stack: resource.ResourceStack) -> marrow.StackHandle {
+priv fn rhk_known_rs_full_id_for_hash(id_hash: u64) -> str {
+    if rs_block_from_hash(id_hash) is .Some((bid, col)) {
+        let path: str = rs_block_path(bid, col)
+        if path.len() > 0u64 {
+            return "refinedstorage:${path}"
+        }
+    }
+    let id: u32 = RS_ITEM_DISK_1K
+    while id <= RS_HOLLOW_COVER {
+        let path: str = rs_item_path(id)
+        if path.len() > 0u64 && content.id_hash(RS_MOD_ID, path) == id_hash {
+            return "refinedstorage:${path}"
+        }
+        id += 1u32
+    }
+    ""
+}
+
+priv fn rhk_register_raw_item_meta(mut meta: RsGridMetaTable, raw_hash: u64) {
+    if raw_hash == 0u64 || RsGridMetaTable.resolve_key_by_hash(meta, raw_hash).is_some() {
+        return
+    }
+    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, raw_hash)
+    let .Some(base_bits) = content.canonical_to_resource_key_bits(ck, 0u32) else {
+        return
+    }
+    if RsGridMetaTable.resolve_key_by_bits(meta, base_bits).is_some() {
+        return
+    }
+    let full_id: str = rhk_known_rs_full_id_for_hash(raw_hash)
+    let no_tags: [str; 0] = []
+    let _: u32 = RsGridMetaTable.upsert(mut meta, ck, full_id, "", "", no_tags, "")
+}
+
+priv fn rhk_stack_handle_to_slot(sh: marrow.StackHandle, is_raw: bool) -> storage.SlotStack {
+    if marrow.stack_handle_is_empty(sh) {
+        return storage.SlotStack.empty()
+    }
+    let cnt: i32 = if sh.amount > RHK_I32_MAX_I64 { RHK_I32_MAX_I64.to_i32() } else { sh.amount.to_i32() }
+    let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let meta_id: u32 = if is_raw {
+        aux_meta
+    } else if resource.key_meta_hash(sh.key) != 0u32 {
+        resource.key_meta_hash(sh.key)
+    } else {
+        aux_meta
+    }
+    storage.SlotStack.new(sh.key.bits, cnt, 64i32, meta_id)
+}
+
+priv fn rhk_stack_handle_to_resource(
+    mut meta: RsGridMetaTable,
+    sh: marrow.StackHandle,
+) -> (resource.ResourceStack, storage.SlotStack) {
+    if marrow.stack_handle_is_empty(sh) {
+        return (resource.stack_empty(), storage.SlotStack.empty())
+    }
+    let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if rhk_is_raw_host_hash(meta, sh) {
+        let raw_h: u64 = sh.key.bits
+        // Record the lossless 64-bit hash in grid.meta so GUI views and write-back unfold the
+        // valid ResourceKey bridge back to raw_h with meta_id = aux_meta (zero bogus glint).
+        rhk_register_raw_item_meta(mut meta, raw_h)
+        let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, raw_h)
+        let bridge: resource.ResourceStack = match content.canonical_to_resource_key_bits(ck, aux_meta) {
+            .Some(bits) => resource.stack_new(resource.key_from_bits(bits), sh.amount),
+            .None => resource.stack_empty(),
+        }
+        return (bridge, rhk_stack_handle_to_slot(sh, true))
+    }
+    let meta_id: u32 = if resource.key_meta_hash(sh.key) != 0u32 {
+        resource.key_meta_hash(sh.key)
+    } else {
+        aux_meta
+    }
+    (
+        resource.stack_new(resource.key_with_meta(sh.key, meta_id), sh.amount),
+        rhk_stack_handle_to_slot(sh, false),
+    )
+}
+
+priv fn rhk_resource_to_stack_handle(meta: RsGridMetaTable, stack: resource.ResourceStack) -> marrow.StackHandle {
     if resource.stack_is_empty(stack) {
         return marrow.stack_handle_empty()
     }
+    if resource.key_kind_raw(stack.key) == 0u8 {
+        let meta_id: u32 = resource.key_meta_hash(stack.key)
+        if RsGridMetaTable.resolve_key_by_bits(meta, stack.key.bits) is .Some(ck) {
+            if ck.id_hash != 0u64 {
+                return marrow.StackHandle {
+                    key: resource.key_from_bits(ck.id_hash)
+                    amount: stack.amount
+                    aux_val: meta_id.to_u64()
+                }
+            }
+        }
+        return marrow.StackHandle {
+            key: stack.key
+            amount: stack.amount
+            aux_val: meta_id.to_u64()
+        }
+    }
+    // Never copy raw 64-bit hash low bits into aux_val as a fabricated meta_id.
     marrow.StackHandle {
         key: stack.key
         amount: stack.amount
-        aux_val: resource.key_meta_hash(stack.key).to_u64()
+        aux_val: 0u64
     }
 }
 
-priv fn rhk_slot_to_stack_handle(slot: storage.SlotStack) -> marrow.StackHandle {
+priv fn rhk_slot_to_stack_handle(meta: RsGridMetaTable, slot: storage.SlotStack) -> marrow.StackHandle {
     if storage.SlotStack.is_empty(slot) {
         return marrow.stack_handle_empty()
     }
     let raw: resource.ResourceKey = resource.key_from_bits(slot.item_hash)
-    let rk: resource.ResourceKey = if slot.meta_id != 0u32
-        && resource.key_is_valid(raw)
-        && resource.key_meta_hash(raw) == 0u32
-    {
+    if RsGridMetaTable.resolve_key_by_hash(meta, slot.item_hash).is_some() || resource.key_kind_raw(raw) != 0u8 {
+        return marrow.StackHandle {
+            key: raw
+            amount: slot.count.to_i64()
+            aux_val: slot.meta_id.to_u64()
+        }
+    }
+    if RsGridMetaTable.resolve_key_by_bits(meta, slot.item_hash) is .Some(ck) {
+        if ck.id_hash != 0u64 {
+            return marrow.StackHandle {
+                key: resource.key_from_bits(ck.id_hash)
+                amount: slot.count.to_i64()
+                aux_val: slot.meta_id.to_u64()
+            }
+        }
+    }
+    let rk: resource.ResourceKey = if slot.meta_id != 0u32 && resource.key_meta_hash(raw) == 0u32 {
         resource.key_with_meta(raw, slot.meta_id)
     } else {
         raw
@@ -2629,34 +3265,57 @@ priv fn rhk_get_active_carried(st: RsLiveState) -> storage.SlotStack {
 
 priv fn rhk_pull_player_inv(
     player_id: u32,
-    mut inv: resource.Inventory,
+    mut st: RsLiveState,
     mut snap: [resource.ResourceStack; 36],
+    mut raw_snap: [marrow.StackHandle; 36],
 ) needs { marrow.WorldRead } {
     let i: u64 = 0u64
     let count: u64 = RS_PLAYER_INV_SLOTS.to_u64()
     while i < count {
         let mc_slot: u16 = rhk_inv_to_player_slot(i.to_u16())
         let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, mc_slot)
-        resource.Inventory.set(mut inv, i, rhk_stack_handle_to_resource(sh))
-        snap[i] = resource.Inventory.get(inv, i)
+        raw_snap[i] = sh
+        let (res_stack, slot_stack): (resource.ResourceStack, storage.SlotStack) =
+            rhk_stack_handle_to_resource(mut st.grid.meta, sh)
+        resource.Inventory.set(mut st.player_inv, i, res_stack)
+        snap[i] = resource.Inventory.get(st.player_inv, i)
+        st.player_inv_slots[i] = slot_stack
         i += 1u64
     }
+    st.player_inv_slots_valid = true
 }
 
 priv fn rhk_push_player_inv_deltas(
     player_id: u32,
-    inv: resource.Inventory,
+    mut st: RsLiveState,
     snap: [resource.ResourceStack; 36],
+    raw_snap: [marrow.StackHandle; 36],
 ) -> bool needs { marrow.WorldWrite } {
     let pushed: bool = false
     let i: u64 = 0u64
     let count: u64 = RS_PLAYER_INV_SLOTS.to_u64()
     while i < count {
-        let after: resource.ResourceStack = resource.Inventory.get(inv, i)
+        let after: resource.ResourceStack = resource.Inventory.get(st.player_inv, i)
         let before: resource.ResourceStack = snap[i]
         if after.key.bits != before.key.bits || after.amount != before.amount {
             let mc_slot: u16 = rhk_inv_to_player_slot(i.to_u16())
-            if marrow.WorldWrite.set_player_slot(player_id, mc_slot, rhk_resource_to_stack_handle(after)) {
+            let out_sh: marrow.StackHandle = if resource.stack_is_empty(after) {
+                marrow.stack_handle_empty()
+            } else if !resource.stack_is_empty(before)
+                && after.key.bits == before.key.bits
+                && !marrow.stack_handle_is_empty(raw_snap[i])
+            {
+                marrow.StackHandle {
+                    key: raw_snap[i].key
+                    amount: after.amount
+                    aux_val: raw_snap[i].aux_val
+                }
+            } else {
+                rhk_resource_to_stack_handle(st.grid.meta, after)
+            }
+            if marrow.WorldWrite.set_player_slot(player_id, mc_slot, out_sh) {
+                let is_raw: bool = rhk_is_raw_host_hash(st.grid.meta, out_sh)
+                st.player_inv_slots[i] = rhk_stack_handle_to_slot(out_sh, is_raw)
                 pushed = true
             }
         }
@@ -2742,9 +3401,10 @@ pub fn on_hud_2d() -> bool needs {
             let pid: u32 = box_val.state.local_session_player_id.to_u32()
             let has_player: bool = rhk_host_has_player(pid)
             let pulled_inv: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
+            let pulled_raw: [marrow.StackHandle; 36] = [marrow.stack_handle_empty(); 36]
             let before_carried: storage.SlotStack = storage.SlotStack.empty()
             if has_player {
-                rhk_pull_player_inv(pid, mut box_val.state.player_inv, mut pulled_inv)
+                rhk_pull_player_inv(pid, mut box_val.state, mut pulled_inv, mut pulled_raw)
                 rs_sync_active_session_from_player_inv(mut box_val.state)
                 before_carried = rhk_get_active_carried(box_val.state)
             }
@@ -2757,12 +3417,12 @@ pub fn on_hud_2d() -> bool needs {
             let closed_now: bool = box_val.ui_state.pending_close_screen || (was_open && !now_open)
             let synced_write: bool = false
             if has_player {
-                if rhk_push_player_inv_deltas(pid, box_val.state.player_inv, pulled_inv) {
+                if rhk_push_player_inv_deltas(pid, mut box_val.state, pulled_inv, pulled_raw) {
                     synced_write = true
                 }
                 let after_carried: storage.SlotStack = rhk_get_active_carried(box_val.state)
                 if after_carried != before_carried {
-                    if marrow.WorldWrite.set_carried(pid, rhk_slot_to_stack_handle(after_carried)) {
+                    if marrow.WorldWrite.set_carried(pid, rhk_slot_to_stack_handle(box_val.state.grid.meta, after_carried)) {
                         synced_write = true
                     }
                 }
@@ -2843,8 +3503,9 @@ pub fn on_net_c2s() -> u32 needs {
                 let pid: u32 = box_val.state.local_session_player_id.to_u32()
                 let has_player: bool = rhk_host_has_player(pid)
                 let pulled_inv: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
+                let pulled_raw: [marrow.StackHandle; 36] = [marrow.stack_handle_empty(); 36]
                 if has_player {
-                    rhk_pull_player_inv(pid, mut box_val.state.player_inv, mut pulled_inv)
+                    rhk_pull_player_inv(pid, mut box_val.state, mut pulled_inv, mut pulled_raw)
                     rs_sync_active_session_from_player_inv(mut box_val.state)
                 }
                 let (pdim, px, py, pz): (i32, f64, f64, f64) = rhk_event_player_pos(box_val.state)
@@ -2877,7 +3538,7 @@ pub fn on_net_c2s() -> u32 needs {
                 }
                 accepted += rs_drain_jei_c2s_channels(mut box_val.state, pdim, px, py, pz)
                 if has_player {
-                    let _: bool = rhk_push_player_inv_deltas(pid, box_val.state.player_inv, pulled_inv)
+                    let _: bool = rhk_push_player_inv_deltas(pid, mut box_val.state, pulled_inv, pulled_raw)
                 }
             }
             if accepted > 0u32 {
@@ -3013,7 +3674,8 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
                     was_iface = true
                 }
             }
-            let res: RsBlockBreakResult = rs_hooks_block_break(mut box_val.state, dim, x, y, z)
+            let is_creative: bool = live.hook_id != 0u16 && (live.flags & RHK_EV_FLAG_CREATIVE) != 0u32
+            let res: RsBlockBreakResult = rhk_block_break_impl(mut box_val.state, dim, x, y, z, !is_creative)
             if res.broken {
                 if was_iface {
                     let _: bool = rhk_rescue_interface_port_at(mut box_val.state.world, dim, x, y, z)
