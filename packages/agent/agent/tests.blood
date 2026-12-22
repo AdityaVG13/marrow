@@ -74,14 +74,6 @@ priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     if d < 0.0f64 { (0.0f64 - d) <= eps } else { d <= eps }
 }
 
-priv fn close_sock_ok(move fd: std.os.Fd) -> bool needs { std.sys.Net } {
-    try {
-        std.sys.Net.close(move fd)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
 
 priv fn test_temp_dir(leaf: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let base: str = std.sys.temp_dir()
@@ -122,51 +114,275 @@ priv fn mock_gl_no_context() -> std.sync.Shared<std.sync.Mutex<gl_api.MockGlStat
     s
 }
 
-priv fn tcp_exchange(
+priv fn dispatch_http_local(
     mut srv: AgentServer,
     mut frame: wire.HostFrame,
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
-    req: [u8],
-) -> Vec<u8> needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs, std.sys.Net } {
-    let fd: std.os.Fd = try {
-        std.sys.Net.connect(0x7f000001u32, srv.port.to_u16(), .None)?
-    } catch {
-        std.sys.IoError { .. } => return Vec.new<u8>(),
+    client_id: i32,
+    raw_req: [u8],
+) -> Option<Vec<u8>> needs { gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+    match dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, client_id, raw_req) {
+        .Some(b) => .Some(std.bytes.Bytes.into_vec(move b)),
+        .None => .None,
     }
-    let sent_ok: bool = try {
-        std.sys.Net.send(fd, req)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
+}
+
+// Pure in-memory IPC test service double (zero `sys.SysC` FFI; BLK-001).
+// Production `start_server` / `stop_server` / `poll_once` share the exact same
+// `generate_agent_token`, `encode_control_json`, `prepare_control_write`,
+// `finalize_started_server`, `reset_server_stopped`, `prepare_poll_tick`,
+// `drain_next_wait`, and `dispatch_polled_request` helpers in `lib.blood`.
+// Live C11 loopback IPC is exercised in `packages/engine/sys`, and live
+// `start_server` / `control.json` / `poll_once` / `stop_server` runs in
+// `packages/runtime/tests.blood` (`headless_lifecycle_clot_rings_bcfg_and_agent`).
+priv service MockIpc {
+    fn listen(port_hint: u32) -> i32
+    fn poll_req(mut cid_out: [u8], mut req_out: [u8]) -> i32
+    fn send_resp(client_id: i32, resp: [u8]) -> i32
+    fn close()
+    fn pid() -> u64
+    fn write_file_private(path: [u8], data: [u8]) -> i32
+}
+
+priv fn start_server_with_ipc(
+    game_dir: str,
+    mc_ver: str,
+    port_hint: u32,
+) -> AgentServer needs { MockIpc, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let .Some(token) = generate_agent_token() else {
+        return new_offline(game_dir, mc_ver, "", 0u32)
     }
-    if !sent_ok {
-        let _c: bool = close_sock_ok(move fd)
-        return Vec.new<u8>()
+    let bound: i32 = MockIpc.listen(port_hint)
+    if bound <= 0i32 && port_hint != 0u32 {
+        bound = MockIpc.listen(0u32)
     }
-    let tries: u32 = 0u32
-    while tries < 200u32 {
-        let n: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
-        if n > 0u32 {
+    if bound <= 0i32 || bound > 65535i32 {
+        MockIpc.close()
+        return new_offline(game_dir, mc_ver, "", 0u32)
+    }
+    let port: u32 = bound.to_u32()
+    let pid_u64: u64 = MockIpc.pid()
+    let body: std.bytes.Bytes = encode_control_json(pid_u64, port, token, mc_ver, std.sys.Clock.now())
+    let dir: str = marrow_dir_path(game_dir)
+    let path: str = control_json_path(game_dir)
+    if !prepare_control_write(dir, path) {
+        MockIpc.close()
+        return new_offline(game_dir, mc_ver, "", 0u32)
+    }
+    let path_bytes: [u8] = path
+    if MockIpc.write_file_private(path_bytes, body.view_of()) != 0i32 {
+        MockIpc.close()
+        return new_offline(game_dir, mc_ver, "", 0u32)
+    }
+    finalize_started_server(game_dir, mc_ver, token, port, pid_u64)
+}
+
+priv fn stop_server_with_ipc(mut srv: AgentServer) needs { MockIpc, std.sys.Fs } {
+    if srv.ready {
+        MockIpc.close()
+    }
+    reset_server_stopped(mut srv)
+}
+
+priv fn poll_once_with_ipc(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    mut gpu_ctx: gpu.GpuPipeline,
+) -> u32 needs { MockIpc, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+    if !prepare_poll_tick(mut srv, mut frame) {
+        return 0u32
+    }
+    if srv.active_wait_count > 0u32 {
+        let now_ns: u64 = std.sys.Clock.now()
+        let cur_frame: u64 = wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX)
+        let idx: u64 = 0u64
+        while idx < srv.waits.len() {
+            match drain_next_wait(mut srv, idx, frame, ui_ctx, cur_frame, now_ns) {
+                .Some((next_idx, cid, resp)) => {
+                    let _sent: i32 = MockIpc.send_resp(cid, resp.view_of())
+                    idx = next_idx
+                },
+                .None => break,
+            }
+        }
+    }
+    let handled: u32 = 0u32
+    while handled < MAX_POLLS_PER_FRAME {
+        let got: i32 = MockIpc.poll_req(mut srv.cid_buf, mut srv.req_buf.view_of_mut())
+        if got <= 0i32 {
             break
         }
-        std.sys.Clock.sleep(std.time.millis(1i64))
-        tries += 1u32
+        let (client_id, resp_opt) = dispatch_polled_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, got)
+        match resp_opt {
+            .Some(resp) => {
+                let _sent: i32 = MockIpc.send_resp(client_id, resp.view_of())
+            },
+            .None => (),
+        }
+        handled += 1u32
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let reading: bool = true
-    while reading {
-        let got: u64 = try {
-            std.sys.Net.recv_upto(fd, mut out, 4096u64)?
+    handled
+}
+priv struct MockIpcState {
+    priv listening: bool,
+    priv ephemeral_port: i32,
+    priv pid: u64,
+    priv listen_calls: Vec<u32>,
+    priv close_count: u32,
+    priv rx_cids: Vec<i32>,
+    priv rx_reqs: Vec<Vec<u8>>,
+    priv rx_head: u64,
+    priv tx_cids: Vec<i32>,
+    priv tx_resps: Vec<Vec<u8>>,
+    priv tx_taken: Vec<bool>,
+}
+
+priv fn mock_ipc_new(ephemeral_port: i32, pid: u64) -> std.sync.Shared<std.sync.Mutex<MockIpcState>> {
+    std.sync.Shared.new_mutex<MockIpcState>(MockIpcState {
+        listening: false,
+        ephemeral_port: ephemeral_port,
+        pid: pid,
+        listen_calls: Vec.new<u32>(),
+        close_count: 0u32,
+        rx_cids: Vec.new<i32>(),
+        rx_reqs: Vec.new<Vec<u8>>(),
+        rx_head: 0u64,
+        tx_cids: Vec.new<i32>(),
+        tx_resps: Vec.new<Vec<u8>>(),
+        tx_taken: Vec.new<bool>(),
+    })
+}
+
+priv fn mock_ipc_close(move s: std.sync.Shared<std.sync.Mutex<MockIpcState>>) {
+    std.sync.Shared.release_mutex<MockIpcState>(move s)
+}
+
+priv fn mock_ipc_enqueue(s: std.sync.Shared<std.sync.Mutex<MockIpcState>>, client_id: i32, req: [u8]) {
+    let copy: Vec<u8> = Vec.with_capacity<u8>(req.len())
+    let i: u64 = 0u64
+    while i < req.len() {
+        copy.push(req[i])
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<MockIpcState, ()>(s, |mut st: MockIpcState| {
+        st.rx_cids.push(client_id)
+        st.rx_reqs.push(copy.clone())
+    })
+}
+
+priv fn mock_ipc_take_resp(s: std.sync.Shared<std.sync.Mutex<MockIpcState>>, client_id: i32) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<MockIpcState, Option<Vec<u8>>>(s, |mut st: MockIpcState| -> Option<Vec<u8>> {
+        let i: u64 = 0u64
+        while i < st.tx_cids.len() {
+            if !st.tx_taken[i] && st.tx_cids[i] == client_id {
+                st.tx_taken[i] = true
+                return .Some(st.tx_resps[i].clone())
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+priv fn mock_ipc_exchange(
+    s: std.sync.Shared<std.sync.Mutex<MockIpcState>>,
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    mut gpu_ctx: gpu.GpuPipeline,
+    client_id: i32,
+    req: [u8],
+) -> Vec<u8> needs { MockIpc, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+    mock_ipc_enqueue(s, client_id, req)
+    let _n: u32 = poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+    match mock_ipc_take_resp(s, client_id) {
+        .Some(resp) => resp,
+        .None => Vec.new<u8>(),
+    }
+}
+
+priv layer MockIpcBackend(s: std.sync.Shared<std.sync.Mutex<MockIpcState>>): MockIpc needs { std.sys.Fs } {
+    fn listen(port_hint: u32) -> i32 {
+        std.sync.Shared.with_mutex<MockIpcState, i32>(s, |mut st: MockIpcState| -> i32 {
+            st.listen_calls.push(port_hint)
+            if port_hint > 65535u32 {
+                return -1i32
+            }
+            st.listening = true
+            if port_hint == 0u32 { st.ephemeral_port } else { port_hint.to_i32() }
+        })
+    }
+
+    fn poll_req(mut cid_out: [u8], mut req_out: [u8]) -> i32 {
+        let next: Option<(i32, Vec<u8>)> = std.sync.Shared.with_mutex<MockIpcState, Option<(i32, Vec<u8>)>>(
+            s,
+            |mut st: MockIpcState| -> Option<(i32, Vec<u8>)> {
+                if !st.listening || st.rx_head >= st.rx_cids.len() {
+                    return .None
+                }
+                let idx: u64 = st.rx_head
+                st.rx_head = idx + 1u64
+                .Some((st.rx_cids[idx], st.rx_reqs[idx].clone()))
+            },
+        )
+        let .Some((cid, req)) = next else {
+            return 0i32
+        }
+        if cid_out.len() < 4u64 || req_out.len() < req.len() {
+            return -1i32
+        }
+        cid_out[0u64] = (cid & 0xFFi32).to_u8()
+        cid_out[1u64] = ((cid >> 8i32) & 0xFFi32).to_u8()
+        cid_out[2u64] = ((cid >> 16i32) & 0xFFi32).to_u8()
+        cid_out[3u64] = ((cid >> 24i32) & 0xFFi32).to_u8()
+        let i: u64 = 0u64
+        while i < req.len() {
+            req_out[i] = req[i]
+            i += 1u64
+        }
+        req.len().to_i32()
+    }
+
+    fn send_resp(client_id: i32, resp: [u8]) -> i32 {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(resp.len())
+        let i: u64 = 0u64
+        while i < resp.len() {
+            copy.push(resp[i])
+            i += 1u64
+        }
+        let n: i32 = resp.len().to_i32()
+        std.sync.Shared.with_mutex<MockIpcState, ()>(s, |mut st: MockIpcState| {
+            st.tx_cids.push(client_id)
+            st.tx_resps.push(copy.clone())
+            st.tx_taken.push(false)
+        })
+        n
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<MockIpcState, ()>(s, |mut st: MockIpcState| {
+            st.listening = false
+            st.close_count += 1u32
+        })
+    }
+
+    fn pid() -> u64 {
+        std.sync.Shared.with_mutex<MockIpcState, u64>(s, |mut st: MockIpcState| -> u64 {
+            st.pid
+        })
+    }
+
+    fn write_file_private(path: [u8], data: [u8]) -> i32 {
+        let p: str = std.text.from_utf8_lossy(path)
+        try {
+            std.sys.Fs.write_atomic(p, data)?
+            0i32
         } catch {
-            std.sys.IoError { .. } => 0u64,
-        }
-        if got == 0u64 {
-            reading = false
+            std.sys.IoError { .. } => -1i32,
         }
     }
-    assert close_sock_ok(move fd)
-    std.bytes.Bytes.into_vec(move out)
 }
 
 test "check_auth_headers enforces host, csrf headers, and constant-time bearer token" {
@@ -304,7 +520,7 @@ test "record_mod_trap 3-in-60 sliding window, boundary, frame-0, and clear" {
 test "record_log ring wrap past 512 and JSON escaping" {
     let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
     defer gl_api.mock_gl_close(move gl_s)
-    provide { sys.SysC, gl_api.MockGlDispatch(gl_s), std.sys.SystemClock, std.sys.SystemFs } {
+    provide { gl_api.MockGlDispatch(gl_s), std.sys.SystemClock, std.sys.SystemFs } {
         let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 40001u32)
         let i: u64 = 0u64
         while i < 600u64 {
@@ -325,7 +541,7 @@ test "record_log ring wrap past 512 and JSON escaping" {
 
         // Full ring starts at seq 90 (601 - 512 + 1 = 90).
         let req_all: Vec<u8> = make_req("GET", "/logs", 40001u32, TEST_TOKEN, "", "")
-        let .Some(resp_all) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, req_all.view_of()) else {
+        let .Some(resp_all) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, req_all.view_of()) else {
             assert false
             return
         }
@@ -350,7 +566,7 @@ test "record_log ring wrap past 512 and JSON escaping" {
 
         // `?since=600` returns only 600 and 601.
         let req_since: Vec<u8> = make_req("GET", "/logs?since=600", 40001u32, TEST_TOKEN, "", "")
-        let .Some(resp_since) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, req_since.view_of()) else {
+        let .Some(resp_since) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, req_since.view_of()) else {
             assert false
             return
         }
@@ -369,7 +585,7 @@ test "record_log ring wrap past 512 and JSON escaping" {
 
         // Bad query parameter returns 400.
         let req_bad: Vec<u8> = make_req("GET", "/logs?since=abc", 40001u32, TEST_TOKEN, "", "")
-        let .Some(resp_bad) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, req_bad.view_of()) else {
+        let .Some(resp_bad) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, req_bad.view_of()) else {
             assert false
             return
         }
@@ -411,15 +627,45 @@ test "query, region, and key name parsing" {
     assert parse_key_name("F13") is .None
 }
 
+test "region_to_gl_rect converts top-left PNG crop to OpenGL bottom-left" {
+    // Top-left vitals HUD crop on 1280x720 maps to gl_y = 720 - (0 + 64) = 656.
+    let .Some((px, py, pw, ph)) = parse_region_param("0,0,340,64") else {
+        assert false
+        return
+    }
+    assert region_to_gl_rect(px, py, pw, ph, 1280i32, 720i32) == .Some((0i32, 656i32, 340i32, 64i32))
+    // Bottom-left crop on 1280x720 maps to gl_y = 0.
+    assert region_to_gl_rect(0i32, 656i32, 340i32, 64i32, 1280i32, 720i32) == .Some((0i32, 0i32, 340i32, 64i32))
+    // Full framebuffer and interior crop.
+    assert region_to_gl_rect(0i32, 0i32, 1280i32, 720i32, 1280i32, 720i32) == .Some((0i32, 0i32, 1280i32, 720i32))
+    assert region_to_gl_rect(120i32, 200i32, 300i32, 150i32, 1280i32, 720i32) == .Some((120i32, 370i32, 300i32, 150i32))
+    // Exact 1x1 corners.
+    assert region_to_gl_rect(0i32, 0i32, 1i32, 1i32, 1280i32, 720i32) == .Some((0i32, 719i32, 1i32, 1i32))
+    assert region_to_gl_rect(1279i32, 719i32, 1i32, 1i32, 1280i32, 720i32) == .Some((1279i32, 0i32, 1i32, 1i32))
+    // Out-of-bounds, negative, zero-size, empty framebuffer, and i32 overflow rejected.
+    assert region_to_gl_rect(0i32, 657i32, 340i32, 64i32, 1280i32, 720i32) is .None
+    assert region_to_gl_rect(941i32, 0i32, 340i32, 64i32, 1280i32, 720i32) is .None
+    assert region_to_gl_rect(0i32, 720i32, 1i32, 1i32, 1280i32, 720i32) is .None
+    assert region_to_gl_rect(1280i32, 0i32, 1i32, 1i32, 1280i32, 720i32) is .None
+    assert region_to_gl_rect(-1i32, 0i32, 10i32, 10i32, 1280i32, 720i32) is .None
+    assert region_to_gl_rect(0i32, -1i32, 10i32, 10i32, 1280i32, 720i32) is .None
+    assert region_to_gl_rect(0i32, 0i32, 0i32, 10i32, 1280i32, 720i32) is .None
+    assert region_to_gl_rect(0i32, 0i32, 10i32, 0i32, 1280i32, 720i32) is .None
+    assert region_to_gl_rect(0i32, 0i32, 10i32, 10i32, 0i32, 720i32) is .None
+    assert region_to_gl_rect(0i32, 0i32, 10i32, 10i32, 1280i32, 0i32) is .None
+    assert region_to_gl_rect(0i32, 2147483647i32, 1i32, 1i32, 1280i32, 720i32) is .None
+    assert region_to_gl_rect(2147483647i32, 0i32, 1i32, 1i32, 1280i32, 720i32) is .None
+}
+
 priv fn send_act(
     mut s: AgentServer,
     mut f: wire.HostFrame,
     mut u: ui.UiContext,
     mut g: gpu.GpuPipeline,
     body: str,
-) -> u16 needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> u16 needs { gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
     let req: Vec<u8> = make_req("POST", "/act", 40002u32, TEST_TOKEN, "", body)
-    let .Some(resp) = dispatch_http_request(mut s, mut f, mut u, mut g, 0i32, req.view_of()) else {
+    let .Some(resp) = dispatch_http_local(mut s, mut f, mut u, mut g, 0i32, req.view_of()) else {
         return 0u16
     }
     let (st, _h, _b) = split_resp(resp.view_of())
@@ -429,7 +675,7 @@ priv fn send_act(
 test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
     let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
     defer gl_api.mock_gl_close(move gl_s)
-    provide { sys.SysC, gl_api.MockGlDispatch(gl_s), std.sys.SystemClock, std.sys.SystemFs } {
+    provide { gl_api.MockGlDispatch(gl_s), std.sys.SystemClock, std.sys.SystemFs } {
         let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 40002u32)
         let frame: wire.HostFrame = make_frame()
         let ui_ctx: ui.UiContext = ui.UiContext.new()
@@ -542,7 +788,7 @@ test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
 test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bodies" {
     let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
     defer gl_api.mock_gl_close(move gl_s)
-    provide { sys.SysC, gl_api.MockGlDispatch(gl_s), std.sys.SystemClock, std.sys.SystemFs } {
+    provide { gl_api.MockGlDispatch(gl_s), std.sys.SystemClock, std.sys.SystemFs } {
         let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40003u32)
         set_boot_metrics(mut srv, 1234u64, 56u64, 98765u64, 2u32)
         srv.mod_last_us[0u64] = 42u32
@@ -580,7 +826,7 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
 
         // GET /state
         let r_state: Vec<u8> = make_req("GET", "/state", 40003u32, TEST_TOKEN, "", "")
-        let .Some(b_state) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_state.view_of()) else {
+        let .Some(b_state) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_state.view_of()) else {
             assert false
             return
         }
@@ -614,7 +860,7 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
 
         // GET /tree
         let r_tree: Vec<u8> = make_req("GET", "/tree", 40003u32, TEST_TOKEN, "", "")
-        let .Some(b_tree) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_tree.view_of()) else {
+        let .Some(b_tree) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_tree.view_of()) else {
             assert false
             return
         }
@@ -624,7 +870,7 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
 
         // GET /bench
         let r_bench: Vec<u8> = make_req("GET", "/bench", 40003u32, TEST_TOKEN, "", "")
-        let .Some(b_bench) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bench.view_of()) else {
+        let .Some(b_bench) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bench.view_of()) else {
             assert false
             return
         }
@@ -644,7 +890,7 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
 
         // GET /screenshot without GL -> 503; invalid stage/region -> 400
         let r_shot: Vec<u8> = make_req("GET", "/screenshot?stage=world&region=0%2C0%2C64%2C64", 40003u32, TEST_TOKEN, "", "")
-        let .Some(b_shot) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_shot.view_of()) else {
+        let .Some(b_shot) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_shot.view_of()) else {
             assert false
             return
         }
@@ -653,43 +899,90 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
         assert jsh == "{\"error\":\"gpu_unavailable\"}"
 
         let r_bad_stage: Vec<u8> = make_req("GET", "/screenshot?stage=shadow", 40003u32, TEST_TOKEN, "", "")
-        let .Some(b_bs) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bad_stage.view_of()) else {
+        let .Some(b_bs) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bad_stage.view_of()) else {
             assert false
             return
         }
         assert split_resp(b_bs.view_of()).0 == 400u16
 
         let r_bad_reg: Vec<u8> = make_req("GET", "/screenshot?region=1,2,0,4", 40003u32, TEST_TOKEN, "", "")
-        let .Some(b_br) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bad_reg.view_of()) else {
+        let .Some(b_br) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bad_reg.view_of()) else {
             assert false
             return
         }
         assert split_resp(b_br.view_of()).0 == 400u16
 
+        let r_oob_y: Vec<u8> = make_req("GET", "/screenshot?region=0,1050,64,64", 40003u32, TEST_TOKEN, "", "")
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_oob_y.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 400u16
+
+        let r_oob_x: Vec<u8> = make_req("GET", "/screenshot?region=1900,0,64,64", 40003u32, TEST_TOKEN, "", "")
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_oob_x.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 400u16
+
+        let r_oob_ovf: Vec<u8> = make_req("GET", "/screenshot?region=0,2147483647,1,1", 40003u32, TEST_TOKEN, "", "")
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_oob_ovf.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 400u16
+
+        // Empty framebuffer returns 503 for valid region syntax, 400 for malformed region syntax.
+        let zero_frame: wire.HostFrame = make_frame()
+        assert split_resp(dispatch_http_local(mut srv, mut zero_frame, mut ui_ctx, mut gpu_ctx, 0i32, r_shot.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 503u16
+        assert split_resp(dispatch_http_local(mut srv, mut zero_frame, mut ui_ctx, mut gpu_ctx, 0i32, r_bad_reg.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 400u16
+
+        // Ready MockGlDispatch returns 200 image/png with exact requested crop dimensions.
+        let gl_ok: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+        defer gl_api.mock_gl_close(move gl_ok)
+        provide { gl_api.MockGlDispatch(gl_ok) } {
+            let gpu_ok: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+            assert gpu_ok.ready
+            let r_crop: Vec<u8> = make_req("GET", "/screenshot?region=0,0,340,64", 40003u32, TEST_TOKEN, "", "")
+            let .Some(b_crop) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ok, 0i32, r_crop.view_of()) else {
+                assert false
+                return
+            }
+            let (st_c, hdr_c, _body_c) = split_resp(b_crop.view_of())
+            assert st_c == 200u16
+            assert hdr_c.contains("Content-Type: image/png")
+            let .Some((_he, bs)) = find_header_end(b_crop.view_of()) else {
+                assert false
+                return
+            }
+            let png_bytes: [u8] = b_crop.view_of()[bs..b_crop.len()]
+            assert png_bytes.len() > 24u64
+            let ihdr_w: u32 = (png_bytes[16u64].to_u32() << 24u32)
+                | (png_bytes[17u64].to_u32() << 16u32)
+                | (png_bytes[18u64].to_u32() << 8u32)
+                | png_bytes[19u64].to_u32()
+            let ihdr_h: u32 = (png_bytes[20u64].to_u32() << 24u32)
+                | (png_bytes[21u64].to_u32() << 16u32)
+                | (png_bytes[22u64].to_u32() << 8u32)
+                | png_bytes[23u64].to_u32()
+            assert ihdr_w == 340u32 && ihdr_h == 64u32
+            gpu.destroy_gpu(mut gpu_ok)
+        }
+        assert gl_api.mock_gl_is_clean(gl_ok)
+
         // Immediate POST /wait (frames: 0, existing tree_has, matching state_eq, idle)
         let r_w0: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"frames\":0}")
-        let .Some(b_w0) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_w0.view_of()) else {
+        let .Some(b_w0) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_w0.view_of()) else {
             assert false
             return
         }
         assert split_resp(b_w0.view_of()).2 == "{\"ok\":true,\"frame\":77}"
 
         let r_wt: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"tree_has\":\"mod:bloodstream/panel\"}")
-        let .Some(b_wt) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_wt.view_of()) else {
+        let .Some(b_wt) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_wt.view_of()) else {
             assert false
             return
         }
         assert split_resp(b_wt.view_of()).0 == 200u16
 
         let r_ws: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"state_eq\":{\"field\":\"active_pack\",\"value\":2}}")
-        let .Some(b_ws) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_ws.view_of()) else {
+        let .Some(b_ws) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_ws.view_of()) else {
             assert false
             return
         }
         assert split_resp(b_ws.view_of()).0 == 200u16
 
         let r_wi: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"idle\":true}")
-        let .Some(b_wi) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_wi.view_of()) else {
+        let .Some(b_wi) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_wi.view_of()) else {
             assert false
             return
         }
@@ -699,11 +992,11 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
         let wi: i32 = 0i32
         while wi < 8i32 {
             let rw: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"frames\":10,\"timeout_ms\":5000}")
-            assert dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, wi, rw.view_of()) is .None
+            assert dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, wi, rw.view_of()) is .None
             wi += 1i32
         }
         let rw9: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{\"frames\":10,\"timeout_ms\":5000}")
-        let .Some(bw9) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 8i32, rw9.view_of()) else {
+        let .Some(bw9) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 8i32, rw9.view_of()) else {
             assert false
             return
         }
@@ -711,182 +1004,158 @@ test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bod
 
         // Bad wait -> 400, unknown path -> 404, wrong method -> 405, Origin -> 403 exact JSON, Host -> 403 exact JSON.
         let r_badw: Vec<u8> = make_req("POST", "/wait", 40003u32, TEST_TOKEN, "", "{}")
-        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_badw.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 400u16
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_badw.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 400u16
 
         let r_404: Vec<u8> = make_req("GET", "/nope", 40003u32, TEST_TOKEN, "", "")
-        let (s404, _h404, b404) = split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_404.view_of()).unwrap_or(Vec.new<u8>()).view_of())
+        let (s404, _h404, b404) = split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_404.view_of()).unwrap_or(Vec.new<u8>()).view_of())
         assert s404 == 404u16
         assert b404 == "{\"error\":\"not_found\"}"
 
         let r_405: Vec<u8> = make_req("GET", "/act", 40003u32, TEST_TOKEN, "", "")
-        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_405.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 405u16
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_405.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 405u16
 
         let r_org: Vec<u8> = make_req("GET", "/state", 40003u32, TEST_TOKEN, "Origin: https://evil.com\r\n", "")
-        let (so, _ho, bo) = split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_org.view_of()).unwrap_or(Vec.new<u8>()).view_of())
+        let (so, _ho, bo) = split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_org.view_of()).unwrap_or(Vec.new<u8>()).view_of())
         assert so == 403u16
         assert bo == "{\"error\":\"cross_origin_forbidden\"}"
 
         let r_eh: [u8] = "GET /state HTTP/1.1\r\nHost: evil.com\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n\r\n"
-        let (se, _he, be) = split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_eh).unwrap_or(Vec.new<u8>()).view_of())
+        let (se, _he, be) = split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r_eh).unwrap_or(Vec.new<u8>()).view_of())
         assert se == 403u16
         assert be == "{\"error\":\"invalid_host\"}"
     }
 }
 
-test "live start_server, control.json, loopback HTTP/1.1 round-trip, async wait, and stop_server" {
+test "start_server, control.json, IPC HTTP/1.1 round-trip, async wait, and stop_server" {
     let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
     defer gl_api.mock_gl_close(move gl_s)
+    let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41234i32, 4242u64)
+    defer mock_ipc_close(move ipc_s)
     provide {
-        sys.SysC,
         gl_api.MockGlDispatch(gl_s),
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemRandom,
         std.sys.SystemClock,
-        std.sys.SystemNet,
     } {
-        let tmp_dir: str = test_temp_dir("agent-test")
-        let _pre: bool = remove_tree_ok(tmp_dir)
+        provide { MockIpcBackend(ipc_s) } {
+            let tmp_dir: str = test_temp_dir("agent-test")
+            let _pre: bool = remove_tree_ok(tmp_dir)
 
-        // Invalid port hint (> 65535) falls back cleanly to OS-assigned ephemeral port.
-        let srv: AgentServer = start_server(tmp_dir, "1.21.1", 99999u32)
-        assert srv.ready
-        assert srv.port > 0u32 && srv.port <= 65535u32
-        assert srv.pid > 0u32
-        assert is_lower_hex_64(srv.token)
+            // Invalid port hint (> 65535) falls back cleanly to ephemeral port (0).
+            let srv: AgentServer = start_server_with_ipc(tmp_dir, "1.21.1", 99999u32)
+            assert srv.ready
+            assert srv.port == 41234u32
+            assert srv.pid == 4242u32
+            assert is_lower_hex_64(srv.token)
+            let fallback_ok: bool = std.sync.Shared.with_mutex<MockIpcState, bool>(ipc_s, |mut st: MockIpcState| -> bool {
+                st.listen_calls.len() == 2u64 && st.listen_calls[0u64] == 99999u32 && st.listen_calls[1u64] == 0u32
+            })
+            assert fallback_ok
 
-        let cpath: str = control_json_path(tmp_dir)
-        let .Some(ctrl_text) = read_text_opt(cpath) else {
-            assert false
-            stop_server(mut srv)
-            return
-        }
-        let cc: std.json.Cursor = std.json.Cursor.new(ctrl_text)
-        let ctrl_ok: bool = try {
-            cc.field("protocol")?.as_u64()? == 1u64
-                && cc.field("pid")?.as_u64()? > 0u64
-                && cc.field("port")?.as_u64()? == srv.port.to_u64()
-                && cc.field("token")?.as_str()? == srv.token
-                && cc.field("mc_version")?.as_str()? == "1.21.1"
-                && cc.field("started_ns")?.as_u64()? > 0u64
-        } catch {
-            std.json.Bad { .. } => false,
-        }
-        assert ctrl_ok
-
-        let frame: wire.HostFrame = make_frame()
-        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 10u64)
-        let ui_ctx: ui.UiContext = ui.UiContext.new()
-        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
-
-        // Idle poll returns 0 immediately.
-        assert poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
-
-        // Live TCP GET /state with valid token -> 200.
-        let r_ok: Vec<u8> = make_req("GET", "/state", srv.port, srv.token, "", "")
-        let resp_ok: Vec<u8> = tcp_exchange(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, r_ok.view_of())
-        let (st_ok, hdr_ok, body_ok) = split_resp(resp_ok.view_of())
-        assert st_ok == 200u16
-        assert hdr_ok.contains("Content-Type: application/json")
-        assert body_ok.contains("\"mc_version\":\"1.21.1\"")
-        assert body_ok.contains("\"frame\":10")
-
-        // Live TCP GET /state with wrong token -> 401.
-        let r_401: Vec<u8> = make_req("GET", "/state", srv.port, "deadbeef", "", "")
-        let resp_401: Vec<u8> = tcp_exchange(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, r_401.view_of())
-        assert split_resp(resp_401.view_of()).0 == 401u16
-
-        // Live TCP GET /state with Origin header -> 403.
-        let r_403: Vec<u8> = make_req("GET", "/state", srv.port, srv.token, "Origin: http://evil.local\r\n", "")
-        let resp_403: Vec<u8> = tcp_exchange(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, r_403.view_of())
-        assert split_resp(resp_403.view_of()).0 == 403u16
-
-        // Live TCP async POST /wait {"frames":3} stays parked until frame 13, then returns 200.
-        let wfd: std.os.Fd = try {
-            std.sys.Net.connect(0x7f000001u32, srv.port.to_u16(), .None)?
-        } catch {
-            std.sys.IoError { .. } => {
+            let cpath: str = control_json_path(tmp_dir)
+            let .Some(ctrl_text) = read_text_opt(cpath) else {
                 assert false
-                stop_server(mut srv)
+                stop_server_with_ipc(mut srv)
                 return
-            },
-        }
-        let wreq: Vec<u8> = make_req("POST", "/wait", srv.port, srv.token, "", "{\"frames\":3,\"timeout_ms\":5000}")
-        let _ws: bool = try { std.sys.Net.send(wfd, wreq.view_of())?; true } catch { std.sys.IoError { .. } => false }
-        let pt: u32 = 0u32
-        while pt < 200u32 {
-            if poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) > 0u32 { break }
-            std.sys.Clock.sleep(std.time.millis(1i64))
-            pt += 1u32
-        }
-        assert pt < 200u32
-        // Still waiting at frames 11 and 12 (non-blocking!).
-        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 11u64)
-        assert poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
-        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 12u64)
-        assert poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
-        let avail_before: u64 = try { std.sys.Net.readable(wfd)? } catch { std.sys.IoError { .. } => 0u64 }
-        assert avail_before == 0u64
-        // At frame 13, poll_once resolves and closes the waiting client with 200.
-        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 13u64)
-        let _r13: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
-        let wout: std.bytes.Bytes = std.bytes.Bytes.new()
-        let wread: bool = true
-        while wread {
-            let gn: u64 = try { std.sys.Net.recv_upto(wfd, mut wout, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
-            if gn == 0u64 { wread = false }
-        }
-        assert close_sock_ok(move wfd)
-        let (wst, _wh, wb) = split_resp(wout.view_of())
-        assert wst == 200u16
-        assert wb == "{\"ok\":true,\"frame\":13}"
+            }
+            let cc: std.json.Cursor = std.json.Cursor.new(ctrl_text)
+            let ctrl_ok: bool = try {
+                cc.field("protocol")?.as_u64()? == 1u64
+                    && cc.field("pid")?.as_u64()? == 4242u64
+                    && cc.field("port")?.as_u64()? == srv.port.to_u64()
+                    && cc.field("token")?.as_str()? == srv.token
+                    && cc.field("mc_version")?.as_str()? == "1.21.1"
+                    && cc.field("started_ns")?.as_u64()? > 0u64
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            assert ctrl_ok
 
-        // Live TCP POST /wait timeout -> 408 {"timeout":true}.
-        let tfd: std.os.Fd = try {
-            std.sys.Net.connect(0x7f000001u32, srv.port.to_u16(), .None)?
-        } catch {
-            std.sys.IoError { .. } => {
+            let frame: wire.HostFrame = make_frame()
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 10u64)
+            let ui_ctx: ui.UiContext = ui.UiContext.new()
+            let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+
+            // Idle poll returns 0 immediately.
+            assert poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+
+            // GET /state with valid token -> 200.
+            let r_ok: Vec<u8> = make_req("GET", "/state", srv.port, srv.token, "", "")
+            let resp_ok: Vec<u8> = mock_ipc_exchange(ipc_s, mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 1i32, r_ok.view_of())
+            let (st_ok, hdr_ok, body_ok) = split_resp(resp_ok.view_of())
+            assert st_ok == 200u16
+            assert hdr_ok.contains("Content-Type: application/json")
+            assert body_ok.contains("\"mc_version\":\"1.21.1\"")
+            assert body_ok.contains("\"frame\":10")
+
+            // GET /state with wrong token -> 401.
+            let r_401: Vec<u8> = make_req("GET", "/state", srv.port, "deadbeef", "", "")
+            let resp_401: Vec<u8> = mock_ipc_exchange(ipc_s, mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 2i32, r_401.view_of())
+            assert split_resp(resp_401.view_of()).0 == 401u16
+
+            // GET /state with Origin header -> 403.
+            let r_403: Vec<u8> = make_req("GET", "/state", srv.port, srv.token, "Origin: http://evil.local\r\n", "")
+            let resp_403: Vec<u8> = mock_ipc_exchange(ipc_s, mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 3i32, r_403.view_of())
+            assert split_resp(resp_403.view_of()).0 == 403u16
+
+            // Async POST /wait {"frames":3} stays parked until frame 13, then returns 200.
+            let wreq: Vec<u8> = make_req("POST", "/wait", srv.port, srv.token, "", "{\"frames\":3,\"timeout_ms\":5000}")
+            mock_ipc_enqueue(ipc_s, 10i32, wreq.view_of())
+            assert poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 1u32
+            assert mock_ipc_take_resp(ipc_s, 10i32) is .None
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 11u64)
+            assert poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 12u64)
+            assert poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+            assert mock_ipc_take_resp(ipc_s, 10i32) is .None
+            // At frame 13, poll_once resolves and responds to the waiting client with 200.
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 13u64)
+            let _r13: u32 = poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+            let .Some(wout) = mock_ipc_take_resp(ipc_s, 10i32) else {
                 assert false
-                stop_server(mut srv)
+                stop_server_with_ipc(mut srv)
                 return
-            },
-        }
-        let treq: Vec<u8> = make_req("POST", "/wait", srv.port, srv.token, "", "{\"frames\":999,\"timeout_ms\":15}")
-        let _ts: bool = try { std.sys.Net.send(tfd, treq.view_of())?; true } catch { std.sys.IoError { .. } => false }
-        let tt: u32 = 0u32
-        while tt < 200u32 {
-            if poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) > 0u32 { break }
-            std.sys.Clock.sleep(std.time.millis(1i64))
-            tt += 1u32
-        }
-        std.sys.Clock.sleep(std.time.millis(25i64))
-        let _rt: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
-        let tout: std.bytes.Bytes = std.bytes.Bytes.new()
-        let tread: bool = true
-        while tread {
-            let gn: u64 = try { std.sys.Net.recv_upto(tfd, mut tout, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
-            if gn == 0u64 { tread = false }
-        }
-        assert close_sock_ok(move tfd)
-        let (tst, _th, tb) = split_resp(tout.view_of())
-        assert tst == 408u16
-        assert tb == "{\"timeout\":true}"
+            }
+            let (wst, _wh, wb) = split_resp(wout.view_of())
+            assert wst == 200u16
+            assert wb == "{\"ok\":true,\"frame\":13}"
 
-        // Also exercise msys_http_get_local delivering a request before poll_once drains it.
-        let r_quit: Vec<u8> = make_req("POST", "/act", srv.port, srv.token, "", "{\"type\":\"quit\"}")
-        let lresp: [u8; 64] = [0u8; 64]
-        let _lrc: i32 = sys.SysC.msys_http_get_local(srv.port, r_quit.view_of(), mut lresp, 30u32)
-        let drained: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
-        assert drained == 1u32
-        assert srv.quit_requested
+            // Async POST /wait timeout -> 408 {"timeout":true}.
+            let treq: Vec<u8> = make_req("POST", "/wait", srv.port, srv.token, "", "{\"frames\":999,\"timeout_ms\":15}")
+            mock_ipc_enqueue(ipc_s, 11i32, treq.view_of())
+            assert poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 1u32
+            assert mock_ipc_take_resp(ipc_s, 11i32) is .None
+            std.sys.Clock.sleep(std.time.millis(30i64))
+            let _rt: u32 = poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+            let .Some(tout) = mock_ipc_take_resp(ipc_s, 11i32) else {
+                assert false
+                stop_server_with_ipc(mut srv)
+                return
+            }
+            let (tst, _th, tb) = split_resp(tout.view_of())
+            assert tst == 408u16
+            assert tb == "{\"timeout\":true}"
 
-        // stop_server closes listener and removes control.json.
-        stop_server(mut srv)
-        assert !srv.ready
-        let still_there: bool = try { std.sys.Fs.exists(cpath)? } catch { std.sys.IoError { .. } => true }
-        assert !still_there
+            // Queued POST /act quit is drained by poll_once and flags quit_requested.
+            let r_quit: Vec<u8> = make_req("POST", "/act", srv.port, srv.token, "", "{\"type\":\"quit\"}")
+            mock_ipc_enqueue(ipc_s, 12i32, r_quit.view_of())
+            let drained: u32 = poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+            assert drained == 1u32
+            assert srv.quit_requested
 
-        assert remove_tree_ok(tmp_dir)
+            // stop_server closes listener and removes control.json.
+            stop_server_with_ipc(mut srv)
+            assert !srv.ready
+            let closed_ok: bool = std.sync.Shared.with_mutex<MockIpcState, bool>(ipc_s, |mut st: MockIpcState| -> bool {
+                !st.listening && st.close_count == 1u32
+            })
+            assert closed_ok
+            let still_there: bool = try { std.sys.Fs.exists(cpath)? } catch { std.sys.IoError { .. } => true }
+            assert !still_there
+
+            assert remove_tree_ok(tmp_dir)
+        }
     }
 }
 
@@ -896,8 +1165,8 @@ priv fn hot_idle_poll_and_trap_check(
     mut frame: wire.HostFrame,
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
-) -> (u32, bool, bool) needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
-    let n: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+) -> (u32, bool, bool) needs { MockIpc, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+    let n: u32 = poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
     let q0: bool = is_mod_quarantined(srv, 0u32)
     let t1: bool = record_mod_trap(mut srv, 5u32, 100u64, "m5", "trap")
     (n, q0, t1)
@@ -916,52 +1185,55 @@ priv fn hot_auth_check(hdrs: str, tok: str, port: u32) -> u16 {
 test "zero-heap-alloc hot idle poll, quarantine check, and trap recording" {
     let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
     defer gl_api.mock_gl_close(move gl_s)
+    let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41235i32, 4243u64)
+    defer mock_ipc_close(move ipc_s)
     provide {
-        sys.SysC,
         gl_api.MockGlDispatch(gl_s),
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemRandom,
         std.sys.SystemClock,
     } {
-        let tmp_dir: str = test_temp_dir("agent-test-budget")
-        let _pre: bool = remove_tree_ok(tmp_dir)
+        provide { MockIpcBackend(ipc_s) } {
+            let tmp_dir: str = test_temp_dir("agent-test-budget")
+            let _pre: bool = remove_tree_ok(tmp_dir)
 
-        let srv: AgentServer = start_server(tmp_dir, "1.21.1", 0u32)
-        assert srv.ready
-        let frame: wire.HostFrame = make_frame()
-        let ui_ctx: ui.UiContext = ui.UiContext.new()
-        let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+            let srv: AgentServer = start_server_with_ipc(tmp_dir, "1.21.1", 0u32)
+            assert srv.ready
+            let frame: wire.HostFrame = make_frame()
+            let ui_ctx: ui.UiContext = ui.UiContext.new()
+            let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
 
-        let (n, q0, t1) = hot_idle_poll_and_trap_check(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
-        assert n == 0u32
-        assert !q0
-        assert !t1
-        assert srv.traps.counts[5u64] == 1u32
+            let (n, q0, t1) = hot_idle_poll_and_trap_check(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
+            assert n == 0u32
+            assert !q0
+            assert !t1
+            assert srv.traps.counts[5u64] == 1u32
 
-        let tr: TrapTracker = TrapTracker.new()
-        assert !hot_record_trap_sample(mut tr, 10u64)
-        assert !hot_record_trap_sample(mut tr, 20u64)
-        assert hot_record_trap_sample(mut tr, 30u64)
+            let tr: TrapTracker = TrapTracker.new()
+            assert !hot_record_trap_sample(mut tr, 10u64)
+            assert !hot_record_trap_sample(mut tr, 20u64)
+            assert hot_record_trap_sample(mut tr, 30u64)
 
-        let hdrs: str = "Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
-        assert hot_auth_check(hdrs, TEST_TOKEN, 41234u32) == 200u16
+            let hdrs: str = "Host: 127.0.0.1:41234\r\nAuthorization: Bearer ${TEST_TOKEN}\r\n"
+            assert hot_auth_check(hdrs, TEST_TOKEN, 41234u32) == 200u16
 
-        stop_server(mut srv)
-        assert remove_tree_ok(tmp_dir)
+            stop_server_with_ipc(mut srv)
+            assert remove_tree_ok(tmp_dir)
+        }
     }
 }
 test "edge cases: NaN state floats, escaped Windows reload path, action defaults, and async tree_has wait" {
     let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
     defer gl_api.mock_gl_close(move gl_s)
+    let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41236i32, 4244u64)
+    defer mock_ipc_close(move ipc_s)
     provide {
-        sys.SysC,
         gl_api.MockGlDispatch(gl_s),
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemRandom,
         std.sys.SystemClock,
-        std.sys.SystemNet,
     } {
         let srv: AgentServer = new_offline("", "1.7.10", TEST_TOKEN, 40004u32)
         let frame: wire.HostFrame = make_frame()
@@ -972,7 +1244,7 @@ test "edge cases: NaN state floats, escaped Windows reload path, action defaults
         let gpu_ctx: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
 
         let rs: Vec<u8> = make_req("GET", "/state", 40004u32, TEST_TOKEN, "", "")
-        let .Some(bs) = dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, rs.view_of()) else {
+        let .Some(bs) = dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, rs.view_of()) else {
             assert false
             return
         }
@@ -990,17 +1262,17 @@ test "edge cases: NaN state floats, escaped Windows reload path, action defaults
 
         // Escaped Windows path in mod_reload, text fallback field, default instant=false, default path="", negative knob.
         let r1: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"mod_reload\",\"slot\":0,\"path\":\"mods\\\\foo.dll\"}")
-        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r1.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r1.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
         let r2: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"mod_reload\",\"slot\":1}")
-        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r2.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r2.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
         let r3: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"pack\",\"index\":5}")
-        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r3.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r3.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
         let r4: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"knob\",\"name\":\"bias\",\"value\":-0.75}")
-        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r4.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r4.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
         let r5: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"text\",\"id\":\"box\",\"text\":\"via_text\"}")
-        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r5.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r5.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
         let r6: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"clock\",\"steps\":2}")
-        assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r6.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
+        assert split_resp(dispatch_http_local(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r6.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
 
         let rels: Vec<PendingReload> = take_pending_reloads(mut srv)
         assert rels.len() == 2u64
@@ -1015,50 +1287,34 @@ test "edge cases: NaN state floats, escaped Windows reload path, action defaults
         ui.begin_frame(mut ui_ctx, 320i32, 240i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
         assert ui.input(mut ui_ctx, "box", "", marrow.rect(0.0f32, 0.0f32, 80.0f32, 24.0f32)) == "via_text"
 
-        // Live async tree_has wait resolves when widget appears on a subsequent frame.
-        let tmp_dir: str = test_temp_dir("agent-test-tree")
-        let _pre: bool = remove_tree_ok(tmp_dir)
-        let live: AgentServer = start_server(tmp_dir, "1.7.10", 0u32)
-        assert live.ready
-        let fd: std.os.Fd = try {
-            std.sys.Net.connect(0x7f000001u32, live.port.to_u16(), .None)?
-        } catch {
-            std.sys.IoError { .. } => {
-                assert false
-                stop_server(mut live)
-                return
-            },
-        }
-        let wreq: Vec<u8> = make_req("POST", "/wait", live.port, live.token, "", "{\"tree_has\":\"mod:vitals/hud\",\"timeout_ms\":5000}")
-        let _ws: bool = try { std.sys.Net.send(fd, wreq.view_of())?; true } catch { std.sys.IoError { .. } => false }
-        let pt: u32 = 0u32
-        while pt < 200u32 {
-            if poll_once(mut live, mut frame, mut ui_ctx, mut gpu_ctx) > 0u32 { break }
-            std.sys.Clock.sleep(std.time.millis(1i64))
-            pt += 1u32
-        }
-        assert pt < 200u32
-        let avail0: u64 = try { std.sys.Net.readable(fd)? } catch { std.sys.IoError { .. } => 0u64 }
-        assert avail0 == 0u64
+        // Async tree_has wait resolves when widget appears on a subsequent frame.
+        provide { MockIpcBackend(ipc_s) } {
+            let tmp_dir: str = test_temp_dir("agent-test-tree")
+            let _pre: bool = remove_tree_ok(tmp_dir)
+            let live: AgentServer = start_server_with_ipc(tmp_dir, "1.7.10", 0u32)
+            assert live.ready
+            let wreq: Vec<u8> = make_req("POST", "/wait", live.port, live.token, "", "{\"tree_has\":\"mod:vitals/hud\",\"timeout_ms\":5000}")
+            mock_ipc_enqueue(ipc_s, 20i32, wreq.view_of())
+            assert poll_once_with_ipc(mut live, mut frame, mut ui_ctx, mut gpu_ctx) == 1u32
+            assert mock_ipc_take_resp(ipc_s, 20i32) is .None
 
-        // Emit the awaited widget and advance frame.
-        ui.begin_frame(mut ui_ctx, 320i32, 240i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
-        ui.set_owner_mod(mut ui_ctx, "vitals")
-        let _p: bool = ui.panel(mut ui_ctx, "hud", "Vitals", marrow.rect(0.0f32, 0.0f32, 100.0f32, 50.0f32))
-        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 42u64)
-        let _p2: u32 = poll_once(mut live, mut frame, mut ui_ctx, mut gpu_ctx)
-        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        let rd: bool = true
-        while rd {
-            let gn: u64 = try { std.sys.Net.recv_upto(fd, mut out, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
-            if gn == 0u64 { rd = false }
+            // Emit the awaited widget and advance frame.
+            ui.begin_frame(mut ui_ctx, 320i32, 240i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            ui.set_owner_mod(mut ui_ctx, "vitals")
+            let _p: bool = ui.panel(mut ui_ctx, "hud", "Vitals", marrow.rect(0.0f32, 0.0f32, 100.0f32, 50.0f32))
+            wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 42u64)
+            let _p2: u32 = poll_once_with_ipc(mut live, mut frame, mut ui_ctx, mut gpu_ctx)
+            let .Some(out) = mock_ipc_take_resp(ipc_s, 20i32) else {
+                assert false
+                stop_server_with_ipc(mut live)
+                return
+            }
+            let (wst, _wh, wb) = split_resp(out.view_of())
+            assert wst == 200u16
+            assert wb == "{\"ok\":true,\"frame\":42}"
+            stop_server_with_ipc(mut live)
+            assert remove_tree_ok(tmp_dir)
         }
-        assert close_sock_ok(move fd)
-        let (wst, _wh, wb) = split_resp(out.view_of())
-        assert wst == 200u16
-        assert wb == "{\"ok\":true,\"frame\":42}"
-        stop_server(mut live)
-        assert remove_tree_ok(tmp_dir)
     }
 }
 

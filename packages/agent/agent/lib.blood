@@ -969,7 +969,7 @@ priv fn find_query_param_bytes(qb: [u8], kb: [u8]) -> Option<[u8]> {
 }
 
 /// Parses a `region` query value of the form `"x,y,w,h"` (accepting `%2C` commas) into
-/// non-negative `(x, y)` and strictly positive `(w, h)` pixel coordinates.
+/// non-negative top-left `(x, y)` and strictly positive `(w, h)` pixel coordinates.
 pub fn parse_region_param(raw: str) -> Option<(i32, i32, i32, i32)> {
     let rb: [u8] = raw
     let dec: std.bytes.Bytes = url_decode_query(rb)
@@ -1001,6 +1001,31 @@ pub fn parse_region_param(raw: str) -> Option<(i32, i32, i32, i32)> {
         return .None
     }
     .Some((parts[0u64], parts[1u64], parts[2u64], parts[3u64]))
+}
+
+/// Converts a top-left PNG pixel crop `(rx, ry, rw, rh)` into an OpenGL bottom-left
+/// `glReadPixels` rectangle `(rx, gl_y, rw, rh)` within a framebuffer of size
+/// `(fb_w, fb_h)`. Returns `.None` when the framebuffer is empty or when the crop
+/// has negative origin, non-positive size, or extends past the framebuffer bounds.
+priv fn region_to_gl_rect(
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    fb_w: i32,
+    fb_h: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if fb_w <= 0i32 || fb_h <= 0i32 {
+        return .None
+    }
+    if rx < 0i32 || ry < 0i32 || rw <= 0i32 || rh <= 0i32 {
+        return .None
+    }
+    if rw > fb_w - rx || rh > fb_h - ry {
+        return .None
+    }
+    let gl_y: i32 = fb_h - (ry + rh)
+    .Some((rx, gl_y, rw, rh))
 }
 
 /// Maps a DOM/web or shorthand key name (for example `"KeyB"`, `"Escape"`, `"F6"`, `"Space"`)
@@ -1163,39 +1188,25 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
     }
 }
 
-/// Generates a 256-bit CSPRNG bearer token, binds the loopback HTTP/1.1 listener on
-/// `127.0.0.1:port_hint` (falling back to an OS-assigned ephemeral port when `port_hint != 0`
-/// cannot bind), and atomically writes `<game_dir>/.marrow/control.json`.
-///
-/// Fails closed with `ready == false` if CSPRNG generation, socket binding, or writing
-/// `control.json` fails.
-pub fn start_server(
-    game_dir: str,
-    mc_ver: str,
-    port_hint: u32,
-) -> AgentServer needs { sys.SysC, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn generate_agent_token() -> Option<str> needs { std.sys.Random } {
     let rand_bytes: Vec<u8> = try {
         std.sys.Random.bytes(32u64)?
     } catch {
-        std.os.Errno { .. } => return new_offline(game_dir, mc_ver, "", 0u32),
+        std.os.Errno { .. } => return .None,
     }
     if rand_bytes.len() != 32u64 {
-        return new_offline(game_dir, mc_ver, "", 0u32)
+        return .None
     }
-    let token: str = prim.encode_hex_bytes(rand_bytes.view_of())
+    .Some(prim.encode_hex_bytes(rand_bytes.view_of()))
+}
 
-    let bound: i32 = sys.SysC.msys_ipc_listen(port_hint)
-    if bound <= 0i32 && port_hint != 0u32 {
-        bound = sys.SysC.msys_ipc_listen(0u32)
-    }
-    if bound <= 0i32 || bound > 65535i32 {
-        sys.SysC.msys_ipc_close()
-        return new_offline(game_dir, mc_ver, "", 0u32)
-    }
-    let port: u32 = bound.to_u32()
-    let pid_u64: u64 = sys.SysC.msys_pid()
-    let started_ns: u64 = std.sys.Clock.now()
-
+priv fn encode_control_json(
+    pid_u64: u64,
+    port: u32,
+    token: str,
+    mc_ver: str,
+    started_ns: u64,
+) -> std.bytes.Bytes {
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + mc_ver.len())
     body.push_str("{\"protocol\":")
     push_dec_u64(mut body, PROTOCOL_VERSION.to_u64())
@@ -1210,26 +1221,23 @@ pub fn start_server(
     body.push_str(",\"started_ns\":")
     push_dec_u64(mut body, started_ns)
     body.push_byte('}')
+    body
+}
 
-    let dir: str = marrow_dir_path(game_dir)
-    let path: str = control_json_path(game_dir)
-    if !write_control_atomic(dir, path, body.view_of()) {
-        sys.SysC.msys_ipc_close()
-        return new_offline(game_dir, mc_ver, "", 0u32)
-    }
-
+priv fn finalize_started_server(
+    game_dir: str,
+    mc_ver: str,
+    token: str,
+    port: u32,
+    pid_u64: u64,
+) -> AgentServer {
     let srv: AgentServer = new_offline(game_dir, mc_ver, token, port)
     srv.ready = true
     srv.pid = (pid_u64 & 0xFFFFFFFFu64).to_u32()
     srv
 }
 
-/// Closes the loopback IPC listener (and all parked clients), removes `control.json`,
-/// and clears active wait entries. Safe to call on an already-stopped server.
-pub fn stop_server(mut srv: AgentServer) needs { sys.SysC, std.sys.Fs } {
-    if srv.ready {
-        sys.SysC.msys_ipc_close()
-    }
+priv fn reset_server_stopped(mut srv: AgentServer) needs { std.sys.Fs } {
     srv.ready = false
     srv.port = 0u32
     srv.waits.clear()
@@ -1241,6 +1249,52 @@ pub fn stop_server(mut srv: AgentServer) needs { sys.SysC, std.sys.Fs } {
         let path: str = control_json_path(srv.game_dir)
         let _removed: bool = try_remove_file(path)
     }
+}
+
+/// Generates a 256-bit CSPRNG bearer token, binds the loopback HTTP/1.1 listener on
+/// `127.0.0.1:port_hint` (falling back to an OS-assigned ephemeral port when `port_hint != 0`
+/// cannot bind), and atomically writes `<game_dir>/.marrow/control.json`.
+///
+/// Fails closed with `ready == false` if CSPRNG generation, socket binding, or writing
+/// `control.json` fails.
+pub fn start_server(
+    game_dir: str,
+    mc_ver: str,
+    port_hint: u32,
+) -> AgentServer needs { sys.SysC, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let .Some(token) = generate_agent_token() else {
+        return new_offline(game_dir, mc_ver, "", 0u32)
+    }
+
+    let bound: i32 = sys.SysC.msys_ipc_listen(port_hint)
+    if bound <= 0i32 && port_hint != 0u32 {
+        bound = sys.SysC.msys_ipc_listen(0u32)
+    }
+    if bound <= 0i32 || bound > 65535i32 {
+        sys.SysC.msys_ipc_close()
+        return new_offline(game_dir, mc_ver, "", 0u32)
+    }
+    let port: u32 = bound.to_u32()
+    let pid_u64: u64 = sys.SysC.msys_pid()
+    let body: std.bytes.Bytes = encode_control_json(pid_u64, port, token, mc_ver, std.sys.Clock.now())
+
+    let dir: str = marrow_dir_path(game_dir)
+    let path: str = control_json_path(game_dir)
+    if !write_control_atomic(dir, path, body.view_of()) {
+        sys.SysC.msys_ipc_close()
+        return new_offline(game_dir, mc_ver, "", 0u32)
+    }
+
+    finalize_started_server(game_dir, mc_ver, token, port, pid_u64)
+}
+
+/// Closes the loopback IPC listener (and all parked clients), removes `control.json`,
+/// and clears active wait entries. Safe to call on an already-stopped server.
+pub fn stop_server(mut srv: AgentServer) needs { sys.SysC, std.sys.Fs } {
+    if srv.ready {
+        sys.SysC.msys_ipc_close()
+    }
+    reset_server_stopped(mut srv)
 }
 
 /// Records bootstrap timing, `.clot` size, and loaded mod count reported on `/state` and `/bench`.
@@ -2341,6 +2395,41 @@ priv fn wait_is_satisfied(
     }
 }
 
+priv fn drain_next_wait(
+    mut srv: AgentServer,
+    start_idx: u64,
+    frame: wire.HostFrame,
+    ui_ctx: ui.UiContext,
+    cur_frame: u64,
+    now_ns: u64,
+) -> Option<(u64, i32, std.bytes.Bytes)> {
+    let i: u64 = start_idx
+    while i < srv.waits.len() {
+        if srv.waits[i].active {
+            let satisfied: bool = wait_is_satisfied(srv, frame, ui_ctx, srv.waits[i], cur_frame)
+            if satisfied {
+                let cid: i32 = srv.waits[i].client_id
+                let resp: std.bytes.Bytes = build_json_response(200u16, encode_wait_ok_json(cur_frame))
+                srv.waits[i].active = false
+                if srv.active_wait_count > 0u32 {
+                    srv.active_wait_count -= 1u32
+                }
+                return .Some((i + 1u64, cid, move resp))
+            } else if now_ns >= srv.waits[i].deadline_ns {
+                let cid: i32 = srv.waits[i].client_id
+                let resp: std.bytes.Bytes = build_json_response(408u16, "{\"timeout\":true}")
+                srv.waits[i].active = false
+                if srv.active_wait_count > 0u32 {
+                    srv.active_wait_count -= 1u32
+                }
+                return .Some((i + 1u64, cid, move resp))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn drain_waits(
     mut srv: AgentServer,
     frame: wire.HostFrame,
@@ -2348,29 +2437,15 @@ priv fn drain_waits(
     now_ns: u64,
 ) needs { sys.SysC } {
     let cur_frame: u64 = wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX)
-    let i: u64 = 0u64
-    while i < srv.waits.len() {
-        if srv.waits[i].active {
-            let satisfied: bool = wait_is_satisfied(srv, frame, ui_ctx, srv.waits[i], cur_frame)
-            if satisfied {
-                let cid: i32 = srv.waits[i].client_id
-                let resp: std.bytes.Bytes = build_json_response(200u16, encode_wait_ok_json(cur_frame))
+    let idx: u64 = 0u64
+    while idx < srv.waits.len() {
+        match drain_next_wait(mut srv, idx, frame, ui_ctx, cur_frame, now_ns) {
+            .Some((next_idx, cid, resp)) => {
                 let _sent: i32 = sys.SysC.msys_ipc_send_resp(cid, resp.view_of())
-                srv.waits[i].active = false
-                if srv.active_wait_count > 0u32 {
-                    srv.active_wait_count -= 1u32
-                }
-            } else if now_ns >= srv.waits[i].deadline_ns {
-                let cid: i32 = srv.waits[i].client_id
-                let resp: std.bytes.Bytes = build_json_response(408u16, "{\"timeout\":true}")
-                let _sent: i32 = sys.SysC.msys_ipc_send_resp(cid, resp.view_of())
-                srv.waits[i].active = false
-                if srv.active_wait_count > 0u32 {
-                    srv.active_wait_count -= 1u32
-                }
-            }
+                idx = next_idx
+            },
+            .None => break,
         }
-        i += 1u64
     }
 }
 
@@ -2713,7 +2788,14 @@ priv fn handle_screenshot_request(
         .None => (),
     }
 
-    let png: Vec<u8> = gpu.capture_png(mut gpu_ctx, fbo, rx, ry, rw, rh)
+    if fb_w <= 0i32 || fb_h <= 0i32 {
+        return build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}")
+    }
+    let .Some((gl_x, gl_y, gl_w, gl_h)) = region_to_gl_rect(rx, ry, rw, rh, fb_w, fb_h) else {
+        return build_json_response(400u16, "{\"error\":\"bad_region\"}")
+    }
+
+    let png: Vec<u8> = gpu.capture_png(mut gpu_ctx, fbo, gl_x, gl_y, gl_w, gl_h)
     if png.is_empty() {
         return build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}")
     }
@@ -2788,7 +2870,7 @@ priv fn dispatch_http_bytes(
     mut gpu_ctx: gpu.GpuPipeline,
     client_id: i32,
     raw_req: [u8],
-) -> Option<std.bytes.Bytes> needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+) -> Option<std.bytes.Bytes> needs { gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
     let now_ns: u64 = std.sys.Clock.now()
     match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req) {
         .Reply(b) => .Some(move b),
@@ -3018,6 +3100,40 @@ priv fn sync_frame_telemetry(mut srv: AgentServer, mut frame: wire.HostFrame) {
     }
 }
 
+priv fn prepare_poll_tick(mut srv: AgentServer, mut frame: wire.HostFrame) -> bool {
+    if !srv.ready {
+        return false
+    }
+    sync_frame_telemetry(mut srv, mut frame)
+    true
+}
+
+priv fn dispatch_polled_request(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    mut gpu_ctx: gpu.GpuPipeline,
+    got: i32,
+) -> (i32, Option<std.bytes.Bytes>) needs { gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+    let client_id: i32 = srv.cid_buf[0u64].to_i32()
+        | (srv.cid_buf[1u64].to_i32() << 8i32)
+        | (srv.cid_buf[2u64].to_i32() << 16i32)
+        | (srv.cid_buf[3u64].to_i32() << 24i32)
+    let req_len: u64 = got.to_u64()
+    let clamped_len: u64 = if req_len > srv.req_buf.len() { srv.req_buf.len() } else { req_len }
+    let raw_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(clamped_len)
+    raw_copy.push_bytes(srv.req_buf.view_of()[0u64..clamped_len])
+    let resp: Option<std.bytes.Bytes> = dispatch_http_bytes(
+        mut srv,
+        mut frame,
+        mut ui_ctx,
+        mut gpu_ctx,
+        client_id,
+        raw_copy.view_of(),
+    )
+    (client_id, move resp)
+}
+
 /// Evaluates parked `POST /wait` requests and polls up to `MAX_POLLS_PER_FRAME` (16) queued
 /// HTTP/1.1 requests from the non-blocking loopback listener.
 ///
@@ -3029,10 +3145,9 @@ pub fn poll_once(
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
 ) -> u32 needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
-    if !srv.ready {
+    if !prepare_poll_tick(mut srv, mut frame) {
         return 0u32
     }
-    sync_frame_telemetry(mut srv, mut frame)
     if srv.active_wait_count > 0u32 {
         let now_ns: u64 = std.sys.Clock.now()
         drain_waits(mut srv, frame, ui_ctx, now_ns)
@@ -3044,22 +3159,8 @@ pub fn poll_once(
         if got <= 0i32 {
             break
         }
-        let client_id: i32 = srv.cid_buf[0u64].to_i32()
-            | (srv.cid_buf[1u64].to_i32() << 8i32)
-            | (srv.cid_buf[2u64].to_i32() << 16i32)
-            | (srv.cid_buf[3u64].to_i32() << 24i32)
-        let req_len: u64 = got.to_u64()
-        let clamped_len: u64 = if req_len > srv.req_buf.len() { srv.req_buf.len() } else { req_len }
-        let raw_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(clamped_len)
-        raw_copy.push_bytes(srv.req_buf.view_of()[0u64..clamped_len])
-        match dispatch_http_bytes(
-            mut srv,
-            mut frame,
-            mut ui_ctx,
-            mut gpu_ctx,
-            client_id,
-            raw_copy.view_of(),
-        ) {
+        let (client_id, resp_opt) = dispatch_polled_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, got)
+        match resp_opt {
             .Some(resp) => {
                 let _sent: i32 = sys.SysC.msys_ipc_send_resp(client_id, resp.view_of())
             },
