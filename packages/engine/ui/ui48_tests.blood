@@ -1,0 +1,701 @@
+namespace ui
+
+// Pure CPU unit tests for `UiInstance48`, `VSH_UI_48` / `FSH_UI_48`,
+// `assemble_layers_48` (> 64 simultaneous clips), contiguous `plot_impl` bars,
+// border-only / horizontal-gradient `SURF_SOLID_RECT`, and UTF-8 `draw_text_raw`
+// wired to `UiFontBridge`. Zero FFI capability usage.
+
+priv fn u48_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn u48_contains(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len() == 0u64 {
+        return true
+    }
+    if nb.len() > hb.len() {
+        return false
+    }
+    let limit: u64 = hb.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn u48_clip_at(raw: [u8], idx: u64) -> (u16, u16, u16, u16) {
+    let base: u64 = idx * UI_INSTANCE_48_BYTES
+    (
+        wire.get_u16_le(raw, base + 40u64),
+        wire.get_u16_le(raw, base + 42u64),
+        wire.get_u16_le(raw, base + 44u64),
+        wire.get_u16_le(raw, base + 46u64),
+    )
+}
+
+priv fn u48_tex_layer_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_48_BYTES + 30u64]
+}
+
+priv fn u48_uv_at(raw: [u8], idx: u64) -> (u16, u16, u16, u16) {
+    let base: u64 = idx * UI_INSTANCE_48_BYTES
+    (
+        wire.get_u16_le(raw, base + 16u64),
+        wire.get_u16_le(raw, base + 18u64),
+        wire.get_u16_le(raw, base + 20u64),
+        wire.get_u16_le(raw, base + 22u64),
+    )
+}
+
+priv fn u48_flags_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_48_BYTES + 31u64]
+}
+
+priv fn u48_make_rgba(w: i32, h: i32) -> Vec<u8> {
+    Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 0u8)
+}
+
+priv fn u48_set_px(mut buf: Vec<u8>, w: i32, x: i32, y: i32, a: u8) {
+    let off: u64 = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    buf[off] = 255u8
+    buf[off + 1u64] = 255u8
+    buf[off + 2u64] = 255u8
+    buf[off + 3u64] = a
+}
+
+priv fn u48_count_contiguous_plot_bars(
+    plot_r: marrow.Rect,
+    samples: [f32],
+    gui_scale: f32,
+) -> u64 {
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 1024i32, 512i32, gui_scale, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let bar_col: u32 = 0x33EE77FFu32
+    plot(mut ctx, "spark", samples, plot_r, bar_col)
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let count: u64 = ctx.inst_count.to_u64()
+    let want_le: u32 = pack_rgba_le(bar_col)
+    let s: f32 = ui_scale(ctx)
+    let inset: f32 = s * 2.0f32
+    let sr: marrow.Rect = snap_rect(plot_r)
+    let ix: f32 = sr.x + inset
+    let iw: f32 = sr.w - inset * 2.0f32
+
+    let found: u64 = 0u64
+    let prev_right: f32 = ix
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * UI_INSTANCE_BYTES
+        if raw[base + 31u64] == 0u8 && wire.get_u32_le(raw, base + 24u64) == want_le {
+            let bx: f32 = wire.get_f32_le(raw, base)
+            let bw: f32 = wire.get_f32_le(raw, base + 8u64)
+            let bh: f32 = wire.get_f32_le(raw, base + 12u64)
+            assert bw >= 1.0f32
+            assert bh >= 1.0f32
+            assert bx == std.f32.floor(bx)
+            assert bw == std.f32.floor(bw)
+            if found == 0u64 {
+                assert bx == ix
+            } else {
+                assert bx == prev_right
+            }
+            prev_right = bx + bw
+            found += 1u64
+        }
+        i += 1u64
+    }
+    assert prev_right == ix + iw
+    found
+}
+
+@budget(max_heap_allocs: 0)
+priv fn u48_hot_pack(inst: UiInstance, clip: marrow.Rect, layer: u8, mut out: [u8; 48]) -> bool {
+    pack_ui_instance_48(inst, clip, layer, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn u48_hot_draw_unicode(mut ctx: UiContext, s: str) {
+    draw_text_raw(mut ctx, s, 8.0f32, 12.0f32, 1.0f32, COLOR_TEXT)
+}
+
+test "ui instance 48 byte le layout packing and shader contract" {
+    assert UI_INSTANCE_48_BYTES == 48u64
+    assert std.mem.size_of<UiInstance48>() == 48u64
+
+    let inst: UiInstance = UiInstance {
+        x: 12.5f32
+        y: 24.25f32
+        w: 64.0f32
+        h: 18.0f32
+        u0: 0x0102u16
+        v0: 0x0304u16
+        u1: 0x0506u16
+        v1: 0x0708u16
+        rgba: pack_rgba_le(0xDEADBEEFu32)
+        radius_px: 3u8
+        border_px: 2u8
+        clip_idx: 29u8
+        flags: FLAG_GLYPH | FLAG_BORDER
+        rgba1: pack_rgba_le(0x11223344u32)
+        aux0: 0xAAu8
+        aux1: 0xBBu8
+        aux2: 0xCCu8
+        aux3: 0xDDu8
+    }
+
+    // Short buffer is rejected without writing.
+    let short_buf: [u8; 47] = [0x5Au8; 47]
+    assert !pack_ui_instance_48(inst, marrow.rect(10.0f32, 20.0f32, 30.0f32, 40.0f32), 7u8, mut short_buf)
+    assert short_buf[0u64] == 0x5Au8 && short_buf[46u64] == 0x5Au8
+
+    // Full 48-byte pack writes tex_layer at byte 30 and clip_x0..clip_y1 at bytes 40..48.
+    let out: [u8; 48] = [0u8; 48]
+    assert u48_hot_pack(inst, marrow.rect(100.0f32, 200.0f32, 320.0f32, 180.0f32), 19u8, mut out)
+    assert u48_approx(wire.get_f32_le(out, 0u64), 12.5f32, 0.0f32)
+    assert u48_approx(wire.get_f32_le(out, 4u64), 24.25f32, 0.0f32)
+    assert u48_approx(wire.get_f32_le(out, 8u64), 64.0f32, 0.0f32)
+    assert u48_approx(wire.get_f32_le(out, 12u64), 18.0f32, 0.0f32)
+    assert wire.get_u16_le(out, 16u64) == 0x0102u16
+    assert wire.get_u16_le(out, 18u64) == 0x0304u16
+    assert wire.get_u16_le(out, 20u64) == 0x0506u16
+    assert wire.get_u16_le(out, 22u64) == 0x0708u16
+    assert out[24u64] == 0xDEu8 && out[25u64] == 0xADu8 && out[26u64] == 0xBEu8 && out[27u64] == 0xEFu8
+    assert out[28u64] == 3u8
+    assert out[29u64] == 2u8
+    assert out[30u64] == 19u8
+    assert out[31u64] == (FLAG_GLYPH | FLAG_BORDER)
+    assert out[32u64] == 0x11u8 && out[33u64] == 0x22u8 && out[34u64] == 0x33u8 && out[35u64] == 0x44u8
+    assert out[36u64] == 0xAAu8 && out[37u64] == 0xBBu8 && out[38u64] == 0xCCu8 && out[39u64] == 0xDDu8
+    assert wire.get_u16_le(out, 40u64) == 100u16
+    assert wire.get_u16_le(out, 42u64) == 200u16
+    assert wire.get_u16_le(out, 44u64) == 420u16
+    assert wire.get_u16_le(out, 46u64) == 380u16
+
+    // Byte-for-byte parity with ui_instance_to_48 + push_instance_48.
+    let rec: UiInstance48 = ui_instance_to_48(inst, marrow.rect(100.0f32, 200.0f32, 320.0f32, 180.0f32), 19u8)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_instance_48(mut b, rec)
+    assert b.len() == UI_INSTANCE_48_BYTES
+    let bv: [u8] = b.view_of()
+    let bi: u64 = 0u64
+    while bi < UI_INSTANCE_48_BYTES {
+        assert bv[bi] == out[bi]
+        bi += 1u64
+    }
+
+    // Clamping: negative origins clamp to 0, huge bounds clamp to 65535, NaN/empty collapse to 0.
+    let clamped: [u8; 48] = [0u8; 48]
+    assert pack_ui_instance_48(inst, marrow.rect(-50.0f32, 10.0f32, 90000.0f32, 70000.0f32), 0u8, mut clamped)
+    assert wire.get_u16_le(clamped, 40u64) == 0u16
+    assert wire.get_u16_le(clamped, 42u64) == 10u16
+    assert wire.get_u16_le(clamped, 44u64) == 65535u16
+    assert wire.get_u16_le(clamped, 46u64) == 65535u16
+
+    let nan: f32 = 0.0f32 / 0.0f32
+    let empty_nan: [u8; 48] = [0u8; 48]
+    assert pack_ui_instance_48(inst, marrow.rect(nan, 0.0f32, 10.0f32, 10.0f32), 0u8, mut empty_nan)
+    assert wire.get_u16_le(empty_nan, 40u64) == 0u16
+    assert wire.get_u16_le(empty_nan, 42u64) == 0u16
+    assert wire.get_u16_le(empty_nan, 44u64) == 0u16
+    assert wire.get_u16_le(empty_nan, 46u64) == 0u16
+
+    let empty_neg: [u8; 48] = [0u8; 48]
+    assert pack_ui_instance_48(inst, marrow.rect(-100.0f32, 0.0f32, 50.0f32, 20.0f32), 0u8, mut empty_neg)
+    assert wire.get_u16_le(empty_neg, 44u64) == 0u16 && wire.get_u16_le(empty_neg, 46u64) == 0u16
+
+    // VSH_UI_48 / FSH_UI_48 contract: GL 3.3 core, zero layout(binding), zero uClips cap.
+    let vb: [u8] = VSH_UI_48
+    let fb: [u8] = FSH_UI_48
+    assert vb[0u64] == 35u8 && fb[0u64] == 35u8
+    assert u48_contains(VSH_UI_48, "#version 330 core")
+    assert u48_contains(VSH_UI_48, "layout(location = 6) in vec4 aClip;")
+    assert u48_contains(VSH_UI_48, "flat out float vTexLayer;")
+    assert !u48_contains(VSH_UI_48, "uClips")
+    assert !u48_contains(VSH_UI_48, "layout(binding")
+    assert u48_contains(FSH_UI_48, "#version 330 core")
+    assert u48_contains(FSH_UI_48, "uniform sampler2DArray uFontArray;")
+    assert u48_contains(FSH_UI_48, "uniform sampler2DArray uItemArray;")
+    assert u48_contains(FSH_UI_48, "uniform sampler2D uKit;")
+    assert u48_contains(FSH_UI_48, "vTexLayer")
+    assert !u48_contains(FSH_UI_48, "uClips")
+    assert !u48_contains(FSH_UI_48, "layout(binding")
+}
+
+test "assemble_layers_48 preserves over 64 distinct sibling and nested clips simultaneously" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 2000i32, 1200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+    // 80 distinct sequential sibling clips (well past legacy uClips[32] cap).
+    let i: u64 = 0u64
+    while i < 80u64 {
+        let x0: f32 = (10u64 + i * 20u64).to_f32()
+        let y0: f32 = (5u64 + i * 10u64).to_f32()
+        let _: u8 = push_clip(mut ctx, marrow.rect(x0, y0, 18.0f32, 14.0f32))
+        rect_fill(mut ctx, marrow.rect(x0, y0, 18.0f32, 14.0f32), COLOR_SURF1, 0u8)
+        pop_clip(mut ctx)
+        i += 1u64
+    }
+
+    assemble_layers(mut ctx)
+    assemble_layers_48(mut ctx)
+    assert ctx.inst_count == 80u32
+    assert ctx.inst_count_48 == 80u32
+    assert ctx.inst_bytes.len() == 80u64 * UI_INSTANCE_BYTES
+    assert ctx.inst_bytes_48.len() == 80u64 * UI_INSTANCE_48_BYTES
+
+    let raw48: [u8] = ctx.inst_bytes_48.view_of()
+    let k: u64 = 0u64
+    while k < 80u64 {
+        let (cx0, cy0, cx1, cy1): (u16, u16, u16, u16) = u48_clip_at(raw48, k)
+        assert cx0 == (10u64 + k * 20u64).to_u16()
+        assert cy0 == (5u64 + k * 10u64).to_u16()
+        assert cx1 == (28u64 + k * 20u64).to_u16()
+        assert cy1 == (19u64 + k * 10u64).to_u16()
+        k += 1u64
+    }
+
+    // 70 distinct nested shrinking clips (exceeding both MAX_CLIPS=32 and MAX_CLIP_STACK=48).
+    begin_frame(mut ctx, 1000i32, 1000i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let d: u64 = 0u64
+    while d < 70u64 {
+        let pad: f32 = (d + 1u64).to_f32()
+        let span: f32 = (900u64 - d * 4u64).to_f32()
+        let _: u8 = push_clip(mut ctx, marrow.rect(pad, pad, span, span))
+        rect_fill(mut ctx, marrow.rect(pad, pad, 10.0f32, 10.0f32), COLOR_INDIGO, 0u8)
+        d += 1u64
+    }
+    // Popover layer resets active 48B scissor clip to root (0, 0, 1000, 1000).
+    push_layer(mut ctx, LAYER_POPOVER)
+    rect_fill(mut ctx, marrow.rect(0.0f32, 0.0f32, 20.0f32, 20.0f32), COLOR_WARN, 0u8)
+    pop_layer(mut ctx)
+
+    // Pop 30 nested clips and verify clip returns to depth 40 (pad=40, span=900-39*4=744).
+    let p: u64 = 0u64
+    while p < 30u64 {
+        pop_clip(mut ctx)
+        p += 1u64
+    }
+    rect_fill(mut ctx, marrow.rect(40.0f32, 40.0f32, 10.0f32, 10.0f32), COLOR_HEALTHY, 0u8)
+
+    // Pop remaining 40 nested clips back to root.
+    let q: u64 = 0u64
+    while q < 40u64 {
+        pop_clip(mut ctx)
+        q += 1u64
+    }
+    rect_fill(mut ctx, marrow.rect(0.0f32, 0.0f32, 5.0f32, 5.0f32), COLOR_CRIMSON, 0u8)
+
+    // Idempotent assemble_layers_48: BASE (72 instances) precedes POPOVER (1 instance).
+    assemble_layers_48(mut ctx)
+    assemble_layers_48(mut ctx)
+    assert ctx.inst_count_48 == 73u32
+    let nr: [u8] = ctx.inst_bytes_48.view_of()
+    let ni: u64 = 0u64
+    while ni < 70u64 {
+        let want_p: u16 = (ni + 1u64).to_u16()
+        let want_e: u16 = want_p + (900u64 - ni * 4u64).to_u16()
+        let (cx0, cy0, cx1, cy1): (u16, u16, u16, u16) = u48_clip_at(nr, ni)
+        assert cx0 == want_p && cy0 == want_p && cx1 == want_e && cy1 == want_e
+        ni += 1u64
+    }
+    let (rx0, ry0, rx1, ry1): (u16, u16, u16, u16) = u48_clip_at(nr, 70u64)
+    assert rx0 == 40u16 && ry0 == 40u16 && rx1 == 784u16 && ry1 == 784u16
+    let (bx0, by0, bx1, by1): (u16, u16, u16, u16) = u48_clip_at(nr, 71u64)
+    assert bx0 == 0u16 && by0 == 0u16 && bx1 == 1000u16 && by1 == 1000u16
+    let (px0, py0, px1, py1): (u16, u16, u16, u16) = u48_clip_at(nr, 72u64)
+    assert px0 == 0u16 && py0 == 0u16 && px1 == 1000u16 && py1 == 1000u16
+}
+
+test "plot_impl emits contiguous edge-to-edge bars with zero 1px gaps" {
+    let s120: [f32; 120] = [0.0f32; 120]
+    let i: u64 = 0u64
+    while i < 120u64 {
+        s120[i] = 4.0f32 + ((i * 7u64) % 19u64).to_f32()
+        i += 1u64
+    }
+    // 120 samples into iw=236 (w=240) and iw=224 (w=228, vitals width): previously had ~1px gaps.
+    assert u48_count_contiguous_plot_bars(marrow.rect(20.0f32, 40.0f32, 240.0f32, 48.0f32), s120, 1.0f32) == 120u64
+    assert u48_count_contiguous_plot_bars(marrow.rect(14.0f32, 40.0f32, 228.0f32, 38.0f32), s120, 1.0f32) == 120u64
+
+    // Non-divisible wide bars: 7 samples into iw=100 (w=104).
+    let s7: [f32; 7] = [1.0f32, 5.0f32, 2.0f32, 9.0f32, 4.0f32, 7.0f32, 3.0f32]
+    assert u48_count_contiguous_plot_bars(marrow.rect(10.0f32, 10.0f32, 104.0f32, 24.0f32), s7, 1.0f32) == 7u64
+
+    // More samples than inner pixels: 120 samples into iw=50 (w=54) -> 50 contiguous 1px bars.
+    assert u48_count_contiguous_plot_bars(marrow.rect(8.0f32, 8.0f32, 54.0f32, 20.0f32), s120, 1.0f32) == 50u64
+
+    // HiDPI gui_scale=2.0 (inset=4, iw=192): 120 samples remain edge-to-edge.
+    assert u48_count_contiguous_plot_bars(marrow.rect(10.0f32, 12.0f32, 200.0f32, 40.0f32), s120, 2.0f32) == 120u64
+}
+
+test "surface SURF_SOLID_RECT border-only strokes and horizontal gradient" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+    // Border-only with transparent fill (rgba0 alpha == 0) emits ONLY 4 crisp 1px strokes.
+    let border_col: u32 = 0xAABBCCFFu32
+    surface(
+        mut ctx,
+        marrow.rect(10.0f32, 20.0f32, 100.0f32, 40.0f32),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0xFF00FF00u32
+            rgba1: border_col
+            radius_px: 0u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_BORDER
+        },
+    )
+    assert ctx.inst_count == 4u32
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let want_le: u32 = pack_rgba_le(border_col)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let base: u64 = i * UI_INSTANCE_BYTES
+        assert raw[base + 31u64] == 0u8
+        assert (raw[base + 31u64] & FLAG_GRADIENT_V) == 0u8
+        assert raw[base + 28u64] == 0u8
+        assert wire.get_u32_le(raw, base + 24u64) == want_le
+        i += 1u64
+    }
+    // Top (10,20,100,1), Bottom (10,59,100,1), Left (10,21,1,38), Right (109,21,1,38).
+    assert wire.get_f32_le(raw, 0u64) == 10.0f32 && wire.get_f32_le(raw, 4u64) == 20.0f32
+    assert wire.get_f32_le(raw, 8u64) == 100.0f32 && wire.get_f32_le(raw, 12u64) == 1.0f32
+    let b1: u64 = UI_INSTANCE_BYTES
+    assert wire.get_f32_le(raw, b1) == 10.0f32 && wire.get_f32_le(raw, b1 + 4u64) == 59.0f32
+    assert wire.get_f32_le(raw, b1 + 8u64) == 100.0f32 && wire.get_f32_le(raw, b1 + 12u64) == 1.0f32
+    let b2: u64 = 2u64 * UI_INSTANCE_BYTES
+    assert wire.get_f32_le(raw, b2) == 10.0f32 && wire.get_f32_le(raw, b2 + 4u64) == 21.0f32
+    assert wire.get_f32_le(raw, b2 + 8u64) == 1.0f32 && wire.get_f32_le(raw, b2 + 12u64) == 38.0f32
+    let b3: u64 = 3u64 * UI_INSTANCE_BYTES
+    assert wire.get_f32_le(raw, b3) == 109.0f32 && wire.get_f32_le(raw, b3 + 4u64) == 21.0f32
+    assert wire.get_f32_le(raw, b3 + 8u64) == 1.0f32 && wire.get_f32_le(raw, b3 + 12u64) == 38.0f32
+
+    // Omitted border_half_px (0) with SURF_FLAG_BORDER still defaults to 4 crisp 1px strokes.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    surface(
+        mut ctx,
+        marrow.rect(0.0f32, 0.0f32, 20.0f32, 10.0f32),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0u32
+            rgba1: 0xFFFFFFFFu32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_BORDER
+        },
+    )
+    assert ctx.inst_count == 4u32
+
+    // 2px border (border_half_px = 4) emits 4 non-overlapping 2px strokes.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    surface(
+        mut ctx,
+        marrow.rect(5.0f32, 5.0f32, 20.0f32, 12.0f32),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0u32
+            rgba1: 0xFFFFFFFFu32
+            radius_px: 0u8
+            border_half_px: 4u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_BORDER
+        },
+    )
+    assert ctx.inst_count == 4u32
+    assemble_layers(mut ctx)
+    let r2: [u8] = ctx.inst_bytes.view_of()
+    assert wire.get_f32_le(r2, 12u64) == 2.0f32
+    assert wire.get_f32_le(r2, 2u64 * UI_INSTANCE_BYTES + 8u64) == 2.0f32
+    assert wire.get_f32_le(r2, 2u64 * UI_INSTANCE_BYTES + 12u64) == 8.0f32
+
+    // Bit 0 (SURF_FLAG_BORDER_ONLY) emits ONLY 4 crisp strokes even when rgba0 is opaque,
+    // picking rgba1 when opaque or falling back to rgba0 when rgba1 is transparent.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    surface(
+        mut ctx,
+        marrow.rect(2.0f32, 3.0f32, 30.0f32, 16.0f32),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0xFF0000FFu32
+            rgba1: 0x00FF00FFu32
+            radius_px: 0u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 1u8
+        },
+    )
+    assert ctx.inst_count == 4u32
+    assemble_layers(mut ctx)
+    assert wire.get_u32_le(ctx.inst_bytes.view_of(), 24u64) == pack_rgba_le(0x00FF00FFu32)
+
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    surface(
+        mut ctx,
+        marrow.rect(2.0f32, 3.0f32, 30.0f32, 16.0f32),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0x1122EEFFu32
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 1u8
+        },
+    )
+    assert ctx.inst_count == 4u32
+    assemble_layers(mut ctx)
+    assert wire.get_u32_le(ctx.inst_bytes.view_of(), 24u64) == pack_rgba_le(0x1122EEFFu32)
+
+    // Both rgba0 and rgba1 transparent with SURF_FLAG_BORDER emits nothing.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    surface(
+        mut ctx,
+        marrow.rect(0.0f32, 0.0f32, 20.0f32, 10.0f32),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0u32
+            rgba1: 0x11223300u32
+            radius_px: 0u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_BORDER
+        },
+    )
+    assert ctx.inst_count == 0u32
+
+    // Rounded border-only emits 1 SDF FLAG_BORDER quad and no gradient fill.
+    surface(
+        mut ctx,
+        marrow.rect(0.0f32, 0.0f32, 40.0f32, 20.0f32),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0u32
+            rgba1: 0xFFFFFFFFu32
+            radius_px: 4u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_BORDER
+        },
+    )
+    assert ctx.inst_count == 1u32
+    assemble_layers(mut ctx)
+    assert ctx.inst_bytes.view_of()[31u64] == FLAG_BORDER
+
+    // Opaque fill + border emits solid fill (no gradient) + 1 border quad.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    surface(
+        mut ctx,
+        marrow.rect(0.0f32, 0.0f32, 50.0f32, 20.0f32),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0x1A1D24FFu32
+            rgba1: 0x343946FFu32
+            radius_px: 0u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_BORDER
+        },
+    )
+    assert ctx.inst_count == 2u32
+    assemble_layers(mut ctx)
+    let fbr: [u8] = ctx.inst_bytes.view_of()
+    assert fbr[31u64] == 0u8
+    assert fbr[UI_INSTANCE_BYTES + 31u64] == FLAG_BORDER
+
+    // SURF_FLAG_GRAD_H emits FLAG_GRADIENT_V with GRAD_AUX3_HORIZONTAL set; plain vertical leaves aux3 == 0.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    surface(
+        mut ctx,
+        marrow.rect(0.0f32, 0.0f32, 80.0f32, 10.0f32),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0xFF0000FFu32
+            rgba1: 0x0000FFFFu32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_GRAD_H
+        },
+    )
+    surface(
+        mut ctx,
+        marrow.rect(0.0f32, 20.0f32, 80.0f32, 10.0f32),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0u32
+            rgba1: 0x000000FFu32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+    assert ctx.inst_count == 2u32
+    assemble_layers(mut ctx)
+    let gr: [u8] = ctx.inst_bytes.view_of()
+    assert gr[31u64] == FLAG_GRADIENT_V && (gr[39u64] & GRAD_AUX3_HORIZONTAL) != 0u8
+    assert gr[UI_INSTANCE_BYTES + 31u64] == FLAG_GRADIENT_V && gr[UI_INSTANCE_BYTES + 39u64] == 0u8
+}
+
+test "draw_text_raw unicode atlas emits real paged glyph UVs for Hello eZheZhong and emoji" {
+    let ctx: UiContext = UiContext.new()
+    assert !ctx.use_unicode_atlas
+
+    // Failed load_default_font_json leaves use_unicode_atlas false.
+    let bad_ok: bool = try {
+        let _ = load_default_font_json(mut ctx, "{bad json")?
+        true
+    } catch {
+        font.McFontError.InvalidJson => false,
+        e => fail e,
+    }
+    assert !bad_ok && !ctx.use_unicode_atlas
+
+    // Successful load_default_font_json sets use_unicode_atlas true.
+    let def_json: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":4}},{\"type\":\"bitmap\",\"file\":\"minecraft:font/u48.png\",\"ascent\":7,\"height\":8,\"chars\":[\"Helo\\u00e9\\u00fc\"]}]}"
+    let loaded: u32 = load_default_font_json(mut ctx, def_json)?
+    assert loaded == 2u32 && ctx.use_unicode_atlas
+
+    // Populate bitmap glyphs for H, e, l, o, e-acute, u-umlaut (6 columns x 8px = 48x8).
+    let sheet: Vec<u8> = u48_make_rgba(48i32, 8i32)
+    u48_set_px(mut sheet, 48i32, 4i32, 1i32, 255u8)  // H: w=5, adv=6
+    u48_set_px(mut sheet, 48i32, 12i32, 2i32, 255u8) // e: w=5, adv=6
+    u48_set_px(mut sheet, 48i32, 17i32, 1i32, 255u8) // l: w=2, adv=3
+    u48_set_px(mut sheet, 48i32, 28i32, 3i32, 255u8) // o: w=5, adv=6
+    u48_set_px(mut sheet, 48i32, 35i32, 2i32, 255u8) // e-acute: w=4, adv=5
+    u48_set_px(mut sheet, 48i32, 44i32, 2i32, 255u8) // u-umlaut: w=5, adv=6
+    let bmp_n: u32 = load_bitmap_provider_by_file(mut ctx.font_bridge, "font/u48.png", std.Vec.view_of(sheet), 48i32, 8i32)?
+    assert bmp_n == 6u32
+
+    // Populate Cyrillic Zhe (0416), CJK Zhong (4E2D), and fire emoji (01F525) via Unifont hex.
+    let hex_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    hex_buf.push_str("0416:00000000C3C3663C3C66C3C300000000\n")
+    hex_buf.push_str("4E2D:010001007FFC4104410441047FFC010001000100010001000100010000000000\n")
+    hex_buf.push_str("01F525:0100038007C00FE01FF03FF83FF87FFC7FFC7FFC3FF83FF81FF00FE007C00000\n")
+    let empty_ov: [font.UnihexSizeOverride; 0] = []
+    let uni_n: u32 = load_unihex_bytes(mut ctx.font_bridge, hex_buf.view_of(), empty_ov)?
+    assert uni_n == 3u32
+
+    // Pack tofu fallback plus two 300x300 glyphs so U+E101 lands on page 1.
+    let tofu_uv: GlyphUv = ensure_tofu_fallback(mut ctx.font_bridge)?
+    let big: Vec<u8> = u48_make_rgba(300i32, 300i32)
+    u48_set_px(mut big, 300i32, 299i32, 0i32, 255u8)
+    let _p0: font.GlyphEntry = font.pack_glyph_rgba(mut ctx.font_bridge.system.atlas, 0xE100u32, 300u16, 300u16, 8i16, 8u16, std.Vec.view_of(big))?
+    let p1: font.GlyphEntry = font.pack_glyph_rgba(mut ctx.font_bridge.system.atlas, 0xE101u32, 300u16, 300u16, 8i16, 8u16, std.Vec.view_of(big))?
+    assert p1.page == 1u16
+
+    // Expected UVs for "Hello e-acute Zhe Zhong".
+    let .Some(g_h) = lookup_glyph_uv(ctx.font_bridge, 0x0048u32) else { assert false; return }
+    let .Some(g_e) = lookup_glyph_uv(ctx.font_bridge, 0x0065u32) else { assert false; return }
+    let .Some(g_l) = lookup_glyph_uv(ctx.font_bridge, 0x006Cu32) else { assert false; return }
+    let .Some(g_o) = lookup_glyph_uv(ctx.font_bridge, 0x006Fu32) else { assert false; return }
+    let .Some(g_ea) = lookup_glyph_uv(ctx.font_bridge, 0x00E9u32) else { assert false; return }
+    let .Some(g_zh) = lookup_glyph_uv(ctx.font_bridge, 0x0416u32) else { assert false; return }
+    let .Some(g_cn) = lookup_glyph_uv(ctx.font_bridge, 0x4E2Du32) else { assert false; return }
+    let .Some(g_uu) = lookup_glyph_uv(ctx.font_bridge, 0x00FCu32) else { assert false; return }
+    let .Some(g_fire) = lookup_glyph_uv(ctx.font_bridge, 0x1F525u32) else { assert false; return }
+    let legacy_q_uv: (u16, u16, u16, u16) = glyph_slot_uv(31u32)
+
+    // Render "Hello \u{00E9}\u{0416}\u{4E2D}\u{00FC}\u{1F525}\u{E101}\u{1F600}" (12 visible glyphs; space emits 0 quads).
+    let sample: str = "Hello \u{00E9}\u{0416}\u{4E2D}\u{00FC}\u{1F525}\u{E101}\u{1F600}"
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    u48_hot_draw_unicode(mut ctx, sample)
+    assemble_layers(mut ctx)
+    assemble_layers_48(mut ctx)
+    assert ctx.inst_count == 12u32
+    assert ctx.inst_count_48 == 12u32
+
+    let raw48: [u8] = ctx.inst_bytes_48.view_of()
+    let raw40: [u8] = ctx.inst_bytes.view_of()
+    let gi: u64 = 0u64
+    while gi < 12u64 {
+        assert u48_flags_at(raw48, gi) == FLAG_GLYPH
+        gi += 1u64
+    }
+
+    assert u48_uv_at(raw48, 0u64) == (g_h.u0, g_h.v0, g_h.u1, g_h.v1)
+    assert u48_uv_at(raw48, 1u64) == (g_e.u0, g_e.v0, g_e.u1, g_e.v1)
+    assert u48_uv_at(raw48, 2u64) == (g_l.u0, g_l.v0, g_l.u1, g_l.v1)
+    assert u48_uv_at(raw48, 3u64) == (g_l.u0, g_l.v0, g_l.u1, g_l.v1)
+    assert u48_uv_at(raw48, 4u64) == (g_o.u0, g_o.v0, g_o.u1, g_o.v1)
+    assert u48_uv_at(raw48, 5u64) == (g_ea.u0, g_ea.v0, g_ea.u1, g_ea.v1)
+    assert u48_uv_at(raw48, 6u64) == (g_zh.u0, g_zh.v0, g_zh.u1, g_zh.v1)
+    assert u48_uv_at(raw48, 7u64) == (g_cn.u0, g_cn.v0, g_cn.u1, g_cn.v1)
+    assert u48_uv_at(raw48, 8u64) == (g_uu.u0, g_uu.v0, g_uu.u1, g_uu.v1)
+    assert u48_uv_at(raw48, 9u64) == (g_fire.u0, g_fire.v0, g_fire.u1, g_fire.v1)
+    assert u48_uv_at(raw48, 10u64) == (p1.u0, p1.v0, p1.u1, p1.v1)
+    assert u48_uv_at(raw48, 11u64) == (tofu_uv.u0, tofu_uv.v0, tofu_uv.u1, tofu_uv.v1)
+
+    // None of the Unicode glyphs collapsed to legacy '?' (slot 31).
+    assert u48_uv_at(raw48, 5u64) != legacy_q_uv
+    assert u48_uv_at(raw48, 6u64) != legacy_q_uv
+    assert u48_uv_at(raw48, 7u64) != legacy_q_uv
+    assert u48_uv_at(raw48, 9u64) != legacy_q_uv
+
+    // Page 0 glyphs carry tex_layer == 0; U+E101 carries tex_layer == 1 in UiInstance48 byte 30 and aux3.
+    assert u48_tex_layer_at(raw48, 5u64) == 0u8
+    assert u48_tex_layer_at(raw48, 10u64) == 1u8
+    assert raw40[10u64 * UI_INSTANCE_BYTES + 39u64] == 1u8
+
+    // Space between 'o' and 'e-acute' skipped 4px: x(o)=8+6+6+3+3=26, x(e-acute)=26+6+4=36.
+    assert u48_approx(wire.get_f32_le(raw48, 4u64 * UI_INSTANCE_48_BYTES), 26.0f32, 0.001f32)
+    assert u48_approx(wire.get_f32_le(raw48, 5u64 * UI_INSTANCE_48_BYTES), 36.0f32, 0.001f32)
+
+    // measure_text_ctx agrees with measure_utf8 when use_unicode_atlas is true.
+    assert u48_approx(measure_text_ctx(ctx, "Hello \u{00E9}\u{0416}\u{4E2D}", 2.0f32), measure_utf8(ctx.font_bridge, "Hello \u{00E9}\u{0416}\u{4E2D}", false).to_f32() * 2.0f32, 0.001f32)
+
+    // Public text() helper also honors use_unicode_atlas and persists across begin_frame.
+    assert ctx.use_unicode_atlas
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert ctx.use_unicode_atlas
+    draw_text_shadow(mut ctx, "\u{00E9}\u{0416}\u{4E2D}", 4.0f32, 4.0f32, 1.0f32, 0xFFFFFFFFu32)
+    assert ctx.inst_count == 6u32
+
+    // Newline handling resets pen_x and advances pen_y by FONT_LINE_H * scale.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    draw_text_raw(mut ctx, "H\r\n\u{4E2D}", 10.0f32, 20.0f32, 2.0f32, 0xFFFFFFFFu32)
+    assemble_layers_48(mut ctx)
+    assert ctx.inst_count_48 == 2u32
+    let mlr: [u8] = ctx.inst_bytes_48.view_of()
+    assert u48_approx(wire.get_f32_le(mlr, UI_INSTANCE_48_BYTES), 10.0f32, 0.001f32)
+    assert u48_approx(wire.get_f32_le(mlr, UI_INSTANCE_48_BYTES + 4u64), 20.0f32 + FONT_LINE_H * 2.0f32, 0.001f32)
+}
+
+test "draw_text_raw unicode mode handles missing tofu gracefully without emitting question mark" {
+    let ctx: UiContext = UiContext.new()
+    ctx.use_unicode_atlas = true
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    // Empty bridge (no tofu packed): emits 0 quads and never falls back to legacy '?'.
+    draw_text_raw(mut ctx, "\u{00E9}\u{4E2D}", 10.0f32, 10.0f32, 1.0f32, COLOR_TEXT)
+    assert ctx.inst_count == 0u32
+}

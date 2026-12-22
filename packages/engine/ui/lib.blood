@@ -65,6 +65,12 @@ pub const ROW_H: f32 = 28.0f32
 /// Exact serialized byte stride of a single `UiInstance`.
 pub const UI_INSTANCE_BYTES: u64 = 40u64
 
+/// Exact serialized byte stride of a single `UiInstance48`.
+pub const UI_INSTANCE_48_BYTES: u64 = 48u64
+
+/// Bit 0 of `aux3` selecting horizontal (`rgba -> rgba1`) interpolation when `FLAG_GRADIENT_V` is set.
+pub const GRAD_AUX3_HORIZONTAL: u8 = 1u8
+
 /// Instance flag bit 0: sample textured bitmap glyph from `uFont`.
 pub const FLAG_GLYPH: u8 = 1u8
 
@@ -130,10 +136,16 @@ priv const GL_NEAREST: i32 = 0x2600i32
 priv const GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
 priv const GL_STREAM_DRAW: u32 = 0x88E0u32
 priv const UI_INITIAL_VBO_BYTES: u64 = 65536u64
+priv const UI_INITIAL_VBO_48_BYTES: u64 = 78624u64
 priv const LAYER_BASE_INIT_BYTES: u64 = 16384u64
+priv const LAYER_BASE_48_INIT_BYTES: u64 = 19680u64
 priv const LAYER_AUX_INIT_BYTES: u64 = 4096u64
+priv const LAYER_AUX_48_INIT_BYTES: u64 = 4944u64
 priv const MAX_LAYER_DEPTH: u64 = 16u64
 priv const MAX_CLIP_STACK: u64 = 48u64
+priv const CLIP_STACK_48_INIT_CAP: u64 = 128u64
+// Matches `marrow.SURF_FLAG_BORDER_ONLY` (bit 0 of `SurfaceStyle.flags`) without editing `packages/sdk`.
+priv const UI_SURF_FLAG_BORDER_ONLY: u8 = 1u8 << 0u8
 priv const MAX_PLOT_BARS: u64 = 512u64
 priv const MD_POPOVER_INIT_CAP: u64 = 64u64
 priv const KEY_KP_ENTER: u32 = 335u32
@@ -227,6 +239,191 @@ pub fn push_instance(mut buf: std.bytes.Bytes, inst: UiInstance) {
     buf.push_byte(inst.aux1)
     buf.push_byte(inst.aux2)
     buf.push_byte(inst.aux3)
+}
+
+// ---------------------------------------------------------------------------
+// 48-byte GPU Instance Record (inline scissor bounds + texture array layer)
+// ---------------------------------------------------------------------------
+
+/// 48-byte GPU instanced quad record matching `VSH_UI_48` / `FSH_UI_48` and the
+/// 7-attribute instanced VAO layout (`tex_layer` at byte `30`, inline clamped
+/// `clip_x0..clip_y1` scissor bounds at bytes `40..48`).
+///
+/// Eliminates the 32-slot `uClips[32]` uniform cap and lets glyph and item quads
+/// address individual `GL_TEXTURE_2D_ARRAY` layers in a single draw call.
+@repr(C) @derive(Copy)
+pub struct UiInstance48 {
+    /// Left edge in logical GUI pixels (offset 0).
+    pub x: f32
+    /// Top edge in logical GUI pixels (offset 4).
+    pub y: f32
+    /// Width in logical GUI pixels (offset 8).
+    pub w: f32
+    /// Height in logical GUI pixels (offset 12).
+    pub h: f32
+    /// Normalized left atlas UV in `0..65535` (offset 16).
+    pub u0: u16
+    /// Normalized top atlas UV in `0..65535` (offset 18).
+    pub v0: u16
+    /// Normalized right atlas UV in `0..65535` (offset 20).
+    pub u1: u16
+    /// Normalized bottom atlas UV in `0..65535` (offset 22).
+    pub v1: u16
+    /// Packed LE `u8[4]` primary color (`0xAABBGGRR`; offset 24).
+    pub rgba: u32
+    /// Corner radius in logical pixels (offset 28).
+    pub radius_px: u8
+    /// Border thickness in logical pixels when `FLAG_BORDER` is set (offset 29).
+    pub border_px: u8
+    /// Zero-based texture array layer index for `uFontArray` / `uItemArray` (offset 30).
+    pub tex_layer: u8
+    /// Rendering flag bitmask (`FLAG_*`; offset 31).
+    pub flags: u8
+    /// Packed LE `u8[4]` secondary color: gradient end / glint / shadow (offset 32).
+    pub rgba1: u32
+    /// Mode parameter 0 (9-slice left inset, tile width, shadow spread, cooldown 0..255; offset 36).
+    pub aux0: u8
+    /// Mode parameter 1 (9-slice top inset or tile height; offset 37).
+    pub aux1: u8
+    /// Mode parameter 2 (9-slice right inset or vertical tile scroll; offset 38).
+    pub aux2: u8
+    /// Mode parameter 3 (9-slice bottom inset, gradient axis bit, or atlas page; offset 39).
+    pub aux3: u8
+    /// Inclusive left scissor bound in logical pixels, clamped to `0..=65535` (offset 40).
+    pub clip_x0: u16
+    /// Inclusive top scissor bound in logical pixels, clamped to `0..=65535` (offset 42).
+    pub clip_y0: u16
+    /// Exclusive right scissor bound in logical pixels, clamped to `0..=65535` (offset 44).
+    pub clip_x1: u16
+    /// Exclusive bottom scissor bound in logical pixels, clamped to `0..=65535` (offset 46).
+    pub clip_y1: u16
+}
+
+priv fn clamp_clip_u16(v: f64) -> u16 {
+    if !std.f64.is_finite(v) || v <= 0.0f64 {
+        0u16
+    } else if v >= 65535.0f64 {
+        65535u16
+    } else {
+        std.f64.floor(v + 0.5f64).to_u16()
+    }
+}
+
+priv fn quantize_clip_rect_u16(clip_rect: marrow.Rect) -> (u16, u16, u16, u16) {
+    if !is_valid_rect(clip_rect) || !(clip_rect.w > 0.0f32) || !(clip_rect.h > 0.0f32) {
+        return (0u16, 0u16, 0u16, 0u16)
+    }
+    let rx0: f64 = clip_rect.x.to_f64()
+    let ry0: f64 = clip_rect.y.to_f64()
+    let rx1: f64 = rx0 + clip_rect.w.to_f64()
+    let ry1: f64 = ry0 + clip_rect.h.to_f64()
+    if !(rx1 > 0.0f64) || !(ry1 > 0.0f64) {
+        return (0u16, 0u16, 0u16, 0u16)
+    }
+    let x0: u16 = clamp_clip_u16(rx0)
+    let y0: u16 = clamp_clip_u16(ry0)
+    let x1: u16 = clamp_clip_u16(rx1)
+    let y1: u16 = clamp_clip_u16(ry1)
+    if x1 <= x0 || y1 <= y0 {
+        (0u16, 0u16, 0u16, 0u16)
+    } else {
+        (x0, y0, x1, y1)
+    }
+}
+
+/// Converts a 40-byte `UiInstance` into a 48-byte `UiInstance48` by embedding
+/// `tex_layer` at byte `30` and clamped `(clip_x0, clip_y0, clip_x1, clip_y1)`
+/// scissor bounds from `clip_rect` at bytes `40..48`.
+pub fn ui_instance_to_48(inst: UiInstance, clip_rect: marrow.Rect, tex_layer: u8) -> UiInstance48 {
+    let (clip_x0, clip_y0, clip_x1, clip_y1): (u16, u16, u16, u16) = quantize_clip_rect_u16(clip_rect)
+    UiInstance48 {
+        x: inst.x
+        y: inst.y
+        w: inst.w
+        h: inst.h
+        u0: inst.u0
+        v0: inst.v0
+        u1: inst.u1
+        v1: inst.v1
+        rgba: inst.rgba
+        radius_px: inst.radius_px
+        border_px: inst.border_px
+        tex_layer
+        flags: inst.flags
+        rgba1: inst.rgba1
+        aux0: inst.aux0
+        aux1: inst.aux1
+        aux2: inst.aux2
+        aux3: inst.aux3
+        clip_x0
+        clip_y0
+        clip_x1
+        clip_y1
+    }
+}
+
+/// Appends `inst` as exactly 48 little-endian bytes onto `buf`.
+pub fn push_instance_48(mut buf: std.bytes.Bytes, inst: UiInstance48) {
+    buf.push_u32_le(inst.x.to_bits())
+    buf.push_u32_le(inst.y.to_bits())
+    buf.push_u32_le(inst.w.to_bits())
+    buf.push_u32_le(inst.h.to_bits())
+    buf.push_u16_le(inst.u0)
+    buf.push_u16_le(inst.v0)
+    buf.push_u16_le(inst.u1)
+    buf.push_u16_le(inst.v1)
+    buf.push_u32_le(inst.rgba)
+    buf.push_byte(inst.radius_px)
+    buf.push_byte(inst.border_px)
+    buf.push_byte(inst.tex_layer)
+    buf.push_byte(inst.flags)
+    buf.push_u32_le(inst.rgba1)
+    buf.push_byte(inst.aux0)
+    buf.push_byte(inst.aux1)
+    buf.push_byte(inst.aux2)
+    buf.push_byte(inst.aux3)
+    buf.push_u16_le(inst.clip_x0)
+    buf.push_u16_le(inst.clip_y0)
+    buf.push_u16_le(inst.clip_x1)
+    buf.push_u16_le(inst.clip_y1)
+}
+
+/// Packs `inst`, clamped scissor bounds from `clip_rect` (`x0, y0, x1, y1` as `u16`
+/// at bytes `40..48`), and `tex_layer` (at byte `30`) into the first 48 little-endian
+/// bytes of `out_48`. Returns `false` without writing when `out_48.len() < 48`.
+pub fn pack_ui_instance_48(
+    inst: UiInstance,
+    clip_rect: marrow.Rect,
+    tex_layer: u8,
+    mut out_48: [u8],
+) -> bool {
+    if out_48.len() < UI_INSTANCE_48_BYTES {
+        return false
+    }
+    let (cx0, cy0, cx1, cy1): (u16, u16, u16, u16) = quantize_clip_rect_u16(clip_rect)
+    wire.put_f32_le(mut out_48, 0u64, inst.x)
+    wire.put_f32_le(mut out_48, 4u64, inst.y)
+    wire.put_f32_le(mut out_48, 8u64, inst.w)
+    wire.put_f32_le(mut out_48, 12u64, inst.h)
+    wire.put_u16_le(mut out_48, 16u64, inst.u0)
+    wire.put_u16_le(mut out_48, 18u64, inst.v0)
+    wire.put_u16_le(mut out_48, 20u64, inst.u1)
+    wire.put_u16_le(mut out_48, 22u64, inst.v1)
+    wire.put_u32_le(mut out_48, 24u64, inst.rgba)
+    out_48[28u64] = inst.radius_px
+    out_48[29u64] = inst.border_px
+    out_48[30u64] = tex_layer
+    out_48[31u64] = inst.flags
+    wire.put_u32_le(mut out_48, 32u64, inst.rgba1)
+    out_48[36u64] = inst.aux0
+    out_48[37u64] = inst.aux1
+    out_48[38u64] = inst.aux2
+    out_48[39u64] = inst.aux3
+    wire.put_u16_le(mut out_48, 40u64, cx0)
+    wire.put_u16_le(mut out_48, 42u64, cy0)
+    wire.put_u16_le(mut out_48, 44u64, cx1)
+    wire.put_u16_le(mut out_48, 46u64, cy1)
+    true
 }
 
 priv struct TooltipLine {
@@ -361,6 +558,10 @@ pub struct UiContext {
     pub inst_bytes: std.bytes.Bytes
     /// Total number of 40-byte instances emitted across all 5 Z-layers this frame.
     pub inst_count: u32
+    /// Concatenated 48-byte `UiInstance48` stream produced by `assemble_layers_48`.
+    pub inst_bytes_48: std.bytes.Bytes
+    /// Total number of 48-byte instances stored in `inst_bytes_48` after `assemble_layers_48`.
+    pub inst_count_48: u32
     /// Semantic `UiNode` records emitted during the current frame.
     pub nodes: Vec<UiNode>
     /// Item/ingredient key currently hovered in an `item_slot` (`0` when none).
@@ -409,6 +610,10 @@ pub struct UiContext {
     pub font_dirty: bool
     /// `true` once a runtime Minecraft `ascii.png` bitmap font has been ingested.
     pub mc_font_loaded: bool
+    /// Paged Unicode font atlas bridge (`GL_TEXTURE_2D_ARRAY`) queried when `use_unicode_atlas` is `true`.
+    pub font_bridge: UiFontBridge
+    /// When `true`, `draw_text_raw` and `measure_text_ctx` resolve full UTF-8 scalars through `font_bridge`.
+    pub use_unicode_atlas: bool
     priv font_tex_w: i32
     priv font_tex_h: i32
     priv font_pending_subs: Vec<PendingTexUpload>
@@ -431,6 +636,11 @@ pub struct UiContext {
     priv layer_popover: std.bytes.Bytes
     priv layer_drag: std.bytes.Bytes
     priv layer_tooltip: std.bytes.Bytes
+    priv layer_bg_48: std.bytes.Bytes
+    priv layer_base_48: std.bytes.Bytes
+    priv layer_popover_48: std.bytes.Bytes
+    priv layer_drag_48: std.bytes.Bytes
+    priv layer_tooltip_48: std.bytes.Bytes
     priv layer_counts: [u32; 5]
     priv layer_stack: [u8; 16]
     priv layer_clip_floor: [u8; 16]
@@ -438,6 +648,8 @@ pub struct UiContext {
     priv layer_clip_depth_saved: [u8; 16]
     priv layer_clip_overflow_saved: [u16; 16]
     priv layer_clip_empty_saved: [u16; 16]
+    priv layer_clip_48_floor: [u64; 16]
+    priv layer_clip_48_saved: [u64; 16]
     priv layer_depth: u8
     priv layer_overflow: u16
     priv current_layer: u8
@@ -448,6 +660,7 @@ pub struct UiContext {
     priv clip_overflow: u16
     priv clip_empty_depth: u16
     priv current_clip: u8
+    priv clip_rects_48: Vec<marrow.Rect>
     priv pending_clicks: Set<str>
     priv pending_sliders: Map<str, f32>
     priv pending_text: Map<str, str>
@@ -475,6 +688,8 @@ pub fn UiContext.new() -> UiContext {
     }
     let lstack: [u8; 16] = [LAYER_BASE; 16]
     let lfloor: [u8; 16] = [1u8; 16]
+    let clip_rects_48: Vec<marrow.Rect> = Vec.with_capacity<marrow.Rect>(CLIP_STACK_48_INIT_CAP)
+    clip_rects_48.push(default_clip)
     UiContext {
         width: 0i32
         height: 0i32
@@ -509,6 +724,8 @@ pub fn UiContext.new() -> UiContext {
         prev_popover_rects: Vec.with_capacity<marrow.Rect>(MD_POPOVER_INIT_CAP)
         inst_bytes: std.bytes.Bytes.with_capacity(UI_INITIAL_VBO_BYTES)
         inst_count: 0u32
+        inst_bytes_48: std.bytes.Bytes.with_capacity(UI_INITIAL_VBO_48_BYTES)
+        inst_count_48: 0u32
         nodes: Vec.new<UiNode>()
         hovered_ingredient: 0u64
         hovered_item: .None
@@ -533,6 +750,8 @@ pub fn UiContext.new() -> UiContext {
         font_pending_h: 0i32
         font_dirty: false
         mc_font_loaded: false
+        font_bridge: UiFontBridge.new()
+        use_unicode_atlas: false
         font_tex_w: 0i32
         font_tex_h: 0i32
         font_pending_subs: Vec.new<PendingTexUpload>()
@@ -555,6 +774,11 @@ pub fn UiContext.new() -> UiContext {
         layer_popover: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
         layer_drag: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
         layer_tooltip: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
+        layer_bg_48: std.bytes.Bytes.with_capacity(LAYER_AUX_48_INIT_BYTES)
+        layer_base_48: std.bytes.Bytes.with_capacity(LAYER_BASE_48_INIT_BYTES)
+        layer_popover_48: std.bytes.Bytes.with_capacity(LAYER_AUX_48_INIT_BYTES)
+        layer_drag_48: std.bytes.Bytes.with_capacity(LAYER_AUX_48_INIT_BYTES)
+        layer_tooltip_48: std.bytes.Bytes.with_capacity(LAYER_AUX_48_INIT_BYTES)
         layer_counts: [0u32; 5]
         layer_stack: lstack
         layer_clip_floor: lfloor
@@ -562,6 +786,8 @@ pub fn UiContext.new() -> UiContext {
         layer_clip_depth_saved: [1u8; 16]
         layer_clip_overflow_saved: [0u16; 16]
         layer_clip_empty_saved: [0u16; 16]
+        layer_clip_48_floor: [1u64; 16]
+        layer_clip_48_saved: [1u64; 16]
         layer_depth: 1u8
         layer_overflow: 0u16
         current_layer: LAYER_BASE
@@ -572,6 +798,7 @@ pub fn UiContext.new() -> UiContext {
         clip_overflow: 0u16
         clip_empty_depth: 0u16
         current_clip: 0u8
+        clip_rects_48: move clip_rects_48
         pending_clicks: Set.new<str>()
         pending_sliders: Map.new<str, f32>()
         pending_text: Map.new<str, str>()
@@ -1155,11 +1382,18 @@ pub fn begin_frame(
     }
     ctx.inst_bytes.clear()
     ctx.inst_count = 0u32
+    ctx.inst_bytes_48.clear()
+    ctx.inst_count_48 = 0u32
     ctx.layer_bg.clear()
     ctx.layer_base.clear()
     ctx.layer_popover.clear()
     ctx.layer_drag.clear()
     ctx.layer_tooltip.clear()
+    ctx.layer_bg_48.clear()
+    ctx.layer_base_48.clear()
+    ctx.layer_popover_48.clear()
+    ctx.layer_drag_48.clear()
+    ctx.layer_tooltip_48.clear()
     let li: u64 = 0u64
     while li < LAYER_COUNT {
         ctx.layer_counts[li] = 0u32
@@ -1171,6 +1405,8 @@ pub fn begin_frame(
     ctx.layer_clip_depth_saved[0u64] = 1u8
     ctx.layer_clip_overflow_saved[0u64] = 0u16
     ctx.layer_clip_empty_saved[0u64] = 0u16
+    ctx.layer_clip_48_floor[0u64] = 1u64
+    ctx.layer_clip_48_saved[0u64] = 1u64
     ctx.layer_depth = 1u8
     ctx.layer_overflow = 0u16
     ctx.current_layer = LAYER_BASE
@@ -1209,6 +1445,8 @@ pub fn begin_frame(
     ctx.clip_overflow = 0u16
     ctx.clip_empty_depth = 0u16
     ctx.current_clip = 0u8
+    ctx.clip_rects_48.clear()
+    ctx.clip_rects_48.push(root_clip)
 }
 
 /// Starts a new immediate-mode UI frame using Minecraft logical GUI coordinates
@@ -1515,20 +1753,32 @@ pub fn push_layer(mut ctx: UiContext, layer: u8) {
     ctx.layer_clip_depth_saved[d] = ctx.clip_depth
     ctx.layer_clip_overflow_saved[d] = ctx.clip_overflow
     ctx.layer_clip_empty_saved[d] = ctx.clip_empty_depth
+    ctx.layer_clip_48_saved[d] = ctx.clip_rects_48.len()
     ctx.clip_overflow = 0u16
     if clamped >= LAYER_POPOVER {
         if ctx.clip_depth.to_u64() < MAX_CLIP_STACK {
             ctx.clip_stack[ctx.clip_depth.to_u64()] = 0u8
             ctx.clip_depth += 1u8
         }
+        ctx.clip_rects_48.push(ctx.clips[0u64])
         ctx.current_clip = 0u8
         ctx.clip_empty_depth = 0u16
     } else if ctx.clip_empty_depth > ctx.clip_depth.to_u16() {
         ctx.clip_empty_depth = ctx.clip_depth.to_u16()
     }
     ctx.layer_clip_floor[d] = ctx.clip_depth
+    ctx.layer_clip_48_floor[d] = ctx.clip_rects_48.len()
     ctx.layer_depth += 1u8
     ctx.current_layer = clamped
+}
+
+priv fn pop_last_clip_rect_48(mut ctx: UiContext) {
+    let _ = try {
+        let _r: marrow.Rect = ctx.clip_rects_48.pop()?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
 }
 
 /// Pops the current Z-layer and restores the previous layer and active clip slot.
@@ -1547,6 +1797,10 @@ pub fn pop_layer(mut ctx: UiContext) {
     ctx.clip_overflow = ctx.layer_clip_overflow_saved[popped]
     ctx.clip_empty_depth = ctx.layer_clip_empty_saved[popped]
     ctx.current_clip = ctx.layer_clip_saved[popped]
+    let saved_48: u64 = ctx.layer_clip_48_saved[popped]
+    while ctx.clip_rects_48.len() > saved_48 {
+        pop_last_clip_rect_48(mut ctx)
+    }
     ctx.current_layer = ctx.layer_stack[(ctx.layer_depth - 1u8).to_u64()]
 }
 
@@ -1579,9 +1833,26 @@ pub fn assemble_layers(mut ctx: UiContext) {
     ctx.inst_count = (ctx.inst_bytes.len() / UI_INSTANCE_BYTES).to_u32()
 }
 
-/// Intersects `r` with the active clip rectangle, allocates a new monotonic slot
-/// in the 32-entry per-frame clip table (so popped clips stay valid for already
-/// queued instances in the single draw call), and returns its clip index.
+/// Finalizes any unclosed staged tooltip and concatenates all 5 per-layer 48-byte
+/// `UiInstance48` buffers (`LAYER_BG` through `LAYER_TOOLTIP`) into `ctx.inst_bytes_48`
+/// for a single instanced draw call. Idempotent within a frame.
+pub fn assemble_layers_48(mut ctx: UiContext) {
+    if ctx.tooltip_active {
+        end_tooltip(mut ctx)
+    }
+    ctx.inst_bytes_48.clear()
+    ctx.inst_bytes_48.push_bytes(ctx.layer_bg_48.view_of())
+    ctx.inst_bytes_48.push_bytes(ctx.layer_base_48.view_of())
+    ctx.inst_bytes_48.push_bytes(ctx.layer_popover_48.view_of())
+    ctx.inst_bytes_48.push_bytes(ctx.layer_drag_48.view_of())
+    ctx.inst_bytes_48.push_bytes(ctx.layer_tooltip_48.view_of())
+    ctx.inst_count_48 = (ctx.inst_bytes_48.len() / UI_INSTANCE_48_BYTES).to_u32()
+}
+
+/// Intersects `r` with the active clip rectangle, pushes the exact intersection
+/// onto the unbounded 48-byte scissor stack, allocates a monotonic slot in the
+/// legacy 32-entry per-frame clip table while space remains, and returns the
+/// legacy clip index (`0..=31`).
 pub fn push_clip(mut ctx: UiContext, r: marrow.Rect) -> u8 {
     let cur: marrow.Rect = effective_clip(ctx)
     let clipped: marrow.Rect = intersect_rect(cur, r)
@@ -1589,12 +1860,14 @@ pub fn push_clip(mut ctx: UiContext, r: marrow.Rect) -> u8 {
     if ctx.clip_depth.to_u64() >= MAX_CLIP_STACK {
         if ctx.clip_overflow < 60000u16 {
             ctx.clip_overflow += 1u16
+            ctx.clip_rects_48.push(clipped)
         }
         if is_empty && ctx.clip_empty_depth == 0u16 {
             ctx.clip_empty_depth = ctx.clip_depth.to_u16() + ctx.clip_overflow
         }
         return ctx.current_clip
     }
+    ctx.clip_rects_48.push(clipped)
     let next_idx: u8 = if ctx.clip_count.to_u64() < MAX_CLIPS {
         let idx: u8 = ctx.clip_count
         ctx.clips[idx.to_u64()] = clipped
@@ -1617,13 +1890,20 @@ pub fn push_clip(mut ctx: UiContext, r: marrow.Rect) -> u8 {
 /// Restores the previous scissor clip rectangle. Popping past the root clip
 /// (or the active layer's clip floor) is a safe no-op.
 pub fn pop_clip(mut ctx: UiContext) {
+    let floor_48: u64 = ctx.layer_clip_48_floor[(ctx.layer_depth - 1u8).to_u64()]
     if ctx.clip_overflow > 0u16 {
         ctx.clip_overflow -= 1u16
+        if ctx.clip_rects_48.len() > floor_48 {
+            pop_last_clip_rect_48(mut ctx)
+        }
     } else {
         let floor: u8 = ctx.layer_clip_floor[(ctx.layer_depth - 1u8).to_u64()]
         if ctx.clip_depth > floor {
             ctx.clip_depth -= 1u8
             ctx.current_clip = ctx.clip_stack[(ctx.clip_depth - 1u8).to_u64()]
+            if ctx.clip_rects_48.len() > floor_48 {
+                pop_last_clip_rect_48(mut ctx)
+            }
         }
     }
     let vdepth: u16 = ctx.clip_depth.to_u16() + ctx.clip_overflow
@@ -1850,6 +2130,10 @@ priv fn effective_clip(ctx: UiContext) -> marrow.Rect {
     if ctx.clip_empty_depth != 0u16 {
         return marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
     }
+    let n: u64 = ctx.clip_rects_48.len()
+    if n > 0u64 {
+        return ctx.clip_rects_48[n - 1u64]
+    }
     ctx.clips[ctx.current_clip.to_u64()]
 }
 
@@ -1886,14 +2170,19 @@ priv fn rect_visible(ctx: UiContext, r: marrow.Rect) -> bool {
 }
 
 priv fn emit_inst(mut ctx: UiContext, inst: UiInstance) {
+    emit_inst_layer(mut ctx, inst, 0u8)
+}
+
+priv fn emit_inst_layer(mut ctx: UiContext, inst: UiInstance, tex_layer: u8) {
     if ctx.clip_empty_depth != 0u16 {
         return
     }
-    if ctx.current_clip != 0u8 {
-        let active_c: marrow.Rect = ctx.clips[ctx.current_clip.to_u64()]
-        if !(active_c.w > 0.0f32 && active_c.h > 0.0f32) {
-            return
-        }
+    let active_c: marrow.Rect = effective_clip(ctx)
+    let floor_48: u64 = ctx.layer_clip_48_floor[(ctx.layer_depth - 1u8).to_u64()]
+    if (ctx.current_clip != 0u8 || ctx.clip_rects_48.len() > floor_48)
+        && !(active_c.w > 0.0f32 && active_c.h > 0.0f32)
+    {
+        return
     }
     if !std.f32.is_finite(inst.x)
         || !std.f32.is_finite(inst.y)
@@ -1904,21 +2193,27 @@ priv fn emit_inst(mut ctx: UiContext, inst: UiInstance) {
     {
         return
     }
+    let inst_48: UiInstance48 = ui_instance_to_48(inst, active_c, tex_layer)
     let l: u8 = ctx.current_layer
     if l == LAYER_BG {
         push_instance(mut ctx.layer_bg, inst)
+        push_instance_48(mut ctx.layer_bg_48, inst_48)
         ctx.layer_counts[0u64] += 1u32
     } else if l == LAYER_BASE {
         push_instance(mut ctx.layer_base, inst)
+        push_instance_48(mut ctx.layer_base_48, inst_48)
         ctx.layer_counts[1u64] += 1u32
     } else if l == LAYER_POPOVER {
         push_instance(mut ctx.layer_popover, inst)
+        push_instance_48(mut ctx.layer_popover_48, inst_48)
         ctx.layer_counts[2u64] += 1u32
     } else if l == LAYER_DRAG {
         push_instance(mut ctx.layer_drag, inst)
+        push_instance_48(mut ctx.layer_drag_48, inst_48)
         ctx.layer_counts[3u64] += 1u32
     } else {
         push_instance(mut ctx.layer_tooltip, inst)
+        push_instance_48(mut ctx.layer_tooltip_48, inst_48)
         ctx.layer_counts[4u64] += 1u32
     }
     ctx.inst_count += 1u32
@@ -2126,6 +2421,74 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
     let pen_x: f32 = start_x
     let pen_y: f32 = snap_px(y)
     let raw: [u8] = content
+    if ctx.use_unicode_atlas {
+        let ui_idx: u64 = 0u64
+        let raw_len: u64 = raw.len()
+        while ui_idx < raw_len {
+            let ub: u8 = raw[ui_idx]
+            if ub == 10u8 {
+                pen_x = start_x
+                pen_y += line_h
+                ui_idx += 1u64
+            } else if ub == 13u8 {
+                ui_idx += 1u64
+            } else {
+                let dec: (u32, u64) = try {
+                    let d: std.text.Decoded = std.bytes.decode_utf8_at(raw, ui_idx)?
+                    let dc: u32 = d.c
+                    let dl: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+                    (dc, dl)
+                } catch {
+                    std.Malformed { .. } => (font.TOFU_CODEPOINT, 1u64),
+                }
+                let cp: u32 = dec.0
+                let step: u64 = dec.1
+                let g_opt: Option<GlyphUv> = lookup_glyph_uv_or_tofu(ctx.font_bridge, cp)
+                if g_opt is .Some(g) {
+                    if g.w > 0u16 && g.h > 0u16 {
+                        let g_scale: f32 = if g.h > 8u16 {
+                            scale * (FONT_CELL_H.to_f32() / g.h.to_f32())
+                        } else {
+                            scale
+                        }
+                        let qw: f32 = g.w.to_f32() * g_scale
+                        let qh: f32 = g.h.to_f32() * g_scale
+                        let gy: f32 = pen_y + (FONT_CAP_H - g.ascent.to_f32()) * scale
+                        let tex_layer: u8 = if g.page > 255u16 { 255u8 } else { g.page.to_u8() }
+                        emit_inst_layer(
+                            mut ctx,
+                            UiInstance {
+                                x: pen_x
+                                y: gy
+                                w: qw
+                                h: qh
+                                u0: g.u0
+                                v0: g.v0
+                                u1: g.u1
+                                v1: g.v1
+                                rgba: packed
+                                radius_px: 0u8
+                                border_px: 0u8
+                                clip_idx: ctx.current_clip
+                                flags: FLAG_GLYPH
+                                rgba1: 0u32
+                                aux0: 0u8
+                                aux1: 0u8
+                                aux2: 0u8
+                                aux3: tex_layer
+                            },
+                            tex_layer,
+                        )
+                    }
+                    pen_x += g.advance.to_f32() * scale
+                } else {
+                    pen_x += font.TOFU_FALLBACK_ADVANCE.to_f32() * scale
+                }
+                ui_idx += step
+            }
+        }
+        return
+    }
     let i: u64 = 0u64
     while i < raw.len() {
         let b: u8 = raw[i]
@@ -3304,12 +3667,18 @@ priv fn plot_impl(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, r
         i += 1u64
     }
 
-    if has_finite && iw > 0.0f32 && ih > 0.0f32 {
+    let iw_snapped: f32 = snap_px(iw)
+    let iw_px: u64 = if iw_snapped <= 0.0f32 {
+        0u64
+    } else if iw_snapped >= 1000000.0f32 {
+        1000000u64
+    } else {
+        iw_snapped.to_u64()
+    }
+    if has_finite && iw_px > 0u64 && ih > 0.0f32 {
         let span: f64 = max_v.to_f64() - min_v.to_f64()
-        let bars: u64 = if n <= MAX_PLOT_BARS { n } else { MAX_PLOT_BARS }
-        let bars_f: f32 = bars.to_f32()
-        let slot_w: f32 = iw / bars_f
-        let bar_w: f32 = max_f32(std.f32.floor(slot_w), 1.0f32)
+        let raw_bars: u64 = if n <= MAX_PLOT_BARS { n } else { MAX_PLOT_BARS }
+        let bars: u64 = if raw_bars <= iw_px { raw_bars } else { iw_px }
         let bi: u64 = 0u64
         while bi < bars {
             let si: u64 = (bi * n) / bars
@@ -3321,9 +3690,14 @@ priv fn plot_impl(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, r
                 0.5f32
             }
             let bh: f32 = max_f32(snap_px(t * ih), 1.0f32)
-            let bx: f32 = snap_px(ix + bi.to_f32() * slot_w)
-            let by: f32 = snap_px(iy + ih - bh)
-            rect_fill(mut ctx, marrow.Rect { x: bx, y: by, w: bar_w, h: bh }, rgba, 0u8)
+            let x0_px: u64 = (bi * iw_px) / bars
+            let x1_px: u64 = ((bi + 1u64) * iw_px) / bars
+            if x1_px > x0_px {
+                let bx: f32 = ix + x0_px.to_f32()
+                let bw: f32 = (x1_px - x0_px).to_f32()
+                let by: f32 = snap_px(iy + ih - bh)
+                rect_fill(mut ctx, marrow.Rect { x: bx, y: by, w: bw, h: bh }, rgba, 0u8)
+            }
             bi += 1u64
         }
     }
@@ -3659,6 +4033,28 @@ pub fn encode_tree_json(ctx: UiContext) -> str {
 // SDK v2 orthogonal composition primitives (12 methods)
 // ---------------------------------------------------------------------------
 
+priv fn emit_sharp_border_strokes(mut ctx: UiContext, dr: marrow.Rect, rgba: u32, stroke_px: u8) {
+    if !(dr.w > 0.0f32) || !(dr.h > 0.0f32) || (rgba & 0xFFu32) == 0u32 || stroke_px == 0u8 {
+        return
+    }
+    let bt: f32 = stroke_px.to_f32()
+    let top_h: f32 = min_f32(bt, dr.h)
+    rect_fill(mut ctx, marrow.Rect { x: dr.x, y: dr.y, w: dr.w, h: top_h }, rgba, 0u8)
+    if dr.h > top_h {
+        let bot_h: f32 = min_f32(bt, dr.h - top_h)
+        rect_fill(mut ctx, marrow.Rect { x: dr.x, y: dr.y + dr.h - bot_h, w: dr.w, h: bot_h }, rgba, 0u8)
+        let mid_h: f32 = dr.h - top_h - bot_h
+        if mid_h > 0.0f32 {
+            let left_w: f32 = min_f32(bt, dr.w)
+            rect_fill(mut ctx, marrow.Rect { x: dr.x, y: dr.y + top_h, w: left_w, h: mid_h }, rgba, 0u8)
+            if dr.w > left_w {
+                let right_w: f32 = min_f32(bt, dr.w - left_w)
+                rect_fill(mut ctx, marrow.Rect { x: dr.x + dr.w - right_w, y: dr.y + top_h, w: right_w, h: mid_h }, rgba, 0u8)
+            }
+        }
+    }
+}
+
 /// Emits a sharp quad, crisp border, 9-slice sprite, tiled sprite, item icon,
 /// outer drop shadow, or radial cooldown sweep described by `style`.
 pub fn surface(mut ctx: UiContext, r: marrow.Rect, style: marrow.SurfaceStyle) {
@@ -3673,15 +4069,38 @@ pub fn surface(mut ctx: UiContext, r: marrow.Rect, style: marrow.SurfaceStyle) {
     } else {
         style.border_half_px / 2u8
     }
-    let has_border: bool = (style.flags & marrow.SURF_FLAG_BORDER) != 0u8 && border_px > 0u8
+    let border_only_flag: bool = (style.flags & UI_SURF_FLAG_BORDER_ONLY) != 0u8
+    let border_flag: bool = (style.flags & marrow.SURF_FLAG_BORDER) != 0u8 || border_only_flag
+    let has_border: bool = border_flag && border_px > 0u8
     if style.mode == marrow.SURF_SOLID_RECT {
         if !(dr.w > 0.0f32) || !(dr.h > 0.0f32) {
             return
         }
-        let is_grad: bool = style.rgba1 != 0u32 && style.rgba1 != style.rgba0
-        if (style.rgba0 & 0xFFu32) != 0u32 || (is_grad && (style.rgba1 & 0xFFu32) != 0u32) {
+        let fill_transparent: bool = (style.rgba0 & 0xFFu32) == 0u32
+        if border_only_flag || (border_flag && fill_transparent) {
+            let bcol: u32 = if (style.rgba1 & 0xFFu32) != 0u32 {
+                style.rgba1
+            } else if (style.rgba0 & 0xFFu32) != 0u32 {
+                style.rgba0
+            } else {
+                0u32
+            }
+            if bcol != 0u32 {
+                let stroke_px: u8 = if border_px > 0u8 { border_px } else { 1u8 }
+                if style.radius_px == 0u8 {
+                    emit_sharp_border_strokes(mut ctx, dr, bcol, stroke_px)
+                } else {
+                    rect_border(mut ctx, dr, bcol, style.radius_px, stroke_px)
+                }
+            }
+            return
+        }
+        let is_grad_h: bool = (style.flags & marrow.SURF_FLAG_GRAD_H) != 0u8
+        let is_grad: bool = style.rgba1 != 0u32 && style.rgba1 != style.rgba0 && (!border_flag || is_grad_h)
+        if !fill_transparent || (is_grad && (style.rgba1 & 0xFFu32) != 0u32) {
             let fl: u8 = if is_grad { FLAG_GRADIENT_V } else { 0u8 }
             let c1: u32 = if is_grad { pack_rgba_le(style.rgba1) } else { 0u32 }
+            let a3: u8 = if is_grad && is_grad_h { style.aux.3 | GRAD_AUX3_HORIZONTAL } else { style.aux.3 }
             emit_inst(
                 mut ctx,
                 UiInstance {
@@ -3702,7 +4121,7 @@ pub fn surface(mut ctx: UiContext, r: marrow.Rect, style: marrow.SurfaceStyle) {
                     aux0: style.aux.0
                     aux1: style.aux.1
                     aux2: style.aux.2
-                    aux3: style.aux.3
+                    aux3: a3
                 },
             )
         }
