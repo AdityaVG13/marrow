@@ -29,8 +29,20 @@ pub const PARTICLE_BLEND_CUTOUT: u32 = 0u32
 /// Particle blend mode `1`: alpha blended (`GL_DEPTH_MASK = GL_FALSE`, `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`).
 pub const PARTICLE_BLEND_ALPHA: u32 = 1u32
 
-/// Particle blend mode `2`: additive glow (`GL_DEPTH_MASK = GL_FALSE`, `SRC_ALPHA / ONE`).
+/// Particle blend mode `2`: premultiplied additive glow (`GL_DEPTH_MASK = GL_FALSE`, `ONE / ONE`).
 pub const PARTICLE_BLEND_ADDITIVE: u32 = 2u32
+
+/// Exact serialized byte stride of `ChunkQuad` (`loc 0..4`, divisor `1`, matching `chunk.CHUNK_QUAD_BYTES`).
+pub const CHUNK_QUAD_BYTES: u64 = 16u64
+
+/// Chunk render pass `0`: opaque solid pass (`GL_DEPTH_MASK = GL_TRUE`, blending disabled).
+pub const CHUNK_PASS_SOLID: u32 = 0u32
+
+/// Chunk render pass `1`: alpha-tested cutout pass (`GL_DEPTH_MASK = GL_TRUE`, blending disabled).
+pub const CHUNK_PASS_CUTOUT: u32 = 1u32
+
+/// Chunk render pass `2`: alpha-blended translucent pass (`GL_DEPTH_MASK = GL_FALSE`, `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`).
+pub const CHUNK_PASS_TRANSLUCENT: u32 = 2u32
 
 /// Exact serialized byte stride of `MaterialHint` (four contiguous `RGBA8` texels).
 pub const MATERIAL_HINT_BYTES: u64 = 16u64
@@ -1220,4 +1232,283 @@ pub fn ParticleRenderer.set_atlas_grid(mut pr: ParticleRenderer, cols: u32, rows
         pr.atlas_rows = r
         pr.grid_dirty = true
     }
+}
+
+priv const CHUNK_SLOT_EMPTY: u32 = 0xFFFF_FFFFu32
+priv const CHUNK_MIN_BUCKETS: u64 = 16u64
+
+/// Computes the camera-relative `f32` world origin of `16x16x16` chunk section
+/// `(sx, sy, sz)` by subtracting `cam_pos` in `f64` before narrowing to `f32`
+/// so rendering stays jitter-free far from the world origin.
+pub fn chunk_section_origin_rel(sx: i32, sy: i32, sz: i32, cam_pos: [f64; 3]) -> [f32; 3] {
+    [
+        (sx.to_i64().to_f64() * CHUNK_SIZE_F64 - cam_pos[0]).to_f32(),
+        (sy.to_i64().to_f64() * CHUNK_SIZE_F64 - cam_pos[1]).to_f32(),
+        (sz.to_i64().to_f64() * CHUNK_SIZE_F64 - cam_pos[2]).to_f32(),
+    ]
+}
+
+/// Uploaded GPU buffers for one `16x16x16` chunk section owned by a `ChunkRenderer`.
+@derive(Copy, Eq)
+pub struct GpuChunkSection {
+    /// Section grid coordinate along X (world X origin is `sx * 16`).
+    pub sx: i32,
+    /// Section grid coordinate along Y (world Y origin is `sy * 16`).
+    pub sy: i32,
+    /// Section grid coordinate along Z (world Z origin is `sz * 16`).
+    pub sz: i32,
+    /// Vertex buffer holding packed `16 B` `ChunkQuad` records.
+    pub vbo: u32,
+    /// Instanced vertex array object binding `vbo` for `VSH_CHUNK_QUAD`.
+    pub vao: u32,
+    /// Number of uploaded `16 B` `ChunkQuad` instances stored in `vbo`.
+    pub quad_count: u32,
+    /// Allocated capacity of `vbo` in bytes (reused in place on remesh when large enough).
+    pub byte_capacity: u64,
+    /// True while this slot holds a live uploaded section (`false` after removal).
+    pub alive: bool,
+}
+
+priv fn empty_chunk_section() -> GpuChunkSection {
+    GpuChunkSection {
+        sx: 0i32,
+        sy: 0i32,
+        sz: 0i32,
+        vbo: 0u32,
+        vao: 0u32,
+        quad_count: 0u32,
+        byte_capacity: 0u64,
+        alive: false,
+    }
+}
+
+/// Persistent GPU renderer for instanced `16 B` `ChunkQuad` chunk sections.
+///
+/// Tracks uploaded `(sx, sy, sz)` sections in a dense slot table indexed by a
+/// power-of-two open-addressed hash table with backward-shift deletion (zero
+/// tombstones). Lookups, draws, and removals run in O(1) expected time with
+/// zero heap allocations.
+pub struct ChunkRenderer {
+    /// Compiled `VSH_CHUNK_QUAD` + `FSH_CHUNK_QUAD` OpenGL program handle (`0` before `init`).
+    pub prog: u32,
+    /// Block texture atlas column count sent via `uChunkAtlasGrid.x` (`>= 1`).
+    pub atlas_cols: u32,
+    /// Block texture atlas row count sent via `uChunkAtlasGrid.y` (`>= 1`).
+    pub atlas_rows: u32,
+    /// Dense slot storage for live and recycled `GpuChunkSection` entries.
+    pub sections: Vec<GpuChunkSection>,
+    /// True after `init` compiles and binds the chunk-quad shader program.
+    pub ready: bool,
+    /// Most recent shader compilation or initialization error message.
+    pub last_error: str,
+    /// Number of currently live uploaded chunk sections.
+    priv live_count: u32,
+    /// Recycled indices inside `sections` released by `remove_section`.
+    priv free_slots: Vec<u32>,
+    /// Open-addressed hash table mapping `(sx, sy, sz)` to `sections` index (`CHUNK_SLOT_EMPTY` if empty).
+    priv buckets: Vec<u32>,
+    /// True when `uChunkAtlasGrid` must be uploaded before the next draw.
+    priv grid_dirty: bool,
+}
+
+@overflow(wrap)
+priv fn hash_section_coord(sx: i32, sy: i32, sz: i32) -> u64 {
+    let hx: u64 = sx.to_i64().to_u64() * 0x9E37_79B1_85EB_CA87u64
+    let hy: u64 = sy.to_i64().to_u64() * 0xC2B2_AE3D_27D4_EB4Fu64
+    let hz: u64 = sz.to_i64().to_u64() * 0x1656_67B1_9E37_79F9u64
+    let x: u64 = hx ^ hy ^ hz
+    x = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    x = (x ^ (x >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    x ^ (x >> 31u64)
+}
+
+priv fn chunk_next_pow2(n: u64) -> u64 {
+    let cap: u64 = CHUNK_MIN_BUCKETS
+    while cap < n && cap < (1u64 << 62u64) {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+/// Creates an uninitialized `ChunkRenderer` with zero initial section capacity and a `1x1` atlas grid.
+pub fn ChunkRenderer.new() -> ChunkRenderer {
+    ChunkRenderer {
+        prog: 0u32,
+        atlas_cols: 1u32,
+        atlas_rows: 1u32,
+        sections: Vec.new<GpuChunkSection>(),
+        ready: false,
+        last_error: "",
+        live_count: 0u32,
+        free_slots: Vec.new<u32>(),
+        buckets: Vec.new<u32>(),
+        grid_dirty: true,
+    }
+}
+
+/// Creates an uninitialized `ChunkRenderer` pre-sized to track `section_cap`
+/// simultaneous chunk sections without further table allocations.
+pub fn ChunkRenderer.with_capacity(section_cap: u64) -> ChunkRenderer {
+    let buckets: Vec<u32> = if section_cap > 0u64 {
+        Vec.filled<u32>(chunk_next_pow2(section_cap * 2u64), CHUNK_SLOT_EMPTY)
+    } else {
+        Vec.new<u32>()
+    }
+    ChunkRenderer {
+        prog: 0u32,
+        atlas_cols: 1u32,
+        atlas_rows: 1u32,
+        sections: Vec.with_capacity<GpuChunkSection>(section_cap),
+        ready: false,
+        last_error: "",
+        live_count: 0u32,
+        free_slots: Vec.with_capacity<u32>(section_cap),
+        buckets: buckets,
+        grid_dirty: true,
+    }
+}
+
+/// Returns the number of currently uploaded live chunk sections in `cr`.
+pub fn ChunkRenderer.section_count(cr: ChunkRenderer) -> u32 {
+    cr.live_count
+}
+
+/// Sets the block texture atlas grid dimensions (`cols x rows`, clamped to `>= 1`)
+/// for `uChunkAtlasGrid`. Applied automatically on the next `draw_section`.
+pub fn ChunkRenderer.set_atlas_grid(mut cr: ChunkRenderer, cols: u32, rows: u32) {
+    let c: u32 = if cols > 0u32 { cols } else { 1u32 }
+    let r: u32 = if rows > 0u32 { rows } else { 1u32 }
+    if cr.atlas_cols != c || cr.atlas_rows != r {
+        cr.atlas_cols = c
+        cr.atlas_rows = r
+        cr.grid_dirty = true
+    }
+}
+
+priv fn chunk_bucket_find(cr: ChunkRenderer, sx: i32, sy: i32, sz: i32) -> (bool, u64, u32) {
+    let cap: u64 = cr.buckets.len()
+    if cap == 0u64 {
+        return (false, 0u64, CHUNK_SLOT_EMPTY)
+    }
+    let mask: u64 = cap - 1u64
+    let idx: u64 = hash_section_coord(sx, sy, sz) & mask
+    let steps: u64 = 0u64
+    while steps < cap {
+        let slot: u32 = cr.buckets[idx]
+        if slot == CHUNK_SLOT_EMPTY {
+            return (false, idx, CHUNK_SLOT_EMPTY)
+        }
+        let sec: GpuChunkSection = cr.sections[slot.to_u64()]
+        if sec.alive && sec.sx == sx && sec.sy == sy && sec.sz == sz {
+            return (true, idx, slot)
+        }
+        idx = (idx + 1u64) & mask
+        steps += 1u64
+    }
+    (false, 0u64, CHUNK_SLOT_EMPTY)
+}
+
+priv fn chunk_bucket_ensure(mut cr: ChunkRenderer) {
+    let need: u64 = (cr.live_count.to_u64() + 1u64) * 2u64
+    if cr.buckets.len() >= need && cr.buckets.len() >= CHUNK_MIN_BUCKETS {
+        return
+    }
+    let new_cap: u64 = chunk_next_pow2(need)
+    let new_buckets: Vec<u32> = Vec.filled<u32>(new_cap, CHUNK_SLOT_EMPTY)
+    let mask: u64 = new_cap - 1u64
+    let i: u64 = 0u64
+    let n: u64 = cr.sections.len()
+    while i < n {
+        let sec: GpuChunkSection = cr.sections[i]
+        if sec.alive {
+            let b: u64 = hash_section_coord(sec.sx, sec.sy, sec.sz) & mask
+            while new_buckets[b] != CHUNK_SLOT_EMPTY {
+                b = (b + 1u64) & mask
+            }
+            new_buckets[b] = i.to_u32()
+        }
+        i += 1u64
+    }
+    cr.buckets = new_buckets
+}
+
+priv fn chunk_bucket_delete(mut cr: ChunkRenderer, hole_init: u64) {
+    let cap: u64 = cr.buckets.len()
+    let mask: u64 = cap - 1u64
+    let hole: u64 = hole_init
+    let cur: u64 = (hole + 1u64) & mask
+    let steps: u64 = 0u64
+    while steps < cap {
+        let slot: u32 = cr.buckets[cur]
+        if slot == CHUNK_SLOT_EMPTY {
+            break
+        }
+        let sec: GpuChunkSection = cr.sections[slot.to_u64()]
+        let home: u64 = hash_section_coord(sec.sx, sec.sy, sec.sz) & mask
+        let dist_cur: u64 = (cur + cap - home) & mask
+        let dist_hole: u64 = (cur + cap - hole) & mask
+        if dist_cur >= dist_hole {
+            cr.buckets[hole] = slot
+            hole = cur
+        }
+        cur = (cur + 1u64) & mask
+        steps += 1u64
+    }
+    cr.buckets[hole] = CHUNK_SLOT_EMPTY
+}
+
+/// Looks up the uploaded `GpuChunkSection` at `(sx, sy, sz)` in O(1) expected time
+/// with zero heap allocations, or `.None` if absent.
+pub fn ChunkRenderer.get_section(cr: ChunkRenderer, sx: i32, sy: i32, sz: i32) -> Option<GpuChunkSection> {
+    let hit: (bool, u64, u32) = chunk_bucket_find(cr, sx, sy, sz)
+    if hit.0 {
+        .Some(cr.sections[hit.2.to_u64()])
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `cr` holds a live uploaded section at `(sx, sy, sz)`.
+pub fn ChunkRenderer.has_section(cr: ChunkRenderer, sx: i32, sy: i32, sz: i32) -> bool {
+    chunk_bucket_find(cr, sx, sy, sz).0
+}
+
+priv fn chunk_upsert_slot(mut cr: ChunkRenderer, sec: GpuChunkSection) -> u32 {
+    let hit: (bool, u64, u32) = chunk_bucket_find(cr, sec.sx, sec.sy, sec.sz)
+    if hit.0 {
+        cr.sections[hit.2.to_u64()] = sec
+        return hit.2 + 1u32
+    }
+    chunk_bucket_ensure(mut cr)
+    let miss: (bool, u64, u32) = chunk_bucket_find(cr, sec.sx, sec.sy, sec.sz)
+    let recycled: u32 = if cr.free_slots.len() > 0u64 {
+        try { cr.free_slots.pop()? } catch { std.NotFound { .. } => CHUNK_SLOT_EMPTY }
+    } else {
+        CHUNK_SLOT_EMPTY
+    }
+    let slot: u32 = if recycled != CHUNK_SLOT_EMPTY {
+        cr.sections[recycled.to_u64()] = sec
+        recycled
+    } else {
+        let next: u32 = cr.sections.len().to_u32()
+        cr.sections.push(sec)
+        next
+    }
+    cr.buckets[miss.1] = slot
+    cr.live_count += 1u32
+    slot + 1u32
+}
+
+priv fn chunk_remove_slot(mut cr: ChunkRenderer, sx: i32, sy: i32, sz: i32) -> Option<GpuChunkSection> {
+    let hit: (bool, u64, u32) = chunk_bucket_find(cr, sx, sy, sz)
+    if !hit.0 {
+        return .None
+    }
+    let slot: u32 = hit.2
+    let prev: GpuChunkSection = cr.sections[slot.to_u64()]
+    cr.sections[slot.to_u64()] = empty_chunk_section()
+    cr.free_slots.push(slot)
+    cr.live_count -= 1u32
+    chunk_bucket_delete(mut cr, hit.1)
+    .Some(prev)
 }

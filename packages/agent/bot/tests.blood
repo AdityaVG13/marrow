@@ -579,3 +579,486 @@ test "cancel_active_job_advances_fifo_and_queued_gotos_compact" {
     let _: VirtualInput = step_tick(mut ctrl, pose, false, 50u64)
     assert is_idle(ctrl)
 }
+
+priv fn assert_vi_finite(vi: VirtualInput) {
+    assert std.f32.is_finite(vi.yaw)
+    assert std.f32.is_finite(vi.pitch)
+    assert vi.pitch >= -90.0f32 && vi.pitch <= 90.0f32
+    if vi.yaw == 0.0f32 {
+        assert std.f32.to_bits(vi.yaw) == 0u32
+    }
+    if vi.pitch == 0.0f32 {
+        assert std.f32.to_bits(vi.pitch) == 0u32
+    }
+}
+
+test "non_finite_pose_and_targets_fail_or_clamp_without_nan" {
+    let ctrl: BotController = BotController.new()
+    let bad_vals: [f64; 3] = [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY]
+    let tick: u64 = 1u64
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let bv: f64 = bad_vals[i]
+        let bad_poses: [BotPose; 4] = [
+            bot_pose(bv, 0.0f64, 0.0f64, 0.0f32, 0.0f32),
+            bot_pose(0.0f64, bv, 0.0f64, 0.0f32, 0.0f32),
+            bot_pose(0.0f64, 0.0f64, bv, 0.0f32, 0.0f32),
+            BotPose {
+                x: 0.0f64
+                y: 0.0f64
+                z: 0.0f64
+                eye_y: bv
+                yaw: 0.0f32
+                pitch: 0.0f32
+                vx: 0.0f32
+                vy: 0.0f32
+                vz: 0.0f32
+                on_ground: true
+                in_water: false
+            },
+        ]
+        let p: u64 = 0u64
+        while p < 4u64 {
+            let bp: BotPose = bad_poses[p]
+            let wp: [(i32, i32, i32); 1] = [(2i32, 0i32, 0i32)]
+            let j1: u32 = enqueue_look(mut ctrl, 5.0f64, 1.62f64, 0.0f64, 45.0f32, 10u32)
+            let j2: u32 = enqueue_goto(mut ctrl, wp, 0.35f32, false, 10u32)
+            let j3: u32 = enqueue_dig(mut ctrl, 1i32, 0i32, 0i32, mesh.FACE_UP, 5u32, 10u32)
+            let j4: u32 = enqueue_place(mut ctrl, 1i32, 0i32, 0i32, mesh.FACE_UP, 0.5f32, 0.5f32, false, 0i8)
+            let j5: u32 = enqueue_interact(mut ctrl, 1i32, 0i32, 0i32, mesh.FACE_UP, 0.5f32, 0.5f32, false)
+            let j6: u32 = enqueue_attack(mut ctrl, 1.0f64, 1.0f64, 1.0f64, 1u32)
+            let j7: u32 = enqueue_follow(mut ctrl, 5.0f64, 0.0f64, 0.0f64, 1.0f32, false, 10u32)
+            let ids: [u32; 7] = [j1, j2, j3, j4, j5, j6, j7]
+            let k: u64 = 0u64
+            while k < 7u64 {
+                let vi: VirtualInput = step_tick(mut ctrl, bp, false, tick)
+                tick += 1u64
+                assert_vi_finite(vi)
+                assert vi == VirtualInput.zero()
+                let .Some(res) = job_result(ctrl, ids[k]) else { assert false; return }
+                assert res.state == .Failed
+                assert res.reason == "invalid_pose"
+                k += 1u64
+            }
+            p += 1u64
+        }
+        i += 1u64
+    }
+    assert is_idle(ctrl)
+
+    // Subsequent valid job after invalid poses runs cleanly with no poisoned stuck anchor.
+    let good: BotPose = bot_pose(0.5f64, 0.0f64, 0.5f64, 0.0f32, 0.0f32)
+    let j_ok: u32 = enqueue_goto(mut ctrl, [(0i32, 0i32, 0i32)], 0.35f32, false, 10u32)
+    assert step_tick(mut ctrl, good, false, tick) == VirtualInput.zero()
+    tick += 1u64
+    let .Some(r_ok) = job_result(ctrl, j_ok) else { assert false; return }
+    assert r_ok.state == .Succeeded
+
+    // Non-finite yaw/pitch with finite position: snap look succeeds in 1 tick.
+    let bad_ang_pose: BotPose = bot_pose(0.0f64, 0.0f64, 0.0f64, std.f32.NAN, std.f32.INFINITY)
+    let j_snap: u32 = enqueue_look(mut ctrl, -5.0f64, 1.62f64, 0.0f64, 0.0f32, 10u32)
+    let vi_snap: VirtualInput = step_tick(mut ctrl, bad_ang_pose, false, tick)
+    tick += 1u64
+    assert_vi_finite(vi_snap)
+    assert approx_f32(vi_snap.yaw, 90.0f32, 1.0e-4f32)
+    assert approx_f32(vi_snap.pitch, 0.0f32, 1.0e-4f32)
+    assert is_idle(ctrl)
+    let .Some(r_snap) = job_result(ctrl, j_snap) else { assert false; return }
+    assert r_snap.state == .Succeeded
+
+    // Move is a pure duration hold and still emits finite neutral angles with NaN pose.
+    let j_mv: u32 = enqueue_move(mut ctrl, true, false, false, false, false, false, false, 1u32)
+    let vi_mv: VirtualInput = step_tick(mut ctrl, bot_pose(std.f64.NAN, std.f64.NAN, std.f64.NAN, std.f32.NAN, std.f32.NAN), false, tick)
+    tick += 1u64
+    assert vi_mv.forward
+    assert_vi_finite(vi_mv)
+    let .Some(r_mv) = job_result(ctrl, j_mv) else { assert false; return }
+    assert r_mv.state == .Succeeded
+
+    // Non-finite target coordinates fail with invalid_target instead of steering to (0, 0).
+    let jt1: u32 = enqueue_look(mut ctrl, std.f64.NAN, 0.0f64, 0.0f64, 45.0f32, 10u32)
+    let jt2: u32 = enqueue_attack(mut ctrl, 0.0f64, std.f64.INFINITY, 0.0f64, 2u32)
+    let jt3: u32 = enqueue_follow(mut ctrl, 0.0f64, 0.0f64, std.f64.NEG_INFINITY, 1.0f32, false, 10u32)
+    let tids: [u32; 3] = [jt1, jt2, jt3]
+    let ti: u64 = 0u64
+    while ti < 3u64 {
+        let vi: VirtualInput = step_tick(mut ctrl, good, false, tick)
+        tick += 1u64
+        assert_vi_finite(vi)
+        assert vi == VirtualInput.zero()
+        let .Some(rt) = job_result(ctrl, tids[ti]) else { assert false; return }
+        assert rt.state == .Failed
+        assert rt.reason == "invalid_target"
+        ti += 1u64
+    }
+
+    // update_follow_target rejects non-finite updates and keeps tracking the prior target.
+    let jf: u32 = enqueue_follow(mut ctrl, 10.0f64, 0.0f64, 0.5f64, 1.0f32, false, 10u32)
+    let vif1: VirtualInput = step_tick(mut ctrl, good, false, tick)
+    tick += 1u64
+    assert_vi_finite(vif1)
+    assert !update_follow_target(mut ctrl, std.f64.NAN, 0.0f64, 0.0f64)
+    assert !update_follow_target(mut ctrl, 0.0f64, std.f64.INFINITY, 0.0f64)
+    let vif2: VirtualInput = step_tick(mut ctrl, good, false, tick)
+    tick += 1u64
+    assert_vi_finite(vif2)
+    assert active_job_id(ctrl) == jf
+    cancel_all(mut ctrl)
+
+    // Corrupted public config fields (turn_rate_deg, stuck_min_dist, next_job_id) stay safe.
+    ctrl.turn_rate_deg = std.f32.NAN
+    ctrl.stuck_min_dist = std.f64.NAN
+    ctrl.next_job_id = 0u32
+    let j_cfg: u32 = enqueue_goto(mut ctrl, [(10i32, 0i32, 0i32)], 0.35f32, false, 10u32)
+    assert j_cfg == 1u32
+    let vi_c1: VirtualInput = step_tick(mut ctrl, good, false, tick)
+    tick += 1u64
+    assert_vi_finite(vi_c1)
+    assert approx_f32(vi_c1.yaw, -DEFAULT_TURN_RATE_DEG, 1.0e-3f32)
+    // Moving 0.5 blocks resets stuck timer despite NaN stuck_min_dist.
+    let moved_pose: BotPose = bot_pose(1.0f64, 0.0f64, 0.5f64, vi_c1.yaw, 0.0f32)
+    let vi_c2: VirtualInput = step_tick(mut ctrl, moved_pose, false, tick)
+    tick += 1u64
+    assert_vi_finite(vi_c2)
+    assert ctrl.stuck_ticks == 0u32
+    cancel_all(mut ctrl)
+
+    // look_direction, aim_angles extreme magnitudes, and box_face_hit_point non-finite AABB.
+    let ld_nan: math.V3 = look_direction(std.f32.NAN, std.f32.NEG_INFINITY)
+    assert std.f32.is_finite(ld_nan.x) && std.f32.is_finite(ld_nan.y) && std.f32.is_finite(ld_nan.z)
+    let ld_inf: math.V3 = look_direction(std.f32.INFINITY, std.f32.NAN)
+    assert std.f32.is_finite(ld_inf.x) && std.f32.is_finite(ld_inf.y) && std.f32.is_finite(ld_inf.z)
+    let ld_big: math.V3 = look_direction(1.0e30f32, 200.0f32)
+    assert std.f32.is_finite(ld_big.x) && std.f32.is_finite(ld_big.y) && std.f32.is_finite(ld_big.z)
+
+    let (yh, ph): (f32, f32) = aim_angles(-1.5e308f64, 0.0f64, -1.5e308f64, 1.5e308f64, 0.0f64, 1.5e308f64)
+    assert approx_f32(yh, -45.0f32, 1.0e-3f32) && approx_f32(ph, 0.0f32, 1.0e-3f32)
+    let (y2, p2): (f32, f32) = aim_angles(0.0f64, 0.0f64, 0.0f64, 1.0e200f64, 1.0e200f64, 1.0e200f64)
+    assert approx_f32(y2, -45.0f32, 1.0e-3f32) && approx_f32(p2, -35.26439f32, 1.0e-2f32)
+    let (yt, pt): (f32, f32) = aim_angles(0.0f64, 0.0f64, 0.0f64, 1.0e-200f64, 1.0e-200f64, 1.0e-200f64)
+    assert approx_f32(yt, -45.0f32, 1.0e-3f32) && approx_f32(pt, -35.26439f32, 1.0e-2f32)
+
+    let bad_box: mesh.Aabb = mesh.Aabb {
+        min_x: std.f32.NAN
+        min_y: 0.0f32
+        min_z: 0.0f32
+        max_x: 1.0f32
+        max_y: 1.0f32
+        max_z: 1.0f32
+        tag: 0u16
+    }
+    let (bx, by, bz): (f64, f64, f64) = box_face_hit_point(3i32, 4i32, 5i32, bad_box, mesh.FACE_UP, 0.2f32, 0.8f32)
+    assert approx_f64(bx, 3.5f64, 1.0e-9f64) && approx_f64(by, 4.5f64, 1.0e-9f64) && approx_f64(bz, 5.5f64, 1.0e-9f64)
+    let inf_box: mesh.Aabb = mesh.Aabb {
+        min_x: 0.0f32
+        min_y: 0.0f32
+        min_z: 0.0f32
+        max_x: std.f32.INFINITY
+        max_y: 1.0f32
+        max_z: 1.0f32
+        tag: 0u16
+    }
+    let (ix, iy, iz): (f64, f64, f64) = box_face_hit_point(3i32, 4i32, 5i32, inf_box, mesh.FACE_NORTH, 0.2f32, 0.8f32)
+    assert approx_f64(ix, 3.5f64, 1.0e-9f64) && approx_f64(iy, 4.5f64, 1.0e-9f64) && approx_f64(iz, 5.5f64, 1.0e-9f64)
+
+    // Negative zero yaw/pitch normalize to +0.0 without sign bit.
+    let nz_pose: BotPose = bot_pose(0.0f64, 0.0f64, 0.0f64, -0.0f32, -0.0f32)
+    let _: u32 = enqueue_look(mut ctrl, 0.0f64, 1.62f64, 5.0f64, 0.0f32, 5u32)
+    let vinz: VirtualInput = step_tick(mut ctrl, nz_pose, false, tick)
+    tick += 1u64
+    assert_vi_finite(vinz)
+    assert std.f32.to_bits(vinz.yaw) == 0u32 && std.f32.to_bits(vinz.pitch) == 0u32
+
+    // Huge finite Y outside i32 range must not trap/UB in Goto or Follow jump checks.
+    let huge_pose: BotPose = bot_pose(0.5f64, 1.0e20f64, 0.5f64, 0.0f32, 0.0f32)
+    let _: u32 = enqueue_goto(mut ctrl, [(5i32, 0i32, 0i32)], 0.35f32, false, 2u32)
+    let vih1: VirtualInput = step_tick(mut ctrl, huge_pose, false, tick)
+    tick += 1u64
+    assert_vi_finite(vih1)
+    assert !vih1.jump
+    cancel_all(mut ctrl)
+    let _: u32 = enqueue_follow(mut ctrl, 5.0f64, 2.0e20f64, 0.5f64, 1.0f32, false, 2u32)
+    let vih2: VirtualInput = step_tick(mut ctrl, huge_pose, false, tick)
+    assert_vi_finite(vih2)
+    assert vih2.jump
+}
+
+test "yaw_wrap_around_boundary_and_look_convergence" {
+    // Rounding edge: (-1e-10) - (-180) is 179.9999999999 in f64, must wrap to -180 in f32.
+    let edge: f32 = angle_delta(-180.0f32, -1.0e-10f32)
+    assert edge >= -180.0f32 && edge < 180.0f32
+    assert edge == -180.0f32
+
+    let ctrl: BotController = BotController.new()
+
+    // Smooth look across +179 -> -179 (2 deg short arc at 1 deg/tick, never near yaw 0).
+    let d_neg179: math.V3 = look_direction(-179.0f32, 0.0f32)
+    let p1: BotPose = bot_pose(0.0f64, 0.0f64, 0.0f64, 179.0f32, 0.0f32)
+    let j1: u32 = enqueue_look(mut ctrl, d_neg179.x.to_f64() * 10.0f64, 1.62f64, d_neg179.z.to_f64() * 10.0f64, 1.0f32, 10u32)
+    let v1: VirtualInput = step_tick(mut ctrl, p1, false, 1u64)
+    assert_vi_finite(v1)
+    assert v1.yaw == -180.0f32
+    assert !is_idle(ctrl)
+    p1.yaw = v1.yaw
+    let v2: VirtualInput = step_tick(mut ctrl, p1, false, 2u64)
+    assert_vi_finite(v2)
+    assert approx_f32(v2.yaw, -179.0f32, 1.0e-3f32)
+    assert is_idle(ctrl)
+    let .Some(r1) = job_result(ctrl, j1) else { assert false; return }
+    assert r1.state == .Succeeded && r1.elapsed_ticks == 2u32
+
+    // Reverse arc from unwrapped 541.0 (== -179.0) -> +179.0 (2 deg short arc).
+    let d_pos179: math.V3 = look_direction(179.0f32, 0.0f32)
+    let p2: BotPose = bot_pose(0.0f64, 0.0f64, 0.0f64, 541.0f32, 0.0f32)
+    let j2: u32 = enqueue_look(mut ctrl, d_pos179.x.to_f64() * 10.0f64, 1.62f64, d_pos179.z.to_f64() * 10.0f64, 1.0f32, 10u32)
+    let u1: VirtualInput = step_tick(mut ctrl, p2, false, 3u64)
+    assert u1.yaw == -180.0f32
+    p2.yaw = u1.yaw
+    let u2: VirtualInput = step_tick(mut ctrl, p2, false, 4u64)
+    assert approx_f32(u2.yaw, 179.0f32, 1.0e-3f32)
+    assert is_idle(ctrl)
+    let .Some(r2) = job_result(ctrl, j2) else { assert false; return }
+    assert r2.state == .Succeeded && r2.elapsed_ticks == 2u32
+
+    // Coincident look (target == eye) succeeds in 1 tick preserving current yaw/pitch.
+    let p3: BotPose = bot_pose(2.0f64, 64.0f64, -3.0f64, 123.5f32, -22.0f32)
+    let j3: u32 = enqueue_look(mut ctrl, 2.0f64, 65.62f64, -3.0f64, 5.0f32, 20u32)
+    let vc: VirtualInput = step_tick(mut ctrl, p3, false, 5u64)
+    assert approx_f32(vc.yaw, 123.5f32, 1.0e-5f32)
+    assert approx_f32(vc.pitch, -22.0f32, 1.0e-5f32)
+    assert is_idle(ctrl)
+    let .Some(r3) = job_result(ctrl, j3) else { assert false; return }
+    assert r3.state == .Succeeded && r3.elapsed_ticks == 1u32
+
+    // Purely vertical look preserves yaw while pitching to -90.
+    let j4: u32 = enqueue_look(mut ctrl, 2.0f64, 80.0f64, -3.0f64, 45.0f32, 10u32)
+    let vv1: VirtualInput = step_tick(mut ctrl, p3, false, 6u64)
+    assert approx_f32(vv1.yaw, 123.5f32, 1.0e-5f32)
+    assert approx_f32(vv1.pitch, -67.0f32, 1.0e-4f32)
+    p3.pitch = vv1.pitch
+    let vv2: VirtualInput = step_tick(mut ctrl, p3, false, 7u64)
+    assert approx_f32(vv2.yaw, 123.5f32, 1.0e-5f32)
+    assert approx_f32(vv2.pitch, -90.0f32, 1.0e-4f32)
+    let .Some(r4) = job_result(ctrl, j4) else { assert false; return }
+    assert r4.state == .Succeeded && r4.elapsed_ticks == 2u32
+
+    // Seeded sweep (0x6D6172726F77) verifying wrap/delta range and monotonic shortest-arc steps.
+    let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
+    let s: u64 = 0u64
+    while s < 256u64 {
+        let cur: f32 = (rng.unit() * 1440.0f64 - 720.0f64).to_f32()
+        let tgt: f32 = (rng.unit() * 1440.0f64 - 720.0f64).to_f32()
+        let rate: f32 = (0.5f64 + rng.unit() * 60.0f64).to_f32()
+        let wc: f32 = wrap_deg(cur)
+        let wt: f32 = wrap_deg(tgt)
+        assert wc >= -180.0f32 && wc < 180.0f32
+        assert wt >= -180.0f32 && wt < 180.0f32
+        let d0: f32 = angle_delta(cur, tgt)
+        assert d0 >= -180.0f32 && d0 < 180.0f32
+        let nxt: f32 = step_angle(cur, tgt, rate)
+        assert nxt >= -180.0f32 && nxt < 180.0f32
+        let d1: f32 = angle_delta(nxt, tgt)
+        assert std.f32.abs(d1) <= std.f32.abs(d0) + 1.0e-4f32
+        let moved: f32 = std.f32.abs(angle_delta(wc, nxt))
+        assert moved <= rate + 1.0e-4f32
+        s += 1u64
+    }
+}
+
+test "zero_distance_targets_complete_in_one_tick" {
+    let ctrl: BotController = BotController.new()
+    let pose: BotPose = bot_pose(4.5f64, 64.0f64, -2.5f64, -90.0f32, 0.0f32)
+    let here: [(i32, i32, i32); 1] = [(4i32, 64i32, -3i32)]
+
+    // Standard radius, zero radius (default), tiny radius, timeout=1, and duplicate waypoints.
+    let j1: u32 = enqueue_goto(mut ctrl, here, 0.35f32, false, 10u32)
+    let j2: u32 = enqueue_goto(mut ctrl, here, 0.0f32, true, 10u32)
+    let j3: u32 = enqueue_goto(mut ctrl, here, 1.0e-6f32, false, 10u32)
+    let j4: u32 = enqueue_goto(mut ctrl, here, 0.35f32, false, 1u32)
+    let dup: [(i32, i32, i32); 3] = [(4i32, 64i32, -3i32), (4i32, 64i32, -3i32), (4i32, 64i32, -3i32)]
+    let j5: u32 = enqueue_goto(mut ctrl, dup, 0.35f32, false, 10u32)
+    let ids: [u32; 5] = [j1, j2, j3, j4, j5]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let vi: VirtualInput = step_tick(mut ctrl, pose, false, 1u64 + i)
+        assert vi == VirtualInput.zero()
+        let .Some(res) = job_result(ctrl, ids[i]) else { assert false; return }
+        assert res.state == .Succeeded
+        assert res.elapsed_ticks == 1u32
+        i += 1u64
+    }
+    assert is_idle(ctrl)
+
+    // Already-aimed Look completes in 1 tick.
+    let jl: u32 = enqueue_look(mut ctrl, 10.5f64, 65.62f64, -2.5f64, 5.0f32, 10u32)
+    let vil: VirtualInput = step_tick(mut ctrl, pose, false, 10u64)
+    assert vil.set_angles
+    assert is_idle(ctrl)
+    let .Some(rl) = job_result(ctrl, jl) else { assert false; return }
+    assert rl.state == .Succeeded && rl.elapsed_ticks == 1u32
+
+    // Zero-duration Move and UseItem complete in 1 tick with neutral input.
+    let jm: u32 = enqueue_move(mut ctrl, true, false, false, false, false, false, false, 0u32)
+    assert step_tick(mut ctrl, pose, false, 11u64) == VirtualInput.zero()
+    let .Some(rm) = job_result(ctrl, jm) else { assert false; return }
+    assert rm.state == .Succeeded
+    let ju: u32 = enqueue_use(mut ctrl, 0u32)
+    assert step_tick(mut ctrl, pose, false, 12u64) == VirtualInput.zero()
+    let .Some(ru) = job_result(ctrl, ju) else { assert false; return }
+    assert ru.state == .Succeeded
+}
+
+test "watchdog_max_job_ticks_prevents_unbounded_hang" {
+    let ctrl: BotController = BotController.new()
+    // Disable stuck detector and oscillate >= stuck_min_dist to verify default watchdog fires.
+    set_stuck_config(mut ctrl, 0u32, 0.05f64)
+    let j_osc: u32 = enqueue_goto(mut ctrl, [(50i32, 0i32, 0i32)], 0.35f32, false, 0u32)
+    let t: u64 = 1u64
+    let limit: u64 = DEFAULT_MAX_JOB_TICKS.to_u64() + 10u64
+    while t <= limit {
+        let px: f64 = if (t & 1u64) == 0u64 { 0.5f64 } else { 0.6f64 }
+        let _: VirtualInput = step_tick(mut ctrl, bot_pose(px, 0.0f64, 0.5f64, 0.0f32, 0.0f32), false, t)
+        if is_idle(ctrl) {
+            break
+        }
+        t += 1u64
+    }
+    assert is_idle(ctrl)
+    assert t == DEFAULT_MAX_JOB_TICKS.to_u64()
+    let .Some(ro) = job_result(ctrl, j_osc) else { assert false; return }
+    assert ro.state == .TimedOut && ro.reason == "timeout"
+
+    // Global max_job_ticks caps Goto, Look, Dig, and Follow when timeout_ticks is 0 or larger.
+    set_max_job_ticks(mut ctrl, 12u32)
+    let pose: BotPose = bot_pose(0.5f64, 0.0f64, 0.5f64, 0.0f32, 0.0f32)
+    let jg: u32 = enqueue_goto(mut ctrl, [(20i32, 0i32, 0i32)], 0.35f32, false, 500u32)
+    let jl: u32 = enqueue_look(mut ctrl, -5.0f64, 1.62f64, 0.5f64, 1.0e-12f32, 0u32)
+    let jd: u32 = enqueue_dig(mut ctrl, 1i32, 0i32, 0i32, mesh.FACE_WEST, 5u32, 0u32)
+    let jf: u32 = enqueue_follow(mut ctrl, 20.0f64, 0.0f64, 0.5f64, 1.0f32, false, 999u32)
+    let js: u32 = enqueue_dig(mut ctrl, 1i32, 0i32, 0i32, mesh.FACE_WEST, 5u32, 4u32)
+    let tick: u64 = 1u64
+    while tick <= 100u64 && !is_idle(ctrl) {
+        let _: VirtualInput = step_tick(mut ctrl, pose, false, tick)
+        tick += 1u64
+    }
+    assert is_idle(ctrl)
+    let .Some(rg) = job_result(ctrl, jg) else { assert false; return }
+    let .Some(rl) = job_result(ctrl, jl) else { assert false; return }
+    let .Some(rd) = job_result(ctrl, jd) else { assert false; return }
+    let .Some(rf) = job_result(ctrl, jf) else { assert false; return }
+    let .Some(rs) = job_result(ctrl, js) else { assert false; return }
+    assert rg.state == .TimedOut && rg.elapsed_ticks == 12u32
+    assert rl.state == .TimedOut && rl.elapsed_ticks == 12u32
+    assert rd.state == .TimedOut && rd.elapsed_ticks == 12u32
+    assert rf.state == .TimedOut && rf.elapsed_ticks == 12u32
+    assert rs.state == .TimedOut && rs.elapsed_ticks == 4u32
+
+    // Resetting max_job_ticks to 0 honors an explicit timeout larger than DEFAULT_MAX_JOB_TICKS.
+    set_max_job_ticks(mut ctrl, 0u32)
+    let target_to: u32 = DEFAULT_MAX_JOB_TICKS + 5u32
+    let j_long: u32 = enqueue_dig(mut ctrl, 1i32, 0i32, 0i32, mesh.FACE_WEST, 5u32, target_to)
+    let lt: u64 = 1u64
+    while lt <= target_to.to_u64() + 5u64 && !is_idle(ctrl) {
+        let _: VirtualInput = step_tick(mut ctrl, pose, false, lt)
+        lt += 1u64
+    }
+    let .Some(rlong) = job_result(ctrl, j_long) else { assert false; return }
+    assert rlong.state == .TimedOut && rlong.elapsed_ticks == target_to
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_step_single(mut ctrl: BotController, pose: BotPose, tick: u64) -> VirtualInput {
+    step_tick(mut ctrl, pose, false, tick)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_step_follow(mut ctrl: BotController, pose: BotPose, tick: u64) -> VirtualInput {
+    let _: bool = update_follow_target(mut ctrl, 15.0f64, 1.0f64, -5.0f64)
+    step_tick(mut ctrl, pose, false, tick)
+}
+
+test "step_tick_steady_state_zero_heap_allocs_all_jobs" {
+    let pose: BotPose = bot_pose(0.5f64, 0.0f64, 0.5f64, 179.0f32, 0.0f32)
+    let ctrl: BotController = BotController.new()
+
+    // Idle
+    assert zero_alloc_step_single(mut ctrl, pose, 1u64) == VirtualInput.zero()
+
+    // Move
+    let _: u32 = enqueue_move(mut ctrl, true, false, false, false, true, false, false, 10u32)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 2u64)
+    assert zero_alloc_step_single(mut ctrl, pose, 3u64).forward
+    cancel_all(mut ctrl)
+
+    // UseItem
+    let _: u32 = enqueue_use(mut ctrl, 10u32)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 4u64)
+    assert zero_alloc_step_single(mut ctrl, pose, 5u64).use_hold
+    cancel_all(mut ctrl)
+
+    // Look crossing +179 -> -179 seam
+    let d: math.V3 = look_direction(-179.0f32, -15.0f32)
+    let _: u32 = enqueue_look(mut ctrl, d.x.to_f64() * 10.0f64, 1.62f64 + d.y.to_f64() * 10.0f64, d.z.to_f64() * 10.0f64, 1.0f32, 50u32)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 6u64)
+    assert zero_alloc_step_single(mut ctrl, pose, 7u64).set_angles
+    cancel_all(mut ctrl)
+
+    // Goto (multi-waypoint with step-up jump)
+    let _: u32 = enqueue_goto(mut ctrl, [(5i32, 1i32, 0i32), (10i32, 2i32, 0i32)], 0.35f32, true, 100u32)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 8u64)
+    let vig: VirtualInput = zero_alloc_step_single(mut ctrl, pose, 9u64)
+    assert vig.set_angles && vig.jump
+    cancel_all(mut ctrl)
+
+    // Dig
+    let _: u32 = enqueue_dig(mut ctrl, 1i32, 0i32, 0i32, mesh.FACE_WEST, 20u32, 100u32)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 10u64)
+    assert zero_alloc_step_single(mut ctrl, pose, 11u64).attack_hold
+    cancel_all(mut ctrl)
+
+    // Attack
+    let _: u32 = enqueue_attack(mut ctrl, 5.0f64, 1.62f64, 0.5f64, 10u32)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 12u64)
+    assert zero_alloc_step_single(mut ctrl, pose, 13u64).attack_hold
+    cancel_all(mut ctrl)
+
+    // Follow + update_follow_target
+    let _: u32 = enqueue_follow(mut ctrl, 10.0f64, 0.0f64, 0.5f64, 1.0f32, true, 100u32)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 14u64)
+    assert zero_alloc_step_follow(mut ctrl, pose, 15u64).set_angles
+    cancel_all(mut ctrl)
+}
+
+test "seeded_bot_sequence_is_deterministic" {
+    let a: BotController = BotController.new()
+    let b: BotController = BotController.new()
+    let wps: [(i32, i32, i32); 3] = [(2i32, 0i32, 1i32), (4i32, 1i32, 2i32), (6i32, 1i32, 0i32)]
+    let _: u32 = enqueue_goto(mut a, wps, 0.35f32, true, 40u32)
+    let _: u32 = enqueue_goto(mut b, wps, 0.35f32, true, 40u32)
+    let _: u32 = enqueue_look(mut a, 0.0f64, 2.0f64, -10.0f64, 12.5f32, 30u32)
+    let _: u32 = enqueue_look(mut b, 0.0f64, 2.0f64, -10.0f64, 12.5f32, 30u32)
+    let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
+    let pa: BotPose = bot_pose(0.5f64, 0.0f64, 0.5f64, 175.0f32, 0.0f32)
+    let pb: BotPose = pa
+    let t: u64 = 1u64
+    while t <= 60u64 {
+        let jx: f64 = rng.unit() * 0.25f64
+        let jz: f64 = (rng.unit() - 0.5f64) * 0.2f64
+        pa.x += jx
+        pa.z += jz
+        pb.x += jx
+        pb.z += jz
+        let va: VirtualInput = step_tick(mut a, pa, false, t)
+        let vb: VirtualInput = step_tick(mut b, pb, false, t)
+        assert_vi_finite(va)
+        assert va == vb
+        if va.set_angles {
+            pa.yaw = va.yaw
+            pa.pitch = va.pitch
+            pb.yaw = vb.yaw
+            pb.pitch = vb.pitch
+        }
+        t += 1u64
+    }
+    assert is_idle(a) && is_idle(b)
+}

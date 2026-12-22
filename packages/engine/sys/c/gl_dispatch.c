@@ -1593,11 +1593,15 @@ void msys_gl_draw_particles_instanced(
         if (g_gl.BlendEquationSeparate) {
             g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
         }
+        /* blend_mode 2 (Additive) receives premultiplied vec4(rgb * a, a) from
+         * FSH_PARTICLE; use GL_ONE / GL_ONE so alpha attenuates once instead of
+         * twice and preserves additive energy cleanly. */
+        GLenum src = (blend_mode == 2u) ? GL_ONE : GL_SRC_ALPHA;
         GLenum dst = (blend_mode == 2u) ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA;
         if (g_gl.BlendFuncSeparate) {
-            g_gl.BlendFuncSeparate(GL_SRC_ALPHA, dst, GL_SRC_ALPHA, dst);
+            g_gl.BlendFuncSeparate(src, dst, src, dst);
         } else if (g_gl.BlendFunc) {
-            g_gl.BlendFunc(GL_SRC_ALPHA, dst);
+            g_gl.BlendFunc(src, dst);
         }
     }
 
@@ -1614,6 +1618,137 @@ void msys_gl_draw_particles_instanced(
     }
 
     g_gl.UseProgram(prog);
+    g_gl.BindVertexArray(vao);
+    g_gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)draw_count);
+
+    msys_gl_restore_state();
+}
+
+typedef struct MsysChunkQuad {
+    uint32_t pos_face;
+    uint16_t tex_id;
+    uint8_t ao_bits;
+    uint8_t light_sky;
+    uint32_t light_blk;
+    uint32_t tint_rgba;
+} MsysChunkQuad;
+
+_Static_assert(sizeof(MsysChunkQuad) == 16u, "MsysChunkQuad must stay 16 bytes");
+_Static_assert(offsetof(MsysChunkQuad, pos_face) == 0u, "pos_face offset");
+_Static_assert(offsetof(MsysChunkQuad, tex_id) == 4u, "tex_id offset");
+_Static_assert(offsetof(MsysChunkQuad, ao_bits) == 6u, "ao_bits offset");
+_Static_assert(offsetof(MsysChunkQuad, light_sky) == 7u, "light_sky offset");
+_Static_assert(offsetof(MsysChunkQuad, light_blk) == 8u, "light_blk offset");
+_Static_assert(offsetof(MsysChunkQuad, tint_rgba) == 12u, "tint_rgba offset");
+
+uint32_t msys_gl_create_chunk_vao(uint32_t quad_vbo) {
+    if (!g_gl.ready || quad_vbo == 0 || !g_gl.EnableVertexAttribArray ||
+        !g_gl.VertexAttribIPointer || !g_gl.VertexAttribDivisor) {
+        return 0;
+    }
+    GLuint vao = 0;
+    g_gl.GenVertexArrays(1, &vao);
+    if (!vao) return 0;
+
+    GLint prev_vao = 0, prev_vbo = 0;
+    g_gl.GetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+    g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
+
+    g_gl.BindVertexArray(vao);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, quad_vbo);
+    /* 16-byte ChunkQuad layout (divisor 1, matches packages/engine/chunk/mesher.blood
+     * and VSH_CHUNK_QUAD 1:1 with zero re-packing):
+     * loc 0: uint  aPosFace  (integer u32) at offset 0
+     * loc 1: uint  aTexId    (integer u16) at offset 4
+     * loc 2: uvec2 aAoSky    (integer u8x2: ao_bits, light_sky) at offset 6
+     * loc 3: uint  aLightBlk (integer u32: 4x4-bit corner block light) at offset 8
+     * loc 4: uint  aTintRgba (integer u32: canonical 0xRRGGBBAA tint) at offset 12 */
+    g_gl.EnableVertexAttribArray(0);
+    g_gl.VertexAttribIPointer(0, 1, GL_UNSIGNED_INT, 16, (const void *)(uintptr_t)0);
+    g_gl.VertexAttribDivisor(0, 1);
+
+    g_gl.EnableVertexAttribArray(1);
+    g_gl.VertexAttribIPointer(1, 1, GL_UNSIGNED_SHORT, 16, (const void *)(uintptr_t)4);
+    g_gl.VertexAttribDivisor(1, 1);
+
+    g_gl.EnableVertexAttribArray(2);
+    g_gl.VertexAttribIPointer(2, 2, GL_UNSIGNED_BYTE, 16, (const void *)(uintptr_t)6);
+    g_gl.VertexAttribDivisor(2, 1);
+
+    g_gl.EnableVertexAttribArray(3);
+    g_gl.VertexAttribIPointer(3, 1, GL_UNSIGNED_INT, 16, (const void *)(uintptr_t)8);
+    g_gl.VertexAttribDivisor(3, 1);
+
+    g_gl.EnableVertexAttribArray(4);
+    g_gl.VertexAttribIPointer(4, 1, GL_UNSIGNED_INT, 16, (const void *)(uintptr_t)12);
+    g_gl.VertexAttribDivisor(4, 1);
+
+    /* Restore VAO before VBO; never touch GL_ELEMENT_ARRAY_BUFFER so Core
+     * profile contexts with prev_vao == 0 remain error-free. */
+    g_gl.BindVertexArray(prev_vao > 0 ? (GLuint)prev_vao : 0u);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, prev_vbo > 0 ? (GLuint)prev_vbo : 0u);
+    return vao;
+}
+
+void msys_gl_draw_chunk_quads(
+    uint32_t prog, uint32_t vao, uint32_t quad_count,
+    uint32_t ubo_buf, uint32_t atlas_tex,
+    float origin_x, float origin_y, float origin_z,
+    uint32_t pass
+) {
+    if (!g_gl.ready || prog == 0 || vao == 0 || quad_count == 0 || pass > 2u) return;
+    if (!g_gl.DrawArraysInstanced || g_state_depth >= MSYS_GL_STATE_STACK) return;
+    uint32_t draw_count = quad_count > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : quad_count;
+
+    msys_gl_save_state();
+
+    g_gl.Enable(GL_DEPTH_TEST);
+    if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
+    g_gl.Enable(GL_CULL_FACE);
+    if (pass == 2u) {
+        g_gl.DepthMask(GL_FALSE);
+        g_gl.Enable(GL_BLEND);
+        if (g_gl.BlendEquationSeparate) {
+            g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        }
+        if (g_gl.BlendFuncSeparate) {
+            g_gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        } else if (g_gl.BlendFunc) {
+            g_gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        }
+    } else {
+        g_gl.DepthMask(GL_TRUE);
+        g_gl.Disable(GL_BLEND);
+    }
+
+    if (ubo_buf != 0 && g_gl.BindBufferBase) {
+        g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 7u, ubo_buf);
+    }
+
+    g_gl.ActiveTexture(GL_TEXTURE0);
+    g_gl.BindTexture(GL_TEXTURE_2D, atlas_tex);
+    if (g_gl.BindSampler) {
+        g_gl.BindSampler(0, 0);
+    }
+
+    g_gl.UseProgram(prog);
+    GLint loc_origin = msys_uniform_loc(prog, (const uint8_t *)"uChunkOrigin", 12u);
+    if (loc_origin >= 0) {
+        if (g_gl.Uniform4f) {
+            g_gl.Uniform4f(loc_origin, origin_x, origin_y, origin_z, 0.0f);
+        } else if (g_gl.ProgramUniform4f) {
+            g_gl.ProgramUniform4f(prog, loc_origin, origin_x, origin_y, origin_z, 0.0f);
+        }
+    }
+    GLint loc_pass = msys_uniform_loc(prog, (const uint8_t *)"uChunkPass", 10u);
+    if (loc_pass >= 0) {
+        if (g_gl.Uniform1i) {
+            g_gl.Uniform1i(loc_pass, (GLint)pass);
+        } else if (g_gl.ProgramUniform1i) {
+            g_gl.ProgramUniform1i(prog, loc_pass, (GLint)pass);
+        }
+    }
+
     g_gl.BindVertexArray(vao);
     g_gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)draw_count);
 

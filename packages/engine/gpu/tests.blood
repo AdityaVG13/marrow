@@ -208,6 +208,19 @@ test "init_gpu fails safely without GL context and guards no-op cleanly" {
         destroy_gpu(mut g)
         destroy_gpu(mut g)
         assert !g.ready
+
+        // ChunkRenderer fails cleanly without a GL context and guards all calls.
+        let cr: ChunkRenderer = ChunkRenderer.init()
+        assert !cr.ready
+        assert !cr.last_error.is_empty()
+        assert cr.section_count() == 0u32
+        let quad_bytes: [u8; 16] = [0u8; 16]
+        assert cr.upload_section(0i32, 0i32, 0i32, quad_bytes) == 0u32
+        cr.draw_section(0i32, 0i32, 0i32, [0.0f64, 0.0f64, 0.0f64], CHUNK_PASS_SOLID, 0u32, 0u32, 0u32, 0i32, 0i32)
+        assert !cr.remove_section(0i32, 0i32, 0i32)
+        cr.destroy()
+        cr.destroy()
+        assert !cr.ready
     }
 }
 
@@ -743,16 +756,18 @@ test "ItemIconAtlas deduplicates bake queue when a slot is evicted twice before 
 }
 
 test "3D GLSL shaders enforce GL 3.3 Core contract and match ABI bindings" {
-    let sources: [str; 6] = [
+    let sources: [str; 8] = [
         VSH_INSTANCED_MESH,
         FSH_INSTANCED_MESH,
         VSH_BEAM,
         FSH_BEAM,
         VSH_PARTICLE,
         FSH_PARTICLE,
+        VSH_CHUNK_QUAD,
+        FSH_CHUNK_QUAD,
     ]
     let i: u64 = 0u64
-    while i < 6u64 {
+    while i < 8u64 {
         let src: str = sources[i]
         assert src.starts_with("#version 330 core")
         assert !src.contains("layout(binding")
@@ -774,6 +789,12 @@ test "3D GLSL shaders enforce GL 3.3 Core contract and match ABI bindings" {
     assert VSH_PARTICLE.contains("aRelPosSize")
     assert VSH_PARTICLE.contains("uParticleAtlasGrid")
     assert FSH_PARTICLE.contains("uniform sampler2D uAtlas;")
+    assert VSH_CHUNK_QUAD.contains("layout(std140) uniform BloodUbo")
+    assert VSH_CHUNK_QUAD.contains("uniform vec4 uChunkOrigin;")
+    assert VSH_CHUNK_QUAD.contains("uniform vec4 uChunkAtlasGrid;")
+    assert VSH_CHUNK_QUAD.contains("uniform int  uChunkPass;")
+    assert FSH_CHUNK_QUAD.contains("uniform sampler2D uAtlas;")
+    assert FSH_CHUNK_QUAD.contains("uniform int uChunkPass;")
 }
 
 @budget(max_heap_allocs: 0)
@@ -1053,4 +1074,156 @@ test "ParticleRenderer tracks grid and staging with zero allocs and matches VSH_
     assert FSH_PARTICLE.contains("uniform sampler2D uAtlas;")
     assert FSH_PARTICLE.contains("if (vBlend == 0u && col.a < 0.1)")
     assert FSH_PARTICLE.contains("if (vBlend == 2u)")
+    // Additive branch outputs premultiplied rgb * col.a paired with GL_ONE / GL_ONE.
+    assert FSH_PARTICLE.contains("fragColor = vec4(rgb * col.a, col.a);")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_chunk_renderer_kernel(mut cr: ChunkRenderer) -> (u32, f32) {
+    cr.set_atlas_grid(0u32, 0u32)
+    cr.set_atlas_grid(16u32, 16u32)
+    let i: i32 = 0i32
+    while i < 16i32 {
+        let _ = chunk_upsert_slot(mut cr, GpuChunkSection {
+            sx: i - 8i32,
+            sy: (i & 3i32) - 1i32,
+            sz: 100i32 + i,
+            vbo: (i + 1i32).to_u32(),
+            vao: (i + 101i32).to_u32(),
+            quad_count: ((i + 1i32) * 6i32).to_u32(),
+            byte_capacity: 256u64,
+            alive: true,
+        })
+        i += 1i32
+    }
+    // Update an existing section in place without growing section_count.
+    let _ = chunk_upsert_slot(mut cr, GpuChunkSection {
+        sx: -8i32,
+        sy: -1i32,
+        sz: 100i32,
+        vbo: 1u32,
+        vao: 101u32,
+        quad_count: 12u32,
+        byte_capacity: 256u64,
+        alive: true,
+    })
+    let cam: [f64; 3] = [100000.0f64, 64.0f64, -50000.0f64]
+    let rel: [f32; 3] = chunk_section_origin_rel(6250i32, 4i32, -3125i32, cam)
+    let acc_q: u32 = 0u32
+    let j: i32 = 0i32
+    while j < 16i32 {
+        if cr.get_section(j - 8i32, (j & 3i32) - 1i32, 100i32 + j) is .Some(sec) {
+            acc_q += sec.quad_count
+        }
+        j += 2i32
+    }
+    // Remove half and re-insert into recycled slots.
+    let r: i32 = 0i32
+    while r < 16i32 {
+        let _ = chunk_remove_slot(mut cr, r - 8i32, (r & 3i32) - 1i32, 100i32 + r)
+        r += 2i32
+    }
+    let _ = chunk_upsert_slot(mut cr, GpuChunkSection {
+        sx: 42i32,
+        sy: 2i32,
+        sz: -7i32,
+        vbo: 99u32,
+        vao: 199u32,
+        quad_count: 5u32,
+        byte_capacity: 80u64,
+        alive: true,
+    })
+    (acc_q + cr.section_count(), rel[0] + rel[1] + rel[2])
+}
+
+test "ChunkRenderer tracks sections with zero allocs and matches VSH_CHUNK_QUAD layout" {
+    let empty: ChunkRenderer = ChunkRenderer.new()
+    assert !empty.ready
+    assert empty.prog == 0u32
+    assert empty.atlas_cols == 1u32 && empty.atlas_rows == 1u32
+    assert empty.section_count() == 0u32
+    assert !empty.has_section(0i32, 0i32, 0i32)
+    assert empty.get_section(0i32, 0i32, 0i32) is .None
+
+    let cr: ChunkRenderer = ChunkRenderer.with_capacity(32u64)
+    let res: (u32, f32) = zero_alloc_chunk_renderer_kernel(mut cr)
+    // 6250*16 = 100000, 4*16 = 64, -3125*16 = -50000 -> exact 0 relative origin.
+    assert approx_eq(res.1, 0.0f32, 0.0001f32)
+    assert cr.atlas_cols == 16u32 && cr.atlas_rows == 16u32
+    // 16 inserted - 8 removed + 1 re-inserted = 9 live, reusing a freed slot (len stays 16).
+    assert cr.section_count() == 9u32
+    assert cr.sections.len() == 16u64
+    assert cr.has_section(42i32, 2i32, -7i32)
+    assert !cr.has_section(-8i32, -1i32, 100i32)
+    if cr.get_section(-7i32, 0i32, 101i32) is .Some(kept) {
+        assert kept.quad_count == 12u32
+    } else {
+        assert false
+    }
+    // Even indices were 12 (updated from 6), 18, 30, 42, 54, 66, 78, 90 -> sum = 390; + 9 live = 399.
+    assert res.0 == 399u32
+
+    // Exercise dynamic growth, negative coordinates, backward-shift deletion, and slot reuse.
+    let dyn_cr: ChunkRenderer = ChunkRenderer.new()
+    let k: i32 = 0i32
+    while k < 120i32 {
+        let id: u32 = chunk_upsert_slot(mut dyn_cr, GpuChunkSection {
+            sx: k - 60i32,
+            sy: (k % 5i32) - 2i32,
+            sz: -k * 3i32,
+            vbo: (k + 1i32).to_u32(),
+            vao: (k + 1001i32).to_u32(),
+            quad_count: (k + 1i32).to_u32(),
+            byte_capacity: 64u64,
+            alive: true,
+        })
+        assert id > 0u32
+        k += 1i32
+    }
+    assert dyn_cr.section_count() == 120u32
+    let d: i32 = 0i32
+    while d < 120i32 {
+        assert chunk_remove_slot(mut dyn_cr, d - 60i32, (d % 5i32) - 2i32, -d * 3i32) is .Some(_)
+        assert chunk_remove_slot(mut dyn_cr, d - 60i32, (d % 5i32) - 2i32, -d * 3i32) is .None
+        d += 2i32
+    }
+    assert dyn_cr.section_count() == 60u32
+    let c: i32 = 0i32
+    while c < 120i32 {
+        let present: bool = dyn_cr.has_section(c - 60i32, (c % 5i32) - 2i32, -c * 3i32)
+        assert present == ((c & 1i32) == 1i32)
+        c += 1i32
+    }
+    // Re-insert 60 new sections and confirm all 60 freed slots are recycled.
+    let n: i32 = 0i32
+    while n < 60i32 {
+        let _ = chunk_upsert_slot(mut dyn_cr, GpuChunkSection {
+            sx: 10000i32 + n,
+            sy: -10i32,
+            sz: -10000i32 - n,
+            vbo: 1u32,
+            vao: 1u32,
+            quad_count: 1u32,
+            byte_capacity: 16u64,
+            alive: true,
+        })
+        n += 1i32
+    }
+    assert dyn_cr.section_count() == 120u32
+    assert dyn_cr.sections.len() == 120u64
+
+    // Verify 16-byte ChunkQuad stride, pass flags, and VSH_CHUNK_QUAD/FSH_CHUNK_QUAD contract.
+    assert CHUNK_QUAD_BYTES == 16u64
+    assert CHUNK_PASS_SOLID == 0u32
+    assert CHUNK_PASS_CUTOUT == 1u32
+    assert CHUNK_PASS_TRANSLUCENT == 2u32
+    assert VSH_CHUNK_QUAD.contains("layout(location = 0) in uint  aPosFace;")
+    assert VSH_CHUNK_QUAD.contains("layout(location = 1) in uint  aTexId;")
+    assert VSH_CHUNK_QUAD.contains("layout(location = 2) in uvec2 aAoSky;")
+    assert VSH_CHUNK_QUAD.contains("layout(location = 3) in uint  aLightBlk;")
+    assert VSH_CHUNK_QUAD.contains("layout(location = 4) in uint  aTintRgba;")
+    assert VSH_CHUNK_QUAD.contains("AO_CURVE")
+    assert VSH_CHUNK_QUAD.contains("STRIP_CORNER")
+    assert FSH_CHUNK_QUAD.contains("textureGrad")
+    assert FSH_CHUNK_QUAD.contains("if (uChunkPass == 1 && albedo.a < 0.1)")
 }

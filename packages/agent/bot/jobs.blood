@@ -15,6 +15,10 @@ pub const MAX_RESULTS: u64 = 64u64
 /// Default number of ticks with movement below `DEFAULT_STUCK_MIN_DIST` before `Goto` fails as stuck.
 pub const DEFAULT_STUCK_TICKS: u32 = 20u32
 
+/// Default maximum execution ticks for timeout-bounded jobs (`Look`, `Goto`, `Dig`, `Follow`)
+/// when `timeout_ticks` is `0` (60 seconds at 20 TPS), preventing indefinite hangs.
+pub const DEFAULT_MAX_JOB_TICKS: u32 = 1200u32
+
 /// Default minimum Euclidean displacement in blocks required to reset the `Goto` stuck timer.
 pub const DEFAULT_STUCK_MIN_DIST: f64 = 0.05f64
 
@@ -226,7 +230,8 @@ pub struct JobResult {
     pub kind: JobKind
     /// Terminal lifecycle state.
     pub state: JobState
-    /// Short machine-readable reason (`"ok"`, `"broken"`, `"stuck"`, `"timeout"`, `"cancelled"`, `"empty_path"`).
+    /// Short machine-readable reason (`"ok"`, `"broken"`, `"stuck"`, `"timeout"`, `"cancelled"`,
+    /// `"empty_path"`, `"invalid_pose"`, or `"invalid_target"`).
     pub reason: str
     /// Number of ticks the job executed while active before terminating.
     pub elapsed_ticks: u32
@@ -333,6 +338,10 @@ pub struct BotController {
     pub turn_rate_deg: f32
     /// Number of consecutive low-progress ticks before `Goto` fails with `"stuck"` (`0` disables).
     pub stuck_max_ticks: u32
+    /// Optional global watchdog ceiling in ticks for `Look`, `Goto`, `Dig`, and `Follow`.
+    /// When `0`, jobs with `timeout_ticks == 0` fall back to `DEFAULT_MAX_JOB_TICKS` while explicit
+    /// positive per-job `timeout_ticks` are respected unchanged.
+    pub max_job_ticks: u32
     /// Minimum Euclidean displacement in blocks to reset `stuck_ticks`.
     pub stuck_min_dist: f64
     /// Consecutive ticks spent within `stuck_min_dist` of the stuck anchor.
@@ -369,17 +378,27 @@ pub fn BotController.new() -> BotController {
         last_tick: 0u64
         turn_rate_deg: DEFAULT_TURN_RATE_DEG
         stuck_max_ticks: DEFAULT_STUCK_TICKS
+        max_job_ticks: 0u32
         stuck_min_dist: DEFAULT_STUCK_MIN_DIST
         stuck_ticks: 0u32
         stuck_anchor_x: 0.0f64
         stuck_anchor_y: 0.0f64
         stuck_anchor_z: 0.0f64
-        events: Vec.with_capacity<BotEvent>(64u64)
+        events: Vec.with_capacity<BotEvent>(MAX_EVENTS)
         event_head: 0u64
         next_seq: 1u64
-        results: Vec.with_capacity<JobResult>(16u64)
+        results: Vec.with_capacity<JobResult>(MAX_RESULTS)
         result_head: 0u64
     }
+}
+
+/// Configures the global watchdog ceiling in ticks for `Look`, `Goto`, `Dig`, and `Follow`.
+///
+/// When `max_ticks > 0`, every timeout-bounded job is capped at `max_ticks` even if enqueued
+/// with `timeout_ticks == 0` or a larger value. When `max_ticks == 0`, explicit positive
+/// `timeout_ticks` are preserved and `timeout_ticks == 0` falls back to `DEFAULT_MAX_JOB_TICKS`.
+pub fn set_max_job_ticks(mut b: BotController, max_ticks: u32) {
+    b.max_job_ticks = max_ticks
 }
 
 /// Configures the `Goto` stuck detector threshold (`max_ticks = 0` disables stuck detection).
@@ -390,6 +409,94 @@ pub fn set_stuck_config(mut b: BotController, max_ticks: u32, min_dist: f64) {
     b.stuck_max_ticks = max_ticks
     if min_dist >= 0.0f64 && std.f64.is_finite(min_dist) {
         b.stuck_min_dist = min_dist
+    }
+}
+
+priv fn saturating_inc_u32(v: u32) -> u32 {
+    if v < std.u32.MAX { v + 1u32 } else { std.u32.MAX }
+}
+
+priv fn vec3_finite(x: f64, y: f64, z: f64) -> bool {
+    std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z)
+}
+
+priv fn pose_pos_finite(pose: BotPose) -> bool {
+    vec3_finite(pose.x, pose.y, pose.z) && std.f64.is_finite(pose.eye_y)
+}
+
+priv fn sanitize_pitch(p: f32) -> f32 {
+    if !std.f32.is_finite(p) {
+        return 0.0f32
+    }
+    let c: f32 = math.clamp_f32(p, -90.0f32, 90.0f32)
+    if c == 0.0f32 { 0.0f32 } else { c }
+}
+
+priv fn sanitize_pose_angles(pose: BotPose) -> BotPose {
+    BotPose {
+        x: pose.x
+        y: pose.y
+        z: pose.z
+        eye_y: pose.eye_y
+        yaw: wrap_deg(pose.yaw)
+        pitch: sanitize_pitch(pose.pitch)
+        vx: if std.f32.is_finite(pose.vx) { pose.vx } else { 0.0f32 }
+        vy: if std.f32.is_finite(pose.vy) { pose.vy } else { 0.0f32 }
+        vz: if std.f32.is_finite(pose.vz) { pose.vz } else { 0.0f32 }
+        on_ground: pose.on_ground
+        in_water: pose.in_water
+    }
+}
+
+priv fn sanitize_virtual_input(vi: VirtualInput) -> VirtualInput {
+    let syaw: f32 = if !std.f32.is_finite(vi.yaw) || vi.yaw == 0.0f32 {
+        0.0f32
+    } else {
+        vi.yaw
+    }
+    VirtualInput {
+        forward: vi.forward
+        back: vi.back
+        left: vi.left
+        right: vi.right
+        jump: vi.jump
+        sneak: vi.sneak
+        sprint: vi.sprint
+        attack_hold: vi.attack_hold
+        use_hold: vi.use_hold
+        set_angles: vi.set_angles
+        yaw: syaw
+        pitch: sanitize_pitch(vi.pitch)
+        hotbar_slot: vi.hotbar_slot
+    }
+}
+
+priv fn effective_timeout_ticks(b: BotController, job_timeout: u32) -> u32 {
+    if job_timeout == 0u32 {
+        if b.max_job_ticks > 0u32 { b.max_job_ticks } else { DEFAULT_MAX_JOB_TICKS }
+    } else if b.max_job_ticks > 0u32 && b.max_job_ticks < job_timeout {
+        b.max_job_ticks
+    } else {
+        job_timeout
+    }
+}
+
+priv fn effective_turn_rate(b: BotController) -> f32 {
+    let r: f32 = b.turn_rate_deg
+    if r > 0.0f32 && std.f32.is_finite(r) {
+        r
+    } else if std.f32.is_infinite(r) && r > 0.0f32 {
+        360.0f32
+    } else {
+        DEFAULT_TURN_RATE_DEG
+    }
+}
+
+priv fn effective_stuck_min_dist(b: BotController) -> f64 {
+    if b.stuck_min_dist >= 0.0f64 && std.f64.is_finite(b.stuck_min_dist) {
+        b.stuck_min_dist
+    } else {
+        DEFAULT_STUCK_MIN_DIST
     }
 }
 
@@ -469,16 +576,14 @@ priv fn format_job_event(
     bytes_to_str(buf)
 }
 
-/// Appends an event to `b`'s bounded 256-entry ring buffer, evicting the oldest entry
-/// when full, and returns its newly assigned monotonic 1-based sequence number.
-pub fn push_event(mut b: BotController, tick: u64, kind: u8, data: str) -> u64 {
+priv fn push_event_owned(mut b: BotController, tick: u64, kind: u8, move data: str) -> u64 {
     let seq: u64 = b.next_seq
     b.next_seq += 1u64
     let ev: BotEvent = BotEvent {
         seq: seq
         tick: tick
         kind: kind
-        data: data.clone()
+        data: move data
     }
     if b.events.len() < MAX_EVENTS {
         b.events.push(move ev)
@@ -488,6 +593,13 @@ pub fn push_event(mut b: BotController, tick: u64, kind: u8, data: str) -> u64 {
         b.event_head = (slot + 1u64) % MAX_EVENTS
     }
     seq
+}
+
+/// Appends an event to `b`'s bounded 256-entry ring buffer, evicting the oldest entry
+/// when full, and returns its newly assigned monotonic 1-based sequence number.
+pub fn push_event(mut b: BotController, tick: u64, kind: u8, data: str) -> u64 {
+    let owned: str = data.clone()
+    push_event_owned(mut b, tick, kind, move owned)
 }
 
 /// Clears all buffered events from `b` without resetting the monotonic `next_seq` counter.
@@ -627,16 +739,20 @@ priv fn compact_queued_waypoints(mut b: BotController) {
     let qi: u64 = 0u64
     while qi < qn {
         if b.queue[qi].kind == .Goto && b.queue[qi].wp_len > 0u32 {
+            let total_wps: u64 = b.queued_waypoints.len()
             let old_start: u64 = b.queue[qi].wp_start.to_u64()
-            let wlen: u64 = b.queue[qi].wp_len.to_u64()
+            let avail: u64 = if old_start < total_wps { total_wps - old_start } else { 0u64 }
+            let raw_len: u64 = b.queue[qi].wp_len.to_u64()
+            let wlen: u64 = if raw_len < avail { raw_len } else { avail }
             if write != old_start {
                 let k: u64 = 0u64
-                while k < wlen && old_start + k < b.queued_waypoints.len() {
+                while k < wlen {
                     b.queued_waypoints[write + k] = b.queued_waypoints[old_start + k]
                     k += 1u64
                 }
                 b.queue[qi].wp_start = write.to_u32()
             }
+            b.queue[qi].wp_len = wlen.to_u32()
             write += wlen
         }
         qi += 1u64
@@ -658,7 +774,7 @@ priv fn finish_job_record(
     tick: u64,
 ) {
     let msg: str = format_job_event(job.job_id, job.kind, state, reason, job.elapsed_ticks)
-    let _: u64 = push_event(mut b, tick, EV_JOB_DONE, msg)
+    let _: u64 = push_event_owned(mut b, tick, EV_JOB_DONE, move msg)
     record_result(
         mut b,
         JobResult {
@@ -683,7 +799,7 @@ priv fn finish_active(mut b: BotController, state: JobState, reason: str, tick: 
 
 @overflow(wrap)
 priv fn alloc_job_id(mut b: BotController) -> u32 {
-    let id: u32 = b.next_job_id
+    let id: u32 = if b.next_job_id == 0u32 { 1u32 } else { b.next_job_id }
     let next: u32 = id + 1u32
     b.next_job_id = if next == 0u32 { 1u32 } else { next }
     id
@@ -758,7 +874,7 @@ pub fn enqueue_move(
 /// Enqueues a gaze-rotation job targeting world point `(tx, ty, tz)`.
 ///
 /// `max_deg` limits yaw and pitch turn speed in degrees per tick (`<= 0.0` snaps in one tick).
-/// `timeout_ticks` caps execution ticks (`0` disables timeout).
+/// `timeout_ticks` caps execution ticks (`0` uses `max_job_ticks` or `DEFAULT_MAX_JOB_TICKS`).
 /// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
 pub fn enqueue_look(
     mut b: BotController,
@@ -782,7 +898,7 @@ pub fn enqueue_look(
 ///
 /// Stops with `Succeeded` once within `radius` blocks of the final waypoint center, with
 /// `Failed` (`"empty_path"`) if `waypoints` is empty, with `Failed` (`"stuck"`) when stuck
-/// detection triggers, or with `TimedOut` after `timeout_ticks` (`0` disables timeout).
+/// detection triggers, or with `TimedOut` after `timeout_ticks` (`0` uses `max_job_ticks` or `DEFAULT_MAX_JOB_TICKS`).
 /// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
 pub fn enqueue_goto(
     mut b: BotController,
@@ -863,7 +979,7 @@ pub fn replace_goto_waypoints(mut b: BotController, waypoints: [(i32, i32, i32)]
 ///
 /// Holds `attack_hold` until `step_tick` is called with `target_block_broken == true`
 /// (succeeding immediately with reason `"broken"`) or until `timeout_ticks` elapses
-/// (`0` disables timeout). `expected_ticks` records the caller's estimated mining duration.
+/// (`0` uses `max_job_ticks` or `DEFAULT_MAX_JOB_TICKS`). `expected_ticks` records the caller's estimated mining duration.
 /// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
 pub fn enqueue_dig(
     mut b: BotController,
@@ -965,7 +1081,7 @@ pub fn enqueue_attack(mut b: BotController, tx: f64, ty: f64, tz: f64, hold_tick
 
 /// Enqueues a continuous follow job steering toward `(tx, ty, tz)` while farther than `radius`.
 ///
-/// Runs until cancelled or `timeout_ticks` elapses (`0` disables timeout).
+/// Runs until cancelled or `timeout_ticks` elapses (`0` uses `max_job_ticks` or `DEFAULT_MAX_JOB_TICKS`).
 /// Update the target position between ticks using `update_follow_target`.
 /// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
 pub fn enqueue_follow(
@@ -990,9 +1106,10 @@ pub fn enqueue_follow(
 
 /// Updates the tracked world position of the currently active `Follow` job.
 ///
-/// Returns `true` when an active `Follow` job was updated, or `false` otherwise.
+/// Returns `true` when an active `Follow` job was updated, or `false` if no `Follow` job is
+/// active or any coordinate is non-finite.
 pub fn update_follow_target(mut b: BotController, tx: f64, ty: f64, tz: f64) -> bool {
-    if !b.has_active || b.active.kind != .Follow {
+    if !b.has_active || b.active.kind != .Follow || !vec3_finite(tx, ty, tz) {
         return false
     }
     b.active.tx = tx
@@ -1072,9 +1189,15 @@ priv fn activate_next(mut b: BotController, pose: BotPose) -> bool {
     b.active = move running
     b.has_active = true
     b.stuck_ticks = 0u32
-    b.stuck_anchor_x = pose.x
-    b.stuck_anchor_y = pose.y
-    b.stuck_anchor_z = pose.z
+    if vec3_finite(pose.x, pose.y, pose.z) {
+        b.stuck_anchor_x = pose.x
+        b.stuck_anchor_y = pose.y
+        b.stuck_anchor_z = pose.z
+    } else {
+        b.stuck_anchor_x = 0.0f64
+        b.stuck_anchor_y = 0.0f64
+        b.stuck_anchor_z = 0.0f64
+    }
     true
 }
 
@@ -1089,8 +1212,7 @@ priv fn step_steer_toward(
     want_jump: bool,
 ) -> VirtualInput {
     let vi: VirtualInput = VirtualInput.zero()
-    let eye_off: f64 = pose.eye_y - pose.y
-    let (tyaw, tpitch): (f32, f32) = aim_angles(pose.x, pose.eye_y, pose.z, tx, ty + eye_off, tz)
+    let (tyaw, tpitch): (f32, f32) = aim_angles(pose.x, pose.y, pose.z, tx, ty, tz)
     let nyaw: f32 = step_angle(pose.yaw, tyaw, turn_rate)
     let npitch: f32 = step_pitch(pose.pitch, tpitch, turn_rate)
     vi.set_angles = true
@@ -1112,6 +1234,7 @@ priv fn step_steer_toward(
 priv fn step_goto(mut b: BotController, pose: BotPose, tick: u64) -> VirtualInput {
     let n: u64 = b.waypoints.len()
     if n == 0u64 {
+        b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         finish_active(mut b, .Failed, "empty_path", tick)
         return VirtualInput.zero()
     }
@@ -1129,7 +1252,7 @@ priv fn step_goto(mut b: BotController, pose: BotPose, tick: u64) -> VirtualInpu
         let dx: f64 = (wx.to_f64() + 0.5f64) - pose.x
         let dy: f64 = std.f64.abs(wy.to_f64() - pose.y)
         let dz: f64 = (wz.to_f64() + 0.5f64) - pose.z
-        let hdist: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        let hdist: f64 = std.f64.hypot(dx, dz)
         let is_last: bool = idx + 1u64 == n
         let reached: bool = if is_last {
             hdist <= final_r && dy <= final_y_tol
@@ -1144,27 +1267,36 @@ priv fn step_goto(mut b: BotController, pose: BotPose, tick: u64) -> VirtualInpu
     }
 
     if b.wp_index.to_u64() >= n {
+        b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         finish_active(mut b, .Succeeded, "ok", tick)
         return VirtualInput.zero()
     }
 
     if b.active.elapsed_ticks > 0u32 {
-        let mdx: f64 = pose.x - b.stuck_anchor_x
-        let mdy: f64 = pose.y - b.stuck_anchor_y
-        let mdz: f64 = pose.z - b.stuck_anchor_z
-        let moved: f64 = std.f64.sqrt(mdx * mdx + mdy * mdy + mdz * mdz)
-        if moved >= b.stuck_min_dist {
+        if !vec3_finite(b.stuck_anchor_x, b.stuck_anchor_y, b.stuck_anchor_z) {
             b.stuck_anchor_x = pose.x
             b.stuck_anchor_y = pose.y
             b.stuck_anchor_z = pose.z
             b.stuck_ticks = 0u32
         } else {
-            b.stuck_ticks += 1u32
+            let mdx: f64 = pose.x - b.stuck_anchor_x
+            let mdy: f64 = pose.y - b.stuck_anchor_y
+            let mdz: f64 = pose.z - b.stuck_anchor_z
+            let moved: f64 = std.f64.hypot(std.f64.hypot(mdx, mdz), mdy)
+            if moved >= effective_stuck_min_dist(b) {
+                b.stuck_anchor_x = pose.x
+                b.stuck_anchor_y = pose.y
+                b.stuck_anchor_z = pose.z
+                b.stuck_ticks = 0u32
+            } else {
+                b.stuck_ticks = saturating_inc_u32(b.stuck_ticks)
+            }
         }
     }
 
-    b.active.elapsed_ticks += 1u32
-    if b.active.timeout_ticks > 0u32 && b.active.elapsed_ticks >= b.active.timeout_ticks {
+    b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
+    let limit: u32 = effective_timeout_ticks(b, b.active.timeout_ticks)
+    if b.active.elapsed_ticks >= limit {
         finish_active(mut b, .TimedOut, "timeout", tick)
         return VirtualInput.zero()
     }
@@ -1176,20 +1308,21 @@ priv fn step_goto(mut b: BotController, pose: BotPose, tick: u64) -> VirtualInpu
             "stuck",
             b.active.elapsed_ticks,
         )
-        let _: u64 = push_event(mut b, tick, EV_STUCK, smsg)
+        let _: u64 = push_event_owned(mut b, tick, EV_STUCK, move smsg)
         finish_active(mut b, .Failed, "stuck", tick)
         return VirtualInput.zero()
     }
 
     let (wx, wy, wz): (i32, i32, i32) = b.waypoints[b.wp_index.to_u64()]
-    let foot_y: i32 = std.f64.floor(pose.y).to_i32()
-    let want_jump: bool = wy > foot_y || (pose.in_water && wy >= foot_y)
+    let foot_y: f64 = std.f64.floor(pose.y)
+    let wy_f: f64 = wy.to_f64()
+    let want_jump: bool = wy_f > foot_y || (pose.in_water && wy_f >= foot_y)
     step_steer_toward(
         pose,
         wx.to_f64() + 0.5f64,
-        wy.to_f64(),
+        wy_f,
         wz.to_f64() + 0.5f64,
-        b.turn_rate_deg,
+        effective_turn_rate(b),
         true,
         b.active.sprint,
         want_jump,
@@ -1216,7 +1349,7 @@ priv fn step_active_once(
         vi.jump = b.active.jump
         vi.sprint = b.active.sprint
         vi.sneak = b.active.sneak
-        b.active.elapsed_ticks += 1u32
+        b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         if b.active.elapsed_ticks >= b.active.duration_ticks {
             finish_active(mut b, .Succeeded, "ok", tick)
         }
@@ -1229,14 +1362,29 @@ priv fn step_active_once(
         }
         let vi: VirtualInput = VirtualInput.zero()
         vi.use_hold = true
-        b.active.elapsed_ticks += 1u32
+        b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         if b.active.elapsed_ticks >= b.active.duration_ticks {
             finish_active(mut b, .Succeeded, "ok", tick)
         }
         return vi
     }
+    if kind == .Idle {
+        b.has_active = false
+        b.active = idle_job()
+        return VirtualInput.zero()
+    }
+    if !pose_pos_finite(pose) {
+        b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
+        finish_active(mut b, .Failed, "invalid_pose", tick)
+        return VirtualInput.zero()
+    }
     if kind == .Look {
-        let (tyaw, tpitch): (f32, f32) = aim_angles(
+        if !vec3_finite(b.active.tx, b.active.ty, b.active.tz) {
+            b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
+            finish_active(mut b, .Failed, "invalid_target", tick)
+            return VirtualInput.zero()
+        }
+        let (raw_tyaw, raw_tpitch): (f32, f32) = aim_angles(
             pose.x,
             pose.eye_y,
             pose.z,
@@ -1244,6 +1392,11 @@ priv fn step_active_once(
             b.active.ty,
             b.active.tz,
         )
+        let same_xz: bool = b.active.tx == pose.x && b.active.tz == pose.z
+        let coincident: bool = same_xz && b.active.ty == pose.eye_y
+        // Preserve current yaw for purely vertical targets and both angles when eye == target.
+        let tyaw: f32 = if same_xz { pose.yaw } else { raw_tyaw }
+        let tpitch: f32 = if coincident { pose.pitch } else { raw_tpitch }
         let rate: f32 = if b.active.max_deg > 0.0f32 && std.f32.is_finite(b.active.max_deg) {
             b.active.max_deg
         } else {
@@ -1255,12 +1408,13 @@ priv fn step_active_once(
         vi.set_angles = true
         vi.yaw = nyaw
         vi.pitch = npitch
-        b.active.elapsed_ticks += 1u32
+        b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         let yaw_ok: bool = std.f32.abs(angle_delta(nyaw, tyaw)) <= LOOK_EPS_DEG
-        let pitch_ok: bool = std.f32.abs(npitch - math.clamp_f32(tpitch, -90.0f32, 90.0f32)) <= LOOK_EPS_DEG
+        let pitch_ok: bool = std.f32.abs(npitch - sanitize_pitch(tpitch)) <= LOOK_EPS_DEG
+        let limit: u32 = effective_timeout_ticks(b, b.active.timeout_ticks)
         if yaw_ok && pitch_ok {
             finish_active(mut b, .Succeeded, "ok", tick)
-        } else if b.active.timeout_ticks > 0u32 && b.active.elapsed_ticks >= b.active.timeout_ticks {
+        } else if b.active.elapsed_ticks >= limit {
             finish_active(mut b, .TimedOut, "timeout", tick)
         }
         return vi
@@ -1269,12 +1423,13 @@ priv fn step_active_once(
         return step_goto(mut b, pose, tick)
     }
     if kind == .Dig {
-        b.active.elapsed_ticks += 1u32
+        b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         if target_block_broken {
             finish_active(mut b, .Succeeded, "broken", tick)
             return VirtualInput.zero()
         }
-        if b.active.timeout_ticks > 0u32 && b.active.elapsed_ticks >= b.active.timeout_ticks {
+        let limit: u32 = effective_timeout_ticks(b, b.active.timeout_ticks)
+        if b.active.elapsed_ticks >= limit {
             finish_active(mut b, .TimedOut, "timeout", tick)
             return VirtualInput.zero()
         }
@@ -1313,11 +1468,16 @@ priv fn step_active_once(
         if kind == .Place {
             vi.hotbar_slot = b.active.hotbar_slot
         }
-        b.active.elapsed_ticks += 1u32
+        b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         finish_active(mut b, .Succeeded, "ok", tick)
         return vi
     }
     if kind == .Attack {
+        if !vec3_finite(b.active.tx, b.active.ty, b.active.tz) {
+            b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
+            finish_active(mut b, .Failed, "invalid_target", tick)
+            return VirtualInput.zero()
+        }
         let (tyaw, tpitch): (f32, f32) = aim_angles(
             pose.x,
             pose.eye_y,
@@ -1331,15 +1491,21 @@ priv fn step_active_once(
         vi.yaw = tyaw
         vi.pitch = tpitch
         vi.attack_hold = true
-        b.active.elapsed_ticks += 1u32
+        b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
         if b.active.elapsed_ticks >= b.active.duration_ticks {
             finish_active(mut b, .Succeeded, "ok", tick)
         }
         return vi
     }
     if kind == .Follow {
-        b.active.elapsed_ticks += 1u32
-        if b.active.timeout_ticks > 0u32 && b.active.elapsed_ticks >= b.active.timeout_ticks {
+        if !vec3_finite(b.active.tx, b.active.ty, b.active.tz) {
+            b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
+            finish_active(mut b, .Failed, "invalid_target", tick)
+            return VirtualInput.zero()
+        }
+        b.active.elapsed_ticks = saturating_inc_u32(b.active.elapsed_ticks)
+        let limit: u32 = effective_timeout_ticks(b, b.active.timeout_ticks)
+        if b.active.elapsed_ticks >= limit {
             finish_active(mut b, .TimedOut, "timeout", tick)
             return VirtualInput.zero()
         }
@@ -1350,17 +1516,16 @@ priv fn step_active_once(
         }
         let dx: f64 = b.active.tx - pose.x
         let dz: f64 = b.active.tz - pose.z
-        let hdist: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        let hdist: f64 = std.f64.hypot(dx, dz)
         let move_now: bool = hdist > r
         let want_jump: bool = move_now
-            && (std.f64.floor(b.active.ty).to_i32() > std.f64.floor(pose.y).to_i32()
-                || pose.in_water)
+            && (std.f64.floor(b.active.ty) > std.f64.floor(pose.y) || pose.in_water)
         return step_steer_toward(
             pose,
             b.active.tx,
             b.active.ty,
             b.active.tz,
-            b.turn_rate_deg,
+            effective_turn_rate(b),
             move_now,
             b.active.sprint,
             want_jump,
@@ -1374,9 +1539,10 @@ priv fn step_active_once(
 /// Advances `BotController` by one simulation tick using the latest `pose`,
 /// `target_block_broken` signal (for active `Dig` jobs), and current `tick`.
 ///
-/// Automatically activates the next queued FIFO job when idle, enforces timeouts and
-/// stuck detection, records completion events in the bounded event ring, and returns
-/// the `VirtualInput` to apply on this tick.
+/// Automatically activates the next queued FIFO job when idle, sanitizes non-finite pose
+/// angles, fails spatial jobs cleanly on non-finite positions or targets, enforces timeouts
+/// and stuck detection, records completion events in the bounded event ring, and returns
+/// the `VirtualInput` to apply on this tick (with strictly finite `yaw` and `pitch`).
 pub fn step_tick(
     mut b: BotController,
     pose: BotPose,
@@ -1384,14 +1550,17 @@ pub fn step_tick(
     tick: u64,
 ) -> VirtualInput {
     b.last_tick = tick
+    let clean_pose: BotPose = sanitize_pose_angles(pose)
     if !b.has_active {
-        if !activate_next(mut b, pose) {
+        if !activate_next(mut b, clean_pose) {
             let z: VirtualInput = VirtualInput.zero()
             b.last_input = z
             return z
         }
     }
-    let vi: VirtualInput = step_active_once(mut b, pose, target_block_broken, tick)
+    let vi: VirtualInput = sanitize_virtual_input(
+        step_active_once(mut b, clean_pose, target_block_broken, tick),
+    )
     b.last_input = vi
     vi
 }

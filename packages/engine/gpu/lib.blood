@@ -1478,3 +1478,221 @@ pub fn ParticleRenderer.destroy(mut pr: ParticleRenderer) needs { sys.SysC } {
     pr.grid_dirty = true
     pr.staging.clear()
 }
+
+/// Compiles `VSH_CHUNK_QUAD` / `FSH_CHUNK_QUAD`, binds `BloodUbo` (slot `7`)
+/// and `uAtlas` (unit `0`), sets `uChunkAtlasGrid` to `1x1`, and pre-sizes the
+/// section index for `64` resident sections. Returns a non-ready `ChunkRenderer`
+/// with `last_error` set when GL is unavailable or compilation fails.
+pub fn ChunkRenderer.init() -> ChunkRenderer needs { sys.SysC } {
+    let cr: ChunkRenderer = ChunkRenderer.with_capacity(64u64)
+    let err_buf: [u8; 2048] = [0u8; 2048]
+    let prog: u32 = sys.SysC.msys_gl_compile_program(VSH_CHUNK_QUAD, FSH_CHUNK_QUAD, mut err_buf)
+    if prog == 0u32 {
+        let msg: str = cstr_to_str(err_buf)
+        cr.last_error = if msg.is_empty() {
+            "chunk shader compilation or link failed"
+        } else {
+            msg
+        }
+        return cr
+    }
+    bind_program_3d(prog)
+    sys.SysC.msys_gl_uniform4f(prog, "uChunkAtlasGrid", 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    cr.prog = prog
+    cr.ready = true
+    cr.grid_dirty = false
+    cr
+}
+
+/// Uploads packed `16 B` `ChunkQuad` bytes (`quads`) for chunk section
+/// `(sx, sy, sz)`. Reuses the existing GPU VBO in place when remeshing a live
+/// section whose new payload fits within `byte_capacity`; otherwise allocates
+/// a fresh VBO and VAO and deletes the old ones only after upload succeeds.
+/// Passing an empty `quads` slice removes any existing section at `(sx, sy, sz)`
+/// and returns `0`. Returns the 1-based section slot ID on success, or `0` on
+/// unready renderer, misaligned input, empty slice, or GL allocation failure.
+pub fn ChunkRenderer.upload_section(
+    mut cr: ChunkRenderer,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    quads: [u8],
+) -> u32 needs { sys.SysC } {
+    if !cr.ready || cr.prog == 0u32 {
+        return 0u32
+    }
+    if quads.len() == 0u64 {
+        let _ = cr.remove_section(sx, sy, sz)
+        return 0u32
+    }
+    if (quads.len() % CHUNK_QUAD_BYTES) != 0u64 {
+        return 0u32
+    }
+    let quad_count_u64: u64 = quads.len() / CHUNK_QUAD_BYTES
+    if quad_count_u64 == 0u64 || quad_count_u64 > 0x7FFF_FFFFu64 {
+        return 0u32
+    }
+    let quad_count: u32 = quad_count_u64.to_u32()
+
+    let existing: Option<GpuChunkSection> = cr.get_section(sx, sy, sz)
+    if existing is .Some(prev) {
+        if prev.vbo != 0u32 && prev.vao != 0u32 && quads.len() <= prev.byte_capacity {
+            sys.SysC.msys_gl_save_state()
+            sys.SysC.msys_gl_update_buffer(prev.vbo, GL_ARRAY_BUFFER, 0u64, quads)
+            sys.SysC.msys_gl_restore_state()
+            return chunk_upsert_slot(mut cr, GpuChunkSection {
+                sx: sx,
+                sy: sy,
+                sz: sz,
+                vbo: prev.vbo,
+                vao: prev.vao,
+                quad_count: quad_count,
+                byte_capacity: prev.byte_capacity,
+                alive: true,
+            })
+        }
+    }
+
+    let vbo: u32 = sys.SysC.msys_gl_create_buffer(quads.len(), GL_STATIC_DRAW)
+    if vbo == 0u32 {
+        return 0u32
+    }
+    sys.SysC.msys_gl_save_state()
+    sys.SysC.msys_gl_update_buffer(vbo, GL_ARRAY_BUFFER, 0u64, quads)
+    sys.SysC.msys_gl_restore_state()
+
+    let vao: u32 = sys.SysC.msys_gl_create_chunk_vao(vbo)
+    if vao == 0u32 {
+        sys.SysC.msys_gl_delete_buffer(vbo)
+        return 0u32
+    }
+    if existing is .Some(prev) {
+        sys.SysC.msys_gl_delete_vao(prev.vao)
+        sys.SysC.msys_gl_delete_buffer(prev.vbo)
+    }
+    chunk_upsert_slot(mut cr, GpuChunkSection {
+        sx: sx,
+        sy: sy,
+        sz: sz,
+        vbo: vbo,
+        vao: vao,
+        quad_count: quad_count,
+        byte_capacity: quads.len(),
+        alive: true,
+    })
+}
+
+/// Draws uploaded chunk section `(sx, sy, sz)` for `pass` (`CHUNK_PASS_SOLID`,
+/// `CHUNK_PASS_CUTOUT`, or `CHUNK_PASS_TRANSLUCENT`), computing `uChunkOrigin`
+/// relative to `cam_pos` in `f64` before narrowing to `f32`. Performs zero
+/// heap allocations. No-op when unready, section is absent or empty, or
+/// `pass > CHUNK_PASS_TRANSLUCENT`. When `main_fbo != 0`, binds `main_fbo` and
+/// viewport `(w, h)` inside a saved GL state frame.
+pub fn ChunkRenderer.draw_section(
+    mut cr: ChunkRenderer,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    cam_pos: [f64; 3],
+    pass: u32,
+    ubo_buf: u32,
+    atlas_tex: u32,
+    main_fbo: u32,
+    w: i32,
+    h: i32,
+) needs { sys.SysC } {
+    if !cr.ready || cr.prog == 0u32 || pass > CHUNK_PASS_TRANSLUCENT {
+        return
+    }
+    let hit: (bool, u64, u32) = chunk_bucket_find(cr, sx, sy, sz)
+    if !hit.0 {
+        return
+    }
+    let sec: GpuChunkSection = cr.sections[hit.2.to_u64()]
+    if sec.vao == 0u32 || sec.quad_count == 0u32 {
+        return
+    }
+    if cr.grid_dirty {
+        let cols: u32 = if cr.atlas_cols > 0u32 { cr.atlas_cols } else { 1u32 }
+        let rows: u32 = if cr.atlas_rows > 0u32 { cr.atlas_rows } else { 1u32 }
+        sys.SysC.msys_gl_uniform4f(
+            cr.prog,
+            "uChunkAtlasGrid",
+            cols.to_f32(),
+            rows.to_f32(),
+            0.0f32,
+            0.0f32,
+        )
+        cr.grid_dirty = false
+    }
+    let origin: [f32; 3] = chunk_section_origin_rel(sx, sy, sz, cam_pos)
+    if main_fbo != 0u32 {
+        sys.SysC.msys_gl_save_state()
+        sys.SysC.msys_gl_bind_fbo(main_fbo, w, h)
+        sys.SysC.msys_gl_draw_chunk_quads(
+            cr.prog,
+            sec.vao,
+            sec.quad_count,
+            ubo_buf,
+            atlas_tex,
+            origin[0],
+            origin[1],
+            origin[2],
+            pass,
+        )
+        sys.SysC.msys_gl_restore_state()
+    } else {
+        sys.SysC.msys_gl_draw_chunk_quads(
+            cr.prog,
+            sec.vao,
+            sec.quad_count,
+            ubo_buf,
+            atlas_tex,
+            origin[0],
+            origin[1],
+            origin[2],
+            pass,
+        )
+    }
+}
+
+/// Removes uploaded chunk section `(sx, sy, sz)` and releases its GL VAO and VBO.
+/// Returns `true` if a section was removed, or `false` if absent.
+pub fn ChunkRenderer.remove_section(
+    mut cr: ChunkRenderer,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+) -> bool needs { sys.SysC } {
+    if chunk_remove_slot(mut cr, sx, sy, sz) is .Some(sec) {
+        sys.SysC.msys_gl_delete_vao(sec.vao)
+        sys.SysC.msys_gl_delete_buffer(sec.vbo)
+        true
+    } else {
+        false
+    }
+}
+
+/// Releases all OpenGL objects owned by `cr` (including every uploaded section)
+/// and clears its slot table. Safe to call multiple times or when uninitialized.
+pub fn ChunkRenderer.destroy(mut cr: ChunkRenderer) needs { sys.SysC } {
+    let i: u64 = 0u64
+    let n: u64 = cr.sections.len()
+    while i < n {
+        let sec: GpuChunkSection = cr.sections[i]
+        if sec.alive {
+            sys.SysC.msys_gl_delete_vao(sec.vao)
+            sys.SysC.msys_gl_delete_buffer(sec.vbo)
+        }
+        i += 1u64
+    }
+    cr.sections.clear()
+    cr.free_slots.clear()
+    cr.buckets.clear()
+    cr.live_count = 0u32
+    sys.SysC.msys_gl_delete_program(cr.prog)
+    cr.prog = 0u32
+    cr.ready = false
+    cr.last_error = ""
+    cr.grid_dirty = true
+}
