@@ -19,25 +19,6 @@ priv const SWFT_SLOT_STONEWORKS: u16 = 9u16
 priv const SWFT_SLOT_CONSUMER: u16 = 10u16
 priv const SWFT_DISK_CAP: i64 = 64_000i64
 
-priv fn swft_wire_cobble_equiv(h: StoneworksHashes, wire_hash: u64) -> i64 {
-    if wire_hash == 0u64 {
-        0i64
-    } else if wire_hash == stoneworks_item_port_key(h.sandstone).bits
-        || wire_hash == stoneworks_item_port_key(h.smooth_sandstone).bits
-        || wire_hash == stoneworks_item_port_key(h.cut_sandstone).bits
-    {
-        4i64
-    } else if wire_hash == stoneworks_item_port_key(h.compressed_cobblestone).bits
-        || wire_hash == stoneworks_item_port_key(h.compressed_gravel).bits
-        || wire_hash == stoneworks_item_port_key(h.compressed_sand).bits
-        || wire_hash == stoneworks_item_port_key(h.compressed_stone).bits
-    {
-        9i64
-    } else {
-        1i64
-    }
-}
-
 priv fn swft_port_equiv(
     s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     h: StoneworksHashes,
@@ -46,7 +27,8 @@ priv fn swft_port_equiv(
     match marrow.sim_port_get(s, key) {
         .Some(v) => {
             if v.present && v.amount > 0i64 && v.resource_hash != 0u64 {
-                v.amount * swft_wire_cobble_equiv(h, v.resource_hash)
+                let raw_h: u64 = stoneworks_item_hash_from_port_key(h, v.resource_hash)
+                v.amount * stoneworks_cobble_equiv(h, raw_h)
             } else {
                 0i64
             }
@@ -157,7 +139,6 @@ priv fn swft_run_500_tick_pipeline_with(
     assert vsi.owner_mod_slot == SWFT_SLOT_STONEWORKS
     assert vco.owner_mod_slot == SWFT_SLOT_CONSUMER
 
-    let want_wire: u64 = stoneworks_item_port_key(want_hash).bits
     let disk_count: i64 = 0i64
     let disk_equiv: i64 = 0i64
     let total_fe_pushed: i64 = 0i64
@@ -191,7 +172,7 @@ priv fn swft_run_500_tick_pipeline_with(
         let (pull_ok, got_items): (bool, i64) = provide { marrow.SimHostV2(s) } {
             if use_auto_eject {
                 let got: i64 = marrow.WorldWrite.port_extract(
-                    SWFT_DIM, 2i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM, want_wire, 0u32, room, false,
+                    SWFT_DIM, 2i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM, want_hash, 0u32, room, false,
                 )
                 (true, got)
             } else {
@@ -199,7 +180,7 @@ priv fn swft_run_500_tick_pipeline_with(
                     SWFT_DIM, 2i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM,
                 )
                 if nb.present && nb.amount > 0i64 && nb.resource_hash != 0u64 {
-                    if nb.owner_mod_slot != SWFT_SLOT_STONEWORKS || nb.resource_hash != want_wire {
+                    if nb.owner_mod_slot != SWFT_SLOT_STONEWORKS || nb.resource_hash != want_hash {
                         (false, 0i64)
                     } else {
                         let xfer: i64 = marrow.WorldWrite.port_transfer(
@@ -210,7 +191,7 @@ priv fn swft_run_500_tick_pipeline_with(
                         if xfer > 0i64 {
                             let got: i64 = marrow.WorldWrite.port_extract(
                                 SWFT_DIM, 2i32, 64i32, 0i32, FACE_WEST,
-                                marrow.PORT_DOMAIN_ITEM, want_wire, 0u32, xfer, false,
+                                marrow.PORT_DOMAIN_ITEM, want_hash, 0u32, xfer, false,
                             )
                             (got == xfer, got)
                         } else {
@@ -618,6 +599,7 @@ test "stoneworks step_stoneworks_factory zero heap alloc budget" {
 test "stoneworks portbus canonical wire keys and creative power populated adoption" {
     let h: StoneworksHashes = stoneworks_hashes()
     assert stoneworks_item_port_key(0u64) == resource.key_empty()
+    assert stoneworks_item_hash_from_port_key(h, 0u64) == 0u64
 
     // Matches packed ResourceKey.bits produced by content.canonical_to_resource_key_bits and eio_item_key.
     let ck_cobble: content.CanonicalKey = content.CanonicalKey.item("minecraft", "cobblestone")
@@ -642,6 +624,7 @@ test "stoneworks portbus canonical wire keys and creative power populated adopti
         assert resource.key_is_valid(ki)
         assert resource.key_kind(ki) == .Some(.Item)
         assert resource.key_meta_hash(ki) == 0u32
+        assert stoneworks_item_hash_from_port_key(h, ki.bits) == all[i]
         let j: u64 = i + 1u64
         while j < 16u64 {
             assert ki.bits != stoneworks_item_port_key(all[j]).bits
@@ -666,4 +649,20 @@ test "stoneworks portbus canonical wire keys and creative power populated adopti
     let .Some(ve) = marrow.sim_port_get(s, k_emp) else { assert false; return }
     assert vp.amount == 600i64 && vp.resource_hash == pop_hash && vp.meta_id == 5u32
     assert ve.amount == 500i64 && ve.resource_hash == 0x3000_0001_0000_0000u64 && ve.meta_id == 0u32
+
+    // Stoneworks auto-eject adopts packed ResourceKey.bits when pushing into a filtered packed-key neighbor.
+    let sw_p: StoneworksFactory = StoneworksFactory.new()
+    sw_p.auto_eject_mask = prim.FACE_BIT_EAST
+    sw_p.out_hash[0u64] = h.glass
+    sw_p.out_count[0u64] = 8i64
+    let glass_packed: u64 = stoneworks_item_port_key(h.glass).bits
+    let k_packed: marrow.PortEndpointKey = marrow.port_endpoint_key(SWFT_DIM, 21i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(s, k_packed, 10u16, marrow.PORT_ACCESS_INSERT, glass_packed, 0u32, 0i64, 64i64, marrow.PORT_FLAG_FILTERED)
+    marrow.sim_set_active_mod_slot(s, SWFT_SLOT_STONEWORKS)
+    let (_, moved_p): (i64, i64) = provide { marrow.SimHostV2(s) } {
+        step_stoneworks_portbus(mut sw_p, SWFT_DIM, 20i32, 64i32, 0i32)
+    }
+    assert moved_p == 8i64 && sw_p.out_count[0u64] == 0i64
+    let .Some(vg) = marrow.sim_port_get(s, k_packed) else { assert false; return }
+    assert vg.amount == 8i64 && vg.resource_hash == glass_packed && vg.meta_id == 0u32
 }
