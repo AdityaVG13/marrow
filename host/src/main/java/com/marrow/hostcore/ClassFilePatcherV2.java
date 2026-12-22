@@ -1016,6 +1016,7 @@ public final class ClassFilePatcherV2 {
         List<byte[]> headPrologue = Collections.emptyList();
         List<Boolean> headIsVeto = Collections.emptyList();
         List<MethodHook> appliedBodyHooks = Collections.emptyList();
+        boolean[] reachablePcs = null;
 
         boolean anyModified = false;
         int headPeakStack = 0;
@@ -1046,6 +1047,11 @@ public final class ClassFilePatcherV2 {
                     continue;
                 }
                 if (h.point == Point.TAIL && isReturn(ins.op)) {
+                    reachablePcs = computeReachablePcsIfNeeded(
+                        reachablePcs, b, base, attrLen, codeStart, codeLen, instrs);
+                    if (!reachablePcs[ins.oldPc]) {
+                        continue;
+                    }
                     ins.before.add(h.encodeSnippet(cp));
                     ins.extraStackBefore = Math.max(ins.extraStackBefore, h.snippetStackDemand());
                     newMaxLocals = updateMaxLocals(newMaxLocals, h.args);
@@ -1057,6 +1063,11 @@ public final class ClassFilePatcherV2 {
                 } else if ((h.point == Point.BEFORE_INVOKE || h.point == Point.AFTER_INVOKE)
                         && isInvoke(ins.op)
                         && matchesInvoke(b, codeStart + ins.oldPc, cp, h, prevIns, codeStart)) {
+                    reachablePcs = computeReachablePcsIfNeeded(
+                        reachablePcs, b, base, attrLen, codeStart, codeLen, instrs);
+                    if (!reachablePcs[ins.oldPc]) {
+                        continue;
+                    }
                     int demand = h.snippetStackDemand();
                     if (h.point == Point.BEFORE_INVOKE) {
                         ins.before.add(h.encodeSnippet(cp));
@@ -1284,7 +1295,10 @@ public final class ClassFilePatcherV2 {
                     ? remapStackMapTable(b, pos, saLen, slotMap, instrMap, validPc, codeLen, headVetoTargets)
                     : remapStackMapTablePreserving(b, pos, saLen, slotMap, instrMap, validPc, codeLen,
                         cp, buildEntryLocals(cp, thisClassName, methodFlags, methodName, methodDesc),
-                        pinnedParams, computeReachablePcs(b, codeStart, codeLen, instrs, exTablePos, exCount),
+                        pinnedParams,
+                        reachablePcs != null
+                            ? reachablePcs
+                            : computeReachablePcs(b, codeStart, codeLen, instrs, exTablePos, exCount),
                         headVetoTargets);
                 dos.writeShort(saNameIdx);
                 dos.writeInt(remapped.length);
@@ -2278,6 +2292,25 @@ public final class ClassFilePatcherV2 {
      * (1-slot and 2-slot) read by {@code TAIL}/{@code BEFORE_INVOKE}/{@code AFTER_INVOKE}
      * hooks, and coalescing any {@code HEAD_VETO} frame landing on {@code oldOffset == 0}.
      */
+    private static boolean[] computeReachablePcsIfNeeded(
+            boolean[] existing, byte[] b, int base, int attrLen,
+            int codeStart, int codeLen, List<Instr> instrs) {
+        if (existing != null) {
+            return existing;
+        }
+        int pos = codeStart + codeLen;
+        int end = base + attrLen;
+        if (pos + 2 > end) {
+            throw new IllegalArgumentException("truncated exception table count");
+        }
+        int exCount = u16(b, pos);
+        pos += 2;
+        if (exCount * 8 > end - pos) {
+            throw new IllegalArgumentException("truncated exception table");
+        }
+        return computeReachablePcs(b, codeStart, codeLen, instrs, pos, exCount);
+    }
+
     private static boolean[] computeReachablePcs(
             byte[] b, int codeStart, int codeLen, List<Instr> instrs, int exTablePos, int exCount) {
         boolean[] reachable = new boolean[codeLen];

@@ -43,6 +43,7 @@ public final class BenchProbeSelfTest {
             testEarlyDisplayThreadIgnored(tmp);
             testHideHudAndHand(tmp);
             testHideHandEnforcement(tmp);
+            testHideHudEnforcement(tmp);
             testQuitExitCodeOnRejection(jarPath, tmp);
             testCameraTimeRdParsingAndOverrides(tmp);
             testFabricIntermediaryHook(tmp);
@@ -530,18 +531,84 @@ public final class BenchProbeSelfTest {
             check(!Files.exists(png3) && cGl.getField("readCalls").getInt(null) == 0, "0x0 final GLFW query skips glReadPixels");
             check(BenchProbeAgent.Hook.state == -1, "0x0 final GLFW query sets state=-1");
 
-            // 4. GLFW succeeds initially (1920x1080) and updates to 1280x720 on final query.
+            // 4. Resize during sampling (1920x1080 -> 1280x720) invalidates the trial and skips verifyPng.
             rGlfw.invoke(null); rGl.invoke(null);
             cGlfw.getField("widths").set(null, new int[] { 1920, 1280 });
             cGlfw.getField("heights").set(null, new int[] { 1080, 720 });
             Path out4 = tmp.resolve("vp-resized.json");
+            Path png4 = tmp.resolve("vp-resized.png");
             System.setProperty("bench.probe.out", out4.toString());
+            System.setProperty("bench.probe.verifyPng", png4.toString());
+            String err4 = captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(77L);
+            });
+            String j4 = Files.readString(out4, StandardCharsets.UTF_8);
+            check(j4.contains("\"gl_width\":null") && j4.contains("\"gl_height\":null"), "resize during sampling emits null dims: " + j4);
+            check(j4.contains("\"verify_png_written\":false"), "resize during sampling skips verifyPng: " + j4);
+            check(!Files.exists(png4) && cGl.getField("readCalls").getInt(null) == 0, "resize during sampling skips glReadPixels");
+            check(BenchProbeAgent.Hook.state == -1, "resize during sampling sets state=-1");
+            check(err4.contains("1920x1080 -> 1280x720"), "resize warning reports both sizes: " + err4);
+
+            // 4b. Resize from 1280x720 to requested 1920x1080 during sampling is also rejected.
+            rGlfw.invoke(null); rGl.invoke(null);
+            cGlfw.getField("widths").set(null, new int[] { 1280, 1920 });
+            cGlfw.getField("heights").set(null, new int[] { 720, 1080 });
+            Path out4b = tmp.resolve("vp-resized-to-req.json");
+            Path png4b = tmp.resolve("vp-resized-to-req.png");
+            System.setProperty("bench.probe.out", out4b.toString());
+            System.setProperty("bench.probe.verifyPng", png4b.toString());
+            String err4b = captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(77L);
+            });
+            String j4b = Files.readString(out4b, StandardCharsets.UTF_8);
+            check(j4b.contains("\"gl_width\":null") && j4b.contains("\"gl_height\":null"), "late resize to requested size emits null dims: " + j4b);
+            check(!Files.exists(png4b) && cGl.getField("readCalls").getInt(null) == 0, "late resize skips glReadPixels");
+            check(BenchProbeAgent.Hook.state == -1, "late resize sets state=-1");
+            check(err4b.contains("1280x720 -> 1920x1080"), "late resize warning reports start and end: " + err4b);
+
+            // 4c. Unknown start size (0x0) followed by 1920x1080 at finish is rejected.
+            rGlfw.invoke(null); rGl.invoke(null);
+            cGlfw.getField("widths").set(null, new int[] { 0, 1920 });
+            cGlfw.getField("heights").set(null, new int[] { 0, 1080 });
+            Path out4c = tmp.resolve("vp-start-zero.json");
+            Path png4c = tmp.resolve("vp-start-zero.png");
+            System.setProperty("bench.probe.out", out4c.toString());
+            System.setProperty("bench.probe.verifyPng", png4c.toString());
+            String err4c = captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(77L);
+            });
+            String j4c = Files.readString(out4c, StandardCharsets.UTF_8);
+            check(j4c.contains("\"gl_width\":null") && j4c.contains("\"gl_height\":null"), "0x0 start query emits null dims: " + j4c);
+            check(!Files.exists(png4c) && cGl.getField("readCalls").getInt(null) == 0, "0x0 start query skips glReadPixels");
+            check(BenchProbeAgent.Hook.state == -1, "0x0 start query sets state=-1");
+            check(err4c.contains("start of sampling"), "0x0 start warning notes start of sampling: " + err4c);
+
+            // 4d. Resize before sampling begins (during warmup) is accepted when steady during sampling.
+            rGlfw.invoke(null); rGl.invoke(null);
+            cGlfw.getField("widths").set(null, new int[] { 1280, 1280 });
+            cGlfw.getField("heights").set(null, new int[] { 720, 720 });
+            Path out4d = tmp.resolve("vp-warmup-resize.json");
+            System.setProperty("bench.probe.warmup", "2");
+            System.setProperty("bench.probe.out", out4d.toString());
             System.clearProperty("bench.probe.verifyPng");
             BenchProbeAgent.Hook.init();
-            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(77L);
-            String j4 = Files.readString(out4, StandardCharsets.UTF_8);
-            check(j4.contains("\"gl_width\":1280") && j4.contains("\"gl_height\":720"), "resized query reports 1280x720: " + j4);
-            check(BenchProbeAgent.Hook.state == 5, "verified resize sets state=5");
+            BenchProbeAgent.Hook.onGlfw(77L); // ready -> warmup (2 left)
+            BenchProbeAgent.Hook.onGlfw(77L); // warmup 1 left
+            check(cGlfw.getField("calls").getInt(null) == 0, "viewport not queried before sampling starts");
+            cGlfw.getField("widths").set(null, new int[] { 1920, 1920 });
+            cGlfw.getField("heights").set(null, new int[] { 1080, 1080 });
+            BenchProbeAgent.Hook.onGlfw(77L); // warmup done -> beginSampling queries 1920x1080
+            check(cGlfw.getField("calls").getInt(null) == 1, "viewport queried once at start of sampling");
+            BenchProbeAgent.Hook.onGlfw(77L); // frame 1
+            BenchProbeAgent.Hook.onGlfw(77L); // frame 2 -> finish queries 1920x1080
+            String j4d = Files.readString(out4d, StandardCharsets.UTF_8);
+            check(j4d.contains("\"gl_width\":1920") && j4d.contains("\"gl_height\":1080"), "warmup resize reports steady 1920x1080: " + j4d);
+            check(BenchProbeAgent.Hook.state == 5, "warmup resize sets state=5");
+            check(cGlfw.getField("calls").getInt(null) == 2, "viewport queried twice total (start and end)");
+            System.setProperty("bench.probe.warmup", "0");
 
             // 5. GLFW throws, GL11 returns actual 1280x720 instead of requested 1920x1080.
             rGlfw.invoke(null); rGl.invoke(null);
@@ -1003,6 +1070,101 @@ public final class BenchProbeSelfTest {
         }
     }
 
+    public static final class FakeOptionsNoHideGui {
+        public int fov = 70;
+    }
+
+    public static final class FakeMcNoHideGui {
+        public static FakeMcNoHideGui INST;
+        public Object level;
+        public Object screen;
+        public FakeOptionsNoHideGui options = new FakeOptionsNoHideGui();
+        public static FakeMcNoHideGui getInstance() { return INST; }
+    }
+
+    private static void testHideHudEnforcement(Path tmp) throws Throwable {
+        clearProbeProps();
+        try {
+            // 1. hideHud=true alone on a client whose options lack hideGui fails without writing trial.json.
+            FakeMcNoHideGui mc = new FakeMcNoHideGui();
+            mc.level = new Object();
+            FakeMcNoHideGui.INST = mc;
+            Path outMiss = tmp.resolve("hud-missing-field.json");
+            Path pngMiss = tmp.resolve("hud-missing-field.png");
+            System.setProperty("bench.probe.world", "blood_bench");
+            System.setProperty("bench.probe.settle", "1");
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.hideHud", "true");
+            System.setProperty("bench.probe.hideHand", "false");
+            System.setProperty("bench.probe.out", outMiss.toString());
+            System.setProperty("bench.probe.verifyPng", pngMiss.toString());
+            System.setProperty("bench.probe.quit", "false");
+            String errMiss = captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                BenchProbeAgent.Hook.setMc(FakeMcNoHideGui.class.getName(), FakeMcNoHideGui.class.getClassLoader());
+                for (int i = 0; i < 5; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            });
+            check(BenchProbeAgent.Hook.state == -1, "missing hideGui sets state=-1");
+            check(BenchProbeAgent.Hook.count == 0, "missing hideGui records 0 frames");
+            check(!Files.exists(outMiss) && !Files.exists(pngMiss), "missing hideGui writes neither trial.json nor verify.png");
+            check(errMiss.contains("hideHud") && errMiss.contains("hideGui"), "missing hideGui warns clearly: " + errMiss);
+
+            // 2. hideHud=true alone with null options fails without writing trial.json.
+            mc.options = null;
+            Path outNullOpts = tmp.resolve("hud-null-opts.json");
+            System.setProperty("bench.probe.out", outNullOpts.toString());
+            System.clearProperty("bench.probe.verifyPng");
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                BenchProbeAgent.Hook.setMc(FakeMcNoHideGui.class.getName(), FakeMcNoHideGui.class.getClassLoader());
+                for (int i = 0; i < 5; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            });
+            check(BenchProbeAgent.Hook.state == -1 && !Files.exists(outNullOpts), "null options fails hideHud without trial.json");
+
+            // 3. hideHud=true with no MC class loaded (waitWorld=false) fails without writing trial.json.
+            Path outNoMc = tmp.resolve("hud-nomc.json");
+            System.setProperty("bench.probe.waitWorld", "false");
+            System.setProperty("bench.probe.out", outNoMc.toString());
+            captureStderr(() -> {
+                BenchProbeAgent.Hook.setMc(null, null);
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 5; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            });
+            check(BenchProbeAgent.Hook.state == -1 && !Files.exists(outNoMc), "no-MC hideHud fails without trial.json");
+
+            // 4. hideHud=true alone with valid hideGui succeeds and leaves hand untouched.
+            runOnNamedThread("Render thread", () -> {
+                try {
+                    FakeMcWithHud okMc = new FakeMcWithHud();
+                    okMc.gameThread = Thread.currentThread();
+                    okMc.level = new Object();
+                    FakeMcWithHud.INST = okMc;
+                    Path outOk = tmp.resolve("hud-only-ok.json");
+                    System.setProperty("bench.probe.waitWorld", "true");
+                    System.setProperty("bench.probe.hideHud", "true");
+                    System.setProperty("bench.probe.hideHand", "false");
+                    System.setProperty("bench.probe.out", outOk.toString());
+                    BenchProbeAgent.Hook.init();
+                    BenchProbeAgent.Hook.setMc(FakeMcWithHud.class.getName(), FakeMcWithHud.class.getClassLoader());
+                    for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    check(okMc.options.hideGui, "hideHud=true sets hideGui");
+                    check(okMc.gameRenderer.renderHand && okMc.gameRenderer.setCalls == 0, "hideHud-only leaves hand untouched");
+                    String jOk = Files.readString(outOk, StandardCharsets.UTF_8);
+                    check(jOk.contains("\"hud_hidden\":true") && jOk.contains("\"hand_hidden\":false"),
+                        "hideHud-only records true/false: " + jOk);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        } finally {
+            BenchProbeAgent.Hook.setMc(null, null);
+            FakeMcNoHideGui.INST = null;
+            FakeMcWithHud.INST = null;
+            clearProbeProps();
+        }
+    }
+
     private static void testQuitExitCodeOnRejection(Path jarPath, Path tmp) throws Exception {
         String javaBin = Paths.get(System.getProperty("java.home"), "bin",
             System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win") ? "java.exe" : "java").toString();
@@ -1109,6 +1271,88 @@ public final class BenchProbeSelfTest {
         int rcHand = pHand.waitFor();
         check(rcHand == 1, "bao hand-only subprocess exits 1, got " + rcHand + " log=" + handLog);
         check(!Files.exists(handOut), "bao hand-only subprocess writes no trial.json");
+
+        // D. Missing hideGui with hideHud=true alone -> exit 1, no trial.json.
+        Path hudCls = compileSources(tmp.resolve("sub-hud-src"), tmp.resolve("sub-hud-cls"), Map.of(
+            "org/lwjgl/glfw/GLFW.java", """
+                package org.lwjgl.glfw;
+                public final class GLFW {
+                    public static void glfwSwapBuffers(long w) {}
+                    public static void glfwGetFramebufferSize(long w, int[] pw, int[] ph) { pw[0] = 1920; ph[0] = 1080; }
+                }
+                """,
+            "net/minecraft/client/Options.java", "package net.minecraft.client; public final class Options { public int fov = 70; }",
+            "net/minecraft/client/Minecraft.java", """
+                package net.minecraft.client;
+                public final class Minecraft {
+                    public static final Minecraft INST = new Minecraft();
+                    public Object level = new Object();
+                    public Object screen;
+                    public Options options = new Options();
+                    public static Minecraft getInstance() { return INST; }
+                }
+                """,
+            "SubHud.java", """
+                public final class SubHud {
+                    public static void main(String[] args) {
+                        net.minecraft.client.Minecraft.getInstance();
+                        for (int i = 0; i < 20; i++) org.lwjgl.glfw.GLFW.glfwSwapBuffers(1L);
+                        System.exit(99);
+                    }
+                }
+                """
+        ));
+        Path hudOut = tmp.resolve("sub-hud.json");
+        Process pHud = new ProcessBuilder(javaBin, "-javaagent:" + jarPath,
+            "-Dbench.probe.world=blood_bench", "-Dbench.probe.settle=1",
+            "-Dbench.probe.warmup=0", "-Dbench.probe.frames=2",
+            "-Dbench.probe.hideHud=true",
+            "-Dbench.probe.out=" + hudOut, "-Dbench.probe.quit=true",
+            "-cp", hudCls.toString(), "SubHud")
+            .redirectErrorStream(true).start();
+        String hudLog = new String(pHud.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        int rcHud = pHud.waitFor();
+        check(rcHud == 1, "missing hideGui subprocess exits 1, got " + rcHud + " log=" + hudLog);
+        check(!Files.exists(hudOut), "missing hideGui subprocess writes no trial.json");
+
+        // E. Framebuffer resize during sampling (1280x720 -> 1920x1080) -> exit 1, null dims, no verify.png.
+        Path rszCls = compileSources(tmp.resolve("sub-rsz-src"), tmp.resolve("sub-rsz-cls"), Map.of(
+            "org/lwjgl/glfw/GLFW.java", """
+                package org.lwjgl.glfw;
+                public final class GLFW {
+                    private static int calls;
+                    public static void glfwSwapBuffers(long w) {}
+                    public static void glfwGetFramebufferSize(long w, int[] pw, int[] ph) {
+                        if (calls++ == 0) { pw[0] = 1280; ph[0] = 720; }
+                        else { pw[0] = 1920; ph[0] = 1080; }
+                    }
+                }
+                """,
+            "SubRsz.java", """
+                public final class SubRsz {
+                    public static void main(String[] args) {
+                        for (int i = 0; i < 20; i++) org.lwjgl.glfw.GLFW.glfwSwapBuffers(1L);
+                        System.exit(99);
+                    }
+                }
+                """
+        ));
+        Path rszOut = tmp.resolve("sub-rsz.json");
+        Path rszPng = tmp.resolve("sub-rsz.png");
+        Process pRsz = new ProcessBuilder(javaBin, "-javaagent:" + jarPath,
+            "-Dbench.probe.warmup=0", "-Dbench.probe.frames=2",
+            "-Dbench.probe.width=1920", "-Dbench.probe.height=1080",
+            "-Dbench.probe.out=" + rszOut, "-Dbench.probe.verifyPng=" + rszPng,
+            "-Dbench.probe.quit=true", "-cp", rszCls.toString(), "SubRsz")
+            .redirectErrorStream(true).start();
+        String rszLog = new String(pRsz.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        int rcRsz = pRsz.waitFor();
+        check(rcRsz == 1, "resized framebuffer subprocess exits 1, got " + rcRsz + " log=" + rszLog);
+        check(rszLog.contains("1280x720 -> 1920x1080"), "resized subprocess logs both sizes: " + rszLog);
+        check(Files.isRegularFile(rszOut), "resized subprocess writes diagnostic trial.json");
+        String rszJson = Files.readString(rszOut, StandardCharsets.UTF_8);
+        check(rszJson.contains("\"gl_width\":null") && rszJson.contains("\"gl_height\":null"), "resized subprocess emits null dims: " + rszJson);
+        check(!Files.exists(rszPng), "resized subprocess skips verify.png");
     }
 
     public static final class FakeOption<T> {

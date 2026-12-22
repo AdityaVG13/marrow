@@ -4394,6 +4394,63 @@ priv fn bab_resolve_paired_overrides_for_opts(
     )
 }
 
+priv fn bab_effective_bench_root(profile: BenchAbMachineProfile) -> str needs { std.sys.Env } {
+    let plat: str = profile.platform
+    let is_local_os: bool = bab_is_local_os(plat)
+    let env_repo: str = bab_resolve_env_repo_root()
+    if is_local_os && env_repo.len() > 0u64 {
+        bab_pjoin_plat(plat, env_repo, "bench")
+    } else {
+        profile.bench_root.clone()
+    }
+}
+
+priv fn bab_canonical_world_source(raw: str, plat: str, is_local_os: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let cleaned: str = if plat == "win32" { bab_strip_win_verbatim(raw) } else { raw.clone() }
+    let resolved: str = if is_local_os {
+        let r: str = resolve_abs_path(cleaned)
+        if plat == "win32" { bab_strip_win_verbatim(r) } else { move r }
+    } else {
+        cleaned
+    }
+    bab_norm_path_plat(resolved, plat)
+}
+
+priv fn bab_resolve_arm_world_source(
+    profile: BenchAbMachineProfile,
+    arm_id: BenchAbArm,
+    world_override: Option<str>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let spec: BenchAbArmSpec = bench_ab_arm_spec(arm_id)
+    bench_ab_assert_safe_world_name(spec.world)?
+    let plat: str = profile.platform
+    let is_local_os: bool = bab_is_local_os(plat)
+    let raw: str = match world_override {
+        .Some(w) => w.clone(),
+        .None => bab_pjoin_plat(plat, bab_effective_bench_root(profile), "mc-run/saves/${spec.world}"),
+    }
+    bab_canonical_world_source(raw, plat, is_local_os)
+}
+
+priv fn bab_resolve_expected_world_sources(
+    profile: BenchAbMachineProfile,
+    arms: [BenchAbArm],
+    world_override: Option<str>,
+) -> Result<Vec<BenchAbEnvEntry>, str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<BenchAbEnvEntry> = Vec.with_capacity<BenchAbEnvEntry>(arms.len())
+    let i: u64 = 0u64
+    while i < arms.len() {
+        let aid: BenchAbArm = arms[i]
+        let key: str = bench_ab_arm_name(aid)
+        if bab_env_get(out, key) is .None {
+            let ws: str = bab_resolve_arm_world_source(profile, aid, bab_clone_opt_str(world_override))?
+            out.push(BenchAbEnvEntry { key: move key, value: move ws })
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
 /// Builds a complete `BenchAbLaunchPlan` for the given machine, arm, and options.
 pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLaunchPlan, str> needs { std.sys.Fs, std.sys.Env } {
     let profile: BenchAbMachineProfile = bench_ab_machine_profile(opts.machine)
@@ -4408,7 +4465,7 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
     }
     let env_repo: str = bab_resolve_env_repo_root()
     let repo_root: str = if is_local_os && env_repo.len() > 0u64 { env_repo.clone() } else { profile.repo_root.clone() }
-    let bench_root: str = if is_local_os && env_repo.len() > 0u64 { bab_pjoin_plat(plat, repo_root, "bench") } else { profile.bench_root.clone() }
+    let bench_root: str = bab_effective_bench_root(profile)
     let is_same_machine: bool = bab_is_same_machine(profile, opts.prism_root is .Some(_))
     let local_bench_root: str = if is_same_machine { pjoin(local_repo, "bench") } else { "" }
 
@@ -6974,6 +7031,24 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
             .Some(ld) => if ld.len() == 0u64 { errors.push("${prefix}.loader must be a non-empty string.") },
             .None => errors.push("${prefix}.loader must be a non-empty string."),
         }
+        let ws_ok: bool = try {
+            match a.get_field("world_source")? {
+                .Some(wsc) => {
+                    if wsc.kind()? == std.json.Kind.Str {
+                        let wsv: str = wsc.as_str()?
+                        wsv.trim().len() > 0u64 && !bab_contains_nul(wsv)
+                    } else {
+                        false
+                    }
+                },
+                .None => true,
+            }
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !ws_ok {
+            errors.push("${prefix}.world_source must be a non-empty string when present.")
+        }
         let sp_ok: bool = try {
             match a.get_field("shader_pack")? {
                 .Some(sc) => {
@@ -7493,6 +7568,13 @@ priv fn bab_json_push_trial(mut b: std.bytes.Bytes, t: BenchAbTrialRecord) {
 
 /// Formats a `BenchAbReceipt` as pretty RFC 8259 JSON with trailing newline.
 pub fn bench_ab_format_receipt_json(r: BenchAbReceipt) -> str {
+    bab_format_receipt_json_with_worlds(r, Vec.new<BenchAbEnvEntry>())
+}
+
+priv fn bab_format_receipt_json_with_worlds(
+    r: BenchAbReceipt,
+    world_sources_by_arm: Vec<BenchAbEnvEntry>,
+) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     b.push_str("{\n  \"schema_version\": ")
     json_push_str(mut b, r.schema_version)
@@ -7598,6 +7680,13 @@ pub fn bench_ab_format_receipt_json(r: BenchAbReceipt) -> str {
             json_push_str(mut b, e.loader)
             b.push_str(",\n      \"world\": ")
             json_push_str(mut b, e.world)
+            match bab_env_get(world_sources_by_arm, bench_ab_arm_name(e.arm)) {
+                .Some(ws) => {
+                    b.push_str(",\n      \"world_source\": ")
+                    json_push_str(mut b, ws)
+                },
+                .None => (),
+            }
             b.push_str(",\n      \"gc\": ")
             json_push_str(mut b, e.gc)
             b.push_str(",\n      \"heap_mb\": ${e.heap_mb}")
@@ -9431,21 +9520,33 @@ priv fn bab_rewrite_jvm_clot_arg(argv: [str], effective_clot_path: str) -> Vec<s
     out
 }
 
+priv fn bab_opt_bool_label(v: Option<bool>) -> str {
+    match v {
+        .Some(true) => "true",
+        .Some(false) => "false",
+        .None => "null",
+    }
+}
+
 priv fn bab_trial_stats_valid(
     driver: BenchAbDriver,
     requires_native_active: bool,
     requested_res: str,
     min_frames: u64,
+    hide_hud: bool,
     hide_hand: bool,
     actual_gl_res: Option<str>,
     native_active: Option<bool>,
+    hud_hidden: Option<bool>,
     hand_hidden: Option<bool>,
     frame_count: u64,
 ) -> bool {
+    let hud_ok: bool = !hide_hud || hud_hidden == .Some(true)
     let hand_ok: bool = driver != BenchAbDriver.Probe || !hide_hand || hand_hidden == .Some(true)
     actual_gl_res == .Some(requested_res.clone())
         && (!requires_native_active || native_active == .Some(true))
         && frame_count >= min_frames
+        && hud_ok
         && hand_ok
 }
 
@@ -9820,9 +9921,11 @@ priv fn bab_run_single_trial_pinned(
                                         arm.requires_native_active,
                                         item.resolution,
                                         opts.frames.to_u64(),
+                                        opts.hide_hud,
                                         opts.hide_hand,
                                         bab_clone_opt_str(tr.actual_gl_res),
                                         tr.native_active,
+                                        tr.hud_hidden,
                                         tr.hand_hidden,
                                         stats.count,
                                     )
@@ -9832,10 +9935,12 @@ priv fn bab_run_single_trial_pinned(
                                     } else {
                                         tr.status = "invalid"
                                         let ar: str = match tr.actual_gl_res { .Some(s) => s.clone(), .None => "null" }
-                                        let ns: str = match tr.native_active { .Some(true) => "true", .Some(false) => "false", .None => "null" }
-                                        let hs: str = match tr.hand_hidden { .Some(true) => "true", .Some(false) => "false", .None => "null" }
+                                        let ns: str = bab_opt_bool_label(tr.native_active)
+                                        let hds: str = bab_opt_bool_label(tr.hud_hidden)
+                                        let hs: str = bab_opt_bool_label(tr.hand_hidden)
+                                        let hud_sfx: str = if opts.hide_hud { ", hud_hidden=${hds}" } else { "" }
                                         let hand_sfx: str = if arm.driver == BenchAbDriver.Probe && opts.hide_hand { ", hand_hidden=${hs}" } else { "" }
-                                        tr.error = .Some("Validation failed (res=${ar}, native=${ns}, frames=${stats.count}${hand_sfx})")
+                                        tr.error = .Some("Validation failed (res=${ar}, native=${ns}, frames=${stats.count}${hud_sfx}${hand_sfx})")
                                     }
                                 },
                                 .Err(se) => { fail_err = .Some(move se) },
@@ -10364,6 +10469,121 @@ priv fn bab_check_resume_protocol_settings(
     .Ok(())
 }
 
+priv struct BabArmWorldRef {
+    pub arm: str
+    pub world: Option<str>
+    pub world_source: Option<str>
+}
+
+priv fn bab_read_arm_world_refs(raw_json: str) -> Result<Vec<BabArmWorldRef>, str> {
+    let raw: [u8] = raw_json
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        match root.get_field("arms")? {
+            .Some(ac) => {
+                if ac.kind()? != std.json.Kind.Array {
+                    return .Err("Resume checkpoint arms must be an array.")
+                }
+                let out: Vec<BabArmWorldRef> = Vec.new<BabArmWorldRef>()
+                let it: std.json.Cursor = ac
+                while true {
+                    match it.next_elem()? {
+                        .Some(ec) => {
+                            if ec.kind()? != std.json.Kind.Object {
+                                return .Err("Resume checkpoint arms[${out.len()}] must be an object.")
+                            }
+                            let ws_opt: Option<str> = match ec.get_field("world_source")? {
+                                .Some(wsc) => {
+                                    if wsc.kind()? != std.json.Kind.Str {
+                                        return .Err("Resume checkpoint arms[${out.len()}].world_source must be a non-empty string.")
+                                    }
+                                    let wsv: str = wsc.as_str()?
+                                    if wsv.trim().len() == 0u64 || bab_contains_nul(wsv) {
+                                        return .Err("Resume checkpoint arms[${out.len()}].world_source must be a non-empty string.")
+                                    }
+                                    .Some(move wsv)
+                                },
+                                .None => .None,
+                            }
+                            out.push(BabArmWorldRef {
+                                arm: bab_cur_opt_str(ec, "arm") ?? ""
+                                world: bab_cur_opt_str(ec, "world")
+                                world_source: move ws_opt
+                            })
+                        },
+                        .None => break,
+                    }
+                }
+                .Ok(move out)
+            },
+            .None => .Err("Resume checkpoint missing arms array."),
+        }
+    } catch {
+        std.json.Bad { .. } => .Err("Resume checkpoint JSON is malformed."),
+    }
+}
+
+priv fn bab_check_resume_world_sources(
+    raw_json: str,
+    plat: str,
+    expected_by_arm: Vec<BenchAbEnvEntry>,
+    has_world_override: bool,
+) -> Result<(), str> {
+    let refs: Vec<BabArmWorldRef> = bab_read_arm_world_refs(raw_json)?
+    let any_present: bool = false
+    let pi: u64 = 0u64
+    while pi < refs.len() {
+        if refs[pi].world_source is .Some(_) {
+            any_present = true
+            break
+        }
+        pi += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < refs.len() {
+        let an: str = refs[ci].arm
+        let aid: BenchAbArm = match bench_ab_parse_arm(an) {
+            .Ok(id) => id,
+            .Err(_) => return .Err("Resume checkpoint arms[${ci}] has unknown arm \"${an}\"."),
+        }
+        let spec: BenchAbArmSpec = bench_ab_arm_spec(aid)
+        match refs[ci].world {
+            .Some(w) => {
+                if w != spec.world {
+                    return .Err("Resume checkpoint arms[${ci}] (Arm ${an}) world mismatch: checkpoint is \"${w}\", expected \"${spec.world}\".")
+                }
+            },
+            .None => (),
+        }
+        match refs[ci].world_source {
+            .Some(raw_got) => {
+                let norm_got: str = match bab_norm_path_plat(raw_got, plat) {
+                    .Ok(v) => move v,
+                    .Err(e) => return .Err("Resume checkpoint arms[${ci}] (Arm ${an}) has invalid world_source: ${e}."),
+                }
+                match bab_env_get(expected_by_arm, an) {
+                    .Some(want) => {
+                        if norm_got != want {
+                            return .Err("Resume checkpoint arms[${ci}] (Arm ${an}) world_source mismatch: checkpoint is \"${norm_got}\", expected \"${want}\".")
+                        }
+                    },
+                    .None => return .Err("Resume checkpoint arms[${ci}] (Arm ${an}) has no expected world_source."),
+                }
+            },
+            .None => {
+                if has_world_override {
+                    return .Err("Resume checkpoint arms[${ci}] (Arm ${an}) is missing world_source; cannot verify --world override on an older checkpoint.")
+                }
+                if any_present {
+                    return .Err("Resume checkpoint arms[${ci}] (Arm ${an}) is missing world_source while other cells record it.")
+                }
+            },
+        }
+        ci += 1u64
+    }
+    .Ok(())
+}
+
 priv fn bab_load_resume_checkpoint_with_protocol(
     raw_json: str,
     expect: BenchAbResumeExpect,
@@ -10543,6 +10763,30 @@ pub fn bench_ab_load_resume_checkpoint(
                 if tr.frame_count < min_frames {
                     return .Err("Resume checkpoint arms[${ci}].trials[${ti}] is ok but frame_count (${tr.frame_count}) is below requested --frames (${min_frames}).")
                 }
+                if !bab_trial_stats_valid(
+                    spec.driver,
+                    spec.requires_native_active,
+                    entry.requested_res,
+                    min_frames,
+                    expect.hide_hud,
+                    expect.hide_hand,
+                    bab_clone_opt_str(tr.actual_gl_res),
+                    tr.native_active,
+                    tr.hud_hidden,
+                    tr.hand_hidden,
+                    tr.frame_count,
+                ) {
+                    if expect.hide_hud && tr.hud_hidden != .Some(true) {
+                        let hds: str = bab_opt_bool_label(tr.hud_hidden)
+                        return .Err("Resume checkpoint arms[${ci}].trials[${ti}] is ok with --hide-hud enabled but hud_hidden is ${hds}.")
+                    }
+                    if spec.driver == BenchAbDriver.Probe && expect.hide_hand && tr.hand_hidden != .Some(true) {
+                        let an: str = bench_ab_arm_name(entry.arm)
+                        let hs: str = bab_opt_bool_label(tr.hand_hidden)
+                        return .Err("Resume checkpoint arms[${ci}].trials[${ti}] for Probe arm ${an} is ok with --hide-hand enabled but hand_hidden is ${hs}.")
+                    }
+                    return .Err("Resume checkpoint arms[${ci}].trials[${ti}] is ok but failed trial validation.")
+                }
                 ok_trials.push(move tr)
                 raw_ok_total += 1u64
             }
@@ -10645,15 +10889,35 @@ priv fn bab_find_or_add_cell(mut cells: Vec<BabCellBucket>, item: BenchAbSchedul
     idx
 }
 
-priv fn bab_cell_has_ok_trial(cells: Vec<BabCellBucket>, item: BenchAbScheduleItem, min_frames: u64) -> bool {
+priv fn bab_cell_has_ok_trial(
+    cells: Vec<BabCellBucket>,
+    item: BenchAbScheduleItem,
+    min_frames: u64,
+    hide_hud: bool,
+    hide_hand: bool,
+) -> bool {
     let key: str = bab_cell_key(item.arm, item.resolution, bab_clone_opt_str(item.shader_pack))
     match bab_find_cell_by_key(cells, key) {
         .Some(cidx) => {
+            let spec: BenchAbArmSpec = bench_ab_arm_spec(item.arm)
             let ti: u64 = 0u64
             while ti < cells[cidx].trials.len() {
-                if cells[cidx].trials[ti].trial_index == item.trial_index
-                    && cells[cidx].trials[ti].status == "ok"
-                    && cells[cidx].trials[ti].frame_count >= min_frames
+                let tr: BenchAbTrialRecord = cells[cidx].trials[ti]
+                if tr.trial_index == item.trial_index
+                    && tr.status == "ok"
+                    && bab_trial_stats_valid(
+                        spec.driver,
+                        spec.requires_native_active,
+                        item.resolution,
+                        min_frames,
+                        hide_hud,
+                        hide_hand,
+                        bab_clone_opt_str(tr.actual_gl_res),
+                        tr.native_active,
+                        tr.hud_hidden,
+                        tr.hand_hidden,
+                        tr.frame_count,
+                    )
                 {
                     return true
                 }
@@ -10958,6 +11222,14 @@ priv fn bab_execute_run_with(
         psi += 1u64
     }
 
+    let expected_world_sources: Vec<BenchAbEnvEntry> = match bab_resolve_expected_world_sources(profile, arms.view_of(), bab_clone_opt_str(opts.world_source)) {
+        .Ok(ws) => move ws,
+        .Err(e) => {
+            err_line("Error: ${e}")
+            return 2i32
+        },
+    }
+
     let (pinned_arm_b_clot, pinned_marrow_clot): (Option<str>, Option<str>) = match bab_resolve_expected_marrow_clot_states(arms.view_of(), opts) {
         .Ok(st) => move st,
         .Err(e) => {
@@ -11002,6 +11274,13 @@ priv fn bab_execute_run_with(
                 schedule.view_of(),
             ) {
                 .Ok(st) => move st,
+                .Err(e) => {
+                    err_line("Error: ${e}")
+                    return 2i32
+                },
+            }
+            match bab_check_resume_world_sources(raw_partial, profile.platform, expected_world_sources, opts.world_source is .Some(_)) {
+                .Ok(()) => (),
                 .Err(e) => {
                     err_line("Error: ${e}")
                     return 2i32
@@ -11133,7 +11412,7 @@ priv fn bab_execute_run_with(
     let si: u64 = 0u64
     while si < schedule.len() {
         let item: BenchAbScheduleItem = schedule[si]
-        if bab_cell_has_ok_trial(cells, item, opts.frames.to_u64()) {
+        if bab_cell_has_ok_trial(cells, item, opts.frames.to_u64(), opts.hide_hud, opts.hide_hand) {
             if !opts.as_json {
                 out_line("[bench-ab] [${item.schedule_index + 1u32}/${schedule.len()}] Skipping completed ${item.tag} (--resume)")
             }
@@ -11291,7 +11570,7 @@ priv fn bab_execute_run_with(
             host_info,
             move p_arms,
         )
-        let p_json: str = bench_ab_format_receipt_json(p_receipt)
+        let p_json: str = bab_format_receipt_json_with_worlds(p_receipt, expected_world_sources)
         let p_errs: Vec<str> = validate_bench_receipt(p_json)
         if p_errs.len() > 0u64 {
             err_line("[bench-ab] Partial checkpoint failed schema validation:")
@@ -11338,7 +11617,7 @@ priv fn bab_execute_run_with(
         move arm_entries,
     )
 
-    let json_text: str = bench_ab_format_receipt_json(receipt)
+    let json_text: str = bab_format_receipt_json_with_worlds(receipt, expected_world_sources)
     let val_errs: Vec<str> = validate_bench_receipt(json_text)
     if val_errs.len() > 0u64 {
         err_line("[bench-ab] Generated receipt failed schema validation:")

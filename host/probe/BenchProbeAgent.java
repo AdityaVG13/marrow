@@ -184,7 +184,7 @@ public final class BenchProbeAgent {
         private static final int GL_READ_FRAMEBUFFER = 0x8CA8, GL_READ_FRAMEBUFFER_BINDING = 0x8CAA;
         private static final int GL_PIXEL_PACK_BUFFER = 0x88EB, GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED;
 
-        private static int kind, warmLeft, warmCfg, reqW, reqH, reqRd, glW, glH, delay, settleNeed, settleCur, boot, mcState, mcInspectRetries, glInfoState, warnMask;
+        private static int kind, warmLeft, warmCfg, reqW, reqH, reqRd, glW, glH, startGlW, startGlH, delay, settleNeed, settleCur, boot, mcState, mcInspectRetries, glInfoState, warnMask;
         private static long startNs, splashNs, lastWin, reqTime, rssSteady, rssPeak, heapUsed, heapTotal, commitVm;
         private static double coldMs, joinMs;
         private static double[] reqCamera;
@@ -211,7 +211,7 @@ public final class BenchProbeAgent {
             waitWorld = Boolean.parseBoolean(System.getProperty("bench.probe.waitWorld", "true")) && !System.getProperty("bench.probe.world", "").isEmpty();
             hideHud = Boolean.parseBoolean(System.getProperty("bench.probe.hideHud", "false"));
             hideHand = Boolean.parseBoolean(System.getProperty("bench.probe.hideHand", "false"));
-            state = kind = count = glW = glH = settleCur = boot = mcState = mcInspectRetries = glInfoState = warnMask = 0; warmLeft = warmCfg;
+            state = kind = count = glW = glH = startGlW = startGlH = settleCur = boot = mcState = mcInspectRetries = glInfoState = warnMask = 0; warmLeft = warmCfg;
             lastWin = 0L; rssSteady = rssPeak = commitVm = -1L; coldMs = joinMs = 0.0;
             splashDone = finished = verifyPngWritten = earlyDisplaySeen = hudApplied = hudHidden = handHidden = false;
             overridesApplied = cameraApplied = timeApplied = rdApplied = false;
@@ -353,18 +353,30 @@ public final class BenchProbeAgent {
                 long now = System.nanoTime(); if (!splashDone) emitSplash(now);
                 joinMs = (now - splashNs) * 1e-6;
                 applyHideHudAndHand();
+                if (hideHud && !hudHidden) {
+                    failTrial("hideHud requested but HUD could not be hidden on " + (mcName != null ? mcName : "unknown client"));
+                    return;
+                }
                 if (hideHand && !handHidden) {
                     failTrial("hideHand requested but hand could not be hidden on " + (mcName != null ? mcName : "unknown client"));
                     return;
                 }
                 applyTrialOverrides();
-                queryViewport(); warmLeft = warmCfg; state = 1;
-                if (warmLeft == 0) { sampleMem(); prevNs = System.nanoTime(); state = 1 + kind; }
+                warmLeft = warmCfg; state = 1;
+                if (warmLeft == 0) beginSampling();
             } else if (state == 1) {
                 if (win != 0L) lastWin = win;
                 if (glInfoState == 0) captureGlInfo(false);
-                if (--warmLeft <= 0) { sampleMem(); prevNs = System.nanoTime(); state = 1 + kind; }
+                if (--warmLeft <= 0) beginSampling();
             }
+        }
+        private static void beginSampling() {
+            queryViewport();
+            startGlW = glW;
+            startGlH = glH;
+            sampleMem();
+            prevNs = System.nanoTime();
+            state = 1 + kind;
         }
         private static void emitSplash(long now) { splashDone = true; splashNs = now; coldMs = (now - startNs) * 1e-6; System.out.println("[BenchProbe] splash_done"); System.out.flush(); }
         private static void inspectMcClass() {
@@ -1076,17 +1088,32 @@ public final class BenchProbeAgent {
             if (finished) return;
             finished = true;
             queryViewport();
-            boolean sizeOk = glW > 0 && glH > 0;
+            int endGlW = glW, endGlH = glH;
+            boolean startOk = startGlW > 0 && startGlH > 0;
+            boolean endOk = endGlW > 0 && endGlH > 0;
+            boolean resized = startOk && endOk && (startGlW != endGlW || startGlH != endGlH);
+            boolean sizeOk = startOk && endOk && !resized;
+            if (!sizeOk) { glW = 0; glH = 0; }
             state = sizeOk ? 5 : -1;
             if (glInfoState != 2) captureGlInfo(true);
             sampleMem();
+            String rejectReason = null;
+            if (resized) {
+                rejectReason = "framebuffer resized during sampling (" + startGlW + "x" + startGlH + " -> " + endGlW + "x" + endGlH + ")";
+            } else if (!startOk && !endOk) {
+                rejectReason = "framebuffer size unknown" + (reqW > 0 && reqH > 0 ? " (requested " + reqW + "x" + reqH + ")" : "");
+            } else if (!startOk) {
+                rejectReason = "framebuffer size unknown at start of sampling (end " + endGlW + "x" + endGlH + ")";
+            } else if (!endOk) {
+                rejectReason = "framebuffer size unknown at end of sampling (start " + startGlW + "x" + startGlH + ")";
+            }
             if (verifyPngPath != null && !verifyPngPath.isEmpty()) {
                 if (sizeOk) captureVerifyPng();
-                else warn("verifyPng skipped: framebuffer size unknown", null);
+                else warn("verifyPng skipped: " + rejectReason, null);
             }
             int ec = sizeOk ? 0 : 1;
             if (!sizeOk) {
-                warn("trial rejected: framebuffer size unknown" + (reqW > 0 && reqH > 0 ? " (requested " + reqW + "x" + reqH + ")" : ""), null);
+                warn("trial rejected: " + rejectReason, null);
             }
             if (outPath != null && !outPath.isEmpty()) try {
                 long minNs = Long.MAX_VALUE;
@@ -1120,7 +1147,7 @@ public final class BenchProbeAgent {
                 Files.write(tmp, sb.append("]}\n").toString().getBytes(StandardCharsets.UTF_8));
                 moveReplace(tmp, out);
             } catch (Throwable t) { warn("write failed", t); ec = 1; }
-            System.out.println("[BenchProbe] done frames=" + count + " res=" + (sizeOk ? (glW + "x" + glH) : "unknown")); System.out.flush(); System.err.flush();
+            System.out.println("[BenchProbe] done frames=" + count + " res=" + (sizeOk ? (glW + "x" + glH) : (resized ? "resized" : "unknown"))); System.out.flush(); System.err.flush();
             if (quit) exitProcess(ec);
         }
         private static void moveReplace(Path src, Path dst) throws IOException {

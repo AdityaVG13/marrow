@@ -6023,6 +6023,13 @@ public final class McptLowererTest {
         public static final AtomicReference<String[]> lastStringArray = new AtomicReference<String[]>();
         public static final AtomicReference<Object> lastObject = new AtomicReference<Object>();
         public static final AtomicReference<Number> lastNumber = new AtomicReference<Number>();
+        public static final AtomicReference<String> lastBefore = new AtomicReference<String>();
+        public static final AtomicReference<String> lastAfter = new AtomicReference<String>();
+        public static final AtomicReference<String> lastEvent = new AtomicReference<String>();
+
+        public static void noop() {
+            lastEvent.set("noop");
+        }
 
         public static Integer getInt() {
             return Integer.valueOf(1);
@@ -6075,6 +6082,82 @@ public final class McptLowererTest {
         public static void observeNumber(Number n) {
             lastNumber.set(n);
         }
+
+        public static void observeBefore(String s) {
+            lastBefore.set(s);
+            lastEvent.set("before:" + s);
+        }
+
+        public static void observeAfter(String s) {
+            lastAfter.set(s);
+            lastEvent.set("after:" + s);
+        }
+    }
+
+    private static byte[] buildDeadHookPinnedClass(int major, String internalName, String hooks) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(major, internalName);
+        int objCls = cb.cls("java/lang/Object");
+        int reCls = cb.cls("java/lang/RuntimeException");
+        int reInit = cb.methodRef("java/lang/RuntimeException", "<init>", "()V");
+        int noopMr = cb.methodRef(hooks, "noop", "()V");
+
+        // fStrDeadWide(String): 0: return; 1: return; full_frame at dead pc=1 widens slot 0 to Object.
+        cb.addMethod(0x0009, "fStrDeadWide", "(Ljava/lang/String;)V", 0, 1,
+            new byte[] { (byte) 0xB1, (byte) 0xB1 }, singleFullFrame(1, objCls));
+
+        // fStrDeadOnly(String): 0: throw new RuntimeException(); 8: dead return with Object frame.
+        ByteArrayOutputStream doCode = new ByteArrayOutputStream();
+        writeU16Op(doCode, 0xBB, reCls);  // 0
+        doCode.write(0x59);               // 3
+        writeU16Op(doCode, 0xB7, reInit); // 4
+        doCode.write(0xBF);               // 7
+        doCode.write(0xB1);               // 8: dead return
+        cb.addMethod(0x0009, "fStrDeadOnly", "(Ljava/lang/String;)V", 2, 1,
+            doCode.toByteArray(), singleFullFrame(8, objCls));
+
+        // fStrDeadIntFrame(String): 0: return; 1: iload_0; pop; return; full_frame [Integer] at dead pc=1.
+        ByteArrayOutputStream diSmt = new ByteArrayOutputStream();
+        DataOutputStream did = new DataOutputStream(diSmt);
+        did.writeShort(1);
+        did.writeByte(255); did.writeShort(1);
+        did.writeShort(1); did.writeByte(1); // ITEM_Integer
+        did.writeShort(0);
+        did.flush();
+        cb.addMethod(0x0009, "fStrDeadIntFrame", "(Ljava/lang/String;)V", 1, 1,
+            new byte[] { (byte) 0xB1, 0x1A, 0x57, (byte) 0xB1 }, diSmt.toByteArray());
+
+        // Live invoke + dead invoke with Object frame at pc=4 (used for BEFORE_INVOKE and AFTER_INVOKE).
+        ByteArrayOutputStream invCode = new ByteArrayOutputStream();
+        writeU16Op(invCode, 0xB8, noopMr); // 0: live noop
+        invCode.write(0xB1);               // 3: return
+        writeU16Op(invCode, 0xB8, noopMr); // 4: dead noop
+        invCode.write(0xB1);               // 7: return
+        byte[] invBytes = invCode.toByteArray();
+        cb.addMethod(0x0009, "fStrDeadBeforeInvoke", "(Ljava/lang/String;)V", 0, 1,
+            invBytes, singleFullFrame(4, objCls));
+        cb.addMethod(0x0009, "fStrDeadAfterInvoke", "(Ljava/lang/String;)V", 0, 1,
+            invBytes, singleFullFrame(4, objCls));
+
+        // fStrExReachInvoke(String): reachable catch handler at pc=8 with Object frame invokes noop.
+        ByteArrayOutputStream exCode = new ByteArrayOutputStream();
+        writeU16Op(exCode, 0xBB, reCls);   // 0
+        exCode.write(0x59);                // 3
+        writeU16Op(exCode, 0xB7, reInit);  // 4
+        exCode.write(0xBF);                // 7
+        exCode.write(0x57);                // 8: pop
+        writeU16Op(exCode, 0xB8, noopMr);  // 9: reachable noop
+        exCode.write(0xB1);                // 12: return
+        ByteArrayOutputStream exSmt = new ByteArrayOutputStream();
+        DataOutputStream exd = new DataOutputStream(exSmt);
+        exd.writeShort(1);
+        exd.writeByte(255); exd.writeShort(8);
+        exd.writeShort(1); exd.writeByte(7); exd.writeShort(objCls);
+        exd.writeShort(1); exd.writeByte(7); exd.writeShort(reCls);
+        exd.flush();
+        cb.addMethodWithExceptions(0x0009, "fStrExReachInvoke", "(Ljava/lang/String;)V", 2, 1,
+            exCode.toByteArray(), new int[][] { { 0, 8, 8, reCls } }, exSmt.toByteArray());
+
+        return cb.toBytes();
     }
 
     private static byte[] buildWidenedPinnedClass(int major, String internalName) throws IOException {
@@ -6399,6 +6482,106 @@ public final class McptLowererTest {
                 cls.getMethod("fNumExDead", Number.class).invoke(null, numMarker);
                 check(PatcherRegressionHooks.lastNumber.get() == numMarker,
                     "Number entry preserves BigDecimal frame behind unreachable try range (major " + major + ")");
+            }
+
+            // 3. Dead return and dead before/after invoke sites must be skipped so incompatible dead frames verify.
+            List<MethodHook> deadHooks = Arrays.asList(
+                MethodHook.tail("fStrDeadWide", "(Ljava/lang/String;)V",
+                    hooks, "observeString", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0)),
+                MethodHook.tail("fStrDeadOnly", "(Ljava/lang/String;)V",
+                    hooks, "observeString", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0)),
+                MethodHook.tail("fStrDeadIntFrame", "(Ljava/lang/String;)V",
+                    hooks, "observeString", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0)),
+                MethodHook.beforeInvoke("fStrDeadBeforeInvoke", "(Ljava/lang/String;)V",
+                    hooks, "noop", "()V", hooks, "observeBefore", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0)),
+                MethodHook.afterInvoke("fStrDeadAfterInvoke", "(Ljava/lang/String;)V",
+                    hooks, "noop", "()V", hooks, "observeAfter", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0)),
+                MethodHook.beforeInvoke("fStrExReachInvoke", "(Ljava/lang/String;)V",
+                    hooks, "noop", "()V", hooks, "observeBefore", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0)),
+                MethodHook.afterInvoke("fStrExReachInvoke", "(Ljava/lang/String;)V",
+                    hooks, "noop", "()V", hooks, "observeAfter", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0))
+            );
+            String deadInternal = "com/marrow/hostcore/GenDeadHookPinned" + major;
+            byte[] deadOrig = buildDeadHookPinnedClass(major, deadInternal, hooks);
+            verify25(deadOrig, "GenDeadHookPinned" + major + " orig", Collections.<String, byte[]>emptyMap());
+            byte[] deadPatched = ClassFilePatcherV2.patch(deadOrig, deadHooks);
+            check(deadPatched != null, "GenDeadHookPinned" + major + " patched");
+            verify25(deadPatched, "GenDeadHookPinned" + major + " patched", Collections.<String, byte[]>emptyMap());
+
+            checkEq(1, countMethodInvokesStaticDesc(deadPatched, "fStrDeadWide", "(Ljava/lang/String;)V",
+                hooks, "observeString", "(Ljava/lang/String;)V"),
+                "fStrDeadWide hooks only the live return (major " + major + ")");
+            checkEq(0, countMethodInvokesStaticDesc(deadPatched, "fStrDeadOnly", "(Ljava/lang/String;)V",
+                hooks, "observeString", "(Ljava/lang/String;)V"),
+                "fStrDeadOnly skips the unreachable return (major " + major + ")");
+            checkEq(1, countMethodInvokesStaticDesc(deadPatched, "fStrDeadIntFrame", "(Ljava/lang/String;)V",
+                hooks, "observeString", "(Ljava/lang/String;)V"),
+                "fStrDeadIntFrame hooks only the live return (major " + major + ")");
+            checkEq(1, countMethodInvokesStaticDesc(deadPatched, "fStrDeadBeforeInvoke", "(Ljava/lang/String;)V",
+                hooks, "observeBefore", "(Ljava/lang/String;)V"),
+                "fStrDeadBeforeInvoke hooks only the live invoke (major " + major + ")");
+            checkEq(1, countMethodInvokesStaticDesc(deadPatched, "fStrDeadAfterInvoke", "(Ljava/lang/String;)V",
+                hooks, "observeAfter", "(Ljava/lang/String;)V"),
+                "fStrDeadAfterInvoke hooks only the live invoke (major " + major + ")");
+            checkEq(1, countMethodInvokesStaticDesc(deadPatched, "fStrExReachInvoke", "(Ljava/lang/String;)V",
+                hooks, "observeBefore", "(Ljava/lang/String;)V"),
+                "fStrExReachInvoke hooks reachable handler beforeInvoke (major " + major + ")");
+            checkEq(1, countMethodInvokesStaticDesc(deadPatched, "fStrExReachInvoke", "(Ljava/lang/String;)V",
+                hooks, "observeAfter", "(Ljava/lang/String;)V"),
+                "fStrExReachInvoke hooks reachable handler afterInvoke (major " + major + ")");
+
+            // A class whose only matching hook site is unreachable stays unmodified (patch returns null).
+            MiniClassBuilder deadOnlyCb = new MiniClassBuilder(major, "com/marrow/hostcore/GenDeadOnlySkip" + major);
+            int doObj = deadOnlyCb.cls("java/lang/Object");
+            int doNoop = deadOnlyCb.methodRef(hooks, "noop", "()V");
+            ByteArrayOutputStream doiCode = new ByteArrayOutputStream();
+            doiCode.write(0xB1);
+            writeU16Op(doiCode, 0xB8, doNoop);
+            doiCode.write(0xB1);
+            deadOnlyCb.addMethod(0x0009, "onlyDeadInvoke", "(Ljava/lang/String;)V", 0, 1,
+                doiCode.toByteArray(), singleFullFrame(1, doObj));
+            byte[] deadOnlyBytes = deadOnlyCb.toBytes();
+            verify25(deadOnlyBytes, "GenDeadOnlySkip" + major + " orig", Collections.<String, byte[]>emptyMap());
+            byte[] unchanged = ClassFilePatcherV2.patch(deadOnlyBytes, Collections.singletonList(
+                MethodHook.beforeInvoke("onlyDeadInvoke", "(Ljava/lang/String;)V",
+                    hooks, "noop", "()V", hooks, "observeBefore", "(Ljava/lang/String;)V", ClassFilePatcherV2.Arg.aload(0))));
+            check(unchanged == null, "dead-only invoke hook leaves classfile unmodified (major " + major + ")");
+
+            if (hostClassVer >= major) {
+                Class<?> dcls = defineIsolated(deadInternal.replace('/', '.'), deadPatched);
+                PatcherRegressionHooks.lastString.set(null);
+                dcls.getMethod("fStrDeadWide", String.class).invoke(null, "dw-" + major);
+                checkEq("dw-" + major, PatcherRegressionHooks.lastString.get(),
+                    "fStrDeadWide invokes live tail hook and verifies (major " + major + ")");
+
+                PatcherRegressionHooks.lastString.set(null);
+                dcls.getMethod("fStrDeadIntFrame", String.class).invoke(null, "di-" + major);
+                checkEq("di-" + major, PatcherRegressionHooks.lastString.get(),
+                    "fStrDeadIntFrame invokes live tail hook and verifies (major " + major + ")");
+
+                PatcherRegressionHooks.lastBefore.set(null);
+                PatcherRegressionHooks.lastEvent.set(null);
+                dcls.getMethod("fStrDeadBeforeInvoke", String.class).invoke(null, "bi-" + major);
+                checkEq("bi-" + major, PatcherRegressionHooks.lastBefore.get(),
+                    "fStrDeadBeforeInvoke runs live beforeInvoke (major " + major + ")");
+                checkEq("noop", PatcherRegressionHooks.lastEvent.get(),
+                    "fStrDeadBeforeInvoke runs before noop (major " + major + ")");
+
+                PatcherRegressionHooks.lastAfter.set(null);
+                PatcherRegressionHooks.lastEvent.set(null);
+                dcls.getMethod("fStrDeadAfterInvoke", String.class).invoke(null, "ai-" + major);
+                checkEq("ai-" + major, PatcherRegressionHooks.lastAfter.get(),
+                    "fStrDeadAfterInvoke runs live afterInvoke (major " + major + ")");
+                checkEq("after:ai-" + major, PatcherRegressionHooks.lastEvent.get(),
+                    "fStrDeadAfterInvoke runs after noop (major " + major + ")");
+
+                PatcherRegressionHooks.lastBefore.set(null);
+                PatcherRegressionHooks.lastAfter.set(null);
+                dcls.getMethod("fStrExReachInvoke", String.class).invoke(null, "ex-" + major);
+                checkEq("ex-" + major, PatcherRegressionHooks.lastBefore.get(),
+                    "fStrExReachInvoke runs beforeInvoke in reachable catch handler (major " + major + ")");
+                checkEq("ex-" + major, PatcherRegressionHooks.lastAfter.get(),
+                    "fStrExReachInvoke runs afterInvoke in reachable catch handler (major " + major + ")");
             }
         }
     }
