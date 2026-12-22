@@ -613,6 +613,154 @@ priv fn bs_active_zip_dim_mismatch(
     compiled_dim != frame_dim
 }
 
+priv fn bs_pass_rt_matches_compiled_stages(rt: gpu.ShaderPassRuntime, cp: gpu.CompiledZipPack) -> bool {
+    if rt.passes.len() != cp.passes.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < cp.passes.len() {
+        if rt.passes[i].stage != cp.passes[i].stage {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bs_pass_rt_dim_stale(
+    st: gpu.ShaderHostState,
+    target_id: str,
+    fallback_dim: i32,
+) -> bool {
+    if !st.pass_rt.ready || st.pass_rt.pack_id != target_id {
+        return false
+    }
+    match st.active_compiled_pack {
+        .Some(cp) if cp.meta.id == target_id => {
+            if st.pass_rt.msfu_epoch == 0u64 && st.pass_rt.dimension_id != cp.graph.dim_id {
+                return true
+            }
+            !bs_pass_rt_matches_compiled_stages(st.pass_rt, cp)
+        },
+        _ => st.pass_rt.msfu_epoch == 0u64 && st.pass_rt.dimension_id != fallback_dim,
+    }
+}
+
+priv fn bs_saved_compile_env(
+    st: gpu.ShaderHostState,
+    target_id: str,
+    target_ver: u16,
+) -> (gpu.CoreUpgradeConfig, u32, glsl.BuiltinOsTag) {
+    let default_cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.for_version(target_ver)
+    match st.active_compiled_pack {
+        .Some(cp) if cp.meta.id == target_id => {
+            let saved_ver: u16 = gpu.clamp_target_version(cp.upgrade_cfg.target_version)
+            let cfg: gpu.CoreUpgradeConfig = if target_ver == saved_ver {
+                cp.upgrade_cfg
+            } else {
+                default_cfg
+            }
+            (cfg, gpu.pl_normalize_mc_version(cp.mc_version), cp.os_tag)
+        },
+        _ => (default_cfg, gpu.PL_DEFAULT_MC_VERSION, .None),
+    }
+}
+
+priv fn bs_as_try_compile_pack_path(
+    name: str,
+    path: str,
+    dim_id: i32,
+    profile: str,
+    overrides: [glsl.OptionOverride],
+    cfg: gpu.CoreUpgradeConfig,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
+) -> Option<Result<gpu.CompiledZipPack, gpu.StageDiagnostic>> needs { std.sys.Fs } {
+    if path.is_empty() || path.len() > 4096u64 {
+        return .None
+    }
+    let clean: str = gpu.pl_strip_trailing_seps(path.trim())
+    if clean.is_empty() {
+        return .None
+    }
+    if is_shaderpack_folder(clean) {
+        return .Some(compile_folder_pack_with_env(
+            name,
+            clean,
+            dim_id,
+            profile,
+            overrides,
+            cfg,
+            mc_version,
+            os_tag,
+        ))
+    }
+    match read_zip_archive_bounded(path) {
+        .Some(zbytes) => .Some(gpu.compile_zip_pack_with_env(
+            name,
+            path,
+            zbytes.view_of(),
+            dim_id,
+            profile,
+            overrides,
+            cfg,
+            mc_version,
+            os_tag,
+        )),
+        .None => .None,
+    }
+}
+
+priv fn bs_as_activate_compiled_and_log(
+    mut st: gpu.ShaderHostState,
+    name: str,
+    path: str,
+    move compiled_res: Result<gpu.CompiledZipPack, gpu.StageDiagnostic>,
+    opts: gpu.ShaderPackOptions,
+    vw: u32,
+    vh: u32,
+    fail_query: str,
+) needs { gl_api.GlDispatch } {
+    st.pending_zip_pack_id = ""
+    st.pending_zip_recompile = false
+    st.zip_activation_count += 1u64
+    gpu.bs_reset_gpu_lighting_flags(mut st)
+    let res: Result<u32, gpu.StageDiagnostic> = match move compiled_res {
+        .Ok(compiled) => gpu.activate_compiled_pack_gpu(mut st, move compiled, opts, vw, vh),
+        .Err(diag) => {
+            gpu.quarantine_to_off_gpu(mut st, gpu.format_stage_diagnostic(diag))
+            .Err(move diag)
+        },
+    }
+    st.pending_zip_pack_id = ""
+    st.pending_zip_recompile = false
+    st.pending_gbuffer_sync = false
+    match res {
+        .Ok(slot) => {
+            gpu.bs_sync_pass_rt_pack_id(mut st, slot)
+            gpu.bs_clear_failed_zip_hash(mut st)
+            st.pending_host_zip_error_clear = false
+            gpu.bs_as_log_zip_activated(mut st, slot)
+        },
+        .Err(diag) => {
+            gpu.bs_reset_gpu_lighting_flags(mut st)
+            let reason: str = gpu.format_stage_diagnostic(diag)
+            let q: str = if !fail_query.trim().is_empty() {
+                fail_query
+            } else if !path.trim().is_empty() {
+                path
+            } else {
+                name
+            }
+            gpu.bs_record_failed_zip_query(mut st, q)
+            st.pending_host_zip_error_clear = true
+            st.last_logged_error = st.last_pack_error.clone()
+            st.last_logged_active_zip_key = ""
+            gpu.bs_as_push_log(mut st, gpu.BS_AS_LOG_ERROR, "bloodstream: zip pack failed '${path}': ${reason}")
+        },
+    }
+}
+
 priv fn maybe_activate_pending_zip_gpu(
     mut st: gpu.ShaderHostState,
     frame_bytes: [u8],
@@ -626,7 +774,11 @@ priv fn maybe_activate_pending_zip_gpu(
         if bs_active_zip_dim_mismatch(st, opt_frame_dim, st.zip_packs[zi].id, pack_dim) {
             st.pending_zip_recompile = true
         }
-        let needs_init: bool = !st.pass_rt.ready || st.pass_rt.pack_id != st.zip_packs[zi].id || st.pending_zip_recompile
+        let rt_stale: bool = bs_pass_rt_dim_stale(st, st.zip_packs[zi].id, pack_dim)
+        let needs_init: bool = !st.pass_rt.ready
+            || st.pass_rt.pack_id != st.zip_packs[zi].id
+            || st.pending_zip_recompile
+            || rt_stale
         if !needs_init {
             if !st.pending_zip_pack_id.is_empty() && gpu.bs_as_zip_matches_query(st.zip_packs[zi], st.pending_zip_pack_id) {
                 let p_trim: str = st.pending_zip_pack_id.trim().clone()
@@ -642,7 +794,6 @@ priv fn maybe_activate_pending_zip_gpu(
             return
         }
         let target_ver: u16 = gpu.clamp_target_version(st.zip_target_version)
-        let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.for_version(target_ver)
         let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.cloned(st.zip_options)
         let target_id: str = st.zip_packs[zi].id.clone()
         let target_name: str = st.zip_packs[zi].name.clone()
@@ -658,6 +809,7 @@ priv fn maybe_activate_pending_zip_gpu(
         if gpu.bs_try_reuse_compiled_pack(mut st, zidx, target_id, vw, vh, fail_q) {
             return
         }
+        let (cfg, mc_version, os_tag): (gpu.CoreUpgradeConfig, u32, glsl.BuiltinOsTag) = bs_saved_compile_env(st, target_id, target_ver)
         // Destroy any outgoing GPU runtime before loading or compiling a replacement pack.
         gpu.bs_teardown_pass_rt(mut st)
         if target_path.is_empty() {
@@ -665,9 +817,9 @@ priv fn maybe_activate_pending_zip_gpu(
             gpu.bs_as_log_quarantine(mut st, "external shaderpack has no archive path: ${target_id}")
             return
         }
-        match bs_as_read_pack_source_bounded(target_path) {
-            .Some(zbytes) => {
-                gpu.bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh, fail_q)
+        match bs_as_try_compile_pack_path(target_name, target_path, dim_id, opts.profile, opts.overrides.view_of(), cfg, mc_version, os_tag) {
+            .Some(compiled_res) => {
+                bs_as_activate_compiled_and_log(mut st, target_name, target_path, move compiled_res, opts, vw, vh, fail_q)
             },
             .None => {
                 gpu.bs_record_failed_zip_query(mut st, fail_q)
@@ -698,31 +850,32 @@ priv fn maybe_activate_pending_zip_gpu(
             if bs_active_zip_dim_mismatch(st, opt_frame_dim, target_id, pack_dim) {
                 st.pending_zip_recompile = true
             }
-            if st.pass_rt.ready && !st.pending_zip_recompile && st.pass_rt.pack_id == target_id {
+            let rt_stale: bool = bs_pass_rt_dim_stale(st, target_id, pack_dim)
+            if st.pass_rt.ready && !st.pending_zip_recompile && !rt_stale && st.pass_rt.pack_id == target_id {
                 gpu.bs_refresh_lighting_flags(mut st)
                 return
             }
             if gpu.bs_try_reuse_compiled_pack(mut st, zidx, target_id, vw, vh, pid_trimmed) {
                 return
             }
-            gpu.bs_teardown_pass_rt(mut st)
             let target_ver: u16 = gpu.clamp_target_version(st.zip_target_version)
-            let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.for_version(target_ver)
+            let (cfg, mc_version, os_tag): (gpu.CoreUpgradeConfig, u32, glsl.BuiltinOsTag) = bs_saved_compile_env(st, target_id, target_ver)
+            gpu.bs_teardown_pass_rt(mut st)
             let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.cloned(st.zip_options)
             let target_name: str = st.zip_packs[zi].name.clone()
             let target_path: str = st.zip_packs[zi].path.clone()
             let dim_id: i32 = opt_frame_dim ?? pack_dim
             if !target_path.is_empty() {
-                match bs_as_read_pack_source_bounded(target_path) {
-                    .Some(zbytes) => {
-                        gpu.bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh, pid_trimmed)
+                match bs_as_try_compile_pack_path(target_name, target_path, dim_id, opts.profile, opts.overrides.view_of(), cfg, mc_version, os_tag) {
+                    .Some(compiled_res) => {
+                        bs_as_activate_compiled_and_log(mut st, target_name, target_path, move compiled_res, opts, vw, vh, pid_trimmed)
                     },
                     .None => {
                         if gpu.bs_as_looks_like_pack_path(pid_trimmed) && pid_trimmed != target_path {
-                            match bs_as_read_pack_source_bounded(pid_trimmed) {
-                                .Some(zbytes) => {
+                            match bs_as_try_compile_pack_path(target_name, pid_trimmed, dim_id, opts.profile, opts.overrides.view_of(), cfg, mc_version, os_tag) {
+                                .Some(compiled_res) => {
                                     st.zip_packs[zi].path = pid_trimmed.clone()
-                                    gpu.bs_as_activate_and_log(mut st, target_name, pid_trimmed, zbytes.view_of(), dim_id, opts, cfg, vw, vh, pid_trimmed)
+                                    bs_as_activate_compiled_and_log(mut st, target_name, pid_trimmed, move compiled_res, opts, vw, vh, pid_trimmed)
                                 },
                                 .None => {
                                     gpu.bs_record_failed_zip_query(mut st, pid_trimmed)

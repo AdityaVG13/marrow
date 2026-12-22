@@ -392,17 +392,19 @@ pub fn sh_legacy_on_world_post(
     } else {
         720u32
     }
+    let rt_stale: bool = false
     if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
         let zi: u64 = zidx.to_u64()
         let opt_frame_dim: Option<i32> = bs_frame_dim_id(frame_bytes)
         if bs_active_zip_dim_mismatch(st, opt_frame_dim, st.zip_packs[zi].id, st.zip_packs[zi].dim_id) {
             st.pending_zip_recompile = true
         }
+        rt_stale = bs_pass_rt_dim_stale(st, st.zip_packs[zi].id, st.zip_packs[zi].dim_id)
     }
     let needs_zip_sync: bool = if !st.pending_zip_pack_id.is_empty() {
         true
     } else if st.active_zip_pack.is_some() {
-        !gpu.bs_is_active_zip_ready(st)
+        rt_stale || !gpu.bs_is_active_zip_ready(st)
     } else {
         false
     }
@@ -1812,6 +1814,18 @@ priv fn v2_bs_surface(fill: u32, border: u32) -> marrow.SurfaceStyle {
     }
 }
 
+@derive(Copy, Eq)
+priv struct BsKeyTapLatch {
+    pub active: bool
+    pub tick: u64
+    pub time_ns: u64
+    pub frame_count: u64
+}
+
+priv fn bs_key_tap_latch_empty() -> BsKeyTapLatch {
+    BsKeyTapLatch { active: false, tick: 0u64, time_ns: 0u64, frame_count: 0u64 }
+}
+
 /// Explicit state bundle pairing `BloodstreamState` with SDK v2 edge-detection,
 /// lifecycle counters, and shaderpack scan status (zero global mutable state).
 pub struct BloodstreamV2State {
@@ -1843,6 +1857,10 @@ pub struct BloodstreamV2State {
     pub active_zip_pack_id: str
     /// Latest HUD hidden flag read from host config `hud.hidden` (`F1`).
     pub hud_hidden: bool = false
+    /// Deduplication latch tracking the last handled `KEY_B` press frame.
+    priv key_b_tap_latch: BsKeyTapLatch = BsKeyTapLatch { active: false, tick: 0u64, time_ns: 0u64, frame_count: 0u64 }
+    /// Deduplication latch tracking the last handled `KEY_ESCAPE` press frame.
+    priv key_esc_tap_latch: BsKeyTapLatch = BsKeyTapLatch { active: false, tick: 0u64, time_ns: 0u64, frame_count: 0u64 }
 }
 
 /// Creates a fresh `BloodstreamV2State` initialized to `Off` with a closed drawer.
@@ -1862,6 +1880,8 @@ pub fn BloodstreamV2State.new() -> BloodstreamV2State {
         last_scan_added: 0u32,
         active_zip_pack_id: "",
         hud_hidden: false,
+        key_b_tap_latch: bs_key_tap_latch_empty(),
+        key_esc_tap_latch: bs_key_tap_latch_empty(),
     }
 }
 
@@ -1991,6 +2011,8 @@ pub fn shutdown_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
     bs_v2_sync_status(mut st)
     st.hud_hidden = false
     st.initialized = false
+    st.key_b_tap_latch = bs_key_tap_latch_empty()
+    st.key_esc_tap_latch = bs_key_tap_latch_empty()
     bs_as_flush_core_logs(mut st.bs)
     marrow.Core.log(.Info, "bloodstream: shutdown")
 }
@@ -2065,18 +2087,55 @@ pub fn world_post_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core } {
     st.world_posts
 }
 
+priv fn bs_v2_consume_key_press(
+    down: bool,
+    prev_down: bool,
+    just_pressed: bool,
+    tick: u64,
+    frame_count: u64,
+    mut latch: BsKeyTapLatch,
+) -> bool needs { marrow.Core } {
+    let rising_edge: bool = down && !prev_down
+    if !just_pressed {
+        latch.active = false
+        return rising_edge
+    }
+    let fresh_event: bool = if !latch.active {
+        true
+    } else if tick == latch.tick {
+        false
+    } else if down && prev_down {
+        // Ignore a repeated edge report when a test advances `SimState.frame`
+        // directly without calling `sim_advance_frame` (leaving `prev_keys_down`,
+        // `wall_time_ns`, and `frame_count` unchanged).
+        let now_ns: u64 = marrow.Core.wall_time_ns()
+        now_ns != latch.time_ns || frame_count != latch.frame_count
+    } else {
+        true
+    }
+    let fired: bool = rising_edge || fresh_event
+    if fired {
+        latch.active = true
+        latch.tick = tick
+        latch.time_ns = marrow.Core.wall_time_ns()
+        latch.frame_count = frame_count
+    }
+    fired
+}
+
 /// Stateful SDK v2 `.ClientTick` handler: syncs `bloodstream.gbuffers_enabled` config,
-/// toggles the drawer on `KEY_B` rising edge or short tap, dismisses on `KEY_ESCAPE`,
-/// steps transitions, and returns the current tick.
+/// toggles the drawer on `KEY_B` rising edge or deduplicated press event, dismisses on
+/// `KEY_ESCAPE`, steps transitions, and returns the current tick.
 pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, marrow.Input } {
     let raw_gb: str = marrow.Core.cfg_get_str("bloodstream.gbuffers_enabled", "")
     gpu.bs_sync_gbuffers_cfg_str(mut st.bs, raw_gb)
+    let tick: u64 = marrow.Core.tick()
     let b_down: bool = marrow.Input.key_down(marrow.KEY_B)
     let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
-    let b_tapped: bool = (b_down && !st.prev_key_b)
-        || (!b_down && marrow.Input.key_just_pressed(marrow.KEY_B))
-    let esc_tapped: bool = (esc_down && !st.prev_key_esc)
-        || (!esc_down && st.bs.drawer_open && marrow.Input.key_just_pressed(marrow.KEY_ESCAPE))
+    let b_jp: bool = marrow.Input.key_just_pressed(marrow.KEY_B)
+    let esc_jp: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+    let b_tapped: bool = bs_v2_consume_key_press(b_down, st.prev_key_b, b_jp, tick, st.frame_count, mut st.key_b_tap_latch)
+    let esc_tapped: bool = bs_v2_consume_key_press(esc_down, st.prev_key_esc, esc_jp, tick, st.frame_count, mut st.key_esc_tap_latch)
     st.prev_key_b = b_down
     st.prev_key_esc = esc_down
     if b_tapped {
@@ -2093,7 +2152,6 @@ pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, ma
         bs_v2_sync_status(mut st)
     }
     let dt: f32 = marrow.Core.dt()
-    let tick: u64 = marrow.Core.tick()
     if st.bs.transition.active && std.f32.is_finite(dt) && dt > 0.0f32 && st.bs.last_stepped_frame != tick {
         st.bs.trans_progress = math.clamp01(gpu.step_transition(mut st.bs.transition, dt))
         st.bs.last_stepped_frame = tick

@@ -7004,3 +7004,438 @@ test "client_tick_v2 toggles drawer on short KEY_B and KEY_ESCAPE taps without d
         shutdown_v2(mut st)
     }
 }
+
+priv layer PlNoKeyEventInput: marrow.Input needs { marrow.Input } {
+    fn key_down(code: u32) -> bool { marrow.Input.key_down(code) }
+    fn mouse_pos() -> (f32, f32) { marrow.Input.mouse_pos() }
+    fn mouse_buttons() -> u32 { marrow.Input.mouse_buttons() }
+    fn scroll_delta() -> f32 { marrow.Input.scroll_delta() }
+    fn typed_chars(mut out: [u32]) -> u32 { marrow.Input.typed_chars(mut out) }
+    fn mods_mask() -> u8 { marrow.Input.mods_mask() }
+    fn key_just_pressed(_key: u32) -> bool { false }
+    fn key_just_released(_key: u32) -> bool { false }
+}
+
+priv fn pl_active_final_frag_src(st: gpu.ShaderHostState) -> str {
+    let .Some(cp) = st.active_compiled_pack else { return "" }
+    let idx: u64 = pl_find_pass_idx(cp, "final")
+    cp.passes[idx].fragment.source.clone()
+}
+
+test "world_post initializes GPU graph after same-id CPU reload changes dimension" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh_root: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(0.2); }\n"
+    let fsh_comp: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(0.0, 0.5, 1.0, 1.0); }\n"
+    let fsh_ow: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 o0;\nvoid main() { o0 = texture(colortex0, vec2(0.5)); }\n"
+    let fsh_nether: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0, 0.2, 0.0, 1.0); }\n"
+
+    let w_multi: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut w_multi, "shaders/final.vsh", vsh, false)
+    pl_add_text(mut w_multi, "shaders/final.fsh", fsh_root, false)
+    pl_add_text(mut w_multi, "shaders/world0/composite.vsh", vsh, false)
+    pl_add_text(mut w_multi, "shaders/world0/composite.fsh", fsh_comp, false)
+    pl_add_text(mut w_multi, "shaders/world0/final.vsh", vsh, false)
+    pl_add_text(mut w_multi, "shaders/world0/final.fsh", fsh_ow, false)
+    pl_add_text(mut w_multi, "shaders/world-1/final.vsh", vsh, false)
+    pl_add_text(mut w_multi, "shaders/world-1/final.fsh", fsh_nether, false)
+    let raw_multi: Vec<u8> = w_multi.finish()
+
+    let w_single: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut w_single, "shaders/world0/final.vsh", vsh, false)
+    pl_add_text(mut w_single, "shaders/world0/final.fsh", fsh_root, false)
+    pl_add_text(mut w_single, "shaders/world-1/final.vsh", vsh, false)
+    pl_add_text(mut w_single, "shaders/world-1/final.fsh", fsh_nether, false)
+    let raw_single: Vec<u8> = w_single.finish()
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 320i32
+    g.height = 180i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+    wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, 0i32)
+    let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.new()
+    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
+
+    provide { gl_api.MockGlDispatch(s), std.sys.MemFs() } {
+        // 1. Multi-pass Overworld vs single-pass Nether using a non-disk path so reuse of the
+        // reloaded CPU graph is required (disk fallback would quarantine).
+        let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        st.has_scanned_once = true
+        assert gpu.activate_zip_pack_gpu(mut st, "ReloadDim", "virtual/reload_dim.zip", raw_multi.view_of(), -1i32, opts, cfg, 320u32, 180u32) == .Ok(0u32)
+        let gh0: u64 = st.pass_rt.stage_gate_handle
+        let act0: u64 = st.zip_activation_count
+        assert st.pass_rt.dimension_id == -1i32
+        assert gpu.ShaderPassRuntime.find_pass_program(st.pass_rt, "composite") == 0u32
+
+        assert gpu.load_and_select_zip_pack(mut st, "ReloadDim", "virtual/reload_dim.zip", raw_multi.view_of(), 0i32, opts, cfg) == .Ok(0u32)
+        assert pl_active_compiled_dim(st) == 0i32
+        assert st.zip_packs.len() == 1u64
+
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.pass_rt.ready && st.last_pack_error.is_empty()
+        assert st.pass_rt.dimension_id == 0i32
+        assert st.pass_rt.stage_gate_handle != gh0
+        assert st.zip_activation_count == act0 + 1u64
+        assert gpu.ShaderPassRuntime.find_pass_program(st.pass_rt, "composite") != 0u32
+        assert pl_active_final_frag_path(st) == "shaders/world0/final.fsh"
+        assert st.pass_rt.frames_executed == 1u64
+
+        // Second Overworld frame stays steady without re-initializing.
+        let gh1: u64 = st.pass_rt.stage_gate_handle
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.pass_rt.stage_gate_handle == gh1
+        assert st.zip_activation_count == act0 + 1u64
+        assert st.pass_rt.frames_executed == 2u64
+        gpu.destroy(mut st)
+
+        // 2. Identical pass stage list ([final] in both world-1 and world0) also initializes GPU.
+        let st2: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        st2.has_scanned_once = true
+        assert gpu.activate_zip_pack_gpu(mut st2, "SameStages", "virtual/same_stages.zip", raw_single.view_of(), -1i32, opts, cfg, 320u32, 180u32) == .Ok(0u32)
+        let gh_s0: u64 = st2.pass_rt.stage_gate_handle
+        let prog_s0: u32 = gpu.ShaderPassRuntime.find_pass_program(st2.pass_rt, "final")
+        let act_s0: u64 = st2.zip_activation_count
+        assert st2.pass_rt.dimension_id == -1i32
+
+        assert gpu.load_and_select_zip_pack(mut st2, "SameStages", "virtual/same_stages.zip", raw_single.view_of(), 0i32, opts, cfg) == .Ok(0u32)
+        let _ = sh_legacy_on_world_post(mut st2, mut g, frame, 0u32, 100u32, 101u32)
+        assert st2.pass_rt.ready && st2.last_pack_error.is_empty()
+        assert st2.pass_rt.dimension_id == 0i32
+        assert st2.pass_rt.stage_gate_handle != gh_s0
+        assert gpu.ShaderPassRuntime.find_pass_program(st2.pass_rt, "final") != prog_s0
+        assert st2.zip_activation_count == act_s0 + 1u64
+        assert st2.pass_rt.frames_executed == 1u64
+        gpu.destroy(mut st2)
+
+        // 3. Stage-set mismatch is still detected after an MSFU packet updates dimension_id.
+        let st3: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        st3.has_scanned_once = true
+        assert gpu.activate_zip_pack_gpu(mut st3, "MsfuReload", "virtual/msfu_reload.zip", raw_multi.view_of(), -1i32, opts, cfg, 320u32, 180u32) == .Ok(0u32)
+        let sf: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf.dimension_id = 0i32
+        let pkt: [u8; 992] = pl_build_msfu_packet(sf)
+        assert gpu.pr_apply_msfu_bytes(mut st3.pass_rt, pkt)
+        assert st3.pass_rt.msfu_epoch == 1u64
+        assert gpu.load_and_select_zip_pack(mut st3, "MsfuReload", "virtual/msfu_reload.zip", raw_multi.view_of(), 0i32, opts, cfg) == .Ok(0u32)
+        let _ = sh_legacy_on_world_post(mut st3, mut g, frame, 0u32, 100u32, 101u32)
+        assert st3.pass_rt.ready && gpu.ShaderPassRuntime.find_pass_program(st3.pass_rt, "composite") != 0u32
+        gpu.destroy(mut st3)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "world_post recompiles dimension-only folder pack without root final shader" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh_nether: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0, 0.2, 0.0, 1.0); }\n"
+    let fsh_ow: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(0.1, 0.8, 0.2, 1.0); }\n"
+    let dir_path: str = "game/shaderpacks/DimOnlyFolder"
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 320i32
+    g.height = 180i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+    let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.new()
+    let cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig.default_330()
+
+    provide { gl_api.MockGlDispatch(s), std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("${dir_path}/shaders/world-1")?
+        std.sys.Fs.make_dir_all("${dir_path}/shaders/world0")?
+        std.sys.Fs.write_atomic("${dir_path}/shaders/world-1/final.vsh", vsh)?
+        std.sys.Fs.write_atomic("${dir_path}/shaders/world-1/final.fsh", fsh_nether)?
+        std.sys.Fs.write_atomic("${dir_path}/shaders/world0/final.vsh", vsh)?
+        std.sys.Fs.write_atomic("${dir_path}/shaders/world0/final.fsh", fsh_ow)?
+
+        let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        st.has_scanned_once = true
+        assert sh_activate_shaderpack_path_gpu(mut st, "", dir_path, -1i32, opts, cfg, 320u32, 180u32) == .Ok(0u32)
+        assert st.active_zip_pack == .Some(0u32)
+        assert pl_active_compiled_dim(st) == -1i32
+        assert pl_active_final_frag_path(st) == "shaders/world-1/final.fsh"
+
+        // Switch to Overworld (0): must compile shaders/world0/final.* instead of quarantining.
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, 0i32)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.active_zip_pack == .Some(0u32)
+        assert st.zip_packs.len() == 1u64
+        assert st.pass_rt.ready && st.last_pack_error.is_empty()
+        assert pl_active_compiled_dim(st) == 0i32
+        assert pl_active_final_frag_path(st) == "shaders/world0/final.fsh"
+
+        // Switch back to Nether (-1) without duplicating slots.
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, -1i32)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.active_zip_pack == .Some(0u32)
+        assert st.zip_packs.len() == 1u64
+        assert st.pass_rt.ready && st.last_pack_error.is_empty()
+        assert pl_active_compiled_dim(st) == -1i32
+        assert pl_active_final_frag_path(st) == "shaders/world-1/final.fsh"
+
+        // Pending re-selection of the same folder pack for Overworld (0) also succeeds.
+        st.active_zip_pack = .None
+        st.committed_zip_pack = .None
+        st.active_pack = 0u32
+        st.pending_zip_pack_id = "dimonlyfolder"
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, 0i32)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.active_zip_pack == .Some(0u32)
+        assert st.pass_rt.ready && st.last_pack_error.is_empty()
+        assert pl_active_compiled_dim(st) == 0i32
+        assert pl_active_final_frag_path(st) == "shaders/world0/final.fsh"
+
+        gpu.destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "world_post preserves mc_version, os_tag, and upgrade_cfg across dimension recompile" {
+    let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let props: str = "#if MC_VERSION == 10710 && defined(MC_OS_WINDOWS)\nif.win17 = true\n#else\nif.win17 = false\n#endif\n"
+    let fsh_nether: str = "#version 120\nvoid main() {\n#if MC_VERSION == 10710 && defined(MC_OS_WINDOWS)\n    gl_FragData[0] = vec4(1.0, 0.17, 0.0, 1.0);\n#else\n    gl_FragData[0] = vec4(0.0, 0.0, 0.0, 1.0);\n#endif\n}\n"
+    let fsh_ow: str = "#version 120\nvoid main() {\n#if MC_VERSION == 10710 && defined(MC_OS_WINDOWS)\n    gl_FragData[0] = vec4(0.17, 1.0, 0.0, 1.0);\n#else\n    gl_FragData[0] = vec4(0.0, 0.0, 0.0, 1.0);\n#endif\n}\n"
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut w, "shaders/shaders.properties", props, false)
+    pl_add_text(mut w, "shaders/world-1/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world-1/final.fsh", fsh_nether, false)
+    pl_add_text(mut w, "shaders/world0/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/world0/final.fsh", fsh_ow, false)
+    let raw: Vec<u8> = w.finish()
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 320i32
+    g.height = 180i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+    let opts: gpu.ShaderPackOptions = gpu.ShaderPackOptions.new()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let custom_cfg: gpu.CoreUpgradeConfig = gpu.CoreUpgradeConfig {
+        target_version: 410u16,
+        strip_layout_binding: false,
+    }
+    let zip_path: str = "shaderpacks/EnvDim.zip"
+    let dir_path: str = "shaderpacks/EnvDimDir"
+
+    provide { gl_api.MockGlDispatch(s), std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("shaderpacks")?
+        std.sys.Fs.write_atomic(zip_path, raw.view_of())?
+        std.sys.Fs.make_dir_all("${dir_path}/shaders/world-1")?
+        std.sys.Fs.make_dir_all("${dir_path}/shaders/world0")?
+        std.sys.Fs.write_atomic("${dir_path}/shaders/shaders.properties", props)?
+        std.sys.Fs.write_atomic("${dir_path}/shaders/world-1/final.vsh", vsh)?
+        std.sys.Fs.write_atomic("${dir_path}/shaders/world-1/final.fsh", fsh_nether)?
+        std.sys.Fs.write_atomic("${dir_path}/shaders/world0/final.vsh", vsh)?
+        std.sys.Fs.write_atomic("${dir_path}/shaders/world0/final.fsh", fsh_ow)?
+
+        // 1. Disk-backed ZIP pack preserves mc_version, os_tag, and upgrade_cfg across switch.
+        let compiled: gpu.CompiledZipPack = match gpu.compile_zip_pack_with_env(
+            "EnvDim",
+            zip_path,
+            raw.view_of(),
+            -1i32,
+            "",
+            no_ov.view_of(),
+            custom_cfg,
+            10710u32,
+            glsl.BuiltinOsTag.Windows,
+        ) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        st.has_scanned_once = true
+        assert gpu.activate_compiled_pack_gpu(mut st, move compiled, opts, 320u32, 180u32) == .Ok(0u32)
+
+        wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, 0i32)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.pass_rt.ready && st.last_pack_error.is_empty()
+        assert st.pass_rt.target_version == 410u16
+        assert pl_active_compiled_dim(st) == 0i32
+        assert pl_active_final_frag_path(st) == "shaders/world0/final.fsh"
+        let src_ow: str = pl_active_final_frag_src(st)
+        assert src_ow.contains("#define MC_VERSION 10710\n")
+        assert src_ow.contains("#define MC_OS_WINDOWS 1\n")
+        match st.active_compiled_pack {
+            .Some(cp) => {
+                assert cp.mc_version == 10710u32
+                assert cp.os_tag == glsl.BuiltinOsTag.Windows
+                assert cp.upgrade_cfg == custom_cfg
+                assert cp.prop_conditions.get_cloned_str("win17") == .Some(true)
+            },
+            .None => assert false,
+        }
+
+        // Explicit target version change updates GLSL version while keeping mc_version and os_tag.
+        assert gpu.execute_command(mut st, "target 330") is .Ok(_)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert st.pass_rt.ready && st.pass_rt.target_version == 330u16
+        match st.active_compiled_pack {
+            .Some(cp) => {
+                assert cp.mc_version == 10710u32
+                assert cp.os_tag == glsl.BuiltinOsTag.Windows
+                assert cp.upgrade_cfg == gpu.CoreUpgradeConfig.for_version(330u16)
+            },
+            .None => assert false,
+        }
+        gpu.destroy(mut st)
+
+        // 2. Folder pack without root final.fsh also preserves mc_version, os_tag, and upgrade_cfg.
+        let compiled_dir: gpu.CompiledZipPack = match compile_folder_pack_with_env(
+            "EnvDimDir",
+            dir_path,
+            -1i32,
+            "",
+            no_ov.view_of(),
+            custom_cfg,
+            10710u32,
+            glsl.BuiltinOsTag.Windows,
+        ) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let st_dir: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        st_dir.has_scanned_once = true
+        assert gpu.activate_compiled_pack_gpu(mut st_dir, move compiled_dir, opts, 320u32, 180u32) == .Ok(0u32)
+        let _ = sh_legacy_on_world_post(mut st_dir, mut g, frame, 0u32, 100u32, 101u32)
+        assert st_dir.pass_rt.ready && st_dir.last_pack_error.is_empty()
+        assert pl_active_compiled_dim(st_dir) == 0i32
+        match st_dir.active_compiled_pack {
+            .Some(cp) => {
+                assert cp.mc_version == 10710u32
+                assert cp.os_tag == glsl.BuiltinOsTag.Windows
+                assert cp.upgrade_cfg == custom_cfg
+                assert cp.prop_conditions.get_cloned_str("win17") == .Some(true)
+            },
+            .None => assert false,
+        }
+        gpu.destroy(mut st_dir)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "client_tick_v2 deduplicates same-frame taps and accepts release-press ending down" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let st: BloodstreamV2State = BloodstreamV2State.new()
+    provide { marrow.SimHostV2(sim) } {
+        init_v2(mut st)
+        assert !st.bs.drawer_open
+
+        // 1. One short KEY_B tap followed by two ticks on the same frame opens once.
+        marrow.sim_tap_key(sim, marrow.KEY_B)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && !st.prev_key_b
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && !st.prev_key_b
+
+        // 2. Back-to-back frame tap closes once and ignores a duplicate tick on that frame.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_B)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open
+
+        // 3. Stale KEY_ESCAPE tap while closed does not dismiss a drawer opened on the same frame.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open
+        st.bs.drawer_open = true
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open
+
+        // 4. Fresh KEY_ESCAPE tap on the next frame dismisses once across two ticks.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open
+
+        // 5. Hold KEY_B to open, then release and press again ending down before the next tick.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && st.prev_key_b
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && st.prev_key_b
+
+        // Steady hold on the following frame stays open.
+        marrow.sim_advance_frame(sim)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && st.prev_key_b
+
+        // Release and press between ticks ending down closes the drawer once.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_set_key(sim, marrow.KEY_B, false)
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        marrow.sim_tap_key(sim, marrow.KEY_B)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open && st.prev_key_b
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open && st.prev_key_b
+
+        // Immediate next-frame release and press ending down (no idle tick) also toggles.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_set_key(sim, marrow.KEY_B, false)
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        marrow.sim_tap_key(sim, marrow.KEY_B)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && st.prev_key_b
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && st.prev_key_b
+
+        // 6. Release and press KEY_ESCAPE ending down dismisses the drawer.
+        marrow.sim_set_key(sim, marrow.KEY_B, false)
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        marrow.sim_advance_frame(sim)
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open && st.prev_key_esc
+        st.bs.drawer_open = true
+        marrow.sim_advance_frame(sim)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert st.bs.drawer_open && st.prev_key_esc
+        marrow.sim_advance_frame(sim)
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        let _ = pl_budget_client_tick_v2(mut st)
+        assert !st.bs.drawer_open && st.prev_key_esc
+
+        // 7. Hosts without key_just_pressed support keep sampled rising-edge behavior.
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        marrow.sim_advance_frame(sim)
+        provide { PlNoKeyEventInput() } {
+            let _ = pl_budget_client_tick_v2(mut st)
+            assert !st.bs.drawer_open
+            marrow.sim_set_key(sim, marrow.KEY_B, true)
+            let _ = pl_budget_client_tick_v2(mut st)
+            assert st.bs.drawer_open && st.prev_key_b
+            marrow.sim_advance_frame(sim)
+            let _ = pl_budget_client_tick_v2(mut st)
+            assert st.bs.drawer_open && st.prev_key_b
+            marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+            let _ = pl_budget_client_tick_v2(mut st)
+            assert !st.bs.drawer_open && st.prev_key_esc
+        }
+
+        shutdown_v2(mut st)
+    }
+}
