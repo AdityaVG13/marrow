@@ -254,6 +254,26 @@ priv fn push_rec_head(mut out: std.bytes.Bytes, hash: u64, name_off: u32, name_l
     out.push_u32_le(name_len)
 }
 
+priv fn checked_pool_append_span(pool_len: u64, str_len: u64) -> Result<StrSpan, ContentError> {
+    if pool_len > MCNT_U32_MAX_U64 || str_len > MCNT_U32_MAX_U64 - pool_len {
+        return .Err(.PoolOutOfBounds)
+    }
+    .Ok(StrSpan { off: pool_len.to_u32(), len: str_len.to_u32() })
+}
+
+priv fn checked_pool_header(out_len: u64, raw_pool_len: u64) -> Result<(u32, u32), ContentError> {
+    if raw_pool_len > MCNT_U32_MAX_U64 {
+        return .Err(.PoolOutOfBounds)
+    }
+    if raw_pool_len == 0u64 {
+        return .Ok((0u32, 0u32))
+    }
+    if out_len > MCNT_U32_MAX_U64 {
+        return .Err(.PoolOutOfBounds)
+    }
+    .Ok((out_len.to_u32(), raw_pool_len.to_u32()))
+}
+
 priv fn record_dir_entry(
     mut dir_off: [u32; 16],
     mut dir_cnt: [u32; 16],
@@ -261,10 +281,14 @@ priv fn record_dir_entry(
     table_idx: u64,
     start_off: u64,
     count: u64
-) {
+) -> bool {
+    if count > MCNT_U32_MAX_U64 || (count > 0u64 && start_off > MCNT_U32_MAX_U64) {
+        return false
+    }
     dir_off[table_idx] = if count > 0u64 { start_off.to_u32() } else { 0u32 }
     dir_cnt[table_idx] = count.to_u32()
     dir_str[table_idx] = expected_stride(table_idx)
+    true
 }
 
 priv fn compute_mcnt_digest(raw: [u8], total: u64) -> [u8; 32] {
@@ -643,7 +667,9 @@ pub fn ContentPackBuilder.add_creative_tab(
     b.creative_tabs.push(CreativeTabEntry { seq: b.creative_tabs.len(), def: d })
 }
 
-/// Adds a `KeybindDef` keyed by `id_hash(ns, path)` with a deduplicated `category` key.
+/// Adds a `KeybindDef` keyed by `id_hash(ns, path)` with a non-empty deduplicated `category` key.
+///
+/// An empty `category` is rejected by `finish_checked` with `ContentError.MalformedPacket`.
 pub fn ContentPackBuilder.add_keybind(
     mut b: ContentPackBuilder,
     ns: str,
@@ -712,10 +738,16 @@ pub fn ContentPackBuilder.add_state_prop(
 ///
 /// Output bytes are identical regardless of record insertion order. Returns
 /// `.Err(ContentError.PropPoolOverflow)` instead of silently omitting links when the combined
-/// resolved `MBSP` block-to-state-property index pool would exceed `65,535` entries.
+/// resolved `MBSP` block-to-state-property index pool would exceed `65,535` entries,
+/// `.Err(ContentError.PoolOutOfBounds)` when the string pool size or start offset exceeds `u32`,
+/// `.Err(ContentError.TableOutOfBounds)` when a table or trailing offset exceeds `u32`, and
+/// `.Err(ContentError.MalformedPacket)` when a keybind has an empty category.
 pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<Vec<u8>, ContentError> {
     // 1. Build canonical lexicographically sorted deduplicated string pool.
     let s_count: u64 = b.pool_strs.len()
+    if s_count >= MCNT_U32_MAX_U64 {
+        return .Err(.PoolOutOfBounds)
+    }
     let order: Vec<u32> = Vec.with_capacity<u32>(s_count)
     let i: u64 = 0u64
     while i < s_count {
@@ -732,10 +764,12 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     while i < s_count {
         let orig_id: u64 = order[i].to_u64()
         let s: str = b.pool_strs[orig_id]
-        let off: u32 = pool_buf.len().to_u32()
-        let len: u32 = s.len().to_u32()
+        let span: StrSpan = match checked_pool_append_span(pool_buf.len(), s.len()) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
         pool_buf.push_str(s)
-        spans[orig_id] = StrSpan { off: off, len: len }
+        spans[orig_id] = span
         i += 1u64
     }
 
@@ -761,7 +795,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_BLOCK, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_BLOCK, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: BlockDef = b.blocks[i].def
@@ -797,7 +833,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ITEM, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ITEM, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: ItemDef = b.items[i].def
@@ -843,7 +881,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_FLUID, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_FLUID, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: FluidDef = b.fluids[i].def
@@ -879,7 +919,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_CHEMICAL, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_CHEMICAL, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: ChemicalDef = b.chemicals[i].def
@@ -912,7 +954,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ENTITY, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ENTITY, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: EntityDef = b.entities[i].def
@@ -948,7 +992,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ENCHANTMENT, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ENCHANTMENT, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: EnchantmentDef = b.enchantments[i].def
@@ -983,7 +1029,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_EFFECT, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_EFFECT, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: EffectDef = b.effects[i].def
@@ -1013,7 +1061,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_DAMAGE_TYPE, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_DAMAGE_TYPE, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: DamageTypeDef = b.damage_types[i].def
@@ -1046,7 +1096,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_SOUND, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_SOUND, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: SoundDef = b.sounds[i].def
@@ -1076,7 +1128,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_PARTICLE, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_PARTICLE, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: ParticleDef = b.particles[i].def
@@ -1107,7 +1161,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_BIOME, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_BIOME, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: BiomeDef = b.biomes[i].def
@@ -1143,7 +1199,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_DIMENSION, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_DIMENSION, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: DimensionDef = b.dimensions[i].def
@@ -1176,7 +1234,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_CREATIVE_TAB, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_CREATIVE_TAB, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: CreativeTabDef = b.creative_tabs[i].def
@@ -1195,6 +1255,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     while i < n {
         let sp: StrSpan = resolve_span(spans, b.keybinds[i].def.name_off)
         let cp: StrSpan = resolve_span(spans, b.keybinds[i].def.category_off)
+        if cp.len == 0u32 {
+            return .Err(.MalformedPacket)
+        }
         b.keybinds[i].def.name_off = sp.off
         b.keybinds[i].def.name_len = sp.len
         b.keybinds[i].def.category_off = cp.off
@@ -1208,7 +1271,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_KEYBIND, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_KEYBIND, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: KeybindDef = b.keybinds[i].def
@@ -1245,7 +1310,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ADVANCEMENT, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ADVANCEMENT, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: AdvancementDef = b.advancements[i].def
@@ -1283,7 +1350,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         })
     }
     pad_8(mut out)
-    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_STATE_PROP, out.len(), n)
+    if !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_STATE_PROP, out.len(), n) {
+        return .Err(.TableOutOfBounds)
+    }
     i = 0u64
     while i < n {
         let d: StatePropSpec = b.state_props[i].def
@@ -1300,8 +1369,10 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
 
     // 3. Append deduplicated string pool (8-byte aligned).
     pad_8(mut out)
-    let pool_len: u32 = pool_buf.len().to_u32()
-    let pool_off: u32 = if pool_len > 0u32 { out.len().to_u32() } else { 0u32 }
+    let (pool_off, pool_len): (u32, u32) = match checked_pool_header(out.len(), pool_buf.len()) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
     if pool_len > 0u32 {
         out.push_bytes(pool_buf.view_of())
     }
@@ -1323,6 +1394,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
     let shapes_off: u32 = 0u32
     if shape_count > 0u32 {
         pad_8(mut out)
+        if out.len() > MCNT_U32_MAX_U64 {
+            return .Err(.TableOutOfBounds)
+        }
         shapes_off = out.len().to_u32()
         out.push_u32_le(BLOCK_SHAPE_MAGIC)
         out.push_u32_le(shape_count)
@@ -1378,6 +1452,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         let msh2_bytes: Vec<u8> = Msh2Builder.finish(move mb)
         if msh2_entry_count(msh2_bytes.view_of()) > 0u32 {
             pad_8(mut out)
+            if out.len() > MCNT_U32_MAX_U64 {
+                return .Err(.TableOutOfBounds)
+            }
             msh2_off = out.len().to_u32()
             out.push_bytes(msh2_bytes.view_of())
         }
@@ -1457,6 +1534,9 @@ pub fn ContentPackBuilder.finish_checked(move b: ContentPackBuilder) -> Result<V
         }
         if mbsp_entries.len() > 0u64 {
             pad_8(mut out)
+            if out.len() > MCNT_U32_MAX_U64 {
+                return .Err(.TableOutOfBounds)
+            }
             mbsp_off = out.len().to_u32()
             out.push_u32_le(BLOCK_STATE_PROP_MAGIC)
             out.push_u32_le(mbsp_entries.len().to_u32())
@@ -1990,6 +2070,9 @@ priv fn validate_payload_strings(raw: [u8], layout: DirLayout) -> Result<(), Con
                 match check_rec_span(raw, po, pl, at + 16u64) {
                     .Err { error } => return .Err(error),
                     .Ok { value } => { let _ = value },
+                }
+                if t == TBL_KEYBIND && wire.get_u32_le(raw, at + 20u64) == 0u32 {
+                    return .Err(.MalformedPacket)
                 }
             } else if t == TBL_ADVANCEMENT {
                 match check_rec_span(raw, po, pl, at + 24u64) {

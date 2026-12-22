@@ -1812,3 +1812,75 @@ test "config encode_bcfg multiline comment and decode_sync_packet atomicity" {
     assert decode_sync_packet(mut cli, schema, with_tail.view_of()) == .Err(.MalformedPacket)
     assert cli.get_int(schema, "server.a") == .Some(10i64)
 }
+
+test "MCNT string pool u32 bounds reject 4 GiB wrap and oversized pool start" {
+    // Exact u32::MAX total pool length succeeds; adding one more byte to hit 4,294,967,296 fails.
+    assert checked_pool_append_span(0u64, MCNT_U32_MAX_U64) == .Ok(StrSpan { off: 0u32, len: 0xFFFF_FFFFu32 })
+    assert checked_pool_append_span(MCNT_U32_MAX_U64, 1u64) == .Err(.PoolOutOfBounds)
+    assert checked_pool_append_span(2147483648u64, 2147483648u64) == .Err(.PoolOutOfBounds)
+    assert checked_pool_append_span(4294967296u64, 0u64) == .Err(.PoolOutOfBounds)
+    assert checked_pool_append_span(0u64, 4294967296u64) == .Err(.PoolOutOfBounds)
+
+    // Pool header checks start offset independently from pool length.
+    assert checked_pool_header(320u64, MCNT_U32_MAX_U64) == .Ok((320u32, 0xFFFF_FFFFu32))
+    assert checked_pool_header(320u64, 4294967296u64) == .Err(.PoolOutOfBounds)
+    assert checked_pool_header(0xFFFF_FFF8u64, 8u64) == .Ok((0xFFFF_FFF8u32, 8u32))
+    assert checked_pool_header(4294967296u64, 1u64) == .Err(.PoolOutOfBounds)
+    assert checked_pool_header(4294967296u64, 0u64) == .Ok((0u32, 0u32))
+
+    // Directory entry narrowing rejects u32-overflowing offsets and counts for non-empty tables.
+    let dir_off: [u32; 16] = [0u32; 16]
+    let dir_cnt: [u32; 16] = [0u32; 16]
+    let dir_str: [u32; 16] = [0u32; 16]
+    assert record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_BLOCK, 320u64, 1u64)
+    assert record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ITEM, 4294967296u64, 0u64)
+    assert !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ITEM, 4294967296u64, 1u64)
+    assert !record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ITEM, 320u64, 4294967296u64)
+}
+
+test "MCNT rejects empty keybind category on finish and open" {
+    let kb: KeybindDef = KeybindDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        category_off: 0u32, category_len: 0u32,
+        default_key: 72u16, mod_mask: 0u16, context: KEYCTX_INGAME,
+    }
+    let bad: ContentPackBuilder = ContentPackBuilder.new()
+    bad.add_keybind("demo", "toggle", "", kb)
+    assert bad.finish_checked() is .Err(.MalformedPacket)
+
+    // Unchecked finish returns empty bytes instead of a catalog whose keybind Java skips.
+    let bad_u: ContentPackBuilder = ContentPackBuilder.new()
+    bad_u.add_keybind("demo", "toggle", "", kb)
+    let raw_empty: Vec<u8> = bad_u.finish()
+    assert raw_empty.len() == 0u64
+    assert ContentPackView.open(raw_empty.view_of()) is .Err(.Truncated)
+
+    // Non-empty category still round-trips cleanly.
+    let good: ContentPackBuilder = ContentPackBuilder.new()
+    good.add_keybind("demo", "toggle", "key.categories.demo", kb)
+    let .Ok(raw_good) = good.finish_checked() else {
+        assert false
+        return
+    }
+    assert ContentPackView.open(raw_good.view_of()).is_ok()
+    assert count_of(raw_good.view_of(), TBL_KEYBIND) == 1u32
+
+    // Crafted MCNT with zero-length in-bounds keybind category is rejected across validators.
+    let crafted: Vec<u8> = copy_vec(raw_good.view_of())
+    let kb_off: u64 = wire.get_u32_le(crafted.view_of(), CONTENT_HEADER_BYTES + TBL_KEYBIND * 16u64).to_u64()
+    wire.put_u32_le(mut crafted, kb_off + 16u64, 0u32)
+    wire.put_u32_le(mut crafted, kb_off + 20u64, 0u32)
+    resign_mcnt(mut crafted)
+    assert verify_header(crafted.view_of()) is .Err(.MalformedPacket)
+    assert verify_digest(crafted.view_of()) is .Err(.MalformedPacket)
+    assert ContentPackView.open(crafted.view_of()) is .Err(.MalformedPacket)
+    assert ContentPackView.open_fast(crafted.view_of()) is .Err(.MalformedPacket)
+
+    // An out-of-bounds zero-length keybind category span still reports PoolOutOfBounds.
+    let oob: Vec<u8> = copy_vec(raw_good.view_of())
+    let pool_len: u32 = wire.get_u32_le(oob.view_of(), 28u64)
+    wire.put_u32_le(mut oob, kb_off + 16u64, pool_len + 1u32)
+    wire.put_u32_le(mut oob, kb_off + 20u64, 0u32)
+    resign_mcnt(mut oob)
+    assert verify_header(oob.view_of()) is .Err(.PoolOutOfBounds)
+}
