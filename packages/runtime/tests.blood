@@ -8182,3 +8182,160 @@ test "w9_rt_slot_ex_vfs_icon_bake_and_uv_layer_invalidation" {
         }
     }
 }
+
+test "w9_rt_shadowed_vitals_updates_fps_ewma_and_state" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // Shadow built-in vitals (slot 1) as dynamic all17 loads do.
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let a0: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            a0.builtin_shadowed_mask = 1u8 << 1u8
+            std.hot.box_put<RtGlAux>(ah, move a0)
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let c_chk: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert !builtin_active(c_chk, 1u32)
+            c_chk.agent.port = 43220u32
+            c_chk.agent.token = "tok-w9-fps"
+            let tok: str = c_chk.agent.token.clone()
+            let port: u32 = c_chk.agent.port
+            std.hot.box_put<RuntimeCore>(ch, move c_chk)
+
+            // Invalid dt values (0, negative, >= 5.0, NaN) leave fps_ewma at 0.
+            let z: f32 = 0.0f32
+            let bad_dts: [f32; 4] = [0.0f32, -0.01f32, 5.0f32, z / z]
+            let bi: u64 = 0u64
+            while bi < 4u64 {
+                raw_write_f32(f_addr + wire.HF_DT_SEC, bad_dts[bi])
+                let _fb_bad: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+                bi += 1u64
+            }
+            let c_b: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c_b.agent.fps_ewma == 0.0f32
+            std.hot.box_put<RuntimeCore>(ch, move c_b)
+
+            // Valid dt (0.0064 s -> 156.25 FPS) populates core.agent.fps_ewma, HF_FPS_EWMA, and GET /state.
+            raw_write_f32(f_addr + wire.HF_DT_SEC, 0.0064f32)
+            let _fb1: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m1.vitals.sample_count == 0u32 && m1.vitals.fps_ewma == 0.0f32
+            assert std.f32.abs(c1.agent.fps_ewma - 156.25f32) < 0.05f32
+            let fps1: f32 = c1.agent.fps_ewma
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+            let uh: u64 = ui_handle()
+            let ctx1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            sys.SysC.msys_mem_copy(f_addr, mut c1.frame.bytes)
+            assert wire.get_f32_le(c1.frame.bytes, wire.HF_FPS_EWMA) == fps1
+            let st_req: Vec<u8> = test_http_req("GET", "/state", tok, port, "")
+            match agent.dispatch_http_pure(mut c1.agent, mut c1.frame, mut ctx1, c1.gpu, 1i32, 0u64, st_req.view_of()) {
+                .Some(resp) => {
+                    let body: str = bytes_to_str(resp.view_of())
+                    assert body.contains("\"fps\":156.25")
+                },
+                .None => assert false,
+            }
+            std.hot.box_put<ui.UiContext>(uh, move ctx1)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            // 20 Hz HOOK_CLIENT_TICK must not overwrite or reset shadowed fps_ewma.
+            raw_write_f32(f_addr + wire.HF_DT_SEC, 1.0f32 / 20.0f32)
+            let _tk: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c2.agent.fps_ewma == fps1
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+
+            // Subsequent frame at 60 FPS smoothly damps fps_ewma downward toward 60.
+            raw_write_f32(f_addr + wire.HF_DT_SEC, 1.0f32 / 60.0f32)
+            let _fb2: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let c3: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c3.agent.fps_ewma > 60.0f32 && c3.agent.fps_ewma < fps1
+            std.hot.box_put<RuntimeCore>(ch, move c3)
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "w9_rt_mcnt_merge_validates_magic_before_budget" {
+    provide { sys.SysC, RtC } {
+        // Slot 0: large MTAG payload (0x4741544D) sharing section slot 10 (SECT_CONTENT_DEFS).
+        let mtag_bytes: Vec<u8> = Vec.filled<u8>(4096u64, 0xABu8)
+        wire.put_u32_le(mut mtag_bytes.view_of_mut(), 0u64, 0x4741_544Du32)
+        let cb_tag: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb_tag.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mtag_bytes.view_of())
+        let img_tag: Vec<u8> = cb_tag.finish()
+        let a_tag: u64 = test_alloc_copy(img_tag.view_of())
+        defer RtC.mrt_free(a_tag)
+
+        // Slot 1: tiny (< 4 B) junk section ignored without charging budget or failing.
+        let cb_tiny: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb_tiny.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, "MT")
+        let img_tiny: Vec<u8> = cb_tiny.finish()
+        let a_tiny: u64 = test_alloc_copy(img_tiny.view_of())
+        defer RtC.mrt_free(a_tiny)
+
+        // Slots 2 and 3: valid MCNT content packs.
+        let b1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        b1.add_block("alpha", "ore_one", test_make_block_def(2.0f32, content.BLK_OPAQUE))
+        let mcnt1: Vec<u8> = b1.finish()
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mcnt1.view_of())
+        let img1: Vec<u8> = cb1.finish()
+        let a1: u64 = test_alloc_copy(img1.view_of())
+        defer RtC.mrt_free(a1)
+
+        let b2: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        b2.add_block("beta", "ore_two", test_make_block_def(3.0f32, content.BLK_OPAQUE))
+        let mcnt2: Vec<u8> = b2.finish()
+        let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb2.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mcnt2.view_of())
+        let img2: Vec<u8> = cb2.finish()
+        let a2: u64 = test_alloc_copy(img2.view_of())
+        defer RtC.mrt_free(a2)
+
+        let addrs: [u64; 16] = [0u64; 16]
+        let lens: [u64; 16] = [0u64; 16]
+        let gens: [u64; 16] = [0u64; 16]
+        addrs[0u64] = a_tag
+        lens[0u64] = img_tag.len()
+        addrs[1u64] = a_tiny
+        lens[1u64] = img_tiny.len()
+        addrs[2u64] = a1
+        lens[2u64] = img1.len()
+        addrs[3u64] = a2
+        lens[3u64] = img2.len()
+
+        // Exact MCNT budget (well below the 4096 B MTAG payload) still merges both valid MCNT packs.
+        let exact_budget: u64 = mcnt1.len() + mcnt2.len()
+        assert exact_budget < mtag_bytes.len()
+        match clot_slots_merge_content_defs_with_budget(addrs, lens, gens, exact_budget, 64u64) {
+            .Merged(merged) => {
+                let .Ok { value: view } = content.ContentPackView.open(merged.view_of()) else { assert false; return }
+                assert content.ContentPackView.count(view, content.TBL_BLOCK) == 2u32
+            },
+            _ => assert false,
+        }
+
+        // Tight budget fitting only mcnt1 stops before merging mcnt2.
+        match clot_slots_merge_content_defs_with_budget(addrs, lens, gens, mcnt1.len(), 64u64) {
+            .Merged(merged) => {
+                let .Ok { value: view } = content.ContentPackView.open(merged.view_of()) else { assert false; return }
+                assert content.ContentPackView.count(view, content.TBL_BLOCK) == 1u32
+            },
+            _ => assert false,
+        }
+    }
+}

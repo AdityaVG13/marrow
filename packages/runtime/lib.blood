@@ -4291,10 +4291,18 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         core.frame_begin_ns = t_start
         core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
+        let dt_frame: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
         if builtin_active(core, 1u32) {
-            let dt_frame: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
             vitals.record_frame(mut mods.vitals, dt_frame)
             core.agent.fps_ewma = mods.vitals.fps_ewma
+        } else if std.f32.is_finite(dt_frame) && dt_frame > 0.0f32 && dt_frame < 5.0f32 {
+            let ms: f32 = math.clamp_f32(dt_frame * 1000.0f32, 0.01f32, 5000.0f32)
+            let inst_fps: f32 = 1000.0f32 / ms
+            core.agent.fps_ewma = if !(core.agent.fps_ewma > 0.0f32) || !std.f32.is_finite(core.agent.fps_ewma) {
+                inst_fps
+            } else {
+                math.damp_exp(core.agent.fps_ewma, inst_fps, 8.0f32, dt_frame)
+            }
         }
         if builtin_active(core, 2u32) {
             sync_bridge_from_core(mut core, false, true, frame_addr)
@@ -5560,11 +5568,28 @@ priv fn clot_slots_merge_content_defs_with_limits(
     gens: [u64; 16],
     max_prop_links: u64,
 ) -> ContentMergeResult needs { sys.SysC } {
+    clot_slots_merge_content_defs_with_budget(
+        addrs,
+        lens,
+        gens,
+        MAX_CONTENT_SECTION_BYTES,
+        max_prop_links,
+    )
+}
+
+priv fn clot_slots_merge_content_defs_with_budget(
+    addrs: [u64; 16],
+    lens: [u64; 16],
+    gens: [u64; 16],
+    max_bytes: u64,
+    max_prop_links: u64,
+) -> ContentMergeResult needs { sys.SysC } {
     let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
     let seen: MergeSeenTables = MergeSeenTables.new()
     let total_read: u64 = 0u64
     let valid_slots: u32 = 0u32
     let first_valid: Vec<u8> = Vec.new<u8>()
+    let magic_buf: [u8; 4] = [0u8; 4]
     let s: u64 = 0u64
     while s < MAX_MMAP_SLOTS.to_u64() {
         let addr: u64 = addrs[s]
@@ -5578,7 +5603,21 @@ priv fn clot_slots_merge_content_defs_with_limits(
                 clot_section_bounds(addr, len, pack.SECT_CONTENT_DEFS)
             }
             if bounds is .Some((sec_off, _elem, byte_len)) {
-                if byte_len > 0u64 && byte_len <= MAX_CONTENT_SECTION_BYTES - total_read {
+                let is_mcnt: bool = if byte_len >= 4u64 {
+                    let magic_ok: bool = if gen != 0u64 {
+                        sys.SysC.msys_mmap_copy(slot_u, gen, sec_off, mut magic_buf) == 4i64
+                    } else {
+                        sys.SysC.msys_mem_copy(addr + sec_off, mut magic_buf)
+                        true
+                    }
+                    if !magic_ok {
+                        return ContentMergeResult.Err(QUERY_STATUS_UNAVAILABLE)
+                    }
+                    std.bytes.load_u32_le(magic_buf, 0u64) == content.CONTENT_MAGIC
+                } else {
+                    false
+                }
+                if is_mcnt && byte_len <= max_bytes - total_read {
                     total_read += byte_len
                     let raw_buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
                     let ok: bool = if gen != 0u64 {
