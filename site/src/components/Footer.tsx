@@ -10,15 +10,15 @@ export function Footer() {
           <span className="footer-brand">Marrow</span>
           <span>MIT</span>
         </div>
-        <div className="footer-links">
+        <nav className="footer-links" aria-label="Footer">
           <Link href="/docs">Docs</Link>
           <Link href="/api">API</Link>
           <Link href="/playground">Playground</Link>
-          <a href="https://github.com/Hona/marrow" target="_blank" rel="noreferrer">
+          <a href="https://github.com/Hona/marrow" target="_blank" rel="noopener noreferrer">
             GitHub
           </a>
           <a href="/llms.txt">llms.txt</a>
-        </div>
+        </nav>
       </div>
     </footer>
   );

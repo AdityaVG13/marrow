@@ -1003,7 +1003,7 @@ marrow diff-png scorch-amp0.png scorch-amp2.png --out-diff scorch-diff.png`,
           seed: 0x6D6172726F77,
           pending: false,
           label: "Ashen Burn: level I vs. level III",
-          badge: "seed 0x6D6172726F77 · fixed-step · 60 fps",
+          badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 45 frames",
           command:
             "marrow drive record start scorch-amp2.mp4 --fixed-step --fps 60 && marrow drive attack && marrow drive wait --frames 120 && marrow drive record stop",
           before: { label: "Before · Level I (amp 0)", note: "16 embers", src: "/media/docs/first-enchant-effect-compare-before.webm", poster: "/media/docs/first-enchant-effect-compare-before-poster.webp" },

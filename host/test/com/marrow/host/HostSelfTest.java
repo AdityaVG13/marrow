@@ -549,6 +549,25 @@ public final class HostSelfTest {
         eq(pack.items()[1].durability(), 256, "item 1 durability");
         eq(pack.items()[1].rarity(), ClotContentReader.RARITY_RARE, "item 1 rarity");
         eq(pack.items()[1].flags(), ClotContentReader.ITEM_FIREPROOF, "item 1 fireproof");
+        eq(pack.items()[0].armorSlot(), ClotContentReader.ARMOR_NONE, "item 0 armorSlot none");
+        eq(pack.items()[1].armorSlot(), ClotContentReader.ARMOR_NONE, "item 1 armorSlot none");
+        eq(ClotContentReader.ITEM_CAT_ARMOR, 3, "ITEM_CAT_ARMOR");
+        eq(ClotContentReader.ARMOR_NONE, 0, "ARMOR_NONE"); eq(ClotContentReader.ARMOR_HEAD, 1, "ARMOR_HEAD");
+        eq(ClotContentReader.ARMOR_CHEST, 2, "ARMOR_CHEST"); eq(ClotContentReader.ARMOR_LEGS, 3, "ARMOR_LEGS"); eq(ClotContentReader.ARMOR_FEET, 4, "ARMOR_FEET");
+        var armorPack = ClotContentReader.parse(buildContentMcnt(new String[0], new int[0], new int[0], new int[0], new int[0],
+            new String[] { "ember:ember_helmet", "ember:ember_chestplate", "ember:ember_leggings", "ember:ember_boots" },
+            new int[] { 1, 1, 1, 1 }, new int[] { 165, 240, 225, 195 }, new int[] { 0, 0, 0, 0 },
+            new int[] { ClotContentReader.ITEM_CAT_ARMOR, ClotContentReader.ITEM_CAT_ARMOR, ClotContentReader.ITEM_CAT_ARMOR, ClotContentReader.ITEM_CAT_ARMOR },
+            new int[] { 0, 0, 0, 0 },
+            new int[] { ClotContentReader.ARMOR_HEAD, ClotContentReader.ARMOR_CHEST, ClotContentReader.ARMOR_LEGS, ClotContentReader.ARMOR_FEET }));
+        for (int s = 0; s < 4; s++) eq(armorPack.items()[s].armorSlot(), s + 1, "armorSlot " + (s + 1));
+        String[][] assetCases = {
+            { "ember:ember_helmet", "ember" }, { "ember:ember_chestplate", "ember" }, { "ember:ember_leggings", "ember" }, { "ember:ember_boots", "ember" },
+            { "enderio:dark_steel_chestplate", "dark_steel" }, { "mekanism:jetpack", "jetpack" }, { "ember:crown", "crown" },
+            { "ember:helmet", "helmet" }, { "ember:_helmet", "_helmet" }, { "custom_boots", "custom" },
+            { "ember:a_helmet_boots", "a_helmet" }, { "ember:", "" }, { "", "" }, { null, "" }
+        };
+        for (String[] ac : assetCases) check(ac[1].equals(ContentBridge.armorAssetName(ac[0])), "armorAssetName(" + ac[0] + ")=" + ContentBridge.armorAssetName(ac[0]));
         eq(STORAGE_FLAG_SIMULATE, 1, "STORAGE_FLAG_SIMULATE"); eq(STORAGE_FLAG_EXACT_META, 2, "STORAGE_FLAG_EXACT_META");
         check("mekanism:robit".equals(pack.entities()[0].id()), "entity 0 id");
         check(Math.abs(pack.entities()[0].maxHp() - 20.0f) < 1e-5f, "entity 0 maxHp");
@@ -1295,6 +1314,8 @@ public final class HostSelfTest {
                 checkJarMethod(jf, cf, "cul$a", "a", "()Lcul$a;");
                 for (String fn : new String[] { "a", "b", "c", "d" }) checkJarField(jf, cf, "cvo", fn, "Lcvo;");
                 checkJarMethod(jf, cf, "cuq", "c", "(Lcuq;Lcuq;)Z");
+                check(jf.getJarEntry("net/minecraft/world/item/equipment/Equippable.class") == null, "1.21.1 has no Equippable");
+                checkJarField(jf, cf, "csf", "b", "Lcsf$a;");
             } else {
                 check(jf.getJarEntry("net/minecraft/client/renderer/ItemBlockRenderTypes.class") == null, "26.1.2 removed ItemBlockRenderTypes");
                 byte[] scOut = tr.transform(null, ucl, "net/minecraft/client/renderer/chunk/SectionCompiler", null, null,
@@ -1315,6 +1336,20 @@ public final class HostSelfTest {
                 for (String fn : new String[] { "COMMON", "UNCOMMON", "RARE", "EPIC" })
                     checkJarField(jf, cf, "net/minecraft/world/item/Rarity", fn, "Lnet/minecraft/world/item/Rarity;");
                 checkJarMethod(jf, cf, "net/minecraft/world/item/ItemStack", "isSameItemSameComponents", "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z");
+                check(jf.getJarEntry("net/minecraft/world/item/ArmorItem.class") == null, "26.1.2 removed ArmorItem");
+                check(jf.getJarEntry("net/minecraft/core/component/DataComponentType.class") != null, "26.1.2 has DataComponentType");
+                checkJarField(jf, cf, "net/minecraft/core/component/DataComponents", "EQUIPPABLE", "Lnet/minecraft/core/component/DataComponentType;");
+                checkJarMethod(jf, cf, "net/minecraft/world/item/Item$Properties", "component", "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;");
+                checkJarMethod(jf, cf, "net/minecraft/world/item/equipment/Equippable", "builder", "(Lnet/minecraft/world/entity/EquipmentSlot;)Lnet/minecraft/world/item/equipment/Equippable$Builder;");
+                checkJarMethod(jf, cf, "net/minecraft/world/item/equipment/Equippable", "slot", "()Lnet/minecraft/world/entity/EquipmentSlot;");
+                checkJarMethod(jf, cf, "net/minecraft/world/item/equipment/Equippable", "assetId", "()Ljava/util/Optional;");
+                checkJarMethod(jf, cf, "net/minecraft/world/item/equipment/Equippable$Builder", "setAsset", "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/item/equipment/Equippable$Builder;");
+                checkJarMethod(jf, cf, "net/minecraft/world/item/equipment/Equippable$Builder", "build", "()Lnet/minecraft/world/item/equipment/Equippable;");
+                checkJarField(jf, cf, "net/minecraft/world/item/equipment/EquipmentAssets", "ROOT_ID", "Lnet/minecraft/resources/ResourceKey;");
+                for (String fn : new String[] { "HEAD", "CHEST", "LEGS", "FEET" })
+                    checkJarField(jf, cf, "net/minecraft/world/entity/EquipmentSlot", fn, "Lnet/minecraft/world/entity/EquipmentSlot;");
+                checkJarMethod(jf, cf, "net/minecraft/resources/Identifier", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;");
+                checkJarMethod(jf, cf, "net/minecraft/resources/ResourceKey", "create", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;");
             }
         }
     }
@@ -1387,6 +1422,9 @@ public final class HostSelfTest {
     }
 
     private static byte[] buildContentMcnt(String[] bIds, int[] bState, int[] bFlags, int[] bLight, int[] bLayer, String[] iIds, int[] iStack, int[] iDur, int[] iRar, int[] iCat, int[] iFlags) {
+        return buildContentMcnt(bIds, bState, bFlags, bLight, bLayer, iIds, iStack, iDur, iRar, iCat, iFlags, null);
+    }
+    private static byte[] buildContentMcnt(String[] bIds, int[] bState, int[] bFlags, int[] bLight, int[] bLayer, String[] iIds, int[] iStack, int[] iDur, int[] iRar, int[] iCat, int[] iFlags, int[] iArmor) {
         ByteArrayOutputStream pool = new ByteArrayOutputStream();
         int nb = bIds.length, ni = iIds.length;
         int[] bo = new int[nb], bl = new int[nb], io = new int[ni], il = new int[ni];
@@ -1407,7 +1445,7 @@ public final class HostSelfTest {
         for (int i = 0; i < ni; i++) {
             int a = itmOff + i * 88;
             bb.putLong(a, xxh64(iIds[i])).putInt(a + 8, io[i]).putInt(a + 12, il[i]);
-            bb.putShort(a + 16, (short) iStack[i]).putInt(a + 20, iDur[i]).put(a + 24, (byte) iRar[i]).put(a + 25, (byte) iCat[i]).putInt(a + 60, iFlags[i]);
+            bb.putShort(a + 16, (short) iStack[i]).putInt(a + 20, iDur[i]).put(a + 24, (byte) iRar[i]).put(a + 25, (byte) iCat[i]).put(a + 27, (byte) (iArmor != null ? iArmor[i] : 0)).putInt(a + 60, iFlags[i]);
         }
         bb.position(poolOff); bb.put(pb); return bb.array();
     }
@@ -1453,7 +1491,13 @@ public final class HostSelfTest {
         s.put("net/minecraft/core/BlockPos.java", "package net.minecraft.core; public record BlockPos(int x, int y, int z) { public long asLong() { return ((x & 0x3FFFFFFL) << 38) | ((z & 0x3FFFFFFL) << 12) | (y & 0xFFFL); } }");
         s.put("net/minecraft/core/Direction.java", "package net.minecraft.core; public enum Direction { DOWN, UP, NORTH, SOUTH, WEST, EAST; }");
         s.put("net/minecraft/resources/Identifier.java", "package net.minecraft.resources; public record Identifier(String ns, String path) { public static Identifier parse(String s) { return tryParse(s); } public static Identifier tryParse(String s) { int i = s.indexOf(':'); return i < 0 ? new Identifier(\"minecraft\", s) : new Identifier(s.substring(0,i), s.substring(i+1)); } public static Identifier fromNamespaceAndPath(String n, String p) { return new Identifier(n, p); } public String getNamespace() { return ns; } public String getPath() { return path; } @Override public String toString() { return ns + ':' + path; } }");
-        s.put("net/minecraft/resources/ResourceKey.java", "package net.minecraft.resources; public record ResourceKey<T>(Identifier id) { public static <T> ResourceKey<T> create(ResourceKey<?> r, Identifier i) { return new ResourceKey<>(i); } public Identifier identifier() { return id; } }");
+        s.put("net/minecraft/resources/ResourceKey.java", "package net.minecraft.resources; public record ResourceKey<T>(Identifier reg, Identifier id) { public ResourceKey(Identifier id) { this(null, id); } public static <T> ResourceKey<T> create(ResourceKey<?> r, Identifier i) { return new ResourceKey<>(r != null ? r.id() : null, i); } public Identifier registry() { return reg; } public Identifier identifier() { return id; } }");
+        s.put("net/minecraft/core/component/DataComponentType.java", "package net.minecraft.core.component; public interface DataComponentType<T> {}");
+        s.put("net/minecraft/core/component/DataComponents.java", "package net.minecraft.core.component; import net.minecraft.world.item.equipment.Equippable; public class DataComponents { public static final DataComponentType<Equippable> EQUIPPABLE = new DataComponentType<>() {}; }");
+        s.put("net/minecraft/world/entity/EquipmentSlot.java", "package net.minecraft.world.entity; public enum EquipmentSlot { MAINHAND, OFFHAND, FEET, LEGS, CHEST, HEAD, BODY, SADDLE }");
+        s.put("net/minecraft/world/item/equipment/EquipmentAsset.java", "package net.minecraft.world.item.equipment; public class EquipmentAsset {}");
+        s.put("net/minecraft/world/item/equipment/EquipmentAssets.java", "package net.minecraft.world.item.equipment; import net.minecraft.resources.*; public interface EquipmentAssets { ResourceKey<Object> ROOT_ID = new ResourceKey<>(Identifier.parse(\"minecraft:root\"), Identifier.parse(\"minecraft:equipment_asset\")); }");
+        s.put("net/minecraft/world/item/equipment/Equippable.java", "package net.minecraft.world.item.equipment; import java.util.Optional; import net.minecraft.resources.ResourceKey; import net.minecraft.world.entity.EquipmentSlot; public record Equippable(EquipmentSlot slot, Optional<ResourceKey<EquipmentAsset>> assetId) { public static Builder builder(EquipmentSlot s) { return new Builder(s); } public static class Builder { private final EquipmentSlot slot; private Optional<ResourceKey<EquipmentAsset>> assetId = Optional.empty(); Builder(EquipmentSlot s) { this.slot = s; } public Builder setAsset(ResourceKey<EquipmentAsset> k) { this.assetId = Optional.of(k); return this; } public Equippable build() { return new Equippable(slot, assetId); } } }");
         s.put("net/minecraft/core/registries/Registries.java", "package net.minecraft.core.registries; import net.minecraft.resources.*; public class Registries { public static final ResourceKey<Object> BLOCK = new ResourceKey<>(Identifier.parse(\"minecraft:block\")); public static final ResourceKey<Object> ITEM = new ResourceKey<>(Identifier.parse(\"minecraft:item\")); }");
         s.put("net/minecraft/core/IdMap.java", "package net.minecraft.core; public interface IdMap<T> extends Iterable<T> { int getId(T v); T byId(int id); }");
         s.put("net/minecraft/core/IdMapper.java", "package net.minecraft.core; import java.util.*; public class IdMapper<T> { public final List<T> list = new ArrayList<>(); public int getId(T v) { return list.indexOf(v); } public void add(T v) { list.add(v); } }");
@@ -1478,7 +1522,7 @@ public final class HostSelfTest {
         s.put("net/minecraft/world/item/ItemStack.java", "package net.minecraft.world.item; public class ItemStack {}");
         s.put("net/minecraft/world/level/block/Block.java", "package net.minecraft.world.level.block; import java.util.*; import net.minecraft.core.*; import net.minecraft.server.level.ServerLevel; import net.minecraft.world.InteractionResult; import net.minecraft.world.entity.LivingEntity; import net.minecraft.world.entity.player.Player; import net.minecraft.world.item.ItemStack; import net.minecraft.world.level.*; import net.minecraft.world.level.block.state.*; import net.minecraft.world.phys.BlockHitResult; import net.minecraft.world.phys.shapes.*; public class Block { public static final IdMapper<BlockState> BLOCK_STATE_REGISTRY = new IdMapper<>(); public static final Map<Integer, BlockState> STATES_BY_ID = new HashMap<>(); public static int boxCalls; protected final StateDefinition<Block, BlockState> stateDefinition; private BlockState defaultBlockState; public final String tag; public final boolean noOcc; public int superPlaced, superRemoved; public Block(BlockBehaviour.Properties p) { this(p, \"custom\"); } public Block(BlockBehaviour.Properties p, String t) { tag = t; noOcc = p.noOcc; var b = new StateDefinition.Builder<Block, BlockState>(); createBlockStateDefinition(b); stateDefinition = new StateDefinition<>(this, b.added); if (p.lightFn != null) for (BlockState st : stateDefinition.getPossibleStates()) st.light = p.lightFn.applyAsInt(st); defaultBlockState = stateDefinition.any(); } protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> b) {} public StateDefinition<Block, BlockState> getStateDefinition() { return stateDefinition; } protected final void registerDefaultState(BlockState s) { defaultBlockState = s; } public final BlockState defaultBlockState() { return defaultBlockState; } public static BlockState stateById(int id) { return STATES_BY_ID.get(id); } public static VoxelShape box(double a, double b, double c, double d, double e, double f) { boxCalls++; return new VoxelShape(a, b, c, d, e, f); } public VoxelShape probeShape(BlockState s) { return getShape(s, null, null, null); } public VoxelShape probeCollision(BlockState s) { return getCollisionShape(s, null, null, null); } public InteractionResult probeUse(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) { return useWithoutItem(s, l, p, pl, h); } public void probeRemove(BlockState s, ServerLevel l, BlockPos p, boolean m) { affectNeighborsAfterRemoval(s, l, p, m); } protected VoxelShape getShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext c) { return null; } protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext c) { return null; } protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) { return InteractionResult.PASS; } public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity e, ItemStack i) { superPlaced++; } protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) { superRemoved++; } }");
         s.put("net/minecraft/world/item/Rarity.java", "package net.minecraft.world.item; public enum Rarity { COMMON, UNCOMMON, RARE, EPIC }");
-        s.put("net/minecraft/world/item/Item.java", "package net.minecraft.world.item; import net.minecraft.resources.ResourceKey; public class Item { public final Properties props; public Item(Properties p) { if (p.dur > 0 && p.max > 1) throw new IllegalStateException(\"damageable+stackable\"); this.props = p; } public static class Properties { public int max = 64, dur; public Rarity rar = Rarity.COMMON; public boolean fire; public Properties() {} public Properties stacksTo(int n) { max = n; return this; } public Properties durability(int d) { dur = d; max = 1; return this; } public Properties rarity(Rarity r) { rar = r; return this; } public Properties fireResistant() { fire = true; return this; } public Properties setId(ResourceKey<?> k) { return this; } public Properties useBlockDescriptionPrefix() { return this; } } }");
+        s.put("net/minecraft/world/item/Item.java", "package net.minecraft.world.item; import java.util.*; import net.minecraft.core.component.DataComponentType; import net.minecraft.resources.ResourceKey; public class Item { public final Properties props; public Item(Properties p) { if (p.dur > 0 && p.max > 1) throw new IllegalStateException(\"damageable+stackable\"); this.props = p; } public static class Properties { public int max = 64, dur; public Rarity rar = Rarity.COMMON; public boolean fire; public final Map<Object, Object> comps = new LinkedHashMap<>(); public Properties() {} public Properties stacksTo(int n) { max = n; return this; } public Properties durability(int d) { dur = d; max = 1; return this; } public Properties rarity(Rarity r) { rar = r; return this; } public Properties fireResistant() { fire = true; return this; } public <T> Properties component(DataComponentType<T> t, T v) { comps.put(t, v); return this; } public Properties setId(ResourceKey<?> k) { return this; } public Properties useBlockDescriptionPrefix() { return this; } } }");
         s.put("net/minecraft/world/item/BlockItem.java", "package net.minecraft.world.item; import net.minecraft.world.level.block.Block; public class BlockItem extends Item { public BlockItem(Block b, Properties p) { super(p); } }");
         s.put("net/minecraft/core/particles/ParticleOptions.java", "package net.minecraft.core.particles; public interface ParticleOptions { String id(); }");
         s.put("net/minecraft/core/particles/SimpleParticleType.java", "package net.minecraft.core.particles; public record SimpleParticleType(String id) implements ParticleOptions {}");
@@ -1543,12 +1587,20 @@ public final class HostSelfTest {
                     ClotContentReader.BLK_WATERLOGGABLE | ClotContentReader.BLK_SUB_BOX_SHAPE },
                 new int[] { 12, 13, 0, 20 },
                 new int[] { ClotContentReader.RENDER_SOLID, ClotContentReader.RENDER_SOLID, ClotContentReader.RENDER_CUTOUT, ClotContentReader.RENDER_TRANSLUCENT },
-                new String[] { "ember:blade", "ember:ingot", "ember:grinding_ball", "ember:big_stack", "ember:pedestal" },
-                new int[] { 1, 16, 64, 200, 64 },
-                new int[] { 1561, 0, 250, 0, 0 },
-                new int[] { ClotContentReader.RARITY_RARE, ClotContentReader.RARITY_UNCOMMON, ClotContentReader.RARITY_EPIC, 9, ClotContentReader.RARITY_UNCOMMON },
-                new int[] { 2, 0, 9, 0, ClotContentReader.ITEM_CAT_BLOCK },
-                new int[] { ClotContentReader.ITEM_FIREPROOF, 0, 0, 0, 0 }),
+                new String[] { "ember:blade", "ember:ingot", "ember:grinding_ball", "ember:big_stack", "ember:pedestal",
+                    "ember:ember_helmet", "ember:ember_chestplate", "enderio:dark_steel_leggings", "ember:ember_boots",
+                    "mekanism:jetpack", "custom_helmet", "ember:bad_armor_none", "ember:bad_armor_oob", "ember:plain_with_slot" },
+                new int[] { 1, 16, 64, 200, 64, 1, 1, 1, 1, 1, 1, 1, 1, 16 },
+                new int[] { 1561, 0, 250, 0, 0, 165, 240, 495, 195, 0, 100, 10, 10, 0 },
+                new int[] { ClotContentReader.RARITY_RARE, ClotContentReader.RARITY_UNCOMMON, ClotContentReader.RARITY_EPIC, 9, ClotContentReader.RARITY_UNCOMMON,
+                    0, ClotContentReader.RARITY_RARE, ClotContentReader.RARITY_UNCOMMON, 0, 0, 0, 0, 0, 0 },
+                new int[] { 2, 0, 9, 0, ClotContentReader.ITEM_CAT_BLOCK,
+                    ClotContentReader.ITEM_CAT_ARMOR, ClotContentReader.ITEM_CAT_ARMOR, ClotContentReader.ITEM_CAT_ARMOR, ClotContentReader.ITEM_CAT_ARMOR,
+                    ClotContentReader.ITEM_CAT_ARMOR, ClotContentReader.ITEM_CAT_ARMOR, ClotContentReader.ITEM_CAT_ARMOR, ClotContentReader.ITEM_CAT_ARMOR, 0 },
+                new int[] { ClotContentReader.ITEM_FIREPROOF, 0, 0, 0, 0, 0, ClotContentReader.ITEM_FIREPROOF, 0, 0, 0, 0, 0, 0, 0 },
+                new int[] { 0, 0, 0, 0, 0,
+                    ClotContentReader.ARMOR_HEAD, ClotContentReader.ARMOR_CHEST, ClotContentReader.ARMOR_LEGS, ClotContentReader.ARMOR_FEET,
+                    ClotContentReader.ARMOR_CHEST, ClotContentReader.ARMOR_HEAD, ClotContentReader.ARMOR_NONE, 5, ClotContentReader.ARMOR_CHEST }),
                 new int[] { 3 }, new long[] { 0x030303030303L });
             NativeRuntime rt = mockClotRuntime(tmp, mcnt);
             AdapterRegistry ar = new AdapterRegistry(rt);
@@ -1627,6 +1679,33 @@ public final class HostSelfTest {
             Object pedItm = mGetItm.invoke(itmReg, mParse.invoke(null, "ember:pedestal"));
             check(cl.loadClass("net.minecraft.world.item.BlockItem").isInstance(pedItm), "26 pedestal BlockItem registered");
             check("UNCOMMON".equals(String.valueOf(cItm.getField("props").get(pedItm).getClass().getField("rar").get(cItm.getField("props").get(pedItm)))), "26 pedestal BlockItem rarity=UNCOMMON");
+            // Armor EQUIPPABLE component on 26.1.2
+            Object dcEq = cl.loadClass("net.minecraft.core.component.DataComponents").getField("EQUIPPABLE").get(null);
+            for (String plainId : new String[] { "ember:blade", "ember:ingot", "ember:grinding_ball", "ember:big_stack", "ember:pedestal", "ember:bad_armor_none", "ember:bad_armor_oob", "ember:plain_with_slot" }) {
+                Object pi = cItm.getField("props").get(mGetItm.invoke(itmReg, mParse.invoke(null, plainId)));
+                check(!((Map<?, ?>) pi.getClass().getField("comps").get(pi)).containsKey(dcEq), "26 " + plainId + " has no EQUIPPABLE");
+            }
+            String[][] expArmor = {
+                { "ember:ember_helmet", "HEAD", "ember:ember" },
+                { "ember:ember_chestplate", "CHEST", "ember:ember" },
+                { "enderio:dark_steel_leggings", "LEGS", "enderio:dark_steel" },
+                { "ember:ember_boots", "FEET", "ember:ember" },
+                { "mekanism:jetpack", "CHEST", "mekanism:jetpack" },
+                { "minecraft:custom_helmet", "HEAD", "minecraft:custom" }
+            };
+            for (String[] ea : expArmor) {
+                Object ai = mGetItm.invoke(itmReg, mParse.invoke(null, ea[0]));
+                check(ai != null, "26 armor registered: " + ea[0]);
+                Object ap = cItm.getField("props").get(ai);
+                Object eq = ((Map<?, ?>) ap.getClass().getField("comps").get(ap)).get(dcEq);
+                check(eq != null, "26 " + ea[0] + " has EQUIPPABLE");
+                check(ea[1].equals(String.valueOf(eq.getClass().getMethod("slot").invoke(eq))), "26 " + ea[0] + " slot=" + ea[1]);
+                Optional<?> opt = (Optional<?>) eq.getClass().getMethod("assetId").invoke(eq);
+                check(opt.isPresent(), "26 " + ea[0] + " assetId present");
+                Object rk = opt.get();
+                check("minecraft:equipment_asset".equals(String.valueOf(rk.getClass().getMethod("registry").invoke(rk))), "26 " + ea[0] + " registry=equipment_asset");
+                check(ea[2].equals(String.valueOf(rk.getClass().getMethod("identifier").invoke(rk))), "26 " + ea[0] + " assetId=" + ea[2]);
+            }
             @SuppressWarnings("unchecked") Map<Object, Object> dvals = (Map<Object, Object>) cSt.getField("vals").get(forgeDef);
             check("NORTH".equals(String.valueOf(dvals.get(cBsp.getField("HORIZONTAL_FACING").get(null)))), "26 forge default facing=NORTH");
             check(Boolean.FALSE.equals(dvals.get(cBsp.getField("LIT").get(null))), "26 forge default lit=false");
@@ -1936,12 +2015,13 @@ public final class HostSelfTest {
                 new int[] { ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_WATERLOGGABLE | ClotContentReader.BLK_SUB_BOX_SHAPE },
                 new int[] { 13, 12, 0 },
                 new int[] { ClotContentReader.RENDER_SOLID, ClotContentReader.RENDER_CUTOUT, ClotContentReader.RENDER_TRANSLUCENT },
-                new String[] { "ember:blade", "ember:ingot", "ember:grinding_ball", "ember:big_stack", "ember:node" },
-                new int[] { 1, 16, 64, 200, 64 },
-                new int[] { 1561, 0, 250, 0, 0 },
-                new int[] { ClotContentReader.RARITY_RARE, ClotContentReader.RARITY_UNCOMMON, ClotContentReader.RARITY_EPIC, 9, ClotContentReader.RARITY_UNCOMMON },
-                new int[] { 2, 0, 9, 0, ClotContentReader.ITEM_CAT_BLOCK },
-                new int[] { ClotContentReader.ITEM_FIREPROOF, 0, 0, 0, 0 }),
+                new String[] { "ember:blade", "ember:ingot", "ember:grinding_ball", "ember:big_stack", "ember:node", "ember:ember_chestplate" },
+                new int[] { 1, 16, 64, 200, 64, 1 },
+                new int[] { 1561, 0, 250, 0, 0, 240 },
+                new int[] { ClotContentReader.RARITY_RARE, ClotContentReader.RARITY_UNCOMMON, ClotContentReader.RARITY_EPIC, 9, ClotContentReader.RARITY_UNCOMMON, ClotContentReader.RARITY_RARE },
+                new int[] { 2, 0, 9, 0, ClotContentReader.ITEM_CAT_BLOCK, ClotContentReader.ITEM_CAT_ARMOR },
+                new int[] { ClotContentReader.ITEM_FIREPROOF, 0, 0, 0, 0, ClotContentReader.ITEM_FIREPROOF },
+                new int[] { 0, 0, 0, 0, 0, ClotContentReader.ARMOR_CHEST }),
                 new int[] { 2 }, new long[] { 0x101010000000L });
             NativeRuntime rt = mockClotRuntime(tmp, mcnt);
             AdapterRegistry ar = new AdapterRegistry(rt);
@@ -1998,6 +2078,12 @@ public final class HostSelfTest {
             Object nodeItm = mGetI.invoke(itmReg, mAkr.invoke(null, "ember:node"));
             check(cl.loadClass("cso").isInstance(nodeItm), "121 node BlockItem registered");
             check("b".equals(String.valueOf(cCul.getField("props").get(nodeItm).getClass().getField("rar").get(cCul.getField("props").get(nodeItm)))), "121 node BlockItem rarity=UNCOMMON");
+            Object chest121 = mGetI.invoke(itmReg, mAkr.invoke(null, "ember:ember_chestplate"));
+            check(chest121 != null && !cl.loadClass("cso").isInstance(chest121), "121 armor item safely registered as MarrowProxyItem");
+            Object pChest121 = cCul.getField("props").get(chest121);
+            eq(pChest121.getClass().getField("dur").getInt(pChest121), 240, "121 armor dur=240");
+            eq(pChest121.getClass().getField("max").getInt(pChest121), 1, "121 armor max=1");
+            check(pChest121.getClass().getField("fire").getBoolean(pChest121), "121 armor fireResistant");
             @SuppressWarnings("unchecked") Map<Object, Object> vals = (Map<Object, Object>) cDtc.getField("vals").get(ds);
             check("c".equals(String.valueOf(vals.get(cDts.getField("R").get(null)))), "121 forge default facing=ji.c (NORTH)");
             check(Boolean.FALSE.equals(vals.get(cDts.getField("r").get(null))), "121 forge default lit=false");

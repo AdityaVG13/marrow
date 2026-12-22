@@ -19,9 +19,11 @@ public final class ContentBridge {
     private static final int MAX_VOICES = 64, SHEET_SIZE = 1024, CELL_SIZE = 64;
     private static final int[] STATE_ORDER = { STATE_FACING_6, STATE_FACING, STATE_LIT, STATE_POWERED, STATE_WATERLOGGED };
     private static final String[] PROP_121 = { "P", "R", "r", "w", "C" }, PROP_26 = { "FACING", "HORIZONTAL_FACING", "LIT", "POWERED", "WATERLOGGED" };
+    private static final String[] ARMOR_SLOTS = { null, "HEAD", "CHEST", "LEGS", "FEET" }, ARMOR_SUFFIXES = { "_helmet", "_chestplate", "_leggings", "_boots" };
 
     public record BakeReq(int cell, int kind, int flags, int metaId, String itemId) {}
     private record Voice(long id, long hash, float x, float y, float z, float vol, float pitch, boolean loop) {}
+    private record EqApi(Object dc, Object root, Method bld, Method setAsset, Method build, Method comp, Method idNs, Object[] slots) {}
 
     private final NativeRuntime rt;
     private final Map<Integer, Object> blocksByDef = new ConcurrentHashMap<>();
@@ -127,6 +129,7 @@ public final class ContentBridge {
             this.renderLayers = layers;
             com.marrow.bridge.MarrowBridge.hasRenderLayers = !is121 && !layers.isEmpty();
             if (is121 && clientCl != null && !layers.isEmpty()) applyClientRenderLayers(true, clientCl);
+            EqApi eqApi = null;
             for (ItemEntry it : loaded.items()) {
                 if (it.id().isEmpty()) continue;
                 Object rid = mId.invoke(null, it.id()); if ((boolean) mHas.invoke(itmReg, rid)) continue;
@@ -135,6 +138,13 @@ public final class ContentBridge {
                 int r = it.rarity(); if (r > 0 && rarVals != null && r < rarVals.length) mRar.invoke(props, rarVals[r]);
                 if ((it.flags() & ITEM_FIREPROOF) != 0) mFire.invoke(props);
                 Object key = is121 ? rid : mRk.invoke(null, rkI, rid); if (!is121) mIId.invoke(props, key);
+                if (!is121 && it.category() == ITEM_CAT_ARMOR && it.armorSlot() >= ARMOR_HEAD && it.armorSlot() <= ARMOR_FEET) {
+                    if (eqApi == null) eqApi = loadEqApi(cl, ipC, rkC, idC);
+                    int col = it.id().indexOf(':'); String ns = col > 0 ? it.id().substring(0, col) : "minecraft"; String asset = armorAssetName(it.id());
+                    Object bld = eqApi.bld.invoke(null, eqApi.slots[it.armorSlot()]);
+                    if (!asset.isEmpty()) bld = eqApi.setAsset.invoke(bld, mRk.invoke(null, eqApi.root, eqApi.idNs.invoke(null, ns, asset)));
+                    eqApi.comp.invoke(props, eqApi.dc, eqApi.build.invoke(bld));
+                }
                 Object blk = (it.category() == ITEM_CAT_BLOCK) ? blocksById.getOrDefault(it.id(), blocksByDef.get(it.blockId())) : null;
                 Object item; if (blk != null) { if (!is121) mUseB.invoke(props); item = cBi.newInstance(blk, props, it.defId()); } else item = cItm.newInstance(props, it.defId());
                 mReg.invoke(null, itmReg, key, item); itemsById.put(it.id(), item); nItm++;
@@ -169,6 +179,18 @@ public final class ContentBridge {
     public static int normalizeStateBits(int sb) {
         int m = sb & (STATE_FACING | STATE_LIT | STATE_POWERED | STATE_WATERLOGGED | STATE_FACING_6);
         return (m & STATE_FACING_6) != 0 ? (m & ~STATE_FACING) : m;
+    }
+    public static String armorAssetName(String id) {
+        int c = id != null ? id.indexOf(':') : -1; String p = id == null ? "" : (c >= 0 ? id.substring(c + 1) : id);
+        for (String suf : ARMOR_SUFFIXES) if (p.endsWith(suf) && p.length() > suf.length()) return p.substring(0, p.length() - suf.length());
+        return p;
+    }
+    // 26.1.2 only: 1.21.1 lacks DataComponents.EQUIPPABLE (uses ArmorItem + ArmorMaterial registry).
+    private static EqApi loadEqApi(ClassLoader cl, Class<?> ipC, Class<?> rkC, Class<?> idC) throws Throwable {
+        Class<?> eqC = Class.forName("net.minecraft.world.item.equipment.Equippable", true, cl), slotC = Class.forName("net.minecraft.world.entity.EquipmentSlot", true, cl), dctC = Class.forName("net.minecraft.core.component.DataComponentType", true, cl);
+        Method bld = eqC.getMethod("builder", slotC); Class<?> bc = bld.getReturnType();
+        Object[] slots = new Object[ARMOR_SLOTS.length]; for (int i = ARMOR_HEAD; i <= ARMOR_FEET; i++) slots[i] = slotC.getField(ARMOR_SLOTS[i]).get(null);
+        return new EqApi(Class.forName("net.minecraft.core.component.DataComponents", true, cl).getField("EQUIPPABLE").get(null), Class.forName("net.minecraft.world.item.equipment.EquipmentAssets", true, cl).getField("ROOT_ID").get(null), bld, bc.getMethod("setAsset", rkC), bc.getMethod("build"), ipC.getMethod("component", dctC, Object.class), idC.getMethod("fromNamespaceAndPath", String.class, String.class), slots);
     }
     public void registerBlockShape(int defId, double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
         com.marrow.bridge.MarrowBridge.registerBlockShape(defId, minX, minY, minZ, maxX, maxY, maxZ);
