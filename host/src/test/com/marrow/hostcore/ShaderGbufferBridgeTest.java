@@ -61,6 +61,7 @@ public final class ShaderGbufferBridgeTest {
         testMidDrawAndRenderLevelOffThreadDisableCleanup();
         testVanillaFogClearAndStageDrawBuffersAndShadowChunkOffset();
         testRenderStageMappingOverrideAndDirtyUpload();
+        testPendingRenderLevelReplacementTempOwnerAndRollbackRegressions();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -3017,6 +3018,7 @@ public final class ShaderGbufferBridgeTest {
     private static void testStageFbosRenderLevelLockAndBindWriteSuppression() {
         String prevField = ShaderGbufferBridge.registerRenderTargetFboField("customFbo");
         boolean prevLock = MarrowBridge.gbufferFboLockActive;
+        boolean prevPending = MarrowBridge.isGbufferRenderLevelPending();
         try {
             FakeGl gl = new FakeGl();
             // Simulate Minecraft 1.21.1 runTick HEAD where default swapchain FBO 0 is bound.
@@ -3102,7 +3104,7 @@ public final class ShaderGbufferBridgeTest {
             bridge.endFrame();
         } finally {
             ShaderGbufferBridge.registerRenderTargetFboField(prevField);
-            MarrowBridge.gbufferFboLockActive = prevLock;
+            MarrowBridge.setGbufferRenderLevelState(null, prevPending, prevLock);
         }
     }
 
@@ -3269,6 +3271,7 @@ public final class ShaderGbufferBridgeTest {
     private static void testMidDrawAndRenderLevelOffThreadDisableCleanup() {
         boolean prevDrawSwapped = MarrowBridge.gbufferDrawSwapped;
         boolean prevFboLock = MarrowBridge.gbufferFboLockActive;
+        boolean prevRlPending = MarrowBridge.isGbufferRenderLevelPending();
         boolean prevIntercept = MarrowBridge.gbufferInterceptActive;
         MarrowBridge.GbufferListener prevListener = MarrowBridge.gbufferListener;
         MarrowBridge.GbufferListener prevDrawListener = MarrowBridge.gbufferDrawListener;
@@ -3544,14 +3547,14 @@ public final class ShaderGbufferBridgeTest {
             gl.expectedThread = null;
         } finally {
             MarrowBridge.gbufferDrawSwapped = false;
-            MarrowBridge.gbufferFboLockActive = false;
+            MarrowBridge.setGbufferRenderLevelState(null, false, false);
             MarrowBridge.gbufferInterceptActive = false;
             MarrowBridge.setGbufferDrawListener(null);
             MarrowBridge.setGbufferListener(null);
             MarrowBridge.setGbufferListener(prevListener);
             MarrowBridge.setGbufferDrawListener(prevDrawListener);
             MarrowBridge.gbufferDrawSwapped = prevDrawSwapped;
-            MarrowBridge.gbufferFboLockActive = prevFboLock;
+            MarrowBridge.setGbufferRenderLevelState(null, prevRlPending, prevFboLock);
             MarrowBridge.gbufferInterceptActive = prevIntercept;
         }
     }
@@ -4116,10 +4119,596 @@ public final class ShaderGbufferBridgeTest {
             bridge.endFrame();
         } finally {
             MarrowBridge.setGbufferDrawSwapped(false);
-            MarrowBridge.setGbufferFboLockActive(false);
+            MarrowBridge.setGbufferRenderLevelState(null, false, false);
             MarrowBridge.gbufferInterceptActive = prevIntercept;
             MarrowBridge.setGbufferListener(prevListener);
             MarrowBridge.setGbufferDrawSwapped(prevDrawSwapped);
+            MarrowBridge.resetErrorsForTest();
+        }
+    }
+
+    private static void testPendingRenderLevelReplacementTempOwnerAndRollbackRegressions() {
+        boolean prevDrawSwapped = MarrowBridge.gbufferDrawSwapped;
+        boolean prevFboLock = MarrowBridge.gbufferFboLockActive;
+        boolean prevRlPending = MarrowBridge.isGbufferRenderLevelPending();
+        boolean prevIntercept = MarrowBridge.gbufferInterceptActive;
+        MarrowBridge.GbufferListener prevListener = MarrowBridge.gbufferListener;
+        MarrowBridge.GbufferListener prevDrawListener = MarrowBridge.gbufferDrawListener;
+        try {
+            MarrowBridge.setGbufferDrawSwapped(false);
+            MarrowBridge.setGbufferRenderLevelState(null, false, false);
+            MarrowBridge.gbufferInterceptActive = false;
+            MarrowBridge.setGbufferDrawListener(null);
+            MarrowBridge.setGbufferListener(null);
+
+            // 1. Pending render-level lock retains draw hook A through activation, rollback, end, or abort
+            //    without cancelling a queued replacement listener B.
+            FakeGl gl1 = new FakeGl();
+            gl1.boundFbo = 1;
+            gl1.boundReadFbo = 2;
+            gl1.boundProgram = 11;
+            ShaderGbufferBridge bridgeA = new ShaderGbufferBridge(gl1);
+            bridgeA.configureFramebuffers(10, 0, 20, 1024);
+            bridgeA.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+            MarrowBridge.GbufferListener adapter = new MarrowBridge.GbufferListener() {};
+            final int[] bEndCount = new int[1];
+            MarrowBridge.GbufferListener drawB = new MarrowBridge.GbufferListener() {
+                @Override
+                public void onRenderLevelEnd() {
+                    bEndCount[0]++;
+                }
+            };
+            MarrowBridge.setGbufferListener(adapter);
+            bridgeA.setEnabled(true);
+            MarrowBridge.GbufferListener hookA = MarrowBridge.gbufferDrawListener;
+            check(hookA != null, "1a hookA attached");
+
+            MarrowBridge.onRenderLevelBegin();
+            check(!MarrowBridge.gbufferFboLockActive, "1a pending lock does not activate FBO redirection yet");
+            check(MarrowBridge.isGbufferRenderLevelPending(), "1a pending render-level flag armed");
+            check(!bridgeA.isRenderLevelFboLocked(), "1a bridgeA lock still deferred");
+            checkEq(1, MarrowBridge.onGlBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 1),
+                    "1a no FBO redirection while pending");
+
+            MarrowBridge.setGbufferDrawListener(drawB);
+            check(MarrowBridge.gbufferDrawListener == hookA, "1a hookA retained while pending lock armed");
+            check(MarrowBridge.isGbufferDrawDetachPending(), "1a drawB queued behind hookA");
+
+            bridgeA.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            check(bridgeA.isRenderLevelFboLocked(), "1a bridgeA lock activated on first stage");
+            check(MarrowBridge.gbufferFboLockActive, "1a active FBO lock set");
+            check(!MarrowBridge.isGbufferRenderLevelPending(), "1a pending flag cleared on activation");
+            check(MarrowBridge.gbufferDrawListener == hookA, "1a hookA stayed pinned across activation");
+            check(MarrowBridge.isGbufferDrawDetachPending(),
+                    "1a automatic reattachment did not cancel queued drawB");
+            checkEq(10, gl1.boundFbo, "1a stage bound G-buffer draw FBO 10");
+            checkEq(10, gl1.boundReadFbo, "1a stage bound G-buffer read FBO 10");
+
+            bridgeA.endStage();
+            checkEq(10, gl1.boundFbo, "1a endStage kept G-buffer 10 bound until renderLevelEnd");
+            check(MarrowBridge.gbufferDrawListener == hookA, "1a hookA still pinned after endStage");
+            check(MarrowBridge.isGbufferDrawDetachPending(), "1a drawB still queued after endStage");
+
+            MarrowBridge.onRenderLevelEnd();
+            checkEq(1, gl1.boundFbo, "1a onRenderLevelEnd restored draw FBO 1");
+            checkEq(2, gl1.boundReadFbo, "1a onRenderLevelEnd restored read FBO 2");
+            checkEq(0, bEndCount[0], "1a drawB did not receive hookA onRenderLevelEnd");
+            check(!bridgeA.isRenderLevelFboLocked(), "1a bridgeA lock released");
+            check(!MarrowBridge.gbufferFboLockActive, "1a active FBO lock cleared");
+            check(!MarrowBridge.isGbufferRenderLevelPending(), "1a pending flag cleared");
+            check(MarrowBridge.gbufferDrawListener == drawB, "1a drawB installed after hookA restored 1/2");
+            check(!MarrowBridge.isGbufferDrawDetachPending(), "1a detach pending cleared");
+            MarrowBridge.onRenderLevelEnd();
+            checkEq(1, bEndCount[0], "1a subsequent onRenderLevelEnd reaches drawB");
+
+            // 1b. Pending lock ending before any stage still retains hookA and hands off to drawB on end.
+            bridgeA.setEnabled(false);
+            bridgeA.setEnabled(true);
+            check(MarrowBridge.gbufferDrawListener == hookA, "1b hookA re-attached");
+            MarrowBridge.onRenderLevelBegin();
+            MarrowBridge.setGbufferDrawListener(drawB);
+            check(MarrowBridge.gbufferDrawListener == hookA, "1b hookA retained before empty end");
+            MarrowBridge.onRenderLevelEnd();
+            checkEq(1, bEndCount[0], "1b drawB did not receive empty renderLevelEnd");
+            check(MarrowBridge.gbufferDrawListener == drawB, "1b drawB installed after empty renderLevelEnd");
+            check(!MarrowBridge.isGbufferRenderLevelPending(), "1b pending flag cleared");
+            checkEq(1, gl1.boundFbo, "1b draw FBO 1 intact");
+            checkEq(2, gl1.boundReadFbo, "1b read FBO 2 intact");
+
+            // 1c. Failed first stage rolls back to pending without releasing hookA or cancelling drawB.
+            bridgeA.setEnabled(false);
+            bridgeA.setStageDrawBuffers(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN,
+                    new int[] { ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 });
+            bridgeA.setEnabled(true);
+            MarrowBridge.onRenderLevelBegin();
+            MarrowBridge.setGbufferDrawListener(drawB);
+            gl1.throwOnDrawBuffers = true;
+            boolean threw1c = false;
+            try {
+                bridgeA.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            } catch (RuntimeException expected) {
+                threw1c = true;
+            } finally {
+                gl1.throwOnDrawBuffers = false;
+            }
+            check(threw1c, "1c drawBuffers threw");
+            checkEq(1, gl1.boundFbo, "1c rollback restored draw FBO 1");
+            checkEq(2, gl1.boundReadFbo, "1c rollback restored read FBO 2");
+            check(!MarrowBridge.gbufferFboLockActive, "1c active lock cleared on rollback");
+            check(MarrowBridge.isGbufferRenderLevelPending(), "1c pending lock re-armed on rollback");
+            check(MarrowBridge.gbufferDrawListener == hookA, "1c hookA retained across rollback");
+            check(MarrowBridge.isGbufferDrawDetachPending(), "1c drawB still queued across rollback");
+            bridgeA.setEnabled(true);
+            check(MarrowBridge.isGbufferDrawDetachPending(), "1c explicit setEnabled(true) did not cancel drawB");
+            MarrowBridge.onRenderLevelEnd();
+            check(MarrowBridge.gbufferDrawListener == drawB, "1c drawB installed after rollback end");
+            check(!MarrowBridge.isGbufferRenderLevelPending(), "1c pending flag cleared");
+
+            // 1d. Aborting pending lock via setEnabled(false) hands off cleanly to drawB.
+            bridgeA.setEnabled(false);
+            bridgeA.setEnabled(true);
+            MarrowBridge.onRenderLevelBegin();
+            MarrowBridge.setGbufferDrawListener(drawB);
+            bridgeA.setEnabled(false);
+            check(MarrowBridge.gbufferDrawListener == drawB, "1d setEnabled(false) abort installed drawB");
+            check(!MarrowBridge.isGbufferRenderLevelPending(), "1d pending flag cleared on abort");
+            check(!MarrowBridge.isGbufferDrawDetachPending(), "1d detach pending cleared on abort");
+
+            MarrowBridge.setGbufferDrawListener(null);
+            MarrowBridge.setGbufferListener(null);
+
+            // 2. Temporary main-listener promotion never adopts a replacement main as owner.
+            final int[] mainCounts = new int[4]; // aBefore, aAfter, cBefore, cAfter
+            final MarrowBridge.GbufferListener mainA = new MarrowBridge.GbufferListener() {
+                @Override
+                public void onBeforeDraw() {
+                    mainCounts[0]++;
+                    MarrowBridge.setGbufferDrawSwapped(true);
+                }
+
+                @Override
+                public void onAfterDraw() {
+                    mainCounts[1]++;
+                }
+            };
+            final MarrowBridge.GbufferListener mainC = new MarrowBridge.GbufferListener() {
+                @Override
+                public void onBeforeDraw() {
+                    mainCounts[2]++;
+                }
+
+                @Override
+                public void onAfterDraw() {
+                    mainCounts[3]++;
+                }
+            };
+            MarrowBridge.setGbufferListener(mainA);
+            MarrowBridge.gbufferInterceptActive = true;
+            MarrowBridge.onBeforeDraw();
+            checkEq(1, mainCounts[0], "2a mainA entered draw");
+            MarrowBridge.setGbufferListener(mainC);
+            check(MarrowBridge.gbufferDrawListener == mainA, "2a mainA temporarily promoted");
+            check(MarrowBridge.isGbufferDrawDetachPending(), "2a detach pending after main swap");
+
+            runAndJoin(new Runnable() {
+                @Override
+                public void run() {
+                    MarrowBridge.setGbufferListener(null);
+                    MarrowBridge.setGbufferListener(mainC);
+                }
+            }, "temp-promotion-reattach");
+
+            check(MarrowBridge.isGbufferDrawDetachPending(), "2a null+reattach mainC did not cancel mainA detach");
+            check(MarrowBridge.gbufferDrawListener == mainA, "2a mainA remains pinned until onAfterDraw");
+
+            MarrowBridge.onAfterDraw();
+            checkEq(1, mainCounts[1], "2a mainA cleaned up once");
+            checkEq(0, mainCounts[3], "2a mainC did not receive mainA onAfterDraw");
+            check(MarrowBridge.gbufferDrawListener == null, "2a temporary draw slot cleared");
+            check(!MarrowBridge.isGbufferDrawDetachPending(), "2a detach pending cleared");
+
+            MarrowBridge.gbufferInterceptActive = true;
+            MarrowBridge.onBeforeDraw();
+            checkEq(1, mainCounts[0], "2a mainA did not receive subsequent draw");
+            checkEq(1, mainCounts[2], "2a mainC handled subsequent draw");
+
+            // 2b. Re-attaching the same mainA after null clear still drops mainA from temporary draw slot.
+            MarrowBridge.setGbufferListener(mainA);
+            MarrowBridge.gbufferInterceptActive = true;
+            MarrowBridge.onBeforeDraw();
+            MarrowBridge.setGbufferListener(null);
+            MarrowBridge.setGbufferListener(mainA);
+            check(MarrowBridge.isGbufferDrawDetachPending(), "2b temporary slot still detaches on same mainA");
+            MarrowBridge.onAfterDraw();
+            check(MarrowBridge.gbufferDrawListener == null, "2b temporary slot cleared after same mainA cleanup");
+            check(!MarrowBridge.isGbufferDrawDetachPending(), "2b detach pending cleared");
+
+            // 2c. Genuine draw hook owned by mainC still cancels detach on null+reattach of mainC.
+            MarrowBridge.GbufferListener genuineHook = new MarrowBridge.GbufferListener() {};
+            MarrowBridge.setGbufferListener(mainC);
+            MarrowBridge.setGbufferDrawListener(genuineHook);
+            MarrowBridge.setGbufferDrawSwapped(true);
+            MarrowBridge.setGbufferListener(null);
+            check(MarrowBridge.isGbufferDrawDetachPending(), "2c genuine hook detach pending");
+            MarrowBridge.setGbufferListener(mainC);
+            check(!MarrowBridge.isGbufferDrawDetachPending(), "2c genuine hook detach cancelled on mainC reattach");
+            MarrowBridge.onAfterDraw();
+            check(MarrowBridge.gbufferDrawListener == genuineHook, "2c genuine hook remained installed");
+
+            // 2d. Explicitly detached genuine draw hook is NOT re-armed by later null+reattach of mainC.
+            MarrowBridge.setGbufferDrawSwapped(true);
+            MarrowBridge.detachGbufferDrawListener(genuineHook);
+            MarrowBridge.setGbufferListener(null);
+            MarrowBridge.setGbufferListener(mainC);
+            check(MarrowBridge.isGbufferDrawDetachPending(), "2d explicitly detached hook stays pending");
+            MarrowBridge.onAfterDraw();
+            check(MarrowBridge.gbufferDrawListener == null, "2d explicitly detached hook cleared");
+            MarrowBridge.gbufferInterceptActive = false;
+            MarrowBridge.setGbufferListener(null);
+
+            // 3. Partial bindFramebufferInternal failure after GL binds still rolls back saved draw/read FBOs.
+            FakeGl gl3 = new FakeGl();
+            gl3.boundFbo = 1;
+            gl3.boundReadFbo = 2;
+            gl3.boundProgram = 11;
+            final ShaderGbufferBridge bridge3 = new ShaderGbufferBridge(gl3);
+            bridge3.configureFramebuffers(10, 0, 20, 1024);
+            bridge3.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+            bridge3.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 113);
+            bridge3.setStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 15);
+            final int[] syncThrowFbo = new int[] { -1 };
+            bridge3.setManagedGlStateSync(new ManagedGlStateSync() {
+                @Override
+                public void bindFramebuffer(int target, int framebuffer) {
+                    if (framebuffer == syncThrowFbo[0]) {
+                        syncThrowFbo[0] = -1;
+                        throw new RuntimeException("boom sync bindFramebuffer " + framebuffer);
+                    }
+                }
+
+                @Override
+                public void useProgram(int program) {
+                }
+
+                @Override
+                public void clearCachedProgramIfNeeded(int previousProgram, int newProgram) {
+                }
+            });
+            bridge3.setEnabled(true);
+
+            // Site 1: standalone beginRenderLevel + first beginStage.
+            bridge3.beginRenderLevel();
+            syncThrowFbo[0] = 10;
+            boolean threw3a = false;
+            try {
+                bridge3.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            } catch (RuntimeException expected) {
+                threw3a = true;
+            }
+            check(threw3a, "3a sync bindFramebuffer exception propagated");
+            checkEq(1, gl3.boundFbo, "3a partial standalone bind rolled back draw FBO 1");
+            checkEq(2, gl3.boundReadFbo, "3a partial standalone bind rolled back read FBO 2");
+            check(!bridge3.isRenderLevelFboLocked(), "3a renderLevel lock remained inactive");
+            checkEq(ShaderGbufferBridge.STAGE_NONE, bridge3.getCurrentStage(), "3a stage rolled back to NONE");
+            bridge3.endRenderLevel();
+            checkEq(1, gl3.boundFbo, "3a endRenderLevel kept draw FBO 1");
+            checkEq(2, gl3.boundReadFbo, "3a endRenderLevel kept read FBO 2");
+
+            // Site 2: second stage FBO bind inside draw-scoped beginFrame.
+            bridge3.setDrawScopedSwap(true);
+            bridge3.beginFrame();
+            checkEq(1, gl3.boundFbo, "3b draw-scoped beginFrame restored draw FBO 1");
+            checkEq(2, gl3.boundReadFbo, "3b draw-scoped beginFrame restored read FBO 2");
+            syncThrowFbo[0] = 15;
+            boolean threw3b = false;
+            try {
+                bridge3.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+            } catch (RuntimeException expected) {
+                threw3b = true;
+            }
+            check(threw3b, "3b sync stage FBO bind exception propagated");
+            checkEq(1, gl3.boundFbo, "3b partial stage FBO bind rolled back draw FBO 1");
+            checkEq(2, gl3.boundReadFbo, "3b partial stage FBO bind rolled back read FBO 2");
+            bridge3.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+            checkEq(15, gl3.boundFbo, "3b retry bound stage FBO 15");
+            bridge3.endStage();
+            checkEq(1, gl3.boundFbo, "3b endStage restored draw FBO 1");
+            checkEq(2, gl3.boundReadFbo, "3b endStage restored read FBO 2");
+            bridge3.endFrame();
+
+            // 4. Failed stage transition sharing the same bound GL program reapplies previous renderStage.
+            final RuntimeException[] nextDrawBufErr = new RuntimeException[1];
+            final Throwable[] nextUniformRestoreErr = new Throwable[1];
+            final int[] uniformErrValue = new int[] { -1 };
+            FakeExtendedGl gl4 = new FakeExtendedGl() {
+                @Override
+                public void drawBuffers(int[] buffers) {
+                    if (nextDrawBufErr[0] != null) {
+                        RuntimeException err = nextDrawBufErr[0];
+                        nextDrawBufErr[0] = null;
+                        throw err;
+                    }
+                    super.drawBuffers(buffers);
+                }
+
+                @Override
+                public void uniform1i(int location, int value) {
+                    if (location == 44 && value == uniformErrValue[0] && nextUniformRestoreErr[0] != null) {
+                        Throwable err = nextUniformRestoreErr[0];
+                        nextUniformRestoreErr[0] = null;
+                        uniformErrValue[0] = -1;
+                        if (err instanceof Error) {
+                            throw (Error) err;
+                        }
+                        throw (RuntimeException) err;
+                    }
+                    super.uniform1i(location, value);
+                }
+            };
+            gl4.setUniformLocation(104, "renderStage", 44);
+            ShaderGbufferBridge bridge4 = new ShaderGbufferBridge(gl4);
+            bridge4.setDrawScopedSwap(false);
+            bridge4.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+            bridge4.setStageDrawBuffers(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK,
+                    new int[] { ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 });
+            bridge4.setEnabled(true);
+            bridge4.beginFrame();
+
+            // 4a. Override 10 restored to GL and slot cache when BLOCK (fallback 104) throws on drawBuffers.
+            bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            bridge4.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT);
+            checkEq(10, gl4.intUploads.get(Integer.valueOf(44)).intValue(), "4a TERRAIN override 10 uploaded");
+            nextDrawBufErr[0] = new RuntimeException("boom block drawBuffers");
+            boolean threw4a = false;
+            try {
+                bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK);
+            } catch (RuntimeException expected) {
+                threw4a = true;
+            }
+            check(threw4a, "4a drawBuffers exception propagated");
+            checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, bridge4.getCurrentStage(), "4a stage stayed TERRAIN");
+            checkEq(10, bridge4.getRenderStageOverride(), "4a override stayed 10");
+            checkEq(10, gl4.intUploads.get(Integer.valueOf(44)).intValue(),
+                    "4a GL uniform restored to 10 before next program bind");
+            int uploadsAfter4a = gl4.intUploadCount;
+            bridge4.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT);
+            checkEq(uploadsAfter4a, gl4.intUploadCount, "4a redundant override 10 skipped");
+            bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK);
+            checkEq(12, gl4.intUploads.get(Integer.valueOf(44)).intValue(), "4a retry BLOCK uploaded 12");
+            bridge4.endStage();
+
+            // 4b. Distinct restoration failure attached as suppressed; primary exception preserved.
+            bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            bridge4.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT);
+            RuntimeException primary4b = new RuntimeException("4b primary");
+            RuntimeException restore4b = new RuntimeException("4b restore");
+            nextDrawBufErr[0] = primary4b;
+            nextUniformRestoreErr[0] = restore4b;
+            uniformErrValue[0] = 10;
+            Throwable caught4b = null;
+            try {
+                bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK);
+            } catch (Throwable t) {
+                caught4b = t;
+            }
+            check(caught4b == primary4b, "4b primary exception preserved");
+            checkEq(1, caught4b.getSuppressed().length, "4b suppressed count 1");
+            check(caught4b.getSuppressed()[0] == restore4b, "4b restore failure suppressed");
+            bridge4.clearRenderStageOverride();
+            checkEq(8, gl4.intUploads.get(Integer.valueOf(44)).intValue(), "4b cache stayed unpoisoned (8 uploaded)");
+            bridge4.endStage();
+
+            // 4c. Identical restoration exception instance is not self-suppressed.
+            bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            bridge4.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT);
+            RuntimeException same4c = new RuntimeException("4c same");
+            nextDrawBufErr[0] = same4c;
+            nextUniformRestoreErr[0] = same4c;
+            uniformErrValue[0] = 10;
+            Throwable caught4c = null;
+            try {
+                bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK);
+            } catch (Throwable t) {
+                caught4c = t;
+            }
+            check(caught4c == same4c, "4c same primary exception preserved");
+            checkEq(0, caught4c.getSuppressed().length, "4c identical exception not self-suppressed");
+            bridge4.endStage();
+
+            // 4d. VirtualMachineError from renderStage restoration is rethrown immediately.
+            bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            bridge4.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT);
+            VirtualMachineError vme4d = new VirtualMachineError("4d vme") {
+                private static final long serialVersionUID = 1L;
+            };
+            nextDrawBufErr[0] = new RuntimeException("4d primary");
+            nextUniformRestoreErr[0] = vme4d;
+            uniformErrValue[0] = 10;
+            Throwable caught4d = null;
+            try {
+                bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK);
+            } catch (Throwable t) {
+                caught4d = t;
+            }
+            check(caught4d == vme4d, "4d VirtualMachineError rethrown");
+            bridge4.endStage();
+            bridge4.endFrame();
+
+            // 4e. Shared-program rollback restores layerRenderStage (cutout_mipped 9).
+            bridge4.beginFrame();
+            bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN,
+                    ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED);
+            checkEq(9, gl4.intUploads.get(Integer.valueOf(44)).intValue(), "4e layer 9 uploaded");
+            nextDrawBufErr[0] = new RuntimeException("4e block fail");
+            boolean threw4e = false;
+            try {
+                bridge4.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK,
+                        ShaderGbufferBridge.MC_RENDER_STAGE_BLOCK_ENTITIES);
+            } catch (RuntimeException expected) {
+                threw4e = true;
+            }
+            check(threw4e, "4e drawBuffers exception propagated");
+            checkEq(9, bridge4.getLayerRenderStage(), "4e layerRenderStage restored to 9");
+            checkEq(9, gl4.intUploads.get(Integer.valueOf(44)).intValue(), "4e GL uniform restored to 9");
+            bridge4.endStage();
+            bridge4.endFrame();
+
+            // 5. Bridge-side renderStageForRenderType, beginStage(stage, layerRenderStage),
+            //    setLayerRenderStage, override precedence, exit clears, and onRenderType.
+            checkEq(9, ShaderGbufferBridge.renderStageForRenderType(
+                    "cutout_mipped", ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "5 cutout_mipped -> 9");
+            checkEq(9, ShaderGbufferBridge.renderStageForRenderType(
+                    "  minecraft:shaders/core/rendertype_cutout_mipped  ",
+                    ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "5 full path cutout_mipped -> 9");
+            checkEq(9, ShaderGbufferBridge.renderStageForRenderType(
+                    "gbuffers_terrain_cutout_mip", ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN),
+                    "5 gbuffers_terrain_cutout_mip -> 9");
+            checkEq(10, ShaderGbufferBridge.renderStageForRenderType(
+                    "cutout", ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "5 cutout -> 10");
+            checkEq(10, ShaderGbufferBridge.renderStageForRenderType(
+                    "RenderType[cutout:composite(foo)]", ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN),
+                    "5 RenderType cutout -> 10");
+            checkEq(10, ShaderGbufferBridge.renderStageForRenderType(
+                    "cutout_terrain", ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "5 cutout_terrain -> 10");
+            checkEq(10, ShaderGbufferBridge.renderStageForRenderType(
+                    "shadow_cutout", ShaderGbufferBridge.STAGE_SHADOW_CUTOUT), "5 shadow_cutout -> 10");
+            checkEq(18, ShaderGbufferBridge.renderStageForRenderType(
+                    "tripwire", ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "5 tripwire -> 18");
+            checkEq(18, ShaderGbufferBridge.renderStageForRenderType(
+                    "minecraft:pipeline/tripwire_terrain", ShaderGbufferBridge.STAGE_GBUFFERS_WATER),
+                    "5 tripwire_terrain -> 18");
+            checkEq(8, ShaderGbufferBridge.renderStageForRenderType(
+                    "solid", ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "5 solid -> 8");
+            checkEq(8, ShaderGbufferBridge.renderStageForRenderType(
+                    "OPAQUE", ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "5 OPAQUE -> 8");
+            checkEq(17, ShaderGbufferBridge.renderStageForRenderType(
+                    "translucent", ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "5 translucent -> 17");
+            checkEq(13, ShaderGbufferBridge.renderStageForRenderType(
+                    "crumbling", ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK), "5 crumbling -> 13");
+            checkEq(6, ShaderGbufferBridge.renderStageForRenderType(
+                    "stars", ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), "5 stars -> 6");
+            checkEq(2, ShaderGbufferBridge.renderStageForRenderType(
+                    "sunrise_sunset", ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), "5 sunrise_sunset -> 2");
+            checkEq(7, ShaderGbufferBridge.renderStageForRenderType(
+                    "dark_sky", ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), "5 dark_sky -> 7");
+            checkEq(4, ShaderGbufferBridge.renderStageForRenderType(
+                    "sun", ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED), "5 sun -> 4");
+            checkEq(5, ShaderGbufferBridge.renderStageForRenderType(
+                    "moon", ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED), "5 moon -> 5");
+            checkEq(22, ShaderGbufferBridge.renderStageForRenderType(
+                    "world_border", ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED), "5 world_border -> 22");
+            checkEq(14, ShaderGbufferBridge.renderStageForRenderType(
+                    "outline", ShaderGbufferBridge.STAGE_GBUFFERS_BASIC), "5 outline -> 14");
+            checkEq(15, ShaderGbufferBridge.renderStageForRenderType(
+                    "debug_filled_box", ShaderGbufferBridge.STAGE_GBUFFERS_BASIC), "5 debug_filled_box -> 15");
+            checkEq(16, ShaderGbufferBridge.renderStageForRenderType(
+                    "hand", ShaderGbufferBridge.STAGE_GBUFFERS_HAND), "5 hand -> 16");
+            checkEq(23, ShaderGbufferBridge.renderStageForRenderType(
+                    "hand_water", ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER), "5 hand_water -> 23");
+            checkEq(11, ShaderGbufferBridge.renderStageForRenderType(
+                    "entity_cutout", ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES),
+                    "5 entity_cutout uses entity fallback 11");
+            checkEq(12, ShaderGbufferBridge.renderStageForRenderType(
+                    "unknown_layer", ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK), "5 unknown uses fallback 12");
+            checkEq(8, ShaderGbufferBridge.renderStageForRenderType(
+                    null, ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "5 null uses fallback 8");
+            checkEq(0, ShaderGbufferBridge.renderStageForRenderType(
+                    "   ", ShaderGbufferBridge.STAGE_NONE), "5 blank + NONE -> 0");
+
+            FakeExtendedGl gl5 = new FakeExtendedGl();
+            gl5.setUniformLocation(104, "renderStage", 44);
+            gl5.setUniformLocation(113, "renderStage", 47);
+            final ShaderGbufferBridge bridge5 = new ShaderGbufferBridge(gl5);
+            bridge5.setDrawScopedSwap(false);
+            bridge5.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+            bridge5.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 113);
+            bridge5.setEnabled(true);
+
+            expectIllegalArg(() -> bridge5.setLayerRenderStage(-2), "5 layer -2 rejected");
+            expectIllegalArg(() -> bridge5.setLayerRenderStage(24), "5 layer 24 rejected");
+            expectIllegalArg(() -> bridge5.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, -2),
+                    "5 beginStage layer -2 rejected");
+            expectIllegalArg(() -> bridge5.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 24),
+                    "5 beginStage layer 24 rejected");
+
+            // beginFrame clears pre-frame layerRenderStage.
+            bridge5.setLayerRenderStage(9);
+            checkEq(9, bridge5.getLayerRenderStage(), "5 pre-frame layer stored");
+            bridge5.beginFrame();
+            checkEq(-1, bridge5.getLayerRenderStage(), "5 beginFrame cleared layerRenderStage");
+
+            // beginRenderType carries cutout_mipped=9, cutout=10, tripwire=18.
+            bridge5.beginRenderType("cutout_mipped");
+            checkEq(9, bridge5.getLayerRenderStage(), "5 beginRenderType cutout_mipped layer 9");
+            checkEq(9, bridge5.getEffectiveRenderStage(), "5 beginRenderType cutout_mipped effective 9");
+            checkEq(9, gl5.intUploads.get(Integer.valueOf(44)).intValue(), "5 uploaded 9");
+            bridge5.endStage();
+            checkEq(-1, bridge5.getLayerRenderStage(), "5 endStage cleared layerRenderStage");
+
+            bridge5.beginRenderType("cutout");
+            checkEq(10, gl5.intUploads.get(Integer.valueOf(44)).intValue(), "5 beginRenderType cutout uploaded 10");
+            bridge5.beginRenderType("tripwire");
+            checkEq(18, gl5.intUploads.get(Integer.valueOf(47)).intValue(), "5 beginRenderType tripwire uploaded 18");
+            bridge5.endStage();
+
+            // 1-arg beginStage after 2-arg beginStage resets stale layerRenderStage to default.
+            bridge5.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 9);
+            checkEq(9, gl5.intUploads.get(Integer.valueOf(44)).intValue(), "5 2-arg uploaded 9");
+            bridge5.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            checkEq(-1, bridge5.getLayerRenderStage(), "5 1-arg cleared prior layerRenderStage");
+            checkEq(8, gl5.intUploads.get(Integer.valueOf(44)).intValue(), "5 1-arg uploaded default 8");
+            bridge5.endStage();
+
+            // Explicit setRenderStageOverride takes precedence over layerRenderStage; clearing reverts to layer.
+            bridge5.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_DESTROY);
+            bridge5.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN,
+                    ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED);
+            checkEq(13, bridge5.getEffectiveRenderStage(), "5 pre-stage override beats layer");
+            checkEq(13, gl5.intUploads.get(Integer.valueOf(44)).intValue(), "5 uploaded override 13");
+            bridge5.setLayerRenderStage(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT);
+            checkEq(13, bridge5.getEffectiveRenderStage(), "5 override still beats updated layer");
+            bridge5.clearRenderStageOverride();
+            checkEq(10, bridge5.getEffectiveRenderStage(), "5 clearing override reveals layer 10");
+            checkEq(10, gl5.intUploads.get(Integer.valueOf(44)).intValue(), "5 uploaded revealed layer 10");
+
+            // endFrame clears layerRenderStage (both in-frame and outside-frame).
+            bridge5.endFrame();
+            checkEq(-1, bridge5.getLayerRenderStage(), "5 endFrame cleared layerRenderStage");
+            bridge5.setLayerRenderStage(18);
+            bridge5.endFrame();
+            checkEq(-1, bridge5.getLayerRenderStage(), "5 out-of-frame endFrame cleared layerRenderStage");
+
+            // MarrowBridge.onRenderType routes through BridgeHook, ignores unknown names and pending detach.
+            MarrowBridge.setGbufferListener(adapter);
+            bridge5.beginFrame();
+            MarrowBridge.onRenderType("cutout_mipped", true);
+            checkEq(9, bridge5.getLayerRenderStage(), "5 onRenderType set pre-stage layer 9");
+            bridge5.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            checkEq(9, gl5.intUploads.get(Integer.valueOf(44)).intValue(), "5 pre-stage onRenderType uploaded 9");
+            MarrowBridge.onRenderType("gui", true);
+            checkEq(9, bridge5.getLayerRenderStage(), "5 onRenderType ignored unknown/gui");
+            MarrowBridge.onRenderType("cutout_mipped", false);
+            checkEq(-1, bridge5.getLayerRenderStage(), "5 onRenderType exit cleared layer");
+            checkEq(8, gl5.intUploads.get(Integer.valueOf(44)).intValue(), "5 onRenderType exit restored default 8");
+            MarrowBridge.setGbufferDrawSwapped(true);
+            MarrowBridge.setGbufferListener(null);
+            MarrowBridge.onRenderType("cutout", true);
+            checkEq(-1, bridge5.getLayerRenderStage(), "5 onRenderType ignored while detach pending");
+            MarrowBridge.setGbufferDrawSwapped(false);
+            bridge5.endStage();
+            bridge5.endFrame();
+            bridge5.setEnabled(false);
+        } finally {
+            MarrowBridge.gbufferDrawSwapped = false;
+            MarrowBridge.setGbufferRenderLevelState(null, false, false);
+            MarrowBridge.gbufferInterceptActive = false;
+            MarrowBridge.setGbufferDrawListener(null);
+            MarrowBridge.setGbufferListener(null);
+            MarrowBridge.setGbufferListener(prevListener);
+            MarrowBridge.setGbufferDrawListener(prevDrawListener);
+            MarrowBridge.gbufferDrawSwapped = prevDrawSwapped;
+            MarrowBridge.setGbufferRenderLevelState(null, prevRlPending, prevFboLock);
+            MarrowBridge.gbufferInterceptActive = prevIntercept;
             MarrowBridge.resetErrorsForTest();
         }
     }

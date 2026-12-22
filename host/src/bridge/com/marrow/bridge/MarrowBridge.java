@@ -61,6 +61,8 @@ public final class MarrowBridge {
     public static volatile boolean gbufferFboLockActive = false;
     private static final Object GBUFFER_LISTENER_LOCK = new Object();
     private static volatile boolean gbufferDrawDetachPending = false;
+    private static volatile boolean gbufferRenderLevelPending = false;
+    private static boolean gbufferDrawListenerTemporary = false;
     private static GbufferListener gbufferPendingDrawListener;
     private static GbufferListener gbufferDeferredDrawOwner;
     private static GbufferListener gbufferActiveDrawOwner;
@@ -358,6 +360,9 @@ public final class MarrowBridge {
 
         /** Sets or clears ({@code -1}) the active {@code MC_RENDER_STAGE_*} override. */
         default void onRenderStage(int mcRenderStage) {}
+
+        /** Sets or clears the layer-derived {@code MC_RENDER_STAGE_*} for a render type. */
+        default void onRenderType(Object renderTypeOrName, boolean enter) {}
     }
 
     private MarrowBridge() {}
@@ -387,6 +392,7 @@ public final class MarrowBridge {
     private static boolean isGbufferCleanupPendingLocked() {
         return gbufferDrawSwapped
             || gbufferFboLockActive
+            || gbufferRenderLevelPending
             || gbufferDrawEnterDepth > 0
             || gbufferRenderLevelEnterDepth > 0;
     }
@@ -409,6 +415,7 @@ public final class MarrowBridge {
             return;
         }
         gbufferDrawListener = gbufferPendingDrawListener;
+        gbufferDrawListenerTemporary = false;
         gbufferPendingDrawListener = null;
         gbufferDeferredDrawOwner = null;
         gbufferActiveDrawOwner = null;
@@ -416,9 +423,31 @@ public final class MarrowBridge {
         gbufferDrawDetachPending = false;
     }
 
+    private static void setGbufferRenderLevelStateLocked(boolean pending, boolean locked) {
+        gbufferRenderLevelPending = pending;
+        gbufferFboLockActive = locked;
+        if (pending || locked) {
+            if (gbufferActiveRenderLevelOwner == null && gbufferRenderLevelEnterDepth == 0) {
+                gbufferActiveRenderLevelOwner = gbufferDrawListener != null ? gbufferDrawListener : gbufferListener;
+            }
+        } else {
+            if (gbufferRenderLevelEnterDepth == 0) {
+                gbufferActiveRenderLevelOwner = null;
+            }
+            if (gbufferDrawDetachPending) {
+                finishPendingGbufferDetachLocked(null);
+            }
+        }
+    }
+
     /** Returns {@code true} while a draw-listener detach or replacement waits for active render cleanup. */
     public static boolean isGbufferDrawDetachPending() {
         return gbufferDrawDetachPending;
+    }
+
+    /** Returns {@code true} while a listener holds a pending render-level lock awaiting activation or cleanup. */
+    public static boolean isGbufferRenderLevelPending() {
+        return gbufferRenderLevelPending;
     }
 
     /** Updates {@link #gbufferDrawSwapped} and completes any deferred listener detach once idle. */
@@ -446,18 +475,105 @@ public final class MarrowBridge {
         if (gbufferFboLockActive == locked && (locked || !gbufferDrawDetachPending)) {
             return;
         }
-        if (locked) {
-            gbufferFboLockActive = true;
+        synchronized (GBUFFER_LISTENER_LOCK) {
+            setGbufferRenderLevelStateLocked(gbufferRenderLevelPending, locked);
+        }
+    }
+
+    /** Updates pending render-level cleanup tracking and completes any deferred listener detach once idle. */
+    public static void setGbufferRenderLevelPending(boolean pending) {
+        if (gbufferRenderLevelPending == pending && (pending || !gbufferDrawDetachPending)) {
             return;
         }
         synchronized (GBUFFER_LISTENER_LOCK) {
-            gbufferFboLockActive = false;
-            if (gbufferRenderLevelEnterDepth == 0) {
-                gbufferActiveRenderLevelOwner = null;
+            setGbufferRenderLevelStateLocked(pending, gbufferFboLockActive);
+        }
+    }
+
+    /**
+     * Atomically updates pending and active render-level lock tracking without introducing an idle
+     * window between states. When {@code owner} is non-null, setting either flag requires
+     * {@code owner} to match the current render-level or draw owner, and clearing ignores calls
+     * from a different active owner.
+     */
+    public static void setGbufferRenderLevelState(GbufferListener owner, boolean pending, boolean locked) {
+        if (owner == null && gbufferRenderLevelPending == pending && gbufferFboLockActive == locked
+                && (pending || locked || !gbufferDrawDetachPending)) {
+            return;
+        }
+        synchronized (GBUFFER_LISTENER_LOCK) {
+            if (owner != null) {
+                GbufferListener currentOwner = gbufferActiveRenderLevelOwner != null
+                    ? gbufferActiveRenderLevelOwner
+                    : gbufferDrawListener;
+                if (pending || locked) {
+                    if (currentOwner != owner) {
+                        return;
+                    }
+                } else if (currentOwner != null && currentOwner != owner) {
+                    return;
+                }
             }
-            if (gbufferDrawDetachPending) {
-                finishPendingGbufferDetachLocked(null);
+            setGbufferRenderLevelStateLocked(pending, locked);
+        }
+    }
+
+    /**
+     * Atomically attaches {@code listener} when a main listener is present (without cancelling a
+     * queued replacement or pending detach) and marks render-level cleanup as pending when owned.
+     */
+    public static void attachAndMarkGbufferRenderLevelPending(GbufferListener listener) {
+        if (listener == null) {
+            return;
+        }
+        synchronized (GBUFFER_LISTENER_LOCK) {
+            if (gbufferListener == null) {
+                return;
             }
+            if (gbufferDrawListener != listener
+                    && !(gbufferDrawDetachPending
+                        && gbufferPendingDrawListener != null
+                        && gbufferPendingDrawListener != listener)) {
+                setGbufferDrawListenerLocked(listener);
+            }
+            GbufferListener currentOwner = gbufferActiveRenderLevelOwner != null
+                ? gbufferActiveRenderLevelOwner
+                : gbufferDrawListener;
+            if (currentOwner == listener
+                    || (gbufferRenderLevelEnterDepth > 0 && gbufferPendingDrawListener == listener)) {
+                gbufferRenderLevelPending = true;
+                if (gbufferActiveRenderLevelOwner == null && currentOwner != null) {
+                    gbufferActiveRenderLevelOwner = currentOwner;
+                }
+            }
+        }
+    }
+
+    /**
+     * Attaches {@code listener} as the draw-scoped {@link GbufferListener} when a main listener is
+     * present, without cancelling a queued replacement. When {@code cancelPendingDetach} is
+     * {@code false}, a pending detach for {@code listener} itself is also preserved.
+     */
+    public static void attachGbufferDrawListenerIfUnreplaced(
+            GbufferListener listener,
+            boolean cancelPendingDetach) {
+        if (listener == null) {
+            return;
+        }
+        synchronized (GBUFFER_LISTENER_LOCK) {
+            if (gbufferListener == null) {
+                return;
+            }
+            if (gbufferDrawDetachPending
+                    && gbufferPendingDrawListener != null
+                    && gbufferPendingDrawListener != listener) {
+                return;
+            }
+            if (gbufferDrawListener == listener
+                    && (!gbufferDrawDetachPending || !cancelPendingDetach || gbufferDrawListenerTemporary)) {
+                return;
+            }
+            setGbufferDrawListenerLocked(listener);
         }
     }
 
@@ -475,12 +591,13 @@ public final class MarrowBridge {
                             : (gbufferActiveRenderLevelOwner != null ? gbufferActiveRenderLevelOwner : prevMain);
                         if (pinned != null) {
                             gbufferDrawListener = pinned;
+                            gbufferDrawListenerTemporary = true;
                         }
                     }
                     if (gbufferDrawListener != null) {
-                        if (!gbufferDrawDetachPending && prevMain != null) {
-                            gbufferDeferredDrawOwner = prevMain;
-                        } else if (prevMain != null && gbufferDeferredDrawOwner == null && gbufferPendingDrawListener == null) {
+                        if (gbufferDrawListenerTemporary) {
+                            gbufferDeferredDrawOwner = null;
+                        } else if (!gbufferDrawDetachPending && prevMain != null) {
                             gbufferDeferredDrawOwner = prevMain;
                         }
                         gbufferPendingDrawListener = null;
@@ -488,6 +605,8 @@ public final class MarrowBridge {
                     } else {
                         gbufferDrawSwapped = false;
                         gbufferFboLockActive = false;
+                        gbufferRenderLevelPending = false;
+                        gbufferDrawListenerTemporary = false;
                         gbufferActiveDrawOwner = null;
                         gbufferActiveRenderLevelOwner = null;
                         gbufferPendingDrawListener = null;
@@ -496,6 +615,7 @@ public final class MarrowBridge {
                     }
                 } else {
                     gbufferDrawListener = null;
+                    gbufferDrawListenerTemporary = false;
                     gbufferActiveDrawOwner = null;
                     gbufferActiveRenderLevelOwner = null;
                     gbufferPendingDrawListener = null;
@@ -512,6 +632,7 @@ public final class MarrowBridge {
                     : (gbufferActiveRenderLevelOwner != null ? gbufferActiveRenderLevelOwner : prevMain);
                 if (active != null && active != listener) {
                     gbufferDrawListener = active;
+                    gbufferDrawListenerTemporary = true;
                     gbufferPendingDrawListener = null;
                     gbufferDeferredDrawOwner = null;
                     gbufferDrawDetachPending = true;
@@ -519,22 +640,23 @@ public final class MarrowBridge {
                 }
             }
             if (gbufferDrawDetachPending) {
+                boolean canCancelDetach = !gbufferDrawListenerTemporary
+                    && gbufferDeferredDrawOwner == listener
+                    && gbufferPendingDrawListener == null
+                    && gbufferDrawListener != listener;
                 if (!isGbufferCleanupPendingLocked()) {
-                    if (gbufferDeferredDrawOwner == listener
-                            && gbufferPendingDrawListener == null
-                            && gbufferDrawListener != listener) {
+                    if (canCancelDetach) {
                         gbufferDrawDetachPending = false;
                         gbufferDeferredDrawOwner = null;
                     } else {
                         finishPendingGbufferDetachLocked(null);
                     }
-                } else if (gbufferDeferredDrawOwner == listener && gbufferPendingDrawListener == null) {
-                    if (gbufferDrawListener != listener) {
-                        gbufferDrawDetachPending = false;
-                        gbufferDeferredDrawOwner = null;
-                    } else {
-                        gbufferDeferredDrawOwner = null;
-                    }
+                } else if (canCancelDetach) {
+                    gbufferDrawDetachPending = false;
+                    gbufferDeferredDrawOwner = null;
+                } else if (gbufferDrawListenerTemporary
+                        || (gbufferDeferredDrawOwner == listener && gbufferPendingDrawListener == null)) {
+                    gbufferDeferredDrawOwner = null;
                 }
             }
         }
@@ -543,53 +665,62 @@ public final class MarrowBridge {
     /** Installs or clears the optional draw-scoped {@link GbufferListener}. */
     public static void setGbufferDrawListener(GbufferListener listener) {
         synchronized (GBUFFER_LISTENER_LOCK) {
-            if (listener == null) {
-                if (isGbufferCleanupPendingLocked()) {
-                    if (gbufferDrawListener != null) {
-                        gbufferDrawDetachPending = true;
-                        gbufferPendingDrawListener = null;
-                        gbufferDeferredDrawOwner = null;
-                    } else if (activeGbufferCleanupOwnerLocked() != null) {
-                        gbufferPendingDrawListener = null;
-                    } else {
-                        gbufferDrawSwapped = false;
-                        gbufferFboLockActive = false;
-                        gbufferActiveDrawOwner = null;
-                        gbufferActiveRenderLevelOwner = null;
-                        gbufferPendingDrawListener = null;
-                        gbufferDeferredDrawOwner = null;
-                        gbufferDrawDetachPending = false;
-                    }
+            setGbufferDrawListenerLocked(listener);
+        }
+    }
+
+    private static void setGbufferDrawListenerLocked(GbufferListener listener) {
+        if (listener == null) {
+            if (isGbufferCleanupPendingLocked()) {
+                if (gbufferDrawListener != null) {
+                    gbufferDrawDetachPending = true;
+                    gbufferPendingDrawListener = null;
+                    gbufferDeferredDrawOwner = null;
+                } else if (activeGbufferCleanupOwnerLocked() != null) {
+                    gbufferPendingDrawListener = null;
                 } else {
-                    gbufferDrawListener = null;
+                    gbufferDrawSwapped = false;
+                    gbufferFboLockActive = false;
+                    gbufferRenderLevelPending = false;
+                    gbufferDrawListenerTemporary = false;
                     gbufferActiveDrawOwner = null;
                     gbufferActiveRenderLevelOwner = null;
                     gbufferPendingDrawListener = null;
                     gbufferDeferredDrawOwner = null;
                     gbufferDrawDetachPending = false;
                 }
-                return;
-            }
-            if (isGbufferCleanupPendingLocked()) {
-                GbufferListener active = activeGbufferCleanupOwnerLocked();
-                if (active != null && active != listener) {
-                    if (gbufferDrawListener == null) {
-                        gbufferDrawListener = active;
-                    }
-                    gbufferDrawDetachPending = true;
-                    gbufferPendingDrawListener = listener;
-                    gbufferDeferredDrawOwner = null;
-                    return;
-                }
             } else {
+                gbufferDrawListener = null;
+                gbufferDrawListenerTemporary = false;
                 gbufferActiveDrawOwner = null;
                 gbufferActiveRenderLevelOwner = null;
+                gbufferPendingDrawListener = null;
+                gbufferDeferredDrawOwner = null;
+                gbufferDrawDetachPending = false;
             }
-            gbufferDrawListener = listener;
-            gbufferPendingDrawListener = null;
-            gbufferDeferredDrawOwner = null;
-            gbufferDrawDetachPending = false;
+            return;
         }
+        if (isGbufferCleanupPendingLocked()) {
+            GbufferListener active = activeGbufferCleanupOwnerLocked();
+            if (active != null && active != listener) {
+                if (gbufferDrawListener == null) {
+                    gbufferDrawListener = active;
+                    gbufferDrawListenerTemporary = true;
+                }
+                gbufferDrawDetachPending = true;
+                gbufferPendingDrawListener = listener;
+                gbufferDeferredDrawOwner = null;
+                return;
+            }
+        } else {
+            gbufferActiveDrawOwner = null;
+            gbufferActiveRenderLevelOwner = null;
+        }
+        gbufferDrawListener = listener;
+        gbufferDrawListenerTemporary = false;
+        gbufferPendingDrawListener = null;
+        gbufferDeferredDrawOwner = null;
+        gbufferDrawDetachPending = false;
     }
 
     /** Detaches {@code listener} if it is the current or queued draw-scoped {@link GbufferListener}. */
@@ -607,6 +738,7 @@ public final class MarrowBridge {
                     gbufferDeferredDrawOwner = null;
                 } else {
                     gbufferDrawListener = null;
+                    gbufferDrawListenerTemporary = false;
                     gbufferActiveDrawOwner = null;
                     gbufferActiveRenderLevelOwner = null;
                     gbufferPendingDrawListener = null;
@@ -850,7 +982,7 @@ public final class MarrowBridge {
             if (l == null) {
                 return;
             }
-            if (gbufferRenderLevelEnterDepth == 0 && !gbufferFboLockActive) {
+            if (gbufferRenderLevelEnterDepth == 0 && !gbufferFboLockActive && !gbufferRenderLevelPending) {
                 gbufferActiveRenderLevelOwner = l;
             }
             gbufferRenderLevelEnterDepth++;
@@ -865,7 +997,7 @@ public final class MarrowBridge {
         } finally {
             synchronized (GBUFFER_LISTENER_LOCK) {
                 gbufferRenderLevelEnterDepth--;
-                if (gbufferRenderLevelEnterDepth == 0 && !gbufferFboLockActive) {
+                if (gbufferRenderLevelEnterDepth == 0 && !gbufferFboLockActive && !gbufferRenderLevelPending) {
                     gbufferActiveRenderLevelOwner = null;
                 }
                 if (gbufferDrawDetachPending) {
@@ -877,7 +1009,7 @@ public final class MarrowBridge {
 
     /** Bootstrap hook at {@code LevelRenderer.renderLevel} exit (before {@code onWorldPost}) to release FBO lock. */
     public static void onRenderLevelEnd() {
-        if (!gbufferFboLockActive && gbufferDrawListener == null && gbufferListener == null) {
+        if (!gbufferFboLockActive && !gbufferRenderLevelPending && gbufferDrawListener == null && gbufferListener == null) {
             return;
         }
         onRenderLevelEndSlow();
@@ -886,7 +1018,7 @@ public final class MarrowBridge {
     private static void onRenderLevelEndSlow() {
         final GbufferListener l;
         synchronized (GBUFFER_LISTENER_LOCK) {
-            if (gbufferDrawDetachPending && !gbufferFboLockActive) {
+            if (gbufferDrawDetachPending && !gbufferFboLockActive && !gbufferRenderLevelPending) {
                 if (gbufferRenderLevelEnterDepth == 0) {
                     gbufferActiveRenderLevelOwner = null;
                 }
@@ -898,6 +1030,7 @@ public final class MarrowBridge {
                 : (gbufferDrawListener != null ? gbufferDrawListener : gbufferListener);
             if (l == null) {
                 gbufferFboLockActive = false;
+                gbufferRenderLevelPending = false;
                 if (gbufferDrawDetachPending) {
                     finishPendingGbufferDetachLocked(null);
                 }
@@ -914,6 +1047,7 @@ public final class MarrowBridge {
         } finally {
             synchronized (GBUFFER_LISTENER_LOCK) {
                 gbufferFboLockActive = false;
+                gbufferRenderLevelPending = false;
                 if (gbufferRenderLevelEnterDepth == 0) {
                     gbufferActiveRenderLevelOwner = null;
                 }
@@ -1216,6 +1350,31 @@ public final class MarrowBridge {
             l.onRenderStage(mcRenderStage);
         } catch (Throwable t) {
             reportError("onRenderStage", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /**
+     * Bootstrap trampoline to publish or clear the layer-derived {@code MC_RENDER_STAGE_*} for a
+     * render type. Exits immediately when listener detach is pending or no listener is attached.
+     */
+    public static void onRenderType(Object renderTypeOrName, boolean enter) {
+        if (gbufferDrawDetachPending) {
+            return;
+        }
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            return;
+        }
+        try {
+            l.onRenderType(renderTypeOrName, enter);
+        } catch (Throwable t) {
+            reportError("onRenderType", t);
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
             }
