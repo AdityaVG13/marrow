@@ -776,7 +776,7 @@ async function runSingleVersion(ver: McVersion, opts: DriverOptions): Promise<Mc
   ];
 
   const tLaunch = performance.now();
-  const audioEnv: Record<string, string> = headless
+  const audioEnv: Record<string, string> = opts.headless
     ? process.env.MARROW_CAPTURE_AUDIO
       ? { ALSOFT_DRIVERS: "wave", ALSOFT_WAVE_OUT: process.env.MARROW_CAPTURE_AUDIO }
       : { ALSOFT_DRIVERS: "null" }

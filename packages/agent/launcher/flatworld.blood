@@ -1,0 +1,425 @@
+namespace launcher
+
+// Pure-Blood deterministic superflat test-arena generator backed by `marrow/nbt`.
+//
+// Produces byte-identical RFC 1952 gzip-compressed named NBT (`level.dat`) so
+// unmodified vanilla Minecraft 1.21.1 (`DataVersion = 3955`) and 26.1.2
+// (`DataVersion = 4790`) boot straight into a clean, seed-42 flat showcase world
+// via `--quickPlaySingleplayer <name>` without triggering `BackupConfirmScreen`.
+//
+// Starting at Minecraft `DataVersion = 4772` (26.1.x), `LevelStorageSource` moved
+// `WorldGenSettings`, `GameRules`, `weather`, and `world_clocks` out of `level.dat`
+// into separate gzipped `SavedData` files under `data/minecraft/`. Call
+// `build_arena_world_files` to emit the full version-appropriate save file set.
+
+/// Classic Anvil NBT storage format version written to `Data.version`.
+pub const LEVEL_NBT_VERSION: i32 = 19133i32
+
+/// Exact `world_version` (`DataVersion`) for vanilla Minecraft 1.21.1.
+pub const DATA_VERSION_1_21_1: i32 = 3955i32
+
+/// Exact `world_version` (`DataVersion`) for vanilla Minecraft 26.1.2.
+pub const DATA_VERSION_26_1_2: i32 = 4790i32
+
+/// First `DataVersion` where Minecraft stores worldgen, game rules, weather,
+/// and world clocks in split `data/minecraft/*.dat` saved-data files.
+pub const FILE_FIXER_DATA_VERSION: i32 = 4772i32
+
+/// Default deterministic world seed used by arena presets.
+pub const DEFAULT_ARENA_SEED: i64 = 42i64
+
+/// Default fixed daytime tick (noon) used by arena presets.
+pub const DEFAULT_ARENA_DAY_TIME: i64 = 6000i64
+
+/// Default clear-weather countdown in ticks written to arena worlds.
+pub const DEFAULT_CLEAR_WEATHER_TIME: i32 = 1_000_000i32
+
+priv const DEFAULT_ARENA_NAME: str = "marrow_arena"
+priv const DEFAULT_FLAT_BIOME: str = "minecraft:plains"
+priv const DEFAULT_DIFFICULTY: i8 = 2i8
+priv const GAME_TYPE_CREATIVE: i32 = 1i32
+priv const SPAWN_X_DEFAULT: i32 = 0i32
+priv const SPAWN_Y_DEFAULT: i32 = -60i32
+priv const SPAWN_Z_DEFAULT: i32 = 0i32
+
+priv const GZIP_ID1: u8 = 0x1Fu8
+priv const GZIP_ID2: u8 = 0x8Bu8
+priv const GZIP_METHOD_DEFLATE: u8 = 8u8
+priv const GZIP_OS_UNKNOWN: u8 = 0xFFu8
+
+/// Configuration for a deterministic superflat showcase test arena.
+pub struct ArenaConfig {
+    /// Display name stored in `Data.LevelName` (for example `"marrow_arena"`).
+    pub name: str,
+    /// Target vanilla Minecraft version string (for example `"1.21.1"` or `"26.1.2"`).
+    pub mc_version: str,
+    /// Exact target `world_version` written to `Data.DataVersion` and `Data.Version.Id`.
+    pub data_version: i32,
+    /// Deterministic 64-bit world generation seed (defaults to `42`).
+    pub seed: i64,
+    /// Initial time of day in ticks (for example `6000` for noon or `12250` for golden hour).
+    pub day_time: i64,
+    /// World spawn block X coordinate (defaults to `0`).
+    pub spawn_x: i32,
+    /// World spawn block Y coordinate (defaults to `-60`, directly atop `bedrock + 2 dirt + grass_block`).
+    pub spawn_y: i32,
+    /// World spawn block Z coordinate (defaults to `0`).
+    pub spawn_z: i32,
+    /// Numeric Minecraft game mode ID (`0` survival, `1` creative, `2` adventure, `3` spectator).
+    pub game_type: i32,
+    /// Whether operator commands are enabled (`Data.allowCommands`).
+    pub allow_commands: bool,
+    /// Namespaced biome ID for the superflat generator (defaults to `"minecraft:plains"`).
+    pub flat_biome: str,
+}
+
+/// One generated gzip-compressed NBT file inside a Minecraft singleplayer save folder.
+pub struct ArenaFile {
+    /// Forward-slash relative path inside `saves/<world_id>/` (for example `"level.dat"`).
+    pub rel_path: str,
+    /// Raw RFC 1952 gzip-compressed named NBT bytes.
+    pub bytes: Vec<u8>,
+}
+
+priv fn make_default_config(mc_version: str, data_version: i32) -> ArenaConfig {
+    ArenaConfig {
+        name: DEFAULT_ARENA_NAME,
+        mc_version: mc_version.clone(),
+        data_version: data_version,
+        seed: DEFAULT_ARENA_SEED,
+        day_time: DEFAULT_ARENA_DAY_TIME,
+        spawn_x: SPAWN_X_DEFAULT,
+        spawn_y: SPAWN_Y_DEFAULT,
+        spawn_z: SPAWN_Z_DEFAULT,
+        game_type: GAME_TYPE_CREATIVE,
+        allow_commands: true,
+        flat_biome: DEFAULT_FLAT_BIOME,
+    }
+}
+
+/// Returns the default deterministic arena configuration for vanilla Minecraft 1.21.1.
+pub fn ArenaConfig.default_1_21_1() -> ArenaConfig {
+    make_default_config("1.21.1", DATA_VERSION_1_21_1)
+}
+
+/// Returns the default deterministic arena configuration for vanilla Minecraft 26.1.2.
+pub fn ArenaConfig.default_26_1_2() -> ArenaConfig {
+    make_default_config("26.1.2", DATA_VERSION_26_1_2)
+}
+
+/// Returns `true` when `data_version` uses Minecraft's split `data/minecraft/*.dat` save layout.
+///
+/// Allocates zero heap memory.
+pub fn uses_split_saved_data(data_version: i32) -> bool {
+    data_version >= FILE_FIXER_DATA_VERSION
+}
+
+priv fn put_b(mut doc: nbt.NbtDoc, parent: u32, key: str, val: i8) {
+    let _: u32 = nbt.NbtDoc.put_byte(mut doc, parent, key, val)
+}
+
+priv fn put_i(mut doc: nbt.NbtDoc, parent: u32, key: str, val: i32) {
+    let _: u32 = nbt.NbtDoc.put_int(mut doc, parent, key, val)
+}
+
+priv fn put_l(mut doc: nbt.NbtDoc, parent: u32, key: str, val: i64) {
+    let _: u32 = nbt.NbtDoc.put_long(mut doc, parent, key, val)
+}
+
+priv fn put_f(mut doc: nbt.NbtDoc, parent: u32, key: str, val: f32) {
+    let _: u32 = nbt.NbtDoc.put_float(mut doc, parent, key, val)
+}
+
+priv fn put_s(mut doc: nbt.NbtDoc, parent: u32, key: str, val: str) {
+    let _: u32 = nbt.NbtDoc.put_string(mut doc, parent, key, val)
+}
+
+priv fn put_ia(mut doc: nbt.NbtDoc, parent: u32, key: str, val: [i32]) {
+    let _: u32 = nbt.NbtDoc.put_int_array(mut doc, parent, key, val)
+}
+
+priv fn put_c(mut doc: nbt.NbtDoc, parent: u32, key: str, child: u32) {
+    let _: bool = nbt.NbtDoc.put_child(mut doc, parent, key, child)
+}
+
+priv fn push_l(mut doc: nbt.NbtDoc, list: u32, child: u32) {
+    let _: bool = nbt.NbtDoc.list_push(mut doc, list, child)
+}
+
+priv fn new_compound_in(mut doc: nbt.NbtDoc, parent: u32, key: str) -> u32 {
+    let id: u32 = nbt.NbtDoc.new_compound(mut doc)
+    put_c(mut doc, parent, key, id)
+    id
+}
+
+priv fn new_single_str_list(mut doc: nbt.NbtDoc, item: str) -> u32 {
+    let list: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
+    let elem: u32 = nbt.NbtDoc.new_string(mut doc, item)
+    push_l(mut doc, list, elem)
+    list
+}
+
+priv fn push_flat_layer(mut doc: nbt.NbtDoc, layers: u32, block: str, height: i32) {
+    let entry: u32 = nbt.NbtDoc.new_compound(mut doc)
+    put_s(mut doc, entry, "block", block)
+    put_i(mut doc, entry, "height", height)
+    push_l(mut doc, layers, entry)
+}
+
+priv fn populate_world_gen_settings(
+    mut doc: nbt.NbtDoc,
+    wgs: u32,
+    seed: i64,
+    flat_biome: str,
+    use_structures_key: bool,
+) {
+    put_b(mut doc, wgs, "bonus_chest", 0i8)
+    put_l(mut doc, wgs, "seed", seed)
+    if use_structures_key {
+        put_b(mut doc, wgs, "generate_structures", 0i8)
+    } else {
+        put_b(mut doc, wgs, "generate_features", 0i8)
+    }
+
+    let dims: u32 = new_compound_in(mut doc, wgs, "dimensions")
+
+    // Overworld: classic flat (bedrock + 2 dirt + 1 grass_block), no structures/lakes/features.
+    let ow: u32 = new_compound_in(mut doc, dims, "minecraft:overworld")
+    put_s(mut doc, ow, "type", "minecraft:overworld")
+    let ow_gen: u32 = new_compound_in(mut doc, ow, "generator")
+    put_s(mut doc, ow_gen, "type", "minecraft:flat")
+    let ow_set: u32 = new_compound_in(mut doc, ow_gen, "settings")
+    put_s(mut doc, ow_set, "biome", flat_biome)
+    put_b(mut doc, ow_set, "features", 0i8)
+    put_b(mut doc, ow_set, "lakes", 0i8)
+    let layers: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_COMPOUND)
+    push_flat_layer(mut doc, layers, "minecraft:bedrock", 1i32)
+    push_flat_layer(mut doc, layers, "minecraft:dirt", 2i32)
+    push_flat_layer(mut doc, layers, "minecraft:grass_block", 1i32)
+    put_c(mut doc, ow_set, "layers", layers)
+    let overrides: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
+    put_c(mut doc, ow_set, "structure_overrides", overrides)
+
+    // Standard Nether and End stems keep `WorldDimensions` lifecycle strictly `stable`.
+    let nether: u32 = new_compound_in(mut doc, dims, "minecraft:the_nether")
+    put_s(mut doc, nether, "type", "minecraft:the_nether")
+    let n_gen: u32 = new_compound_in(mut doc, nether, "generator")
+    put_s(mut doc, n_gen, "type", "minecraft:noise")
+    put_s(mut doc, n_gen, "settings", "minecraft:nether")
+    let n_bs: u32 = new_compound_in(mut doc, n_gen, "biome_source")
+    put_s(mut doc, n_bs, "type", "minecraft:multi_noise")
+    put_s(mut doc, n_bs, "preset", "minecraft:nether")
+
+    let end_dim: u32 = new_compound_in(mut doc, dims, "minecraft:the_end")
+    put_s(mut doc, end_dim, "type", "minecraft:the_end")
+    let e_gen: u32 = new_compound_in(mut doc, end_dim, "generator")
+    put_s(mut doc, e_gen, "type", "minecraft:noise")
+    put_s(mut doc, e_gen, "settings", "minecraft:end")
+    let e_bs: u32 = new_compound_in(mut doc, e_gen, "biome_source")
+    put_s(mut doc, e_bs, "type", "minecraft:the_end")
+}
+
+priv fn populate_legacy_game_rules(mut doc: nbt.NbtDoc, rules: u32) {
+    put_s(mut doc, rules, "doDaylightCycle", "false")
+    put_s(mut doc, rules, "doWeatherCycle", "false")
+    put_s(mut doc, rules, "doMobSpawning", "false")
+    put_s(mut doc, rules, "keepInventory", "true")
+    put_s(mut doc, rules, "doFireTick", "false")
+    put_s(mut doc, rules, "doInsomnia", "false")
+    put_s(mut doc, rules, "showDeathMessages", "false")
+    put_s(mut doc, rules, "commandBlockOutput", "false")
+}
+
+priv fn wrap_gzip_deterministic(raw: [u8]) -> Vec<u8> {
+    let deflated: Vec<u8> = std.compress.deflate.deflate(raw)
+    let crc: u32 = std.hash.crc32(raw)
+    let isize: u32 = (raw.len() & 0xFFFF_FFFFu64).to_u32()
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 10-byte RFC 1952 header with zeroed MTIME/FLG/XFL and unknown OS for determinism.
+    out.push_byte(GZIP_ID1)
+    out.push_byte(GZIP_ID2)
+    out.push_byte(GZIP_METHOD_DEFLATE)
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    out.push_byte(0u8)
+    out.push_byte(GZIP_OS_UNKNOWN)
+    out.push_bytes(deflated.view_of())
+    out.push_u32_le(crc)
+    out.push_u32_le(isize)
+    out.into_vec()
+}
+
+priv fn encode_doc_gzip(doc: nbt.NbtDoc) -> Vec<u8> {
+    let raw: Vec<u8> = nbt.encode_nbt(doc)
+    wrap_gzip_deterministic(raw.view_of())
+}
+
+priv fn build_world_gen_settings_dat(cfg: ArenaConfig) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let data: u32 = new_compound_in(mut doc, doc.root, "data")
+    populate_world_gen_settings(mut doc, data, cfg.seed, cfg.flat_biome, true)
+    put_i(mut doc, doc.root, "DataVersion", cfg.data_version)
+    encode_doc_gzip(doc)
+}
+
+priv fn build_game_rules_dat(cfg: ArenaConfig) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let data: u32 = new_compound_in(mut doc, doc.root, "data")
+    put_b(mut doc, data, "minecraft:advance_time", 0i8)
+    put_b(mut doc, data, "minecraft:advance_weather", 0i8)
+    put_b(mut doc, data, "minecraft:spawn_mobs", 0i8)
+    put_b(mut doc, data, "minecraft:keep_inventory", 1i8)
+    put_i(mut doc, data, "minecraft:fire_spread_radius_around_player", 0i32)
+    put_b(mut doc, data, "minecraft:spawn_phantoms", 0i8)
+    put_b(mut doc, data, "minecraft:show_death_messages", 0i8)
+    put_b(mut doc, data, "minecraft:command_block_output", 0i8)
+    put_i(mut doc, doc.root, "DataVersion", cfg.data_version)
+    encode_doc_gzip(doc)
+}
+
+priv fn build_weather_dat(cfg: ArenaConfig) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let data: u32 = new_compound_in(mut doc, doc.root, "data")
+    put_i(mut doc, data, "clear_weather_time", DEFAULT_CLEAR_WEATHER_TIME)
+    put_i(mut doc, data, "rain_time", 0i32)
+    put_i(mut doc, data, "thunder_time", 0i32)
+    put_b(mut doc, data, "raining", 0i8)
+    put_b(mut doc, data, "thundering", 0i8)
+    put_i(mut doc, doc.root, "DataVersion", cfg.data_version)
+    encode_doc_gzip(doc)
+}
+
+priv fn build_world_clocks_dat(cfg: ArenaConfig) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let data: u32 = new_compound_in(mut doc, doc.root, "data")
+    let ow: u32 = new_compound_in(mut doc, data, "minecraft:overworld")
+    put_l(mut doc, ow, "total_ticks", cfg.day_time)
+    put_f(mut doc, ow, "partial_tick", 0.0f32)
+    put_f(mut doc, ow, "rate", 1.0f32)
+    put_b(mut doc, ow, "paused", 1i8)
+    put_i(mut doc, doc.root, "DataVersion", cfg.data_version)
+    encode_doc_gzip(doc)
+}
+
+/// Builds a deterministic RFC 1952 gzip-compressed Minecraft `level.dat` for `cfg`.
+///
+/// The root compound is unnamed (`""`) and contains a `Data` compound matching
+/// vanilla Minecraft's schema (`version = 19133`, `DataVersion`, `LevelName`,
+/// `GameType`, `Difficulty = 2`, `allowCommands`, `DayTime`, `Time`, clear weather,
+/// `SpawnX`/`SpawnY`/`SpawnZ`, `SpawnAngle`, `initialized = 0`, `GameRules`,
+/// `WorldGenSettings`, `Version`, and `DataPacks`). When `cfg.data_version >= 4772`,
+/// also emits `spawn` and `difficulty_settings` alongside those fields.
+///
+/// For Minecraft `26.1.2` (`data_version >= 4772`), pair this with the split
+/// `data/minecraft/*.dat` files returned by `build_arena_world_files` so world
+/// generation settings, game rules, weather, and clocks take effect without
+/// triggering `FileFixerUpper` or `BackupConfirmScreen`.
+pub fn build_arena_level_dat(cfg: ArenaConfig) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let data: u32 = new_compound_in(mut doc, doc.root, "Data")
+
+    put_i(mut doc, data, "DataVersion", cfg.data_version)
+    put_i(mut doc, data, "version", LEVEL_NBT_VERSION)
+    put_s(mut doc, data, "LevelName", cfg.name)
+    put_i(mut doc, data, "GameType", cfg.game_type)
+    put_b(mut doc, data, "Difficulty", DEFAULT_DIFFICULTY)
+    put_b(mut doc, data, "DifficultyLocked", 0i8)
+    put_b(mut doc, data, "hardcore", 0i8)
+    put_b(mut doc, data, "allowCommands", if cfg.allow_commands { 1i8 } else { 0i8 })
+
+    put_l(mut doc, data, "DayTime", cfg.day_time)
+    put_l(mut doc, data, "Time", 0i64)
+    put_l(mut doc, data, "LastPlayed", 0i64)
+
+    put_b(mut doc, data, "raining", 0i8)
+    put_i(mut doc, data, "rainTime", 0i32)
+    put_b(mut doc, data, "thundering", 0i8)
+    put_i(mut doc, data, "thunderTime", 0i32)
+    put_i(mut doc, data, "clearWeatherTime", DEFAULT_CLEAR_WEATHER_TIME)
+
+    put_i(mut doc, data, "SpawnX", cfg.spawn_x)
+    put_i(mut doc, data, "SpawnY", cfg.spawn_y)
+    put_i(mut doc, data, "SpawnZ", cfg.spawn_z)
+    put_f(mut doc, data, "SpawnAngle", 0.0f32)
+    put_b(mut doc, data, "initialized", 0i8)
+    put_b(mut doc, data, "WasModded", 0i8)
+    put_b(mut doc, data, "confirmedExperimentalSettings", 0i8)
+
+    if uses_split_saved_data(cfg.data_version) {
+        let spawn: u32 = new_compound_in(mut doc, data, "spawn")
+        put_s(mut doc, spawn, "dimension", "minecraft:overworld")
+        let pos: [i32; 3] = [cfg.spawn_x, cfg.spawn_y, cfg.spawn_z]
+        put_ia(mut doc, spawn, "pos", pos)
+        put_f(mut doc, spawn, "yaw", 0.0f32)
+        put_f(mut doc, spawn, "pitch", 0.0f32)
+
+        let diff: u32 = new_compound_in(mut doc, data, "difficulty_settings")
+        put_s(mut doc, diff, "difficulty", "normal")
+        put_b(mut doc, diff, "hardcore", 0i8)
+        put_b(mut doc, diff, "locked", 0i8)
+    } else {
+        let dragon: u32 = new_compound_in(mut doc, data, "DragonFight")
+        put_b(mut doc, dragon, "NeedsStateScanning", 1i8)
+        put_b(mut doc, dragon, "DragonKilled", 0i8)
+        put_b(mut doc, dragon, "PreviouslyKilled", 0i8)
+    }
+
+    let brands: u32 = new_single_str_list(mut doc, "vanilla")
+    put_c(mut doc, data, "ServerBrands", brands)
+    let features: u32 = new_single_str_list(mut doc, "minecraft:vanilla")
+    put_c(mut doc, data, "enabled_features", features)
+
+    let rules: u32 = new_compound_in(mut doc, data, "GameRules")
+    populate_legacy_game_rules(mut doc, rules)
+
+    let wgs: u32 = new_compound_in(mut doc, data, "WorldGenSettings")
+    populate_world_gen_settings(mut doc, wgs, cfg.seed, cfg.flat_biome, false)
+
+    let ver: u32 = new_compound_in(mut doc, data, "Version")
+    put_i(mut doc, ver, "Id", cfg.data_version)
+    put_s(mut doc, ver, "Name", cfg.mc_version)
+    put_s(mut doc, ver, "Series", "main")
+    put_b(mut doc, ver, "Snapshot", 0i8)
+
+    let packs: u32 = new_compound_in(mut doc, data, "DataPacks")
+    let enabled: u32 = new_single_str_list(mut doc, "vanilla")
+    let disabled: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
+    put_c(mut doc, packs, "Enabled", enabled)
+    put_c(mut doc, packs, "Disabled", disabled)
+
+    encode_doc_gzip(doc)
+}
+
+/// Builds the complete set of gzip-compressed NBT files required inside `saves/<world_id>/`.
+///
+/// For `data_version < 4772` (such as `1.21.1`), returns only `level.dat`.
+/// For `data_version >= 4772` (such as `26.1.2`), returns `level.dat` plus
+/// `data/minecraft/world_gen_settings.dat`, `data/minecraft/game_rules.dat`,
+/// `data/minecraft/weather.dat`, and `data/minecraft/world_clocks.dat`.
+pub fn build_arena_world_files(cfg: ArenaConfig) -> Vec<ArenaFile> {
+    let files: Vec<ArenaFile> = Vec.new<ArenaFile>()
+    files.push(ArenaFile {
+        rel_path: "level.dat",
+        bytes: build_arena_level_dat(cfg),
+    })
+    if uses_split_saved_data(cfg.data_version) {
+        files.push(ArenaFile {
+            rel_path: "data/minecraft/world_gen_settings.dat",
+            bytes: build_world_gen_settings_dat(cfg),
+        })
+        files.push(ArenaFile {
+            rel_path: "data/minecraft/game_rules.dat",
+            bytes: build_game_rules_dat(cfg),
+        })
+        files.push(ArenaFile {
+            rel_path: "data/minecraft/weather.dat",
+            bytes: build_weather_dat(cfg),
+        })
+        files.push(ArenaFile {
+            rel_path: "data/minecraft/world_clocks.dat",
+            bytes: build_world_clocks_dat(cfg),
+        })
+    }
+    files
+}

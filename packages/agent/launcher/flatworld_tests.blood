@@ -1,0 +1,351 @@
+namespace launcher
+
+// Unit, determinism, round-trip, and zero-allocation budget tests for `flatworld.blood`.
+
+priv const MAX_DECODE_BYTES: u64 = 1_048_576u64
+priv const MAX_DECODE_DEPTH: u32 = 32u32
+priv const MAX_DECODE_NODES: u32 = 4096u32
+
+priv fn fw_decode(raw: [u8]) -> nbt.NbtDoc {
+    try {
+        nbt.decode_nbt_auto(raw, MAX_DECODE_BYTES, MAX_DECODE_DEPTH, MAX_DECODE_NODES)?
+    } catch {
+        _ => {
+            assert false
+            nbt.NbtDoc.new()
+        },
+    }
+}
+
+priv fn fw_field(doc: nbt.NbtDoc, parent: u32, key: str) -> u32 {
+    let .Some(id) = nbt.NbtDoc.get_field(doc, parent, key) else {
+        assert false
+        return nbt.NO_NODE
+    }
+    id
+}
+
+priv fn fw_i64(doc: nbt.NbtDoc, parent: u32, key: str, expected_tag: u8) -> i64 {
+    let id: u32 = fw_field(doc, parent, key)
+    assert nbt.NbtDoc.tag_of(doc, id) == expected_tag
+    let .Some(v) = nbt.NbtDoc.as_i64(doc, id) else {
+        assert false
+        return 0i64
+    }
+    v
+}
+
+priv fn fw_f32(doc: nbt.NbtDoc, parent: u32, key: str) -> f32 {
+    let id: u32 = fw_field(doc, parent, key)
+    assert nbt.NbtDoc.tag_of(doc, id) == nbt.TAG_FLOAT
+    let .Some(v) = nbt.NbtDoc.as_f32(doc, id) else {
+        assert false
+        return 0.0f32
+    }
+    v
+}
+
+priv fn fw_str(doc: nbt.NbtDoc, parent: u32, key: str) -> str {
+    let id: u32 = fw_field(doc, parent, key)
+    assert nbt.NbtDoc.tag_of(doc, id) == nbt.TAG_STRING
+    let .Some(v) = nbt.NbtDoc.as_str(doc, id) else {
+        assert false
+        return ""
+    }
+    v
+}
+
+priv fn fw_list_str_at(doc: nbt.NbtDoc, list: u32, idx: u32) -> str {
+    let .Some(id) = nbt.NbtDoc.list_at(doc, list, idx) else {
+        assert false
+        return ""
+    }
+    let .Some(v) = nbt.NbtDoc.as_str(doc, id) else {
+        assert false
+        return ""
+    }
+    v
+}
+
+priv fn fw_assert_gzip_header(gz: [u8]) {
+    assert gz.len() >= 18u64
+    assert gz[0u64] == 0x1Fu8
+    assert gz[1u64] == 0x8Bu8
+    assert gz[2u64] == 8u8
+    assert gz[3u64] == 0u8
+    // Deterministic zero MTIME, XFL = 0, OS = 255.
+    assert gz[4u64] == 0u8 && gz[5u64] == 0u8 && gz[6u64] == 0u8 && gz[7u64] == 0u8
+    assert gz[8u64] == 0u8
+    assert gz[9u64] == 0xFFu8
+}
+
+priv fn fw_assert_common_level_fields(doc: nbt.NbtDoc, cfg: ArenaConfig) {
+    assert doc.root_name == ""
+    let data: u32 = fw_field(doc, doc.root, "Data")
+    assert nbt.NbtDoc.tag_of(doc, data) == nbt.TAG_COMPOUND
+
+    assert fw_i64(doc, data, "DataVersion", nbt.TAG_INT) == cfg.data_version.to_i64()
+    assert fw_i64(doc, data, "version", nbt.TAG_INT) == 19133i64
+    assert fw_str(doc, data, "LevelName") == cfg.name
+    assert fw_i64(doc, data, "GameType", nbt.TAG_INT) == cfg.game_type.to_i64()
+    assert fw_i64(doc, data, "Difficulty", nbt.TAG_BYTE) == 2i64
+    assert fw_i64(doc, data, "DifficultyLocked", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, data, "hardcore", nbt.TAG_BYTE) == 0i64
+    let want_cmd: i64 = if cfg.allow_commands { 1i64 } else { 0i64 }
+    assert fw_i64(doc, data, "allowCommands", nbt.TAG_BYTE) == want_cmd
+
+    assert fw_i64(doc, data, "DayTime", nbt.TAG_LONG) == cfg.day_time
+    assert fw_i64(doc, data, "Time", nbt.TAG_LONG) == 0i64
+    assert fw_i64(doc, data, "LastPlayed", nbt.TAG_LONG) == 0i64
+
+    assert fw_i64(doc, data, "raining", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, data, "rainTime", nbt.TAG_INT) == 0i64
+    assert fw_i64(doc, data, "thundering", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, data, "thunderTime", nbt.TAG_INT) == 0i64
+    assert fw_i64(doc, data, "clearWeatherTime", nbt.TAG_INT) == 1_000_000i64
+
+    assert fw_i64(doc, data, "SpawnX", nbt.TAG_INT) == cfg.spawn_x.to_i64()
+    assert fw_i64(doc, data, "SpawnY", nbt.TAG_INT) == cfg.spawn_y.to_i64()
+    assert fw_i64(doc, data, "SpawnZ", nbt.TAG_INT) == cfg.spawn_z.to_i64()
+    assert fw_f32(doc, data, "SpawnAngle") == 0.0f32
+    assert fw_i64(doc, data, "initialized", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, data, "WasModded", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, data, "confirmedExperimentalSettings", nbt.TAG_BYTE) == 0i64
+
+    let rules: u32 = fw_field(doc, data, "GameRules")
+    assert fw_str(doc, rules, "doDaylightCycle") == "false"
+    assert fw_str(doc, rules, "doWeatherCycle") == "false"
+    assert fw_str(doc, rules, "doMobSpawning") == "false"
+    assert fw_str(doc, rules, "keepInventory") == "true"
+    assert fw_str(doc, rules, "doFireTick") == "false"
+    assert fw_str(doc, rules, "doInsomnia") == "false"
+    assert fw_str(doc, rules, "showDeathMessages") == "false"
+    assert fw_str(doc, rules, "commandBlockOutput") == "false"
+
+    let ver: u32 = fw_field(doc, data, "Version")
+    assert fw_i64(doc, ver, "Id", nbt.TAG_INT) == cfg.data_version.to_i64()
+    assert fw_str(doc, ver, "Name") == cfg.mc_version
+    assert fw_str(doc, ver, "Series") == "main"
+    assert fw_i64(doc, ver, "Snapshot", nbt.TAG_BYTE) == 0i64
+
+    let packs: u32 = fw_field(doc, data, "DataPacks")
+    let enabled: u32 = fw_field(doc, packs, "Enabled")
+    let disabled: u32 = fw_field(doc, packs, "Disabled")
+    assert nbt.NbtDoc.list_len(doc, enabled) == 1u32
+    assert fw_list_str_at(doc, enabled, 0u32) == "vanilla"
+    assert nbt.NbtDoc.list_len(doc, disabled) == 0u32
+
+    let wgs: u32 = fw_field(doc, data, "WorldGenSettings")
+    assert fw_i64(doc, wgs, "seed", nbt.TAG_LONG) == cfg.seed
+    assert fw_i64(doc, wgs, "bonus_chest", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, wgs, "generate_features", nbt.TAG_BYTE) == 0i64
+    fw_assert_flat_dimensions(doc, wgs, cfg.flat_biome)
+}
+
+priv fn fw_assert_flat_dimensions(doc: nbt.NbtDoc, wgs: u32, expected_biome: str) {
+    let dims: u32 = fw_field(doc, wgs, "dimensions")
+    let ow: u32 = fw_field(doc, dims, "minecraft:overworld")
+    assert fw_str(doc, ow, "type") == "minecraft:overworld"
+    let gen: u32 = fw_field(doc, ow, "generator")
+    assert fw_str(doc, gen, "type") == "minecraft:flat"
+    let set: u32 = fw_field(doc, gen, "settings")
+    assert fw_str(doc, set, "biome") == expected_biome
+    assert fw_i64(doc, set, "features", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, set, "lakes", nbt.TAG_BYTE) == 0i64
+
+    let layers: u32 = fw_field(doc, set, "layers")
+    assert nbt.NbtDoc.list_len(doc, layers) == 3u32
+    let .Some(l0) = nbt.NbtDoc.list_at(doc, layers, 0u32) else { assert false; return }
+    let .Some(l1) = nbt.NbtDoc.list_at(doc, layers, 1u32) else { assert false; return }
+    let .Some(l2) = nbt.NbtDoc.list_at(doc, layers, 2u32) else { assert false; return }
+    assert fw_str(doc, l0, "block") == "minecraft:bedrock"
+    assert fw_i64(doc, l0, "height", nbt.TAG_INT) == 1i64
+    assert fw_str(doc, l1, "block") == "minecraft:dirt"
+    assert fw_i64(doc, l1, "height", nbt.TAG_INT) == 2i64
+    assert fw_str(doc, l2, "block") == "minecraft:grass_block"
+    assert fw_i64(doc, l2, "height", nbt.TAG_INT) == 1i64
+
+    let overrides: u32 = fw_field(doc, set, "structure_overrides")
+    assert nbt.NbtDoc.list_len(doc, overrides) == 0u32
+
+    let nether: u32 = fw_field(doc, dims, "minecraft:the_nether")
+    assert fw_str(doc, nether, "type") == "minecraft:the_nether"
+    let end_dim: u32 = fw_field(doc, dims, "minecraft:the_end")
+    assert fw_str(doc, end_dim, "type") == "minecraft:the_end"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fw_zero_alloc_split_check() -> u64 {
+    let acc: u64 = 0u64
+    if !uses_split_saved_data(DATA_VERSION_1_21_1) {
+        acc += 1u64
+    }
+    if !uses_split_saved_data(FILE_FIXER_DATA_VERSION - 1i32) {
+        acc += 2u64
+    }
+    if uses_split_saved_data(FILE_FIXER_DATA_VERSION) {
+        acc += 4u64
+    }
+    if uses_split_saved_data(DATA_VERSION_26_1_2) {
+        acc += 8u64
+    }
+    acc
+}
+
+test "flatworld_1_21_1_roundtrip_and_determinism" {
+    let cfg: ArenaConfig = ArenaConfig.default_1_21_1()
+    assert cfg.data_version == 3955i32
+    assert cfg.mc_version == "1.21.1"
+    assert cfg.seed == 42i64
+    assert cfg.day_time == 6000i64
+    assert cfg.spawn_x == 0i32 && cfg.spawn_y == -60i32 && cfg.spawn_z == 0i32
+    assert cfg.game_type == 1i32
+    assert cfg.allow_commands
+    assert cfg.flat_biome == "minecraft:plains"
+
+    let a: Vec<u8> = build_arena_level_dat(cfg)
+    let b: Vec<u8> = build_arena_level_dat(cfg)
+    assert std.bytes.eq(a.view_of(), b.view_of())
+    fw_assert_gzip_header(a.view_of())
+
+    let doc: nbt.NbtDoc = fw_decode(a.view_of())
+    fw_assert_common_level_fields(doc, cfg)
+
+    let data: u32 = fw_field(doc, doc.root, "Data")
+    assert nbt.NbtDoc.get_field(doc, data, "spawn") is .None
+    assert nbt.NbtDoc.get_field(doc, data, "difficulty_settings") is .None
+    let dragon: u32 = fw_field(doc, data, "DragonFight")
+    assert fw_i64(doc, dragon, "NeedsStateScanning", nbt.TAG_BYTE) == 1i64
+    assert fw_i64(doc, dragon, "DragonKilled", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, dragon, "PreviouslyKilled", nbt.TAG_BYTE) == 0i64
+
+    let files: Vec<ArenaFile> = build_arena_world_files(cfg)
+    assert files.len() == 1u64
+    assert files[0u64].rel_path == "level.dat"
+    assert std.bytes.eq(files[0u64].bytes.view_of(), a.view_of())
+}
+
+test "flatworld_26_1_2_roundtrip_and_split_saved_data" {
+    let cfg: ArenaConfig = ArenaConfig.default_26_1_2()
+    assert cfg.data_version == 4790i32
+    assert cfg.mc_version == "26.1.2"
+
+    let gz: Vec<u8> = build_arena_level_dat(cfg)
+    fw_assert_gzip_header(gz.view_of())
+    let doc: nbt.NbtDoc = fw_decode(gz.view_of())
+    fw_assert_common_level_fields(doc, cfg)
+
+    let data: u32 = fw_field(doc, doc.root, "Data")
+    let spawn: u32 = fw_field(doc, data, "spawn")
+    assert fw_str(doc, spawn, "dimension") == "minecraft:overworld"
+    assert fw_f32(doc, spawn, "yaw") == 0.0f32
+    assert fw_f32(doc, spawn, "pitch") == 0.0f32
+    let pos_node: u32 = fw_field(doc, spawn, "pos")
+    let .Some(pos) = nbt.NbtDoc.as_ints(doc, pos_node) else { assert false; return }
+    assert pos.len() == 3u64
+    assert pos[0u64] == 0i32 && pos[1u64] == -60i32 && pos[2u64] == 0i32
+
+    let diff: u32 = fw_field(doc, data, "difficulty_settings")
+    assert fw_str(doc, diff, "difficulty") == "normal"
+    assert fw_i64(doc, diff, "hardcore", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, diff, "locked", nbt.TAG_BYTE) == 0i64
+    assert nbt.NbtDoc.get_field(doc, data, "DragonFight") is .None
+
+    let files: Vec<ArenaFile> = build_arena_world_files(cfg)
+    assert files.len() == 5u64
+    assert files[0u64].rel_path == "level.dat"
+    assert files[1u64].rel_path == "data/minecraft/world_gen_settings.dat"
+    assert files[2u64].rel_path == "data/minecraft/game_rules.dat"
+    assert files[3u64].rel_path == "data/minecraft/weather.dat"
+    assert files[4u64].rel_path == "data/minecraft/world_clocks.dat"
+
+    // world_gen_settings.dat uses `generate_structures` on 26.1.2.
+    let wgs_doc: nbt.NbtDoc = fw_decode(files[1u64].bytes.view_of())
+    assert fw_i64(wgs_doc, wgs_doc.root, "DataVersion", nbt.TAG_INT) == 4790i64
+    let wgs_data: u32 = fw_field(wgs_doc, wgs_doc.root, "data")
+    assert fw_i64(wgs_doc, wgs_data, "seed", nbt.TAG_LONG) == 42i64
+    assert fw_i64(wgs_doc, wgs_data, "generate_structures", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(wgs_doc, wgs_data, "bonus_chest", nbt.TAG_BYTE) == 0i64
+    fw_assert_flat_dimensions(wgs_doc, wgs_data, "minecraft:plains")
+
+    // game_rules.dat uses namespaced snake_case keys and native byte/int tags.
+    let gr_doc: nbt.NbtDoc = fw_decode(files[2u64].bytes.view_of())
+    assert fw_i64(gr_doc, gr_doc.root, "DataVersion", nbt.TAG_INT) == 4790i64
+    let gr_data: u32 = fw_field(gr_doc, gr_doc.root, "data")
+    assert fw_i64(gr_doc, gr_data, "minecraft:advance_time", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(gr_doc, gr_data, "minecraft:advance_weather", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(gr_doc, gr_data, "minecraft:spawn_mobs", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(gr_doc, gr_data, "minecraft:keep_inventory", nbt.TAG_BYTE) == 1i64
+    assert fw_i64(gr_doc, gr_data, "minecraft:fire_spread_radius_around_player", nbt.TAG_INT) == 0i64
+    assert fw_i64(gr_doc, gr_data, "minecraft:spawn_phantoms", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(gr_doc, gr_data, "minecraft:show_death_messages", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(gr_doc, gr_data, "minecraft:command_block_output", nbt.TAG_BYTE) == 0i64
+
+    // weather.dat
+    let wx_doc: nbt.NbtDoc = fw_decode(files[3u64].bytes.view_of())
+    assert fw_i64(wx_doc, wx_doc.root, "DataVersion", nbt.TAG_INT) == 4790i64
+    let wx_data: u32 = fw_field(wx_doc, wx_doc.root, "data")
+    assert fw_i64(wx_doc, wx_data, "clear_weather_time", nbt.TAG_INT) == 1_000_000i64
+    assert fw_i64(wx_doc, wx_data, "raining", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(wx_doc, wx_data, "thundering", nbt.TAG_BYTE) == 0i64
+
+    // world_clocks.dat
+    let clk_doc: nbt.NbtDoc = fw_decode(files[4u64].bytes.view_of())
+    assert fw_i64(clk_doc, clk_doc.root, "DataVersion", nbt.TAG_INT) == 4790i64
+    let clk_data: u32 = fw_field(clk_doc, clk_doc.root, "data")
+    let ow_clk: u32 = fw_field(clk_doc, clk_data, "minecraft:overworld")
+    assert fw_i64(clk_doc, ow_clk, "total_ticks", nbt.TAG_LONG) == 6000i64
+    assert fw_f32(clk_doc, ow_clk, "partial_tick") == 0.0f32
+    assert fw_f32(clk_doc, ow_clk, "rate") == 1.0f32
+    assert fw_i64(clk_doc, ow_clk, "paused", nbt.TAG_BYTE) == 1i64
+}
+
+test "flatworld_custom_config_and_corrupt_trailer_rejection" {
+    let custom: ArenaConfig = ArenaConfig {
+        name: "golden_hour_test",
+        mc_version: "26.1.2",
+        data_version: DATA_VERSION_26_1_2,
+        seed: -9_223_372_036_854_775_808i64,
+        day_time: 12250i64,
+        spawn_x: -12i32,
+        spawn_y: -58i32,
+        spawn_z: 34i32,
+        game_type: 3i32,
+        allow_commands: false,
+        flat_biome: "minecraft:desert",
+    }
+    let gz: Vec<u8> = build_arena_level_dat(custom)
+    let doc: nbt.NbtDoc = fw_decode(gz.view_of())
+    fw_assert_common_level_fields(doc, custom)
+
+    // Distinct configs produce distinct gzip streams.
+    let def_gz: Vec<u8> = build_arena_level_dat(ArenaConfig.default_26_1_2())
+    assert !std.bytes.eq(gz.view_of(), def_gz.view_of())
+
+    // Flipping a bit in the CRC-32 trailer is rejected as BadChecksum.
+    let bad_crc: Vec<u8> = build_arena_level_dat(custom)
+    let n: u64 = bad_crc.len()
+    bad_crc[n - 8u64] = bad_crc[n - 8u64] ^ 0x01u8
+    let crc_err: Option<nbt.NbtError> = try {
+        let _: nbt.NbtDoc = nbt.decode_nbt_auto(bad_crc.view_of(), MAX_DECODE_BYTES, MAX_DECODE_DEPTH, MAX_DECODE_NODES)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert crc_err is .Some(.BadChecksum)
+
+    // Flipping a bit in the ISIZE trailer is rejected as BadChecksum.
+    let bad_sz: Vec<u8> = build_arena_level_dat(custom)
+    bad_sz[n - 4u64] = bad_sz[n - 4u64] ^ 0x01u8
+    let sz_err: Option<nbt.NbtError> = try {
+        let _: nbt.NbtDoc = nbt.decode_nbt_auto(bad_sz.view_of(), MAX_DECODE_BYTES, MAX_DECODE_DEPTH, MAX_DECODE_NODES)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert sz_err is .Some(.BadChecksum)
+}
+
+test "flatworld_zero_alloc_split_predicate" {
+    assert fw_zero_alloc_split_check() == 15u64
+}
