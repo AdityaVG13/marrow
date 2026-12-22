@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.ShaderGbufferBridge.GlCallbacks;
 import com.marrow.hostcore.VanillaRegistryCatalog.CatalogEntry;
 import java.io.ByteArrayInputStream;
@@ -50,6 +51,8 @@ public final class HostCoreRuntimeTest {
             testPortBusBridgeGetterAndRefresh(tmp);
             testNativeShaderBridgeWiringAndSynthMouseOpcode(tmp);
             testJava21PostBindOffHeapRebindAndLazyUniforms(tmp);
+            testV11VesselConfigLastTrapWorldIdLatchAndClouds(tmp);
+            testV11Adapter17ActionsDirtyGateAndHideGui(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -892,6 +895,427 @@ public final class HostCoreRuntimeTest {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // 8. V11: VesselConfigBridge forwarding, lastTrap skip, WorldIdMap17 latch,
+    //    and MarrowBridge.suppressVanillaClouds
+    // -------------------------------------------------------------------------
+
+    private static void testV11VesselConfigLastTrapWorldIdLatchAndClouds(Path tmp) throws Exception {
+        String prevProfileProp = System.getProperty("vessel.profile");
+        boolean prevClouds = MarrowBridge.suppressVanillaClouds;
+        VesselPatchHooks.resetForTest();
+        VesselConfigBridge.applyConfig("vessel.profile", "off");
+        try {
+            // 8a. initInternal applies -Dvessel.* once.
+            System.setProperty("vessel.profile", "safe");
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v11-rt"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rt.setGbufferGlCallbacksForTest(new StubGl());
+                check(rt.init(0x5678L), "v11 rt.init succeeded");
+                checkEq("safe", VesselConfigBridge.activeProfile(), "initInternal applied -Dvessel.profile=safe");
+                check(VesselPatchHooks.isEnabled(), "VesselPatchHooks enabled by -Dvessel.profile=safe");
+
+                // 8b. setConfig("vessel.profile", "max") forwards to VesselConfigBridge & backend.
+                checkEq(0, rt.setConfig("vessel.profile", "max"), "setConfig vessel.profile=max rc=0");
+                checkEq("max", VesselConfigBridge.activeProfile(), "VesselConfigBridge activeProfile == max");
+                check(VesselConfigBridge.isMdiTerrainEnabled(), "max profile enables MDI terrain");
+                checkEq("max", b.configs.get("vessel.profile"), "backend received vessel.profile=max");
+
+                // Second init is a no-op and does not re-apply -Dvessel.profile=safe.
+                check(rt.init(0x5678L), "second init returns true");
+                checkEq("max", VesselConfigBridge.activeProfile(), "second init does not overwrite vessel.profile");
+
+                // 8c. endResourceReload forwards to VesselPatchHooks.onResourceReload().
+                VesselAotRuntime.drawStateCache().putSection(0, 1, 2, 3, "batch", 1L);
+                check(VesselAotRuntime.drawStateCache().getSection(0, 1, 2, 3) != null, "draw cache populated");
+                rt.endResourceReload();
+                check(VesselAotRuntime.drawStateCache().getSection(0, 1, 2, 3) == null, "endResourceReload clears draw cache");
+
+                // 8d. dispatch() skips backend.lastTrap() when rc >= 0, queries it when rc < 0.
+                b.nextDispatchRc = 0;
+                b.nextTrapCode = 77;
+                checkEq(0, rt.dispatch(HostAbi.HOOK_FRAME_BEGIN), "dispatch rc=0");
+                checkEq(0, b.lastTrapCalls.get(), "lastTrap skipped when dispatch rc == 0");
+                b.nextDispatchRc = HostAbi.OUT_CANCEL_EVENT;
+                checkEq(HostAbi.OUT_CANCEL_EVENT, rt.dispatch(HostAbi.HOOK_FRAME_BEGIN), "dispatch rc > 0");
+                checkEq(0, b.lastTrapCalls.get(), "lastTrap skipped when dispatch rc > 0");
+                b.nextDispatchRc = Integer.MIN_VALUE;
+                checkEq(Integer.MIN_VALUE, rt.dispatch(HostAbi.HOOK_FRAME_BEGIN), "dispatch rc < 0");
+                checkEq(1, b.lastTrapCalls.get(), "lastTrap queried when dispatch rc < 0");
+                check(hasDiag(rt.diagnostics(), HostDiagRing.Severity.ERROR, "NATIVE_TRAP"),
+                    "NATIVE_TRAP logged on trapCode != 0");
+                b.nextDispatchRc = 0;
+                b.nextTrapCode = 0;
+
+                // 8e. MarrowBridge.suppressVanillaClouds tracks NativeShaderBridge.isSuppressVanillaClouds().
+                check(!MarrowBridge.shouldSkipVanillaClouds(), "suppressVanillaClouds starts false");
+                int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 11;
+                byte[] withClouds = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+                NativeShaderBridge.ShaderState.encode(
+                    true, HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS, 1024, 2, 3, 4, progs, withClouds, 0);
+                b.shaderStateResponse = withClouds;
+                long addr = rt.hostFrame().address();
+                rt.onFrameBegin(null);
+                rt.onShaderFrameBegin(addr);
+                check(MarrowBridge.shouldSkipVanillaClouds(), "suppressVanillaClouds true when flag set");
+                check(MarrowBridge.suppressVanillaClouds, "suppressVanillaClouds field true");
+                rt.onShaderFrameEnd();
+
+                // Disable shaders via native clear -> resets to false.
+                b.shaderStateResponse = null;
+                rt.onFrameBegin(null);
+                rt.onShaderFrameBegin(addr);
+                check(!MarrowBridge.shouldSkipVanillaClouds(), "suppressVanillaClouds reset false on native disable");
+                rt.onShaderFrameEnd();
+
+                // Re-enable, test manual disable -> false, then re-enable via reset native state and test shutdown.
+                b.shaderStateResponse = withClouds;
+                rt.onFrameBegin(null);
+                rt.onShaderFrameBegin(addr);
+                check(MarrowBridge.shouldSkipVanillaClouds(), "suppressVanillaClouds true after re-enable");
+                rt.onShaderFrameEnd();
+                rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+                check(!MarrowBridge.shouldSkipVanillaClouds(), "suppressVanillaClouds reset false on manual disable");
+                b.shaderStateResponse = null;
+                rt.onFrameBegin(null);
+                rt.onShaderFrameBegin(addr);
+                rt.onShaderFrameEnd();
+                b.shaderStateResponse = withClouds;
+                rt.onFrameBegin(null);
+                rt.onShaderFrameBegin(addr);
+                check(MarrowBridge.shouldSkipVanillaClouds(), "suppressVanillaClouds true before shutdown");
+                rt.onShaderFrameEnd();
+
+                // 8f. WorldIdMap17 corrupt-file load failure latches and refuses overwrite on save.
+                Path badWorld = tmp.resolve("v11-bad-world");
+                Path badRemap = java.nio.file.Paths.get(WorldIdMap17.buildRemapPath(badWorld.toAbsolutePath().toString()));
+                Files.createDirectories(badRemap.getParent());
+                byte[] corruptBytes = "CORRUPT_MSAV_DO_NOT_OVERWRITE".getBytes(StandardCharsets.UTF_8);
+                Files.write(badRemap, corruptBytes);
+                rt.onWorldLoad(badWorld);
+                check(hasDiag(rt.diagnostics(), HostDiagRing.Severity.ERROR, "WORLD_ID_MAP_LOAD_FAIL"),
+                    "corrupt WorldIdMap17 logs WORLD_ID_MAP_LOAD_FAIL");
+                rt.worldIdMap17().reconcileBlocks(Collections.singletonList("demo:added_after_fail"));
+                rt.onWorldSave(badWorld);
+                check(hasDiag(rt.diagnostics(), HostDiagRing.Severity.WARN, "WORLD_ID_MAP_SAVE_SKIPPED"),
+                    "onWorldSave skips overwrite after load failure");
+                check(Arrays.equals(corruptBytes, Files.readAllBytes(badRemap)),
+                    "corrupt remap file bytes preserved verbatim");
+
+                // Next successful load resets the latch.
+                Path goodWorld = tmp.resolve("v11-good-world");
+                rt.onWorldLoad(goodWorld);
+                rt.worldIdMap17().reconcileBlocks(Collections.singletonList("demo:clean_block"));
+                rt.onWorldSave(goodWorld);
+                Path goodRemap = java.nio.file.Paths.get(WorldIdMap17.buildRemapPath(goodWorld.toAbsolutePath().toString()));
+                check(Files.isRegularFile(goodRemap), "subsequent clean world saves remap file");
+            } finally {
+                rt.shutdown();
+            }
+            check(!MarrowBridge.shouldSkipVanillaClouds(), "suppressVanillaClouds reset false on shutdown");
+            check(!VesselPatchHooks.isEnabled(), "VesselPatchHooks disabled on shutdown");
+        } finally {
+            if (prevProfileProp == null) {
+                System.clearProperty("vessel.profile");
+            } else {
+                System.setProperty("vessel.profile", prevProfileProp);
+            }
+            VesselPatchHooks.resetForTest();
+            VesselConfigBridge.applyConfig("vessel.profile", "off");
+            MarrowBridge.suppressVanillaClouds = prevClouds;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. V11: MinecraftAdapter17 actions, dirty-section gate, hideGUI, re-entrancy
+    // -------------------------------------------------------------------------
+
+    private static byte[] buildMvmap17(String[][] classes, String[][] fields, String[][] methods) throws IOException {
+        List<Rec> recs = new ArrayList<Rec>();
+        for (String[] c : classes) {
+            byte[] k = ("C\t" + c[0]).getBytes(StandardCharsets.UTF_8);
+            recs.add(new Rec(Xxh64.hash(k, 0L), k, c[1].getBytes(StandardCharsets.UTF_8), new byte[0], SymbolTable.KIND_CLASS));
+        }
+        for (String[] f : fields) {
+            byte[] k = ("F\t" + f[0] + "\t" + f[1]).getBytes(StandardCharsets.UTF_8);
+            recs.add(new Rec(Xxh64.hash(k, 0L), k, f[2].getBytes(StandardCharsets.UTF_8),
+                f[3].getBytes(StandardCharsets.UTF_8), SymbolTable.KIND_FIELD));
+        }
+        for (String[] m : methods) {
+            byte[] k = ("M\t" + m[0] + "\t" + m[1] + "\t" + m[2]).getBytes(StandardCharsets.UTF_8);
+            recs.add(new Rec(Xxh64.hash(k, 0L), k, m[3].getBytes(StandardCharsets.UTF_8),
+                m[4].getBytes(StandardCharsets.UTF_8), SymbolTable.KIND_METHOD));
+        }
+        Collections.sort(recs, new Comparator<Rec>() {
+            @Override public int compare(Rec a, Rec b) { return Long.compareUnsigned(a.hash, b.hash); }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] ko = new int[recs.size()];
+        int[] no = new int[recs.size()];
+        int[] doff = new int[recs.size()];
+        for (int i = 0; i < recs.size(); i++) {
+            Rec r = recs.get(i);
+            ko[i] = pool.size(); pool.write(r.key);
+            no[i] = pool.size(); pool.write(r.name);
+            doff[i] = pool.size(); pool.write(r.desc);
+        }
+        byte[] pb = pool.toByteArray();
+        int body = SymbolTable.HEADER_BYTES + recs.size() * SymbolTable.ENTRY_BYTES + pb.length;
+        byte[] out = new byte[body + SymbolTable.CHECKSUM_BYTES];
+        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, out, 0, 8);
+        Xxh64.putLe32(out, 8, HostAbi.MC_1_7_10);
+        Xxh64.putLe32(out, 12, classes.length);
+        Xxh64.putLe32(out, 16, fields.length);
+        Xxh64.putLe32(out, 20, methods.length);
+        Xxh64.putLe32(out, 24, pb.length);
+        for (int i = 0; i < recs.size(); i++) {
+            Rec r = recs.get(i);
+            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            for (int j = 0; j < 8; j++) out[o + j] = (byte) (r.hash >>> (j * 8));
+            Xxh64.putLe32(out, o + 8, ko[i]);
+            Xxh64.putLe32(out, o + 12, r.key.length);
+            Xxh64.putLe32(out, o + 16, no[i]);
+            Xxh64.putLe32(out, o + 20, r.name.length);
+            Xxh64.putLe32(out, o + 24, r.desc.length == 0 ? 0 : doff[i]);
+            Xxh64.putLe32(out, o + 28, r.desc.length);
+            Xxh64.putLe32(out, o + 32, r.flags);
+        }
+        System.arraycopy(pb, 0, out, SymbolTable.HEADER_BYTES + recs.size() * SymbolTable.ENTRY_BYTES, pb.length);
+        byte[] sum = Blake3.hash(Arrays.copyOf(out, body));
+        System.arraycopy(sum, 0, out, body, SymbolTable.CHECKSUM_BYTES);
+        return out;
+    }
+
+    public static final class V11Gs17 { public boolean hideGUI; public int guiScale = 1; }
+    public static final class V11Prov17 { public int dimensionId = 0; }
+    public static final class V11World17 {
+        public final V11Prov17 provider = new V11Prov17();
+        public final boolean isRemote = false;
+        public final List<Object> spawned = new ArrayList<Object>();
+        public boolean spawnEntityInWorld(Object e) { spawned.add(e); return true; }
+    }
+    public static final class V11Chunk17 {
+        public final V11World17 worldObj;
+        public final int xPosition;
+        public final int zPosition;
+        public final Object[] storageArrays = new Object[16];
+        public int storageReads;
+        public V11Chunk17(V11World17 w, int cx, int cz) { this.worldObj = w; this.xPosition = cx; this.zPosition = cz; }
+        public Object[] getBlockStorageArray() { storageReads++; return storageArrays; }
+    }
+    public static final class V11Net17 {
+        public double x, y, z; public float yaw, pitch; public int calls;
+        public void setPlayerLocation(double x, double y, double z, float yaw, float pitch) {
+            this.x = x; this.y = y; this.z = z; this.yaw = yaw; this.pitch = pitch; this.calls++;
+        }
+    }
+    public static final class V11Player17 {
+        public final V11World17 worldObj;
+        public final V11Net17 playerNetServerHandler = new V11Net17();
+        public V11Player17(V11World17 w) { this.worldObj = w; }
+        public int getEntityId() { return 7; }
+    }
+    public static final class V11Cfg17 { public final List<Object> playerEntityList = new ArrayList<Object>(); }
+    public static final class V11Srv17 {
+        public final V11Cfg17 cfg = new V11Cfg17();
+        public V11World17 ow;
+        public V11Cfg17 getConfigurationManager() { return cfg; }
+        public V11World17 worldServerForDimension(int d) { return d == 0 ? ow : null; }
+    }
+    public static final class V11Item17 {}
+    public static final class V11Stack17 {
+        public int stackSize; public int damage; public final V11Item17 item;
+        public V11Stack17(V11Item17 item, int count, int dmg) { this.item = item; this.stackSize = count; this.damage = dmg; }
+        public V11Stack17(V11Item17 item, int count) { this(item, count, 0); }
+        public int getMaxStackSize() { return 64; }
+    }
+    public static final class V11EntityItem17 {
+        public final V11Stack17 stack; public int delayBeforeCanPickup;
+        public double motionX, motionY, motionZ;
+        public V11EntityItem17(V11World17 w, double x, double y, double z, V11Stack17 s) { this.stack = s; }
+    }
+    public static final class V11Screen17 {
+        public int width = 640, height = 360, eventButton; public long lastMouseEvent;
+        public int clicks; public int lastX, lastY, lastBtn;
+        public MinecraftAdapter17 reenterAdapter;
+        public boolean sawDispatchingFlag;
+        public void mouseClicked(int x, int y, int btn) {
+            clicks++; lastX = x; lastY = y; lastBtn = btn;
+            sawDispatchingFlag = HostWorldActions.isCurrentThreadDispatchingSyntheticMouse();
+            if (reenterAdapter != null) {
+                reenterAdapter.pollInput();
+            }
+        }
+    }
+    public static final class V11Mc17 {
+        public final V11Gs17 gameSettings = new V11Gs17();
+        public V11Screen17 currentScreen;
+        public int displayWidth = 640, displayHeight = 360;
+    }
+
+    private static void testV11Adapter17ActionsDirtyGateAndHideGui(Path tmp) throws Exception {
+        VesselPatchHooks.resetForTest();
+        VesselConfigBridge.applyConfig("vessel.profile", "off");
+        String cMc = V11Mc17.class.getName().replace('.', '/');
+        String cGs = V11Gs17.class.getName().replace('.', '/');
+        String cScr = V11Screen17.class.getName().replace('.', '/');
+        String cSrv = V11Srv17.class.getName().replace('.', '/');
+        String cCfg = V11Cfg17.class.getName().replace('.', '/');
+        String cPl = V11Player17.class.getName().replace('.', '/');
+        String cNet = V11Net17.class.getName().replace('.', '/');
+        String cW = V11World17.class.getName().replace('.', '/');
+        String cProv = V11Prov17.class.getName().replace('.', '/');
+        String cChk = V11Chunk17.class.getName().replace('.', '/');
+        String cIt = V11Item17.class.getName().replace('.', '/');
+        String cStk = V11Stack17.class.getName().replace('.', '/');
+        String cEi = V11EntityItem17.class.getName().replace('.', '/');
+        String cEnt = "java/lang/Object";
+        byte[] mvmap = buildMvmap17(
+            new String[][] {
+                { "net/minecraft/client/Minecraft", cMc },
+                { "net/minecraft/client/settings/GameSettings", cGs },
+                { "net/minecraft/client/gui/GuiScreen", cScr },
+                { "net/minecraft/server/MinecraftServer", cSrv },
+                { "net/minecraft/server/management/ServerConfigurationManager", cCfg },
+                { "net/minecraft/entity/player/EntityPlayerMP", cPl },
+                { "net/minecraft/network/NetHandlerPlayServer", cNet },
+                { "net/minecraft/world/World", cW },
+                { "net/minecraft/world/WorldServer", cW },
+                { "net/minecraft/world/WorldProvider", cProv },
+                { "net/minecraft/world/chunk/Chunk", cChk },
+                { "net/minecraft/item/Item", cIt },
+                { "net/minecraft/item/ItemStack", cStk },
+                { "net/minecraft/entity/item/EntityItem", cEi },
+                { "net/minecraft/entity/Entity", cEnt },
+            },
+            new String[][] {
+                { "net/minecraft/client/Minecraft", "gameSettings", "gameSettings", "L" + cGs + ";" },
+                { "net/minecraft/client/Minecraft", "currentScreen", "currentScreen", "L" + cScr + ";" },
+                { "net/minecraft/client/Minecraft", "displayWidth", "displayWidth", "I" },
+                { "net/minecraft/client/Minecraft", "displayHeight", "displayHeight", "I" },
+                { "net/minecraft/client/settings/GameSettings", "hideGUI", "hideGUI", "Z" },
+                { "net/minecraft/client/settings/GameSettings", "guiScale", "guiScale", "I" },
+                { "net/minecraft/client/gui/GuiScreen", "width", "width", "I" },
+                { "net/minecraft/client/gui/GuiScreen", "height", "height", "I" },
+                { "net/minecraft/client/gui/GuiScreen", "eventButton", "eventButton", "I" },
+                { "net/minecraft/client/gui/GuiScreen", "lastMouseEvent", "lastMouseEvent", "J" },
+                { "net/minecraft/server/management/ServerConfigurationManager", "playerEntityList", "playerEntityList", "Ljava/util/List;" },
+                { "net/minecraft/entity/player/EntityPlayerMP", "playerNetServerHandler", "playerNetServerHandler", "L" + cNet + ";" },
+                { "net/minecraft/world/World", "provider", "provider", "L" + cProv + ";" },
+                { "net/minecraft/world/World", "isRemote", "isRemote", "Z" },
+                { "net/minecraft/world/WorldProvider", "dimensionId", "dimensionId", "I" },
+                { "net/minecraft/world/chunk/Chunk", "worldObj", "worldObj", "L" + cW + ";" },
+                { "net/minecraft/world/chunk/Chunk", "xPosition", "xPosition", "I" },
+                { "net/minecraft/world/chunk/Chunk", "zPosition", "zPosition", "I" },
+                { "net/minecraft/item/ItemStack", "stackSize", "stackSize", "I" },
+                { "net/minecraft/entity/item/EntityItem", "delayBeforeCanPickup", "delayBeforeCanPickup", "I" },
+            },
+            new String[][] {
+                { "net/minecraft/client/gui/GuiScreen", "mouseClicked", "(III)V", "mouseClicked", "(III)V" },
+                { "net/minecraft/server/MinecraftServer", "getConfigurationManager",
+                    "()Lnet/minecraft/server/management/ServerConfigurationManager;", "getConfigurationManager", "()L" + cCfg + ";" },
+                { "net/minecraft/server/MinecraftServer", "worldServerForDimension",
+                    "(I)Lnet/minecraft/world/WorldServer;", "worldServerForDimension", "(I)L" + cW + ";" },
+                { "net/minecraft/network/NetHandlerPlayServer", "setPlayerLocation", "(DDDFF)V", "setPlayerLocation", "(DDDFF)V" },
+                { "net/minecraft/world/World", "spawnEntityInWorld", "(Lnet/minecraft/entity/Entity;)Z", "spawnEntityInWorld", "(Ljava/lang/Object;)Z" },
+                { "net/minecraft/world/chunk/Chunk", "getBlockStorageArray", "()[Lnet/minecraft/world/chunk/storage/ExtendedBlockStorage;",
+                    "getBlockStorageArray", "()[Ljava/lang/Object;" },
+                { "net/minecraft/item/ItemStack", "<init>", "(Lnet/minecraft/item/Item;II)V", "<init>", "(L" + cIt + ";II)V" },
+                { "net/minecraft/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I" },
+                { "net/minecraft/entity/item/EntityItem", "<init>",
+                    "(Lnet/minecraft/world/World;DDDLnet/minecraft/item/ItemStack;)V", "<init>", "(L" + cW + ";DDDL" + cStk + ";)V" },
+            });
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v11-ad17"), HostAbi.MC_1_7_10, true, false, false);
+        rt.loadMappings(mvmap);
+        MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        final AtomicInteger mousePolls = new AtomicInteger();
+        ad.setLwjgl2Backend(new MinecraftAdapter17.Lwjgl2Backend() {
+            @Override public boolean isDisplayCreated() { return false; }
+            @Override public float getPixelScaleFactor() { return 1.0f; }
+            @Override public void setDisplayLocation(int x, int y) {}
+            @Override public boolean isMouseCreated() { return true; }
+            @Override public int getMouseX() { mousePolls.incrementAndGet(); return 12; }
+            @Override public int getMouseY() { return 34; }
+            @Override public int getDWheel() { return 0; }
+            @Override public boolean isMouseButtonDown(int button) { return button == 0; }
+            @Override public boolean isMouseGrabbed() { return false; }
+            @Override public void setMouseGrabbed(boolean grabbed) {}
+            @Override public boolean isKeyboardCreated() { return false; }
+            @Override public boolean isKeyDown(int dik) { return false; }
+            @Override public boolean getEventKeyState() { return false; }
+            @Override public int getEventKey() { return 0; }
+            @Override public char getEventCharacter() { return 0; }
+            @Override public long getEventNanoseconds() { return 0L; }
+        });
+        ad.install();
+        try {
+            V11Mc17 mc = new V11Mc17();
+            V11Screen17 scr = new V11Screen17();
+            scr.reenterAdapter = ad;
+            mc.currentScreen = scr;
+            ad.onInit(mc, HostAbi.MC_1_7_10);
+
+            // hideGUI change-only forwarding -> "hud.hidden".
+            int cfgBefore = b.setConfigCalls.get();
+            ad.onFrameBegin(mc);
+            checkEq("0", b.configs.get("hud.hidden"), "1.7.10 initial hud.hidden=0");
+            int afterFirst = b.setConfigCalls.get();
+            checkEq(cfgBefore + 1, afterFirst, "1.7.10 emitted hud.hidden once");
+            ad.onFrameBegin(mc);
+            checkEq(afterFirst, b.setConfigCalls.get(), "1.7.10 steady frame emits 0 setConfig");
+            mc.gameSettings.hideGUI = true;
+            ad.onFrameBegin(mc);
+            checkEq("1", b.configs.get("hud.hidden"), "1.7.10 hideGUI=true emits hud.hidden=1");
+            checkEq(afterFirst + 1, b.setConfigCalls.get(), "1.7.10 transition emits exactly once");
+
+            // onSectionDirty skips ChunkIngestRing when Vessel & hooks 40..42 are off.
+            V11World17 world = new V11World17();
+            V11Chunk17 chunk = new V11Chunk17(world, 2, 3);
+            check(!ad.onSectionDirty(chunk, 4, true), "1.7.10 onSectionDirty skipped when Vessel & hooks off");
+            checkEq(0, chunk.storageReads, "1.7.10 chunk storage untouched when gated");
+            VesselPatchHooks.setEnabled(true);
+            VesselAotRuntime.drawStateCache().putSection(0, 2, 4, 3, "b17", 1L);
+            check(ad.onSectionDirty(chunk, 4, true), "1.7.10 onSectionDirty runs when Vessel enabled");
+            check(chunk.storageReads > 0, "1.7.10 chunk storage read when Vessel enabled");
+            check(VesselAotRuntime.drawStateCache().getSection(0, 2, 4, 3) == null,
+                "1.7.10 onSectionDirty forwarded to VesselPatchHooks");
+
+            // CMD_SYNTH_MOUSE (36) + re-entrancy suppression of pollInput().
+            byte[] click = HostWorldActions.encodeSynthMouse(
+                100.0f, 50.0f, HostAbi.SYNTH_MOUSE_BUTTON_LEFT, HostAbi.SYNTH_MOUSE_ACTION_DOWN, 0);
+            check(ad.onClientCommand(HostAbi.CMD_SYNTH_MOUSE, 0, click, 0, click.length), "1.7.10 CMD_SYNTH_MOUSE handled");
+            checkEq(1, scr.clicks, "1.7.10 GuiScreen.mouseClicked invoked");
+            check(scr.sawDispatchingFlag, "1.7.10 dispatching synthetic mouse flag set during callback");
+            checkEq(0, mousePolls.get(), "1.7.10 pollInput suppressed mouse read during synthetic dispatch");
+
+            // CMD_DROP_ITEMS (10) pending queue + flush on onServerTick, and CMD_TELEPORT (4).
+            V11Srv17 srv = new V11Srv17();
+            V11Player17 pl = new V11Player17(world);
+            srv.cfg.playerEntityList.add(pl);
+            V11Item17 customItem = new V11Item17();
+            ad.registerItemBinding(1, "demo:gear", 4096, customItem);
+            long keyBits = HostWorldActions.packItemKey(Xxh64.hash("demo:gear"), 0);
+            byte[] drop = HostWorldActions.encodeDropItems(0, 0, 5, 64, 6, keyBits, 3L);
+            check(ad.onServerCommand(HostAbi.CMD_DROP_ITEMS, 0, drop, 0, drop.length), "1.7.10 CMD_DROP_ITEMS queued");
+            checkEq(1, ad.worldActions().pendingDropCount(), "1.7.10 drop pending before server attach");
+            srv.ow = world;
+            ad.onServerTick(srv);
+            checkEq(0, ad.worldActions().pendingDropCount(), "1.7.10 drop flushed on server tick");
+            checkEq(1, world.spawned.size(), "1.7.10 spawned EntityItem on flush");
+
+            byte[] tp = HostWorldActions.encodeTeleport(12.5, 70.0, -4.5, 0, 90.0f, 15.0f, 0);
+            check(ad.onServerCommand(HostAbi.CMD_TELEPORT, 0, tp, 0, tp.length), "1.7.10 CMD_TELEPORT handled");
+            checkEq(1, pl.playerNetServerHandler.calls, "1.7.10 setPlayerLocation invoked");
+            check(Math.abs(pl.playerNetServerHandler.x - 12.5) < 1e-6, "1.7.10 teleport x updated");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+            VesselPatchHooks.resetForTest();
+        }
+    }
     private static byte[] buildMvmap(int mcCode, String[][] classes, String[][] fields, String[][] methods) throws IOException {
         List<Rec> recs = new ArrayList<Rec>();
         for (String[] c : classes) {
@@ -989,6 +1413,10 @@ public final class HostCoreRuntimeTest {
         private final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
         final Map<String, String> configs = Collections.synchronizedMap(new LinkedHashMap<String, String>());
         final AtomicInteger setConfigCalls = new AtomicInteger();
+        final AtomicInteger lastTrapCalls = new AtomicInteger();
+        volatile int nextDispatchRc;
+        volatile int nextTrapCode;
+        volatile long hooksMask;
         volatile boolean bound = true;
         volatile byte[] shaderStateResponse;
         final AtomicInteger shaderStateQueries = new AtomicInteger();
@@ -1007,9 +1435,15 @@ public final class HostCoreRuntimeTest {
             return r;
         }
         @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
-        @Override public int init(long frameAddr, long glLoaderAddr) { return 0; }
+        @Override public synchronized int init(long frameAddr, long glLoaderAddr) {
+            HeapRegion f = regions.get(Long.valueOf(frameAddr));
+            if (f != null && hooksMask != 0L) {
+                f.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, hooksMask);
+            }
+            return 0;
+        }
         @Override public void shutdown() {}
-        @Override public int dispatch(long frameAddr, long hookBit) { return 0; }
+        @Override public int dispatch(long frameAddr, long hookBit) { return nextDispatchRc; }
         @Override public int pollControl(long frameAddr) { return 0; }
         @Override public void onResize(long frameAddr, int width, int height) {}
         @Override public long mmapClot(long slot, String clotPath) { return 4096L; }
@@ -1043,7 +1477,10 @@ public final class HostCoreRuntimeTest {
         }
         @Override public int threadEnter() { return 0; }
         @Override public void threadLeave() {}
-        @Override public int lastTrap() { return 0; }
+        @Override public int lastTrap() {
+            lastTrapCalls.incrementAndGet();
+            return nextTrapCode;
+        }
         @Override public void releaseFence() {}
         @Override public void acquireFence() {}
         @Override public long loadLongAcquire(long addr) { return 0L; }

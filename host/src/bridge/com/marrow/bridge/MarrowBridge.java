@@ -46,6 +46,7 @@ public final class MarrowBridge {
     public static volatile int shapeGeneration;
     public static volatile int fogOverrideRgba;
     public static volatile boolean hasRenderLayers;
+    public static volatile boolean suppressVanillaClouds = false;
 
     private static final ThreadLocal<int[]> ACTIVE_RENDER_LAYER = new ThreadLocal<int[]>() {
         @Override
@@ -294,6 +295,11 @@ public final class MarrowBridge {
     public static void resetErrorsForTest() {
         ERROR_COUNT.set(0L);
         lastError = null;
+    }
+
+    /** Returns {@code true} when an active shader pack suppresses vanilla cloud rendering. */
+    public static boolean shouldSkipVanillaClouds() {
+        return suppressVanillaClouds;
     }
 
     /** Installs or clears the optional {@link GbufferListener} (leave {@code null} when shaders are off). */

@@ -88,6 +88,16 @@ public final class MinecraftAdapter21
 
     /** ABI v2 {@code CMD_OPEN_SCREEN} payload length in bytes. */
     public static final int CMD_OPEN_SCREEN_BYTES = 16;
+    private static final long TERRAIN_INGEST_HOOK_MASK =
+        HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_ENTITY_CULL;
+    private static final MethodType MT_O_ = MethodType.methodType(Object.class);
+    private static final MethodType MT_O_O = MethodType.methodType(Object.class, Object.class);
+    private static final MethodType MT_O_OO = MethodType.methodType(Object.class, Object.class, Object.class);
+    private static final MethodType MT_O_S = MethodType.methodType(Object.class, String.class);
+    private static final MethodType MT_I_O = MethodType.methodType(int.class, Object.class);
+    private static final MethodType MT_J_O = MethodType.methodType(long.class, Object.class);
+    private static final MethodType MT_D_O = MethodType.methodType(double.class, Object.class);
+    private static final MethodType MT_Z_O = MethodType.methodType(boolean.class, Object.class);
 
     /** Default Minecraft near clip plane in blocks. */
     public static final float DEFAULT_NEAR_PLANE = 0.05f;
@@ -358,6 +368,12 @@ public final class MinecraftAdapter21
     private final ConcurrentHashMap<Long, Object> activeSoundVoices = new ConcurrentHashMap<Long, Object>();
     private final SoundCommandQueue.SoundPlayer soundPlayer = new AdapterSoundPlayer();
 
+    private final Object worldActionsLock = new Object();
+    private volatile HostWorldActions worldActions;
+    private volatile HostWorldActions.ReflectiveItemStackResolver worldActionsResolver;
+    private volatile boolean hasPendingDrops;
+    private int lastHideGui = -1;
+
     private volatile ClassLoader boundPatchBridgeLoader;
     private final ConcurrentHashMap<Integer, Object> hostPatchByMetaId = new ConcurrentHashMap<Integer, Object>();
     private final Map<Object, Integer> metaIdByHostPatch =
@@ -427,6 +443,68 @@ public final class MinecraftAdapter21
         synchronized (portBusLock) {
             this.portBusBridge = null;
             this.portBusBridgeLoader = null;
+        }
+        synchronized (worldActionsLock) {
+            HostWorldActions hwa = this.worldActions;
+            if (hwa != null) {
+                hwa.clearPendingDrops();
+            }
+            this.worldActions = null;
+            this.worldActionsResolver = null;
+            this.hasPendingDrops = false;
+        }
+        this.lastHideGui = -1;
+    }
+
+    /** Returns the lazily created {@link HostWorldActions} instance, or {@code null} without mappings. */
+    public HostWorldActions worldActions() {
+        return ensureWorldActions(activeServerOrMc());
+    }
+
+    private HostWorldActions ensureWorldActions(Object hint) {
+        HostWorldActions existing = this.worldActions;
+        if (existing != null) {
+            return existing;
+        }
+        SymbolTable sym = runtime.symbolTable();
+        if (sym == null) {
+            return null;
+        }
+        ClassLoader cl = hint != null ? hint.getClass().getClassLoader() : resolveGameClassLoader();
+        if (cl != null && !runtime.hasModernComponentPatchBridge()) {
+            Handles hnd = ensureHandlesForLoader(cl);
+            if (hnd != null) {
+                bindModernPatchBridgeOnce(hnd);
+            }
+        }
+        synchronized (worldActionsLock) {
+            existing = this.worldActions;
+            if (existing != null) {
+                return existing;
+            }
+            HostWorldActions.ReflectiveItemStackResolver resolver =
+                new HostWorldActions.ReflectiveItemStackResolver(
+                    HostAbi.MC_1_21_1, sym, cl, runtime.componentBridge(),
+                    runtime.modernComponentSerializer(), null, diag);
+            for (Map.Entry<String, Object> e : registeredItemsById.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    resolver.registerItem(e.getKey(), e.getValue());
+                }
+            }
+            for (Map.Entry<Long, Object> e : itemsByHash.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    resolver.registerItemByHash(e.getKey().longValue(), e.getValue());
+                }
+            }
+            for (Map.Entry<Integer, Object> e : hostPatchByMetaId.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    resolver.registerHostPatch(e.getKey().intValue(), e.getValue());
+                }
+            }
+            HostWorldActions created = new HostWorldActions(HostAbi.MC_1_21_1, sym, cl, resolver, diag);
+            this.worldActionsResolver = resolver;
+            this.worldActions = created;
+            return created;
         }
     }
 
@@ -549,6 +627,7 @@ public final class MinecraftAdapter21
 
     @Override
     public void onInit(Object mc, int versionTag) {
+        this.lastHideGui = -1;
         if (mc != null) {
             this.minecraftInstance = mc;
             runtime.setClientInstance(mc);
@@ -665,6 +744,12 @@ public final class MinecraftAdapter21
         playersById.clear();
         runtime.playerInvSync().clearAll();
         requestDestroyShadowResources(true);
+        hasPendingDrops = false;
+        HostWorldActions hwa = this.worldActions;
+        if (hwa != null) {
+            hwa.clearPendingDrops();
+        }
+        this.lastHideGui = -1;
         renderThread = null;
         runtime.shutdown();
     }
@@ -716,6 +801,9 @@ public final class MinecraftAdapter21
             (vanillaScreen != null || isMarrowScreenOpen()) ? 1 : 0);
         int out = runtime.onFrameBegin(mc);
         OffHeapRegion frame = runtime.hostFrame();
+        if (VesselPatchHooks.ENABLED) {
+            forwardVesselBeginFrame(frame);
+        }
         runtime.onShaderFrameBegin(frame != null ? frame.address() : 0L);
         try {
             applyClientControlOutputs(mc, out);
@@ -814,9 +902,29 @@ public final class MinecraftAdapter21
         return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
-    /** Releases any managed shadow framebuffer target on world unload. */
+    /** Releases any managed shadow framebuffer target and notifies Vessel on world unload. */
     public void onWorldUnload() {
         requestDestroyShadowResources(false);
+        OffHeapRegion frame = runtime.hostFrame();
+        VesselPatchHooks.onWorldUnload(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0);
+    }
+
+    private void forwardVesselBeginFrame(OffHeapRegion frame) {
+        RenderFrameSync rfs = runtime.renderFrameSync();
+        InputDpiNormalizer.Viewport vp = runtime.inputNormalizer().getCurrentViewport();
+        float aspect = (vp.fbWidth > 0 && vp.fbHeight > 0)
+            ? ((float) vp.fbWidth / (float) vp.fbHeight)
+            : (16.0f / 9.0f);
+        int dim = frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0;
+        long frameIdx = frame != null ? frame.getLong(HostAbi.HF_FRAME_INDEX) : runtime.frameCount();
+        VesselPatchHooks.beginFrame(
+            dim,
+            rfs.getCamX(), rfs.getCamY(), rfs.getCamZ(),
+            rfs.getYaw(), rfs.getPitch(),
+            rfs.getEffectiveFovDeg(),
+            aspect,
+            rfs.getDepthNear(), rfs.getDepthFar(),
+            frameIdx);
     }
 
     void setShadowGlForTest(ShaderShadowPassDriver.ShadowGl gl) {
@@ -1022,8 +1130,11 @@ public final class MinecraftAdapter21
             return;
         }
         runtime.hostFrame().putInt(HostAbi.HF_CHUNK_DIRTY, 1);
-        ingestDirtySection(levelRenderer, sx, sy, sz);
-        runtime.dispatchIfActive(HostAbi.HOOK_TERRAIN_REBUILD);
+        boolean vesselOn = VesselPatchHooks.ENABLED;
+        if (vesselOn || (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) != 0L) {
+            ingestDirtySection(levelRenderer, sx, sy, sz, vesselOn);
+            runtime.dispatchIfActive(HostAbi.HOOK_TERRAIN_REBUILD);
+        }
     }
 
     private void resetDirtySectionDedup() {
@@ -1168,7 +1279,7 @@ public final class MinecraftAdapter21
 
     /** Handles {@code MouseHandler.onMove(long, double, double)}. */
     public void onMouseMove(long window, double xpos, double ypos) {
-        if (isForeignWindow(window)) {
+        if (HostWorldActions.isCurrentThreadDispatchingSyntheticMouse() || isForeignWindow(window)) {
             return;
         }
         InputDpiNormalizer.MousePos pos = runtime.inputNormalizer().updateGlfwMouse(xpos, ypos);
@@ -1180,7 +1291,7 @@ public final class MinecraftAdapter21
 
     /** Handles {@code MouseHandler.onPress(long, int, int, int)}. Returns {@code true} to veto vanilla. */
     public boolean onMouseButton(long window, int button, int action, int mods) {
-        if (isForeignWindow(window)) {
+        if (HostWorldActions.isCurrentThreadDispatchingSyntheticMouse() || isForeignWindow(window)) {
             return false;
         }
         boolean wasOpen = marrowScreenOpen;
@@ -1230,6 +1341,11 @@ public final class MinecraftAdapter21
             Handles hnd = ensureHandles(server);
             if (hnd != null) {
                 syncAllPlayers(hnd, server);
+            }
+            HostWorldActions hwa = this.worldActions;
+            if (hasPendingDrops && hwa != null) {
+                hwa.flushPendingDrops(server);
+                hasPendingDrops = hwa.pendingDropCount() > 0;
             }
         }
         runtime.onServerTick(server);
@@ -1373,6 +1489,9 @@ public final class MinecraftAdapter21
             if (kind == HostAbi.EV_CHUNK_LOAD) {
                 ingestChunk(hnd, level, chunkOrPos, dim, cx, cz);
             } else if (kind == HostAbi.EV_CHUNK_UNLOAD) {
+                if (VesselPatchHooks.ENABLED) {
+                    VesselPatchHooks.onChunkUnload(dim, cx, cz);
+                }
                 emitUnloadColumn(dim, cx, cz);
             }
         }
@@ -1770,6 +1889,10 @@ public final class MinecraftAdapter21
                 return handlePortMirrorSync(flags, payload, offset, length);
             case HostAbi.CMD_EXEC:
                 return handleExecCommand(payload, offset, length);
+            case HostAbi.CMD_DROP_ITEMS:
+                return handleDropItems(payload, offset, length);
+            case HostAbi.CMD_TELEPORT:
+                return handleTeleport(flags, payload, offset, length);
             default:
                 return false;
         }
@@ -1792,9 +1915,70 @@ public final class MinecraftAdapter21
                 return handleOpenScreen(flags, payload, offset, length);
             case HostAbi.CMD_SELECT_HOTBAR:
                 return handleSelectHotbar(flags, payload, offset, length);
+            case HostAbi.CMD_SYNTH_MOUSE:
+                return handleSynthMouse(payload, offset, length);
             default:
                 return false;
         }
+    }
+
+    private boolean handleDropItems(byte[] payload, int offset, int length) {
+        final Handles hnd = ensureHandles(activeServerOrMc());
+        final Object srv = activeServer(hnd);
+        final HostWorldActions hwa = ensureWorldActions(srv != null ? srv : minecraftInstance);
+        if (hwa == null) {
+            return false;
+        }
+        final HostWorldActions.DropItemsCommand cmd = HostWorldActions.decodeDropItems(payload, offset, length);
+        if (cmd == null) {
+            return hwa.handleDropItems(srv, payload, offset, length);
+        }
+        if (srv != null && !isSameServerThread(hnd, srv) && srv instanceof Executor) {
+            runOnServer(hnd, srv, new Runnable() {
+                @Override
+                public void run() {
+                    hwa.handleDropItems(srv, cmd);
+                    if (hwa.pendingDropCount() > 0) {
+                        hasPendingDrops = true;
+                    }
+                }
+            });
+            return true;
+        }
+        boolean ok = hwa.handleDropItems(srv, cmd);
+        if (hwa.pendingDropCount() > 0) {
+            hasPendingDrops = true;
+        }
+        return ok;
+    }
+
+    private boolean handleTeleport(int flags, byte[] payload, int offset, int length) {
+        final Handles hnd = ensureHandles(activeServerOrMc());
+        final Object srv = activeServer(hnd);
+        final HostWorldActions hwa = ensureWorldActions(srv != null ? srv : minecraftInstance);
+        if (hwa == null) {
+            return false;
+        }
+        final HostWorldActions.TeleportCommand cmd = HostWorldActions.decodeTeleport(flags, payload, offset, length);
+        if (cmd == null) {
+            return hwa.handleTeleport(srv, flags, payload, offset, length);
+        }
+        if (srv != null && !isSameServerThread(hnd, srv) && srv instanceof Executor) {
+            runOnServer(hnd, srv, new Runnable() {
+                @Override
+                public void run() {
+                    hwa.handleTeleport(srv, cmd);
+                }
+            });
+            return true;
+        }
+        return hwa.handleTeleport(srv, cmd);
+    }
+
+    private boolean handleSynthMouse(byte[] payload, int offset, int length) {
+        Object mc = minecraftInstance;
+        HostWorldActions hwa = ensureWorldActions(mc);
+        return hwa != null && hwa.handleSynthMouse(mc, payload, offset, length);
     }
 
     private boolean handleSetBlock(int flags, byte[] payload, int offset, int length) {
@@ -1982,8 +2166,8 @@ public final class MinecraftAdapter21
             return;
         }
         try {
-            Object mouse = hnd.gMcMouse.invoke(mc);
-            if (mouse != null && (boolean) hnd.mMouseGrabbed.invoke(mouse)) {
+            Object mouse = hnd.gMcMouse.invokeExact(mc);
+            if (mouse != null && (boolean) hnd.mMouseGrabbed.invokeExact(mouse)) {
                 setCursorGrab(false);
             }
         } catch (Throwable t) {
@@ -1998,7 +2182,7 @@ public final class MinecraftAdapter21
             return;
         }
         try {
-            Object options = hnd.gMcOptions.invoke(mc);
+            Object options = hnd.gMcOptions.invokeExact(mc);
             if (options == null) {
                 return;
             }
@@ -2023,7 +2207,7 @@ public final class MinecraftAdapter21
         Handles hnd = ensureHandles(mc);
         if (mc != null && hnd != null && hnd.gMcMouse != null) {
             try {
-                Object mouse = hnd.gMcMouse.invoke(mc);
+                Object mouse = hnd.gMcMouse.invokeExact(mc);
                 if (mouse != null) {
                     if (!grab) {
                         if (hnd.mMouseRelease != null) {
@@ -2057,9 +2241,9 @@ public final class MinecraftAdapter21
         Handles hnd = handles;
         if (mc != null && hnd != null && hnd.mMcWindow != null && hnd.mWinHandle != null) {
             try {
-                Object winObj = hnd.mMcWindow.invoke(mc);
+                Object winObj = hnd.mMcWindow.invokeExact(mc);
                 if (winObj != null) {
-                    win = (long) hnd.mWinHandle.invoke(winObj);
+                    win = (long) hnd.mWinHandle.invokeExact(winObj);
                     if (win != 0L) {
                         this.windowHandle = win;
                     }
@@ -2257,33 +2441,47 @@ public final class MinecraftAdapter21
         OffHeapRegion frame = runtime.hostFrame();
         try {
             if (hnd.mMcMainRt != null) {
-                Object rt = hnd.mMcMainRt.invoke(mc);
+                Object rt = hnd.mMcMainRt.invokeExact(mc);
                 if (rt != null) {
                     if (hnd.gRtFboId != null) {
-                        rfs.setMainFboId((int) hnd.gRtFboId.invoke(rt));
+                        rfs.setMainFboId((int) hnd.gRtFboId.invokeExact(rt));
                     }
                     if (hnd.mRtColorTex != null) {
-                        frame.putInt(HostAbi.HF_MAIN_COLOR_TEX, (int) hnd.mRtColorTex.invoke(rt));
+                        frame.putInt(HostAbi.HF_MAIN_COLOR_TEX, (int) hnd.mRtColorTex.invokeExact(rt));
                     }
                     if (hnd.mRtDepthTex != null) {
-                        frame.putInt(HostAbi.HF_MAIN_DEPTH_TEX, (int) hnd.mRtDepthTex.invoke(rt));
+                        frame.putInt(HostAbi.HF_MAIN_DEPTH_TEX, (int) hnd.mRtDepthTex.invokeExact(rt));
                     }
                     if (frame.getInt(HostAbi.HF_FB_WIDTH) <= 0 && hnd.gRtWidth != null && hnd.gRtHeight != null) {
-                        int rw = (int) hnd.gRtWidth.invoke(rt);
-                        int rh = (int) hnd.gRtHeight.invoke(rt);
+                        int rw = (int) hnd.gRtWidth.invokeExact(rt);
+                        int rh = (int) hnd.gRtHeight.invokeExact(rt);
                         if (rw > 0 && rh > 0) {
                             runtime.inputNormalizer().updateGlfwViewport(rw, rh, rw, rh, 0);
                         }
                     }
                 }
             }
-            Object screen = hnd.gMcScreen != null ? hnd.gMcScreen.invoke(mc) : null;
+            Object screen = hnd.gMcScreen != null ? hnd.gMcScreen.invokeExact(mc) : null;
             frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, (screen != null || isMarrowScreenOpen()) ? 1 : 0);
             pollResourceReloadAndSplash(hnd, mc, screen);
             if (hnd.gMcMouse != null && hnd.mMouseGrabbed != null) {
-                Object mouse = hnd.gMcMouse.invoke(mc);
+                Object mouse = hnd.gMcMouse.invokeExact(mc);
                 if (mouse != null) {
-                    frame.putInt(HostAbi.HF_CURSOR_GRABBED, ((boolean) hnd.mMouseGrabbed.invoke(mouse)) ? 1 : 0);
+                    frame.putInt(HostAbi.HF_CURSOR_GRABBED, ((boolean) hnd.mMouseGrabbed.invokeExact(mouse)) ? 1 : 0);
+                }
+            }
+            if (hnd.gMcOptions != null && hnd.gOptHideGui != null) {
+                Object options = hnd.gMcOptions.invokeExact(mc);
+                if (options != null) {
+                    boolean hidden = (boolean) hnd.gOptHideGui.invokeExact(options);
+                    int state = hidden ? 1 : 0;
+                    if (state != this.lastHideGui) {
+                        NativeBackend backend = runtime.backend();
+                        if (backend.isBound() && !runtime.isShutdown()) {
+                            this.lastHideGui = state;
+                            backend.setConfig(0L, "hud.hidden", hidden ? "1" : "0");
+                        }
+                    }
                 }
             }
             syncTextures(hnd, mc, rfs);
@@ -2297,21 +2495,21 @@ public final class MinecraftAdapter21
             return;
         }
         try {
-            Object win = hnd.mMcWindow.invoke(mc);
+            Object win = hnd.mMcWindow.invokeExact(mc);
             if (win == null) {
                 return;
             }
             if (hnd.mWinHandle != null) {
-                this.windowHandle = (long) hnd.mWinHandle.invoke(win);
+                this.windowHandle = (long) hnd.mWinHandle.invokeExact(win);
             }
             if (hnd.mWinWidth != null && hnd.mWinHeight != null
                 && hnd.mWinScreenWidth != null && hnd.mWinScreenHeight != null) {
-                int fbW = (int) hnd.mWinWidth.invoke(win);
-                int fbH = (int) hnd.mWinHeight.invoke(win);
-                int winW = (int) hnd.mWinScreenWidth.invoke(win);
-                int winH = (int) hnd.mWinScreenHeight.invoke(win);
+                int fbW = (int) hnd.mWinWidth.invokeExact(win);
+                int fbH = (int) hnd.mWinHeight.invokeExact(win);
+                int winW = (int) hnd.mWinScreenWidth.invokeExact(win);
+                int winH = (int) hnd.mWinScreenHeight.invokeExact(win);
                 int scale = hnd.mWinGuiScale != null
-                    ? (int) Math.max(0L, Math.round((double) hnd.mWinGuiScale.invoke(win)))
+                    ? (int) Math.max(0L, Math.round((double) hnd.mWinGuiScale.invokeExact(win)))
                     : 0;
                 if (fbW > 0 && fbH > 0) {
                     runtime.inputNormalizer().updateGlfwViewport(fbW, fbH, winW > 0 ? winW : fbW, winH > 0 ? winH : fbH, scale);
@@ -2324,19 +2522,19 @@ public final class MinecraftAdapter21
 
     private void syncTextures(Handles hnd, Object mc, RenderFrameSync rfs) {
         try {
-            Object texMgr = (hnd.mMcTextureManager != null) ? hnd.mMcTextureManager.invoke(mc) : null;
+            Object texMgr = (hnd.mMcTextureManager != null) ? hnd.mMcTextureManager.invokeExact(mc) : null;
             if (texMgr != null && hnd.mTmGetTexture != null && hnd.mTexGetId != null) {
                 Object atlasLoc = resolveBlocksAtlasLocation(hnd);
                 if (atlasLoc != null) {
-                    Object atlasTex = hnd.mTmGetTexture.invoke(texMgr, atlasLoc);
+                    Object atlasTex = hnd.mTmGetTexture.invokeExact(texMgr, atlasLoc);
                     if (atlasTex != null) {
-                        rfs.setTerrainAtlasTexId((int) hnd.mTexGetId.invoke(atlasTex));
+                        rfs.setTerrainAtlasTexId((int) hnd.mTexGetId.invokeExact(atlasTex));
                     }
                 }
             }
-            Object gr = hnd.gMcGameRenderer != null ? hnd.gMcGameRenderer.invoke(mc) : null;
+            Object gr = hnd.gMcGameRenderer != null ? hnd.gMcGameRenderer.invokeExact(mc) : null;
             if (gr != null && hnd.mGrLightTexture != null) {
-                Object lt = hnd.mGrLightTexture.invoke(gr);
+                Object lt = hnd.mGrLightTexture.invokeExact(gr);
                 if (lt != null) {
                     int lmId = readLightmapTexId(hnd, texMgr, lt);
                     if (lmId >= 0) {
@@ -2356,10 +2554,10 @@ public final class MinecraftAdapter21
         }
         Object loc = null;
         if (hnd.gAtlasLocationBlocks != null) {
-            loc = hnd.gAtlasLocationBlocks.invoke();
+            loc = hnd.gAtlasLocationBlocks.invokeExact();
         }
         if (loc == null && hnd.mRlTryParse != null) {
-            loc = hnd.mRlTryParse.invoke(BLOCKS_ATLAS_ID);
+            loc = hnd.mRlTryParse.invokeExact(BLOCKS_ATLAS_ID);
         }
         if (loc != null) {
             cachedBlocksAtlasLoc = loc;
@@ -2369,17 +2567,17 @@ public final class MinecraftAdapter21
 
     private int readLightmapTexId(Handles hnd, Object texMgr, Object lightTexture) throws Throwable {
         if (hnd.gLtDynamicTex != null && hnd.mTexGetId != null) {
-            Object dynTex = hnd.gLtDynamicTex.invoke(lightTexture);
+            Object dynTex = hnd.gLtDynamicTex.invokeExact(lightTexture);
             if (dynTex != null) {
-                return (int) hnd.mTexGetId.invoke(dynTex);
+                return (int) hnd.mTexGetId.invokeExact(dynTex);
             }
         }
         if (texMgr != null && hnd.gLtTexLoc != null && hnd.mTmGetTexture != null && hnd.mTexGetId != null) {
-            Object loc = hnd.gLtTexLoc.invoke(lightTexture);
+            Object loc = hnd.gLtTexLoc.invokeExact(lightTexture);
             if (loc != null) {
-                Object tex = hnd.mTmGetTexture.invoke(texMgr, loc);
+                Object tex = hnd.mTmGetTexture.invokeExact(texMgr, loc);
                 if (tex != null) {
-                    return (int) hnd.mTexGetId.invoke(tex);
+                    return (int) hnd.mTexGetId.invokeExact(tex);
                 }
             }
         }
@@ -2427,7 +2625,7 @@ public final class MinecraftAdapter21
                 }
             }
             boolean hasCamPos = false;
-            Object gr = (mc != null && hnd.gMcGameRenderer != null) ? hnd.gMcGameRenderer.invoke(mc) : null;
+            Object gr = (mc != null && hnd.gMcGameRenderer != null) ? hnd.gMcGameRenderer.invokeExact(mc) : null;
             if (gr == null && hookTarget != null && hnd.clsGameRenderer != null && hnd.clsGameRenderer.isInstance(hookTarget)) {
                 gr = hookTarget;
             }
@@ -2807,7 +3005,7 @@ public final class MinecraftAdapter21
 
     private void setBotKeys(Handles hnd, Object mc, int mask, Object pl) throws Throwable {
         if (hnd.gMcOptions != null && hnd.mKeySetDown != null) {
-            Object options = hnd.gMcOptions.invoke(mc);
+            Object options = hnd.gMcOptions.invokeExact(mc);
             if (options != null) {
                 for (int i = 0; i < hnd.movementKeyGetters.length; i++) {
                     MethodHandle getter = hnd.movementKeyGetters[i];
@@ -2848,9 +3046,9 @@ public final class MinecraftAdapter21
         }
         long win = this.windowHandle;
         if (win == 0L && hnd.mMcWindow != null && hnd.mWinHandle != null) {
-            Object winObj = hnd.mMcWindow.invoke(mc);
+            Object winObj = hnd.mMcWindow.invokeExact(mc);
             if (winObj != null) {
-                win = (long) hnd.mWinHandle.invoke(winObj);
+                win = (long) hnd.mWinHandle.invokeExact(winObj);
                 if (win != 0L) {
                     this.windowHandle = win;
                 }
@@ -2954,7 +3152,7 @@ public final class MinecraftAdapter21
         }
         try {
             if (hnd.gMcGameRenderer != null && hnd.mGrMainCamera != null) {
-                Object gr = hnd.gMcGameRenderer.invoke(mc);
+                Object gr = hnd.gMcGameRenderer.invokeExact(mc);
                 Object cam = gr != null ? hnd.mGrMainCamera.invoke(gr) : null;
                 if (cam != null) {
                     if (hnd.mCamSetPos != null) {
@@ -3460,7 +3658,7 @@ public final class MinecraftAdapter21
                     return null;
                 }
                 Object reg = hnd.gRegBlock.invoke();
-                Object rl = hnd.mRlTryParse.invoke(normId);
+                Object rl = hnd.mRlTryParse.invokeExact(normId);
                 if (reg == null || rl == null || !(boolean) hnd.mRegContains.invoke(reg, rl)) {
                     diag.warn("MC21_BLOCK_ID_MISS", "Unknown block id: " + normId);
                     return null;
@@ -3754,7 +3952,7 @@ public final class MinecraftAdapter21
             return null;
         }
         try {
-            return hnd.gMcScreen.invoke(mc);
+            return hnd.gMcScreen.invokeExact(mc);
         } catch (Throwable t) {
             handleInvokeError("Minecraft.screen", t);
             return null;
@@ -3766,7 +3964,7 @@ public final class MinecraftAdapter21
             return;
         }
         try {
-            Object overlay = hnd.mMcGetOverlay != null ? hnd.mMcGetOverlay.invoke(mc) : hnd.gMcOverlay.invoke(mc);
+            Object overlay = hnd.mMcGetOverlay != null ? hnd.mMcGetOverlay.invokeExact(mc) : hnd.gMcOverlay.invokeExact(mc);
             if (overlay != null) {
                 if (!reloadOverlayActive) {
                     reloadOverlayActive = true;
@@ -4522,6 +4720,10 @@ public final class MinecraftAdapter21
                         registerBlockItemInByBlock(byBlockMap, mBiRegisterBlocks, blk, item, it.id);
                     }
                     registeredItemsById.put(it.id, item);
+                    HostWorldActions.ReflectiveItemStackResolver waResolver = this.worldActionsResolver;
+                    if (waResolver != null) {
+                        waResolver.registerItem(it.id, item);
+                    }
                     recordCreativeItem(item);
                     long ih = Xxh64.hash(it.id);
                     itemsByHash.put(Long.valueOf(ih), item);
@@ -5224,6 +5426,10 @@ public final class MinecraftAdapter21
         }
         if (metaId != ComponentInternBridge.META_ID_EMPTY) {
             hostPatchByMetaId.put(Integer.valueOf(metaId), patch);
+            HostWorldActions.ReflectiveItemStackResolver waResolver = this.worldActionsResolver;
+            if (waResolver != null) {
+                waResolver.registerHostPatch(metaId, patch);
+            }
             metaIdByHostPatch.put(patch, Integer.valueOf(metaId));
         }
         return metaId;
@@ -6026,12 +6232,13 @@ public final class MinecraftAdapter21
         }
     }
 
-    private void ingestDirtySection(Object levelRenderer, int sx, int sy, int sz) {
-        Handles hnd = ensureHandles(levelRenderer != null ? levelRenderer : minecraftInstance);
-        if (hnd == null || hnd.mChunkGetSections == null) {
-            return;
-        }
+    private void ingestDirtySection(Object levelRenderer, int sx, int sy, int sz, boolean notifyVessel) {
+        boolean vesselNotified = false;
         try {
+            Handles hnd = ensureHandles(levelRenderer != null ? levelRenderer : minecraftInstance);
+            if (hnd == null) {
+                return;
+            }
             Object level = null;
             if (levelRenderer != null && hnd.gLrLevel != null) {
                 level = hnd.gLrLevel.invoke(levelRenderer);
@@ -6041,6 +6248,14 @@ public final class MinecraftAdapter21
                 level = hnd.gMcLevel.invoke(mc);
             }
             if (level == null) {
+                return;
+            }
+            int dim = readDimensionId(hnd, level);
+            if (notifyVessel) {
+                VesselPatchHooks.onSectionDirty(dim, sx, sy, sz);
+                vesselNotified = true;
+            }
+            if (hnd.mChunkGetSections == null) {
                 return;
             }
             Object chunk = getChunkNow(hnd, level, sx, sz);
@@ -6057,7 +6272,6 @@ public final class MinecraftAdapter21
             if (idx < 0 || idx >= sections.length) {
                 return;
             }
-            int dim = readDimensionId(hnd, level);
             Object section = sections[idx];
             if (section == null) {
                 emitUnloadSection(dim, sx, sy, sz);
@@ -6074,6 +6288,11 @@ public final class MinecraftAdapter21
                 throw (VirtualMachineError) t;
             }
             logOnceInfo("MC21_INGEST_DIRTY_ERR", "ingestDirtySection failed: " + t.getMessage());
+        } finally {
+            if (notifyVessel && !vesselNotified) {
+                OffHeapRegion frame = runtime.hostFrame();
+                VesselPatchHooks.onSectionDirty(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0, sx, sy, sz);
+            }
         }
     }
 
@@ -6709,6 +6928,10 @@ public final class MinecraftAdapter21
         }
     }
 
+    private static MethodHandle adapt(MethodHandle mh, MethodType mt) {
+        return mh != null ? mh.asType(mt) : null;
+    }
+
     private MethodHandle bindFieldGetter(ClassLoader cl, SymbolTable symbols, String owner, String name, boolean isStatic) {
         return bindField(cl, symbols, owner, name, isStatic, true);
     }
@@ -6835,6 +7058,7 @@ public final class MinecraftAdapter21
         final MethodHandle mMouseGrab;
         final MethodHandle mMouseRelease;
         final MethodHandle mMouseSetIgnoreFirstMove;
+        final MethodHandle gOptHideGui;
         final MethodHandle[] movementKeyGetters = new MethodHandle[MOVEMENT_KEY_FIELDS.length];
         final MethodHandle mKeySetDown;
         final MethodHandle mKbKeyPress;
@@ -7064,20 +7288,20 @@ public final class MinecraftAdapter21
             clsChunkPos = a.resolveClass(cl, s, Mc21PatchPlan.MOJANG_CHUNK_POS);
 
             gMcLevelRenderer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "levelRenderer", false);
-            gMcGameRenderer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "gameRenderer", false);
-            gMcMouse = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "mouseHandler", false);
+            gMcGameRenderer = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "gameRenderer", false), MT_O_O);
+            gMcMouse = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "mouseHandler", false), MT_O_O);
             gMcKeyboard = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "keyboardHandler", false);
-            gMcOptions = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "options", false);
+            gMcOptions = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "options", false), MT_O_O);
             gMcLevel = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "level", false);
             gMcPlayer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "player", false);
-            gMcScreen = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "screen", false);
-            gMcOverlay = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "overlay", false);
-            mMcGetOverlay = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getOverlay",
-                "()Lnet/minecraft/client/gui/screens/Overlay;", false);
-            mMcMainRt = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getMainRenderTarget",
-                "()L" + Mc21PatchPlan.MOJANG_RENDER_TARGET + ";", false);
-            mMcWindow = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getWindow",
-                "()L" + Mc21PatchPlan.MOJANG_WINDOW + ";", false);
+            gMcScreen = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "screen", false), MT_O_O);
+            gMcOverlay = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "overlay", false), MT_O_O);
+            mMcGetOverlay = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getOverlay",
+                "()Lnet/minecraft/client/gui/screens/Overlay;", false), MT_O_O);
+            mMcMainRt = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getMainRenderTarget",
+                "()L" + Mc21PatchPlan.MOJANG_RENDER_TARGET + ";", false), MT_O_O);
+            mMcWindow = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getWindow",
+                "()L" + Mc21PatchPlan.MOJANG_WINDOW + ";", false), MT_O_O);
             mMcStop = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "stop", "()V", false);
             mMcStartAttack = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "startAttack", "()Z", false);
             mMcStartUse = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "startUseItem", "()V", false);
@@ -7089,29 +7313,30 @@ public final class MinecraftAdapter21
                 "(Ljava/lang/String;)V", false);
             mMcSingleplayer = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getSingleplayerServer",
                 "()Lnet/minecraft/client/server/IntegratedServer;", false);
-            mMcTextureManager = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getTextureManager",
-                "()L" + MOJANG_TEXTURE_MANAGER + ";", false);
+            mMcTextureManager = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getTextureManager",
+                "()L" + MOJANG_TEXTURE_MANAGER + ";", false), MT_O_O);
             mMcTimer = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getTimer",
                 "()L" + Mc21PatchPlan.MOJANG_DELTA_TRACKER + ";", false);
 
-            gRtWidth = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_RENDER_TARGET, "width", false);
-            gRtHeight = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_RENDER_TARGET, "height", false);
-            gRtFboId = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_RENDER_TARGET, "frameBufferId", false);
-            mRtColorTex = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_RENDER_TARGET, "getColorTextureId", "()I", false);
-            mRtDepthTex = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_RENDER_TARGET, "getDepthTextureId", "()I", false);
+            gRtWidth = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_RENDER_TARGET, "width", false), MT_I_O);
+            gRtHeight = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_RENDER_TARGET, "height", false), MT_I_O);
+            gRtFboId = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_RENDER_TARGET, "frameBufferId", false), MT_I_O);
+            mRtColorTex = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_RENDER_TARGET, "getColorTextureId", "()I", false), MT_I_O);
+            mRtDepthTex = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_RENDER_TARGET, "getDepthTextureId", "()I", false), MT_I_O);
 
-            mWinHandle = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getWindow", "()J", false);
-            mWinWidth = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getWidth", "()I", false);
-            mWinHeight = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getHeight", "()I", false);
-            mWinScreenWidth = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getScreenWidth", "()I", false);
-            mWinScreenHeight = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getScreenHeight", "()I", false);
-            mWinGuiScale = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getGuiScale", "()D", false);
+            mWinHandle = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getWindow", "()J", false), MT_J_O);
+            mWinWidth = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getWidth", "()I", false), MT_I_O);
+            mWinHeight = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getHeight", "()I", false), MT_I_O);
+            mWinScreenWidth = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getScreenWidth", "()I", false), MT_I_O);
+            mWinScreenHeight = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getScreenHeight", "()I", false), MT_I_O);
+            mWinGuiScale = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_WINDOW, "getGuiScale", "()D", false), MT_D_O);
 
-            mMouseGrabbed = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "isMouseGrabbed", "()Z", false);
+            mMouseGrabbed = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "isMouseGrabbed", "()Z", false), MT_Z_O);
             mMouseGrab = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "grabMouse", "()V", false);
             mMouseRelease = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "releaseMouse", "()V", false);
             mMouseSetIgnoreFirstMove = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MOUSE_HANDLER,
                 "setIgnoreFirstMove", "()V", false);
+            gOptHideGui = adapt(a.bindFieldGetter(cl, s, MOJANG_OPTIONS, "hideGui", false), MT_Z_O);
             for (int i = 0; i < MOVEMENT_KEY_FIELDS.length; i++) {
                 movementKeyGetters[i] = a.bindFieldGetter(cl, s, MOJANG_OPTIONS, MOVEMENT_KEY_FIELDS[i], false);
             }
@@ -7120,8 +7345,8 @@ public final class MinecraftAdapter21
 
             mGrMainCamera = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getMainCamera",
                 "()L" + Mc21PatchPlan.MOJANG_CAMERA + ";", false);
-            mGrLightTexture = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "lightTexture",
-                "()L" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE + ";", false);
+            mGrLightTexture = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "lightTexture",
+                "()L" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE + ";", false), MT_O_O);
             mGrDepthFar = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getDepthFar", "()F", false);
             mGrRenderDistance = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getRenderDistance", "()F", false);
             mGrNightVisionScale = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getNightVisionScale",
@@ -7130,12 +7355,12 @@ public final class MinecraftAdapter21
             mLrSetSectionDirtyNeighbors = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL_RENDERER,
                 "setSectionDirtyWithNeighbors", "(III)V", false);
 
-            mTmGetTexture = a.bindMethod(cl, s, MOJANG_TEXTURE_MANAGER, "getTexture",
-                "(L" + MOJANG_RESOURCE_LOCATION + ";)L" + MOJANG_ABSTRACT_TEXTURE + ";", false);
-            mTexGetId = a.bindMethod(cl, s, MOJANG_ABSTRACT_TEXTURE, "getId", "()I", false);
-            gAtlasLocationBlocks = a.bindFieldGetter(cl, s, MOJANG_TEXTURE_ATLAS, "LOCATION_BLOCKS", true);
-            gLtDynamicTex = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "lightTexture", false);
-            gLtTexLoc = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "lightTextureLocation", false);
+            mTmGetTexture = adapt(a.bindMethod(cl, s, MOJANG_TEXTURE_MANAGER, "getTexture",
+                "(L" + MOJANG_RESOURCE_LOCATION + ";)L" + MOJANG_ABSTRACT_TEXTURE + ";", false), MT_O_OO);
+            mTexGetId = adapt(a.bindMethod(cl, s, MOJANG_ABSTRACT_TEXTURE, "getId", "()I", false), MT_I_O);
+            gAtlasLocationBlocks = adapt(a.bindFieldGetter(cl, s, MOJANG_TEXTURE_ATLAS, "LOCATION_BLOCKS", true), MT_O_);
+            gLtDynamicTex = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "lightTexture", false), MT_O_O);
+            gLtTexLoc = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "lightTextureLocation", false), MT_O_O);
 
             mCamPos = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_CAMERA, "getPosition", "()L" + MOJANG_VEC3 + ";", false);
             mCamXRot = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_CAMERA, "getXRot", "()F", false);
@@ -7375,8 +7600,8 @@ public final class MinecraftAdapter21
             mRegGetKey = a.bindMethod(cl, s, MOJANG_REGISTRY, "getKey",
                 "(Ljava/lang/Object;)L" + MOJANG_RESOURCE_LOCATION + ";", false);
             mIdMapById = a.bindMethod(cl, s, MOJANG_ID_MAP, "byId", "(I)Ljava/lang/Object;", false);
-            mRlTryParse = a.bindMethod(cl, s, MOJANG_RESOURCE_LOCATION, "tryParse",
-                "(Ljava/lang/String;)L" + MOJANG_RESOURCE_LOCATION + ";", true);
+            mRlTryParse = adapt(a.bindMethod(cl, s, MOJANG_RESOURCE_LOCATION, "tryParse",
+                "(Ljava/lang/String;)L" + MOJANG_RESOURCE_LOCATION + ";", true), MT_O_S);
             mBlockDefaultState = a.bindMethod(cl, s, MOJANG_BLOCK, "defaultBlockState",
                 "()L" + MOJANG_BLOCK_STATE + ";", false);
             mBlockStateDef = a.bindMethod(cl, s, MOJANG_BLOCK, "getStateDefinition",

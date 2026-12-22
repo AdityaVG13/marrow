@@ -90,6 +90,7 @@ public final class MinecraftAdapter26Test {
             testEndToEndWithStubClasses(tmp);
             testW8HostV3Fixes(tmp);
             testV9ShadowPassDisconnectAndCreativeTabSync(tmp);
+            testV11WorldActionsDirtyGateAndHideGui(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -1393,6 +1394,276 @@ public final class MinecraftAdapter26Test {
         public W8ProxyItm26(W8Ip26 p, int defId) { super(p); this.defId = defId; }
     }
 
+    public static final class V11Opt26 { public boolean hideGui; }
+    public static final class V11Win26 {
+        public long handle() { return 0x2626L; }
+        public int getWidth() { return 1280; }
+        public int getHeight() { return 720; }
+        public int getScreenWidth() { return 1280; }
+        public int getScreenHeight() { return 720; }
+        public int getGuiScale() { return 2; }
+    }
+    public static final class V11BtnInfo26 {
+        public final int button; public final int modifiers;
+        public V11BtnInfo26(int b, int m) { this.button = b; this.modifiers = m; }
+        public int button() { return button; }
+        public int modifiers() { return modifiers; }
+    }
+    public static final class V11Mouse26 {
+        public int moves, buttons;
+        public boolean sawFlag;
+        public void onMove(long win, double x, double y) {
+            moves++;
+            sawFlag = HostWorldActions.isCurrentThreadDispatchingSyntheticMouse();
+            MinecraftAdapter26.onMouseMove(this, win, x, y);
+        }
+        public void onButton(long win, V11BtnInfo26 info, int action) {
+            buttons++;
+            MinecraftAdapter26.onMouseButton(this, win, info, action);
+        }
+    }
+    public static final class V11Rk26 {
+        public final String id;
+        public V11Rk26(String id) { this.id = id; }
+        public String identifier() { return id; }
+    }
+    public static final class V11Level26 {
+        public final List<Object> spawned = new ArrayList<Object>();
+        public int chunkLookups;
+        public int sunCalls;
+        public final V11Rk26 dim = new V11Rk26("minecraft:overworld");
+        public V11Rk26 dimension() { return dim; }
+        public boolean addFreshEntity(V11Entity26 e) { spawned.add(e); return true; }
+        public V11Level26 getChunkSource() { return this; }
+        public V11Chunk26 getChunkNow(int cx, int cz) { chunkLookups++; return new V11Chunk26(); }
+        public float getSunAngle(float pt) { sunCalls++; return 1.25f; }
+    }
+    public static final class V11Chunk26 {
+        public Object[] getSections() { return new Object[24]; }
+        public int getMinSectionY() { return -4; }
+    }
+    public static final class V11Lr26 { public final V11Level26 level; public V11Lr26(V11Level26 l) { this.level = l; } }
+    public static final class V11Conn26 {
+        public double x, y, z; public float yaw, pitch; public int calls;
+        public void teleport(double x, double y, double z, float yaw, float pitch) {
+            this.x = x; this.y = y; this.z = z; this.yaw = yaw; this.pitch = pitch; this.calls++;
+        }
+    }
+    public static class V11Entity26 {
+        public final V11Level26 lvl;
+        public V11Entity26(V11Level26 l) { this.lvl = l; }
+        public int getId() { return 11; }
+        public V11Level26 level() { return lvl; }
+    }
+    public static final class V11Player26 extends V11Entity26 {
+        public final V11Conn26 connection = new V11Conn26();
+        public V11Player26(V11Level26 l) { super(l); }
+        public void setYHeadRot(float y) {}
+    }
+    public static final class V11Plist26 {
+        public final List<Object> players = new ArrayList<Object>();
+        public List<Object> getPlayers() { return players; }
+    }
+    public static final class V11Srv26 {
+        public final V11Plist26 plist = new V11Plist26();
+        public V11Level26 ow;
+        public V11Level26 overworld() { return ow; }
+        public V11Plist26 getPlayerList() { return plist; }
+    }
+    public static final class V11Item26 {}
+    public static final class V11Stack26 {
+        public int count; public final V11Item26 item;
+        public V11Stack26(V11Item26 it, int count) { this.item = it; this.count = count; }
+        public int getMaxStackSize() { return 64; }
+        public void setCount(int c) { this.count = c; }
+    }
+    public static final class V11ItemEntity26 extends V11Entity26 {
+        public V11ItemEntity26(V11Level26 l, double x, double y, double z, V11Stack26 s) { super(l); }
+        public void setDefaultPickUpDelay() {}
+    }
+    public static final class V11Mc26 {
+        public final V11Opt26 options = new V11Opt26();
+        public final V11Win26 win = new V11Win26();
+        public final V11Mouse26 mouseHandler = new V11Mouse26();
+        public V11Level26 level;
+        public V11Player26 player;
+        public V11Win26 getWindow() { return win; }
+    }
+
+    private static void testV11WorldActionsDirtyGateAndHideGui(Path tmp) throws Exception {
+        VesselPatchHooks.resetForTest();
+        VesselConfigBridge.applyConfig("vessel.profile", "off");
+        String[][] cls = {
+            { Mc26PatchPlan.CLS_MINECRAFT, V11Mc26.class.getName().replace('.', '/') },
+            { "net/minecraft/client/Options", V11Opt26.class.getName().replace('.', '/') },
+            { Mc26PatchPlan.CLS_WINDOW, V11Win26.class.getName().replace('.', '/') },
+            { "net/minecraft/client/MouseHandler", V11Mouse26.class.getName().replace('.', '/') },
+            { "net/minecraft/client/input/MouseButtonInfo", V11BtnInfo26.class.getName().replace('.', '/') },
+            { Mc26PatchPlan.CLS_LEVEL_RENDERER, V11Lr26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/level/Level", V11Level26.class.getName().replace('.', '/') },
+            { "net/minecraft/server/level/ServerLevel", V11Level26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/level/LevelAccessor", V11Level26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/level/chunk/ChunkSource", V11Level26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/level/chunk/ChunkAccess", V11Chunk26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/level/chunk/LevelChunk", V11Chunk26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/level/chunk/LevelChunkSection", Object.class.getName().replace('.', '/') },
+            { "net/minecraft/resources/ResourceKey", V11Rk26.class.getName().replace('.', '/') },
+            { "net/minecraft/resources/Identifier", String.class.getName().replace('.', '/') },
+            { "net/minecraft/server/MinecraftServer", V11Srv26.class.getName().replace('.', '/') },
+            { "net/minecraft/server/players/PlayerList", V11Plist26.class.getName().replace('.', '/') },
+            { "net/minecraft/server/level/ServerPlayer", V11Player26.class.getName().replace('.', '/') },
+            { "net/minecraft/server/network/ServerGamePacketListenerImpl", V11Conn26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/entity/Entity", V11Entity26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/entity/item/ItemEntity", V11ItemEntity26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/item/Item", V11Item26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/level/ItemLike", V11Item26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/item/ItemStack", V11Stack26.class.getName().replace('.', '/') },
+        };
+        List<Object[]> entries = new ArrayList<Object[]>();
+        for (String[] c : cls) {
+            String k = "C\t" + c[0];
+            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, c[1], "", Integer.valueOf(SymbolTable.KIND_CLASS) });
+        }
+        String lLvl = "L" + V11Level26.class.getName().replace('.', '/') + ";";
+        String lChk = "L" + V11Chunk26.class.getName().replace('.', '/') + ";";
+        String[][] mtds = {
+            { "net/minecraft/world/level/LevelAccessor", "getChunkSource", "()Lnet/minecraft/world/level/chunk/ChunkSource;", "getChunkSource", "()" + lLvl },
+            { "net/minecraft/world/level/chunk/ChunkSource", "getChunkNow", "(II)Lnet/minecraft/world/level/chunk/LevelChunk;", "getChunkNow", "(II)" + lChk },
+            { "net/minecraft/world/level/chunk/ChunkAccess", "getSections", "()[Lnet/minecraft/world/level/chunk/LevelChunkSection;", "getSections", "()[Ljava/lang/Object;" },
+            { "net/minecraft/world/entity/Entity", "level", "()Lnet/minecraft/world/level/Level;", "level", "()" + lLvl },
+            { "net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I" },
+            { "net/minecraft/server/MinecraftServer", "overworld", "()Lnet/minecraft/server/level/ServerLevel;", "overworld", "()" + lLvl },
+            { "net/minecraft/server/MinecraftServer", "getPlayerList", "()Lnet/minecraft/server/players/PlayerList;", "getPlayerList", "()L" + V11Plist26.class.getName().replace('.', '/') + ";" },
+        };
+        for (String[] m : mtds) {
+            String k = "M\t" + m[0] + "\t" + m[1] + "\t" + m[2];
+            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, m[3], m[4], Integer.valueOf(SymbolTable.KIND_METHOD) });
+        }
+        Collections.sort(entries, new java.util.Comparator<Object[]>() {
+            @Override public int compare(Object[] a, Object[] b) {
+                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = entries.size();
+        int[][] meta = new int[n][6];
+        for (int i = 0; i < n; i++) {
+            Object[] r = entries.get(i);
+            byte[] kb = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
+            byte[] nb = ((String) r[2]).getBytes(StandardCharsets.UTF_8);
+            byte[] db = ((String) r[3]).getBytes(StandardCharsets.UTF_8);
+            meta[i][0] = pool.size(); meta[i][1] = kb.length; pool.write(kb);
+            meta[i][2] = pool.size(); meta[i][3] = nb.length; pool.write(nb);
+            meta[i][4] = db.length == 0 ? 0 : pool.size(); meta[i][5] = db.length; pool.write(db);
+        }
+        byte[] pb = pool.toByteArray();
+        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
+        byte[] mvmap = new byte[body + SymbolTable.CHECKSUM_BYTES];
+        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, mvmap, 0, 8);
+        Xxh64.putLe32(mvmap, 8, HostAbi.MC_26_1_2);
+        Xxh64.putLe32(mvmap, 12, cls.length);
+        Xxh64.putLe32(mvmap, 16, 0);
+        Xxh64.putLe32(mvmap, 20, mtds.length);
+        Xxh64.putLe32(mvmap, 24, pb.length);
+        for (int i = 0; i < n; i++) {
+            Object[] r = entries.get(i);
+            long h = ((Long) r[0]).longValue();
+            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            for (int j = 0; j < 8; j++) mvmap[o + j] = (byte) (h >>> (j * 8));
+            Xxh64.putLe32(mvmap, o + 8, meta[i][0]);
+            Xxh64.putLe32(mvmap, o + 12, meta[i][1]);
+            Xxh64.putLe32(mvmap, o + 16, meta[i][2]);
+            Xxh64.putLe32(mvmap, o + 20, meta[i][3]);
+            Xxh64.putLe32(mvmap, o + 24, meta[i][4]);
+            Xxh64.putLe32(mvmap, o + 28, meta[i][5]);
+            Xxh64.putLe32(mvmap, o + 32, ((Integer) r[4]).intValue());
+        }
+        System.arraycopy(pb, 0, mvmap, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
+        byte[] sum = Blake3.hash(Arrays.copyOf(mvmap, body));
+        System.arraycopy(sum, 0, mvmap, body, SymbolTable.CHECKSUM_BYTES);
+
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v11-ad26"), HostAbi.MC_26_1_2, true, false, false);
+        rt.loadMappings(mvmap);
+        rt.init(0L);
+        MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+        ad.install();
+        try {
+            V11Level26 lvl = new V11Level26();
+            V11Player26 pl = new V11Player26(lvl);
+            V11Lr26 lr = new V11Lr26(lvl);
+            V11Mc26 mc = new V11Mc26();
+            mc.level = lvl;
+            mc.player = pl;
+            ad.attachMinecraft(mc);
+
+            // hideGui change-only emission & extractShaderEnvironment skipped when shaders off.
+            MinecraftAdapter26.onRunTickHead(mc, true);
+            check("0".equals(b.configs.get("hud.hidden")), "26 initial hud.hidden=0");
+            checkEq(0L, lvl.sunCalls, "26 extractShaderEnvironment skipped when shaders off");
+            int afterFirst = b.setConfigCalls.get();
+            MinecraftAdapter26.onRunTickHead(mc, true);
+            checkEq(afterFirst, b.setConfigCalls.get(), "26 steady frame 0 setConfig calls");
+            mc.options.hideGui = true;
+            MinecraftAdapter26.onRunTickHead(mc, true);
+            check("1".equals(b.configs.get("hud.hidden")), "26 hideGui=true -> hud.hidden=1");
+            checkEq(afterFirst + 1L, b.setConfigCalls.get(), "26 transition emits once");
+
+            // onSectionDirty skips ingest when Vessel & hooks 40..42 are off.
+            MinecraftAdapter26.onSectionDirty(lr, 2, 3, 4);
+            checkEq(0L, lvl.chunkLookups, "26 onSectionDirty skipped when gated");
+            VesselPatchHooks.setEnabled(true);
+            VesselAotRuntime.drawStateCache().putSection(0, 2, 3, 4, "b26", 1L);
+            MinecraftAdapter26.onSectionDirty(lr, 2, 3, 4);
+            check(VesselAotRuntime.drawStateCache().getSection(0, 2, 3, 4) == null, "26 VesselPatchHooks.onSectionDirty fired");
+            check(lvl.chunkLookups >= 1, "26 ingest ran when Vessel enabled");
+            VesselPatchHooks.setEnabled(false);
+            int before40 = lvl.chunkLookups;
+            rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_TERRAIN_REBUILD);
+            rt.syncHooksMask();
+            MinecraftAdapter26.onSectionDirty(lr, 5, 3, 6);
+            check(lvl.chunkLookups > before40, "26 ingest ran when HOOK_TERRAIN_REBUILD set");
+            VesselPatchHooks.setEnabled(true);
+
+            // onSetLevel(null) forwards to VesselPatchHooks.onWorldUnload.
+            VesselAotRuntime.drawStateCache().putSection(0, 8, 1, 8, "b26_wu", 1L);
+            MinecraftAdapter26.onSetLevel(mc, null);
+            check(VesselAotRuntime.drawStateCache().getSection(0, 8, 1, 8) == null, "26 onSetLevel(null) calls Vessel onWorldUnload");
+
+            // CMD_SYNTH_MOUSE (36) + re-entrancy suppression.
+            rt.hostFrame().putFloat(HostAbi.HF_MOUSE_X, -2.0f);
+            byte[] click = HostWorldActions.encodeSynthMouse(
+                20.0f, 15.0f, HostAbi.SYNTH_MOUSE_BUTTON_LEFT, HostAbi.SYNTH_MOUSE_ACTION_DOWN, 0);
+            check(ad.onClientCommand(HostAbi.CMD_SYNTH_MOUSE, 0, click, 0, click.length), "26 CMD_SYNTH_MOUSE handled");
+            checkEq(1L, mc.mouseHandler.moves, "26 onMove called");
+            checkEq(1L, mc.mouseHandler.buttons, "26 onButton called");
+            check(mc.mouseHandler.sawFlag, "26 dispatching flag true inside onMove");
+            check(rt.hostFrame().getFloat(HostAbi.HF_MOUSE_X) == -2.0f, "26 onMouseMove suppressed during synthetic dispatch");
+
+            // CMD_DROP_ITEMS (10) pending + flush on server tick, CMD_TELEPORT (4).
+            V11Item26 customItem = new V11Item26();
+            ad.registerItem("demo:plate", customItem);
+            long keyBits = HostWorldActions.packItemKey(Xxh64.hash("demo:plate"), 0);
+            byte[] drop = HostWorldActions.encodeDropItems(0, 0, 3, 64, 4, keyBits, 4L);
+            check(ad.onServerCommand(HostAbi.CMD_DROP_ITEMS, 0, drop, 0, drop.length), "26 CMD_DROP_ITEMS queued");
+            checkEq(1L, ad.worldActions().pendingDropCount(), "26 drop pending before server attach");
+            V11Srv26 srv = new V11Srv26();
+            srv.ow = lvl;
+            srv.plist.players.add(pl);
+            ad.onServerTick(srv);
+            checkEq(0L, ad.worldActions().pendingDropCount(), "26 drop flushed on server tick");
+            checkEq(1L, lvl.spawned.size(), "26 ItemEntity spawned");
+
+            byte[] tp = HostWorldActions.encodeTeleport(99.0, 75.0, 12.0, 0, -45.0f, 10.0f, 0);
+            check(ad.onServerCommand(HostAbi.CMD_TELEPORT, 0, tp, 0, tp.length), "26 CMD_TELEPORT handled");
+            checkEq(1L, pl.connection.calls, "26 connection.teleport invoked");
+            check(Math.abs(pl.connection.x - 99.0) < 1e-6, "26 teleport x == 99");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+            VesselPatchHooks.resetForTest();
+        }
+    }
     private static void testMathHelpers() {
         float[] a = {
             2, 0, 0, 0,
@@ -2060,7 +2331,16 @@ public final class MinecraftAdapter26Test {
             check(Math.abs(mv[0] - 1.0f) < 1.0e-5f && Math.abs(mv[12] - 2.0f) < 1.0e-5f, "modelView captured");
             // Stub proj scales by 2 on diag; proj * mv -> vp[0]=2, vp[12]=4.
             check(Math.abs(vp[0] - 2.0f) < 1.0e-5f && Math.abs(vp[12] - 4.0f) < 1.0e-5f, "viewProj == proj * mv");
-            check(Math.abs(frame.getFloat(HostAbi.HF_GBUFFER_MV_INV + 48L) - (-2.0f)) < 1.0e-5f, "mv inverse written");
+            check(frame.getFloat(HostAbi.HF_GBUFFER_MV_INV + 48L) == 0.0f, "mv inverse skipped when shaders off");
+            int[] invProgs26 = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            invProgs26[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 1;
+            rt.setGbufferShaderPrograms(true, invProgs26, 0, 0, 1024, 0, 0, 0);
+            try {
+                MinecraftAdapter26.onLevelRenderTail(lr, dt, crs, null, sections);
+            } finally {
+                rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+            }
+            check(Math.abs(frame.getFloat(HostAbi.HF_GBUFFER_MV_INV + 48L) - (-2.0f)) < 1.0e-5f, "mv inverse written when shaders on");
             check(firedHooks.contains(Long.valueOf(HostAbi.HOOK_WORLD_POST)), "HOOK_WORLD_POST fired");
 
             // Check LAVA and POWDER_SNOW fog types.
@@ -3061,6 +3341,7 @@ public final class MinecraftAdapter26Test {
         private long nextAddr = 0x20000000L;
         private final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
         final Map<String, String> configs = new LinkedHashMap<String, String>();
+        final AtomicInteger setConfigCalls = new AtomicInteger();
         long hooksMask;
         DispatchCallback onDispatch;
 
@@ -3104,7 +3385,7 @@ public final class MinecraftAdapter26Test {
         @Override public void onResize(long frameAddr, int w, int h) {}
         @Override public long mmapClot(long slot, String clotPath) { return 0L; }
         @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
-        @Override public int setConfig(long flags, String key, String val) { configs.put(key, val); return 0; }
+        @Override public int setConfig(long flags, String key, String val) { setConfigCalls.incrementAndGet(); configs.put(key, val); return 0; }
         @Override public long query(long kind, long arg, long outAddr, long outCap) {
             if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH) {
                 HeapRegion r = find(outAddr);

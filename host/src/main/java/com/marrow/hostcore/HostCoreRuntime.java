@@ -286,6 +286,7 @@ public final class HostCoreRuntime {
     private volatile ItemDef88[] itemDefs = new ItemDef88[0];
     private volatile Map<Long, ItemDef88> itemDefsByHash = Collections.emptyMap();
     private volatile WorldIdMap17 worldIdMap17;
+    private volatile boolean worldIdMapLoadFailed;
     private volatile Path worldDir;
 
     private final Object eventContextLock = new Object();
@@ -305,6 +306,7 @@ public final class HostCoreRuntime {
     private volatile boolean strictSchemaHash;
     private volatile boolean schemaHashVerified;
     private volatile boolean vesselReloadActive;
+    private volatile boolean vesselSysPropsApplied;
     private volatile boolean bridgeInstalled;
     private volatile long clientTickCount;
     private volatile long serverTickCount;
@@ -914,6 +916,10 @@ public final class HostCoreRuntime {
             hostFrame.putLong(HostAbi.HF_BOOT_US, bootUs);
         }
         this.lastInitGlLoaderAddr = glLoaderAddr;
+        if (!vesselSysPropsApplied) {
+            vesselSysPropsApplied = true;
+            VesselConfigBridge.applySystemProperties();
+        }
         initialized = true;
         if (!hasContentDefs) {
             contentLoaded = false;
@@ -1002,7 +1008,37 @@ public final class HostCoreRuntime {
             || (name.startsWith("marrow.vessel.") && name.length() > "marrow.vessel.".length());
     }
 
+    /**
+     * Applies a configuration entry to the native backend (when bound) and forwards any
+     * {@code vessel.*} key to {@link VesselConfigBridge#applyConfig(String, String)}.
+     */
+    public int setConfig(String key, String value) {
+        return setConfig(0L, key, value);
+    }
+
+    /**
+     * Applies a flagged configuration entry to the native backend (when bound) and forwards any
+     * {@code vessel.*} key to {@link VesselConfigBridge#applyConfig(String, String)}.
+     */
+    public int setConfig(long flags, String key, String value) {
+        Objects.requireNonNull(key, "key");
+        String safeVal = value != null ? value : "";
+        boolean isVessel = key.startsWith(VesselConfigBridge.PREFIX);
+        boolean vesselApplied = isVessel && VesselConfigBridge.applyConfig(key, safeVal);
+        if (!backend.isBound()) {
+            return (isVessel && vesselApplied) ? 0 : -1;
+        }
+        int rc = backend.setConfig(flags, key, safeVal);
+        if (rc < 0) {
+            diagRing.warn("CONFIG_REJECTED", "setConfig rejected key='" + key + "' rc=" + rc);
+        }
+        return rc;
+    }
+
     private boolean sendConfig(long flags, String key, String val) {
+        if (key != null && key.startsWith(VesselConfigBridge.PREFIX)) {
+            VesselConfigBridge.applyConfig(key, val);
+        }
         int rc = backend.setConfig(flags, key, val);
         if (rc < 0) {
             diagRing.warn("CONFIG_REJECTED", "setConfig rejected key='" + key + "' rc=" + rc);
@@ -2646,12 +2682,15 @@ public final class HostCoreRuntime {
             if (Files.isRegularFile(remapPath)) {
                 try {
                     this.worldIdMap17 = WorldIdMap17.readFile(remapPath);
+                    this.worldIdMapLoadFailed = false;
                 } catch (IOException | IllegalArgumentException e) {
                     diagRing.error("WORLD_ID_MAP_LOAD_FAIL", "Failed loading " + remapPath + ": " + e.getMessage());
                     this.worldIdMap17 = new WorldIdMap17();
+                    this.worldIdMapLoadFailed = true;
                 }
             } else {
                 this.worldIdMap17 = new WorldIdMap17();
+                this.worldIdMapLoadFailed = false;
             }
         }
         worldEventGate.reset();
@@ -2673,7 +2712,9 @@ public final class HostCoreRuntime {
         Path dir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : this.worldDir;
         if (dir != null) {
             this.worldDir = dir;
-            if (mcVersion == HostAbi.MC_1_7_10 || hasWorldIdMapEntries(worldIdMap17)) {
+            if (worldIdMapLoadFailed) {
+                diagRing.warn("WORLD_ID_MAP_SAVE_SKIPPED", "Refusing to overwrite remap file after load failure in " + dir);
+            } else if (mcVersion == HostAbi.MC_1_7_10 || hasWorldIdMapEntries(worldIdMap17)) {
                 Path remapPath = Paths.get(WorldIdMap17.buildRemapPath(dir.toString()));
                 try {
                     worldIdMap17.writeFile(remapPath);
@@ -2717,6 +2758,7 @@ public final class HostCoreRuntime {
         startupDeduplicator.endReload();
         vesselReloadActive = false;
         BridgeAdapter.endVesselReload();
+        VesselPatchHooks.onResourceReload();
         SoundCommandQueue.MinecraftSoundDispatcher dispatcher = ownedDefaultSoundDispatcher;
         if (dispatcher != null) {
             dispatcher.indexVirtualPack(virtualPack);
@@ -2756,6 +2798,7 @@ public final class HostCoreRuntime {
             vesselReloadActive = false;
             BridgeAdapter.endVesselReload();
         }
+        VesselPatchHooks.onShutdown();
         virtualPack.clear();
         synchronized (chunkIngestLock) {
             hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
@@ -2840,12 +2883,14 @@ public final class HostCoreRuntime {
             return 0;
         }
         int out = backend.dispatch(hostFrame.address(), hookBit);
-        int trap = backend.lastTrap();
-        if (trap != 0) {
-            diagRing.error(
-                "NATIVE_TRAP",
-                "Mod trap during hook=0x" + Long.toHexString(hookBit) + " trapCode=" + trap
-            );
+        if (out < 0) {
+            int trap = backend.lastTrap();
+            if (trap != 0) {
+                diagRing.error(
+                    "NATIVE_TRAP",
+                    "Mod trap during hook=0x" + Long.toHexString(hookBit) + " trapCode=" + trap
+                );
+            }
         }
         syncHooksMask();
         return out;
@@ -3627,8 +3672,11 @@ public final class HostCoreRuntime {
             }
         }
         if (shutdownDone || !gbufferBridge.isEnabled()) {
+            BridgeAdapter.setSuppressVanillaClouds(false);
             return;
         }
+        NativeShaderBridge curNsb = nsb != null ? nsb : this.nativeShaderBridge;
+        BridgeAdapter.setSuppressVanillaClouds(curNsb != null && curNsb.isSuppressVanillaClouds());
         float dtSec = 0.0f;
         if (frameAddr != 0L && hostFrame != null && hostFrame.address() == frameAddr) {
             int w = hostFrame.getInt(HostAbi.HF_FB_WIDTH);
@@ -3728,6 +3776,7 @@ public final class HostCoreRuntime {
             hostFrame.putInt(HostAbi.HF_SHADOW_FBO, 0);
             hostFrame.putInt(HostAbi.HF_DEPTHTEX1, 0);
         }
+        BridgeAdapter.setSuppressVanillaClouds(false);
         syncGbufferBridgeListener(false);
         Runnable disableListener = this.shaderDisableListener;
         if (disableListener != null) {
@@ -4360,6 +4409,13 @@ public final class HostCoreRuntime {
                 MarrowBridge.errorSink = null;
             }
             MarrowBridge.activeHooksMask = 0L;
+            MarrowBridge.suppressVanillaClouds = false;
+        }
+
+        static void setSuppressVanillaClouds(boolean suppress) {
+            if (MarrowBridge.suppressVanillaClouds != suppress) {
+                MarrowBridge.suppressVanillaClouds = suppress;
+            }
         }
 
         @Override

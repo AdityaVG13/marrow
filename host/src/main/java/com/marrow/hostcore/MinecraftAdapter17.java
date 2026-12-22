@@ -123,6 +123,8 @@ public final class MinecraftAdapter17 implements
     private static final int CMD_MARK_SECTION_DIRTY_BYTES = 12;
     private static final int CMD_DIRTY_CHUNK_BYTES = 16;
     private static final int CMD_OPEN_SCREEN_BYTES = 16;
+    private static final long TERRAIN_INGEST_HOOK_MASK =
+        HostAbi.HOOK_TERRAIN_REBUILD | HostAbi.HOOK_TERRAIN_DRAW | HostAbi.HOOK_ENTITY_CULL;
     private static final int CLIENT_ONLY_OUT_MASK =
         HostAbi.OUT_CAMERA_OVERRIDE
             | HostAbi.OUT_UNGRAB_CURSOR
@@ -473,6 +475,12 @@ public final class MinecraftAdapter17 implements
     private volatile MethodHandle resolvedBlkIsContainerSet;
     private volatile boolean blockBoolFieldsProbed;
 
+    private final Object worldActionsLock = new Object();
+    private volatile HostWorldActions worldActions;
+    private volatile HostWorldActions.ReflectiveItemStackResolver worldActionsResolver;
+    private volatile boolean hasPendingDrops;
+    private int lastHideGui = -1;
+
     private boolean splashDone;
     private volatile boolean serverFlagSet;
     private boolean virtualInputActive;
@@ -689,6 +697,48 @@ public final class MinecraftAdapter17 implements
         return ensurePortBusBridge(cl);
     }
 
+    /** Returns the lazily created {@link HostWorldActions} instance for 1.7.10 commands. */
+    public HostWorldActions worldActions() {
+        return ensureWorldActions(this.serverRef != null ? this.serverRef : this.mc);
+    }
+
+    private HostWorldActions ensureWorldActions(Object hint) {
+        HostWorldActions existing = this.worldActions;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (worldActionsLock) {
+            existing = this.worldActions;
+            if (existing != null) {
+                return existing;
+            }
+            ClassLoader cl = hint != null ? hint.getClass().getClassLoader() : this.loader;
+            if (cl == null && this.mc != null) {
+                cl = this.mc.getClass().getClassLoader();
+            }
+            if (cl == null && this.serverRef != null) {
+                cl = this.serverRef.getClass().getClassLoader();
+            }
+            HostWorldActions.ReflectiveItemStackResolver resolver =
+                new HostWorldActions.ReflectiveItemStackResolver(
+                    HostAbi.MC_1_7_10, symbols, cl, rt.componentBridge(), null, rt.legacyComponentSerializer(), diag);
+            for (Map.Entry<Long, Object> e : itemHashToObj.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null) {
+                    resolver.registerItemByHash(e.getKey().longValue(), e.getValue());
+                }
+            }
+            for (RegisteredBinding b : itemBindings.values()) {
+                if (b != null && b.name != null && b.obj != null) {
+                    resolver.registerItem(b.name, b.obj);
+                }
+            }
+            HostWorldActions created = new HostWorldActions(HostAbi.MC_1_7_10, symbols, cl, resolver, diag);
+            this.worldActionsResolver = resolver;
+            this.worldActions = created;
+            return created;
+        }
+    }
+
     /** Queries the face-filtered vanilla container summary at {@code (dim, x, y, z, face)}. */
     public VanillaPortBusBridge.ContainerSummary queryVanillaPort(int dim, int x, int y, int z, int face) {
         Object srv = activeServer();
@@ -873,6 +923,7 @@ public final class MinecraftAdapter17 implements
         }
         this.clientThread = Thread.currentThread();
         this.mc = mcInst;
+        this.lastHideGui = -1;
         rt.setClientInstance(mcInst);
         ClassLoader cl = mcInst.getClass().getClassLoader();
         this.loader = cl;
@@ -971,6 +1022,12 @@ public final class MinecraftAdapter17 implements
             }
         }
         requestDestroyShadowResources(true);
+        hasPendingDrops = false;
+        HostWorldActions hwa = this.worldActions;
+        if (hwa != null) {
+            hwa.clearPendingDrops();
+        }
+        this.lastHideGui = -1;
         rt.shutdown();
         rt.hostFrame().putLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
         clientThread = null;
@@ -1035,7 +1092,10 @@ public final class MinecraftAdapter17 implements
         rt.hostFrame().putInt(
             HostAbi.HF_MC_SCREEN_OPEN,
             ((curScr != null && curScr != cursorScreen) || isMarrowScreenOpen()) ? 1 : 0);
-        syncShaderEnvironment(activeMc, pt >= 0.0f ? pt : 0.0f);
+        syncHideGui(activeMc);
+        if (rt.shaderGbufferBridge().isEnabled()) {
+            syncShaderEnvironment(activeMc, pt >= 0.0f ? pt : 0.0f);
+        }
         if (shadowDriver != null && activeMc != null && this.h != null && this.h.mcTheWorld != null
             && readObjField(this.h.mcTheWorld, activeMc) == null) {
             requestDestroyShadowResources(false);
@@ -1045,6 +1105,9 @@ public final class MinecraftAdapter17 implements
         // without calling backend.pollControl.
         int out = rt.onFrameBegin(mcInst);
         OffHeapRegion frame = rt.hostFrame();
+        if (VesselPatchHooks.ENABLED) {
+            forwardVesselBeginFrame(frame);
+        }
         rt.onShaderFrameBegin(frame != null ? frame.address() : 0L);
         try {
             applyOut(out);
@@ -1066,9 +1129,49 @@ public final class MinecraftAdapter17 implements
         applyOut(out);
     }
 
-    /** Releases any managed shadow framebuffer target on world unload. */
+    /** Releases any managed shadow framebuffer target and notifies Vessel on world unload. */
     public void onWorldUnload() {
         requestDestroyShadowResources(false);
+        OffHeapRegion frame = rt.hostFrame();
+        VesselPatchHooks.onWorldUnload(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0);
+    }
+
+    private void forwardVesselBeginFrame(OffHeapRegion frame) {
+        RenderFrameSync rfs = rt.renderFrameSync();
+        Viewport vp = rt.inputNormalizer().getCurrentViewport();
+        float aspect = (vp.fbWidth > 0 && vp.fbHeight > 0)
+            ? ((float) vp.fbWidth / (float) vp.fbHeight)
+            : (16.0f / 9.0f);
+        int dim = frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0;
+        long frameIdx = frame != null ? frame.getLong(HostAbi.HF_FRAME_INDEX) : rt.frameCount();
+        VesselPatchHooks.beginFrame(
+            dim,
+            rfs.getCamX(), rfs.getCamY(), rfs.getCamZ(),
+            rfs.getYaw(), rfs.getPitch(),
+            rfs.getEffectiveFovDeg(),
+            aspect,
+            rfs.getDepthNear(), rfs.getDepthFar(),
+            frameIdx);
+    }
+
+    private void syncHideGui(Object mcInst) {
+        SymHandles sh = this.h;
+        if (mcInst == null || sh == null || sh.mcGameSettings == null || sh.optHideGui == null) {
+            return;
+        }
+        Object opt = readObjField(sh.mcGameSettings, mcInst);
+        if (opt == null) {
+            return;
+        }
+        boolean hidden = readBoolField(sh.optHideGui, opt, false);
+        int state = hidden ? 1 : 0;
+        if (state != this.lastHideGui) {
+            NativeBackend backend = rt.backend();
+            if (backend.isBound() && !rt.isShutdown()) {
+                this.lastHideGui = state;
+                backend.setConfig(0L, "hud.hidden", hidden ? "1" : "0");
+            }
+        }
     }
 
     @Override
@@ -2052,13 +2155,14 @@ public final class MinecraftAdapter17 implements
             }
             syncHeldItem(player, null);
         }
-        if (player != null) {
+        if (player != null && rt.shaderGbufferBridge().isEnabled()) {
             syncShaderEnvironmentForWorld(world, player, view, inst, pt, worldTime, h.worldGetTime != null);
         }
     }
 
     private void syncShaderEnvironment(Object mcInst, float pt) {
-        if (mcInst == null || (frameSeq != 0L && lastShaderEnvFrame == frameSeq)) {
+        if (mcInst == null || !rt.shaderGbufferBridge().isEnabled()
+            || (frameSeq != 0L && lastShaderEnvFrame == frameSeq)) {
             return;
         }
         SymHandles sh = this.h;
@@ -2251,12 +2355,13 @@ public final class MinecraftAdapter17 implements
             rfs.setModelView(mvArr);
             rfs.setProjection(projArr);
             OffHeapRegion frame = rt.hostFrame();
+            boolean shadersOn = rt.shaderGbufferBridge().isEnabled();
             writeMat(frame, mvArr, HostAbi.HF_GBUFFER_MV, HostAbi.HF_UBO);
-            if (invert4x4(mvArr, invArr)) {
+            if (shadersOn && invert4x4(mvArr, invArr)) {
                 writeMat(frame, invArr, HostAbi.HF_GBUFFER_MV_INV, HostAbi.HF_UBO + 64L);
             }
             writeMat(frame, projArr, HostAbi.HF_GBUFFER_PROJ, HostAbi.HF_UBO + 128L);
-            if (invert4x4(projArr, invArr)) {
+            if (shadersOn && invert4x4(projArr, invArr)) {
                 writeMat(frame, invArr, HostAbi.HF_GBUFFER_PROJ_INV, HostAbi.HF_UBO + 192L);
             }
             int w = Math.max(1, rfs.getMainFboId() >= 0 ? rt.inputNormalizer().getCurrentViewport().fbWidth : 1);
@@ -2298,7 +2403,7 @@ public final class MinecraftAdapter17 implements
         }
         int mods = norm.getKeyModsMask();
 
-        if (in.isMouseCreated()) {
+        if (in.isMouseCreated() && !HostWorldActions.isCurrentThreadDispatchingSyntheticMouse()) {
             norm.updateLwjgl2Mouse(in.getMouseX(), in.getMouseY());
             rt.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, in.isMouseGrabbed() ? 1 : 0);
 
@@ -3079,6 +3184,11 @@ public final class MinecraftAdapter17 implements
         ensureWorldLoadBookkeeping(server);
         syncAllPlayers(server);
         drainServerTasks(server);
+        HostWorldActions hwa = this.worldActions;
+        if (hasPendingDrops && hwa != null && server != null) {
+            hwa.flushPendingDrops(server);
+            hasPendingDrops = hwa.pendingDropCount() > 0;
+        }
         int out = rt.onServerTick(server);
         syncPortMirrorsToWorld(server);
         applyServerOut(out);
@@ -3569,6 +3679,9 @@ public final class MinecraftAdapter17 implements
                     ingestChunk(chunk, false);
                 }
             } else {
+                if (VesselPatchHooks.ENABLED) {
+                    VesselPatchHooks.onChunkUnload(dim, cx, cz);
+                }
                 OffHeapRegion ring = rt.chunkIngestRingIfAllocated();
                 if (ring != null) {
                     synchronized (chunkIngestWriteLock) {
@@ -3651,7 +3764,18 @@ public final class MinecraftAdapter17 implements
         if (chunk == null || sy < 0 || sy >= 16 || rt.isShutdown()) {
             return false;
         }
+        boolean vesselOn = VesselPatchHooks.ENABLED;
+        if (!vesselOn && (rt.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) == 0L) {
+            return false;
+        }
         SymHandles sh = ensureHandles(chunk.getClass().getClassLoader());
+        Object world = readObjField(sh.chunkWorldObj, chunk);
+        int dim = readWorldDimId(world);
+        int cx = readIntField(sh.chunkX, chunk, 0);
+        int cz = readIntField(sh.chunkZ, chunk, 0);
+        if (vesselOn) {
+            VesselPatchHooks.onSectionDirty(dim, cx, sy, cz);
+        }
         Object[] sections = readChunkStorageArrays(sh, chunk);
         if (sections == null) {
             return false;
@@ -3660,10 +3784,6 @@ public final class MinecraftAdapter17 implements
         if (ring == null) {
             return false;
         }
-        Object world = readObjField(sh.chunkWorldObj, chunk);
-        int dim = readWorldDimId(world);
-        int cx = readIntField(sh.chunkX, chunk, 0);
-        int cz = readIntField(sh.chunkZ, chunk, 0);
         boolean hasSky = !worldHasNoSky(sh, world);
         byte[] biomes256 = readChunkBiomes(sh, chunk);
         Object ebs = sy < sections.length ? sections[sy] : null;
@@ -4460,6 +4580,10 @@ public final class MinecraftAdapter17 implements
         if (norm != null) {
             itemHashToObj.put(Long.valueOf(Xxh64.hash(norm)), itemObj);
             itemObjToName.put(itemObj, norm);
+            HostWorldActions.ReflectiveItemStackResolver resolver = this.worldActionsResolver;
+            if (resolver != null) {
+                resolver.registerItem(norm, itemObj);
+            }
         }
     }
 
@@ -6731,27 +6855,36 @@ public final class MinecraftAdapter17 implements
                 }
                 return true;
             }
-            case HostAbi.CMD_TELEPORT: {
-                if (length < 40) {
+            case HostAbi.CMD_DROP_ITEMS: {
+                HostWorldActions hwa = ensureWorldActions(srv != null ? srv : this.mc);
+                if (hwa == null) {
                     return false;
                 }
-                final double x = Double.longBitsToDouble(Xxh64.le64(payload, offset));
-                final double y = Double.longBitsToDouble(Xxh64.le64(payload, offset + 8));
-                final double z = Double.longBitsToDouble(Xxh64.le64(payload, offset + 16));
-                final int dim = Xxh64.le32(payload, offset + 24);
-                final float yaw = Float.intBitsToFloat(Xxh64.le32(payload, offset + 28));
-                final float pitch = Float.intBitsToFloat(Xxh64.le32(payload, offset + 32));
-                final int playerId = Xxh64.le32(payload, offset + 36);
-                if (srv != null) {
-                    teleportOnServer(srv, x, y, z, dim, yaw, pitch, playerId);
-                } else {
-                    serverTasks.add(new ServerTask() {
-                        @Override
-                        public void run(Object s) {
-                            teleportOnServer(s, x, y, z, dim, yaw, pitch, playerId);
-                        }
-                    });
+                boolean ok = hwa.handleDropItems(srv, payload, offset, length);
+                if (hwa.pendingDropCount() > 0) {
+                    hasPendingDrops = true;
                 }
+                return ok;
+            }
+            case HostAbi.CMD_TELEPORT: {
+                final HostWorldActions hwa = ensureWorldActions(srv != null ? srv : this.mc);
+                if (hwa == null) {
+                    return false;
+                }
+                final HostWorldActions.TeleportCommand cmd =
+                    HostWorldActions.decodeTeleport(flags, payload, offset, length);
+                if (cmd == null) {
+                    return hwa.handleTeleport(srv, flags, payload, offset, length);
+                }
+                if (srv != null) {
+                    return hwa.handleTeleport(srv, cmd);
+                }
+                serverTasks.add(new ServerTask() {
+                    @Override
+                    public void run(Object s) {
+                        hwa.handleTeleport(s, cmd);
+                    }
+                });
                 return true;
             }
             case HostAbi.CMD_EXEC: {
@@ -6924,6 +7057,11 @@ public final class MinecraftAdapter17 implements
                 }
                 return true;
             }
+            case HostAbi.CMD_SYNTH_MOUSE: {
+                Object activeMc = this.mc;
+                HostWorldActions hwa = ensureWorldActions(activeMc);
+                return hwa != null && hwa.handleSynthMouse(activeMc, payload, offset, length);
+            }
             default:
                 return false;
         }
@@ -7001,57 +7139,6 @@ public final class MinecraftAdapter17 implements
             }
         } catch (Throwable t) {
             reportInvokeErrorOnce("cmdExecute", t);
-        }
-    }
-
-    private void teleportOnServer(
-        Object server, double x, double y, double z, int dim, float yaw, float pitch, int playerId
-    ) {
-        if (server == null || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
-            return;
-        }
-        Object cfgMgr = invokeObj0(h.srvGetConfigManager, server);
-        if (cfgMgr == null) {
-            return;
-        }
-        Object player = playerId != 0 ? trackedPlayers.get(Long.valueOf(Integer.toUnsignedLong(playerId))) : null;
-        if (player == null) {
-            List<?> list = asList(readObjField(h.scmPlayerList, cfgMgr));
-            if (list == null || list.isEmpty()) {
-                return;
-            }
-            player = list.get(0);
-        }
-        if (player == null) {
-            return;
-        }
-        int curDim = readWorldDimId(readObjField(h.entWorldObj, player));
-        if (curDim != dim && h.scmTransferDim != null) {
-            try {
-                h.scmTransferDim.invoke(cfgMgr, player, dim);
-            } catch (Throwable t) {
-                reportInvokeErrorOnce("scmTransferDim", t);
-            }
-        }
-        float yRot = Float.isFinite(yaw) ? yaw : readFloatField(h.entYaw, player, 0.0f);
-        float xRot = Float.isFinite(pitch)
-            ? Math.max(-90.0f, Math.min(90.0f, pitch))
-            : readFloatField(h.entPitch, player, 0.0f);
-        Object netHandler = readObjField(h.mpNetHandler, player);
-        if (netHandler != null && h.netSetPlayerLoc != null) {
-            try {
-                h.netSetPlayerLoc.invoke(netHandler, x, y, z, yRot, xRot);
-                return;
-            } catch (Throwable t) {
-                reportInvokeErrorOnce("netSetPlayerLoc", t);
-            }
-        }
-        if (h.mpSetPosAndUpdate != null) {
-            try {
-                h.mpSetPosAndUpdate.invoke(player, x, y, z);
-            } catch (Throwable t) {
-                reportInvokeErrorOnce("mpSetPosAndUpdate", t);
-            }
         }
     }
 
@@ -7926,7 +8013,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle erGetNightVisionBrightness;
         MethodHandle texGetGlId, texGlIdField;
 
-        MethodHandle optPauseSet, optFov, optGuiScale, optRenderDistance, optKeyInventory;
+        MethodHandle optPauseSet, optFov, optGuiScale, optRenderDistance, optKeyInventory, optHideGui;
         final MethodHandle[] botKeyGetters = new MethodHandle[BOT_KEY_FIELDS.length];
         MethodHandle kbPressedSet, kbUnpressAll, kbSetState, kbOnTick, kbGetKeyCode;
 
@@ -8110,6 +8197,8 @@ public final class MinecraftAdapter17 implements
             optGuiScale = fieldGet(cl, MC_GAME_SETTINGS, "guiScale", false);
             optRenderDistance = fieldGet(cl, MC_GAME_SETTINGS, "renderDistanceChunks", false);
             optKeyInventory = fieldGet(cl, MC_GAME_SETTINGS, "keyBindInventory", false);
+            MethodHandle hg = fieldGet(cl, MC_GAME_SETTINGS, "hideGUI", false);
+            optHideGui = hg != null ? hg : fieldGet(cl, MC_GAME_SETTINGS, "hideGui", false);
             for (int i = 0; i < BOT_KEY_FIELDS.length; i++) {
                 botKeyGetters[i] = fieldGet(cl, MC_GAME_SETTINGS, BOT_KEY_FIELDS[i], false);
             }

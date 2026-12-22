@@ -96,6 +96,7 @@ public final class MinecraftAdapter21Test {
         testGbufferBridgeAndRuntimeWiring();
         testW8HostV3Fixes();
         testV9ShadowPassAndCreativeTabSync();
+        testV11WorldActionsDirtyGateAndHideGui();
         testPackRepositoryWrapExecution();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
@@ -1229,6 +1230,252 @@ public final class MinecraftAdapter21Test {
         public W8World17 a(int dim) { return dim == 0 ? world : null; }
     }
 
+    public static final class V11Opt21 { public boolean hideGui; }
+    public static final class V11Win21 {
+        public long getWindow() { return 0x2121L; }
+        public int getWidth() { return 1280; }
+        public int getHeight() { return 720; }
+        public int getScreenWidth() { return 1280; }
+        public int getScreenHeight() { return 720; }
+        public double getGuiScale() { return 2.0d; }
+    }
+    public static final class V11Mouse21 {
+        public int moves, presses;
+        public MinecraftAdapter21 reenter;
+        public boolean sawFlag;
+        public void onMove(long win, double x, double y) {
+            moves++;
+            sawFlag = HostWorldActions.isCurrentThreadDispatchingSyntheticMouse();
+            if (reenter != null) { reenter.onMouseMove(win, x, y); }
+        }
+        public void onPress(long win, int btn, int act, int mods) {
+            presses++;
+            if (reenter != null) { reenter.onMouseButton(win, btn, act, mods); }
+        }
+    }
+    public static final class V11Level21 {
+        public final List<Object> spawned = new ArrayList<Object>();
+        public int chunkLookups;
+        public final FakeRk dim = new FakeRk(new FakeRl("minecraft:overworld"));
+        public FakeRk dimension() { return dim; }
+        public boolean addFreshEntity(V11Entity21 e) { spawned.add(e); return true; }
+        public V11Level21 getChunkSource() { return this; }
+        public V11Chunk21 getChunkNow(int cx, int cz) { chunkLookups++; return new V11Chunk21(); }
+        public int getMinSection() { return -4; }
+    }
+    public static final class V11Chunk21 {
+        public Object[] getSections() { return new Object[24]; }
+        public int getMinSection() { return -4; }
+    }
+    public static final class V11Lr21 { public final V11Level21 level; public V11Lr21(V11Level21 l) { this.level = l; } }
+    public static final class V11Conn21 {
+        public double x, y, z; public float yaw, pitch; public int calls;
+        public void teleport(double x, double y, double z, float yaw, float pitch) {
+            this.x = x; this.y = y; this.z = z; this.yaw = yaw; this.pitch = pitch; this.calls++;
+        }
+    }
+    public static class V11Entity21 {
+        public final V11Level21 lvl;
+        public V11Entity21(V11Level21 l) { this.lvl = l; }
+        public int getId() { return 9; }
+        public V11Level21 level() { return lvl; }
+    }
+    public static final class V11Player21 extends V11Entity21 {
+        public final V11Conn21 connection = new V11Conn21();
+        public V11Player21(V11Level21 l) { super(l); }
+        public void setYHeadRot(float y) {}
+    }
+    public static final class V11Plist21 {
+        public final List<Object> players = new ArrayList<Object>();
+        public List<Object> getPlayers() { return players; }
+    }
+    public static final class V11Srv21 {
+        public final V11Plist21 plist = new V11Plist21();
+        public V11Level21 ow;
+        public V11Level21 overworld() { return ow; }
+        public V11Plist21 getPlayerList() { return plist; }
+    }
+    public static final class V11Item21 {}
+    public static final class V11Stack21 {
+        public int count; public final V11Item21 item;
+        public V11Stack21(V11Item21 it, int count) { this.item = it; this.count = count; }
+        public int getMaxStackSize() { return 64; }
+        public void setCount(int c) { this.count = c; }
+    }
+    public static final class V11ItemEntity21 extends V11Entity21 {
+        public V11ItemEntity21(V11Level21 l, double x, double y, double z, V11Stack21 s) { super(l); }
+        public void setDefaultPickUpDelay() {}
+    }
+    public static final class V11Mc21 {
+        public final V11Opt21 options = new V11Opt21();
+        public final V11Win21 win = new V11Win21();
+        public final V11Mouse21 mouseHandler = new V11Mouse21();
+        public V11Level21 level;
+        public V11Win21 getWindow() { return win; }
+    }
+
+    private static void testV11WorldActionsDirtyGateAndHideGui() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-v11-ad21-");
+        VesselPatchHooks.resetForTest();
+        VesselConfigBridge.applyConfig("vessel.profile", "off");
+        try {
+            List<RawEntry> e = new ArrayList<RawEntry>();
+            e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(V11Mc21.class)));
+            e.add(rawClass("net/minecraft/client/Options", iname(V11Opt21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_WINDOW, iname(V11Win21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, iname(V11Mouse21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, iname(V11Lr21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V11Level21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_LEVEL, iname(V11Level21.class)));
+            e.add(rawClass("net/minecraft/world/level/LevelAccessor", iname(V11Level21.class)));
+            e.add(rawClass("net/minecraft/world/level/chunk/ChunkSource", iname(V11Level21.class)));
+            e.add(rawClass("net/minecraft/world/level/chunk/ChunkAccess", iname(V11Chunk21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL_CHUNK, iname(V11Chunk21.class)));
+            e.add(rawClass("net/minecraft/resources/ResourceKey", iname(FakeRk.class)));
+            e.add(rawClass("net/minecraft/resources/ResourceLocation", iname(FakeRl.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, iname(V11Srv21.class)));
+            e.add(rawClass("net/minecraft/server/players/PlayerList", iname(V11Plist21.class)));
+            e.add(rawClass("net/minecraft/server/level/ServerPlayer", iname(V11Player21.class)));
+            e.add(rawClass("net/minecraft/server/network/ServerGamePacketListenerImpl", iname(V11Conn21.class)));
+            e.add(rawClass("net/minecraft/world/entity/Entity", iname(V11Entity21.class)));
+            e.add(rawClass("net/minecraft/world/entity/item/ItemEntity", iname(V11ItemEntity21.class)));
+            e.add(rawClass("net/minecraft/world/item/Item", iname(V11Item21.class)));
+            e.add(rawClass("net/minecraft/world/level/ItemLike", iname(V11Item21.class)));
+            e.add(rawClass("net/minecraft/world/item/ItemStack", iname(V11Stack21.class)));
+
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "options", "options", ldesc(V11Opt21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "mouseHandler", "mouseHandler", ldesc(V11Mouse21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "level", "level", ldesc(V11Level21.class)));
+            e.add(rawField("net/minecraft/client/Options", "hideGui", "hideGui", "Z"));
+            e.add(rawField(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "level", "level", ldesc(V11Level21.class)));
+            e.add(rawField("net/minecraft/server/level/ServerPlayer", "connection", "connection", ldesc(V11Conn21.class)));
+
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getWindow", "()L" + Mc21PatchPlan.MOJANG_WINDOW + ";", "getWindow", "()" + ldesc(V11Win21.class)));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getWindow", "()J", "getWindow", "()J"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getWidth", "()I", "getWidth", "()I"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getHeight", "()I", "getHeight", "()I"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getScreenWidth", "()I", "getScreenWidth", "()I"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getScreenHeight", "()I", "getScreenHeight", "()I"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getGuiScale", "()D", "getGuiScale", "()D"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "onMove", "(JDD)V", "onMove", "(JDD)V"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "onPress", "(JIII)V", "onPress", "(JIII)V"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "dimension", "()Lnet/minecraft/resources/ResourceKey;", "dimension", "()" + ldesc(FakeRk.class)));
+            e.add(rawMethod("net/minecraft/resources/ResourceKey", "location", "()Lnet/minecraft/resources/ResourceLocation;", "f", "()" + ldesc(FakeRl.class)));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_SERVER_LEVEL, "addFreshEntity", "(Lnet/minecraft/world/entity/Entity;)Z", "addFreshEntity", "(" + ldesc(V11Entity21.class) + ")Z"));
+            e.add(rawMethod("net/minecraft/world/level/LevelAccessor", "getChunkSource", "()Lnet/minecraft/world/level/chunk/ChunkSource;", "getChunkSource", "()" + ldesc(V11Level21.class)));
+            e.add(rawMethod("net/minecraft/world/level/chunk/ChunkSource", "getChunkNow", "(II)L" + Mc21PatchPlan.MOJANG_LEVEL_CHUNK + ";", "getChunkNow", "(II)" + ldesc(V11Chunk21.class)));
+            e.add(rawMethod("net/minecraft/world/level/chunk/ChunkAccess", "getSections", "()[Lnet/minecraft/world/level/chunk/LevelChunkSection;", "getSections", "()[Ljava/lang/Object;"));
+            e.add(rawMethod("net/minecraft/world/level/chunk/ChunkAccess", "getMinSection", "()I", "getMinSection", "()I"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "overworld", "()L" + Mc21PatchPlan.MOJANG_SERVER_LEVEL + ";", "overworld", "()" + ldesc(V11Level21.class)));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getPlayerList", "()Lnet/minecraft/server/players/PlayerList;", "getPlayerList", "()" + ldesc(V11Plist21.class)));
+            e.add(rawMethod("net/minecraft/server/players/PlayerList", "getPlayers", "()Ljava/util/List;", "getPlayers", "()Ljava/util/List;"));
+            e.add(rawMethod("net/minecraft/server/network/ServerGamePacketListenerImpl", "teleport", "(DDDFF)V", "teleport", "(DDDFF)V"));
+            e.add(rawMethod("net/minecraft/world/entity/Entity", "level", "()L" + Mc21PatchPlan.MOJANG_LEVEL + ";", "level", "()" + ldesc(V11Level21.class)));
+            e.add(rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I"));
+            e.add(rawMethod("net/minecraft/world/item/ItemStack", "<init>", "(Lnet/minecraft/world/level/ItemLike;I)V", "<init>", "(" + ldesc(V11Item21.class) + "I)V"));
+            e.add(rawMethod("net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"));
+            e.add(rawMethod("net/minecraft/world/item/ItemStack", "setCount", "(I)V", "setCount", "(I)V"));
+            e.add(rawMethod("net/minecraft/world/entity/item/ItemEntity", "<init>", "(L" + Mc21PatchPlan.MOJANG_LEVEL + ";DDDLnet/minecraft/world/item/ItemStack;)V", "<init>", "(" + ldesc(V11Level21.class) + "DDD" + ldesc(V11Stack21.class) + ")V"));
+            e.add(rawMethod("net/minecraft/world/entity/item/ItemEntity", "setDefaultPickUpDelay", "()V", "setDefaultPickUpDelay", "()V"));
+
+            MockBackend b = new MockBackend();
+            b.hooksMask = 0L;
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("g21"), HostAbi.MC_1_21_1, true, false, false);
+            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+            rt.init(0L);
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            ad.install();
+            try {
+                V11Level21 lvl = new V11Level21();
+                V11Lr21 lr = new V11Lr21(lvl);
+                V11Mc21 mc = new V11Mc21();
+                mc.level = lvl;
+                mc.mouseHandler.reenter = ad;
+                ad.setMinecraft(mc);
+
+                // hideGui change-only emission (using invokeExact path).
+                ad.onFrameBegin(mc);
+                checkEq("0", b.configs.get("hud.hidden"), "21 initial hud.hidden=0");
+                int calls1 = b.setConfigCalls.get();
+                ad.onFrameBegin(mc);
+                checkEq(calls1, b.setConfigCalls.get(), "21 steady frame 0 setConfig calls");
+                mc.options.hideGui = true;
+                ad.onFrameBegin(mc);
+                checkEq("1", b.configs.get("hud.hidden"), "21 hideGui=true -> hud.hidden=1");
+                checkEq(calls1 + 1, b.setConfigCalls.get(), "21 transition emits once");
+                mc.options.hideGui = false;
+                ad.onFrameBegin(mc);
+                checkEq("0", b.configs.get("hud.hidden"), "21 hideGui=false -> hud.hidden=0");
+
+                // onSectionDirty skips ChunkIngestRing when Vessel & hooks 40..42 are off, preserves dedup.
+                ad.onSectionDirty(lr, 1, 2, 3, HostAbi.MC_1_21_1);
+                checkEq(0, lvl.chunkLookups, "21 onSectionDirty skips chunk ingest when gated");
+                checkEq(1, rt.hostFrame().getInt(HostAbi.HF_CHUNK_DIRTY), "21 HF_CHUNK_DIRTY still set");
+                // Same section on same frame is deduped even if Vessel turns on mid-frame.
+                VesselPatchHooks.setEnabled(true);
+                VesselAotRuntime.drawStateCache().putSection(0, 1, 2, 3, "b_dup", 1L);
+                ad.onSectionDirty(lr, 1, 2, 3, HostAbi.MC_1_21_1);
+                checkEq(0, lvl.chunkLookups, "21 dedup suppresses duplicate section within frame");
+                // Fresh section when Vessel is enabled calls VesselPatchHooks + ingest.
+                VesselAotRuntime.drawStateCache().putSection(0, 4, 2, 5, "b_fresh", 1L);
+                ad.onSectionDirty(lr, 4, 2, 5, HostAbi.MC_1_21_1);
+                check(VesselAotRuntime.drawStateCache().getSection(0, 4, 2, 5) == null, "21 VesselPatchHooks.onSectionDirty fired");
+                check(lvl.chunkLookups >= 1, "21 chunk ingest ran when Vessel enabled");
+
+                // Vessel disabled, hook 40 enabled -> ingest runs.
+                VesselPatchHooks.setEnabled(false);
+                int before40 = lvl.chunkLookups;
+                rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_TERRAIN_REBUILD);
+                rt.syncHooksMask();
+                ad.onSectionDirty(lr, 6, 2, 7, HostAbi.MC_1_21_1);
+                check(lvl.chunkLookups > before40, "21 chunk ingest ran when HOOK_TERRAIN_REBUILD set");
+
+                // VesselPatchHooks.onWorldUnload forwarded.
+                VesselAotRuntime.drawStateCache().putSection(0, 9, 1, 9, "b_wu", 1L);
+                ad.onWorldUnload();
+                check(VesselAotRuntime.drawStateCache().getSection(0, 9, 1, 9) == null, "21 onWorldUnload forwarded to Vessel");
+
+                // CMD_SYNTH_MOUSE (36) + re-entrancy suppression.
+                drainEvents(rt.rings().clientEvent);
+                rt.hostFrame().putFloat(HostAbi.HF_MOUSE_X, -1.0f);
+                byte[] click = HostWorldActions.encodeSynthMouse(
+                    40.0f, 30.0f, HostAbi.SYNTH_MOUSE_BUTTON_LEFT, HostAbi.SYNTH_MOUSE_ACTION_DOWN, 0);
+                check(ad.onClientCommand(HostAbi.CMD_SYNTH_MOUSE, 0, click, 0, click.length), "21 CMD_SYNTH_MOUSE handled");
+                checkEq(1, mc.mouseHandler.moves, "21 MouseHandler.onMove called");
+                checkEq(1, mc.mouseHandler.presses, "21 MouseHandler.onPress called");
+                check(mc.mouseHandler.sawFlag, "21 dispatching flag true inside onMove");
+                checkEq(-1.0f, rt.hostFrame().getFloat(HostAbi.HF_MOUSE_X), "21 onMouseMove suppressed during synthetic dispatch");
+                checkEq(0, drainEvents(rt.rings().clientEvent).size(), "21 onMouseButton suppressed EV_MOUSE echo");
+
+                // CMD_DROP_ITEMS (10) pending queue + flush on onServerTick, and CMD_TELEPORT (4).
+                V11Item21 customItem = new V11Item21();
+                long keyBits = HostWorldActions.packItemKey(Xxh64.hash("demo:ingot"), 0);
+                byte[] drop = HostWorldActions.encodeDropItems(0, 0, 1, 64, 2, keyBits, 2L);
+                check(ad.onServerCommand(HostAbi.CMD_DROP_ITEMS, 0, drop, 0, drop.length), "21 CMD_DROP_ITEMS queued");
+                checkEq(1, ad.worldActions().pendingDropCount(), "21 drop pending before server attach");
+                ((HostWorldActions.ReflectiveItemStackResolver) ad.worldActions().itemResolver())
+                    .registerItem("demo:ingot", customItem);
+                V11Srv21 srv = new V11Srv21();
+                srv.ow = lvl;
+                V11Player21 pl = new V11Player21(lvl);
+                srv.plist.players.add(pl);
+                ad.onServerTick(srv);
+                checkEq(0, ad.worldActions().pendingDropCount(), "21 pending drop flushed on server tick");
+                checkEq(1, lvl.spawned.size(), "21 ItemEntity spawned");
+
+                byte[] tp = HostWorldActions.encodeTeleport(50.0, 80.0, -10.0, 0, 120.0f, -5.0f, 0);
+                check(ad.onServerCommand(HostAbi.CMD_TELEPORT, 0, tp, 0, tp.length), "21 CMD_TELEPORT handled");
+                checkEq(1, pl.connection.calls, "21 connection.teleport invoked");
+                check(Math.abs(pl.connection.x - 50.0) < 1e-6, "21 teleport x == 50");
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+            }
+        } finally {
+            VesselPatchHooks.resetForTest();
+            deleteRecursive(tmp);
+        }
+    }
     private static void testStaticHelpers() {
         checkEq(0, MinecraftAdapter21.encodeDimId(null), "dim null -> 0");
         checkEq(0, MinecraftAdapter21.encodeDimId("minecraft:overworld"), "dim overworld -> 0");
@@ -3155,6 +3402,7 @@ public final class MinecraftAdapter21Test {
         private final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
         final List<String> mountedClots = new CopyOnWriteArrayList<String>();
         final Map<String, String> configs = new ConcurrentHashMap<String, String>();
+        final java.util.concurrent.atomic.AtomicInteger setConfigCalls = new java.util.concurrent.atomic.AtomicInteger();
         long hooksMask;
         int nextOutFlags;
         DispatchCallback onDispatch;
@@ -3197,6 +3445,7 @@ public final class MinecraftAdapter21Test {
         @Override public long mmapClot(long slot, String clotPath) { mountedClots.add(clotPath); return 4096L; }
         @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
         @Override public int setConfig(long flags, String key, String val) {
+            setConfigCalls.incrementAndGet();
             if (key != null) {
                 configs.put(key, val != null ? val : "");
             }
