@@ -1,0 +1,676 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.ClassFilePatcherV2.Arg;
+import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * Declarative {@link ClassFilePatcherV2} hook plan for unmodified vanilla Minecraft 26.1.2
+ * (unobfuscated Mojang names, verified against {@code minecraft-26.1.2-client.jar}).
+ *
+ * <p>All injected calls invoke {@code public static} trampoline methods on
+ * {@link MinecraftAdapter26} using only {@code java.lang.Object} and JVM primitive types so
+ * patched vanilla classes require zero compile-time coupling to Minecraft classes inside Marrow
+ * and zero non-standard loader hooks.
+ *
+ * <p>Notable vanilla 26.1.2 method locations captured directly here:
+ * <ul>
+ *   <li>{@code Minecraft.renderFrame(Z)V} replaces {@code runRender}.</li>
+ *   <li>{@code Minecraft.resizeGui()V} replaces {@code resizeDisplay}.</li>
+ *   <li>{@code Gui.extractRenderState(GuiGraphicsExtractor, DeltaTracker)V} replaces {@code Gui.render}.</li>
+ *   <li>{@code MouseHandler.onButton(J, MouseButtonInfo, I)V} replaces {@code onPress}.</li>
+ *   <li>{@code Camera.getFov()F} and {@code Camera.setupPerspective(FFFFF)V} replace {@code GameRenderer.getFov}.</li>
+ *   <li>{@code Level.setBlock(BlockPos, BlockState, I, I)Z} is inherited by {@code ServerLevel}, and
+ *       {@code ServerLevel.updatePOIOnBlockStateChange(BlockPos, BlockState, BlockState)V} replaces
+ *       {@code onBlockStateChange}.</li>
+ *   <li>{@code FogRenderer.computeFogColor} replaces {@code setupColor} alongside {@code setupFog}.</li>
+ * </ul>
+ */
+public final class Mc26PatchPlan {
+    /** Internal JVM name of the static hook trampoline owner. */
+    public static final String ADAPTER_OWNER = "com/marrow/hostcore/MinecraftAdapter26";
+
+    // Target vanilla 26.1.2 internal JVM class names.
+    public static final String CLS_MINECRAFT = "net/minecraft/client/Minecraft";
+    public static final String CLS_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
+    public static final String CLS_CHUNK_SECTIONS_TO_RENDER =
+        "net/minecraft/client/renderer/chunk/ChunkSectionsToRender";
+    public static final String CLS_GAME_RENDERER = "net/minecraft/client/renderer/GameRenderer";
+    public static final String CLS_CAMERA = "net/minecraft/client/Camera";
+    public static final String CLS_PROJECTION = "net/minecraft/client/renderer/Projection";
+    public static final String CLS_GUI = "net/minecraft/client/gui/Gui";
+    public static final String CLS_KEYBOARD_HANDLER = "net/minecraft/client/KeyboardHandler";
+    public static final String CLS_MOUSE_HANDLER = "net/minecraft/client/MouseHandler";
+    public static final String CLS_WINDOW = "com/mojang/blaze3d/platform/Window";
+    public static final String CLS_MINECRAFT_SERVER = "net/minecraft/server/MinecraftServer";
+    public static final String CLS_SERVER_LEVEL = "net/minecraft/server/level/ServerLevel";
+    public static final String CLS_LEVEL = "net/minecraft/world/level/Level";
+    public static final String CLS_PLAYER_LIST = "net/minecraft/server/players/PlayerList";
+    public static final String CLS_SERVER_GAME_PACKET_LISTENER =
+        "net/minecraft/server/network/ServerGamePacketListenerImpl";
+    public static final String CLS_SERVER_PLAYER_GAME_MODE =
+        "net/minecraft/server/level/ServerPlayerGameMode";
+    public static final String CLS_BUILT_IN_REGISTRIES =
+        "net/minecraft/core/registries/BuiltInRegistries";
+    public static final String CLS_MODEL_MANAGER = "net/minecraft/client/resources/model/ModelManager";
+    public static final String CLS_FOG_RENDERER = "net/minecraft/client/renderer/fog/FogRenderer";
+    public static final String CLS_RENDER_SYSTEM = "com/mojang/blaze3d/systems/RenderSystem";
+
+    // Commonly referenced vanilla 26.1.2 method descriptors.
+    public static final String DESC_MC_INIT = "(Lnet/minecraft/client/main/GameConfig;)V";
+    public static final String DESC_MC_SET_LEVEL = "(Lnet/minecraft/client/multiplayer/ClientLevel;)V";
+    public static final String DESC_FLIP_FRAME = "(Lcom/mojang/blaze3d/TracyFrameCapture;)V";
+    public static final String DESC_LEVEL_RENDERER_RENDER_LEVEL =
+        "(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;"
+            + "Lnet/minecraft/client/DeltaTracker;"
+            + "Z"
+            + "Lnet/minecraft/client/renderer/state/level/CameraRenderState;"
+            + "Lorg/joml/Matrix4fc;"
+            + "Lcom/mojang/blaze3d/buffers/GpuBufferSlice;"
+            + "Lorg/joml/Vector4f;"
+            + "Z"
+            + "Lnet/minecraft/client/renderer/chunk/ChunkSectionsToRender;)V";
+    public static final String DESC_CHUNK_RENDER_GROUP =
+        "(Lnet/minecraft/client/renderer/chunk/ChunkSectionLayerGroup;"
+            + "Lcom/mojang/blaze3d/textures/GpuSampler;)V";
+    public static final String DESC_GAME_RENDERER_RENDER_LEVEL =
+        "(Lnet/minecraft/client/DeltaTracker;)V";
+    public static final String DESC_GAME_RENDERER_EXTRACT_CAMERA =
+        "(Lnet/minecraft/client/DeltaTracker;FF)V";
+    public static final String DESC_CAMERA_UPDATE = "(Lnet/minecraft/client/DeltaTracker;)V";
+    public static final String DESC_CAMERA_EXTRACT =
+        "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;F)V";
+    public static final String DESC_GUI_EXTRACT =
+        "(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/client/DeltaTracker;)V";
+    public static final String DESC_KEY_PRESS = "(JILnet/minecraft/client/input/KeyEvent;)V";
+    public static final String DESC_CHAR_TYPED = "(JLnet/minecraft/client/input/CharacterEvent;)V";
+    public static final String DESC_MOUSE_BUTTON =
+        "(JLnet/minecraft/client/input/MouseButtonInfo;I)V";
+    public static final String DESC_BOOL_SUPPLIER_VOID = "(Ljava/util/function/BooleanSupplier;)V";
+    public static final String DESC_LEVEL_SET_BLOCK_4 =
+        "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;II)Z";
+    public static final String DESC_BLOCK_STATE_CHANGE =
+        "(Lnet/minecraft/core/BlockPos;"
+            + "Lnet/minecraft/world/level/block/state/BlockState;"
+            + "Lnet/minecraft/world/level/block/state/BlockState;)V";
+    public static final String DESC_LEVEL_CHUNK_VOID =
+        "(Lnet/minecraft/world/level/chunk/LevelChunk;)V";
+    public static final String DESC_PLACE_NEW_PLAYER =
+        "(Lnet/minecraft/network/Connection;"
+            + "Lnet/minecraft/server/level/ServerPlayer;"
+            + "Lnet/minecraft/server/network/CommonListenerCookie;)V";
+    public static final String DESC_SERVER_PLAYER_VOID =
+        "(Lnet/minecraft/server/level/ServerPlayer;)V";
+    public static final String DESC_CUSTOM_PAYLOAD =
+        "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V";
+    public static final String DESC_HANDLE_USE_ITEM_ON =
+        "(Lnet/minecraft/network/protocol/game/ServerboundUseItemOnPacket;)V";
+    public static final String DESC_USE_ITEM_ON =
+        "(Lnet/minecraft/server/level/ServerPlayer;"
+            + "Lnet/minecraft/world/level/Level;"
+            + "Lnet/minecraft/world/item/ItemStack;"
+            + "Lnet/minecraft/world/InteractionHand;"
+            + "Lnet/minecraft/world/phys/BlockHitResult;)"
+            + "Lnet/minecraft/world/InteractionResult;";
+    public static final String DESC_DESTROY_BLOCK = "(Lnet/minecraft/core/BlockPos;)Z";
+    public static final String DESC_MODEL_RELOAD =
+        "(Lnet/minecraft/server/packs/resources/PreparableReloadListener$SharedState;"
+            + "Ljava/util/concurrent/Executor;"
+            + "Lnet/minecraft/server/packs/resources/PreparableReloadListener$PreparationBarrier;"
+            + "Ljava/util/concurrent/Executor;)"
+            + "Ljava/util/concurrent/CompletableFuture;";
+    public static final String DESC_MODEL_APPLY =
+        "(Lnet/minecraft/client/resources/model/ModelManager$ReloadState;)V";
+    public static final String DESC_COMPUTE_FOG_COLOR =
+        "(Lnet/minecraft/client/Camera;F"
+            + "Lnet/minecraft/client/multiplayer/ClientLevel;IF"
+            + "Lorg/joml/Vector4f;)V";
+    public static final String DESC_SETUP_FOG =
+        "(Lnet/minecraft/client/Camera;I"
+            + "Lnet/minecraft/client/DeltaTracker;F"
+            + "Lnet/minecraft/client/multiplayer/ClientLevel;)"
+            + "Lnet/minecraft/client/renderer/fog/FogData;";
+
+    /** Runtime side where a hook is installed. */
+    public enum Domain {
+        /** Installed on client processes (including integrated server clients). */
+        CLIENT,
+        /** Installed on both client (integrated server) and dedicated server processes. */
+        SERVER,
+        /** Installed on all processes (bootstrap and shared world classes). */
+        SHARED
+    }
+
+    /** One immutable hook declaration bound to a vanilla 26.1.2 owner class. */
+    public static final class HookSpec {
+        private final String id;
+        private final String owner;
+        private final Domain domain;
+        private final MethodHook hook;
+        private final String note;
+
+        public HookSpec(String id, String owner, Domain domain, MethodHook hook, String note) {
+            this.id = Objects.requireNonNull(id, "id");
+            this.owner = Objects.requireNonNull(owner, "owner");
+            this.domain = Objects.requireNonNull(domain, "domain");
+            this.hook = Objects.requireNonNull(hook, "hook");
+            this.note = note != null ? note : "";
+        }
+
+        /** Stable unique identifier for diagnostics and test assertions. */
+        public String id() {
+            return id;
+        }
+
+        /** Internal JVM name of the vanilla 26.1.2 class containing the target method. */
+        public String owner() {
+            return owner;
+        }
+
+        /** Process domain determining whether dedicated servers apply this hook. */
+        public Domain domain() {
+            return domain;
+        }
+
+        /** Underlying {@link ClassFilePatcherV2.MethodHook} specification. */
+        public MethodHook hook() {
+            return hook;
+        }
+
+        /** Brief note describing the hook purpose and any 26.1.2 rename. */
+        public String note() {
+            return note;
+        }
+
+        /** Returns {@code true} if this hook applies under the given process mode. */
+        public boolean appliesTo(boolean dedicatedServer) {
+            return !dedicatedServer || domain != Domain.CLIENT;
+        }
+
+        @Override
+        public String toString() {
+            return id + " [" + domain + "] " + owner + "." + hook.methodName + hook.methodDesc
+                + " (" + hook.point + ") -> " + hook.targetOwner + "." + hook.targetName + hook.targetDesc;
+        }
+    }
+
+    private static final List<HookSpec> ALL_SPECS;
+    private static final Map<String, List<HookSpec>> SPECS_BY_OWNER;
+    private static final Map<String, List<MethodHook>> HOOKS_BY_OWNER;
+    private static final Map<String, List<MethodHook>> SERVER_HOOKS_BY_OWNER;
+    private static final Set<String> TARGET_CLASSES;
+    private static final Set<String> SERVER_TARGET_CLASSES;
+
+    static {
+        List<HookSpec> specs = new ArrayList<HookSpec>(48);
+
+        // 1. Minecraft lifecycle, tick, renderFrame (26.1.2 runRender), resizeGui (26.1.2 resizeDisplay).
+        add(specs, "mc.init", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.tail("<init>", DESC_MC_INIT,
+                ADAPTER_OWNER, "onMinecraftInit", "(Ljava/lang/Object;)V",
+                Arg.ALOAD_0),
+            "Client bootstrap tail after Minecraft construction.");
+        add(specs, "mc.tick", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.tail("tick", "()V",
+                ADAPTER_OWNER, "onClientTickHook", "(Ljava/lang/Object;)V",
+                Arg.ALOAD_0),
+            "Fixed-rate 20 Hz client tick.");
+        add(specs, "mc.runTick.head", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.head("runTick", "(Z)V",
+                ADAPTER_OWNER, "onRunTickHead", "(Ljava/lang/Object;Z)V",
+                Arg.ALOAD_0, Arg.ILOAD_1),
+            "Outer client loop begin (frame begin, timing, input beginFrame).");
+        add(specs, "mc.runTick.tail", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.tail("runTick", "(Z)V",
+                ADAPTER_OWNER, "onRunTickTail", "(Ljava/lang/Object;Z)V",
+                Arg.ALOAD_0, Arg.ILOAD_1),
+            "Outer client loop end (frame end).");
+        add(specs, "mc.renderFrame.head", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.head("renderFrame", "(Z)V",
+                ADAPTER_OWNER, "onRenderFrameHead", "(Ljava/lang/Object;Z)V",
+                Arg.ALOAD_0, Arg.ILOAD_1),
+            "26.1.2 renderFrame (replaces runRender) begin.");
+        add(specs, "mc.renderFrame.preFlip", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.beforeInvoke("renderFrame", "(Z)V",
+                CLS_RENDER_SYSTEM, "flipFrame", DESC_FLIP_FRAME,
+                ADAPTER_OWNER, "onPreFlipFrame", "(Ljava/lang/Object;)V",
+                Arg.ALOAD_0),
+            "Pre-swap HUD fallback before RenderSystem.flipFrame.");
+        add(specs, "mc.renderFrame.tail", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.tail("renderFrame", "(Z)V",
+                ADAPTER_OWNER, "onRenderFrameTail", "(Ljava/lang/Object;Z)V",
+                Arg.ALOAD_0, Arg.ILOAD_1),
+            "26.1.2 renderFrame end.");
+        add(specs, "mc.resizeGui", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.tail("resizeGui", "()V",
+                ADAPTER_OWNER, "onResizeDisplay", "(Ljava/lang/Object;)V",
+                Arg.ALOAD_0),
+            "26.1.2 resizeGui (replaces resizeDisplay).");
+        add(specs, "mc.close", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.head("close", "()V",
+                ADAPTER_OWNER, "onMinecraftClose", "(Ljava/lang/Object;)V",
+                Arg.ALOAD_0),
+            "Client shutdown before native/window teardown.");
+        add(specs, "mc.setLevel", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.tail("setLevel", DESC_MC_SET_LEVEL,
+                ADAPTER_OWNER, "onSetLevel", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "Client level transition.");
+        add(specs, "mc.startUseItem", CLS_MINECRAFT, Domain.CLIENT,
+            MethodHook.headVeto("startUseItem", "()V",
+                ADAPTER_OWNER, "onStartUseItem", "(Ljava/lang/Object;)Z",
+                Arg.ALOAD_0),
+            "Client item-use initiation (vetoable via OUT_CANCEL_EVENT).");
+
+        // 2. LevelRenderer: post-world 3D render and dirty section notifications.
+        add(specs, "levelRenderer.renderLevel.tail", CLS_LEVEL_RENDERER, Domain.CLIENT,
+            MethodHook.tail("renderLevel", DESC_LEVEL_RENDERER_RENDER_LEVEL,
+                ADAPTER_OWNER, "onLevelRenderTail",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_2, Arg.aload(4), Arg.aload(5), Arg.aload(9)),
+            "Post-world renderLevel tail -> onWorldPost.");
+        add(specs, "levelRenderer.setSectionDirty", CLS_LEVEL_RENDERER, Domain.CLIENT,
+            MethodHook.head("setSectionDirty", "(III)V",
+                ADAPTER_OWNER, "onSectionDirty", "(Ljava/lang/Object;III)V",
+                Arg.ALOAD_0, Arg.ILOAD_1, Arg.ILOAD_2, Arg.ILOAD_3),
+            "Public chunk section dirty invalidation.");
+        add(specs, "levelRenderer.setSectionDirty4", CLS_LEVEL_RENDERER, Domain.CLIENT,
+            MethodHook.head("setSectionDirty", "(IIIZ)V",
+                ADAPTER_OWNER, "onSectionDirtyImmediate", "(Ljava/lang/Object;IIIZ)V",
+                Arg.ALOAD_0, Arg.ILOAD_1, Arg.ILOAD_2, Arg.ILOAD_3, Arg.iload(4)),
+            "Internal 4-arg chunk section dirty invalidation.");
+
+        // 3. ChunkSectionsToRender.renderGroup: HEAD_VETO strictly before Blaze3D RenderPass open (pc 111).
+        add(specs, "chunkSections.renderGroup", CLS_CHUNK_SECTIONS_TO_RENDER, Domain.CLIENT,
+            MethodHook.headVeto("renderGroup", DESC_CHUNK_RENDER_GROUP,
+                ADAPTER_OWNER, "onTerrainDraw",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.ALOAD_2),
+            "HEAD_VETO strictly before CommandEncoder.createRenderPass.");
+
+        // 4. GameRenderer & Camera: camera matrices, resize, and 26.1.2 FOV hooks.
+        add(specs, "gameRenderer.renderLevel.head", CLS_GAME_RENDERER, Domain.CLIENT,
+            MethodHook.head("renderLevel", DESC_GAME_RENDERER_RENDER_LEVEL,
+                ADAPTER_OWNER, "onGameRenderLevelHead", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "GameRenderer.renderLevel entry (matrices, lightmap, camera override).");
+        add(specs, "gameRenderer.renderLevel.tail", CLS_GAME_RENDERER, Domain.CLIENT,
+            MethodHook.tail("renderLevel", DESC_GAME_RENDERER_RENDER_LEVEL,
+                ADAPTER_OWNER, "onGameRenderLevelTail", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "GameRenderer.renderLevel exit.");
+        add(specs, "gameRenderer.extractCamera.tail", CLS_GAME_RENDERER, Domain.CLIENT,
+            MethodHook.tail("extractCamera", DESC_GAME_RENDERER_EXTRACT_CAMERA,
+                ADAPTER_OWNER, "onExtractCamera", "(Ljava/lang/Object;Ljava/lang/Object;FF)V",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.FLOAD_2, Arg.FLOAD_3),
+            "Post-CameraRenderState extraction for matrices, depthFar, and OUT_CAMERA_OVERRIDE.");
+        add(specs, "gameRenderer.resize", CLS_GAME_RENDERER, Domain.CLIENT,
+            MethodHook.tail("resize", "(II)V",
+                ADAPTER_OWNER, "onGameRendererResize", "(Ljava/lang/Object;II)V",
+                Arg.ALOAD_0, Arg.ILOAD_1, Arg.ILOAD_2),
+            "Framebuffer resize propagation.");
+        add(specs, "gameRenderer.getFovRedirect", CLS_GAME_RENDERER, Domain.CLIENT,
+            MethodHook.redirectInvoke("projectHorizonToScreen", "()D",
+                CLS_CAMERA, "getFov", "()F",
+                ADAPTER_OWNER, "redirectGetFov", "(Ljava/lang/Object;)F"),
+            "26.1.2 Camera.getFov redirect inside GameRenderer.");
+        add(specs, "camera.update.tail", CLS_CAMERA, Domain.CLIENT,
+            MethodHook.tail("update", DESC_CAMERA_UPDATE,
+                ADAPTER_OWNER, "onCameraUpdate", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "26.1.2 Camera.update tail (reads FOV/pose/fluid, applies OUT_CAMERA_OVERRIDE).");
+        add(specs, "camera.extractRenderState.tail", CLS_CAMERA, Domain.CLIENT,
+            MethodHook.tail("extractRenderState", DESC_CAMERA_EXTRACT,
+                ADAPTER_OWNER, "onCameraExtractRenderState",
+                "(Ljava/lang/Object;Ljava/lang/Object;F)V",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.FLOAD_2),
+            "26.1.2 Camera.extractRenderState tail.");
+        add(specs, "camera.setupPerspective", CLS_CAMERA, Domain.CLIENT,
+            MethodHook.redirectInvoke("setupPerspective", "(FFFFF)V",
+                CLS_PROJECTION, "setupPerspective", "(FFFFF)V",
+                ADAPTER_OWNER, "redirectSetupPerspective", "(Ljava/lang/Object;FFFFF)V"),
+            "26.1.2 Projection.setupPerspective redirect applying fovScale/OUT_CAMERA_OVERRIDE.");
+
+        // 5. Gui: 26.1.2 extractRenderState (replaces Gui.render) -> HOOK_HUD_CACHE + onHud2d.
+        add(specs, "gui.extractRenderState.head", CLS_GUI, Domain.CLIENT,
+            MethodHook.head("extractRenderState", DESC_GUI_EXTRACT,
+                ADAPTER_OWNER, "onHudCachePre",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.ALOAD_2),
+            "26.1.2 Gui.extractRenderState head -> HOOK_HUD_CACHE pre-pass.");
+        add(specs, "gui.extractRenderState.tail", CLS_GUI, Domain.CLIENT,
+            MethodHook.tail("extractRenderState", DESC_GUI_EXTRACT,
+                ADAPTER_OWNER, "onGuiExtractTail",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.ALOAD_2),
+            "26.1.2 Gui.extractRenderState tail -> onHud2d.");
+
+        // 6. KeyboardHandler: keyPress and charTyped (EV_CHAR).
+        add(specs, "keyboard.keyPress", CLS_KEYBOARD_HANDLER, Domain.CLIENT,
+            MethodHook.headVeto("keyPress", DESC_KEY_PRESS,
+                ADAPTER_OWNER, "onKeyPress",
+                "(Ljava/lang/Object;JILjava/lang/Object;)Z",
+                Arg.ALOAD_0, Arg.LLOAD_1, Arg.ILOAD_3, Arg.aload(4)),
+            "Key press/release/repeat with veto and Escape latch.");
+        add(specs, "keyboard.charTyped", CLS_KEYBOARD_HANDLER, Domain.CLIENT,
+            MethodHook.headVeto("charTyped", DESC_CHAR_TYPED,
+                ADAPTER_OWNER, "onCharTyped",
+                "(Ljava/lang/Object;JLjava/lang/Object;)Z",
+                Arg.ALOAD_0, Arg.LLOAD_1, Arg.ALOAD_3),
+            "Unicode character input -> EV_CHAR.");
+
+        // 7. MouseHandler: onMove, onButton (26.1.2 onPress), onScroll (EV_SCROLL).
+        add(specs, "mouse.onMove", CLS_MOUSE_HANDLER, Domain.CLIENT,
+            MethodHook.head("onMove", "(JDD)V",
+                ADAPTER_OWNER, "onMouseMove", "(Ljava/lang/Object;JDD)V",
+                Arg.ALOAD_0, Arg.LLOAD_1, Arg.DLOAD_3, Arg.dload(5)),
+            "Cursor movement normalized via InputDpiNormalizer.");
+        add(specs, "mouse.onButton", CLS_MOUSE_HANDLER, Domain.CLIENT,
+            MethodHook.headVeto("onButton", DESC_MOUSE_BUTTON,
+                ADAPTER_OWNER, "onMouseButton",
+                "(Ljava/lang/Object;JLjava/lang/Object;I)Z",
+                Arg.ALOAD_0, Arg.LLOAD_1, Arg.ALOAD_3, Arg.iload(4)),
+            "26.1.2 MouseHandler.onButton (replaces onPress).");
+        add(specs, "mouse.onScroll", CLS_MOUSE_HANDLER, Domain.CLIENT,
+            MethodHook.headVeto("onScroll", "(JDD)V",
+                ADAPTER_OWNER, "onMouseScroll", "(Ljava/lang/Object;JDD)Z",
+                Arg.ALOAD_0, Arg.LLOAD_1, Arg.DLOAD_3, Arg.dload(5)),
+            "Scroll wheel deltas -> EV_SCROLL.");
+
+        // 8. Window: focus, iconify (dynamicfps), and framebuffer resize.
+        add(specs, "window.onFocus", CLS_WINDOW, Domain.CLIENT,
+            MethodHook.tail("onFocus", "(JZ)V",
+                ADAPTER_OWNER, "onWindowFocus", "(Ljava/lang/Object;JZ)V",
+                Arg.ALOAD_0, Arg.LLOAD_1, Arg.ILOAD_3),
+            "Window focus change for dynamicfps.");
+        add(specs, "window.onIconify", CLS_WINDOW, Domain.CLIENT,
+            MethodHook.tail("onIconify", "(JZ)V",
+                ADAPTER_OWNER, "onWindowIconify", "(Ljava/lang/Object;JZ)V",
+                Arg.ALOAD_0, Arg.LLOAD_1, Arg.ILOAD_3),
+            "Window iconify/minimize change for dynamicfps.");
+        add(specs, "window.onFramebufferResize", CLS_WINDOW, Domain.CLIENT,
+            MethodHook.tail("onFramebufferResize", "(JII)V",
+                ADAPTER_OWNER, "onFramebufferResize", "(Ljava/lang/Object;JII)V",
+                Arg.ALOAD_0, Arg.LLOAD_1, Arg.ILOAD_3, Arg.iload(4)),
+            "GLFW framebuffer resize callback.");
+
+        // 9. MinecraftServer: loadLevel, tickServer, saveEverything, stopServer.
+        add(specs, "server.loadLevel", CLS_MINECRAFT_SERVER, Domain.SERVER,
+            MethodHook.tail("loadLevel", "()V",
+                ADAPTER_OWNER, "onServerLoadLevel", "(Ljava/lang/Object;)V",
+                Arg.ALOAD_0),
+            "Server world load completion -> onWorldLoad.");
+        add(specs, "server.tickServer", CLS_MINECRAFT_SERVER, Domain.SERVER,
+            MethodHook.tail("tickServer", DESC_BOOL_SUPPLIER_VOID,
+                ADAPTER_OWNER, "onServerTickHook", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "Authoritative server tick (syncs all ServerPlayers, drains serverCmd).");
+        add(specs, "server.saveEverything", CLS_MINECRAFT_SERVER, Domain.SERVER,
+            MethodHook.head("saveEverything", "(ZZZ)Z",
+                ADAPTER_OWNER, "onSaveEverything", "(Ljava/lang/Object;ZZZ)V",
+                Arg.ALOAD_0, Arg.ILOAD_1, Arg.ILOAD_2, Arg.ILOAD_3),
+            "World save entry -> onWorldSave.");
+        add(specs, "server.stopServer", CLS_MINECRAFT_SERVER, Domain.SERVER,
+            MethodHook.head("stopServer", "()V",
+                ADAPTER_OWNER, "onStopServer", "(Ljava/lang/Object;)V",
+                Arg.ALOAD_0),
+            "Server shutdown entry.");
+
+        // 10. ServerLevel & Level: tick, setBlock (declared on Level), block state change, chunks.
+        add(specs, "serverLevel.tick", CLS_SERVER_LEVEL, Domain.SERVER,
+            MethodHook.tail("tick", DESC_BOOL_SUPPLIER_VOID,
+                ADAPTER_OWNER, "onServerLevelTick", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "Per-dimension server level tick.");
+        add(specs, "serverLevel.updatePOIOnBlockStateChange", CLS_SERVER_LEVEL, Domain.SERVER,
+            MethodHook.tail("updatePOIOnBlockStateChange", DESC_BLOCK_STATE_CHANGE,
+                ADAPTER_OWNER, "onBlockStateChange",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.ALOAD_2, Arg.ALOAD_3),
+            "26.1.2 updatePOIOnBlockStateChange (replaces onBlockStateChange).");
+        add(specs, "serverLevel.startTickingChunk", CLS_SERVER_LEVEL, Domain.SERVER,
+            MethodHook.tail("startTickingChunk", DESC_LEVEL_CHUNK_VOID,
+                ADAPTER_OWNER, "onChunkLoad", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "Server chunk load -> EV_CHUNK_LOAD.");
+        add(specs, "serverLevel.unload", CLS_SERVER_LEVEL, Domain.SERVER,
+            MethodHook.head("unload", DESC_LEVEL_CHUNK_VOID,
+                ADAPTER_OWNER, "onChunkUnload", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "Server chunk unload -> EV_CHUNK_UNLOAD.");
+        add(specs, "level.setBlock", CLS_LEVEL, Domain.SHARED,
+            MethodHook.tail("setBlock", DESC_LEVEL_SET_BLOCK_4,
+                ADAPTER_OWNER, "onLevelSetBlock",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;II)V",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.ALOAD_2, Arg.ILOAD_3, Arg.iload(4)),
+            "ServerLevel inherits Level.setBlock(BlockPos, BlockState, I, I)Z in 26.1.2; client filtered via WorldEventGate.");
+
+        // 11. PlayerList: placeNewPlayer and remove.
+        add(specs, "playerList.placeNewPlayer", CLS_PLAYER_LIST, Domain.SERVER,
+            MethodHook.tail("placeNewPlayer", DESC_PLACE_NEW_PLAYER,
+                ADAPTER_OWNER, "onPlayerJoinHook",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.ALOAD_2, Arg.ALOAD_3),
+            "Player join registration in PlayerInvSync + EV_PLAYER_JOIN.");
+        add(specs, "playerList.remove", CLS_PLAYER_LIST, Domain.SERVER,
+            MethodHook.head("remove", DESC_SERVER_PLAYER_VOID,
+                ADAPTER_OWNER, "onPlayerLeaveHook", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "Player disconnect cleanup in PlayerInvSync + EV_PLAYER_LEAVE.");
+
+        // 12. ServerGamePacketListenerImpl: handleCustomPayload + safe non-null useItemOn veto redirect.
+        add(specs, "net.handleCustomPayload", CLS_SERVER_GAME_PACKET_LISTENER, Domain.SERVER,
+            MethodHook.head("handleCustomPayload", DESC_CUSTOM_PAYLOAD,
+                ADAPTER_OWNER, "onCustomPayload", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "Play-phase custom payload reception -> HOOK_NET_C2S.");
+        add(specs, "net.redirectUseItemOn", CLS_SERVER_GAME_PACKET_LISTENER, Domain.SERVER,
+            MethodHook.redirectInvoke("handleUseItemOn", DESC_HANDLE_USE_ITEM_ON,
+                CLS_SERVER_PLAYER_GAME_MODE, "useItemOn", DESC_USE_ITEM_ON,
+                ADAPTER_OWNER, "redirectUseItemOn",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)"
+                    + "Ljava/lang/Object;"),
+            "Vetoable useItemOn returning non-null InteractionResult (FAIL/CONSUME).");
+
+        // 13. ServerPlayerGameMode: useItemOn (direct callers) and destroyBlock (veto + passive suppression).
+        add(specs, "gameMode.useItemOn", CLS_SERVER_PLAYER_GAME_MODE, Domain.SERVER,
+            MethodHook.head("useItemOn", DESC_USE_ITEM_ON,
+                ADAPTER_OWNER, "onUseItemOnHead",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.ALOAD_2, Arg.ALOAD_3, Arg.aload(4), Arg.aload(5)),
+            "Direct useItemOn observer (deduplicated with net.redirectUseItemOn via WorldEventGate).");
+        add(specs, "gameMode.destroyBlock.head", CLS_SERVER_PLAYER_GAME_MODE, Domain.SERVER,
+            MethodHook.headVeto("destroyBlock", DESC_DESTROY_BLOCK,
+                ADAPTER_OWNER, "onDestroyBlockHead", "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "Vetoable player block break + WorldEventGate.enterPlayerDestroy.");
+        add(specs, "gameMode.destroyBlock.tail", CLS_SERVER_PLAYER_GAME_MODE, Domain.SERVER,
+            MethodHook.tail("destroyBlock", DESC_DESTROY_BLOCK,
+                ADAPTER_OWNER, "onDestroyBlockTail", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "Balances WorldEventGate.exitPlayerDestroy on normal return.");
+
+        // 14. BuiltInRegistries.bootStrap: strictly before freeze() to register custom blocks/items.
+        add(specs, "registries.bootStrap", CLS_BUILT_IN_REGISTRIES, Domain.SHARED,
+            MethodHook.beforeInvoke("bootStrap", "()V",
+                CLS_BUILT_IN_REGISTRIES, "freeze", "()V",
+                ADAPTER_OWNER, "onRegisterContentHook", "()V"),
+            "Custom block/item registration after createContents() and strictly before freeze().");
+
+        // 15. ModelManager: reload begin and apply tail -> endResourceReload.
+        add(specs, "modelManager.reload", CLS_MODEL_MANAGER, Domain.CLIENT,
+            MethodHook.head("reload", DESC_MODEL_RELOAD,
+                ADAPTER_OWNER, "onModelReloadBegin", "(Ljava/lang/Object;)V",
+                Arg.ALOAD_0),
+            "Opens resource-reload deduplication window.");
+        add(specs, "modelManager.apply", CLS_MODEL_MANAGER, Domain.CLIENT,
+            MethodHook.tail("apply", DESC_MODEL_APPLY,
+                ADAPTER_OWNER, "onModelApplyTail", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1),
+            "Closes resource-reload window (endReload) and invalidates cached atlas GL handle.");
+
+        // 16. FogRenderer: computeFogColor (26.1.2 setupColor) and setupFog.
+        add(specs, "fog.computeFogColor", CLS_FOG_RENDERER, Domain.CLIENT,
+            MethodHook.tail("computeFogColor", DESC_COMPUTE_FOG_COLOR,
+                ADAPTER_OWNER, "onComputeFogColor",
+                "(Ljava/lang/Object;Ljava/lang/Object;FLjava/lang/Object;IFLjava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.FLOAD_2, Arg.ALOAD_3, Arg.iload(4), Arg.fload(5), Arg.aload(6)),
+            "26.1.2 computeFogColor (replaces setupColor) tint override.");
+        add(specs, "fog.setupFog", CLS_FOG_RENDERER, Domain.CLIENT,
+            MethodHook.head("setupFog", DESC_SETUP_FOG,
+                ADAPTER_OWNER, "onSetupFog",
+                "(Ljava/lang/Object;Ljava/lang/Object;ILjava/lang/Object;FLjava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1, Arg.ILOAD_2, Arg.ALOAD_3, Arg.fload(4), Arg.aload(5)),
+            "Fog setup entry (eye-in-fluid and render-distance depthFar capture).");
+
+        // Build immutable lookup indices and enforce unique hook IDs.
+        Map<String, List<HookSpec>> byOwner = new LinkedHashMap<String, List<HookSpec>>();
+        Map<String, List<MethodHook>> hooksByOwner = new LinkedHashMap<String, List<MethodHook>>();
+        Map<String, List<MethodHook>> serverHooksByOwner = new LinkedHashMap<String, List<MethodHook>>();
+        Set<String> seenIds = new LinkedHashSet<String>();
+        for (int i = 0; i < specs.size(); i++) {
+            HookSpec s = specs.get(i);
+            if (!seenIds.add(s.id())) {
+                throw new IllegalStateException("Duplicate Mc26PatchPlan hook id: " + s.id());
+            }
+            List<HookSpec> specList = byOwner.get(s.owner());
+            if (specList == null) {
+                specList = new ArrayList<HookSpec>();
+                byOwner.put(s.owner(), specList);
+            }
+            specList.add(s);
+
+            List<MethodHook> mhList = hooksByOwner.get(s.owner());
+            if (mhList == null) {
+                mhList = new ArrayList<MethodHook>();
+                hooksByOwner.put(s.owner(), mhList);
+            }
+            mhList.add(s.hook());
+
+            if (s.appliesTo(true)) {
+                List<MethodHook> sList = serverHooksByOwner.get(s.owner());
+                if (sList == null) {
+                    sList = new ArrayList<MethodHook>();
+                    serverHooksByOwner.put(s.owner(), sList);
+                }
+                sList.add(s.hook());
+            }
+        }
+
+        Map<String, List<HookSpec>> frozenSpecs = new LinkedHashMap<String, List<HookSpec>>(byOwner.size());
+        for (Map.Entry<String, List<HookSpec>> e : byOwner.entrySet()) {
+            frozenSpecs.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
+        }
+        Map<String, List<MethodHook>> frozenHooks = new LinkedHashMap<String, List<MethodHook>>(hooksByOwner.size());
+        for (Map.Entry<String, List<MethodHook>> e : hooksByOwner.entrySet()) {
+            frozenHooks.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
+        }
+        Map<String, List<MethodHook>> frozenServerHooks =
+            new LinkedHashMap<String, List<MethodHook>>(serverHooksByOwner.size());
+        for (Map.Entry<String, List<MethodHook>> e : serverHooksByOwner.entrySet()) {
+            frozenServerHooks.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
+        }
+
+        ALL_SPECS = Collections.unmodifiableList(specs);
+        SPECS_BY_OWNER = Collections.unmodifiableMap(frozenSpecs);
+        HOOKS_BY_OWNER = Collections.unmodifiableMap(frozenHooks);
+        SERVER_HOOKS_BY_OWNER = Collections.unmodifiableMap(frozenServerHooks);
+        TARGET_CLASSES = Collections.unmodifiableSet(new LinkedHashSet<String>(frozenHooks.keySet()));
+        SERVER_TARGET_CLASSES = Collections.unmodifiableSet(new LinkedHashSet<String>(frozenServerHooks.keySet()));
+    }
+
+    private Mc26PatchPlan() {}
+
+    private static void add(
+        List<HookSpec> out,
+        String id,
+        String owner,
+        Domain domain,
+        MethodHook hook,
+        String note
+    ) {
+        out.add(new HookSpec(id, owner, domain, hook, note));
+    }
+
+    /** Returns the full ordered, unmodifiable list of declarative 26.1.2 hook specs. */
+    public static List<HookSpec> allSpecs() {
+        return ALL_SPECS;
+    }
+
+    /** Returns all unique vanilla 26.1.2 internal class names targeted on the client (including integrated server). */
+    public static Set<String> targetClasses() {
+        return TARGET_CLASSES;
+    }
+
+    /** Returns all unique vanilla 26.1.2 internal class names targeted for the requested process mode. */
+    public static Set<String> targetClasses(boolean dedicatedServer) {
+        return dedicatedServer ? SERVER_TARGET_CLASSES : TARGET_CLASSES;
+    }
+
+    /** Returns {@code true} when {@code internalName} has at least one hook in client/combined mode. */
+    public static boolean isTargetClass(String internalName) {
+        return internalName != null && TARGET_CLASSES.contains(internalName);
+    }
+
+    /** Returns {@code true} when {@code internalName} has at least one hook for the given process mode. */
+    public static boolean isTargetClass(String internalName, boolean dedicatedServer) {
+        if (internalName == null) {
+            return false;
+        }
+        return dedicatedServer
+            ? SERVER_TARGET_CLASSES.contains(internalName)
+            : TARGET_CLASSES.contains(internalName);
+    }
+
+    /** Returns all {@link HookSpec} entries owned by {@code internalName}, or an empty list. */
+    public static List<HookSpec> specsFor(String internalName) {
+        if (internalName == null) {
+            return Collections.emptyList();
+        }
+        List<HookSpec> list = SPECS_BY_OWNER.get(internalName);
+        return list != null ? list : Collections.<HookSpec>emptyList();
+    }
+
+    /** Returns all {@link MethodHook} entries for {@code internalName} in client/combined mode. */
+    public static List<MethodHook> hooksFor(String internalName) {
+        return hooksFor(internalName, false);
+    }
+
+    /** Returns all {@link MethodHook} entries for {@code internalName} for the given process mode. */
+    public static List<MethodHook> hooksFor(String internalName, boolean dedicatedServer) {
+        if (internalName == null) {
+            return Collections.emptyList();
+        }
+        List<MethodHook> list = dedicatedServer
+            ? SERVER_HOOKS_BY_OWNER.get(internalName)
+            : HOOKS_BY_OWNER.get(internalName);
+        return list != null ? list : Collections.<MethodHook>emptyList();
+    }
+
+    /**
+     * Applies all client/combined hooks for {@code internalName} via {@link ClassFilePatcherV2},
+     * returning {@code null} when the class is not targeted or no hook matched.
+     */
+    public static byte[] patchClass(String internalName, byte[] classBytes) {
+        return patchClass(internalName, classBytes, false);
+    }
+
+    /**
+     * Applies all hooks matching {@code dedicatedServer} for {@code internalName} via
+     * {@link ClassFilePatcherV2}, returning {@code null} when untouched.
+     */
+    public static byte[] patchClass(String internalName, byte[] classBytes, boolean dedicatedServer) {
+        List<MethodHook> hooks = hooksFor(internalName, dedicatedServer);
+        if (hooks.isEmpty() || classBytes == null) {
+            return null;
+        }
+        return ClassFilePatcherV2.patch(classBytes, hooks);
+    }
+}

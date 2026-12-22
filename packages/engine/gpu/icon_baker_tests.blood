@@ -1,7 +1,9 @@
 namespace gpu
 
-// Pure CPU-side unit tests for `icon_baker.blood`.
-// Zero `gl_api.GlDispatch` calls so this file runs purely on the CPU under `caps: []`.
+// Unit, property, zero-allocation budget, and `gl_api.MockGlDispatch` GPU lifecycle
+// tests for `icon_atlas.blood` and `icon_baker.blood`.
+//
+// Zero `sys.SysC` or FFI calls; runs purely under `caps: []` with `0` refused tests.
 
 priv fn ib_test_near(a: f32, b: f32, eps: f32) -> bool {
     std.f32.abs(a - b) <= eps
@@ -9,6 +11,79 @@ priv fn ib_test_near(a: f32, b: f32, eps: f32) -> bool {
 
 priv fn ib_test_pixel_off(x: u64, y: u64) -> u64 {
     (y * ICON_BAKE_SIZE.to_u64() + x) * 4u64
+}
+
+priv fn ib_test_req_vec(n: u64) -> Vec<IconBakeRequest> {
+    let v: Vec<IconBakeRequest> = Vec.new<IconBakeRequest>()
+    let i: u64 = 0u64
+    while i < n {
+        v.push(IconBakeRequest.empty())
+        i += 1u64
+    }
+    v
+}
+
+priv fn ib_test_count_tag(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    tag: gl_api.GlCallTag,
+) -> u32 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u32>(s, |mut st: gl_api.MockGlState| -> u32 {
+        let n: u32 = 0u32
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == tag {
+                n += 1u32
+            }
+            i += 1u64
+        }
+        n
+    })
+}
+
+priv fn ib_test_make_cube_quads() -> [chunk.BakedModelQuad; 6] {
+    [
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_DOWN, 0u32, -1i8, -1i8, true, 0u8),
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_UP, 0u32, -1i8, 0i8, true, 0u8),
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_NORTH, 0u32, -1i8, -1i8, true, 0u8),
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_SOUTH, 0u32, -1i8, -1i8, true, 0u8),
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_WEST, 0u32, -1i8, -1i8, true, 0u8),
+        chunk.baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, chunk.FACE_EAST, 0u32, -1i8, -1i8, false, 0u8),
+    ]
+}
+
+priv fn ib_test_make_mmdl_up_quad() -> MmdlQuad {
+    // Unit-block top face (+Y at y = 1.0), outward CCW: (0,1,0), (0,1,1), (1,1,1), (1,1,0).
+    MmdlQuad {
+        v_packed: [
+            icon_pack_mmdl_vertex(0.0f32, 1.0f32, 0.0f32, 0u8),
+            icon_pack_mmdl_vertex(0.0f32, 1.0f32, 1.0f32, 1u8),
+            icon_pack_mmdl_vertex(1.0f32, 1.0f32, 1.0f32, 2u8),
+            icon_pack_mmdl_vertex(1.0f32, 1.0f32, 0.0f32, 3u8),
+        ],
+        uv_unorm16: [4096u16, 8192u16, 12288u16, 16384u16],
+        oct_normal: 0u16,
+        tex_id: 7u16,
+        cull_face: 0xFFu8,
+        tint_idx: 0u8,
+        emissive: 0u8,
+        uv_rot_flags: 0u8,
+    }
+}
+
+priv fn ib_test_make_mmdl_blob(model_key: u64, quad: MmdlQuad) -> Vec<u8> {
+    let total: u64 = ICON_MMDL_HEADER_BYTES + ICON_MMDL_ENTRY_BYTES + ICON_MMDL_QUAD_BYTES
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut buf.view_of_mut(), 0u64, ICON_MMDL_MAGIC)
+    wire.put_u32_le(mut buf.view_of_mut(), 4u64, 1u32)
+    wire.put_u32_le(mut buf.view_of_mut(), 8u64, 1u32)
+    wire.put_u32_le(mut buf.view_of_mut(), 12u64, 0u32)
+    wire.put_u64_le(mut buf.view_of_mut(), 16u64, model_key)
+    wire.put_u32_le(mut buf.view_of_mut(), 24u64, 0u32)
+    wire.put_u32_le(mut buf.view_of_mut(), 28u64, 0u32)
+    wire.put_u16_le(mut buf.view_of_mut(), 32u64, 1u16)
+    wire.put_u16_le(mut buf.view_of_mut(), 34u64, 0xFFFFu16)
+    assert write_mmdl_quad_le(mut buf.view_of_mut(), 40u64, quad)
+    buf
 }
 
 test "IconBaker.new and IconBakeJob constructors initialize clean defaults" {
@@ -22,7 +97,16 @@ test "IconBaker.new and IconBakeJob constructors initialize clean defaults" {
     assert b.vbo == 0u32
     assert b.ebo == 0u32
     assert b.inst_vbo == 0u32
+    assert b.quad_vao == 0u32
+    assert b.quad_vbo == 0u32
+    assert b.quad_ebo == 0u32
+    assert b.quad_cap == 0u32
     assert b.baked_count == 0u64
+    assert b.bakes_this_frame == 0u32
+    assert b.frame_budget == MAX_BAKES_PER_FRAME
+    assert MAX_BAKES_PER_FRAME == 4u32
+    assert b.pending_count() == 0u32
+    assert !b.last_baked_was_missing
 
     assert ICON_BAKE_SIZE == 64i32
     assert ICON_BAKE_BYTES == 16_384u64
@@ -32,6 +116,7 @@ test "IconBaker.new and IconBakeJob constructors initialize clean defaults" {
     let j_cube: IconBakeJob = IconBakeJob.uniform_cube(42u32, uv, 0xFFFF_FFFFu32)
     assert j_cube.def_id == 42u32
     assert !j_cube.is_flat_2d
+    assert !IconBakeJob.is_empty_uv(j_cube)
     assert j_cube.tint_rgba == 0xFFFF_FFFFu32
     let f: u64 = 0u64
     while f < 6u64 {
@@ -42,20 +127,25 @@ test "IconBaker.new and IconBakeJob constructors initialize clean defaults" {
     let j_flat: IconBakeJob = IconBakeJob.flat(99u32, [0.25f32, 0.5f32, 0.5f32, 0.75f32], 0x80FF_40CCu32)
     assert j_flat.def_id == 99u32
     assert j_flat.is_flat_2d
+    assert !IconBakeJob.is_empty_uv(j_flat)
     assert j_flat.face_uvs[0][0] == 0.25f32
     assert j_flat.face_uvs[0][3] == 0.75f32
+
+    let j_miss: IconBakeJob = IconBakeJob.missing(7u32)
+    assert j_miss.def_id == 7u32
+    assert IconBakeJob.is_empty_uv(j_miss)
 
     let rgba: (f32, f32, f32, f32) = icon_unpack_rgba_f32(0xFF80_00CCu32)
     assert ib_test_near(rgba.0, 1.0f32, 1.0e-5f32)
     assert ib_test_near(rgba.1, 128.0f32 / 255.0f32, 1.0e-5f32)
     assert ib_test_near(rgba.2, 0.0f32, 1.0e-5f32)
     assert ib_test_near(rgba.3, 204.0f32 / 255.0f32, 1.0e-5f32)
+    assert icon_tint_rgb(0x385DC6u32) == 0x385D_C6FFu32
 }
 
 test "build_isometric_mvp is orthographic, row-orthogonal, and fits cube corners" {
     let m: [f32; 16] = build_isometric_mvp()
 
-    // Pure orthographic: bottom row is (0, 0, 0, 1) and translation is (0, 0, 0).
     assert ib_test_near(m[3], 0.0f32, 1.0e-6f32)
     assert ib_test_near(m[7], 0.0f32, 1.0e-6f32)
     assert ib_test_near(m[11], 0.0f32, 1.0e-6f32)
@@ -64,7 +154,6 @@ test "build_isometric_mvp is orthographic, row-orthogonal, and fits cube corners
     assert ib_test_near(m[13], 0.0f32, 1.0e-6f32)
     assert ib_test_near(m[14], 0.0f32, 1.0e-6f32)
 
-    // Upper-3x3 rows (column-major: row r is [m[r], m[4+r], m[8+r]]).
     let r0_len: f32 = std.f32.sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8])
     let r1_len: f32 = std.f32.sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9])
     let r2_len: f32 = std.f32.sqrt(m[2] * m[2] + m[6] * m[6] + m[10] * m[10])
@@ -79,7 +168,6 @@ test "build_isometric_mvp is orthographic, row-orthogonal, and fits cube corners
     assert ib_test_near(dot02, 0.0f32, 1.0e-5f32)
     assert ib_test_near(dot12, 0.0f32, 1.0e-5f32)
 
-    // Unscaled rotation matrix R has determinant +1 (ortho flips Z by -1/2).
     let a00: f32 = m[0] / 0.625f32
     let a01: f32 = m[4] / 0.625f32
     let a02: f32 = m[8] / 0.625f32
@@ -94,7 +182,6 @@ test "build_isometric_mvp is orthographic, row-orthogonal, and fits cube corners
         + a02 * (a10 * a21 - a11 * a20)
     assert ib_test_near(det_r, 1.0f32, 1.0e-5f32)
 
-    // All 8 corners of [-1, 1]^3 project strictly inside NDC [-1, 1]^3 with vanilla slot extent.
     let max_x: f32 = 0.0f32
     let max_y: f32 = 0.0f32
     let max_z: f32 = 0.0f32
@@ -115,7 +202,6 @@ test "build_isometric_mvp is orthographic, row-orthogonal, and fits cube corners
         if az > max_z { max_z = az }
         mask += 1u32
     }
-    // Exact vanilla 0.625 extents: 0.625*sqrt(2) ~= 0.8839, 0.625*(cos30+sin30*sqrt(2)) ~= 0.9832.
     assert ib_test_near(max_x, 0.8838835f32, 1.0e-4f32)
     assert ib_test_near(max_y, 0.9832076f32, 1.0e-4f32)
     assert ib_test_near(max_z, 0.5389827f32, 1.0e-4f32)
@@ -123,10 +209,19 @@ test "build_isometric_mvp is orthographic, row-orthogonal, and fits cube corners
 
 test "cube winding exposes only Up, South, and West with 1.0 / 0.8 / 0.6 shading" {
     assert icon_face_shade(ICON_BAKE_FACE_UP) == 1.0f32
+    assert icon_face_shade(ICON_BAKE_FACE_EAST) == 0.8f32
     assert icon_face_shade(ICON_BAKE_FACE_WEST) == 0.8f32
+    assert icon_face_shade(ICON_BAKE_FACE_NORTH) == 0.6f32
     assert icon_face_shade(ICON_BAKE_FACE_SOUTH) == 0.6f32
     assert icon_face_shade(ICON_BAKE_FACE_DOWN) == 0.5f32
     assert icon_face_shade(99u64) == 1.0f32
+
+    assert icon_normal_shade(0.0f32, 1.0f32, 0.0f32) == 1.0f32
+    assert icon_normal_shade(1.0f32, 0.0f32, 0.0f32) == 0.8f32
+    assert icon_normal_shade(-1.0f32, 0.0f32, 0.0f32) == 0.8f32
+    assert icon_normal_shade(0.0f32, 0.0f32, -1.0f32) == 0.6f32
+    assert icon_normal_shade(0.0f32, 0.0f32, 1.0f32) == 0.6f32
+    assert icon_normal_shade(0.0f32, -1.0f32, 0.0f32) == 0.5f32
 
     let m: [f32; 16] = build_isometric_mvp()
     let f: u64 = 0u64
@@ -158,7 +253,6 @@ test "bake_cube_software_rgba8 rasterizes isometric cube with exact shading rati
     let pixels: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0xAAu8)
     assert bake_cube_software_rgba8(white, mut pixels.view_of_mut())
 
-    // All 4 outer corners must be cleared transparent black.
     let corners: [u64; 4] = [
         ib_test_pixel_off(0u64, 0u64),
         ib_test_pixel_off(63u64, 0u64),
@@ -172,7 +266,6 @@ test "bake_cube_software_rgba8 rasterizes isometric cube with exact shading rati
         ci += 1u64
     }
 
-    // Top face (Up, 1.0 -> 255), left face (West, 0.8 -> 204), right face (South, 0.6 -> 153).
     let top_o: u64 = ib_test_pixel_off(32u64, 16u64)
     let left_o: u64 = ib_test_pixel_off(18u64, 42u64)
     let right_o: u64 = ib_test_pixel_off(46u64, 42u64)
@@ -180,7 +273,6 @@ test "bake_cube_software_rgba8 rasterizes isometric cube with exact shading rati
     assert pixels[left_o] == 204u8 && pixels[left_o + 1u64] == 204u8 && pixels[left_o + 2u64] == 204u8 && pixels[left_o + 3u64] == 255u8
     assert pixels[right_o] == 153u8 && pixels[right_o + 1u64] == 153u8 && pixels[right_o + 2u64] == 153u8 && pixels[right_o + 3u64] == 255u8
 
-    // Distinct per-face colors map to the exact expected faces (Up=green, West=red, South=blue).
     let rgb_faces: [u32; 6] = [
         0x0000_00FFu32,
         0x00FF_00FFu32,
@@ -194,7 +286,6 @@ test "bake_cube_software_rgba8 rasterizes isometric cube with exact shading rati
     assert pixels[left_o] == 204u8 && pixels[left_o + 1u64] == 0u8 && pixels[left_o + 2u64] == 0u8
     assert pixels[right_o] == 0u8 && pixels[right_o + 1u64] == 0u8 && pixels[right_o + 2u64] == 153u8
 
-    // Vertical flip helper rejects short slices and reverses row order cleanly.
     let flipped: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
     assert !icon_flip_rows_rgba8(short_buf.view_of(), mut flipped.view_of_mut())
     assert !icon_flip_rows_rgba8(pixels.view_of(), mut short_buf.view_of_mut())
@@ -224,15 +315,693 @@ test "VSH_ICON_BAKE and FSH_ICON_BAKE satisfy GLSL 330 core markers" {
     assert FSH_ICON_BAKE.contains("discard;")
 }
 
+test "ItemIconAtlas.new_array packs 2,048 slots cleanly across all 8 layers" {
+    let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+    assert atlas.layers == 8u8
+    assert atlas.tile_px == 64u32
+    assert atlas.grid == 16u32
+    assert atlas.capacity == 2048u16
+    assert atlas.capacity.to_u64() == ICON_ATLAS_ARRAY_SLOTS
+    assert atlas.layers.to_u32() == ICON_ATLAS_LAYERS
+    assert atlas.filter == gl_api.GL_NEAREST
+    assert !atlas.gpu_ready
+    assert atlas.tex_array == 0u32
+    assert atlas.used == 0u16
+    assert atlas.generation == 0u32
+
+    let layer_counts: [u32; 8] = [0u32; 8]
+    let seen: [bool; 2048] = [false; 2048]
+    let k: u64 = 0u64
+    while k < 2048u64 {
+        // Include 0 and u64.MAX so neither acts as a hash sentinel.
+        let key: u64 = if k == 2047u64 { std.u64.MAX } else { k }
+        let (e, hit): (IconAtlasEntry, bool) = atlas.touch_entry(key)
+        assert !hit
+        assert e.slot.to_u64() == k
+        assert e.layer < 8u8
+        assert e.tex_layer == e.layer
+        assert e.tile_x < 16u8
+        assert e.tile_y < 16u8
+        assert e.generation == 0u32
+        let flat_idx: u64 = e.layer.to_u64() * 256u64 + e.tile_y.to_u64() * 16u64 + e.tile_x.to_u64()
+        assert flat_idx == k
+        assert !seen[flat_idx]
+        seen[flat_idx] = true
+        layer_counts[e.layer.to_u64()] += 1u32
+
+        let expect_u0: f32 = e.tile_x.to_f32() * ICON_UV_STEP
+        let expect_v0: f32 = e.tile_y.to_f32() * ICON_UV_STEP
+        assert e.u0 == expect_u0 && e.v0 == expect_v0
+        assert e.u1 == expect_u0 + ICON_UV_STEP && e.v1 == expect_v0 + ICON_UV_STEP
+        assert atlas.is_entry_current(e)
+        k += 1u64
+    }
+    let li: u64 = 0u64
+    while li < 8u64 {
+        assert layer_counts[li] == 256u32
+        li += 1u64
+    }
+    assert atlas.used == 2048u16
+    assert atlas.misses == 2048u64
+    assert atlas.hits == 0u64
+    assert atlas.evictions == 0u64
+    assert atlas.pending_bake_count() == 2048u32
+
+    // Legacy u8 drain refuses to truncate a multi-layer atlas.
+    let leg_out: [(u8, u64); 8] = [(0u8, 0u64); 8]
+    assert atlas.drain_bake_queue(mut leg_out) == 0u32
+    assert atlas.pending_bake_count() == 2048u32
+
+    // Legacy get_slot returns None for slots above layer 0 (slot >= 256).
+    assert atlas.get_slot(255u64) == .Some(255u8)
+    assert atlas.get_slot(256u64) is .None
+    let .Some(e256) = atlas.get_entry(256u64) else { assert false; return }
+    assert e256.layer == 1u8 && e256.tex_layer == 1u8 && e256.tile_x == 0u8 && e256.tile_y == 0u8
+
+    let .Some(elast) = atlas.get_entry(std.u64.MAX) else { assert false; return }
+    assert elast.layer == 7u8 && elast.tex_layer == 7u8 && elast.tile_x == 15u8 && elast.tile_y == 15u8
+    let u16_last: (u16, u16, u16, u16) = IconAtlasEntry.uv_u16(elast, atlas.grid)
+    assert u16_last.0 == 61_440u16 && u16_last.2 == 65_535u16
+
+    // Drain all 2,048 entries via drain_bake_entries in FIFO order.
+    let drained_total: u32 = 0u32
+    let batch: [(IconAtlasEntry, u64); 64] = [(IconAtlasEntry.empty(), 0u64); 64]
+    while atlas.has_pending_bakes() {
+        let n: u32 = atlas.drain_bake_entries(mut batch)
+        assert n > 0u32
+        drained_total += n
+    }
+    assert drained_total == 2048u32
+    assert atlas.pending_bake_count() == 0u32
+
+    // Verify drain_bake_queue_u16 on an eviction-created pending entry.
+    let _ = atlas.touch_entry(99_999u64)
+    let q16: [(u16, u64); 4] = [(0u16, 0u64); 4]
+    assert atlas.drain_bake_queue_u16(mut q16) == 1u32
+    assert q16[0].0 == 0u16 && q16[0].1 == 99_999u64
+
+    // Configurable tile_px and clamping.
+    let a32: ItemIconAtlas = ItemIconAtlas.with_tile_px(32u32)
+    assert a32.tile_px == 32u32 && a32.grid == 32u32 && a32.layers == 8u8 && a32.capacity == 8192u16
+    let a_bad: ItemIconAtlas = ItemIconAtlas.with_config(0u8, 48u32)
+    assert a_bad.tile_px == 64u32 && a_bad.layers == 1u8 && a_bad.capacity == 256u16
+    let a_cap: ItemIconAtlas = ItemIconAtlas.with_config(64u8, 16u32)
+    assert a_cap.tile_px == 16u32 && a_cap.grid == 64u32 && a_cap.layers == 8u8 && a_cap.capacity == 32_768u16
+    let a_odd: ItemIconAtlas = ItemIconAtlas.with_config(3u8, 128u32)
+    assert a_odd.tile_px == 128u32 && a_odd.grid == 8u32 && a_odd.layers == 3u8 && a_odd.capacity == 192u16
+}
+
+test "ItemIconAtlas LRU eviction and clear_all reload invalidation" {
+    let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+    let k: u64 = 0u64
+    while k < 2048u64 {
+        let _ = atlas.touch_entry(k)
+        k += 1u64
+    }
+    // Promote key 0 to MRU; key 1 becomes the LRU victim.
+    let (h0, was_hit): (IconAtlasEntry, bool) = atlas.touch_entry(0u64)
+    assert was_hit && h0.slot == 0u16 && h0.layer == 0u8
+    assert atlas.hits == 1u64
+
+    let (m0, was_hit2): (IconAtlasEntry, bool) = atlas.touch_entry(2048u64)
+    assert !was_hit2 && m0.slot == 1u16 && m0.layer == 0u8 && m0.tile_x == 1u8 && m0.tile_y == 0u8
+    assert atlas.evictions == 1u64
+    assert atlas.get_entry(1u64) is .None
+    assert atlas.get_entry(0u64) is .Some(_)
+    assert atlas.get_entry(2048u64) is .Some(_)
+
+    // Insert 512 more keys across the full 2,048-slot cache.
+    let extra: u64 = 0u64
+    while extra < 512u64 {
+        let _ = atlas.touch_entry(2049u64 + extra)
+        extra += 1u64
+    }
+    assert atlas.used == 2048u16
+    assert atlas.evictions == 513u64
+    assert atlas.get_entry(0u64) is .Some(_)
+    assert atlas.get_entry(513u64) is .None
+    assert atlas.get_entry(514u64) is .Some(_)
+    assert atlas.get_entry(2560u64) is .Some(_)
+
+    // Record layer dirty and snapshot an entry before reload invalidation.
+    atlas.mark_layer_dirty(3u8)
+    assert atlas.is_layer_dirty(3u8)
+    let .Some(stale) = atlas.get_entry(2560u64) else { assert false; return }
+    assert atlas.is_entry_current(stale)
+
+    atlas.clear_all()
+    assert atlas.used == 0u16
+    assert atlas.pending_bake_count() == 0u32
+    assert atlas.dirty_layers == 0u64
+    assert atlas.generation == 1u32
+    assert !atlas.is_entry_current(stale)
+    assert atlas.get_entry(0u64) is .None
+    assert atlas.get_entry(2560u64) is .None
+    assert atlas.hits == 1u64
+    assert atlas.evictions == 513u64
+
+    let (fresh, fresh_hit): (IconAtlasEntry, bool) = atlas.touch_entry(2560u64)
+    assert !fresh_hit && fresh.slot == 0u16 && fresh.layer == 0u8 && fresh.generation == 1u32
+    assert atlas.is_entry_current(fresh)
+
+    // Generation wraps cleanly at u32.MAX.
+    atlas.generation = std.u32.MAX
+    atlas.clear_all()
+    assert atlas.generation == 0u32
+}
+
+test "ItemIconAtlas GL lifecycle, tex_sub_image_3d hook, and layer upload via MockGlDispatch" {
+    let su: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(gl_api.GL_CAP_ALL)
+    provide { gl_api.MockGlDispatch(su) } {
+        let a_uninit: ItemIconAtlas = ItemIconAtlas.new_array()
+        assert !a_uninit.init_gpu()
+        assert !a_uninit.gpu_ready && a_uninit.tex_array == 0u32
+        a_uninit.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_clean(su)
+    gl_api.mock_gl_close(move su)
+
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !atlas.init_gpu()
+        assert !atlas.gpu_ready && atlas.tex_array == 0u32
+
+        assert atlas.init_gpu()
+        assert atlas.gpu_ready && atlas.tex_array != 0u32 && atlas.filter == gl_api.GL_NEAREST
+        let tex_id: u32 = atlas.tex_array
+        assert ib_test_count_tag(s, gl_api.GlCallTag.CreateTex2dArray) == 2u32
+
+        let entry: IconAtlasEntry = match atlas.entry_for_slot((5u32 * 256u32 + 7u32 * 16u32 + 3u32).to_u16()) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                IconAtlasEntry.empty()
+            }
+        }
+        assert entry.layer == 5u8 && entry.tex_layer == 5u8 && entry.tile_x == 3u8 && entry.tile_y == 7u8
+        let rect: IconTileUpload = atlas.tile_upload_rect(entry, 0xBEEFu64)
+        assert rect.tex_array == tex_id && rect.layer == 5u8
+        assert rect.x == 192i32 && rect.y == 448i32 && rect.w == 64i32 && rect.h == 64i32
+        assert rect.key == 0xBEEFu64
+
+        // Hook receives exact 3D sub-image coordinates and rejects undersized buffers.
+        let tile: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0x77u8)
+        let short_tile: Vec<u8> = Vec.filled<u8>(100u64, 0u8)
+        let calls: u32 = 0u32
+        let got_layer: i32 = -1i32
+        let got_x: i32 = -1i32
+        let got_y: i32 = -1i32
+        assert !atlas.upload_tile_sub_3d(entry, short_tile.view_of(), |_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: [u8]| -> bool {
+            calls += 1u32
+            true
+        })
+        assert calls == 0u32
+
+        assert atlas.upload_tile_sub_3d(entry, tile.view_of(), |t: u32, l: i32, x: i32, y: i32, w: i32, h: i32, px: [u8]| -> bool {
+            assert t == tex_id && w == 64i32 && h == 64i32 && px.len() == ICON_BAKE_BYTES
+            got_layer = l
+            got_x = x
+            got_y = y
+            calls += 1u32
+            true
+        })
+        assert calls == 1u32 && got_layer == 5i32 && got_x == 192i32 && got_y == 448i32
+
+        // Full-layer blit + GlDispatch upload clears the dirty bit.
+        let layer_buf: Vec<u8> = Vec.filled<u8>(ICON_ATLAS_LAYER_BYTES, 0u8)
+        tile[0u64] = 0x11u8
+        tile[1u64] = 0x22u8
+        tile[2u64] = 0x33u8
+        tile[3u64] = 0xFFu8
+        assert icon_blit_tile_into_layer(mut layer_buf.view_of_mut(), 3u8, 7u8, 64u32, tile.view_of())
+        let check_off: u64 = (448u64 * 1024u64 + 192u64) * 4u64
+        assert layer_buf[check_off] == 0x11u8 && layer_buf[check_off + 1u64] == 0x22u8
+        atlas.mark_layer_dirty(5u8)
+        assert atlas.is_layer_dirty(5u8)
+        assert atlas.upload_layer_gpu(5u8, layer_buf.view_of())
+        assert !atlas.is_layer_dirty(5u8)
+        assert ib_test_count_tag(s, gl_api.GlCallTag.UploadTex2dArrayLayer) == 1u32
+        assert !atlas.upload_layer_gpu(8u8, layer_buf.view_of())
+
+        // Idempotent teardown.
+        atlas.destroy_gpu()
+        atlas.destroy_gpu()
+        assert !atlas.gpu_ready && atlas.tex_array == 0u32
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "IconBaker drains 20-icon queue in 5 frames at strict 4-per-frame budget" {
+    let b: IconBaker = IconBaker.new()
+    let uv: [f32; 4] = [0.0f32, 0.0f32, 0.25f32, 0.25f32]
+    let i: u64 = 0u64
+    while i < 20u64 {
+        assert b.enqueue(100u64 + i, IconBakeJob.flat(i.to_u32(), uv, 0xFFFF_FFFFu32))
+        i += 1u64
+    }
+    assert b.pending_count() == 20u32
+
+    let out: Vec<IconBakeRequest> = ib_test_req_vec(16u64)
+    let expected: u64 = 100u64
+    let frame: u32 = 0u32
+    while frame < 5u32 {
+        b.begin_frame()
+        assert b.remaining_frame_budget() == 4u32
+        let n: u32 = b.drain_frame_budget(mut out.view_of_mut())
+        assert n == 4u32
+        assert b.remaining_frame_budget() == 0u32
+        // Calling drain again in the same frame must strictly yield 0.
+        assert b.drain_frame_budget(mut out.view_of_mut()) == 0u32
+        let j: u64 = 0u64
+        while j < 4u64 {
+            assert out[j].key == expected
+            assert !out[j].visible
+            expected += 1u64
+            j += 1u64
+        }
+        frame += 1u32
+    }
+    assert expected == 120u64
+    assert b.pending_count() == 0u32
+
+    b.begin_frame()
+    assert b.drain_frame_budget(mut out.view_of_mut()) == 0u32
+
+    // 5,000-item JEI sidebar enqueue remains deduplicated and strictly capped at 4/frame.
+    let s: u64 = 0u64
+    while s < 5000u64 {
+        assert b.enqueue(s, IconBakeJob.flat(s.to_u32(), uv, 0xFFFF_FFFFu32))
+        s += 1u64
+    }
+    assert b.pending_count() == 5000u32
+    assert b.queue_contains(0u64) && b.queue_contains(4999u64)
+    b.begin_frame()
+    assert b.drain_frame_budget(mut out.view_of_mut()) == 4u32
+    assert b.pending_count() == 4996u32
+}
+
+test "IconBaker deduplicates keys and enqueue_visible promotes icons to front" {
+    let b: IconBaker = IconBaker.new()
+    let uv: [f32; 4] = [0.0f32, 0.0f32, 0.5f32, 0.5f32]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert b.enqueue(i, IconBakeJob.flat(i.to_u32(), uv, 0xFFFF_FFFFu32))
+        i += 1u64
+    }
+    // Duplicate background enqueue updates job without duplicating count.
+    assert !b.enqueue(5u64, IconBakeJob.flat(555u32, uv, 0x1122_33FFu32))
+    assert b.pending_count() == 10u32
+    assert b.visible_pending_count() == 0u32
+
+    // Promote 8 and 2 from background to visible (deduplicated, preserving promotion order).
+    assert !b.enqueue_visible(8u64, IconBakeJob.flat(888u32, uv, 0xFFFF_FFFFu32))
+    assert !b.enqueue_visible(2u64, IconBakeJob.flat(222u32, uv, 0xFFFF_FFFFu32))
+    assert b.pending_count() == 10u32
+    assert b.visible_pending_count() == 2u32
+
+    // Background re-enqueue of a visible key must never demote it.
+    assert !b.enqueue(8u64, IconBakeJob.flat(889u32, uv, 0xFFFF_FFFFu32))
+    assert b.visible_pending_count() == 2u32
+
+    // New visible key 99 enters the visible band.
+    assert b.enqueue_visible(99u64, IconBakeJob.flat(999u32, uv, 0xFFFF_FFFFu32))
+    assert b.pending_count() == 11u32
+    assert b.visible_pending_count() == 3u32
+
+    // Frame 1 drains promoted visible icons [8, 2, 99] ahead of oldest background [0].
+    let out: Vec<IconBakeRequest> = ib_test_req_vec(4u64)
+    b.begin_frame()
+    assert b.drain_frame_budget(mut out.view_of_mut()) == 4u32
+    assert out[0].key == 8u64 && out[0].visible && out[0].job.def_id == 889u32
+    assert out[1].key == 2u64 && out[1].visible && out[1].job.def_id == 222u32
+    assert out[2].key == 99u64 && out[2].visible && out[2].job.def_id == 999u32
+    assert out[3].key == 0u64 && !out[3].visible
+
+    // Demote visible on scroll preserves entries while letting fresh visible entries take priority.
+    assert b.enqueue_visible(777u64, IconBakeJob.flat(777u32, uv, 0xFFFF_FFFFu32))
+    b.demote_visible()
+    assert b.visible_pending_count() == 0u32
+    assert b.enqueue_visible(888u64, IconBakeJob.flat(888u32, uv, 0xFFFF_FFFFu32))
+    b.begin_frame()
+    assert b.drain_frame_budget(mut out.view_of_mut()) == 4u32
+    assert out[0].key == 888u64 && out[0].visible
+    assert out[1].key == 777u64 && !out[1].visible
+
+    b.clear_queue()
+    assert b.pending_count() == 0u32
+    assert !b.queue_contains(5u64)
+
+    // Bounded queue cap evicts background tail when a visible icon arrives at capacity.
+    let q: IconBakeQueue = IconBakeQueue.new()
+    let c: u32 = 0u32
+    while c < ICON_BAKE_QUEUE_MAX {
+        assert q.enqueue(c.to_u64(), IconBakeJob.flat(c, uv, 0xFFFF_FFFFu32))
+        c += 1u32
+    }
+    assert q.len() == ICON_BAKE_QUEUE_MAX
+    assert !q.enqueue(999_999u64, IconBakeJob.flat(0u32, uv, 0xFFFF_FFFFu32))
+    assert q.enqueue_visible(888_888u64, IconBakeJob.flat(0u32, uv, 0xFFFF_FFFFu32))
+    assert q.len() == ICON_BAKE_QUEUE_MAX
+    assert q.is_visible(888_888u64)
+    assert !q.contains((ICON_BAKE_QUEUE_MAX - 1u32).to_u64())
+}
+
+test "2D sprite nearest upscaling, alpha cutout, RGB tinting, compositing, and missingno" {
+    let src: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    // Texel (1, 2): white opaque (will be tinted).
+    let t_white: u64 = (2u64 * 16u64 + 1u64) * 4u64
+    src[t_white + 0u64] = 255u8
+    src[t_white + 1u64] = 255u8
+    src[t_white + 2u64] = 255u8
+    src[t_white + 3u64] = 255u8
+    // Texel (2, 2): below cutout threshold (alpha = 25) with non-zero RGB -> must clear to 0.
+    let t_cut: u64 = (2u64 * 16u64 + 2u64) * 4u64
+    src[t_cut + 0u64] = 200u8
+    src[t_cut + 1u64] = 100u8
+    src[t_cut + 2u64] = 50u8
+    src[t_cut + 3u64] = 25u8
+    // Texel (3, 2): at cutout threshold (alpha = 26) -> preserved.
+    let t_keep: u64 = (2u64 * 16u64 + 3u64) * 4u64
+    src[t_keep + 0u64] = 255u8
+    src[t_keep + 1u64] = 128u8
+    src[t_keep + 2u64] = 0u8
+    src[t_keep + 3u64] = 26u8
+
+    let dst: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0xCCu8)
+    assert icon_bake_sprite_rgb_rgba8(src.view_of(), 16u32, 16u32, .Some(0x3880C6u32), 64u32, mut dst.view_of_mut())
+
+    // Texel (1, 2) maps to crisp 4x4 block [4..7] x [8..11] tinted to (0x38, 0x80, 0xC6, 0xFF).
+    let p_a: u64 = ib_test_pixel_off(4u64, 8u64)
+    let p_b: u64 = ib_test_pixel_off(7u64, 11u64)
+    assert dst[p_a] == 0x38u8 && dst[p_a + 1u64] == 0x80u8 && dst[p_a + 2u64] == 0xC6u8 && dst[p_a + 3u64] == 255u8
+    assert dst[p_b] == 0x38u8 && dst[p_b + 1u64] == 0x80u8 && dst[p_b + 2u64] == 0xC6u8 && dst[p_b + 3u64] == 255u8
+
+    // Texel (2, 2) -> [8..11] x [8..11] is cleanly cut out to transparent black.
+    let p_cut: u64 = ib_test_pixel_off(8u64, 8u64)
+    assert dst[p_cut] == 0u8 && dst[p_cut + 1u64] == 0u8 && dst[p_cut + 2u64] == 0u8 && dst[p_cut + 3u64] == 0u8
+
+    // Texel (3, 2) -> [12..15] x [8..11] keeps tinted RGB and alpha 26.
+    let p_keep: u64 = ib_test_pixel_off(12u64, 8u64)
+    assert dst[p_keep] == 0x38u8 && dst[p_keep + 1u64] == 64u8 && dst[p_keep + 2u64] == 0u8 && dst[p_keep + 3u64] == 26u8
+
+    // Untinted sprite preserves original RGB.
+    assert icon_bake_sprite_rgb_rgba8(src.view_of(), 16u32, 16u32, .None, 64u32, mut dst.view_of_mut())
+    assert dst[p_a] == 255u8 && dst[p_a + 1u64] == 255u8 && dst[p_a + 2u64] == 255u8
+
+    // Overlay composite replaces only opaque texels (e.g. spawn egg spots or potion rim).
+    let overlay: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    overlay[t_cut + 0u64] = 255u8
+    overlay[t_cut + 1u64] = 255u8
+    overlay[t_cut + 2u64] = 255u8
+    overlay[t_cut + 3u64] = 255u8
+    assert icon_composite_sprite_rgba8(overlay.view_of(), 16u32, 16u32, icon_tint_rgb(0x00FF44u32), 64u32, mut dst.view_of_mut())
+    assert dst[p_a] == 255u8 && dst[p_a + 1u64] == 255u8 && dst[p_a + 2u64] == 255u8
+    assert dst[p_cut] == 0u8 && dst[p_cut + 1u64] == 255u8 && dst[p_cut + 2u64] == 0x44u8 && dst[p_cut + 3u64] == 255u8
+
+    // Deterministic 2x2 magenta/black missingno fallback (never silent blank).
+    let miss: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+    assert icon_fill_missingno_rgba8(64u32, mut miss.view_of_mut())
+    let tl: u64 = ib_test_pixel_off(0u64, 0u64)
+    let tr: u64 = ib_test_pixel_off(63u64, 0u64)
+    let bl: u64 = ib_test_pixel_off(0u64, 63u64)
+    let br: u64 = ib_test_pixel_off(63u64, 63u64)
+    assert miss[tl] == 255u8 && miss[tl + 1u64] == 0u8 && miss[tl + 2u64] == 255u8 && miss[tl + 3u64] == 255u8
+    assert miss[tr] == 0u8 && miss[tr + 1u64] == 0u8 && miss[tr + 2u64] == 0u8 && miss[tr + 3u64] == 255u8
+    assert miss[bl] == 0u8 && miss[bl + 1u64] == 0u8 && miss[bl + 2u64] == 0u8 && miss[bl + 3u64] == 255u8
+    assert miss[br] == 255u8 && miss[br + 1u64] == 0u8 && miss[br + 2u64] == 255u8 && miss[br + 3u64] == 255u8
+
+    // bake_sprite_into_array_slot falls back to missingno when sprite bytes are empty,
+    // and supports configurable 32x32 tile atlases.
+    let baker: IconBaker = IconBaker.new()
+    let atlas: ItemIconAtlas = ItemIconAtlas.with_tile_px(32u32)
+    let empty_px: Vec<u8> = Vec.new<u8>()
+    let e_miss: IconAtlasEntry = baker.bake_sprite_into_array_slot(mut atlas, 1u64, empty_px.view_of(), 0u32, 0u32, .None)
+    assert baker.last_baked_was_missing && baker.last_baked_tile_px() == 32u32 && atlas.is_layer_dirty(e_miss.layer)
+    let out32: Vec<u8> = Vec.filled<u8>(32u64 * 32u64 * 4u64, 0u8)
+    assert baker.copy_last_baked_rgba8(mut out32.view_of_mut()) == 4096u64
+    assert out32[0u64] == 255u8 && out32[1u64] == 0u8 && out32[2u64] == 255u8 && out32[3u64] == 255u8
+
+    let _ = baker.bake_sprite_into_array_slot(mut atlas, 2u64, src.view_of(), 16u32, 16u32, .Some(0x7CBD6Bu32))
+    assert !baker.last_baked_was_missing && baker.last_baked_tile_px() == 32u32
+    assert baker.copy_last_baked_rgba8(mut out32.view_of_mut()) == 4096u64
+    let p32: u64 = (4u64 * 32u64 + 2u64) * 4u64
+    assert out32[p32] == 0x7Cu8 && out32[p32 + 1u64] == 0xBDu8 && out32[p32 + 2u64] == 0x6Bu8 && out32[p32 + 3u64] == 255u8
+}
+
+test "MMDL quad codec, locator, oct normal, and mesh packing" {
+    let vp: u32 = icon_pack_mmdl_vertex(0.0f32, 0.5f32, 1.0f32, 2u8)
+    let up: (f32, f32, f32, u8) = icon_unpack_mmdl_vertex(vp)
+    assert ib_test_near(up.0, 0.0f32, 1.0e-5f32)
+    assert ib_test_near(up.1, 0.5f32, 1.0e-5f32)
+    assert ib_test_near(up.2, 1.0f32, 1.0e-5f32)
+    assert up.3 == 2u8
+
+    let n_up: (f32, f32, f32) = icon_decode_oct_u16(0x7F00u16)
+    assert icon_dominant_face(n_up.0, n_up.1, n_up.2) == ICON_BAKE_FACE_UP
+    let n_east: (f32, f32, f32) = icon_decode_oct_u16(0x007Fu16)
+    assert icon_dominant_face(n_east.0, n_east.1, n_east.2) == ICON_BAKE_FACE_EAST
+
+    let q: MmdlQuad = ib_test_make_mmdl_up_quad()
+    let qbuf: [u8; 32] = [0u8; 32]
+    assert write_mmdl_quad_le(mut qbuf, 0u64, q)
+    assert !write_mmdl_quad_le(mut qbuf, 1u64, q)
+    let .Some(q2) = read_mmdl_quad_le(qbuf, 0u64) else { assert false; return }
+    assert q2 == q
+    assert read_mmdl_quad_le(qbuf, 1u64) is .None
+
+    let blob: Vec<u8> = ib_test_make_mmdl_blob(0xCAFE_BABEu64, q)
+    let .Some((off, len)) = locate_mmdl_model_quads(blob.view_of(), 0xCAFE_BABEu64) else {
+        assert false
+        return
+    }
+    assert off == 40u64 && len == 32u64
+    assert locate_mmdl_model_quads(blob.view_of(), 0xDEADu64) is .None
+    assert locate_mmdl_model_quads(blob.view_of()[0u64..blob.len() - 1u64], 0xCAFE_BABEu64) is .None
+    let bad_blob: Vec<u8> = ib_test_make_mmdl_blob(0xCAFE_BABEu64, q)
+    wire.put_u32_le(mut bad_blob.view_of_mut(), 0u64, 0u32)
+    assert locate_mmdl_model_quads(bad_blob.view_of(), 0xCAFE_BABEu64) is .None
+    wire.put_u32_le(mut bad_blob.view_of_mut(), 0u64, ICON_MMDL_MAGIC)
+    wire.put_u32_le(mut bad_blob.view_of_mut(), 4u64, 2u32)
+    assert locate_mmdl_model_quads(bad_blob.view_of(), 0xCAFE_BABEu64) is .None
+
+    let verts: Vec<u8> = Vec.filled<u8>(6u64 * 128u64, 0u8)
+    let idxs: Vec<u8> = Vec.filled<u8>(6u64 * 24u64, 0u8)
+    let packed_bin: u32 = pack_mmdl_bytes_mesh(blob.view_of()[off..off + len], mut verts.view_of_mut(), mut idxs.view_of_mut())
+    assert packed_bin == 1u32
+    let .Some(mv0) = read_mesh_vertex_le(verts.view_of(), 0u64) else { assert false; return }
+    assert ib_test_near(mv0.pos[0], -1.0f32, 1.0e-4f32)
+    assert ib_test_near(mv0.pos[1], 1.0f32, 1.0e-4f32)
+    assert ib_test_near(mv0.pos[2], -1.0f32, 1.0e-4f32)
+    assert mv0.joints[0] == ICON_BAKE_FACE_UP.to_u8()
+    assert mv0.joints[1] == 0u8 && mv0.joints[2] == 0u8
+
+    let cube: [chunk.BakedModelQuad; 6] = ib_test_make_cube_quads()
+    let sprites: [chunk.SpriteRect; 1] = [chunk.SpriteRect { u0: 0u16, v0: 0u16, u1: 32_768u16, v1: 32_768u16 }]
+    let packed_cube: u32 = pack_baked_model_quads_mesh(cube, sprites, mut verts.view_of_mut(), mut idxs.view_of_mut())
+    assert packed_cube == 6u32
+    // Up quad (index 1) has tint_index = 0 (tinted -> joints[2] == 0) and shade = true (joints[1] == 0).
+    let .Some(mv_up) = read_mesh_vertex_le(verts.view_of(), 4u64 * MESH_VERTEX_BYTES) else { assert false; return }
+    assert mv_up.joints[0] == ICON_BAKE_FACE_UP.to_u8() && mv_up.joints[1] == 0u8 && mv_up.joints[2] == 0u8
+    // East quad (index 5) has shade = false (joints[1] == 1) and tint_index = -1 (joints[2] == 1).
+    let .Some(mv_east) = read_mesh_vertex_le(verts.view_of(), 20u64 * MESH_VERTEX_BYTES) else { assert false; return }
+    assert mv_east.joints[0] == ICON_BAKE_FACE_EAST.to_u8() && mv_east.joints[1] == 1u8 && mv_east.joints[2] == 1u8
+}
+
+test "IconBaker bakes MMDL 3D block, reads back via read_pixels_sync, and processes 20-icon queue via MockGlDispatch" {
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    // Seed sentinel pixel on GL bottom-up row 0 so vertical flip lands on top-down row 63.
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.readback_bytes = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+        st.readback_bytes[0u64] = 0xAAu8
+        st.readback_bytes[1u64] = 0xBBu8
+        st.readback_bytes[2u64] = 0xCCu8
+        st.readback_bytes[3u64] = 0xFFu8
+    })
+
+    provide { gl_api.MockGlDispatch(s) } {
+        let baker: IconBaker = IconBaker.new()
+        let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+        assert baker.init_gpu()
+        assert atlas.init_gpu()
+        let tex_id: u32 = atlas.tex_array
+        let src_tex: u32 = gl_api.GlDispatch.create_tex2d(
+            256i32,
+            256i32,
+            gl_api.GL_RGBA8,
+            gl_api.GL_RGBA,
+            gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST,
+            gl_api.GL_CLAMP_TO_EDGE,
+        )
+        assert src_tex != 0u32
+
+        // 1. Bake chunk.BakedModelQuad cube into array atlas.
+        let cube: [chunk.BakedModelQuad; 6] = ib_test_make_cube_quads()
+        let sprites: [chunk.SpriteRect; 0] = []
+        let e_cube: IconAtlasEntry = baker.bake_mmdl_into_array_slot(
+            mut atlas,
+            1000u64,
+            cube,
+            sprites,
+            src_tex,
+            icon_tint_rgb(0x7CBD6Bu32),
+        )
+        assert !baker.last_baked_was_missing
+        assert baker.quad_cap >= 16u32
+        assert e_cube.slot == 0u16 && e_cube.layer == 0u8 && e_cube.tex_layer == 0u8
+        assert gl_api.mock_gl_draw_count(s) == 1u64
+        assert ib_test_count_tag(s, gl_api.GlCallTag.ReadPixelsSync) == 1u32
+        let rb: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+        assert baker.copy_last_baked_rgba8(mut rb.view_of_mut()) == ICON_BAKE_BYTES
+        let bot_off: u64 = ib_test_pixel_off(0u64, 63u64)
+        assert rb[bot_off] == 0xAAu8 && rb[bot_off + 1u64] == 0xBBu8 && rb[bot_off + 2u64] == 0xCCu8 && rb[bot_off + 3u64] == 0xFFu8
+
+        // 2. Bake raw MMDL v1 binary quad slice into array atlas.
+        let blob: Vec<u8> = ib_test_make_mmdl_blob(42u64, ib_test_make_mmdl_up_quad())
+        let (off, len): (u64, u64) = match locate_mmdl_model_quads(blob.view_of(), 42u64) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                (0u64, 0u64)
+            }
+        }
+        let e_bin: IconAtlasEntry = baker.bake_mmdl_bytes_into_array_slot(
+            mut atlas,
+            1001u64,
+            blob.view_of()[off..off + len],
+            src_tex,
+            0xFFFF_FFFFu32,
+        )
+        assert !baker.last_baked_was_missing && e_bin.slot == 1u16
+        assert gl_api.mock_gl_draw_count(s) == 2u64
+        assert ib_test_count_tag(s, gl_api.GlCallTag.ReadPixelsSync) == 2u32
+
+        // 3. Empty MMDL emits deterministic 2x2 missingno fallback without crashing.
+        let empty_quads: [chunk.BakedModelQuad; 0] = []
+        let _ = baker.bake_mmdl_into_array_slot(mut atlas, 1002u64, empty_quads, sprites, src_tex, 0xFFFF_FFFFu32)
+        assert baker.last_baked_was_missing
+        assert baker.copy_last_baked_rgba8(mut rb.view_of_mut()) == ICON_BAKE_BYTES
+        assert rb[0u64] == 255u8 && rb[1u64] == 0u8 && rb[2u64] == 255u8 && rb[3u64] == 255u8
+
+        // 4. process_frame_sub_3d drains 20 queued icons in 5 frames (4/frame) via hook.
+        let uv: [f32; 4] = [0.0f32, 0.0f32, 0.125f32, 0.125f32]
+        let k: u64 = 0u64
+        while k < 20u64 {
+            let job: IconBakeJob = if k == 19u64 {
+                IconBakeJob.missing(k.to_u32())
+            } else {
+                IconBakeJob.uniform_cube(k.to_u32(), uv, 0xFFFF_FFFFu32)
+            }
+            assert baker.enqueue(2000u64 + k, job)
+            k += 1u64
+        }
+        let uploads: u32 = 0u32
+        let frame: u32 = 0u32
+        while frame < 5u32 {
+            baker.begin_frame()
+            let done: u32 = baker.process_frame_sub_3d(mut atlas, src_tex, |t: u32, l: i32, x: i32, y: i32, w: i32, h: i32, px: [u8]| -> bool {
+                assert t == tex_id && l >= 0i32 && l < 8i32 && x >= 0i32 && y >= 0i32 && w == 64i32 && h == 64i32 && px.len() == ICON_BAKE_BYTES
+                uploads += 1u32
+                true
+            })
+            assert done == 4u32
+            frame += 1u32
+        }
+        assert uploads == 20u32
+        assert baker.pending_count() == 0u32
+        assert baker.last_baked_was_missing
+        assert atlas.used == 23u16
+
+        // 5. Direct readback_rgba8, legacy bake_into_atlas_slot, and 32x32 scaled sub-3D hook.
+        let direct_rb: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+        assert baker.readback_rgba8(mut direct_rb.view_of_mut())
+        assert direct_rb[bot_off] == 0xAAu8
+        let dst_2d: u32 = gl_api.GlDispatch.create_tex2d(
+            1024i32,
+            1024i32,
+            gl_api.GL_RGBA8,
+            gl_api.GL_RGBA,
+            gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST,
+            gl_api.GL_CLAMP_TO_EDGE,
+        )
+        assert dst_2d != 0u32
+        assert baker.bake_into_atlas_slot(IconBakeJob.uniform_cube(5u32, uv, 0xFFFF_FFFFu32), src_tex, dst_2d, 17u8)
+        assert ib_test_count_tag(s, gl_api.GlCallTag.SubTex2d) == 1u32
+        gl_api.GlDispatch.delete_tex2d(dst_2d)
+
+        let a32: ItemIconAtlas = ItemIconAtlas.with_tile_px(32u32)
+        assert a32.init_gpu()
+        let e32: IconAtlasEntry = baker.bake_into_array_slot(mut a32, 9000u64, IconBakeJob.uniform_cube(9u32, uv, 0xFFFF_FFFFu32), src_tex)
+        let scaled_ok: bool = baker.upload_last_baked_sub_3d(a32, e32, |_: u32, _: i32, _: i32, _: i32, w: i32, h: i32, px: [u8]| -> bool {
+            w == 32i32 && h == 32i32 && px.len() == 4096u64
+        })
+        assert scaled_ok
+        let layer_buf: Vec<u8> = Vec.filled<u8>(ICON_ATLAS_LAYER_BYTES, 0u8)
+        assert baker.upload_last_baked_to_layer(mut a32, e32, mut layer_buf.view_of_mut())
+        a32.destroy_gpu()
+
+        // 6. Partial alloc failures during init_gpu and MMDL buffer creation leak zero handles.
+        let b_fail: IconBaker = IconBaker.new()
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !b_fail.init_gpu()
+        b_fail.destroy_gpu()
+
+        let b_mfail: IconBaker = IconBaker.new()
+        assert b_mfail.init_gpu()
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !b_mfail.bake_mmdl_quads_gpu(cube, sprites, src_tex, 0xFFFF_FFFFu32)
+        assert b_mfail.quad_cap == 0u32 && b_mfail.quad_vao == 0u32
+        b_mfail.destroy_gpu()
+
+        gl_api.GlDispatch.delete_tex2d(src_tex)
+        baker.destroy_gpu()
+        atlas.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
 @budget(max_heap_allocs: 0)
-priv fn ib_zero_alloc_kernel(mut out_buf: [u8]) -> u8 {
+priv fn ib_zero_alloc_kernel(
+    mut out_buf: [u8],
+    mut atlas: ItemIconAtlas,
+    sprite16: [u8],
+    quads: [chunk.BakedModelQuad],
+    mut verts: [u8],
+    mut idxs: [u8],
+) -> u8 {
     let colors: [u32; 6] = [0xFFFF_FFFFu32; 6]
     let _ = build_isometric_mvp()
+    let _ = bake_cube_software_rgba8(colors, mut out_buf)
+    let _ = icon_fill_missingno_rgba8(64u32, mut out_buf)
+    let _ = icon_bake_sprite_rgb_rgba8(sprite16, 16u32, 16u32, .Some(0xFF8844u32), 64u32, mut out_buf)
+    let sprites: [chunk.SpriteRect; 0] = []
+    let _ = pack_baked_model_quads_mesh(quads, sprites, mut verts, mut idxs)
+    let _ = atlas.touch_entry(1u64)
+    let _ = atlas.touch_entry(2u64)
+    let _ = atlas.get_entry(1u64)
+    atlas.clear_all()
     let _ = bake_cube_software_rgba8(colors, mut out_buf)
     out_buf[ib_test_pixel_off(32u64, 16u64)]
 }
 
-test "icon baker software rasterizer performs zero heap allocations" {
+test "icon baker software paths and array atlas lookup perform zero heap allocations" {
     let buf: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
-    assert ib_zero_alloc_kernel(mut buf.view_of_mut()) == 255u8
+    let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+    let sprite16: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 255u8)
+    let quads: [chunk.BakedModelQuad; 6] = ib_test_make_cube_quads()
+    let verts: Vec<u8> = Vec.filled<u8>(6u64 * 128u64, 0u8)
+    let idxs: Vec<u8> = Vec.filled<u8>(6u64 * 24u64, 0u8)
+    assert ib_zero_alloc_kernel(
+        mut buf.view_of_mut(),
+        mut atlas,
+        sprite16.view_of(),
+        quads,
+        mut verts.view_of_mut(),
+        mut idxs.view_of_mut(),
+    ) == 255u8
 }
