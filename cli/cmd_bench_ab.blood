@@ -86,6 +86,10 @@ pub const BENCH_AB_CLOT_DIGEST_KEY: str = "marrow.clot"
 /// pack absence, distinct from a missing key in legacy checkpoints whose prior pack state is unknown.
 pub const BENCH_AB_CLOT_NONE: str = "none"
 
+// Canonical `mods_sha256` key storing the resolved `marrow-bridge-core.jar` SHA-256 digest (or
+// `BENCH_AB_CLOT_NONE` when no external bridge JAR exists on disk) for Marrow arms.
+priv const BENCH_AB_BRIDGE_DIGEST_KEY: str = "marrow-bridge-core.jar"
+
 /// Default per-trial timeout in seconds.
 pub const BENCH_AB_DEFAULT_TIMEOUT_SEC: u32 = 240u32
 
@@ -4335,6 +4339,13 @@ priv fn bab_validate_explicit_bridge_jar(path: str, check_fs: bool) -> Result<()
     .Ok(())
 }
 
+priv fn bab_resolve_local_path_abs(raw: str, resolve_local: bool) -> str needs { std.sys.Fs } {
+    if !resolve_local || raw.len() == 0u64 {
+        return raw.clone()
+    }
+    bab_resolve_clot_abs(raw, true)
+}
+
 priv fn bab_resolve_bridge_jar(
     explicit_bridge: Option<str>,
     explicit_agent: Option<str>,
@@ -4346,7 +4357,7 @@ priv fn bab_resolve_bridge_jar(
     match explicit_bridge {
         .Some(bp) => {
             bab_validate_explicit_bridge_jar(bp, is_same_machine)?
-            return .Ok(bp.clone())
+            return .Ok(bab_resolve_local_path_abs(bp, is_same_machine))
         },
         .None => (),
     }
@@ -4355,7 +4366,7 @@ priv fn bab_resolve_bridge_jar(
             if is_same_machine && ap.len() > 0u64 {
                 let sibling: str = bab_pjoin_plat(plat, pparent(ap), PRISM_BRIDGE_CORE_JAR)
                 if fs_exists(sibling) && !fs_is_dir(sibling) {
-                    return .Ok(move sibling)
+                    return .Ok(bab_resolve_local_path_abs(sibling, true))
                 }
             }
         },
@@ -4366,7 +4377,8 @@ priv fn bab_resolve_bridge_jar(
     } else {
         agent_base.clone()
     }
-    .Ok(bab_pjoin_plat(plat, bridge_base, BENCH_AB_DEFAULT_BRIDGE_JAR_REL))
+    let fallback: str = bab_pjoin_plat(plat, bridge_base, BENCH_AB_DEFAULT_BRIDGE_JAR_REL)
+    .Ok(bab_resolve_local_path_abs(fallback, is_same_machine))
 }
 
 priv fn bab_resolved_java_mismatch_warning(
@@ -9668,7 +9680,7 @@ priv fn bab_run_single_trial(
     idle: BenchAbIdleSample,
     runtime_ov: Option<BenchAbRuntimeOverride>,
 ) -> BabTrialOutcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
-    bab_run_single_trial_pinned(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, runtime_ov, .None)
+    bab_run_single_trial_pinned(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, runtime_ov, .None, .None)
 }
 
 priv fn bab_run_single_trial_pinned(
@@ -9681,6 +9693,7 @@ priv fn bab_run_single_trial_pinned(
     idle: BenchAbIdleSample,
     runtime_ov: Option<BenchAbRuntimeOverride>,
     pinned_clot: Option<str>,
+    pinned_bridge: Option<str>,
 ) -> BabTrialOutcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let profile: BenchAbMachineProfile = bench_ab_machine_profile(machine)
     let arm: BenchAbArmSpec = bench_ab_arm_spec(item.arm)
@@ -9703,6 +9716,10 @@ priv fn bab_run_single_trial_pinned(
     let verify_png_local: str = pjoin(game_dir, "verify.png")
     let verify_png_archive: Option<str> = .None
 
+    let eff_bridge_jar: Option<str> = match opts.bridge_jar {
+        .Some(p) => .Some(bab_resolve_local_path_abs(p, true)),
+        .None => .None,
+    }
     let plan_res: Result<BenchAbLaunchPlan, str> = bench_ab_build_launch_plan(BenchAbPlanOptions {
         machine: machine
         arm: item.arm
@@ -9730,7 +9747,7 @@ priv fn bab_run_single_trial_pinned(
         clot_path: match opts.clot_path { .Some(p) => .Some(bab_resolve_clot_abs(p, true)), .None => .None }
         clot_arm_b: match opts.clot_arm_b { .Some(p) => .Some(bab_resolve_clot_abs(p, true)), .None => .None }
         agent_jar: bab_clone_opt_str(opts.agent_jar)
-        bridge_jar: bab_clone_opt_str(opts.bridge_jar)
+        bridge_jar: bab_clone_opt_str(eff_bridge_jar)
         probe_jar: bab_clone_opt_str(opts.probe_jar)
         allow_clouds: opts.allow_clouds
         hide_hud: opts.hide_hud
@@ -9803,6 +9820,34 @@ priv fn bab_run_single_trial_pinned(
                     .Ok(staged) => {
                         effective_clot_arg = .Some(move staged.effective_clot_arg)
                         mods_sha256.push(BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: move staged.digest_entry_value })
+                    },
+                    .Err(e) => { fail_err = .Some(move e) },
+                }
+            }
+            if fail_err is .None {
+                let boot_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-Xbootclasspath/a:")
+                let trial_bridge_path: str = if boot_arg.len() > 0u64 {
+                    move boot_arg
+                } else {
+                    bab_pjoin_plat(plat, pparent(agent_arg), PRISM_BRIDGE_CORE_JAR)
+                }
+                match bab_resolve_single_bridge_pin(trial_bridge_path, eff_bridge_jar is .Some(_)) {
+                    .Ok(bridge_val) => {
+                        let got_st: BabClotState = bab_classify_clot_value(.Some(bridge_val.clone()))
+                        match pinned_bridge {
+                            .Some(pin_raw) => {
+                                let want_st: BabClotState = bab_classify_clot_value(.Some(pin_raw.clone()))
+                                if !bab_clot_state_eq(want_st, got_st) {
+                                    let an: str = bench_ab_arm_name(arm.id)
+                                    fail_err = .Some("Arm ${an} ${BENCH_AB_BRIDGE_DIGEST_KEY} SHA-256 mismatch: expected \"${bab_clot_state_label(want_st)}\", got \"${bab_clot_state_label(got_st)}\" (source may have changed mid-run).")
+                                } else {
+                                    mods_sha256.push(BenchAbEnvEntry { key: BENCH_AB_BRIDGE_DIGEST_KEY, value: move bridge_val })
+                                }
+                            },
+                            .None => {
+                                mods_sha256.push(BenchAbEnvEntry { key: BENCH_AB_BRIDGE_DIGEST_KEY, value: move bridge_val })
+                            },
+                        }
                     },
                     .Err(e) => { fail_err = .Some(move e) },
                 }
@@ -10377,6 +10422,97 @@ priv fn bab_resolve_expected_arm_b_clot_state(
     }
 }
 
+priv fn bab_has_marrow_arm(arms: [BenchAbArm]) -> bool {
+    let i: u64 = 0u64
+    while i < arms.len() {
+        if bench_ab_arm_spec(arms[i]).driver == BenchAbDriver.Marrow {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bab_resolve_single_bridge_pin(
+    bridge_path: str,
+    require_present: bool,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if bridge_path.len() == 0u64 {
+        if require_present {
+            return .Err("Explicit --bridge-jar path is empty")
+        }
+        return .Ok(BENCH_AB_CLOT_NONE)
+    }
+    if fs_is_dir(bridge_path) {
+        if require_present {
+            return .Err("Explicit --bridge-jar is a directory, not a file: ${bridge_path}")
+        }
+        return .Err("Resolved ${BENCH_AB_BRIDGE_DIGEST_KEY} is a directory, not a file: ${bridge_path}")
+    }
+    if fs_exists(bridge_path) {
+        match bab_sha256_file_hex(bridge_path) {
+            .Ok(d) => .Ok(bab_lower(d)),
+            .Err(e) => .Err("Failed to hash ${BENCH_AB_BRIDGE_DIGEST_KEY} (${bridge_path}): ${e}"),
+        }
+    } else if require_present {
+        .Err("Explicit --bridge-jar not found: ${bridge_path}")
+    } else {
+        .Ok(BENCH_AB_CLOT_NONE)
+    }
+}
+
+priv fn bab_resolve_run_bridge_jar(
+    profile: BenchAbMachineProfile,
+    explicit_bridge: Option<str>,
+    explicit_agent: Option<str>,
+    has_prism_override: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    match explicit_bridge {
+        .Some(bp) => {
+            bab_validate_explicit_bridge_jar(bp, true)?
+            return .Ok(bab_resolve_local_path_abs(bp, true))
+        },
+        .None => (),
+    }
+    let run_plat: str = if is_win() { "win32" } else { "darwin" }
+    let local_repo: str = bab_find_repo_root()
+    let env_repo: str = bab_resolve_env_repo_root()
+    let is_local_os: bool = bab_is_local_os(profile.platform)
+    let is_same: bool = bab_is_same_machine(profile, has_prism_override)
+    let repo_root: str = if env_repo.len() > 0u64 {
+        env_repo
+    } else if is_local_os {
+        profile.repo_root.clone()
+    } else {
+        local_repo.clone()
+    }
+    let agent_base: str = if is_same && fs_exists(pjoin(local_repo, BENCH_AB_DEFAULT_AGENT_JAR_REL)) {
+        local_repo.clone()
+    } else {
+        repo_root
+    }
+    let resolved: str = bab_resolve_bridge_jar(.None, explicit_agent, run_plat, local_repo, agent_base, is_same)?
+    .Ok(bab_resolve_local_path_abs(resolved, true))
+}
+
+priv fn bab_resolve_expected_marrow_bridge_state(
+    profile: BenchAbMachineProfile,
+    arms: [BenchAbArm],
+    opts: BenchAbOptions,
+) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    if !bab_has_marrow_arm(arms) {
+        return .Ok(.None)
+    }
+    let resolved: str = bab_resolve_run_bridge_jar(
+        profile,
+        bab_clone_opt_str(opts.bridge_jar),
+        bab_clone_opt_str(opts.agent_jar),
+        opts.prism_root is .Some(_),
+    )?
+    let digest: str = bab_resolve_single_bridge_pin(resolved, opts.bridge_jar is .Some(_))?
+    .Ok(.Some(move digest))
+}
+
 priv fn bab_pinned_clot_for_arm(
     arm: BenchAbArm,
     pinned_arm_b: Option<str>,
@@ -10432,6 +10568,89 @@ priv fn bab_merge_cell_mods_sha256(
         return .Ok(bab_clone_env_entries(incoming))
     }
     .Ok(bab_clone_env_entries(existing))
+}
+
+priv fn bab_merge_cell_mods_sha256_with_bridge(
+    arm: BenchAbArm,
+    pinned_clot: Option<str>,
+    pinned_bridge: Option<str>,
+    existing: Vec<BenchAbEnvEntry>,
+    existing_has_ok: bool,
+    trial_is_ok: bool,
+    incoming: Vec<BenchAbEnvEntry>,
+) -> Result<Vec<BenchAbEnvEntry>, str> {
+    let merged: Vec<BenchAbEnvEntry> = bab_merge_cell_mods_sha256(
+        arm,
+        pinned_clot,
+        existing,
+        existing_has_ok,
+        trial_is_ok,
+        incoming,
+    )?
+    if !trial_is_ok || bench_ab_arm_spec(arm).driver != BenchAbDriver.Marrow {
+        return .Ok(move merged)
+    }
+    let an: str = bench_ab_arm_name(arm)
+    let next_bridge: BabClotState = bab_classify_clot_value(bab_env_get(incoming, BENCH_AB_BRIDGE_DIGEST_KEY))
+    match pinned_bridge {
+        .Some(pin_raw) => {
+            let pin_state: BabClotState = bab_classify_clot_value(.Some(pin_raw.clone()))
+            if !bab_clot_state_eq(pin_state, next_bridge) {
+                return .Err("Arm ${an} ${BENCH_AB_BRIDGE_DIGEST_KEY} state changed mid-run: expected \"${bab_clot_state_label(pin_state)}\", got \"${bab_clot_state_label(next_bridge)}\"; refusing to relabel prior trials.")
+            }
+        },
+        .None => (),
+    }
+    if next_bridge is .Unknown {
+        return .Err("Arm ${an} trial succeeded without recording \"${BENCH_AB_BRIDGE_DIGEST_KEY}\" state in mods_sha256.")
+    }
+    if existing_has_ok {
+        let prev_bridge: BabClotState = bab_classify_clot_value(bab_env_get(existing, BENCH_AB_BRIDGE_DIGEST_KEY))
+        if !bab_clot_state_eq(prev_bridge, next_bridge) {
+            return .Err("Arm ${an} ${BENCH_AB_BRIDGE_DIGEST_KEY} state changed between trials: prior cell recorded \"${bab_clot_state_label(prev_bridge)}\", got \"${bab_clot_state_label(next_bridge)}\"; refusing to relabel prior trials.")
+        }
+    }
+    .Ok(move merged)
+}
+
+priv fn bab_check_resume_marrow_bridge(
+    cells: Vec<BenchAbArmEntry>,
+    expected_bridge: Option<str>,
+) -> Result<(), str> {
+    let ci: u64 = 0u64
+    while ci < cells.len() {
+        let entry: BenchAbArmEntry = cells[ci]
+        if bench_ab_arm_spec(entry.arm).driver == BenchAbDriver.Marrow && entry.trials.len() > 0u64 {
+            let an: str = bench_ab_arm_name(entry.arm)
+            let got_state: BabClotState = bab_classify_clot_value(bab_env_get(entry.mods_sha256, BENCH_AB_BRIDGE_DIGEST_KEY))
+            let want_state: BabClotState = bab_classify_clot_value(bab_clone_opt_str(expected_bridge))
+            match (got_state, want_state) {
+                (.Digest(got), .Digest(want)) => {
+                    if got != want {
+                        return .Err("Resume checkpoint Arm ${an} (${entry.requested_res}) ${BENCH_AB_BRIDGE_DIGEST_KEY} SHA-256 mismatch: checkpoint is \"${got}\", expected \"${want}\".")
+                    }
+                },
+                (.Absent, .Absent) => (),
+                (.Unknown, .Digest(want)) => {
+                    return .Err("Resume checkpoint Arm ${an} (${entry.requested_res}) is missing \"${BENCH_AB_BRIDGE_DIGEST_KEY}\" SHA-256 digest in mods_sha256; cannot reuse retained Arm ${an} trials (expected \"${want}\").")
+                },
+                (.Unknown, .Absent) => {
+                    return .Err("Resume checkpoint Arm ${an} (${entry.requested_res}) is missing \"${BENCH_AB_BRIDGE_DIGEST_KEY}\" SHA-256 digest in mods_sha256; cannot verify bridge provenance on retained Arm ${an} trials.")
+                },
+                (.Absent, .Digest(want)) => {
+                    return .Err("Resume checkpoint Arm ${an} (${entry.requested_res}) recorded no external ${BENCH_AB_BRIDGE_DIGEST_KEY} (\"${BENCH_AB_CLOT_NONE}\"), expected SHA-256 \"${want}\".")
+                },
+                (.Digest(got), .Absent) => {
+                    return .Err("Resume checkpoint Arm ${an} (${entry.requested_res}) recorded ${BENCH_AB_BRIDGE_DIGEST_KEY} SHA-256 \"${got}\", but no external ${BENCH_AB_BRIDGE_DIGEST_KEY} was found for this run.")
+                },
+                (_, .Unknown) => {
+                    return .Err("Invalid expected Arm ${an} ${BENCH_AB_BRIDGE_DIGEST_KEY} state: missing or empty value.")
+                },
+            }
+        }
+        ci += 1u64
+    }
+    .Ok(())
 }
 
 priv fn bab_collect_discarded_marrow_resume_warnings(
@@ -11220,6 +11439,7 @@ priv service BabRunHooks {
         idle: BenchAbIdleSample,
         runtime_ov: Option<BenchAbRuntimeOverride>,
         pinned_clot: Option<str>,
+        pinned_bridge: Option<str>,
     ) -> BabTrialOutcome
     fn read_git_head(repo_root: str) -> (str, bool)
     fn probe_host(machine: BenchAbMachine, sample_java: str) -> BenchAbHostInfo
@@ -11245,8 +11465,9 @@ priv layer BabLiveRunHooks: BabRunHooks needs { std.sys.Stdio, std.sys.Fs, std.s
         idle: BenchAbIdleSample,
         runtime_ov: Option<BenchAbRuntimeOverride>,
         pinned_clot: Option<str>,
+        pinned_bridge: Option<str>,
     ) -> BabTrialOutcome {
-        bab_run_single_trial_pinned(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, runtime_ov, pinned_clot)
+        bab_run_single_trial_pinned(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, runtime_ov, pinned_clot, pinned_bridge)
     }
     fn read_git_head(repo_root: str) -> (str, bool) {
         bab_read_local_git_head(repo_root)
@@ -11289,9 +11510,12 @@ priv fn bab_execute_run_with(
         },
         .None => .None,
     }
-    match opts.bridge_jar {
+    let run_opts: BenchAbOptions = opts
+    match run_opts.bridge_jar {
         .Some(bp) => match bab_validate_explicit_bridge_jar(bp, true) {
-            .Ok(()) => (),
+            .Ok(()) => {
+                run_opts.bridge_jar = .Some(bab_resolve_local_path_abs(bp, true))
+            },
             .Err(e) => {
                 err_line("Error: ${e}")
                 return 2i32
@@ -11350,7 +11574,14 @@ priv fn bab_execute_run_with(
         },
     }
 
-    let (pinned_arm_b_clot, pinned_marrow_clot): (Option<str>, Option<str>) = match bab_resolve_expected_marrow_clot_states(arms.view_of(), opts) {
+    let (pinned_arm_b_clot, pinned_marrow_clot): (Option<str>, Option<str>) = match bab_resolve_expected_marrow_clot_states(arms.view_of(), run_opts) {
+        .Ok(st) => move st,
+        .Err(e) => {
+            err_line("Error: ${e}")
+            return 2i32
+        },
+    }
+    let pinned_bridge: Option<str> = match bab_resolve_expected_marrow_bridge_state(profile, arms.view_of(), run_opts) {
         .Ok(st) => move st,
         .Err(e) => {
             err_line("Error: ${e}")
@@ -11399,7 +11630,14 @@ priv fn bab_execute_run_with(
                     return 2i32
                 },
             }
-            match bab_check_resume_world_sources(raw_partial, profile.platform, expected_world_sources, opts.world_source is .Some(_)) {
+            match bab_check_resume_world_sources(raw_partial, profile.platform, expected_world_sources, run_opts.world_source is .Some(_)) {
+                .Ok(()) => (),
+                .Err(e) => {
+                    err_line("Error: ${e}")
+                    return 2i32
+                },
+            }
+            match bab_check_resume_marrow_bridge(rstate.cells, bab_clone_opt_str(pinned_bridge)) {
                 .Ok(()) => (),
                 .Err(e) => {
                     err_line("Error: ${e}")
@@ -11619,8 +11857,13 @@ priv fn bab_execute_run_with(
         }
         let ov: Option<BenchAbRuntimeOverride> = bab_find_override(paired.overrides, item.arm)
         let pinned_for_arm: Option<str> = bab_pinned_clot_for_arm(item.arm, pinned_arm_b_clot, pinned_marrow_clot)
+        let pinned_bridge_for_arm: Option<str> = if bench_ab_arm_spec(item.arm).driver == BenchAbDriver.Marrow {
+            bab_clone_opt_str(pinned_bridge)
+        } else {
+            .None
+        }
         let outcome: BabTrialOutcome = BabRunHooks.run_trial(
-            item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, ov, bab_clone_opt_str(pinned_for_arm),
+            item, run_opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, ov, bab_clone_opt_str(pinned_for_arm), bab_clone_opt_str(pinned_bridge_for_arm),
         )
         last_trial_end_ns = std.sys.Clock.now()
         resumed_last_wall = .None
@@ -11652,9 +11895,10 @@ priv fn bab_execute_run_with(
         let cidx: u64 = bab_find_or_add_cell(mut cells, item)
         let existing_has_ok: bool = bab_cell_any_ok_trial(cells[cidx].trials)
         let trial_is_ok: bool = outcome.trial.status == "ok"
-        match bab_merge_cell_mods_sha256(
+        match bab_merge_cell_mods_sha256_with_bridge(
             item.arm,
             bab_clone_opt_str(pinned_for_arm),
+            bab_clone_opt_str(pinned_bridge_for_arm),
             cells[cidx].mods_sha256,
             existing_has_ok,
             trial_is_ok,

@@ -935,6 +935,7 @@ priv layer BabFakeRunHooks(st: std.sync.Shared<std.sync.Mutex<BabFakeRunState>>)
         _idle: BenchAbIdleSample,
         _runtime_ov: Option<BenchAbRuntimeOverride>,
         _pinned_clot: Option<str>,
+        pinned_bridge: Option<str>,
     ) -> BabTrialOutcome {
         let should_fail: bool = std.sync.Shared.with_mutex(st) { mut s =>
             s.executed_tags.push(item.tag.clone())
@@ -975,7 +976,14 @@ priv layer BabFakeRunHooks(st: std.sync.Shared<std.sync.Mutex<BabFakeRunState>>)
         let mods: Vec<BenchAbEnvEntry> = if item.arm == BenchAbArm.D {
             [BenchAbEnvEntry { key: "sodium-neoforge-0.6.13+mc1.21.1.jar", value: "7acd7af2ef75ec88000000000000000000000000000000000000000000000000" }]
         } else if spec.driver == BenchAbDriver.Marrow {
-            [BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE }]
+            let bridge_v: str = match pinned_bridge {
+                .Some(bv) => bv.clone(),
+                .None => BENCH_AB_CLOT_NONE,
+            }
+            [
+                BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE },
+                BenchAbEnvEntry { key: BENCH_AB_BRIDGE_DIGEST_KEY, value: move bridge_v },
+            ]
         } else {
             Vec.new<BenchAbEnvEntry>()
         }
@@ -1593,6 +1601,7 @@ priv layer BabCustomIdleHooks(sample_conflicts: Vec<str>, sample_warnings: Vec<s
         idle: BenchAbIdleSample,
         _runtime_ov: Option<BenchAbRuntimeOverride>,
         _pinned_clot: Option<str>,
+        _pinned_bridge: Option<str>,
     ) -> BabTrialOutcome {
         BabTrialOutcome {
             trial: bab_make_empty_trial(item, idle, .None, "3.4.1")
@@ -1903,6 +1912,7 @@ priv layer BabIgnoreRunHooks: BabRunHooks {
         idle: BenchAbIdleSample,
         _runtime_ov: Option<BenchAbRuntimeOverride>,
         _pinned_clot: Option<str>,
+        _pinned_bridge: Option<str>,
     ) -> BabTrialOutcome {
         let tr: BenchAbTrialRecord = bab_test_make_trial("ok", 120.0f64, 8.3f64, .None, "25.0.1", "3.4.1")
         tr.trial_index = item.trial_index
@@ -2324,6 +2334,7 @@ priv layer BabArmBTestHooks(st: std.sync.Shared<std.sync.Mutex<BabArmBTestState>
         _idle: BenchAbIdleSample,
         _runtime_ov: Option<BenchAbRuntimeOverride>,
         _pinned_clot: Option<str>,
+        pinned_bridge: Option<str>,
     ) -> BabTrialOutcome {
         let spec_pre: BenchAbArmSpec = bench_ab_arm_spec(item.arm)
         let digest_opt: Option<str> = std.sync.Shared.with_mutex(st) { mut s =>
@@ -2348,6 +2359,13 @@ priv layer BabArmBTestHooks(st: std.sync.Shared<std.sync.Mutex<BabArmBTestState>
         match digest_opt {
             .Some(d) => mods.push(BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: move d }),
             .None => (),
+        }
+        if spec.driver == BenchAbDriver.Marrow {
+            let bridge_v: str = match pinned_bridge {
+                .Some(bv) => bv.clone(),
+                .None => BENCH_AB_CLOT_NONE,
+            }
+            mods.push(BenchAbEnvEntry { key: BENCH_AB_BRIDGE_DIGEST_KEY, value: move bridge_v })
         }
         BabTrialOutcome {
             trial: move tr
@@ -5591,5 +5609,887 @@ test "bench_ab_norm_path_preserves_leading_and_trailing_whitespace" {
     match bab_check_resume_world_sources(ckpt_space, "darwin", exp_plain, true) {
         .Ok(()) => assert false,
         .Err(e) => assert e.contains("world_source mismatch"),
+    }
+}
+
+priv struct BabBridgeProbeState {
+    pub idle_results: Vec<bool>
+    pub idle_calls: u64
+    pub executed_tags: Vec<str>
+    pub seen_bridge_jars: Vec<str>
+    pub bridge_overrides: Vec<str>
+    pub marrow_calls: u64
+    pub fail_tag: Option<str>
+}
+
+priv layer BabBridgeProbeHooks(st: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>>): BabRunHooks {
+    fn sample_idle(
+        sample_ms: u64,
+        max_cpu: f64,
+        max_gpu: f64,
+        _ignore_names: [str],
+        _ignore_zero_cpu_daemons: bool,
+    ) -> BenchAbIdleSample {
+        let is_ok: bool = std.sync.Shared.with_mutex(st) { mut s =>
+            let idx: u64 = s.idle_calls
+            s.idle_calls += 1u64
+            if idx < s.idle_results.len() { s.idle_results[idx] } else { true }
+        }
+        let warns: Vec<str> = if is_ok { Vec.new<str>() } else { ["Conflicting process(es) detected: busy (pid 99)."] }
+        BenchAbIdleSample {
+            sample_ms: sample_ms
+            cpu_busy_pct: if is_ok { 1.0f64 } else { 80.0f64 }
+            max_cpu_pct: max_cpu
+            ram_total_mb: 16384.0f64
+            ram_used_mb: 4096.0f64
+            ram_free_mb: 12288.0f64
+            ram_used_pct: 25.0f64
+            gpu_util_pct: .Some(0.0f64)
+            gpu_temp_c: .None
+            gpu_clock_mhz: .None
+            max_gpu_pct: max_gpu
+            thermal_pressure: .Some("Nominal")
+            conflicting_processes: if is_ok { Vec.new<str>() } else { ["busy (pid 99)"] }
+            ignored_processes: Vec.new<str>()
+            warnings: move warns
+            ok: is_ok
+        }
+    }
+    fn run_trial(
+        item: BenchAbScheduleItem,
+        opts: BenchAbOptions,
+        _machine: BenchAbMachine,
+        _run_id: str,
+        mut _arm_a_png_by_res: Vec<BenchAbEnvEntry>,
+        _archive_dir: str,
+        _idle: BenchAbIdleSample,
+        _runtime_ov: Option<BenchAbRuntimeOverride>,
+        _pinned_clot: Option<str>,
+        pinned_bridge: Option<str>,
+    ) -> BabTrialOutcome {
+        let spec: BenchAbArmSpec = bench_ab_arm_spec(item.arm)
+        let seen_bj: str = match opts.bridge_jar {
+            .Some(p) => p.clone(),
+            .None => "",
+        }
+        let (should_fail, ov_bridge): (bool, Option<str>) = std.sync.Shared.with_mutex(st) { mut s =>
+            s.executed_tags.push(item.tag.clone())
+            s.seen_bridge_jars.push(move seen_bj)
+            let fail: bool = match s.fail_tag {
+                .Some(ft) => ft == item.tag,
+                .None => false,
+            }
+            let bov: Option<str> = if spec.driver == BenchAbDriver.Marrow {
+                let idx: u64 = s.marrow_calls
+                s.marrow_calls += 1u64
+                if idx < s.bridge_overrides.len() { .Some(s.bridge_overrides[idx].clone()) } else { .None }
+            } else {
+                .None
+            }
+            (fail, bov)
+        }
+        let fps: f64 = 120.0f64 + item.trial_index.to_f64() * 10.0f64
+        let nat: Option<bool> = if spec.requires_native_active { .Some(!should_fail) } else { .None }
+        let tr: BenchAbTrialRecord = bab_test_make_trial(if should_fail { "error" } else { "ok" }, fps, 1000.0f64 / fps, nat, "25.0.1", "3.4.1")
+        tr.trial_index = item.trial_index
+        tr.schedule_index = item.schedule_index
+        tr.actual_gl_res = if should_fail { .None } else { .Some(item.resolution.clone()) }
+        tr.verify_png_path = .None
+        tr.verify_png_written = false
+        if should_fail {
+            tr.error = .Some("simulated trial failure")
+            tr.frame_count = 0u64
+            tr.avg_fps = .None
+            tr.median_fps = .None
+            tr.p1_low_fps = .None
+            tr.p5_low_fps = .None
+            tr.p95_low_fps = .None
+            tr.min_ms = .None
+            tr.p1_ms = .None
+            tr.p5_ms = .None
+            tr.p50_ms = .None
+            tr.p95_ms = .None
+            tr.p99_ms = .None
+            tr.rss_mb_steady = .None
+            tr.rss_mb_peak = .None
+            tr.cold_startup_ms = .None
+            tr.world_join_ms = .None
+            tr.draw_calls_per_frame = .None
+            tr.native_active = .None
+        }
+        let mods: Vec<BenchAbEnvEntry> = if spec.driver == BenchAbDriver.Marrow {
+            let bv: str = match ov_bridge {
+                .Some(v) => move v,
+                .None => match pinned_bridge {
+                    .Some(p) => p.clone(),
+                    .None => BENCH_AB_CLOT_NONE,
+                },
+            }
+            [
+                BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE },
+                BenchAbEnvEntry { key: BENCH_AB_BRIDGE_DIGEST_KEY, value: move bv },
+            ]
+        } else {
+            Vec.new<BenchAbEnvEntry>()
+        }
+        BabTrialOutcome {
+            trial: move tr
+            mods_sha256: move mods
+            verify_png_archive: .None
+            warnings: Vec.new<str>()
+        }
+    }
+    fn read_git_head(_repo_root: str) -> (str, bool) { ("abc1234", false) }
+    fn probe_host(machine: BenchAbMachine, _sample_java: str) -> BenchAbHostInfo {
+        BenchAbHostInfo {
+            machine: bench_ab_machine_name(machine)
+            os: .Some("TestOS")
+            gpu: .Some("TestGPU")
+            gl_version: .Some("4.6")
+            java_version: .Some("25")
+            cpu: .None
+            logical_cores: .Some(8u32)
+            memory_mb: .Some(16384u64)
+            blood_version: .None
+            fanless: .Some(false)
+            cooldown_sec: .Some(0u32)
+            probed: true
+        }
+    }
+}
+
+priv fn bab_test_make_bridge_probe(
+    idle_results: Vec<bool>,
+    bridge_overrides: Vec<str>,
+    fail_tag: Option<str>,
+) -> std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> {
+    std.sync.Shared.new_mutex<BabBridgeProbeState>(BabBridgeProbeState {
+        idle_results: idle_results.clone()
+        idle_calls: 0u64
+        executed_tags: Vec.new<str>()
+        seen_bridge_jars: Vec.new<str>()
+        bridge_overrides: bab_clone_str_vec(bridge_overrides)
+        marrow_calls: 0u64
+        fail_tag: bab_clone_opt_str(fail_tag)
+    })
+}
+
+priv fn bab_test_read_bridge_probe(
+    st: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>>,
+) -> (Vec<str>, Vec<str>) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        (bab_clone_str_vec(s.executed_tags), bab_clone_str_vec(s.seen_bridge_jars))
+    }
+}
+
+priv fn bab_test_assert_unknown_bridge_rejected(
+    base_rec: BenchAbReceipt,
+    arm_idx: u64,
+    mods: Vec<BenchAbEnvEntry>,
+    ws_empty: Vec<BenchAbEnvEntry>,
+    scratch: str,
+    tag: str,
+    local_mach: BenchAbMachine,
+    local_name: str,
+    local_scale: str,
+    tmp_root: str,
+    repo_empty: str,
+    bridge_v1: str,
+    clk_st: std.sync.Shared<std.sync.Mutex<BabFakeClockState>>,
+    err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let mut_rec: BenchAbReceipt = base_rec.clone()
+    mut_rec.arms[arm_idx].mods_sha256 = bab_clone_env_entries(mods)
+    let unk_p: str = pjoin(scratch, "unk-${tag}.partial.json")
+    let unk_out: str = pjoin(scratch, "unk-${tag}.json")
+    assert fs_write_text(unk_p, bab_format_receipt_json_with_worlds(mut_rec, ws_empty))
+    let o_u1: BenchAbOptions = match parse_bench_ab_args([
+        "--run", "--arms", "A,C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+        "--display-scale", local_scale.clone(), "--res", "1920x1080",
+        "--temp-root", tmp_root.clone(), "--bridge-jar", bridge_v1.clone(),
+        "--resume", unk_p.clone(), "--out", unk_out.clone(),
+    ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+    let o_u2: BenchAbOptions = match parse_bench_ab_args([
+        "--run", "--arms", "A,C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+        "--display-scale", local_scale.clone(), "--res", "1920x1080",
+        "--temp-root", tmp_root.clone(), "--resume", unk_p, "--out", unk_out.clone(),
+    ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+    let st_u: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, true], Vec.new<str>(), .None)
+    let rc_u1: i32 = provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_u) } {
+        bab_execute_run_with(o_u1, local_mach, [BenchAbArm.A, BenchAbArm.C], ["1920x1080"], unk_out)
+    }
+    let err_u1: str = bab_test_take(err_cap)
+    let rc_u2: i32 = provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_u) } {
+        bab_execute_run_with(o_u2, local_mach, [BenchAbArm.A, BenchAbArm.C], ["1920x1080"], unk_out)
+    }
+    let err_u2: str = bab_test_take(err_cap)
+    let (tu, _): (Vec<str>, Vec<str>) = bab_test_read_bridge_probe(st_u)
+    std.sync.Shared.release_mutex(move st_u)
+    assert rc_u1 == 2i32 && err_u1.contains("missing")
+    assert rc_u2 == 2i32 && err_u2.contains("missing")
+    assert tu.len() == 0u64 && !fs_exists(unk_out)
+}
+
+test "bench_ab_bridge_jar_relative_resolution_and_remote_preservation" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    let clk_st: std.sync.Shared<std.sync.Mutex<BabFakeClockState>> = std.sync.Shared.new_mutex<BabFakeClockState>(BabFakeClockState {
+        mono_ns: 10000000000u64, wall_ns: 1797897600000000000i64, slept_ms: Vec.new<i64>()
+    })
+    defer std.sync.Shared.release_mutex(move clk_st)
+
+    provide { BabCaptureBothStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let pid: str = "${sys.SysC.msys_pid()}"
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-rel-bridge-${pid}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+
+        let had_marrow: bool = fs_exists(".marrow")
+        let rel_dir: str = ".marrow/test-bab-rel-bridge-${pid}"
+        fs_remove_tree_quiet(rel_dir)
+        defer {
+            fs_remove_tree_quiet(rel_dir)
+            if !had_marrow && fs_exists(".marrow") && fs_list_dir(".marrow").len() == 0u64 {
+                fs_remove_tree_quiet(".marrow")
+            }
+        }
+
+        let fake_prism: str = pjoin(scratch, "prism")
+        let fake_repo: str = pjoin(scratch, "repo")
+        let fake_tmp: str = pjoin(scratch, "tmp")
+        let solo_dir: str = pjoin(scratch, "solo")
+        assert fs_mkdir_all(fake_prism)
+        assert fs_mkdir_all(fake_tmp)
+        assert fs_mkdir_all(solo_dir)
+        assert fs_mkdir_all(rel_dir)
+        assert fs_write_text(pjoin(fake_repo, "workspace.blood"), "Workspace { members: [] }\n")
+
+        let rel_custom: str = "${rel_dir}/custom.jar"
+        let rel_dot_custom: str = "./${rel_dir}/custom.jar"
+        let rel_sib: str = "${rel_dir}/${PRISM_BRIDGE_CORE_JAR}"
+        let rel_agent: str = "${rel_dir}/marrow-agent-core.jar"
+        let solo_agent: str = pjoin(solo_dir, "marrow-agent-core.jar")
+        assert !prism_is_abs_path(rel_custom)
+        assert fs_write_text(rel_custom, "PK-rel-custom")
+        assert fs_write_text(rel_sib, "PK-rel-sib")
+        assert fs_write_text(rel_agent, "PK-rel-agent")
+        assert fs_write_text(solo_agent, "PK-solo-agent")
+
+        let abs_custom: str = bab_strip_win_verbatim(resolve_abs_path(rel_custom))
+        let abs_sib: str = bab_strip_win_verbatim(resolve_abs_path(rel_sib))
+        let abs_agent: str = bab_strip_win_verbatim(resolve_abs_path(rel_agent))
+        assert prism_is_abs_path(abs_custom)
+        assert prism_is_abs_path(abs_sib)
+
+        let local_mach: BenchAbMachine = if is_macos() { BenchAbMachine.Air } else { BenchAbMachine.Blade }
+        let remote_os_mach: BenchAbMachine = if is_macos() { BenchAbMachine.Blade } else { BenchAbMachine.Air }
+        let local_host: str = bench_ab_machine_name(local_mach)
+
+        provide { BabTestEnv(fake_prism, "", fake_repo.clone(), local_host.clone()) } {
+            // Local relative --bridge-jar resolves to an absolute path before building JVM args.
+            let po_rel: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_rel.temp_root = .Some(fake_tmp.clone())
+            po_rel.agent_jar = .Some(solo_agent.clone())
+            po_rel.bridge_jar = .Some(rel_custom.clone())
+            match bench_ab_build_launch_plan(po_rel) {
+                .Ok(p) => assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == abs_custom,
+                .Err(_) => assert false,
+            }
+
+            // Dot-prefixed relative override also resolves to the canonical absolute path.
+            let po_dot: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_dot.temp_root = .Some(fake_tmp.clone())
+            po_dot.agent_jar = .Some(solo_agent.clone())
+            po_dot.bridge_jar = .Some(rel_dot_custom)
+            match bench_ab_build_launch_plan(po_dot) {
+                .Ok(p) => assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == abs_custom,
+                .Err(_) => assert false,
+            }
+
+            // Relative override matching default-named sibling beside absolute --agent-jar omits duplicate flag.
+            let po_sib_same: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_sib_same.temp_root = .Some(fake_tmp.clone())
+            po_sib_same.agent_jar = .Some(abs_agent.clone())
+            po_sib_same.bridge_jar = .Some(rel_sib.clone())
+            match bench_ab_build_launch_plan(po_sib_same) {
+                .Ok(p) => assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:").len() == 0u64,
+                .Err(_) => assert false,
+            }
+
+            // Relative override with non-default name beside absolute --agent-jar still appends absolute flag.
+            let po_ren: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_ren.temp_root = .Some(fake_tmp.clone())
+            po_ren.agent_jar = .Some(abs_agent)
+            po_ren.bridge_jar = .Some(rel_custom.clone())
+            match bench_ab_build_launch_plan(po_ren) {
+                .Ok(p) => assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == abs_custom,
+                .Err(_) => assert false,
+            }
+
+            // Sibling bridge discovered beside a relative --agent-jar resolves to an absolute path.
+            let po_rel_agent: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_rel_agent.temp_root = .Some(fake_tmp.clone())
+            po_rel_agent.agent_jar = .Some(rel_agent)
+            match bench_ab_build_launch_plan(po_rel_agent) {
+                .Ok(p) => assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == abs_sib,
+                .Err(_) => assert false,
+            }
+
+            // --dry-run --json emits the resolved absolute path rather than the relative string.
+            assert cmd_bench_ab([
+                "--dry-run", "--arm", "C", "--machine", local_host.clone(),
+                "--temp-root", fake_tmp.clone(), "--agent-jar", solo_agent.clone(),
+                "--bridge-jar", rel_custom.clone(), "--json",
+            ]) == 0i32
+            let dry_json: str = bab_test_take(out_cap)
+            let _ = bab_test_take(err_cap)
+            let abs_json_escaped: str = bab_replace_str(abs_custom, "\\", "\\\\")
+            assert dry_json.contains("-Xbootclasspath/a:${abs_json_escaped}")
+            assert !dry_json.contains("-Xbootclasspath/a:${rel_custom}")
+
+            // Empty bridge override still reports an empty-path error (not cwd directory).
+            let po_empty: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po_empty.temp_root = .Some(fake_tmp.clone())
+            po_empty.bridge_jar = .Some("")
+            match bench_ab_build_launch_plan(po_empty) {
+                .Err(e) => assert e.contains("empty") && !e.contains("directory"),
+                .Ok(_) => assert false,
+            }
+
+            // Cross-OS remote plan preserves relative override paths verbatim (missing or locally present).
+            let rem_rel_missing: str = "dist/remote-only-bridge.jar"
+            let po_rem1: BenchAbPlanOptions = bab_test_default_plan_opts(remote_os_mach, BenchAbArm.C)
+            po_rem1.bridge_jar = .Some(rem_rel_missing.clone())
+            match bench_ab_build_launch_plan(po_rem1) {
+                .Ok(p) => assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == rem_rel_missing,
+                .Err(_) => assert false,
+            }
+            let po_rem2: BenchAbPlanOptions = bab_test_default_plan_opts(remote_os_mach, BenchAbArm.C)
+            po_rem2.bridge_jar = .Some(rel_custom.clone())
+            match bench_ab_build_launch_plan(po_rem2) {
+                .Ok(p) => assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == rel_custom,
+                .Err(_) => assert false,
+            }
+
+            // Same-OS remote machine plan (blade -> adais without --prism) also preserves relative paths verbatim.
+            if is_win() {
+                let po_sameos1: BenchAbPlanOptions = bab_test_default_plan_opts(BenchAbMachine.Adais, BenchAbArm.C)
+                po_sameos1.bridge_jar = .Some(rem_rel_missing.clone())
+                match bench_ab_build_launch_plan(po_sameos1) {
+                    .Ok(p) => assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == rem_rel_missing,
+                    .Err(_) => assert false,
+                }
+                let po_sameos2: BenchAbPlanOptions = bab_test_default_plan_opts(BenchAbMachine.Adais, BenchAbArm.C)
+                po_sameos2.bridge_jar = .Some(rel_custom.clone())
+                match bench_ab_build_launch_plan(po_sameos2) {
+                    .Ok(p) => assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:") == rel_custom,
+                    .Err(_) => assert false,
+                }
+            }
+
+            // --run resolves relative --bridge-jar to an absolute path before dispatching trials.
+            let run_out: str = pjoin(scratch, "rel-run.json")
+            let run_opts: BenchAbOptions = match parse_bench_ab_args([
+                "--run", "--arms", "C", "--machine", local_host.clone(), "--runs", "1",
+                "--res", "1920x1080", "--temp-root", fake_tmp.clone(),
+                "--bridge-jar", rel_custom.clone(), "--out", run_out.clone(),
+            ]) {
+                .Ok(o) => move o,
+                .Err(_) => { assert false; return },
+            }
+            let pst: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true], Vec.new<str>(), .None)
+            defer std.sync.Shared.release_mutex(move pst)
+            let rc: i32 = provide { BabFakeClock(clk_st), BabBridgeProbeHooks(pst) } {
+                bab_execute_run_with(run_opts, local_mach, [BenchAbArm.C], ["1920x1080"], run_out)
+            }
+            assert rc == 0i32
+            let (tags, seen): (Vec<str>, Vec<str>) = bab_test_read_bridge_probe(pst)
+            assert tags.len() == 1u64 && seen.len() == 1u64 && seen[0u64] == abs_custom
+
+            // Even with a different same-OS --machine label, --run resolves relative --bridge-jar locally.
+            if is_win() {
+                let run_out2: str = pjoin(scratch, "rel-run-adais.json")
+                let run_opts2: BenchAbOptions = match parse_bench_ab_args([
+                    "--run", "--arms", "C", "--machine", "adais", "--runs", "1",
+                    "--res", "1920x1080", "--temp-root", fake_tmp,
+                    "--bridge-jar", rel_custom, "--out", run_out2.clone(),
+                ]) {
+                    .Ok(o) => move o,
+                    .Err(_) => { assert false; return },
+                }
+                let pst2: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true], Vec.new<str>(), .None)
+                defer std.sync.Shared.release_mutex(move pst2)
+                let rc2: i32 = provide { BabFakeClock(clk_st), BabBridgeProbeHooks(pst2) } {
+                    bab_execute_run_with(run_opts2, BenchAbMachine.Adais, [BenchAbArm.C], ["1920x1080"], run_out2)
+                }
+                assert rc2 == 0i32
+                let (_t2, s2): (Vec<str>, Vec<str>) = bab_test_read_bridge_probe(pst2)
+                assert s2.len() == 1u64 && s2[0u64] == abs_custom
+            }
+        }
+    }
+}
+
+test "bench_ab_resume_records_and_checks_bridge_digest" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    let clk_st: std.sync.Shared<std.sync.Mutex<BabFakeClockState>> = std.sync.Shared.new_mutex<BabFakeClockState>(BabFakeClockState {
+        mono_ns: 10000000000u64, wall_ns: 1797897600000000000i64, slept_ms: Vec.new<i64>()
+    })
+    defer std.sync.Shared.release_mutex(move clk_st)
+
+    provide { BabCaptureBothStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, sys.SysC } {
+        let pid: str = "${sys.SysC.msys_pid()}"
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-res-bridge-${pid}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+
+        let had_marrow: bool = fs_exists(".marrow")
+        let rel_dir: str = ".marrow/test-bab-res-bridge-${pid}"
+        fs_remove_tree_quiet(rel_dir)
+        defer {
+            fs_remove_tree_quiet(rel_dir)
+            if !had_marrow && fs_exists(".marrow") && fs_list_dir(".marrow").len() == 0u64 {
+                fs_remove_tree_quiet(".marrow")
+            }
+        }
+
+        let repo_empty: str = pjoin(scratch, "repo-empty")
+        let repo_bridge: str = pjoin(scratch, "repo-bridge")
+        let repo_bad_dir: str = pjoin(scratch, "repo-bad-dir")
+        let staged_a: str = pjoin(scratch, "staged-a")
+        let staged_b: str = pjoin(scratch, "staged-b")
+        let tmp_root: str = pjoin(scratch, "tmp")
+        assert fs_mkdir_all(repo_empty)
+        assert fs_mkdir_all(repo_bridge)
+        assert fs_mkdir_all(pjoin(repo_bad_dir, BENCH_AB_DEFAULT_BRIDGE_JAR_REL))
+        assert fs_mkdir_all(staged_a)
+        assert fs_mkdir_all(staged_b)
+        assert fs_mkdir_all(tmp_root)
+        assert fs_mkdir_all(rel_dir)
+
+        let bridge_v1: str = pjoin(scratch, "bridge-v1.jar")
+        let bridge_v1_copy: str = pjoin(scratch, "bridge-v1-copy.jar")
+        let bridge_v2: str = pjoin(scratch, "bridge-v2.jar")
+        let rel_v1: str = "${rel_dir}/rel-v1.jar"
+        let rel_v2: str = "${rel_dir}/rel-v2.jar"
+        let agent_a: str = pjoin(staged_a, "marrow-agent-core.jar")
+        let agent_b: str = pjoin(staged_b, "marrow-agent-core.jar")
+        assert fs_write_text(bridge_v1, "PK-bridge-payload-v1")
+        assert fs_write_text(bridge_v1_copy, "PK-bridge-payload-v1")
+        assert fs_write_text(bridge_v2, "PK-bridge-payload-v2")
+        assert fs_write_text(rel_v1, "PK-bridge-payload-v1")
+        assert fs_write_text(rel_v2, "PK-bridge-payload-v2")
+        assert fs_write_text(pjoin(repo_bridge, BENCH_AB_DEFAULT_BRIDGE_JAR_REL), "PK-bridge-payload-repo")
+        assert fs_write_text(agent_a, "PK-agent")
+        assert fs_write_text(agent_b, "PK-agent")
+        assert fs_write_text(pjoin(staged_a, PRISM_BRIDGE_CORE_JAR), "PK-bridge-sibling-a")
+        assert fs_write_text(pjoin(staged_b, PRISM_BRIDGE_CORE_JAR), "PK-bridge-sibling-b")
+
+        let sha_v1: str = match bab_sha256_file_hex(bridge_v1) {
+            .Ok(d) => move d,
+            .Err(_) => { assert false; return },
+        }
+        let sha_v2: str = match bab_sha256_file_hex(bridge_v2) {
+            .Ok(d) => move d,
+            .Err(_) => { assert false; return },
+        }
+        let sha_sib_a: str = match bab_sha256_file_hex(pjoin(staged_a, PRISM_BRIDGE_CORE_JAR)) {
+            .Ok(d) => move d,
+            .Err(_) => { assert false; return },
+        }
+        assert sha_v1 != sha_v2 && sha_v1 != sha_sib_a
+
+        let local_mach: BenchAbMachine = if is_win() { BenchAbMachine.Adais } else { BenchAbMachine.Air }
+        let local_name: str = bench_ab_machine_name(local_mach)
+        let local_scale: str = if is_win() { "1" } else { "2" }
+
+        // 1. Run 1 (A, C, 2 runs) with --bridge-jar bridge_v1 stops after trial 0 of A and C.
+        //    Partial checkpoint records bridge SHA-256 on Arm C and omits it on Arm A.
+        let out_v1: str = pjoin(scratch, "run-v1.json")
+        let part_v1: str = bench_ab_partial_receipt_path(out_v1)
+        let opts_r1: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--bridge-jar", bridge_v1.clone(), "--out", out_v1.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let st_r1: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, true, false], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_r1)
+        let rc_r1: i32 = provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_r1) } {
+            bab_execute_run_with(opts_r1, local_mach, [BenchAbArm.A, BenchAbArm.C], ["1920x1080"], out_v1)
+        }
+        assert rc_r1 == 1i32
+        assert fs_exists(part_v1)
+        let part_v1_raw: str = fs_read_text(part_v1) ?? ""
+        assert validate_bench_receipt(part_v1_raw).len() == 0u64
+        let part_rec: BenchAbReceipt = match bab_parse_receipt_for_summary(part_v1_raw) {
+            .Ok(r) => move r,
+            .Err(_) => { assert false; return },
+        }
+        let ai0: u64 = match bab_test_find_arm_idx(part_rec, BenchAbArm.A) { .Some(i) => i, .None => { assert false; return } }
+        let ci0: u64 = match bab_test_find_arm_idx(part_rec, BenchAbArm.C) { .Some(i) => i, .None => { assert false; return } }
+        assert bab_env_get(part_rec.arms[ai0].mods_sha256, BENCH_AB_BRIDGE_DIGEST_KEY) is .None
+        assert bab_env_get(part_rec.arms[ci0].mods_sha256, BENCH_AB_BRIDGE_DIGEST_KEY) == .Some(sha_v1.clone())
+        let _ = bab_test_take(out_cap)
+        let _ = bab_test_take(err_cap)
+
+        // 2. Resuming with bridge_v2 exits 2 with zero executed trials and leaves partial intact.
+        let opts_v2: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--bridge-jar", bridge_v2.clone(),
+            "--resume", part_v1.clone(), "--out", out_v1.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let st_v2: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, true], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_v2)
+        let rc_v2: i32 = provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_v2) } {
+            bab_execute_run_with(opts_v2, local_mach, [BenchAbArm.A, BenchAbArm.C], ["1920x1080"], out_v1)
+        }
+        assert rc_v2 == 2i32
+        let err_v2: str = bab_test_take(err_cap)
+        assert err_v2.contains(BENCH_AB_BRIDGE_DIGEST_KEY) && err_v2.contains("mismatch")
+        let (tv2, _): (Vec<str>, Vec<str>) = bab_test_read_bridge_probe(st_v2)
+        assert tv2.len() == 0u64
+        assert !fs_exists(out_v1) && fs_exists(part_v1)
+
+        // 3. Resuming without --bridge-jar (absent or different repo fallback) and with relative bridge v2 all exit 2.
+        let opts_no_bj: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--resume", part_v1.clone(), "--out", out_v1.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let st_nb: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, true], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_nb)
+        let rc_nb_empty: i32 = provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_nb) } {
+            bab_execute_run_with(opts_no_bj, local_mach, [BenchAbArm.A, BenchAbArm.C], ["1920x1080"], out_v1)
+        }
+        assert rc_nb_empty == 2i32
+        assert bab_test_take(err_cap).contains(BENCH_AB_BRIDGE_DIGEST_KEY)
+
+        let part_v1_rb: str = pjoin(scratch, "run-v1-rb.partial.json")
+        let ws_rb: Vec<BenchAbEnvEntry> = provide { BabTestEnv("", "", repo_bridge.clone(), local_name.clone()) } {
+            match bab_resolve_expected_world_sources(bench_ab_machine_profile(local_mach), [BenchAbArm.A, BenchAbArm.C], .None) {
+                .Ok(ws) => move ws,
+                .Err(_) => { assert false; return },
+            }
+        }
+        assert fs_write_text(part_v1_rb, bab_format_receipt_json_with_worlds(part_rec.clone(), ws_rb))
+        let opts_no_bj_rb: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--resume", part_v1_rb, "--out", out_v1.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let rc_nb_repo: i32 = provide { BabTestEnv("", "", repo_bridge.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_nb) } {
+            bab_execute_run_with(opts_no_bj_rb, local_mach, [BenchAbArm.A, BenchAbArm.C], ["1920x1080"], out_v1)
+        }
+        assert rc_nb_repo == 2i32
+        assert bab_test_take(err_cap).contains("mismatch")
+
+        let opts_rv2: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--bridge-jar", rel_v2,
+            "--resume", part_v1.clone(), "--out", out_v1.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let rc_rv2: i32 = provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_nb) } {
+            bab_execute_run_with(opts_rv2, local_mach, [BenchAbArm.A, BenchAbArm.C], ["1920x1080"], out_v1)
+        }
+        assert rc_rv2 == 2i32
+        let (tnb, _): (Vec<str>, Vec<str>) = bab_test_read_bridge_probe(st_nb)
+        assert tnb.len() == 0u64
+
+        // 4. Resuming with identical bytes at a different path (and uppercase digest in checkpoint) runs only trial 1.
+        let part_v1_up: str = pjoin(scratch, "run-v1-upper.partial.json")
+        assert fs_write_text(part_v1_up, bab_replace_str(part_v1_raw, sha_v1, bab_upper(sha_v1)))
+        let out_copy: str = pjoin(scratch, "run-copy.json")
+        let opts_copy: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--bridge-jar", bridge_v1_copy,
+            "--resume", part_v1_up, "--out", out_copy.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let st_copy: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, true], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_copy)
+        let rc_copy: i32 = provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_copy) } {
+            bab_execute_run_with(opts_copy, local_mach, [BenchAbArm.A, BenchAbArm.C], ["1920x1080"], out_copy)
+        }
+        assert rc_copy == 0i32
+        let (tcopy, _): (Vec<str>, Vec<str>) = bab_test_read_bridge_probe(st_copy)
+        assert tcopy.len() == 2u64 && tcopy[0u64] == "t1-A-1920x1080" && tcopy[1u64] == "t1-C-1920x1080"
+        let fin_copy: str = fs_read_text(out_copy) ?? ""
+        assert fin_copy.contains("\"status\": \"complete\"")
+        assert fin_copy.contains("\"${BENCH_AB_BRIDGE_DIGEST_KEY}\": \"${sha_v1}\"")
+
+        // Relative --bridge-jar pointing to identical bytes also resumes cleanly.
+        let out_rv1: str = pjoin(scratch, "run-rv1.json")
+        let opts_rv1: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--bridge-jar", rel_v1,
+            "--resume", part_v1.clone(), "--out", out_rv1.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let st_rv1: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, true], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_rv1)
+        let rc_rv1: i32 = provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_rv1) } {
+            bab_execute_run_with(opts_rv1, local_mach, [BenchAbArm.A, BenchAbArm.C], ["1920x1080"], out_rv1)
+        }
+        assert rc_rv1 == 0i32
+        let (trv1, _): (Vec<str>, Vec<str>) = bab_test_read_bridge_probe(st_rv1)
+        assert trv1.len() == 2u64
+
+        // 5. Missing, empty, or whitespace bridge digest is rejected with exit 2 (with or without --bridge-jar).
+        let ws_empty: Vec<BenchAbEnvEntry> = provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()) } {
+            match bab_resolve_expected_world_sources(bench_ab_machine_profile(local_mach), [BenchAbArm.A, BenchAbArm.C], .None) {
+                .Ok(ws) => move ws,
+                .Err(_) => { assert false; return },
+            }
+        }
+        let unk_omitted: Vec<BenchAbEnvEntry> = [
+            BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE },
+        ]
+        let unk_empty: Vec<BenchAbEnvEntry> = [
+            BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE },
+            BenchAbEnvEntry { key: BENCH_AB_BRIDGE_DIGEST_KEY, value: "" },
+        ]
+        let unk_ws: Vec<BenchAbEnvEntry> = [
+            BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE },
+            BenchAbEnvEntry { key: BENCH_AB_BRIDGE_DIGEST_KEY, value: "   " },
+        ]
+        bab_test_assert_unknown_bridge_rejected(part_rec, ci0, unk_omitted, ws_empty, scratch, "0", local_mach, local_name, local_scale, tmp_root, repo_empty, bridge_v1, clk_st, err_cap)
+        bab_test_assert_unknown_bridge_rejected(part_rec, ci0, unk_empty, ws_empty, scratch, "1", local_mach, local_name, local_scale, tmp_root, repo_empty, bridge_v1, clk_st, err_cap)
+        bab_test_assert_unknown_bridge_rejected(part_rec, ci0, unk_ws, ws_empty, scratch, "2", local_mach, local_name, local_scale, tmp_root, repo_empty, bridge_v1, clk_st, err_cap)
+
+        // 6. Checkpoint recorded without an external bridge ("none") rejects --bridge-jar and accepts "none".
+        let out_none: str = pjoin(scratch, "run-none.json")
+        let part_none: str = bench_ab_partial_receipt_path(out_none)
+        let o_n1: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--out", out_none.clone(),
+        ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+        let st_n1: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, false], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_n1)
+        assert provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_n1) } {
+            bab_execute_run_with(o_n1, local_mach, [BenchAbArm.C], ["1920x1080"], out_none)
+        } == 1i32
+        assert (fs_read_text(part_none) ?? "").contains("\"${BENCH_AB_BRIDGE_DIGEST_KEY}\": \"none\"")
+        let o_n_bad: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--bridge-jar", bridge_v1.clone(),
+            "--resume", part_none.clone(), "--out", out_none.clone(),
+        ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+        let st_nbad: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_nbad)
+        assert provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_nbad) } {
+            bab_execute_run_with(o_n_bad, local_mach, [BenchAbArm.C], ["1920x1080"], out_none)
+        } == 2i32
+        let (tnbad, _): (Vec<str>, Vec<str>) = bab_test_read_bridge_probe(st_nbad)
+        assert tnbad.len() == 0u64
+
+        // 7. Sibling bridge change via --agent-jar is rejected on resume.
+        let out_sib: str = pjoin(scratch, "run-sib.json")
+        let part_sib: str = bench_ab_partial_receipt_path(out_sib)
+        let o_sa: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--agent-jar", agent_a, "--out", out_sib.clone(),
+        ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+        let st_sa: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, false], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_sa)
+        assert provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_sa) } {
+            bab_execute_run_with(o_sa, local_mach, [BenchAbArm.C], ["1920x1080"], out_sib)
+        } == 1i32
+        assert (fs_read_text(part_sib) ?? "").contains("\"${BENCH_AB_BRIDGE_DIGEST_KEY}\": \"${sha_sib_a}\"")
+        let o_sb: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--agent-jar", agent_b,
+            "--resume", part_sib, "--out", out_sib.clone(),
+        ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+        let st_sb: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_sb)
+        assert provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_sb) } {
+            bab_execute_run_with(o_sb, local_mach, [BenchAbArm.C], ["1920x1080"], out_sib)
+        } == 2i32
+
+        // 8. Cell with zero retained ok trials can resume with a new bridge and runs fresh.
+        let out_err0: str = pjoin(scratch, "run-err0.json")
+        let part_err0: str = bench_ab_partial_receipt_path(out_err0)
+        let o_e0: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--bridge-jar", bridge_v1.clone(), "--out", out_err0.clone(),
+        ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+        let st_e0: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, false], Vec.new<str>(), .Some("t0-C-1920x1080"))
+        defer std.sync.Shared.release_mutex(move st_e0)
+        assert provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_e0) } {
+            bab_execute_run_with(o_e0, local_mach, [BenchAbArm.C], ["1920x1080"], out_err0)
+        } == 1i32
+        let o_e1: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--bridge-jar", bridge_v2.clone(),
+            "--resume", part_err0, "--out", out_err0.clone(),
+        ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+        let st_e1: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, true], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_e1)
+        assert provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_e1) } {
+            bab_execute_run_with(o_e1, local_mach, [BenchAbArm.C], ["1920x1080"], out_err0)
+        } == 0i32
+        let (te1, _): (Vec<str>, Vec<str>) = bab_test_read_bridge_probe(st_e1)
+        assert te1.len() == 2u64
+        assert (fs_read_text(out_err0) ?? "").contains("\"${BENCH_AB_BRIDGE_DIGEST_KEY}\": \"${sha_v2}\"")
+
+        // 9. Mid-run bridge digest drift aborts with exit 1 without relabeling trial 0.
+        let out_md: str = pjoin(scratch, "run-mid-drift.json")
+        let part_md: str = bench_ab_partial_receipt_path(out_md)
+        let o_md: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--bridge-jar", bridge_v1.clone(), "--out", out_md.clone(),
+        ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+        let st_md: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, true], [sha_v1.clone(), sha_v2.clone()], .None)
+        defer std.sync.Shared.release_mutex(move st_md)
+        assert provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_md) } {
+            bab_execute_run_with(o_md, local_mach, [BenchAbArm.C], ["1920x1080"], out_md)
+        } == 1i32
+        assert !fs_exists(out_md)
+        let md_raw: str = fs_read_text(part_md) ?? ""
+        assert md_raw.contains(sha_v1) && !md_raw.contains(sha_v2)
+
+        // Direct merge guard and live trial preflight catch bridge drift and missing digests.
+        let mb1: Vec<BenchAbEnvEntry> = [
+            BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE },
+            BenchAbEnvEntry { key: BENCH_AB_BRIDGE_DIGEST_KEY, value: sha_v1.clone() },
+        ]
+        let mb2: Vec<BenchAbEnvEntry> = [
+            BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE },
+            BenchAbEnvEntry { key: BENCH_AB_BRIDGE_DIGEST_KEY, value: sha_v2.clone() },
+        ]
+        let mb_only_clot: Vec<BenchAbEnvEntry> = [
+            BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE },
+        ]
+        assert bab_merge_cell_mods_sha256_with_bridge(BenchAbArm.C, .Some(BENCH_AB_CLOT_NONE), .Some(bab_upper(sha_v1)), mb1, true, true, mb1) is .Ok(_)
+        assert bab_merge_cell_mods_sha256_with_bridge(BenchAbArm.C, .Some(BENCH_AB_CLOT_NONE), .Some(sha_v1.clone()), mb1, true, true, mb2) is .Err(_)
+        assert bab_merge_cell_mods_sha256_with_bridge(BenchAbArm.C, .Some(BENCH_AB_CLOT_NONE), .None, mb1, true, true, mb2) is .Err(_)
+        assert bab_merge_cell_mods_sha256_with_bridge(BenchAbArm.C, .Some(BENCH_AB_CLOT_NONE), .None, mb1, true, true, mb_only_clot) is .Err(_)
+        match bab_merge_cell_mods_sha256_with_bridge(BenchAbArm.C, .Some(BENCH_AB_CLOT_NONE), .Some(sha_v1.clone()), mb1, true, false, mb2) {
+            .Ok(kept) => assert bab_env_get(kept, BENCH_AB_BRIDGE_DIGEST_KEY) == .Some(sha_v1.clone()),
+            .Err(_) => assert false,
+        }
+
+        // Live trial preflight rejects a bridge JAR whose bytes differ from pinned_bridge before spawning Java.
+        let fake_prism_t: str = pjoin(scratch, "prism-t")
+        let fake_world_t: str = pjoin(scratch, "world-t")
+        let fake_java_t: str = pjoin(scratch, "java-t")
+        let fake_dll_t: str = pjoin(scratch, "marrow-t.dll")
+        let fake_agent_t: str = pjoin(scratch, "agent-t.jar")
+        assert fs_mkdir_all(fake_prism_t)
+        assert fs_write_text(pjoin(fake_world_t, "level.dat"), "stub")
+        assert fs_write_text(fake_java_t, "stub")
+        assert fs_write_text(fake_dll_t, "stub")
+        assert fs_write_text(fake_agent_t, "stub")
+        let o_live: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", local_name.clone(), "--runs", "1",
+            "--prism", fake_prism_t, "--temp-root", tmp_root.clone(), "--world", fake_world_t,
+            "--java", fake_java_t, "--agent-jar", fake_agent_t, "--dll", fake_dll_t,
+            "--bridge-jar", bridge_v1.clone(), "--out", pjoin(scratch, "live.json"),
+        ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+        let sched_c1: Vec<BenchAbScheduleItem> = match bench_ab_build_schedule([BenchAbArm.C], ["1920x1080"], 1u32, .None) {
+            .Ok(s) => move s,
+            .Err(_) => { assert false; return },
+        }
+        let idle_ok: BenchAbIdleSample = BenchAbIdleSample {
+            sample_ms: 50u64, cpu_busy_pct: 1.0f64, max_cpu_pct: 10.0f64,
+            ram_total_mb: 16384.0f64, ram_used_mb: 4096.0f64, ram_free_mb: 12288.0f64, ram_used_pct: 25.0f64,
+            gpu_util_pct: .None, gpu_temp_c: .None, gpu_clock_mhz: .None, max_gpu_pct: 5.0f64,
+            thermal_pressure: .Some("Nominal"), conflicting_processes: Vec.new<str>(), ignored_processes: Vec.new<str>(), warnings: Vec.new<str>(), ok: true,
+        }
+        let ref_pngs: Vec<BenchAbEnvEntry> = Vec.new<BenchAbEnvEntry>()
+        let live_out: BabTrialOutcome = provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), std.sys.SystemClock } {
+            bab_run_single_trial_pinned(sched_c1[0u64], o_live, local_mach, "t-run", mut ref_pngs, pjoin(tmp_root, "v"), idle_ok, .None, .Some(BENCH_AB_CLOT_NONE), .Some(sha_v2.clone()))
+        }
+        assert live_out.trial.status == "error"
+        match live_out.trial.error {
+            .Some(e) => assert e.contains(BENCH_AB_BRIDGE_DIGEST_KEY) && e.contains("mismatch"),
+            .None => assert false,
+        }
+
+        // 10. Non-Marrow arms do not record or reject bridge digests; directory fallback fails clearly.
+        let out_a: str = pjoin(scratch, "run-a.json")
+        let part_a: str = bench_ab_partial_receipt_path(out_a)
+        let o_a1: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale.clone(), "--res", "1920x1080",
+            "--temp-root", tmp_root.clone(), "--bridge-jar", bridge_v1, "--out", out_a.clone(),
+        ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+        let st_a1: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true, false], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_a1)
+        assert provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_a1) } {
+            bab_execute_run_with(o_a1, local_mach, [BenchAbArm.A], ["1920x1080"], out_a)
+        } == 1i32
+        assert !(fs_read_text(part_a) ?? "").contains(BENCH_AB_BRIDGE_DIGEST_KEY)
+        let o_a2: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A", "--machine", local_name.clone(), "--runs", "2", "--rd", "12",
+            "--display-scale", local_scale, "--res", "1920x1080",
+            "--temp-root", tmp_root, "--bridge-jar", bridge_v2,
+            "--resume", part_a, "--out", out_a.clone(),
+        ]) { .Ok(o) => move o, .Err(_) => { assert false; return } }
+        let st_a2: std.sync.Shared<std.sync.Mutex<BabBridgeProbeState>> = bab_test_make_bridge_probe([true], Vec.new<str>(), .None)
+        defer std.sync.Shared.release_mutex(move st_a2)
+        assert provide { BabTestEnv("", "", repo_empty.clone(), local_name.clone()), BabFakeClock(clk_st), BabBridgeProbeHooks(st_a2) } {
+            bab_execute_run_with(o_a2, local_mach, [BenchAbArm.A], ["1920x1080"], out_a)
+        } == 0i32
+
+        provide { BabTestEnv("", "", repo_bad_dir, local_name) } {
+            let prof: BenchAbMachineProfile = bench_ab_machine_profile(local_mach)
+            let o_def: BenchAbOptions = match parse_bench_ab_args(["--run", "--arms", "C", "--out", "x.json"]) {
+                .Ok(o) => move o,
+                .Err(_) => { assert false; return },
+            }
+            assert bab_resolve_expected_marrow_bridge_state(prof, [BenchAbArm.A], o_def) == .Ok(.None)
+            match bab_resolve_expected_marrow_bridge_state(prof, [BenchAbArm.C], o_def) {
+                .Err(e) => assert e.contains("directory"),
+                .Ok(_) => assert false,
+            }
+        }
+
+        // 11. Multi-cell Marrow check rejects if any retained Marrow cell differs or lacks a digest.
+        let cell_ok: BenchAbArmEntry = part_rec.arms[ci0].clone()
+        let cell_empty: BenchAbArmEntry = part_rec.arms[ci0].clone()
+        cell_empty.trials = Vec.new<BenchAbTrialRecord>()
+        cell_empty.mods_sha256 = Vec.new<BenchAbEnvEntry>()
+        let cell_bad: BenchAbArmEntry = part_rec.arms[ci0].clone()
+        cell_bad.requested_res = "2560x1440"
+        cell_bad.mods_sha256 = [BenchAbEnvEntry { key: BENCH_AB_BRIDGE_DIGEST_KEY, value: sha_v2 }]
+        assert bab_check_resume_marrow_bridge([cell_ok.clone(), cell_empty], .Some(sha_v1.clone())) is .Ok(())
+        assert bab_check_resume_marrow_bridge([cell_ok.clone(), cell_bad], .Some(sha_v1.clone())) is .Err(_)
+        assert bab_check_resume_marrow_bridge([cell_ok], .None) is .Err(_)
     }
 }
