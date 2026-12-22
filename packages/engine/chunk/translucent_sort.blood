@@ -1,0 +1,247 @@
+namespace chunk
+
+// Sodium/Angelica-style translucent-quad index-only camera-sector sorting.
+//
+// Translucent quads in a 16x16x16 section keep their vertex buffer untouched across
+// frames. When the camera moves into a different quantized section-local sector
+// (clamped to `[-1, 16]` per axis so distant movement stays stable), only the `u32`
+// EBO triangle indices are re-sorted back-to-front using exact `f64` squared distance
+// with zero heap allocations.
+
+/// Minimum clamped quantized sector coordinate per axis (camera `< 0` in section space).
+pub const SORT_SECTOR_MIN: i32 = -1i32
+
+/// Maximum clamped quantized sector coordinate per axis (camera `>= 16` in section space).
+pub const SORT_SECTOR_MAX: i32 = 16i32
+
+/// Number of triangle indices emitted per translucent quad (`[0, 1, 2, 2, 3, 0]`).
+pub const TRANSLUCENT_QUAD_INDICES: u64 = 6u64
+
+priv const TS_INSERTION_THRESHOLD: u64 = 32u64
+priv const TS_INDICES_PER_QUAD: u64 = 6u64
+priv const TS_SECTION_EXTENT_F64: f64 = 16.0f64
+priv const TS_KEY_NAN: u64 = 0u64
+priv const TS_KEY_ZERO: u64 = 1u64
+priv const TS_KEY_INF: u64 = 0x7FF0_0000_0000_0001u64
+priv const TS_MAX_QUADS: u64 = 0xFFFF_FFFFu64
+
+/// Translucent quad center relative to a section origin and its first VBO vertex index.
+///
+/// Each quad owns four consecutive vertices `[base_vert, base_vert + 3]` and expands
+/// into six triangle indices `[0, 1, 2, 2, 3, 0] + base_vert`.
+@repr(C)
+@derive(Copy)
+pub struct TranslucentQuad {
+    /// Quad center X coordinate relative to the section origin.
+    pub cx: f32,
+    /// Quad center Y coordinate relative to the section origin.
+    pub cy: f32,
+    /// Quad center Z coordinate relative to the section origin.
+    pub cz: f32,
+    /// Index of the first of the quad's four vertices (must satisfy `base_vert <= std.u32.MAX - 3`).
+    pub base_vert: u32,
+}
+
+/// Quantized camera sector in section-local coordinates, clamped to `[-1, 16]` per axis.
+///
+/// Interior block cells map to `0..=15`. Positions `< 0` clamp to `-1` and positions
+/// `>= 16` clamp to `16`, keeping distant outside-section traversal free of re-sorts.
+@derive(Copy, Eq)
+pub struct SortSectorKey {
+    /// Quantized section-local camera X coordinate in `[-1, 16]`.
+    pub qx: i32,
+    /// Quantized section-local camera Y coordinate in `[-1, 16]`.
+    pub qy: i32,
+    /// Quantized section-local camera Z coordinate in `[-1, 16]`.
+    pub qz: i32,
+}
+
+priv fn ts_quantize_axis(v: f64) -> i32 {
+    if std.f64.is_nan(v) {
+        return 0i32
+    }
+    if v < 0.0f64 {
+        return SORT_SECTOR_MIN
+    }
+    if v >= TS_SECTION_EXTENT_F64 {
+        return SORT_SECTOR_MAX
+    }
+    let q: i32 = std.f64.floor(v).to_i32()
+    std.num.clamp<i32>(q, 0i32, 15i32)
+}
+
+/// Maps a non-negative `f64` squared distance into a strictly order-preserving `u64` key.
+///
+/// Ordering: `NaN (0) < +0.0/-0.0 (1) < finite (bits + 1) < +Inf (0x7FF0_0000_0000_0001)`.
+priv fn ts_dist_sq_key(dx: f64, dy: f64, dz: f64) -> u64 {
+    let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(dist_sq) {
+        if std.f64.is_nan(dist_sq) {
+            return TS_KEY_NAN
+        }
+        return TS_KEY_INF
+    }
+    if dist_sq <= 0.0f64 {
+        return TS_KEY_ZERO
+    }
+    std.f64.to_bits(dist_sq) + 1u64
+}
+
+/// Returns `true` when entry `(ka, oa)` must appear earlier than `(kb, ob)` in descending order.
+/// Ties break by ascending original quad index for deterministic, stable output.
+priv fn ts_comes_before(ka: u64, oa: u32, kb: u64, ob: u32) -> bool {
+    if ka != kb {
+        return ka > kb
+    }
+    oa < ob
+}
+
+priv fn ts_insertion_sort(mut keys: [u64], mut ord: [u32], n: u64) {
+    let i: u64 = 1u64
+    while i < n {
+        let k: u64 = keys[i]
+        let o: u32 = ord[i]
+        let j: u64 = i
+        while j > 0u64 && ts_comes_before(k, o, keys[j - 1u64], ord[j - 1u64]) {
+            keys[j] = keys[j - 1u64]
+            ord[j] = ord[j - 1u64]
+            j -= 1u64
+        }
+        keys[j] = k
+        ord[j] = o
+        i += 1u64
+    }
+}
+
+priv fn ts_sift_down(mut keys: [u64], mut ord: [u32], start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let child: u64 = root * 2u64 + 1u64
+        if child >= end {
+            return
+        }
+        let swap_i: u64 = root
+        if ts_comes_before(keys[swap_i], ord[swap_i], keys[child], ord[child]) {
+            swap_i = child
+        }
+        let right: u64 = child + 1u64
+        if right < end && ts_comes_before(keys[swap_i], ord[swap_i], keys[right], ord[right]) {
+            swap_i = right
+        }
+        if swap_i == root {
+            return
+        }
+        let tk: u64 = keys[root]
+        keys[root] = keys[swap_i]
+        keys[swap_i] = tk
+        let to: u32 = ord[root]
+        ord[root] = ord[swap_i]
+        ord[swap_i] = to
+        root = swap_i
+    }
+}
+
+priv fn ts_heapsort(mut keys: [u64], mut ord: [u32], n: u64) {
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        ts_sift_down(mut keys, mut ord, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tk: u64 = keys[0u64]
+        keys[0u64] = keys[end]
+        keys[end] = tk
+        let to: u32 = ord[0u64]
+        ord[0u64] = ord[end]
+        ord[end] = to
+        ts_sift_down(mut keys, mut ord, 0u64, end)
+    }
+}
+
+/// Computes the quantized `SortSectorKey` for camera coordinates relative to a section origin.
+///
+/// Values in `[0, 16)` map to `0..=15`, values `< 0` clamp to `-1`, values `>= 16` clamp
+/// to `16`, and `NaN` maps deterministically to `0` without trapping.
+pub fn sort_sector_key(rel_cam_x: f64, rel_cam_y: f64, rel_cam_z: f64) -> SortSectorKey {
+    SortSectorKey {
+        qx: ts_quantize_axis(rel_cam_x),
+        qy: ts_quantize_axis(rel_cam_y),
+        qz: ts_quantize_axis(rel_cam_z),
+    }
+}
+
+/// Returns `true` when a section's translucent triangle indices should be re-sorted.
+///
+/// Always returns `true` when `has_sorted` is `false`. Returns `false` when the camera
+/// stays in the same quantized sector as `prev` (including pure camera rotation).
+pub fn translucent_needs_resort(
+    prev: SortSectorKey,
+    rel_cam_x: f64,
+    rel_cam_y: f64,
+    rel_cam_z: f64,
+    has_sorted: bool,
+) -> bool {
+    if !has_sorted {
+        return true
+    }
+    sort_sector_key(rel_cam_x, rel_cam_y, rel_cam_z) != prev
+}
+
+/// Sorts translucent quads back-to-front by exact `f64` squared distance and writes their
+/// `u32` triangle indices into `out_indices` without allocating.
+///
+/// Each sorted quad emits `[0, 1, 2, 2, 3, 0] + base_vert`. Non-finite squared distances
+/// are handled without trapping: `+Inf` sorts before all finite quads and `NaN` sorts
+/// after all finite quads. Equal distances preserve their original input order.
+///
+/// Returns `quads.len() * 6` on success. Returns `0` without modifying buffers when
+/// `quads` is empty, `quads.len() > std.u32.MAX`, `scratch_keys.len() < quads.len()`,
+/// `scratch_ord.len() < quads.len()`, or `out_indices.len() < quads.len() * 6`.
+pub fn sort_translucent_indices(
+    quads: [TranslucentQuad],
+    rel_cam_x: f64,
+    rel_cam_y: f64,
+    rel_cam_z: f64,
+    mut scratch_keys: [u64],
+    mut scratch_ord: [u32],
+    mut out_indices: [u32],
+) -> u64 {
+    let n: u64 = quads.len()
+    if n == 0u64 || n > TS_MAX_QUADS || scratch_keys.len() < n || scratch_ord.len() < n
+        || out_indices.len() / TS_INDICES_PER_QUAD < n
+    {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let q: TranslucentQuad = quads[i]
+        let dx: f64 = q.cx.to_f64() - rel_cam_x
+        let dy: f64 = q.cy.to_f64() - rel_cam_y
+        let dz: f64 = q.cz.to_f64() - rel_cam_z
+        scratch_keys[i] = ts_dist_sq_key(dx, dy, dz)
+        scratch_ord[i] = i.to_u32()
+        i += 1u64
+    }
+    if n > 1u64 {
+        if n <= TS_INSERTION_THRESHOLD {
+            ts_insertion_sort(mut scratch_keys, mut scratch_ord, n)
+        } else {
+            ts_heapsort(mut scratch_keys, mut scratch_ord, n)
+        }
+    }
+    let wi: u64 = 0u64
+    while wi < n {
+        let bv: u32 = quads[scratch_ord[wi].to_u64()].base_vert
+        let dst: u64 = wi * TS_INDICES_PER_QUAD
+        out_indices[dst] = bv
+        out_indices[dst + 1u64] = bv + 1u32
+        out_indices[dst + 2u64] = bv + 2u32
+        out_indices[dst + 3u64] = bv + 2u32
+        out_indices[dst + 4u64] = bv + 3u32
+        out_indices[dst + 5u64] = bv
+        wi += 1u64
+    }
+    n * TS_INDICES_PER_QUAD
+}

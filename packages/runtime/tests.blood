@@ -1561,6 +1561,13 @@ priv fn test_verify_multi_slot_clot_singleton(base_dir: str) needs {
     assert test_str_query(wire.QUERY_CLASS_PATCH, std.hash.xxh64("com/example/Extra", 0u64)) == "DEADBEEF"
     assert test_str_query(wire.QUERY_CLOT_SECTION, pack.SECT_RECIPE_GRAPH) == "MRCP-DATA"
     assert rt_query(wire.QUERY_CLOT_SECTION, pack.SECT_MODELS_PACK, 0u64, 0u64) == mmdl.len().to_i64()
+    // QUERY_CLOT_SECTION(SECT_CONTENT_DEFS) merges MCNT across slots 0..15 when >= 2 slots contain it.
+    let merged_mcnt: Vec<u8> = test_bytes_query(wire.QUERY_CLOT_SECTION, pack.SECT_CONTENT_DEFS)
+    assert merged_mcnt.len() > 0u64
+    assert content.ContentPackView.open(merged_mcnt.view_of()) is .Ok { .. }
+    assert content.count_of(merged_mcnt.view_of(), content.TBL_BLOCK) == 2u32
+    assert content.find_block(merged_mcnt.view_of(), content.id_hash("demo", "ruby_ore")) is .Some(_)
+    assert content.find_block(merged_mcnt.view_of(), sap_hash) is .Some(_)
     let qbuf: Vec<u8> = test_bytes_query(wire.QUERY_MODEL_QUADS, mkey)
     assert qbuf.len() == 32u64 && qbuf[0u64] == 0x5Au8
 
@@ -3280,4 +3287,510 @@ test "logical_gui_viewport_hex_decode_and_laserio_demo_slots" {
     assert node.holder_slots[1u64].amount == 2i64
     assert node.holder_slots[2u64].item_key == laserio.ITEM_FILTER_BASIC.to_u64()
     assert node.holder_slots[2u64].amount == 1i64
+}
+
+priv fn test_fill_tile_rgba(
+    mut pixels: Vec<u8>,
+    atlas_w: u64,
+    tx: u64,
+    ty: u64,
+    tw: u64,
+    th: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let dy: u64 = 0u64
+    while dy < th {
+        let dx: u64 = 0u64
+        while dx < tw {
+            let off: u64 = ((ty + dy) * atlas_w + (tx + dx)) * 4u64
+            pixels[off] = r
+            pixels[off + 1u64] = g
+            pixels[off + 2u64] = b
+            pixels[off + 3u64] = a
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+}
+
+priv fn test_push_atlas_sprite_json(
+    mut out: std.bytes.Bytes,
+    mut first: bool,
+    page: u64,
+    path: str,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+) {
+    if !first {
+        out.push_byte(',')
+    }
+    first = false
+    out.push_str("{\"page\":")
+    out.push_u64(page)
+    out.push_str(",\"path\":\"")
+    out.push_str(path)
+    out.push_str("\",\"x\":")
+    out.push_u64(x)
+    out.push_str(",\"y\":")
+    out.push_u64(y)
+    out.push_str(",\"w\":")
+    out.push_u64(w)
+    out.push_str(",\"h\":")
+    out.push_u64(h)
+    out.push_byte('}')
+}
+
+priv fn test_sprite_registered(mut ctx: ui.UiContext, path: str) -> bool {
+    ui.draw_sprite_subrect(
+        mut ctx,
+        content.id_hash_full(path),
+        0.0f32, 0.0f32, 16.0f32, 16.0f32,
+        marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32),
+        0xFFFFFFFFu32,
+    )
+}
+
+test "atlas_manifest_slicing_bounds_and_laserio_preload" {
+    // 1. Direct slice bounds, pixel accuracy, and u32 overflow guards.
+    let small_px: Vec<u8> = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0u8)
+    let py: u64 = 0u64
+    while py < 4u64 {
+        let px: u64 = 0u64
+        while px < 4u64 {
+            let off: u64 = (py * 4u64 + px) * 4u64
+            small_px[off] = (px * 10u64).to_u8()
+            small_px[off + 1u64] = (py * 20u64).to_u8()
+            small_px[off + 2u64] = (px + py).to_u8()
+            small_px[off + 3u64] = 255u8
+            px += 1u64
+        }
+        py += 1u64
+    }
+    let small_img: image.RgbaImage = image.RgbaImage { width: 4u32, height: 4u32, pixels: move small_px }
+    match atlas_slice_rgba8(small_img, 1u32, 2u32, 2u32, 2u32) {
+        .Some(sub) => {
+            assert sub.width == 2u32 && sub.height == 2u32 && sub.pixels.len() == 16u64
+            // (1, 2) -> (10, 40, 3, 255)
+            assert sub.pixels[0u64] == 10u8 && sub.pixels[1u64] == 40u8 && sub.pixels[2u64] == 3u8
+            // (2, 2) -> (20, 40, 4, 255)
+            assert sub.pixels[4u64] == 20u8 && sub.pixels[5u64] == 40u8 && sub.pixels[6u64] == 4u8
+            // (1, 3) -> (10, 60, 4, 255)
+            assert sub.pixels[8u64] == 10u8 && sub.pixels[9u64] == 60u8 && sub.pixels[10u64] == 4u8
+            // (2, 3) -> (20, 60, 5, 255)
+            assert sub.pixels[12u64] == 20u8 && sub.pixels[13u64] == 60u8 && sub.pixels[14u64] == 5u8
+        },
+        .None => assert false,
+    }
+    assert atlas_slice_rgba8(small_img, 0u32, 0u32, 4u32, 4u32) is .Some(_)
+    assert atlas_slice_rgba8(small_img, 3u32, 0u32, 2u32, 1u32) is .None
+    assert atlas_slice_rgba8(small_img, 0u32, 3u32, 1u32, 2u32) is .None
+    assert atlas_slice_rgba8(small_img, 4u32, 0u32, 1u32, 1u32) is .None
+    assert atlas_slice_rgba8(small_img, 0u32, 0u32, 0u32, 2u32) is .None
+    assert atlas_slice_rgba8(small_img, 0u32, 0u32, 2u32, 0u32) is .None
+    assert atlas_slice_rgba8(small_img, 0xFFFF_FFFFu32, 0u32, 2u32, 1u32) is .None
+    assert atlas_slice_rgba8(small_img, 0u32, 0xFFFF_FFFFu32, 1u32, 2u32) is .None
+    let trunc_img: image.RgbaImage = image.RgbaImage { width: 4u32, height: 4u32, pixels: Vec.filled<u8>(8u64, 0u8) }
+    assert atlas_slice_rgba8(trunc_img, 0u32, 0u32, 1u32, 1u32) is .None
+
+    provide { sys.SysC, RtC, std.sys.SystemFs } {
+        // 2. Build atlas-only laserio_assets.clot with 35 buttons + 17 items + 3 blocks + 1 overlay on page 0
+        //    and 1 sprite on page 1 (marrow/atlas_page_1.png), plus invalid/OOB entries.
+        let atlas_w: u64 = 160u64
+        let atlas_h: u64 = 160u64
+        let page0_px: Vec<u8> = Vec.filled<u8>(atlas_w * atlas_h * 4u64, 0u8)
+        let manifest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        manifest.push_str("{\"width\":160,\"height\":160,\"asset\":\"marrow/atlas_main.png\",\"pages\":[")
+        manifest.push_str("{\"index\":0,\"asset\":\"marrow/atlas_main.png\",\"width\":160,\"height\":160},")
+        manifest.push_str("{\"index\":1,\"asset\":\"marrow/atlas_page_1.png\",\"width\":16,\"height\":16}")
+        manifest.push_str("],\"sprites\":[")
+        let first: bool = true
+        let tile_idx: u64 = 0u64
+
+        let btns: [str; 35] = laserio.laserio_required_button_sprites()
+        let bi: u64 = 0u64
+        while bi < 35u64 {
+            let tx: u64 = (tile_idx % 10u64) * 16u64
+            let ty: u64 = (tile_idx / 10u64) * 16u64
+            test_fill_tile_rgba(mut page0_px, atlas_w, tx, ty, 16u64, 16u64, (10u64 + tile_idx).to_u8(), 0x22u8, 0x33u8, 255u8)
+            test_push_atlas_sprite_json(mut manifest, mut first, 0u64, btns[bi], tx, ty, 16u64, 16u64)
+            tile_idx += 1u64
+            bi += 1u64
+        }
+        let lid: u32 = 1u32
+        while lid <= laserio.ITEM_COUNT {
+            let reg: str = laserio.item_registry_id(lid)
+            let leaf: str = reg[8u64..reg.len()].clone()
+            let tx: u64 = (tile_idx % 10u64) * 16u64
+            let ty: u64 = (tile_idx / 10u64) * 16u64
+            test_fill_tile_rgba(mut page0_px, atlas_w, tx, ty, 16u64, 16u64, (100u64 + lid.to_u64()).to_u8(), 0x44u8, 0x55u8, 255u8)
+            test_push_atlas_sprite_json(mut manifest, mut first, 0u64, "assets/laserio/textures/item/${leaf}.png", tx, ty, 16u64, 16u64)
+            tile_idx += 1u64
+            lid += 1u32
+        }
+        let lbid: u32 = 1u32
+        while lbid <= laserio.BLOCK_COUNT {
+            let reg: str = laserio.block_registry_id(lbid)
+            let leaf: str = reg[8u64..reg.len()].clone()
+            let tx: u64 = (tile_idx % 10u64) * 16u64
+            let ty: u64 = (tile_idx / 10u64) * 16u64
+            test_fill_tile_rgba(mut page0_px, atlas_w, tx, ty, 16u64, 16u64, (180u64 + lbid.to_u64()).to_u8(), 0x66u8, 0x77u8, 255u8)
+            test_push_atlas_sprite_json(mut manifest, mut first, 0u64, "assets/laserio/textures/block/${leaf}.png", tx, ty, 16u64, 16u64)
+            tile_idx += 1u64
+            lbid += 1u32
+        }
+        let ov_x: u64 = (tile_idx % 10u64) * 16u64
+        let ov_y: u64 = (tile_idx / 10u64) * 16u64
+        test_fill_tile_rgba(mut page0_px, atlas_w, ov_x, ov_y, 16u64, 16u64, 0xAAu8, 0xBBu8, 0xCCu8, 255u8)
+        test_push_atlas_sprite_json(mut manifest, mut first, 0u64, "assets/laserio/textures/item/card_mode_overlay.png", ov_x, ov_y, 16u64, 16u64)
+        // Page-1 sprite.
+        test_push_atlas_sprite_json(mut manifest, mut first, 1u64, "assets/enderio/textures/gui/alloy.png", 0u64, 0u64, 16u64, 16u64)
+        // Invalid / OOB / overflow / missing-page entries that must all be rejected cleanly.
+        test_push_atlas_sprite_json(mut manifest, mut first, 0u64, "assets/mekanism/textures/gui/sprites/oob.png", 152u64, 0u64, 16u64, 16u64)
+        test_push_atlas_sprite_json(mut manifest, mut first, 0u64, "assets/mekanism/textures/gui/sprites/ovf.png", 4_294_967_295u64, 0u64, 2u64, 16u64)
+        test_push_atlas_sprite_json(mut manifest, mut first, 0u64, "assets/mekanism/textures/gui/sprites/zero.png", 0u64, 0u64, 0u64, 16u64)
+        test_push_atlas_sprite_json(mut manifest, mut first, 5u64, "assets/mekanism/textures/gui/sprites/nopage.png", 0u64, 0u64, 16u64, 16u64)
+        manifest.push_str(",{\"page\":0,\"path\":\"assets/mekanism/textures/gui/sprites/neg.png\",\"x\":-1,\"y\":0,\"w\":16,\"h\":16}")
+        manifest.push_str("]}")
+
+        let page0_png: Vec<u8> = image.encode_png_rgba8_compressed(160u32, 160u32, page0_px.view_of(), false)
+        let page1_px: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+        test_fill_tile_rgba(mut page1_px, 16u64, 0u64, 0u64, 16u64, 16u64, 0x77u8, 0x88u8, 0x99u8, 255u8)
+        let page1_png: Vec<u8> = image.encode_png_rgba8_compressed(16u32, 16u32, page1_px.view_of(), false)
+
+        let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb0.add_asset("marrow/atlas_manifest.json", manifest.view_of())
+        cb0.add_asset("marrow/atlas_main.png", page0_png.view_of())
+        cb0.add_asset("marrow/atlas_page_1.png", page1_png.view_of())
+        let img0: Vec<u8> = cb0.finish()
+        let a0: u64 = test_alloc_copy(img0.view_of())
+        defer RtC.mrt_free(a0)
+
+        // Slot 1: manifest whose referenced atlas PNG is missing (must be ignored).
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb1.add_asset(
+            "marrow/atlas_manifest.json",
+            "{\"asset\":\"marrow/atlas_missing.png\",\"sprites\":[{\"path\":\"assets/jei/textures/gui/sprites/missing.png\",\"x\":0,\"y\":0,\"w\":16,\"h\":16}]}",
+        )
+        let img1: Vec<u8> = cb1.finish()
+        let a1: u64 = test_alloc_copy(img1.view_of())
+        defer RtC.mrt_free(a1)
+
+        // Slot 2: corrupt JSON manifest (must be ignored).
+        let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb2.add_asset("marrow/atlas_manifest.json", "{not-json")
+        let img2: Vec<u8> = cb2.finish()
+        let a2: u64 = test_alloc_copy(img2.view_of())
+        defer RtC.mrt_free(a2)
+
+        // Slot 3: minimal manifest without `pages` array using implicit `marrow/atlas_page_1.png` fallback.
+        let cb3: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb3.add_asset(
+            "marrow/atlas_manifest.json",
+            "{\"sprites\":[{\"page\":1,\"path\":\"assets/jei/textures/gui/sprites/implicit_p1.png\",\"x\":0,\"y\":0,\"w\":16,\"h\":16}]}",
+        )
+        cb3.add_asset("marrow/atlas_page_1.png", page1_png.view_of())
+        let img3: Vec<u8> = cb3.finish()
+        let a3: u64 = test_alloc_copy(img3.view_of())
+        defer RtC.mrt_free(a3)
+
+        let addrs: [u64; 16] = [0u64; 16]
+        let lens: [u64; 16] = [0u64; 16]
+        addrs[0u64] = a0
+        lens[0u64] = img0.len()
+        addrs[1u64] = a1
+        lens[1u64] = img1.len()
+        addrs[2u64] = a2
+        lens[2u64] = img2.len()
+        addrs[3u64] = a3
+        lens[3u64] = img3.len()
+
+        // 3. Verify decode-once caching per (slot, page) and exact sliced pixels.
+        let cache: SlotAtlasCache = slot_atlas_cache_new()
+        match clot_read_png_rgba8(addrs, lens, mut cache, btns[0u64]) {
+            .Some(im) => assert im.width == 16u32 && im.pixels[0u64] == 10u8 && im.pixels[1u64] == 0x22u8,
+            .None => assert false,
+        }
+        assert cache.decode_count == 1u32
+        match clot_read_png_rgba8(addrs, lens, mut cache, "assets/laserio/textures/item/card_item.png") {
+            .Some(im) => assert im.pixels[0u64] == (100u32 + laserio.ITEM_CARD_ITEM).to_u8(),
+            .None => assert false,
+        }
+        assert cache.decode_count == 1u32
+        match clot_read_png_rgba8(addrs, lens, mut cache, "assets/enderio/textures/gui/alloy.png") {
+            .Some(im) => assert im.pixels[0u64] == 0x77u8 && im.pixels[1u64] == 0x88u8,
+            .None => assert false,
+        }
+        assert cache.decode_count == 2u32
+        assert clot_read_png_rgba8(addrs, lens, mut cache, "assets/mekanism/textures/gui/sprites/oob.png") is .None
+        assert clot_read_png_rgba8(addrs, lens, mut cache, "assets/jei/textures/gui/sprites/missing.png") is .None
+        match clot_read_png_rgba8(addrs, lens, mut cache, "assets/jei/textures/gui/sprites/implicit_p1.png") {
+            .Some(im) => assert im.pixels[0u64] == 0x77u8,
+            .None => assert false,
+        }
+        assert cache.decode_count == 3u32
+
+        // 4. Individual VFS PNG beats atlas slice; slot-0 atlas beats slot-1 atlas.
+        let vfs_px: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+        test_fill_tile_rgba(mut vfs_px, 16u64, 0u64, 0u64, 16u64, 16u64, 200u8, 1u8, 2u8, 255u8)
+        let vfs_png: Vec<u8> = image.encode_png_rgba8_compressed(16u32, 16u32, vfs_px.view_of(), false)
+        let cb4: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb4.add_asset(btns[0u64], vfs_png.view_of())
+        cb4.add_asset(
+            "marrow/atlas_manifest.json",
+            "{\"asset\":\"marrow/atlas_main.png\",\"sprites\":[{\"path\":\"assets/laserio/textures/gui/buttons/modeinserter.png\",\"x\":0,\"y\":0,\"w\":16,\"h\":16}]}",
+        )
+        cb4.add_asset("marrow/atlas_main.png", vfs_png.view_of())
+        let img4: Vec<u8> = cb4.finish()
+        let a4: u64 = test_alloc_copy(img4.view_of())
+        defer RtC.mrt_free(a4)
+        let p_addrs: [u64; 16] = [0u64; 16]
+        let p_lens: [u64; 16] = [0u64; 16]
+        p_addrs[0u64] = a0
+        p_lens[0u64] = img0.len()
+        p_addrs[1u64] = a4
+        p_lens[1u64] = img4.len()
+        let p_cache: SlotAtlasCache = slot_atlas_cache_new()
+        match clot_read_png_rgba8(p_addrs, p_lens, mut p_cache, btns[0u64]) {
+            .Some(im) => assert im.pixels[0u64] == 200u8,
+            .None => assert false,
+        }
+        match clot_read_png_rgba8(p_addrs, p_lens, mut p_cache, btns[1u64]) {
+            .Some(im) => assert im.pixels[0u64] == 11u8,
+            .None => assert false,
+        }
+
+        // 5. Full preload_ui_icons on atlas-only slots loads all 17 LaserIO items, 3 blocks, and 35 buttons.
+        let core: RuntimeCore = RuntimeCore.new()
+        core.clot_addrs = addrs
+        core.clot_lens = lens
+        core.ui_icons_dirty = true
+        let ctx: ui.UiContext = ui.UiContext.new()
+        preload_ui_icons(mut core, mut ctx)
+        assert !core.ui_icons_dirty
+
+        let ci_id: u32 = 1u32
+        while ci_id <= laserio.ITEM_COUNT {
+            let reg: str = laserio.item_registry_id(ci_id)
+            assert ctx.icon_slots.lookup(ci_id.to_u64()) is .Some(_)
+            assert ctx.icon_slots.lookup(ci_id.to_u64()) == ctx.icon_slots.lookup(content.id_hash_full(reg))
+            ci_id += 1u32
+        }
+        let cb_id: u32 = 1u32
+        while cb_id <= laserio.BLOCK_COUNT {
+            let reg: str = laserio.block_registry_id(cb_id)
+            assert ctx.icon_slots.lookup(content.id_hash_full(reg)) is .Some(_)
+            cb_id += 1u32
+        }
+        assert ctx.icon_slots.lookup(content.id_hash_full("laserio:card_mode_overlay")) is .Some(_)
+        let sb: u64 = 0u64
+        while sb < 35u64 {
+            assert test_sprite_registered(mut ctx, btns[sb])
+            sb += 1u64
+        }
+        assert test_sprite_registered(mut ctx, "assets/enderio/textures/gui/alloy.png")
+        assert test_sprite_registered(mut ctx, "assets/jei/textures/gui/sprites/implicit_p1.png")
+        assert !test_sprite_registered(mut ctx, "assets/mekanism/textures/gui/sprites/oob.png")
+        assert !test_sprite_registered(mut ctx, "assets/mekanism/textures/gui/sprites/ovf.png")
+        assert !test_sprite_registered(mut ctx, "assets/mekanism/textures/gui/sprites/zero.png")
+        assert !test_sprite_registered(mut ctx, "assets/mekanism/textures/gui/sprites/nopage.png")
+        assert !test_sprite_registered(mut ctx, "assets/mekanism/textures/gui/sprites/neg.png")
+        assert !test_sprite_registered(mut ctx, "assets/jei/textures/gui/sprites/missing.png")
+    }
+}
+
+priv fn test_read_content_query(addrs: [u64; 16], lens: [u64; 16]) -> Vec<u8> needs { sys.SysC, RtC } {
+    let need: i64 = query_clot_content_defs(addrs, lens, 0u64, 0u64)
+    if need <= 0i64 {
+        return Vec.new<u8>()
+    }
+    let n: u64 = need.to_u64()
+    let dst: u64 = RtC.mrt_alloc_zero(n)
+    defer RtC.mrt_free(dst)
+    assert query_clot_content_defs(addrs, lens, dst, n) == need
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    sys.SysC.msys_mem_copy(dst, mut out.view_of_mut())
+    out
+}
+
+priv fn test_make_block_def(hardness: f32, flags: u32) -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        hardness: hardness
+        blast_res: hardness
+        light_level: 0u8
+        min_tool_tier: 1u8
+        tool_kind_mask: content.TOOL_PICKAXE
+        render_layer: content.RENDER_SOLID
+        flags: flags
+        state_bits: 0u16
+        model_id: 0u32
+        loot_table_id: 0u32
+        map_color: 0xFFFFFFFFu32
+    }
+}
+
+priv fn test_make_item_def(max_stack: u16) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: max_stack
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: 0u32
+        model_id: 0u32
+        tab_id: 0u32
+    }
+}
+
+priv fn test_make_entity_def(max_hp: f32) -> content.EntityDef {
+    content.EntityDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        width: 0.6f32
+        height: 1.0f32
+        eye_height: 0.8f32
+        max_hp: max_hp
+        move_speed: 0.25f32
+        attack_dmg: 2.0f32
+        armor: 0.0f32
+        tracking_range: 32u16
+        update_interval: 3u8
+        spawn_group: content.SPAWN_MISC
+        flags: 0u32
+        model_id: 0u32
+    }
+}
+
+test "multi_slot_content_defs_merge_precedence_and_shapes" {
+    provide { sys.SysC, RtC } {
+        let forge_shape: content.BlockShapeBox = content.BlockShapeBox.new(1u8, 0u8, 1u8, 15u8, 14u8, 15u8)
+        let node_shape: content.BlockShapeBox = content.BlockShapeBox.new(4u8, 4u8, 4u8, 12u8, 12u8, 12u8)
+        let shadow_shape: content.BlockShapeBox = content.BlockShapeBox.new(2u8, 2u8, 2u8, 14u8, 14u8, 14u8)
+
+        let b0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        b0.add_block_with_shape("ember", "forge", test_make_block_def(3.5f32, content.BLK_SUB_BOX_SHAPE), forge_shape)
+        b0.add_block("ember", "shared", test_make_block_def(1.0f32, content.BLK_OPAQUE))
+        b0.add_item("ember", "ingot", test_make_item_def(64u16))
+        b0.add_entity("ember", "wisp", test_make_entity_def(10.0f32))
+        b0.add_fluid("ember", "molten", content.FluidDef {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+            color_rgba: 0xFF4400FFu32, density: 2000i32, viscosity: 4000u32,
+            temp_mk: 1200_000u32, luminosity: 12u8, is_gas: false, flags: 0u32,
+            block_id: 0u32, bucket_id: 0u32, tex_still_id: 0u32, tex_flow_id: 0u32,
+        })
+        let mcnt0: Vec<u8> = b0.finish()
+
+        let b1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        b1.add_block_with_shape("laserio", "laser_node", test_make_block_def(2.0f32, content.BLK_SUB_BOX_SHAPE), node_shape)
+        b1.add_block_with_shape("ember", "shared", test_make_block_def(99.0f32, content.BLK_SUB_BOX_SHAPE), shadow_shape)
+        b1.add_item("ember", "ingot", test_make_item_def(1u16))
+        b1.add_item("laserio", "card_item", test_make_item_def(16u16))
+        b1.add_entity("laserio", "spark", test_make_entity_def(5.0f32))
+        let mcnt1: Vec<u8> = b1.finish()
+
+        let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb0.set_section_bytes(pack.SECT_CONTENT_DEFS, 5u32, mcnt0.view_of())
+        let c0: Vec<u8> = cb0.finish()
+        let a0: u64 = test_alloc_copy(c0.view_of())
+        defer RtC.mrt_free(a0)
+
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 5u32, mcnt1.view_of())
+        let c1: Vec<u8> = cb1.finish()
+        let a1: u64 = test_alloc_copy(c1.view_of())
+        defer RtC.mrt_free(a1)
+
+        let cb_bad: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb_bad.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, "CORRUPT")
+        let c_bad: Vec<u8> = cb_bad.finish()
+        let a_bad: u64 = test_alloc_copy(c_bad.view_of())
+        defer RtC.mrt_free(a_bad)
+
+        // 0 slots -> 0 bytes.
+        let addrs: [u64; 16] = [0u64; 16]
+        let lens: [u64; 16] = [0u64; 16]
+        assert query_clot_content_defs(addrs, lens, 0u64, 0u64) == 0i64
+
+        // 1 slot -> exact zero-copy bytes (preserving extra fluid table).
+        addrs[0u64] = a0
+        lens[0u64] = c0.len()
+        let single: Vec<u8> = test_read_content_query(addrs, lens)
+        assert std.bytes.eq(single.view_of(), mcnt0.view_of())
+        assert content.count_of(single.view_of(), content.TBL_FLUID) == 1u32
+
+        // 2 slots -> merged blocks, items, entities, and MSHP shapes with slot-0 precedence.
+        addrs[1u64] = a1
+        lens[1u64] = c1.len()
+        let merged: Vec<u8> = test_read_content_query(addrs, lens)
+        assert content.ContentPackView.open(merged.view_of()) is .Ok { .. }
+        assert content.count_of(merged.view_of(), content.TBL_BLOCK) == 3u32
+        assert content.count_of(merged.view_of(), content.TBL_ITEM) == 2u32
+        assert content.count_of(merged.view_of(), content.TBL_ENTITY) == 2u32
+        match content.find_block(merged.view_of(), content.id_hash("ember", "forge")) {
+            .Some(d) => assert d.hardness == 3.5f32,
+            .None => assert false,
+        }
+        assert content.find_block_shape(merged.view_of(), content.id_hash("ember", "forge")) == .Some(forge_shape)
+        match content.find_block(merged.view_of(), content.id_hash("laserio", "laser_node")) {
+            .Some(d) => assert d.hardness == 2.0f32,
+            .None => assert false,
+        }
+        assert content.find_block_shape(merged.view_of(), content.id_hash("laserio", "laser_node")) == .Some(node_shape)
+        match content.find_block(merged.view_of(), content.id_hash("ember", "shared")) {
+            .Some(d) => assert d.hardness == 1.0f32,
+            .None => assert false,
+        }
+        assert content.find_block_shape(merged.view_of(), content.id_hash("ember", "shared")) == .Some(content.BlockShapeBox.full_cube())
+        match content.find_item(merged.view_of(), content.id_hash("ember", "ingot")) {
+            .Some(d) => assert d.max_stack == 64u16,
+            .None => assert false,
+        }
+        match content.find_item(merged.view_of(), content.id_hash("laserio", "card_item")) {
+            .Some(d) => assert d.max_stack == 16u16,
+            .None => assert false,
+        }
+        match content.find_entity(merged.view_of(), content.id_hash("ember", "wisp")) {
+            .Some(d) => assert d.max_hp == 10.0f32,
+            .None => assert false,
+        }
+        match content.find_entity(merged.view_of(), content.id_hash("laserio", "spark")) {
+            .Some(d) => assert d.max_hp == 5.0f32,
+            .None => assert false,
+        }
+
+        // Corrupt slot 0 + valid slot 1 -> returns slot 1's exact valid MCNT bytes.
+        addrs[0u64] = a_bad
+        lens[0u64] = c_bad.len()
+        let recovered: Vec<u8> = test_read_content_query(addrs, lens)
+        assert std.bytes.eq(recovered.view_of(), mcnt1.view_of())
+
+        // Both corrupt -> falls back to slot 0's raw bytes.
+        addrs[1u64] = a_bad
+        lens[1u64] = c_bad.len()
+        let fallback: Vec<u8> = test_read_content_query(addrs, lens)
+        assert bytes_to_str(fallback.view_of()) == "CORRUPT"
+    }
 }

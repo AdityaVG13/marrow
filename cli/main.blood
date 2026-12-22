@@ -34,7 +34,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  inspect <file.clot> [--json]                  mmap, verify BLAKE3-256, print sections/mods\n")
     b.push_str("  import-assets <mod> <zip> -o <out.clot>       import allowed upstream mod assets to .clot\n")
     b.push_str("  dev <mod-dir> [--game-dir <d>] [--slot 0]     watch, rebuild, and hot-reload via /act\n")
-    b.push_str("  install --prism <1.21.1|26.1.2>               write PrismLauncher standalone agent patch\n")
+    b.push_str("  install --prism <1.7.10|1.21.1|26.1.2>        write PrismLauncher standalone agent patch\n")
     b.push_str("  drive <state|tree|act|wait|shot|bench|logs>   control a running --agent instance\n")
     b.push_str("  mcp [--game-dir <dir>]                        JSON-RPC 2.0 stdio MCP server (7 tools)\n")
     b.push_str("  skill                                         print self-contained SKILL.md for agents\n")
@@ -2025,5 +2025,156 @@ test "cli_audit_mods_temp_dir_walk_and_missing" {
         })
         assert !miss.present
         assert miss.totals.active_jar_count == 0u64
+    }
+}
+
+priv fn assert_no_third_party_loader_tokens(text: str) {
+    let raw: [u8] = text
+    assert !contains_ci(raw, "neoforged")
+    assert !contains_ci(raw, "fabric")
+    assert !contains_ci(raw, "forge")
+    assert !contains_ci(raw, "lwjgl3ify")
+    assert !contains_ci(raw, "org.lwjgl3")
+    assert !contains_ci(raw, "mixin")
+    assert !contains_ci(raw, "asm")
+}
+
+priv fn is_valid_json_text(text: str) -> bool {
+    let cur: std.json.Cursor = std.json.Cursor.new(text)
+    try {
+        let _r: [u8] = cur.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+test "cli_install_prism_1_7_10_generates_standalone_pack" {
+    // 1. Standalone patch JSON for 1.7.10 targets com.marrow.host17 and omits --enable-native-access.
+    let patch: str = gen_prism_patch_json("1.7.10", "libraries/com.marrow/marrow-agent17.jar", "")
+    assert is_valid_json_text(patch)
+    assert patch.contains("\"uid\": \"com.marrow.host17\"")
+    assert !patch.contains("\"com.marrow.agent\"")
+    assert patch.contains("\"equals\": \"1.7.10\"")
+    assert patch.contains("\"uid\": \"net.minecraft\"")
+    assert patch.contains("-javaagent:libraries/com.marrow/marrow-agent17.jar")
+    assert !patch.contains("--enable-native-access")
+    assert_no_third_party_loader_tokens(patch)
+
+    let patch_dll: str = gen_prism_patch_json("1.7.10", "libraries/com.marrow/marrow-agent17.jar", "C:/marrow/marrow.dll")
+    assert is_valid_json_text(patch_dll)
+    assert patch_dll.contains("-Dmarrow.dll=C:/marrow/marrow.dll")
+    assert !patch_dll.contains("--enable-native-access")
+    assert_no_third_party_loader_tokens(patch_dll)
+
+    // 2. Fresh and merged mmc-pack.json reference org.lwjgl 2.9.4-nightly-20150209 and com.marrow.host17.
+    let fresh: str = merge_mmc_pack_json("", "1.7.10")
+    assert is_valid_json_text(fresh)
+    assert fresh.contains("\"cachedName\": \"LWJGL 2\"")
+    assert fresh.contains("\"uid\": \"org.lwjgl\"")
+    assert fresh.contains("\"version\": \"2.9.4-nightly-20150209\"")
+    assert fresh.contains("\"uid\": \"net.minecraft\"")
+    assert fresh.contains("\"version\": \"1.7.10\"")
+    assert fresh.contains("\"uid\": \"com.marrow.host17\"")
+    assert !fresh.contains("\"com.marrow.agent\"")
+    assert_no_third_party_loader_tokens(fresh)
+    assert merge_mmc_pack_json(fresh, "1.7.10") == fresh
+
+    let existing: str = "{\n    \"components\": [\n        {\n            \"uid\": \"org.lwjgl\",\n            \"version\": \"2.9.4-nightly-20150209\"\n        },\n        {\n            \"uid\": \"net.minecraft\",\n            \"version\": \"1.7.10\"\n        }\n    ],\n    \"formatVersion\": 1\n}\n"
+    let merged: str = merge_mmc_pack_json(existing, "1.7.10")
+    assert is_valid_json_text(merged)
+    assert merged.contains("\"uid\": \"com.marrow.host17\"")
+    assert_no_third_party_loader_tokens(merged)
+    assert merge_mmc_pack_json(merged, "1.7.10") == merged
+
+    // 3. instance.cfg helper sets -javaagent, IgnoreJavaCompatibility=false, and quotes multi-arg JvmArgs.
+    let cfg_dll: str = prism_instance_cfg("1.7.10", "Marrow 1.7.10", "libraries/com.marrow/marrow-agent17.jar", "C:/marrow/marrow.dll")
+    assert cfg_dll.contains("IgnoreJavaCompatibility=false\n")
+    assert cfg_dll.contains("OverrideJavaArgs=true\n")
+    assert cfg_dll.contains("JvmArgs=\"-javaagent:libraries/com.marrow/marrow-agent17.jar -Dmarrow.dll=C:/marrow/marrow.dll\"\n")
+    assert !cfg_dll.contains("--enable-native-access")
+    assert_no_third_party_loader_tokens(cfg_dll)
+
+    assert is_safe_cfg_value("libraries/com.marrow/marrow-agent17.jar")
+    assert !is_safe_cfg_value("bad\nIgnoreJavaCompatibility=true")
+    assert !is_safe_cfg_value("bad\rline")
+
+    // 4. End-to-end cmd_install writes all three files cleanly and stays idempotent.
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-install-1710-unit-tmp")
+        try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => () }
+        defer {
+            try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => () }
+        }
+        let args: Vec<str> = [
+            "install", "--prism", "1.7.10", "--prism-dir", base.clone(), "--name", "Marrow 1.7.10 Test",
+        ]
+        assert cmd_install(args) == 0u8
+
+        let inst_dir: str = pjoin_os(pjoin_os(base, "instances"), "Marrow 1.7.10 Test")
+        let pack_path: str = pjoin_os(inst_dir, "mmc-pack.json")
+        let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
+        let patch17_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), "com.marrow.host17.json")
+        let patch_mod_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), "com.marrow.agent.json")
+
+        assert fs_exists(pack_path)
+        assert fs_exists(cfg_path)
+        assert fs_exists(patch17_path)
+        assert !fs_exists(patch_mod_path)
+
+        let pack_disk: str = match fs_read_text(pack_path) {
+            .Some(t) => t,
+            .None => "",
+        }
+        assert is_valid_json_text(pack_disk)
+        assert pack_disk.contains("\"uid\": \"org.lwjgl\"")
+        assert pack_disk.contains("\"version\": \"2.9.4-nightly-20150209\"")
+        assert pack_disk.contains("\"uid\": \"net.minecraft\"")
+        assert pack_disk.contains("\"version\": \"1.7.10\"")
+        assert pack_disk.contains("\"uid\": \"com.marrow.host17\"")
+        assert !pack_disk.contains("--enable-native-access")
+        assert_no_third_party_loader_tokens(pack_disk)
+
+        let cfg_disk: str = match fs_read_text(cfg_path) {
+            .Some(t) => t,
+            .None => "",
+        }
+        assert cfg_disk.contains("InstanceType=OneSix\n")
+        assert cfg_disk.contains("name=Marrow 1.7.10 Test\n")
+        assert cfg_disk.contains("IgnoreJavaCompatibility=false\n")
+        assert cfg_disk.contains("OverrideJavaArgs=true\n")
+        assert cfg_disk.contains("JvmArgs=-javaagent:libraries/com.marrow/marrow-agent17.jar\n")
+        assert !cfg_disk.contains("--enable-native-access")
+        assert_no_third_party_loader_tokens(cfg_disk)
+
+        let patch_disk: str = match fs_read_text(patch17_path) {
+            .Some(t) => t,
+            .None => "",
+        }
+        assert is_valid_json_text(patch_disk)
+        assert patch_disk.contains("\"uid\": \"com.marrow.host17\"")
+        assert patch_disk.contains("marrow-agent17.jar")
+        assert !patch_disk.contains("--enable-native-access")
+        assert_no_third_party_loader_tokens(patch_disk)
+
+        // Re-running on an existing instance preserves instance.cfg and keeps mmc-pack.json identical.
+        let again: Vec<str> = [
+            "install", "--prism", "1.7.10", "--prism-dir", base.clone(), "--name", "Marrow 1.7.10 Test",
+        ]
+        assert cmd_install(again) == 0u8
+        let pack_disk2: str = match fs_read_text(pack_path) {
+            .Some(t) => t,
+            .None => "",
+        }
+        let cfg_disk2: str = match fs_read_text(cfg_path) {
+            .Some(t) => t,
+            .None => "",
+        }
+        assert pack_disk2 == pack_disk
+        assert cfg_disk2 == cfg_disk
+
+        // Unsupported version is still rejected with exit code 2.
+        let bad: Vec<str> = ["install", "--prism", "1.6.4", "--prism-dir", base.clone()]
+        assert cmd_install(bad) == 2u8
     }
 }

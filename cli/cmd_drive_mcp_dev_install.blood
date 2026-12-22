@@ -532,8 +532,11 @@ priv fn cmd_dev(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
 }
 
 // ---------------------------------------------------------------------------
-// 9. `marrow install --prism <1.21.1|26.1.2> ...` (1.7.10 pending standalone host)
+// 9. `marrow install --prism <1.7.10|1.21.1|26.1.2> ...`
 // ---------------------------------------------------------------------------
+
+priv const PRISM_AGENT_DEFAULT_JAR: str = "marrow-agent.jar"
+priv const PRISM_AGENT17_DEFAULT_JAR: str = "libraries/com.marrow/marrow-agent17.jar"
 
 priv fn default_prism_dir() -> str needs { std.sys.Env } {
     if is_win() {
@@ -554,20 +557,101 @@ priv fn default_prism_dir() -> str needs { std.sys.Env } {
 }
 
 priv fn lwjgl_version_for_mc(mc_ver: str) -> str {
-    if mc_ver == "26.1.2" {
+    if launcher.is_mc_1_7_10(mc_ver) {
+        launcher.LWJGL_1_7_10_VERSION
+    } else if mc_ver == "26.1.2" {
         "3.4.1"
     } else {
         "3.3.3"
     }
 }
 
-/// Builds the PrismLauncher custom component patch JSON (`patches/com.marrow.agent.json`).
+priv fn prism_patch_uid(mc_ver: str) -> str {
+    if launcher.is_mc_1_7_10(mc_ver) {
+        "com.marrow.host17"
+    } else {
+        "com.marrow.agent"
+    }
+}
+
+priv fn prism_patch_filename(mc_ver: str) -> str {
+    if launcher.is_mc_1_7_10(mc_ver) {
+        "com.marrow.host17.json"
+    } else {
+        "com.marrow.agent.json"
+    }
+}
+
+priv fn prism_default_agent_jar(mc_ver: str) -> str {
+    if launcher.is_mc_1_7_10(mc_ver) {
+        PRISM_AGENT17_DEFAULT_JAR
+    } else {
+        PRISM_AGENT_DEFAULT_JAR
+    }
+}
+
+priv fn is_safe_cfg_value(v: str) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        let c: u8 = v.byte(i)
+        if c == 0u8 || c == '\r' || c == '\n' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn prism_instance_cfg(mc_ver: str, inst_name: str, agent_jar: str, dll_path: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("InstanceType=OneSix\nname=")
+    b.push_str(inst_name)
+    b.push_byte('\n')
+    if launcher.is_mc_1_7_10(mc_ver) {
+        b.push_str("IgnoreJavaCompatibility=false\n")
+        b.push_str("OverrideJavaArgs=true\n")
+        let jvm: std.bytes.Bytes = std.bytes.Bytes.new()
+        jvm.push_str("-javaagent:")
+        jvm.push_str(agent_jar)
+        if dll_path.len() > 0u64 {
+            jvm.push_str(" -Dmarrow.dll=")
+            jvm.push_str(dll_path)
+        }
+        let jvm_str: str = bytes_to_str_lossy(jvm)
+        b.push_str("JvmArgs=")
+        if jvm_str.contains(" ") || jvm_str.contains("\"") {
+            b.push_byte('"')
+            let i: u64 = 0u64
+            while i < jvm_str.len() {
+                let c: u8 = jvm_str.byte(i)
+                if c == '"' {
+                    b.push_str("\\\"")
+                } else {
+                    b.push_byte(c)
+                }
+                i += 1u64
+            }
+            b.push_byte('"')
+        } else {
+            b.push_str(jvm_str)
+        }
+        b.push_byte('\n')
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Builds the PrismLauncher custom component patch JSON (`patches/com.marrow.agent.json`,
+/// or `patches/com.marrow.host17.json` for standalone Minecraft `1.7.10`).
 pub fn gen_prism_patch_json(mc_ver: str, agent_jar: str, dll_path: str) -> str {
+    let is_1710: bool = launcher.is_mc_1_7_10(mc_ver)
+    let uid: str = prism_patch_uid(mc_ver)
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("{\n")
     b.push_str("    \"formatVersion\": 1,\n")
     b.push_str("    \"name\": \"Marrow Native Mod Loader\",\n")
-    b.push_str("    \"uid\": \"com.marrow.agent\",\n")
+    b.push_str("    \"uid\": \"")
+    b.push_str(uid)
+    b.push_str("\",\n")
     b.push_str("    \"version\": \"")
     b.push_str(CLI_VERSION)
     b.push_str("\",\n")
@@ -580,13 +664,17 @@ pub fn gen_prism_patch_json(mc_ver: str, agent_jar: str, dll_path: str) -> str {
     b.push_str("        }\n")
     b.push_str("    ],\n")
     b.push_str("    \"+jvmArgs\": [\n")
-    b.push_str("        \"--enable-native-access=ALL-UNNAMED\"")
     let jar_arg: str = "-javaagent:"
     jar_arg.push(agent_jar)
-    b.push_str(",\n        ")
-    json_push_str(mut b, jar_arg)
+    if is_1710 {
+        b.push_str("        ")
+        json_push_str(mut b, jar_arg)
+    } else {
+        b.push_str("        \"--enable-native-access=ALL-UNNAMED\",\n        ")
+        json_push_str(mut b, jar_arg)
+    }
     if dll_path.len() > 0u64 {
-        let dll_arg: str = "-Dmarrow.native="
+        let dll_arg: str = if is_1710 { "-Dmarrow.dll=" } else { "-Dmarrow.native=" }
         dll_arg.push(dll_path)
         b.push_str(",\n        ")
         json_push_str(mut b, dll_arg)
@@ -596,15 +684,23 @@ pub fn gen_prism_patch_json(mc_ver: str, agent_jar: str, dll_path: str) -> str {
     bytes_to_str_lossy(b)
 }
 
-/// Safely creates or updates a PrismLauncher `mmc-pack.json` to reference `com.marrow.agent`.
+/// Safely creates or updates a PrismLauncher `mmc-pack.json` to reference `com.marrow.agent`
+/// (or `com.marrow.host17` with `org.lwjgl` for standalone Minecraft `1.7.10`).
 pub fn merge_mmc_pack_json(existing: str, mc_ver: str) -> str {
+    let uid: str = prism_patch_uid(mc_ver)
     if existing.trim().len() == 0u64 {
         let lwjgl: str = lwjgl_version_for_mc(mc_ver)
+        let lwjgl_uid: str = launcher.prism_lwjgl_uid(lwjgl)
+        let lwjgl_name: str = if launcher.is_mc_1_7_10(mc_ver) { "LWJGL 2" } else { "LWJGL 3" }
         let b: std.bytes.Bytes = std.bytes.Bytes.new()
         b.push_str("{\n    \"components\": [\n")
-        b.push_str("        {\n            \"cachedName\": \"LWJGL 3\",\n            \"cachedVersion\": \"")
+        b.push_str("        {\n            \"cachedName\": \"")
+        b.push_str(lwjgl_name)
+        b.push_str("\",\n            \"cachedVersion\": \"")
         b.push_str(lwjgl)
-        b.push_str("\",\n            \"dependencyOnly\": true,\n            \"uid\": \"org.lwjgl3\",\n            \"version\": \"")
+        b.push_str("\",\n            \"dependencyOnly\": true,\n            \"uid\": \"")
+        b.push_str(lwjgl_uid)
+        b.push_str("\",\n            \"version\": \"")
         b.push_str(lwjgl)
         b.push_str("\"\n        },\n")
         b.push_str("        {\n            \"cachedName\": \"Minecraft\",\n            \"cachedVersion\": \"")
@@ -612,13 +708,18 @@ pub fn merge_mmc_pack_json(existing: str, mc_ver: str) -> str {
         b.push_str("\",\n            \"important\": true,\n            \"uid\": \"net.minecraft\",\n            \"version\": \"")
         b.push_str(mc_ver)
         b.push_str("\"\n        },\n")
-        b.push_str("        {\n            \"cachedName\": \"Marrow Native Mod Loader\",\n            \"uid\": \"com.marrow.agent\",\n            \"version\": \"")
+        b.push_str("        {\n            \"cachedName\": \"Marrow Native Mod Loader\",\n            \"uid\": \"")
+        b.push_str(uid)
+        b.push_str("\",\n            \"version\": \"")
         b.push_str(CLI_VERSION)
         b.push_str("\"\n        }\n")
         b.push_str("    ],\n    \"formatVersion\": 1\n}\n")
         return bytes_to_str_lossy(b)
     }
-    if existing.contains("\"com.marrow.agent\"") {
+    let uid_needle: str = "\""
+    uid_needle.push(uid)
+    uid_needle.push("\"")
+    if existing.contains(uid_needle) {
         return existing.clone()
     }
     // Locate `"components"` array closing bracket without disturbing any existing component.
@@ -686,7 +787,9 @@ pub fn merge_mmc_pack_json(existing: str, mc_ver: str) -> str {
     }
     b.push_str("\n        {\n")
     b.push_str("            \"cachedName\": \"Marrow Native Mod Loader\",\n")
-    b.push_str("            \"uid\": \"com.marrow.agent\",\n")
+    b.push_str("            \"uid\": \"")
+    b.push_str(uid)
+    b.push_str("\",\n")
     b.push_str("            \"version\": \"")
     b.push_str(CLI_VERSION)
     b.push_str("\"\n        }\n    ")
@@ -713,7 +816,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let mc_ver: str = ""
     let prism_dir: str = ""
     let inst_name: str = ""
-    let agent_jar: str = "marrow-agent.jar"
+    let agent_jar: str = ""
     let dll_path: str = ""
     let dry_run: bool = false
 
@@ -743,13 +846,16 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         }
         i += 1u64
     }
-    if mc_ver == "1.7.10" {
-        err_line("error: MC 1.7.10 is pending a pure vanilla standalone host (see BLK-009); supported versions: 1.21.1, 26.1.2")
+    if !launcher.is_mc_1_7_10(mc_ver) && mc_ver != "1.21.1" && mc_ver != "26.1.2" {
+        err_line("usage: marrow install --prism <1.7.10|1.21.1|26.1.2> [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--dll <path>] [--dry-run]")
+        err_line("note: attaches directly to unmodified vanilla Minecraft (standalone host, zero third-party loaders)")
         return 2u8
     }
-    if mc_ver != "1.21.1" && mc_ver != "26.1.2" {
-        err_line("usage: marrow install --prism <1.21.1|26.1.2> [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--dll <path>] [--dry-run]")
-        err_line("note: attaches directly to unmodified vanilla Minecraft (1.7.10 pending standalone host)")
+    if agent_jar.len() == 0u64 {
+        agent_jar = prism_default_agent_jar(mc_ver)
+    }
+    if !is_safe_cfg_value(agent_jar) || !is_safe_cfg_value(dll_path) {
+        err_line("error: --agent-jar and --dll cannot contain NUL or newline characters")
         return 2u8
     }
     if prism_dir.len() == 0u64 {
@@ -763,7 +869,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         return 2u8
     }
     let inst_dir: str = pjoin_os(pjoin_os(prism_dir, "instances"), inst_name)
-    let patch_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), "com.marrow.agent.json")
+    let patch_path: str = pjoin_os(pjoin_os(inst_dir, "patches"), prism_patch_filename(mc_ver))
     let pack_path: str = pjoin_os(inst_dir, "mmc-pack.json")
     let cfg_path: str = pjoin_os(inst_dir, "instance.cfg")
 
@@ -773,6 +879,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         .None => "",
     }
     let new_pack_json: str = merge_mmc_pack_json(existing_pack, mc_ver)
+    let cfg_text: str = prism_instance_cfg(mc_ver, inst_name, agent_jar, dll_path)
 
     if dry_run {
         out_line("[dry-run] instance: ${inst_dir}")
@@ -781,7 +888,8 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         out_line("[dry-run] write ${pack_path}:")
         out_str(new_pack_json)
         if !fs_exists(cfg_path) {
-            out_line("[dry-run] create ${cfg_path}")
+            out_line("[dry-run] create ${cfg_path}:")
+            out_str(cfg_text)
         }
         return 0u8
     }
@@ -795,12 +903,15 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         return 1u8
     }
     if !fs_exists(cfg_path) {
-        let cfg: str = "InstanceType=OneSix\nname=${inst_name}\n"
-        let _ = fs_write_text(cfg_path, cfg)
+        if !fs_write_text(cfg_path, cfg_text) {
+            err_line("error: failed to write ${cfg_path}")
+            return 1u8
+        }
     }
     out_line("installed Marrow agent patch for MC ${mc_ver} into ${inst_dir}")
     out_line("  patch: ${patch_path}")
     out_line("  pack:  ${pack_path}")
+    out_line("  cfg:   ${cfg_path}")
     0u8
 }
 

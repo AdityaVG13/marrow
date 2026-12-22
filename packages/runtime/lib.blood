@@ -782,6 +782,13 @@ priv const UI_PRELOAD_MAX_JAR_BYTES: u64 = 536_870_912u64
 priv const UI_PRELOAD_MAX_ZIP_ENTRIES: u32 = 65_534u32
 priv const UI_PRELOAD_MAX_ZIP_UNCOMP: u64 = 1_073_741_824u64
 priv const UI_PRELOAD_MAX_ZIP_RATIO: u32 = 100u32
+priv const UI_PRELOAD_ATLAS_MANIFEST_PATH: str = "marrow/atlas_manifest.json"
+priv const UI_PRELOAD_MAX_MANIFEST_BYTES: u64 = 4_194_304u64
+priv const UI_PRELOAD_MAX_ATLAS_PNG_BYTES: u64 = 16_777_216u64
+priv const UI_PRELOAD_MAX_ATLAS_DIM: u64 = 16_384u64
+priv const UI_PRELOAD_MAX_ATLAS_PAGES: u64 = 64u64
+priv const UI_PRELOAD_MAX_ATLAS_SPRITES: u64 = 16_384u64
+priv const UI_PRELOAD_MAX_ATLAS_PATH_BYTES: u64 = 512u64
 
 /// Decodes a strict, non-empty ASCII hex string (lowercase or uppercase) into at
 /// most `max_bytes` raw bytes. Rejects empty input, odd lengths, whitespace,
@@ -869,14 +876,395 @@ pub fn apply_pending_mc_fonts(core: RuntimeCore) needs { RtC } {
     }
 }
 
-priv fn clot_read_png_rgba8(
+@derive(Copy, Eq)
+priv struct AtlasSpriteRect {
+    priv page: u32
+    priv x: u32
+    priv y: u32
+    priv w: u32
+    priv h: u32
+}
+
+priv struct SlotAtlas {
+    priv manifest_loaded: bool
+    priv page_assets: Vec<str>
+    priv page_state: Vec<u8>
+    priv page_images: Vec<image.RgbaImage>
+    priv sprite_paths: Vec<str>
+    priv sprite_rects: Vec<AtlasSpriteRect>
+    priv sprite_index: Map<str, u64>
+}
+
+priv fn slot_atlas_new() -> SlotAtlas {
+    SlotAtlas {
+        manifest_loaded: false
+        page_assets: Vec.new<str>()
+        page_state: Vec.new<u8>()
+        page_images: Vec.new<image.RgbaImage>()
+        sprite_paths: Vec.new<str>()
+        sprite_rects: Vec.new<AtlasSpriteRect>()
+        sprite_index: Map.new<str, u64>()
+    }
+}
+
+priv struct SlotAtlasCache {
+    priv slots: Vec<SlotAtlas>
+    priv decode_count: u32
+}
+
+priv fn slot_atlas_cache_new() -> SlotAtlasCache {
+    SlotAtlasCache {
+        slots: Vec.new<SlotAtlas>()
+        decode_count: 0u32
+    }
+}
+
+priv fn atlas_cache_ensure_slots(mut cache: SlotAtlasCache) {
+    while cache.slots.len() < MAX_MMAP_SLOTS.to_u64() {
+        cache.slots.push(slot_atlas_new())
+    }
+}
+
+priv fn empty_rgba_image() -> image.RgbaImage {
+    image.RgbaImage {
+        width: 0u32,
+        height: 0u32,
+        pixels: Vec.new<u8>(),
+    }
+}
+
+priv fn atlas_slice_rgba8(
+    atlas: image.RgbaImage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Option<image.RgbaImage> {
+    if w == 0u32 || h == 0u32 || w > 2048u32 || h > 2048u32 {
+        return .None
+    }
+    let aw: u64 = atlas.width.to_u64()
+    let ah: u64 = atlas.height.to_u64()
+    if aw == 0u64 || ah == 0u64 || aw > UI_PRELOAD_MAX_ATLAS_DIM || ah > UI_PRELOAD_MAX_ATLAS_DIM {
+        return .None
+    }
+    if atlas.pixels.len() < aw * ah * 4u64 {
+        return .None
+    }
+    let xu: u64 = x.to_u64()
+    let yu: u64 = y.to_u64()
+    let wu: u64 = w.to_u64()
+    let hu: u64 = h.to_u64()
+    if xu > aw || wu > aw - xu || yu > ah || hu > ah - yu {
+        return .None
+    }
+    let row_bytes: u64 = wu * 4u64
+    let stride: u64 = aw * 4u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(row_bytes * hu)
+    let src: [u8] = atlas.pixels.view_of()
+    let ry: u64 = 0u64
+    while ry < hu {
+        let src_off: u64 = (yu + ry) * stride + xu * 4u64
+        out.push_bytes(src[src_off..src_off + row_bytes])
+        ry += 1u64
+    }
+    .Some(image.RgbaImage {
+        width: w,
+        height: h,
+        pixels: out.into_vec(),
+    })
+}
+
+priv fn atlas_set_page_asset(mut slot: SlotAtlas, page_idx: u64, move asset: str) {
+    if page_idx >= UI_PRELOAD_MAX_ATLAS_PAGES || asset.len() == 0u64 || asset.len() > UI_PRELOAD_MAX_ATLAS_PATH_BYTES {
+        return
+    }
+    while slot.page_assets.len() <= page_idx {
+        slot.page_assets.push("")
+    }
+    slot.page_assets[page_idx] = move asset
+}
+
+priv fn atlas_parse_page_entry(el: std.json.Cursor, fallback_idx: u64) -> Option<(u64, str)> {
+    try {
+        if el.kind()? != .Object {
+            return .None
+        }
+        let pidx: u64 = match el.opt_field("index")? {
+            .Some(ic) => ic.as_u64()?,
+            .None => fallback_idx,
+        }
+        if pidx >= UI_PRELOAD_MAX_ATLAS_PAGES {
+            return .None
+        }
+        let asset: str = match el.opt_str("asset")? {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        if asset.len() == 0u64 || asset.len() > UI_PRELOAD_MAX_ATLAS_PATH_BYTES {
+            return .None
+        }
+        .Some((pidx, move asset))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn atlas_parse_sprite_entry(el: std.json.Cursor) -> Option<(str, AtlasSpriteRect)> {
+    try {
+        if el.kind()? != .Object {
+            return .None
+        }
+        let path: str = match el.opt_str("path")? {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        if path.len() == 0u64 || path.len() > UI_PRELOAD_MAX_ATLAS_PATH_BYTES {
+            return .None
+        }
+        let pidx: u64 = match el.opt_field("page")? {
+            .Some(pc) => pc.as_u64()?,
+            .None => 0u64,
+        }
+        if pidx >= UI_PRELOAD_MAX_ATLAS_PAGES {
+            return .None
+        }
+        let xv: u64 = match el.opt_u64("x")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let yv: u64 = match el.opt_u64("y")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let wv: u64 = match el.opt_u64("w")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let hv: u64 = match el.opt_u64("h")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if wv == 0u64 || hv == 0u64 || xv > 0xFFFF_FFFFu64 || yv > 0xFFFF_FFFFu64 || wv > 0xFFFF_FFFFu64 || hv > 0xFFFF_FFFFu64 {
+            return .None
+        }
+        .Some((move path, AtlasSpriteRect {
+            page: pidx.to_u32()
+            x: xv.to_u32()
+            y: yv.to_u32()
+            w: wv.to_u32()
+            h: hv.to_u32()
+        }))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn atlas_parse_manifest_bytes(mut slot: SlotAtlas, raw: [u8]) fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    if root.kind()? != .Object {
+        return
+    }
+    if root.opt_field("pages")? is .Some(pages_cur) {
+        if pages_cur.kind()? == .Array {
+            let it: std.json.Cursor = pages_cur
+            let pi: u64 = 0u64
+            while pi < UI_PRELOAD_MAX_ATLAS_PAGES {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(el) => {
+                        if atlas_parse_page_entry(el, pi) is .Some((pidx, asset)) {
+                            atlas_set_page_asset(mut slot, pidx, move asset)
+                        }
+                    },
+                }
+                pi += 1u64
+            }
+        }
+    }
+    if root.opt_field("asset")? is .Some(ac) {
+        if ac.kind()? == .Str {
+            let root_asset: str = ac.as_str()?
+            if slot.page_assets.len() == 0u64 || slot.page_assets[0u64].len() == 0u64 {
+                atlas_set_page_asset(mut slot, 0u64, move root_asset)
+            }
+        }
+    }
+    if root.opt_field("sprites")? is .Some(sp_cur) {
+        if sp_cur.kind()? == .Array {
+            let it: std.json.Cursor = sp_cur
+            let si: u64 = 0u64
+            while si < UI_PRELOAD_MAX_ATLAS_SPRITES {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(el) => {
+                        if atlas_parse_sprite_entry(el) is .Some((path, rect)) {
+                            if !slot.sprite_index.contains_str(path) {
+                                let ridx: u64 = slot.sprite_rects.len()
+                                slot.sprite_index.insert(path.clone(), ridx)
+                                slot.sprite_paths.push(move path)
+                                slot.sprite_rects.push(rect)
+                            }
+                        }
+                    },
+                }
+                si += 1u64
+            }
+        }
+    }
+}
+
+priv fn atlas_load_manifest(mut slot: SlotAtlas, clot_addr: u64, clot_len: u64) needs { sys.SysC } {
+    if slot.manifest_loaded {
+        return
+    }
+    slot.manifest_loaded = true
+    if clot_addr == 0u64 || clot_len == 0u64 {
+        return
+    }
+    let (addr, byte_len) = match clot_locate_asset(
+        clot_addr,
+        clot_len,
+        std.hash.xxh64(UI_PRELOAD_ATLAS_MANIFEST_PATH, 0u64),
+    ) {
+        .Some(v) => v,
+        .None => return,
+    }
+    if byte_len == 0u64 || byte_len > UI_PRELOAD_MAX_MANIFEST_BYTES {
+        return
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut buf.view_of_mut())
+    if !std.bytes.is_valid_utf8(buf.view_of()) {
+        return
+    }
+    try {
+        atlas_parse_manifest_bytes(mut slot, buf.view_of())?
+    } catch {
+        std.json.Bad { .. } => {
+            slot.page_assets.clear()
+            slot.sprite_paths.clear()
+            slot.sprite_rects.clear()
+            slot.sprite_index.clear()
+        },
+    }
+}
+
+priv fn atlas_try_decode_page_path(
+    clot_addr: u64,
+    clot_len: u64,
+    asset_path: str,
+    mut decode_count: u32,
+) -> Option<image.RgbaImage> needs { sys.SysC } {
+    let (addr, byte_len) = match clot_locate_asset(clot_addr, clot_len, std.hash.xxh64(asset_path, 0u64)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if byte_len == 0u64 || byte_len > UI_PRELOAD_MAX_ATLAS_PNG_BYTES {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut buf.view_of_mut())
+    decode_count += 1u32
+    try {
+        .Some(image.decode_png_rgba8(buf.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn atlas_ensure_slot_page(
+    mut slot: SlotAtlas,
+    mut decode_count: u32,
+    clot_addr: u64,
+    clot_len: u64,
+    page_idx: u64,
+) -> bool needs { sys.SysC } {
+    if page_idx >= UI_PRELOAD_MAX_ATLAS_PAGES {
+        return false
+    }
+    while slot.page_state.len() <= page_idx {
+        slot.page_state.push(0u8)
+        slot.page_images.push(empty_rgba_image())
+    }
+    let st: u8 = slot.page_state[page_idx]
+    if st == 2u8 {
+        return true
+    }
+    if st == 1u8 {
+        return false
+    }
+    slot.page_state[page_idx] = 1u8
+    let explicit: str = if page_idx < slot.page_assets.len() {
+        slot.page_assets[page_idx].clone()
+    } else {
+        ""
+    }
+    let decoded: Option<image.RgbaImage> = if explicit.len() > 0u64 {
+        atlas_try_decode_page_path(clot_addr, clot_len, explicit, mut decode_count)
+    } else if page_idx == 0u64 {
+        match atlas_try_decode_page_path(clot_addr, clot_len, "marrow/atlas_main.png", mut decode_count) {
+            .Some(v) => .Some(move v),
+            .None => match atlas_try_decode_page_path(clot_addr, clot_len, "marrow/atlas_0.png", mut decode_count) {
+                .Some(v) => .Some(move v),
+                .None => atlas_try_decode_page_path(clot_addr, clot_len, "marrow/atlas_page_0.png", mut decode_count),
+            },
+        }
+    } else {
+        let p_a: str = "marrow/atlas_${page_idx}.png"
+        match atlas_try_decode_page_path(clot_addr, clot_len, p_a, mut decode_count) {
+            .Some(v) => .Some(move v),
+            .None => {
+                let p_b: str = "marrow/atlas_page_${page_idx}.png"
+                atlas_try_decode_page_path(clot_addr, clot_len, p_b, mut decode_count)
+            },
+        }
+    }
+    if decoded is .Some(img) {
+        slot.page_images[page_idx] = move img
+        slot.page_state[page_idx] = 2u8
+        return true
+    }
+    false
+}
+
+priv fn atlas_cache_read_sprite(
+    mut cache: SlotAtlasCache,
     addrs: [u64; 16],
     lens: [u64; 16],
     vfs_path: str,
 ) -> Option<image.RgbaImage> needs { sys.SysC } {
+    atlas_cache_ensure_slots(mut cache)
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        let addr: u64 = addrs[s]
+        let len: u64 = lens[s]
+        if addr != 0u64 && len != 0u64 {
+            atlas_load_manifest(mut cache.slots[s], addr, len)
+            if cache.slots[s].sprite_index.lookup_str(vfs_path) is .Some(ridx) {
+                let rect: AtlasSpriteRect = cache.slots[s].sprite_rects[ridx]
+                let pidx: u64 = rect.page.to_u64()
+                if atlas_ensure_slot_page(mut cache.slots[s], mut cache.decode_count, addr, len, pidx) {
+                    if atlas_slice_rgba8(cache.slots[s].page_images[pidx], rect.x, rect.y, rect.w, rect.h) is .Some(img) {
+                        return .Some(move img)
+                    }
+                }
+            }
+        }
+        s += 1u64
+    }
+    .None
+}
+
+priv fn clot_read_png_rgba8(
+    addrs: [u64; 16],
+    lens: [u64; 16],
+    mut cache: SlotAtlasCache,
+    vfs_path: str,
+) -> Option<image.RgbaImage> needs { sys.SysC } {
     let (addr, byte_len) = match clot_slots_locate_asset(addrs, lens, std.hash.xxh64(vfs_path, 0u64)) {
         .Some(v) => v,
-        .None => return .None,
+        .None => return atlas_cache_read_sprite(mut cache, addrs, lens, vfs_path),
     }
     if byte_len == 0u64 || byte_len > UI_PRELOAD_MAX_PNG_BYTES {
         return .None
@@ -894,6 +1282,7 @@ priv fn try_register_clot_icon(
     mut ctx: ui.UiContext,
     addrs: [u64; 16],
     lens: [u64; 16],
+    mut cache: SlotAtlasCache,
     key_a: u64,
     key_b: u64,
     vfs_path: str,
@@ -913,7 +1302,7 @@ priv fn try_register_clot_icon(
     if icon_count >= UI_PRELOAD_MAX_ICONS {
         return false
     }
-    let img: image.RgbaImage = match clot_read_png_rgba8(addrs, lens, vfs_path) {
+    let img: image.RgbaImage = match clot_read_png_rgba8(addrs, lens, mut cache, vfs_path) {
         .Some(v) => v,
         .None => return false,
     }
@@ -932,13 +1321,14 @@ priv fn try_register_clot_sprite(
     mut ctx: ui.UiContext,
     addrs: [u64; 16],
     lens: [u64; 16],
+    mut cache: SlotAtlasCache,
     vfs_path: str,
     mut sprite_count: u32,
 ) -> bool needs { sys.SysC } {
     if sprite_count >= UI_PRELOAD_MAX_SPRITES {
         return false
     }
-    let img: image.RgbaImage = match clot_read_png_rgba8(addrs, lens, vfs_path) {
+    let img: image.RgbaImage = match clot_read_png_rgba8(addrs, lens, mut cache, vfs_path) {
         .Some(v) => v,
         .None => return false,
     }
@@ -959,62 +1349,63 @@ priv fn preload_clot_priority_icons(
     mut ctx: ui.UiContext,
     addrs: [u64; 16],
     lens: [u64; 16],
+    mut cache: SlotAtlasCache,
     mut icon_count: u32,
 ) needs { sys.SysC } {
     let _e0: bool = try_register_clot_icon(
-        mut ctx, addrs, lens,
+        mut ctx, addrs, lens, mut cache,
         content.id_hash_full("ember:forge"), 0u64,
         "assets/ember/textures/block/forge_front_on.png", mut icon_count,
     )
     let _e1: bool = try_register_clot_icon(
-        mut ctx, addrs, lens,
+        mut ctx, addrs, lens, mut cache,
         content.id_hash_full("ember:emberite_ore"), 0u64,
         "assets/ember/textures/block/emberite_ore.png", mut icon_count,
     )
     let _e2: bool = try_register_clot_icon(
-        mut ctx, addrs, lens,
+        mut ctx, addrs, lens, mut cache,
         content.id_hash_full("ember:ember_ingot"), content.id_hash_full("ember:ingot"),
         "assets/ember/textures/item/ember_ingot.png", mut icon_count,
     )
     if !try_register_clot_icon(
-        mut ctx, addrs, lens,
+        mut ctx, addrs, lens, mut cache,
         content.id_hash_full("ember:ember_shard"), content.id_hash_full("ember:ember_core"),
         "assets/ember/textures/item/ember_core.png", mut icon_count,
     ) {
         let _e3: bool = try_register_clot_icon(
-            mut ctx, addrs, lens,
+            mut ctx, addrs, lens, mut cache,
             content.id_hash_full("ember:ember_shard"), content.id_hash_full("ember:ember_core"),
             "assets/ember/textures/item/ember_shard.png", mut icon_count,
         )
     }
     if !try_register_clot_icon(
-        mut ctx, addrs, lens,
+        mut ctx, addrs, lens, mut cache,
         content.id_hash_full("ember:blade"), content.id_hash_full("ember:ember_blade"),
         "assets/ember/textures/item/ember_blade.png", mut icon_count,
     ) {
         let _e4: bool = try_register_clot_icon(
-            mut ctx, addrs, lens,
+            mut ctx, addrs, lens, mut cache,
             content.id_hash_full("ember:blade"), content.id_hash_full("ember:ember_blade"),
             "assets/ember/textures/item/blade.png", mut icon_count,
         )
     }
     let _e5: bool = try_register_clot_icon(
-        mut ctx, addrs, lens,
+        mut ctx, addrs, lens, mut cache,
         content.id_hash_full("ember:ember_pickaxe"), 0u64,
         "assets/ember/textures/item/ember_pickaxe.png", mut icon_count,
     )
     let _e6: bool = try_register_clot_icon(
-        mut ctx, addrs, lens,
+        mut ctx, addrs, lens, mut cache,
         content.id_hash_full("ember:ember_chestplate"), 0u64,
         "assets/ember/textures/item/ember_chestplate.png", mut icon_count,
     )
     let _e7: bool = try_register_clot_icon(
-        mut ctx, addrs, lens,
+        mut ctx, addrs, lens, mut cache,
         content.id_hash_full("ember:upgrade_speed"), 0u64,
         "assets/ember/textures/item/upgrade_speed.png", mut icon_count,
     )
     let _e8: bool = try_register_clot_icon(
-        mut ctx, addrs, lens,
+        mut ctx, addrs, lens, mut cache,
         content.id_hash_full("ember:upgrade_eff"), 0u64,
         "assets/ember/textures/item/upgrade_eff.png", mut icon_count,
     )
@@ -1026,7 +1417,7 @@ priv fn preload_clot_priority_icons(
             let leaf: str = reg[8u64..reg.len()].clone()
             let vpath: str = "assets/laserio/textures/item/${leaf}.png"
             let _li: bool = try_register_clot_icon(
-                mut ctx, addrs, lens,
+                mut ctx, addrs, lens, mut cache,
                 lid.to_u64(), content.id_hash_full(reg),
                 vpath, mut icon_count,
             )
@@ -1040,7 +1431,7 @@ priv fn preload_clot_priority_icons(
             let leaf: str = reg[8u64..reg.len()].clone()
             let vpath: str = "assets/laserio/textures/block/${leaf}.png"
             let _lb: bool = try_register_clot_icon(
-                mut ctx, addrs, lens,
+                mut ctx, addrs, lens, mut cache,
                 content.id_hash_full(reg), 0u64,
                 vpath, mut icon_count,
             )
@@ -1071,41 +1462,81 @@ priv fn is_extra_gui_sprite_path(p: str) -> bool {
         || p.starts_with("assets/jei/textures/gui/sprites/")
 }
 
+priv fn preload_classify_vfs_path(
+    mut ctx: ui.UiContext,
+    addrs: [u64; 16],
+    lens: [u64; 16],
+    mut cache: SlotAtlasCache,
+    move p: str,
+    mut seen_paths: Map<str, bool>,
+    mut extra_items: Vec<str>,
+    mut extra_sprites: Vec<str>,
+    mut sprite_count: u32,
+) needs { sys.SysC } {
+    if !p.ends_with(".png") || seen_paths.contains_str(p) {
+        return
+    }
+    seen_paths.insert(p.clone(), true)
+    if p.starts_with("assets/laserio/textures/gui/buttons/") {
+        let _ok: bool = try_register_clot_sprite(mut ctx, addrs, lens, mut cache, p, mut sprite_count)
+    } else if p.starts_with("assets/ember/textures/item/")
+        || p.starts_with("assets/laserio/textures/item/")
+    {
+        extra_items.push(move p)
+    } else if is_extra_gui_sprite_path(p) {
+        extra_sprites.push(move p)
+    }
+}
+
 priv fn preload_clot_vfs_scan(
     mut ctx: ui.UiContext,
     addrs: [u64; 16],
     lens: [u64; 16],
+    mut cache: SlotAtlasCache,
     mut icon_count: u32,
     mut sprite_count: u32,
 ) needs { sys.SysC } {
-    let list_vec: Vec<u8> = clot_slots_build_asset_list(addrs, lens, 0u64)
-    let raw: [u8] = list_vec.view_of()
-    if raw.len() == 0u64 {
-        return
-    }
+    let seen_paths: Map<str, bool> = Map.new<str, bool>()
     let extra_sprites: Vec<str> = Vec.new<str>()
     let extra_items: Vec<str> = Vec.new<str>()
-    let s: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= raw.len() {
-        if i == raw.len() || raw[i] == 0u8 {
-            if i > s + 4u64 {
-                let p: str = bytes_to_str(raw[s..i])
-                if p.ends_with(".png") {
-                    if p.starts_with("assets/laserio/textures/gui/buttons/") {
-                        let _ok: bool = try_register_clot_sprite(mut ctx, addrs, lens, p, mut sprite_count)
-                    } else if p.starts_with("assets/ember/textures/item/")
-                        || p.starts_with("assets/laserio/textures/item/")
-                    {
-                        extra_items.push(move p)
-                    } else if is_extra_gui_sprite_path(p) {
-                        extra_sprites.push(move p)
-                    }
+    let list_vec: Vec<u8> = clot_slots_build_asset_list(addrs, lens, 0u64)
+    let raw: [u8] = list_vec.view_of()
+    if raw.len() > 0u64 {
+        let s: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= raw.len() {
+            if i == raw.len() || raw[i] == 0u8 {
+                if i > s + 4u64 {
+                    let p: str = bytes_to_str(raw[s..i])
+                    preload_classify_vfs_path(
+                        mut ctx, addrs, lens, mut cache, move p,
+                        mut seen_paths, mut extra_items, mut extra_sprites, mut sprite_count,
+                    )
                 }
+                s = i + 1u64
             }
-            s = i + 1u64
+            i += 1u64
         }
-        i += 1u64
+    }
+    atlas_cache_ensure_slots(mut cache)
+    let slot_i: u64 = 0u64
+    while slot_i < MAX_MMAP_SLOTS.to_u64() {
+        let addr: u64 = addrs[slot_i]
+        let len: u64 = lens[slot_i]
+        if addr != 0u64 && len != 0u64 {
+            atlas_load_manifest(mut cache.slots[slot_i], addr, len)
+            let pn: u64 = cache.slots[slot_i].sprite_paths.len()
+            let pi: u64 = 0u64
+            while pi < pn {
+                let p: str = cache.slots[slot_i].sprite_paths[pi].clone()
+                preload_classify_vfs_path(
+                    mut ctx, addrs, lens, mut cache, move p,
+                    mut seen_paths, mut extra_items, mut extra_sprites, mut sprite_count,
+                )
+                pi += 1u64
+            }
+        }
+        slot_i += 1u64
     }
     let ei: u64 = 0u64
     while ei < extra_items.len() && icon_count < UI_PRELOAD_MAX_ICONS {
@@ -1114,7 +1545,7 @@ priv fn preload_clot_vfs_scan(
             let stem: str = p[27u64..(p.len() - 4u64)].clone()
             if !has_slash(stem) {
                 let _ok: bool = try_register_clot_icon(
-                    mut ctx, addrs, lens,
+                    mut ctx, addrs, lens, mut cache,
                     content.id_hash_full("ember:${stem}"), 0u64,
                     p, mut icon_count,
                 )
@@ -1123,7 +1554,7 @@ priv fn preload_clot_vfs_scan(
             let stem: str = p[29u64..(p.len() - 4u64)].clone()
             if !has_slash(stem) {
                 let _ok: bool = try_register_clot_icon(
-                    mut ctx, addrs, lens,
+                    mut ctx, addrs, lens, mut cache,
                     content.id_hash_full("laserio:${stem}"), 0u64,
                     p, mut icon_count,
                 )
@@ -1133,7 +1564,7 @@ priv fn preload_clot_vfs_scan(
     }
     let si: u64 = 0u64
     while si < extra_sprites.len() && sprite_count < UI_PRELOAD_MAX_SPRITES {
-        let _ok: bool = try_register_clot_sprite(mut ctx, addrs, lens, extra_sprites[si].clone(), mut sprite_count)
+        let _ok: bool = try_register_clot_sprite(mut ctx, addrs, lens, mut cache, extra_sprites[si].clone(), mut sprite_count)
         si += 1u64
     }
 }
@@ -1304,14 +1735,15 @@ pub fn preload_ui_icons(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sy
     }
     let icon_count: u32 = 0u32
     let sprite_count: u32 = 0u32
+    let atlas_cache: SlotAtlasCache = slot_atlas_cache_new()
     if has_clot {
-        preload_clot_priority_icons(mut ctx, core.clot_addrs, core.clot_lens, mut icon_count)
+        preload_clot_priority_icons(mut ctx, core.clot_addrs, core.clot_lens, mut atlas_cache, mut icon_count)
     }
     if has_jar {
         preload_vanilla_jar_icons(mut ctx, core.mc_jar_path, mut icon_count)
     }
     if has_clot {
-        preload_clot_vfs_scan(mut ctx, core.clot_addrs, core.clot_lens, mut icon_count, mut sprite_count)
+        preload_clot_vfs_scan(mut ctx, core.clot_addrs, core.clot_lens, mut atlas_cache, mut icon_count, mut sprite_count)
     }
 }
 priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i64 needs { sys.SysC, RtC } {
@@ -2448,6 +2880,148 @@ pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
     mount_clot_inner(mut core, slot.to_u32(), path_vec.view_of())
 }
 
+priv fn split_content_id(raw_id: [u8]) -> Option<(str, str)> {
+    let n: u64 = raw_id.len()
+    if n < 3u64 {
+        return .None
+    }
+    let colon: u64 = 0u64
+    while colon < n && raw_id[colon] != ':' {
+        colon += 1u64
+    }
+    if colon == 0u64 || colon + 1u64 >= n {
+        return .None
+    }
+    .Some((bytes_to_str(raw_id[0u64..colon]), bytes_to_str(raw_id[colon + 1u64..n])))
+}
+
+priv fn clot_slots_merge_content_defs(addrs: [u64; 16], lens: [u64; 16]) -> Vec<u8> needs { sys.SysC } {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let seen_blocks: Map<u64, bool> = Map.new<u64, bool>()
+    let seen_items: Map<u64, bool> = Map.new<u64, bool>()
+    let seen_entities: Map<u64, bool> = Map.new<u64, bool>()
+    let total_read: u64 = 0u64
+    let valid_slots: u32 = 0u32
+    let first_valid: Vec<u8> = Vec.new<u8>()
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        let addr: u64 = addrs[s]
+        let len: u64 = lens[s]
+        if addr != 0u64 && len != 0u64 {
+            if clot_section_bounds(addr, len, pack.SECT_CONTENT_DEFS) is .Some((sec_off, _elem, byte_len)) {
+                if byte_len > 0u64 && byte_len <= MAX_CLOT_VERIFY_BYTES - total_read {
+                    total_read += byte_len
+                    let raw_buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+                    sys.SysC.msys_mem_copy(addr + sec_off, mut raw_buf.view_of_mut())
+                    let raw: [u8] = raw_buf.view_of()
+                    if content.ContentPackView.open(raw) is .Ok { value } {
+                        let view: content.ContentPackView = value
+                        let has_shapes: bool = content.block_shape_count(raw) > 0u32
+                        let bn: u32 = view.count(content.TBL_BLOCK)
+                        let bi: u32 = 0u32
+                        while bi < bn {
+                            if content.block_at(raw, bi) is .Some(d) {
+                                if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                                    let key: u64 = content.id_hash(ns, path)
+                                    if !seen_blocks.contains(key) {
+                                        seen_blocks.insert(key, true)
+                                        if has_shapes {
+                                            b.add_block_with_shape(ns, path, d, content.block_shape_at(raw, bi))
+                                        } else {
+                                            b.add_block(ns, path, d)
+                                        }
+                                    }
+                                }
+                            }
+                            bi += 1u32
+                        }
+                        let in_cnt: u32 = view.count(content.TBL_ITEM)
+                        let ii: u32 = 0u32
+                        while ii < in_cnt {
+                            if content.item_at(raw, ii) is .Some(d) {
+                                if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                                    let key: u64 = content.id_hash(ns, path)
+                                    if !seen_items.contains(key) {
+                                        seen_items.insert(key, true)
+                                        b.add_item(ns, path, d)
+                                    }
+                                }
+                            }
+                            ii += 1u32
+                        }
+                        let en: u32 = view.count(content.TBL_ENTITY)
+                        let ei: u32 = 0u32
+                        while ei < en {
+                            if content.entity_at(raw, ei) is .Some(d) {
+                                if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                                    let key: u64 = content.id_hash(ns, path)
+                                    if !seen_entities.contains(key) {
+                                        seen_entities.insert(key, true)
+                                        b.add_entity(ns, path, d)
+                                    }
+                                }
+                            }
+                            ei += 1u32
+                        }
+                        valid_slots += 1u32
+                        if valid_slots == 1u32 {
+                            first_valid = move raw_buf
+                        } else {
+                            first_valid.clear()
+                        }
+                    }
+                }
+            }
+        }
+        s += 1u64
+    }
+    if valid_slots == 0u32 {
+        return Vec.new<u8>()
+    }
+    if valid_slots == 1u32 {
+        return move first_valid
+    }
+    b.finish()
+}
+
+priv fn query_clot_content_defs(
+    addrs: [u64; 16],
+    lens: [u64; 16],
+    out_ptr: u64,
+    out_len: u64,
+) -> i64 needs { sys.SysC, RtC } {
+    let found: u32 = 0u32
+    let first_addr: u64 = 0u64
+    let first_len: u64 = 0u64
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        if addrs[s] != 0u64 && lens[s] != 0u64 {
+            if clot_section_bounds(addrs[s], lens[s], pack.SECT_CONTENT_DEFS) is .Some((sec_off, _elem, byte_len)) {
+                if found == 0u32 {
+                    first_addr = addrs[s] + sec_off
+                    first_len = byte_len
+                }
+                found += 1u32
+            }
+        }
+        s += 1u64
+    }
+    if found == 0u32 {
+        return 0i64
+    }
+    if found >= 2u32 {
+        let merged: Vec<u8> = clot_slots_merge_content_defs(addrs, lens)
+        if merged.len() > 0u64 {
+            return write_query_bytes(merged.view_of(), out_ptr, out_len)
+        }
+    }
+    if out_ptr != 0u64 && out_len > 0u64 && first_len > 0u64 {
+        let copy_n: u64 = if first_len < out_len { first_len } else { out_len }
+        RtC.mrt_mem_copy_raw(out_ptr, first_addr, copy_n)
+    }
+    first_len.to_i64()
+}
+
 /// Answers a two-step `(NULL, 0)` sizing-probe `wire.QUERY_*` request.
 pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { sys.SysC, RtC } {
     RtC.mrt_lock()
@@ -2500,6 +3074,8 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
     } else if kind == wire.QUERY_CLOT_SECTION {
         if arg >= pack.MAX_SECTIONS {
             -1i64
+        } else if arg == pack.SECT_CONTENT_DEFS {
+            query_clot_content_defs(core.clot_addrs, core.clot_lens, out_ptr, out_len)
         } else {
             match clot_slots_locate_section(core.clot_addrs, core.clot_lens, arg) {
                 .None => 0i64,
