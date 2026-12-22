@@ -85,3 +85,18 @@ export const TICK_BARS: TickBar[] = [
   { label: "Java direct OOP", us: 80.03, detail: "2.71× slower" },
   { label: "Java HashMap", us: 181.44, detail: "180 KB/tick" },
 ];
+
+export interface VesselParityRow {
+  machine: "Adais" | "Blade" | "MacBook Air";
+  spec: string;
+  vanillaFps: number | null;
+  neoforgePerfFps: number | null;
+  marrowVesselFps: number | null;
+}
+
+// Keep FPS fields null until populated from matched idle blood_bench captures.
+export const VESSEL_PARITY_ROWS: VesselParityRow[] = [
+  { machine: "Adais", spec: "RTX 5070 Ti", vanillaFps: null, neoforgePerfFps: null, marrowVesselFps: null },
+  { machine: "Blade", spec: "i7-12800H", vanillaFps: null, neoforgePerfFps: null, marrowVesselFps: null },
+  { machine: "MacBook Air", spec: "Apple M4", vanillaFps: null, neoforgePerfFps: null, marrowVesselFps: null },
+];

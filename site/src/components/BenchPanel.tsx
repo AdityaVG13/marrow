@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { FPS_GROUPS, TICK_BARS } from "../data/benchmarks";
+import { FPS_GROUPS, TICK_BARS, VESSEL_PARITY_ROWS } from "../data/benchmarks";
+import { VesselParityStrip } from "./VesselParityStrip";
 
 function fmtFps(v: number): string {
   return v.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -273,6 +274,8 @@ export function BenchPanel() {
           <p className="bench-card-foot">Windows x64 · No debugger or restart · Measured on Marrow</p>
         </article>
       </div>
+
+      <VesselParityStrip rows={VESSEL_PARITY_ROWS} />
 
       <p className="bench-footnote">
         Frame rate numbers are from the prior Bloodstream 1.21.1 baseline (same NeoForge 1.21.1 + Sodium,
