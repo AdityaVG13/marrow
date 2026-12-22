@@ -15,9 +15,11 @@ import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +28,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -86,6 +89,11 @@ public final class MinecraftAdapter26
     private static final int CMD_BLOCK_BATCH_ENTRY_BYTES = 16;
     private static final int CMD_DIRTY_CHUNK_MIN_BYTES = 16;
     private static final int CMD_MARK_SECTION_DIRTY_MIN_BYTES = 12;
+    private static final int CMD_OPEN_SCREEN_MIN_BYTES = 16;
+    private static final String[] MOVEMENT_KEY_FIELDS = {
+        "keyUp", "keyDown", "keyLeft", "keyRight",
+        "keyJump", "keyShift", "keySprint", "keyAttack", "keyUse"
+    };
     private static final int MAX_BLOCK_BATCH_COUNT = 65536;
     private static final int SET_BLOCK_UPDATE_CLIENTS = 2;
     private static final int SET_BLOCK_UPDATE_ALL = 3;
@@ -95,6 +103,9 @@ public final class MinecraftAdapter26
     private static final int GLFW_KEY_REPEAT = InputDpiNormalizer.KEY_ACTION_REPEAT;
     private static final int GLFW_VISIBLE = 0x00020004;
     private static final int GLFW_FALSE = 0;
+    private static final int GLFW_CURSOR = 0x00033001;
+    private static final int GLFW_CURSOR_NORMAL = 0x00034001;
+    private static final int GLFW_CURSOR_DISABLED = 0x00034003;
 
     private static final int CMD_STORAGE_TRANSFER_HEADER_BYTES = 40;
     private static final int STORAGE_FLAG_SIMULATE = 1 << 0;
@@ -168,6 +179,8 @@ public final class MinecraftAdapter26
     private static final MethodType MT_BA_O = MethodType.methodType(byte[].class, Object.class);
     private static final MethodType MT_IA_OO = MethodType.methodType(int[].class, Object.class, Object.class);
     private static final MethodType MT_V_II = MethodType.methodType(void.class, int.class, int.class);
+    private static final MethodType MT_V_JII = MethodType.methodType(void.class, long.class, int.class, int.class);
+    private static final MethodType MT_V_OZ = MethodType.methodType(void.class, Object.class, boolean.class);
 
     private static volatile MinecraftAdapter26 active;
     private static volatile FallbackRedirects fallbackRedirects;
@@ -194,6 +207,232 @@ public final class MinecraftAdapter26
     private volatile boolean loggedAtlasNotReady;
     private volatile boolean loggedLightmapNotReady;
     private volatile boolean splashDone;
+    private volatile boolean quitRequested;
+    private volatile long windowHandle;
+    private volatile boolean marrowScreenOpen;
+    private volatile int marrowScreenId;
+    private volatile MethodHandle glfwSetInputModeHandle;
+    private volatile ClassLoader glfwSetInputModeLoader;
+    private volatile boolean glfwSetInputModeProbed;
+
+    private final MarrowBridge.Bridge26 bridge26 = new MarrowBridge.Bridge26() {
+        @Override
+        public void onMinecraftInit(Object mc) {
+            MinecraftAdapter26.onMinecraftInit(mc);
+        }
+        @Override
+        public void onClientTickHook(Object mc) {
+            MinecraftAdapter26.onClientTickHook(mc);
+        }
+        @Override
+        public void onRunTickHead(Object mc, boolean advanceTime) {
+            MinecraftAdapter26.onRunTickHead(mc, advanceTime);
+        }
+        @Override
+        public void onRunTickTail(Object mc, boolean advanceTime) {
+            MinecraftAdapter26.onRunTickTail(mc, advanceTime);
+        }
+        @Override
+        public void onRenderFrameHead(Object mc, boolean renderLevel) {
+            MinecraftAdapter26.onRenderFrameHead(mc, renderLevel);
+        }
+        @Override
+        public void onPreFlipFrame(Object mc) {
+            MinecraftAdapter26.onPreFlipFrame(mc);
+        }
+        @Override
+        public void onRenderFrameTail(Object mc, boolean renderLevel) {
+            MinecraftAdapter26.onRenderFrameTail(mc, renderLevel);
+        }
+        @Override
+        public void onResizeDisplay(Object mc) {
+            MinecraftAdapter26.onResizeDisplay(mc);
+        }
+        @Override
+        public void onMinecraftClose(Object mc) {
+            MinecraftAdapter26.onMinecraftClose(mc);
+        }
+        @Override
+        public void onSetLevel(Object mc, Object level) {
+            MinecraftAdapter26.onSetLevel(mc, level);
+        }
+        @Override
+        public boolean onStartUseItem(Object mc) {
+            return MinecraftAdapter26.onStartUseItem(mc);
+        }
+        @Override
+        public void onLevelRenderTail(Object levelRenderer, Object deltaTracker, Object cameraRenderState, Object modelViewMatrix, Object chunkSectionsToRender) {
+            MinecraftAdapter26.onLevelRenderTail(levelRenderer, deltaTracker, cameraRenderState, modelViewMatrix, chunkSectionsToRender);
+        }
+        @Override
+        public void onSectionDirty(Object levelRenderer, int sx, int sy, int sz) {
+            MinecraftAdapter26.onSectionDirty(levelRenderer, sx, sy, sz);
+        }
+        @Override
+        public void onSectionDirtyImmediate(Object levelRenderer, int sx, int sy, int sz, boolean immediate) {
+            MinecraftAdapter26.onSectionDirtyImmediate(levelRenderer, sx, sy, sz, immediate);
+        }
+        @Override
+        public boolean onTerrainDraw(Object sections, Object group, Object sampler) {
+            return MinecraftAdapter26.onTerrainDraw(sections, group, sampler);
+        }
+        @Override
+        public void onGameRenderLevelHead(Object gameRenderer, Object deltaTracker) {
+            MinecraftAdapter26.onGameRenderLevelHead(gameRenderer, deltaTracker);
+        }
+        @Override
+        public void onGameRenderLevelTail(Object gameRenderer, Object deltaTracker) {
+            MinecraftAdapter26.onGameRenderLevelTail(gameRenderer, deltaTracker);
+        }
+        @Override
+        public void onExtractCamera(Object gameRenderer, Object deltaTracker, float partialTick, float fovPartialTick) {
+            MinecraftAdapter26.onExtractCamera(gameRenderer, deltaTracker, partialTick, fovPartialTick);
+        }
+        @Override
+        public void onGameRendererResize(Object gameRenderer, int width, int height) {
+            MinecraftAdapter26.onGameRendererResize(gameRenderer, width, height);
+        }
+        @Override
+        public float redirectGetFov(Object camera) {
+            return MinecraftAdapter26.redirectGetFov(camera);
+        }
+        @Override
+        public void onCameraUpdate(Object camera, Object deltaTracker) {
+            MinecraftAdapter26.onCameraUpdate(camera, deltaTracker);
+        }
+        @Override
+        public void onCameraExtractRenderState(Object camera, Object cameraRenderState, float partialTick) {
+            MinecraftAdapter26.onCameraExtractRenderState(camera, cameraRenderState, partialTick);
+        }
+        @Override
+        public void redirectSetupPerspective(Object projection, float zNear, float zFar, float fov, float width, float height) {
+            MinecraftAdapter26.redirectSetupPerspective(projection, zNear, zFar, fov, width, height);
+        }
+        @Override
+        public void onHudCachePre(Object gui, Object graphics, Object deltaTracker) {
+            MinecraftAdapter26.onHudCachePre(gui, graphics, deltaTracker);
+        }
+        @Override
+        public void onGuiExtractTail(Object gui, Object graphics, Object deltaTracker) {
+            MinecraftAdapter26.onGuiExtractTail(gui, graphics, deltaTracker);
+        }
+        @Override
+        public boolean onKeyPress(Object handler, long window, int action, Object keyEvent) {
+            return MinecraftAdapter26.onKeyPress(handler, window, action, keyEvent);
+        }
+        @Override
+        public boolean onCharTyped(Object handler, long window, Object charEvent) {
+            return MinecraftAdapter26.onCharTyped(handler, window, charEvent);
+        }
+        @Override
+        public void onMouseMove(Object handler, long window, double xpos, double ypos) {
+            MinecraftAdapter26.onMouseMove(handler, window, xpos, ypos);
+        }
+        @Override
+        public boolean onMouseButton(Object handler, long window, Object buttonInfo, int action) {
+            return MinecraftAdapter26.onMouseButton(handler, window, buttonInfo, action);
+        }
+        @Override
+        public boolean onMouseScroll(Object handler, long window, double xoffset, double yoffset) {
+            return MinecraftAdapter26.onMouseScroll(handler, window, xoffset, yoffset);
+        }
+        @Override
+        public void onWindowFocus(Object window, long handle, boolean focused) {
+            MinecraftAdapter26.onWindowFocus(window, handle, focused);
+        }
+        @Override
+        public void onWindowIconify(Object window, long handle, boolean iconified) {
+            MinecraftAdapter26.onWindowIconify(window, handle, iconified);
+        }
+        @Override
+        public void onFramebufferResize(Object window, long handle, int width, int height) {
+            MinecraftAdapter26.onFramebufferResize(window, handle, width, height);
+        }
+        @Override
+        public void onServerLoadLevel(Object server) {
+            MinecraftAdapter26.onServerLoadLevel(server);
+        }
+        @Override
+        public void onServerTickHook(Object server, Object haveTime) {
+            MinecraftAdapter26.onServerTickHook(server, haveTime);
+        }
+        @Override
+        public void onSaveEverything(Object server, boolean suppressLog, boolean flush, boolean forced) {
+            MinecraftAdapter26.onSaveEverything(server, suppressLog, flush, forced);
+        }
+        @Override
+        public void onStopServer(Object server) {
+            MinecraftAdapter26.onStopServer(server);
+        }
+        @Override
+        public void onServerLevelTick(Object serverLevel, Object haveTime) {
+            MinecraftAdapter26.onServerLevelTick(serverLevel, haveTime);
+        }
+        @Override
+        public void onBlockStateChange(Object serverLevel, Object pos, Object oldState, Object newState) {
+            MinecraftAdapter26.onBlockStateChange(serverLevel, pos, oldState, newState);
+        }
+        @Override
+        public void onChunkLoad(Object serverLevel, Object chunk) {
+            MinecraftAdapter26.onChunkLoad(serverLevel, chunk);
+        }
+        @Override
+        public void onChunkUnload(Object serverLevel, Object chunk) {
+            MinecraftAdapter26.onChunkUnload(serverLevel, chunk);
+        }
+        @Override
+        public void onLevelSetBlock(Object level, Object pos, Object newState, int flags, int recursionLeft) {
+            MinecraftAdapter26.onLevelSetBlock(level, pos, newState, flags, recursionLeft);
+        }
+        @Override
+        public void onPlayerJoinHook(Object playerList, Object connection, Object serverPlayer, Object cookie) {
+            MinecraftAdapter26.onPlayerJoinHook(playerList, connection, serverPlayer, cookie);
+        }
+        @Override
+        public void onPlayerLeaveHook(Object playerList, Object serverPlayer) {
+            MinecraftAdapter26.onPlayerLeaveHook(playerList, serverPlayer);
+        }
+        @Override
+        public void onCustomPayload(Object listener, Object packet) {
+            MinecraftAdapter26.onCustomPayload(listener, packet);
+        }
+        @Override
+        public Object redirectUseItemOn(Object gameMode, Object player, Object level, Object stack, Object hand, Object hitResult) {
+            return MinecraftAdapter26.redirectUseItemOn(gameMode, player, level, stack, hand, hitResult);
+        }
+        @Override
+        public void onUseItemOnHead(Object gameMode, Object player, Object level, Object stack, Object hand, Object hitResult) {
+            MinecraftAdapter26.onUseItemOnHead(gameMode, player, level, stack, hand, hitResult);
+        }
+        @Override
+        public boolean onDestroyBlockHead(Object gameMode, Object pos) {
+            return MinecraftAdapter26.onDestroyBlockHead(gameMode, pos);
+        }
+        @Override
+        public void onDestroyBlockTail(Object gameMode, Object pos) {
+            MinecraftAdapter26.onDestroyBlockTail(gameMode, pos);
+        }
+        @Override
+        public void onRegisterContentHook() {
+            MinecraftAdapter26.onRegisterContentHook();
+        }
+        @Override
+        public void onModelReloadBegin(Object modelManager) {
+            MinecraftAdapter26.onModelReloadBegin(modelManager);
+        }
+        @Override
+        public void onModelApplyTail(Object modelManager, Object reloadState) {
+            MinecraftAdapter26.onModelApplyTail(modelManager, reloadState);
+        }
+        @Override
+        public void onComputeFogColor(Object fogRenderer, Object camera, float partialTick, Object level, int renderDistanceChunks, float darkenWorldAmount, Object outColor) {
+            MinecraftAdapter26.onComputeFogColor(fogRenderer, camera, partialTick, level, renderDistanceChunks, darkenWorldAmount, outColor);
+        }
+        @Override
+        public void onSetupFog(Object fogRenderer, Object camera, int renderDistanceChunks, Object deltaTracker, float darkenWorldAmount, Object level) {
+            MinecraftAdapter26.onSetupFog(fogRenderer, camera, renderDistanceChunks, deltaTracker, darkenWorldAmount, level);
+        }
+    };
 
     private volatile SectionDirtyListener sectionDirtyListener;
     private volatile ContentRegistrationListener contentRegistrationListener;
@@ -315,7 +554,9 @@ public final class MinecraftAdapter26
         ensureChunkIngestRing();
         ensurePlayerInvRegion();
 
+        quitRequested = false;
         active = this;
+        MarrowBridge.setBridge26(bridge26);
         installed = true;
     }
 
@@ -325,9 +566,15 @@ public final class MinecraftAdapter26
             return;
         }
         installed = false;
+        if (MarrowBridge.bridge26 == bridge26) {
+            MarrowBridge.setBridge26(null);
+        }
         if (active == this) {
             active = null;
         }
+        marrowScreenOpen = false;
+        marrowScreenId = 0;
+        quitRequested = false;
         if (MarrowBridge.dispatcher == this) {
             MarrowBridge.dispatcher = previousDispatcher;
         }
@@ -418,6 +665,26 @@ public final class MinecraftAdapter26
     /** Returns {@code true} when rendering should be throttled (unfocused or iconified). */
     public boolean shouldThrottleRender() {
         return !windowFocused || windowIconified;
+    }
+
+    /** Returns the most recently observed GLFW window handle ({@code 0} when unknown). */
+    public long windowHandle() {
+        return windowHandle;
+    }
+
+    /** Returns {@code true} while a Marrow-owned GUI screen is open on this client. */
+    public boolean isMarrowScreenOpen() {
+        return marrowScreenOpen;
+    }
+
+    /** Returns the currently tracked Marrow screen ID ({@code 0} when closed). */
+    public int marrowScreenId() {
+        return marrowScreenId;
+    }
+
+    /** Returns {@code true} once {@code OUT_QUIT} has triggered {@code Minecraft.stop()}. */
+    public boolean isQuitRequested() {
+        return quitRequested;
     }
 
     /** Returns the most recently observed GL texture ID for the terrain atlas. */
@@ -844,6 +1111,9 @@ public final class MinecraftAdapter26
         if (a == null) {
             return false;
         }
+        if (window != 0L) {
+            a.windowHandle = window;
+        }
         try {
             return a.handleKeyPress(handler, action, keyEvent);
         } catch (Throwable t) {
@@ -857,6 +1127,9 @@ public final class MinecraftAdapter26
         if (a == null) {
             return false;
         }
+        if (window != 0L) {
+            a.windowHandle = window;
+        }
         try {
             return a.handleCharTyped(handler, charEvent);
         } catch (Throwable t) {
@@ -868,6 +1141,9 @@ public final class MinecraftAdapter26
     public static void onMouseMove(Object handler, long window, double xpos, double ypos) {
         MinecraftAdapter26 a = active;
         if (a != null) {
+            if (window != 0L) {
+                a.windowHandle = window;
+            }
             try {
                 a.handleMouseMove(xpos, ypos);
             } catch (Throwable t) {
@@ -880,6 +1156,9 @@ public final class MinecraftAdapter26
         MinecraftAdapter26 a = active;
         if (a == null) {
             return false;
+        }
+        if (window != 0L) {
+            a.windowHandle = window;
         }
         try {
             return a.handleMouseButton(handler, buttonInfo, action);
@@ -894,6 +1173,9 @@ public final class MinecraftAdapter26
         if (a == null) {
             return false;
         }
+        if (window != 0L) {
+            a.windowHandle = window;
+        }
         try {
             return a.handleMouseScroll(xoffset, yoffset);
         } catch (Throwable t) {
@@ -905,6 +1187,9 @@ public final class MinecraftAdapter26
     public static void onWindowFocus(Object window, long handle, boolean focused) {
         MinecraftAdapter26 a = active;
         if (a != null) {
+            if (handle != 0L) {
+                a.windowHandle = handle;
+            }
             try {
                 a.handleWindowFocus(window, focused);
             } catch (Throwable t) {
@@ -916,6 +1201,9 @@ public final class MinecraftAdapter26
     public static void onWindowIconify(Object window, long handle, boolean iconified) {
         MinecraftAdapter26 a = active;
         if (a != null) {
+            if (handle != 0L) {
+                a.windowHandle = handle;
+            }
             try {
                 a.handleWindowIconify(window, iconified);
             } catch (Throwable t) {
@@ -927,6 +1215,9 @@ public final class MinecraftAdapter26
     public static void onFramebufferResize(Object window, long handle, int width, int height) {
         MinecraftAdapter26 a = active;
         if (a != null) {
+            if (handle != 0L) {
+                a.windowHandle = handle;
+            }
             try {
                 a.handleFramebufferResize(window, width, height);
             } catch (Throwable t) {
@@ -1270,11 +1561,13 @@ public final class MinecraftAdapter26
         if (mc != null) {
             extractViewportAndTargets(mc);
         }
-        runtime.onFrameBegin(mc);
+        int out = runtime.onFrameBegin(mc);
+        applyClientControlOutputs(mc, out);
     }
 
     private void handleRunTickTail(Object mc, boolean advanceTime) {
-        runtime.onFrameEnd(mc);
+        int out = runtime.onFrameEnd(mc);
+        applyClientControlOutputs(mc, out);
     }
 
     private void handleClientTick(Object mc) throws Throwable {
@@ -1286,7 +1579,9 @@ public final class MinecraftAdapter26
             }
             extractClientPlayerState(mc);
         }
-        runtime.onClientTick(mc, HostAbi.MC_26_1_2);
+        int out = runtime.onClientTick(mc, HostAbi.MC_26_1_2);
+        applyClientControlOutputs(mc, out);
+        ensureCursorReleasedWhileScreenOpen();
     }
 
     private void handleRenderFrameHead(Object mc, boolean renderLevel) throws Throwable {
@@ -1306,7 +1601,8 @@ public final class MinecraftAdapter26
         if (hudDispatchedFrame != curFrame) {
             hudDispatchedFrame = curFrame;
             float pt = readPartialTickFromMinecraft(mc);
-            runtime.onHud2d(mc, pt, HostAbi.MC_26_1_2);
+            int out = runtime.onHud2d(mc, pt, HostAbi.MC_26_1_2);
+            applyClientControlOutputs(mc, out);
         }
     }
 
@@ -1349,6 +1645,9 @@ public final class MinecraftAdapter26
     }
 
     private void handleShutdown(Object mc) {
+        quitRequested = true;
+        marrowScreenOpen = false;
+        marrowScreenId = 0;
         activeSoundVoices.clear();
         runtime.setSoundPlayer(null);
         runtime.shutdown();
@@ -1358,6 +1657,10 @@ public final class MinecraftAdapter26
         if (mc != null) {
             this.minecraftInstance = mc;
         }
+        if (level == null && marrowScreenOpen) {
+            marrowScreenOpen = false;
+            marrowScreenId = 0;
+        }
         atlasDirty = true;
         ClientLevelListener listener = clientLevelListener;
         if (listener != null) {
@@ -1366,9 +1669,13 @@ public final class MinecraftAdapter26
     }
 
     private boolean handleStartUseItem(Object mc) {
+        if (marrowScreenOpen && !isVanillaScreenOpen()) {
+            return true;
+        }
         runtime.pushClientEvent(HostAbi.EV_ITEM_USE, runtime.inputNormalizer().getKeyModsMask(), 0, 0, 0);
         int out = runtime.dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
         runtime.syncClientOutputs(out);
+        applyClientControlOutputs(mc, out);
         return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
@@ -1421,6 +1728,7 @@ public final class MinecraftAdapter26
         runtime.flushRenderToHostFrame();
         int out = runtime.dispatchIfActive(HostAbi.HOOK_TERRAIN_DRAW);
         runtime.syncClientOutputs(out);
+        applyClientControlOutputs(minecraftInstance, out);
         return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
     }
 
@@ -1519,6 +1827,7 @@ public final class MinecraftAdapter26
         }
         int out = runtime.dispatchIfActive(HostAbi.HOOK_HUD_CACHE);
         runtime.syncClientOutputs(out);
+        applyClientControlOutputs(minecraftInstance, out);
     }
 
     private void handleGuiExtractTail(Object gui, Object deltaTracker) throws Throwable {
@@ -1528,7 +1837,8 @@ public final class MinecraftAdapter26
         long curFrame = runtime.frameCount();
         if (hudDispatchedFrame != curFrame) {
             hudDispatchedFrame = curFrame;
-            runtime.onHud2d(gui, effectivePt, HostAbi.MC_26_1_2);
+            int out = runtime.onHud2d(gui, effectivePt, HostAbi.MC_26_1_2);
+            applyClientControlOutputs(minecraftInstance, out);
         }
     }
 
@@ -1557,6 +1867,8 @@ public final class MinecraftAdapter26
             runtime.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) wordIdx * 8L, keyBitmapWords[wordIdx]);
         }
 
+        boolean wasOpen = marrowScreenOpen;
+        boolean vanillaOpen = isVanillaScreenOpen();
         boolean suppressEscape = false;
         if (key == InputDpiNormalizer.KEY_ESCAPE) {
             if (action == InputDpiNormalizer.KEY_ACTION_RELEASE) {
@@ -1572,17 +1884,30 @@ public final class MinecraftAdapter26
         runtime.flushInputToHostFrame();
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
         runtime.syncClientOutputs(out);
+        applyClientControlOutputs(minecraftInstance, out);
         boolean cancelled = (out & HostAbi.OUT_CANCEL_EVENT) != 0;
-        if (key == InputDpiNormalizer.KEY_ESCAPE && cancelled && action == GLFW_KEY_PRESS) {
-            input.tryConsumeEscapePress();
+        boolean screenOpen = (wasOpen || marrowScreenOpen) && !vanillaOpen;
+        if (key == InputDpiNormalizer.KEY_ESCAPE) {
+            if (action == GLFW_KEY_PRESS && screenOpen) {
+                input.tryConsumeEscapePress();
+                if (marrowScreenOpen) {
+                    onOpenScreen(0, 0, 0, 0L, false);
+                }
+                return true;
+            }
+            if (cancelled && action == GLFW_KEY_PRESS) {
+                input.tryConsumeEscapePress();
+            }
+            return cancelled || suppressEscape || (marrowScreenOpen && !vanillaOpen && action == GLFW_KEY_REPEAT);
         }
-        return cancelled || suppressEscape;
+        return cancelled || (screenOpen && action != InputDpiNormalizer.KEY_ACTION_RELEASE);
     }
 
     private boolean handleCharTyped(Object handler, Object charEvent) throws Throwable {
         if (charEvent == null) {
             return false;
         }
+        boolean wasOpen = marrowScreenOpen;
         ClientHandles ch = ensureClientHandles(charEvent);
         if (ch == null || ch.charEventCodepoint == null) {
             return false;
@@ -1595,18 +1920,21 @@ public final class MinecraftAdapter26
         runtime.pushClientEventBytes(clientEventScratch, 0, InputDpiNormalizer.EVENT_RECORD_BYTES);
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
         runtime.syncClientOutputs(out);
-        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        applyClientControlOutputs(minecraftInstance, out);
+        return ((out & HostAbi.OUT_CANCEL_EVENT) != 0) || ((wasOpen || marrowScreenOpen) && !isVanillaScreenOpen());
     }
 
     private void handleMouseMove(double xpos, double ypos) {
         runtime.inputNormalizer().updateGlfwMouse(xpos, ypos);
         runtime.flushInputToHostFrame();
+        ensureCursorReleasedWhileScreenOpen();
     }
 
     private boolean handleMouseButton(Object handler, Object buttonInfo, int action) throws Throwable {
         if (buttonInfo == null) {
             return false;
         }
+        boolean wasOpen = marrowScreenOpen;
         ClientHandles ch = ensureClientHandles(buttonInfo);
         if (ch == null || ch.mouseBtnButton == null || ch.mouseBtnModifiers == null) {
             return false;
@@ -1630,10 +1958,14 @@ public final class MinecraftAdapter26
         runtime.flushInputToHostFrame();
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
         runtime.syncClientOutputs(out);
-        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        applyClientControlOutputs(minecraftInstance, out);
+        return ((out & HostAbi.OUT_CANCEL_EVENT) != 0)
+            || ((wasOpen || marrowScreenOpen) && !isVanillaScreenOpen()
+                && action != InputDpiNormalizer.KEY_ACTION_RELEASE);
     }
 
     private boolean handleMouseScroll(double xoffset, double yoffset) {
+        boolean wasOpen = marrowScreenOpen;
         float dx = (float) xoffset;
         float dy = (float) yoffset;
         int mods = runtime.inputNormalizer().getKeyModsMask();
@@ -1646,7 +1978,8 @@ public final class MinecraftAdapter26
         runtime.pushClientEventBytes(clientEventScratch, 0, InputDpiNormalizer.EVENT_RECORD_BYTES);
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
         runtime.syncClientOutputs(out);
-        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        applyClientControlOutputs(minecraftInstance, out);
+        return ((out & HostAbi.OUT_CANCEL_EVENT) != 0) || ((wasOpen || marrowScreenOpen) && !isVanillaScreenOpen());
     }
 
     private void handleWindowFocus(Object window, boolean focused) {
@@ -2054,51 +2387,126 @@ public final class MinecraftAdapter26
         return MinecraftAdapter26.class.getClassLoader();
     }
 
-    private byte[] readClotSectionBytes(int sectIdx) {
+    private List<byte[]> readAllClotSectionBytes(int sectIdx) {
         if (runtime.isInitialized() || runtime.backend().isBound()) {
             byte[] queried = runtime.queryBytes(HostAbi.QUERY_CLOT_SECTION, sectIdx);
             if (queried != null && queried.length > 0) {
-                return queried;
+                return Collections.singletonList(queried);
             }
         }
         List<Path> clots = runtime.activeClotPaths();
+        if (clots.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<byte[]> out = new ArrayList<byte[]>(clots.size());
         for (int i = 0; i < clots.size(); i++) {
             Path clot = clots.get(i);
             try {
                 byte[] sec = HostCoreRuntime.ClotReader.readSection(clot, sectIdx);
                 if (sec != null && sec.length > 0) {
-                    return sec;
+                    out.add(sec);
                 }
             } catch (IOException | IllegalArgumentException e) {
                 diag.warn("AD26_CLOT_SECT_READ_FAIL",
                     "Failed reading section " + sectIdx + " from " + clot + ": " + e.getMessage());
             }
         }
-        return null;
+        return out;
+    }
+
+    private void registerBlockMetaForSection(BlockDef[] part, Msh2ShapeReader msh2, ProxyBlockFactory.StatePropTable stateTable) {
+        for (int i = 0; i < part.length; i++) {
+            BlockDef b = part[i];
+            if (b == null || b.id.isEmpty()) {
+                continue;
+            }
+            if (b.shapeBox != null && b.shapeBox.length >= 6
+                && (msh2 == null || !msh2.hasShape(b.defId, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE))) {
+                MarrowBridge.registerBlockShape(
+                    b.defId, b.shapeBox[0], b.shapeBox[1], b.shapeBox[2],
+                    b.shapeBox[3], b.shapeBox[4], b.shapeBox[5]);
+            }
+            int sb = normalizeStateBits(b.stateBits
+                | ((b.flags & ProxyBlockFactory.BLK_WATERLOGGABLE) != 0 ? ProxyBlockFactory.STATE_WATERLOGGED : 0));
+            if (ProxyBlockFactory.getBlockStateSpec(b.defId) == null && (sb != 0 || b.flags != 0)) {
+                ProxyBlockFactory.StatePropDef[] propsArr = (stateTable != null && b.defId < stateTable.blockCount())
+                    ? stateTable.propertiesForBlock(b.defId)
+                    : new ProxyBlockFactory.StatePropDef[0];
+                ProxyBlockFactory.registerBlockState(
+                    new ProxyBlockFactory.BlockStateSpec(b.defId, sb, b.flags, propsArr));
+            }
+        }
     }
 
     private boolean registerClotContent(ClassLoader cl) {
-        byte[] mcnt = readClotSectionBytes(HostCoreRuntime.SECT_CONTENT_DEFS);
-        if (mcnt != null && mcnt.length >= ItemDef88.MCNT_HEADER_BYTES
-            && Xxh64.le32(mcnt, 0) == ItemDef88.MCNT_MAGIC) {
-            runtime.loadContentDefs(mcnt);
+        List<byte[]> rawSections = readAllClotSectionBytes(HostCoreRuntime.SECT_CONTENT_DEFS);
+        List<byte[]> validMcnts = new ArrayList<byte[]>(rawSections.size());
+        for (int i = 0; i < rawSections.size(); i++) {
+            byte[] sec = rawSections.get(i);
+            if (sec != null && sec.length >= ItemDef88.MCNT_HEADER_BYTES
+                && Xxh64.le32(sec, 0) == ItemDef88.MCNT_MAGIC) {
+                validMcnts.add(sec);
+            }
         }
-        runtime.syncProxyFactories();
-        installProxyBlockCallbacks();
-
-        BlockDef[] blocks = parseMcntBlocks(mcnt);
+        BlockDef[] blocks;
         ItemDef88[] items;
-        if (mcnt != null && mcnt.length >= ItemDef88.MCNT_HEADER_BYTES
-            && Xxh64.le32(mcnt, 0) == ItemDef88.MCNT_MAGIC) {
+        if (validMcnts.isEmpty()) {
+            blocks = new BlockDef[0];
+            items = runtime.itemDefs();
+        } else if (validMcnts.size() == 1) {
+            byte[] mcnt = validMcnts.get(0);
+            runtime.loadContentDefs(mcnt);
+            blocks = parseMcntBlocks(mcnt);
             try {
                 items = ItemDef88.decodeTableFromMcnt(mcnt);
             } catch (IllegalArgumentException e) {
                 diag.warn("AD26_MCNT_ITEM_ERR", "Invalid MCNT item table: " + e.getMessage());
                 items = runtime.itemDefs();
             }
+            registerBlockMetaForSection(blocks, runtime.shapeReader(), runtime.blockStateProps());
         } else {
-            items = runtime.itemDefs();
+            Map<String, BlockDef> mergedBlocks = new LinkedHashMap<String, BlockDef>();
+            Map<String, ItemDef88> mergedItems = new LinkedHashMap<String, ItemDef88>();
+            int anonItem = 0;
+            for (int i = 0; i < validMcnts.size(); i++) {
+                byte[] sec = validMcnts.get(i);
+                runtime.loadContentDefs(sec);
+                BlockDef[] partBlocks = parseMcntBlocks(sec);
+                registerBlockMetaForSection(partBlocks, runtime.shapeReader(), runtime.blockStateProps());
+                for (int j = 0; j < partBlocks.length; j++) {
+                    BlockDef b = partBlocks[j];
+                    if (b != null && !b.id.isEmpty() && !mergedBlocks.containsKey(b.id)) {
+                        mergedBlocks.put(b.id, b);
+                    }
+                }
+                try {
+                    ItemDef88[] partItems = ItemDef88.decodeTableFromMcnt(sec);
+                    for (int j = 0; j < partItems.length; j++) {
+                        ItemDef88 it = partItems[j];
+                        if (it == null) {
+                            continue;
+                        }
+                        String key = (it.id != null && !it.id.isEmpty()) ? it.id : ("#" + (anonItem++));
+                        if (!mergedItems.containsKey(key)) {
+                            mergedItems.put(key, it);
+                        }
+                    }
+                } catch (IllegalArgumentException e) {
+                    diag.warn("AD26_MCNT_ITEM_ERR", "Invalid MCNT item table: " + e.getMessage());
+                }
+            }
+            blocks = mergedBlocks.values().toArray(new BlockDef[mergedBlocks.size()]);
+            items = mergedItems.isEmpty()
+                ? runtime.itemDefs()
+                : mergedItems.values().toArray(new ItemDef88[mergedItems.size()]);
+            if (!mergedItems.isEmpty()) {
+                runtime.loadItemDefs(items);
+            }
+            diag.info("AD26_MCNT_MERGED",
+                "Merged " + validMcnts.size() + " MCNT sections: blocks=" + blocks.length + " items=" + items.length);
         }
+        runtime.syncProxyFactories();
+        installProxyBlockCallbacks();
         if (blocks.length == 0 && items.length == 0) {
             return true;
         }
@@ -2226,8 +2634,10 @@ public final class MinecraftAdapter26
 
         int nBlk = 0;
         int nItm = 0;
+        int failedBlk = 0;
+        int failedItm = 0;
+        boolean missingFactory = false;
         Msh2ShapeReader msh2 = runtime.shapeReader();
-        ProxyBlockFactory.StatePropTable stateTable = runtime.blockStateProps();
         try {
             if (proxyClassLoader == null || proxyClassLoader.getParent() != cl) {
                 proxyClassLoader = new ProxyBlockFactory.ProxyChildClassLoader(
@@ -2239,36 +2649,21 @@ public final class MinecraftAdapter26
             }
             Constructor<?> cBlk = null;
             Constructor<?> cBlkWl = null;
+            boolean cBlkFailed = false;
+            boolean cBlkWlFailed = false;
 
-            for (int i = 0; i < blocks.length; i++) {
-                BlockDef b = blocks[i];
-                if (b == null || b.id.isEmpty()) {
-                    continue;
-                }
-                if (b.shapeBox != null && b.shapeBox.length >= 6
-                    && (msh2 == null || !msh2.hasShape(b.defId, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE))) {
-                    MarrowBridge.registerBlockShape(
-                        b.defId, b.shapeBox[0], b.shapeBox[1], b.shapeBox[2],
-                        b.shapeBox[3], b.shapeBox[4], b.shapeBox[5]);
-                }
-                int sb = normalizeStateBits(b.stateBits
-                    | ((b.flags & ProxyBlockFactory.BLK_WATERLOGGABLE) != 0 ? ProxyBlockFactory.STATE_WATERLOGGED : 0));
-                if (ProxyBlockFactory.getBlockStateSpec(b.defId) == null && (sb != 0 || b.flags != 0)) {
-                    ProxyBlockFactory.StatePropDef[] propsArr = (stateTable != null && b.defId < stateTable.blockCount())
-                        ? stateTable.propertiesForBlock(b.defId)
-                        : new ProxyBlockFactory.StatePropDef[0];
-                    ProxyBlockFactory.registerBlockState(
-                        new ProxyBlockFactory.BlockStateSpec(b.defId, sb, b.flags, propsArr));
-                }
-            }
-
-            if (blocks.length > 0 && mBpOf != null) {
+            if (blocks.length > 0 && mBpOf == null) {
+                diag.warn("AD26_REG_BLK_FACTORY_MISSING",
+                    "BlockBehaviour$Properties.of() unavailable for " + blocks.length + " blocks");
+                missingFactory = true;
+            } else if (blocks.length > 0) {
                 ProxyBlockFactory.BlockSymbols bSyms = ProxyBlockFactory.BlockSymbols.forVersion(HostAbi.MC_26_1_2, sym);
                 for (int i = 0; i < blocks.length; i++) {
                     BlockDef b = blocks[i];
                     if (b == null || b.id.isEmpty()) {
                         continue;
                     }
+                    try {
                     Object rid = mIdParse.invokeExact((Object) b.id);
                     if (rid == null || (boolean) mHas.invokeExact(blkReg, rid)) {
                         continue;
@@ -2277,27 +2672,50 @@ public final class MinecraftAdapter26
                         || (b.stateBits & ProxyBlockFactory.STATE_WATERLOGGED) != 0;
                     Constructor<?> ctor;
                     if (waterlogged) {
-                        if (cBlkWl == null) {
-                            if (proxyBlockWaterloggedClass == null) {
-                                String name = ProxyBlockFactory.defaultClassName(HostAbi.MC_26_1_2) + "_WL";
-                                byte[] bytes = ProxyBlockFactory.generate(ProxyBlockFactory.BlockSpec.builder(HostAbi.MC_26_1_2)
-                                    .className(name).waterlogged(true).symbols(bSyms).build());
-                                proxyBlockWaterloggedClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                        if (cBlkWl == null && !cBlkWlFailed) {
+                            try {
+                                if (proxyBlockWaterloggedClass == null) {
+                                    String name = ProxyBlockFactory.defaultClassName(HostAbi.MC_26_1_2) + "_WL";
+                                    byte[] bytes = ProxyBlockFactory.generate(ProxyBlockFactory.BlockSpec.builder(HostAbi.MC_26_1_2)
+                                        .className(name).waterlogged(true).symbols(bSyms).build());
+                                    proxyBlockWaterloggedClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                                }
+                                cBlkWl = proxyBlockWaterloggedClass.getConstructor(bpCls, int.class);
+                            } catch (Throwable t) {
+                                if (t instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) t;
+                                }
+                                cBlkWlFailed = true;
+                                missingFactory = true;
+                                diag.warn("AD26_REG_BLK_FACTORY_FAIL", "Waterlogged ProxyBlock factory failed: " + t);
                             }
-                            cBlkWl = proxyBlockWaterloggedClass.getConstructor(bpCls, int.class);
                         }
                         ctor = cBlkWl;
                     } else {
-                        if (cBlk == null) {
-                            if (proxyBlockClass == null) {
-                                String name = ProxyBlockFactory.defaultClassName(HostAbi.MC_26_1_2);
-                                byte[] bytes = ProxyBlockFactory.generate(ProxyBlockFactory.BlockSpec.builder(HostAbi.MC_26_1_2)
-                                    .className(name).waterlogged(false).symbols(bSyms).build());
-                                proxyBlockClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                        if (cBlk == null && !cBlkFailed) {
+                            try {
+                                if (proxyBlockClass == null) {
+                                    String name = ProxyBlockFactory.defaultClassName(HostAbi.MC_26_1_2);
+                                    byte[] bytes = ProxyBlockFactory.generate(ProxyBlockFactory.BlockSpec.builder(HostAbi.MC_26_1_2)
+                                        .className(name).waterlogged(false).symbols(bSyms).build());
+                                    proxyBlockClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                                }
+                                cBlk = proxyBlockClass.getConstructor(bpCls, int.class);
+                            } catch (Throwable t) {
+                                if (t instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) t;
+                                }
+                                cBlkFailed = true;
+                                missingFactory = true;
+                                diag.warn("AD26_REG_BLK_FACTORY_FAIL", "ProxyBlock factory failed: " + t);
                             }
-                            cBlk = proxyBlockClass.getConstructor(bpCls, int.class);
                         }
                         ctor = cBlk;
+                    }
+                    if (ctor == null) {
+                        failedBlk++;
+                        missingFactory = true;
+                        continue;
                     }
                     Object props = mBpOf.invokeExact();
                     if (mBpStrength != null) {
@@ -2397,18 +2815,39 @@ public final class MinecraftAdapter26
                     registeredBlocksById.put(b.id, blk);
                     defIdByBlock.put(blk, Integer.valueOf(b.defId));
                     nBlk++;
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        failedBlk++;
+                        diag.warn("AD26_REG_BLK_ROW_FAIL",
+                            "Failed registering block " + b.id + " (defId=" + b.defId + "): " + t);
+                    }
                 }
             }
             MarrowBridge.hasRenderLayers = !blockRenderLayers.isEmpty();
 
-            if (items.length > 0 && mIpCtor != null) {
+            if (items.length > 0 && mIpCtor == null) {
+                diag.warn("AD26_REG_ITEM_FACTORY_MISSING",
+                    "Item$Properties.<init>() unavailable for " + items.length + " items");
+                missingFactory = true;
+            } else if (items.length > 0) {
+                String clsItm = "net/minecraft/world/item/Item";
+                String clsBi = "net/minecraft/world/item/BlockItem";
+                Class<?> itmCls = loadClassOpt(sym, cl, clsItm, diag);
+                Class<?> biCls = loadClassOpt(sym, cl, clsBi, diag);
+                Map<?, ?> byBlockMap = resolveItemByBlockMap(sym, cl, clsItm, itmCls);
+                MethodHandle mBiRegisterBlocks = resolveBlockItemRegisterBlocks(sym, cl, pub, clsBi, clsItm, biCls, itmCls);
                 Constructor<?> cItm = null;
                 Constructor<?> cBi = null;
+                boolean cItmFailed = false;
+                boolean cBiFailed = false;
                 for (int i = 0; i < items.length; i++) {
                     ItemDef88 it = items[i];
                     if (it == null || it.id == null || it.id.isEmpty()) {
                         continue;
                     }
+                    try {
                     Object rid = mIdParse.invokeExact((Object) it.id);
                     if (rid == null || (boolean) mHas.invokeExact(itmReg, rid)) {
                         continue;
@@ -2427,27 +2866,55 @@ public final class MinecraftAdapter26
                         }
                     }
                     Object item;
+                    boolean isBlockItem = false;
                     if (blk != null) {
                         if (mIpUseBlockDesc != null) {
                             props = mIpUseBlockDesc.invokeExact(props);
                         }
-                        if (cBi == null) {
-                            if (proxyBlockItemClass == null) {
-                                String name = ProxyItemFactory.defaultBlockItemClassName(HostAbi.MC_26_1_2);
-                                byte[] bytes = ProxyItemFactory.generateBlockItem(HostAbi.MC_26_1_2, sym);
-                                proxyBlockItemClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                        if (cBi == null && !cBiFailed) {
+                            try {
+                                if (proxyBlockItemClass == null) {
+                                    String name = ProxyItemFactory.defaultBlockItemClassName(HostAbi.MC_26_1_2);
+                                    byte[] bytes = ProxyItemFactory.generateBlockItem(HostAbi.MC_26_1_2, sym);
+                                    proxyBlockItemClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                                }
+                                cBi = proxyBlockItemClass.getConstructor(blkCls, ipCls, int.class);
+                            } catch (Throwable t) {
+                                if (t instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) t;
+                                }
+                                cBiFailed = true;
+                                missingFactory = true;
+                                diag.warn("AD26_REG_BLOCKITEM_FACTORY_FAIL", "ProxyBlockItem factory failed: " + t);
                             }
-                            cBi = proxyBlockItemClass.getConstructor(blkCls, ipCls, int.class);
+                        }
+                        if (cBi == null) {
+                            failedItm++;
+                            continue;
                         }
                         item = cBi.newInstance(blk, props, Integer.valueOf(it.defId));
+                        isBlockItem = true;
                     } else {
-                        if (cItm == null) {
-                            if (proxyItemClass == null) {
-                                String name = ProxyItemFactory.defaultClassName(HostAbi.MC_26_1_2);
-                                byte[] bytes = ProxyItemFactory.generate(HostAbi.MC_26_1_2, sym);
-                                proxyItemClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                        if (cItm == null && !cItmFailed) {
+                            try {
+                                if (proxyItemClass == null) {
+                                    String name = ProxyItemFactory.defaultClassName(HostAbi.MC_26_1_2);
+                                    byte[] bytes = ProxyItemFactory.generate(HostAbi.MC_26_1_2, sym);
+                                    proxyItemClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                                }
+                                cItm = proxyItemClass.getConstructor(ipCls, int.class);
+                            } catch (Throwable t) {
+                                if (t instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) t;
+                                }
+                                cItmFailed = true;
+                                missingFactory = true;
+                                diag.warn("AD26_REG_ITEM_FACTORY_FAIL", "ProxyItem factory failed: " + t);
                             }
-                            cItm = proxyItemClass.getConstructor(ipCls, int.class);
+                        }
+                        if (cItm == null) {
+                            failedItm++;
+                            continue;
                         }
                         item = cItm.newInstance(props, Integer.valueOf(it.defId));
                     }
@@ -2455,25 +2922,139 @@ public final class MinecraftAdapter26
                     if (ignoredReg == null) {
                         diag.warn("AD26_REG_ITEM_NULL", "Registry.register returned null for item " + it.id);
                     }
+                    if (isBlockItem) {
+                        registerBlockItemInByBlock(byBlockMap, mBiRegisterBlocks, blk, item, it.id);
+                    }
                     registeredItemsById.put(it.id, item);
                     long ih = Xxh64.hash(it.id);
                     itemByHash.put(Long.valueOf(ih), item);
                     itemHashCache.put(item, Long.valueOf(ih));
                     nItm++;
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        failedItm++;
+                        diag.warn("AD26_REG_ITEM_ROW_FAIL",
+                            "Failed registering item " + it.id + " (defId=" + it.defId + "): " + t);
+                    }
                 }
             }
             registeredBlockCount += nBlk;
             registeredItemCount += nItm;
-            if (nBlk + nItm > 0) {
-                diag.info("AD26_CONTENT_REGISTERED", "Registered content: blocks=" + nBlk + " items=" + nItm);
+            if (nBlk + nItm > 0 || failedBlk + failedItm > 0) {
+                diag.info("AD26_CONTENT_REGISTERED",
+                    "Registered content: blocks=" + nBlk + " items=" + nItm
+                        + " failedBlocks=" + failedBlk + " failedItems=" + failedItm);
             }
-            return true;
+            return !missingFactory;
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
             }
             diag.error("AD26_CONTENT_REG_FAIL", "Content registration failed: " + t);
             return false;
+        }
+    }
+
+    private Map<?, ?> resolveItemByBlockMap(SymbolTable sym, ClassLoader cl, String clsItm, Class<?> itmCls) {
+        Object raw = readStaticOpt(sym, cl, diag, clsItm, "BY_BLOCK");
+        if (raw instanceof Map<?, ?>) {
+            return (Map<?, ?>) raw;
+        }
+        if (itmCls == null) {
+            return null;
+        }
+        Field found = null;
+        Field[] fields = itmCls.getDeclaredFields();
+        for (int i = 0; i < fields.length; i++) {
+            Field f = fields[i];
+            if (Modifier.isStatic(f.getModifiers()) && Map.class.isAssignableFrom(f.getType())) {
+                if (found != null) {
+                    return null;
+                }
+                found = f;
+            }
+        }
+        if (found == null) {
+            return null;
+        }
+        try {
+            found.setAccessible(true);
+            Object val = found.get(null);
+            return (val instanceof Map<?, ?>) ? (Map<?, ?>) val : null;
+        } catch (IllegalAccessException | SecurityException e) {
+            logOnceInfo("AD26_BY_BLOCK_ACCESS_FAIL", "Could not read Item.BY_BLOCK: " + e);
+            return null;
+        }
+    }
+
+    private MethodHandle resolveBlockItemRegisterBlocks(
+        SymbolTable sym, ClassLoader cl, MethodHandles.Lookup pub,
+        String clsBi, String clsItm, Class<?> biCls, Class<?> itmCls
+    ) {
+        MethodHandle mh = bindMethod(sym, cl, pub, diag, clsBi, "registerBlocks",
+            "(Ljava/util/Map;L" + clsItm + ";)V", false, MT_V_OOO, false);
+        if (mh != null || biCls == null || itmCls == null) {
+            return mh;
+        }
+        Method found = null;
+        Method[] methods = biCls.getDeclaredMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            if (!Modifier.isStatic(m.getModifiers()) && Modifier.isPublic(m.getModifiers())
+                && m.getReturnType() == void.class) {
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 2 && ps[0] == Map.class && ps[1] == itmCls) {
+                    if (found != null) {
+                        return null;
+                    }
+                    found = m;
+                }
+            }
+        }
+        if (found == null) {
+            return null;
+        }
+        try {
+            found.setAccessible(true);
+            return MethodHandles.lookup().unreflect(found).asType(MT_V_OOO);
+        } catch (ReflectiveOperationException | SecurityException e) {
+            logOnceInfo("AD26_BI_REGBLK_FAIL", "Could not unreflect BlockItem.registerBlocks: " + e);
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void registerBlockItemInByBlock(
+        Map<?, ?> byBlockMap, MethodHandle mBiRegisterBlocks, Object blk, Object item, String id
+    ) {
+        if (blk == null || item == null) {
+            return;
+        }
+        if (byBlockMap == null) {
+            logOnceInfo("AD26_BY_BLOCK_MISSING", "Item.BY_BLOCK map unavailable; Block.asItem() may return air");
+            return;
+        }
+        if (mBiRegisterBlocks != null) {
+            try {
+                mBiRegisterBlocks.invokeExact(item, (Object) byBlockMap, item);
+                return;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diag.warn("AD26_BY_BLOCK_REG_FAIL",
+                    "BlockItem.registerBlocks failed for " + id + "; falling back to map.put: " + t);
+            }
+        }
+        try {
+            ((Map<Object, Object>) byBlockMap).put(blk, item);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diag.warn("AD26_BY_BLOCK_PUT_FAIL", "Item.BY_BLOCK.put failed for " + id + ": " + t);
         }
     }
 
@@ -2944,6 +3525,8 @@ public final class MinecraftAdapter26
                     return handleCmdStorageTransfer(flags, payload, offset, length);
                 case HostAbi.CMD_PORT_MIRROR_SYNC:
                     return handleCmdPortMirrorSync(flags, payload, offset, length);
+                case HostAbi.CMD_EXEC:
+                    return handleCmdExec(payload, offset, length);
                 default:
                     return false;
             }
@@ -2957,12 +3540,18 @@ public final class MinecraftAdapter26
     public boolean onClientCommand(int opcode, int flags, byte[] payload, int offset, int length) {
         try {
             switch (opcode) {
+                case HostAbi.CMD_CHAT:
+                    return handleCmdChat(payload, offset, length);
+                case HostAbi.CMD_EXEC:
+                    return handleCmdExec(payload, offset, length);
                 case HostAbi.CMD_MARK_SECTION_DIRTY:
                     return handleCmdMarkSectionDirty(payload, offset, length);
                 case HostAbi.CMD_DIRTY_CHUNK:
                     return handleCmdDirtyChunk(payload, offset, length);
                 case HostAbi.CMD_CURSOR:
                     return handleCmdCursor(flags);
+                case HostAbi.CMD_OPEN_SCREEN:
+                    return handleCmdOpenScreen(flags, payload, offset, length);
                 case HostAbi.CMD_SELECT_HOTBAR:
                     return handleCmdSelectHotbar(payload, offset, length);
                 default:
@@ -3191,25 +3780,365 @@ public final class MinecraftAdapter26
         return true;
     }
 
-    private boolean handleCmdCursor(int flags) throws Throwable {
+    /**
+     * Handles a Marrow screen open or close transition, releasing or re-grabbing the cursor
+     * and clearing held movement and attack keys.
+     */
+    public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
+        if (open) {
+            marrowScreenOpen = true;
+            marrowScreenId = screenId;
+            releaseHeldGameKeys();
+            setCursorGrab(false);
+        } else {
+            boolean wasOpen = marrowScreenOpen;
+            marrowScreenOpen = false;
+            marrowScreenId = 0;
+            releaseHeldGameKeys();
+            if (!isVanillaScreenOpen()) {
+                setCursorGrab(true);
+            } else if (wasOpen) {
+                runtime.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 0);
+            }
+        }
+    }
+
+    private boolean handleCmdOpenScreen(int flags, byte[] payload, int offset, int length) {
+        if (payload == null || length < CMD_OPEN_SCREEN_MIN_BYTES) {
+            diag.warn("AD26_CMD_OPEN_SCREEN_SHORT",
+                "CMD_OPEN_SCREEN length=" + length + " < " + CMD_OPEN_SCREEN_MIN_BYTES);
+            return true;
+        }
+        int player = (payload[offset] & 0xFF) | ((payload[offset + 1] & 0xFF) << 8);
+        int screenId = (payload[offset + 2] & 0xFF) | ((payload[offset + 3] & 0xFF) << 8);
+        int dim = Xxh64.le32(payload, offset + 4);
+        long pos64 = Xxh64.le64(payload, offset + 8);
+        onOpenScreen(player, screenId, dim, pos64, (flags & 1) != 0);
+        return true;
+    }
+
+    private void applyClientControlOutputs(Object mc, int outFlags) {
+        if ((outFlags & HostAbi.OUT_UNGRAB_CURSOR) != 0) {
+            setCursorGrab(false);
+        } else if ((outFlags & HostAbi.OUT_GRAB_CURSOR) != 0) {
+            setCursorGrab(true);
+        }
+        int quitBits = outFlags | runtime.hostFrame().getInt(HostAbi.HF_OUT_FLAGS);
+        if ((quitBits & HostAbi.OUT_QUIT) != 0 && !quitRequested) {
+            Object inst = mc != null ? mc : minecraftInstance;
+            if (inst == null) {
+                return;
+            }
+            ClientHandles ch = ensureClientHandles(inst);
+            if (ch == null || ch.mcStop == null) {
+                return;
+            }
+            quitRequested = true;
+            try {
+                ch.mcStop.invokeExact(inst);
+            } catch (Throwable t) {
+                reportHookError("mc.stop", t);
+            }
+        }
+    }
+
+    private Object resolveActiveServer() {
         Object mc = minecraftInstance;
-        if (mc == null) {
+        if (mc != null) {
+            ClientHandles ch = ensureClientHandles(mc);
+            if (ch != null && ch.mcGetSingleplayer != null) {
+                try {
+                    Object sp = ch.mcGetSingleplayer.invokeExact(mc);
+                    if (sp != null) {
+                        return sp;
+                    }
+                } catch (Throwable t) {
+                    reportHookError("mc.getSingleplayerServer", t);
+                }
+            }
+        }
+        return serverInstance;
+    }
+
+    private boolean handleCmdExec(byte[] payload, int offset, int length) {
+        if (payload == null || length <= 0) {
             return true;
         }
-        ClientHandles ch = ensureClientHandles(mc);
-        Object mh = (ch != null && ch.mcMouseHandler != null) ? ch.mcMouseHandler.invokeExact(mc) : null;
-        if (mh == null) {
+        String raw = trimTrailingNuls(new String(payload, offset, length, StandardCharsets.UTF_8));
+        final String cmd = raw.startsWith("/") ? raw.substring(1) : raw;
+        if (cmd.isEmpty()) {
             return true;
         }
-        boolean release = (flags & 1) != 0;
-        if (release && ch.mouseRelease != null) {
-            ch.mouseRelease.invokeExact(mh);
-            runtime.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 0);
-        } else if (!release && ch.mouseGrab != null) {
-            ch.mouseGrab.invokeExact(mh);
-            runtime.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 1);
+        final Object srv = resolveActiveServer();
+        final ServerHandles sh = srv != null ? ensureServerHandles(srv) : null;
+        if (srv != null && sh != null && sh.serverGetCommands != null
+            && sh.serverCreateCmdSource != null && sh.commandsPerformPrefixed != null) {
+            boolean sameThread = false;
+            if (sh.loopIsSameThread != null) {
+                try {
+                    sameThread = (boolean) sh.loopIsSameThread.invokeExact(srv);
+                } catch (Throwable t) {
+                    reportHookError("server.isSameThread", t);
+                }
+            }
+            Runnable task = new Runnable() {
+                @Override
+                public void run() {
+                    executeServerCommand(sh, srv, cmd);
+                }
+            };
+            if (!sameThread && srv instanceof Executor) {
+                ((Executor) srv).execute(task);
+            } else {
+                task.run();
+            }
+            return true;
+        }
+        if (sendClientConnectionMessage(cmd, true)) {
+            return true;
+        }
+        diag.warn("AD26_CMD_EXEC_NO_TARGET",
+            "CMD_EXEC skipped: no server command dispatcher or client connection");
+        return true;
+    }
+
+    private boolean handleCmdChat(byte[] payload, int offset, int length) {
+        if (payload == null || length <= 0) {
+            return true;
+        }
+        String text = trimTrailingNuls(new String(payload, offset, length, StandardCharsets.UTF_8));
+        if (text.isEmpty()) {
+            return true;
+        }
+        if (!sendClientConnectionMessage(text, false)) {
+            diag.warn("AD26_CMD_CHAT_NO_CONN", "CMD_CHAT skipped: no active client connection");
         }
         return true;
+    }
+
+    private void executeServerCommand(ServerHandles sh, Object srv, String cmd) {
+        try {
+            Object commands = sh.serverGetCommands.invokeExact(srv);
+            Object src = sh.serverCreateCmdSource.invokeExact(srv);
+            if (src != null && sh.cssWithSuppressed != null) {
+                Object suppressed = sh.cssWithSuppressed.invokeExact(src);
+                if (suppressed != null) {
+                    src = suppressed;
+                }
+            }
+            if (commands != null && src != null) {
+                sh.commandsPerformPrefixed.invokeExact(commands, src, (Object) cmd);
+            }
+        } catch (Throwable t) {
+            reportHookError("commands.performPrefixed", t);
+        }
+    }
+
+    private boolean sendClientConnectionMessage(String text, boolean command) {
+        Object mc = minecraftInstance;
+        if (mc == null) {
+            return false;
+        }
+        ClientHandles ch = ensureClientHandles(mc);
+        if (ch == null || ch.mcGetConnection == null) {
+            return false;
+        }
+        MethodHandle send = command ? ch.connSendCommand : ch.connSendChat;
+        if (send == null) {
+            return false;
+        }
+        try {
+            Object conn = ch.mcGetConnection.invokeExact(mc);
+            if (conn == null) {
+                return false;
+            }
+            send.invokeExact(conn, (Object) text);
+            return true;
+        } catch (Throwable t) {
+            reportHookError(command ? "conn.sendCommand" : "conn.sendChat", t);
+            return false;
+        }
+    }
+
+    private boolean handleCmdCursor(int flags) {
+        setCursorGrab((flags & 1) == 0);
+        return true;
+    }
+
+    private boolean isVanillaScreenOpen() {
+        Object mc = minecraftInstance;
+        ClientHandles ch = clientHandles;
+        if (mc == null || ch == null || ch.mcScreen == null) {
+            return false;
+        }
+        try {
+            return ch.mcScreen.invokeExact(mc) != null;
+        } catch (Throwable t) {
+            reportHookError("mc.screen", t);
+            return false;
+        }
+    }
+
+    private void ensureCursorReleasedWhileScreenOpen() {
+        if (!marrowScreenOpen || isVanillaScreenOpen()) {
+            return;
+        }
+        Object mc = minecraftInstance;
+        ClientHandles ch = clientHandles;
+        if (mc == null || ch == null || ch.mcMouseHandler == null || ch.mouseIsGrabbed == null) {
+            return;
+        }
+        try {
+            Object mh = ch.mcMouseHandler.invokeExact(mc);
+            if (mh != null && (boolean) ch.mouseIsGrabbed.invokeExact(mh)) {
+                setCursorGrab(false);
+            }
+        } catch (Throwable t) {
+            reportHookError("mouse.isGrabbed", t);
+        }
+    }
+
+    private void releaseHeldGameKeys() {
+        Object mc = minecraftInstance;
+        ClientHandles ch = clientHandles;
+        if (mc == null || ch == null || ch.mcOptions == null || ch.keyMappingSetDown == null) {
+            return;
+        }
+        try {
+            Object options = ch.mcOptions.invokeExact(mc);
+            if (options == null) {
+                return;
+            }
+            for (int i = 0; i < ch.movementKeyGetters.length; i++) {
+                MethodHandle getter = ch.movementKeyGetters[i];
+                if (getter == null) {
+                    continue;
+                }
+                Object mapping = getter.invokeExact(options);
+                if (mapping != null) {
+                    ch.keyMappingSetDown.invokeExact(mapping, false);
+                }
+            }
+        } catch (Throwable t) {
+            reportHookError("keyMapping.setDown", t);
+        }
+    }
+
+    private void setCursorGrab(boolean grab) {
+        boolean applied = false;
+        Object mc = minecraftInstance;
+        if (mc != null) {
+            ClientHandles ch = ensureClientHandles(mc);
+            if (ch != null && ch.mcMouseHandler != null) {
+                try {
+                    Object mh = ch.mcMouseHandler.invokeExact(mc);
+                    if (mh != null) {
+                        if (!grab && ch.mouseRelease != null) {
+                            ch.mouseRelease.invokeExact(mh);
+                            applied = true;
+                        } else if (grab && ch.mouseGrab != null) {
+                            if (ch.mouseSetIgnoreFirstMove != null) {
+                                ch.mouseSetIgnoreFirstMove.invokeExact(mh);
+                            }
+                            ch.mouseGrab.invokeExact(mh);
+                            applied = true;
+                        }
+                    }
+                } catch (Throwable t) {
+                    reportHookError("mouse.cursor", t);
+                }
+            }
+        }
+        if (!applied) {
+            applyGlfwCursorMode(grab);
+        }
+        runtime.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, grab ? 1 : 0);
+    }
+
+    private long resolveWindowHandle() {
+        long win = this.windowHandle;
+        if (win != 0L) {
+            return win;
+        }
+        Object mc = minecraftInstance;
+        ClientHandles ch = clientHandles;
+        if (mc != null && ch != null && ch.mcGetWindow != null && ch.winHandle != null) {
+            try {
+                Object winObj = ch.mcGetWindow.invokeExact(mc);
+                if (winObj != null) {
+                    win = (long) ch.winHandle.invokeExact(winObj);
+                    if (win != 0L) {
+                        this.windowHandle = win;
+                    }
+                }
+            } catch (Throwable t) {
+                reportHookError("window.handle", t);
+            }
+        }
+        return win;
+    }
+
+    private boolean applyGlfwCursorMode(boolean grab) {
+        long win = resolveWindowHandle();
+        if (win == 0L) {
+            return false;
+        }
+        MethodHandle mh = resolveGlfwSetInputMode();
+        if (mh == null) {
+            return false;
+        }
+        try {
+            mh.invokeExact(win, GLFW_CURSOR, grab ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+            return true;
+        } catch (Throwable t) {
+            reportHookError("glfw.setInputMode", t);
+            return false;
+        }
+    }
+
+    private MethodHandle resolveGlfwSetInputMode() {
+        MethodHandle cached = glfwSetInputModeHandle;
+        if (cached != null) {
+            return cached;
+        }
+        ClassLoader primary = resolveGameClassLoader();
+        if (glfwSetInputModeProbed && glfwSetInputModeLoader == primary) {
+            return null;
+        }
+        ClassLoader[] loaders = new ClassLoader[] {
+            primary,
+            Thread.currentThread().getContextClassLoader(),
+            ClassLoader.getSystemClassLoader()
+        };
+        MethodHandles.Lookup pub = MethodHandles.publicLookup();
+        for (int i = 0; i < loaders.length; i++) {
+            ClassLoader cl = loaders[i];
+            if (cl == null) {
+                continue;
+            }
+            try {
+                Class<?> glfw = Class.forName("org.lwjgl.glfw.GLFW", false, cl);
+                MethodHandle mh = pub.findStatic(glfw, "glfwSetInputMode", MT_V_JII);
+                glfwSetInputModeHandle = mh;
+                glfwSetInputModeLoader = primary;
+                glfwSetInputModeProbed = true;
+                return mh;
+            } catch (ClassNotFoundException | NoSuchMethodException | IllegalAccessException | LinkageError e) {
+                if (i == loaders.length - 1) {
+                    logOnceInfo("AD26_GLFW_CURSOR_ABSENT",
+                        "GLFW.glfwSetInputMode unavailable: " + e.getClass().getSimpleName());
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logOnceInfo("AD26_GLFW_CURSOR_FAIL", "GLFW.glfwSetInputMode lookup failed: " + t.getMessage());
+                break;
+            }
+        }
+        glfwSetInputModeLoader = primary;
+        glfwSetInputModeProbed = true;
+        return null;
     }
 
     private boolean handleCmdSelectHotbar(byte[] payload, int offset, int length) throws Throwable {
@@ -3314,6 +4243,9 @@ public final class MinecraftAdapter26
                         if (applyPatchToStack(sh, stack, decoded.hostPatch())) {
                             return stack;
                         }
+                        diag.warn("AD26_PATCH_APPLY_FAIL",
+                            "Failed applying decoded component patch for metaId=0x"
+                                + Integer.toHexString(metaId));
                     }
                 }
             } catch (RuntimeException e) {
@@ -3326,7 +4258,11 @@ public final class MinecraftAdapter26
         if (metaId != ComponentInternBridge.META_ID_EMPTY) {
             Object cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
             if (cachedPatch != null) {
-                applyPatchToStack(sh, stack, cachedPatch);
+                if (!applyPatchToStack(sh, stack, cachedPatch)) {
+                    diag.warn("AD26_PATCH_APPLY_FAIL",
+                        "Failed applying cached component patch for metaId=0x"
+                            + Integer.toHexString(metaId) + "; returning bare stack");
+                }
             } else if (runtime.hasModernComponentPatchBridge()
                 && (sh.itemStackApplyComponentsAndValidate != null || sh.itemStackApplyComponents != null)) {
                 diag.error("AD26_META_UNRESOLVED",
@@ -3402,6 +4338,12 @@ public final class MinecraftAdapter26
         ClientHandles ch = clientHandles;
         if (ch == null) {
             return;
+        }
+        if (ch.winHandle != null) {
+            long handle = (long) ch.winHandle.invokeExact(win);
+            if (handle != 0L) {
+                this.windowHandle = handle;
+            }
         }
         int fbW = (ch.winGetWidth != null) ? (int) ch.winGetWidth.invokeExact(win) : 0;
         int fbH = (ch.winGetHeight != null) ? (int) ch.winGetHeight.invokeExact(win) : 0;
@@ -4097,7 +5039,11 @@ public final class MinecraftAdapter26
 
     @Override
     public int onHook(long hookBit) {
-        return runtime.dispatchIfActive(hookBit);
+        int out = runtime.dispatchIfActive(hookBit);
+        if ((hookBit & HostAbi.HOOK_DOMAIN_CLIENT_MASK) != 0L) {
+            applyClientControlOutputs(minecraftInstance, out);
+        }
+        return out;
     }
 
     @Override
@@ -4135,7 +5081,8 @@ public final class MinecraftAdapter26
         try {
             ClientHandles ch = ensureClientHandles(target != null ? target : mv);
             writeMatrices(ch, mv, proj);
-            runtime.onWorldPost(target, mv, proj, HostAbi.MC_26_1_2);
+            int out = runtime.onWorldPost(target, mv, proj, HostAbi.MC_26_1_2);
+            applyClientControlOutputs(minecraftInstance, out);
         } catch (Throwable t) {
             reportHookError("bridge.onWorldPost", t);
         }
@@ -4143,7 +5090,8 @@ public final class MinecraftAdapter26
 
     @Override
     public void onHud(Object target, float partialTick, int versionTag) {
-        runtime.onHud2d(target, partialTick, HostAbi.MC_26_1_2);
+        int out = runtime.onHud2d(target, partialTick, HostAbi.MC_26_1_2);
+        applyClientControlOutputs(minecraftInstance, out);
     }
 
     @Override
@@ -6115,12 +7063,19 @@ public final class MinecraftAdapter26
         final MethodHandle mcLevelRenderer;
         final MethodHandle mcGameRenderer;
         final MethodHandle mcMouseHandler;
+        final MethodHandle mcOptions;
         final MethodHandle mcLevel;
         final MethodHandle mcPlayer;
         final MethodHandle mcScreen;
         final MethodHandle mcOverlay;
         final MethodHandle mcGetOverlay;
+        final MethodHandle mcStop;
+        final MethodHandle mcGetSingleplayer;
+        final MethodHandle mcGetConnection;
+        final MethodHandle connSendCommand;
+        final MethodHandle connSendChat;
 
+        final MethodHandle winHandle;
         final MethodHandle winGetWidth;
         final MethodHandle winGetHeight;
         final MethodHandle winGetScreenWidth;
@@ -6210,6 +7165,9 @@ public final class MinecraftAdapter26
         final MethodHandle mouseIsGrabbed;
         final MethodHandle mouseGrab;
         final MethodHandle mouseRelease;
+        final MethodHandle mouseSetIgnoreFirstMove;
+        final MethodHandle[] movementKeyGetters = new MethodHandle[MOVEMENT_KEY_FIELDS.length];
+        final MethodHandle keyMappingSetDown;
 
         final Object fogTypeWater;
         final Object fogTypeLava;
@@ -6238,14 +7196,27 @@ public final class MinecraftAdapter26
             mcLevelRenderer = bindGetter(sym, cl, pub, diag, mc, "levelRenderer", false, MT_O_O, false);
             mcGameRenderer = bindGetter(sym, cl, pub, diag, mc, "gameRenderer", false, MT_O_O, false);
             mcMouseHandler = bindGetter(sym, cl, pub, diag, mc, "mouseHandler", false, MT_O_O, false);
+            mcOptions = bindGetter(sym, cl, pub, diag, mc, "options", false, MT_O_O, false);
             mcLevel = bindGetter(sym, cl, pub, diag, mc, "level", false, MT_O_O, false);
             mcPlayer = bindGetter(sym, cl, pub, diag, mc, "player", false, MT_O_O, false);
             mcScreen = bindGetter(sym, cl, pub, diag, mc, "screen", false, MT_O_O, false);
             mcOverlay = bindGetter(sym, cl, privateLookupFor(sym, cl, mc, diag), diag, mc, "overlay", false, MT_O_O, false);
             mcGetOverlay = bindMethod(sym, cl, pub, diag, mc, "getOverlay",
                 "()Lnet/minecraft/client/gui/screens/Overlay;", false, MT_O_O, false);
+            mcStop = bindMethod(sym, cl, pub, diag, mc, "stop", "()V", false, MT_V_O, false);
+            mcGetSingleplayer = bindMethod(sym, cl, pub, diag, mc, "getSingleplayerServer",
+                "()Lnet/minecraft/client/server/IntegratedServer;", false, MT_O_O, false);
+            String cpl = "net/minecraft/client/multiplayer/ClientPacketListener";
+            mcGetConnection = bindMethod(sym, cl, pub, diag, mc, "getConnection",
+                "()L" + cpl + ";", false, MT_O_O, false);
+            connSendCommand = bindMethod(sym, cl, pub, diag, cpl, "sendCommand",
+                "(Ljava/lang/String;)V", false, MT_V_OO, false);
+            connSendChat = bindMethod(sym, cl, pub, diag, cpl, "sendChat",
+                "(Ljava/lang/String;)V", false, MT_V_OO, false);
 
             String win = Mc26PatchPlan.CLS_WINDOW;
+            MethodHandle wh = bindMethod(sym, cl, pub, diag, win, "handle", "()J", false, MT_J_O, false);
+            winHandle = wh != null ? wh : bindMethod(sym, cl, pub, diag, win, "getWindow", "()J", false, MT_J_O, false);
             winGetWidth = bindMethod(sym, cl, pub, diag, win, "getWidth", "()I", false, MT_I_O, false);
             winGetHeight = bindMethod(sym, cl, pub, diag, win, "getHeight", "()I", false, MT_I_O, false);
             winGetScreenWidth = bindMethod(sym, cl, pub, diag, win, "getScreenWidth", "()I", false, MT_I_O, false);
@@ -6402,6 +7373,13 @@ public final class MinecraftAdapter26
             mouseIsGrabbed = bindMethod(sym, cl, pub, diag, mh, "isMouseGrabbed", "()Z", false, MT_Z_O, false);
             mouseGrab = bindMethod(sym, cl, pub, diag, mh, "grabMouse", "()V", false, MT_V_O, false);
             mouseRelease = bindMethod(sym, cl, pub, diag, mh, "releaseMouse", "()V", false, MT_V_O, false);
+            mouseSetIgnoreFirstMove = bindMethod(sym, cl, pub, diag, mh, "setIgnoreFirstMove", "()V", false, MT_V_O, false);
+            String opts = "net/minecraft/client/Options";
+            for (int i = 0; i < MOVEMENT_KEY_FIELDS.length; i++) {
+                movementKeyGetters[i] = bindGetter(sym, cl, pub, diag, opts, MOVEMENT_KEY_FIELDS[i], false, MT_O_O, false);
+            }
+            keyMappingSetDown = bindMethod(sym, cl, pub, diag, "net/minecraft/client/KeyMapping",
+                "setDown", "(Z)V", false, MT_V_OZ, false);
 
             String ft = "net/minecraft/world/level/material/FogType";
             fogTypeWater = readStaticOpt(sym, cl, diag, ft, "WATER");
@@ -6432,6 +7410,11 @@ public final class MinecraftAdapter26
         final MethodHandle serverGetLevel;
         final MethodHandle serverGetAllLevels;
         final MethodHandle serverGetWorldPath;
+        final MethodHandle serverGetCommands;
+        final MethodHandle serverCreateCmdSource;
+        final MethodHandle cssWithSuppressed;
+        final MethodHandle commandsPerformPrefixed;
+        final MethodHandle loopIsSameThread;
         final Object levelResourceRoot;
         final MethodHandle playerListGetPlayers;
         final MethodHandle serverLevelGetServer;
@@ -6589,6 +7572,18 @@ public final class MinecraftAdapter26
             String srv = Mc26PatchPlan.CLS_MINECRAFT_SERVER;
             serverGetPlayerList = bindMethod(sym, cl, pub, diag, srv, "getPlayerList",
                 "()Lnet/minecraft/server/players/PlayerList;", false, MT_O_O, false);
+            String cmdsCls = "net/minecraft/commands/Commands";
+            String cssCls = "net/minecraft/commands/CommandSourceStack";
+            serverGetCommands = bindMethod(sym, cl, pub, diag, srv, "getCommands",
+                "()L" + cmdsCls + ";", false, MT_O_O, false);
+            serverCreateCmdSource = bindMethod(sym, cl, pub, diag, srv, "createCommandSourceStack",
+                "()L" + cssCls + ";", false, MT_O_O, false);
+            cssWithSuppressed = bindMethod(sym, cl, pub, diag, cssCls, "withSuppressedOutput",
+                "()L" + cssCls + ";", false, MT_O_O, false);
+            commandsPerformPrefixed = bindMethod(sym, cl, pub, diag, cmdsCls, "performPrefixedCommand",
+                "(L" + cssCls + ";Ljava/lang/String;)V", false, MT_V_OOO, false);
+            loopIsSameThread = bindMethod(sym, cl, pub, diag, "net/minecraft/util/thread/BlockableEventLoop",
+                "isSameThread", "()Z", false, MT_Z_O, false);
             serverOverworld = bindMethod(sym, cl, pub, diag, srv, "overworld",
                 "()Lnet/minecraft/server/level/ServerLevel;", false, MT_O_O, false);
             serverGetLevel = bindMethod(sym, cl, pub, diag, srv, "getLevel",

@@ -122,6 +122,7 @@ public final class MinecraftAdapter17 implements
     private static final int MRCP_COMPACT_EMPTY_SLOT = 0xFFFFFFFF;
     private static final int CMD_MARK_SECTION_DIRTY_BYTES = 12;
     private static final int CMD_DIRTY_CHUNK_BYTES = 16;
+    private static final int CMD_OPEN_SCREEN_BYTES = 16;
     private static final int CLIENT_ONLY_OUT_MASK =
         HostAbi.OUT_CAMERA_OVERRIDE
             | HostAbi.OUT_UNGRAB_CURSOR
@@ -406,6 +407,9 @@ public final class MinecraftAdapter17 implements
     private volatile long lastLoadedMcntHash;
     private volatile byte[] lastMrcpDigest;
     private volatile int activeScreenId;
+    private volatile boolean marrowScreenOpen;
+    private volatile int marrowScreenId;
+    private volatile boolean cursorScreenShown;
     private volatile long localPlayerEntityId;
     private volatile long mirroredPlayerEntityId;
     private volatile int mirroredPlayerInvGen;
@@ -676,6 +680,16 @@ public final class MinecraftAdapter17 implements
         return activeScreenId;
     }
 
+    /** Returns {@code true} while a Marrow-owned GUI screen is open on this client. */
+    public boolean isMarrowScreenOpen() {
+        return marrowScreenOpen;
+    }
+
+    /** Returns the currently tracked Marrow screen ID ({@code 0} when closed). */
+    public int marrowScreenId() {
+        return marrowScreenId;
+    }
+
     /** Sets the local player entity ID used to mirror the 42-slot inventory into {@code HF_PLAYER_INV_ADDR}. */
     public void setLocalPlayerEntityId(long entityId) {
         this.localPlayerEntityId = entityId;
@@ -728,6 +742,10 @@ public final class MinecraftAdapter17 implements
         resourcePackLoadedInReload = false;
         clientThread = null;
         pendingClientOutFlags.set(0);
+        marrowScreenOpen = false;
+        marrowScreenId = 0;
+        activeScreenId = 0;
+        cursorScreenShown = false;
         if (MarrowBridge.dispatcher == this) {
             MarrowBridge.dispatcher = null;
         }
@@ -862,6 +880,10 @@ public final class MinecraftAdapter17 implements
         rt.hostFrame().putLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
         clientThread = null;
         pendingClientOutFlags.set(0);
+        marrowScreenOpen = false;
+        marrowScreenId = 0;
+        activeScreenId = 0;
+        cursorScreenShown = false;
     }
 
     @Override
@@ -1752,6 +1774,8 @@ public final class MinecraftAdapter17 implements
             prevButtons = btns;
         }
 
+        boolean sawEscapePress = false;
+        boolean closeFromEscape = false;
         if (kbReady) {
             Arrays.fill(curKeysScratch, 0L);
             for (int dik = 1; dik < LWJGL2_TO_GLFW.length; dik++) {
@@ -1775,17 +1799,64 @@ public final class MinecraftAdapter17 implements
                             int glfw = base + bit;
                             int action = (int) ((curKeysScratch[i] >>> bit) & 1L);
                             if (glfw == InputDpiNormalizer.KEY_ESCAPE
-                                && (activeScreenId != 0 || action == InputDpiNormalizer.KEY_ACTION_RELEASE)) {
+                                && (activeScreenId != 0 || marrowScreenOpen || action == InputDpiNormalizer.KEY_ACTION_RELEASE)) {
                                 norm.onEscapeKeyEvent(action);
                             }
                             if (InputDpiNormalizer.encodeKeyEvent(glfw, action, 0, mods, clientEventScratch, 0)) {
                                 rt.pushClientEventBytes(clientEventScratch, 0, InputDpiNormalizer.EVENT_RECORD_BYTES);
+                            }
+                            if (glfw == InputDpiNormalizer.KEY_ESCAPE
+                                && action == InputDpiNormalizer.KEY_ACTION_PRESS) {
+                                sawEscapePress = true;
+                                if (marrowScreenOpen && !isVanillaScreenOpen()) {
+                                    closeFromEscape = true;
+                                }
                             }
                         }
                     }
                 }
             }
             sampleKeyboardEventChar();
+        }
+        if (closeFromEscape) {
+            rt.flushInputToHostFrame();
+            rt.dispatchIfActive(HostAbi.HOOK_INPUT);
+            if (marrowScreenOpen) {
+                onOpenScreen(0, 0, 0, 0L, false);
+            }
+        } else if (marrowScreenOpen && cursorScreenShown && !sawEscapePress) {
+            SymHandles sh = this.h;
+            Object cur = (mc != null && sh != null) ? readObjField(sh.mcCurrentScreen, mc) : null;
+            if (cur != cursorScreen) {
+                cursorScreenShown = false;
+                if (cur == null) {
+                    if (InputDpiNormalizer.encodeKeyEvent(
+                        InputDpiNormalizer.KEY_ESCAPE, InputDpiNormalizer.KEY_ACTION_PRESS,
+                        0, mods, clientEventScratch, 0)) {
+                        rt.pushClientEventBytes(clientEventScratch, 0, InputDpiNormalizer.EVENT_RECORD_BYTES);
+                    }
+                    if (InputDpiNormalizer.encodeKeyEvent(
+                        InputDpiNormalizer.KEY_ESCAPE, InputDpiNormalizer.KEY_ACTION_RELEASE,
+                        0, mods, clientEventScratch, 0)) {
+                        rt.pushClientEventBytes(clientEventScratch, 0, InputDpiNormalizer.EVENT_RECORD_BYTES);
+                    }
+                    rt.flushInputToHostFrame();
+                    rt.dispatchIfActive(HostAbi.HOOK_INPUT);
+                    onOpenScreen(0, 0, 0, 0L, false);
+                } else {
+                    marrowScreenOpen = false;
+                    marrowScreenId = 0;
+                    activeScreenId = 0;
+                }
+            }
+        }
+        if (marrowScreenOpen && !isVanillaScreenOpen()) {
+            if (!cursorScreenShown) {
+                releaseHeldGameKeys();
+            }
+            if (in.isMouseCreated() && in.isMouseGrabbed()) {
+                setCursorGrab(false);
+            }
         }
     }
 
@@ -2080,6 +2151,13 @@ public final class MinecraftAdapter17 implements
     }
 
     private void applyVirtualMovement(int mf) {
+        if (marrowScreenOpen) {
+            if (virtualInputActive) {
+                releaseVirtualInput();
+            }
+            lastMoveFlags = 0;
+            return;
+        }
         lastMoveFlags = mf;
         OffHeapRegion frame = rt.hostFrame();
         Object pl = readObjField(h.mcThePlayer, mc);
@@ -2187,34 +2265,110 @@ public final class MinecraftAdapter17 implements
         }
     }
 
+    private boolean isVanillaScreenOpen() {
+        Object inst = mc;
+        SymHandles sh = this.h;
+        if (inst == null || sh == null) {
+            return false;
+        }
+        Object cur = readObjField(sh.mcCurrentScreen, inst);
+        return cur != null && cur != cursorScreen;
+    }
+
+    private void releaseHeldGameKeys() {
+        SymHandles sh = this.h;
+        if (sh != null && sh.kbUnpressAll != null) {
+            try {
+                sh.kbUnpressAll.invoke();
+            } catch (Throwable t) {
+                reportInvokeErrorOnce("kbUnpressAll", t);
+            }
+        }
+        if (mc != null && sh != null) {
+            setBotKeys(0, null);
+        }
+    }
+
+    /**
+     * Handles a Marrow screen open or close transition, releasing or re-grabbing the cursor
+     * and clearing held movement and attack keys when opening.
+     */
+    public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
+        if (open) {
+            marrowScreenOpen = true;
+            marrowScreenId = screenId;
+            activeScreenId = screenId;
+            if (virtualInputActive) {
+                releaseVirtualInput();
+            } else {
+                releaseHeldGameKeys();
+            }
+            setCursorGrab(false);
+        } else {
+            marrowScreenOpen = false;
+            marrowScreenId = 0;
+            activeScreenId = 0;
+            releaseHeldGameKeys();
+            if (!isVanillaScreenOpen()) {
+                setCursorGrab(true);
+            } else {
+                cursorScreenShown = false;
+            }
+        }
+    }
+
     private void setCursorGrab(boolean grab) {
         Object inst = mc;
-        if (inst == null) {
+        SymHandles sh = this.h;
+        Lwjgl2Backend in = lwjgl;
+        if (inst == null || sh == null) {
+            if (in != null && in.isMouseCreated()) {
+                in.setMouseGrabbed(grab);
+            }
+            rt.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, grab ? 1 : 0);
             return;
         }
-        Object cur = readObjField(h.mcCurrentScreen, inst);
-        Lwjgl2Backend in = lwjgl;
+        Object cur = readObjField(sh.mcCurrentScreen, inst);
         if (!grab) {
-            if (cur == null && readObjField(h.mcTheWorld, inst) != null && h.mcDisplayScreen != null) {
+            if (cur == null && readObjField(sh.mcTheWorld, inst) != null && sh.mcDisplayScreen != null) {
                 Object screen = ensureCursorScreen();
                 if (screen != null) {
-                    invokeVoid1(h.mcDisplayScreen, inst, screen, "mcDisplayScreen");
+                    invokeVoid1(sh.mcDisplayScreen, inst, screen, "mcDisplayScreen");
+                    cursorScreenShown = (readObjField(sh.mcCurrentScreen, inst) == screen);
+                    if (in != null && in.isMouseCreated()) {
+                        in.setMouseGrabbed(false);
+                    }
+                    rt.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 0);
                     return;
                 }
             }
-            if (h.mcSetNoFocus != null && readBoolField(h.mcInGameHasFocus, inst, false)) {
-                invokeVoid0(h.mcSetNoFocus, inst, "mcSetNoFocus");
-            } else if (in != null && in.isMouseCreated()) {
+            if (sh.mcSetNoFocus != null && (sh.mcInGameHasFocus == null || readBoolField(sh.mcInGameHasFocus, inst, false))) {
+                invokeVoid0(sh.mcSetNoFocus, inst, "mcSetNoFocus");
+            }
+            if (in != null && in.isMouseCreated()) {
                 in.setMouseGrabbed(false);
             }
-        } else if (cursorScreen != null && cur == cursorScreen && h.mcDisplayScreen != null) {
-            invokeVoid1(h.mcDisplayScreen, inst, null, "mcDisplayScreen");
-        } else if (cur == null) {
-            if (h.mcSetFocus != null && readObjField(h.mcTheWorld, inst) != null) {
-                invokeVoid0(h.mcSetFocus, inst, "mcSetFocus");
-            } else if (in != null && in.isMouseCreated()) {
+            rt.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 0);
+        } else if (cursorScreen != null && cur == cursorScreen && sh.mcDisplayScreen != null) {
+            cursorScreenShown = false;
+            invokeVoid1(sh.mcDisplayScreen, inst, null, "mcDisplayScreen");
+            if (sh.mcSetFocus != null && readObjField(sh.mcTheWorld, inst) != null
+                && !readBoolField(sh.mcInGameHasFocus, inst, false)) {
+                invokeVoid0(sh.mcSetFocus, inst, "mcSetFocus");
+            }
+            if (in != null && in.isMouseCreated()) {
                 in.setMouseGrabbed(true);
             }
+            rt.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 1);
+        } else if (cur == null) {
+            cursorScreenShown = false;
+            if (sh.mcSetFocus != null && readObjField(sh.mcTheWorld, inst) != null) {
+                invokeVoid0(sh.mcSetFocus, inst, "mcSetFocus");
+            }
+            if (in != null && in.isMouseCreated()) {
+                in.setMouseGrabbed(true);
+            }
+            rt.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 1);
         }
     }
 
@@ -3305,6 +3459,9 @@ public final class MinecraftAdapter17 implements
             ensureHandles(player.getClass().getClassLoader());
         }
         boolean isClient = isWorldRemote(world);
+        if (isClient && marrowScreenOpen && !isVanillaScreenOpen()) {
+            return HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT;
+        }
         int validFace = (face >= 0 && face <= 5) ? face : -1;
         boolean sneaking = isSneaking(player);
         Object blockObj = readBlockAt(world, x, y, z);
@@ -3637,21 +3794,82 @@ public final class MinecraftAdapter17 implements
         ProxyBlockFactory.setTileEntityFactory17(null);
     }
 
-    private byte[] ensureContentDefsLoaded() {
-        byte[] mcnt = readClotSectionBytes(HostCoreRuntime.SECT_CONTENT_DEFS);
-        if (mcnt != null && mcnt.length >= ItemDef88.MCNT_HEADER_BYTES
-            && Xxh64.le32(mcnt, 0) == ItemDef88.MCNT_MAGIC) {
-            long hash = Xxh64.hash(mcnt, 0, mcnt.length, 0L);
+    private List<byte[]> ensureAllContentDefsLoaded() {
+        List<byte[]> sections = readAllClotSectionBytes(HostCoreRuntime.SECT_CONTENT_DEFS);
+        List<byte[]> valid = new ArrayList<byte[]>(sections.size());
+        long hash = 0x9E3779B97F4A7C15L;
+        for (int i = 0; i < sections.size(); i++) {
+            byte[] sec = sections.get(i);
+            if (sec != null && sec.length >= ItemDef88.MCNT_HEADER_BYTES
+                && Xxh64.le32(sec, 0) == ItemDef88.MCNT_MAGIC) {
+                valid.add(sec);
+                long sh = Xxh64.hash(sec, 0, sec.length, 0L);
+                hash = Long.rotateLeft(hash ^ sh ^ (long) sec.length, 13) * 0xBF58476D1CE4E5B9L;
+            }
+        }
+        if (!valid.isEmpty()) {
             if (hash == 0L) {
                 hash = 1L;
             }
             if (hash != lastLoadedMcntHash) {
-                rt.loadContentDefs(mcnt);
+                if (valid.size() == 1) {
+                    rt.loadContentDefs(valid.get(0));
+                } else {
+                    Map<String, ItemDef88> mergedItems = new LinkedHashMap<String, ItemDef88>();
+                    int anonIdx = 0;
+                    for (int i = 0; i < valid.size(); i++) {
+                        byte[] sec = valid.get(i);
+                        rt.loadContentDefs(sec);
+                        try {
+                            ItemDef88[] decoded = ItemDef88.decodeTableFromMcnt(sec);
+                            for (int j = 0; j < decoded.length; j++) {
+                                ItemDef88 it = decoded[j];
+                                if (it == null) {
+                                    continue;
+                                }
+                                String key = (it.id != null && !it.id.isEmpty()) ? it.id : ("#" + (anonIdx++));
+                                if (!mergedItems.containsKey(key)) {
+                                    mergedItems.put(key, it);
+                                }
+                            }
+                        } catch (IllegalArgumentException e) {
+                            diag.warn("MC17_MCNT_ITEM_ERR", "Invalid MCNT item table: " + e.getMessage());
+                        }
+                    }
+                    if (!mergedItems.isEmpty()) {
+                        rt.loadItemDefs(mergedItems.values().toArray(new ItemDef88[mergedItems.size()]));
+                    }
+                }
                 lastLoadedMcntHash = hash;
             }
         }
         installProxyCallbacks17();
-        return mcnt;
+        return valid;
+    }
+
+    private static BlockDef17[] mergeMcntBlocks17(List<byte[]> sections) {
+        if (sections == null || sections.isEmpty()) {
+            return new BlockDef17[0];
+        }
+        if (sections.size() == 1) {
+            return parseMcntBlocks(sections.get(0));
+        }
+        Map<String, BlockDef17> merged = new LinkedHashMap<String, BlockDef17>();
+        for (int i = 0; i < sections.size(); i++) {
+            BlockDef17[] part = parseMcntBlocks(sections.get(i));
+            for (int j = 0; j < part.length; j++) {
+                BlockDef17 b = part[j];
+                if (b == null || b.id == null || b.id.isEmpty()) {
+                    continue;
+                }
+                String norm = normalizeResourceId(b.id);
+                String key = norm != null ? norm : b.id;
+                if (!merged.containsKey(key)) {
+                    merged.put(key, b);
+                }
+            }
+        }
+        return merged.values().toArray(new BlockDef17[merged.size()]);
     }
 
     private ProxyBlockFactory.ProxyChildClassLoader ensureProxyClassLoader(ClassLoader parent) {
@@ -3948,8 +4166,8 @@ public final class MinecraftAdapter17 implements
         }
         this.loader = use;
         SymHandles sh = ensureHandles(use);
-        byte[] mcnt = ensureContentDefsLoaded();
-        BlockDef17[] blocks = parseMcntBlocks(mcnt);
+        List<byte[]> mcnts = ensureAllContentDefsLoaded();
+        BlockDef17[] blocks = mergeMcntBlocks17(mcnts);
         if (blocks.length == 0) {
             blocksRegistered = true;
             return;
@@ -4091,7 +4309,7 @@ public final class MinecraftAdapter17 implements
         }
         this.loader = use;
         SymHandles sh = ensureHandles(use);
-        ensureContentDefsLoaded();
+        ensureAllContentDefsLoaded();
         Object itemReg = readStaticObj(sh.itemRegistryGet);
         ItemDef88[] items = rt.itemDefs();
         if (itemReg != null && sh.regAddObject != null && sh.regContainsId != null
@@ -4124,23 +4342,60 @@ public final class MinecraftAdapter17 implements
                 ensureProxyItemClasses(use, !blockBindings.isEmpty(), hasStandalone || hasArmor, hasArmor);
 
                 WorldIdMap17 map = rt.worldIdMap17();
-                if (!blockBindings.isEmpty() && sh.clsBlock != null && proxyBlockItemClass != null) {
-                    Constructor<?> biCtor = proxyBlockItemClass.getConstructor(sh.clsBlock, int.class);
+                int reusedBlockItems = 0;
+                if (!blockBindings.isEmpty()) {
+                    Constructor<?> biCtor = (sh.clsBlock != null && proxyBlockItemClass != null)
+                        ? proxyBlockItemClass.getConstructor(sh.clsBlock, int.class)
+                        : null;
                     for (RegisteredBinding b : blockBindings.values()) {
-                        if (b.name == null || invokeBoolInt(sh.regContainsId, itemReg, b.numericId)) {
+                        if (b.name == null) {
                             continue;
                         }
-                        Object bi = biCtor.newInstance(b.obj, Integer.valueOf(b.defId));
-                        sh.regAddObject.invoke(itemReg, b.numericId, b.name, bi);
-                        if (!itemBindings.containsKey(Integer.valueOf(b.defId))) {
-                            map.bindItem(b.defId, b.numericId, bi);
+                        try {
+                            boolean hasId = invokeBoolInt(sh.regContainsId, itemReg, b.numericId);
+                            boolean hasKey = !hasId && invokeBool1(sh.regContainsKey, itemReg, b.name);
+                            if (hasId || hasKey) {
+                                Object existing = hasId
+                                    ? (sh.regGetObjectById != null ? invokeObjInt(sh.regGetObjectById, itemReg, b.numericId) : null)
+                                    : (sh.regGetObject != null ? invokeObj1(sh.regGetObject, itemReg, b.name) : null);
+                                if (existing != null && !blockItemBindings.containsKey(Integer.valueOf(b.defId))) {
+                                    if (!itemBindings.containsKey(Integer.valueOf(b.defId))) {
+                                        map.bindItem(b.defId, b.numericId, existing);
+                                    }
+                                    blockItemBindings.put(
+                                        Integer.valueOf(b.defId), new RegisteredBinding(b.defId, b.name, b.numericId, existing));
+                                    itemHashToObj.put(Long.valueOf(Xxh64.hash(b.name)), existing);
+                                    itemObjToName.put(existing, b.name);
+                                    registeredItemCount++;
+                                    reusedBlockItems++;
+                                }
+                                continue;
+                            }
+                            if (biCtor == null) {
+                                continue;
+                            }
+                            Object bi = biCtor.newInstance(b.obj, Integer.valueOf(b.defId));
+                            sh.regAddObject.invoke(itemReg, b.numericId, b.name, bi);
+                            if (!itemBindings.containsKey(Integer.valueOf(b.defId))) {
+                                map.bindItem(b.defId, b.numericId, bi);
+                            }
+                            blockItemBindings.put(
+                                Integer.valueOf(b.defId), new RegisteredBinding(b.defId, b.name, b.numericId, bi));
+                            itemHashToObj.put(Long.valueOf(Xxh64.hash(b.name)), bi);
+                            itemObjToName.put(bi, b.name);
+                            registeredItemCount++;
+                        } catch (Throwable t) {
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                            diag.warn("MC17_REG_BLOCKITEM_FAIL",
+                                "Failed binding block item " + b.name + " (defId=" + b.defId + "): " + t);
                         }
-                        blockItemBindings.put(
-                            Integer.valueOf(b.defId), new RegisteredBinding(b.defId, b.name, b.numericId, bi));
-                        itemHashToObj.put(Long.valueOf(Xxh64.hash(b.name)), bi);
-                        itemObjToName.put(bi, b.name);
-                        registeredItemCount++;
                     }
+                }
+                if (reusedBlockItems > 0) {
+                    diag.info("MC17_BLOCKITEMS_BOUND_EXISTING",
+                        "Bound " + reusedBlockItems + " existing ItemBlock registry entries");
                 }
                 if (items.length > 0 && (proxyItemClass != null || proxyArmorItemClass != null)) {
                     if (!standaloneNames.isEmpty()) {
@@ -4163,11 +4418,38 @@ public final class MinecraftAdapter17 implements
                             continue;
                         }
                         String norm = normalizeResourceId(it.id);
-                        if (norm == null || invokeBool1(sh.regContainsKey, itemReg, norm)) {
+                        if (norm == null) {
                             continue;
                         }
                         if (it.category == ItemDef88.ITEM_BLOCK_ITEM
                             && blockBindings.containsKey(Integer.valueOf(it.blockId))) {
+                            RegisteredBinding bb = blockItemBindings.get(Integer.valueOf(it.blockId));
+                            if (bb != null && bb.obj != null && !itemBindings.containsKey(Integer.valueOf(it.defId))) {
+                                registerItemBinding(it.defId, norm, bb.numericId, bb.obj);
+                            }
+                            continue;
+                        }
+                        if (invokeBool1(sh.regContainsKey, itemReg, norm)) {
+                            if (sh.regGetObject != null) {
+                                Object existing = invokeObj1(sh.regGetObject, itemReg, norm);
+                                if (existing != null) {
+                                    boolean newlyTracked = !itemObjToName.containsKey(existing);
+                                    if (!itemBindings.containsKey(Integer.valueOf(it.defId))) {
+                                        int existingId = map.itemId(norm);
+                                        if (existingId < 0) {
+                                            existingId = map.blockId(norm);
+                                        }
+                                        if (existingId >= 0) {
+                                            registerItemBinding(it.defId, norm, existingId, existing);
+                                        }
+                                    }
+                                    itemHashToObj.put(Long.valueOf(Xxh64.hash(norm)), existing);
+                                    itemObjToName.put(existing, norm);
+                                    if (newlyTracked) {
+                                        registeredItemCount++;
+                                    }
+                                }
+                            }
                             continue;
                         }
                         int numId = allocateFreeItemId(map.itemId(norm), used);
@@ -5484,11 +5766,17 @@ public final class MinecraftAdapter17 implements
                 setCursorGrab((flags & 1) == 0);
                 return true;
             case HostAbi.CMD_OPEN_SCREEN: {
-                int sid = length >= 4
-                    ? ((payload[offset + 2] & 0xFF) | ((payload[offset + 3] & 0xFF) << 8))
-                    : (flags != 0 ? 1 : 0);
-                activeScreenId = sid;
-                setCursorGrab(sid == 0);
+                if (payload == null || length < 4) {
+                    diag.warn("MC17_OPEN_SCREEN_SHORT", "CMD_OPEN_SCREEN too short: " + length);
+                    return false;
+                }
+                int player = (payload[offset] & 0xFF) | ((payload[offset + 1] & 0xFF) << 8);
+                int sid = (payload[offset + 2] & 0xFF) | ((payload[offset + 3] & 0xFF) << 8);
+                int dim = length >= CMD_OPEN_SCREEN_BYTES ? Xxh64.le32(payload, offset + 4) : 0;
+                long pos64 = length >= CMD_OPEN_SCREEN_BYTES ? Xxh64.le64(payload, offset + 8) : 0L;
+                // Keep legacy 1.7.10 callers (flags=0 with non-zero screen ID) working alongside flags bit 0.
+                boolean open = (flags & 1) != 0 || sid != 0;
+                onOpenScreen(player, sid, dim, pos64, open);
                 return true;
             }
             case HostAbi.CMD_SELECT_HOTBAR: {
@@ -5756,23 +6044,34 @@ public final class MinecraftAdapter17 implements
     }
 
     private byte[] readClotSectionBytes(int sectIdx) {
+        List<byte[]> all = readAllClotSectionBytes(sectIdx);
+        return all.isEmpty() ? null : all.get(0);
+    }
+
+    private List<byte[]> readAllClotSectionBytes(int sectIdx) {
         byte[] queried = rt.queryBytes(HostAbi.QUERY_CLOT_SECTION, sectIdx);
         if (matchesExpectedSectionMagic(sectIdx, queried)) {
-            return queried;
+            return Collections.singletonList(queried);
         }
         List<Path> clots = rt.activeClotPaths();
+        List<byte[]> out = new ArrayList<byte[]>(clots.size());
         for (int i = 0; i < clots.size(); i++) {
             Path clot = clots.get(i);
             try {
                 byte[] sec = HostCoreRuntime.ClotReader.readSection(clot, sectIdx);
                 if (matchesExpectedSectionMagic(sectIdx, sec)) {
-                    return sec;
+                    out.add(sec);
                 }
             } catch (IOException | IllegalArgumentException e) {
                 diag.warn("MC17_CLOT_SECT_READ_FAIL", "Failed reading section " + sectIdx + " from " + clot + ": " + e.getMessage());
             }
         }
-        return (queried != null && queried.length > 0) ? queried : null;
+        if (!out.isEmpty()) {
+            return out;
+        }
+        return (queried != null && queried.length > 0)
+            ? Collections.singletonList(queried)
+            : Collections.<byte[]>emptyList();
     }
 
     private static boolean matchesExpectedSectionMagic(int sectIdx, byte[] sec) {
@@ -6527,7 +6826,7 @@ public final class MinecraftAdapter17 implements
 
         MethodHandle optPauseSet, optFov, optGuiScale, optRenderDistance;
         final MethodHandle[] botKeyGetters = new MethodHandle[BOT_KEY_FIELDS.length];
-        MethodHandle kbPressedSet;
+        MethodHandle kbPressedSet, kbUnpressAll;
 
         MethodHandle blockRegistryGet, itemRegistryGet;
         MethodHandle regAddObject, regGetObject, regGetObjectById, regContainsKey, regContainsId, regGetNameForObject;
@@ -6698,6 +6997,7 @@ public final class MinecraftAdapter17 implements
                 botKeyGetters[i] = fieldGet(cl, MC_GAME_SETTINGS, BOT_KEY_FIELDS[i], false);
             }
             kbPressedSet = fieldSet(cl, MC_KEY_BINDING, "pressed", false);
+            kbUnpressAll = method(cl, MC_KEY_BINDING, "unPressAllKeys", "()V", true);
 
             blockRegistryGet = fieldGet(cl, MC_BLOCK, "blockRegistry", true);
             itemRegistryGet = fieldGet(cl, MC_ITEM, "itemRegistry", true);

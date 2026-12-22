@@ -15,6 +15,7 @@ import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -84,6 +85,9 @@ public final class MinecraftAdapter21
     /** ABI v2 {@code CMD_DIRTY_CHUNK} payload length in bytes. */
     public static final int CMD_DIRTY_CHUNK_BYTES = 16;
 
+    /** ABI v2 {@code CMD_OPEN_SCREEN} payload length in bytes. */
+    public static final int CMD_OPEN_SCREEN_BYTES = 16;
+
     /** Default Minecraft near clip plane in blocks. */
     public static final float DEFAULT_NEAR_PLANE = 0.05f;
 
@@ -138,7 +142,17 @@ public final class MinecraftAdapter21
     private static final String MOJANG_CHUNK_ACCESS = "net/minecraft/world/level/chunk/ChunkAccess";
     private static final String MOJANG_USE_ON_CONTEXT = "net/minecraft/world/item/context/UseOnContext";
     private static final String MOJANG_BLOCKABLE_EVENT_LOOP = "net/minecraft/util/thread/BlockableEventLoop";
+    private static final String MOJANG_OPTIONS = "net/minecraft/client/Options";
+    private static final String MOJANG_KEY_MAPPING = "net/minecraft/client/KeyMapping";
+    private static final String MOJANG_ABILITIES = "net/minecraft/world/entity/player/Abilities";
+    private static final String MOJANG_COMMAND_SOURCE_STACK = "net/minecraft/commands/CommandSourceStack";
+    private static final String MOJANG_CLIENT_PACKET_LISTENER =
+        "net/minecraft/client/multiplayer/ClientPacketListener";
     private static final String GAME_PROFILE_INTERNAL = "com/mojang/authlib/GameProfile";
+    private static final String[] MOVEMENT_KEY_FIELDS = {
+        "keyUp", "keyDown", "keyLeft", "keyRight",
+        "keyJump", "keyShift", "keySprint", "keyAttack", "keyUse"
+    };
 
     private static final int HOOK_BIT_WORLD_LOAD = 25;
     private static final int HOOK_BIT_WORLD_SAVE = 26;
@@ -148,6 +162,24 @@ public final class MinecraftAdapter21
     private static final int MAX_TRACKED_MOUSE_BUTTON = 31;
     private static final int GLFW_VISIBLE = Mc21PatchPlan.GLFW_VISIBLE;
     private static final int GLFW_FALSE = 0;
+    private static final int GLFW_CURSOR = 0x00033001;
+    private static final int GLFW_CURSOR_NORMAL = 0x00034001;
+    private static final int GLFW_CURSOR_DISABLED = 0x00034003;
+    private static final float MIN_DT_SEC = 1.0e-6f;
+    private static final float MAX_DT_SEC = 0.5f;
+    private static final int MOVE_ALLOW_FLIGHT = 1 << 0;
+    private static final int MOVE_FLYING = 1 << 1;
+    private static final int MOVE_SET_THRUST = 1 << 2;
+    private static final int MOVE_FORWARD = 1 << 4;
+    private static final int MOVE_BACK = 1 << 5;
+    private static final int MOVE_LEFT = 1 << 6;
+    private static final int MOVE_RIGHT = 1 << 7;
+    private static final int MOVE_JUMP = 1 << 8;
+    private static final int MOVE_SNEAK = 1 << 9;
+    private static final int MOVE_SPRINT = 1 << 10;
+    private static final int MOVE_ATTACK = 1 << 11;
+    private static final int MOVE_USE = 1 << 12;
+    private static final int MOVE_SET_ANGLES = 1 << 13;
 
     private static final int CMD_STORAGE_TRANSFER_HEADER_BYTES = 40;
     private static final int STORAGE_FLAG_SIMULATE = 1 << 0;
@@ -183,8 +215,13 @@ public final class MinecraftAdapter21
     private MethodHandle mhMatGet;
     private MethodHandle mhMatInvert;
     private Class<?> boundMatClass;
+    private final long[] prevKeys = new long[8];
     private int mouseButtonsMask;
     private long lastWorldSyncFrame = -1L;
+    private long lastFrameNs;
+    private boolean virtualInputActive;
+    private boolean prevBotAtk;
+    private boolean prevBotUse;
 
     // Thread-confined server scratch buffers.
     private final byte[] serverEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
@@ -202,6 +239,12 @@ public final class MinecraftAdapter21
     private volatile ComponentMetaCodec componentMetaCodec;
     private volatile boolean installed;
     private volatile boolean splashDone;
+    private volatile boolean quitRequested;
+    private volatile boolean marrowScreenOpen;
+    private volatile int marrowScreenId;
+    private volatile MethodHandle glfwSetInputModeHandle;
+    private volatile ClassLoader glfwSetInputModeLoader;
+    private volatile boolean glfwSetInputModeProbed;
 
     // Counters for telemetry and testing.
     private volatile long netC2sCount;
@@ -263,6 +306,9 @@ public final class MinecraftAdapter21
     public Object minecraft() { return minecraftInstance; }
     public Object server() { return serverInstance; }
     public long windowHandle() { return windowHandle; }
+    public boolean isMarrowScreenOpen() { return marrowScreenOpen; }
+    public int marrowScreenId() { return marrowScreenId; }
+    public boolean isQuitRequested() { return quitRequested; }
     public long netC2sCount() { return netC2sCount; }
     public Object lastNetPacket() { return lastNetPacket; }
     public long dirtySectionEvents() { return dirtySectionEvents; }
@@ -329,6 +375,7 @@ public final class MinecraftAdapter21
         installProxyBlockCallbacks();
         ensureChunkIngestRing();
         ensurePlayerInvRegion();
+        quitRequested = false;
         active = this;
         installed = true;
     }
@@ -336,6 +383,14 @@ public final class MinecraftAdapter21
     /** Detaches this adapter from {@link MarrowBridge} and {@link HostCoreRuntime}. */
     public synchronized void uninstall() {
         installed = false;
+        quitRequested = false;
+        lastFrameNs = 0L;
+        virtualInputActive = false;
+        prevBotAtk = false;
+        prevBotUse = false;
+        Arrays.fill(prevKeys, 0L);
+        marrowScreenOpen = false;
+        marrowScreenId = 0;
         if (active == this) {
             active = null;
         }
@@ -477,12 +532,24 @@ public final class MinecraftAdapter21
                 checkSplashDone(hnd, mc, readScreen(hnd, mc));
             }
         }
-        int out = runtime.onClientTick(mc, versionTag);
+        int pending = consumeFrameOut();
+        int out = pending | runtime.onClientTick(mc, versionTag) | consumeFrameOut();
         applyClientControlOutputs(mc, out);
+        if (virtualInputActive && (out & HostAbi.OUT_MOVEMENT_OVERRIDE) == 0) {
+            releaseVirtualInput();
+        }
+        ensureCursorReleasedWhileScreenOpen();
     }
 
     @Override
     public void onShutdown(Object mc) {
+        quitRequested = true;
+        lastFrameNs = 0L;
+        virtualInputActive = false;
+        prevBotAtk = false;
+        prevBotUse = false;
+        marrowScreenOpen = false;
+        marrowScreenId = 0;
         activeSoundVoices.clear();
         runtime.setSoundPlayer(null);
         playersById.clear();
@@ -512,6 +579,14 @@ public final class MinecraftAdapter21
         }
         Handles hnd = ensureHandles(mc);
         float pt = readPartialTick(hnd, mc, runtime.renderFrameSync().getPartialTick());
+        long now = System.nanoTime();
+        float dt = 0.0f;
+        if (lastFrameNs != 0L) {
+            float raw = (float) ((now - lastFrameNs) * 1.0e-9d);
+            dt = Math.max(MIN_DT_SEC, Math.min(MAX_DT_SEC, Float.isFinite(raw) ? raw : MIN_DT_SEC));
+        }
+        lastFrameNs = now;
+        runtime.hostFrame().putFloat(HostAbi.HF_DT_SEC, dt);
         if (hnd != null && mc != null) {
             syncFrameTargetsAndInput(hnd, mc);
             syncWorldAndCamera(hnd, mc, null, pt, true);
@@ -647,26 +722,47 @@ public final class MinecraftAdapter21
         if (isForeignWindow(window)) {
             return false;
         }
+        boolean wasOpen = marrowScreenOpen;
+        boolean vanillaOpen = isVanillaScreenOpen();
         InputDpiNormalizer norm = runtime.inputNormalizer();
         norm.setKeyModsMask(mods);
+        if (key >= 0 && key < HostAbi.KEY_COUNT) {
+            int wordIdx = key >>> 6;
+            long bit = 1L << (key & 63);
+            if (action == InputDpiNormalizer.KEY_ACTION_PRESS
+                || action == InputDpiNormalizer.KEY_ACTION_REPEAT) {
+                prevKeys[wordIdx] |= bit;
+            } else {
+                prevKeys[wordIdx] &= ~bit;
+            }
+            runtime.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) wordIdx * 8L, prevKeys[wordIdx]);
+        }
         if (InputDpiNormalizer.encodeKeyEvent(key, action, scancode, mods, clientEventScratch, 0)) {
             runtime.pushClientEventBytes(clientEventScratch, 0, InputDpiNormalizer.EVENT_RECORD_BYTES);
         }
         runtime.hostFrame().putByte(HostAbi.HF_KEY_MODS_MASK, (byte) norm.getKeyModsMask());
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
         boolean cancel = (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        boolean screenOpen = (wasOpen || marrowScreenOpen) && !vanillaOpen;
         if (key == InputDpiNormalizer.KEY_ESCAPE) {
             if (action == InputDpiNormalizer.KEY_ACTION_RELEASE) {
                 norm.onEscapeKeyEvent(action);
                 return cancel;
             }
-            if (cancel) {
+            if (action == InputDpiNormalizer.KEY_ACTION_PRESS && screenOpen) {
+                norm.onEscapeKeyEvent(action);
+                if (marrowScreenOpen) {
+                    onOpenScreen(0, 0, 0, 0L, false);
+                }
+                return true;
+            }
+            if (cancel || (marrowScreenOpen && !vanillaOpen)) {
                 norm.onEscapeKeyEvent(action);
                 return true;
             }
             return norm.shouldSuppressVanillaEscape(action);
         }
-        return cancel;
+        return cancel || (screenOpen && action != InputDpiNormalizer.KEY_ACTION_RELEASE);
     }
 
     /** Handles {@code KeyboardHandler.charTyped(long, int, int)}. Returns {@code true} to veto vanilla. */
@@ -674,6 +770,7 @@ public final class MinecraftAdapter21
         if (isForeignWindow(window)) {
             return false;
         }
+        boolean wasOpen = marrowScreenOpen;
         InputDpiNormalizer norm = runtime.inputNormalizer();
         norm.setKeyModsMask(mods);
         if (!InputDpiNormalizer.encodeCharEvent(codepoint, mods, clientEventScratch, 0)) {
@@ -681,7 +778,7 @@ public final class MinecraftAdapter21
         }
         runtime.pushClientEventBytes(clientEventScratch, 0, InputDpiNormalizer.EVENT_RECORD_BYTES);
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
-        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        return ((out & HostAbi.OUT_CANCEL_EVENT) != 0) || ((wasOpen || marrowScreenOpen) && !isVanillaScreenOpen());
     }
 
     /** Handles {@code MouseHandler.onMove(long, double, double)}. */
@@ -693,6 +790,7 @@ public final class MinecraftAdapter21
         OffHeapRegion frame = runtime.hostFrame();
         frame.putFloat(HostAbi.HF_MOUSE_X, pos.x);
         frame.putFloat(HostAbi.HF_MOUSE_Y, pos.y);
+        ensureCursorReleasedWhileScreenOpen();
     }
 
     /** Handles {@code MouseHandler.onPress(long, int, int, int)}. Returns {@code true} to veto vanilla. */
@@ -700,6 +798,7 @@ public final class MinecraftAdapter21
         if (isForeignWindow(window)) {
             return false;
         }
+        boolean wasOpen = marrowScreenOpen;
         InputDpiNormalizer norm = runtime.inputNormalizer();
         norm.setKeyModsMask(mods);
         if (button >= 0 && button <= MAX_TRACKED_MOUSE_BUTTON) {
@@ -714,7 +813,9 @@ public final class MinecraftAdapter21
             runtime.pushClientEventBytes(clientEventScratch, 0, InputDpiNormalizer.EVENT_RECORD_BYTES);
         }
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
-        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        return ((out & HostAbi.OUT_CANCEL_EVENT) != 0)
+            || ((wasOpen || marrowScreenOpen) && !isVanillaScreenOpen()
+                && action != InputDpiNormalizer.KEY_ACTION_RELEASE);
     }
 
     /** Handles {@code MouseHandler.onScroll(long, double, double)}. Returns {@code true} to veto vanilla. */
@@ -722,13 +823,14 @@ public final class MinecraftAdapter21
         if (isForeignWindow(window)) {
             return false;
         }
+        boolean wasOpen = marrowScreenOpen;
         int mods = runtime.inputNormalizer().getKeyModsMask();
         if (!InputDpiNormalizer.encodeScrollEvent((float) dx, (float) dy, mods, clientEventScratch, 0)) {
             return false;
         }
         runtime.pushClientEventBytes(clientEventScratch, 0, InputDpiNormalizer.EVENT_RECORD_BYTES);
         int out = runtime.dispatchIfActive(HostAbi.HOOK_INPUT);
-        return (out & HostAbi.OUT_CANCEL_EVENT) != 0;
+        return ((out & HostAbi.OUT_CANCEL_EVENT) != 0) || ((wasOpen || marrowScreenOpen) && !isVanillaScreenOpen());
     }
 
     // -------------------------------------------------------------------------
@@ -1203,6 +1305,8 @@ public final class MinecraftAdapter21
                 return handleStorageTransfer(flags, payload, offset, length);
             case HostAbi.CMD_PORT_MIRROR_SYNC:
                 return handlePortMirrorSync(flags, payload, offset, length);
+            case HostAbi.CMD_EXEC:
+                return handleExecCommand(payload, offset, length);
             default:
                 return false;
         }
@@ -1211,12 +1315,18 @@ public final class MinecraftAdapter21
     @Override
     public boolean onClientCommand(int opcode, int flags, byte[] payload, int offset, int length) {
         switch (opcode) {
+            case HostAbi.CMD_CHAT:
+                return handleChatCommand(payload, offset, length);
+            case HostAbi.CMD_EXEC:
+                return handleExecCommand(payload, offset, length);
             case HostAbi.CMD_MARK_SECTION_DIRTY:
                 return handleMarkSectionDirty(payload, offset, length);
             case HostAbi.CMD_DIRTY_CHUNK:
                 return handleDirtyChunk(payload, offset, length);
             case HostAbi.CMD_CURSOR:
                 return handleCursor(flags);
+            case HostAbi.CMD_OPEN_SCREEN:
+                return handleOpenScreen(flags, payload, offset, length);
             case HostAbi.CMD_SELECT_HOTBAR:
                 return handleSelectHotbar(flags, payload, offset, length);
             default:
@@ -1348,39 +1458,317 @@ public final class MinecraftAdapter21
         }
     }
 
-    private boolean handleCursor(int flags) {
-        Object mc = minecraftInstance;
-        Handles hnd = ensureHandles(mc);
-        if (mc == null || hnd == null || hnd.gMcMouse == null) {
+    /**
+     * Handles a Marrow screen open or close transition, releasing or re-grabbing the cursor
+     * and clearing held movement and attack keys.
+     */
+    public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
+        if (open) {
+            marrowScreenOpen = true;
+            marrowScreenId = screenId;
+            if (virtualInputActive) {
+                releaseVirtualInput();
+            } else {
+                releaseHeldGameKeys();
+            }
+            setCursorGrab(false);
+        } else {
+            boolean wasOpen = marrowScreenOpen;
+            marrowScreenOpen = false;
+            marrowScreenId = 0;
+            releaseHeldGameKeys();
+            if (!isVanillaScreenOpen()) {
+                setCursorGrab(true);
+            } else if (wasOpen) {
+                runtime.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 0);
+            }
+        }
+    }
+
+    private boolean handleOpenScreen(int flags, byte[] payload, int offset, int length) {
+        if (payload == null || length < CMD_OPEN_SCREEN_BYTES) {
+            diag.warn("MC21_OPEN_SCREEN_SHORT", "CMD_OPEN_SCREEN payload too short: " + length);
             return true;
+        }
+        int player = (payload[offset] & 0xFF) | ((payload[offset + 1] & 0xFF) << 8);
+        int screenId = (payload[offset + 2] & 0xFF) | ((payload[offset + 3] & 0xFF) << 8);
+        int dim = Xxh64.le32(payload, offset + 4);
+        long pos64 = Xxh64.le64(payload, offset + 8);
+        onOpenScreen(player, screenId, dim, pos64, (flags & 1) != 0);
+        return true;
+    }
+
+    private boolean handleCursor(int flags) {
+        setCursorGrab((flags & 1) == 0);
+        return true;
+    }
+
+    private boolean isVanillaScreenOpen() {
+        Object mc = minecraftInstance;
+        return mc != null && readScreen(handles, mc) != null;
+    }
+
+    private void ensureCursorReleasedWhileScreenOpen() {
+        if (!marrowScreenOpen || isVanillaScreenOpen()) {
+            return;
+        }
+        Object mc = minecraftInstance;
+        Handles hnd = handles;
+        if (mc == null || hnd == null || hnd.gMcMouse == null || hnd.mMouseGrabbed == null) {
+            return;
         }
         try {
             Object mouse = hnd.gMcMouse.invoke(mc);
-            if (mouse != null) {
-                if ((flags & 1) != 0) {
-                    if (hnd.mMouseRelease != null) {
-                        hnd.mMouseRelease.invoke(mouse);
-                    }
-                } else if (hnd.mMouseGrab != null) {
-                    hnd.mMouseGrab.invoke(mouse);
+            if (mouse != null && (boolean) hnd.mMouseGrabbed.invoke(mouse)) {
+                setCursorGrab(false);
+            }
+        } catch (Throwable t) {
+            handleInvokeError("MouseHandler.isMouseGrabbed", t);
+        }
+    }
+
+    private void releaseHeldGameKeys() {
+        Object mc = minecraftInstance;
+        Handles hnd = handles;
+        if (mc == null || hnd == null || hnd.gMcOptions == null || hnd.mKeySetDown == null) {
+            return;
+        }
+        try {
+            Object options = hnd.gMcOptions.invoke(mc);
+            if (options == null) {
+                return;
+            }
+            for (int i = 0; i < hnd.movementKeyGetters.length; i++) {
+                MethodHandle getter = hnd.movementKeyGetters[i];
+                if (getter == null) {
+                    continue;
+                }
+                Object mapping = getter.invoke(options);
+                if (mapping != null) {
+                    hnd.mKeySetDown.invoke(mapping, false);
                 }
             }
         } catch (Throwable t) {
-            handleInvokeError("MouseHandler.cursor", t);
+            handleInvokeError("KeyMapping.setDown", t);
+        }
+    }
+
+    private void setCursorGrab(boolean grab) {
+        boolean applied = false;
+        Object mc = minecraftInstance;
+        Handles hnd = ensureHandles(mc);
+        if (mc != null && hnd != null && hnd.gMcMouse != null) {
+            try {
+                Object mouse = hnd.gMcMouse.invoke(mc);
+                if (mouse != null) {
+                    if (!grab) {
+                        if (hnd.mMouseRelease != null) {
+                            hnd.mMouseRelease.invoke(mouse);
+                            applied = true;
+                        }
+                    } else if (hnd.mMouseGrab != null) {
+                        if (hnd.mMouseSetIgnoreFirstMove != null) {
+                            hnd.mMouseSetIgnoreFirstMove.invoke(mouse);
+                        }
+                        hnd.mMouseGrab.invoke(mouse);
+                        applied = true;
+                    }
+                }
+            } catch (Throwable t) {
+                handleInvokeError("MouseHandler.cursor", t);
+            }
+        }
+        if (!applied) {
+            applyGlfwCursorMode(grab);
+        }
+        runtime.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, grab ? 1 : 0);
+    }
+
+    private long resolveWindowHandle() {
+        long win = this.windowHandle;
+        if (win != 0L) {
+            return win;
+        }
+        Object mc = minecraftInstance;
+        Handles hnd = handles;
+        if (mc != null && hnd != null && hnd.mMcWindow != null && hnd.mWinHandle != null) {
+            try {
+                Object winObj = hnd.mMcWindow.invoke(mc);
+                if (winObj != null) {
+                    win = (long) hnd.mWinHandle.invoke(winObj);
+                    if (win != 0L) {
+                        this.windowHandle = win;
+                    }
+                }
+            } catch (Throwable t) {
+                handleInvokeError("Window.getWindow", t);
+            }
+        }
+        return win;
+    }
+
+    private boolean applyGlfwCursorMode(boolean grab) {
+        long win = resolveWindowHandle();
+        if (win == 0L) {
+            return false;
+        }
+        MethodHandle mh = resolveGlfwSetInputMode();
+        if (mh == null) {
+            return false;
+        }
+        try {
+            mh.invokeExact(win, GLFW_CURSOR, grab ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+            return true;
+        } catch (Throwable t) {
+            handleInvokeError("GLFW.glfwSetInputMode", t);
+            return false;
+        }
+    }
+
+    private MethodHandle resolveGlfwSetInputMode() {
+        MethodHandle cached = glfwSetInputModeHandle;
+        if (cached != null) {
+            return cached;
+        }
+        ClassLoader primary = resolveGameClassLoader();
+        if (glfwSetInputModeProbed && glfwSetInputModeLoader == primary) {
+            return null;
+        }
+        ClassLoader[] loaders = new ClassLoader[] {
+            primary,
+            Thread.currentThread().getContextClassLoader(),
+            ClassLoader.getSystemClassLoader()
+        };
+        MethodHandles.Lookup pub = MethodHandles.publicLookup();
+        MethodType mt = MethodType.methodType(void.class, long.class, int.class, int.class);
+        for (int i = 0; i < loaders.length; i++) {
+            ClassLoader cl = loaders[i];
+            if (cl == null) {
+                continue;
+            }
+            try {
+                Class<?> glfw = Class.forName("org.lwjgl.glfw.GLFW", false, cl);
+                MethodHandle mh = pub.findStatic(glfw, "glfwSetInputMode", mt);
+                glfwSetInputModeHandle = mh;
+                glfwSetInputModeLoader = primary;
+                glfwSetInputModeProbed = true;
+                return mh;
+            } catch (ClassNotFoundException | NoSuchMethodException | IllegalAccessException | LinkageError e) {
+                if (i == loaders.length - 1) {
+                    logOnceInfo("MC21_GLFW_CURSOR_ABSENT",
+                        "GLFW.glfwSetInputMode unavailable: " + e.getClass().getSimpleName());
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logOnceInfo("MC21_GLFW_CURSOR_FAIL", "GLFW.glfwSetInputMode lookup failed: " + t.getMessage());
+                break;
+            }
+        }
+        glfwSetInputModeLoader = primary;
+        glfwSetInputModeProbed = true;
+        return null;
+    }
+
+    private boolean handleExecCommand(byte[] payload, int offset, int length) {
+        if (payload == null || length <= 0) {
+            return true;
+        }
+        String raw = trimNull(new String(payload, offset, length, StandardCharsets.UTF_8));
+        final String cmd = raw.startsWith("/") ? raw.substring(1) : raw;
+        if (cmd.isEmpty()) {
+            return true;
+        }
+        final Handles hnd = ensureHandles(activeServerOrMc());
+        final Object srv = activeServer(hnd);
+        if (srv != null && hnd != null && hnd.mSrvGetCommands != null
+            && hnd.mSrvCreateCmdSource != null && hnd.mCmdPerformPrefixed != null) {
+            runOnServer(hnd, srv, new Runnable() {
+                @Override
+                public void run() {
+                    executeServerCommand(hnd, srv, cmd);
+                }
+            });
+            return true;
+        }
+        if (sendClientConnectionMessage(cmd, true)) {
+            return true;
+        }
+        diag.warn("MC21_EXEC_NO_TARGET", "CMD_EXEC skipped: no server command dispatcher or client connection");
+        return true;
+    }
+
+    private boolean handleChatCommand(byte[] payload, int offset, int length) {
+        if (payload == null || length <= 0) {
+            return true;
+        }
+        String text = trimNull(new String(payload, offset, length, StandardCharsets.UTF_8));
+        if (text.isEmpty()) {
+            return true;
+        }
+        if (!sendClientConnectionMessage(text, false)) {
+            diag.warn("MC21_CHAT_NO_CONN", "CMD_CHAT skipped: no active client connection");
         }
         return true;
+    }
+
+    private void executeServerCommand(Handles hnd, Object srv, String cmd) {
+        try {
+            Object commands = hnd.mSrvGetCommands.invoke(srv);
+            Object src = hnd.mSrvCreateCmdSource.invoke(srv);
+            if (src != null && hnd.mCssWithSuppressed != null) {
+                Object suppressed = hnd.mCssWithSuppressed.invoke(src);
+                if (suppressed != null) {
+                    src = suppressed;
+                }
+            }
+            if (commands != null && src != null) {
+                hnd.mCmdPerformPrefixed.invoke(commands, src, cmd);
+            }
+        } catch (Throwable t) {
+            handleInvokeError("Commands.performPrefixedCommand", t);
+        }
+    }
+
+    private boolean sendClientConnectionMessage(String text, boolean command) {
+        Object mc = minecraftInstance;
+        Handles hnd = ensureHandles(mc);
+        if (mc == null || hnd == null || hnd.mMcGetConnection == null) {
+            return false;
+        }
+        MethodHandle send = command ? hnd.mConnSendCommand : hnd.mConnSendChat;
+        if (send == null) {
+            return false;
+        }
+        try {
+            Object conn = hnd.mMcGetConnection.invoke(mc);
+            if (conn == null) {
+                return false;
+            }
+            send.invoke(conn, text);
+            return true;
+        } catch (Throwable t) {
+            handleInvokeError(command ? "ClientPacketListener.sendCommand" : "ClientPacketListener.sendChat", t);
+            return false;
+        }
     }
 
     private boolean handleSelectHotbar(int flags, byte[] payload, int offset, int length) {
         int slot = length >= 4 ? Xxh64.le32(payload, offset)
             : (length >= 1 ? (payload[offset] & 0xFF) : (flags & 0xFF));
+        selectHotbarSlot(slot);
+        return true;
+    }
+
+    private void selectHotbarSlot(int slot) {
         if (slot < 0 || slot > MAX_HOTBAR_SLOT) {
-            return true;
+            return;
         }
         Object mc = minecraftInstance;
         Handles hnd = ensureHandles(mc);
         if (mc == null || hnd == null || hnd.gMcPlayer == null || hnd.mPlayerGetInv == null || hnd.sInvSelected == null) {
-            return true;
+            return;
         }
         try {
             Object player = hnd.gMcPlayer.invoke(mc);
@@ -1393,7 +1781,6 @@ public final class MinecraftAdapter21
         } catch (Throwable t) {
             handleInvokeError("Inventory.selected", t);
         }
-        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -1702,18 +2089,177 @@ public final class MinecraftAdapter21
         return fallback;
     }
 
-    private void applyClientControlOutputs(Object mc, int outFlags) {
-        Handles hnd = handles;
-        if (mc == null || hnd == null) {
+    private int consumeFrameOut() {
+        OffHeapRegion frame = runtime.hostFrame();
+        int cur = frame.getInt(HostAbi.HF_OUT_FLAGS);
+        int bits = cur & (HostAbi.OUT_MOVEMENT_OVERRIDE | HostAbi.OUT_SET_ANGLES);
+        if (bits != 0) {
+            frame.putInt(HostAbi.HF_OUT_FLAGS, cur & ~bits);
+        }
+        return bits;
+    }
+
+    private boolean synthKey(int code) {
+        int w = code >>> 6;
+        return ((runtime.hostFrame().getLong(HostAbi.HF_KEY_BITMAP + (long) w * 8L) & ~prevKeys[w])
+            & (1L << (code & 63))) != 0L;
+    }
+
+    private void applyVirtualMovement(Handles hnd, Object mc, int mf) {
+        if (marrowScreenOpen) {
+            if (virtualInputActive) {
+                releaseVirtualInput();
+            }
             return;
         }
+        OffHeapRegion frame = runtime.hostFrame();
+        try {
+            Object pl = hnd.gMcPlayer != null ? hnd.gMcPlayer.invoke(mc) : null;
+            if (pl != null) {
+                float fs = frame.getFloat(HostAbi.HF_OUT_MOVE_FLY_SPEED);
+                if (((mf & (MOVE_ALLOW_FLIGHT | MOVE_FLYING)) != 0 || fs > 0.0f) && hnd.mPlayerGetAbilities != null) {
+                    Object ab = hnd.mPlayerGetAbilities.invoke(pl);
+                    if (ab != null) {
+                        if ((mf & MOVE_ALLOW_FLIGHT) != 0 && hnd.sAbMayfly != null) {
+                            hnd.sAbMayfly.invoke(ab, true);
+                        }
+                        if ((mf & MOVE_FLYING) != 0 && hnd.sAbFlying != null) {
+                            hnd.sAbFlying.invoke(ab, true);
+                        }
+                        if (fs > 0.0f && Float.isFinite(fs) && hnd.mAbSetFlySpeed != null) {
+                            hnd.mAbSetFlySpeed.invoke(ab, fs);
+                        }
+                    }
+                }
+                if ((mf & MOVE_SET_THRUST) != 0 && hnd.mEntSetDelta != null) {
+                    float tx = frame.getFloat(HostAbi.HF_OUT_MOVE_THRUST);
+                    float ty = frame.getFloat(HostAbi.HF_OUT_MOVE_THRUST + 4L);
+                    float tz = frame.getFloat(HostAbi.HF_OUT_MOVE_THRUST + 8L);
+                    if (Float.isFinite(tx) && Float.isFinite(ty) && Float.isFinite(tz)) {
+                        hnd.mEntSetDelta.invoke(pl, (double) tx, (double) ty, (double) tz);
+                    }
+                }
+            }
+            int mb = frame.getInt(HostAbi.HF_MOUSE_BUTTONS) & ~mouseButtonsMask;
+            int mask = (((mf & MOVE_FORWARD) != 0 || synthKey(87)) ? 1 : 0)
+                | (((mf & MOVE_BACK) != 0 || synthKey(83)) ? 2 : 0)
+                | (((mf & MOVE_LEFT) != 0 || synthKey(65)) ? 4 : 0)
+                | (((mf & MOVE_RIGHT) != 0 || synthKey(68)) ? 8 : 0)
+                | (((mf & MOVE_JUMP) != 0 || synthKey(32)) ? 16 : 0)
+                | (((mf & MOVE_SNEAK) != 0 || synthKey(340)) ? 32 : 0)
+                | (((mf & MOVE_SPRINT) != 0 || synthKey(341)) ? 64 : 0)
+                | (((mf & MOVE_ATTACK) != 0 || (mb & 1) != 0) ? 128 : 0)
+                | (((mf & MOVE_USE) != 0 || (mb & 2) != 0) ? 256 : 0);
+            if (mask != 0 || virtualInputActive) {
+                setBotKeys(hnd, mc, mask, pl);
+                virtualInputActive = (mask != 0);
+            }
+            for (int s = 0; s < 9; s++) {
+                if (synthKey(49 + s)) {
+                    selectHotbarSlot(s);
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            handleInvokeError("applyVirtualMovement", t);
+        }
+    }
+
+    private void setBotKeys(Handles hnd, Object mc, int mask, Object pl) throws Throwable {
+        if (hnd.gMcOptions != null && hnd.mKeySetDown != null) {
+            Object options = hnd.gMcOptions.invoke(mc);
+            if (options != null) {
+                for (int i = 0; i < hnd.movementKeyGetters.length; i++) {
+                    MethodHandle getter = hnd.movementKeyGetters[i];
+                    if (getter == null) {
+                        continue;
+                    }
+                    Object mapping = getter.invoke(options);
+                    if (mapping != null) {
+                        hnd.mKeySetDown.invoke(mapping, (mask & (1 << i)) != 0);
+                    }
+                }
+            }
+        }
+        boolean atk = (mask & 128) != 0;
+        boolean use = (mask & 256) != 0;
+        if (pl != null && readScreen(hnd, mc) == null) {
+            if (atk && !prevBotAtk && hnd.mMcStartAttack != null) {
+                hnd.mMcStartAttack.invoke(mc);
+            }
+            if (use && !prevBotUse && hnd.mMcStartUse != null) {
+                hnd.mMcStartUse.invoke(mc);
+            }
+        }
+        prevBotAtk = atk;
+        prevBotUse = use;
+    }
+
+    private void releaseVirtualInput() {
+        virtualInputActive = false;
+        prevBotAtk = false;
+        prevBotUse = false;
+        releaseHeldGameKeys();
+        OffHeapRegion frame = runtime.hostFrame();
+        for (int i = 0; i < 8; i++) {
+            frame.putLong(HostAbi.HF_KEY_BITMAP + (long) i * 8L, prevKeys[i]);
+        }
+        frame.putInt(HostAbi.HF_MOUSE_BUTTONS, mouseButtonsMask);
+    }
+
+    private void applyPlayerAngles(Handles hnd, Object mc, float yaw, float pitch) {
+        if (!Float.isFinite(yaw) || !Float.isFinite(pitch) || hnd.gMcPlayer == null) {
+            return;
+        }
+        float clampedPitch = Math.max(-90.0f, Math.min(90.0f, pitch));
+        try {
+            Object player = hnd.gMcPlayer.invoke(mc);
+            if (player != null) {
+                if (hnd.mEntSetYRot != null) {
+                    hnd.mEntSetYRot.invoke(player, yaw);
+                }
+                if (hnd.mEntSetXRot != null) {
+                    hnd.mEntSetXRot.invoke(player, clampedPitch);
+                }
+                if (hnd.mEntSetYHeadRot != null) {
+                    hnd.mEntSetYHeadRot.invoke(player, yaw);
+                }
+            }
+        } catch (Throwable t) {
+            handleInvokeError("applyPlayerAngles", t);
+        }
+    }
+
+    private void applyClientControlOutputs(Object mc, int outFlags) {
+        Object inst = mc != null ? mc : minecraftInstance;
+        Handles hnd = handles != null ? handles : ensureHandles(inst);
+        if (inst == null || hnd == null) {
+            return;
+        }
+        mc = inst;
         applyCameraOverrideIfActive(hnd, mc, outFlags);
         if ((outFlags & HostAbi.OUT_GRAB_CURSOR) != 0) {
             handleCursor(0);
         } else if ((outFlags & HostAbi.OUT_UNGRAB_CURSOR) != 0) {
             handleCursor(1);
         }
-        if ((outFlags & HostAbi.OUT_QUIT) != 0 && hnd.mMcStop != null) {
+        boolean moveOvr = (outFlags & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0;
+        int mf = moveOvr ? runtime.hostFrame().getInt(HostAbi.HF_OUT_MOVE_FLAGS) : 0;
+        if (moveOvr) {
+            applyVirtualMovement(hnd, mc, mf);
+        }
+        if (!runtime.renderFrameSync().isCameraOverrideActive()
+            && ((outFlags & HostAbi.OUT_SET_ANGLES) != 0 || (mf & MOVE_SET_ANGLES) != 0)) {
+            OffHeapRegion frame = runtime.hostFrame();
+            applyPlayerAngles(
+                hnd,
+                mc,
+                frame.getFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH),
+                frame.getFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH + 4L));
+        }
+        int quitBits = outFlags | runtime.hostFrame().getInt(HostAbi.HF_OUT_FLAGS);
+        if ((quitBits & HostAbi.OUT_QUIT) != 0 && !quitRequested && hnd.mMcStop != null) {
+            quitRequested = true;
             try {
                 hnd.mMcStop.invoke(mc);
             } catch (Throwable t) {
@@ -2010,8 +2556,13 @@ public final class MinecraftAdapter21
                     }
                     if (decoded.hostPatch() != null) {
                         Object st = instantiateBareStack(hnd, item, count);
-                        if (st != null && applyPatchToStack(hnd, st, decoded.hostPatch())) {
-                            return st;
+                        if (st != null) {
+                            if (applyPatchToStack(hnd, st, decoded.hostPatch())) {
+                                return st;
+                            }
+                            diag.warn("MC21_PATCH_APPLY_FAIL",
+                                "Failed applying decoded component patch for metaId=0x"
+                                    + Integer.toHexString(metaId));
                         }
                     }
                 }
@@ -2030,7 +2581,11 @@ public final class MinecraftAdapter21
         if (metaId != ComponentInternBridge.META_ID_EMPTY) {
             Object cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
             if (cachedPatch != null) {
-                applyPatchToStack(hnd, st, cachedPatch);
+                if (!applyPatchToStack(hnd, st, cachedPatch)) {
+                    diag.warn("MC21_PATCH_APPLY_FAIL",
+                        "Failed applying cached component patch for metaId=0x"
+                            + Integer.toHexString(metaId) + "; returning bare stack");
+                }
             } else if (runtime.hasModernComponentPatchBridge() && hnd.mStackApplyPatch != null) {
                 diag.error("MC21_META_UNRESOLVED",
                     "Rejecting non-empty item write: unresolved metaId=0x" + Integer.toHexString(metaId));
@@ -2590,51 +3145,126 @@ public final class MinecraftAdapter21
     // Content registration (MCNT -> ProxyBlockFactory / ProxyItemFactory)
     // -------------------------------------------------------------------------
 
-    private byte[] readClotSectionBytes(int sectIdx) {
+    private List<byte[]> readAllClotSectionBytes(int sectIdx) {
         if (runtime.isInitialized() || runtime.backend().isBound()) {
             byte[] queried = runtime.queryBytes(HostAbi.QUERY_CLOT_SECTION, sectIdx);
             if (queried != null && queried.length > 0) {
-                return queried;
+                return Collections.singletonList(queried);
             }
         }
         List<Path> clots = runtime.activeClotPaths();
+        if (clots.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<byte[]> out = new ArrayList<byte[]>(clots.size());
         for (int i = 0; i < clots.size(); i++) {
             Path clot = clots.get(i);
             try {
                 byte[] sec = HostCoreRuntime.ClotReader.readSection(clot, sectIdx);
                 if (sec != null && sec.length > 0) {
-                    return sec;
+                    out.add(sec);
                 }
             } catch (IOException | IllegalArgumentException e) {
                 diag.warn("MC21_CLOT_SECT_READ_FAIL",
                     "Failed reading section " + sectIdx + " from " + clot + ": " + e.getMessage());
             }
         }
-        return null;
+        return out;
+    }
+
+    private void registerBlockMetaForSection(BlockDef[] part, Msh2ShapeReader msh2, ProxyBlockFactory.StatePropTable stateTable) {
+        for (int i = 0; i < part.length; i++) {
+            BlockDef b = part[i];
+            if (b == null || b.id.isEmpty()) {
+                continue;
+            }
+            if (b.shapeBox != null && b.shapeBox.length >= 6
+                && (msh2 == null || !msh2.hasShape(b.defId, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE))) {
+                MarrowBridge.registerBlockShape(
+                    b.defId, b.shapeBox[0], b.shapeBox[1], b.shapeBox[2],
+                    b.shapeBox[3], b.shapeBox[4], b.shapeBox[5]);
+            }
+            int sb = normalizeStateBits(b.stateBits
+                | ((b.flags & ProxyBlockFactory.BLK_WATERLOGGABLE) != 0 ? ProxyBlockFactory.STATE_WATERLOGGED : 0));
+            if (ProxyBlockFactory.getBlockStateSpec(b.defId) == null && (sb != 0 || b.flags != 0)) {
+                ProxyBlockFactory.StatePropDef[] propsArr = (stateTable != null && b.defId < stateTable.blockCount())
+                    ? stateTable.propertiesForBlock(b.defId)
+                    : new ProxyBlockFactory.StatePropDef[0];
+                ProxyBlockFactory.registerBlockState(
+                    new ProxyBlockFactory.BlockStateSpec(b.defId, sb, b.flags, propsArr));
+            }
+        }
     }
 
     private boolean registerClotContent(ClassLoader cl) {
-        byte[] mcnt = readClotSectionBytes(HostCoreRuntime.SECT_CONTENT_DEFS);
-        if (mcnt != null && mcnt.length >= ItemDef88.MCNT_HEADER_BYTES
-            && Xxh64.le32(mcnt, 0) == ItemDef88.MCNT_MAGIC) {
-            runtime.loadContentDefs(mcnt);
+        List<byte[]> rawSections = readAllClotSectionBytes(HostCoreRuntime.SECT_CONTENT_DEFS);
+        List<byte[]> validMcnts = new ArrayList<byte[]>(rawSections.size());
+        for (int i = 0; i < rawSections.size(); i++) {
+            byte[] sec = rawSections.get(i);
+            if (sec != null && sec.length >= ItemDef88.MCNT_HEADER_BYTES
+                && Xxh64.le32(sec, 0) == ItemDef88.MCNT_MAGIC) {
+                validMcnts.add(sec);
+            }
         }
-        runtime.syncProxyFactories();
-        installProxyBlockCallbacks();
-
-        BlockDef[] blocks = parseMcntBlocks(mcnt);
+        BlockDef[] blocks;
         ItemDef88[] items;
-        if (mcnt != null && mcnt.length >= ItemDef88.MCNT_HEADER_BYTES
-            && Xxh64.le32(mcnt, 0) == ItemDef88.MCNT_MAGIC) {
+        if (validMcnts.isEmpty()) {
+            blocks = new BlockDef[0];
+            items = runtime.itemDefs();
+        } else if (validMcnts.size() == 1) {
+            byte[] mcnt = validMcnts.get(0);
+            runtime.loadContentDefs(mcnt);
+            blocks = parseMcntBlocks(mcnt);
             try {
                 items = ItemDef88.decodeTableFromMcnt(mcnt);
             } catch (IllegalArgumentException e) {
                 diag.warn("MC21_MCNT_ITEM_ERR", "Invalid MCNT item table: " + e.getMessage());
                 items = runtime.itemDefs();
             }
+            registerBlockMetaForSection(blocks, runtime.shapeReader(), runtime.blockStateProps());
         } else {
-            items = runtime.itemDefs();
+            Map<String, BlockDef> mergedBlocks = new LinkedHashMap<String, BlockDef>();
+            Map<String, ItemDef88> mergedItems = new LinkedHashMap<String, ItemDef88>();
+            int anonItem = 0;
+            for (int i = 0; i < validMcnts.size(); i++) {
+                byte[] sec = validMcnts.get(i);
+                runtime.loadContentDefs(sec);
+                BlockDef[] partBlocks = parseMcntBlocks(sec);
+                registerBlockMetaForSection(partBlocks, runtime.shapeReader(), runtime.blockStateProps());
+                for (int j = 0; j < partBlocks.length; j++) {
+                    BlockDef b = partBlocks[j];
+                    if (b != null && !b.id.isEmpty() && !mergedBlocks.containsKey(b.id)) {
+                        mergedBlocks.put(b.id, b);
+                    }
+                }
+                try {
+                    ItemDef88[] partItems = ItemDef88.decodeTableFromMcnt(sec);
+                    for (int j = 0; j < partItems.length; j++) {
+                        ItemDef88 it = partItems[j];
+                        if (it == null) {
+                            continue;
+                        }
+                        String key = (it.id != null && !it.id.isEmpty()) ? it.id : ("#" + (anonItem++));
+                        if (!mergedItems.containsKey(key)) {
+                            mergedItems.put(key, it);
+                        }
+                    }
+                } catch (IllegalArgumentException e) {
+                    diag.warn("MC21_MCNT_ITEM_ERR", "Invalid MCNT item table: " + e.getMessage());
+                }
+            }
+            blocks = mergedBlocks.values().toArray(new BlockDef[mergedBlocks.size()]);
+            items = mergedItems.isEmpty()
+                ? runtime.itemDefs()
+                : mergedItems.values().toArray(new ItemDef88[mergedItems.size()]);
+            if (!mergedItems.isEmpty()) {
+                runtime.loadItemDefs(items);
+            }
+            diag.info("MC21_MCNT_MERGED",
+                "Merged " + validMcnts.size() + " MCNT sections: blocks=" + blocks.length + " items=" + items.length);
         }
+        runtime.syncProxyFactories();
+        installProxyBlockCallbacks();
         if (blocks.length == 0 && items.length == 0) {
             return true;
         }
@@ -2738,8 +3368,10 @@ public final class MinecraftAdapter21
 
         int nBlk = 0;
         int nItm = 0;
+        int failedBlk = 0;
+        int failedItm = 0;
+        boolean missingFactory = false;
         Msh2ShapeReader msh2 = runtime.shapeReader();
-        ProxyBlockFactory.StatePropTable stateTable = runtime.blockStateProps();
         try {
             if (proxyClassLoader == null || proxyClassLoader.getParent() != cl) {
                 proxyClassLoader = new ProxyBlockFactory.ProxyChildClassLoader(
@@ -2750,37 +3382,23 @@ public final class MinecraftAdapter21
                 proxyBlockItemClass = null;
                 proxyArmorItemClass = null;
             }
-            for (int i = 0; i < blocks.length; i++) {
-                BlockDef b = blocks[i];
-                if (b == null || b.id.isEmpty()) {
-                    continue;
-                }
-                if (b.shapeBox != null && b.shapeBox.length >= 6
-                    && (msh2 == null || !msh2.hasShape(b.defId, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE))) {
-                    MarrowBridge.registerBlockShape(
-                        b.defId, b.shapeBox[0], b.shapeBox[1], b.shapeBox[2],
-                        b.shapeBox[3], b.shapeBox[4], b.shapeBox[5]);
-                }
-                int sb = normalizeStateBits(b.stateBits
-                    | ((b.flags & ProxyBlockFactory.BLK_WATERLOGGABLE) != 0 ? ProxyBlockFactory.STATE_WATERLOGGED : 0));
-                if (ProxyBlockFactory.getBlockStateSpec(b.defId) == null && (sb != 0 || b.flags != 0)) {
-                    ProxyBlockFactory.StatePropDef[] propsArr = (stateTable != null && b.defId < stateTable.blockCount())
-                        ? stateTable.propertiesForBlock(b.defId)
-                        : new ProxyBlockFactory.StatePropDef[0];
-                    ProxyBlockFactory.registerBlockState(
-                        new ProxyBlockFactory.BlockStateSpec(b.defId, sb, b.flags, propsArr));
-                }
-            }
 
-            if (blocks.length > 0 && mBpOf != null) {
+            if (blocks.length > 0 && mBpOf == null) {
+                diag.warn("MC21_REG_BLK_FACTORY_MISSING",
+                    "BlockBehaviour$Properties.of() unavailable for " + blocks.length + " blocks");
+                missingFactory = true;
+            } else if (blocks.length > 0) {
                 ProxyBlockFactory.BlockSymbols bSyms = ProxyBlockFactory.BlockSymbols.forVersion(HostAbi.MC_1_21_1, sym);
                 Constructor<?> cBlk = null;
                 Constructor<?> cBlkWl = null;
+                boolean cBlkFailed = false;
+                boolean cBlkWlFailed = false;
                 for (int i = 0; i < blocks.length; i++) {
                     BlockDef b = blocks[i];
                     if (b == null || b.id.isEmpty()) {
                         continue;
                     }
+                    try {
                     Object rid = mIdParse.invoke(b.id);
                     if (rid == null || (boolean) mHas.invoke(blkReg, rid)) {
                         continue;
@@ -2789,27 +3407,50 @@ public final class MinecraftAdapter21
                         || (b.stateBits & ProxyBlockFactory.STATE_WATERLOGGED) != 0;
                     Constructor<?> ctor;
                     if (waterlogged) {
-                        if (cBlkWl == null) {
-                            if (proxyBlockWaterloggedClass == null) {
-                                String name = ProxyBlockFactory.defaultClassName(HostAbi.MC_1_21_1) + "_WL";
-                                byte[] bytes = ProxyBlockFactory.generate(ProxyBlockFactory.BlockSpec.builder(HostAbi.MC_1_21_1)
-                                    .className(name).waterlogged(true).symbols(bSyms).build());
-                                proxyBlockWaterloggedClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                        if (cBlkWl == null && !cBlkWlFailed) {
+                            try {
+                                if (proxyBlockWaterloggedClass == null) {
+                                    String name = ProxyBlockFactory.defaultClassName(HostAbi.MC_1_21_1) + "_WL";
+                                    byte[] bytes = ProxyBlockFactory.generate(ProxyBlockFactory.BlockSpec.builder(HostAbi.MC_1_21_1)
+                                        .className(name).waterlogged(true).symbols(bSyms).build());
+                                    proxyBlockWaterloggedClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                                }
+                                cBlkWl = proxyBlockWaterloggedClass.getConstructor(bpCls, int.class);
+                            } catch (Throwable t) {
+                                if (t instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) t;
+                                }
+                                cBlkWlFailed = true;
+                                missingFactory = true;
+                                diag.warn("MC21_REG_BLK_FACTORY_FAIL", "Waterlogged ProxyBlock factory failed: " + t);
                             }
-                            cBlkWl = proxyBlockWaterloggedClass.getConstructor(bpCls, int.class);
                         }
                         ctor = cBlkWl;
                     } else {
-                        if (cBlk == null) {
-                            if (proxyBlockClass == null) {
-                                String name = ProxyBlockFactory.defaultClassName(HostAbi.MC_1_21_1);
-                                byte[] bytes = ProxyBlockFactory.generate(ProxyBlockFactory.BlockSpec.builder(HostAbi.MC_1_21_1)
-                                    .className(name).waterlogged(false).symbols(bSyms).build());
-                                proxyBlockClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                        if (cBlk == null && !cBlkFailed) {
+                            try {
+                                if (proxyBlockClass == null) {
+                                    String name = ProxyBlockFactory.defaultClassName(HostAbi.MC_1_21_1);
+                                    byte[] bytes = ProxyBlockFactory.generate(ProxyBlockFactory.BlockSpec.builder(HostAbi.MC_1_21_1)
+                                        .className(name).waterlogged(false).symbols(bSyms).build());
+                                    proxyBlockClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                                }
+                                cBlk = proxyBlockClass.getConstructor(bpCls, int.class);
+                            } catch (Throwable t) {
+                                if (t instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) t;
+                                }
+                                cBlkFailed = true;
+                                missingFactory = true;
+                                diag.warn("MC21_REG_BLK_FACTORY_FAIL", "ProxyBlock factory failed: " + t);
                             }
-                            cBlk = proxyBlockClass.getConstructor(bpCls, int.class);
                         }
                         ctor = cBlk;
+                    }
+                    if (ctor == null) {
+                        failedBlk++;
+                        missingFactory = true;
+                        continue;
                     }
                     Object props = mBpOf.invoke();
                     if (mBpStrength != null) {
@@ -2906,16 +3547,34 @@ public final class MinecraftAdapter21
                     registeredBlocksById.put(b.id, blk);
                     defIdByBlock.put(blk, Integer.valueOf(b.defId));
                     nBlk++;
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        failedBlk++;
+                        diag.warn("MC21_REG_BLK_ROW_FAIL",
+                            "Failed registering block " + b.id + " (defId=" + b.defId + "): " + t);
+                    }
                 }
             }
             if (!blockRenderLayers.isEmpty()) {
                 applyClientRenderLayersIfNeeded(cl);
             }
 
-            if (items.length > 0 && mIpCtor != null) {
+            if (items.length > 0 && mIpCtor == null) {
+                diag.warn("MC21_REG_ITEM_FACTORY_MISSING",
+                    "Item$Properties.<init>() unavailable for " + items.length + " items");
+                missingFactory = true;
+            } else if (items.length > 0) {
+                Class<?> itmCls = resolveClass(cl, sym, MOJANG_ITEM);
+                Class<?> biCls = resolveClass(cl, sym, "net/minecraft/world/item/BlockItem");
+                Map<?, ?> byBlockMap = resolveItemByBlockMap(cl, sym, itmCls);
+                MethodHandle mBiRegisterBlocks = resolveBlockItemRegisterBlocks(cl, sym, biCls, itmCls);
                 Constructor<?> cItm = null;
                 Constructor<?> cBi = null;
                 Constructor<?> cArmor = null;
+                boolean cItmFailed = false;
+                boolean cBiFailed = false;
                 Object armorMatHolder = null;
                 Object[] armorTypes = null;
                 boolean armorChecked = false;
@@ -2924,6 +3583,7 @@ public final class MinecraftAdapter21
                     if (it == null || it.id == null || it.id.isEmpty()) {
                         continue;
                     }
+                    try {
                     Object rid = mIdParse.invoke(it.id);
                     if (rid == null || (boolean) mHas.invoke(itmReg, rid)) {
                         continue;
@@ -2938,16 +3598,32 @@ public final class MinecraftAdapter21
                         }
                     }
                     Object item = null;
+                    boolean isBlockItem = false;
                     if (blk != null) {
-                        if (cBi == null) {
-                            if (proxyBlockItemClass == null) {
-                                String name = ProxyItemFactory.defaultBlockItemClassName(HostAbi.MC_1_21_1);
-                                byte[] bytes = ProxyItemFactory.generateBlockItem(HostAbi.MC_1_21_1, sym);
-                                proxyBlockItemClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                        if (cBi == null && !cBiFailed) {
+                            try {
+                                if (proxyBlockItemClass == null) {
+                                    String name = ProxyItemFactory.defaultBlockItemClassName(HostAbi.MC_1_21_1);
+                                    byte[] bytes = ProxyItemFactory.generateBlockItem(HostAbi.MC_1_21_1, sym);
+                                    proxyBlockItemClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                                }
+                                cBi = proxyBlockItemClass.getConstructor(blkCls, ipCls, int.class);
+                            } catch (Throwable t) {
+                                if (t instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) t;
+                                }
+                                cBiFailed = true;
+                                missingFactory = true;
+                                diag.warn("MC21_REG_BLOCKITEM_FACTORY_FAIL", "ProxyBlockItem factory failed: " + t);
                             }
-                            cBi = proxyBlockItemClass.getConstructor(blkCls, ipCls, int.class);
                         }
-                        item = cBi.newInstance(blk, props, Integer.valueOf(it.defId));
+                        if (cBi != null) {
+                            item = cBi.newInstance(blk, props, Integer.valueOf(it.defId));
+                            isBlockItem = true;
+                        } else {
+                            failedItm++;
+                            continue;
+                        }
                     } else if (bound.usesArmorSubclass && bound.armorSlot >= ItemDef88.ARMOR_HEAD
                         && bound.armorSlot <= ItemDef88.ARMOR_FEET) {
                         if (!armorChecked) {
@@ -2980,13 +3656,26 @@ public final class MinecraftAdapter21
                         }
                     }
                     if (item == null) {
-                        if (cItm == null) {
-                            if (proxyItemClass == null) {
-                                String name = ProxyItemFactory.defaultClassName(HostAbi.MC_1_21_1);
-                                byte[] bytes = ProxyItemFactory.generate(HostAbi.MC_1_21_1, sym);
-                                proxyItemClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                        if (cItm == null && !cItmFailed) {
+                            try {
+                                if (proxyItemClass == null) {
+                                    String name = ProxyItemFactory.defaultClassName(HostAbi.MC_1_21_1);
+                                    byte[] bytes = ProxyItemFactory.generate(HostAbi.MC_1_21_1, sym);
+                                    proxyItemClass = proxyClassLoader.define(name.replace('/', '.'), bytes);
+                                }
+                                cItm = proxyItemClass.getConstructor(ipCls, int.class);
+                            } catch (Throwable t) {
+                                if (t instanceof VirtualMachineError) {
+                                    throw (VirtualMachineError) t;
+                                }
+                                cItmFailed = true;
+                                missingFactory = true;
+                                diag.warn("MC21_REG_ITEM_FACTORY_FAIL", "ProxyItem factory failed: " + t);
                             }
-                            cItm = proxyItemClass.getConstructor(ipCls, int.class);
+                        }
+                        if (cItm == null) {
+                            failedItm++;
+                            continue;
                         }
                         item = cItm.newInstance(props, Integer.valueOf(it.defId));
                     }
@@ -2995,19 +3684,32 @@ public final class MinecraftAdapter21
                     } else {
                         mRegKey.invoke(itmReg, mRkCreate.invoke(rkItems, rid), item);
                     }
+                    if (isBlockItem) {
+                        registerBlockItemInByBlock(byBlockMap, mBiRegisterBlocks, blk, item, it.id);
+                    }
                     registeredItemsById.put(it.id, item);
                     long ih = Xxh64.hash(it.id);
                     itemsByHash.put(Long.valueOf(ih), item);
                     itemHashCache.put(item, Long.valueOf(ih));
                     nItm++;
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        failedItm++;
+                        diag.warn("MC21_REG_ITEM_ROW_FAIL",
+                            "Failed registering item " + it.id + " (defId=" + it.defId + "): " + t);
+                    }
                 }
             }
             registeredBlockCount += nBlk;
             registeredItemCount += nItm;
-            if (nBlk + nItm > 0) {
-                diag.info("MC21_CONTENT_REGISTERED", "Registered content: blocks=" + nBlk + " items=" + nItm);
+            if (nBlk + nItm > 0 || failedBlk + failedItm > 0) {
+                diag.info("MC21_CONTENT_REGISTERED",
+                    "Registered content: blocks=" + nBlk + " items=" + nItm
+                        + " failedBlocks=" + failedBlk + " failedItems=" + failedItm);
             }
-            return true;
+            return !missingFactory;
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
@@ -3062,6 +3764,106 @@ public final class MinecraftAdapter21
                 throw (VirtualMachineError) t;
             }
             logOnceInfo("MC21_RENDER_LAYER_ERR", "ItemBlockRenderTypes registration skipped: " + t.getMessage());
+        }
+    }
+
+    private Map<?, ?> resolveItemByBlockMap(ClassLoader cl, SymbolTable sym, Class<?> itmCls) {
+        Object raw = readStaticField(cl, sym, MOJANG_ITEM, "BY_BLOCK");
+        if (raw instanceof Map<?, ?>) {
+            return (Map<?, ?>) raw;
+        }
+        if (itmCls == null) {
+            return null;
+        }
+        Field found = null;
+        Field[] fields = itmCls.getDeclaredFields();
+        for (int i = 0; i < fields.length; i++) {
+            Field f = fields[i];
+            if (Modifier.isStatic(f.getModifiers()) && Map.class.isAssignableFrom(f.getType())) {
+                if (found != null) {
+                    return null;
+                }
+                found = f;
+            }
+        }
+        if (found == null) {
+            return null;
+        }
+        try {
+            found.setAccessible(true);
+            Object val = found.get(null);
+            return (val instanceof Map<?, ?>) ? (Map<?, ?>) val : null;
+        } catch (IllegalAccessException | SecurityException e) {
+            logOnceInfo("MC21_BY_BLOCK_ACCESS_FAIL", "Could not read Item.BY_BLOCK: " + e);
+            return null;
+        }
+    }
+
+    private MethodHandle resolveBlockItemRegisterBlocks(
+        ClassLoader cl, SymbolTable sym, Class<?> biCls, Class<?> itmCls
+    ) {
+        MethodHandle mh = bindMethod(cl, sym, "net/minecraft/world/item/BlockItem", "registerBlocks",
+            "(Ljava/util/Map;L" + MOJANG_ITEM + ";)V", false);
+        if (mh != null || biCls == null || itmCls == null) {
+            return mh;
+        }
+        Method found = null;
+        Method[] methods = biCls.getDeclaredMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            if (!Modifier.isStatic(m.getModifiers()) && Modifier.isPublic(m.getModifiers())
+                && m.getReturnType() == void.class) {
+                Class<?>[] ps = m.getParameterTypes();
+                if (ps.length == 2 && ps[0] == Map.class && ps[1] == itmCls) {
+                    if (found != null) {
+                        return null;
+                    }
+                    found = m;
+                }
+            }
+        }
+        if (found == null) {
+            return null;
+        }
+        try {
+            found.setAccessible(true);
+            return lookup.unreflect(found);
+        } catch (ReflectiveOperationException | SecurityException e) {
+            logOnceInfo("MC21_BI_REGBLK_FAIL", "Could not unreflect BlockItem.registerBlocks: " + e);
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void registerBlockItemInByBlock(
+        Map<?, ?> byBlockMap, MethodHandle mBiRegisterBlocks, Object blk, Object item, String id
+    ) {
+        if (blk == null || item == null) {
+            return;
+        }
+        if (byBlockMap == null) {
+            logOnceInfo("MC21_BY_BLOCK_MISSING", "Item.BY_BLOCK map unavailable; Block.asItem() may return air");
+            return;
+        }
+        if (mBiRegisterBlocks != null) {
+            try {
+                mBiRegisterBlocks.invoke(item, byBlockMap, item);
+                return;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diag.warn("MC21_BY_BLOCK_REG_FAIL",
+                    "BlockItem.registerBlocks failed for " + id + "; falling back to map.put: " + t);
+            }
+        }
+        try {
+            ((Map<Object, Object>) byBlockMap).put(blk, item);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diag.warn("MC21_BY_BLOCK_PUT_FAIL", "Item.BY_BLOCK.put failed for " + id + ": " + t);
         }
     }
 
@@ -5102,6 +5904,7 @@ public final class MinecraftAdapter21
         final MethodHandle gMcLevelRenderer;
         final MethodHandle gMcGameRenderer;
         final MethodHandle gMcMouse;
+        final MethodHandle gMcOptions;
         final MethodHandle gMcLevel;
         final MethodHandle gMcPlayer;
         final MethodHandle gMcScreen;
@@ -5110,6 +5913,11 @@ public final class MinecraftAdapter21
         final MethodHandle mMcMainRt;
         final MethodHandle mMcWindow;
         final MethodHandle mMcStop;
+        final MethodHandle mMcStartAttack;
+        final MethodHandle mMcStartUse;
+        final MethodHandle mMcGetConnection;
+        final MethodHandle mConnSendCommand;
+        final MethodHandle mConnSendChat;
         final MethodHandle mMcSingleplayer;
         final MethodHandle mMcTextureManager;
         final MethodHandle mMcTimer;
@@ -5131,6 +5939,9 @@ public final class MinecraftAdapter21
         final MethodHandle mMouseGrabbed;
         final MethodHandle mMouseGrab;
         final MethodHandle mMouseRelease;
+        final MethodHandle mMouseSetIgnoreFirstMove;
+        final MethodHandle[] movementKeyGetters = new MethodHandle[MOVEMENT_KEY_FIELDS.length];
+        final MethodHandle mKeySetDown;
 
         // GameRenderer, LevelRenderer, LightTexture, Textures, Camera, DeltaTracker, FogRenderer
         final MethodHandle mGrMainCamera;
@@ -5166,6 +5977,10 @@ public final class MinecraftAdapter21
         final MethodHandle mSrvOverworld;
         final MethodHandle mSrvAllLevels;
         final MethodHandle mSrvPlayerList;
+        final MethodHandle mSrvGetCommands;
+        final MethodHandle mSrvCreateCmdSource;
+        final MethodHandle mCssWithSuppressed;
+        final MethodHandle mCmdPerformPrefixed;
         final MethodHandle mLoopIsSameThread;
         final MethodHandle mPlGetPlayers;
         final MethodHandle mLevelDayTime;
@@ -5193,7 +6008,12 @@ public final class MinecraftAdapter21
         final MethodHandle mEntSetYRot;
         final MethodHandle mEntSetXRot;
         final MethodHandle mEntSetYHeadRot;
+        final MethodHandle mEntSetDelta;
         final MethodHandle mEntShiftDown;
+        final MethodHandle mPlayerGetAbilities;
+        final MethodHandle sAbMayfly;
+        final MethodHandle sAbFlying;
+        final MethodHandle mAbSetFlySpeed;
         final MethodHandle mLivingHealth;
         final MethodHandle mLivingMainHand;
         final MethodHandle mLivingOffhand;
@@ -5334,6 +6154,7 @@ public final class MinecraftAdapter21
             gMcLevelRenderer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "levelRenderer", false);
             gMcGameRenderer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "gameRenderer", false);
             gMcMouse = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "mouseHandler", false);
+            gMcOptions = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "options", false);
             gMcLevel = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "level", false);
             gMcPlayer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "player", false);
             gMcScreen = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "screen", false);
@@ -5345,6 +6166,14 @@ public final class MinecraftAdapter21
             mMcWindow = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getWindow",
                 "()L" + Mc21PatchPlan.MOJANG_WINDOW + ";", false);
             mMcStop = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "stop", "()V", false);
+            mMcStartAttack = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "startAttack", "()Z", false);
+            mMcStartUse = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "startUseItem", "()V", false);
+            mMcGetConnection = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getConnection",
+                "()L" + MOJANG_CLIENT_PACKET_LISTENER + ";", false);
+            mConnSendCommand = a.bindMethod(cl, s, MOJANG_CLIENT_PACKET_LISTENER, "sendCommand",
+                "(Ljava/lang/String;)V", false);
+            mConnSendChat = a.bindMethod(cl, s, MOJANG_CLIENT_PACKET_LISTENER, "sendChat",
+                "(Ljava/lang/String;)V", false);
             mMcSingleplayer = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getSingleplayerServer",
                 "()Lnet/minecraft/client/server/IntegratedServer;", false);
             mMcTextureManager = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getTextureManager",
@@ -5368,6 +6197,12 @@ public final class MinecraftAdapter21
             mMouseGrabbed = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "isMouseGrabbed", "()Z", false);
             mMouseGrab = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "grabMouse", "()V", false);
             mMouseRelease = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "releaseMouse", "()V", false);
+            mMouseSetIgnoreFirstMove = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MOUSE_HANDLER,
+                "setIgnoreFirstMove", "()V", false);
+            for (int i = 0; i < MOVEMENT_KEY_FIELDS.length; i++) {
+                movementKeyGetters[i] = a.bindFieldGetter(cl, s, MOJANG_OPTIONS, MOVEMENT_KEY_FIELDS[i], false);
+            }
+            mKeySetDown = a.bindMethod(cl, s, MOJANG_KEY_MAPPING, "setDown", "(Z)V", false);
 
             mGrMainCamera = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getMainCamera",
                 "()L" + Mc21PatchPlan.MOJANG_CAMERA + ";", false);
@@ -5415,6 +6250,14 @@ public final class MinecraftAdapter21
                 "()Ljava/lang/Iterable;", false);
             mSrvPlayerList = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getPlayerList",
                 "()L" + Mc21PatchPlan.MOJANG_PLAYER_LIST + ";", false);
+            mSrvGetCommands = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getCommands",
+                "()L" + Mc21PatchPlan.MOJANG_COMMANDS + ";", false);
+            mSrvCreateCmdSource = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT_SERVER,
+                "createCommandSourceStack", "()L" + MOJANG_COMMAND_SOURCE_STACK + ";", false);
+            mCssWithSuppressed = a.bindMethod(cl, s, MOJANG_COMMAND_SOURCE_STACK, "withSuppressedOutput",
+                "()L" + MOJANG_COMMAND_SOURCE_STACK + ";", false);
+            mCmdPerformPrefixed = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_COMMANDS, "performPrefixedCommand",
+                "(L" + MOJANG_COMMAND_SOURCE_STACK + ";Ljava/lang/String;)V", false);
             mLoopIsSameThread = a.bindMethod(cl, s, MOJANG_BLOCKABLE_EVENT_LOOP, "isSameThread", "()Z", false);
             mPlGetPlayers = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_PLAYER_LIST, "getPlayers",
                 "()Ljava/util/List;", false);
@@ -5449,7 +6292,13 @@ public final class MinecraftAdapter21
             mEntSetYRot = a.bindMethod(cl, s, MOJANG_ENTITY, "setYRot", "(F)V", false);
             mEntSetXRot = a.bindMethod(cl, s, MOJANG_ENTITY, "setXRot", "(F)V", false);
             mEntSetYHeadRot = a.bindMethod(cl, s, MOJANG_ENTITY, "setYHeadRot", "(F)V", false);
+            mEntSetDelta = a.bindMethod(cl, s, MOJANG_ENTITY, "setDeltaMovement", "(DDD)V", false);
             mEntShiftDown = a.bindMethod(cl, s, MOJANG_ENTITY, "isShiftKeyDown", "()Z", false);
+            mPlayerGetAbilities = a.bindMethod(cl, s, MOJANG_PLAYER, "getAbilities",
+                "()L" + MOJANG_ABILITIES + ";", false);
+            sAbMayfly = a.bindFieldSetter(cl, s, MOJANG_ABILITIES, "mayfly", false);
+            sAbFlying = a.bindFieldSetter(cl, s, MOJANG_ABILITIES, "flying", false);
+            mAbSetFlySpeed = a.bindMethod(cl, s, MOJANG_ABILITIES, "setFlyingSpeed", "(F)V", false);
 
             mLivingHealth = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getHealth", "()F", false);
             mLivingMainHand = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getMainHandItem",
