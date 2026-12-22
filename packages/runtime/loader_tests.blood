@@ -3156,3 +3156,175 @@ test "read_clot_section_over_32mib_returns_copy_zero_without_truncating" {
         }
     }
 }
+
+priv fn lt_count_inst_rgba(mut ctx: ui.UiContext, want_rgba: u32) -> u32 {
+    ui.assemble_layers(mut ctx)
+    let want_le: u32 = ui.pack_rgba_le(want_rgba)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let total: u64 = ctx.inst_count.to_u64()
+    let hits: u32 = 0u32
+    let i: u64 = 0u64
+    while i < total {
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        if prim.read_u32_le(raw, base + 24u64) == .Some(want_le) {
+            hits += 1u32
+        }
+        i += 1u64
+    }
+    hits
+}
+
+priv fn lt_contains_u64(xs: [u64], needle: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lt_encode_slot_ex_req(id: str, stack: marrow.ItemView, r: marrow.Rect, flags: u8) -> Vec<u8> {
+    let id_b: [u8] = id
+    let iv_b: Vec<u8> = marrow.encode_item_view(stack)
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(4u64 + id_b.len() + iv_b.len() + 17u64)
+    w.push_u32_le(id_b.len().to_u32())
+    w.push_bytes(id_b)
+    w.push_bytes(iv_b.view_of())
+    w.push_f32_le(r.x)
+    w.push_f32_le(r.y)
+    w.push_f32_le(r.w)
+    w.push_f32_le(r.h)
+    w.push_u8(flags)
+    w.into_vec()
+}
+
+test "svc_slot_ex_ghost_double_click_and_nbt_hash_key_distinct" {
+    // 1. svc_item_view_key keeps explicit key, preserves plain-item hash for nbt_hash == 0,
+    // and keeps distinct nbt_hash variants separate when key == 0.
+    let empty_nbt: marrow.ItemView = marrow.item_view_empty()
+    empty_nbt.nbt_hash = 0x1234u64
+    assert svc_item_view_key(empty_nbt) == 0u64
+
+    let explicit_key: marrow.ItemView = marrow.item_view_empty()
+    explicit_key.id = "minecraft:enchanted_book"
+    explicit_key.key = 0xABCD_0001u64
+    explicit_key.nbt_hash = 0x9999u64
+    assert svc_item_view_key(explicit_key) == 0xABCD_0001u64
+
+    let book_plain: marrow.ItemView = marrow.item_view_empty()
+    book_plain.id = "minecraft:enchanted_book"
+    book_plain.count = 1u32
+    let book_a: marrow.ItemView = marrow.item_view_clone(book_plain)
+    book_a.nbt_hash = 0x1111_2222_3333_4444u64
+    let book_b: marrow.ItemView = marrow.item_view_clone(book_plain)
+    book_b.nbt_hash = 0x5555_6666_7777_8888u64
+
+    let k_plain: u64 = svc_item_view_key(book_plain)
+    let k_a: u64 = svc_item_view_key(book_a)
+    let k_b: u64 = svc_item_view_key(book_b)
+    assert k_plain == content.id_hash_full("minecraft:enchanted_book")
+    assert k_a == std.hash.xxh64("minecraft:enchanted_book", book_a.nbt_hash)
+    assert k_b == std.hash.xxh64("minecraft:enchanted_book", book_b.nbt_hash)
+    assert k_a != k_plain && k_b != k_plain && k_a != k_b
+
+    // 2. Ghost overlay, drag-target highlight, and nbt_hash distinctness on framed svc_slot_ex.
+    let slot_r: marrow.Rect = marrow.Rect { x: 10.0f32, y: 10.0f32, w: 18.0f32, h: 18.0f32 }
+    let ctx_plain: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame_logical(mut ctx_plain, 320i32, 200i32, 1.0f32, 19.0f32, 19.0f32, false, false, 0.0f32)
+    let _ = svc_slot_ex(mut ctx_plain, "s_a", marrow.item_view_clone(book_a), slot_r, marrow.SLOT_FLAG_DARK)
+    assert ctx_plain.hovered_ingredient == k_a
+    assert lt_contains_u64(ctx_plain.missing_icons.view_of(), k_a)
+    let r_b: marrow.Rect = marrow.Rect { x: 32.0f32, y: 10.0f32, w: 18.0f32, h: 18.0f32 }
+    let _ = svc_slot_ex(mut ctx_plain, "s_b", marrow.item_view_clone(book_b), r_b, marrow.SLOT_FLAG_DARK)
+    let r_p: marrow.Rect = marrow.Rect { x: 54.0f32, y: 10.0f32, w: 18.0f32, h: 18.0f32 }
+    let _ = svc_slot_ex(mut ctx_plain, "s_p", marrow.item_view_clone(book_plain), r_p, marrow.SLOT_FLAG_DARK)
+    assert lt_contains_u64(ctx_plain.missing_icons.view_of(), k_b)
+    assert lt_contains_u64(ctx_plain.missing_icons.view_of(), k_plain)
+    assert lt_count_inst_rgba(mut ctx_plain, SVC_SLOT_GHOST_VEIL) == 0u32
+
+    // Occupied ghost slot emits translucent ghost veil; empty ghost slot without drag payload does not.
+    let ctx_g: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame_logical(mut ctx_g, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ = svc_slot_ex(mut ctx_g, "g_empty", marrow.item_view_empty(), slot_r, marrow.SLOT_FLAG_DARK | marrow.SLOT_FLAG_GHOST)
+    assert lt_count_inst_rgba(mut ctx_g, SVC_SLOT_GHOST_VEIL) == 0u32
+    let _ = svc_slot_ex(mut ctx_g, "g_occ", marrow.item_view_clone(book_a), r_b, marrow.SLOT_FLAG_DARK | marrow.SLOT_FLAG_GHOST)
+    assert lt_count_inst_rgba(mut ctx_g, SVC_SLOT_GHOST_VEIL) == 1u32
+    assert lt_count_inst_rgba(mut ctx_g, ui.SLOT_OVERLAY_GHOST) == 0u32
+
+    // Active matching drag payload adds GhostTarget (unhovered) or GhostHover (hovered).
+    let dp: ui.DragPayload = ui.DragPayload {
+        active: true,
+        kind: ui.DRAG_KIND_ITEM,
+        item_key: k_plain,
+        amount: 1i32,
+        meta_hash: 0u64,
+        label_hash: 0u64,
+    }
+    ui.set_drag_payload(mut ctx_g, dp)
+    let _ = svc_slot_ex(mut ctx_g, "g_tgt", marrow.item_view_empty(), r_p, marrow.SLOT_FLAG_GHOST)
+    assert lt_count_inst_rgba(mut ctx_g, ui.SLOT_OVERLAY_GHOST) == 1u32
+
+    let ctx_gh: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame_logical(mut ctx_gh, 320i32, 200i32, 1.0f32, 19.0f32, 19.0f32, false, false, 0.0f32)
+    ui.set_drag_payload(mut ctx_gh, dp)
+    let _ = svc_slot_ex(mut ctx_gh, "g_hov", marrow.item_view_empty(), slot_r, marrow.SLOT_FLAG_GHOST | marrow.SLOT_FLAG_NO_HOVER_PUBLISH)
+    assert lt_count_inst_rgba(mut ctx_gh, ui.SLOT_OVERLAY_GHOST_HOVER) == 1u32
+    assert ctx_gh.hovered_ingredient == 0u64
+
+    // 3. 250 ms double-click detection through OP_UI_SLOT_EX (wire tag 9 = PickupAllMatching).
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        // Out-of-range rt_slot bounds checks.
+        RtC.mrt_slot_caps_set(256u32, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        assert RtC.mrt_slot_caps_get(256u32) == 0u64
+        assert RtC.mrt_slot_flags_get(256u32) == 0u32
+        assert RtC.mrt_slot_get(8u32) == 0u64
+
+        let uh: u64 = ui_handle()
+        let prev_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        defer {
+            let _drop_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            std.hot.box_put<ui.UiContext>(uh, move prev_u)
+        }
+        let nu: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame_logical(mut nu, 320i32, 200i32, 1.0f32, 19.0f32, 19.0f32, true, true, 0.0f32)
+        ui.set_frame_time_ms(mut nu, 1000u64)
+        std.hot.box_put<ui.UiContext>(uh, move nu)
+
+        let slot: u32 = BUILTIN_MOD_COUNT
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_UI, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let req: Vec<u8> = lt_encode_slot_ex_req("dc_slot", marrow.item_view_clone(book_a), slot_r, marrow.SLOT_FLAG_DARK)
+        let out: [u8; 4] = [0u8; 4]
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req.view_of(), mut out) == 4i32
+        assert out[0u64] == 1u8 && marrow.decode_slot_action(out) == .Some(marrow.SlotAction.PickupAll)
+
+        // Second click 150 ms later (within 250 ms window) emits PickupAllMatching (tag 9).
+        let u2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        ui.begin_frame_logical(mut u2, 320i32, 200i32, 1.0f32, 20.0f32, 19.0f32, true, true, 0.0f32)
+        ui.set_frame_time_ms(mut u2, 1150u64)
+        std.hot.box_put<ui.UiContext>(uh, move u2)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req.view_of(), mut out) == 4i32
+        assert out[0u64] == 9u8 && marrow.decode_slot_action(out) == .Some(marrow.SlotAction.PickupAllMatching)
+
+        // Click after 250 ms gap resets to single-click PickupAll (tag 1).
+        let u3: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        ui.begin_frame_logical(mut u3, 320i32, 200i32, 1.0f32, 20.0f32, 19.0f32, true, true, 0.0f32)
+        ui.set_frame_time_ms(mut u3, 1500u64)
+        std.hot.box_put<ui.UiContext>(uh, move u3)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req.view_of(), mut out) == 4i32
+        assert out[0u64] == 1u8
+
+        // Explicit set_double_click works on SLOT_FLAG_NO_FRAME as well.
+        let u4: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        ui.begin_frame_logical(mut u4, 320i32, 200i32, 1.0f32, 19.0f32, 19.0f32, false, false, 0.0f32)
+        ui.set_double_click(mut u4, true)
+        std.hot.box_put<ui.UiContext>(uh, move u4)
+        let req_nf: Vec<u8> = lt_encode_slot_ex_req("dc_nf", marrow.item_view_clone(book_b), slot_r, marrow.SLOT_FLAG_NO_FRAME | marrow.SLOT_FLAG_GHOST)
+        assert lt_raw_mrt_call(abi_vtable.SVC_UI, slot, marrow.OP_UI_SLOT_EX, req_nf.view_of(), mut out) == 4i32
+        assert out[0u64] == 9u8
+    }
+}

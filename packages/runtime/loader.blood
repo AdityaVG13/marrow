@@ -1879,6 +1879,8 @@ priv fn svc_trunc_utf8(s: str, max_bytes: u32) -> str {
     bytes_to_str(raw[0u64..cut])
 }
 
+priv const SVC_SLOT_GHOST_VEIL: u32 = 0xFFFF_FF30u32
+
 priv fn svc_item_view_key(stack: marrow.ItemView) -> u64 {
     if stack.key != 0u64 {
         return stack.key
@@ -1886,18 +1888,7 @@ priv fn svc_item_view_key(stack: marrow.ItemView) -> u64 {
     if stack.id.len() == 0u64 {
         return 0u64
     }
-    content.id_hash_full(stack.id)
-}
-
-priv fn svc_item_view_dur01(stack: marrow.ItemView) -> f32 {
-    if stack.max_damage == 0u32 || stack.damage == 0u32 {
-        return 1.0f32
-    }
-    if stack.damage >= stack.max_damage {
-        return 0.0f32
-    }
-    let rem: u32 = stack.max_damage - stack.damage
-    math.clamp01(rem.to_f32() / stack.max_damage.to_f32())
+    std.hash.xxh64(stack.id, stack.nbt_hash)
 }
 
 priv fn svc_clamp_resp_cap(req_max: u32, hdr_bytes: u64, elem_bytes: u64, out_cap: u32) -> u64 {
@@ -2551,73 +2542,31 @@ priv fn svc_slot_ex(
     r: marrow.Rect,
     flags: u8,
 ) -> marrow.SlotAction {
-    let publish_hover: bool = (flags & marrow.SLOT_FLAG_NO_HOVER_PUBLISH) == 0u8
-    let prev_item: Option<marrow.ItemView> = if !publish_hover {
-        if ctx.hovered_item is .Some(ref_i) {
-            .Some(marrow.item_view_clone(ref_i))
-        } else {
-            .None
+    let item_key: u64 = svc_item_view_key(stack)
+    let occupied: bool = item_key != 0u64 || stack.id.len() > 0u64 || stack.count > 0u32 || stack.count_i64 != 0i64
+    let is_ghost: bool = (flags & marrow.SLOT_FLAG_GHOST) != 0u8
+    let is_fluid: bool = stack.is_fluid
+    let ev: ui.SlotExEvent = ui.slot_ex(mut ctx, id, stack, r, flags)
+    if is_ghost {
+        if occupied {
+            ui.draw_slot_overlay(mut ctx, r, SVC_SLOT_GHOST_VEIL)
         }
-    } else {
-        .None
-    }
-    let prev_key: u64 = ctx.hovered_ingredient
-    let occupied: bool = stack.id.len() > 0u64 || stack.count > 0u32 || stack.key != 0u64 || stack.count_i64 > 0i64
-    let act: marrow.SlotAction = if (flags & marrow.SLOT_FLAG_NO_FRAME) != 0u8 {
-        let hovered: bool = ui.is_hovered(ctx, r)
-        if hovered {
-            ui.set_capture_mouse(mut ctx, true)
-        }
-        let clicked: bool = (hovered && ctx.mouse_clicked) || ui.consume_click(mut ctx, id)
-        let right_clicked: bool = hovered && ctx.mouse_right_clicked
-        ui.item(mut ctx, id, marrow.item_view_clone(stack), r)
-        if hovered && publish_hover && occupied {
-            ctx.hovered_ingredient = svc_item_view_key(stack)
-            ctx.hovered_item = .Some(marrow.item_view_clone(stack))
-        }
-        if clicked {
-            if ctx.shift_down { marrow.SlotAction.QuickMove } else { marrow.SlotAction.PickupAll }
-        } else if right_clicked {
-            marrow.SlotAction.PickupHalf
-        } else {
-            marrow.SlotAction.None
-        }
-    } else {
-        let key: u64 = svc_item_view_key(stack)
-        let amt: i64 = if stack.count_i64 != 0i64 { stack.count_i64 } else { stack.count.to_i64() }
-        let dark: bool = (flags & marrow.SLOT_FLAG_DARK) != 0u8
-        let ev: ui.SlotEvent = ui.item_slot(
-            mut ctx,
-            id,
-            key,
-            amt,
-            svc_item_view_dur01(stack),
-            stack.cooldown01,
-            r,
-            dark,
-        )
-        if ctx.nodes.len() > 0u64 {
-            let last: u64 = ctx.nodes.len() - 1u64
-            ctx.nodes[last].role = marrow.UiRole.Slot
-            ctx.nodes[last].label = stack.id.clone()
-            ctx.nodes[last].checked = ev.hovered
-        }
-        if ev.hovered && publish_hover && occupied {
-            ctx.hovered_item = .Some(marrow.item_view_clone(stack))
-        }
-        if ev.clicked {
-            if ev.shift_clicked { marrow.SlotAction.QuickMove } else { marrow.SlotAction.PickupAll }
-        } else if ev.right_clicked {
-            marrow.SlotAction.PickupHalf
-        } else {
-            marrow.SlotAction.None
+        let dp: ui.DragPayload = ctx.drag_payload
+        let dp_match: bool = dp.active
+            && dp.kind != ui.DRAG_KIND_NONE
+            && (dp.kind == ui.DRAG_KIND_ANY
+                || !occupied
+                || (if is_fluid { dp.kind == ui.DRAG_KIND_FLUID } else { dp.kind == ui.DRAG_KIND_ITEM }))
+        if dp_match {
+            let hl: ui.SlotHighlight = if ev.hovered {
+                ui.SlotHighlight.GhostHover
+            } else {
+                ui.SlotHighlight.GhostTarget
+            }
+            ui.draw_slot_highlight(mut ctx, r, hl)
         }
     }
-    if !publish_hover {
-        ctx.hovered_item = move prev_item
-        ctx.hovered_ingredient = prev_key
-    }
-    act
+    ev.action
 }
 
 priv fn svc_dispatch_ui_bytes(
@@ -4093,8 +4042,8 @@ pub fn mrt_svc_dispatch(
     out_cap: u32,
 ) -> i32 {
     provide { sys.SysC, RtC } {
-        let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
         let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
+        let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
         svc_dispatch_with_handles(
             svc_id,
             granted,

@@ -14,6 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 static SRWLOCK g_mrt_lock = SRWLOCK_INIT;
@@ -31,12 +35,75 @@ static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
 #define MRT_VTABLE_WORDS 19u /* 19 * 8 = 152 bytes */
 #define MRT_SVC_COUNT 11u
 #define MRT_SVC_ERR_DENIED (-1)
+#define MRT_SLOT_FLAG_ACTIVE 1u
+#define MRT_SLOT_FLAG_QUARANTINED 2u
 
-static uint64_t g_mrt_slots[MRT_SLOT_COUNT];
+#if !defined(__STDC_NO_ATOMICS__)
+typedef _Atomic uint64_t mrt_atomic_u64;
+typedef _Atomic uint32_t mrt_atomic_u32;
+
+static uint64_t mrt_load_u64_acq(mrt_atomic_u64 *p) {
+    return atomic_load_explicit(p, memory_order_acquire);
+}
+
+static void mrt_store_u64_rel(mrt_atomic_u64 *p, uint64_t v) {
+    atomic_store_explicit(p, v, memory_order_release);
+}
+
+static uint32_t mrt_load_u32_acq(mrt_atomic_u32 *p) {
+    return atomic_load_explicit(p, memory_order_acquire);
+}
+
+static void mrt_store_u32_rel(mrt_atomic_u32 *p, uint32_t v) {
+    atomic_store_explicit(p, v, memory_order_release);
+}
+#elif defined(__GNUC__) || defined(__clang__)
+typedef uint64_t mrt_atomic_u64;
+typedef uint32_t mrt_atomic_u32;
+
+static uint64_t mrt_load_u64_acq(const mrt_atomic_u64 *p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
+static void mrt_store_u64_rel(mrt_atomic_u64 *p, uint64_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+
+static uint32_t mrt_load_u32_acq(const mrt_atomic_u32 *p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
+static void mrt_store_u32_rel(mrt_atomic_u32 *p, uint32_t v) {
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+#elif defined(_WIN64)
+typedef volatile LONG64 mrt_atomic_u64;
+typedef volatile LONG mrt_atomic_u32;
+
+static uint64_t mrt_load_u64_acq(const mrt_atomic_u64 *p) {
+    return (uint64_t)ReadAcquire64((LONG64 const volatile *)p);
+}
+
+static void mrt_store_u64_rel(mrt_atomic_u64 *p, uint64_t v) {
+    WriteRelease64((LONG64 volatile *)p, (LONG64)v);
+}
+
+static uint32_t mrt_load_u32_acq(const mrt_atomic_u32 *p) {
+    return (uint32_t)ReadAcquire((LONG const volatile *)p);
+}
+
+static void mrt_store_u32_rel(mrt_atomic_u32 *p, uint32_t v) {
+    WriteRelease((LONG volatile *)p, (LONG)v);
+}
+#else
+#error "C11 atomics or platform acquire/release intrinsics required"
+#endif
+
+static mrt_atomic_u64 g_mrt_slots[MRT_SLOT_COUNT];
 static uint8_t g_mrt_scratch[MRT_SCRATCH_CAP];
 static uint64_t g_mrt_vtables[MRT_MOD_SLOTS][MRT_VTABLE_WORDS];
-static uint64_t g_mrt_slot_caps[MRT_MOD_SLOTS];
-static uint32_t g_mrt_slot_flags[MRT_MOD_SLOTS];
+static mrt_atomic_u64 g_mrt_slot_caps[MRT_MOD_SLOTS];
+static mrt_atomic_u32 g_mrt_slot_flags[MRT_MOD_SLOTS];
 static _Thread_local int32_t g_mrt_entered = 0;
 
 void mrt_lock(void) {
@@ -82,12 +149,12 @@ int32_t mrt_is_entered(void) {
 
 uint64_t mrt_slot_get(uint32_t idx) {
     if (idx >= MRT_SLOT_COUNT) return 0u;
-    return g_mrt_slots[idx];
+    return mrt_load_u64_acq(&g_mrt_slots[idx]);
 }
 
 void mrt_slot_set(uint32_t idx, uint64_t val) {
     if (idx >= MRT_SLOT_COUNT) return;
-    g_mrt_slots[idx] = val;
+    mrt_store_u64_rel(&g_mrt_slots[idx], val);
 }
 
 uint64_t mrt_scratch_addr(void) {
@@ -130,23 +197,33 @@ uint64_t mrt_vtable_addr(uint32_t slot) {
 
 void mrt_slot_caps_set(uint32_t slot, uint64_t caps, uint32_t flags) {
     if (slot >= MRT_MOD_SLOTS) return;
-    g_mrt_slot_caps[slot] = caps;
-    g_mrt_slot_flags[slot] = flags;
+    /* Publish caps before flags when activating so readers acquiring flags and
+     * seeing ACTIVE observe the matching capability mask. Reverse the order on
+     * deactivation or quarantine so readers fail closed immediately. */
+    if ((flags & MRT_SLOT_FLAG_ACTIVE) != 0u && (flags & MRT_SLOT_FLAG_QUARANTINED) == 0u) {
+        mrt_store_u64_rel(&g_mrt_slot_caps[slot], caps);
+        mrt_store_u32_rel(&g_mrt_slot_flags[slot], flags);
+    } else {
+        mrt_store_u32_rel(&g_mrt_slot_flags[slot], flags);
+        mrt_store_u64_rel(&g_mrt_slot_caps[slot], caps);
+    }
 }
 
 uint64_t mrt_slot_caps_get(uint32_t slot) {
     if (slot >= MRT_MOD_SLOTS) return 0u;
-    return g_mrt_slot_caps[slot];
+    return mrt_load_u64_acq(&g_mrt_slot_caps[slot]);
 }
 
 uint32_t mrt_slot_flags_get(uint32_t slot) {
     if (slot >= MRT_MOD_SLOTS) return 0u;
-    return g_mrt_slot_flags[slot];
+    return mrt_load_u32_acq(&g_mrt_slot_flags[slot]);
 }
 
 void mrt_slot_caps_reset_all(void) {
-    memset(g_mrt_slot_caps, 0, sizeof(g_mrt_slot_caps));
-    memset(g_mrt_slot_flags, 0, sizeof(g_mrt_slot_flags));
+    for (uint32_t i = 0u; i < MRT_MOD_SLOTS; i++) {
+        mrt_store_u32_rel(&g_mrt_slot_flags[i], 0u);
+        mrt_store_u64_rel(&g_mrt_slot_caps[i], 0u);
+    }
     memset(g_mrt_vtables, 0, sizeof(g_mrt_vtables));
 }
 
@@ -161,11 +238,15 @@ typedef int32_t (*mrt_svc_dispatch_fn)(
     uint32_t out_cap
 );
 
-static mrt_svc_dispatch_fn g_mrt_svc_dispatch = NULL;
+static mrt_atomic_u64 g_mrt_svc_dispatch;
 
 static mrt_svc_dispatch_fn mrt_resolve_svc_dispatch(void) {
-    if (g_mrt_svc_dispatch != NULL) {
-        return g_mrt_svc_dispatch;
+    uint64_t cached = mrt_load_u64_acq(&g_mrt_svc_dispatch);
+    if (cached != 0u) {
+        uintptr_t addr = (uintptr_t)cached;
+        mrt_svc_dispatch_fn fn = NULL;
+        memcpy(&fn, &addr, sizeof(fn));
+        return fn;
     }
     mrt_svc_dispatch_fn resolved = NULL;
 #ifdef _WIN32
@@ -198,7 +279,9 @@ static mrt_svc_dispatch_fn mrt_resolve_svc_dispatch(void) {
     }
 #endif
     if (resolved != NULL) {
-        g_mrt_svc_dispatch = resolved;
+        uintptr_t addr = 0u;
+        memcpy(&addr, &resolved, sizeof(addr));
+        mrt_store_u64_rel(&g_mrt_svc_dispatch, (uint64_t)addr);
     }
     return resolved;
 }

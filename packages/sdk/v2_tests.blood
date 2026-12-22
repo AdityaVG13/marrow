@@ -1355,3 +1355,107 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     let grabbed: bool = std.sync.Shared.with_mutex<SimState, bool>(s2, |mut st: SimState| -> bool { st.cursor_grabbed })
     assert grabbed
 }
+
+@budget(max_heap_allocs: 0)
+priv fn sim_v2_zero_alloc_reads(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> bool {
+    let ok: bool = true
+    provide { SimHostV2(s) } {
+        let players: [u32; 8] = [0u32; 8]
+        let pn: u32 = WorldRead.player_list(mut players)
+        if pn != 3u32 || players[0u64] != 10u32 || players[2u64] != 30u32 { ok = false }
+        let empty_p: [u32; 0] = []
+        if WorldRead.player_list(mut empty_p) != 0u32 { ok = false }
+
+        let probe: [u8; 0] = []
+        if Save.load_blob(1u64, mut probe) != 4i64 { ok = false }
+        if Save.load_blob(999u64, mut probe) != -1i64 { ok = false }
+        let b_small: [u8; 16] = [0u8; 16]
+        if Save.load_blob(1u64, mut b_small) != 4i64 || b_small[0u64] != 0xDEu8 || b_small[3u64] != 0xEFu8 { ok = false }
+        // Prefix read (<= 256 B) of a > 256 B blob stays zero-alloc and returns exact total.
+        if Save.load_blob(2u64, mut b_small) != 320i64 || b_small[0u64] != 0x41u8 || b_small[15u64] != 0x50u8 { ok = false }
+
+        if Assets.read_asset(10u64, mut b_small) != 3i64 || b_small[0u64] != 7u8 { ok = false }
+        if Assets.read_asset(11u64, mut b_small) != -1i64 { ok = false }
+        if Assets.localize(20u64, mut b_small) != 2u32 || b_small[0u64] != 'o' { ok = false }
+        if DataV2.read_clot_section(10u8, mut b_small) != 320i64 || b_small[0u64] != 0x41u8 { ok = false }
+
+        let chars: [u32; 8] = [0u32; 8]
+        if Input.typed_chars(mut chars) != 2u32 || chars[0u64] != 65u32 { ok = false }
+        let dslots: [u32; 8] = [0u32; 8]
+        if UiV2.drag_slots(mut dslots) != 2u32 || dslots[1u64] != 9u32 { ok = false }
+
+        let zero_r: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+        let excl: [Rect; 4] = [zero_r; 4]
+        if UiV2.exclusions(mut excl) != 1u32 || excl[0u64].w != 12.0f32 { ok = false }
+
+        let ents: [ai.EntityId; 8] = [ai.ENTITY_NULL; 8]
+        let min_p: Vec3d = Vec3d { x: -5.0, y: 0.0, z: -5.0 }
+        let max_p: Vec3d = Vec3d { x: 5.0, y: 100.0, z: 5.0 }
+        if WorldRead.entity_query_box(0i32, min_p, max_p, mut ents) != 3u32 { ok = false }
+
+    }
+    ok
+}
+
+test "sim_host_v2_stack_buffered_reads_zero_alloc_and_spill" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let _ = sim_add_player(s, 10u32, 0i32, Vec3d { x: 0.0, y: 64.0, z: 0.0 })
+    let _ = sim_add_player(s, 20u32, 0i32, Vec3d { x: 1.0, y: 64.0, z: 0.0 })
+    let _ = sim_add_player(s, 30u32, 0i32, Vec3d { x: 2.0, y: 64.0, z: 0.0 })
+
+    let big: Vec<u8> = Vec.with_capacity<u8>(320u64)
+    let i: u64 = 0u64
+    while i < 320u64 {
+        big.push(((0x41u64 + i) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let big_clot: Vec<u8> = copy_slice_to_vec(big.view_of())
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.save_blobs.insert(1u64, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+        st.save_blobs.insert(2u64, move big)
+        st.assets.insert(10u64, [7u8, 8u8, 9u8])
+        st.locale.insert(20u64, ['o', 'k'])
+        st.clot_sections.insert(10u8, move big_clot)
+        st.typed_chars.push(65u32)
+        st.typed_chars.push(66u32)
+        st.drag_slots.push(4u32)
+        st.drag_slots.push(9u32)
+        st.exclusions.push(("e0", Rect { x: 1.0f32, y: 2.0f32, w: 12.0f32, h: 14.0f32 }))
+    })
+
+    // Zero-alloc path when copied length fits in fixed stack buffers.
+    assert sim_v2_zero_alloc_reads(s)
+
+    // Spill-to-Vec paths when output exceeds fixed stack buffers (> 64 players, > 256 bytes, > 16 rects, > 32 entities).
+    let pi: u32 = 3u32
+    while pi < 72u32 {
+        let _ = sim_add_player(s, 100u32 + pi, 0i32, Vec3d { x: 0.0, y: 64.0, z: 0.0 })
+        pi += 1u32
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let ri: u32 = 1u32
+        while ri < 20u32 {
+            st.exclusions.push(("ex", Rect { x: ri.to_f32(), y: 0.0f32, w: 4.0f32, h: 4.0f32 }))
+            ri += 1u32
+        }
+    })
+    provide { SimHostV2(s) } {
+        let p80: [u32; 80] = [0u32; 80]
+        assert WorldRead.player_list(mut p80) == 72u32
+        assert p80[0u64] == 10u32 && p80[71u64] == 171u32
+
+        let b350: [u8; 350] = [0u8; 350]
+        assert Save.load_blob(2u64, mut b350) == 320i64
+        assert b350[0u64] == 0x41u8 && b350[255u64] == 0x40u8 && b350[319u64] == 0x80u8
+
+        let zero_r: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+        let r24: [Rect; 24] = [zero_r; 24]
+        assert UiV2.exclusions(mut r24) == 20u32 && r24[19u64].x == 19.0f32
+
+        let e80: [ai.EntityId; 80] = [ai.ENTITY_NULL; 80]
+        let min_p: Vec3d = Vec3d { x: -5.0, y: 0.0, z: -5.0 }
+        let max_p: Vec3d = Vec3d { x: 5.0, y: 100.0, z: 5.0 }
+        assert WorldRead.entity_query_box(0i32, min_p, max_p, mut e80) == 72u32
+    }
+}

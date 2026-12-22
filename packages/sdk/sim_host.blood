@@ -88,6 +88,19 @@ priv fn copy_bytes_into(src: [u8], mut dst: [u8]) -> u64 {
     n
 }
 
+priv const SIM_STACK_BYTES: u64 = 256u64
+priv const SIM_STACK_U32S: u64 = 64u64
+priv const SIM_STACK_RECTS: u64 = 16u64
+priv const SIM_STACK_ENTITIES: u64 = 32u64
+
+priv fn sim_clamp_u32(n: u64) -> u32 {
+    if n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { n.to_u32() }
+}
+
+priv fn sim_clamp_i64(n: u64) -> i64 {
+    if n > std.i64.MAX.to_u64() { std.i64.MAX } else { n.to_i64() }
+}
+
 priv fn copy_u32_into(src: [u32], mut dst: [u32]) -> u32 {
     let n: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
     let i: u64 = 0u64
@@ -95,7 +108,266 @@ priv fn copy_u32_into(src: [u32], mut dst: [u32]) -> u32 {
         dst[i] = src[i]
         i += 1u64
     }
-    n.to_u32()
+    sim_clamp_u32(n)
+}
+
+priv enum SimBytesBuf {
+    Missing
+    Small {
+        total: u64
+        buf: [u8; 256]
+    }
+    Large {
+        total: u64
+        data: Vec<u8>
+    }
+}
+
+priv fn sim_stage_bytes(src: [u8], cap: u64) -> SimBytesBuf {
+    let total: u64 = src.len()
+    let take: u64 = if total < cap { total } else { cap }
+    if take <= SIM_STACK_BYTES {
+        let buf: [u8; 256] = [0u8; 256]
+        let _: u64 = copy_bytes_into(src[0u64..take], mut buf)
+        SimBytesBuf.Small { total, buf }
+    } else {
+        SimBytesBuf.Large { total, data: copy_slice_to_vec(src[0u64..take]) }
+    }
+}
+
+priv fn sim_finish_bytes_i64(move staged: SimBytesBuf, mut out: [u8]) -> i64 {
+    match move staged {
+        .Missing => -1i64,
+        .Small { total, buf } => {
+            let take: u64 = if total < SIM_STACK_BYTES { total } else { SIM_STACK_BYTES }
+            let _: u64 = copy_bytes_into(buf[0u64..take], mut out)
+            sim_clamp_i64(total)
+        },
+        .Large { total, data } => {
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            sim_clamp_i64(total)
+        },
+    }
+}
+
+priv fn sim_finish_bytes_u32(move staged: SimBytesBuf, mut out: [u8]) -> u32 {
+    match move staged {
+        .Missing => 0u32,
+        .Small { total, buf } => {
+            let take: u64 = if total < SIM_STACK_BYTES { total } else { SIM_STACK_BYTES }
+            let _: u64 = copy_bytes_into(buf[0u64..take], mut out)
+            sim_clamp_u32(total)
+        },
+        .Large { total, data } => {
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            sim_clamp_u32(total)
+        },
+    }
+}
+
+priv enum SimU32Buf {
+    Small {
+        len: u64
+        buf: [u32; 64]
+    }
+    Large {
+        data: Vec<u32>
+    }
+}
+
+priv fn sim_stage_u32_slice(src: [u32], cap: u64) -> SimU32Buf {
+    let n: u64 = if src.len() < cap { src.len() } else { cap }
+    if n <= SIM_STACK_U32S {
+        let buf: [u32; 64] = [0u32; 64]
+        let _: u32 = copy_u32_into(src[0u64..n], mut buf)
+        SimU32Buf.Small { len: n, buf }
+    } else {
+        let data: Vec<u32> = Vec.with_capacity<u32>(n)
+        let i: u64 = 0u64
+        while i < n {
+            data.push(src[i])
+            i += 1u64
+        }
+        SimU32Buf.Large { data: move data }
+    }
+}
+
+priv fn sim_finish_u32s(move staged: SimU32Buf, mut out: [u32]) -> u32 {
+    match move staged {
+        .Small { len, buf } => {
+            let n: u64 = if len < SIM_STACK_U32S { len } else { SIM_STACK_U32S }
+            copy_u32_into(buf[0u64..n], mut out)
+        },
+        .Large { data } => copy_u32_into(data.view_of(), mut out),
+    }
+}
+
+priv fn sim_stage_players(players: [SimPlayer], cap: u64) -> SimU32Buf {
+    let n: u64 = if players.len() < cap { players.len() } else { cap }
+    if n <= SIM_STACK_U32S {
+        let buf: [u32; 64] = [0u32; 64]
+        let i: u64 = 0u64
+        while i < n {
+            buf[i] = players[i].id
+            i += 1u64
+        }
+        SimU32Buf.Small { len: n, buf }
+    } else {
+        let data: Vec<u32> = Vec.with_capacity<u32>(n)
+        let i: u64 = 0u64
+        while i < n {
+            data.push(players[i].id)
+            i += 1u64
+        }
+        SimU32Buf.Large { data: move data }
+    }
+}
+
+priv enum SimRectBuf {
+    Small {
+        len: u64
+        buf: [Rect; 16]
+    }
+    Large {
+        data: Vec<Rect>
+    }
+}
+
+priv fn sim_stage_exclusions(exclusions: [(str, Rect)], cap: u64) -> SimRectBuf {
+    let n: u64 = if exclusions.len() < cap { exclusions.len() } else { cap }
+    let zero_r: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    if n <= SIM_STACK_RECTS {
+        let buf: [Rect; 16] = [zero_r; 16]
+        let i: u64 = 0u64
+        while i < n {
+            buf[i] = exclusions[i].1
+            i += 1u64
+        }
+        SimRectBuf.Small { len: n, buf }
+    } else {
+        let data: Vec<Rect> = Vec.with_capacity<Rect>(n)
+        let i: u64 = 0u64
+        while i < n {
+            data.push(exclusions[i].1)
+            i += 1u64
+        }
+        SimRectBuf.Large { data: move data }
+    }
+}
+
+priv fn sim_finish_rects(move staged: SimRectBuf, mut out: [Rect]) -> u32 {
+    match move staged {
+        .Small { len, buf } => {
+            let lim: u64 = if len < SIM_STACK_RECTS { len } else { SIM_STACK_RECTS }
+            let n: u64 = if lim < out.len() { lim } else { out.len() }
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = buf[i]
+                i += 1u64
+            }
+            sim_clamp_u32(n)
+        },
+        .Large { data } => {
+            let n: u64 = if data.len() < out.len() { data.len() } else { out.len() }
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = data[i]
+                i += 1u64
+            }
+            sim_clamp_u32(n)
+        },
+    }
+}
+
+priv enum SimEntityBuf {
+    Small {
+        len: u64
+        buf: [ai.EntityId; 32]
+    }
+    Large {
+        data: Vec<ai.EntityId>
+    }
+}
+
+priv fn sim_stage_entities_in_box(
+    entities: ai.EntityWorld,
+    dim: i32,
+    min_p: Vec3d,
+    max_p: Vec3d,
+    cap: u64,
+) -> SimEntityBuf {
+    let lx: f64 = if min_p.x <= max_p.x { min_p.x } else { max_p.x }
+    let hx: f64 = if min_p.x <= max_p.x { max_p.x } else { min_p.x }
+    let ly: f64 = if min_p.y <= max_p.y { min_p.y } else { max_p.y }
+    let hy: f64 = if min_p.y <= max_p.y { max_p.y } else { min_p.y }
+    let lz: f64 = if min_p.z <= max_p.z { min_p.z } else { max_p.z }
+    let hz: f64 = if min_p.z <= max_p.z { max_p.z } else { min_p.z }
+    let small: [ai.EntityId; 32] = [ai.ENTITY_NULL; 32]
+    let small_len: u64 = 0u64
+    let spilled: bool = false
+    let large: Vec<ai.EntityId> = Vec.new<ai.EntityId>()
+    let n: u64 = entities.gen.len()
+    let i: u64 = 0u64
+    let found: u64 = 0u64
+    while i < n && found < cap {
+        if entities.alive[i] != 0u8 && entities.dim[i] == dim {
+            let hw: f64 = entities.half_w[i].to_f64()
+            let ht: f64 = entities.height[i].to_f64()
+            let px: f64 = entities.px[i]
+            let py: f64 = entities.py[i]
+            let pz: f64 = entities.pz[i]
+            if px + hw >= lx && px - hw <= hx && py + ht >= ly && py <= hy && pz + hw >= lz && pz - hw <= hz {
+                let eid: ai.EntityId = ai.EntityId.from_parts(i.to_u32(), entities.gen[i])
+                if !spilled && small_len < SIM_STACK_ENTITIES {
+                    small[small_len] = eid
+                    small_len += 1u64
+                } else {
+                    if !spilled {
+                        let init_c: u64 = if cap < 64u64 { cap } else { 64u64 }
+                        large = Vec.with_capacity<ai.EntityId>(init_c)
+                        let k: u64 = 0u64
+                        while k < small_len {
+                            large.push(small[k])
+                            k += 1u64
+                        }
+                        spilled = true
+                    }
+                    large.push(eid)
+                }
+                found += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if spilled {
+        SimEntityBuf.Large { data: move large }
+    } else {
+        SimEntityBuf.Small { len: small_len, buf: small }
+    }
+}
+
+priv fn sim_finish_entities(move staged: SimEntityBuf, mut out: [ai.EntityId]) -> u32 {
+    match move staged {
+        .Small { len, buf } => {
+            let lim: u64 = if len < SIM_STACK_ENTITIES { len } else { SIM_STACK_ENTITIES }
+            let n: u64 = if lim < out.len() { lim } else { out.len() }
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = buf[i]
+                i += 1u64
+            }
+            sim_clamp_u32(n)
+        },
+        .Large { data } => {
+            let n: u64 = if data.len() < out.len() { data.len() } else { out.len() }
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = data[i]
+                i += 1u64
+            }
+            sim_clamp_u32(n)
+        },
+    }
 }
 
 priv fn world_time_to_day01(ticks: i64) -> f32 {
@@ -1927,20 +2199,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
     }
     fn chars(mut out: [u32]) -> u32 {
         let cap: u64 = out.len()
-        let copy: Vec<u32> = std.sync.Shared.with_mutex<SimState, Vec<u32>>(s, |mut st: SimState| -> Vec<u32> {
-            let n: u64 = if st.typed_chars.len() < cap { st.typed_chars.len() } else { cap }
-            if n == 0u64 {
-                return Vec.new<u32>()
-            }
-            let buf: Vec<u32> = Vec.with_capacity<u32>(n)
-            let i: u64 = 0u64
-            while i < n {
-                buf.push(st.typed_chars[i])
-                i += 1u64
-            }
-            buf
+        if cap == 0u64 {
+            return 0u32
+        }
+        let staged: SimU32Buf = std.sync.Shared.with_mutex<SimState, SimU32Buf>(s, |mut st: SimState| -> SimU32Buf {
+            sim_stage_u32_slice(st.typed_chars.view_of(), cap)
         })
-        copy_u32_into(copy.view_of(), mut out)
+        sim_finish_u32s(move staged, mut out)
     }
     fn pointer() -> (f32, f32) {
         std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) { (st.pointer_x, st.pointer_y) })
@@ -1992,20 +2257,15 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
         }
     }
     fn asset(path_hash: u64, mut out: [u8]) -> i64 {
-        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+        let cap: u64 = out.len()
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(s, |mut st: SimState| -> SimBytesBuf {
             if st.assets.get_view(path_hash) is .Some(data) {
-                .Some(copy_slice_to_vec(data.view_of()))
+                sim_stage_bytes(data.view_of(), cap)
             } else {
-                .None
+                SimBytesBuf.Missing
             }
         })
-        if found is .Some(data) {
-            let total: i64 = data.len().to_i64()
-            let _: u64 = copy_bytes_into(data.view_of(), mut out)
-            total
-        } else {
-            -1i64
-        }
+        sim_finish_bytes_i64(move staged, mut out)
     }
     fn cfg(key: str, fallback: str) -> str {
         std.sync.Shared.with_mutex<SimState, str>(s, |mut st: SimState| -> str {
@@ -2771,20 +3031,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
     }
     fn player_list(mut out: [u32]) -> u32 {
         let cap: u64 = out.len()
-        let ids: Vec<u32> = std.sync.Shared.with_mutex<SimState, Vec<u32>>(s, |mut st: SimState| -> Vec<u32> {
-            let n: u64 = if st.players.len() < cap { st.players.len() } else { cap }
-            if n == 0u64 {
-                return Vec.new<u32>()
-            }
-            let buf: Vec<u32> = Vec.with_capacity<u32>(n)
-            let i: u64 = 0u64
-            while i < n {
-                buf.push(st.players[i].id)
-                i += 1u64
-            }
-            buf
+        if cap == 0u64 {
+            return 0u32
+        }
+        let staged: SimU32Buf = std.sync.Shared.with_mutex<SimState, SimU32Buf>(s, |mut st: SimState| -> SimU32Buf {
+            sim_stage_players(st.players.view_of(), cap)
         })
-        copy_u32_into(ids.view_of(), mut out)
+        sim_finish_u32s(move staged, mut out)
     }
     fn player_pose(player_id: u32) -> Option<(Vec3d, f32, f32)> {
         std.sync.Shared.with_mutex<SimState, Option<(Vec3d, f32, f32)>>(s, |mut st: SimState| -> Option<(Vec3d, f32, f32)> {
@@ -3056,40 +3309,13 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
     }
     fn entity_query_box(dim: i32, min_p: Vec3d, max_p: Vec3d, mut out: [ai.EntityId]) -> u32 {
         let cap: u64 = out.len()
-        let hits: Vec<ai.EntityId> = std.sync.Shared.with_mutex<SimState, Vec<ai.EntityId>>(s, |mut st: SimState| -> Vec<ai.EntityId> {
-            if cap == 0u64 {
-                return Vec.new<ai.EntityId>()
-            }
-            let lx: f64 = if min_p.x <= max_p.x { min_p.x } else { max_p.x }
-            let hx: f64 = if min_p.x <= max_p.x { max_p.x } else { min_p.x }
-            let ly: f64 = if min_p.y <= max_p.y { min_p.y } else { max_p.y }
-            let hy: f64 = if min_p.y <= max_p.y { max_p.y } else { min_p.y }
-            let lz: f64 = if min_p.z <= max_p.z { min_p.z } else { max_p.z }
-            let hz: f64 = if min_p.z <= max_p.z { max_p.z } else { min_p.z }
-            let buf: Vec<ai.EntityId> = Vec.with_capacity<ai.EntityId>(if cap < 16u64 { cap } else { 16u64 })
-            let n: u64 = st.entities.gen.len()
-            let i: u64 = 0u64
-            while i < n && buf.len() < cap {
-                if st.entities.alive[i] != 0u8 && st.entities.dim[i] == dim {
-                    let hw: f64 = st.entities.half_w[i].to_f64()
-                    let ht: f64 = st.entities.height[i].to_f64()
-                    let px: f64 = st.entities.px[i]
-                    let py: f64 = st.entities.py[i]
-                    let pz: f64 = st.entities.pz[i]
-                    if px + hw >= lx && px - hw <= hx && py + ht >= ly && py <= hy && pz + hw >= lz && pz - hw <= hz {
-                        buf.push(ai.EntityId.from_parts(i.to_u32(), st.entities.gen[i]))
-                    }
-                }
-                i += 1u64
-            }
-            buf
-        })
-        let i: u64 = 0u64
-        while i < hits.len() && i < out.len() {
-            out[i] = hits[i]
-            i += 1u64
+        if cap == 0u64 {
+            return 0u32
         }
-        i.to_u32()
+        let staged: SimEntityBuf = std.sync.Shared.with_mutex<SimState, SimEntityBuf>(s, |mut st: SimState| -> SimEntityBuf {
+            sim_stage_entities_in_box(st.entities, dim, min_p, max_p, cap)
+        })
+        sim_finish_entities(move staged, mut out)
     }
     fn item_drop(dim: i32, pos: Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
         std.sync.Shared.with_mutex<SimState, ai.EntityId>(s, |mut st: SimState| -> ai.EntityId {
@@ -3116,20 +3342,15 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
         })
     }
     fn load_blob(key: u64, mut out: [u8]) -> i64 {
-        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+        let cap: u64 = out.len()
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(s, |mut st: SimState| -> SimBytesBuf {
             if st.save_blobs.get_view(key) is .Some(data) {
-                .Some(copy_slice_to_vec(data.view_of()))
+                sim_stage_bytes(data.view_of(), cap)
             } else {
-                .None
+                SimBytesBuf.Missing
             }
         })
-        if found is .Some(data) {
-            let total: i64 = data.len().to_i64()
-            let _: u64 = copy_bytes_into(data.view_of(), mut out)
-            total
-        } else {
-            -1i64
-        }
+        sim_finish_bytes_i64(move staged, mut out)
     }
     fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: Vec3d, volume: f32, pitch: f32, flags: u16) {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
@@ -3198,36 +3419,26 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
         std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.recipe_count })
     }
     fn localize(key_hash: u64, mut out: [u8]) -> u32 {
-        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+        let cap: u64 = out.len()
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(s, |mut st: SimState| -> SimBytesBuf {
             if st.locale.get_view(key_hash) is .Some(data) {
-                .Some(copy_slice_to_vec(data.view_of()))
+                sim_stage_bytes(data.view_of(), cap)
             } else {
-                .None
+                SimBytesBuf.Missing
             }
         })
-        if found is .Some(data) {
-            let total: u32 = data.len().to_u32()
-            let _: u64 = copy_bytes_into(data.view_of(), mut out)
-            total
-        } else {
-            0u32
-        }
+        sim_finish_bytes_u32(move staged, mut out)
     }
     fn read_bin_subtable(fourcc: u32, mut out: [u8]) -> i64 {
-        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+        let cap: u64 = out.len()
+        let staged: SimBytesBuf = std.sync.Shared.with_mutex<SimState, SimBytesBuf>(s, |mut st: SimState| -> SimBytesBuf {
             if st.bin_subtables.get_view(fourcc) is .Some(data) {
-                .Some(copy_slice_to_vec(data.view_of()))
+                sim_stage_bytes(data.view_of(), cap)
             } else {
-                .None
+                SimBytesBuf.Missing
             }
         })
-        if found is .Some(data) {
-            let total: i64 = data.len().to_i64()
-            let _: u64 = copy_bytes_into(data.view_of(), mut out)
-            total
-        } else {
-            -1i64
-        }
+        sim_finish_bytes_i64(move staged, mut out)
     }
 }
 
