@@ -364,7 +364,14 @@ priv fn jhk_clear_hover_on_box(mut box_val: JhkLiveBox) -> bool {
     true
 }
 
-priv fn jhk_dismiss_search_focus(mut box_val: JhkLiveBox) -> bool {
+priv const JHK_SEARCH_WIDGET_QUALIFIED_ID: str = "mod:jei/jei.overlay.search"
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_search_widget_focus_id() -> u64 {
+    prim.id_hash_full(JHK_SEARCH_WIDGET_QUALIFIED_ID)
+}
+
+priv fn jhk_dismiss_search_focus(mut box_val: JhkLiveBox) -> bool needs { marrow.UiV2 } {
     let was_focused: bool = box_val.state.key_focus == KeyFocus.TextInput
     let was_sdk: bool = box_val.sdk_search_owned
     let was_key: bool = box_val.search_focus_from_key
@@ -380,6 +387,7 @@ priv fn jhk_dismiss_search_focus(mut box_val: JhkLiveBox) -> bool {
     box_val.sdk_search_owned = false
     box_val.search_focus_from_key = false
     box_val.snap.search_focused = false
+    marrow.UiV2.set_focus(0u64)
     true
 }
 
@@ -864,6 +872,8 @@ priv struct JhkLiveBox {
     pub prev_cfg_keys_mask: u64
     /// Previous-tick down bitmask across `KEY_1..=KEY_9` (`0..9`) for hotbar cheat-give.
     pub prev_hotbar_keys_mask: u16
+    /// `true` after `prev_hotbar_keys_mask` has been seeded while hotbar cheat-give is active.
+    pub prev_hotbar_active: bool
     /// Previous-tick down bitmask across `JHK_EDIT_BIT_*` editing keys while shortcut-focused.
     pub prev_edit_keys_mask: u16
     /// Previous-tick 512-key snapshot used while `config_screen.listening_keybind >= 0`.
@@ -1048,6 +1058,7 @@ priv fn jhk_fresh_box(gen: u64) -> JhkLiveBox {
         search_focus_from_key: false
         prev_cfg_keys_mask: 0u64
         prev_hotbar_keys_mask: 0u16
+        prev_hotbar_active: false
         prev_edit_keys_mask: 0u16
         prev_capture_keys: [0u64; 8]
         prev_capture_active: false
@@ -2007,6 +2018,26 @@ priv fn jhk_inspect_stock_totals(key: u64) -> (Option<(i64, i64)>, Option<(i64, 
         }
         _ => (.None, .None, .None, 0i64),
     }
+}
+
+priv fn jhk_inspect_open_dag_recipe(recipe_id: u32, output_key: u64) -> bool needs { marrow.WorldRead, marrow.Save } {
+    if jhk_try_claim_existing() is .Ready { handle, persisted, slot } {
+        let box_val: JhkLiveBox = move slot
+        let ok: bool = jhk_open_dag_tree(mut box_val, recipe_id, output_key, 1i64)
+        jhk_release_live_box(handle, persisted, move box_val)
+        return ok
+    }
+    false
+}
+
+priv fn jhk_inspect_dag_energy() -> i64 needs { marrow.Save } {
+    if jhk_try_claim_existing() is .Ready { handle, persisted, slot } {
+        let box_val: JhkLiveBox = move slot
+        let fe: i64 = box_val.state.dag_modal.total_energy_fe
+        jhk_release_live_box(handle, persisted, move box_val)
+        return fe
+    }
+    0i64
 }
 
 priv fn jhk_inspect_begin_keybind_capture(idx: i32) needs { marrow.Save } {
@@ -3018,8 +3049,23 @@ priv fn jhk_resolve_local_player_id(preferred: u64) -> Option<u32> needs { marro
             }
             i += 1u64
         }
+        if n.to_u64() > ids.len() {
+            return .Some(pref_u32)
+        }
+        return .None
     }
-    .Some(ids[0u64])
+    if n == 1u32 {
+        return .Some(ids[0u64])
+    }
+    .None
+}
+
+priv fn jhk_sync_local_player_id(mut box_val: JhkLiveBox, in_world: bool) needs { marrow.Core } {
+    if !in_world {
+        box_val.state.active_player_id = 0u64
+        return
+    }
+    box_val.state.active_player_id = marrow.Core.event_context().player_id.to_u64()
 }
 
 priv fn jhk_resolve_stock_key(catalog: JeiCatalog, slot_bits: u64) -> u64 {
@@ -3232,7 +3278,27 @@ priv fn jhk_queue_cheat_give(
     if key == 0u64 || count <= 0i64 {
         return false
     }
-    let raw_kind: u8 = jei_catalog_kind(box_val.state, key)
+    let cat_entry: Option<u32> = jhk_find_catalog_entry(box_val.state.catalog, key)
+    let raw_kind: u8 = match cat_entry {
+        .Some(ci) => {
+            let iu: u64 = ci.to_u64()
+            if iu < box_val.state.catalog_keys.len() {
+                box_val.state.catalog_keys[iu].kind
+            } else if iu < box_val.state.catalog.uids.len() {
+                let uk: u8 = box_val.state.catalog.uids[iu].kind
+                if uk == ING_KIND_FLUID {
+                    content.RES_KIND_FLUID
+                } else if uk == ING_KIND_CHEMICAL {
+                    content.RES_KIND_CHEMICAL
+                } else {
+                    content.RES_KIND_ITEM
+                }
+            } else {
+                content.RES_KIND_ITEM
+            }
+        }
+        .None => jei_catalog_kind(box_val.state, key),
+    }
     let eff_kind: u8 = if raw_kind == content.RES_KIND_FLUID || raw_kind == content.RES_KIND_CHEMICAL {
         raw_kind
     } else {
@@ -3240,7 +3306,7 @@ priv fn jhk_queue_cheat_give(
     }
     let eff_meta: u32 = if meta_hash != 0u64 {
         meta_hash.to_u32()
-    } else if jhk_find_catalog_entry(box_val.state.catalog, key) is .Some(ci) {
+    } else if cat_entry is .Some(ci) {
         let iu: u64 = ci.to_u64()
         if iu < box_val.state.catalog.uids.len() { box_val.state.catalog.uids[iu].meta_id } else { 0u32 }
     } else {
@@ -3266,7 +3332,7 @@ priv fn jhk_queue_cheat_give(
         }
         return false
     }
-    if eff_meta != 0u32 || box_val.config.give_mode == .MousePickup {
+    if eff_meta != 0u32 || eff_kind != content.RES_KIND_ITEM || box_val.config.give_mode == .MousePickup {
         let base_req: CheatGiveRequest = CheatGiveRequest.new(key, count, box_val.config.give_mode)
         let typed: CheatGiveRequest = CheatGiveRequest.with_subtype(base_req, eff_kind, eff_meta)
         box_val.pending_give_ex.push(CheatGiveRequest.clamped(typed, JHK_MAX_STACK_SIZE.to_u8()))
@@ -3498,7 +3564,7 @@ priv fn jhk_dispatch_cfg_keybinds(
     search_visible: bool,
     hovered: u64,
     now_ms: u64,
-) -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+) -> bool needs { marrow.Core, marrow.UiV2, marrow.WorldRead, marrow.Save } {
     let profile_changed: bool = false
     let gui_active: bool = scr_open || box_val.always_show || box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
     let i: u64 = 0u64
@@ -3522,16 +3588,16 @@ priv fn jhk_dispatch_cfg_keybinds(
                 }
                 if allow {
                     if i == JHK_KB_TOGGLE_OVERLAY {
-                        if !toggle_overlay(mut box_val.state.state) && box_val.state.key_focus == KeyFocus.TextInput {
-                            jh_blur_search(mut box_val.state)
-                            box_val.search_focus_from_key = false
-                            box_val.sdk_search_owned = false
+                        if !toggle_overlay(mut box_val.state.state) {
+                            let _: bool = jhk_dismiss_search_focus(mut box_val)
                         }
                     } else if i == JHK_KB_FOCUS_SEARCH {
                         if search_visible {
                             box_val.state.key_focus = KeyFocus.TextInput
+                            box_val.state.pending_blur_search = false
                             box_val.search_focus_from_key = true
                             box_val.sdk_search_owned = false
+                            marrow.UiV2.set_focus(jhk_search_widget_focus_id())
                         }
                     } else if i == JHK_KB_SHOW_RECIPES {
                         if gui_active && hovered != 0u64 && jei_open_recipes_for(mut box_val.state, hovered) {
@@ -3685,6 +3751,7 @@ priv fn jhk_dispatch_cfg_keybinds(
                         }
                         if line.len() > 0u64 {
                             box_val.last_chat_share = line.clone()
+                            let _: bool = marrow.Core.send_chat(line)
                             marrow.Save.cfg_set(JEI_CFG_LAST_CHAT_SHARE, line)
                             marrow.Core.log(marrow.LogLevel.Info, "jei: share ${line}")
                             jhk_set_toast(mut box_val, line, now_ms)
@@ -3712,6 +3779,7 @@ priv fn jhk_dispatch_cfg_keybinds(
                         let clean: str = copy_recipe_id(raw_id)
                         if clean.len() > 0u64 {
                             box_val.last_clipboard_payload = copy_recipe_id_payload(clean)
+                            let _: bool = marrow.Core.set_clipboard(clean)
                             let fb: str = copy_recipe_id_feedback(clean)
                             marrow.Save.cfg_set(JEI_CFG_LAST_CLIPBOARD, clean)
                             marrow.Core.log(marrow.LogLevel.Info, "jei: ${fb}")
@@ -4303,6 +4371,7 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
             box_val.search_focus_from_key = false
             box_val.prev_cfg_keys_mask = 0u64
             box_val.prev_hotbar_keys_mask = 0u16
+            box_val.prev_hotbar_active = false
             box_val.prev_edit_keys_mask = 0u16
             box_val.prev_capture_keys = [0u64; 8]
             box_val.prev_capture_active = false
@@ -4376,7 +4445,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
 /// Polls `marrow.Input` for rising-edge JEI keybinds (`Ctrl+O`, `R`, `U`, `A`,
 /// `Backspace`, `F7`, `F9`, `Escape`) and typed Unicode characters against the resident
 /// `std.hot` box in O(1) RAM without per-tick `MTLV` re-encode or snapshot blob writes.
-pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+pub fn on_client_tick() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let now_ms: u64 = marrow.Core.wall_time_ns() / 1_000_000u64
     let _dt: f32 = marrow.Core.dt()
     let mods: u8 = marrow.Input.mods_mask()
@@ -4389,6 +4458,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
             jhk_ensure_hydrated(mut box_val)
             box_val.client_ticks += 1u64
             let in_world: bool = jhk_is_world_active(box_val)
+            jhk_sync_local_player_id(mut box_val, in_world)
             let raw_screen_open: bool = jhk_sync_active_screen_id(mut box_val)
             let host_screen_open: bool = in_world && raw_screen_open
             let check_vcat: bool = box_val.state.state.visible || !box_val.vcat_loaded
@@ -4451,8 +4521,17 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
                 && box_val.config.cheat_to_hotbar
                 && jh_cheat_enabled(box_val.state)
                 && box_val.state.key_focus != KeyFocus.TextInput
-            let cur_hb_mask: u16 = if want_hotbar { jhk_read_hotbar_keys_mask() } else { 0u16 }
-            let hb_rising: u16 = cur_hb_mask & (box_val.prev_hotbar_keys_mask ^ 0xFFFFu16)
+            let cur_hb_mask: u16 = 0u16
+            let hb_rising: u16 = 0u16
+            if want_hotbar {
+                cur_hb_mask = jhk_read_hotbar_keys_mask()
+                if box_val.prev_hotbar_active {
+                    hb_rising = cur_hb_mask & (box_val.prev_hotbar_keys_mask ^ 0xFFFFu16)
+                }
+                box_val.prev_hotbar_active = true
+            } else {
+                box_val.prev_hotbar_active = false
+            }
             let want_edit: bool = search_visible
                 && box_val.state.key_focus == KeyFocus.TextInput
                 && !box_val.sdk_search_owned
@@ -4716,9 +4795,12 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
                 hud_hidden,
             )
             if !search_still_visible || box_val.state.key_focus != KeyFocus.TextInput {
-                let _: bool = jhk_dismiss_search_focus(mut box_val)
+                let dismissed: bool = jhk_dismiss_search_focus(mut box_val)
+                if !dismissed && prev_focus == KeyFocus.TextInput && box_val.state.key_focus != KeyFocus.TextInput {
+                    marrow.UiV2.set_focus(0u64)
+                }
             }
-            if !jhk_is_surface_interactive(
+            let post_interactive: bool = jhk_is_surface_interactive(
                 box_val.state.state.visible,
                 post_modal,
                 box_val.config_screen.open,
@@ -4726,8 +4808,12 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.Assets, marrow
                 box_val.always_show,
                 in_world,
                 hud_hidden,
-            ) {
+            )
+            if !post_interactive {
                 let _: bool = jhk_clear_hover_on_box(mut box_val)
+            }
+            if !post_interactive || box_val.state.key_focus == KeyFocus.TextInput {
+                box_val.prev_hotbar_active = false
             }
 
             let bmk_changed: bool = BookmarkList.len(box_val.state.state.bookmarks) != prev_bmk_len
@@ -5617,7 +5703,7 @@ priv fn jhk_apply_sdk_action(
     out_query: str,
     host_screen_open: bool,
     search_refocus_clicked: bool,
-) -> (bool, bool) needs { marrow.WorldRead, marrow.Save, marrow.WorldWrite } {
+) -> (bool, bool) needs { marrow.UiV2, marrow.WorldRead, marrow.Save, marrow.WorldWrite } {
     let changed: bool = false
     let profile_changed: bool = false
     match act.kind {
@@ -5721,34 +5807,35 @@ priv fn jhk_apply_sdk_action(
             } else {
                 jhk_sync_config_from_state(mut box_val)
                 ConfigScreenState.open_screen(mut box_val.config_screen)
+                box_val.prev_hotbar_active = false
                 let _: bool = jhk_dismiss_search_focus(mut box_val)
                 changed = true
             }
         }
         .SearchAction => {
-            if (act.flags & JEI_SDK_ACT_FLAG_SEARCH_CLEAR) != 0u16 {
-                if box_val.state.state.query.len() > 0u64 {
-                    let _: bool = SearchHistory.push(mut box_val.state.search_history, box_val.state.state.query)
-                }
-                set_search_query(mut box_val.state, "")
-                changed = true
-            } else if (act.flags & JEI_SDK_ACT_FLAG_SEARCH_CHANGED) != 0u16 {
-                set_search_query(mut box_val.state, out_query.clone())
-                changed = true
-            }
-            if (act.flags & JEI_SDK_ACT_FLAG_SEARCH_SUBMIT) != 0u16 && box_val.state.state.query.len() > 0u64 {
-                let _: bool = SearchHistory.push(mut box_val.state.search_history, box_val.state.state.query)
-                changed = true
-            }
-            if (act.flags & JEI_SDK_ACT_FLAG_HIGHLIGHT_TOGGLE) != 0u16 {
-                toggle_search_highlight(mut box_val.state)
-                changed = true
-            }
             if box_val.config_screen.open {
                 if jhk_dismiss_search_focus(mut box_val) {
                     changed = true
                 }
             } else {
+                if (act.flags & JEI_SDK_ACT_FLAG_SEARCH_CLEAR) != 0u16 {
+                    if box_val.state.state.query.len() > 0u64 {
+                        let _: bool = SearchHistory.push(mut box_val.state.search_history, box_val.state.state.query)
+                    }
+                    set_search_query(mut box_val.state, "")
+                    changed = true
+                } else if (act.flags & JEI_SDK_ACT_FLAG_SEARCH_CHANGED) != 0u16 {
+                    set_search_query(mut box_val.state, out_query.clone())
+                    changed = true
+                }
+                if (act.flags & JEI_SDK_ACT_FLAG_SEARCH_SUBMIT) != 0u16 && box_val.state.state.query.len() > 0u64 {
+                    let _: bool = SearchHistory.push(mut box_val.state.search_history, box_val.state.state.query)
+                    changed = true
+                }
+                if (act.flags & JEI_SDK_ACT_FLAG_HIGHLIGHT_TOGGLE) != 0u16 {
+                    toggle_search_highlight(mut box_val.state)
+                    changed = true
+                }
                 let sdk_focused: bool = (act.flags & JEI_SDK_ACT_FLAG_SEARCH_FOCUSED) != 0u16
                 let submitted: bool = (act.flags & JEI_SDK_ACT_FLAG_SEARCH_SUBMIT) != 0u16
                 box_val.sdk_search_owned = sdk_focused
@@ -6114,8 +6201,17 @@ priv fn jhk_render_hud_frame(
     let out_query: str = box_val.state.state.query.clone()
 
     let drag_before: bool = !marrow.drag_payload_is_empty(marrow.UiV2.drag_payload())
-    let pending_blur: bool = box_val.state.pending_blur_search || box_val.config_screen.open
+    let pending_blur: bool = box_val.state.pending_blur_search
+    let search_disabled: bool = box_val.config_screen.open
     let search_refocus_clicked: bool = false
+    if box_val.search_focus_from_key
+        && !box_val.sdk_search_owned
+        && !search_disabled
+        && !pending_blur
+        && ov_view.visible
+    {
+        marrow.UiV2.set_focus(jhk_search_widget_focus_id())
+    }
     let act: JeiGuiSdkAction = jsdk_render_hud_inner(
         th,
         ov_view,
@@ -6124,9 +6220,10 @@ priv fn jhk_render_hud_frame(
         hl_slots.view_of(),
         mut out_query,
         mut pending_blur,
+        search_disabled,
         mut search_refocus_clicked,
     )
-    if !box_val.config_screen.open {
+    if !search_disabled {
         box_val.state.pending_blur_search = pending_blur
     }
     let drag_after: bool = !marrow.drag_payload_is_empty(marrow.UiV2.drag_payload())
@@ -6161,6 +6258,9 @@ priv fn jhk_render_hud_frame(
             box_val.search_focus_from_key = true
         } else if box_val.search_focus_from_key && ((lmb_down && !prev_lmb) || act.kind != .None) {
             box_val.search_focus_from_key = false
+            if act.kind != .None {
+                marrow.UiV2.set_focus(0u64)
+            }
         }
         let nf: KeyFocus = if sdk_focused || box_val.search_focus_from_key {
             KeyFocus.TextInput
@@ -6172,6 +6272,9 @@ priv fn jhk_render_hud_frame(
             changed = true
         }
     } else if !ov_view.visible || box_val.config_screen.open {
+        if box_val.config_screen.open {
+            box_val.prev_hotbar_active = false
+        }
         if jhk_dismiss_search_focus(mut box_val) {
             changed = true
         }
@@ -6347,14 +6450,31 @@ priv fn jhk_render_hud_frame(
         }
     }
 
+    let hud_any_modal: bool = box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
+    let hud_interactive: bool = !box_val.config_screen.open
+        && (hud_any_modal || (box_val.state.state.visible && (host_screen_open || box_val.always_show)))
+    let hud_want_hotbar: bool = hud_interactive
+        && box_val.config.cheat_to_hotbar
+        && jh_cheat_enabled(box_val.state)
+        && box_val.state.key_focus != KeyFocus.TextInput
+    if hud_want_hotbar {
+        if !box_val.prev_hotbar_active {
+            box_val.prev_hotbar_keys_mask = jhk_read_hotbar_keys_mask()
+            box_val.prev_hotbar_active = true
+        }
+    } else {
+        box_val.prev_hotbar_active = false
+    }
+
     let _: u32 = jhk_flush_net_v2(mut box_val)
     (changed, profile_changed)
 }
 
-priv fn jhk_clear_hovered_key() needs { marrow.Save } {
+priv fn jhk_clear_hovered_key() needs { marrow.UiV2, marrow.Save } {
     match jhk_try_claim_existing() {
         .Ready { handle, persisted, slot } => {
             let box_val: JhkLiveBox = move slot
+            box_val.prev_hotbar_active = false
             let cleared_hov: bool = jhk_clear_hover_on_box(mut box_val)
             let cleared_foc: bool = jhk_dismiss_search_focus(mut box_val)
             if cleared_hov || cleared_foc {
@@ -6371,10 +6491,14 @@ priv fn jhk_clear_hovered_key() needs { marrow.Save } {
                 match jhk_try_load_live_snapshot_blob() {
                     .Some(snap) => {
                         if snap.hovered_key != 0u64 || snap.search_focused {
+                            let had_focus: bool = snap.search_focused
                             let cleared: JeiLiveSnapshot = move snap
                             cleared.hovered_key = 0u64
                             cleared.search_focused = false
                             let _: bool = jhk_save_live_snapshot_blob(cleared)
+                            if had_focus {
+                                marrow.UiV2.set_focus(0u64)
+                            }
                         }
                     }
                     .None => {}
@@ -6411,6 +6535,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
             box_val.hud_frames += 1u64
             let any_modal: bool = box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
             if !box_val.state.state.visible && !any_modal && !box_val.config_screen.open {
+                box_val.prev_hotbar_active = false
                 let cleared_foc: bool = jhk_dismiss_search_focus(mut box_val)
                 let cleared_hov: bool = jhk_clear_hover_on_box(mut box_val)
                 if cleared_foc || cleared_hov {
@@ -6432,6 +6557,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
             if !in_world && box_val.in_world {
                 box_val.in_world = false
             }
+            jhk_sync_local_player_id(mut box_val, in_world)
             let host_screen_open: bool = jhk_sync_active_screen_id(mut box_val)
             let always_show: bool = jhk_read_always_show(box_val.always_show)
             box_val.always_show = always_show
@@ -6467,6 +6593,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                 always_show,
                 in_world,
             ) {
+                box_val.prev_hotbar_active = false
                 let cleared_foc: bool = jhk_dismiss_search_focus(mut box_val)
                 let cleared_hov: bool = jhk_clear_hover_on_box(mut box_val)
                 if cleared_foc || cleared_hov {
@@ -6964,8 +7091,11 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
             box_val.bookmark_bom_dirty = true
             box_val.has_bookmark_stock_hash = false
             box_val.has_dag_stock_hash = false
+            box_val.state.active_player_id = 0u64
             box_val.sdk_search_owned = false
             box_val.search_focus_from_key = false
+            box_val.prev_hotbar_keys_mask = 0u16
+            box_val.prev_hotbar_active = false
             box_val.prev_capture_active = false
             jhk_load_config_cfg(mut box_val)
             jhk_sync_config_from_state(mut box_val)

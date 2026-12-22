@@ -22,7 +22,7 @@ priv fn jlp_t_tap_key(
     sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
     code: u32,
     mods: u8,
-) needs { marrow.Core, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+) needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     jlp_t_set_mods(sim, mods)
     marrow.sim_set_key(sim, code, true)
     on_client_tick()
@@ -393,15 +393,19 @@ test "jlp_t_keybinds_search_focus_history_nav_capture_and_clipboard" {
         jlp_t_tap_key(sim, marrow.KEY_K, 0u8)
         let clip: str = marrow.Save.cfg_get(JEI_CFG_LAST_CLIPBOARD, "")
         assert clip.starts_with("enderio:craft/dark_steel_")
+        assert marrow.sim_clipboard(sim) == clip
         assert jhk_inspect_parity().clipboard_payload_len > 4u32
 
         jvl_t_clear_frame_all(sim)
         on_hud_2d()
         assert jlp_t_has_node(sim, "jei.toast")
 
+        marrow.sim_clear_pending_chats(sim)
         jlp_t_tap_key(sim, marrow.KEY_L, 0u8)
         let shared: str = marrow.Save.cfg_get(JEI_CFG_LAST_CHAT_SHARE, "")
         assert shared.starts_with("[Recipe:")
+        assert marrow.sim_pending_chat_count(sim) == 1u64
+        assert marrow.sim_pending_chat_at(sim, 0u64) == .Some(shared)
 
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
             s.sent.clear()
@@ -977,5 +981,336 @@ test "jlp_t_item_view_preserves_raw_xxh64_high_nibble_keys" {
             assert iv.count_i64 == 1i64
             nib += 1u64
         }
+    }
+}
+
+test "jlp_t_held_hotbar_key_across_reopen_does_not_overwrite_slot" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jlp_t_boot_sim()
+    defer marrow.sim_close(move sim)
+
+    let k_dia: u64 = content.CanonicalKey.item("minecraft", "diamond").id_hash
+    let k_stone: u64 = content.CanonicalKey.item("minecraft", "stone").id_hash
+
+    provide { marrow.SimHostV2(sim) } {
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "0")
+        jhk_inspect_set_keybind(16u64, marrow.KEY_M, 0u8)
+        jlp_t_tap_key(sim, marrow.KEY_M, 0u8)
+        jhk_inspect_set_give_mode(.Inventory, true)
+        jhk_inspect_set_search_query("&minecraft:diamond")
+        assert marrow.WorldWrite.set_player_slot(7u32, 2u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_stone)
+            amount: 19i64
+            aux_val: 0u64
+        })
+
+        // 1. Close screen, hold 3 in the world across a tick, reopen, hover diamond, tick again.
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        marrow.sim_set_key(sim, marrow.KEY_3, true)
+        on_client_tick()
+
+        marrow.sim_set_gui_screen(sim, true, 12u32)
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_set_hovered(sim, "jei.overlay.slot.0")
+        on_hud_2d()
+        assert jei_load_live_snapshot().hovered_key == k_dia
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.sent.clear() })
+        on_client_tick()
+        on_client_tick()
+        let held_sent: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() })
+        assert held_sent == 0u64
+
+        // Releasing 3 sends nothing; a fresh press of 3 over diamond sends one HotbarSlot(2) packet.
+        marrow.sim_set_key(sim, marrow.KEY_3, false)
+        on_client_tick()
+        let rel_sent: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() })
+        assert rel_sent == 0u64
+        marrow.sim_set_key(sim, marrow.KEY_3, true)
+        on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_3, false)
+        on_client_tick()
+        let fresh_sent: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() })
+        assert fresh_sent == 1u64
+
+        // 2. Close -> HUD hides -> hold 4 without ticking while closed -> reopen -> HUD hovers -> tick.
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        marrow.sim_set_key(sim, marrow.KEY_4, true)
+        marrow.sim_set_gui_screen(sim, true, 12u32)
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_set_hovered(sim, "jei.overlay.slot.0")
+        on_hud_2d()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.sent.clear() })
+        on_client_tick()
+        let no_tick_sent: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() })
+        assert no_tick_sent == 0u64
+        marrow.sim_set_key(sim, marrow.KEY_4, false)
+        on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_4, true)
+        on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_4, false)
+        on_client_tick()
+        let after_sent: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() })
+        assert after_sent == 1u64
+
+        let keep: marrow.StackHandle = marrow.WorldRead.player_slot_get(7u32, 2u16)
+        assert keep.key.bits == k_stone && keep.amount == 19i64
+
+        on_shutdown()
+    }
+}
+
+test "jlp_t_stock_uses_event_player_id_and_never_reads_other_player" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+    // Add player 4 before local player 7 so storage order starts with player 4.
+    let _ = marrow.sim_add_player(sim, 4u32, 0i32, marrow.Vec3d { x: 10.0f64, y: 64.0f64, z: 0.0f64 })
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_clot_section(sim, content.SECT_CONTENT_DEFS.to_u8(), jvl_t_build_mod_mcnt())
+    marrow.sim_set_clot_section(sim, content.SECT_RECIPE_GRAPH.to_u8(), jlp_t_build_mrc2())
+    marrow.sim_set_clot_section(sim, content.SECT_LOCALIZATION.to_u8(), jvl_t_build_mloc2())
+    let vcat_hex: str = jlp_t_build_vcat_hex()
+
+    let k_ds: u64 = content.CanonicalKey.item("enderio", "dark_steel_ingot").id_hash
+    let k_dust: u64 = content.CanonicalKey.item("mekanism", "dust_osmium").id_hash
+    let k_obs: u64 = content.CanonicalKey.item("minecraft", "obsidian").id_hash
+    let h_alloy: u64 = recipe_type_hash("enderio:alloy_smelting")
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        marrow.Save.cfg_set(JEI_CFG_VCAT_HEX, vcat_hex)
+        let mtag: Vec<u8> = jvl_t_build_mtag()
+        let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_MTAG_CACHE, mtag.view_of())
+        on_init()
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 0.0f64, y: 64.0f64, z: 0.0f64,
+            yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+            dim: 0i32, pad: 0u64,
+        })
+        marrow.sim_set_gui_screen(sim, true, 12u32)
+
+        // Only player 4 holds obsidian and osmium dust; player 7 is empty.
+        assert marrow.WorldWrite.set_player_slot(4u32, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_obs)
+            amount: 1i64
+            aux_val: 0u64
+        })
+        assert marrow.WorldWrite.set_player_slot(4u32, 1u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_dust)
+            amount: 2i64
+            aux_val: 0u64
+        })
+        assert jhk_inspect_add_recipe_bookmark(k_ds, 602u32, h_alloy)
+
+        // 1. With no event player_id and two players, do not credit player 4's stock.
+        let ev0: marrow.EventContext = marrow.event_context_empty()
+        marrow.sim_set_event_context(sim, ev0)
+        jhk_inspect_set_hovered_key(k_ds)
+        jlp_t_tap_key(sim, marrow.KEY_R, 0u8)
+        jlp_t_tap_key(sim, marrow.KEY_T, 0u8)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (bom0, bmk0, miss0, tot0): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) = jhk_inspect_stock_totals(k_obs)
+        assert bom0 == .Some((0i64, 1i64)) && bmk0 == .Some((0i64, 1i64)) && miss0 == .Some(1i64) && tot0 == 3i64
+
+        // 2. With local event player_id = 7, still do not credit player 4's stock.
+        let ev7: marrow.EventContext = marrow.event_context_empty()
+        ev7.player_id = 7u32
+        marrow.sim_set_event_context(sim, ev7)
+        on_client_tick()
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (bom7a, bmk7a, miss7a, tot7a): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) = jhk_inspect_stock_totals(k_obs)
+        assert bom7a == .Some((0i64, 1i64)) && bmk7a == .Some((0i64, 1i64)) && miss7a == .Some(1i64) && tot7a == 3i64
+
+        // 3. With unknown event player_id = 99, never fall back to player 4.
+        let ev99: marrow.EventContext = marrow.event_context_empty()
+        ev99.player_id = 99u32
+        marrow.sim_set_event_context(sim, ev99)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (bom99, _, _, tot99): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) = jhk_inspect_stock_totals(k_obs)
+        assert bom99 == .Some((0i64, 1i64)) && tot99 == 3i64
+
+        // 4. With event player_id = 4, read player 4's full stock.
+        let ev4: marrow.EventContext = marrow.event_context_empty()
+        ev4.player_id = 4u32
+        marrow.sim_set_event_context(sim, ev4)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (bom4, bmk4, miss4, tot4): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) = jhk_inspect_stock_totals(k_obs)
+        assert bom4 == .Some((1i64, 1i64)) && bmk4 == .Some((1i64, 1i64)) && miss4 == .Some(0i64) && tot4 == 0i64
+
+        // 5. Give player 7 only obsidian and switch event player_id to 7.
+        assert marrow.WorldWrite.set_player_slot(7u32, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_obs)
+            amount: 1i64
+            aux_val: 0u64
+        })
+        marrow.sim_set_event_context(sim, ev7)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (bom7b, bmk7b, miss7b, tot7b): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) = jhk_inspect_stock_totals(k_obs)
+        assert bom7b == .Some((1i64, 1i64)) && bmk7b == .Some((1i64, 1i64)) && miss7b == .Some(0i64) && tot7b == 2i64
+
+        on_shutdown()
+    }
+}
+
+test "jlp_t_inventory_give_preserves_fluid_and_chemical_kind" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jlp_t_boot_sim()
+    defer marrow.sim_close(move sim)
+
+    let k_brine: u64 = content.canonical_item_hash("mekanism", "brine")
+    let k_acid: u64 = content.canonical_item_hash("mekanism", "sulfuric_acid")
+    let ch_u: u64 = marrow.channel_hash(UTILITY_CHANNEL)
+
+    provide { marrow.SimHostV2(sim) } {
+        jhk_inspect_set_keybind(16u64, marrow.KEY_M, 0u8)
+        jlp_t_tap_key(sim, marrow.KEY_M, 0u8)
+        jhk_inspect_set_give_mode(.Inventory, false)
+
+        // Fluid with meta_id == 0 in Inventory mode routes through typed 32-byte JUT2 packet.
+        jhk_inspect_set_search_query("&mekanism:brine")
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.sent.clear() })
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_click(sim, "jei.overlay.slot.0")
+        on_hud_2d()
+        let raw_fl: Vec<u8> = std.sync.Shared.with_mutex<marrow.SimState, Vec<u8>>(
+            sim,
+            |mut s: marrow.SimState| -> Vec<u8> {
+                assert s.sent.len() == 1u64
+                assert s.sent[0u64].channel == ch_u
+                let out: Vec<u8> = Vec.with_capacity<u8>(s.sent[0u64].payload.len())
+                let i: u64 = 0u64
+                while i < s.sent[0u64].payload.len() {
+                    out.push(s.sent[0u64].payload[i])
+                    i += 1u64
+                }
+                out
+            },
+        )
+        assert raw_fl.len() == UTILITY_GIVE_EX_BYTES
+        let .Some(dec_fl) = decode_cheat_give_packet(raw_fl.view_of()) else { assert false; return }
+        assert dec_fl.target == .Inventory
+        assert dec_fl.key == k_brine
+        assert dec_fl.kind == content.RES_KIND_FLUID
+        assert dec_fl.meta_id == 0u32
+        assert dec_fl.count == 1i64
+
+        // Chemical with meta_id == 0 in Inventory mode also routes through typed 32-byte JUT2 packet.
+        jhk_inspect_set_search_query("&mekanism:sulfuric_acid")
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.sent.clear() })
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_click(sim, "jei.overlay.slot.0")
+        on_hud_2d()
+        let raw_ch: Vec<u8> = std.sync.Shared.with_mutex<marrow.SimState, Vec<u8>>(
+            sim,
+            |mut s: marrow.SimState| -> Vec<u8> {
+                assert s.sent.len() == 1u64
+                assert s.sent[0u64].channel == ch_u
+                let out: Vec<u8> = Vec.with_capacity<u8>(s.sent[0u64].payload.len())
+                let i: u64 = 0u64
+                while i < s.sent[0u64].payload.len() {
+                    out.push(s.sent[0u64].payload[i])
+                    i += 1u64
+                }
+                out
+            },
+        )
+        assert raw_ch.len() == UTILITY_GIVE_EX_BYTES
+        let .Some(dec_ch) = decode_cheat_give_packet(raw_ch.view_of()) else { assert false; return }
+        assert dec_ch.target == .Inventory
+        assert dec_ch.key == k_acid
+        assert dec_ch.kind == content.RES_KIND_CHEMICAL
+        assert dec_ch.meta_id == 0u32
+        assert dec_ch.count == 1i64
+
+        on_shutdown()
+    }
+}
+
+test "jlp_t_dag_energy_zero_when_expensive_ingredient_is_stocked" {
+    let k_ore: u64 = content.canonical_item_hash("test", "raw_ore")
+    let k_ingot: u64 = content.canonical_item_hash("test", "ingot")
+    let k_coal: u64 = content.canonical_item_hash("test", "coal")
+    let k_tool: u64 = content.canonical_item_hash("test", "tool")
+    let k_torch: u64 = content.canonical_item_hash("test", "torch")
+
+    let recipes: craft.RecipeIndex = craft.RecipeIndex.new()
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes, 1u32, .Shapeless, 0u32, 0u32, 100i64, 0i16,
+        [craft.Ingredient.item(k_ore, 1i64)],
+        [craft.Output.guaranteed(k_ingot, 1i64)],
+        "test:smelt_ingot",
+    )
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes, 2u32, .Shapeless, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.item(k_ingot, 1i64)],
+        [craft.Output.guaranteed(k_tool, 1i64)],
+        "test:craft_tool",
+    )
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes, 3u32, .Shapeless, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.item(k_ingot, 1i64), craft.Ingredient.item(k_coal, 1i64)],
+        [craft.Output.guaranteed(k_torch, 1i64)],
+        "test:craft_torch",
+    )
+    craft.RecipeIndex.build(mut recipes)
+
+    let cat: JeiCatalog = JeiCatalog.new()
+    let tags: craft.TagStore = craft.TagStore.new()
+    let favs: FavoriteRecipes = FavoriteRecipes.new()
+    let empty_stock: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let with_ingot: [(u64, i64); 1] = [(k_ingot, 1i64)]
+
+    // Without ingot in stock, DAG includes the 100 FE producer.
+    let d_no: DagModalData = dl_build_recipe_dag_modal_with_stock(
+        2u32, k_tool, 1i64, cat, recipes, tags, favs, empty_stock.view_of(), 64u32, true,
+    )
+    assert d_no.view.total_energy_fe == 100i64
+
+    // With ingot in stock, solver succeeds with 0 FE; DAG must report 0 FE, not 100 FE.
+    let d_yes: DagModalData = dl_build_recipe_dag_modal_with_stock(
+        2u32, k_tool, 1i64, cat, recipes, tags, favs, with_ingot, 64u32, true,
+    )
+    assert d_yes.view.total_energy_fe == 0i64
+
+    // With ingot stocked and another zero-cost raw ingredient (coal) missing, DAG still reports 0 FE.
+    let d_part: DagModalData = dl_build_recipe_dag_modal_with_stock(
+        3u32, k_torch, 1i64, cat, recipes, tags, favs, with_ingot, 64u32, true,
+    )
+    assert d_part.view.total_energy_fe == 0i64
+
+    // Also verify via the live DAG HUD path (recipe 608: 0 FE, uses 2x osmium_ingot [4000 FE each] + 1x oak_planks).
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jlp_t_boot_sim()
+    defer marrow.sim_close(move sim)
+    let k_osm: u64 = content.canonical_item_hash("mekanism", "osmium_ingot")
+    let k_planks: u64 = content.canonical_item_hash("minecraft", "oak_planks")
+    let k_ds: u64 = content.canonical_item_hash("enderio", "dark_steel_ingot")
+    provide { marrow.SimHostV2(sim) } {
+        assert jhk_inspect_open_dag_recipe(608u32, k_ds)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jhk_inspect_dag_energy() == 8000i64
+        assert marrow.WorldWrite.set_player_slot(7u32, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_osm)
+            amount: 2i64
+            aux_val: 0u64
+        })
+        assert marrow.WorldWrite.set_player_slot(7u32, 1u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_planks)
+            amount: 1i64
+            aux_val: 0u64
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jhk_inspect_dag_energy() == 0i64
+        on_shutdown()
     }
 }
