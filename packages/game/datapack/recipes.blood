@@ -900,6 +900,13 @@ priv fn rc_eval_cond(
         .None => return false,
     }
     let tyb: [u8] = ty
+    if std.bytes.eq(tyb, "mekanism:mod_version_loaded") {
+        let mod_opt: Option<str> = try { cur.opt_str("modid")? } catch { std.json.Bad { .. } => return false }
+        return match mod_opt {
+            .Some(mid) => mid.len() > 0u64 && dp_contains_u64(loaded_mods, id_hash(mid)),
+            .None => false,
+        }
+    }
     let name: [u8] = match rc_strip_cond_ns(tyb) {
         .Some(v) => v,
         .None => {
@@ -1500,6 +1507,349 @@ priv fn rc_push_slot(
     (true, has_custom)
 }
 
+priv fn rc_is_rs2_recoloring(ty: [u8]) -> bool {
+    std.bytes.eq(ty, "refinedstorage:recoloring")
+}
+
+priv fn rc_rs2_storage_upgrade_kind(ty: [u8]) -> u8 {
+    if !std.bytes.starts_with(ty, "refinedstorage:") {
+        return 0u8
+    }
+    let rest: [u8] = ty[15u64..ty.len()]
+    if std.bytes.eq(rest, "storage_disk_upgrade") {
+        1u8
+    } else if std.bytes.eq(rest, "storage_block_upgrade") {
+        2u8
+    } else if std.bytes.eq(rest, "fluid_storage_disk_upgrade") {
+        3u8
+    } else if std.bytes.eq(rest, "fluid_storage_block_upgrade") {
+        4u8
+    } else if std.bytes.eq(rest, "storage_container_upgrade") {
+        5u8
+    } else {
+        0u8
+    }
+}
+
+priv fn rc_is_rs2_enchanted_book_upgrade(ty: [u8]) -> bool {
+    std.bytes.eq(ty, "refinedstorage:upgrade_with_enchanted_book")
+}
+
+priv fn rc_push_item_atom(mut atoms: Vec<IngredientAtom>, item_id: [u8], flags: u8) {
+    atoms.push(IngredientAtom {
+        id_hash: dp_hash_norm_id(item_id),
+        kind: RC_ATOM_ITEM,
+        flags: flags,
+        pad: 0u16,
+        count: 1u32,
+    })
+}
+
+priv fn rc_push_single_item_slot(
+    mut slots: Vec<RecipeIngredientSlot>,
+    mut atoms: Vec<IngredientAtom>,
+    item_id: [u8],
+    slot_idx: u8,
+    atom_flags: u8,
+) {
+    let aoff: u32 = atoms.len().to_u32()
+    rc_push_item_atom(mut atoms, item_id, atom_flags)
+    slots.push(RecipeIngredientSlot {
+        atom_off: aoff,
+        atom_len: 1u16,
+        slot_index: slot_idx,
+        flags: 0u8,
+    })
+}
+
+priv fn rc_push_item_output(mut outputs: Vec<RecipeOutput>, item_id: [u8]) {
+    outputs.push(RecipeOutput {
+        id_hash: dp_hash_norm_id(item_id),
+        count: 1u32,
+        chance_q16: CHANCE_FULL_Q16,
+        kind: RC_ATOM_ITEM,
+        flags: 0u8,
+    })
+}
+
+priv fn rc_rs2_tier_suffix_id(tier: [u8], suffix: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(15u64 + tier.len() + suffix.len())
+    b.push_str("refinedstorage:")
+    b.push_bytes(tier)
+    b.push_bytes(suffix)
+    dp_bytes_to_str_lossy(b)
+}
+
+priv fn rc_rs2_storage_container_suffix(kind: u8) -> str {
+    if kind == 1u8 {
+        "_storage_disk"
+    } else if kind == 2u8 {
+        "_storage_block"
+    } else if kind == 3u8 {
+        "_fluid_storage_disk"
+    } else {
+        "_fluid_storage_block"
+    }
+}
+
+priv fn rc_rs2_storage_tier_index(is_fluid: bool, tier: [u8]) -> u64 {
+    if is_fluid {
+        if std.bytes.eq(tier, "256b") {
+            1u64
+        } else if std.bytes.eq(tier, "1024b") {
+            2u64
+        } else if std.bytes.eq(tier, "4096b") {
+            3u64
+        } else {
+            0u64
+        }
+    } else {
+        if std.bytes.eq(tier, "4k") {
+            1u64
+        } else if std.bytes.eq(tier, "16k") {
+            2u64
+        } else if std.bytes.eq(tier, "64k") {
+            3u64
+        } else {
+            0u64
+        }
+    }
+}
+
+priv fn rc_rs2_storage_tier_name(is_fluid: bool, idx: u64) -> str {
+    if is_fluid {
+        if idx == 0u64 {
+            "64b"
+        } else if idx == 1u64 {
+            "256b"
+        } else if idx == 2u64 {
+            "1024b"
+        } else {
+            "4096b"
+        }
+    } else {
+        if idx == 0u64 {
+            "1k"
+        } else if idx == 1u64 {
+            "4k"
+        } else if idx == 2u64 {
+            "16k"
+        } else {
+            "64k"
+        }
+    }
+}
+
+priv fn rc_emit_payload(root: std.json.Cursor, extra_fields: [u8], mut out: std.bytes.Bytes) -> bool {
+    if extra_fields.len() == 0u64 {
+        return dp_emit_minified(root, 0u64, mut out)
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !dp_emit_minified(root, 0u64, mut tmp) {
+        return false
+    }
+    let tv: [u8] = tmp.view_of()
+    if tv.len() >= 2u64 && tv[0u64] == '{' && tv[tv.len() - 1u64] == '}' {
+        out.push_bytes(tv[0u64..tv.len() - 1u64])
+        if tv.len() > 2u64 {
+            out.push_byte(',')
+        }
+        out.push_bytes(extra_fields)
+        out.push_byte('}')
+    } else {
+        out.push_bytes(tv)
+    }
+    true
+}
+
+priv fn rc_compile_shaped_grid(
+    root: std.json.Cursor,
+    recipe_id: str,
+    in_off: u32,
+    mut slots: Vec<RecipeIngredientSlot>,
+    mut atoms: Vec<IngredientAtom>,
+    mut shaped: Vec<ShapedPattern>,
+    mut has_custom_ing: bool,
+    mut need_payload: bool,
+    mut warnings: Vec<str>,
+) -> Option<u32> {
+    let pat_opt: Option<std.json.Cursor> = try { root.opt_field("pattern")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    let key_opt: Option<std.json.Cursor> = try { root.opt_field("key")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    let pat_cur: std.json.Cursor = match pat_opt {
+        .Some(v) => v,
+        .None => {
+            warnings.push(dp_concat("shaped recipe missing pattern: ", recipe_id))
+            return .None
+        },
+    }
+    let key_cur: std.json.Cursor = match key_opt {
+        .Some(v) => v,
+        .None => {
+            warnings.push(dp_concat("shaped recipe missing key: ", recipe_id))
+            return .None
+        },
+    }
+    let pk: std.json.Kind = try { pat_cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    let kk: std.json.Kind = try { key_cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(pk is .Array) || !(kk is .Object) {
+        warnings.push(dp_concat("shaped recipe invalid pattern/key: ", recipe_id))
+        return .None
+    }
+
+    // Collect 1..=3 rows of 1..=3 bytes into a raw 3x3 grid.
+    let grid: [u8; 9] = [' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ']
+    let raw_rows: u64 = 0u64
+    let pit: std.json.Cursor = pat_cur
+    loop {
+        let el_opt: Option<std.json.Cursor> = try { pit.next_elem()? } catch { std.json.Bad { .. } => return .None }
+        match el_opt {
+            .None => break,
+            .Some(el) => {
+                if raw_rows >= 3u64 {
+                    warnings.push(dp_concat("shaped recipe pattern taller than 3: ", recipe_id))
+                    return .None
+                }
+                let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => return .None }
+                if !(ek is .Str) {
+                    warnings.push(dp_concat("shaped recipe pattern row not string: ", recipe_id))
+                    return .None
+                }
+                let rs: str = try { el.as_str()? } catch { std.json.Bad { .. } => return .None }
+                let rb: [u8] = rs
+                if rb.len() > 3u64 {
+                    warnings.push(dp_concat("shaped recipe pattern wider than 3: ", recipe_id))
+                    return .None
+                }
+                let ci: u64 = 0u64
+                while ci < rb.len() {
+                    grid[raw_rows * 3u64 + ci] = rb[ci]
+                    ci += 1u64
+                }
+                raw_rows += 1u64
+            },
+        }
+    }
+
+    // Compute trimmed bounding box of non-space symbols.
+    let min_r: u64 = 3u64
+    let max_r: u64 = 0u64
+    let min_c: u64 = 3u64
+    let max_c: u64 = 0u64
+    let r: u64 = 0u64
+    while r < raw_rows {
+        let col: u64 = 0u64
+        while col < 3u64 {
+            if grid[r * 3u64 + col] != ' ' {
+                if r < min_r { min_r = r }
+                if r > max_r { max_r = r }
+                if col < min_c { min_c = col }
+                if col > max_c { max_c = col }
+            }
+            col += 1u64
+        }
+        r += 1u64
+    }
+    if min_r > max_r || min_c > max_c {
+        warnings.push(dp_concat("shaped recipe pattern is empty: ", recipe_id))
+        return .None
+    }
+    let gw: u64 = max_c - min_c + 1u64
+    let gh: u64 = max_r - min_r + 1u64
+
+    // Parse `key` map once (1-byte symbol -> recipe-local slot index).
+    let key_chars: Vec<u8> = Vec.new<u8>()
+    let key_slots: Vec<u32> = Vec.new<u32>()
+    let next_local: u8 = 0u8
+    let kit: std.json.Cursor = key_cur
+    loop {
+        let kf_opt: Option<std.json.Field> = try { kit.next_field()? } catch { std.json.Bad { .. } => return .None }
+        match kf_opt {
+            .None => break,
+            .Some(kf) => {
+                let ks: str = try { kf.key_str()? } catch { std.json.Bad { .. } => return .None }
+                let kb: [u8] = ks
+                if kb.len() == 1u64 && kb[0u64] != ' ' {
+                    let sym: u8 = kb[0u64]
+                    let existing_pos: Option<u64> = .None
+                    let ei: u64 = 0u64
+                    while ei < key_chars.len() {
+                        if key_chars[ei] == sym {
+                            existing_pos = .Some(ei)
+                            break
+                        }
+                        ei += 1u64
+                    }
+                    match existing_pos {
+                        .Some(ep) => {
+                            let prev_local: u32 = key_slots[ep]
+                            let aoff: u64 = atoms.len()
+                            let hc: bool = rc_parse_ingredient(kf.value, 0u64, 1u32, mut atoms)
+                            if hc { has_custom_ing = true; need_payload = true }
+                            let alen: u64 = atoms.len() - aoff
+                            if alen > 0u64 {
+                                slots[in_off.to_u64() + prev_local.to_u64()] = RecipeIngredientSlot {
+                                    atom_off: aoff.to_u32(),
+                                    atom_len: if alen > 65535u64 { 65535u16 } else { alen.to_u16() },
+                                    slot_index: prev_local.to_u8(),
+                                    flags: 0u8,
+                                }
+                            }
+                        },
+                        .None => {
+                            if next_local < 254u8 {
+                                let res: (bool, bool) = rc_push_slot(mut slots, mut atoms, kf.value, next_local, 0u8)
+                                if res.1 { has_custom_ing = true; need_payload = true }
+                                if res.0 {
+                                    key_chars.push(sym)
+                                    key_slots.push(next_local.to_u32())
+                                    next_local += 1u8
+                                }
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    let pat_slots: [u32; 9] = [
+        SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT,
+        SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT,
+        SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT,
+    ]
+    r = 0u64
+    while r < gh {
+        let col: u64 = 0u64
+        while col < gw {
+            let ch: u8 = grid[(min_r + r) * 3u64 + (min_c + col)]
+            if ch != ' ' {
+                let found_slot: u32 = SHAPED_EMPTY_SLOT
+                let ki: u64 = 0u64
+                while ki < key_chars.len() {
+                    if key_chars[ki] == ch {
+                        found_slot = key_slots[ki]
+                    }
+                    ki += 1u64
+                }
+                if found_slot == SHAPED_EMPTY_SLOT {
+                    warnings.push(dp_concat("shaped recipe undefined pattern symbol in ", recipe_id))
+                    return .None
+                }
+                pat_slots[r * gw + col] = found_slot
+            }
+            col += 1u64
+        }
+        r += 1u64
+    }
+    let idx: u32 = shaped.len().to_u32()
+    shaped.push(ShapedPattern {
+        grid_w: gw.to_u8(),
+        grid_h: gh.to_u8(),
+        slots: pat_slots,
+    })
+    .Some(idx)
+}
+
 /// Parses and compiles one recipe JSON file under `recipe_id` (`"<ns>:<rest>"`).
 ///
 /// Evaluates `neoforge:conditions` and `forge:conditions` strictly against `loaded_mods`
@@ -1581,183 +1931,171 @@ pub fn RecipeCompiler.add_json(
     let shaped_idx: u32 = NO_SHAPED_PATTERN
     let has_custom_ing: bool = false
     let need_payload: bool = rkind == .Custom
+    let payload_extra: std.bytes.Bytes = std.bytes.Bytes.new()
 
-    match rkind {
-        .CraftingShaped => {
-            let pat_opt: Option<std.json.Cursor> = try { root.opt_field("pattern")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-            let key_opt: Option<std.json.Cursor> = try { root.opt_field("key")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-            let pat_cur: std.json.Cursor = match pat_opt {
-                .Some(v) => v,
-                .None => {
-                    warnings.push(dp_concat("shaped recipe missing pattern: ", recipe_id))
-                    return false
-                },
+    let rs_upg_kind: u8 = rc_rs2_storage_upgrade_kind(ty_norm)
+    let handled_rs2: bool = false
+    if rc_is_rs2_recoloring(ty_norm) {
+        handled_rs2 = true
+        rkind = .CraftingShapeless
+        need_payload = true
+        let sidx: u8 = 0u8
+        let ing_opt: Option<std.json.Cursor> = match (try { root.opt_field("ingredient")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) {
+            .Some(v) => .Some(v),
+            .None => try { root.opt_field("input")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None },
+        }
+        if ing_opt is .Some(ic) {
+            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ic, sidx, 0u8)
+            if res.1 { has_custom_ing = true }
+            if res.0 { sidx += 1u8 }
+        }
+        if (try { root.opt_field("dye")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(dc) {
+            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, dc, sidx, 0u8)
+            if res.1 { has_custom_ing = true }
+            if res.0 { sidx += 1u8 }
+        }
+        if sidx == 0u8 {
+            warnings.push(dp_concat("rs2 recoloring recipe missing ingredients: ", recipe_id))
+            return false
+        }
+        if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+            let _ = rc_parse_output_one(rc, mut c.outputs)
+        }
+    } else if rs_upg_kind != 0u8 {
+        handled_rs2 = true
+        rkind = .CraftingShapeless
+        need_payload = true
+        let is_fluid: bool = rs_upg_kind == 3u8 || rs_upg_kind == 4u8
+        let tier_idx: u64 = 0u64
+        if rs_upg_kind <= 4u8 {
+            if (try { root.opt_str("to")? } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(to_s) {
+                tier_idx = rc_rs2_storage_tier_index(is_fluid, to_s)
             }
-            let key_cur: std.json.Cursor = match key_opt {
-                .Some(v) => v,
-                .None => {
-                    warnings.push(dp_concat("shaped recipe missing key: ", recipe_id))
-                    return false
-                },
+        }
+        let sidx: u8 = 0u8
+        if (try { root.opt_field("sources")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(sc) {
+            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, sc, sidx, 0u8)
+            if res.1 { has_custom_ing = true }
+            if res.0 { sidx += 1u8 }
+        } else if rs_upg_kind <= 4u8 && tier_idx > 0u64 {
+            let suffix: str = rc_rs2_storage_container_suffix(rs_upg_kind)
+            let aoff: u32 = c.atoms.len().to_u32()
+            let ti: u64 = 0u64
+            while ti < tier_idx {
+                let src_id: str = rc_rs2_tier_suffix_id(rc_rs2_storage_tier_name(is_fluid, ti), suffix)
+                rc_push_item_atom(mut c.atoms, src_id, 0u8)
+                ti += 1u64
             }
-            let pk: std.json.Kind = try { pat_cur.kind()? } catch { std.json.Bad { .. } => return false }
-            let kk: std.json.Kind = try { key_cur.kind()? } catch { std.json.Bad { .. } => return false }
-            if !(pk is .Array) || !(kk is .Object) {
-                warnings.push(dp_concat("shaped recipe invalid pattern/key: ", recipe_id))
+            c.slots.push(RecipeIngredientSlot {
+                atom_off: aoff,
+                atom_len: tier_idx.to_u16(),
+                slot_index: sidx,
+                flags: 0u8,
+            })
+            sidx += 1u8
+        }
+        if (try { root.opt_field("part")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(pc) {
+            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, pc, sidx, 0u8)
+            if res.1 { has_custom_ing = true }
+            if res.0 { sidx += 1u8 }
+        } else if rs_upg_kind <= 4u8 && tier_idx > 0u64 {
+            let part_suffix: str = if is_fluid { "_fluid_storage_part" } else { "_storage_part" }
+            let part_id: str = rc_rs2_tier_suffix_id(rc_rs2_storage_tier_name(is_fluid, tier_idx), part_suffix)
+            rc_push_single_item_slot(mut c.slots, mut c.atoms, part_id, sidx, 0u8)
+            sidx += 1u8
+        }
+        if sidx == 0u8 {
+            warnings.push(dp_concat("rs2 storage upgrade missing sources or target tier: ", recipe_id))
+            return false
+        }
+        if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+            let _ = rc_parse_output_one(rc, mut c.outputs)
+        } else if rs_upg_kind <= 4u8 && tier_idx > 0u64 {
+            let suffix: str = rc_rs2_storage_container_suffix(rs_upg_kind)
+            let out_id: str = rc_rs2_tier_suffix_id(rc_rs2_storage_tier_name(is_fluid, tier_idx), suffix)
+            rc_push_item_output(mut c.outputs, out_id)
+        }
+        let has_tu: bool = (try { root.opt_field("transfer_uuid")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }).is_some()
+        let has_opr: bool = (try { root.opt_field("old_part_remainder")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }).is_some()
+        if !has_tu {
+            payload_extra.push_str("\"transfer_uuid\":true")
+        }
+        if !has_opr {
+            if payload_extra.len() > 0u64 {
+                payload_extra.push_byte(',')
+            }
+            payload_extra.push_str("\"old_part_remainder\":true")
+        }
+    } else if rc_is_rs2_enchanted_book_upgrade(ty_norm) {
+        handled_rs2 = true
+        rkind = .CraftingShaped
+        need_payload = true
+        has_custom_ing = true
+        let has_pat: bool = (try { root.opt_field("pattern")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }).is_some()
+        let has_key: bool = (try { root.opt_field("key")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }).is_some()
+        if has_pat && has_key {
+            let atom_start: u64 = c.atoms.len()
+            let .Some(idx) = rc_compile_shaped_grid(
+                root,
+                recipe_id,
+                in_off,
+                mut c.slots,
+                mut c.atoms,
+                mut c.shaped,
+                mut has_custom_ing,
+                mut need_payload,
+                mut warnings,
+            ) else {
                 return false
             }
-
-            // Collect 1..=3 rows of 1..=3 bytes into a raw 3x3 grid.
-            let grid: [u8; 9] = [' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ']
-            let raw_rows: u64 = 0u64
-            let pit: std.json.Cursor = pat_cur
-            loop {
-                let el_opt: Option<std.json.Cursor> = try { pit.next_elem()? } catch { std.json.Bad { .. } => return false }
-                match el_opt {
-                    .None => break,
-                    .Some(el) => {
-                        if raw_rows >= 3u64 {
-                            warnings.push(dp_concat("shaped recipe pattern taller than 3: ", recipe_id))
-                            return false
-                        }
-                        let ek: std.json.Kind = try { el.kind()? } catch { std.json.Bad { .. } => return false }
-                        if !(ek is .Str) {
-                            warnings.push(dp_concat("shaped recipe pattern row not string: ", recipe_id))
-                            return false
-                        }
-                        let rs: str = try { el.as_str()? } catch { std.json.Bad { .. } => return false }
-                        let rb: [u8] = rs
-                        if rb.len() > 3u64 {
-                            warnings.push(dp_concat("shaped recipe pattern wider than 3: ", recipe_id))
-                            return false
-                        }
-                        let ci: u64 = 0u64
-                        while ci < rb.len() {
-                            grid[raw_rows * 3u64 + ci] = rb[ci]
-                            ci += 1u64
-                        }
-                        raw_rows += 1u64
-                    },
+            shaped_idx = idx
+            let book_h: u64 = id_hash("minecraft:enchanted_book")
+            let ai: u64 = atom_start
+            while ai < c.atoms.len() {
+                if c.atoms[ai].kind == RC_ATOM_ITEM && c.atoms[ai].id_hash == book_h {
+                    c.atoms[ai].flags = c.atoms[ai].flags | ATOM_FLAG_HAS_EXTRA
                 }
+                ai += 1u64
             }
-
-            // Compute trimmed bounding box of non-space symbols.
-            let min_r: u64 = 3u64
-            let max_r: u64 = 0u64
-            let min_c: u64 = 3u64
-            let max_c: u64 = 0u64
-            let r: u64 = 0u64
-            while r < raw_rows {
-                let col: u64 = 0u64
-                while col < 3u64 {
-                    if grid[r * 3u64 + col] != ' ' {
-                        if r < min_r { min_r = r }
-                        if r > max_r { max_r = r }
-                        if col < min_c { min_c = col }
-                        if col > max_c { max_c = col }
-                    }
-                    col += 1u64
-                }
-                r += 1u64
-            }
-            if min_r > max_r || min_c > max_c {
-                warnings.push(dp_concat("shaped recipe pattern is empty: ", recipe_id))
-                return false
-            }
-            let gw: u64 = max_c - min_c + 1u64
-            let gh: u64 = max_r - min_r + 1u64
-
-            // Parse `key` map once (1-byte symbol -> recipe-local slot index).
-            let key_chars: Vec<u8> = Vec.new<u8>()
-            let key_slots: Vec<u32> = Vec.new<u32>()
-            let next_local: u8 = 0u8
-            let kit: std.json.Cursor = key_cur
-            loop {
-                let kf_opt: Option<std.json.Field> = try { kit.next_field()? } catch { std.json.Bad { .. } => return false }
-                match kf_opt {
-                    .None => break,
-                    .Some(kf) => {
-                        let ks: str = try { kf.key_str()? } catch { std.json.Bad { .. } => return false }
-                        let kb: [u8] = ks
-                        if kb.len() == 1u64 && kb[0u64] != ' ' {
-                            let sym: u8 = kb[0u64]
-                            let existing_pos: Option<u64> = .None
-                            let ei: u64 = 0u64
-                            while ei < key_chars.len() {
-                                if key_chars[ei] == sym {
-                                    existing_pos = .Some(ei)
-                                    break
-                                }
-                                ei += 1u64
-                            }
-                            match existing_pos {
-                                .Some(ep) => {
-                                    let prev_local: u32 = key_slots[ep]
-                                    let aoff: u64 = c.atoms.len()
-                                    let hc: bool = rc_parse_ingredient(kf.value, 0u64, 1u32, mut c.atoms)
-                                    if hc { has_custom_ing = true; need_payload = true }
-                                    let alen: u64 = c.atoms.len() - aoff
-                                    if alen > 0u64 {
-                                        c.slots[in_off.to_u64() + prev_local.to_u64()] = RecipeIngredientSlot {
-                                            atom_off: aoff.to_u32(),
-                                            atom_len: if alen > 65535u64 { 65535u16 } else { alen.to_u16() },
-                                            slot_index: prev_local.to_u8(),
-                                            flags: 0u8,
-                                        }
-                                    }
-                                },
-                                .None => {
-                                    if next_local < 254u8 {
-                                        let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, kf.value, next_local, 0u8)
-                                        if res.1 { has_custom_ing = true; need_payload = true }
-                                        if res.0 {
-                                            key_chars.push(sym)
-                                            key_slots.push(next_local.to_u32())
-                                            next_local += 1u8
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                    },
-                }
-            }
-
-            let pat_slots: [u32; 9] = [
-                SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT,
-                SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT,
-                SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT, SHAPED_EMPTY_SLOT,
-            ]
-            r = 0u64
-            while r < gh {
-                let col: u64 = 0u64
-                while col < gw {
-                    let ch: u8 = grid[(min_r + r) * 3u64 + (min_c + col)]
-                    if ch != ' ' {
-                        let found_slot: u32 = SHAPED_EMPTY_SLOT
-                        let ki: u64 = 0u64
-                        while ki < key_chars.len() {
-                            if key_chars[ki] == ch {
-                                found_slot = key_slots[ki]
-                            }
-                            ki += 1u64
-                        }
-                        if found_slot == SHAPED_EMPTY_SLOT {
-                            warnings.push(dp_concat("shaped recipe undefined pattern symbol in ", recipe_id))
-                            return false
-                        }
-                        pat_slots[r * gw + col] = found_slot
-                    }
-                    col += 1u64
-                }
-                r += 1u64
-            }
+        } else {
+            // RS2 UpgradeWithEnchantedBookRecipe fixed 3x3 layout: EKE / BUB / EEE.
+            rc_push_single_item_slot(mut c.slots, mut c.atoms, "refinedstorage:quartz_enriched_iron", 0u8, 0u8)
+            rc_push_single_item_slot(mut c.slots, mut c.atoms, "minecraft:enchanted_book", 1u8, ATOM_FLAG_HAS_EXTRA)
+            rc_push_single_item_slot(mut c.slots, mut c.atoms, "minecraft:bookshelf", 2u8, 0u8)
+            rc_push_single_item_slot(mut c.slots, mut c.atoms, "refinedstorage:upgrade", 3u8, 0u8)
             shaped_idx = c.shaped.len().to_u32()
             c.shaped.push(ShapedPattern {
-                grid_w: gw.to_u8(),
-                grid_h: gh.to_u8(),
-                slots: pat_slots,
+                grid_w: 3u8,
+                grid_h: 3u8,
+                slots: [0u32, 1u32, 0u32, 2u32, 3u32, 2u32, 0u32, 0u32, 0u32],
             })
+        }
+        if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+            let _ = rc_parse_output_one(rc, mut c.outputs)
+        }
+        let has_lvl: bool = (try { root.opt_field("level")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }).is_some()
+        if !has_lvl {
+            payload_extra.push_str("\"level\":1")
+        }
+    }
+
+    if !handled_rs2 {
+    match rkind {
+        .CraftingShaped => {
+            let .Some(idx) = rc_compile_shaped_grid(
+                root,
+                recipe_id,
+                in_off,
+                mut c.slots,
+                mut c.atoms,
+                mut c.shaped,
+                mut has_custom_ing,
+                mut need_payload,
+                mut warnings,
+            ) else {
+                return false
+            }
+            shaped_idx = idx
             if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
                 if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
             }
@@ -1940,6 +2278,7 @@ pub fn RecipeCompiler.add_json(
             c.custom_n += 1u32
         },
     }
+    }
 
     let in_len: u64 = c.slots.len() - in_off.to_u64()
     let out_len: u64 = c.outputs.len() - out_off.to_u64()
@@ -1951,7 +2290,7 @@ pub fn RecipeCompiler.add_json(
     if has_custom_ing { rflags = rflags | REC_FLAG_HAS_CUSTOM_ING }
     if need_payload {
         let pstart: u64 = c.payload.len()
-        if dp_emit_minified(root, 0u64, mut c.payload) {
+        if rc_emit_payload(root, payload_extra.view_of(), mut c.payload) {
             let plen: u64 = c.payload.len() - pstart
             if plen > 0u64 && pstart <= 0xFFFFFFFFu64 && plen <= 0xFFFFFFFFu64 {
                 payload_off = pstart.to_u32()

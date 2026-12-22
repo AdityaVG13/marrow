@@ -1078,3 +1078,110 @@ test "attach_compiled_pack_sections preserves existing MCNT in slot 10" {
     assert datapack.verify_mmdl(pack.section_slice(pv, pack.SECT_MODELS_PACK))
     assert datapack.verify_mloc2(pack.section_slice(pv, pack.SECT_LOCALIZATION))
 }
+
+test "policy allows obj.mek and classifies gui render icon png as TexturePng" {
+    let mek_p: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/mekanism/import.bcfg") })
+    assert is_path_allowed(.Mekanism, "assets/mekanism/models/block/transmitter_large.obj.mek")
+    assert is_path_allowed(.Mekanism, "assets/mekanism/models/block/transmitter_small.obj.mek")
+    assert is_path_allowed(.Mekanism, "assets/mekanism/models/block/TRANSMITTER_LARGE.OBJ.MEK")
+    assert policy_allows_path(mek_p, "assets/mekanism/models/block/transmitter_large.obj.mek")
+    assert policy_allows_path(mek_p, "assets/mekanism/models/block/transmitter_small.obj.mek")
+    assert !policy_allows_path(mek_p, "assets/mekanism/models/custom.mek")
+
+    let p: ImportPolicy = unwrap_policy("mod_id = demo\nlicense = MIT\nallowed_asset_ns = demo\nallowed_data_ns = demo\ninclude_c_tags = false\nnormalize_recipes_26 = false\nsynthesize_26_items = false\n")
+    let px: Vec<u8> = make_solid_png(4u32, 4u32, 40u8, 120u8, 200u8, 255u8)
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("assets/demo/gui/panel.png", px.view_of(), false)?
+    w.add_file("assets/demo/render/beam.png", px.view_of(), false)?
+    w.add_file("assets/demo/icon.png", px.view_of(), false)?
+    w.add_file("assets/demo/models/block/transmitter_large.obj.mek", "v 0 0 0\n", false)?
+    let out: ImportOutput = compile_archive_with_policy(p, "1.21.1", w.finish().view_of(), 64u32, 16u32, 65536u64)?
+    let raw: [u8] = out.clot_bytes.view_of()
+    verify_clot_ok(raw)
+    assert_report_reconciles(out.report)
+    assert out.report.included_textures == 3u32
+    assert out.report.included_models == 1u32
+    assert out.report.included_other == 0u32
+    assert out.report.failed_pngs == 0u32
+    assert pack.lookup_asset(raw, "assets/demo/models/block/transmitter_large.obj.mek").is_some()
+}
+
+test "extra_loaded_mods compiles cross-mod recipes and multi dup warnings include arch index" {
+    let lio_p: ImportPolicy = unwrap_policy("mod_id = laserio\nlicense = MIT\nallowed_asset_ns = laserio\nallowed_data_ns = laserio\ninclude_c_tags = false\nnormalize_recipes_26 = true\nsynthesize_26_items = false\n")
+    let card_chem: str = "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"mekanism\"}],\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"laserio:card_chemical\"}}"
+    let wl: zip.ZipWriter = zip.ZipWriter.new()
+    wl.add_file("data/laserio/recipe/card_chemical.json", card_chem, false)?
+    let lz: Vec<u8> = wl.finish()
+
+    let opts: ImportCompileOptions = ImportCompileOptions.compiled(false)
+    let without_mods: ImportOutput = compile_archive_with_policy_options(lio_p, "1.21.1", lz.view_of(), 64u32, 16u32, 65536u64, opts)?
+    assert datapack.mrcp2_recipe_count(pack.section_slice(without_mods.clot_bytes.view_of(), pack.SECT_RECIPE_GRAPH)) == 0u32
+
+    let all5: [str; 7] = ["minecraft", "laserio", "jei", "refinedstorage", "enderio", "mekanism", "mekanismgenerators"]
+    let with_mods: ImportOutput = compile_archive_with_policy_and_loaded_mods(
+        lio_p,
+        "1.21.1",
+        lz.view_of(),
+        64u32,
+        16u32,
+        65536u64,
+        opts,
+        all5[0u64..7u64],
+    )?
+    let s11: [u8] = pack.section_slice(with_mods.clot_bytes.view_of(), pack.SECT_RECIPE_GRAPH)
+    assert datapack.verify_mrcp2(s11)
+    assert datapack.mrcp2_find_recipe(s11, datapack.id_hash("laserio:card_chemical")).is_some()
+
+    // Multi-archive merge includes archive indices in duplicate warnings and honors extra_loaded_mods.
+    let eio_p: ImportPolicy = unwrap_policy("mod_id = enderio\nlicense = CC0-1.0\nallowed_asset_ns = enderio\nallowed_data_ns = enderio\ninclude_c_tags = false\nnormalize_recipes_26 = true\nsynthesize_26_items = false\n")
+    let cond_mek: str = "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"mekanism\"}],\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"enderio:chemical_conduit\"}}"
+    let cond_rs: str = "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"refinedstorage\"}],\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"enderio:rs_conduit\"}}"
+    let w0: zip.ZipWriter = zip.ZipWriter.new()
+    w0.add_file("assets/enderio/lang/en_us.json", "{\"a\":\"1\"}", false)?
+    w0.add_file("assets/enderio/models/block/shared.json", "{\"parent\":\"minecraft:block/cube_all\"}", false)?
+    w0.add_file("data/enderio/recipe/chemical_conduit.json", cond_mek, false)?
+    let w1: zip.ZipWriter = zip.ZipWriter.new()
+    w1.add_file("assets/enderio/lang/en_us.json", "{\"b\":\"2\"}", false)?
+    w1.add_file("assets/enderio/models/block/shared.json", "{\"parent\":\"minecraft:block/cube\"}", false)?
+    w1.add_file("data/enderio/recipe/rs_conduit.json", cond_rs, false)?
+
+    let pair: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    pair.push(w0.finish())
+    pair.push(w1.finish())
+    let mout: ImportOutput = import_multi_jars_with_policy_and_loaded_mods(
+        eio_p,
+        "1.21.1",
+        pair.view_of(),
+        64u32,
+        32u32,
+        65536u64,
+        opts,
+        all5[0u64..7u64],
+    )?
+    assert_report_reconciles(mout.report)
+    assert has_warning_containing(mout.report.warnings.view_of(), "duplicate (arch#0 vs arch#1): assets/enderio/lang/en_us.json")
+    assert has_warning_containing(mout.report.warnings.view_of(), "duplicate (arch#1 vs arch#0): assets/enderio/models/block/shared.json")
+    let ms11: [u8] = pack.section_slice(mout.clot_bytes.view_of(), pack.SECT_RECIPE_GRAPH)
+    assert datapack.mrcp2_find_recipe(ms11, datapack.id_hash("enderio:chemical_conduit")).is_some()
+    assert datapack.mrcp2_find_recipe(ms11, datapack.id_hash("enderio:rs_conduit")).is_some()
+
+    // `compile_clot_vfs_sections_with_loaded_mods` also respects extra_loaded_mods.
+    let base: ImportOutput = compile_archive_with_policy(lio_p, "1.21.1", lz.view_of(), 64u32, 16u32, 65536u64)?
+    let vw: Vec<str> = Vec.new<str>()
+    let secs: CompiledPackSections = match compile_clot_vfs_sections_with_loaded_mods(
+        base.clot_bytes.view_of(),
+        "laserio",
+        "1.21.1",
+        opts,
+        all5[0u64..7u64],
+        mut vw,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            return
+        },
+    }
+    assert secs.recipe_count == 1u32
+}
