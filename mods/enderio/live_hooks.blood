@@ -89,6 +89,7 @@ pub fn eio_ensure_recipes(mut st: EnderIoModState) -> u32 {
         st.recipes = build_enderio_core_recipes()
         register_enderio_soul_binder_xp_costs(mut st.world.machines)
     }
+    eio_seed_known_item_hashes(mut st.raw_item_hashes)
     st.recipes.recipes.len().to_u32()
 }
 
@@ -2847,22 +2848,26 @@ pub fn eio_handle_block_interact(
     st.selected_block_pos = pos
 
     if sid == EIO_SCREEN_ALLOY_SMELTER {
-        let _: u32 = eio_ensure_recipes(mut st)
-        if eio_machine_index_at(st, dim, x, y, z) is .Some(idx) {
-            st.selected_index = idx
+        let .Some(idx) = eio_machine_index_at(st, dim, x, y, z) else {
+            return EioInteractOutcome.none()
         }
+        let _: u32 = eio_ensure_recipes(mut st)
+        st.selected_index = idx
         open_screen(mut st, .AlloySmelter)
     } else if sid == EIO_SCREEN_SAG_MILL {
-        let _: u32 = eio_ensure_recipes(mut st)
-        if eio_machine_index_at(st, dim, x, y, z) is .Some(idx) {
-            st.selected_index = idx
+        let .Some(idx) = eio_machine_index_at(st, dim, x, y, z) else {
+            return EioInteractOutcome.none()
         }
+        let _: u32 = eio_ensure_recipes(mut st)
+        st.selected_index = idx
         open_screen(mut st, .SagMill)
     } else if sid == EIO_SCREEN_XP_OBELISK {
         if eio_machine_index_at(st, dim, x, y, z) is .Some(idx) {
             st.selected_index = idx
         } else if elh_find_obelisk(st, dim, x, y, z) is .Some(oi) {
             st.selected_index = oi
+        } else {
+            return EioInteractOutcome.none()
         }
         open_screen(mut st, .XpObelisk)
     } else if sid == EIO_SCREEN_CONDUIT {
@@ -2911,9 +2916,10 @@ pub fn eio_handle_block_interact(
         {
             let _: u32 = eio_ensure_recipes(mut st)
         }
-        if eio_machine_index_at(st, dim, x, y, z) is .Some(idx) {
-            st.selected_index = idx
+        let .Some(idx) = eio_machine_index_at(st, dim, x, y, z) else {
+            return EioInteractOutcome.none()
         }
+        st.selected_index = idx
         close_screen(mut st)
     } else {
         return EioInteractOutcome.none()
@@ -3648,20 +3654,12 @@ pub fn eio_can_reach_block(
     storage.is_within_reach(px, py, pz, bx, by, bz)
 }
 
-priv fn elh_rstack_to_slot(stk: resource.ResourceStack, max_stack: i32) -> storage.SlotStack {
-    if resource.stack_is_empty(stk) {
-        return storage.SlotStack.empty()
-    }
-    let cnt: i32 = if stk.amount > max_stack.to_i64() { max_stack } else { stk.amount.to_i32() }
-    storage.SlotStack.new(stk.key.bits, cnt, max_stack, 0u32)
+priv fn elh_rstack_to_slot(raw_hashes: Map<u64, u64>, stk: resource.ResourceStack, max_stack: i32) -> storage.SlotStack {
+    eio_rstack_to_slot_norm(raw_hashes, stk, max_stack)
 }
 
-priv fn elh_slot_to_rstack(stk: storage.SlotStack) -> resource.ResourceStack {
-    if storage.SlotStack.is_empty(stk) {
-        resource.stack_empty()
-    } else {
-        resource.stack_new(resource.key_from_bits(stk.item_hash), stk.count.to_i64())
-    }
+priv fn elh_slot_to_rstack(mut raw_hashes: Map<u64, u64>, stk: storage.SlotStack) -> resource.ResourceStack {
+    eio_slot_to_rstack_norm(mut raw_hashes, stk)
 }
 
 priv fn elh_set_slot_if_diff(mut sess: storage.ContainerSession, slot_id: u16, stk: storage.SlotStack) {
@@ -3851,10 +3849,10 @@ priv fn elh_ext_pull_from_state(
                 host.fluid_tank.io_config = st.world.machines.io_config[idx]
                 host.fluid_tank.redstone = st.world.machines.redstone_mode[idx]
                 if sync_slots && sess.defs.len() >= FT_TOTAL_SLOTS.to_u64() {
-                    elh_set_slot_if_diff(mut sess, FT_SLOT_FILL_IN, elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, 0u64), 64i32))
-                    elh_set_slot_if_diff(mut sess, FT_SLOT_FILL_OUT, elh_rstack_to_slot(MachinePool.get_output(st.world.machines, idx, 0u64), 64i32))
-                    elh_set_slot_if_diff(mut sess, FT_SLOT_DRAIN_IN, elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, 1u64), 64i32))
-                    elh_set_slot_if_diff(mut sess, FT_SLOT_DRAIN_OUT, elh_rstack_to_slot(MachinePool.get_output(st.world.machines, idx, 1u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, FT_SLOT_FILL_IN, elh_rstack_to_slot(st.raw_item_hashes, MachinePool.get_input(st.world.machines, idx, 0u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, FT_SLOT_FILL_OUT, elh_rstack_to_slot(st.raw_item_hashes, MachinePool.get_output(st.world.machines, idx, 0u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, FT_SLOT_DRAIN_IN, elh_rstack_to_slot(st.raw_item_hashes, MachinePool.get_input(st.world.machines, idx, 1u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, FT_SLOT_DRAIN_OUT, elh_rstack_to_slot(st.raw_item_hashes, MachinePool.get_output(st.world.machines, idx, 1u64), 64i32))
                 }
             }
         },
@@ -3865,7 +3863,7 @@ priv fn elh_ext_pull_from_state(
                 if sync_slots && sess.defs.len() >= VACUUM_CHEST_TOTAL_SLOTS.to_u64() {
                     let s: u64 = 0u64
                     while s < MACHINE_IN_STRIDE {
-                        elh_set_slot_if_diff(mut sess, s.to_u16(), elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, s), 64i32))
+                        elh_set_slot_if_diff(mut sess, s.to_u16(), elh_rstack_to_slot(st.raw_item_hashes, MachinePool.get_input(st.world.machines, idx, s), 64i32))
                         s += 1u64
                     }
                     let pos: u64 = graph.pack_pos(x, y, z)
@@ -3875,7 +3873,7 @@ priv fn elh_ext_pull_from_state(
                             elh_set_slot_if_diff(
                                 mut sess,
                                 (MACHINE_IN_STRIDE + o).to_u16(),
-                                elh_rstack_to_slot(resource.Inventory.get(host.vacuum_storage[ei].overflow, o), 64i32),
+                                elh_rstack_to_slot(st.raw_item_hashes, resource.Inventory.get(host.vacuum_storage[ei].overflow, o), 64i32),
                             )
                             o += 1u64
                         }
@@ -3924,11 +3922,11 @@ priv fn elh_ext_pull_from_state(
                         elh_set_slot_if_diff(
                             mut sess,
                             CRAFTER_SLOT_INPUT_START + s.to_u16(),
-                            elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, s), 64i32),
+                            elh_rstack_to_slot(st.raw_item_hashes, MachinePool.get_input(st.world.machines, idx, s), 64i32),
                         )
                         s += 1u64
                     }
-                    elh_set_slot_if_diff(mut sess, CRAFTER_SLOT_OUTPUT, elh_rstack_to_slot(MachinePool.get_output(st.world.machines, idx, 0u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, CRAFTER_SLOT_OUTPUT, elh_rstack_to_slot(st.raw_item_hashes, MachinePool.get_output(st.world.machines, idx, 0u64), 64i32))
                     let pos: u64 = graph.pack_pos(x, y, z)
                     if elh_find_crafter_pattern(host.crafter_patterns.view_of(), dim, pos) is .Some(pi) {
                         let g: u64 = 0u64
@@ -3967,9 +3965,9 @@ priv fn elh_ext_pull_from_state(
                 host.painting_machine.io_config = st.world.machines.io_config[idx]
                 host.painting_machine.redstone = st.world.machines.redstone_mode[idx]
                 if sync_slots && sess.defs.len() >= PM_TOTAL_SLOTS.to_u64() {
-                    elh_set_slot_if_diff(mut sess, PM_SLOT_PAINT_SOURCE, elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, 0u64), 64i32))
-                    elh_set_slot_if_diff(mut sess, PM_SLOT_TARGET, elh_rstack_to_slot(MachinePool.get_input(st.world.machines, idx, 1u64), 64i32))
-                    elh_set_slot_if_diff(mut sess, PM_SLOT_OUTPUT, elh_rstack_to_slot(MachinePool.get_output(st.world.machines, idx, 0u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, PM_SLOT_PAINT_SOURCE, elh_rstack_to_slot(st.raw_item_hashes, MachinePool.get_input(st.world.machines, idx, 0u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, PM_SLOT_TARGET, elh_rstack_to_slot(st.raw_item_hashes, MachinePool.get_input(st.world.machines, idx, 1u64), 64i32))
+                    elh_set_slot_if_diff(mut sess, PM_SLOT_OUTPUT, elh_rstack_to_slot(st.raw_item_hashes, MachinePool.get_output(st.world.machines, idx, 0u64), 64i32))
                 }
             }
         },
@@ -3982,9 +3980,9 @@ priv fn elh_ext_pull_from_state(
                     let s: u64 = 0u64
                     while s < IMPULSE_HOPPER_SLOTS {
                         let su: u16 = s.to_u16()
-                        elh_set_slot_if_diff(mut sess, IH_SLOT_INPUT_START + su, elh_rstack_to_slot(resource.Inventory.get(st.obelisks.hoppers[hi].input, s), 64i32))
-                        elh_set_slot_if_diff(mut sess, IH_SLOT_GHOST_START + su, elh_rstack_to_slot(st.obelisks.hoppers[hi].ghost[s], 64i32))
-                        elh_set_slot_if_diff(mut sess, IH_SLOT_OUTPUT_START + su, elh_rstack_to_slot(resource.Inventory.get(st.obelisks.hoppers[hi].output, s), 64i32))
+                        elh_set_slot_if_diff(mut sess, IH_SLOT_INPUT_START + su, elh_rstack_to_slot(st.raw_item_hashes, resource.Inventory.get(st.obelisks.hoppers[hi].input, s), 64i32))
+                        elh_set_slot_if_diff(mut sess, IH_SLOT_GHOST_START + su, elh_rstack_to_slot(st.raw_item_hashes, st.obelisks.hoppers[hi].ghost[s], 64i32))
+                        elh_set_slot_if_diff(mut sess, IH_SLOT_OUTPUT_START + su, elh_rstack_to_slot(st.raw_item_hashes, resource.Inventory.get(st.obelisks.hoppers[hi].output, s), 64i32))
                         s += 1u64
                     }
                     impulse_hopper_refresh_masks(mut host.impulse_hopper, sess)
@@ -4028,10 +4026,14 @@ priv fn elh_ext_push_to_state(
                 if sync_slots && sess.defs.len() >= FT_TOTAL_SLOTS.to_u64() {
                     let in_base: u64 = idx * MACHINE_IN_STRIDE
                     let out_base: u64 = idx * MACHINE_OUT_STRIDE
-                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 0u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, FT_SLOT_FILL_IN)))
-                    resource.Inventory.set(mut st.world.machines.out_inv, out_base + 0u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, FT_SLOT_FILL_OUT)))
-                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 1u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, FT_SLOT_DRAIN_IN)))
-                    resource.Inventory.set(mut st.world.machines.out_inv, out_base + 1u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, FT_SLOT_DRAIN_OUT)))
+                    let r0: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, FT_SLOT_FILL_IN))
+                    let r1: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, FT_SLOT_FILL_OUT))
+                    let r2: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, FT_SLOT_DRAIN_IN))
+                    let r3: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, FT_SLOT_DRAIN_OUT))
+                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 0u64, r0)
+                    resource.Inventory.set(mut st.world.machines.out_inv, out_base + 0u64, r1)
+                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 1u64, r2)
+                    resource.Inventory.set(mut st.world.machines.out_inv, out_base + 1u64, r3)
                 }
                 elh_mirror_io_to_world_ports(mut st, dim, x, y, z, host.fluid_tank.io_config, resource.kind_mask_bit(.Fluid))
             }
@@ -4044,11 +4046,8 @@ priv fn elh_ext_push_to_state(
                     let in_base: u64 = idx * MACHINE_IN_STRIDE
                     let s: u64 = 0u64
                     while s < MACHINE_IN_STRIDE {
-                        resource.Inventory.set(
-                            mut st.world.machines.in_inv,
-                            in_base + s,
-                            elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, s.to_u16())),
-                        )
+                        let rs: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, s.to_u16()))
+                        resource.Inventory.set(mut st.world.machines.in_inv, in_base + s, rs)
                         s += 1u64
                     }
                 }
@@ -4075,18 +4074,12 @@ priv fn elh_ext_push_to_state(
                     let in_base: u64 = idx * MACHINE_IN_STRIDE
                     let s: u64 = 0u64
                     while s < 9u64 {
-                        resource.Inventory.set(
-                            mut st.world.machines.in_inv,
-                            in_base + s,
-                            elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, CRAFTER_SLOT_INPUT_START + s.to_u16())),
-                        )
+                        let rs: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, CRAFTER_SLOT_INPUT_START + s.to_u16()))
+                        resource.Inventory.set(mut st.world.machines.in_inv, in_base + s, rs)
                         s += 1u64
                     }
-                    resource.Inventory.set(
-                        mut st.world.machines.out_inv,
-                        idx * MACHINE_OUT_STRIDE,
-                        elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, CRAFTER_SLOT_OUTPUT)),
-                    )
+                    let ros: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, CRAFTER_SLOT_OUTPUT))
+                    resource.Inventory.set(mut st.world.machines.out_inv, idx * MACHINE_OUT_STRIDE, ros)
                 }
                 elh_mirror_io_to_world_ports(mut st, dim, x, y, z, host.crafter.io_config, resource.kind_mask_bit(.Item) | resource.kind_mask_bit(.Energy))
             }
@@ -4097,9 +4090,12 @@ priv fn elh_ext_push_to_state(
                 MachinePool.set_redstone_mode(mut st.world.machines, idx, host.painting_machine.redstone)
                 if sync_slots && sess.defs.len() >= PM_TOTAL_SLOTS.to_u64() {
                     let in_base: u64 = idx * MACHINE_IN_STRIDE
-                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 0u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, PM_SLOT_PAINT_SOURCE)))
-                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 1u64, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, PM_SLOT_TARGET)))
-                    resource.Inventory.set(mut st.world.machines.out_inv, idx * MACHINE_OUT_STRIDE, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, PM_SLOT_OUTPUT)))
+                    let r0: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, PM_SLOT_PAINT_SOURCE))
+                    let r1: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, PM_SLOT_TARGET))
+                    let r2: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, PM_SLOT_OUTPUT))
+                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 0u64, r0)
+                    resource.Inventory.set(mut st.world.machines.in_inv, in_base + 1u64, r1)
+                    resource.Inventory.set(mut st.world.machines.out_inv, idx * MACHINE_OUT_STRIDE, r2)
                 }
                 elh_mirror_io_to_world_ports(mut st, dim, x, y, z, host.painting_machine.io_config, resource.kind_mask_bit(.Item) | resource.kind_mask_bit(.Energy))
             }
@@ -4111,9 +4107,12 @@ priv fn elh_ext_push_to_state(
                     let s: u64 = 0u64
                     while s < IMPULSE_HOPPER_SLOTS {
                         let su: u16 = s.to_u16()
-                        resource.Inventory.set(mut st.obelisks.hoppers[hi].input, s, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, IH_SLOT_INPUT_START + su)))
-                        st.obelisks.hoppers[hi].ghost[s] = elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, IH_SLOT_GHOST_START + su))
-                        resource.Inventory.set(mut st.obelisks.hoppers[hi].output, s, elh_slot_to_rstack(storage.ContainerSession.get_slot(sess, IH_SLOT_OUTPUT_START + su)))
+                        let ri: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, IH_SLOT_INPUT_START + su))
+                        let rg: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, IH_SLOT_GHOST_START + su))
+                        let ro: resource.ResourceStack = elh_slot_to_rstack(mut st.raw_item_hashes, storage.ContainerSession.get_slot(sess, IH_SLOT_OUTPUT_START + su))
+                        resource.Inventory.set(mut st.obelisks.hoppers[hi].input, s, ri)
+                        st.obelisks.hoppers[hi].ghost[s] = rg
+                        resource.Inventory.set(mut st.obelisks.hoppers[hi].output, s, ro)
                         s += 1u64
                     }
                 }
@@ -4569,7 +4568,7 @@ pub fn eio_live_apply_click(
                 host.base.container,
                 true,
             )
-            elh_ext_sync_host_buffers(mut host, kind)
+            elh_ext_sync_host_buffers(mut host, mut st.raw_item_hashes, kind)
         }
         r
     } else {
@@ -4985,7 +4984,7 @@ priv fn elh_find_crafter_pattern(entries: [EioCrafterPatternEntry], dim: i32, pa
     .None
 }
 
-priv fn elh_ext_sync_host_buffers(mut host: EioLiveScreenHost, kind: EioExtScreenKind) {
+priv fn elh_ext_sync_host_buffers(mut host: EioLiveScreenHost, mut raw_hashes: Map<u64, u64>, kind: EioExtScreenKind) {
     let dim: i32 = host.base.container.dim
     let pos: u64 = graph.pack_pos(host.base.container.bx, host.base.container.by, host.base.container.bz)
     if kind == .VacuumChest && host.base.container.defs.len() >= VACUUM_CHEST_TOTAL_SLOTS.to_u64() {
@@ -4996,7 +4995,8 @@ priv fn elh_ext_sync_host_buffers(mut host: EioLiveScreenHost, kind: EioExtScree
                 host.base.container,
                 (MACHINE_IN_STRIDE + o).to_u16(),
             )
-            resource.Inventory.set(mut host.vacuum_storage[ei].overflow, o, elh_slot_to_rstack(stk))
+            let rs: resource.ResourceStack = elh_slot_to_rstack(mut raw_hashes, stk)
+            resource.Inventory.set(mut host.vacuum_storage[ei].overflow, o, rs)
             o += 1u64
         }
     } else if kind == .Crafter && host.base.container.defs.len() >= CRAFTER_TOTAL_SLOTS.to_u64() {
@@ -5427,7 +5427,7 @@ priv fn elh_sync_active_screen_back(mut host: EioLiveScreenHost, mut st: EnderIo
             host.base.container,
             true,
         )
-        elh_ext_sync_host_buffers(mut host, kind)
+        elh_ext_sync_host_buffers(mut host, mut st.raw_item_hashes, kind)
     }
 }
 
