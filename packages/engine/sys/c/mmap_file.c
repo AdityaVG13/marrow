@@ -381,6 +381,7 @@ void msys_mem_write(uint64_t dst_addr, const uint8_t *src, size_t src_len) {
 }
 
 /* Acquire-ordered atomic 64-bit load from an 8-byte-aligned address.
+ * Uses only read-only loads so it is safe on read-only mapped pages.
  * Fails closed by returning 0 when addr is null, misaligned, or unrepresentable. */
 uint64_t msys_atomic_load_u64_acq(uint64_t addr) {
     if (addr == 0u || (addr & 7u) != 0u || (uint64_t)(uintptr_t)addr != addr) return 0u;
@@ -389,16 +390,15 @@ uint64_t msys_atomic_load_u64_acq(uint64_t addr) {
         (_Atomic uint64_t *)(void *)(uintptr_t)addr,
         memory_order_acquire
     );
-#elif defined(_WIN32)
-#if defined(_WIN64)
-    return (uint64_t)ReadAcquire64((LONG64 const volatile *)(const void *)(uintptr_t)addr);
-#else
-    return (uint64_t)InterlockedCompareExchange64(
-        (LONG64 volatile *)(void *)(uintptr_t)addr, 0, 0
-    );
-#endif
 #elif defined(__GNUC__) || defined(__clang__)
     return __atomic_load_n((const uint64_t *)(const void *)(uintptr_t)addr, __ATOMIC_ACQUIRE);
+#elif defined(_WIN64)
+    return (uint64_t)ReadAcquire64((LONG64 const volatile *)(const void *)(uintptr_t)addr);
+#elif defined(_WIN32)
+    /* Do not fall back to InterlockedCompareExchange64: it issues a write-capable
+     * RMW that faults on read-only mmap pages. Marrow targets 64-bit ABIs
+     * (Windows x86_64, macOS arm64, Linux x86_64). */
+#error "32-bit Windows without <stdatomic.h> or __atomic_load_n lacks a read-only 64-bit acquire load"
 #else
 #error "C11 atomics or platform acquire/release 64-bit intrinsics required"
 #endif

@@ -2703,18 +2703,28 @@ int32_t msys_gl_set_draw_buffer_blend(
     if (!g_gl.ready || !g_gl.GetError || buf_slot >= (uint32_t)MSYS_GL_MAX_DRAW_BUFFERS) {
         return -1;
     }
-    if (!g_gl.BlendFuncSeparatei || !g_gl.Enablei || !g_gl.Disablei) {
+    const int have_all_indexed_write =
+        g_gl.BlendFuncSeparatei && g_gl.Enablei && g_gl.Disablei;
+    const int have_all_indexed_query =
+        g_gl.IsEnabledi && g_gl.GetIntegeri_v;
+    const int have_any_indexed_blend =
+        g_gl.BlendFuncSeparatei || g_gl.Enablei || g_gl.Disablei ||
+        g_gl.IsEnabledi || g_gl.GetIntegeri_v;
+    if (g_state_depth > 0 && g_gl.draw_buffer_count > 1 &&
+        !(have_all_indexed_write && have_all_indexed_query) &&
+        have_any_indexed_blend) {
+        /* Reject partial indexed blend proc subsets inside saved state when
+         * multiple draw buffers exist so scalar fallback cannot clobber other
+         * slots while save/restore tracks only slot 0 (or vice versa). */
+        return -1;
+    }
+    if (!have_all_indexed_write) {
         if (enabled != 0) {
             if (!g_gl.Enable || !g_gl.BlendFuncSeparate) return -1;
         } else {
             if (!g_gl.Disable) return -1;
         }
         if (g_state_depth > 0) {
-            if (g_gl.draw_buffer_count > 1 &&
-                (((g_gl.Enablei || g_gl.Disablei) && !g_gl.IsEnabledi) ||
-                 (enabled != 0 && g_gl.BlendFuncSeparatei && !g_gl.GetIntegeri_v))) {
-                return -1;
-            }
             msys_state_save_slot(MSYS_GLS_BLEND);
             if (enabled != 0) {
                 msys_state_save_slot(MSYS_GLS_BLEND_FUNC);
@@ -2729,7 +2739,7 @@ int32_t msys_gl_set_draw_buffer_blend(
         /* Require indexed queries before mutating one draw buffer inside a
          * saved state block so restore cannot overwrite other slots with
          * draw-buffer 0 state. */
-        if (!g_gl.IsEnabledi || !g_gl.GetIntegeri_v) {
+        if (!have_all_indexed_query) {
             return -1;
         }
         msys_state_save_slot(MSYS_GLS_BLEND);
@@ -2813,22 +2823,24 @@ static void msys_unpack_restore(const MsysUnpackState *u) {
  * or a non-zero binding after unbinding so a NULL texture data pointer can
  * never be interpreted as byte offset 0 of an active unpack PBO. */
 static int msys_unpack_save_reset_checked(MsysUnpackState *u) {
-    memset(u, 0, sizeof(*u));
-    u->alignment = 4;
-    if (!g_gl.GetError || !g_gl.GetIntegerv || !g_gl.BindBuffer) return 0;
+    if (!u || !g_gl.GetError || !g_gl.GetIntegerv || !g_gl.BindBuffer) return 0;
+
+    MsysUnpackState saved;
+    memset(&saved, 0, sizeof(saved));
+    saved.alignment = 4;
 
     msys_drain_errors();
     GLint prev_pbo = -1;
     g_gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_pbo);
     if (msys_gl_take_error() != GL_NO_ERROR || prev_pbo < 0) return 0;
-    u->pbo = prev_pbo;
+    saved.pbo = prev_pbo;
 
-    g_gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &u->alignment);
-    g_gl.GetIntegerv(GL_UNPACK_ROW_LENGTH, &u->row_length);
-    g_gl.GetIntegerv(GL_UNPACK_SKIP_ROWS, &u->skip_rows);
-    g_gl.GetIntegerv(GL_UNPACK_SKIP_PIXELS, &u->skip_pixels);
-    g_gl.GetIntegerv(GL_UNPACK_IMAGE_HEIGHT, &u->image_height);
-    g_gl.GetIntegerv(GL_UNPACK_SKIP_IMAGES, &u->skip_images);
+    g_gl.GetIntegerv(GL_UNPACK_ALIGNMENT, &saved.alignment);
+    g_gl.GetIntegerv(GL_UNPACK_ROW_LENGTH, &saved.row_length);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_ROWS, &saved.skip_rows);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_PIXELS, &saved.skip_pixels);
+    g_gl.GetIntegerv(GL_UNPACK_IMAGE_HEIGHT, &saved.image_height);
+    g_gl.GetIntegerv(GL_UNPACK_SKIP_IMAGES, &saved.skip_images);
     if (msys_gl_take_error() != GL_NO_ERROR) return 0;
 
     if (prev_pbo != 0) {
@@ -2837,10 +2849,10 @@ static int msys_unpack_save_reset_checked(MsysUnpackState *u) {
         GLint cur_pbo = -1;
         g_gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &cur_pbo);
         if (msys_gl_take_error() != GL_NO_ERROR || cur_pbo != 0) {
-            if (cur_pbo == 0) {
-                g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)prev_pbo);
-                (void)msys_gl_take_error();
-            }
+            /* Rebind prev_pbo on every verification failure: a failing query
+             * can leave cur_pbo at -1 even after unbinding to 0 succeeded. */
+            g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)prev_pbo);
+            (void)msys_gl_take_error();
             return 0;
         }
     }
@@ -2852,11 +2864,12 @@ static int msys_unpack_save_reset_checked(MsysUnpackState *u) {
         g_gl.PixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
         g_gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
         if (msys_gl_take_error() != GL_NO_ERROR) {
-            msys_unpack_restore(u);
+            msys_unpack_restore(&saved);
             (void)msys_gl_take_error();
             return 0;
         }
     }
+    *u = saved;
     return 1;
 }
 
