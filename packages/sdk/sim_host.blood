@@ -9,16 +9,24 @@ namespace marrow
 //     }
 //     marrow.sim_close(move s)
 
+priv const SIM_WORLD_MIN_Y: i32 = -2048i32
 priv const SIM_WORLD_MAX_Y: i32 = 319i32
 priv const SIM_DEFAULT_INV_SLOTS: u64 = 41u64
 priv const SIM_DEFAULT_SLOT_LIMIT: i64 = 64i64
 priv const SIM_MAX_FILL_BLOCKS: i64 = 262144i64
 priv const SIM_MAX_RAYCAST_DIST: f64 = 512.0f64
+priv const SIM_RAY_MAX_ORIGIN: f64 = 1.0e9f64
 priv const SIM_RAY_INF: f64 = 1.0e30f64
 priv const SIM_MAT_LUT_CAP: u64 = 4095u64
 priv const SIM_ENTITY_DROPPED_ITEM: u32 = 0x7FFF_FFFFu32
 priv const SIM_I32_MAX_I64: i64 = 2147483647i64
 priv const SIM_FULL_CLIP_EXTENT: f32 = 1.0e6f32
+priv const SIM_KEY_LEFT_SUPER: u32 = 343u32
+priv const SIM_KEY_RIGHT_ALT: u32 = 346u32
+priv const SIM_KEY_RIGHT_SUPER: u32 = 347u32
+priv const SIM_MAX_STEP_NS: f64 = 1.0e18f64
+priv const SIM_TOOLTIP_PAD: f32 = 12.0f32
+priv const SIM_TOOLTIP_MARGIN: f32 = 4.0f32
 
 /// Packs integer world block coordinates `(x, y, z)` into a single `u64` map key
 /// matching Minecraft's 26-bit X, 26-bit Z, 12-bit Y `BlockPos` bit layout.
@@ -100,13 +108,27 @@ priv fn full_clip_rect(vw: i32, vh: i32) -> Rect {
     Rect { x: 0.0f32, y: 0.0f32, w, h }
 }
 
+priv fn rect_is_finite(r: Rect) -> bool {
+    std.f32.is_finite(r.x)
+        && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w)
+        && std.f32.is_finite(r.h)
+}
+
 priv fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    if !rect_is_finite(a) || !rect_is_finite(b) {
+        return Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    }
+    let aw: f32 = if a.w > 0.0f32 { a.w } else { 0.0f32 }
+    let ah: f32 = if a.h > 0.0f32 { a.h } else { 0.0f32 }
+    let bw: f32 = if b.w > 0.0f32 { b.w } else { 0.0f32 }
+    let bh: f32 = if b.h > 0.0f32 { b.h } else { 0.0f32 }
     let x0: f32 = if a.x > b.x { a.x } else { b.x }
     let y0: f32 = if a.y > b.y { a.y } else { b.y }
-    let ax1: f32 = a.x + a.w
-    let ay1: f32 = a.y + a.h
-    let bx1: f32 = b.x + b.w
-    let by1: f32 = b.y + b.h
+    let ax1: f32 = a.x + aw
+    let ay1: f32 = a.y + ah
+    let bx1: f32 = b.x + bw
+    let by1: f32 = b.y + bh
     let x1: f32 = if ax1 < bx1 { ax1 } else { bx1 }
     let y1: f32 = if ay1 < by1 { ay1 } else { by1 }
     let w: f32 = if x1 > x0 { x1 - x0 } else { 0.0f32 }
@@ -592,6 +614,8 @@ pub struct SimState {
     pub current_clip: Rect
     /// Saved clip stack entries pushed by `Ui.push_clip`.
     pub clip_stack: Vec<Rect>
+    /// Saved `clip_stack` depth floors aligned with `layer_stack` to isolate nested layer clips.
+    priv layer_clip_depths: Vec<u64>
     /// Recorded `Ui.surface` draw calls for the current frame.
     pub surfaces: Vec<(UiLayer, Rect, SurfaceStyle)>
     /// Recorded `Ui.glyph_run` draw calls for the current frame.
@@ -731,6 +755,7 @@ pub fn SimState.new() -> SimState {
         layer_stack: Vec.with_capacity<(UiLayer, Rect)>(8u64)
         current_clip: clip
         clip_stack: Vec.with_capacity<Rect>(32u64)
+        layer_clip_depths: Vec.with_capacity<u64>(8u64)
         surfaces: Vec.new<(UiLayer, Rect, SurfaceStyle)>()
         glyphs: Vec.new<GlyphDraw>()
         item_draws: Vec.new<ItemDraw>()
@@ -817,7 +842,9 @@ priv fn sees_sky_locked(st: SimState, dim: i32, x: i32, y: i32, z: i32) -> bool 
     let .Some(idx) = find_dim_idx(st, dim) else {
         return true
     }
-    let yy: i64 = y.to_i64() + 1i64
+    let start_y: i64 = y.to_i64() + 1i64
+    let min_y: i64 = SIM_WORLD_MIN_Y.to_i64()
+    let yy: i64 = if start_y < min_y { min_y } else { start_y }
     let max_y: i64 = SIM_WORLD_MAX_Y.to_i64()
     while yy <= max_y {
         let blk: u32 = st.dims[idx].blocks.lookup(pack_block_pos(x, yy.to_i32(), z)) ?? 0u32
@@ -833,11 +860,20 @@ priv fn raycast_locked(st: SimState, dim: i32, origin: Vec3d, dir: Vec3d, max_di
     if !(max_dist > 0.0f32) || !std.f32.is_finite(max_dist) {
         return .None
     }
+    if !std.f64.is_finite(origin.x) || !std.f64.is_finite(origin.y) || !std.f64.is_finite(origin.z) {
+        return .None
+    }
+    if std.f64.abs(origin.x) >= SIM_RAY_MAX_ORIGIN
+        || std.f64.abs(origin.y) >= SIM_RAY_MAX_ORIGIN
+        || std.f64.abs(origin.z) >= SIM_RAY_MAX_ORIGIN
+    {
+        return .None
+    }
     if !std.f64.is_finite(dir.x) || !std.f64.is_finite(dir.y) || !std.f64.is_finite(dir.z) {
         return .None
     }
     let len_sq: f64 = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
-    if !(len_sq > 0.0f64) {
+    if !(len_sq > 0.0f64) || !std.f64.is_finite(len_sq) {
         return .None
     }
     let inv_len: f64 = 1.0f64 / std.f64.sqrt(len_sq)
@@ -978,6 +1014,9 @@ priv fn find_tex_idx(st: SimState, tex_id: u32) -> Option<u64> {
 }
 
 priv fn send_packet_locked(mut st: SimState, target: PacketTarget, channel: u64, payload: [u8]) -> bool {
+    if payload.len() > wire.PACKET_MAX_PAYLOAD_BYTES {
+        return false
+    }
     let copy: Vec<u8> = copy_slice_to_vec(payload)
     st.sent.push(SentPacket { target, channel, sender_id: 0u32, payload: move copy })
     if st.loopback {
@@ -1033,8 +1072,11 @@ priv fn effective_key_mods(st: SimState) -> u8 {
     if key_bit_get(st.keys_down, KEY_LEFT_CONTROL) || key_bit_get(st.keys_down, KEY_RIGHT_CONTROL) {
         m = m | MOD_CTRL
     }
-    if key_bit_get(st.keys_down, KEY_LEFT_ALT) {
+    if key_bit_get(st.keys_down, KEY_LEFT_ALT) || key_bit_get(st.keys_down, SIM_KEY_RIGHT_ALT) {
         m = m | MOD_ALT
+    }
+    if key_bit_get(st.keys_down, SIM_KEY_LEFT_SUPER) || key_bit_get(st.keys_down, SIM_KEY_RIGHT_SUPER) {
+        m = m | MOD_SUPER
     }
     m
 }
@@ -1049,8 +1091,9 @@ priv fn is_widget_hovered(st: SimState, id: str, r: Rect) -> bool {
 
 priv fn push_layer_locked(mut st: SimState, layer: UiLayer) {
     st.layer_stack.push((st.current_layer, st.current_clip))
+    st.layer_clip_depths.push(st.clip_stack.len())
     st.current_layer = layer
-    if layer == UiLayer.Popover || layer == UiLayer.Tooltip {
+    if layer == UiLayer.Popover || layer == UiLayer.Drag || layer == UiLayer.Tooltip {
         st.current_clip = full_clip_rect(st.viewport_w, st.viewport_h)
     }
 }
@@ -1058,11 +1101,13 @@ priv fn push_layer_locked(mut st: SimState, layer: UiLayer) {
 priv fn pop_layer_locked(mut st: SimState) {
     let prev: Option<(UiLayer, Rect)> = try { .Some(st.layer_stack.pop()?) } catch { std.NotFound { .. } => .None }
     if prev is .Some((layer, clip)) {
+        let floor_opt: Option<u64> = try { .Some(st.layer_clip_depths.pop()?) } catch { std.NotFound { .. } => .None }
+        let floor: u64 = floor_opt ?? st.clip_stack.len()
+        while st.clip_stack.len() > floor {
+            let _: Option<Rect> = try { .Some(st.clip_stack.pop()?) } catch { std.NotFound { .. } => .None }
+        }
         st.current_layer = layer
         st.current_clip = clip
-    } else {
-        st.current_layer = UiLayer.Base
-        st.current_clip = full_clip_rect(st.viewport_w, st.viewport_h)
     }
 }
 
@@ -1219,7 +1264,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
     fn mod_id(slot: u32) -> str {
         std.sync.Shared.with_mutex<SimState, str>(s, |mut st: SimState| -> str {
             let idx: u64 = slot.to_u64()
-            if idx < st.mod_ids.len() {
+            if idx < st.mods.len() && idx < st.mod_ids.len() {
                 st.mod_ids[idx].clone()
             } else {
                 ""
@@ -1451,11 +1496,16 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
     }
     fn pop_clip() {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-            let prev: Option<Rect> = try { .Some(st.clip_stack.pop()?) } catch { std.NotFound { .. } => .None }
-            if prev is .Some(c) {
-                st.current_clip = c
+            let floor: u64 = if st.layer_stack.len() > 0u64 && st.layer_clip_depths.len() > 0u64 {
+                st.layer_clip_depths[st.layer_clip_depths.len() - 1u64]
             } else {
-                st.current_clip = full_clip_rect(st.viewport_w, st.viewport_h)
+                0u64
+            }
+            if st.clip_stack.len() > floor {
+                let prev: Option<Rect> = try { .Some(st.clip_stack.pop()?) } catch { std.NotFound { .. } => .None }
+                if prev is .Some(c) {
+                    st.current_clip = c
+                }
             }
         })
     }
@@ -1538,17 +1588,47 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
             push_layer_locked(mut st, UiLayer.Tooltip)
             let vw: f32 = if st.viewport_w > 0i32 { st.viewport_w.to_f32() } else { SIM_FULL_CLIP_EXTENT }
             let vh: f32 = if st.viewport_h > 0i32 { st.viewport_h.to_f32() } else { SIM_FULL_CLIP_EXTENT }
-            let tw: f32 = if w > 0.0f32 { w } else { 0.0f32 }
-            let th: f32 = if h > 0.0f32 { h } else { 0.0f32 }
-            let x: f32 = st.pointer_x + 12.0f32
-            if x + tw > vw - 4.0f32 {
-                x = st.pointer_x - tw - 12.0f32
+            let tw: f32 = if w > 0.0f32 && std.f32.is_finite(w) { w } else { 0.0f32 }
+            let th: f32 = if h > 0.0f32 && std.f32.is_finite(h) { h } else { 0.0f32 }
+            let mx: f32 = if vw >= SIM_TOOLTIP_MARGIN * 2.0f32 { SIM_TOOLTIP_MARGIN } else { 0.0f32 }
+            let my: f32 = if vh >= SIM_TOOLTIP_MARGIN * 2.0f32 { SIM_TOOLTIP_MARGIN } else { 0.0f32 }
+            let avail_w: f32 = vw - mx * 2.0f32
+            let avail_h: f32 = vh - my * 2.0f32
+            let cw: f32 = if tw < avail_w { tw } else { avail_w }
+            let ch: f32 = if th < avail_h { th } else { avail_h }
+            let px: f32 = if std.f32.is_finite(st.pointer_x) {
+                st.pointer_x
+            } else if st.pointer_x > 0.0f32 {
+                vw
+            } else {
+                0.0f32
             }
-            let max_x: f32 = if vw - 4.0f32 - tw > 4.0f32 { vw - 4.0f32 - tw } else { 4.0f32 }
-            let max_y: f32 = if vh - 4.0f32 - th > 4.0f32 { vh - 4.0f32 - th } else { 4.0f32 }
-            let cx: f32 = math.clamp_f32(x, 4.0f32, max_x)
-            let cy: f32 = math.clamp_f32(st.pointer_y + 12.0f32, 4.0f32, max_y)
-            let placed: Rect = Rect { x: cx, y: cy, w: tw, h: th }
+            let py: f32 = if std.f32.is_finite(st.pointer_y) {
+                st.pointer_y
+            } else if st.pointer_y > 0.0f32 {
+                vh
+            } else {
+                0.0f32
+            }
+            let right_space: f32 = (vw - mx) - (px + SIM_TOOLTIP_PAD)
+            let left_space: f32 = (px - SIM_TOOLTIP_PAD) - mx
+            let x: f32 = if cw <= right_space || (cw > left_space && right_space >= left_space) {
+                px + SIM_TOOLTIP_PAD
+            } else {
+                px - SIM_TOOLTIP_PAD - cw
+            }
+            let bottom_space: f32 = (vh - my) - (py + SIM_TOOLTIP_PAD)
+            let top_space: f32 = (py - SIM_TOOLTIP_PAD) - my
+            let y: f32 = if ch <= bottom_space || (ch > top_space && bottom_space >= top_space) {
+                py + SIM_TOOLTIP_PAD
+            } else {
+                py - SIM_TOOLTIP_PAD - ch
+            }
+            let max_x: f32 = mx + (avail_w - cw)
+            let max_y: f32 = my + (avail_h - ch)
+            let cx: f32 = math.clamp_f32(x, mx, max_x)
+            let cy: f32 = math.clamp_f32(y, my, max_y)
+            let placed: Rect = Rect { x: cx, y: cy, w: cw, h: ch }
             st.tooltips.push((id.clone(), placed))
             st.tree.push(UiNode {
                 id: id.clone()
@@ -1588,7 +1668,10 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
                 return 0u32
             }
             let id: u32 = st.next_tex_id
-            st.next_tex_id += 1u32
+            if id == 0u32 {
+                return 0u32
+            }
+            st.next_tex_id = if id == 0xFFFF_FFFFu32 { 0u32 } else { id + 1u32 }
             st.textures.push(SimTexture {
                 id
                 width
@@ -1667,6 +1750,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
         })
     }
     fn line_draw(segments: [BeamSegment], additive: bool) {
+        if segments.len() == 0u64 {
+            return
+        }
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
             let copied: Vec<BeamSegment> = Vec.with_capacity<BeamSegment>(segments.len())
             let i: u64 = 0u64
@@ -1807,20 +1893,22 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
     }
     fn rain(dim: i32) -> f32 {
         std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
-            if find_dim_idx(st, dim) is .Some(idx) && st.dims[idx].has_weather_override {
+            let raw: f32 = if find_dim_idx(st, dim) is .Some(idx) && st.dims[idx].has_weather_override {
                 st.dims[idx].rain
             } else {
                 st.rain
             }
+            math.clamp_f32(raw, 0.0f32, 1.0f32)
         })
     }
     fn thunder(dim: i32) -> f32 {
         std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
-            if find_dim_idx(st, dim) is .Some(idx) && st.dims[idx].has_weather_override {
+            let raw: f32 = if find_dim_idx(st, dim) is .Some(idx) && st.dims[idx].has_weather_override {
                 st.dims[idx].thunder
             } else {
                 st.thunder
             }
+            math.clamp_f32(raw, 0.0f32, 1.0f32)
         })
     }
     fn time01(dim: i32) -> f32 {
@@ -1841,6 +1929,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
     fn emit_ore(bx: i32, by: i32, bz: i32, block_id: u16) {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
             st.ores.push((bx, by, bz, block_id))
+            set_block_locked(mut st, st.dim, bx, by, bz, block_id.to_u32())
         })
     }
     fn storage_transfer(
@@ -2161,6 +2250,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
             }
             st.players[idx].open_screen = .Some((screen_id, dim, x, y, z))
             st.screens.push(ScreenEvent { player_id, screen_id, dim, x, y, z, opened: true })
+            st.cursor_grabbed = false
             true
         })
     }
@@ -2326,7 +2416,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
             let .Some(idx) = find_tag_idx(st, tag_hash) else {
                 return false
             }
-            st.tag_members[idx].contains(key.bits)
+            idx < st.tag_members.len() && st.tag_members[idx].contains(key.bits)
         })
     }
     fn recipe_count() -> u32 {
@@ -2502,9 +2592,14 @@ pub fn sim_add_tag(s: std.sync.Shared<std.sync.Mutex<SimState>>, tag_hash: u64, 
 pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.frame += 1u64
-        if st.dt > 0.0f32 {
+        if st.dt > 0.0f32 && std.f32.is_finite(st.dt) {
             let step_ns: f64 = st.dt.to_f64() * 1000000000.0f64
-            st.time_ns += step_ns.to_u64()
+            let add_ns: u64 = if step_ns >= SIM_MAX_STEP_NS {
+                1000000000000000000u64
+            } else {
+                step_ns.to_u64()
+            }
+            st.time_ns = if add_ns >= std.u64.MAX - st.time_ns { std.u64.MAX } else { st.time_ns + add_ns }
         }
         st.keys_tapped = [0u64; 8]
         st.typed_chars.clear()
@@ -2516,6 +2611,7 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.layer_stack.clear()
         st.current_clip = full_clip_rect(st.viewport_w, st.viewport_h)
         st.clip_stack.clear()
+        st.layer_clip_depths.clear()
         st.surfaces.clear()
         st.glyphs.clear()
         st.item_draws.clear()

@@ -853,3 +853,114 @@ test "emitter_edge_cases_tiny_interval_nan_duration_and_clear" {
     EmitterPool.clear(mut emitters)
     assert emitters.alive_count == 0u32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_pack_nan_kernel(pool: ParticlePool, mut out: [u8]) -> (u32, u32) {
+    let n_bad_cam: u32 = pack_instances(pool, std.f64.NAN, 0.0f64, 0.0f64, BLEND_ALPHA, mut out)
+    let n_good_cam: u32 = pack_instances(pool, 0.0f64, 0.0f64, 0.0f64, BLEND_ALPHA, mut out)
+    (n_bad_cam, n_good_cam)
+}
+
+test "pack_instances_nan_capacity_cap_and_32_byte_layout" {
+    assert std.mem.size_of<ParticleInstance>() == PARTICLE_INSTANCE_BYTES
+    assert std.mem.align_of<ParticleInstance>() == 4u64
+    assert ParticlePool.new(0u32).cap == 0u32
+
+    let pool: ParticlePool = ParticlePool.new(8u32)
+    // Particle 0: will be corrupted with NaN position.
+    assert ParticlePool.spawn(
+        mut pool, 1.0f64, 2.0f64, 3.0f64, 0.0f32, 0.0f32, 0.0f32,
+        2.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.5f32, 0.0f32,
+        0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 10u16, BlendKind.Alpha, 1u8,
+    )
+    // Particle 1: distance overflows f32::MAX relative to origin (skipped).
+    assert ParticlePool.spawn(
+        mut pool, 1.0e100f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32, 0.0f32,
+        2.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 11u16, BlendKind.Alpha, 2u8,
+    )
+    // Particle 2: valid position, corrupted NaN size/rot/age (sanitized, still packed).
+    assert ParticlePool.spawn(
+        mut pool, 4.0f64, 5.0f64, 6.0f64, 0.0f32, 0.0f32, 0.0f32,
+        2.0f32, 1.0f32, 2.0f32, 0.0f32, 0.0f32, 0.25f32, 0.0f32,
+        0x1020_3040u32, 0x5060_7080u32, 12u16, BlendKind.Alpha, 3u8,
+    )
+    // Particle 3: completely clean particle.
+    assert ParticlePool.spawn(
+        mut pool, 7.0f64, 8.0f64, 9.0f64, 0.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.5f32, 1.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0xAABB_CCDDu32, 0xAABB_CCDDu32, 13u16, BlendKind.Alpha, 4u8,
+    )
+    pool.px[0u64] = std.f64.NAN
+    pool.size_start[2u64] = std.f32.NAN
+    pool.size_end[2u64] = std.f32.INFINITY
+    pool.rot[2u64] = std.f32.NAN
+    pool.age[2u64] = std.f32.NAN
+
+    let buf: Vec<u8> = Vec.filled<u8>(128u64, 0xAAu8)
+    assert pack_instances(pool, std.f64.NAN, 0.0f64, 0.0f64, BLEND_ALPHA, mut buf) == 0u32
+    assert pack_instances(pool, 0.0f64, std.f64.INFINITY, 0.0f64, BLEND_ALPHA, mut buf) == 0u32
+    assert buf[0u64] == 0xAAu8
+
+    let (n_bad, n_good): (u32, u32) = zero_alloc_pack_nan_kernel(pool, mut buf)
+    assert n_bad == 0u32
+    assert n_good == 2u32
+    match read_instance_le(buf, 0u64) {
+        .Some(i0) => {
+            assert i0.sprite_id == 12u16
+            assert approx_f32(i0.rel_x, 4.0f32, 1e-6f32)
+            assert std.f32.is_finite(i0.size) && i0.size == 0.0f32
+            assert std.f32.is_finite(i0.rot) && i0.rot == 0.0f32
+            assert i0.pad_u16 == 0u16 && i0.pad0 == 0u8 && i0.pad1 == 0u8
+        }
+        .None => assert false
+    }
+    match read_instance_le(buf, PARTICLE_INSTANCE_BYTES) {
+        .Some(i1) => {
+            assert i1.sprite_id == 13u16
+            assert approx_f32(i1.rel_z, 9.0f32, 1e-6f32)
+        }
+        .None => assert false
+    }
+
+    // Capacity cap: 32-byte buffer receives at most 1 instance; 0-byte buffer receives 0.
+    let one_buf: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    assert pack_instances(pool, 0.0f64, 0.0f64, 0.0f64, BLEND_ALPHA, mut one_buf) == 1u32
+    let zero_buf: [u8; 0] = []
+    assert pack_instances(pool, 0.0f64, 0.0f64, 0.0f64, BLEND_ALPHA, mut zero_buf) == 0u32
+
+    // Inflated alive_count and cap beyond column lengths do not panic.
+    let small: ParticlePool = ParticlePool.new(2u32)
+    small.cap = 999u32
+    small.alive_count = 999u32
+    let packed_clamped: u32 = pack_instances(small, 0.0f64, 0.0f64, 0.0f64, BLEND_ALPHA, mut buf)
+    assert packed_clamped <= 2u32
+    assert !ParticlePool.spawn(
+        mut small, 0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0u32, 0u32, 0u16, BlendKind.Alpha, 0u8,
+    )
+
+    // Extreme gravity + drag in step does not generate Inf * 0.0 = NaN.
+    let ov: ParticlePool = ParticlePool.new(2u32)
+    assert ParticlePool.spawn(
+        mut ov, 0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32, 0.0f32,
+        10.0f32, 1.0f32, 1.0f32, 3.0e38f32, 1.0e30f32, 0.0f32, 0.0f32,
+        0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 1u16, BlendKind.Alpha, 0u8,
+    )
+    ParticlePool.step(mut ov, 2.0f32)
+    if ov.alive_count > 0u32 {
+        assert std.f32.is_finite(ov.vy[0u64])
+        assert std.f64.is_finite(ov.py[0u64])
+    }
+
+    // Extreme rng_range_f32 bounds (-3e38..3e38) stay finite.
+    let ep: ParticlePool = ParticlePool.new(4u32)
+    let def: EmitterDef = EmitterDef.default()
+    def.speed_min = -3.0e38f32
+    def.speed_max = 3.0e38f32
+    let rng: u64 = 42u64
+    let n_em: u32 = emit_burst(mut ep, def, 0.0f64, 0.0f64, 0.0f64, 4u32, mut rng)
+    assert n_em == 4u32
+    assert std.f32.is_finite(ep.vx[0u64]) && std.f32.is_finite(ep.vy[0u64]) && std.f32.is_finite(ep.vz[0u64])
+}

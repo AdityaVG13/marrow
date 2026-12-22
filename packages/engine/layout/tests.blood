@@ -844,3 +844,73 @@ test "zero_alloc_hot_paths" {
     let b_rect: Rect = zero_alloc_layout_rebuild(mut t, 500.0f32, 120.0f32)
     assert approx(b_rect.w, 236.0f32, 1.0e-3f32)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_grid_and_carve_edge_kernel(ex: ExclusionSet) -> u32 {
+    let vr: VirtualRange = compute_virtual_grid(0xFFFF_FFFFu32, 1u32, 1.0f32, 1.0e-30f32, 0.0f32, 0.0f32, 3.0e38f32, 0.0f32, 0xFFFF_FFFFu32)
+    let lp: Rect = carve_left_panel(rect(0.0f32, 0.0f32, -100.0f32, 400.0f32), 200.0f32, 8.0f32, ex)
+    let rp: Rect = carve_right_panel(rect(0.0f32, 0.0f32, 400.0f32, -50.0f32), 200.0f32, 8.0f32, ex)
+    let cols: u32 = fit_columns(3.0e38f32, 1.0e-30f32, 0.0f32)
+    if rect_is_empty(lp) && rect_is_empty(rp) && vr.end_item == 0xFFFF_FFFFu32 && cols == 0xFFFF_FFFFu32 {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+test "virtual_grid_and_carve_panel_edge_regressions" {
+    // 0-row / 0-height cell with gap_y > 0 must NOT skip row 0 at scroll_y == 0.
+    let zcell: VirtualRange = compute_virtual_grid(4u32, 1u32, 16.0f32, 0.0f32, 0.0f32, 4.0f32, 100.0f32, 0.0f32, 0u32)
+    assert zcell.total_rows == 4u32
+    assert zcell.first_row == 0u32
+    assert zcell.first_item == 0u32
+    assert zcell.end_item == 4u32
+    assert zcell.offset_y == 0.0f32
+
+    // 0-height cell and 0 gap (stride == 0): returns all items when view_h > 0, empty when view_h <= 0.
+    let zstride_vis: VirtualRange = compute_virtual_grid(10u32, 2u32, 16.0f32, 0.0f32, 0.0f32, 0.0f32, 50.0f32, 0.0f32, 0u32)
+    assert zstride_vis.first_item == 0u32 && zstride_vis.end_item == 10u32 && zstride_vis.total_rows == 5u32
+    let zstride_hid: VirtualRange = compute_virtual_grid(10u32, 2u32, 16.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32)
+    assert zstride_hid.first_item == 0u32 && zstride_hid.end_item == 0u32
+
+    // Tiny stride with huge view_h must not overflow f64 -> u64.
+    let tiny: VirtualRange = compute_virtual_grid(10u32, 1u32, 1.0f32, 1.0e-30f32, 0.0f32, 0.0f32, 3.0e38f32, 0.0f32, 0u32)
+    assert tiny.first_item == 0u32 && tiny.end_item == 10u32
+
+    // u32::MAX item_count, cols, overscan, and huge cell_h keep all outputs finite and valid.
+    let huge_items: VirtualRange = compute_virtual_grid(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 1.0f32, 3.0e38f32, 0.0f32, 0.0f32, 100.0f32, 0.0f32, 0xFFFF_FFFFu32)
+    assert huge_items.total_rows == 1u32 && huge_items.first_item == 0u32 && huge_items.end_item == 0xFFFF_FFFFu32
+    assert std.f32.is_finite(huge_items.content_h) && std.f32.is_finite(huge_items.max_scroll) && std.f32.is_finite(huge_items.offset_y)
+
+    let huge_h: VirtualRange = compute_virtual_grid(0xFFFF_FFFFu32, 1u32, 1.0f32, 3.0e38f32, 0.0f32, 0.0f32, 100.0f32, std.f32.NAN, 0u32)
+    assert huge_h.total_rows == 0xFFFF_FFFFu32
+    assert std.f32.is_finite(huge_h.content_h) && std.f32.is_finite(huge_h.max_scroll) && std.f32.is_finite(huge_h.offset_y)
+
+    // grid_cell_rect sanitizes NaN origin and scroll_y.
+    let gc: Rect = grid_cell_rect(std.f32.NAN, std.f32.INFINITY, 0u32, 1u32, 16.0f32, 16.0f32, 0.0f32, 0.0f32, std.f32.NAN)
+    assert gc.x == 0.0f32 && gc.y == 0.0f32 && gc.w == 16.0f32 && gc.h == 16.0f32
+
+    // carve_left_panel and carve_right_panel handle negative and non-finite viewports cleanly.
+    let ex: ExclusionSet = ExclusionSet.new()
+    assert approx_rect(carve_left_panel(rect(0.0f32, 0.0f32, -200.0f32, 400.0f32), 100.0f32, 8.0f32, ex), rect_zero(), 0.0f32)
+    assert approx_rect(carve_right_panel(rect(0.0f32, 0.0f32, 200.0f32, -400.0f32), 100.0f32, 8.0f32, ex), rect_zero(), 0.0f32)
+    assert approx_rect(carve_left_panel(rect(std.f32.NAN, 0.0f32, 400.0f32, 400.0f32), 100.0f32, 8.0f32, ex), rect_zero(), 0.0f32)
+    assert approx_rect(carve_right_panel(rect(0.0f32, std.f32.INFINITY, 400.0f32, 400.0f32), 100.0f32, 8.0f32, ex), rect_zero(), 0.0f32)
+    assert approx_rect(carve_right_panel(rect(3.0e38f32, 0.0f32, 3.0e38f32, 400.0f32), 100.0f32, 8.0f32, ex), rect_zero(), 0.0f32)
+    assert approx_rect(carve_left_panel(rect(0.0f32, 0.0f32, 400.0f32, 400.0f32), -10.0f32, 8.0f32, ex), rect_zero(), 0.0f32)
+    assert approx_rect(carve_right_panel(rect(0.0f32, 0.0f32, 100.0f32, 100.0f32), 50.0f32, 60.0f32, ex), rect_zero(), 0.0f32)
+
+    // Negative origin with positive finite size stays valid.
+    let neg_orig_l: Rect = carve_left_panel(rect(-100.0f32, -50.0f32, 200.0f32, 100.0f32), 60.0f32, 4.0f32, ex)
+    assert approx_rect(neg_orig_l, rect(-96.0f32, -46.0f32, 60.0f32, 92.0f32), 1.0e-4f32)
+    let neg_orig_r: Rect = carve_right_panel(rect(-100.0f32, -50.0f32, 200.0f32, 100.0f32), 60.0f32, 4.0f32, ex)
+    assert approx_rect(neg_orig_r, rect(36.0f32, -46.0f32, 60.0f32, 92.0f32), 1.0e-4f32)
+
+    // Manually-inserted empty exclusion must not expand into a phantom padded blocker.
+    ex.rects[0u64] = rect(10.0f32, 10.0f32, 0.0f32, 0.0f32)
+    ex.count = 1u32
+    let unblocked_l: Rect = carve_left_panel(rect(0.0f32, 0.0f32, 200.0f32, 100.0f32), 50.0f32, 4.0f32, ex)
+    assert approx_rect(unblocked_l, rect(4.0f32, 4.0f32, 50.0f32, 92.0f32), 1.0e-4f32)
+
+    assert zero_alloc_grid_and_carve_edge_kernel(ex) == 1u32
+}

@@ -238,7 +238,7 @@ test "edge_tracker_tap_hold_release_double_tap_and_repeat" {
     assert !KeybindRegistry.was_tapped(reg, k)
     assert reg.bindings[0u64].hold_ms == 10u32
 
-    // Release at t = 150 ms (even if active context switched to Gui — no stuck key).
+    // Release at t = 150 ms (even if active context switched to Gui, no stuck key).
     KeybindRegistry.begin_frame(mut reg, 40u32, 150u64)
     KeybindRegistry.on_key_event(mut reg, KEY_W, MOD_NONE, false, false, KeyContext.Gui, 150u64)
     assert !KeybindRegistry.is_down(reg, k)
@@ -595,4 +595,74 @@ test "zero_alloc_hot_paths_budget" {
     assert out[0u64] == 1u32
     assert KeybindRegistry.was_released(reg, 0u32)
     assert KeybindRegistry.was_released(reg, 1u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_input_latch_and_mask_kernel(mut reg: KeybindRegistry, mut out: [u32]) -> u32 {
+    KeybindRegistry.begin_frame(mut reg, 16u32, 100u64)
+    // High lock-key bits (CapsLock/NumLock = 0x30) are masked off against MOD_MASK.
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_CTRL | 0x30u8, false, true, KeyContext.InGame, 100u64)
+    KeybindRegistry.on_key_event_text_focused(mut reg, KEY_R, 0u8, false, false, 110u64)
+    KeybindRegistry.release_all(mut reg)
+    let _ = chord_specificity(KeyChord { key: KEY_R, mods: 0xFFu8, is_mouse: false })
+    let _ = normalize_chord(KeyChord { key: KEY_UNBOUND, mods: 0xFFu8, is_mouse: true })
+    KeybindRegistry.find_conflicts(reg, 0u32, mut out)
+}
+
+test "modifier_mask_high_bits_stale_latch_release_and_bcfg_comment_keys" {
+    let reg: KeybindRegistry = KeybindRegistry.with_capacity(8u64)
+    let a: u32 = KeybindRegistry.register(mut reg, "act.a", "Cat", KeyContext.InGame, KeyChord.from_key(KEY_R, MOD_CTRL))
+    let b: u32 = KeybindRegistry.register(mut reg, "act.b", "Cat", KeyContext.InGame, KeyChord.from_key(KEY_T, MOD_NONE))
+    let c: u32 = KeybindRegistry.register(mut reg, "act.c", "Cat", KeyContext.InGame, KeyChord.unbound())
+    let d: u32 = KeybindRegistry.register(mut reg, "act.d", "Cat", KeyContext.InGame, KeyChord.unbound())
+
+    // Dirty high modifier bits normalize properly in find_conflicts.
+    reg.bindings[b.to_u64()].chord = KeyChord { key: KEY_R, mods: MOD_CTRL | 0xF0u8, is_mouse: false }
+    reg.bindings[c.to_u64()].chord = KeyChord { key: KEY_UNBOUND, mods: 0xFFu8, is_mouse: true }
+    reg.bindings[d.to_u64()].chord = KeyChord { key: KEY_UNBOUND, mods: MOD_CTRL, is_mouse: false }
+    let hits: [u32; 4] = [0u32; 4]
+    assert KeybindRegistry.find_conflicts(reg, a, mut hits) == 1u32
+    assert hits[0u64] == b
+    assert KeybindRegistry.find_conflicts(reg, c, mut hits) == 0u32
+    let empty_hits: [u32; 0] = []
+    assert KeybindRegistry.find_conflicts(reg, a, mut empty_hits) == 0u32
+
+    // Zero-alloc check across masked press, text-focused release, release_all, and find_conflicts.
+    assert zero_alloc_input_latch_and_mask_kernel(mut reg, mut hits) == 1u32
+
+    // release_all clears armed double-tap latch so focus loss cannot trigger a stale double-tap.
+    KeybindRegistry.begin_frame(mut reg, 16u32, 1000u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_CTRL, false, true, KeyContext.InGame, 1000u64)
+    assert KeybindRegistry.was_tapped(reg, a)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_NONE, false, false, KeyContext.InGame, 1020u64)
+    KeybindRegistry.release_all(mut reg)
+    KeybindRegistry.begin_frame(mut reg, 30u32, 1050u64)
+    KeybindRegistry.on_key_event(mut reg, KEY_R, MOD_CTRL, false, true, KeyContext.InGame, 1050u64)
+    assert KeybindRegistry.was_tapped(reg, a)
+    assert !KeybindRegistry.was_double_tapped(reg, a)
+
+    // Rebinding, unbinding, and decode_bcfg clear held state so no key sticks down.
+    assert KeybindRegistry.rebind(mut reg, a, KeyChord.from_key(KEY_G, MOD_NONE))
+    assert !KeybindRegistry.is_down(reg, a)
+    assert KeybindRegistry.is_down(reg, b)
+    assert KeybindRegistry.decode_bcfg(mut reg, "act.b=Unbound\n") == 1u32
+    assert !KeybindRegistry.is_down(reg, b)
+
+    // Leading "//" and embedded NUL binding names are skipped by encode_bcfg.
+    let bad1: u32 = KeybindRegistry.register(mut reg, "//comment", "Cat", KeyContext.InGame, KeyChord.unbound())
+    let bad2: u32 = KeybindRegistry.register(mut reg, std.text.from_utf8_lossy([97u8, 0u8, 98u8]), "Cat", KeyContext.InGame, KeyChord.unbound())
+    assert KeybindRegistry.rebind(mut reg, bad1, KeyChord.from_key(KEY_F1, MOD_NONE))
+    assert KeybindRegistry.rebind(mut reg, bad2, KeyChord.from_key(KEY_F2, MOD_NONE))
+    let enc: str = KeybindRegistry.encode_bcfg(reg)
+    assert !enc.contains("//comment=")
+    assert !enc.contains("=F2")
+
+    // Untimed SlotGesture.on_mouse_up clears any previously armed double-click latch.
+    let sg: SlotGesture = SlotGesture.new()
+    SlotGesture.on_mouse_down(mut sg, 3u32, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up_at(mut sg, 100u64).kind == SlotActionKind.PickupAll
+    SlotGesture.on_mouse_down(mut sg, 3u32, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up(mut sg).kind == SlotActionKind.PickupAll
+    SlotGesture.on_mouse_down(mut sg, 3u32, MOUSE_BTN_LEFT, MOD_NONE, 0i64)
+    assert SlotGesture.on_mouse_up_at(mut sg, 150u64).kind == SlotActionKind.PickupAll
 }

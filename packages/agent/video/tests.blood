@@ -802,8 +802,156 @@ test "rle run length boundaries and extra session and ffmpeg edge cases" {
     assert patch_err
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mvid_header_and_pts_kernel(mut hdr_buf: [u8]) -> u64 {
+    let ok: u64 = try {
+        patch_mvid_frame_count(mut hdr_buf, 7u32)?
+        let h: MvidHeader = decode_mvid_header(hdr_buf, 4096u64)?
+        h.frame_count.to_u64() + h.width.to_u64()
+    } catch {
+        VideoError.Truncated => 0u64,
+        VideoError.BadMagic => 0u64,
+        VideoError.BadVersion => 0u64,
+        VideoError.BadDimensions => 0u64,
+        VideoError.BadChecksum => 0u64,
+        VideoError.FrameTooLarge => 0u64,
+        VideoError.BadRle => 0u64,
+    }
+    let pts: u64 = frame_pts_us(120u64, 60u32)
+    let sat: u64 = frame_pts_us(std.u64.MAX, 1u32)
+    let safe_flag: u64 = if is_safe_out_path("clip.mvid") && !is_safe_out_path("-bad.mvid") { 1u64 } else { 0u64 }
+    ok + (if pts == 2_000_000u64 { 10u64 } else { 0u64 }) + (if sat == std.u64.MAX { 100u64 } else { 0u64 }) + safe_flag
+}
+
 test "zero heap allocations in pbo ring and record pacer hot path" {
     let checksum: u64 = zero_alloc_ring_and_pacer_kernel()
     // 100 drained + 100 captured + 0 dropped + 400 fixed = 600.
     assert checksum == 600u64
+
+    let hdr_raw: Vec<u8> = try {
+        encode_mvid_header(MvidHeader {
+            width: 8u32,
+            height: 4u32,
+            fps: 60u32,
+            flags: MVID_FLAG_RLE_RGBA8,
+            frame_count: 1u32,
+            reserved: 0u32,
+        })?
+    } catch {
+        VideoError.Truncated => [],
+        VideoError.BadMagic => [],
+        VideoError.BadVersion => [],
+        VideoError.BadDimensions => [],
+        VideoError.BadChecksum => [],
+        VideoError.FrameTooLarge => [],
+        VideoError.BadRle => [],
+    }
+    assert hdr_raw.len() == MVID_HEADER_BYTES
+    assert zero_alloc_mvid_header_and_pts_kernel(mut hdr_raw.view_of_mut()) == 126u64
+}
+
+test "mvid hardening regressions overflow zero dim reserved trailing and pts saturation" {
+    // frame_pts_us saturates instead of overflowing u64 on huge frame indices.
+    assert frame_pts_us(std.u64.MAX, 1u32) == std.u64.MAX
+    assert frame_pts_us(std.u64.MAX, 60u32) == std.u64.MAX
+    assert frame_pts_us(std.u64.MAX / US_PER_SEC + 1u64, 1u32) == std.u64.MAX
+    assert frame_pts_us(std.u64.MAX / US_PER_SEC, 1u32) == (std.u64.MAX / US_PER_SEC) * US_PER_SEC
+    assert frame_pts_us(std.u64.MAX, 0u32) == 0u64
+
+    // RecordSession.finish_slot saturates bytes_written instead of overflowing u64.
+    let s: RecordSession = RecordSession.start(RecordConfig.default(4u32, 4u32), "sat.mvid", 0u64)
+    assert s.try_begin_frame(0u64, 0u64) == .Some(0u8)
+    s.finish_slot(0u8, std.u64.MAX - 5u64)
+    assert s.try_begin_frame(1u64, 100_000_000u64) == .Some(1u8)
+    s.finish_slot(1u8, 100u64)
+    assert s.bytes_written == std.u64.MAX
+
+    // Zero height, oversized width/height, FPS > MAX_FPS, non-zero reserved, max_pixels == 0.
+    let hdr_ok: Vec<u8> = try {
+        encode_mvid_header(MvidHeader {
+            width: 4u32,
+            height: 4u32,
+            fps: 60u32,
+            flags: MVID_FLAG_RLE_RGBA8,
+            frame_count: 1u32,
+            reserved: 0u32,
+        })?
+    } catch {
+        VideoError.Truncated => [],
+        VideoError.BadMagic => [],
+        VideoError.BadVersion => [],
+        VideoError.BadDimensions => [],
+        VideoError.BadChecksum => [],
+        VideoError.FrameTooLarge => [],
+        VideoError.BadRle => [],
+    }
+    let zero_h: Vec<u8> = hdr_ok.clone()
+    wire.put_u32_le(mut zero_h.view_of_mut(), 12u64, 0u32)
+    assert t_hdr_err(zero_h.view_of(), 1024u64) == .Some(VideoError.BadDimensions)
+    let big_w: Vec<u8> = hdr_ok.clone()
+    wire.put_u32_le(mut big_w.view_of_mut(), 8u64, MAX_DIM + 1u32)
+    assert t_hdr_err(big_w.view_of(), MAX_FRAME_PIXELS) == .Some(VideoError.BadDimensions)
+    let big_area: Vec<u8> = hdr_ok.clone()
+    wire.put_u32_le(mut big_area.view_of_mut(), 8u64, MAX_DIM)
+    wire.put_u32_le(mut big_area.view_of_mut(), 12u64, MAX_DIM)
+    assert t_hdr_err(big_area.view_of(), std.u64.MAX) == .Some(VideoError.FrameTooLarge)
+    let big_fps: Vec<u8> = hdr_ok.clone()
+    wire.put_u32_le(mut big_fps.view_of_mut(), 16u64, MAX_FPS + 1u32)
+    assert t_hdr_err(big_fps.view_of(), 1024u64) == .Some(VideoError.BadDimensions)
+    let bad_res: Vec<u8> = hdr_ok.clone()
+    wire.put_u32_le(mut bad_res.view_of_mut(), 28u64, 1u32)
+    assert t_hdr_err(bad_res.view_of(), 1024u64) == .Some(VideoError.BadVersion)
+    assert t_hdr_err(hdr_ok.view_of(), 0u64) == .Some(VideoError.FrameTooLarge)
+
+    // Literal run overflow and max-repeat overflow in PackBits RLE.
+    let lit3: [u8; 13] = [2u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    assert t_rle_err(lit3, 2u64, 16u64) == .Some(VideoError.BadRle)
+    assert t_rle_err(lit3, 2u64, 2u64) == .Some(VideoError.FrameTooLarge)
+    // 0x81 = repeat 128 pixels; overflowing 127 expected fails cleanly.
+    assert t_rle_err([0x81u8, 1u8, 2u8, 3u8, 4u8], 127u64, 256u64) == .Some(VideoError.BadRle)
+    assert t_rle_err([0x81u8, 1u8, 2u8, 3u8, 4u8], 127u64, 127u64) == .Some(VideoError.FrameTooLarge)
+    // Tag with zero payload bytes fails with Truncated.
+    assert t_rle_err([0x00u8], 1u64, 16u64) == .Some(VideoError.Truncated)
+    assert t_rle_err([0xFFu8], 2u64, 16u64) == .Some(VideoError.Truncated)
+
+    // decode_mvid_frame rejects zero expected_pixels, huge offset, and comp_len == 0 (empty RLE).
+    assert t_frame_err(hdr_ok.view_of(), 0u64, 0u64, 16u64) == .Some(VideoError.BadDimensions)
+    assert t_frame_err(hdr_ok.view_of(), std.u64.MAX, 1u64, 16u64) == .Some(VideoError.Truncated)
+    let empty_frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    empty_frame.push_u64_le(0u64)
+    empty_frame.push_u64_le(0u64)
+    empty_frame.push_u32_le(0u32)
+    empty_frame.push_u32_le(std.hash.crc32([]))
+    assert t_frame_err(empty_frame.view_of(), 0u64, 1u64, 16u64) == .Some(VideoError.Truncated)
+
+    // decode_mvid_stream rejects missing MVID_FLAG_RLE_RGBA8 on non-empty streams,
+    // header-only truncated frame, and trailing garbage bytes.
+    let one_px: Vec<u8> = t_make_solid(1u64, 10u8, 20u8, 30u8, 255u8)
+    let frames: Vec<MvidFrame> = [MvidFrame { frame_idx: 0u64, pts_us: 0u64, pixels: one_px }]
+    let valid_stream: Vec<u8> = try {
+        encode_mvid_stream(1u32, 1u32, 60u32, MVID_FLAG_NONE, frames.view_of())?
+    } catch {
+        VideoError.Truncated => [],
+        VideoError.BadMagic => [],
+        VideoError.BadVersion => [],
+        VideoError.BadDimensions => [],
+        VideoError.BadChecksum => [],
+        VideoError.FrameTooLarge => [],
+        VideoError.BadRle => [],
+    }
+    let no_rle_flag: Vec<u8> = valid_stream.clone()
+    wire.put_u32_le(mut no_rle_flag.view_of_mut(), 20u64, MVID_FLAG_NONE)
+    assert t_stream_err(no_rle_flag.view_of(), 16u64, 16u32) == .Some(VideoError.BadVersion)
+
+    assert t_stream_err(valid_stream[0u64..MVID_HEADER_BYTES + MVID_FRAME_HEADER_BYTES], 16u64, 16u32) == .Some(VideoError.Truncated)
+
+    let trailing: Vec<u8> = valid_stream.clone()
+    trailing.push(0x99u8)
+    assert t_stream_err(trailing.view_of(), 16u64, 16u32) == .Some(VideoError.BadRle)
+
+    // Zero-frame stream with exact 32-byte header and no RLE flag is accepted.
+    let zero_hdr: Vec<u8> = hdr_ok.clone()
+    wire.put_u32_le(mut zero_hdr.view_of_mut(), 20u64, MVID_FLAG_NONE)
+    wire.put_u32_le(mut zero_hdr.view_of_mut(), 24u64, 0u32)
+    assert t_stream_err(zero_hdr.view_of(), 16u64, 16u32) == .None
 }

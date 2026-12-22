@@ -888,3 +888,655 @@ test "sdk_zero_alloc_steady_tick" {
     }
     sim_close(move s)
 }
+
+// ---------------------------------------------------------------------------
+// 13. `Host` fidelity edge cases (mods, chars, messaging, mod_info, cfg, dt)
+// ---------------------------------------------------------------------------
+
+test "sdk_host_fidelity_edge_cases" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.mods.push(ModInfo { slot: 0u32, caps_mask: 0xAAu64, hooks_mask: 0x55u64, traps: 2u32, enabled: true, last_us: 77u32 })
+        st.mod_ids.push("alpha")
+        // Extra mod_id beyond `mods.len()` must stay hidden from `mod_id`.
+        st.mod_ids.push("orphan")
+        st.assets.insert(channel_hash("empty:blob"), Vec.new<u8>())
+    })
+
+    // Modifier keys: L/R Shift, L/R Ctrl, L/R Alt (342/346), L/R Super (343/347), plus direct mask.
+    sim_set_key(s, KEY_RIGHT_SHIFT, true)
+    provide { SimHost(s) } { assert Host.key_mods() == MOD_SHIFT }
+    sim_set_key(s, KEY_RIGHT_SHIFT, false)
+    sim_set_key(s, KEY_RIGHT_CONTROL, true)
+    provide { SimHost(s) } { assert Host.key_mods() == MOD_CTRL }
+    sim_set_key(s, KEY_RIGHT_CONTROL, false)
+    sim_set_key(s, KEY_LEFT_ALT, true)
+    provide { SimHost(s) } { assert Host.key_mods() == MOD_ALT }
+    sim_set_key(s, KEY_LEFT_ALT, false)
+    sim_set_key(s, 346u32, true)
+    provide { SimHost(s) } { assert Host.key_mods() == MOD_ALT }
+    sim_set_key(s, 346u32, false)
+    sim_set_key(s, 343u32, true)
+    provide { SimHost(s) } { assert Host.key_mods() == MOD_SUPER }
+    sim_set_key(s, 343u32, false)
+    sim_set_key(s, 347u32, true)
+    provide { SimHost(s) } { assert Host.key_mods() == MOD_SUPER }
+    sim_set_key(s, 347u32, false)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.key_mods = MOD_ALT | MOD_SUPER
+    })
+    provide { SimHost(s) } { assert Host.key_mods() == (MOD_ALT | MOD_SUPER) }
+
+    // Typed chars: zero-length buffer, truncation, repeated non-consuming reads.
+    sim_push_char(s, 0x41u32)
+    sim_push_char(s, 0x42u32)
+    sim_push_char(s, 0x1F525u32)
+    provide { SimHost(s) } {
+        let empty_chars: [u32; 0] = []
+        assert Host.chars(mut empty_chars) == 0u32
+        let two: [u32; 2] = [0u32; 2]
+        assert Host.chars(mut two) == 2u32
+        assert two[0u64] == 0x41u32 && two[1u64] == 0x42u32
+        let all: [u32; 4] = [0u32; 4]
+        assert Host.chars(mut all) == 3u32 && all[2u64] == 0x1F525u32
+
+        // Out-of-range key and mouse button never trap.
+        assert !Host.key(512u32)
+        assert !Host.tapped(512u32)
+        assert !Host.mouse_down(32u32)
+        assert !Host.mouse_down(999u32)
+
+        // mod_info / mod_id / mod_toggle fidelity.
+        assert Host.mod_count() == 1u32
+        assert Host.mod_id(0u32) == "alpha"
+        assert Host.mod_id(1u32) == ""
+        let oob: ModInfo = Host.mod_info(5u32)
+        assert oob.slot == 5u32 && !oob.enabled && oob.caps_mask == 0u64 && oob.hooks_mask == 0u64 && oob.traps == 0u32 && oob.last_us == 0u32
+        Host.mod_toggle(0u32, false)
+        let toggled: ModInfo = Host.mod_info(0u32)
+        assert !toggled.enabled && toggled.caps_mask == 0xAAu64 && toggled.hooks_mask == 0x55u64 && toggled.traps == 2u32 && toggled.last_us == 77u32
+        Host.mod_toggle(99u32, true)
+
+        // Empty 0-byte asset returns 0 (distinct from -1 missing).
+        let empty_out: [u8; 0] = []
+        assert Host.asset(channel_hash("empty:blob"), mut empty_out) == 0i64
+        assert Host.asset(channel_hash("no:such"), mut empty_out) == -1i64
+
+        // cfg_f32 rejects NaN / inf / whitespace-only and accepts negative/zero.
+        Host.set_cfg("f_nan", "NaN")
+        Host.set_cfg("f_inf", "inf")
+        Host.set_cfg("f_ninf", "-inf")
+        Host.set_cfg("f_ws", "   ")
+        Host.set_cfg("f_neg", "-3.5")
+        Host.set_cfg("f_zero", "0")
+        assert cfg_f32("f_nan", 1.25f32) == 1.25f32
+        assert cfg_f32("f_inf", 1.25f32) == 1.25f32
+        assert cfg_f32("f_ninf", 1.25f32) == 1.25f32
+        assert cfg_f32("f_ws", 1.25f32) == 1.25f32
+        assert cfg_f32("f_neg", 0.0f32) == -3.5f32
+        assert cfg_f32("f_zero", 9.0f32) == 0.0f32
+    }
+
+    // Messaging: loopback=false does not populate inbox; oversized payload rejected; FIFO across 3 channels.
+    let ch1: u64 = channel_hash("test:c1")
+    let ch2: u64 = channel_hash("test:c2")
+    let ch3: u64 = channel_hash("test:c3")
+    let empty_pkt: [u8; 0] = []
+    let too_big: Vec<u8> = Vec.filled<u8>(wire.PACKET_MAX_PAYLOAD_BYTES + 1u64, 1u8)
+    provide { SimHost(s) } {
+        assert Host.send_to(1u32, ch1, [11u8])
+        assert Host.send_all(ch1, empty_pkt)
+        assert Host.send_tracking(0i32, 1i32, 2i32, ch1, [22u8])
+        assert Host.send_server(ch1, [33u8])
+        let rx: [u8; 4] = [0u8; 4]
+        assert Host.recv(ch1, mut rx) is .None
+
+        assert !Host.send_to(1u32, ch1, too_big.view_of())
+        assert !Host.send_all(ch1, too_big.view_of())
+        assert !Host.send_tracking(0i32, 0i32, 0i32, ch1, too_big.view_of())
+        assert !Host.send_server(ch1, too_big.view_of())
+    }
+    let sent_count_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.sent.len() == 4u64 && st.inbox.len() == 0u64
+    })
+    assert sent_count_ok
+
+    sim_push_packet(s, ch1, 1u32, [10u8, 20u8])
+    sim_push_packet(s, ch2, 2u32, [30u8])
+    sim_push_packet(s, ch1, 3u32, [40u8])
+    sim_push_packet(s, ch3, 4u32, empty_pkt)
+    provide { SimHost(s) } {
+        let zero_rx: [u8; 0] = []
+        assert Host.recv(ch1, mut zero_rx) is .Some((1u32, 2u32))
+        assert Host.recv(ch3, mut zero_rx) is .Some((4u32, 0u32))
+        let rx: [u8; 4] = [0u8; 4]
+        assert Host.recv(ch1, mut rx) is .Some((3u32, 1u32)) && rx[0u64] == 40u8
+        assert Host.recv(ch1, mut rx) is .None
+        assert Host.recv(ch2, mut rx) is .Some((2u32, 1u32)) && rx[0u64] == 30u8
+        assert Host.recv(ch2, mut rx) is .None
+    }
+
+    // sim_advance_frame with zero, negative, NaN, +Inf, and huge dt never traps or shrinks time_ns.
+    let z: f32 = 0.0f32
+    let bad_dts: [f32; 4] = [0.0f32, -0.5f32, z / z, 1.0f32 / z]
+    let bi: u64 = 0u64
+    while bi < bad_dts.len() {
+        let bad: f32 = bad_dts[bi]
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.dt = bad
+            st.time_ns = 1000u64
+        })
+        sim_advance_frame(s)
+        let t_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.time_ns == 1000u64
+        })
+        assert t_ok
+        bi += 1u64
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.dt = 1.0e20f32
+        st.time_ns = std.u64.MAX - 10u64
+    })
+    sim_advance_frame(s)
+    let sat_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.time_ns == std.u64.MAX
+    })
+    assert sat_ok
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 14. `Ui` layer/clip nesting, `hovered_ingredient`, `slot`, and `begin_tooltip`
+// ---------------------------------------------------------------------------
+
+test "sdk_ui_layer_clip_tooltip_and_slot_fidelity" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.viewport_w = 400i32
+        st.viewport_h = 300i32
+        st.current_clip = rect(0.0f32, 0.0f32, 400.0f32, 300.0f32)
+        st.pointer_x = 15.0f32
+        st.pointer_y = 15.0f32
+    })
+    let z: f32 = 0.0f32
+    let nan32: f32 = z / z
+    let inf32: f32 = 1.0f32 / z
+    let ninf32: f32 = -1.0f32 / z
+    let gem: ItemView = ItemView {
+        id: "minecraft:diamond"
+        nbt_hash: 0u64
+        count: 3u32
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: true
+        is_fluid: false
+    }
+
+    provide { SimHost(s) } {
+        // Clip out (10..30, 10..30) using [100..200].
+        Ui.push_clip(rect(100.0f32, 100.0f32, 100.0f32, 100.0f32))
+        assert !Ui.sense("hidden_base", UiRole.Button, "H", rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)).hovered
+
+        // Spurious pop_layer at root Base must be a no-op and preserve the active clip.
+        Ui.pop_layer()
+        assert !Ui.sense("still_hidden", UiRole.Button, "H", rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)).hovered
+
+        // Bg inherits the active clip; Drag resets it to full viewport (matching Popover and Tooltip).
+        Ui.push_layer(UiLayer.Bg)
+        assert !Ui.sense("hidden_bg", UiRole.Button, "H", rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)).hovered
+        Ui.pop_layer()
+
+        Ui.push_layer(UiLayer.Drag)
+        assert Ui.sense("visible_drag", UiRole.Button, "D", rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)).hovered
+        // Extra pop_clip inside Drag must not pop past Drag's clip floor into Base's clip.
+        Ui.pop_clip()
+        assert Ui.sense("still_visible_drag", UiRole.Button, "D", rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)).hovered
+        // Unclosed push_clip inside Drag must be unwound by pop_layer.
+        Ui.push_clip(rect(200.0f32, 200.0f32, 10.0f32, 10.0f32))
+        assert !Ui.sense("clipped_in_drag", UiRole.Button, "D", rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)).hovered
+        Ui.pop_layer()
+
+        // Base's [100..200] clip and its single clip_stack entry remain intact.
+        assert !Ui.sense("base_clip_restored", UiRole.Button, "H", rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)).hovered
+
+        // Clipped-out slot must NOT publish hovered_ingredient.
+        let _: SlotAction = Ui.slot("clipped_slot", gem, rect(10.0f32, 10.0f32, 18.0f32, 18.0f32))
+        assert Ui.hovered_ingredient() is .None
+
+        // Popping Base's single clip restores full viewport.
+        Ui.pop_clip()
+        assert Ui.sense("base_unclipped", UiRole.Button, "U", rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)).hovered
+
+        // NaN and negative-size clips collapse to empty instead of leaking unclipped hover.
+        Ui.push_clip(rect(nan32, 0.0f32, 400.0f32, 300.0f32))
+        assert !Ui.sense("nan_clipped", UiRole.Button, "N", rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)).hovered
+        Ui.pop_clip()
+        Ui.push_clip(rect(0.0f32, 0.0f32, -50.0f32, 300.0f32))
+        assert !Ui.sense("neg_clipped", UiRole.Button, "N", rect(10.0f32, 10.0f32, 20.0f32, 20.0f32)).hovered
+        Ui.pop_clip()
+
+        // Empty slot does not publish hovered_ingredient.
+        let _: SlotAction = Ui.slot("empty_slot", item_view_empty(), rect(10.0f32, 10.0f32, 18.0f32, 18.0f32))
+        assert Ui.hovered_ingredient() is .None
+
+        // Slot gestures: click -> PickupAll, right-click -> PickupHalf, Shift+click -> QuickMove, forced action consumed once.
+        sim_click(s, "s_pick")
+        assert Ui.slot("s_pick", gem, rect(10.0f32, 10.0f32, 18.0f32, 18.0f32)) == SlotAction.PickupAll
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let _: bool = st.right_clicks.insert("s_half")
+        })
+        assert Ui.slot("s_half", gem, rect(50.0f32, 50.0f32, 18.0f32, 18.0f32)) == SlotAction.PickupHalf
+        sim_set_key(s, KEY_LEFT_SHIFT, true)
+        sim_click(s, "s_shift")
+        assert Ui.slot("s_shift", gem, rect(50.0f32, 50.0f32, 18.0f32, 18.0f32)) == SlotAction.QuickMove
+        sim_set_key(s, KEY_LEFT_SHIFT, false)
+        sim_set_slot_action(s, "s_drop", SlotAction.Drop { full_stack: true })
+        sim_click(s, "s_drop")
+        assert Ui.slot("s_drop", gem, rect(50.0f32, 50.0f32, 18.0f32, 18.0f32)) == SlotAction.Drop { full_stack: true }
+        // Second read has no forced action left; queued click was not consumed by forced override.
+        assert Ui.slot("s_drop", gem, rect(50.0f32, 50.0f32, 18.0f32, 18.0f32)) == SlotAction.PickupAll
+        assert Ui.slot("s_drop", gem, rect(50.0f32, 50.0f32, 18.0f32, 18.0f32)) == SlotAction.None
+
+        // hovered_ingredient is readable multiple times without consuming.
+        match Ui.hovered_ingredient() {
+            .Some(h1) => assert h1.id == "minecraft:diamond" && h1.count == 3u32,
+            .None => assert false,
+        }
+        assert Ui.hovered_ingredient() is .Some(_)
+
+        // Inverted slider bounds and empty plot.
+        assert Ui.slider("inv_sld", "Inv", 50.0f32, 10.0f32, 2.0f32, rect(0.0f32, 0.0f32, 40.0f32, 10.0f32)) == 10.0f32
+        assert Ui.slider("inv_sld_lo", "Inv", -5.0f32, 10.0f32, 2.0f32, rect(0.0f32, 0.0f32, 40.0f32, 10.0f32)) == 2.0f32
+        let no_samples: [f32; 0] = []
+        Ui.plot("empty_plt", no_samples, rect(0.0f32, 0.0f32, 40.0f32, 10.0f32), 0xFFFFFFFFu32)
+
+        // begin_tooltip: bottom-right flips both left and above pointer.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.pointer_x = 390.0f32
+            st.pointer_y = 290.0f32
+        })
+        let t_br: Rect = Ui.begin_tooltip("br", 100.0f32, 40.0f32)
+        assert t_br.x >= 4.0f32 && t_br.x + t_br.w <= 390.0f32
+        assert t_br.y >= 4.0f32 && t_br.y + t_br.h <= 290.0f32
+        Ui.pop_layer()
+
+        // begin_tooltip: when neither side fits completely, pick the roomier side and clamp.
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.pointer_x = 180.0f32
+            st.pointer_y = 100.0f32
+        })
+        let t_room: Rect = Ui.begin_tooltip("room", 250.0f32, 40.0f32)
+        assert t_room.x == 146.0f32 && t_room.w == 250.0f32 && t_room.x + t_room.w == 396.0f32
+        Ui.pop_layer()
+
+        // begin_tooltip: oversized dimensions clamp inside viewport margin.
+        let t_big: Rect = Ui.begin_tooltip("big", 900.0f32, 700.0f32)
+        assert t_big.x == 4.0f32 && t_big.y == 4.0f32 && t_big.w == 392.0f32 && t_big.h == 292.0f32
+        Ui.pop_layer()
+
+        // begin_tooltip: non-finite / negative dimensions clamp to 0 size; non-finite pointers clamp inside viewport.
+        let t_bad: Rect = Ui.begin_tooltip("bad", inf32, nan32)
+        assert t_bad.w == 0.0f32 && t_bad.h == 0.0f32 && t_bad.x >= 4.0f32 && t_bad.y >= 4.0f32
+        Ui.pop_layer()
+
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.pointer_x = ninf32
+            st.pointer_y = nan32
+        })
+        let t_ptr: Rect = Ui.begin_tooltip("ptr", 80.0f32, 30.0f32)
+        assert std.f32.is_finite(t_ptr.x) && std.f32.is_finite(t_ptr.y)
+        assert t_ptr.x >= 4.0f32 && t_ptr.x + t_ptr.w <= 396.0f32
+        assert t_ptr.y >= 4.0f32 && t_ptr.y + t_ptr.h <= 296.0f32
+        Ui.pop_layer()
+
+        // begin_tooltip: tiny 4x4 viewport keeps rect strictly inside [0, 4] x [0, 4].
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.viewport_w = 4i32
+            st.viewport_h = 4i32
+            st.pointer_x = 2.0f32
+            st.pointer_y = 2.0f32
+        })
+        let t_tiny: Rect = Ui.begin_tooltip("tiny", 50.0f32, 50.0f32)
+        assert t_tiny.x == 0.0f32 && t_tiny.y == 0.0f32 && t_tiny.w == 4.0f32 && t_tiny.h == 4.0f32
+        Ui.pop_layer()
+    }
+
+    let stacks_clean: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.current_layer == UiLayer.Base && st.layer_stack.len() == 0u64 && st.clip_stack.len() == 0u64
+    })
+    assert stacks_clean
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 15. `Gpu` fidelity edge cases (formats, sub-rect, empty line_draw, ID wrap)
+// ---------------------------------------------------------------------------
+
+test "sdk_gpu_fidelity_edge_cases" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    provide { SimHost(s) } {
+        assert Gpu.tex_create(16u32, 0u32, TEX_FMT_RGBA8, 0u32) == 0u32
+        assert Gpu.tex_create(16385u32, 1u32, TEX_FMT_R8, 0u32) == 0u32
+        // 4096 * 4096 * 8 = 128 MiB > 64 MiB cap.
+        assert Gpu.tex_create(4096u32, 4096u32, TEX_FMT_RGBA16F, 0u32) == 0u32
+
+        let r8: u32 = Gpu.tex_create(3u32, 2u32, TEX_FMT_R8, TEX_FLAG_LINEAR | TEX_FLAG_REPEAT)
+        assert r8 != 0u32
+        assert Gpu.tex_upload(r8, 1u32, 0u32, 2u32, 2u32, [10u8, 20u8, 30u8, 40u8])
+        assert !Gpu.tex_upload(r8, 1u32, 0u32, 2u32, 2u32, [10u8, 20u8, 30u8])
+        assert !Gpu.tex_upload(r8, 2u32, 0u32, 2u32, 1u32, [1u8, 2u8])
+        let no_bytes: [u8; 0] = []
+        assert Gpu.tex_upload(r8, 0u32, 0u32, 0u32, 1u32, no_bytes)
+
+        let f16: u32 = Gpu.tex_create(2u32, 1u32, TEX_FMT_RGBA16F, 0u32)
+        assert f16 != 0u32
+        assert !Gpu.tex_upload(f16, 0u32, 0u32, 1u32, 1u32, [1u8; 7])
+        assert Gpu.tex_upload(f16, 1u32, 0u32, 1u32, 1u32, [9u8; 8])
+
+        // Empty line_draw is skipped (matches RuntimeGpu).
+        let no_segs: [BeamSegment; 0] = []
+        Gpu.line_draw(no_segs, true)
+        Gpu.line_draw(no_segs, false)
+
+        // Material hint update replaces value in the same 1-based slot.
+        let h1: MaterialHint = MaterialHint {
+            emissive_rgba: [1u8, 2u8, 3u8, 4u8]
+            pbr_params: [0u8; 4]
+            normal_uv_delta: [0i16; 2]
+            light_color_f0: [0u8; 4]
+        }
+        let h2: MaterialHint = MaterialHint {
+            emissive_rgba: [9u8, 8u8, 7u8, 6u8]
+            pbr_params: [0u8; 4]
+            normal_uv_delta: [0i16; 2]
+            light_color_f0: [0u8; 4]
+        }
+        let mh: u64 = channel_hash("test:mat")
+        assert Gpu.register_material_hint(mh, h1) == 1u16
+        assert Gpu.register_material_hint(mh, h2) == 1u16
+    }
+
+    // Texture ID exhaustion guard at u32::MAX and 0.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.next_tex_id = 0xFFFF_FFFFu32
+    })
+    provide { SimHost(s) } {
+        assert Gpu.tex_create(1u32, 1u32, TEX_FMT_R8, 0u32) == 0xFFFF_FFFFu32
+        assert Gpu.tex_create(1u32, 1u32, TEX_FMT_R8, 0u32) == 0u32
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.textures[0u64].uploads == 1u32
+            && st.textures[0u64].pixels[0u64] == 0u8
+            && st.textures[0u64].pixels[1u64] == 10u8
+            && st.textures[0u64].pixels[2u64] == 20u8
+            && st.textures[0u64].pixels[3u64] == 0u8
+            && st.textures[0u64].pixels[4u64] == 30u8
+            && st.textures[0u64].pixels[5u64] == 40u8
+            && st.textures[1u64].pixels[7u64] == 0u8
+            && st.textures[1u64].pixels[8u64] == 9u8
+            && st.beam_draws.len() == 0u64
+            && st.material_hints.len() == 1u64
+            && st.material_hints[0u64].1.emissive_rgba[0u64] == 9u8
+    })
+    assert ok
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 16. `World` fidelity edge cases (weather, emit_ore, raycast, fill_box, storage)
+// ---------------------------------------------------------------------------
+
+test "sdk_world_fidelity_edge_cases" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let z: f32 = 0.0f32
+    let nan32: f32 = z / z
+    let inf32: f32 = 1.0f32 / z
+    let zd: f64 = 0.0f64
+    let nand: f64 = zd / zd
+    let infd: f64 = 1.0f64 / zd
+
+    let _peid: ai.EntityId = sim_add_player(s, 1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    sim_add_storage_port(s, 0i32, 0i32, 64i32, 0i32, 1u8 << mesh.FACE_NORTH, resource.kind_mask_bit(resource.ResourceKind.Item), 2u64, 64i64)
+    sim_add_storage_port(s, 0i32, 1i32, 64i32, 0i32, 0u8, resource.kind_mask_all(), 1u64, 64i64)
+
+    let item_m1: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 10u32, 1u32)
+    let item_m2: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 10u32, 2u32)
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.cursor_grabbed = true
+        st.dim = -1i32
+        st.rain = 2.5f32
+        st.thunder = -0.5f32
+        st.world_time = -6000i64
+        let end_dim: DimWorld = DimWorld.new(1i32)
+        end_dim.has_weather_override = true
+        end_dim.rain = nan32
+        end_dim.thunder = 9.0f32
+        end_dim.has_time_override = true
+        end_dim.time_ticks = std.i64.MIN
+        st.dims.push(move end_dim)
+    })
+
+    provide { SimHost(s) } {
+        // Weather clamped to [0, 1] and negative / i64::MIN time01 in [0, 1).
+        assert World.rain(0i32) == 1.0f32
+        assert World.thunder(0i32) == 0.0f32
+        assert World.rain(1i32) == 0.0f32
+        assert World.thunder(1i32) == 1.0f32
+        let t_neg: f32 = World.time01(0i32)
+        assert t_neg > 0.749f32 && t_neg < 0.751f32
+        let t_min: f32 = World.time01(1i32)
+        assert t_min >= 0.0f32 && t_min < 1.0f32
+
+        // emit_ore writes block into active st.dim (-1), not other dims.
+        World.emit_ore(3i32, 15i32, -4i32, 88u16)
+        assert World.get_block(-1i32, 3i32, 15i32, -4i32) == 88u32
+        assert World.get_block(0i32, 3i32, 15i32, -4i32) == 0u32
+
+        // open_screen ungrabs cursor for existing player, not for missing player.
+        assert !World.open_screen(999u32, 1u16, 0i32, 0i32, 64i32, 0i32)
+        assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool { st.cursor_grabbed })
+        assert World.open_screen(1u32, 7u16, 0i32, 0i32, 64i32, 0i32)
+        assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool { !st.cursor_grabbed })
+
+        // fill_box partially inverted axes + negative coords + single voxel + dim isolation.
+        World.fill_box(0i32, -1i32, -10i32, 5i32, -3i32, -9i32, 4i32, 12u32)
+        assert World.get_block(0i32, -3i32, -10i32, 4i32) == 12u32
+        assert World.get_block(0i32, -1i32, -9i32, 5i32) == 12u32
+        assert World.get_block(0i32, -4i32, -10i32, 4i32) == 0u32
+        assert World.get_block(1i32, -2i32, -10i32, 4i32) == 0u32
+        World.fill_box(0i32, 20i32, 20i32, 20i32, 20i32, 20i32, 20i32, 33u32)
+        assert World.get_block(0i32, 20i32, 20i32, 20i32) == 33u32
+
+        // sees_sky at y = i32::MIN returns promptly; block at y = 319 blocks y = 318.
+        World.set_block(0i32, 50i32, 319i32, 50i32, 1u32)
+        assert World.sees_sky(0i32, 50i32, 319i32, 50i32)
+        assert !World.sees_sky(0i32, 50i32, 318i32, 50i32)
+        assert !World.sees_sky(0i32, 50i32, std.i32.MIN, 50i32)
+        assert World.sees_sky(0i32, 51i32, std.i32.MIN, 51i32)
+
+        // Raycast all 6 faces against block (20, 20, 20).
+        let c: Vec3d = Vec3d { x: 20.5f64, y: 20.5f64, z: 20.5f64 }
+        match World.raycast(0i32, Vec3d { x: c.x - 2.0f64, y: c.y, z: c.z }, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, 5.0f32) {
+            .Some(h) => assert h.face == mesh.FACE_WEST && h.block_id == 33u32,
+            .None => assert false,
+        }
+        match World.raycast(0i32, Vec3d { x: c.x + 2.0f64, y: c.y, z: c.z }, Vec3d { x: -1.0f64, y: 0.0f64, z: 0.0f64 }, 5.0f32) {
+            .Some(h) => assert h.face == mesh.FACE_EAST,
+            .None => assert false,
+        }
+        match World.raycast(0i32, Vec3d { x: c.x, y: c.y - 2.0f64, z: c.z }, Vec3d { x: 0.0f64, y: 1.0f64, z: 0.0f64 }, 5.0f32) {
+            .Some(h) => assert h.face == mesh.FACE_DOWN,
+            .None => assert false,
+        }
+        match World.raycast(0i32, Vec3d { x: c.x, y: c.y + 2.0f64, z: c.z }, Vec3d { x: 0.0f64, y: -1.0f64, z: 0.0f64 }, 5.0f32) {
+            .Some(h) => assert h.face == mesh.FACE_UP,
+            .None => assert false,
+        }
+        match World.raycast(0i32, Vec3d { x: c.x, y: c.y, z: c.z - 2.0f64 }, Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }, 5.0f32) {
+            .Some(h) => assert h.face == mesh.FACE_NORTH,
+            .None => assert false,
+        }
+        match World.raycast(0i32, Vec3d { x: c.x, y: c.y, z: c.z + 2.0f64 }, Vec3d { x: 0.0f64, y: 0.0f64, z: -1.0f64 }, 5.0f32) {
+            .Some(h) => assert h.face == mesh.FACE_SOUTH,
+            .None => assert false,
+        }
+        // Invalid origin / dir / max_dist return .None safely.
+        assert World.raycast(0i32, Vec3d { x: nand, y: 0.0f64, z: 0.0f64 }, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, 10.0f32) is .None
+        assert World.raycast(0i32, Vec3d { x: infd, y: 0.0f64, z: 0.0f64 }, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, 10.0f32) is .None
+        assert World.raycast(0i32, Vec3d { x: 1.0e12f64, y: 0.0f64, z: 0.0f64 }, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, 10.0f32) is .None
+        assert World.raycast(0i32, c, Vec3d { x: 1.0e200f64, y: 0.0f64, z: 0.0f64 }, 10.0f32) is .None
+        assert World.raycast(0i32, c, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, -1.0f32) is .None
+        assert World.raycast(0i32, c, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, nan32) is .None
+        assert World.raycast(0i32, c, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, inf32) is .None
+        // Distance cutoff just short of face (1.4 < 1.5).
+        assert World.raycast(0i32, Vec3d { x: c.x - 2.0f64, y: c.y, z: c.z }, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, 1.4f32) is .None
+
+        // storage_transfer simulate vs real (insert + extract + revision/dirty invariant + meta + faces).
+        let zero_tr: TransferResult = World.storage_transfer(0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, item_m1, 0i64, false)
+        assert zero_tr.moved == 0i64 && zero_tr.remaining == 0i64
+        let bad_face: TransferResult = World.storage_transfer(0i32, 0i32, 64i32, 0i32, 6u8, item_m1, 5i64, false)
+        assert bad_face.moved == 0i64
+        // Port with face_mask == 0 rejects FACE_NONE.
+        let closed_port: TransferResult = World.storage_transfer(0i32, 1i32, 64i32, 0i32, mesh.FACE_NONE, item_m1, 5i64, false)
+        assert closed_port.moved == 0i64
+        // FACE_NONE accesses port with non-zero mask; simulate does not bump revision.
+        let sim_in: TransferResult = World.storage_transfer(0i32, 0i32, 64i32, 0i32, mesh.FACE_NONE, item_m1, 100i64, true)
+        assert sim_in.simulated && sim_in.moved == 100i64 && sim_in.remaining == 0i64
+        assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.storage_ports[0u64].inv.revision == 0u64 && st.storage_ports[0u64].inv.dirty_words[0u64] == 0u64
+        })
+        let real_in: TransferResult = World.storage_transfer(0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, item_m1, 100i64, false)
+        assert !real_in.simulated && real_in.moved == 100i64 && real_in.remaining == 0i64
+        let rev_after_in: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            st.storage_ports[0u64].inv.revision
+        })
+        assert rev_after_in == 1u64
+        // Meta mismatch extract returns 0.
+        assert World.storage_transfer(0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, item_m2, -10i64, false).moved == 0i64
+        // Simulate extract leaves inventory & revision unchanged.
+        let sim_out: TransferResult = World.storage_transfer(0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, item_m1, -40i64, true)
+        assert sim_out.simulated && sim_out.moved == -40i64 && sim_out.remaining == 0i64
+        assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.storage_ports[0u64].inv.revision == rev_after_in
+        })
+        let real_out: TransferResult = World.storage_transfer(0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, item_m1, -40i64, false)
+        assert !real_out.simulated && real_out.moved == -40i64 && real_out.remaining == 0i64
+        // storage_list with cap 0, cap 1 truncation, and full 2-slot read (64 - 40 = 24, 36).
+        let empty_list: [resource.ResourceStack; 0] = []
+        assert World.storage_list(0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, mut empty_list) == 0u32
+        let one_list: [resource.ResourceStack; 1] = [resource.stack_empty(); 1]
+        assert World.storage_list(0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, mut one_list) == 1u32 && one_list[0u64].amount == 24i64
+        let two_list: [resource.ResourceStack; 2] = [resource.stack_empty(); 2]
+        assert World.storage_list(0i32, 0i32, 64i32, 0i32, mesh.FACE_NORTH, mut two_list) == 2u32
+            && two_list[0u64].amount == 24i64
+            && two_list[1u64].amount == 36i64
+
+        // player_inv_transfer simulate vs real + aux_val preservation + out-of-range slot.
+        assert World.player_inv_transfer(1u32, 0u16, item_m1, 10i64, true).moved == 10i64
+        assert stack_handle_is_empty(World.player_inv_get(1u32, 0u16))
+        assert World.player_inv_transfer(1u32, 0u16, item_m1, 10i64, false).moved == 10i64
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let cur: StackHandle = st.players[0u64].inv[0u64]
+            st.players[0u64].inv[0u64] = StackHandle { key: cur.key, amount: cur.amount, aux_val: 0xBEEFu64 }
+        })
+        assert World.player_inv_transfer(1u32, 0u16, item_m1, -4i64, true).moved == -4i64
+        assert World.player_inv_get(1u32, 0u16).amount == 10i64
+        assert World.player_inv_transfer(1u32, 0u16, item_m1, -4i64, false).moved == -4i64
+        let after_part: StackHandle = World.player_inv_get(1u32, 0u16)
+        assert after_part.amount == 6i64 && after_part.aux_val == 0xBEEFu64
+        assert World.player_inv_transfer(1u32, 99u16, item_m1, 1i64, false).moved == 0i64
+
+        // entity_query_box with inverted bounds and NaN bounds.
+        let qbuf: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+        assert World.entity_query_box(0i32, Vec3d { x: 5.0f64, y: 70.0f64, z: 5.0f64 }, Vec3d { x: -5.0f64, y: 60.0f64, z: -5.0f64 }, mut qbuf) == 1u32
+        assert World.entity_query_box(0i32, Vec3d { x: nand, y: 60.0f64, z: -5.0f64 }, Vec3d { x: 5.0f64, y: 70.0f64, z: 5.0f64 }, mut qbuf) == 0u32
+
+        // XP across all 3 vanilla curve brackets (level 31 = 1507 XP) and i32::MAX saturation.
+        assert World.player_add_xp(1u32, 1507i32) == 1507i32
+        let (lvl31, prog31, _tot31): (i32, f32, i32) = World.player_xp(1u32)
+        assert lvl31 == 31i32 && prog31 == 0.0f32
+        assert World.player_add_xp(1u32, 2147483647i32) == 2147483647i32
+        assert World.player_add_xp(1u32, std.i32.MIN) == 0i32
+
+        // 0-byte save blob returns 0 (distinct from -1 missing).
+        let bk: u64 = channel_hash("test:empty_blob")
+        let no_b: [u8; 0] = []
+        assert World.save_blob(bk, no_b)
+        assert World.load_blob(bk, mut no_b) == 0i64
+    }
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 17. `Data` fidelity edge cases (corrupt pack, desynced tags, empty entries)
+// ---------------------------------------------------------------------------
+
+test "sdk_data_fidelity_edge_cases" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    let junk: Vec<u8> = Vec.new<u8>()
+    junk.push(0xDEu8)
+    junk.push(0xADu8)
+    junk.push(0xBEu8)
+    sim_set_content_pack(s, move junk)
+
+    let bad_tag: u64 = channel_hash("c:desynced")
+    let loc_k: u64 = channel_hash("k.empty")
+    let fcc: u32 = 0x54455354u32
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.tag_hashes.push(bad_tag)
+        st.locale.insert(loc_k, Vec.new<u8>())
+        st.bin_subtables.insert(fcc, Vec.new<u8>())
+    })
+
+    let k: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 1u32, 0u32)
+    provide { SimHost(s) } {
+        assert Data.block_count() == 0u32
+        assert Data.item_count() == 0u32
+        assert Data.find_block(1u64) is .None
+        assert Data.find_item(1u64) is .None
+        assert Data.find_fluid(1u64) is .None
+        assert Data.find_chemical(1u64) is .None
+        assert Data.find_entity(1u64) is .None
+        assert !Data.tag_has(bad_tag, k)
+        let probe: [u8; 0] = []
+        assert Data.localize(loc_k, mut probe) == 0u32
+        assert Data.read_bin_subtable(fcc, mut probe) == 0i64
+        assert Data.read_bin_subtable(0x11223344u32, mut probe) == -1i64
+    }
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 18. Zero-allocation check on `rect`, `Vec3d`, and pure SDK value helpers
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_rect_vec3d_helpers(x: f32, y: f32, w: f32, h: f32, a: Vec3d, b: Vec3d) -> (Rect, f64, u64) {
+    let r: Rect = rect(x, y, w, h)
+    let dx: f64 = b.x - a.x
+    let dy: f64 = b.y - a.y
+    let dz: f64 = b.z - a.z
+    let mid: Vec3d = Vec3d { x: (a.x + b.x) * 0.5f64, y: (a.y + b.y) * 0.5f64, z: (a.z + b.z) * 0.5f64 }
+    let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+    let bp: u64 = pack_block_pos(-12i32, -64i32, 340i32)
+    let cp: u64 = pack_chunk_pos(-3i32, 8i32)
+    let iv: ItemView = item_view_empty()
+    let inter: Interaction = interaction_none()
+    let sh: StackHandle = stack_handle_empty()
+    let ch: u64 = channel_hash("marrow:ping")
+    let tag: u64 = bp ^ cp ^ ch ^ iv.count.to_u64() ^ inter.hover_ms.to_u64() ^ (if stack_handle_is_empty(sh) { 1u64 } else { 0u64 })
+    let shifted: Rect = rect(r.x + mid.x.to_f32(), r.y + mid.y.to_f32(), r.w, r.h)
+    (shifted, dist_sq, tag)
+}
+
+test "sdk_zero_alloc_rect_and_vec3d_helpers" {
+    let a: Vec3d = Vec3d { x: 1.0f64, y: 2.0f64, z: 3.0f64 }
+    let b: Vec3d = Vec3d { x: 5.0f64, y: 6.0f64, z: 7.0f64 }
+    let (r, d2, tag): (Rect, f64, u64) = zero_alloc_rect_vec3d_helpers(4.0f32, 8.0f32, 16.0f32, 32.0f32, a, b)
+    assert r.x == 7.0f32 && r.y == 12.0f32 && r.w == 16.0f32 && r.h == 32.0f32
+    assert d2 == 48.0f64
+    assert tag != 0u64
+}

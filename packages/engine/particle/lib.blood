@@ -113,6 +113,33 @@ priv fn non_neg_f32(v: f32) -> f32 {
     if v > 0.0f32 && std.f32.is_finite(v) { v } else { 0.0f32 }
 }
 
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Returns the minimum safe slot count bounded by `pool.cap` and every SoA column length.
+priv fn pool_safe_cap(pool: ParticlePool) -> u64 {
+    let n: u64 = min_u64(pool.cap.to_u64(), pool.px.len())
+    n = min_u64(n, pool.py.len())
+    n = min_u64(n, pool.pz.len())
+    n = min_u64(n, pool.vx.len())
+    n = min_u64(n, pool.vy.len())
+    n = min_u64(n, pool.vz.len())
+    n = min_u64(n, pool.age.len())
+    n = min_u64(n, pool.max_age.len())
+    n = min_u64(n, pool.size_start.len())
+    n = min_u64(n, pool.size_end.len())
+    n = min_u64(n, pool.gravity.len())
+    n = min_u64(n, pool.drag.len())
+    n = min_u64(n, pool.rot.len())
+    n = min_u64(n, pool.rot_vel.len())
+    n = min_u64(n, pool.col_start.len())
+    n = min_u64(n, pool.col_end.len())
+    n = min_u64(n, pool.sprite_id.len())
+    n = min_u64(n, pool.blend.len())
+    min_u64(n, pool.emissive.len())
+}
+
 /// Pre-allocated, contiguous Structure-of-Arrays (SoA) GPU-ready particle pool.
 ///
 /// Live particles always occupy the dense prefix `0..alive_count`. Expired
@@ -227,7 +254,7 @@ pub fn ParticlePool.spawn(
     blend: BlendKind,
     emissive: u8,
 ) -> bool {
-    if pool.alive_count >= pool.cap {
+    if pool.alive_count.to_u64() >= pool_safe_cap(pool) {
         return false
     }
     if !(max_age > 0.0f32) || !std.f32.is_finite(max_age) {
@@ -293,7 +320,7 @@ pub fn ParticlePool.step(mut pool: ParticlePool, dt_s: f32) {
         return
     }
     let dt64: f64 = dt_s.to_f64()
-    let alive: u64 = pool.alive_count.to_u64()
+    let alive: u64 = min_u64(pool.alive_count.to_u64(), pool_safe_cap(pool))
     let i: u64 = 0u64
     while i < alive {
         let next_age: f32 = pool.age[i] + dt_s
@@ -314,19 +341,41 @@ pub fn ParticlePool.step(mut pool: ParticlePool, dt_s: f32) {
                 } else {
                     0.0f32
                 }
-                vx = vx * damp
-                vy = vy * damp
-                vz = vz * damp
+                if damp == 0.0f32 {
+                    vx = 0.0f32
+                    vy = 0.0f32
+                    vz = 0.0f32
+                } else {
+                    vx = vx * damp
+                    vy = vy * damp
+                    vz = vz * damp
+                }
             }
-            pool.vx[i] = vx
-            pool.vy[i] = vy
-            pool.vz[i] = vz
-            pool.px[i] = pool.px[i] + vx.to_f64() * dt64
-            pool.py[i] = pool.py[i] + vy.to_f64() * dt64
-            pool.pz[i] = pool.pz[i] + vz.to_f64() * dt64
-            pool.rot[i] = pool.rot[i] + pool.rot_vel[i] * dt_s
-            pool.age[i] = next_age
-            i = i + 1u64
+            let nx: f64 = pool.px[i] + vx.to_f64() * dt64
+            let ny: f64 = pool.py[i] + vy.to_f64() * dt64
+            let nz: f64 = pool.pz[i] + vz.to_f64() * dt64
+            if !std.f32.is_finite(vx)
+                || !std.f32.is_finite(vy)
+                || !std.f32.is_finite(vz)
+                || !std.f64.is_finite(nx)
+                || !std.f64.is_finite(ny)
+                || !std.f64.is_finite(nz)
+            {
+                alive = alive - 1u64
+                if i != alive {
+                    copy_slot(mut pool, i, alive)
+                }
+            } else {
+                pool.vx[i] = vx
+                pool.vy[i] = vy
+                pool.vz[i] = vz
+                pool.px[i] = nx
+                pool.py[i] = ny
+                pool.pz[i] = nz
+                pool.rot[i] = finite_or_zero_f32(pool.rot[i] + pool.rot_vel[i] * dt_s)
+                pool.age[i] = next_age
+                i = i + 1u64
+            }
         }
     }
     pool.alive_count = alive.to_u32()

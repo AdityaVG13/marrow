@@ -55,7 +55,7 @@ pub struct ArenaConfig {
     pub mc_version: str,
     /// Exact target `world_version` written to `Data.DataVersion` and `Data.Version.Id`.
     pub data_version: i32,
-    /// Deterministic 64-bit world generation seed (defaults to `42`).
+    /// Deterministic 64-bit world generation seed (defaults to `DEFAULT_ARENA_SEED`, `0x6D6172726F77`).
     pub seed: i64,
     /// Initial time of day in ticks (for example `6000` for noon or `12250` for golden hour).
     pub day_time: i64,
@@ -71,6 +71,36 @@ pub struct ArenaConfig {
     pub allow_commands: bool,
     /// Namespaced biome ID for the superflat generator (defaults to `"minecraft:plains"`).
     pub flat_biome: str,
+}
+
+/// Optional chat-noise game-rule overrides for generated arena worlds.
+///
+/// Leaving a field as `.None` omits that game rule so `build_arena_world_files_with_rules`
+/// matches `build_arena_world_files` byte-for-byte. Setting `.Some(false)` writes both the
+/// legacy `1.21.1` string rule and the `26.1.2` split `game_rules.dat` boolean rule.
+@derive(Copy, Eq)
+pub struct ArenaRuleOptions {
+    /// Optional `sendCommandFeedback` (`1.21.1`) / `minecraft:send_command_feedback` (`26.1.2`) override.
+    pub send_command_feedback: Option<bool>,
+    /// Optional `announceAdvancements` (`1.21.1`) / `minecraft:show_advancement_messages` (`26.1.2`) override.
+    pub show_advancement_messages: Option<bool>,
+}
+
+/// Returns empty rule overrides (no extra game rules emitted beyond the arena defaults).
+pub fn ArenaRuleOptions.none() -> ArenaRuleOptions {
+    ArenaRuleOptions {
+        send_command_feedback: .None,
+        show_advancement_messages: .None,
+    }
+}
+
+/// Returns quiet-capture rule overrides disabling both command feedback and advancement
+/// chat announcements (`send_command_feedback: false`, `show_advancement_messages: false`).
+pub fn ArenaRuleOptions.quiet_capture() -> ArenaRuleOptions {
+    ArenaRuleOptions {
+        send_command_feedback: .Some(false),
+        show_advancement_messages: .Some(false),
+    }
 }
 
 /// One generated gzip-compressed NBT file inside a Minecraft singleplayer save folder.
@@ -219,7 +249,7 @@ priv fn populate_world_gen_settings(
     put_s(mut doc, e_bs, "type", "minecraft:the_end")
 }
 
-priv fn populate_legacy_game_rules(mut doc: nbt.NbtDoc, rules: u32) {
+priv fn populate_legacy_game_rules(mut doc: nbt.NbtDoc, rules: u32, extra: ArenaRuleOptions) {
     put_s(mut doc, rules, "doDaylightCycle", "false")
     put_s(mut doc, rules, "doWeatherCycle", "false")
     put_s(mut doc, rules, "doMobSpawning", "false")
@@ -228,6 +258,14 @@ priv fn populate_legacy_game_rules(mut doc: nbt.NbtDoc, rules: u32) {
     put_s(mut doc, rules, "doInsomnia", "false")
     put_s(mut doc, rules, "showDeathMessages", "false")
     put_s(mut doc, rules, "commandBlockOutput", "false")
+    match extra.send_command_feedback {
+        .None => {},
+        .Some(v) => put_s(mut doc, rules, "sendCommandFeedback", if v { "true" } else { "false" }),
+    }
+    match extra.show_advancement_messages {
+        .None => {},
+        .Some(v) => put_s(mut doc, rules, "announceAdvancements", if v { "true" } else { "false" }),
+    }
 }
 
 priv fn wrap_gzip_deterministic(raw: [u8]) -> Vec<u8> {
@@ -235,7 +273,7 @@ priv fn wrap_gzip_deterministic(raw: [u8]) -> Vec<u8> {
     let crc: u32 = std.hash.crc32(raw)
     let isize: u32 = (raw.len() & 0xFFFF_FFFFu64).to_u32()
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64 + deflated.len())
     // 10-byte RFC 1952 header with zeroed MTIME/FLG/XFL and unknown OS for determinism.
     out.push_byte(GZIP_ID1)
     out.push_byte(GZIP_ID2)
@@ -263,7 +301,7 @@ priv fn build_world_gen_settings_dat(cfg: ArenaConfig) -> Vec<u8> {
     encode_doc_gzip(doc)
 }
 
-priv fn build_game_rules_dat(cfg: ArenaConfig) -> Vec<u8> {
+priv fn build_game_rules_dat(cfg: ArenaConfig, extra: ArenaRuleOptions) -> Vec<u8> {
     let doc: nbt.NbtDoc = nbt.NbtDoc.new()
     let data: u32 = new_compound_in(mut doc, doc.root, "data")
     put_b(mut doc, data, "minecraft:advance_time", 0i8)
@@ -274,6 +312,14 @@ priv fn build_game_rules_dat(cfg: ArenaConfig) -> Vec<u8> {
     put_b(mut doc, data, "minecraft:spawn_phantoms", 0i8)
     put_b(mut doc, data, "minecraft:show_death_messages", 0i8)
     put_b(mut doc, data, "minecraft:command_block_output", 0i8)
+    match extra.send_command_feedback {
+        .None => {},
+        .Some(v) => put_b(mut doc, data, "minecraft:send_command_feedback", if v { 1i8 } else { 0i8 }),
+    }
+    match extra.show_advancement_messages {
+        .None => {},
+        .Some(v) => put_b(mut doc, data, "minecraft:show_advancement_messages", if v { 1i8 } else { 0i8 }),
+    }
     put_i(mut doc, doc.root, "DataVersion", cfg.data_version)
     encode_doc_gzip(doc)
 }
@@ -302,7 +348,8 @@ priv fn build_world_clocks_dat(cfg: ArenaConfig) -> Vec<u8> {
     encode_doc_gzip(doc)
 }
 
-/// Builds a deterministic RFC 1952 gzip-compressed Minecraft `level.dat` for `cfg`.
+/// Builds a deterministic RFC 1952 gzip-compressed Minecraft `level.dat` for `cfg`
+/// using default arena game rules (no extra `ArenaRuleOptions` overrides).
 ///
 /// The root compound is unnamed (`""`) and contains a `Data` compound matching
 /// vanilla Minecraft's schema (`version = 19133`, `DataVersion`, `LevelName`,
@@ -316,6 +363,12 @@ priv fn build_world_clocks_dat(cfg: ArenaConfig) -> Vec<u8> {
 /// generation settings, game rules, weather, and clocks take effect without
 /// triggering `FileFixerUpper` or `BackupConfirmScreen`.
 pub fn build_arena_level_dat(cfg: ArenaConfig) -> Vec<u8> {
+    build_arena_level_dat_with_rules(cfg, ArenaRuleOptions.none())
+}
+
+/// Builds a deterministic RFC 1952 gzip-compressed Minecraft `level.dat` for `cfg`
+/// with optional `extra` game-rule overrides appended to `Data.GameRules`.
+pub fn build_arena_level_dat_with_rules(cfg: ArenaConfig, extra: ArenaRuleOptions) -> Vec<u8> {
     let doc: nbt.NbtDoc = nbt.NbtDoc.new()
     let data: u32 = new_compound_in(mut doc, doc.root, "Data")
 
@@ -371,7 +424,7 @@ pub fn build_arena_level_dat(cfg: ArenaConfig) -> Vec<u8> {
     put_c(mut doc, data, "enabled_features", features)
 
     let rules: u32 = new_compound_in(mut doc, data, "GameRules")
-    populate_legacy_game_rules(mut doc, rules)
+    populate_legacy_game_rules(mut doc, rules, extra)
 
     let wgs: u32 = new_compound_in(mut doc, data, "WorldGenSettings")
     populate_world_gen_settings(mut doc, wgs, cfg.seed, cfg.flat_biome, false)
@@ -398,10 +451,17 @@ pub fn build_arena_level_dat(cfg: ArenaConfig) -> Vec<u8> {
 /// `data/minecraft/world_gen_settings.dat`, `data/minecraft/game_rules.dat`,
 /// `data/minecraft/weather.dat`, and `data/minecraft/world_clocks.dat`.
 pub fn build_arena_world_files(cfg: ArenaConfig) -> Vec<ArenaFile> {
+    build_arena_world_files_with_rules(cfg, ArenaRuleOptions.none())
+}
+
+/// Builds the complete set of gzip-compressed NBT files for `cfg` with optional `extra`
+/// game-rule overrides applied to `level.dat` (and `data/minecraft/game_rules.dat` when
+/// `data_version >= 4772`).
+pub fn build_arena_world_files_with_rules(cfg: ArenaConfig, extra: ArenaRuleOptions) -> Vec<ArenaFile> {
     let files: Vec<ArenaFile> = Vec.new<ArenaFile>()
     files.push(ArenaFile {
         rel_path: "level.dat",
-        bytes: build_arena_level_dat(cfg),
+        bytes: build_arena_level_dat_with_rules(cfg, extra),
     })
     if uses_split_saved_data(cfg.data_version) {
         files.push(ArenaFile {
@@ -410,7 +470,7 @@ pub fn build_arena_world_files(cfg: ArenaConfig) -> Vec<ArenaFile> {
         })
         files.push(ArenaFile {
             rel_path: "data/minecraft/game_rules.dat",
-            bytes: build_game_rules_dat(cfg),
+            bytes: build_game_rules_dat(cfg, extra),
         })
         files.push(ArenaFile {
             rel_path: "data/minecraft/weather.dat",
@@ -422,4 +482,10 @@ pub fn build_arena_world_files(cfg: ArenaConfig) -> Vec<ArenaFile> {
         })
     }
     files
+}
+
+/// Builds the complete arena world file set for `cfg` with both `send_command_feedback`
+/// and `show_advancement_messages` explicitly disabled for clean screenshot/video capture.
+pub fn build_quiet_arena_world_files(cfg: ArenaConfig) -> Vec<ArenaFile> {
+    build_arena_world_files_with_rules(cfg, ArenaRuleOptions.quiet_capture())
 }

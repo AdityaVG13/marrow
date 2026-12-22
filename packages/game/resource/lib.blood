@@ -26,6 +26,19 @@ pub const I64_MAX: i64 = 9223372036854775807i64
 /// Minimum `i64` value (`-2^63`).
 pub const I64_MIN: i64 = -9223372036854775807i64 - 1i64
 
+/// Canonical fluid and chemical units per millibucket (`1 mB = 81`).
+pub const FLUID_UNITS_PER_MB: i64 = 81i64
+
+/// Canonical fluid and chemical units per vanilla glass bottle (`1/3 Bucket = 27,000`).
+pub const FLUID_UNITS_PER_BOTTLE: i64 = 27_000i64
+
+/// Canonical fluid and chemical units per bucket (`1,000 mB = 81,000`).
+pub const FLUID_UNITS_PER_BUCKET: i64 = 81_000i64
+
+/// Maximum bucket table capacity (`2^60`), keeping `cap * 2` and `cap * 10` overflow-free.
+priv const TABLE_MAX_CAP: u64 = 1u64 << 60u64
+priv const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
 priv const KIND_SHIFT: u64 = 60u64
 priv const ID_SHIFT: u64 = 32u64
 priv const ID_MASK: u64 = 0x0FFF_FFFFu64
@@ -197,14 +210,48 @@ priv fn popcount_u64(v: u64) -> u64 {
     (z * 0x0101_0101_0101_0101u64) >> 56u64
 }
 
-/// Rounds `n` up to a power of two (at least `16`).
+/// Returns the number of 64-bit words required to hold `bits` flags without overflowing `u64`.
+priv fn bitset_words_u64(bits: u64) -> u64 {
+    if bits == 0u64 {
+        0u64
+    } else {
+        ((bits - 1u64) >> 6u64) + 1u64
+    }
+}
+
+/// Rounds `n` up to a power of two in `[16, TABLE_MAX_CAP]`.
 priv fn next_pow2_min16(n: u64) -> u64 {
     let cap: u64 = 16u64
-    let limit: u64 = 1u64 << 62u64
-    while cap < n && cap < limit {
+    while cap < n && cap < TABLE_MAX_CAP {
         cap = cap << 1u64
     }
     cap
+}
+
+/// Returns a power-of-two capacity in `[16, TABLE_MAX_CAP]` that fits `live` keys below 70% load.
+priv fn table_cap_for_70pct(live: u64) -> u64 {
+    if live == 0u64 {
+        return 16u64
+    }
+    // `live * 10 + 6` cannot overflow `u64` while `live < 2^60`.
+    let max_live: u64 = (TABLE_MAX_CAP / 10u64) * 7u64
+    if live >= max_live {
+        return TABLE_MAX_CAP
+    }
+    let needed: u64 = (live * 10u64 + 6u64) / 7u64 + 1u64
+    next_pow2_min16(needed)
+}
+
+/// Returns `true` when `used * 10 > cap * 7` without overflowing `u64`.
+priv fn load_exceeds_70pct(used: u64, cap: u64) -> bool {
+    let limit: u64 = (cap / 10u64) * 7u64 + ((cap % 10u64) * 7u64) / 10u64
+    used > limit
+}
+
+/// Returns `true` when `used * 10 > cap * 3` without overflowing `u64`.
+priv fn load_exceeds_30pct(used: u64, cap: u64) -> bool {
+    let limit: u64 = (cap / 10u64) * 3u64 + ((cap % 10u64) * 3u64) / 10u64
+    used > limit
 }
 
 /// Compact 16-byte resource stack pairing a `ResourceKey` with a signed 64-bit quantity.
@@ -283,4 +330,74 @@ pub fn sat_sub_i64(a: i64, b: i64) -> i64 {
         return I64_MAX
     }
     a - b
+}
+
+/// Multiplies `a` and `b`, returning `.None` on signed 64-bit overflow or underflow.
+pub fn checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    if a == 0i64 || b == 0i64 {
+        return .Some(0i64)
+    }
+    if (a == -1i64 && b == I64_MIN) || (b == -1i64 && a == I64_MIN) {
+        return .None
+    }
+    if a > 0i64 {
+        if b > 0i64 {
+            if a > I64_MAX / b {
+                return .None
+            }
+        } else {
+            if b < I64_MIN / a {
+                return .None
+            }
+        }
+    } else {
+        if b > 0i64 {
+            if a < I64_MIN / b {
+                return .None
+            }
+        } else {
+            if a < I64_MAX / b {
+                return .None
+            }
+        }
+    }
+    .Some(a * b)
+}
+
+/// Multiplies `a` and `b`, saturating at `I64_MAX` or `I64_MIN` on overflow.
+pub fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    match checked_mul_i64(a, b) {
+        .Some(v) => v,
+        .None => if (a > 0i64) == (b > 0i64) { I64_MAX } else { I64_MIN },
+    }
+}
+
+/// Converts millibuckets to canonical fluid units (`mb * 81`), returning `.None` on overflow.
+pub fn mb_to_units_checked(mb: i64) -> Option<i64> {
+    checked_mul_i64(mb, FLUID_UNITS_PER_MB)
+}
+
+/// Converts millibuckets to canonical fluid units (`mb * 81`), saturating at `I64_MIN`/`I64_MAX`.
+pub fn mb_to_units_sat(mb: i64) -> i64 {
+    sat_mul_i64(mb, FLUID_UNITS_PER_MB)
+}
+
+/// Converts buckets to canonical fluid units (`buckets * 81,000`), returning `.None` on overflow.
+pub fn buckets_to_units_checked(buckets: i64) -> Option<i64> {
+    checked_mul_i64(buckets, FLUID_UNITS_PER_BUCKET)
+}
+
+/// Converts buckets to canonical fluid units (`buckets * 81,000`), saturating at `I64_MIN`/`I64_MAX`.
+pub fn buckets_to_units_sat(buckets: i64) -> i64 {
+    sat_mul_i64(buckets, FLUID_UNITS_PER_BUCKET)
+}
+
+/// Converts canonical fluid units to whole millibuckets (`units / 81`, truncated toward zero).
+pub fn units_to_mb(units: i64) -> i64 {
+    units / FLUID_UNITS_PER_MB
+}
+
+/// Converts canonical fluid units to whole buckets (`units / 81,000`, truncated toward zero).
+pub fn units_to_buckets(units: i64) -> i64 {
+    units / FLUID_UNITS_PER_BUCKET
 }

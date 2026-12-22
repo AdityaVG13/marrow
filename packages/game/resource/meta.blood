@@ -50,6 +50,13 @@ priv const BUCKET_EMPTY: u32 = 0u32
 priv const BUCKET_TOMB: u32 = 0xFFFF_FFFFu32
 priv const U32_MAX: u32 = 0xFFFF_FFFFu32
 priv const U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+// Encoded TAG_STR / TAG_BYTES values include a 1-byte tag + 4-byte length prefix and fit in `u32`.
+priv const META_MAX_PAYLOAD_BYTES: u64 = U32_MAX_U64 - 5u64
+// Keep 1-based bucket tags strictly below `BUCKET_TOMB` (`0xFFFF_FFFF`).
+priv const STORE_MAX_ENTRIES: u64 = 0xFFFF_FFFEu64
+// Minimum encoded byte size of any valid element/entry inside a container (`TAG_END` is root-only).
+priv const MIN_LIST_ELEM_BYTES: u64 = 2u64
+priv const MIN_MAP_ENTRY_BYTES: u64 = 4u64
 
 /// Strongly typed representation of a binary TLV tag byte.
 @derive(Copy, Eq)
@@ -156,7 +163,7 @@ priv struct MetaEntry {
     pub key_len: u16
     pub val_off: u64
     pub val_len: u32
-    pub seq: u32
+    pub seq: u64
 }
 
 @derive(Copy, Eq)
@@ -183,7 +190,7 @@ priv fn entry_less(arena: [u8], a: MetaEntry, b: MetaEntry) -> bool {
 
 /// In-place heapsort over `entries[start..end]` ordered by `(key_bytes, seq)`.
 priv fn sort_entries(mut entries: Vec<MetaEntry>, start: u64, end: u64, arena: [u8]) {
-    if end <= start + 1u64 {
+    if end <= start || end - start <= 1u64 {
         return
     }
     let n: u64 = end - start
@@ -233,7 +240,7 @@ pub struct MetaWriter {
     priv arena: std.bytes.Bytes
     priv entries: Vec<MetaEntry>
     priv frames: Vec<MetaFrame>
-    priv next_seq: u32
+    priv next_seq: u64
     priv has_error: bool
 }
 
@@ -250,7 +257,7 @@ pub fn MetaWriter.new() -> MetaWriter {
         arena: std.bytes.Bytes.new(),
         entries: Vec.new<MetaEntry>(),
         frames: frames,
-        next_seq: 0u32,
+        next_seq: 0u64,
         has_error: false,
     }
 }
@@ -297,8 +304,8 @@ priv fn writer_record_entry(mut w: MetaWriter, key_off: u64, key_len: u16, val_o
         w.has_error = true
         return
     }
-    let seq: u32 = w.next_seq
-    w.next_seq = wrap_inc_u32(seq)
+    let seq: u64 = w.next_seq
+    w.next_seq = wrap_inc_u64(seq)
     w.entries.push(MetaEntry {
         key_off: key_off,
         key_len: key_len,
@@ -426,7 +433,8 @@ pub fn MetaWriter.put_f64(mut w: MetaWriter, key: str, v: f64) {
 
 /// Inserts a `TAG_STR` entry into the current map.
 pub fn MetaWriter.put_str(mut w: MetaWriter, key: str, v: str) {
-    if !writer_in_map(w) {
+    let raw: [u8] = v
+    if !writer_in_map(w) || raw.len() > META_MAX_PAYLOAD_BYTES {
         w.has_error = true
         return
     }
@@ -438,7 +446,7 @@ pub fn MetaWriter.put_str(mut w: MetaWriter, key: str, v: str) {
 
 /// Inserts a `TAG_BYTES` entry into the current map.
 pub fn MetaWriter.put_bytes(mut w: MetaWriter, key: str, v: [u8]) {
-    if !writer_in_map(w) {
+    if !writer_in_map(w) || v.len() > META_MAX_PAYLOAD_BYTES {
         w.has_error = true
         return
     }
@@ -500,7 +508,8 @@ pub fn MetaWriter.push_f64(mut w: MetaWriter, v: f64) {
 
 /// Appends a `TAG_STR` element to the current list.
 pub fn MetaWriter.push_str(mut w: MetaWriter, v: str) {
-    if !writer_in_list(w) {
+    let raw: [u8] = v
+    if !writer_in_list(w) || raw.len() > META_MAX_PAYLOAD_BYTES {
         w.has_error = true
         return
     }
@@ -510,7 +519,7 @@ pub fn MetaWriter.push_str(mut w: MetaWriter, v: str) {
 
 /// Appends a `TAG_BYTES` element to the current list.
 pub fn MetaWriter.push_bytes(mut w: MetaWriter, v: [u8]) {
-    if !writer_in_list(w) {
+    if !writer_in_list(w) || v.len() > META_MAX_PAYLOAD_BYTES {
         w.has_error = true
         return
     }
@@ -689,9 +698,13 @@ priv fn writer_close_top(mut w: MetaWriter, expect_map: bool) -> bool {
         w.arena.view_of()
     )
     truncate_meta_entries(mut w.entries, frame.start_entry)
-    let val_off: u64 = w.arena.len()
     let enc_view: [u8] = encoded.view_of()
     let val_len: u64 = enc_view.len()
+    if val_len > U32_MAX_U64 {
+        w.has_error = true
+        return false
+    }
+    let val_off: u64 = w.arena.len()
     w.arena.push_bytes(enc_view)
     writer_record_entry(mut w, frame.key_off, frame.key_len, val_off, val_len)
     true
@@ -796,7 +809,7 @@ priv fn validate_impl(data: [u8], max_depth: u32, require_sorted_keys: bool) -> 
             }
             let count: u32 = std.bytes.load_u32_le(data, pos)
             pos += 4u64
-            let min_per: u64 = if tag == TAG_MAP { 3u64 } else { 1u64 }
+            let min_per: u64 = if tag == TAG_MAP { MIN_MAP_ENTRY_BYTES } else { MIN_LIST_ELEM_BYTES }
             if count.to_u64() > (n - pos) / min_per {
                 return false
             }
@@ -866,9 +879,14 @@ pub fn meta_is_canonical(data: [u8], max_depth: u32) -> bool {
 
 /// Advances past one complete tagged TLV value starting at `start` within `data[..end]`.
 /// Returns the byte offset immediately after the value, or `.None` on malformed/over-deep input.
-priv fn skip_tlv_value(data: [u8], start: u64, end: u64) -> Option<u64> {
+priv fn skip_tlv_value(data: [u8], start: u64, end: u64, max_depth: u32) -> Option<u64> {
     if start >= end || end > data.len() {
         return .None
+    }
+    let cap: u64 = if max_depth > META_MAX_DEPTH {
+        META_MAX_DEPTH.to_u64()
+    } else {
+        max_depth.to_u64()
     }
     let rem: [u32; 33] = [0u32; 33]
     let is_map: [u8; 33] = [0u8; 33]
@@ -906,14 +924,17 @@ priv fn skip_tlv_value(data: [u8], start: u64, end: u64) -> Option<u64> {
             if end - pos < len {
                 return .None
             }
+            if tag == TAG_STR && !std.bytes.is_valid_utf8(data[pos..pos + len]) {
+                return .None
+            }
             pos += len
         } else if tag == TAG_LIST || tag == TAG_MAP {
-            if depth >= META_MAX_DEPTH.to_u64() || end - pos < 4u64 {
+            if depth >= cap || depth >= STACK_SLOTS || end - pos < 4u64 {
                 return .None
             }
             let count: u32 = std.bytes.load_u32_le(data, pos)
             pos += 4u64
-            let min_per: u64 = if tag == TAG_MAP { 3u64 } else { 1u64 }
+            let min_per: u64 = if tag == TAG_MAP { MIN_MAP_ENTRY_BYTES } else { MIN_LIST_ELEM_BYTES }
             if count.to_u64() > (end - pos) / min_per {
                 return .None
             }
@@ -944,6 +965,9 @@ priv fn skip_tlv_value(data: [u8], start: u64, end: u64) -> Option<u64> {
             let klen: u64 = std.bytes.load_u16_le(data, pos).to_u64()
             pos += 2u64
             if end - pos < klen {
+                return .None
+            }
+            if !std.bytes.is_valid_utf8(data[pos..pos + klen]) {
                 return .None
             }
             pos += klen
@@ -983,7 +1007,7 @@ pub fn MetaReader.peek_tag(r: MetaReader, data: [u8]) -> Option<MetaTag> {
     meta_tag_from_u8(data[r.pos])
 }
 
-/// Returns the entry count if `r` points at a `TAG_MAP`, or `.None` otherwise.
+/// Returns the entry count if `r` points at a `TAG_MAP` whose declared count fits in `r`, or `.None`.
 pub fn MetaReader.map_count(r: MetaReader, data: [u8]) -> Option<u32> {
     if r.end > data.len() || r.end < r.pos || r.end - r.pos < 5u64 {
         return .None
@@ -991,10 +1015,14 @@ pub fn MetaReader.map_count(r: MetaReader, data: [u8]) -> Option<u32> {
     if data[r.pos] != TAG_MAP {
         return .None
     }
-    .Some(std.bytes.load_u32_le(data, r.pos + 1u64))
+    let count: u32 = std.bytes.load_u32_le(data, r.pos + 1u64)
+    if count.to_u64() > (r.end - r.pos - 5u64) / MIN_MAP_ENTRY_BYTES {
+        return .None
+    }
+    .Some(count)
 }
 
-/// Returns the element count if `r` points at a `TAG_LIST`, or `.None` otherwise.
+/// Returns the element count if `r` points at a `TAG_LIST` whose declared count fits in `r`, or `.None`.
 pub fn MetaReader.list_count(r: MetaReader, data: [u8]) -> Option<u32> {
     if r.end > data.len() || r.end < r.pos || r.end - r.pos < 5u64 {
         return .None
@@ -1002,7 +1030,11 @@ pub fn MetaReader.list_count(r: MetaReader, data: [u8]) -> Option<u32> {
     if data[r.pos] != TAG_LIST {
         return .None
     }
-    .Some(std.bytes.load_u32_le(data, r.pos + 1u64))
+    let count: u32 = std.bytes.load_u32_le(data, r.pos + 1u64)
+    if count.to_u64() > (r.end - r.pos - 5u64) / MIN_LIST_ELEM_BYTES {
+        return .None
+    }
+    .Some(count)
 }
 
 /// Looks up `key` inside the `TAG_MAP` at `r`, returning a cursor scoped to its tagged value.
@@ -1013,10 +1045,13 @@ pub fn MetaReader.get_field(r: MetaReader, data: [u8], key: str) -> Option<MetaR
     if data[r.pos] != TAG_MAP {
         return .None
     }
+    let key_bytes: [u8] = key
+    if key_bytes.len() > META_MAX_KEY_BYTES {
+        return .None
+    }
     let count: u32 = std.bytes.load_u32_le(data, r.pos + 1u64)
     let pos: u64 = r.pos + 5u64
-    let key_bytes: [u8] = key
-    if count.to_u64() > (r.end - pos) / 3u64 {
+    if count.to_u64() > (r.end - pos) / MIN_MAP_ENTRY_BYTES {
         return .None
     }
     let i: u32 = 0u32
@@ -1030,13 +1065,17 @@ pub fn MetaReader.get_field(r: MetaReader, data: [u8], key: str) -> Option<MetaR
             return .None
         }
         let k_start: u64 = pos
+        let k_slice: [u8] = data[k_start..k_start + klen]
+        if !std.bytes.is_valid_utf8(k_slice) {
+            return .None
+        }
         pos += klen
         let val_start: u64 = pos
-        let val_end: u64 = match skip_tlv_value(data, val_start, r.end) {
+        let val_end: u64 = match skip_tlv_value(data, val_start, r.end, META_MAX_DEPTH - 1u32) {
             .Some(next_pos) => next_pos,
             .None => return .None,
         }
-        if std.bytes.eq(data[k_start..k_start + klen], key_bytes) {
+        if std.bytes.eq(k_slice, key_bytes) {
             return .Some(MetaReader { pos: val_start, end: val_end })
         }
         pos = val_end
@@ -1058,13 +1097,13 @@ pub fn MetaReader.get_index(r: MetaReader, data: [u8], idx: u32) -> Option<MetaR
         return .None
     }
     let pos: u64 = r.pos + 5u64
-    if count.to_u64() > r.end - pos {
+    if count.to_u64() > (r.end - pos) / MIN_LIST_ELEM_BYTES {
         return .None
     }
     let i: u32 = 0u32
     while i <= idx {
         let val_start: u64 = pos
-        let val_end: u64 = match skip_tlv_value(data, val_start, r.end) {
+        let val_end: u64 = match skip_tlv_value(data, val_start, r.end, META_MAX_DEPTH - 1u32) {
             .Some(next_pos) => next_pos,
             .None => return .None,
         }
@@ -1414,10 +1453,29 @@ priv fn store_intern_with_base(mut s: MetaStore, data: [u8], raw_base: u32) -> u
         step += 1u64
     }
 
+    if U64_MAX - s.live_bytes < data.len() {
+        return 0u32
+    }
+    // Reclaim dead entry slots before 1-based bucket tags can collide with `BUCKET_TOMB`.
+    if s.entry_id.len() >= STORE_MAX_ENTRIES {
+        if s.live_count >= STORE_MAX_ENTRIES {
+            return 0u32
+        }
+        MetaStore.compact(mut s)
+        if s.entry_id.len() >= STORE_MAX_ENTRIES {
+            return 0u32
+        }
+    }
+
     // Grow or scrub tombstones when either index exceeds 70% load.
+    let cap_now: u64 = s.by_content.len()
     let max_tombs: u64 = if s.content_tombs > s.id_tombs { s.content_tombs } else { s.id_tombs }
-    if (s.live_count + max_tombs + 1u64) * 10u64 > cap * 7u64 {
-        let next_cap: u64 = if s.live_count * 10u64 > cap * 3u64 { cap * 2u64 } else { cap }
+    if load_exceeds_70pct(s.live_count + max_tombs + 1u64, cap_now) {
+        let next_cap: u64 = if load_exceeds_30pct(s.live_count, cap_now) && cap_now < TABLE_MAX_CAP {
+            cap_now * 2u64
+        } else {
+            cap_now
+        }
         store_rebuild_tables(mut s, next_cap)
     }
 
@@ -1425,6 +1483,9 @@ priv fn store_intern_with_base(mut s: MetaStore, data: [u8], raw_base: u32) -> u
     let assigned: u32 = base_hash
     while store_find_id_entry(s, assigned).is_some() {
         assigned = next_nonzero_u32(assigned)
+        if assigned == base_hash {
+            return 0u32
+        }
     }
 
     let off: u64 = s.arena.len()
@@ -1463,7 +1524,8 @@ priv fn store_intern_with_base(mut s: MetaStore, data: [u8], raw_base: u32) -> u
     assigned
 }
 
-/// Interns `data` into `s`, returning its non-zero `meta_hash` handle (`0` only when `data` is empty).
+/// Interns `data` into `s`, returning its non-zero `meta_hash` handle (`0` when `data` is empty,
+/// exceeds `4 GiB - 1`, or the store cannot allocate another entry/ID).
 ///
 /// If an identical byte slice is already interned, increments its reference count and returns the
 /// existing handle without copying.
@@ -1475,6 +1537,8 @@ pub fn MetaStore.intern(mut s: MetaStore, data: [u8]) -> u32 {
 }
 
 /// Increments the reference count of `meta_hash`, returning `true` if `meta_hash` is live.
+///
+/// Reference counts that reach `u32::MAX` saturate permanently so the entry cannot be freed early.
 pub fn MetaStore.acquire(mut s: MetaStore, meta_hash: u32) -> bool {
     match store_find_id_entry(s, meta_hash) {
         .Some(e) => {
@@ -1488,6 +1552,7 @@ pub fn MetaStore.acquire(mut s: MetaStore, meta_hash: u32) -> bool {
 }
 
 /// Decrements the reference count of `meta_hash`, freeing the entry when it reaches `0`.
+/// Saturated `u32::MAX` reference counts stay pinned and are never decremented.
 ///
 /// Returns `true` if `meta_hash` was live. Call `compact` to reclaim dead arena bytes.
 pub fn MetaStore.release(mut s: MetaStore, meta_hash: u32) -> bool {
@@ -1496,6 +1561,9 @@ pub fn MetaStore.release(mut s: MetaStore, meta_hash: u32) -> bool {
         .None => return false,
     }
     let e: u64 = (s.by_id[id_slot] - 1u32).to_u64()
+    if s.entry_ref[e] == U32_MAX {
+        return true
+    }
     if s.entry_ref[e] > 1u32 {
         s.entry_ref[e] -= 1u32
         return true
@@ -1591,6 +1659,5 @@ pub fn MetaStore.compact(mut s: MetaStore) {
     s.entry_off = new_off
     s.entry_len = new_len
     s.entry_ref = new_ref
-    let target_cap: u64 = (s.live_count * 10u64 + 6u64) / 7u64
-    store_rebuild_tables(mut s, next_pow2_min16(target_cap))
+    store_rebuild_tables(mut s, table_cap_for_70pct(s.live_count))
 }

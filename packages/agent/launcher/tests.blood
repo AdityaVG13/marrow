@@ -648,3 +648,541 @@ test "zero_alloc_hot_paths" {
     let score: u64 = t_zero_alloc_hot(a, b, good, bad)
     assert score == 1012u64
 }
+
+priv struct RawZipSpecEx {
+    pub name: str,
+    pub data: [u8; 4],
+    pub flags: u16,
+    pub method: u16,
+    pub ext_attrs: u32,
+}
+
+priv fn t_build_raw_zip_ex(items: [RawZipSpecEx]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(items.len())
+    let crcs: Vec<u32> = Vec.with_capacity<u32>(items.len())
+
+    let i: u64 = 0u64
+    while i < items.len() {
+        let name: [u8] = items[i].name
+        let payload: [u8] = items[i].data
+        let crc: u32 = std.hash.crc32(payload)
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+
+        out.push_u32_le(0x0403_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(items[i].flags)
+        out.push_u16_le(items[i].method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name)
+        out.push_bytes(payload)
+        i += 1u64
+    }
+
+    let cd_off: u32 = out.len().to_u32()
+    i = 0u64
+    while i < items.len() {
+        let name: [u8] = items[i].name
+        let payload: [u8] = items[i].data
+        out.push_u32_le(0x0201_4B50u32)
+        out.push_u16_le(0x0314u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(items[i].flags)
+        out.push_u16_le(items[i].method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crcs[i])
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(items[i].ext_attrs)
+        out.push_u32_le(offsets[i])
+        out.push_bytes(name)
+        i += 1u64
+    }
+
+    let cd_size: u32 = (out.len() - cd_off.to_u64()).to_u32()
+    let count16: u16 = items.len().to_u16()
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count16)
+    out.push_u16_le(count16)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    out.into_vec()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_audit_predicates(
+    mc_ver: str,
+    old_lw: str,
+    new_lw: str,
+    lw_path: str,
+    other_path: str,
+    uid: str,
+    wav_ok: str,
+    wav_bad: str,
+    x86_64_dash: str,
+    win_rule: str,
+    empty_s: str,
+    main_cls: str,
+) -> u64 {
+    let acc: u64 = 0u64
+    if rule_allows(.Windows, .X64, win_rule, empty_s, true) { acc += 1u64 }
+    if is_native_lib_name(x86_64_dash, .Windows, .X64) { acc += 2u64 }
+    if is_lwjgl_lib_path(lw_path) { acc += 4u64 }
+    if !is_lwjgl_lib_path(other_path) { acc += 8u64 }
+    if needs_lwjgl_3_4_1_for_java(mc_ver, old_lw, 25u32) { acc += 16u64 }
+    if !needs_lwjgl_3_4_1_for_java(mc_ver, new_lw, 25u32) { acc += 32u64 }
+    if is_valid_prism_component(uid, new_lw) { acc += 64u64 }
+    if is_valid_wave_out_path(wav_ok) { acc += 128u64 }
+    if !is_valid_wave_out_path(wav_bad) { acc += 256u64 }
+    if bytes_eq(alsoft_driver_name(false), "null") { acc += 512u64 }
+    if bytes_eq(alsoft_driver_name(true), "wave") { acc += 1024u64 }
+    if is_safe_main_class(main_cls) { acc += 2048u64 }
+    let s_cfg: OptionsConfig = OptionsConfig.silent_headless()
+    let w_cfg: OptionsConfig = OptionsConfig.wave_capture()
+    if s_cfg.master_volume_pct == 0u8 && w_cfg.master_volume_pct == 100u8 { acc += 4096u64 }
+    acc
+}
+
+test "maven_and_native_arch_regression_cases" {
+    // Hyphenated x86-64 must not be swallowed by the 32-bit x86 branch.
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows-x86-64.jar", .Windows, .X64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-linux-x86-64.jar", .Linux, .X64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-macos-x86-64.jar", .Macos, .X64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows-x86-64.jar", .Windows, .Arm64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows-x86_64.jar", .Windows, .X64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows-x86.jar", .Windows, .X64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows-x86_32.jar", .Windows, .X64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-linux-i686.jar", .Linux, .X64)
+
+    // Underscore separator between OS and arch is parsed consistently.
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows_arm64.jar", .Windows, .X64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows_arm64.jar", .Windows, .Arm64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows_x86.jar", .Windows, .X64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows_64.jar", .Windows, .X64)
+
+    // Semicolon is rejected in every Maven coordinate segment (Windows -cp injection).
+    assert maven_to_rel_path("org;lwjgl:lwjgl:3.4.1") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl;evil:3.4.1") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.4.1;evil") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.4.1:cls;evil") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.4.1@jar;evil") == ""
+
+    // x86-64 / amd64 OS name filters.
+    assert rule_allows(.Windows, .X64, "windows-x86-64", "", true)
+    assert rule_allows(.Macos, .X64, "osx-amd64", "", true)
+    assert rule_allows(.Linux, .X64, "linux-x86-64", "", true)
+    assert !rule_allows(.Windows, .Arm64, "windows-x86-64", "", true)
+}
+
+test "meta_parsing_hardening_arm64_natives_and_atomicity" {
+    // Reject classpath-injection characters in downloads.artifact.path.
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"libraries\":[{\"downloads\":{\"artifact\":{\"path\":\"a/b.jar;C:/evil.jar\"}}}]}")
+        is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"libraries\":[{\"downloads\":{\"artifact\":{\"path\":\"a/b.jar:/evil.jar\"}}}]}")
+        is .Some(.InvalidCoordinate)
+
+    // Reject unsafe mainClass values (flag-like, whitespace, double dots, leading digit).
+    assert t_parse_mc_err("{\"mainClass\":\"-jar\"}") is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"net.minecraft.Main --evil\"}") is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"net..Main\"}") is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"net.Main.\"}") is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"1Main\"}") is .Some(.InvalidCoordinate)
+
+    // Non-object features fails InvalidType; empty features {} imposes no gate.
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"libraries\":[{\"name\":\"a:b:1\",\"rules\":[{\"action\":\"allow\",\"features\":123}]}]}")
+        is .Some(.InvalidType)
+    let empty_feat_json: str = "{\"mainClass\":\"Main\",\"libraries\":[{\"name\":\"a:b:1\",\"rules\":[{\"action\":\"allow\",\"features\":{}}]}]}"
+    let efp: LaunchPlan = try {
+        parse_minecraft_meta(empty_feat_json, .Linux, .X64)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert efp.classpath_rel.len() == 1u64
+
+    // ARM64 natives map selects arch-specific key regardless of JSON field order.
+    let arm_nat_json: str = """
+    {
+        "version": "1.21.1",
+        "mainClass": "net.minecraft.client.main.Main",
+        "libraries": [
+            {
+                "name": "org.example:audio:1.0",
+                "natives": {
+                    "osx-arm64": "natives-macos-arm64",
+                    "osx": "natives-macos",
+                    "windows": "natives-windows",
+                    "windows-arm64": "natives-windows-arm64"
+                }
+            }
+        ]
+    }
+    """
+    let mac_arm: LaunchPlan = try {
+        parse_minecraft_meta(arm_nat_json, .Macos, .Arm64)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert mac_arm.native_jars_rel.len() == 1u64
+    assert mac_arm.native_jars_rel[0u64] == "org/example/audio/1.0/audio-1.0-natives-macos-arm64.jar"
+
+    let win_arm: LaunchPlan = try {
+        parse_minecraft_meta(arm_nat_json, .Windows, .Arm64)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert win_arm.native_jars_rel.len() == 1u64
+    assert win_arm.native_jars_rel[0u64] == "org/example/audio/1.0/audio-1.0-natives-windows-arm64.jar"
+
+    // Duplicate downloads key uses last-wins consistently.
+    let dup_dl_json: str = """
+    {
+        "mainClass": "net.minecraft.client.main.Main",
+        "libraries": [
+            {
+                "name": "org.example:lib:1.0",
+                "downloads": { "artifact": { "path": "org/example/lib/1.0/first.jar" } },
+                "downloads": { "artifact": { "path": "org/example/lib/1.0/second.jar" } }
+            }
+        ]
+    }
+    """
+    let ddp: LaunchPlan = try {
+        parse_minecraft_meta(dup_dl_json, .Linux, .X64)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert ddp.classpath_rel.len() == 1u64
+    assert ddp.classpath_rel[0u64] == "org/example/lib/1.0/second.jar"
+
+    // parse_lwjgl_meta is atomic on failure and updates lwjgl_version on success.
+    let base: LaunchPlan = LaunchPlan {
+        mc_version: "1.21.1",
+        main_class: "net.minecraft.client.main.Main",
+        asset_index: "17",
+        lwjgl_version: "3.3.3",
+        classpath_rel: ["org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar"],
+        native_jars_rel: Vec.new<str>(),
+        client_jar_rel: "com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar",
+    }
+    let bad_lw: str = "{\"version\":\"3.4.1\",\"libraries\":[{\"name\":\"org.lwjgl:lwjgl:3.4.1\"},{\"name\":\"broken\"}]}"
+    let lw_err: Option<LauncherError> = try {
+        parse_lwjgl_meta(bad_lw, .Windows, .X64, mut base)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert lw_err is .Some(.InvalidCoordinate)
+    assert base.lwjgl_version == "3.3.3"
+    assert base.classpath_rel.len() == 1u64
+
+    let good_lw: str = "{\"version\":\"3.4.1\",\"libraries\":[{\"name\":\"org.lwjgl:lwjgl:3.4.1:unsafe\"}]}"
+    try {
+        parse_lwjgl_meta(good_lw, .Windows, .X64, mut base)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert base.lwjgl_version == "3.4.1"
+    assert base.classpath_rel.len() == 2u64
+}
+
+test "path_joining_and_empty_natives_dir_in_argv" {
+    assert join_path_str("", "libraries", '/') == "libraries"
+    assert join_path_str("", "libraries", '\\') == "libraries"
+    assert join_path_str("/", "assets", '/') == "/assets"
+    assert join_path_str("/", "", '/') == "/"
+    assert join_path_str("C:\\", "", '\\') == "C:\\"
+    assert join_path_str("C:\\Prism\\", "a/b.jar", '\\') == "C:\\Prism\\a\\b.jar"
+
+    let plan: LaunchPlan = LaunchPlan {
+        mc_version: "26.1.2",
+        main_class: "net.minecraft.client.main.Main",
+        asset_index: "30",
+        lwjgl_version: "3.4.1",
+        classpath_rel: Vec.new<str>(),
+        native_jars_rel: Vec.new<str>(),
+        client_jar_rel: "com/mojang/minecraft/26.1.2/minecraft-26.1.2-client.jar",
+    }
+    let argv: Vec<str> = build_java_argv_for_os(
+        plan,
+        .Linux,
+        "",
+        "/tmp/gd",
+        "",
+        "",
+        "",
+        "",
+        true,
+        1280u32,
+        720u32,
+        .None,
+    )
+    let av: [str] = argv.view_of()
+    assert !t_argv_has(av, "-Djava.library.path=")
+    assert !t_argv_has(av, "-Dorg.lwjgl.librarypath=")
+    assert t_argv_has_pair(av, "--assetsDir", "assets")
+    assert t_argv_has_pair(av, "-cp", "libraries/com/mojang/minecraft/26.1.2/minecraft-26.1.2-client.jar")
+}
+
+test "list_extractable_natives_rejects_special_encrypted_and_dupes" {
+    let body: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+    let specs: [RawZipSpecEx; 9] = [
+        RawZipSpecEx { name: "dos.dll", data: body, flags: 0x0800u16, method: 0u16, ext_attrs: 0u32 },
+        RawZipSpecEx { name: "dos.dll", data: body, flags: 0x0800u16, method: 0u16, ext_attrs: 0u32 },
+        RawZipSpecEx { name: "dir_no_slash.dll", data: body, flags: 0x0800u16, method: 0u16, ext_attrs: 0x41ED_0000u32 },
+        RawZipSpecEx { name: "fifo.dll", data: body, flags: 0x0800u16, method: 0u16, ext_attrs: 0x11A4_0000u32 },
+        RawZipSpecEx { name: "enc.dll", data: body, flags: 0x0801u16, method: 0u16, ext_attrs: 0x81A4_0000u32 },
+        RawZipSpecEx { name: "strong_enc.dll", data: body, flags: 0x0840u16, method: 0u16, ext_attrs: 0x81A4_0000u32 },
+        RawZipSpecEx { name: "bzip.dll", data: body, flags: 0x0800u16, method: 12u16, ext_attrs: 0x81A4_0000u32 },
+        RawZipSpecEx { name: "ads:stream.dll", data: body, flags: 0x0800u16, method: 0u16, ext_attrs: 0x81A4_0000u32 },
+        RawZipSpecEx { name: "sub/.dll", data: body, flags: 0x0800u16, method: 0u16, ext_attrs: 0x81A4_0000u32 },
+    ]
+    let jar: Vec<u8> = t_build_raw_zip_ex(specs)
+    let win: Vec<str> = try {
+        list_extractable_natives(jar.view_of(), .Windows)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert win.len() == 1u64
+    assert win[0u64] == "dos.dll"
+}
+
+test "prism_discovery_and_lwjgl_3_4_1_substitution" {
+    assert prism_default_root(.Windows, PrismEnv { appdata: "C:\\Users\\A\\AppData\\Roaming", home: "C:\\Users\\A", xdg_data_home: "" })
+        == "C:\\Users\\A\\AppData\\Roaming\\PrismLauncher"
+    assert prism_default_root(.Windows, PrismEnv { appdata: "", home: "C:\\Users\\A", xdg_data_home: "" })
+        == "C:\\Users\\A\\AppData\\Roaming\\PrismLauncher"
+    assert prism_default_root(.Windows, PrismEnv { appdata: "", home: "", xdg_data_home: "" }) == ""
+    assert prism_default_root(.Macos, PrismEnv { appdata: "", home: "/Users/a", xdg_data_home: "" })
+        == "/Users/a/Library/Application Support/PrismLauncher"
+    assert prism_default_root(.Linux, PrismEnv { appdata: "", home: "/home/a", xdg_data_home: "/data" })
+        == "/data/PrismLauncher"
+    assert prism_default_root(.Linux, PrismEnv { appdata: "", home: "/home/a", xdg_data_home: "" })
+        == "/home/a/.local/share/PrismLauncher"
+
+    assert prism_meta_rel_path("net.minecraft", "1.21.1") == "meta/net.minecraft/1.21.1.json"
+    assert prism_meta_rel_path("org.lwjgl3", "3.4.1") == "meta/org.lwjgl3/3.4.1.json"
+    assert prism_meta_rel_path("../evil", "1.0") == ""
+    assert prism_meta_rel_path("org.lwjgl3", "3.4.1/bad") == ""
+    assert prism_meta_rel_path("org.lwjgl3", "3.4.1;bad") == ""
+
+    let mac_cands: Vec<str> = prism_java25_candidates(.Macos, JavaDiscovery {
+        prism_root: "/Users/a/Prism",
+        java_home: "/opt/jdk25",
+        explicit_java: "/opt/jdk25/bin/java",
+    })
+    assert mac_cands.len() == 3u64
+    assert mac_cands[0u64] == "/opt/jdk25/bin/java"
+    assert mac_cands[1u64] == "/Users/a/Prism/java/java-runtime-epsilon/bin/java"
+    assert mac_cands[2u64] == "/Users/a/Prism/java/java-runtime-epsilon/jre.bundle/Contents/Home/bin/java"
+
+    let win_cands: Vec<str> = prism_java25_candidates(.Windows, JavaDiscovery {
+        prism_root: "C:\\Prism",
+        java_home: "C:\\JDK25",
+        explicit_java: "",
+    })
+    assert win_cands.len() == 2u64
+    assert win_cands[0u64] == "C:\\Prism\\java\\java-runtime-epsilon\\bin\\java.exe"
+    assert win_cands[1u64] == "C:\\JDK25\\bin\\java.exe"
+
+    // Java 24+/25 LWJGL 3.4.1 policy (BLK-008).
+    assert needs_lwjgl_3_4_1_for_java("1.21.1", "3.3.3", 25u32)
+    assert needs_lwjgl_3_4_1_for_java("1.21.1", "3.3.3", 24u32)
+    assert !needs_lwjgl_3_4_1_for_java("1.21.1", "3.3.3", 21u32)
+    assert needs_lwjgl_3_4_1_for_java("1.21.1", "3.3.6", 25u32)
+    assert needs_lwjgl_3_4_1_for_java("1.21.1", "3.4.0", 25u32)
+    assert !needs_lwjgl_3_4_1_for_java("1.21.1", "3.4.1", 25u32)
+    assert !needs_lwjgl_3_4_1_for_java("1.21.1", "3.4.1-mojang-2.15.0.3", 25u32)
+    assert !needs_lwjgl_3_4_1_for_java("1.21.1", "3.4.2", 25u32)
+    assert !needs_lwjgl_3_4_1_for_java("1.21.1", "3.5.0", 25u32)
+    assert needs_lwjgl_3_4_1_for_java("1.21.1", "", 25u32)
+    assert !needs_lwjgl_3_4_1_for_java("26.1.2", "3.4.1", 25u32)
+    assert !needs_lwjgl_3_4_1_for_java("26.1.2", "", 25u32)
+    assert !needs_lwjgl_3_4_1_for_java("1.7.10", "2.9.4-nightly-20150209", 25u32)
+    assert !needs_lwjgl_3_4_1_for_java("1.21.1", "not-a-version", 25u32)
+
+    assert resolve_lwjgl_version_for_java("1.21.1", "3.3.3", 25u32) == "3.4.1"
+    assert resolve_lwjgl_version_for_java("1.21.1", "3.3.3", 21u32) == "3.3.3"
+    assert resolve_lwjgl_version_for_java("26.1.2", "3.4.1", 25u32) == "3.4.1"
+
+    // Inline Mojang-style 1.21.1 LWJGL 3.3.3 replaced cleanly with PrismLauncher LWJGL 3.4.1.
+    let mojang_121: str = """
+    {
+        "id": "1.21.1",
+        "mainClass": "net.minecraft.client.main.Main",
+        "assetIndex": { "id": "17" },
+        "libraries": [
+            { "name": "org.slf4j:slf4j-api:2.0.9" },
+            { "name": "org.lwjgl:lwjgl:3.3.3" },
+            { "name": "org.lwjgl:lwjgl:3.3.3:natives-windows" },
+            { "name": "org.lwjgl:lwjgl-glfw:3.3.3" },
+            { "name": "org.lwjgl:lwjgl-glfw:3.3.3:natives-windows" }
+        ]
+    }
+    """
+    let plan: LaunchPlan = try {
+        parse_minecraft_meta(mojang_121, .Windows, .X64)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert plan.lwjgl_version == "3.3.3"
+    assert needs_lwjgl_3_4_1_for_java(plan.mc_version, plan.lwjgl_version, 25u32)
+
+    // Failed substitution leaves original plan intact.
+    let fail_sub: Option<LauncherError> = try {
+        substitute_lwjgl_meta("{\"version\":\"3.4.1\"}", .Windows, .X64, mut plan)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert fail_sub is .Some(.MissingField)
+    assert plan.lwjgl_version == "3.3.3"
+    assert plan.classpath_rel.len() == 5u64
+    assert plan.native_jars_rel.len() == 2u64
+
+    let lw_341: str = """
+    {
+        "formatVersion": 1,
+        "uid": "org.lwjgl3",
+        "version": "3.4.1",
+        "libraries": [
+            { "name": "org.lwjgl:lwjgl:3.4.1:unsafe" },
+            { "name": "org.lwjgl:lwjgl-natives-windows:3.4.1", "rules": [{ "action": "allow", "os": { "name": "windows" } }] },
+            { "name": "org.lwjgl:lwjgl-natives-windows-x86:3.4.1", "rules": [{ "action": "allow", "os": { "name": "windows" } }] },
+            { "name": "org.lwjgl:lwjgl-freetype:3.4.1-mojang-2.15.0.3" },
+            { "name": "org.lwjgl:lwjgl-glfw:3.4.1" },
+            { "name": "org.lwjgl:lwjgl-glfw-natives-windows:3.4.1", "rules": [{ "action": "allow", "os": { "name": "windows" } }] }
+        ]
+    }
+    """
+    try {
+        substitute_lwjgl_meta(lw_341, .Windows, .X64, mut plan)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert plan.lwjgl_version == "3.4.1"
+    // slf4j + lwjgl-unsafe + lwjgl-natives-windows + freetype + glfw + glfw-natives-windows (x86 dropped, all 3.3.3 stripped).
+    assert plan.classpath_rel.len() == 6u64
+    assert plan.native_jars_rel.len() == 2u64
+    let i: u64 = 0u64
+    while i < plan.classpath_rel.len() {
+        assert !t_contains_ci(plan.classpath_rel[i], "3.3.3")
+        assert !t_contains_ci(plan.classpath_rel[i], "windows-x86")
+        i += 1u64
+    }
+    assert t_argv_has(plan.classpath_rel.view_of(), "org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar")
+    assert t_argv_has(plan.classpath_rel.view_of(), "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-unsafe.jar")
+}
+
+test "silent_audio_env_and_options_txt_generator" {
+    let null_env: Vec<EnvVar> = silent_audio_env()
+    assert null_env.len() == 1u64
+    assert null_env[0u64].key == "ALSOFT_DRIVERS"
+    assert null_env[0u64].value == "null"
+
+    let wav_env: Vec<EnvVar> = try {
+        audio_env_vars(.Wave("C:\\Temp\\opencode\\clip.wav"))?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert wav_env.len() == 2u64
+    assert wav_env[0u64].key == "ALSOFT_DRIVERS"
+    assert wav_env[0u64].value == "wave"
+    assert wav_env[1u64].key == "ALSOFT_WAVE_OUT"
+    assert wav_env[1u64].value == "C:\\Temp\\opencode\\clip.wav"
+
+    let bad_empty: Option<LauncherError> = try {
+        let _e: Vec<EnvVar> = wave_audio_env("")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert bad_empty is .Some(.InvalidPath)
+
+    let bad_space: Option<LauncherError> = try {
+        let _e: Vec<EnvVar> = wave_audio_env("   ")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert bad_space is .Some(.InvalidPath)
+
+    let bad_lf: Option<LauncherError> = try {
+        let _e: Vec<EnvVar> = wave_audio_env("a.wav\nFOO=bar")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert bad_lf is .Some(.InvalidPath)
+
+    assert SILENT_ARENA_OPTIONS_TXT == "soundCategory_master:0.0\nsoundCategory_music:0.0\nnarrator:0\ntutorialStep:none\nonboardAccessibility:false\npauseOnLostFocus:false\n"
+
+    let expected_silent: str = "pauseOnLostFocus:false\nenableVsync:false\nmaxFps:260\nsoundCategory_master:0.0\nsoundCategory_music:0.0\nnarrator:0\nskipMultiplayerWarning:true\nonboardAccessibility:false\ntutorialStep:none\nrenderDistance:8\nguiScale:2\n"
+    assert render_options_txt(OptionsConfig.silent_headless()) == expected_silent
+    assert render_options_txt(OptionsConfig.for_audio_mode(.Null)) == expected_silent
+
+    let expected_wave: str = "pauseOnLostFocus:false\nenableVsync:false\nmaxFps:260\nsoundCategory_master:1.0\nsoundCategory_music:0.0\nnarrator:0\nskipMultiplayerWarning:true\nonboardAccessibility:false\ntutorialStep:none\nrenderDistance:8\nguiScale:2\n"
+    assert render_options_txt(OptionsConfig.wave_capture()) == expected_wave
+    assert render_options_txt(OptionsConfig.for_audio_mode(.Wave("out.wav"))) == expected_wave
+
+    // Clamping and fractional percentage formatting.
+    let custom: OptionsConfig = OptionsConfig {
+        master_volume_pct: 50u8,
+        music_volume_pct: 5u8,
+        narrator: 9u8,
+        tutorial_done: false,
+        onboard_accessibility: true,
+        pause_on_lost_focus: true,
+        enable_vsync: true,
+        skip_multiplayer_warning: false,
+        max_fps: 999u32,
+        render_distance: 1u8,
+        gui_scale: 0u8,
+    }
+    let rendered: str = render_options_txt(custom)
+    assert rendered == "pauseOnLostFocus:true\nenableVsync:true\nmaxFps:260\nsoundCategory_master:0.5\nsoundCategory_music:0.05\nnarrator:3\nskipMultiplayerWarning:false\nonboardAccessibility:true\ntutorialStep:movement\nrenderDistance:2\nguiScale:0\n"
+
+    let custom_hi: OptionsConfig = OptionsConfig.silent_headless()
+    custom_hi.master_volume_pct = 200u8
+    custom_hi.music_volume_pct = 75u8
+    custom_hi.max_fps = 0u32
+    custom_hi.render_distance = 64u8
+    let rendered_hi: str = render_options_txt(custom_hi)
+    assert t_contains_ci(rendered_hi, "soundCategory_master:1.0\n")
+    assert t_contains_ci(rendered_hi, "soundCategory_music:0.75\n")
+    assert t_contains_ci(rendered_hi, "maxFps:10\n")
+    assert t_contains_ci(rendered_hi, "renderDistance:32\n")
+}
+
+test "zero_alloc_audit_predicates" {
+    let score: u64 = t_zero_alloc_audit_predicates(
+        "1.21.1",
+        "3.3.3",
+        "3.4.1",
+        "org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1.jar",
+        "org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar",
+        "org.lwjgl3",
+        "C:\\Temp\\opencode\\out.wav",
+        "bad\npath.wav",
+        "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows-x86-64.jar",
+        "windows",
+        "",
+        "net.minecraft.client.main.Main",
+    )
+    assert score == 8191u64
+}

@@ -262,7 +262,7 @@ test "scan_grid_font_widths blank, narrow i, wide M, threshold and truncation" {
     assert loose[0u64] == 0u8
     assert loose[1u64] == 6u8
 
-    // Truncated buffer guard: only row 0 present (32 * 4 = 128 bytes) — cell 1 & 3 missing, no panic.
+    // Truncated buffer guard: only row 0 present (32 * 4 = 128 bytes), cell 1 & 3 missing, no panic.
     let trunc: Vec<u8> = scan_grid_font_widths(view[0u64..128u64], 32u32, 8u32, 4u32, 1u32, 128u8)
     assert trunc.len() == 4u64
     assert trunc[0u64] == 0u8
@@ -835,4 +835,149 @@ test "zero heap allocations for measure_ascii and lookup_glyph_id" {
     let info: TtfInfo = parse_ttf_info(raw)?
     let sum: f32 = zero_alloc_font_hot_paths(mc, raw, info)
     assert sum > 50.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_font_metrics_edge_kernel(m: FontMetrics) -> f32 {
+    let lh_ok: f32 = line_height(m, 2.0f32)
+    let lh_bad: f32 = line_height(m, std.f32.NAN)
+    let w_nan: f32 = measure_ascii(m, "abc", std.f32.INFINITY)
+    let eg: GlyphMetric = empty_glyph_metric()
+    lh_ok + lh_bad + w_nan + eg.advance
+}
+
+priv fn t_make_dag_compound(target_gid: u16, copies: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_i16_be(mut b, -1i16) // compound glyph
+    t_push_i16_be(mut b, 0i16)
+    t_push_i16_be(mut b, 0i16)
+    t_push_i16_be(mut b, 10i16)
+    t_push_i16_be(mut b, 10i16)
+    let i: u32 = 0u32
+    while i < copies {
+        let flags: u16 = if i + 1u32 < copies { COMP_ARGS_ARE_XY | COMP_MORE } else { COMP_ARGS_ARE_XY }
+        t_push_u16_be(mut b, flags)
+        t_push_u16_be(mut b, target_gid)
+        b.push_byte(0u8)
+        b.push_byte(0u8)
+        i += 1u32
+    }
+    b.into_vec()
+}
+
+test "font overflow guard nan rasterization and compound dag bomb" {
+    // norm_uv handles huge cols * cell_w without u64 overflow.
+    let w1: [u8; 4] = [4u8, 4u8, 4u8, 4u8]
+    let huge_m: FontMetrics = metrics_from_grid_widths(w1, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u8)
+    assert huge_m.glyphs[0u64].advance == 5.0f32
+    assert huge_m.glyphs[0u64].u0 == 0u16
+
+    // scan_grid_font_widths with u32::MAX atlas dimensions on empty and 4-byte buffers finishes cleanly.
+    let empty_buf: [u8; 0] = []
+    let w_empty: Vec<u8> = scan_grid_font_widths(empty_buf, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 1u32, 1u32, 128u8)
+    assert w_empty.len() == 1u64 && w_empty[0u64] == 0u8
+    let one_px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let w_one: Vec<u8> = scan_grid_font_widths(one_px, 0xFFFF_FFFFu32, 1u32, 1u32, 1u32, 128u8)
+    assert w_one.len() == 1u64 && w_one[0u64] == 1u8
+
+    // NaN origin, subnormal scale, and NaN segment do not poison rasterize_sdf / rasterize_alpha / flatten_outline.
+    let nan_segs: [(f32, f32, f32, f32); 1] = [(std.f32.NAN, 0.0f32, 1.0f32, 0.0f32)]
+    let sdf_nan: Vec<u8> = rasterize_sdf(nan_segs, 4u32, 4u32, 0.0f32, 0.0f32, 1.0f32, 2.0f32)
+    assert sdf_nan.len() == 16u64 && sdf_nan[0u64] == 0u8
+    let sdf_tiny: Vec<u8> = rasterize_sdf([(0.0f32, 0.0f32, 1.0f32, 1.0f32)], 2u32, 2u32, 0.0f32, 0.0f32, 1.0e-44f32, 1.0f32)
+    assert sdf_tiny.len() == 4u64 && sdf_tiny[0u64] == 0u8
+    let alp_nan: Vec<u8> = rasterize_alpha([(0.0f32, 0.0f32, 1.0f32, 1.0f32)], 2u32, 2u32, std.f32.NAN, 0.0f32, 1.0f32)
+    assert alp_nan.len() == 4u64 && alp_nan[0u64] == 0u8
+
+    let bad_outline: Outline = Outline {
+        points_x: [0.0f32, std.f32.NAN, 10.0f32],
+        points_y: [0.0f32, 5.0f32, 0.0f32],
+        on_curve: [1u8, 0u8, 1u8],
+        contour_ends: [2u32],
+        xmin: 0.0f32,
+        ymin: 0.0f32,
+        xmax: 10.0f32,
+        ymax: 5.0f32,
+    }
+    let flat_bad: Vec<(f32, f32, f32, f32)> = flatten_outline(bad_outline, 0.25f32)
+    assert flat_bad.len() <= 1u64
+
+    // Compound glyph DAG bomb (depth 5, branching factor 5 -> 5^4 = 625 > 256) fails with TooComplex.
+    let g1: Vec<u8> = t_make_dag_compound(0u16, 5u32)
+    let g2: Vec<u8> = t_make_dag_compound(1u16, 5u32)
+    let g3: Vec<u8> = t_make_dag_compound(2u16, 5u32)
+    let g4: Vec<u8> = t_make_dag_compound(3u16, 5u32)
+    let glyf_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let o1: u32 = glyf_b.len().to_u32()
+    glyf_b.push_bytes(g1.items.slice(0u64, g1.len()))
+    let o2: u32 = glyf_b.len().to_u32()
+    glyf_b.push_bytes(g2.items.slice(0u64, g2.len()))
+    let o3: u32 = glyf_b.len().to_u32()
+    glyf_b.push_bytes(g3.items.slice(0u64, g3.len()))
+    let o4: u32 = glyf_b.len().to_u32()
+    glyf_b.push_bytes(g4.items.slice(0u64, g4.len()))
+    let o5: u32 = glyf_b.len().to_u32()
+    let glyf: Vec<u8> = glyf_b.into_vec()
+
+    let loca_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    loca_b.push_u32_be(0u32)
+    loca_b.push_u32_be(o1)
+    loca_b.push_u32_be(o2)
+    loca_b.push_u32_be(o3)
+    loca_b.push_u32_be(o4)
+    loca_b.push_u32_be(o5)
+    let loca: Vec<u8> = loca_b.into_vec()
+
+    let cmap_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_u16_be(mut cmap_b, 0u16)
+    t_push_u16_be(mut cmap_b, 1u16)
+    t_push_u16_be(mut cmap_b, 3u16)
+    t_push_u16_be(mut cmap_b, 10u16)
+    cmap_b.push_u32_be(12u32)
+    t_push_u16_be(mut cmap_b, 12u16)
+    t_push_u16_be(mut cmap_b, 0u16)
+    cmap_b.push_u32_be(28u32)
+    cmap_b.push_u32_be(0u32)
+    cmap_b.push_u32_be(1u32)
+    cmap_b.push_u32_be(65u32)
+    cmap_b.push_u32_be(65u32)
+    cmap_b.push_u32_be(4u32)
+    let cmap: Vec<u8> = cmap_b.into_vec()
+
+    let hmtx_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_u16_be(mut hmtx_b, 500u16)
+    t_push_i16_be(mut hmtx_b, 0i16)
+    t_push_i16_be(mut hmtx_b, 0i16)
+    t_push_i16_be(mut hmtx_b, 0i16)
+    t_push_i16_be(mut hmtx_b, 0i16)
+    t_push_i16_be(mut hmtx_b, 0i16)
+    let hmtx: Vec<u8> = hmtx_b.into_vec()
+
+    let tags: [u32; 7] = [TAG_CMAP, TAG_GLYF, TAG_HEAD, TAG_HHEA, TAG_HMTX, TAG_LOCA, TAG_MAXP]
+    let tables: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    tables.push(move cmap)
+    tables.push(move glyf)
+    tables.push(t_make_head(1000u16, 1i16, HEAD_MAGIC))
+    tables.push(t_make_hhea(800i16, -200i16, 0i16, 1u16))
+    tables.push(move hmtx)
+    tables.push(move loca)
+    tables.push(t_make_maxp(5u16))
+    let ttf: Vec<u8> = t_pack_sfnt(SFNT_TRUETYPE, tags, tables)
+    let raw: [u8] = ttf.items.slice(0u64, ttf.len())
+    let info: TtfInfo = parse_ttf_info(raw)?
+    let too_complex: bool = try {
+        let _ = load_glyph_outline(raw, info, 4u16)?
+        false
+    } catch {
+        FontError.TooComplex => true,
+        FontError.Truncated => false,
+        FontError.BadMagic => false,
+        FontError.MissingTable => false,
+        FontError.UnsupportedCmap => false,
+        FontError.UnsupportedGlyph => false,
+        FontError.BadIndex => false,
+    }
+    assert too_complex
+
+    assert zero_alloc_font_metrics_edge_kernel(builtin_minecraft_metrics()) == 18.0f32
 }

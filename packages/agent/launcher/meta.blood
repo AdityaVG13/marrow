@@ -74,6 +74,74 @@ priv fn validate_rel_artifact_path(path: str) fails { LauncherError } {
     if raw.len() == 0u64 || raw[raw.len() - 1u64] == '/' || !zip.is_safe_rel_path(raw) {
         fail .InvalidCoordinate
     }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 0x7Fu8 || b == ';' || b == ':' {
+            fail .InvalidCoordinate
+        }
+        i += 1u64
+    }
+}
+
+priv fn is_safe_main_class(name: str) -> bool {
+    let raw: [u8] = name
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    let first: u8 = raw[0u64]
+    if !is_ascii_alpha(first) && first != '_' && first != '$' {
+        return false
+    }
+    let prev_sep: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        let is_sep: bool = b == '.' || b == '/'
+        if is_sep {
+            if prev_sep || i + 1u64 == n {
+                return false
+            }
+            prev_sep = true
+        } else if is_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '_' || b == '$' {
+            prev_sep = false
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn empty_launch_plan() -> LaunchPlan {
+    LaunchPlan {
+        mc_version: "",
+        main_class: "",
+        asset_index: "",
+        lwjgl_version: "",
+        classpath_rel: Vec.new<str>(),
+        native_jars_rel: Vec.new<str>(),
+        client_jar_rel: "",
+    }
+}
+
+priv fn validate_json_root_object(raw: [u8]) -> std.json.Cursor fails { LauncherError } {
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let verify: std.json.Cursor = root
+    try {
+        verify.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson,
+    }
+    if !verify.at_end() {
+        fail .InvalidJson
+    }
+    let rk: std.json.Kind = j_kind(root)?
+    if !(rk is .Object) {
+        fail .InvalidType
+    }
+    root
 }
 
 priv fn eval_rules_array(c: std.json.Cursor, os: OsKind, arch: ArchKind) -> bool fails { LauncherError } {
@@ -133,7 +201,15 @@ priv fn eval_rules_array(c: std.json.Cursor, os: OsKind, arch: ArchKind) -> bool
                                     }
                                 }
                             } else if f.key_eq("features") {
-                                has_features = true
+                                let fk: std.json.Kind = j_kind(f.value)?
+                                if !(fk is .Object) {
+                                    fail .InvalidType
+                                }
+                                let ffit: std.json.Cursor = f.value
+                                let first_feat: Option<std.json.Field> = j_next_field(mut ffit)?
+                                if first_feat is .Some(_) {
+                                    has_features = true
+                                }
                             }
                         },
                     }
@@ -178,31 +254,65 @@ priv fn expand_arch_placeholder(tpl: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn parse_natives_classifier(c: std.json.Cursor, os: OsKind) -> str fails { LauncherError } {
+priv fn parse_natives_classifier(c: std.json.Cursor, os: OsKind, arch: ArchKind) -> str fails { LauncherError } {
     let k: std.json.Kind = j_kind(c)?
     if !(k is .Object) {
         fail .InvalidType
     }
-    let chosen: str = ""
+    let chosen_exact: str = ""
+    let chosen_base: str = ""
     let it: std.json.Cursor = c
     loop {
         let f_opt: Option<std.json.Field> = j_next_field(mut it)?
         match f_opt {
             .None => break,
             .Some(f) => {
-                let matches: bool = match os {
-                    .Windows => f.key_eq("windows"),
-                    .Macos => f.key_eq("osx") || f.key_eq("macos"),
-                    .Linux => f.key_eq("linux"),
+                let is_exact: bool = match arch {
+                    .Arm64 => match os {
+                        .Windows => f.key_eq("windows-arm64") || f.key_eq("windows-aarch64"),
+                        .Macos => f.key_eq("osx-arm64")
+                            || f.key_eq("macos-arm64")
+                            || f.key_eq("osx-aarch64")
+                            || f.key_eq("macos-aarch64"),
+                        .Linux => f.key_eq("linux-arm64") || f.key_eq("linux-aarch64"),
+                    },
+                    .X64 => match os {
+                        .Windows => f.key_eq("windows-x86_64")
+                            || f.key_eq("windows-x86-64")
+                            || f.key_eq("windows-x64")
+                            || f.key_eq("windows-amd64"),
+                        .Macos => f.key_eq("osx-x86_64")
+                            || f.key_eq("osx-x86-64")
+                            || f.key_eq("osx-x64")
+                            || f.key_eq("osx-amd64")
+                            || f.key_eq("macos-x86_64")
+                            || f.key_eq("macos-x86-64")
+                            || f.key_eq("macos-x64")
+                            || f.key_eq("macos-amd64"),
+                        .Linux => f.key_eq("linux-x86_64")
+                            || f.key_eq("linux-x86-64")
+                            || f.key_eq("linux-x64")
+                            || f.key_eq("linux-amd64"),
+                    },
                 }
-                if matches {
+                if is_exact {
                     let tpl: str = j_str(f.value)?
-                    chosen = expand_arch_placeholder(tpl)
+                    chosen_exact = expand_arch_placeholder(tpl)
+                } else {
+                    let is_base: bool = match os {
+                        .Windows => f.key_eq("windows"),
+                        .Macos => f.key_eq("osx") || f.key_eq("macos"),
+                        .Linux => f.key_eq("linux"),
+                    }
+                    if is_base {
+                        let tpl: str = j_str(f.value)?
+                        chosen_base = expand_arch_placeholder(tpl)
+                    }
                 }
             },
         }
     }
-    chosen
+    if chosen_exact.len() > 0u64 { chosen_exact } else { chosen_base }
 }
 
 priv fn parse_artifact_path(c: std.json.Cursor) -> str fails { LauncherError } {
@@ -429,7 +539,7 @@ priv fn parse_libraries(
                                 allowed = eval_rules_array(f.value, os, arch)?
                             } else if f.key_eq("natives") {
                                 has_natives = true
-                                nat_cls = parse_natives_classifier(f.value, os)?
+                                nat_cls = parse_natives_classifier(f.value, os, arch)?
                             } else if f.key_eq("downloads") {
                                 has_downloads = true
                             }
@@ -456,7 +566,6 @@ priv fn parse_libraries(
                             .Some(f) => {
                                 if f.key_eq("downloads") {
                                     dl = parse_downloads(f.value, nat_cls)?
-                                    break
                                 }
                             },
                         }
@@ -523,40 +632,40 @@ priv fn parse_libraries(
     }
 }
 
+priv fn infer_lwjgl_version_from_paths(paths: [str]) -> str {
+    let prefix: [u8] = "org/lwjgl/lwjgl/"
+    let pn: u64 = prefix.len()
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let raw: [u8] = paths[i]
+        if raw.len() > pn && http.eq_ascii_ci(raw[0u64..pn], prefix) {
+            let j: u64 = pn
+            while j < raw.len() && raw[j] != '/' {
+                j += 1u64
+            }
+            if j > pn && j < raw.len() {
+                return std.text.from_utf8_lossy(raw[pn..j])
+            }
+        }
+        i += 1u64
+    }
+    ""
+}
+
 /// Parses a standalone vanilla PrismLauncher (`net.minecraft/<ver>.json`) or Mojang
 /// version metadata JSON document for the given `(os, arch)` via `std.json.Cursor`.
 ///
 /// Extracts `version` (or Mojang `id`), `mainClass`, `assetIndex.id`, `mainJar`,
 /// filtered `libraries` (evaluating `rules`, `natives`, and native classifier arch tags),
-/// and the `requires` LWJGL version. Fails with `InvalidJson` on syntax or trailing-token
+/// and the `requires` LWJGL version (falling back to an inline `org/lwjgl/lwjgl/<ver>/`
+/// path when `requires` is absent). Fails with `InvalidJson` on syntax or trailing-token
 /// errors, `InvalidType` on wrong JSON kinds, `MissingField` if `mainClass` is absent or
-/// empty, and `InvalidCoordinate` on malformed Maven coordinates or unsafe artifact paths.
+/// empty, and `InvalidCoordinate` on unsafe `mainClass` names, malformed Maven
+/// coordinates, or unsafe artifact paths.
 pub fn parse_minecraft_meta(json: str, os: OsKind, arch: ArchKind) -> LaunchPlan fails { LauncherError } {
     let raw: [u8] = json
-    let root: std.json.Cursor = std.json.Cursor.new(raw)
-    let verify: std.json.Cursor = root
-    try {
-        verify.skip_value()?
-    } catch {
-        std.json.Bad { .. } => fail .InvalidJson,
-    }
-    if !verify.at_end() {
-        fail .InvalidJson
-    }
-    let rk: std.json.Kind = j_kind(root)?
-    if !(rk is .Object) {
-        fail .InvalidType
-    }
-
-    let plan: LaunchPlan = LaunchPlan {
-        mc_version: "",
-        main_class: "",
-        asset_index: "",
-        lwjgl_version: "",
-        classpath_rel: Vec.new<str>(),
-        native_jars_rel: Vec.new<str>(),
-        client_jar_rel: "",
-    }
+    let root: std.json.Cursor = validate_json_root_object(raw)?
+    let plan: LaunchPlan = empty_launch_plan()
     let fallback_id: str = ""
     let it: std.json.Cursor = root
     loop {
@@ -604,37 +713,23 @@ pub fn parse_minecraft_meta(json: str, os: OsKind, arch: ArchKind) -> LaunchPlan
     if plan.main_class.len() == 0u64 {
         fail .MissingField
     }
+    if !is_safe_main_class(plan.main_class) {
+        fail .InvalidCoordinate
+    }
+    if plan.lwjgl_version.len() == 0u64 {
+        plan.lwjgl_version = infer_lwjgl_version_from_paths(plan.classpath_rel.view_of())
+    }
     plan
 }
 
-/// Parses a PrismLauncher LWJGL 3 metadata document (`org.lwjgl3/<ver>.json`) via
-/// `std.json.Cursor` and appends matching platform JARs and native JARs into `plan`.
-///
-/// Deduplicates entries already present in `plan.classpath_rel` and `plan.native_jars_rel`.
-/// Fails with `InvalidJson`, `InvalidType`, `MissingField` (when `libraries` is absent),
-/// or `InvalidCoordinate` on malformed coordinates.
-pub fn parse_lwjgl_meta(
+priv fn parse_lwjgl_meta_fresh(
     json: str,
     os: OsKind,
     arch: ArchKind,
-    mut plan: LaunchPlan,
-) fails { LauncherError } {
+) -> LaunchPlan fails { LauncherError } {
     let raw: [u8] = json
-    let root: std.json.Cursor = std.json.Cursor.new(raw)
-    let verify: std.json.Cursor = root
-    try {
-        verify.skip_value()?
-    } catch {
-        std.json.Bad { .. } => fail .InvalidJson,
-    }
-    if !verify.at_end() {
-        fail .InvalidJson
-    }
-    let rk: std.json.Kind = j_kind(root)?
-    if !(rk is .Object) {
-        fail .InvalidType
-    }
-
+    let root: std.json.Cursor = validate_json_root_object(raw)?
+    let parsed: LaunchPlan = empty_launch_plan()
     let has_libraries: bool = false
     let it: std.json.Cursor = root
     loop {
@@ -644,20 +739,53 @@ pub fn parse_lwjgl_meta(
             .Some(f) => {
                 if f.key_eq("version") {
                     let v: str = j_str(f.value)?
-                    if v.len() > 0u64 && plan.lwjgl_version.len() == 0u64 {
-                        plan.lwjgl_version = move v
+                    if v.len() > 0u64 {
+                        parsed.lwjgl_version = move v
                     }
                 } else if f.key_eq("libraries") {
                     has_libraries = true
-                    parse_libraries(f.value, os, arch, mut plan)?
+                    parse_libraries(f.value, os, arch, mut parsed)?
                 }
             },
         }
     }
-
     if !has_libraries {
         fail .MissingField
     }
+    parsed
+}
+
+priv fn merge_lwjgl_plan(parsed: LaunchPlan, mut plan: LaunchPlan) {
+    if parsed.lwjgl_version.len() > 0u64 {
+        plan.lwjgl_version = parsed.lwjgl_version.clone()
+    }
+    let i: u64 = 0u64
+    while i < parsed.classpath_rel.len() {
+        push_unique_str(mut plan.classpath_rel, parsed.classpath_rel[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < parsed.native_jars_rel.len() {
+        push_unique_str(mut plan.native_jars_rel, parsed.native_jars_rel[i])
+        i += 1u64
+    }
+}
+
+/// Parses a PrismLauncher LWJGL 3 metadata document (`org.lwjgl3/<ver>.json`) via
+/// `std.json.Cursor` and appends matching platform JARs and native JARs into `plan`.
+///
+/// Updates `plan.lwjgl_version` when the document declares a non-empty `version`,
+/// deduplicates entries already present in `plan.classpath_rel` and `plan.native_jars_rel`,
+/// and leaves `plan` untouched if parsing fails. Use `substitute_lwjgl_meta` to replace
+/// existing `org/lwjgl/` entries (for example upgrading `1.21.1` to LWJGL `3.4.1`).
+pub fn parse_lwjgl_meta(
+    json: str,
+    os: OsKind,
+    arch: ArchKind,
+    mut plan: LaunchPlan,
+) fails { LauncherError } {
+    let parsed: LaunchPlan = parse_lwjgl_meta_fresh(json, os, arch)?
+    merge_lwjgl_plan(parsed, mut plan)
 }
 
 priv fn infer_os_from_path(p: str) -> OsKind {
@@ -678,15 +806,19 @@ priv fn infer_os_from_path(p: str) -> OsKind {
 
 priv fn push_joined_path(mut out: std.bytes.Bytes, base: str, rel_slash: str, sep: u8) {
     let br: [u8] = base
-    let bn: u64 = br.len()
+    let orig_len: u64 = br.len()
+    let bn: u64 = orig_len
     while bn > 0u64 && (br[bn - 1u64] == '/' || br[bn - 1u64] == '\\') {
         bn -= 1u64
     }
+    let trimmed_sep: bool = bn < orig_len
     if bn > 0u64 {
         out.push_bytes(br[0u64..bn])
     }
     if rel_slash.len() > 0u64 {
-        out.push_byte(sep)
+        if bn > 0u64 || trimmed_sep {
+            out.push_byte(sep)
+        }
         let rr: [u8] = rel_slash
         let i: u64 = 0u64
         while i < rr.len() {
@@ -698,6 +830,8 @@ priv fn push_joined_path(mut out: std.bytes.Bytes, base: str, rel_slash: str, se
             }
             i += 1u64
         }
+    } else if trimmed_sep && (bn == 0u64 || (bn == 2u64 && is_ascii_alpha(br[0u64]) && br[1u64] == ':')) {
+        out.push_byte(sep)
     }
 }
 
@@ -754,8 +888,10 @@ pub fn build_java_argv_for_os(
     if agent_jar.len() > 0u64 {
         argv.push(prefixed_arg("-javaagent:", agent_jar))
     }
-    argv.push(prefixed_arg("-Djava.library.path=", natives_dir))
-    argv.push(prefixed_arg("-Dorg.lwjgl.librarypath=", natives_dir))
+    if natives_dir.len() > 0u64 {
+        argv.push(prefixed_arg("-Djava.library.path=", natives_dir))
+        argv.push(prefixed_arg("-Dorg.lwjgl.librarypath=", natives_dir))
+    }
     if dll_path.len() > 0u64 {
         argv.push(prefixed_arg("-Dmarrow.dll=", dll_path))
     }

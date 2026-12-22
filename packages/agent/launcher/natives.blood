@@ -5,8 +5,23 @@ namespace launcher
 priv const MAX_NATIVE_JAR_ENTRIES: u32 = 16384u32
 priv const MAX_NATIVE_JAR_UNCOMP: u64 = 536_870_912u64
 priv const ZIP_FLAG_ENCRYPTED: u16 = 0x0001u16
+priv const ZIP_FLAG_STRONG_ENCRYPTED: u16 = 0x0040u16
+priv const ZIP_METHOD_STORED: u16 = 0u16
+priv const ZIP_METHOD_DEFLATE: u16 = 8u16
 priv const UNIX_MODE_MASK: u32 = 0xF000u32
-priv const UNIX_MODE_SYMLINK: u32 = 0xA000u32
+priv const UNIX_MODE_REGULAR: u32 = 0x8000u32
+
+priv fn has_forbidden_native_byte(name: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b: u8 = name[i]
+        if b == 0x7Fu8 || b == ':' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
 
 priv fn is_meta_inf_path(name: [u8]) -> bool {
     let prefix: [u8] = "META-INF/"
@@ -61,8 +76,9 @@ priv fn has_native_ext(name: [u8], os: OsKind) -> bool {
 ///
 /// Opens the archive via `zip.open_zip` (bounded to 16,384 entries and 512 MiB total
 /// uncompressed payload) and returns entries in archive order that:
-/// - are regular, unencrypted files (skipping directories and Unix symlinks),
-/// - pass `zip.is_safe_rel_path` (excluding `../`, absolute paths, backslashes, and control bytes),
+/// - are regular, unencrypted files using Stored (`0`) or DEFLATE (`8`) compression
+///   (skipping directories, Unix symlinks, and other non-regular Unix file types),
+/// - pass `zip.is_safe_rel_path` and omit `:` and `0x7F` (excluding `../`, absolute paths, backslashes, and control bytes),
 /// - lie outside `META-INF/` (ASCII case-insensitive),
 /// - are valid UTF-8, and
 /// - end with `.dll` (`Windows`), `.dylib` (`Macos`), or `.so` (`Linux`).
@@ -76,12 +92,18 @@ pub fn list_extractable_natives(jar_bytes: [u8], os: OsKind) -> Vec<str> fails {
     let i: u64 = 0u64
     while i < arch.entries.len() {
         let e: zip.ZipEntry = arch.entries[i]
-        let is_sym: bool = e.is_symlink
-            || ((e.ext_attrs >> 16u32) & UNIX_MODE_MASK) == UNIX_MODE_SYMLINK
-        let is_enc: bool = (e.flags & ZIP_FLAG_ENCRYPTED) != 0u16
-        if !e.is_dir && !is_sym && !is_enc {
+        let unix_type: u32 = (e.ext_attrs >> 16u32) & UNIX_MODE_MASK
+        let is_non_regular: bool = e.is_symlink
+            || (unix_type != 0u32 && unix_type != UNIX_MODE_REGULAR)
+        let is_enc: bool = (e.flags & (ZIP_FLAG_ENCRYPTED | ZIP_FLAG_STRONG_ENCRYPTED)) != 0u16
+        let method_ok: bool = e.method == ZIP_METHOD_STORED || e.method == ZIP_METHOD_DEFLATE
+        if !e.is_dir && !is_non_regular && !is_enc && method_ok {
             let name: [u8] = zip.entry_name(jar_bytes, e)
-            if zip.is_safe_rel_path(name) && !is_meta_inf_path(name) && has_native_ext(name, os) {
+            if zip.is_safe_rel_path(name)
+                && !has_forbidden_native_byte(name)
+                && !is_meta_inf_path(name)
+                && has_native_ext(name, os)
+            {
                 let s_opt: Option<str> = try {
                     .Some(std.text.from_utf8_slice(name)?)
                 } catch {
@@ -89,7 +111,7 @@ pub fn list_extractable_natives(jar_bytes: [u8], os: OsKind) -> Vec<str> fails {
                 }
                 match s_opt {
                     .None => {},
-                    .Some(s) => out.push(move s),
+                    .Some(s) => push_unique_str(mut out, s),
                 }
             }
         }
