@@ -1,0 +1,3560 @@
+#!/usr/bin/env bun
+/**
+ * Marrow Strict 3-Machine (adais, blade, air) A/B Performance-Parity Runner
+ *
+ * Implements the Section 4 & Section 6 benchmark protocol from
+ * `site/docs/specs/PERF_PARITY_PLAN.md` across:
+ *   - Minecraft 1.21.1: Arms A-F (Vanilla, Marrow bare, Marrow + Vessel,
+ *     NeoForge + 4 perf mods, plus shaded Bloodstream vs Iris)
+ *   - Minecraft 26.1.2: Arms G-H (Marrow + Vessel vs Fabric + Distantly Optimized subset)
+ *   - Minecraft 1.7.10: Arms I-K (Vanilla, Marrow + Vessel [BLK-009], GTNH Angelica)
+ *
+ * Honesty & safety guarantees:
+ *   - Strictly read-only on PrismLauncher and `bench/`.
+ *   - Copies `blood_bench` into a fresh isolated temp `--gameDir` per trial.
+ *   - Always forces `ALSOFT_DRIVERS=null` plus silent `options.txt` keys.
+ *   - Kills ONLY its own spawned `proc.pid` and deletes the temp `--gameDir` in `finally`.
+ *   - Never fabricates benchmark numbers: unmeasured cells remain strictly `null`.
+ *
+ * Usage:
+ *   bun tests/bench/bench_ab.ts --list-arms [--json]
+ *   bun tests/bench/bench_ab.ts --dry-run --arm <A..K> --machine <adais|blade|air> [--width 1920 --height 1080] [--json]
+ *   bun tests/bench/bench_ab.ts --check-idle [--sample-ms 5000] [--max-cpu 10] [--max-gpu 5] [--strict] [--json]
+ *   bun tests/bench/bench_ab.ts --summarize <receipt.json> [--all]
+ *   bun tests/bench/bench_ab.ts --self-test
+ *   bun tests/bench/bench_ab.ts --run --arms A,B,C,D --runs 3 --out <receipt.json> [options]
+ */
+
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createConnection } from "node:net";
+import { cpus, freemem, hostname, totalmem } from "node:os";
+import path, { basename, dirname, join, resolve } from "node:path";
+import { inflateRawSync } from "node:zlib";
+import { comparePngFiles } from "../e2e/snapshot.ts";
+
+export const SCHEMA_VERSION = "marrow.ab_receipt/1" as const;
+
+export type MachineId = "adais" | "blade" | "air";
+export type ArmId = "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J" | "K";
+export type McVersion = "1.21.1" | "26.1.2" | "1.7.10";
+export type GcMode = "g1" | "zgc";
+export type ReceiptStatus = "pending" | "complete" | "invalid" | "blocked";
+
+export const ALL_MACHINES: readonly MachineId[] = ["adais", "blade", "air"] as const;
+export const ALL_ARMS: readonly ArmId[] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K"] as const;
+
+export const PROTOCOL_DEFAULTS = {
+  world: "blood_bench",
+  camera: [16.5, 84.0, -95.5, -88.0, 5.0] as const,
+  world_time_ticks: 4500,
+  render_distance: 12,
+  simulation_distance: 12,
+  warmup_frames: 120,
+  measured_frames: 300,
+  runs_per_cell: 3,
+  interleaved: true,
+  audio_driver: "null" as const,
+  hide_hud: true,
+  hide_hand: true,
+  heap_mb: 4096,
+  gc: "g1" as GcMode,
+} as const;
+
+export const VESSEL_PERF_SUITE: readonly string[] = [
+  "perf_terrain",
+  "perf_batch",
+  "perf_memory",
+  "perf_startup",
+  "perf_cull",
+  "perf_sim",
+] as const;
+
+export const SHADER_PACKS_BLOODSTREAM: readonly string[] = [
+  "Complementary Reimagined",
+  "BSL",
+  "MakeUp Ultra Fast",
+] as const;
+
+export const SHADER_PACKS_IRIS: readonly string[] = [
+  "ComplementaryReimagined_r5.7.1.zip",
+  "BSL_v10.1.1.zip",
+  "MakeUp-UltraFast-9.4c.zip",
+] as const;
+
+export const EXPECTED_MOD_SHA256_PREFIXES: Readonly<Record<string, string>> = {
+  "sodium-neoforge-0.6.13+mc1.21.1.jar": "7acd7af2ef75ec88",
+  "ImmediatelyFast-NeoForge-1.6.10+1.21.1.jar": "9fbb8dce1bb72fea",
+  "ferritecore-7.0.3-neoforge.jar": "d87ea28262715ebf",
+  "modernfix-neoforge-5.26.1+mc1.21.1.jar": "4b0b0f3681325559",
+  "iris-neoforge-1.8.12+mc1.21.1.jar": "3e3f94d2d5cdcb81",
+  "sodium-fabric-0.8.12+mc26.1.2.jar": "e084c5c3c520dc07",
+  "ferritecore-9.0.0-fabric.jar": "213966c72ed967ac",
+  "lithium-fabric-0.24.5+mc26.1.2.jar": "54a52c4e6a47ee29",
+  "entityculling-fabric-1.10.2-mc26.1.jar": "0ef04e1e2468128c",
+  "c2me-fabric-mc26.1.2-0.4.0-alpha.0.4.jar": "6f5cd09738ffcb9b",
+  "sodium-extra-fabric-0.8.7+mc26.1.1.jar": "ba7787879e9154a1",
+  "zfastnoise-1.0.34+26.1.2.jar": "318c1f6771bfcf98",
+  "lwjgl3ify-3.0.39.jar": "c120ef93dfda5bd5",
+  "gtnhlib-0.11.54.jar": "61340948f200ce52",
+  "angelica-2.2.36.jar": "003748117bc1100b",
+  "archaicfix-0.8.0.jar": "15d0de52361ab200",
+  "hodgepodge-2.7.219.jar": "0bf958115463c984",
+};
+
+export const DATA_VERSIONS: Readonly<Record<McVersion, number | null>> = {
+  "1.21.1": 3955,
+  "26.1.2": 4790,
+  "1.7.10": null,
+};
+
+export const ASSET_INDEXES: Readonly<Record<McVersion, string>> = {
+  "1.21.1": "17",
+  "26.1.2": "30",
+  "1.7.10": "1.7.10",
+};
+
+export const CANONICAL_OPTIONS_REQUIRED_KEYS: readonly string[] = [
+  "version",
+  "enableVsync",
+  "maxFps",
+  "fullscreen",
+  "overrideWidth",
+  "overrideHeight",
+  "renderDistance",
+  "simulationDistance",
+  "entityDistanceScaling",
+  "guiScale",
+  "fov",
+  "graphicsMode",
+  "ao",
+  "clouds",
+  "particles",
+  "mipmapLevels",
+  "biomeBlendRadius",
+  "entityShadows",
+  "pauseOnLostFocus",
+  "soundCategory_master",
+  "tutorialStep",
+  "narrator",
+] as const;
+
+export const MEDIAN_METRIC_KEYS = [
+  "avg_fps",
+  "median_fps",
+  "p1_low_fps",
+  "p5_low_fps",
+  "p95_low_fps",
+  "p1_ms",
+  "p5_ms",
+  "p50_ms",
+  "p95_ms",
+  "p99_ms",
+  "rss_mb_steady",
+  "rss_mb_peak",
+  "cold_startup_ms",
+  "world_join_ms",
+  "draw_calls_per_frame",
+  "native_active",
+  "verify_mae_vs_arm_a",
+] as const;
+
+const REQUIRED_SCHEMA_MEDIAN_KEYS = MEDIAN_METRIC_KEYS.filter((k) => k !== "draw_calls_per_frame");
+
+const SCRIPT_DIR = dirname(resolve(import.meta.path));
+const REPO_ROOT = resolve(SCRIPT_DIR, "..", "..");
+export const DEFAULT_RECEIPT_PATH = join(SCRIPT_DIR, "receipts", "vessel_ab_parity.json");
+
+export interface MachineProfile {
+  machine: MachineId;
+  platform: "win32" | "darwin";
+  arch: "x64" | "arm64";
+  osLabel: string;
+  gpuLabel: string;
+  glVersion: string | null;
+  javaVersion: string | null;
+  prismRoot: string;
+  tempRoot: string;
+  benchRoot: string;
+  repoRoot: string;
+  defaultResolutions: readonly string[];
+  cooldownSec: number;
+  fanless: boolean;
+  nativeLibName: string;
+  javaExeName: string;
+  cpSep: ";" | ":";
+  notes: string;
+}
+
+export const MACHINE_PROFILES: Readonly<Record<MachineId, MachineProfile>> = {
+  adais: {
+    machine: "adais",
+    platform: "win32",
+    arch: "x64",
+    osLabel: "Windows 11 x86_64",
+    gpuLabel: "NVIDIA GeForce RTX 5070 Ti",
+    glVersion: "4.6.0 NVIDIA 617.42",
+    javaVersion: "25.0.1+8-LTS",
+    prismRoot: "C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher",
+    tempRoot: "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\marrow-ab",
+    benchRoot: "C:\\Users\\Lukem\\code\\blood-shaders\\bench",
+    repoRoot: "C:\\Users\\Lukem\\code\\blood-shaders",
+    defaultResolutions: ["1920x1080", "3440x1440"],
+    cooldownSec: 0,
+    fanless: false,
+    nativeLibName: "marrow.dll",
+    javaExeName: "java.exe",
+    cpSep: ";",
+    notes: "Primary desktop GPU host; use fullscreen or exact borderless at 3440x1440 to avoid titlebar clamp.",
+  },
+  blade: {
+    machine: "blade",
+    platform: "win32",
+    arch: "x64",
+    osLabel: "Windows 11 x86_64",
+    gpuLabel: "Intel Iris Xe Graphics",
+    glVersion: null,
+    javaVersion: null,
+    prismRoot: "C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher",
+    tempRoot: "C:\\tmp\\marrow-ab",
+    benchRoot: "C:\\Users\\Lukem\\code\\blood-shaders\\bench",
+    repoRoot: "C:\\Users\\Lukem\\code\\blood-shaders",
+    defaultResolutions: ["1920x1080"],
+    cooldownSec: 0,
+    fanless: false,
+    nativeLibName: "marrow.dll",
+    javaExeName: "java.exe",
+    cpSep: ";",
+    notes: "Headless Windows laptop worker (Intel Iris Xe); keep chat/notification apps stopped during runs.",
+  },
+  air: {
+    machine: "air",
+    platform: "darwin",
+    arch: "arm64",
+    osLabel: "macOS 27.0.1 arm64",
+    gpuLabel: "Apple M4 (10-core GPU, fanless)",
+    glVersion: "Apple OpenGL 4.1-over-Metal",
+    javaVersion: null,
+    prismRoot: "/Users/hona/Library/Application Support/PrismLauncher",
+    tempRoot: "/tmp/opencode/marrow-ab",
+    benchRoot: "/Users/hona/code/blood-shaders/bench",
+    repoRoot: "/Users/hona/code/blood-shaders",
+    defaultResolutions: ["1920x1080"],
+    cooldownSec: 180,
+    fanless: true,
+    nativeLibName: "libmarrow.dylib",
+    javaExeName: "java",
+    cpSep: ":",
+    notes: "Fanless Apple Silicon host; requires >= 180 s cooldown and Nominal thermal pressure between trials.",
+  },
+};
+
+export interface ModPatternReq {
+  label: string;
+  pattern: RegExp;
+}
+
+export interface ArmSpec {
+  id: ArmId;
+  mcVersion: McVersion;
+  label: string;
+  shortLabel: string;
+  loader: string;
+  gc: GcMode;
+  world: string;
+  driver: "marrow" | "probe";
+  requiresNativeActive: boolean;
+  marrowPerfEnabled: boolean;
+  marrowBloodstream: boolean;
+  lwjglVersion: string;
+  javaSlot: "java25" | "java21" | "java8";
+  shaderPacks: readonly string[];
+  modSourceSubdir: string | null;
+  requiredMods: readonly string[];
+  requiredModPatterns: readonly ModPatternReq[];
+  forbiddenModPatterns: readonly RegExp[];
+  perfSuite: readonly string[];
+  targetMachines: readonly MachineId[];
+  blocker: string | null;
+  purpose: string;
+}
+
+const NEOFORGE_4_MODS = [
+  "sodium-neoforge-0.6.13+mc1.21.1.jar",
+  "ImmediatelyFast-NeoForge-1.6.10+1.21.1.jar",
+  "ferritecore-7.0.3-neoforge.jar",
+  "modernfix-neoforge-5.26.1+mc1.21.1.jar",
+] as const;
+
+export const ARMS: Readonly<Record<ArmId, ArmSpec>> = {
+  A: {
+    id: "A",
+    mcVersion: "1.21.1",
+    label: "Vanilla",
+    shortLabel: "Vanilla",
+    loader: "vanilla",
+    gc: "g1",
+    world: "blood_bench",
+    driver: "probe",
+    requiresNativeActive: false,
+    marrowPerfEnabled: false,
+    marrowBloodstream: false,
+    lwjglVersion: "3.4.1",
+    javaSlot: "java25",
+    shaderPacks: [],
+    modSourceSubdir: null,
+    requiredMods: [],
+    requiredModPatterns: [],
+    forbiddenModPatterns: [/^marrow.*\.jar$/i, /^bloodstream.*\.jar$/i],
+    perfSuite: [],
+    targetMachines: ALL_MACHINES,
+    blocker: null,
+    purpose: "True zero-mod 1.21.1 vanilla floor (+ bench-probe.jar timer only).",
+  },
+  B: {
+    id: "B",
+    mcVersion: "1.21.1",
+    label: "Marrow (bare)",
+    shortLabel: "Marrow (bare)",
+    loader: "marrow-standalone",
+    gc: "g1",
+    world: "blood_bench",
+    driver: "marrow",
+    requiresNativeActive: true,
+    marrowPerfEnabled: false,
+    marrowBloodstream: false,
+    lwjglVersion: "3.4.1",
+    javaSlot: "java25",
+    shaderPacks: [],
+    modSourceSubdir: null,
+    requiredMods: [],
+    requiredModPatterns: [],
+    forbiddenModPatterns: [/^sodium.*\.jar$/i, /^bloodstream.*\.jar$/i],
+    perfSuite: [],
+    targetMachines: ALL_MACHINES,
+    blocker: null,
+    purpose: "Proves standalone Marrow loader overhead vs Arm A (target: within <= 2%).",
+  },
+  C: {
+    id: "C",
+    mcVersion: "1.21.1",
+    label: "Marrow + Vessel",
+    shortLabel: "Marrow + Vessel",
+    loader: "marrow-standalone",
+    gc: "g1",
+    world: "blood_bench",
+    driver: "marrow",
+    requiresNativeActive: true,
+    marrowPerfEnabled: true,
+    marrowBloodstream: false,
+    lwjglVersion: "3.4.1",
+    javaSlot: "java25",
+    shaderPacks: [],
+    modSourceSubdir: null,
+    requiredMods: [],
+    requiredModPatterns: [],
+    forbiddenModPatterns: [/^sodium.*\.jar$/i, /^neoforge.*\.jar$/i],
+    perfSuite: VESSEL_PERF_SUITE,
+    targetMachines: ALL_MACHINES,
+    blocker: null,
+    purpose: "Standalone Marrow 1.21.1 + 6-mod Vessel perf suite (target: >= 0.95x Arm D FPS).",
+  },
+  D: {
+    id: "D",
+    mcVersion: "1.21.1",
+    label: "NeoForge + Sodium + ImmediatelyFast + FerriteCore + ModernFix",
+    shortLabel: "NeoForge + Sodium",
+    loader: "neoforge-21.1.250",
+    gc: "g1",
+    world: "blood_bench",
+    driver: "probe",
+    requiresNativeActive: false,
+    marrowPerfEnabled: false,
+    marrowBloodstream: false,
+    lwjglVersion: "3.3.3",
+    javaSlot: "java21",
+    shaderPacks: [],
+    modSourceSubdir: "instances/Bloodstream 1.21.1/minecraft/mods",
+    requiredMods: NEOFORGE_4_MODS,
+    requiredModPatterns: [],
+    forbiddenModPatterns: [/^bloodstream.*\.jar$/i, /^iris.*\.jar$/i],
+    perfSuite: [],
+    targetMachines: ALL_MACHINES,
+    blocker: null,
+    purpose: "Competitor 4-mod 1.21.1 baseline (no Bloodstream, no Iris).",
+  },
+  E: {
+    id: "E",
+    mcVersion: "1.21.1",
+    label: "Marrow + Vessel + Bloodstream",
+    shortLabel: "Marrow + Vessel + BS",
+    loader: "marrow-standalone",
+    gc: "g1",
+    world: "blood_bench",
+    driver: "marrow",
+    requiresNativeActive: true,
+    marrowPerfEnabled: true,
+    marrowBloodstream: true,
+    lwjglVersion: "3.4.1",
+    javaSlot: "java25",
+    shaderPacks: SHADER_PACKS_BLOODSTREAM,
+    modSourceSubdir: null,
+    requiredMods: [],
+    requiredModPatterns: [],
+    forbiddenModPatterns: [/^iris.*\.jar$/i, /^sodium.*\.jar$/i],
+    perfSuite: VESSEL_PERF_SUITE,
+    targetMachines: ALL_MACHINES,
+    blocker: null,
+    purpose: "Standalone Marrow 1.21.1 + Vessel + Bloodstream across 3 shader packs (target: >= 1.5x Arm F).",
+  },
+  F: {
+    id: "F",
+    mcVersion: "1.21.1",
+    label: "NeoForge + Sodium + ImmediatelyFast + FerriteCore + ModernFix + Iris",
+    shortLabel: "NeoForge + Sodium + Iris",
+    loader: "neoforge-21.1.250",
+    gc: "g1",
+    world: "blood_bench",
+    driver: "probe",
+    requiresNativeActive: false,
+    marrowPerfEnabled: false,
+    marrowBloodstream: false,
+    lwjglVersion: "3.3.3",
+    javaSlot: "java21",
+    shaderPacks: SHADER_PACKS_IRIS,
+    modSourceSubdir: "instances/Bloodstream 1.21.1/minecraft/mods",
+    requiredMods: [...NEOFORGE_4_MODS, "iris-neoforge-1.8.12+mc1.21.1.jar"],
+    requiredModPatterns: [],
+    forbiddenModPatterns: [/^bloodstream.*\.jar$/i],
+    perfSuite: [],
+    targetMachines: ALL_MACHINES,
+    blocker: null,
+    purpose: "Competitor 1.21.1 shaded baseline with Iris 1.8.12 (no Bloodstream).",
+  },
+  G: {
+    id: "G",
+    mcVersion: "26.1.2",
+    label: "Marrow + Vessel",
+    shortLabel: "Marrow + Vessel",
+    loader: "marrow-standalone",
+    gc: "zgc",
+    world: "blood_bench_26_1_2",
+    driver: "marrow",
+    requiresNativeActive: true,
+    marrowPerfEnabled: true,
+    marrowBloodstream: false,
+    lwjglVersion: "3.4.1",
+    javaSlot: "java25",
+    shaderPacks: [],
+    modSourceSubdir: null,
+    requiredMods: [],
+    requiredModPatterns: [],
+    forbiddenModPatterns: [/^fabric.*\.jar$/i, /^sodium.*\.jar$/i],
+    perfSuite: VESSEL_PERF_SUITE,
+    targetMachines: ALL_MACHINES,
+    blocker: null,
+    purpose: "Standalone Marrow 26.1.2 + Vessel perf suite baseline (ZGC).",
+  },
+  H: {
+    id: "H",
+    mcVersion: "26.1.2",
+    label: "Fabric + Distantly Optimized perf subset",
+    shortLabel: "Fabric + Sodium",
+    loader: "fabric-0.19.3",
+    gc: "zgc",
+    world: "blood_bench_26_1_2",
+    driver: "probe",
+    requiresNativeActive: false,
+    marrowPerfEnabled: false,
+    marrowBloodstream: false,
+    lwjglVersion: "3.4.1",
+    javaSlot: "java25",
+    shaderPacks: [],
+    modSourceSubdir: "instances/Distantly Optimized/minecraft/mods",
+    requiredMods: [
+      "sodium-fabric-0.8.12+mc26.1.2.jar",
+      "ferritecore-9.0.0-fabric.jar",
+      "lithium-fabric-0.24.5+mc26.1.2.jar",
+      "entityculling-fabric-1.10.2-mc26.1.jar",
+      "c2me-fabric-mc26.1.2-0.4.0-alpha.0.4.jar",
+      "sodium-extra-fabric-0.8.7+mc26.1.1.jar",
+      "zfastnoise-1.0.34+26.1.2.jar",
+    ],
+    requiredModPatterns: [{ label: "fabric-api", pattern: /^fabric-api.*\.jar$/i }],
+    forbiddenModPatterns: [
+      /^distanthorizons.*\.jar$/i,
+      /^dynamic-fps.*\.jar$/i,
+      /^voicechat.*\.jar$/i,
+      /^continuity.*\.jar$/i,
+    ],
+    perfSuite: [],
+    targetMachines: ALL_MACHINES,
+    blocker: null,
+    purpose: "Competitor 26.1.2 Fabric perf subset (excludes Distant Horizons, Dynamic FPS, voicechat, continuity).",
+  },
+  I: {
+    id: "I",
+    mcVersion: "1.7.10",
+    label: "Vanilla",
+    shortLabel: "Vanilla",
+    loader: "vanilla",
+    gc: "g1",
+    world: "blood_bench_1_7_10",
+    driver: "probe",
+    requiresNativeActive: false,
+    marrowPerfEnabled: false,
+    marrowBloodstream: false,
+    lwjglVersion: "2.9.4-nightly-20150209",
+    javaSlot: "java8",
+    shaderPacks: [],
+    modSourceSubdir: null,
+    requiredMods: [],
+    requiredModPatterns: [],
+    forbiddenModPatterns: [/^forge.*\.jar$/i, /^lwjgl3ify.*\.jar$/i],
+    perfSuite: [],
+    targetMachines: ALL_MACHINES,
+    blocker: null,
+    purpose: "True zero-mod 1.7.10 vanilla display-list floor (+ minimal Java 8 bench-probe.jar).",
+  },
+  J: {
+    id: "J",
+    mcVersion: "1.7.10",
+    label: "Marrow + Vessel",
+    shortLabel: "Marrow + Vessel",
+    loader: "marrow-standalone",
+    gc: "g1",
+    world: "blood_bench_1_7_10",
+    driver: "marrow",
+    requiresNativeActive: true,
+    marrowPerfEnabled: true,
+    marrowBloodstream: false,
+    lwjglVersion: "2.9.4-nightly-20150209",
+    javaSlot: "java8",
+    shaderPacks: [],
+    modSourceSubdir: null,
+    requiredMods: [],
+    requiredModPatterns: [],
+    forbiddenModPatterns: [/^forge.*\.jar$/i, /^lwjgl3ify.*\.jar$/i, /^.*unimixins.*\.jar$/i, /^angelica.*\.jar$/i],
+    perfSuite: VESSEL_PERF_SUITE,
+    targetMachines: ALL_MACHINES,
+    blocker: "BLK-009",
+    purpose: "Standalone Marrow 1.7.10 + Vessel perf suite (zero Forge, zero LWJGL3ify; gated on BLK-009).",
+  },
+  K: {
+    id: "K",
+    mcVersion: "1.7.10",
+    label: "GTNH Angelica",
+    shortLabel: "GTNH Angelica",
+    loader: "forge-10.13.4.1614",
+    gc: "g1",
+    world: "blood_bench_1_7_10",
+    driver: "probe",
+    requiresNativeActive: false,
+    marrowPerfEnabled: false,
+    marrowBloodstream: false,
+    lwjglVersion: "3.4.3",
+    javaSlot: "java25",
+    shaderPacks: [],
+    modSourceSubdir: "instances/IE-Expert-GTNH/.minecraft/mods",
+    requiredMods: [
+      "lwjgl3ify-3.0.39.jar",
+      "gtnhlib-0.11.54.jar",
+      "angelica-2.2.36.jar",
+      "archaicfix-0.8.0.jar",
+      "hodgepodge-2.7.219.jar",
+    ],
+    requiredModPatterns: [{ label: "UniMixins 0.3.1", pattern: /^.*unimixins.*\.jar$/i }],
+    forbiddenModPatterns: [],
+    perfSuite: [],
+    targetMachines: ALL_MACHINES,
+    blocker: null,
+    purpose: "Competitor 1.7.10 GTNH Angelica 2.2.36 minimal perf subset (hudCachingActive=false).",
+  },
+};
+
+export interface ProtocolSpec {
+  world: string;
+  camera: [number, number, number, number, number];
+  world_time_ticks: number;
+  render_distance: number;
+  simulation_distance: number;
+  warmup_frames: number;
+  measured_frames: number;
+  runs_per_cell: number;
+  interleaved: boolean;
+  audio_driver: string;
+  hide_hud: boolean;
+  hide_hand: boolean;
+  heap_mb: number;
+  gc: GcMode;
+}
+
+export interface HostInfo {
+  machine: string;
+  os: string | null;
+  gpu: string | null;
+  gl_version: string | null;
+  java_version: string | null;
+  cpu?: string | null;
+  logical_cores?: number | null;
+  memory_mb?: number | null;
+  blood_version?: string | null;
+  fanless?: boolean;
+  cooldown_sec?: number;
+  probed?: boolean;
+}
+
+export interface MedianMetrics {
+  avg_fps: number | null;
+  median_fps: number | null;
+  p1_low_fps: number | null;
+  p5_low_fps: number | null;
+  p95_low_fps: number | null;
+  p1_ms: number | null;
+  p5_ms: number | null;
+  p50_ms: number | null;
+  p95_ms: number | null;
+  p99_ms: number | null;
+  rss_mb_steady: number | null;
+  rss_mb_peak: number | null;
+  cold_startup_ms: number | null;
+  world_join_ms: number | null;
+  draw_calls_per_frame?: number | null;
+  native_active: boolean | null;
+  verify_mae_vs_arm_a: number | null;
+}
+
+export interface TrialRecord {
+  trial_index: number;
+  schedule_index: number;
+  status: "ok" | "invalid" | "error";
+  error?: string | null;
+  actual_gl_res: string | null;
+  frame_count: number;
+  avg_fps: number | null;
+  median_fps: number | null;
+  p1_low_fps: number | null;
+  p5_low_fps: number | null;
+  p95_low_fps: number | null;
+  p1_ms: number | null;
+  p5_ms: number | null;
+  p50_ms: number | null;
+  p95_ms: number | null;
+  p99_ms: number | null;
+  rss_mb_steady: number | null;
+  rss_mb_peak: number | null;
+  cold_startup_ms: number | null;
+  world_join_ms: number | null;
+  draw_calls_per_frame: number | null;
+  native_active: boolean | null;
+  verify_png_sha256: string | null;
+  verify_mae_vs_arm_a: number | null;
+  idle_cpu_pct: number | null;
+  idle_gpu_pct: number | null;
+  thermal_pressure: string | null;
+  elapsed_ms: number;
+}
+
+export interface ArmReceiptEntry {
+  arm: ArmId;
+  machine: MachineId;
+  label: string;
+  short_label?: string;
+  mc_version: McVersion;
+  loader: string;
+  world?: string;
+  gc?: GcMode;
+  heap_mb?: number;
+  shader_pack: string | null;
+  requested_res: string;
+  actual_gl_res: string | null;
+  status: ReceiptStatus;
+  blocker?: string | null;
+  mods_sha256: Record<string, string>;
+  expected_mods?: string[];
+  median: MedianMetrics;
+  trials: TrialRecord[];
+}
+
+export interface AbReceipt {
+  schema_version: typeof SCHEMA_VERSION;
+  generated_at: string;
+  repo_head: string;
+  repo_dirty: boolean;
+  status: ReceiptStatus;
+  notes?: string[];
+  protocol: ProtocolSpec;
+  host: HostInfo;
+  hosts?: Record<string, HostInfo>;
+  arms: ArmReceiptEntry[];
+}
+
+export interface TrialScheduleItem {
+  scheduleIndex: number;
+  trialIndex: number;
+  arm: ArmId;
+  resolution: string;
+  width: number;
+  height: number;
+  shaderPack: string | null;
+  tag: string;
+}
+
+export interface FrameStats {
+  count: number;
+  avg_fps: number;
+  median_fps: number;
+  p1_low_fps: number;
+  p5_low_fps: number;
+  p95_low_fps: number;
+  p1_ms: number;
+  p5_ms: number;
+  p50_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+}
+
+export interface IdleSample {
+  sample_ms: number;
+  cpu_busy_pct: number;
+  max_cpu_pct: number;
+  ram_total_mb: number;
+  ram_used_mb: number;
+  ram_free_mb: number;
+  ram_used_pct: number;
+  gpu_util_pct: number | null;
+  gpu_temp_c: number | null;
+  gpu_clock_mhz: number | null;
+  max_gpu_pct: number;
+  thermal_pressure: string | null;
+  conflicting_processes: string[];
+  warnings: string[];
+  ok: boolean;
+}
+
+export interface LaunchPlan {
+  machine: MachineId;
+  arm: ArmId;
+  mcVersion: McVersion;
+  label: string;
+  loader: string;
+  shaderPack: string | null;
+  width: number;
+  height: number;
+  fullscreen: boolean;
+  renderDistance: number;
+  simulationDistance: number;
+  warmupFrames: number;
+  measuredFrames: number;
+  heapMb: number;
+  gc: GcMode;
+  worldName: string;
+  worldSource: string;
+  prismRoot: string;
+  tempRoot: string;
+  gameDir: string;
+  nativesDir: string;
+  assetsDir: string;
+  assetIndex: string;
+  javaExe: string;
+  jvmArgs: string[];
+  classpath: string[];
+  nativeJars: string[];
+  missingJars: string[];
+  mainClass: string;
+  gameArgs: string[];
+  env: Record<string, string>;
+  optionsTxt: string;
+  stagedMods: { name: string; sourcePath: string | null; expectedSha256Prefix: string | null }[];
+  forbiddenModPatterns: string[];
+  command: string[];
+  commandString: string;
+  cooldownSec: number;
+  requiresNativeActive: boolean;
+  remotePlan: boolean;
+  warnings: string[];
+}
+
+export function emptyMedian(): MedianMetrics {
+  return {
+    avg_fps: null,
+    median_fps: null,
+    p1_low_fps: null,
+    p5_low_fps: null,
+    p95_low_fps: null,
+    p1_ms: null,
+    p5_ms: null,
+    p50_ms: null,
+    p95_ms: null,
+    p99_ms: null,
+    rss_mb_steady: null,
+    rss_mb_peak: null,
+    cold_startup_ms: null,
+    world_join_ms: null,
+    draw_calls_per_frame: null,
+    native_active: null,
+    verify_mae_vs_arm_a: null,
+  };
+}
+
+export function parseResolution(raw: string): { width: number; height: number; key: string } {
+  const m = /^(\d{2,5})x(\d{2,5})$/i.exec(raw.trim());
+  if (!m) throw new Error(`Invalid resolution "${raw}" (expected WxH, e.g. 1920x1080)`);
+  const width = Number(m[1]);
+  const height = Number(m[2]);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 320 || height < 240 || width > 15360 || height > 8640) {
+    throw new Error(`Resolution out of supported range: ${raw}`);
+  }
+  return { width, height, key: `${width}x${height}` };
+}
+
+export function parseArmId(raw: string): ArmId {
+  const up = raw.trim().toUpperCase();
+  if ((ALL_ARMS as readonly string[]).includes(up)) return up as ArmId;
+  throw new Error(`Unknown arm "${raw}" (expected one of: ${ALL_ARMS.join(", ")})`);
+}
+
+export function parseMachineId(raw: string): MachineId {
+  const low = raw.trim().toLowerCase();
+  if ((ALL_MACHINES as readonly string[]).includes(low)) return low as MachineId;
+  throw new Error(`Unknown machine "${raw}" (expected one of: ${ALL_MACHINES.join(", ")})`);
+}
+
+export function detectLocalMachine(): MachineId | null {
+  const h = hostname().trim().toLowerCase().replace(/\.local$/, "");
+  if (h.includes("adais")) return "adais";
+  if (h.includes("blade")) return "blade";
+  if (h === "air" || h.includes("macbook-air") || h.endsWith("-air")) return "air";
+  return null;
+}
+
+/** Exact nearest-rank percentile on a pre-sorted ascending array of finite numbers. */
+export function nearestRank(sorted: readonly number[], pct: number): number {
+  if (sorted.length === 0) throw new Error("Cannot compute percentile of empty sample");
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) throw new Error(`Invalid percentile: ${pct}`);
+  if (pct === 0) return sorted[0]!;
+  const rank = Math.ceil((pct / 100) * sorted.length);
+  const idx = Math.min(sorted.length - 1, Math.max(0, rank - 1));
+  return sorted[idx]!;
+}
+
+/** Exact median of finite numbers (average of middle two for even length, exact middle for odd). */
+export function medianOf(values: readonly number[]): number {
+  if (values.length === 0) throw new Error("Cannot compute median of empty array");
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid]!;
+  return (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** Compute Section 4.1.6 exact nearest-rank frame statistics from raw nanosecond deltas. */
+export function computeFrameStats(frameDeltasNs: readonly number[]): FrameStats {
+  if (frameDeltasNs.length === 0) throw new Error("frameDeltasNs must be non-empty");
+  const sorted = [...frameDeltasNs];
+  let sumNs = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const v = sorted[i]!;
+    if (!Number.isFinite(v) || v <= 0) {
+      throw new Error(`Invalid frame delta at index ${i}: ${v}`);
+    }
+    sumNs += v;
+  }
+  sorted.sort((a, b) => a - b);
+
+  const p1Ns = nearestRank(sorted, 1);
+  const p5Ns = nearestRank(sorted, 5);
+  const p50Ns = nearestRank(sorted, 50);
+  const p95Ns = nearestRank(sorted, 95);
+  const p99Ns = nearestRank(sorted, 99);
+  const meanNs = sumNs / sorted.length;
+
+  return {
+    count: sorted.length,
+    avg_fps: 1e9 / meanNs,
+    median_fps: 1e9 / p50Ns,
+    p1_low_fps: 1e9 / p99Ns,
+    p5_low_fps: 1e9 / p95Ns,
+    p95_low_fps: 1e9 / p5Ns,
+    p1_ms: p1Ns / 1e6,
+    p5_ms: p5Ns / 1e6,
+    p50_ms: p50Ns / 1e6,
+    p95_ms: p95Ns / 1e6,
+    p99_ms: p99Ns / 1e6,
+  };
+}
+
+/** Aggregate valid trials into a per-arm MedianMetrics record. */
+export function aggregateTrials(trials: readonly TrialRecord[], requiresNativeActive: boolean): MedianMetrics {
+  const ok = trials.filter((t) => t.status === "ok");
+  if (ok.length === 0) return emptyMedian();
+
+  const medField = (pick: (t: TrialRecord) => number | null): number | null => {
+    const vals = ok.map(pick).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    if (vals.length === 0) return null;
+    return Number(medianOf(vals).toFixed(4));
+  };
+
+  let nativeActive: boolean | null = null;
+  if (requiresNativeActive) {
+    nativeActive = ok.every((t) => t.native_active === true);
+  }
+
+  return {
+    avg_fps: medField((t) => t.avg_fps),
+    median_fps: medField((t) => t.median_fps),
+    p1_low_fps: medField((t) => t.p1_low_fps),
+    p5_low_fps: medField((t) => t.p5_low_fps),
+    p95_low_fps: medField((t) => t.p95_low_fps),
+    p1_ms: medField((t) => t.p1_ms),
+    p5_ms: medField((t) => t.p5_ms),
+    p50_ms: medField((t) => t.p50_ms),
+    p95_ms: medField((t) => t.p95_ms),
+    p99_ms: medField((t) => t.p99_ms),
+    rss_mb_steady: medField((t) => t.rss_mb_steady),
+    rss_mb_peak: medField((t) => t.rss_mb_peak),
+    cold_startup_ms: medField((t) => t.cold_startup_ms),
+    world_join_ms: medField((t) => t.world_join_ms),
+    draw_calls_per_frame: medField((t) => t.draw_calls_per_frame),
+    native_active: nativeActive,
+    verify_mae_vs_arm_a: medField((t) => t.verify_mae_vs_arm_a),
+  };
+}
+
+/** Build the interleaved trial schedule: for trial in 0..runs, for res, for arm, for pack. */
+export function buildInterleavedSchedule(
+  arms: readonly ArmId[],
+  resolutions: readonly string[],
+  runs: number,
+  packFilter?: string | null
+): TrialScheduleItem[] {
+  if (!Number.isInteger(runs) || runs < 1 || runs > 100) {
+    throw new Error(`Invalid runs count: ${runs} (expected integer 1..100)`);
+  }
+  const parsedRes = resolutions.map(parseResolution);
+  const schedule: TrialScheduleItem[] = [];
+  let scheduleIndex = 0;
+
+  for (let trialIndex = 0; trialIndex < runs; trialIndex++) {
+    for (const res of parsedRes) {
+      for (const arm of arms) {
+        const spec = ARMS[arm];
+        const packs: (string | null)[] =
+          spec.shaderPacks.length === 0
+            ? [null]
+            : packFilter
+              ? spec.shaderPacks.filter((p) => p.toLowerCase().includes(packFilter.toLowerCase()))
+              : [...spec.shaderPacks];
+        if (spec.shaderPacks.length > 0 && packs.length === 0) {
+          throw new Error(`Shader pack filter "${packFilter}" matched no packs for Arm ${arm}`);
+        }
+        for (const pack of packs) {
+          const packSlug = pack ? `-${pack.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "")}` : "";
+          schedule.push({
+            scheduleIndex: scheduleIndex++,
+            trialIndex,
+            arm,
+            resolution: res.key,
+            width: res.width,
+            height: res.height,
+            shaderPack: pack,
+            tag: `t${trialIndex}-${arm}-${res.key}${packSlug}`,
+          });
+        }
+      }
+    }
+  }
+  return schedule;
+}
+
+/** Render the canonical Section 6.2 `options.txt` file for a single isolated `--gameDir`. */
+export function renderOptionsTxt(opts: {
+  mcVersion: McVersion;
+  width: number;
+  height: number;
+  fullscreen: boolean;
+  renderDistance?: number;
+  simulationDistance?: number;
+}): string {
+  const rd = opts.renderDistance ?? PROTOCOL_DEFAULTS.render_distance;
+  const sd = opts.simulationDistance ?? PROTOCOL_DEFAULTS.simulation_distance;
+  const dataVer = DATA_VERSIONS[opts.mcVersion];
+  const lines: string[] = [];
+  if (dataVer !== null) {
+    lines.push(`version:${dataVer}`);
+  }
+  lines.push(
+    "enableVsync:false",
+    "maxFps:260",
+    `fullscreen:${opts.fullscreen ? "true" : "false"}`,
+    `overrideWidth:${opts.width}`,
+    `overrideHeight:${opts.height}`,
+    `renderDistance:${rd}`,
+    `simulationDistance:${sd}`,
+    "entityDistanceScaling:1.0",
+    "guiScale:2",
+    "fov:0.0",
+    "graphicsMode:1",
+    "ao:true",
+    'clouds:"true"',
+    "particles:0",
+    "mipmapLevels:4",
+    "biomeBlendRadius:2",
+    "entityShadows:true",
+    "pauseOnLostFocus:false",
+    "soundCategory_master:0.0",
+    "tutorialStep:none",
+    "narrator:0",
+    ""
+  );
+  return lines.join("\n");
+}
+
+/** Build the trial environment, unconditionally forcing `ALSOFT_DRIVERS=null`. */
+export function buildTrialEnv(baseEnv: Record<string, string | undefined> = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  out.ALSOFT_DRIVERS = "null";
+  out.MARROW_BENCH_AB = "1";
+  return out;
+}
+
+function normPath(raw: string, platform: "win32" | "darwin" | "linux"): string {
+  if (raw.includes("\0")) throw new Error("Path contains NUL byte");
+  const mod = platform === "win32" ? path.win32 : path.posix;
+  const resolved = mod.resolve(raw);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isSameOrInside(
+  candidate: string,
+  root: string,
+  platform: "win32" | "darwin" | "linux"
+): boolean {
+  const mod = platform === "win32" ? path.win32 : path.posix;
+  const c = normPath(candidate, platform);
+  const r = normPath(root, platform);
+  if (c === r) return true;
+  const rel = mod.relative(r, c);
+  return rel !== "" && !rel.startsWith("..") && !mod.isAbsolute(rel);
+}
+
+/** Validate that a staged `--gameDir` is strictly inside `tempRoot` and never inside protected trees. */
+export function assertSafeIsolatedGameDir(
+  gameDir: string,
+  tempRoot: string,
+  protectedRoots: readonly string[],
+  platform: "win32" | "darwin" | "linux" = process.platform === "win32" ? "win32" : "darwin"
+): void {
+  if (!gameDir || !tempRoot) throw new Error("gameDir and tempRoot must be non-empty");
+  if (gameDir.includes("\0") || tempRoot.includes("\0")) {
+    throw new Error("Path contains NUL byte");
+  }
+  const mod = platform === "win32" ? path.win32 : path.posix;
+  const normTemp = normPath(tempRoot, platform);
+  const tempParsed = mod.parse(normTemp);
+  if (tempParsed.root === normTemp) {
+    throw new Error(`Refusing to use filesystem root as tempRoot: ${tempRoot}`);
+  }
+  const normGame = normPath(gameDir, platform);
+  const gameParsed = mod.parse(normGame);
+  if (gameParsed.root === normGame) {
+    throw new Error(`Refusing to use filesystem root as gameDir: ${gameDir}`);
+  }
+  if (normGame === normTemp || !isSameOrInside(normGame, normTemp, platform)) {
+    throw new Error(`Unsafe gameDir "${gameDir}": must be strictly inside tempRoot "${tempRoot}"`);
+  }
+  for (const prot of protectedRoots) {
+    if (!prot) continue;
+    if (isSameOrInside(normGame, prot, platform)) {
+      throw new Error(`Unsafe gameDir "${gameDir}": overlaps protected directory "${prot}"`);
+    }
+  }
+}
+
+export function assertSafeWorldName(name: string): void {
+  if (!name || name.length > 128) throw new Error(`Invalid world name length: "${name}"`);
+  if (!/^[A-Za-z0-9._-]+$/.test(name) || name === "." || name === "..") {
+    throw new Error(`Unsafe world name: "${name}"`);
+  }
+}
+
+export function assertNoForbiddenMods(arm: ArmId, filenames: readonly string[]): void {
+  const spec = ARMS[arm];
+  for (const file of filenames) {
+    const name = basename(file);
+    for (const pat of spec.forbiddenModPatterns) {
+      if (pat.test(name)) {
+        throw new Error(`Arm ${arm} forbids mod "${name}" (matched ${pat.toString()})`);
+      }
+    }
+  }
+}
+
+function pJoin(platform: "win32" | "darwin", ...parts: string[]): string {
+  return platform === "win32" ? path.win32.join(...parts) : path.posix.join(...parts);
+}
+
+function quoteArg(arg: string, platform: "win32" | "darwin"): string {
+  if (/^[A-Za-z0-9_./:=+\\-]+$/.test(arg)) return arg;
+  if (platform === "win32") {
+    return `"${arg.replace(/"/g, '\\"')}"`;
+  }
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+function javaPathForSlot(profile: MachineProfile, slot: "java25" | "java21" | "java8", explicit?: string | null): string {
+  if (explicit) return explicit;
+  const runtimeDir =
+    slot === "java25" ? "java-runtime-epsilon" : slot === "java21" ? "java-runtime-delta" : "java-runtime-alpha";
+  if (profile.platform === "darwin") {
+    return pJoin("darwin", profile.prismRoot, "java", runtimeDir, "jre.bundle", "Contents", "Home", "bin", "java");
+  }
+  return pJoin("win32", profile.prismRoot, "java", runtimeDir, "bin", "java.exe");
+}
+
+interface PrismRule {
+  action?: string;
+  os?: { name?: string; arch?: string };
+}
+
+interface PrismLibrary {
+  name?: string;
+  rules?: PrismRule[];
+  downloads?: {
+    artifact?: { path?: string };
+    classifiers?: Record<string, { path?: string }>;
+  };
+  natives?: Record<string, string>;
+}
+
+interface PrismMeta {
+  version?: string;
+  mainClass?: string;
+  assetIndex?: { id?: string };
+  mainJar?: PrismLibrary;
+  libraries?: PrismLibrary[];
+}
+
+function ruleAllowsProfile(rules: PrismRule[] | undefined, profile: MachineProfile): boolean {
+  if (!rules || rules.length === 0) return true;
+  const osName = profile.platform === "win32" ? "windows" : "osx";
+  const archNames = profile.arch === "arm64" ? ["arm64", "aarch64"] : ["x86_64", "amd64", "x64"];
+  let allowed = false;
+  for (const r of rules) {
+    let matches = true;
+    if (r.os?.name && r.os.name !== osName) matches = false;
+    if (matches && r.os?.arch && !archNames.includes(r.os.arch.toLowerCase())) matches = false;
+    if (matches) allowed = r.action === "allow";
+  }
+  return allowed;
+}
+
+function isWrongArchNative(text: string, profile: MachineProfile): boolean {
+  const low = text.toLowerCase();
+  if (profile.platform === "win32") {
+    if (low.includes("natives-linux") || low.includes("natives-macos") || low.includes("natives-osx")) return true;
+    if (low.includes("natives-windows-x86") || low.includes("natives-windows-arm64")) return true;
+  } else {
+    if (low.includes("natives-linux") || low.includes("natives-windows")) return true;
+    if (profile.arch === "arm64" && low.includes("natives-macos") && !low.includes("arm64")) return true;
+  }
+  return false;
+}
+
+function isNativeJar(text: string): boolean {
+  return /natives-(windows|macos|osx|linux)/i.test(text);
+}
+
+function mavenRelPath(coord: string): string {
+  let clean = coord;
+  let ext = "jar";
+  const atIdx = clean.lastIndexOf("@");
+  if (atIdx >= 0) {
+    ext = clean.slice(atIdx + 1);
+    clean = clean.slice(0, atIdx);
+  }
+  const parts = clean.split(":");
+  const grp = (parts[0] ?? "").replace(/\./g, "/");
+  const art = parts[1] ?? "";
+  const ver = parts[2] ?? "";
+  if (parts.length >= 4 && parts[3]) {
+    return `${grp}/${art}/${ver}/${art}-${ver}-${parts[3]}.${ext}`;
+  }
+  return `${grp}/${art}/${ver}/${art}-${ver}.${ext}`;
+}
+
+function dedupeKey(lib: PrismLibrary): string | null {
+  if (!lib.name) return null;
+  const parts = lib.name.split("@")[0]!.split(":");
+  if (parts.length < 2) return null;
+  return parts.length >= 4 && parts[3] ? `${parts[0]}:${parts[1]}:${parts[3]}` : `${parts[0]}:${parts[1]}`;
+}
+
+function readJsonReadOnly<T>(filePath: string): T {
+  return JSON.parse(readFileSync(filePath, "utf8")) as T;
+}
+
+function collectClasspathLocal(
+  prismRoot: string,
+  metaFiles: string[],
+  profile: MachineProfile,
+  includeMainJar: boolean
+): { classpath: string[]; nativeJars: string[]; missingJars: string[]; mainClass: string | null; assetIndex: string | null } {
+  const libsDir = join(prismRoot, "libraries");
+  const metaDir = join(prismRoot, "meta");
+  const cp: string[] = [];
+  const nativeJars: string[] = [];
+  const missing: string[] = [];
+  const seenKeys = new Set<string>();
+  const seenPaths = new Set<string>();
+  let mainClass: string | null = null;
+  let assetIndex: string | null = null;
+
+  const addFile = (fullPath: string, key: string | null) => {
+    const low = fullPath.toLowerCase();
+    if (seenPaths.has(low)) return;
+    if (key && seenKeys.has(key)) return;
+    seenPaths.add(low);
+    if (key) seenKeys.add(key);
+    if (existsSync(fullPath)) {
+      cp.push(fullPath);
+      if (isNativeJar(fullPath)) nativeJars.push(fullPath);
+    } else {
+      missing.push(fullPath);
+    }
+  };
+
+  for (const relMeta of metaFiles) {
+    const metaPath = join(metaDir, ...relMeta.split("/"));
+    if (!existsSync(metaPath)) {
+      missing.push(metaPath);
+      continue;
+    }
+    const meta = readJsonReadOnly<PrismMeta>(metaPath);
+    if (!mainClass && meta.mainClass) mainClass = meta.mainClass;
+    if (!assetIndex && meta.assetIndex?.id) assetIndex = meta.assetIndex.id;
+
+    for (const lib of meta.libraries ?? []) {
+      if (!ruleAllowsProfile(lib.rules, profile)) continue;
+      const ident = lib.downloads?.artifact?.path ?? lib.name ?? "";
+      if (isWrongArchNative(ident, profile)) continue;
+      const rel = lib.downloads?.artifact?.path ?? (lib.name ? mavenRelPath(lib.name) : null);
+      if (rel) {
+        addFile(join(libsDir, ...rel.split("/")), dedupeKey(lib));
+      }
+      const osKey = profile.platform === "win32" ? "windows" : "osx";
+      const classifier = lib.natives?.[osKey]?.replace("${arch}", "64");
+      const clsPath = classifier ? lib.downloads?.classifiers?.[classifier]?.path : undefined;
+      if (clsPath) {
+        addFile(join(libsDir, ...clsPath.split("/")), `${dedupeKey(lib) ?? clsPath}:native`);
+      }
+    }
+
+    if (includeMainJar && meta.mainJar) {
+      const mjRel = meta.mainJar.downloads?.artifact?.path ?? (meta.mainJar.name ? mavenRelPath(meta.mainJar.name) : null);
+      if (mjRel) addFile(join(libsDir, ...mjRel.split("/")), "mainJar");
+    }
+  }
+
+  return { classpath: cp, nativeJars, missingJars: missing, mainClass, assetIndex };
+}
+
+export interface BuildPlanOptions {
+  machine: MachineId;
+  arm: ArmId;
+  width: number;
+  height: number;
+  renderDistance?: number;
+  simulationDistance?: number;
+  warmupFrames?: number;
+  measuredFrames?: number;
+  heapMb?: number;
+  fullscreen?: boolean;
+  shaderPack?: string | null;
+  prismRoot?: string | null;
+  tempRoot?: string | null;
+  worldSource?: string | null;
+  gameDir?: string | null;
+  javaExe?: string | null;
+  marrowDll?: string | null;
+  clotPath?: string | null;
+  agentJar?: string | null;
+  probeJar?: string | null;
+}
+
+function defaultMainClassForArm(arm: ArmSpec): string {
+  if (arm.loader.startsWith("neoforge")) return "io.github.zekerzhayard.forgewrapper.installer.Main";
+  if (arm.loader.startsWith("fabric")) return "net.fabricmc.loader.impl.launch.knot.KnotClient";
+  if (arm.loader.startsWith("forge-")) return "io.github.zekerzhayard.forgewrapper.installer.Main";
+  return "net.minecraft.client.main.Main";
+}
+
+function resolveModSource(
+  arm: ArmSpec,
+  modName: string,
+  prismRoot: string,
+  benchRoot: string,
+  platform: "win32" | "darwin",
+  localCheck: boolean
+): string | null {
+  const candidates: string[] = [];
+  if (arm.modSourceSubdir) {
+    candidates.push(pJoin(platform, prismRoot, ...arm.modSourceSubdir.split("/"), modName));
+  }
+  if (arm.mcVersion === "1.21.1") {
+    candidates.push(pJoin(platform, benchRoot, "all-mods", modName));
+  }
+  if (!localCheck) return candidates[0] ?? null;
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return candidates[0] ?? null;
+}
+
+function resolveModPatternSource(
+  arm: ArmSpec,
+  pat: RegExp,
+  prismRoot: string,
+  localCheck: boolean
+): { name: string; sourcePath: string | null } {
+  if (!arm.modSourceSubdir || !localCheck) {
+    return { name: `<match:${pat.source}>`, sourcePath: null };
+  }
+  const dir = join(prismRoot, ...arm.modSourceSubdir.split("/"));
+  if (!existsSync(dir)) return { name: `<match:${pat.source}>`, sourcePath: null };
+  const matches = readdirSync(dir).filter((f) => pat.test(f)).sort();
+  if (matches.length === 0) return { name: `<match:${pat.source}>`, sourcePath: null };
+  return { name: matches[0]!, sourcePath: join(dir, matches[0]!) };
+}
+
+export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
+  const profile = MACHINE_PROFILES[opts.machine];
+  const arm = ARMS[opts.arm];
+  const plat = profile.platform;
+  const isLocalOs =
+    (plat === "win32" && process.platform === "win32") ||
+    (plat === "darwin" && process.platform === "darwin");
+
+  const prismRoot = opts.prismRoot ?? (isLocalOs && process.env.PRISM_ROOT ? process.env.PRISM_ROOT : profile.prismRoot);
+  const tempRoot = opts.tempRoot ?? profile.tempRoot;
+  const benchRoot = profile.benchRoot;
+  const repoRoot = profile.repoRoot;
+  const detectedLocal = detectLocalMachine();
+  const isSameMachine =
+    opts.prismRoot !== null && opts.prismRoot !== undefined
+      ? isLocalOs
+      : isLocalOs && (detectedLocal === null || detectedLocal === opts.machine);
+  const localBenchRoot = isSameMachine ? join(REPO_ROOT, "bench") : "";
+
+  const rd = opts.renderDistance ?? PROTOCOL_DEFAULTS.render_distance;
+  const sd = opts.simulationDistance ?? PROTOCOL_DEFAULTS.simulation_distance;
+  const warmup = opts.warmupFrames ?? PROTOCOL_DEFAULTS.warmup_frames;
+  const frames = opts.measuredFrames ?? PROTOCOL_DEFAULTS.measured_frames;
+  const heapMb = opts.heapMb ?? PROTOCOL_DEFAULTS.heap_mb;
+  const fullscreen =
+    opts.fullscreen !== undefined
+      ? opts.fullscreen
+      : plat === "win32" && opts.width === 3440 && opts.height === 1440;
+
+  const shaderPack =
+    opts.shaderPack !== undefined
+      ? opts.shaderPack
+      : arm.shaderPacks.length > 0
+        ? arm.shaderPacks[0]!
+        : null;
+
+  const worldName = arm.world;
+  assertSafeWorldName(worldName);
+
+  const defaultWorld = pJoin(plat, benchRoot, "mc-run", "saves", worldName);
+  const worldSource = opts.worldSource ?? defaultWorld;
+
+  const runDir = pJoin(plat, tempRoot, "dry-run");
+  const gameDir = opts.gameDir ?? pJoin(plat, runDir, `${opts.machine}-${arm.id}-${opts.width}x${opts.height}`);
+
+  const protectedRoots = [prismRoot, benchRoot, profile.repoRoot];
+  if (isLocalOs) {
+    protectedRoots.push(REPO_ROOT);
+    if (localBenchRoot) protectedRoots.push(localBenchRoot);
+  }
+  assertSafeIsolatedGameDir(gameDir, tempRoot, protectedRoots, plat);
+
+  const nativesDir = pJoin(plat, gameDir, "natives");
+  const assetsDir = pJoin(plat, prismRoot, "assets");
+  const libsDir = pJoin(plat, prismRoot, "libraries");
+  const javaExe = javaPathForSlot(profile, arm.javaSlot, opts.javaExe);
+
+  const defaultAgentJar = pJoin(plat, isSameMachine && existsSync(join(REPO_ROOT, "host", "build", "marrow-agent.jar")) ? REPO_ROOT : repoRoot, "host", "build", "marrow-agent.jar");
+  const agentJar = opts.agentJar ?? defaultAgentJar;
+  const defaultProbeJar = pJoin(plat, isSameMachine && existsSync(join(REPO_ROOT, "host", "build", "bench-probe.jar")) ? REPO_ROOT : repoRoot, "host", "build", "bench-probe.jar");
+  const probeJar = opts.probeJar ?? defaultProbeJar;
+  const defaultDll = pJoin(plat, isSameMachine && existsSync(join(REPO_ROOT, "dist", profile.nativeLibName)) ? REPO_ROOT : repoRoot, "dist", profile.nativeLibName);
+  const marrowDll = opts.marrowDll ?? defaultDll;
+  const defaultClot = pJoin(plat, isSameMachine && existsSync(join(REPO_ROOT, "dist", "pack.clot")) ? REPO_ROOT : repoRoot, "dist", "pack.clot");
+  const clotPath = opts.clotPath ?? defaultClot;
+
+  const warnings: string[] = [];
+  if (arm.blocker) {
+    warnings.push(`Arm ${arm.id} is gated on ${arm.blocker} (pure vanilla 1.7.10 standalone host without Forge/LWJGL3ify).`);
+  }
+  if (arm.mcVersion === "1.21.1" && arm.loader.startsWith("neoforge")) {
+    warnings.push("Arm D/F use Java 21 (java-runtime-delta) for NeoForge 21.1.250; pair with a Java 21 Arm A cross-check if NeoForge does not boot on Java 25.");
+  }
+
+  let metaFiles: string[];
+  let includeMainJar = true;
+  if (arm.loader.startsWith("neoforge")) {
+    metaFiles = [`org.lwjgl3/${arm.lwjglVersion}.json`, "net.neoforged/21.1.250.json", "net.minecraft/1.21.1.json"];
+    includeMainJar = false;
+  } else if (arm.loader.startsWith("fabric")) {
+    metaFiles = [
+      `org.lwjgl3/${arm.lwjglVersion}.json`,
+      "net.fabricmc.fabric-loader/0.19.3.json",
+      "net.fabricmc.intermediary/26.1.2.json",
+      "net.minecraft/26.1.2.json",
+    ];
+  } else if (arm.loader.startsWith("forge-")) {
+    metaFiles = [`org.lwjgl3/${arm.lwjglVersion}.json`, "net.minecraftforge/10.13.4.1614.json", "net.minecraft/1.7.10.json"];
+    includeMainJar = false;
+  } else if (arm.mcVersion === "1.7.10") {
+    metaFiles = [`org.lwjgl/${arm.lwjglVersion}.json`, "net.minecraft/1.7.10.json"];
+  } else {
+    metaFiles = [`org.lwjgl3/${arm.lwjglVersion}.json`, `net.minecraft/${arm.mcVersion}.json`];
+  }
+
+  const localHostMatchesMachine = isSameMachine && existsSync(join(prismRoot, "meta"));
+  let classpath: string[] = [];
+  let nativeJars: string[] = [];
+  let missingJars: string[] = [];
+  let mainClass = defaultMainClassForArm(arm);
+  let assetIndex = ASSET_INDEXES[arm.mcVersion];
+
+  if (localHostMatchesMachine) {
+    const collected = collectClasspathLocal(prismRoot, metaFiles, profile, includeMainJar);
+    classpath = collected.classpath;
+    nativeJars = collected.nativeJars;
+    missingJars = collected.missingJars;
+    if (arm.loader === "vanilla" || arm.loader === "marrow-standalone" || arm.loader.startsWith("fabric")) {
+      mainClass = collected.mainClass ?? mainClass;
+    }
+    assetIndex = collected.assetIndex ?? assetIndex;
+  } else {
+    classpath = metaFiles.map((m) => pJoin(plat, prismRoot, "libraries", `<resolved-from:${m}>`));
+    warnings.push(`Remote/offline plan for "${opts.machine}": classpath entries reflect PrismLauncher meta files without local filesystem access.`);
+  }
+
+  const gcFlag = arm.gc === "zgc" ? "-XX:+UseZGC" : "-XX:+UseG1GC";
+  const jvmArgs: string[] = [
+    `-Xms${heapMb}M`,
+    `-Xmx${heapMb}M`,
+    gcFlag,
+    `-Djava.library.path=${nativesDir}`,
+    `-Dorg.lwjgl.librarypath=${nativesDir}`,
+  ];
+  if (plat === "darwin") {
+    jvmArgs.push("-XstartOnFirstThread");
+  }
+
+  if (arm.driver === "marrow") {
+    jvmArgs.push(`-javaagent:${agentJar}`);
+    if (arm.javaSlot !== "java8") {
+      jvmArgs.push("--enable-native-access=ALL-UNNAMED");
+    }
+    jvmArgs.push(
+      `-Dmarrow.gamedir=${gameDir}`,
+      "-Dmarrow.agent=true",
+      `-Dmarrow.perf.enabled=${arm.marrowPerfEnabled ? "true" : "false"}`,
+      "-Dmarrow.perf.idle=false",
+      `-Dmarrow.dll=${marrowDll}`,
+      `-Dmarrow.clot=${clotPath}`
+    );
+    if (arm.marrowBloodstream) {
+      jvmArgs.push("-Dmarrow.bloodstream.enabled=true");
+      if (shaderPack) jvmArgs.push(`-Dmarrow.bloodstream.pack=${shaderPack}`);
+    }
+  } else {
+    const trialJsonPath = pJoin(plat, gameDir, "trial.json");
+    const verifyPngPath = pJoin(plat, gameDir, "verify.png");
+    jvmArgs.push(
+      `-javaagent:${probeJar}`,
+      `-Dbench.probe.world=${worldName}`,
+      `-Dbench.probe.camera=${PROTOCOL_DEFAULTS.camera.map((v) => v.toFixed(1)).join(",")}`,
+      `-Dbench.probe.time=${PROTOCOL_DEFAULTS.world_time_ticks}`,
+      `-Dbench.probe.rd=${rd}`,
+      `-Dbench.probe.warmup=${warmup}`,
+      `-Dbench.probe.frames=${frames}`,
+      "-Dbench.probe.hideHud=true",
+      "-Dbench.probe.hideHand=true",
+      `-Dbench.probe.width=${opts.width}`,
+      `-Dbench.probe.height=${opts.height}`,
+      `-Dbench.probe.out=${trialJsonPath}`,
+      `-Dbench.probe.verifyPng=${verifyPngPath}`,
+      "-Dbench.probe.quit=true",
+      "-Dmarrow.perf.idle=false"
+    );
+  }
+
+  if (arm.loader.startsWith("neoforge")) {
+    const installer = pJoin(plat, libsDir, "net", "neoforged", "neoforge", "21.1.250", "neoforge-21.1.250-installer.jar");
+    const mcJar = pJoin(plat, libsDir, "com", "mojang", "minecraft", "1.21.1", "minecraft-1.21.1-client.jar");
+    jvmArgs.push(
+      `-Dforgewrapper.librariesDir=${libsDir}`,
+      `-Dforgewrapper.installer=${installer}`,
+      `-Dforgewrapper.minecraft=${mcJar}`,
+      "-Dforgewrapper.skipHashCheck=false",
+      "-Dfml.earlyprogresswindow=false"
+    );
+  } else if (arm.loader.startsWith("forge-")) {
+    const installer = pJoin(plat, libsDir, "net", "minecraftforge", "forge", "1.7.10-10.13.4.1614-1.7.10", "forge-1.7.10-10.13.4.1614-1.7.10-universal.jar");
+    const mcJar = pJoin(plat, libsDir, "com", "mojang", "minecraft", "1.7.10", "minecraft-1.7.10-client.jar");
+    jvmArgs.push(
+      `-Dforgewrapper.librariesDir=${libsDir}`,
+      `-Dforgewrapper.installer=${installer}`,
+      `-Dforgewrapper.minecraft=${mcJar}`,
+      "-Dforgewrapper.skipHashCheck=false"
+    );
+  }
+
+  const gameArgs: string[] = [
+    "--username", "MarrowBench",
+    "--version", arm.mcVersion,
+    "--gameDir", gameDir,
+    "--assetsDir", assetsDir,
+    "--assetIndex", assetIndex,
+    "--uuid", "00000000000030008000000000000001",
+    "--accessToken", "0",
+    "--userType", "msa",
+    "--versionType", "release",
+    "--width", String(opts.width),
+    "--height", String(opts.height),
+  ];
+
+  if (arm.mcVersion !== "1.7.10") {
+    gameArgs.push("--quickPlaySingleplayer", worldName);
+  }
+  if (fullscreen) {
+    gameArgs.push("--fullscreen");
+  }
+
+  if (arm.loader.startsWith("neoforge")) {
+    gameArgs.push(
+      "--fml.neoForgeVersion", "21.1.250",
+      "--fml.fmlVersion", "4.0.44",
+      "--fml.mcVersion", "1.21.1",
+      "--fml.neoFormVersion", "20240808.144430",
+      "--launchTarget", "forgeclient"
+    );
+  }
+
+  const stagedMods: LaunchPlan["stagedMods"] = [];
+  for (const modName of arm.requiredMods) {
+    const src = resolveModSource(arm, modName, prismRoot, benchRoot, plat, localHostMatchesMachine);
+    stagedMods.push({
+      name: modName,
+      sourcePath: src,
+      expectedSha256Prefix: EXPECTED_MOD_SHA256_PREFIXES[modName] ?? null,
+    });
+  }
+  for (const reqPat of arm.requiredModPatterns) {
+    const matched = resolveModPatternSource(arm, reqPat.pattern, prismRoot, localHostMatchesMachine);
+    stagedMods.push({
+      name: matched.name,
+      sourcePath: matched.sourcePath,
+      expectedSha256Prefix: null,
+    });
+  }
+
+  if (localHostMatchesMachine) {
+    if (!existsSync(javaExe)) warnings.push(`Java binary not found: ${javaExe}`);
+    if (!existsSync(worldSource)) warnings.push(`World save not found: ${worldSource}`);
+    if (arm.driver === "marrow") {
+      if (!existsSync(agentJar)) warnings.push(`marrow-agent.jar not found: ${agentJar}`);
+      if (!existsSync(marrowDll)) warnings.push(`${profile.nativeLibName} not found: ${marrowDll}`);
+      if (!existsSync(clotPath)) warnings.push(`pack.clot not found: ${clotPath}`);
+    } else {
+      if (!existsSync(probeJar)) warnings.push(`bench-probe.jar not found: ${probeJar}`);
+    }
+    if (missingJars.length > 0) {
+      warnings.push(`Missing ${missingJars.length} classpath/meta entry(s), first: ${basename(missingJars[0]!)}`);
+    }
+  }
+
+  const optionsTxt = renderOptionsTxt({
+    mcVersion: arm.mcVersion,
+    width: opts.width,
+    height: opts.height,
+    fullscreen,
+    renderDistance: rd,
+    simulationDistance: sd,
+  });
+
+  const env = buildTrialEnv({});
+  const command = [javaExe, ...jvmArgs, "-cp", classpath.join(profile.cpSep), mainClass, ...gameArgs];
+  const envPrefix =
+    plat === "win32"
+      ? '$env:ALSOFT_DRIVERS="null"; & '
+      : "ALSOFT_DRIVERS=null ";
+  const commandString = envPrefix + command.map((a) => quoteArg(a, plat)).join(" ");
+
+  return {
+    machine: opts.machine,
+    arm: arm.id,
+    mcVersion: arm.mcVersion,
+    label: arm.label,
+    loader: arm.loader,
+    shaderPack,
+    width: opts.width,
+    height: opts.height,
+    fullscreen,
+    renderDistance: rd,
+    simulationDistance: sd,
+    warmupFrames: warmup,
+    measuredFrames: frames,
+    heapMb,
+    gc: arm.gc,
+    worldName,
+    worldSource,
+    prismRoot,
+    tempRoot,
+    gameDir,
+    nativesDir,
+    assetsDir,
+    assetIndex,
+    javaExe,
+    jvmArgs,
+    classpath,
+    nativeJars,
+    missingJars,
+    mainClass,
+    gameArgs,
+    env,
+    optionsTxt,
+    stagedMods,
+    forbiddenModPatterns: arm.forbiddenModPatterns.map((p) => p.source),
+    command,
+    commandString,
+    cooldownSec: profile.cooldownSec,
+    requiresNativeActive: arm.requiresNativeActive,
+    remotePlan: !localHostMatchesMachine,
+    warnings,
+  };
+}
+
+function sampleCpuTotals(): { idle: number; total: number } {
+  let idle = 0;
+  let total = 0;
+  for (const c of cpus()) {
+    idle += c.times.idle;
+    total += c.times.user + c.times.nice + c.times.sys + c.times.idle + c.times.irq;
+  }
+  return { idle, total };
+}
+
+function probeNvidiaGpu(): { util: number | null; temp: number | null; clock: number | null } {
+  try {
+    const r = Bun.spawnSync(
+      ["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu,clocks.gr", "--format=csv,noheader,nounits"],
+      { stdout: "pipe", stderr: "ignore" }
+    );
+    if (r.exitCode !== 0) return { util: null, temp: null, clock: null };
+    const line = r.stdout.toString("utf8").trim().split(/\r?\n/)[0] ?? "";
+    const parts = line.split(",").map((s) => Number(s.trim()));
+    if (parts.length >= 3 && parts.every((n) => Number.isFinite(n))) {
+      return { util: parts[0]!, temp: parts[1]!, clock: parts[2]! };
+    }
+  } catch {
+    // nvidia-smi unavailable
+  }
+  return { util: null, temp: null, clock: null };
+}
+
+function probeMacThermalPressure(): string | null {
+  if (process.platform !== "darwin") return null;
+  try {
+    const r = Bun.spawnSync(["pmset", "-g", "therm"], { stdout: "pipe", stderr: "ignore" });
+    if (r.exitCode !== 0) return null;
+    const text = r.stdout.toString("utf8");
+    const m = /Thermal\s+warning\s+level[^\r\n]*:\s*(\S+)|CPU_Speed_Limit\s*=\s*(\d+)/i.exec(text);
+    if (m?.[1]) return m[1];
+    if (m?.[2]) return Number(m[2]) >= 100 ? "Nominal" : `Throttled(${m[2]}%)`;
+    return text.toLowerCase().includes("no thermal warning level has been recorded") ? "Nominal" : "Unknown";
+  } catch {
+    return null;
+  }
+}
+
+function probeConflictingProcesses(): string[] {
+  const found: string[] = [];
+  const targets = ["java", "javaw", "minecraft", "blood"];
+  try {
+    if (process.platform === "win32") {
+      const r = Bun.spawnSync(["tasklist", "/FO", "CSV", "/NH"], { stdout: "pipe", stderr: "ignore" });
+      if (r.exitCode !== 0) return found;
+      for (const line of r.stdout.toString("utf8").split(/\r?\n/)) {
+        const m = /^"([^"]+)","(\d+)"/.exec(line.trim());
+        if (!m) continue;
+        const img = m[1]!.toLowerCase().replace(/\.exe$/, "");
+        const pid = Number(m[2]);
+        if (pid === process.pid) continue;
+        if (targets.includes(img)) found.push(`${m[1]} (pid ${pid})`);
+      }
+    } else {
+      const r = Bun.spawnSync(["ps", "-eo", "pid=,comm="], { stdout: "pipe", stderr: "ignore" });
+      if (r.exitCode !== 0) return found;
+      for (const line of r.stdout.toString("utf8").split(/\r?\n/)) {
+        const m = /^\s*(\d+)\s+(.+)$/.exec(line);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        const comm = basename(m[2]!.trim()).toLowerCase();
+        if (pid === process.pid) continue;
+        if (targets.includes(comm)) found.push(`${comm} (pid ${pid})`);
+      }
+    }
+  } catch {
+    // Ignore probe errors
+  }
+  return found;
+}
+
+export async function sampleIdleState(opts: {
+  sampleMs?: number;
+  maxCpuPct?: number;
+  maxGpuPct?: number;
+} = {}): Promise<IdleSample> {
+  const sampleMs = Math.max(50, Math.min(30000, opts.sampleMs ?? 5000));
+  const maxCpuPct = opts.maxCpuPct ?? 10;
+  const maxGpuPct = opts.maxGpuPct ?? 5;
+
+  const t0 = sampleCpuTotals();
+  await Bun.sleep(sampleMs);
+  const t1 = sampleCpuTotals();
+
+  const dIdle = Math.max(0, t1.idle - t0.idle);
+  const dTotal = Math.max(0, t1.total - t0.total);
+  const cpuBusyPct = dTotal > 0 ? Math.min(100, Math.max(0, ((dTotal - dIdle) / dTotal) * 100)) : 0;
+
+  const totalMb = totalmem() / (1024 * 1024);
+  const freeMb = freemem() / (1024 * 1024);
+  const usedMb = Math.max(0, totalMb - freeMb);
+  const usedPct = totalMb > 0 ? (usedMb / totalMb) * 100 : 0;
+
+  const gpu = probeNvidiaGpu();
+  const thermal = probeMacThermalPressure();
+  const conflicts = probeConflictingProcesses();
+  const warnings: string[] = [];
+
+  if (cpuBusyPct > maxCpuPct) {
+    warnings.push(`Host CPU utilization ${cpuBusyPct.toFixed(1)}% exceeds ${maxCpuPct}% idle threshold.`);
+  }
+  if (gpu.util !== null && gpu.util > maxGpuPct) {
+    warnings.push(`GPU utilization ${gpu.util.toFixed(0)}% exceeds ${maxGpuPct}% idle threshold.`);
+  }
+  if (thermal !== null && thermal !== "Nominal") {
+    warnings.push(`macOS thermal pressure is "${thermal}" (expected "Nominal").`);
+  }
+  if (conflicts.length > 0) {
+    warnings.push(`Conflicting process(es) detected: ${conflicts.join(", ")}.`);
+  }
+
+  return {
+    sample_ms: sampleMs,
+    cpu_busy_pct: Number(cpuBusyPct.toFixed(2)),
+    max_cpu_pct: maxCpuPct,
+    ram_total_mb: Number(totalMb.toFixed(1)),
+    ram_used_mb: Number(usedMb.toFixed(1)),
+    ram_free_mb: Number(freeMb.toFixed(1)),
+    ram_used_pct: Number(usedPct.toFixed(1)),
+    gpu_util_pct: gpu.util,
+    gpu_temp_c: gpu.temp,
+    gpu_clock_mhz: gpu.clock,
+    max_gpu_pct: maxGpuPct,
+    thermal_pressure: thermal,
+    conflicting_processes: conflicts,
+    warnings,
+    ok: warnings.length === 0,
+  };
+}
+
+/** Validate a `marrow.ab_receipt/1` object and reject fabricated numbers on pending/blocked entries. */
+export function validateReceipt(data: unknown): string[] {
+  const errors: string[] = [];
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return ["Receipt root must be a JSON object."];
+  }
+  const r = data as Record<string, unknown>;
+
+  if (r.schema_version !== SCHEMA_VERSION) {
+    errors.push(`schema_version must be "${SCHEMA_VERSION}", got ${JSON.stringify(r.schema_version)}.`);
+  }
+  if (typeof r.generated_at !== "string" || Number.isNaN(Date.parse(r.generated_at))) {
+    errors.push(`generated_at must be a valid ISO-8601 timestamp string.`);
+  }
+  if (typeof r.repo_head !== "string" || r.repo_head.trim().length < 4) {
+    errors.push(`repo_head must be a non-empty commit SHA string.`);
+  }
+  if (typeof r.repo_dirty !== "boolean") {
+    errors.push(`repo_dirty must be a boolean.`);
+  }
+
+  const validStatuses = new Set(["pending", "complete", "invalid", "blocked"]);
+  const topStatus = typeof r.status === "string" ? r.status : null;
+  if (topStatus !== null && !validStatuses.has(topStatus)) {
+    errors.push(`Top-level status must be one of pending|complete|invalid|blocked.`);
+  }
+
+  if (!r.protocol || typeof r.protocol !== "object" || Array.isArray(r.protocol)) {
+    errors.push(`protocol must be an object.`);
+  } else {
+    const p = r.protocol as Record<string, unknown>;
+    if (typeof p.world !== "string" || !p.world) errors.push(`protocol.world must be a non-empty string.`);
+    if (
+      !Array.isArray(p.camera) ||
+      p.camera.length !== 5 ||
+      !p.camera.every((v) => typeof v === "number" && Number.isFinite(v))
+    ) {
+      errors.push(`protocol.camera must be a 5-element finite number array [x, y, z, yaw, pitch].`);
+    }
+    const numKeys = [
+      "world_time_ticks",
+      "render_distance",
+      "simulation_distance",
+      "warmup_frames",
+      "measured_frames",
+      "runs_per_cell",
+      "heap_mb",
+    ];
+    for (const k of numKeys) {
+      if (typeof p[k] !== "number" || !Number.isFinite(p[k])) {
+        errors.push(`protocol.${k} must be a finite number.`);
+      }
+    }
+    for (const k of ["interleaved", "hide_hud", "hide_hand"]) {
+      if (typeof p[k] !== "boolean") errors.push(`protocol.${k} must be a boolean.`);
+    }
+    if (p.audio_driver !== "null") {
+      errors.push(`protocol.audio_driver must be "null" (silent headless policy).`);
+    }
+    if (p.gc !== "g1" && p.gc !== "zgc") {
+      errors.push(`protocol.gc must be "g1" or "zgc".`);
+    }
+  }
+
+  if (!r.host || typeof r.host !== "object" || Array.isArray(r.host)) {
+    errors.push(`host must be an object.`);
+  } else {
+    const h = r.host as Record<string, unknown>;
+    if (typeof h.machine !== "string" || !h.machine) errors.push(`host.machine must be a non-empty string.`);
+    for (const k of ["os", "gpu", "gl_version", "java_version"]) {
+      if (h[k] !== null && typeof h[k] !== "string") {
+        errors.push(`host.${k} must be a string or null.`);
+      }
+    }
+  }
+
+  if (!Array.isArray(r.arms) || r.arms.length === 0) {
+    errors.push(`arms must be a non-empty array.`);
+    return errors;
+  }
+
+  const expectedRuns =
+    r.protocol && typeof r.protocol === "object" && typeof (r.protocol as Record<string, unknown>).runs_per_cell === "number"
+      ? ((r.protocol as Record<string, unknown>).runs_per_cell as number)
+      : null;
+
+  for (let i = 0; i < r.arms.length; i++) {
+    const entry = r.arms[i];
+    const prefix = `arms[${i}]`;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      errors.push(`${prefix} must be an object.`);
+      continue;
+    }
+    const a = entry as Record<string, unknown>;
+    if (typeof a.arm !== "string" || !(ALL_ARMS as readonly string[]).includes(a.arm)) {
+      errors.push(`${prefix}.arm must be A..K, got ${JSON.stringify(a.arm)}.`);
+    }
+    if (a.machine !== undefined && (typeof a.machine !== "string" || !(ALL_MACHINES as readonly string[]).includes(a.machine))) {
+      errors.push(`${prefix}.machine must be adais|blade|air when present.`);
+    }
+    if (typeof a.mc_version !== "string" || !["1.21.1", "26.1.2", "1.7.10"].includes(a.mc_version)) {
+      errors.push(`${prefix}.mc_version must be 1.21.1, 26.1.2, or 1.7.10.`);
+    }
+    if (typeof a.loader !== "string" || !a.loader) errors.push(`${prefix}.loader must be a non-empty string.`);
+    if (a.shader_pack !== null && typeof a.shader_pack !== "string") {
+      errors.push(`${prefix}.shader_pack must be string or null.`);
+    }
+    if (typeof a.requested_res !== "string" || !/^\d+x\d+$/.test(a.requested_res)) {
+      errors.push(`${prefix}.requested_res must match WxH.`);
+    }
+    if (a.actual_gl_res !== null && (typeof a.actual_gl_res !== "string" || !/^\d+x\d+$/.test(a.actual_gl_res))) {
+      errors.push(`${prefix}.actual_gl_res must match WxH or be null.`);
+    }
+    if (!a.mods_sha256 || typeof a.mods_sha256 !== "object" || Array.isArray(a.mods_sha256)) {
+      errors.push(`${prefix}.mods_sha256 must be an object.`);
+    }
+
+    const armStatus = typeof a.status === "string" ? a.status : topStatus ?? "pending";
+    if (!validStatuses.has(armStatus)) {
+      errors.push(`${prefix}.status must be pending|complete|invalid|blocked.`);
+    }
+
+    if (!Array.isArray(a.trials)) {
+      errors.push(`${prefix}.trials must be an array.`);
+    }
+
+    if (!a.median || typeof a.median !== "object" || Array.isArray(a.median)) {
+      errors.push(`${prefix}.median must be an object.`);
+      continue;
+    }
+    const med = a.median as Record<string, unknown>;
+    for (const key of REQUIRED_SCHEMA_MEDIAN_KEYS) {
+      if (!(key in med)) {
+        errors.push(`${prefix}.median missing required key "${key}".`);
+      }
+    }
+
+    const isUnmeasured = armStatus === "pending" || armStatus === "blocked" || topStatus === "pending";
+    if (isUnmeasured) {
+      for (const [k, v] of Object.entries(med)) {
+        if (v !== null) {
+          errors.push(`${prefix}.median.${k} must be null when status is "${armStatus}" (got ${JSON.stringify(v)}).`);
+        }
+      }
+      if (a.actual_gl_res !== null) {
+        errors.push(`${prefix}.actual_gl_res must be null when status is "${armStatus}".`);
+      }
+      if (Array.isArray(a.trials) && a.trials.length !== 0) {
+        errors.push(`${prefix}.trials must be empty when status is "${armStatus}".`);
+      }
+    } else if (armStatus === "complete") {
+      if (a.actual_gl_res !== a.requested_res) {
+        errors.push(
+          `${prefix}.actual_gl_res (${String(a.actual_gl_res)}) must equal requested_res (${String(a.requested_res)}) for complete entries.`
+        );
+      }
+      if (expectedRuns !== null && Array.isArray(a.trials) && a.trials.length !== expectedRuns) {
+        errors.push(`${prefix}.trials length (${a.trials.length}) must match protocol.runs_per_cell (${expectedRuns}).`);
+      }
+      const armId = a.arm as ArmId;
+      if (ARMS[armId]?.requiresNativeActive && med.native_active !== true) {
+        errors.push(`${prefix}.median.native_active must be true for Marrow arm ${armId}.`);
+      }
+    }
+  }
+
+  return errors;
+}
+
+function fmtCell(v: number | null | undefined, digits: number): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "pending";
+  return v.toFixed(digits);
+}
+
+/** Format a compact 3-row-per-machine Markdown summary table for a receipt. */
+export function formatSummaryMarkdown(receipt: AbReceipt, showAll = false): string {
+  const lines: string[] = [];
+  const p = receipt.protocol;
+  lines.push(`# Marrow A/B Performance Parity Summary`);
+  lines.push("");
+  lines.push(
+    `- Schema: \`${receipt.schema_version}\` | Status: \`${receipt.status}\` | Head: \`${receipt.repo_head}\`${receipt.repo_dirty ? " (dirty)" : ""}`
+  );
+  lines.push(
+    `- Protocol: world=\`${p.world}\`, camera=\`[${p.camera.map((v) => v.toFixed(1)).join(", ")}]\`, time=\`${p.world_time_ticks}\`, rd=\`${p.render_distance}\`, warmup=\`${p.warmup_frames}\`, frames=\`${p.measured_frames}\` x \`${p.runs_per_cell}\` ${p.interleaved ? "interleaved" : "blocked"}, \`ALSOFT_DRIVERS=${p.audio_driver}\``
+  );
+  lines.push("");
+
+  const renderGroup = (
+    title: string,
+    armOrder: readonly ArmId[],
+    displayNames: Partial<Record<ArmId, string>>
+  ) => {
+    const relevant = receipt.arms.filter((a) => armOrder.includes(a.arm) && a.shader_pack === null);
+    if (relevant.length === 0) return;
+
+    const buckets = new Map<string, ArmReceiptEntry[]>();
+    for (const entry of relevant) {
+      const m = entry.machine ?? (receipt.host.machine as MachineId);
+      const key = `${m}|${entry.requested_res}`;
+      const list = buckets.get(key) ?? [];
+      list.push(entry);
+      buckets.set(key, list);
+    }
+
+    const sortedKeys = [...buckets.keys()].sort((a, b) => {
+      const [ma, ra] = a.split("|");
+      const [mb, rb] = b.split("|");
+      const ia = ALL_MACHINES.indexOf(ma as MachineId);
+      const ib = ALL_MACHINES.indexOf(mb as MachineId);
+      if (ia !== ib) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      return (ra ?? "").localeCompare(rb ?? "");
+    });
+
+    lines.push(`## ${title}`);
+    lines.push("");
+    lines.push("| Machine | Res | Stack | Arm | Median FPS | p1 Low FPS | p5 Low FPS | p50 ms | p95 ms | RSS (MB) | Cold Start (ms) | Status |");
+    lines.push("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|");
+
+    for (const key of sortedKeys) {
+      const [machine, res] = key.split("|");
+      const list = buckets.get(key) ?? [];
+      for (const armId of armOrder) {
+        const entry = list.find((e) => e.arm === armId);
+        if (!entry) continue;
+        const m = entry.median;
+        const stackName = displayNames[armId] ?? entry.short_label ?? ARMS[armId].shortLabel;
+        const statusText = entry.blocker ? `${entry.status} (${entry.blocker})` : entry.status;
+        lines.push(
+          `| \`${machine}\` | \`${res}\` | ${stackName} | ${armId} | ${fmtCell(m.median_fps, 1)} | ${fmtCell(m.p1_low_fps, 1)} | ${fmtCell(m.p5_low_fps, 1)} | ${fmtCell(m.p50_ms, 2)} | ${fmtCell(m.p95_ms, 2)} | ${fmtCell(m.rss_mb_steady, 1)} | ${fmtCell(m.cold_startup_ms, 0)} | ${statusText} |`
+        );
+      }
+    }
+    lines.push("");
+  };
+
+  renderGroup("Minecraft 1.21.1 (Vanilla vs NeoForge + Sodium vs Marrow + Vessel)", ["A", "D", "C"], {
+    A: "Vanilla",
+    D: "NeoForge + Sodium",
+    C: "Marrow + Vessel",
+  });
+
+  renderGroup("Minecraft 1.7.10 (Vanilla vs GTNH Angelica vs Marrow + Vessel)", ["I", "K", "J"], {
+    I: "Vanilla",
+    K: "GTNH Angelica",
+    J: "Marrow + Vessel",
+  });
+
+  if (showAll) {
+    const extra = receipt.arms.filter(
+      (a) => !["A", "C", "D", "I", "J", "K"].includes(a.arm) || a.shader_pack !== null
+    );
+    if (extra.length > 0) {
+      lines.push("## Additional Arms (B, E, F, G, H)");
+      lines.push("");
+      lines.push("| Machine | Res | MC | Arm | Stack | Shader Pack | Median FPS | p1 Low FPS | p50 ms | RSS (MB) | Status |");
+      lines.push("|---|---|---|---|---|---|---:|---:|---:|---:|---|");
+      for (const e of extra) {
+        const m = e.median;
+        lines.push(
+          `| \`${e.machine}\` | \`${e.requested_res}\` | \`${e.mc_version}\` | ${e.arm} | ${e.short_label ?? ARMS[e.arm].shortLabel} | ${e.shader_pack ?? "none"} | ${fmtCell(m.median_fps, 1)} | ${fmtCell(m.p1_low_fps, 1)} | ${fmtCell(m.p50_ms, 2)} | ${fmtCell(m.rss_mb_steady, 1)} | ${e.status} |`
+        );
+      }
+      lines.push("");
+    }
+  }
+
+  return lines.join("\n").trimEnd() + "\n";
+}
+
+/** Generate the initial `marrow.ab_receipt/1` pending parity receipt for adais, blade, and air. */
+export function buildInitialParityReceipt(repoHead = "5eef7cf", generatedAt = "2026-12-22T00:00:00Z"): AbReceipt {
+  const hosts: Record<string, HostInfo> = {};
+  for (const id of ALL_MACHINES) {
+    const p = MACHINE_PROFILES[id];
+    hosts[id] = {
+      machine: p.machine,
+      os: p.osLabel,
+      gpu: p.gpuLabel,
+      gl_version: p.glVersion,
+      java_version: p.javaVersion,
+      fanless: p.fanless,
+      cooldown_sec: p.cooldownSec,
+      probed: false,
+    };
+  }
+
+  const arms: ArmReceiptEntry[] = [];
+  for (const machine of ALL_MACHINES) {
+    const profile = MACHINE_PROFILES[machine];
+    for (const res of profile.defaultResolutions) {
+      for (const armId of ALL_ARMS) {
+        const spec = ARMS[armId];
+        const packs: (string | null)[] = spec.shaderPacks.length === 0 ? [null] : [...spec.shaderPacks];
+        for (const pack of packs) {
+          arms.push({
+            arm: spec.id,
+            machine,
+            label: spec.label,
+            short_label: spec.shortLabel,
+            mc_version: spec.mcVersion,
+            loader: spec.loader,
+            world: spec.world,
+            gc: spec.gc,
+            heap_mb: PROTOCOL_DEFAULTS.heap_mb,
+            shader_pack: pack,
+            requested_res: res,
+            actual_gl_res: null,
+            status: "pending",
+            blocker: spec.blocker,
+            mods_sha256: {},
+            expected_mods: [
+              ...spec.requiredMods,
+              ...spec.requiredModPatterns.map((rp) => rp.label),
+            ],
+            median: emptyMedian(),
+            trials: [],
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    schema_version: SCHEMA_VERSION,
+    generated_at: generatedAt,
+    repo_head: repoHead,
+    repo_dirty: false,
+    status: "pending",
+    notes: [
+      "All metrics are null until measured on idle hardware under the strict Section 4 protocol in site/docs/specs/PERF_PARITY_PLAN.md.",
+      "Do not populate cells from legacy NeoForge + 4 perf mods receipts (rtx5070ti_fps.json, m4_air_fps.json).",
+      "Arm J (standalone Marrow 1.7.10) is gated on BLK-009 (pure vanilla 1.7.10 host without Forge or LWJGL3ify).",
+      "On air (fanless Apple M4), enforce >= 180 s cooldown and Nominal thermal pressure between trials.",
+    ],
+    protocol: {
+      world: PROTOCOL_DEFAULTS.world,
+      camera: [...PROTOCOL_DEFAULTS.camera],
+      world_time_ticks: PROTOCOL_DEFAULTS.world_time_ticks,
+      render_distance: PROTOCOL_DEFAULTS.render_distance,
+      simulation_distance: PROTOCOL_DEFAULTS.simulation_distance,
+      warmup_frames: PROTOCOL_DEFAULTS.warmup_frames,
+      measured_frames: PROTOCOL_DEFAULTS.measured_frames,
+      runs_per_cell: PROTOCOL_DEFAULTS.runs_per_cell,
+      interleaved: PROTOCOL_DEFAULTS.interleaved,
+      audio_driver: PROTOCOL_DEFAULTS.audio_driver,
+      hide_hud: PROTOCOL_DEFAULTS.hide_hud,
+      hide_hand: PROTOCOL_DEFAULTS.hide_hand,
+      heap_mb: PROTOCOL_DEFAULTS.heap_mb,
+      gc: PROTOCOL_DEFAULTS.gc,
+    },
+    host: {
+      machine: "multi",
+      os: null,
+      gpu: null,
+      gl_version: null,
+      java_version: null,
+      probed: false,
+    },
+    hosts,
+    arms,
+  };
+}
+
+function sha256FileHex(filePath: string): string {
+  const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update(readFileSync(filePath));
+  return hasher.digest("hex");
+}
+
+function copyWorldReadOnly(srcDir: string, dstDir: string): void {
+  mkdirSync(dstDir, { recursive: true });
+  for (const entry of readdirSync(srcDir)) {
+    if (entry === "session.lock") continue;
+    const src = join(srcDir, entry);
+    const dst = join(dstDir, entry);
+    const st = lstatSync(src);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) {
+      copyWorldReadOnly(src, dst);
+    } else if (st.isFile()) {
+      copyFileSync(src, dst);
+    }
+  }
+}
+
+function writeEmptyServersDat(dstPath: string): void {
+  // Minimal valid uncompressed NBT: TAG_Compound("") { TAG_List("servers", TAG_Compound, 0) } TAG_End
+  const bytes = new Uint8Array([
+    0x0a, 0x00, 0x00,
+    0x09, 0x00, 0x07, 0x73, 0x65, 0x72, 0x76, 0x65, 0x72, 0x73,
+    0x0a, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+  ]);
+  writeFileSync(dstPath, bytes);
+}
+
+function extractNativesFromZip(zipPath: string, outDir: string): number {
+  const buf = readFileSync(zipPath);
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (buf.length < 22) return 0;
+  let eocd = -1;
+  const searchStart = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= searchStart; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) return 0;
+  const cdEntries = dv.getUint16(eocd + 10, true);
+  let cdOff = dv.getUint32(eocd + 16, true);
+  const ext = process.platform === "win32" ? ".dll" : process.platform === "darwin" ? ".dylib" : ".so";
+  let extracted = 0;
+
+  for (let i = 0; i < cdEntries; i++) {
+    if (cdOff + 46 > buf.length || dv.getUint32(cdOff, true) !== 0x02014b50) break;
+    const method = dv.getUint16(cdOff + 10, true);
+    const compSize = dv.getUint32(cdOff + 20, true);
+    const nameLen = dv.getUint16(cdOff + 28, true);
+    const extraLen = dv.getUint16(cdOff + 30, true);
+    const commentLen = dv.getUint16(cdOff + 32, true);
+    const localOff = dv.getUint32(cdOff + 42, true);
+    const entryName = buf.subarray(cdOff + 46, cdOff + 46 + nameLen).toString("utf8");
+    cdOff += 46 + nameLen + extraLen + commentLen;
+
+    const lower = entryName.toLowerCase();
+    if (!lower.endsWith(ext) || lower.includes("..") || entryName.startsWith("/") || entryName.startsWith("\\")) {
+      continue;
+    }
+    const lNameLen = dv.getUint16(localOff + 26, true);
+    const lExtraLen = dv.getUint16(localOff + 28, true);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    if (dataStart + compSize > buf.length) continue;
+    const comp = buf.subarray(dataStart, dataStart + compSize);
+    const data = method === 0 ? comp : method === 8 ? new Uint8Array(inflateRawSync(comp)) : null;
+    if (!data) continue;
+    writeFileSync(join(outDir, basename(entryName)), data);
+    extracted++;
+  }
+  return extracted;
+}
+
+/** Kill ONLY the exact child `pid` spawned by this trial (never unrelated java processes or groups). */
+async function killOwnPid(proc: Bun.Subprocess, pid: number): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+  if (proc.exitCode !== null) return;
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    // Process may already have exited
+  }
+  for (let i = 0; i < 10; i++) {
+    if (proc.exitCode !== null) return;
+    await Bun.sleep(100);
+  }
+  try {
+    if (process.platform === "win32") {
+      Bun.spawnSync(["taskkill", "/F", "/PID", String(pid)], { stdout: "ignore", stderr: "ignore" });
+    } else {
+      process.kill(pid, "SIGKILL");
+    }
+  } catch {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // Already exited
+    }
+  }
+  try {
+    await Promise.race([proc.exited, Bun.sleep(3000)]);
+  } catch {
+    // Ignore wait timeout
+  }
+}
+
+function sampleProcessRssMb(pid: number): number | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    if (process.platform === "win32") {
+      const r = Bun.spawnSync(["tasklist", "/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], {
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      if (r.exitCode !== 0) return null;
+      const line = r.stdout.toString("utf8").trim().split(/\r?\n/)[0] ?? "";
+      const cols = line.match(/"([^"]*)"/g)?.map((s) => s.slice(1, -1)) ?? [];
+      if (cols.length < 5) return null;
+      const digits = cols[4]!.replace(/[^0-9]/g, "");
+      if (!digits) return null;
+      return Number(digits) / 1024;
+    } else {
+      const r = Bun.spawnSync(["ps", "-o", "rss=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
+      if (r.exitCode !== 0) return null;
+      const kb = Number(r.stdout.toString("utf8").trim());
+      return Number.isFinite(kb) && kb > 0 ? kb / 1024 : null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+interface HttpResp {
+  status: number;
+  body: Uint8Array;
+}
+
+function agentHttp(port: number, token: string, method: "GET" | "POST", reqPath: string, body = "", timeoutMs = 15000): Promise<HttpResp> {
+  return new Promise((res, rej) => {
+    const bodyBytes = new TextEncoder().encode(body);
+    const hdrs = [
+      `${method} ${reqPath} HTTP/1.1`,
+      `Host: 127.0.0.1:${port}`,
+      `Authorization: Bearer ${token}`,
+      "Connection: close",
+    ];
+    if (method === "POST") {
+      hdrs.push("Content-Type: application/json", `Content-Length: ${bodyBytes.byteLength}`);
+    }
+    const req = Buffer.concat([Buffer.from(hdrs.join("\r\n") + "\r\n\r\n", "utf8"), Buffer.from(bodyBytes)]);
+    const chunks: Buffer[] = [];
+    const sock = createConnection({ host: "127.0.0.1", port });
+    const timer = setTimeout(() => {
+      sock.destroy();
+      rej(new Error(`Agent HTTP ${method} ${reqPath} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    sock.on("connect", () => sock.write(req));
+    sock.on("data", (d) => chunks.push(d));
+    sock.on("error", (err) => {
+      clearTimeout(timer);
+      rej(err);
+    });
+    sock.on("end", () => {
+      clearTimeout(timer);
+      const raw = Buffer.concat(chunks);
+      const sep = raw.indexOf("\r\n\r\n");
+      if (sep < 0) {
+        rej(new Error("Malformed HTTP response from agent"));
+        return;
+      }
+      const head = raw.subarray(0, sep).toString("latin1");
+      const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})/.exec(head);
+      const status = statusMatch ? Number(statusMatch[1]) : 0;
+      res({ status, body: new Uint8Array(raw.subarray(sep + 4)) });
+    });
+  });
+}
+
+async function waitForControlJson(
+  gameDir: string,
+  proc: Bun.Subprocess,
+  timeoutMs: number
+): Promise<{ port: number; token: string }> {
+  const ctrlPath = join(gameDir, ".marrow", "control.json");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`Minecraft exited early (code ${proc.exitCode}) before creating control.json`);
+    }
+    if (existsSync(ctrlPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(ctrlPath, "utf8")) as { port?: unknown; token?: unknown };
+        if (
+          typeof parsed.port === "number" &&
+          Number.isInteger(parsed.port) &&
+          parsed.port >= 1 &&
+          parsed.port <= 65535 &&
+          typeof parsed.token === "string" &&
+          parsed.token.length >= 16 &&
+          /^[\x21-\x7e]+$/.test(parsed.token)
+        ) {
+          return { port: parsed.port, token: parsed.token };
+        }
+      } catch {
+        // Mid-write; retry
+      }
+    }
+    await Bun.sleep(100);
+  }
+  throw new Error(`Timed out waiting for ${ctrlPath}`);
+}
+
+function readLocalGitHead(): { head: string; dirty: boolean } {
+  try {
+    const h = Bun.spawnSync(["git", "rev-parse", "--short", "HEAD"], { cwd: REPO_ROOT, stdout: "pipe", stderr: "ignore" });
+    const s = Bun.spawnSync(["git", "status", "--porcelain"], { cwd: REPO_ROOT, stdout: "pipe", stderr: "ignore" });
+    return {
+      head: h.exitCode === 0 ? h.stdout.toString("utf8").trim() || "unknown" : "unknown",
+      dirty: s.exitCode === 0 ? s.stdout.toString("utf8").trim().length > 0 : true,
+    };
+  } catch {
+    return { head: "unknown", dirty: true };
+  }
+}
+
+function probeLocalHost(machine: MachineId, javaExe: string): HostInfo {
+  const profile = MACHINE_PROFILES[machine];
+  let javaVersion = profile.javaVersion;
+  try {
+    const r = Bun.spawnSync([javaExe, "-version"], { stdout: "pipe", stderr: "pipe" });
+    const out = (r.stderr.toString("utf8") || r.stdout.toString("utf8")).trim();
+    const m = /version\s+"([^"]+)"/.exec(out);
+    if (m) javaVersion = m[1]!;
+  } catch {
+    // Keep profile default/null
+  }
+  let bloodVersion: string | null = null;
+  try {
+    const r = Bun.spawnSync(["blood", "--version"], { stdout: "pipe", stderr: "ignore" });
+    if (r.exitCode === 0) bloodVersion = r.stdout.toString("utf8").trim().split(/\r?\n/)[0] ?? null;
+  } catch {
+    // Keep null
+  }
+  const cpuList = cpus();
+  return {
+    machine,
+    os: profile.osLabel,
+    gpu: profile.gpuLabel,
+    gl_version: profile.glVersion,
+    java_version: javaVersion,
+    cpu: cpuList[0]?.model?.trim() ?? null,
+    logical_cores: cpuList.length,
+    memory_mb: Math.round(totalmem() / (1024 * 1024)),
+    blood_version: bloodVersion,
+    fanless: profile.fanless,
+    cooldown_sec: profile.cooldownSec,
+    probed: true,
+  };
+}
+
+interface RunOptions {
+  machine: MachineId;
+  arms: ArmId[];
+  resolutions: string[];
+  runs: number;
+  warmupFrames: number;
+  measuredFrames: number;
+  renderDistance: number;
+  heapMb: number;
+  timeoutSec: number;
+  outPath: string;
+  force: boolean;
+  allowBusy: boolean;
+  idleSampleMs: number;
+  prismRoot: string | null;
+  tempRoot: string | null;
+  worldSource: string | null;
+  javaExe: string | null;
+  marrowDll: string | null;
+  clotPath: string | null;
+  agentJar: string | null;
+  probeJar: string | null;
+  packFilter: string | null;
+  asJson: boolean;
+}
+
+async function runSingleTrial(
+  item: TrialScheduleItem,
+  opts: RunOptions,
+  runId: string,
+  armAVerifyPngByRes: Map<string, string>,
+  archiveDir: string,
+  idle: IdleSample
+): Promise<{ trial: TrialRecord; modsSha256: Record<string, string>; verifyPngArchive: string | null }> {
+  const profile = MACHINE_PROFILES[opts.machine];
+  const arm = ARMS[item.arm];
+  const tempRoot = opts.tempRoot ?? profile.tempRoot;
+  const runParent = join(tempRoot, runId);
+  mkdirSync(runParent, { recursive: true });
+  const gameDir = mkdtempSync(join(runParent, `${item.tag}-`));
+
+  const plan = buildLaunchPlan({
+    machine: opts.machine,
+    arm: item.arm,
+    width: item.width,
+    height: item.height,
+    renderDistance: opts.renderDistance,
+    simulationDistance: opts.renderDistance,
+    warmupFrames: opts.warmupFrames,
+    measuredFrames: opts.measuredFrames,
+    heapMb: opts.heapMb,
+    shaderPack: item.shaderPack,
+    prismRoot: opts.prismRoot,
+    tempRoot,
+    worldSource: opts.worldSource,
+    gameDir,
+    javaExe: opts.javaExe,
+    marrowDll: opts.marrowDll,
+    clotPath: opts.clotPath,
+    agentJar: opts.agentJar,
+    probeJar: opts.probeJar,
+  });
+
+  const protectedRoots = [plan.prismRoot, profile.benchRoot, profile.repoRoot, REPO_ROOT, join(REPO_ROOT, "bench")];
+  const plat: "win32" | "darwin" = process.platform === "win32" ? "win32" : "darwin";
+  assertSafeIsolatedGameDir(gameDir, tempRoot, protectedRoots, plat);
+
+  const tStartMs = performance.now();
+  const modsSha256: Record<string, string> = {};
+  let proc: Bun.Subprocess | null = null;
+  let verifyPngArchive: string | null = null;
+
+  try {
+    if (arm.blocker) {
+      throw new Error(`Arm ${arm.id} is blocked by ${arm.blocker}.`);
+    }
+    if (plan.missingJars.length > 0) {
+      throw new Error(`Missing ${plan.missingJars.length} classpath JAR(s), first: ${plan.missingJars[0]}`);
+    }
+    if (!existsSync(plan.javaExe)) throw new Error(`Java executable missing: ${plan.javaExe}`);
+    if (!existsSync(plan.worldSource)) throw new Error(`Read-only world save missing: ${plan.worldSource}`);
+    if (arm.driver === "marrow") {
+      const agentArg = plan.jvmArgs.find((a) => a.startsWith("-javaagent:"))?.slice("-javaagent:".length) ?? "";
+      if (!existsSync(agentArg)) throw new Error(`marrow-agent.jar missing: ${agentArg}`);
+      const dllArg = plan.jvmArgs.find((a) => a.startsWith("-Dmarrow.dll="))?.slice("-Dmarrow.dll=".length) ?? "";
+      if (!existsSync(dllArg)) throw new Error(`${profile.nativeLibName} missing: ${dllArg}`);
+    } else {
+      const probeArg = plan.jvmArgs.find((a) => a.startsWith("-javaagent:"))?.slice("-javaagent:".length) ?? "";
+      if (!existsSync(probeArg)) throw new Error(`bench-probe.jar missing: ${probeArg}`);
+    }
+
+    mkdirSync(plan.nativesDir, { recursive: true });
+    for (const nj of plan.nativeJars) {
+      extractNativesFromZip(nj, plan.nativesDir);
+    }
+
+    const dstWorld = join(gameDir, "saves", plan.worldName);
+    copyWorldReadOnly(plan.worldSource, dstWorld);
+    writeFileSync(join(gameDir, "options.txt"), plan.optionsTxt, "ascii");
+    writeEmptyServersDat(join(gameDir, "servers.dat"));
+
+    if (plan.stagedMods.length > 0) {
+      const modsDir = join(gameDir, "mods");
+      mkdirSync(modsDir, { recursive: true });
+      const stagedNames: string[] = [];
+      for (const m of plan.stagedMods) {
+        if (!m.sourcePath || !existsSync(m.sourcePath)) {
+          throw new Error(`Required mod JAR missing for Arm ${arm.id}: ${m.name}`);
+        }
+        const digest = sha256FileHex(m.sourcePath);
+        if (m.expectedSha256Prefix && !digest.startsWith(m.expectedSha256Prefix.toLowerCase())) {
+          throw new Error(
+            `SHA-256 mismatch for ${m.name}: got ${digest.slice(0, 16)}, expected prefix ${m.expectedSha256Prefix}`
+          );
+        }
+        copyFileSync(m.sourcePath, join(modsDir, m.name));
+        modsSha256[m.name] = digest;
+        stagedNames.push(m.name);
+      }
+      assertNoForbiddenMods(arm.id, stagedNames);
+    }
+
+    if (arm.id === "K") {
+      const cfgDir = join(gameDir, "config");
+      mkdirSync(cfgDir, { recursive: true });
+      writeFileSync(join(cfgDir, "angelica-modules.cfg"), "general {\n    B:hudCachingActive=false\n}\n", "ascii");
+    }
+    if (arm.id === "F") {
+      const cfgDir = join(gameDir, "config");
+      mkdirSync(cfgDir, { recursive: true });
+      writeFileSync(
+        join(cfgDir, "iris.properties"),
+        `enableShaders=${item.shaderPack ? "true" : "false"}\nshaderPack=${item.shaderPack ?? "(internal)"}\n`,
+        "ascii"
+      );
+    }
+
+    const stdoutLog = join(gameDir, "stdout.log");
+    const stderrLog = join(gameDir, "stderr.log");
+    const env = buildTrialEnv(process.env);
+    const tSpawnNs = Bun.nanoseconds();
+    proc = Bun.spawn(plan.command, {
+      cwd: gameDir,
+      env,
+      stdout: Bun.file(stdoutLog),
+      stderr: Bun.file(stderrLog),
+    });
+    const childPid = proc.pid;
+    const deadlineMs = Date.now() + opts.timeoutSec * 1000;
+
+    let coldStartupMs: number | null = null;
+    let worldJoinMs: number | null = null;
+    let rssPeakMb: number | null = null;
+    let rssSteadyMb: number | null = null;
+    let actualGlRes: string | null = null;
+    let drawCalls: number | null = null;
+    let nativeActive: boolean | null = arm.requiresNativeActive ? false : null;
+    let frameDeltasNs: number[] = [];
+    const verifyPngLocal = join(gameDir, "verify.png");
+
+    const recordRss = () => {
+      const rss = sampleProcessRssMb(childPid);
+      if (rss !== null) {
+        rssSteadyMb = Number(rss.toFixed(1));
+        rssPeakMb = rssPeakMb === null ? rssSteadyMb : Math.max(rssPeakMb, rssSteadyMb);
+      }
+    };
+
+    if (arm.driver === "marrow") {
+      const { port, token } = await waitForControlJson(gameDir, proc, Math.max(5000, deadlineMs - Date.now()));
+      // Wait for splash_done
+      while (Date.now() < deadlineMs) {
+        if (proc.exitCode !== null) throw new Error(`Minecraft exited early (code ${proc.exitCode})`);
+        recordRss();
+        if (existsSync(stdoutLog)) {
+          const text = readFileSync(stdoutLog, "utf8");
+          if (text.includes("[Marrow] splash_done")) {
+            coldStartupMs = Number(((Bun.nanoseconds() - tSpawnNs) / 1e6).toFixed(2));
+            break;
+          }
+        }
+        const stResp = await agentHttp(port, token, "GET", "/state");
+        if (stResp.status === 200) {
+          const st = JSON.parse(new TextDecoder().decode(stResp.body)) as Record<string, unknown>;
+          if (st.splash_done === true) {
+            coldStartupMs = Number(((Bun.nanoseconds() - tSpawnNs) / 1e6).toFixed(2));
+            break;
+          }
+        }
+        await Bun.sleep(100);
+      }
+      if (coldStartupMs === null) throw new Error("Timed out waiting for splash_done");
+
+      const tJoinNs = Bun.nanoseconds();
+      const [cx, cy, cz, yaw, pitch] = PROTOCOL_DEFAULTS.camera;
+      await agentHttp(port, token, "POST", "/wait", JSON.stringify({ frames: 10, timeout_ms: 30000 }), 35000);
+      await agentHttp(port, token, "POST", "/act", JSON.stringify({ type: "teleport", pos: [cx, cy, cz], yaw, pitch }));
+      await agentHttp(port, token, "POST", "/act", JSON.stringify({ type: "set_time", ticks: PROTOCOL_DEFAULTS.world_time_ticks, lock: true }));
+      await agentHttp(port, token, "POST", "/act", JSON.stringify({ type: "set_weather", kind: "clear", ticks: 1200000 }));
+      await agentHttp(port, token, "POST", "/wait", JSON.stringify({ frames: 60, timeout_ms: 30000 }), 35000);
+      worldJoinMs = Number(((Bun.nanoseconds() - tJoinNs) / 1e6).toFixed(2));
+
+      const stResp = await agentHttp(port, token, "GET", "/state");
+      if (stResp.status === 200) {
+        const st = JSON.parse(new TextDecoder().decode(stResp.body)) as Record<string, unknown>;
+        if (Array.isArray(st.viewport) && st.viewport.length === 2) {
+          actualGlRes = `${st.viewport[0]}x${st.viewport[1]}`;
+        }
+        const bootUs = typeof st.boot_us === "number" ? st.boot_us : 0;
+        const traps = typeof st.trap_count === "number" ? st.trap_count : 0;
+        nativeActive = bootUs > 0 && traps === 0 && st.native_active !== false;
+      }
+      if (actualGlRes !== item.resolution) {
+        throw new Error(`invalid_resolution: actual ${actualGlRes} != requested ${item.resolution}`);
+      }
+
+      // Warmup
+      await agentHttp(
+        port,
+        token,
+        "POST",
+        "/wait",
+        JSON.stringify({ frames: opts.warmupFrames, timeout_ms: 60000 }),
+        65000
+      );
+
+      // Measure consecutive frame deltas
+      for (let f = 0; f < opts.measuredFrames; f++) {
+        await agentHttp(port, token, "POST", "/wait", JSON.stringify({ frames: 1, timeout_ms: 15000 }), 20000);
+        const br = await agentHttp(port, token, "GET", "/bench");
+        if (br.status === 200) {
+          const b = JSON.parse(new TextDecoder().decode(br.body)) as Record<string, unknown>;
+          const fm = typeof b.frame_ms === "number" && Number.isFinite(b.frame_ms) && b.frame_ms > 0 ? b.frame_ms : null;
+          if (fm !== null) frameDeltasNs.push(fm * 1e6);
+          if (typeof b.draw_calls === "number" && Number.isFinite(b.draw_calls)) drawCalls = b.draw_calls;
+        }
+        if (f % 30 === 0) recordRss();
+      }
+      recordRss();
+
+      // 1 post-window verification screenshot
+      try {
+        const shot = await agentHttp(port, token, "GET", "/screenshot?stage=final", "", 20000);
+        if (shot.status === 200 && shot.body.byteLength > 8) {
+          writeFileSync(verifyPngLocal, shot.body);
+        }
+      } catch {
+        // Leave verify PNG absent if GPU readback unavailable
+      }
+
+      // Clean quit
+      try {
+        await agentHttp(port, token, "POST", "/act", JSON.stringify({ type: "quit" }), 5000);
+      } catch {
+        // Ignore if already shutting down
+      }
+      await Promise.race([proc.exited, Bun.sleep(15000)]);
+      await killOwnPid(proc, childPid);
+    } else {
+      // Probe arm: wait for process exit and parse trial.json
+      const trialJsonPath = join(gameDir, "trial.json");
+      while (Date.now() < deadlineMs) {
+        recordRss();
+        if (coldStartupMs === null && existsSync(stdoutLog)) {
+          const text = readFileSync(stdoutLog, "utf8");
+          if (text.includes("[BenchProbe] splash_done")) {
+            coldStartupMs = Number(((Bun.nanoseconds() - tSpawnNs) / 1e6).toFixed(2));
+          }
+        }
+        if (proc.exitCode !== null) break;
+        await Bun.sleep(250);
+      }
+      if (proc.exitCode === null) {
+        await killOwnPid(proc, childPid);
+        throw new Error(`Probe trial timed out after ${opts.timeoutSec}s`);
+      }
+      if (!existsSync(trialJsonPath)) {
+        throw new Error(`bench-probe.jar exited with code ${proc.exitCode} without writing trial.json`);
+      }
+      const probe = readJsonReadOnly<Record<string, unknown>>(trialJsonPath);
+      if (typeof probe.gl_width === "number" && typeof probe.gl_height === "number") {
+        actualGlRes = `${probe.gl_width}x${probe.gl_height}`;
+      }
+      if (actualGlRes !== item.resolution) {
+        throw new Error(`invalid_resolution: actual ${actualGlRes} != requested ${item.resolution}`);
+      }
+      if (typeof probe.cold_startup_ms === "number" && Number.isFinite(probe.cold_startup_ms)) {
+        coldStartupMs = probe.cold_startup_ms;
+      }
+      if (typeof probe.world_join_ms === "number" && Number.isFinite(probe.world_join_ms)) {
+        worldJoinMs = probe.world_join_ms;
+      }
+      if (typeof probe.draw_calls_per_frame === "number" && Number.isFinite(probe.draw_calls_per_frame)) {
+        drawCalls = probe.draw_calls_per_frame;
+      }
+      if (!Array.isArray(probe.frame_ns)) {
+        throw new Error(`trial.json missing numeric frame_ns array`);
+      }
+      frameDeltasNs = probe.frame_ns.filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+    }
+
+    if (frameDeltasNs.length === 0) {
+      throw new Error("No valid frame deltas captured");
+    }
+    const stats = computeFrameStats(frameDeltasNs);
+
+    let verifySha: string | null = null;
+    let verifyMae: number | null = null;
+    if (existsSync(verifyPngLocal)) {
+      verifySha = sha256FileHex(verifyPngLocal);
+      mkdirSync(archiveDir, { recursive: true });
+      verifyPngArchive = join(archiveDir, `${item.tag}-verify.png`);
+      copyFileSync(verifyPngLocal, verifyPngArchive);
+      if (arm.id === "A" && item.shaderPack === null && !armAVerifyPngByRes.has(item.resolution)) {
+        armAVerifyPngByRes.set(item.resolution, verifyPngArchive);
+      } else if (["B", "C", "D"].includes(arm.id) && item.shaderPack === null) {
+        const refPng = armAVerifyPngByRes.get(item.resolution);
+        if (refPng && existsSync(refPng)) {
+          const diff = comparePngFiles(verifyPngArchive, refPng, { threshold: 0.001, allowedRoot: archiveDir });
+          verifyMae = Number(diff.mae.toFixed(6));
+        }
+      }
+    }
+
+    const valid =
+      actualGlRes === item.resolution &&
+      (!arm.requiresNativeActive || nativeActive === true) &&
+      frameDeltasNs.length >= opts.measuredFrames;
+
+    return {
+      trial: {
+        trial_index: item.trialIndex,
+        schedule_index: item.scheduleIndex,
+        status: valid ? "ok" : "invalid",
+        error: valid ? null : `Validation failed (res=${actualGlRes}, native=${String(nativeActive)}, frames=${frameDeltasNs.length})`,
+        actual_gl_res: actualGlRes,
+        frame_count: frameDeltasNs.length,
+        avg_fps: Number(stats.avg_fps.toFixed(3)),
+        median_fps: Number(stats.median_fps.toFixed(3)),
+        p1_low_fps: Number(stats.p1_low_fps.toFixed(3)),
+        p5_low_fps: Number(stats.p5_low_fps.toFixed(3)),
+        p95_low_fps: Number(stats.p95_low_fps.toFixed(3)),
+        p1_ms: Number(stats.p1_ms.toFixed(4)),
+        p5_ms: Number(stats.p5_ms.toFixed(4)),
+        p50_ms: Number(stats.p50_ms.toFixed(4)),
+        p95_ms: Number(stats.p95_ms.toFixed(4)),
+        p99_ms: Number(stats.p99_ms.toFixed(4)),
+        rss_mb_steady: rssSteadyMb,
+        rss_mb_peak: rssPeakMb,
+        cold_startup_ms: coldStartupMs,
+        world_join_ms: worldJoinMs,
+        draw_calls_per_frame: drawCalls,
+        native_active: nativeActive,
+        verify_png_sha256: verifySha,
+        verify_mae_vs_arm_a: verifyMae,
+        idle_cpu_pct: idle.cpu_busy_pct,
+        idle_gpu_pct: idle.gpu_util_pct,
+        thermal_pressure: idle.thermal_pressure,
+        elapsed_ms: Math.round(performance.now() - tStartMs),
+      },
+      modsSha256,
+      verifyPngArchive,
+    };
+  } catch (err) {
+    return {
+      trial: {
+        trial_index: item.trialIndex,
+        schedule_index: item.scheduleIndex,
+        status: "error",
+        error: err instanceof Error ? err.message : String(err),
+        actual_gl_res: null,
+        frame_count: 0,
+        avg_fps: null,
+        median_fps: null,
+        p1_low_fps: null,
+        p5_low_fps: null,
+        p95_low_fps: null,
+        p1_ms: null,
+        p5_ms: null,
+        p50_ms: null,
+        p95_ms: null,
+        p99_ms: null,
+        rss_mb_steady: null,
+        rss_mb_peak: null,
+        cold_startup_ms: null,
+        world_join_ms: null,
+        draw_calls_per_frame: null,
+        native_active: null,
+        verify_png_sha256: null,
+        verify_mae_vs_arm_a: null,
+        idle_cpu_pct: idle.cpu_busy_pct,
+        idle_gpu_pct: idle.gpu_util_pct,
+        thermal_pressure: idle.thermal_pressure,
+        elapsed_ms: Math.round(performance.now() - tStartMs),
+      },
+      modsSha256,
+      verifyPngArchive,
+    };
+  } finally {
+    if (proc !== null) {
+      await killOwnPid(proc, proc.pid);
+    }
+    try {
+      assertSafeIsolatedGameDir(gameDir, tempRoot, protectedRoots, plat);
+      rmSync(gameDir, { recursive: true, force: true });
+    } catch {
+      // Never delete outside tempRoot; ignore transient OS lock after kill
+    }
+  }
+}
+
+async function executeRun(opts: RunOptions): Promise<number> {
+  const outAbs = resolve(opts.outPath);
+  if (existsSync(outAbs) && !opts.force) {
+    console.error(`Refusing to overwrite existing receipt "${outAbs}" without --force.`);
+    return 2;
+  }
+
+  const profile = MACHINE_PROFILES[opts.machine];
+  const schedule = buildInterleavedSchedule(opts.arms, opts.resolutions, opts.runs, opts.packFilter);
+  const runId = `run-${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`;
+  const tempRoot = opts.tempRoot ?? profile.tempRoot;
+  const archiveDir = join(tempRoot, runId, "verify");
+  const armAVerifyPngByRes = new Map<string, string>();
+  const cellMap = new Map<string, { item: TrialScheduleItem; trials: TrialRecord[]; modsSha256: Record<string, string> }>();
+
+  let lastTrialEndMs = 0;
+  for (const item of schedule) {
+    if (profile.cooldownSec > 0 && lastTrialEndMs > 0) {
+      const elapsedSec = (Date.now() - lastTrialEndMs) / 1000;
+      const waitSec = profile.cooldownSec - elapsedSec;
+      if (waitSec > 0) {
+        console.log(`[bench-ab] Cooldown on ${opts.machine}: waiting ${Math.ceil(waitSec)}s...`);
+        await Bun.sleep(Math.ceil(waitSec * 1000));
+      }
+    }
+
+    const idle = await sampleIdleState({ sampleMs: opts.idleSampleMs });
+    if (!idle.ok && !opts.allowBusy) {
+      console.error(`[bench-ab] Idle gate failed before ${item.tag}:`);
+      for (const w of idle.warnings) console.error(`  - ${w}`);
+      console.error(`Pass --allow-busy to override (not valid for official parity receipts).`);
+      return 1;
+    }
+
+    console.log(`[bench-ab] [${item.scheduleIndex + 1}/${schedule.length}] Running ${item.tag}...`);
+    const res = await runSingleTrial(item, opts, runId, armAVerifyPngByRes, archiveDir, idle);
+    lastTrialEndMs = Date.now();
+
+    const cellKey = `${item.arm}|${item.resolution}|${item.shaderPack ?? ""}`;
+    const existing = cellMap.get(cellKey) ?? { item, trials: [], modsSha256: {} };
+    existing.trials.push(res.trial);
+    if (Object.keys(res.modsSha256).length > 0) existing.modsSha256 = res.modsSha256;
+    cellMap.set(cellKey, existing);
+
+    console.log(
+      `[bench-ab]   status=${res.trial.status} med_fps=${fmtCell(res.trial.median_fps, 1)} p1=${fmtCell(res.trial.p1_low_fps, 1)} rss=${fmtCell(res.trial.rss_mb_steady, 1)}MB${res.trial.error ? ` err="${res.trial.error}"` : ""}`
+    );
+  }
+
+  const armEntries: ArmReceiptEntry[] = [];
+  for (const { item, trials, modsSha256 } of cellMap.values()) {
+    const spec = ARMS[item.arm];
+    const allOk = trials.length === opts.runs && trials.every((t) => t.status === "ok");
+    const median = allOk ? aggregateTrials(trials, spec.requiresNativeActive) : emptyMedian();
+    armEntries.push({
+      arm: spec.id,
+      machine: opts.machine,
+      label: spec.label,
+      short_label: spec.shortLabel,
+      mc_version: spec.mcVersion,
+      loader: spec.loader,
+      world: spec.world,
+      gc: spec.gc,
+      heap_mb: opts.heapMb,
+      shader_pack: item.shaderPack,
+      requested_res: item.resolution,
+      actual_gl_res: allOk ? item.resolution : null,
+      status: allOk ? "complete" : "invalid",
+      blocker: spec.blocker,
+      mods_sha256: modsSha256,
+      median,
+      trials,
+    });
+  }
+
+  const git = readLocalGitHead();
+  const sampleJava = javaPathForSlot(profile, "java25", opts.javaExe);
+  const hostInfo = probeLocalHost(opts.machine, sampleJava);
+  const allComplete = armEntries.every((e) => e.status === "complete");
+  const primaryGc: GcMode = opts.arms.every((a) => ARMS[a].gc === "zgc") ? "zgc" : "g1";
+
+  const receipt: AbReceipt = {
+    schema_version: SCHEMA_VERSION,
+    generated_at: new Date().toISOString(),
+    repo_head: git.head,
+    repo_dirty: git.dirty,
+    status: allComplete ? "complete" : "invalid",
+    protocol: {
+      world: opts.arms.length === 1 ? ARMS[opts.arms[0]!].world : PROTOCOL_DEFAULTS.world,
+      camera: [...PROTOCOL_DEFAULTS.camera],
+      world_time_ticks: PROTOCOL_DEFAULTS.world_time_ticks,
+      render_distance: opts.renderDistance,
+      simulation_distance: opts.renderDistance,
+      warmup_frames: opts.warmupFrames,
+      measured_frames: opts.measuredFrames,
+      runs_per_cell: opts.runs,
+      interleaved: true,
+      audio_driver: "null",
+      hide_hud: true,
+      hide_hand: true,
+      heap_mb: opts.heapMb,
+      gc: primaryGc,
+    },
+    host: hostInfo,
+    arms: armEntries,
+  };
+
+  const errs = validateReceipt(receipt);
+  if (errs.length > 0) {
+    console.error(`[bench-ab] Generated receipt failed schema validation:\n${errs.map((e) => `  - ${e}`).join("\n")}`);
+    return 1;
+  }
+
+  mkdirSync(dirname(outAbs), { recursive: true });
+  const tmpOut = `${outAbs}.${process.pid}.tmp`;
+  writeFileSync(tmpOut, JSON.stringify(receipt, null, 2) + "\n", "utf8");
+  renameSync(tmpOut, outAbs);
+
+  // Clean up run temp directory after archiving verification PNGs? Keep verify PNGs only if any failed or saved; remove empty run dir.
+  try {
+    rmSync(join(tempRoot, runId), { recursive: true, force: true });
+  } catch {
+    // Ignore cleanup errors
+  }
+
+  if (opts.asJson) {
+    console.log(JSON.stringify(receipt, null, 2));
+  } else {
+    console.log(`\nWrote receipt: ${outAbs}\n`);
+    console.log(formatSummaryMarkdown(receipt, true));
+  }
+  return allComplete ? 0 : 1;
+}
+
+function runSelfTest(): number {
+  const results: { name: string; ok: boolean; detail: string }[] = [];
+  const check = (name: string, fn: () => string | void) => {
+    try {
+      const detail = fn() ?? "ok";
+      results.push({ name, ok: true, detail });
+    } catch (err) {
+      results.push({ name, ok: false, detail: err instanceof Error ? err.message : String(err) });
+    }
+  };
+  const assert = (cond: unknown, msg: string): asserts cond => {
+    if (!cond) throw new Error(msg);
+  };
+  const assertClose = (a: number, b: number, eps: number, label: string) => {
+    if (Math.abs(a - b) > eps) throw new Error(`${label}: got ${a}, expected ${b} (+/- ${eps})`);
+  };
+
+  check("receipt_schema_and_coverage", () => {
+    assert(existsSync(DEFAULT_RECEIPT_PATH), `Missing receipt file: ${DEFAULT_RECEIPT_PATH}`);
+    const raw = readFileSync(DEFAULT_RECEIPT_PATH, "utf8");
+    const parsed = JSON.parse(raw) as AbReceipt;
+    const errs = validateReceipt(parsed);
+    assert(errs.length === 0, `Schema errors:\n${errs.join("\n")}`);
+    assert(parsed.status === "pending", `Expected top-level status "pending", got "${parsed.status}"`);
+    assert(parsed.protocol.world === "blood_bench", "Expected world=blood_bench");
+    assert(JSON.stringify(parsed.protocol.camera) === JSON.stringify([16.5, 84.0, -95.5, -88.0, 5.0]), "Camera mismatch");
+    assert(parsed.protocol.world_time_ticks === 4500, "world_time_ticks must be 4500");
+    assert(parsed.protocol.render_distance === 12, "render_distance must be 12");
+    assert(parsed.protocol.simulation_distance === 12, "simulation_distance must be 12");
+    assert(parsed.protocol.warmup_frames === 120, "warmup_frames must be 120");
+    assert(parsed.protocol.measured_frames === 300, "measured_frames must be 300");
+    assert(parsed.protocol.runs_per_cell === 3, "runs_per_cell must be 3");
+    assert(parsed.protocol.interleaved === true, "interleaved must be true");
+    assert(parsed.protocol.audio_driver === "null", "audio_driver must be null");
+    assert(parsed.hosts && ALL_MACHINES.every((m) => Boolean(parsed.hosts?.[m])), "All 3 machines missing in hosts");
+
+    for (const m of ALL_MACHINES) {
+      for (const reqArm of ["A", "C", "D", "I", "J", "K"] as ArmId[]) {
+        const hit = parsed.arms.find((e) => e.machine === m && e.arm === reqArm && e.requested_res === "1920x1080");
+        assert(Boolean(hit), `Missing ${m} 1920x1080 Arm ${reqArm}`);
+      }
+    }
+    const adaisUltra = parsed.arms.find((e) => e.machine === "adais" && e.arm === "C" && e.requested_res === "3440x1440");
+    assert(Boolean(adaisUltra), "Missing adais 3440x1440 Arm C");
+    return `${parsed.arms.length} arm entries across 3 machines valid`;
+  });
+
+  check("zero_fabrication_guard", () => {
+    const parsed = JSON.parse(readFileSync(DEFAULT_RECEIPT_PATH, "utf8")) as AbReceipt;
+    let nullCount = 0;
+    for (const entry of parsed.arms) {
+      assert(entry.status === "pending", `Arm ${entry.machine}/${entry.arm} is not pending`);
+      assert(entry.actual_gl_res === null, `Arm ${entry.machine}/${entry.arm} actual_gl_res must be null`);
+      assert(entry.trials.length === 0, `Arm ${entry.machine}/${entry.arm} trials must be empty`);
+      for (const [k, v] of Object.entries(entry.median)) {
+        assert(v === null, `Arm ${entry.machine}/${entry.arm} median.${k} is non-null: ${String(v)}`);
+        nullCount++;
+      }
+    }
+
+    // Negative tests: fabricated metric, actual_gl_res, trials on pending, res clamp, native_active=false
+    const fake1 = structuredClone(parsed);
+    fake1.arms[0]!.median.median_fps = 999.9;
+    assert(validateReceipt(fake1).length > 0, "Validator failed to reject fabricated median_fps on pending arm");
+
+    const fake2 = structuredClone(parsed);
+    fake2.arms[0]!.actual_gl_res = "1920x1080";
+    assert(validateReceipt(fake2).length > 0, "Validator failed to reject non-null actual_gl_res on pending arm");
+
+    const fake3 = structuredClone(parsed);
+    fake3.status = "complete";
+    fake3.arms[0]!.status = "complete";
+    fake3.arms[0]!.requested_res = "3440x1440";
+    fake3.arms[0]!.actual_gl_res = "3440x1421";
+    assert(validateReceipt(fake3).some((e) => e.includes("actual_gl_res")), "Validator failed to reject clamped resolution");
+
+    const fake4 = structuredClone(parsed);
+    fake4.status = "complete";
+    const armC = fake4.arms.find((e) => e.arm === "C")!;
+    armC.status = "complete";
+    armC.actual_gl_res = armC.requested_res;
+    armC.median.native_active = false;
+    assert(validateReceipt(fake4).some((e) => e.includes("native_active")), "Validator failed to reject native_active=false on Arm C");
+
+    return `${nullCount} metric slots strictly null; 4/4 negative guards caught`;
+  });
+
+  check("zero_em_dashes", () => {
+    const receiptRaw = readFileSync(DEFAULT_RECEIPT_PATH, "utf8");
+    const scriptRaw = readFileSync(resolve(import.meta.path), "utf8");
+    assert(!receiptRaw.includes("\u2014"), "Found em dash (U+2014) in vessel_ab_parity.json");
+    assert(!scriptRaw.includes("\u2014"), "Found em dash (U+2014) in bench_ab.ts");
+    return "0 em dashes in runner and receipt";
+  });
+
+  check("interleaved_arm_ordering", () => {
+    const sched = buildInterleavedSchedule(["A", "B", "C", "D"], ["1920x1080"], 3);
+    assert(sched.length === 12, `Expected 12 scheduled trials, got ${sched.length}`);
+    const order = sched.map((s) => s.arm).join(",");
+    assert(order === "A,B,C,D,A,B,C,D,A,B,C,D", `Expected interleaved A,B,C,D x3, got ${order}`);
+    const trials = sched.map((s) => s.trialIndex).join(",");
+    assert(trials === "0,0,0,0,1,1,1,1,2,2,2,2", `Expected trial indices 0..0,1..1,2..2, got ${trials}`);
+
+    const shaded = buildInterleavedSchedule(["E", "F"], ["1920x1080"], 2);
+    assert(shaded.length === 12, `Expected 12 shaded trials (2 arms * 3 packs * 2 runs), got ${shaded.length}`);
+    return "A,B,C,D x3 interleaved + E/F 3-pack expansion verified";
+  });
+
+  check("options_txt_and_silent_audio_env", () => {
+    const opt121 = renderOptionsTxt({ mcVersion: "1.21.1", width: 1920, height: 1080, fullscreen: false });
+    const lines121 = opt121.trim().split("\n");
+    assert(lines121.length === CANONICAL_OPTIONS_REQUIRED_KEYS.length, `Expected ${CANONICAL_OPTIONS_REQUIRED_KEYS.length} lines, got ${lines121.length}`);
+    const map121 = new Map(lines121.map((l) => {
+      const i = l.indexOf(":");
+      return [l.slice(0, i), l.slice(i + 1)];
+    }));
+    for (const k of CANONICAL_OPTIONS_REQUIRED_KEYS) {
+      assert(map121.has(k), `Missing canonical options.txt key: ${k}`);
+    }
+    assert(map121.get("version") === "3955", "1.21.1 version must be 3955");
+    assert(map121.get("enableVsync") === "false", "enableVsync must be false");
+    assert(map121.get("maxFps") === "260", "maxFps must be 260");
+    assert(map121.get("renderDistance") === "12", "renderDistance must be 12");
+    assert(map121.get("simulationDistance") === "12", "simulationDistance must be 12");
+    assert(map121.get("pauseOnLostFocus") === "false", "pauseOnLostFocus must be false");
+    assert(map121.get("soundCategory_master") === "0.0", "soundCategory_master must be 0.0");
+    assert(map121.get("tutorialStep") === "none", "tutorialStep must be none");
+    assert(map121.get("narrator") === "0", "narrator must be 0");
+
+    const opt26 = renderOptionsTxt({ mcVersion: "26.1.2", width: 3440, height: 1440, fullscreen: true });
+    assert(opt26.includes("version:4790\n"), "26.1.2 version must be 4790");
+    assert(opt26.includes("fullscreen:true\n"), "fullscreen:true expected for 3440x1440");
+
+    const opt17 = renderOptionsTxt({ mcVersion: "1.7.10", width: 1920, height: 1080, fullscreen: false });
+    assert(opt17.trim().split("\n").length >= 21, "1.7.10 options.txt should include >= 21 pinned keys");
+
+    const env = buildTrialEnv({ ALSOFT_DRIVERS: "wasapi", FOO: "bar" });
+    assert(env.ALSOFT_DRIVERS === "null", "buildTrialEnv must override ALSOFT_DRIVERS to null");
+    return `${lines121.length} pinned keys + ALSOFT_DRIVERS=null override verified`;
+  });
+
+  check("path_safety_and_mod_isolation", () => {
+    const tempWin = "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\marrow-ab";
+    const protWin = [
+      "C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher",
+      "C:\\Users\\Lukem\\code\\blood-shaders\\bench",
+      "C:\\Users\\Lukem\\code\\blood-shaders",
+    ];
+    assertSafeIsolatedGameDir(`${tempWin}\\run-1\\trial-a`, tempWin, protWin, "win32");
+
+    const mustRejectWin = [
+      tempWin,
+      "C:\\",
+      "C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher\\instances\\Bloodstream 1.21.1\\minecraft",
+      "c:\\users\\lukem\\appdata\\roaming\\prismlauncher\\x",
+      "C:\\Users\\Lukem\\code\\blood-shaders\\bench\\mc-run",
+      `${tempWin}\\..\\..\\escaped`,
+      `${tempWin}\\bad\0dir`,
+    ];
+    for (const bad of mustRejectWin) {
+      let threw = false;
+      try {
+        assertSafeIsolatedGameDir(bad, tempWin, protWin, "win32");
+      } catch {
+        threw = true;
+      }
+      assert(threw, `Failed to reject unsafe Windows path: ${JSON.stringify(bad)}`);
+    }
+
+    const tempPosix = "/tmp/opencode/marrow-ab";
+    const protPosix = ["/Users/hona/Library/Application Support/PrismLauncher", "/Users/hona/code/blood-shaders/bench"];
+    assertSafeIsolatedGameDir("/tmp/opencode/marrow-ab/run-1/t0", tempPosix, protPosix, "darwin");
+    let threwPosix = false;
+    try {
+      assertSafeIsolatedGameDir("/Users/hona/Library/Application Support/PrismLauncher/x", tempPosix, protPosix, "darwin");
+    } catch {
+      threwPosix = true;
+    }
+    assert(threwPosix, "Failed to reject PrismLauncher path on darwin");
+
+    let threwWorld = false;
+    try {
+      assertSafeWorldName("../escape");
+    } catch {
+      threwWorld = true;
+    }
+    assert(threwWorld, "Failed to reject traversal world name");
+
+    let threwMod = false;
+    try {
+      assertNoForbiddenMods("D", ["sodium-neoforge-0.6.13+mc1.21.1.jar", "bloodstream-neoforge-1.0.0.jar"]);
+    } catch {
+      threwMod = true;
+    }
+    assert(threwMod, "Failed to reject bloodstream JAR in Arm D");
+
+    return `${mustRejectWin.length + 3} unsafe path/mod cases rejected`;
+  });
+
+  check("stats_math_nearest_rank_and_median", () => {
+    const seq100 = Array.from({ length: 100 }, (_, i) => (i + 1) * 1_000_000);
+    const reversed = [...seq100].reverse();
+    const s100 = computeFrameStats(reversed);
+    assert(reversed[0] === 100_000_000, "computeFrameStats must not mutate input array");
+    assertClose(s100.p1_ms, 1, 1e-9, "100-seq p1_ms");
+    assertClose(s100.p5_ms, 5, 1e-9, "100-seq p5_ms");
+    assertClose(s100.p50_ms, 50, 1e-9, "100-seq p50_ms");
+    assertClose(s100.p95_ms, 95, 1e-9, "100-seq p95_ms");
+    assertClose(s100.p99_ms, 99, 1e-9, "100-seq p99_ms");
+    assertClose(s100.median_fps, 20, 1e-9, "100-seq median_fps");
+    assertClose(s100.p1_low_fps, 1000 / 99, 1e-9, "100-seq p1_low_fps");
+    assertClose(s100.p5_low_fps, 1000 / 95, 1e-9, "100-seq p5_low_fps");
+    assertClose(s100.p95_low_fps, 200, 1e-9, "100-seq p95_low_fps");
+    assertClose(s100.avg_fps, 1000 / 50.5, 1e-9, "100-seq avg_fps");
+
+    const seq300 = Array.from({ length: 300 }, (_, i) => (i + 1) * 1_000_000);
+    const s300 = computeFrameStats(seq300);
+    assertClose(s300.p1_ms, 3, 1e-9, "300-seq p1_ms");
+    assertClose(s300.p5_ms, 15, 1e-9, "300-seq p5_ms");
+    assertClose(s300.p50_ms, 150, 1e-9, "300-seq p50_ms");
+    assertClose(s300.p95_ms, 285, 1e-9, "300-seq p95_ms");
+    assertClose(s300.p99_ms, 297, 1e-9, "300-seq p99_ms");
+
+    assertClose(medianOf([100, 120, 110]), 110, 1e-9, "odd median");
+    assertClose(medianOf([10, 20, 30, 40]), 25, 1e-9, "even median");
+
+    let threwEmpty = false;
+    try {
+      computeFrameStats([]);
+    } catch {
+      threwEmpty = true;
+    }
+    assert(threwEmpty, "computeFrameStats must reject empty array");
+
+    return "nearest-rank p1/p5/p50/p95/p99 + FPS + median verified";
+  });
+
+  check("dry_run_matrix_all_arms_and_machines", () => {
+    let count = 0;
+    for (const machine of ALL_MACHINES) {
+      for (const arm of ALL_ARMS) {
+        const plan = buildLaunchPlan({ machine, arm, width: 1920, height: 1080 });
+        assert(plan.env.ALSOFT_DRIVERS === "null", `${machine}/${arm} missing ALSOFT_DRIVERS=null`);
+        assert(plan.optionsTxt.includes("soundCategory_master:0.0"), `${machine}/${arm} missing silent master`);
+        assert(plan.optionsTxt.includes("renderDistance:12"), `${machine}/${arm} missing rd=12`);
+        if (machine === "air") {
+          assert(plan.jvmArgs.includes("-XstartOnFirstThread"), `air/${arm} missing -XstartOnFirstThread`);
+          assert(plan.cooldownSec === 180, `air/${arm} cooldown must be 180s`);
+        } else {
+          assert(!plan.jvmArgs.includes("-XstartOnFirstThread"), `${machine}/${arm} must not pass -XstartOnFirstThread`);
+        }
+        const expectedGc = ARMS[arm].gc === "zgc" ? "-XX:+UseZGC" : "-XX:+UseG1GC";
+        assert(plan.jvmArgs.includes(expectedGc), `${machine}/${arm} missing ${expectedGc}`);
+        count++;
+      }
+    }
+    return `${count}/33 machine x arm dry-run plans valid`;
+  });
+
+  check("summarize_markdown_render", () => {
+    const parsed = JSON.parse(readFileSync(DEFAULT_RECEIPT_PATH, "utf8")) as AbReceipt;
+    const md = formatSummaryMarkdown(parsed);
+    for (const tok of ["Vanilla", "NeoForge + Sodium", "Marrow + Vessel", "GTNH Angelica", "adais", "blade", "air", "pending"]) {
+      assert(md.includes(tok), `Summary missing expected token: ${tok}`);
+    }
+    return "Markdown summary table contains all expected stacks and pending cells";
+  });
+
+  let failed = 0;
+  for (const r of results) {
+    console.log(`[${r.ok ? "PASS" : "FAIL"}] ${r.name}: ${r.detail}`);
+    if (!r.ok) failed++;
+  }
+  console.log(`\nSelf-test: ${results.length - failed}/${results.length} passed.`);
+  return failed === 0 ? 0 : 1;
+}
+
+function printListArms(asJson: boolean): void {
+  const rows = ALL_ARMS.map((id) => {
+    const a = ARMS[id];
+    return {
+      arm: a.id,
+      mc_version: a.mcVersion,
+      label: a.label,
+      loader: a.loader,
+      gc: a.gc,
+      world: a.world,
+      shaders: a.shaderPacks.length === 0 ? "none" : `${a.shaderPacks.length} packs`,
+      target_machines: a.targetMachines.join(", "),
+      blocker: a.blocker,
+      requires_native_active: a.requiresNativeActive,
+      purpose: a.purpose,
+    };
+  });
+  if (asJson) {
+    console.log(JSON.stringify(rows, null, 2));
+    return;
+  }
+  console.log("| Arm | MC | Stack | Loader | GC | World | Shaders | Machines | Gate |");
+  console.log("|---|---|---|---|---|---|---|---|---|");
+  for (const r of rows) {
+    console.log(
+      `| ${r.arm} | ${r.mc_version} | ${r.label} | ${r.loader} | ${r.gc} | ${r.world} | ${r.shaders} | ${r.target_machines} | ${r.blocker ?? "ready"} |`
+    );
+  }
+  console.log("\nMachine defaults:");
+  for (const m of ALL_MACHINES) {
+    const p = MACHINE_PROFILES[m];
+    console.log(
+      `  - ${p.machine}: ${p.osLabel}, ${p.gpuLabel}, res=[${p.defaultResolutions.join(", ")}], cooldown=${p.cooldownSec}s`
+    );
+  }
+}
+
+function printDryRun(plan: LaunchPlan, asJson: boolean): void {
+  if (asJson) {
+    console.log(JSON.stringify(plan, null, 2));
+    return;
+  }
+  console.log(`=== Dry Run: Arm ${plan.arm} (${plan.label}) on ${plan.machine} ===`);
+  console.log(`MC Version:     ${plan.mcVersion} (assetIndex=${plan.assetIndex})`);
+  console.log(`Loader:         ${plan.loader}`);
+  console.log(`Resolution:     ${plan.width}x${plan.height} (fullscreen=${plan.fullscreen})`);
+  console.log(`Heap / GC:      -Xms${plan.heapMb}M -Xmx${plan.heapMb}M (${plan.gc})`);
+  console.log(`Protocol:       rd=${plan.renderDistance}, sd=${plan.simulationDistance}, warmup=${plan.warmupFrames}, frames=${plan.measuredFrames}, runs=${PROTOCOL_DEFAULTS.runs_per_cell} (interleaved)`);
+  console.log(`Camera / Time:  [${PROTOCOL_DEFAULTS.camera.map((v) => v.toFixed(1)).join(", ")}], time=${PROTOCOL_DEFAULTS.world_time_ticks}`);
+  console.log(`Shader Pack:    ${plan.shaderPack ?? "none"}`);
+  console.log(`Native Active:  ${plan.requiresNativeActive ? "required (true)" : "not applicable"}`);
+  console.log(`Cooldown:       ${plan.cooldownSec}s`);
+  console.log(`World (RO):     ${plan.worldSource}`);
+  console.log(`Temp gameDir:   ${plan.gameDir}`);
+  console.log(`Classpath:      ${plan.classpath.length} entry(s), ${plan.nativeJars.length} native jar(s), ${plan.missingJars.length} missing`);
+  console.log(`Env:            ALSOFT_DRIVERS=${plan.env.ALSOFT_DRIVERS}`);
+  if (plan.stagedMods.length > 0) {
+    console.log(`Staged Mods (${plan.stagedMods.length}):`);
+    for (const m of plan.stagedMods) {
+      console.log(`  - ${m.name}${m.expectedSha256Prefix ? ` (sha256 prefix ${m.expectedSha256Prefix})` : ""}`);
+    }
+  }
+  if (plan.forbiddenModPatterns.length > 0) {
+    console.log(`Forbidden Mods: ${plan.forbiddenModPatterns.join(", ")}`);
+  }
+  if (plan.warnings.length > 0) {
+    console.log("Warnings:");
+    for (const w of plan.warnings) console.log(`  - ${w}`);
+  }
+  console.log("\n--- Command ---");
+  console.log(plan.commandString);
+  console.log("\n--- Pinned options.txt ---");
+  process.stdout.write(plan.optionsTxt);
+}
+
+function nextArg(argv: string[], idx: number, flag: string): string {
+  const v = argv[idx + 1];
+  if (v === undefined || v.startsWith("--")) throw new Error(`Flag ${flag} requires a value`);
+  return v;
+}
+
+function printUsage(): void {
+  console.log(`Usage:
+  bun tests/bench/bench_ab.ts --list-arms [--json]
+  bun tests/bench/bench_ab.ts --dry-run --arm <A..K> --machine <adais|blade|air> [--width 1920 --height 1080] [--rd 12] [--pack <name>] [--fullscreen] [--json]
+  bun tests/bench/bench_ab.ts --check-idle [--sample-ms 5000] [--max-cpu 10] [--max-gpu 5] [--strict] [--json]
+  bun tests/bench/bench_ab.ts --summarize <receipt.json> [--all]
+  bun tests/bench/bench_ab.ts --self-test
+  bun tests/bench/bench_ab.ts --run --arms A,B,C,D --runs 3 --out <receipt.json> [--machine <adais|blade|air>] [--res 1920x1080] [--warmup 120] [--frames 300] [--rd 12] [--force] [--allow-busy]`);
+}
+
+async function main(argv: string[]): Promise<number> {
+  if (argv.length === 0 || argv.includes("--help") || argv.includes("-h")) {
+    printUsage();
+    return 0;
+  }
+
+  let mode: "list" | "dry-run" | "check-idle" | "summarize" | "self-test" | "run" | null = null;
+  let armRaw: string | null = null;
+  let armsRaw: string | null = null;
+  let machineRaw: string | null = null;
+  let width = 1920;
+  let height = 1080;
+  let resRaw: string | null = null;
+  let rd = PROTOCOL_DEFAULTS.render_distance;
+  let warmup = PROTOCOL_DEFAULTS.warmup_frames;
+  let frames = PROTOCOL_DEFAULTS.measured_frames;
+  let runs = PROTOCOL_DEFAULTS.runs_per_cell;
+  let heapMb = PROTOCOL_DEFAULTS.heap_mb;
+  let fullscreen: boolean | undefined = undefined;
+  let packFilter: string | null = null;
+  let outPath: string | null = null;
+  let summarizePath: string | null = null;
+  let prismRoot: string | null = null;
+  let tempRoot: string | null = null;
+  let worldSource: string | null = null;
+  let javaExe: string | null = null;
+  let marrowDll: string | null = null;
+  let clotPath: string | null = null;
+  let agentJar: string | null = null;
+  let probeJar: string | null = null;
+  let sampleMs = 5000;
+  let maxCpu = 10;
+  let maxGpu = 5;
+  let timeoutSec = 240;
+  let strict = false;
+  let force = false;
+  let allowBusy = false;
+  let showAll = false;
+  let asJson = false;
+
+  const setMode = (m: NonNullable<typeof mode>) => {
+    if (mode !== null && mode !== m) throw new Error(`Conflicting modes: --${mode} and --${m}`);
+    mode = m;
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--list-arms") setMode("list");
+    else if (a === "--dry-run") setMode("dry-run");
+    else if (a === "--check-idle") setMode("check-idle");
+    else if (a === "--self-test") setMode("self-test");
+    else if (a === "--run") setMode("run");
+    else if (a === "--summarize") {
+      setMode("summarize");
+      summarizePath = nextArg(argv, i++, a);
+    } else if (a === "--arm") armRaw = nextArg(argv, i++, a);
+    else if (a === "--arms") armsRaw = nextArg(argv, i++, a);
+    else if (a === "--machine") machineRaw = nextArg(argv, i++, a);
+    else if (a === "--width") width = Number(nextArg(argv, i++, a));
+    else if (a === "--height") height = Number(nextArg(argv, i++, a));
+    else if (a === "--res") resRaw = nextArg(argv, i++, a);
+    else if (a === "--rd") rd = Number(nextArg(argv, i++, a));
+    else if (a === "--warmup") warmup = Number(nextArg(argv, i++, a));
+    else if (a === "--frames") frames = Number(nextArg(argv, i++, a));
+    else if (a === "--runs") runs = Number(nextArg(argv, i++, a));
+    else if (a === "--heap-mb") heapMb = Number(nextArg(argv, i++, a));
+    else if (a === "--fullscreen") fullscreen = true;
+    else if (a === "--windowed") fullscreen = false;
+    else if (a === "--pack") packFilter = nextArg(argv, i++, a);
+    else if (a === "--out") outPath = nextArg(argv, i++, a);
+    else if (a === "--prism") prismRoot = nextArg(argv, i++, a);
+    else if (a === "--temp-root") tempRoot = nextArg(argv, i++, a);
+    else if (a === "--world") worldSource = nextArg(argv, i++, a);
+    else if (a === "--java") javaExe = nextArg(argv, i++, a);
+    else if (a === "--dll") marrowDll = nextArg(argv, i++, a);
+    else if (a === "--clot") clotPath = nextArg(argv, i++, a);
+    else if (a === "--agent-jar") agentJar = nextArg(argv, i++, a);
+    else if (a === "--probe-jar") probeJar = nextArg(argv, i++, a);
+    else if (a === "--sample-ms") sampleMs = Number(nextArg(argv, i++, a));
+    else if (a === "--max-cpu") maxCpu = Number(nextArg(argv, i++, a));
+    else if (a === "--max-gpu") maxGpu = Number(nextArg(argv, i++, a));
+    else if (a === "--timeout-sec") timeoutSec = Number(nextArg(argv, i++, a));
+    else if (a === "--strict") strict = true;
+    else if (a === "--force") force = true;
+    else if (a === "--allow-busy") allowBusy = true;
+    else if (a === "--all") showAll = true;
+    else if (a === "--json") asJson = true;
+    else if (a === "--interleave") {
+      // Interleaving is always enabled per Section 4 protocol.
+    } else throw new Error(`Unknown flag: ${a}`);
+  }
+
+  if (!mode) {
+    printUsage();
+    return 2;
+  }
+
+  if (mode === "list") {
+    printListArms(asJson);
+    return 0;
+  }
+
+  if (mode === "self-test") {
+    return runSelfTest();
+  }
+
+  if (mode === "check-idle") {
+    const sample = await sampleIdleState({ sampleMs, maxCpuPct: maxCpu, maxGpuPct: maxGpu });
+    if (asJson) {
+      console.log(JSON.stringify(sample, null, 2));
+    } else {
+      console.log(`Idle check (${sample.sample_ms} ms sample):`);
+      console.log(`  CPU busy:  ${sample.cpu_busy_pct.toFixed(2)}% (limit ${sample.max_cpu_pct}%)`);
+      console.log(
+        `  RAM used:  ${sample.ram_used_mb.toFixed(0)} / ${sample.ram_total_mb.toFixed(0)} MB (${sample.ram_used_pct.toFixed(1)}%, free ${sample.ram_free_mb.toFixed(0)} MB)`
+      );
+      if (sample.gpu_util_pct !== null) {
+        console.log(
+          `  GPU util:  ${sample.gpu_util_pct}% (limit ${sample.max_gpu_pct}%), temp=${sample.gpu_temp_c}C, clock=${sample.gpu_clock_mhz} MHz`
+        );
+      }
+      if (sample.thermal_pressure !== null) {
+        console.log(`  Thermal:   ${sample.thermal_pressure}`);
+      }
+      if (sample.ok) {
+        console.log(`  Status:    OK (machine is idle)`);
+      } else {
+        console.log(`  Status:    WARNING`);
+        for (const w of sample.warnings) console.log(`  WARN: ${w}`);
+      }
+    }
+    return strict && !sample.ok ? 1 : 0;
+  }
+
+  if (mode === "summarize") {
+    if (!summarizePath) throw new Error("--summarize requires a receipt JSON path");
+    if (!existsSync(summarizePath)) throw new Error(`Receipt file not found: ${summarizePath}`);
+    const receipt = readJsonReadOnly<AbReceipt>(summarizePath);
+    const errs = validateReceipt(receipt);
+    if (errs.length > 0) {
+      console.error(`Warning: receipt has ${errs.length} schema issue(s):`);
+      for (const e of errs.slice(0, 10)) console.error(`  - ${e}`);
+    }
+    process.stdout.write(formatSummaryMarkdown(receipt, showAll));
+    return 0;
+  }
+
+  if (mode === "dry-run") {
+    if (!armRaw && !armsRaw) throw new Error("--dry-run requires --arm <A..K>");
+    const machine = parseMachineId(machineRaw ?? detectLocalMachine() ?? "adais");
+    const arms = armsRaw ? armsRaw.split(",").map(parseArmId) : [parseArmId(armRaw!)];
+    const resolutions = resRaw ? resRaw.split(",").map((s) => parseResolution(s).key) : [parseResolution(`${width}x${height}`).key];
+    for (const arm of arms) {
+      for (const res of resolutions) {
+        const parsed = parseResolution(res);
+        const plan = buildLaunchPlan({
+          machine,
+          arm,
+          width: parsed.width,
+          height: parsed.height,
+          renderDistance: rd,
+          simulationDistance: rd,
+          warmupFrames: warmup,
+          measuredFrames: frames,
+          heapMb,
+          fullscreen,
+          shaderPack: packFilter ?? undefined,
+          prismRoot,
+          tempRoot,
+          worldSource,
+          javaExe,
+          marrowDll,
+          clotPath,
+          agentJar,
+          probeJar,
+        });
+        printDryRun(plan, asJson);
+      }
+    }
+    return 0;
+  }
+
+  // mode === "run"
+  if (!armsRaw && !armRaw) throw new Error("--run requires --arms <A,B,C,D>");
+  if (!outPath) throw new Error("--run requires --out <receipt.json>");
+  const detected = detectLocalMachine();
+  if (!machineRaw && !detected) {
+    throw new Error(`Could not detect machine from hostname "${hostname()}"; pass --machine <adais|blade|air>`);
+  }
+  const machine = parseMachineId(machineRaw ?? detected!);
+  const arms = armsRaw ? armsRaw.split(",").map(parseArmId) : [parseArmId(armRaw!)];
+  const resolutions = resRaw ? resRaw.split(",").map((s) => parseResolution(s).key) : [parseResolution(`${width}x${height}`).key];
+
+  return executeRun({
+    machine,
+    arms,
+    resolutions,
+    runs,
+    warmupFrames: warmup,
+    measuredFrames: frames,
+    renderDistance: rd,
+    heapMb,
+    timeoutSec,
+    outPath,
+    force,
+    allowBusy,
+    idleSampleMs: sampleMs,
+    prismRoot,
+    tempRoot,
+    worldSource,
+    javaExe,
+    marrowDll,
+    clotPath,
+    agentJar,
+    probeJar,
+    packFilter,
+    asJson,
+  });
+}
+
+if (import.meta.main) {
+  main(process.argv.slice(2))
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(2);
+    });
+}
