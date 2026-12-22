@@ -2000,6 +2000,319 @@ priv fn cs_pull_exact_into_target_capped(
     to_pull == 0i64
 }
 
+priv const CS_TAG_SOLVE_MAX_STEPS: u64 = 4096u64
+
+priv fn cs_find_or_add_pool(
+    s: ContainerSession,
+    work: [SlotStack],
+    count: u64,
+    item_hash: u64,
+    meta_id: u32,
+    mut pool_hash: Vec<u64>,
+    mut pool_meta: Vec<u32>,
+    mut pool_avail: Vec<i64>,
+) -> u64 {
+    let i: u64 = 0u64
+    let n: u64 = pool_hash.len()
+    while i < n {
+        if pool_hash[i] == item_hash && pool_meta[i] == meta_id {
+            return i
+        }
+        i += 1u64
+    }
+    pool_hash.push(item_hash)
+    pool_meta.push(meta_id)
+    pool_avail.push(cs_count_player_exact(s, work, count, item_hash, meta_id))
+    n
+}
+
+priv fn cs_slice_contains_u64(xs: [u64], start: u64, target: u64) -> bool {
+    let i: u64 = start
+    let n: u64 = xs.len()
+    while i < n {
+        if xs[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cs_solve_jei_overlapping_tags(
+    s: ContainerSession,
+    base: [SlotStack],
+    count: u64,
+    required: [(u64, i32, bool)],
+    target_slots: [u16],
+    order: [u64],
+    k_i64: i64,
+    item_max_stacks: [(u64, i32)],
+    mut trial: Vec<SlotStack>,
+    mut miss_flags: [u8],
+    mut inv: PlayerInvMirror,
+) -> bool {
+    let solve_work: Vec<SlotStack> = Vec.with_capacity<SlotStack>(count)
+    cs_copy_slots(base, mut solve_work)
+    let amb_ri: Vec<u64> = Vec.new<u64>()
+    let amb_need: Vec<i64> = Vec.new<i64>()
+
+    // First lock in ghost slots and already-occupied real slots (both exact and tag),
+    // since an occupied slot has a fixed (item_hash, meta_id).
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let ri: u64 = order[oi]
+        let (req_hash, req_count, _): (u64, i32, bool) = required[ri]
+        if req_count > 0i32 && req_hash != 0u64 {
+            let need: i64 = req_count.to_i64() * k_i64
+            let tid: u64 = target_slots[ri].to_u64()
+            let target_def: SlotDef = s.defs[tid]
+            if target_def.kind == .GhostFilter {
+                let (_, _, is_tag): (u64, i32, bool) = required[ri]
+                let gkey: u64 = cs_resolve_ghost_key(s, req_hash, is_tag)
+                let gcap: i32 = cs_ghost_cap_for(target_def, gkey, req_count, item_max_stacks)
+                solve_work[tid] = SlotStack.new(gkey, req_count, gcap, 0u32)
+            } else {
+                let cur: SlotStack = solve_work[tid]
+                if SlotStack.is_empty(cur) {
+                    amb_ri.push(ri)
+                    amb_need.push(need)
+                } else {
+                    let cur_i64: i64 = cur.count.to_i64()
+                    if cur_i64 < need {
+                        let cap_i64: i64 = cs_slot_cap_with_defs(target_def, cur, item_max_stacks).to_i64()
+                        if need > cap_i64 {
+                            return false
+                        }
+                        let extra: i64 = need - cur_i64
+                        if cs_count_player_exact(s, solve_work.view_of(), count, cur.item_hash, cur.meta_id) < extra {
+                            return false
+                        }
+                        if !cs_pull_exact_into_target_capped(
+                            s,
+                            mut solve_work,
+                            count,
+                            tid,
+                            cur.item_hash,
+                            cur.meta_id,
+                            extra,
+                            item_max_stacks,
+                            mut inv,
+                        ) {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        oi += 1u64
+    }
+
+    let m: u64 = amb_ri.len()
+    if m == 0u64 {
+        cs_copy_slots(solve_work.view_of(), mut trial)
+        let z0: u64 = 0u64
+        while z0 < miss_flags.len() {
+            miss_flags[z0] = 0u8
+            z0 += 1u64
+        }
+        return true
+    }
+
+    let pool_hash: Vec<u64> = Vec.new<u64>()
+    let pool_meta: Vec<u32> = Vec.new<u32>()
+    let pool_avail: Vec<i64> = Vec.new<i64>()
+    let cand_pool: Vec<u64> = Vec.new<u64>()
+    let cand_start: Vec<u64> = Vec.with_capacity<u64>(m)
+    let cand_end: Vec<u64> = Vec.with_capacity<u64>(m)
+
+    let a_idx: u64 = 0u64
+    while a_idx < m {
+        let ri: u64 = amb_ri[a_idx]
+        let need: i64 = amb_need[a_idx]
+        let (req_hash, _, is_tag): (u64, i32, bool) = required[ri]
+        let target_def: SlotDef = s.defs[target_slots[ri].to_u64()]
+        let start: u64 = cand_pool.len()
+        cand_start.push(start)
+
+        let meta_pass: u8 = 0u8
+        while meta_pass < 2u8 {
+            let kind_pass: u8 = 0u8
+            while kind_pass < 2u8 {
+                let want_kind: SlotKind = if kind_pass == 0u8 { .PlayerMain } else { .PlayerHotbar }
+                let i: u64 = 0u64
+                while i < count {
+                    if s.defs[i].kind == want_kind {
+                        let st: SlotStack = solve_work[i]
+                        if !SlotStack.is_empty(st) {
+                            let meta_ok: bool = if meta_pass == 0u8 { st.meta_id == 0u32 } else { st.meta_id != 0u32 }
+                            if meta_ok
+                                && cs_req_matches(s, st.item_hash, req_hash, is_tag)
+                                && cs_slot_accepts_item(s, target_def, st.item_hash)
+                                && need <= cs_slot_cap_with_defs(target_def, st, item_max_stacks).to_i64()
+                            {
+                                let p: u64 = cs_find_or_add_pool(
+                                    s,
+                                    solve_work.view_of(),
+                                    count,
+                                    st.item_hash,
+                                    st.meta_id,
+                                    mut pool_hash,
+                                    mut pool_meta,
+                                    mut pool_avail,
+                                )
+                                if pool_avail[p] >= need && !cs_slice_contains_u64(cand_pool.view_of(), start, p) {
+                                    cand_pool.push(p)
+                                }
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+                kind_pass += 1u8
+            }
+            meta_pass += 1u8
+        }
+
+        let end: u64 = cand_pool.len()
+        if end == start {
+            return false
+        }
+        cand_end.push(end)
+        a_idx += 1u64
+    }
+
+    // Iterative backtracking with minimum-remaining-values selection and forward checking.
+    let assigned: Vec<u8> = Vec.filled<u8>(m, 0u8)
+    let chosen: Vec<u64> = Vec.filled<u64>(m, 0u64)
+    let stack_var: Vec<u64> = Vec.filled<u64>(m, 0u64)
+    let stack_next: Vec<u64> = Vec.filled<u64>(m, 0u64)
+    let stack_has_pick: Vec<u8> = Vec.filled<u8>(m, 0u8)
+    let depth: u64 = 0u64
+    let steps: u64 = 0u64
+    let solved: bool = false
+    let need_pick_var: bool = true
+
+    while steps < CS_TAG_SOLVE_MAX_STEPS {
+        if need_pick_var {
+            if depth == m {
+                solved = true
+                break
+            }
+            let best_a: u64 = m
+            let best_deg: u64 = std.u64.MAX
+            let dead: bool = false
+            let a: u64 = 0u64
+            while a < m {
+                if assigned[a] == 0u8 {
+                    let deg: u64 = 0u64
+                    let ci: u64 = cand_start[a]
+                    let ce: u64 = cand_end[a]
+                    let nd: i64 = amb_need[a]
+                    while ci < ce {
+                        if pool_avail[cand_pool[ci]] >= nd {
+                            deg += 1u64
+                        }
+                        ci += 1u64
+                    }
+                    if deg == 0u64 {
+                        dead = true
+                        break
+                    }
+                    if deg < best_deg {
+                        best_deg = deg
+                        best_a = a
+                        if deg == 1u64 {
+                            break
+                        }
+                    }
+                }
+                a += 1u64
+            }
+            if dead || best_a == m {
+                if depth == 0u64 {
+                    break
+                }
+                depth -= 1u64
+                need_pick_var = false
+                continue
+            }
+            stack_var[depth] = best_a
+            stack_next[depth] = cand_start[best_a]
+            stack_has_pick[depth] = 0u8
+            need_pick_var = false
+        }
+
+        let var_a: u64 = stack_var[depth]
+        let nd: i64 = amb_need[var_a]
+        if stack_has_pick[depth] != 0u8 {
+            pool_avail[chosen[var_a]] += nd
+            assigned[var_a] = 0u8
+            stack_has_pick[depth] = 0u8
+        }
+        let ci: u64 = stack_next[depth]
+        let ce: u64 = cand_end[var_a]
+        let picked: bool = false
+        while ci < ce {
+            let p: u64 = cand_pool[ci]
+            ci += 1u64
+            if pool_avail[p] >= nd {
+                pool_avail[p] -= nd
+                chosen[var_a] = p
+                assigned[var_a] = 1u8
+                stack_has_pick[depth] = 1u8
+                stack_next[depth] = ci
+                picked = true
+                break
+            }
+        }
+        if picked {
+            steps += 1u64
+            depth += 1u64
+            need_pick_var = true
+        } else {
+            stack_next[depth] = ce
+            if depth == 0u64 {
+                break
+            }
+            depth -= 1u64
+            need_pick_var = false
+        }
+    }
+
+    if !solved {
+        return false
+    }
+
+    let ma: u64 = 0u64
+    while ma < m {
+        let ri: u64 = amb_ri[ma]
+        let tid: u64 = target_slots[ri].to_u64()
+        let p: u64 = chosen[ma]
+        if !cs_pull_exact_into_target_capped(
+            s,
+            mut solve_work,
+            count,
+            tid,
+            pool_hash[p],
+            pool_meta[p],
+            amb_need[ma],
+            item_max_stacks,
+            mut inv,
+        ) {
+            return false
+        }
+        ma += 1u64
+    }
+
+    cs_copy_slots(solve_work.view_of(), mut trial)
+    let zf: u64 = 0u64
+    while zf < miss_flags.len() {
+        miss_flags[zf] = 0u8
+        zf += 1u64
+    }
+    true
+}
+
 priv fn cs_record_missing(
     ri: u64,
     mut first_missing: i32,
@@ -2115,12 +2428,45 @@ priv fn cs_try_fill_jei_batch_mask(
                 if !slot_ok {
                     cs_record_missing(ri, mut first_missing, mut miss_mask, mut miss_count, mut miss_flags)
                     if stop_on_first {
-                        return (first_missing, miss_mask, miss_count)
+                        break
                     }
                 }
             }
         }
         oi += 1u64
+    }
+    if miss_count > 0u8 {
+        let has_empty_real: bool = false
+        let ei: u64 = 0u64
+        while ei < order.len() {
+            let ri: u64 = order[ei]
+            let (rh, rc, _): (u64, i32, bool) = required[ri]
+            if rc > 0i32 && rh != 0u64 {
+                let tid: u64 = target_slots[ri].to_u64()
+                if s.defs[tid].kind != .GhostFilter && SlotStack.is_empty(base[tid]) {
+                    has_empty_real = true
+                    break
+                }
+            }
+            ei += 1u64
+        }
+        if has_empty_real
+            && cs_solve_jei_overlapping_tags(
+                s,
+                base,
+                count,
+                required,
+                target_slots,
+                order,
+                k_i64,
+                item_max_stacks,
+                mut trial,
+                mut miss_flags,
+                mut inv,
+            )
+        {
+            return (-1i32, 0u64, 0u8)
+        }
     }
     (first_missing, miss_mask, miss_count)
 }

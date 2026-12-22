@@ -16,7 +16,7 @@ priv fn v2t_budget_on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.WorldWrite } {
+priv fn v2t_budget_on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.WorldRead, marrow.WorldWrite } {
     on_client_tick_v2()
 }
 
@@ -7498,6 +7498,663 @@ test "ember_v2_pending_returns_survive_early_world_load_before_init" {
                 assert box_val.state.screen.pending_returns[0u64].owner_id == 2u64
                 assert box_val.state.screen.pending_returns[0u64].stack.count == 5i32
                 ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "ember_v2_forge_input_restricts_non_ore_items" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let pid: u32 = 3u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 2.0f64 })
+    let _: ai.EntityId = marrow.sim_add_player(sim, 4u32, 0i32, marrow.Vec3d { x: 3.0f64, y: 64.0f64, z: 2.0f64 })
+    let dirt_hash: u64 = content.id_hash("minecraft", "dirt")
+    let stone_hash: u64 = content.id_hash("minecraft", "stone")
+    let coal_hash: u64 = content.id_hash("minecraft", "coal")
+    let ore_hash: u64 = emberite_ore_id()
+    let ore_bits: u64 = emberite_ore_key().bits
+
+    let probe: storage.ContainerSession = new_forge_container_session(pid.to_u64(), 0i32, 2i32, 64i32, 2i32)
+    assert probe.defs[FORGE_GUI_SLOT_INPUT.to_u64()].allowed_tag_hash == ore_bits
+
+    // 1. Shift-clicking dirt from main storage skips input and fuel, moving dirt to hotbar without loss.
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+            key: resource.key_from_bits(dirt_hash)
+            amount: 5i64
+            aux_val: 0u64
+        })
+        assert marrow.WorldWrite.set_player_slot(pid, 10u16, marrow.StackHandle {
+            key: resource.key_from_bits(coal_hash)
+            amount: 3i64
+            aux_val: 0u64
+        })
+        assert marrow.WorldWrite.set_player_slot(pid, 11u16, marrow.StackHandle {
+            key: resource.key_from_bits(ore_hash)
+            amount: 4i64
+            aux_val: 0u64
+        })
+    }
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 2i32, 64i32, 2i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } { assert on_block_interact_v2() }
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_0", marrow.SlotAction.QuickMove)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        let _ = on_client_tick()
+        let _ = on_server_tick()
+        assert live_state_snapshot().forge_input_count == 0i64
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 9u16))
+        let hb0: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 0u16)
+        assert hb0.key.bits == dirt_hash && hb0.amount == 5i64
+    }
+
+    // 2. Manual PlaceAll of dirt into forge input is rejected; coal QuickMove goes to fuel; ore goes to input.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "ember.forge.slot_input", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        assert live_state_snapshot().forge_input_count == 0i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.last_click_status == .NoChange
+                assert box_val.state.screen.session.carried.item_hash == dirt_hash
+                assert box_val.state.screen.session.carried.count == 5i32
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_1", marrow.SlotAction.QuickMove)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_2", marrow.SlotAction.QuickMove)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        let _ = on_client_tick()
+        assert live_state_snapshot().forge_input_count == 4i64
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 10u16))
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 11u16))
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                let fs: storage.SlotStack = storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_FUEL)
+                assert fs.item_hash == coal_hash && fs.count == 3i32
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+
+    // 3. Full hotbar keeps dirt in main storage; automatic return on Escape/player switch never puts dirt into input.
+    v2t_tap_escape_hud(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let sl: u16 = 0u16
+        while sl < 36u16 {
+            let h: u64 = if sl == 9u16 { dirt_hash } else { stone_hash }
+            let amt: i64 = if sl == 9u16 { 6i64 } else { 64i64 }
+            assert marrow.WorldWrite.set_player_slot(pid, sl, marrow.StackHandle {
+                key: resource.key_from_bits(h)
+                amount: amt
+                aux_val: 0u64
+            })
+            sl += 1u16
+        }
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                resource.Inventory.set(mut box_val.state.forge.inv, SLOT_INPUT, resource.stack_empty())
+                assert storage.ContainerSession.set_slot(mut box_val.state.screen.session, FORGE_GUI_SLOT_INPUT, storage.SlotStack.empty())
+                assert storage.ContainerSession.set_slot(mut box_val.state.screen.session, FORGE_GUI_SLOT_FUEL, storage.SlotStack.empty())
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 2i32, 64i32, 2i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } { assert on_block_interact_v2() }
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_0", marrow.SlotAction.QuickMove)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        let _ = on_client_tick()
+        assert live_state_snapshot().forge_input_count == 0i64
+        let h9: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 9u16)
+        assert h9.key.bits == dirt_hash && h9.amount == 6i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.last_click_status == .NoChange
+                assert storage.ContainerSession.set_slot(
+                    mut box_val.state.screen.session,
+                    FORGE_GUI_SLOT_INV_START,
+                    storage.SlotStack.new(stone_hash, 64i32, 64i32, 0u32),
+                )
+                box_val.inv_sync.slot_snap[0u64] = storage.SlotStack.new(stone_hash, 64i32, 64i32, 0u32)
+                box_val.inv_sync.raw_snap[0u64] = marrow.StackHandle {
+                    key: resource.key_from_bits(stone_hash)
+                    amount: 64i64
+                    aux_val: 0u64
+                }
+                box_val.state.screen.session.carried = storage.SlotStack.new(dirt_hash, 2i32, 64i32, 0u32)
+                box_val.state.screen.carried_source_slot = FORGE_GUI_SLOT_INPUT.to_i32()
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    v2t_tap_escape_hud(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert live_state_snapshot().forge_input_count == 0i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert storage.SlotStack.is_empty(storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_INPUT))
+                assert box_val.state.screen.session.carried.item_hash == dirt_hash
+                assert box_val.state.screen.session.carried.count == 2i32
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(4u32, 0i32, 2i32, 64i32, 2i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        assert live_state_snapshot().forge_input_count == 0i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert storage.SlotStack.is_empty(storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_INPUT))
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    let dirt_drop_bits: u64 = resource.key_new(.Item, content.canonical_fold_id28(dirt_hash), 0u32).bits
+    assert v2t_count_dropped_item(sim, dirt_drop_bits) == 2i64
+}
+
+test "ember_v2_stale_player_slot_snapshot_rolls_back_and_refreshes" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let pid: u32 = 5u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let ore_hash: u64 = emberite_ore_id()
+    let ore_bits: u64 = emberite_ore_key().bits
+    let dirt_hash: u64 = content.id_hash("minecraft", "dirt")
+
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+            key: resource.key_from_bits(ore_hash)
+            amount: 8i64
+            aux_val: 0u64
+        })
+    }
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 0i32, 64i32, 0i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        // Another producer adds 2 ore to Minecraft slot 9 while the screen stays open (8 -> 10).
+        assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+            key: resource.key_from_bits(ore_hash)
+            amount: 10i64
+            aux_val: 0u64
+        })
+    }
+
+    // 1. Pick up the displayed 8 from screen slot 3 (inv_0), flush via client tick -> conflict rolls back and refreshes to 10.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_0", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        let _ = on_client_tick()
+        let h9: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 9u16)
+        assert h9.key.bits == ore_hash && h9.amount == 10i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.last_click_status == .NoChange
+                assert storage.SlotStack.is_empty(box_val.state.screen.session.carried)
+                let s3: storage.SlotStack = storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_INV_START)
+                assert s3.item_hash == ore_bits && s3.count == 10i32
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+
+    // 2. Same check on server tick (10 -> 12), then a fresh pickup of all 12 commits cleanly.
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+            key: resource.key_from_bits(ore_hash)
+            amount: 12i64
+            aux_val: 0u64
+        })
+    }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_0", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        let _ = on_server_tick()
+        let h9: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 9u16)
+        assert h9.key.bits == ore_hash && h9.amount == 12i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert storage.SlotStack.is_empty(box_val.state.screen.session.carried)
+                assert storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_INV_START).count == 12i32
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_0", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        let _ = on_client_tick()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 9u16))
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.session.carried.item_hash == ore_bits
+                assert box_val.state.screen.session.carried.count == 12i32
+                // 3. Credit-side conflict: place carried 12 ore into empty inv_1 (MC slot 10) after host puts 4 dirt there.
+                assert marrow.WorldWrite.set_player_slot(pid, 10u16, marrow.StackHandle {
+                    key: resource.key_from_bits(dirt_hash)
+                    amount: 4i64
+                    aux_val: 0u64
+                })
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_1", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        let _ = on_client_tick()
+        let h10: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 10u16)
+        assert h10.key.bits == dirt_hash && h10.amount == 4i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.session.carried.item_hash == ore_bits
+                assert box_val.state.screen.session.carried.count == 12i32
+                let s4: storage.SlotStack = storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_INV_START + 1u16)
+                assert s4.item_hash == dirt_hash && s4.count == 4i32
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "ember_v2_failed_compensation_retains_unpaid_credit_return" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let gate: std.sync.Shared<std.sync.Mutex<V2tCloseGate>> = std.sync.Shared.new_mutex<V2tCloseGate>(V2tCloseGate {
+        reject_close: false
+        close_calls: 0u64
+    })
+    defer {
+        std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| {
+            g.reject_set_player_slot = false
+            g.reject_set_slot_mask = 0u64
+            g.reject_set_after_calls = -1i32
+        })
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        std.sync.Shared.release_mutex(move gate)
+        marrow.sim_close(move sim)
+    }
+
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let ore_hash: u64 = emberite_ore_id()
+    let ore_bits: u64 = emberite_ore_key().bits
+    let coal_hash: u64 = content.id_hash("minecraft", "coal")
+
+    // Start with 5 ore in hotbar 0 (inv_27), 4 coal in hotbar 1 (inv_28), and 2 ore in forge input.
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(ore_hash)
+            amount: 5i64
+            aux_val: 0u64
+        })
+        assert marrow.WorldWrite.set_player_slot(pid, 1u16, marrow.StackHandle {
+            key: resource.key_from_bits(coal_hash)
+            amount: 4i64
+            aux_val: 0u64
+        })
+    }
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 0i32, 64i32, 0i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert EmberForge.insert_input(mut box_val.state.forge, emberite_ore_key(), 2i64) == 2i64
+                sync_forge_to_session(box_val.state.forge, mut box_val.state.screen.session)
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+
+    // Move 2 ore from forge input into hotbar 0 (5 -> 7) and reject the host credit to slot 0.
+    std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| {
+        g.reject_set_slot_mask = 1u64 << 0u32
+        g.reject_set_after_calls = -1i32
+        g.set_player_slot_calls = 0u64
+    })
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "ember.forge.slot_input", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+            let _ = on_client_tick()
+        }
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 5i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                let s30: storage.SlotStack = storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_INV_START + 27u16)
+                assert s30.item_hash == ore_bits && s30.count == 7i32
+                assert box_val.state.screen.session_returns.len() == 1u64
+                assert box_val.state.screen.session_returns[0u64].stack.count == 2i32
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+
+    // 1. Full debit of hotbar 0 (7 -> 0) + coal debit (4 -> 0); accept 1st debit, reject 2nd debit and compensation.
+    std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| {
+        g.reject_set_slot_mask = 0u64
+        g.reject_set_after_calls = 1i32
+        g.set_player_slot_calls = 0u64
+    })
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "ember.forge.slot_input", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_28", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "ember.forge.slot_fuel", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+            let _ = on_client_tick()
+        }
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 0u16))
+        assert marrow.WorldRead.player_slot_get(pid, 1u16).amount == 4i64
+        assert live_state_snapshot().forge_input_count == 0i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                let s30: storage.SlotStack = storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_INV_START + 27u16)
+                assert s30.item_hash == ore_bits && s30.count == 2i32
+                assert box_val.state.screen.session_returns.len() == 1u64
+                assert box_val.state.screen.session_returns[0u64].stack.item_hash == ore_bits
+                assert box_val.state.screen.session_returns[0u64].stack.count == 2i32
+                assert box_val.state.screen.pending_returns.len() == 1u64
+                assert box_val.state.screen.pending_returns[0u64].stack.item_hash == ore_bits
+                assert box_val.state.screen.pending_returns[0u64].stack.count == 5i32
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+
+    // Unblock writes and verify all 7 ore recover (2 credited to host hotbar 0 on Escape + 5 dropped on tick).
+    std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| {
+        g.reject_set_after_calls = -1i32
+    })
+    v2t_tap_escape_hud(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let _ = on_server_tick()
+        let h0: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 0u16)
+        assert h0.key.bits == ore_hash && h0.amount == 2i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.session_returns.len() == 0u64
+                assert box_val.state.screen.pending_returns.len() == 0u64
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    assert v2t_count_dropped_item(sim, ore_bits) == 5i64
+
+    // 2. Partial uncompensated debit with unpaid credit (host 5 + unpaid 2 = 7; pick up 4 -> host 3, session 5 with 2 unpaid, pending 2).
+    v2t_clear_dropped(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(ore_hash)
+            amount: 5i64
+            aux_val: 0u64
+        })
+    }
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 0i32, 64i32, 0i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert EmberForge.insert_input(mut box_val.state.forge, emberite_ore_key(), 2i64) == 2i64
+                sync_forge_to_session(box_val.state.forge, mut box_val.state.screen.session)
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| {
+        g.reject_set_slot_mask = 1u64 << 0u32
+        g.reject_set_after_calls = -1i32
+        g.set_player_slot_calls = 0u64
+    })
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "ember.forge.slot_input", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+            let _ = on_client_tick()
+        }
+    }
+    std.sync.Shared.with_mutex<V2tCloseGate, ()>(gate, |mut g: V2tCloseGate| {
+        g.reject_set_slot_mask = 0u64
+        g.reject_set_after_calls = 1i32
+        g.set_player_slot_calls = 0u64
+    })
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PickupHalf)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "ember.forge.slot_input", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_28", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "ember.forge.slot_fuel", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        provide { marrow.WorldWrite = V2tGatedCloseWorldWrite(sim, gate) } {
+            let _ = on_client_tick()
+        }
+        assert marrow.WorldRead.player_slot_get(pid, 0u16).amount == 3i64
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                let s30: storage.SlotStack = storage.ContainerSession.get_slot(box_val.state.screen.session, FORGE_GUI_SLOT_INV_START + 27u16)
+                assert s30.item_hash == ore_bits && s30.count == 5i32
+                assert box_val.state.screen.session_returns.len() == 1u64
+                assert box_val.state.screen.session_returns[0u64].stack.count == 2i32
+                assert box_val.state.screen.pending_returns.len() == 1u64
+                assert box_val.state.screen.pending_returns[0u64].stack.count == 2i32
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "ember_v2_same_world_reload_preserves_flushed_debit_before_save" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let sgate: std.sync.Shared<std.sync.Mutex<V2tSaveGate>> = std.sync.Shared.new_mutex<V2tSaveGate>(V2tSaveGate {
+        reject_save: false
+        save_calls: 0u64
+    })
+    defer {
+        std.sync.Shared.with_mutex<V2tSaveGate, ()>(sgate, |mut g: V2tSaveGate| { g.reject_save = false })
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        std.sync.Shared.release_mutex(move sgate)
+        marrow.sim_close(move sim)
+    }
+
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 8.0f64 })
+    let ore_hash: u64 = emberite_ore_id()
+    let ore_bits: u64 = emberite_ore_key().bits
+    let wh: [u8; 32] = std.hash.blake3("/worlds/reload_debit_a")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert("world_dir", "/worlds/reload_debit_a")
+    })
+
+    // 1. Known world hash, no saved returns. Pick up 8 ore, then call on_world_load before any tick.
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert on_world_load()
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(ore_hash)
+            amount: 8i64
+            aux_val: 0u64
+        })
+    }
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 4i32, 64i32, 8i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } { assert on_block_interact_v2() }
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        assert on_world_load()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 0u16))
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 1u64
+                assert box_val.state.screen.pending_returns[0u64].stack.item_hash == ore_bits
+                assert box_val.state.screen.pending_returns[0u64].stack.count == 8i32
+                assert !box_val.pending_returns_sync_needed
+                assert !box_val.pending_save_failed
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        match ehk_read_pending_returns_blob(.Some(wh)) {
+            .Matching { entries, .. } => {
+                assert entries.len() == 1u64
+                assert entries[0u64].stack.item_hash == ore_bits
+                assert entries[0u64].stack.count == 8i32
+            }
+            _ => assert false,
+        }
+        // Clear pending returns before the second subcase.
+        let _ = on_server_tick()
+    }
+    assert v2t_count_dropped_item(sim, ore_bits) == 8i64
+
+    // 2. Same scenario while save_blob initially rejects: retains 8 ore and retries persistence on next reload.
+    v2t_clear_dropped(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(ore_hash)
+            amount: 8i64
+            aux_val: 0u64
+        })
+    }
+    marrow.sim_set_event_context(sim, v2t_forge_interact_event(pid, 0i32, 4i32, 64i32, 8i32))
+    marrow.sim_set_gui_screen(sim, true, EMBER_FORGE_SCREEN_ID.to_u32())
+    provide { marrow.SimHostV2(sim) } { assert on_block_interact_v2() }
+    std.sync.Shared.with_mutex<V2tSaveGate, ()>(sgate, |mut g: V2tSaveGate| { g.reject_save = true })
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        provide { marrow.Save = V2tGatedSave(sim, sgate) } {
+            assert on_world_load()
+        }
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 1u64
+                assert box_val.state.screen.pending_returns[0u64].stack.count == 8i32
+                assert box_val.pending_save_failed
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+    }
+    std.sync.Shared.with_mutex<V2tSaveGate, ()>(sgate, |mut g: V2tSaveGate| { g.reject_save = false })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_world_load()
+        match ehk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let box_val: EmberLiveBox = move slot
+                assert box_val.state.screen.pending_returns.len() == 1u64
+                assert box_val.state.screen.pending_returns[0u64].stack.count == 8i32
+                assert !box_val.pending_save_failed
+                ehk_release_live_box(handle, persisted, move box_val)
+            }
+            _ => assert false,
+        }
+        match ehk_read_pending_returns_blob(.Some(wh)) {
+            .Matching { entries, .. } => {
+                assert entries.len() == 1u64 && entries[0u64].stack.count == 8i32
             }
             _ => assert false,
         }
