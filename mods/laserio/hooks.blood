@@ -143,6 +143,8 @@ priv const LHK_PENDING_UNENCODED_DROPS_MAX: u64 = 4096u64
 priv const LHK_MTLV_TAG_PENDING_UNENCODED_DROP: u16 = 16u16
 priv const LHK_MTLV_TAG_PENDING_UNENCODED_FILTER: u16 = 17u16
 priv const LHK_MTLV_TAG_OVERFLOW_MANIFEST: u16 = 18u16
+priv const LHK_MTLV_TAG_PENDING_CURSOR_DROP: u16 = 19u16
+priv const LHK_PENDING_CURSOR_DROPS_MAX: u64 = LHK_PENDING_DROPS_MAX
 priv const LHK_PUDROP_DIM: u16 = 1u16
 priv const LHK_PUDROP_X: u16 = 2u16
 priv const LHK_PUDROP_Y: u16 = 3u16
@@ -178,10 +180,18 @@ priv const LHK_BMOD_BLOB_MAX_BYTES: u64 = marrow.BMOD_MAX_RESP_BYTES - 12u64
 priv const LHK_MANIFEST_MAX_RESERVE_BYTES: u64 = 65_536u64
 priv const LHK_OVERFLOW_NODE_RESERVE_BYTES: u64 = 256u64
 priv const LHK_OVERFLOW_FILTER_RESERVE_BYTES: u64 = 512u64
+priv const LHK_MIN_UNIT_BATCH_BYTES: u64 = 73u64 + LHK_PUDROP_PACKED_REC_BYTES
 priv const LHK_CHAIN_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 priv const LHK_DROP_SPAWNED: u8 = 0u8
 priv const LHK_DROP_QUEUED: u8 = 1u8
 priv const LHK_DROP_OVERFLOW: u8 = 2u8
+
+@derive(Copy, Eq)
+priv enum LhkShardBuildStatus {
+    Ok,
+    ShardLimit,
+    Failed,
+}
 
 @derive(Copy, Eq)
 priv struct LhkOverflowShardMeta {
@@ -546,14 +556,18 @@ pub struct LaserLiveState {
     priv port_sync_state_calls: u64,
     priv close_screen_calls: u64,
     priv pending_drops: Vec<LhkPendingDrop>,
+    priv pending_cursor_drops: Vec<LhkPendingDrop>,
     priv pending_unencoded_drops: Vec<LhkPendingUnencodedDrop>,
     priv overflow_shards: Vec<LhkOverflowShardMeta>,
     priv overflow_tail: Vec<LhkPendingUnencodedDrop>,
     priv overflow_tail_est_bytes: u64,
     priv committed_save_gen: u64,
+    priv committed_shard_count: u64,
     priv next_save_gen: u64,
     priv bank_high_water: [u64; 3],
     priv needs_bank_probe_clean: bool,
+    priv bank_clear_retry_pending: bool,
+    priv max_primary_blob_bytes: u64,
     priv max_deferred_batches: u64,
     priv max_deferred_stored_bytes: u64,
     priv max_inline_unencoded_bytes: u64,
@@ -652,14 +666,18 @@ pub fn LaserLiveState.new() -> LaserLiveState {
         port_sync_state_calls: 0u64,
         close_screen_calls: 0u64,
         pending_drops: Vec.new<LhkPendingDrop>(),
+        pending_cursor_drops: Vec.new<LhkPendingDrop>(),
         pending_unencoded_drops: Vec.new<LhkPendingUnencodedDrop>(),
         overflow_shards: Vec.new<LhkOverflowShardMeta>(),
         overflow_tail: Vec.new<LhkPendingUnencodedDrop>(),
         overflow_tail_est_bytes: 0u64,
         committed_save_gen: 0u64,
+        committed_shard_count: 0u64,
         next_save_gen: 1u64,
         bank_high_water: [0u64; 3],
         needs_bank_probe_clean: false,
+        bank_clear_retry_pending: false,
+        max_primary_blob_bytes: LHK_BMOD_BLOB_MAX_BYTES,
         max_deferred_batches: LHK_TOTAL_DEFERRED_BATCH_CAP,
         max_deferred_stored_bytes: LHK_SAVE_MAX_TOTAL_STORED_BYTES,
         max_inline_unencoded_bytes: LHK_INLINE_UNENCODED_DEFAULT_MAX_BYTES,
@@ -2350,17 +2368,59 @@ priv fn lhk_flush_held_edit_to_player(mut st: LaserLiveState) needs { marrow.Wor
     st.held_edit_dirty = false
 }
 
-priv fn lhk_close_screen_live(mut st: LaserLiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+priv fn lhk_carried_overflow_drop_slots(st: LaserLiveState) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let carried: storage.SlotStack = if st.active_session is .Some(s_ref) {
+        s_ref.carried
+    } else {
+        storage.SlotStack.empty()
+    }
+    if storage.SlotStack.is_empty(carried) {
+        return 0u64
+    }
+    let sh: marrow.StackHandle = laserio_slot_to_stack_handle(carried)
+    if marrow.stack_handle_is_empty(sh) || sh.amount <= 0i64 {
+        return 0u64
+    }
+    let rem: i64 = sh.amount
+    if lhk_resolve_player_id(st.active_player_id) is .Some(pid) {
+        let slot: u16 = 0u16
+        while slot < LASERIO_PLAYER_INV_SLOTS && rem > 0i64 {
+            let tr: marrow.TransferResult = laserio_player_inv_transfer(pid, slot, sh.key, rem, true)
+            rem -= tr.moved
+            slot += 1u16
+        }
+    }
+    if rem > 0i64 { 1u64 } else { 0u64 }
+}
+
+priv fn lhk_close_screen_live_inner(
+    mut st: LaserLiveState,
+    allow_defer: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if st.active_screen_kind == LIVE_SCREEN_NONE {
-        return
+        return true
     }
     lhk_sync_active_session_to_world(mut st)
-    lhk_return_carried_on_close(mut st)
+    if !allow_defer && lhk_carried_overflow_drop_slots(st) > lhk_pending_drops_headroom(st) {
+        return false
+    }
+    if !lhk_return_carried_on_close(mut st, allow_defer) {
+        return false
+    }
     lhk_flush_held_edit_to_player(mut st)
     lhk_flush_holder_to_player(mut st)
     lhk_close_screen(mut st)
     let _: bool = marrow.WorldWrite.close_screen()
     st.close_screen_calls += 1u64
+    true
+}
+
+priv fn lhk_try_close_screen_live(mut st: LaserLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    lhk_close_screen_live_inner(mut st, false)
+}
+
+priv fn lhk_close_screen_live(mut st: LaserLiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let _: bool = lhk_close_screen_live_inner(mut st, true)
 }
 
 priv fn lhk_request_jei_category(category_hash: u64) needs { marrow.Save } {
@@ -3767,14 +3827,112 @@ priv fn lhk_total_pending_unencoded_batches(st: LaserLiveState) -> u64 {
         + st.overflow_tail.len()
 }
 
+priv fn lhk_validate_pending_drop_meta_refs(
+    drops: [LhkPendingDrop],
+    table: component.ComponentInternTable,
+    available_ids: [u32],
+) -> bool {
+    let di: u64 = 0u64
+    while di < drops.len() {
+        let rk: resource.ResourceKey = drops[di].stack.key
+        if !resource.key_is_empty(rk) {
+            let mid: u32 = resource_key_meta_id(rk)
+            if mid != component.META_ID_EMPTY {
+                let required: bool = component.ComponentInternTable.contains(table, mid)
+                    || lhk_is_laserio_meta_item(rk)
+                if required && !lhk_sorted_contains_u32(available_ids, mid) {
+                    return false
+                }
+            }
+        }
+        di += 1u64
+    }
+    true
+}
+
+priv fn lhk_encode_pending_cursor_drops_mtlv(drops: [LhkPendingDrop]) -> Option<Vec<u8>> {
+    if drops.len() == 0u64 {
+        return .Some(Vec.new<u8>())
+    }
+    if drops.len() > LHK_PENDING_CURSOR_DROPS_MAX {
+        return .None
+    }
+    let sw: save.SaveWriter = save.SaveWriter.with_capacity(LASER_MTLV_SCHEMA_VER, 16u64 + drops.len() * 80u64)
+    let di: u64 = 0u64
+    while di < drops.len() {
+        let d: LhkPendingDrop = drops[di]
+        if resource.key_is_valid(d.stack.key)
+            && d.stack.amount >= 1i64
+            && std.f64.is_finite(d.x)
+            && std.f64.is_finite(d.y)
+            && std.f64.is_finite(d.z)
+        {
+            sw.begin_nested(LHK_MTLV_TAG_PENDING_CURSOR_DROP)
+            sw.put_i64(MTLV_PDROP_DIM, d.dim.to_i64())
+            sw.put_f64(MTLV_PDROP_X, d.x)
+            sw.put_f64(MTLV_PDROP_Y, d.y)
+            sw.put_f64(MTLV_PDROP_Z, d.z)
+            sw.put_u64(MTLV_PDROP_KEY, d.stack.key.bits)
+            sw.put_i64(MTLV_PDROP_AMOUNT, d.stack.amount)
+            sw.end_nested()
+        }
+        di += 1u64
+    }
+    sw.try_finish()
+}
+
+priv fn lhk_decode_pending_cursor_drops_mtlv(raw: [u8]) -> Option<Vec<LhkPendingDrop>> {
+    if raw.len() > LASER_SAVE_MAX_BYTES.to_u64() {
+        return .None
+    }
+    let .Some(r0) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let r: save.SaveReader = r0
+    let out: Vec<LhkPendingDrop> = Vec.new<LhkPendingDrop>()
+    while r.next_field() is .Some(f) {
+        if f.tag == LHK_MTLV_TAG_PENDING_CURSOR_DROP {
+            if out.len() >= LHK_PENDING_CURSOR_DROPS_MAX {
+                return .None
+            }
+            let .Some(dr0) = r.read_nested(f) else {
+                return .None
+            }
+            let dr: save.SaveReader = dr0
+            let .Some(pd) = mtlv_decode_pending_drop(mut dr) else {
+                return .None
+            }
+            out.push(pd)
+        } else {
+            r.skip_field(f)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn lhk_estimate_filter_payload_bytes(fdef: FilterDef) -> u64 {
+    let est: u64 = 420u64 + fdef.tags.len() * 4u64
+    let pi: u64 = 0u64
+    while pi < fdef.nbt_preds.len() {
+        est += 32u64 + fdef.nbt_preds[pi].val_str.len()
+        let si: u64 = 0u64
+        while si < fdef.nbt_preds[pi].segments.len() {
+            est += 2u64 + fdef.nbt_preds[pi].segments[si].len()
+            si += 1u64
+        }
+        pi += 1u64
+    }
+    est
+}
+
 priv fn lhk_estimate_unencoded_drop_bytes(entry: LhkPendingUnencodedDrop) -> u64 {
-    let est: u64 = 64u64
+    let est: u64 = 73u64
     let ci: u64 = 0u64
     while ci < entry.cards.len() {
         est += LHK_PUDROP_PACKED_REC_BYTES
         if entry.cards[ci].filter is .Some(fdef) {
             if fdef.kind != FILTER_NONE {
-                est += 420u64 + fdef.tags.len() * 4u64 + fdef.nbt_preds.len() * 32u64
+                est += lhk_estimate_filter_payload_bytes(fdef)
             }
         }
         ci += 1u64
@@ -3859,6 +4017,114 @@ priv fn lhk_count_nodes_with_contents(w: LaserWorld) -> u64 {
     count
 }
 
+priv fn lhk_effective_spill_batch_cap(st: LaserLiveState) -> u64 {
+    if st.max_overflow_spill_batch == 0u64 {
+        1u64
+    } else if st.max_overflow_spill_batch > LHK_PENDING_UNENCODED_DROPS_MAX {
+        LHK_PENDING_UNENCODED_DROPS_MAX
+    } else {
+        st.max_overflow_spill_batch
+    }
+}
+
+priv fn lhk_effective_shard_body_cap(st: LaserLiveState) -> u64 {
+    let frame_cap: u64 = if st.max_overflow_shard_raw_bytes < save.TLV_MIN_BYTES + 128u64 {
+        save.TLV_MIN_BYTES + 128u64
+    } else if st.max_overflow_shard_raw_bytes > LHK_BMOD_BLOB_MAX_BYTES - 512u64 {
+        LHK_BMOD_BLOB_MAX_BYTES - 512u64
+    } else {
+        st.max_overflow_shard_raw_bytes
+    }
+    frame_cap - save.TLV_MIN_BYTES
+}
+
+// Conservative sequential FIFO packing lower bound on writable batch slots and raw body bytes
+// across overflow_shards and overflow_tail within LHK_OVERFLOW_MAX_SHARDS.
+priv fn lhk_overflow_tail_capacity(st: LaserLiveState, unit_bytes_raw: u64) -> (u64, u64) {
+    let spill_cap: u64 = lhk_effective_spill_batch_cap(st)
+    let body_cap: u64 = lhk_effective_shard_body_cap(st)
+    let base_unit: u64 = if unit_bytes_raw == 0u64 { LHK_MIN_UNIT_BATCH_BYTES } else { unit_bytes_raw }
+    let unit_bytes: u64 = if base_unit < body_cap { base_unit } else { body_cap }
+    let packed: u64 = 0u64
+    let cur_b: u64 = 0u64
+    let cur_bytes: u64 = 0u64
+    let si: u64 = 0u64
+    while si < st.overflow_shards.len() {
+        let bc: u64 = st.overflow_shards[si].batch_count.to_u64()
+        let rl: u64 = st.overflow_shards[si].raw_len.to_u64()
+        let body: u64 = if rl > save.TLV_MIN_BYTES { rl - save.TLV_MIN_BYTES } else { 0u64 }
+        if packed > 0u64
+            && cur_b <= spill_cap
+            && bc <= spill_cap - cur_b
+            && cur_bytes <= body_cap
+            && body <= body_cap - cur_bytes
+        {
+            cur_b += bc
+            cur_bytes += body
+        } else {
+            let need_s: u64 = if body > body_cap {
+                (body - 1u64) / body_cap + 1u64
+            } else if bc > spill_cap {
+                (bc - 1u64) / spill_cap + 1u64
+            } else {
+                1u64
+            }
+            if need_s > LHK_OVERFLOW_MAX_SHARDS || packed > LHK_OVERFLOW_MAX_SHARDS - need_s {
+                return (0u64, 0u64)
+            }
+            packed += need_s
+            if need_s > 1u64 {
+                cur_b = spill_cap
+                cur_bytes = body_cap
+            } else {
+                cur_b = bc
+                cur_bytes = body
+            }
+        }
+        si += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < st.overflow_tail.len() {
+        let tbytes: u64 = lhk_estimate_unencoded_drop_bytes(st.overflow_tail[ti])
+        if packed > 0u64
+            && cur_b < spill_cap
+            && cur_bytes <= body_cap
+            && tbytes <= body_cap - cur_bytes
+        {
+            cur_b += 1u64
+            cur_bytes += tbytes
+        } else {
+            let need_s: u64 = if tbytes > body_cap {
+                (tbytes - 1u64) / body_cap + 1u64
+            } else {
+                1u64
+            }
+            if need_s > LHK_OVERFLOW_MAX_SHARDS || packed > LHK_OVERFLOW_MAX_SHARDS - need_s {
+                return (0u64, 0u64)
+            }
+            packed += need_s
+            if need_s > 1u64 {
+                cur_b = spill_cap
+                cur_bytes = body_cap
+            } else {
+                cur_b = 1u64
+                cur_bytes = tbytes
+            }
+        }
+        ti += 1u64
+    }
+    let rem_b_last: u64 = if packed > 0u64 && cur_b < spill_cap { spill_cap - cur_b } else { 0u64 }
+    let rem_bytes_last: u64 = if packed > 0u64 && cur_bytes < body_cap { body_cap - cur_bytes } else { 0u64 }
+    let last_by_bytes: u64 = rem_bytes_last / unit_bytes
+    let cap_last: u64 = if rem_b_last < last_by_bytes { rem_b_last } else { last_by_bytes }
+    let free_shards: u64 = LHK_OVERFLOW_MAX_SHARDS - packed
+    let empty_by_bytes: u64 = body_cap / unit_bytes
+    let per_empty: u64 = if spill_cap < empty_by_bytes { spill_cap } else { empty_by_bytes }
+    let cap_free: u64 = free_shards * per_empty
+    let rem_raw: u64 = free_shards * body_cap + rem_bytes_last
+    (cap_last + cap_free, rem_raw)
+}
+
 priv fn lhk_can_reserve_deferred_content(st: LaserLiveState, nid: u32, extra_bytes: u64) -> bool {
     let stored: u64 = lhk_overflow_shard_stored_bytes(st.overflow_shards.view_of())
     if stored > st.max_deferred_stored_bytes || extra_bytes > st.max_deferred_stored_bytes - stored {
@@ -3867,19 +4133,29 @@ priv fn lhk_can_reserve_deferred_content(st: LaserLiveState, nid: u32, extra_byt
     if st.overflow_tail_est_bytes > st.max_deferred_stored_bytes - stored - extra_bytes {
         return false
     }
+    let to_overflow: bool = st.overflow_shards.len() > 0u64 || st.overflow_tail.len() > 0u64
+    let (tail_batch_cap, tail_rem_raw): (u64, u64) = lhk_overflow_tail_capacity(st, LHK_OVERFLOW_NODE_RESERVE_BYTES)
     if nid != NODE_NONE && lhk_node_has_contents(st.world, nid) {
+        if to_overflow && extra_bytes > tail_rem_raw {
+            return false
+        }
         return true
-    }
-    if st.overflow_shards.len() >= LHK_OVERFLOW_MAX_SHARDS
-        && st.pending_unencoded_drops.len() >= LHK_PENDING_UNENCODED_DROPS_MAX
-    {
-        return false
     }
     let used_deferred: u64 = lhk_total_pending_unencoded_batches(st)
     if used_deferred >= st.max_deferred_batches {
         return false
     }
-    let rem: u64 = st.max_deferred_batches - used_deferred
+    if to_overflow && extra_bytes > tail_rem_raw {
+        return false
+    }
+    let rem_total: u64 = st.max_deferred_batches - used_deferred
+    let active_rem: u64 = if !to_overflow && st.pending_unencoded_drops.len() < LHK_PENDING_UNENCODED_DROPS_MAX {
+        LHK_PENDING_UNENCODED_DROPS_MAX - st.pending_unencoded_drops.len()
+    } else {
+        0u64
+    }
+    let slot_rem: u64 = active_rem + tail_batch_cap
+    let rem: u64 = if rem_total < slot_rem { rem_total } else { slot_rem }
     let alive_nodes: u64 = LaserWorld.node_count(st.world).to_u64()
     if alive_nodes < rem {
         return true
@@ -4998,29 +5274,124 @@ priv fn lhk_load_blob_checked(key: u64, max_bytes: u64) -> Option<Vec<u8>> needs
     .Some(move buf)
 }
 
+priv fn lhk_stage_slot_in_use(shards: [LhkOverflowShardMeta], slot: u64) -> bool {
+    let i: u64 = 0u64
+    while i < shards.len() {
+        if shards[i].bank.to_u64() == LHK_OVERFLOW_STAGE_BANK && shards[i].shard_idx.to_u64() == slot {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn lhk_clear_overflow_bank_range(
     bank: u64,
     start_idx: u64,
     high_water: u64,
     probe_tail: bool,
-) needs { LhkBlobStore } {
+) -> (u64, bool) needs { LhkBlobStore } {
     let empty: [u8; 0] = []
+    let next_hw: u64 = start_idx
+    let had_fail: bool = false
     let idx: u64 = start_idx
     let limit: u64 = if high_water < LHK_OVERFLOW_MAX_SHARDS { high_water } else { LHK_OVERFLOW_MAX_SHARDS }
     while idx < limit {
-        let _: bool = LhkBlobStore.save_blob(lhk_overflow_bank_key(bank, idx), empty)
+        let k: u64 = lhk_overflow_bank_key(bank, idx)
+        if !LhkBlobStore.save_blob(k, empty) {
+            had_fail = true
+            next_hw = idx + 1u64
+        }
         idx += 1u64
     }
     if probe_tail {
         while idx < LHK_OVERFLOW_MAX_SHARDS {
             let k: u64 = lhk_overflow_bank_key(bank, idx)
             let n: i64 = LhkBlobStore.load_blob(k, mut empty)
-            if n <= 0i64 {
-                break
+            if n == 0i64 || n == -1i64 {
+                idx += 1u64
+                continue
             }
-            let _: bool = LhkBlobStore.save_blob(k, empty)
+            if !LhkBlobStore.save_blob(k, empty) {
+                had_fail = true
+                next_hw = idx + 1u64
+            }
             idx += 1u64
         }
+    }
+    (next_hw, had_fail)
+}
+
+priv fn lhk_clear_stage_bank_unused(
+    shards: [LhkOverflowShardMeta],
+    high_water: u64,
+    probe_tail: bool,
+) -> (u64, bool) needs { LhkBlobStore } {
+    let empty: [u8; 0] = []
+    let next_hw: u64 = 0u64
+    let had_fail: bool = false
+    let idx: u64 = 0u64
+    let limit: u64 = if high_water < LHK_OVERFLOW_MAX_SHARDS { high_water } else { LHK_OVERFLOW_MAX_SHARDS }
+    while idx < limit {
+        if lhk_stage_slot_in_use(shards, idx) {
+            next_hw = idx + 1u64
+        } else {
+            let k: u64 = lhk_overflow_bank_key(LHK_OVERFLOW_STAGE_BANK, idx)
+            if !LhkBlobStore.save_blob(k, empty) {
+                had_fail = true
+                next_hw = idx + 1u64
+            }
+        }
+        idx += 1u64
+    }
+    if probe_tail {
+        while idx < LHK_OVERFLOW_MAX_SHARDS {
+            if lhk_stage_slot_in_use(shards, idx) {
+                next_hw = idx + 1u64
+                idx += 1u64
+                continue
+            }
+            let k: u64 = lhk_overflow_bank_key(LHK_OVERFLOW_STAGE_BANK, idx)
+            let n: i64 = LhkBlobStore.load_blob(k, mut empty)
+            if n == 0i64 || n == -1i64 {
+                idx += 1u64
+                continue
+            }
+            if !LhkBlobStore.save_blob(k, empty) {
+                had_fail = true
+                next_hw = idx + 1u64
+            }
+            idx += 1u64
+        }
+    }
+    (next_hw, had_fail)
+}
+
+priv fn lhk_rollback_target_bank(
+    mut st: LaserLiveState,
+    target_bank: u64,
+    written_hw: u64,
+    probe_next_slot: bool,
+) needs { LhkBlobStore } {
+    let prev_hw: u64 = st.bank_high_water[target_bank]
+    let span: u64 = if written_hw > prev_hw { written_hw } else { prev_hw }
+    let (rem_hw, had_fail): (u64, bool) = lhk_clear_overflow_bank_range(target_bank, 0u64, span, false)
+    if probe_next_slot && written_hw < LHK_OVERFLOW_MAX_SHARDS {
+        let empty: [u8; 0] = []
+        let k: u64 = lhk_overflow_bank_key(target_bank, written_hw)
+        let n: i64 = LhkBlobStore.load_blob(k, mut empty)
+        if n != 0i64 && n != -1i64 {
+            if !LhkBlobStore.save_blob(k, empty) {
+                had_fail = true
+                if written_hw + 1u64 > rem_hw {
+                    rem_hw = written_hw + 1u64
+                }
+            }
+        }
+    }
+    st.bank_high_water[target_bank] = rem_hw
+    if had_fail {
+        st.bank_clear_retry_pending = true
     }
 }
 
@@ -5028,16 +5399,62 @@ priv fn lhk_cleanup_banks_after_commit(
     mut st: LaserLiveState,
     target_bank: u64,
     keep_count: u64,
+    target_written_hw: u64,
 ) needs { LhkBlobStore } {
     let old_bank: u64 = 1u64 - target_bank
     let probe: bool = st.needs_bank_probe_clean
-    lhk_clear_overflow_bank_range(old_bank, 0u64, st.bank_high_water[old_bank], probe)
-    lhk_clear_overflow_bank_range(target_bank, keep_count, st.bank_high_water[target_bank], probe)
-    lhk_clear_overflow_bank_range(LHK_OVERFLOW_STAGE_BANK, 0u64, st.bank_high_water[LHK_OVERFLOW_STAGE_BANK], probe)
-    st.bank_high_water[target_bank] = keep_count
-    st.bank_high_water[old_bank] = 0u64
-    st.bank_high_water[LHK_OVERFLOW_STAGE_BANK] = 0u64
-    st.needs_bank_probe_clean = false
+    let tgt_prev: u64 = if target_written_hw > st.bank_high_water[target_bank] {
+        target_written_hw
+    } else {
+        st.bank_high_water[target_bank]
+    }
+    let (old_hw, old_fail): (u64, bool) = lhk_clear_overflow_bank_range(old_bank, 0u64, st.bank_high_water[old_bank], probe)
+    let (tgt_hw, tgt_fail): (u64, bool) = lhk_clear_overflow_bank_range(target_bank, keep_count, tgt_prev, probe)
+    let (stg_hw, stg_fail): (u64, bool) = lhk_clear_overflow_bank_range(LHK_OVERFLOW_STAGE_BANK, 0u64, st.bank_high_water[LHK_OVERFLOW_STAGE_BANK], probe)
+    st.bank_high_water[old_bank] = old_hw
+    st.bank_high_water[target_bank] = tgt_hw
+    st.bank_high_water[LHK_OVERFLOW_STAGE_BANK] = stg_hw
+    let any_fail: bool = old_fail || tgt_fail || stg_fail
+    st.bank_clear_retry_pending = any_fail
+    st.needs_bank_probe_clean = probe && any_fail
+}
+
+priv fn lhk_retry_pending_bank_clears(mut st: LaserLiveState) needs { LhkBlobStore } {
+    if st.load_failed || !st.bank_clear_retry_pending {
+        return
+    }
+    let probe: bool = st.needs_bank_probe_clean
+    let any_fail: bool = false
+    if st.committed_save_gen > 0u64 && st.committed_shard_count > 0u64 {
+        let cbank: u64 = lhk_overflow_gen_bank(st.committed_save_gen)
+        let obank: u64 = 1u64 - cbank
+        let (ohw, ofail): (u64, bool) = lhk_clear_overflow_bank_range(obank, 0u64, st.bank_high_water[obank], probe)
+        let (chw, cfail): (u64, bool) = lhk_clear_overflow_bank_range(cbank, st.committed_shard_count, st.bank_high_water[cbank], probe)
+        st.bank_high_water[obank] = ohw
+        st.bank_high_water[cbank] = chw
+        if ofail || cfail {
+            any_fail = true
+        }
+    } else {
+        let (hw0, f0): (u64, bool) = lhk_clear_overflow_bank_range(0u64, 0u64, st.bank_high_water[0u64], probe)
+        let (hw1, f1): (u64, bool) = lhk_clear_overflow_bank_range(1u64, 0u64, st.bank_high_water[1u64], probe)
+        st.bank_high_water[0u64] = hw0
+        st.bank_high_water[1u64] = hw1
+        if f0 || f1 {
+            any_fail = true
+        }
+    }
+    let (shw, sfail): (u64, bool) = lhk_clear_stage_bank_unused(
+        st.overflow_shards.view_of(),
+        st.bank_high_water[LHK_OVERFLOW_STAGE_BANK],
+        probe,
+    )
+    st.bank_high_water[LHK_OVERFLOW_STAGE_BANK] = shw
+    if sfail {
+        any_fail = true
+    }
+    st.bank_clear_retry_pending = any_fail
+    st.needs_bank_probe_clean = probe && any_fail
 }
 
 priv fn lhk_parse_overflow_shard_header(
@@ -5207,6 +5624,23 @@ priv fn lhk_clone_card_item_data(src: CardItemData) -> CardItemData {
     CardItemData { card: src.card, filter: move flt }
 }
 
+priv fn lhk_clone_unencoded_drop(src: LhkPendingUnencodedDrop) -> LhkPendingUnencodedDrop {
+    let cards: Vec<CardItemData> = Vec.with_capacity<CardItemData>(src.cards.len())
+    let ci: u64 = 0u64
+    while ci < src.cards.len() {
+        cards.push(lhk_clone_card_item_data(src.cards[ci]))
+        ci += 1u64
+    }
+    LhkPendingUnencodedDrop {
+        dim: src.dim,
+        x: src.x,
+        y: src.y,
+        z: src.z,
+        cards: move cards,
+        face_overclockers: src.face_overclockers,
+    }
+}
+
 priv fn lhk_write_single_overflow_shard(
     chunk: LhkEncodedUnencodedChunk,
     new_gen: u64,
@@ -5242,14 +5676,14 @@ priv fn lhk_write_single_overflow_shard(
     })
 }
 
-priv fn lhk_split_and_write_oversized_batch(
+priv fn lhk_split_and_write_oversized_batch_status(
     entry: LhkPendingUnencodedDrop,
     new_gen: u64,
     shard_raw_cap: u64,
     max_stored: u64,
     mut used_stored: u64,
     mut out_shards: Vec<LhkOverflowShardMeta>,
-) -> bool needs { LhkBlobStore } {
+) -> LhkShardBuildStatus needs { LhkBlobStore } {
     let cpos: u64 = 0u64
     let clen: u64 = entry.cards.len()
     let has_oc: bool = lhk_unencoded_has_face_oc(entry.face_overclockers)
@@ -5257,7 +5691,7 @@ priv fn lhk_split_and_write_oversized_batch(
     let single: Vec<LhkPendingUnencodedDrop> = Vec.new<LhkPendingUnencodedDrop>()
     while cpos < clen || oc_pending {
         if out_shards.len() >= LHK_OVERFLOW_MAX_SHARDS {
-            return false
+            return LhkShardBuildStatus.ShardLimit
         }
         let sub_cards: Vec<CardItemData> = Vec.new<CardItemData>()
         let take_end: u64 = cpos
@@ -5290,7 +5724,7 @@ priv fn lhk_split_and_write_oversized_batch(
         }
         let include_oc: bool = oc_pending && take_end == clen
         if sub_cards.len() == 0u64 && !include_oc {
-            return false
+            return LhkShardBuildStatus.Failed
         }
         single.clear()
         single.push(LhkPendingUnencodedDrop {
@@ -5302,14 +5736,14 @@ priv fn lhk_split_and_write_oversized_batch(
             face_overclockers: if include_oc { entry.face_overclockers } else { [0u8; 6] },
         })
         let .Some(ch) = lhk_encode_unencoded_chunk(single.view_of(), 0u64, 1u64, shard_raw_cap) else {
-            return false
+            return LhkShardBuildStatus.Failed
         }
         if ch.taken != 1u64 || ch.non_empty != 1u64 {
-            return false
+            return LhkShardBuildStatus.Failed
         }
         let sidx: u64 = out_shards.len()
         let .Some(meta) = lhk_write_single_overflow_shard(ch, new_gen, sidx, max_stored, used_stored) else {
-            return false
+            return LhkShardBuildStatus.Failed
         }
         used_stored += meta.stored_len.to_u64()
         out_shards.push(meta)
@@ -5318,10 +5752,10 @@ priv fn lhk_split_and_write_oversized_batch(
             oc_pending = false
         }
     }
-    true
+    LhkShardBuildStatus.Ok
 }
 
-priv fn lhk_append_overflow_shards_for_slice(
+priv fn lhk_append_overflow_shards_for_slice_status(
     items: [LhkPendingUnencodedDrop],
     start: u64,
     new_gen: u64,
@@ -5330,46 +5764,386 @@ priv fn lhk_append_overflow_shards_for_slice(
     max_stored: u64,
     mut used_stored: u64,
     mut out_shards: Vec<LhkOverflowShardMeta>,
-) -> bool needs { LhkBlobStore } {
+) -> LhkShardBuildStatus needs { LhkBlobStore } {
     let pos: u64 = start
     while pos < items.len() {
-        if out_shards.len() >= LHK_OVERFLOW_MAX_SHARDS {
-            return false
-        }
         let .Some(ch) = lhk_encode_unencoded_chunk(items, pos, spill_batch_cap, shard_raw_cap) else {
-            return false
+            return LhkShardBuildStatus.Failed
         }
         if ch.taken == 0u64 {
+            if out_shards.len() >= LHK_OVERFLOW_MAX_SHARDS {
+                return LhkShardBuildStatus.ShardLimit
+            }
             if items[pos].cards.len() > 1u64
                 || (items[pos].cards.len() == 1u64 && lhk_unencoded_has_face_oc(items[pos].face_overclockers))
             {
-                if !lhk_split_and_write_oversized_batch(
+                let sr: LhkShardBuildStatus = lhk_split_and_write_oversized_batch_status(
                     items[pos],
                     new_gen,
                     shard_raw_cap,
                     max_stored,
                     mut used_stored,
                     mut out_shards,
-                ) {
-                    return false
+                )
+                if sr != LhkShardBuildStatus.Ok {
+                    return sr
                 }
                 pos += 1u64
                 continue
             }
-            return false
+            return LhkShardBuildStatus.Failed
         }
         let taken: u64 = ch.taken
         if ch.non_empty > 0u64 {
+            if out_shards.len() >= LHK_OVERFLOW_MAX_SHARDS {
+                return LhkShardBuildStatus.ShardLimit
+            }
             let sidx: u64 = out_shards.len()
             let .Some(meta) = lhk_write_single_overflow_shard(ch, new_gen, sidx, max_stored, used_stored) else {
-                return false
+                return LhkShardBuildStatus.Failed
             }
             used_stored += meta.stored_len.to_u64()
             out_shards.push(meta)
         }
         pos += taken
     }
-    true
+    LhkShardBuildStatus.Ok
+}
+
+priv fn lhk_flush_repack_acc(
+    mut acc: Vec<LhkPendingUnencodedDrop>,
+    mut acc_est_bytes: u64,
+    flush_all: bool,
+    new_gen: u64,
+    spill_batch_cap: u64,
+    shard_body_cap: u64,
+    max_stored: u64,
+    mut used_stored: u64,
+    mut out_shards: Vec<LhkOverflowShardMeta>,
+) -> LhkShardBuildStatus needs { LhkBlobStore } {
+    while acc.len() > 0u64 {
+        let .Some(ch) = lhk_encode_unencoded_chunk(acc.view_of(), 0u64, spill_batch_cap, shard_body_cap) else {
+            return LhkShardBuildStatus.Failed
+        }
+        if ch.taken == 0u64 {
+            if out_shards.len() >= LHK_OVERFLOW_MAX_SHARDS {
+                return LhkShardBuildStatus.ShardLimit
+            }
+            if acc[0u64].cards.len() > 1u64
+                || (acc[0u64].cards.len() == 1u64 && lhk_unencoded_has_face_oc(acc[0u64].face_overclockers))
+            {
+                let sr: LhkShardBuildStatus = lhk_split_and_write_oversized_batch_status(
+                    acc[0u64],
+                    new_gen,
+                    shard_body_cap,
+                    max_stored,
+                    mut used_stored,
+                    mut out_shards,
+                )
+                if sr != LhkShardBuildStatus.Ok {
+                    return sr
+                }
+                let e0: u64 = lhk_estimate_unencoded_drop_bytes(acc[0u64])
+                acc_est_bytes = if acc_est_bytes > e0 { acc_est_bytes - e0 } else { 0u64 }
+                lhk_drop_front_unencoded_vec(mut acc, 1u64)
+                continue
+            }
+            return LhkShardBuildStatus.Failed
+        }
+        if !flush_all && ch.taken == acc.len() && ch.taken < spill_batch_cap {
+            break
+        }
+        let taken: u64 = ch.taken
+        if ch.non_empty > 0u64 {
+            if out_shards.len() >= LHK_OVERFLOW_MAX_SHARDS {
+                return LhkShardBuildStatus.ShardLimit
+            }
+            let sidx: u64 = out_shards.len()
+            let .Some(meta) = lhk_write_single_overflow_shard(ch, new_gen, sidx, max_stored, used_stored) else {
+                return LhkShardBuildStatus.Failed
+            }
+            used_stored += meta.stored_len.to_u64()
+            out_shards.push(meta)
+        }
+        let dropped_est: u64 = 0u64
+        let di: u64 = 0u64
+        while di < taken {
+            dropped_est += lhk_estimate_unencoded_drop_bytes(acc[di])
+            di += 1u64
+        }
+        acc_est_bytes = if acc_est_bytes > dropped_est { acc_est_bytes - dropped_est } else { 0u64 }
+        lhk_drop_front_unencoded_vec(mut acc, taken)
+    }
+    LhkShardBuildStatus.Ok
+}
+
+priv fn lhk_repack_overflow_shards_fifo(
+    st: LaserLiveState,
+    inline_taken: u64,
+    new_gen: u64,
+    spill_batch_cap: u64,
+    shard_body_cap: u64,
+    written_ids: [u32],
+    max_stored: u64,
+    mut used_stored: u64,
+    mut out_shards: Vec<LhkOverflowShardMeta>,
+) -> LhkShardBuildStatus needs { LhkBlobStore } {
+    let acc: Vec<LhkPendingUnencodedDrop> = Vec.new<LhkPendingUnencodedDrop>()
+    let acc_est_bytes: u64 = 0u64
+    let pi: u64 = inline_taken
+    while pi < st.pending_unencoded_drops.len() {
+        let cloned: LhkPendingUnencodedDrop = lhk_clone_unencoded_drop(st.pending_unencoded_drops[pi])
+        acc_est_bytes += lhk_estimate_unencoded_drop_bytes(cloned)
+        acc.push(move cloned)
+        if acc.len() >= spill_batch_cap || acc_est_bytes >= shard_body_cap {
+            let sr: LhkShardBuildStatus = lhk_flush_repack_acc(
+                mut acc,
+                mut acc_est_bytes,
+                false,
+                new_gen,
+                spill_batch_cap,
+                shard_body_cap,
+                max_stored,
+                mut used_stored,
+                mut out_shards,
+            )
+            if sr != LhkShardBuildStatus.Ok {
+                return sr
+            }
+        }
+        pi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < st.overflow_shards.len() {
+        let desc: LhkOverflowShardMeta = st.overflow_shards[si]
+        if acc.len() == 0u64
+            && desc.batch_count.to_u64() == spill_batch_cap
+            && desc.raw_len.to_u64() <= shard_body_cap + save.TLV_MIN_BYTES
+        {
+            if out_shards.len() >= LHK_OVERFLOW_MAX_SHARDS {
+                return LhkShardBuildStatus.ShardLimit
+            }
+            let .Some(copied_meta) = lhk_rewrite_overflow_shard_for_gen(
+                desc,
+                new_gen,
+                out_shards.len(),
+                st.meta,
+                written_ids,
+                max_stored,
+                used_stored,
+            ) else {
+                return LhkShardBuildStatus.Failed
+            }
+            used_stored += copied_meta.stored_len.to_u64()
+            out_shards.push(copied_meta)
+            si += 1u64
+            continue
+        }
+        let is_staged: bool = desc.bank.to_u64() == LHK_OVERFLOW_STAGE_BANK
+        let expected_gen: u64 = if is_staged { 0u64 } else { st.committed_save_gen }
+        let .Some((batches, _, has_meta_refs)) = lhk_decode_overflow_shard_batches(desc, expected_gen, !is_staged) else {
+            return LhkShardBuildStatus.Failed
+        }
+        if has_meta_refs && !lhk_validate_unencoded_meta_refs(batches.view_of(), st.meta, written_ids) {
+            return LhkShardBuildStatus.Failed
+        }
+        let bi: u64 = 0u64
+        while bi < batches.len() {
+            let entry: LhkPendingUnencodedDrop = std.mem.replace<LhkPendingUnencodedDrop>(
+                mut batches[bi],
+                lhk_empty_pending_unencoded_drop(),
+            )
+            acc_est_bytes += lhk_estimate_unencoded_drop_bytes(entry)
+            acc.push(move entry)
+            if acc.len() >= spill_batch_cap || acc_est_bytes >= shard_body_cap {
+                let sr: LhkShardBuildStatus = lhk_flush_repack_acc(
+                    mut acc,
+                    mut acc_est_bytes,
+                    false,
+                    new_gen,
+                    spill_batch_cap,
+                    shard_body_cap,
+                    max_stored,
+                    mut used_stored,
+                    mut out_shards,
+                )
+                if sr != LhkShardBuildStatus.Ok {
+                    return sr
+                }
+            }
+            bi += 1u64
+        }
+        si += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < st.overflow_tail.len() {
+        let cloned: LhkPendingUnencodedDrop = lhk_clone_unencoded_drop(st.overflow_tail[ti])
+        acc_est_bytes += lhk_estimate_unencoded_drop_bytes(cloned)
+        acc.push(move cloned)
+        if acc.len() >= spill_batch_cap || acc_est_bytes >= shard_body_cap {
+            let sr: LhkShardBuildStatus = lhk_flush_repack_acc(
+                mut acc,
+                mut acc_est_bytes,
+                false,
+                new_gen,
+                spill_batch_cap,
+                shard_body_cap,
+                max_stored,
+                mut used_stored,
+                mut out_shards,
+            )
+            if sr != LhkShardBuildStatus.Ok {
+                return sr
+            }
+        }
+        ti += 1u64
+    }
+    lhk_flush_repack_acc(
+        mut acc,
+        mut acc_est_bytes,
+        true,
+        new_gen,
+        spill_batch_cap,
+        shard_body_cap,
+        max_stored,
+        mut used_stored,
+        mut out_shards,
+    )
+}
+
+priv fn lhk_write_overflow_plan_to_bank(
+    st: LaserLiveState,
+    inline_taken: u64,
+    new_gen: u64,
+    spill_batch_cap: u64,
+    shard_body_cap: u64,
+    written_ids: [u32],
+    max_stored: u64,
+    mut used_stored: u64,
+    mut new_shards: Vec<LhkOverflowShardMeta>,
+    mut target_written_hw: u64,
+) -> LhkShardBuildStatus needs { LhkBlobStore } {
+    let inline_rem: u64 = if inline_taken < st.pending_unencoded_drops.len() {
+        st.pending_unencoded_drops.len() - inline_taken
+    } else {
+        0u64
+    }
+    let min_inline_shards: u64 = if inline_rem == 0u64 { 0u64 } else { (inline_rem - 1u64) / spill_batch_cap + 1u64 }
+    let min_tail_shards: u64 = if st.overflow_tail.len() == 0u64 {
+        0u64
+    } else {
+        (st.overflow_tail.len() - 1u64) / spill_batch_cap + 1u64
+    }
+    let skip_fast_copy: bool = st.overflow_shards.len() > 0u64
+        && (min_inline_shards > LHK_OVERFLOW_MAX_SHARDS
+            || st.overflow_shards.len() > LHK_OVERFLOW_MAX_SHARDS - min_inline_shards
+            || min_tail_shards > LHK_OVERFLOW_MAX_SHARDS - min_inline_shards - st.overflow_shards.len())
+    if !skip_fast_copy {
+        new_shards.clear()
+        used_stored = 0u64
+        let status: LhkShardBuildStatus = LhkShardBuildStatus.Ok
+        if inline_rem > 0u64 {
+            status = lhk_append_overflow_shards_for_slice_status(
+                st.pending_unencoded_drops.view_of(),
+                inline_taken,
+                new_gen,
+                spill_batch_cap,
+                shard_body_cap,
+                max_stored,
+                mut used_stored,
+                mut new_shards,
+            )
+            if new_shards.len() > target_written_hw {
+                target_written_hw = new_shards.len()
+            }
+        }
+        if status == LhkShardBuildStatus.Ok {
+            let si: u64 = 0u64
+            while si < st.overflow_shards.len() {
+                if new_shards.len() >= LHK_OVERFLOW_MAX_SHARDS {
+                    status = LhkShardBuildStatus.ShardLimit
+                    break
+                }
+                let .Some(copied_meta) = lhk_rewrite_overflow_shard_for_gen(
+                    st.overflow_shards[si],
+                    new_gen,
+                    new_shards.len(),
+                    st.meta,
+                    written_ids,
+                    max_stored,
+                    used_stored,
+                ) else {
+                    status = LhkShardBuildStatus.Failed
+                    break
+                }
+                used_stored += copied_meta.stored_len.to_u64()
+                new_shards.push(copied_meta)
+                if new_shards.len() > target_written_hw {
+                    target_written_hw = new_shards.len()
+                }
+                si += 1u64
+            }
+        }
+        if status == LhkShardBuildStatus.Ok && st.overflow_tail.len() > 0u64 {
+            status = lhk_append_overflow_shards_for_slice_status(
+                st.overflow_tail.view_of(),
+                0u64,
+                new_gen,
+                spill_batch_cap,
+                shard_body_cap,
+                max_stored,
+                mut used_stored,
+                mut new_shards,
+            )
+            if new_shards.len() > target_written_hw {
+                target_written_hw = new_shards.len()
+            }
+        }
+        if status != LhkShardBuildStatus.ShardLimit || st.overflow_shards.len() == 0u64 {
+            return status
+        }
+    }
+    new_shards.clear()
+    used_stored = 0u64
+    let rstatus: LhkShardBuildStatus = lhk_repack_overflow_shards_fifo(
+        st,
+        inline_taken,
+        new_gen,
+        spill_batch_cap,
+        shard_body_cap,
+        written_ids,
+        max_stored,
+        mut used_stored,
+        mut new_shards,
+    )
+    if new_shards.len() > target_written_hw {
+        target_written_hw = new_shards.len()
+    }
+    rstatus
+}
+
+priv fn lhk_encode_and_measure_inline_primary(
+    base_tlv: [u8],
+    world_tick: u64,
+    items: [LhkPendingUnencodedDrop],
+    max_batches: u64,
+    max_body_bytes: u64,
+    max_tlv: u64,
+) -> Option<(LhkEncodedUnencodedChunk, u64)> {
+    let .Some(ch) = lhk_encode_unencoded_chunk(items, 0u64, max_batches, max_body_bytes) else {
+        return .None
+    }
+    let empty_b: [u8; 0] = []
+    let .Some(merged) = lhk_merge_mtlv_bodies(base_tlv, ch.tlv.view_of(), empty_b, max_tlv) else {
+        return .Some((move ch, 0u64))
+    }
+    let blob: Vec<u8> = lhk_wrap_world_save_envelope(
+        LASER_MTLV_ENVELOPE_VER,
+        world_tick,
+        merged.view_of(),
+        true,
+    )
+    .Some((move ch, blob.len()))
 }
 
 priv fn lhk_truncate_unencoded_vec(mut v: Vec<LhkPendingUnencodedDrop>, keep: u64) {
@@ -5435,20 +6209,9 @@ priv fn lhk_alloc_stage_slot(shards: [LhkOverflowShardMeta]) -> Option<u64> {
 }
 
 priv fn lhk_maybe_spill_overflow_tail(mut st: LaserLiveState) needs { LhkBlobStore } {
-    let spill_batch: u64 = if st.max_overflow_spill_batch == 0u64 {
-        1u64
-    } else if st.max_overflow_spill_batch > LHK_PENDING_UNENCODED_DROPS_MAX {
-        LHK_PENDING_UNENCODED_DROPS_MAX
-    } else {
-        st.max_overflow_spill_batch
-    }
-    let shard_raw_cap: u64 = if st.max_overflow_shard_raw_bytes < save.TLV_MIN_BYTES {
-        save.TLV_MIN_BYTES
-    } else if st.max_overflow_shard_raw_bytes > LHK_BMOD_BLOB_MAX_BYTES - 512u64 {
-        LHK_BMOD_BLOB_MAX_BYTES - 512u64
-    } else {
-        st.max_overflow_shard_raw_bytes
-    }
+    let spill_batch: u64 = lhk_effective_spill_batch_cap(st)
+    let shard_body_cap: u64 = lhk_effective_shard_body_cap(st)
+    let shard_raw_cap: u64 = shard_body_cap + save.TLV_MIN_BYTES
     while st.overflow_tail.len() >= spill_batch
         || (st.overflow_tail.len() > 0u64 && st.overflow_tail_est_bytes >= shard_raw_cap)
     {
@@ -5462,7 +6225,7 @@ priv fn lhk_maybe_spill_overflow_tail(mut st: LaserLiveState) needs { LhkBlobSto
             st.overflow_tail.view_of(),
             0u64,
             spill_batch,
-            shard_raw_cap - save.TLV_MIN_BYTES,
+            shard_body_cap,
         ) else {
             break
         }
@@ -5534,7 +6297,13 @@ priv fn lhk_promote_first_overflow_shard(mut st: LaserLiveState) -> bool needs {
     let _: Option<LhkOverflowShardMeta> = try { .Some(st.overflow_shards.pop()?) } catch { std.NotFound { .. } => .None }
     if is_staged {
         let empty: [u8; 0] = []
-        let _: bool = LhkBlobStore.save_blob(desc.blob_key, empty)
+        if !LhkBlobStore.save_blob(desc.blob_key, empty) {
+            let need_hw: u64 = desc.shard_idx.to_u64() + 1u64
+            if need_hw > st.bank_high_water[LHK_OVERFLOW_STAGE_BANK] {
+                st.bank_high_water[LHK_OVERFLOW_STAGE_BANK] = need_hw
+            }
+            st.bank_clear_retry_pending = true
+        }
     }
     true
 }
@@ -5580,6 +6349,7 @@ priv fn lhk_next_save_gen_for(st: LaserLiveState) -> Option<u64> {
 priv fn lhk_has_dirty_overflow_banks(st: LaserLiveState) -> bool {
     st.committed_save_gen > 0u64
         || st.needs_bank_probe_clean
+        || st.bank_clear_retry_pending
         || st.bank_high_water[0u64] > 0u64
         || st.bank_high_water[1u64] > 0u64
         || st.bank_high_water[LHK_OVERFLOW_STAGE_BANK] > 0u64
@@ -5596,37 +6366,76 @@ priv fn lhk_save_world_store_with_meta_cap(
         return false
     }
     if !lhk_validate_meta_refs(st.world, st.pending_drops.view_of(), st.meta, written_ids.view_of())
+        || !lhk_validate_pending_drop_meta_refs(st.pending_cursor_drops.view_of(), st.meta, written_ids.view_of())
         || !lhk_validate_unencoded_meta_refs(st.pending_unencoded_drops.view_of(), st.meta, written_ids.view_of())
         || !lhk_validate_unencoded_meta_refs(st.overflow_tail.view_of(), st.meta, written_ids.view_of())
     {
         return false
     }
     let max_tlv: u64 = LASER_SAVE_MAX_BYTES.to_u64()
+    let hard_primary: u64 = if LHK_BMOD_BLOB_MAX_BYTES < max_tlv {
+        LHK_BMOD_BLOB_MAX_BYTES
+    } else {
+        max_tlv
+    }
+    let primary_cap: u64 = if st.max_primary_blob_bytes < hard_primary {
+        st.max_primary_blob_bytes
+    } else {
+        hard_primary
+    }
+    let empty_bytes: [u8; 0] = []
     let world_key: u64 = save.world_save_schema_hash(MOD_ID)
     let has_any_unencoded: bool = st.pending_unencoded_drops.len() > 0u64
         || st.overflow_shards.len() > 0u64
         || st.overflow_tail.len() > 0u64
     if !has_any_unencoded {
-        let blob: Vec<u8> = encode_laserio_envelope_with_drops_and_meta(
-            st.world,
-            st.pending_drops.view_of(),
-            true,
-            meta_blob.view_of(),
-            true,
-        )
-        if blob.len() == 0u64 || blob.len() > max_tlv {
+        let blob: Vec<u8> = if st.pending_cursor_drops.len() == 0u64 {
+            encode_laserio_envelope_with_drops_and_meta(
+                st.world,
+                st.pending_drops.view_of(),
+                true,
+                meta_blob.view_of(),
+                true,
+            )
+        } else {
+            let .Some(cursor_tlv) = lhk_encode_pending_cursor_drops_mtlv(st.pending_cursor_drops.view_of()) else {
+                return false
+            }
+            let base_only: Vec<u8> = encode_laserio_mtlv_with_drops_and_meta(
+                st.world,
+                st.pending_drops.view_of(),
+                true,
+                meta_blob.view_of(),
+            )
+            let .Some(merged_base) = lhk_merge_mtlv_bodies(
+                base_only.view_of(),
+                cursor_tlv.view_of(),
+                empty_bytes,
+                max_tlv,
+            ) else {
+                return false
+            }
+            lhk_wrap_world_save_envelope(
+                LASER_MTLV_ENVELOPE_VER,
+                st.world.tick_count,
+                merged_base.view_of(),
+                true,
+            )
+        }
+        if blob.len() == 0u64 || blob.len() > primary_cap {
             return false
         }
         if !LhkBlobStore.save_blob(world_key, blob.view_of()) {
             return false
         }
+        st.committed_shard_count = 0u64
         if lhk_has_dirty_overflow_banks(st) {
             let clean_gen: u64 = if st.committed_save_gen > 0u64 {
                 lhk_next_save_gen_for(st) ?? st.committed_save_gen
             } else {
                 0u64
             }
-            lhk_cleanup_banks_after_commit(mut st, lhk_overflow_gen_bank(clean_gen), 0u64)
+            lhk_cleanup_banks_after_commit(mut st, lhk_overflow_gen_bank(clean_gen), 0u64, 0u64)
             if clean_gen > st.committed_save_gen {
                 st.committed_save_gen = clean_gen
                 st.next_save_gen = clean_gen + 1u64
@@ -5642,6 +6451,20 @@ priv fn lhk_save_world_store_with_meta_cap(
         true,
         meta_blob.view_of(),
     )
+    if st.pending_cursor_drops.len() > 0u64 {
+        let .Some(cursor_tlv) = lhk_encode_pending_cursor_drops_mtlv(st.pending_cursor_drops.view_of()) else {
+            return false
+        }
+        let .Some(merged_base) = lhk_merge_mtlv_bodies(
+            base_tlv.view_of(),
+            cursor_tlv.view_of(),
+            empty_bytes,
+            max_tlv,
+        ) else {
+            return false
+        }
+        base_tlv = move merged_base
+    }
     if base_tlv.len() < save.TLV_MIN_BYTES || base_tlv.len() > max_tlv {
         return false
     }
@@ -5655,8 +6478,11 @@ priv fn lhk_save_world_store_with_meta_cap(
     } else {
         0u64
     }
-    let empty_bytes: [u8; 0] = []
-    let force_shrink_inline: bool = false
+    let shrink_hi: u64 = if st.pending_unencoded_drops.len() < LHK_PENDING_UNENCODED_DROPS_MAX {
+        st.pending_unencoded_drops.len()
+    } else {
+        LHK_PENDING_UNENCODED_DROPS_MAX
+    }
     if st.overflow_shards.len() == 0u64
         && st.overflow_tail.len() == 0u64
         && st.pending_unencoded_drops.len() <= LHK_PENDING_UNENCODED_DROPS_MAX
@@ -5689,15 +6515,13 @@ priv fn lhk_save_world_store_with_meta_cap(
                 merged_fast.view_of(),
                 true,
             )
-            let bmod_ok: bool = blob_fast.len() <= LHK_BMOD_BLOB_MAX_BYTES
-                || base_tlv.len() >= LHK_BMOD_BLOB_MAX_BYTES
-                || fast_ch.non_empty == 0u64
-            if blob_fast.len() > 0u64 && blob_fast.len() <= max_tlv && bmod_ok {
+            if blob_fast.len() > 0u64 && blob_fast.len() <= primary_cap {
                 if !LhkBlobStore.save_blob(world_key, blob_fast.view_of()) {
                     return false
                 }
+                st.committed_shard_count = 0u64
                 if lhk_has_dirty_overflow_banks(st) {
-                    lhk_cleanup_banks_after_commit(mut st, target_bank, 0u64)
+                    lhk_cleanup_banks_after_commit(mut st, target_bank, 0u64, 0u64)
                     if st.committed_save_gen > 0u64 {
                         st.committed_save_gen = new_gen
                         st.next_save_gen = new_gen + 1u64
@@ -5706,7 +6530,10 @@ priv fn lhk_save_world_store_with_meta_cap(
                 st.dirty = false
                 return true
             }
-            force_shrink_inline = true
+            if fast_ch.non_empty == 0u64 {
+                return false
+            }
+            shrink_hi = if fast_ch.taken > 0u64 { fast_ch.taken - 1u64 } else { 0u64 }
         }
     }
 
@@ -5720,152 +6547,169 @@ priv fn lhk_save_world_store_with_meta_cap(
     } else {
         st.max_inline_unencoded_bytes
     }
-    if force_shrink_inline && base_tlv.len() + 1024u64 < LHK_BMOD_BLOB_MAX_BYTES {
-        let bmod_room: u64 = LHK_BMOD_BLOB_MAX_BYTES - base_tlv.len() - 1024u64
-        let bmod_inline: u64 = if bmod_room > LHK_MANIFEST_MAX_RESERVE_BYTES {
-            bmod_room - LHK_MANIFEST_MAX_RESERVE_BYTES
-        } else {
-            0u64
-        }
-        if bmod_inline < ovf_inline_cap {
-            ovf_inline_cap = bmod_inline
-        }
-    }
-    let inline_tlv: Vec<u8> = Vec.new<u8>()
-    let inline_taken: u64 = 0u64
-    if st.pending_unencoded_drops.len() > 0u64 && ovf_inline_cap > 0u64 {
-        let .Some(ich) = lhk_encode_unencoded_chunk(
-            st.pending_unencoded_drops.view_of(),
-            0u64,
-            LHK_PENDING_UNENCODED_DROPS_MAX,
-            ovf_inline_cap,
-        ) else {
-            return false
-        }
-        inline_taken = ich.taken
-        inline_tlv = move ich.tlv
-    }
-
-    let spill_batch_cap: u64 = if st.max_overflow_spill_batch == 0u64 {
-        1u64
-    } else if st.max_overflow_spill_batch > LHK_PENDING_UNENCODED_DROPS_MAX {
-        LHK_PENDING_UNENCODED_DROPS_MAX
-    } else {
-        st.max_overflow_spill_batch
-    }
-    let shard_frame_cap: u64 = if st.max_overflow_shard_raw_bytes < save.TLV_MIN_BYTES + 128u64 {
-        save.TLV_MIN_BYTES + 128u64
-    } else if st.max_overflow_shard_raw_bytes > LHK_BMOD_BLOB_MAX_BYTES - 512u64 {
-        LHK_BMOD_BLOB_MAX_BYTES - 512u64
-    } else {
-        st.max_overflow_shard_raw_bytes
-    }
-    let shard_body_cap: u64 = shard_frame_cap - save.TLV_MIN_BYTES
+    let spill_batch_cap: u64 = lhk_effective_spill_batch_cap(st)
+    let shard_body_cap: u64 = lhk_effective_shard_body_cap(st)
     let max_stored: u64 = st.max_deferred_stored_bytes
-    let used_stored: u64 = 0u64
+    let target_written_hw: u64 = 0u64
+    let manifest_reserve: u64 = 0u64
+    let attempt: u64 = 0u64
     let new_shards: Vec<LhkOverflowShardMeta> = Vec.new<LhkOverflowShardMeta>()
     st.next_save_gen = new_gen + 1u64
 
-    if inline_taken < st.pending_unencoded_drops.len() {
-        if !lhk_append_overflow_shards_for_slice(
-            st.pending_unencoded_drops.view_of(),
+    while true {
+        let inline_tlv: Vec<u8> = Vec.new<u8>()
+        let inline_taken: u64 = 0u64
+        if shrink_hi > 0u64 && ovf_inline_cap > 0u64 {
+            let .Some((ich, no_man_len)) = lhk_encode_and_measure_inline_primary(
+                base_tlv.view_of(),
+                st.world.tick_count,
+                st.pending_unencoded_drops.view_of(),
+                shrink_hi,
+                ovf_inline_cap,
+                max_tlv,
+            ) else {
+                lhk_rollback_target_bank(mut st, target_bank, target_written_hw, false)
+                return false
+            }
+            let target_no_man: u64 = if primary_cap > manifest_reserve {
+                primary_cap - manifest_reserve
+            } else {
+                0u64
+            }
+            if no_man_len > 0u64 && no_man_len <= target_no_man {
+                inline_taken = ich.taken
+                inline_tlv = move ich.tlv
+            } else if target_no_man > 0u64 && ich.taken > 1u64 {
+                let lo: u64 = 1u64
+                let hi: u64 = ich.taken - 1u64
+                let best_ch: Option<LhkEncodedUnencodedChunk> = .None
+                while lo <= hi {
+                    let mid: u64 = lo + (hi - lo) / 2u64
+                    let .Some((mch, mlen)) = lhk_encode_and_measure_inline_primary(
+                        base_tlv.view_of(),
+                        st.world.tick_count,
+                        st.pending_unencoded_drops.view_of(),
+                        mid,
+                        ovf_inline_cap,
+                        max_tlv,
+                    ) else {
+                        lhk_rollback_target_bank(mut st, target_bank, target_written_hw, false)
+                        return false
+                    }
+                    if mlen > 0u64 && mlen <= target_no_man {
+                        best_ch = .Some(move mch)
+                        lo = mid + 1u64
+                    } else {
+                        hi = mid - 1u64
+                    }
+                }
+                if best_ch is .Some(bch) {
+                    inline_taken = bch.taken
+                    inline_tlv = move bch.tlv
+                }
+            }
+        }
+
+        let used_stored: u64 = 0u64
+        new_shards.clear()
+        let bstatus: LhkShardBuildStatus = lhk_write_overflow_plan_to_bank(
+            st,
             inline_taken,
             new_gen,
             spill_batch_cap,
             shard_body_cap,
-            max_stored,
-            mut used_stored,
-            mut new_shards,
-        ) {
-            lhk_clear_overflow_bank_range(target_bank, 0u64, new_shards.len(), false)
-            return false
-        }
-    }
-    let si: u64 = 0u64
-    while si < st.overflow_shards.len() {
-        if new_shards.len() >= LHK_OVERFLOW_MAX_SHARDS {
-            lhk_clear_overflow_bank_range(target_bank, 0u64, new_shards.len(), false)
-            return false
-        }
-        let .Some(copied_meta) = lhk_rewrite_overflow_shard_for_gen(
-            st.overflow_shards[si],
-            new_gen,
-            new_shards.len(),
-            st.meta,
             written_ids.view_of(),
             max_stored,
-            used_stored,
-        ) else {
-            lhk_clear_overflow_bank_range(target_bank, 0u64, new_shards.len(), false)
-            return false
-        }
-        used_stored += copied_meta.stored_len.to_u64()
-        new_shards.push(copied_meta)
-        si += 1u64
-    }
-    if st.overflow_tail.len() > 0u64 {
-        if !lhk_append_overflow_shards_for_slice(
-            st.overflow_tail.view_of(),
-            0u64,
-            new_gen,
-            spill_batch_cap,
-            shard_body_cap,
-            max_stored,
             mut used_stored,
             mut new_shards,
-        ) {
-            lhk_clear_overflow_bank_range(target_bank, 0u64, new_shards.len(), false)
+            mut target_written_hw,
+        )
+        if bstatus != LhkShardBuildStatus.Ok {
+            lhk_rollback_target_bank(mut st, target_bank, target_written_hw, true)
             return false
         }
-    }
 
-    let manifest_tlv: Vec<u8> = if new_shards.len() > 0u64 {
-        let .Some(mt) = lhk_encode_overflow_manifest_mtlv(new_gen, new_shards.view_of()) else {
-            lhk_clear_overflow_bank_range(target_bank, 0u64, new_shards.len(), false)
+        let manifest_tlv: Vec<u8> = if new_shards.len() > 0u64 {
+            let .Some(mt) = lhk_encode_overflow_manifest_mtlv(new_gen, new_shards.view_of()) else {
+                lhk_rollback_target_bank(mut st, target_bank, target_written_hw, false)
+                return false
+            }
+            move mt
+        } else {
+            Vec.new<u8>()
+        }
+        let primary_blob: Vec<u8> = match lhk_merge_mtlv_bodies(
+            base_tlv.view_of(),
+            inline_tlv.view_of(),
+            manifest_tlv.view_of(),
+            max_tlv,
+        ) {
+            .Some(merged_final) => lhk_wrap_world_save_envelope(
+                LASER_MTLV_ENVELOPE_VER,
+                st.world.tick_count,
+                merged_final.view_of(),
+                true,
+            ),
+            .None => Vec.new<u8>(),
+        }
+        let region_overhead: u64 = 1024u64 + new_shards.len() * save.REGION_INDEX_STRIDE
+        let primary_ok: bool = primary_blob.len() > 0u64
+            && primary_blob.len() <= primary_cap
+            && region_overhead < max_tlv
+            && primary_blob.len() <= max_tlv - region_overhead
+        if !primary_ok {
+            if inline_taken == 0u64 {
+                lhk_rollback_target_bank(mut st, target_bank, target_written_hw, false)
+                return false
+            }
+            let cap_eff: u64 = if region_overhead < max_tlv && max_tlv - region_overhead < primary_cap {
+                max_tlv - region_overhead
+            } else {
+                primary_cap
+            }
+            let excess: u64 = if primary_blob.len() > cap_eff {
+                primary_blob.len() - cap_eff
+            } else {
+                1024u64
+            }
+            let bump: u64 = if manifest_reserve == 0u64 && manifest_tlv.len() > excess {
+                manifest_tlv.len()
+            } else {
+                excess + 128u64
+            }
+            if bump > primary_cap || manifest_reserve > primary_cap - bump {
+                manifest_reserve = primary_cap
+            } else {
+                manifest_reserve += bump
+            }
+            shrink_hi = if attempt >= 6u64 {
+                inline_taken / 2u64
+            } else {
+                inline_taken - 1u64
+            }
+            attempt += 1u64
+            continue
+        }
+        if used_stored > max_stored || used_stored > max_tlv - region_overhead - primary_blob.len() {
+            lhk_rollback_target_bank(mut st, target_bank, target_written_hw, false)
             return false
         }
-        move mt
-    } else {
-        Vec.new<u8>()
+        if !LhkBlobStore.save_blob(world_key, primary_blob.view_of()) {
+            lhk_rollback_target_bank(mut st, target_bank, target_written_hw, false)
+            return false
+        }
+        st.committed_shard_count = new_shards.len()
+        lhk_cleanup_banks_after_commit(mut st, target_bank, new_shards.len(), target_written_hw)
+        lhk_truncate_unencoded_vec(mut st.pending_unencoded_drops, inline_taken)
+        st.overflow_tail.clear()
+        st.overflow_tail_est_bytes = 0u64
+        st.overflow_shards = move new_shards
+        st.committed_save_gen = new_gen
+        st.next_save_gen = new_gen + 1u64
+        st.dirty = false
+        return true
     }
-    let .Some(merged_final) = lhk_merge_mtlv_bodies(
-        base_tlv.view_of(),
-        inline_tlv.view_of(),
-        manifest_tlv.view_of(),
-        max_tlv,
-    ) else {
-        lhk_clear_overflow_bank_range(target_bank, 0u64, new_shards.len(), false)
-        return false
-    }
-    let primary_blob: Vec<u8> = lhk_wrap_world_save_envelope(
-        LASER_MTLV_ENVELOPE_VER,
-        st.world.tick_count,
-        merged_final.view_of(),
-        true,
-    )
-    let region_overhead: u64 = 1024u64 + new_shards.len() * save.REGION_INDEX_STRIDE
-    let total_fits: bool = primary_blob.len() > 0u64
-        && primary_blob.len() <= max_tlv
-        && used_stored <= max_stored
-        && primary_blob.len() <= max_tlv - region_overhead
-        && used_stored <= max_tlv - region_overhead - primary_blob.len()
-    if !total_fits {
-        lhk_clear_overflow_bank_range(target_bank, 0u64, new_shards.len(), false)
-        return false
-    }
-    if !LhkBlobStore.save_blob(world_key, primary_blob.view_of()) {
-        lhk_clear_overflow_bank_range(target_bank, 0u64, new_shards.len(), false)
-        return false
-    }
-    lhk_cleanup_banks_after_commit(mut st, target_bank, new_shards.len())
-    lhk_truncate_unencoded_vec(mut st.pending_unencoded_drops, inline_taken)
-    st.overflow_tail.clear()
-    st.overflow_tail_est_bytes = 0u64
-    st.overflow_shards = move new_shards
-    st.committed_save_gen = new_gen
-    st.next_save_gen = new_gen + 1u64
-    st.dirty = false
-    true
+    false
 }
 
 priv fn lhk_save_world_v2_with_meta_cap(
@@ -5922,6 +6766,10 @@ priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus nee
         st.load_failed = true
         return LhkLoadStatus.Failed
     }
+    let .Some(cursor_drops) = lhk_decode_pending_cursor_drops_mtlv(env.payload.view_of()) else {
+        st.load_failed = true
+        return LhkLoadStatus.Failed
+    }
     let .Some(unencoded_drops) = lhk_decode_unencoded_drops_mtlv(env.payload.view_of()) else {
         st.load_failed = true
         return LhkLoadStatus.Failed
@@ -5953,6 +6801,7 @@ priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus nee
     }
     let loaded_ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(loaded_meta)
     if !lhk_validate_meta_refs(w, drops.view_of(), loaded_meta, loaded_ids.view_of())
+        || !lhk_validate_pending_drop_meta_refs(cursor_drops.view_of(), loaded_meta, loaded_ids.view_of())
         || !lhk_validate_unencoded_meta_refs(unencoded_drops.view_of(), loaded_meta, loaded_ids.view_of())
     {
         st.load_failed = true
@@ -5983,17 +6832,20 @@ priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus nee
     st.meta = move loaded_meta
     st.wrenches.clear()
     st.pending_drops = move drops
+    st.pending_cursor_drops = move cursor_drops
     st.pending_unencoded_drops = move unencoded_drops
     st.overflow_shards = move manifest_shards
     st.overflow_tail.clear()
     st.overflow_tail_est_bytes = 0u64
     st.committed_save_gen = manifest_gen
+    st.committed_shard_count = st.overflow_shards.len()
     st.next_save_gen = manifest_gen + 1u64
     st.bank_high_water = [0u64; 3]
     if manifest_gen > 0u64 && st.overflow_shards.len() > 0u64 {
         st.bank_high_water[lhk_overflow_gen_bank(manifest_gen)] = st.overflow_shards.len()
     }
     st.needs_bank_probe_clean = true
+    st.bank_clear_retry_pending = false
     lhk_close_screen(mut st)
     st.dirty = false
     st.load_failed = false
@@ -6225,16 +7077,21 @@ priv fn lhk_enqueue_pending_drop(
     pos: marrow.Vec3d,
     stack: resource.ResourceStack,
 ) -> u8 {
-    if st.pending_drops.len() >= LHK_PENDING_DROPS_MAX {
+    if st.pending_drops.len() + st.pending_cursor_drops.len() >= LHK_PENDING_DROPS_MAX {
         return LHK_DROP_OVERFLOW
     }
-    st.pending_drops.push(LhkPendingDrop {
+    let entry: LhkPendingDrop = LhkPendingDrop {
         dim: dim,
         x: pos.x,
         y: pos.y,
         z: pos.z,
         stack: stack,
-    })
+    }
+    if st.pending_cursor_drops.len() > 0u64 {
+        st.pending_cursor_drops.push(entry)
+    } else {
+        st.pending_drops.push(entry)
+    }
     st.dirty = true
     LHK_DROP_QUEUED
 }
@@ -6248,7 +7105,7 @@ priv fn lhk_try_drop_item(
     if resource.key_is_empty(stack.key) || stack.amount <= 0i64 {
         return LHK_DROP_SPAWNED
     }
-    if st.pending_drops.len() > 0u64 {
+    if st.pending_drops.len() > 0u64 || st.pending_cursor_drops.len() > 0u64 {
         let q: u8 = lhk_enqueue_pending_drop(mut st, dim, pos, stack)
         if q == LHK_DROP_QUEUED {
             marrow.Save.mark_dirty()
@@ -6267,12 +7124,34 @@ priv fn lhk_try_drop_item(
     }
 }
 
+priv fn lhk_drop_front_pending_drops(mut v: Vec<LhkPendingDrop>, drop_n: u64) {
+    if drop_n == 0u64 {
+        return
+    }
+    let n: u64 = v.len()
+    if drop_n >= n {
+        v.clear()
+        return
+    }
+    let rem: u64 = n - drop_n
+    let wi: u64 = 0u64
+    while wi < rem {
+        v[wi] = v[drop_n + wi]
+        wi += 1u64
+    }
+    while v.len() > rem {
+        let _: Option<LhkPendingDrop> = try {
+            .Some(v.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+    }
+}
+
 priv fn lhk_flush_pending_drops(mut st: LaserLiveState) -> u64 needs { marrow.WorldWrite, marrow.Save } {
     let n: u64 = st.pending_drops.len()
-    if n == 0u64 {
-        return 0u64
-    }
     let flushed: u64 = 0u64
+    let changed: bool = false
     while flushed < n {
         let entry: LhkPendingDrop = st.pending_drops[flushed]
         let pos: marrow.Vec3d = marrow.Vec3d { x: entry.x, y: entry.y, z: entry.z }
@@ -6282,34 +7161,44 @@ priv fn lhk_flush_pending_drops(mut st: LaserLiveState) -> u64 needs { marrow.Wo
         }
         flushed += 1u64
     }
-    if flushed == 0u64 {
-        return 0u64
+    if flushed > 0u64 {
+        lhk_drop_front_pending_drops(mut st.pending_drops, flushed)
+        changed = true
     }
-    st.dirty = true
-    marrow.Save.mark_dirty()
-    if flushed == n {
-        st.pending_drops.clear()
-        return flushed
-    }
-    let rem: u64 = n - flushed
-    let wi: u64 = 0u64
-    while wi < rem {
-        st.pending_drops[wi] = st.pending_drops[flushed + wi]
-        wi += 1u64
-    }
-    while st.pending_drops.len() > rem {
-        let _: Option<LhkPendingDrop> = try {
-            .Some(st.pending_drops.pop()?)
-        } catch {
-            std.NotFound { .. } => .None,
+    if st.pending_cursor_drops.len() > 0u64 {
+        let cn: u64 = st.pending_cursor_drops.len()
+        let consumed: u64 = 0u64
+        if st.pending_drops.len() == 0u64 {
+            while consumed < cn {
+                let entry: LhkPendingDrop = st.pending_cursor_drops[consumed]
+                let pos: marrow.Vec3d = marrow.Vec3d { x: entry.x, y: entry.y, z: entry.z }
+                let eid: ai.EntityId = marrow.WorldWrite.drop_item(entry.dim, pos, entry.stack)
+                if ai.EntityId.is_null(eid) {
+                    break
+                }
+                flushed += 1u64
+                consumed += 1u64
+            }
         }
+        while consumed < cn && st.pending_drops.len() < LHK_PENDING_DROPS_MAX {
+            st.pending_drops.push(st.pending_cursor_drops[consumed])
+            consumed += 1u64
+        }
+        if consumed > 0u64 {
+            lhk_drop_front_pending_drops(mut st.pending_cursor_drops, consumed)
+            changed = true
+        }
+    }
+    if changed {
+        st.dirty = true
+        marrow.Save.mark_dirty()
     }
     flushed
 }
 
-priv fn lhk_flush_active_unencoded_window(mut st: LaserLiveState) -> u64 needs { marrow.WorldWrite, marrow.Save } {
+priv fn lhk_flush_active_unencoded_window(mut st: LaserLiveState) -> (u64, bool) needs { marrow.WorldWrite, marrow.Save } {
     if st.pending_unencoded_drops.len() == 0u64 {
-        return 0u64
+        return (0u64, false)
     }
     let queue: Vec<LhkPendingUnencodedDrop> = std.mem.replace<Vec<LhkPendingUnencodedDrop>>(
         mut st.pending_unencoded_drops,
@@ -6365,6 +7254,7 @@ priv fn lhk_flush_active_unencoded_window(mut st: LaserLiveState) -> u64 needs {
                     flushed += 1u64
                 }
             } else {
+                blocked = true
                 rem_cards.push(move item)
             }
             ci += 1u64
@@ -6412,31 +7302,31 @@ priv fn lhk_flush_active_unencoded_window(mut st: LaserLiveState) -> u64 needs {
         qi += 1u64
     }
     st.pending_unencoded_drops = move kept
-    flushed
+    (flushed, blocked)
 }
 
 priv fn lhk_flush_pending_unencoded_drops(mut st: LaserLiveState) -> u64 needs { marrow.WorldWrite, marrow.Save } {
     let total_flushed: u64 = 0u64
     while true {
-        let step: u64 = lhk_flush_active_unencoded_window(mut st)
+        let (step, blocked): (u64, bool) = lhk_flush_active_unencoded_window(mut st)
         total_flushed += step
-        if lhk_pending_drops_headroom(st) == 0u64 {
+        if blocked || lhk_pending_drops_headroom(st) == 0u64 {
+            break
+        }
+        let cur_len: u64 = st.pending_unencoded_drops.len()
+        if cur_len > 0u64 {
             break
         }
         let promoted: bool = false
         if st.overflow_shards.len() > 0u64 {
             let next_cnt: u64 = st.overflow_shards[0u64].batch_count.to_u64()
-            let cur_len: u64 = st.pending_unencoded_drops.len()
-            let fits: bool = next_cnt <= LHK_PENDING_UNENCODED_DROPS_MAX
-                && cur_len <= LHK_PENDING_UNENCODED_DROPS_MAX - next_cnt
-            if fits && (cur_len == 0u64 || step > 0u64) {
+            if next_cnt <= LHK_PENDING_UNENCODED_DROPS_MAX {
                 promoted = provide { LhkSaveBlobStore() } {
                     lhk_promote_first_overflow_shard(mut st)
                 }
             }
-        } else if st.overflow_tail.len() > 0u64 && st.pending_unencoded_drops.len() < LHK_PENDING_UNENCODED_DROPS_MAX {
-            let avail: u64 = LHK_PENDING_UNENCODED_DROPS_MAX - st.pending_unencoded_drops.len()
-            lhk_promote_overflow_tail(mut st, avail)
+        } else if st.overflow_tail.len() > 0u64 {
+            lhk_promote_overflow_tail(mut st, LHK_PENDING_UNENCODED_DROPS_MAX)
             promoted = true
         }
         if !promoted {
@@ -6635,10 +7525,11 @@ priv fn lhk_count_spare_card_oc(player_id: u32) -> u8 needs { marrow.WorldRead }
 }
 
 priv fn lhk_pending_drops_headroom(st: LaserLiveState) -> u64 {
-    if st.pending_drops.len() >= LHK_PENDING_DROPS_MAX {
+    let used: u64 = st.pending_drops.len() + st.pending_cursor_drops.len()
+    if used >= LHK_PENDING_DROPS_MAX {
         0u64
     } else {
-        LHK_PENDING_DROPS_MAX - st.pending_drops.len()
+        LHK_PENDING_DROPS_MAX - used
     }
 }
 
@@ -7673,10 +8564,11 @@ pub fn on_shutdown() needs {
                 }
                 let _: u64 = lhk_flush_pending_drops(mut st)
                 let _: u64 = lhk_flush_pending_unencoded_drops(mut st)
-                if st.pending_drops.len() > 0u64 {
+                let rem_drops: u64 = st.pending_drops.len() + st.pending_cursor_drops.len()
+                if rem_drops > 0u64 {
                     marrow.Core.log(
                         marrow.LogLevel.Warn,
-                        "LASERIO_DROP_RING_FULL: ${st.pending_drops.len()} pending drop(s) still undelivered at shutdown",
+                        "LASERIO_DROP_RING_FULL: ${rem_drops} pending drop(s) still undelivered at shutdown",
                     )
                 }
                 let rem_unencoded: u64 = lhk_total_pending_unencoded_batches(st)
@@ -7694,6 +8586,10 @@ pub fn on_shutdown() needs {
                     )
                 } else if st.dirty {
                     saved = lhk_save_world_v2(mut st)
+                } else if st.bank_clear_retry_pending {
+                    provide { LhkSaveBlobStore() } {
+                        lhk_retry_pending_bank_clears(mut st)
+                    }
                 }
                 let save_failed: bool = !st.load_failed && st.dirty && !saved
                 let nodes: u32 = LaserWorld.node_count(st.world)
@@ -7742,6 +8638,11 @@ pub fn on_server_tick() needs {
         .Ready { handle, persisted, state } => {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
+            if st.bank_clear_retry_pending {
+                provide { LhkSaveBlobStore() } {
+                    lhk_retry_pending_bank_clears(mut st)
+                }
+            }
             let flushed_drops: u64 = lhk_flush_pending_drops(mut st)
             let flushed_unencoded: u64 = lhk_flush_pending_unencoded_drops(mut st)
             lhk_sync_active_session_to_world(mut st)
@@ -7821,7 +8722,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.WorldRead, mar
             st.cursor_y = my
             let esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
             if esc && !st.prev_esc_down && st.active_screen_kind != LIVE_SCREEN_NONE {
-                lhk_close_screen_live(mut st)
+                let _: bool = lhk_try_close_screen_live(mut st)
             }
             st.prev_esc_down = esc
             st.prev_mouse_buttons = marrow.Input.mouse_buttons()
@@ -8052,7 +8953,21 @@ priv fn lhk_apply_block_break(
             }
         }
         if evict_open {
-            lhk_close_screen_live(mut st)
+            if !committed {
+                if !lhk_try_close_screen_live(mut st) {
+                    marrow.Core.log(
+                        marrow.LogLevel.Warn,
+                        "LASERIO_DROP_RING_FULL: keeping block at (${dim}, ${x}, ${y}, ${z}) intact; no pending drop slot for carried cursor stack",
+                    )
+                    if is_live_event {
+                        marrow.Core.cancel_event()
+                    }
+                    st.events_processed += 1u64
+                    return
+                }
+            } else {
+                lhk_close_screen_live(mut st)
+            }
             if !creative && !committed {
                 if target_node is .Some(nid) {
                     let need_stacks: u64 = lhk_node_drop_stack_count(st.world, nid)
@@ -8833,38 +9748,112 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow
     }
 }
 
-priv fn lhk_return_carried_on_close(mut st: LaserLiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
-    if lhk_resolve_player_id(st.active_player_id) is .Some(pid) {
-        let sess_opt: Option<storage.ContainerSession> = std.mem.replace<Option<storage.ContainerSession>>(mut st.active_session, .None)
-        if sess_opt is .Some(sess) {
-            if !storage.SlotStack.is_empty(sess.carried) {
-                let sh: marrow.StackHandle = laserio_slot_to_stack_handle(sess.carried)
-                let rem: i64 = sh.amount
-                let slot: u16 = 0u16
-                while slot < LASERIO_PLAYER_INV_SLOTS && rem > 0i64 {
-                    let tr: marrow.TransferResult = laserio_player_inv_transfer(pid, slot, sh.key, rem, false)
-                    if tr.moved > 0i64 && st.synced_inv_valid && st.synced_inv_pid == pid {
-                        st.synced_inv[slot.to_u64()] = marrow.WorldRead.player_slot_get(pid, slot)
+priv fn lhk_return_carried_on_close(
+    mut st: LaserLiveState,
+    allow_defer: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let sess_opt: Option<storage.ContainerSession> = std.mem.replace<Option<storage.ContainerSession>>(mut st.active_session, .None)
+    let .Some(sess) = sess_opt else {
+        return true
+    }
+    let settled: bool = true
+    if !storage.SlotStack.is_empty(sess.carried) {
+        let pid_opt: Option<u32> = lhk_resolve_player_id(st.active_player_id)
+        let sh: marrow.StackHandle = laserio_slot_to_stack_handle(sess.carried)
+        let rem: i64 = sh.amount
+        if pid_opt is .Some(pid) {
+            let slot: u16 = 0u16
+            while slot < LASERIO_PLAYER_INV_SLOTS && rem > 0i64 {
+                let tr: marrow.TransferResult = laserio_player_inv_transfer(pid, slot, sh.key, rem, false)
+                if tr.moved > 0i64 && st.synced_inv_valid && st.synced_inv_pid == pid {
+                    st.synced_inv[slot.to_u64()] = marrow.WorldRead.player_slot_get(pid, slot)
+                }
+                rem -= tr.moved
+                slot += 1u16
+            }
+        }
+        if rem > 0i64 {
+            let dx: f64 = if std.f64.is_finite(st.cam_x) { st.cam_x } else { 0.0f64 }
+            let dy: f64 = if std.f64.is_finite(st.cam_y) { st.cam_y } else { 0.0f64 }
+            let dz: f64 = if std.f64.is_finite(st.cam_z) { st.cam_z } else { 0.0f64 }
+            let pos: marrow.Vec3d = marrow.Vec3d { x: dx, y: dy, z: dz }
+            let status: u8 = lhk_try_drop_item(mut st, st.active_dim, pos, resource.stack_new(sh.key, rem))
+            if status == LHK_DROP_OVERFLOW {
+                let rem_i32: i32 = if rem > 2_147_483_647i64 { 2_147_483_647i32 } else { rem.to_i32() }
+                let rem_slot: storage.SlotStack = storage.SlotStack.new(
+                    sess.carried.item_hash,
+                    rem_i32,
+                    sess.carried.max_stack,
+                    sess.carried.meta_id,
+                )
+                let rem_sh: marrow.StackHandle = marrow.StackHandle {
+                    key: sh.key,
+                    amount: rem,
+                    aux_val: sh.aux_val,
+                }
+                if allow_defer && st.pending_cursor_drops.len() < LHK_PENDING_CURSOR_DROPS_MAX {
+                    st.pending_cursor_drops.push(LhkPendingDrop {
+                        dim: st.active_dim,
+                        x: dx,
+                        y: dy,
+                        z: dz,
+                        stack: resource.stack_new(sh.key, rem),
+                    })
+                    st.dirty = true
+                    marrow.Save.mark_dirty()
+                    rem = 0i64
+                } else if allow_defer {
+                    let preserved_host: bool = if pid_opt is .Some(pid) {
+                        if marrow.WorldWrite.set_carried(pid, rem_sh) {
+                            st.synced_carried = rem_sh
+                            st.synced_carried_valid = true
+                            true
+                        } else {
+                            st.synced_carried_valid = false
+                            false
+                        }
+                    } else {
+                        false
                     }
-                    rem -= tr.moved
-                    slot += 1u16
+                    if preserved_host {
+                        sess.carried = storage.SlotStack.empty()
+                    } else {
+                        sess.carried = rem_slot
+                        settled = false
+                    }
+                    st.active_session = .Some(move sess)
+                    return settled
+                } else {
+                    sess.carried = rem_slot
+                    if pid_opt is .Some(pid) {
+                        if marrow.WorldWrite.set_carried(pid, rem_sh) {
+                            st.synced_carried = rem_sh
+                            st.synced_carried_valid = true
+                        } else {
+                            st.synced_carried_valid = false
+                        }
+                    }
+                    st.active_session = .Some(move sess)
+                    return false
                 }
-                if rem > 0i64 {
-                    let dx: f64 = if std.f64.is_finite(st.cam_x) { st.cam_x } else { 0.0f64 }
-                    let dy: f64 = if std.f64.is_finite(st.cam_y) { st.cam_y } else { 0.0f64 }
-                    let dz: f64 = if std.f64.is_finite(st.cam_z) { st.cam_z } else { 0.0f64 }
-                    let pos: marrow.Vec3d = marrow.Vec3d { x: dx, y: dy, z: dz }
-                    let _: u8 = lhk_try_drop_item(mut st, st.active_dim, pos, resource.stack_new(sh.key, rem))
-                }
-                sess.carried = storage.SlotStack.empty()
+            } else {
+                rem = 0i64
+            }
+        }
+        if rem <= 0i64 {
+            sess.carried = storage.SlotStack.empty()
+            if pid_opt is .Some(pid) {
                 if marrow.WorldWrite.set_carried(pid, marrow.stack_handle_empty()) {
                     st.synced_carried = marrow.stack_handle_empty()
                     st.synced_carried_valid = true
+                } else {
+                    st.synced_carried_valid = false
                 }
             }
-            st.active_session = .Some(move sess)
         }
     }
+    st.active_session = .Some(move sess)
+    settled
 }
 
 priv fn lhk_is_ascii_ws(b: u8) -> bool {
@@ -8946,8 +9935,9 @@ pub fn on_hud_2d() needs {
             let esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
             if esc && !st.prev_esc_down && st.active_screen_kind != LIVE_SCREEN_NONE {
                 st.prev_esc_down = true
-                lhk_close_screen_live(mut st)
-                return
+                if lhk_try_close_screen_live(mut st) {
+                    return
+                }
             }
             if !esc && st.prev_esc_down {
                 st.prev_esc_down = false
@@ -9041,7 +10031,7 @@ pub fn on_hud_2d() needs {
                     inp,
                 )
                 if act.kind == .Close {
-                    lhk_close_screen_live(mut st)
+                    let _: bool = lhk_try_close_screen_live(mut st)
                 } else if act.kind == .OpenJeiCategory {
                     lhk_request_jei_category(act.key_bits)
                 } else if act.kind == .SelectFace {
@@ -9129,7 +10119,7 @@ pub fn on_hud_2d() needs {
                     inp,
                 )
                 if act.kind == .Close {
-                    lhk_close_screen_live(mut st)
+                    let _: bool = lhk_try_close_screen_live(mut st)
                 } else if act.kind == .OpenJeiCategory {
                     lhk_request_jei_category(act.key_bits)
                 } else if act.kind == .BackToNode {
@@ -9209,7 +10199,7 @@ pub fn on_hud_2d() needs {
                 )
                 st.filter_input_text = fview.input_text.clone()
                 if act.kind == .Close {
-                    lhk_close_screen_live(mut st)
+                    let _: bool = lhk_try_close_screen_live(mut st)
                 } else if act.kind == .OpenJeiCategory {
                     lhk_request_jei_category(act.key_bits)
                 } else if act.kind == .BackToCard {
@@ -9259,7 +10249,7 @@ pub fn on_hud_2d() needs {
                 st.conn_wrench_a = cview.wrench_alpha
                 st.conn_hex_input = cview.hex_input.clone()
                 if act.kind == .Close {
-                    lhk_close_screen_live(mut st)
+                    let _: bool = lhk_try_close_screen_live(mut st)
                 } else if act.kind == .OpenJeiCategory {
                     lhk_request_jei_category(act.key_bits)
                 } else if act.kind == .BackToNode {
@@ -9316,7 +10306,7 @@ pub fn on_hud_2d() needs {
                     inp,
                 )
                 if act.kind == .Close {
-                    lhk_close_screen_live(mut st)
+                    let _: bool = lhk_try_close_screen_live(mut st)
                 } else if act.kind == .OpenJeiCategory {
                     lhk_request_jei_category(act.key_bits)
                 } else if act.kind == .ToggleHolderAutoPull {
