@@ -77,6 +77,15 @@ priv fn write_fog_override(mut core: RuntimeCore, frame_addr: u64) needs { sys.S
     }
 }
 
+priv fn write_right_excl_x(mut core: RuntimeCore, frame_addr: u64, excl_x: i32) needs { sys.SysC } {
+    let safe_x: i32 = if excl_x > 0i32 { excl_x } else { 0i32 }
+    wire.put_i32_le(mut core.frame.bytes, wire.HF_OUT_RIGHT_EXCL_X, safe_x)
+    if frame_addr != 0u64 {
+        let bits: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_OUT_RIGHT_EXCL_X)
+        raw_write_u32(frame_addr + wire.HF_OUT_RIGHT_EXCL_X, bits)
+    }
+}
+
 /// Maximum number of `ChunkIngestRecord`s drained from `HF_MAIN_CHUNK_BUF_ADDR` per hook tick.
 pub const CHUNK_INGEST_MAX_BATCH: u32 = 16u32
 
@@ -1522,6 +1531,262 @@ priv fn rt_refresh_inv_on_delta(mut core: RuntimeCore) needs { sys.SysC, RtC } {
 
 
 
+// Packed u64 runtime flags in unused g_mrt_slots[5] (0..3 are state.blood,
+// 4 is SLOT_AGENT_MOUSE_MIRROR, 6 is SLOT_GL_AUX, 7 is SLOT_WORKER_POOL).
+priv const SLOT_RUNTIME_FLAGS: u32 = 5u32
+priv const RT_FLAG_DEPTHTEX1_COPIED: u64 = 1u64 << 0u64
+
+priv const RT_STAGE_ID_NONE: u32 = 0u32
+priv const RT_STAGE_ID_SHADOW: u32 = 1u32
+priv const RT_STAGE_ID_SHADOW_SOLID: u32 = 2u32
+priv const RT_STAGE_ID_SHADOW_CUTOUT: u32 = 3u32
+priv const RT_STAGE_ID_SHADOW_WATER: u32 = 4u32
+priv const RT_STAGE_ID_SHADOW_ENTITIES: u32 = 5u32
+priv const RT_STAGE_ID_GBUFFERS_BASIC: u32 = 10u32
+priv const RT_STAGE_ID_GBUFFERS_SKYBASIC: u32 = 11u32
+priv const RT_STAGE_ID_GBUFFERS_SKYTEXTURED: u32 = 12u32
+priv const RT_STAGE_ID_GBUFFERS_CLOUDS: u32 = 13u32
+priv const RT_STAGE_ID_GBUFFERS_TERRAIN: u32 = 14u32
+priv const RT_STAGE_ID_GBUFFERS_DAMAGEDBLOCK: u32 = 15u32
+priv const RT_STAGE_ID_GBUFFERS_BLOCK: u32 = 16u32
+priv const RT_STAGE_ID_GBUFFERS_BEACONBEAM: u32 = 17u32
+priv const RT_STAGE_ID_GBUFFERS_ITEM: u32 = 18u32
+priv const RT_STAGE_ID_GBUFFERS_ENTITIES: u32 = 19u32
+priv const RT_STAGE_ID_GBUFFERS_ARMOR_GLINT: u32 = 20u32
+priv const RT_STAGE_ID_GBUFFERS_WEATHER: u32 = 21u32
+priv const RT_STAGE_ID_GBUFFERS_HAND: u32 = 22u32
+priv const RT_STAGE_ID_GBUFFERS_WATER: u32 = 23u32
+priv const RT_STAGE_ID_GBUFFERS_HAND_WATER: u32 = 24u32
+priv const RT_STAGE_ID_GBUFFERS_TEXTURED: u32 = 25u32
+priv const RT_STAGE_ID_GBUFFERS_TEXTURED_LIT: u32 = 26u32
+
+priv fn rt_reset_runtime_flags() needs { RtC } {
+    RtC.mrt_slot_set(SLOT_RUNTIME_FLAGS, 0u64)
+}
+
+priv fn rt_get_runtime_flag(bit: u64) -> bool needs { RtC } {
+    (RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS) & bit) != 0u64
+}
+
+priv fn rt_set_runtime_flag(bit: u64, on: bool) needs { RtC } {
+    let cur: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
+    let next: u64 = if on { cur | bit } else { cur & (~bit) }
+    if next != cur {
+        RtC.mrt_slot_set(SLOT_RUNTIME_FLAGS, next)
+    }
+}
+
+priv fn rt_hud_is_hidden() -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    match b.config.lookup(bloodstream.HUD_HIDDEN_CFG_KEY) {
+        .Some(raw) => bcfg.parse_bool_scalar(raw) == .Some(true),
+        .None => false,
+    }
+}
+
+priv fn rt_stage_name_for_bridge_id(stage_id: u32) -> Option<str> {
+    if stage_id == RT_STAGE_ID_NONE {
+        .Some("none")
+    } else if stage_id == RT_STAGE_ID_SHADOW {
+        .Some("shadow")
+    } else if stage_id == RT_STAGE_ID_SHADOW_SOLID {
+        .Some("shadow_solid")
+    } else if stage_id == RT_STAGE_ID_SHADOW_CUTOUT {
+        .Some("shadow_cutout")
+    } else if stage_id == RT_STAGE_ID_SHADOW_WATER {
+        .Some("shadow_water")
+    } else if stage_id == RT_STAGE_ID_SHADOW_ENTITIES {
+        .Some("shadow_entities")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_BASIC {
+        .Some("gbuffers_basic")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_SKYBASIC {
+        .Some("gbuffers_skybasic")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_SKYTEXTURED {
+        .Some("gbuffers_skytextured")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_CLOUDS {
+        .Some("gbuffers_clouds")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_TERRAIN {
+        .Some("gbuffers_terrain")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_DAMAGEDBLOCK {
+        .Some("gbuffers_damagedblock")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_BLOCK {
+        .Some("gbuffers_block")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_BEACONBEAM {
+        .Some("gbuffers_beaconbeam")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_ITEM {
+        .Some("gbuffers_item")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_ENTITIES {
+        .Some("gbuffers_entities")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_ARMOR_GLINT {
+        .Some("gbuffers_armor_glint")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_WEATHER {
+        .Some("gbuffers_weather")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_HAND {
+        .Some("gbuffers_hand")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_WATER {
+        .Some("gbuffers_water")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_HAND_WATER {
+        .Some("gbuffers_hand_water")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_TEXTURED {
+        .Some("gbuffers_textured")
+    } else if stage_id == RT_STAGE_ID_GBUFFERS_TEXTURED_LIT {
+        .Some("gbuffers_textured_lit")
+    } else {
+        .None
+    }
+}
+
+priv fn rt_normalize_gbuffer_stage_name(stage: str) -> str {
+    if stage == "gbuffers_translucent" || stage == "translucent" || stage == "water" {
+        "gbuffers_water"
+    } else if stage == "skybasic" {
+        "gbuffers_skybasic"
+    } else if stage == "skytextured" {
+        "gbuffers_skytextured"
+    } else if stage == "clouds" {
+        "gbuffers_clouds"
+    } else if stage == "terrain" {
+        "gbuffers_terrain"
+    } else if stage == "damagedblock" {
+        "gbuffers_damagedblock"
+    } else if stage == "block" {
+        "gbuffers_block"
+    } else if stage == "beaconbeam" {
+        "gbuffers_beaconbeam"
+    } else if stage == "item" {
+        "gbuffers_item"
+    } else if stage == "entities" {
+        "gbuffers_entities"
+    } else if stage == "armor_glint" {
+        "gbuffers_armor_glint"
+    } else if stage == "spidereyes" {
+        "gbuffers_spidereyes"
+    } else if stage == "hand" {
+        "gbuffers_hand"
+    } else if stage == "weather" {
+        "gbuffers_weather"
+    } else if stage == "hand_water" {
+        "gbuffers_hand_water"
+    } else if stage == "textured" {
+        "gbuffers_textured"
+    } else if stage == "textured_lit" {
+        "gbuffers_textured_lit"
+    } else if stage == "basic" {
+        "gbuffers_basic"
+    } else if stage == "line" {
+        "gbuffers_line"
+    } else {
+        stage.clone()
+    }
+}
+
+priv fn rt_resolve_gbuffer_stage_program(rt: bloodstream.PassGraphRuntime, stage: str) -> u32 {
+    if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || stage.len() == 0u64 {
+        return 0u32
+    }
+    let norm: str = rt_normalize_gbuffer_stage_name(stage)
+    if norm == "none" {
+        return 0u32
+    }
+    let exact: u32 = bloodstream.PassGraphRuntime.find_pass_program(rt, norm)
+    if exact != 0u32 {
+        return exact
+    }
+    bloodstream.pr_resolve_stage_program(rt, norm)
+}
+
+priv fn rt_bind_gbuffer_stage_name(
+    rt: bloodstream.PassGraphRuntime,
+    stage: str,
+) -> bool needs { gl_api.GlDispatch } {
+    if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || stage.len() == 0u64 {
+        return false
+    }
+    let norm: str = rt_normalize_gbuffer_stage_name(stage)
+    if norm == "none" {
+        return false
+    }
+    bloodstream.PassGraphRuntime.bind_stage_pass(rt, norm)
+}
+
+priv fn rt_bind_gbuffer_stage_id(
+    rt: bloodstream.PassGraphRuntime,
+    stage_id: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    if stage_id == RT_STAGE_ID_NONE {
+        return false
+    }
+    match rt_stage_name_for_bridge_id(stage_id) {
+        .Some(name) => rt_bind_gbuffer_stage_name(rt, name),
+        .None => false,
+    }
+}
+
+priv fn rt_bloodstream_gbuffer_active(core: RuntimeCore, bs: bloodstream.BloodstreamState) -> bool needs { sys.SysC, RtC } {
+    bs.active_zip_pack.is_some()
+        && bs.pass_rt.ready
+        && bs.pass_rt.gbuffers_enabled
+        && bs.pass_rt.gbuffer_ready
+        && core.gl_ready
+        && builtin_active(core, 0u32)
+}
+
+priv fn rt_sync_bloodstream_geometry_frame(
+    mut bs: bloodstream.BloodstreamState,
+    frame_bytes: [u8],
+) needs { gl_api.GlDispatch } {
+    bloodstream.pack_ubo(mut bs, frame_bytes)
+    if bloodstream.bs_has_pending_msfu(bs) {
+        let pending: [u8; 992] = bloodstream.bs_pending_msfu_bytes(bs)
+        if bloodstream.pr_apply_msfu_bytes_gpu(mut bs.pass_rt, pending) {
+            return
+        }
+    }
+    let iris: gpu.IrisUniformBlock = bloodstream.build_iris_uniforms_from_frame(
+        frame_bytes,
+        bs.pass_rt.view_w,
+        bs.pass_rt.view_h,
+    )
+    let std_frame: gpu.StdUniformFrame = gpu.StdUniformFrame.from_iris(iris)
+    let id: math.M4 = math.m4_identity()
+    let tex_mats: [math.M4; 8] = [
+        id,
+        bloodstream.pr_vanilla_lightmap_texture_matrix(),
+        id,
+        id,
+        id,
+        id,
+        id,
+        id,
+    ]
+    let _: u32 = bloodstream.pr_upload_geometry_frame_uniforms(mut bs.pass_rt, std_frame, tex_mats)
+}
+
+priv fn rt_snapshot_gbuffer_depthtex1(
+    rt: bloodstream.PassGraphRuntime,
+) -> bool needs { gl_api.GlDispatch, RtC } {
+    if rt_get_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED)
+        || !rt.ready
+        || !rt.gbuffers_enabled
+        || !rt.gbuffer_ready
+        || rt.pool.depth_fbo[1u64] == 0u32
+    {
+        return false
+    }
+    gl_api.GlDispatch.save_state()
+    let copied: bool = bloodstream.PassGraphRuntime.copy_depthtex1(rt)
+    gl_api.GlDispatch.restore_state()
+    if copied {
+        rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, true)
+    }
+    copied
+}
+
 priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
     let out: [u8; 124] = bloodstream.bs_export_shader_state_wire(bs)
     if out[wire.SHADER_STATE_OFF_ENABLED] != 0u8 {
@@ -1540,6 +1805,7 @@ priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
             if bs.pass_rt.depthtex1 != 0u32 && bs.pass_rt.depthtex1 <= I32_MAX_U32 {
                 wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_DEPTHTEX1, bs.pass_rt.depthtex1.to_i32())
             }
+            wire.put_i32_le(mut out, wire.SHADER_STATE_OFF_STAGE_PROGRAMS, 0i32)
             let i: u64 = 1u64
             while i < wire.SHADER_STATE_STAGE_COUNT {
                 let p: u32 = bs.pass_rt.stage_programs[i]
@@ -1584,9 +1850,21 @@ priv fn rt_publish_shader_frame_handles(
             let gbuf_fbo: u32 = if gb_i > 0i32 { gb_i.to_u32() } else { 0u32 }
             let shadow_fbo: u32 = if sh_i > 0i32 { sh_i.to_u32() } else { 0u32 }
             let depthtex1: u32 = if d1_i > 0i32 { d1_i.to_u32() } else { 0u32 }
+            let has_d1_flag: bool = (wire_buf[wire.SHADER_STATE_OFF_FLAGS] & wire.SHADER_STATE_FLAG_DEPTH_SNAPSHOT) != 0u8
+            let d1_fbo_raw: u32 = bs.pass_rt.pool.depth_fbo[1u64]
+            let depthtex1_fbo: u32 = if has_d1_flag
+                && depthtex1 > 0u32
+                && d1_fbo_raw != 0u32
+                && d1_fbo_raw <= I32_MAX_U32
+            {
+                d1_fbo_raw
+            } else {
+                0u32
+            }
             raw_write_u32(frame_addr + wire.HF_GBUFFER_FBO, gbuf_fbo)
             raw_write_u32(frame_addr + wire.HF_SHADOW_FBO, shadow_fbo)
             raw_write_u32(frame_addr + wire.HF_DEPTHTEX1, depthtex1)
+            raw_write_u32(frame_addr + wire.HF_DEPTHTEX1_FBO, depthtex1_fbo)
             rt_gl_aux_set_shader_frame_published(true)
             return
         }
@@ -1594,6 +1872,7 @@ priv fn rt_publish_shader_frame_handles(
     raw_write_u32(frame_addr + wire.HF_GBUFFER_FBO, 0u32)
     raw_write_u32(frame_addr + wire.HF_SHADOW_FBO, 0u32)
     raw_write_u32(frame_addr + wire.HF_DEPTHTEX1, 0u32)
+    raw_write_u32(frame_addr + wire.HF_DEPTHTEX1_FBO, 0u32)
     if rt_gl_aux_was_shader_frame_published() {
         rt_gl_aux_set_shader_frame_published(false)
     }
@@ -1658,8 +1937,26 @@ priv fn sync_bridge_from_core(
     let scale: f32 = if gs > 0.0f32 && std.f32.is_finite(gs) { gs } else { 1.0f32 }
     let lw: i32 = clamp_viewport_dim(if ww > 0i32 { ww } else { b.fb_width }, scale)
     let lh: i32 = clamp_viewport_dim(if wh > 0i32 { wh } else { b.fb_height }, scale)
-    b.config.insert("ui.viewport_w", "${lw}")
-    b.config.insert("ui.viewport_h", "${lh}")
+    let need_vw: bool = match b.config.lookup("ui.viewport_w") {
+        .Some(s) => match parse_u32_strict(s) {
+            .Some(v) => v != lw.to_u32(),
+            .None => true,
+        },
+        .None => true,
+    }
+    if need_vw {
+        b.config.insert("ui.viewport_w", "${lw}")
+    }
+    let need_vh: bool = match b.config.lookup("ui.viewport_h") {
+        .Some(s) => match parse_u32_strict(s) {
+            .Some(v) => v != lh.to_u32(),
+            .None => true,
+        },
+        .None => true,
+    }
+    if need_vh {
+        b.config.insert("ui.viewport_h", "${lh}")
+    }
     b.mouse_x = wire.get_f32_le(core.frame.bytes, wire.HF_MOUSE_X)
     b.mouse_y = wire.get_f32_le(core.frame.bytes, wire.HF_MOUSE_Y)
     b.mouse_buttons = wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS)
@@ -1710,8 +2007,12 @@ priv fn set_active_mod_slot_and_id(slot: u32, mod_id: str) needs { RtC } {
     }
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
-    b.active_mod_slot = slot
-    b.active_mod_id = mod_id.clone()
+    if b.active_mod_slot != slot {
+        b.active_mod_slot = slot
+    }
+    if !std.bytes.eq(b.active_mod_id, mod_id) {
+        b.active_mod_id = mod_id.clone()
+    }
 }
 
 priv fn set_active_mod_id(mod_id: str) needs { RtC } {
@@ -1725,7 +2026,9 @@ priv fn set_ui_owner(mod_id: str) needs { RtC } {
     }
     let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
     defer std.hot.box_put<ui.UiContext>(uh, move ctx)
-    ui.set_owner_mod(mut ctx, mod_id)
+    if !std.bytes.eq(ctx.owner_mod, mod_id) {
+        ui.set_owner_mod(mut ctx, mod_id)
+    }
 }
 
 priv fn resolve_dynamic_mod_label(core: RuntimeCore, slot: u32) -> str needs { RtC } {
@@ -2042,8 +2345,16 @@ priv fn apply_pack_and_knobs(
     }
 }
 
-// Packed u64 agent mouse-button mirror state in unused g_mrt_slots[4] (0..3 are state.blood,
-// 6 is SLOT_GL_AUX, 7 is SLOT_WORKER_POOL): held:8 | tap:8 | last_mirrored:8 | active:1.
+// Packed u64 agent mouse-button mirror state in g_mrt_slots[4] (0..3 are state.blood,
+// 5 is SLOT_RUNTIME_FLAGS, 6 is SLOT_GL_AUX, 7 is SLOT_WORKER_POOL):
+// held:8 | tap:8 | owned:8 | active:1.
+// `owned` tracks only button bits raised by this mirror (not already held externally
+// in HF_MOUSE_BUTTONS), so releasing an agent tap/hold never clears a pre-existing
+// physical hold on the same button. (Overlapping physical press after an agent hold
+// starts on the same button still requires separate adapter-side synthetic bitmasks.)
+// Events are recorded during control polls, and published/consumed solely at
+// HOOK_CLIENT_TICK so a post-tick poll cannot erase a tap before Java reads it or
+// stretch a polled tap across two ticks.
 priv const SLOT_AGENT_MOUSE_MIRROR: u32 = 4u32
 priv const RT_AGENT_MOUSE_BTN_MASK: u32 = 3u32
 
@@ -2090,7 +2401,7 @@ priv fn rt_apply_agent_mouse_mirror(
     }
     let held: u32 = (raw & 0xFFu64).to_u32() & RT_AGENT_MOUSE_BTN_MASK
     let tap: u32 = ((raw >> 8u64) & 0xFFu64).to_u32() & RT_AGENT_MOUSE_BTN_MASK
-    let last_mirrored: u32 = ((raw >> 16u64) & 0xFFu64).to_u32() & RT_AGENT_MOUSE_BTN_MASK
+    let prev_owned: u32 = ((raw >> 16u64) & 0xFFu64).to_u32() & RT_AGENT_MOUSE_BTN_MASK
     let was_active: bool = ((raw >> 24u64) & 1u64) != 0u64
     let mc_screen_open: bool = wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32
     let desired: u32 = if !suppressed && !mc_screen_open {
@@ -2112,19 +2423,25 @@ priv fn rt_apply_agent_mouse_mirror(
     } else {
         0u32
     }
-    let clear_mask: u32 = last_mirrored & (~keep_bot)
+    let external_now: u32 = (cur & (~prev_owned)) & RT_AGENT_MOUSE_BTN_MASK
+    let next_owned: u32 = desired & (~external_now) & (~keep_bot)
+    let clear_mask: u32 = prev_owned & (~keep_bot)
     let next_btns: u32 = (cur & (~clear_mask)) | desired
-    wire.put_u32_le(mut core.frame.bytes, wire.HF_MOUSE_BUTTONS, next_btns)
-    if frame_addr != 0u64 {
-        raw_write_u32(frame_addr + wire.HF_MOUSE_BUTTONS, next_btns)
+    if next_btns != cur {
+        wire.put_u32_le(mut core.frame.bytes, wire.HF_MOUSE_BUTTONS, next_btns)
+        if frame_addr != 0u64 {
+            raw_write_u32(frame_addr + wire.HF_MOUSE_BUTTONS, next_btns)
+        }
     }
-    let next_active: u64 = if desired != 0u32 { 1u64 } else { 0u64 }
+    let next_active: u64 = if next_owned != 0u32 { 1u64 } else { 0u64 }
     let next_raw: u64 = held.to_u64()
         | (next_tap.to_u64() << 8u64)
-        | (desired.to_u64() << 16u64)
+        | (next_owned.to_u64() << 16u64)
         | (next_active << 24u64)
-    RtC.mrt_slot_set(SLOT_AGENT_MOUSE_MIRROR, next_raw)
-    if desired != 0u32 { wire.OUT_MOVEMENT_OVERRIDE } else { 0u32 }
+    if next_raw != raw {
+        RtC.mrt_slot_set(SLOT_AGENT_MOUSE_MIRROR, next_raw)
+    }
+    if next_owned != 0u32 { wire.OUT_MOVEMENT_OVERRIDE } else { 0u32 }
 }
 
 priv fn drain_agent_actions(
@@ -2902,18 +3219,10 @@ priv fn is_valid_mc_font_nonlatin_dims(w: u32, h: u32) -> bool {
     h >= (w / 16u32) * 9u32
 }
 
-priv fn try_register_mc_font_json(mut ctx: ui.UiContext, id: str, json_bytes: [u8]) -> bool {
-    if json_bytes.len() == 0u64 || json_bytes.len() > MAX_MC_FONT_JSON_BYTES {
-        return false
-    }
-    let res = try {
-        ui.register_font_json(mut ctx.font_bridge, id, json_bytes)?
-    }
-    match res {
-        .Ok(_) => true,
-        .Err(_) => false,
-    }
-}
+priv const RT_FONT_INC_KEEP: u8 = 0u8
+priv const RT_FONT_INC_SET: u8 = 1u8
+priv const RT_FONT_INC_CLEAR: u8 = 2u8
+priv const RT_FONT_INC_DEFAULT_ID: str = "minecraft:include/default"
 
 priv fn rt_norm_mc_font_id(id: str) -> str {
     let raw: [u8] = id
@@ -2956,13 +3265,130 @@ priv fn clear_registered_mc_font_json(mut ctx: ui.UiContext, id: str) -> bool {
     clear_registered_mc_font_json_range(mut ctx, id, ctx.font_bridge.system.defs.len())
 }
 
-priv fn reset_mc_font_atlas_and_reload(core: RuntimeCore, mut ctx: ui.UiContext) {
-    ui.clear_resolved_atlas(mut ctx.font_bridge)
-    ctx.use_unicode_atlas = false
-    if core.mc_font_default_json.len() > 0u64 {
-        let _reloaded: bool = try_load_mc_default_font_json(
+priv fn rt_font_has_def(bridge: ui.UiFontBridge, norm_id: str) -> bool {
+    let i: u64 = 0u64
+    while i < bridge.system.defs.len() {
+        if std.bytes.eq(rt_norm_mc_font_id(bridge.system.defs[i].id), norm_id) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rt_font_move_first_def(mut src: ui.UiFontBridge, mut dst: ui.UiFontBridge) -> bool {
+    try {
+        let d = src.system.defs.remove(0u64)?
+        dst.system.defs.push(move d)
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+priv fn rt_font_partition_defs(
+    mut src: ui.UiFontBridge,
+    norm_id_a: str,
+    norm_id_b: str,
+    mut kept: ui.UiFontBridge,
+    mut removed: ui.UiFontBridge,
+) -> Vec<u8> {
+    let tags: Vec<u8> = Vec.with_capacity<u8>(src.system.defs.len())
+    while src.system.defs.len() > 0u64 {
+        let cur_norm: str = rt_norm_mc_font_id(src.system.defs[0u64].id)
+        let drop_it: bool = std.bytes.eq(cur_norm, norm_id_a)
+            || (norm_id_b.len() > 0u64 && std.bytes.eq(cur_norm, norm_id_b))
+        let moved: bool = if drop_it {
+            rt_font_move_first_def(mut src, mut removed)
+        } else {
+            rt_font_move_first_def(mut src, mut kept)
+        }
+        if !moved {
+            break
+        }
+        tags.push(if drop_it { 1u8 } else { 0u8 })
+    }
+    tags
+}
+
+priv fn rt_font_truncate_defs(mut bridge: ui.UiFontBridge, keep_len: u64) {
+    while bridge.system.defs.len() > keep_len {
+        let ok: bool = try {
+            let _d = bridge.system.defs.pop()?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+        if !ok {
+            break
+        }
+    }
+}
+
+priv fn rt_font_restore_defs(
+    mut dst: ui.UiFontBridge,
+    tags: [u8],
+    mut kept: ui.UiFontBridge,
+    mut removed: ui.UiFontBridge,
+) {
+    let i: u64 = 0u64
+    while i < tags.len() {
+        let ok: bool = if tags[i] == 1u8 {
+            rt_font_move_first_def(mut removed, mut dst)
+        } else {
+            rt_font_move_first_def(mut kept, mut dst)
+        }
+        if !ok {
+            break
+        }
+        i += 1u64
+    }
+}
+
+priv fn rt_font_prev_dirty_mask(bridge: ui.UiFontBridge) -> u32 {
+    let mask: u32 = bridge.dirty_mask | bridge.system.atlas.dirty_mask
+    let pages: u64 = ui.font_atlas_page_count(bridge.system.atlas)
+    let i: u64 = 0u64
+    while i < pages && i < 32u64 {
+        mask = mask | (1u32 << i.to_u32())
+        i += 1u64
+    }
+    mask
+}
+
+// Restages cached ascii.png and nonlatin_european.png pixels when falling back from
+// the paged Unicode atlas after Unicode replaced or cleared the legacy font texture.
+priv fn rt_restage_legacy_mc_fonts_if_needed(core: RuntimeCore, mut ctx: ui.UiContext) {
+    if ctx.use_unicode_atlas || core.mc_font_ascii_rgba.len() == 0u64 {
+        return
+    }
+    let exp_w: i32 = core.mc_font_ascii_w.to_i32()
+    let exp_h: i32 = (core.mc_font_ascii_w / 2u32).to_i32()
+    let has_pending: bool = ctx.font_dirty
+        && ctx.font_pixels_pending.len() > 0u64
+        && ctx.font_pending_w == exp_w
+        && ctx.font_pending_h == exp_h
+    if has_pending {
+        return
+    }
+    let legacy_tex_intact: bool = ctx.font_array_tex != 0u32
+        && ctx.font_array_layers == 1i32
+        && ctx.font_array_w == exp_w
+        && ctx.font_array_h == exp_h
+    if legacy_tex_intact {
+        return
+    }
+    if ui.load_mc_font_ascii(
+        mut ctx,
+        core.mc_font_ascii_rgba.view_of(),
+        core.mc_font_ascii_w,
+        core.mc_font_ascii_h,
+    ) && core.mc_font_nonlatin_rgba.len() > 0u64 {
+        let _ok_n: bool = ui.load_mc_font_nonlatin(
             mut ctx,
-            core.mc_font_default_json.view_of(),
+            core.mc_font_nonlatin_rgba.view_of(),
+            core.mc_font_nonlatin_w,
+            core.mc_font_nonlatin_h,
         )
     }
 }
@@ -3136,26 +3562,112 @@ priv fn rt_mc_font_has_known_cycle(bridge: ui.UiFontBridge, json_bytes: [u8]) ->
     false
 }
 
-priv fn try_load_mc_default_font_json(mut ctx: ui.UiContext, json_bytes: [u8]) -> bool {
-    if json_bytes.len() == 0u64 || json_bytes.len() > MAX_MC_FONT_JSON_BYTES {
+// Transactionally stages include/root font definition updates, reference resolution,
+// and space glyph insertion into a fresh UiFontBridge, committing only on success or
+// an allowed cycle-free MissingReference fallback. Deduplicates root and include
+// definitions on every commit, preserves previously allocated dirty page bits, restores
+// exact prior defs/providers/atlas on hard errors, and restages legacy ASCII/nonlatin
+// pixels when switching back from Unicode after the legacy GPU texture was replaced.
+priv fn rt_font_apply_staged(
+    core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    inc_op: u8,
+    inc_bytes: [u8],
+    root_bytes: [u8],
+) -> bool {
+    let inc_tmp: ui.UiFontBridge = ui.UiFontBridge.new()
+    if inc_op == RT_FONT_INC_SET {
+        if inc_bytes.len() == 0u64 || inc_bytes.len() > MAX_MC_FONT_JSON_BYTES {
+            return false
+        }
+        let inc_res = try {
+            ui.register_font_json(mut inc_tmp, RT_FONT_INC_DEFAULT_ID, inc_bytes)?
+        }
+        match inc_res {
+            .Ok(_) => {},
+            .Err(_) => return false,
+        }
+    } else if inc_op == RT_FONT_INC_CLEAR {
+        if !rt_font_has_def(ctx.font_bridge, RT_FONT_INC_DEFAULT_ID) {
+            return true
+        }
+    } else if root_bytes.len() == 0u64 || root_bytes.len() > MAX_MC_FONT_JSON_BYTES {
         return false
     }
-    // Minecraft 1.20+ default.json delegates to include/* via "reference" providers
-    // whose target JSONs are not always streamed yet. Accept valid descriptors whose
-    // only error is MissingReference, after verifying no direct self-reference or
-    // cycle exists among already-registered definitions (load_default_font_json rolls
-    // back defs and keeps ctx.use_unicode_atlas unchanged so ascii.png remains active).
+
+    if root_bytes.len() == 0u64 {
+        if inc_op == RT_FONT_INC_SET {
+            let _: bool = clear_registered_mc_font_json(mut ctx, RT_FONT_INC_DEFAULT_ID)
+            let _: bool = rt_font_move_first_def(mut inc_tmp, mut ctx.font_bridge)
+            return true
+        }
+        let _: bool = clear_registered_mc_font_json(mut ctx, RT_FONT_INC_DEFAULT_ID)
+        let was_uni: bool = ctx.use_unicode_atlas
+        ui.clear_resolved_atlas(mut ctx.font_bridge)
+        ctx.use_unicode_atlas = false
+        if was_uni {
+            rt_restage_legacy_mc_fonts_if_needed(core, mut ctx)
+        }
+        return true
+    }
+
+    let root_norm: str = rt_norm_mc_font_id(ctx.font_bridge.root_id)
+    let remove_b: str = if inc_op == RT_FONT_INC_KEEP { "" } else { RT_FONT_INC_DEFAULT_ID }
+    let prev_dirty: u32 = rt_font_prev_dirty_mask(ctx.font_bridge)
+    let staged: ui.UiFontBridge = ui.UiFontBridge.new()
+    staged.root_id = ctx.font_bridge.root_id.clone()
+    staged.system.opts = ctx.font_bridge.system.opts
+    let backup: ui.UiFontBridge = ui.UiFontBridge.new()
+    let tags: Vec<u8> = rt_font_partition_defs(mut ctx.font_bridge, root_norm, remove_b, mut staged, mut backup)
+    let kept_len: u64 = staged.system.defs.len()
+    if inc_op == RT_FONT_INC_SET {
+        let _: bool = rt_font_move_first_def(mut inc_tmp, mut staged)
+    }
+
     let res = try {
-        ui.load_default_font_json(mut ctx, json_bytes)?
+        ui.load_default_json(mut staged, root_bytes)?
     }
     match res {
-        .Ok { .. } => true,
-        .Err(err) => match err {
-            .MissingReference => ui.is_valid_mc_font_json_with_references(json_bytes)
-                && !rt_mc_font_has_known_cycle(ctx.font_bridge, json_bytes),
-            _ => false,
+        .Ok { .. } => {
+            staged.dirty_mask = staged.dirty_mask | prev_dirty
+            staged.system.atlas.dirty_mask = staged.system.atlas.dirty_mask | prev_dirty
+            let _old: ui.UiFontBridge = std.mem.replace<ui.UiFontBridge>(mut ctx.font_bridge, move staged)
+            ctx.use_unicode_atlas = true
+            true
+        },
+        .Err(err) => {
+            // Minecraft 1.20+ default.json delegates to include/* via "reference" providers
+            // whose target JSONs are not always streamed yet. Accept valid descriptors whose
+            // only error is MissingReference, after verifying no cycle exists among registered
+            // definitions.
+            let allowed_missing: bool = match err {
+                .MissingReference => ui.is_valid_mc_font_json_with_references(root_bytes)
+                    && !rt_mc_font_has_known_cycle(staged, root_bytes),
+                _ => false,
+            }
+            if allowed_missing {
+                staged.system.providers.clear()
+                staged.dirty_mask = staged.dirty_mask | prev_dirty
+                staged.system.atlas.dirty_mask = staged.system.atlas.dirty_mask | prev_dirty
+                let was_uni: bool = ctx.use_unicode_atlas
+                let _old: ui.UiFontBridge = std.mem.replace<ui.UiFontBridge>(mut ctx.font_bridge, move staged)
+                ctx.use_unicode_atlas = false
+                if was_uni {
+                    rt_restage_legacy_mc_fonts_if_needed(core, mut ctx)
+                }
+                true
+            } else {
+                rt_font_truncate_defs(mut staged, kept_len)
+                rt_font_restore_defs(mut ctx.font_bridge, tags.view_of(), mut staged, mut backup)
+                false
+            }
         },
     }
+}
+
+priv fn try_load_mc_default_font_json(core: RuntimeCore, mut ctx: ui.UiContext, json_bytes: [u8]) -> bool {
+    let empty: [u8; 0] = []
+    rt_font_apply_staged(core, mut ctx, RT_FONT_INC_KEEP, empty, json_bytes)
 }
 
 priv fn try_load_clot_default_font_json(core: RuntimeCore, mut ctx: ui.UiContext) needs { sys.SysC } {
@@ -3178,7 +3690,7 @@ priv fn try_load_clot_default_font_json(core: RuntimeCore, mut ctx: ui.UiContext
                             true
                         }
                         if ok {
-                            let _loaded: bool = try_load_mc_default_font_json(mut ctx, buf.view_of())
+                            let _loaded: bool = try_load_mc_default_font_json(core, mut ctx, buf.view_of())
                             return
                         }
                     }
@@ -3237,7 +3749,7 @@ pub fn apply_pending_mc_fonts(core: RuntimeCore) needs { sys.SysC, RtC } {
         )
     }
     if core.mc_font_default_json.len() > 0u64 {
-        let _ok_j: bool = try_load_mc_default_font_json(mut ctx, core.mc_font_default_json.view_of())
+        let _ok_j: bool = try_load_mc_default_font_json(core, mut ctx, core.mc_font_default_json.view_of())
     } else if has_clot {
         try_load_clot_default_font_json(core, mut ctx)
     }
@@ -4486,9 +4998,7 @@ priv fn poll_control_inner(
     }
     let _cmds_ok: bool = drain_agent_actions(mut core, mut mods)
     let key_suppressed: bool = marrow_screen_consuming_keys(core, mods, 0u32)
-    let mouse_suppressed: bool = key_suppressed || rt_has_open_marrow_panel(core, mods)
     let key_out: u32 = rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, key_suppressed, false)
-        | rt_apply_agent_mouse_mirror(mut core, frame_addr, mouse_suppressed, false)
     if frame_addr != 0u64 {
         let cur_out: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_OUT_FLAGS) | key_out
         let final_out: u32 = if core.agent.quit_requested { cur_out | wire.OUT_QUIT } else { cur_out }
@@ -4569,6 +5079,8 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core.mouse_clicked = false
     core.mouse_right_clicked = false
     rt_reset_agent_mouse_mirror()
+    rt_reset_runtime_flags()
+    write_right_excl_x(mut core, frame_addr, 0i32)
     core.key_mods = 0u8
     core.typed_chars.clear()
     core.scroll_y = 0.0f32
@@ -4796,6 +5308,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     core.bot_driving = false
     core.bot_hotbar_key = 0u32
     rt_reset_agent_mouse_mirror()
+    rt_reset_runtime_flags()
     core.prev_target_block_id = 0u32
     core.frame_begin_ns = 0u64
     core.ui_icons_dirty = false
@@ -4811,9 +5324,13 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
             raw_write_u32(core.frame_addr + wire.HF_GBUFFER_FBO, 0u32)
             raw_write_u32(core.frame_addr + wire.HF_SHADOW_FBO, 0u32)
             raw_write_u32(core.frame_addr + wire.HF_DEPTHTEX1, 0u32)
+            raw_write_u32(core.frame_addr + wire.HF_DEPTHTEX1_FBO, 0u32)
         }
+        write_right_excl_x(mut core, core.frame_addr, 0i32)
         write_active_mask(core.frame_addr, 0u64)
         core.frame_addr = 0u64
+    } else {
+        write_right_excl_x(mut core, 0u64, 0i32)
     }
 
     let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
@@ -4933,6 +5450,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     let dyn_dispatched: bool = false
 
     if hook_bit == wire.HOOK_FRAME_BEGIN {
+        rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
         core.frame_begin_ns = t_start
         core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
@@ -5259,39 +5777,39 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_WORLD_SHADOW {
-        if mods.bloodstream.active_zip_pack.is_some()
-            && mods.bloodstream.pass_rt.ready
-            && core.gl_ready
-            && builtin_active(core, 0u32)
-        {
-            if bloodstream.PassGraphRuntime.bind_stage_pass(mods.bloodstream.pass_rt, "shadow") {
-                bloodstream.PassGraphRuntime.mark_shadow_bound(mut mods.bloodstream.pass_rt)
+        if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {
+            if rt_resolve_gbuffer_stage_program(mods.bloodstream.pass_rt, "shadow") != 0u32 {
+                rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
+                if rt_bind_gbuffer_stage_id(mods.bloodstream.pass_rt, RT_STAGE_ID_SHADOW) {
+                    bloodstream.PassGraphRuntime.mark_shadow_bound(mut mods.bloodstream.pass_rt)
+                }
             }
         }
     } else if hook_bit == wire.HOOK_WORLD_GBUFFER {
-        if mods.bloodstream.active_zip_pack.is_some()
-            && mods.bloodstream.pass_rt.ready
-            && mods.bloodstream.pass_rt.gbuffers_enabled
-            && mods.bloodstream.pass_rt.gbuffer_ready
-            && core.gl_ready
-            && builtin_active(core, 0u32)
-        {
-            let bound_gb: bool = bloodstream.PassGraphRuntime.bind_stage_pass(mods.bloodstream.pass_rt, "gbuffers_terrain")
-                || bloodstream.PassGraphRuntime.bind_stage_pass(mods.bloodstream.pass_rt, "gbuffers_basic")
-            if bound_gb {
-                bloodstream.PassGraphRuntime.mark_gbuffers_bound(mut mods.bloodstream.pass_rt)
+        if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {
+            rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
+            if rt_resolve_gbuffer_stage_program(mods.bloodstream.pass_rt, "gbuffers_terrain") != 0u32 {
+                rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
+                if rt_bind_gbuffer_stage_id(mods.bloodstream.pass_rt, RT_STAGE_ID_GBUFFERS_TERRAIN) {
+                    bloodstream.PassGraphRuntime.mark_gbuffers_bound(mut mods.bloodstream.pass_rt)
+                }
             }
         }
     } else if hook_bit == wire.HOOK_WORLD_DEFERRED {
         // Fullscreen deferred, composite, and final passes execute in topological order
         // during HOOK_WORLD_POST via PassGraphRuntime.execute_with_targets.
     } else if hook_bit == wire.HOOK_WORLD_TRANSLUCENT {
-        if mods.bloodstream.active_zip_pack.is_some()
-            && mods.bloodstream.pass_rt.ready
-            && core.gl_ready
-            && builtin_active(core, 0u32)
-        {
-            let _bound_tr: bool = bloodstream.PassGraphRuntime.bind_stage_pass(mods.bloodstream.pass_rt, "gbuffers_water")
+        if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {
+            if rt_resolve_gbuffer_stage_program(mods.bloodstream.pass_rt, "gbuffers_water") != 0u32 {
+                rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
+                // bind_stage_pass calls PassGraphRuntime.copy_depthtex1 once per frame on
+                // translucent water stages via its per-runtime stage gate, avoiding double blits.
+                if rt_bind_gbuffer_stage_id(mods.bloodstream.pass_rt, RT_STAGE_ID_GBUFFERS_WATER) {
+                    rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, true)
+                }
+            } else {
+                let _snap_ok: bool = rt_snapshot_gbuffer_depthtex1(mods.bloodstream.pass_rt)
+            }
         }
     } else if hook_bit == wire.HOOK_WORLD_POST {
         maybe_init_gl(mut core, false)
@@ -5327,6 +5845,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         } else {
             core.agent.last_gpu_ns = 0u64
         }
+        rt_set_runtime_flag(RT_FLAG_DEPTHTEX1_COPIED, false)
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_HUD_2D {
         maybe_init_gl(mut core, true)
@@ -5362,168 +5881,216 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             || bitmap_get(core.keys_down, marrow.KEY_LEFT_SHIFT)
             || bitmap_get(core.keys_down, marrow.KEY_RIGHT_SHIFT)
 
-        let ctx_begin: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-        if core.ui_icons_dirty {
-            rt_gl_aux_invalidate_icons()
-            preload_ui_icons(mut core, mut ctx_begin)
-        }
-        rt_gl_aux_stage_missing_icons(core, mut ctx_begin)
-        ui.begin_frame_logical(mut ctx_begin, log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
-        let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
-        ui.set_frame_time_ms(mut ctx_begin, wall_time_ns / 1_000_000u64)
-        ui.set_right_click(mut ctx_begin, mrclicked)
-        ui.set_shift_down(mut ctx_begin, shift_down)
-        std.hot.box_put<ui.UiContext>(uh, move ctx_begin)
-
-        sync_bridge_from_core(mut core, false, false, frame_addr)
-        if vmouse_active {
-            let b_vm: HostBridge = std.hot.box_take<HostBridge>(bh)
-            b_vm.mouse_x = mx
-            b_vm.mouse_y = my
-            b_vm.mouse_buttons = vmouse_buttons
-            std.hot.box_put<HostBridge>(bh, move b_vm)
-        }
-        if builtin_active(core, 0u32) {
-            set_active_mod_id("bloodstream")
-            set_ui_owner("bloodstream")
-            let tm: u64 = std.sys.Clock.now()
-            let ctx_bs: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            let mods_area: Option<marrow.Rect> = provide { RuntimeHost(bh), RuntimeGpu(bh) } {
-                bloodstream.on_hud_ui(mut mods.bloodstream, mut ctx_bs)
-            }
-            std.hot.box_put<ui.UiContext>(uh, move ctx_bs)
-            if mods_area is .Some(area) {
-                provide { RuntimeHost(bh), RuntimeUi(uh) } {
-                    probe.render_mods_tab(mut mods.bloodstream.probe_state, area)
+        let hud_hidden: bool = rt_hud_is_hidden()
+        let has_hud_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
+        if hud_hidden && !has_hud_dyn {
+            let ctx_begin: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            ui.begin_frame_logical(mut ctx_begin, log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
+            let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
+            ui.set_frame_time_ms(mut ctx_begin, wall_time_ns / 1_000_000u64)
+            ui.set_right_click(mut ctx_begin, mrclicked)
+            ui.set_shift_down(mut ctx_begin, shift_down)
+            ctx_begin.last_uploaded_bytes_48 = 0u64
+            std.hot.box_put<ui.UiContext>(uh, move ctx_begin)
+            write_right_excl_x(mut core, frame_addr, 0i32)
+            rt_sync_bridge_pose_and_screen(core)
+            let b_tm: HostBridge = std.hot.box_take<HostBridge>(bh)
+            sync_bridge_mod_timings(core, mut b_tm)
+            std.hot.box_put<HostBridge>(bh, move b_tm)
+            dyn_dispatched = true
+            let need_video: bool = video.RecordSession.is_active(core.agent.rec) || core.mvid.active
+            if core.gl_ready {
+                if need_video {
+                    gl_api.GlDispatch.save_state()
+                    gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
+                    mvid_capture_gl_frame(mut core, fbw, fbh)
+                    gl_api.GlDispatch.restore_state()
                 }
-            }
-            record_mod_timing(mut core, 0u32, tm, std.sys.Clock.now(), true)
-        }
-        if builtin_active(core, 1u32) {
-            set_active_mod_id("vitals")
-            set_ui_owner("vitals")
-            let tm: u64 = std.sys.Clock.now()
-            let ctx_vt: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            provide { RuntimeHost(bh) } {
-                vitals.on_hud_ui(mut mods.vitals, mut ctx_vt)
-            }
-            std.hot.box_put<ui.UiContext>(uh, move ctx_vt)
-            record_mod_timing(mut core, 1u32, tm, std.sys.Clock.now(), true)
-        }
-        if builtin_active(core, 3u32) {
-            set_active_mod_id("probe")
-            set_ui_owner("probe")
-            let tm: u64 = std.sys.Clock.now()
-            let ctx_pr: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            provide { RuntimeHost(bh) } {
-                probe.on_hud_ui(mut mods.probe, mut ctx_pr)
-            }
-            std.hot.box_put<ui.UiContext>(uh, move ctx_pr)
-            record_mod_timing(mut core, 3u32, tm, std.sys.Clock.now(), true)
-        }
-        if builtin_active(core, 4u32) {
-            set_active_mod_id("siphon")
-            set_ui_owner("siphon")
-            let tm: u64 = std.sys.Clock.now()
-            provide { RuntimeUi(uh) } {
-                siphon.on_hud(mods.siphon)
-            }
-            record_mod_timing(mut core, 4u32, tm, std.sys.Clock.now(), true)
-        }
-        if builtin_active(core, EMBER_MOD_SLOT) {
-            ensure_ember_init(mut mods, bh)
-            set_active_mod_id("ember")
-            set_ui_owner("ember")
-            let tm: u64 = std.sys.Clock.now()
-            provide { RuntimeUi(uh) } {
-                ember.on_hud(mods.ember)
-            }
-            record_mod_timing(mut core, EMBER_MOD_SLOT, tm, std.sys.Clock.now(), true)
-        }
-        let overlay_open: bool = false
-        if core.showcase_enabled && builtin_active(core, SHOWCASE_MOD_SLOT) && mods.showcase.open {
-            set_active_mod_id("showcase")
-            set_ui_owner("showcase")
-            let tm: u64 = std.sys.Clock.now()
-            let ctx_sc: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            provide { RuntimeHost(bh) } {
-                showcase.render_showcase_ui_with_host(mut mods.showcase, mut ctx_sc, log_w.to_f32(), log_h.to_f32())
-            }
-            std.hot.box_put<ui.UiContext>(uh, move ctx_sc)
-            record_mod_timing(mut core, SHOWCASE_MOD_SLOT, tm, std.sys.Clock.now(), true)
-            if mods.showcase.open {
-                overlay_open = true
+            } else if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
+                mvid_finalize(mut core)
             }
         } else {
-            core.agent.mod_last_us[SHOWCASE_MOD_SLOT.to_u64()] = 0u32
-        }
+            let ctx_begin: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            if !hud_hidden && core.ui_icons_dirty {
+                rt_gl_aux_invalidate_icons()
+                preload_ui_icons(mut core, mut ctx_begin)
+            }
+            if !hud_hidden {
+                rt_gl_aux_stage_missing_icons(core, mut ctx_begin)
+            }
+            ui.begin_frame_logical(mut ctx_begin, log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
+            let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
+            ui.set_frame_time_ms(mut ctx_begin, wall_time_ns / 1_000_000u64)
+            ui.set_right_click(mut ctx_begin, mrclicked)
+            ui.set_shift_down(mut ctx_begin, shift_down)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_begin)
 
-        clear_dynamic_mod_context(hook_bit)
-        out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
-        dyn_dispatched = true
-        out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
-        let ctx_cur: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-        rt_inv_draw_core_carried(mut ctx_cur, core)
-        std.hot.box_put<ui.UiContext>(uh, move ctx_cur)
-        let b_tm: HostBridge = std.hot.box_take<HostBridge>(bh)
-        sync_bridge_mod_timings(core, mut b_tm)
-        std.hot.box_put<HostBridge>(bh, move b_tm)
-        if overlay_open {
-            out_flags = (out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
-        }
+            sync_bridge_from_core(mut core, false, false, frame_addr)
+            if vmouse_active {
+                let b_vm: HostBridge = std.hot.box_take<HostBridge>(bh)
+                b_vm.mouse_x = mx
+                b_vm.mouse_y = my
+                b_vm.mouse_buttons = vmouse_buttons
+                std.hot.box_put<HostBridge>(bh, move b_vm)
+            }
+            let overlay_open: bool = false
+            if !hud_hidden {
+                if builtin_active(core, 0u32) {
+                    set_active_mod_id("bloodstream")
+                    set_ui_owner("bloodstream")
+                    let tm: u64 = std.sys.Clock.now()
+                    let ctx_bs: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                    let mods_area: Option<marrow.Rect> = provide { RuntimeHost(bh), RuntimeGpu(bh) } {
+                        bloodstream.on_hud_ui(mut mods.bloodstream, mut ctx_bs)
+                    }
+                    std.hot.box_put<ui.UiContext>(uh, move ctx_bs)
+                    if mods_area is .Some(area) {
+                        provide { RuntimeHost(bh), RuntimeUi(uh) } {
+                            probe.render_mods_tab(mut mods.bloodstream.probe_state, area)
+                        }
+                    }
+                    record_mod_timing(mut core, 0u32, tm, std.sys.Clock.now(), true)
+                }
+                if builtin_active(core, 1u32) {
+                    set_active_mod_id("vitals")
+                    set_ui_owner("vitals")
+                    let tm: u64 = std.sys.Clock.now()
+                    let ctx_vt: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                    provide { RuntimeHost(bh) } {
+                        vitals.on_hud_ui(mut mods.vitals, mut ctx_vt)
+                    }
+                    std.hot.box_put<ui.UiContext>(uh, move ctx_vt)
+                    record_mod_timing(mut core, 1u32, tm, std.sys.Clock.now(), true)
+                }
+                if builtin_active(core, 3u32) {
+                    set_active_mod_id("probe")
+                    set_ui_owner("probe")
+                    let tm: u64 = std.sys.Clock.now()
+                    let ctx_pr: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                    provide { RuntimeHost(bh) } {
+                        probe.on_hud_ui(mut mods.probe, mut ctx_pr)
+                    }
+                    std.hot.box_put<ui.UiContext>(uh, move ctx_pr)
+                    record_mod_timing(mut core, 3u32, tm, std.sys.Clock.now(), true)
+                }
+                if builtin_active(core, 4u32) {
+                    set_active_mod_id("siphon")
+                    set_ui_owner("siphon")
+                    let tm: u64 = std.sys.Clock.now()
+                    provide { RuntimeUi(uh) } {
+                        siphon.on_hud(mods.siphon)
+                    }
+                    record_mod_timing(mut core, 4u32, tm, std.sys.Clock.now(), true)
+                }
+                if builtin_active(core, EMBER_MOD_SLOT) {
+                    ensure_ember_init(mut mods, bh)
+                    set_active_mod_id("ember")
+                    set_ui_owner("ember")
+                    let tm: u64 = std.sys.Clock.now()
+                    provide { RuntimeUi(uh) } {
+                        ember.on_hud(mods.ember)
+                    }
+                    record_mod_timing(mut core, EMBER_MOD_SLOT, tm, std.sys.Clock.now(), true)
+                }
+                if core.showcase_enabled && builtin_active(core, SHOWCASE_MOD_SLOT) && mods.showcase.open {
+                    set_active_mod_id("showcase")
+                    set_ui_owner("showcase")
+                    let tm: u64 = std.sys.Clock.now()
+                    let ctx_sc: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                    provide { RuntimeHost(bh) } {
+                        showcase.render_showcase_ui_with_host(mut mods.showcase, mut ctx_sc, log_w.to_f32(), log_h.to_f32())
+                    }
+                    std.hot.box_put<ui.UiContext>(uh, move ctx_sc)
+                    record_mod_timing(mut core, SHOWCASE_MOD_SLOT, tm, std.sys.Clock.now(), true)
+                    if mods.showcase.open {
+                        overlay_open = true
+                    }
+                } else {
+                    core.agent.mod_last_us[SHOWCASE_MOD_SLOT.to_u64()] = 0u32
+                }
+            } else {
+                core.agent.mod_last_us[SHOWCASE_MOD_SLOT.to_u64()] = 0u32
+            }
 
-        if core.gl_ready {
-            let ctx_end: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            let need_font_warn: bool = !ctx_end.mc_font_loaded
-            let need_icons: bool = rt_gl_aux_prepare_icon_work(core, mut ctx_end)
-            let need_ui_gl: bool = ui.has_pending_gpu_work(ctx_end)
-            let need_video: bool = video.RecordSession.is_active(core.agent.rec) || core.mvid.active
-            let ui_drew: bool = false
-            if need_icons || need_ui_gl || need_video {
-                gl_api.GlDispatch.save_state()
-                if need_icons {
-                    let _baked_icons: u32 = rt_gl_aux_drain_icons(core, mut ctx_end)
+            clear_dynamic_mod_context(hook_bit)
+            out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
+            dyn_dispatched = true
+            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+            let ctx_cur: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            if !hud_hidden {
+                rt_inv_draw_core_carried(mut ctx_cur, core)
+            }
+            let right_excl_x: i32 = if hud_hidden || (ctx_cur.nodes.len() == 0u64 && !ui.has_pending_draws(ctx_cur)) {
+                0i32
+            } else {
+                ui.right_panel_exclusion_x(ctx_cur)
+            }
+            std.hot.box_put<ui.UiContext>(uh, move ctx_cur)
+            write_right_excl_x(mut core, frame_addr, right_excl_x)
+            let b_tm: HostBridge = std.hot.box_take<HostBridge>(bh)
+            sync_bridge_mod_timings(core, mut b_tm)
+            std.hot.box_put<HostBridge>(bh, move b_tm)
+            if overlay_open {
+                out_flags = (out_flags & (~wire.OUT_GRAB_CURSOR)) | wire.OUT_UNGRAB_CURSOR
+            }
+
+            if core.gl_ready {
+                let ctx_end: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+                let need_font_warn: bool = !hud_hidden && !ctx_end.mc_font_loaded
+                let need_icons: bool = if hud_hidden { false } else { rt_gl_aux_prepare_icon_work(core, mut ctx_end) }
+                let need_ui_gl: bool = if hud_hidden {
+                    ctx_end.gpu_ready && ui.has_pending_draws(ctx_end)
+                } else {
+                    ui.has_pending_gpu_work(ctx_end)
                 }
-                if (ctx_end.gpu_ready && ui.has_pending_draws(ctx_end)) || need_video {
-                    gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
-                }
-                if need_ui_gl || ui.has_pending_gpu_work(ctx_end) {
-                    ui.flush_gpu_gl(mut ctx_end)
+                let need_video: bool = video.RecordSession.is_active(core.agent.rec) || core.mvid.active
+                let ui_drew: bool = false
+                if need_icons || need_ui_gl || need_video {
+                    gl_api.GlDispatch.save_state()
+                    if need_icons {
+                        let _baked_icons: u32 = rt_gl_aux_drain_icons(core, mut ctx_end)
+                    }
+                    if (ctx_end.gpu_ready && ui.has_pending_draws(ctx_end)) || need_video {
+                        gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
+                    }
+                    if need_ui_gl || (!hud_hidden && ui.has_pending_gpu_work(ctx_end)) {
+                        ui.flush_gpu_gl(mut ctx_end)
+                    } else {
+                        if ui.has_pending_draws(ctx_end) {
+                            ui.assemble_layers_48(mut ctx_end)
+                            ctx_end.inst_count = ctx_end.inst_count_48
+                        }
+                        ctx_end.last_uploaded_bytes_48 = 0u64
+                    }
+                    ui_drew = ctx_end.gpu_ready && ctx_end.inst_count > 0u32
+                    std.hot.box_put<ui.UiContext>(uh, move ctx_end)
+                    if need_video {
+                        mvid_capture_gl_frame(mut core, fbw, fbh)
+                    }
+                    gl_api.GlDispatch.restore_state()
                 } else {
                     if ui.has_pending_draws(ctx_end) {
                         ui.assemble_layers_48(mut ctx_end)
                         ctx_end.inst_count = ctx_end.inst_count_48
                     }
                     ctx_end.last_uploaded_bytes_48 = 0u64
+                    std.hot.box_put<ui.UiContext>(uh, move ctx_end)
                 }
-                ui_drew = ctx_end.gpu_ready && ctx_end.inst_count > 0u32
-                std.hot.box_put<ui.UiContext>(uh, move ctx_end)
-                if need_video {
-                    mvid_capture_gl_frame(mut core, fbw, fbh)
+                if need_font_warn && rt_gl_aux_take_mc_font_warn() {
+                    agent.record_log(
+                        mut core.agent,
+                        2u8,
+                        "runtime",
+                        "MC_FONT_NOT_LOADED: real Minecraft ascii.png has not been uploaded by host",
+                        "",
+                    )
                 }
-                gl_api.GlDispatch.restore_state()
-            } else {
-                if ui.has_pending_draws(ctx_end) {
-                    ui.assemble_layers_48(mut ctx_end)
-                    ctx_end.inst_count = ctx_end.inst_count_48
+                if ui_drew {
+                    agent.record_draw_calls(mut core.agent, 1u32)
                 }
-                ctx_end.last_uploaded_bytes_48 = 0u64
-                std.hot.box_put<ui.UiContext>(uh, move ctx_end)
+            } else if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
+                mvid_finalize(mut core)
             }
-            if need_font_warn && rt_gl_aux_take_mc_font_warn() {
-                agent.record_log(
-                    mut core.agent,
-                    2u8,
-                    "runtime",
-                    "MC_FONT_NOT_LOADED: real Minecraft ascii.png has not been uploaded by host",
-                    "",
-                )
-            }
-            if ui_drew {
-                agent.record_draw_calls(mut core.agent, 1u32)
-            }
-        } else if core.mvid.active && core.agent.rec.state != video.RecordState.Recording {
-            mvid_finalize(mut core)
         }
         if vmouse_active {
             rt_gl_aux_consume_agent_mouse_edges()
@@ -6785,11 +7352,18 @@ priv fn apply_config_inner(
             let uh_f: u64 = ui_handle()
             if uh_f != 0u64 {
                 let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
-                let removed: bool = clear_registered_mc_font_json(mut ctx_f, "minecraft:include/default")
-                if removed {
-                    reset_mc_font_atlas_and_reload(core, mut ctx_f)
-                }
+                let empty: [u8; 0] = []
+                let ok_clr: bool = rt_font_apply_staged(
+                    core,
+                    mut ctx_f,
+                    RT_FONT_INC_CLEAR,
+                    empty,
+                    core.mc_font_default_json.view_of(),
+                )
                 std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
+                if !ok_clr {
+                    return -2i32
+                }
             }
         } else {
             let .Some(json_bytes) = decode_hex_strict(val, MAX_MC_FONT_JSON_BYTES) else {
@@ -6798,15 +7372,13 @@ priv fn apply_config_inner(
             let uh_f: u64 = ui_handle()
             if uh_f != 0u64 {
                 let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
-                let prev_defs: u64 = ctx_f.font_bridge.system.defs.len()
-                let ok_inc: bool = try_register_mc_font_json(
+                let ok_inc: bool = rt_font_apply_staged(
+                    core,
                     mut ctx_f,
-                    "minecraft:include/default",
+                    RT_FONT_INC_SET,
                     json_bytes.view_of(),
+                    core.mc_font_default_json.view_of(),
                 )
-                if ok_inc && clear_registered_mc_font_json_range(mut ctx_f, "minecraft:include/default", prev_defs) {
-                    reset_mc_font_atlas_and_reload(core, mut ctx_f)
-                }
                 std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
                 if !ok_inc {
                     return -2i32
@@ -6835,7 +7407,7 @@ priv fn apply_config_inner(
         let uh_f: u64 = ui_handle()
         if uh_f != 0u64 {
             let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
-            let ok_j: bool = try_load_mc_default_font_json(mut ctx_f, json_bytes.view_of())
+            let ok_j: bool = try_load_mc_default_font_json(core, mut ctx_f, json_bytes.view_of())
             std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
             if !ok_j {
                 return -2i32
