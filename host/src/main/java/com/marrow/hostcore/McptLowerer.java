@@ -13,6 +13,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,7 +30,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -363,8 +365,146 @@ public final class McptLowerer {
     private final int unresolvedCount;
     private final int skippedCount;
     private final HostDiagRing diag;
+    private static final String[] EMPTY_STRINGS = new String[0];
+
     private final ConcurrentHashMap<String, Boolean> bootstrapVerifiedRendererTypes;
-    private final Map<ClassLoader, ConcurrentHashMap<String, Boolean>> verifiedRendererTypesByLoader;
+    private final Map<WeakLoaderKey, ConcurrentHashMap<String, Boolean>> verifiedRendererTypesByLoader;
+    private final ReferenceQueue<ClassLoader> verifiedRendererLoaderQueue;
+
+    private static final class WeakLoaderKey extends WeakReference<ClassLoader> {
+        final int identityHash;
+
+        WeakLoaderKey(ClassLoader loader, ReferenceQueue<ClassLoader> queue) {
+            super(loader, queue);
+            this.identityHash = System.identityHashCode(loader);
+        }
+
+        @Override
+        public int hashCode() {
+            return identityHash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            ClassLoader mine = get();
+            if (mine == null) {
+                return false;
+            }
+            if (obj instanceof WeakLoaderKey) {
+                WeakLoaderKey other = (WeakLoaderKey) obj;
+                return identityHash == other.identityHash && mine == other.get();
+            }
+            if (obj instanceof LoaderLookupKey) {
+                LoaderLookupKey other = (LoaderLookupKey) obj;
+                return identityHash == other.identityHash && mine == other.loader;
+            }
+            return false;
+        }
+    }
+
+    private static final class LoaderLookupKey {
+        final ClassLoader loader;
+        final int identityHash;
+
+        LoaderLookupKey(ClassLoader loader) {
+            this.loader = loader;
+            this.identityHash = System.identityHashCode(loader);
+        }
+
+        @Override
+        public int hashCode() {
+            return identityHash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (obj instanceof WeakLoaderKey) {
+                WeakLoaderKey other = (WeakLoaderKey) obj;
+                return identityHash == other.identityHash && loader == other.get();
+            }
+            if (obj instanceof LoaderLookupKey) {
+                LoaderLookupKey other = (LoaderLookupKey) obj;
+                return identityHash == other.identityHash && loader == other.loader;
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Immutable point-in-time snapshot of verified renderer type internal names for one
+     * {@link ClassLoader} scope (or the bootstrap scope when {@code null}).
+     *
+     * <p>Capturing one snapshot via {@link #snapshotRendererVerdicts(ClassLoader, String)} and
+     * passing it to both {@link #cacheKeyForSnapshot(RendererVerdictSnapshot, String, boolean)}
+     * and {@link #lower(ClassLoader, RendererVerdictSnapshot, String, byte[])} or
+     * {@link #transform(ClassLoader, RendererVerdictSnapshot, String, byte[])} ensures the cache
+     * key and emitted bytecode reflect the exact same verification verdict even when a renderer
+     * type class finishes transforming concurrently on another thread. Holds no reference to any
+     * {@link ClassLoader}.
+     */
+    public static final class RendererVerdictSnapshot {
+        /** Shared empty snapshot treating every renderer type as unverified (fail-closed). */
+        public static final RendererVerdictSnapshot EMPTY =
+            new RendererVerdictSnapshot(Collections.<String>emptySet());
+
+        private final Set<String> verifiedTypes;
+
+        private RendererVerdictSnapshot(Set<String> verifiedTypes) {
+            this.verifiedTypes = verifiedTypes;
+        }
+
+        static RendererVerdictSnapshot ofSingle(String runtimeTypeInternal) {
+            return new RendererVerdictSnapshot(Collections.singleton(runtimeTypeInternal));
+        }
+
+        static RendererVerdictSnapshot ofVerified(Set<String> verified) {
+            if (verified == null || verified.isEmpty()) {
+                return EMPTY;
+            }
+            if (verified.size() == 1) {
+                return ofSingle(verified.iterator().next());
+            }
+            return new RendererVerdictSnapshot(
+                Collections.unmodifiableSet(new TreeSet<String>(verified)));
+        }
+
+        /** Returns {@code true} when {@code runtimeTypeInternal} was verified in this snapshot. */
+        public boolean isVerified(String runtimeTypeInternal) {
+            return runtimeTypeInternal != null && verifiedTypes.contains(runtimeTypeInternal);
+        }
+
+        /** Returns {@code true} when this snapshot contains zero verified renderer types. */
+        public boolean isEmpty() {
+            return verifiedTypes.isEmpty();
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof RendererVerdictSnapshot)) {
+                return false;
+            }
+            return verifiedTypes.equals(((RendererVerdictSnapshot) obj).verifiedTypes);
+        }
+
+        @Override
+        public int hashCode() {
+            return verifiedTypes.hashCode();
+        }
+
+        @Override
+        public String toString() {
+            return "RendererVerdictSnapshot" + verifiedTypes;
+        }
+    }
 
     private McptLowerer(
             int mcVersion,
@@ -388,8 +528,18 @@ public final class McptLowerer {
         this.diag = diag;
         this.bootstrapVerifiedRendererTypes = bootstrapVerifiedRendererTypes;
         this.verifiedRendererTypesByLoader = bootstrapVerifiedRendererTypes != null
-            ? new WeakHashMap<ClassLoader, ConcurrentHashMap<String, Boolean>>(4)
+            ? new HashMap<WeakLoaderKey, ConcurrentHashMap<String, Boolean>>(4)
             : null;
+        this.verifiedRendererLoaderQueue = bootstrapVerifiedRendererTypes != null
+            ? new ReferenceQueue<ClassLoader>()
+            : null;
+    }
+
+    private void expungeStaleLoaderScopesLocked() {
+        Reference<? extends ClassLoader> ref;
+        while ((ref = verifiedRendererLoaderQueue.poll()) != null) {
+            verifiedRendererTypesByLoader.remove(ref);
+        }
     }
 
     private ConcurrentHashMap<String, Boolean> verifiedRendererTypesFor(ClassLoader loader, boolean create) {
@@ -400,12 +550,27 @@ public final class McptLowerer {
             return bootstrapVerifiedRendererTypes;
         }
         synchronized (verifiedRendererTypesByLoader) {
-            ConcurrentHashMap<String, Boolean> scope = verifiedRendererTypesByLoader.get(loader);
+            expungeStaleLoaderScopesLocked();
+            if (!create && verifiedRendererTypesByLoader.isEmpty()) {
+                return null;
+            }
+            ConcurrentHashMap<String, Boolean> scope =
+                verifiedRendererTypesByLoader.get(new LoaderLookupKey(loader));
             if (scope == null && create) {
                 scope = new ConcurrentHashMap<String, Boolean>(4);
-                verifiedRendererTypesByLoader.put(loader, scope);
+                verifiedRendererTypesByLoader.put(
+                    new WeakLoaderKey(loader, verifiedRendererLoaderQueue), scope);
             }
             return scope;
+        }
+    }
+
+    int trackedRendererLoaderScopeCount() {
+        if (verifiedRendererTypesByLoader == null) {
+            return 0;
+        }
+        synchronized (verifiedRendererTypesByLoader) {
+            return verifiedRendererTypesByLoader.size();
         }
     }
 
@@ -648,6 +813,7 @@ public final class McptLowerer {
         final List<InlineRendererPatch> inlineRendererPatches;
         final boolean tracksRendererFields;
         final ConcurrentHashMap<String, Boolean> verifiedRendererTypes;
+        final RendererVerdictSnapshot verifiedRendererSnapshot;
         final boolean stickyFalseRendererVerdict;
         final HostDiagRing diag;
 
@@ -662,7 +828,8 @@ public final class McptLowerer {
             this(
                 runtimeClassName, prioritizedHooks, hooks, fields, returnDedups,
                 headReturnVetos, fieldGetRedirects, null, null, null,
-                Collections.<InlineRendererPatch>emptyList(), false, null, true, null);
+                Collections.<InlineRendererPatch>emptyList(), false, null,
+                RendererVerdictSnapshot.EMPTY, true, null);
         }
 
         ClassPlan(
@@ -679,6 +846,7 @@ public final class McptLowerer {
                 List<InlineRendererPatch> inlineRendererPatches,
                 boolean tracksRendererFields,
                 ConcurrentHashMap<String, Boolean> verifiedRendererTypes,
+                RendererVerdictSnapshot verifiedRendererSnapshot,
                 boolean stickyFalseRendererVerdict,
                 HostDiagRing diag) {
             this.runtimeClassName = runtimeClassName;
@@ -696,6 +864,9 @@ public final class McptLowerer {
                 : Collections.<InlineRendererPatch>emptyList();
             this.tracksRendererFields = tracksRendererFields;
             this.verifiedRendererTypes = verifiedRendererTypes;
+            this.verifiedRendererSnapshot = verifiedRendererSnapshot != null
+                ? verifiedRendererSnapshot
+                : RendererVerdictSnapshot.EMPTY;
             this.stickyFalseRendererVerdict = stickyFalseRendererVerdict;
             this.diag = diag;
         }
@@ -728,6 +899,11 @@ public final class McptLowerer {
         /** Returns all lowered {@link FieldGetRedirect} transforms. */
         public List<FieldGetRedirect> fieldGetRedirects() {
             return fieldGetRedirects;
+        }
+
+        /** Returns the immutable renderer type verification snapshot frozen into this plan. */
+        public RendererVerdictSnapshot rendererVerdictSnapshot() {
+            return verifiedRendererSnapshot;
         }
 
         /** Returns {@code true} when this plan contains zero transforms. */
@@ -817,8 +993,7 @@ public final class McptLowerer {
                     new IdentityHashMap<HeadReturnVeto, Boolean>());
                 for (int i = 0; i < inlineRendererPatches.size(); i++) {
                     InlineRendererPatch p = inlineRendererPatches.get(i);
-                    if (verifiedRendererTypes != null
-                            && Boolean.TRUE.equals(verifiedRendererTypes.get(p.runtimeTypeInternal))) {
+                    if (verifiedRendererSnapshot.isVerified(p.runtimeTypeInternal)) {
                         verifiedPatches.add(p);
                     } else {
                         inlineHandled.add(p.fallbackVeto);
@@ -1444,6 +1619,14 @@ public final class McptLowerer {
                     hasTerrainVeto = true;
                 }
             }
+            String[] requiredRendererTypes = EMPTY_STRINGS;
+            if (!inlineRendererPatches.isEmpty()) {
+                Set<String> req = new TreeSet<String>();
+                for (int i = 0; i < inlineRendererPatches.size(); i++) {
+                    req.add(inlineRendererPatches.get(i).runtimeTypeInternal);
+                }
+                requiredRendererTypes = req.toArray(new String[req.size()]);
+            }
             ClassPlan staticPlan = new ClassPlan(
                 runtimeOwner,
                 Collections.unmodifiableList(new ArrayList<PrioritizedHook>(hooks)),
@@ -1459,7 +1642,8 @@ public final class McptLowerer {
                     ? Collections.<InlineRendererPatch>emptyList()
                     : Collections.unmodifiableList(new ArrayList<InlineRendererPatch>(inlineRendererPatches)),
                 tracksRendererFields,
-                (tracksRendererFields || !inlineRendererPatches.isEmpty()) ? verifiedRendererTypes : null,
+                tracksRendererFields ? verifiedRendererTypes : null,
+                RendererVerdictSnapshot.EMPTY,
                 true,
                 (stateHolderMatrixPatch != null || stateHolderPopulateGuard != null
                     || dataFixersLazyPatch != null || tracksRendererFields
@@ -1467,7 +1651,7 @@ public final class McptLowerer {
             Set<String> replaced = replacedMethods.isEmpty()
                 ? Collections.<String>emptySet()
                 : Collections.unmodifiableSet(new HashSet<String>(replacedMethods));
-            return new LoweredOwner(staticPlan, replaced, hasTerrainVeto);
+            return new LoweredOwner(staticPlan, replaced, hasTerrainVeto, requiredRendererTypes);
         }
     }
 
@@ -1475,11 +1659,17 @@ public final class McptLowerer {
         final ClassPlan staticPlan;
         final Set<String> replacedMethods;
         final boolean hasTerrainDrawHeadVeto;
+        final String[] requiredRendererTypes;
 
-        LoweredOwner(ClassPlan staticPlan, Set<String> replacedMethods, boolean hasTerrainDrawHeadVeto) {
+        LoweredOwner(
+                ClassPlan staticPlan,
+                Set<String> replacedMethods,
+                boolean hasTerrainDrawHeadVeto,
+                String[] requiredRendererTypes) {
             this.staticPlan = staticPlan;
             this.replacedMethods = replacedMethods;
             this.hasTerrainDrawHeadVeto = hasTerrainDrawHeadVeto;
+            this.requiredRendererTypes = requiredRendererTypes;
         }
     }
 
@@ -1569,30 +1759,75 @@ public final class McptLowerer {
         return compiler.finish();
     }
 
+    /** Returns {@code true} when {@code runtimeInternalName} has one or more inline renderer cache patches. */
+    public boolean hasInlineRendererPatches(String runtimeInternalName) {
+        LoweredOwner owner = runtimeInternalName != null ? owners.get(runtimeInternalName) : null;
+        return owner != null && owner.requiredRendererTypes.length > 0;
+    }
+
     /**
-     * Returns a stage-, mode-, version-, loader-, and renderer-verification-scoped
-     * {@link TransformCache} key for {@code internalName}. For dispatchers with inline renderer
-     * cache patches, encodes the current verification state of every referenced renderer type in
-     * {@code loader}'s scope so a cached inline-patched dispatcher is never reused when the
-     * active type layout is unverified or incompatible.
+     * Captures an immutable {@link RendererVerdictSnapshot} covering every renderer type
+     * referenced by inline renderer patches on {@code internalName} in {@code loader}'s scope.
+     * Returns {@link RendererVerdictSnapshot#EMPTY} when {@code internalName} has no inline
+     * renderer patches or none of its referenced renderer types are currently verified.
      */
-    public String cacheKey(ClassLoader loader, String internalName, boolean headless) {
+    public RendererVerdictSnapshot snapshotRendererVerdicts(ClassLoader loader, String internalName) {
+        if (internalName == null) {
+            return RendererVerdictSnapshot.EMPTY;
+        }
+        LoweredOwner owner = owners.get(internalName);
+        if (owner == null || owner.requiredRendererTypes.length == 0) {
+            return RendererVerdictSnapshot.EMPTY;
+        }
+        ConcurrentHashMap<String, Boolean> scope = verifiedRendererTypesFor(loader, false);
+        if (scope == null || scope.isEmpty()) {
+            return RendererVerdictSnapshot.EMPTY;
+        }
+        String[] reqTypes = owner.requiredRendererTypes;
+        if (reqTypes.length == 1) {
+            return Boolean.TRUE.equals(scope.get(reqTypes[0]))
+                ? RendererVerdictSnapshot.ofSingle(reqTypes[0])
+                : RendererVerdictSnapshot.EMPTY;
+        }
+        Set<String> verified = null;
+        for (int i = 0; i < reqTypes.length; i++) {
+            String rt = reqTypes[i];
+            if (Boolean.TRUE.equals(scope.get(rt))) {
+                if (verified == null) {
+                    verified = new HashSet<String>(reqTypes.length * 2);
+                }
+                verified.add(rt);
+            }
+        }
+        return RendererVerdictSnapshot.ofVerified(verified);
+    }
+
+    /**
+     * Returns a stage-, mode-, version-, and renderer-verification-scoped {@link TransformCache}
+     * key for {@code internalName} using the supplied immutable {@code verdictSnapshot} (treating
+     * {@code null} as {@link RendererVerdictSnapshot#EMPTY}). Pair this with
+     * {@link #lower(ClassLoader, RendererVerdictSnapshot, String, byte[])} or
+     * {@link #transform(ClassLoader, RendererVerdictSnapshot, String, byte[])} using the same
+     * snapshot so a concurrent renderer type load cannot store inline bytecode under an
+     * unverified key.
+     */
+    public String cacheKeyForSnapshot(
+            RendererVerdictSnapshot verdictSnapshot, String internalName, boolean headless) {
         Objects.requireNonNull(internalName, "internalName");
         StringBuilder sb = new StringBuilder(64 + internalName.length());
         sb.append("mcpt|mc=").append(mcVersion)
             .append("|h=").append(headless ? '1' : '0')
             .append("|s=").append(dedicatedServer ? '1' : '0');
         LoweredOwner owner = owners.get(internalName);
-        if (owner != null && !owner.staticPlan.inlineRendererPatches.isEmpty()) {
-            List<InlineRendererPatch> patches = owner.staticPlan.inlineRendererPatches;
-            Set<String> reqTypes = new TreeSet<String>();
-            for (int i = 0; i < patches.size(); i++) {
-                reqTypes.add(patches.get(i).runtimeTypeInternal);
-            }
-            ConcurrentHashMap<String, Boolean> scope = verifiedRendererTypesFor(loader, false);
-            sb.append("|rv=").append(reqTypes.size());
-            for (String rt : reqTypes) {
-                boolean ok = scope != null && Boolean.TRUE.equals(scope.get(rt));
+        if (owner != null && owner.requiredRendererTypes.length > 0) {
+            RendererVerdictSnapshot snap = verdictSnapshot != null
+                ? verdictSnapshot
+                : RendererVerdictSnapshot.EMPTY;
+            String[] reqTypes = owner.requiredRendererTypes;
+            sb.append("|rv=").append(reqTypes.length);
+            for (int i = 0; i < reqTypes.length; i++) {
+                String rt = reqTypes[i];
+                boolean ok = snap.isVerified(rt);
                 sb.append(':').append(rt.length()).append(':').append(rt).append('=').append(ok ? '1' : '0');
             }
         } else {
@@ -1602,6 +1837,19 @@ public final class McptLowerer {
         return sb.toString();
     }
 
+    /**
+     * Returns a stage-, mode-, version-, loader-, and renderer-verification-scoped
+     * {@link TransformCache} key for {@code internalName}. For dispatchers with inline renderer
+     * cache patches, encodes the current verification state of every referenced renderer type in
+     * {@code loader}'s scope so a cached inline-patched dispatcher is never reused when the
+     * active type layout is unverified or incompatible.
+     */
+    public String cacheKey(ClassLoader loader, String internalName, boolean headless) {
+        Objects.requireNonNull(internalName, "internalName");
+        return cacheKeyForSnapshot(snapshotRendererVerdicts(loader, internalName), internalName, headless);
+    }
+
+    /** Convenience overload of {@link #cacheKey(ClassLoader, String, boolean)} using the bootstrap ({@code null}) scope. */
     public String cacheKey(String internalName, boolean headless) {
         return cacheKey(null, internalName, headless);
     }
@@ -1705,9 +1953,28 @@ public final class McptLowerer {
 
     /**
      * Loader-scoped variant of {@link #lower(String, byte[])} isolating renderer cache field
-     * layout verification verdicts to {@code loader} (or the shared bootstrap scope when {@code null}).
+     * layout verification verdicts to {@code loader} (or the shared bootstrap scope when {@code null})
+     * and freezing an immutable {@link RendererVerdictSnapshot} for inline renderer patch selection.
      */
     public ClassPlan lower(ClassLoader loader, String runtimeInternalName, byte[] classBytes) {
+        return lower(
+            loader, snapshotRendererVerdicts(loader, runtimeInternalName), runtimeInternalName, classBytes);
+    }
+
+    /**
+     * Snapshot-scoped variant of {@link #lower(ClassLoader, String, byte[])} that binds inline
+     * renderer patch selection to the supplied immutable {@code verdictSnapshot} (treating
+     * {@code null} as {@link RendererVerdictSnapshot#EMPTY}) so {@link ClassPlan#apply(byte[])}
+     * never observes later concurrent renderer type verifications. Callers pairing this with a
+     * persistent {@link TransformCache} must pass the same snapshot captured for {@code loader}
+     * to {@link #cacheKeyForSnapshot(RendererVerdictSnapshot, String, boolean)}. Renderer type
+     * classes still record verified field layouts into {@code loader}'s scope.
+     */
+    public ClassPlan lower(
+            ClassLoader loader,
+            RendererVerdictSnapshot verdictSnapshot,
+            String runtimeInternalName,
+            byte[] classBytes) {
         if (runtimeInternalName == null || runtimeInternalName.isEmpty()) {
             return ClassPlan.EMPTY;
         }
@@ -1745,12 +2012,16 @@ public final class McptLowerer {
         if (classBytes != null && !baseHooks.isEmpty()) {
             baseHooks = filterAlreadyInstalledMethodHooks(baseHooks, classBytes);
         }
-        boolean usesRendererScope = base.tracksRendererFields || !base.inlineRendererPatches.isEmpty();
-        ConcurrentHashMap<String, Boolean> scope = usesRendererScope
+        boolean hasInline = !base.inlineRendererPatches.isEmpty();
+        RendererVerdictSnapshot effectiveSnapshot = hasInline
+            ? (verdictSnapshot != null ? verdictSnapshot : RendererVerdictSnapshot.EMPTY)
+            : RendererVerdictSnapshot.EMPTY;
+        ConcurrentHashMap<String, Boolean> scope = base.tracksRendererFields
             ? verifiedRendererTypesFor(loader, true)
             : null;
         if (redirectHooks.isEmpty() && baseHooks == base.prioritizedHooks
-                && (!usesRendererScope || scope == base.verifiedRendererTypes)) {
+                && (!base.tracksRendererFields || scope == base.verifiedRendererTypes)
+                && (!hasInline || effectiveSnapshot.equals(base.verifiedRendererSnapshot))) {
             return base;
         }
 
@@ -1762,7 +2033,7 @@ public final class McptLowerer {
                 && base.fieldGetRedirects.isEmpty()
                 && base.stateHolderMatrixPatch == null
                 && base.dataFixersLazyPatch == null
-                && base.inlineRendererPatches.isEmpty()) {
+                && !hasInline) {
             return ClassPlan.EMPTY;
         }
 
@@ -1787,7 +2058,8 @@ public final class McptLowerer {
             base.dataFixersLazyPatch,
             base.inlineRendererPatches,
             base.tracksRendererFields,
-            usesRendererScope ? scope : null,
+            base.tracksRendererFields ? scope : null,
+            effectiveSnapshot,
             loader == null,
             base.diag);
     }
@@ -1807,10 +2079,23 @@ public final class McptLowerer {
      * layout verification verdicts to {@code loader}.
      */
     public byte[] transform(ClassLoader loader, String runtimeInternalName, byte[] classBytes) {
+        return transform(
+            loader, snapshotRendererVerdicts(loader, runtimeInternalName), runtimeInternalName, classBytes);
+    }
+
+    /**
+     * Snapshot-scoped variant of {@link #transform(ClassLoader, String, byte[])} that applies
+     * inline renderer patches strictly according to {@code verdictSnapshot}.
+     */
+    public byte[] transform(
+            ClassLoader loader,
+            RendererVerdictSnapshot verdictSnapshot,
+            String runtimeInternalName,
+            byte[] classBytes) {
         if (classBytes == null || !mayTransformClass(runtimeInternalName)) {
             return null;
         }
-        ClassPlan plan = lower(loader, runtimeInternalName, classBytes);
+        ClassPlan plan = lower(loader, verdictSnapshot, runtimeInternalName, classBytes);
         return plan.isEmpty() ? null : plan.apply(classBytes);
     }
 

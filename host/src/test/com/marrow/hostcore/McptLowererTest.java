@@ -6,6 +6,7 @@ import com.marrow.hostcore.ClassFilePatcherV2.Point;
 import com.marrow.hostcore.McptLowerer.ClassPlan;
 import com.marrow.hostcore.McptLowerer.HeadReturnMode;
 import com.marrow.hostcore.McptLowerer.HeadReturnVeto;
+import com.marrow.hostcore.McptLowerer.RendererVerdictSnapshot;
 import com.marrow.hostcore.McptLowerer.ReturnDedup;
 import com.marrow.hostcore.McptPatchReader.PatchKind;
 import com.marrow.hostcore.McptPatchReader.PatchTable;
@@ -23,6 +24,8 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import com.marrow.bridge.VesselRuntime;
 
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -46,6 +49,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -103,6 +107,7 @@ public final class McptLowererTest {
         testInlineRendererCacheAndNullSentinel();
         testNonNegativeIntAndPrefixArgs();
         testRendererCacheVerificationCacheBypassAndLoaderScope();
+        testRendererVerdictSnapshotAndLoaderIdentity();
         testRealJarHotLoopTargets121And26();
         System.out.println("[McptLowererTest] OK: checks=" + passed
             + " classFileVerified=" + verifiedCount
@@ -5170,6 +5175,510 @@ public final class McptLowererTest {
                 }
             };
             Files.walkFileTree(cacheDir, deleter);
+        }
+    }
+
+    private static final class EqualClassLoader extends ClassLoader {
+        EqualClassLoader(ClassLoader parent) {
+            super(parent);
+        }
+
+        @Override
+        public int hashCode() {
+            return 42;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            return obj instanceof EqualClassLoader;
+        }
+    }
+
+    private static final class ThrowingEqualsClassLoader extends ClassLoader {
+        ThrowingEqualsClassLoader(ClassLoader parent) {
+            super(parent);
+        }
+
+        @Override
+        public int hashCode() {
+            throw new AssertionError("loader hashCode must not be called");
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            throw new AssertionError("loader equals must not be called");
+        }
+    }
+
+    private static final class EphemeralLoaderResult {
+        final WeakReference<ClassLoader> ref;
+        final RendererVerdictSnapshot snapshot;
+
+        EphemeralLoaderResult(WeakReference<ClassLoader> ref, RendererVerdictSnapshot snapshot) {
+            this.ref = ref;
+            this.snapshot = snapshot;
+        }
+    }
+
+    private static EphemeralLoaderResult verifyEphemeralEqualLoader(
+            McptLowerer lowerer,
+            String obfBet,
+            byte[] betRaw,
+            String obfBerd,
+            ReferenceQueue<ClassLoader> queue) {
+        ClassLoader ephemeral = new EqualClassLoader(McptLowererTest.class.getClassLoader());
+        byte[] patched = lowerer.transform(ephemeral, obfBet, betRaw);
+        check(patched != null, "ephemeral equal loader patched valid BET");
+        check(lowerer.isRendererTypeVerified(ephemeral, obfBet), "ephemeral equal loader verified");
+        RendererVerdictSnapshot snap = lowerer.snapshotRendererVerdicts(ephemeral, obfBerd);
+        check(snap.isVerified(obfBet), "ephemeral snapshot captures verified BET");
+        return new EphemeralLoaderResult(new WeakReference<ClassLoader>(ephemeral, queue), snap);
+    }
+
+    private static byte[] buildRendererDispatcherWithHookClass(
+            String internalName, String mapField, String argInternal,
+            String typeInternal, String getterName, String retInternal) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        cb.addField(0x0002, mapField, "Ljava/util/Map;");
+        int mf = cb.fieldRef(internalName, mapField, "Ljava/util/Map;");
+        int objInit = cb.methodRef("java/lang/Object", "<init>", "()V");
+        int getTypeMr = cb.methodRef(argInternal, getterName, "()L" + typeInternal + ";");
+        int mapGetImr = cb.interfaceMethodRef("java/util/Map", "get", "(Ljava/lang/Object;)Ljava/lang/Object;");
+        int retCls = cb.cls(retInternal);
+        ByteArrayOutputStream init = new ByteArrayOutputStream();
+        init.write(0x2A); writeU16Op(init, 0xB7, objInit);
+        init.write(0x2A); init.write(0x2B); writeU16Op(init, 0xB5, mf);
+        init.write(0xB1);
+        cb.addMethod(0x0001, "<init>", "(Ljava/util/Map;)V", 2, 2, init.toByteArray(), null);
+        ByteArrayOutputStream gm = new ByteArrayOutputStream();
+        gm.write(0x2A); writeU16Op(gm, 0xB4, mf);
+        gm.write(0x2B); writeU16Op(gm, 0xB6, getTypeMr);
+        writeU16Op(gm, 0xB9, mapGetImr); gm.write(2); gm.write(0);
+        writeU16Op(gm, 0xC0, retCls); gm.write(0xB0);
+        cb.addMethod(0x0001, "a", "(L" + argInternal + ";)L" + retInternal + ";", 2, 2, gm.toByteArray(), null);
+        cb.addMethod(0x0001, "b", "()V", 1, 1, new byte[] { (byte) 0xB1 }, null);
+        return cb.toBytes();
+    }
+
+    private static void deleteTree(Path dir) throws IOException {
+        if (dir == null || !Files.exists(dir)) {
+            return;
+        }
+        Files.walkFileTree(dir, new java.nio.file.SimpleFileVisitor<Path>() {
+            @Override
+            public java.nio.file.FileVisitResult visitFile(
+                    Path file, java.nio.file.attribute.BasicFileAttributes attrs) throws IOException {
+                Files.deleteIfExists(file);
+                return java.nio.file.FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public java.nio.file.FileVisitResult postVisitDirectory(Path d, IOException exc) throws IOException {
+                Files.deleteIfExists(d);
+                return java.nio.file.FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static void testRendererVerdictSnapshotAndLoaderIdentity() throws Exception {
+        final String vesselRt = "com/marrow/bridge/VesselRuntime";
+        final String obfBet = "fake/BET";
+        final String obfBe = "fake/BE";
+        final String obfBer = "fake/BER";
+        final String obfBerd = "fake/BERD";
+
+        final byte[] betRaw = buildEmptyObjectClass(obfBet);
+        final byte[] berBytes = buildEmptyObjectClass(obfBer);
+        final byte[] beBytes = buildTypeHolderClass(obfBe, obfBet, "r");
+        final byte[] berdRaw = buildRendererDispatcherClass(obfBerd, "d", obfBe, obfBet, "r", obfBer, false);
+        final byte[] berdHookRaw = buildRendererDispatcherWithHookClass(obfBerd, "d", obfBe, obfBet, "r", obfBer);
+
+        MiniClassBuilder staticEpCb = new MiniClassBuilder(52, obfBet);
+        addDefaultCtor(staticEpCb, "java/lang/Object");
+        staticEpCb.addField(0x0009, "marrow$rendererEpoch", "I");
+        final byte[] staticEpRaw = staticEpCb.toBytes();
+
+        SymbolTable sym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] {
+                { "net/minecraft/world/level/block/entity/BlockEntity", obfBe },
+                { "net/minecraft/world/level/block/entity/BlockEntityType", obfBet },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderer", obfBer },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", obfBerd }
+            },
+            new String[][] {
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "renderers", "d", "Ljava/util/Map;" }
+            },
+            new String[][] {
+                { "net/minecraft/world/level/block/entity/BlockEntity", "getType",
+                  "()Lnet/minecraft/world/level/block/entity/BlockEntityType;", "r", "()L" + obfBet + ";" },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                  "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                  "a", "(L" + obfBe + ";)L" + obfBer + ";" },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "renderTick",
+                  "()V", "b", "()V" }
+            }));
+
+        PatchTable pt = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec("net/minecraft/world/level/block/entity/BlockEntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                vesselRt, "resolveBlockEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+            spec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                vesselRt, "getBlockEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE)
+        )));
+
+        PatchTable ptWithHook = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec("net/minecraft/world/level/block/entity/BlockEntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                vesselRt, "resolveBlockEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+            spec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                vesselRt, "getBlockEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "renderTick",
+                "()V", vesselRt, "onHudRenderTail", "(Ljava/lang/Object;)V",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS,
+                PatchKind.HEAD_HOOK)
+        )));
+
+        final McptLowerer low = McptLowerer.compile(MC_1_21_1, false, true, sym, pt, new HostDiagRing());
+        check(low.hasInlineRendererPatches(obfBerd), "BERD reports inline renderer patches");
+        check(!low.hasInlineRendererPatches(obfBet), "BET does not report inline renderer patches");
+        check(!low.hasInlineRendererPatches("fake/Unknown"), "unknown class reports no inline renderer patches");
+        check(!low.hasInlineRendererPatches(null), "null class reports no inline renderer patches");
+
+        // 1. Distinct ClassLoaders that compare equal by equals/hashCode stay strictly isolated.
+        ClassLoader parent = McptLowererTest.class.getClassLoader();
+        ClassLoader eqB = new EqualClassLoader(parent);
+        ClassLoader eqA = new EqualClassLoader(parent);
+        check(eqA != eqB && eqA.equals(eqB) && eqA.hashCode() == eqB.hashCode(),
+            "equal distinct ClassLoaders prepared");
+
+        // Read-only queries and dispatcher transforms do not allocate scope entries for unvisited loaders.
+        check(!low.isRendererTypeVerified(eqB, obfBet), "unvisited eqB starts unverified");
+        check(low.snapshotRendererVerdicts(eqB, obfBerd).isEmpty(), "unvisited eqB snapshot empty");
+        check(low.transform(eqB, obfBerd, berdRaw) == null, "unvisited eqB dispatcher stays fail-closed");
+        checkEq(0, low.trackedRendererLoaderScopeCount(), "read-only queries do not allocate loader scopes");
+
+        // Conflict in B, then valid type in A: A must not overwrite B's false verdict.
+        check(low.transform(eqB, obfBet, staticEpRaw) == null, "eqB rejects conflicting BET");
+        check(!low.isRendererTypeVerified(eqB, obfBet), "eqB remains unverified after conflict");
+        byte[] betPatchedA = low.transform(eqA, obfBet, betRaw);
+        check(betPatchedA != null, "eqA patches valid BET");
+        check(low.isRendererTypeVerified(eqA, obfBet), "eqA verified");
+        check(!low.isRendererTypeVerified(eqB, obfBet), "eqA valid verdict does not overwrite equal eqB");
+        checkEq(2, low.trackedRendererLoaderScopeCount(), "eqA and eqB occupy distinct identity scopes");
+        check(!low.cacheKey(eqA, obfBerd, false).equals(low.cacheKey(eqB, obfBerd, false)),
+            "cacheKey separates verified eqA from conflicting equal eqB");
+        byte[] berdA = low.transform(eqA, obfBerd, berdRaw);
+        check(berdA != null && methodInvokesStatic(berdA, "a", obfBerd, "marrow$getRenderer$0"),
+            "eqA receives inline BERD");
+        check(low.transform(eqB, obfBerd, berdRaw) == null,
+            "eqB keeps vanilla Map.get despite equal verified eqA");
+
+        // Reverse order: valid in C, then conflict in equal D: D stays unverified and C stays verified.
+        ClassLoader eqC = new EqualClassLoader(parent);
+        ClassLoader eqD = new EqualClassLoader(parent);
+        check(low.transform(eqC, obfBet, betRaw) != null, "eqC patches valid BET");
+        check(low.transform(eqD, obfBet, staticEpRaw) == null, "eqD rejects conflicting BET");
+        check(low.isRendererTypeVerified(eqC, obfBet), "eqD conflict does not poison equal eqC");
+        check(!low.isRendererTypeVerified(eqD, obfBet), "eqD does not inherit equal eqC verdict");
+        check(low.transform(eqD, obfBerd, berdRaw) == null, "eqD stays fail-closed");
+
+        // Loaders whose equals/hashCode throw must never be invoked.
+        ClassLoader throwLoader = new ThrowingEqualsClassLoader(parent);
+        check(!low.isRendererTypeVerified(throwLoader, obfBet), "throwing loader read uses identity");
+        check(low.recordVerifiedRendererType(throwLoader, obfBet, betPatchedA),
+            "throwing loader recordVerifiedRendererType uses identity");
+        check(low.isRendererTypeVerified(throwLoader, obfBet), "throwing loader verified via identity");
+        check(!low.cacheKey(throwLoader, obfBerd, false).equals(low.cacheKey(eqB, obfBerd, false)),
+            "throwing loader cacheKey uses identity");
+        check(low.snapshotRendererVerdicts(throwLoader, obfBerd).isVerified(obfBet),
+            "throwing loader snapshot uses identity");
+
+        // 2. ReferenceQueue expunges collected loaders and snapshots do not pin ClassLoaders.
+        int baselineScopes = low.trackedRendererLoaderScopeCount();
+        ReferenceQueue<ClassLoader> probeQueue = new ReferenceQueue<ClassLoader>();
+        EphemeralLoaderResult ephem = verifyEphemeralEqualLoader(low, obfBet, betRaw, obfBerd, probeQueue);
+        int afterEphem = low.trackedRendererLoaderScopeCount();
+        check(afterEphem == baselineScopes + 1 || ephem.ref.get() == null,
+            "ephemeral loader tracked alongside live scopes");
+        boolean expunged = false;
+        for (int attempt = 0; attempt < 80; attempt++) {
+            System.gc();
+            if (probeQueue.remove(20L) != null || ephem.ref.get() == null) {
+                check(low.isRendererTypeVerified(eqA, obfBet), "live eqA remains verified during expunge");
+                if (low.trackedRendererLoaderScopeCount() == baselineScopes) {
+                    expunged = true;
+                    break;
+                }
+                Thread.yield();
+            }
+        }
+        check(expunged, "collected ephemeral loader scope expunged via ReferenceQueue without snapshot pinning");
+        check(ephem.snapshot.isVerified(obfBet), "retained snapshot stays valid after loader collection");
+        check(ephem.snapshot.equals(low.snapshotRendererVerdicts(eqA, obfBerd)),
+            "snapshots with identical verified sets are equal");
+        checkEq(ephem.snapshot.hashCode(), low.snapshotRendererVerdicts(eqA, obfBerd).hashCode(),
+            "equal snapshots share hashCode");
+        check(!RendererVerdictSnapshot.EMPTY.isVerified(null), "EMPTY snapshot rejects null type");
+
+        // 3. Concurrent type load cannot emit inline bytecode or poison an unverified cache entry.
+        Path cacheDir = Files.createTempDirectory("marrow-mcpt-snap-race-");
+        try {
+            byte[] agentHash = new byte[32];
+            byte[] mapHash = new byte[32];
+            Arrays.fill(agentHash, (byte) 0x33);
+            Arrays.fill(mapHash, (byte) 0x44);
+            final TransformCache cache = new TransformCache(cacheDir, agentHash, mapHash, new HostDiagRing());
+
+            // 3a. Cold-cache race with inline-only dispatcher: paused between miss and transform.
+            final ClassLoader clRace = new EqualClassLoader(parent);
+            final CountDownLatch dispatcherMissed = new CountDownLatch(1);
+            final CountDownLatch typeVerified = new CountDownLatch(1);
+            final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+            Thread verifier = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        check(dispatcherMissed.await(10L, TimeUnit.SECONDS), "dispatcher reached miss latch");
+                        byte[] out = low.transform(clRace, obfBet, betRaw);
+                        check(out != null, "concurrent worker patched valid BET");
+                        check(low.isRendererTypeVerified(clRace, obfBet), "concurrent worker verified BET");
+                    } catch (Throwable t) {
+                        workerErr.compareAndSet(null, t);
+                    } finally {
+                        typeVerified.countDown();
+                    }
+                }
+            }, "mcpt-bet-verifier-1");
+            verifier.start();
+            RendererVerdictSnapshot snapUnverified = low.snapshotRendererVerdicts(clRace, obfBerd);
+            String unverifiedKey = low.cacheKeyForSnapshot(snapUnverified, obfBerd, false);
+            check(snapUnverified.isEmpty(), "cold snapshot is empty before BET verification");
+            check(cache.get(unverifiedKey, berdRaw) == null, "cold cache miss on unverified key");
+            dispatcherMissed.countDown();
+            check(typeVerified.await(10L, TimeUnit.SECONDS), "worker finished BET verification");
+            verifier.join(10000L);
+            check(!verifier.isAlive() && workerErr.get() == null, "verifier thread completed cleanly");
+            check(low.transform(clRace, snapUnverified, obfBerd, berdRaw) == null,
+                "unverified snapshot skips inline emission after concurrent BET verification");
+            check(low.transform(clRace, null, obfBerd, berdRaw) == null,
+                "null snapshot fails closed after concurrent BET verification");
+            check(low.snapshotRendererVerdicts(clRace, "fake/Other").isEmpty(),
+                "unrelated class snapshot stays EMPTY");
+            checkEq(unverifiedKey, low.cacheKeyForSnapshot(RendererVerdictSnapshot.EMPTY, obfBerd, false),
+                "EMPTY snapshot reproduces unverified cache key");
+            check(cache.get(unverifiedKey, berdRaw) == null, "unverified cache key stays clean");
+
+            RendererVerdictSnapshot snapVerified = low.snapshotRendererVerdicts(clRace, obfBerd);
+            String verifiedKey = low.cacheKeyForSnapshot(snapVerified, obfBerd, false);
+            check(snapVerified.isVerified(obfBet), "fresh snapshot sees verified BET");
+            check(!verifiedKey.equals(unverifiedKey), "verified snapshot produces distinct cache key");
+            byte[] berdVerified = low.transform(clRace, snapVerified, obfBerd, berdRaw);
+            check(berdVerified != null && methodInvokesStatic(berdVerified, "a", obfBerd, "marrow$getRenderer$0"),
+                "verified snapshot emits inline BERD");
+            cache.put(verifiedKey, berdRaw, berdVerified);
+
+            // Restart against the same persistent cache with a conflicting BET.
+            TransformCache cacheRestart = new TransformCache(cacheDir, agentHash, mapHash, new HostDiagRing());
+            McptLowerer lowRestart = McptLowerer.compile(MC_1_21_1, false, true, sym, pt, new HostDiagRing());
+            ClassLoader clRestart = new EqualClassLoader(parent);
+            check(lowRestart.transform(clRestart, obfBet, staticEpRaw) == null, "restart rejects conflicting BET");
+            RendererVerdictSnapshot snapRestart = lowRestart.snapshotRendererVerdicts(clRestart, obfBerd);
+            String keyRestart = lowRestart.cacheKeyForSnapshot(snapRestart, obfBerd, false);
+            checkEq(unverifiedKey, keyRestart, "restart conflicting BET resolves to unverified key");
+            check(cacheRestart.get(keyRestart, berdRaw) == null, "restart cache miss on unverified key");
+            check(lowRestart.transform(clRestart, snapRestart, obfBerd, berdRaw) == null,
+                "restart keeps vanilla Map.get");
+
+            // 3b. Combined inline + non-inline hook dispatcher stores only non-inline bytes under unverified key.
+            final McptLowerer lowHook = McptLowerer.compile(MC_1_21_1, false, true, sym, ptWithHook, new HostDiagRing());
+            final ClassLoader clHook = new EqualClassLoader(parent);
+            final CountDownLatch hookMissed = new CountDownLatch(1);
+            final CountDownLatch hookVerified = new CountDownLatch(1);
+            final AtomicReference<Throwable> hookErr = new AtomicReference<Throwable>();
+            Thread hookVerifier = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        check(hookMissed.await(10L, TimeUnit.SECONDS), "hook dispatcher reached miss latch");
+                        check(lowHook.transform(clHook, obfBet, betRaw) != null, "hook worker patched BET");
+                    } catch (Throwable t) {
+                        hookErr.compareAndSet(null, t);
+                    } finally {
+                        hookVerified.countDown();
+                    }
+                }
+            }, "mcpt-bet-verifier-2");
+            hookVerifier.start();
+            RendererVerdictSnapshot hookSnap = lowHook.snapshotRendererVerdicts(clHook, obfBerd);
+            String hookUnverifiedKey = lowHook.cacheKeyForSnapshot(hookSnap, obfBerd, false);
+            check(cache.get(hookUnverifiedKey, berdHookRaw) == null, "cold miss for hook+inline BERD");
+            hookMissed.countDown();
+            check(hookVerified.await(10L, TimeUnit.SECONDS), "hook worker verified BET");
+            hookVerifier.join(10000L);
+            check(!hookVerifier.isAlive() && hookErr.get() == null, "hook verifier completed cleanly");
+            byte[] hookOnlyBytes = lowHook.transform(clHook, hookSnap, obfBerd, berdHookRaw);
+            check(hookOnlyBytes != null, "hook+inline BERD emits non-inline hook even when unverified");
+            check(methodInvokesStatic(hookOnlyBytes, "b", vesselRt, "onHudRenderTail"),
+                "hook+inline BERD preserves non-inline renderTick hook");
+            check(!methodInvokesStatic(hookOnlyBytes, "a", obfBerd, "marrow$getRenderer$0")
+                    && !new String(hookOnlyBytes, StandardCharsets.ISO_8859_1).contains("marrow$cachedRenderer"),
+                "hook+inline BERD omits inline getRenderer and field reference under unverified snapshot");
+            cache.put(hookUnverifiedKey, berdHookRaw, hookOnlyBytes);
+
+            // Restart with conflicting BET hits cached non-inline bytes and executes without NoSuchFieldError.
+            McptLowerer lowHookRestart = McptLowerer.compile(
+                MC_1_21_1, false, true, sym, ptWithHook, new HostDiagRing());
+            ClassLoader clHookBad = new EqualClassLoader(parent);
+            check(lowHookRestart.transform(clHookBad, obfBet, staticEpRaw) == null, "hook restart rejects bad BET");
+            String hookBadKey = lowHookRestart.cacheKeyForSnapshot(
+                lowHookRestart.snapshotRendererVerdicts(clHookBad, obfBerd), obfBerd, false);
+            byte[] cachedHookBerd = cacheRestart.get(hookBadKey, berdHookRaw);
+            check(cachedHookBerd != null, "hook restart hits cached non-inline BERD");
+            check(!methodInvokesStatic(cachedHookBerd, "a", obfBerd, "marrow$getRenderer$0"),
+                "cached non-inline BERD has no inline helper");
+            Map<String, byte[]> execBundle = new HashMap<String, byte[]>();
+            execBundle.put(obfBet, staticEpRaw);
+            execBundle.put(obfBe, beBytes);
+            execBundle.put(obfBer, berBytes);
+            execBundle.put(obfBerd, cachedHookBerd);
+            ClassLoader execCl = isolatedBundleLoader(execBundle);
+            Class<?> cBet = execCl.loadClass("fake.BET");
+            Class<?> cBe = execCl.loadClass("fake.BE");
+            Class<?> cBer = execCl.loadClass("fake.BER");
+            Class<?> cBerd = execCl.loadClass("fake.BERD");
+            Object typeObj = cBet.getDeclaredConstructor().newInstance();
+            Object beObj = cBe.getConstructor(cBet).newInstance(typeObj);
+            Object rendObj = cBer.getDeclaredConstructor().newInstance();
+            final AtomicInteger mapGets = new AtomicInteger();
+            Map<Object, Object> map = new HashMap<Object, Object>() {
+                private static final long serialVersionUID = 1L;
+                @Override
+                public Object get(Object key) {
+                    mapGets.incrementAndGet();
+                    return super.get(key);
+                }
+            };
+            map.put(typeObj, rendObj);
+            Object berdObj = cBerd.getConstructor(Map.class).newInstance(map);
+            check(cBerd.getMethod("a", cBe).invoke(berdObj, beObj) == rendObj,
+                "cached non-inline BERD executes cleanly with conflicting BET");
+            checkEq(1, mapGets.get(), "cached non-inline BERD delegates to vanilla Map.get");
+            cBerd.getMethod("b").invoke(berdObj);
+
+            // 3c. ClassPlan freezes its snapshot at lower() time (immutable across concurrent verification).
+            final ClassLoader clPlan = new EqualClassLoader(parent);
+            final CountDownLatch planLowered = new CountDownLatch(1);
+            final CountDownLatch planTypeVerified = new CountDownLatch(1);
+            final AtomicReference<Throwable> planErr = new AtomicReference<Throwable>();
+            Thread planVerifier = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        check(planLowered.await(10L, TimeUnit.SECONDS), "plan lowered latch");
+                        check(lowHook.transform(clPlan, obfBet, betRaw) != null, "plan worker patched BET");
+                    } catch (Throwable t) {
+                        planErr.compareAndSet(null, t);
+                    } finally {
+                        planTypeVerified.countDown();
+                    }
+                }
+            }, "mcpt-plan-verifier");
+            planVerifier.start();
+            ClassPlan planBefore = lowHook.lower(clPlan, obfBerd, berdHookRaw);
+            check(planBefore.rendererVerdictSnapshot().isEmpty(), "lowered plan froze empty snapshot");
+            planLowered.countDown();
+            check(planTypeVerified.await(10L, TimeUnit.SECONDS), "plan worker verified BET");
+            planVerifier.join(10000L);
+            check(!planVerifier.isAlive() && planErr.get() == null, "plan verifier completed cleanly");
+            byte[] applied1 = planBefore.apply(berdHookRaw);
+            byte[] applied2 = planBefore.apply(berdHookRaw);
+            check(applied1 != null && !methodInvokesStatic(applied1, "a", obfBerd, "marrow$getRenderer$0"),
+                "plan.apply ignores BET verification completed after lower()");
+            check(Arrays.equals(applied1, applied2), "repeated plan.apply is deterministic");
+            checkEq(hookUnverifiedKey,
+                lowHook.cacheKeyForSnapshot(planBefore.rendererVerdictSnapshot(), obfBerd, false),
+                "plan snapshot matches unverified cache key");
+            ClassPlan planAfter = lowHook.lower(clPlan, obfBerd, berdHookRaw);
+            check(planAfter.rendererVerdictSnapshot().isVerified(obfBet), "fresh plan captures verified snapshot");
+            byte[] appliedAfter = planAfter.apply(berdHookRaw);
+            check(appliedAfter != null && methodInvokesStatic(appliedAfter, "a", obfBerd, "marrow$getRenderer$0"),
+                "fresh plan emits inline helper");
+
+            // 3d. Reverse direction: verified snapshot remains consistent with its key after null-bucket conflict.
+            McptLowerer revLow = McptLowerer.compile(MC_1_21_1, false, true, sym, pt, new HostDiagRing());
+            check(revLow.transform(obfBet, betRaw) != null, "reverse test verifies BET in bootstrap scope");
+            RendererVerdictSnapshot revSnap = revLow.snapshotRendererVerdicts(null, obfBerd);
+            String revKey = revLow.cacheKeyForSnapshot(revSnap, obfBerd, false);
+            check(revLow.transform(obfBet, staticEpRaw) == null, "reverse test flips bootstrap scope sticky-false");
+            check(!revLow.isRendererTypeVerified(null, obfBet), "bootstrap scope is now false");
+            checkEq(revKey, revLow.cacheKeyForSnapshot(revSnap, obfBerd, false),
+                "existing snapshot keeps its verified key");
+            byte[] revOut = revLow.transform(null, revSnap, obfBerd, berdRaw);
+            check(revOut != null && methodInvokesStatic(revOut, "a", obfBerd, "marrow$getRenderer$0"),
+                "existing verified snapshot still matches its verified key");
+            check(revLow.transform(null, obfBerd, berdRaw) == null,
+                "fresh bootstrap transform fails closed after conflict");
+
+            // 3e. Barrier-synchronized concurrent race stress: key and emitted bytecode never disagree.
+            final int readers = 4;
+            for (int round = 0; round < 16; round++) {
+                final ClassLoader clRound = new EqualClassLoader(parent);
+                final CyclicBarrier start = new CyclicBarrier(readers + 1);
+                final AtomicReference<Throwable> roundErr = new AtomicReference<Throwable>();
+                Thread[] threads = new Thread[readers + 1];
+                for (int r = 0; r < readers; r++) {
+                    threads[r] = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                start.await(10L, TimeUnit.SECONDS);
+                                RendererVerdictSnapshot s = lowHook.snapshotRendererVerdicts(clRound, obfBerd);
+                                String k = lowHook.cacheKeyForSnapshot(s, obfBerd, false);
+                                byte[] b = lowHook.transform(clRound, s, obfBerd, berdHookRaw);
+                                boolean hasInline = b != null
+                                    && methodInvokesStatic(b, "a", obfBerd, "marrow$getRenderer$0");
+                                boolean keyVerified = !hookUnverifiedKey.equals(k);
+                                if (hasInline != keyVerified) {
+                                    throw new AssertionError(
+                                        "key/bytecode mismatch: key=" + k + " hasInline=" + hasInline);
+                                }
+                            } catch (Throwable t) {
+                                roundErr.compareAndSet(null, t);
+                            }
+                        }
+                    }, "mcpt-race-reader-" + r);
+                }
+                threads[readers] = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            start.await(10L, TimeUnit.SECONDS);
+                            lowHook.transform(clRound, obfBet, betRaw);
+                        } catch (Throwable t) {
+                            roundErr.compareAndSet(null, t);
+                        }
+                    }
+                }, "mcpt-race-writer");
+                for (int i = 0; i < threads.length; i++) {
+                    threads[i].start();
+                }
+                for (int i = 0; i < threads.length; i++) {
+                    threads[i].join(10000L);
+                    check(!threads[i].isAlive(), "race thread finished");
+                }
+                check(roundErr.get() == null, "race round " + round + " had zero key/bytecode mismatches");
+            }
+        } finally {
+            deleteTree(cacheDir);
         }
     }
 
