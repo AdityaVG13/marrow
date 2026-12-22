@@ -44,7 +44,10 @@ pub const MEK_JEI_GHOST_SET_CHANNEL: str = "marrow:ghost_set"
 /// Canonical JEI recipe-transfer result S2C channel name (`"marrow:jei_transfer_result"`).
 pub const MEK_JEI_TRANSFER_RESULT_CHANNEL: str = "marrow:jei_transfer_result"
 
+priv const MHK_SAVE_KEY_PORT_BUFS: u64 = 0x4D45_4B48_5042_5546u64
 priv const MHK_MCP_MTLV_VER: u16 = 1u16
+priv const MHK_PORT_BUF_MTLV_VER: u16 = 1u16
+priv const MHK_PORT_BUF_MAX_ENTRIES: u64 = 16_384u64
 priv const MHK_EV_FLAG_SNEAK: u32 = 1u32
 priv const MHK_EV_DMG_KIND_SHIFT: u32 = 8u32
 priv const MHK_EV_DMG_KIND_MASK: u32 = 0x0Fu32
@@ -288,13 +291,16 @@ pub fn mek_stage_block_interact(ev: MekBlockInteractEvent) -> bool needs { marro
 // Canonical cross-mod `PortBus` registry, topology sync, and transfer bridge
 // ---------------------------------------------------------------------------
 
-priv const MHK_DROPLETS_PER_MB: i64 = 81i64
+priv const MHK_DROPLETS_PER_MB: i64 = resource.FLUID_UNITS_PER_MB
 priv const MHK_PORT_MAX_ITEMS: i64 = 64i64
 priv const MHK_PORT_MAX_FLUID_MB: i64 = 1_000i64
+priv const MHK_PORT_MAX_FLUID_UNITS: i64 = MHK_PORT_MAX_FLUID_MB * MHK_DROPLETS_PER_MB
 priv const MHK_PORT_MAX_CHEM_MB: i64 = 1_000i64
 priv const MHK_PORT_MAX_ENERGY_FE: i64 = 1_000_000i64
 priv const MHK_PORT_MAX_MB_RATE: i64 = 1_000_000_000i64
+priv const MHK_PORT_MAX_FLUID_UNIT_RATE: i64 = MHK_PORT_MAX_MB_RATE * MHK_DROPLETS_PER_MB
 priv const MHK_PORT_MAX_CREATIVE_MB: i64 = 1_000_000i64
+priv const MHK_PORT_MAX_CREATIVE_FLUID_UNITS: i64 = MHK_PORT_MAX_CREATIVE_MB * MHK_DROPLETS_PER_MB
 priv const MHK_PORT_QIO_DEFAULT_RATE: i64 = 64i64
 priv const MHK_PORT_QIO_MAX_RATE: i64 = 4_096i64
 priv const MHK_PORT_TX_SCAN_LIMIT: u64 = 64u64
@@ -324,6 +330,15 @@ priv struct MhkPortBucket {
     priv key: marrow.PortEndpointKey,
     priv occupied: u8,
     priv dense_idx: u32,
+}
+
+@derive(Copy, Eq)
+priv struct MhkPortBufEntry {
+    priv key: marrow.PortEndpointKey,
+    priv resource_hash: u64,
+    priv meta_id: u32,
+    priv pad0: u32,
+    priv amount: i64,
 }
 
 /// Read-only diagnostic snapshot of `MekLiveState`'s tracked `PortBus` registrations.
@@ -362,6 +377,107 @@ priv fn mhk_min_i64(a: i64, b: i64) -> i64 {
 
 priv fn mhk_max_i64(a: i64, b: i64) -> i64 {
     if a > b { a } else { b }
+}
+
+priv fn mhk_mb_to_units_sat(mb: i64) -> i64 {
+    if mb <= 0i64 {
+        0i64
+    } else {
+        resource.mb_to_units_sat(mb)
+    }
+}
+
+priv fn mhk_units_to_mb(units: i64) -> i64 {
+    if units <= 0i64 {
+        0i64
+    } else {
+        resource.units_to_mb(units)
+    }
+}
+
+priv fn mhk_floor_mb_units(units: i64) -> i64 {
+    mhk_mb_to_units_sat(mhk_units_to_mb(units))
+}
+
+priv fn mhk_clamp_fluid_unit_rate(raw_u: i64) -> i64 {
+    if raw_u <= 0i64 {
+        0i64
+    } else {
+        mhk_min_i64(raw_u, MHK_PORT_MAX_FLUID_UNIT_RATE)
+    }
+}
+
+priv fn mhk_query_self_port(
+    pos: world_pool.DimPos,
+    face: u8,
+    domain: u8,
+) -> marrow.PortView needs { marrow.WorldRead } {
+    let .Some(nb_pos) = world_pool.DimPos.offset(pos, face) else {
+        return marrow.port_view_empty()
+    }
+    let v: marrow.PortView = marrow.WorldRead.port_query_neighbor(
+        nb_pos.dim,
+        nb_pos.x,
+        nb_pos.y,
+        nb_pos.z,
+        graph.dir_opposite(face),
+        domain,
+    )
+    if v.present && v.face == face {
+        v
+    } else {
+        marrow.port_view_empty()
+    }
+}
+
+priv fn mhk_sync_self_port_amount(
+    key: marrow.PortEndpointKey,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+) -> bool needs { marrow.WorldWrite } {
+    if amount <= 0i64 || resource_hash == 0u64 {
+        marrow.WorldWrite.port_sync_state(key.dim, key.x, key.y, key.z, key.face, key.domain, 0u64, 0u32, 0i64)
+    } else {
+        marrow.WorldWrite.port_sync_state(key.dim, key.x, key.y, key.z, key.face, key.domain, resource_hash, meta_id, amount)
+    }
+}
+
+priv fn mhk_buf_list_push(
+    mut list: Vec<MhkPortBufEntry>,
+    key: marrow.PortEndpointKey,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+) {
+    if amount <= 0i64 || resource_hash == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].key == key && list[i].resource_hash == resource_hash && list[i].meta_id == meta_id {
+            list[i].amount = resource.sat_add_i64(list[i].amount, amount)
+            return
+        }
+        i += 1u64
+    }
+    if list.len() < MHK_PORT_BUF_MAX_ENTRIES {
+        list.push(MhkPortBufEntry {
+            key: key,
+            resource_hash: resource_hash,
+            meta_id: meta_id,
+            pad0: 0u32,
+            amount: amount,
+        })
+    }
+}
+
+priv fn mhk_buf_list_remove_at(mut list: Vec<MhkPortBufEntry>, idx: u64) {
+    let last: u64 = list.len() - 1u64
+    if idx != last {
+        list[idx] = list[last]
+    }
+    let _: Option<MhkPortBufEntry> = try { .Some(list.pop()?) } catch { std.NotFound { .. } => .None }
 }
 
 @overflow(wrap)
@@ -463,6 +579,47 @@ priv fn mhk_port_remove_dense(mut live: MekLiveState, du: u64) {
     let _: Option<MekRegisteredPort> = try { .Some(live.port_registered.pop()?) } catch { std.NotFound { .. } => .None }
 }
 
+priv fn mhk_restore_saved_bufs_for_key(
+    mut live: MekLiveState,
+    key: marrow.PortEndpointKey,
+    capacity: i64,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if live.port_saved_bufs.len() == 0u64 || capacity <= 0i64 {
+        return
+    }
+    let pos: world_pool.DimPos = world_pool.DimPos { dim: key.dim, x: key.x, y: key.y, z: key.z }
+    let cur: marrow.PortView = mhk_query_self_port(pos, key.face, key.domain)
+    if !cur.present {
+        return
+    }
+    let cur_amt: i64 = cur.amount
+    let cur_rh: u64 = cur.resource_hash
+    let cur_mid: u32 = cur.meta_id
+    let i: u64 = 0u64
+    while i < live.port_saved_bufs.len() {
+        let e: MhkPortBufEntry = live.port_saved_bufs[i]
+        if e.key == key && e.amount > 0i64 && e.resource_hash != 0u64 {
+            let compatible: bool = cur_amt == 0i64 || (cur_rh == e.resource_hash && cur_mid == e.meta_id)
+            if compatible {
+                let room: i64 = if capacity > cur_amt { capacity - cur_amt } else { 0i64 }
+                let put: i64 = mhk_min_i64(e.amount, room)
+                if put > 0i64 && mhk_sync_self_port_amount(key, e.resource_hash, e.meta_id, cur_amt + put) {
+                    cur_amt = cur_amt + put
+                    cur_rh = e.resource_hash
+                    cur_mid = e.meta_id
+                    if put >= e.amount {
+                        mhk_buf_list_remove_at(mut live.port_saved_bufs, i)
+                        continue
+                    } else {
+                        live.port_saved_bufs[i].amount = e.amount - put
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
 priv fn mhk_port_want(
     mut live: MekLiveState,
     pos: world_pool.DimPos,
@@ -471,7 +628,7 @@ priv fn mhk_port_want(
     access: u8,
     capacity: i64,
     epoch: u64,
-) -> u32 needs { marrow.WorldWrite } {
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
     if access == marrow.PORT_ACCESS_NONE || capacity <= 0i64 {
         return 0u32
     }
@@ -483,10 +640,37 @@ priv fn mhk_port_want(
         if cur.access == access && cur.capacity == capacity {
             return 0u32
         }
+        let prev: marrow.PortView = mhk_query_self_port(pos, face, domain)
         if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, face, domain, access, capacity) {
             live.port_registered[du].access = access
             live.port_registered[du].capacity = capacity
             live.port_register_calls = live.port_register_calls + 1u64
+            if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+                let absorbed: i64 = mhk_reclaim_into_block_at(
+                    mut live.state,
+                    pos,
+                    face,
+                    domain,
+                    prev.resource_hash,
+                    prev.meta_id,
+                    prev.amount,
+                    true,
+                )
+                if absorbed > 0i64 {
+                    live.dirty = true
+                }
+                let rem: i64 = prev.amount - absorbed
+                if rem > 0i64 {
+                    let keep: i64 = mhk_min_i64(rem, capacity)
+                    if keep > 0i64 && mhk_sync_self_port_amount(key, prev.resource_hash, prev.meta_id, keep) {
+                        rem = rem - keep
+                    }
+                    if rem > 0i64 {
+                        mhk_buf_list_push(mut live.port_saved_bufs, key, prev.resource_hash, prev.meta_id, rem)
+                    }
+                }
+            }
+            mhk_restore_saved_bufs_for_key(mut live, key, capacity)
             return 1u32
         }
         return 0u32
@@ -510,6 +694,7 @@ priv fn mhk_port_want(
     }
     live.port_buckets[idx] = MhkPortBucket { key: key, occupied: 1u8, dense_idx: du.to_u32() }
     live.port_register_calls = live.port_register_calls + 1u64
+    mhk_restore_saved_bufs_for_key(mut live, key, capacity)
     1u32
 }
 
@@ -695,7 +880,7 @@ priv fn mhk_desired_endpoint(
             } else {
                 mhk_max_i64(icap, ocap)
             }
-            return (base_acc, cap)
+            return (base_acc, mhk_mb_to_units_sat(cap))
         } else if domain == marrow.PORT_DOMAIN_CHEMICAL {
             if (kmask & MEK_PORT_MASK_CHEMICAL) == 0u8 || pu >= st.machines.chem_in_cap.len() || pu >= st.machines.chem_out_cap.len() {
                 return (marrow.PORT_ACCESS_NONE, 0i64)
@@ -749,7 +934,12 @@ priv fn mhk_desired_endpoint(
         } else {
             marrow.PORT_ACCESS_BOTH
         }
-        return (acc, st.standalone_tanks[pu].capacity_mb)
+        let cap: i64 = if is_chem {
+            st.standalone_tanks[pu].capacity_mb
+        } else {
+            mhk_mb_to_units_sat(st.standalone_tanks[pu].capacity_mb)
+        }
+        return (acc, cap)
     }
 
     if bk == .Transmitter {
@@ -759,7 +949,7 @@ priv fn mhk_desired_endpoint(
         let tt: TxTier = mhk_tx_tier_of(st.transmitters, payload)
         let (want_dom, cap): (u8, i64) = match tk {
             .UniversalCable => (marrow.PORT_DOMAIN_ENERGY, tx_capacity(tk, tt)),
-            .MechanicalPipe => (marrow.PORT_DOMAIN_FLUID, tx_capacity(tk, tt) / MHK_DROPLETS_PER_MB),
+            .MechanicalPipe => (marrow.PORT_DOMAIN_FLUID, tx_capacity(tk, tt)),
             .PressurizedTube => (marrow.PORT_DOMAIN_CHEMICAL, tx_capacity(tk, tt) / MHK_DROPLETS_PER_MB),
             .LogisticalTransporter => (marrow.PORT_DOMAIN_ITEM, tx_transporter_pull_stack(tt)),
             .ThermodynamicConductor => return (marrow.PORT_ACCESS_NONE, 0i64),
@@ -803,17 +993,17 @@ priv fn mhk_desired_endpoint(
         }
         if domain == marrow.PORT_DOMAIN_FLUID && (kmask & MEK_PORT_MASK_FLUID) != 0u8 {
             return match mk {
-                .DynamicTank => if pidx < st.multiblocks.tanks.len() { (base_acc, st.multiblocks.tanks[pidx].capacity / MHK_DROPLETS_PER_MB) } else { (0u8, 0i64) },
-                .Boiler => if pidx < st.multiblocks.boilers.len() { (base_acc & marrow.PORT_ACCESS_INSERT, st.multiblocks.boilers[pidx].inner.water_cap / MHK_DROPLETS_PER_MB) } else { (0u8, 0i64) },
-                .Turbine => if pidx < st.multiblocks.turbines.len() { (base_acc & marrow.PORT_ACCESS_EXTRACT, st.multiblocks.turbines[pidx].inner.water_cap / MHK_DROPLETS_PER_MB) } else { (0u8, 0i64) },
+                .DynamicTank => if pidx < st.multiblocks.tanks.len() { (base_acc, st.multiblocks.tanks[pidx].capacity) } else { (0u8, 0i64) },
+                .Boiler => if pidx < st.multiblocks.boilers.len() { (base_acc & marrow.PORT_ACCESS_INSERT, st.multiblocks.boilers[pidx].inner.water_cap) } else { (0u8, 0i64) },
+                .Turbine => if pidx < st.multiblocks.turbines.len() { (base_acc & marrow.PORT_ACCESS_EXTRACT, st.multiblocks.turbines[pidx].inner.water_cap) } else { (0u8, 0i64) },
                 .EvapTower => if pidx < st.multiblocks.evaps.len() {
                     let ev: EvapWrap = st.multiblocks.evaps[pidx]
-                    (base_acc, mhk_max_i64(ev.inner.input_cap, ev.inner.output_cap) / MHK_DROPLETS_PER_MB)
+                    (base_acc, mhk_max_i64(ev.inner.input_cap, ev.inner.output_cap))
                 } else { (0u8, 0i64) },
                 .FissionReactor => if pidx < st.multiblocks.fissions.len() && st.multiblocks.fissions[pidx].inner.coolant_kind == COOLANT_WATER {
-                    (base_acc & marrow.PORT_ACCESS_INSERT, st.multiblocks.fissions[pidx].inner.coolant_cap / MHK_DROPLETS_PER_MB)
+                    (base_acc & marrow.PORT_ACCESS_INSERT, st.multiblocks.fissions[pidx].inner.coolant_cap)
                 } else { (0u8, 0i64) },
-                .FusionReactor => if pidx < st.multiblocks.fusions.len() { (base_acc & marrow.PORT_ACCESS_INSERT, st.multiblocks.fusions[pidx].water_cap / MHK_DROPLETS_PER_MB) } else { (0u8, 0i64) },
+                .FusionReactor => if pidx < st.multiblocks.fusions.len() { (base_acc & marrow.PORT_ACCESS_INSERT, st.multiblocks.fusions[pidx].water_cap) } else { (0u8, 0i64) },
                 _ => (marrow.PORT_ACCESS_NONE, 0i64),
             }
         }
@@ -847,10 +1037,114 @@ priv fn mhk_desired_endpoint(
     (marrow.PORT_ACCESS_NONE, 0i64)
 }
 
+priv fn mhk_return_or_drop_orphan_buf(
+    key: marrow.PortEndpointKey,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount <= 0i64 || resource_hash == 0u64 {
+        return false
+    }
+    if key.domain == marrow.PORT_DOMAIN_ITEM {
+        let rk: resource.ResourceKey = mhk_port_to_res_key(resource_hash, meta_id)
+        let drop_pos: marrow.Vec3d = marrow.Vec3d {
+            x: key.x.to_f64() + 0.5f64,
+            y: key.y.to_f64() + 0.5f64,
+            z: key.z.to_f64() + 0.5f64,
+        }
+        let _: ai.EntityId = marrow.WorldWrite.drop_item(key.dim, drop_pos, resource.stack_new(rk, amount))
+        return true
+    }
+    let pos: world_pool.DimPos = world_pool.DimPos { dim: key.dim, x: key.x, y: key.y, z: key.z }
+    let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(key.dim, key.x, key.y, key.z, key.face, key.domain)
+    if mhk_nb_allows_insert(nb) {
+        if world_pool.DimPos.offset(pos, key.face) is .Some(nb_pos) {
+            let ret: i64 = marrow.WorldWrite.port_insert(
+                nb_pos.dim,
+                nb_pos.x,
+                nb_pos.y,
+                nb_pos.z,
+                nb.face,
+                key.domain,
+                resource_hash,
+                meta_id,
+                amount,
+                false,
+            )
+            return ret > 0i64
+        }
+    }
+    false
+}
+
+priv fn mhk_preserve_or_release_port_buf(
+    mut live: MekLiveState,
+    key: marrow.PortEndpointKey,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount <= 0i64 || resource_hash == 0u64 {
+        return
+    }
+    let pos: world_pool.DimPos = world_pool.DimPos { dim: key.dim, x: key.x, y: key.y, z: key.z }
+    if world_pool.WorldPool.get_at(live.state.world_pool, pos).is_some() {
+        let absorbed: i64 = mhk_reclaim_into_block_at(
+            mut live.state,
+            pos,
+            key.face,
+            key.domain,
+            resource_hash,
+            meta_id,
+            amount,
+            true,
+        )
+        if absorbed > 0i64 {
+            live.dirty = true
+        }
+        let rem: i64 = amount - absorbed
+        if rem > 0i64 {
+            mhk_buf_list_push(mut live.port_saved_bufs, key, resource_hash, meta_id, rem)
+        }
+    } else {
+        let _: bool = mhk_return_or_drop_orphan_buf(key, resource_hash, meta_id, amount)
+    }
+}
+
+priv fn mhk_release_orphan_saved_bufs(mut live: MekLiveState) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let released: u32 = 0u32
+    let i: u64 = 0u64
+    while i < live.port_saved_bufs.len() {
+        let e: MhkPortBufEntry = live.port_saved_bufs[i]
+        let pos: world_pool.DimPos = world_pool.DimPos { dim: e.key.dim, x: e.key.x, y: e.key.y, z: e.key.z }
+        if world_pool.WorldPool.get_at(live.state.world_pool, pos).is_none() {
+            if mhk_return_or_drop_orphan_buf(e.key, e.resource_hash, e.meta_id, e.amount) {
+                released += 1u32
+            }
+            mhk_buf_list_remove_at(mut live.port_saved_bufs, i)
+        } else {
+            i += 1u64
+        }
+    }
+    released
+}
+
+priv fn mhk_drop_registered_ports_raw(mut live: MekLiveState) needs { marrow.WorldWrite } {
+    while live.port_registered.len() > 0u64 {
+        let last: u64 = live.port_registered.len() - 1u64
+        let k: marrow.PortEndpointKey = live.port_registered[last].key
+        let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
+        live.port_unregister_calls = live.port_unregister_calls + 1u64
+        mhk_port_remove_dense(mut live, last)
+    }
+}
+
 /// Synchronizes `live.port_registered` against placed Mekanism blocks and formed multiblock ports,
 /// calling `marrow.WorldWrite.port_register` and `port_unregister` only on topology, access, or
-/// capacity changes (zero host calls on steady-state ticks). Returns `(registered, unregistered)`.
-pub fn MekLiveState.sync_port_bus(mut live: MekLiveState) -> (u32, u32) needs { marrow.WorldWrite } {
+/// capacity changes (zero host calls on steady-state ticks), while preserving or releasing any
+/// buffered endpoint balance across reconfiguration or removal. Returns `(registered, unregistered)`.
+pub fn MekLiveState.sync_port_bus(mut live: MekLiveState) -> (u32, u32) needs { marrow.WorldRead, marrow.WorldWrite } {
     let next_ep: u64 = mhk_bump_epoch(live.port_sync_epoch)
     if next_ep == 0u64 {
         let ri: u64 = 0u64
@@ -891,6 +1185,11 @@ pub fn MekLiveState.sync_port_bus(mut live: MekLiveState) -> (u32, u32) needs { 
     while i < live.port_registered.len() {
         if live.port_registered[i].seen_epoch != next_ep {
             let k: marrow.PortEndpointKey = live.port_registered[i].key
+            let pos: world_pool.DimPos = world_pool.DimPos { dim: k.dim, x: k.x, y: k.y, z: k.z }
+            let prev: marrow.PortView = mhk_query_self_port(pos, k.face, k.domain)
+            if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+                mhk_preserve_or_release_port_buf(mut live, k, prev.resource_hash, prev.meta_id, prev.amount)
+            }
             let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
             live.port_unregister_calls = live.port_unregister_calls + 1u64
             mhk_port_remove_dense(mut live, i)
@@ -899,16 +1198,22 @@ pub fn MekLiveState.sync_port_bus(mut live: MekLiveState) -> (u32, u32) needs { 
             i += 1u64
         }
     }
+    let _: u32 = mhk_release_orphan_saved_bufs(mut live)
     (registered, unregistered)
 }
 
-/// Unregisters every `PortBus` endpoint currently tracked in `live.port_registered`.
-/// Returns the number of endpoints unregistered.
-pub fn MekLiveState.unregister_all_ports(mut live: MekLiveState) -> u32 needs { marrow.WorldWrite } {
+/// Reclaims or preserves buffered endpoint balances, then unregisters every `PortBus` endpoint
+/// currently tracked in `live.port_registered`. Returns the number of endpoints unregistered.
+pub fn MekLiveState.unregister_all_ports(mut live: MekLiveState) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
     let removed: u32 = 0u32
     while live.port_registered.len() > 0u64 {
         let last: u64 = live.port_registered.len() - 1u64
         let k: marrow.PortEndpointKey = live.port_registered[last].key
+        let pos: world_pool.DimPos = world_pool.DimPos { dim: k.dim, x: k.x, y: k.y, z: k.z }
+        let prev: marrow.PortView = mhk_query_self_port(pos, k.face, k.domain)
+        if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+            mhk_preserve_or_release_port_buf(mut live, k, prev.resource_hash, prev.meta_id, prev.amount)
+        }
         let _: bool = marrow.WorldWrite.port_unregister(k.dim, k.x, k.y, k.z, k.face, k.domain)
         live.port_unregister_calls = live.port_unregister_calls + 1u64
         mhk_port_remove_dense(mut live, last)
@@ -1011,6 +1316,103 @@ priv fn mhk_push_nb_energy(
     took > 0i64
 }
 
+priv fn mhk_insert_block_energy(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    amount: i64,
+    simulate: bool,
+    uncapped: bool,
+) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.energy.len() && pu < st.machines.energy_cap.len() {
+        let sp: i64 = if st.machines.energy_cap[pu] > st.machines.energy[pu] { st.machines.energy_cap[pu] - st.machines.energy[pu] } else { 0i64 }
+        let want: i64 = if uncapped { mhk_min_i64(amount, sp) } else { mhk_min_i64(amount, mhk_min_i64(sp, MHK_PORT_MAX_ENERGY_FE)) }
+        if want <= 0i64 || simulate {
+            return if want > 0i64 { want } else { 0i64 }
+        }
+        return MekMachinePool.insert_energy(mut st.machines, pu, want)
+    }
+    if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
+        let cube: EnergyCube = st.energy_cubes.cubes[pu]
+        if uncapped && cube.tier != .Creative {
+            let sp: i64 = if cube.capacity > cube.energy { cube.capacity - cube.energy } else { 0i64 }
+            let want: i64 = mhk_min_i64(amount, sp)
+            if want <= 0i64 || simulate {
+                return if want > 0i64 { want } else { 0i64 }
+            }
+            cube.energy += want
+            st.energy_cubes.cubes[pu] = cube
+            return want
+        }
+        let p: i64 = EnergyCube.insert(mut cube, amount, simulate)
+        if !simulate {
+            st.energy_cubes.cubes[pu] = cube
+        }
+        return p
+    }
+    if bk == .Transmitter {
+        if mhk_tx_kind_of(st.transmitters, payload) == .Some(.UniversalCable) {
+            let cap_amt: i64 = if uncapped {
+                amount
+            } else {
+                let rate: i64 = tx_pull_rate(.UniversalCable, mhk_tx_tier_of(st.transmitters, payload))
+                mhk_min_i64(amount, rate)
+            }
+            if cap_amt <= 0i64 {
+                return 0i64
+            }
+            return TransmitterGrid.insert(mut st.transmitters, payload, tx_energy_key(), cap_amt, simulate)
+        }
+        return 0i64
+    }
+    if mek_block_is_mb_port(bk) {
+        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
+            return match mk {
+                .InductionMatrix => if pidx < st.multiblocks.matrices.len() {
+                    let m: InductionMatrix = st.multiblocks.matrices[pidx]
+                    let sp: i64 = if m.energy_cap > m.energy { m.energy_cap - m.energy } else { 0i64 }
+                    let want: i64 = if uncapped {
+                        mhk_min_i64(amount, sp)
+                    } else {
+                        let rem: i64 = if m.transfer_cap > m.last_input { m.transfer_cap - m.last_input } else { 0i64 }
+                        mhk_min_i64(amount, mhk_min_i64(rem, sp))
+                    }
+                    if want <= 0i64 || simulate {
+                        if want > 0i64 { want } else { 0i64 }
+                    } else if uncapped {
+                        m.energy += want
+                        st.multiblocks.matrices[pidx] = m
+                        want
+                    } else {
+                        let p: i64 = InductionMatrix.insert(mut m, want)
+                        st.multiblocks.matrices[pidx] = m
+                        p
+                    }
+                } else { 0i64 },
+                .Sps => if pidx < st.multiblocks.sps_list.len() {
+                    let s: Sps = st.multiblocks.sps_list[pidx]
+                    let sp: i64 = if s.energy_cap > s.energy { s.energy_cap - s.energy } else { 0i64 }
+                    let want: i64 = if uncapped { mhk_min_i64(amount, sp) } else { mhk_min_i64(amount, mhk_min_i64(sp, MHK_PORT_MAX_ENERGY_FE)) }
+                    if want <= 0i64 || simulate {
+                        if want > 0i64 { want } else { 0i64 }
+                    } else {
+                        let p: i64 = Sps.insert_energy(mut s, want)
+                        st.multiblocks.sps_list[pidx] = s
+                        p
+                    }
+                } else { 0i64 },
+                _ => 0i64,
+            }
+        }
+    }
+    0i64
+}
+
 priv fn mhk_pull_nb_energy(
     mut st: MekModState,
     bk: MekBlockKind,
@@ -1022,38 +1424,7 @@ priv fn mhk_pull_nb_energy(
     if !mhk_nb_allows_extract(src) {
         return false
     }
-    let pu: u64 = payload.to_u64()
-    let want: i64 = if bk == .Machine && pu < st.machines.energy.len() && pu < st.machines.energy_cap.len() {
-        let sp: i64 = if st.machines.energy_cap[pu] > st.machines.energy[pu] { st.machines.energy_cap[pu] - st.machines.energy[pu] } else { 0i64 }
-        mhk_min_i64(src.amount, mhk_min_i64(sp, MHK_PORT_MAX_ENERGY_FE))
-    } else if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
-        let cube_sim: EnergyCube = st.energy_cubes.cubes[pu]
-        EnergyCube.insert(mut cube_sim, src.amount, true)
-    } else if bk == .Transmitter {
-        if mhk_tx_kind_of(st.transmitters, payload) == .Some(.UniversalCable) {
-            let rate: i64 = tx_pull_rate(.UniversalCable, mhk_tx_tier_of(st.transmitters, payload))
-            TransmitterGrid.insert(mut st.transmitters, payload, tx_energy_key(), mhk_min_i64(src.amount, rate), true)
-        } else { 0i64 }
-    } else if mek_block_is_mb_port(bk) {
-        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
-            match mk {
-                .InductionMatrix => if pidx < st.multiblocks.matrices.len() {
-                    let m: InductionMatrix = st.multiblocks.matrices[pidx]
-                    let rem: i64 = if m.transfer_cap > m.last_input { m.transfer_cap - m.last_input } else { 0i64 }
-                    let sp: i64 = if m.energy_cap > m.energy { m.energy_cap - m.energy } else { 0i64 }
-                    mhk_min_i64(src.amount, mhk_min_i64(rem, sp))
-                } else { 0i64 },
-                .Sps => if pidx < st.multiblocks.sps_list.len() {
-                    let s: Sps = st.multiblocks.sps_list[pidx]
-                    let sp: i64 = if s.energy_cap > s.energy { s.energy_cap - s.energy } else { 0i64 }
-                    mhk_min_i64(src.amount, mhk_min_i64(sp, MHK_PORT_MAX_ENERGY_FE))
-                } else { 0i64 },
-                _ => 0i64,
-            }
-        } else { 0i64 }
-    } else {
-        0i64
-    }
+    let want: i64 = mhk_insert_block_energy(mut st, bk, payload, pos, src.amount, true, false)
     if want <= 0i64 {
         return false
     }
@@ -1061,36 +1432,7 @@ priv fn mhk_pull_nb_energy(
     if got <= 0i64 {
         return false
     }
-    let put: i64 = if bk == .Machine && pu < st.machines.energy.len() {
-        MekMachinePool.insert_energy(mut st.machines, pu, got)
-    } else if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
-        let cube: EnergyCube = st.energy_cubes.cubes[pu]
-        let p: i64 = EnergyCube.insert(mut cube, got, false)
-        st.energy_cubes.cubes[pu] = cube
-        p
-    } else if bk == .Transmitter {
-        TransmitterGrid.insert(mut st.transmitters, payload, tx_energy_key(), got, false)
-    } else if mek_block_is_mb_port(bk) {
-        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
-            match mk {
-                .InductionMatrix => if pidx < st.multiblocks.matrices.len() {
-                    let m: InductionMatrix = st.multiblocks.matrices[pidx]
-                    let p: i64 = InductionMatrix.insert(mut m, got)
-                    st.multiblocks.matrices[pidx] = m
-                    p
-                } else { 0i64 },
-                .Sps => if pidx < st.multiblocks.sps_list.len() {
-                    let s: Sps = st.multiblocks.sps_list[pidx]
-                    let p: i64 = Sps.insert_energy(mut s, got)
-                    st.multiblocks.sps_list[pidx] = s
-                    p
-                } else { 0i64 },
-                _ => 0i64,
-            }
-        } else { 0i64 }
-    } else {
-        0i64
-    }
+    let put: i64 = mhk_insert_block_energy(mut st, bk, payload, pos, got, false, false)
     if put < got {
         let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_ENERGY, src.resource_hash, src.meta_id, got - put, false)
     }
@@ -1109,65 +1451,72 @@ priv fn mhk_push_nb_fluid(
         return false
     }
     let pu: u64 = payload.to_u64()
-    let (fk, avail_mb): (u64, i64) = if bk == .Machine && pu < st.machines.fluid_out_key.len() {
-        (st.machines.fluid_out_key[pu], mhk_min_i64(st.machines.fluid_out_mb[pu], MHK_PORT_MAX_FLUID_MB))
+    let (fk, avail_u, whole_mb_only): (u64, i64, bool) = if bk == .Machine && pu < st.machines.fluid_out_key.len() {
+        let avail_mb: i64 = mhk_min_i64(st.machines.fluid_out_mb[pu], MHK_PORT_MAX_FLUID_MB)
+        (st.machines.fluid_out_key[pu], mhk_mb_to_units_sat(avail_mb), true)
     } else if bk == .FluidTank && pu < st.standalone_tanks.len() {
         let t: MekStandaloneTank = st.standalone_tanks[pu]
         if t.content_key != 0u64 && t.amount_mb > 0i64 {
             let cap_r: i64 = if t.tier == MHK_CREATIVE_TIER_U8 { MHK_PORT_MAX_CREATIVE_MB } else { MHK_PORT_MAX_FLUID_MB }
-            (t.content_key, mhk_min_i64(t.amount_mb, cap_r))
-        } else { (0u64, 0i64) }
+            (t.content_key, mhk_mb_to_units_sat(mhk_min_i64(t.amount_mb, cap_r)), true)
+        } else { (0u64, 0i64, true) }
     } else if bk == .Transmitter {
         if mhk_tx_kind_of(st.transmitters, payload) == .Some(.MechanicalPipe) {
             if TransmitterGrid.cluster_of(st.transmitters, payload) is .Some(cb) {
-                let rate_mb: i64 = mhk_clamp_mb_rate(tx_pull_rate(.MechanicalPipe, mhk_tx_tier_of(st.transmitters, payload)) / MHK_DROPLETS_PER_MB)
-                (cb.stored_key.bits, mhk_min_i64(cb.stored / MHK_DROPLETS_PER_MB, rate_mb))
-            } else { (0u64, 0i64) }
-        } else { (0u64, 0i64) }
+                let rate_u: i64 = mhk_clamp_fluid_unit_rate(tx_pull_rate(.MechanicalPipe, mhk_tx_tier_of(st.transmitters, payload)))
+                (cb.stored_key.bits, mhk_min_i64(cb.stored, rate_u), false)
+            } else { (0u64, 0i64, false) }
+        } else { (0u64, 0i64, false) }
     } else if mek_block_is_mb_port(bk) {
         if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
             match mk {
                 .DynamicTank => if pidx < st.multiblocks.tanks.len() {
                     let t: DynamicTank = st.multiblocks.tanks[pidx]
-                    if t.content_kind == TANK_CONTENT_FLUID && t.amount >= MHK_DROPLETS_PER_MB {
-                        (fluid_key(t.content_id).bits, mhk_min_i64(t.amount / MHK_DROPLETS_PER_MB, MHK_PORT_MAX_FLUID_MB))
-                    } else { (0u64, 0i64) }
-                } else { (0u64, 0i64) },
-                .Turbine => if pidx < st.multiblocks.turbines.len() && st.multiblocks.turbines[pidx].inner.condensed_water >= MHK_DROPLETS_PER_MB {
-                    (fluid_key(FLUID_WATER).bits, mhk_min_i64(st.multiblocks.turbines[pidx].inner.condensed_water / MHK_DROPLETS_PER_MB, MHK_PORT_MAX_FLUID_MB))
-                } else { (0u64, 0i64) },
-                .EvapTower => if pidx < st.multiblocks.evaps.len() && st.multiblocks.evaps[pidx].inner.output >= MHK_DROPLETS_PER_MB {
+                    if t.content_kind == TANK_CONTENT_FLUID && t.amount > 0i64 {
+                        (fluid_key(t.content_id).bits, mhk_min_i64(t.amount, MHK_PORT_MAX_FLUID_UNITS), false)
+                    } else { (0u64, 0i64, false) }
+                } else { (0u64, 0i64, false) },
+                .Turbine => if pidx < st.multiblocks.turbines.len() && st.multiblocks.turbines[pidx].inner.condensed_water > 0i64 {
+                    (fluid_key(FLUID_WATER).bits, mhk_min_i64(st.multiblocks.turbines[pidx].inner.condensed_water, MHK_PORT_MAX_FLUID_UNITS), false)
+                } else { (0u64, 0i64, false) },
+                .EvapTower => if pidx < st.multiblocks.evaps.len() && st.multiblocks.evaps[pidx].inner.output > 0i64 {
                     let ev: EvapWrap = st.multiblocks.evaps[pidx]
-                    (fluid_key(EvapWrap.output_fluid_id(ev)).bits, mhk_min_i64(ev.inner.output / MHK_DROPLETS_PER_MB, MHK_PORT_MAX_FLUID_MB))
-                } else { (0u64, 0i64) },
-                _ => (0u64, 0i64),
+                    (fluid_key(EvapWrap.output_fluid_id(ev)).bits, mhk_min_i64(ev.inner.output, MHK_PORT_MAX_FLUID_UNITS), false)
+                } else { (0u64, 0i64, false) },
+                _ => (0u64, 0i64, false),
             }
-        } else { (0u64, 0i64) }
+        } else { (0u64, 0i64, false) }
     } else {
-        (0u64, 0i64)
+        (0u64, 0i64, false)
     }
-    if fk == 0u64 || avail_mb <= 0i64 {
+    if fk == 0u64 || avail_u <= 0i64 {
         return false
     }
     let rk: resource.ResourceKey = resource.key_from_bits(fk)
     let (rh, mid): (u64, u32) = mhk_res_key_to_port(rk)
-    let sim: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_FLUID, rh, mid, avail_mb, true)
-    if sim <= 0i64 {
+    let sim_u: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_FLUID, rh, mid, avail_u, true)
+    let req_u: i64 = if whole_mb_only { mhk_floor_mb_units(sim_u) } else { sim_u }
+    if req_u <= 0i64 {
         return false
     }
-    let acc_mb: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_FLUID, rh, mid, sim, false)
-    if acc_mb <= 0i64 {
+    let acc_u: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_FLUID, rh, mid, req_u, false)
+    if acc_u <= 0i64 {
         return false
     }
     let fid: u16 = resource.key_id(rk).to_u16()
-    let took_mb: i64 = if bk == .Machine && pu < st.machines.fluid_out_key.len() {
-        MekMachinePool.extract_fluid_out(mut st.machines, pu, acc_mb)
+    let took_u: i64 = if bk == .Machine && pu < st.machines.fluid_out_key.len() {
+        let sent_mb: i64 = mhk_units_to_mb(acc_u)
+        let took_mb: i64 = if sent_mb > 0i64 { MekMachinePool.extract_fluid_out(mut st.machines, pu, sent_mb) } else { 0i64 }
+        mhk_mb_to_units_sat(took_mb)
     } else if bk == .FluidTank && pu < st.standalone_tanks.len() {
+        let sent_mb: i64 = mhk_units_to_mb(acc_u)
         let t: MekStandaloneTank = st.standalone_tanks[pu]
-        if t.tier == MHK_CREATIVE_TIER_U8 {
-            acc_mb
+        let took_mb: i64 = if sent_mb <= 0i64 {
+            0i64
+        } else if t.tier == MHK_CREATIVE_TIER_U8 {
+            sent_mb
         } else {
-            let take: i64 = mhk_min_i64(acc_mb, t.amount_mb)
+            let take: i64 = mhk_min_i64(sent_mb, t.amount_mb)
             t.amount_mb -= take
             if t.amount_mb == 0i64 {
                 t.content_key = 0u64
@@ -1175,45 +1524,29 @@ priv fn mhk_push_nb_fluid(
             st.standalone_tanks[pu] = t
             take
         }
+        mhk_mb_to_units_sat(took_mb)
     } else if bk == .Transmitter {
-        let td: i64 = TransmitterGrid.extract(mut st.transmitters, payload, rk, acc_mb * MHK_DROPLETS_PER_MB, false)
-        let rem_d: i64 = td % MHK_DROPLETS_PER_MB
-        if rem_d > 0i64 {
-            let _: i64 = TransmitterGrid.insert(mut st.transmitters, payload, rk, rem_d, false)
-        }
-        td / MHK_DROPLETS_PER_MB
+        TransmitterGrid.extract(mut st.transmitters, payload, rk, acc_u, false)
     } else if mek_block_is_mb_port(bk) {
         if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
             match mk {
                 .DynamicTank => if pidx < st.multiblocks.tanks.len() {
                     let t: DynamicTank = st.multiblocks.tanks[pidx]
-                    let td: i64 = DynamicTank.extract_fluid(mut t, fid, acc_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = td % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 {
-                        let _: i64 = DynamicTank.insert_fluid(mut t, fid, rem_d)
-                    }
+                    let td: i64 = DynamicTank.extract_fluid(mut t, fid, acc_u)
                     st.multiblocks.tanks[pidx] = t
-                    td / MHK_DROPLETS_PER_MB
+                    td
                 } else { 0i64 },
                 .Turbine => if pidx < st.multiblocks.turbines.len() {
                     let tw: TurbineWrap = st.multiblocks.turbines[pidx]
-                    let td: i64 = TurbineWrap.extract_water(mut tw, acc_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = td % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 {
-                        tw.inner.condensed_water += rem_d
-                    }
+                    let td: i64 = TurbineWrap.extract_water(mut tw, acc_u)
                     st.multiblocks.turbines[pidx] = tw
-                    td / MHK_DROPLETS_PER_MB
+                    td
                 } else { 0i64 },
                 .EvapTower => if pidx < st.multiblocks.evaps.len() {
                     let ev: EvapWrap = st.multiblocks.evaps[pidx]
-                    let td: i64 = EvapWrap.extract_output(mut ev, acc_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = td % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 {
-                        ev.inner.output += rem_d
-                    }
+                    let td: i64 = EvapWrap.extract_output(mut ev, acc_u)
                     st.multiblocks.evaps[pidx] = ev
-                    td / MHK_DROPLETS_PER_MB
+                    td
                 } else { 0i64 },
                 _ => 0i64,
             }
@@ -1221,10 +1554,153 @@ priv fn mhk_push_nb_fluid(
     } else {
         0i64
     }
-    if took_mb < acc_mb {
-        let _: i64 = marrow.WorldWrite.port_extract(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_FLUID, rh, mid, acc_mb - took_mb, false)
+    if took_u < acc_u {
+        let _: i64 = marrow.WorldWrite.port_extract(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_FLUID, rh, mid, acc_u - took_u, false)
     }
-    took_mb > 0i64
+    took_u > 0i64
+}
+
+priv fn mhk_insert_block_fluid(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    rk: resource.ResourceKey,
+    amount_u: i64,
+    simulate: bool,
+    uncapped: bool,
+) -> i64 {
+    if amount_u <= 0i64 || resource.key_kind(rk) != .Some(.Fluid) {
+        return 0i64
+    }
+    let fid: u16 = resource.key_id(rk).to_u16()
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.fluid_in_key.len() {
+        let ck: u64 = st.machines.fluid_in_key[pu]
+        if ck != 0u64 && ck != rk.bits {
+            return 0i64
+        }
+        let src_mb: i64 = mhk_units_to_mb(amount_u)
+        let sp_mb: i64 = if st.machines.fluid_in_cap[pu] > st.machines.fluid_in_mb[pu] { st.machines.fluid_in_cap[pu] - st.machines.fluid_in_mb[pu] } else { 0i64 }
+        let want_mb: i64 = if uncapped { mhk_min_i64(src_mb, sp_mb) } else { mhk_min_i64(src_mb, mhk_min_i64(sp_mb, MHK_PORT_MAX_FLUID_MB)) }
+        if want_mb <= 0i64 {
+            return 0i64
+        }
+        let put_mb: i64 = if simulate { want_mb } else { MekMachinePool.insert_fluid_in(mut st.machines, pu, rk.bits, want_mb) }
+        return mhk_mb_to_units_sat(put_mb)
+    }
+    if bk == .FluidTank && pu < st.standalone_tanks.len() {
+        let t: MekStandaloneTank = st.standalone_tanks[pu]
+        if t.content_key != 0u64 && t.content_key != rk.bits {
+            return 0i64
+        }
+        let src_mb: i64 = mhk_units_to_mb(amount_u)
+        if src_mb <= 0i64 {
+            return 0i64
+        }
+        if t.tier == MHK_CREATIVE_TIER_U8 {
+            let want_mb: i64 = if uncapped { src_mb } else { mhk_min_i64(src_mb, MHK_PORT_MAX_CREATIVE_MB) }
+            if !simulate && want_mb > 0i64 {
+                t.content_key = rk.bits
+                t.amount_mb = t.capacity_mb
+                st.standalone_tanks[pu] = t
+            }
+            return mhk_mb_to_units_sat(want_mb)
+        }
+        let sp_mb: i64 = if t.capacity_mb > t.amount_mb { t.capacity_mb - t.amount_mb } else { 0i64 }
+        let want_mb: i64 = if uncapped { mhk_min_i64(src_mb, sp_mb) } else { mhk_min_i64(src_mb, mhk_min_i64(sp_mb, MHK_PORT_MAX_FLUID_MB)) }
+        if !simulate && want_mb > 0i64 {
+            t.content_key = rk.bits
+            t.amount_mb += want_mb
+            st.standalone_tanks[pu] = t
+        }
+        return mhk_mb_to_units_sat(want_mb)
+    }
+    if bk == .Transmitter {
+        if mhk_tx_kind_of(st.transmitters, payload) == .Some(.MechanicalPipe) {
+            let want_u: i64 = if uncapped {
+                amount_u
+            } else {
+                let rate_u: i64 = mhk_clamp_fluid_unit_rate(tx_pull_rate(.MechanicalPipe, mhk_tx_tier_of(st.transmitters, payload)))
+                mhk_min_i64(amount_u, rate_u)
+            }
+            if want_u <= 0i64 {
+                return 0i64
+            }
+            return TransmitterGrid.insert(mut st.transmitters, payload, rk, want_u, simulate)
+        }
+        return 0i64
+    }
+    if mek_block_is_mb_port(bk) {
+        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
+            return match mk {
+                .DynamicTank => if pidx < st.multiblocks.tanks.len() && fid != FLUID_EMPTY {
+                    let t: DynamicTank = st.multiblocks.tanks[pidx]
+                    if t.content_kind == TANK_CONTENT_EMPTY || (t.content_kind == TANK_CONTENT_FLUID && t.content_id == fid) {
+                        let sp_u: i64 = if t.capacity > t.amount { t.capacity - t.amount } else { 0i64 }
+                        let want_u: i64 = if uncapped { mhk_min_i64(amount_u, sp_u) } else { mhk_min_i64(amount_u, mhk_min_i64(sp_u, MHK_PORT_MAX_FLUID_UNITS)) }
+                        if want_u <= 0i64 || simulate {
+                            if want_u > 0i64 { want_u } else { 0i64 }
+                        } else {
+                            let ad: i64 = DynamicTank.insert_fluid(mut t, fid, want_u)
+                            st.multiblocks.tanks[pidx] = t
+                            ad
+                        }
+                    } else { 0i64 }
+                } else { 0i64 },
+                .Boiler => if pidx < st.multiblocks.boilers.len() && fid == FLUID_WATER {
+                    let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                    let sp_u: i64 = if b.inner.water_cap > b.inner.water { b.inner.water_cap - b.inner.water } else { 0i64 }
+                    let want_u: i64 = if uncapped { mhk_min_i64(amount_u, sp_u) } else { mhk_min_i64(amount_u, mhk_min_i64(sp_u, MHK_PORT_MAX_FLUID_UNITS)) }
+                    if want_u <= 0i64 || simulate {
+                        if want_u > 0i64 { want_u } else { 0i64 }
+                    } else {
+                        let ad: i64 = BoilerWrap.insert_water(mut b, want_u)
+                        st.multiblocks.boilers[pidx] = b
+                        ad
+                    }
+                } else { 0i64 },
+                .EvapTower => if pidx < st.multiblocks.evaps.len() && fid == EvapWrap.input_fluid_id(st.multiblocks.evaps[pidx]) {
+                    let ev: EvapWrap = st.multiblocks.evaps[pidx]
+                    let sp_u: i64 = if ev.inner.input_cap > ev.inner.input { ev.inner.input_cap - ev.inner.input } else { 0i64 }
+                    let want_u: i64 = if uncapped { mhk_min_i64(amount_u, sp_u) } else { mhk_min_i64(amount_u, mhk_min_i64(sp_u, MHK_PORT_MAX_FLUID_UNITS)) }
+                    if want_u <= 0i64 || simulate {
+                        if want_u > 0i64 { want_u } else { 0i64 }
+                    } else {
+                        let ad: i64 = EvapWrap.insert_input(mut ev, fid, want_u)
+                        st.multiblocks.evaps[pidx] = ev
+                        ad
+                    }
+                } else { 0i64 },
+                .FissionReactor => if pidx < st.multiblocks.fissions.len() && st.multiblocks.fissions[pidx].inner.coolant_kind == COOLANT_WATER && fid == FLUID_WATER {
+                    let f: FissionWrap = st.multiblocks.fissions[pidx]
+                    let sp_u: i64 = if f.inner.coolant_cap > f.inner.coolant { f.inner.coolant_cap - f.inner.coolant } else { 0i64 }
+                    let want_u: i64 = if uncapped { mhk_min_i64(amount_u, sp_u) } else { mhk_min_i64(amount_u, mhk_min_i64(sp_u, MHK_PORT_MAX_FLUID_UNITS)) }
+                    if want_u <= 0i64 || simulate {
+                        if want_u > 0i64 { want_u } else { 0i64 }
+                    } else {
+                        let ad: i64 = FissionWrap.insert_coolant(mut f, want_u)
+                        st.multiblocks.fissions[pidx] = f
+                        ad
+                    }
+                } else { 0i64 },
+                .FusionReactor => if pidx < st.multiblocks.fusions.len() && fid == FLUID_WATER {
+                    let f: FusionReactor = st.multiblocks.fusions[pidx]
+                    let sp_u: i64 = if f.water_cap > f.water { f.water_cap - f.water } else { 0i64 }
+                    let want_u: i64 = if uncapped { mhk_min_i64(amount_u, sp_u) } else { mhk_min_i64(amount_u, mhk_min_i64(sp_u, MHK_PORT_MAX_FLUID_UNITS)) }
+                    if want_u <= 0i64 || simulate {
+                        if want_u > 0i64 { want_u } else { 0i64 }
+                    } else {
+                        let ad: i64 = FusionReactor.insert_water(mut f, want_u)
+                        st.multiblocks.fusions[pidx] = f
+                        ad
+                    }
+                } else { 0i64 },
+                _ => 0i64,
+            }
+        }
+    }
+    0i64
 }
 
 priv fn mhk_pull_nb_fluid(
@@ -1239,169 +1715,19 @@ priv fn mhk_pull_nb_fluid(
         return false
     }
     let rk: resource.ResourceKey = mhk_port_to_res_key(src.resource_hash, src.meta_id)
-    if resource.key_kind(rk) != .Some(.Fluid) {
+    let want_u: i64 = mhk_insert_block_fluid(mut st, bk, payload, pos, rk, src.amount, true, false)
+    if want_u <= 0i64 {
         return false
     }
-    let fid: u16 = resource.key_id(rk).to_u16()
-    let pu: u64 = payload.to_u64()
-    let want_mb: i64 = if bk == .Machine && pu < st.machines.fluid_in_key.len() {
-        let ck: u64 = st.machines.fluid_in_key[pu]
-        if ck == 0u64 || ck == rk.bits {
-            let sp: i64 = if st.machines.fluid_in_cap[pu] > st.machines.fluid_in_mb[pu] { st.machines.fluid_in_cap[pu] - st.machines.fluid_in_mb[pu] } else { 0i64 }
-            mhk_min_i64(src.amount, mhk_min_i64(sp, MHK_PORT_MAX_FLUID_MB))
-        } else { 0i64 }
-    } else if bk == .FluidTank && pu < st.standalone_tanks.len() {
-        let t: MekStandaloneTank = st.standalone_tanks[pu]
-        if t.content_key == 0u64 || t.content_key == rk.bits {
-            if t.tier == MHK_CREATIVE_TIER_U8 {
-                mhk_min_i64(src.amount, MHK_PORT_MAX_CREATIVE_MB)
-            } else {
-                let sp: i64 = if t.capacity_mb > t.amount_mb { t.capacity_mb - t.amount_mb } else { 0i64 }
-                mhk_min_i64(src.amount, mhk_min_i64(sp, MHK_PORT_MAX_FLUID_MB))
-            }
-        } else { 0i64 }
-    } else if bk == .Transmitter {
-        if mhk_tx_kind_of(st.transmitters, payload) == .Some(.MechanicalPipe) {
-            let rate_mb: i64 = mhk_clamp_mb_rate(tx_pull_rate(.MechanicalPipe, mhk_tx_tier_of(st.transmitters, payload)) / MHK_DROPLETS_PER_MB)
-            let cap_want: i64 = mhk_min_i64(src.amount, rate_mb)
-            if cap_want > 0i64 {
-                TransmitterGrid.insert(mut st.transmitters, payload, rk, cap_want * MHK_DROPLETS_PER_MB, true) / MHK_DROPLETS_PER_MB
-            } else { 0i64 }
-        } else { 0i64 }
-    } else if mek_block_is_mb_port(bk) {
-        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
-            match mk {
-                .DynamicTank => if pidx < st.multiblocks.tanks.len() && fid != FLUID_EMPTY {
-                    let t: DynamicTank = st.multiblocks.tanks[pidx]
-                    if t.content_kind == TANK_CONTENT_EMPTY || (t.content_kind == TANK_CONTENT_FLUID && t.content_id == fid) {
-                        let sp_mb: i64 = if t.capacity > t.amount { (t.capacity - t.amount) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                        mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_FLUID_MB))
-                    } else { 0i64 }
-                } else { 0i64 },
-                .Boiler => if pidx < st.multiblocks.boilers.len() && fid == FLUID_WATER {
-                    let b: BoilerWrap = st.multiblocks.boilers[pidx]
-                    let sp_mb: i64 = if b.inner.water_cap > b.inner.water { (b.inner.water_cap - b.inner.water) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                    mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_FLUID_MB))
-                } else { 0i64 },
-                .EvapTower => if pidx < st.multiblocks.evaps.len() && fid == EvapWrap.input_fluid_id(st.multiblocks.evaps[pidx]) {
-                    let ev: EvapWrap = st.multiblocks.evaps[pidx]
-                    let sp_mb: i64 = if ev.inner.input_cap > ev.inner.input { (ev.inner.input_cap - ev.inner.input) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                    mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_FLUID_MB))
-                } else { 0i64 },
-                .FissionReactor => if pidx < st.multiblocks.fissions.len() && st.multiblocks.fissions[pidx].inner.coolant_kind == COOLANT_WATER && fid == FLUID_WATER {
-                    let f: FissionWrap = st.multiblocks.fissions[pidx]
-                    let sp_mb: i64 = if f.inner.coolant_cap > f.inner.coolant { (f.inner.coolant_cap - f.inner.coolant) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                    mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_FLUID_MB))
-                } else { 0i64 },
-                .FusionReactor => if pidx < st.multiblocks.fusions.len() && fid == FLUID_WATER {
-                    let f: FusionReactor = st.multiblocks.fusions[pidx]
-                    let sp_mb: i64 = if f.water_cap > f.water { (f.water_cap - f.water) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                    mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_FLUID_MB))
-                } else { 0i64 },
-                _ => 0i64,
-            }
-        } else { 0i64 }
-    } else {
-        0i64
-    }
-    if want_mb <= 0i64 {
+    let got_u: i64 = marrow.WorldWrite.port_extract(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_FLUID, src.resource_hash, src.meta_id, want_u, false)
+    if got_u <= 0i64 {
         return false
     }
-    let got_mb: i64 = marrow.WorldWrite.port_extract(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_FLUID, src.resource_hash, src.meta_id, want_mb, false)
-    if got_mb <= 0i64 {
-        return false
+    let put_u: i64 = mhk_insert_block_fluid(mut st, bk, payload, pos, rk, got_u, false, false)
+    if put_u < got_u {
+        let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_FLUID, src.resource_hash, src.meta_id, got_u - put_u, false)
     }
-    let put_mb: i64 = if bk == .Machine && pu < st.machines.fluid_in_key.len() {
-        MekMachinePool.insert_fluid_in(mut st.machines, pu, rk.bits, got_mb)
-    } else if bk == .FluidTank && pu < st.standalone_tanks.len() {
-        let t: MekStandaloneTank = st.standalone_tanks[pu]
-        if t.content_key != 0u64 && t.content_key != rk.bits {
-            0i64
-        } else if t.tier == MHK_CREATIVE_TIER_U8 {
-            t.content_key = rk.bits
-            t.amount_mb = t.capacity_mb
-            st.standalone_tanks[pu] = t
-            got_mb
-        } else {
-            let sp: i64 = if t.capacity_mb > t.amount_mb { t.capacity_mb - t.amount_mb } else { 0i64 }
-            let take: i64 = mhk_min_i64(got_mb, sp)
-            if take > 0i64 {
-                t.content_key = rk.bits
-                t.amount_mb += take
-                st.standalone_tanks[pu] = t
-            }
-            take
-        }
-    } else if bk == .Transmitter {
-        let ad: i64 = TransmitterGrid.insert(mut st.transmitters, payload, rk, got_mb * MHK_DROPLETS_PER_MB, false)
-        let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-        if rem_d > 0i64 {
-            let _: i64 = TransmitterGrid.extract(mut st.transmitters, payload, rk, rem_d, false)
-        }
-        ad / MHK_DROPLETS_PER_MB
-    } else if mek_block_is_mb_port(bk) {
-        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
-            match mk {
-                .DynamicTank => if pidx < st.multiblocks.tanks.len() {
-                    let t: DynamicTank = st.multiblocks.tanks[pidx]
-                    let ad: i64 = DynamicTank.insert_fluid(mut t, fid, got_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 {
-                        let _: i64 = DynamicTank.extract_fluid(mut t, fid, rem_d)
-                    }
-                    st.multiblocks.tanks[pidx] = t
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                .Boiler => if pidx < st.multiblocks.boilers.len() {
-                    let b: BoilerWrap = st.multiblocks.boilers[pidx]
-                    let ad: i64 = BoilerWrap.insert_water(mut b, got_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 {
-                        b.inner.water -= rem_d
-                    }
-                    st.multiblocks.boilers[pidx] = b
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                .EvapTower => if pidx < st.multiblocks.evaps.len() {
-                    let ev: EvapWrap = st.multiblocks.evaps[pidx]
-                    let ad: i64 = EvapWrap.insert_input(mut ev, fid, got_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 {
-                        ev.inner.input -= rem_d
-                    }
-                    st.multiblocks.evaps[pidx] = ev
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                .FissionReactor => if pidx < st.multiblocks.fissions.len() {
-                    let f: FissionWrap = st.multiblocks.fissions[pidx]
-                    let ad: i64 = FissionWrap.insert_coolant(mut f, got_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 {
-                        f.inner.coolant -= rem_d
-                    }
-                    st.multiblocks.fissions[pidx] = f
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                .FusionReactor => if pidx < st.multiblocks.fusions.len() {
-                    let f: FusionReactor = st.multiblocks.fusions[pidx]
-                    let ad: i64 = FusionReactor.insert_water(mut f, got_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 {
-                        f.water -= rem_d
-                    }
-                    st.multiblocks.fusions[pidx] = f
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                _ => 0i64,
-            }
-        } else { 0i64 }
-    } else {
-        0i64
-    }
-    if put_mb < got_mb {
-        let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_FLUID, src.resource_hash, src.meta_id, got_mb - put_mb, false)
-    }
-    put_mb > 0i64
+    put_u > 0i64
 }
 
 priv fn mhk_try_push_chem_key(
@@ -1607,6 +1933,222 @@ priv fn mhk_push_nb_chem(
     false
 }
 
+priv fn mhk_insert_block_chem(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    rk: resource.ResourceKey,
+    amount_mb: i64,
+    simulate: bool,
+    uncapped: bool,
+) -> i64 {
+    if amount_mb <= 0i64 || resource.key_kind(rk) != .Some(.Chemical) {
+        return 0i64
+    }
+    let cid: u16 = resource.key_id(rk).to_u16()
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.chem_in_key.len() {
+        let cap_amt: i64 = if uncapped { amount_mb } else { mhk_min_i64(amount_mb, MHK_PORT_MAX_CHEM_MB) }
+        let ck1: u64 = st.machines.chem_in_key[pu]
+        let w1: i64 = if ck1 == 0u64 || ck1 == rk.bits {
+            let sp: i64 = if st.machines.chem_in_cap[pu] > st.machines.chem_in_mb[pu] { st.machines.chem_in_cap[pu] - st.machines.chem_in_mb[pu] } else { 0i64 }
+            mhk_min_i64(cap_amt, sp)
+        } else { 0i64 }
+        if w1 > 0i64 {
+            return if simulate { w1 } else { MekMachinePool.insert_chem_in(mut st.machines, pu, rk.bits, w1) }
+        }
+        if st.machines.kind[pu] == .ChemicalInfuser {
+            let ck2: u64 = st.machines.chem_in2_key[pu]
+            if ck2 == 0u64 || ck2 == rk.bits {
+                let sp2: i64 = if st.machines.chem_in2_cap[pu] > st.machines.chem_in2_mb[pu] { st.machines.chem_in2_cap[pu] - st.machines.chem_in2_mb[pu] } else { 0i64 }
+                let w2: i64 = mhk_min_i64(cap_amt, sp2)
+                if w2 > 0i64 {
+                    return if simulate { w2 } else { MekMachinePool.insert_chem_in2(mut st.machines, pu, rk.bits, w2) }
+                }
+            }
+        }
+        return 0i64
+    }
+    if bk == .ChemicalTank && pu < st.standalone_tanks.len() {
+        let t: MekStandaloneTank = st.standalone_tanks[pu]
+        if t.content_key != 0u64 && t.content_key != rk.bits {
+            return 0i64
+        }
+        if t.tier == MHK_CREATIVE_TIER_U8 {
+            let take: i64 = if uncapped { amount_mb } else { mhk_min_i64(amount_mb, MHK_PORT_MAX_CREATIVE_MB) }
+            if !simulate && take > 0i64 {
+                t.content_key = rk.bits
+                t.amount_mb = t.capacity_mb
+                st.standalone_tanks[pu] = t
+            }
+            return take
+        }
+        let sp: i64 = if t.capacity_mb > t.amount_mb { t.capacity_mb - t.amount_mb } else { 0i64 }
+        let take: i64 = if uncapped { mhk_min_i64(amount_mb, sp) } else { mhk_min_i64(amount_mb, mhk_min_i64(sp, MHK_PORT_MAX_CHEM_MB)) }
+        if !simulate && take > 0i64 {
+            t.content_key = rk.bits
+            t.amount_mb += take
+            st.standalone_tanks[pu] = t
+        }
+        return take
+    }
+    if bk == .Transmitter {
+        if mhk_tx_kind_of(st.transmitters, payload) == .Some(.PressurizedTube) {
+            let cap_want: i64 = if uncapped {
+                amount_mb
+            } else {
+                let rate_mb: i64 = mhk_clamp_mb_rate(tx_pull_rate(.PressurizedTube, mhk_tx_tier_of(st.transmitters, payload)) / MHK_DROPLETS_PER_MB)
+                mhk_min_i64(amount_mb, rate_mb)
+            }
+            if cap_want <= 0i64 {
+                return 0i64
+            }
+            let req_d: i64 = mhk_floor_mb_units(mhk_mb_to_units_sat(cap_want))
+            if req_d <= 0i64 {
+                return 0i64
+            }
+            let ad: i64 = TransmitterGrid.insert(mut st.transmitters, payload, rk, req_d, simulate)
+            if !simulate {
+                let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
+                if rem_d > 0i64 {
+                    let _: i64 = TransmitterGrid.extract(mut st.transmitters, payload, rk, rem_d, false)
+                }
+            }
+            return mhk_units_to_mb(ad)
+        }
+        return 0i64
+    }
+    if mek_block_is_mb_port(bk) {
+        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
+            let cap_amt: i64 = if uncapped { amount_mb } else { mhk_min_i64(amount_mb, MHK_PORT_MAX_CHEM_MB) }
+            return match mk {
+                .DynamicTank => if pidx < st.multiblocks.tanks.len() && cid != CHEM_EMPTY {
+                    let t: DynamicTank = st.multiblocks.tanks[pidx]
+                    if t.content_kind == TANK_CONTENT_EMPTY || (t.content_kind == TANK_CONTENT_CHEMICAL && t.content_id == cid) {
+                        let sp_mb: i64 = if t.capacity > t.amount { (t.capacity - t.amount) / MHK_DROPLETS_PER_MB } else { 0i64 }
+                        let want_mb: i64 = mhk_min_i64(cap_amt, sp_mb)
+                        if want_mb <= 0i64 || simulate {
+                            if want_mb > 0i64 { want_mb } else { 0i64 }
+                        } else {
+                            let ad: i64 = DynamicTank.insert_chemical(mut t, cid, mhk_floor_mb_units(mhk_mb_to_units_sat(want_mb)))
+                            let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
+                            if rem_d > 0i64 {
+                                let _: i64 = DynamicTank.extract_chemical(mut t, cid, rem_d)
+                            }
+                            st.multiblocks.tanks[pidx] = t
+                            mhk_units_to_mb(ad)
+                        }
+                    } else { 0i64 }
+                } else { 0i64 },
+                .Turbine => if pidx < st.multiblocks.turbines.len() && cid == CHEM_STEAM {
+                    let tw: TurbineWrap = st.multiblocks.turbines[pidx]
+                    let sp_mb: i64 = if tw.inner.steam_cap > tw.inner.steam { (tw.inner.steam_cap - tw.inner.steam) / MHK_DROPLETS_PER_MB } else { 0i64 }
+                    let want_mb: i64 = mhk_min_i64(cap_amt, sp_mb)
+                    if want_mb <= 0i64 || simulate {
+                        if want_mb > 0i64 { want_mb } else { 0i64 }
+                    } else {
+                        let ad: i64 = TurbineWrap.insert_steam(mut tw, mhk_floor_mb_units(mhk_mb_to_units_sat(want_mb)))
+                        let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
+                        if rem_d > 0i64 { tw.inner.steam -= rem_d }
+                        st.multiblocks.turbines[pidx] = tw
+                        mhk_units_to_mb(ad)
+                    }
+                } else { 0i64 },
+                .Boiler => if pidx < st.multiblocks.boilers.len() && cid == CHEM_SUPERHEATED_SODIUM {
+                    let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                    let sp_mb: i64 = if b.inner.heated_sodium_cap > b.inner.superheated_sodium { (b.inner.heated_sodium_cap - b.inner.superheated_sodium) / MHK_DROPLETS_PER_MB } else { 0i64 }
+                    let want_mb: i64 = mhk_min_i64(cap_amt, sp_mb)
+                    if want_mb <= 0i64 || simulate {
+                        if want_mb > 0i64 { want_mb } else { 0i64 }
+                    } else {
+                        let ad: i64 = BoilerWrap.insert_superheated_sodium(mut b, mhk_floor_mb_units(mhk_mb_to_units_sat(want_mb)))
+                        let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
+                        if rem_d > 0i64 { b.inner.superheated_sodium -= rem_d }
+                        st.multiblocks.boilers[pidx] = b
+                        mhk_units_to_mb(ad)
+                    }
+                } else { 0i64 },
+                .FissionReactor => if pidx < st.multiblocks.fissions.len() {
+                    let f: FissionWrap = st.multiblocks.fissions[pidx]
+                    if cid == CHEM_FISSILE_FUEL {
+                        let sp_mb: i64 = if f.fuel_cap > f.inner.fuel { (f.fuel_cap - f.inner.fuel) / MHK_DROPLETS_PER_MB } else { 0i64 }
+                        let want_mb: i64 = mhk_min_i64(cap_amt, sp_mb)
+                        if want_mb <= 0i64 || simulate {
+                            if want_mb > 0i64 { want_mb } else { 0i64 }
+                        } else {
+                            let d: i64 = FissionWrap.insert_fuel(mut f, mhk_floor_mb_units(mhk_mb_to_units_sat(want_mb)))
+                            let rem_d: i64 = d % MHK_DROPLETS_PER_MB
+                            if rem_d > 0i64 { f.inner.fuel -= rem_d }
+                            st.multiblocks.fissions[pidx] = f
+                            mhk_units_to_mb(d)
+                        }
+                    } else if f.inner.coolant_kind == COOLANT_SODIUM && cid == CHEM_SODIUM {
+                        let sp_mb: i64 = if f.inner.coolant_cap > f.inner.coolant { (f.inner.coolant_cap - f.inner.coolant) / MHK_DROPLETS_PER_MB } else { 0i64 }
+                        let want_mb: i64 = mhk_min_i64(cap_amt, sp_mb)
+                        if want_mb <= 0i64 || simulate {
+                            if want_mb > 0i64 { want_mb } else { 0i64 }
+                        } else {
+                            let d: i64 = FissionWrap.insert_coolant(mut f, mhk_floor_mb_units(mhk_mb_to_units_sat(want_mb)))
+                            let rem_d: i64 = d % MHK_DROPLETS_PER_MB
+                            if rem_d > 0i64 { f.inner.coolant -= rem_d }
+                            st.multiblocks.fissions[pidx] = f
+                            mhk_units_to_mb(d)
+                        }
+                    } else { 0i64 }
+                } else { 0i64 },
+                .FusionReactor => if pidx < st.multiblocks.fusions.len() {
+                    let f: FusionReactor = st.multiblocks.fusions[pidx]
+                    let cur: i64 = if cid == CHEM_DEUTERIUM { f.deuterium } else if cid == CHEM_TRITIUM { f.tritium } else if cid == CHEM_DT_FUEL { f.dt_fuel } else { f.fuel_cap }
+                    if cid == CHEM_DEUTERIUM || cid == CHEM_TRITIUM || cid == CHEM_DT_FUEL {
+                        let sp_mb: i64 = if f.fuel_cap > cur { (f.fuel_cap - cur) / MHK_DROPLETS_PER_MB } else { 0i64 }
+                        let want_mb: i64 = mhk_min_i64(cap_amt, sp_mb)
+                        if want_mb <= 0i64 || simulate {
+                            if want_mb > 0i64 { want_mb } else { 0i64 }
+                        } else {
+                            let req_d: i64 = mhk_floor_mb_units(mhk_mb_to_units_sat(want_mb))
+                            let ad: i64 = if cid == CHEM_DEUTERIUM {
+                                let d: i64 = FusionReactor.insert_deuterium(mut f, req_d)
+                                let rem_d: i64 = d % MHK_DROPLETS_PER_MB
+                                if rem_d > 0i64 { f.deuterium -= rem_d }
+                                d
+                            } else if cid == CHEM_TRITIUM {
+                                let d: i64 = FusionReactor.insert_tritium(mut f, req_d)
+                                let rem_d: i64 = d % MHK_DROPLETS_PER_MB
+                                if rem_d > 0i64 { f.tritium -= rem_d }
+                                d
+                            } else {
+                                let d: i64 = FusionReactor.insert_dt_fuel(mut f, req_d)
+                                let rem_d: i64 = d % MHK_DROPLETS_PER_MB
+                                if rem_d > 0i64 { f.dt_fuel -= rem_d }
+                                d
+                            }
+                            st.multiblocks.fusions[pidx] = f
+                            mhk_units_to_mb(ad)
+                        }
+                    } else { 0i64 }
+                } else { 0i64 },
+                .Sps => if pidx < st.multiblocks.sps_list.len() && cid == CHEM_POLONIUM {
+                    let s: Sps = st.multiblocks.sps_list[pidx]
+                    let sp_mb: i64 = if s.polonium_cap > s.polonium { (s.polonium_cap - s.polonium) / MHK_DROPLETS_PER_MB } else { 0i64 }
+                    let want_mb: i64 = mhk_min_i64(cap_amt, sp_mb)
+                    if want_mb <= 0i64 || simulate {
+                        if want_mb > 0i64 { want_mb } else { 0i64 }
+                    } else {
+                        let ad: i64 = Sps.insert_polonium(mut s, mhk_floor_mb_units(mhk_mb_to_units_sat(want_mb)))
+                        let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
+                        if rem_d > 0i64 { s.polonium -= rem_d }
+                        st.multiblocks.sps_list[pidx] = s
+                        mhk_units_to_mb(ad)
+                    }
+                } else { 0i64 },
+                _ => 0i64,
+            }
+        }
+    }
+    0i64
+}
+
 priv fn mhk_pull_nb_chem(
     mut st: MekModState,
     bk: MekBlockKind,
@@ -1619,93 +2161,7 @@ priv fn mhk_pull_nb_chem(
         return false
     }
     let rk: resource.ResourceKey = mhk_port_to_res_key(src.resource_hash, src.meta_id)
-    if resource.key_kind(rk) != .Some(.Chemical) {
-        return false
-    }
-    let cid: u16 = resource.key_id(rk).to_u16()
-    let pu: u64 = payload.to_u64()
-    let want_mb: i64 = if bk == .Machine && pu < st.machines.chem_in_key.len() {
-        let ck1: u64 = st.machines.chem_in_key[pu]
-        let w1: i64 = if ck1 == 0u64 || ck1 == rk.bits {
-            let sp: i64 = if st.machines.chem_in_cap[pu] > st.machines.chem_in_mb[pu] { st.machines.chem_in_cap[pu] - st.machines.chem_in_mb[pu] } else { 0i64 }
-            mhk_min_i64(src.amount, mhk_min_i64(sp, MHK_PORT_MAX_CHEM_MB))
-        } else { 0i64 }
-        if w1 > 0i64 {
-            w1
-        } else if st.machines.kind[pu] == .ChemicalInfuser {
-            let ck2: u64 = st.machines.chem_in2_key[pu]
-            if ck2 == 0u64 || ck2 == rk.bits {
-                let sp2: i64 = if st.machines.chem_in2_cap[pu] > st.machines.chem_in2_mb[pu] { st.machines.chem_in2_cap[pu] - st.machines.chem_in2_mb[pu] } else { 0i64 }
-                mhk_min_i64(src.amount, mhk_min_i64(sp2, MHK_PORT_MAX_CHEM_MB))
-            } else { 0i64 }
-        } else { 0i64 }
-    } else if bk == .ChemicalTank && pu < st.standalone_tanks.len() {
-        let t: MekStandaloneTank = st.standalone_tanks[pu]
-        if t.content_key == 0u64 || t.content_key == rk.bits {
-            if t.tier == MHK_CREATIVE_TIER_U8 {
-                mhk_min_i64(src.amount, MHK_PORT_MAX_CREATIVE_MB)
-            } else {
-                let sp: i64 = if t.capacity_mb > t.amount_mb { t.capacity_mb - t.amount_mb } else { 0i64 }
-                mhk_min_i64(src.amount, mhk_min_i64(sp, MHK_PORT_MAX_CHEM_MB))
-            }
-        } else { 0i64 }
-    } else if bk == .Transmitter {
-        if mhk_tx_kind_of(st.transmitters, payload) == .Some(.PressurizedTube) {
-            let rate_mb: i64 = mhk_clamp_mb_rate(tx_pull_rate(.PressurizedTube, mhk_tx_tier_of(st.transmitters, payload)) / MHK_DROPLETS_PER_MB)
-            let cap_want: i64 = mhk_min_i64(src.amount, rate_mb)
-            if cap_want > 0i64 {
-                TransmitterGrid.insert(mut st.transmitters, payload, rk, cap_want * MHK_DROPLETS_PER_MB, true) / MHK_DROPLETS_PER_MB
-            } else { 0i64 }
-        } else { 0i64 }
-    } else if mek_block_is_mb_port(bk) {
-        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
-            match mk {
-                .DynamicTank => if pidx < st.multiblocks.tanks.len() && cid != CHEM_EMPTY {
-                    let t: DynamicTank = st.multiblocks.tanks[pidx]
-                    if t.content_kind == TANK_CONTENT_EMPTY || (t.content_kind == TANK_CONTENT_CHEMICAL && t.content_id == cid) {
-                        let sp_mb: i64 = if t.capacity > t.amount { (t.capacity - t.amount) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                        mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_CHEM_MB))
-                    } else { 0i64 }
-                } else { 0i64 },
-                .Turbine => if pidx < st.multiblocks.turbines.len() && cid == CHEM_STEAM {
-                    let tw: TurbineWrap = st.multiblocks.turbines[pidx]
-                    let sp_mb: i64 = if tw.inner.steam_cap > tw.inner.steam { (tw.inner.steam_cap - tw.inner.steam) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                    mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_CHEM_MB))
-                } else { 0i64 },
-                .Boiler => if pidx < st.multiblocks.boilers.len() && cid == CHEM_SUPERHEATED_SODIUM {
-                    let b: BoilerWrap = st.multiblocks.boilers[pidx]
-                    let sp_mb: i64 = if b.inner.heated_sodium_cap > b.inner.superheated_sodium { (b.inner.heated_sodium_cap - b.inner.superheated_sodium) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                    mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_CHEM_MB))
-                } else { 0i64 },
-                .FissionReactor => if pidx < st.multiblocks.fissions.len() {
-                    let f: FissionWrap = st.multiblocks.fissions[pidx]
-                    if cid == CHEM_FISSILE_FUEL {
-                        let sp_mb: i64 = if f.fuel_cap > f.inner.fuel { (f.fuel_cap - f.inner.fuel) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                        mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_CHEM_MB))
-                    } else if f.inner.coolant_kind == COOLANT_SODIUM && cid == CHEM_SODIUM {
-                        let sp_mb: i64 = if f.inner.coolant_cap > f.inner.coolant { (f.inner.coolant_cap - f.inner.coolant) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                        mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_CHEM_MB))
-                    } else { 0i64 }
-                } else { 0i64 },
-                .FusionReactor => if pidx < st.multiblocks.fusions.len() {
-                    let f: FusionReactor = st.multiblocks.fusions[pidx]
-                    let cur: i64 = if cid == CHEM_DEUTERIUM { f.deuterium } else if cid == CHEM_TRITIUM { f.tritium } else if cid == CHEM_DT_FUEL { f.dt_fuel } else { f.fuel_cap }
-                    if cid == CHEM_DEUTERIUM || cid == CHEM_TRITIUM || cid == CHEM_DT_FUEL {
-                        let sp_mb: i64 = if f.fuel_cap > cur { (f.fuel_cap - cur) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                        mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_CHEM_MB))
-                    } else { 0i64 }
-                } else { 0i64 },
-                .Sps => if pidx < st.multiblocks.sps_list.len() && cid == CHEM_POLONIUM {
-                    let s: Sps = st.multiblocks.sps_list[pidx]
-                    let sp_mb: i64 = if s.polonium_cap > s.polonium { (s.polonium_cap - s.polonium) / MHK_DROPLETS_PER_MB } else { 0i64 }
-                    mhk_min_i64(src.amount, mhk_min_i64(sp_mb, MHK_PORT_MAX_CHEM_MB))
-                } else { 0i64 },
-                _ => 0i64,
-            }
-        } else { 0i64 }
-    } else {
-        0i64
-    }
+    let want_mb: i64 = mhk_insert_block_chem(mut st, bk, payload, pos, rk, src.amount, true, false)
     if want_mb <= 0i64 {
         return false
     }
@@ -1713,117 +2169,7 @@ priv fn mhk_pull_nb_chem(
     if got_mb <= 0i64 {
         return false
     }
-    let put_mb: i64 = if bk == .Machine && pu < st.machines.chem_in_key.len() {
-        let a1: i64 = MekMachinePool.insert_chem_in(mut st.machines, pu, rk.bits, got_mb)
-        if a1 == 0i64 && st.machines.kind[pu] == .ChemicalInfuser {
-            MekMachinePool.insert_chem_in2(mut st.machines, pu, rk.bits, got_mb)
-        } else { a1 }
-    } else if bk == .ChemicalTank && pu < st.standalone_tanks.len() {
-        let t: MekStandaloneTank = st.standalone_tanks[pu]
-        if t.content_key != 0u64 && t.content_key != rk.bits {
-            0i64
-        } else if t.tier == MHK_CREATIVE_TIER_U8 {
-            t.content_key = rk.bits
-            t.amount_mb = t.capacity_mb
-            st.standalone_tanks[pu] = t
-            got_mb
-        } else {
-            let sp: i64 = if t.capacity_mb > t.amount_mb { t.capacity_mb - t.amount_mb } else { 0i64 }
-            let take: i64 = mhk_min_i64(got_mb, sp)
-            if take > 0i64 {
-                t.content_key = rk.bits
-                t.amount_mb += take
-                st.standalone_tanks[pu] = t
-            }
-            take
-        }
-    } else if bk == .Transmitter {
-        let ad: i64 = TransmitterGrid.insert(mut st.transmitters, payload, rk, got_mb * MHK_DROPLETS_PER_MB, false)
-        let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-        if rem_d > 0i64 {
-            let _: i64 = TransmitterGrid.extract(mut st.transmitters, payload, rk, rem_d, false)
-        }
-        ad / MHK_DROPLETS_PER_MB
-    } else if mek_block_is_mb_port(bk) {
-        if mhk_lookup_formed_mb(st, pos) is .Some((_, mk, pidx)) {
-            match mk {
-                .DynamicTank => if pidx < st.multiblocks.tanks.len() {
-                    let t: DynamicTank = st.multiblocks.tanks[pidx]
-                    let ad: i64 = DynamicTank.insert_chemical(mut t, cid, got_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 {
-                        let _: i64 = DynamicTank.extract_chemical(mut t, cid, rem_d)
-                    }
-                    st.multiblocks.tanks[pidx] = t
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                .Turbine => if pidx < st.multiblocks.turbines.len() {
-                    let tw: TurbineWrap = st.multiblocks.turbines[pidx]
-                    let ad: i64 = TurbineWrap.insert_steam(mut tw, got_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 { tw.inner.steam -= rem_d }
-                    st.multiblocks.turbines[pidx] = tw
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                .Boiler => if pidx < st.multiblocks.boilers.len() {
-                    let b: BoilerWrap = st.multiblocks.boilers[pidx]
-                    let ad: i64 = BoilerWrap.insert_superheated_sodium(mut b, got_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 { b.inner.superheated_sodium -= rem_d }
-                    st.multiblocks.boilers[pidx] = b
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                .FissionReactor => if pidx < st.multiblocks.fissions.len() {
-                    let f: FissionWrap = st.multiblocks.fissions[pidx]
-                    let ad: i64 = if cid == CHEM_FISSILE_FUEL {
-                        let d: i64 = FissionWrap.insert_fuel(mut f, got_mb * MHK_DROPLETS_PER_MB)
-                        let rem_d: i64 = d % MHK_DROPLETS_PER_MB
-                        if rem_d > 0i64 { f.inner.fuel -= rem_d }
-                        d
-                    } else {
-                        let d: i64 = FissionWrap.insert_coolant(mut f, got_mb * MHK_DROPLETS_PER_MB)
-                        let rem_d: i64 = d % MHK_DROPLETS_PER_MB
-                        if rem_d > 0i64 { f.inner.coolant -= rem_d }
-                        d
-                    }
-                    st.multiblocks.fissions[pidx] = f
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                .FusionReactor => if pidx < st.multiblocks.fusions.len() {
-                    let f: FusionReactor = st.multiblocks.fusions[pidx]
-                    let ad: i64 = if cid == CHEM_DEUTERIUM {
-                        let d: i64 = FusionReactor.insert_deuterium(mut f, got_mb * MHK_DROPLETS_PER_MB)
-                        let rem_d: i64 = d % MHK_DROPLETS_PER_MB
-                        if rem_d > 0i64 { f.deuterium -= rem_d }
-                        d
-                    } else if cid == CHEM_TRITIUM {
-                        let d: i64 = FusionReactor.insert_tritium(mut f, got_mb * MHK_DROPLETS_PER_MB)
-                        let rem_d: i64 = d % MHK_DROPLETS_PER_MB
-                        if rem_d > 0i64 { f.tritium -= rem_d }
-                        d
-                    } else {
-                        let d: i64 = FusionReactor.insert_dt_fuel(mut f, got_mb * MHK_DROPLETS_PER_MB)
-                        let rem_d: i64 = d % MHK_DROPLETS_PER_MB
-                        if rem_d > 0i64 { f.dt_fuel -= rem_d }
-                        d
-                    }
-                    st.multiblocks.fusions[pidx] = f
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                .Sps => if pidx < st.multiblocks.sps_list.len() {
-                    let s: Sps = st.multiblocks.sps_list[pidx]
-                    let ad: i64 = Sps.insert_polonium(mut s, got_mb * MHK_DROPLETS_PER_MB)
-                    let rem_d: i64 = ad % MHK_DROPLETS_PER_MB
-                    if rem_d > 0i64 { s.polonium -= rem_d }
-                    st.multiblocks.sps_list[pidx] = s
-                    ad / MHK_DROPLETS_PER_MB
-                } else { 0i64 },
-                _ => 0i64,
-            }
-        } else { 0i64 }
-    } else {
-        0i64
-    }
+    let put_mb: i64 = mhk_insert_block_chem(mut st, bk, payload, pos, rk, got_mb, false, false)
     if put_mb < got_mb {
         let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_CHEMICAL, src.resource_hash, src.meta_id, got_mb - put_mb, false)
     }
@@ -1900,6 +2246,46 @@ priv fn mhk_push_nb_item(
     false
 }
 
+priv fn mhk_insert_block_item(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pm: world_pool.PortMode,
+    rk: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+    uncapped: bool,
+) -> i64 {
+    if amount <= 0i64 || resource.key_kind(rk) != .Some(.Item) {
+        return 0i64
+    }
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.input_inv.len() {
+        let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, MHK_PORT_MAX_ITEMS) }
+        if pm == .Extra {
+            let p_extra: i64 = resource.Inventory.insert_at(mut st.machines.input_inv[pu], 1u64, rk, want, simulate)
+            if uncapped && p_extra < want && !simulate {
+                let p_rest: i64 = resource.Inventory.insert(mut st.machines.input_inv[pu], rk, want - p_extra, false)
+                return p_extra + p_rest
+            }
+            return p_extra
+        }
+        return resource.Inventory.insert(mut st.machines.input_inv[pu], rk, want, simulate)
+    }
+    if bk == .QioImporter && pu < st.qio_nodes.kinds.len() {
+        let .Some(fk) = st.qio_nodes.freq[pu] else {
+            return 0i64
+        }
+        let filter_bits: u64 = st.qio_nodes.target_key[pu]
+        if filter_bits != 0u64 && rk.bits != filter_bits {
+            return 0i64
+        }
+        let want: i64 = if uncapped { amount } else { mhk_min_i64(amount, mhk_qio_rate_of(st.qio_nodes, pu)) }
+        return QioManager.insert(mut st.qio, fk, rk, want, simulate)
+    }
+    0i64
+}
+
 priv fn mhk_pull_nb_item(
     mut st: MekModState,
     bk: MekBlockKind,
@@ -1912,58 +2298,83 @@ priv fn mhk_pull_nb_item(
         return false
     }
     let rk: resource.ResourceKey = mhk_port_to_res_key(src.resource_hash, src.meta_id)
-    if resource.key_kind(rk) != .Some(.Item) {
+    let can_fit: i64 = mhk_insert_block_item(mut st, bk, payload, pm, rk, src.amount, true, false)
+    if can_fit <= 0i64 {
         return false
     }
-    let pu: u64 = payload.to_u64()
-    if bk == .Machine && pu < st.machines.input_inv.len() {
-        let want: i64 = mhk_min_i64(src.amount, MHK_PORT_MAX_ITEMS)
-        let can_fit: i64 = if pm == .Extra {
-            resource.Inventory.insert_at(mut st.machines.input_inv[pu], 1u64, rk, want, true)
-        } else {
-            resource.Inventory.insert(mut st.machines.input_inv[pu], rk, want, true)
-        }
-        if can_fit <= 0i64 {
-            return false
-        }
-        let got: i64 = marrow.WorldWrite.port_extract(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_ITEM, src.resource_hash, src.meta_id, can_fit, false)
-        if got <= 0i64 {
-            return false
-        }
-        let put: i64 = if pm == .Extra {
-            resource.Inventory.insert_at(mut st.machines.input_inv[pu], 1u64, rk, got, false)
-        } else {
-            resource.Inventory.insert(mut st.machines.input_inv[pu], rk, got, false)
-        }
-        if put < got {
-            let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_ITEM, src.resource_hash, src.meta_id, got - put, false)
-        }
-        return put > 0i64
+    let got: i64 = marrow.WorldWrite.port_extract(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_ITEM, src.resource_hash, src.meta_id, can_fit, false)
+    if got <= 0i64 {
+        return false
     }
-    if bk == .QioImporter && pu < st.qio_nodes.kinds.len() {
-        let .Some(fk) = st.qio_nodes.freq[pu] else {
-            return false
-        }
-        let filter_bits: u64 = st.qio_nodes.target_key[pu]
-        if filter_bits != 0u64 && rk.bits != filter_bits {
-            return false
-        }
-        let want: i64 = mhk_min_i64(src.amount, mhk_qio_rate_of(st.qio_nodes, pu))
-        let can_fit: i64 = QioManager.insert(mut st.qio, fk, rk, want, true)
-        if can_fit <= 0i64 {
-            return false
-        }
-        let got: i64 = marrow.WorldWrite.port_extract(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_ITEM, src.resource_hash, src.meta_id, can_fit, false)
-        if got <= 0i64 {
-            return false
-        }
-        let put: i64 = QioManager.insert(mut st.qio, fk, rk, got, false)
-        if put < got {
-            let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_ITEM, src.resource_hash, src.meta_id, got - put, false)
-        }
-        return put > 0i64
+    let put: i64 = mhk_insert_block_item(mut st, bk, payload, pm, rk, got, false, false)
+    if put < got {
+        let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src.face, marrow.PORT_DOMAIN_ITEM, src.resource_hash, src.meta_id, got - put, false)
     }
-    false
+    put > 0i64
+}
+
+priv fn mhk_insert_block_any(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    pm: world_pool.PortMode,
+    domain: u8,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    simulate: bool,
+    uncapped: bool,
+) -> i64 {
+    if amount <= 0i64 || resource_hash == 0u64 {
+        return 0i64
+    }
+    if domain == marrow.PORT_DOMAIN_ENERGY {
+        mhk_insert_block_energy(mut st, bk, payload, pos, amount, simulate, uncapped)
+    } else if domain == marrow.PORT_DOMAIN_FLUID {
+        let rk: resource.ResourceKey = mhk_port_to_res_key(resource_hash, meta_id)
+        mhk_insert_block_fluid(mut st, bk, payload, pos, rk, amount, simulate, uncapped)
+    } else if domain == marrow.PORT_DOMAIN_CHEMICAL {
+        let rk: resource.ResourceKey = mhk_port_to_res_key(resource_hash, meta_id)
+        mhk_insert_block_chem(mut st, bk, payload, pos, rk, amount, simulate, uncapped)
+    } else if domain == marrow.PORT_DOMAIN_ITEM {
+        let rk: resource.ResourceKey = mhk_port_to_res_key(resource_hash, meta_id)
+        mhk_insert_block_item(mut st, bk, payload, pm, rk, amount, simulate, uncapped)
+    } else {
+        0i64
+    }
+}
+
+priv fn mhk_reclaim_into_block_at(
+    mut st: MekModState,
+    pos: world_pool.DimPos,
+    face: u8,
+    domain: u8,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    uncapped: bool,
+) -> i64 {
+    let .Some(h) = world_pool.WorldPool.get_at(st.world_pool, pos) else {
+        return 0i64
+    }
+    let .Some(dense) = world_pool.WorldPool.dense_of(st.world_pool, h) else {
+        return 0i64
+    }
+    let du: u64 = dense.to_u64()
+    if du >= st.world_pool.dense_kind.len() || du >= st.world_payload.len() {
+        return 0i64
+    }
+    let .Some(bk) = mek_block_kind_from_u16(st.world_pool.dense_kind[du]) else {
+        return 0i64
+    }
+    let payload: u32 = st.world_payload[du]
+    let pm: world_pool.PortMode = if uncapped {
+        .Input
+    } else {
+        world_pool.SidePortTable.get_mode(st.ports, dense, face)
+    }
+    mhk_insert_block_any(mut st, bk, payload, pos, pm, domain, resource_hash, meta_id, amount, false, uncapped)
 }
 
 priv fn mhk_relay_transporter_item(
@@ -2058,14 +2469,333 @@ priv fn mhk_relay_transporter_item(
     false
 }
 
+priv fn mhk_relay_self_transporter_item(
+    mut st: MekModState,
+    src_node: u32,
+    src_pos: world_pool.DimPos,
+    face: u8,
+    src_view: marrow.PortView,
+    rate: i64,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !src_view.present || src_view.amount <= 0i64 || src_view.resource_hash == 0u64 || rate <= 0i64 {
+        return false
+    }
+    let self_key: marrow.PortEndpointKey = marrow.port_endpoint_key(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, face, marrow.PORT_DOMAIN_ITEM)
+    let want: i64 = mhk_min_i64(src_view.amount, rate)
+    let rk: resource.ResourceKey = mhk_port_to_res_key(src_view.resource_hash, src_view.meta_id)
+    let wn: u64 = st.world_pool.dense_pos.len()
+    let scanned: u64 = 0u64
+    let du: u64 = 0u64
+    while du < wn && du < st.world_pool.dense_kind.len() && du < st.world_payload.len() && scanned < MHK_PORT_TX_SCAN_LIMIT {
+        if mek_block_kind_from_u16(st.world_pool.dense_kind[du]) == .Some(.Transmitter) {
+            let dst_node: u32 = st.world_payload[du]
+            if dst_node == src_node || (mhk_tx_kind_of(st.transmitters, dst_node) == .Some(.LogisticalTransporter) && TransmitterGrid.same_cluster(st.transmitters, src_node, dst_node)) {
+                scanned += 1u64
+                let tpos: world_pool.DimPos = st.world_pool.dense_pos[du]
+                let tdense: u32 = du.to_u32()
+                let f2: u8 = 0u8
+                while f2 < world_pool.FACE_COUNT {
+                    let acc2: u8 = mhk_tx_face_access(st, tdense, dst_node, f2)
+                    if (acc2 & marrow.PORT_ACCESS_EXTRACT) != 0u8 && (dst_node != src_node || f2 != face) {
+                        if world_pool.DimPos.offset(tpos, f2) is .Some(nb2_pos) {
+                            if world_pool.WorldPool.get_at(st.world_pool, nb2_pos) is .Some(h2) {
+                                if resource.key_kind(rk) == .Some(.Item) {
+                                    if world_pool.WorldPool.dense_of(st.world_pool, h2) is .Some(d2) {
+                                        let d2u: u64 = d2.to_u64()
+                                        let opp2: u8 = graph.dir_opposite(f2)
+                                        if d2u < st.world_payload.len()
+                                            && mek_block_kind_from_u16(st.world_pool.dense_kind[d2u]) == .Some(.Machine)
+                                            && !world_pool.SidePortTable.is_wrench_disabled(st.ports, d2, opp2)
+                                            && (world_pool.SidePortTable.get_kind_mask(st.ports, d2, opp2) & MEK_PORT_MASK_ITEM) != 0u8
+                                            && world_pool.PortMode.can_input(world_pool.SidePortTable.get_mode(st.ports, d2, opp2))
+                                        {
+                                            let m_idx: u64 = st.world_payload[d2u].to_u64()
+                                            if m_idx < st.machines.input_inv.len() {
+                                                let can_fit: i64 = resource.Inventory.insert(mut st.machines.input_inv[m_idx], rk, want, true)
+                                                if can_fit > 0i64 {
+                                                    if !mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - can_fit) {
+                                                        return false
+                                                    }
+                                                    let put: i64 = resource.Inventory.insert(mut st.machines.input_inv[m_idx], rk, can_fit, false)
+                                                    if put < can_fit {
+                                                        let _: bool = mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - put)
+                                                    }
+                                                    return put > 0i64
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let nb2: marrow.PortView = marrow.WorldRead.port_query_neighbor(tpos.dim, tpos.x, tpos.y, tpos.z, f2, marrow.PORT_DOMAIN_ITEM)
+                                if mhk_nb_allows_insert(nb2) {
+                                    let sim: i64 = marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, want, true)
+                                    if sim > 0i64 {
+                                        if !mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - sim) {
+                                            return false
+                                        }
+                                        let acc: i64 = marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, sim, false)
+                                        if acc < sim {
+                                            let _: bool = mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - acc)
+                                        }
+                                        return acc > 0i64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    f2 += 1u8
+                }
+            }
+        }
+        du += 1u64
+    }
+    false
+}
+
+priv fn mhk_drain_self_port(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    pm: world_pool.PortMode,
+    face: u8,
+    domain: u8,
+    uncapped: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let self_v: marrow.PortView = mhk_query_self_port(pos, face, domain)
+    if !self_v.present || self_v.amount <= 0i64 || self_v.resource_hash == 0u64 {
+        return false
+    }
+    if domain == marrow.PORT_DOMAIN_ITEM && bk == .Transmitter && mhk_tx_kind_of(st.transmitters, payload) == .Some(.LogisticalTransporter) {
+        let rate: i64 = if uncapped { self_v.amount } else { tx_transporter_pull_stack(mhk_tx_tier_of(st.transmitters, payload)) }
+        return mhk_relay_self_transporter_item(mut st, payload, pos, face, self_v, rate)
+    }
+    let want: i64 = mhk_insert_block_any(mut st, bk, payload, pos, pm, domain, self_v.resource_hash, self_v.meta_id, self_v.amount, true, uncapped)
+    if want <= 0i64 {
+        return false
+    }
+    let self_key: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, face, domain)
+    if !mhk_sync_self_port_amount(self_key, self_v.resource_hash, self_v.meta_id, self_v.amount - want) {
+        return false
+    }
+    let put: i64 = mhk_insert_block_any(mut st, bk, payload, pos, pm, domain, self_v.resource_hash, self_v.meta_id, want, false, uncapped)
+    if put < want {
+        let _: bool = mhk_sync_self_port_amount(self_key, self_v.resource_hash, self_v.meta_id, self_v.amount - put)
+    }
+    put > 0i64
+}
+
+priv fn mhk_drain_saved_bufs(mut live: MekLiveState, uncapped: bool) -> u32 {
+    let moved: u32 = 0u32
+    let i: u64 = 0u64
+    while i < live.port_saved_bufs.len() {
+        let e: MhkPortBufEntry = live.port_saved_bufs[i]
+        let pos: world_pool.DimPos = world_pool.DimPos { dim: e.key.dim, x: e.key.x, y: e.key.y, z: e.key.z }
+        let absorbed: i64 = mhk_reclaim_into_block_at(
+            mut live.state,
+            pos,
+            e.key.face,
+            e.key.domain,
+            e.resource_hash,
+            e.meta_id,
+            e.amount,
+            uncapped,
+        )
+        if absorbed > 0i64 {
+            moved += 1u32
+            if absorbed >= e.amount {
+                mhk_buf_list_remove_at(mut live.port_saved_bufs, i)
+                continue
+            } else {
+                live.port_saved_bufs[i].amount = e.amount - absorbed
+            }
+        }
+        i += 1u64
+    }
+    moved
+}
+
+priv fn mhk_drain_block_ports(
+    mut live: MekLiveState,
+    pos: world_pool.DimPos,
+    uncapped: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let changed: bool = false
+    let si: u64 = 0u64
+    while si < live.port_saved_bufs.len() {
+        let e: MhkPortBufEntry = live.port_saved_bufs[si]
+        if e.key.dim == pos.dim && e.key.x == pos.x && e.key.y == pos.y && e.key.z == pos.z {
+            let absorbed: i64 = mhk_reclaim_into_block_at(
+                mut live.state,
+                pos,
+                e.key.face,
+                e.key.domain,
+                e.resource_hash,
+                e.meta_id,
+                e.amount,
+                uncapped,
+            )
+            if absorbed > 0i64 {
+                changed = true
+                if absorbed >= e.amount {
+                    mhk_buf_list_remove_at(mut live.port_saved_bufs, si)
+                    continue
+                } else {
+                    live.port_saved_bufs[si].amount = e.amount - absorbed
+                }
+            }
+        }
+        si += 1u64
+    }
+    let .Some(h) = world_pool.WorldPool.get_at(live.state.world_pool, pos) else {
+        return changed
+    }
+    let .Some(dense) = world_pool.WorldPool.dense_of(live.state.world_pool, h) else {
+        return changed
+    }
+    let du: u64 = dense.to_u64()
+    if du >= live.state.world_pool.dense_kind.len() || du >= live.state.world_payload.len() {
+        return changed
+    }
+    let .Some(bk) = mek_block_kind_from_u16(live.state.world_pool.dense_kind[du]) else {
+        return changed
+    }
+    let payload: u32 = live.state.world_payload[du]
+    let face: u8 = 0u8
+    while face < world_pool.FACE_COUNT {
+        let pm: world_pool.PortMode = if uncapped {
+            .Input
+        } else {
+            world_pool.SidePortTable.get_mode(live.state.ports, dense, face)
+        }
+        let dom: u8 = 0u8
+        while dom < marrow.PORT_DOMAIN_COUNT {
+            let key: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, face, dom)
+            if mhk_port_find_bucket(live.port_buckets.view_of(), live.port_bucket_mask, key).is_some() {
+                if mhk_drain_self_port(mut live.state, bk, payload, pos, pm, face, dom, uncapped) {
+                    changed = true
+                }
+            }
+            dom += 1u8
+        }
+        face += 1u8
+    }
+    changed
+}
+
+priv fn mhk_release_orphan_block_bufs(
+    mut live: MekLiveState,
+    pos: world_pool.DimPos,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let released: u32 = 0u32
+    let si: u64 = 0u64
+    while si < live.port_saved_bufs.len() {
+        let e: MhkPortBufEntry = live.port_saved_bufs[si]
+        if e.key.dim == pos.dim && e.key.x == pos.x && e.key.y == pos.y && e.key.z == pos.z {
+            if mhk_return_or_drop_orphan_buf(e.key, e.resource_hash, e.meta_id, e.amount) {
+                released += 1u32
+            }
+            mhk_buf_list_remove_at(mut live.port_saved_bufs, si)
+        } else {
+            si += 1u64
+        }
+    }
+    let face: u8 = 0u8
+    while face < world_pool.FACE_COUNT {
+        let dom: u8 = 0u8
+        while dom < marrow.PORT_DOMAIN_COUNT {
+            let key: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, face, dom)
+            if mhk_port_find_bucket(live.port_buckets.view_of(), live.port_bucket_mask, key).is_some() {
+                let prev: marrow.PortView = mhk_query_self_port(pos, face, dom)
+                if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+                    if mhk_return_or_drop_orphan_buf(key, prev.resource_hash, prev.meta_id, prev.amount) {
+                        released += 1u32
+                    }
+                    let _: bool = mhk_sync_self_port_amount(key, 0u64, 0u32, 0i64)
+                }
+            }
+            dom += 1u8
+        }
+        face += 1u8
+    }
+    released
+}
+
+priv fn mhk_reclaim_all_ports_in_place(mut live: MekLiveState) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let changed: bool = mhk_drain_saved_bufs(mut live, true) > 0u32
+    let i: u64 = 0u64
+    while i < live.port_registered.len() {
+        let k: marrow.PortEndpointKey = live.port_registered[i].key
+        let pos: world_pool.DimPos = world_pool.DimPos { dim: k.dim, x: k.x, y: k.y, z: k.z }
+        let prev: marrow.PortView = mhk_query_self_port(pos, k.face, k.domain)
+        if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+            let absorbed: i64 = mhk_reclaim_into_block_at(
+                mut live.state,
+                pos,
+                k.face,
+                k.domain,
+                prev.resource_hash,
+                prev.meta_id,
+                prev.amount,
+                true,
+            )
+            if absorbed > 0i64 {
+                let rem: i64 = prev.amount - absorbed
+                let _: bool = mhk_sync_self_port_amount(k, prev.resource_hash, prev.meta_id, rem)
+                changed = true
+            }
+        }
+        i += 1u64
+    }
+    changed
+}
+
+priv fn mhk_harvest_remaining_ports_into_saved(mut live: MekLiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < live.port_registered.len() {
+        let k: marrow.PortEndpointKey = live.port_registered[i].key
+        let pos: world_pool.DimPos = world_pool.DimPos { dim: k.dim, x: k.x, y: k.y, z: k.z }
+        let prev: marrow.PortView = mhk_query_self_port(pos, k.face, k.domain)
+        if prev.present && prev.amount > 0i64 && prev.resource_hash != 0u64 {
+            mhk_buf_list_push(mut live.port_saved_bufs, k, prev.resource_hash, prev.meta_id, prev.amount)
+            let _: bool = mhk_sync_self_port_amount(k, 0u64, 0u32, 0i64)
+        }
+        i += 1u64
+    }
+}
+
+priv fn mhk_snapshot_all_port_bufs(live: MekLiveState) -> Vec<MhkPortBufEntry> needs { marrow.WorldRead } {
+    let out: Vec<MhkPortBufEntry> = Vec.with_capacity<MhkPortBufEntry>(live.port_saved_bufs.len())
+    let si: u64 = 0u64
+    while si < live.port_saved_bufs.len() {
+        let e: MhkPortBufEntry = live.port_saved_bufs[si]
+        mhk_buf_list_push(mut out, e.key, e.resource_hash, e.meta_id, e.amount)
+        si += 1u64
+    }
+    let i: u64 = 0u64
+    while i < live.port_registered.len() {
+        let k: marrow.PortEndpointKey = live.port_registered[i].key
+        let pos: world_pool.DimPos = world_pool.DimPos { dim: k.dim, x: k.x, y: k.y, z: k.z }
+        let cur: marrow.PortView = mhk_query_self_port(pos, k.face, k.domain)
+        if cur.present && cur.amount > 0i64 && cur.resource_hash != 0u64 {
+            mhk_buf_list_push(mut out, k, cur.resource_hash, cur.meta_id, cur.amount)
+        }
+        i += 1u64
+    }
+    out
+}
+
 /// Transfers items, fluids, energy, and chemicals between placed Mekanism blocks and adjacent
 /// external (non-Mekanism) canonical `PortBus` endpoints using simulate-before-commit and rollback
-/// for exact conservation (zero dupes, zero voids). Returns the count of completed transfer ops.
+/// for exact conservation (zero dupes, zero voids). Also drains every populated owned endpoint
+/// buffer (both insert-only and bidirectional) via owner-only `port_sync_state`.
+/// Returns the count of completed transfer ops.
 pub fn MekLiveState.step_port_bus(mut live: MekLiveState) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let moved_ops: u32 = mhk_drain_saved_bufs(mut live, false)
     if live.port_registered.len() == 0u64 {
-        return 0u32
+        return moved_ops
     }
-    let moved_ops: u32 = 0u32
     let wn: u64 = live.state.world_pool.dense_pos.len()
     let du: u64 = 0u64
     while du < wn && du < live.state.world_pool.dense_kind.len() && du < live.state.world_payload.len() {
@@ -2085,6 +2815,19 @@ pub fn MekLiveState.step_port_bus(mut live: MekLiveState) -> u32 needs { marrow.
             if !mb_frozen {
                 let face: u8 = 0u8
                 while face < world_pool.FACE_COUNT {
+                    let pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(live.state.ports, dense, face)
+                    // Drain any already-accepted balance on owned endpoints (insert-only, both,
+                    // or preserved remainder after reconfig) via owner-only port_sync_state.
+                    let sdom: u8 = 0u8
+                    while sdom < marrow.PORT_DOMAIN_COUNT {
+                        let skey: marrow.PortEndpointKey = marrow.port_endpoint_key(pos.dim, pos.x, pos.y, pos.z, face, sdom)
+                        if mhk_port_find_bucket(live.port_buckets.view_of(), live.port_bucket_mask, skey).is_some() {
+                            if mhk_drain_self_port(mut live.state, bk, payload, pos, pm, face, sdom, false) {
+                                moved_ops += 1u32
+                            }
+                        }
+                        sdom += 1u8
+                    }
                     if !world_pool.SidePortTable.is_wrench_disabled(live.state.ports, dense, face) {
                         if world_pool.DimPos.offset(pos, face) is .Some(nb_pos) {
                             if world_pool.WorldPool.get_at(live.state.world_pool, nb_pos).is_none() {
@@ -2104,28 +2847,10 @@ pub fn MekLiveState.step_port_bus(mut live: MekLiveState) -> u32 needs { marrow.
                                     true
                                 }
                                 if world_pool.redstone_allows(rs_mode, powered) && block_rs_ok {
-                                    let pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(live.state.ports, dense, face)
                                     let dom: u8 = 0u8
                                     while dom < marrow.PORT_DOMAIN_COUNT {
                                         let (acc, cap): (u8, i64) = mhk_desired_endpoint(live.state, du, bk, payload, pos, face, dom)
                                         if acc != marrow.PORT_ACCESS_NONE && cap > 0i64 {
-                                            if acc == marrow.PORT_ACCESS_BOTH {
-                                                let self_v: marrow.PortView = marrow.WorldRead.port_query_neighbor(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, face ^ 1u8, dom)
-                                                if self_v.present && self_v.face == face && self_v.amount > 0i64 {
-                                                    let drained: bool = if dom == marrow.PORT_DOMAIN_ENERGY {
-                                                        mhk_pull_nb_energy(mut live.state, bk, payload, pos, pos, self_v)
-                                                    } else if dom == marrow.PORT_DOMAIN_FLUID {
-                                                        mhk_pull_nb_fluid(mut live.state, bk, payload, pos, pos, self_v)
-                                                    } else if dom == marrow.PORT_DOMAIN_CHEMICAL {
-                                                        mhk_pull_nb_chem(mut live.state, bk, payload, pos, pos, self_v)
-                                                    } else {
-                                                        mhk_pull_nb_item(mut live.state, bk, payload, pm, pos, self_v)
-                                                    }
-                                                    if drained {
-                                                        moved_ops += 1u32
-                                                    }
-                                                }
-                                            }
                                             let nb: marrow.PortView = marrow.WorldRead.port_query_neighbor(pos.dim, pos.x, pos.y, pos.z, face, dom)
                                             if nb.present {
                                                 let pushed: bool = false
@@ -2509,6 +3234,7 @@ pub struct MekLiveState {
     priv port_buckets: Vec<MhkPortBucket>,
     priv port_bucket_mask: u64,
     priv port_sync_epoch: u64,
+    priv port_saved_bufs: Vec<MhkPortBufEntry>,
 }
 
 /// Creates a fresh empty `MekLiveState`.
@@ -2569,6 +3295,7 @@ pub fn MekLiveState.new() -> MekLiveState {
         port_buckets: Vec.new<MhkPortBucket>(),
         port_bucket_mask: 0u64,
         port_sync_epoch: 0u64,
+        port_saved_bufs: Vec.new<MhkPortBufEntry>(),
     }
 }
 
@@ -3750,6 +4477,87 @@ priv fn mhk_load_mcp_table(mut table: component.ComponentInternTable) needs { ma
     table = move fresh
 }
 
+priv fn mhk_save_port_bufs(entries: [MhkPortBufEntry]) -> bool needs { marrow.Save } {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(MHK_PORT_BUF_MTLV_VER, 128u64)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() && count < MHK_PORT_BUF_MAX_ENTRIES {
+        let e: MhkPortBufEntry = entries[i]
+        if e.amount > 0i64 && e.resource_hash != 0u64 && e.key.face < world_pool.FACE_COUNT && e.key.domain < marrow.PORT_DOMAIN_COUNT {
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_i64(mut w, 1u16, e.key.dim.to_i64())
+            save.SaveWriter.put_i64(mut w, 2u16, e.key.x.to_i64())
+            save.SaveWriter.put_i64(mut w, 3u16, e.key.y.to_i64())
+            save.SaveWriter.put_i64(mut w, 4u16, e.key.z.to_i64())
+            save.SaveWriter.put_u8(mut w, 5u16, e.key.face)
+            save.SaveWriter.put_u8(mut w, 6u16, e.key.domain)
+            save.SaveWriter.put_u64(mut w, 7u16, e.resource_hash)
+            save.SaveWriter.put_u32(mut w, 8u16, e.meta_id)
+            save.SaveWriter.put_i64(mut w, 9u16, e.amount)
+            save.SaveWriter.end_nested(mut w)
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if count == 0u64 {
+        mhk_clear_blob(MHK_SAVE_KEY_PORT_BUFS)
+        return true
+    }
+    let blob: Vec<u8> = save.SaveWriter.finish(move w)
+    marrow.Save.save_blob(MHK_SAVE_KEY_PORT_BUFS, blob.view_of())
+}
+
+priv fn mhk_load_port_bufs(mut out: Vec<MhkPortBufEntry>) needs { marrow.Save } {
+    out.clear()
+    let buf: Vec<u8> = Vec.filled<u8>(4_096u64, 0u8)
+    let total: i64 = marrow.Save.load_blob(MHK_SAVE_KEY_PORT_BUFS, mut buf.view_of_mut())
+    if total <= 0i64 {
+        return
+    }
+    let need: u64 = total.to_u64()
+    if need > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
+        return
+    }
+    if need > buf.len() {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        if marrow.Save.load_blob(MHK_SAVE_KEY_PORT_BUFS, mut big.view_of_mut()) != total {
+            return
+        }
+        buf = move big
+    }
+    let .Some(r) = save.SaveReader.open(buf.view_of()[0u64..need]) else {
+        return
+    }
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut r) else { break }
+        if f.tag == 1u16 {
+            if save.SaveReader.read_nested(r, f) is .Some(nr) {
+                let dim_i: i64 = save.SaveReader.get_optional_i64(nr, 1u16) ?? 0i64
+                let x_i: i64 = save.SaveReader.get_optional_i64(nr, 2u16) ?? 0i64
+                let y_i: i64 = save.SaveReader.get_optional_i64(nr, 3u16) ?? 0i64
+                let z_i: i64 = save.SaveReader.get_optional_i64(nr, 4u16) ?? 0i64
+                let face: u8 = save.SaveReader.get_optional_u8(nr, 5u16) ?? 255u8
+                let domain: u8 = save.SaveReader.get_optional_u8(nr, 6u16) ?? 255u8
+                let rh: u64 = save.SaveReader.get_optional_u64(nr, 7u16) ?? 0u64
+                let mid: u32 = save.SaveReader.get_optional_u32(nr, 8u16) ?? 0u32
+                let amt: i64 = save.SaveReader.get_optional_i64(nr, 9u16) ?? 0i64
+                if face < world_pool.FACE_COUNT && domain < marrow.PORT_DOMAIN_COUNT && rh != 0u64 && amt > 0i64 {
+                    let key: marrow.PortEndpointKey = marrow.port_endpoint_key(
+                        dim_i.to_i32(),
+                        x_i.to_i32(),
+                        y_i.to_i32(),
+                        z_i.to_i32(),
+                        face,
+                        domain,
+                    )
+                    mhk_buf_list_push(mut out, key, rh, mid, amt)
+                }
+            }
+        }
+        save.SaveReader.skip_field(mut r, f)
+    }
+}
+
 priv fn mhk_encode_qio_array_payload(arr: QioDriveArray) -> Vec<u8> {
     let w: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 128u64)
     save.SaveWriter.put_u32(mut w, 1u16, arr.array_id)
@@ -4170,12 +4978,11 @@ priv fn mhk_drop_robit_with_mcp1(
     true
 }
 
-priv fn mhk_close_active_screen(mut live: MekLiveState, player_id: u32) needs { marrow.WorldWrite } {
+priv fn mhk_close_active_screen(mut live: MekLiveState) needs { marrow.WorldWrite } {
     close_screen(mut live.state)
     live.gui_sdk.variant_override = .Auto
     live.last_gui_handle = world_pool.WORLD_HANDLE_INVALID
-    // TODO(W7-SDK-DATA): replace open_screen(..., 0u16, ...) with marrow.WorldWrite.close_screen(player_id) once merged.
-    let _: bool = marrow.WorldWrite.open_screen(player_id, 0u16, 0i32, 0i32, 0i32, 0i32)
+    let _: bool = marrow.WorldWrite.close_screen()
 }
 
 /// Applies the authoritative host/simulation side effects for every `MekGuiSdkActionKind` emitted
@@ -4185,7 +4992,7 @@ pub fn mek_apply_gui_sdk_action(
     mut live: MekLiveState,
     act: MekGuiSdkAction,
     player_id: u32,
-) -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let changed: bool = false
     match act.kind {
         .None => return false,
@@ -4402,7 +5209,7 @@ pub fn mek_apply_gui_sdk_action(
                     let ry: i32 = std.f64.floor(live.state.robits[ridx].pos_y).to_i32()
                     let rz: i32 = std.f64.floor(live.state.robits[ridx].pos_z).to_i32()
                     if mhk_drop_robit_with_mcp1(mut live, ridx, rdim, rx, ry, rz) {
-                        mhk_close_active_screen(mut live, player_id)
+                        mhk_close_active_screen(mut live)
                         changed = true
                     }
                 }
@@ -4654,19 +5461,29 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.DataV2 } {
     }
 }
 
-/// Canonical SDK v2 `HOOK_SHUTDOWN` entrypoint (`bmod_entry`): flushes unsaved `MTLV`
-/// world state if dirty, releases GPU mesh handles, closes any open screen, and drops the resident `std.hot` box.
-pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.Save } {
+/// Canonical SDK v2 `HOOK_SHUTDOWN` entrypoint (`bmod_entry`): reclaims and persists any
+/// buffered `PortBus` balances, flushes unsaved `MTLV` world state if dirty, unregisters all
+/// owned `PortBus` endpoints, releases GPU mesh handles, closes any open screen, and drops the resident `std.hot` box.
+pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let h: u64 = mhk_load_handle()
     if h != 0u64 {
         match std.hot.try_box_claim<MekLiveState>(h) {
             .Claimed { value } => {
                 let live: MekLiveState = move value
+                let reclaimed: bool = mhk_reclaim_all_ports_in_place(mut live)
+                if reclaimed {
+                    live.dirty = true
+                }
+                mhk_harvest_remaining_ports_into_saved(mut live)
                 let saved: bool = false
                 if live.dirty {
                     saved = MekLiveState.save_world(mut live)
                     let _: bool = mhk_save_mcp_table(live.mcp_table)
                 }
+                if live.port_saved_bufs.len() > 0u64 || live.dirty || saved {
+                    let _: bool = mhk_save_port_bufs(live.port_saved_bufs.view_of())
+                }
+                let _: u32 = MekLiveState.unregister_all_ports(mut live)
                 let blocks: u32 = world_pool.WorldPool.count(live.state.world_pool)
                 MekRenderCache.release_gpu_handles(mut live.render_cache)
                 MekLiveState.shutdown(mut live)
@@ -4746,7 +5563,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldR
             live.prev_escape_down = esc_down
             let pid_u32: u32 = mhk_active_player_id_u32(live)
             if esc_tapped && live.state.active_screen != .None {
-                mhk_close_active_screen(mut live, pid_u32)
+                mhk_close_active_screen(mut live)
             }
             if live.state.active_screen == .None && !live.state.ui.show_rad_hud {
                 return
@@ -4897,7 +5714,7 @@ pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
 /// Canonical SDK v2 `HOOK_BLOCK_PLACE` entrypoint (`bmod_entry`): dispatches live placements from
 /// `marrow.Core.event_context()` via `mek_block_id_from_hash`, restores optional `MCP1` payloads,
 /// syncs `PortBus` endpoints, and marks dirty. Falls back to `sync_port_bus` when `ev.hook_id == 0`.
-pub fn on_block_place() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let ev: marrow.EventContext = marrow.Core.event_context()
     match mhk_acquire_live_state() {
@@ -4932,7 +5749,7 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
 /// payloads for stateful blocks (`EnergyCube`, `FluidTank`, `ChemicalTank`, `CardboardBox`,
 /// `QioDriveArray`, `PersonalChest`), removes the block, spawns drops (block + inventory +
 /// upgrades), unregisters `PortBus` endpoints, and marks dirty.
-pub fn on_block_break() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let ev: marrow.EventContext = marrow.Core.event_context()
     match mhk_acquire_live_state() {
@@ -4941,6 +5758,8 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
             let live: MekLiveState = move state
             defer mhk_release_live_state(handle, persisted, move live)
             if ev.hook_id != 0u16 {
+                let bpos: world_pool.DimPos = world_pool.DimPos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+                let _: bool = mhk_drain_block_ports(mut live, bpos, true)
                 let (mcp_drop_key, mcp_mid): (u64, u32) = mhk_capture_break_mcp1(mut live, ev.dim, ev.x, ev.y, ev.z)
                 let drops: Vec<(u64, i64)> = MekLiveState.break_block(mut live, ev.dim, ev.x, ev.y, ev.z)
                 let pos: marrow.Vec3d = marrow.Vec3d {
@@ -4964,8 +5783,9 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
                     }
                     i += 1u64
                 }
+                let released: u32 = mhk_release_orphan_block_bufs(mut live, bpos)
                 let (_, unreg): (u32, u32) = MekLiveState.sync_port_bus(mut live)
-                if drops.len() > 0u64 || unreg > 0u32 {
+                if drops.len() > 0u64 || unreg > 0u32 || released > 0u32 {
                     live.dirty = true
                     marrow.Save.mark_dirty()
                 }
@@ -4981,7 +5801,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
 /// Canonical SDK v2 `HOOK_BLOCK_INTERACT` entrypoint (`bmod_entry`): dispatches directly from live
 /// `marrow.Core.event_context()` when `ev.hook_id != 0`, falling back to a staged `64`-byte
 /// `MekBlockInteractEvent` under `MEK_SAVE_KEY_BLOCK_INTERACT` only when `ev.hook_id == 0`.
-pub fn on_block_interact() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let ctx_ev: marrow.EventContext = marrow.Core.event_context()
     let use_live: bool = ctx_ev.hook_id != 0u16
@@ -5034,6 +5854,10 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldWrite, marrow.Save }
                     marrow.Save.mark_dirty()
                     return
                 }
+            }
+            if ev.held == .Configurator || ev.held == .CardboardBox {
+                let ipos: world_pool.DimPos = world_pool.DimPos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+                let _: bool = mhk_drain_block_ports(mut live, ipos, true)
             }
             let (screen_id, world_changed): (u16, bool) = mhk_dispatch_block_interact(mut live, ev, pid)
             let changed: bool = world_changed
@@ -5097,7 +5921,7 @@ pub fn on_chunk_unload() needs { marrow.Core, marrow.Save } {
 /// Canonical SDK v2 `HOOK_WORLD_LOAD` entrypoint (`bmod_entry`): releases cached GPU mesh handles,
 /// restores the authenticated `MTLV` envelope and `MCP1` table from `marrow.Save.load_blob` into
 /// the resident `std.hot` `MekLiveState`, and registers its `PortBus` endpoints.
-pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldWrite, marrow.Save } {
+pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     match mhk_acquire_live_state() {
         .Busy => false,
@@ -5110,7 +5934,9 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldWr
             live.last_gui_handle = world_pool.WORLD_HANDLE_INVALID
             let ok: bool = MekLiveState.load_world(mut live)
             if ok {
+                mhk_drop_registered_ports_raw(mut live)
                 mhk_load_mcp_table(mut live.mcp_table)
+                mhk_load_port_bufs(mut live.port_saved_bufs)
                 let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
                 let blocks: u32 = world_pool.WorldPool.count(live.state.world_pool)
                 marrow.Core.log(
@@ -5123,19 +5949,25 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldWr
     }
 }
 
-/// Canonical SDK v2 `HOOK_WORLD_SAVE` entrypoint (`bmod_entry`): encodes the resident
-/// `MekLiveState` as an authenticated `MTLV` envelope (plus its `MCP1` intern table) and
-/// persists both via `marrow.Save`.
-pub fn on_world_save() -> bool needs { marrow.Core, marrow.Save } {
+/// Canonical SDK v2 `HOOK_WORLD_SAVE` entrypoint (`bmod_entry`): reclaims buffered `PortBus`
+/// inputs into blocks, encodes the resident `MekLiveState` as an authenticated `MTLV` envelope
+/// (plus its `MCP1` intern table and any remaining unaccepted `PortBus` balances), and persists
+/// them via `marrow.Save`.
+pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     match mhk_acquire_live_state() {
         .Busy => false,
         .Ready { handle, persisted, state } => {
             let live: MekLiveState = move state
             defer mhk_release_live_state(handle, persisted, move live)
+            if mhk_reclaim_all_ports_in_place(mut live) {
+                live.dirty = true
+            }
+            let buf_snap: Vec<MhkPortBufEntry> = mhk_snapshot_all_port_bufs(live)
             let ok: bool = MekLiveState.save_world(mut live)
             if ok {
                 let _: bool = mhk_save_mcp_table(live.mcp_table)
+                let _: bool = mhk_save_port_bufs(buf_snap.view_of())
             } else {
                 marrow.Core.log(marrow.LogLevel.Warn, "mekanism: world save rejected by host")
             }
@@ -5265,6 +6097,8 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 
             if h == content.id_hash(MEK_NS, "configurator") {
                 if find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z).is_some() {
+                    let cpos: world_pool.DimPos = world_pool.DimPos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+                    let _: bool = mhk_drain_block_ports(mut live, cpos, true)
                     let res: ConfiguratorResult = MekLiveState.use_configurator(
                         mut live, ev.dim, ev.x, ev.y, ev.z, ev.face, sneaking, CONFIGURATOR_COLOR_CYCLE,
                     )
@@ -5311,6 +6145,8 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                         mutated = true
                     }
                 } else if find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z).is_some() {
+                    let wpos: world_pool.DimPos = world_pool.DimPos { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+                    let _: bool = mhk_drain_block_ports(mut live, wpos, true)
                     if cardboard_wrap_to_mcp1(mut live.state, ev.dim, ev.x, ev.y, ev.z, mut live.mcp_table) is .Some(mid) {
                         live.last_break_mcp1_meta_id = mid
                         if mek_lookup_item_mcp1(live.mcp_table, mid) is .Some(d) {
