@@ -16,7 +16,7 @@ import java.util.zip.CRC32;
  *       {@code entry_count} (u32), {@code box_count} (u32).</li>
  *   <li>Index ({@code entry_count * 16} bytes): strictly ascending unsigned
  *       {@code (block_idx: u32, state_key: u16, channel: u8)}, reserved {@code 0} (u8),
- *       {@code first_box} (u32), {@code box_count} (u32).</li>
+ *       {@code first_box} (u32, must be {@code 0} when {@code box_count == 0}), {@code box_count} (u32).</li>
  *   <li>Box pool ({@code box_count * 12} bytes): {@code 6 x i16} quarter-pixel coordinates
  *       ({@code 64} units = {@code 1.0} block, canonical extended range {@code [-32, 96]} =
  *       {@code [-0.5, 1.5]} blocks) with {@code min <= max} on every axis.</li>
@@ -461,6 +461,9 @@ public final class Msh2ShapeReader {
             }
             long firstBox = Integer.toUnsignedLong(le32(raw, rec + 8));
             long cnt = Integer.toUnsignedLong(le32(raw, rec + 12));
+            if (cnt == 0L && firstBox != 0L) {
+                return "non-zero first_box for empty span at index " + i;
+            }
             if (firstBox > boxCnt || cnt > boxCnt - firstBox) {
                 return "box span out of bounds at index " + i;
             }

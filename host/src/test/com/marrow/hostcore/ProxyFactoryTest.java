@@ -464,6 +464,20 @@ public final class ProxyFactoryTest {
 
         // getShape / getCollisionShape -> Msh2ShapeReader rotated per-state compound VoxelShape
         byte[] msh2Bytes = buildMsh2Fixture();
+        byte[] badEmptyMsh2 = msh2Bytes.clone();
+        putU32Le(badEmptyMsh2, 40, 2);
+        CRC32 badEmptyCrc = new CRC32();
+        badEmptyCrc.update(badEmptyMsh2, 0, badEmptyMsh2.length - 4);
+        putU32Le(badEmptyMsh2, badEmptyMsh2.length - 4, (int) badEmptyCrc.getValue());
+        check(!Msh2ShapeReader.verify(badEmptyMsh2), "MSH2 verify rejects first_box=2 with box_count=0");
+        check(Msh2ShapeReader.tryParse(badEmptyMsh2) == null, "MSH2 tryParse rejects first_box=2 with box_count=0");
+        try {
+            Msh2ShapeReader.parse(badEmptyMsh2);
+            throw new AssertionError("expected IllegalArgumentException for MSH2 first_box=2 with box_count=0");
+        } catch (IllegalArgumentException expected) {
+            check(expected.getMessage() != null && expected.getMessage().contains("first_box"),
+                    "MSH2 empty-span rejection cites first_box");
+        }
         Msh2ShapeReader reader = Msh2ShapeReader.parse(msh2Bytes);
         ProxyBlockFactory.setShapeReader(reader);
         ProxyBlockFactory.setStateExtractor(new StateExtractor() {
@@ -1951,7 +1965,7 @@ public final class ProxyFactoryTest {
         putU16Le(out, 36, Msh2ShapeReader.STATE_DEFAULT);
         out[38] = (byte) Msh2ShapeReader.COLLISION;
         out[39] = 0;
-        putU32Le(out, 40, 2);
+        putU32Le(out, 40, 0);
         putU32Le(out, 44, 0);
         // box 0
         int p = 48;
