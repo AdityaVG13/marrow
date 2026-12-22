@@ -70,7 +70,7 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 // packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/core/pack/lib.blood (MAX_SECTIONS),
 // and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
-  cliCommands: 31,
+  cliCommands: 34,
   workspacePackages: 84,
   hooks: 45,
   clotSections: 16,
@@ -136,7 +136,7 @@ export const SAMPLE_TEST_CODE = `namespace coords
 
 test "draws coordinates" {
     let sim = marrow.sim_new()
-    provide { marrow.SimHost(sim) } {
+    provide { marrow.SimHostV2(sim) } {
         on_hud(.None)
     }
     let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
@@ -215,7 +215,7 @@ export function getInstallCommand(mc: McVersion, os: OsId): { cmd: string; label
   return {
     label: os === "win" ? "PowerShell" : os === "mac" ? "macOS" : "Linux",
     cmd: `${bootstrap}
-marrow install --prism ${mc}
+marrow install --prism <dir> --mc ${mc}
 marrow new my-mod && marrow test my-mod`,
   };
 }
@@ -479,75 +479,63 @@ export const GLSL_PIPELINE_PHASES: readonly GlslPipelinePhase[] = [
 export interface GlslVerifiedPack {
   id: string;
   name: string;
-  passes: number;
-  options: number;
-  blocks: number;
   shadowResPx: number;
   summary: string;
   highlights: readonly string[];
   status: string;
 }
 
+// External OptiFine/Iris packs verified to compile and link 140/140 stages at GLSL 330/410 Core.
+// Built-in LDR grading presets render live; composite BSL is live today, while full gbuffers_*
+// and shadow pass parity across all packs is in active rollout.
 export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
   {
     id: "bsl",
     name: "BSL",
-    passes: 28,
-    options: 381,
-    blocks: 788,
     shadowResPx: 2048,
-    summary: "Compiled into a 28-pass topological graph with 2048px shadow map and 381 parsed shader options.",
+    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. Composite pass renders live today.",
     highlights: [
       "RGBA16F and R11F_G11F_B10F buffer formats",
-      "788 block.properties material ID mappings",
+      "Composite pass live today; gbuffers_* and shadow in rollout",
       "#line-accurate #include expansion",
     ],
-    status: "PassGraph compiled",
+    status: "Composite live",
   },
   {
     id: "comp-reimagined",
     name: "Complementary Reimagined",
-    passes: 26,
-    options: 406,
-    blocks: 1454,
-    shadowResPx: 1024,
-    summary: "Compiled into a 26-pass graph with 406 preprocessor options and 1,454 mapped block IDs.",
+    shadowResPx: 2048,
+    summary: "Compiles and links at GLSL 330/410 Core with conditional DRAWBUFFERS/RENDERTARGETS and a 2048px shadow map.",
     highlights: [
       "Shadow, deferred, and composite stages resolved",
-      "1,454 block.properties material ID mappings",
+      "Conditional DRAWBUFFERS and RENDERTARGETS",
       "Ping-pong colortex flip_mask tracking",
     ],
-    status: "PassGraph compiled",
-  },
-  {
-    id: "comp-unbound",
-    name: "Complementary Unbound",
-    passes: 26,
-    options: 406,
-    blocks: 1454,
-    shadowResPx: 1024,
-    summary: "Compiled into a 26-pass graph with 406 options and per-dimension world0/world-1/world1 overrides.",
-    highlights: [
-      "world0, world-1, and world1 dimension overrides",
-      "1,454 block.properties material ID mappings",
-      "Inheritance fallback across gbuffers_* stages",
-    ],
-    status: "PassGraph compiled",
+    status: "gbuffers_* / shadow in rollout",
   },
   {
     id: "makeup-ultrafast",
-    name: "MakeUp - UltraFast",
-    passes: 24,
-    options: 128,
-    blocks: 2809,
-    shadowResPx: 100,
-    summary: "Compiled into a 24-pass graph with 128 options, 2,809 block IDs, and 100px shadow default.",
+    name: "MakeUp-UltraFast",
+    shadowResPx: 840,
+    summary: "Compiles and links at GLSL 330/410 Core with an 840px shadow map and custom RPN uniform expressions.",
     highlights: [
-      "2,809 block.properties material ID mappings",
+      "Conditional shadowMapResolution (840px active)",
       "Lazy MRT bitmask pruning for unused colortex slots",
-      "@budget(max_heap_allocs: 0) directive scanning",
+      "Custom RPN uniform evaluation",
     ],
-    status: "PassGraph compiled",
+    status: "gbuffers_* / shadow in rollout",
+  },
+  {
+    id: "bliss",
+    name: "Bliss",
+    shadowResPx: 2048,
+    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map and phase-scoped custom textures.",
+    highlights: [
+      "R11F_G11F_B10F colortex targets",
+      "Phase-scoped texture overrides",
+      "Custom RPN uniform evaluation",
+    ],
+    status: "gbuffers_* / shadow in rollout",
   },
 ];
 

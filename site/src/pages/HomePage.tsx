@@ -121,7 +121,8 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Looks like Minecraft.</h2>
             <p className="sec-sub">
-              Crisp pixel-grid panels with Mojangles typography and built-in light and dark themes.
+              Crisp pixel-grid panels rendered with Minecraft&apos;s own font assets and built-in
+              light and dark themes.
             </p>
           </div>
           <NativeUiBeat />
@@ -133,7 +134,8 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Instant shader presets.</h2>
             <p className="sec-sub">
-              Swap built-in color grading presets in-game with no reload pause.
+              Built-in LDR grading presets render live with no reload pause. External shaderpacks
+              compile and link to GLSL 330/410 Core, with composite BSL live today.
             </p>
           </div>
           <ShaderWipeBeat />

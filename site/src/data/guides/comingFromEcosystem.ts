@@ -31,7 +31,7 @@ export const COMING_FROM_ECOSYSTEM: DocPage[] = [
         type: "callout",
         tone: "info",
         title: "One API across 1.7.10, 1.21.1, and 26.1.2",
-        text: "Marrow attaches straight to unmodified vanilla Minecraft on `1.7.10`, `1.21.1`, and `26.1.2` with no Baubles, Curios, or Trinkets wrapper layer (`1.7.10` standalone live capture verified `10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge; full mod parity continues expanding). Declare target versions in `marrow.blood` (`mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]`) and branch on `marrow.Core.mc_code()` (`10710`, `12101`, or `260102`) in the 11-service capability-split mod SDK v2. `marrow fuse --compile` embeds compiled `.bmod` payloads today (use `marrow sdk install` or `--sdk` / `MARROW_SDK` out-of-tree); full live `marrow.World` host mirroring continues expanding.",
+        text: "Marrow attaches straight to unmodified vanilla Minecraft on `1.7.10`, `1.21.1`, and `26.1.2` with no Baubles, Curios, or Trinkets wrapper layer (`1.7.10` standalone live capture verified `10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge; full mod parity continues expanding). Declare target versions in `marrow.blood` (`mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]`) and branch on `marrow.Core.mc_code()` (`10710`, `12101`, or `260102`) in the 11-service capability-split mod SDK v2 (**115 opcodes**). `marrow fuse --compile` defaults to `--release`, auto-harvests `MCNT`, and embeds compiled `.bmod` payloads today (use `marrow sdk install` or `--sdk` / `MARROW_SDK` out-of-tree); full live `marrow.World` host mirroring continues expanding.",
       },
       { type: "h2", id: "curios-map", text: "At a glance" },
       {
@@ -784,7 +784,7 @@ marrow docs --root packages --symbol layout.PagedState`,
       },
       {
         type: "p",
-        text: "Marrow replaces all of them with **one** 16-byte value type: `resource.ResourceStack` (an 8-byte `ResourceKey` plus an exact `i64` `amount`). Every mod simulates in the same integer base units, calls one `marrow.WorldWrite.storage_transfer` entry point for any face, runs cable topology on flat `graph.CsrGraph` arrays, solves heat in integer milli-Kelvin (`thermo.HeatGrid`), and reserves multi-resource recipes atomically with `resource.StorageLedger.reserve_all`.",
+        text: "Marrow replaces all of them with **one** 16-byte value type: `resource.ResourceStack` (an 8-byte `ResourceKey` plus an exact `i64` `amount`). Every mod simulates in the same integer base units, exchanges items, fluids, chemicals, and energy across mod boundaries through `PortBus` (`WorldRead.port_query_neighbor` / `port_slot_get` and `WorldWrite.port_register` / `port_unregister` / `port_insert` / `port_extract` / `port_transfer`, plus `WorldWrite.storage_transfer` for vanilla blocks), runs cable topology on flat `graph.CsrGraph` arrays, solves heat in integer milli-Kelvin (`thermo.HeatGrid`), and reserves multi-resource recipes atomically with `resource.StorageLedger.reserve_all`.",
       },
       { type: "h2", id: "tech-map", text: "At a glance" },
       {

@@ -345,7 +345,7 @@ marrow drive act --game-dir ./run '{"type":"click","id":"in_slot"}'`,
           ],
           [
             "GeoModel (*.geo.json)",
-            "Packed `32 B` `gpu.MeshVertex` + `gpu.MeshRenderer.upload_mesh` (or `marrow.GpuV2.mesh_register`)",
+            "Packed `32 B` `gpu.MeshVertex` + `gpu.MeshRenderer.upload_mesh` (or `marrow.GpuV2.mesh_upload_v32` / `mesh_unregister`)",
             "Oct-encoded normals/tangents (`[i16; 4]`), normalized UVs (`[u16; 2]`), `4` bone joints (`[u8; 4]`), and `4` weights (`[u8; 4]`).",
           ],
           [
@@ -592,8 +592,8 @@ pub fn draw_relic_batch(
           ],
           [
             "IRecipeTransferHandler",
-            "`jei.RecipeTransferReq` (`JRQ1`, `20 B`) + `jei.plan_and_apply_recipe_transfer`",
-            "Client sends only `(recipe_id, max_transfer, screen_id, screen_rev)`. Server computes and applies moves atomically, rejecting stale revisions and supporting up to `64` batches plus an optional linked `StorageLedger`.",
+            "`net.JeiTransferC2sV2` / `net.JeiTransferResultS2c` (`\"marrow:recipe_transfer\"`)",
+            "Client sends a fixed `30 B` `net.JeiTransferC2sV2` (`PKT_JEI_TRANSFER_V2_C2S`) carrying player, `screen_id`, `screen_rev`, `recipe_id`, `category_hash`, `mode`, and `allow_partial_ghost`. Server validates reach and revision atomically and replies with a `48 B` `net.JeiTransferResultS2c` (`missing_mask`, `ghost_mask`, and `JeiTransferStatus`).",
           ],
           [
             "IGuiContainerHandler (exclusion areas)",
@@ -711,7 +711,7 @@ pub fn mark_side_tabs(left: f32, top: f32) needs { marrow.UiV2 } {
       { type: "h2", id: "jei-transfer", text: "4. Atomic recipe transfer and JEIP01 search/bookmarks" },
       {
         type: "p",
-        text: "Never trust client-computed slot move lists. On `[+]` click, the client encodes a fixed `20 B` `jei.RecipeTransferReq` (`JRQ1` on `marrow:jei_recipe_transfer_req`). The server calls `jei.plan_and_apply_recipe_transfer`, which checks `screen_id` and monotonic `screen_rev` first, leaves the inventory and grid completely untouched on failure, and bumps `screen_rev` on `TransferStatus.Ok` so replays fail with `TransferStatus.StaleRevision`.",
+        text: "Never trust client-computed slot move lists. On `[+]` click, the client sends a fixed `30 B` `net.JeiTransferC2sV2` (`net.PKT_JEI_TRANSFER_V2_C2S`) on `\"marrow:recipe_transfer\"` (`jei.RECIPE_TRANSFER_CHANNEL`). The server validates player reach, `screen_id`, and monotonic `screen_rev` (using `jei.plan_and_apply_recipe_transfer` for inventory and optional linked `StorageLedger` moves), leaves the grid untouched on failure, bumps `screen_rev` on `net.JeiTransferStatus.Ok` so replays return `StaleRevision`, and replies with a fixed `48 B` `net.JeiTransferResultS2c` (`net.PKT_JEI_TRANSFER_RESULT_S2C`) carrying `missing_mask` and `ghost_mask` bitfields.",
       },
       {
         type: "code",
@@ -733,31 +733,42 @@ public IRecipeTransferError transferRecipe(
             lang: "blood",
             code: `namespace my_mod
 
-/// Handles a 20-byte JRQ1 transfer packet atomically on the server.
+/// Validates a canonical 30-byte net.JeiTransferC2sV2 packet on "marrow:recipe_transfer"
+/// and encodes the 48-byte net.JeiTransferResultS2c reply for the sender.
 pub fn on_transfer_req(
     raw: [u8],
-    expected_screen: u16,
+    expected_screen: u32,
     mut screen_rev: u32,
-    recipes: craft.RecipeIndex,
-    tags: craft.TagStore,
-    mut inv: resource.Inventory,
-    mut linked: Option<resource.StorageLedger>,
-    mut grid: resource.Inventory,
-) -> bool {
-    let .Some(req) = jei.decode_recipe_transfer_req(raw) else {
-        return false
+    can_reach: bool,
+) -> Option<Vec<u8>> {
+    let .Some(req) = jei.decode_jei_transfer_v2_packet(raw) else {
+        return .None
     }
-    let res: jei.RecipeTransferResult = jei.plan_and_apply_recipe_transfer(
-        req,
-        expected_screen,
-        mut screen_rev,
-        recipes,
-        tags,
-        mut inv,
-        mut linked,
-        mut grid,
-    )
-    res.is_ok()
+    let status: net.JeiTransferStatus = if !can_reach {
+        .OutOfReach
+    } else if req.screen_id != expected_screen {
+        .InvalidTarget
+    } else if req.screen_rev != screen_rev {
+        .StaleRevision
+    } else {
+        screen_rev += 1u32
+        .Ok
+    }
+    let reply: net.JeiTransferResultS2c = net.JeiTransferResultS2c {
+        player_entity_id: req.player_entity_id
+        screen_id: req.screen_id
+        screen_rev: screen_rev
+        recipe_id: req.recipe_id
+        status: status
+        mode: req.mode
+        changed: status == .Ok
+        craft_count: if status == .Ok { 1u32 } else { 0u32 }
+        dirty_count: 0u32
+        missing_mask: 0u64
+        ghost_mask: 0u64
+        missing_count: 0u8
+    }
+    .Some(jei.encode_jei_transfer_result_packet(reply))
 }`,
           },
           {
@@ -800,8 +811,8 @@ pub fn search_and_save_profile(
             text: "Pass `exclude_hud: true` to `marrow.UiV2.r#region` for extra side bars or popups. `kit_vanilla.container_panel` already registers itself.",
           },
           {
-            title: "Reuse plan_and_apply_recipe_transfer",
-            text: "Wire your `marrow:jei_recipe_transfer_req` handler straight to `jei.plan_and_apply_recipe_transfer` instead of writing bespoke slot-shuffling code.",
+            title: "Handle marrow:recipe_transfer with JeiTransferC2sV2",
+            text: "Receive canonical `net.JeiTransferC2sV2` packets on `\"marrow:recipe_transfer\"` (`jei.RECIPE_TRANSFER_CHANNEL`), apply moves with `jei.plan_and_apply_recipe_transfer`, and send back `net.JeiTransferResultS2c` (with `missing_mask` and `ghost_mask`) instead of writing bespoke slot-shuffling packets.",
           },
           {
             title: "Persist JEIP01 profiles through save",
@@ -830,13 +841,13 @@ pub fn search_and_save_profile(
       },
       {
         type: "p",
-        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules, in active build) and **Bloodstream** (`Off` plus `30` built-in native grading presets driven by a single `#version 330 core` pass graph, paired with `packages/core/glsl` which compiles `416/416` real OptiFine/Iris `.zip` stages to GLSL `330`/`410` Core with `0` truncated MRT passes on `BSL_v10.1.1` and `Complementary Reimagined/Unbound`; live multi-pass OpenGL execution hookup is in active build).",
+        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules, in active build) and **Bloodstream** (`Off` plus `30` built-in native grading presets driven by a single `#version 330 core` pass graph, paired with `packages/core/glsl` which compiles and links `140/140` stages at GLSL `330`/`410` Core across `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`; composite `BSL` renders live today, while full `gbuffers_*` + `shadow` pass parity is in active rollout).",
       },
       {
         type: "callout",
         tone: "status",
         title: "Honest current status",
-        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while live JVM/GL hookup and standalone 3-machine A/B benchmarks (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) are **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** ships `30` built-in native grading presets today (plus `Off`); `packages/core/glsl` already compiles `416/416` real `.zip` stages to GLSL `330`/`410` Core (`0` truncated MRT passes on `BSL_v10.1.1` and `Complementary Reimagined/Unbound`), while live multi-pass OpenGL execution hookup is in active build. Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
+        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while live JVM/GL hookup and standalone 3-machine A/B benchmarks (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) are **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** renders `30` built-in LDR grading presets live today (plus `Off`). External OptiFine/Iris shaderpacks (`BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, `Bliss`) compile and link `140/140` stages at GLSL `330`/`410` Core; composite `BSL` is live today, while full `gbuffers_*` + `shadow` pass parity is in active rollout. Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
       },
       { type: "h2", id: "si-map", text: "1. Performance stack to Vessel (10 modules)" },
       {
@@ -902,7 +913,7 @@ pub fn search_and_save_profile(
       { type: "h2", id: "si-iris", text: "2. Iris shaderpacks to Bloodstream" },
       {
         type: "p",
-        text: "**Bloodstream** (`mods/bloodstream`) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. `packages/core/glsl` already compiles `416/416` real OptiFine/Iris `.zip` stages to GLSL `330`/`410` Core (`0` truncated MRT passes on `BSL_v10.1.1` and `Complementary Reimagined/Unbound`); live multi-pass OpenGL execution hookup is in active build.",
+        text: "**Bloodstream** (`mods/bloodstream`) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. External OptiFine/Iris shaderpacks (`BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, `Bliss`) compile and link `140/140` stages at GLSL `330`/`410` Core; composite `BSL` is live today, while full `gbuffers_*` + `shadow` pass parity is in active rollout.",
       },
       {
         type: "table",
@@ -926,7 +937,7 @@ pub fn search_and_save_profile(
           [
             "Custom external shaderpacks",
             "Loads arbitrary OptiFine/Iris `.zip` packs with custom `.fsh`/`.vsh` programs.",
-            "Ships `30` built-in native grading presets (`PackParams`) today; `packages/core/glsl` compiles `416/416` real `.zip` stages to GLSL `330`/`410` Core (`0` truncated MRT passes), with live multi-pass OpenGL execution hookup in active build.",
+            "Built-in LDR presets render live; `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss` compile and link `140/140` stages at GLSL `330`/`410` Core. Composite `BSL` is live today; full `gbuffers_*` + `shadow` pass parity is in active rollout.",
           ],
         ],
       },
@@ -1034,7 +1045,7 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
           },
           {
             title: "Keep third-party shader expectations clear",
-            text: "Bloodstream ships `30` built-in native grading presets (plus `Off`) today. If your pack relies on external OptiFine/Iris `.zip` files with bespoke `.fsh`/`.vsh` shaders, `packages/core/glsl` compiles them to GLSL `330`/`410` Core today, while live multi-pass OpenGL execution hookup is still in active build.",
+            text: "Built-in Bloodstream LDR grading presets (`Off` plus `30`) render live today. External OptiFine/Iris shaderpacks (`BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, `Bliss`) compile and link `140/140` stages at GLSL `330`/`410` Core; composite `BSL` is live today, while full `gbuffers_*` + `shadow` pass parity is in active rollout.",
           },
         ],
       },
@@ -1359,12 +1370,12 @@ marrow dev ./mods/ember --game-dir ./run`,
           ],
           [
             "Copying upstream assets",
-            "`marrow import-assets <mod> <archive.zip> -o <out.clot>`",
-            "Imported `36,114` upstream entries across `5` pinned ZIPs in `~420 ms` (`420.34 ms` in `asset_import.json`, `0` failed PNGs, `56.1 MB` -> `28.3 MB`), with ZIP firewall, license/deny-list checks, and automatic `26.1` `items/*.json` synthesis.",
+            "`marrow import-assets [<mod>] <archive.zip> -o <out.clot> --policy import.bcfg --extra-jar <jar> --compile-sections`",
+            "Imported `36,114` upstream entries across `5` pinned ZIPs in `~420 ms` (`420.34 ms` in `asset_import.json`, `0` failed PNGs, `56.1 MB` -> `28.3 MB`), with ZIP firewall, license/deny-list checks, compiled `MTAG`/`MRC2`/`MMDL`/`MLOC2` sections (default on with `--policy`), and automatic `26.1` `items/*.json` synthesis.",
           ],
           [
             "./gradlew runData build",
-            "`marrow fuse <mods-dir> -o <out.clot>`",
+            "`marrow fuse --compile <mods-dir> -o <out.clot>`",
             "Fuses a `200`-mod synthetic pack into `36,864 B` in `0.631 ms` median cold (`0.564 ms` best in `marrow_200mod.json`; `55.6 us` warm `mmap`, `12.26 ns` asset lookup).",
           ],
         ],
@@ -1496,11 +1507,11 @@ pub fn build_pack_clot(
           label: "Marrow",
           filename: "Terminal",
           lang: "shell",
-          code: `# Import verified upstream assets (36,114 entries across 5 packs in ~420 ms):
-marrow import-assets laserio ./laserio-upstream.zip -o ./laserio-assets.clot
+          code: `# Import verified upstream assets with a declarative policy and compiled sections:
+marrow import-assets ./mekanism.jar -o ./mek-assets.clot --policy ./mods/mekanism/import.bcfg --extra-jar ./mek-generators.jar --compile-sections
 
-# Fuse a folder of Blood mods into one memory-mapped .clot (~0.6 ms for 200 mods):
-marrow fuse ./mods -o ./pack.clot
+# Fuse and compile mods (defaults to --release, auto-harvests MCNT):
+marrow fuse --compile ./mods -o ./pack.clot --assets-from ./jars --merge-clot ./mek-assets.clot
 
 # Verify all 16 sections and the BLAKE3-256 digest:
 marrow inspect ./pack.clot`,

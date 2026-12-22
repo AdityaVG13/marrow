@@ -732,6 +732,85 @@ priv fn push_doctor_check(mut checks: Vec<DoctorCheck>, chk: DoctorCheck) {
     checks.push(scrub_doctor_check(chk))
 }
 
+priv fn doctor_artifact_cands(game_dir: str, filename: str) -> Vec<str> needs { std.sys.Env } {
+    let marrow_sub: str = pjoin(game_dir, ".marrow")
+    let cands: Vec<str> = [
+        pjoin(marrow_sub, filename),
+        pjoin(pjoin(game_dir, "marrow"), filename),
+        pjoin(game_dir, filename),
+        pjoin("host/build", filename),
+        pjoin("dist", filename),
+        pjoin("artifacts", filename),
+        filename.clone(),
+    ]
+    prism_push_user_artifact_cands(mut cands, filename)
+    cands
+}
+
+priv fn doc_collect_mvmaps(game_dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = [
+        pjoin(game_dir, "marrow"),
+        pjoin(game_dir, ".marrow"),
+        game_dir.clone(),
+        "dist",
+        "artifacts",
+        "host/build",
+        ".",
+    ]
+    match std.sys.home_dir() {
+        .Some(home) => {
+            if home.len() > 0u64 {
+                dirs.push(pjoin(home, ".local/share/marrow"))
+            }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(la) => {
+            if la.len() > 0u64 {
+                dirs.push(pjoin_os(la, "marrow"))
+            }
+        },
+        .None => (),
+    }
+    let seen_names: Vec<str> = Vec.new<str>()
+    let found: Vec<str> = Vec.new<str>()
+    let di: u64 = 0u64
+    while di < dirs.len() {
+        let d: str = dirs[di]
+        if fs_is_dir(d) {
+            let names: Vec<str> = fs_list_sorted_names(d)
+            let ni: u64 = 0u64
+            while ni < names.len() {
+                let nm: str = names[ni]
+                if nm.ends_with(".mvmap") && !str_vec_contains(seen_names, nm) {
+                    let full: str = pjoin(d, nm)
+                    if !fs_is_dir(full) {
+                        seen_names.push(nm.clone())
+                        found.push("${nm} (${full})")
+                    }
+                }
+                ni += 1u64
+            }
+        }
+        di += 1u64
+    }
+    found
+}
+
+priv fn doc_join_csv(xs: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str(xs[i])
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
 priv fn pad_right_14(s: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
     b.push_str(s)
@@ -846,14 +925,14 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
         let jline: str = doc_first_nonempty_line(jres.stdout)
         if jline.len() == 0u64 { jline = doc_first_nonempty_line(jres.stderr) }
         let major: u32 = parse_java_major(jline)
-        if major == 21u32 || major == 25u32 || major == 0u32 {
+        if major == 8u32 || major == 21u32 || major == 25u32 || major == 0u32 {
             push_doctor_check(mut checks, DoctorCheck { name: "java", status: "ok", detail: "${jline} (${java_exe})", fix: "" })
         } else {
             push_doctor_check(mut checks, DoctorCheck {
                 name: "java"
                 status: "warn"
                 detail: "${jline} (major ${major}; ${java_exe})"
-                fix: "use Java 21 for vanilla MC 1.21.1 or Java 25 for MC 26.1.2 (1.7.10 pending standalone host)"
+                fix: "use Java 8 (MC 1.7.10), Java 21 (MC 1.21.1), or Java 25 (MC 26.1.2)"
             })
         }
     } else {
@@ -861,27 +940,41 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
             name: "java"
             status: "fail"
             detail: "not runnable (${java_exe}, exit ${jres.code})"
-            fix: "install JDK 21 (MC 1.21.1) or JDK 25 (MC 26.1.2) and set JAVA_HOME"
+            fix: "install JRE 8 (MC 1.7.10), JDK 21 (MC 1.21.1), or JDK 25 (MC 26.1.2) and set JAVA_HOME"
         })
     }
 
-    // 3. marrow.dll / .dylib / .so presence
+    // 3. ffmpeg -version (optional, used for video/WebP capture)
+    let ff_exe: str = cap_find_ffmpeg()
+    let ff_res: CmdResult = run_cmd_capture(ff_exe, ["-version"], "")
+    if ff_res.code == 0u8 {
+        let fline: str = doc_first_nonempty_line(ff_res.stdout)
+        if fline.len() == 0u64 { fline = doc_first_nonempty_line(ff_res.stderr) }
+        push_doctor_check(mut checks, DoctorCheck { name: "ffmpeg", status: "ok", detail: "${fline} (${ff_exe})", fix: "" })
+    } else {
+        push_doctor_check(mut checks, DoctorCheck {
+            name: "ffmpeg"
+            status: "warn"
+            detail: "not runnable (${ff_exe}, exit ${ff_res.code})"
+            fix: "install ffmpeg and add it to PATH (required only for video/WebP capture)"
+        })
+    }
+
+    // 4. marrow.dll / .dylib / .so presence
     let lib_name: str = "marrow${ext}"
-    let lib_cands: Vec<str> = [
-        pjoin(marrow_sub, lib_name),
-        pjoin(game_dir, lib_name),
-        pjoin("packages/runtime/build", lib_name),
-        pjoin("packages/runtime", lib_name),
-        pjoin("host/build", lib_name),
-        lib_name.clone(),
-    ]
+    let lib_cands: Vec<str> = doctor_artifact_cands(game_dir, lib_name)
+    lib_cands.push(pjoin("packages/runtime/build", lib_name))
+    lib_cands.push(pjoin("packages/runtime", lib_name))
     if !is_win() {
         let unix_lib: str = "libmarrow${ext}"
-        lib_cands.push(pjoin(marrow_sub, unix_lib))
-        lib_cands.push(pjoin(game_dir, unix_lib))
+        let uc: Vec<str> = doctor_artifact_cands(game_dir, unix_lib)
+        let ui: u64 = 0u64
+        while ui < uc.len() {
+            lib_cands.push(uc[ui].clone())
+            ui += 1u64
+        }
         lib_cands.push(pjoin("packages/runtime/build", unix_lib))
         lib_cands.push(pjoin("packages/runtime", unix_lib))
-        lib_cands.push(unix_lib)
     }
     match find_first_existing(lib_cands) {
         .Some(found) => {
@@ -898,21 +991,56 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
         },
     }
 
-    // 4. marrow-agent.jar presence
-    let jar_cands: Vec<str> = [
-        pjoin(marrow_sub, "marrow-agent.jar"),
-        pjoin(game_dir, "marrow-agent.jar"),
-        "host/build/marrow-agent.jar",
-        "marrow-agent.jar",
-    ]
-    match find_first_existing(jar_cands) {
+    let core_build_hint: str = if is_win() { "pwsh host/src/build-core.ps1" } else { "sh host/src/build-core.sh" }
+
+    // 5. marrow-agent-core.jar presence
+    match find_first_existing(doctor_artifact_cands(game_dir, PRISM_AGENT_CORE_JAR)) {
         .Some(found) => {
             let sz: u64 = fs_file_size(found)
             push_doctor_check(mut checks, DoctorCheck { name: "agent_jar", status: "ok", detail: "${found} (${sz} B)", fix: "" })
         },
         .None => {
-            let build_hint: str = if is_win() { "pwsh host/build.ps1" } else { "sh host/build.sh" }
-            push_doctor_check(mut checks, DoctorCheck { name: "agent_jar", status: "warn", detail: "marrow-agent.jar not found", fix: build_hint })
+            push_doctor_check(mut checks, DoctorCheck { name: "agent_jar", status: "warn", detail: "${PRISM_AGENT_CORE_JAR} not found", fix: core_build_hint.clone() })
+        },
+    }
+
+    // 6. marrow-bridge-core.jar presence
+    match find_first_existing(doctor_artifact_cands(game_dir, PRISM_BRIDGE_CORE_JAR)) {
+        .Some(found) => {
+            let sz: u64 = fs_file_size(found)
+            push_doctor_check(mut checks, DoctorCheck { name: "bridge_jar", status: "ok", detail: "${found} (${sz} B)", fix: "" })
+        },
+        .None => {
+            push_doctor_check(mut checks, DoctorCheck { name: "bridge_jar", status: "warn", detail: "${PRISM_BRIDGE_CORE_JAR} not found", fix: core_build_hint })
+        },
+    }
+
+    // 7. .mvmap mapping files
+    let mvmaps: Vec<str> = doc_collect_mvmaps(game_dir)
+    if mvmaps.len() > 0u64 {
+        let joined: str = doc_join_csv(mvmaps)
+        push_doctor_check(mut checks, DoctorCheck { name: "mvmap", status: "ok", detail: "${mvmaps.len()} found: ${joined}", fix: "" })
+    } else {
+        push_doctor_check(mut checks, DoctorCheck {
+            name: "mvmap"
+            status: "warn"
+            detail: "no .mvmap files found (expected 1.7.10.mvmap, 1.21.1.mvmap, or 26.1.2.mvmap)"
+            fix: "stage *.mvmap in dist/ or <game-dir>/marrow/ (or pass --mvmap to marrow install)"
+        })
+    }
+
+    // 8. Marrow SDK install path
+    match resolve_sdk_root("", game_dir) {
+        .Ok { value } => {
+            push_doctor_check(mut checks, DoctorCheck { name: "sdk", status: "ok", detail: move value, fix: "" })
+        },
+        .Err { error } => {
+            push_doctor_check(mut checks, DoctorCheck {
+                name: "sdk"
+                status: "warn"
+                detail: move error
+                fix: "set MARROW_SDK or run inside a Marrow workspace"
+            })
         },
     }
 
@@ -1509,4 +1637,68 @@ test "cmd_gen_doctor_tree_arg_hardening" {
     assert parse_tree_args(["tree", "CON"]) is .Err
     assert parse_tree_args(["tree", "--bogus"]) is .Err
     assert parse_tree_args(["tree", "a", "b"]) is .Err
+}
+
+test "cmd_doctor_reports_core_artifacts_mvmap_sdk_and_ffmpeg" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+    let base: str = temp_stage_dir("doctor-core", std.sys.Clock.now())
+    fs_remove_tree_quiet(base)
+    let cleanup: str = base.clone()
+    defer fs_remove_tree_quiet(cleanup)
+
+    let gd: str = pjoin(base, "gd")
+    let mdir: str = pjoin(gd, "marrow")
+    assert fs_write_text(pjoin(mdir, PRISM_AGENT_CORE_JAR), "PK-agent")
+    assert fs_write_text(pjoin(mdir, PRISM_BRIDGE_CORE_JAR), "PK-bridge")
+    assert fs_write_text(pjoin(mdir, "marrow${cdylib_ext()}"), "MZ-dll")
+    assert fs_write_text(pjoin(mdir, "1.21.1.mvmap"), "MVMAP")
+
+    let mv: Vec<str> = doc_collect_mvmaps(gd)
+    assert mv.len() >= 1u64
+    let saw_mv: bool = false
+    let mi: u64 = 0u64
+    while mi < mv.len() {
+        if mv[mi].starts_with("1.21.1.mvmap (") {
+            saw_mv = true
+        }
+        mi += 1u64
+    }
+    assert saw_mv
+
+    let out_buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_buf)
+    let err_buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_buf)
+    provide { InstallCaptureStdio(out_buf, err_buf) } {
+        assert cmd_doctor(["doctor", "-h"]) == 0u8
+        assert cmd_doctor(["doctor", "--help"]) == 0u8
+        let _ = install_capture_take(out_buf)
+        let _ = cmd_doctor(["doctor", "--game-dir", gd.clone(), "--json"])
+        let js: str = install_capture_take(out_buf)
+        assert is_valid_json_text(js)
+        assert js.contains("\"name\":\"blood\"")
+        assert js.contains("\"name\":\"java\"")
+        assert js.contains("\"name\":\"ffmpeg\"")
+        assert js.contains("\"name\":\"native_lib\"")
+        assert js.contains("\"name\":\"agent_jar\"")
+        assert js.contains("\"name\":\"bridge_jar\"")
+        assert js.contains("\"name\":\"mvmap\"")
+        assert js.contains("\"name\":\"sdk\"")
+        assert js.contains("\"name\":\"control_json\"")
+        assert js.contains("1.21.1.mvmap")
+        assert js.contains("marrow-agent-core.jar")
+        assert js.contains("marrow-bridge-core.jar")
+
+        let _ = cmd_doctor(["doctor", "--game-dir", gd])
+        let txt: str = install_capture_take(out_buf)
+        assert txt.contains("ffmpeg")
+        assert txt.contains("agent_jar")
+        assert txt.contains("bridge_jar")
+        assert txt.contains("mvmap")
+        assert txt.contains("sdk")
+        assert txt.contains("control_json")
+    }
+    }
 }

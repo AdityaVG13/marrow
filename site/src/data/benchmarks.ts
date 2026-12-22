@@ -85,8 +85,8 @@ export interface LoaderSizeRow {
   accent?: boolean;
 }
 
-// Marrow runtime core bytes from tests/bench/receipts/bundle_sizes.json
-// (marrow.dll + marrow-bridge.jar + marrow-agent.jar on Windows x64).
+// Baseline runtime core bytes from tests/bench/receipts/bundle_sizes.json
+// (Windows x64 sum recorded prior to the unified marrow-agent-core.jar cutover; awaiting re-measure).
 const MARROW_CORE_WIN_BYTES = 1_487_993;
 
 export const LOADER_SIZES: readonly LoaderSizeRow[] = [

@@ -27,7 +27,7 @@ export const COMING_FROM_LOADERS: DocPage[] = [
         type: "callout",
         tone: "status",
         title: "Shipping today vs. actively finishing",
-        text: "All 5 SDK service definitions, `marrow.SimHost` in-memory tests, `content.ContentPackBuilder`, `resource.Inventory`, `net`, `kit_vanilla`, and the standalone `1.21.1` / `26.1.2` host bridge ship today. Compiling external Blood mods into dynamic `.bmod` libraries inside `marrow fuse` and full live `marrow.World` host mirroring are actively finishing.",
+        text: "The 11-service capability-split SDK v2 (**115 opcodes**), `marrow.SimHostV2` in-memory tests, `content.ContentPackBuilder`, `resource.Inventory`, `net`, `kit_vanilla`, `marrow fuse --compile` (defaulting to `--release`, auto-harvesting `MCNT`, with `--assets-from` and `--merge-clot`), and the unified multi-release `host-core` agent (`marrow-agent-core.jar`) across `1.7.10`, `1.21.1`, and `26.1.2` ship today. Full live `marrow.World` host mirroring and `1.7.10` world-join parity continue expanding.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -42,7 +42,7 @@ export const COMING_FROM_LOADERS: DocPage[] = [
           ["DataComponentType", "`StackHandle.aux_val` + `component.ComponentInternTable`", "64-bit inline scalar for hot fields; interned canonical `MCP1` `ComponentPatch` bytes for structured data."],
           ["PayloadRegistrar", "`net.PacketRouter` + `net.BitWriter` / `BitReader`", "Explicit direction masks, per-player rate limits, and `DirtyFields` deltas."],
           ["Gradle runClient restart", "`marrow dev` (fast native reload)", "Rebuilds one shadow-copied mod library on save and restores state."],
-          ["GameTest / JUnit", "`marrow.SimHost` (`marrow test`)", "Runs all 5 SDK services in memory in under 10 ms with no JVM."],
+          ["GameTest / JUnit", "`marrow.SimHostV2` (`marrow test`)", "Runs all 11 SDK v2 services (115 opcodes) in memory in under 10 ms with no JVM."],
         ],
       },
       { type: "h2", id: "manifest", text: "1. Manifest: neoforge.mods.toml to marrow.blood" },
@@ -376,10 +376,10 @@ pub fn send_toggle(machine_id: u32) -> bool needs { marrow.Host } {
         title: "Container sync and anti-dupe come built in",
         text: "Pair `net.DirtyFields` (a 256-bit mask) and `net.ChunkTracker` to send delta updates only to viewers watching a chunk. For open GUIs, track sessions in `net.ScreenTable` and verify clicks with `net.validate_click` (checks open session, container ID, revision, dimension, slot bounds, and reach).",
       },
-      { type: "h2", id: "reload-and-test", text: "8. Reload and test: Gradle vs. marrow dev and SimHost" },
+      { type: "h2", id: "reload-and-test", text: "8. Reload and test: Gradle vs. marrow dev and SimHostV2" },
       {
         type: "p",
-        text: "Run unit tests directly in memory with `marrow.SimHost` in under 10 ms (no JVM or client launch). When tuning a running world, start `marrow dev` for fast native reload via `marrow dev` (live E2E timing benchmark in progress). Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup.",
+        text: "Run unit tests directly in memory with `marrow.SimHostV2` (or legacy `marrow.SimHost` for v1 `marrow.Host` helpers) in under 10 ms with no JVM or client launch. When tuning a running world, start `marrow dev` for fast native reload (live E2E timing benchmark in progress). Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup.",
       },
       {
         type: "code",
@@ -443,22 +443,22 @@ test "send_toggle queues payload in SimHost" {
       { type: "h2", id: "sdk-v2-services", text: "1. The 11-service capability-split SDK v2" },
       {
         type: "p",
-        text: "Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 11-service capability-split SDK v2 imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access (legacy `Host`, `Ui`, `World`, `Data`, and `Gpu` aliases remain in `marrow` for older examples; new mods should use these 11 split services):",
+        text: "Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 11-service capability-split SDK v2 (**115 opcodes** total) imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access (legacy `Host`, `Ui`, `World`, `Data`, and `Gpu` aliases remain in `marrow` for older examples; new mods should use these 11 split services):",
       },
       {
         type: "list",
         items: [
-          "`marrow.Core`: always-granted timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.",
-          "`marrow.Input`: keyboard, pointer, scroll, typed characters, and active modifier key queries.",
-          "`marrow.Assets`: read-only `.clot` pack asset reads, localization lookup, and asset existence probes.",
-          "`marrow.Net`: framed channel messaging across server, player, and chunk-tracking scopes.",
-          "`marrow.Admin`: privileged host command execution, weather, world time, and server broadcast control.",
-          "`marrow.UiV2`: capability-safe 2D UI service with 16 kit primitives plus clip, layer, tooltip, and composition helpers.",
-          "`marrow.GpuV2`: rendering, viewport, FOV and camera overrides, textures, instanced meshes, skeletal bones, particles, lines, and beams.",
-          "`marrow.WorldRead`: read-only dimension-aware world queries, raycasts, lighting, entity bounds, player lists, and inventory slot reads.",
-          "`marrow.WorldWrite`: mutating world, entity, damage, sound, player inventory, storage transfer, chunk-section dirtying, and screen operations.",
-          "`marrow.Save`: per-world opaque blob persistence, dirty marking, and string configuration reads and writes.",
-          "`marrow.DataV2`: read-only tag membership, recipe count, definition ID lookup, and canonical identifier hash lookup.",
+          "`marrow.Core` (15 ops): timing, Minecraft version, host capabilities, logging, mod metadata, RNG seed, `cfg_get_str`, `state_handle_get`/`set`, `event_context`, `gui_screen_open`/`id`, and `camera_pose`.",
+          "`marrow.Input` (6 ops): keyboard, pointer, scroll, typed characters, and active modifier key queries.",
+          "`marrow.Assets` (3 ops): read-only `.clot` pack asset reads, localization lookup, and asset existence probes.",
+          "`marrow.Net` (4 ops): framed channel messaging across server, player, and chunk-tracking scopes.",
+          "`marrow.Admin` (4 ops): privileged host command execution, weather, world time, and server broadcast control.",
+          "`marrow.UiV2` (32 ops): capability-safe 2D UI service with kit primitives plus clip, layer, tooltip, drag-and-drop, and composition helpers.",
+          "`marrow.GpuV2` (11 ops): rendering, viewport, FOV and camera overrides, textures, instanced meshes (`mesh_upload_v32`/`mesh_unregister`), skeletal bones, particles, lines, and beams.",
+          "`marrow.WorldRead` (14 ops): read-only dimension-aware world queries, raycasts, lighting, entity bounds, player lists, inventory slot reads, and `PortBus` neighbor/slot reads (`port_query_neighbor`, `port_slot_get`).",
+          "`marrow.WorldWrite` (17 ops): mutating world, entity, damage, sound, player inventory, storage transfer, chunk-section dirtying, screens, and `PortBus` endpoints (`port_register`, `port_unregister`, `port_insert`, `port_extract`, `port_transfer`).",
+          "`marrow.Save` (5 ops): per-world opaque blob persistence, dirty marking, and string configuration reads and writes.",
+          "`marrow.DataV2` (4 ops): read-only tag membership, recipe count, definition ID lookup, and canonical identifier hash lookup.",
         ],
       },
       { type: "h2", id: "manifest-and-entry", text: "2. Manifest and entrypoints" },
@@ -697,7 +697,7 @@ pub fn on_net_c2s() needs { marrow.Host } {
       { type: "h2", id: "dev-loop", text: "7. Dev loop: Fabric Loom vs. marrow dev" },
       {
         type: "p",
-        text: "With Fabric Loom, standard JVM debugger hotswap only handles edits inside existing method bodies. `marrow dev` compiles only your changed mod into a shadow-copied `--dev --cdylib`, transfers its serialized state, and swaps it between frames for fast native reload via `marrow dev` (live E2E timing benchmark in progress). Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup. Pair it with `marrow.SimHost` tests for fast in-memory feedback on logic and UI.",
+        text: "With Fabric Loom, standard JVM debugger hotswap only handles edits inside existing method bodies. `marrow dev` compiles only your changed mod into a shadow-copied `--dev --cdylib`, transfers its serialized state, and swaps it between frames for fast native reload via `marrow dev` (live E2E timing benchmark in progress). Adding new blocks, items, or registry entries still requires a client restart because vanilla registries freeze on startup. Pair it with `marrow.SimHostV2` tests for fast in-memory feedback on logic and UI.",
       },
       {
         type: "code",
@@ -727,13 +727,13 @@ marrow dev compass --game-dir ./run --slot 0`,
       },
       {
         type: "p",
-        text: "Marrow builds a standalone vanilla `1.7.10` host (`host/agent17`) with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. Vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress. Once complete, one Blood codebase targets `1.7.10`, `1.21.1`, and `26.1.2` without maintaining separate Java 8 and Java 25 branches.",
+        text: "Marrow attaches to unmodified vanilla `1.7.10` through the unified multi-release `host-core` agent (`marrow-agent-core.jar`, `--release 8` base) with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. Standalone `1.7.10` live capture is verified (`10/10` cold-start `200 OK`, `fboEnable:true`, zero traps, clean exit `0`); remaining live world-join and mod parity continues expanding. One Blood codebase targets `1.7.10`, `1.21.1`, and `26.1.2` without maintaining separate Java 8 and Java 25 branches.",
       },
       {
         type: "callout",
         tone: "status",
         title: "1.7.10 standalone host status",
-        text: "`host/agent17` compiles to Java 8 bytecode (classfile major `52`, `java.base` and `java.instrument` only) into `marrow-agent17.jar` and passes automated self-tests and offline bytecode verification against the real `1.7.10` JARs. **Vanilla `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress.** `marrow launch-plan --version 1.7.10`, `marrow arena-init --version 1.7.10`, and experimental `marrow install --prism 1.7.10` are available in the CLI today.",
+        text: "The unified multi-release `host-core` build (`host/src/`) compiles `marrow-bridge-core.jar` (`--release 8`) and `marrow-agent-core.jar` (`--release 8` base for Java 8 JNI + LWJGL 2, plus `META-INF/versions/25` FFM overlay) and passes **19/19** `host-core` suites on JDK 25 and JRE 8. **Standalone `1.7.10` live capture is verified (`10/10` cold-start `200 OK`, `fboEnable:true`); remaining live world-join parity continues expanding.** Attach it with a single `-javaagent:` and `-Xss8m` via `marrow install --prism <dir> --mc 1.7.10`.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -747,13 +747,13 @@ marrow dev compass --game-dir ./run --slot 0`,
           ["OreDictionary", "`craft.TagStore` (`#c:` hashes)", "Same conventional tag IDs on `1.7.10`, `1.21.1`, and `26.1.2`."],
           ["SimpleNetworkWrapper", "`net.BitWriter` / `BitReader` + `marrow.Host`", "No separate `IMessage` and `IMessageHandler` class pairs."],
           ["GuiContainer + Container", "`kit_vanilla` + `marrow.Ui`", "Immediate-mode 9-slice stone or dark-slate screens; no UV sheet math."],
-          ["LWJGL 2 / RetroFuturaGradle", "`host/agent17` (`marrow-agent17.jar`)", "Java 8 JNI bridge translates LWJGL 2 DIK keys and flips mouse Y automatically."],
+          ["LWJGL 2 / RetroFuturaGradle", "`host-core` (`marrow-agent-core.jar`, `--release 8`)", "Java 8 JNI bridge translates LWJGL 2 DIK keys and flips mouse Y automatically."],
         ],
       },
       { type: "h2", id: "one-codebase", text: "1. One codebase for 1.7.10, 1.21.1, and 26.1.2" },
       {
         type: "p",
-        text: "Instead of `@Mod` annotations and a separate `1.7.10` fork, list all three versions in `marrow.blood`. `marrow-agent17.jar` hides every obfuscated `1.7.10` class name and bridges the same 10-function native C ABI over JNI.",
+        text: "Instead of `@Mod` annotations and a separate `1.7.10` fork, list all three versions in `marrow.blood`. `marrow-agent-core.jar` resolves obfuscated `1.7.10` names via `MVMAP` and bridges the same 10-function native C ABI over JNI.",
       },
       {
         kind: "code-compare",
@@ -789,7 +789,7 @@ public class EmberMod {
       { type: "h2", id: "blocks-and-ids", text: "2. Blocks, numeric IDs, and .lang files" },
       {
         type: "p",
-        text: "On `1.7.10`, vanilla `Block` and `Item` share numeric ID slots (items occupy `256..422` and `2256..2267`), and localization uses `en_US.lang` instead of `en_us.json`. Marrow handles both inside `host/agent17`: `ContentBridge17` picks free numeric IDs (`176..255`, `423..2255`, `2268..4095` for blocks; `4096..31999` for standalone items), and `VirtualPack17` automatically translates modern `lang/*.json` keys (`block.*`, `item.*`) into `tile.*.name` and `item.*.name`.",
+        text: "On `1.7.10`, vanilla `Block` and `Item` share numeric ID slots (items occupy `256..422` and `2256..2267`), and localization uses `en_US.lang` instead of `en_us.json`. Marrow handles both inside `host-core` (`marrow-agent-core.jar`): the `1.7.10` content bridge picks free numeric IDs (`176..255`, `423..2255`, `2268..4095` for blocks; `4096..31999` for standalone items), and `VirtualPack17` automatically translates modern `lang/*.json` keys (`block.*`, `item.*`) into `tile.*.name` and `item.*.name`.",
       },
       {
         kind: "code-compare",
@@ -952,21 +952,21 @@ pub fn send_kiln_toggle(slot_id: u32) -> bool needs { marrow.Host } {
       { type: "h2", id: "toolchain-and-lwjgl2", text: "6. LWJGL 2, Java 8, and CLI workflow" },
       {
         type: "p",
-        text: "You never call `org.lwjgl.input.Keyboard` or maintain a RetroFuturaGradle script. `Adapter17` inside `host/agent17` converts LWJGL 2 DIK scan codes into standard GLFW keycodes (`marrow.KEY_C`, `marrow.KEY_F7`), flips bottom-up `Mouse.getY()` to top-down coordinates, and maps `HostFrame` via 128-byte-aligned direct `ByteBuffer`s over JNI.",
+        text: "You never call `org.lwjgl.input.Keyboard` or maintain a RetroFuturaGradle script. The `1.7.10` adapter inside `host-core` (`marrow-agent-core.jar`) converts LWJGL 2 DIK scan codes into standard GLFW keycodes (`marrow.KEY_C`, `marrow.KEY_F7`), flips bottom-up `Mouse.getY()` to top-down coordinates, and maps `HostFrame` via direct `ByteBuffer`s over JNI.",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal (current 1.7.10 commands)",
-        code: `# Build and verify marrow-agent17.jar (Java 8 bytecode)
-pwsh -NoProfile -File host/agent17/build.ps1
+        code: `# Build and verify unified marrow-agent-core.jar (19 host-core suites)
+pwsh -NoProfile -File host/src/build-core.ps1
 
 # Resolve Java 8 + LWJGL 2.9.4 launch plan and create a deterministic arena
 marrow launch-plan --version 1.7.10 --game-dir ./run17 --json
 marrow arena-init --version 1.7.10 --game-dir ./run17 --write-options
 
-# Experimental PrismLauncher patch (title-screen boot verified; GL init in progress):
-marrow install --prism 1.7.10 --dry-run`,
+# Preview single -javaagent: (-Xss8m) PrismLauncher patch for 1.7.10:
+marrow install --prism /path/to/instance --mc 1.7.10 --dry-run`,
       },
     ],
   },
@@ -999,7 +999,7 @@ marrow install --prism 1.7.10 --dry-run`,
           ["@Mixin + @Inject", "45 typed engine hooks (`hooks: [...]`)", "Shared contract across all mods; `0.3 ns` skip when unused."],
           ["@Inject(..., cancellable = true)", "`OUT_CANCEL_EVENT` on vetoable hooks", "Supported on `BlockPlace`, `BlockBreak`, and `BlockInteract`."],
           ["@Redirect / @ModifyVariable", "Typed overrides & runtime config", "Use `Gpu.set_fov`, `Gpu.set_camera`, `World.player_set_move`, or `fog.rgba`."],
-          ["@Accessor / @Invoker", "`needs { ... }` + `caps: [...]`", "Explicit, audited access through the 5 SDK services."],
+          ["@Accessor / @Invoker", "`needs { ... }` + `caps: [...]`", "Explicit, audited access through the 11 SDK v2 services (115 opcodes)."],
           ["refmap.json", "None", "Mods never name an obfuscated or Mojang-mapped JVM class."],
           ["Custom Block/Item subclass", "`MarrowProxyBlock` / `MarrowProxyItem`", "Generated once at boot from your `MCNT` content table."],
           ["PackRepository injection", "`VirtualPack` (`SECT_ASSET_VFS`)", "Serves `assets/<ns>/...` and `data/<ns>/...` straight from `.clot`."],
@@ -1137,7 +1137,7 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Host, marrow.Gpu } {
         type: "callout",
         tone: "warn",
         title: "Add one canonical hook instead of monkey-patching",
-        text: "If your mod genuinely needs a Minecraft touchpoint outside the 45 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to `host/` (`host/agent/com/marrow/host/MarrowAgent.java` for `1.21.1` and `26.1.2`, and `host/agent17/` for `1.7.10`), assign the next free bit (`45..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 11-service capability-split SDK v2. Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.",
+        text: "If your mod genuinely needs a Minecraft touchpoint outside the 45 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to unified `host-core` under `host/src/` (`marrow-agent-core.jar`), assign the next free bit (`45..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 11-service capability-split SDK v2 (115 opcodes). Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.",
       },
     ],
   },
@@ -1341,7 +1341,7 @@ test "overworld_min_y handles 1.7.10 and modern versions" {
       { type: "h2", id: "one-manifest", text: "5. One manifest for all three versions" },
       {
         type: "p",
-        text: "List every target Minecraft version in `marrow.blood` and fuse once. `1.21.1` and `26.1.2` are live-verified on the standalone Java 25 host; on `1.7.10` (`host/agent17`), vanilla `1.7.10` title-screen boot is verified live while GL init and full mod parity are in progress.",
+        text: "List every target Minecraft version in `marrow.blood` and fuse once. All three versions share the unified `host-core` agent (`marrow-agent-core.jar`): `1.21.1` and `26.1.2` run on the Java 25 FFM overlay, and `1.7.10` runs on the `--release 8` JNI base with `10/10` cold-start `200 OK` captures verified (remaining live world-join parity continues expanding).",
       },
       {
         type: "code",
@@ -1363,8 +1363,8 @@ test "overworld_min_y handles 1.7.10 and modern versions" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot`,
+# Pass a single mod or parent mods folder (defaults to --release, auto-harvests MCNT)
+marrow fuse --compile ./mods -o pack.clot --mc 26.1.2`,
       },
     ],
   },

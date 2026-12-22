@@ -175,7 +175,8 @@ export function InstallMatrix() {
             className={`install-note ${isLegacy ? "install-note-status is-legacy" : "is-hidden"}`}
             aria-hidden={!isLegacy || undefined}
           >
-            Java 8 <code className="inline-code">-javaagent</code> only (no Forge). Pass{" "}
+            Java 8 single <code className="inline-code">-javaagent:</code> (marrow-agent-core.jar,{" "}
+            <code className="inline-code">-Xss8m</code>, no Forge). Pass{" "}
             <code className="inline-code">--sdk</code> or{" "}
             <code className="inline-code">MARROW_SDK</code> out of tree.
           </span>
@@ -183,9 +184,11 @@ export function InstallMatrix() {
             className={`install-note ${!isLegacy ? "" : "is-hidden"}`}
             aria-hidden={isLegacy || undefined}
           >
-            Requires git, Blood, and JDK 25. Pass{" "}
-            <code className="inline-code">--sdk</code> or{" "}
-            <code className="inline-code">MARROW_SDK</code> out of tree.
+            Requires git, Blood, and JDK 25. Single{" "}
+            <code className="inline-code">-javaagent:</code> (marrow-agent-core.jar,{" "}
+            <code className="inline-code">-Xss8m</code>);{" "}
+            <code className="inline-code">fuse --compile</code> defaults to{" "}
+            <code className="inline-code">--release</code>.
           </span>
         </div>
 

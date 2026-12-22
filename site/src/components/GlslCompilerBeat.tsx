@@ -3,17 +3,6 @@ import { GLSL_VERIFIED_PACKS } from "../data/siteData";
 import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
 
-const STAGES_BY_ID: Record<string, number> = {
-  bsl: 56,
-  "comp-reimagined": 52,
-  "comp-unbound": 52,
-  "makeup-ultrafast": 48,
-};
-
-function cleanPackName(name: string): string {
-  return name.replace("MakeUp - UltraFast", "MakeUp-UltraFast");
-}
-
 export function GlslCompilerBeat() {
   const [open, setOpen] = useState(false);
 
@@ -21,9 +10,11 @@ export function GlslCompilerBeat() {
     <div>
       <div className="home-shader-note">
         <span>
-          Also compiles standard OptiFine and Iris shaderpacks to OpenGL 3.3 and 4.1 Core for
-          Windows, Linux, and macOS (<strong>416/416</strong> stages verified). Live shadow and MRT
-          rendering is wiring in.
+          External OptiFine and Iris shaderpacks (BSL, Complementary Reimagined, MakeUp-UltraFast,
+          Bliss) compile and link <strong>140/140</strong> stages at GLSL 330/410 Core. Composite
+          BSL is live today; full <span className="mono">gbuffers_*</span> and{" "}
+          <span className="mono">shadow</span> pass parity is in
+          active rollout.
         </span>
         <span className="home-shader-note-actions">
           <button
@@ -47,27 +38,20 @@ export function GlslCompilerBeat() {
             <thead>
               <tr>
                 <th>Pack</th>
-                <th className="is-num">Passes</th>
-                <th className="is-num">Options</th>
                 <th className="is-num">Shadow</th>
                 <th className="is-num">Core 330 &amp; 410</th>
+                <th>Runtime</th>
               </tr>
             </thead>
             <tbody>
-              {GLSL_VERIFIED_PACKS.map((pack) => {
-                const stages = STAGES_BY_ID[pack.id] ?? pack.passes * 2;
-                return (
-                  <tr key={pack.id}>
-                    <td>{cleanPackName(pack.name)}</td>
-                    <td className="is-num">{pack.passes}</td>
-                    <td className="is-num">{pack.options.toLocaleString("en-US")}</td>
-                    <td className="is-num">{pack.shadowResPx.toLocaleString("en-US")} px</td>
-                    <td className="is-num">
-                      {stages}/{stages} pass
-                    </td>
-                  </tr>
-                );
-              })}
+              {GLSL_VERIFIED_PACKS.map((pack) => (
+                <tr key={pack.id}>
+                  <td>{pack.name}</td>
+                  <td className="is-num">{pack.shadowResPx.toLocaleString("en-US")} px</td>
+                  <td className="is-num">Linked</td>
+                  <td>{pack.status}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>

@@ -281,6 +281,7 @@ public final class MinecraftAdapter17Test {
         try (JarFile jf = new JarFile(mcJar.toFile())) {
             Set<String> targets = plan.targetRuntimeClasses();
             int framedVerified = 0;
+            int framedSkippedInference = 0;
             int framelessVerified = 0;
 
             for (String runtimeCls : targets) {
@@ -299,12 +300,15 @@ public final class MinecraftAdapter17Test {
                 patchedFramedMap.put(runtimeCls.replace('/', '.'), patched);
 
                 if (verifier != null) {
-                    verifier.verifyStrict(patched, runtimeCls + " framed v50");
-                    byte[] v51 = patched.clone();
-                    v51[6] = 0;
-                    v51[7] = 51;
-                    verifier.verifyStrict(v51, runtimeCls + " framed strict v51");
-                    framedVerified++;
+                    if (verifier.verifyStrict(patched, orig, runtimeCls + " framed v50")) {
+                        byte[] v51 = patched.clone();
+                        v51[6] = 0;
+                        v51[7] = 51;
+                        verifier.verifyStrict(v51, runtimeCls + " framed strict v51");
+                        framedVerified++;
+                    } else {
+                        framedSkippedInference++;
+                    }
                 }
 
                 // 2. Frameless major 50 (all StackMapTable attributes stripped before patching).
@@ -327,11 +331,12 @@ public final class MinecraftAdapter17Test {
             check(mcHeadless != null, "patched headless Minecraft");
             check(containsAscii(mcHeadless, "onBeforeDisplayCreate"), "headless Minecraft calls onBeforeDisplayCreate");
             if (verifier != null) {
-                verifier.verifyStrict(mcHeadless, "Minecraft headless v50");
-                byte[] mcV51 = mcHeadless.clone();
-                mcV51[6] = 0;
-                mcV51[7] = 51;
-                verifier.verifyStrict(mcV51, "Minecraft headless strict v51");
+                if (verifier.verifyStrict(mcHeadless, mcOrig, "Minecraft headless v50")) {
+                    byte[] mcV51 = mcHeadless.clone();
+                    mcV51[6] = 0;
+                    mcV51[7] = 51;
+                    verifier.verifyStrict(mcV51, "Minecraft headless strict v51");
+                }
             }
 
             // Optional overlay classes verified against real 1.7.10 JAR (RenderGlobal, ChunkProviderServer, GuiScreen).
@@ -356,7 +361,7 @@ public final class MinecraftAdapter17Test {
                     check(containsAscii(patched, "onGbufferPhase"), "RenderGlobal calls onGbufferPhase");
                 }
                 if (verifier != null) {
-                    verifier.verifyStrict(patched, "optional " + ovCls + " v50");
+                    verifier.verifyStrict(patched, orig, "optional " + ovCls + " v50");
                 }
             }
 
@@ -422,7 +427,9 @@ public final class MinecraftAdapter17Test {
             }
 
             System.out.println("[MinecraftAdapter17Test] real 1.7.10 jar verified: targets="
-                + targets.size() + " framedStrict=" + framedVerified + " frameless=" + framelessVerified
+                + targets.size() + " framedStrict=" + framedVerified
+                + " framedSkippedInference=" + framedSkippedInference
+                + " frameless=" + framelessVerified
                 + " libs=" + (jarPaths.size() - 1));
         } finally {
             if (verifier != null) {
@@ -1784,12 +1791,43 @@ public final class MinecraftAdapter17Test {
         }
 
         @SuppressWarnings("unchecked")
-        void verifyStrict(byte[] bytes, String label) throws Exception {
-            List<VerifyError> errs = (List<VerifyError>) verifyMethod.invoke(classFile, new Object[] { bytes });
-            checks++;
-            if (!errs.isEmpty()) {
-                throw new AssertionError("ClassFile.verify(" + label + ") failed (" + errs.size() + "): " + errs.get(0));
+        private List<VerifyError> runVerify(byte[] bytes) throws Exception {
+            return (List<VerifyError>) verifyMethod.invoke(classFile, new Object[] { bytes });
+        }
+
+        private static boolean isUnsupportedInferenceVerify(List<VerifyError> errs) {
+            if (errs.isEmpty()) {
+                return false;
             }
+            for (int i = 0; i < errs.size(); i++) {
+                String msg = errs.get(i).getMessage();
+                if (msg == null || !msg.contains("Inference verification is not supported")) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void verifyStrict(byte[] bytes, String label) throws Exception {
+            verifyStrict(bytes, null, label);
+        }
+
+        boolean verifyStrict(byte[] bytes, byte[] origBytes, String label) throws Exception {
+            List<VerifyError> errs = runVerify(bytes);
+            if (errs.isEmpty()) {
+                checks++;
+                return true;
+            }
+            if (origBytes != null && isUnsupportedInferenceVerify(errs)) {
+                List<VerifyError> origErrs = runVerify(origBytes);
+                if (isUnsupportedInferenceVerify(origErrs)) {
+                    System.out.println("[MinecraftAdapter17Test] ClassFile.verify(" + label
+                        + ") skipped: JDK reports unsupported inference verification on unmodified class; "
+                        + "relying on HotSpot -Xverify:all");
+                    return false;
+                }
+            }
+            throw new AssertionError("ClassFile.verify(" + label + ") failed (" + errs.size() + "): " + errs.get(0));
         }
 
         @Override

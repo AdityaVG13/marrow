@@ -1,7 +1,7 @@
 namespace cli
 
 // Subcommand:
-//   marrow arena-init --version <1.7.10|1.21.1|26.1.2> --game-dir <dir> [--seed <N|0xHEX>] [--name <world>] [--day-time <T>] [--write-options] [--json]
+//   marrow arena-init --version <1.7.10|1.21.1|26.1.2> --game-dir <dir> [--seed <N|0xHEX>] [--name <world>] [--day-time <T>] [--write-options] [--overwrite|--force] [--json]
 
 /// Default world folder name and `Data.LevelName` for `marrow arena-init`.
 pub const DEFAULT_ARENA_WORLD_NAME: str = "marrow_arena"
@@ -25,6 +25,8 @@ pub struct ArenaInitOptions {
     pub day_time: i64
     /// Overwrite `<game-dir>/options.txt` even if it already exists.
     pub write_options: bool
+    /// Overwrite an existing world inside `<game-dir>/saves/<name>` when true.
+    pub overwrite: bool
     /// Emit deterministic machine-readable JSON output.
     pub as_json: bool
     /// True when `-h` or `--help` was requested.
@@ -155,6 +157,7 @@ pub fn parse_arena_init_args(args: Vec<str>) -> Result<ArenaInitOptions, str> {
     let seed: i64 = launcher.DEFAULT_ARENA_SEED
     let day_time: i64 = launcher.DEFAULT_ARENA_DAY_TIME
     let write_options: bool = false
+    let overwrite: bool = false
     let as_json: bool = false
 
     let i: u64 = 1u64
@@ -168,11 +171,14 @@ pub fn parse_arena_init_args(args: Vec<str>) -> Result<ArenaInitOptions, str> {
                 seed: launcher.DEFAULT_ARENA_SEED,
                 day_time: launcher.DEFAULT_ARENA_DAY_TIME,
                 write_options: false,
+                overwrite: false,
                 as_json: false,
                 show_help: true,
             })
         } else if a == "--write-options" {
             write_options = true
+        } else if a == "--force" || a == "--overwrite" {
+            overwrite = true
         } else if a == "--json" {
             as_json = true
         } else if a == "--version" {
@@ -247,6 +253,7 @@ pub fn parse_arena_init_args(args: Vec<str>) -> Result<ArenaInitOptions, str> {
         seed: seed,
         day_time: day_time,
         write_options: write_options,
+        overwrite: overwrite,
         as_json: as_json,
         show_help: false,
     })
@@ -328,8 +335,70 @@ priv fn arena_print_usage() needs { std.sys.Stdio } {
     out_line("  --name <world>             world folder name and LevelName (default: marrow_arena)")
     out_line("  --day-time <T>             initial time of day in ticks (default: 6000)")
     out_line("  --write-options            overwrite existing <game-dir>/options.txt with silent defaults")
+    out_line("  --force, --overwrite       replace an existing world folder (default: refuse)")
     out_line("  --json                     emit deterministic JSON output")
     out_line("  -h, --help                 show this help message")
+}
+
+priv fn arena_collect_existing_rel_paths(world_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    if !fs_is_dir(world_dir) {
+        return out
+    }
+    let markers: [str; 3] = ["level.dat", "level.dat_old", "session.lock"]
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        if fs_exists(pjoin(world_dir, markers[mi])) {
+            out.push(markers[mi].clone())
+        }
+        mi += 1u64
+    }
+    let split_dir: str = pjoin(pjoin(world_dir, "data"), "minecraft")
+    if fs_is_dir(split_dir) {
+        let names: Vec<str> = fs_list_sorted_names(split_dir)
+        let ni: u64 = 0u64
+        while ni < names.len() {
+            if names[ni].ends_with(".dat") {
+                out.push("data/minecraft/${names[ni]}")
+            }
+            ni += 1u64
+        }
+    }
+    out
+}
+
+priv fn arena_plan_world_for_dir(
+    cfg: launcher.ArenaConfig,
+    world_dir: str,
+    overwrite: bool,
+) -> launcher.ArenaWritePlan needs { std.sys.Fs } {
+    let existing: Vec<str> = arena_collect_existing_rel_paths(world_dir)
+    launcher.plan_arena_world_files(cfg, existing.view_of(), overwrite)
+}
+
+priv fn arena_write_planned_world(
+    plan: launcher.ArenaWritePlan,
+    world_dir: str,
+    dry_run: bool,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if !dry_run && !fs_mkdir_all(world_dir) {
+        return .Err("failed to create world directory '${world_dir}'")
+    }
+    let written_paths: Vec<str> = Vec.with_capacity<str>(plan.files.len())
+    let i: u64 = 0u64
+    while i < plan.files.len() {
+        let rel: str = plan.files[i].rel_path.clone()
+        if !is_safe_rel_path(rel) {
+            return .Err("unsafe generated arena file path '${rel}'")
+        }
+        let dest: str = pjoin(world_dir, rel)
+        if !dry_run && !fs_write_bytes(dest, plan.files[i].bytes.view_of()) {
+            return .Err("failed to write arena file '${dest}'")
+        }
+        written_paths.push(move dest)
+        i += 1u64
+    }
+    .Ok(move written_paths)
 }
 
 priv fn cmd_arena_init(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
@@ -346,29 +415,19 @@ priv fn cmd_arena_init(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs }
     }
 
     let cfg: launcher.ArenaConfig = build_arena_config(opts)
-    let files: Vec<launcher.ArenaFile> = launcher.build_arena_world_files_with_rules(cfg, launcher.ArenaRuleOptions.none())
     let saves_dir: str = pjoin(opts.game_dir, "saves")
     let world_dir: str = pjoin(saves_dir, opts.name)
-    if !fs_mkdir_all(world_dir) {
-        err_line("error: failed to create world directory '${world_dir}'")
+    let plan: launcher.ArenaWritePlan = arena_plan_world_for_dir(cfg, world_dir, opts.overwrite)
+    if plan.skipped {
+        err_line("error: refusing to overwrite existing world in '${world_dir}' (pass --overwrite or --force to replace)")
         return 1u8
     }
-
-    let written_paths: Vec<str> = Vec.with_capacity<str>(files.len())
-    let i: u64 = 0u64
-    while i < files.len() {
-        let rel: str = files[i].rel_path.clone()
-        if !is_safe_rel_path(rel) {
-            err_line("error: unsafe generated arena file path '${rel}'")
+    let written_paths: Vec<str> = match arena_write_planned_world(plan, world_dir, false) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
             return 1u8
-        }
-        let dest: str = pjoin(world_dir, rel)
-        if !fs_write_bytes(dest, files[i].bytes.view_of()) {
-            err_line("error: failed to write arena file '${dest}'")
-            return 1u8
-        }
-        written_paths.push(move dest)
-        i += 1u64
+        },
     }
 
     let opts_path: str = pjoin(opts.game_dir, "options.txt")
@@ -480,4 +539,62 @@ test "cli_arena_init_1_7_10_support" {
 
     assert parse_arena_init_args(["arena-init", "--version", "1.6.4", "--game-dir", "tmp/gd"]) is .Err
     assert parse_arena_init_args(["arena-init", "--version", "1.99.0", "--game-dir", "tmp/gd"]) is .Err
+}
+
+test "cmd_arena_overwrite_guard" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
+    match parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd"]) {
+        .Ok { value } => assert !value.overwrite,
+        .Err { .. } => assert false,
+    }
+    match parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--overwrite"]) {
+        .Ok { value } => assert value.overwrite,
+        .Err { .. } => assert false,
+    }
+    match parse_arena_init_args(["arena-init", "--version", "26.1.2", "--game-dir", "tmp/gd", "--force"]) {
+        .Ok { value } => assert value.overwrite,
+        .Err { .. } => assert false,
+    }
+
+    let base: str = temp_stage_dir("arena-guard", std.sys.Clock.now())
+    fs_remove_tree_quiet(base)
+    let cleanup: str = base.clone()
+    defer fs_remove_tree_quiet(cleanup)
+
+    let out_buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_buf)
+    let err_buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_buf)
+    provide { InstallCaptureStdio(out_buf, err_buf) } {
+        let gd: str = pjoin(base, "gd")
+        assert cmd_arena_init(["arena-init", "--version", "26.1.2", "--game-dir", gd.clone(), "--name", "w1"]) == 0u8
+        let lvl: str = pjoin(pjoin(pjoin(gd, "saves"), "w1"), "level.dat")
+        assert fs_write_text(lvl, "SENTINEL")
+
+        // Existing level.dat is refused without --overwrite/--force.
+        let _ = install_capture_take(err_buf)
+        assert cmd_arena_init(["arena-init", "--version", "26.1.2", "--game-dir", gd.clone(), "--name", "w1"]) == 1u8
+        assert install_capture_take(err_buf).contains("refusing to overwrite")
+        assert (fs_read_text(lvl) ?? "") == "SENTINEL"
+
+        // --overwrite replaces level.dat with gzip NBT bytes.
+        assert cmd_arena_init(["arena-init", "--version", "26.1.2", "--game-dir", gd.clone(), "--name", "w1", "--overwrite"]) == 0u8
+        let raw_lvl: Vec<u8> = fs_read_bytes(lvl) ?? Vec.new<u8>()
+        assert raw_lvl.len() > 2u64 && raw_lvl[0u64] == 0x1Fu8 && raw_lvl[1u64] == 0x8Bu8
+
+        // session.lock alone blocks overwrite until --force.
+        let w2: str = pjoin(pjoin(gd, "saves"), "w2")
+        assert fs_write_text(pjoin(w2, "session.lock"), "LOCK")
+        assert cmd_arena_init(["arena-init", "--version", "1.21.1", "--game-dir", gd.clone(), "--name", "w2"]) == 1u8
+        assert cmd_arena_init(["arena-init", "--version", "1.21.1", "--game-dir", gd.clone(), "--name", "w2", "--force"]) == 0u8
+
+        // Split data/minecraft/game_rules.dat alone blocks 26.1.2 overwrite until --overwrite.
+        let w3: str = pjoin(pjoin(gd, "saves"), "w3")
+        assert fs_write_text(pjoin(w3, "data/minecraft/game_rules.dat"), "RULES")
+        assert cmd_arena_init(["arena-init", "--version", "26.1.2", "--game-dir", gd.clone(), "--name", "w3"]) == 1u8
+        assert cmd_arena_init(["arena-init", "--version", "26.1.2", "--game-dir", gd.clone(), "--name", "w3", "--overwrite"]) == 0u8
+    }
+    }
 }

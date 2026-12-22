@@ -4,7 +4,7 @@ const CAPTURE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood libraries, `SimHostV2` tests, `marrow fuse --compile` (single mod or parent mods folder, out-of-tree via `marrow sdk install` / `--sdk` / `MARROW_SDK`, emitting `pack.clot` + `marrow.lock` v2 with `blake3_hex`), standalone `1.7.10` live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), standalone `1.21.1` / `26.1.2` block and item proxy, and loopback agent server (including `/record/*`) work today. Full live `marrow.World` host mirroring continues expanding. Across the docs, **22/60** media files were recaptured live on standalone `26.1.2` (`Mojangles`), while **38/60** await remaining live runtime primitives. For the SDK v2 0-arg hook walkthrough, see [Your first mod](/docs/first-mod).",
+  text: "The Blood libraries, `SimHostV2` tests, `marrow fuse --compile` (defaults to `--release`, auto-harvests `MCNT`, supports `--assets-from` and `--merge-clot`, single mod or parent mods folder, out-of-tree via `marrow sdk install` / `--sdk` / `MARROW_SDK`, emitting `pack.clot` + `marrow.lock` v2 with `blake3_hex`), standalone `1.7.10` live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), standalone `1.21.1` / `26.1.2` block and item proxy, and loopback agent server (including `/record/*`) work today. Full live `marrow.World` host mirroring continues expanding. Across the docs, **22/60** media files were recaptured live on standalone `26.1.2` (`Mojangles`), while **38/60** await remaining live runtime primitives. For the SDK v2 0-arg hook walkthrough, see [Your first mod](/docs/first-mod).",
 };
 
 export const BUILD_GUIDES: DocPage[] = [
@@ -109,7 +109,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
       { type: "h2", id: "bundle", text: "3. Bundle into pack.clot" },
       {
         type: "p",
-        text: "Run your tests, then fuse and compile `ember` (or a parent `mods/` folder) into `pack.clot` (for out-of-tree mods, run `marrow sdk install` once or pass `--sdk <dir>` / `MARROW_SDK`). `marrow fuse --compile` packs `assets/` into slot 4 (`SECT_ASSET_VFS`), embeds `MMAP` and `BWIN`/`BMAC`/`BLNX` (`BMOD` alias) in slot 5, embeds `MCPT` in slot 6, and writes `marrow.lock` v2 with `blake3_hex`. Slot 10 (`SECT_CONTENT_DEFS`, `MCNT`) supports 16 fixed-stride tables plus trailing `MSH2` multi-box voxel shapes (outline, collision, raycast channels) and the `MBSP` `TBL_STATE_PROP` index pool via `content.ContentPackBuilder`.",
+        text: "Run your tests, then fuse and compile `ember` (or a parent `mods/` folder) into `pack.clot` (for out-of-tree mods, run `marrow sdk install` once or pass `--sdk <dir>` / `MARROW_SDK`). `marrow fuse --compile` defaults to `--release`, auto-harvests `MCNT` into slot 10, supports `--assets-from` and `--merge-clot`, packs `assets/` into slot 4 (`SECT_ASSET_VFS`), embeds `MMAP` and `BWIN`/`BMAC`/`BLNX` (`BMOD` alias) in slot 5, embeds `MCPT` in slot 6, and writes `marrow.lock` v2 with `blake3_hex`. Slot 10 (`SECT_CONTENT_DEFS`, `MCNT`) supports 16 fixed-stride tables plus trailing `MSH2` multi-box voxel shapes (outline, collision, raycast channels) and the `MBSP` `TBL_STATE_PROP` index pool via `content.ContentPackBuilder`.",
       },
       {
         type: "code",
@@ -721,7 +721,7 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
         type: "callout",
         tone: "info",
         title: "Keep in-game UI native to Minecraft",
-        text: "In-game UI stays snapped to the pixel grid (`GL_NEAREST`). Use 9-slice beveled panels (`#C6C6C6` light stone or `#2B2D32` dark slate), recessed inset wells for slots and lists, sharp beveled buttons, and a pixel font with a hard 1px shadow. Avoid rounded web cards and pill switches.",
+        text: "In-game UI stays snapped to the pixel grid (`GL_NEAREST`). Use 9-slice beveled panels (`#C6C6C6` light stone or `#2B2D32` dark slate), recessed inset wells for slots and lists, sharp beveled buttons, and a hard 1px drop shadow on dark panels. Text renders directly from Minecraft's own `ascii.png`, `nonlatin_european.png`, and `default.json` loaded from the active `ResourceManager` or running JAR (zero fake embedded fallback font). Avoid rounded web cards and pill switches.",
       },
       { type: "h2", id: "kits", text: "1. Choose a kit style" },
       {

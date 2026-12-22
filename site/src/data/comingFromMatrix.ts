@@ -171,7 +171,7 @@ export const COMING_FROM_ECOSYSTEMS: readonly ComingFromEcosystem[] = [
     marrowEquivalent: "mods/vessel (10 modules), bloodstream (30 presets), glsl",
     mcEras: "1.21.1 · 26.1.2",
     readMinutes: 6,
-    status: "Presets live · GLSL WIP",
+    status: "Presets + BSL comp.",
   },
   {
     slug: "coming-from-geckolib",
@@ -433,8 +433,8 @@ export const ROSETTA_CONCEPTS: readonly RosettaConcept[] = [
   {
     from: "IRecipeTransferHandler",
     ecosystem: "JEI",
-    to: "jei.RecipeTransferReq (JRQ1)",
-    pkg: "jei",
+    to: "net.JeiTransferC2sV2 / JeiTransferResultS2c",
+    pkg: "net / jei",
     slug: "coming-from-jei",
   },
   {

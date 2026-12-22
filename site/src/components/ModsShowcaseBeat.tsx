@@ -8,7 +8,7 @@ const OTHER_PORTS = [
     name: "JEI",
     pkg: "jei",
     license: "MIT",
-    desc: "Item index, recipe and use lookup across 43 data-driven categories, and transfer.",
+    desc: "Item index, recipe and use lookup across 58 data-driven categories, and transfer.",
   },
   {
     name: "Refined Storage 2",

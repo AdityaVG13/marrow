@@ -302,14 +302,14 @@ export function AgentTreeBeat() {
             <div className="bench-size-grid" style={{ marginTop: 0 }}>
               <div className="bench-mini-row">
                 <span className="bench-mini-meta">Mean absolute error</span>
-                <span className="is-strong mono tnum" style={{ fontSize: 14 }}>
+                <span className="mono tnum" style={{ fontSize: 14, color: "var(--fg)", fontWeight: 500 }}>
                   MAE {SHOWCASE_DIFF_RECEIPT.maePct.toFixed(5)}%
                 </span>
                 <span className="bench-mini-meta">Same-theme CI gate {SHOWCASE_DIFF_RECEIPT.thresholdPct}%</span>
               </div>
               <div className="bench-mini-row">
                 <span className="bench-mini-meta">Changed pixels</span>
-                <span className="is-strong mono tnum" style={{ fontSize: 14 }}>
+                <span className="mono tnum" style={{ fontSize: 14, color: "var(--fg)", fontWeight: 500 }}>
                   {SHOWCASE_DIFF_RECEIPT.changedPixels.toLocaleString("en-US")} /{" "}
                   {SHOWCASE_DIFF_RECEIPT.totalPixels.toLocaleString("en-US")} px
                 </span>
@@ -317,14 +317,14 @@ export function AgentTreeBeat() {
               </div>
               <div className="bench-mini-row">
                 <span className="bench-mini-meta">RMSE / max channel delta</span>
-                <span className="is-strong mono tnum" style={{ fontSize: 14 }}>
+                <span className="mono tnum" style={{ fontSize: 14, color: "var(--fg)", fontWeight: 500 }}>
                   {SHOWCASE_DIFF_RECEIPT.rmse.toFixed(2)} · {SHOWCASE_DIFF_RECEIPT.maxChannelDelta}
                 </span>
                 <span className="bench-mini-meta">Dark vs light showcase frame</span>
               </div>
               <div className="bench-mini-row">
                 <span className="bench-mini-meta">Silent headless runner</span>
-                <span className="is-strong mono" style={{ fontSize: 13 }}>
+                <span className="mono" style={{ fontSize: 13, color: "var(--fg)", fontWeight: 500 }}>
                   marrow diff-png
                 </span>
                 <span className="bench-mini-meta">ALSOFT_DRIVERS=null</span>
