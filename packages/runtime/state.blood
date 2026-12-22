@@ -372,6 +372,9 @@ pub struct HostBridge {
     pub cached_clot_gens: [u64; 16]
     /// Additional cached `SECT_CONTENT_DEFS` payloads from later mounted slots in slot order.
     pub extra_content_packs: Vec<Vec<u8>>
+    /// Cached canonical block `id_hash` values indexed by merged `def_id`, matching
+    /// `QUERY_CLOT_SECTION(SECT_CONTENT_DEFS)` whenever mounted `.clot` slots change.
+    pub block_hash_by_def_id: Vec<u64>
     /// Raw off-heap `HostFrame` address when attached (`0` when running offline).
     pub frame_addr: u64
     /// `true` when using the explicit offline `b.sim` fallback (`frame_addr == 0` or legacy headless tests).
@@ -649,7 +652,7 @@ pub struct BuiltinMods {
     pub siphon: siphon.SiphonState
     /// Slot 5: Opt-in Ember tutorial and showcase mod.
     pub ember: ember.EmberState
-    /// `true` once `ember.on_init` has executed during the current runtime session.
+    /// `true` once `ember.legacy_on_init` has executed during the current runtime session.
     pub ember_inited: bool
     /// Slot 6: Opt-in UI kit showcase mod state.
     pub showcase: showcase.ShowcaseState
@@ -822,6 +825,7 @@ pub fn HostBridge.new() -> HostBridge {
         cached_clot_lens: [0u64; 16],
         cached_clot_gens: [0u64; 16],
         extra_content_packs: Vec.new<Vec<u8>>(),
+        block_hash_by_def_id: Vec.new<u64>(),
         frame_addr: 0u64,
         is_headless_sim: true,
         ring_routes: ring_routes_empty(),
@@ -2184,8 +2188,10 @@ pub fn raw_packet_push(half_addr: u64, chan_hash: u64, sender: u32, payload: [u8
 ///
 /// Uses the wrapped byte-offset convention in `[0, wire.PACKET_RING_DATA_BYTES)`
 /// (`[0, data_bytes)`) shared with `raw_packet_push`, `raw_cmd_push`, and
-/// `host/NativeRuntime.java`. Skips `wire.PACKET_WRAP_LEN` sentinel headers by resetting the
-/// scan offset to `0` (up to 4 iterations per call).
+/// `host/NativeRuntime.java`. Skips both implicit `< wire.PACKET_HEADER_BYTES` tail gaps
+/// (when `raw_packet_push` cannot fit a 16-byte wrap header) and explicit
+/// `wire.PACKET_WRAP_LEN` sentinel headers by resetting the scan offset to `0`
+/// (up to 4 iterations per call).
 ///
 /// Head-of-line: checks only the head packet and never scans past unrelated channels. If the
 /// head packet belongs to a different channel, returns `.None` without advancing
@@ -2201,9 +2207,16 @@ pub fn raw_packet_pop_channel(
     }
     let r: u64 = raw_read_u64(half_addr + wire.RING_READ_OFF)
     let w: u64 = raw_read_u64(half_addr + wire.RING_WRITE_OFF)
+    if r >= wire.PACKET_RING_DATA_BYTES || w >= wire.PACKET_RING_DATA_BYTES {
+        return .None
+    }
     let guard: u32 = 0u32
-    while r != w && r + wire.PACKET_HEADER_BYTES <= wire.PACKET_RING_DATA_BYTES && guard < 4u32 {
+    while r != w && guard < 4u32 {
         guard += 1u32
+        if r + wire.PACKET_HEADER_BYTES > wire.PACKET_RING_DATA_BYTES {
+            r = 0u64
+            continue
+        }
         let base: u64 = half_addr + wire.RING_DATA_OFF + r
         let hdr: [u8; 16] = [0u8; 16]
         sys.SysC.msys_mem_copy(base, mut hdr)
@@ -2568,10 +2581,94 @@ priv fn clot_section_bounds_mmap(
     clot_section_bounds_from_hdr(hdr, clot_len, sect_idx)
 }
 
-/// Synchronizes `b.sim.content_pack` and `b.extra_content_packs` with mounted `.clot`
-/// `SECT_CONTENT_DEFS` sections across slots `0..15` whenever any slot mapping or
-/// `msys_mmap_gen` generation changes. Uses generation-checked `msys_mmap_copy` for
-/// active mmap-backed slots (`gen != 0`). The first slot containing `SECT_CONTENT_DEFS`
+priv fn rt_collect_merged_block_hashes_from(raw: [u8], mut out: Vec<u64>) {
+    if raw.len() == 0u64 {
+        return
+    }
+    if content.ContentPackView.open(raw) is .Ok { value } {
+        let bn: u32 = value.count(content.TBL_BLOCK)
+        let bi: u32 = 0u32
+        while bi < bn {
+            if content.block_at(raw, bi) is .Some(d) {
+                if split_content_id(value.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
+                    out.push(content.id_hash(ns, path))
+                }
+            }
+            bi += 1u32
+        }
+    }
+}
+
+priv fn rt_collect_single_pack_block_hashes(raw: [u8]) -> Vec<u64> {
+    let bn: u32 = content.count_of(raw, content.TBL_BLOCK)
+    let out: Vec<u64> = Vec.with_capacity<u64>(bn.to_u64())
+    let bi: u32 = 0u32
+    while bi < bn {
+        let h: u64 = match content.block_at(raw, bi) {
+            .Some(d) => d.id_hash,
+            .None => 0u64,
+        }
+        out.push(h)
+        bi += 1u32
+    }
+    out
+}
+
+priv fn rt_collect_block_hashes(primary: [u8], extras: [Vec<u8>]) -> Vec<u64> {
+    let valid_count: u32 = 0u32
+    let only_idx: u64 = 0u64
+    if primary.len() > 0u64 && (content.ContentPackView.open(primary) is .Ok { .. }) {
+        valid_count += 1u32
+        only_idx = 0u64
+    }
+    let ei: u64 = 0u64
+    while ei < extras.len() {
+        let eraw: [u8] = extras[ei].view_of()
+        if eraw.len() > 0u64 && (content.ContentPackView.open(eraw) is .Ok { .. }) {
+            valid_count += 1u32
+            only_idx = ei + 1u64
+        }
+        ei += 1u64
+    }
+    if valid_count == 0u32 {
+        return Vec.new<u64>()
+    }
+    if valid_count == 1u32 {
+        if only_idx == 0u64 {
+            return rt_collect_single_pack_block_hashes(primary)
+        }
+        return rt_collect_single_pack_block_hashes(extras[only_idx - 1u64].view_of())
+    }
+    let raw_hashes: Vec<u64> = Vec.new<u64>()
+    rt_collect_merged_block_hashes_from(primary, mut raw_hashes)
+    let mi: u64 = 0u64
+    while mi < extras.len() {
+        rt_collect_merged_block_hashes_from(extras[mi].view_of(), mut raw_hashes)
+        mi += 1u64
+    }
+    if raw_hashes.len() <= 1u64 {
+        return raw_hashes
+    }
+    std.slice.sort<u64>(mut raw_hashes.view_of_mut())
+    let out: Vec<u64> = Vec.with_capacity<u64>(raw_hashes.len())
+    let prev: u64 = raw_hashes[0u64]
+    out.push(prev)
+    let hi: u64 = 1u64
+    while hi < raw_hashes.len() {
+        let cur: u64 = raw_hashes[hi]
+        if cur != prev {
+            out.push(cur)
+            prev = cur
+        }
+        hi += 1u64
+    }
+    out
+}
+
+/// Synchronizes `b.sim.content_pack`, `b.extra_content_packs`, and `b.block_hash_by_def_id`
+/// with mounted `.clot` `SECT_CONTENT_DEFS` sections across slots `0..15` whenever any slot
+/// mapping or `msys_mmap_gen` generation changes. Uses generation-checked `msys_mmap_copy`
+/// for active mmap-backed slots (`gen != 0`). The first slot containing `SECT_CONTENT_DEFS`
 /// fills `b.sim.content_pack`; later slots append to `b.extra_content_packs` in slot order.
 pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
     let same: bool = true
@@ -2596,6 +2693,7 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
     b.cached_clot_len = b.clot_len
     b.sim.content_pack = Vec.new<u8>()
     b.extra_content_packs.clear()
+    b.block_hash_by_def_id.clear()
     let have_primary: bool = false
     let si: u64 = 0u64
     while si < MAX_MMAP_SLOTS.to_u64() {
@@ -2635,6 +2733,7 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
         }
         si += 1u64
     }
+    b.block_hash_by_def_id = rt_collect_block_hashes(b.sim.content_pack.view_of(), b.extra_content_packs.view_of())
 }
 
 /// Binary-searches a mapped `.clot` `SECT_LOCALIZATION` (`MLOC` v1) section for `key_hash`

@@ -1248,11 +1248,64 @@ priv fn rt_unpack_pos64(pos64: u64) -> (i32, i32, i32) {
     (x, y, z)
 }
 
+priv fn rt_resolve_block_hash(
+    clot_addrs: [u64; 16],
+    clot_lens: [u64; 16],
+    clot_gens: [u64; 16],
+    def_id: u32,
+) -> u64 needs { sys.SysC, RtC } {
+    // WorldEventGate.packStatePayload reserves defId == 0 for vanilla blocks.
+    // Never resolve 0 to sorted index 0 of the MCNT block table.
+    if def_id == 0u32 {
+        return 0u64
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return 0u64
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    if b.sim.canonical_hashes.lookup(rtw_def_hash_key(content.TBL_BLOCK.to_u8(), def_id)) is .Some(h) {
+        if h != 0u64 {
+            return h
+        }
+    }
+    b.clot_addrs = clot_addrs
+    b.clot_lens = clot_lens
+    b.clot_gens = clot_gens
+    sync_bridge_content_pack(mut b)
+    let idx: u64 = def_id.to_u64()
+    if idx < b.block_hash_by_def_id.len() {
+        return b.block_hash_by_def_id[idx]
+    }
+    if b.block_hash_by_def_id.len() == 0u64
+        && (b.sim.content_pack.len() > 0u64 || b.extra_content_packs.len() > 0u64)
+    {
+        if b.extra_content_packs.len() == 0u64 {
+            return match content.block_at(b.sim.content_pack.view_of(), def_id) {
+                .Some(d) => d.id_hash,
+                .None => 0u64,
+            }
+        }
+        let hashes: Vec<u64> = rt_collect_block_hashes(
+            b.sim.content_pack.view_of(),
+            b.extra_content_packs.view_of(),
+        )
+        if idx < hashes.len() {
+            return hashes[idx]
+        }
+    }
+    0u64
+}
+
 priv fn rt_decode_server_event(
     ev: wire.EventRecord,
     frame_bytes: [u8],
     player_entity: u64,
-) -> (u64, marrow.EventContext) {
+    clot_addrs: [u64; 16],
+    clot_lens: [u64; 16],
+    clot_gens: [u64; 16],
+) -> (u64, marrow.EventContext) needs { sys.SysC, RtC } {
     let ctx: marrow.EventContext = marrow.event_context_empty()
     let ent: u64 = if player_entity != 0u64 {
         player_entity
@@ -1285,8 +1338,12 @@ priv fn rt_decode_server_event(
         ctx.z = z
         ctx.cx = x >> 4i32
         ctx.cz = z >> 4i32
+        // EventRecord.c packs defId:20 | stateMeta:12 (no inline 64-bit block_hash).
+        // WorldEventGate.packStatePayload emits 0 for vanilla blocks (and currently
+        // collides with sorted MCNT index 0 because Java adapters start defId at 0).
         ctx.block_state_id = ev.c & 0x000F_FFFFu32
         ctx.meta_id = (ev.c >> 20u32) & 0x0FFFu32
+        ctx.block_hash = rt_resolve_block_hash(clot_addrs, clot_lens, clot_gens, ctx.block_state_id)
         return (hook_bit, ctx)
     }
     if ev.kind == wire.EV_CHUNK_LOAD || ev.kind == wire.EV_CHUNK_UNLOAD {
@@ -1319,6 +1376,7 @@ priv fn rt_decode_server_event(
         ctx.cx = x >> 4i32
         ctx.cz = z >> 4i32
         ctx.block_state_id = (ev.c >> 8u32) & 0x00FF_FFFFu32
+        ctx.block_hash = rt_resolve_block_hash(clot_addrs, clot_lens, clot_gens, ctx.block_state_id)
         return (0u64, ctx)
     }
     if ev.kind == wire.EV_INVENTORY_DELTA {
@@ -1462,68 +1520,7 @@ priv fn rt_refresh_inv_on_delta(mut core: RuntimeCore) needs { sys.SysC, RtC } {
     }
 }
 
-priv fn rt_bloodstream_gbuffer_fbo(rt: bloodstream.PassGraphRuntime) -> u32 {
-    if !rt.ready {
-        return 0u32
-    }
-    let first_gb: u32 = 0u32
-    let i: u64 = 0u64
-    while i < rt.passes.len() {
-        let fbo: u32 = rt.passes[i].fbo
-        if fbo != 0u32 {
-            let stg: str = rt.passes[i].stage
-            if stg == "gbuffers_terrain" {
-                return fbo
-            }
-            if stg == "gbuffers_basic" && first_gb == 0u32 {
-                first_gb = fbo
-            } else if stg.starts_with("gbuffers") && first_gb == 0u32 {
-                first_gb = fbo
-            }
-        }
-        i += 1u64
-    }
-    if first_gb != 0u32 {
-        first_gb
-    } else {
-        rt.pool.colortex0_fbo
-    }
-}
 
-priv fn rt_bloodstream_shader_handles(bs: bloodstream.BloodstreamState) -> (bool, u32, u32, u32, u32) {
-    if bs.active_zip_pack.is_none() || !bs.pass_rt.ready {
-        return (false, 0u32, 0u32, 0u32, 0u32)
-    }
-    let sres: u32 = if bs.pass_rt.pool.shadow_res > 0u32 {
-        bs.pass_rt.pool.shadow_res
-    } else if bs.pass_rt.alloc_plan.shadow_res > 0u32 {
-        bs.pass_rt.alloc_plan.shadow_res
-    } else if bs.active_zip_pack is .Some(zi)
-        && zi.to_u64() < bs.zip_packs.len()
-        && bs.zip_packs[zi.to_u64()].shadow_map_resolution > 0i32
-    {
-        bs.zip_packs[zi.to_u64()].shadow_map_resolution.to_u32()
-    } else {
-        0u32
-    }
-    let gbuf_fbo: u32 = rt_bloodstream_gbuffer_fbo(bs.pass_rt)
-    let shadow_fbo: u32 = if bs.pass_rt.pool.shadow_fbo != 0u32 {
-        bs.pass_rt.pool.shadow_fbo
-    } else {
-        let found: u32 = 0u32
-        let si: u64 = 0u64
-        while si < bs.pass_rt.passes.len() {
-            if bs.pass_rt.passes[si].stage == "shadow" && bs.pass_rt.passes[si].fbo != 0u32 {
-                found = bs.pass_rt.passes[si].fbo
-                break
-            }
-            si += 1u64
-        }
-        found
-    }
-    let depthtex1: u32 = bs.pass_rt.pool.depthtex[1]
-    (true, sres, gbuf_fbo, shadow_fbo, depthtex1)
-}
 
 priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
     let out: [u8; 124] = bloodstream.bs_export_shader_state_wire(bs)
@@ -1574,17 +1571,30 @@ priv fn rt_publish_shader_frame_handles(
     if frame_addr == 0u64 {
         return
     }
-    let (enabled, _sres, gbuf_fbo, shadow_fbo, depthtex1): (bool, u32, u32, u32, u32) =
-        rt_bloodstream_shader_handles(bs)
-    if enabled {
-        raw_write_u32(frame_addr + wire.HF_GBUFFER_FBO, gbuf_fbo)
-        raw_write_u32(frame_addr + wire.HF_SHADOW_FBO, shadow_fbo)
-        raw_write_u32(frame_addr + wire.HF_DEPTHTEX1, depthtex1)
-        rt_gl_aux_set_shader_frame_published(true)
-    } else if rt_gl_aux_was_shader_frame_published() {
-        raw_write_u32(frame_addr + wire.HF_GBUFFER_FBO, 0u32)
-        raw_write_u32(frame_addr + wire.HF_SHADOW_FBO, 0u32)
-        raw_write_u32(frame_addr + wire.HF_DEPTHTEX1, 0u32)
+    if bs.active_zip_pack.is_some()
+        && bs.pass_rt.ready
+        && bs.pass_rt.gbuffers_enabled
+        && bs.pass_rt.gbuffer_ready
+    {
+        let wire_buf: [u8; 124] = rt_encode_shader_state(bs)
+        if wire_buf[wire.SHADER_STATE_OFF_ENABLED] != 0u8 {
+            let gb_i: i32 = wire.get_i32_le(wire_buf, wire.SHADER_STATE_OFF_GBUFFER_FBO)
+            let sh_i: i32 = wire.get_i32_le(wire_buf, wire.SHADER_STATE_OFF_SHADOW_FBO)
+            let d1_i: i32 = wire.get_i32_le(wire_buf, wire.SHADER_STATE_OFF_DEPTHTEX1)
+            let gbuf_fbo: u32 = if gb_i > 0i32 { gb_i.to_u32() } else { 0u32 }
+            let shadow_fbo: u32 = if sh_i > 0i32 { sh_i.to_u32() } else { 0u32 }
+            let depthtex1: u32 = if d1_i > 0i32 { d1_i.to_u32() } else { 0u32 }
+            raw_write_u32(frame_addr + wire.HF_GBUFFER_FBO, gbuf_fbo)
+            raw_write_u32(frame_addr + wire.HF_SHADOW_FBO, shadow_fbo)
+            raw_write_u32(frame_addr + wire.HF_DEPTHTEX1, depthtex1)
+            rt_gl_aux_set_shader_frame_published(true)
+            return
+        }
+    }
+    raw_write_u32(frame_addr + wire.HF_GBUFFER_FBO, 0u32)
+    raw_write_u32(frame_addr + wire.HF_SHADOW_FBO, 0u32)
+    raw_write_u32(frame_addr + wire.HF_DEPTHTEX1, 0u32)
+    if rt_gl_aux_was_shader_frame_published() {
         rt_gl_aux_set_shader_frame_published(false)
     }
 }
@@ -2818,21 +2828,228 @@ priv fn try_register_mc_font_json(mut ctx: ui.UiContext, id: str, json_bytes: [u
     }
 }
 
+priv fn rt_norm_mc_font_id(id: str) -> str {
+    let raw: [u8] = id
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == ':' {
+            return id.clone()
+        }
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64 + n)
+    out.push_str("minecraft:")
+    out.push_bytes(raw)
+    try { out.to_str()? } catch { std.Malformed { .. } => id.clone() }
+}
+
+priv fn clear_registered_mc_font_json(mut ctx: ui.UiContext, id: str) -> bool {
+    let target: str = rt_norm_mc_font_id(id)
+    let removed: bool = false
+    let i: u64 = ctx.font_bridge.system.defs.len()
+    while i > 0u64 {
+        let idx: u64 = i - 1u64
+        if std.bytes.eq(rt_norm_mc_font_id(ctx.font_bridge.system.defs[idx].id), target) {
+            let _ = try {
+                let _rm = ctx.font_bridge.system.defs.remove(idx)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            removed = true
+        }
+        i = idx
+    }
+    removed
+}
+
+priv fn rt_mc_font_json_active_ref_ids(
+    json_bytes: [u8],
+    opt_uniform: bool,
+    opt_jp: bool,
+) -> Option<Vec<str>> {
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(json_bytes)
+        let provs: std.json.Cursor = root.field("providers")?
+        let out: Vec<str> = Vec.new<str>()
+        loop {
+            match provs.next_elem()? {
+                .None => break,
+                .Some(el) => {
+                    let it: std.json.Cursor = el
+                    let is_ref: bool = false
+                    let ref_id: str = ""
+                    let has_id: bool = false
+                    let active: bool = true
+                    loop {
+                        match it.next_field()? {
+                            .None => break,
+                            .Some(f) => {
+                                if f.key_eq("type") {
+                                    is_ref = f.value.as_str()? == "reference"
+                                } else if f.key_eq("id") {
+                                    if f.value.kind()? is .Str {
+                                        ref_id = f.value.as_str()?
+                                        has_id = true
+                                    }
+                                } else if f.key_eq("filter") {
+                                    let fit: std.json.Cursor = f.value
+                                    loop {
+                                        match fit.next_field()? {
+                                            .None => break,
+                                            .Some(ff) => {
+                                                if ff.key_eq("uniform") {
+                                                    if ff.value.as_bool()? != opt_uniform {
+                                                        active = false
+                                                    }
+                                                } else if ff.key_eq("jp") {
+                                                    if ff.value.as_bool()? != opt_jp {
+                                                        active = false
+                                                    }
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    if is_ref && active {
+                        if !has_id {
+                            return .None
+                        }
+                        out.push(rt_norm_mc_font_id(ref_id))
+                    }
+                },
+            }
+        }
+        .Some(move out)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn rt_mc_font_find_norm_def(norm_ids: [str], root_norm: str, target: str) -> Option<u64> {
+    if std.bytes.eq(target, root_norm) {
+        return .Some(norm_ids.len())
+    }
+    let i: u64 = norm_ids.len()
+    while i > 0u64 {
+        let idx: u64 = i - 1u64
+        if std.bytes.eq(norm_ids[idx], target) {
+            return .Some(idx)
+        }
+        i = idx
+    }
+    .None
+}
+
+priv fn rt_mc_font_has_known_cycle(bridge: ui.UiFontBridge, json_bytes: [u8]) -> bool {
+    let opt_uniform: bool = bridge.system.opts.uniform
+    let opt_jp: bool = bridge.system.opts.jp
+    let .Some(root_refs) = rt_mc_font_json_active_ref_ids(json_bytes, opt_uniform, opt_jp) else {
+        return true
+    }
+    let n: u64 = bridge.system.defs.len()
+    let norm_ids: Vec<str> = Vec.with_capacity<str>(n)
+    let di: u64 = 0u64
+    while di < n {
+        norm_ids.push(rt_norm_mc_font_id(bridge.system.defs[di].id))
+        di += 1u64
+    }
+    let root_norm: str = rt_norm_mc_font_id(bridge.root_id)
+    // 0 = unvisited, 1 = on stack, 2 = verified acyclic.
+    let color: Vec<u8> = Vec.filled<u8>(n + 1u64, 0u8)
+    let stack: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    color[n] = 1u8
+    stack.push((n, 0u64))
+    while stack.len() > 0u64 {
+        let top: u64 = stack.len() - 1u64
+        let (u, ei): (u64, u64) = stack[top]
+        if u == n {
+            if ei >= root_refs.len() {
+                color[n] = 2u8
+                let _ = try {
+                    let _p = stack.pop()?
+                    true
+                } catch {
+                    std.NotFound { .. } => false,
+                }
+                continue
+            }
+            stack[top] = (u, ei + 1u64)
+            if rt_mc_font_find_norm_def(norm_ids.view_of(), root_norm, root_refs[ei]) is .Some(next) {
+                if color[next] == 1u8 {
+                    return true
+                }
+                if color[next] == 0u8 {
+                    color[next] = 1u8
+                    stack.push((next, 0u64))
+                }
+            }
+        } else {
+            let p_len: u64 = bridge.system.defs[u].def.providers.len()
+            if ei >= p_len {
+                color[u] = 2u8
+                let _ = try {
+                    let _p = stack.pop()?
+                    true
+                } catch {
+                    std.NotFound { .. } => false,
+                }
+                continue
+            }
+            stack[top] = (u, ei + 1u64)
+            let u_ok: bool = match bridge.system.defs[u].def.providers[ei].filter.uniform {
+                .Any => true,
+                .RequireTrue => opt_uniform,
+                .RequireFalse => !opt_uniform,
+            }
+            let j_ok: bool = match bridge.system.defs[u].def.providers[ei].filter.jp {
+                .Any => true,
+                .RequireTrue => opt_jp,
+                .RequireFalse => !opt_jp,
+            }
+            if u_ok && j_ok {
+                match bridge.system.defs[u].def.providers[ei].kind {
+                    .Reference(rp) => {
+                        let target: str = rt_norm_mc_font_id(rp.id)
+                        if rt_mc_font_find_norm_def(norm_ids.view_of(), root_norm, target) is .Some(next) {
+                            if color[next] == 1u8 {
+                                return true
+                            }
+                            if color[next] == 0u8 {
+                                color[next] = 1u8
+                                stack.push((next, 0u64))
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn try_load_mc_default_font_json(mut ctx: ui.UiContext, json_bytes: [u8]) -> bool {
     if json_bytes.len() == 0u64 || json_bytes.len() > MAX_MC_FONT_JSON_BYTES {
         return false
     }
     // Minecraft 1.20+ default.json delegates to include/* via "reference" providers
     // whose target JSONs are not always streamed yet. Accept valid descriptors whose
-    // only error is MissingReference (load_default_font_json already rolls back defs
-    // and keeps ctx.use_unicode_atlas unchanged so ascii.png remains active).
+    // only error is MissingReference, after verifying no direct self-reference or
+    // cycle exists among already-registered definitions (load_default_font_json rolls
+    // back defs and keeps ctx.use_unicode_atlas unchanged so ascii.png remains active).
     let res = try {
         ui.load_default_font_json(mut ctx, json_bytes)?
     }
     match res {
         .Ok { .. } => true,
         .Err(err) => match err {
-            .MissingReference => ui.is_valid_mc_font_json_with_references(json_bytes),
+            .MissingReference => ui.is_valid_mc_font_json_with_references(json_bytes)
+                && !rt_mc_font_has_known_cycle(ctx.font_bridge, json_bytes),
             _ => false,
         },
     }
@@ -4520,6 +4737,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.pending_mesh_uploads.clear()
     b.pending_mesh_unregisters.clear()
     b.extra_content_packs.clear()
+    b.block_hash_by_def_id.clear()
     b.dyn_paths.clear()
     b.pending_logs.clear()
     b.active_mod_id = "runtime"
@@ -4723,7 +4941,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     inv_delta_seen = true
                 }
                 let (ev_hook, ev_ctx): (u64, marrow.EventContext) =
-                    rt_decode_server_event(sev, core.frame.bytes, frame_player)
+                    rt_decode_server_event(sev, core.frame.bytes, frame_player, core.clot_addrs, core.clot_lens, core.clot_gens)
                 if core.agent.ready
                     && block_ev_pushed < RT_MAX_BLOCK_EVENTS_PER_TICK
                     && (sev.kind == wire.EV_BLOCK_PLACE || sev.kind == wire.EV_BLOCK_BREAK)
@@ -5235,7 +5453,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
         rt_drain_server_event_ring(mut core)
         let ev_ctx: marrow.EventContext = match rt_take_matching_server_event(mut core.pending_server_events, want_kind) {
-            .Some(ev) => rt_decode_server_event(ev, core.frame.bytes, frame_player).1,
+            .Some(ev) => rt_decode_server_event(ev, core.frame.bytes, frame_player, core.clot_addrs, core.clot_lens, core.clot_gens).1,
             .None => rt_event_from_frame(core.frame.bytes, hook_bit, frame_player),
         }
         if core.agent.ready && (want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_BREAK) {
@@ -6453,20 +6671,39 @@ priv fn apply_config_inner(
         core.mc_font_nonlatin_h = img.height
         core.mc_font_nonlatin_rgba = move img.pixels
     } else if key == "ui.mc_font_include_default_json_hex" {
-        let .Some(json_bytes) = decode_hex_strict(val, MAX_MC_FONT_JSON_BYTES) else {
-            return -2i32
-        }
-        let uh_f: u64 = ui_handle()
-        if uh_f != 0u64 {
-            let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
-            let ok_inc: bool = try_register_mc_font_json(
-                mut ctx_f,
-                "minecraft:include/default",
-                json_bytes.view_of(),
-            )
-            std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
-            if !ok_inc {
+        if val.len() == 0u64 {
+            let uh_f: u64 = ui_handle()
+            if uh_f != 0u64 {
+                let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
+                let removed: bool = clear_registered_mc_font_json(mut ctx_f, "minecraft:include/default")
+                if removed {
+                    ctx_f.font_bridge.system.providers.clear()
+                    ctx_f.use_unicode_atlas = false
+                    if core.mc_font_default_json.len() > 0u64 {
+                        let _reloaded: bool = try_load_mc_default_font_json(
+                            mut ctx_f,
+                            core.mc_font_default_json.view_of(),
+                        )
+                    }
+                }
+                std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
+            }
+        } else {
+            let .Some(json_bytes) = decode_hex_strict(val, MAX_MC_FONT_JSON_BYTES) else {
                 return -2i32
+            }
+            let uh_f: u64 = ui_handle()
+            if uh_f != 0u64 {
+                let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_f)
+                let ok_inc: bool = try_register_mc_font_json(
+                    mut ctx_f,
+                    "minecraft:include/default",
+                    json_bytes.view_of(),
+                )
+                std.hot.box_put<ui.UiContext>(uh_f, move ctx_f)
+                if !ok_inc {
+                    return -2i32
+                }
             }
         }
     } else if key == "ui.mc_font_default_json" || key == "ui.mc_font_default_json_hex" {

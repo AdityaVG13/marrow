@@ -2002,6 +2002,34 @@ test "raw_ring_wrap_around_and_packet_head_of_line" {
         }
         assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 0u64
 
+        // PacketArena implicit 8-byte tail skip (130808 of 130816): push skips writing a 16-byte wrap header,
+        // and pop wraps before checking remaining tail < 16 while preserving head-of-line semantics.
+        let ptail8: u64 = wire.PACKET_RING_DATA_BYTES - 8u64
+        raw_write_u64(pkt_addr + wire.RING_DATA_OFF + ptail8, 0x1122_3344_5566_7788u64)
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, ptail8)
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, ptail8)
+        assert raw_packet_push(pkt_addr, ch_a, 44u32, "tail8")
+        assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF + ptail8) == 0x1122_3344_5566_7788u64
+        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 24u64
+        assert raw_packet_pop_channel(pkt_addr, ch_b, mut out) is .None
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == ptail8
+        match raw_packet_pop_channel(pkt_addr, ch_a, mut out) {
+            .Some((sender, plen)) => assert sender == 44u32 && plen == 5u32 && bytes_to_str(out[0u64..5u64]) == "tail8",
+            .None => assert false,
+        }
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 24u64
+
+        // Implicit tail skip with w == 0 and out-of-range cursors return .None cleanly.
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, ptail8)
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, 0u64)
+        assert raw_packet_pop_channel(pkt_addr, ch_a, mut out) is .None
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, wire.PACKET_RING_DATA_BYTES)
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, 0u64)
+        assert raw_packet_pop_channel(pkt_addr, ch_a, mut out) is .None
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, 0u64)
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, wire.PACKET_RING_DATA_BYTES)
+        assert raw_packet_pop_channel(pkt_addr, ch_a, mut out) is .None
+
         // Regression: w < r with w + step > data_bytes must reject without wrapping or mutating buf[0..step) or buf[w..].
         let cmd_big: Vec<u8> = Vec.filled<u8>(9992u64, 0x5Au8)
         raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 60000u64)
@@ -7584,6 +7612,37 @@ test "w8_rt_bloodstream_autoscan_query_shader_state_and_tight_aabb" {
             assert wire.get_i32_le(q1_off.view_of(), 8u64) == 0i32
             assert wire.get_i32_le(q1_off.view_of(), 12u64) == 0i32
 
+            // HostFrame shader handles must stay 0 (clearing any stale non-zero values) until both
+            // gbuffers_enabled and gbuffer_ready are true.
+            raw_write_u32(f_addr + wire.HF_GBUFFER_FBO, 91u32)
+            raw_write_u32(f_addr + wire.HF_SHADOW_FBO, 92u32)
+            raw_write_u32(f_addr + wire.HF_DEPTHTEX1, 93u32)
+            let _tk_off: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_SHADOW_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1) == 0u32
+
+            let m2_half: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m2_half.bloodstream.pass_rt.gbuffers_enabled = true
+            m2_half.bloodstream.pass_rt.gbuffer_ready = false
+            m2_half.bloodstream.pass_rt.gbuffer_fbo = 43u32
+            m2_half.bloodstream.pass_rt.shadow_fbo = 41u32
+            m2_half.bloodstream.pass_rt.depthtex1 = 42u32
+            std.hot.box_put<BuiltinMods>(mh, move m2_half)
+            let _tk_nr: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_SHADOW_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1) == 0u32
+
+            let m2_dis: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m2_dis.bloodstream.pass_rt.gbuffers_enabled = false
+            m2_dis.bloodstream.pass_rt.gbuffer_ready = true
+            std.hot.box_put<BuiltinMods>(mh, move m2_dis)
+            let _tk_dis: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_SHADOW_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1) == 0u32
+
             // With gbuffers_enabled && gbuffer_ready, QUERY_SHADER_STATE exports the active geometry handles.
             let m2_on: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
             m2_on.bloodstream.pass_rt.gbuffers_enabled = true
@@ -7605,6 +7664,15 @@ test "w8_rt_bloodstream_autoscan_query_shader_state_and_tight_aabb" {
             assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 43u32
             assert raw_read_u32(f_addr + wire.HF_SHADOW_FBO) == 41u32
             assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1) == 42u32
+
+            // Disabling gbuffers_enabled while the pack stays active/ready zeroes HostFrame handles.
+            let m2_reoff: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m2_reoff.bloodstream.pass_rt.gbuffers_enabled = false
+            std.hot.box_put<BuiltinMods>(mh, move m2_reoff)
+            let _tk_reoff: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_SHADOW_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1) == 0u32
 
             // Deactivating resets HostFrame shader handles back to 0 without leaving synthetic handles for destroy().
             let m3: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
@@ -9271,10 +9339,17 @@ test "v13_mc_font_default_json_reference_providers" {
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\"}]}") == -2i32
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"unknown\"}]}") == -2i32
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:default\"}]}") == -2i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"default\"}]}") == -2i32
+        // Direct self-reference must be rejected in BOTH orders even when minecraft:include/space is missing.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"},{\"type\":\"reference\",\"id\":\"minecraft:default\"}]}") == -2i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:default\"},{\"type\":\"reference\",\"id\":\"minecraft:include/space\"}]}") == -2i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"},{\"type\":\"reference\",\"id\":\"default\"}]}") == -2i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"default\"},{\"type\":\"reference\",\"id\":\"minecraft:include/space\"}]}") == -2i32
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"}]}junk") == -2i32
 
-        // ui.mc_font_include_default_json_hex rejects bad hex/JSON and registers valid minecraft:include/default.
-        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "") == -2i32
+        // ui.mc_font_include_default_json_hex clears on empty string (0), rejects bad hex/JSON (-2),
+        // and registers valid minecraft:include/default.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "") == 0i32
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "zz") == -2i32
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "abc") == -2i32
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "7b626164") == -2i32
@@ -9282,9 +9357,39 @@ test "v13_mc_font_default_json_reference_providers" {
         let inc_bytes: [u8] = inc_json
         assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(inc_bytes, false)) == 0i32
         let ref_inc_default: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}"
-        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", ref_inc_default) == 0i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", ref_inc_default.clone()) == 0i32
         let ctx_inc: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
         assert ctx_inc.use_unicode_atlas
+        std.hot.box_put<ui.UiContext>(uh, move ctx_inc)
+
+        // Empty hex clears minecraft:include/default and re-evaluates default.json without stale providers.
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "") == 0i32
+        let ctx_clr: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert !ctx_clr.use_unicode_atlas
+        assert ctx_clr.font_bridge.system.providers.len() == 0u64
+        std.hot.box_put<ui.UiContext>(uh, move ctx_clr)
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", ref_inc_default.clone()) == 0i32
+        let ctx_miss: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert !ctx_miss.use_unicode_atlas
+        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        // Indirect cycles through already-registered minecraft:include/default are rejected in both orders.
+        let cyc_inc: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"default\"}]}"
+        let cyc_inc_bytes: [u8] = cyc_inc
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(cyc_inc_bytes, false)) == 0i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"},{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}") == -2i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/default\"},{\"type\":\"reference\",\"id\":\"minecraft:include/space\"}]}") == -2i32
+
+        let cyc_self_inc: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/missing\"},{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}"
+        let cyc_self_bytes: [u8] = cyc_self_inc
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", test_encode_hex(cyc_self_bytes, false)) == 0i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"},{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}") == -2i32
+
+        // Clearing the cyclic include/default allows [space, include/default] again (still keeping atlas disabled).
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_include_default_json_hex", "") == 0i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"},{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}") == 0i32
+        let ctx_unreg: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert !ctx_unreg.use_unicode_atlas
         std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
 
         // Inline space provider still resolves and activates use_unicode_atlas.
@@ -9630,6 +9735,209 @@ test "v15_rt_world_load_clears_port_bus_before_dispatch" {
             )
             assert world_mirror.PortBus.len(b2.port_bus) == 1u64
             std.hot.box_put<HostBridge>(bh, move b2)
+        }
+    }
+}
+
+test "v17_rt_server_event_resolves_block_hash" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(f_addr)
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+            raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, 7u64)
+            raw_write_u64(f_addr + wire.HF_HELD_ITEM_HASH, 0xABCD_1234_5678_9999u64)
+            w8_write_i32_le(f_addr + wire.HF_DIMENSION_ID, 0i32)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // Build slot 0 .clot with 3 Ember blocks (sorted by id_hash inside MCNT).
+            let cpb0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+            cpb0.add_block("ember", "pedestal", test_make_block_def(2.0f32, 0u32))
+            cpb0.add_block("ember", "forge", test_make_block_def(3.5f32, 0u32))
+            cpb0.add_block("ember", "emberite_ore", test_make_block_def(3.0f32, 0u32))
+            let mcnt0: Vec<u8> = cpb0.finish()
+            let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
+            cb0.set_section_bytes(pack.SECT_CONTENT_DEFS, 3u32, mcnt0.view_of())
+            let clot0: Vec<u8> = cb0.finish()
+            let a0: u64 = test_alloc_copy(clot0.view_of())
+            defer RtC.mrt_free(a0)
+
+            let .Some(bd1) = content.block_at(mcnt0.view_of(), 1u32) else { assert false; return }
+            let .Some(bd2) = content.block_at(mcnt0.view_of(), 2u32) else { assert false; return }
+            assert bd1.id_hash != 0u64 && bd2.id_hash != 0u64 && bd1.id_hash != bd2.id_hash
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            let mask: u64 = wire.HOOK_BLOCK_PLACE
+                | wire.HOOK_BLOCK_INTERACT
+                | wire.HOOK_BLOCK_BREAK
+                | wire.HOOK_ITEM_ACTION
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            c0.clot_addr = a0
+            c0.clot_len = clot0.len()
+            c0.clot_addrs[0u64] = a0
+            c0.clot_lens[0u64] = clot0.len()
+            c0.clot_gens[0u64] = 0u64
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            c0.loader.slots[slot.to_u64()].active = true
+            c0.loader.slots[slot.to_u64()].enabled = true
+            c0.loader.slots[slot.to_u64()].quarantined = false
+            c0.loader.slots[slot.to_u64()].dyn_slot = slot
+            c0.loader.slots[slot.to_u64()].hooks_mask = mask
+            c0.loader.active_hooks_mask = mask
+            b0.mods[slot.to_u64()].id = "v17_bh_mod"
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            b0.sim.canonical_hashes.insert(rtw_def_hash_key(content.TBL_BLOCK.to_u8(), 42u32), 0xFEED_FACE_0000_0042u64)
+            sync_mod_tables(mut c0, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new_shared<W8MockEventDynState>(W8MockEventDynState {
+                slot: slot,
+                seen: Vec.new<W8EventRecord>(),
+            })
+            defer {
+                let _ = std.hot.try_box_into_inner<W8MockEventDynState>(sh)
+            }
+
+            let (px, pyz): (i32, i32) = w8_pack_pos64_pair(4i32, 65i32, -9i32)
+            // EV_BLOCK_PLACE (def_id 1, meta 3) and EV_BLOCK_INTERACT (def_id 2, meta 7) resolve exact hashes.
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_BLOCK_PLACE,
+                mods: 1u16,
+                a: px,
+                b: pyz,
+                c: 1u32 | (3u32 << 20u32),
+            })
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_BLOCK_INTERACT,
+                mods: 2u16,
+                a: px,
+                b: pyz,
+                c: 2u32 | (7u32 << 20u32),
+            })
+            // def_id == 0 (vanilla sentinel) must remain 0u64, never mapped to sorted index 0.
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_BLOCK_PLACE,
+                mods: 0u16,
+                a: px,
+                b: pyz,
+                c: 0u32,
+            })
+            // canonical_hashes override resolves def_id 42; out-of-range def_id 99 stays 0u64.
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_BLOCK_BREAK,
+                mods: 0u16,
+                a: px,
+                b: pyz,
+                c: 42u32,
+            })
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_BLOCK_BREAK,
+                mods: 0u16,
+                a: px,
+                b: pyz,
+                c: 99u32,
+            })
+
+            provide { W8MockEventDyn(sh) } {
+                let _p1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+                let _i1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_INTERACT)
+                let _p0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+                let _tk: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+            }
+
+            let s1: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s1.seen.len() == 5u64
+            assert s1.seen[0u64].ev.block_state_id == 1u32 && s1.seen[0u64].ev.meta_id == 3u32
+            assert s1.seen[0u64].ev.block_hash == bd1.id_hash
+            assert s1.seen[1u64].ev.block_state_id == 2u32 && s1.seen[1u64].ev.meta_id == 7u32
+            assert s1.seen[1u64].ev.block_hash == bd2.id_hash
+            assert s1.seen[2u64].ev.block_state_id == 0u32 && s1.seen[2u64].ev.block_hash == 0u64
+            assert s1.seen[3u64].ev.block_state_id == 42u32 && s1.seen[3u64].ev.block_hash == 0xFEED_FACE_0000_0042u64
+            assert s1.seen[4u64].ev.block_state_id == 99u32 && s1.seen[4u64].ev.block_hash == 0u64
+            s1.seen.clear()
+            std.hot.box_put<W8MockEventDynState>(sh, move s1)
+
+            // Mount a second .clot with overlapping + interleaving blocks; every def_id >= 1 must match QUERY_CLOT_SECTION.
+            let cpb1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+            cpb1.add_block("ember", "forge", test_make_block_def(3.5f32, 0u32))
+            cpb1.add_block("laserio", "laser_node", test_make_block_def(2.0f32, 0u32))
+            cpb1.add_block("siphon", "relay", test_make_block_def(2.0f32, 0u32))
+            let mcnt1: Vec<u8> = cpb1.finish()
+            let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+            cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 3u32, mcnt1.view_of())
+            let clot1: Vec<u8> = cb1.finish()
+            let a1: u64 = test_alloc_copy(clot1.view_of())
+            defer RtC.mrt_free(a1)
+
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c1.clot_addrs[1u64] = a1
+            c1.clot_lens[1u64] = clot1.len()
+            c1.clot_gens[1u64] = 0u64
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            let merged: Vec<u8> = test_bytes_query(wire.QUERY_CLOT_SECTION, pack.SECT_CONTENT_DEFS)
+            let total_blocks: u32 = content.count_of(merged.view_of(), content.TBL_BLOCK)
+            assert total_blocks == 5u32
+            let bi: u32 = 1u32
+            while bi < total_blocks {
+                let kind: u16 = if (bi & 1u32) == 1u32 { wire.EV_BLOCK_PLACE } else { wire.EV_BLOCK_INTERACT }
+                assert dual_ring_event_push(se, wire.EventRecord { kind: kind, mods: 0u16, a: px, b: pyz, c: bi })
+                bi += 1u32
+            }
+            provide { W8MockEventDyn(sh) } {
+                let _tk2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+            }
+            let s2: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s2.seen.len() == (total_blocks - 1u32).to_u64()
+            let si: u32 = 1u32
+            while si < total_blocks {
+                let .Some(mbd) = content.block_at(merged.view_of(), si) else { assert false; return }
+                assert s2.seen[(si - 1u32).to_u64()].ev.block_state_id == si
+                assert s2.seen[(si - 1u32).to_u64()].ev.block_hash == mbd.id_hash
+                si += 1u32
+            }
+            s2.seen.clear()
+            std.hot.box_put<W8MockEventDynState>(sh, move s2)
+
+            // HOOK_ITEM_ACTION uses HF_HELD_ITEM_HASH when HF_COMBAT_LOOT_HASH is 0, and overrides when non-zero.
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_HASH, 0u64)
+            provide { W8MockEventDyn(sh) } {
+                let _ia0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_ITEM_ACTION)
+            }
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_HASH, 0x1111_2222_3333_4444u64)
+            provide { W8MockEventDyn(sh) } {
+                let _ia1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_ITEM_ACTION)
+            }
+            let s3: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s3.seen.len() == 2u64
+            assert s3.seen[0u64].ev.item_hash == 0xABCD_1234_5678_9999u64
+            assert s3.seen[1u64].ev.item_hash == 0x1111_2222_3333_4444u64
+            std.hot.box_put<W8MockEventDynState>(sh, move s3)
         }
     }
 }

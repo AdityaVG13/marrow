@@ -15,6 +15,13 @@ priv const RT_RAY_MAX_ORIGIN: f64 = 1.0e9f64
 priv const RT_RAY_INF: f64 = 1.0e30f64
 priv const RT_ENTITY_DROPPED_ITEM: u32 = 0x7FFF_FFFFu32
 priv const RT_I32_MAX_I64: i64 = 2147483647i64
+priv const RT_META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+priv const RT_PACK_DIM_MIN: i32 = -32768i32
+priv const RT_PACK_DIM_MAX: i32 = 32767i32
+priv const RT_PACK_XZ_MIN_F64: f64 = -33554432.0f64
+priv const RT_PACK_XZ_MAX_F64: f64 = 33554431.0f64
+priv const RT_PACK_Y_MIN_F64: f64 = -2048.0f64
+priv const RT_PACK_Y_MAX_F64: f64 = 2047.0f64
 priv const RT_FILL_BATCH_MAX: u64 = 256u64
 priv const RT_MRCP_MAGIC: u32 = 0x5043524Du32
 
@@ -1195,7 +1202,14 @@ priv fn rtw_drop_item(
     pos: marrow.Vec3d,
     stack: resource.ResourceStack,
 ) -> ai.EntityId needs { sys.SysC } {
-    if !std.f64.is_finite(pos.x)
+    let key: resource.ResourceKey = stack.key
+    if key.bits == 0u64
+        || resource.key_kind_raw(key) != 0u8
+        || resource.key_id(key) == 0u32
+        || resource.key_meta_hash(key) == RT_META_ID_INVALID
+        || dim < RT_PACK_DIM_MIN
+        || dim > RT_PACK_DIM_MAX
+        || !std.f64.is_finite(pos.x)
         || !std.f64.is_finite(pos.y)
         || !std.f64.is_finite(pos.z)
         || stack.amount <= 0i64
@@ -1203,13 +1217,25 @@ priv fn rtw_drop_item(
     {
         return ai.ENTITY_NULL
     }
+    let fx: f64 = std.f64.floor(pos.x)
+    let fy: f64 = std.f64.floor(pos.y)
+    let fz: f64 = std.f64.floor(pos.z)
+    if fx < RT_PACK_XZ_MIN_F64
+        || fx > RT_PACK_XZ_MAX_F64
+        || fy < RT_PACK_Y_MIN_F64
+        || fy > RT_PACK_Y_MAX_F64
+        || fz < RT_PACK_XZ_MIN_F64
+        || fz > RT_PACK_XZ_MAX_F64
+    {
+        return ai.ENTITY_NULL
+    }
     if rt_bridge_has_cmd_ring(b) {
         let payload: [u8; 32] = [0u8; 32]
-        wire.put_u16_le(mut payload, 0u64, dim.to_u16())
+        wire.put_u16_le(mut payload, 0u64, (dim & 0xFFFFi32).to_u16())
         wire.put_u16_le(mut payload, 2u64, 1u16)
         wire.put_u32_le(mut payload, 4u64, 0u32)
-        wire.put_u64_le(mut payload, 8u64, marrow.pack_block_pos(std.f64.floor(pos.x).to_i32(), std.f64.floor(pos.y).to_i32(), std.f64.floor(pos.z).to_i32()))
-        wire.put_u64_le(mut payload, 16u64, stack.key.bits)
+        wire.put_u64_le(mut payload, 8u64, marrow.pack_block_pos(fx.to_i32(), fy.to_i32(), fz.to_i32()))
+        wire.put_u64_le(mut payload, 16u64, key.bits)
         wire.put_u64_le(mut payload, 24u64, stack.amount.to_u64())
         if !rt_bridge_cmd_push(b, wire.CMD_DROP_ITEMS, 0u16, payload) {
             return ai.ENTITY_NULL
@@ -1716,8 +1742,14 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
             if world_mirror.get_player(b.world_mirror.players, eid) is .None {
                 return false
             }
-        } else if rt_find_player_idx(b.sim, player_id) is .None {
-            return false
+        } else {
+            let .Some(idx) = rt_find_player_idx(b.sim, player_id) else {
+                return false
+            }
+            let eid: ai.EntityId = b.sim.players[idx].entity_id
+            if !ai.EntityId.is_null(eid) && (ai.EntityWorld.index_of(b.sim.entities, eid) is .None) {
+                return false
+            }
         }
         if rt_bridge_has_cmd_ring(b) {
             let payload: [u8; 40] = [0u8; 40]
@@ -3118,5 +3150,119 @@ test "world_drop_teleport_synth_mouse_reject_invalid_and_preserve_prefix_on_over
         assert mop1 == wire.CMD_SYNTH_MOUSE && mlen1 == 16u32
         assert mop2 == wire.CMD_SYNTH_MOUSE && mlen2 == 16u32
         assert dual_ring_peek_len(cc) == DUAL_RING_EMPTY
+    }
+}
+
+test "v17_rtw_drop_item_and_player_teleport_validation" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let sc: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(256u64))
+        assert sc != 0u64
+        defer RtC.mrt_free(sc)
+        assert dual_ring_init(sc, 256u64)
+
+        let nb: HostBridge = HostBridge.new()
+        nb.is_headless_sim = true
+        nb.ring_routes.is_dual = true
+        nb.ring_routes.server_cmd = sc
+        let p_eid: ai.EntityId = ai.EntityWorld.spawn(
+            mut nb.sim.entities, 1u32, 0i32, 1.0f64, 64.0f64, 2.0f64, 0.3f32, 1.8f32, 20.0f32,
+        )
+        let pl: marrow.SimPlayer = marrow.SimPlayer.new(
+            7u32, 0i32, marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 2.0f64 }, p_eid,
+        )
+        nb.sim.players.push(move pl)
+        std.hot.box_put<HostBridge>(bh, move nb)
+
+        let ok_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 5u32, 12u32)
+        let ok_stack: resource.ResourceStack = resource.ResourceStack { key: ok_key, amount: 3i64 }
+        let ok_pos: marrow.Vec3d = marrow.Vec3d { x: 1.5f64, y: 64.0f64, z: -3.25f64 }
+        let zero_key: resource.ResourceKey = resource.key_from_bits(0u64)
+        let fluid_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Fluid, 5u32, 0u32)
+        let hi_kind_key: resource.ResourceKey = resource.key_from_bits(0xF000_0001_0000_0000u64)
+        let zero_id_key: resource.ResourceKey = resource.key_from_bits(0x0000_0000_0000_0001u64)
+        let bad_meta_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 5u32, 0xFFFF_FFFFu32)
+
+        provide { RuntimeWorld(bh) } {
+            // Invalid keys matching HostWorldActions.decodeDropItems.
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, ok_pos, resource.ResourceStack { key: zero_key, amount: 1i64 }))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, ok_pos, resource.ResourceStack { key: fluid_key, amount: 1i64 }))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, ok_pos, resource.ResourceStack { key: hi_kind_key, amount: 1i64 }))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, ok_pos, resource.ResourceStack { key: zero_id_key, amount: 1i64 }))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, ok_pos, resource.ResourceStack { key: bad_meta_key, amount: 1i64 }))
+
+            // Out-of-range signed 16-bit dimensions.
+            assert ai.EntityId.is_null(marrow.World.item_drop(40000i32, ok_pos, ok_stack))
+            assert ai.EntityId.is_null(marrow.World.item_drop(32768i32, ok_pos, ok_stack))
+            assert ai.EntityId.is_null(marrow.World.item_drop(-32769i32, ok_pos, ok_stack))
+
+            // Out-of-range floored signed 26/12/26-bit coordinates.
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, marrow.Vec3d { x: 0.0f64, y: 2048.0f64, z: 0.0f64 }, ok_stack))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, marrow.Vec3d { x: 0.0f64, y: -2049.0f64, z: 0.0f64 }, ok_stack))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, marrow.Vec3d { x: 0.0f64, y: -2048.01f64, z: 0.0f64 }, ok_stack))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, marrow.Vec3d { x: 0.0f64, y: 1.0e20f64, z: 0.0f64 }, ok_stack))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, marrow.Vec3d { x: 33554432.0f64, y: 0.0f64, z: 0.0f64 }, ok_stack))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, marrow.Vec3d { x: -33554432.5f64, y: 0.0f64, z: 0.0f64 }, ok_stack))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 33554432.0f64 }, ok_stack))
+            assert ai.EntityId.is_null(marrow.World.item_drop(0i32, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: -33554433.0f64 }, ok_stack))
+        }
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+        assert dual_ring_dropped(sc) == 0u64
+        let b_empty: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_empty.sim.dropped_items.len() == 0u64
+        std.hot.box_put<HostBridge>(bh, move b_empty)
+
+        // Inclusive bounds and max valid meta_id (0xFFFF_FFFE) encode without wrapping.
+        let max_meta_key: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 9u32, 0xFFFF_FFFEu32)
+        let out: [u8; 64] = [0u8; 64]
+        provide { RuntimeWorld(bh) } {
+            assert !ai.EntityId.is_null(marrow.World.item_drop(
+                -32768i32,
+                marrow.Vec3d { x: -33554432.0f64, y: -2048.0f64, z: 33554431.9f64 },
+                ok_stack,
+            ))
+            assert !ai.EntityId.is_null(marrow.World.item_drop(
+                32767i32,
+                marrow.Vec3d { x: 33554431.5f64, y: 2047.99f64, z: -33554432.0f64 },
+                resource.ResourceStack { key: max_meta_key, amount: 1i64 },
+            ))
+            assert !ai.EntityId.is_null(marrow.World.item_drop(-1i32, ok_pos, ok_stack))
+        }
+        let .Some((op0, _f0, l0)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op0 == wire.CMD_DROP_ITEMS && l0 == 32u32
+        assert wire.get_u16_le(out, 0u64) == 0x8000u16
+        assert rt_unpack_pos64(wire.get_u64_le(out, 8u64)) == (-33554432i32, -2048i32, 33554431i32)
+
+        let .Some((op1, _f1, l1)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op1 == wire.CMD_DROP_ITEMS && l1 == 32u32
+        assert wire.get_u16_le(out, 0u64) == 0x7FFFu16
+        assert rt_unpack_pos64(wire.get_u64_le(out, 8u64)) == (33554431i32, 2047i32, -33554432i32)
+        assert wire.get_u64_le(out, 16u64) == max_meta_key.bits
+
+        let .Some((op2, _f2, l2)) = dual_ring_cmd_pop(sc, mut out) else { assert false; return }
+        assert op2 == wire.CMD_DROP_ITEMS && l2 == 32u32
+        assert wire.get_u16_le(out, 0u64) == 0xFFFFu16
+
+        // player_teleport rejects despawned tracked sim entities before pushing CMD_TELEPORT.
+        let b_desp: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert ai.EntityWorld.despawn(mut b_desp.sim.entities, p_eid)
+        std.hot.box_put<HostBridge>(bh, move b_desp)
+        provide { RuntimeWorld(bh) } {
+            assert !marrow.World.player_teleport(7u32, 0i32, marrow.Vec3d { x: 50.0f64, y: 80.0f64, z: 50.0f64 }, 45.0f32, 10.0f32)
+            assert !marrow.World.player_teleport(999u32, 0i32, ok_pos, 0.0f32, 0.0f32)
+        }
+        assert dual_ring_peek_len(sc) == DUAL_RING_EMPTY
+        let b_after: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_after.sim.players[0u64].pos.x == 1.0f64
+        assert b_after.sim.players[0u64].pos.y == 64.0f64
+        assert b_after.sim.players[0u64].pos.z == 2.0f64
+        std.hot.box_put<HostBridge>(bh, move b_after)
     }
 }
